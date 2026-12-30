@@ -12,6 +12,7 @@ use crate::{
   head::{AttrCollector, HeadCollector, HeadKeySet, LinkHeaderSet},
   html::{DeferredPayload, Html},
   response::{AbortRegistration, AbortSignal, NoncePolicy, RenderOptions, ResponseMeta, TimeoutFuture, require_script_nonce},
+  scan::Html5Scanner,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use blocking::{render_to_string_opt, resolve_blocking_slice};
@@ -29,87 +30,87 @@ use std::{borrow::Cow, pin::Pin, prelude::v1::*, time::Duration};
 use walk::{Seg, WalkBudget};
 
 pub const FALLBACK: &str = "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
-pub(super) const SWAP_RUNTIME_BODY: &str = include_str!("../swap_runtime.js");
-pub(super) const ISLAND_RUNTIME_BODY: &str = include_str!("../island_runtime.js");
-pub(super) const DEFER_RUNTIME_BODY: &str = include_str!("../defer_runtime.js");
-pub(super) const REC_WALK_DEPTH: usize = 64;
-pub(super) const MAX_BLOCKING_DEPTH: usize = 128;
+const SWAP_RUNTIME_BODY: &str = include_str!("../swap_runtime.js");
+const ISLAND_RUNTIME_BODY: &str = include_str!("../island_runtime.js");
+const DEFER_RUNTIME_BODY: &str = include_str!("../defer_runtime.js");
+const REC_WALK_DEPTH: usize = 64;
+const MAX_BLOCKING_DEPTH: usize = 128;
 
 #[cfg(not(target_arch = "wasm32"))]
 type Deadline = Option<tokio::time::Instant>;
 #[cfg(target_arch = "wasm32")]
 type Deadline = ();
-pub(super) type To = (Option<Duration>, Deadline, bool);
-pub(super) type SuspFut = BoxFuture<'static, Result<Html, SsrError>>;
-pub(super) type DeferFut = BoxFuture<'static, Result<DeferredPayload, SsrError>>;
-pub(super) enum PendKind {
+type To = (Option<Duration>, Deadline, bool);
+type SuspFut = BoxFuture<'static, Result<Html, SsrError>>;
+type DeferFut = BoxFuture<'static, Result<DeferredPayload, SsrError>>;
+enum PendKind {
   Slot(Option<Html>, SuspFut),
   Deferred(Cow<'static, str>, DeferFut),
 }
-pub(super) enum PendingOutcome {
+enum PendingOutcome {
   Slot(Html),
   Deferred(DeferredPayload),
 }
-pub(super) type PendItem = (u64, PendKind);
-pub(super) type Pend = (Vec<PendItem>, u64);
+type PendItem = (u64, PendKind);
+type Pend = (Vec<PendItem>, u64);
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn remaining(to: To) -> Option<Duration> {
+fn remaining(to: To) -> Option<Duration> {
   to.1.map(|t| t.saturating_duration_since(tokio::time::Instant::now()))
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn make_to(opts: &RenderOptions) -> To {
+fn make_to(opts: &RenderOptions) -> To {
   if tokio::runtime::Handle::try_current().is_err() { (None, None, false) } else { (opts.boundary_timeout, opts.render_timeout.and_then(|d| tokio::time::Instant::now().checked_add(d)), true) }
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn shell_timeout_to(to: To, opts: &RenderOptions) -> To {
+fn shell_timeout_to(to: To, opts: &RenderOptions) -> To {
   (to.0, to.1.into_iter().chain(to.2.then(|| opts.shell_timeout.and_then(|d| tokio::time::Instant::now().checked_add(d))).flatten()).min(), to.2)
 }
 #[cfg(target_arch = "wasm32")]
-pub(super) fn remaining(_: To) -> Option<Duration> {
+fn remaining(_: To) -> Option<Duration> {
   None
 }
 #[cfg(target_arch = "wasm32")]
-pub(super) fn make_to(opts: &RenderOptions) -> To {
+fn make_to(opts: &RenderOptions) -> To {
   (opts.boundary_timeout, (), false)
 }
 #[cfg(target_arch = "wasm32")]
-pub(super) fn shell_timeout_to(to: To, _: &RenderOptions) -> To {
+fn shell_timeout_to(to: To, _: &RenderOptions) -> To {
   to
 }
 
 #[inline]
-pub(super) fn codec_ensure(cond: bool, msg: &str) -> Result<(), SsrError> {
+fn codec_ensure(cond: bool, msg: &str) -> Result<(), SsrError> {
   if cond { Ok(()) } else { Err(SsrError::Codec(msg.into())) }
 }
-pub(super) fn limit_err(what: &str, max: usize) -> SsrError {
+fn limit_err(what: &str, max: usize) -> SsrError {
   SsrError::Limit(format!("max {what} ({max}) exceeded"))
 }
-pub(super) fn err_fallback_str(opts: &RenderOptions, e: &SsrError) -> Cow<'static, str> {
+fn err_fallback_str(opts: &RenderOptions, e: &SsrError) -> Cow<'static, str> {
   opts.error_fallback.as_ref().map_or(Cow::Borrowed(FALLBACK), |f| Cow::Owned(f(e)))
 }
-pub(super) fn slot_index(id: u64, base_id: u64) -> Result<usize, SsrError> {
+fn slot_index(id: u64, base_id: u64) -> Result<usize, SsrError> {
   id.checked_sub(base_id).and_then(|d| usize::try_from(d).ok()).ok_or_else(|| SsrError::Codec("slot index out of range".into()))
 }
-pub(super) fn slot_set<T>(v: &mut Vec<Option<T>>, idx: usize, val: T) {
+fn slot_set<T>(v: &mut Vec<Option<T>>, idx: usize, val: T) {
   if idx >= v.len() {
     v.resize_with(idx + 1, || None);
   }
   v[idx] = Some(val);
 }
-pub(super) fn slot_take<T>(v: &mut [Option<T>], idx: usize) -> Option<T> {
+fn slot_take<T>(v: &mut [Option<T>], idx: usize) -> Option<T> {
   v.get_mut(idx).and_then(Option::take)
 }
-pub(super) fn attrs_empty(a: &[AttrCollector; 2]) -> bool {
+fn attrs_empty(a: &[AttrCollector; 2]) -> bool {
   a[0].entries.is_empty() && a[1].entries.is_empty()
 }
-pub(super) fn check_max_bytes(total: usize, max_bytes: Option<usize>) -> Result<(), SsrError> {
+fn check_max_bytes(total: usize, max_bytes: Option<usize>) -> Result<(), SsrError> {
   max_bytes.filter(|&max| total > max).map_or(Ok(()), |max| Err(limit_err("output bytes", max)))
 }
-pub(super) fn check_aborted(sig: Option<&AbortSignal>) -> Result<(), SsrError> {
+fn check_aborted(sig: Option<&AbortSignal>) -> Result<(), SsrError> {
   if sig.is_some_and(AbortSignal::is_aborted) { Err(SsrError::Aborted) } else { Ok(()) }
 }
-pub(super) fn validate_opt_nonce(nonce: Option<&str>) -> Result<Option<&str>, SsrError> {
+fn validate_opt_nonce(nonce: Option<&str>) -> Result<Option<&str>, SsrError> {
   require_script_nonce(nonce, NoncePolicy::Disabled)
 }
 
@@ -124,7 +125,7 @@ struct StreamCore {
   head_keys: HeadKeySet,
   head_slots: Vec<Option<()>>,
   blocked_defer_slots: Vec<Option<()>>,
-  slot_scanners: Vec<Option<Box<crate::scan::Html5Scanner>>>,
+  slot_scanners: Vec<Option<Box<Html5Scanner>>>,
   emitted_links: LinkHeaderSet,
   link_headers: Vec<String>,
   island_emitted: bool,
@@ -144,13 +145,13 @@ impl StreamCore {
   fn budget(&self, extra_base: usize) -> WalkBudget {
     WalkBudget::new(self.emitted_bytes.saturating_add(extra_base), self.opts.max_output_bytes, self.opts.max_suspense_boundaries)
   }
-  fn budget_with_scanner(&self, extra_base: usize, scanner: Option<Box<crate::scan::Html5Scanner>>) -> WalkBudget {
+  fn budget_with_scanner(&self, extra_base: usize, scanner: Option<Box<Html5Scanner>>) -> WalkBudget {
     match scanner {
       Some(s) => WalkBudget::with_scanner(self.emitted_bytes.saturating_add(extra_base), self.opts.max_output_bytes, self.opts.max_suspense_boundaries, *s),
       None => self.budget(extra_base),
     }
   }
-  pub(super) fn take_late_meta_nodes(&self) -> Vec<Html> {
+  fn take_late_meta_nodes(&self) -> Vec<Html> {
     let (redir, not_found) = self.opts.response.take_late_signals();
     let mut nodes = Vec::new();
     if let Some(loc) = redir {
@@ -184,14 +185,14 @@ impl StreamCore {
   fn take_blocked_defer_slot(&mut self, id: u64) -> bool {
     slot_index(id, self.base_id).ok().and_then(|idx| slot_take(&mut self.blocked_defer_slots, idx)).is_some()
   }
-  fn record_slot_scanners(&mut self, scanners: Vec<(u64, Box<crate::scan::Html5Scanner>)>) {
+  fn record_slot_scanners(&mut self, scanners: Vec<(u64, Box<Html5Scanner>)>) {
     for (id, scanner) in scanners {
       if let Ok(idx) = slot_index(id, self.base_id) {
         slot_set(&mut self.slot_scanners, idx, scanner);
       }
     }
   }
-  fn take_slot_scanner(&mut self, id: u64) -> Option<Box<crate::scan::Html5Scanner>> {
+  fn take_slot_scanner(&mut self, id: u64) -> Option<Box<Html5Scanner>> {
     slot_index(id, self.base_id).ok().and_then(|idx| slot_take(&mut self.slot_scanners, idx))
   }
   fn synthesize_links_with(&mut self, nodes: Option<&[Html]>) {
@@ -371,7 +372,7 @@ pub fn render_stream_with_options(html: Html, opts: RenderOptions) -> HtmlStream
   let (mode, to, cbs) = (opts.streaming_mode, make_to(&opts), opts.clone());
   stream_from_engine(StreamEngine::try_new_owned(html, opts, mode, 0, to), (&cbs,))
 }
-pub(super) fn notify_prepare_err(opts: &RenderOptions, e: SsrError) -> SsrError {
+fn notify_prepare_err(opts: &RenderOptions, e: SsrError) -> SsrError {
   opts.notify_error(&e);
   opts.notify_shell_error(&e);
   e

@@ -27,7 +27,7 @@ pub const DEFAULT_MAX_RESPONSE_HEADER_BYTES: usize = 32 * 1024;
 pub const DEFAULT_BOUNDARY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-  m.lock().unwrap_or_else(|e| e.into_inner())
+  m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 #[derive(Default)]
 struct WakerSlab {

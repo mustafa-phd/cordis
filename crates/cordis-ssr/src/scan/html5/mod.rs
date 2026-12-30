@@ -18,7 +18,7 @@ const SCAN_BUF_CAP: usize = 16;
 const SCAN_LOOKAHEAD: usize = SCAN_BUF_CAP + 1;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ScanMode {
+enum ScanMode {
   #[default]
   Data,
   Tag(u8, u8, TagPending),
@@ -67,7 +67,7 @@ pub(crate) struct Html5Scanner {
   pub(in crate::scan) ns: NsStack,
   pub(super) raw_tag: Option<&'static str>,
   pub(super) script_esc: u8,
-  pub(super) mode: ScanMode,
+  mode: ScanMode,
   attr_track: TagAttrTrack,
   pub(in crate::scan) tmpl_ns: Vec<(u8, usize)>,
   foreign_tmpl: Vec<(u8, usize)>,
@@ -326,7 +326,7 @@ impl Html5Scanner {
   }
   #[cold]
   #[inline(never)]
-  pub(super) fn flush_non_empty(&mut self, out: Option<&mut String>) {
+  fn flush_non_empty(&mut self, out: Option<&mut String>) {
     let (buf, n) = (self.buf, self.buf_len as usize);
     self.buf_len = 0;
     if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc > 0 {
@@ -336,7 +336,7 @@ impl Html5Scanner {
       push_bytes_str(out, &buf[..n], buf[0] == b'<');
     }
   }
-  pub(super) fn finish_template(&mut self, out: &mut String) {
+  fn finish_template(&mut self, out: &mut String) {
     if self.buf_len != 0 {
       self.flush_non_empty(Some(out));
     }
@@ -625,7 +625,7 @@ impl Html5Scanner {
       self.scan_lt::<ESCAPE_TMPL>(s, pos, out)
     }
   }
-  pub(super) fn feed_str<const ESCAPE_TMPL: bool>(&mut self, s: &str, mut out: Option<&mut String>) {
+  fn feed_str<const ESCAPE_TMPL: bool>(&mut self, s: &str, mut out: Option<&mut String>) {
     let b = s.as_bytes();
     if b.is_empty() {
       return;

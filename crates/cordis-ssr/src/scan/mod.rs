@@ -40,15 +40,15 @@ const BYTE_CLASS: [u8; 256] = {
   t
 };
 #[inline(always)]
-pub(super) const fn is_boundary_byte(c: u8) -> bool {
+const fn is_boundary_byte(c: u8) -> bool {
   (BYTE_CLASS[c as usize] & B_BOUNDARY) != 0
 }
 #[inline(always)]
-pub(super) const fn is_tag_name_byte(c: u8) -> bool {
+const fn is_tag_name_byte(c: u8) -> bool {
   (BYTE_CLASS[c as usize] & B_TAG_CHAR) != 0
 }
 #[inline(always)]
-pub(super) const fn is_ascii_ws(c: u8) -> bool {
+const fn is_ascii_ws(c: u8) -> bool {
   (BYTE_CLASS[c as usize] & B_WS) != 0
 }
 #[inline]
@@ -59,10 +59,10 @@ pub(crate) fn is_tag_match(s: &str, pre: &str, tag: &[u8], allow_eof: bool) -> b
 fn first_match<T: Copy>(items: &[T], mut f: impl FnMut(T) -> TagMatch) -> TagMatch {
   items.iter().copied().map(&mut f).find(|&m| m != TagMatch::None).unwrap_or(TagMatch::None)
 }
-pub(super) fn tail_window(bytes: &[u8], max: usize) -> (&[u8], bool) {
+fn tail_window(bytes: &[u8], max: usize) -> (&[u8], bool) {
   (bytes.get(bytes.len().saturating_sub(max)..).unwrap_or(bytes), bytes.len() > max)
 }
-pub(super) fn gt_script_esc_u8(st: &mut u8) {
+fn gt_script_esc_u8(st: &mut u8) {
   *st = match *st {
     1 | 2 | 5 | 8 => 0,
     6.. => 6,
@@ -300,7 +300,7 @@ pub fn find_head_close(s: &str) -> Option<usize> {
 pub(crate) fn find_doc_markers(s: &str, want_head: bool, want_html: bool, want_body: bool) -> (Option<usize>, Option<Span>, Option<Span>) {
   find_doc_markers_inner(s, want_head, want_html, want_body, true)
 }
-pub(super) fn step_script_esc_u8(st: &mut u8, bytes: &[u8]) {
+fn step_script_esc_u8(st: &mut u8, bytes: &[u8]) {
   let (tail, reset) = tail_window(bytes, 3);
   if reset {
     *st = if *st >= 6 { 6 } else { 3 };
@@ -314,7 +314,7 @@ pub(super) fn step_script_esc_u8(st: &mut u8, bytes: &[u8]) {
     };
   }
 }
-pub(super) fn step_comment(st: &mut (u8, u8), bytes: &[u8]) {
+fn step_comment(st: &mut (u8, u8), bytes: &[u8]) {
   let (tail, reset) = tail_window(bytes, 3);
   if reset {
     *st = (2, 0);
@@ -329,7 +329,7 @@ pub(super) fn step_comment(st: &mut (u8, u8), bytes: &[u8]) {
     };
   }
 }
-pub(super) fn step_tag_attr_state(st: u8, c: u8) -> u8 {
+fn step_tag_attr_state(st: u8, c: u8) -> u8 {
   match (st, c) {
     (2, _) if c.is_ascii_whitespace() => 3,
     (0 | 5 | 6, _) if c.is_ascii_whitespace() => 1,
@@ -429,7 +429,7 @@ pub fn find_closing_brace(text: &str) -> Option<usize> {
   }
   None
 }
-pub(super) enum TagScanStop {
+enum TagScanStop {
   Gt(usize, bool),
   Quote(usize, u8),
   Lt(usize),
@@ -437,7 +437,7 @@ pub(super) enum TagScanStop {
   Eof,
 }
 #[inline(always)]
-pub(super) fn scan_tag_unquoted_kernel<const STOP_LT: bool, const STOP_BRACE: bool>(b: &[u8], mut p: usize, st: &mut u8) -> TagScanStop {
+fn scan_tag_unquoted_kernel<const STOP_LT: bool, const STOP_BRACE: bool>(b: &[u8], mut p: usize, st: &mut u8) -> TagScanStop {
   while p < b.len() {
     if *st == 4 {
       p += b[p..].iter().take_while(|c| c.is_ascii_whitespace()).count();

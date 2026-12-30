@@ -6,8 +6,10 @@ use super::{he_charset, he_http_equiv, he_link, he_meta, he_preload, he_prop, he
 use cordis_ssr::*;
 
 fn assert_borrowed_eq(res: Cow<'_, str>, expected: &str, ctx: &str) {
-  assert!(matches!(res, Cow::Borrowed(_)), "must not allocate for {ctx}: {expected:?}");
-  assert_eq!(res.as_ref(), expected);
+  match res {
+    Cow::Borrowed(s) => assert_eq!(s, expected),
+    Cow::Owned(o) => panic!("must not allocate for {ctx}: {expected:?} (got owned {o:?})"),
+  }
 }
 
 fn assert_esc(cow_fn: fn(&str) -> Cow<'_, str>, write_fn: fn(&str, &mut String), input: &str, expected: &str) {

@@ -53,7 +53,7 @@ impl TagAttrTrack {
     if len < self.ent_buf.len() {
       self.ent_buf[len] = c;
       self.ent_len += 1;
-      if c == b';' || (!c.is_ascii_alphanumeric() && !(len == 1 && c == b'#')) {
+      if c == b';' || !(c.is_ascii_alphanumeric() || len == 1 && c == b'#') {
         self.flush_entity();
       }
     } else {

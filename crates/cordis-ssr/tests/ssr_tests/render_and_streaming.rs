@@ -4817,7 +4817,7 @@ fn abort_signal_deregisters_wakers_on_drop_repoll_and_stream_completion() {
     let mut cx = Context::from_waker(&waker);
     loop {
       match stream.as_mut().poll_next(&mut cx) {
-        Poll::Ready(Some(Ok(_))) => continue,
+        Poll::Ready(Some(Ok(_))) => {}
         Poll::Pending if !expect_end => break,
         Poll::Ready(None) if expect_end => break,
         other => panic!("unexpected poll result (expect_end={expect_end}): {other:?}"),
@@ -5145,9 +5145,8 @@ async fn ooo_prepare_stream_enforces_max_blocking_depth_without_polling_wave_129
   // Depth 129 (129 waves: depth = 128 -> 0) fails before polling wave 129, both with default options and with max_suspense_boundaries(None).
   for opts in [no_nonce_opts(), no_nonce_opts().with_max_suspense_boundaries(None)] {
     let wave129_polled = Arc::new(AtomicBool::new(false));
-    let err = match prepare_stream_with_options(nested_blocking(128, wave129_polled.clone()), opts).await {
-      Ok(_) => panic!("wave 129 must fail with depth limit"),
-      Err(e) => e,
+    let Err(err) = prepare_stream_with_options(nested_blocking(128, wave129_polled.clone()), opts).await else {
+      panic!("wave 129 must fail with depth limit");
     };
     assert!(matches!(err, SsrError::Limit(ref m) if m.contains("depth")), "unexpected error: {err:?}");
     assert!(!wave129_polled.load(Ordering::SeqCst), "wave 129 future must never be polled");
@@ -5348,9 +5347,8 @@ async fn lifecycle_hooks_on_shell_ready_on_shell_error_on_all_ready_and_shell_ti
     tokio::time::sleep(Duration::from_millis(200)).await;
     h("p").text("never")
   });
-  let err = match prepare_stream_with_options(stalled, opts).await {
-    Ok(_) => panic!("shell_timeout must expire"),
-    Err(e) => e,
+  let Err(err) = prepare_stream_with_options(stalled, opts).await else {
+    panic!("shell_timeout must expire");
   };
   assert!(matches!(err, SsrError::Timeout(_)), "{err:?}");
   assert_eq!(shell_ready.load(Ordering::SeqCst), 0);
@@ -5940,12 +5938,14 @@ fn render_options_enum_deserialize_aliases_and_has_bootstrap() {
   ] {
     assert_eq!(serde_json::from_str::<NoncePolicy>(raw).expect(raw), expected);
   }
-  assert!(serde_json::from_str::<NoncePolicy>("\"invalid\"").is_err());
+  let err = serde_json::from_str::<NoncePolicy>("\"invalid\"").unwrap_err();
+  assert!(err.to_string().contains("invalid"), "unexpected NoncePolicy error: {err}");
 
   for (raw, expected) in [("\"fallback\"", ErrorMode::Fallback), ("\"Fallback\"", ErrorMode::Fallback), ("\"strict\"", ErrorMode::Strict), ("\"Strict\"", ErrorMode::Strict)] {
     assert_eq!(serde_json::from_str::<ErrorMode>(raw).expect(raw), expected);
   }
-  assert!(serde_json::from_str::<ErrorMode>("\"invalid\"").is_err());
+  let err = serde_json::from_str::<ErrorMode>("\"invalid\"").unwrap_err();
+  assert!(err.to_string().contains("invalid"), "unexpected ErrorMode error: {err}");
 
   for (raw, expected) in [
     ("\"out_of_order\"", StreamingMode::OutOfOrder),
@@ -5959,7 +5959,8 @@ fn render_options_enum_deserialize_aliases_and_has_bootstrap() {
   ] {
     assert_eq!(serde_json::from_str::<StreamingMode>(raw).expect(raw), expected);
   }
-  assert!(serde_json::from_str::<StreamingMode>("\"invalid\"").is_err());
+  let err = serde_json::from_str::<StreamingMode>("\"invalid\"").unwrap_err();
+  assert!(err.to_string().contains("invalid"), "unexpected StreamingMode error: {err}");
 
   assert!(!RenderOptions::new().has_bootstrap());
   assert!(!RenderOptions::new().with_bootstrap_script_content("").has_bootstrap());
@@ -6479,8 +6480,8 @@ async fn ppr_prerender_serialize_and_resume_end_to_end() {
   let bytes = state.to_bytes().expect("to_bytes");
   let restored = PostponedState::from_bytes(&bytes).expect("from_bytes");
   assert_eq!(restored.slots().len(), 2);
-  assert_eq!(restored.slot(0).map(|s| s.key()), Some("cart"));
-  assert_eq!(restored.slot(1).map(|s| s.key()), Some("recs"));
+  assert_eq!(restored.slot(0).map(PostponedSlot::key), Some("cart"));
+  assert_eq!(restored.slot(1).map(PostponedSlot::key), Some("recs"));
   assert!(restored.slot(2).is_none());
   let idx = restored.build_slot_index();
   assert_eq!(idx.get("cart").copied(), Some(0));
@@ -8869,11 +8870,11 @@ async fn island_modulepreload_scoping_in_order_suspense_and_inert_template() {
 #[tokio::test]
 async fn render_options_validate_nonce_and_typed_chunk_fast_path_and_fallback() {
   // 1. RenderOptions::validate_nonce fail-closed contract.
-  assert!(RenderOptions::new().validate_nonce().is_err());
-  assert!(RenderOptions::new().with_nonce("bad nonce!").validate_nonce().is_err());
+  assert_eq!(RenderOptions::new().validate_nonce(), Err(SsrError::from("missing CSP nonce for NoncePolicy::PerRequest")));
+  assert_eq!(RenderOptions::new().with_nonce("bad nonce!").validate_nonce(), Err(SsrError::from("invalid CSP nonce")));
   assert_eq!(RenderOptions::new().with_nonce("valid_Nonce-123").validate_nonce().unwrap(), Some("valid_Nonce-123"));
   assert_eq!(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).validate_nonce().unwrap(), None);
-  assert!(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("bad nonce!").validate_nonce().is_err());
+  assert_eq!(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("bad nonce!").validate_nonce(), Err(SsrError::from("invalid CSP nonce")));
   assert_eq!(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("explicit-ok").validate_nonce().unwrap(), Some("explicit-ok"));
 
   // 2. Html::TypedChunk CLEAN parity across sync, OOO, and InOrder + safe fallback inside <svg>/<script> and dirty </template> escaping.
@@ -8987,7 +8988,7 @@ async fn island_preload_suppressed_in_rawtext_and_comments_across_blocking_in_or
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 #[tokio::test]
 async fn in_order_pre_flush_fast_slot_preserves_rawtext_and_comment_scanner_state() {
   for (label, opener, closer) in [("textarea", "<textarea>open", "</textarea>"), ("script", "<script>const x = 1;", "</script>"), ("comment", "<!-- open comment", "-->")] {
@@ -9065,7 +9066,10 @@ async fn ppr_in_order_error_fallback_scripts_require_and_inject_nonce() {
   let state = prerender(script_fb_tree).await.expect("prerender script fallback");
   let missing =
     prepare_resume(&state, PostponedSlots::new().try_insert("s", async { Err::<Html, SsrError>(SsrError::Deferred("boom".into())) }), RenderOptions::new().with_streaming_mode(StreamingMode::InOrder));
-  assert!(missing.is_err(), "InOrder PPR resume with script error fallback must reject missing per-request nonce");
+  let Err(err) = missing else {
+    panic!("InOrder PPR resume with script error fallback must reject missing per-request nonce");
+  };
+  assert_eq!(err, SsrError::from("missing CSP nonce for NoncePolicy::PerRequest"));
 
   let with_nonce = prepare_resume(
     &state,
@@ -9088,15 +9092,14 @@ async fn ppr_in_order_error_fallback_scripts_require_and_inject_nonce() {
   // 2. Error fallback with an island also requires a per-request nonce in InOrder PPR resume.
   let island_fb_tree = document("en", h("head"), h("body").child(postpone_with_fallback("s", h("span").text("loading"), Some(make_island("ErrWidget", Some(ClientDirective::Load))))));
   let island_state = prerender(island_fb_tree).await.expect("prerender island fallback");
-  assert!(
-    prepare_resume(
-      &island_state,
-      PostponedSlots::new().try_insert("s", async { Err::<Html, SsrError>(SsrError::Deferred("boom".into())) }),
-      RenderOptions::new().with_streaming_mode(StreamingMode::InOrder),
-    )
-    .is_err(),
-    "InOrder PPR resume with island error fallback must reject missing per-request nonce"
-  );
+  let Err(err) = prepare_resume(
+    &island_state,
+    PostponedSlots::new().try_insert("s", async { Err::<Html, SsrError>(SsrError::Deferred("boom".into())) }),
+    RenderOptions::new().with_streaming_mode(StreamingMode::InOrder),
+  ) else {
+    panic!("InOrder PPR resume with island error fallback must reject missing per-request nonce");
+  };
+  assert_eq!(err, SsrError::from("missing CSP nonce for NoncePolicy::PerRequest"));
 
   // 3. Plain-HTML error fallback still resumes without a nonce in InOrder mode.
   let plain_fb_tree = document("en", h("head"), h("body").child(postpone_with_fallback("s", h("span").text("loading"), Some(h("p").text("plain err")))));
@@ -9796,11 +9799,18 @@ async fn insights_scanner_nonce_head_swaps_late_meta_and_lifecycle() {
 
   // 5. Invalid CSP nonce fails closed across blocking, sync OOO, InOrder, and PPR resume.
   let bad_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("bad nonce!");
-  assert!(render_to_string_with_options(h("p").text("x"), &bad_opts).await.is_err(), "blocking must reject invalid nonce");
-  assert!(drain_html_stream(render_stream_with_options(h("p").text("x"), bad_opts.clone())).await.is_err(), "sync OOO must reject invalid nonce");
-  assert!(drain_html_stream(render_stream_with_options(h("p").text("x"), bad_opts.clone().with_streaming_mode(StreamingMode::InOrder))).await.is_err(), "InOrder must reject invalid nonce");
+  assert_eq!(render_to_string_with_options(h("p").text("x"), &bad_opts).await, Err(SsrError::from("invalid CSP nonce")), "blocking must reject invalid nonce");
+  assert_eq!(drain_html_stream(render_stream_with_options(h("p").text("x"), bad_opts.clone())).await, Err(SsrError::from("invalid CSP nonce")), "sync OOO must reject invalid nonce");
+  assert_eq!(
+    drain_html_stream(render_stream_with_options(h("p").text("x"), bad_opts.clone().with_streaming_mode(StreamingMode::InOrder))).await,
+    Err(SsrError::from("invalid CSP nonce")),
+    "InOrder must reject invalid nonce"
+  );
   let ppr = prerender(h("div").child(suspense("fb", async { h("p").text("ok") }))).await.expect("prerender");
-  assert!(prepare_resume(&ppr, PostponedSlots::new(), bad_opts).is_err(), "PPR resume must reject invalid nonce");
+  let Err(err) = prepare_resume(&ppr, PostponedSlots::new(), bad_opts) else {
+    panic!("PPR resume must reject invalid nonce");
+  };
+  assert_eq!(err, SsrError::from("invalid CSP nonce"));
 
   // 6. InOrder mode defers inline head swaps inside <svg> until back in safe HTML context.
   let (open_svg, wait_svg) = make_gate();
@@ -9872,6 +9882,6 @@ async fn insights_scanner_nonce_head_swaps_late_meta_and_lifecycle() {
   assert_eq!((sh.load(Ordering::SeqCst), al.load(Ordering::SeqCst), er.load(Ordering::SeqCst), she.load(Ordering::SeqCst)), (1, 1, 0, 0));
 
   let err_opts = ok_opts.with_nonce("bad nonce!");
-  assert!(render_to_string_with_options(h("p").text("bad"), &err_opts).await.is_err());
+  assert_eq!(render_to_string_with_options(h("p").text("bad"), &err_opts).await, Err(SsrError::from("invalid CSP nonce")));
   assert_eq!((sh.load(Ordering::SeqCst), al.load(Ordering::SeqCst), er.load(Ordering::SeqCst), she.load(Ordering::SeqCst)), (1, 1, 1, 1));
 }
