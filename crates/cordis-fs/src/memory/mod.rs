@@ -205,7 +205,10 @@ struct Entry {
 }
 impl Entry {
   fn dir(now: i64) -> Self {
-    Self { kind: EntryKind::Dir, meta: Meta::new(now, 0o755) }
+    Self::dir_with_mode(now, 0o755)
+  }
+  fn dir_with_mode(now: i64, mode: u32) -> Self {
+    Self { kind: EntryKind::Dir, meta: Meta::new(now, mode & 0o7777) }
   }
   fn file(data: Vec<u8>, quota: Arc<MemoryQuota>, now: i64, mode: u32, version: u64) -> Self {
     Self::file_arc(Arc::new(data), quota, Meta::new(now, mode), version)
@@ -278,9 +281,12 @@ impl RootStore {
     prev
   }
   fn insert_dir(&mut self, quota: &MemoryQuota, key: String, now: i64, url: &Url) -> FsResult<()> {
+    self.insert_dir_with_mode(quota, key, now, None, url)
+  }
+  fn insert_dir_with_mode(&mut self, quota: &MemoryQuota, key: String, now: i64, mode: Option<u32>, url: &Url) -> FsResult<()> {
     quota.entries.reserve(1, url)?;
     self.touch_parent(&key, now);
-    self.insert(key, Entry::dir(now));
+    self.insert(key, Entry::dir_with_mode(now, mode.unwrap_or(0o755)));
     Ok(())
   }
   fn remove(&mut self, key: &str) -> Option<Entry> {

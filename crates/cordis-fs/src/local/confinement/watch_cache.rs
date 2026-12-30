@@ -11,6 +11,10 @@ pub(super) fn mark_watch_dirty(state: &AtomicU64) {
   let _ = state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| Some(s.wrapping_add(WATCH_GEN_STEP) | WATCH_DIRTY));
 }
 #[inline]
+pub(super) fn mark_watch_detached(state: &AtomicU64) {
+  let _ = state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| Some((s.wrapping_add(WATCH_GEN_STEP) & !WATCH_ACTIVE) | WATCH_DIRTY));
+}
+#[inline]
 pub(super) fn mark_watch_evicted(state: &AtomicU64) {
   let _ = state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| Some((s.wrapping_add(WATCH_GEN_STEP) & !WATCH_ACTIVE) | WATCH_DIRTY | WATCH_EVICTED));
 }
@@ -348,31 +352,47 @@ impl RootCache {
     dir.touch();
     Some(dir)
   }
-  pub(super) fn insert(&self, root: PathBuf, dir: Arc<ConfinedDir>) {
+  pub(super) fn insert(&self, root: PathBuf, dir: Arc<ConfinedDir>) -> Arc<ConfinedDir> {
     dir.referenced.store(false, Ordering::Relaxed);
     if let Some((ref pinned_path, ref slot)) = self.pinned
       && pinned_path.as_ref() == root.as_path()
+      && slot.set(Arc::clone(&dir)).is_err()
+      && let Some(existing) = slot.get()
+      && !existing.is_evicted()
     {
-      let _ = slot.set(Arc::clone(&dir));
+      dir.detach_watch();
+      return Arc::clone(existing);
     }
+    let is_active_pinned = |d: &Arc<ConfinedDir>| self.pinned.as_ref().and_then(|(_, slot)| slot.get()).is_some_and(|p| Arc::ptr_eq(p, d) && !p.is_evicted());
     let (ref mut map, ref mut order) = *write(&self.inner);
     if let Some(slot) = map.get_mut(root.as_path()) {
-      let prev = std::mem::replace(slot, dir);
+      if is_active_pinned(slot) {
+        dir.detach_watch();
+        return Arc::clone(slot);
+      }
+      let prev = std::mem::replace(slot, Arc::clone(&dir));
       prev.detach_watch();
-      return;
+      return dir;
     }
-    while map.len() >= ROOT_CACHE_MAX {
+    let mut scanned = 0usize;
+    let max_scans = order.len().saturating_mul(2);
+    while map.len() >= ROOT_CACHE_MAX && scanned < max_scans {
       let Some(key) = order.pop_front() else { break };
-      if map.get(key.as_ref()).is_some_and(|d| d.referenced.swap(false, Ordering::Relaxed)) {
-        order.push_back(key);
-      } else if let Some(evicted) = map.remove(key.as_ref()) {
-        evicted.detach_watch();
+      if let Some(d) = map.get(key.as_ref()) {
+        if is_active_pinned(d) || d.referenced.swap(false, Ordering::Relaxed) {
+          order.push_back(key);
+          scanned += 1;
+        } else if let Some(evicted) = map.remove(key.as_ref()) {
+          evicted.detach_watch();
+          scanned = 0;
+        }
       }
     }
     let key: Arc<Path> = Arc::from(root.into_boxed_path());
     order.push_back(Arc::clone(&key));
-    map.insert(key, dir);
+    map.insert(key, Arc::clone(&dir));
     self.count.store(map.len(), Ordering::Relaxed);
+    dir
   }
   pub(in crate::local) fn invalidate_path(&self, mutated: &Path) {
     let has_pinned = self.pinned.as_ref().is_some_and(|(_, slot)| slot.get().is_some());

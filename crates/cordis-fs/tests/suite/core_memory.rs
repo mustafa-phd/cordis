@@ -2551,12 +2551,13 @@ async fn temp_file_persist_and_noclobber_memory() {
   assert_eq!(scoped.read_text(&self_nc_url).await.unwrap(), "stay-2");
   scoped.remove(&self_nc_url).await.unwrap();
 
-  // 3. persist_noclobber() rejects existing destination without clobbering and retains TempFile for retry.
+  // 3. persist_noclobber() fails closed with NotSupported on MemoryFs (which does not support hard_link)
+  //    without clobbering existing destination or creating a new file, retaining TempFile in PersistError.
   let tf_nc = scoped.temp_file("memory:///sandbox/nc-").await.unwrap();
   let nc_tmp_url = tf_nc.url().clone();
   tf_nc.write("new-payload").await.unwrap();
   let err: PersistError = tf_nc.persist_noclobber(&dest).await.unwrap_err();
-  assert_eq!(err.error.code, FsErrorCode::AlreadyExists);
+  assert_eq!(err.error.code, FsErrorCode::NotSupported);
   assert!(err.to_string().contains(nc_tmp_url.as_str()));
   assert!(err.source().is_some());
   assert_eq!(scoped.read_text(&dest).await.unwrap(), "overwritten", "destination must not be clobbered");
@@ -2564,11 +2565,14 @@ async fn temp_file_persist_and_noclobber_memory() {
   assert_eq!(err.file.read_text().await.unwrap(), "new-payload");
 
   let fresh = scoped.resolve("memory:///sandbox/fresh.txt").unwrap();
-  assert_eq!(err.file.persist_noclobber(&fresh).await.unwrap(), fresh);
+  let err2 = err.file.persist_noclobber(&fresh).await.unwrap_err();
+  assert_eq!(err2.error.code, FsErrorCode::NotSupported);
+  assert!(!scoped.exists(&fresh).await.unwrap(), "fail-closed persist_noclobber must leave target untouched");
+  assert_eq!(err2.file.persist(&fresh).await.unwrap(), fresh);
   assert!(!scoped.exists(&nc_tmp_url).await.unwrap());
   assert_eq!(scoped.read_text(&fresh).await.unwrap(), "new-payload");
 
-  // 4. Cross-mount persist() and persist_noclobber() (memory: -> mem2:).
+  // 4. Cross-mount persist() succeeds via destination staging; persist_noclobber() fails closed when dest lacks hard_link.
   let tf_xm = fs.temp_file("memory:///sandbox/xm-").await.unwrap();
   let xm_tmp_url = tf_xm.url().clone();
   tf_xm.write("cross-mount-1").await.unwrap();
@@ -2580,13 +2584,13 @@ async fn temp_file_persist_and_noclobber_memory() {
   let tf_xm_nc = fs.temp_file("memory:///sandbox/xm-nc-").await.unwrap();
   let xm_nc_tmp_url = tf_xm_nc.url().clone();
   tf_xm_nc.write("cross-mount-2").await.unwrap();
-  let xm_err = tf_xm_nc.persist_noclobber(&xm_dest).await.unwrap_err();
-  assert_eq!(xm_err.error.code, FsErrorCode::AlreadyExists);
-  assert_eq!(fs.read_text(&xm_dest).await.unwrap(), "cross-mount-1");
   let xm_dest2 = fs.resolve("mem2:///dest/committed-2.txt").unwrap();
-  assert_eq!(xm_err.file.persist_noclobber(&xm_dest2).await.unwrap(), xm_dest2);
+  let xm_err = tf_xm_nc.persist_noclobber(&xm_dest2).await.unwrap_err();
+  assert_eq!(xm_err.error.code, FsErrorCode::NotSupported);
+  assert!(!fs.exists(&xm_dest2).await.unwrap());
+  assert!(fs.exists(&xm_nc_tmp_url).await.unwrap());
+  drop(xm_err);
   assert!(!fs.exists(&xm_nc_tmp_url).await.unwrap());
-  assert_eq!(fs.read_text(&xm_dest2).await.unwrap(), "cross-mount-2");
 
   // 5. Confinement boundary rejection and automatic drop cleanup on PersistError conversion/drop.
   let tf_deny = scoped.temp_file("memory:///sandbox/deny-").await.unwrap();

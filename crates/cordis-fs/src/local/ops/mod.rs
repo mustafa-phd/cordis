@@ -259,9 +259,35 @@ pub(in crate::local) fn walk_missing_ancestors<'a>(start: &'a Path, url: &Url) -
   }
   Ok((cur, missing))
 }
-pub(in crate::local) fn mkdir_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, recursive: bool, url: &Url) -> FsResult<()> {
+fn create_dir_with_mode(dir: &CapDir, name: &OsStr, mode: Option<u32>) -> io::Result<()> {
+  #[cfg(unix)]
+  if let Some(m) = mode {
+    use cap_std::fs::DirBuilderExt as _;
+    let mut b = cap_std::fs::DirBuilder::new();
+    b.mode(m & 0o7777);
+    return dir.create_dir_with(name, &b);
+  }
+  #[cfg(not(unix))]
+  let _ = mode;
+  dir.create_dir(name)
+}
+pub(in crate::local) fn mkdir_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, recursive: bool, mode: Option<u32>, url: &Url) -> FsResult<()> {
   let Some(rp) = root else {
-    return (if recursive { std::fs::create_dir_all(path) } else { std::fs::create_dir(path) }).map_err(|e| io_err(e, url, Op::Other));
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::DirBuilderExt as _;
+      let mut b = std::fs::DirBuilder::new();
+      b.recursive(recursive);
+      if let Some(m) = mode {
+        b.mode(m & 0o7777);
+      }
+      return b.create(path).map_err(|e| io_err(e, url, Op::Other));
+    }
+    #[cfg(not(unix))]
+    {
+      let _ = mode;
+      return (if recursive { std::fs::create_dir_all(path) } else { std::fs::create_dir(path) }).map_err(|e| io_err(e, url, Op::Other));
+    }
   };
   let (rel, me) = (clean_rel(rp, path, url)?, |e| err_for(true, e, url, Op::Other));
   let dir = match get_or_open_root(cache, rp, url, Op::Other) {
@@ -273,7 +299,7 @@ pub(in crate::local) fn mkdir_sync(path: &Path, root: Option<&Path>, cache: Opti
       if !missing.is_empty() {
         let base_dir = open_dir_nofollow(cur).map_err(me)?;
         missing.reverse();
-        (if recursive { walk_dirs_nofollow(base_dir, &missing, Some(None)).map(|_| ()) } else { base_dir.create_dir(missing[0]) }).map_err(me)?;
+        (if recursive { walk_dirs_nofollow(base_dir, &missing, Some(mode)).map(|_| ()) } else { create_dir_with_mode(&base_dir, missing[0], mode) }).map_err(me)?;
       }
       let d = CapHandle::Cached(get_or_open_root(cache, rp, url, Op::Other)?);
       if rel.as_os_str().is_empty() {
@@ -285,13 +311,33 @@ pub(in crate::local) fn mkdir_sync(path: &Path, root: Option<&Path>, cache: Opti
   };
   let comps: Vec<&OsStr> = rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s) } else { None }).collect();
   if recursive {
-    return walk_dirs_nofollow_ref(&dir, &comps, Some(None)).map(|_| ()).map_err(me);
+    return walk_dirs_nofollow_ref(&dir, &comps, Some(mode)).map(|_| ()).map_err(me);
   }
   let (&leaf, parents) = comps.split_last().ok_or_else(|| fserr(FsErrorCode::AlreadyExists, url, "already exists"))?;
   let par = walk_dirs_nofollow_ref(&dir, parents, None).map_err(me)?.map_or(dir, CapHandle::Owned);
   let is_sym = || par.symlink_metadata(leaf).is_ok_and(|m| m.file_type().is_symlink());
   ensure(!is_sym(), || denied(url, "symlink component rejected"))?;
-  par.create_dir(leaf).map_err(|e| if e.kind() == ErrorKind::AlreadyExists && is_sym() { denied(url, "symlink component rejected") } else { me(e) })
+  create_dir_with_mode(&par, leaf, mode).map_err(|e| if e.kind() == ErrorKind::AlreadyExists && is_sym() { denied(url, "symlink component rejected") } else { me(e) })
+}
+pub(in crate::local) fn sync_parent_dir_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url) -> FsResult<()> {
+  #[cfg(unix)]
+  {
+    let target = Target::open(path, root, cache, url, Op::Mut, true, false)?;
+    if target.is_root {
+      let _ = cordis_integrity::fs_confinement::sync_dir(&target.handle);
+      return Ok(());
+    }
+    if let Some(rel_parent) = target.rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+      if let Ok(dir) = reopen_rel_dir(&target.handle, rel_parent, false) {
+        let _ = cordis_integrity::fs_confinement::sync_dir(&dir);
+      }
+    } else {
+      let _ = cordis_integrity::fs_confinement::sync_dir(&target.handle);
+    }
+  }
+  #[cfg(not(unix))]
+  let _ = (path, root, cache, url);
+  Ok(())
 }
 pub(in crate::local) fn rename_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, require_dir: bool) -> FsResult<()> {
   let (mut sc, mut dc) = Target::open_pair(src, dst, cache, Op::DirMut, true)?;

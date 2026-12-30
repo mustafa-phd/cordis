@@ -159,6 +159,10 @@ impl TempFile {
   }
   /// Atomically persists the temporary file to `dest`, replacing an existing file.
   ///
+  /// On cross-device moves, stages a private sibling file in `dest`'s parent
+  /// directory, flushes data with `sync_data`, preserves the file mode, and
+  /// commits atomically with `rename`.
+  ///
   /// On failure, returns [`PersistError`] containing the error and the armed
   /// [`TempFile`] so the caller can retry or drop it for automatic cleanup.
   pub async fn persist(mut self, dest: impl Into<PathInput>) -> Result<Url, PersistError> {
@@ -170,15 +174,23 @@ impl TempFile {
       self.0.armed = false;
       return Ok(target);
     }
-    match self.0.fs.rename(&self.0.url, &target).await {
+    match self.0.fs.rename_same_mount(&self.0.url, &target).await {
       Ok(()) => {
         self.0.armed = false;
+        self.0.fs.sync_parent_dir_best_effort(&target).await;
         Ok(target)
       }
+      Err(err) if err.code == FsErrorCode::CrossesDevices => self.persist_cross_device(target, false).await,
       Err(error) => Err(PersistError { error, file: self }),
     }
   }
   /// Atomically persists the temporary file to `dest` without overwriting an existing entry.
+  ///
+  /// On cross-device moves, stages a private sibling file in `dest`'s parent
+  /// directory, flushes data with `sync_data`, preserves the file mode, and
+  /// publishes atomically via `hard_link`. Fails closed with
+  /// [`FsErrorCode::NotSupported`] if the destination filesystem does not
+  /// support `hard_link`.
   ///
   /// Fails with [`FsErrorCode::AlreadyExists`] if `dest` already exists. On
   /// failure, returns [`PersistError`] containing the error and the armed
@@ -196,40 +208,128 @@ impl TempFile {
       Ok(()) => {
         self.0.armed = false;
         let _ = self.0.fs.remove_with(&self.0.url, RemoveOptions { recursive: false, force: true }).await;
+        self.0.fs.sync_parent_dir_best_effort(&target).await;
         Ok(target)
       }
-      Err(err) if matches!(err.code, FsErrorCode::NotSupported | FsErrorCode::CrossesDevices) => self.persist_noclobber_fallback(target).await,
+      Err(err) if err.code == FsErrorCode::CrossesDevices => self.persist_cross_device(target, true).await,
       Err(error) => Err(PersistError { error, file: self }),
     }
   }
-  async fn persist_noclobber_fallback(mut self, target: Url) -> Result<Url, PersistError> {
-    let dst = match self.0.fs.open(&target, OpenOptions { write: true, create_new: true, ..Default::default() }).await {
+  async fn persist_cross_device(mut self, target: Url, noclobber: bool) -> Result<Url, PersistError> {
+    let Some((dest_parent, _, trailing)) = crate::path::split_parent_leaf(&target) else {
+      return Err(PersistError { error: inv_path(&target, format!("missing parent for {target}")), file: self });
+    };
+    if trailing {
+      return Err(PersistError { error: fserr(FsErrorCode::IsADirectory, &target, "expected file"), file: self });
+    }
+    let dest_supports_open = match self.0.fs.check_cross_device_persist(&self.0.url, &target, noclobber) {
+      Ok(open) => open,
+      Err(error) => return Err(PersistError { error, file: self }),
+    };
+    let src_mode = match self.0.fs.lstat(&self.0.url).await {
+      Ok(st) => st.mode.map(|m| m & 0o7777).unwrap_or(0o600),
+      Err(e) if e.code == FsErrorCode::NotSupported => 0o600,
+      Err(error) => return Err(PersistError { error, file: self }),
+    };
+    let stage_prefix = match super::join_child_url(&dest_parent, ".cordis-persist-") {
+      Ok(u) => u,
+      Err(error) => return Err(PersistError { error, file: self }),
+    };
+    let staged = match self.0.fs.temp_file(stage_prefix).await {
       Ok(file) => file,
       Err(error) => return Err(PersistError { error, file: self }),
     };
-    if let Err(error) = self.copy_staged_to(&dst, &target).await {
-      let _ = dst.close().await;
-      let _ = self.0.fs.remove_with(&target, RemoveOptions { recursive: false, force: true }).await;
+    let mut staged_dev_ino = None;
+    if let Err(error) = self.copy_and_sync_to_staged(&staged, src_mode, dest_supports_open, &mut staged_dev_ino).await {
+      cleanup_staged(staged, staged_dev_ino).await;
       return Err(PersistError { error, file: self });
     }
-    self.0.armed = false;
-    let _ = self.0.fs.remove_with(&self.0.url, RemoveOptions { recursive: false, force: true }).await;
-    Ok(target)
-  }
-  async fn copy_staged_to(&self, dst: &OpenedFile, target: &Url) -> FsResult<()> {
-    let mut rd = self.0.fs.open_read(&self.0.url, None, None)?.await?;
-    let mut offset = 0u64;
-    while let Some(chunk) = rd.stream.next().await.transpose()? {
-      let mut pos = 0usize;
-      while pos < chunk.len() {
-        let n = dst.write_at(offset, &chunk[pos..]).await?;
-        ensure(n > 0, || fserr(FsErrorCode::Unknown, target, "short write while persisting temporary file"))?;
-        pos += n;
-        offset += n as u64;
+    let commit = if noclobber { self.0.fs.hard_link(staged.url(), &target).await } else { self.0.fs.rename_same_mount(staged.url(), &target).await };
+    match commit {
+      Ok(()) => {
+        if noclobber {
+          cleanup_staged(staged, staged_dev_ino).await;
+        } else {
+          let _ = staged.keep();
+        }
+        self.0.armed = false;
+        let _ = self.0.fs.remove_with(&self.0.url, RemoveOptions { recursive: false, force: true }).await;
+        self.0.fs.sync_parent_dir_best_effort(&target).await;
+        Ok(target)
       }
+      Err(error) => {
+        cleanup_staged(staged, staged_dev_ino).await;
+        Err(PersistError { error, file: self })
+      }
+    }
+  }
+  async fn copy_and_sync_to_staged(&self, staged: &TempFile, src_mode: u32, dest_supports_open: bool, staged_dev_ino: &mut Option<(u64, u64)>) -> FsResult<()> {
+    if !dest_supports_open {
+      let rd = self.0.fs.open_read(&self.0.url, None, None)?.await?;
+      #[cfg(unix)]
+      let mode = Some(src_mode);
+      #[cfg(not(unix))]
+      let mode = {
+        let _ = src_mode;
+        None
+      };
+      self.0.fs.write_file_with(staged.url(), WriteSource::Stream(rd.stream), crate::WriteOptions { mode, sync: true, ..Default::default() }).await?;
+      return Ok(());
+    }
+    let dst = self.0.fs.open(staged.url(), OpenOptions { write: true, truncate: true, ..Default::default() }).await?;
+    if let Ok(st) = dst.stat().await
+      && let (Some(dev), Some(ino)) = (st.dev, st.ino)
+    {
+      *staged_dev_ino = Some((dev, ino));
+    }
+    let res = async {
+      let mut rd = self.0.fs.open_read(&self.0.url, None, None)?.await?;
+      let mut offset = 0u64;
+      while let Some(chunk) = rd.stream.next().await.transpose()? {
+        let mut pos = 0usize;
+        while pos < chunk.len() {
+          let n = dst.write_at(offset, &chunk[pos..]).await?;
+          ensure(n > 0, || fserr(FsErrorCode::Unknown, staged.url(), "short write while persisting temporary file"))?;
+          pos += n;
+          offset += n as u64;
+        }
+      }
+      #[cfg(unix)]
+      match dst.set_permissions(src_mode).await {
+        Ok(()) => {}
+        Err(e) if e.code == FsErrorCode::NotSupported => match self.0.fs.set_permissions(staged.url(), src_mode).await {
+          Ok(()) => {}
+          Err(e2) if e2.code == FsErrorCode::NotSupported => {}
+          Err(e2) => return Err(e2),
+        },
+        Err(e) => return Err(e),
+      }
+      #[cfg(not(unix))]
+      let _ = src_mode;
+      dst.sync_data().await?;
+      Ok(())
+    }
+    .await;
+    if let Err(err) = res {
+      let _ = dst.close().await;
+      return Err(err);
     }
     dst.close().await
   }
+}
+
+async fn cleanup_staged(staged: TempFile, expected_dev_ino: Option<(u64, u64)>) {
+  #[cfg(unix)]
+  if let Some((dev, ino)) = expected_dev_ino
+    && let Ok(st) = staged.fs().lstat(staged.url()).await
+    && (st.dev != Some(dev) || st.ino != Some(ino))
+  {
+    let _ = staged.keep();
+    return;
+  }
+  #[cfg(not(unix))]
+  let _ = expected_dev_ino;
+  let _ = staged.close().await;
 }
 impl fmt::Debug for TempFile {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
