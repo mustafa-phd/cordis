@@ -394,11 +394,7 @@ impl futures_util::Stream for MemoryWalkState {
       match this.driver.next_entry_sync(&mut backend) {
         Ok(Some(entry)) => this.batch.push_back(Ok(entry)),
         Ok(None) => break,
-        Err(e) => {
-          this.driver.mark_done();
-          this.batch.push_back(Err(e));
-          break;
-        }
+        Err(e) => this.batch.push_back(Err(e)),
       }
     }
     Poll::Ready(this.batch.pop_front())

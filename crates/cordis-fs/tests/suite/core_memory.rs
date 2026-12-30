@@ -2613,3 +2613,75 @@ async fn temp_file_persist_and_noclobber_memory() {
   }
   assert!(!scoped.exists(&deny_nc_url).await.unwrap(), "dropping PersistError must clean up temp file");
 }
+
+#[test]
+fn walk_options_max_open_defaults_clamping_and_serde() {
+  let defaults = WalkOptions::default();
+  assert_eq!(defaults.max_open, 10);
+  assert_eq!(WalkOptions::default().max_open(0).max_open, 1);
+  assert_eq!(WalkOptions::default().max_open(4).max_open, 4);
+  assert_ne!(WalkOptions::default().max_open(4), defaults);
+  assert!(format!("{:?}", WalkOptions::default().max_open(4)).contains("max_open: 4"));
+  let parsed: WalkOptions = serde_json::from_str("{}").unwrap();
+  assert_eq!(parsed.max_open, 10);
+  let custom: WalkOptions = serde_json::from_str(r#"{"max_open":4}"#).unwrap();
+  assert_eq!(custom.max_open, 4);
+  assert_eq!(serde_json::from_str::<WalkOptions>(&serde_json::to_string(&custom).unwrap()).unwrap().max_open, 4);
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn walk_continues_on_nonfatal_errors_in_memory_and_fs_backend() {
+  struct FailSubdirProvider {
+    inner: MemoryFs,
+    fail_segment: String,
+  }
+  impl FsProvider for FailSubdirProvider {
+    fn supported_ops(&self) -> cordis_fs::SupportedOps {
+      self.inner.supported_ops()
+    }
+    fn capabilities(&self) -> cordis_fs::Capabilities {
+      self.inner.capabilities()
+    }
+    fn readdir(&self, url: Url, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::DirEntryStream>> {
+      if url.path().trim_end_matches('/').ends_with(&format!("/{}", self.fail_segment)) {
+        return Box::pin(std::future::ready(Err(cordis_fs::FsError::new(FsErrorCode::PermissionDenied, Some(url), "injected permission denied"))));
+      }
+      self.inner.readdir(url, ctx)
+    }
+    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::Stats>> {
+      self.inner.stat(url, follow, ctx)
+    }
+    fn mkdir(&self, url: Url, recursive: bool, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<()>> {
+      self.inner.mkdir(url, recursive, ctx)
+    }
+    fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::WriteResult>> {
+      self.inner.write_bytes(url, data, opts, ctx)
+    }
+  }
+
+  // 1. FsWalkBackend (provider without custom walk()) continues after per-directory error.
+  let fs = Fs::new();
+  let _g = fs.mount("custom:", Arc::new(FailSubdirProvider { inner: MemoryFs::new(), fail_segment: "b_denied".into() })).unwrap();
+  mkdirs(&fs, &["custom:///root/a_good", "custom:///root/b_denied", "custom:///root/c_good"]).await;
+  writes(&fs, &[("custom:///root/a_good/1.txt", "1"), ("custom:///root/b_denied/hidden.txt", "x"), ("custom:///root/c_good/2.txt", "2")]).await;
+  let items: Vec<_> = fs.walk("custom:///root/").collect().await;
+  let errs: Vec<_> = items.iter().filter_map(|r| r.as_ref().err()).collect();
+  let ok_rels: Vec<&str> = items.iter().filter_map(|r| r.as_ref().ok().map(|e| e.relative_path.as_str())).collect();
+  assert_eq!(errs.len(), 1);
+  assert_eq!(errs[0].code, FsErrorCode::PermissionDenied);
+  assert_eq!(errs[0].url().map(Url::as_str), Some("custom:///root/b_denied/"));
+  assert!(ok_rels.contains(&"a_good/1.txt") && ok_rels.contains(&"c_good/2.txt"));
+
+  // 2. MemoryFs continues after a per-entry symlink loop error and still yields sibling entries.
+  let mem_fs = mounted_mem();
+  mkdirs(&mem_fs, &["memory:///w/a_dir", "memory:///w/z_good"]).await;
+  writes(&mem_fs, &[("memory:///w/z_good/ok.txt", "ok")]).await;
+  mem_fs.symlink("b_loop", "memory:///w/a_loop").await.unwrap();
+  mem_fs.symlink("a_loop", "memory:///w/b_loop").await.unwrap();
+  let mem_items: Vec<_> = mem_fs.walk_with("memory:///w/", WalkOptions { follow_symlinks: true, ..Default::default() }).collect().await;
+  let mem_errs: Vec<_> = mem_items.iter().filter_map(|r| r.as_ref().err()).collect();
+  let mem_ok: Vec<&str> = mem_items.iter().filter_map(|r| r.as_ref().ok().map(|e| e.relative_path.as_str())).collect();
+  assert!(!mem_errs.is_empty(), "expected symlink loop errors");
+  assert!(mem_ok.contains(&"z_good/ok.txt"), "expected sibling entry after non-fatal errors, got {mem_ok:?}");
+}
