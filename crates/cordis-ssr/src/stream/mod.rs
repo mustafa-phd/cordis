@@ -109,8 +109,8 @@ pub(super) fn check_max_bytes(total: usize, max_bytes: Option<usize>) -> Result<
 pub(super) fn check_aborted(sig: Option<&AbortSignal>) -> Result<(), SsrError> {
   if sig.is_some_and(AbortSignal::is_aborted) { Err(SsrError::Aborted) } else { Ok(()) }
 }
-pub(super) fn valid_nonce(nonce: Option<&str>) -> Option<&str> {
-  require_script_nonce(nonce, NoncePolicy::Disabled).ok().flatten()
+pub(super) fn validate_opt_nonce(nonce: Option<&str>) -> Result<Option<&str>, SsrError> {
+  require_script_nonce(nonce, NoncePolicy::Disabled)
 }
 
 #[derive(Default)]
@@ -149,6 +149,17 @@ impl StreamCore {
       Some(s) => WalkBudget::with_scanner(self.emitted_bytes.saturating_add(extra_base), self.opts.max_output_bytes, self.opts.max_suspense_boundaries, *s),
       None => self.budget(extra_base),
     }
+  }
+  pub(super) fn take_late_meta_nodes(&self) -> Vec<Html> {
+    let (redir, not_found) = self.opts.response.take_late_signals();
+    let mut nodes = Vec::new();
+    if let Some(loc) = redir {
+      nodes.push(Html::Element("meta", vec![(Cow::Borrowed("http-equiv"), Cow::Borrowed("refresh")), (Cow::Borrowed("content"), Cow::Owned(format!("0;url={loc}")))], Vec::new()));
+    }
+    if not_found {
+      nodes.push(Html::Element("meta", vec![(Cow::Borrowed("name"), Cow::Borrowed("robots")), (Cow::Borrowed("content"), Cow::Borrowed("noindex"))], Vec::new()));
+    }
+    nodes
   }
   fn account_bytes(&mut self, n: usize) -> Result<(), SsrError> {
     self.emitted_bytes = self.emitted_bytes.saturating_add(n);
@@ -340,7 +351,18 @@ pub async fn render_to_string(html: Html) -> String {
   render_to_string_opt(html, None).await.unwrap_or_default()
 }
 pub async fn render_to_string_with_options(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
-  render_to_string_opt(html, Some(opts)).await.inspect_err(|e| opts.notify_error(e))
+  match render_to_string_opt(html, Some(opts)).await {
+    Ok(rendered) => {
+      opts.notify_shell_ready();
+      opts.notify_all_ready();
+      Ok(rendered)
+    }
+    Err(e) => {
+      opts.notify_error(&e);
+      opts.notify_shell_error(&e);
+      Err(e)
+    }
+  }
 }
 pub async fn prepare_stream(html: Html) -> Result<PreparedStream, SsrError> {
   prepare_stream_with_options(html, RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled)).await

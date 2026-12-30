@@ -234,6 +234,7 @@ impl<'b, 'a> Eval<'b, 'a> {
         }
         ExecOp::StaticHtml(_)
         | ExecOp::CspNonceAttr
+        | ExecOp::CspNonceAttrIfMissing
         | ExecOp::WriteLocalField { .. }
         | ExecOp::WriteRef { .. }
         | ExecOp::WriteLocalAddInt { .. }

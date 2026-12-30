@@ -248,7 +248,7 @@ impl ExecProgram {
   pub(super) fn straight_line_op_cost(&self, op: &ExecOp) -> Option<(u32, u32, u16)> {
     match *op {
       ExecOp::StaticHtml(span) => Some((1, span.1, 0)),
-      ExecOp::CspNonceAttr => Some((1, 0, 0)),
+      ExecOp::CspNonceAttr | ExecOp::CspNonceAttrIfMissing => Some((1, 0, 0)),
       ExecOp::WriteLocalField { .. } => Some((3, 0, 2)),
       ExecOp::WriteRef { target, .. } => Some((target.fuel_and_depth().0, 0, target.fuel_and_depth().1)),
       ExecOp::WriteLocalAddInt { .. } => Some((4, 0, 2)),
@@ -287,6 +287,7 @@ impl ExecProgram {
           (est_bytes = est_bytes.saturating_add(span.1), batch.add(1, span.1, 0), ExecOp::StaticHtml(span)).2
         }
         IrOp::CspNonceAttr => (est_bytes = est_bytes.saturating_add(40), batch.add(1, 0, 0), ExecOp::CspNonceAttr).2,
+        IrOp::CspNonceAttrIfMissing => (est_bytes = est_bytes.saturating_add(40), batch.add(1, 0, 0), ExecOp::CspNonceAttrIfMissing).2,
         IrOp::TextExpr { expr, span, .. } | IrOp::RawExpr { expr, span } => {
           let (ctx, sp) = (if let IrOp::TextExpr { context, .. } = op { Some(*context) } else { None }, self.push_span(*span)?);
           let e = self.lower_write(exprs, *expr, ctx, sp, prop_idx)?;

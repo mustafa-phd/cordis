@@ -119,10 +119,27 @@ pub struct ForeignNsTracker {
   foreign_raw: [(u8, u8, usize); FOREIGN_RAW_CAP],
   foreign_raw_len: u8,
   foreign_raw_overflow: usize,
+  tmpl_ns: [(u8, usize); FOREIGN_RAW_CAP],
+  tmpl_ns_len: u8,
+  tmpl_ns_overflow: usize,
+  foreign_tmpl: [(u8, usize); FOREIGN_RAW_CAP],
+  foreign_tmpl_len: u8,
+  foreign_tmpl_overflow: usize,
 }
 impl Default for ForeignNsTracker {
   fn default() -> Self {
-    Self { ns: NsStack::default(), foreign_raw: [(0, 0, 0); FOREIGN_RAW_CAP], foreign_raw_len: 0, foreign_raw_overflow: 0 }
+    Self {
+      ns: NsStack::default(),
+      foreign_raw: [(0, 0, 0); FOREIGN_RAW_CAP],
+      foreign_raw_len: 0,
+      foreign_raw_overflow: 0,
+      tmpl_ns: [(0, 0); FOREIGN_RAW_CAP],
+      tmpl_ns_len: 0,
+      tmpl_ns_overflow: 0,
+      foreign_tmpl: [(0, 0); FOREIGN_RAW_CAP],
+      foreign_tmpl_len: 0,
+      foreign_tmpl_overflow: 0,
+    }
   }
 }
 impl ForeignNsTracker {
@@ -132,35 +149,48 @@ impl ForeignNsTracker {
   }
   #[inline(always)]
   pub fn suppresses_nonce(&self) -> bool {
-    self.foreign_raw_len > 0 || self.foreign_raw_overflow > 0
+    self.ns.in_foreign() && (self.foreign_raw_len > 0 || self.foreign_raw_overflow > 0)
   }
   #[inline(always)]
   pub fn is_root(&self) -> bool {
-    self.ns.is_root()
+    self.ns.is_root() && self.tmpl_ns_len == 0 && self.tmpl_ns_overflow == 0
   }
   #[inline(always)]
   pub fn reset(&mut self) {
     self.ns.reset();
     (self.foreign_raw_len, self.foreign_raw_overflow) = (0, 0);
+    (self.tmpl_ns_len, self.tmpl_ns_overflow) = (0, 0);
+    (self.foreign_tmpl_len, self.foreign_tmpl_overflow) = (0, 0);
   }
   #[inline]
   fn prune_foreign(&mut self) {
-    if !self.ns.in_foreign() {
-      (self.foreign_raw_len, self.foreign_raw_overflow) = (0, 0);
-    } else {
-      let cur = (self.ns.len, self.ns.overflow);
-      while self.foreign_raw_len > 0 && {
-        let (_, l, o) = self.foreign_raw[(self.foreign_raw_len - 1) as usize];
-        (l, o) > cur
-      } {
-        self.foreign_raw_len -= 1;
-      }
-      if (self.foreign_raw_len as usize) < FOREIGN_RAW_CAP {
-        self.foreign_raw_overflow = 0;
-      }
+    let cur = (self.ns.len, self.ns.overflow);
+    while self.foreign_tmpl_len > 0 && self.foreign_tmpl[(self.foreign_tmpl_len - 1) as usize] > cur {
+      self.foreign_tmpl_len -= 1;
+    }
+    if (self.foreign_tmpl_len as usize) < FOREIGN_RAW_CAP {
+      self.foreign_tmpl_overflow = 0;
+    }
+    while self.foreign_raw_len > 0 && {
+      let (_, l, o) = self.foreign_raw[(self.foreign_raw_len - 1) as usize];
+      (l, o) > cur
+    } {
+      self.foreign_raw_len -= 1;
+    }
+    if (self.foreign_raw_len as usize) < FOREIGN_RAW_CAP {
+      self.foreign_raw_overflow = 0;
     }
   }
-  fn push_foreign_raw(&mut self, tag: &[u8]) {
+  fn push_foreign_tag(&mut self, tag: &[u8]) {
+    if tag.eq_ignore_ascii_case(b"template") {
+      if self.foreign_tmpl_overflow == 0 && (self.foreign_tmpl_len as usize) < FOREIGN_RAW_CAP {
+        self.foreign_tmpl[self.foreign_tmpl_len as usize] = (self.ns.len, self.ns.overflow);
+        self.foreign_tmpl_len += 1;
+      } else {
+        self.foreign_tmpl_overflow = self.foreign_tmpl_overflow.saturating_add(1);
+      }
+      return;
+    }
     let kind = if tag.eq_ignore_ascii_case(b"script") {
       1u8
     } else if tag.eq_ignore_ascii_case(b"style") {
@@ -182,28 +212,22 @@ impl ForeignNsTracker {
       let pending = self.ns.hit(true, tb);
       let attr_hit = match_foreign_attrs(pending, attrs);
       let is_breakout = pending == TagPending::BreakoutForeign || (pending == TagPending::ForeignFont && attr_hit);
-      if self.suppresses_nonce() {
-        if is_breakout {
-          self.ns.apply_ns_pending(pending, self_closing, attr_hit);
-          self.prune_foreign();
-          return true;
-        }
-        if !self_closing {
-          if matches!(pending, TagPending::OpenNs(f) if f <= 3) {
-            self.ns.apply_ns_pending(pending, false, false);
-          } else {
-            self.push_foreign_raw(tb);
-          }
-        }
-        return false;
-      }
       self.ns.apply_ns_pending(pending, self_closing, attr_hit);
       self.prune_foreign();
       if is_breakout {
         return true;
       }
       if !self_closing && self.ns.in_foreign() {
-        self.push_foreign_raw(tb);
+        self.push_foreign_tag(tb);
+      }
+      return false;
+    }
+    if tb.eq_ignore_ascii_case(b"template") {
+      if self.tmpl_ns_overflow == 0 && (self.tmpl_ns_len as usize) < FOREIGN_RAW_CAP {
+        self.tmpl_ns[self.tmpl_ns_len as usize] = (self.ns.len, self.ns.overflow);
+        self.tmpl_ns_len += 1;
+      } else {
+        self.tmpl_ns_overflow = self.tmpl_ns_overflow.saturating_add(1);
       }
       return false;
     }
@@ -231,11 +255,37 @@ impl ForeignNsTracker {
           self.foreign_raw_overflow -= 1;
           return;
         }
-        if let Some(idx) = self.foreign_raw[..self.foreign_raw_len as usize].iter().rposition(|&(k, _, _)| k == kind) {
+        let base = self.ns.foreign_base();
+        if let Some(idx) = self.foreign_raw[..self.foreign_raw_len as usize].iter().rposition(|&(k, l, _)| k == kind && l > base) {
+          let (_, saved_l, saved_o) = self.foreign_raw[idx];
           self.foreign_raw_len = idx as u8;
+          (self.ns.len, self.ns.overflow) = (self.ns.len.min(saved_l), self.ns.overflow.min(saved_o));
+          self.prune_foreign();
           return;
         }
       }
+    }
+    if tb.eq_ignore_ascii_case(b"template") {
+      if self.ns.in_foreign() {
+        if self.foreign_tmpl_overflow > 0 {
+          self.foreign_tmpl_overflow -= 1;
+          return;
+        }
+        let base = self.ns.foreign_base();
+        if self.foreign_tmpl_len > 0 && self.foreign_tmpl[(self.foreign_tmpl_len - 1) as usize].0 > base {
+          self.foreign_tmpl_len -= 1;
+          return;
+        }
+      }
+      if self.tmpl_ns_overflow > 0 {
+        self.tmpl_ns_overflow -= 1;
+      } else if self.tmpl_ns_len > 0 {
+        self.tmpl_ns_len -= 1;
+        let (len, ov) = self.tmpl_ns[self.tmpl_ns_len as usize];
+        (self.ns.len, self.ns.overflow) = (self.ns.len.min(len), self.ns.overflow.min(ov));
+        self.prune_foreign();
+      }
+      return;
     }
     let pending = self.ns.hit(false, tb);
     if pending != TagPending::None {

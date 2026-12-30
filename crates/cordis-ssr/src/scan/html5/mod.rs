@@ -111,7 +111,7 @@ impl Html5Scanner {
   }
   #[inline(always)]
   pub(crate) fn suppresses_nonce(&self) -> bool {
-    self.mode != ScanMode::Data || self.raw_tag.is_some() || self.raw_elem_depth > 0 || !self.foreign_raw.is_empty() || self.escaped_plaintext
+    self.mode != ScanMode::Data || self.raw_tag.is_some() || self.raw_elem_depth > 0 || (self.ns.in_foreign() && !self.foreign_raw.is_empty()) || self.escaped_plaintext
   }
   #[inline(always)]
   pub(crate) fn blocks_slot_markers(&self) -> bool {
@@ -127,12 +127,8 @@ impl Html5Scanner {
     while self.foreign_tmpl.last().is_some_and(|&top| top > cur) {
       self.foreign_tmpl.pop();
     }
-    if !self.ns.in_foreign() {
-      self.foreign_raw.clear();
-    } else {
-      while self.foreign_raw.last().is_some_and(|&(_, l, o)| (l, o) > cur) {
-        self.foreign_raw.pop();
-      }
+    while self.foreign_raw.last().is_some_and(|&(_, l, o)| (l, o) > cur) {
+      self.foreign_raw.pop();
     }
   }
   fn push_foreign_tag<const TRACK_FOREIGN_RAW: bool>(&mut self, tag: &[u8]) {
@@ -146,21 +142,6 @@ impl Html5Scanner {
   }
   pub(in crate::scan) fn apply_foreign_open<const TRACK_FOREIGN_RAW: bool>(&mut self, tag: &[u8], pending: TagPending, self_closing: bool, attr_hit: bool) -> bool {
     let is_breakout = pending == TagPending::BreakoutForeign || (pending == TagPending::ForeignFont && attr_hit);
-    if !self.foreign_raw.is_empty() {
-      if is_breakout {
-        self.ns.apply_ns_pending(pending, self_closing, attr_hit);
-        self.prune_foreign();
-        return true;
-      }
-      if !self_closing {
-        if matches!(pending, TagPending::OpenNs(f) if f <= 3) {
-          self.ns.apply_ns_pending(pending, false, false);
-        } else {
-          self.push_foreign_tag::<TRACK_FOREIGN_RAW>(tag);
-        }
-      }
-      return false;
-    }
     self.ns.apply_ns_pending(pending, self_closing, attr_hit);
     self.prune_foreign();
     if is_breakout {
@@ -172,14 +153,18 @@ impl Html5Scanner {
     false
   }
   pub(in crate::scan) fn apply_close_tag<const TRACK_NOSCRIPT: bool>(&mut self, tag: &[u8]) -> bool {
-    if !self.foreign_raw.is_empty()
-      && let Some(idx) = self.foreign_raw.iter().rposition(|&(rt, _, _)| tag.eq_ignore_ascii_case(rt.as_bytes()))
-    {
-      self.foreign_raw.truncate(idx);
-      return true;
+    if self.ns.in_foreign() && !self.foreign_raw.is_empty() {
+      let base = self.ns.foreign_base();
+      if let Some(idx) = self.foreign_raw.iter().rposition(|&(rt, l, _)| l > base && tag.eq_ignore_ascii_case(rt.as_bytes())) {
+        let (_, saved_l, saved_o) = self.foreign_raw[idx];
+        self.foreign_raw.truncate(idx);
+        (self.ns.len, self.ns.overflow) = (self.ns.len.min(saved_l), self.ns.overflow.min(saved_o));
+        self.prune_foreign();
+        return true;
+      }
     }
     if tag.eq_ignore_ascii_case(b"template") {
-      if self.ns.in_foreign() && self.foreign_tmpl.last().is_some_and(|&(l, o)| (l, o) <= (self.ns.len, self.ns.overflow)) {
+      if self.ns.in_foreign() && self.foreign_tmpl.last().is_some_and(|&(l, _)| l > self.ns.foreign_base()) {
         self.foreign_tmpl.pop();
       } else if let Some((len, ov)) = self.tmpl_ns.pop() {
         (self.ns.len, self.ns.overflow) = (self.ns.len.min(len), self.ns.overflow.min(ov));
@@ -231,22 +216,20 @@ impl Html5Scanner {
     }
   }
   #[inline(always)]
-  pub(crate) fn on_open_element(&mut self, tag: &str, flags: TagFlags, attrs: &[(Cow<'static, str>, Cow<'static, str>)], skip_close: bool) {
+  pub(crate) fn on_open_element(&mut self, tag: &str, flags: TagFlags, attrs: &[(Cow<'static, str>, Cow<'static, str>)], rendered_tag: &str, skip_close: bool) {
     if self.is_root_data() && !flags.has(TagFlags::SPECIAL_TMPL) {
       return;
     }
-    self.on_open_element_slow(tag, flags, attrs, skip_close);
+    self.on_open_element_slow(tag, flags, attrs, rendered_tag, skip_close);
   }
   #[cold]
   #[inline(never)]
-  fn on_open_element_slow(&mut self, tag: &str, flags: TagFlags, attrs: &[(Cow<'static, str>, Cow<'static, str>)], skip_close: bool) {
+  fn on_open_element_slow(&mut self, tag: &str, flags: TagFlags, attrs: &[(Cow<'static, str>, Cow<'static, str>)], rendered_tag: &str, skip_close: bool) {
     if self.buf_len != 0 {
       self.resolve_pending_before_lt();
     }
     if self.mode != ScanMode::Data {
-      self.feed_raw("<");
-      self.feed_raw(tag);
-      self.feed_raw(">");
+      self.feed_raw(rendered_tag);
       return;
     }
     if let Some(rt) = self.raw_tag {
@@ -254,9 +237,7 @@ impl Html5Scanner {
         self.raw_elem_depth += 1;
       }
       if rt == "script" && self.script_esc > 0 {
-        self.feed_raw("<");
-        self.feed_raw(tag);
-        self.feed_raw(">");
+        self.feed_raw(rendered_tag);
       }
       return;
     }
@@ -383,7 +364,13 @@ impl Html5Scanner {
     if self.noscript_depth > 0 {
       out.push_str("</noscript>");
     }
-    let depth = self.tmpl_ns.len();
+    let active_foreign_tmpl = if self.ns.in_foreign() {
+      let base = self.ns.foreign_base();
+      self.foreign_tmpl.iter().filter(|&&(l, _)| l > base).count()
+    } else {
+      0
+    };
+    let depth = self.tmpl_ns.len() + active_foreign_tmpl;
     (0..depth).for_each(|_| out.push_str("</template>"));
     self.reset();
   }
@@ -452,13 +439,15 @@ impl Html5Scanner {
         _ => TagMatch::None,
       };
       let extra = if !is_open {
-        let fr = if !self.foreign_raw.is_empty() { chk(b"script", TagPending::CloseForeignRaw("script")).or_else(|| chk(b"style", TagPending::CloseForeignRaw("style"))) } else { TagMatch::None };
+        let fr = if self.in_foreign() && !self.foreign_raw.is_empty() {
+          chk(b"script", TagPending::CloseForeignRaw("script")).or_else(|| chk(b"style", TagPending::CloseForeignRaw("style")))
+        } else {
+          TagMatch::None
+        };
         fr.or_else(|| if !ESCAPE_TMPL { chk(b"template", TagPending::CloseTemplate) } else { TagMatch::None })
           .or_else(|| if !self.in_foreign() { chk(b"noscript", TagPending::CloseNoscript) } else { TagMatch::None })
       } else if self.in_foreign() {
-        (if !ESCAPE_TMPL { chk(b"template", TagPending::OpenTemplate) } else { TagMatch::None })
-          .or_else(|| chk(b"script", TagPending::OpenForeignRaw("script")))
-          .or_else(|| chk(b"style", TagPending::OpenForeignRaw("style")))
+        chk(b"template", TagPending::OpenTemplate).or_else(|| chk(b"script", TagPending::OpenForeignRaw("script"))).or_else(|| chk(b"style", TagPending::OpenForeignRaw("style")))
       } else {
         TagMatch::None
       };
@@ -480,7 +469,7 @@ impl Html5Scanner {
     self.mode = ScanMode::Data;
     match pending {
       TagPending::OpenTemplate => {
-        if !ESCAPE_TMPL && self.ns.in_foreign() {
+        if self.ns.in_foreign() {
           if !self_closing {
             self.foreign_tmpl.push((self.ns.len, self.ns.overflow));
           }
@@ -509,19 +498,11 @@ impl Html5Scanner {
       TagPending::CloseForeignRaw(rt) => {
         let _ = self.apply_close_tag::<true>(rt.as_bytes());
       }
-      TagPending::OpenNs(frame) if !self.foreign_raw.is_empty() && self.ns.in_foreign() => {
-        if !self_closing && frame <= 3 {
-          self.ns.apply_ns_pending(TagPending::OpenNs(frame), false, false);
-        }
-      }
       p => {
         let attr_matched = matches!(p, TagPending::ForeignFont | TagPending::MathAnnotationXml) && {
           self.attr_track.finish(p);
           self.attr_track.matched
         };
-        if !self.foreign_raw.is_empty() && p == TagPending::MathAnnotationXml {
-          return;
-        }
         self.ns.apply_ns_pending(p, self_closing, attr_matched);
         self.prune_foreign();
       }

@@ -47,11 +47,14 @@ impl ExecProgram {
     let (_, static_fuel, prog_depth, _) = self.expr_progs[idx as usize];
     check_max(static_fuel <= max_fuel && prog_depth <= max_depth, || format!("expr_prog {idx} budget ({static_fuel}, {prog_depth}) exceeds precharge ({max_fuel}, {max_depth})"))
   }
+  fn check_slot(&self, slot: u32) -> Result<(), TemplateError> {
+    check_max(slot < self.max_slots, || format!("local slot {slot} out of bounds ({})", self.max_slots))
+  }
   fn check_sref(&self, r: SimpleRef) -> Result<(), TemplateError> {
     match r {
-      SimpleRef::Local(slot) => check_max(slot < self.max_slots, || format!("local slot {slot} out of bounds ({})", self.max_slots)),
+      SimpleRef::Local(slot) => self.check_slot(slot),
       SimpleRef::LocalField(slot, f) => {
-        check_max(slot < self.max_slots, || format!("local slot {slot} out of bounds ({})", self.max_slots))?;
+        self.check_slot(slot)?;
         self.check_str_span(f)
       }
       SimpleRef::PropField(pid, _) => self.check_prop(pid),
@@ -94,9 +97,9 @@ impl ExecProgram {
             expr_lit_bytes = expr_lit_bytes.saturating_add(sp.1 as usize);
           }
           ExprInstr::PushConst(idx) => check_max((idx as usize) < self.consts.len(), || format!("const index {idx} out of bounds (len {})", self.consts.len()))?,
-          ExprInstr::LoadLocal(slot) => check_max(slot < self.max_slots, || format!("local slot {slot} out of bounds ({})", self.max_slots))?,
+          ExprInstr::LoadLocal(slot) => self.check_slot(slot)?,
           ExprInstr::LoadLocalField(slot, f) => {
-            check_max(slot < self.max_slots, || format!("local slot {slot} out of bounds ({})", self.max_slots))?;
+            self.check_slot(slot)?;
             self.check_str_span(f)?;
           }
           ExprInstr::LoadPropField(pid, _) => self.check_prop(pid)?,
@@ -200,9 +203,9 @@ impl ExecProgram {
                 self.validator.feed_chunk(self.prog.pool_str(sp));
               }
             }
-            ExecOp::CspNonceAttr => self.est = self.est.saturating_add(40),
+            ExecOp::CspNonceAttr | ExecOp::CspNonceAttrIfMissing => self.est = self.est.saturating_add(40),
             ExecOp::WriteLocalField { slot, field, ctx, span } => {
-              check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots))?;
+              self.prog.check_slot(slot)?;
               self.prog.check_str_span(field)?;
               self.prog.check_span(span)?;
               self.check_write_clean(track_html, ctx.is_none());
@@ -213,7 +216,7 @@ impl ExecProgram {
               self.check_write_clean(track_html, ctx.is_none());
             }
             ExecOp::WriteLocalAddInt { slot, fallback_prog, ctx, span, .. } => {
-              check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots))?;
+              self.prog.check_slot(slot)?;
               self.prog.check_expr_budget(fallback_prog, 3, 2)?;
               self.prog.check_span(span)?;
               self.check_write_clean(track_html, ctx.is_none());

@@ -62,6 +62,10 @@ impl NsStack {
   pub(super) fn is_root(&self) -> bool {
     self.len == 0 && self.overflow == 0
   }
+  #[inline]
+  pub(super) fn foreign_base(&self) -> u8 {
+    self.stack[..self.len as usize].iter().rposition(|&f| f > 3).map_or(0, |i| (i + 1) as u8)
+  }
   fn pop_foreign(&mut self) {
     self.overflow = 0;
     while self.top().is_some_and(|f| f <= 3) {

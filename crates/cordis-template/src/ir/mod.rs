@@ -181,6 +181,7 @@ pub enum IrOp {
   SlotOutlet { name: Option<String>, fallback: Vec<IrOp> },
   ComponentCall { name: String, props: Vec<(String, PropArg)>, slots: BTreeMap<String, Vec<IrOp>> },
   CspNonceAttr,
+  CspNonceAttrIfMissing,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) enum ExprInstr {
@@ -251,6 +252,7 @@ pub(crate) enum ExecOp {
   SlotOutlet(u32),
   ComponentCall(u32),
   CspNonceAttr,
+  CspNonceAttrIfMissing,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum GuardedTarget {

@@ -2,7 +2,7 @@ use super::{
   MAX_BLOCKING_DEPTH, Pend, PendingOutcome, StreamCore, SuspFut, To, assemble_sync_final, check_aborted,
   engine::{BoundaryOutcome, InFlight, PendingBoundary, resolve_boundary_outcome},
   in_order::InOrderMode,
-  limit_err, make_to, remaining, valid_nonce, validate_bootstrap,
+  limit_err, make_to, remaining, validate_bootstrap, validate_opt_nonce,
   walk::{BufferedWalk, HeadState, Seg, WalkBudget, initial_capacity, segs_bytes, shell_bytes, walk_with_sink},
 };
 use crate::{
@@ -149,7 +149,7 @@ fn render_to_string_sync_pass(html: Html, opts: Option<&RenderOptions>) -> Resul
     opts.map_or((None, Some(DEFAULT_MAX_OUTPUT_BYTES), Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES)), |o| (o.nonce.as_deref(), o.max_output_bytes, o.max_suspense_boundaries));
   let has_bootstrap = opts.is_some_and(RenderOptions::has_bootstrap);
   opts.map_or(Ok(()), validate_bootstrap)?;
-  let (elem_nonce, mut out, mut has_island) = (valid_nonce(nonce), String::with_capacity(initial_capacity(&html)), false);
+  let (elem_nonce, mut out, mut has_island) = (validate_opt_nonce(nonce)?, String::with_capacity(initial_capacity(&html)), false);
   let mut bw = BufferedWalk { hoist_head: true, ..BufferedWalk::default() };
   let mut budget = WalkBudget::new(0, max_output_bytes, max_suspense_boundaries);
   walk_sync([html], &mut out, &mut has_island, elem_nonce, &mut budget, &mut bw);

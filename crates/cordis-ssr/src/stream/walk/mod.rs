@@ -300,6 +300,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         let is_style = flags.has(TagFlags::SCRIPT_OR_STYLE) && tag.eq_ignore_ascii_case("style");
         let is_link = !is_style && flags.has(TagFlags::VOID) && tag.eq_ignore_ascii_case("link");
         let mut nonce_pos = None;
+        let tag_start = self.out.len();
         let ok = self.tmpl.emit(self.out, Some((tag, flags, true)), false, |o, prefix_len| {
           let need = tag.len() + 2 + auto_nonce.map_or(0, |n| n.len() + 9) + if attrs.is_empty() { 0 } else { attrs.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>() };
           if o.capacity() - o.len() < need {
@@ -347,9 +348,10 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         if let Some(pos) = nonce_pos {
           self.mode.record_nonce_offset(pos);
         }
+        let rendered_tag_end = self.out.len();
         if !ok || self.budget.err.is_some() || flags.has(TagFlags::VOID) {
-          if track_ctx && ok && self.budget.err.is_none() && flags.has(TagFlags::VOID) && self.budget.html5.suppresses_nonce() {
-            self.budget.html5.on_open_element(tag, flags, attrs, true);
+          if track_ctx && ok && self.budget.err.is_none() && flags.has(TagFlags::VOID) && !self.budget.html5.is_root_data() {
+            self.budget.html5.on_open_element(tag, flags, attrs, &self.out[tag_start..rendered_tag_end], true);
           }
           return;
         }
@@ -357,7 +359,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           return;
         }
         if track_ctx {
-          self.budget.html5.on_open_element(tag, flags, attrs, skip_close);
+          self.budget.html5.on_open_element(tag, flags, attrs, &self.out[tag_start..rendered_tag_end], skip_close);
         }
         let is_tmpl = flags.has(TagFlags::TEMPLATE) && !skip_close;
         let is_ctx_elem = flags.has(CTX_ELEM_MASK) && !skip_close;

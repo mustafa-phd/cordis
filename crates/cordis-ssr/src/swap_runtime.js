@@ -80,36 +80,42 @@ window.$cordisRC = (() => {
     while ((n = h.content.firstChild)) {
       if (n.nodeType === 1) {
         if ((y = k(n))) {
-          if (hk[y]) {
+          if (hk[y] && hk[y].parentNode) {
             n.remove()
             continue
           }
           hk[y] = n
         }
         if ((p = pr(n))) {
-          if ((e = bk[p]) && !ok(e)) {
-            sb()
-            e = bk[p]
-          }
-          if (e) {
-            ib(hd, n, nx(e[1]))
-            e[1] = n
-          } else {
-            for (let t = 2; t--; ) {
-              q = r = ''
-              for (b in bk) {
-                if (!ok(bk[b])) {
-                  sb()
-                  q = 0
-                  break
-                }
-                cp(b, p) < 0 ? (!q || cp(b, q) > 0) && (q = b) : (!r || cp(b, r) < 0) && (r = b)
+          let d = 0
+          for (let t = 2; t--; ) {
+            if ((e = bk[p])) {
+              if (!ok(e)) {
+                sb()
+                continue
               }
-              if (q !== 0) break
+              ib(hd, n, nx(e[1]))
+              e[1] = n
+              d = 1
+              break
             }
-            ib(hd, n, q ? nx(bk[q][1]) : r ? bk[r][0] : null)
-            bk[p] = [n, n]
+            q = r = ''
+            for (b in bk) {
+              if (!ok(bk[b])) {
+                sb()
+                q = 0
+                break
+              }
+              cp(b, p) < 0 ? (!q || cp(b, q) > 0) && (q = b) : (!r || cp(b, r) < 0) && (r = b)
+            }
+            if (q !== 0) {
+              ib(hd, n, q ? nx(bk[q][1]) : r ? bk[r][0] : null)
+              bk[p] = [n, n]
+              d = 1
+              break
+            }
           }
+          if (!d) hd.appendChild(n)
           continue
         }
       }

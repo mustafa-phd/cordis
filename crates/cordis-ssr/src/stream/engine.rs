@@ -2,7 +2,7 @@ use super::{
   DEFER_RUNTIME_BODY, DeferFut, FALLBACK, ISLAND_RUNTIME_BODY, Pend, PendItem, PendKind, PendingOutcome, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, assemble_sync_final, assemble_with_root_attrs,
   check_aborted, err_fallback_str, find_closing_tail_start,
   in_order::InOrderMode,
-  slot_index, slot_take, tail_scripts_extra, valid_nonce, validate_bootstrap,
+  slot_index, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
   walk::{HeadState, OooWalk, WalkBudget, WithTmpl, initial_capacity, segs_bytes, walk_body_then_head, walk_with_sink},
   write_bootstrap_scripts, write_root_attr_tpls, write_script, write_swap_rc_call, write_tpl_open,
 };
@@ -149,7 +149,7 @@ impl OooMode {
     let (body, is_head_slot) = core.filter_head_slot(id, body);
     let (pend_start, mut hs, mut has_island) = (p.as_deref().map_or(0, |(v, _)| v.len()), HeadState::default(), init_has_island);
     let prefix = core.id_prefix.as_str();
-    let nonce = valid_nonce(core.opts.nonce.as_deref());
+    let nonce = core.opts.nonce.as_deref();
     self.write_template(|o| write_tpl_open(o, "cordis-c-", prefix, id, Some("data-cordis-c"), "\">"), [body], (out, &mut has_island, nonce, prefix, budget), Some(&mut hs), p.as_deref_mut());
     if budget.err.is_some() {
       return;
@@ -157,10 +157,14 @@ impl OooMode {
     if is_head_slot && let Some((v, _)) = p.as_deref() {
       core.mark_head_slots(&v[pend_start..]);
     }
+    let late_meta = core.take_late_meta_nodes();
+    if !late_meta.is_empty() {
+      hs.hoisted.extend(late_meta);
+    }
     let (nodes, root_attrs) = hs.hoisted.finish(Some(&mut core.head_keys));
     if !nodes.is_empty() {
       let head_pend_start = p.as_deref().map_or(0, |(v, _)| v.len());
-      let (prefix, nonce) = (core.id_prefix.as_str(), valid_nonce(core.opts.nonce.as_deref()));
+      let (prefix, nonce) = (core.id_prefix.as_str(), core.opts.nonce.as_deref());
       self.write_template(|o| write_tpl_open(o, "cordis-head-", prefix, id, None, "\">"), nodes, (out, &mut has_island, nonce, prefix, budget), None, p.as_deref_mut());
       if budget.err.is_some() {
         return;
@@ -218,6 +222,18 @@ impl OooMode {
             core.opts.notify_error(&e);
             let msg = e.to_string();
             core.emit_deferred_script(&key, Err(&msg), &mut chunk)?;
+          }
+        }
+        let late_meta = core.take_late_meta_nodes();
+        if !late_meta.is_empty() {
+          let mut hc = crate::head::HeadCollector::default();
+          hc.extend(late_meta);
+          let (nodes, _) = hc.finish(Some(&mut core.head_keys));
+          if !nodes.is_empty() {
+            let (prefix, nonce, mut has_island) = (core.id_prefix.as_str(), core.opts.nonce.as_deref(), false);
+            self.write_template(|o| write_tpl_open(o, "cordis-head-", prefix, id, None, "\">"), nodes, (&mut chunk, &mut has_island, nonce, prefix, &mut budget), None, None);
+            budget.check_err()?;
+            core.emit_swap_rc(&mut chunk, id)?;
           }
         }
         budget.check_bytes(chunk.len());
@@ -288,7 +304,7 @@ impl StreamEngine {
     let (mut pend, mut head_pend_start) = ((Vec::new(), core.base_id), 0usize);
     let mut budget = WalkBudget::new(0, core.opts.max_output_bytes, core.opts.max_suspense_boundaries);
     let id_prefix = core.id_prefix.clone();
-    let nonce_owned = valid_nonce(core.opts.nonce.as_deref()).map(str::to_owned);
+    let nonce_owned = validate_opt_nonce(core.opts.nonce.as_deref())?.map(str::to_owned);
     let (opts_ref, link_headers, has_island, head_keys) = (&core.opts, &mut core.link_headers, &mut core.island_emitted, &mut core.head_keys);
     let (shell, head_html, mut body, root_attrs) = walk_body_then_head(
       html,
@@ -356,7 +372,7 @@ impl StreamEngine {
     }
     core.bootstrap_emitted = core.opts.has_bootstrap();
     if core.bootstrap_emitted {
-      write_bootstrap_scripts(init, valid_nonce(core.opts.nonce.as_deref()), &core.opts);
+      write_bootstrap_scripts(init, core.opts.nonce.as_deref(), &core.opts);
     }
   }
   pub(super) fn finish_ooo_pending(mut core: StreamCore, init: String, tail: Option<String>, open: String, pending: Vec<PendItem>) -> Result<Self, SsrError> {

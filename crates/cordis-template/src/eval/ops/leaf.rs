@@ -9,6 +9,71 @@ use crate::{
 };
 use cordis_ssr::TemplateValue;
 
+#[cold]
+fn start_tag_has_nonce(b: &[u8]) -> bool {
+  let mut i = b.len();
+  let mut quote = 0u8;
+  while i > 0 {
+    i -= 1;
+    let c = b[i];
+    if quote != 0 {
+      if c == quote {
+        quote = 0;
+      }
+    } else if c == b'"' || c == b'\'' {
+      quote = c;
+    } else if c == b'<' {
+      break;
+    }
+  }
+  if b.get(i) != Some(&b'<') {
+    return false;
+  }
+  i += 1;
+  while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'/' && b[i] != b'>' {
+    i += 1;
+  }
+  while i < b.len() {
+    while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
+      i += 1;
+    }
+    let name_start = i;
+    while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'=' | b'/' | b'>') {
+      i += 1;
+    }
+    if i == name_start {
+      break;
+    }
+    if b[name_start..i].eq_ignore_ascii_case(b"nonce") {
+      return true;
+    }
+    while i < b.len() && b[i].is_ascii_whitespace() {
+      i += 1;
+    }
+    if i < b.len() && b[i] == b'=' {
+      i += 1;
+      while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+      }
+      if i < b.len() && matches!(b[i], b'"' | b'\'') {
+        let q = b[i];
+        i += 1;
+        while i < b.len() && b[i] != q {
+          i += 1;
+        }
+        if i < b.len() {
+          i += 1;
+        }
+      } else {
+        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' {
+          i += 1;
+        }
+      }
+    }
+  }
+  false
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct LeafCtx<'a, 'e> {
   pub(super) prog: &'a ExecProgram,
@@ -30,8 +95,11 @@ pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, 
         buf.push_str(prog.pool_str(span));
       }
     }
-    ExecOp::CspNonceAttr => {
+    ExecOp::CspNonceAttr | ExecOp::CspNonceAttrIfMissing => {
       (!FAST).then(|| budget.charge_fuel(1, SourceSpan::default())).transpose()?;
+      if matches!(op, ExecOp::CspNonceAttrIfMissing) && start_tag_has_nonce(buf.as_bytes()) {
+        return Ok(());
+      }
       if let Some(nonce) = env.nonce {
         let need = 9 + nonce.len();
         budget.charge_alloc(need, SourceSpan::default())?;

@@ -191,63 +191,65 @@ impl_getters!(PostponedState {
 });
 impl PostponedState {
   pub fn validate(&self) -> Result<(), SsrError> {
+    self.validate_inner::<true>()
+  }
+  fn validate_structural_bounds(&self) -> Result<(), SsrError> {
+    self.validate_inner::<false>()
+  }
+  fn validate_inner<const FULL: bool>(&self) -> Result<(), SsrError> {
     codec_ensure(self.emitted_bytes == self.prelude.len(), "invalid emitted_bytes in postponed state")?;
     codec_ensure(self.next_id == self.slots.len() as u64, "invalid next_id in postponed state")?;
-    codec_ensure(self.identifier_prefix.is_empty() || is_valid_identifier_prefix(&self.identifier_prefix), "invalid identifier_prefix in postponed state")?;
-    codec_ensure(self.head_keys.len() <= DEFAULT_MAX_HEAD_ELEMENTS, "head_keys limit exceeded in postponed state")?;
-    let mut seen_head_keys: HashSet<&HeadKey> = HashSet::with_capacity(self.head_keys.len());
-    for key in &self.head_keys {
-      codec_ensure(key.is_normalized() && seen_head_keys.insert(key), "invalid or duplicate head_key in postponed state")?;
+    if FULL {
+      codec_ensure(self.identifier_prefix.is_empty() || is_valid_identifier_prefix(&self.identifier_prefix), "invalid identifier_prefix in postponed state")?;
+      codec_ensure(self.head_keys.len() <= DEFAULT_MAX_HEAD_ELEMENTS, "head_keys limit exceeded in postponed state")?;
+      let mut seen_head_keys: HashSet<&HeadKey> = HashSet::with_capacity(self.head_keys.len());
+      for key in &self.head_keys {
+        codec_ensure(key.is_normalized() && seen_head_keys.insert(key), "invalid or duplicate head_key in postponed state")?;
+      }
+      codec_ensure(validate_script_style_nonce_offsets(&self.prelude, &self.nonce_offsets), "invalid nonce offset in postponed state")?;
+    } else {
+      validate_nonce_offset_bounds(&self.prelude, &self.nonce_offsets, "invalid nonce offset in postponed state")?;
     }
-    codec_ensure(validate_script_style_nonce_offsets(&self.prelude, &self.nonce_offsets), "invalid nonce offset in postponed state")?;
-    let mut seen_keys: HashSet<&str> = HashSet::with_capacity(self.slots.len());
-    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(self.slots.len());
+    let mut seen_keys: HashSet<&str> = if FULL { HashSet::with_capacity(self.slots.len()) } else { HashSet::new() };
+    let mut spans: Vec<(usize, usize)> = if FULL { Vec::with_capacity(self.slots.len()) } else { Vec::new() };
     for (idx, slot) in self.slots.iter().enumerate() {
       codec_ensure(slot.id == idx as u64 && usize::try_from(slot.id).is_ok(), "invalid slot index in postponed state")?;
-      if !seen_keys.insert(slot.key.as_str()) {
+      if FULL && !seen_keys.insert(slot.key.as_str()) {
         return Err(SsrError::Codec(format!("duplicate postponed slot key in postponed state: {}", slot.key)));
       }
       let (s, e) = slot.prelude_span;
       codec_ensure(s < e && e <= self.prelude.len() && self.prelude.is_char_boundary(s) && self.prelude.is_char_boundary(e), "invalid prelude_span in postponed state")?;
-      spans.push((s, e));
+      if FULL {
+        spans.push((s, e));
+      }
       if let Some(ref fb) = slot.error_fallback_html {
-        codec_ensure(validate_script_style_nonce_offsets(fb, &slot.error_fallback_nonce_offsets), "invalid error fallback nonce offset in postponed state")?;
-      } else {
-        codec_ensure(slot.error_fallback_nonce_offsets.is_empty() && !slot.error_fallback_has_island, "invalid error fallback metadata in postponed state")?;
-      }
-    }
-    if spans.len() > 1 {
-      spans.sort_unstable_by_key(|&(s, _)| s);
-      for w in spans.windows(2) {
-        codec_ensure(w[0].1 <= w[1].0, "overlapping prelude_span in postponed state")?;
-      }
-    }
-    if !spans.is_empty() && !self.nonce_offsets.is_empty() {
-      let mut si = 0usize;
-      for &off in &self.nonce_offsets {
-        while si < spans.len() && spans[si].1 < off {
-          si += 1;
+        if FULL {
+          codec_ensure(validate_script_style_nonce_offsets(fb, &slot.error_fallback_nonce_offsets), "invalid error fallback nonce offset in postponed state")?;
+        } else {
+          validate_nonce_offset_bounds(fb, &slot.error_fallback_nonce_offsets, "invalid error fallback nonce offset in postponed state")?;
         }
-        codec_ensure(!(si < spans.len() && (off == spans[si].0 || off == spans[si].1)), "nonce offset falls on prelude_span boundary in postponed state")?;
-      }
-    }
-    for hdr in &self.link_headers {
-      codec_ensure(hdr.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES && is_valid_http_field_value(hdr) && is_valid_same_origin_link_header(hdr), "invalid link header in postponed state")?;
-    }
-    Ok(())
-  }
-  fn validate_structural_bounds(&self) -> Result<(), SsrError> {
-    codec_ensure(self.emitted_bytes == self.prelude.len(), "invalid emitted_bytes in postponed state")?;
-    codec_ensure(self.next_id == self.slots.len() as u64, "invalid next_id in postponed state")?;
-    validate_nonce_offset_bounds(&self.prelude, &self.nonce_offsets, "invalid nonce offset in postponed state")?;
-    for (idx, slot) in self.slots.iter().enumerate() {
-      codec_ensure(slot.id == idx as u64 && usize::try_from(slot.id).is_ok(), "invalid slot index in postponed state")?;
-      let (s, e) = slot.prelude_span;
-      codec_ensure(s < e && e <= self.prelude.len() && self.prelude.is_char_boundary(s) && self.prelude.is_char_boundary(e), "invalid prelude_span in postponed state")?;
-      if let Some(ref fb) = slot.error_fallback_html {
-        validate_nonce_offset_bounds(fb, &slot.error_fallback_nonce_offsets, "invalid error fallback nonce offset in postponed state")?;
       } else {
         codec_ensure(slot.error_fallback_nonce_offsets.is_empty() && !slot.error_fallback_has_island, "invalid error fallback metadata in postponed state")?;
+      }
+    }
+    if FULL {
+      if spans.len() > 1 {
+        spans.sort_unstable_by_key(|&(s, _)| s);
+        for w in spans.windows(2) {
+          codec_ensure(w[0].1 <= w[1].0, "overlapping prelude_span in postponed state")?;
+        }
+      }
+      if !spans.is_empty() && !self.nonce_offsets.is_empty() {
+        let mut si = 0usize;
+        for &off in &self.nonce_offsets {
+          while si < spans.len() && spans[si].1 < off {
+            si += 1;
+          }
+          codec_ensure(!(si < spans.len() && (off == spans[si].0 || off == spans[si].1)), "nonce offset falls on prelude_span boundary in postponed state")?;
+        }
+      }
+      for hdr in &self.link_headers {
+        codec_ensure(hdr.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES && is_valid_http_field_value(hdr) && is_valid_same_origin_link_header(hdr), "invalid link header in postponed state")?;
       }
     }
     Ok(())
