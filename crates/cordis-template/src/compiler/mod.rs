@@ -10,7 +10,7 @@ use crate::{
 use cordis_integrity::Blake3Hash;
 use cordis_ssr::{
   CloseTagScan, ForeignNsTracker, find_byte, find_byte2, find_byte3, find_closing_brace, find_raw_tag_close, html_tag_name_len, is_raw_text_tag, is_void_tag, scan_close_tag,
-  scan_close_tag_exact_status, scan_close_tag_status, scan_markup_decl_in, scan_unquoted_bytes,
+  scan_close_tag_exact_status, scan_close_tag_status, scan_markup_decl_in, scan_tag_open_with, scan_unquoted_bytes,
 };
 use std::{cell::Cell, collections::BTreeMap};
 
@@ -287,11 +287,22 @@ impl<'a> Scanner<'a, '_> {
                 }
                 if nlen > 0 && tag_delim(ab.get(nlen)) {
                   let tag = &after_lt[..nlen];
-                  if !self.foreign_ns.in_foreign()
+                  if self.suppresses_nonce() {
+                    if let Ok((attrs, after, sc)) = scan_tag_open_with(&rest[1 + nlen..], None) {
+                      let len = rest.len() - after.len();
+                      lit.push_str(&rest[..len]);
+                      self.i += len;
+                      self.on_html_open(tag, attrs, sc);
+                      same_tag_depth +=
+                        usize::from(!sc && close_tag.is_some_and(|ct| if matches!(named_slots, SlotTarget::Route(_)) { ct == tag } else { ct.eq_ignore_ascii_case(tag) }) && !is_void_tag(tag));
+                      continue;
+                    }
+                  } else if !self.foreign_ns.in_foreign()
                     && matches!(b.to_ascii_lowercase(), b's' | b't' | b'x' | b'i' | b'n' | b'p')
                     && (is_raw_text_tag(tag) || tag.eq_ignore_ascii_case("iframe") || tag.eq_ignore_ascii_case("noscript"))
                   {
                     self.scan_raw_text_element_known(tag, nlen, &mut ops, &mut lit, &mut named_slots)?;
+                    continue;
                   } else if !matches!(named_slots, SlotTarget::None) {
                     let (open, mut elem_ops, mut elem_lit, mut detected_slot) = (self.i, Vec::new(), String::new(), None);
                     let attr_start = open + 1 + nlen;
@@ -305,13 +316,14 @@ impl<'a> Scanner<'a, '_> {
                       (elem_ops, elem_lit)
                     };
                     Self::route_slotted(&mut ops, &mut lit, detected_slot.is_some().then(|| named_slots.route_mut()).flatten(), detected_slot, ro, rl);
+                    continue;
                   } else {
                     let attr_start = self.i + 1 + nlen;
                     let (tag_name, sc) = self.scan_html_start_tag_known(nlen, &mut ops, &mut lit, None)?;
                     self.on_html_open(tag_name, &self.src[attr_start..self.i - 1 - usize::from(sc)], sc);
                     same_tag_depth += usize::from(!sc && close_tag.is_some_and(|ct| ct.eq_ignore_ascii_case(tag_name)) && !is_void_tag(tag_name));
+                    continue;
                   }
-                  continue;
                 }
               }
               _ => {}
