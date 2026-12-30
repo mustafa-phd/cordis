@@ -352,7 +352,7 @@ impl FsProvider for LocalFs {
       }
       let (op_p, op_u, o_ctx, o_rs, o_opts) = (p.clone(), Arc::clone(&u_arc), ctx.clone(), Arc::clone(&roots), opts.clone());
       let (sf, created, _) = spawn_fs(move || open_for_write(&op_p, o_ctx.primary_root(), Some(&o_rs), &op_u, &o_opts, true)).await?;
-      let res = match stream_write_chunks(sf, body, &u_arc, false, opts.exclusive, |f, b| f.write_all(b)).await {
+      let res = match stream_write_chunks(sf, body, &u_arc, false, opts.exclusive, Write::write_all).await {
         Ok((mut f, pending)) => {
           let (u, sync) = (Arc::clone(&u_arc), opts.sync);
           spawn_fs(move || {
