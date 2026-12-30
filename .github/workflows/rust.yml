@@ -79,6 +79,18 @@ jobs:
         if: steps.detect.outputs.has_cargo == 'true'
         run: cargo clippy --locked -p cordis-http --no-default-features --all-targets -- -D warnings
 
+      - name: Clippy (cordis-fs no default features)
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo clippy --locked -p cordis-fs --no-default-features --all-targets -- -D warnings
+
+      - name: Clippy (cordis-cli no default features)
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo clippy --locked -p cordis-cli --no-default-features --all-targets -- -D warnings
+
+      - name: Clippy (cordis-package-sdk no default features)
+        if: steps.detect.outputs.has_cargo == 'true'
+        run: cargo clippy --locked -p cordis-package-sdk --no-default-features --all-targets -- -D warnings
+
       - name: Clippy (wasm32)
         if: steps.detect.outputs.has_cargo == 'true'
         run: cargo clippy --locked --workspace --target wasm32-unknown-unknown -- -D warnings
