@@ -52,6 +52,11 @@ pub(crate) fn he_style(css: &str) -> HeadElement {
   HeadElement::Style(css.into())
 }
 
+#[cfg(feature = "runtime")]
+pub(crate) fn expected_style_key(css: &str) -> String {
+  cordis_integrity::blake3_hash(css.as_bytes()).to_hex()[..24].to_owned()
+}
+
 #[test]
 fn nostd_data_types_byte_len_iterative_drop_and_postcard_round_trip() {
   for (el, expected) in [
@@ -63,6 +68,8 @@ fn nostd_data_types_byte_len_iterative_drop_and_postcard_round_trip() {
     (he_http_equiv("content-language", "en"), 18),
     (he_preload("/a.woff2", "font", None), 12),
     (he_preload("/a.woff2", "font", Some("anonymous")), 21),
+    (HeadElement::StyleBlock { css: "body{margin:0}".into(), precedence: Some("base".into()), key: Some("k1".into()) }, 20),
+    (HeadElement::Stylesheet { href: "/app.css".into(), precedence: Some("components".into()) }, 18),
   ] {
     assert_eq!(el.byte_len(), expected);
   }
