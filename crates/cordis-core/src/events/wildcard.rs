@@ -1,6 +1,6 @@
 use super::{
   dispatch::EventBus,
-  store::{HookEntry, HookSlot, TopicBucket, TopicBuckets, bump_even_version},
+  store::{HookEntry, TopicBucket, TopicBuckets, bump_even_version},
   types::{EVENT_SHARDS, MAX_WILD_CACHE_PER_SHARD, MAX_WILDCARD_MULTI_SEGMENTS, MAX_WILDCARD_PATTERN_BYTES, MAX_WILDCARD_SEGMENTS, WILD_PREFIX_SHARDS},
 };
 use crate::utils::{
@@ -219,6 +219,7 @@ pub(super) struct WildcardRegistry {
   pub(super) locks: [Mutex<()>; 2],
   pub(super) version: AtomicU64,
   pub(super) pattern_count: AtomicUsize,
+  pub(super) prefix_mask: AtomicU64,
   pub(super) other_mask: std::sync::atomic::AtomicU8,
   pub(super) catch_all: ArcSwapOption<WildSlice>,
   pub(super) single_any: ArcSwapOption<WildSlice>,
@@ -235,6 +236,7 @@ impl Default for WildcardRegistry {
       locks: Default::default(),
       version: AtomicU64::new(0),
       pattern_count: AtomicUsize::new(0),
+      prefix_mask: AtomicU64::new(0),
       other_mask: std::sync::atomic::AtomicU8::new(0),
       catch_all: ArcSwapOption::empty(),
       single_any: ArcSwapOption::empty(),
@@ -298,6 +300,7 @@ impl WildcardRegistry {
       return;
     }
     drop(single);
+    let prefix_mask = self.prefix_mask.load(Ordering::Acquire);
     let other_mask = self.other_mask.load(Ordering::Acquire);
     for (di, &delim) in DELIMS.iter().enumerate() {
       if mask != 0 && (mask & (1 << di)) == 0 {
@@ -307,7 +310,7 @@ impl WildcardRegistry {
       let seg0 = name.split_once(ch).map_or(name, |(s, _)| s);
       if !seg0.is_empty() {
         let si = wild_seg_shard(delim, hash_str_const(seg0));
-        if read(&self.prefix_maps[si]).get(seg0).is_some_and(|pats| visit_wild_pats(pats, delim, name, &mut f)) {
+        if (prefix_mask & (1u64 << si)) != 0 && read(&self.prefix_maps[si]).get(seg0).is_some_and(|pats| visit_wild_pats(pats, delim, name, &mut f)) {
           return;
         }
       }
@@ -392,6 +395,7 @@ impl WildcardRegistry {
           drops.1.extend(self.other_pats[di].swap(val));
         }
       }
+      self.prefix_mask.store(*prefix_mask, Ordering::Release);
       self.other_mask.store(*other_mask, Ordering::Release);
       self.pattern_count.store(*pattern_count, Ordering::Release);
       self.mark_clean_version();
@@ -415,6 +419,7 @@ impl WildcardRegistry {
       _ = st.other.as_mut().map(|oth| oth[di].clear());
     }
     (st.other_mask, st.pattern_count) = (0, 0);
+    self.prefix_mask.store(0, Ordering::Release);
     self.other_mask.store(0, Ordering::Release);
     self.pattern_count.store(0, Ordering::Release);
     self.mark_clean_version();
@@ -463,14 +468,17 @@ impl WildcardRegistry {
   }
   pub(super) fn insert(&self, wk: WildcardKey, priority: i32, entry: Arc<HookEntry>, prepend: bool, max_guard: Option<(usize, u64)>) -> Option<usize> {
     let is_sync = (entry.handler.wild_bits() & 1) != 0;
-    _ = entry.slot.set(HookSlot::Wildcard(wk.clone(), priority));
     let warn = {
       let mut st = lock(&self.state);
-      let bucket = st.buckets.entry_or_default(wk.clone());
-      bucket.1.insert(priority, entry, prepend);
-      let warn = max_guard.and_then(|(max, gen_id)| {
-        let n = bucket.1.len();
-        (n > max && bucket.0 != gen_id).then(|| (bucket.0 = gen_id, n).1)
+      if !entry.is_alive() {
+        return None;
+      }
+      let warn = st.buckets.with_entry_or_default(wk.clone(), |bucket| {
+        bucket.1.insert(priority, entry, prepend);
+        max_guard.and_then(|(max, gen_id)| {
+          let n = bucket.1.len();
+          (n > max && bucket.0 != gen_id).then(|| (bucket.0 = gen_id, n).1)
+        })
       });
       _ = st.dirty_keys.insert(wk, ());
       self.mark_dirty();

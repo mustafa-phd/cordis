@@ -53,13 +53,17 @@ pub(super) static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 thread_local! {
   static SYNC_EMIT_DEPTH: Cell<u16> = const { Cell::new(0) };
 }
-pub(super) struct SyncDepthGuard;
+pub(super) struct SyncDepthGuard(u16);
 impl SyncDepthGuard {
   #[inline(always)]
   pub(super) fn enter() -> Option<Self> {
     SYNC_EMIT_DEPTH.with(|c| {
       let d = c.get();
-      (d < MAX_SYNC_EMIT_DEPTH).then(|| (c.set(d + 1), Self).1)
+      if d >= MAX_SYNC_EMIT_DEPTH {
+        return None;
+      }
+      c.set(d + 1);
+      Some(Self(d))
     })
   }
   #[inline(always)]
@@ -75,7 +79,8 @@ impl SyncDepthGuard {
 impl Drop for SyncDepthGuard {
   #[inline(always)]
   fn drop(&mut self) {
-    SYNC_EMIT_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+    let prev = self.0;
+    let _ = SYNC_EMIT_DEPTH.try_with(|c| c.set(prev));
   }
 }
 
@@ -86,10 +91,10 @@ pub type AsyncNext<O> = Arc<dyn Fn() -> BoxFuture<'static, Result<O, CoreError>>
 pub(super) type TypedSync<P, O> = Arc<dyn Fn(&P) -> Result<O, CoreError> + Send + Sync>;
 pub(super) type TypedSyncEmit<P> = Arc<dyn Fn(&P) -> Option<Box<ErrMsg>> + Send + Sync>;
 pub(super) type TypedAsync<P, O> = Arc<dyn Fn(Arc<P>) -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
-pub(super) type TypedAsyncEmit<P> = Arc<dyn Fn(Arc<P>, &mut TaskContext<'_>) -> PollStep<Result<(), CoreError>> + Send + Sync>;
+pub(super) type TypedAsyncEmit<P> = Arc<dyn Fn(Arc<P>, &mut TaskContext<'_>) -> PollStep<Option<Box<str>>> + Send + Sync>;
 pub(super) type TypedAsyncCascade<P, O> = Arc<dyn Fn(Arc<P>, AsyncNext<O>) -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
 pub(super) type TypedMutSyncEmit<P> = Arc<dyn Fn(&mut P, &mut EventControl) -> Option<Box<ErrMsg>> + Send + Sync>;
-pub(super) type TypedAsyncMut<P> = Arc<dyn Fn(P, EventControl, &mut TaskContext<'_>) -> PollStep<Result<(P, EventControl), CoreError>> + Send + Sync>;
+pub(super) type TypedAsyncMut<P> = Arc<dyn Fn(P, EventControl, &mut TaskContext<'_>) -> PollStep<Result<(P, EventControl), Box<CoreError>>> + Send + Sync>;
 pub(super) type ScopeTag = (u32, u64);
 #[inline(always)]
 pub(super) fn scope_tag_matches((depth, leaf): ScopeTag, target: &[u64]) -> bool {
@@ -97,6 +102,7 @@ pub(super) fn scope_tag_matches((depth, leaf): ScopeTag, target: &[u64]) -> bool
   d == 0 || (d <= target.len() && target[d - 1] == leaf)
 }
 
+#[derive(Clone)]
 pub(super) enum FastSlice<F> {
   One(F),
   Two([F; 2]),

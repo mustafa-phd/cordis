@@ -241,14 +241,20 @@ struct AliasTable {
   targets: FastMap<u64, Component>,
 }
 
+const RUNTIME_SHARDS: usize = 16;
+
 #[derive(Default)]
 pub(super) struct ComponentRegistryInner {
-  runtimes: RwLock<FastMap<u64, Arc<ComponentRuntime>>>,
+  runtimes: [RwLock<FastMap<u64, Arc<ComponentRuntime>>>; RUNTIME_SHARDS],
   alias_count: AtomicUsize,
   aliases: RwLock<AliasTable>,
   providers: RwLock<ProviderIndex>,
 }
 impl ComponentRegistryInner {
+  #[inline(always)]
+  fn runtime_shard(&self, id: u64) -> &RwLock<FastMap<u64, Arc<ComponentRuntime>>> {
+    &self.runtimes[(id as usize) & (RUNTIME_SHARDS - 1)]
+  }
   pub(super) fn add_provider(&self, fiber: &Fiber, service: &str) {
     write(&self.providers).add(fiber, service);
   }
@@ -290,11 +296,12 @@ impl ComponentRegistryInner {
     self.check_cycles(&[id], &FastMap::from_iter([(id, (name.to_owned(), ctx.clone(), inject, provide.to_vec()))]), &ov)
   }
   pub(super) fn prune_runtime_if_empty(&self, id: u64, expected: Option<&Arc<ComponentRuntime>>) {
-    let mut rts = write(&self.runtimes);
+    let mut rts = write(self.runtime_shard(id));
     if !rts.get(&id).is_some_and(|cur| expected.is_none_or(|e| Arc::ptr_eq(cur, e)) && cur.is_empty()) {
       return;
     }
     let old_rt = rts.remove(&id);
+    drop(rts);
     let old_comp = (self.alias_count.load(Ordering::Acquire) != 0).then(|| {
       let mut a = write(&self.aliases);
       let old = a.targets.remove(&id);
@@ -302,7 +309,7 @@ impl ComponentRegistryInner {
       self.alias_count.store(a.targets.len(), Ordering::Release);
       old
     });
-    drop((rts, old_comp, old_rt));
+    drop((old_comp, old_rt));
   }
 }
 
@@ -335,7 +342,7 @@ impl Context {
     let comps = &self.inner.root.components;
     let old_id = if comps.alias_count.load(Ordering::Acquire) == 0 { old.id } else { read(&comps.aliases).ids.get(&old.id).copied().unwrap_or(old.id) };
     let (mut overrides, mut overlay, mut replaced_ids) = (FastMap::default(), FastMap::<String, Vec<u64>>::default(), Vec::new());
-    if let Some(old_rt) = read(&comps.runtimes).get(&old_id).cloned() {
+    if let Some(old_rt) = read(comps.runtime_shard(old_id)).get(&old_id).cloned() {
       let inherit_live = new_comp.provide.is_empty() && old_rt.provide.is_empty();
       for f in old_rt.fibers() {
         let (fid, fctx) = (f.id(), f.ctx());
@@ -351,7 +358,6 @@ impl Context {
     comps.check_cycles(&replaced_ids, &overrides, &overlay)?;
     let (same_id, mk_rt) = (old_id == new_comp.id, |c: &Component| ComponentRuntime::new(c.id, c.name.clone(), c.provide.clone(), c.executor.clone()));
     let (rts_pair, _dropped) = {
-      let mut rts = write(&comps.runtimes);
       let mut a = write(&comps.aliases);
       let dropped = if same_id {
         (a.targets.insert(old_id, new_comp.clone()), None)
@@ -378,18 +384,19 @@ impl Context {
         (d, a.targets.insert(new_comp.id, new_comp.clone()))
       };
       comps.alias_count.store(a.targets.len(), Ordering::Release);
-      drop(a);
       let rts_pair = if same_id {
-        rts.get_mut(&old_id).map(|slot| {
+        write(comps.runtime_shard(old_id)).get_mut(&old_id).map(|slot| {
           let fresh = mk_rt(&new_comp);
           (std::mem::replace(slot, Arc::clone(&fresh)), fresh)
         })
       } else {
-        rts.get(&old_id).cloned().filter(|rt| !rt.is_empty()).map(|old_rt| {
-          let new_rt = Arc::clone(rts.entry(new_comp.id).or_insert_with(|| mk_rt(&new_comp)));
+        let old_rt = read(comps.runtime_shard(old_id)).get(&old_id).cloned().filter(|rt| !rt.is_empty());
+        old_rt.map(|old_rt| {
+          let new_rt = Arc::clone(write(comps.runtime_shard(new_comp.id)).entry(new_comp.id).or_insert_with(|| mk_rt(&new_comp)));
           (old_rt, new_rt)
         })
       };
+      drop(a);
       (rts_pair, dropped)
     };
     let Some((old_rt, new_rt)) = rts_pair else {
@@ -419,7 +426,7 @@ impl Context {
       comps.detect_cycle_for(0, &name, self, &component.inject, &declared_provisions(self, &component.provide))?;
     }
     let Component { id, name, inject: comp_inject, provide, executor } = component;
-    let runtime = Arc::clone(write(&comps.runtimes).entry(id).or_insert_with(|| ComponentRuntime::new(id, name, provide, executor)));
+    let runtime = Arc::clone(write(comps.runtime_shard(id)).entry(id).or_insert_with(|| ComponentRuntime::new(id, name, provide, executor)));
     let (has_inject, inject) = (!comp_inject.is_empty(), if !comp_inject.is_empty() { Arc::new(comp_inject) } else { empty_inject() });
     let fiber = Fiber::new_child(Arc::clone(&self.inner.root), self.clone(), options, config, Arc::clone(&inject), Arc::clone(&runtime));
     let fiber_ctx = self.set_child_fiber(fiber.clone(), 1);

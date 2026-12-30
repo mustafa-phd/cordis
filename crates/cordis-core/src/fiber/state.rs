@@ -42,10 +42,11 @@ impl FiberState {
   pub(super) const STATE_MASK: u8 = 0x0f;
   pub(super) const DISPOSED_BIT: u8 = 0x10;
   pub(super) const BUSY_BIT: u8 = 0x20;
+  pub(super) const DERIVED_UNATTACHED_BIT: u8 = 0x40;
   const READY_MASK: u8 = 0x0b | Self::DISPOSED_BIT;
   #[inline(always)]
-  fn encode(self, disposed: bool, busy: bool) -> u8 {
-    (self as u8) | (u8::from(disposed) << 4) | (u8::from(busy) << 5)
+  fn encode(self, disposed: bool, busy: bool, derived_unattached: bool) -> u8 {
+    (self as u8) | (u8::from(disposed) << 4) | (u8::from(busy) << 5) | (u8::from(derived_unattached) << 6)
   }
   #[inline(always)]
   fn decode(bits: u8) -> Self {
@@ -197,8 +198,9 @@ impl_debug! {
 impl Fiber {
   #[allow(clippy::too_many_arguments)]
   fn build(id: u64, is_root: bool, root: Arc<RootState>, parent: Option<Context>, derived_root: Option<(Weak<FiberInner>, u64)>, ancestor_ids: IdPath, options: FiberOptions, data: FiberData) -> Self {
+    let unattached = derived_root.is_some();
     let (state_bits, generation, active_tasks, settle_waiters) =
-      (AtomicU8::new(data.state.encode(data.disposed, data.is_busy())), AtomicU64::new(data.generation), AtomicUsize::new(0), AtomicUsize::new(0));
+      (AtomicU8::new(data.state.encode(data.disposed, data.is_busy(), unattached)), AtomicU64::new(data.generation), AtomicUsize::new(0), AtomicUsize::new(0));
     let (tasks_notify, settle_notify, data) = (Notify::new(), Notify::new(), RwLock::new(data));
     Self {
       inner: Arc::new(FiberInner {
@@ -251,9 +253,14 @@ impl Fiber {
       FiberData { state: FiberState::Pending, config: Some(config), inject: (!inject.is_empty()).then_some(inject), runtime: Some(runtime), ..Default::default() },
     )
   }
-  #[inline]
-  pub(super) fn is_derived_root_expired(&self) -> bool {
+  #[cold]
+  #[inline(never)]
+  pub(super) fn is_derived_root_expired_slow(&self) -> bool {
     !self.inner.derived_attached.load(Ordering::Acquire) && self.inner.derived_root.as_ref().is_some_and(|(w, gen_id)| w.upgrade().is_none_or(|rf| rf.generation.load(Ordering::Acquire) != *gen_id))
+  }
+  #[inline(always)]
+  pub(super) fn is_derived_root_expired(&self) -> bool {
+    (self.inner.state_bits.load(Ordering::Acquire) & FiberState::DERIVED_UNATTACHED_BIT) != 0 && self.is_derived_root_expired_slow()
   }
   pub fn id(&self) -> u64 {
     self.inner.id
@@ -261,11 +268,15 @@ impl Fiber {
   pub fn is_root(&self) -> bool {
     self.inner.is_root
   }
+  #[inline]
   pub fn is_ready(&self) -> bool {
-    !self.is_derived_root_expired() && FiberState::is_ready_bits(self.inner.state_bits.load(Ordering::Acquire))
+    let b = self.inner.state_bits.load(Ordering::Acquire);
+    ((b & FiberState::DERIVED_UNATTACHED_BIT) == 0 || !self.is_derived_root_expired_slow()) && FiberState::is_ready_bits(b)
   }
+  #[inline]
   pub fn is_disposed(&self) -> bool {
-    FiberState::is_disposed_bits(self.inner.state_bits.load(Ordering::Acquire)) || self.is_derived_root_expired()
+    let b = self.inner.state_bits.load(Ordering::Acquire);
+    FiberState::is_disposed_bits(b) || ((b & FiberState::DERIVED_UNATTACHED_BIT) != 0 && self.is_derived_root_expired_slow())
   }
   #[inline(always)]
   pub(crate) fn ancestor_ids(&self) -> &IdPath {
@@ -323,7 +334,8 @@ impl Fiber {
   }
   #[inline]
   pub(super) fn sync_bits(&self, d: &FiberData) {
-    self.inner.state_bits.store(d.state.encode(d.disposed, d.is_busy()), Ordering::Release);
+    let unattached = !self.inner.derived_attached.load(Ordering::Relaxed);
+    self.inner.state_bits.store(d.state.encode(d.disposed, d.is_busy(), unattached), Ordering::Release);
   }
   pub(super) fn deadline(&self, apply: bool) -> Deadline {
     start_deadline(if apply { self.inner.options.apply_timeout } else { self.inner.options.dispose_timeout }.or(Some(DEFAULT_TIMEOUT)))
@@ -359,12 +371,12 @@ impl Fiber {
   pub(crate) fn is_derived_root(&self) -> bool {
     self.inner.derived_root.is_some()
   }
-  #[inline]
+  #[inline(always)]
   pub(crate) fn is_active_or_unloading(&self) -> bool {
-    if self.is_derived_root_expired() {
+    let b = self.inner.state_bits.load(Ordering::Acquire);
+    if (b & FiberState::DERIVED_UNATTACHED_BIT) != 0 && self.is_derived_root_expired_slow() {
       return false;
     }
-    let b = self.inner.state_bits.load(Ordering::Acquire);
     FiberState::is_running_bits(b) || (b & FiberState::STATE_MASK) == FiberState::Unloading as u8
   }
   #[inline]

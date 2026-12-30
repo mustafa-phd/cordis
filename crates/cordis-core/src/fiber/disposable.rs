@@ -13,12 +13,12 @@ use futures_util::future::BoxFuture;
 use std::{
   future::Future,
   sync::{
-    Arc, LazyLock, Mutex, Weak,
+    Arc, LazyLock, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
   time::Duration,
 };
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, oneshot};
 
 pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_millis(10_000);
 pub(super) static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(1);
@@ -91,7 +91,8 @@ pub(crate) struct EffectEntry {
   pub(super) label: Option<EffectLabel>,
   has_async_subtree: bool,
   pub(super) disposed: AtomicBool,
-  done: Option<watch::Sender<bool>>,
+  done: AtomicBool,
+  done_notify: OnceLock<Notify>,
   pub(super) state: Mutex<EffectState>,
 }
 pub(super) enum SyncMode<'a> {
@@ -104,20 +105,30 @@ pub(super) fn timeout_err_for(owner: Option<&Fiber>, phase: &str, d: Duration) -
 }
 impl EffectEntry {
   fn mark_done(&self) {
-    if let Some(tx) = &self.done {
-      _ = tx.send_replace(true);
+    self.done.store(true, Ordering::SeqCst);
+    if let Some(n) = self.done_notify.get() {
+      n.notify_waiters();
     }
   }
   fn is_done(&self) -> bool {
-    self.done.as_ref().is_none_or(|tx| *tx.borrow())
+    !self.has_async_subtree || self.done.load(Ordering::Acquire)
   }
   pub(super) fn done_guard(self: &Arc<Self>) -> Option<DoneOnDrop> {
-    self.done.is_some().then(|| DoneOnDrop(Arc::clone(self)))
+    self.has_async_subtree.then(|| DoneOnDrop(Arc::clone(self)))
   }
   pub(super) async fn wait_done(&self) {
-    if let Some(tx) = &self.done {
-      let mut rx = tx.subscribe();
-      _ = rx.wait_for(|&done| done).await;
+    if !self.has_async_subtree || self.done.load(Ordering::Acquire) {
+      return;
+    }
+    let notify = self.done_notify.get_or_init(Notify::new);
+    loop {
+      let notified = notify.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
+      if self.done.load(Ordering::SeqCst) {
+        return;
+      }
+      notified.await;
     }
   }
   #[inline]
@@ -144,8 +155,15 @@ impl EffectEntry {
     Self::detach_step(self.id, o, k);
   }
   pub(super) fn mk(has_async_subtree: bool, children: Vec<Arc<Self>>, disposer: Option<InternalDisposer>, label: Option<EffectLabel>, owner: Option<Weak<FiberInner>>, key: Option<Key>) -> Arc<Self> {
-    let done = has_async_subtree.then(|| watch::channel(false).0);
-    Arc::new(Self { id: NEXT_EFFECT_ID.fetch_add(1, Ordering::Relaxed), label, has_async_subtree, disposed: AtomicBool::new(false), done, state: Mutex::new((children, disposer, owner, key)) })
+    Arc::new(Self {
+      id: NEXT_EFFECT_ID.fetch_add(1, Ordering::Relaxed),
+      label,
+      has_async_subtree,
+      disposed: AtomicBool::new(false),
+      done: AtomicBool::new(!has_async_subtree),
+      done_notify: OnceLock::new(),
+      state: Mutex::new((children, disposer, owner, key)),
+    })
   }
   pub(super) fn from_output(output: EffectOutput, label: Option<EffectLabel>, owner: Option<Weak<FiberInner>>) -> Arc<Self> {
     match output {
@@ -307,10 +325,48 @@ impl Disposable {
     if !self.entry.has_async_subtree {
       return self.dispose_sync();
     }
-    let Some(p) = self.entry.take_if_undisposed(true) else {
+    let Some(mut p) = self.entry.take_if_undisposed(true) else {
       self.entry.wait_done().await;
       return Ok(());
     };
+    if p.0.is_empty()
+      && matches!(p.1, Some(InternalDisposer::Provider { .. }))
+      && let Some(InternalDisposer::Provider { svcs, binding }) = p.1.take()
+    {
+      let done = self.entry.done_guard();
+      let inline_detach = p.2.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&binding.ctx.fiber().inner))).then(|| p.3.map(|k| (k, self.entry.id))).flatten();
+      let (removed, had_deps) = svcs.unregister_binding_with_detach(&binding, binding.ctx.fiber().is_ready(), inline_detach);
+      if inline_detach.is_none() {
+        EffectEntry::detach_step(self.entry.id, p.2.take(), p.3.take());
+      }
+      if !removed {
+        return Ok(());
+      }
+      if !had_deps {
+        svcs.wake_contenders(&binding.name, binding.realm);
+        return Ok(());
+      }
+      let owner_fiber = p.2.as_ref().and_then(Weak::upgrade).map(|inner| Fiber { inner });
+      let wait_fut = async move {
+        let _done = done;
+        let _wake = DropGuard(Some(|| svcs.wake_contenders(&binding.name, binding.realm)));
+        binding.wait_dependents_empty().await;
+        Ok(())
+      };
+      if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let rt = owner_fiber.as_ref().map(|f| {
+          f.inner.root.runtime.active.fetch_add(1, Ordering::AcqRel);
+          Arc::clone(&f.inner.root.runtime)
+        });
+        let (tx, rx) = oneshot::channel();
+        handle.spawn(async move {
+          let _rt_guard = rt.map(|t| DropGuard(Some(move || t.exit_work())));
+          _ = tx.send(wait_fut.await);
+        });
+        return rx.await.unwrap_or(Ok(()));
+      }
+      return wait_fut.await;
+    }
     let owner_fiber = p.2.as_ref().and_then(Weak::upgrade).map(|inner| Fiber { inner });
     let entry = Arc::clone(&self.entry);
     let run_cleanup = {
@@ -318,16 +374,6 @@ impl Disposable {
       let owner_fiber = owner_fiber.clone();
       async move {
         let _done = entry.done_guard();
-        if p.0.is_empty()
-          && let Some(InternalDisposer::Provider { svcs, binding }) = p.1
-        {
-          let inline_detach = p.2.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&binding.ctx.fiber().inner))).then(|| p.3.map(|k| (k, entry.id))).flatten();
-          EffectEntry::dispose_provider(&svcs, &binding, inline_detach).await;
-          if inline_detach.is_none() {
-            EffectEntry::detach_step(entry.id, p.2, p.3);
-          }
-          return Ok(());
-        }
         EffectEntry::run_async_parts(entry.id, p, true, Some(owner_fiber)).await
       }
     };
