@@ -1,11 +1,11 @@
 use super::h1_wire::{
   CursorBuf, FramingError, H1FramingError, H1FramingHooks, H1Phase, HeadParseError, HeadStep, WriteBufs, drive_h1_framing, move_read_bytes, parse_h1_request_head, parse_h1_response_head,
 };
-use super::native::{HAPPY_EYEBALLS_DELAY, TcpSocketOptions, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
+use super::native::{HAPPY_EYEBALLS_DELAY, TcpSocketOptions, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs, resolve_host_addrs};
 use crate::{error::HttpErrorCode, headers::is_valid_http_field_value, proxy::ProxyScheme, security::SSRF_BLOCKED_PREFIX, security::is_blocked_ip};
 use ntex::{Error as NtexError, SharedCfg, codec::Decoder, connect::Connect, connect::ConnectError, http::StatusCode, util::BytesMut as NtexBytesMut};
 use ntex::{io::Base, io::FilterBuf, io::FilterLayer, io::Io, io::Layer, io::Sealed, service::Ctx, service::Service};
-use std::{borrow::Cow, cell::RefCell, fmt, io, net::IpAddr, net::SocketAddr, net::ToSocketAddrs, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, fmt, io, net::IpAddr, net::SocketAddr, sync::Arc};
 #[cfg(feature = "tls")]
 pub(super) type TlsArg = Arc<rustls::ClientConfig>;
 #[cfg(not(feature = "tls"))]
@@ -33,6 +33,13 @@ pub(super) fn conn_err(kind: io::ErrorKind, msg: impl Into<Box<dyn std::error::E
 }
 fn inv(m: &'static str) -> io::Error {
   wire_io_err(io::ErrorKind::InvalidData, HttpErrorCode::ProtocolError, m)
+}
+async fn write_flush(io: &Io<Sealed>, bytes: &[u8]) -> Result<(), NtexError<ConnectError>> {
+  io.encode_slice(bytes).map_err(|e| NtexError::from(ConnectError::Io(e)))?;
+  io.flush(true).await.map_err(|e| NtexError::from(ConnectError::Io(e)))
+}
+async fn recv_or_eof<D: Decoder<Error = io::Error>>(io: &Io<Sealed>, codec: &D, eof_msg: &'static str) -> Result<D::Item, NtexError<ConnectError>> {
+  io.recv(codec).await.map_err(|e| NtexError::from(ConnectError::Io(e.into_inner())))?.ok_or_else(|| conn_err(io::ErrorKind::UnexpectedEof, eof_msg))
 }
 fn fmt_host(host: &str) -> String {
   if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_owned() }
@@ -128,7 +135,7 @@ impl Decoder for ConnectCodec {
       return if src.len() > MAX_HEAD_BYTES { Err(wire_io_err(io::ErrorKind::InvalidData, HttpErrorCode::HeaderSectionTooLarge, "proxy CONNECT response header too large")) } else { Ok(None) };
     };
     let head_bytes = &scan[..end + 4];
-    let parsed = match parse_h1_response_head(head_bytes, MAX_HEAD_BYTES, true, false, None) {
+    let parsed = match parse_h1_response_head(head_bytes, MAX_HEAD_BYTES, true, false) {
       Ok(ntex_httparse::Status::Complete(resp)) => resp,
       Err(HeadParseError::Framing(fe)) => return Err(framing_err_to_io(fe)),
       _ => return Err(inv("malformed proxy CONNECT response")),
@@ -173,18 +180,7 @@ impl ProxyBase {
       ensure!(!addrs.is_empty(), NtexError::from(ConnectError::NoRecords));
       addrs.to_vec()
     } else {
-      let trimmed = self.host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&self.host);
-      if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        vec![SocketAddr::new(ip, self.port)]
-      } else {
-        let (host, port) = (trimmed.to_owned(), self.port);
-        let resolved = ntex::rt::spawn_blocking(move || (host.as_str(), port).to_socket_addrs().map(|it| it.collect::<Vec<_>>()))
-          .await
-          .map_err(|e| NtexError::from(ConnectError::Resolver(io::Error::other(e))))?
-          .map_err(|e| NtexError::from(ConnectError::Resolver(e)))?;
-        ensure!(!resolved.is_empty(), NtexError::from(ConnectError::NoRecords));
-        resolved
-      }
+      resolve_host_addrs(&self.host, self.port).await?
     };
     filter_addrs_for_local_address(&mut addrs, self.tcp_opts.local_address).map_err(|msg| conn_err(io::ErrorKind::InvalidInput, msg))?;
     if addrs.len() == 1 {
@@ -241,11 +237,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnectConnector {
     drop(wire);
     encode_res.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
     io.flush(true).await.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
-    let (status, reason) = io
-      .recv(&ConnectCodec)
-      .await
-      .map_err(|e| NtexError::from(ConnectError::Io(e.into_inner())))?
-      .ok_or_else(|| conn_err(io::ErrorKind::UnexpectedEof, "unexpected EOF reading proxy CONNECT response"))?;
+    let (status, reason) = recv_or_eof(&io, &ConnectCodec, "unexpected EOF reading proxy CONNECT response").await?;
     ensure!(status == 200, conn_err(io::ErrorKind::Other, format!("proxy CONNECT to {authority} via {} failed with HTTP {status} {reason}", self.sanitized)));
     Ok(io)
   }
@@ -331,35 +323,37 @@ pub(super) struct SocksProxyConnector {
 
 impl SocksProxyConnector {
   async fn resolve_target(&self, req: &Connect<ntex::url::Url>) -> Result<SocksTarget, NtexError<ConnectError>> {
-    if let Some(addr) = req.addrs().next() {
-      if self.base.bp && is_blocked_ip(addr.ip(), self.allow_loopback) {
-        return Err(typed_conn_err(io::ErrorKind::PermissionDenied, HttpErrorCode::PolicyDenied, format!("{SSRF_BLOCKED_PREFIX} target resolves to a blocked IP address")));
+    let is_socks4 = matches!(self.scheme, ProxyScheme::Socks4 | ProxyScheme::Socks4a);
+    let mut addrs_iter = req.addrs().peekable();
+    if addrs_iter.peek().is_some() {
+      let mut chosen = None;
+      for addr in addrs_iter {
+        if self.base.bp && is_blocked_ip(addr.ip(), self.allow_loopback) {
+          return Err(typed_conn_err(io::ErrorKind::PermissionDenied, HttpErrorCode::PolicyDenied, format!("{SSRF_BLOCKED_PREFIX} target resolves to a blocked IP address")));
+        }
+        if chosen.is_none() && (!is_socks4 || addr.is_ipv4()) {
+          chosen = Some(addr);
+        }
       }
+      let addr = chosen.ok_or_else(|| typed_conn_err(io::ErrorKind::InvalidInput, HttpErrorCode::ConfigError, "SOCKS4 does not support IPv6 targets; use socks5"))?;
       return Ok(SocksTarget::Ip(addr.ip(), addr.port()));
     }
-    let raw_host = req.host();
-    let port = req.port();
+    let (raw_host, port) = (req.host(), req.port());
     let trimmed = raw_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(raw_host);
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
       if self.base.bp && is_blocked_ip(ip, self.allow_loopback) {
         return Err(typed_conn_err(io::ErrorKind::PermissionDenied, HttpErrorCode::PolicyDenied, format!("{SSRF_BLOCKED_PREFIX} target resolves to a blocked IP address")));
       }
+      ensure!(!(is_socks4 && ip.is_ipv6()), typed_conn_err(io::ErrorKind::InvalidInput, HttpErrorCode::ConfigError, "SOCKS4 does not support IPv6 targets; use socks5"));
       return Ok(SocksTarget::Ip(ip, port));
     }
     if self.scheme.is_remote_dns() {
-      if self.base.bp {
-        return Err(typed_conn_err(io::ErrorKind::PermissionDenied, HttpErrorCode::PolicyDenied, format!("{SSRF_BLOCKED_PREFIX} missing pinned address for proxied SOCKS request")));
-      }
+      ensure!(!self.base.bp, typed_conn_err(io::ErrorKind::PermissionDenied, HttpErrorCode::PolicyDenied, format!("{SSRF_BLOCKED_PREFIX} missing pinned address for proxied SOCKS request")));
       ensure!(trimmed.len() <= 255, typed_conn_err(io::ErrorKind::InvalidInput, HttpErrorCode::ConfigError, "SOCKS target domain exceeds 255 bytes"));
       ensure!(!trimmed.as_bytes().contains(&0), typed_conn_err(io::ErrorKind::InvalidInput, HttpErrorCode::ConfigError, "SOCKS target domain contains NUL byte"));
       return Ok(SocksTarget::Domain(trimmed.to_owned(), port));
     }
-    let host_owned = trimmed.to_owned();
-    let resolved = ntex::rt::spawn_blocking(move || (host_owned.as_str(), port).to_socket_addrs().map(|it| it.collect::<Vec<_>>()))
-      .await
-      .map_err(|e| NtexError::from(ConnectError::Resolver(io::Error::other(e))))?
-      .map_err(|e| NtexError::from(ConnectError::Resolver(e)))?;
-    ensure!(!resolved.is_empty(), NtexError::from(ConnectError::NoRecords));
+    let resolved = resolve_host_addrs(trimmed, port).await?;
     if self.base.bp {
       for sa in &resolved {
         ensure!(
@@ -368,7 +362,7 @@ impl SocksProxyConnector {
         );
       }
     }
-    let chosen = if self.scheme == ProxyScheme::Socks4 {
+    let chosen = if is_socks4 {
       resolved
         .into_iter()
         .find(SocketAddr::is_ipv4)
@@ -383,14 +377,8 @@ impl SocksProxyConnector {
     if let Some((u, p)) = &self.auth {
       ensure!(u.len() <= 255 && p.len() <= 255, typed_conn_err(io::ErrorKind::InvalidInput, HttpErrorCode::ConfigError, "SOCKS5 username or password exceeds 255 bytes"));
     }
-    let greeting: &[u8] = if self.auth.is_some() { &[0x05, 0x02, 0x00, 0x02] } else { &[0x05, 0x01, 0x00] };
-    io.encode_slice(greeting).map_err(|e| NtexError::from(ConnectError::Io(e)))?;
-    io.flush(true).await.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
-    let [ver, method] = io
-      .recv(&FixedBytesCodec::<2>)
-      .await
-      .map_err(|e| NtexError::from(ConnectError::Io(e.into_inner())))?
-      .ok_or_else(|| conn_err(io::ErrorKind::UnexpectedEof, "unexpected EOF reading SOCKS5 method selection"))?;
+    write_flush(io, if self.auth.is_some() { &[0x05, 0x02, 0x00, 0x02] } else { &[0x05, 0x01, 0x00] }).await?;
+    let [ver, method] = recv_or_eof(io, &FixedBytesCodec::<2>, "unexpected EOF reading SOCKS5 method selection").await?;
     ensure!(ver == 0x05, NtexError::from(ConnectError::Io(inv("invalid SOCKS5 version in method selection"))));
     match method {
       0x00 => {}
@@ -399,8 +387,7 @@ impl SocksProxyConnector {
           return Err(conn_err(io::ErrorKind::PermissionDenied, format!("SOCKS5 proxy {} requires username/password authentication", self.sanitized)));
         };
         let mut auth_buf = zeroize::Zeroizing::new(Vec::with_capacity(3 + u.len() + p.len()));
-        auth_buf.push(0x01);
-        auth_buf.push(u.len() as u8);
+        auth_buf.extend_from_slice(&[0x01, u.len() as u8]);
         auth_buf.extend_from_slice(u.as_bytes());
         auth_buf.push(p.len() as u8);
         auth_buf.extend_from_slice(p.as_bytes());
@@ -408,11 +395,7 @@ impl SocksProxyConnector {
         drop(auth_buf);
         enc.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
         io.flush(true).await.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
-        let [aver, status] = io
-          .recv(&FixedBytesCodec::<2>)
-          .await
-          .map_err(|e| NtexError::from(ConnectError::Io(e.into_inner())))?
-          .ok_or_else(|| conn_err(io::ErrorKind::UnexpectedEof, "unexpected EOF reading SOCKS5 auth response"))?;
+        let [aver, status] = recv_or_eof(io, &FixedBytesCodec::<2>, "unexpected EOF reading SOCKS5 auth response").await?;
         ensure!(aver == 0x01, NtexError::from(ConnectError::Io(inv("invalid SOCKS5 auth subnegotiation version"))));
         ensure!(status == 0x00, conn_err(io::ErrorKind::PermissionDenied, format!("SOCKS5 authentication failed at {} (status 0x{status:02x})", self.sanitized)));
       }
@@ -440,13 +423,8 @@ impl SocksProxyConnector {
       }
     };
     req_buf.extend_from_slice(&port.to_be_bytes());
-    io.encode_slice(&req_buf).map_err(|e| NtexError::from(ConnectError::Io(e)))?;
-    io.flush(true).await.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
-    let (rver, rep) = io
-      .recv(&Socks5ReplyCodec)
-      .await
-      .map_err(|e| NtexError::from(ConnectError::Io(e.into_inner())))?
-      .ok_or_else(|| conn_err(io::ErrorKind::UnexpectedEof, "unexpected EOF reading SOCKS5 CONNECT reply"))?;
+    write_flush(io, &req_buf).await?;
+    let (rver, rep) = recv_or_eof(io, &Socks5ReplyCodec, "unexpected EOF reading SOCKS5 CONNECT reply").await?;
     ensure!(rver == 0x05, NtexError::from(ConnectError::Io(inv("invalid SOCKS5 reply version"))));
     ensure!(rep == 0x00, conn_err(io::ErrorKind::Other, format!("SOCKS5 CONNECT via {} failed: {} (0x{rep:02x})", self.sanitized, socks5_reply_reason(rep))));
     Ok(())
@@ -474,11 +452,7 @@ impl SocksProxyConnector {
     drop(req_buf);
     enc.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
     io.flush(true).await.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
-    let reply = io
-      .recv(&FixedBytesCodec::<8>)
-      .await
-      .map_err(|e| NtexError::from(ConnectError::Io(e.into_inner())))?
-      .ok_or_else(|| conn_err(io::ErrorKind::UnexpectedEof, "unexpected EOF reading SOCKS4 reply"))?;
+    let reply = recv_or_eof(io, &FixedBytesCodec::<8>, "unexpected EOF reading SOCKS4 reply").await?;
     ensure!(reply[0] == 0x00, NtexError::from(ConnectError::Io(inv("invalid SOCKS4 reply version"))));
     ensure!(reply[1] == 0x5A, conn_err(io::ErrorKind::Other, format!("SOCKS4 CONNECT via {} failed: {} (0x{:02x})", self.sanitized, socks4_reply_reason(reply[1]), reply[1])));
     Ok(())

@@ -45,7 +45,7 @@ impl CursorBuf {
 }
 
 #[inline]
-fn trim_ows(mut b: &[u8]) -> &[u8] {
+pub(in crate::transport) fn trim_ows(mut b: &[u8]) -> &[u8] {
   while let [b' ' | b'\t', rest @ ..] = b {
     b = rest;
   }
@@ -55,7 +55,8 @@ fn trim_ows(mut b: &[u8]) -> &[u8] {
   b
 }
 
-fn parse_content_length(value: &[u8]) -> Option<u64> {
+#[inline]
+pub(in crate::transport) fn parse_content_length(value: &[u8]) -> Option<u64> {
   cordis_integrity::parse_ascii_u64(trim_ows(value))
 }
 
@@ -65,7 +66,6 @@ const HEADER_BATCH_SIZE: usize = 32;
 pub(super) struct H1Framing {
   pub(super) content_length: Option<u64>,
   pub(super) chunked: bool,
-  pub(super) has_spoof_header: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,22 +87,19 @@ pub(super) enum HeadParseError {
 
 pub(super) struct ParsedRequestHead {
   pub(super) head_len: usize,
-  pub(super) is_head: bool,
   pub(super) framing: H1Framing,
 }
 
 pub(super) struct ParsedResponseHead<'a> {
   pub(super) head_len: usize,
-  pub(super) version: u8,
   pub(super) code: u16,
   pub(super) reason: &'a [u8],
-  pub(super) framing: H1Framing,
 }
 
-fn scan_headers_framing(buf: &[u8], start: usize, max_headers: usize, forbid_body: bool, check_te: bool, check_spoof: Option<&[u8]>) -> Result<Status<(usize, H1Framing)>, HeadParseError> {
+fn scan_headers_framing(buf: &[u8], start: usize, max_headers: usize, forbid_body: bool, check_te: bool) -> Result<Status<(usize, H1Framing)>, HeadParseError> {
   let mut batch = [MaybeUninit::<httparse::Header>::uninit(); HEADER_BATCH_SIZE];
   let (mut pos, mut count) = (start, 0usize);
-  let (mut content_length, mut chunked, mut has_spoof_header) = (None::<u64>, false, false);
+  let (mut content_length, mut chunked) = (None::<u64>, false);
   loop {
     let slice = &buf[pos..];
     let parsed = httparse::parse_headers(slice, &mut batch).map_err(|_| HeadParseError::Syntax)?;
@@ -123,16 +120,11 @@ fn scan_headers_framing(buf: &[u8], start: usize, max_headers: usize, forbid_bod
           ensure!(content_length.is_none(), HeadParseError::Framing(FramingError::ConflictingTransferEncoding));
           chunked = true;
         }
-      } else if let Some(spoof) = check_spoof
-        && !has_spoof_header
-        && name.eq_ignore_ascii_case(spoof)
-      {
-        has_spoof_header = true;
       }
     }
     pos += parsed.consumed;
     match parsed.status {
-      HeadersStatus::Complete => return Ok(Status::Complete((pos, H1Framing { content_length, chunked, has_spoof_header }))),
+      HeadersStatus::Complete => return Ok(Status::Complete((pos, H1Framing { content_length, chunked }))),
       HeadersStatus::Partial => return Ok(Status::Partial),
       HeadersStatus::Full => {}
     }
@@ -144,23 +136,20 @@ pub(super) fn parse_h1_request_head(buf: &[u8], max_headers: usize) -> Result<St
   let Status::Complete(start) = req.parse(buf).map_err(|_| HeadParseError::Syntax)? else {
     return Ok(Status::Partial);
   };
-  let is_head = buf[req.method.start..req.method.end].eq_ignore_ascii_case(b"HEAD");
-  match scan_headers_framing(buf, start, max_headers, false, true, None)? {
-    Status::Complete((head_len, framing)) => Ok(Status::Complete(ParsedRequestHead { head_len, is_head, framing })),
+  match scan_headers_framing(buf, start, max_headers, false, true)? {
+    Status::Complete((head_len, framing)) => Ok(Status::Complete(ParsedRequestHead { head_len, framing })),
     Status::Partial => Ok(Status::Partial),
   }
 }
 
-pub(super) fn parse_h1_response_head<'a>(
-  buf: &'a [u8], max_headers: usize, forbid_body_on_2xx: bool, check_te: bool, check_spoof: Option<&str>,
-) -> Result<Status<ParsedResponseHead<'a>>, HeadParseError> {
+pub(super) fn parse_h1_response_head<'a>(buf: &'a [u8], max_headers: usize, forbid_body_on_2xx: bool, check_te: bool) -> Result<Status<ParsedResponseHead<'a>>, HeadParseError> {
   let mut resp = httparse::Response::default();
   let Status::Complete(start) = resp.parse(buf).map_err(|_| HeadParseError::Syntax)? else {
     return Ok(Status::Partial);
   };
   let forbid_body = forbid_body_on_2xx && (200..=299).contains(&resp.code);
-  match scan_headers_framing(buf, start, max_headers, forbid_body, check_te, check_spoof.map(str::as_bytes))? {
-    Status::Complete((head_len, framing)) => Ok(Status::Complete(ParsedResponseHead { head_len, version: resp.version, code: resp.code, reason: &buf[resp.reason.start..resp.reason.end], framing })),
+  match scan_headers_framing(buf, start, max_headers, forbid_body, check_te)? {
+    Status::Complete((head_len, _)) => Ok(Status::Complete(ParsedResponseHead { head_len, code: resp.code, reason: &buf[resp.reason.start..resp.reason.end] })),
     Status::Partial => Ok(Status::Partial),
   }
 }

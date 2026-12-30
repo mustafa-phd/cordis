@@ -1107,3 +1107,172 @@ fn resolve_url_without_base_redacts_embedded_credentials() {
     assert!(msg.contains(expected_fragment), "error message lost sanitized URL context {expected_fragment:?}: {msg}");
   }
 }
+
+#[tokio::test]
+async fn final_retry_attempt_preserves_all_request_headers_without_fetch_hooks() {
+  use cordis_http::{FetchFuture, FetchInit, Http, HttpConfig, HttpResponse, HttpTransport, RetryConfig};
+  use std::sync::{Arc, Mutex};
+  use url::Url;
+
+  type CapturedAttempts = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+
+  struct RetryHeaderCapture {
+    fail_before_ok: usize,
+    attempts: CapturedAttempts,
+  }
+  impl HttpTransport for RetryHeaderCapture {
+    fn fetch(&self, _url: Url, init: FetchInit) -> FetchFuture {
+      let mut guard = self.attempts.lock().unwrap();
+      let idx = guard.len();
+      let mut hdrs: Vec<(String, String)> = init.headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.to_owned())).collect();
+      hdrs.sort();
+      guard.push(hdrs);
+      let status = if idx < self.fail_before_ok { 503 } else { 200 };
+      Box::pin(async move { Ok(HttpResponse::new(status, if status == 200 { "OK" } else { "Service Unavailable" }, "done")) })
+    }
+  }
+
+  for max_retries in [1u32, 2u32] {
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let transport = Arc::new(RetryHeaderCapture { fail_before_ok: max_retries as usize, attempts: Arc::clone(&attempts) });
+    let ctx = cordis_core::Context::new();
+    let cfg = HttpConfig::new()
+      .base_url("https://api.example.test")
+      .header("x-base", "base-val")
+      .header("authorization", "Bearer tok-xyz")
+      .retry(RetryConfig::new().max_retries(max_retries).delay(0).max_delay(0).jitter(false));
+    let http = Http::register_with_transport(&ctx, cfg, transport).unwrap();
+    let resp = http.get("/retry-check").header("x-req", "req-val").send().await.unwrap();
+    assert_eq!(resp.status, 200);
+    {
+      let recorded = attempts.lock().unwrap();
+      assert_eq!(recorded.len(), (max_retries as usize) + 1, "expected initial attempt plus {max_retries} retries");
+      for (idx, hdrs) in recorded.iter().enumerate() {
+        assert!(hdrs.iter().any(|(k, v)| k == "x-base" && v == "base-val"), "attempt {idx} (max_retries={max_retries}) missing x-base: {hdrs:?}");
+        assert!(hdrs.iter().any(|(k, v)| k == "authorization" && v == "Bearer tok-xyz"), "attempt {idx} (max_retries={max_retries}) missing authorization: {hdrs:?}");
+        assert!(hdrs.iter().any(|(k, v)| k == "x-req" && v == "req-val"), "attempt {idx} (max_retries={max_retries}) missing x-req: {hdrs:?}");
+      }
+    }
+    ctx.fiber().dispose().await.unwrap();
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn native_fetch_strict_framing_rejects_non_ascii_ows_and_signed_content_length() {
+  use cordis_http::{HttpConfig, HttpErrorCode};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
+  let (_ctx, http) = crate::common::single_worker_http(HttpConfig::default());
+
+  // 1. Request-side Transfer-Encoding with non-ASCII whitespace (U+00A0) must fail before dialing.
+  for bad_te in ["\u{00A0}chunked", "chunked\u{00A0}"] {
+    let err = http.post("http://127.0.0.1:1/never").header("transfer-encoding", bad_te).body("abc").send().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for TE={bad_te:?}, got {err:?}");
+  }
+
+  // 2. Response-side signed Content-Length ("+5") must be rejected with ProtocolError.
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let srv = tokio::spawn(async move {
+    let Ok((mut sock, _)) = listener.accept().await else { return };
+    let mut buf = [0u8; 1024];
+    let _ = sock.read(&mut buf).await;
+    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\nConnection: close\r\n\r\nhello").await;
+    let _ = sock.shutdown().await;
+  });
+
+  let err = http.get(format!("http://127.0.0.1:{port}/signed-cl")).send().await.unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::ProtocolError), "expected ProtocolError for signed response Content-Length, got {err:?}");
+  srv.abort();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn socks4_dual_stack_streaming_request_filters_ipv4_before_connecting() {
+  use bytes::Bytes;
+  use cordis_http::{HttpConfig, HttpError, HttpErrorCode, ProxyConfig, RequestBody};
+  use futures_util::stream;
+  use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+  use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  };
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::{TcpListener, TcpStream};
+
+  let origin = crate::common::spawn_http_sync(|req| crate::common::ok_text(format!("echo:{}", String::from_utf8_lossy(&req.body)))).await;
+  let proxy_accepts = Arc::new(AtomicUsize::new(0));
+  let accepts_c = Arc::clone(&proxy_accepts);
+  let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let proxy_addr = proxy_listener.local_addr().unwrap();
+  let proxy_srv = tokio::spawn(async move {
+    while let Ok((mut client, _)) = proxy_listener.accept().await {
+      accepts_c.fetch_add(1, Ordering::SeqCst);
+      tokio::spawn(async move {
+        let mut hdr = [0u8; 8];
+        if client.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x04 || hdr[1] != 0x01 {
+          return;
+        }
+        let port = u16::from_be_bytes([hdr[2], hdr[3]]);
+        let ip = Ipv4Addr::new(hdr[4], hdr[5], hdr[6], hdr[7]);
+        let mut b = [0u8; 1];
+        while client.read_exact(&mut b).await.is_ok() && b[0] != 0 {}
+        let Ok(mut upstream) = TcpStream::connect(SocketAddr::from((ip, port))).await else {
+          let _ = client.write_all(&[0x00, 0x5B, 0, 0, 0, 0, 0, 0]).await;
+          return;
+        };
+        let _ = client.write_all(&[0x00, 0x5A, 0, 0, 0, 0, 0, 0]).await;
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+      });
+    }
+  });
+
+  let dual_stack = vec![SocketAddr::from((Ipv6Addr::LOCALHOST, origin.addr().port())), origin.addr()];
+  for scheme in ["socks4", "socks4a"] {
+    proxy_accepts.store(0, Ordering::SeqCst);
+    let (ctx, http) = crate::common::single_worker_http(HttpConfig::new().block_private_ips(false).proxy(ProxyConfig::all(format!("{scheme}://{proxy_addr}"))));
+    let body_stream = stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"stream-")), Ok(Bytes::from_static(b"payload"))]);
+    let resp = http
+      .post(format!("http://dual-stack.example.test:{}/upload", origin.addr().port()))
+      .pinned_addrs(dual_stack.clone())
+      .body(RequestBody::stream(Box::pin(body_stream), None))
+      .send()
+      .await
+      .unwrap_or_else(|e| panic!("{scheme} dual-stack streaming request failed: {e}"));
+    assert_eq!(resp.text().await.unwrap(), "echo:stream-payload");
+    assert_eq!(proxy_accepts.load(Ordering::SeqCst), 1, "{scheme} must not waste a proxy connection on IPv6 before IPv4");
+
+    // IPv6-only pinned address list must fail immediately with ConfigError and 0 proxy connections.
+    proxy_accepts.store(0, Ordering::SeqCst);
+    let v6_only = vec![SocketAddr::from((Ipv6Addr::LOCALHOST, origin.addr().port()))];
+    let err = http.get("http://v6-only.example.test/").pinned_addrs(v6_only).send().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    assert_eq!(proxy_accepts.load(Ordering::SeqCst), 0, "{scheme} must not connect to proxy for IPv6-only target");
+    ctx.fiber().dispose().await.unwrap();
+  }
+  proxy_srv.abort();
+}
+
+#[test]
+fn http_tls_config_native_roots_accessor_digest_serde_and_builder() {
+  use cordis_http::{HttpTlsConfig, from_postcard_bytes, to_postcard_bytes};
+
+  let def = HttpTlsConfig::new();
+  assert!(!def.use_native_roots());
+  let native = def.clone().with_native_roots(true);
+  assert!(native.use_native_roots());
+  assert_ne!(def.digest(), native.digest(), "use_native_roots must affect TLS config digest");
+
+  let wire = to_postcard_bytes(&native).unwrap();
+  let decoded: HttpTlsConfig = from_postcard_bytes(&wire).unwrap();
+  assert_eq!(decoded, native);
+  assert_eq!(decoded.digest(), native.digest());
+
+  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+  {
+    let cfg = cordis_http::build_rustls_client_config(&native, vec![b"h2".to_vec(), b"http/1.1".to_vec()]).expect("build_rustls_client_config with native roots");
+    assert_eq!(cfg.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+  }
+}

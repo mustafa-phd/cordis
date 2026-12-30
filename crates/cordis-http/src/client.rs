@@ -363,10 +363,10 @@ impl Http {
         check_abort(active_sig)?;
         let is_last = attempt >= max_retries;
         let attempt_body = if is_last { std::mem::take(&mut body) } else { body.try_clone_replayable().ok_or_else(|| HttpError::config_error("cannot replay non-buffered body on retry"))? };
-        let h = if is_last {
-          std::mem::take(&mut base_headers)
-        } else if let Some(r) = &header_replay {
+        let h = if let Some(r) = &header_replay {
           if attempt == 0 { std::mem::take(&mut base_headers) } else { r.rebuild() }
+        } else if is_last {
+          std::mem::take(&mut base_headers)
         } else {
           base_headers.clone()
         };

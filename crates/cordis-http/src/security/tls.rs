@@ -130,6 +130,8 @@ pub struct HttpTlsConfig {
   custom_ca_certs_pem: Vec<Vec<u8>>,
   custom_ca_certs_der: Vec<Vec<u8>>,
   use_webpki_roots: bool,
+  #[serde(default)]
+  use_native_roots: bool,
   session_cache_capacity: usize,
   client_identity: Option<ClientIdentity>,
   #[serde(default)]
@@ -143,7 +145,18 @@ impl Default for HttpTlsConfig {
   fn default() -> Self {
     let (custom_ca_certs_pem, custom_ca_certs_der, session_cache_capacity) = (Vec::new(), Vec::new(), DEFAULT_TLS_SESSION_CACHE_CAPACITY);
     let (client_identity, min_tls_version, max_tls_version, cached_digest) = (None, None, None, DigestCache::default());
-    Self { require_pq_kex: false, custom_ca_certs_pem, custom_ca_certs_der, use_webpki_roots: true, session_cache_capacity, client_identity, min_tls_version, max_tls_version, cached_digest }
+    Self {
+      require_pq_kex: false,
+      custom_ca_certs_pem,
+      custom_ca_certs_der,
+      use_webpki_roots: true,
+      use_native_roots: false,
+      session_cache_capacity,
+      client_identity,
+      min_tls_version,
+      max_tls_version,
+      cached_digest,
+    }
   }
 }
 macro_rules! tls_accessors {
@@ -157,7 +170,7 @@ macro_rules! tls_accessors {
 impl HttpTlsConfig {
   default_new!();
   tls_accessors!(
-    copy: [require_pq_kex: bool => with_require_pq_kex, use_webpki_roots: bool => with_webpki_roots, session_cache_capacity: usize => with_session_cache_capacity];
+    copy: [require_pq_kex: bool => with_require_pq_kex, use_webpki_roots: bool => with_webpki_roots, use_native_roots: bool => with_native_roots, session_cache_capacity: usize => with_session_cache_capacity];
     opt: [min_tls_version: TlsVersion => with_min_tls_version, max_tls_version: TlsVersion => with_max_tls_version];
     slice: [custom_ca_certs_pem => with_custom_ca_pem, custom_ca_certs_der => with_custom_ca_der];
     id: [
@@ -179,7 +192,7 @@ impl HttpTlsConfig {
     *self.cached_digest.0.get_or_init(|| {
       let mut h = cordis_integrity::Blake3Hasher::new();
       h.update(b"cordis-http:tls-config:v1");
-      h.update(&[u8::from(self.require_pq_kex), u8::from(self.use_webpki_roots)]);
+      h.update(&[u8::from(self.require_pq_kex), u8::from(self.use_webpki_roots), u8::from(self.use_native_roots)]);
       h.update(&(self.session_cache_capacity as u64).to_le_bytes());
       let enc_ver = |v: Option<TlsVersion>| match v {
         None => 0u8,
@@ -297,10 +310,17 @@ mod native {
     };
     static ROOTS: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| Arc::new(RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }));
     let ce = |m: &str, e: &dyn std::fmt::Display| HttpError::config_error(format!("{m}: {e}"));
-    let roots = if tls.use_webpki_roots && tls.custom_ca_certs_pem.is_empty() && tls.custom_ca_certs_der.is_empty() {
+    let roots = if tls.use_webpki_roots && !tls.use_native_roots && tls.custom_ca_certs_pem.is_empty() && tls.custom_ca_certs_der.is_empty() {
       Arc::clone(&ROOTS)
     } else {
       let mut r = if tls.use_webpki_roots { (**ROOTS).clone() } else { RootCertStore::empty() };
+      if tls.use_native_roots {
+        let native = rustls_native_certs::load_native_certs();
+        let (added, _) = r.add_parsable_certificates(native.certs);
+        if added == 0 && !native.errors.is_empty() && !tls.use_webpki_roots && tls.custom_ca_certs_pem.is_empty() && tls.custom_ca_certs_der.is_empty() {
+          return Err(ce("failed to load native root certificates", &native.errors[0]));
+        }
+      }
       tls.custom_ca_certs_pem.iter().try_for_each(|p| parse_pem_certs(p)?.into_iter().try_for_each(|c| r.add(c).map_err(|e| ce("invalid CA cert", &e))))?;
       tls.custom_ca_certs_der.iter().try_for_each(|d| r.add(CertificateDer::from(d.clone())).map_err(|e| ce("invalid CA DER", &e)))?;
       Arc::new(r)
