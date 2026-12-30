@@ -42,8 +42,19 @@ impl CursorBuf {
   }
 }
 
+#[inline]
+fn trim_ows(mut b: &[u8]) -> &[u8] {
+  while let [b' ' | b'\t', rest @ ..] = b {
+    b = rest;
+  }
+  while let [rest @ .., b' ' | b'\t'] = b {
+    b = rest;
+  }
+  b
+}
+
 fn parse_content_length(value: &[u8]) -> Option<u64> {
-  cordis_integrity::parse_ascii_u64(std::str::from_utf8(value).ok()?.trim().as_bytes())
+  cordis_integrity::parse_ascii_u64(trim_ows(value))
 }
 
 pub(super) fn parse_headers_grow<'a, T>(
@@ -90,8 +101,8 @@ pub(super) fn scan_h1_framing(headers: &[httparse::Header<'_>], forbid_body: boo
     } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
       ensure!(!forbid_body, FramingError::ForbiddenTransferEncoding);
       if check_te {
-        let v = std::str::from_utf8(h.value).map_err(|_| FramingError::InvalidTransferEncoding)?.trim();
-        ensure!(!chunked && v.eq_ignore_ascii_case("chunked"), FramingError::UnsupportedTransferEncoding);
+        ensure!(h.value.is_ascii(), FramingError::InvalidTransferEncoding);
+        ensure!(!chunked && trim_ows(h.value).eq_ignore_ascii_case(b"chunked"), FramingError::UnsupportedTransferEncoding);
         ensure!(content_length.is_none(), FramingError::ConflictingTransferEncoding);
         chunked = true;
       }
