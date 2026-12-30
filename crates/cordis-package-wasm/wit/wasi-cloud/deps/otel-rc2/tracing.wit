@@ -1,0 +1,76 @@
+package wasi:otel@0.2.0-rc.2;
+
+interface tracing {
+    use wasi:clocks/wall-clock@0.2.0.{datetime};
+    use types.{instrumentation-scope, key-value};
+
+    /// Returns the span context for the currently active host span.
+    outer-span-context: func() -> span-context;
+
+    /// Called when a span is started.
+    on-start: func(context: span-context);
+
+    /// Called when a span is ended.
+    on-end: func(span-data: span-data);
+
+    /// Immutable portion of a span that can be serialized and propagated.
+    record span-context {
+        trace-id: string,
+        span-id: string,
+        trace-flags: trace-flags,
+        is-remote: bool,
+        trace-state: list<tuple<string, string>>,
+    }
+
+    /// Flags that can be set on a span context.
+    flags trace-flags {
+        sampled,
+    }
+
+    /// Data describing a completed span.
+    record span-data {
+        name: string,
+        span-context: span-context,
+        parent-span-id: string,
+        span-kind: span-kind,
+        start-time: datetime,
+        end-time: datetime,
+        attributes: list<key-value>,
+        events: list<event>,
+        links: list<link>,
+        status: status,
+        instrumentation-scope: instrumentation-scope,
+        dropped-attributes: u32,
+        dropped-events: u32,
+        dropped-links: u32,
+    }
+
+    /// Describes the relationship between the span, its parents, and its children.
+    enum span-kind {
+        client,
+        server,
+        producer,
+        consumer,
+        internal,
+    }
+
+    /// A timestamped annotation on a span.
+    record event {
+        name: string,
+        time: datetime,
+        attributes: list<key-value>,
+    }
+
+    /// A pointer from the current span to another span.
+    record link {
+        span-context: span-context,
+        attributes: list<key-value>,
+    }
+
+    /// The status of a span.
+    variant status {
+        unset,
+        ok,
+        error(string),
+    }
+}

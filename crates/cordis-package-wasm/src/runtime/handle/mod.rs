@@ -388,10 +388,34 @@ impl WasmPluginHandle {
       LiveBindings::CordisPlugin(_) => String::new(),
     }
   }
+  async fn run_traced_guest_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, f: F) -> Result<T, WasmHostError>
+  where
+    L: Fn() -> Cow<'a, str>,
+    F: AsyncFnOnce(&mut LivePluginInstance) -> Result<Result<T, String>, wasmtime::Error>,
+  {
+    let Some(obs) = self.host.factory.spec.observer.as_ref().filter(|o| o.has_span_hook()) else {
+      return self.run_call(stage, label, hops, f).await;
+    };
+    let started = Instant::now();
+    let (trace_ctx, res) = match crate::runtime::trace::current_trace_context() {
+      Some(existing) => {
+        let res = self.run_call(stage, &label, hops, f).await;
+        (existing, res)
+      }
+      None => {
+        let root = crate::runtime::trace::WasmTraceContext::new_root();
+        let res = crate::runtime::trace::with_trace_context(root.clone(), self.run_call(stage, &label, hops, f)).await;
+        (root, res)
+      }
+    };
+    let dur = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    obs.record_span(&trace_ctx.to_span_record(label().as_ref(), dur, res.is_err()));
+    res
+  }
   pub(super) async fn call_event_with_hops(&self, topic: &str, payload: &[u8], hops: u8) -> Result<(), WasmHostError> {
     self.check_payload_size(WasmLifecycleStage::Event, || Cow::Borrowed(topic), payload.len(), self.host.factory.spec.limits.max_payload_bytes)?;
     self
-      .run_call(
+      .run_traced_guest_call(
         WasmLifecycleStage::Event,
         || Cow::Borrowed(topic),
         hops,
@@ -409,7 +433,7 @@ impl WasmPluginHandle {
     let (label, max) = (|| Cow::Owned(format!("{service}.{method}")), self.host.factory.spec.limits.max_payload_bytes);
     self.check_payload_size(WasmLifecycleStage::Call, label, payload.len(), max)?;
     let bytes = self
-      .run_call(WasmLifecycleStage::Call, label, 0, async |live| match &live.bindings {
+      .run_traced_guest_call(WasmLifecycleStage::Call, label, 0, async |live| match &live.bindings {
         LiveBindings::CordisPlugin(b) => b.cordis_plugin_guest().call_on_call(&mut live.store, service, method, payload).await,
         other => Ok(Err(Self::wrong_plugin_export(other))),
       })

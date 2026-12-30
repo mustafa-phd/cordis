@@ -21,6 +21,34 @@ pub struct WasmTraceContext {
   pub tracestate: Option<String>,
 }
 
+/// OpenTelemetry span kind carried on [`WasmSpanRecord`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WasmSpanKind {
+  Client,
+  Server,
+  Producer,
+  Consumer,
+  #[default]
+  Internal,
+}
+
+/// OpenTelemetry span status carried on [`WasmSpanRecord`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum WasmSpanStatus {
+  #[default]
+  Unset,
+  Ok,
+  Error(String),
+}
+
+/// Timestamped event annotation attached to a [`WasmSpanRecord`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmSpanEvent {
+  pub name: String,
+  pub time_unix_nanos: u64,
+  pub attributes: Vec<(String, String)>,
+}
+
 /// Lightweight span record emitted to [`crate::WasmPluginObserver`] hooks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmSpanRecord {
@@ -30,6 +58,12 @@ pub struct WasmSpanRecord {
   pub name: String,
   pub duration_us: u64,
   pub is_error: bool,
+  pub start_time_unix_nanos: Option<u64>,
+  pub end_time_unix_nanos: Option<u64>,
+  pub kind: WasmSpanKind,
+  pub status: WasmSpanStatus,
+  pub attributes: Vec<(String, String)>,
+  pub events: Vec<WasmSpanEvent>,
 }
 
 fn next_entropy_bytes() -> [u8; 32] {
@@ -132,7 +166,44 @@ impl WasmTraceContext {
   }
 
   pub fn to_span_record(&self, name: impl Into<String>, duration_us: u64, is_error: bool) -> WasmSpanRecord {
-    WasmSpanRecord { trace_id: self.trace_id_hex(), span_id: self.span_id_hex(), parent_span_id: self.parent_span_id_hex(), name: name.into(), duration_us, is_error }
+    WasmSpanRecord {
+      trace_id: self.trace_id_hex(),
+      span_id: self.span_id_hex(),
+      parent_span_id: self.parent_span_id_hex(),
+      name: name.into(),
+      duration_us,
+      is_error,
+      start_time_unix_nanos: None,
+      end_time_unix_nanos: None,
+      kind: WasmSpanKind::Internal,
+      status: if is_error { WasmSpanStatus::Error(String::new()) } else { WasmSpanStatus::Ok },
+      attributes: Vec::new(),
+      events: Vec::new(),
+    }
+  }
+
+  /// Parses the optional W3C `tracestate` header into bounded `(key, value)` pairs.
+  pub fn tracestate_entries(&self, max_entries: usize, max_str_bytes: usize) -> Vec<(String, String)> {
+    let Some(raw) = self.tracestate.as_deref() else {
+      return Vec::new();
+    };
+    if max_entries == 0 || max_str_bytes == 0 {
+      return Vec::new();
+    }
+    let mut out = Vec::new();
+    for member in raw.split(',') {
+      if out.len() >= max_entries {
+        break;
+      }
+      let trimmed = member.trim();
+      if let Some((k, v)) = trimmed.split_once('=') {
+        let (k, v) = (k.trim(), v.trim());
+        if !k.is_empty() {
+          out.push((k[..k.floor_char_boundary(max_str_bytes)].to_owned(), v[..v.floor_char_boundary(max_str_bytes)].to_owned()));
+        }
+      }
+    }
+    out
   }
 
   pub fn extract_or_new_from_bytes<'a>(headers: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Self {
