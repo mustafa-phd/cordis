@@ -4241,3 +4241,31 @@ async fn local_walk_max_open_reopens_across_symlink_jumps() {
     }
   }
 }
+
+#[test]
+fn is_temporary_file_handles_24_byte_utf8_boundaries_and_watcher_emit_event() {
+  let span_8 = "aaaaaaaéaaaaaaaaaaaaaaa";
+  let span_20 = ".cordis-aaaaaaaaaaaéaaa";
+  assert_eq!(span_8.len(), 24);
+  assert_eq!(span_20.len(), 24);
+  assert!(!is_temporary_file(span_8));
+  assert!(!is_temporary_file(span_20));
+
+  for valid in [".cordis-0123456789ab.tmp", ".CoRdIs-0123aBcDeF89.TmP", ".CORDIS-abcdef012345.TMP"] {
+    assert!(is_temporary_file(valid), "expected temp file: {valid}");
+  }
+  assert!(!is_temporary_file(".cordis-0123456789ag.tmp"));
+
+  let watcher = Arc::new(Watcher::new(Url::parse("file:///tmp/watch/").unwrap(), WatchOptions::default()));
+  let seen = Arc::new(std::sync::Mutex::new(Vec::<Url>::new()));
+  let seen_cb = Arc::clone(&seen);
+  let _unsub = watcher.on_event(move |ev| seen_cb.lock().expect("lock").push(ev.url));
+
+  for name in [span_8, span_20, ".CoRdIs-0123aBcDeF89.TmP"] {
+    let url = Url::parse(&format!("file:///tmp/watch/{name}")).unwrap();
+    watcher.emit_event(WatchEvent { url, kind: WatchEventKind::Create });
+  }
+  let recorded = seen.lock().expect("lock");
+  assert_eq!(recorded.len(), 2);
+  assert!(recorded.iter().all(|u| !u.as_str().ends_with(".TmP")));
+}

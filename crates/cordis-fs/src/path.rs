@@ -348,5 +348,5 @@ pub fn assert_location(url: &Url) -> FsResult<()> {
 }
 pub fn is_temporary_file(name: &str) -> bool {
   let b = name.as_bytes();
-  b.len() == 24 && name[..8].eq_ignore_ascii_case(".cordis-") && name[20..].eq_ignore_ascii_case(".tmp") && b[8..20].iter().all(u8::is_ascii_hexdigit)
+  b.len() == 24 && b[..8].eq_ignore_ascii_case(b".cordis-") && b[20..].eq_ignore_ascii_case(b".tmp") && b[8..20].iter().all(u8::is_ascii_hexdigit)
 }
