@@ -4,6 +4,9 @@
 #[path = "suite/abi_manifest_and_signatures.rs"]
 mod abi_manifest_and_signatures;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+#[path = "suite/backtraces.rs"]
+mod backtraces;
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/bridges_and_e2e.rs"]
 mod bridges_and_e2e;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
