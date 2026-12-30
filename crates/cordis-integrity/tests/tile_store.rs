@@ -2989,3 +2989,73 @@ fn posix_tile_store_active_cache_hit_benchmark() {
 
   println!("POSIX ACTIVE CACHE HIT: st_hash={st_hash_ns:.1} ns/op, mt4_hash={mt_hash_ns:.1} ns/op, mt4_data={mt_data_ns:.1} ns/op, post_recovery_hash={rec_hash_ns:.1} ns/op");
 }
+
+#[test]
+fn memory_tile_store_complete_subtree_hash_validates_height_alignment_and_bounds() {
+  fn expected_complete_root(slice: &[Blake3Hash]) -> Blake3Hash {
+    let mut cur = slice.to_vec();
+    while cur.len() > 1 {
+      cur = cur.as_chunks::<2>().0.iter().map(|p| merkle_node_hash(&p[0], &p[1])).collect();
+    }
+    cur[0]
+  }
+
+  let hashes = tile_hashes();
+  let store = MemoryTileStore::new();
+  // Full tile at (level=0, index=0) with internal tree cache populated.
+  store.write_tile(0, 0, &hashes).unwrap();
+  assert!(store.is_tile_cached(0, 0));
+  // Partial tile at (level=0, index=1) with 10 hashes (internal cache empty).
+  store.write_tile(0, 1, &hashes[..10]).unwrap();
+  assert!(!store.is_tile_cached(0, 1));
+
+  // 1. Full tile rem_h = 9 must return None (must not return forged Blake3Hash::ZERO from internal[0]).
+  assert_eq!(store.complete_subtree_hash(0, 0, 0, u32::from(TILE_HEIGHT) + 1, TILE_WIDTH), None);
+  assert_eq!(store.complete_subtree_hash(0, 0, 0, 9, TILE_WIDTH), None);
+
+  // 2. Out-of-bounds off, unaligned off, partial tile off >= width, width = 0, and width > TILE_WIDTH return None.
+  assert_eq!(store.complete_subtree_hash(0, 0, TILE_WIDTH, 0, TILE_WIDTH), None);
+  assert_eq!(store.complete_subtree_hash(0, 0, 1, 1, TILE_WIDTH), None);
+  assert_eq!(store.complete_subtree_hash(0, 0, 2, 2, TILE_WIDTH), None);
+  assert_eq!(store.complete_subtree_hash(0, 0, 128, 8, TILE_WIDTH), None);
+  assert_eq!(store.complete_subtree_hash(0, 0, 0, 0, 0), None);
+  assert_eq!(store.complete_subtree_hash(0, 0, 0, 0, TILE_WIDTH + 1), None);
+  assert_eq!(store.complete_subtree_hash(0, 0, 3, 0, 2), None);
+  assert_eq!(store.complete_subtree_hash(0, 0, 2, 1, 3), None);
+
+  // Partial tile invalid queries: off >= width, off + span > width, unaligned, rem_h > 8, width = 0.
+  assert_eq!(store.complete_subtree_hash(0, 1, 3, 0, 2), None);
+  assert_eq!(store.complete_subtree_hash(0, 1, 10, 0, 10), None);
+  assert_eq!(store.complete_subtree_hash(0, 1, 8, 2, 10), None);
+  assert_eq!(store.complete_subtree_hash(0, 1, 1, 1, 10), None);
+  assert_eq!(store.complete_subtree_hash(0, 1, 0, 0, 0), None);
+  assert_eq!(store.complete_subtree_hash(0, 1, 0, 9, 10), None);
+  assert_eq!(store.complete_subtree_hash(0, 1, 0, 0, 11), None);
+
+  // 3. Overflow inputs rem_h = 64 / u32::MAX and off = usize::MAX return None without panicking.
+  assert_eq!(store.complete_subtree_hash(0, 0, 0, 64, TILE_WIDTH), None);
+  assert_eq!(store.complete_subtree_hash(0, 0, 0, u32::MAX, TILE_WIDTH), None);
+  assert_eq!(store.complete_subtree_hash(0, 0, usize::MAX, 0, TILE_WIDTH), None);
+  assert_eq!(store.complete_subtree_hash(0, 0, usize::MAX, 1, TILE_WIDTH), None);
+  assert_eq!(store.complete_subtree_hash(0, 1, 0, 64, 10), None);
+  assert_eq!(store.complete_subtree_hash(0, 1, usize::MAX, 0, 10), None);
+
+  // 4. Valid aligned full-tile queries match expected_complete_root.
+  assert_eq!(store.complete_subtree_hash(0, 0, 0, 8, TILE_WIDTH), Some(expected_complete_root(&hashes)));
+  assert_eq!(store.complete_subtree_hash(0, 0, 255, 0, TILE_WIDTH), Some(hashes[255]));
+  for rem_h in 0u32..=u32::from(TILE_HEIGHT) {
+    let span = 1usize << rem_h;
+    for off in (0..TILE_WIDTH).step_by(span) {
+      assert_eq!(store.complete_subtree_hash(0, 0, off, rem_h, TILE_WIDTH), Some(expected_complete_root(&hashes[off..off + span])));
+    }
+  }
+  // Full tile queried with a smaller width still validates bounds against width.
+  assert_eq!(store.complete_subtree_hash(0, 0, 0, 4, 16), Some(expected_complete_root(&hashes[0..16])));
+  assert_eq!(store.complete_subtree_hash(0, 0, 16, 0, 16), None);
+
+  // 5. Valid aligned partial-tile queries match expected_complete_root.
+  for &(off, rem_h, width) in &[(0usize, 0u32, 10usize), (9, 0, 10), (0, 1, 10), (8, 1, 10), (0, 2, 10), (4, 2, 10), (0, 3, 10), (0, 1, 2)] {
+    let span = 1usize << rem_h;
+    assert_eq!(store.complete_subtree_hash(0, 1, off, rem_h, width), Some(expected_complete_root(&hashes[off..off + span])));
+  }
+}
