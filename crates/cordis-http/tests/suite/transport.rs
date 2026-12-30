@@ -2506,7 +2506,8 @@ http_test!(expired_authority_pin_refresh_and_hot_eviction_at_cap, {
   ctx.fiber().dispose().await.unwrap();
 
   // Refreshed hot authority at cap (4096) does not block eviction of expired entries
-  let closed_addr = SocketAddr::from(([127, 0, 0, 1], closed_ephemeral_port().await));
+  let closed_port = closed_ephemeral_port();
+  let closed_addr = SocketAddr::from(([127, 0, 0, 1], closed_port.port()));
   let (ctx2, http2) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).pool_limit(1).pin_ttl(Duration::from_secs(1)));
   let hot = "http://hot-front.cordis.test:8080/probe";
   assert_eq!(pin_get(&http2, hot, srv_a.addr()).await, "from-a");
@@ -3238,7 +3239,8 @@ http_test!(typed_error_codes_cover_all_variants_and_wire_paths, {
   ctx_dns.fiber().dispose().await.unwrap();
 
   // ConnectionRefused (closed ephemeral localhost port)
-  let err_refused = http.get(format!("http://127.0.0.1:{}/", closed_ephemeral_port().await)).timeout(3_000).send().await.unwrap_err();
+  let closed_port = closed_ephemeral_port();
+  let err_refused = http.get(format!("http://127.0.0.1:{}/", closed_port.port())).timeout(3_000).send().await.unwrap_err();
   assert!(err_refused.is_connection_refused() && err_refused.is_retryable(), "expected ConnectionRefused, got: {err_refused:?}");
 
   // RequestBodyTooLarge (propagated from streaming RequestBody through NtexHttpTransport)
