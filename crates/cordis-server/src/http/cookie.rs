@@ -1,4 +1,5 @@
 use crate::Res;
+use cordis_integrity::symmetric_key::{SYMMETRIC_KEY_LEN, SymmetricKey, SymmetricKeyRing};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -63,10 +64,12 @@ pub fn parse_cookie_header_into(header: &str, out: &mut HashMap<String, String>)
     (!n.is_empty() && !out.contains_key(n)).then(|| out.insert(n.to_owned(), unquote_cookie_value(v).to_owned()));
   }
 }
+pub type CookieKey = SymmetricKey;
+pub type CookieKeyRing = SymmetricKeyRing;
 #[inline]
 pub fn sign_cookie_value(name: &str, value: &str, ring: &CookieKeyRing) -> String {
-  let mac = compute_cookie_mac(&ring.primary, name, value);
-  let mut out = String::with_capacity(value.len() + 65);
+  let mac = compute_cookie_mac(ring.primary(), name, value);
+  let mut out = String::with_capacity(value.len() + 1 + SYMMETRIC_KEY_LEN * 2);
   out.push_str(value);
   out.push('.');
   out.push_str(&cordis_integrity::encode_hex_lower(&mac));
@@ -75,60 +78,8 @@ pub fn sign_cookie_value(name: &str, value: &str, ring: &CookieKeyRing) -> Strin
 #[inline]
 pub fn verify_cookie_value<'a>(name: &str, signed: &'a str, ring: &CookieKeyRing) -> Option<VerifiedCookie<'a>> {
   let (value, hex_tag) = signed.rsplit_once('.')?;
-  let tag: [u8; 32] = cordis_integrity::decode_hex_array(hex_tag).ok()?;
-  bail_if!(cordis_integrity::constant_time_eq_32(&compute_cookie_mac(&ring.primary, name, value), &tag), Some(VerifiedCookie { value, rotated: false }));
-  ring.fallbacks.iter().find(|k| cordis_integrity::constant_time_eq_32(&compute_cookie_mac(k, name, value), &tag)).map(|_| VerifiedCookie { value, rotated: true })
-}
-#[derive(Clone, Eq)]
-pub struct CookieKey([u8; 32]);
-impl PartialEq for CookieKey {
-  #[inline]
-  fn eq(&self, other: &Self) -> bool {
-    cordis_integrity::constant_time_eq_32(&self.0, &other.0)
-  }
-}
-impl std::fmt::Debug for CookieKey {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_tuple("CookieKey").field(&"[REDACTED]").finish()
-  }
-}
-impl CookieKey {
-  pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-    Self(bytes)
-  }
-  pub fn from_secret(secret: &[u8]) -> Self {
-    Self(*cordis_integrity::blake3_hash(secret).as_bytes())
-  }
-}
-impl_zeroize_on_drop!(CookieKey, |s| s.0.zeroize());
-#[derive(Clone, PartialEq, Eq)]
-pub struct CookieKeyRing {
-  primary: CookieKey,
-  fallbacks: Vec<CookieKey>,
-}
-impl std::fmt::Debug for CookieKeyRing {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("CookieKeyRing").field("primary", &self.primary).field("fallbacks", &self.fallbacks.len()).finish()
-  }
-}
-impl CookieKeyRing {
-  pub fn new(primary: CookieKey) -> Self {
-    Self { primary, fallbacks: Vec::new() }
-  }
-  pub fn with_fallback(mut self, key: CookieKey) -> Self {
-    self.fallbacks.push(key);
-    self
-  }
-  pub fn with_fallbacks(mut self, keys: impl IntoIterator<Item = CookieKey>) -> Self {
-    self.fallbacks.extend(keys);
-    self
-  }
-  pub fn primary(&self) -> &CookieKey {
-    &self.primary
-  }
-  pub fn fallbacks(&self) -> &[CookieKey] {
-    &self.fallbacks
-  }
+  let tag: [u8; SYMMETRIC_KEY_LEN] = cordis_integrity::decode_hex_array(hex_tag).ok()?;
+  ring.verify_with(|k| cordis_integrity::constant_time_eq_32(&compute_cookie_mac(k, name, value), &tag)).map(|rotated| VerifiedCookie { value, rotated })
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedCookie<'a> {
@@ -137,8 +88,8 @@ pub struct VerifiedCookie<'a> {
 }
 const SIGNED_COOKIE_DOMAIN: &[u8] = b"cordis-server:signed-cookie:v2\0";
 #[inline]
-fn compute_cookie_mac(key: &CookieKey, name: &str, value: &str) -> [u8; 32] {
-  let (nb, vb, mut hasher) = (name.as_bytes(), value.as_bytes(), cordis_integrity::Blake3Hasher::new_keyed(&key.0));
+fn compute_cookie_mac(key: &CookieKey, name: &str, value: &str) -> [u8; SYMMETRIC_KEY_LEN] {
+  let (nb, vb, mut hasher) = (name.as_bytes(), value.as_bytes(), key.keyed_hasher());
   if SIGNED_COOKIE_DOMAIN.len() + 16 + nb.len() + vb.len() <= 256 {
     let (mut buf, mut pos) = ([0u8; 256], 0);
     for chunk in [SIGNED_COOKIE_DOMAIN, &(nb.len() as u64).to_le_bytes(), nb, &(vb.len() as u64).to_le_bytes(), vb] {
