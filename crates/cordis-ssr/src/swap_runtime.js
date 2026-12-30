@@ -16,7 +16,7 @@ window.$cordisRC = (() => {
     ga = (e, a) => e.getAttribute(a),
     sa = (e, a, v) => e.setAttribute(a, v),
     lc = (s) => s.toLowerCase(),
-    po = ['reset', 'base', 'low', 'default', 'medium', 'components', 'utilities', '', 'overrides', 'high'],
+    po = 'reset,base,low,default,medium,components,utilities,,overrides,high'.split(','),
     rk = (p) => ((p = po.indexOf(p)) < 0 ? 7 : p),
     cp = (a, b) => rk(a) - rk(b) || (a < b ? -1 : a > b ? 1 : 0),
     nx = (e) => (e.nextSibling !== undefined ? e.nextSibling : e.nextElementSibling || null),
@@ -28,7 +28,7 @@ window.$cordisRC = (() => {
           ? (ga(e, 'data-cordis-p') ?? ga(e, 'precedence') ?? '').trim()
           : ''
       if (!s || s.length > 64) return ''
-      for (let i = s.length, c, d; i--; ) {
+      for (let i = s.length, c, d; i--;) {
         c = s.charCodeAt(i)
         d = c | 32
         if (!((c > 47 && c < 58) || (d > 96 && d < 123) || c === 45 || c === 95)) return ''
@@ -40,7 +40,10 @@ window.$cordisRC = (() => {
     const n = e.tagName
     let a, r, u, t
     if (n === 'TITLE') return 't'
-    if (n === 'STYLE') return (a = ga(e, 'data-cordis-sk') || ga(e, 'href')) ? 's:' + a : ''
+    if (n === 'STYLE') {
+      a = ga(e, 'data-cordis-sk') || ga(e, 'href')
+      return a ? 's:' + a : ''
+    }
     if (n === 'META') {
       if (e.hasAttribute('charset')) return 'mc'
       if ((a = ga(e, 'name')) != null) return 'mn:' + lc(a)
@@ -88,7 +91,7 @@ window.$cordisRC = (() => {
         }
         if ((p = pr(n))) {
           let d = 0
-          for (let t = 2; t--; ) {
+          for (let t = 2; t--;) {
             if ((e = bk[p])) {
               if (!ok(e)) {
                 sb()

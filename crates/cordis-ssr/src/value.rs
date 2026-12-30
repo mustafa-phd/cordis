@@ -194,11 +194,10 @@ struct JsonVal<'a>(&'a TemplateValue, usize);
 impl Serialize for JsonVal<'_> {
   fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     match self.0 {
-      TemplateValue::Null => s.serialize_unit(),
       TemplateValue::Bool(b) => s.serialize_bool(*b),
       TemplateValue::Int(n) => s.serialize_i64(*n),
       TemplateValue::Float(f) if f.is_finite() => s.serialize_f64(*f),
-      TemplateValue::Float(_) => s.serialize_unit(),
+      TemplateValue::Null | TemplateValue::Float(_) => s.serialize_unit(),
       TemplateValue::String(v) => s.serialize_str(v),
       TemplateValue::List(_) | TemplateValue::Map(_) if self.1 >= DEFAULT_MAX_JSON_DEPTH => s.serialize_unit(),
       TemplateValue::List(xs) => {

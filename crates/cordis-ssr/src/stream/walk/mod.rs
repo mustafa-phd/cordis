@@ -93,7 +93,7 @@ impl WalkBudget {
   }
   #[cold]
   #[inline(never)]
-  pub(super) fn fail_limit(&mut self, what: &str, max: usize) -> bool {
+  fn fail_limit(&mut self, what: &str, max: usize) -> bool {
     self.err.get_or_insert_with(|| limit_err(what, max));
     false
   }
@@ -102,7 +102,7 @@ impl WalkBudget {
     n <= self.limit || self.max_bytes.is_none_or(|m| self.fail_limit("output bytes", m))
   }
   #[inline(always)]
-  pub(super) fn check_suspense(&mut self, nid: u64) -> bool {
+  fn check_suspense(&mut self, nid: u64) -> bool {
     !self.max_suspense.is_some_and(|max| nid >= max as u64 && !self.fail_limit("suspense boundaries", max))
   }
   pub(super) fn check_err(&mut self) -> Result<(), SsrError> {

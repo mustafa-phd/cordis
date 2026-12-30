@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
   error::SsrError,
-  head::LinkHeaderSet,
+  head::{HeadCollector, LinkHeaderSet},
   html::{Html, raw},
   response::{AbortRegistration, ErrorMode, RenderOptions, StreamingMode, TimeoutFuture, require_script_nonce, validate_identifier_prefix},
   scan::TemplateScanState,
@@ -21,11 +21,11 @@ use std::{
   prelude::v1::*,
   task::{Context, Poll},
 };
-pub(super) enum PendingFut {
+enum PendingFut {
   Slot(TimeoutFuture<SuspFut>),
   Deferred(TimeoutFuture<DeferFut>),
 }
-pub(super) struct PendingBoundary(pub(super) u64, pub(super) PendingFut);
+pub(super) struct PendingBoundary(u64, PendingFut);
 impl PendingBoundary {
   pub(super) fn slot(id: u64, fut: TimeoutFuture<SuspFut>) -> Self {
     Self(id, PendingFut::Slot(fut))
@@ -226,7 +226,7 @@ impl OooMode {
         }
         let late_meta = core.take_late_meta_nodes();
         if !late_meta.is_empty() {
-          let mut hc = crate::head::HeadCollector::default();
+          let mut hc = HeadCollector::default();
           hc.extend(late_meta);
           let (nodes, _) = hc.finish(Some(&mut core.head_keys));
           if !nodes.is_empty() {

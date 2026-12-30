@@ -1,4 +1,4 @@
-use crate::sanitize::has_ascii_prefix;
+use crate::{sanitize::has_ascii_prefix, scan::is_tag_match};
 use memchr::{memchr, memchr2, memchr3};
 pub use memchr::{memchr as find_byte, memchr2 as find_byte2, memchr3 as find_byte3};
 use std::{borrow::Cow, prelude::v1::*};
@@ -345,7 +345,7 @@ fn find_script_close(s: &str, i: usize) -> Option<usize> {
   })
 }
 fn find_template_close(s: &str, i: usize) -> Option<usize> {
-  find_lt_matching(s, i, |s, pos| crate::scan::is_tag_match(&s[pos..], "</", b"template", true))
+  find_lt_matching(s, i, |s, pos| is_tag_match(&s[pos..], "</", b"template", true))
 }
 macro_rules! escape_pair {
   ($write:ident, $esc:ident, $find:ident, $rep:expr, $step:expr) => {
