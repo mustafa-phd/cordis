@@ -2266,3 +2266,95 @@ const n = props.x + 1
     assert_eq!(compiled, decoded, "compiled vs decoded metadata mismatch for: {src}");
   }
 }
+
+#[test]
+fn fallback_csp_nonce_flag_tracks_start_tag_across_unquoted_quotes_and_control_flow() {
+  use cordis_ssr::{NoncePolicy, RenderOptions};
+
+  let per_req_ctx = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest).with_nonce("real-nonce"));
+  let missing_nonce_ctx = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest));
+
+  // 1. Reproducer: unquoted double quote in static attribute with earlier `<div nonce="x">` must not drop CSP nonce.
+  let dbl_src = r#"<div nonce="x"></div><script {#if a}nonce="a"{/if} {#if b}nonce="b"{/if} data-x=foo"bar>alert(1)</script>"#;
+  let dbl_tpl = compile(dbl_src);
+  let out_none = render_to_string(&dbl_tpl, &props([("a", TemplateValue::Bool(false)), ("b", TemplateValue::Bool(false))]), &per_req_ctx).unwrap();
+  assert_eq!(out_none, r#"<div nonce="x"></div><script   data-x=foo"bar nonce="real-nonce">alert(1)</script>"#);
+
+  let out_branch = render_to_string(&dbl_tpl, &props([("a", TemplateValue::Bool(true)), ("b", TemplateValue::Bool(false))]), &per_req_ctx).unwrap();
+  assert_eq!(out_branch, r#"<div nonce="x"></div><script nonce="a"  data-x=foo"bar>alert(1)</script>"#);
+  assert!(!out_branch.contains("real-nonce"), "branch-emitted nonce must suppress fallback CSP nonce: {out_branch}");
+
+  // 2. Unquoted single quote in static attribute with earlier `<div nonce='x'>` must not drop CSP nonce.
+  let sgl_src = r#"<div nonce='x'></div><script {#if a}nonce="a"{/if} {#if b}nonce="b"{/if} data-x=foo'bar>alert(1)</script>"#;
+  let sgl_tpl = compile(sgl_src);
+  let out_sgl = render_to_string(&sgl_tpl, &props([("a", TemplateValue::Bool(false)), ("b", TemplateValue::Bool(false))]), &per_req_ctx).unwrap();
+  assert_eq!(out_sgl, r#"<div nonce='x'></div><script   data-x=foo'bar nonce="real-nonce">alert(1)</script>"#);
+
+  // 3. `<style>` tags with unquoted quotes and NoncePlan::Fallback.
+  let style_src = r#"<div nonce="x"></div><style {#if a}nonce="sa"{/if} {#if b}nonce="sb"{/if} data-x=foo"bar>.a{color:red}</style>"#;
+  let style_tpl = compile(style_src);
+  let out_style_auto = render_to_string(&style_tpl, &props([("a", TemplateValue::Bool(false)), ("b", TemplateValue::Bool(false))]), &per_req_ctx).unwrap();
+  assert_eq!(out_style_auto, r#"<div nonce="x"></div><style   data-x=foo"bar nonce="real-nonce">.a{color:red}</style>"#);
+  let out_style_custom = render_to_string(&style_tpl, &props([("a", TemplateValue::Bool(false)), ("b", TemplateValue::Bool(true))]), &per_req_ctx).unwrap();
+  assert_eq!(out_style_custom, r#"<div nonce="x"></div><style  nonce="sb" data-x=foo"bar>.a{color:red}</style>"#);
+
+  // 4. Nested conditional NoncePlan::Fallback inside a NoncePlan::Single branch.
+  let nested_if_src = r#"<div nonce="x"></div><script {#if a}{#if b}nonce="b"{/if} {#if c}nonce="c"{/if} data-x=foo"bar{:else}defer{/if}>1</script>"#;
+  let nested_if_tpl = compile(nested_if_src);
+  let out_nested_none = render_to_string(&nested_if_tpl, &props([("a", TemplateValue::Bool(true)), ("b", TemplateValue::Bool(false)), ("c", TemplateValue::Bool(false))]), &per_req_ctx).unwrap();
+  assert!(out_nested_none.contains(r#"nonce="real-nonce""#), "nested fallback must inject CSP nonce: {out_nested_none}");
+  let out_nested_custom = render_to_string(&nested_if_tpl, &props([("a", TemplateValue::Bool(true)), ("b", TemplateValue::Bool(false)), ("c", TemplateValue::Bool(true))]), &per_req_ctx).unwrap();
+  assert!(out_nested_custom.contains(r#"nonce="c""#) && !out_nested_custom.contains("real-nonce"), "nested custom nonce must suppress fallback: {out_nested_custom}");
+  let out_nested_else = render_to_string(&nested_if_tpl, &props([("a", TemplateValue::Bool(false)), ("b", TemplateValue::Bool(true)), ("c", TemplateValue::Bool(true))]), &per_req_ctx).unwrap();
+  assert!(out_nested_else.contains(r#"defer nonce="real-nonce""#), "else branch must inject CSP nonce: {out_nested_else}");
+
+  // 5. Loop NoncePlan::Fallback with unquoted quote and earlier `<div nonce="x">`.
+  let loop_src = r#"<div nonce="x"></div><script {#each xs as x}{#if x}nonce="loopn"{/if}{/each} data-x=foo"bar>1</script>"#;
+  let loop_tpl = compile(loop_src);
+  let out_loop_empty = render_to_string(&loop_tpl, &props([("xs", TemplateValue::List(vec![]))]), &per_req_ctx).unwrap();
+  assert!(out_loop_empty.contains(r#"data-x=foo"bar nonce="real-nonce""#), "empty loop fallback must inject CSP nonce: {out_loop_empty}");
+  let out_loop_false = render_to_string(&loop_tpl, &props([("xs", TemplateValue::List(vec![TemplateValue::Bool(false)]))]), &per_req_ctx).unwrap();
+  assert!(out_loop_false.contains(r#"data-x=foo"bar nonce="real-nonce""#), "false loop fallback must inject CSP nonce: {out_loop_false}");
+  let out_loop_true = render_to_string(&loop_tpl, &props([("xs", TemplateValue::List(vec![TemplateValue::Bool(false), TemplateValue::Bool(true)]))]), &per_req_ctx).unwrap();
+  assert!(out_loop_true.contains(r#"nonce="loopn""#) && !out_loop_true.contains("real-nonce"), "true loop branch must suppress fallback: {out_loop_true}");
+
+  // 6. Consecutive fallback tags (and Single tag emitting custom nonce followed by Fallback tag) must not leak flag state.
+  let consec_src = concat!(
+    r#"<script {#if s}nonce="single"{/if}>0</script>"#, r#"<script {#if a}nonce="a"{/if} {#if b}nonce="b"{/if} data-x=foo"bar>1</script>"#,
+    r#"<style {#if c}nonce="c"{/if} {#if d}nonce="d"{/if} data-y=bar'baz>.x{}</style>"#,
+  );
+  let consec_tpl = compile(consec_src);
+  let out_consec = render_to_string(
+    &consec_tpl,
+    &props([("s", TemplateValue::Bool(true)), ("a", TemplateValue::Bool(false)), ("b", TemplateValue::Bool(false)), ("c", TemplateValue::Bool(true)), ("d", TemplateValue::Bool(false))]),
+    &per_req_ctx,
+  )
+  .unwrap();
+  assert_eq!(out_consec, r#"<script nonce="single">0</script><script   data-x=foo"bar nonce="real-nonce">1</script><style nonce="c"  data-y=bar'baz>.x{}</style>"#);
+  let out_consec2 = render_to_string(
+    &consec_tpl,
+    &props([("s", TemplateValue::Bool(true)), ("a", TemplateValue::Bool(true)), ("b", TemplateValue::Bool(false)), ("c", TemplateValue::Bool(false)), ("d", TemplateValue::Bool(false))]),
+    &per_req_ctx,
+  )
+  .unwrap();
+  assert_eq!(out_consec2, r#"<script nonce="single">0</script><script nonce="a"  data-x=foo"bar>1</script><style   data-y=bar'baz nonce="real-nonce">.x{}</style>"#);
+
+  // 7. NoncePolicy::PerRequest missing-nonce error when fallback needs a nonce, and succeeds when branch emits custom nonce.
+  let err = render_to_string(&dbl_tpl, &props([("a", TemplateValue::Bool(false)), ("b", TemplateValue::Bool(false))]), &missing_nonce_ctx)
+    .expect_err("PerRequest without nonce must fail when fallback branches emit no nonce");
+  assert!(err.to_string().contains("missing CSP nonce for NoncePolicy::PerRequest"), "unexpected error: {err}");
+
+  let ok_custom_no_req_nonce = render_to_string(&dbl_tpl, &props([("a", TemplateValue::Bool(true)), ("b", TemplateValue::Bool(false))]), &missing_nonce_ctx).unwrap();
+  assert_eq!(ok_custom_no_req_nonce, r#"<div nonce="x"></div><script nonce="a"  data-x=foo"bar>alert(1)</script>"#);
+
+  // 8. Postcard round-trip serialization preserves CspNonceMark / CspNonceAttrIfMissing metadata and behavior.
+  for src in [dbl_src, sgl_src, style_src, nested_if_src, loop_src, consec_src] {
+    let compiled = compile(src);
+    let encoded = compiled.to_postcard().unwrap();
+    let decoded = CompiledTemplate::from_postcard(&encoded).unwrap();
+    assert_eq!(compiled, decoded, "postcard round-trip mismatch for: {src}");
+  }
+  let dbl_decoded = CompiledTemplate::from_postcard(&dbl_tpl.to_postcard().unwrap()).unwrap();
+  assert_eq!(render_to_string(&dbl_decoded, &props([("a", TemplateValue::Bool(false)), ("b", TemplateValue::Bool(false))]), &per_req_ctx).unwrap(), out_none);
+  assert_eq!(render_to_string(&dbl_decoded, &props([("a", TemplateValue::Bool(true)), ("b", TemplateValue::Bool(false))]), &per_req_ctx).unwrap(), out_branch);
+}

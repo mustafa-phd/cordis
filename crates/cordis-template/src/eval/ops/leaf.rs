@@ -9,71 +9,6 @@ use crate::{
 };
 use cordis_ssr::TemplateValue;
 
-#[cold]
-fn start_tag_has_nonce(b: &[u8]) -> bool {
-  let mut i = b.len();
-  let mut quote = 0u8;
-  while i > 0 {
-    i -= 1;
-    let c = b[i];
-    if quote != 0 {
-      if c == quote {
-        quote = 0;
-      }
-    } else if c == b'"' || c == b'\'' {
-      quote = c;
-    } else if c == b'<' {
-      break;
-    }
-  }
-  if b.get(i) != Some(&b'<') {
-    return false;
-  }
-  i += 1;
-  while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'/' && b[i] != b'>' {
-    i += 1;
-  }
-  while i < b.len() {
-    while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
-      i += 1;
-    }
-    let name_start = i;
-    while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'=' | b'/' | b'>') {
-      i += 1;
-    }
-    if i == name_start {
-      break;
-    }
-    if b[name_start..i].eq_ignore_ascii_case(b"nonce") {
-      return true;
-    }
-    while i < b.len() && b[i].is_ascii_whitespace() {
-      i += 1;
-    }
-    if i < b.len() && b[i] == b'=' {
-      i += 1;
-      while i < b.len() && b[i].is_ascii_whitespace() {
-        i += 1;
-      }
-      if i < b.len() && matches!(b[i], b'"' | b'\'') {
-        let q = b[i];
-        i += 1;
-        while i < b.len() && b[i] != q {
-          i += 1;
-        }
-        if i < b.len() {
-          i += 1;
-        }
-      } else {
-        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' {
-          i += 1;
-        }
-      }
-    }
-  }
-  false
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct LeafCtx<'a, 'e> {
   pub(super) prog: &'a ExecProgram,
@@ -83,7 +18,7 @@ pub(super) struct LeafCtx<'a, 'e> {
 }
 
 #[inline]
-pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, budget: &mut VmBudget, buf: &mut String) -> Result<(), TemplateError> {
+pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, budget: &mut VmBudget, buf: &mut String, tag_has_nonce: &mut bool) -> Result<(), TemplateError> {
   let LeafCtx { prog, env, hosts, raw_attr } = lctx;
   let slot_slice = env.slots;
   let eff = |ctx| if FAST || !raw_attr { ctx } else { None };
@@ -95,9 +30,13 @@ pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, 
         buf.push_str(prog.pool_str(span));
       }
     }
+    ExecOp::CspNonceMark(v) => {
+      (!FAST).then(|| budget.charge_fuel(1, SourceSpan::default())).transpose()?;
+      *tag_has_nonce = v;
+    }
     ExecOp::CspNonceAttr | ExecOp::CspNonceAttrIfMissing => {
       (!FAST).then(|| budget.charge_fuel(1, SourceSpan::default())).transpose()?;
-      if matches!(op, ExecOp::CspNonceAttrIfMissing) && start_tag_has_nonce(buf.as_bytes()) {
+      if matches!(op, ExecOp::CspNonceAttrIfMissing) && std::mem::replace(tag_has_nonce, false) {
         return Ok(());
       }
       if let Some(nonce) = env.nonce {
@@ -204,6 +143,8 @@ pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, 
   Ok(())
 }
 
-pub(super) fn exec_straight_line(ops: &[ExecOp], prog: &ExecProgram, env: &EvalEnv<'_, '_>, hosts: HostLookup<'_>, budget: &mut VmBudget, buf: &mut String) -> Result<(), TemplateError> {
-  ops.iter().try_for_each(|&op| exec_leaf_op::<true>(op, LeafCtx { prog, env, hosts, raw_attr: false }, budget, buf))
+pub(super) fn exec_straight_line(
+  ops: &[ExecOp], prog: &ExecProgram, env: &EvalEnv<'_, '_>, hosts: HostLookup<'_>, budget: &mut VmBudget, buf: &mut String, tag_has_nonce: &mut bool,
+) -> Result<(), TemplateError> {
+  ops.iter().try_for_each(|&op| exec_leaf_op::<true>(op, LeafCtx { prog, env, hosts, raw_attr: false }, budget, buf, tag_has_nonce))
 }

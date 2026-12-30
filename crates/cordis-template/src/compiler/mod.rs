@@ -190,9 +190,9 @@ impl<'a> Scanner<'a, '_> {
   fn scan_block_body(&mut self, mode: BlockMode, stop_kws: &[&str]) -> Result<(Vec<IrOp>, NoncePlan), TemplateError> {
     match mode {
       BlockMode::Content(ctx, forbid_slots) => Ok((self.scan_body(None, stop_kws, ctx, if forbid_slots { SlotTarget::ForbidInBlock } else { SlotTarget::None })?, NoncePlan::None)),
-      BlockMode::HtmlAttrs(need_space) => {
+      BlockMode::HtmlAttrs(need_space, track_nonce) => {
         let (mut ops, mut lit) = (Vec::new(), String::new());
-        let (_, nonce) = self.scan_html_attrs(&mut ops, &mut lit, None, stop_kws, need_space, None)?;
+        let (_, nonce) = self.scan_html_attrs(&mut ops, &mut lit, None, stop_kws, (need_space, track_nonce), None)?;
         Self::flush_lit(&mut ops, &mut lit);
         Ok((ops, nonce))
       }
@@ -386,10 +386,10 @@ impl<'a> Scanner<'a, '_> {
           Ok((IrOp::RawExpr { expr: self.compile_lower(e, esp)?, span: esp }, NoncePlan::None))
         }
         BlockMode::Content(_, _) => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed inside HTML attribute values; use `{expr}` instead", sp)),
-        BlockMode::HtmlAttrs(_) => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed in HTML start-tag attribute position", sp)),
+        BlockMode::HtmlAttrs(..) => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed in HTML start-tag attribute position", sp)),
       }
     } else if matches!(t, ":else" | "/if" | "/each") || strip_kw_rel(t, ":else").is_some() {
-      Err(TemplateError::parse(format!("unexpected block directive `{{{t}}}`"), if matches!(mode, BlockMode::HtmlAttrs(_)) { sp } else { self.sp(t_off) }))
+      Err(TemplateError::parse(format!("unexpected block directive `{{{t}}}`"), if matches!(mode, BlockMode::HtmlAttrs(..)) { sp } else { self.sp(t_off) }))
     } else if let BlockMode::Content(context, _) = mode {
       let esp = self.sp(t_off);
       Ok((IrOp::TextExpr { expr: self.compile_lower(t, esp)?, span: esp, context }, NoncePlan::None))
@@ -434,7 +434,7 @@ impl<'a> Scanner<'a, '_> {
     Scanner { last_line: Cell::new(self.last_line.get()), i: start, end, eof_no_gt: false, lower: self.lower, ..*self }.scan_body(None, &[], text_ctx, SlotTarget::None)
   }
   fn scan_if(&mut self, cond_src: &str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<(IrOp, NoncePlan), TemplateError> {
-    let track_nonce = matches!(mode, BlockMode::HtmlAttrs(_));
+    let track_nonce = matches!(mode, BlockMode::HtmlAttrs(_, true));
     let saved_ns = self.foreign_ns;
     let cond = self.compile_lower(cond_src, sp)?;
     let (first_ops, first_plan) = self.scan_block_body(mode, &[":else if", ":else", "/if"])?;
@@ -496,7 +496,7 @@ impl<'a> Scanner<'a, '_> {
     idx_undo.into_iter().for_each(|(_, u)| self.lower.scopes.pop_scoped(u));
     self.lower.next_slot = saved_slot;
     let (mut body, body_plan) = body_res?;
-    if matches!(mode, BlockMode::HtmlAttrs(_))
+    if matches!(mode, BlockMode::HtmlAttrs(..))
       && !body.is_empty()
       && !matches!(body.first(), Some(IrOp::StaticHtml(s)) if s.starts_with(|c: char| c.is_ascii_whitespace()))
       && !matches!(body.last(), Some(IrOp::StaticHtml(s)) if s.ends_with(|c: char| c.is_ascii_whitespace()))
@@ -537,7 +537,7 @@ impl SlotTarget<'_> {
 #[derive(Clone, Copy)]
 pub(super) enum BlockMode {
   Content(EscapeContext, bool),
-  HtmlAttrs(bool),
+  HtmlAttrs(bool, bool),
 }
 
 pub(super) fn is_stop_kw(rest: &str, stop_kws: &[&str]) -> bool {

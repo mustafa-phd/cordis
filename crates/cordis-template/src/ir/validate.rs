@@ -203,6 +203,7 @@ impl ExecProgram {
               }
             }
             ExecOp::CspNonceAttr | ExecOp::CspNonceAttrIfMissing => self.est = self.est.saturating_add(40),
+            ExecOp::CspNonceMark(_) => {}
             ExecOp::WriteLocalField { slot, field, ctx, span } => {
               self.prog.check_slot(slot)?;
               self.prog.check_str_span(field)?;
