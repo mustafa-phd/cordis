@@ -1,5 +1,5 @@
 use super::{store::*, trace::TraceOutput, types::*, wildcard::*};
-use crate::utils::{AggregateError, CachePadded, FastMap, HASH_GOLDEN_RATIO, IdPath, hash_str_const, lock::lock};
+use crate::utils::{AggregateError, CachePadded, FastMap, IdPath, hash_str_const, lock::lock};
 use arc_swap::ArcSwapOption;
 use std::{
   any::TypeId,
@@ -9,11 +9,6 @@ use std::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
 };
-
-#[inline(always)]
-fn event_tls_idx(bus_id: u64, shard_idx: usize) -> usize {
-  ((bus_id.wrapping_mul(HASH_GOLDEN_RATIO) as usize) ^ shard_idx) & (EVENT_TLS_SIZE - 1)
-}
 
 pub(super) struct OnceGuard<'a>(pub(super) &'a EventBus, pub(super) Vec<Arc<HookEntry>>);
 impl Drop for OnceGuard<'_> {
@@ -57,7 +52,7 @@ impl Default for EventBus {
 }
 impl Drop for EventBus {
   fn drop(&mut self) {
-    EVENT_TLS_DROP_GEN.fetch_add(1, Ordering::Release);
+    EVENT_TLS_DROP_GEN.fetch_add(1, Ordering::Relaxed);
   }
 }
 
@@ -146,27 +141,25 @@ impl EventBus {
   }
   #[cold]
   #[inline(never)]
-  fn try_fast_snap_miss<Ctx, R>(
-    &self, shard: &EventShard, name: &'static str, flag_mask: u64, wild_sync_only: Option<bool>, ctx: Ctx, on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>,
-  ) -> Result<Option<R>, Ctx> {
+  pub(super) fn try_fast_snap_miss<R>(&self, shard: &EventShard, name: &'static str, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>) -> Result<Option<R>, ()> {
     let ver = shard.version.load(Ordering::Acquire);
-    if (ver & flag_mask) != 0 {
-      return Err(ctx);
+    if (ver & TRACE_ACTIVE_BIT) != 0 {
+      return Err(());
     }
     if (ver & SHARD_NONEMPTY_BIT) == 0 {
-      return if wild_sync_only.is_some_and(|s| self.wildcards.has_any_for(s)) { Err(ctx) } else { Ok(None) };
+      return if wild_sync_only.is_some_and(|s| self.wildcards.has_any_for(s)) { Err(()) } else { Ok(None) };
     }
     let guard = shard.snap.load();
     match &**guard {
       ShardSnap::Single(single) if Self::str_eq_fast(single.topic, name) => {
         if shard.pending_inserts.load(Ordering::Acquire) {
-          return Err(ctx);
+          return Err(());
         }
         ((ver & TRACE_ACTIVE_BIT) == 0 && single.fast.is_some()).then(|| shard.repopulate_fast_snap());
         if !self.wild_snap_clean(single, wild_sync_only) {
-          return Err(ctx);
+          return Err(());
         }
-        return on_hit(single, ctx).map(Some);
+        return on_hit(single).map(Some);
       }
       ShardSnap::Map(map) => match map.get(name) {
         Some(slot) if !slot.dirty.load(Ordering::Acquire) => {
@@ -176,101 +169,107 @@ impl EventBus {
                 shard.repopulate_fast_snap();
               }
               if !self.wild_snap_clean(h, wild_sync_only) {
-                return Err(ctx);
+                return Err(());
               }
-              on_hit(h, ctx).map(Some)
+              on_hit(h).map(Some)
             }
-            None => Err(ctx),
+            None => Err(()),
           };
         }
-        Some(_) => return Err(ctx),
+        Some(_) => return Err(()),
         None => {}
       },
-      ShardSnap::Dirty => return Err(ctx),
+      ShardSnap::Dirty => return Err(()),
       ShardSnap::Empty | ShardSnap::Single(..) => {}
     }
     if !shard.pending_inserts.load(Ordering::Acquire) {
       drop(guard);
       if shard.version.load(Ordering::Acquire) == ver {
-        return if wild_sync_only.is_some_and(|s| self.wildcards.has_any_for(s)) { Err(ctx) } else { Ok(None) };
+        return if wild_sync_only.is_some_and(|s| self.wildcards.has_any_for(s)) { Err(()) } else { Ok(None) };
       }
     }
-    Err(ctx)
+    Err(())
   }
   #[cold]
   #[inline(never)]
-  #[allow(clippy::too_many_arguments)]
-  fn try_fast_snap_tls_miss<E: EventKey, Ctx, R>(
-    &self, tls: &EventTlsState, shard_idx: usize, name_hash: u64, flag_mask: u64, wild_sync_only: Option<bool>, ctx: Ctx, on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>,
-  ) -> Result<Option<R>, Ctx> {
+  fn try_fast_snap_tls_miss<E: EventKey, R>(
+    &self, tls: &EventTlsState, shard_idx: usize, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>,
+  ) -> Result<Option<R>, ()> {
     let cur_gen = EVENT_TLS_DROP_GEN.load(Ordering::Relaxed);
     if tls.drop_gen.get() != cur_gen {
       tls.sweep_dropped(cur_gen);
     }
     let shard = &self.shards[shard_idx];
     let ver1 = shard.version.load(Ordering::Acquire);
-    if (ver1 & flag_mask) != 0 {
-      return Err(ctx);
+    if (ver1 & TRACE_ACTIVE_BIT) != 0 {
+      return Err(());
     }
     let fs_guard = shard.fast_snap.load();
     if let Some(fs) = fs_guard.as_ref().and_then(|s| s.lookup(name_hash, E::NAME)) {
       let ver2 = shard.version.load(Ordering::Acquire);
-      if (ver2 & flag_mask) != 0 {
-        return Err(ctx);
+      if (ver2 & TRACE_ACTIVE_BIT) != 0 {
+        return Err(());
       }
+      let wild_ep = match wild_sync_only {
+        Some(sync_only) => {
+          let wild_bit = if sync_only { WILD_ACTIVE_BIT } else { ALL_WILD_BITS };
+          if (ver2 & wild_bit) == 0 {
+            0
+          } else {
+            let ep = self.wildcards.epoch_for(sync_only);
+            if fs.snap.cold.clean_ep[usize::from(!sync_only)].load(Ordering::Acquire) != ep {
+              return Err(());
+            }
+            ep
+          }
+        }
+        None => 0,
+      };
       if ver2 == ver1 {
-        let slot = &tls.slots[event_tls_idx(self.id, shard_idx)];
+        let slot = &tls.slots[evt_tls_idx(self.id, name_hash)];
         slot.bus_and_shard.set((self.id << 6) | (shard_idx as u64));
         slot.version.set(ver1);
         slot.name_hash.set(name_hash);
+        slot.wild_ep.set(wild_ep);
         slot.weak.set(Some(fs.weak_lease(tls.lease_shard())));
       }
-      return on_hit(&fs.snap, ctx).map(Some);
+      return on_hit(&fs.snap).map(Some);
     }
     drop(fs_guard);
-    self.try_fast_snap_miss(shard, E::NAME, flag_mask, wild_sync_only, ctx, on_hit)
+    self.try_fast_snap_miss(shard, E::NAME, wild_sync_only, on_hit)
   }
   #[inline(always)]
-  #[allow(clippy::too_many_arguments)]
-  pub(super) fn try_fast_snap_tls<E: EventKey, Ctx, R>(
-    &self, tls: &EventTlsState, shard_idx: usize, name_hash: u64, flag_mask: u64, wild_sync_only: Option<bool>, ctx: Ctx, on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>,
-  ) -> Result<Option<R>, Ctx> {
+  pub(super) fn try_fast_snap_tls<E: EventKey, R>(
+    &self, tls: &EventTlsState, shard_idx: usize, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>,
+  ) -> Result<Option<R>, ()> {
     let shard = &self.shards[shard_idx];
     let ver = shard.version.load(Ordering::Acquire);
-    if (ver & flag_mask) != 0 {
-      return Err(ctx);
+    if (ver & TRACE_ACTIVE_BIT) != 0 {
+      return Err(());
     }
-    let slot = &tls.slots[event_tls_idx(self.id, shard_idx)];
+    let slot = &tls.slots[evt_tls_idx(self.id, name_hash)];
     let key = (self.id << 6) | (shard_idx as u64);
     if slot.version.get() == ver && slot.bus_and_shard.get() == key && slot.name_hash.get() == name_hash {
-      let w = slot.weak.take();
-      if let Some(lease) = w.as_ref().and_then(Weak::upgrade) {
-        slot.weak.set(w);
-        if Self::str_eq_fast(lease.0.topic, E::NAME) {
-          return on_hit(&lease.0, ctx).map(Some);
+      let wild_ok = match wild_sync_only {
+        Some(sync_only) => {
+          let wild_bit = if sync_only { WILD_ACTIVE_BIT } else { ALL_WILD_BITS };
+          (ver & wild_bit) == 0 || slot.wild_ep.get() == self.wildcards.epoch_for(sync_only)
         }
-      } else {
-        slot.bus_and_shard.set(0);
+        None => true,
+      };
+      if wild_ok {
+        let w = slot.weak.take();
+        if let Some(lease) = w.as_ref().and_then(Weak::upgrade) {
+          slot.weak.set(w);
+          if Self::str_eq_fast(lease.0.topic, E::NAME) {
+            return on_hit(&lease.0).map(Some);
+          }
+        } else {
+          slot.bus_and_shard.set(0);
+        }
       }
     }
-    self.try_fast_snap_tls_miss::<E, _, _>(tls, shard_idx, name_hash, flag_mask, wild_sync_only, ctx, on_hit)
-  }
-  #[inline(always)]
-  #[allow(clippy::too_many_arguments)]
-  pub(super) fn try_fast_snap<Ctx, R>(
-    &self, shard: &EventShard, name_hash: u64, name: &'static str, flag_mask: u64, wild_sync_only: Option<bool>, ctx: Ctx, on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>,
-  ) -> Result<Option<R>, Ctx> {
-    if (shard.version.load(Ordering::Acquire) & flag_mask) != 0 {
-      return Err(ctx);
-    }
-    let fs_guard = shard.fast_snap.load();
-    if let Some(fs) = fs_guard.as_ref().and_then(|s| s.lookup(name_hash, name))
-      && (shard.version.load(Ordering::Acquire) & flag_mask) == 0
-    {
-      return on_hit(&fs.snap, ctx).map(Some);
-    }
-    drop(fs_guard);
-    self.try_fast_snap_miss(shard, name, flag_mask, wild_sync_only, ctx, on_hit)
+    self.try_fast_snap_tls_miss::<E, _>(tls, shard_idx, name_hash, wild_sync_only, on_hit)
   }
   #[inline(always)]
   pub(super) fn fast_entry_eligible<P: 'static>(snap: &HookSnap, shard_ep: &AtomicU64, all_unscoped: bool, target_scope: &[u64], snap_ep: u64, i: usize, payload: &P) -> bool {

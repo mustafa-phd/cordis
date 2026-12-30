@@ -175,20 +175,21 @@ impl EncodeScratch {
 
   pub(super) fn update_civil_ts(&mut self, ts: u64) -> bool {
     if self.last_ts != ts || ts == u64::MAX {
-      let ms = if self.last_ts != u64::MAX && ts.wrapping_sub(self.last_sec_start) < 1_000 {
-        (ts - self.last_sec_start) as u32
-      } else {
-        let day = ts / 86_400_000;
-        if day != self.last_day {
-          self.last_day = day;
-          self.last_day_valid = format_ymd(day as i64).inspect(|ymd| self.last_iso_ansi[4..14].copy_from_slice(ymd)).is_some();
+      let ms = match ts.checked_sub(self.last_sec_start) {
+        Some(delta) if self.last_ts != u64::MAX && delta < 1_000 => delta as u32,
+        _ => {
+          let day = ts / 86_400_000;
+          if day != self.last_day {
+            self.last_day = day;
+            self.last_day_valid = format_ymd(day as i64).inspect(|ymd| self.last_iso_ansi[4..14].copy_from_slice(ymd)).is_some();
+          }
+          let (day_ms, l) = ((ts % 86_400_000) as u32, &DEC_DIGITS_LUT);
+          let (secs, ms) = (day_ms / 1_000, day_ms % 1_000);
+          let (h, m, s) = ((secs / 3_600) as usize * 2, ((secs % 3_600) / 60) as usize * 2, (secs % 60) as usize * 2);
+          self.last_iso_ansi[15..23].copy_from_slice(&[l[h], l[h + 1], b':', l[m], l[m + 1], b':', l[s], l[s + 1]]);
+          self.last_sec_start = ts - u64::from(ms);
+          ms
         }
-        let (day_ms, l) = ((ts % 86_400_000) as u32, &DEC_DIGITS_LUT);
-        let (secs, ms) = (day_ms / 1_000, day_ms % 1_000);
-        let (h, m, s) = ((secs / 3_600) as usize * 2, ((secs % 3_600) / 60) as usize * 2, (secs % 60) as usize * 2);
-        self.last_iso_ansi[15..23].copy_from_slice(&[l[h], l[h + 1], b':', l[m], l[m + 1], b':', l[s], l[s + 1]]);
-        self.last_sec_start = ts - u64::from(ms);
-        ms
       };
       let ms_lo = ((ms % 100) as usize) * 2;
       self.last_iso_ansi[24..27].copy_from_slice(&[b'0' + (ms / 100) as u8, DEC_DIGITS_LUT[ms_lo], DEC_DIGITS_LUT[ms_lo + 1]]);

@@ -79,12 +79,12 @@ impl Context {
     max_listeners() -> usize => |s| s.inner.root.events.max_listeners.load(Ordering::Relaxed);
     has_event_listener_observer() -> bool => |s| s.inner.root.events.observer_active.load(Ordering::Acquire);
     emit_traced[E: EventKey<Mode = SyncMode>](payload: &E::Payload) -> DispatchReport => |s| {
-      let Some(_depth) = SyncDepthGuard::enter() else { return DispatchReport::empty(E::NAME) };
+      let Some(_depth) = SyncDepthGuard::enter() else { return s.record_if_tracing(s.depth_limit_trace(E::NAME, EventListenerKind::Sync)) };
       let mut p = payload;
       s.record_if_tracing(s.inner.root.events.run_traced_sync_with::<E, _>(EventListenerKind::Sync, &s.inner.scope, &mut p, |p| *p, |h, p, _| EventBus::dispatch_sync::<E>(h, *p)))
     };
     emit_mut_traced[E: EventKey<Mode = MutSyncMode>](payload: &mut E::Payload) -> DispatchReport => |s| {
-      let Some(_depth) = SyncDepthGuard::enter() else { return DispatchReport::empty(E::NAME) };
+      let Some(_depth) = SyncDepthGuard::enter() else { return s.record_if_tracing(s.depth_limit_trace(E::NAME, EventListenerKind::MutSync)) };
       s.record_if_tracing(s.inner.root.events.run_traced_sync_with::<E, _>(EventListenerKind::MutSync, &s.inner.scope, payload, |p| p, |h, p, c| EventBus::dispatch_mut_sync::<E>(h, p, c)))
     };
     wait_for[E: EventKey<Mode = SyncMode>](o: EventOptions, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<E::Payload, CoreError>> where [E::Payload: Clone, E::Output: Default] => |s| wait_with(signal, |tx| s.once::<E, _>(move |p| Ok((_ = lock(&tx).take().map(|tx| tx.send(p.clone())), E::Output::default()).1), o));
@@ -110,7 +110,6 @@ impl Context {
     cascade_async_traced[E: EventKey<Mode = AsyncCascadeMode>, F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static](payload: Arc<E::Payload>, inner: F) -> (Result<E::Output, CoreError>, DispatchReport) => |s| { let (res, rep) = s.cascade_async_slow::<true, E, F>(None, payload, inner).await; (res, s.finish_traced_report(E::NAME, rep)) };
     emit_async_parallel_traced[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>, concurrency: usize) -> DispatchReport => |s| { let (b, e) = (&s.inner.root.events, s.inner.root.events.merged_entries_hashed(const { hash_str_const(E::NAME) }, E::NAME)); s.finish_traced_report(E::NAME, b.run_async_entries::<true, E>(e.as_deref(), &s.inner.scope, payload, concurrency).await.1) };
     emit_mut_async_traced[E: EventKey<Mode = MutAsyncMode>](payload: E::Payload) -> (Option<E::Payload>, DispatchReport) => |s| { let (b, e) = (&s.inner.root.events, s.inner.root.events.merged_entries_hashed_for(const { hash_str_const(E::NAME) }, E::NAME, true)); let (r, rep) = b.run_mut_async_entries::<true, E>(e.as_deref(), &s.inner.scope, payload).await; (r.ok().map(|(p, _)| p), s.finish_traced_report(E::NAME, rep)) };
-    emit_async_parallel[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>, concurrency: usize) -> Result<(), AggregateError> => |s| if concurrency <= 1 { EventBus::emit_async_seq::<E>(s, payload).await } else { s.inner.root.events.emit_async_slow::<E>(s, payload, concurrency).await };
   );
   pub fn subscribe<S: EventSubscriber>(&self, subscriber: S) -> Result<Disposable, CoreError> {
     self.effect(
@@ -132,6 +131,25 @@ impl Context {
       has
     };
   );
+  #[cold]
+  #[inline(never)]
+  pub(super) fn depth_limit_trace(&self, name: &'static str, kind: EventListenerKind) -> TraceOutput {
+    let fiber = self.fiber();
+    let trace = ListenerTrace {
+      id: 0,
+      event: name.to_owned(),
+      label: None,
+      priority: 0,
+      fiber_id: fiber.id(),
+      fiber_name: fiber.name(),
+      kind,
+      wildcard: false,
+      duration: std::time::Duration::ZERO,
+      stopped_propagation: false,
+      error: Some(SyncDepthGuard::depth_err(name)),
+    };
+    (DispatchReport { event: name.to_owned(), called: vec![trace], skipped: Vec::new(), stopped_by: None, total_duration: std::time::Duration::ZERO }, vec![fiber.ancestor_ids().clone()], Vec::new())
+  }
   fn record_if_tracing(&self, trace: TraceOutput) -> DispatchReport {
     let tracing = self.inner.root.events.trace_active.load(Ordering::Acquire);
     let ret = if !self.inner.is_root_admin {
@@ -145,11 +163,15 @@ impl Context {
     ret
   }
   impl_ctx_fwd!(priv:
-    reg_typed[E: EventKey, T: Clone + Send + Sync + 'static](kind: EventListenerKind, typed: T, bail: Option<AnyBox>, options: EventOptions, once: bool) -> Result<Disposable, CoreError> => |s| {
-      let handler = HookHandler::Typed { kind, typed: Box::new(typed), pack: pack_fast_slice::<T>, bail };
-      s.register_entry(RegisterEntrySpec { effect_label: EffectLabel::Borrowed(E::NAME), target: Ok((const { hash_str_const(E::NAME) }, E::NAME)), payload_ty: TypeId::of::<E::Payload>(), payload_name: type_name::<E::Payload>(), output_name: type_name::<E::Output>(), once, handler, options })
+    reg_exact[E: EventKey](handler: HookHandler, options: EventOptions, once: bool) -> Result<Disposable, CoreError> => |s| {
+      s.register_entry(EffectLabel::Borrowed(E::NAME), Ok((const { hash_str_const(E::NAME) }, E::NAME)), TypeId::of::<E::Payload>(), type_name::<E::Payload>(), type_name::<E::Output>(), once, handler, options)
     };
-    reg_wild(wk: WildcardKey, payload_name: &'static str, once: bool, handler: HookHandler, options: EventOptions) -> Result<Disposable, CoreError> => |s| s.register_entry(RegisterEntrySpec { effect_label: wk.effect_label(), target: Err(wk), payload_ty: TypeId::of::<()>(), payload_name, output_name: "()", once, handler, options });
+    reg_typed[E: EventKey, T: Clone + Send + Sync + 'static](kind: EventListenerKind, typed: T, bail: Option<AnyBox>, options: EventOptions, once: bool) -> Result<Disposable, CoreError> => |s| {
+      s.reg_exact::<E>(HookHandler::Typed { kind, typed: Box::new(typed), pack: pack_fast_slice::<T>, bail }, options, once)
+    };
+    reg_wild(wk: WildcardKey, payload_name: &'static str, once: bool, handler: HookHandler, options: EventOptions) -> Result<Disposable, CoreError> => |s| {
+      s.register_entry(wk.effect_label(), Err(wk), TypeId::of::<()>(), payload_name, "()", once, handler, options)
+    };
     reg_sync_mut[E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static](l: F, once: bool, o: EventOptions) -> Result<Disposable, CoreError> => |s| s.reg_typed::<E, TypedMutSyncEmit<E::Payload>>(EventListenerKind::MutSync, Arc::new(move |p, c| Context::err_to_msg(l(p, c))), None, o, once);
     reg_async_mut[E: EventKey<Mode = MutAsyncMode>, F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static](l: F, once: bool, o: EventOptions) -> Result<Disposable, CoreError> => |s| s.reg_typed::<E, TypedAsyncMut<E::Payload>>(EventListenerKind::MutAsync, Arc::new(move |p, c, cx| poll_async_box_err(E::NAME, cx, || l(p, c))), None, o, once);
     reg_cascade[E: EventKey<Mode = AsyncCascadeMode>, F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync + 'static](l: F, once: bool, o: EventOptions) -> Result<Disposable, CoreError> => |s| s.reg_typed::<E, TypedAsyncCascade<E::Payload, E::Output>>(EventListenerKind::Cascade, Arc::new(move |p, n| catch_sync(E::NAME, || Ok(l(p, n))).unwrap_or_else(|e| Box::pin(ready(Err(e))))), None, o, once);
@@ -161,20 +183,23 @@ impl Context {
     self.inner.root.events.emit_sync::<E>(self, payload).map(|_| ()).map_err(|e| *e)
   }
   pub fn emit_collect<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<Vec<E::Output>, AggregateError> {
+    let (bus, scope) = (&self.inner.root.events, &self.inner.scope);
     let Some(_depth) = SyncDepthGuard::enter() else {
+      if bus.trace_active.load(Ordering::Acquire) {
+        bus.record_trace(scope, self.fiber().ancestor_ids(), self.depth_limit_trace(E::NAME, EventListenerKind::Sync));
+      }
       return Err(AggregateError::new(E::NAME, vec![SyncDepthGuard::depth_err(E::NAME)]));
     };
-    let (bus, scope) = (&self.inner.root.events, &self.inner.scope);
     let entries = bus.load_sync_entries::<E>();
     dispatch_traced!(bus, scope, self.fiber().ancestor_ids(), |T| bus.run_sync_collect::<T, E>(entries.as_deref(), scope, payload))
   }
-  pub async fn serial_collect<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> Result<Vec<E::Output>, AggregateError> {
-    self.parallel_collect::<E>(payload, 1).await
+  #[inline(always)]
+  pub fn serial_collect<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> impl Future<Output = Result<Vec<E::Output>, AggregateError>> + Send + '_ {
+    EventBus::parallel_collect_fast::<E>(self, payload, 1)
   }
-  pub async fn parallel_collect<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>, concurrency: usize) -> Result<Vec<E::Output>, AggregateError> {
-    let (bus, scope) = (&self.inner.root.events, &self.inner.scope);
-    let entries = bus.merged_entries_hashed(const { hash_str_const(E::NAME) }, E::NAME);
-    dispatch_traced!(bus, scope, self.fiber().ancestor_ids(), |T| bus.run_async_collect::<T, E>(entries.as_deref(), scope, payload, concurrency).await)
+  #[inline(always)]
+  pub fn parallel_collect<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>, concurrency: usize) -> impl Future<Output = Result<Vec<E::Output>, AggregateError>> + Send + '_ {
+    EventBus::parallel_collect_fast::<E>(self, payload, concurrency)
   }
   #[inline(always)]
   pub fn emit_mut<E: EventKey<Mode = MutSyncMode>>(&self, mut payload: &mut E::Payload) -> Result<bool, AggregateError> {
@@ -183,6 +208,10 @@ impl Context {
   #[inline(always)]
   pub fn emit_async<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> impl Future<Output = Result<(), AggregateError>> + Send + '_ {
     EventBus::emit_async_seq::<E>(self, payload)
+  }
+  #[inline(always)]
+  pub fn emit_async_parallel<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>, concurrency: usize) -> impl Future<Output = Result<(), AggregateError>> + Send + '_ {
+    EventBus::emit_async_parallel_fast::<E>(self, payload, concurrency)
   }
   #[inline(always)]
   pub fn emit_mut_async<E: EventKey<Mode = MutAsyncMode>>(&self, payload: E::Payload) -> impl Future<Output = Result<(E::Payload, bool), CoreError>> + Send + '_ {
@@ -243,16 +272,7 @@ impl Context {
     };
     let typed: TypedSyncEmit<E::Payload> = listener;
     let handler = HookHandler::Typed { kind: EventListenerKind::Sync, typed: Box::new(typed), pack: pack_fast_sync::<E::Payload, E::Output, F>, bail };
-    self.register_entry(RegisterEntrySpec {
-      effect_label: EffectLabel::Borrowed(E::NAME),
-      target: Ok((const { hash_str_const(E::NAME) }, E::NAME)),
-      payload_ty: TypeId::of::<E::Payload>(),
-      payload_name: type_name::<E::Payload>(),
-      output_name: type_name::<E::Output>(),
-      once,
-      handler,
-      options: o,
-    })
+    self.reg_exact::<E>(handler, o, once)
   }
   pub(super) fn reg_async<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
     &self, l: F, once: bool, o: EventOptions,
@@ -272,8 +292,11 @@ impl Context {
       },
     )
   }
-  fn register_entry(&self, spec: RegisterEntrySpec) -> Result<Disposable, CoreError> {
-    let RegisterEntrySpec { effect_label, target, payload_ty, payload_name, output_name, once, handler, options } = spec;
+  #[allow(clippy::too_many_arguments)]
+  fn register_entry(
+    &self, effect_label: EffectLabel, target: Result<(u64, &'static str), WildcardKey>, payload_ty: TypeId, payload_name: &'static str, output_name: &'static str, once: bool, handler: HookHandler,
+    options: EventOptions,
+  ) -> Result<Disposable, CoreError> {
     if options.global && !self.inner.is_root_admin {
       return Err(CoreError::custom("global event listener registration requires a root context"));
     }
@@ -342,15 +365,4 @@ impl Context {
     Ok(disp)
   }
   impl_event_registrations!(ctx);
-}
-
-struct RegisterEntrySpec {
-  pub(super) effect_label: EffectLabel,
-  pub(super) target: Result<(u64, &'static str), WildcardKey>,
-  pub(super) payload_ty: TypeId,
-  pub(super) payload_name: &'static str,
-  pub(super) output_name: &'static str,
-  pub(super) once: bool,
-  pub(super) handler: HookHandler,
-  pub(super) options: EventOptions,
 }

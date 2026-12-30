@@ -61,24 +61,16 @@ impl ShardInner {
     }
   }
   #[inline]
-  fn adjust_wall_clock_flag(&mut self, shard: &Shard, add: bool) {
-    if add {
-      (self.wall_clock_count == 0).then(|| self.last_clock_drift_ms = shard.clock.drift_ms.load(Ordering::Acquire));
-      self.wall_clock_count += 1;
-    } else {
-      self.wall_clock_count -= 1;
-    }
-  }
-  #[inline]
   pub(super) fn set_slot_wall_clock(&mut self, shard: &Shard, slot: usize, is_now_wc: bool) {
     if is_now_wc {
       self.wall_clock_slots.get_or_insert_with(Default::default).insert(slot as u32, ());
-      self.adjust_wall_clock_flag(shard, true);
+      (self.wall_clock_count == 0).then(|| self.last_clock_drift_ms = shard.clock.drift_ms.load(Ordering::Acquire));
+      self.wall_clock_count += 1;
     } else {
       if let Some(wc) = &mut self.wall_clock_slots {
         wc.remove(&(slot as u32));
       }
-      self.adjust_wall_clock_flag(shard, false);
+      self.wall_clock_count -= 1;
     }
   }
   pub(in crate::service::scheduler) fn cancel_slot(&mut self, id: u64, shard: &Shard) -> (bool, Option<EvictedJob>, bool) {
@@ -144,9 +136,9 @@ impl ShardInner {
   ) -> (Option<u64>, bool, Option<EvictedJob>) {
     let Some(job) = self.get_slot_mut(slot) else { return (None, false, None) };
     if let JobBody::Repeat(rb) = &mut job.body
-      && let RepeatSpec::Cron(cs) = &mut rb.spec
+      && let RepeatSpec::Cron(_, ts) = &mut rb.spec
     {
-      cs.1 = NONE_TS;
+      *ts = NONE_TS;
     }
     if job.state.is_paused() {
       job.remaining_delay = delay;
@@ -285,8 +277,11 @@ impl ShardInner {
     let kind = match &body {
       JobBody::After(_, Some(_)) => TimerKind::At,
       JobBody::After(_, None) => TimerKind::After,
-      JobBody::Repeat(rb) if matches!(rb.spec, RepeatSpec::Cron(_)) => TimerKind::Cron,
-      JobBody::Repeat(_) => TimerKind::Every,
+      JobBody::Repeat(rb) => match rb.spec {
+        RepeatSpec::Every(_) => TimerKind::Every,
+        RepeatSpec::FixedDelay(_) => TimerKind::FixedDelay,
+        RepeatSpec::Cron(..) => TimerKind::Cron,
+      },
     };
     let state = Arc::new(JobState {
       id,
@@ -335,8 +330,7 @@ impl ShardInner {
     });
     let old_active = list_link_head(&mut self.slots, &mut self.active_head, slot as u32, LIST_ACTIVE);
     if body.is_wall_clock(state.opts()) {
-      self.wall_clock_slots.get_or_insert_with(Default::default).insert(slot as u32, ());
-      self.adjust_wall_clock_flag(shard, true);
+      self.set_slot_wall_clock(shard, slot, true);
     }
     self.slots[slot] = Slot::Occupied(JobRecord {
       state: Arc::clone(&state),
@@ -369,10 +363,7 @@ impl ShardInner {
     self.live_count -= 1;
     store_live.then(|| shard.sync.live_count.store(self.live_count, Ordering::Release));
     if record.body.is_wall_clock(record.state.opts()) {
-      if let Some(wc) = &mut self.wall_clock_slots {
-        wc.remove(&(slot as u32));
-      }
-      self.adjust_wall_clock_flag(shard, false);
+      self.set_slot_wall_clock(shard, slot, false);
     }
     if unlink_group
       && let Some(group) = record.state.group()
@@ -436,14 +427,15 @@ impl ShardInner {
           }
           JobBody::After(_, None) => (realign_window(&j.state, now_ms, wc_anchored, None, || rem), false),
           JobBody::Repeat(rb) => match &rb.spec {
-            RepeatSpec::Cron(cs) if cs.1 != NONE_TS => {
-              let d = if !j.state.is_within_end_at(now_ms) { Duration::ZERO } else { Duration::from_millis(cs.1.saturating_sub(now_ms).max(0) as u64) };
+            RepeatSpec::Cron(_, ts) if *ts != NONE_TS => {
+              let d = if !j.state.is_within_end_at(now_ms) { Duration::ZERO } else { Duration::from_millis(ts.saturating_sub(now_ms).max(0) as u64) };
               (RealignAction::Rearm { delay: d, target_ms: None, wc_anchored }, false)
             }
             RepeatSpec::Every(p) if rb.spec.is_wall_clock(j.state.opts()) => {
               let p_ms = i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0);
               (realign_window(&j.state, now_ms, wc_anchored, p_ms, || rem), true)
             }
+            RepeatSpec::FixedDelay(_) if rb.spec.is_wall_clock(j.state.opts()) => (realign_window(&j.state, now_ms, wc_anchored, None, || rem), true),
             _ => (RealignAction::Keep, false),
           },
         };

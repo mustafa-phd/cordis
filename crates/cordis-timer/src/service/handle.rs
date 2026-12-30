@@ -59,8 +59,8 @@ struct JobContextInner {
 pub struct JobContext(Arc<JobContextInner>);
 
 macro_rules! field_getters {
-  ($($vis:vis $fn_name:ident -> $ty:ty : |$s:ident| $body:expr),* $(,)?) => {
-    $(#[inline] $vis fn $fn_name(&self) -> $ty { let $s = self; $body })*
+  ($($(#[$meta:meta])* $vis:vis $fn_name:ident -> $ty:ty : |$s:ident| $body:expr),* $(,)?) => {
+    $($(#[$meta])* #[inline] $vis fn $fn_name(&self) -> $ty { let $s = self; $body })*
   };
 }
 
@@ -272,7 +272,7 @@ impl JobState {
     pub(super) opts -> Option<&JobOptions>: |s| s.extra.as_deref().map(|e| &e.options),
     pub(super) exclusion_calendar -> Option<&ExclusionCalendar>: |s| s.opts().and_then(|o| o.exclusion_calendar.as_deref()),
     pub(super) overlap_policy -> OverlapPolicy: |s| s.opts().and_then(|o| o.overlap).unwrap_or_default(),
-    pub(super) kind -> TimerKind: |s| [TimerKind::After, TimerKind::Every, TimerKind::Cron, TimerKind::At][s.kind.load(Ordering::Acquire).min(3) as usize],
+    pub(super) kind -> TimerKind: |s| [TimerKind::After, TimerKind::Every, TimerKind::Cron, TimerKind::At, TimerKind::FixedDelay][s.kind.load(Ordering::Acquire).min(4) as usize],
     pub(super) has_reached_max_runs -> bool: |s| s.opts().and_then(|o| o.max_runs).is_some_and(|max| s.runs() >= max),
     pub(super) is_active -> bool: |s| !s.has_flag(FLAG_CANCELLED | FLAG_FINISHED) && !s.signal.is_aborted(),
     pub(super) is_paused -> bool: |s| s.has_flag(FLAG_PAUSED) && s.is_active(),
@@ -395,27 +395,15 @@ impl TimerHandle {
     pub runs -> u64: |h| h.0.as_deref().map_or(0, JobState::runs),
     pub error_count -> u64: |h| h.0.as_deref().map_or(0, |s| s.error_count.load(Ordering::Acquire)),
     pub consecutive_failures -> u64: |h| h.0.as_deref().map_or(0, |s| s.consecutive_failures.load(Ordering::Acquire)),
+    pub last_error_at -> Option<i64>: |h| h.0.as_deref().and_then(|s| load_ts(&s.last_error_at_ms)),
+    pub last_run_duration -> Option<Duration>: |h| h.0.as_deref().and_then(|s| load_ts(&s.last_run_duration_ms)).map(|ms| Duration::from_millis(ms as u64)),
+    pub pause -> bool: |h| h.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::pause_job(&sh, s.id))),
+    pub resume -> bool: |h| h.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::resume_job(&sh, s.id))),
+    pub trigger -> bool: |h| h.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::trigger_job(&sh, s.id))),
+    /// Cooperatively interrupts any currently in-flight execution of this job without cancelling its future schedule.
+    /// Returns `true` only if the job is active and currently running.
+    pub interrupt -> bool: |h| h.0.as_deref().is_some_and(JobState::interrupt),
   );
-  pub fn last_error_at(&self) -> Option<i64> {
-    self.0.as_deref().and_then(|s| load_ts(&s.last_error_at_ms))
-  }
-  pub fn last_run_duration(&self) -> Option<Duration> {
-    self.0.as_deref().and_then(|s| load_ts(&s.last_run_duration_ms)).map(|ms| Duration::from_millis(ms as u64))
-  }
-  pub fn pause(&self) -> bool {
-    self.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::pause_job(&sh, s.id)))
-  }
-  pub fn resume(&self) -> bool {
-    self.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::resume_job(&sh, s.id)))
-  }
-  pub fn trigger(&self) -> bool {
-    self.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::trigger_job(&sh, s.id)))
-  }
-  /// Cooperatively interrupts any currently in-flight execution of this job without cancelling its future schedule.
-  /// Returns `true` only if the job is active and currently running.
-  pub fn interrupt(&self) -> bool {
-    self.0.as_deref().is_some_and(JobState::interrupt)
-  }
   pub fn dispose(&self) {
     self.cancel();
   }
@@ -434,7 +422,7 @@ impl TimerHandle {
     let Some(s) = self.0.as_deref().filter(|_| count > 0) else { return Vec::new() };
     let limit = s.opts().and_then(|o| o.max_runs).map_or(count, |max| usize::try_from(max.saturating_sub(s.runs())).map_or(count, |r| count.min(r)));
     let Some(mut cur) = (limit > 0).then(|| s.next_run_ms()).flatten() else { return Vec::new() };
-    ret_if!(matches!(s.kind(), TimerKind::After | TimerKind::At) || limit == 1, vec![cur]);
+    ret_if!(matches!(s.kind(), TimerKind::After | TimerKind::At | TimerKind::FixedDelay) || limit == 1, vec![cur]);
     let Some(shard) = s.shard.upgrade() else { return Vec::new() };
     let spec = match lock(&shard.inner).get_by_id(s.id).map(|(_, j)| &j.body) {
       Some(JobBody::Repeat(rb)) => rb.spec.clone(),

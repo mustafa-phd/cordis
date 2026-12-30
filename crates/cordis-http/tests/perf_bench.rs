@@ -631,3 +631,123 @@ fn perf_bench_sse() {
     });
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "release performance benchmark harness"]
+fn perf_bench_tls_and_retry_contention() {
+  use std::sync::Barrier;
+  use std::thread;
+  use std::time::Instant;
+
+  println!("=== cordis-http TLS Cache & RetryBudgetMap Contention Benchmarks ===");
+
+  #[cfg(feature = "tls")]
+  {
+    use cordis_http::{HttpTlsConfig, HttpVersionPolicy, cached_http_rustls_client_config_for_version};
+
+    // 1. Single-thread TLS config lookup (warm hit)
+    let warm_tls = HttpTlsConfig::new().with_session_cache_capacity(777);
+    let _ = cached_http_rustls_client_config_for_version(&warm_tls, HttpVersionPolicy::Auto).unwrap();
+    let st_iters = 500_000u32;
+    let t0 = Instant::now();
+    for _ in 0..st_iters {
+      let c = cached_http_rustls_client_config_for_version(black_box(&warm_tls), HttpVersionPolicy::Auto).unwrap();
+      black_box(c);
+    }
+    let st_el = t0.elapsed();
+    let st_mops = (f64::from(st_iters) / st_el.as_secs_f64()) / 1e6;
+    println!("  tls_cache_hit_1t: {:>7.2} ns/op ({:>6.2} Mops/s)", st_el.as_nanos() as f64 / f64::from(st_iters), st_mops);
+
+    // 2. 8-thread concurrent TLS config lookup (warm hit)
+    let threads = 8usize;
+    let per_thread = 500_000u32;
+    let barrier = Arc::new(Barrier::new(threads));
+    let t1 = Instant::now();
+    thread::scope(|s| {
+      for _ in 0..threads {
+        let b = Arc::clone(&barrier);
+        let cfg = warm_tls.clone();
+        s.spawn(move || {
+          b.wait();
+          for _ in 0..per_thread {
+            let c = cached_http_rustls_client_config_for_version(black_box(&cfg), HttpVersionPolicy::Auto).unwrap();
+            black_box(c);
+          }
+        });
+      }
+    });
+    let mt_el = t1.elapsed();
+    let total_ops = (threads as f64) * f64::from(per_thread);
+    let mt_mops = (total_ops / mt_el.as_secs_f64()) / 1e6;
+    println!("  tls_cache_hit_8t_same: {:>7.2} ns/op ({:>6.2} Mops/s aggregate)", mt_el.as_nanos() as f64 / total_ops, mt_mops);
+
+    // 2b. 8-thread concurrent TLS config lookup across 8 distinct warm configs
+    let distinct_cfgs: Vec<HttpTlsConfig> = (0..threads).map(|i| HttpTlsConfig::new().with_session_cache_capacity(800 + i)).collect();
+    for cfg in &distinct_cfgs {
+      let _ = cached_http_rustls_client_config_for_version(cfg, HttpVersionPolicy::Auto).unwrap();
+    }
+    let barrier_d = Arc::new(Barrier::new(threads));
+    let t1d = Instant::now();
+    thread::scope(|s| {
+      for cfg in &distinct_cfgs {
+        let b = Arc::clone(&barrier_d);
+        let cfg = cfg.clone();
+        s.spawn(move || {
+          b.wait();
+          for _ in 0..per_thread {
+            let c = cached_http_rustls_client_config_for_version(black_box(&cfg), HttpVersionPolicy::Auto).unwrap();
+            black_box(c);
+          }
+        });
+      }
+    });
+    let mtd_el = t1d.elapsed();
+    let mtd_mops = (total_ops / mtd_el.as_secs_f64()) / 1e6;
+    println!("  tls_cache_hit_8t_distinct: {:>7.2} ns/op ({:>6.2} Mops/s aggregate)", mtd_el.as_nanos() as f64 / total_ops, mtd_mops);
+
+    // 3. TLS config miss latency with use_native_roots(true)
+    // Prime once so OS page cache is warm, then measure repeated distinct misses.
+    let _ = cached_http_rustls_client_config_for_version(&HttpTlsConfig::new().with_native_roots(true).with_session_cache_capacity(10_000), HttpVersionPolicy::Auto).unwrap();
+    let miss_iters = 20u32;
+    let t2 = Instant::now();
+    for i in 0..miss_iters {
+      let cfg = HttpTlsConfig::new().with_native_roots(true).with_session_cache_capacity(10_001 + i as usize);
+      let c = cached_http_rustls_client_config_for_version(black_box(&cfg), HttpVersionPolicy::Auto).unwrap();
+      black_box(c);
+    }
+    let miss_el = t2.elapsed();
+    println!("  tls_miss_native_roots: {:>7.3} ms/op ({miss_iters} misses)", (miss_el.as_secs_f64() * 1e3) / f64::from(miss_iters));
+  }
+
+  // 4. 8-thread concurrent RetryBudgetMap throughput across distinct hosts
+  let ctx = Context::new();
+  let http_budget = Http::register_with_transport(&ctx, HttpConfig::new().retry(RetryConfig::new().max_retries(2).budget(RetryBudgetConfig::default())), Arc::new(InstantTransport)).unwrap();
+  let threads = 8usize;
+  let per_thread = 10_000u32;
+  let barrier = Arc::new(Barrier::new(threads));
+  let t3 = Instant::now();
+  thread::scope(|s| {
+    for tid in 0..threads {
+      let b = Arc::clone(&barrier);
+      let client = http_budget.clone();
+      let url_a = format!("https://host-{tid}-a.example.com/v1/items");
+      let url_b = format!("https://host-{tid}-b.example.com/v1/items");
+      s.spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        b.wait();
+        rt.block_on(async {
+          for i in 0..per_thread {
+            let u = if i & 1 == 0 { &url_a } else { &url_b };
+            let resp = client.get(u).send().await;
+            black_box(resp).ok();
+          }
+        });
+      });
+    }
+  });
+  let rb_el = t3.elapsed();
+  let rb_total = (threads as f64) * f64::from(per_thread);
+  let rb_kops = (rb_total / rb_el.as_secs_f64()) / 1e3;
+  println!("  retry_budget_8t_multi_host: {:>7.2} ns/op ({:>6.2} kops/s aggregate)", rb_el.as_nanos() as f64 / rb_total, rb_kops);
+}

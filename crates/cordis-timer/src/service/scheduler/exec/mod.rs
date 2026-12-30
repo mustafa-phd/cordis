@@ -317,6 +317,10 @@ pub(super) fn compute_next_repeat_schedule(
 ) -> NextSchedule {
   let (misfire, threshold, buffer_one) = (state.opts().and_then(|o| o.misfire), state.misfire_threshold(), state.overlap_policy() == OverlapPolicy::BufferOne);
   match spec {
+    RepeatSpec::FixedDelay(d) => {
+      let delay = *d;
+      Some(Ok((delay, now.checked_add(delay))))
+    }
     RepeatSpec::Every(p) => {
       let period = *p;
       let (delay, logical) = match (!was_rescheduled).then_some(due_deadline).flatten() {
@@ -349,7 +353,7 @@ pub(super) fn compute_next_repeat_schedule(
       };
       Some(Ok((delay, logical)))
     }
-    RepeatSpec::Cron(cs) => {
+    RepeatSpec::Cron(cron, next_ts) => {
       let policy = misfire.unwrap_or(MisfirePolicy::Skip);
       if !was_rescheduled
         && (policy == MisfirePolicy::FireOnceNow || buffer_one)
@@ -357,7 +361,7 @@ pub(super) fn compute_next_repeat_schedule(
       {
         let end_at_ms = state.opts().and_then(|o| o.end_at_ms);
         let cal = state.exclusion_calendar();
-        let next = if let Some(cal) = cal { cal.next_allowed_cron_ms(&cs.0, target, end_at_ms) } else { cs.0.next_utc_millis_after(target) }.filter(|&ts| state.is_within_end_at(ts));
+        let next = if let Some(cal) = cal { cal.next_allowed_cron_ms(cron, target, end_at_ms) } else { cron.next_utc_millis_after(target) }.filter(|&ts| state.is_within_end_at(ts));
         return match next {
           None => None,
           Some(next) if next <= now_ms => {
@@ -366,7 +370,7 @@ pub(super) fn compute_next_repeat_schedule(
             {
               Some(Err(now_ms))
             } else {
-              cs.1 = now_ms;
+              *next_ts = now_ms;
               Some(Ok((Duration::ZERO, Some(now))))
             }
           }
@@ -448,12 +452,18 @@ async fn run_guarded_poll_with_interrupt<I>(
   sched: &Scheduler, st: &JobState, task_ctx: &Context, (timeout_at, start_gen): (Option<(Duration, Instant)>, u64), job_ctx: Option<&JobContext>,
   mut poll_once: impl FnMut(&mut std::task::Context<'_>) -> Poll<RunOutcome>, mut poll_interrupt: impl FnMut(&mut std::task::Context<'_>) -> Poll<I>,
 ) -> Result<RunOutcome, I> {
-  let res = 'poll: {
+  let check_stop = || {
     if st.is_cancelled() || !is_context_live(task_ctx) {
-      break 'poll Ok(RunOutcome::Cancelled);
+      Some(RunOutcome::Cancelled)
+    } else if st.interrupt_gen() != start_gen {
+      Some(RunOutcome::Interrupted)
+    } else {
+      None
     }
-    if st.interrupt_gen() != start_gen {
-      break 'poll Ok(RunOutcome::Interrupted);
+  };
+  let res = 'poll: {
+    if let Some(out) = check_stop() {
+      break 'poll Ok(out);
     }
     if let Some((d, _)) = timeout_at.filter(|&(_, dl)| Instant::now() >= dl) {
       break 'poll Ok(RunOutcome::TimedOut(d));
@@ -466,11 +476,8 @@ async fn run_guarded_poll_with_interrupt<I>(
     let mut notified = pin!(notify.notified());
     notified.as_mut().enable();
     fence(Ordering::SeqCst);
-    if st.is_cancelled() || !is_context_live(task_ctx) {
-      break 'poll Ok(RunOutcome::Cancelled);
-    }
-    if st.interrupt_gen() != start_gen {
-      break 'poll Ok(RunOutcome::Interrupted);
+    if let Some(out) = check_stop() {
+      break 'poll Ok(out);
     }
     let (mut aborted, mut drain_notified) = (pin!(st.signal.aborted()), pin!(sched.sync.drain_notify.notified()));
     if let Some(jctx) = job_ctx {
@@ -484,13 +491,15 @@ async fn run_guarded_poll_with_interrupt<I>(
     std::future::poll_fn(|cx| {
       ret_if!(aborted.as_mut().poll(cx).is_ready(), Poll::Ready(Ok(RunOutcome::Cancelled)));
       while notified.as_mut().poll(cx).is_ready() {
-        ret_if!(st.is_cancelled() || !is_context_live(task_ctx), Poll::Ready(Ok(RunOutcome::Cancelled)));
-        ret_if!(st.interrupt_gen() != start_gen, Poll::Ready(Ok(RunOutcome::Interrupted)));
+        if let Some(out) = check_stop() {
+          return Poll::Ready(Ok(out));
+        }
         notified.set(notify.notified());
         notified.as_mut().enable();
         fence(Ordering::SeqCst);
-        ret_if!(st.is_cancelled() || !is_context_live(task_ctx), Poll::Ready(Ok(RunOutcome::Cancelled)));
-        ret_if!(st.interrupt_gen() != start_gen, Poll::Ready(Ok(RunOutcome::Interrupted)));
+        if let Some(out) = check_stop() {
+          return Poll::Ready(Ok(out));
+        }
       }
       ret_if!(st.interrupt_gen() != start_gen, Poll::Ready(Ok(RunOutcome::Interrupted)));
       if let Some((dur, _)) = timeout_at

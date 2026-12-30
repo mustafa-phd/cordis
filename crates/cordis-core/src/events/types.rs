@@ -4,7 +4,7 @@ use super::{
   wildcard::{WildcardKey, parse_wildcard_pattern},
 };
 use crate::{
-  context::{Context, PaddedLease},
+  context::{Context, LEASE_SHARDS, PaddedLease, next_lease_shard},
   fiber::{Disposable, FiberState},
   reflect::RealmId,
   service::Service,
@@ -13,7 +13,7 @@ use crate::{
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
-  any::Any,
+  any::{Any, TypeId},
   cell::Cell,
   collections::VecDeque,
   fmt,
@@ -31,7 +31,7 @@ pub(super) const EVENT_SHARDS: usize = 64;
 pub(super) const TRACE_ACTIVE_BIT: u64 = 1 << 62;
 pub(super) const WILD_ACTIVE_BIT: u64 = 1 << 61;
 pub(super) const ASYNC_WILD_ACTIVE_BIT: u64 = 1 << 60;
-pub(super) const SYNC_FLAG_BITS: u64 = TRACE_ACTIVE_BIT | WILD_ACTIVE_BIT;
+pub(super) const ALL_WILD_BITS: u64 = WILD_ACTIVE_BIT | ASYNC_WILD_ACTIVE_BIT;
 pub(super) const ALL_FLAG_BITS: u64 = TRACE_ACTIVE_BIT | WILD_ACTIVE_BIT | ASYNC_WILD_ACTIVE_BIT;
 pub(super) const SHARD_NONEMPTY_BIT: u64 = 1;
 pub(super) const VERSION_MASK: u64 = !(ALL_FLAG_BITS | SHARD_NONEMPTY_BIT);
@@ -46,33 +46,56 @@ pub(super) const STATE_DEAD: usize = 0;
 pub(super) const STATE_UNBOUNDED: usize = usize::MAX;
 const DEFAULT_MAX_TRACE_DISPATCHES: usize = 4096;
 const MAX_SYNC_EMIT_DEPTH: u16 = 64;
+const EVENT_TLS_SLOTS: usize = 64;
 pub(super) static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
+pub(super) static EVENT_TLS_DROP_GEN: AtomicU64 = AtomicU64::new(0);
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
-pub(super) const EVENT_TLS_SIZE: usize = 16;
-pub(super) static EVENT_TLS_DROP_GEN: AtomicU64 = AtomicU64::new(0);
-
+#[inline(always)]
+pub(super) const fn evt_tls_idx(bus_id: u64, name_hash: u64) -> usize {
+  ((bus_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ name_hash ^ (name_hash >> 32)) as usize) & (EVENT_TLS_SLOTS - 1)
+}
 pub(super) struct EventTlsSlot {
   pub(super) bus_and_shard: Cell<u64>,
   pub(super) version: Cell<u64>,
   pub(super) name_hash: Cell<u64>,
+  pub(super) wild_ep: Cell<u64>,
   pub(super) weak: Cell<Option<Weak<PaddedLease<Arc<super::store::HookSnap>>>>>,
 }
 impl EventTlsSlot {
   const fn empty() -> Self {
-    Self { bus_and_shard: Cell::new(0), version: Cell::new(0), name_hash: Cell::new(0), weak: Cell::new(None) }
+    Self { bus_and_shard: Cell::new(0), version: Cell::new(0), name_hash: Cell::new(0), wild_ep: Cell::new(0), weak: Cell::new(None) }
+  }
+}
+pub(super) struct EvtTlsSlot {
+  pub(super) bus_id: Cell<u64>,
+  pub(super) ver: Cell<u64>,
+  pub(super) wild_ep: Cell<u64>,
+  pub(super) tid: Cell<TypeId>,
+  pub(super) weak: Cell<Option<Weak<dyn Any + Send + Sync>>>,
+}
+impl EvtTlsSlot {
+  const fn empty() -> Self {
+    Self { bus_id: Cell::new(0), ver: Cell::new(0), wild_ep: Cell::new(0), tid: Cell::new(TypeId::of::<()>()), weak: Cell::new(None) }
   }
 }
 pub(super) struct EventTlsState {
-  pub(super) depth: Cell<u16>,
+  depth: Cell<u16>,
   lease_shard: Cell<u8>,
   pub(super) drop_gen: Cell<u64>,
-  pub(super) slots: [EventTlsSlot; EVENT_TLS_SIZE],
+  pub(super) slots: [EventTlsSlot; EVENT_TLS_SLOTS],
+  pub(super) sync_slots: [EvtTlsSlot; EVENT_TLS_SLOTS],
 }
 impl EventTlsState {
   const fn empty() -> Self {
-    Self { depth: Cell::new(0), lease_shard: Cell::new(u8::MAX), drop_gen: Cell::new(0), slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SIZE] }
+    Self {
+      depth: Cell::new(0),
+      lease_shard: Cell::new(u8::MAX),
+      drop_gen: Cell::new(0),
+      slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SLOTS],
+      sync_slots: [const { EvtTlsSlot::empty() }; EVENT_TLS_SLOTS],
+    }
   }
   #[cold]
   #[inline(never)]
@@ -86,24 +109,30 @@ impl EventTlsState {
         sl.bus_and_shard.set(0);
       }
     }
+    for sl in &self.sync_slots {
+      let w = sl.weak.take();
+      if w.as_ref().is_some_and(|w| w.strong_count() > 0) {
+        sl.weak.set(w);
+      } else {
+        sl.bus_id.set(0);
+      }
+    }
   }
   #[inline(always)]
   pub(super) fn lease_shard(&self) -> usize {
     let s = self.lease_shard.get();
-    if s != u8::MAX { s as usize } else { self.init_lease_shard() }
-  }
-  #[cold]
-  #[inline(never)]
-  fn init_lease_shard(&self) -> usize {
-    let s = crate::context::next_lease_shard();
-    self.lease_shard.set(s as u8);
-    s
+    if s < LEASE_SHARDS as u8 {
+      return s as usize;
+    }
+    let idx = next_lease_shard();
+    self.lease_shard.set(idx as u8);
+    idx
   }
 }
 thread_local! {
   pub(super) static EVENT_TLS: EventTlsState = const { EventTlsState::empty() };
 }
-pub(super) struct ResetDepth<'a>(pub(super) &'a Cell<u16>, pub(super) u16);
+struct ResetDepth<'a>(&'a Cell<u16>, u16);
 impl Drop for ResetDepth<'_> {
   #[inline(always)]
   fn drop(&mut self) {
@@ -124,10 +153,11 @@ impl SyncDepthGuard {
     })
   }
   #[inline(always)]
-  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, Box<AggregateError>>) -> Result<R, Box<AggregateError>> {
+  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
     EVENT_TLS.with(|tls| {
       let d = tls.depth.get();
       if d >= MAX_SYNC_EMIT_DEPTH {
+        on_limit();
         return Err(EventBus::make_agg_err(name, vec![Self::depth_err(name)]));
       }
       tls.depth.set(d.wrapping_add(1));
@@ -205,6 +235,17 @@ pub(super) enum FastSync<P: 'static> {
   Many(Arc<[TypedSyncEmit<P>]>),
   Mono(Arc<dyn SyncBatch<P>>),
 }
+impl<P: 'static> Clone for FastSync<P> {
+  #[inline(always)]
+  fn clone(&self) -> Self {
+    match self {
+      Self::One(f) => Self::One(Arc::clone(f)),
+      Self::Two(pair) => Self::Two(pair.clone()),
+      Self::Many(s) => Self::Many(Arc::clone(s)),
+      Self::Mono(b) => Self::Mono(Arc::clone(b)),
+    }
+  }
+}
 pub(super) type FastMutSync<P> = FastSlice<TypedMutSyncEmit<P>>;
 pub(super) type FastAsync<P> = FastSlice<TypedAsyncEmit<P>>;
 pub(super) type FastMutAsync<P> = FastSlice<TypedAsyncMut<P>>;
@@ -254,7 +295,7 @@ event_modes!(SyncMode, AsyncMode, AsyncCascadeMode, MutSyncMode, MutAsyncMode);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EventControl {
-  pub(super) stopped: bool,
+  stopped: bool,
 }
 impl EventControl {
   impl_ctx_fwd!(sync: is_propagation_stopped() -> bool => |s| s.stopped;);
@@ -317,8 +358,8 @@ pub(super) fn obs_call(obs: &ListenerObserverHook, f: impl FnOnce(&dyn EventList
   _ = std::panic::catch_unwind(AssertUnwindSafe(|| f(obs.as_ref())));
 }
 
-pub(super) type TraceSpanInner = (Option<Arc<ListenerObserverHook>>, Arc<HookEntry>, &'static str);
-pub(super) struct TraceSpan(pub(super) TraceTimer, pub(super) Option<TraceSpanInner>);
+type TraceSpanInner = (Option<Arc<ListenerObserverHook>>, Arc<HookEntry>, &'static str);
+pub(super) struct TraceSpan(TraceTimer, Option<TraceSpanInner>);
 impl TraceSpan {
   #[inline]
   pub(super) fn start(observer: &Option<Arc<ListenerObserverHook>>, entry: &Arc<HookEntry>, event: &'static str) -> Self {
@@ -398,7 +439,7 @@ pub struct EventOptions {
   pub label: Option<Arc<str>>,
   pub max_calls: Option<usize>,
   pub signal: Option<AbortSignal>,
-  pub(super) explicit: u8,
+  explicit: u8,
 }
 impl PartialEq for EventOptions {
   fn eq(&self, o: &Self) -> bool {

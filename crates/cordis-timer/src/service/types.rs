@@ -27,6 +27,7 @@ pub enum TimerKind {
   Every = 1,
   Cron = 2,
   At = 3,
+  FixedDelay = 4,
 }
 /// Policy controlling how repeating timers handle overdue ticks after a slow run or runtime pause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +131,7 @@ pub enum TimerSchedule {
   Every(Duration),
   Cron(CronSchedule),
   At(i64),
+  FixedDelay(Duration),
 }
 /// Error returned when scheduling or rescheduling a timer job fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +145,7 @@ pub enum ScheduleError {
   #[cfg(feature = "cron-tz")]
   InvalidTimezone,
   InvalidFailurePolicy,
+  InvalidOverlapPolicy,
   InvalidConcurrencyLimit,
   InvalidCalendar,
   Draining,
@@ -159,6 +162,7 @@ impl fmt::Display for ScheduleError {
       #[cfg(feature = "cron-tz")]
       Self::InvalidTimezone => "invalid timer timezone configuration",
       Self::InvalidFailurePolicy => "invalid timer failure policy configuration",
+      Self::InvalidOverlapPolicy => "invalid timer overlap policy: fixed-delay jobs require serial execution (Skip or BufferOne)",
       Self::InvalidConcurrencyLimit => "invalid timer concurrency or pending trigger limit: value must be greater than zero",
       Self::InvalidCalendar => "invalid timer exclusion calendar configuration",
       Self::Draining => "timer scheduler is draining and not accepting new jobs",

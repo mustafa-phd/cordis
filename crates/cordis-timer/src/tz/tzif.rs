@@ -64,7 +64,7 @@ impl TzifZone {
     let idx = self.transitions.partition_point(|&t| t <= utc_secs) - 1;
     self.offset_at_index(idx)
   }
-  pub(crate) fn segment_at_utc(&self, utc_secs: i64) -> Option<OffsetSegment> {
+  fn segment_at_utc(&self, utc_secs: i64) -> Option<OffsetSegment> {
     const MIN_BOUND: i64 = i64::MIN / 2;
     const MAX_BOUND: i64 = i64::MAX / 2;
     let n = self.transitions.len();

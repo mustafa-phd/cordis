@@ -17,13 +17,16 @@ use error::transport_err;
 pub use error::{DnsErrorPayload, ErrorCode, FieldSizePayload, HttpError, TlsAlertReceivedPayload};
 pub use extensions::Extensions;
 pub use extract::{
-  Extension, ExtractionRejection, Form, FromRef, FromRequest, FromRequestParts, Handler, Headers, MiddlewareFn, Path, Postcard, Query, RequestParts, State, StreamingHandler, from_fn_with_state, typed,
+  Extension, ExtractionRejection, Form, FromRef, FromRequest, FromRequestParts, Handler, Headers, MatchedPath, MiddlewareFn, Path, Postcard, Query, RequestParts, State, StreamingHandler,
+  from_fn_with_state, typed,
 };
 pub use router::{
   RouteHandler, RouteMiddleware, RouteNext, RouteParams, Router, StatefulRouteHandler, StatefulRouteMiddleware, StatefulRouteNext, StatefulStreamingRouteHandler, StatefulStreamingRouteMiddleware,
   StatefulStreamingRouteNext, StreamingRouteHandler, StreamingRouteMiddleware, StreamingRouteNext, StreamingRouter,
 };
 use serde::{Serialize, de::DeserializeOwned};
+#[doc(hidden)]
+pub use transport::__wait_all_with;
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
 pub use transport::dispatch_streaming_handler;
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
@@ -486,50 +489,23 @@ macro_rules! impl_into_response_tuples {
   () => {};
   ($head:ident : $H:ident $(, $rest:ident : $R:ident)*) => {
     impl_into_response_tuples!($($rest : $R),*);
-    impl<$H, $($R,)* B> IntoResponse for ($H, $($R,)* B)
-    where
-      $H: IntoResponseParts,
-      $($R: IntoResponseParts,)*
-      B: IntoResponse,
-    {
+    impl_into_response_tuples!(@impl ($H, $($R,)* B) => ($head, $($rest,)* body), body, res => res; [$head : $H $(, $rest : $R)*]);
+    impl_into_response_tuples!(@impl (u16, $H, $($R,)* B) => (status, $head, $($rest,)* body), body, res => res.status(status); [$head : $H $(, $rest : $R)*]);
+  };
+  (@impl $tuple_ty:ty => $pat:pat, $body:ident, $res:ident => $finish:expr; [$($p:ident : $T:ident),+]) => {
+    impl<$($T: IntoResponseParts,)+ B: IntoResponse> IntoResponse for $tuple_ty {
       #[inline]
       fn into_response(self) -> Response {
-        let ($head, $($rest,)* body) = self;
-        let parts = ResponseParts { res: body.into_response() };
-        let parts = match $head.into_response_parts(parts) {
-          Ok(p) => p,
-          Err(err) => return err.into_response(),
-        };
+        let $pat = self;
+        let mut parts = ResponseParts { res: $body.into_response() };
         $(
-          let parts = match $rest.into_response_parts(parts) {
+          parts = match $p.into_response_parts(parts) {
             Ok(p) => p,
             Err(err) => return err.into_response(),
           };
-        )*
-        parts.res
-      }
-    }
-    impl<$H, $($R,)* B> IntoResponse for (u16, $H, $($R,)* B)
-    where
-      $H: IntoResponseParts,
-      $($R: IntoResponseParts,)*
-      B: IntoResponse,
-    {
-      #[inline]
-      fn into_response(self) -> Response {
-        let (status, $head, $($rest,)* body) = self;
-        let parts = ResponseParts { res: body.into_response() };
-        let parts = match $head.into_response_parts(parts) {
-          Ok(p) => p,
-          Err(err) => return err.into_response(),
-        };
-        $(
-          let parts = match $rest.into_response_parts(parts) {
-            Ok(p) => p,
-            Err(err) => return err.into_response(),
-          };
-        )*
-        parts.res.status(status)
+        )+
+        let $res = parts.res;
+        $finish
       }
     }
   };

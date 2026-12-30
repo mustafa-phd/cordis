@@ -324,22 +324,28 @@ fn typed_extractors_eight_arguments_and_custom_extractor() {
 #[cfg(feature = "runtime")]
 #[test]
 fn typed_extractors_are_reexported_from_prelude() {
+  use cordis_package_sdk::MatchedPath as RootMatchedPath;
   use cordis_package_sdk::prelude::{
     Extension as PExt, ExtractionRejection as PRej, Form as PForm, FromRef as PFromRef, FromRequest as PFromReq, FromRequestParts as PFromParts, Handler as PHandler, Headers as PHeaders,
-    Path as PPath, Postcard as PPostcard, Query as PQuery, RequestParts as PParts, State as PState, StreamingHandler as PStreamHandler, from_fn_with_state as p_from_fn_with_state, typed as p_typed,
+    MatchedPath as PMatchedPath, Path as PPath, Postcard as PPostcard, Query as PQuery, RequestParts as PParts, State as PState, StreamingHandler as PStreamHandler,
+    from_fn_with_state as p_from_fn_with_state, typed as p_typed,
   };
-  use cordis_package_sdk::wasi_http::{ResponseWriter, StreamingRequest};
+  use cordis_package_sdk::wasi_http::{MatchedPath as WasiMatchedPath, ResponseWriter, StreamingRequest};
+  assert_eq!(core::any::TypeId::of::<RootMatchedPath>(), core::any::TypeId::of::<WasiMatchedPath>());
+  assert_eq!(core::any::TypeId::of::<PMatchedPath>(), core::any::TypeId::of::<WasiMatchedPath>());
   let _ = core::any::type_name::<PPath<u64>>();
   let _ = core::any::type_name::<PQuery<SearchQuery>>();
   let _ = core::any::type_name::<PForm<LoginForm>>();
   let _ = core::any::type_name::<PPostcard<ItemPayload>>();
   let _ = core::any::type_name::<PHeaders>();
+  let _ = core::any::type_name::<PMatchedPath>();
   let _ = core::any::type_name::<PState<()>>();
   let _ = core::any::type_name::<PExt<AuthUser>>();
   let _ = core::any::type_name::<PParts>();
   let _ = PRej::InvalidPathParams.status_code();
+  assert_eq!((PRej::MissingMatchedPath.status_code(), PRej::MissingMatchedPath.message()), (500, "missing matched path"));
   fn assert_traits<T: PFromParts<()>, B: PFromReq<()>, R: PFromRef<()>, H: PHandler<((),), ()>, SH: PStreamHandler<(), ()>>(_: H, _: SH) {}
-  assert_traits::<PPath<u64>, PPostcard<ItemPayload>, (), _, _>(|| "ok", |_req: StreamingRequest, w: ResponseWriter| w.send(Response::text("ok")));
+  assert_traits::<PMatchedPath, PPostcard<ItemPayload>, (), _, _>(|| "ok", |_req: StreamingRequest, w: ResponseWriter| w.send(Response::text("ok")));
   let mut r = Router::new();
   r.route_layer_with_state(p_from_fn_with_state(|req: Request, next: &dyn Fn(Request) -> Response| next(req).header("x-pre", "1"))).get_with_state("/p", p_typed(|| "ok"));
   let resp = r.handle(Request::get("/p"));
@@ -847,4 +853,199 @@ fn typed_responses_html_redirect_into_response_parts_and_tuples() {
     assert_eq!(PRedirect::to("/").into_response().status_code(), 303);
     let _ = PIntoResponse::into_response(200u16);
   }
+}
+
+#[test]
+fn matched_path_static_normalized_parameterized_and_wildcard_routes() {
+  use cordis_package_sdk::MatchedPath;
+  use cordis_package_sdk::wasi_http::RouteParams;
+
+  struct PartsMatched(Option<String>);
+  impl<S> FromRequestParts<S> for PartsMatched {
+    type Rejection = core::convert::Infallible;
+    fn from_request_parts(parts: &mut RequestParts, _state: &S) -> Result<Self, Self::Rejection> {
+      Ok(Self(parts.matched_path().map(str::to_string)))
+    }
+  }
+
+  let mut router = Router::new();
+  router
+    .get_typed("", |mp: MatchedPath, opt: Option<MatchedPath>, PartsMatched(pm): PartsMatched| {
+      assert_eq!(mp.as_str(), "/");
+      assert_eq!(&*mp, "/");
+      assert_eq!(mp.as_ref(), "/");
+      assert_eq!(format!("{mp}"), "/");
+      assert_eq!(opt.as_ref(), Some(&mp));
+      assert_eq!(pm.as_deref(), Some("/"));
+      mp.to_string()
+    })
+    .get_typed("///health///", |mp: MatchedPath, params: RouteParams| {
+      // RouteParams equality ignores matched_path metadata.
+      assert_eq!(params, RouteParams::default());
+      assert_eq!(params.matched_path(), Some("/health"));
+      mp.to_string()
+    })
+    .get_typed("/users//:id//profile/", |mp: MatchedPath, Path(id): Path<u64>, params: RouteParams| {
+      assert_eq!(params.matched_path(), Some("/users/:id/profile"));
+      format!("{mp}|{id}")
+    })
+    .get_typed("/orgs/{org}/members/{id}", |mp: MatchedPath, Path(p): Path<OrgUserParams>| format!("{mp}|{}#{}", p.org, p.id))
+    .get_typed("/files/*rest", |mp: MatchedPath, params: RouteParams| format!("{mp}|{}", params.get("rest").unwrap_or("")))
+    .get_typed("/assets/{*path}", |mp: MatchedPath, params: RouteParams| format!("{mp}|{}", params.get("path").unwrap_or("")))
+    .any_typed("/any/:slug?ignored=1", |mp: MatchedPath, params: RouteParams| format!("{mp}|{}", params.get("slug").unwrap_or("")));
+
+  assert_eq!(router.handle(Request::get("/")).body_text().unwrap(), "/");
+  assert_eq!(router.handle(Request::get("/health")).body_text().unwrap(), "/health");
+  assert_eq!(router.handle(Request::get("/users/42/profile")).body_text().unwrap(), "/users/:id/profile|42");
+  // HEAD matches GET route and preserves matched_path.
+  assert_eq!(router.handle(Request::head("/users/42/profile")).status_code(), 200);
+  assert_eq!(router.handle(Request::get("/orgs/cordis/members/7")).body_text().unwrap(), "/orgs/{org}/members/{id}|cordis#7");
+  assert_eq!(router.handle(Request::get("/files/a/b/c.txt")).body_text().unwrap(), "/files/*rest|a/b/c.txt");
+  assert_eq!(router.handle(Request::get("/assets/js/app.js")).body_text().unwrap(), "/assets/{*path}|js/app.js");
+  assert_eq!(router.handle(Request::post("/any/hello")).body_text().unwrap(), "/any/:slug|hello");
+}
+
+#[test]
+fn matched_path_nested_multilevel_and_merged_routers() {
+  use cordis_package_sdk::wasi_http::{MatchedPath, RouteParams};
+
+  // Multi-level nesting: root -> /api/:tenant -> /v2 -> leaf routes
+  let mut leaf = Router::with_state("leaf-state".to_string());
+  leaf
+    .get_typed("/", |mp: MatchedPath, State(st): State<String>| format!("{mp}|{st}"))
+    .get_typed("/items//:id/", |mp: MatchedPath, params: RouteParams, State(st): State<String>| format!("{mp}|{}|{}|{st}", params.get("tenant").unwrap_or(""), params.get("id").unwrap_or("")))
+    .fallback_typed(|opt: Option<MatchedPath>, params: RouteParams| {
+      assert!(opt.is_none());
+      assert_eq!(params.matched_path(), None);
+      (404, format!("nested-fb:{}", params.get("tenant").unwrap_or("")))
+    });
+
+  let mut mid = Router::new();
+  mid.get_typed("", |mp: MatchedPath| mp.to_string()).nest_with_state("//v2///", leaf);
+
+  let mut merged = Router::new();
+  merged.get_typed("/", |mp: MatchedPath| format!("merged-root:{mp}")).get_typed("/status/", |mp: MatchedPath| format!("merged:{mp}"));
+
+  let mut merged_stateful = Router::with_state("ms".to_string());
+  merged_stateful.get_typed("/ping/:id", |mp: MatchedPath, Path(id): Path<u64>, State(st): State<String>| format!("{mp}|{id}|{st}"));
+
+  let mut root = Router::new();
+  root.nest("/api/:tenant/", mid).merge(merged).merge_with_state(merged_stateful);
+
+  // Nested root yields "/api/:tenant" (no trailing slash).
+  assert_eq!(root.handle(Request::get("/api/acme")).body_text().unwrap(), "/api/:tenant");
+  // Multi-level nested root yields "/api/:tenant/v2".
+  assert_eq!(root.handle(Request::get("/api/acme/v2")).body_text().unwrap(), "/api/:tenant/v2|leaf-state");
+  // Multi-level nested parameterized route joins prefixes and child template.
+  assert_eq!(root.handle(Request::get("/api/acme/v2/items/99")).body_text().unwrap(), "/api/:tenant/v2/items/:id|acme|99|leaf-state");
+  // Nested fallback keeps matched_path as None while preserving prefix params.
+  let nfb = root.handle(Request::get("/api/acme/v2/nope"));
+  assert_eq!((nfb.status_code(), nfb.body_text().unwrap()), (404, "nested-fb:acme"));
+
+  // Merged routes preserve "/" and child templates without duplicate slashes.
+  assert_eq!(root.handle(Request::get("/")).body_text().unwrap(), "merged-root:/");
+  assert_eq!(root.handle(Request::get("/status")).body_text().unwrap(), "merged:/status");
+  assert_eq!(root.handle(Request::get("/ping/5")).body_text().unwrap(), "/ping/:id|5|ms");
+
+  // into_stateless preserves matched_path across all routes.
+  let stateless = root.into_stateless();
+  assert_eq!(stateless.handle(Request::get("/api/acme/v2/items/12")).body_text().unwrap(), "/api/:tenant/v2/items/:id|acme|12|leaf-state");
+}
+
+#[test]
+fn matched_path_middleware_errors_and_fallbacks() {
+  use cordis_package_sdk::wasi_http::{MatchedPath, from_fn_with_state};
+
+  // Router without fallback: test global layer, route_layer, 404, 405, malformed-param 400.
+  let mut router = Router::new();
+  router
+    .layer_with_state(from_fn_with_state(|opt: Option<MatchedPath>, req: Request, next: &dyn Fn(Request) -> Response| {
+      let label = opt.as_deref().unwrap_or("none");
+      next(req).header("x-global-matched", label)
+    }))
+    .route_layer_with_state(from_fn_with_state(|mp: MatchedPath, req: Request, next: &dyn Fn(Request) -> Response| next(req).header("x-route-matched", mp.as_str())))
+    .get_typed("/items/:id", |mp: MatchedPath, Path(id): Path<u64>| format!("{mp}:{id}"));
+
+  let ok = router.handle(Request::get("/items/7"));
+  assert_eq!((ok.status_code(), ok.body_text().unwrap(), ok.header_value("x-global-matched"), ok.header_value("x-route-matched")), (200, "/items/:id:7", Some("/items/:id"), Some("/items/:id")));
+
+  // 404 -> matched_path is None in global layer.
+  let r404 = router.handle(Request::get("/does-not-exist"));
+  assert_eq!((r404.status_code(), r404.header_value("x-global-matched"), r404.header_value("x-route-matched")), (404, Some("none"), None));
+
+  // 405 -> matched_path is None in global layer.
+  let r405 = router.handle(Request::post("/items/7"));
+  assert_eq!((r405.status_code(), r405.header_value("x-global-matched"), r405.header_value("x-route-matched")), (405, Some("none"), None));
+
+  // Malformed percent-encoded param -> 400 with matched_path None in global layer.
+  let r400 = router.handle(Request::get("/items/bad%ZZ"));
+  assert_eq!((r400.status_code(), r400.header_value("x-global-matched"), r400.header_value("x-route-matched")), (400, Some("none"), None));
+
+  // Fallback with Option<MatchedPath> gets None.
+  let mut fb_opt = Router::new();
+  fb_opt
+    .layer(|req, params, next| {
+      let label = params.matched_path().unwrap_or("none").to_string();
+      next(req, params).header("x-fb-layer", label)
+    })
+    .get_typed("/ok", |mp: MatchedPath| mp.to_string())
+    .fallback_typed(|opt: Option<MatchedPath>, res: Result<MatchedPath, ExtractionRejection>| {
+      assert!(opt.is_none());
+      assert_eq!(res, Err(ExtractionRejection::MissingMatchedPath));
+      (404, "opt-fallback")
+    });
+  let f1 = fb_opt.handle(Request::get("/missing"));
+  assert_eq!((f1.status_code(), f1.body_text().unwrap(), f1.header_value("x-fb-layer")), (404, "opt-fallback", Some("none")));
+
+  // Fallback requiring MatchedPath rejects with HTTP 500 "missing matched path".
+  let fb_calls = Arc::new(AtomicUsize::new(0));
+  let fc = Arc::clone(&fb_calls);
+  let mut fb_req = Router::new();
+  fb_req.fallback_typed(move |_mp: MatchedPath| {
+    fc.fetch_add(1, Ordering::SeqCst);
+    "unreachable"
+  });
+  let f500 = fb_req.handle(Request::get("/missing"));
+  assert_eq!((f500.status_code(), f500.body_text().unwrap()), (500, "missing matched path"));
+  assert_eq!(fb_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn matched_path_streaming_router_parity() {
+  use cordis_package_sdk::wasi_http::{MatchedPath, Response, ResponseWriter, StreamingRequest, StreamingRouter};
+
+  let mut sub = StreamingRouter::new();
+  sub
+    .get_typed("/", |mp: MatchedPath, _req: StreamingRequest, w: ResponseWriter| w.send(Response::text(mp.as_str())))
+    .get_typed("/files/*rest", |mp: MatchedPath, _req: StreamingRequest, w: ResponseWriter| w.send(Response::text(mp.as_str())));
+
+  let mut sr = StreamingRouter::new();
+  sr.layer(|req, params, w, next| {
+    let seen = params.matched_path().unwrap_or("none").to_string();
+    if req.path() == "/probe-err-header" {
+      return w.send(Response::not_found(seen));
+    }
+    next(req, params, w)
+  })
+  .get_typed("/stream/:id", |mp: MatchedPath, Path(id): Path<u64>, _req: StreamingRequest, w: ResponseWriter| w.send(Response::text(format!("{mp}:{id}"))))
+  .nest("/v1/", sub)
+  .fallback_typed(|opt: Option<MatchedPath>, _req: StreamingRequest, w: ResponseWriter| {
+    assert!(opt.is_none());
+    w.send(Response::not_found("stream-fb"))
+  });
+
+  assert_eq!(sr.handle_buffered(Request::get("/stream/5")).unwrap().body_text().unwrap(), "/stream/:id:5");
+  assert_eq!(sr.handle_buffered(Request::get("/v1")).unwrap().body_text().unwrap(), "/v1");
+  assert_eq!(sr.handle_buffered(Request::get("/v1/files/a/b")).unwrap().body_text().unwrap(), "/v1/files/*rest");
+
+  let fb = sr.handle_buffered(Request::get("/unknown")).unwrap();
+  assert_eq!((fb.status_code(), fb.body_text().unwrap()), (404, "stream-fb"));
+  assert_eq!(sr.handle_buffered(Request::post("/stream/5")).unwrap().status_code(), 405);
+  assert_eq!(sr.handle_buffered(Request::get("/stream/bad%ZZ")).unwrap().status_code(), 400);
+
+  // StreamingRouter fallback requiring MatchedPath rejects with HTTP 500.
+  let mut sr_fb_req = StreamingRouter::new();
+  sr_fb_req.fallback_typed(|_mp: MatchedPath, _req: StreamingRequest, w: ResponseWriter| w.send(Response::text("unreachable")));
+  let sr500 = sr_fb_req.handle_buffered(Request::get("/missing")).unwrap();
+  assert_eq!((sr500.status_code(), sr500.body_text().unwrap()), (500, "missing matched path"));
 }

@@ -397,3 +397,158 @@ fn bench_watch_hub_recursive_downgrade_and_unwatch() {
   println!("watch_recursive_downgrade_with_200_unrelated: {downgrade_ms:.3} ms");
   let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-fs --bench fs_perf bench_watch_hub_prune_and_unconfined_policy -- --ignored --nocapture --test-threads=1"]
+fn bench_watch_hub_prune_and_unconfined_policy() {
+  use cordis_fs::{WatchEventKind, WatchOptions};
+  use std::time::Duration;
+  use tokio::sync::{mpsc, oneshot};
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+  let base = PathBuf::from(format!("/tmp/cordis-fs-prune-bench-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&base);
+  let unrelated_dir = base.join("unrelated");
+  let policy_dir = base.join("policy_events");
+  std::fs::create_dir_all(&unrelated_dir).expect("mkdir unrelated");
+  std::fs::create_dir_all(&policy_dir).expect("mkdir policy_events");
+  for s in 0..4 {
+    std::fs::create_dir_all(policy_dir.join(format!("sub_{s}"))).expect("mkdir policy sub");
+  }
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).expect("mount");
+
+  let start_ready = |fs_ref: &Fs, url: &Url, recursive: bool, debounce_ms: u64| {
+    let w = fs_ref.watch_with(url, WatchOptions { debounce_ms: Some(debounce_ms), filter: None, recursive }).expect("watch");
+    rt.block_on(async {
+      if !w.is_ready() {
+        let (tx, rx) = oneshot::channel();
+        let tx = std::sync::Mutex::new(Some(tx));
+        let _u = w.on_ready(move || {
+          if let Some(t) = tx.lock().unwrap().take() {
+            let _ = t.send(());
+          }
+        });
+        if !w.is_ready() {
+          tokio::time::timeout(Duration::from_secs(30), rx).await.expect("ready timeout").unwrap();
+        }
+      }
+    });
+    w
+  };
+
+  let unrelated_url = Url::from_directory_path(&unrelated_dir).unwrap();
+  #[cfg(target_os = "linux")]
+  let count_inotify = || -> usize {
+    std::fs::read_dir("/proc/self/fdinfo")
+      .ok()
+      .map(|rd| rd.flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()).map(|c| c.lines().filter(|l| l.starts_with("inotify wd:")).count()).sum())
+      .unwrap_or(0)
+  };
+
+  for &dir_count in &[1_000usize, 4_000usize] {
+    let tree = base.join(format!("tree_{dir_count}"));
+    std::fs::create_dir_all(&tree).expect("mkdir tree");
+    for i in 0..dir_count {
+      std::fs::create_dir(tree.join(format!("d{i:04}"))).expect("mkdir subdir");
+    }
+    let tree_url = Url::from_directory_path(&tree).unwrap();
+    let desc_url = Url::from_directory_path(tree.join("d0000")).unwrap();
+
+    // 1. Recursive -> NonRecursive downgrade stall + total drain measurement
+    let non_rec = start_ready(&fs, &tree_url, false, 10);
+    #[cfg(target_os = "linux")]
+    let base_wd = count_inotify();
+    let mut downgrade_stall = Vec::with_capacity(3);
+    let mut downgrade_drain = Vec::with_capacity(3);
+    for _ in 0..3 {
+      let rec = start_ready(&fs, &tree_url, true, 10);
+      let t0 = Instant::now();
+      rec.dispose();
+      // First sync ensures pending_removals has started; second sync measures hub responsiveness right after.
+      let s1 = start_ready(&fs, &unrelated_url, false, 10);
+      let s2 = start_ready(&fs, &unrelated_url, false, 10);
+      downgrade_stall.push(t0.elapsed().as_secs_f64() * 1000.0);
+      s1.dispose();
+      s2.dispose();
+      #[cfg(target_os = "linux")]
+      {
+        while count_inotify() > base_wd + 4 {
+          std::thread::yield_now();
+        }
+        downgrade_drain.push(t0.elapsed().as_secs_f64() * 1000.0);
+      }
+    }
+    non_rec.dispose();
+    downgrade_stall.sort_by(f64::total_cmp);
+    downgrade_drain.sort_by(f64::total_cmp);
+    println!("downgrade_{dir_count}d_hub_stall_ms:   median={:.3} min={:.3}", downgrade_stall[downgrade_stall.len() / 2], downgrade_stall[0]);
+    if !downgrade_drain.is_empty() {
+      println!("downgrade_{dir_count}d_total_drain_ms: median={:.3} min={:.3}", downgrade_drain[downgrade_drain.len() / 2], downgrade_drain[0]);
+    }
+
+    // 2. Recursive ancestor unwatch with kept descendant stall + total drain measurement
+    let desc_w = start_ready(&fs, &desc_url, false, 10);
+    #[cfg(target_os = "linux")]
+    let base_wd = count_inotify();
+    let mut unwatch_stall = Vec::with_capacity(3);
+    let mut unwatch_drain = Vec::with_capacity(3);
+    for _ in 0..3 {
+      let rec = start_ready(&fs, &tree_url, true, 10);
+      let t0 = Instant::now();
+      rec.dispose();
+      let s1 = start_ready(&fs, &unrelated_url, false, 10);
+      let s2 = start_ready(&fs, &unrelated_url, false, 10);
+      unwatch_stall.push(t0.elapsed().as_secs_f64() * 1000.0);
+      s1.dispose();
+      s2.dispose();
+      #[cfg(target_os = "linux")]
+      {
+        while count_inotify() > base_wd + 4 {
+          std::thread::yield_now();
+        }
+        unwatch_drain.push(t0.elapsed().as_secs_f64() * 1000.0);
+      }
+    }
+    desc_w.dispose();
+    unwatch_stall.sort_by(f64::total_cmp);
+    unwatch_drain.sort_by(f64::total_cmp);
+    println!("unwatch_desc_{dir_count}d_hub_stall_ms:   median={:.3} min={:.3}", unwatch_stall[unwatch_stall.len() / 2], unwatch_stall[0]);
+    if !unwatch_drain.is_empty() {
+      println!("unwatch_desc_{dir_count}d_total_drain_ms: median={:.3} min={:.3}", unwatch_drain[unwatch_drain.len() / 2], unwatch_drain[0]);
+    }
+
+    let _ = std::fs::remove_dir_all(&tree);
+  }
+
+  // 3. Per-event hub processing for unconfined policy-checked watcher (2,000 file events)
+  let pol_fs = fs.with_intercept(FsIntercept::deny_all().with_scheme("file", FsPermissionSet::ALL)).expect("pol_fs");
+  let policy_url = Url::from_directory_path(&policy_dir).unwrap();
+  let mut ev_samples = Vec::with_capacity(5);
+  for iter in 0..5usize {
+    let w = start_ready(&pol_fs, &policy_url, true, 0);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _unsub = w.on_event(move |ev| {
+      if ev.kind == WatchEventKind::Create && ev.is_file() {
+        let _ = tx.send(());
+      }
+    });
+    let t0 = Instant::now();
+    for i in 0..2_000usize {
+      let p = policy_dir.join(format!("sub_{}/ev_{iter}_{i:04}.txt", i % 4));
+      std::fs::write(&p, b"x").expect("write ev");
+    }
+    rt.block_on(async {
+      for _ in 0..2_000usize {
+        tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("ev timeout").expect("ev closed");
+      }
+    });
+    ev_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    w.dispose();
+  }
+  ev_samples.sort_by(f64::total_cmp);
+  println!("unconfined_policy_2000_events_ms: median={:.3} min={:.3}", ev_samples[ev_samples.len() / 2], ev_samples[0]);
+
+  let _ = std::fs::remove_dir_all(&base);
+}

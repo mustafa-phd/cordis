@@ -408,27 +408,11 @@ pub(crate) mod native {
   pub(crate) struct ConfinedRoot {
     pub(crate) root: Url,
     pub(crate) fs: Fs,
-    #[cfg(unix)]
-    disk_id: Option<(u64, u64)>,
   }
 
   pub(crate) type RootCache = std::sync::RwLock<Option<ConfinedRoot>>;
 
-  #[cfg(unix)]
-  fn file_url_disk_id(url: &Url) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    (url.scheme() == "file").then(|| url.to_file_path().ok().and_then(|p| std::fs::metadata(p).ok()).map(|m| (m.dev(), m.ino()))).flatten()
-  }
-
   pub(crate) async fn resolve_confined_root(fs: &Fs, raw_root: &Url, cache: Option<&RootCache>) -> Result<ConfinedRoot, FsError> {
-    #[cfg(unix)]
-    let raw_id = cache.and_then(|_| file_url_disk_id(raw_root));
-    #[cfg(unix)]
-    if let (Some(c), Some(id)) = (cache, raw_id)
-      && let Some(hit) = cordis_core::lock::read(c).as_ref().filter(|r| r.disk_id == Some(id))
-    {
-      return Ok(hit.clone());
-    }
     let real = fs.realpath(raw_root.clone()).await?;
     let trimmed = real.as_str().trim_end_matches('/');
     if let Some(c) = cache
@@ -438,14 +422,7 @@ pub(crate) mod native {
     }
     let pfx = format!("{trimmed}/");
     let root = Url::parse(&pfx).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?;
-    #[cfg(unix)]
-    let disk_id = raw_id.filter(|&id| file_url_disk_id(&root) == Some(id));
-    let confined = ConfinedRoot {
-      fs: fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))?,
-      root,
-      #[cfg(unix)]
-      disk_id,
-    };
+    let confined = ConfinedRoot { fs: fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))?, root };
     if let Some(c) = cache {
       *cordis_core::lock::write(c) = Some(confined.clone());
     }

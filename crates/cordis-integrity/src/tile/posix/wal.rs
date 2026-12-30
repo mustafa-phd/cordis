@@ -5,7 +5,6 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::ffi::OsStr;
 use std::fs::File;
 use std::hash::Hash;
 use std::io::{Seek as _, SeekFrom, Write as _};
@@ -224,7 +223,7 @@ pub(super) const HASH_CODEC: TileCodec<Blake3Hash> = TileCodec {
   validate_wal: |_| true,
   max_tile_bytes: |w| (w * TILE_HASH_LEN).min(FULL_TILE_BYTES),
   decode_tile: decode_hash_tile,
-  encode_full: |h| Ok(encode_hash_tile_bytes(h)),
+  encode_full: |h| Ok(encode_hash_tile(h)),
   fold_prefix_digest: fold_hash_prefix_digest,
 };
 pub(super) const DATA_CODEC: TileCodec<LedgerEntry> = TileCodec {
@@ -239,17 +238,6 @@ pub(super) const DATA_CODEC: TileCodec<LedgerEntry> = TileCodec {
   fold_prefix_digest: fold_data_prefix_digest,
 };
 
-fn encode_hash_tile_bytes(hashes: &[Blake3Hash]) -> Vec<u8> {
-  let mut bytes = Vec::with_capacity(hashes.len() * TILE_HASH_LEN);
-  hashes.iter().for_each(|h| bytes.extend_from_slice(h.as_bytes()));
-  bytes
-}
-pub(super) fn parse_partial_width(name: &OsStr) -> Option<usize> {
-  name.to_str().filter(|s| !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))?.parse::<usize>().ok().filter(|&w| w < TILE_WIDTH)
-}
-pub(super) fn parse_3digit(s: &str) -> Option<u64> {
-  (s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u64>().ok()).flatten()
-}
 pub(super) fn partial_rel_dir_for(full_rel: PathBuf) -> PathBuf {
   let mut os = full_rel.into_os_string();
   os.push(".p");
