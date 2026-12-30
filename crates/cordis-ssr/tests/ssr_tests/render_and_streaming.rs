@@ -7910,7 +7910,8 @@ async fn wave43a_nested_foreign_and_template_tags_inside_foreign_raw() {
     let forged_off = state.prelude().find(&needle).expect("needle") + 1 + inner_tag.len();
     let mut forged_val = serde_json::to_value(&state).expect("to_value");
     forged_val["nonce_offsets"] = serde_json::json!([forged_off]);
-    assert!(serde_json::from_value::<PostponedState>(forged_val).is_err(), "{label}: validator must reject forged nonce offset inside nested foreign_raw");
+    let err = serde_json::from_value::<PostponedState>(forged_val).expect_err(&format!("{label}: validator must reject forged nonce offset inside nested foreign_raw"));
+    assert!(err.to_string().contains("nonce offset"), "{label}: unexpected error: {err}");
     let resumed = drain_html_stream(resume(&state, PostponedSlots::new(), opts.clone())).await.expect("resume");
     assert!(!resumed.contains(&format!(r#"<{inner_tag} nonce="{nonce}">evil_inner</{inner_tag}>"#)), "{label}/ppr: inner nonce leaked:\n{resumed}");
     assert!(resumed.contains(&format!(r#"<script nonce="{nonce}">safe_after</script>"#)), "{label}/ppr: outer nonce missing:\n{resumed}");
@@ -7962,7 +7963,7 @@ async fn wave43a_postponed_state_custom_deserialize_enforces_invariants() {
   let mut pc_bytes = postcard::to_allocvec(&state_two).expect("encode");
   let pos = pc_bytes.windows(4).position(|w| w == b"aaa2").expect("aaa2");
   pc_bytes[pos..pos + 4].copy_from_slice(b"aaa1");
-  assert!(postcard::from_bytes::<PostponedState>(&pc_bytes).is_err(), "direct postcard::from_bytes must reject duplicate slot keys");
+  assert!(matches!(postcard::from_bytes::<PostponedState>(&pc_bytes), Err(postcard::Error::SerdeDeCustom)), "direct postcard::from_bytes must reject duplicate slot keys");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -8551,7 +8552,7 @@ async fn ppr_signed_fast_path_roundtrip_and_structural_bounds_safety() {
   let forged_bytes = postcard::to_allocvec(&forged_ctx).expect("encode forged");
   assert!(matches!(PostponedState::from_bytes(&forged_bytes), Err(SsrError::Codec(_))));
   assert!(matches!(PostponedState::from_bytes_with_limit(&forged_bytes, 4096), Err(SsrError::Codec(_))));
-  assert!(postcard::from_bytes::<PostponedState>(&forged_bytes).is_err());
+  assert!(matches!(postcard::from_bytes::<PostponedState>(&forged_bytes), Err(postcard::Error::SerdeDeCustom)));
 
   // 4. validate_structural_bounds must reject malformed signed payloads without panicking.
   let sign_wire = |wire: &WireFullPostponedState| -> Vec<u8> {

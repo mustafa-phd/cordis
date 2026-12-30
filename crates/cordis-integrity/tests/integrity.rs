@@ -2956,21 +2956,22 @@ fn trust_store_signer_names_malformed_wire_and_serde_rejected_fail_closed() {
   let encode_json_with_names = |names: Vec<(Blake3Hash, String)>| serde_json::to_string(&(&keys, &revoked, &windows, 0u64, &roles, &names)).unwrap();
 
   // Duplicate key, out-of-order keys, orphan/unknown key, revoked key, empty/invalid signer names.
-  let bad_cases: Vec<Vec<(Blake3Hash, String)>> = vec![
-    vec![(lo_id, "w-a.example/v1".into()), (lo_id, "w-b.example/v1".into())],
-    vec![(hi_id, "w-hi.example/v1".into()), (lo_id, "w-lo.example/v1".into())],
-    vec![(unknown_id, "w-unknown.example/v1".into())],
-    vec![(rev_id, "w-revoked.example/v1".into())],
-    vec![(lo_id, String::new())],
-    vec![(lo_id, "bad name".into())],
-    vec![(lo_id, "bad+name".into())],
-    vec![(lo_id, "bad\nname".into())],
+  let bad_cases: Vec<(Vec<(Blake3Hash, String)>, &str)> = vec![
+    (vec![(lo_id, "w-a.example/v1".into()), (lo_id, "w-b.example/v1".into())], "duplicate"),
+    (vec![(hi_id, "w-hi.example/v1".into()), (lo_id, "w-lo.example/v1".into())], "out-of-order"),
+    (vec![(unknown_id, "w-unknown.example/v1".into())], "unknown"),
+    (vec![(rev_id, "w-revoked.example/v1".into())], "revoked"),
+    (vec![(lo_id, String::new())], "cannot be empty"),
+    (vec![(lo_id, "bad name".into())], "whitespace"),
+    (vec![(lo_id, "bad+name".into())], "whitespace"),
+    (vec![(lo_id, "bad\nname".into())], "whitespace"),
   ];
-  for bad_names in bad_cases {
+  for (bad_names, expected_reason) in bad_cases {
     let wire = encode_with_names(bad_names.clone());
     assert!(matches!(TrustStore::from_postcard(&wire), Err(IntegrityError::Serialization(_))), "expected wire rejection for {bad_names:?}");
     let json = encode_json_with_names(bad_names.clone());
-    assert!(serde_json::from_str::<TrustStore>(&json).is_err(), "expected JSON rejection for {bad_names:?}");
+    let err = serde_json::from_str::<TrustStore>(&json).expect_err(&format!("expected JSON rejection for {bad_names:?}"));
+    assert!(err.to_string().contains(expected_reason), "expected `{expected_reason}` for {bad_names:?}, got: {err}");
   }
 
   // Oversized signer name (> 256 bytes) fails with LimitExceeded in postcard and error in serde_json.
@@ -2978,7 +2979,8 @@ fn trust_store_signer_names_malformed_wire_and_serde_rejected_fail_closed() {
   let over_wire = encode_with_names(vec![(lo_id, over_name.clone())]);
   assert_eq!(TrustStore::from_postcard(&over_wire), Err(IntegrityError::LimitExceeded { kind: "C2SP signer name bytes", limit: 256, actual: 257 }));
   let over_json = encode_json_with_names(vec![(lo_id, over_name)]);
-  assert!(serde_json::from_str::<TrustStore>(&over_json).is_err());
+  let over_err = serde_json::from_str::<TrustStore>(&over_json).expect_err("expected oversized signer name JSON rejection");
+  assert!(over_err.to_string().contains("C2SP signer name bytes"), "unexpected JSON error: {over_err}");
 
   // Signer names count exceeding DEFAULT_MAX_TRUST_STORE_KEYS fails with LimitExceeded.
   let prefix = encode_postcard(&(&keys, &revoked, &windows, 0u64, &roles)).unwrap();

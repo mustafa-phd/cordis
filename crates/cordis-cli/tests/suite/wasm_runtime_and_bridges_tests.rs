@@ -3072,13 +3072,13 @@ async fn native_runtime_wasm_fs_none_denies_all_and_confined_root_denies_sibling
   let cfg_none = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), wasm_fs_root: None, env: no_env_opts(), ..Default::default() };
   let rt_none = boot_runtime(&cfg_none).await;
   let rpc_none = rt_none.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_FS).expect("std:fs service");
-  assert!(rpc_none.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sandbox/inside.txt".into() }).unwrap()).await.is_err());
-  assert!(rpc_none.call_with_context(&caller, "write_file", encode_postcard(&FsWriteFileRequest { path: "sandbox/pwn.txt".into(), data: b"no".to_vec() }).unwrap()).await.is_err());
-  assert!(rpc_none.call_with_context(&caller, "stat", encode_postcard(&StatRequest { path: "sandbox/inside.txt".into() }).unwrap()).await.is_err());
-  assert!(rpc_none.call_with_context(&caller, "read_dir", encode_postcard(&ReadDirRequest { path: "sandbox".into() }).unwrap()).await.is_err());
-  assert!(rpc_none.call_with_context(&caller, "mkdir", encode_postcard(&FsMkdirRequest { path: "sandbox/new".into(), recursive: false }).unwrap()).await.is_err());
-  assert!(rpc_none.call_with_context(&caller, "remove", encode_postcard(&RemoveRequest { path: "sandbox/inside.txt".into(), recursive: false, force: false }).unwrap()).await.is_err());
-  assert!(rpc_none.call_with_context(&caller, "rename", encode_postcard(&RenameRequest { from: "sandbox/inside.txt".into(), to: "sandbox/m.txt".into() }).unwrap()).await.is_err());
+  assert_err_contains(rpc_none.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sandbox/inside.txt".into() }).unwrap()).await, "denied");
+  assert_err_contains(rpc_none.call_with_context(&caller, "write_file", encode_postcard(&FsWriteFileRequest { path: "sandbox/pwn.txt".into(), data: b"no".to_vec() }).unwrap()).await, "denied");
+  assert_err_contains(rpc_none.call_with_context(&caller, "stat", encode_postcard(&StatRequest { path: "sandbox/inside.txt".into() }).unwrap()).await, "denied");
+  assert_err_contains(rpc_none.call_with_context(&caller, "read_dir", encode_postcard(&ReadDirRequest { path: "sandbox".into() }).unwrap()).await, "denied");
+  assert_err_contains(rpc_none.call_with_context(&caller, "mkdir", encode_postcard(&FsMkdirRequest { path: "sandbox/new".into(), recursive: false }).unwrap()).await, "denied");
+  assert_err_contains(rpc_none.call_with_context(&caller, "remove", encode_postcard(&RemoveRequest { path: "sandbox/inside.txt".into(), recursive: false, force: false }).unwrap()).await, "denied");
+  assert_err_contains(rpc_none.call_with_context(&caller, "rename", encode_postcard(&RenameRequest { from: "sandbox/inside.txt".into(), to: "sandbox/m.txt".into() }).unwrap()).await, "denied");
   rt_none.shutdown().await;
 
   // 2. wasm_fs_root = Some("sandbox"): allows sandbox/ and blocks sibling workspace paths outside sandbox/.
@@ -3090,14 +3090,14 @@ async fn native_runtime_wasm_fs_none_denies_all_and_confined_root_denies_sibling
   let inside_resp: cordis_package_wasm::wire::fs::ReadFileResponse = cordis_package_wasm::decode_postcard(&inside_raw).unwrap();
   assert_eq!(inside_resp.data, b"inside-ok");
 
-  assert!(rpc_sb.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sibling.txt".into() }).unwrap()).await.is_err());
-  assert!(rpc_sb.call_with_context(&caller, "read_file_range", encode_postcard(&ReadFileRangeRequest { path: "sibling.txt".into(), offset: 0, length: 4 }).unwrap()).await.is_err());
-  assert!(rpc_sb.call_with_context(&caller, "stat", encode_postcard(&StatRequest { path: "sibling.txt".into() }).unwrap()).await.is_err());
-  assert!(rpc_sb.call_with_context(&caller, "read_dir", encode_postcard(&ReadDirRequest { path: ".".into() }).unwrap()).await.is_err());
-  assert!(rpc_sb.call_with_context(&caller, "write_file", encode_postcard(&FsWriteFileRequest { path: "sibling.txt".into(), data: b"pwn".to_vec() }).unwrap()).await.is_err());
-  assert!(rpc_sb.call_with_context(&caller, "mkdir", encode_postcard(&FsMkdirRequest { path: "outside_dir".into(), recursive: false }).unwrap()).await.is_err());
-  assert!(rpc_sb.call_with_context(&caller, "remove", encode_postcard(&RemoveRequest { path: "sibling.txt".into(), recursive: false, force: false }).unwrap()).await.is_err());
-  assert!(rpc_sb.call_with_context(&caller, "rename", encode_postcard(&RenameRequest { from: "sibling.txt".into(), to: "sandbox/stolen.txt".into() }).unwrap()).await.is_err());
+  assert_err_contains(rpc_sb.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sibling.txt".into() }).unwrap()).await, "denied");
+  assert_err_contains(rpc_sb.call_with_context(&caller, "read_file_range", encode_postcard(&ReadFileRangeRequest { path: "sibling.txt".into(), offset: 0, length: 4 }).unwrap()).await, "denied");
+  assert_err_contains(rpc_sb.call_with_context(&caller, "stat", encode_postcard(&StatRequest { path: "sibling.txt".into() }).unwrap()).await, "denied");
+  assert_err_contains(rpc_sb.call_with_context(&caller, "read_dir", encode_postcard(&ReadDirRequest { path: ".".into() }).unwrap()).await, "denied");
+  assert_err_contains(rpc_sb.call_with_context(&caller, "write_file", encode_postcard(&FsWriteFileRequest { path: "sibling.txt".into(), data: b"pwn".to_vec() }).unwrap()).await, "denied");
+  assert_err_contains(rpc_sb.call_with_context(&caller, "mkdir", encode_postcard(&FsMkdirRequest { path: "outside_dir".into(), recursive: false }).unwrap()).await, "denied");
+  assert_err_contains(rpc_sb.call_with_context(&caller, "remove", encode_postcard(&RemoveRequest { path: "sibling.txt".into(), recursive: false, force: false }).unwrap()).await, "denied");
+  assert_err_contains(rpc_sb.call_with_context(&caller, "rename", encode_postcard(&RenameRequest { from: "sibling.txt".into(), to: "sandbox/stolen.txt".into() }).unwrap()).await, "denied");
   assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "sibling-secret");
   assert!(!dir.path().join("outside_dir").exists());
   rt_sb.shutdown().await;
