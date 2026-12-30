@@ -2233,3 +2233,106 @@ fn wasi_http_urlencoded_roundtrips_tuples_tuple_structs_and_fixed_arrays() {
   let err_tuple = Request::get("/q?x=1&ok=true&extra=3").query_as::<PairList>().expect_err("extra pair for PairList must fail").to_string();
   assert!(err_tuple.contains("trailing") || err_tuple.contains("invalid length") || err_tuple.contains("expected"), "unexpected extra-pair error: {err_tuple}");
 }
+
+#[test]
+fn wasi_http_wait_all_batch_drain_ordering_empty_and_errors() {
+  use cordis_package_sdk::wasi_http::{__wait_all_with, wait_all};
+
+  // 1. Empty input (both public wait_all and __wait_all_with)
+  assert!(wait_all(Vec::new()).is_empty());
+  let mut empty_polls = 0usize;
+  let empty_out: Vec<Result<usize, HttpError>> = __wait_all_with(
+    Vec::<usize>::new(),
+    |_| {
+      empty_polls += 1;
+      Ok(Vec::new())
+    },
+    Ok,
+  );
+  assert!(empty_out.is_empty());
+  assert_eq!(empty_polls, 0);
+
+  // 2. Single-item fast path bypasses polling
+  let mut single_polls = 0usize;
+  let single = __wait_all_with(
+    vec![42usize],
+    |_| {
+      single_polls += 1;
+      Ok(vec![0])
+    },
+    |v| Ok(v * 2),
+  );
+  assert_eq!(single, vec![Ok(84)]);
+  assert_eq!(single_polls, 0);
+
+  // 3. Multi-round out-of-order batch draining with duplicates and out-of-bounds indices
+  //    Verifies exact original-index ordering and O(rounds) poll invocations.
+  let mut poll_rounds = 0usize;
+  let items: Vec<usize> = (0..6).collect();
+  let res = __wait_all_with(
+    items,
+    |pending| {
+      poll_rounds += 1;
+      // Mark all items whose value matches the current batch as ready, plus duplicates & an OOB index.
+      let mut ready: Vec<usize> = pending
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, &val)| match poll_rounds {
+          1 if matches!(val, 1 | 4) => Some(pos),
+          2 if matches!(val, 0 | 3 | 5) => Some(pos),
+          _ => None,
+        })
+        .collect();
+      if poll_rounds == 1 {
+        ready.push(ready[0]); // duplicate index
+        ready.push(999); // out-of-bounds index
+      }
+      Ok(ready)
+    },
+    |v| Ok(v * 10),
+  );
+  assert_eq!(res, vec![Ok(0), Ok(10), Ok(20), Ok(30), Ok(40), Ok(50)]);
+  // Round 1 drains {1, 4} (4 left); Round 2 drains {0, 3, 5} (1 left -> fast-path wait without round 3)
+  assert_eq!(poll_rounds, 2);
+
+  // 4. All items ready in a single poll round (1 poll call total for N items)
+  let mut all_ready_polls = 0usize;
+  let all_ready = __wait_all_with(
+    (0..16usize).collect(),
+    |pending| {
+      all_ready_polls += 1;
+      Ok((0..pending.len()).collect())
+    },
+    |v| Ok(v + 1),
+  );
+  assert_eq!(all_ready, (1..=16usize).map(Ok).collect::<Vec<_>>());
+  assert_eq!(all_ready_polls, 1);
+
+  // 5. Per-item wait_fn errors are placed at their original index without aborting other items
+  let mixed = __wait_all_with(vec![0usize, 1, 2, 3], |pending| Ok(vec![pending.len() - 1, 0]), |v| if v % 2 == 1 { Err(HttpError::Other(format!("fail-{v}"))) } else { Ok(v) });
+  assert_eq!(mixed, vec![Ok(0), Err(HttpError::Other(String::from("fail-1"))), Ok(2), Err(HttpError::Other(String::from("fail-3")))]);
+
+  // 6. Poll error mid-way preserves already-completed items and fills remaining slots with the error
+  let mut err_rounds = 0usize;
+  let partial = __wait_all_with(
+    vec![0usize, 1, 2, 3],
+    |pending| {
+      err_rounds += 1;
+      if err_rounds == 1 {
+        let pos = pending.iter().position(|&v| v == 2).unwrap();
+        Ok(vec![pos])
+      } else {
+        Err(HttpError::Other(String::from("poll boom")))
+      }
+    },
+    |v| Ok(v * 100),
+  );
+  assert_eq!(partial, vec![Err(HttpError::Other(String::from("poll boom"))), Err(HttpError::Other(String::from("poll boom"))), Ok(200), Err(HttpError::Other(String::from("poll boom"))),]);
+
+  // 7. Empty ready list (or only out-of-bounds indices) from poll_fn propagates transport error
+  let no_ready: Vec<Result<usize, HttpError>> = __wait_all_with(vec![0usize, 1], |_| Ok(vec![42]), Ok);
+  assert_eq!(no_ready.len(), 2);
+  for item in no_ready {
+    assert!(matches!(item, Err(HttpError::Transport(ref m)) if m.contains("no ready responses")));
+  }
+}
