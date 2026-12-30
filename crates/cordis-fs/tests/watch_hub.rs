@@ -669,3 +669,149 @@ async fn watch_hub_repeated_downgrade_cycles_do_not_leak_descriptors() {
   #[cfg(target_os = "linux")]
   wait_for_watcher_threads(0).await;
 }
+
+#[tokio::test]
+async fn watch_hub_downgrade_with_concurrent_writes_drops_zero_events() {
+  let _test_guard = HUB_TEST_LOCK.lock().await;
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-hub-downgrade-concurrent");
+  for i in 0..8 {
+    dir.create_dir(format!("root/sub{i}/leaf"));
+  }
+  let root_url = dir_url(&dir, "root/");
+  let mut non_rec = WatchHarness::start(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  #[cfg(target_os = "linux")]
+  let baseline = count_inotify_watches();
+
+  for cycle in 0..15 {
+    let rec = WatchHarness::start(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+    let write_path = dir.join(format!("root/concurrent_{cycle}.txt"));
+    let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let writer = std::thread::spawn(move || {
+      let _ = go_rx.recv();
+      std::fs::write(&write_path, format!("v{cycle}")).unwrap();
+    });
+    rec.dispose();
+    let _ = go_tx.send(());
+    dir.write_file(format!("root/after_{cycle}.txt"), format!("a{cycle}"));
+    writer.join().unwrap();
+    let want_c = format!("/root/concurrent_{cycle}.txt");
+    let want_a = format!("/root/after_{cycle}.txt");
+    let (mut saw_c, mut saw_a) = (false, false);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(saw_c && saw_a) {
+      let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+      let ev = tokio::time::timeout(rem, non_rec.rx.recv()).await.unwrap_or_else(|_| panic!("cycle {cycle}: timed out waiting for concurrent={saw_c}, after={saw_a}")).expect("watcher channel closed");
+      if ev.kind == WatchEventKind::Create {
+        if ev.url.as_str().ends_with(&want_c) {
+          saw_c = true;
+        }
+        if ev.url.as_str().ends_with(&want_a) {
+          saw_a = true;
+        }
+      }
+    }
+  }
+
+  // Synchronize worker drain before checking descriptor count.
+  WatchHarness::start(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await.dispose();
+  #[cfg(target_os = "linux")]
+  {
+    let after = count_inotify_watches();
+    assert!(after <= baseline + 2, "concurrent downgrade cycles leaked inotify watches (baseline={baseline}, after={after})");
+  }
+
+  non_rec.dispose();
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+}
+
+#[tokio::test]
+async fn watch_hub_recursive_ancestor_unwatch_preserves_descendants_under_concurrent_writes() {
+  let _test_guard = HUB_TEST_LOCK.lock().await;
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-hub-ancestor-unwatch");
+  dir.create_dir("root/keep_rec/nested");
+  dir.create_dir("root/keep_nonrec/child");
+  dir.create_dir("root/prune_a/deep");
+  dir.create_dir("root/prune_b/deep");
+
+  let root_url = dir_url(&dir, "root/");
+  let keep_rec_url = dir_url(&dir, "root/keep_rec/");
+  let keep_nonrec_url = dir_url(&dir, "root/keep_nonrec/");
+  let mut keep_rec = WatchHarness::start(&fs, &keep_rec_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+  let mut keep_nonrec = WatchHarness::start(&fs, &keep_nonrec_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  #[cfg(target_os = "linux")]
+  let baseline = count_inotify_watches();
+
+  for cycle in 0..10 {
+    let parent_rec = WatchHarness::start(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+    let rec_file = dir.join(format!("root/keep_rec/nested/r{cycle}.txt"));
+    let nonrec_file = dir.join(format!("root/keep_nonrec/n{cycle}.txt"));
+    let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let writer = std::thread::spawn(move || {
+      let _ = go_rx.recv();
+      std::fs::write(&rec_file, format!("r{cycle}")).unwrap();
+      std::fs::write(&nonrec_file, format!("n{cycle}")).unwrap();
+    });
+    parent_rec.dispose();
+    let _ = go_tx.send(());
+    writer.join().unwrap();
+    keep_rec.expect(WatchEventKind::Create, &format!("/root/keep_rec/nested/r{cycle}.txt")).await;
+    keep_nonrec.expect(WatchEventKind::Create, &format!("/root/keep_nonrec/n{cycle}.txt")).await;
+  }
+
+  WatchHarness::start(&fs, &keep_nonrec_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await.dispose();
+  #[cfg(target_os = "linux")]
+  {
+    let after = count_inotify_watches();
+    assert!(after <= baseline + 2, "ancestor unwatch leaked uncovered descendant watches (baseline={baseline}, after={after})");
+  }
+
+  keep_rec.dispose();
+  keep_nonrec.dispose();
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+}
+
+#[tokio::test]
+async fn watch_hub_child_changes_under_recursive_ancestor_preserve_parent_and_new_subdirs() {
+  let _test_guard = HUB_TEST_LOCK.lock().await;
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-hub-child-under-ancestor");
+  dir.create_dir("root/child");
+
+  let root_url = dir_url(&dir, "root/");
+  let child_url = dir_url(&dir, "root/child/");
+  let mut parent_rec = WatchHarness::start(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+
+  // Add and dispose a non-recursive child watch under the active recursive ancestor.
+  for _ in 0..3 {
+    let child_nonrec = WatchHarness::start(&fs, &child_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+    child_nonrec.dispose();
+  }
+  // Also exercise child recursive -> non-recursive downgrade under the active recursive ancestor.
+  let child_nonrec = WatchHarness::start(&fs, &child_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  let child_rec = WatchHarness::start(&fs, &child_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+  child_rec.dispose();
+  child_nonrec.dispose();
+
+  // Synchronize worker drain, then create nested subdirectories under `root/child`.
+  WatchHarness::start(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await.dispose();
+  dir.write_file("root/child/direct.txt", "direct");
+  parent_rec.expect(WatchEventKind::Create, "/root/child/direct.txt").await;
+
+  dir.create_dir("root/child/new_sub");
+  parent_rec.expect(WatchEventKind::CreateDir, "/root/child/new_sub/").await;
+  dir.create_dir("root/child/new_sub/deep");
+  parent_rec.expect(WatchEventKind::CreateDir, "/root/child/new_sub/deep/").await;
+  dir.write_file("root/child/new_sub/deep/nested.txt", "nested");
+  parent_rec.expect(WatchEventKind::Create, "/root/child/new_sub/deep/nested.txt").await;
+
+  parent_rec.dispose();
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+}

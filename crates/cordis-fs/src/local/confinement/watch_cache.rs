@@ -449,148 +449,135 @@ impl RootCache {
   }
   pub(in crate::local) fn get(&self, root: &Path) -> Option<Arc<ConfinedDir>> {
     let dir = Arc::clone(read(&self.inner).0.get(root)?);
+    if dir.is_evicted() {
+      return None;
+    }
     dir.touch();
     Some(dir)
   }
   pub(super) fn insert(&self, root: PathBuf, dir: Arc<ConfinedDir>) -> Arc<ConfinedDir> {
     dir.referenced.store(false, Ordering::Relaxed);
-    let mut replaced_pinned = None;
-    if let Some((ref pinned_path, ref slot)) = self.pinned
-      && pinned_path.as_ref() == root.as_path()
-    {
-      loop {
-        let cur = slot.load();
-        if let Some(existing) = cur.as_ref()
-          && !existing.is_evicted()
-        {
-          dir.detach_watch();
-          return Arc::clone(existing);
-        }
-        let cur_ptr = cur.as_ref().map(Arc::as_ptr);
-        let prev = slot.compare_and_swap(&cur, Some(Arc::clone(&dir)));
-        if prev.as_ref().map(Arc::as_ptr) == cur_ptr {
-          replaced_pinned = cur.as_ref().map(Arc::clone);
-          break;
-        }
-      }
-    }
-    if let Some(old) = replaced_pinned {
-      old.evict_watch();
-    }
-    let is_active_pinned = |d: &Arc<ConfinedDir>| self.pinned.as_ref().is_some_and(|(_, slot)| slot.load().as_ref().is_some_and(|p| Arc::ptr_eq(p, d) && !p.is_evicted()));
-    let mut dropped = Vec::new();
+    let mut detach = Vec::new();
     let out = {
       let (ref mut map, ref mut order) = *write(&self.inner);
       if dir.is_evicted() {
         dir
-      } else if let Some(slot) = map.get_mut(root.as_path()) {
-        if is_active_pinned(slot) && !Arc::ptr_eq(slot, &dir) {
-          dir.detach_watch();
-          Arc::clone(slot)
-        } else {
-          let prev = std::mem::replace(slot, Arc::clone(&dir));
-          if !Arc::ptr_eq(&prev, &dir) {
-            dropped.push(prev);
-          }
-          dir
-        }
       } else {
-        let mut scanned = 0usize;
-        let max_scans = order.len().saturating_mul(2);
-        while map.len() >= ROOT_CACHE_MAX && scanned < max_scans {
-          let Some(key) = order.pop_front() else { break };
-          if let Some(d) = map.get(key.as_ref()) {
-            if is_active_pinned(d) || d.referenced.swap(false, Ordering::Relaxed) {
-              order.push_back(key);
-              scanned += 1;
-            } else if let Some(evicted) = map.remove(key.as_ref()) {
-              dropped.push(evicted);
-              scanned = 0;
-            }
+        let mut existing_pinned = None;
+        if let Some((ref pinned_path, ref slot)) = self.pinned
+          && pinned_path.as_ref() == root.as_path()
+        {
+          let cur = slot.load();
+          if let Some(existing) = cur.as_ref()
+            && !existing.is_evicted()
+          {
+            existing_pinned = Some(Arc::clone(existing));
+          } else if let Some(old) = slot.swap(Some(Arc::clone(&dir))) {
+            mark_watch_evicted(&old.watch_state);
+            detach.push(old);
           }
         }
-        let key: Arc<Path> = Arc::from(root.into_boxed_path());
-        order.push_back(Arc::clone(&key));
-        map.insert(key, Arc::clone(&dir));
-        self.count.store(map.len(), Ordering::Relaxed);
-        dir
+        if let Some(existing) = existing_pinned {
+          detach.push(dir);
+          existing
+        } else {
+          let is_active_pinned = |d: &Arc<ConfinedDir>| self.pinned.as_ref().is_some_and(|(_, slot)| slot.load().as_ref().is_some_and(|p| Arc::ptr_eq(p, d) && !p.is_evicted()));
+          if let Some(slot) = map.get_mut(root.as_path()) {
+            if is_active_pinned(slot) && !Arc::ptr_eq(slot, &dir) {
+              detach.push(dir);
+              Arc::clone(slot)
+            } else {
+              let prev = std::mem::replace(slot, Arc::clone(&dir));
+              if !Arc::ptr_eq(&prev, &dir) {
+                detach.push(prev);
+              }
+              dir
+            }
+          } else {
+            let mut scanned = 0usize;
+            let max_scans = order.len().saturating_mul(2);
+            while map.len() >= ROOT_CACHE_MAX && scanned < max_scans {
+              let Some(key) = order.pop_front() else { break };
+              if let Some(d) = map.get(key.as_ref()) {
+                if is_active_pinned(d) || d.referenced.swap(false, Ordering::Relaxed) {
+                  order.push_back(key);
+                  scanned += 1;
+                } else if let Some(evicted) = map.remove(key.as_ref()) {
+                  detach.push(evicted);
+                  scanned = 0;
+                }
+              }
+            }
+            let key: Arc<Path> = Arc::from(root.into_boxed_path());
+            order.push_back(Arc::clone(&key));
+            map.insert(key, Arc::clone(&dir));
+            self.count.store(map.len(), Ordering::Release);
+            dir
+          }
+        }
       }
     };
-    for prev in dropped {
+    for prev in detach {
       prev.detach_watch();
     }
     out
   }
   pub(in crate::local) fn invalidate_path(&self, mutated: &Path) {
     let has_pinned = self.pinned.as_ref().is_some_and(|(_, slot)| slot.load().is_some());
-    if self.count.load(Ordering::Relaxed) == 0 && !has_pinned {
+    if self.count.load(Ordering::Acquire) == 0 && !has_pinned {
       return;
     }
     let mut removed = Vec::new();
-    if let Some((_, ref slot)) = self.pinned {
-      loop {
-        let cur = slot.load();
-        let Some(vd) = cur.as_ref() else { break };
-        if !vd.matches_ancestor(mutated) {
-          break;
-        }
-        let prev = slot.compare_and_swap(&cur, None);
-        if prev.as_ref().map(Arc::as_ptr) == Some(Arc::as_ptr(vd)) {
-          removed.push(Arc::clone(vd));
-          break;
-        }
-      }
-    }
     {
       let (ref mut map, ref mut order) = *write(&self.inner);
+      if let Some((_, ref slot)) = self.pinned
+        && slot.load().as_ref().is_some_and(|vd| vd.matches_ancestor(mutated))
+        && let Some(old) = slot.swap(None)
+      {
+        mark_watch_evicted(&old.watch_state);
+        removed.push(old);
+      }
       let keys: Vec<Arc<Path>> = map.iter().filter(|(k, d)| k.starts_with(mutated) || d.matches_ancestor(mutated)).map(|(k, _)| Arc::clone(k)).collect();
       for k in keys {
         if let Some(d) = map.remove(k.as_ref()) {
+          mark_watch_evicted(&d.watch_state);
           removed.push(d);
         }
         order.iter().position(|o| o.as_ref() == k.as_ref()).map(|pos| order.remove(pos));
       }
-      self.count.store(map.len(), Ordering::Relaxed);
+      self.count.store(map.len(), Ordering::Release);
     }
     for d in &removed {
-      d.evict_watch();
+      d.detach_watch();
     }
     drop(removed);
   }
   pub(super) fn evict_if(&self, root: &Path, pred: impl Fn(&Arc<ConfinedDir>) -> bool) {
-    let mut evicted_pinned = None;
-    if let Some((ref pinned_path, ref slot)) = self.pinned
-      && pinned_path.as_ref() == root
-    {
-      loop {
-        let cur = slot.load();
-        let Some(vd) = cur.as_ref() else { break };
-        if !pred(vd) {
-          break;
-        }
-        let prev = slot.compare_and_swap(&cur, None);
-        if prev.as_ref().map(Arc::as_ptr) == Some(Arc::as_ptr(vd)) {
-          evicted_pinned = Some(Arc::clone(vd));
-          break;
-        }
-      }
-    }
-    let evicted_map = {
+    let (evicted_pinned, evicted_map) = {
       let (ref mut map, ref mut order) = *write(&self.inner);
-      if map.get(root).is_some_and(&pred) {
-        let removed = map.remove(root);
+      let evicted_pinned = if let Some((ref pinned_path, ref slot)) = self.pinned
+        && pinned_path.as_ref() == root
+        && slot.load().as_ref().is_some_and(&pred)
+      {
+        slot.swap(None).inspect(|d| mark_watch_evicted(&d.watch_state))
+      } else {
+        None
+      };
+      let evicted_map = if map.get(root).is_some_and(&pred) {
+        let removed = map.remove(root).inspect(|d| mark_watch_evicted(&d.watch_state));
         order.iter().position(|k| k.as_ref() == root).map(|pos| order.remove(pos));
-        self.count.store(map.len(), Ordering::Relaxed);
+        self.count.store(map.len(), Ordering::Release);
         removed
       } else {
         None
-      }
+      };
+      (evicted_pinned, evicted_map)
     };
     if let Some(d) = evicted_pinned {
-      d.evict_watch();
+      d.detach_watch();
     }
     if let Some(d) = evicted_map {
-      d.evict_watch();
+      d.detach_watch();
     }
   }
 }

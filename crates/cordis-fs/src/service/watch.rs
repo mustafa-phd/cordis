@@ -84,14 +84,51 @@ impl Fs {
     let mount = self.route_op(&url, FsPermissionSet::WATCH, |o| o.watch, "watch")?;
     Ok((url, mount))
   }
-  pub(super) fn finish_remount_err(&self, w: Arc<Watcher>, id: u64, mount_id: u64, err: FsError) -> FsResult<Arc<Watcher>> {
-    if let Some(entry) = write(&self.inner.state).watchers.get_mut(&id) {
-      entry.mount_id = Some(mount_id);
-      entry.active = true;
+  fn reconcile_remount_err(&self, w: &Arc<Watcher>, id: u64, mount_id: u64, err: FsError) -> Option<Mount> {
+    enum Action {
+      Closed,
+      EmitAndActivate,
+      DetachAndActivate,
+      Retry(Mount),
     }
-    w.emit_error(err);
-    self.install_watch_unregister(&w, id);
-    Ok(w)
+    let action = {
+      let mut st = write(&self.inner.state);
+      if w.is_closed() {
+        st.watchers.remove(&id);
+        Action::Closed
+      } else {
+        match match_mount_ref(&st.mounts, w.url()).cloned() {
+          Some(m) if m.id == mount_id => {
+            if let Some(entry) = st.watchers.get_mut(&id) {
+              entry.mount_id = Some(mount_id);
+              entry.active = true;
+            }
+            Action::EmitAndActivate
+          }
+          Some(next) => Action::Retry(next),
+          None => {
+            if let Some(entry) = st.watchers.get_mut(&id) {
+              entry.mount_id = None;
+              entry.active = true;
+            }
+            Action::DetachAndActivate
+          }
+        }
+      }
+    };
+    match action {
+      Action::Closed => None,
+      Action::EmitAndActivate => {
+        w.emit_error(err);
+        self.install_watch_unregister(w, id);
+        None
+      }
+      Action::DetachAndActivate => {
+        self.install_watch_unregister(w, id);
+        None
+      }
+      Action::Retry(next) => Some(next),
+    }
   }
   pub(super) fn start_watcher(&self, mount: &Mount, url: Url, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
     let req_url = url.clone();
@@ -111,15 +148,28 @@ impl Fs {
     let mut cur_mount = Arc::clone(mount);
     let mut is_remount = false;
     loop {
-      let d = match cur_mount.provider.watch(Arc::clone(&w)) {
+      let res = if is_remount {
+        let pol = w.policy().map(AsRef::as_ref);
+        let redact = |e| redact_err_any(pol, e, &[(w.url(), FsPermissionSet::WATCH)], "watch");
+        Self::resolve_watch_for_mount(&cur_mount, w.url(), pol).and_then(|resolved| {
+          ensure(resolved == *w.url(), || redact(denied(w.url(), "watch target URL changed on remount")))?;
+          cur_mount.provider.watch(Arc::clone(&w)).map_err(redact)
+        })
+      } else {
+        cur_mount.provider.watch(Arc::clone(&w)).map_err(|e| self.redact_err(e, &req_url, FsPermissionSet::WATCH, "watch"))
+      };
+      let d = match res {
         Ok(d) => d,
-        Err(e) => {
-          let err = self.redact_err(e, &req_url, FsPermissionSet::WATCH, "watch");
+        Err(err) => {
           if !is_remount {
             write(&self.inner.state).watchers.remove(&id);
             return Err(err);
           }
-          return self.finish_remount_err(w, id, cur_mount.id, err);
+          if let Some(next) = self.reconcile_remount_err(&w, id, cur_mount.id, err) {
+            cur_mount = next;
+            continue;
+          }
+          return Ok(w);
         }
       };
       match w.set_disposer(Some(d)) {
@@ -166,15 +216,8 @@ impl Fs {
         self.install_watch_unregister(&w, id);
         return Ok(w);
       };
-      let pol = w.policy().map(AsRef::as_ref);
-      let redact = |e| redact_err_any(pol, e, &[(w.url(), FsPermissionSet::WATCH)], "watch");
-      match Self::resolve_watch_for_mount(&next, w.url(), pol).and_then(|resolved| ensure(resolved == *w.url(), || redact(denied(w.url(), "watch target URL changed on remount")))) {
-        Ok(()) => {
-          cur_mount = next;
-          is_remount = true;
-        }
-        Err(e) => return self.finish_remount_err(w, id, next.id, e),
-      }
+      cur_mount = next;
+      is_remount = true;
     }
   }
   pub fn watch(&self, p: impl Into<PathInput>) -> FsResult<Arc<Watcher>> {

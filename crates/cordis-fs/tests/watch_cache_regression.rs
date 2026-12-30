@@ -197,3 +197,66 @@ async fn healthy_sibling_mutations_keep_parent_watch_live_and_detect_later_swap(
   symlink(outside.path(), &parent).unwrap();
   assert_eq!(conf_a.read_text(&file_url(&root_a.join("a.txt"))).await.unwrap_err().code, FsErrorCode::InterceptDenied);
 }
+
+#[tokio::test]
+async fn pinned_root_cache_concurrent_reads_and_invalidations_recover_cleanly() {
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  let base = TempDir::new_canonical("fs-pinned-concurrent-race");
+  let root = base.join("root");
+  std::fs::create_dir_all(&root).unwrap();
+  std::fs::write(root.join("data.txt"), "v0").unwrap();
+
+  let fs = Arc::new(Fs::new());
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::confined(&root))).unwrap();
+  let data_url = file_url(&root.join("data.txt"));
+  let sub_url = dir_url(&root.join("sub"));
+
+  assert_eq!(fs.read_text(&data_url).await.unwrap(), "v0");
+  #[cfg(target_os = "linux")]
+  let baseline_fds = count_open_fds_matching(base.path());
+
+  let done = Arc::new(AtomicBool::new(false));
+  let mut readers = Vec::with_capacity(6);
+  for _ in 0..6 {
+    let fs_c = Arc::clone(&fs);
+    let url_c = data_url.clone();
+    let done_c = Arc::clone(&done);
+    readers.push(tokio::spawn(async move {
+      let mut ok_reads = 0usize;
+      while !done_c.load(Ordering::Acquire) {
+        if let Ok(text) = fs_c.read_text(&url_c).await {
+          assert!(text.starts_with('v'), "unexpected payload: {text}");
+          ok_reads += 1;
+        }
+        tokio::task::yield_now().await;
+      }
+      ok_reads
+    }));
+  }
+
+  for i in 1..40u32 {
+    let moved = base.join(format!("root_old_{i}"));
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("data.txt"), format!("v{i}")).unwrap();
+    let _ = fs.mkdir_all(&sub_url).await;
+    let _ = fs.remove_all(&sub_url).await;
+    std::fs::remove_dir_all(&moved).unwrap();
+  }
+
+  done.store(true, Ordering::Release);
+  for r in readers {
+    r.await.unwrap();
+  }
+
+  // Final read must recover cleanly onto the live root without leaking fds.
+  std::fs::write(root.join("data.txt"), "v-final").unwrap();
+  assert_eq!(fs.read_text(&data_url).await.unwrap(), "v-final");
+  assert_eq!(fs.read_text(&data_url).await.unwrap(), "v-final");
+  #[cfg(target_os = "linux")]
+  {
+    let after_fds = count_open_fds_matching(base.path());
+    assert!(after_fds <= baseline_fds + 2, "concurrent pinned cache race leaked fds (baseline={baseline_fds}, after={after_fds})");
+  }
+}
