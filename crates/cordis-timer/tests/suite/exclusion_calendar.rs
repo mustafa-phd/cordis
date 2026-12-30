@@ -1012,3 +1012,123 @@ fn exclusion_calendar_near_i64_min_no_overflow() {
     let _ = fold_cal.is_excluded_ms(i64::MIN);
   }
 }
+
+#[test]
+fn cron_exclusion_jumps_multi_minute_hour_weekend_and_all_matching_windows() {
+  // 1. Multi-minute (> 512s): 15-minute blackout `* 0-14 * * * *` (900s) jumps in 1 call.
+  let min_cal = ExclusionCalendar::new().exclude_cron(CronSchedule::parse("* 0-14 * * * *").unwrap()).unwrap();
+  assert_eq!(min_cal.exclusion_end_ms(utc_ms(2026, 6, 1, 10, 0, 0)), Some(utc_ms(2026, 6, 1, 10, 15, 0)));
+  assert_eq!(min_cal.next_allowed_every_ms(utc_ms(2026, 6, 1, 10, 0, 0), 1_000, None), Some(utc_ms(2026, 6, 1, 10, 15, 0)));
+  let every_sec = CronSchedule::parse("* * * * * *").unwrap();
+  assert_eq!(min_cal.next_allowed_cron_ms(&every_sec, utc_ms(2026, 6, 1, 9, 59, 59), None), Some(utc_ms(2026, 6, 1, 10, 15, 0)));
+
+  // 2. Multi-hour: 3-hour blackout `* * 2-4 * * *` (10,800s) jumps straight to 05:00:00.
+  let hour_cal = ExclusionCalendar::new().exclude_cron(CronSchedule::parse("* * 2-4 * * *").unwrap()).unwrap();
+  assert_eq!(hour_cal.exclusion_end_ms(utc_ms(2026, 6, 1, 2, 0, 0)), Some(utc_ms(2026, 6, 1, 5, 0, 0)));
+  assert_eq!(hour_cal.next_allowed_ms(utc_ms(2026, 6, 1, 2, 30, 15), None), Some(utc_ms(2026, 6, 1, 5, 0, 0)));
+
+  // 3. Weekend: `* * * * * SAT,SUN` (172,800s) jumps straight from Sat 00:00 to Mon 00:00.
+  // 2026-01-03 is Saturday, 2026-01-05 is Monday.
+  let wknd_cal = ExclusionCalendar::new().exclude_cron(CronSchedule::parse("* * * * * SAT,SUN").unwrap()).unwrap();
+  assert_eq!(wknd_cal.exclusion_end_ms(utc_ms(2026, 1, 3, 0, 0, 0)), Some(utc_ms(2026, 1, 5, 0, 0, 0)));
+  assert_eq!(wknd_cal.next_allowed_every_ms(utc_ms(2026, 1, 3, 0, 0, 0), 1_000, None), Some(utc_ms(2026, 1, 5, 0, 0, 0)));
+
+  // 4. Multi-day DOM (`* * * 1-15 * *`), multi-month (`* * * * 1-2 *`), and constrained year (`* * * * * * 2026-2027`).
+  let dom_cal = ExclusionCalendar::new().exclude_cron(CronSchedule::parse("* * * 1-15 * *").unwrap()).unwrap();
+  assert_eq!(dom_cal.exclusion_end_ms(utc_ms(2026, 1, 1, 0, 0, 0)), Some(utc_ms(2026, 1, 16, 0, 0, 0)));
+  let mon_cal = ExclusionCalendar::new().exclude_cron(CronSchedule::parse("* * * * 1-2 *").unwrap()).unwrap();
+  assert_eq!(mon_cal.exclusion_end_ms(utc_ms(2026, 1, 1, 0, 0, 0)), Some(utc_ms(2026, 3, 1, 0, 0, 0)));
+  let yr_cal = ExclusionCalendar::new().exclude_cron(CronSchedule::parse("* * * * * * 2026-2027").unwrap()).unwrap();
+  assert_eq!(yr_cal.exclusion_end_ms(utc_ms(2026, 1, 1, 0, 0, 0)), Some(utc_ms(2028, 1, 1, 0, 0, 0)));
+
+  // 5. Wrap-around minute range `* 50-59,0-9 * * * *` (20 minutes across hour boundary).
+  let wrap_cal = ExclusionCalendar::new().exclude_cron(CronSchedule::parse("* 50-59,0-9 * * * *").unwrap()).unwrap();
+  assert_eq!(wrap_cal.next_allowed_ms(utc_ms(2026, 6, 1, 1, 50, 0), None), Some(utc_ms(2026, 6, 1, 2, 10, 0)));
+
+  // 6. All-matching cron rules (`* * * * * *` and `* * * 1-31 * *`) return i64::MAX and stop cleanly.
+  for expr in ["* * * * * *", "* * * 1-31 * *", "* * * * * 0-6"] {
+    let all_cal = ExclusionCalendar::new().exclude_cron(CronSchedule::parse(expr).unwrap()).unwrap();
+    assert_eq!(all_cal.exclusion_end_ms(utc_ms(2026, 6, 1, 0, 0, 0)), Some(i64::MAX), "expr {expr}");
+    assert_eq!(all_cal.next_allowed_ms(utc_ms(2026, 6, 1, 0, 0, 0), None), None, "expr {expr}");
+  }
+
+  // 7. DST cron exclusion across fall-back fold with DstFoldPolicy::First / Second / Both.
+  #[cfg(feature = "cron-tz")]
+  {
+    use cordis_timer::{DstFoldPolicy, DstPolicy};
+    let ny = CronTimeZone::parse("America/New_York").unwrap();
+    // 2026-11-01 01:00 EDT = 05:00Z, fall-back 02:00 EDT -> 01:00 EST at 06:00Z, 02:00 EST = 07:00Z.
+    // Rule `* * 1 * * *` excludes local hour 01:00..02:00.
+    let first_only = CronSchedule::parse_with_timezone("* * 1 * * *", ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::First));
+    let cal_first = ExclusionCalendar::new().exclude_cron(first_only).unwrap();
+    assert_eq!(cal_first.next_allowed_ms(utc_ms(2026, 11, 1, 5, 0, 0), None), Some(utc_ms(2026, 11, 1, 6, 0, 0)));
+
+    let both_passes = CronSchedule::parse_with_timezone("* * 1 * * *", ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+    let cal_both = ExclusionCalendar::new().exclude_cron(both_passes).unwrap();
+    assert_eq!(cal_both.next_allowed_ms(utc_ms(2026, 11, 1, 5, 0, 0), None), Some(utc_ms(2026, 11, 1, 7, 0, 0)));
+
+    let second_only = CronSchedule::parse_with_timezone("* * 1 * * *", ny).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Second));
+    let cal_second = ExclusionCalendar::new().exclude_cron(second_only).unwrap();
+    assert!(!cal_second.is_excluded_ms(utc_ms(2026, 11, 1, 5, 0, 0)));
+    assert_eq!(cal_second.next_allowed_ms(utc_ms(2026, 11, 1, 6, 0, 0), None), Some(utc_ms(2026, 11, 1, 7, 0, 0)));
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn live_jobs_survive_multi_hour_cron_exclusion_window() {
+  let ctx = Context::new();
+  let timer = TimerService;
+
+  let base_ms = clock_now_ms(&ctx, &timer);
+  // Pick a 2-hour blackout window starting on the next UTC hour boundary (7,200s >> 512s).
+  let next_hour_sec = (base_ms.div_euclid(1_000) / 3600 + 1) * 3600;
+  let h0 = ((next_hour_sec / 3600) % 24) as u32;
+  let h1 = (h0 + 1) % 24;
+  let rule = CronSchedule::parse(&format!("* * {h0},{h1} * * *")).unwrap();
+  let cal = Arc::new(ExclusionCalendar::new().exclude_cron(rule).unwrap());
+
+  let start_ms = next_hour_sec * 1_000;
+  let expected_end_ms = (next_hour_sec + 7_200) * 1_000;
+
+  let every_fires = Arc::new(AtomicUsize::new(0));
+  let ef = Arc::clone(&every_fires);
+  let h_every = timer
+    .schedule_in(&ctx, TimerSchedule::Every(Duration::from_secs(1)), JobOptions::new().with_start_at_ms(start_ms).with_max_runs(2).with_exclusion_calendar(Arc::clone(&cal)), move || {
+      let ef = Arc::clone(&ef);
+      async move {
+        ef.fetch_add(1, Ordering::SeqCst);
+      }
+    })
+    .unwrap();
+
+  let cron_fires = Arc::new(AtomicUsize::new(0));
+  let cf = Arc::clone(&cron_fires);
+  let h_cron = timer
+    .schedule_in(&ctx, TimerSchedule::Cron(CronSchedule::parse("* * * * * *").unwrap()), JobOptions::new().with_start_at_ms(start_ms).with_max_runs(2).with_exclusion_calendar(cal), move || {
+      let cf = Arc::clone(&cf);
+      async move {
+        cf.fetch_add(1, Ordering::SeqCst);
+      }
+    })
+    .unwrap();
+
+  // Neither job may be evicted during the 7,200s blackout; both jump straight to expected_end_ms.
+  assert!(h_every.is_active());
+  assert!(h_cron.is_active());
+  assert_eq!(h_every.next_runs(2), vec![expected_end_ms, expected_end_ms + 1_000]);
+  assert_eq!(h_cron.next_runs(2), vec![expected_end_ms, expected_end_ms + 1_000]);
+
+  tokio::time::advance(Duration::from_millis((expected_end_ms - base_ms) as u64)).await;
+  yield_n(10).await;
+  assert_eq!(every_fires.load(Ordering::SeqCst), 1);
+  assert_eq!(cron_fires.load(Ordering::SeqCst), 1);
+
+  tokio::time::advance(Duration::from_millis(1_000)).await;
+  yield_n(10).await;
+  assert_eq!(every_fires.load(Ordering::SeqCst), 2);
+  assert_eq!(cron_fires.load(Ordering::SeqCst), 2);
+  assert!(!h_every.is_active());
+  assert!(!h_cron.is_active());
+  ctx.fiber().dispose().await.unwrap();
+}

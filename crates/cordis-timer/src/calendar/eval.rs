@@ -144,10 +144,8 @@ impl ExclusionCalendar {
     }
 
     for rule in &self.cron_rules {
-      if let Some(prev_sec) = ts_sec.checked_sub(1)
-        && rule.next_utc_secs_after(prev_sec) == Some(ts_sec)
-      {
-        return ts_sec.checked_add(1)?.checked_mul(1_000);
+      if let Some(end_sec) = rule.match_end_utc_secs(ts_sec) {
+        return if end_sec == i64::MAX { Some(i64::MAX) } else { end_sec.checked_mul(1_000) };
       }
     }
 

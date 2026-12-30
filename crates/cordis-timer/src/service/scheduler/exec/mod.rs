@@ -6,8 +6,8 @@ use super::{
 };
 use crate::service::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobContext, JobExtra, JobState, TimerHandle, VirtualClock, load_ts};
 use crate::service::types::{
-  MisfirePolicy, OverlapPolicy, ScheduleError, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerKind, TimerRemovalReason, TimerStartedEvent,
-  TimerStartedPayload, emit_removed,
+  JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerKind, TimerRemovalReason,
+  TimerStartedEvent, TimerStartedPayload, emit_removed,
 };
 use cordis_core::lock::lock;
 use cordis_core::{AbortSignal, BoxFuture, Context, CoreError, FastMap};
@@ -37,6 +37,26 @@ fn finalize_plan(state: &JobState, (now, now_ms): (Instant, i64), eff: Duration,
   let (chunk, rem) = split_sleep_chunk(now, eff.saturating_add(compute_bounded_jitter(state, now_ms, jitter_target)));
   RepeatPlan { deadline: chunk, remaining: rem, logical_deadline: logical, target_ms, wc_anchored }
 }
+pub(super) fn apply_start_and_calendar(opts: &JobOptions, mut cand_ms: i64, period_ms: Option<i64>, use_every: bool) -> Option<(i64, bool)> {
+  let mut anchored = false;
+  if let Some(start) = opts.start_at_ms
+    && cand_ms < start
+  {
+    cand_ms = start;
+    anchored = true;
+  }
+  if let Some(cal) = opts.exclusion_calendar.as_deref() {
+    let allowed = match period_ms {
+      Some(p) if use_every => cal.next_allowed_every_ms(cand_ms, p, opts.end_at_ms),
+      _ => cal.next_allowed_ms(cand_ms, opts.end_at_ms),
+    }?;
+    if allowed != cand_ms {
+      cand_ms = allowed;
+      anchored = true;
+    }
+  }
+  opts.end_at_ms.is_none_or(|end| cand_ms <= end).then_some((cand_ms, anchored))
+}
 pub(super) fn compute_delay_plan(state: &JobState, now: Instant, now_ms: i64, delay: Duration, logical: Option<Instant>, period_ms: Option<i64>) -> Option<RepeatPlan> {
   let mut target_ms = delay_to_ms(delay).and_then(|ms| now_ms.checked_add(ms));
   let Some(opts) = state.opts() else {
@@ -51,26 +71,18 @@ pub(super) fn compute_delay_plan(state: &JobState, now: Instant, now_ms: i64, de
   };
   ret_if!(opts.max_runs.is_some_and(|max| state.runs() >= max), (state.set_removal_reason(TimerRemovalReason::MaxRuns), None).1);
   let (mut eff, mut logical_dl, mut wc_anchored) = (delay, logical.or_else(|| now.checked_add(delay)), false);
-  if let Some(start) = opts.start_at_ms.filter(|&s| target_ms.is_some_and(|ts| ts < s)) {
-    (target_ms, eff) = (Some(start), Duration::from_millis(start.saturating_sub(now_ms).max(0) as u64));
-    logical_dl = now.checked_add(eff);
-    wc_anchored = true;
-  }
-  if let Some(cal) = opts.exclusion_calendar.as_deref()
-    && let Some(ts) = target_ms
-  {
-    let allowed = match period_ms {
-      Some(p_ms) if !delay.is_zero() => cal.next_allowed_every_ms(ts, p_ms, opts.end_at_ms),
-      _ => cal.next_allowed_ms(ts, opts.end_at_ms),
+  if let Some(ts) = target_ms {
+    let Some((adj, anchored)) = apply_start_and_calendar(opts, ts, period_ms, !delay.is_zero()) else {
+      return (state.set_next_run_ms(None), None).1;
     };
-    let Some(allowed_ts) = allowed else { return (state.set_next_run_ms(None), None).1 };
-    if allowed_ts != ts {
-      (target_ms, eff) = (Some(allowed_ts), Duration::from_millis(allowed_ts.saturating_sub(now_ms).max(0) as u64));
+    if anchored {
+      (target_ms, eff) = (Some(adj), Duration::from_millis(adj.saturating_sub(now_ms).max(0) as u64));
       logical_dl = now.checked_add(eff);
       wc_anchored = true;
     }
+  } else {
+    ret_if!(opts.end_at_ms.is_some(), (state.set_next_run_ms(None), None).1);
   }
-  ret_if!(opts.end_at_ms.is_some_and(|end| target_ms.is_none_or(|ts| ts > end)), (state.set_next_run_ms(None), None).1);
   Some(finalize_plan(state, (now, now_ms), eff, logical_dl, target_ms, target_ms, wc_anchored))
 }
 pub(super) fn compute_at_plan(state: &JobState, now: Instant, now_ms: i64, timestamp_ms: i64) -> Option<RepeatPlan> {
@@ -401,10 +413,10 @@ pub(super) fn prepare_after_dispatch_slot(
   let scheduled_ms = if is_manual_trigger { now_ms } else { load_ts(&job.state.next_run_ms).unwrap_or(now_ms) };
   job.state.set_next_run_ms(None);
   let newly_running = job.state.flags.fetch_or(FLAG_RUNNING, Ordering::AcqRel) & FLAG_RUNNING == 0;
-  let (run_number, state, ctx) = (job.state.record_run(now_ms), Arc::clone(&job.state), job.ctx.clone());
+  let ((run_number, prev_ms), state, ctx) = (job.state.record_run(now_ms), Arc::clone(&job.state), job.ctx.clone());
   is_manual_trigger.then(|| inner.heap_remove_slot(slot));
   let job_ctx = matches!(task, AfterTask::WithContext(_))
-    .then(|| JobContext::new(&state, run_number, scheduled_ms, now_ms, is_manual_trigger, state.opts().and_then(|o| o.run_timeout).and_then(|d| now.checked_add(d))));
+    .then(|| JobContext::new(&state, run_number, (scheduled_ms, now_ms, prev_ms, None), is_manual_trigger, state.opts().and_then(|o| o.run_timeout).and_then(|d| now.checked_add(d))));
   (Some((state, ctx, run_number, now_ms, is_manual_trigger, task, job_ctx)), newly_running, None)
 }
 

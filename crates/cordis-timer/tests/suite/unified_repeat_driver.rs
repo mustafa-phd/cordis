@@ -387,3 +387,64 @@ async fn cancel_other_self_cancel_during_initial_pending_poll_clears_running() {
     ctx.fiber().dispose().await.unwrap();
   }
 }
+
+#[tokio::test(start_paused = true)]
+async fn cancel_other_initial_poll_grace_wait_does_not_stall_shard() {
+  let ctx = Context::new();
+  let timer = TimerService;
+  let slot = Arc::new(Mutex::new(None::<TimerHandle>));
+  let grace_started = Arc::new(Notify::new());
+  let grace_cleaned = Arc::new(AtomicBool::new(false));
+  let sibling_fired = Arc::new(AtomicBool::new(false));
+  let sibling_done = Arc::new(Notify::new());
+
+  let (slot_c, gs, gc) = (Arc::clone(&slot), Arc::clone(&grace_started), Arc::clone(&grace_cleaned));
+  let cancel_other = timer
+    .schedule_in_with_context(
+      &ctx,
+      TimerSchedule::Every(Duration::from_millis(50)),
+      JobOptions::new().with_overlap(OverlapPolicy::CancelOther).with_cancel_grace_period(Duration::from_secs(5)),
+      move |jctx| {
+        let (slot, gs, gc) = (Arc::clone(&slot_c), Arc::clone(&gs), Arc::clone(&gc));
+        async move {
+          if let Some(h) = slot.lock().unwrap().as_ref() {
+            h.cancel();
+          }
+          jctx.cancelled().await;
+          gs.notify_one();
+          tokio::time::sleep(Duration::from_secs(2)).await;
+          gc.store(true, Ordering::SeqCst);
+        }
+      },
+    )
+    .expect("schedule CancelOther job");
+  *slot.lock().unwrap() = Some(cancel_other.clone());
+
+  // Sibling job on the exact same shard (current-thread runtime) due 10ms after cancel_other.
+  let (sf, sd) = (Arc::clone(&sibling_fired), Arc::clone(&sibling_done));
+  let sibling = timer.after_in(&ctx, Duration::from_millis(60), async move {
+    sf.store(true, Ordering::SeqCst);
+    sd.notify_one();
+  });
+
+  // Advance 50ms: cancel_other starts, self-cancels on initial poll, and enters offloaded grace wait.
+  tokio::time::advance(Duration::from_millis(50)).await;
+  wait_notified(&grace_started, "offloaded cancel grace cleanup start").await;
+  assert!(!grace_cleaned.load(Ordering::SeqCst));
+  assert!(!sibling_fired.load(Ordering::SeqCst));
+
+  // Advance 10ms (well inside the 5s grace period): sibling MUST fire immediately without shard stall!
+  tokio::time::advance(Duration::from_millis(10)).await;
+  wait_notified(&sibling_done, "sibling timer firing while cancel_other is in grace wait").await;
+  assert!(sibling_fired.load(Ordering::SeqCst));
+  assert!(!grace_cleaned.load(Ordering::SeqCst), "cancel_other should still be in its 2s cooperative cleanup");
+
+  // Advance 2s: offloaded cooperative cleanup finishes and clears FLAG_RUNNING cleanly.
+  tokio::time::advance(Duration::from_secs(2)).await;
+  assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+  assert!(grace_cleaned.load(Ordering::SeqCst));
+  assert!(!cancel_other.is_running());
+  assert!(!cancel_other.is_active());
+  assert!(!sibling.is_active());
+  ctx.fiber().dispose().await.unwrap();
+}

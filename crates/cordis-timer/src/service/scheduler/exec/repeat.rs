@@ -42,7 +42,8 @@ pub(in crate::service::scheduler) enum DispatchItem {
   After(OneshotDispatch),
   Repeat(Box<RepeatDispatch>),
 }
-pub(in crate::service::scheduler) type RepeatDispatch = (Arc<JobState>, Context, &'static str, u64, i64, i64, bool, RepeatDispatchMode);
+pub(in crate::service::scheduler) type RepeatFireTimes = (i64, i64, Option<i64>, Option<i64>);
+pub(in crate::service::scheduler) type RepeatDispatch = (Arc<JobState>, Context, &'static str, u64, RepeatFireTimes, bool, RepeatDispatchMode);
 
 pub(in crate::service::scheduler) fn return_repeat_task_locked(inner: &mut ShardInner, job_id: u64, task_fn: RepeatTaskFn) -> Option<RepeatTaskFn> {
   match inner.get_mut_by_id(job_id).map(|(_, j)| &mut j.body) {
@@ -134,14 +135,17 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
     (rb.logical_deadline.take().or(heap_deadline), ct, ct.or(rb.scheduled_ms).unwrap_or(now_ms))
   };
   let (label, resched_gen, was_cron_backoff) = (rb.spec.label(), rb.resched_gen, matches!(&rb.spec, RepeatSpec::Cron(cs) if cs.1 == NONE_TS));
-  let (run_number, state, ctx) = (job.state.record_run(now_ms), Arc::clone(&job.state), job.ctx.clone());
-  let (mode, newly_running) = match policy {
+  let ((run_number, prev_fire_ms), state, ctx) = (job.state.record_run(now_ms), Arc::clone(&job.state), job.ctx.clone());
+  let (mode, newly_running, next_fire_ms) = match policy {
     OverlapPolicy::Skip | OverlapPolicy::BufferOne => {
       let Some(task_fn) = rb.task_fn.take() else { return (None, 0, None) };
+      let next_fire_ms = (!job.state.has_reached_max_runs() && !job.state.is_paused() && !job.state.has_flag(FLAG_STOPPED))
+        .then(|| rb.spec.next_fire_ms(&job.state, if is_manual_trigger { now_ms } else { cron_target_ms.unwrap_or(scheduled_ms).max(now_ms) }))
+        .flatten();
       job.state.set_next_run_ms(None);
       let nr = usize::from(job.state.flags.fetch_or(FLAG_RUNNING, Ordering::AcqRel) & FLAG_RUNNING == 0);
       is_manual_trigger.then(|| inner.heap_remove_slot(slot));
-      (RepeatDispatchMode::Serial(task_fn, due_deadline, cron_target_ms, resched_gen, was_cron_backoff), nr)
+      (RepeatDispatchMode::Serial(task_fn, due_deadline, cron_target_ms, resched_gen, was_cron_backoff), nr, next_fire_ms)
     }
     OverlapPolicy::AllowAll => {
       let Some(task_fn) = rb.task_fn.take() else { return (None, 0, None) };
@@ -154,7 +158,7 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
         inner.replan_repeat_slot(shard, slot, (now, now_ms), false, (due_deadline, cron_target_ms), false);
         inner.mark_stopped_if_unscheduled(slot, false);
       }
-      (RepeatDispatchMode::AllowAll(task_fn, was_cron_backoff), 1)
+      (RepeatDispatchMode::AllowAll(task_fn, was_cron_backoff), 1, state.next_run_ms())
     }
     OverlapPolicy::CancelOther => {
       job.state.flags.fetch_or(FLAG_RUNNING, Ordering::Release);
@@ -180,10 +184,10 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
         inner.replan_repeat_slot(shard, slot, (now, now_ms), false, (due_deadline, cron_target_ms), false);
         inner.mark_stopped_if_unscheduled(slot, false);
       }
-      (mode, 1)
+      (mode, 1, state.next_run_ms())
     }
   };
-  (Some((state, ctx, label, run_number, scheduled_ms, now_ms, is_manual_trigger, mode)), newly_running, None)
+  (Some((state, ctx, label, run_number, (scheduled_ms, now_ms, prev_fire_ms, next_fire_ms), is_manual_trigger, mode)), newly_running, None)
 }
 
 type FinishRepeatMode = Result<(Option<Instant>, Option<i64>), u64>;
@@ -216,19 +220,18 @@ pub(in crate::service::scheduler) fn finish_repeat_locked(
     (JobBody::After(..), Ok(_)) => false,
   };
   let draining = shard.sync.draining.load(Ordering::Acquire);
-  let stop_mask = if draining || check_cancelled_or_disposed(&job.state, &job.ctx) {
-    draining.then(|| job.state.set_removal_reason(TimerRemovalReason::Drained));
-    Some(if !draining && job.state.is_cancelled() { FLAG_CANCELLED | FLAG_FINISHED } else { FLAG_FINISHED })
-  } else if ctx.disposition.is_none() || matches!(ctx.disposition, Some(None)) || job.state.has_flag(FLAG_STOPPED) || should_stop_repeat(&job.state, shard, Some(ctx.now_ms), false) {
-    Some(if ctx.disposition.is_none() { FLAG_CANCELLED | FLAG_FINISHED } else { FLAG_FINISHED })
-  } else {
-    None
-  };
-  if let Some(mask) = stop_mask {
-    return (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, mask), dropped_task);
-  }
-  let Some(disp) = ctx.disposition else {
-    return (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED), dropped_task);
+  let disp = match ctx.disposition {
+    _ if draining || check_cancelled_or_disposed(&job.state, &job.ctx) => {
+      draining.then(|| job.state.set_removal_reason(TimerRemovalReason::Drained));
+      let mask = if !draining && job.state.is_cancelled() { FLAG_CANCELLED | FLAG_FINISHED } else { FLAG_FINISHED };
+      return (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, mask), dropped_task);
+    }
+    None => return (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED), dropped_task),
+    Some(None) => return (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), dropped_task),
+    Some(_) if job.state.has_flag(FLAG_STOPPED) || should_stop_repeat(&job.state, shard, Some(ctx.now_ms), false) => {
+      return (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), dropped_task);
+    }
+    Some(d) => d,
   };
   let (has_pending_trigger, is_paused, on_heap) = (job.pending_triggers > 0, job.state.is_paused(), job.heap_index != NONE_SLOT);
   let times = (ctx.now, ctx.now_ms);
@@ -373,12 +376,12 @@ pub(in crate::service::scheduler) fn spawn_pending_repeat(sched: &Arc<Scheduler>
 
 type RepeatInvokeRes = (Option<(Duration, Instant)>, Option<JobContext>, Result<RunOutcome, BoxFuture<'static, RunOutcome>>);
 pub(in crate::service::scheduler) fn invoke_repeat_fn(
-  sched: &Scheduler, ctx: &Context, state: &JobState, task_fn: &mut RepeatTaskFn, (run_number, is_manual_trigger): (u64, bool), (scheduled_ms, fire_time_ms): (i64, i64), start: Instant,
+  sched: &Scheduler, ctx: &Context, state: &JobState, task_fn: &mut RepeatTaskFn, (run_number, is_manual_trigger): (u64, bool), fire_times: RepeatFireTimes, start: Instant,
 ) -> RepeatInvokeRes {
   let timeout_at = state.opts().and_then(|o| o.run_timeout).and_then(|d| start.checked_add(d).map(|dl| (d, dl)));
-  let job_ctx = task_fn.0.then(|| JobContext::new(state, run_number, scheduled_ms, fire_time_ms, is_manual_trigger, timeout_at.map(|(_, dl)| dl)));
+  let job_ctx = task_fn.0.then(|| JobContext::new(state, run_number, fire_times, is_manual_trigger, timeout_at.map(|(_, dl)| dl)));
   job_ctx.as_ref().filter(|_| sched.sync.draining.load(Ordering::Acquire)).inspect(|jctx| jctx.cancel());
-  let res = match start_and_invoke(ctx, state, run_number, fire_time_ms, is_manual_trigger, || (task_fn.1)(job_ctx.clone())) {
+  let res = match start_and_invoke(ctx, state, run_number, fire_times.1, is_manual_trigger, || (task_fn.1)(job_ctx.clone())) {
     None => Ok(RunOutcome::Cancelled),
     Some(Err(payload)) => Ok(RunOutcome::Panicked(payload)),
     Some(Ok(fut)) => Err(fut),
@@ -386,7 +389,7 @@ pub(in crate::service::scheduler) fn invoke_repeat_fn(
   (timeout_at, job_ctx, res)
 }
 
-type CancelOtherInit = Result<(Instant, Option<(Duration, Instant)>, Option<JobContext>, BoxFuture<'static, RunOutcome>, u64), (i64, ActiveCancelHandle)>;
+type CancelOtherInit = Result<(Instant, Option<(Duration, Instant)>, Option<JobContext>, BoxFuture<'static, RunOutcome>, u64), (i64, Option<i64>, Option<i64>, ActiveCancelHandle)>;
 pub(in crate::service::scheduler) struct CancelOtherRun {
   pub(in crate::service::scheduler) state: Arc<JobState>,
   pub(in crate::service::scheduler) ctx: Context,
@@ -404,7 +407,7 @@ pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Schedul
   spawn_repeat_bg(sched, &run.ctx, async move {
     let resolved = match run.init {
       Ok((st, ta, jc, fut, sg)) => Some((st, ta, jc, Err(fut), sg)),
-      Err((scheduled_ms, prev)) => {
+      Err((scheduled_ms, prev_ms, next_ms, prev)) => {
         wait_until(prev.finish_notify(), || prev.is_finished()).await;
         let shard = Arc::clone(guard.sched.shard_for_id(guard.state.id));
         let task_opt = (!run.handle.is_preempted())
@@ -417,7 +420,7 @@ pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Schedul
           .flatten();
         task_opt.map(|mut task_fn| {
           let (st, fms, sg) = (Instant::now(), guard.sched.clock.now_ms_at(Instant::now()), guard.state.interrupt_gen());
-          let (ta, jc, res) = invoke_repeat_fn(&guard.sched, &task_ctx, &guard.state, &mut task_fn, (run.run_number, run.is_manual_trigger), (scheduled_ms, fms), st);
+          let (ta, jc, res) = invoke_repeat_fn(&guard.sched, &task_ctx, &guard.state, &mut task_fn, (run.run_number, run.is_manual_trigger), (scheduled_ms, fms, prev_ms, next_ms), st);
           drop(return_repeat_task_locked(&mut lock(&shard.inner), guard.state.id, task_fn));
           (st, ta, jc, res, sg)
         })

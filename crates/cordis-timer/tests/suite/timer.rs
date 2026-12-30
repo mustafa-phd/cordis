@@ -4605,6 +4605,135 @@ mod native {
   }
 
   #[tokio::test(start_paused = true)]
+  async fn job_context_group_fire_times_and_consecutive_failures() {
+    let root = Context::new();
+    let timer = TimerService;
+    let _err_sub = root.on_error(|_| Ok(())).unwrap();
+
+    // 1. One-shot After: group present, previous_fire_time_ms == None, next_fire_time_ms == None, consecutive_failures == 0.
+    {
+      let seen = Arc::new(Mutex::new(None::<(Option<String>, Option<i64>, Option<i64>, u64)>));
+      let sc = Arc::clone(&seen);
+      let h = timer
+        .schedule_in_with_context(&root, TimerSchedule::After(ms(50)), opts().with_group("oneshots"), move |jctx: JobContext| {
+          let sc = Arc::clone(&sc);
+          async move {
+            *sc.lock().unwrap() = Some((jctx.group().map(str::to_owned), jctx.previous_fire_time_ms(), jctx.next_fire_time_ms(), jctx.consecutive_failures()));
+          }
+        })
+        .unwrap();
+      adv_y(50).await;
+      yield_until(|| seen.lock().unwrap().is_some(), "oneshot metadata").await;
+      assert_eq!(seen.lock().unwrap().take().unwrap(), (Some("oneshots".to_owned()), None, None, 0));
+      h.cancel();
+    }
+
+    // 2. Repeating Every(100ms) with max_runs(3): verifies initial fire, subsequent fire, and final max_runs fire.
+    {
+      let log = Arc::new(Mutex::new(Vec::<(Option<String>, i64, Option<i64>, Option<i64>, u64)>::new()));
+      let lc = Arc::clone(&log);
+      let h = timer
+        .schedule_in_with_context(&root, TimerSchedule::Every(ms(100)), opts().with_group("workers").with_max_runs(3), move |jctx: JobContext| {
+          let lc = Arc::clone(&lc);
+          async move {
+            lc.lock().unwrap().push((jctx.group().map(str::to_owned), jctx.fire_time_ms(), jctx.previous_fire_time_ms(), jctx.next_fire_time_ms(), jctx.consecutive_failures()));
+          }
+        })
+        .unwrap();
+      for _ in 0..3 {
+        adv_y(100).await;
+      }
+      yield_until(|| !h.is_active() && log.lock().unwrap().len() == 3, "every 3 runs").await;
+      let entries = log.lock().unwrap().clone();
+      assert_eq!(entries[0].0.as_deref(), Some("workers"));
+      assert_eq!(entries[0].2, None, "initial fire must have previous_fire_time_ms == None");
+      assert_eq!(entries[0].3, Some(entries[0].1 + 100), "run 1 must expose next_fire_time_ms");
+      assert_eq!(entries[0].4, 0);
+
+      assert_eq!(entries[1].2, Some(entries[0].1), "run 2 previous_fire_time_ms must equal run 1 fire_time_ms");
+      assert_eq!(entries[1].3, Some(entries[1].1 + 100), "run 2 must expose next_fire_time_ms");
+      assert_eq!(entries[1].4, 0);
+
+      assert_eq!(entries[2].2, Some(entries[1].1), "run 3 previous_fire_time_ms must equal run 2 fire_time_ms");
+      assert_eq!(entries[2].3, None, "final max_runs fire must have next_fire_time_ms == None");
+      assert_eq!(entries[2].4, 0);
+    }
+
+    // 3. Failure retries with Backoff + recovery: consecutive_failures increments 0 -> 1 -> 2 -> 0.
+    {
+      let log = Arc::new(Mutex::new(Vec::<(u64, u64, Option<i64>, Option<i64>)>::new()));
+      let lc = Arc::clone(&log);
+      let h = timer
+        .try_schedule_in_with_context(
+          &root,
+          TimerSchedule::Every(ms(100)),
+          opts().with_group("retry-group").with_max_runs(4).with_failure_policy(FailurePolicy::Backoff { initial_delay: ms(50), max_delay: ms(200), multiplier: 2 }),
+          move |jctx: JobContext| {
+            let lc = Arc::clone(&lc);
+            async move {
+              lc.lock().unwrap().push((jctx.run_number(), jctx.consecutive_failures(), jctx.previous_fire_time_ms(), jctx.next_fire_time_ms()));
+              if jctx.run_number() <= 2 { Err(CoreError::custom("boom")) } else { Ok(()) }
+            }
+          },
+        )
+        .unwrap();
+      // Run 1 at +100ms (fails) -> backoff +50ms -> Run 2 (fails) -> backoff +100ms -> Run 3 (ok) -> normal +100ms -> Run 4 (ok).
+      for step in [100, 50, 100, 100] {
+        adv_y(step).await;
+      }
+      yield_until(|| !h.is_active() && log.lock().unwrap().len() == 4, "retry 4 runs").await;
+      let entries = log.lock().unwrap().clone();
+      assert_eq!(entries[0].0, 1);
+      assert_eq!(entries[0].1, 0, "run 1 sees 0 consecutive failures");
+      assert_eq!(entries[0].2, None);
+      assert!(entries[0].3.is_some());
+
+      assert_eq!(entries[1].0, 2);
+      assert_eq!(entries[1].1, 1, "run 2 retry sees 1 consecutive failure");
+      assert!(entries[1].2.is_some());
+      assert!(entries[1].3.is_some());
+
+      assert_eq!(entries[2].0, 3);
+      assert_eq!(entries[2].1, 2, "run 3 retry sees 2 consecutive failures");
+      assert!(entries[2].2.is_some());
+      assert!(entries[2].3.is_some());
+
+      assert_eq!(entries[3].0, 4);
+      assert_eq!(entries[3].1, 0, "run 4 after recovery sees 0 consecutive failures");
+      assert!(entries[3].2.is_some());
+      assert_eq!(entries[3].3, None, "final run has next_fire_time_ms == None");
+    }
+
+    // 4. Cron with OverlapPolicy::CancelOther exposes group, previous_fire_time_ms, and next_fire_time_ms.
+    {
+      let log = Arc::new(Mutex::new(Vec::<(Option<String>, i64, Option<i64>, Option<i64>)>::new()));
+      let lc = Arc::clone(&log);
+      let h = timer
+        .schedule_in_with_context(&root, TimerSchedule::Cron(cron("* * * * * *")), opts().with_group("cron-g").with_overlap(OverlapPolicy::CancelOther).with_max_runs(2), move |jctx: JobContext| {
+          let lc = Arc::clone(&lc);
+          async move {
+            lc.lock().unwrap().push((jctx.group().map(str::to_owned), jctx.fire_time_ms(), jctx.previous_fire_time_ms(), jctx.next_fire_time_ms()));
+          }
+        })
+        .unwrap();
+      let first = h.next_run().expect("cron first");
+      let delta = first.saturating_sub(clock_now_ms(&root, &timer)).max(1) as u64;
+      adv_y(delta).await;
+      adv_y(1_000).await;
+      yield_until(|| !h.is_active() && log.lock().unwrap().len() == 2, "cron cancel_other 2 runs").await;
+      let entries = log.lock().unwrap().clone();
+      assert_eq!(entries[0].0.as_deref(), Some("cron-g"));
+      assert_eq!(entries[0].2, None);
+      assert_eq!(entries[0].3, Some(first + 1_000));
+      assert_eq!(entries[1].2, Some(entries[0].1));
+      assert_eq!(entries[1].3, None);
+    }
+
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
   async fn job_context_cooperative_cancel_on_cancel_timeout_preempt_dispose_and_drain() {
     let root = Context::new();
     let timer = TimerService;
