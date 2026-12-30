@@ -3,9 +3,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OriginPolicy {
+  #[serde(alias = "Any")]
   Any,
+  #[serde(alias = "Reflect")]
   Reflect,
+  #[serde(alias = "Exact")]
   Exact(String),
+  #[serde(alias = "List")]
   List(Vec<String>),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

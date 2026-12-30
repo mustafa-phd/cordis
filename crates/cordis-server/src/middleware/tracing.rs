@@ -5,8 +5,11 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TraceLevel {
+  #[serde(alias = "Info")]
   Info,
+  #[serde(alias = "Warn")]
   Warn,
+  #[serde(alias = "Error")]
   Error,
 }
 impl TraceLevel {

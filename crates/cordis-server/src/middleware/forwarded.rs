@@ -6,9 +6,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[serde(rename_all = "snake_case")]
 pub enum TrustProxyConfig {
   #[default]
+  #[serde(alias = "None")]
   None,
+  #[serde(alias = "All")]
   All(bool),
+  #[serde(alias = "Hops")]
   Hops(usize),
+  #[serde(alias = "Ranges")]
   Ranges(Vec<String>),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
