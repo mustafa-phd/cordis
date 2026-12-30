@@ -32,8 +32,7 @@ fn try_commit_timeout_phase(timeout_phase: Option<&Arc<AtomicU8>>) -> bool {
 }
 const fn map_timer_kind(kind: TimerKind) -> WireTimerKind {
   match kind {
-    TimerKind::After => WireTimerKind::After,
-    TimerKind::At => WireTimerKind::After,
+    TimerKind::After | TimerKind::At => WireTimerKind::After,
     TimerKind::Every => WireTimerKind::Every,
     TimerKind::Cron => WireTimerKind::Cron,
   }
@@ -496,7 +495,7 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
           if caller.is_reapply() { drop(g); return encode_rpc_bounded(&ScheduleTimerResponse { timer_id: existing_id }, max_bytes); }
           if matches!(req.policy, ConflictPolicy::Reject) { return Err(format!("named timer '{}' already exists", req.name)); }
         }
-        if !existing.is_some_and(|(o, _)| o == caller.owner_id()) { check_timer_quota(&g, caller)?; }
+        if existing.is_none_or(|(o, _)| o != caller.owner_id()) { check_timer_quota(&g, caller)?; }
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         let encoded = encode_rpc_bounded(&ScheduleTimerResponse { timer_id: id }, max_bytes)?;
         if let Some((_, old_id)) = existing

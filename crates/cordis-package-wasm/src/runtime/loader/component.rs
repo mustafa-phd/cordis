@@ -169,12 +169,11 @@ impl WasmPluginLoader {
             host.resources.close();
             event_delivery.shutdown().await;
             let drain_permits = u32::try_from(host.max_concurrent).unwrap_or(u32::MAX);
-            let _all_permits = match host.permits.try_acquire_many(drain_permits) {
-              Ok(permits) => Some(Ok(permits)),
-              Err(_) => {
-                spec.engine.increment_epoch();
-                run_with_timeout(spec.limits.max_call_duration, host.permits.acquire_many(drain_permits)).await.ok()
-              }
+            let _all_permits = if let Ok(permits) = host.permits.try_acquire_many(drain_permits) {
+              Some(Ok(permits))
+            } else {
+              spec.engine.increment_epoch();
+              run_with_timeout(spec.limits.max_call_duration, host.permits.acquire_many(drain_permits)).await.ok()
             };
             let live_instances = std::mem::take(&mut *lock(&host.idle));
             let mut dispose_err = None;

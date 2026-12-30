@@ -113,8 +113,8 @@ fn escapes_err(vp: &str) -> String {
 fn is_local_escape(e: &FsError) -> bool {
   matches!(e.code, FsErrorCode::InterceptDenied | FsErrorCode::CrossesDevices)
 }
-pub(super) fn map_fs_err(e: FsError, vp: &str) -> String {
-  if is_local_escape(&e) { escapes_err(vp) } else { e.to_string() }
+pub(super) fn map_fs_err(e: &FsError, vp: &str) -> String {
+  if is_local_escape(e) { escapes_err(vp) } else { e.to_string() }
 }
 fn url_within(boundary: &Url, target: &Url) -> bool {
   let (r, t) = (boundary.as_str(), target.as_str());
@@ -326,14 +326,13 @@ impl WasmFsScope {
       return Err(escapes_err(vp));
     }
     self.check_non_symlink(lexical.clone(), vp, "symlink leaf").await?;
-    let (bound_root, stop_url, require_under_self_root) = match self.canonical_root_url().await {
-      Ok(canon_root) => (canon_root.clone(), self.root_url.clone(), false),
-      Err(_) => {
-        let Some(ref boundary) = self.parent_boundary else {
-          return Err(format!("access denied: uncanonicalized sandbox root for {vp:?}"));
-        };
-        (boundary.as_ref().clone(), boundary.as_ref().clone(), true)
-      }
+    let (bound_root, stop_url, require_under_self_root) = if let Ok(canon_root) = self.canonical_root_url().await {
+      (canon_root.clone(), self.root_url.clone(), false)
+    } else {
+      let Some(ref boundary) = self.parent_boundary else {
+        return Err(format!("access denied: uncanonicalized sandbox root for {vp:?}"));
+      };
+      (boundary.as_ref().clone(), boundary.as_ref().clone(), true)
     };
     let finish_target = |base: &Url, tail: &mut Vec<String>| -> Result<Url, String> {
       tail.reverse();
@@ -444,8 +443,8 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           if scope.is_root_url(&url) || url.as_str().ends_with('/') {
             return Err(format!("cannot read directory {:?}", req.path));
           }
-          let stream = scope.fs().file(url).map_err(|e| map_fs_err(e, &req.path))?.stream().map_err(|e| map_fs_err(e, &req.path))?;
-          let buf = collect_bounded_stream(stream, max_bytes, |e| map_fs_err(e, &req.path)).await?;
+          let stream = scope.fs().file(url).map_err(|e| map_fs_err(&e, &req.path))?.stream().map_err(|e| map_fs_err(&e, &req.path))?;
+          let buf = collect_bounded_stream(stream, max_bytes, |e| map_fs_err(&e, &req.path)).await?;
           encode_rpc_bounded(&FsReadFileResponse { data: buf }, max_bytes)
         },
         "read_file_range" (req: FsReadFileRangeRequest) => {
@@ -459,7 +458,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           let resp = if requested == 0 {
             let st = match cached_stat {
               Some(st) => st,
-              None => scope.fs().lstat(url).await.map_err(|e| map_fs_err(e, &req.path))?,
+              None => scope.fs().lstat(url).await.map_err(|e| map_fs_err(&e, &req.path))?,
             };
             match st.entry_type {
               EntryType::Symlink => return Err(escapes_err(&req.path)),
@@ -469,8 +468,8 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
             }
             FsReadFileRangeResponse { data: Vec::new(), eof: req.offset >= st.size }
           } else {
-            let stream = scope.fs().file(url).map_err(|e| map_fs_err(e, &req.path))?.slice(Some(start), probe_end).stream().map_err(|e| map_fs_err(e, &req.path))?;
-            collect_range_stream(stream, effective_len, |e| map_fs_err(e, &req.path)).await?
+            let stream = scope.fs().file(url).map_err(|e| map_fs_err(&e, &req.path))?.slice(Some(start), probe_end).stream().map_err(|e| map_fs_err(&e, &req.path))?;
+            collect_range_stream(stream, effective_len, |e| map_fs_err(&e, &req.path)).await?
           };
           encode_rpc_bounded(&resp, max_bytes)
         },
@@ -480,7 +479,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           if scope.is_root_url(&url) || url.as_str().ends_with('/') {
             return Err(format!("cannot write directory {:?}", req.path));
           }
-          scope.fs().write_file_with(url, WriteSource::Bytes(req.data), WriteOptions { atomic: true, ..Default::default() }).await.map(|_| ()).map_err(|e| map_fs_err(e, &req.path))
+          scope.fs().write_file_with(url, WriteSource::Bytes(req.data), WriteOptions { atomic: true, ..Default::default() }).await.map(|_| ()).map_err(|e| map_fs_err(&e, &req.path))
         },
         "write_stream_open" (req: FsWriteStreamOpenRequest) => {
           handle_write_stream_open(&scope, &write_streams, &next_stream_id, &caller, max_bytes, DEFAULT_MAX_OPEN_FS_WRITE_STREAMS, req).await
@@ -498,7 +497,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           let (url, cached_stat) = scope.resolve_canonical_with_stat(&req.path).await?;
           let st = match cached_stat {
             Some(st) => st,
-            None => scope.fs().lstat(url).await.map_err(|e| map_fs_err(e, &req.path))?,
+            None => scope.fs().lstat(url).await.map_err(|e| map_fs_err(&e, &req.path))?,
           };
           if st.entry_type == EntryType::Symlink {
             return Err(escapes_err(&req.path));
@@ -508,16 +507,16 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         "read_dir" (req: FsReadDirRequest) => {
           let (mut entries, mut used_bytes) = (Vec::new(), 0usize);
           let url = scope.resolve_canonical(&req.path).await?;
-          let mut stream = scope.fs().readdir_stream(url).await.map_err(|e| map_fs_err(e, &req.path))?;
+          let mut stream = scope.fs().readdir_stream(url).await.map_err(|e| map_fs_err(&e, &req.path))?;
           while let Some(item) = stream.next().await {
-            let item = item.map_err(|e| map_fs_err(e, &req.path))?;
+            let item = item.map_err(|e| map_fs_err(&e, &req.path))?;
             push_dir_entry_bounded(&mut entries, &mut used_bytes, FsDirEntry { name: item.name, entry_type: item.entry_type }, max_dir_entries, max_bytes)?;
           }
           encode_rpc_bounded(&FsReadDirResponse { entries }, max_bytes)
         },
         "mkdir" (req: FsMkdirRequest) -> {
           let url = scope.resolve_canonical_for_write(&req.path).await?;
-          scope.fs().mkdir_with(url, MkdirOptions { recursive: req.recursive }).await.map_err(|e| map_fs_err(e, &req.path))
+          scope.fs().mkdir_with(url, MkdirOptions { recursive: req.recursive }).await.map_err(|e| map_fs_err(&e, &req.path))
         },
         "remove" (req: FsRemoveRequest) -> {
           let url = match scope.resolve_parent_canonical_checked(&req.path, "remove").await {
@@ -528,7 +527,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           match scope.fs().remove_with(url, RemoveOptions { recursive: req.recursive, force: req.force }).await {
             Ok(()) => Ok(()),
             Err(e) if req.force && matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => Ok(()),
-            Err(e) => Err(map_fs_err(e, &req.path)),
+            Err(e) => Err(map_fs_err(&e, &req.path)),
           }
         },
         "rename" (req: FsRenameRequest) -> {
@@ -536,7 +535,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           let to = scope.resolve_parent_canonical_checked(&req.to, "rename").await.map_err(|(_, e)| e)?;
           scope.check_non_symlink(from.clone(), &req.from, "symlink source").await?;
           scope.check_non_symlink(to.clone(), &req.to, "symlink target").await?;
-          scope.fs().rename(from, to).await.map_err(|e| map_fs_err(e, &req.to))
+          scope.fs().rename(from, to).await.map_err(|e| map_fs_err(&e, &req.to))
         }
       }
     })

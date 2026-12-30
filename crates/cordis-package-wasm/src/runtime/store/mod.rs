@@ -183,16 +183,13 @@ impl WasmStoreState {
       drop(pinned_dir);
     }
     wb.allow_tcp(wp.allow_tcp).allow_udp(wp.allow_udp).allow_ip_name_lookup(wp.allow_ip_name_lookup);
-    let (has_bind_addrs, allow_outbound_tcp, allow_outbound_udp) = match &compiled.socket_policy {
-      Some(sp) => {
-        let sp_check = Arc::clone(sp);
-        wb.socket_addr_check(move |addr, reason| Box::pin(std::future::ready(sp_check.check(addr, reason))));
-        (sp.has_bind_addrs, sp.allow_outbound_tcp, sp.allow_outbound_udp)
-      }
-      None => {
-        wb.socket_addr_check(|_, _| Box::pin(std::future::ready(false)));
-        (false, false, false)
-      }
+    let (has_bind_addrs, allow_outbound_tcp, allow_outbound_udp) = if let Some(sp) = &compiled.socket_policy {
+      let sp_check = Arc::clone(sp);
+      wb.socket_addr_check(move |addr, reason| Box::pin(std::future::ready(sp_check.check(addr, reason))));
+      (sp.has_bind_addrs, sp.allow_outbound_tcp, sp.allow_outbound_udp)
+    } else {
+      wb.socket_addr_check(|_, _| Box::pin(std::future::ready(false)));
+      (false, false, false)
     };
     let wasi_dns_policy = Arc::clone(&compiled.dns_policy);
     let mut wasi_table = wasmtime_wasi::ResourceTable::new();
@@ -449,7 +446,7 @@ impl WasmStoreState {
       self.service_cache_epoch = (ctx_epoch, 0);
       return false;
     }
-    let cur = (ctx_epoch, self.cached_wire_ref().map_or(0, |w| w.service_epoch()));
+    let cur = (ctx_epoch, self.cached_wire_ref().map_or(0, Wire::service_epoch));
     if self.service_cache_epoch != cur {
       self.service_cache.clear();
       self.service_cache_epoch = cur;
@@ -462,7 +459,7 @@ impl WasmStoreState {
     if cacheable && let Some(svc) = self.lookup_cached_service(service).cloned() {
       return Ok(svc);
     }
-    let resolved = self.ctx.get_named::<WasmRpcService>(service).map(|svc| svc.into_inner()).or_else(|| self.cached_wire_ref().and_then(|wire| wire.get_service(service)));
+    let resolved = self.ctx.get_named::<WasmRpcService>(service).map(cordis_core::Scoped::into_inner).or_else(|| self.cached_wire_ref().and_then(|wire| wire.get_service(service)));
     let Some(svc) = resolved else {
       return Err(format!("service \"{service}\" is not registered"));
     };
@@ -651,18 +648,17 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
       }
     };
     let (fut_opt, service_owned, method_owned) = pending;
-    let fut = match fut_opt {
-      Some(fut) => fut,
-      None => {
-        let svc = match store.data_mut().resolve_rpc_service(&service_owned) {
-          Ok(svc) => svc,
-          Err(err) => ready_ret!(Ok((Err(err),))),
-        };
-        let (payload_slice, state) = (payload.as_le_slice(&store), store.data());
-        match state.dispatch_rpc_sync_or_future(&svc, &method_owned, payload_slice) {
-          WasmRpcOutput::Ready(res) => ready_ret!(Ok((res,))),
-          WasmRpcOutput::Future(fut) => fut,
-        }
+    let fut = if let Some(fut) = fut_opt {
+      fut
+    } else {
+      let svc = match store.data_mut().resolve_rpc_service(&service_owned) {
+        Ok(svc) => svc,
+        Err(err) => ready_ret!(Ok((Err(err),))),
+      };
+      let (payload_slice, state) = (payload.as_le_slice(&store), store.data());
+      match state.dispatch_rpc_sync_or_future(&svc, &method_owned, payload_slice) {
+        WasmRpcOutput::Ready(res) => ready_ret!(Ok((res,))),
+        WasmRpcOutput::Future(fut) => fut,
       }
     };
     Box::new(async move { Ok((store.data_mut().host_call_future(fut, &service_owned, &method_owned).await,)) })

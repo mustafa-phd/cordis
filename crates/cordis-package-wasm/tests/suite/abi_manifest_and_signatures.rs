@@ -24,7 +24,7 @@ fn abi_codec_paths_and_wire_types_contract() {
   assert!(unit.is_empty());
   decode_postcard::<()>(&unit).unwrap();
   assert!(matches!(decode_postcard::<()>(&[0x01]), Err(WasmHostError::Postcard(postcard::Error::DeserializeBadEncoding))));
-  assert_eq!(FORBIDDEN_NATIVE_EXTENSIONS, FORBIDDEN_NATIVE_EXTENSIONS);
+  assert_eq!(FORBIDDEN_NATIVE_EXTENSIONS, &[".node", ".so", ".dylib", ".dll", ".pyd", ".sl"]);
   for ext in FORBIDDEN_NATIVE_EXTENSIONS {
     assert!(ext.starts_with('.'));
     for p in [format!("/plugins/bad{ext}"), format!("/plugins/bad{}", ext.to_ascii_uppercase()), format!("/plugins/bad{ext}?v=1#frag")] {
@@ -33,6 +33,8 @@ fn abi_codec_paths_and_wire_types_contract() {
     }
     assert!(!is_wasm_path(&format!("/plugins/bad{ext}")));
   }
+  assert!(!is_forbidden_native_extension("/plugins/good.wasm"));
+  assert_eq!(find_forbidden_native_extension("/plugins/good.wasm"), None);
   for (p, ok) in [("/plugins/echo.wasm", true), ("/plugins/ECHO.WASM?v=2#main", true), ("/plugins/readme.txt", false), ("", false), (".was", false)] {
     assert_eq!(is_wasm_path(p), ok, "is_wasm_path({p:?})");
   }

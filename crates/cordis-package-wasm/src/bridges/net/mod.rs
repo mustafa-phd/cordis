@@ -3,7 +3,7 @@
 const STREAM_CHUNK_ENVELOPE_OVERHEAD: usize = 16;
 fn compute_stream_chunk_limit(max_bytes: usize, requested: Option<u32>) -> usize {
   let max_chunk = max_bytes.saturating_sub(STREAM_CHUNK_ENVELOPE_OVERHEAD).max(1);
-  requested.map(|b| usize::try_from(b).unwrap_or(usize::MAX)).unwrap_or(max_chunk).clamp(1, max_chunk)
+  requested.map_or(max_chunk, |b| usize::try_from(b).unwrap_or(usize::MAX)).clamp(1, max_chunk)
 }
 #[derive(serde::Serialize)]
 struct BorrowedHttpStreamReadResponse<'a> {

@@ -843,24 +843,18 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
           }
           "pause_named" => {
             let r: NamedTimerRequest = rpc_dec(&p)?;
-            let paused = named
-              .get_mut(&r.name)
-              .map(|i| {
-                i.paused = true;
-                true
-              })
-              .unwrap_or(false);
+            let paused = named.get_mut(&r.name).is_some_and(|i| {
+              i.paused = true;
+              true
+            });
             rpc_ok(&PauseNamedTimerResponse { paused })
           }
           "resume_named" => {
             let r: NamedTimerRequest = rpc_dec(&p)?;
-            let resumed = named
-              .get_mut(&r.name)
-              .map(|i| {
-                i.paused = false;
-                true
-              })
-              .unwrap_or(false);
+            let resumed = named.get_mut(&r.name).is_some_and(|i| {
+              i.paused = false;
+              true
+            });
             rpc_ok(&ResumeNamedTimerResponse { resumed })
           }
           "get_named" => rpc_ok(&GetNamedTimerResponse { info: named.get(&rpc_dec::<NamedTimerRequest>(&p)?.name).cloned() }),

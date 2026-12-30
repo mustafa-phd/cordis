@@ -65,11 +65,11 @@ thread_local! {
   static ACTIVE_WASM_EMIT_HOPS: Cell<Option<u8>> = const { Cell::new(None) };
 }
 struct TlsGuard<T: 'static> {
-  pub(super) key: &'static LocalKey<Cell<T>>,
-  pub(super) prev: Option<T>,
+  key: &'static LocalKey<Cell<T>>,
+  prev: Option<T>,
 }
 impl<T: 'static> TlsGuard<T> {
-  pub(super) fn enter(key: &'static LocalKey<Cell<T>>, value: T) -> Self {
+  fn enter(key: &'static LocalKey<Cell<T>>, value: T) -> Self {
     Self { key, prev: Some(key.with(|c| c.replace(value))) }
   }
 }

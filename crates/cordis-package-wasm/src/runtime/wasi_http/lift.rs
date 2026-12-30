@@ -41,7 +41,7 @@ impl std::error::Error for WasiHttpStreamError {}
 pub(super) fn stream_error_from_code(code: ErrorCode) -> StreamError {
   StreamError::LastOperationFailed(wasmtime::Error::new(WasiHttpStreamError(code)))
 }
-pub(super) fn map_policy_error(err: UrlPolicyError) -> ErrorCode {
+pub(super) fn map_policy_error(err: &UrlPolicyError) -> ErrorCode {
   match err {
     UrlPolicyError::InvalidScheme { .. } | UrlPolicyError::UserinfoNotAllowed { .. } | UrlPolicyError::MissingHost { .. } => ErrorCode::HttpRequestUriInvalid,
     UrlPolicyError::HostDenied(_) | UrlPolicyError::BlockedAddress { .. } => ErrorCode::HttpRequestDenied,

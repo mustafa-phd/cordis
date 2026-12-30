@@ -426,9 +426,10 @@ impl ServerRouteRegistry {
   }
   pub fn attach_http_bridge(&self, bridge: WasmHttpBridge) -> Result<u64, String> {
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    let mount_bridge = bridge.clone();
     let (old_live, snapshot) = {
       let mut g = write(&self.inner);
-      g.bridge = Some((id, bridge.clone()));
+      g.bridge = Some((id, bridge));
       let (mut old_live, mut snapshot) = (Vec::new(), Vec::with_capacity(g.routes.len()));
       for (route_id, rec) in g.routes.iter_mut() {
         if let Some(old) = rec.live_route.take() {
@@ -446,7 +447,7 @@ impl ServerRouteRegistry {
         self.prune_stale_route(route_id);
         continue;
       }
-      match Self::mount_route(&self.inner, &self.next_id, &bridge, &spec) {
+      match Self::mount_route(&self.inner, &self.next_id, &mount_bridge, &spec) {
         Ok(Some(live)) => self.install_live_route(id, route_id, live),
         Ok(None) => {}
         Err(err) => {

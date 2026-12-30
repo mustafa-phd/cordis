@@ -90,7 +90,7 @@ impl KvStore {
     Ok(KvListKeysPageResponse { next_cursor: has_more.then(|| keys.last().cloned()).flatten(), keys })
   }
   pub fn list_keys(&self, store: &str, prefix: Option<&str>) -> Vec<String> {
-    self.scan_keys_inner(store, prefix, None, None, None, false).map(|r| r.keys).unwrap_or_default()
+    self.scan_keys_inner(store, prefix, None, None, None, false).map_or_default(|r| r.keys)
   }
   pub fn list_keys_bounded(&self, store: &str, prefix: Option<&str>, max_bytes: usize) -> Result<Vec<String>, String> {
     self.scan_keys_inner(store, prefix, None, None, Some(max_bytes), false).map(|r| r.keys)
@@ -136,6 +136,11 @@ impl KvStore {
     Ok(values)
   }
   pub fn set_many(&self, store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> Result<(), String> {
+    let res = self.set_many_ref(&store, entries, max_value_bytes);
+    drop(store);
+    res
+  }
+  fn set_many_ref(&self, store: &str, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> Result<(), String> {
     enum BatchOutcome {
       Done(Vec<KvEntry>),
       Backend { delta: BatchQuotaDelta, ops: Vec<KvBatchMutation>, put_exps: Vec<Option<Instant>> },
@@ -174,18 +179,18 @@ impl KvStore {
       }
     }
     let bucket = if resolved.iter().any(|(e, _)| e.ttl_ms != Some(0)) {
-      self.inner.get_or_create_bucket(&store)
+      self.inner.get_or_create_bucket(store)
     } else {
-      let Some(b) = self.inner.get_bucket(&store) else {
+      let Some(b) = self.inner.get_bucket(store) else {
         return Ok(());
       };
       b
     };
-    let backend = self.inner.backend_for(&store);
+    let backend = self.inner.backend_for(store);
     let _wguard = backend.as_ref().map(|_| lock(&bucket.write_mu));
     let mut effective_slot = Some(resolved);
     let plan = self.inner.retry_in_bucket_lazy(&bucket, &mut now, |g| {
-      let delta = self.inner.reserve_batch_deltas(&store, g, effective_slot.as_deref().unwrap_or(&[]))?;
+      let delta = self.inner.reserve_batch_deltas(store, g, effective_slot.as_deref().unwrap_or(&[]))?;
       let taken = effective_slot.take().unwrap_or_default();
       if backend.is_some() {
         let (cur, mut next_ver) = (self.inner.now(), g.next_version);
@@ -213,7 +218,7 @@ impl KvStore {
       (BatchOutcome::Done(displaced), _) => displaced,
       (BatchOutcome::Backend { delta, ops, put_exps }, Some(be)) => {
         if !ops.is_empty()
-          && let Err(err) = be.apply_ref(KvMutationRef::Batch { store: &store, ops: &ops })
+          && let Err(err) = be.apply_ref(KvMutationRef::Batch { store, ops: &ops })
         {
           self.inner.rollback_global(delta.net_add_keys, delta.old_bytes, delta.new_bytes);
           return Err(err);
@@ -233,7 +238,7 @@ impl KvStore {
     };
     drop(_wguard);
     drop(displaced);
-    self.maybe_auto_compact(backend.as_ref(), &store);
+    self.maybe_auto_compact(backend.as_ref(), store);
     Ok(())
   }
   pub fn delete_many(&self, store: &str, keys: &[String]) -> Result<u32, String> {

@@ -176,7 +176,7 @@ impl WasmPluginLoader {
         }
       };
       let tx = match role {
-        CompileRole::Waiter(mut rx) => match rx.wait_for(|v| v.is_some()).await {
+        CompileRole::Waiter(mut rx) => match rx.wait_for(Option::is_some).await {
           Ok(g) => match g.as_ref() {
             Some(Ok(c)) => {
               let c = c.clone();

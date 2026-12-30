@@ -132,7 +132,7 @@ pub fn manifest_canonical_digest(m: &WasmPluginManifest) -> Blake3Hash {
         SortedSet(&m.allowed_provides),
       ],
       fs_root: m.fs_root.as_deref(),
-      profile: m.profile.map(|p| p.as_str()),
+      profile: m.profile.map(crate::limits::WasmResourceProfile::as_str),
       limits: m.limits.as_ref(),
       wasi: m.wasi.as_ref(),
       config_schema: m.config_schema.as_ref().map(|s| (s.strict, CanonicalSchemaFields(&s.fields))),

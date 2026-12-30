@@ -165,7 +165,7 @@ fn extract_wasm_backtrace(err: &wasmtime::Error, limits: &WasmResourceLimits) ->
         func_index: frame.func_index(),
         module_offset: frame.module_offset(),
         source_file: sym.and_then(|s| s.file()).map(truncate_symbol),
-        source_line: sym.and_then(|s| s.line()),
+        source_line: sym.and_then(wasmtime::FrameSymbol::line),
       }
     })
     .collect()
@@ -245,19 +245,19 @@ fn classify_wasmtime_error(err: &wasmtime::Error, limits: &WasmResourceLimits, s
   WasmTrapKind::Other { detail: err.root_cause().to_string() }
 }
 struct EpochTickerEntry {
-  pub(super) engine: EngineWeak,
-  pub(super) tick_epoch: Arc<AtomicU64>,
-  pub(super) interval: Duration,
+  engine: EngineWeak,
+  tick_epoch: Arc<AtomicU64>,
+  interval: Duration,
 }
 struct EpochTickerRegistry {
-  pub(super) entries: HashMap<u64, EpochTickerEntry>,
-  pub(super) heap: BinaryHeap<Reverse<(Instant, u64)>>,
-  pub(super) next_id: u64,
-  pub(super) generation: u64,
+  entries: HashMap<u64, EpochTickerEntry>,
+  heap: BinaryHeap<Reverse<(Instant, u64)>>,
+  next_id: u64,
+  generation: u64,
 }
 struct SharedEpochTicker {
-  pub(super) registry: Mutex<EpochTickerRegistry>,
-  pub(super) notify: Condvar,
+  registry: Mutex<EpochTickerRegistry>,
+  notify: Condvar,
 }
 pub(super) struct BuiltEngineComponents {
   pub(super) engine: Engine,
@@ -486,7 +486,6 @@ impl LivePluginInstance {
     if clear_abort_callback {
       self.store.data_mut().ignore_abort = true;
     }
-    #[allow(irrefutable_let_patterns)]
     let LiveBindings::CordisPlugin(plugin_bindings) = &self.bindings else {
       return Ok(());
     };
@@ -663,14 +662,13 @@ impl LazyEventDelivery {
         let Some(env) = event_rx.recv().await else {
           break;
         };
-        let dh = match handle_cache.as_ref() {
-          Some(h) => h,
-          None => {
-            let Some(h) = handle_slot.get() else {
-              break;
-            };
-            handle_cache.insert(h)
-          }
+        let dh = if let Some(h) = handle_cache.as_ref() {
+          h
+        } else {
+          let Some(h) = handle_slot.get() else {
+            break;
+          };
+          handle_cache.insert(h)
         };
         if !dh.is_alive().await {
           break;

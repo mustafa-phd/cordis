@@ -89,9 +89,8 @@ fn map_request_trailers(rx: WasiHttpTrailersReceiver) -> TrailersFuture {
   Box::pin(async move {
     match rx.await {
       Ok(Ok(Some(raw))) if !raw.is_empty() => validate_and_convert_outgoing_trailers(raw).map(Some).map_err(|_| HttpError::protocol_error("invalid or forbidden HTTP request trailer")),
-      Ok(Ok(_)) => Ok(None),
+      Ok(Ok(_)) | Err(_) => Ok(None),
       Ok(Err(code)) => Err(HttpError::protocol_error(format!("HTTP request trailer error: {code:?}"))),
-      Err(_) => Ok(None),
     }
   })
 }
@@ -99,7 +98,7 @@ fn resolve_outbound_target(
   parsed: &Url, caller_context: &WasmRpcCallerContext, policy: &WasmHttpPolicy, wasi_http: &WasiHttpHostState, current_chain_depth: u8, lookup_local: bool,
 ) -> Result<Option<(WasmPluginHandle, u8)>, ErrorCode> {
   let local_service_name = parsed.host_str().and_then(parse_local_service_host);
-  check_target_url_policy_with_local(parsed, caller_context, policy, "HTTP", local_service_name.is_some()).map_err(map_policy_error)?;
+  check_target_url_policy_with_local(parsed, caller_context, policy, "HTTP", local_service_name.is_some()).map_err(|e| map_policy_error(&e))?;
   let Some(ref svc_name) = local_service_name.filter(|_| lookup_local) else {
     return Ok(None);
   };
@@ -139,7 +138,7 @@ struct OutboundTimeouts {
   between_bytes: Duration,
 }
 impl OutboundTimeouts {
-  fn from_opts(opts: WasiHttpRequestOptions, policy: &WasmHttpPolicy, caller: &WasmRpcCallerContext) -> Self {
+  fn from_opts(opts: &WasiHttpRequestOptions, policy: &WasmHttpPolicy, caller: &WasmRpcCallerContext) -> Self {
     let host_cap_ms = policy.max_timeout_ms.min(caller.max_outbound_http_timeout_ms()).max(1);
     let default_base_ms = policy.default_timeout_ms.clamp(1, host_cap_ms);
     let (kernel, between_bytes) = OutboundHttpTimeouts::from_wasi_ns(default_base_ms, host_cap_ms, opts.connect_timeout, opts.first_byte_timeout, opts.between_bytes_timeout);
@@ -253,12 +252,11 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
   let req_trailers: Option<TrailersFuture> = match t.req.trailers {
     None => None,
     Some(mut rx) => match rx.try_recv() {
-      Ok(Ok(None)) => None,
+      Ok(Ok(None)) | Err(oneshot::error::TryRecvError::Closed) => None,
       Ok(Ok(Some(raw))) if raw.is_empty() => None,
       Ok(Ok(Some(raw))) => Some(ready_trailers(Some(validate_and_convert_outgoing_trailers(raw)?))),
       Ok(Err(code)) if t.req.body.is_none() => return Err(code),
       Ok(Err(code)) => Some(Box::pin(async move { Err(HttpError::protocol_error(format!("HTTP request trailer error: {code:?}"))) })),
-      Err(oneshot::error::TryRecvError::Closed) => None,
       Err(oneshot::error::TryRecvError::Empty) => Some(map_request_trailers(rx)),
     },
   };
@@ -305,11 +303,11 @@ impl WasmStoreState {
       body_taken: false,
     })
   }
-  pub(super) fn http_outgoing_request_body(&mut self, self_: Resource<WasiHttpOutgoingRequest>) -> wasmtime::Result<Result<Resource<WasiHttpOutgoingBody>, ()>> {
+  pub(super) fn http_outgoing_request_body(&mut self, self_: &Resource<WasiHttpOutgoingRequest>) -> wasmtime::Result<Result<Resource<WasiHttpOutgoingBody>, ()>> {
     if !self.caller_context.has_outbound_http_capability() {
       return Err(wasmtime::Error::msg(format!("HttpRequestDenied: {}", self.caller_context.deny("outbound HTTP", "outgoing-request.body", "allowed_outbound_hosts"))));
     }
-    let (max_payload, budget, req) = (self.caller_context.max_payload_bytes(), self.wasi_http_tasks.budget().clone(), self.wasi_table.get_mut(&self_)?);
+    let (max_payload, budget, req) = (self.caller_context.max_payload_bytes(), self.wasi_http_tasks.budget().clone(), self.wasi_table.get_mut(self_)?);
     if req.body_taken {
       return Ok(Err(()));
     }
@@ -317,9 +315,9 @@ impl WasmStoreState {
     let channel = Arc::clone(req.body_channel.get_or_insert_with(|| BodyChannel::new_buffered(BodyChannelKind::Request, Some(max_payload), &budget)));
     Ok(Ok(self.push_http(WasiHttpOutgoingBody { channel, stream_taken: false, finished: false })?))
   }
-  pub(super) fn http_future_trailers_get(&mut self, self_: Resource<WasiHttpFutureTrailers>) -> FutureTrailersGetResult {
+  pub(super) fn http_future_trailers_get(&mut self, self_: &Resource<WasiHttpFutureTrailers>) -> FutureTrailersGetResult {
     let (res, budget) = {
-      let fut = self.wasi_table.get_mut(&self_)?;
+      let fut = self.wasi_table.get_mut(self_)?;
       let Some(taken) = fut.state.try_take() else {
         return Ok(None);
       };
@@ -364,9 +362,9 @@ impl WasmStoreState {
     g.close_transport(None);
     Ok(Ok(()))
   }
-  pub(super) fn http_future_incoming_response_get(&mut self, self_: Resource<WasiHttpFutureIncomingResponse>) -> FutureResponseGetResult {
+  pub(super) fn http_future_incoming_response_get(&mut self, self_: &Resource<WasiHttpFutureIncomingResponse>) -> FutureResponseGetResult {
     let res = {
-      let fut = self.wasi_table.get_mut(&self_)?;
+      let fut = self.wasi_table.get_mut(self_)?;
       let permit = &fut.permit;
       let Some(taken) = fut.state.try_take(|| {
         let _ = lock(permit).take();
@@ -425,7 +423,7 @@ impl WasmStoreState {
     let Ok(permit) = Arc::clone(self.wasi_http.outbound_semaphore()).try_acquire_owned() else {
       return Ok(Err(ErrorCode::ConnectionLimitReached));
     };
-    let timeouts = OutboundTimeouts::from_opts(opts, &policy, &self.caller_context);
+    let timeouts = OutboundTimeouts::from_opts(&opts, &policy, &self.caller_context);
     let mut request_reservation = req.string_reservation;
     let mut raw_headers = match extract_outgoing_headers(req.headers, &mut request_reservation)? {
       Ok(h) => h,

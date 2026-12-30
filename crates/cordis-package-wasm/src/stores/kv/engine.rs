@@ -27,15 +27,12 @@ impl StoreBucket {
     self.insert_entry_with_version(key, value, expires_at, None, compact_heap)
   }
   pub(super) fn insert_entry_with_version(&mut self, key: &str, value: Arc<[u8]>, expires_at: Option<Instant>, explicit_version: Option<u64>, compact_heap: bool) -> (u64, Option<KvEntry>, bool) {
-    let version = match explicit_version {
-      Some(v) => {
-        self.next_version = self.next_version.max(v);
-        v
-      }
-      None => {
-        self.next_version = self.next_version.wrapping_add(1);
-        self.next_version
-      }
+    let version = if let Some(v) = explicit_version {
+      self.next_version = self.next_version.max(v);
+      v
+    } else {
+      self.next_version = self.next_version.wrapping_add(1);
+      self.next_version
     };
     let new_bytes = key.len().saturating_add(value.len());
     if expires_at.is_none()
@@ -52,13 +49,12 @@ impl StoreBucket {
       }
       return (version, Some(displaced), old_had_ttl);
     }
-    let (shared_key, old_had_ttl) = match self.entries.get_key_value(key) {
-      Some((k, e)) => (Arc::clone(k), e.expires_at.is_some()),
-      None => {
-        let shared_key: Arc<str> = Arc::from(key);
-        self.sorted_keys.insert(Arc::clone(&shared_key));
-        (shared_key, false)
-      }
+    let (shared_key, old_had_ttl) = if let Some((k, e)) = self.entries.get_key_value(key) {
+      (Arc::clone(k), e.expires_at.is_some())
+    } else {
+      let shared_key: Arc<str> = Arc::from(key);
+      self.sorted_keys.insert(Arc::clone(&shared_key));
+      (shared_key, false)
     };
     if let Some(exp) = expires_at {
       self.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));

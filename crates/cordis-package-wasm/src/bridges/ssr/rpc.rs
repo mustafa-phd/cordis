@@ -39,6 +39,12 @@ struct SsrEntryOps<T, Resp> {
   remove: fn(&mut SsrInner, &SsrState, u64) -> Option<OwnedBridgeEntry<T>>,
   build_resp: fn(u64) -> Resp,
 }
+impl<T, Resp> Clone for SsrEntryOps<T, Resp> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+impl<T, Resp> Copy for SsrEntryOps<T, Resp> {}
 
 fn register_ssr_entry<T: 'static, Resp: serde::Serialize>(
   bridge: &SsrBridge, caller: &crate::WasmRpcCallerContext, max_bytes: usize, ops: SsrEntryOps<T, Resp>, find_dedup: impl FnOnce(&SsrInner) -> Option<u64>,
@@ -86,7 +92,7 @@ fn validate_helper_event_name(name: &str) -> Result<(), String> {
 #[cfg(feature = "bridge-template")]
 fn require_template_helper_access(caller: &crate::WasmRpcCallerContext) -> Result<(cordis_core::Scoped<cordis_template::TemplateService>, Option<Arc<str>>), String> {
   caller.check_inject_capability(cordis_template::TEMPLATE_SERVICE_NAME)?;
-  let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).ok_or_else(|| "template service is not registered".to_owned())?;
+  let svc = caller.ctx().and_then(cordis_core::Context::get_service::<cordis_template::TemplateService>).ok_or_else(|| "template service is not registered".to_owned())?;
   if caller.is_host() {
     return Ok((svc, None));
   }
@@ -167,7 +173,7 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
 }
 
 #[cfg(feature = "bridge-template")]
-fn redact_props_decode_err(err: cordis_integrity::codec::PostcardDecodeError) -> &'static str {
+fn redact_props_decode_err(err: &cordis_integrity::codec::PostcardDecodeError) -> &'static str {
   match err {
     cordis_integrity::codec::PostcardDecodeError::Postcard(_) => "template props decode error",
     cordis_integrity::codec::PostcardDecodeError::TrailingBytes { .. } => "template props trailing bytes rejected",
@@ -280,14 +286,14 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
           #[cfg(feature = "bridge-template")]
           {
             caller.check_inject_capability(cordis_template::TEMPLATE_SERVICE_NAME)?;
-            let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).ok_or_else(|| "template service is not registered".to_owned())?;
+            let svc = caller.ctx().and_then(cordis_core::Context::get_service::<cordis_template::TemplateService>).ok_or_else(|| "template service is not registered".to_owned())?;
             if !caller.is_host() && svc.resolve_intercept().namespace.is_none() { return Err("TEMPLATE_NOT_FOUND".to_owned()); }
             let props_limit = max_bytes.min(cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES);
             let props = if req.props.is_empty() {
               HashMap::new()
             } else {
               cordis_integrity::codec::decode_postcard_with_limits::<HashMap<String, cordis_template::TemplateValue>>(&req.props, props_limit, crate::wire::codec::DEFAULT_MAX_WIRE_DEPTH)
-                .map_err(|e| redact_props_decode_err(e).to_owned())?
+                .map_err(|e| redact_props_decode_err(&e).to_owned())?
             };
             struct CancelOnDrop(Arc<AtomicBool>);
             impl Drop for CancelOnDrop { fn drop(&mut self) { self.0.store(true, Ordering::Release) } }

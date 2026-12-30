@@ -195,15 +195,14 @@ impl WasmPluginHandle {
       let raced = race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), dispose_fut).await;
       self.map_race_err(stage, label, raced)?;
     }
-    let live = match popped {
-      Some(l) => l,
-      None => {
-        if let Some(dur) = timeout {
-          deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur));
-        }
-        let inst_fut = ACTIVE_PLUGIN_STACK.scope(next_stack.clone(), self.host.factory.instantiate_and_apply_with(true, wasi_overrides));
-        self.map_race_err(stage, label, race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), inst_fut).await)??
+    let live = if let Some(l) = popped {
+      l
+    } else {
+      if let Some(dur) = timeout {
+        deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur));
       }
+      let inst_fut = ACTIVE_PLUGIN_STACK.scope(next_stack.clone(), self.host.factory.instantiate_and_apply_with(true, wasi_overrides));
+      self.map_race_err(stage, label, race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), inst_fut).await)??
     };
     Ok(CheckedOutInstance { live, permit, next_stack, deadline, dispose_rx })
   }
@@ -341,16 +340,13 @@ impl WasmPluginHandle {
       return;
     }
     let mut fallback_deadline: Option<Option<tokio::time::Instant>>;
-    let (dispose_timeout, effective_dl) = match timeout {
-      Some(dur) => {
-        let dl = *deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur));
-        (Some((dur, deadline)), dl.map(|i| (dur, i)))
-      }
-      None => {
-        let dl = tokio::time::Instant::now().checked_add(FALLBACK_CHECKIN_DISPOSE_TIMEOUT);
-        fallback_deadline = Some(dl);
-        (Some((FALLBACK_CHECKIN_DISPOSE_TIMEOUT, &mut fallback_deadline)), dl.map(|i| (FALLBACK_CHECKIN_DISPOSE_TIMEOUT, i)))
-      }
+    let (dispose_timeout, effective_dl) = if let Some(dur) = timeout {
+      let dl = *deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur));
+      (Some((dur, deadline)), dl.map(|i| (dur, i)))
+    } else {
+      let dl = tokio::time::Instant::now().checked_add(FALLBACK_CHECKIN_DISPOSE_TIMEOUT);
+      fallback_deadline = Some(dl);
+      (Some((FALLBACK_CHECKIN_DISPOSE_TIMEOUT, &mut fallback_deadline)), dl.map(|i| (FALLBACK_CHECKIN_DISPOSE_TIMEOUT, i)))
     };
     let dispose_fut = async {
       for mut inst in expired_on_checkin.into_iter().chain(discarded) {
