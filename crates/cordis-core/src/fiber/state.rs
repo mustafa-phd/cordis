@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
   fmt,
   sync::{
-    Arc, RwLock,
+    Arc, RwLock, Weak,
     atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
   },
   time::Duration,
@@ -155,6 +155,8 @@ pub(crate) struct FiberInner {
   pub(super) is_root: bool,
   pub(super) root: Arc<RootState>,
   pub(crate) parent: Option<Context>,
+  pub(super) derived_root: Option<(Weak<FiberInner>, u64)>,
+  pub(super) derived_attached: AtomicBool,
   pub(super) ancestor_ids: IdPath,
   pub(super) options: FiberOptions,
   pub(super) state_bits: AtomicU8,
@@ -176,18 +178,47 @@ impl_debug! {
 }
 
 impl Fiber {
-  fn build(id: u64, is_root: bool, root: Arc<RootState>, parent: Option<Context>, ancestor_ids: IdPath, options: FiberOptions, data: FiberData) -> Self {
+  #[allow(clippy::too_many_arguments)]
+  fn build(id: u64, is_root: bool, root: Arc<RootState>, parent: Option<Context>, derived_root: Option<(Weak<FiberInner>, u64)>, ancestor_ids: IdPath, options: FiberOptions, data: FiberData) -> Self {
     let (state_bits, generation, active_tasks, settle_waiters) =
       (AtomicU8::new(data.state.encode(data.disposed, data.is_busy())), AtomicU64::new(data.generation), AtomicUsize::new(0), AtomicUsize::new(0));
     let (tasks_notify, settle_notify, data) = (Notify::new(), Notify::new(), RwLock::new(data));
-    Self { inner: Arc::new(FiberInner { id, is_root, root, parent, ancestor_ids, options, state_bits, generation, active_tasks, settle_waiters, tasks_notify, settle_notify, data }) }
+    Self {
+      inner: Arc::new(FiberInner {
+        id,
+        is_root,
+        root,
+        parent,
+        derived_root,
+        derived_attached: AtomicBool::new(false),
+        ancestor_ids,
+        options,
+        state_bits,
+        generation,
+        active_tasks,
+        settle_waiters,
+        tasks_notify,
+        settle_notify,
+        data,
+      }),
+    }
   }
   pub(crate) fn new_root(root: Arc<RootState>) -> Self {
-    Self::build(0, true, root, None, IdPath::single(0), FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() })
+    Self::build(0, true, root, None, None, IdPath::single(0), FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() })
   }
-  pub(crate) fn new_derived_root(root: Arc<RootState>) -> Self {
+  pub(crate) fn new_derived_root(root: Arc<RootState>, root_fiber: &Fiber) -> Self {
     let id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
-    Self::build(id, false, root, None, IdPath::single(0).push(id), FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() })
+    let derived_root = Some((Arc::downgrade(&root_fiber.inner), root_fiber.generation()));
+    Self::build(
+      id,
+      false,
+      root,
+      None,
+      derived_root,
+      IdPath::single(0).push(id),
+      FiberOptions::default(),
+      FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() },
+    )
   }
   pub(crate) fn new_child(root: Arc<RootState>, parent: Context, options: FiberOptions, config: AnyArc, inject: Arc<Inject>, runtime: Arc<ComponentRuntime>) -> Self {
     let id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
@@ -197,10 +228,15 @@ impl Fiber {
       false,
       root,
       Some(parent),
+      None,
       ancestor_ids,
       options,
       FiberData { state: FiberState::Pending, config: Some(config), inject: (!inject.is_empty()).then_some(inject), runtime: Some(runtime), ..Default::default() },
     )
+  }
+  #[inline]
+  pub(super) fn is_derived_root_expired(&self) -> bool {
+    self.inner.derived_root.as_ref().is_some_and(|(w, gen_id)| !self.inner.derived_attached.load(Ordering::Acquire) && w.upgrade().is_none_or(|rf| rf.generation.load(Ordering::Acquire) != *gen_id))
   }
   pub fn id(&self) -> u64 {
     self.inner.id
@@ -209,10 +245,10 @@ impl Fiber {
     self.inner.is_root
   }
   pub fn is_ready(&self) -> bool {
-    FiberState::is_ready_bits(self.inner.state_bits.load(Ordering::Acquire))
+    !self.is_derived_root_expired() && FiberState::is_ready_bits(self.inner.state_bits.load(Ordering::Acquire))
   }
   pub fn is_disposed(&self) -> bool {
-    FiberState::is_disposed_bits(self.inner.state_bits.load(Ordering::Acquire))
+    FiberState::is_disposed_bits(self.inner.state_bits.load(Ordering::Acquire)) || self.is_derived_root_expired()
   }
   #[inline(always)]
   pub(crate) fn ancestor_ids(&self) -> &IdPath {
@@ -287,6 +323,9 @@ impl Fiber {
     timeout_err_for(Some(self), phase, d)
   }
   pub fn state(&self) -> FiberState {
+    if self.is_derived_root_expired() {
+      return FiberState::Disposed;
+    }
     FiberState::decode(self.inner.state_bits.load(Ordering::Acquire))
   }
   pub(crate) fn ctx(&self) -> Context {
@@ -300,6 +339,9 @@ impl Fiber {
     Arc::ptr_eq(&self.inner.root, &other.inner.root) && self.inner.ancestor_ids.is_ancestor_of(&other.inner.ancestor_ids)
   }
   pub(crate) fn is_active_or_unloading(&self) -> bool {
+    if self.is_derived_root_expired() {
+      return false;
+    }
     let b = self.inner.state_bits.load(Ordering::Acquire);
     FiberState::is_running_bits(b) || (b & FiberState::STATE_MASK) == FiberState::Unloading as u8
   }

@@ -66,7 +66,67 @@ impl Fiber {
     }
   }
   #[inline]
+  fn mark_derived_root_disposed(&self) {
+    let mut d = write(&self.inner.data);
+    if !d.disposed || d.state != FiberState::Disposed {
+      d.disposed = true;
+      self.set_state_locked(&mut d, FiberState::Disposed);
+    }
+  }
+  #[inline]
+  pub(super) fn ensure_derived_root_attached(&self) -> Result<(), CoreError> {
+    let Some((ref root_weak, root_gen)) = self.inner.derived_root else {
+      return Ok(());
+    };
+    if self.inner.derived_attached.load(Ordering::Acquire) {
+      return Ok(());
+    }
+    self.ensure_derived_root_attached_slow(root_weak, root_gen)
+  }
+  #[cold]
+  #[inline(never)]
+  fn ensure_derived_root_attached_slow(&self, root_weak: &std::sync::Weak<super::state::FiberInner>, root_gen: u64) -> Result<(), CoreError> {
+    if FiberState::is_disposed_bits(self.inner.state_bits.load(Ordering::Acquire)) {
+      return Err(CoreError::Disposed);
+    }
+    let Some(root_inner) = root_weak.upgrade() else {
+      self.mark_derived_root_disposed();
+      return Err(CoreError::Disposed);
+    };
+    if root_inner.generation.load(Ordering::Acquire) != root_gen {
+      self.mark_derived_root_disposed();
+      return Err(CoreError::Disposed);
+    }
+    let root_fiber = Fiber { inner: root_inner };
+    let pd = {
+      let mut rd = write(&root_fiber.inner.data);
+      if rd.generation != root_gen || rd.needs_restart {
+        drop(rd);
+        self.mark_derived_root_disposed();
+        return Err(CoreError::Disposed);
+      }
+      root_fiber.push_internal_disposable(&mut rd, InternalDisposer::ChildFiber(self.clone()), Some(EffectLabel::Borrowed("fiber")))
+    };
+    let (detach, err) = {
+      let mut d = write(&self.inner.data);
+      if d.disposed || d.state == FiberState::Disposed {
+        (true, true)
+      } else if d.parent_disposer.is_some() {
+        (true, false)
+      } else {
+        d.parent_disposer = Some(pd.clone());
+        self.inner.derived_attached.store(true, Ordering::Release);
+        (false, false)
+      }
+    };
+    if detach {
+      pd.entry.detach_from_owner();
+    }
+    if err { Err(CoreError::Disposed) } else { Ok(()) }
+  }
+  #[inline]
   pub(super) fn attach_running_disposable(&self, ctx: &Context, disposer: InternalDisposer, label: EffectLabel, stale: bool) -> Result<Disposable, CoreError> {
+    self.ensure_derived_root_attached()?;
     let mut d = write(&self.inner.data);
     self.ensure_running_gen_locked(&d, ctx.generation(), stale)?;
     Ok(self.push_internal_disposable(&mut d, disposer, Some(label)))
@@ -153,6 +213,10 @@ impl Fiber {
   }
   #[inline]
   pub(crate) fn assert_running_generation(&self, g: u64) -> Result<(), CoreError> {
+    if self.is_derived_root_expired() {
+      self.mark_derived_root_disposed();
+      return Err(CoreError::Disposed);
+    }
     let b = self.inner.state_bits.load(Ordering::Acquire);
     if FiberState::is_disposed_bits(b) {
       Err(CoreError::Disposed)
@@ -249,6 +313,9 @@ impl Fiber {
     if disp { Err(CoreError::Disposed) } else { Ok(()) }
   }
   pub fn signal(&self) -> AbortSignal {
+    if self.ensure_derived_root_attached().is_err() {
+      return AbortSignal { inner: AbortInner::new(true) };
+    }
     let existing = {
       let d = read(&self.inner.data);
       if !d.is_running() { Some(AbortSignal { inner: AbortInner::new(true) }) } else { d.signal.clone() }
@@ -358,6 +425,9 @@ impl Fiber {
     if self.inner.is_root {
       return self.inner.root.runtime.spawn(fut);
     }
+    if self.ensure_derived_root_attached().is_err() {
+      return;
+    }
     let (cancel, guard) = {
       let mut d = write(&self.inner.data);
       if !d.is_running() {
@@ -371,6 +441,7 @@ impl Fiber {
     }));
   }
   pub fn task<T: Send + 'static, Fut: Future<Output = T> + Send + 'static>(&self, fut: Fut) -> Result<BoxFuture<'static, T>, CoreError> {
+    self.ensure_derived_root_attached()?;
     let guard = {
       let d = read(&self.inner.data);
       match (d.disposed || d.state == FiberState::Disposed, d.is_running()) {
@@ -401,6 +472,9 @@ impl Fiber {
     self.ctx().report_error(err);
   }
   pub fn snapshot(&self) -> FiberSnapshot {
+    if self.is_derived_root_expired() {
+      return FiberSnapshot::Disposed;
+    }
     let (state, reason, pi) = {
       let d = read(&self.inner.data);
       (d.state, d.failure.as_ref().map(ToString::to_string), (d.state == FiberState::Pending).then(|| (d.ctx.clone(), d.generation, d.inject.clone())))
@@ -424,6 +498,7 @@ impl Fiber {
     }
   }
   pub(super) fn effect_with_entry<F: FnOnce() -> Result<Arc<EffectEntry>, CoreError>>(&self, ctx: &Context, setup: F) -> Result<Disposable, CoreError> {
+    self.ensure_derived_root_attached()?;
     self.assert_running_generation(ctx.generation())?;
     let entry = setup()?;
     let stale_gen = {
@@ -669,6 +744,7 @@ impl Fiber {
     }
   }
   pub(crate) fn attach_provider(&self, ctx: &Context, svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding>, label: EffectLabel) -> Result<Disposable, CoreError> {
+    self.ensure_derived_root_attached()?;
     let (n, r, h) = (Arc::clone(&binding.name), binding.realm, binding.name_hash);
     let (inserted, disp) = {
       let mut d = write(&self.inner.data);

@@ -2,12 +2,12 @@ use super::{
   Scoped, Service, ServiceChangePayload, ServiceEvent, ValueCheckFn,
   init::{AsyncFactoryFn, LazyFactoryFn, LazySlot},
   registry::{
-    BindingChain, HopChecks, MAX_ALIAS_HOPS, NamedShard, NamedSlotLookup, OldTypedSlot, PreparedSlotLookup, RemovedTypedSlot, SVC_SHARDS, SVC_TLS_CACHE, SVC_TLS_FAST_WEAK, ServiceBinding,
-    ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsSlot, TypedEntry, provider_visible_to, prune_realm_map, svc_tls_idx, weak_alive,
+    BindingChain, CopyInlineVec, HopChecks, MAX_ALIAS_HOPS, MakeWeakFn, NamedShard, NamedSlotLookup, OldTypedSlot, PreparedSlotLookup, RemovedTypedSlot, SVC_SHARDS, SVC_TLS_CACHE, SVC_TLS_FAST_WEAK,
+    ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsSlot, TypedEntry, empty_hop_checks, provider_visible_to, prune_realm_map, svc_tls_idx, weak_alive,
   },
 };
 use crate::{
-  context::Context,
+  context::{Context, PaddedLease, tls_lease_shard},
   fiber::Fiber,
   reflect::{Inject, RealmId, resolve_admission},
   utils::{
@@ -86,17 +86,18 @@ impl ServiceRegistryInner {
   #[cold]
   #[inline(never)]
   pub(super) fn checked_resolve_hashed<T: Any + Send + Sync + 'static, R>(
-    &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, f: impl FnOnce(&AnyArc, &T) -> R,
+    &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_weak: Option<MakeWeakFn>, f: impl FnOnce(&AnyArc, &T) -> R,
   ) -> Result<R, CoreError> {
-    self.resolve_slot_hashed(ctx, name, name_hash, typed, |val, chk| Self::check_and_apply(ctx, name, val, chk, f))
+    self.resolve_slot_hashed(ctx, name, name_hash, typed, make_weak, |val, chk| Self::check_and_apply(ctx, name, val, chk, f))
   }
   pub(super) fn resolve_named_scoped<S: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64) -> Result<Scoped<S>, CoreError> {
-    self.checked_resolve_hashed::<S, _>(ctx, name, name_hash, None, |v, _| Self::to_scoped::<S>(ctx, name, v))?
+    self.checked_resolve_hashed::<S, _>(ctx, name, name_hash, None, None, |v, _| Self::to_scoped::<S>(ctx, name, v))?
   }
   #[cold]
   #[inline(never)]
   fn resolve_typed_slow<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {
-    self.checked_resolve_hashed::<S, _>(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()), |v, _| Self::to_scoped::<S>(ctx, S::NAME, v))?
+    self
+      .checked_resolve_hashed::<S, _>(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()), Some(TypedEntry::weak_lease_for::<S>), |v, _| Self::to_scoped::<S>(ctx, S::NAME, v))?
   }
   pub(crate) fn remove_contender(&self, fid: u64, keys: &[(Arc<str>, RealmId)]) {
     if self.contender_count.load(Ordering::Acquire) != 0 {
@@ -139,10 +140,10 @@ impl ServiceRegistryInner {
     let slot = &self.by_type[si];
     let cur = slot.map.load();
     let cell = cur.get(&(tid, realm))?;
-    if !cell.load().as_deref().is_some_and(|e| e.5 == bid) {
+    if !cell.load().as_deref().is_some_and(|e| e.binding_id == bid) {
       return None;
     }
-    let old_single = slot.single.load().as_deref().is_some_and(|e| e.0 == tid && e.1 == realm && e.5 == bid).then(|| slot.single.swap(None)).flatten();
+    let old_single = slot.single.load().as_deref().is_some_and(|e| e.tid == tid && e.realm == realm && e.binding_id == bid).then(|| slot.single.swap(None)).flatten();
     let old = cell.swap(None);
     slot.ver.fetch_add(1, Ordering::Release);
     Some((old, old_single))
@@ -167,7 +168,7 @@ impl ServiceRegistryInner {
     let slot = &self.by_type[si & (SVC_SHARDS - 1)];
     let ver = slot.ver.load(Ordering::Acquire);
     let sguard = slot.single.load();
-    if let Some(e) = sguard.as_deref().filter(|e| e.0 == tid && e.1 == realm) {
+    if let Some(e) = sguard.as_deref().filter(|e| e.tid == tid && e.realm == realm) {
       return Some(f(e, ver));
     }
     drop(sguard);
@@ -180,13 +181,24 @@ impl ServiceRegistryInner {
   fn lookup_typed_bucket<S: Service, R, F: FnOnce(&AnyArc, &S) -> R>(&self, ctx: &Context, si: usize, realm: RealmId, f: F) -> Result<R, F> {
     let mut f = Some(f);
     if let Some(Some(res)) = self.with_typed_entry(si, TypeId::of::<S>(), realm, |e, _| {
-      (provider_visible_to(e.2, &e.6, ctx) && (!S::HAS_CHECK || e.4.is_none() || e.3.downcast_ref::<S>().is_some_and(|s| s.check(ctx))))
-        .then(|| e.3.downcast_ref::<S>().and_then(|svc| f.take().map(|f| f(&e.3, svc))))
+      (provider_visible_to(e.provider_is_root, &e.provider, ctx) && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))))
+        .then(|| e.value.downcast_ref::<S>().and_then(|svc| f.take().map(|f| f(&e.value, svc))))
         .flatten()
     }) {
       return Ok(res);
     }
     Err(f.unwrap())
+  }
+  #[inline(always)]
+  fn lookup_typed_bucket_leased<S: Service>(&self, ctx: &Context, si: usize, realm: RealmId) -> Option<Arc<PaddedLease<Arc<S>>>> {
+    let shard = tls_lease_shard();
+    self
+      .with_typed_entry(si, TypeId::of::<S>(), realm, |e, _| {
+        (provider_visible_to(e.provider_is_root, &e.provider, ctx) && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))))
+          .then(|| e.lease_for::<S>(shard).map(Arc::clone))
+          .flatten()
+      })
+      .flatten()
   }
   #[inline(always)]
   pub(super) fn checked_resolve_typed<S: Service, R>(&self, ctx: &Context, mut f: impl FnOnce(&AnyArc, &S) -> R) -> Result<R, CoreError> {
@@ -196,37 +208,32 @@ impl ServiceRegistryInner {
         Err(orig) => f = orig,
       }
     }
-    self.checked_resolve_hashed::<S, R>(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()), f)
+    self.checked_resolve_hashed::<S, R>(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()), None, f)
   }
   #[inline(always)]
   fn to_scoped<T: Any + Send + Sync + 'static>(ctx: &Context, name: &str, v: &AnyArc) -> Result<Scoped<T>, CoreError> {
-    Arc::clone(v)
-      .downcast::<T>()
-      .map(|service| Scoped { service, use_site: ctx.clone(), caller: None })
-      .map_err(|_| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() })
+    Arc::clone(v).downcast::<T>().map(|service| Scoped::from_direct(service, ctx.clone())).map_err(|_| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() })
   }
   #[inline(always)]
   fn try_resolve_typed_fast<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
-    match self.tls_lookup::<S, Result<Arc<S>, (usize, RealmId)>>(
+    match self.tls_lookup::<S, Result<Arc<PaddedLease<Arc<S>>>, (usize, RealmId)>>(
       ctx,
       |sl, si, sf| {
         if !S::HAS_CHECK
           && (sf & SVC_TLS_FAST_WEAK) != 0
           && self.by_type[si].ver.load(Ordering::Acquire) == sl.shard_ver.get()
           && let Some(a) = sl.weak.borrow().as_ref().and_then(Weak::upgrade)
-          && let Ok(s) = a.downcast::<S>()
+          && let Ok(lease) = a.downcast::<PaddedLease<Arc<S>>>()
         {
-          Some(Ok(s))
+          Some(Ok(lease))
         } else {
           Some(Err((si, sl.realm.get())))
         }
       },
       |si| Some(Err((si, RealmId::SHARED))),
     ) {
-      Some(Ok(service)) => Some(Scoped { service, use_site: ctx.clone(), caller: None }),
-      Some(Err((si, realm))) => {
-        self.lookup_typed_bucket::<S, _, _>(ctx, si, realm, |v, _| Arc::clone(v).downcast::<S>()).ok()?.ok().map(|service| Scoped { service, use_site: ctx.clone(), caller: None })
-      }
+      Some(Ok(lease)) => Some(Scoped::from_leased(lease, ctx.clone_leased())),
+      Some(Err((si, realm))) => self.lookup_typed_bucket_leased::<S>(ctx, si, realm).map(|lease| Scoped::from_leased(lease, ctx.clone_leased())),
       None => None,
     }
   }
@@ -241,10 +248,10 @@ impl ServiceRegistryInner {
     if let Some(scoped) = self.try_resolve_typed_fast::<S>(ctx) {
       return Ok(scoped);
     }
-    self.resolve_slot_hashed_async::<S>(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>())).await
+    self.resolve_slot_hashed_async::<S>(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()), Some(TypedEntry::weak_lease_for::<S>)).await
   }
   pub(super) async fn resolve_named_scoped_async<S: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64) -> Result<Scoped<S>, CoreError> {
-    self.resolve_slot_hashed_async::<S>(ctx, name, name_hash, None).await
+    self.resolve_slot_hashed_async::<S>(ctx, name, name_hash, None, None).await
   }
   fn checks_pass(checks: &HopChecks, val: &AnyArc, ctx: &Context) -> bool {
     checks.iter().all(|f| f(val.as_ref(), ctx))
@@ -283,7 +290,9 @@ impl ServiceRegistryInner {
     &self, shard_idx: usize, cur: &NamedShard, name: &Arc<str>, realm: RealmId, typed_key: Option<TypeId>, entry: Arc<SlotEntry>,
   ) -> (Option<Arc<NamedShard>>, Option<Arc<SlotEntry>>, Option<OldTypedSlot>) {
     let old_typed = typed_key.and_then(|tid| match &entry.data {
-      SlotData::Eager(val) => Some(self.set_type_slot(shard_idx, tid, realm, Arc::new((tid, realm, entry.provider_is_root, Arc::clone(val), entry.check, entry.binding.id, entry.provider.clone())))),
+      SlotData::Eager(val) => {
+        Some(self.set_type_slot(shard_idx, tid, realm, Arc::new(TypedEntry::new(tid, realm, entry.provider_is_root, Arc::clone(val), entry.check, entry.binding.id, entry.provider.clone()))))
+      }
       _ => None,
     });
     if let Some(cell) = cur.get(name, realm) {
@@ -398,19 +407,38 @@ impl ServiceRegistryInner {
   fn resolve_alias_chain(
     &self, first_binding: &Arc<ServiceBinding>, first_check: Option<ValueCheckFn>, target: &Arc<str>, target_hash: u64, target_realm: RealmId, is_visible: impl Fn(&SlotEntry) -> bool,
   ) -> Result<(BindingChain, SlotData, HopChecks), Option<Vec<String>>> {
-    let (mut visited, mut inters, mut checks) = (vec![first_binding.id], vec![Arc::clone(first_binding)], first_check.into_iter().collect::<Vec<_>>());
+    let mut visited = CopyInlineVec::<u64, { MAX_ALIAS_HOPS + 1 }>::new(0);
+    visited.push(first_binding.id);
+    let mut inters: [Option<Arc<ServiceBinding>>; MAX_ALIAS_HOPS] = [const { None }; MAX_ALIAS_HOPS];
+    inters[0] = Some(Arc::clone(first_binding));
+    let mut inter_len: u8 = 1;
+    let mut checks = empty_hop_checks();
+    if let Some(c) = first_check {
+      checks.push(c);
+    }
     match self.walk_alias_hops((Arc::clone(target), target_hash, target_realm), |_hop, cn, e| {
       if !is_visible(e) {
         return Break(Err(None));
-      } else if visited.contains(&e.binding.id) {
+      } else if visited.as_slice().contains(&e.binding.id) {
         return Break(Err(Some(vec![first_binding.name.as_ref().to_owned(), cn.to_owned()])));
       }
       visited.push(e.binding.id);
-      checks.extend(e.check);
+      if let Some(c) = e.check {
+        checks.push(c);
+      }
       if matches!(e.data, SlotData::Alias { .. }) {
-        (inters.push(Arc::clone(&e.binding)), Continue(())).1
+        let idx = inter_len as usize;
+        if idx < MAX_ALIAS_HOPS {
+          inters[idx] = Some(Arc::clone(&e.binding));
+          inter_len += 1;
+        }
+        Continue(())
       } else {
-        Break(Ok((BindingChain { terminal: Arc::clone(&e.binding), intermediates: inters.clone() }, e.data.clone(), checks.clone())))
+        let mut out_inters: [Option<Arc<ServiceBinding>>; MAX_ALIAS_HOPS] = [const { None }; MAX_ALIAS_HOPS];
+        for (dst, src) in out_inters.iter_mut().zip(inters.iter_mut()).take(inter_len as usize) {
+          *dst = src.take();
+        }
+        Break(Ok((BindingChain { terminal: Arc::clone(&e.binding), intermediates: out_inters, inter_len }, e.data.clone(), checks)))
       }
     }) {
       Ok(res) => res,
@@ -421,14 +449,14 @@ impl ServiceRegistryInner {
   #[inline]
   fn populate_tls_cache(&self, l: SlotLookup<'_>, tid: TypeId, shard_idx: usize, fast_weak: Option<(u64, Weak<dyn Any + Send + Sync>)>) {
     _ = SVC_TLS_CACHE.try_with(|c| {
-      let sl = &c[svc_tls_idx(self.id, l.1, l.4)];
+      let sl = &c[svc_tls_idx(self.id, l.1, l.5)];
       sl.reg_id.set(self.id);
-      sl.iso_id.set(l.4);
+      sl.iso_id.set(l.5);
       sl.tid.set(tid);
-      sl.realm.set(l.3);
-      sl.adm_fiber_id.set(l.5.0);
-      sl.adm_ep_tag.set(l.5.1 ^ l.5.2.rotate_left(32));
-      let base = (shard_idx as u32) | ((l.5.3 as u32) << 31);
+      sl.realm.set(l.4);
+      sl.adm_fiber_id.set(l.6.0);
+      sl.adm_ep_tag.set(l.6.1 ^ l.6.2.rotate_left(32));
+      let base = (shard_idx as u32) | ((l.6.3 as u32) << 31);
       let (flags, w) = fast_weak.map_or((base, None), |(ver, w)| (sl.shard_ver.set(ver), (base | SVC_TLS_FAST_WEAK, Some(w))).1);
       *sl.weak.borrow_mut() = w;
       sl.shard_and_flags.set(flags);
@@ -493,19 +521,19 @@ impl ServiceRegistryInner {
   #[inline(always)]
   fn lookup_typed_and_cache(&self, ctx: &Context, si: usize, l: SlotLookup<'_>) -> Option<Option<(AnyArc, Option<ValueCheckFn>)>> {
     let tid = l.2?;
-    self.with_typed_entry(si, tid, l.3, |e, ver| {
-      if !provider_visible_to(e.2, &e.6, ctx) {
+    self.with_typed_entry(si, tid, l.4, |e, ver| {
+      if !provider_visible_to(e.provider_is_root, &e.provider, ctx) {
         return None;
       }
-      let fast_weak = (e.2 && e.4.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver).then(|| (ver, Arc::downgrade(&e.3)));
+      let fast_weak = (e.provider_is_root && e.check.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver).then(|| l.3.and_then(|mk| mk(e, tls_lease_shard())).map(|w| (ver, w))).flatten();
       self.populate_tls_cache(l, tid, si, fast_weak);
-      Some((Arc::clone(&e.3), e.4))
+      Some((Arc::clone(&e.value), e.check))
     })
   }
   #[inline]
   fn cache_slow_typed(&self, si: usize, l: SlotLookup<'_>, typed_key: Option<TypeId>, slow_alias: Option<bool>) {
     if let Some(via_alias) = slow_alias
-      && let Some(tid) = l.2.filter(|&t| typed_key == Some(t) && (!via_alias || self.by_type[si].map.load().get(&(t, l.3)).is_some_and(|c| c.load().is_some())))
+      && let Some(tid) = l.2.filter(|&t| typed_key == Some(t) && (!via_alias || self.by_type[si].map.load().get(&(t, l.4)).is_some_and(|c| c.load().is_some())))
     {
       self.populate_tls_cache(l, tid, si, None);
     }
@@ -527,7 +555,12 @@ impl ServiceRegistryInner {
     let miss = || CoreError::NotProvided(name.to_owned());
     let chain = af.and_then(|af| read(&af.inner.data).dependencies.get(name, realm).cloned()).ok_or_else(miss)?;
     let bound = Arc::clone(chain.terminal());
-    let checks: HopChecks = chain.iter().filter_map(|hop| read(&hop.val).2).collect();
+    let mut checks = empty_hop_checks();
+    for hop in chain.iter() {
+      if let Some(c) = read(&hop.val).2 {
+        checks.push(c);
+      }
+    }
     let slot = match &read(&bound.val).0 {
       SlotData::Alias { .. } => return Err(miss()),
       other => other.clone(),
@@ -536,13 +569,13 @@ impl ServiceRegistryInner {
   }
   #[inline]
   fn with_slot_and_cache<R>(&self, ctx: &Context, l: SlotLookup<'_>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>) -> Result<Option<R>, CoreError> {
-    let si = self.shard_idx(l.1, l.3);
+    let si = self.shard_idx(l.1, l.4);
     if let Some(hit) = self.lookup_typed_and_cache(ctx, si, l) {
       return hit.map(|(val, chk)| f(&val, chk)).transpose();
     }
     self.resolve_named_slot(
       ctx,
-      NamedSlotLookup { shard_idx: si, name: l.0, realm: l.3, allow_unmaterialized_lazy: false },
+      NamedSlotLookup { shard_idx: si, name: l.0, realm: l.4, allow_unmaterialized_lazy: false },
       |e| provider_visible_to(e.provider_is_root, &e.provider, ctx),
       |_, _, val, chk, typed_key, slow_alias| {
         self.cache_slow_typed(si, l, typed_key, slow_alias);
@@ -551,11 +584,13 @@ impl ServiceRegistryInner {
     )
   }
   #[inline]
-  fn resolve_slot_hashed<R>(&self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>) -> Result<R, CoreError> {
+  fn resolve_slot_hashed<R>(
+    &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_weak: Option<MakeWeakFn>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>,
+  ) -> Result<R, CoreError> {
     let (realm, tls_meta, af) = self.prepare_slot_lookup(ctx, name, name_hash)?;
     let miss = || CoreError::NotProvided(name.to_owned());
     let mut f = Some(f);
-    if let Some(res) = self.with_slot_and_cache(ctx, (name, name_hash, typed, realm, ctx.inner.isolate_id, tls_meta), |val, chk| f.take().ok_or_else(miss)?(val, chk))? {
+    if let Some(res) = self.with_slot_and_cache(ctx, (name, name_hash, typed, make_weak, realm, ctx.inner.isolate_id, tls_meta), |val, chk| f.take().ok_or_else(miss)?(val, chk))? {
       return Ok(res);
     }
     let (bound, slot, checks) = Self::resolve_bound_dep(af.as_ref(), name, realm)?;
@@ -576,13 +611,15 @@ impl ServiceRegistryInner {
       ),
       other => {
         let slow_alias = matches!(other, SlotData::Lazy(_) | SlotData::AsyncLazy(_)).then_some(false);
-        Ok(Some((binding, other, Vec::new(), check, typed_key, slow_alias)))
+        Ok(Some((binding, other, empty_hop_checks(), check, typed_key, slow_alias)))
       }
     }
   }
-  async fn resolve_slot_hashed_async<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>) -> Result<Scoped<T>, CoreError> {
+  async fn resolve_slot_hashed_async<T: Any + Send + Sync + 'static>(
+    &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_weak: Option<MakeWeakFn>,
+  ) -> Result<Scoped<T>, CoreError> {
     let (realm, tls_meta, af_opt) = self.prepare_slot_lookup(ctx, name, name_hash)?;
-    let (miss, l) = (|| CoreError::NotProvided(name.to_owned()), (name, name_hash, typed, realm, ctx.inner.isolate_id, tls_meta));
+    let (miss, l) = (|| CoreError::NotProvided(name.to_owned()), (name, name_hash, typed, make_weak, realm, ctx.inner.isolate_id, tls_meta));
     let si = self.shard_idx(name_hash, realm);
     let to_scoped = |val: &AnyArc, chk| Self::check_and_apply::<T, _>(ctx, name, val, chk, |v, _| Self::to_scoped::<T>(ctx, name, v))?;
     if let Some(Some((val, chk))) = self.lookup_typed_and_cache(ctx, si, l) {

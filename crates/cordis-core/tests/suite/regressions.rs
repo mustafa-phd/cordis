@@ -1,0 +1,581 @@
+use std::sync::{
+  Arc, Barrier, Mutex,
+  atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+use cordis_core::{AsyncCascadeMode, Component, Context, CoreError, EffectOutput, EventOptions, FiberSnapshot, FiberState, MutSyncMode, RealmId, Service};
+
+cordis_core::event_key!(RegSyncEv => "reg/sync", u64);
+cordis_core::event_key!(RegMutEv => "reg/mut", MutSyncMode, u64);
+cordis_core::event_key!(RegCascadeEv => "reg/cascade", AsyncCascadeMode, u64, u64);
+cordis_core::event_key!(RegWildA => "wreg/a", u64);
+cordis_core::event_key!(RegWildB => "wreg/b", u64);
+
+struct RegSvc {
+  val: u64,
+  dropped: Option<Arc<AtomicUsize>>,
+}
+impl Drop for RegSvc {
+  fn drop(&mut self) {
+    if let Some(d) = &self.dropped {
+      d.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+}
+cordis_core::impl_service!(RegSvc => "reg-svc");
+
+struct ScopedTrackerSvc;
+cordis_core::impl_service!(ScopedTrackerSvc => "reg-scoped-tracker");
+
+struct AliasTargetSvc(u64);
+cordis_core::impl_service!(AliasTargetSvc => "reg-alias-target");
+
+#[tokio::test]
+async fn derived_root_disposes_resources_on_root_dispose() {
+  let root = Context::new();
+  let dispose_hits = Arc::new(AtomicUsize::new(0));
+  let listener_hits = Arc::new(AtomicUsize::new(0));
+
+  let d_scope = root.with_child_scope();
+  let d_iso = root.isolate::<RegSvc>(Some(RealmId::new()));
+  let d_named = root.isolate_named("custom-iso", Some(RealmId::new()));
+  let d_batch = root.isolate_named_batch([("batch-a", Some(RealmId::new()))]);
+
+  let dh_scoped = Arc::clone(&dispose_hits);
+  let _scoped_prov = root
+    .provide_scoped::<ScopedTrackerSvc, _>(move |exec_ctx| {
+      let dh = Arc::clone(&dh_scoped);
+      exec_ctx.on_dispose(move || {
+        dh.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })?;
+      Ok(Arc::new(ScopedTrackerSvc))
+    })
+    .unwrap();
+  let _ = d_scope.service::<ScopedTrackerSvc>().unwrap();
+
+  for ctx in [&d_scope, &d_iso, &d_named, &d_batch] {
+    let dh = Arc::clone(&dispose_hits);
+    ctx
+      .on_dispose(move || {
+        dh.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })
+      .unwrap();
+    let lh = Arc::clone(&listener_hits);
+    ctx
+      .on_default::<RegSyncEv, _>(move |_| {
+        lh.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })
+      .unwrap();
+  }
+
+  let svc_dropped = Arc::new(AtomicUsize::new(0));
+  d_iso.provide(Arc::new(RegSvc { val: 42, dropped: Some(Arc::clone(&svc_dropped)) })).unwrap();
+  assert_eq!(d_iso.service::<RegSvc>().unwrap().val, 42);
+
+  let child_disposed = Arc::new(AtomicBool::new(false));
+  let cd = Arc::clone(&child_disposed);
+  let child_fiber = d_named
+    .use_component(Component::new(move |_| {
+      let cd = Arc::clone(&cd);
+      Ok(EffectOutput::sync(move || {
+        cd.store(true, Ordering::SeqCst);
+        Ok(())
+      }))
+    }))
+    .unwrap();
+  child_fiber.await_active().await.unwrap();
+
+  let task_fut = d_batch.fiber().task(async { 7usize }).unwrap();
+  assert_eq!(task_fut.await, 7);
+
+  root.emit::<RegSyncEv>(&1).unwrap();
+  assert_eq!(listener_hits.load(Ordering::SeqCst), 3);
+  d_scope.emit::<RegSyncEv>(&1).unwrap();
+  assert_eq!(listener_hits.load(Ordering::SeqCst), 7);
+
+  root.fiber().dispose().await.unwrap();
+
+  assert_eq!(dispose_hits.load(Ordering::SeqCst), 5, "all 4 derived roots + scoped_exec_ctx must run on_dispose");
+  assert!(child_disposed.load(Ordering::SeqCst), "child component on derived root must be disposed");
+  assert_eq!(svc_dropped.load(Ordering::SeqCst), 1, "service provided on derived root must be dropped");
+  assert!(d_iso.service::<RegSvc>().is_err());
+
+  for ctx in [&d_scope, &d_iso, &d_named, &d_batch] {
+    assert!(ctx.fiber().is_disposed());
+    assert_eq!(ctx.fiber().state(), FiberState::Disposed);
+  }
+  assert!(child_fiber.is_disposed());
+
+  listener_hits.store(0, Ordering::SeqCst);
+  root.emit::<RegSyncEv>(&2).unwrap();
+  d_scope.emit::<RegSyncEv>(&2).unwrap();
+  assert_eq!(listener_hits.load(Ordering::SeqCst), 0, "all derived listeners must be removed on root dispose");
+}
+
+#[tokio::test]
+async fn unattached_derived_root_expires_on_root_dispose_and_rejects_registrations() {
+  let root = Context::new();
+  let unused_scope = root.with_child_scope();
+  let unused_iso = root.isolate::<RegSvc>(Some(RealmId::new()));
+
+  assert!(!unused_scope.fiber().is_disposed());
+  assert_eq!(unused_scope.fiber().state(), FiberState::Active);
+
+  root.fiber().dispose().await.unwrap();
+
+  for ctx in [&unused_scope, &unused_iso] {
+    assert!(ctx.fiber().is_disposed());
+    assert_eq!(ctx.fiber().state(), FiberState::Disposed);
+    assert_eq!(ctx.fiber().snapshot(), FiberSnapshot::Disposed);
+    assert!(matches!(ctx.on_dispose(|| Ok(())), Err(CoreError::Disposed)));
+    assert!(matches!(ctx.on_default::<RegSyncEv, _>(|_| Ok(())), Err(CoreError::Disposed)));
+    assert!(matches!(ctx.effect(|| Ok(EffectOutput::None), Some("e")), Err(CoreError::Disposed)));
+    assert!(matches!(ctx.provide(Arc::new(RegSvc { val: 1, dropped: None })), Err(CoreError::Disposed)));
+    assert!(matches!(ctx.fiber().task(async {}), Err(CoreError::Disposed)));
+    assert!(ctx.fiber().signal().is_aborted());
+  }
+
+  // New derived contexts created after root restart work normally.
+  let fresh = root.with_child_scope();
+  assert!(!fresh.fiber().is_disposed());
+  let ran = Arc::new(AtomicBool::new(false));
+  let r = Arc::clone(&ran);
+  fresh
+    .on_dispose(move || {
+      r.store(true, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  root.fiber().dispose().await.unwrap();
+  assert!(ran.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn unused_derived_root_contexts_do_not_leak_and_explicit_dispose_is_isolated() {
+  let root = Context::new();
+  for i in 0..2_000u32 {
+    let _ephemeral_scope = root.with_child_scope();
+    let _ephemeral_iso = root.isolate_named(format!("ephemeral-{i}"), Some(RealmId::new()));
+  }
+
+  let sib_a = root.with_child_scope();
+  let sib_b = root.with_child_scope();
+  let a_disposed = Arc::new(AtomicBool::new(false));
+  let b_disposed = Arc::new(AtomicBool::new(false));
+  let (ad, bd) = (Arc::clone(&a_disposed), Arc::clone(&b_disposed));
+  sib_a
+    .on_dispose(move || {
+      ad.store(true, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  sib_b
+    .on_dispose(move || {
+      bd.store(true, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+
+  sib_a.fiber().dispose().await.unwrap();
+  assert!(a_disposed.load(Ordering::SeqCst));
+  assert!(sib_a.fiber().is_disposed());
+  assert!(!b_disposed.load(Ordering::SeqCst));
+  assert!(!sib_b.fiber().is_disposed());
+  assert!(!root.fiber().is_disposed());
+
+  root.fiber().dispose().await.unwrap();
+  assert!(b_disposed.load(Ordering::SeqCst));
+  assert!(sib_b.fiber().is_disposed());
+}
+
+#[test]
+fn sync_and_mut_sync_two_listener_and_50_listener_fast_paths() {
+  // 1-listener emit_mut propagation stop
+  {
+    let root = Context::new();
+    let _d = root
+      .on_mut_default::<RegMutEv, _>(|p, c| {
+        *p += 10;
+        c.stop_propagation();
+        Ok(())
+      })
+      .unwrap();
+    let mut val = 5;
+    assert!(root.emit_mut::<RegMutEv>(&mut val).unwrap());
+    assert_eq!(val, 15);
+  }
+
+  // 2-listener emit_mut propagation stop on first skips second
+  {
+    let root = Context::new();
+    let second_ran = Arc::new(AtomicBool::new(false));
+    let sr = Arc::clone(&second_ran);
+    let _d1 = root
+      .on_mut::<RegMutEv, _>(
+        |p, c| {
+          *p += 1;
+          c.stop_propagation();
+          Ok(())
+        },
+        EventOptions::priority(1),
+      )
+      .unwrap();
+    let _d2 = root
+      .on_mut::<RegMutEv, _>(
+        move |p, _| {
+          sr.store(true, Ordering::SeqCst);
+          *p += 100;
+          Ok(())
+        },
+        EventOptions::priority(2),
+      )
+      .unwrap();
+    let mut val = 0;
+    assert!(root.emit_mut::<RegMutEv>(&mut val).unwrap());
+    assert_eq!(val, 1);
+    assert!(!second_ran.load(Ordering::SeqCst));
+  }
+
+  // 2-listener sync emit: mid-dispatch disposal of listener 2 by listener 1
+  {
+    let root = Context::new();
+    let d2_slot: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+    let d2_cl = Arc::clone(&d2_slot);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h1 = Arc::clone(&hits);
+    let h2 = Arc::clone(&hits);
+    let _d1 = root
+      .on::<RegSyncEv, _>(
+        move |_| {
+          h1.fetch_add(1, Ordering::SeqCst);
+          if let Some(d) = d2_cl.lock().unwrap().take() {
+            d.dispose_sync().unwrap();
+          }
+          Ok(())
+        },
+        EventOptions::priority(1),
+      )
+      .unwrap();
+    let d2 = root
+      .on::<RegSyncEv, _>(
+        move |_| {
+          h2.fetch_add(10, Ordering::SeqCst);
+          Ok(())
+        },
+        EventOptions::priority(2),
+      )
+      .unwrap();
+    *d2_slot.lock().unwrap() = Some(d2);
+    root.emit::<RegSyncEv>(&1).unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "disposed 2nd listener must not run");
+  }
+
+  // 2-listener sync emit: panic in listener 1 still runs listener 2 and aggregates errors
+  {
+    let root = Context::new();
+    let h2 = Arc::new(AtomicUsize::new(0));
+    let h2_cl = Arc::clone(&h2);
+    let _d1 = root.on::<RegSyncEv, _>(|_| panic!("boom-first"), EventOptions::priority(1)).unwrap();
+    let _d2 = root
+      .on::<RegSyncEv, _>(
+        move |_| {
+          h2_cl.fetch_add(1, Ordering::SeqCst);
+          Err(CoreError::custom("err-second"))
+        },
+        EventOptions::priority(2),
+      )
+      .unwrap();
+    let err = root.emit::<RegSyncEv>(&1).unwrap_err();
+    assert_eq!(h2.load(Ordering::SeqCst), 1);
+    assert_eq!(err.errors.len(), 2);
+    assert!(err.errors[0].contains("boom-first"));
+    assert!(err.errors[1].contains("err-second"));
+  }
+
+  // 50-listener sync emit: mid-dispatch disposal + panic recovery + AggregateError
+  {
+    let root = Context::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let victim_slot: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+    let mut handles = Vec::new();
+    for i in 0..50usize {
+      let h = Arc::clone(&hits);
+      let vs = Arc::clone(&victim_slot);
+      let d = root
+        .on::<RegSyncEv, _>(
+          move |_| {
+            h.fetch_add(1, Ordering::SeqCst);
+            if i == 10
+              && let Some(v) = vs.lock().unwrap().take()
+            {
+              v.dispose_sync().unwrap();
+            }
+            if i == 25 {
+              panic!("panic-25");
+            }
+            Ok(())
+          },
+          EventOptions::priority(i as i32),
+        )
+        .unwrap();
+      if i == 40 {
+        *victim_slot.lock().unwrap() = Some(d);
+      } else {
+        handles.push(d);
+      }
+    }
+    let err = root.emit::<RegSyncEv>(&7).unwrap_err();
+    assert_eq!(hits.load(Ordering::SeqCst), 49, "victim #40 skipped, all other 49 ran");
+    assert_eq!(err.errors.len(), 1);
+    assert!(err.errors[0].contains("panic-25"));
+  }
+}
+
+#[tokio::test]
+async fn sharded_service_lookup_8t_concurrent_immediate_drop_and_send_sync() {
+  let root = Context::new();
+  let dropped_v1 = Arc::new(AtomicUsize::new(0));
+  let dropped_v2 = Arc::new(AtomicUsize::new(0));
+  let disp = root.provide(Arc::new(RegSvc { val: 100, dropped: Some(Arc::clone(&dropped_v1)) })).unwrap();
+
+  let mut leaf = root.clone();
+  for depth in 0..8 {
+    let mut comp = Component::new(|_| Ok(EffectOutput::None)).with_name(format!("ShardedDepth{depth}"));
+    if depth == 7 {
+      comp = comp.with_inject([RegSvc::NAME]);
+    }
+    let f = leaf.use_component(comp).unwrap();
+    f.await_active().await.unwrap();
+    leaf = root.fiber_context(&f).unwrap();
+  }
+
+  let barrier = Arc::new(Barrier::new(8));
+  let mut threads = Vec::new();
+  for _ in 0..8 {
+    let (r, l, b) = (root.clone(), leaf.clone(), Arc::clone(&barrier));
+    threads.push(std::thread::spawn(move || {
+      b.wait();
+      for _ in 0..5_000 {
+        assert_eq!(r.service::<RegSvc>().unwrap().val, 100);
+        assert_eq!(l.service::<RegSvc>().unwrap().val, 100);
+      }
+    }));
+  }
+  for t in threads {
+    t.join().unwrap();
+  }
+
+  // Cross-task Send + Sync check on Scoped<RegSvc>
+  let scoped = root.service::<RegSvc>().unwrap();
+  let task_val = tokio::spawn(async move {
+    let cloned = scoped.clone();
+    assert_eq!(cloned.inner().val, 100);
+    assert_eq!(cloned.caller().runtime_id(), scoped.caller().runtime_id());
+    cloned.into_inner().val
+  })
+  .await
+  .unwrap();
+  assert_eq!(task_val, 100);
+
+  // Replacement immediately drops v1 and invalidates TLS caches.
+  root.set_service(Arc::new(RegSvc { val: 200, dropped: Some(Arc::clone(&dropped_v2)) })).unwrap();
+  assert_eq!(dropped_v1.load(Ordering::SeqCst), 1, "replaced service must drop immediately");
+  assert_eq!(root.service::<RegSvc>().unwrap().val, 200);
+  assert_eq!(leaf.service::<RegSvc>().unwrap().val, 200);
+
+  disp.dispose().await.unwrap();
+  assert_eq!(dropped_v2.load(Ordering::SeqCst), 1, "disposed service must drop immediately");
+  assert!(root.service::<RegSvc>().is_err());
+}
+
+#[tokio::test]
+async fn eight_hop_alias_chain_inline_resolution_and_fiber_reevaluation() {
+  let root = Context::new();
+  let _target = root.provide(Arc::new(AliasTargetSvc(77))).unwrap();
+  let mut aliases = Vec::new();
+  let mut prev = AliasTargetSvc::NAME.to_owned();
+  for hop in (0..8).rev() {
+    let name = format!("alias-hop-{hop}");
+    aliases.push(root.provide_named_alias(&name, &prev).unwrap());
+    prev = name;
+  }
+
+  let apply_count = Arc::new(AtomicUsize::new(0));
+  let ac = Arc::clone(&apply_count);
+  let consumer = root
+    .use_component(
+      Component::new(move |ctx| {
+        let svc = ctx.service_named::<AliasTargetSvc>("alias-hop-0")?;
+        assert_eq!(svc.0, 77);
+        ac.fetch_add(1, Ordering::SeqCst);
+        Ok(EffectOutput::None)
+      })
+      .with_inject(["alias-hop-0"]),
+    )
+    .unwrap();
+  consumer.await_active().await.unwrap();
+  assert_eq!(apply_count.load(Ordering::SeqCst), 1);
+
+  // Dispose an intermediate hop (alias-hop-4) -> consumer transitions to Pending; re-provide -> re-applies.
+  let mid_disp = aliases.remove(3);
+  mid_disp.dispose().await.unwrap();
+  assert_eq!(consumer.settle().await.state(), FiberState::Pending);
+
+  let _restored = root.provide_named_alias("alias-hop-4", "alias-hop-5").unwrap();
+  consumer.await_active().await.unwrap();
+  assert_eq!(apply_count.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn wildcard_concurrent_warmup_epoch_invalidation_and_zero_pattern_churn() {
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+
+  // 0-pattern churn: register and dispose a single wildcard pattern repeatedly.
+  for i in 0..200u64 {
+    let h = Arc::clone(&hits);
+    let d = root
+      .on_pattern_default("wreg/*", move |_| {
+        h.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      })
+      .unwrap();
+    root.emit::<RegWildA>(&i).unwrap();
+    d.dispose_sync().unwrap();
+    root.emit::<RegWildA>(&i).unwrap();
+  }
+  assert_eq!(hits.load(Ordering::SeqCst), 200);
+
+  // Concurrent warmup + epoch invalidation across threads.
+  let h = Arc::clone(&hits);
+  let d_main = root
+    .on_pattern_default("wreg/*", move |_| {
+      h.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  let barrier = Arc::new(Barrier::new(5));
+  let mut threads = Vec::new();
+  for t in 0..4 {
+    let (r, b) = (root.clone(), Arc::clone(&barrier));
+    threads.push(std::thread::spawn(move || {
+      b.wait();
+      for i in 0..500u64 {
+        if (i + t) % 2 == 0 {
+          r.emit::<RegWildA>(&i).unwrap();
+        } else {
+          r.emit::<RegWildB>(&i).unwrap();
+        }
+      }
+    }));
+  }
+  let (r_mut, b_mut) = (root.clone(), Arc::clone(&barrier));
+  threads.push(std::thread::spawn(move || {
+    b_mut.wait();
+    for _ in 0..50 {
+      let d = r_mut.on_pattern_default("wreg/**", |_| Ok(())).unwrap();
+      d.dispose_sync().unwrap();
+    }
+  }));
+  for th in threads {
+    th.join().unwrap();
+  }
+  d_main.dispose_sync().unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 2_200);
+}
+
+#[tokio::test]
+async fn cascade_async_1_2_3_layers_double_next_mid_dispose_and_scope_filtering() {
+  // 2-layer inline fast path: ordering + double next() rejection
+  {
+    let root = Context::new();
+    let _d1 = root
+      .on_cascade_async::<RegCascadeEv, _>(
+        |p, next| {
+          Box::pin(async move {
+            let v = next().await?;
+            let dup = next().await;
+            assert!(dup.is_err(), "duplicate next() must be rejected on layer 0");
+            Ok(v * 10 + *p)
+          })
+        },
+        EventOptions::priority(1),
+      )
+      .unwrap();
+    let _d2 = root
+      .on_cascade_async::<RegCascadeEv, _>(
+        |p, next| {
+          Box::pin(async move {
+            let v = next().await?;
+            let dup = next().await;
+            assert!(dup.is_err(), "duplicate next() must be rejected on layer 1");
+            Ok(v + *p)
+          })
+        },
+        EventOptions::priority(2),
+      )
+      .unwrap();
+    let res = root.cascade_async::<RegCascadeEv, _>(Arc::new(2), || Box::pin(std::future::ready(Ok(5)))).await.unwrap();
+    assert_eq!(res, (5 + 2) * 10 + 2);
+  }
+
+  // 2-layer mid-cascade disposal: layer 0 disposes layer 1 before calling next()
+  {
+    let root = Context::new();
+    let d2_slot: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+    let d2_cl = Arc::clone(&d2_slot);
+    let _d1 = root
+      .on_cascade_async::<RegCascadeEv, _>(
+        move |_, next| {
+          let d2_cl = Arc::clone(&d2_cl);
+          Box::pin(async move {
+            if let Some(d) = d2_cl.lock().unwrap().take() {
+              d.dispose_sync().unwrap();
+            }
+            next().await
+          })
+        },
+        EventOptions::priority(1),
+      )
+      .unwrap();
+    let d2 = root
+      .on_cascade_async::<RegCascadeEv, _>(
+        |_, next| {
+          Box::pin(async move {
+            let v = next().await?;
+            Ok(v + 999)
+          })
+        },
+        EventOptions::priority(2),
+      )
+      .unwrap();
+    *d2_slot.lock().unwrap() = Some(d2);
+    let res = root.cascade_async::<RegCascadeEv, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(42)))).await.unwrap();
+    assert_eq!(res, 42, "disposed layer 1 must be skipped");
+  }
+
+  // 2-layer scope filtering: only child-scoped listener matches child emit, root emit skips child listener
+  {
+    let root = Context::new();
+    let child = root.with_child_scope();
+    let _d_root = root.on_cascade_async::<RegCascadeEv, _>(|_, next| Box::pin(async move { Ok(next().await? + 1) }), EventOptions::priority(1)).unwrap();
+    let _d_child = child.on_cascade_async::<RegCascadeEv, _>(|_, next| Box::pin(async move { Ok(next().await? + 10) }), EventOptions::priority(2)).unwrap();
+    let r_root = root.cascade_async::<RegCascadeEv, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(100)))).await.unwrap();
+    let r_child = child.cascade_async::<RegCascadeEv, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(100)))).await.unwrap();
+    assert_eq!(r_root, 101);
+    assert_eq!(r_child, 111);
+  }
+
+  // 3-layer cascade_async with owned Arc::try_unwrap fallback
+  {
+    let root = Context::new();
+    for p in 1..=3 {
+      let _ = root.on_cascade_async::<RegCascadeEv, _>(move |_, next| Box::pin(async move { Ok(next().await? + p) }), EventOptions::priority(p as i32)).unwrap();
+    }
+    let res = root.cascade_async::<RegCascadeEv, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(10)))).await.unwrap();
+    assert_eq!(res, 16);
+  }
+}

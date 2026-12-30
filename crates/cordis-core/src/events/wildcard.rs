@@ -3,12 +3,15 @@ use super::{
   store::{HookEntry, HookSlot, TopicBucket, TopicBuckets, bump_even_version},
   types::{EVENT_SHARDS, MAX_WILD_CACHE_PER_SHARD, MAX_WILDCARD_MULTI_SEGMENTS, MAX_WILDCARD_PATTERN_BYTES, MAX_WILDCARD_SEGMENTS, WILD_PREFIX_SHARDS},
 };
-use crate::utils::{CachePadded, CoreError, DirtyKeys, EffectLabel, FastMap, SingleOrMap, hash_str_const, lock::lock};
-use arc_swap::{ArcSwap, ArcSwapOption};
+use crate::utils::{
+  CachePadded, CoreError, DirtyKeys, EffectLabel, FastMap, SingleOrMap, hash_str_const,
+  lock::{lock, read, write},
+};
+use arc_swap::ArcSwapOption;
 use std::{
   hash::Hash,
   sync::{
-    Arc, LazyLock, Mutex,
+    Arc, LazyLock, Mutex, RwLock,
     atomic::{AtomicU64, AtomicUsize, Ordering},
   },
 };
@@ -233,25 +236,23 @@ pub(super) struct WildResolveShard {
   pub(crate) epoch: u64,
   pub(crate) entries: FastMap<Arc<str>, Option<WildHooks>>,
 }
-pub(super) static EMPTY_WILD_RESOLVE: LazyLock<Arc<WildResolveShard>> = LazyLock::new(|| Arc::new(WildResolveShard { epoch: 0, entries: FastMap::default() }));
 
 pub(super) struct WildCacheShard {
-  pub(crate) snap: ArcSwap<WildResolveShard>,
-  pub(crate) mu: Mutex<()>,
+  pub(crate) inner: RwLock<WildResolveShard>,
 }
 impl Default for WildCacheShard {
   fn default() -> Self {
-    Self { snap: ArcSwap::new(Arc::clone(&EMPTY_WILD_RESOLVE)), mu: Mutex::new(()) }
+    Self { inner: RwLock::new(WildResolveShard { epoch: 0, entries: FastMap::default() }) }
   }
 }
 
 pub(super) struct WildIndexState {
-  pub(crate) prefix: [WildSegMap; WILD_PREFIX_SHARDS],
+  pub(crate) prefix: [Arc<WildSegMap>; WILD_PREFIX_SHARDS],
   pub(crate) other: [Vec<WildPat>; 3],
 }
 impl Default for WildIndexState {
   fn default() -> Self {
-    Self { prefix: std::array::from_fn(|_| FastMap::default()), other: std::array::from_fn(|_| Vec::new()) }
+    Self { prefix: std::array::from_fn(|_| Arc::new(FastMap::default())), other: std::array::from_fn(|_| Vec::new()) }
   }
 }
 
@@ -320,7 +321,9 @@ impl WildcardRegistry {
       while mask != 0 {
         let i = mask.trailing_zeros() as usize;
         mask &= mask - 1;
-        drop(self.resolve_cache[mode][i].snap.swap(Arc::clone(&EMPTY_WILD_RESOLVE)));
+        let mut shard = write(&self.resolve_cache[mode][i].inner);
+        shard.entries.clear();
+        shard.epoch = 0;
       }
     }
   }
@@ -438,7 +441,7 @@ impl WildcardRegistry {
             let entries = bucket.map(TopicBuckets::flatten);
             let delta = match classify_wild(*delim, segments) {
               WildIndexKind::Prefix(si, lit) => {
-                let d = update_seg_map(&mut idx.prefix[si], lit, *delim, segments, pattern, entries);
+                let d = update_seg_map(Arc::make_mut(&mut idx.prefix[si]), lit, *delim, segments, pattern, entries);
                 dirty_prefix |= 1u64 << si;
                 d
               }
@@ -459,7 +462,7 @@ impl WildcardRegistry {
         while dirty_prefix != 0 {
           let i = dirty_prefix.trailing_zeros() as usize;
           dirty_prefix &= dirty_prefix - 1;
-          let val = (!idx.prefix[i].is_empty()).then(|| Arc::new(idx.prefix[i].clone()));
+          let val = (!idx.prefix[i].is_empty()).then(|| Arc::clone(&idx.prefix[i]));
           if val.is_some() {
             *prefix_mask |= 1u64 << i;
           } else {
@@ -495,14 +498,26 @@ impl WildcardRegistry {
       while pm != 0 {
         let i = pm.trailing_zeros() as usize;
         pm &= pm - 1;
-        drops.1.extend(self.prefix_maps[i].swap(None));
+        if let Some(old) = self.prefix_maps[i].swap(None) {
+          if Arc::strong_count(&old) > 2 {
+            drops.1.push(old);
+          } else {
+            drop(old);
+          }
+        }
+        if let Some(idx) = st.index.as_mut() {
+          Arc::make_mut(&mut idx.prefix[i]).clear();
+        }
       }
       for (di, slot) in self.other_pats.iter().enumerate() {
         if (st.other_mask & (1u8 << di)) != 0 {
           drops.2.extend(slot.swap(None));
+          if let Some(idx) = st.index.as_mut() {
+            idx.other[di].clear();
+          }
         }
       }
-      (st.other_mask, st.pattern_count, st.index) = (0, 0, None);
+      (st.other_mask, st.pattern_count) = (0, 0);
       self.other_mask.store(0, Ordering::Release);
       self.pattern_count.store(0, Ordering::Release);
       self.mark_clean_version();
@@ -516,13 +531,13 @@ impl WildcardRegistry {
     let ep = self.epochs[mode].load(Ordering::Acquire);
     let shard_idx = EventBus::shard_idx(name_hash);
     let cache = &self.resolve_cache[mode][shard_idx];
-    let guard = cache.snap.load();
-    if guard.epoch == ep
-      && let Some(hit) = guard.entries.get(name)
-    {
-      return f(hit.as_ref());
+    let hit = {
+      let guard = read(&cache.inner);
+      if guard.epoch == ep { guard.entries.get(name).cloned() } else { None }
+    };
+    if let Some(cached) = hit {
+      return f(cached.as_ref());
     }
-    drop(guard);
     let resolved = self.populate_resolved(mode, shard_idx, cache, ep, name, sync_only);
     f(resolved.as_ref())
   }
@@ -533,29 +548,27 @@ impl WildcardRegistry {
     if self.epoch_for(sync_only) != ep {
       return resolved;
     }
-    let (old, stale) = {
-      let _lk = lock(&cache.mu);
-      if self.epoch_for(sync_only) != ep {
-        return resolved;
-      }
-      let cur = cache.snap.load();
-      if cur.epoch == ep && cur.entries.contains_key(name) {
-        return cur.entries.get(name).cloned().flatten();
-      }
-      let mut next = if cur.epoch == ep { cur.entries.clone() } else { FastMap::default() };
-      if next.len() >= MAX_WILD_CACHE_PER_SHARD
-        && let Some(evict) = next.keys().next().cloned()
-      {
-        next.remove(&evict);
-      }
-      next.insert(Arc::from(name), resolved.clone());
-      drop(cur);
-      let old = cache.snap.swap(Arc::new(WildResolveShard { epoch: ep, entries: next }));
-      self.cache_mask[mode].fetch_or(1u64 << shard_idx, Ordering::AcqRel);
-      let stale = (self.epoch_for(sync_only) != ep).then(|| cache.snap.swap(Arc::clone(&EMPTY_WILD_RESOLVE)));
-      (old, stale)
-    };
-    drop((old, stale));
+    let mut shard = write(&cache.inner);
+    if self.epoch_for(sync_only) != ep {
+      return resolved;
+    }
+    if shard.epoch != ep {
+      shard.entries.clear();
+      shard.epoch = ep;
+    } else if let Some(existing) = shard.entries.get(name) {
+      return existing.clone();
+    }
+    if shard.entries.len() >= MAX_WILD_CACHE_PER_SHARD
+      && let Some(evict) = shard.entries.keys().next().cloned()
+    {
+      shard.entries.remove(&evict);
+    }
+    shard.entries.insert(Arc::from(name), resolved.clone());
+    self.cache_mask[mode].fetch_or(1u64 << shard_idx, Ordering::AcqRel);
+    if self.epoch_for(sync_only) != ep {
+      shard.entries.clear();
+      shard.epoch = 0;
+    }
     resolved
   }
   pub(super) fn insert(&self, wk: WildcardKey, priority: i32, entry: Arc<HookEntry>, prepend: bool, max_guard: Option<(usize, u64)>) -> Option<usize> {

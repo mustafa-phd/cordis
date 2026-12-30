@@ -4,7 +4,7 @@ use super::{
   typed_check,
 };
 use crate::{
-  context::Context,
+  context::{Context, LEASE_SHARDS, PaddedLease},
   fiber::{Disposable, Fiber, FiberInner},
   reflect::{RealmId, declared_provisions},
   utils::{
@@ -18,23 +18,64 @@ use std::{
   cell::{Cell, RefCell},
   future::Future,
   sync::{
-    Arc, LazyLock, Mutex, RwLock, Weak,
+    Arc, LazyLock, Mutex, OnceLock, RwLock, Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering},
   },
 };
 use tokio::sync::Notify;
 
 pub(super) const MAX_ALIAS_HOPS: usize = 8;
-pub(crate) type BindingChainIds = Vec<u64>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct CopyInlineVec<T: Copy, const N: usize> {
+  len: u8,
+  buf: [T; N],
+}
+impl<T: Copy, const N: usize> CopyInlineVec<T, N> {
+  #[inline(always)]
+  pub(crate) const fn new(fill: T) -> Self {
+    Self { len: 0, buf: [fill; N] }
+  }
+  #[inline(always)]
+  pub(crate) fn as_slice(&self) -> &[T] {
+    &self.buf[..self.len as usize]
+  }
+  #[inline(always)]
+  pub(crate) fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+  #[inline(always)]
+  pub(crate) fn push(&mut self, val: T) {
+    let i = self.len as usize;
+    if i < N {
+      self.buf[i] = val;
+      self.len += 1;
+    }
+  }
+  #[inline(always)]
+  pub(crate) fn iter(&self) -> std::slice::Iter<'_, T> {
+    self.as_slice().iter()
+  }
+}
+impl<T: Copy + PartialEq, const N: usize> PartialEq for CopyInlineVec<T, N> {
+  #[inline(always)]
+  fn eq(&self, other: &Self) -> bool {
+    self.as_slice() == other.as_slice()
+  }
+}
+impl<T: Copy + Eq, const N: usize> Eq for CopyInlineVec<T, N> {}
+
+pub(crate) type BindingChainIds = CopyInlineVec<u64, { MAX_ALIAS_HOPS + 1 }>;
 
 #[derive(Clone)]
 pub(crate) struct BindingChain {
   pub(super) terminal: Arc<ServiceBinding>,
-  pub(super) intermediates: Vec<Arc<ServiceBinding>>,
+  pub(super) intermediates: [Option<Arc<ServiceBinding>>; MAX_ALIAS_HOPS],
+  pub(super) inter_len: u8,
 }
 impl BindingChain {
   pub(super) fn single(terminal: Arc<ServiceBinding>) -> Self {
-    Self { terminal, intermediates: Vec::new() }
+    Self { terminal, intermediates: [const { None }; MAX_ALIAS_HOPS], inter_len: 0 }
   }
   #[inline]
   pub(super) fn terminal(&self) -> &Arc<ServiceBinding> {
@@ -42,13 +83,17 @@ impl BindingChain {
   }
   #[inline]
   pub(crate) fn iter(&self) -> impl Iterator<Item = &Arc<ServiceBinding>> {
-    self.intermediates.iter().chain(std::iter::once(&self.terminal))
+    self.intermediates[..self.inter_len as usize].iter().flatten().chain(std::iter::once(&self.terminal))
   }
   pub(crate) fn remove_dependent(&self, fiber_id: u64) {
     self.iter().for_each(|b| b.remove_dependent(fiber_id));
   }
   pub(crate) fn ids(&self) -> BindingChainIds {
-    self.iter().map(|b| b.id).collect()
+    let mut out = BindingChainIds::new(0);
+    for b in self.iter() {
+      out.push(b.id);
+    }
+    out
   }
 }
 
@@ -82,7 +127,14 @@ pub(super) enum SlotSource {
   AsyncTransient(Box<AsyncFactoryFn>),
   AsyncScoped(Box<AsyncFactoryFn>),
 }
-pub(super) type HopChecks = Vec<ValueCheckFn>;
+fn noop_value_check(_: &(dyn Any + Send + Sync), _: &Context) -> bool {
+  true
+}
+pub(super) type HopChecks = CopyInlineVec<ValueCheckFn, { MAX_ALIAS_HOPS + 1 }>;
+#[inline(always)]
+pub(super) fn empty_hop_checks() -> HopChecks {
+  CopyInlineVec::new(noop_value_check)
+}
 pub(super) type SlotValue = (SlotData, Option<TypeId>, Option<ValueCheckFn>);
 pub(super) type ServiceDependents = (bool, SingleOrMap<u64, Fiber>);
 
@@ -176,7 +228,35 @@ thread_local! { pub(super) static SVC_TLS_CACHE: [SvcTlsSlot; SVC_TLS_SIZE] = co
 
 pub(super) type NamedCell = Arc<ArcSwapOption<SlotEntry>>;
 pub(super) type NamedShard = RealmMap<NamedCell>;
-pub(super) type TypedEntry = (TypeId, RealmId, bool, AnyArc, Option<ValueCheckFn>, u64, Fiber);
+pub(super) struct TypedEntry {
+  pub(super) tid: TypeId,
+  pub(super) realm: RealmId,
+  pub(super) provider_is_root: bool,
+  pub(super) value: AnyArc,
+  pub(super) check: Option<ValueCheckFn>,
+  pub(super) binding_id: u64,
+  pub(super) provider: Fiber,
+  pub(super) leases: OnceLock<Box<dyn Any + Send + Sync>>,
+}
+type ServiceLeaseTable<S> = Option<Box<[Arc<PaddedLease<Arc<S>>>; LEASE_SHARDS]>>;
+impl TypedEntry {
+  pub(super) fn new(tid: TypeId, realm: RealmId, provider_is_root: bool, value: AnyArc, check: Option<ValueCheckFn>, binding_id: u64, provider: Fiber) -> Self {
+    Self { tid, realm, provider_is_root, value, check, binding_id, provider, leases: OnceLock::new() }
+  }
+  #[inline]
+  pub(super) fn lease_for<S: Service>(&self, shard: usize) -> Option<&Arc<PaddedLease<Arc<S>>>> {
+    let table = self.leases.get_or_init(|| {
+      let svc = Arc::clone(&self.value).downcast::<S>().ok();
+      let boxed: ServiceLeaseTable<S> = svc.map(|s| Box::new(std::array::from_fn(|_| Arc::new(PaddedLease(Arc::clone(&s))))));
+      Box::new(boxed) as Box<dyn Any + Send + Sync>
+    });
+    table.downcast_ref::<ServiceLeaseTable<S>>()?.as_deref().map(|arr| &arr[shard])
+  }
+  pub(super) fn weak_lease_for<S: Service>(&self, shard: usize) -> Option<Weak<dyn Any + Send + Sync>> {
+    self.lease_for::<S>(shard).map(|a| Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>)))
+  }
+}
+pub(super) type MakeWeakFn = fn(&TypedEntry, usize) -> Option<Weak<dyn Any + Send + Sync>>;
 pub(super) type TypedCell = Arc<ArcSwapOption<TypedEntry>>;
 pub(super) type TypedShard = SingleOrMap<(TypeId, RealmId), TypedCell>;
 pub(super) type OldTypedSlot = (Option<Arc<TypedShard>>, Option<Arc<TypedEntry>>, Option<Arc<TypedEntry>>);
@@ -185,7 +265,7 @@ pub(super) static EMPTY_NAMED_SHARD: LazyLock<Arc<NamedShard>> = LazyLock::new(|
 pub(super) static EMPTY_TYPED_SHARD: LazyLock<Arc<TypedShard>> = LazyLock::new(|| Arc::new(TypedShard::Empty));
 pub(super) type TlsCacheMeta = (u64, u64, u64, bool);
 pub(super) type PreparedSlotLookup = (RealmId, TlsCacheMeta, Option<Fiber>);
-pub(super) type SlotLookup<'a> = (&'a str, u64, Option<TypeId>, RealmId, u64, TlsCacheMeta);
+pub(super) type SlotLookup<'a> = (&'a str, u64, Option<TypeId>, Option<MakeWeakFn>, RealmId, u64, TlsCacheMeta);
 
 #[derive(Clone, Copy)]
 pub(super) struct NamedSlotLookup<'a> {
@@ -303,7 +383,7 @@ impl Context {
     self.inner.root.services.checked_resolve_typed::<S, R>(self, |_, v| f(v))
   }
   pub fn with_service_named<T: Any + Send + Sync + 'static, R>(&self, name: &str, f: impl FnOnce(&T) -> R) -> Result<R, CoreError> {
-    self.inner.root.services.checked_resolve_hashed::<T, R>(self, name, hash_str_const(name), None, |_, v| f(v))
+    self.inner.root.services.checked_resolve_hashed::<T, R>(self, name, hash_str_const(name), None, None, |_, v| f(v))
   }
   pub fn provide<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
     self.provide_typed::<S>(SlotSource::Data(SlotData::Eager(service)))

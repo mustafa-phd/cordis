@@ -68,6 +68,7 @@ pub(super) fn scope_tag_matches((depth, leaf): ScopeTag, target: &[u64]) -> bool
 
 pub(super) enum FastSlice<F> {
   One(F),
+  Two([F; 2]),
   Many(Arc<[F]>),
 }
 impl<F> FastSlice<F> {
@@ -75,6 +76,7 @@ impl<F> FastSlice<F> {
   pub(super) fn as_slice(&self) -> &[F] {
     match self {
       Self::One(f) => std::slice::from_ref(f),
+      Self::Two(pair) => pair.as_slice(),
       Self::Many(s) => s,
     }
   }
