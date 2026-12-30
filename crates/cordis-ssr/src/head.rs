@@ -23,15 +23,17 @@ pub(crate) enum HeadKey {
   ModulePreload(Cow<'static, str>),
   Preload(Box<(Option<Cow<'static, str>>, Cow<'static, str>)>),
   Style(Cow<'static, str>),
+  Preconnect(Box<(Option<Cow<'static, str>>, Cow<'static, str>)>),
+  DnsPrefetch(Cow<'static, str>),
 }
 impl HeadKey {
   pub(crate) fn is_normalized(&self) -> bool {
     let is_lower = |s: &str| !s.bytes().any(|b| b.is_ascii_uppercase());
     match self {
       Self::MetaName(s) | Self::MetaProp(s) | Self::MetaHttpEquiv(s) => is_lower(s),
-      Self::Preload(p) => p.0.as_deref().is_none_or(is_lower),
+      Self::Preload(p) | Self::Preconnect(p) => p.0.as_deref().is_none_or(is_lower),
       Self::Style(k) => !k.is_empty(),
-      Self::Title | Self::Charset | Self::Canonical | Self::Stylesheet(_) | Self::ModulePreload(_) => true,
+      Self::Title | Self::Charset | Self::Canonical | Self::Stylesheet(_) | Self::ModulePreload(_) | Self::DnsPrefetch(_) => true,
     }
   }
 }
@@ -162,12 +164,14 @@ fn head_key(node: &Html) -> Option<HeadKey> {
       name.map(|n| HeadKey::MetaName(cow_lower(n.clone()))).or_else(|| prop.map(|p| HeadKey::MetaProp(cow_lower(p.clone())))).or_else(|| he.map(|h| HeadKey::MetaHttpEquiv(cow_lower(h.clone()))))
     }
     4 if tag.eq_ignore_ascii_case("link") => {
-      let (rel, href, as_val, _) = extract_link_attrs(attrs);
+      let (rel, href, as_val, co) = extract_link_attrs(attrs);
       let rel = rel?;
       match rel.len() {
         7 if rel.eq_ignore_ascii_case("preload") => Some(HeadKey::Preload(Box::new((as_val.map(|a| cow_lower(a.clone())), href?.clone())))),
         9 if rel.eq_ignore_ascii_case("canonical") => Some(HeadKey::Canonical),
         10 if rel.eq_ignore_ascii_case("stylesheet") => Some(HeadKey::Stylesheet(href?.clone())),
+        10 if rel.eq_ignore_ascii_case("preconnect") => Some(HeadKey::Preconnect(Box::new((co.map(|c| cow_lower(c.clone())), href?.clone())))),
+        12 if rel.eq_ignore_ascii_case("dns-prefetch") => Some(HeadKey::DnsPrefetch(href?.clone())),
         13 if rel.eq_ignore_ascii_case("modulepreload") => Some(HeadKey::ModulePreload(href?.clone())),
         _ => None,
       }

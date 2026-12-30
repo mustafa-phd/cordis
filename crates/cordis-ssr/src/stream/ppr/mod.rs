@@ -139,15 +139,17 @@ impl WalkMode for PrerenderWalk<'_> {
 }
 
 fn shift_region(offsets: &mut [usize], slots: &mut [PostponedSlot], s: usize, old_len: usize, new_len: usize) {
-  let shift = |p: usize| if p >= s + old_len { p - old_len + new_len } else { p };
-  offsets.iter_mut().for_each(|o| *o = shift(*o));
-  slots.iter_mut().for_each(|sl| sl.prelude_span = (shift(sl.prelude_span.0), shift(sl.prelude_span.1)));
+  let shift_start = |p: usize| if p >= s + old_len { p - old_len + new_len } else { p };
+  let shift_end = |p: usize| if p > s && p >= s + old_len { p - old_len + new_len } else { p };
+  offsets.iter_mut().for_each(|o| *o = shift_start(*o));
+  slots.iter_mut().for_each(|sl| sl.prelude_span = (shift_start(sl.prelude_span.0), shift_end(sl.prelude_span.1)));
 }
 fn add_span_base(slots: &mut [PostponedSlot], base: usize) {
   slots.iter_mut().for_each(|sl| sl.prelude_span = (sl.prelude_span.0 + base, sl.prelude_span.1 + base));
 }
-fn map_body_pos_through_splices(pos: usize, splices: &[(usize, usize, &str, bool)]) -> usize {
-  let delta: isize = splices.iter().take_while(|&&(s, _, _, _)| pos >= s).filter(|&&(_, e, _, _)| pos >= e).map(|&(s, e, rep, _)| rep.len() as isize - (e - s) as isize).sum();
+fn map_body_pos_through_splices(pos: usize, splices: &[(usize, usize, &str, bool)], is_end: bool) -> usize {
+  let delta: isize =
+    splices.iter().take_while(|&&(s, _, _, _)| if is_end { pos > s } else { pos >= s }).filter(|&&(_, e, _, _)| pos >= e).map(|&(s, e, rep, _)| rep.len() as isize - (e - s) as isize).sum();
   (pos as isize + delta) as usize
 }
 
@@ -202,7 +204,7 @@ impl SpliceTrack for PrerenderTrack<'_> {
       bi += 1;
     }
     for slot in &mut self.slots[..self.body_slot_end] {
-      slot.prelude_span = (map_body_pos_through_splices(slot.prelude_span.0, splices), map_body_pos_through_splices(slot.prelude_span.1, splices));
+      slot.prelude_span = (map_body_pos_through_splices(slot.prelude_span.0, splices, false), map_body_pos_through_splices(slot.prelude_span.1, splices, true));
     }
     add_span_base(&mut self.slots[self.body_slot_end..], head_base);
     self.used_splices = true;

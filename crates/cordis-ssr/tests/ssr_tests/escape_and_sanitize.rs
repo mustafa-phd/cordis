@@ -2123,3 +2123,55 @@ fn scan_clean_html_chunk_enforces_html5_tag_and_attr_state() {
   assert!(scan_clean_html_chunk(r#"<!doctype html><div class="a" data-x='b'><img src="/x.png"/><span>hi</span></div>"#, &mut ok));
   assert!(ok.is_root_data());
 }
+
+#[test]
+fn rfc8288_preconnect_and_dns_prefetch_origin_validation_and_wasm_boundary() {
+  for (href, rel, co, expected) in [
+    ("https://cdn.example.com", "preconnect", None, Some("<https://cdn.example.com>; rel=preconnect")),
+    ("https://cdn.example.com:8443", "PRECONNECT", Some("anonymous"), Some("<https://cdn.example.com:8443>; rel=preconnect; crossorigin=anonymous")),
+    ("https://cdn.example.com", "preconnect", Some(""), Some("<https://cdn.example.com>; rel=preconnect; crossorigin")),
+    ("https://cdn.example.com", "preconnect", Some("USE-CREDENTIALS"), Some("<https://cdn.example.com>; rel=preconnect; crossorigin=use-credentials")),
+    ("https://[::1]:8443", "preconnect", None, Some("<https://[::1]:8443>; rel=preconnect")),
+    ("https://cdn.example.com", "dns-prefetch", None, Some("<https://cdn.example.com>; rel=dns-prefetch")),
+    ("https://cdn.example.com", "DNS-PREFETCH", Some("anonymous"), Some("<https://cdn.example.com>; rel=dns-prefetch")),
+    (" https://cdn.example.com ", "dns-prefetch", None, Some("<https://cdn.example.com>; rel=dns-prefetch")),
+  ] {
+    assert_eq!(format_link_header(href, rel, None, co).as_deref(), expected, "failed for ({href:?}, {rel:?}, {co:?})");
+  }
+
+  for bad_origin in [
+    "http://cdn.example.com", "HTTPS://cdn.example.com", "//cdn.example.com", "/same-origin", "https://", "https://user@cdn.example.com", "https://user:pass@cdn.example.com",
+    "https://cdn.example.com/", "https://cdn.example.com/path", "https://cdn.example.com?q=1", "https://cdn.example.com#frag", "https://cdn.example.com:0", "https://cdn.example.com:0443",
+    "https://cdn.example.com:65536", "https://cdn.example.com:", "https://.example.com", "https://example.com.", "https://a..b.com", "https://-bad.example.com", "https://bad-.example.com",
+    "https://[]", "https://[::1]extra", "https://cdn.example.com\r\nX-Injected: 1", "https://cdn.example.com>; rel=evil", "https://cdn.example.com, <https://evil.com>",
+    "https://cdn.example.com; crossorigin=anonymous",
+  ] {
+    for rel in ["preconnect", "dns-prefetch"] {
+      assert_eq!(format_link_header(bad_origin, rel, None, None), None, "{rel} must reject {bad_origin:?}");
+    }
+  }
+  assert_eq!(format_link_header("https://cdn.example.com", "preconnect", None, Some("invalid")), None);
+
+  // Untrusted WASM HeadElement fragments must keep blocking cross-origin preconnect & dns-prefetch URLs.
+  for rel in ["preconnect", "dns-prefetch"] {
+    let cross = HeadElement::Link { rel: rel.into(), href: "https://cdn.example.com".into() };
+    assert_eq!(cross.to_link_header(), None, "WASM HeadElement::to_link_header must block cross-origin {rel}");
+    assert!(!is_safe_head_element(&cross), "WASM is_safe_head_element must block cross-origin {rel}");
+    assert_eq!(render_head_elements(&[cross]), "");
+  }
+}
+
+#[test]
+fn escape_script_json_swar_short_and_boundary_cases() {
+  // Short clean strings (< 64 bytes) borrow without allocating, including non-LS/PS 0xE2 UTF-8 (em-dash, curly quotes).
+  for clean in ["", "{}", r#"{"id":123,"ok":true}"#, "hello — “world”!", r#"{"user":{"id":12345,"name":"Alice — Smith","ok":true}}"#] {
+    assert!(clean.len() < 64);
+    assert!(matches!(escape_script_json(clean), Cow::Borrowed(s) if s == clean), "expected borrowed for {clean:?}");
+  }
+  // Short dirty strings (< 64 bytes) escape &, <, >, U+2028, U+2029 across 8-byte SWAR and tail boundaries.
+  assert_eq!(escape_script_json("a<b"), r"a\u003cb");
+  assert_eq!(escape_script_json("01234567>"), r"01234567\u003e");
+  assert_eq!(escape_script_json("hello — \u{2028} end"), r"hello — \u2028 end");
+  assert_eq!(escape_script_json("0123456\u{2029}"), r"0123456\u2029");
+  assert_eq!(escape_script_json(r#"{"a":"x&y<z>w"}"#), r#"{"a":"x\u0026y\u003cz\u003ew"}"#);
+}

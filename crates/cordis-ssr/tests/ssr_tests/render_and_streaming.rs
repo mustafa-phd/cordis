@@ -7142,6 +7142,10 @@ enum WireHeadKey {
   Stylesheet(String),
   ModulePreload(String),
   Preload((Option<String>, String)),
+  #[allow(dead_code)]
+  Style(String),
+  Preconnect((Option<String>, String)),
+  DnsPrefetch(String),
 }
 
 #[derive(serde::Serialize)]
@@ -10203,4 +10207,233 @@ fn csp_nonce_generator_fork_safe_pid_reseed_zeroize_and_uniqueness() {
     }
     assert_eq!(all_nonces.len(), 256);
   }
+}
+
+#[tokio::test]
+async fn ppr_splice_boundary_preserves_hoisted_head_and_slot_spans() {
+  use cordis_ssr::{PostponedSlots, PostponedState, postpone, prerender, resume};
+
+  let verify_modes = |state: PostponedState, make_slots: fn() -> PostponedSlots, expected: Vec<&'static str>| async move {
+    state.validate().expect("PostponedState::validate");
+    let bytes = state.to_bytes().expect("to_bytes");
+    let decoded = PostponedState::from_bytes(&bytes).expect("from_bytes");
+    assert_eq!(decoded, state);
+    for mode in [StreamingMode::InOrder, StreamingMode::OutOfOrder] {
+      let opts = RenderOptions::new().with_nonce("n1234567890abcdef").with_streaming_mode(mode);
+      let out = drain_html_stream(resume(&decoded, make_slots(), opts)).await.expect("resume");
+      for needle in &expected {
+        assert!(out.contains(needle), "mode={mode:?} missing {needle:?} in:\n{out}");
+      }
+    }
+  };
+
+  // 1. Body postponed slot ending right at a zero-length hoisted Html::Head <title> splice.
+  let tree_title = fragment([raw("<html><body>"), postpone("body_slot", h("span").text("loading-body")), head([title("Hoisted Title")]), raw("</body></html>")]);
+  let st_title = prerender(tree_title).await.expect("prerender title");
+  verify_modes(st_title, || PostponedSlots::new().insert("body_slot", async { h("p").text("BODY_OK") }), vec!["<title>Hoisted Title</title>", "<p>BODY_OK</p>"]).await;
+
+  // 2. Body postponed slot ending right at a hoisted Html::Head containing a postponed slot.
+  let tree_head_slot = fragment([
+    raw("<html><body>"),
+    postpone("body_slot", h("span").text("loading-body")),
+    head([title("Head With Slot"), postpone("head_slot", h("meta").attr("name", "status").attr("content", "pending"))]),
+    raw("</body></html>"),
+  ]);
+  let st_head_slot = prerender(tree_head_slot).await.expect("prerender head slot");
+  verify_modes(
+    st_head_slot,
+    || PostponedSlots::new().insert("body_slot", async { h("p").text("BODY_SLOT_OK") }).insert("head_slot", async { h("meta").attr("name", "status").attr("content", "ready") }),
+    vec!["<title>Head With Slot</title>", r#"<meta name="status" content="ready">"#, "<p>BODY_SLOT_OK</p>"],
+  )
+  .await;
+
+  // 3. Combined html_attrs + body_attrs + hoisted Html::Head (title + postponed slot) + body postponed slot.
+  let tree_combined = fragment([
+    raw(r#"<!doctype html><html lang="en"><body class="shell">"#),
+    postpone("b1", h("div").text("loading-b1")),
+    html_attrs().attr("data-theme", "dark"),
+    body_attrs().attr("class", "hydrated").attr("data-page", "ppr"),
+    head([title("Combined Splice"), postpone("h1", h("meta").attr("name", "k").attr("content", "0"))]),
+    raw("</body></html>"),
+  ]);
+  let st_combined = prerender(tree_combined).await.expect("prerender combined");
+  verify_modes(
+    st_combined,
+    || PostponedSlots::new().insert("b1", async { h("main").text("COMBINED_BODY") }).insert("h1", async { h("meta").attr("name", "k").attr("content", "1") }),
+    vec![r#"data-theme="dark""#, r#"class="shell hydrated""#, r#"data-page="ppr""#, "<title>Combined Splice</title>", r#"<meta name="k" content="1">"#, "<main>COMBINED_BODY</main>"],
+  )
+  .await;
+
+  // 4. Body postponed slot starting right at byte 0 splice boundary (hp == 0 == slot.prelude_span.0).
+  let tree_start_boundary = fragment([postpone("s0", h("span").text("loading-s0")), head([title("At Zero"), postpone("h0", h("meta").attr("name", "z").attr("content", "0"))])]);
+  let st_start = prerender(tree_start_boundary).await.expect("prerender start boundary");
+  verify_modes(
+    st_start,
+    || PostponedSlots::new().insert("s0", async { h("div").text("START_BOUNDARY_OK") }).insert("h0", async { h("meta").attr("name", "z").attr("content", "1") }),
+    vec!["<title>At Zero</title>", r#"<meta name="z" content="1">"#, "<div>START_BOUNDARY_OK</div>"],
+  )
+  .await;
+}
+
+#[tokio::test]
+async fn ssr_resource_hints_hoisting_dedup_ppr_early_hints_and_swap_runtime() {
+  use cordis_ssr::{PostponedSlots, PostponedState, postpone, preconnect, prefetch_dns, preinit_style, preload, preload_module, prepare_resume, prerender_with_options};
+
+  // 1. Typed helpers hoist into <head>, deduplicate on server, and emit RFC 8288 Early Hints Link headers.
+  let page = document(
+    "en",
+    h("head").child(charset("utf-8")).child(title("Hints")),
+    h("body").child(
+      h("main")
+        .child(prefetch_dns("https://cdn.example.com"))
+        .child(prefetch_dns("https://cdn.example.com"))
+        .child(preconnect("https://cdn.example.com", None))
+        .child(preconnect("https://cdn.example.com", None))
+        .child(preconnect("https://cdn.example.com", Some("anonymous")))
+        .child(preconnect("https://cdn.example.com", Some("ANONYMOUS")))
+        .child(preload("/fonts/inter.woff2", "font", Some("anonymous")))
+        .child(preload("/fonts/inter.woff2", "FONT", Some("anonymous")))
+        .child(preload_module("/assets/app.js"))
+        .child(preload_module("/assets/app.js"))
+        .child(preinit_style("/assets/theme.css", Some("components")))
+        .child(preinit_style("/assets/base.css", Some("base")))
+        .child(preinit_style("/assets/base.css", Some("base")))
+        .child(suspense("loading", async {
+          fragment([
+            preconnect("https://cdn.example.com", Some("anonymous")),
+            preconnect("https://api.example.com", Some("use-credentials")),
+            prefetch_dns("https://cdn.example.com"),
+            prefetch_dns("https://images.example.com"),
+            h("p").text("done"),
+          ])
+        })),
+    ),
+  );
+  let opts = RenderOptions::new().with_nonce("n1234567890abcdef").with_emit_link_headers(true);
+  let prepared = prepare_stream_with_options(page, opts).await.expect("prepare");
+  let links = prepared.link_headers().to_vec();
+  assert!(links.contains(&"<https://cdn.example.com>; rel=dns-prefetch".to_owned()), "missing dns-prefetch Link: {links:?}");
+  assert!(links.contains(&"<https://cdn.example.com>; rel=preconnect".to_owned()), "missing preconnect Link: {links:?}");
+  assert!(links.contains(&"<https://cdn.example.com>; rel=preconnect; crossorigin=anonymous".to_owned()), "missing crossorigin preconnect Link: {links:?}");
+  assert!(links.contains(&"</fonts/inter.woff2>; rel=preload; as=font; crossorigin=anonymous".to_owned()), "missing preload Link: {links:?}");
+  assert!(links.contains(&"</assets/app.js>; rel=modulepreload".to_owned()), "missing modulepreload Link: {links:?}");
+  assert!(links.contains(&"</assets/base.css>; rel=preload; as=style".to_owned()), "missing stylesheet preload Link: {links:?}");
+
+  let html = drain_html_stream(prepared.into_stream()).await.expect("stream");
+  assert_eq!(html.matches(r#"<link rel="dns-prefetch" href="https://cdn.example.com">"#).count(), 1, "dns-prefetch must deduplicate:\n{html}");
+  assert_eq!(html.matches(r#"<link rel="preconnect" href="https://cdn.example.com">"#).count(), 1, "preconnect (no co) must deduplicate:\n{html}");
+  assert_eq!(html.matches(r#"<link rel="preconnect" href="https://cdn.example.com" crossorigin="anonymous">"#).count(), 1, "preconnect (anonymous) must deduplicate:\n{html}");
+  assert_eq!(html.matches(r#"<link rel="preload" href="/fonts/inter.woff2" as="font" crossorigin="anonymous">"#).count(), 1);
+  assert_eq!(html.matches(r#"<link rel="modulepreload" href="/assets/app.js">"#).count(), 1);
+  assert!(html.find(r#"/assets/base.css"#).unwrap() < html.find(r#"/assets/theme.css"#).unwrap(), "preinit_style precedence order:\n{html}");
+  assert!(html.contains(r#"<link rel="preconnect" href="https://api.example.com" crossorigin="use-credentials">"#));
+  assert!(html.contains(r#"<link rel="dns-prefetch" href="https://images.example.com">"#));
+
+  // 2. PPR round-trip with Preconnect & DnsPrefetch HeadKeys and Link headers.
+  let ppr_tree = document(
+    "en",
+    h("head").child(charset("utf-8")).child(title("PPR Hints")),
+    h("body").child(preconnect("https://cdn.example.com:8443", Some("anonymous"))).child(prefetch_dns("https://cdn.example.com:8443")).child(postpone("s1", h("span").text("load"))),
+  );
+  let ppr_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_emit_link_headers(true);
+  let state = prerender_with_options(ppr_tree, &ppr_opts).await.expect("prerender hints");
+  state.validate().expect("validate hints state");
+  let bytes = state.to_bytes().expect("to_bytes");
+  let decoded = PostponedState::from_bytes(&bytes).expect("from_bytes");
+  assert_eq!(decoded, state);
+  let resumed = prepare_resume(
+    &decoded,
+    PostponedSlots::new().insert("s1", async { fragment([preconnect("https://cdn.example.com:8443", Some("anonymous")), h("p").text("ok")]) }),
+    RenderOptions::new().with_nonce("n1234567890abcdef").with_emit_link_headers(true),
+  )
+  .expect("prepare_resume");
+  assert!(resumed.link_headers().contains(&"<https://cdn.example.com:8443>; rel=preconnect; crossorigin=anonymous".to_owned()));
+  assert!(resumed.link_headers().contains(&"<https://cdn.example.com:8443>; rel=dns-prefetch".to_owned()));
+  let resumed_html = drain_html_stream(resumed.into_stream()).await.expect("resume");
+  assert_eq!(resumed_html.matches(r#"<link rel="preconnect" href="https://cdn.example.com:8443" crossorigin="anonymous">"#).count(), 1);
+
+  // 3. PostponedState::from_bytes rejects non-normalized Preconnect HeadKey and malformed/injected preconnect Link headers.
+  let mut bad_key_wire = wire_state_for_html("<p>ok</p>", vec![]);
+  bad_key_wire.head_keys = vec![WireHeadKey::Preconnect((Some("ANONYMOUS".into()), "https://cdn.example.com".into()))];
+  assert!(PostponedState::from_bytes(&postcard::to_allocvec(&bad_key_wire).unwrap()).is_err());
+
+  let mut good_key_wire = wire_state_for_html("<p>ok</p>", vec![]);
+  good_key_wire.head_keys = vec![WireHeadKey::Preconnect((Some("anonymous".into()), "https://cdn.example.com".into())), WireHeadKey::DnsPrefetch("https://cdn.example.com".into())];
+  good_key_wire.link_headers = vec!["<https://cdn.example.com>; rel=preconnect; crossorigin=anonymous".into(), "<https://cdn.example.com>; rel=dns-prefetch".into()];
+  assert!(PostponedState::from_bytes(&postcard::to_allocvec(&good_key_wire).unwrap()).is_ok());
+
+  for bad_hdr in [
+    "<http://cdn.example.com>; rel=preconnect", "<//cdn.example.com>; rel=preconnect", "<https://user@cdn.example.com>; rel=preconnect", "<https://cdn.example.com/path>; rel=preconnect",
+    "<https://cdn.example.com>; rel=dns-prefetch; crossorigin=anonymous", "<https://cdn.example.com>; rel=preload; as=style",
+  ] {
+    let mut bad_hdr_wire = wire_state_for_html("<p>ok</p>", vec![]);
+    bad_hdr_wire.link_headers = vec![bad_hdr.into()];
+    assert!(PostponedState::from_bytes(&postcard::to_allocvec(&bad_hdr_wire).unwrap()).is_err(), "must reject {bad_hdr:?}");
+  }
+
+  // 4. Client swap_runtime.js deduplicates preconnect (href + lowercased crossorigin) and dns-prefetch in Node VM.
+  let mut stream = render_stream_with_options(doc([title("Swap")], [suspense("wait", async { h("p").text("done") })]), no_nonce_opts());
+  let shell = next_ok(&mut stream).await;
+  let swap_js = shell.split("<script>").nth(1).and_then(|s| s.split("</script>").next()).expect("extract swap_runtime.js");
+  const HINTS_DEDUP_VM_JS: &str = r#"
+const swapJs = process.env.CORDIS_SWAP_JS;
+function makeEl(tag, attrs = {}) {
+  return {
+    nodeType: 1, tagName: tag.toUpperCase(), _attrs: { ...attrs },
+    parentNode: null, nextSibling: null, nextElementSibling: null, removed: false,
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k); },
+    getAttribute(k) { return this.hasAttribute(k) ? this._attrs[k] : null; },
+    setAttribute(k, v) { this._attrs[k] = v; },
+    remove() { this.removed = true; },
+  };
+}
+const headChildren = [];
+function relink() {
+  for (let i = 0; i < headChildren.length; i++) {
+    headChildren[i].parentNode = head;
+    headChildren[i].nextSibling = headChildren[i + 1] || null;
+    headChildren[i].nextElementSibling = headChildren[i + 1] || null;
+  }
+}
+const head = {
+  get firstElementChild() { return headChildren[0] || null; },
+  appendChild(n) { headChildren.push(n); relink(); return n; },
+};
+head.appendChild(makeEl('link', { rel: 'preconnect', href: 'https://cdn.example.com' }));
+head.appendChild(makeEl('link', { rel: 'preconnect', href: 'https://cdn.example.com', crossorigin: 'anonymous' }));
+head.appendChild(makeEl('link', { rel: 'dns-prefetch', href: 'https://cdn.example.com' }));
+const byIdMap = new Map();
+globalThis.window = globalThis;
+globalThis.document = {
+  head, body: {}, documentElement: {}, activeElement: null, currentScript: null,
+  getElementById(id) { return byIdMap.get(id) || null; },
+  createElement(tag) { return makeEl(tag); },
+};
+eval(swapJs);
+function makeHeadTpl(nodes) {
+  const arr = [...nodes];
+  return { content: { get firstChild() { return arr.shift() || null; } }, remove() {} };
+}
+byIdMap.set('cordis-head-1', makeHeadTpl([
+  makeEl('link', { rel: 'preconnect', href: 'https://cdn.example.com' }),
+  makeEl('link', { rel: 'preconnect', href: 'https://cdn.example.com', crossorigin: 'ANONYMOUS' }),
+  makeEl('link', { rel: 'preconnect', href: 'https://cdn.example.com', crossorigin: 'use-credentials' }),
+  makeEl('link', { rel: 'dns-prefetch', href: 'https://cdn.example.com' }),
+  makeEl('link', { rel: 'dns-prefetch', href: 'https://api.example.com' }),
+]));
+window.$cordisRC(1);
+const summary = headChildren.map(e => e.getAttribute('rel') + '|' + e.getAttribute('href') + '|' + (e.getAttribute('crossorigin') ?? 'NONE'));
+console.log(JSON.stringify(summary));
+"#;
+  let output = std::process::Command::new("node").arg("-e").arg(HINTS_DEDUP_VM_JS).env("CORDIS_SWAP_JS", swap_js).output().expect("run node");
+  assert!(output.status.success(), "node failed: {}", String::from_utf8_lossy(&output.stderr));
+  let stdout = String::from_utf8(output.stdout).expect("utf8");
+  let got: Vec<String> = serde_json::from_str(stdout.trim()).expect("parse json");
+  assert_eq!(
+    got,
+    vec![
+      "preconnect|https://cdn.example.com|NONE", "preconnect|https://cdn.example.com|anonymous", "dns-prefetch|https://cdn.example.com|NONE", "preconnect|https://cdn.example.com|use-credentials",
+      "dns-prefetch|https://api.example.com|NONE",
+    ]
+  );
 }

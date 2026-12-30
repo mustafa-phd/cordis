@@ -181,6 +181,50 @@ pub fn style(css: impl Into<Cow<'static, str>>) -> Html {
   let css = css.into();
   h("style").child(Html::Raw(if let Cow::Owned(s) = escape_style(&css) { Cow::Owned(s) } else { css }))
 }
+/// Emits a hoisted `<link rel="dns-prefetch" href="...">` resource hint wrapped in [`Html::Head`].
+#[inline]
+pub fn prefetch_dns(href: impl Into<Cow<'static, str>>) -> Html {
+  Html::Head(vec![Html::Element("link", vec![(Cow::Borrowed("rel"), Cow::Borrowed("dns-prefetch")), (Cow::Borrowed("href"), href.into())], Vec::new())])
+}
+/// Emits a hoisted `<link rel="preconnect" href="...">` resource hint wrapped in [`Html::Head`].
+#[inline]
+pub fn preconnect(href: impl Into<Cow<'static, str>>, crossorigin: Option<&'static str>) -> Html {
+  let mut attrs = Vec::with_capacity(2 + usize::from(crossorigin.is_some()));
+  attrs.push((Cow::Borrowed("rel"), Cow::Borrowed("preconnect")));
+  attrs.push((Cow::Borrowed("href"), href.into()));
+  if let Some(co) = crossorigin {
+    attrs.push((Cow::Borrowed("crossorigin"), Cow::Borrowed(co)));
+  }
+  Html::Head(vec![Html::Element("link", attrs, Vec::new())])
+}
+/// Emits a hoisted `<link rel="preload" href="..." as="...">` resource hint wrapped in [`Html::Head`].
+#[inline]
+pub fn preload(href: impl Into<Cow<'static, str>>, as_type: impl Into<Cow<'static, str>>, crossorigin: Option<&'static str>) -> Html {
+  let mut attrs = Vec::with_capacity(3 + usize::from(crossorigin.is_some()));
+  attrs.push((Cow::Borrowed("rel"), Cow::Borrowed("preload")));
+  attrs.push((Cow::Borrowed("href"), href.into()));
+  attrs.push((Cow::Borrowed("as"), as_type.into()));
+  if let Some(co) = crossorigin {
+    attrs.push((Cow::Borrowed("crossorigin"), Cow::Borrowed(co)));
+  }
+  Html::Head(vec![Html::Element("link", attrs, Vec::new())])
+}
+/// Emits a hoisted `<link rel="modulepreload" href="...">` resource hint wrapped in [`Html::Head`].
+#[inline]
+pub fn preload_module(href: impl Into<Cow<'static, str>>) -> Html {
+  Html::Head(vec![Html::Element("link", vec![(Cow::Borrowed("rel"), Cow::Borrowed("modulepreload")), (Cow::Borrowed("href"), href.into())], Vec::new())])
+}
+/// Emits a hoisted `<link rel="stylesheet" href="...">` with optional precedence wrapped in [`Html::Head`].
+#[inline]
+pub fn preinit_style(href: impl Into<Cow<'static, str>>, precedence: Option<&'static str>) -> Html {
+  let mut attrs = Vec::with_capacity(2 + usize::from(precedence.is_some()));
+  attrs.push((Cow::Borrowed("rel"), Cow::Borrowed("stylesheet")));
+  attrs.push((Cow::Borrowed("href"), href.into()));
+  if let Some(p) = precedence {
+    attrs.push((Cow::Borrowed("precedence"), Cow::Borrowed(p)));
+  }
+  Html::Head(vec![Html::Element("link", attrs, Vec::new())])
+}
 macro_rules! boundary_helpers {
   ($plain:ident, $try_fn:ident, $with_fb:ident, $( $pre:ident : $pre_ty:ty, )? |$efb:ident, $fut:ident| $build:expr) => {
     pub fn $plain($($pre: $pre_ty,)? c: impl Future<Output = Html> + Send + 'static) -> Html {

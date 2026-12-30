@@ -31,27 +31,65 @@ const PRELOAD_AS_TYPES: &[&str] = &["audio", "fetch", "font", "image", "script",
 fn is_valid_link_href(href: &str) -> bool {
   is_same_origin_path(href) && is_valid_http_field_value(href) && !href.bytes().any(|b| matches!(b, b'<' | b'>' | b',' | b';' | b'"'))
 }
+#[inline]
+fn is_valid_origin_port(p: &str) -> bool {
+  let b = p.as_bytes();
+  (1..=5).contains(&b.len()) && b[0] != b'0' && b.iter().all(u8::is_ascii_digit) && p.parse::<u16>().is_ok_and(|n| n > 0)
+}
+#[inline]
+fn is_valid_https_origin(s: &str) -> bool {
+  let Some(authority) = s.strip_prefix("https://") else { return false };
+  if authority.is_empty() || !is_valid_http_field_value(s) || authority.bytes().any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'<' | b'>' | b',' | b';' | b'"' | b'\\' | b'/' | b'?' | b'#' | b'@')) {
+    return false;
+  }
+  let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+    let Some((ip, tail)) = rest.split_once(']') else { return false };
+    if ip.is_empty() || !ip.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.')) {
+      return false;
+    }
+    return tail.is_empty() || tail.strip_prefix(':').is_some_and(is_valid_origin_port);
+  } else if let Some((h, p)) = authority.split_once(':') {
+    (h, Some(p))
+  } else {
+    (authority, None)
+  };
+  if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+    return false;
+  }
+  let host_ok = host.split('.').all(|label| {
+    let b = label.as_bytes();
+    !b.is_empty() && b.len() <= 63 && b[0].is_ascii_alphanumeric() && b[b.len() - 1].is_ascii_alphanumeric() && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-')
+  });
+  host_ok && port.is_none_or(is_valid_origin_port)
+}
 pub(crate) fn allowlisted_preload_params(as_type: Option<&str>, crossorigin: Option<&str>) -> Option<(Option<&'static str>, Option<&'static str>)> {
   Some((
     as_type.map(|a| lookup_sorted(a.trim(), PRELOAD_AS_TYPES).ok_or(())).transpose().ok()?,
     crossorigin.map(|c| lookup_sorted(c.trim(), &["", "anonymous", "use-credentials"]).ok_or(())).transpose().ok()?,
   ))
 }
-/// Formats an RFC 8288 HTTP `Link` preload header value for a same-origin stylesheet, modulepreload, or preload asset.
+/// Formats an RFC 8288 HTTP `Link` header value for a same-origin stylesheet/modulepreload/preload asset
+/// or a canonical `https://` origin `preconnect`/`dns-prefetch` hint.
 ///
-/// Rejects unsafe, cross-origin, protocol-relative, or header-injectable target URLs and non-allowlisted parameters.
+/// Rejects unsafe, non-canonical, protocol-relative, or header-injectable target URLs and non-allowlisted parameters.
 pub fn format_link_header(href: &str, rel: &str, as_type: Option<&str>, crossorigin: Option<&str>) -> Option<String> {
   let (href, rel) = (href.trim(), rel.trim());
-  if !is_valid_link_href(href) {
-    return None;
-  }
-  let (out_rel, need_as, fixed_as) = match () {
-    _ if rel.eq_ignore_ascii_case("stylesheet") => ("preload", false, Some("style")),
-    _ if rel.eq_ignore_ascii_case("modulepreload") => ("modulepreload", false, None),
-    _ if rel.eq_ignore_ascii_case("preload") => ("preload", true, None),
+  let (out_rel, need_as, fixed_as, is_origin, allow_co) = match () {
+    _ if rel.eq_ignore_ascii_case("stylesheet") => ("preload", false, Some("style"), false, true),
+    _ if rel.eq_ignore_ascii_case("modulepreload") => ("modulepreload", false, None, false, true),
+    _ if rel.eq_ignore_ascii_case("preload") => ("preload", true, None, false, true),
+    _ if rel.eq_ignore_ascii_case("preconnect") => ("preconnect", false, None, true, true),
+    _ if rel.eq_ignore_ascii_case("dns-prefetch") => ("dns-prefetch", false, None, true, false),
     _ => return None,
   };
-  let (parsed_as, out_co) = allowlisted_preload_params(if need_as { Some(as_type?) } else { None }, crossorigin)?;
+  if is_origin {
+    if !is_valid_https_origin(href) {
+      return None;
+    }
+  } else if !is_valid_link_href(href) {
+    return None;
+  }
+  let (parsed_as, out_co) = allowlisted_preload_params(if need_as { Some(as_type?) } else { None }, if allow_co { crossorigin } else { None })?;
   let mut out = String::with_capacity(href.len() + 32);
   out.extend(["<", href, ">; rel=", out_rel]);
   if let Some(a) = fixed_as.or(parsed_as) {
@@ -62,27 +100,38 @@ pub fn format_link_header(href: &str, rel: &str, as_type: Option<&str>, crossori
   }
   Some(out)
 }
-/// Validates that `hdr` is a canonical RFC 8288 same-origin `Link` header matching [`format_link_header`].
+/// Validates that `hdr` is a canonical RFC 8288 `Link` header matching [`format_link_header`].
 #[cfg(feature = "runtime")]
 pub(crate) fn is_valid_same_origin_link_header(hdr: &str) -> bool {
   let Some(rest) = hdr.strip_prefix('<') else { return false };
   let Some(gt) = rest.find('>') else { return false };
   let href = &rest[..gt];
-  if href != href.trim() || !is_valid_link_href(href) {
+  if href != href.trim() {
     return false;
   }
   let Some(params) = rest[gt + 1..].strip_prefix("; rel=") else { return false };
-  let tail = if let Some(after) = params.strip_prefix("preload; as=") {
+  let (is_origin, allow_co, tail) = if let Some(after) = params.strip_prefix("preload; as=") {
     let (as_val, tail) = after.split_once(';').map_or((after, ""), |(a, t)| (a, t));
     if PRELOAD_AS_TYPES.binary_search(&as_val).is_err() {
       return false;
     }
-    if tail.is_empty() { "" } else { tail.strip_prefix(' ').unwrap_or("\0") }
+    (false, true, if tail.is_empty() { "" } else { tail.strip_prefix(' ').unwrap_or("\0") })
   } else if let Some(after) = params.strip_prefix("modulepreload") {
-    if after.is_empty() { "" } else { after.strip_prefix("; ").unwrap_or("\0") }
+    (false, true, if after.is_empty() { "" } else { after.strip_prefix("; ").unwrap_or("\0") })
+  } else if let Some(after) = params.strip_prefix("preconnect") {
+    (true, true, if after.is_empty() { "" } else { after.strip_prefix("; ").unwrap_or("\0") })
+  } else if let Some(after) = params.strip_prefix("dns-prefetch") {
+    (true, false, after)
   } else {
     return false;
   };
+  let href_ok = if is_origin { is_valid_https_origin(href) } else { is_valid_link_href(href) };
+  if !href_ok {
+    return false;
+  }
+  if !allow_co {
+    return tail.is_empty();
+  }
   matches!(tail, "" | "crossorigin" | "crossorigin=anonymous" | "crossorigin=use-credentials")
 }
 /// Returns `true` if `user_agent` identifies an HTML-limited search crawler or social/link-preview bot

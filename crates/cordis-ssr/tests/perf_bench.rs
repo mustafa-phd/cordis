@@ -772,3 +772,33 @@ fn perf_bench_cordis_ssr_ppr_in_order_resume() {
     println!("{label:<42} median={median_us:>8.2} us  min={min_us:>8.2} us  (n={iters})");
   }
 }
+
+#[test]
+#[ignore]
+fn perf_bench_cordis_ssr_escape_swar() {
+  let json_clean_24 = r#"{"id":123,"ok":true}"#;
+  let json_clean_64 = r#"{"user":{"id":12345,"name":"Alice Smith","active":true}}"#;
+  let json_clean_112 = r#"{"user":{"id":12345,"name":"Alice Smith","roles":["admin","editor"],"active":true,"theme":"dark"}}"#;
+  let json_clean_512 = r#"{"user":{"id":12345,"name":"Alice Smith","roles":["admin","editor"],"active":true,"prefs":{"theme":"dark","lang":"en-US"}}}"#.repeat(4);
+  let json_dirty_64 = r#"{"html":"<script>alert(1)</script> & <b>hi</b>","ok":1}"#;
+  let json_dirty_512 = "{\"html\":\"<script>alert(1)</script> & <b>hi</b>\",\"sep\":\"a\u{2028}b\",\"gt\":\"x>y\",\"ok\":1234567890}".repeat(5);
+
+  bench("escape_script_json_clean_24", 1_000_000, || {
+    black_box(escape_script_json(black_box(json_clean_24)));
+  });
+  bench("escape_script_json_clean_64", 1_000_000, || {
+    black_box(escape_script_json(black_box(json_clean_64)));
+  });
+  bench("escape_script_json_clean_112", 1_000_000, || {
+    black_box(escape_script_json(black_box(json_clean_112)));
+  });
+  bench("escape_script_json_clean_512", 500_000, || {
+    black_box(escape_script_json(black_box(&json_clean_512)));
+  });
+  bench("escape_script_json_dirty_64", 200_000, || {
+    black_box(escape_script_json(black_box(json_dirty_64)));
+  });
+  bench("escape_script_json_dirty_512", 100_000, || {
+    black_box(escape_script_json(black_box(&json_dirty_512)));
+  });
+}

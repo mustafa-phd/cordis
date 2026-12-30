@@ -296,11 +296,38 @@ fn escape_script_json_from(s: &str, p: usize) -> Cow<'_, str> {
   o.push_str(&s[last..]);
   Cow::Owned(o)
 }
+#[inline(always)]
+fn find_script_json_swar(b: &[u8]) -> Option<usize> {
+  let (chunks, rem) = b.as_chunks::<8>();
+  let mut off = 0usize;
+  for chunk in chunks {
+    let w = u64::from_le_bytes(*chunk);
+    let mut m = swar_text_mask(w) | has_zero_byte(w ^ 0xE2E2_E2E2_E2E2_E2E2);
+    while m != 0 {
+      let pos = off + first_mask_offset(m);
+      if b[pos] != 0xE2 || is_ls_or_ps(b, pos) {
+        return Some(pos);
+      }
+      m &= m - 1;
+    }
+    off += 8;
+  }
+  for (j, &c) in rem.iter().enumerate() {
+    if matches!(c, b'&' | b'<' | b'>') || (c == 0xE2 && is_ls_or_ps(b, off + j)) {
+      return Some(off + j);
+    }
+  }
+  None
+}
 pub fn escape_script_json(s: &str) -> Cow<'_, str> {
   let b = s.as_bytes();
-  let first = match memchr3(b'&', b'<', b'>', b) {
-    None => memchr(0xE2, b).and_then(|rel| find_ls_or_ps_from(b, rel, b.len())),
-    Some(p1) => Some(memchr(0xE2, &b[..p1]).and_then(|rel| find_ls_or_ps_from(b, rel, p1)).unwrap_or(p1)),
+  let first = if b.len() < 64 {
+    find_script_json_swar(b)
+  } else {
+    match memchr3(b'&', b'<', b'>', b) {
+      None => memchr(0xE2, b).and_then(|rel| find_ls_or_ps_from(b, rel, b.len())),
+      Some(p1) => Some(memchr(0xE2, &b[..p1]).and_then(|rel| find_ls_or_ps_from(b, rel, p1)).unwrap_or(p1)),
+    }
   };
   first.map_or(Cow::Borrowed(s), |p| escape_script_json_from(s, p))
 }

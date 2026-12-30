@@ -1,4 +1,4 @@
-use crate::http::format_link_header;
+use crate::http::{format_link_header, is_same_origin_path};
 use alloc::{borrow::ToOwned, string::String, vec::Vec};
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,7 +28,7 @@ impl HeadElement {
   /// Formats this head element as an RFC 8288 HTTP `Link` preload header value when applicable and safe.
   pub fn to_link_header(&self) -> Option<String> {
     match self {
-      Self::Link { rel, href } => format_link_header(href, rel, None, None),
+      Self::Link { rel, href } => is_same_origin_path(href.trim()).then(|| format_link_header(href, rel, None, None)).flatten(),
       Self::Preload { href, as_type, crossorigin } => format_link_header(href, "preload", Some(as_type), crossorigin.as_deref()),
       Self::Stylesheet { href, .. } => format_link_header(href, "stylesheet", None, None),
       _ => None,
