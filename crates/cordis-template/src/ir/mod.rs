@@ -402,14 +402,6 @@ impl CompiledTemplate {
     self.exec.ops.len()
   }
   #[inline]
-  pub fn shares_exec_program(&self, other: &Self) -> bool {
-    Arc::ptr_eq(&self.exec, &other.exec)
-  }
-  #[inline]
-  pub fn single_static_html(&self) -> Option<&str> {
-    if let [ExecOp::StaticHtml(sp)] = self.exec.ops_slice(self.exec.root_range) { Some(self.exec.pool_str(*sp)) } else { None }
-  }
-  #[inline]
   pub(crate) fn summary_flags(&self) -> InlineSummary {
     self.inline_summary
   }

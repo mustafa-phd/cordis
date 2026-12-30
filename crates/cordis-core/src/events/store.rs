@@ -327,9 +327,11 @@ pub(super) struct HookSnap {
 const _: () = assert!(size_of::<HookSnap>() <= 64);
 
 impl HookSnap {
-  impl_ctx_fwd!(priv:
+  impl_ctx_fwd!(priv_inline:
     all_unscoped() -> bool => |s| (s.dispose_epoch & UNSCOPED_BIT) != 0;
     dispose_epoch() -> u64 => |s| s.dispose_epoch & DISPOSE_EPOCH_MASK;
+  );
+  impl_ctx_fwd!(priv:
     load_wild_merged(name: &str, wildcards: &WildcardRegistry, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> => |s| s.with_wild_merged(name, wildcards, sync_only, |m| m.cloned());
   );
   #[inline]
@@ -428,8 +430,24 @@ pub(super) struct ExactBucket {
   pub(super) buckets: TopicBuckets,
   pub(super) slot: Option<Arc<TopicSlot>>,
 }
+type SnapLeaseTable = OnceLock<Box<[Arc<crate::context::PaddedLease<Arc<HookSnap>>>; crate::context::LEASE_SHARDS]>>;
+pub(super) struct FastSingleSnap {
+  pub(super) snap: Arc<HookSnap>,
+  leases: SnapLeaseTable,
+}
+impl FastSingleSnap {
+  pub(super) fn new(snap: Arc<HookSnap>) -> Arc<Self> {
+    Arc::new(Self { snap, leases: OnceLock::new() })
+  }
+  #[inline]
+  pub(super) fn weak_lease(&self, shard: usize) -> Weak<crate::context::PaddedLease<Arc<HookSnap>>> {
+    let table = self.leases.get_or_init(|| Box::new(std::array::from_fn(|_| Arc::new(crate::context::PaddedLease(Arc::clone(&self.snap))))));
+    Arc::downgrade(&table[shard])
+  }
+}
+
 #[derive(Default)]
-pub(super) struct ShardDrops(pub(super) Vec<Arc<HookSnap>>, pub(super) Vec<Arc<ShardSnap>>);
+pub(super) struct ShardDrops(pub(super) Vec<Arc<HookSnap>>, pub(super) Vec<Arc<ShardSnap>>, pub(super) Vec<Arc<FastSingleSnap>>);
 pub(super) struct ShardState {
   pub(super) buckets: SingleOrMap<&'static str, ExactBucket>,
   pub(super) pending_keys: DirtyKeys<&'static str>,
@@ -457,7 +475,7 @@ pub(super) fn bump_shard_version(atom: &AtomicU64, set_nonempty: Option<bool>) {
 #[repr(align(64))]
 #[repr(C)]
 pub(super) struct EventShard {
-  pub(super) fast_single: CachePadded<ArcSwapOption<HookSnap>>,
+  pub(super) fast_single: ArcSwapOption<FastSingleSnap>,
   pub(super) version: AtomicU64,
   pub(super) dispose_epoch: AtomicU64,
   pub(super) snap: ArcSwap<ShardSnap>,
@@ -467,7 +485,7 @@ pub(super) struct EventShard {
 impl EventShard {
   pub(super) fn new() -> Self {
     Self {
-      fast_single: CachePadded(ArcSwapOption::empty()),
+      fast_single: ArcSwapOption::empty(),
       version: AtomicU64::new(0),
       dispose_epoch: AtomicU64::new(0),
       snap: ArcSwap::new(Arc::clone(&EMPTY_SHARD_SNAP)),
@@ -475,10 +493,10 @@ impl EventShard {
       state: Mutex::new(ShardState { buckets: SingleOrMap::Empty, pending_keys: DirtyKeys::default(), has_snap: false }),
     }
   }
-  pub(super) fn publish_fast_single(&self, single: Option<Arc<HookSnap>>) -> Option<Arc<HookSnap>> {
+  pub(super) fn publish_fast_single(&self, single: Option<Arc<HookSnap>>) -> Option<Arc<FastSingleSnap>> {
     match single {
       Some(s) if s.fast.is_some() && (self.version.load(Ordering::SeqCst) & ALL_FLAG_BITS) == 0 => {
-        let old = self.fast_single.swap(Some(s));
+        let old = self.fast_single.swap(Some(FastSingleSnap::new(s)));
         if (self.version.load(Ordering::SeqCst) & ALL_FLAG_BITS) != 0 {
           drop(self.fast_single.swap(None));
         }
@@ -686,7 +704,7 @@ impl EventShard {
         *has_snap = false;
         _ = pending_keys.insert(name, ());
         self.pending_inserts.store(true, Ordering::Release);
-        drops.0.extend(self.fast_single.swap(None));
+        drops.2.extend(self.fast_single.swap(None));
         drops.1.push(self.snap.swap(Arc::clone(&DIRTY_SHARD_SNAP)));
         self.bump_version();
       }
@@ -699,7 +717,7 @@ impl EventShard {
       self.pending_inserts.store(false, Ordering::Release);
       if st.has_snap {
         drops.1.push(self.snap.swap(Arc::clone(&EMPTY_SHARD_SNAP)));
-        drops.0.extend(self.fast_single.swap(None));
+        drops.2.extend(self.fast_single.swap(None));
         st.has_snap = false;
       }
       return bump_shard_version(&self.version, Some(false));
@@ -728,7 +746,7 @@ impl EventShard {
     };
     st.has_snap = !matches!(&*next, ShardSnap::Empty | ShardSnap::Dirty);
     drops.1.push(self.snap.swap(next));
-    drops.0.extend(self.publish_fast_single(next_fast));
+    drops.2.extend(self.publish_fast_single(next_fast));
     self.bump_version();
   }
   pub(super) fn remove_with<R>(&self, f: impl FnOnce(&mut ShardState, &mut ShardDrops, &mut Vec<&'static str>) -> (R, bool)) -> R {

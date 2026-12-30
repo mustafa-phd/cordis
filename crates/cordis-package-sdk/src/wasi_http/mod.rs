@@ -1,25 +1,28 @@
 //! Ergonomic WASI HTTP (`wasi:http@0.2.0`) guest request/response wrappers, streaming bodies, traits, and macros.
 mod error;
+mod extensions;
+mod extract;
+mod router;
 mod transport;
-#[path = "../wasi_extract.rs"]
-mod wasi_extract;
-#[path = "../wasi_router.rs"]
-mod wasi_router;
-use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
-use cordis_integrity::HEX_NIBBLE_LUT;
+mod urlencoded;
+use alloc::{borrow::Cow, format, string::String, vec::Vec};
 use cordis_package_wasm::wire::codec::{decode, encode};
 pub use cordis_package_wasm::wire::services::http::HttpHeaders;
 use cordis_package_wasm::wire::services::http::{HttpHeaderValues, HttpHeadersIter};
 use cordis_package_wasm::wire::services::server::POSTCARD_CONTENT_TYPE;
-use core::{
-  any::{Any, TypeId},
-  fmt,
-  str::Utf8Error,
-};
+use core::{fmt, str::Utf8Error};
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 use error::map_wit_error_code;
 use error::transport_err;
 pub use error::{DnsErrorPayload, ErrorCode, FieldSizePayload, HttpError, TlsAlertReceivedPayload};
+pub use extensions::Extensions;
+pub use extract::{Extension, ExtractionRejection, FromRequest, FromRequestParts, Handler, Headers, Path, Postcard, RequestParts, State, typed};
+#[cfg(feature = "std")]
+pub use extract::{Form, Query};
+pub use router::{
+  RouteHandler, RouteMiddleware, RouteNext, RouteParams, Router, StatefulRouteHandler, StatefulRouteMiddleware, StatefulRouteNext, StatefulStreamingRouteHandler, StatefulStreamingRouteMiddleware,
+  StatefulStreamingRouteNext, StreamingRouteHandler, StreamingRouteMiddleware, StreamingRouteNext, StreamingRouter,
+};
 use serde::{Serialize, de::DeserializeOwned};
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
 pub use transport::dispatch_streaming_handler;
@@ -33,101 +36,12 @@ pub use transport::{
   start_request, start_request_with_options, start_streaming_request, wait_all, wait_any,
 };
 use transport::{validate_head, validate_headers};
-pub use wasi_extract::{Extension, ExtractionRejection, FromRequest, FromRequestParts, Handler, Headers, Path, Postcard, RequestParts, State, typed};
 #[cfg(feature = "std")]
-pub use wasi_extract::{Form, Query};
-pub use wasi_router::{
-  RouteHandler, RouteMiddleware, RouteNext, RouteParams, Router, StatefulRouteHandler, StatefulRouteMiddleware, StatefulRouteNext, StatefulStreamingRouteHandler, StatefulStreamingRouteMiddleware,
-  StatefulStreamingRouteNext, StreamingRouteHandler, StreamingRouteMiddleware, StreamingRouteNext, StreamingRouter,
-};
+use urlencoded::validate_urlencoded_input;
+pub use urlencoded::{MAX_URLENCODED_BYTES, MAX_URLENCODED_PAIRS};
+use urlencoded::{encode_urlencoded_pairs, parse_urlencoded_pairs};
 pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_URLENCODED_BYTES: usize = 256 * 1024;
-pub const MAX_URLENCODED_PAIRS: usize = 1_024;
 pub const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
-const URLENCODED_HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-fn decode_urlencoded_component(input: &[u8]) -> Cow<'_, str> {
-  if !input.iter().any(|&b| b == b'+' || b == b'%') {
-    return match core::str::from_utf8(input) {
-      Ok(s) => Cow::Borrowed(s),
-      Err(_) => String::from_utf8_lossy(input),
-    };
-  }
-  let (mut out, mut i) = (Vec::with_capacity(input.len()), 0usize);
-  while i < input.len() {
-    match input[i] {
-      b'+' => {
-        out.push(b' ');
-        i += 1;
-      }
-      b'%' if i + 2 < input.len() => {
-        let (hi, lo) = (HEX_NIBBLE_LUT[input[i + 1] as usize], HEX_NIBBLE_LUT[input[i + 2] as usize]);
-        if (hi | lo) < 16 {
-          out.push((hi << 4) | lo);
-          i += 3;
-        } else {
-          out.push(b'%');
-          i += 1;
-        }
-      }
-      b => {
-        out.push(b);
-        i += 1;
-      }
-    }
-  }
-  match String::from_utf8(out) {
-    Ok(s) => Cow::Owned(s),
-    Err(e) => Cow::Owned(String::from_utf8_lossy(e.as_bytes()).into_owned()),
-  }
-}
-fn parse_urlencoded_pairs(input: &[u8]) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
-  let bounded = &input[..input.len().min(MAX_URLENCODED_BYTES)];
-  bounded.split(|&b| b == b'&').filter(|seg| !seg.is_empty()).take(MAX_URLENCODED_PAIRS).map(|seg| match seg.iter().position(|&b| b == b'=') {
-    Some(eq) => (decode_urlencoded_component(&seg[..eq]), decode_urlencoded_component(&seg[eq + 1..])),
-    None => (decode_urlencoded_component(seg), Cow::Borrowed("")),
-  })
-}
-fn encode_urlencoded_component(s: &str, out: &mut String) {
-  for &b in s.as_bytes() {
-    match b {
-      b' ' => out.push('+'),
-      b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'*' | b'-' | b'.' | b'_' => out.push(b as char),
-      _ => {
-        out.push('%');
-        out.push(URLENCODED_HEX_UPPER[(b >> 4) as usize] as char);
-        out.push(URLENCODED_HEX_UPPER[(b & 0x0F) as usize] as char);
-      }
-    }
-  }
-}
-fn encode_urlencoded_pairs<I, K, V>(pairs: I) -> String
-where
-  I: IntoIterator<Item = (K, V)>,
-  K: AsRef<str>,
-  V: AsRef<str>,
-{
-  let mut out = String::new();
-  for (k, v) in pairs {
-    if !out.is_empty() {
-      out.push('&');
-    }
-    encode_urlencoded_component(k.as_ref(), &mut out);
-    out.push('=');
-    encode_urlencoded_component(v.as_ref(), &mut out);
-  }
-  out
-}
-#[cfg(feature = "std")]
-fn validate_urlencoded_input(bytes: &[u8]) -> Result<(), HttpError> {
-  if bytes.len() > MAX_URLENCODED_BYTES {
-    return Err(HttpError::UrlEncoded(format!("URL-encoded payload ({} bytes) exceeds maximum allowed ({MAX_URLENCODED_BYTES} bytes)", bytes.len())));
-  }
-  let pairs = bytes.split(|&b| b == b'&').filter(|seg| !seg.is_empty()).take(MAX_URLENCODED_PAIRS + 1).count();
-  if pairs > MAX_URLENCODED_PAIRS {
-    return Err(HttpError::UrlEncoded(format!("URL-encoded pair count exceeds maximum allowed ({MAX_URLENCODED_PAIRS})")));
-  }
-  Ok(())
-}
 pub const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
 pub const JSON_CONTENT_TYPE: &str = "application/json";
 pub const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
@@ -227,78 +141,6 @@ macro_rules! impl_http_body_methods {
       serde_json::from_slice(&self.body).map_err(HttpError::from)
     }
   };
-}
-trait AnyClone: Any + Send + Sync {
-  fn clone_box(&self) -> Box<dyn AnyClone>;
-  fn as_any(&self) -> &dyn Any;
-  fn as_any_mut(&mut self) -> &mut dyn Any;
-  fn into_any(self: Box<Self>) -> Box<dyn Any>;
-}
-impl<T: Clone + Send + Sync + 'static> AnyClone for T {
-  fn clone_box(&self) -> Box<dyn AnyClone> {
-    Box::new(self.clone())
-  }
-  fn as_any(&self) -> &dyn Any {
-    self
-  }
-  fn as_any_mut(&mut self) -> &mut dyn Any {
-    self
-  }
-  fn into_any(self: Box<Self>) -> Box<dyn Any> {
-    self
-  }
-}
-/// Type-erased per-request extensions map keyed by [`TypeId`].
-///
-/// Allocates lazily on first insertion so empty requests incur zero heap overhead.
-#[derive(Default)]
-pub struct Extensions {
-  map: BTreeMap<TypeId, Box<dyn AnyClone>>,
-}
-impl Extensions {
-  #[inline]
-  pub const fn new() -> Self {
-    Self { map: BTreeMap::new() }
-  }
-  pub fn insert<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
-    self.map.insert(TypeId::of::<T>(), Box::new(val)).and_then(|prev| prev.into_any().downcast::<T>().ok().map(|b| *b))
-  }
-  #[inline]
-  pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-    self.map.get(&TypeId::of::<T>())?.as_ref().as_any().downcast_ref::<T>()
-  }
-  #[inline]
-  pub fn get_mut<T: Send + Sync + 'static>(&mut self) -> Option<&mut T> {
-    self.map.get_mut(&TypeId::of::<T>())?.as_mut().as_any_mut().downcast_mut::<T>()
-  }
-  pub fn remove<T: Send + Sync + 'static>(&mut self) -> Option<T> {
-    self.map.remove(&TypeId::of::<T>()).and_then(|v| v.into_any().downcast::<T>().ok().map(|b| *b))
-  }
-  #[inline]
-  pub fn contains<T: Send + Sync + 'static>(&self) -> bool {
-    self.map.contains_key(&TypeId::of::<T>())
-  }
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.map.len()
-  }
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.map.is_empty()
-  }
-  pub fn clear(&mut self) {
-    self.map.clear();
-  }
-}
-impl Clone for Extensions {
-  fn clone(&self) -> Self {
-    Self { map: self.map.iter().map(|(&id, v)| (id, v.as_ref().clone_box())).collect() }
-  }
-}
-impl fmt::Debug for Extensions {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("Extensions").field("len", &self.len()).finish()
-  }
 }
 #[derive(Debug, Clone)]
 pub struct Request<B = Vec<u8>> {

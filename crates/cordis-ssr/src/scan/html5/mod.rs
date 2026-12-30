@@ -2,7 +2,7 @@ mod attr;
 mod clean;
 mod template;
 
-pub use clean::{CleanHtmlScanState, scan_clean_html_chunk};
+pub use clean::{CleanHtmlScanState, CleanHtmlValidator, scan_clean_html_chunk};
 pub(crate) use template::TemplateScanState;
 
 use super::{
@@ -62,7 +62,7 @@ fn push_bytes_str(out: &mut String, bytes: &[u8], escape_lt: bool) {
   }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Html5Scanner {
   pub(in crate::scan) ns: NsStack,
   pub(super) raw_tag: Option<&'static str>,

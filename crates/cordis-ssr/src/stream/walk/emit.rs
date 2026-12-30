@@ -3,7 +3,6 @@ use crate::{
   escape::{write_attr, write_escaped_attr},
   html::{ClientDirective, Html, Island},
   sanitize::{AttrKind, classify_attr, has_ascii_prefix, is_blocked_fragment_id, sanitize_style_attr, sanitize_url_slice, visit_sanitized_srcset_attr},
-  scan::TemplateScanState,
   stream::{DeferFut, PendItem, PendKind, SuspFut, write_tpl_open},
 };
 use cordis_integrity::ascii::push_u64;
@@ -45,7 +44,7 @@ pub(in crate::stream) fn alloc_slot_id(nid: &mut u64, budget: &mut WalkBudget) -
   Some(id)
 }
 pub(in crate::stream) fn emit_slot_marker<T: TmplSink>(tmpl: &mut T, out: &mut String, prefix: &str, id: u64) {
-  let suffix = if tmpl.state().is_some_and(TemplateScanState::in_foreign) { "\"/>" } else { "\"></template>" };
+  let suffix = if tmpl.state().is_some_and(|s| s.in_foreign()) { "\"/>" } else { "\"></template>" };
   tmpl.emit_ok(out, None, false, |o| write_tpl_open(o, "cordis-s-", prefix, id, Some("data-cordis-s"), suffix));
 }
 pub(super) fn push_pend(v: &mut Vec<PendItem>, nid: &mut u64, err_fb: Option<Box<Html>>, content: SuspFut, budget: &mut WalkBudget) -> Option<u64> {
@@ -92,10 +91,25 @@ pub(super) fn write_island_open_prefix(n: &str, d: Option<&ClientDirective>, mod
 }
 pub(in crate::stream) fn initial_capacity(html: &Html) -> usize {
   match html {
-    Html::Text(s) | Html::Raw(s) | Html::TypedChunk(s, _) => s.len(),
+    Html::Text(s) | Html::Raw(s) => s.len(),
+    Html::TypedChunk(c) => c.0.len(),
     Html::Fragment(v) => {
-      let sum = v.iter().take(16).map(|x| if let Html::Raw(s) | Html::Text(s) | Html::TypedChunk(s, _) = x { s.len() } else { 0 }).fold(0usize, usize::saturating_add);
-      sum.saturating_add(if matches!(v.first(), Some(Html::Raw(r) | Html::TypedChunk(r, _)) if has_ascii_prefix(r, b"<!doctype html>")) { 4096 } else { 0 })
+      let sum = v
+        .iter()
+        .take(16)
+        .map(|x| match x {
+          Html::Raw(s) | Html::Text(s) => s.len(),
+          Html::TypedChunk(c) => c.0.len(),
+          _ => 0,
+        })
+        .fold(0usize, usize::saturating_add);
+      sum.saturating_add(
+        if matches!(v.first(), Some(Html::Raw(r)) if has_ascii_prefix(r, b"<!doctype html>")) || matches!(v.first(), Some(Html::TypedChunk(c)) if has_ascii_prefix(&c.0, b"<!doctype html>")) {
+          4096
+        } else {
+          0
+        },
+      )
     }
     Html::Element(tag, _, _) if tag.eq_ignore_ascii_case("html") => 4096,
     _ => 0,

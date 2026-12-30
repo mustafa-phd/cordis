@@ -4043,3 +4043,188 @@ async fn watcher_confined_root_refresh_detects_swap_after_cache_eviction_detache
   sentinel.dispose();
   watcher.dispose();
 }
+
+#[cfg(unix)]
+struct RestorePermGuard {
+  path: std::path::PathBuf,
+  mode: u32,
+}
+#[cfg(unix)]
+impl Drop for RestorePermGuard {
+  fn drop(&mut self) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+  }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_walk_and_glob_continue_on_unreadable_subdir_with_exact_url() {
+  use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+  use std::os::unix::process::CommandExt as _;
+
+  let dir = TestDir::new("walk-unreadable");
+  dir.write("root.txt", "root");
+  dir.write("a_good/ok1.txt", "ok1");
+  dir.write("b_denied/secret.txt", "secret");
+  dir.write("c_good/ok2.txt", "ok2");
+  let denied_dir = dir.join("b_denied");
+  if std::fs::metadata(&denied_dir).unwrap().uid() == 0 {
+    if std::env::var_os("CORDIS_FS_DROPPED_UID").is_none() {
+      let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "local_and_security::local_walk_and_glob_continue_on_unreadable_subdir_with_exact_url", "--nocapture"])
+        .env("CORDIS_FS_DROPPED_UID", "1")
+        .uid(65534)
+        .gid(65534)
+        .output()
+        .expect("spawn unprivileged UID 65534 probe");
+      assert!(output.status.success(), "unprivileged probe failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }
+    return;
+  }
+  std::fs::set_permissions(&denied_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+  let _restore = RestorePermGuard { path: denied_dir, mode: 0o755 };
+  let expected_err_url = dir.url("b_denied");
+  let root_url = dir.url("");
+
+  for (label, fs) in [("unconfined", local_fs()), ("confined", confined_local_fs(&root_url, FsPermissionSet::READ))] {
+    let walk_items: Vec<_> = fs.walk(&root_url).collect().await;
+    let walk_errs: Vec<_> = walk_items.iter().filter_map(|r| r.as_ref().err()).collect();
+    let walk_ok: Vec<&str> = walk_items.iter().filter_map(|r| r.as_ref().ok().map(|e| e.relative_path.as_str())).collect();
+    assert_eq!(walk_errs.len(), 1, "{label} walk errs: {walk_errs:?}");
+    assert_eq!(walk_errs[0].code, FsErrorCode::PermissionDenied, "{label} walk err code");
+    assert_eq!(walk_errs[0].url(), Some(&expected_err_url), "{label} walk err url must match failing subdir");
+    for expected in ["root.txt", "a_good/ok1.txt", "c_good/ok2.txt"] {
+      assert!(walk_ok.contains(&expected), "{label} walk missing {expected}: {walk_ok:?}");
+    }
+
+    let glob_items: Vec<_> = fs.glob(&root_url, ["**/*.txt"]).collect().await;
+    let glob_errs: Vec<_> = glob_items.iter().filter_map(|r| r.as_ref().err()).collect();
+    let glob_ok: Vec<&str> = glob_items.iter().filter_map(|r| r.as_ref().ok().map(|e| e.relative_path.as_str())).collect();
+    assert_eq!(glob_errs.len(), 1, "{label} glob errs: {glob_errs:?}");
+    assert_eq!(glob_errs[0].code, FsErrorCode::PermissionDenied, "{label} glob err code");
+    assert_eq!(glob_errs[0].url(), Some(&expected_err_url), "{label} glob err url must match failing subdir");
+    for expected in ["root.txt", "a_good/ok1.txt", "c_good/ok2.txt"] {
+      assert!(glob_ok.contains(&expected), "{label} glob missing {expected}: {glob_ok:?}");
+    }
+  }
+}
+
+#[tokio::test]
+async fn local_walk_root_init_errors_terminate_cleanly() {
+  let dir = TestDir::new("walk-root-errors");
+  let fs = local_fs();
+
+  let missing_url = dir.url("does-not-exist/");
+  let missing_items: Vec<_> = fs.walk(&missing_url).collect().await;
+  assert_eq!(missing_items.len(), 1);
+  let err = missing_items[0].as_ref().unwrap_err();
+  assert_eq!(err.code, FsErrorCode::NotFound);
+  assert_eq!(err.url(), Some(&missing_url));
+
+  let allowed_dir = dir.mkdir("allowed");
+  let denied_dir = dir.mkdir("denied");
+  let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
+  let denied_url = Url::from_directory_path(&denied_dir).unwrap();
+  let scoped = fs.with_intercept(FsIntercept::allow(allowed_url.as_str(), FsPermissionSet::READ)).unwrap();
+  let denied_items: Vec<_> = scoped.walk(&denied_url).collect().await;
+  assert_eq!(denied_items.len(), 1);
+  let err = denied_items[0].as_ref().unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  assert_eq!(err.url(), Some(&denied_url));
+}
+
+#[cfg(target_os = "linux")]
+fn count_open_fds_under(root: &Path) -> usize {
+  std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten().filter(|ent| std::fs::read_link(ent.path()).is_ok_and(|target| target.starts_with(root))).count()
+}
+
+#[tokio::test]
+async fn local_walk_max_open_bounds_open_dir_handles_on_deep_tree() {
+  use std::sync::atomic::AtomicUsize;
+
+  let dir = TestDir::new("walk-max-open-32");
+  let mut rel_chain = String::new();
+  let mut expected_files = Vec::new();
+  for level in 1..=32 {
+    if !rel_chain.is_empty() {
+      rel_chain.push('/');
+    }
+    rel_chain.push_str(&format!("d{level:02}"));
+    if matches!(level, 1 | 8 | 16 | 24) {
+      let sib = format!("{rel_chain}/z_sib_{level:02}/leaf.txt");
+      dir.write(&sib, "sib");
+      expected_files.push(sib);
+    }
+  }
+  let deepest = format!("{rel_chain}/deep.txt");
+  dir.write(&deepest, "deep");
+  expected_files.push(deepest);
+  dir.write("z_top_sib/top.txt", "top");
+  expected_files.push("z_top_sib/top.txt".to_owned());
+
+  let root_url = dir.url("");
+  #[cfg(target_os = "linux")]
+  let canon_root = std::fs::canonicalize(dir.path()).unwrap();
+
+  for (label, fs, extra_root_fds) in [("unconfined", local_fs(), 0usize), ("confined", confined_local_fs(&root_url, FsPermissionSet::READ), 1usize)] {
+    let _ = extra_root_fds;
+    for max_open in [4usize, 1usize, 0usize] {
+      let effective_max = max_open.max(1);
+      let peak_fds = Arc::new(AtomicUsize::new(0));
+      let peak_clone = Arc::clone(&peak_fds);
+      #[cfg(target_os = "linux")]
+      let root_for_cb = canon_root.clone();
+      let mut opts = if max_open == 0 { WalkOptions { max_open: 0, ..Default::default() } } else { WalkOptions::default().max_open(max_open) };
+      opts = opts.filter_entry(move |_| {
+        #[cfg(target_os = "linux")]
+        {
+          let cur = count_open_fds_under(&root_for_cb);
+          peak_clone.fetch_max(cur, Ordering::Relaxed);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = &peak_clone;
+        true
+      });
+      let entries: Vec<_> = fs.walk_with(&root_url, opts).try_collect().await.unwrap();
+      let rels: Vec<&str> = entries.iter().map(|e| e.relative_path.as_str()).collect();
+      for exp in &expected_files {
+        assert!(rels.contains(&exp.as_str()), "{label} max_open={max_open} missing {exp}");
+      }
+      #[cfg(target_os = "linux")]
+      {
+        let peak = peak_fds.load(Ordering::Relaxed);
+        assert!(peak <= effective_max + extra_root_fds, "{label} max_open={max_open}: observed peak {peak} FDs > limit {}", effective_max + extra_root_fds);
+      }
+    }
+
+    let globbed: Vec<_> = fs.glob_with(&root_url, ["**/*.txt"], WalkOptions::default().max_open(4)).try_collect().await.unwrap();
+    let glob_rels: Vec<&str> = globbed.iter().map(|e| e.relative_path.as_str()).collect();
+    for exp in &expected_files {
+      assert!(glob_rels.contains(&exp.as_str()), "{label} glob max_open=4 missing {exp}");
+    }
+  }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_walk_max_open_reopens_across_symlink_jumps() {
+  let dir = TestDir::new("walk-max-open-sym");
+  dir.write("target/t1/t2/t3/t4/deep.txt", "deep");
+  dir.write("target/t1/z_sib/sib.txt", "sib");
+  dir.mkdir("work/a");
+  dir.symlink(dir.join("target"), "work/a/jump");
+  dir.write("work/a/z_after/after.txt", "after");
+  dir.write("work/z_root/end.txt", "end");
+
+  let conf_url = dir.url("");
+  let walk_url = dir.url("work/");
+  for (label, fs) in [("unconfined", local_fs()), ("confined", confined_local_fs(&conf_url, FsPermissionSet::READ))] {
+    let opts = WalkOptions { follow_symlinks: true, ..Default::default() }.max_open(2);
+    let entries: Vec<_> = fs.walk_with(&walk_url, opts).try_collect().await.unwrap();
+    let rels: Vec<&str> = entries.iter().map(|e| e.relative_path.as_str()).collect();
+    for exp in ["a/jump/t1/t2/t3/t4/deep.txt", "a/jump/t1/z_sib/sib.txt", "a/z_after/after.txt", "z_root/end.txt"] {
+      assert!(rels.contains(&exp), "{label} missing {exp} in {rels:?}");
+    }
+  }
+}

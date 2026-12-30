@@ -1689,3 +1689,70 @@ async fn caller_fiber_introspection_isolation_across_derived_and_child_contexts(
   plug_a.dispose().await.unwrap();
   plug_b.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn fiber_error_report_context_forwarding_and_no_override_hook() {
+  use cordis_core::{FiberErrorReport, RealmId};
+
+  struct OverrideSvc {
+    override_calls: Arc<AtomicUsize>,
+    caller_override_calls: Arc<AtomicUsize>,
+  }
+  impl Service for OverrideSvc {
+    const NAME: &'static str = "sec.override_check";
+    type Metadata = String;
+    fn resolve_intercept(&self, _ctx: &Context) -> Self::Metadata {
+      self.override_calls.fetch_add(1, Ordering::SeqCst);
+      "override-value".into()
+    }
+    fn resolve_intercept_with_caller(&self, _ctx: &Context, _caller: Option<&Context>) -> Self::Metadata {
+      self.caller_override_calls.fetch_add(1, Ordering::SeqCst);
+      "caller-override-value".into()
+    }
+  }
+
+  let svc = OverrideSvc { override_calls: Arc::new(AtomicUsize::new(0)), caller_override_calls: Arc::new(AtomicUsize::new(0)) };
+  let root = RootHandle::new();
+  let derived_realm = RealmId::new();
+  let derived_ctx = root.isolate::<OverrideSvc>(Some(derived_realm)).intercept::<OverrideSvc>("derived-meta".into());
+
+  // Derived root context: FiberErrorReport forwards realm_id and resolve_intercept from the emitting context
+  // without ever invoking Service::resolve_intercept or resolve_intercept_with_caller overrides.
+  let derived_rep = FiberErrorReport::new(&derived_ctx, CoreError::custom("derived-boom"));
+  assert_eq!(derived_rep.realm_id(OverrideSvc::NAME), derived_realm);
+  assert_eq!(derived_rep.resolve_intercept(&svc), "derived-meta");
+  assert_eq!(svc.override_calls.load(Ordering::SeqCst), 0);
+  assert_eq!(svc.caller_override_calls.load(Ordering::SeqCst), 0);
+
+  // Isolated/intercepted child context inside a component fiber also forwards its own context
+  // and never invokes Service override hooks.
+  let child_realm = RealmId::new();
+  let reported_realm = Arc::new(Mutex::new(None::<RealmId>));
+  let reported_meta = Arc::new(Mutex::new(None::<String>));
+  let (rr, rm) = (Arc::clone(&reported_realm), Arc::clone(&reported_meta));
+  let svc_obs = OverrideSvc { override_calls: Arc::clone(&svc.override_calls), caller_override_calls: Arc::clone(&svc.caller_override_calls) };
+  let _d_err = root
+    .on_error(move |rep| {
+      *rr.lock().unwrap() = Some(rep.realm_id(OverrideSvc::NAME));
+      *rm.lock().unwrap() = Some(rep.resolve_intercept(&svc_obs));
+      Ok(())
+    })
+    .unwrap();
+
+  let child_fiber = root
+    .use_component(
+      Component::new(move |ctx| {
+        let sub = ctx.isolate::<OverrideSvc>(Some(child_realm)).intercept::<OverrideSvc>("child-meta".into());
+        sub.report_error(CoreError::custom("child-boom"));
+        Ok(EffectOutput::None)
+      })
+      .with_name("child-ctx-err"),
+    )
+    .unwrap();
+  assert_eq!(child_fiber.settle().await, FiberSnapshot::Active);
+  assert_eq!(*reported_realm.lock().unwrap(), Some(child_realm));
+  assert_eq!(reported_meta.lock().unwrap().as_deref(), Some("child-meta"));
+  assert_eq!(svc.override_calls.load(Ordering::SeqCst), 0);
+  assert_eq!(svc.caller_override_calls.load(Ordering::SeqCst), 0);
+  child_fiber.dispose().await.unwrap();
+}

@@ -98,7 +98,7 @@ impl ServiceRegistryInner {
       SlotData::Eager(v) => Ok(Some(v)),
       SlotData::Lazy(lazy) => self.materialize_slot(binding, &lazy).map(Some),
       SlotData::Transient(transient) => transient.create().map(Some),
-      SlotData::Scoped(scoped) => scoped.get_or_init_scoped(ctx).map(Some),
+      SlotData::Scoped(scoped) => scoped.get_or_init_scoped(ctx, &self.lazy_coord).map(Some),
       SlotData::AsyncLazy(_) | SlotData::AsyncTransient(_) | SlotData::AsyncScoped(_) => Err(CoreError::AsyncResolutionRequired(binding.name.as_ref().to_owned())),
       SlotData::Alias { .. } => Ok(None),
     }

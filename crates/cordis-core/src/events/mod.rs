@@ -8,9 +8,24 @@ macro_rules! impl_ctx_fwd {
   (priv: $($m:ident $([$($gen:tt)*])? ($($arg:ident: $ty:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => {
     $(pub(super) fn $m $(<$($gen)*>)? (&self, $($arg: $ty),*) -> $ret { let $s = self; $body })+
   };
+  (priv_inline: $($m:ident $([$($gen:tt)*])? ($($arg:ident: $ty:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => {
+    $(#[inline(always)] pub(super) fn $m $(<$($gen)*>)? (&self, $($arg: $ty),*) -> $ret { let $s = self; $body })+
+  };
   (priv_mut: $($m:ident $([$($gen:tt)*])? ($($arg:ident: $ty:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => {
     $(pub(super) fn $m $(<$($gen)*>)? (&mut self, $($arg: $ty),*) -> $ret { let $s = self; $body })+
   };
+}
+
+macro_rules! dispatch_traced {
+  ($bus:expr, $scope:expr, $emitter:expr, |$traced:ident| $call:expr) => {{
+    if $bus.is_traced() {
+      const $traced: bool = true;
+      $bus.finish_traced_opt($scope, $emitter, $call)
+    } else {
+      const $traced: bool = false;
+      $call.0
+    }
+  }};
 }
 
 macro_rules! impl_reg_pair {

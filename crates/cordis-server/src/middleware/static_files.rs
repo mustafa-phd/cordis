@@ -75,7 +75,7 @@ mod native {
   use crate::http::{format_http_date_buf, if_range_matches, is_fresh, sanitized_header_value};
   use crate::response::FinalizedBody;
   use crate::server::router::prefix_from_path;
-  use crate::{BoxByteStream, HttpResponseData, HttpRoute, NativeBytes, Request, Response, RouteNext, RouteOptions, Server, ServerError};
+  use crate::{BoxNativeByteStream, HttpResponseData, HttpRoute, NativeBytes, Request, Response, RouteNext, RouteOptions, Server, ServerError};
   use bytes::Bytes;
   use cordis_core::Context;
   use cordis_fs::{EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, OpenedBody, ResolveAndOpenResult, StatOptions, Stats, glob::GlobMatcher};
@@ -161,7 +161,7 @@ mod native {
   enum OpenedStatic {
     Empty,
     Inline(NativeBytes),
-    Stream(Bytes, cordis_fs::ByteStream),
+    Stream(NativeBytes, cordis_fs::ByteStream),
   }
   pub fn register(ctx: &Context, cfg: StaticConfig) -> Result<Arc<HttpRoute>, ServerError> {
     let srv = ctx.get_named::<Server>("std:server").ok_or_else(|| ServerError::internal("std:server not registered"))?;
@@ -227,7 +227,7 @@ mod native {
       drain_empty(&mut strm).await?;
       return Ok(OpenedStatic::Inline(NativeBytes::from(first)));
     }
-    bail_if!(expected_len > INLINE_STATIC_LIMIT, Ok(OpenedStatic::Stream(Bytes::from(first), strm)));
+    bail_if!(expected_len > INLINE_STATIC_LIMIT, Ok(OpenedStatic::Stream(NativeBytes::from(first), strm)));
     let mut buf = Vec::with_capacity(expected_len as usize);
     buf.extend_from_slice(&first);
     while let Some(chunk) = strm.next().await.transpose()? {
@@ -262,7 +262,7 @@ mod native {
       }
     }
   }
-  fn exact_length_stream(first: Bytes, rest: cordis_fs::ByteStream, expected_len: u64) -> BoxByteStream {
+  fn exact_length_stream(first: NativeBytes, rest: cordis_fs::ByteStream, expected_len: u64) -> BoxNativeByteStream {
     let rem = expected_len.saturating_sub(first.len() as u64);
     Box::pin(futures_util::stream::unfold((Some(first), Some(rest), rem), |(first, rest, rem)| async move {
       if let Some(chunk) = first {
@@ -274,7 +274,7 @@ mod native {
           Some(Ok(chunk)) if chunk.is_empty() => continue,
           Some(Ok(chunk)) => {
             return Some(match rem.checked_sub(chunk.len() as u64) {
-              Some(next_rem) => (Ok(Bytes::from(chunk)), (None, (next_rem > 0).then_some(strm), next_rem)),
+              Some(next_rem) => (Ok(NativeBytes::from(chunk)), (None, (next_rem > 0).then_some(strm), next_rem)),
               None => (Err(ServerError::internal("static file grew during read")), (None, None, 0)),
             });
           }
@@ -377,7 +377,7 @@ mod native {
     let body = match opened {
       OpenedStatic::Empty => FinalizedBody::Empty,
       OpenedStatic::Inline(b) => FinalizedBody::from_native_bytes(b),
-      OpenedStatic::Stream(first, rest) => FinalizedBody::Stream { stream: exact_length_stream(first, rest, expected_len), content_length: Some(expected_len) },
+      OpenedStatic::Stream(first, rest) => FinalizedBody::NativeStream { stream: exact_length_stream(first, rest, expected_len), content_length: Some(expected_len) },
     };
     res.finish_with(
       |d| {

@@ -108,6 +108,7 @@ async fn local_watch_hub_multiplexes_200_concurrent_watches_and_shuts_down() {
   dir.write_file("shared/nested/deep.txt", "v1");
   rec.expect(WatchEventKind::Create, "/shared/nested/deep.txt").await;
   rec.dispose();
+  WatchHarness::start(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await.dispose();
   dir.write_file("shared/top.txt", "v2");
   non_rec.expect(WatchEventKind::Create, "/shared/top.txt").await;
   non_rec.dispose();
@@ -217,6 +218,7 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
     dir.write_file("shared/sub00/deep.txt", "deep");
     rec.expect(WatchEventKind::Create, "/shared/sub00/deep.txt").await;
     rec.dispose();
+    WatchHarness::start(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await.dispose();
 
     // Verify non-recursive subscriber still receives direct events after downgrade.
     dir.write_file("shared/after_downgrade.txt", "top");
@@ -576,6 +578,94 @@ async fn pruning_dead_subscriber_releases_active_hub_count_and_exits_watcher_thr
   dir.write_file("after_stale_dispose.txt", "ok");
   active.expect(WatchEventKind::Create, "/after_stale_dispose.txt").await;
   active.dispose();
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+}
+
+#[tokio::test]
+async fn watch_hub_deep_tree_downgrade_releases_nested_watches_and_reasserts_descendant() {
+  let _test_guard = HUB_TEST_LOCK.lock().await;
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-hub-deep-downgrade");
+  for i in 0..4 {
+    for j in 0..4 {
+      dir.create_dir(format!("tree/a{i}/b{j}/c0"));
+      dir.create_dir(format!("tree/a{i}/b{j}/c1"));
+    }
+  }
+
+  let root_url = dir_url(&dir, "tree/");
+  let desc_url = dir_url(&dir, "tree/a0/b0/c0/");
+  let mut non_rec = WatchHarness::start(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  let mut desc = WatchHarness::start(&fs, &desc_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+
+  #[cfg(target_os = "linux")]
+  let before_rec = count_inotify_watches();
+
+  let mut rec = WatchHarness::start(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+  #[cfg(target_os = "linux")]
+  {
+    let with_rec = count_inotify_watches();
+    assert!(with_rec >= before_rec + 40, "expected recursive watch on depth-3 tree to add >=40 inotify watches (before={before_rec}, with_rec={with_rec})");
+  }
+
+  dir.write_file("tree/a2/b2/c1/deep.txt", "deep");
+  rec.expect(WatchEventKind::Create, "/tree/a2/b2/c1/deep.txt").await;
+
+  // Downgrade recursive watch and synchronize on worker draining the removal.
+  rec.dispose();
+  WatchHarness::start(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await.dispose();
+
+  #[cfg(target_os = "linux")]
+  {
+    let after_downgrade = count_inotify_watches();
+    assert!(after_downgrade <= before_rec + 2, "expected downgrade to release all depth>=2 inotify watches (before={before_rec}, after={after_downgrade})");
+  }
+
+  // Root non-recursive watcher still receives direct events.
+  dir.write_file("tree/top_after.txt", "top");
+  non_rec.expect(WatchEventKind::Create, "/tree/top_after.txt").await;
+
+  // Independent deep descendant watcher was reasserted and still receives events.
+  dir.write_file("tree/a0/b0/c0/desc_after.txt", "desc");
+  desc.expect(WatchEventKind::Create, "/tree/a0/b0/c0/desc_after.txt").await;
+
+  desc.dispose();
+  non_rec.dispose();
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+}
+
+#[tokio::test]
+async fn watch_hub_repeated_downgrade_cycles_do_not_leak_descriptors() {
+  let _test_guard = HUB_TEST_LOCK.lock().await;
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-hub-downgrade-stress");
+  for i in 0..3 {
+    for j in 0..3 {
+      dir.create_dir(format!("root/d{i}/e{j}/f"));
+    }
+  }
+  let root_url = dir_url(&dir, "root/");
+  let non_rec = WatchHarness::start(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  #[cfg(target_os = "linux")]
+  let baseline = count_inotify_watches();
+
+  for _ in 0..20 {
+    let rec = WatchHarness::start(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+    rec.dispose();
+    WatchHarness::start(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await.dispose();
+  }
+
+  #[cfg(target_os = "linux")]
+  {
+    let after = count_inotify_watches();
+    assert!(after <= baseline + 2, "repeated downgrade cycles leaked inotify watches (baseline={baseline}, after={after})");
+  }
+
+  non_rec.dispose();
   #[cfg(target_os = "linux")]
   wait_for_watcher_threads(0).await;
 }

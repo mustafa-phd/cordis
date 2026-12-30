@@ -84,10 +84,10 @@ pub use ascii::{has_byte_swar, has_byte_swar_mask, has_zero_byte, parse_ascii_u6
 #[cfg(feature = "attestation")]
 pub use attestation::*;
 pub use codec::{
-  DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, DepthState, DepthWrap, HEX_LOWER, HEX_NIBBLE_LUT, PostcardCodec, PostcardDecodeError, StackOrVecBuf, StackOrVecFlavor, VarintError,
-  WireCursor, WireCursorError, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_borrowed_with_limits, decode_postcard_bounded, decode_postcard_prefix_with_limits,
-  decode_postcard_with_limits, encode_hex_lower, encode_postcard, encode_postcard_bounded, encode_postcard_into_bounded, hex_nibble, postcard_varint_len, read_varint_u64, varint_u64_len,
-  with_encoded_postcard_bounded, write_len_prefixed_bytes, write_varint_u64,
+  DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, DepthGuard, DepthState, DepthWrap, HEX_LOWER, HEX_NIBBLE_LUT, PostcardCodec, PostcardDecodeError, StackOrVecBuf, StackOrVecFlavor,
+  VarintError, WireCursor, WireCursorError, WrapState, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_borrowed_with_limits, decode_postcard_bounded,
+  decode_postcard_prefix_with_limits, decode_postcard_with_limits, encode_hex_lower, encode_postcard, encode_postcard_bounded, encode_postcard_framed_into_bounded, encode_postcard_into_bounded,
+  hex_nibble, postcard_varint_len, read_varint_u64, varint_u64_len, with_encoded_postcard_bounded, write_len_prefixed_bytes, write_varint_u64,
 };
 pub use config_de::{ConfigDecodeError, ConfigDecodeOptions, ConfigNode, ConfigNodeDeserializer, ConfigNodeKind, deserialize_config_node, normalize_config_key};
 #[cfg(feature = "hash")]

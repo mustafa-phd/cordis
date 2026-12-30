@@ -3925,3 +3925,88 @@ async fn sync_init_coordinator_multi_thread_runtime_uses_block_in_place_without_
   assert_eq!(waiter.await.unwrap()?, 123);
   Ok(())
 }
+
+#[test]
+fn cross_scope_and_lazy_to_scoped_sync_init_cycles_and_parallel_scopes() -> Result<(), CoreError> {
+  use std::sync::atomic::AtomicBool;
+  struct LazyA(u32);
+  cordis_core::impl_service!(LazyA => "cross.lazy.a");
+  struct ScopedB(u32);
+  cordis_core::impl_service!(ScopedB => "cross.scoped.b");
+  struct ScopedC(u32);
+  cordis_core::impl_service!(ScopedC => "cross.scoped.c");
+
+  // 1. Cross-thread cycle between a lazy service and a scoped service must return CircularDependency.
+  let root = Context::new();
+  let scope_ctx = root.with_child_scope();
+  let bar_ls = Arc::new(Barrier::new(2));
+  let (f_la, f_sb) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+  let (b1, b2, sc_for_lazy) = (Arc::clone(&bar_ls), Arc::clone(&bar_ls), scope_ctx.clone());
+  let _d_la = root.provide_lazy::<LazyA, _>(move |_| {
+    if f_la.swap(false, Ordering::SeqCst) {
+      b1.wait();
+    }
+    let _ = sc_for_lazy.service::<ScopedB>()?;
+    Ok(Arc::new(LazyA(1)))
+  })?;
+  let _d_sb = root.provide_scoped::<ScopedB, _>(move |ctx| {
+    if f_sb.swap(false, Ordering::SeqCst) {
+      b2.wait();
+    }
+    let _ = ctx.service::<LazyA>()?;
+    Ok(Arc::new(ScopedB(2)))
+  })?;
+  let (t1_ctx, t2_ctx) = (root.clone(), scope_ctx.clone());
+  let h1 = std::thread::spawn(move || t1_ctx.service::<LazyA>().map(|s| s.0));
+  let h2 = std::thread::spawn(move || t2_ctx.service::<ScopedB>().map(|s| s.0));
+  let (r1, r2) = (h1.join().unwrap(), h2.join().unwrap());
+  assert!(
+    matches!(r1, Err(CoreError::CircularDependency { .. })) || matches!(r2, Err(CoreError::CircularDependency { .. })),
+    "expected CircularDependency across lazy-to-scoped cycle, got r1={r1:?}, r2={r2:?}"
+  );
+
+  // 2. Cross-thread cycle across two distinct scopes must return CircularDependency.
+  let root2 = Context::new();
+  let (scope1, scope2) = (root2.with_child_scope(), root2.with_child_scope());
+  let bar_cs = Arc::new(Barrier::new(2));
+  let (f_b, f_c) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+  let (bc1, bc2, s2_for_b, s1_for_c) = (Arc::clone(&bar_cs), Arc::clone(&bar_cs), scope2.clone(), scope1.clone());
+  let _d_b = root2.provide_scoped::<ScopedB, _>(move |_| {
+    if f_b.swap(false, Ordering::SeqCst) {
+      bc1.wait();
+    }
+    let _ = s2_for_b.service::<ScopedC>()?;
+    Ok(Arc::new(ScopedB(10)))
+  })?;
+  let _d_c = root2.provide_scoped::<ScopedC, _>(move |_| {
+    if f_c.swap(false, Ordering::SeqCst) {
+      bc2.wait();
+    }
+    let _ = s1_for_c.service::<ScopedB>()?;
+    Ok(Arc::new(ScopedC(20)))
+  })?;
+  let (c1, c2) = (scope1.clone(), scope2.clone());
+  let h3 = std::thread::spawn(move || c1.service::<ScopedB>().map(|s| s.0));
+  let h4 = std::thread::spawn(move || c2.service::<ScopedC>().map(|s| s.0));
+  let (r3, r4) = (h3.join().unwrap(), h4.join().unwrap());
+  assert!(
+    matches!(r3, Err(CoreError::CircularDependency { .. })) || matches!(r4, Err(CoreError::CircularDependency { .. })),
+    "expected CircularDependency across two scopes, got r3={r3:?}, r4={r4:?}"
+  );
+
+  // 3. Independent concurrent initialization of the same scoped service in two distinct scopes runs in parallel.
+  let root3 = Context::new();
+  let (pa, pb) = (root3.with_child_scope(), root3.with_child_scope());
+  let bar_par = Arc::new(Barrier::new(2));
+  let bp = Arc::clone(&bar_par);
+  let _d_par = root3.provide_scoped::<ScopedB, _>(move |ctx| {
+    bp.wait();
+    Ok(Arc::new(ScopedB(ctx.fiber().id() as u32)))
+  })?;
+  let (pa2, pb2) = (pa.clone(), pb.clone());
+  let hp1 = std::thread::spawn(move || pa2.service::<ScopedB>().map(|s| s.0));
+  let hp2 = std::thread::spawn(move || pb2.service::<ScopedB>().map(|s| s.0));
+  assert!(hp1.join().unwrap().is_ok());
+  assert!(hp2.join().unwrap().is_ok());
+  Ok(())
+}

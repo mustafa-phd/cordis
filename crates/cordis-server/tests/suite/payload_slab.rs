@@ -817,3 +817,139 @@ async fn payload_slab_mid_body_tcp_disconnect_surfaces_payload_read_error_and_re
 
   dispose(&ctx).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn payload_slab_bounded_promote_backpressure_and_overflow_drop_reclaim() {
+  use futures_util::Stream as _;
+  use std::sync::Mutex as StdMutex;
+  use tokio::sync::Notify;
+
+  let (ctx, server) = start_with(|c| {
+    c.workers = Some(1);
+    c.max_connections = 512;
+    c.compression = CompressionConfig::disabled();
+    c.body_limit = BodyLimit::Bytes(2 * 1024 * 1024);
+  })
+  .await;
+  let addr = server.public_url().strip_prefix("http://").unwrap().to_owned();
+
+  let captured = Arc::new(StdMutex::new(Vec::<cordis_server::BoxByteStream>::new()));
+  let captured_notify = Arc::new(Notify::new());
+  let cap_ref = Arc::clone(&captured);
+  let cap_ntf = Arc::clone(&captured_notify);
+  server
+    .on(&ctx, "POST", "/capture-stream", move |req, res| {
+      let cap_ref = Arc::clone(&cap_ref);
+      let cap_ntf = Arc::clone(&cap_ntf);
+      async move {
+        let s = req.raw_stream().await?;
+        cap_ref.lock().unwrap().push(s);
+        cap_ntf.notify_one();
+        res.text("captured");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let worker_parked = Arc::new(Notify::new());
+  let unpark_rx = Arc::new(StdMutex::new(None::<std::sync::mpsc::Receiver<()>>));
+  let wp_ref = Arc::clone(&worker_parked);
+  let rx_ref = Arc::clone(&unpark_rx);
+  server
+    .on(&ctx, "GET", "/park-worker", move |_req, res| {
+      let wp = Arc::clone(&wp_ref);
+      let rx_slot = Arc::clone(&rx_ref);
+      async move {
+        let rx = rx_slot.lock().unwrap().take().expect("unpark rx");
+        wp.notify_one();
+        let _ = rx.recv();
+        res.text("resumed");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  server
+    .on(&ctx, "POST", "/health-echo", |req, res| async move {
+      res.bytes(req.body_bytes().await?);
+      Ok(())
+    })
+    .unwrap();
+
+  async fn open_pending_streams(addr: &str, count: usize, captured: &Arc<StdMutex<Vec<cordis_server::BoxByteStream>>>, notify: &Arc<Notify>) -> Vec<TcpStream> {
+    let partial_req = b"POST /capture-stream HTTP/1.1\r\nHost: localhost\r\nContent-Length: 262144\r\nConnection: close\r\n\r\nhello";
+    let mut conns = Vec::with_capacity(count);
+    for _ in 0..count {
+      let mut s = TcpStream::connect(addr).await.unwrap();
+      s.set_nodelay(true).unwrap();
+      s.write_all(partial_req).await.unwrap();
+      conns.push(s);
+    }
+    loop {
+      let notified = notify.notified();
+      if captured.lock().unwrap().len() >= count {
+        break;
+      }
+      notified.await;
+    }
+    conns
+  }
+
+  // 1. Bounded Promote backpressure (> 64 off-thread promotes while worker is stalled)
+  let conns_promote = open_pending_streams(&addr, 80, &captured, &captured_notify).await;
+  let mut streams_promote: Vec<_> = captured.lock().unwrap().drain(..).collect();
+
+  let (unpark_tx, rx) = std::sync::mpsc::channel::<()>();
+  *unpark_rx.lock().unwrap() = Some(rx);
+  let park_addr = addr.clone();
+  let parked_fut = worker_parked.notified();
+  let park_task = tokio::spawn(async move {
+    let _ = send_raw_http(&park_addr, b"GET /park-worker HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+  });
+  parked_fut.await;
+
+  let mut backpressure_503 = 0usize;
+  let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+  for s in &mut streams_promote {
+    if let std::task::Poll::Ready(Some(Err(ServerError::Http(ref e)))) = std::pin::Pin::new(s).poll_next(&mut cx)
+      && e.status == 503
+    {
+      backpressure_503 += 1;
+    }
+  }
+  assert!(backpressure_503 >= 16, "expected at least 16 bounded-bridge 503 backpressure errors, got {backpressure_503}");
+
+  drop(streams_promote);
+  let _ = unpark_tx.send(());
+  park_task.await.unwrap();
+  drop(conns_promote);
+
+  // 2. Non-blocking overflow Drop reclamation (> 256 off-thread drops while worker is stalled)
+  let conns_drop = open_pending_streams(&addr, 300, &captured, &captured_notify).await;
+  let streams_drop: Vec<_> = captured.lock().unwrap().drain(..).collect();
+
+  let (unpark_tx2, rx2) = std::sync::mpsc::channel::<()>();
+  *unpark_rx.lock().unwrap() = Some(rx2);
+  let park_addr2 = addr.clone();
+  let parked_fut2 = worker_parked.notified();
+  let park_task2 = tokio::spawn(async move {
+    let _ = send_raw_http(&park_addr2, b"GET /park-worker HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+  });
+  parked_fut2.await;
+
+  // Dropping 300 off-thread handles overflows DROP_QUEUE_CAP (256) without blocking or panicking.
+  drop(streams_drop);
+
+  let _ = unpark_tx2.send(());
+  park_task2.await.unwrap();
+  drop(conns_drop);
+
+  // Server remains healthy and reuses reclaimed slab slots cleanly.
+  let ok_payload = make_pattern(128 * 1024, 77);
+  let hdr = format!("POST /health-echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", ok_payload.len());
+  let (st, body) = send_raw_http(&addr, &[hdr.as_bytes(), &ok_payload].concat()).await;
+  assert_eq!(st, 200);
+  assert_eq!(body, ok_payload);
+
+  dispose(&ctx).await;
+}

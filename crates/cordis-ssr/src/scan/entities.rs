@@ -64,10 +64,6 @@ pub(super) fn parse_num_entity<const HEX: bool>(rb: &[u8]) -> (usize, u32, bool)
   (idx, val, overflow)
 }
 #[inline(always)]
-fn find_next_amp(b: &[u8]) -> Option<usize> {
-  memchr(b'&', b)
-}
-#[inline(always)]
 fn decode_entities_inner<const STRICT: bool>(s: &str) -> Option<Cow<'_, str>> {
   let sb = s.as_bytes();
   let Some(first) = memchr(b'&', sb) else { return Some(Cow::Borrowed(s)) };
@@ -112,7 +108,7 @@ fn decode_entities_inner<const STRICT: bool>(s: &str) -> Option<Cow<'_, str>> {
     } else {
       out.push('&')
     }
-    let Some(i) = find_next_amp(&sb[pos..]) else {
+    let Some(i) = memchr(b'&', &sb[pos..]) else {
       out.push_str(&s[pos..]);
       break;
     };

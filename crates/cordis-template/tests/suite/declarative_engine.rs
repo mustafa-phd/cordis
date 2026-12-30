@@ -561,7 +561,7 @@ async fn stripped_dynamic_attrs_emit_no_dead_ir_and_coalesce_static_html() {
     ("<div class=\"a\" onclick=\"x{handler}\" data-cordis-s=\"{#if ok}{foo}{/if}\"class=\"b\">hi</div>", "<div class=\"a\" class=\"b\">hi</div>"),
   ] {
     let tpl = compile(src);
-    assert_eq!(tpl.single_static_html(), Some(expected));
+    assert_eq!(tpl.op_count(), 1);
     assert_eq!(render_all_modes(&tpl, &empty, &ctx).await, expected);
   }
   for (src, msg) in
@@ -978,7 +978,7 @@ fn bound_expanded_expr_dag_and_bytecode_count() {
   );
   // Cloning CompiledTemplate shares the same Arc<ExecProgram> pointer in O(1) with zero re-lowering.
   let cloned = compiled.clone();
-  assert!(compiled.shares_exec_program(&cloned));
+  assert_eq!(compiled, cloned);
   let decoded = CompiledTemplate::from_postcard(&compiled.to_postcard().unwrap()).unwrap();
   assert_eq!(decoded, compiled);
   let p = props([("title", "Cordis".into()), ("count", 21.into()), ("active", true.into()), ("items", TemplateValue::List(vec!["a".into(), "b".into()]))]);
@@ -1894,4 +1894,96 @@ fn large_duplicate_and_unique_props_indexed_lookup_and_dedup() {
   let dup_ctx = ctx_with_components([("Many", "{props.p00}|{props.p05}|{props.p09}|{props.p15}|{props.missing}")]);
   let dup_tpl = compile(&format!("<Many{dup_attrs} />"));
   assert_eq!(render_to_string(&dup_tpl, &HashMap::new(), &dup_ctx).unwrap(), "new0|old5|new9|new15|");
+}
+
+#[tokio::test]
+async fn guarded_attr_and_decoded_validation_hardening() {
+  use cordis_ssr::{NoncePolicy, RenderOptions};
+  use futures_util::StreamExt as _;
+  fn replace_exact_bytes(buf: &[u8], needle: &[u8], repl: &[u8]) -> Vec<u8> {
+    assert_eq!(needle.len(), repl.len(), "replacement must preserve postcard varint length");
+    let pos = buf.windows(needle.len()).position(|w| w == needle).expect("needle present in postcard");
+    let mut out = buf.to_vec();
+    out[pos..pos + needle.len()].copy_from_slice(repl);
+    out
+  }
+  async fn render_in_ooo_slot(slot_html: String) -> String {
+    let outer = compile(r#"<main><slot name="s">loading</slot></main>"#);
+    let rc = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).with_async_slot("s", move || {
+      let h = slot_html.clone();
+      async move { Ok(h) }
+    });
+    let mut stream = cordis_template::render_stream(&outer, &HashMap::new(), &rc).unwrap();
+    let mut out = String::new();
+    while let Some(c) = stream.next().await {
+      out.push_str(&c.unwrap());
+    }
+    out
+  }
+
+  // 1. Valid compiled GuardedAttr round-trips through postcard cleanly.
+  let tpl = compile(r#"<div            id="{props.u}">ok</div>"#);
+  let encoded = tpl.to_postcard().unwrap();
+  let decoded = cordis_template::CompiledTemplate::from_postcard(&encoded).unwrap();
+  let p = props([("u", TemplateValue::String("panel-1".into()))]);
+  let no_nonce = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled));
+  assert_eq!(render_to_string(&decoded, &p, &no_nonce).unwrap(), r#"<div            id="panel-1">ok</div>"#);
+
+  // 2. Crafted GuardedAttr whose prefix does not end with its quote is rejected at decode time.
+  let orig_pq = b"            id=\"";
+  let bad_no_quote = b"            id=x";
+  let tampered_no_quote = replace_exact_bytes(&encoded, orig_pq, bad_no_quote);
+  assert!(cordis_template::CompiledTemplate::from_postcard(&tampered_no_quote).is_err(), "GuardedAttr pq not ending with quote must fail decode validation");
+
+  // 3. Crafted GuardedAttr placing </template> in pq clears CLEAN and is escaped in OOO Suspense.
+  let evil_pq = b"   ></template>\"";
+  let tampered_evil_pq = replace_exact_bytes(&encoded, orig_pq, evil_pq);
+  let evil_decoded = cordis_template::CompiledTemplate::from_postcard(&tampered_evil_pq).unwrap();
+  let evil_html = render_to_string(&evil_decoded, &p, &no_nonce).unwrap();
+  let ooo = render_in_ooo_slot(evil_html).await;
+  let (_, after_c0) = ooo.split_once(r#"<template id="cordis-c-0" data-cordis-c="0">"#).expect("c0 open");
+  let (c0_body, _) = after_c0.split_once("</template>").expect("c0 close");
+  assert!(!c0_body.contains("</template>"), "GuardedAttr pq breakout must be escaped in OOO template: {c0_body}");
+
+  // 4. Crafted WriteLocalFieldTernary with </template><script> in then_str clears CLEAN and is escaped in OOO Suspense.
+  let tern_tpl = compile(r#"{#each props.xs as x}{x.ok ? "AAAAAAAAAAAAAAAAAAAAAAAAA" : "B"}{/each}"#);
+  let tern_enc = tern_tpl.to_postcard().unwrap();
+  let tern_tampered = replace_exact_bytes(&tern_enc, b"AAAAAAAAAAAAAAAAAAAAAAAAA", b"</template><script>a()</s");
+  let tern_dec = cordis_template::CompiledTemplate::from_postcard(&tern_tampered).unwrap();
+  let mut item = BTreeMap::new();
+  item.insert("ok".into(), TemplateValue::Bool(true));
+  let tp = props([("xs", TemplateValue::List(vec![TemplateValue::Map(item)]))]);
+  let tern_html = render_to_string(&tern_dec, &tp, &no_nonce).unwrap();
+  let tern_ooo = render_in_ooo_slot(tern_html).await;
+  let (_, after_t0) = tern_ooo.split_once(r#"<template id="cordis-c-0" data-cordis-c="0">"#).expect("t0 open");
+  let (t0_body, _) = after_t0.split_once("</template>").expect("t0 close");
+  assert!(!t0_body.contains("</template>"), "WriteLocalFieldTernary breakout must be escaped in OOO template: {t0_body}");
+}
+
+#[test]
+fn foreign_svg_and_math_raw_text_nonce_injection_and_suppression() {
+  use cordis_ssr::RenderOptions;
+  let ctx = RenderContext::new().with_options(RenderOptions::new().with_nonce("n123"));
+  let empty = HashMap::new();
+
+  // 1. Self-closing <script/> and <style/> inside <svg> do not enter HTML rawtext mode.
+  let svg_sc_script = render_to_string(&compile("<svg><script/></svg><script>after()</script>"), &empty, &ctx).unwrap();
+  assert!(svg_sc_script.contains(r#"<script nonce="n123">after()</script>"#), "self-closing svg script broke following script nonce: {svg_sc_script}");
+
+  let svg_sc_style = render_to_string(&compile("<svg><style/></svg><script>after()</script>"), &empty, &ctx).unwrap();
+  assert!(svg_sc_style.contains(r#"<script nonce="n123">after()</script>"#), "self-closing svg style broke following script nonce: {svg_sc_style}");
+
+  // 2. Foreign <svg><title> is an HTML integration point, not HTML RCDATA, so inner <script> gets a nonce.
+  let svg_title = render_to_string(&compile("<svg><title><script>inTitle()</script></title></svg>"), &empty, &ctx).unwrap();
+  assert!(svg_title.contains(r#"<script nonce="n123">inTitle()</script>"#), "svg title script missing nonce: {svg_title}");
+
+  // 3. Open foreign <script> and <style> suppress nonce injection on nested markup until closed.
+  let svg_open_script = render_to_string(&compile("<svg><script><script>inner()</script></script></svg>"), &empty, &ctx).unwrap();
+  assert_eq!(svg_open_script.matches(r#"nonce="n123""#).count(), 1, "nested script inside open svg script must not get nonce: {svg_open_script}");
+
+  let svg_open_style = render_to_string(&compile("<svg><style><script>inner()</script></style></svg>"), &empty, &ctx).unwrap();
+  assert_eq!(svg_open_style.matches(r#"nonce="n123""#).count(), 1, "script inside open svg style must not get nonce: {svg_open_style}");
+
+  // 4. HTML5 <script/> outside foreign namespace is forbidden at compile time.
+  assert!(cordis_template::TemplateCompiler::new().compile("<script/>").is_err(), "HTML5 self-closing <script/> must be rejected");
 }

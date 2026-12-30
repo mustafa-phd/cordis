@@ -46,16 +46,31 @@ pub(crate) fn wait_with<T: Send + 'static>(
   })
 }
 
+enum TimerHandle {
+  Tokio(AbortHandle),
+  #[cfg(not(target_family = "wasm"))]
+  Thread(std::thread::Thread),
+}
+impl TimerHandle {
+  fn cancel(self) {
+    match self {
+      Self::Tokio(h) => h.abort(),
+      #[cfg(not(target_family = "wasm"))]
+      Self::Thread(t) => t.unpark(),
+    }
+  }
+}
+
 #[derive(Default)]
 struct AbortCleanup {
-  timer: Option<AbortHandle>,
+  timer: Option<TimerHandle>,
   subs: Vec<AbortSubscription>,
   sources: Vec<AbortSignal>,
 }
 impl AbortCleanup {
   fn clear(self) {
     if let Some(timer) = self.timer {
-      timer.abort();
+      timer.cancel();
     }
     drop(self.subs);
     drop(self.sources);
@@ -122,18 +137,54 @@ impl AbortSignal {
     }
     let inner = AbortInner::new(false);
     let weak = Arc::downgrade(&inner);
-    let handle = tokio::spawn(async move {
-      tokio::time::sleep(duration).await;
-      if let Some(inner) = weak.upgrade() {
-        Self { inner }.trigger(Some("timeout".to_owned()));
+    let timer = if let Ok(rt) = tokio::runtime::Handle::try_current() {
+      Some(TimerHandle::Tokio(
+        rt.spawn(async move {
+          tokio::time::sleep(duration).await;
+          if let Some(inner) = weak.upgrade() {
+            Self { inner }.trigger(Some("timeout".to_owned()));
+          }
+        })
+        .abort_handle(),
+      ))
+    } else {
+      #[cfg(not(target_family = "wasm"))]
+      {
+        std::time::Instant::now().checked_add(duration).and_then(|deadline| {
+          std::thread::Builder::new()
+            .spawn(move || {
+              loop {
+                if weak.strong_count() == 0 {
+                  return;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                  if let Some(inner) = weak.upgrade() {
+                    Self { inner }.trigger(Some("timeout".to_owned()));
+                  }
+                  return;
+                }
+                std::thread::park_timeout(deadline - now);
+              }
+            })
+            .ok()
+            .map(|h| TimerHandle::Thread(h.thread().clone()))
+        })
       }
-    })
-    .abort_handle();
-    let mut cleanup = lock(&inner.cleanup);
-    if !inner.aborted.load(Ordering::SeqCst) {
-      cleanup.timer = Some(handle);
+      #[cfg(target_family = "wasm")]
+      {
+        None
+      }
+    };
+    if let Some(timer) = timer {
+      let mut cleanup = lock(&inner.cleanup);
+      if !inner.aborted.load(Ordering::SeqCst) {
+        cleanup.timer = Some(timer);
+      } else {
+        drop(cleanup);
+        timer.cancel();
+      }
     }
-    drop(cleanup);
     Self { inner }
   }
   pub fn any(signals: impl IntoIterator<Item = Self>) -> Self {

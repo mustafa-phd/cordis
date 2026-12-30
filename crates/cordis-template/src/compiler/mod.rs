@@ -80,7 +80,7 @@ impl TemplateCompiler {
       .transpose()?;
     let (fm_slots, imports) = (lower.next_slot, frontmatter.as_ref().map_or_else(Vec::new, |fm| fm.imports.clone()));
     let (src, last_line, i, end, depth, max_depth, limits, eof_no_gt) = (source, Cell::new(0), body_offset, source.len(), 0, self.limits.max_depth.min(MAX_EXEC_BUILD_DEPTH), &self.limits, false);
-    let mut sc = Scanner { src, line_starts, last_line, i, end, depth, max_depth, limits, eof_no_gt, foreign_depth: 0, tmpl_depth: 0, foreign_raw_depth: 0, raw_depth: 0, lower: &mut lower };
+    let mut sc = Scanner { src, line_starts, last_line, i, end, depth, max_depth, limits, eof_no_gt, foreign_depth: 0, foreign_raw_depth: 0, lower: &mut lower };
     let ops = sc.scan_body(None, &[], EscapeContext::Text, SlotTarget::None)?;
     CompiledTemplate::from_compiled(hash, frontmatter.as_ref(), prop_schema, imports, &lower.exprs, fm_slots, &ops)
   }
@@ -113,25 +113,21 @@ pub(super) struct Scanner<'a, 'b> {
   pub(super) limits: &'a VmLimits,
   pub(super) eof_no_gt: bool,
   pub(super) foreign_depth: u32,
-  pub(super) tmpl_depth: u32,
   pub(super) foreign_raw_depth: u32,
-  pub(super) raw_depth: u32,
   pub(super) lower: &'b mut LowerState<'a>,
 }
 
 impl<'a> Scanner<'a, '_> {
   #[inline(always)]
   pub(super) fn suppresses_nonce(&self) -> bool {
-    self.raw_depth > 0 || self.foreign_raw_depth > 0
+    self.foreign_raw_depth > 0
   }
   #[inline]
   fn on_html_open(&mut self, tag: &str, self_closing: bool) {
     if self_closing {
       return;
     }
-    if tag.eq_ignore_ascii_case("template") {
-      self.tmpl_depth = self.tmpl_depth.saturating_add(1);
-    } else if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
+    if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
       self.foreign_depth = self.foreign_depth.saturating_add(1);
     } else if self.foreign_depth > 0 && (tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")) {
       self.foreign_raw_depth = self.foreign_raw_depth.saturating_add(1);
@@ -139,9 +135,7 @@ impl<'a> Scanner<'a, '_> {
   }
   #[inline]
   fn on_html_close(&mut self, tag: &str) {
-    if tag.eq_ignore_ascii_case("template") {
-      self.tmpl_depth = self.tmpl_depth.saturating_sub(1);
-    } else if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
+    if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
       self.foreign_depth = self.foreign_depth.saturating_sub(1);
       if self.foreign_depth == 0 {
         self.foreign_raw_depth = 0;
@@ -254,7 +248,7 @@ impl<'a> Scanner<'a, '_> {
                 continue;
               }
               Some(b'{' | b'/') if let Some(off) = dynamic_tag_brace_offset(rest) => return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + off))),
-              Some(b'/') if (self.foreign_depth > 0 || self.tmpl_depth > 0 || self.foreign_raw_depth > 0) && rest.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic) => {
+              Some(b'/') if (self.foreign_depth > 0 || self.foreign_raw_depth > 0) && rest.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic) => {
                 let after = &rest[2..];
                 let nlen = after.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'-').count();
                 if nlen > 0 && tag_delim(after.as_bytes().get(nlen)) {
@@ -286,7 +280,10 @@ impl<'a> Scanner<'a, '_> {
                 }
                 if nlen > 0 && tag_delim(ab.get(nlen)) {
                   let tag = &after_lt[..nlen];
-                  if matches!(b.to_ascii_lowercase(), b's' | b't' | b'x' | b'i' | b'n' | b'p') && (is_raw_text_tag(tag) || tag.eq_ignore_ascii_case("iframe") || tag.eq_ignore_ascii_case("noscript")) {
+                  if self.foreign_depth == 0
+                    && matches!(b.to_ascii_lowercase(), b's' | b't' | b'x' | b'i' | b'n' | b'p')
+                    && (is_raw_text_tag(tag) || tag.eq_ignore_ascii_case("iframe") || tag.eq_ignore_ascii_case("noscript"))
+                  {
                     self.scan_raw_text_element_known(tag, nlen, &mut ops, &mut lit, &mut named_slots)?;
                   } else if !matches!(named_slots, SlotTarget::None) {
                     let (open, mut elem_ops, mut elem_lit, mut detected_slot) = (self.i, Vec::new(), String::new(), None);

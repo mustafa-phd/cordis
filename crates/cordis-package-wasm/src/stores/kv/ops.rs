@@ -250,7 +250,7 @@ impl KvStore {
       let mut g = write(&bucket.data);
       let (rk, rb) = if !g.expiry_heap.is_empty() { g.purge_expired(self.inner.now()) } else { (0, 0) };
       let ops = if backend.is_some() {
-        let mut seen = BTreeSet::new();
+        let mut seen = cordis_integrity::fxhash::FxHashSet::with_capacity_and_hasher(keys.len(), Default::default());
         keys.iter().filter(|k| g.entries.contains_key(k.as_str()) && seen.insert(k.as_str())).map(|k| KvBatchMutation::Delete { key: k.clone() }).collect()
       } else {
         Vec::new()

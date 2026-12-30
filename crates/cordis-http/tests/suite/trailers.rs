@@ -532,3 +532,301 @@ async fn spoofed_internal_trailer_header_cannot_steal_concurrent_victim_trailers
   h1_att_srv.abort();
   h2_att_srv.abort();
 }
+
+#[tokio::test]
+async fn dropped_streaming_trailers_propagate_transport_error_and_clean_eof_returns_none() {
+  use cordis_http::{AbortController, HttpErrorCode};
+  use futures_util::StreamExt;
+  use tokio::sync::Notify;
+
+  // 1. Mid-stream HTTP/1.1 chunked disconnect -> TrailersFuture returns NetworkError (not Ok(None)).
+  let h1_disc_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h1 disconnect");
+  let h1_disc_port = h1_disc_listener.local_addr().unwrap().port();
+  let allow_close = Arc::new(Notify::new());
+  let allow_close_s = Arc::clone(&allow_close);
+  let h1_disc_srv = tokio::spawn(async move {
+    let (mut sock, _) = h1_disc_listener.accept().await.expect("accept h1 disc");
+    let _ = read_h1_request_with_trailers(&mut sock).await;
+    sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n").await.expect("write partial chunked");
+    sock.flush().await.unwrap();
+    allow_close_s.notified().await;
+    drop(sock);
+  });
+
+  // 2. Clean HTTP/1.1 chunked response without trailers -> TrailersFuture returns Ok(None).
+  let h1_clean_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h1 clean");
+  let h1_clean_port = h1_clean_listener.local_addr().unwrap().port();
+  let h1_clean_srv = tokio::spawn(async move {
+    let (mut sock, _) = h1_clean_listener.accept().await.expect("accept h1 clean");
+    let _ = read_h1_request_with_trailers(&mut sock).await;
+    sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\n\r\n").await.expect("write clean chunked");
+  });
+
+  // 3. Helper spawning an isolated HTTP/2 prior-knowledge server (either clean EOF or open mid-stream).
+  let spawn_h2_case = |clean_eof: bool, release: Arc<Notify>| async move {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h2 case");
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+      let Ok((mut sock, _)) = listener.accept().await else { return };
+      let mut preface = [0u8; 24];
+      if sock.read_exact(&mut preface).await.is_err() {
+        return;
+      }
+      write_h2_frame(&mut sock, 0x04, 0x00, 0, &[]).await;
+      let sid = loop {
+        let (ftype, flags, sid, _) = read_h2_frame(&mut sock).await;
+        if ftype == 0x04 && (flags & 0x01) == 0 {
+          write_h2_frame(&mut sock, 0x04, 0x01, 0, &[]).await;
+        } else if ftype == 0x01 {
+          break sid;
+        }
+      };
+      write_h2_frame(&mut sock, 0x01, 0x04, sid, &[0x88]).await;
+      if clean_eof {
+        write_h2_frame(&mut sock, 0x00, 0x01, sid, b"h2-clean-ok").await;
+        let mut drain = [0u8; 64];
+        let _ = sock.read(&mut drain).await;
+      } else {
+        write_h2_frame(&mut sock, 0x00, 0x00, sid, b"h2-part").await;
+        release.notified().await;
+      }
+    });
+    (port, task)
+  };
+  let h2_release = Arc::new(Notify::new());
+  let (h2_abort_port, h2_abort_srv) = spawn_h2_case(false, Arc::clone(&h2_release)).await;
+  let (h2_drop_port, h2_drop_srv) = spawn_h2_case(false, Arc::clone(&h2_release)).await;
+  let (h2_clean_port, h2_clean_srv) = spawn_h2_case(true, Arc::clone(&h2_release)).await;
+
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+
+  // Verify mid-stream HTTP/1.1 disconnect propagates NetworkError on TrailersFuture.
+  let resp = http.get(format!("http://127.0.0.1:{h1_disc_port}/disc")).send().await.expect("h1 disc head");
+  let tr_fut = resp.take_trailers_receiver().expect("h1 disc trailers receiver");
+  let mut stream = resp.stream();
+  let first = stream.next().await.expect("first chunk").expect("first chunk ok");
+  assert_eq!(first.as_ref(), b"hello");
+  allow_close.notify_one();
+  let body_err = stream.next().await.expect("expected body error").expect_err("mid-stream disconnect must fail body");
+  assert_eq!(body_err.code(), Some(HttpErrorCode::NetworkError));
+  let tr_err = tr_fut.await.expect_err("mid-stream HTTP/1.1 disconnect must fail TrailersFuture");
+  assert_eq!(tr_err.code(), Some(HttpErrorCode::NetworkError));
+
+  // Verify clean HTTP/1.1 chunked response without trailers returns Ok(None).
+  let resp_clean = http.get(format!("http://127.0.0.1:{h1_clean_port}/clean")).send().await.expect("h1 clean");
+  let tr_clean = resp_clean.take_trailers_receiver().expect("h1 clean trailers receiver");
+  assert_eq!(resp_clean.text().await.expect("h1 clean body"), "ok");
+  assert!(tr_clean.await.expect("h1 clean trailers ok").is_none());
+
+  // Verify aborted HTTP/2 streaming body propagates error on TrailersFuture.
+  let ac = AbortController::new();
+  let resp_h2_abort = http.get(format!("http://127.0.0.1:{h2_abort_port}/h2-abort")).http2_prior_knowledge().signal(ac.signal()).send().await.expect("h2 abort head");
+  let tr_h2_abort = resp_h2_abort.take_trailers_receiver().expect("h2 abort trailers receiver");
+  let mut h2_stream = resp_h2_abort.stream();
+  let c = h2_stream.next().await.expect("h2 first chunk").expect("h2 chunk ok");
+  assert_eq!(c.as_ref(), b"h2-part");
+  ac.abort();
+  let _ = h2_stream.next().await;
+  let tr_err = tr_h2_abort.await.expect_err("aborted HTTP/2 stream must fail TrailersFuture");
+  assert_eq!(tr_err.code(), Some(HttpErrorCode::Aborted));
+
+  // Verify dropping HTTP/2 response body early before EOF does NOT send Ok(None) on TrailersFuture.
+  let resp_h2_drop = http.get(format!("http://127.0.0.1:{h2_drop_port}/h2-drop")).http2_prior_knowledge().send().await.expect("h2 drop head");
+  let tr_h2_drop = resp_h2_drop.take_trailers_receiver().expect("h2 drop trailers receiver");
+  drop(resp_h2_drop);
+  let tr_drop_err = tr_h2_drop.await.expect_err("early-dropped HTTP/2 body must fail TrailersFuture");
+  assert_eq!(tr_drop_err.code(), Some(HttpErrorCode::NetworkError));
+
+  // Verify completed HTTP/2 response without trailers returns Ok(None) (also exercises H2 TrailerWireConnector bypass).
+  let resp_h2_clean = http.get(format!("http://127.0.0.1:{h2_clean_port}/h2-clean")).http2_prior_knowledge().send().await.expect("h2 clean");
+  let tr_h2_clean = resp_h2_clean.take_trailers_receiver();
+  assert_eq!(resp_h2_clean.text().await.expect("h2 clean body"), "h2-clean-ok");
+  if let Some(fut) = tr_h2_clean {
+    assert!(fut.await.expect("h2 clean trailers ok").is_none());
+  }
+
+  h2_release.notify_waiters();
+  h1_disc_srv.await.expect("h1 disc srv");
+  h1_clean_srv.await.expect("h1 clean srv");
+  h2_abort_srv.abort();
+  h2_drop_srv.abort();
+  h2_clean_srv.abort();
+}
+
+#[tokio::test]
+async fn http10_gating_and_malformed_or_aborted_chunked_responses_reclaim_trailer_registry() {
+  use cordis_http::{NtexHttpTransport, NtexTransportConfig};
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind leak test server");
+  let port = listener.local_addr().unwrap().port();
+  let srv = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else { break };
+      tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        let Ok(n) = sock.read(&mut buf).await else { return };
+        let head = String::from_utf8_lossy(&buf[..n]);
+        let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+        match path {
+          "/http10-chunked" => {
+            let _ = sock.write_all(b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nX-Cordis-Internal-Trailer-Id: 00000000000000000000000000000001\r\n\r\n5\r\nhello\r\n0\r\n\r\n").await;
+          }
+          "/http10-spoof" => {
+            let _ = sock.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\nX-Cordis-Internal-Trailer-Id: 00000000000000000000000000000001\r\n\r\nhello").await;
+          }
+          "/bad-chunk-size" => {
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZZ\r\n").await;
+          }
+          "/bad-chunk-crlf" => {
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhelloXX0\r\n\r\n").await;
+          }
+          "/oversized-trailer" => {
+            let mut wire = Vec::with_capacity(70 * 1024);
+            wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nX-Huge: ");
+            wire.resize(wire.len() + 65 * 1024, b'a');
+            let _ = sock.write_all(&wire).await;
+          }
+          "/small-chunked-drop" => {
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nX-T: 1\r\n\r\n").await;
+          }
+          _ => {}
+        }
+      });
+    }
+  });
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let (_ctx, http) = crate::common::http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
+
+  // 1a. HTTP/1.0 response with Transfer-Encoding: chunked must never register or leak a TrailerRegistry entry.
+  if let Ok(r10) = http.get(format!("http://127.0.0.1:{port}/http10-chunked")).send().await {
+    assert!(r10.headers.get("x-cordis-internal-trailer-id").is_none(), "HTTP/1.0 response must never expose internal trailer ID");
+    assert!(r10.take_trailers_receiver().is_none(), "HTTP/1.0 response must not attach H1.1 trailers receiver");
+    let _ = r10.bytes().await;
+  }
+  assert_eq!(transport.pending_trailers_len(), 0, "HTTP/1.0 chunked must not leak TrailerRegistry entries");
+
+  // 1b. HTTP/1.0 response with spoofed internal sentinel header must strip it defensively.
+  let r10s = http.get(format!("http://127.0.0.1:{port}/http10-spoof")).send().await.expect("http10 spoof");
+  assert!(r10s.headers.get("x-cordis-internal-trailer-id").is_none(), "HTTP/1.0 response must strip stray internal trailer ID");
+  assert_eq!(r10s.text().await.expect("http10 spoof body"), "hello");
+  assert_eq!(transport.pending_trailers_len(), 0, "HTTP/1.0 spoof must not leak TrailerRegistry entries");
+
+  // 2. Malformed chunk size.
+  if let Ok(r) = http.get(format!("http://127.0.0.1:{port}/bad-chunk-size")).send().await {
+    let _ = r.bytes().await;
+  }
+  assert_eq!(transport.pending_trailers_len(), 0, "malformed chunk size must not leak TrailerRegistry entries");
+
+  // 3. Bad chunk CRLF.
+  if let Ok(r) = http.get(format!("http://127.0.0.1:{port}/bad-chunk-crlf")).send().await {
+    let _ = r.bytes().await;
+  }
+  assert_eq!(transport.pending_trailers_len(), 0, "bad chunk CRLF must not leak TrailerRegistry entries");
+
+  // 4. Oversized trailer section (> 64 KiB).
+  if let Ok(r) = http.get(format!("http://127.0.0.1:{port}/oversized-trailer")).send().await {
+    let _ = r.bytes().await;
+  }
+  assert_eq!(transport.pending_trailers_len(), 0, "oversized trailer must not leak TrailerRegistry entries");
+
+  // 5. Small chunked response completed in one read, then immediately dropped without reading trailers.
+  let r_small = http.get(format!("http://127.0.0.1:{port}/small-chunked-drop")).send().await.expect("small chunked");
+  drop(r_small);
+  assert_eq!(transport.pending_trailers_len(), 0, "dropped small chunked response must not leak TrailerRegistry entries");
+
+  srv.abort();
+}
+
+#[tokio::test]
+async fn h1_wire_64kib_one_byte_chunks_and_1xx_head_and_proxy_origin_rewrite() {
+  use cordis_http::ProxyConfig;
+
+  const PAYLOAD_LEN: usize = 64 * 1024;
+
+  // 1. Server serving:
+  //    - /tiny-chunks: 103 Early Hints + 200 OK with 64 KiB of 1-byte chunks + trailer
+  //    - /head-then-get: HEAD with Transfer-Encoding: chunked (no body), then GET chunked with trailer on same keep-alive connection
+  let srv_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h1 wire test srv");
+  let srv_port = srv_listener.local_addr().unwrap().port();
+  let srv = tokio::spawn(async move {
+    let mut tiny_wire = Vec::with_capacity(128 + PAYLOAD_LEN * 6 + 32);
+    tiny_wire.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n");
+    tiny_wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+    for _ in 0..PAYLOAD_LEN {
+      tiny_wire.extend_from_slice(b"1\r\nz\r\n");
+    }
+    tiny_wire.extend_from_slice(b"0\r\nX-Tiny-Done: yes\r\n\r\n");
+    let tiny_wire = Arc::new(tiny_wire);
+
+    loop {
+      let Ok((mut sock, _)) = srv_listener.accept().await else { break };
+      let tiny_wire = Arc::clone(&tiny_wire);
+      tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = sock.read(&mut buf).await {
+          if n == 0 {
+            break;
+          }
+          let req = String::from_utf8_lossy(&buf[..n]);
+          let first = req.lines().next().unwrap_or("");
+          if first.starts_with("GET /tiny-chunks") {
+            let _ = sock.write_all(&tiny_wire).await;
+            break;
+          } else if first.starts_with("HEAD /ka") {
+            if sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await.is_err() {
+              break;
+            }
+          } else if first.starts_with("GET /ka") && sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nnext\r\n0\r\nX-After-Head: ok\r\n\r\n").await.is_err() {
+            break;
+          }
+        }
+      });
+    }
+  });
+
+  // 2. Proxy server verifying origin-form -> absolute-form rewrite and 64 KiB of 1-byte chunked request body.
+  let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy wire test srv");
+  let proxy_port = proxy_listener.local_addr().unwrap().port();
+  let (proxy_req_tx, proxy_req_rx) = oneshot::channel::<(String, usize)>();
+  let proxy_srv = tokio::spawn(async move {
+    let (mut sock, _) = proxy_listener.accept().await.expect("accept proxy");
+    let (head, body, _) = read_h1_request_with_trailers(&mut sock).await;
+    let first_line = head.lines().next().unwrap_or("").to_owned();
+    let _ = proxy_req_tx.send((first_line, body.len()));
+    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nproxy-ok").await;
+  });
+
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+
+  // Stream 64 KiB of 1-byte chunks through TrailerWireFilter (preceded by 103 Early Hints).
+  let r_tiny = http.get(format!("http://127.0.0.1:{srv_port}/tiny-chunks")).send().await.expect("tiny chunks");
+  assert_eq!(r_tiny.status, 200);
+  let tr_tiny = r_tiny.take_trailers_receiver().expect("tiny trailers receiver");
+  let body = r_tiny.bytes().await.expect("tiny body");
+  assert_eq!(body.len(), PAYLOAD_LEN);
+  assert!(body.iter().all(|&b| b == b'z'));
+  let tr = tr_tiny.await.expect("tiny trailers ok").expect("tiny trailers some");
+  assert_eq!(tr.get("x-tiny-done"), Some("yes"));
+
+  // HEAD with Transfer-Encoding: chunked followed by GET with Transfer-Encoding: chunked on keep-alive.
+  let r_head = http.head(format!("http://127.0.0.1:{srv_port}/ka")).send().await.expect("ka head");
+  assert_eq!(r_head.status, 200);
+  assert!(r_head.take_trailers_receiver().is_none());
+  let r_get = http.get(format!("http://127.0.0.1:{srv_port}/ka")).send().await.expect("ka get after head");
+  let tr_get = r_get.take_trailers_receiver().expect("ka get trailers receiver");
+  assert_eq!(r_get.text().await.expect("ka get body"), "next");
+  assert_eq!(tr_get.await.expect("ka get tr ok").expect("ka get tr some").get("x-after-head"), Some("ok"));
+
+  // Stream 64 KiB of 1-byte chunks through ProxyOriginPrefix.
+  let (_ctx_p, http_p) = single_worker_http(HttpConfig::new().proxy(ProxyConfig::http(format!("http://127.0.0.1:{proxy_port}"))));
+  let chunks = (0..PAYLOAD_LEN).map(|_| Ok::<_, HttpError>(Bytes::from_static(b"p")));
+  let r_proxy = http_p.post("http://origin.wire.test/upload").body(RequestBody::stream(Box::pin(stream::iter(chunks)), None)).send().await.expect("proxy 1-byte chunks");
+  assert_eq!(r_proxy.text().await.expect("proxy body"), "proxy-ok");
+  let (first_line, received_len) = proxy_req_rx.await.expect("proxy captured");
+  assert!(first_line.starts_with("POST http://origin.wire.test/upload HTTP/1.1"), "expected rewritten absolute-URI request line, got: {first_line}");
+  assert_eq!(received_len, PAYLOAD_LEN);
+
+  proxy_srv.await.expect("proxy srv");
+  srv.abort();
+}

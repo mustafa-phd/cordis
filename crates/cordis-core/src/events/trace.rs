@@ -47,13 +47,24 @@ impl<'a> TraceAcc<'a> {
     push_skipped(sk: SkippedListener, fp: IdPath) -> () => |s| { s.skipped.push(sk); s.skipped_fibers.push(fp); };
     skip[const TRACED: bool](h: &HookEntry, reason: SkipReason) -> () => |s| { TRACED.then(|| s.push_skipped(h.to_skipped(s.event, reason), h.clone_fiber_path())); };
     record_mismatch[const TRACED: bool](h: &HookEntry, err: String) -> () => |s| {
-      TRACED.then(|| (s.observer.as_ref().into_iter().for_each(|obs| obs_mismatch(obs, h, s.event, &err)), s.push_called(h.to_trace(s.event, Duration::ZERO, false, Some(err)), h.clone_fiber_path())));
+      TRACED.then(|| {
+        if let Some(obs) = &s.observer {
+          let ev = h.to_listener_event(s.event);
+          obs_call(obs, |o| o.on_enter(&ev));
+          obs_call(obs, |o| o.on_exit(&ev, Duration::ZERO, false, Some(&err)));
+        }
+        s.push_called(h.to_trace(s.event, Duration::ZERO, false, Some(err)), h.clone_fiber_path());
+      });
     };
   );
   pub(super) fn exit<const TRACED: bool>(&mut self, h: &HookEntry, enter: Option<TraceSpan>, stopped: bool, err: Option<String>) {
     TRACED.then(|| {
       (stopped && self.stopped_by.is_none()).then(|| self.stopped_by = Some(h.id));
-      self.push_called(enter.and_then(|sp| sp.finish(stopped, err.clone())).unwrap_or_else(|| h.to_trace(self.event, Duration::ZERO, stopped, err)), h.clone_fiber_path());
+      let tr = match enter {
+        Some(sp) => sp.finish(stopped, err),
+        None => h.to_trace(self.event, Duration::ZERO, stopped, err),
+      };
+      self.push_called(tr, h.clone_fiber_path());
     });
   }
   pub(super) fn bail_step<const TRACED: bool, R>(

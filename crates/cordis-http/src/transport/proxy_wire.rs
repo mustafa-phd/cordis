@@ -1,10 +1,11 @@
+use super::h1_wire::{CursorBuf, FramingError, H1FramingError, H1FramingHooks, H1Phase, HeadStep, WriteBufs, drive_h1_framing, move_read_bytes, parse_headers_grow, scan_h1_framing};
 use super::native::{HAPPY_EYEBALLS_DELAY, TcpSocketOptions, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
 use crate::{error::HttpErrorCode, headers::is_valid_http_field_value, security::SSRF_BLOCKED_PREFIX};
 use ntex::{Error as NtexError, SharedCfg, codec::Decoder, connect::Connect, connect::ConnectError, http::StatusCode, util::BytesMut as NtexBytesMut};
 use ntex::{io::Base, io::FilterBuf, io::FilterLayer, io::Io, io::Layer, io::Sealed, service::Ctx, service::Service};
-use std::{borrow::Cow, cell::RefCell, fmt, io, net::IpAddr, net::SocketAddr, net::ToSocketAddrs};
+use std::{borrow::Cow, cell::RefCell, fmt, io, net::IpAddr, net::SocketAddr, net::ToSocketAddrs, sync::Arc};
 #[cfg(feature = "tls")]
-pub(super) type TlsArg = std::sync::Arc<rustls::ClientConfig>;
+pub(super) type TlsArg = Arc<rustls::ClientConfig>;
 #[cfg(not(feature = "tls"))]
 pub(super) type TlsArg = ();
 const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -34,9 +35,6 @@ fn inv(m: &'static str) -> io::Error {
 fn fmt_host(host: &str) -> String {
   if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_owned() }
 }
-fn parse_content_length(value: &[u8]) -> Option<u64> {
-  cordis_integrity::parse_ascii_u64(std::str::from_utf8(value).ok()?.trim().as_bytes())
-}
 fn proxy_target(req: &Connect<ntex::url::Url>, bp: bool, msg: &str) -> Result<(String, u16), NtexError<ConnectError>> {
   match (req.addrs().next(), bp) {
     (Some(a), _) => Ok((a.ip().to_string(), a.port())),
@@ -44,139 +42,80 @@ fn proxy_target(req: &Connect<ntex::url::Url>, bp: bool, msg: &str) -> Result<(S
     (None, false) => Ok((req.host().to_owned(), req.port())),
   }
 }
-fn parse_headers_grow<'a, T>(mut run: impl for<'b> FnMut(&'b mut [httparse::Header<'a>]) -> Result<httparse::Status<T>, httparse::Error>) -> Result<httparse::Status<T>, httparse::Error> {
-  let mut stack = [httparse::EMPTY_HEADER; 64];
-  let res = run(&mut stack);
-  bail_if!(!matches!(res, Err(httparse::Error::TooManyHeaders)), res);
-  let mut cap = 128usize;
-  loop {
-    let mut heap = vec![httparse::EMPTY_HEADER; cap];
-    match run(&mut heap) {
-      Err(httparse::Error::TooManyHeaders) if cap < MAX_HEAD_BYTES => cap = (cap * 2).min(MAX_HEAD_BYTES),
-      res => return res,
-    }
+fn framing_err_to_io(err: FramingError) -> io::Error {
+  match err {
+    FramingError::ForbiddenContentLength => inv("forbidden Content-Length in 2xx proxy CONNECT response"),
+    FramingError::InvalidContentLength => inv("invalid Content-Length"),
+    FramingError::ConflictingContentLength => inv("conflicting Content-Length"),
+    FramingError::ForbiddenTransferEncoding => inv("forbidden Transfer-Encoding in 2xx proxy CONNECT response"),
+    FramingError::InvalidTransferEncoding => inv("invalid Transfer-Encoding"),
+    FramingError::UnsupportedTransferEncoding => inv("unsupported Transfer-Encoding"),
+    FramingError::ConflictingTransferEncoding => inv("conflicting Transfer-Encoding"),
   }
-}
-fn scan_framing_headers(headers: &[httparse::Header<'_>], forbid_body: bool, check_te: bool) -> io::Result<(Option<u64>, bool)> {
-  let (mut cl, mut chunked) = (None::<u64>, false);
-  for h in headers {
-    if h.name.eq_ignore_ascii_case("content-length") {
-      ensure!(!forbid_body, inv("forbidden Content-Length in 2xx proxy CONNECT response"));
-      let n = parse_content_length(h.value).ok_or_else(|| inv("invalid Content-Length"))?;
-      ensure!(cl.replace(n).is_none() && !chunked, inv("conflicting Content-Length"));
-    } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
-      ensure!(!forbid_body, inv("forbidden Transfer-Encoding in 2xx proxy CONNECT response"));
-      if check_te {
-        let v = std::str::from_utf8(h.value).map_err(|_| inv("invalid Transfer-Encoding"))?.trim();
-        ensure!(!chunked && v.eq_ignore_ascii_case("chunked"), inv("unsupported Transfer-Encoding"));
-        ensure!(cl.is_none(), inv("conflicting Transfer-Encoding"));
-        chunked = true;
-      }
-    }
-  }
-  Ok((cl, chunked))
 }
 fn check_no_bare_lf(bytes: &[u8], msg: &'static str) -> io::Result<()> {
   ensure!(!memchr::memchr_iter(b'\n', bytes).any(|i| i == 0 || bytes[i - 1] != b'\r'), inv(msg));
   Ok(())
 }
-#[derive(Debug)]
-enum ProxyWritePhase {
-  Head,
-  Body { rem: u64, chunked: bool },
-  ChunkSize,
-  ChunkCrLf,
-  ChunkTrailers,
+struct ProxyWriteHooks<'a> {
+  origin: &'a str,
+}
+impl H1FramingHooks<(), WriteBufs<'_>, io::Error> for ProxyWriteHooks<'_> {
+  const MAX_HEAD_BYTES: usize = MAX_HEAD_BYTES;
+  const MAX_TRAILER_BYTES: usize = MAX_HEAD_BYTES;
+  const REQUIRE_TRAILER_CRLF: bool = true;
+
+  fn on_head(&mut self, buf: &[u8], io: &mut WriteBufs<'_>) -> io::Result<HeadStep<()>> {
+    let parsed = match parse_headers_grow(MAX_HEAD_BYTES, |hdrs| {
+      let mut req = httparse::Request::new(hdrs);
+      Ok(match req.parse(buf)? {
+        httparse::Status::Partial => httparse::Status::Partial,
+        httparse::Status::Complete(head_len) => httparse::Status::Complete((head_len, scan_h1_framing(req.headers, false, true, None))),
+      })
+    }) {
+      Ok(httparse::Status::Complete((head_len, r))) if head_len <= MAX_HEAD_BYTES => r.map_err(framing_err_to_io).map(|f| Some((head_len, f)))?,
+      Ok(httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => None,
+      _ => return Err(inv("invalid proxy request head")),
+    };
+    let Some((head_len, framing)) = parsed else { return Ok(HeadStep::NeedMore) };
+    let head = &buf[..head_len];
+    if let Some(sp) = memchr::memchr(b' ', head).filter(|&sp| head.get(sp + 1) == Some(&b'/')) {
+      io.1.put_slices(&[&head[..=sp], self.origin.as_bytes(), &head[sp + 1..]]);
+    } else {
+      io.1.extend_from_slice(head);
+    }
+    let next = match (framing.chunked, framing.content_length.filter(|&n| n > 0)) {
+      (true, _) => H1Phase::ChunkSize(()),
+      (false, Some(rem)) => H1Phase::Body { rem, chunked: None },
+      (false, None) => H1Phase::Head,
+    };
+    Ok(HeadStep::Advance { consumed: head_len, next })
+  }
+
+  fn on_framing_error(&mut self, err: H1FramingError, _tr: Option<()>, _io: &mut WriteBufs<'_>) -> io::Result<bool> {
+    Err(match err {
+      H1FramingError::InvalidChunkSize => inv("invalid HTTP chunk size"),
+      H1FramingError::InvalidChunkCrLf => inv("invalid HTTP chunk terminator"),
+      H1FramingError::TrailerSectionTooLarge => wire_io_err(io::ErrorKind::InvalidData, HttpErrorCode::HeaderSectionTooLarge, "proxy trailer line too large"),
+      H1FramingError::InvalidTrailerLine => inv("invalid trailer line ending"),
+    })
+  }
 }
 #[derive(Debug)]
 pub(super) struct ProxyOriginPrefix {
   origin: String,
-  state: RefCell<(ProxyWritePhase, Vec<u8>)>,
+  state: RefCell<(H1Phase, CursorBuf)>,
 }
 impl FilterLayer for ProxyOriginPrefix {
   fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
-    buf.with_read_buffers(|src, dst| src.take().filter(|b| !b.is_empty()).into_iter().for_each(|b| if dst.is_empty() { *dst = b } else { dst.extend_from_slice(&b) }));
+    buf.with_read_buffers(|src, dst| src.take().into_iter().for_each(|b| move_read_bytes(b, dst)));
     Ok(())
   }
   fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
     let mut res = Ok(());
     buf.with_write_buffers(|src, dst| {
-      res = (|| -> io::Result<()> {
-        let (phase, buf) = &mut *self.state.borrow_mut();
-        while !src.is_empty() || !buf.is_empty() {
-          if let ProxyWritePhase::Body { rem, chunked } = phase {
-            let cap = usize::try_from(*rem).unwrap_or(usize::MAX);
-            let take = if !buf.is_empty() {
-              let take = cap.min(buf.len());
-              (dst.extend_from_slice(&buf[..take]), buf.drain(..take), take).2
-            } else {
-              let take = cap.min(src.len());
-              (if take == src.len() { src.move_to(dst) } else { src.split_into(take, dst) }, take).1
-            };
-            *rem -= take as u64;
-            let (done, ch) = (*rem == 0, *chunked);
-            done.then(|| *phase = if ch { ProxyWritePhase::ChunkCrLf } else { ProxyWritePhase::Head });
-            continue;
-          }
-          (!src.is_empty()).then(|| src.split_to(src.len().min(MAX_HEAD_BYTES.saturating_sub(buf.len()) + 1)).iter().for_each(|s| buf.extend_from_slice(s)));
-          match phase {
-            ProxyWritePhase::Head => {
-              let parsed = match parse_headers_grow(|hdrs| {
-                let mut req = httparse::Request::new(hdrs);
-                Ok(match req.parse(buf)? {
-                  httparse::Status::Partial => httparse::Status::Partial,
-                  httparse::Status::Complete(head_len) => httparse::Status::Complete((head_len, scan_framing_headers(req.headers, false, true))),
-                })
-              }) {
-                Ok(httparse::Status::Complete((head_len, r))) if head_len <= MAX_HEAD_BYTES => r.map(|(cl, ch)| Some((head_len, cl, ch)))?,
-                Ok(httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => None,
-                _ => return Err(inv("invalid proxy request head")),
-              };
-              let Some((head_len, cl, chunked)) = parsed else { break };
-              let head = &buf[..head_len];
-              if let Some(sp) = memchr::memchr(b' ', head).filter(|&sp| head.get(sp + 1) == Some(&b'/')) {
-                dst.put_slices(&[&head[..=sp], self.origin.as_bytes(), &head[sp + 1..]]);
-              } else {
-                dst.extend_from_slice(head);
-              }
-              buf.drain(..head_len);
-              *phase = match (chunked, cl.filter(|&n| n > 0)) {
-                (true, _) => ProxyWritePhase::ChunkSize,
-                (false, Some(rem)) => ProxyWritePhase::Body { rem, chunked: false },
-                (false, None) => ProxyWritePhase::Head,
-              };
-            }
-            ProxyWritePhase::ChunkSize => match httparse::parse_chunk_size(buf) {
-              Ok(httparse::Status::Complete((n, sz))) => {
-                (dst.extend_from_slice(&buf[..n]), buf.drain(..n), *phase = if sz == 0 { ProxyWritePhase::ChunkTrailers } else { ProxyWritePhase::Body { rem: sz, chunked: true } }).0
-              }
-              Ok(httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => break,
-              _ => return Err(inv("invalid HTTP chunk size")),
-            },
-            ProxyWritePhase::ChunkCrLf => {
-              bail_if!(buf.len() < 2, Ok(()));
-              ensure!(&buf[..2] == b"\r\n", inv("invalid HTTP chunk terminator"));
-              dst.extend_from_slice(b"\r\n");
-              buf.drain(..2);
-              *phase = ProxyWritePhase::ChunkSize;
-            }
-            ProxyWritePhase::ChunkTrailers => {
-              let Some(lf) = memchr::memchr(b'\n', buf) else {
-                ensure!(buf.len() <= MAX_HEAD_BYTES, wire_io_err(io::ErrorKind::InvalidData, HttpErrorCode::HeaderSectionTooLarge, "proxy trailer line too large"));
-                break;
-              };
-              ensure!(lf > 0 && buf[lf - 1] == b'\r', inv("invalid trailer line ending"));
-              dst.extend_from_slice(&buf[..=lf]);
-              buf.drain(..=lf);
-              if lf == 1 {
-                *phase = ProxyWritePhase::Head;
-              }
-            }
-            ProxyWritePhase::Body { .. } => {}
-          }
-        }
-        Ok(())
-      })();
+      let (phase, cursor) = &mut *self.state.borrow_mut();
+      res = drive_h1_framing(phase, cursor, &mut WriteBufs(src, dst), &mut ProxyWriteHooks { origin: &self.origin }).map(|_| ());
     });
     res
   }
@@ -193,14 +132,14 @@ impl Decoder for ConnectCodec {
       return if src.len() > MAX_HEAD_BYTES { Err(wire_io_err(io::ErrorKind::InvalidData, HttpErrorCode::HeaderSectionTooLarge, "proxy CONNECT response header too large")) } else { Ok(None) };
     };
     let head_bytes = &scan[..end + 4];
-    let (head_len, code, reason) = match parse_headers_grow(|hdrs| {
+    let (head_len, code, reason) = match parse_headers_grow(MAX_HEAD_BYTES, |hdrs| {
       let mut resp = httparse::Response::new(hdrs);
       Ok(match resp.parse(head_bytes)? {
         httparse::Status::Partial => httparse::Status::Partial,
         httparse::Status::Complete(n) => httparse::Status::Complete((|| -> io::Result<_> {
           let code = resp.code.and_then(|c| StatusCode::from_u16(c).ok()).ok_or_else(|| inv("invalid HTTP status code in proxy CONNECT response"))?;
           let reason = resp.reason.filter(|s| is_valid_http_field_value(s)).ok_or_else(|| inv("malformed proxy CONNECT response"))?.trim().to_owned();
-          scan_framing_headers(resp.headers, code.is_success(), false)?;
+          scan_h1_framing(resp.headers, code.is_success(), false, None).map_err(framing_err_to_io)?;
           Ok((n, code.as_u16(), reason))
         })()),
       })
@@ -216,33 +155,34 @@ impl Decoder for ConnectCodec {
 pub(super) struct ProxyBase {
   host: String,
   port: u16,
-  proxy_addr: Option<SocketAddr>,
+  proxy_addrs: Option<Arc<[SocketAddr]>>,
   bp: bool,
   #[cfg(feature = "tls")]
   proxy_tls: Option<TlsArg>,
   tcp_opts: TcpSocketOptions,
 }
 impl ProxyBase {
-  pub(super) fn new(host: String, port: u16, proxy_addr: Option<SocketAddr>, bp: bool, proxy_https: bool, tls: &TlsArg, tcp_opts: TcpSocketOptions) -> Self {
+  pub(super) fn new(host: String, port: u16, proxy_addrs: Option<Arc<[SocketAddr]>>, bp: bool, proxy_https: bool, tls: &TlsArg, tcp_opts: TcpSocketOptions) -> Self {
     #[cfg(not(feature = "tls"))]
     let _ = (proxy_https, tls);
     #[cfg(feature = "tls")]
     let proxy_tls = proxy_https.then(|| {
       if tls.alpn_protocols.len() == 1 && tls.alpn_protocols[0].as_slice() == b"http/1.1" {
-        std::sync::Arc::clone(tls)
+        Arc::clone(tls)
       } else {
         let mut c = (**tls).clone();
-        (c.alpn_protocols = vec![b"http/1.1".to_vec()], std::sync::Arc::new(c)).1
+        (c.alpn_protocols = vec![b"http/1.1".to_vec()], Arc::new(c)).1
       }
     });
     #[cfg(feature = "tls")]
-    return Self { host, port, proxy_addr, bp, proxy_tls, tcp_opts };
+    return Self { host, port, proxy_addrs, bp, proxy_tls, tcp_opts };
     #[cfg(not(feature = "tls"))]
-    Self { host, port, proxy_addr, bp, tcp_opts }
+    Self { host, port, proxy_addrs, bp, tcp_opts }
   }
   async fn connect_tcp(&self, cfg: SharedCfg) -> Result<Io<Base>, NtexError<ConnectError>> {
-    let mut addrs = if let Some(addr) = self.proxy_addr {
-      vec![addr]
+    let mut addrs = if let Some(addrs) = &self.proxy_addrs {
+      ensure!(!addrs.is_empty(), NtexError::from(ConnectError::NoRecords));
+      addrs.to_vec()
     } else {
       let trimmed = self.host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&self.host);
       if let Ok(ip) = trimmed.parse::<IpAddr>() {
@@ -272,7 +212,7 @@ impl ProxyBase {
     #[cfg(feature = "tls")]
     if let Some(tls_cfg) = &self.proxy_tls {
       let domain = rustls::pki_types::ServerName::try_from(self.host.clone()).map_err(|_| conn_err(io::ErrorKind::InvalidInput, "invalid HTTPS proxy host"))?;
-      return Ok(ntex::tls::rustls::TlsClientFilter::create(io, std::sync::Arc::clone(tls_cfg), domain).await.map_err(|e| NtexError::from(ConnectError::Io(e)))?.seal());
+      return Ok(ntex::tls::rustls::TlsClientFilter::create(io, Arc::clone(tls_cfg), domain).await.map_err(|e| NtexError::from(ConnectError::Io(e)))?.seal());
     }
     Ok(io.seal())
   }
@@ -285,7 +225,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for HttpProxyConnector {
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
     let (h, p) = proxy_target(&req, self.0.bp, "missing pinned address for proxied request")?;
     let origin = if p == 80 { format!("http://{}", fmt_host(&h)) } else { format!("http://{}:{p}", fmt_host(&h)) };
-    Ok(self.0.wrap_io(self.0.connect_tcp(ctx.st().clone()).await?).await?.add_filter(ProxyOriginPrefix { origin, state: RefCell::new((ProxyWritePhase::Head, Vec::new())) }))
+    Ok(self.0.wrap_io(self.0.connect_tcp(ctx.st().clone()).await?).await?.add_filter(ProxyOriginPrefix { origin, state: RefCell::new((H1Phase::Head, CursorBuf::new())) }))
   }
 }
 #[derive(Clone)]

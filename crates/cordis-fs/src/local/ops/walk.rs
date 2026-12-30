@@ -150,14 +150,97 @@ pub(in crate::local) struct LocalWalkState {
   driver: WalkDriver<LocalWalkDir>,
   backend: LocalWalkBackend,
 }
+enum SlotPath {
+  Anchor(PathBuf),
+  Child(String),
+}
+struct DirSlot {
+  handle: Option<CapDir>,
+  path: SlotPath,
+}
+struct DirStack {
+  slots: Vec<DirSlot>,
+  max_open: usize,
+  open_count: usize,
+  oldest_open: usize,
+}
+impl DirStack {
+  fn new(max_open: usize) -> Self {
+    Self { slots: Vec::new(), max_open: max_open.max(1), open_count: 0, oldest_open: 0 }
+  }
+  #[inline]
+  fn top(&self) -> Option<&CapDir> {
+    self.slots.last().and_then(|s| s.handle.as_ref())
+  }
+  fn push_root(&mut self, dir: CapDir, root_path: PathBuf) {
+    self.slots.push(DirSlot { handle: Some(dir), path: SlotPath::Anchor(root_path) });
+    self.open_count = 1;
+    self.oldest_open = 0;
+  }
+  fn truncate(&mut self, target_len: usize) {
+    while self.slots.len() > target_len {
+      if self.slots.pop().is_some_and(|s| s.handle.is_some()) {
+        self.open_count -= 1;
+      }
+    }
+    if self.open_count == 0 {
+      self.oldest_open = self.slots.len();
+    }
+  }
+  #[inline]
+  fn evict_oldest(&mut self) {
+    if self.open_count > 0 && self.oldest_open < self.slots.len() {
+      self.slots[self.oldest_open].handle = None;
+      self.oldest_open += 1;
+      self.open_count -= 1;
+    }
+  }
+  #[inline]
+  fn push(&mut self, dir: CapDir, path: SlotPath) {
+    if self.open_count >= self.max_open {
+      self.evict_oldest();
+    }
+    self.slots.push(DirSlot { handle: Some(dir), path });
+    self.open_count += 1;
+  }
+  fn reopen_top(&mut self, root: &WalkRoot) -> io::Result<()> {
+    let Some(target) = self.slots.len().checked_sub(1) else {
+      return Ok(());
+    };
+    if self.slots[target].handle.is_some() {
+      return Ok(());
+    }
+    let mut anchor = target;
+    while anchor > 0 && !matches!(self.slots[anchor].path, SlotPath::Anchor(_)) {
+      anchor -= 1;
+    }
+    let SlotPath::Anchor(ref base) = self.slots[anchor].path else {
+      return Err(io::Error::new(ErrorKind::NotFound, "missing walk root anchor"));
+    };
+    let mut rel = base.clone();
+    for slot in &self.slots[anchor + 1..=target] {
+      if let SlotPath::Child(ref seg) = slot.path {
+        rel.push(seg);
+      }
+    }
+    let opened = match root {
+      WalkRoot::Confined { vd } => open_rel_walk_dir(&vd.dir, &rel)?,
+      WalkRoot::Unconfined => open_walk_dir(None, &rel)?,
+      WalkRoot::Uninit { .. } => return Err(io::Error::new(ErrorKind::NotFound, "walk not initialized")),
+    };
+    self.slots[target].handle = Some(opened);
+    self.oldest_open = target;
+    self.open_count = 1;
+    Ok(())
+  }
+}
 struct LocalWalkBackend {
   root: WalkRoot,
-  root_url: Url,
   follow_symlinks: bool,
   leaf_matcher: Option<GlobMatcher>,
   min_depth: usize,
   rel_buf: String,
-  dir_stack: Vec<CapDir>,
+  dir_stack: DirStack,
   path_stack: Vec<PathBuf>,
   #[cfg(unix)]
   dir_buf: Vec<std::mem::MaybeUninit<u8>>,
@@ -172,9 +255,9 @@ fn open_rel_walk_dir(root_dir: &CapDir, rel: &Path) -> io::Result<CapDir> {
   reopen_rel_dir(root_dir, rel, false)
 }
 impl LocalWalkBackend {
-  fn read_dir_entries(&mut self, is_conf: bool, depth: usize, rel_prefix: &str) -> FsResult<Option<Vec<DirEntry>>> {
-    let Some(dir) = self.dir_stack.last() else { return Ok(None) };
-    let (mut entries, map_e) = (Vec::with_capacity(32), |e| err_for(is_conf, e, &self.root_url, Op::Other));
+  fn read_dir_entries(&mut self, dir_url: &Url, is_conf: bool, depth: usize, rel_prefix: &str) -> FsResult<Option<Vec<DirEntry>>> {
+    let Some(dir) = self.dir_stack.top() else { return Ok(None) };
+    let (mut entries, map_e) = (Vec::with_capacity(32), |e| err_for(is_conf, e, dir_url, Op::Other));
     #[cfg(unix)]
     {
       use rustix::fs::{FileType, RawDir};
@@ -187,7 +270,7 @@ impl LocalWalkBackend {
         if name_bytes == b"." || name_bytes == b".." {
           continue;
         }
-        let name_str = std::str::from_utf8(name_bytes).map_err(|_| inv(&self.root_url, "non-UTF-8 path"))?;
+        let name_str = std::str::from_utf8(name_bytes).map_err(|_| inv(dir_url, "non-UTF-8 path"))?;
         let entry_type = match ent.file_type() {
           FileType::RegularFile => EntryType::File,
           FileType::Directory => EntryType::Directory,
@@ -225,7 +308,7 @@ impl LocalWalkBackend {
     for raw in dir.entries().map_err(map_e)? {
       let ent = raw.map_err(map_e)?;
       let ft = ent.file_type().map_err(map_e)?;
-      let name = decode_os(&ent.file_name(), &self.root_url)?;
+      let name = decode_os(&ent.file_name(), dir_url)?;
       let entry_type = entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink());
       if entry_type == EntryType::File
         && let Some(ref matcher) = self.leaf_matcher
@@ -251,7 +334,7 @@ impl LocalWalkBackend {
     }
     Ok(Some(entries))
   }
-  fn read_dir_inner(&mut self, dir: &LocalWalkDir, depth: usize, rel_prefix: &str) -> FsResult<Option<Vec<DirEntry>>> {
+  fn read_dir_inner(&mut self, dir: &LocalWalkDir, dir_url: &Url, depth: usize, rel_prefix: &str) -> FsResult<Option<Vec<DirEntry>>> {
     let is_conf = matches!(self.root, WalkRoot::Confined { .. });
     if !matches!(dir, LocalWalkDir::Root) {
       let target_len = depth.saturating_sub(1);
@@ -259,26 +342,43 @@ impl LocalWalkBackend {
       self.follow_symlinks.then(|| self.path_stack.truncate(target_len));
       let open_res = match dir {
         LocalWalkDir::Child(leaf) => {
-          let Some(parent) = self.dir_stack.last() else { return Ok(None) };
-          open_walk_dir(Some(parent), Path::new(leaf)).map(|d| (d, self.follow_symlinks.then(|| self.path_stack.last().map(|p| p.join(leaf))).flatten()))
+          if let Err(e) = self.dir_stack.reopen_top(&self.root) {
+            Err(e)
+          } else {
+            if self.dir_stack.open_count >= self.dir_stack.max_open && self.dir_stack.oldest_open + 1 < self.dir_stack.slots.len() {
+              self.dir_stack.evict_oldest();
+            }
+            let Some(parent) = self.dir_stack.top() else { return Ok(None) };
+            open_walk_dir(Some(parent), Path::new(leaf)).map(|d| (d, SlotPath::Child(leaf.clone()), self.follow_symlinks.then(|| self.path_stack.last().map(|p| p.join(leaf))).flatten()))
+          }
         }
-        LocalWalkDir::Jump(tp) => match &self.root {
-          WalkRoot::Confined { vd } => open_rel_walk_dir(&vd.dir, tp),
-          WalkRoot::Unconfined => open_walk_dir(None, tp),
-          WalkRoot::Uninit { .. } => return Ok(None),
+        LocalWalkDir::Jump(tp) => {
+          if self.dir_stack.open_count >= self.dir_stack.max_open {
+            self.dir_stack.evict_oldest();
+          }
+          match &self.root {
+            WalkRoot::Confined { vd } => open_rel_walk_dir(&vd.dir, tp),
+            WalkRoot::Unconfined => open_walk_dir(None, tp),
+            WalkRoot::Uninit { .. } => return Ok(None),
+          }
+          .map(|d| (d, SlotPath::Anchor(tp.clone()), self.follow_symlinks.then(|| tp.clone())))
         }
-        .map(|d| (d, self.follow_symlinks.then(|| tp.clone()))),
         LocalWalkDir::Root => return Ok(None),
       };
       match open_res {
-        Ok((opened, next_path)) => (self.dir_stack.push(opened), next_path.map(|p| self.path_stack.push(p))).0,
+        Ok((opened, slot_path, next_path)) => {
+          self.dir_stack.push(opened, slot_path);
+          if let Some(p) = next_path {
+            self.path_stack.push(p);
+          }
+        }
         Err(e) => {
-          let fe = err_for(is_conf, e, &self.root_url, Op::Other);
+          let fe = err_for(is_conf, e, dir_url, Op::Other);
           return if is_conf && fe.code == FsErrorCode::InterceptDenied { Ok(None) } else { Err(fe) };
         }
       }
     }
-    self.read_dir_entries(is_conf, depth, rel_prefix)
+    self.read_dir_entries(dir_url, is_conf, depth, rel_prefix)
   }
 }
 
@@ -306,22 +406,22 @@ impl WalkBackend for LocalWalkBackend {
         (opened, canon, entry)
       };
       let dev = same_fs.then(|| opened.dir_metadata().ok().and_then(|m| cap_to_stats(&m).dev)).flatten();
-      self.dir_stack.push(opened);
-      follow_symlinks.then(|| self.path_stack.push(root_rel));
+      follow_symlinks.then(|| self.path_stack.push(root_rel.clone()));
+      self.dir_stack.push_root(opened, root_rel);
       Ok(Some((LocalWalkDir::Root, dev, canon)))
     })())
   }
-  fn read_dir(&mut self, dir: &LocalWalkDir, _dir_url: &Url, depth: usize) -> impl Future<Output = FsResult<Option<Vec<DirEntry>>>> {
-    std::future::ready(self.read_dir_inner(dir, depth, ""))
+  fn read_dir(&mut self, dir: &LocalWalkDir, dir_url: &Url, depth: usize) -> impl Future<Output = FsResult<Option<Vec<DirEntry>>>> {
+    std::future::ready(self.read_dir_inner(dir, dir_url, depth, ""))
   }
-  fn read_dir_with_rel(&mut self, dir: &LocalWalkDir, _dir_url: &Url, depth: usize, rel: &str) -> impl Future<Output = FsResult<Option<Vec<DirEntry>>>> {
-    std::future::ready(self.read_dir_inner(dir, depth, rel))
+  fn read_dir_with_rel(&mut self, dir: &LocalWalkDir, dir_url: &Url, depth: usize, rel: &str) -> impl Future<Output = FsResult<Option<Vec<DirEntry>>>> {
+    std::future::ready(self.read_dir_inner(dir, dir_url, depth, rel))
   }
-  fn stat_child(&self, _parent: &LocalWalkDir, name: &str, _url: &Url) -> impl Future<Output = FsResult<Option<Stats>>> {
+  fn stat_child(&self, _parent: &LocalWalkDir, name: &str, url: &Url) -> impl Future<Output = FsResult<Option<Stats>>> {
     std::future::ready((|| {
-      let Some(cur_dir) = self.dir_stack.last() else { return Ok(None) };
+      let Some(cur_dir) = self.dir_stack.top() else { return Ok(None) };
       let is_conf = matches!(self.root, WalkRoot::Confined { .. });
-      let map = |e: io::Error| if e.kind() == ErrorKind::NotFound || (is_conf && is_escape_err(&e)) { Ok(None) } else { Err(err_for(is_conf, e, &self.root_url, Op::Other)) };
+      let map = |e: io::Error| if e.kind() == ErrorKind::NotFound || (is_conf && is_escape_err(&e)) { Ok(None) } else { Err(err_for(is_conf, e, url, Op::Other)) };
       #[cfg(target_os = "linux")]
       match crate::local::io_util::statx_lstat(cur_dir, Path::new(name)) {
         Ok(st) => return Ok(Some(st)),
@@ -358,16 +458,15 @@ impl LocalWalkState {
     root_url: Url, root_path: Option<PathBuf>, roots: Arc<RootCache>, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>,
   ) -> Self {
     let leaf_matcher = (!opts.follow_symlinks && opts.filter_entry.is_none()).then(|| matcher.clone()).flatten();
-    let min_depth = opts.min_depth;
-    let driver = WalkDriver::new(root_url.clone(), opts, exclude, matcher, policy);
+    let (min_depth, max_open) = (opts.min_depth, opts.max_open.max(1));
+    let driver = WalkDriver::new(root_url, opts, exclude, matcher, policy);
     let backend = LocalWalkBackend {
       root: WalkRoot::Uninit { root_path, roots },
-      root_url,
       follow_symlinks: false,
       leaf_matcher,
       min_depth,
       rel_buf: String::new(),
-      dir_stack: Vec::new(),
+      dir_stack: DirStack::new(max_open),
       path_stack: Vec::new(),
       #[cfg(unix)]
       dir_buf: Vec::new(),
@@ -377,12 +476,17 @@ impl LocalWalkState {
 }
 pub(in crate::local) fn walk_next_batch(mut state: LocalWalkState, _url: &Url) -> FsResult<(VecDeque<FsResult<WalkEntry>>, Option<LocalWalkState>)> {
   let mut batch = VecDeque::with_capacity(WALK_BATCH.min(1024));
-  while batch.len() < WALK_BATCH {
+  while batch.len() < WALK_BATCH && !state.driver.is_done() {
     match state.driver.next_entry_sync(&mut state.backend).transpose() {
       Some(Ok(entry)) => batch.push_back(Ok(entry)),
-      Some(Err(err)) => return (batch.push_back(Err(err)), Ok((batch, None))).1,
+      Some(Err(err)) => {
+        batch.push_back(Err(err));
+        if state.driver.is_done() {
+          return Ok((batch, None));
+        }
+      }
       None => return Ok((batch, None)),
     }
   }
-  Ok((batch, Some(state)))
+  Ok((batch, (!state.driver.is_done()).then_some(state)))
 }

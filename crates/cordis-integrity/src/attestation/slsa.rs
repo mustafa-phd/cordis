@@ -1,4 +1,4 @@
-use super::in_toto::binary_json;
+use super::value::{AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MAX_SLSA_PARAMETER_ENTRIES, MAX_SLSA_PARAMETER_KEY_BYTES, MAX_SLSA_PARAMETERS_BYTES, MapLimits, validate_attestation_map};
 use super::{
   InTotoPredicate, InTotoStatement, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_IN_TOTO_SUBJECTS, MAX_SLSA_BUILDER_VERSION_KEY_BYTES, MAX_SLSA_BUILDER_VERSION_VALUE_BYTES, MAX_SLSA_BUILDER_VERSIONS,
   MAX_SLSA_INVOCATION_ID_BYTES, MAX_SLSA_TIMESTAMP_BYTES, ResourceDescriptor, SLSA_PROVENANCE_V1_PREDICATE_TYPE, is_valid_lowercase_hex,
@@ -6,8 +6,31 @@ use super::{
 use crate::error::{IntegrityError, check_bounded_str, check_limit, ser_err};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::hash::constant_time_eq_bytes;
+use serde::ser::SerializeStruct as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+const EXTERNAL_PARAM_LIMITS: MapLimits = MapLimits {
+  max_entries: MAX_SLSA_PARAMETER_ENTRIES,
+  max_key_bytes: MAX_SLSA_PARAMETER_KEY_BYTES,
+  max_total_bytes: MAX_SLSA_PARAMETERS_BYTES,
+  max_depth: MAX_ATTESTATION_VALUE_DEPTH,
+  entries_kind: "SLSA externalParameters entries",
+  key_kind: "SLSA externalParameters key bytes",
+  empty_key_err: "SLSA externalParameters key cannot be empty",
+  bytes_kind: "SLSA externalParameters bytes",
+};
+
+const INTERNAL_PARAM_LIMITS: MapLimits = MapLimits {
+  max_entries: MAX_SLSA_PARAMETER_ENTRIES,
+  max_key_bytes: MAX_SLSA_PARAMETER_KEY_BYTES,
+  max_total_bytes: MAX_SLSA_PARAMETERS_BYTES,
+  max_depth: MAX_ATTESTATION_VALUE_DEPTH,
+  entries_kind: "SLSA internalParameters entries",
+  key_kind: "SLSA internalParameters key bytes",
+  empty_key_err: "SLSA internalParameters key cannot be empty",
+  bytes_kind: "SLSA internalParameters bytes",
+};
 
 fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
   if bytes.is_empty() {
@@ -79,127 +102,63 @@ fn validate_rfc3339_timestamp(ts: &str, field: &'static str) -> Result<(), Integ
 }
 
 /// SLSA Provenance v1.0 `buildDefinition`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SlsaBuildDefinition {
   pub build_type: String,
-  pub external_parameters: serde_json::Value,
-  pub internal_parameters: Option<serde_json::Value>,
+  #[serde(default)]
+  pub external_parameters: BTreeMap<String, AttestationValue>,
+  #[serde(default)]
+  pub internal_parameters: Option<BTreeMap<String, AttestationValue>>,
+  #[serde(default)]
   pub resolved_dependencies: Vec<ResourceDescriptor>,
 }
 
 impl Serialize for SlsaBuildDefinition {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    if serializer.is_human_readable() {
-      #[derive(Serialize)]
-      #[serde(rename_all = "camelCase")]
-      struct Human<'a> {
-        build_type: &'a str,
-        external_parameters: &'a serde_json::Value,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        internal_parameters: &'a Option<serde_json::Value>,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        resolved_dependencies: &'a Vec<ResourceDescriptor>,
-      }
-      Human { build_type: &self.build_type, external_parameters: &self.external_parameters, internal_parameters: &self.internal_parameters, resolved_dependencies: &self.resolved_dependencies }
-        .serialize(serializer)
-    } else {
-      #[derive(Serialize)]
-      struct Binary<'a> {
-        build_type: &'a str,
-        #[serde(with = "binary_json::value")]
-        external_parameters: &'a serde_json::Value,
-        #[serde(with = "binary_json::opt_value")]
-        internal_parameters: &'a Option<serde_json::Value>,
-        resolved_dependencies: &'a Vec<ResourceDescriptor>,
-      }
-      Binary { build_type: &self.build_type, external_parameters: &self.external_parameters, internal_parameters: &self.internal_parameters, resolved_dependencies: &self.resolved_dependencies }
-        .serialize(serializer)
+    let hr = serializer.is_human_readable();
+    let mut st = serializer.serialize_struct("SlsaBuildDefinition", 4)?;
+    st.serialize_field("buildType", &self.build_type)?;
+    st.serialize_field("externalParameters", &self.external_parameters)?;
+    if !hr || self.internal_parameters.is_some() {
+      st.serialize_field("internalParameters", &self.internal_parameters)?;
     }
-  }
-}
-
-impl<'de> Deserialize<'de> for SlsaBuildDefinition {
-  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    if deserializer.is_human_readable() {
-      #[derive(Deserialize)]
-      #[serde(rename_all = "camelCase")]
-      struct Human {
-        build_type: String,
-        #[serde(default)]
-        external_parameters: serde_json::Value,
-        #[serde(default)]
-        internal_parameters: Option<serde_json::Value>,
-        #[serde(default)]
-        resolved_dependencies: Vec<ResourceDescriptor>,
-      }
-      let h = Human::deserialize(deserializer)?;
-      Ok(Self { build_type: h.build_type, external_parameters: h.external_parameters, internal_parameters: h.internal_parameters, resolved_dependencies: h.resolved_dependencies })
-    } else {
-      #[derive(Deserialize)]
-      struct Binary {
-        build_type: String,
-        #[serde(with = "binary_json::value")]
-        external_parameters: serde_json::Value,
-        #[serde(with = "binary_json::opt_value")]
-        internal_parameters: Option<serde_json::Value>,
-        resolved_dependencies: Vec<ResourceDescriptor>,
-      }
-      let b = Binary::deserialize(deserializer)?;
-      Ok(Self { build_type: b.build_type, external_parameters: b.external_parameters, internal_parameters: b.internal_parameters, resolved_dependencies: b.resolved_dependencies })
+    if !hr || !self.resolved_dependencies.is_empty() {
+      st.serialize_field("resolvedDependencies", &self.resolved_dependencies)?;
     }
+    st.end()
   }
 }
 
 /// SLSA Provenance v1.0 `runDetails.builder`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SlsaBuilder {
   pub id: String,
+  #[serde(default)]
   pub version: BTreeMap<String, String>,
+  #[serde(default)]
   pub builder_dependencies: Vec<ResourceDescriptor>,
 }
 
 impl Serialize for SlsaBuilder {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    if serializer.is_human_readable() {
-      #[derive(Serialize)]
-      #[serde(rename_all = "camelCase")]
-      struct Human<'a> {
-        id: &'a str,
-        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-        version: &'a BTreeMap<String, String>,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        builder_dependencies: &'a Vec<ResourceDescriptor>,
-      }
-      Human { id: &self.id, version: &self.version, builder_dependencies: &self.builder_dependencies }.serialize(serializer)
-    } else {
-      (&self.id, &self.version, &self.builder_dependencies).serialize(serializer)
+    let hr = serializer.is_human_readable();
+    let mut st = serializer.serialize_struct("SlsaBuilder", 3)?;
+    st.serialize_field("id", &self.id)?;
+    if !hr || !self.version.is_empty() {
+      st.serialize_field("version", &self.version)?;
     }
-  }
-}
-
-impl<'de> Deserialize<'de> for SlsaBuilder {
-  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    if deserializer.is_human_readable() {
-      #[derive(Deserialize)]
-      #[serde(rename_all = "camelCase")]
-      struct Human {
-        id: String,
-        #[serde(default)]
-        version: BTreeMap<String, String>,
-        #[serde(default)]
-        builder_dependencies: Vec<ResourceDescriptor>,
-      }
-      let h = Human::deserialize(deserializer)?;
-      Ok(Self { id: h.id, version: h.version, builder_dependencies: h.builder_dependencies })
-    } else {
-      let (id, version, builder_dependencies) = <(String, BTreeMap<String, String>, Vec<ResourceDescriptor>)>::deserialize(deserializer)?;
-      Ok(Self { id, version, builder_dependencies })
+    if !hr || !self.builder_dependencies.is_empty() {
+      st.serialize_field("builderDependencies", &self.builder_dependencies)?;
     }
+    st.end()
   }
 }
 
 /// SLSA Provenance v1.0 `runDetails.metadata`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct SlsaBuildMetadata {
   pub invocation_id: Option<String>,
   pub started_on: Option<String>,
@@ -208,91 +167,44 @@ pub struct SlsaBuildMetadata {
 
 impl Serialize for SlsaBuildMetadata {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    if serializer.is_human_readable() {
-      #[derive(Serialize)]
-      #[serde(rename_all = "camelCase")]
-      struct Human<'a> {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        invocation_id: &'a Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        started_on: &'a Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        finished_on: &'a Option<String>,
-      }
-      Human { invocation_id: &self.invocation_id, started_on: &self.started_on, finished_on: &self.finished_on }.serialize(serializer)
-    } else {
-      (&self.invocation_id, &self.started_on, &self.finished_on).serialize(serializer)
+    let hr = serializer.is_human_readable();
+    let mut st = serializer.serialize_struct("SlsaBuildMetadata", 3)?;
+    if !hr || self.invocation_id.is_some() {
+      st.serialize_field("invocationId", &self.invocation_id)?;
     }
-  }
-}
-
-impl<'de> Deserialize<'de> for SlsaBuildMetadata {
-  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    if deserializer.is_human_readable() {
-      #[derive(Deserialize)]
-      #[serde(rename_all = "camelCase")]
-      struct Human {
-        #[serde(default)]
-        invocation_id: Option<String>,
-        #[serde(default)]
-        started_on: Option<String>,
-        #[serde(default)]
-        finished_on: Option<String>,
-      }
-      let h = Human::deserialize(deserializer)?;
-      Ok(Self { invocation_id: h.invocation_id, started_on: h.started_on, finished_on: h.finished_on })
-    } else {
-      let (invocation_id, started_on, finished_on) = <(Option<String>, Option<String>, Option<String>)>::deserialize(deserializer)?;
-      Ok(Self { invocation_id, started_on, finished_on })
+    if !hr || self.started_on.is_some() {
+      st.serialize_field("startedOn", &self.started_on)?;
     }
+    if !hr || self.finished_on.is_some() {
+      st.serialize_field("finishedOn", &self.finished_on)?;
+    }
+    st.end()
   }
 }
 
 /// SLSA Provenance v1.0 `runDetails`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SlsaRunDetails {
   pub builder: SlsaBuilder,
+  #[serde(default)]
   pub metadata: Option<SlsaBuildMetadata>,
+  #[serde(default)]
   pub byproducts: Vec<ResourceDescriptor>,
 }
 
 impl Serialize for SlsaRunDetails {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    if serializer.is_human_readable() {
-      #[derive(Serialize)]
-      #[serde(rename_all = "camelCase")]
-      struct Human<'a> {
-        builder: &'a SlsaBuilder,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        metadata: &'a Option<SlsaBuildMetadata>,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        byproducts: &'a Vec<ResourceDescriptor>,
-      }
-      Human { builder: &self.builder, metadata: &self.metadata, byproducts: &self.byproducts }.serialize(serializer)
-    } else {
-      (&self.builder, &self.metadata, &self.byproducts).serialize(serializer)
+    let hr = serializer.is_human_readable();
+    let mut st = serializer.serialize_struct("SlsaRunDetails", 3)?;
+    st.serialize_field("builder", &self.builder)?;
+    if !hr || self.metadata.is_some() {
+      st.serialize_field("metadata", &self.metadata)?;
     }
-  }
-}
-
-impl<'de> Deserialize<'de> for SlsaRunDetails {
-  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    if deserializer.is_human_readable() {
-      #[derive(Deserialize)]
-      #[serde(rename_all = "camelCase")]
-      struct Human {
-        builder: SlsaBuilder,
-        #[serde(default)]
-        metadata: Option<SlsaBuildMetadata>,
-        #[serde(default)]
-        byproducts: Vec<ResourceDescriptor>,
-      }
-      let h = Human::deserialize(deserializer)?;
-      Ok(Self { builder: h.builder, metadata: h.metadata, byproducts: h.byproducts })
-    } else {
-      let (builder, metadata, byproducts) = <(SlsaBuilder, Option<SlsaBuildMetadata>, Vec<ResourceDescriptor>)>::deserialize(deserializer)?;
-      Ok(Self { builder, metadata, byproducts })
+    if !hr || !self.byproducts.is_empty() {
+      st.serialize_field("byproducts", &self.byproducts)?;
     }
+    st.end()
   }
 }
 
@@ -309,6 +221,10 @@ impl InTotoPredicate for SlsaProvenanceV1 {
 
   fn validate(&self) -> Result<(), IntegrityError> {
     check_bounded_str(self.build_definition.build_type.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA buildType bytes", Some("SLSA buildType cannot be empty"))?;
+    validate_attestation_map(&self.build_definition.external_parameters, &EXTERNAL_PARAM_LIMITS)?;
+    if let Some(internal) = &self.build_definition.internal_parameters {
+      validate_attestation_map(internal, &INTERNAL_PARAM_LIMITS)?;
+    }
     check_bounded_str(self.run_details.builder.id.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA builder.id bytes", Some("SLSA builder.id cannot be empty"))?;
     check_limit(self.run_details.builder.version.len(), MAX_SLSA_BUILDER_VERSIONS, "SLSA builder.version entries")?;
     for (component, version) in &self.run_details.builder.version {
@@ -386,7 +302,7 @@ pub struct SlsaProvenancePolicy {
   pub allow_any_builder: bool,
   pub allow_any_build_type: bool,
   pub required_source_uris: FxHashSet<String>,
-  pub required_external_parameters: BTreeMap<String, serde_json::Value>,
+  pub required_external_parameters: BTreeMap<String, AttestationValue>,
   pub required_dependency_digests: BTreeMap<String, BTreeMap<String, String>>,
   pub required_builder_versions: BTreeMap<String, String>,
   pub required_builder_dependencies: BTreeMap<String, BTreeMap<String, String>>,
@@ -413,8 +329,8 @@ impl SlsaProvenancePolicy {
   pub fn require_source_uri(mut self, uri: impl Into<String>) -> Self {
     (self.required_source_uris.insert(uri.into()), self).1
   }
-  pub fn require_external_parameter(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
-    (self.required_external_parameters.insert(key.into(), value), self).1
+  pub fn require_external_parameter(mut self, key: impl Into<String>, value: impl Into<AttestationValue>) -> Self {
+    (self.required_external_parameters.insert(key.into(), value.into()), self).1
   }
   pub fn require_dependency_digest(mut self, uri: impl Into<String>, algorithm: impl Into<String>, hex_digest: impl Into<String>) -> Self {
     (self.required_dependency_digests.entry(uri.into()).or_default().insert(algorithm.into(), hex_digest.into()), self).1
@@ -467,14 +383,9 @@ impl SlsaProvenancePolicy {
       let builder_deps_by_uri = index_descriptors_by_uri(&provenance.run_details.builder.builder_dependencies);
       verify_pinned_digests(&builder_deps_by_uri, &self.required_builder_dependencies, "builderDependencies")?;
     }
-    if !self.required_external_parameters.is_empty() {
-      let Some(ext_map) = provenance.build_definition.external_parameters.as_object() else {
-        return Err(IntegrityError::PolicyViolation("SLSA externalParameters must be a JSON object".into()));
-      };
-      for (key, expected) in &self.required_external_parameters {
-        if ext_map.get(key) != Some(expected) {
-          return Err(IntegrityError::PolicyViolation(format!("SLSA externalParameters[{key:?}] does not match policy")));
-        }
+    for (key, expected) in &self.required_external_parameters {
+      if provenance.build_definition.external_parameters.get(key) != Some(expected) {
+        return Err(IntegrityError::PolicyViolation(format!("SLSA externalParameters[{key:?}] does not match policy")));
       }
     }
     Ok(())

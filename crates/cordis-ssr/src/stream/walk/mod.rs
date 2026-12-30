@@ -12,7 +12,7 @@ use crate::{
   html::{Attrs, ClientDirective, Html},
   http::is_same_origin_path,
   sanitize::TagFlags,
-  scan::{Html5Scanner, TemplateScanState},
+  scan::Html5Scanner,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cordis_integrity::ascii::push_u64;
@@ -68,12 +68,15 @@ pub(super) struct WalkBudget {
 }
 impl WalkBudget {
   pub(super) fn new(base: usize, max_bytes: Option<usize>, max_suspense: Option<usize>) -> Self {
-    let mut b = Self { base_bytes: 0, max_bytes, limit: usize::MAX, max_suspense, html5: Html5Scanner::default(), err: None };
+    Self::with_scanner(base, max_bytes, max_suspense, Html5Scanner::default())
+  }
+  pub(super) fn with_scanner(base: usize, max_bytes: Option<usize>, max_suspense: Option<usize>, html5: Html5Scanner) -> Self {
+    let mut b = Self { base_bytes: 0, max_bytes, limit: usize::MAX, max_suspense, html5, err: None };
     b.set_base_bytes(base);
     b
   }
   #[inline(always)]
-  fn reset_context(&mut self) {
+  pub(in crate::stream) fn reset_context(&mut self) {
     self.html5.reset();
   }
   #[inline(always)]
@@ -138,6 +141,11 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
     if !T::HAS_TMPL && !track_ctx && (self.saw_raw || self.ctx_elem_depth > 0) {
       self.mode.seed_raw_context(self.out, self.budget);
     }
+  }
+  #[inline]
+  fn blocks_head_hoist(&mut self, track_ctx: bool) -> bool {
+    self.sync_raw_ctx(track_ctx);
+    self.tmpl_depth > 0 || self.ctx_elem_depth > 0 || if T::HAS_TMPL { self.tmpl.blocks_slot_markers() || self.tmpl.in_template() } else { self.budget.in_rawtext() || self.budget.in_template() }
   }
   #[inline(always)]
   fn emit_frame(&mut self, frame: Frame) {
@@ -221,15 +229,17 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
     if !self.budget.check_bytes(self.out.len()) {
       return;
     }
-    let track_ctx = !T::HAS_TMPL && ((WITH_OPTS && self.nonce.is_some()) || M::TRACK_NONCES || self.mode.track_rawtext());
+    let track_ctx = !T::HAS_TMPL && ((WITH_OPTS && self.nonce.is_some()) || M::TRACK_NONCES || self.mode.track_rawtext() || !self.budget.html5.is_root_data());
     match &mut node {
       Html::HtmlAttrs(a) => {
-        self.sync_raw_ctx(track_ctx);
-        self.mode.on_root_attrs(false, std::mem::take(a), self.out, &self.tmpl, self.budget, track_ctx);
+        if !self.blocks_head_hoist(track_ctx) {
+          self.mode.on_root_attrs(false, std::mem::take(a), self.out, &self.tmpl, self.budget, track_ctx);
+        }
       }
       Html::BodyAttrs(a) => {
-        self.sync_raw_ctx(track_ctx);
-        self.mode.on_root_attrs(true, std::mem::take(a), self.out, &self.tmpl, self.budget, track_ctx);
+        if !self.blocks_head_hoist(track_ctx) {
+          self.mode.on_root_attrs(true, std::mem::take(a), self.out, &self.tmpl, self.budget, track_ctx);
+        }
       }
       Html::Text(t) if self.budget.check_bytes(self.out.len().saturating_add(t.len())) => {
         if track_ctx && self.budget.html5.has_pending_buf() {
@@ -248,9 +258,9 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         }
         self.tmpl.push_raw(r, self.out);
       }
-      Html::TypedChunk(r, flags) if self.budget.check_bytes(self.out.len().saturating_add(r.len())) => {
-        let flags = *flags;
-        let chunk = std::mem::replace(r, Cow::Borrowed(""));
+      Html::TypedChunk(c) if self.budget.check_bytes(self.out.len().saturating_add(c.0.len())) => {
+        let flags = c.1;
+        let chunk = std::mem::replace(&mut c.0, Cow::Borrowed(""));
         if flags.is_clean() && (T::HAS_TMPL || !track_ctx || self.budget.html5.is_root_data()) {
           self.tmpl.push_typed_chunk(chunk, flags, self.out);
         } else {
@@ -262,11 +272,12 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           self.tmpl.push_raw(&chunk, self.out);
         }
       }
-      Html::Empty | Html::Text(_) | Html::Raw(_) | Html::TypedChunk(_, _) => {}
+      Html::Empty | Html::Text(_) | Html::Raw(_) | Html::TypedChunk(_) => {}
       Html::Fragment(v) => self.walk_list(std::mem::take(v), depth),
       Html::Head(v) => {
-        self.sync_raw_ctx(track_ctx);
-        if let Some(nodes) = self.mode.on_head(std::mem::take(v), self.out, &self.tmpl, self.budget, track_ctx) {
+        if !self.blocks_head_hoist(track_ctx)
+          && let Some(nodes) = self.mode.on_head(std::mem::take(v), self.out, &self.tmpl, self.budget, track_ctx)
+        {
           self.walk_list(nodes, depth);
         }
       }
@@ -276,7 +287,8 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           self.walk_list(std::mem::take(ch), depth);
           return;
         }
-        let skip_close = T::HAS_TMPL && flags.has(TagFlags::PLAINTEXT) && self.tmpl.state().is_some_and(TemplateScanState::is_html_data);
+        let skip_close = T::HAS_TMPL && flags.has(TagFlags::PLAINTEXT) && self.tmpl.state().is_some_and(|s| s.is_html_data());
+        let can_capture_head = !T::HAS_TMPL && flags.has(TagFlags::HEAD) && !self.blocks_head_hoist(track_ctx);
         if track_ctx {
           self.budget.html5.check_foreign_breakout(tag, attrs);
         }
@@ -312,7 +324,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           }
           return;
         }
-        if !T::HAS_TMPL && flags.has(TagFlags::HEAD) && self.mode.on_head_tag(tag, std::mem::take(ch), self.out, self.budget) {
+        if can_capture_head && self.mode.on_head_tag(tag, std::mem::take(ch), self.out, self.budget) {
           return;
         }
         if track_ctx {
@@ -422,7 +434,6 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
 pub(super) fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplSink, const WITH_OPTS: bool>(
   nodes: I, out: &mut String, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget, mode: &mut M, tmpl: T,
 ) {
-  budget.reset_context();
   let mut ctx = WalkCtx::<M, T, WITH_OPTS> { out, mode, tmpl, has_island, nonce, budget, stack: Vec::new(), tmpl_depth: 0, ctx_elem_depth: 0, saw_raw: false };
   for node in nodes {
     ctx.walk_node(node, REC_WALK_DEPTH);
@@ -447,6 +458,7 @@ pub(super) fn walk_body_then_head<S>(
   let (pre_len, (hoisted_nodes, root_attrs)) = (shell_bytes(&hs.shell), hs.hoisted.finish(Some(head_keys)));
   on_hoisted(state, &hoisted_nodes)?;
   let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
+  budget.reset_context();
   budget.set_base_bytes(pre_len.saturating_add(body.len()));
   walk_head(state, hoisted_nodes, &mut head_html, has_island, nonce, budget);
   budget.check_err()?;

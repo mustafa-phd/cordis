@@ -419,9 +419,6 @@ impl Context {
     let r = self.realm_id(name);
     self.inner.root.services.by_name[self.inner.root.services.shard_idx(hash_str_const(name), r)].load().get(name, r).and_then(|c| c.load_full()).map(|e| e.provider.clone())
   }
-}
-
-impl Context {
   #[inline(always)]
   pub fn service<S: Service>(&self) -> Result<Scoped<S>, CoreError> {
     self.inner.root.services.resolve_typed::<S>(self)

@@ -3,7 +3,7 @@ use super::{
   check_max, depth_err,
 };
 use crate::error::TemplateError;
-use cordis_ssr::{CleanHtmlScanState, TemplateChunkFlags, TemplateValue, scan_clean_html_chunk};
+use cordis_ssr::{CleanHtmlScanState, CleanHtmlValidator, TemplateChunkFlags, TemplateValue, scan_clean_html_chunk};
 use std::collections::HashSet;
 
 impl ExecProgram {
@@ -41,6 +41,11 @@ impl ExecProgram {
   }
   fn check_expr(&self, idx: u32) -> Result<(), TemplateError> {
     check_max((idx as usize) < self.expr_progs.len(), || format!("expr_prog index {idx} out of bounds (len {})", self.expr_progs.len()))
+  }
+  fn check_expr_budget(&self, idx: u32, max_fuel: u32, max_depth: u16) -> Result<(), TemplateError> {
+    self.check_expr(idx)?;
+    let (_, static_fuel, prog_depth, _) = self.expr_progs[idx as usize];
+    check_max(static_fuel <= max_fuel && prog_depth <= max_depth, || format!("expr_prog {idx} budget ({static_fuel}, {prog_depth}) exceeds precharge ({max_fuel}, {max_depth})"))
   }
   fn check_sref(&self, r: SimpleRef) -> Result<(), TemplateError> {
     match r {
@@ -166,10 +171,16 @@ impl ExecProgram {
       visited_ops: usize,
       summary: InlineSummary,
       est: usize,
-      chunk_clean: bool,
-      scan_state: CleanHtmlScanState,
+      validator: CleanHtmlValidator,
     }
     impl WalkState<'_> {
+      #[inline]
+      fn check_write_clean(&mut self, track_html: bool, is_raw: bool) {
+        self.est = self.est.saturating_add(32);
+        if track_html && (is_raw || self.validator.in_unquoted_tag()) {
+          self.validator.mark_dirty();
+        }
+      }
       fn walk_range(&mut self, range: OpRange, depth: usize, in_batch: bool, track_html: bool) -> Result<(), TemplateError> {
         if depth > self.max_depth {
           return Err(depth_err(self.max_depth));
@@ -185,8 +196,8 @@ impl ExecProgram {
             ExecOp::StaticHtml(sp) => {
               self.prog.check_str_span(sp)?;
               self.est = self.est.saturating_add(sp.1 as usize);
-              if track_html && self.chunk_clean && !scan_clean_html_chunk(self.prog.pool_str(sp), &mut self.scan_state) {
-                self.chunk_clean = false;
+              if track_html {
+                self.validator.feed_chunk(self.prog.pool_str(sp));
               }
             }
             ExecOp::CspNonceAttr => self.est = self.est.saturating_add(40),
@@ -194,50 +205,45 @@ impl ExecProgram {
               check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots))?;
               self.prog.check_str_span(field)?;
               self.prog.check_span(span)?;
-              self.est = self.est.saturating_add(32);
-              if track_html && (ctx.is_none() || self.scan_state.in_unquoted_tag()) {
-                self.chunk_clean = false;
-              }
+              self.check_write_clean(track_html, ctx.is_none());
             }
             ExecOp::WriteRef { target, ctx, span } => {
               self.prog.check_sref(target)?;
               self.prog.check_span(span)?;
-              self.est = self.est.saturating_add(32);
-              if track_html && (ctx.is_none() || self.scan_state.in_unquoted_tag()) {
-                self.chunk_clean = false;
-              }
+              self.check_write_clean(track_html, ctx.is_none());
             }
             ExecOp::WriteLocalAddInt { slot, fallback_prog, ctx, span, .. } => {
               check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots))?;
-              self.prog.check_expr(fallback_prog)?;
+              self.prog.check_expr_budget(fallback_prog, 3, 2)?;
               self.prog.check_span(span)?;
-              self.est = self.est.saturating_add(32);
-              if track_html && (ctx.is_none() || self.scan_state.in_unquoted_tag()) {
-                self.chunk_clean = false;
-              }
+              self.check_write_clean(track_html, ctx.is_none());
             }
             ExecOp::WriteLocalFieldTernary(idx) => {
               check_max((idx as usize) < self.prog.ternaries.len(), || format!("ternary index {idx} out of bounds (len {})", self.prog.ternaries.len()))?;
-              let (slot, field, then_prog, else_prog, then_str, else_str, _, ctx, span) = self.prog.ternaries[idx as usize];
+              let (slot, field, then_prog, else_prog, then_str, else_str, has_pre, ctx, span) = self.prog.ternaries[idx as usize];
               check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots))?;
               self.prog.check_str_span(field)?;
-              self.prog.check_expr(then_prog)?;
-              self.prog.check_expr(else_prog)?;
+              self.prog.check_expr_budget(then_prog, 1, 2)?;
+              self.prog.check_expr_budget(else_prog, 1, 2)?;
               self.prog.check_str_span(then_str)?;
               self.prog.check_str_span(else_str)?;
               self.prog.check_span(span)?;
-              self.est = self.est.saturating_add(32);
-              if track_html && (ctx.is_none() || self.scan_state.in_unquoted_tag()) {
-                self.chunk_clean = false;
+              self.check_write_clean(track_html, ctx.is_none());
+              if has_pre && track_html && self.validator.is_clean() {
+                let saved = self.validator.snapshot();
+                for sp in [then_str, else_str] {
+                  let mut st = saved;
+                  if !scan_clean_html_chunk(self.prog.pool_str(sp), &mut st) || st != saved {
+                    self.validator.mark_dirty();
+                    break;
+                  }
+                }
               }
             }
             ExecOp::WriteExpr { prog_idx, ctx, span } => {
               self.prog.check_expr(prog_idx)?;
               self.prog.check_span(span)?;
-              self.est = self.est.saturating_add(32);
-              if track_html && (ctx.is_none() || self.scan_state.in_unquoted_tag()) {
-                self.chunk_clean = false;
-              }
+              self.check_write_clean(track_html, ctx.is_none());
             }
             ExecOp::BatchRun(idx) => {
               check_max(!in_batch, || "nested BatchRun op is not allowed".into())?;
@@ -251,22 +257,22 @@ impl ExecProgram {
               check_max((idx as usize) < self.prog.conds.len(), || format!("cond index {idx} out of bounds (len {})", self.prog.conds.len()))?;
               let (branches, else_range, default_span) = &self.prog.conds[idx as usize];
               self.prog.check_span(*default_span)?;
-              let saved = self.scan_state;
+              let saved = self.validator.snapshot();
               for &(cprog, sp, brange) in branches {
                 self.prog.check_expr(cprog)?;
                 self.prog.check_span(sp)?;
-                self.scan_state = saved;
+                self.validator.restore(saved);
                 self.walk_range(brange, depth + 1, false, track_html)?;
-                if track_html && self.scan_state != saved {
-                  self.chunk_clean = false;
+                if track_html && self.validator.snapshot() != saved {
+                  self.validator.mark_dirty();
                 }
               }
-              self.scan_state = saved;
+              self.validator.restore(saved);
               self.walk_range(*else_range, depth + 1, false, track_html)?;
-              if track_html && self.scan_state != saved {
-                self.chunk_clean = false;
+              if track_html && self.validator.snapshot() != saved {
+                self.validator.mark_dirty();
               }
-              self.scan_state = saved;
+              self.validator.restore(saved);
             }
             ExecOp::Loop(idx) => {
               self.summary.1 = true;
@@ -279,32 +285,55 @@ impl ExecProgram {
               if let Some(is) = index_slot {
                 check_max(is < max_slot && is < self.prog.max_slots, || format!("loop index_slot {is} out of bounds (max {max_slot})"))?;
               }
-              let saved = self.scan_state;
+              let saved = self.validator.snapshot();
               self.walk_range(body, depth + 1, false, track_html)?;
-              if track_html && self.scan_state != saved {
-                self.chunk_clean = false;
+              if track_html && self.validator.snapshot() != saved {
+                self.validator.mark_dirty();
               }
               self.prog.verify_batch(body, batch)?;
-              self.scan_state = saved;
+              self.validator.restore(saved);
               self.walk_range(else_range, depth + 1, false, track_html)?;
-              if track_html && self.scan_state != saved {
-                self.chunk_clean = false;
+              if track_html && self.validator.snapshot() != saved {
+                self.validator.mark_dirty();
               }
-              self.scan_state = saved;
+              self.validator.restore(saved);
             }
             ExecOp::SanitizedAttr(idx) => {
               check_max((idx as usize) < self.prog.sanitized.len(), || format!("sanitized index {idx} out of bounds (len {})", self.prog.sanitized.len()))?;
               let (_, parts, span) = self.prog.sanitized[idx as usize];
               self.prog.check_span(span)?;
               self.est = self.est.saturating_add(32);
+              if track_html && self.validator.in_unquoted_tag() {
+                self.validator.mark_dirty();
+              }
               self.walk_range(parts, depth + 1, false, false)?;
             }
             ExecOp::GuardedAttr(idx) => {
               check_max((idx as usize) < self.prog.guarded.len(), || format!("guarded index {idx} out of bounds (len {})", self.prog.guarded.len()))?;
-              let (pq, _, target, span) = self.prog.guarded[idx as usize];
+              let (pq, quote, target, span) = self.prog.guarded[idx as usize];
+              check_max(matches!(quote, '"' | '\''), || format!("guarded attr quote {quote:?} must be '\"' or '\\''"))?;
               self.prog.check_str_span(pq)?;
+              let pq_str = self.prog.pool_str(pq);
+              check_max(pq_str.ends_with(quote), || "guarded attr prefix must end with matching quote".into())?;
               self.prog.check_span(span)?;
               self.est = self.est.saturating_add((pq.1 as usize).saturating_add(1));
+              if track_html && self.validator.is_clean() {
+                let saved = self.validator.snapshot();
+                if !saved.in_unquoted_tag() || pq_str.as_bytes().contains(&b'>') {
+                  self.validator.mark_dirty();
+                } else {
+                  self.validator.feed_chunk(pq_str);
+                  if !self.validator.is_clean() || !self.validator.in_quoted_attr() {
+                    self.validator.mark_dirty();
+                  } else {
+                    self.validator.feed_chunk(if quote == '"' { "\"" } else { "'" });
+                    if !self.validator.is_clean() || !self.validator.in_unquoted_tag() {
+                      self.validator.mark_dirty();
+                    }
+                  }
+                  self.validator.restore(saved);
+                }
+              }
               match target {
                 GuardedTarget::Ref(r) => self.prog.check_sref(r)?,
                 GuardedTarget::Parts(parts) => self.walk_range(parts, depth + 1, false, false)?,
@@ -316,16 +345,16 @@ impl ExecProgram {
               if let Some(n) = name {
                 self.prog.check_str_span(n)?;
               }
-              let saved = self.scan_state;
-              if track_html && !self.scan_state.is_root_data() {
-                self.chunk_clean = false;
+              let saved = self.validator.snapshot();
+              if track_html && !self.validator.is_root_data() {
+                self.validator.mark_dirty();
               }
-              self.scan_state = CleanHtmlScanState::default();
+              self.validator.restore(CleanHtmlScanState::default());
               self.walk_range(fallback, depth + 1, false, track_html)?;
-              if track_html && !self.scan_state.is_root_data() {
-                self.chunk_clean = false;
+              if track_html && !self.validator.is_root_data() {
+                self.validator.mark_dirty();
               }
-              self.scan_state = saved;
+              self.validator.restore(saved);
             }
             ExecOp::ComponentCall(idx) => {
               self.summary.2 = true;
@@ -353,20 +382,20 @@ impl ExecProgram {
                   check_max((i as usize) < comp.props.len(), || format!("component prop_order index {i} out of bounds (len {})", comp.props.len()))?;
                 }
               }
-              let saved = self.scan_state;
-              if track_html && !self.scan_state.is_root_data() {
-                self.chunk_clean = false;
+              let saved = self.validator.snapshot();
+              if track_html && !self.validator.is_root_data() {
+                self.validator.mark_dirty();
               }
               for &(sname, srange, sbatch) in &comp.slots {
                 self.prog.check_str_span(sname)?;
-                self.scan_state = CleanHtmlScanState::default();
+                self.validator.restore(CleanHtmlScanState::default());
                 self.walk_range(srange, depth + 1, false, track_html)?;
-                if track_html && !self.scan_state.is_root_data() {
-                  self.chunk_clean = false;
+                if track_html && !self.validator.is_root_data() {
+                  self.validator.mark_dirty();
                 }
                 self.prog.verify_batch(srange, sbatch)?;
               }
-              self.scan_state = saved;
+              self.validator.restore(saved);
             }
           }
         }
@@ -380,8 +409,7 @@ impl ExecProgram {
       visited_ops: 0,
       summary: (has_host_call, false, false, self.fm_bindings.len().saturating_add(self.expr_progs.len())),
       est: expr_lit_bytes,
-      chunk_clean: true,
-      scan_state: CleanHtmlScanState::default(),
+      validator: CleanHtmlValidator::default(),
     };
     ws.walk_range(self.root_range, 0, false, true)?;
     self.verify_batch(self.root_range, self.root_batch)?;
@@ -397,7 +425,7 @@ impl ExecProgram {
         }
       }
     }
-    let chunk_flags = if ws.chunk_clean && ws.scan_state.is_root_data() { TemplateChunkFlags::CLEAN } else { TemplateChunkFlags::EMPTY };
+    let chunk_flags = ws.validator.finish();
     Ok((ws.summary, ws.est.max(64), chunk_flags))
   }
 }

@@ -10,12 +10,13 @@ use crate::{
   FsErrorCode, FsResult, Stats,
   error::{ensure, fserr},
 };
+use arc_swap::ArcSwapOption;
 use cap_std::{
   ambient_authority,
   fs::{Metadata as CapMetadata, Permissions as CapPermissions},
 };
 use cordis_core::{
-  FastMap as FastHashMap,
+  FastMap as FastHashMap, FastSet as FastHashSet,
   lock::{lock, read, write},
 };
 pub(in crate::local) use cordis_integrity::fs_confinement::CapDir;
@@ -40,7 +41,7 @@ use std::{
   ops::Deref,
   path::{Component, Path, PathBuf},
   sync::{
-    Arc, Mutex, OnceLock, RwLock, Weak,
+    Arc, Mutex, RwLock, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
 };

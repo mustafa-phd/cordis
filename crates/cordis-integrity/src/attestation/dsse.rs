@@ -1,6 +1,6 @@
 use super::{
   DSSE_ENVELOPE_DIGEST_DOMAIN, DSSE_ML_DSA_65_CONTEXT, DSSE_PAE_PREFIX, IN_TOTO_PAYLOAD_TYPE, InTotoPredicate, InTotoStatement, MAX_DSSE_ENVELOPE_BYTES, MAX_DSSE_KEYID_BYTES,
-  MAX_DSSE_PAYLOAD_B64_BYTES, MAX_DSSE_PAYLOAD_BYTES, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_DSSE_SIG_B64_BYTES, MAX_DSSE_SIGNATURES,
+  MAX_DSSE_PAYLOAD_B64_BYTES, MAX_DSSE_PAYLOAD_BYTES, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_DSSE_SIG_B64_BYTES, MAX_DSSE_SIGNATURES, validate_standard_base64,
 };
 use crate::error::{IntegrityError, check_bounded_str, check_limit, ser_err};
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
@@ -99,7 +99,7 @@ impl DsseEnvelope {
     check_limit(json.len(), MAX_DSSE_ENVELOPE_BYTES, "DSSE envelope bytes")?;
     let env: Self = serde_json::from_str(json).map_err(ser_err)?;
     env.validate_bounds()?;
-    let _ = env.decode_payload()?;
+    let _ = validate_standard_base64(&env.payload, MAX_DSSE_PAYLOAD_BYTES, "DSSE payload bytes", "DSSE payload")?;
     Ok(env)
   }
 

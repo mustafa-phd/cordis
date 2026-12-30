@@ -1794,7 +1794,15 @@ fn dynamic_shell_completions_callback_and_scripts_e2e() {
   let plugins_all = cordis_cli::complete_dynamic_in_env(&sv(&["build", "--plugin", ""]), ws.path(), Some(path_env.as_os_str()));
   assert_eq!(plugins_all, sv(&["auth-plugin", "billing-plugin"]));
   let plugins_inline = cordis_cli::complete_dynamic_in_env(&sv(&["dev", "--plugin=bi"]), ws.path(), Some(path_env.as_os_str()));
-  assert_eq!(plugins_inline, sv(&["--plugin=billing-plugin"]));
+  assert_eq!(plugins_inline, sv(&["billing-plugin"]));
+  let plugins_bash_split = cordis_cli::complete_dynamic_in_env(&sv(&["dev", "--plugin", "=", "bi"]), ws.path(), Some(path_env.as_os_str()));
+  assert_eq!(plugins_bash_split, sv(&["billing-plugin"]));
+  let modes_inline = cordis_cli::complete_dynamic_in_env(&sv(&["build", "--mode=d"]), ws.path(), Some(path_env.as_os_str()));
+  assert_eq!(modes_inline, sv(&["development"]));
+  let modes_bash_split = cordis_cli::complete_dynamic_in_env(&sv(&["build", "--mode", "=", "d"]), ws.path(), Some(path_env.as_os_str()));
+  assert_eq!(modes_bash_split, sv(&["development"]));
+  let modes_bash_eq_empty = cordis_cli::complete_dynamic_in_env(&sv(&["build", "--mode", "="]), ws.path(), Some(path_env.as_os_str()));
+  assert!(modes_bash_eq_empty.iter().any(|m| m == "development") && modes_bash_eq_empty.iter().any(|m| m == "qa"), "modes_bash_eq_empty: {modes_bash_eq_empty:?}");
 
   let cfg_keys = cordis_cli::complete_dynamic_in_env(&sv(&["config", "--key", "server."]), ws.path(), Some(path_env.as_os_str()));
   assert!(cfg_keys.contains(&"server.host".to_owned()) && cfg_keys.contains(&"server.port".to_owned()), "keys: {cfg_keys:?}");
@@ -1819,14 +1827,37 @@ fn dynamic_shell_completions_callback_and_scripts_e2e() {
   assert_eq!(run_complete(&["dep"]), sv(&["deploy"]));
   assert_eq!(run_complete(&["build", "-p", "au"]), sv(&["auth-plugin"]));
   assert_eq!(run_complete(&["config", "--diff", "c"]), sv(&["canary"]));
-  assert_eq!(run_complete(&["run", "--config=server.po"]), sv(&["--config=server.port"]));
-  // Respects `-C <dir>` from a different current directory.
+  assert_eq!(run_complete(&["run", "--config=server.po"]), sv(&["server.port"]));
+  assert_eq!(run_complete(&["run", "--config", "=", "server.po"]), sv(&["server.port"]));
+  // Respects `-C <dir>` and Bash-split `-C = <dir>` from a different current directory.
   let other = TestProject::new("cli-dynamic-completions-other");
   let out_cwd =
     Command::new(cordis_bin).current_dir(other.path()).env("PATH", &path_env).args([cordis_cli::COMPLETE_FLAG, "--", "-C", ws.path().to_str().unwrap(), "build", "--plugin", ""]).output().unwrap();
   assert!(out_cwd.status.success());
   let cwd_lines: Vec<String> = String::from_utf8_lossy(&out_cwd.stdout).lines().map(str::to_owned).collect();
   assert_eq!(cwd_lines, sv(&["auth-plugin", "billing-plugin"]));
+  let split_cwd = cordis_cli::complete_dynamic_in_env(&sv(&["-C", "=", ws.path().to_str().unwrap(), "build", "--plugin", "=", "au"]), other.path(), Some(path_env.as_os_str()));
+  assert_eq!(split_cwd, sv(&["auth-plugin"]));
+
+  // 4. Shell script adapter checks (Zsh, PowerShell, Fish).
+  let zsh_script = generate_completions(Shell::Zsh);
+  assert!(zsh_script.contains("{-m,--mode}=["), "Zsh value option --mode must include '=' marker");
+  assert!(zsh_script.contains("{-p,--plugin}=["), "Zsh value option --plugin must include '=' marker");
+  assert!(zsh_script.contains("'--config=["), "Zsh value option --config must include '=' marker");
+  assert!(zsh_script.contains("'--key=["), "Zsh value option --key must include '=' marker");
+  assert!(zsh_script.contains("'--diff=["), "Zsh value option --diff must include '=' marker");
+  assert!(!zsh_script.contains("&& _cordis_dynamic"), "Zsh help must not short-circuit _cordis_dynamic with &&");
+  assert!(zsh_script.contains("; _cordis_dynamic ;;"), "Zsh help must invoke _cordis_dynamic unconditionally with ';'");
+
+  let ps_script = generate_completions(Shell::PowerShell);
+  assert!(ps_script.contains("$pfx = $wordToComplete.Substring(0, $wordToComplete.IndexOf('=') + 1)"), "PowerShell must prepend --flag= prefix when $wordToComplete contains '='");
+
+  let fish_script = generate_completions(Shell::Fish);
+  assert!(fish_script.contains("cordis __complete -- $tokens (commandline -ct)"), "Fish script must delegate to __complete");
+  // Because __complete returns bare values, Fish receives no duplicated --flag= prefix.
+  let fish_eq = run_complete(&["build", "--mode=d"]);
+  assert_eq!(fish_eq, sv(&["development"]));
+  assert!(fish_eq.iter().all(|c| !c.starts_with("--mode=")), "Fish dynamic completion must not emit --flag= prefix: {fish_eq:?}");
 }
 
 #[cfg(all(feature = "builder", unix))]
@@ -1865,7 +1896,8 @@ fn bash_dynamic_completions_prevent_command_injection_and_filter_unsafe_candidat
   assert!(keys.iter().all(|k| !k.contains("touch") && !k.starts_with("bad")), "unsafe key leaked: {keys:?}");
 
   let eq_keys = run_complete(&["config", "--key=foo"]);
-  assert!(eq_keys.contains(&"--key=foo.bar".to_owned()), "missing --key=foo.bar in {eq_keys:?}");
+  assert!(eq_keys.contains(&"foo.bar".to_owned()), "missing bare foo.bar in {eq_keys:?}");
+  assert!(eq_keys.iter().all(|k| !k.starts_with("--key=")), "expected bare values from __complete: {eq_keys:?}");
 
   let plugins = run_complete(&["build", "--plugin", ""]);
   assert_eq!(plugins, sv(&["valid-plugin"]));
@@ -1896,6 +1928,22 @@ COMP_WORDS=(cordis config --key=foo); COMP_CWORD=2; COMPREPLY=()
 _cordis_completions
 printf 'KEY_EQ:%s\n' "${COMPREPLY[*]}"
 
+COMP_WORDS=(cordis config --key = foo); COMP_CWORD=4; COMPREPLY=()
+_cordis_completions
+printf 'KEY_SPLIT_EQ:%s\n' "${COMPREPLY[*]}"
+
+COMP_WORDS=(cordis build --plugin = val); COMP_CWORD=4; COMPREPLY=()
+_cordis_completions
+printf 'PLUGIN_SPLIT_EQ:%s\n' "${COMPREPLY[*]}"
+
+COMP_WORDS=(cordis run --mode = prod); COMP_CWORD=4; COMPREPLY=()
+_cordis_completions
+printf 'MODE_SPLIT_EQ:%s\n' "${COMPREPLY[*]}"
+
+COMP_WORDS=(cordis run --mode =); COMP_CWORD=3; COMPREPLY=()
+_cordis_completions
+printf 'MODE_SPLIT_CUR_EQ:%s\n' "${COMPREPLY[*]}"
+
 COMP_WORDS=(cordis build --plugin ""); COMP_CWORD=3; COMPREPLY=()
 _cordis_completions
 printf 'PLUGIN:%s\n' "${COMPREPLY[*]}"
@@ -1924,6 +1972,10 @@ COMP_WORDS=(cordis help ""); COMP_CWORD=2; COMPREPLY=(); _cordis_completions
   assert!(!canary.exists(), "command injection occurred: canary file was created!");
   assert!(stdout.contains("KEY_FOO:") && stdout.contains("foo.bar"), "stdout:\n{stdout}");
   assert!(stdout.contains("KEY_EQ:") && stdout.contains("--key=foo.bar"), "stdout:\n{stdout}");
+  assert!(stdout.contains("KEY_SPLIT_EQ:") && stdout.contains("foo.bar") && !stdout.contains("KEY_SPLIT_EQ:--key="), "stdout:\n{stdout}");
+  assert!(stdout.contains("PLUGIN_SPLIT_EQ:valid-plugin"), "stdout:\n{stdout}");
+  assert!(stdout.contains("MODE_SPLIT_EQ:production"), "stdout:\n{stdout}");
+  assert!(stdout.contains("MODE_SPLIT_CUR_EQ:") && stdout.contains("=production"), "stdout:\n{stdout}");
   assert!(stdout.contains("PLUGIN:valid-plugin"), "stdout:\n{stdout}");
   assert!(stdout.contains("MODE:production"), "stdout:\n{stdout}");
 }

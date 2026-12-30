@@ -61,15 +61,10 @@ impl<P> WalkDriver<P> {
   pub(crate) fn new(root_url: Url, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>) -> Self {
     Self { root_url, opts, exclude, matcher, policy, stack: Vec::new(), frame_dirs: Vec::new(), cur: None, s: WalkState::default() }
   }
-  #[cfg(feature = "memory")]
+  #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
   #[inline]
   pub(crate) fn is_done(&self) -> bool {
     self.s.done
-  }
-  #[cfg(feature = "memory")]
-  #[inline]
-  pub(crate) fn mark_done(&mut self) {
-    self.s.done = true;
   }
   #[inline]
   fn crosses_fs(&self, dev: Option<u64>) -> bool {

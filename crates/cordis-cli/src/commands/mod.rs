@@ -1,28 +1,35 @@
-use crate::cli::{CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, GraphFormat, InfoOptions, ManifestAction, SignWasmOptions};
+mod doctor;
+mod format;
+mod wit_schema;
+
+pub use doctor::run_doctor;
+#[cfg(feature = "json")]
+pub use format::format_report_json;
+pub use format::{format_check_report, format_dependency_graph, format_doctor_report, format_info};
+#[cfg(feature = "json")]
+pub use wit_schema::{export_config_json_schema, export_schema_type_json_schema, run_schema_for_type};
+pub use wit_schema::{
+  resolve_wit_contract, resolve_wit_contract_for_world, run_manifest, run_manifest_output, run_schema, run_schema_file, run_schema_file_output, run_schema_output, run_wit_for_world,
+  run_wit_for_world_output,
+};
+
+use crate::cli::{CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, InfoOptions, SignWasmOptions};
 use crate::config::{COMPILED_FEATURES, ResolvedConfig, builtin_service_feature, compiled_features, extract_plugin_builds, lookup_config_key, lookup_config_key_with_paths, resolve_config_sync};
 use crate::env::{CliEnvResult, EnvError, EnvLoadOptions, EnvValueSource, LoadedEnv, is_sensitive_key, load_cli_env_for_config, resolve_effective_mode};
-#[cfg(feature = "json")]
-use crate::read_bounded_bytes;
 use crate::runtime::validate_builtin_service_config;
-use crate::signing::{PluginBuildConfig, load_trust_store_from_paths_with_fallback, run_sign_wasm, validate_wasm_plugin_path, write_file_atomic};
-use crate::wasm_host::load_wasm_manifest_file;
-use crate::yaml::{YamlError, dump_yaml, parse_yaml, validate_mode_name};
-use crate::{
-  CANONICAL_WASI_CLOUD_WIT_FILES, CANONICAL_WASI_CLOUD_WORLD_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, CANONICAL_WASI_HTTP_WIT_FILES, CORDIS_PLUGIN_WIT_V1_0_0, CORDIS_VERSION, DEFAULT_SECRET_KEY_PATH,
-  GROUP_NAME, MAX_CONFIG_FILE_BYTES, MAX_WASM_FILE_BYTES, REDACTED_VALUE, SUPPORTED_WIT_WORLDS, WASM_POLICY_STATUS, encode_postcard, read_bounded_string,
-};
+use crate::signing::{PluginBuildConfig, load_trust_store_from_paths_with_fallback, run_sign_wasm, validate_wasm_plugin_path};
 #[cfg(feature = "json")]
-use crate::{config::ConfigValueJson, wasm_host::builtin_config_schema, yaml::dump_json};
+use crate::yaml::dump_json;
+use crate::yaml::{YamlError, dump_yaml, parse_yaml, validate_mode_name};
+use crate::{CORDIS_VERSION, DEFAULT_SECRET_KEY_PATH, GROUP_NAME, MAX_CONFIG_FILE_BYTES, MAX_WASM_FILE_BYTES, REDACTED_VALUE, WASM_POLICY_STATUS, encode_postcard, read_bounded_string};
 use cordis_fs::{parent_dir_or_dot as base_dir, resolve_relative_path as resolve_rel};
 use cordis_integrity::{FxHashMap, FxHashSet};
 use cordis_package_wasm::{is_wasm_path, validate_wasm_component_header};
-#[cfg(feature = "json")]
-use cordis_spec::SchemaType;
 use cordis_spec::value::ConfigValue;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckDiagnostic {
   pub kind: &'static str,
@@ -101,91 +108,13 @@ pub enum CommandOutput {
   Payload(String),
   Status(String),
 }
-pub fn resolve_wit_contract(version: &str) -> Result<(&'static str, &'static str), String> {
-  let t = version.trim();
-  match t.strip_prefix(['v', 'V']).unwrap_or(t) {
-    "1.0.0" | "1.0" => Ok(("1.0.0", CORDIS_PLUGIN_WIT_V1_0_0)),
-    o => Err(format!("unsupported WIT version {o:?} (supported: 1.0.0)")),
-  }
-}
-pub fn check_yaml_content(content: &str, cfg_path: &str, mode: &str) -> CheckReport {
-  let doc = parse_yaml(content);
-  let mut diags: Vec<_> = doc.errors.iter().map(|e| fdiag("yaml_syntax", cfg_path, &e.message)).collect();
-  check_config_value(&doc.value, cfg_path, &mut diags);
-  CheckReport { config_path: cfg_path.into(), mode: mode.into(), diagnostics: diags }
-}
-#[cfg(feature = "json")]
-pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String> {
-  let (s, t, d) = builtin_config_schema(service)?;
-  export_schema_type_json_schema(s, Some(t), Some(d))
-}
-#[cfg(feature = "json")]
-pub fn format_report_json<T: Serialize>(r: &T) -> Result<String, serde_json::Error> {
-  serde_json::to_string_pretty(r)
-}
-fn resolve_penv<'a>(penv: Option<&'a BTreeMap<String, String>>, owned: &'a mut Option<BTreeMap<String, String>>) -> &'a BTreeMap<String, String> {
-  penv.unwrap_or_else(|| owned.insert(std::env::vars().collect()))
-}
-pub fn try_collect_info(o: &InfoOptions) -> Result<InfoReport, String> {
-  let penv: BTreeMap<String, String> = std::env::vars().collect();
-  let env_res = load_cli_env_for_config(&o.config_path, &o.env, Some(&penv)).map_err(|e| format!("failed to load .env files: {e}"))?;
-  Ok(build_info_report(o, Some(&env_res), &penv))
-}
-pub fn build_dependency_graph(path: &Path, env_opts: &EnvLoadOptions, penv: Option<&BTreeMap<String, String>>, cli_overrides: &[(String, String)]) -> Result<DependencyGraphSnapshot, String> {
-  let ps = path.to_string_lossy().into_owned();
-  let er = load_cli_env_for_config(&ps, env_opts, penv).map_err(|e| format!("failed to load .env files: {e}"))?;
-  Ok(build_dependency_graph_from_value(&resolve_config_sync(path, &er, env_opts.env_prefix.as_deref(), cli_overrides)?.value))
-}
-pub fn run_wit_for_world(version: &str, world: &str, out_path: Option<&str>) -> Result<String, String> {
-  run_wit_for_world_output(version, world, out_path).map(CommandOutput::into_text)
-}
-pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
-  run_schema_output(service, out_path).map(CommandOutput::into_text)
-}
-#[cfg(feature = "json")]
-pub fn run_schema_for_type(schema: &SchemaType, title: Option<&str>, description: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
-  emit_schema_command_output(export_schema_type_json_schema(schema, title, description)?, out_path).map(CommandOutput::into_text)
-}
-pub fn run_schema_file(schema_path: &str, out_path: Option<&str>) -> Result<String, String> {
-  run_schema_file_output(schema_path, out_path).map(CommandOutput::into_text)
-}
-pub fn run_manifest(action: &ManifestAction) -> Result<String, String> {
-  run_manifest_output(action).map(CommandOutput::into_text)
-}
-fn fdiag(kind: &'static str, path: &str, msg: impl Into<String>) -> CheckDiagnostic {
-  CheckDiagnostic { kind, severity: CheckStatus::Fail, path: Some(path.into()), message: msg.into() }
-}
-pub(crate) fn dcheck(name: &str, status: CheckStatus, msg: impl Into<String>) -> DoctorCheck {
-  DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint: None, fix_command: None, fixable: false }
-}
-pub(crate) fn dcheck_with_fix(name: &str, status: CheckStatus, msg: impl Into<String>, fix_hint: Option<String>, fix_command: Option<String>, fixable: bool) -> DoctorCheck {
-  DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint, fix_command, fixable }
-}
-fn default_manifest_output_path(input: &Path) -> PathBuf {
-  let s = input.to_string_lossy();
-  let stem = [".manifest.json", ".manifest.yaml", ".manifest.yml", ".json", ".yaml", ".yml"]
-    .into_iter()
-    .find_map(|ext| s.len().checked_sub(ext.len()).filter(|&i| s.is_char_boundary(i) && s[i..].eq_ignore_ascii_case(ext)).map(|i| &s[..i]))
-    .unwrap_or(&s);
-  PathBuf::from(format!("{stem}.manifest.{}", cordis_package_wasm::WASM_MANIFEST_SIDECAR_EXT))
-}
-pub fn resolve_wit_contract_for_world(version: &str, world: &str) -> Result<(&'static str, &'static str), String> {
-  let v = version.trim();
-  let norm = v.strip_prefix(['v', 'V']).unwrap_or(v);
-  match world.trim() {
-    "plugin" => resolve_wit_contract(version),
-    "wasi-http" => matches!(norm, "0.2.0" | "0.2").then_some(("0.2.0", CANONICAL_WASI_HTTP_PROXY_WIT)).ok_or_else(|| format!("unsupported wasi-http WIT version {norm:?} (supported: 0.2.0)")),
-    "wasi-cloud" => matches!(norm, "0.1.0" | "0.1").then_some(("0.1.0", CANONICAL_WASI_CLOUD_WORLD_WIT)).ok_or_else(|| format!("unsupported wasi-cloud WIT version {norm:?} (supported: 0.1.0)")),
-    o => Err(format!("unsupported WIT world {o:?} (expected: {})", SUPPORTED_WIT_WORLDS.join(", "))),
-  }
-}
 impl DoctorFixStatus {
-  const fn tag(self) -> &'static str {
+  pub(super) const fn tag(self) -> &'static str {
     [("PLANNED"), ("FIXED"), ("FAILED")][self as usize]
   }
 }
 impl CheckStatus {
-  const fn tag(self) -> &'static str {
+  pub(super) const fn tag(self) -> &'static str {
     ["PASS", "WARN", "FAIL"][self as usize]
   }
 }
@@ -208,24 +137,34 @@ impl CommandOutput {
     s
   }
 }
-#[inline]
-fn push_mermaid_node(out: &mut String, id: &str) {
-  if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { out.push_str(id) } else { _ = (out.push('"'), push_quoted_escaped(out, id, true), out.push('"')) }
+
+pub fn check_yaml_content(content: &str, cfg_path: &str, mode: &str) -> CheckReport {
+  let doc = parse_yaml(content);
+  let mut diags: Vec<_> = doc.errors.iter().map(|e| fdiag("yaml_syntax", cfg_path, &e.message)).collect();
+  check_config_value(&doc.value, cfg_path, &mut diags);
+  CheckReport { config_path: cfg_path.into(), mode: mode.into(), diagnostics: diags }
 }
-pub fn format_info(r: &InfoReport) -> String {
-  let f = if r.features.is_empty() { "(none)".into() } else { r.features.join(", ") };
-  let e = if r.env_files_loaded.is_empty() { "(none)".into() } else { r.env_files_loaded.join(", ") };
-  format!(
-    "Cordis CLI  : v{}\nConfig      : {}\nMode        : {}\nLog Level   : {}\nWASM Policy : {}\nFeatures    : {f}\nEnv Files   : {e}",
-    r.version, r.config_path, r.mode, r.log_level, r.wasm_policy
-  )
+fn resolve_penv<'a>(penv: Option<&'a BTreeMap<String, String>>, owned: &'a mut Option<BTreeMap<String, String>>) -> &'a BTreeMap<String, String> {
+  penv.unwrap_or_else(|| owned.insert(std::env::vars().collect()))
 }
-#[cfg(feature = "json")]
-pub fn export_schema_type_json_schema(schema: &SchemaType, title: Option<&str>, description: Option<&str>) -> Result<String, String> {
-  let doc = crate::json_schema::to_json_schema(schema, title, description);
-  let mut out = serde_json::to_string_pretty(&ConfigValueJson(&doc)).map_err(|e| e.to_string())?;
-  out.push('\n');
-  Ok(out)
+pub fn try_collect_info(o: &InfoOptions) -> Result<InfoReport, String> {
+  let penv: BTreeMap<String, String> = std::env::vars().collect();
+  let env_res = load_cli_env_for_config(&o.config_path, &o.env, Some(&penv)).map_err(|e| format!("failed to load .env files: {e}"))?;
+  Ok(build_info_report(o, Some(&env_res), &penv))
+}
+pub fn build_dependency_graph(path: &Path, env_opts: &EnvLoadOptions, penv: Option<&BTreeMap<String, String>>, cli_overrides: &[(String, String)]) -> Result<DependencyGraphSnapshot, String> {
+  let ps = path.to_string_lossy().into_owned();
+  let er = load_cli_env_for_config(&ps, env_opts, penv).map_err(|e| format!("failed to load .env files: {e}"))?;
+  Ok(build_dependency_graph_from_value(&resolve_config_sync(path, &er, env_opts.env_prefix.as_deref(), cli_overrides)?.value))
+}
+fn fdiag(kind: &'static str, path: &str, msg: impl Into<String>) -> CheckDiagnostic {
+  CheckDiagnostic { kind, severity: CheckStatus::Fail, path: Some(path.into()), message: msg.into() }
+}
+pub(crate) fn dcheck(name: &str, status: CheckStatus, msg: impl Into<String>) -> DoctorCheck {
+  DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint: None, fix_command: None, fixable: false }
+}
+pub(crate) fn dcheck_with_fix(name: &str, status: CheckStatus, msg: impl Into<String>, fix_hint: Option<String>, fix_command: Option<String>, fixable: bool) -> DoctorCheck {
+  DoctorCheck { name: name.into(), status, message: msg.into(), fix_hint, fix_command, fixable }
 }
 pub fn build_dependency_graph_from_value(value: &ConfigValue) -> DependencyGraphSnapshot {
   let mut es = Vec::new();
@@ -275,63 +214,6 @@ fn collect_leaves_for_key<'a>(v: &'a ConfigValue, key: Option<&str>) -> Option<V
   let (val, sem, mut pos) = if let Some(k) = key { lookup_config_key_with_paths(v, k)? } else { (v, String::new(), Vec::new()) };
   crate::config::collect_diff_leaf_refs(val, &sem, &mut pos, &mut leaves);
   Some(leaves)
-}
-#[inline]
-fn push_quoted_escaped(out: &mut String, s: &str, escape_backslash: bool) {
-  if !s.contains('"') && (!escape_backslash || !s.contains('\\')) {
-    out.push_str(s);
-  } else if escape_backslash {
-    out.push_str(&s.replace('\\', "\\\\").replace('"', "\\\""));
-  } else {
-    out.push_str(&s.replace('"', "\\\""));
-  }
-}
-pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) -> Result<ConfigOutput, String> {
-  let false = matches!(fmt, GraphFormat::Postcard) else { return encode_postcard(s).map(ConfigOutput::Binary).map_err(|e| e.to_string()) };
-  let mut o = String::with_capacity(64 + s.nodes.len() * 32 + s.edges.len() * 48);
-  if matches!(fmt, GraphFormat::Dot) {
-    o.push_str("digraph cordis {\n");
-    s.nodes.iter().for_each(|n| _ = (o.push_str("  \""), push_quoted_escaped(&mut o, n, false), o.push_str("\";\n")));
-    s.edges.iter().for_each(|(a, b)| _ = (o.push_str("  \""), push_quoted_escaped(&mut o, a, false), o.push_str("\" -> \""), push_quoted_escaped(&mut o, b, false), o.push_str("\";\n")));
-    o.push_str("}\n");
-  } else {
-    o.push_str("graph TD\n");
-    let mut connected: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(s.nodes.len(), Default::default());
-    s.edges.iter().for_each(|(a, b)| _ = (connected.insert(a.as_str()), connected.insert(b.as_str())));
-    s.nodes.iter().filter(|n| !connected.contains(n.as_str())).for_each(|n| _ = (o.push_str("  "), push_mermaid_node(&mut o, n), o.push('\n')));
-    s.edges.iter().for_each(|(a, b)| _ = (o.push_str("  "), push_mermaid_node(&mut o, a), o.push_str(" --> "), push_mermaid_node(&mut o, b), o.push('\n')));
-  }
-  Ok(ConfigOutput::Text(o))
-}
-pub fn format_check_report(r: &CheckReport) -> String {
-  if r.diagnostics.is_empty() {
-    return format!("OK: {} (mode: {})", r.config_path, r.mode);
-  }
-  let mut o = format!("Check report for {} (mode: {})\n", r.config_path, r.mode);
-  for d in &r.diagnostics {
-    let _ = match d.path.as_deref() {
-      Some(p) => writeln!(o, "  {} [{p}]: {}", d.severity.tag(), d.message),
-      None => writeln!(o, "  {}: {}", d.severity.tag(), d.message),
-    };
-  }
-  o
-}
-pub fn format_doctor_report(r: &DoctorReport) -> String {
-  let mut o = format!("Cordis Doctor ({})\n", r.config_path);
-  for c in &r.checks {
-    let _ = writeln!(o, "  [{}] {}: {}", c.status.tag(), c.name, c.message);
-    if c.status != CheckStatus::Pass {
-      c.fix_hint.as_deref().into_iter().for_each(|h| _ = writeln!(o, "    hint: {h}"));
-      c.fix_command.as_deref().into_iter().for_each(|cmd| _ = writeln!(o, "    fix : {cmd}{}", if c.fixable { " (auto-fixable with --fix)" } else { "" }));
-    }
-  }
-  if !r.fixes.is_empty() {
-    o.push_str(if r.fixes.iter().all(|f| f.status == DoctorFixStatus::Planned) { "Planned fixes (dry-run):\n" } else { "Fixes:\n" });
-    r.fixes.iter().for_each(|f| _ = writeln!(o, "  [{}] {}: {} (`{}`)", f.status.tag(), f.check, f.message, f.command));
-  }
-  let (p, w, f) = r.counts();
-  let _ = write!(o, "Summary: {p} passed, {w} warnings, {f} failed");
-  o
 }
 pub fn run_check(o: &CheckOptions, penv: Option<&BTreeMap<String, String>>) -> CheckReport {
   let mut owned = None;
@@ -392,84 +274,6 @@ pub fn run_config(o: &ConfigOptions, penv: Option<&BTreeMap<String, String>>) ->
   }
   let sel = if let Some(k) = o.key.as_deref() { lookup_config_key(&red, k).ok_or_else(|| format!("config key `{k}` not found"))?.clone() } else { red };
   encode_config_output(&sel, o.format)
-}
-pub fn run_wit_for_world_output(version: &str, world: &str, out_path: Option<&str>) -> Result<CommandOutput, String> {
-  let (v, content) = resolve_wit_contract_for_world(version, world)?;
-  let Some(p) = out_path else { return Ok(CommandOutput::Payload(content.to_string())) };
-  let w = world.trim();
-  let path = Path::new(p);
-  let is_file_target = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wit")) || path.is_file();
-  let multi = match w {
-    "wasi-http" => Some(("wasi:http", CANONICAL_WASI_HTTP_WIT_FILES)),
-    "wasi-cloud" => Some(("cordis:wasi-cloud", CANONICAL_WASI_CLOUD_WIT_FILES)),
-    _ => None,
-  };
-  if let Some((pkg, files)) = multi {
-    let dir = if is_file_target { base_dir(path) } else { path };
-    let mut total_bytes = 0usize;
-    for (idx, (rel, body)) in files.iter().enumerate() {
-      let target = if idx == 0 && is_file_target { path.to_path_buf() } else { dir.join(rel) };
-      write_file_atomic(&target, body.as_bytes(), "WIT")?;
-      total_bytes = total_bytes.saturating_add(body.len());
-    }
-    return Ok(CommandOutput::Status(format!("Wrote {pkg}@{v} WIT contract tree to {} ({} files, {total_bytes} bytes)", dir.display(), files.len())));
-  }
-  write_file_atomic(path, content.as_bytes(), "WIT")?;
-  Ok(CommandOutput::Status(format!("Wrote cordis:plugin@{v} WIT contract to {p} ({} bytes)", content.len())))
-}
-pub fn run_schema_output(service: Option<&str>, out_path: Option<&str>) -> Result<CommandOutput, String> {
-  #[cfg(feature = "json")]
-  return emit_schema_command_output(export_config_json_schema(service)?, out_path);
-  #[cfg(not(feature = "json"))]
-  Err(((service, out_path), "`cordis schema` requires the `json` feature".into()).1)
-}
-pub fn run_schema_file_output(schema_path: &str, out_path: Option<&str>) -> Result<CommandOutput, String> {
-  #[cfg(feature = "json")]
-  {
-    let path = Path::new(schema_path);
-    let schema: SchemaType = serde_json::from_slice(&read_bounded_bytes(path, MAX_CONFIG_FILE_BYTES).map_err(|e| format!("read schema {schema_path}: {e}"))?)
-      .map_err(|e| format!("invalid SchemaType JSON {schema_path}: {e}"))?;
-    emit_schema_command_output(export_schema_type_json_schema(&schema, path.file_stem().and_then(|s| s.to_str()), None)?, out_path)
-  }
-  #[cfg(not(feature = "json"))]
-  Err(((schema_path, out_path), "`cordis schema --schema` requires the `json` feature".into()).1)
-}
-fn emit_manifest_json(subcmd: &str, val: &impl Serialize, pretty: bool) -> Result<CommandOutput, String> {
-  #[cfg(feature = "json")]
-  {
-    let _ = subcmd;
-    (if pretty { serde_json::to_string_pretty(val) } else { serde_json::to_string(val) }).map(CommandOutput::Payload).map_err(|e| e.to_string())
-  }
-  #[cfg(not(feature = "json"))]
-  {
-    let _ = (val, pretty);
-    Err(format!("`cordis manifest {subcmd} --json` requires the `json` feature"))
-  }
-}
-pub fn run_manifest_output(action: &ManifestAction) -> Result<CommandOutput, String> {
-  match action {
-    ManifestAction::Compile { input_path, out_path } => {
-      let (ip, m) = (Path::new(input_path), load_wasm_manifest_file(Path::new(input_path))?);
-      let b = encode_postcard(&m).map_err(|e| format!("encode manifest: {e}"))?;
-      let op = out_path.as_ref().map_or_else(|| default_manifest_output_path(ip), PathBuf::from);
-      write_file_atomic(&op, &b, "manifest")?;
-      Ok(CommandOutput::Status(format!("Compiled WASM manifest\nInput   : {}\nOutput  : {}\nPlugin  : {}\nSize    : {} bytes", ip.display(), op.display(), m.name, b.len())))
-    }
-    ManifestAction::Inspect { path, json } => {
-      let m = load_wasm_manifest_file(Path::new(path))?;
-      if *json { emit_manifest_json("inspect", &m, true) } else { Ok(CommandOutput::Payload(format!("Manifest: {path}\nName    : {}\nInject  : {:?}", m.name, m.inject))) }
-    }
-    ManifestAction::Validate { path, json } => {
-      let m = load_wasm_manifest_file(Path::new(path))?;
-      if !*json {
-        return Ok(CommandOutput::Status(format!("OK: valid WASM manifest {path} ({})", m.name)));
-      }
-      #[cfg(feature = "json")]
-      return emit_manifest_json("validate", &serde_json::json!({ "path": path, "name": m.name, "valid": true }), false);
-      #[cfg(not(feature = "json"))]
-      emit_manifest_json("validate", &(), false)
-    }
-  }
 }
 enum DeclCheckEvent<'a> {
   Disabled(&'a str),
@@ -601,12 +405,3 @@ fn run_check_or_doctor_load(path: &Path, ps: &str, env_res: Result<&CliEnvResult
     Ok((doc.value, None, doc.errors))
   }
 }
-#[cfg(feature = "json")]
-fn emit_schema_command_output(schema: String, out_path: Option<&str>) -> Result<CommandOutput, String> {
-  let Some(p) = out_path else { return Ok(CommandOutput::Payload(schema)) };
-  write_file_atomic(Path::new(p), schema.as_bytes(), "schema")?;
-  Ok(CommandOutput::Status(format!("Wrote JSON Schema to {p} ({} bytes)", schema.len())))
-}
-
-mod doctor;
-pub use doctor::run_doctor;

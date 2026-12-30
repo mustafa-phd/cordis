@@ -160,10 +160,6 @@ impl CompiledSchema {
       && rule.contains.is_none_or(|sp| s.contains(self.str_at(sp)))
       && rule.one_of.as_ref().is_none_or(|(sp, l)| find_span(l.as_ref(), self.strings.as_bytes(), &self.str_spans[sp.0 as usize..sp.1 as usize], |&x| x, s).is_some())
   }
-  #[inline(always)]
-  fn node_name(&self, node: u32) -> &'static str {
-    self.node_names[node as usize]
-  }
   #[cold]
   #[inline(never)]
   fn check_contains<const SILENT: bool>(&self, cidx: u32, arr: &[ConfigValue], d: usize, steps: &mut usize) -> Result<(), EvalErr> {
@@ -244,7 +240,7 @@ impl CompiledSchema {
         {
           (leaf, ld) = (i, ld + 1);
         }
-        reasons.push(("$".into(), format!("expected {}, got {}", if ld >= MAX_SCHEMA_DEPTH { "schema" } else { self.node_name(leaf) }, v.kind())));
+        reasons.push(("$".into(), format!("expected {}, got {}", if ld >= MAX_SCHEMA_DEPTH { "schema" } else { self.node_names[leaf as usize] }, v.kind())));
       } else {
         consume_step(steps)?;
         if let Err(raw) = self.eval_node::<false, M>(var, v, d + 1, steps) {
@@ -496,7 +492,7 @@ impl CompiledSchema {
         }
         (CompiledNode::UnresolvedRef(sp), _) => Err(EvalErr::Fatal(FatalKind::UnresolvedRef(sp))),
         (CompiledNode::Limit(node), _) => Err(EvalErr::Fatal(if node { FatalKind::MaxNodes } else { FatalKind::MaxDepth })),
-        (_, got) => Err(err_plain::<SILENT>(|| format!("expected {}, got {}", self.node_name(node), got.kind()))),
+        (_, got) => Err(err_plain::<SILENT>(|| format!("expected {}, got {}", self.node_names[node as usize], got.kind()))),
       };
     }
   }

@@ -292,3 +292,54 @@ fn message_unknown_map_fields_charged_to_decode_budget() {
   let combined = format!(r#"{{"sn":1,"ts":2,"name":"min","type":"info","level":2,"args":[{{"String":"{arg_chunk}"}},{{"String":"{arg_chunk}"}},{{"String":"{arg_chunk}"}}],"extra":"{extra_chunk}"}}"#);
   assert_json_err(serde_json::from_str::<Message>(&combined), "maximum total byte budget");
 }
+
+#[test]
+fn postcard_framed_record_roundtrip_and_exact_max_bytes_boundary() {
+  use cordis_logger::{EncodeScratch, FormatOptions, OutputFormat, encode_record_into};
+
+  let msg = Message {
+    sn: 42,
+    ts: 1_700_000_000_042,
+    name: Arc::from("svc:framed"),
+    kind: LoggerType::Info,
+    level: LoggerLevel::Info.as_u8(),
+    args: vec![LogValue::from("payload-check")],
+    bindings: Bindings::from(BTreeMap::from([("a".into(), LogValue::Uint(1)), ("b".into(), LogValue::Uint(2)), ("c".into(), LogValue::Uint(3))])),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
+    span_name: None,
+  };
+  let opts = FormatOptions { format: OutputFormat::Postcard, ..FormatOptions::default() };
+  let raw_payload = msg.to_postcard().unwrap();
+  let exact_max = raw_payload.len() + 4;
+
+  // Exact fit succeeds and matches 4-byte BE length + payload.
+  let mut scratch = EncodeScratch::with_max_bytes(exact_max, exact_max);
+  encode_record_into(opts, &msg, &mut scratch).unwrap();
+  let framed = scratch.as_bytes();
+  assert_eq!(framed.len(), exact_max);
+  assert_eq!(u32::from_be_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize, raw_payload.len());
+  assert_eq!(&framed[4..], raw_payload.as_slice());
+  assert_eq!(Message::from_postcard(&framed[4..]).unwrap(), msg);
+
+  // 1 byte below exact_max fails cleanly.
+  let mut too_small = EncodeScratch::with_max_bytes(exact_max - 1, exact_max - 1);
+  assert!(encode_record_into(opts, &msg, &mut too_small).is_err());
+
+  // Sorted vs unsorted/duplicate bindings round-trip identically via postcard.
+  let unsorted_wire: Vec<(String, LogValue)> = vec![("z".into(), LogValue::Int(1)), ("a".into(), LogValue::String("first".into())), ("a".into(), LogValue::String("second".into()))];
+  struct RawMap<'a>(&'a [(String, LogValue)]);
+  impl Serialize for RawMap<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      use serde::ser::SerializeMap as _;
+      let mut m = s.serialize_map(Some(self.0.len()))?;
+      for (k, v) in self.0 {
+        m.serialize_entry(k, v)?;
+      }
+      m.end()
+    }
+  }
+  let decoded_unsorted: Bindings = postcard::from_bytes(&postcard::to_allocvec(&RawMap(&unsorted_wire)).unwrap()).unwrap();
+  assert_eq!(decoded_unsorted.iter().collect::<Vec<_>>(), vec![("a", &LogValue::String("second".into())), ("z", &LogValue::Int(1))]);
+}

@@ -5,12 +5,22 @@ use core::{cell::Cell, fmt};
 use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 
 pub struct DepthState(Cell<usize>, Cell<bool>);
-struct DepthGuard<'a>(&'a DepthState);
+pub struct DepthGuard<'a>(Option<&'a DepthState>);
 pub struct DepthWrap<'a, T, S = DepthState>(T, &'a S);
 
+impl DepthGuard<'_> {
+  #[inline(always)]
+  pub const fn noop() -> Self {
+    Self(None)
+  }
+}
+
 impl Drop for DepthGuard<'_> {
+  #[inline(always)]
   fn drop(&mut self) {
-    self.0.0.set(self.0.0.get() + 1);
+    if let Some(st) = self.0 {
+      st.0.set(st.0.get() + 1);
+    }
   }
 }
 
@@ -24,10 +34,15 @@ impl DepthState {
   pub fn remaining(&self) -> usize {
     self.0.get()
   }
-  fn enter<E: de::Error>(&self) -> Result<DepthGuard<'_>, E> {
-    let next = self.0.get().checked_sub(1).ok_or_else(|| (self.1.set(true), de::Error::custom("postcard nesting depth exceeded")).1)?;
+  #[inline(always)]
+  pub fn enter<E: de::Error>(&self) -> Result<DepthGuard<'_>, E> {
+    self.enter_with_msg("postcard nesting depth exceeded")
+  }
+  #[inline(always)]
+  pub fn enter_with_msg<E: de::Error>(&self, msg: &'static str) -> Result<DepthGuard<'_>, E> {
+    let next = self.0.get().checked_sub(1).ok_or_else(|| (self.1.set(true), de::Error::custom(msg)).1)?;
     self.0.set(next);
-    Ok(DepthGuard(self))
+    Ok(DepthGuard(Some(self)))
   }
 }
 
@@ -40,8 +55,12 @@ impl<'a, T, S> DepthWrap<'a, T, S> {
   }
 }
 
-trait WrapState<'de> {
+pub trait WrapState<'de> {
   fn enter_depth<E: de::Error>(&self) -> Result<DepthGuard<'_>, E>;
+  #[inline(always)]
+  fn enter_visitor_depth<E: de::Error>(&self) -> Result<DepthGuard<'_>, E> {
+    Ok(DepthGuard::noop())
+  }
   #[inline(always)]
   fn check_varint<E: de::Error>(&self) -> Result<(), E> {
     Ok(())
@@ -54,6 +73,30 @@ trait WrapState<'de> {
   fn try_blake3_hash<E: de::Error>(&self) -> Result<Option<&'de [u8]>, E> {
     Ok(None)
   }
+  #[inline(always)]
+  fn charge_scalar<E: de::Error>(&self) -> Result<(), E> {
+    Ok(())
+  }
+  #[inline(always)]
+  fn charge_str<E: de::Error>(&self, _len: usize) -> Result<(), E> {
+    Ok(())
+  }
+  #[inline(always)]
+  fn charge_bytes<E: de::Error>(&self, _len: usize) -> Result<(), E> {
+    Ok(())
+  }
+  #[inline(always)]
+  fn charge_container<E: de::Error>(&self) -> Result<(), E> {
+    Ok(())
+  }
+  #[inline(always)]
+  fn cap_size_hint(&self, hint: Option<usize>) -> Option<usize> {
+    hint
+  }
+  #[inline(always)]
+  fn visit_ignored_any(&self) -> bool {
+    false
+  }
 }
 
 impl<'de> WrapState<'de> for DepthState {
@@ -65,9 +108,9 @@ impl<'de> WrapState<'de> for DepthState {
 
 macro_rules! fwd_de {
   (plain: $($m:ident($($a:ident: $t:ty),*)),*; varint: $($vm:ident($($va:ident: $vt:ty),*)),*; str_v: $($sm:ident()),*; nest: $($nm:ident($($na:ident: $nt:ty),*)),*; nest_v: $($nvm:ident($($nva:ident: $nvt:ty),*)),*;) => {
-    $(#[inline(always)] fn $m<V: Visitor<'de>>(self, $($a: $t,)* v: V) -> Result<V::Value, Self::Error> { self.0.$m($($a,)* v) })*
-    $(#[inline(always)] fn $vm<V: Visitor<'de>>(self, $($va: $vt,)* v: V) -> Result<V::Value, Self::Error> { self.1.check_varint::<Self::Error>()?; self.0.$vm($($va,)* v) })*
-    $(#[inline(always)] fn $sm<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { self.1.check_str_varint::<Self::Error>()?; self.0.$sm(v) })*
+    $(#[inline(always)] fn $m<V: Visitor<'de>>(self, $($a: $t,)* v: V) -> Result<V::Value, Self::Error> { self.0.$m($($a,)* DepthWrap(v, self.1)) })*
+    $(#[inline(always)] fn $vm<V: Visitor<'de>>(self, $($va: $vt,)* v: V) -> Result<V::Value, Self::Error> { self.1.check_varint::<Self::Error>()?; self.0.$vm($($va,)* DepthWrap(v, self.1)) })*
+    $(#[inline(always)] fn $sm<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { self.1.check_str_varint::<Self::Error>()?; self.0.$sm(DepthWrap(v, self.1)) })*
     $(#[inline(always)] fn $nm<V: Visitor<'de>>(self, $($na: $nt,)* v: V) -> Result<V::Value, Self::Error> { let _g = self.1.enter_depth::<Self::Error>()?; self.0.$nm($($na,)* DepthWrap(v, self.1)) })*
     $(#[inline(always)] fn $nvm<V: Visitor<'de>>(self, $($nva: $nvt,)* v: V) -> Result<V::Value, Self::Error> { self.1.check_varint::<Self::Error>()?; let _g = self.1.enter_depth::<Self::Error>()?; self.0.$nvm($($nva,)* DepthWrap(v, self.1)) })*
   };
@@ -88,9 +131,18 @@ impl<'de, 'a, S: WrapState<'de>, D: Deserializer<'de>> Deserializer<'de> for Dep
     str_v: deserialize_str(), deserialize_string();
     nest: deserialize_any(), deserialize_option(), deserialize_tuple(l: usize),
       deserialize_tuple_struct(n: &'static str, l: usize),
-      deserialize_struct(n: &'static str, f: &'static [&'static str]), deserialize_ignored_any();
+      deserialize_struct(n: &'static str, f: &'static [&'static str]);
     nest_v: deserialize_seq(), deserialize_map(), deserialize_enum(n: &'static str, v: &'static [&'static str]);
   );
+  #[inline(always)]
+  fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    let _g = self.1.enter_depth::<Self::Error>()?;
+    if self.1.visit_ignored_any() {
+      let _ = self.0.deserialize_any(DepthWrap(de::IgnoredAny, self.1))?;
+      return v.visit_unit();
+    }
+    self.0.deserialize_ignored_any(DepthWrap(v, self.1))
+  }
   #[inline(always)]
   fn deserialize_newtype_struct<V: Visitor<'de>>(self, n: &'static str, v: V) -> Result<V::Value, Self::Error> {
     let _g = self.1.enter_depth::<Self::Error>()?;
@@ -104,24 +156,37 @@ impl<'de, 'a, S: WrapState<'de>, D: Deserializer<'de>> Deserializer<'de> for Dep
 }
 
 macro_rules! fwd_visitor {
-  (vv: $($vvm:ident($($vva:ident: $vvt:ty)?)),*; vw: $($wm:ident<$wb:ident>),*) => {
+  (
+    scalar: $($sm:ident($($sa:ident: $st:ty)?)),*;
+    str_v: $($stm:ident($sta:ident: $stt:ty)),*;
+    bytes_v: $($bm:ident($ba:ident: $bt:ty)),*;
+    container: $($cm:ident<$cb:ident>),*;
+    nest_w: $($nm:ident<$nb:ident>),*
+  ) => {
     impl<'de, 'a, S: WrapState<'de>, V: Visitor<'de>> Visitor<'de> for DepthWrap<'a, V, S> {
       type Value = V::Value;
       fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.expecting(f) }
-      $(#[inline(always)] fn $vvm<E: de::Error>(self $(, $vva: $vvt)?) -> Result<Self::Value, E> { self.0.$vvm($($vva)?) })*
-      $(#[inline(always)] fn $wm<T: $wb<'de>>(self, x: T) -> Result<Self::Value, T::Error> { self.0.$wm(DepthWrap(x, self.1)) })*
+      $(#[inline(always)] fn $sm<E: de::Error>(self $(, $sa: $st)?) -> Result<Self::Value, E> { self.1.charge_scalar::<E>()?; self.0.$sm($($sa)?) })*
+      $(#[inline(always)] fn $stm<E: de::Error>(self, $sta: $stt) -> Result<Self::Value, E> { self.1.charge_str::<E>($sta.len())?; self.0.$stm($sta) })*
+      $(#[inline(always)] fn $bm<E: de::Error>(self, $ba: $bt) -> Result<Self::Value, E> { self.1.charge_bytes::<E>($ba.len())?; self.0.$bm($ba) })*
+      $(#[inline(always)] fn $cm<T: $cb<'de>>(self, x: T) -> Result<Self::Value, T::Error> { let _g = self.1.enter_visitor_depth::<T::Error>()?; self.1.charge_container::<T::Error>()?; self.0.$cm(DepthWrap(x, self.1)) })*
+      $(#[inline(always)] fn $nm<T: $nb<'de>>(self, x: T) -> Result<Self::Value, T::Error> { let _g = self.1.enter_visitor_depth::<T::Error>()?; self.0.$nm(DepthWrap(x, self.1)) })*
+      #[inline(always)]
+      fn visit_enum<T: EnumAccess<'de>>(self, x: T) -> Result<Self::Value, T::Error> {
+        self.0.visit_enum(DepthWrap(x, self.1))
+      }
     }
   };
 }
 
 fwd_visitor!(
-  vv: visit_bool(v: bool), visit_i8(v: i8), visit_i16(v: i16), visit_i32(v: i32), visit_i64(v: i64),
+  scalar: visit_bool(v: bool), visit_i8(v: i8), visit_i16(v: i16), visit_i32(v: i32), visit_i64(v: i64),
     visit_i128(v: i128), visit_u8(v: u8), visit_u16(v: u16), visit_u32(v: u32), visit_u64(v: u64),
-    visit_u128(v: u128), visit_f32(v: f32), visit_f64(v: f64), visit_char(v: char), visit_str(v: &str),
-    visit_borrowed_str(v: &'de str), visit_string(v: String), visit_bytes(v: &[u8]),
-    visit_borrowed_bytes(v: &'de [u8]), visit_byte_buf(v: Vec<u8>), visit_none(), visit_unit();
-  vw: visit_some<Deserializer>, visit_newtype_struct<Deserializer>,
-    visit_seq<SeqAccess>, visit_map<MapAccess>, visit_enum<EnumAccess>
+    visit_u128(v: u128), visit_f32(v: f32), visit_f64(v: f64), visit_char(v: char), visit_none(), visit_unit();
+  str_v: visit_str(v: &str), visit_borrowed_str(v: &'de str), visit_string(v: String);
+  bytes_v: visit_bytes(v: &[u8]), visit_borrowed_bytes(v: &'de [u8]), visit_byte_buf(v: Vec<u8>);
+  container: visit_seq<SeqAccess>, visit_map<MapAccess>;
+  nest_w: visit_some<Deserializer>, visit_newtype_struct<Deserializer>
 );
 
 impl<'de, 'a, S: WrapState<'de>, A: SeqAccess<'de>> SeqAccess<'de> for DepthWrap<'a, A, S> {
@@ -132,7 +197,7 @@ impl<'de, 'a, S: WrapState<'de>, A: SeqAccess<'de>> SeqAccess<'de> for DepthWrap
   }
   #[inline(always)]
   fn size_hint(&self) -> Option<usize> {
-    self.0.size_hint()
+    self.1.cap_size_hint(self.0.size_hint())
   }
 }
 
@@ -152,7 +217,7 @@ impl<'de, 'a, S: WrapState<'de>, A: MapAccess<'de>> MapAccess<'de> for DepthWrap
   }
   #[inline(always)]
   fn size_hint(&self) -> Option<usize> {
-    self.0.size_hint()
+    self.1.cap_size_hint(self.0.size_hint())
   }
 }
 
