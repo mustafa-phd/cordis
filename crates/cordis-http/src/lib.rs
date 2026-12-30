@@ -153,7 +153,7 @@ pub use headers::{
   validate_authority_and_host, validate_http_headers,
 };
 pub use multipart::{Form, Part};
-pub use proxy::{HostPatternSet, IpRange, ProxyConfig, ResolvedProxy};
+pub use proxy::{HostPatternSet, IpRange, ProxyConfig, ProxyScheme, ResolvedProxy};
 pub use retry::{
   ResolvedRetryPolicy, RetryBudgetConfig, RetryClassifier, RetryConfig, RetryDecision, compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after, parse_retry_after_at,
   resolve_retry_policy,

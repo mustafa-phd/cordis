@@ -75,37 +75,37 @@ impl FlateStreamEnc {
 fn step_zstd(mut enc: PooledCodec<zstd::stream::raw::Encoder<'static>>, input: &[u8], eof: bool) -> io::Result<(Option<StreamEncoder>, ntex::util::Bytes)> {
   use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
   let mut out = Vec::with_capacity(if eof { zstd::zstd_safe::compress_bound(input.len()) } else { (input.len() / 2).max(64) });
-  let mut tmp = [0u8; 16 * 1024];
   let raw = enc.get_mut().ok_or_else(|| io::Error::other("encoder missing"))?;
   let mut in_pos = 0usize;
   while in_pos < input.len() {
-    let (mut ib, mut ob) = (InBuffer::around(&input[in_pos..]), OutBuffer::around(&mut tmp[..]));
-    if let Err(e) = raw.run(&mut ib, &mut ob) {
+    if out.len() == out.capacity() {
+      out.reserve((input.len() - in_pos).clamp(4096, 64 * 1024));
+    }
+    let pos = out.len();
+    let (mut ib, mut ob) = (InBuffer::around(&input[in_pos..]), OutBuffer::around_pos(&mut out, pos));
+    let res = raw.run(&mut ib, &mut ob);
+    let consumed = ib.pos();
+    if let Err(e) = res {
       enc.discard();
       return Err(e);
     }
-    in_pos += ib.pos();
-    let written = ob.pos();
-    if written > 0 {
-      out.extend_from_slice(&tmp[..written]);
-    }
+    in_pos += consumed;
   }
   if eof {
     loop {
-      let mut ob = OutBuffer::around(&mut tmp[..]);
-      let rem = match raw.finish(&mut ob, true) {
-        Ok(r) => r,
+      if out.len() == out.capacity() {
+        out.reserve(4096);
+      }
+      let pos = out.len();
+      let mut ob = OutBuffer::around_pos(&mut out, pos);
+      let res = raw.finish(&mut ob, true);
+      match res {
+        Ok(0) => break,
+        Ok(_) => {}
         Err(e) => {
           enc.discard();
           return Err(e);
         }
-      };
-      let written = ob.pos();
-      if written > 0 {
-        out.extend_from_slice(&tmp[..written]);
-      }
-      if rem == 0 {
-        break;
       }
     }
     Ok((None, ntex::util::Bytes::from(out)))

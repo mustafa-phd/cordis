@@ -71,7 +71,7 @@ fn proxy_config_validation_env_no_proxy_and_host_normalization() {
 
   // ProxyConfig validation, env, scheme precedence, redaction, auth_digest
   assert_eq!(validate_http_config(&HttpConfig::default().with_proxy(ProxyConfig::http("not a url"))).unwrap_err().path, "proxy.http_proxy");
-  let e_scheme = validate_http_config(&HttpConfig::default().with_proxy(ProxyConfig::https("socks5://user:supersecret@127.0.0.1:1080"))).unwrap_err();
+  let e_scheme = validate_http_config(&HttpConfig::default().with_proxy(ProxyConfig::https("ftp://user:supersecret@127.0.0.1:21"))).unwrap_err();
   assert!(e_scheme.path == "proxy.https_proxy" && !e_scheme.message.contains("supersecret"));
   assert_eq!(validate_http_config(&HttpConfig::default().with_proxy(ProxyConfig::all("ftp://127.0.0.1:21"))).unwrap_err().path, "proxy.all_proxy");
   assert!(validate_http_config(&HttpConfig::default().with_proxy(ProxyConfig::http("http://user:pass@127.0.0.1:8080").with_https_proxy("http://127.0.0.1:8443"))).is_ok());
@@ -106,13 +106,15 @@ fn proxy_config_validation_env_no_proxy_and_host_normalization() {
   let https_auth2 = ResolvedProxy::from_url("https://alice:secret@proxy.example:8443").unwrap();
   let https_bob = ResolvedProxy::from_url("https://bob:secret@proxy.example:8443").unwrap();
   let http_def = ResolvedProxy::from_url("http://proxy.example").unwrap();
-  assert!((https_def.is_https, https_def.host.as_str(), https_def.port) == (true, "proxy.example", 443));
-  assert!((https_auth.is_https, https_auth.host.as_str(), https_auth.port, https_auth.authorization.is_some()) == (true, "proxy.example", 8443, true));
+  assert!((https_def.is_https(), https_def.host.as_str(), https_def.port) == (true, "proxy.example", 443));
+  assert!((https_auth.is_https(), https_auth.host.as_str(), https_auth.port, https_auth.authorization.is_some()) == (true, "proxy.example", 8443, true));
   assert!(!https_auth.sanitized_url.contains("secret") && !format!("{https_auth:?}").contains("secret"));
-  assert!((http_def.is_https, http_def.port) == (false, 80) && http_def.auth_digest().is_none());
+  assert!((http_def.is_https(), http_def.port) == (false, 80) && http_def.auth_digest().is_none());
   let d1 = https_auth.auth_digest().unwrap();
   assert!(https_auth.auth_digest() == Some(d1) && https_auth2.auth_digest() == Some(d1) && https_bob.auth_digest() != Some(d1));
-  assert_err_code(&ResolvedProxy::from_url("socks5://proxy.example:1080").unwrap_err(), HttpErrorCode::ConfigError);
+  let socks_def = ResolvedProxy::from_url("socks5://proxy.example:1080").unwrap();
+  assert_eq!((socks_def.scheme, socks_def.host.as_str(), socks_def.port), (cordis_http::ProxyScheme::Socks5, "proxy.example", 1080));
+  assert_err_code(&ResolvedProxy::from_url("ftp://proxy.example:21").unwrap_err(), HttpErrorCode::ConfigError);
 
   // no_proxy rules, wildcards, IPv4-mapped IPv6, CIDR parity, port merging, large ruleset
   let base = ProxyConfig::all("http://proxy.local:8080");
@@ -1093,7 +1095,7 @@ http_test!(forward_proxy_auth_redirect_ipv6_ssrf_and_no_proxy, {
   ctx_np.fiber().dispose().await.unwrap();
 
   let redir_bad = spawn_redirect_server(302, format!("https://127.0.0.1:{}/s", orig.addr().port())).await;
-  let bad_p = ProxyConfig::http(redir_bad.url()).with_https_proxy("socks5://127.0.0.1:1080");
+  let bad_p = ProxyConfig::http(redir_bad.url()).with_https_proxy("ftp://127.0.0.1:21");
   let (ctx_bp, http_bp) = single_worker_http(HttpConfig::default());
   expect_err_code(http_bp.get(redir_bad.url_for("/s")).proxy(bad_p).redirect(RedirectMode::Follow).send().await, HttpErrorCode::ConfigError);
   assert_eq!(orig.total_reqs.load(Ordering::SeqCst), 2);

@@ -15,6 +15,7 @@ mod core;
 mod insights_regression;
 #[cfg(not(target_arch = "wasm32"))]
 mod security_and_proxy;
+mod socks_and_perf;
 mod sse;
 #[cfg(not(target_arch = "wasm32"))]
 mod trailers;

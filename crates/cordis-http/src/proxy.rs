@@ -34,18 +34,77 @@ fn decode_proxy_auth(raw_u: &str, raw_p: Option<&str>) -> Result<String, HttpErr
   let pass = Zeroizing::new(raw_p.map_or(Ok(Cow::Borrowed("")), |p| decode_percent_strict_cow(p).map_err(|e| err("password", e)))?.into_owned());
   Ok(encode_basic_auth(&user, &pass))
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProxyScheme {
+  Http,
+  Https,
+  Socks4,
+  Socks4a,
+  Socks5,
+  Socks5h,
+}
+impl ProxyScheme {
+  pub const fn default_port(self) -> u16 {
+    match self {
+      Self::Http => 80,
+      Self::Https => 443,
+      Self::Socks4 | Self::Socks4a | Self::Socks5 | Self::Socks5h => 1080,
+    }
+  }
+  pub const fn is_https(self) -> bool {
+    matches!(self, Self::Https)
+  }
+  pub const fn is_socks(self) -> bool {
+    matches!(self, Self::Socks4 | Self::Socks4a | Self::Socks5 | Self::Socks5h)
+  }
+  pub const fn is_remote_dns(self) -> bool {
+    matches!(self, Self::Socks4a | Self::Socks5h)
+  }
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::Http => "http",
+      Self::Https => "https",
+      Self::Socks4 => "socks4",
+      Self::Socks4a => "socks4a",
+      Self::Socks5 => "socks5",
+      Self::Socks5h => "socks5h",
+    }
+  }
+  fn parse(s: &str) -> Option<Self> {
+    match s.as_bytes() {
+      b if b.eq_ignore_ascii_case(b"http") => Some(Self::Http),
+      b if b.eq_ignore_ascii_case(b"https") => Some(Self::Https),
+      b if b.eq_ignore_ascii_case(b"socks4") => Some(Self::Socks4),
+      b if b.eq_ignore_ascii_case(b"socks4a") => Some(Self::Socks4a),
+      b if b.eq_ignore_ascii_case(b"socks5") => Some(Self::Socks5),
+      b if b.eq_ignore_ascii_case(b"socks5h") || b.eq_ignore_ascii_case(b"socks") => Some(Self::Socks5h),
+      _ => None,
+    }
+  }
+}
+fn decode_socks_auth(raw_u: &str, raw_p: Option<&str>) -> Result<(String, String), HttpError> {
+  let err = |w, e| HttpError::config_error(format!("invalid proxy {w} encoding: {e}"));
+  let user = decode_percent_strict_cow(raw_u).map_err(|e| err("username", e))?.into_owned();
+  let pass = raw_p.map_or(Ok(String::new()), |p| decode_percent_strict_cow(p).map(Cow::into_owned).map_err(|e| err("password", e)))?;
+  Ok((user, pass))
+}
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedProxy {
-  pub is_https: bool,
+  pub scheme: ProxyScheme,
   pub host: String,
   pub port: u16,
   pub authorization: Option<String>,
   pub sanitized_url: String,
+  socks_auth: Option<(String, String)>,
 }
 impl Zeroize for ResolvedProxy {
   fn zeroize(&mut self) {
     if let Some(mut auth) = self.authorization.take() {
       auth.zeroize();
+    }
+    if let Some((mut u, mut p)) = self.socks_auth.take() {
+      u.zeroize();
+      p.zeroize();
     }
   }
 }
@@ -53,6 +112,16 @@ impl ZeroizeOnDrop for ResolvedProxy {}
 impl ResolvedProxy {
   pub fn zeroize(&mut self) {
     <Self as Zeroize>::zeroize(self);
+  }
+  pub const fn is_https(&self) -> bool {
+    self.scheme.is_https()
+  }
+  pub const fn is_socks(&self) -> bool {
+    self.scheme.is_socks()
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn socks_auth_zeroizing(&self) -> Option<(Zeroizing<String>, Zeroizing<String>)> {
+    self.socks_auth.as_ref().map(|(u, p)| (Zeroizing::new(u.clone()), Zeroizing::new(p.clone())))
   }
 }
 impl Drop for ResolvedProxy {
@@ -62,11 +131,12 @@ impl Drop for ResolvedProxy {
 }
 impl fmt::Debug for ResolvedProxy {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let has_auth = self.authorization.is_some() || self.socks_auth.is_some();
     f.debug_struct("ResolvedProxy")
-      .field("is_https", &self.is_https)
+      .field("scheme", &self.scheme)
       .field("host", &self.host)
       .field("port", &self.port)
-      .field("authorization", &self.authorization.as_ref().map(|_| "[REDACTED]"))
+      .field("authorization", &has_auth.then_some("[REDACTED]"))
       .field("sanitized_url", &self.sanitized_url)
       .finish()
   }
@@ -78,13 +148,24 @@ impl ResolvedProxy {
   }
   #[inline]
   fn from_url_fast(trimmed: &str) -> Option<Result<Self, HttpError>> {
-    let (is_https, prefix_len, default_port) = if trimmed.starts_with("http://") {
-      (false, 7usize, 80u16)
+    let (scheme, prefix_len) = if trimmed.starts_with("http://") {
+      (ProxyScheme::Http, 7usize)
     } else if trimmed.starts_with("https://") {
-      (true, 8, 443)
+      (ProxyScheme::Https, 8)
+    } else if trimmed.starts_with("socks5h://") {
+      (ProxyScheme::Socks5h, 10)
+    } else if trimmed.starts_with("socks5://") {
+      (ProxyScheme::Socks5, 9)
+    } else if trimmed.starts_with("socks4a://") {
+      (ProxyScheme::Socks4a, 10)
+    } else if trimmed.starts_with("socks4://") {
+      (ProxyScheme::Socks4, 9)
+    } else if trimmed.starts_with("socks://") {
+      (ProxyScheme::Socks5h, 8)
     } else {
       return None;
     };
+    let default_port = scheme.default_port();
     let rest = trimmed[prefix_len..].strip_suffix('/').unwrap_or(&trimmed[prefix_len..]);
     let rb = rest.as_bytes();
     bail_if!(rb.is_empty() || memchr::memchr3(b'/', b'?', b'#', rb).is_some() || memchr::memchr(b'\\', rb).is_some(), None);
@@ -109,38 +190,56 @@ impl ResolvedProxy {
         || host.contains("xn--"),
       None
     );
-    let authorization = match userinfo.filter(|ui| !ui.is_empty()) {
-      Some(ui) => {
-        bail_if!(!ui.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b':' | b'%')), None);
-        let (u, p) = memchr::memchr(b':', ui.as_bytes()).map_or((ui, None), |c| (&ui[..c], Some(&ui[c + 1..])));
+    let (mut authorization, mut socks_auth) = (None, None);
+    if let Some(ui) = userinfo.filter(|ui| !ui.is_empty()) {
+      bail_if!(!ui.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b':' | b'%')), None);
+      let (u, p) = memchr::memchr(b':', ui.as_bytes()).map_or((ui, None), |c| (&ui[..c], Some(&ui[c + 1..])));
+      if scheme.is_socks() {
+        match decode_socks_auth(u, p) {
+          Ok(sa) => socks_auth = Some(sa),
+          Err(e) => return Some(Err(e)),
+        }
+      } else {
         match decode_proxy_auth(u, p) {
-          Ok(a) => Some(a),
+          Ok(a) => authorization = Some(a),
           Err(e) => return Some(Err(e)),
         }
       }
-      None => None,
-    };
+    }
     let eff_port = port.unwrap_or(default_port);
     let mut sanitized_url = String::with_capacity(prefix_len + hostport.len() + 1);
     sanitized_url.push_str(&trimmed[..prefix_len]);
-    sanitized_url.push_str(if eff_port == default_port { host } else { hostport });
-    sanitized_url.push('/');
-    Some(Ok(Self { is_https, host: host.to_owned(), port: eff_port, authorization, sanitized_url }))
+    sanitized_url.push_str(if eff_port == default_port && !scheme.is_socks() { host } else { hostport });
+    if !scheme.is_socks() {
+      sanitized_url.push('/');
+    }
+    Some(Ok(Self { scheme, host: host.to_owned(), port: eff_port, authorization, sanitized_url, socks_auth }))
   }
   #[cold]
   fn from_url_slow(raw: &str, trimmed: &str) -> Result<Self, HttpError> {
     let parsed = Url::parse(trimmed).map_err(|_| HttpError::config_error(format!("invalid proxy URL '{}'", sanitize_url(raw))))?;
-    let is_https = match parsed.scheme() {
-      s if s.eq_ignore_ascii_case("http") => false,
-      s if s.eq_ignore_ascii_case("https") => true,
-      s => return Err(HttpError::config_error(format!("unsupported proxy scheme '{s}' (only http and https are supported)"))),
-    };
+    let scheme = ProxyScheme::parse(parsed.scheme())
+      .ok_or_else(|| HttpError::config_error(format!("unsupported proxy scheme '{}' (expected http, https, socks, socks4, socks4a, socks5, or socks5h)", parsed.scheme())))?;
     let raw_host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| HttpError::config_error("proxy URL missing host"))?;
-    let authorization = if !parsed.username().is_empty() || parsed.password().is_some() { Some(decode_proxy_auth(parsed.username(), parsed.password())?) } else { None };
-    let (host, port, sanitized_url) = (normalize_hostname(raw_host), parsed.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }), sanitize_parsed_url(&parsed));
-    Ok(Self { is_https, host, port, authorization, sanitized_url })
+    let has_creds = !parsed.username().is_empty() || parsed.password().is_some();
+    let (authorization, socks_auth) = if !has_creds {
+      (None, None)
+    } else if scheme.is_socks() {
+      (None, Some(decode_socks_auth(parsed.username(), parsed.password())?))
+    } else {
+      (Some(decode_proxy_auth(parsed.username(), parsed.password())?), None)
+    };
+    let (host, port, sanitized_url) = (normalize_hostname(raw_host), parsed.port().unwrap_or_else(|| scheme.default_port()), sanitize_parsed_url(&parsed));
+    Ok(Self { scheme, host, port, authorization, sanitized_url, socks_auth })
   }
   pub fn auth_digest(&self) -> Option<[u8; 32]> {
+    if let Some((u, p)) = &self.socks_auth {
+      let mut raw = Zeroizing::new(Vec::with_capacity(u.len() + 1 + p.len()));
+      raw.extend_from_slice(u.as_bytes());
+      raw.push(0);
+      raw.extend_from_slice(p.as_bytes());
+      return Some(*cordis_integrity::blake3_hash(&raw).as_bytes());
+    }
     self.authorization.as_deref().map(|a| *cordis_integrity::blake3_hash(a.as_bytes()).as_bytes())
   }
 }
