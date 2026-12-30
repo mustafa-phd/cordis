@@ -1,7 +1,11 @@
 use super::{
-  HtmlStream, PendItem, PendKind, PreparedStream, SWAP_RUNTIME_BODY, SpliceTrack, StreamCore, SuspFut, To, assemble_with_root_attrs_tracked, check_aborted, check_max_bytes,
-  engine::{EngineMode, InOrderMode, OooMode, StreamEngine, resolve_blocking_slice_inner},
-  find_closing_tail_start, limit_err, make_to, notify_prepare_err, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, valid_nonce, validate_bootstrap,
+  HtmlStream, PendItem, PendKind, PreparedStream, SWAP_RUNTIME_BODY, SpliceTrack, StreamCore, SuspFut, To, assemble_with_root_attrs_tracked,
+  blocking::resolve_blocking_slice_inner,
+  check_aborted, check_max_bytes,
+  engine::{EngineMode, OooMode, StreamEngine},
+  find_closing_tail_start,
+  in_order::InOrderMode,
+  limit_err, make_to, notify_prepare_err, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, valid_nonce, validate_bootstrap,
   walk::{HeadShell, HeadState, Seg, TmplSink, WalkBudget, WalkMode, alloc_slot_id, emit_slot_marker, hoist_or_flatten_head, segs_bytes, walk_body_then_head, walk_with_sink},
 };
 use crate::{

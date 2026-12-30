@@ -1,4 +1,6 @@
+mod blocking;
 mod engine;
+mod in_order;
 mod ppr;
 mod walk;
 
@@ -15,9 +17,10 @@ use crate::{
   scan::{decode_entities, find_doc_markers, for_each_html_attr},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use blocking::{render_to_string_opt, resolve_blocking_slice};
 use bytes::Bytes;
 use cordis_integrity::ascii::push_u64;
-use engine::{EngineMode, InFlight, OooMode, PendingBoundary, StreamEngine, render_to_string_opt, resolve_blocking_slice};
+use engine::{EngineMode, InFlight, OooMode, PendingBoundary, StreamEngine};
 use futures_util::{
   future::BoxFuture,
   stream::{Stream, StreamExt},
