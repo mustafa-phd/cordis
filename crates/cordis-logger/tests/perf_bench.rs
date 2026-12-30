@@ -7,16 +7,19 @@ mod common_bench;
 mod common_temp_dir;
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::hint::black_box;
+use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use common_bench::bench_median_auto as bench_median;
 use common_temp_dir::TempDir;
 use cordis_logger::{
-  BackpressureMode, Bindings, ConsoleExporter, EncodeScratch, Exporter, ExporterConfig, FileExporter, FileExporterConfig, FormatOptions, LogLevelFilter, LogValue, LoggerLevel, LoggerService,
-  LoggerType, Message, OutputFormat, RotationPolicy, Span, SpanContext, TimestampFormat, encode_record_into,
+  BackpressureMode, Bindings, ConsoleExporter, EncodeScratch, Exporter, ExporterConfig, FileExporter, FileExporterConfig, FormatOptions, Instrument as _, LogLevelFilter, LogValue, LoggerLevel,
+  LoggerService, LoggerType, Message, OutputFormat, RotationPolicy, Span, SpanContext, TimestampFormat, encode_record_into,
 };
 
 fn bench(name: &str, iters: u32, f: impl FnMut()) {
@@ -140,6 +143,43 @@ fn run_perf_benchmarks() {
     let _g = named_span.enter();
     black_box(SpanContext::current());
   });
+
+  struct LargeStateFuture {
+    buf: [u8; 4096],
+  }
+  impl Future for LargeStateFuture {
+    type Output = u8;
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+      Poll::Ready(self.buf[0])
+    }
+  }
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  bench("instrument_small_ready", 500_000, || {
+    let fut = std::pin::pin!(std::future::ready(black_box(42u64)).instrument(span.clone()));
+    let _ = black_box(fut.poll(&mut cx));
+  });
+  bench("instrument_large_state", 200_000, || {
+    let fut = std::pin::pin!(LargeStateFuture { buf: black_box([7u8; 4096]) }.instrument(span.clone()));
+    let _ = black_box(fut.poll(&mut cx));
+  });
+
+  let keys: Vec<String> = (0..64).map(|i| format!("field_{i:02}")).collect();
+  for &k in &[4usize, 16, 32, 64] {
+    let iters = match k {
+      4 => 20_000,
+      16 => 10_000,
+      32 => 5_000,
+      _ => 2_000,
+    };
+    bench(&format!("span_record_seq_{k}"), iters, || {
+      let s = Span::named("bench:record");
+      for key in &keys[..k] {
+        s.record(key.as_str(), "val-0123456789");
+      }
+      black_box(s.fields().len());
+    });
+  }
 
   struct NoopExporter(ExporterConfig);
   impl Exporter for NoopExporter {

@@ -4029,7 +4029,7 @@ fn named_spans_nested_scoping_precedence_and_panic_restore() {
     ],
   );
   assert_eq!(outer.name(), Some("http:request"));
-  assert_eq!(outer.field("req_id"), Some(&LogValue::from("req-1")));
+  assert_eq!(outer.field("req_id"), Some(LogValue::from("req-1")));
   assert_eq!(outer.fields().len(), 5);
 
   outer.in_scope(|| {
@@ -4044,8 +4044,8 @@ fn named_spans_nested_scoping_precedence_and_panic_restore() {
     assert_eq!(inner.trace_id(), outer.trace_id());
     assert_ne!(inner.span_id(), outer.span_id());
     assert_eq!(inner.name(), Some("db:query"));
-    assert_eq!(inner.field("req_id"), Some(&LogValue::from("req-1")));
-    assert_eq!(inner.field("inner_override"), Some(&LogValue::from("inner")));
+    assert_eq!(inner.field("req_id"), Some(LogValue::from("req-1")));
+    assert_eq!(inner.field("inner_override"), Some(LogValue::from("inner")));
 
     inner.in_scope(|| {
       assert_eq!(Span::current(), Some(inner.clone()));
@@ -4349,9 +4349,9 @@ fn named_spans_enforce_bounds_and_share_parent_chain_without_cloning() {
   let bounded = Span::named_with_fields("bounded", [(long_key.clone(), LogValue::Int(1)), (valid_key.clone(), deep_arr), ("obj".to_owned(), deep_obj)]);
   assert!(bounded.field(&long_key).is_none(), "oversized key must be dropped");
   let stored_arr = bounded.field(&valid_key).expect("valid key must be present and not overwritten");
-  assert!(value_depth(stored_arr) <= MAX_SPAN_VALUE_DEPTH, "array depth must be <= {MAX_SPAN_VALUE_DEPTH}, got {}", value_depth(stored_arr));
+  assert!(value_depth(&stored_arr) <= MAX_SPAN_VALUE_DEPTH, "array depth must be <= {MAX_SPAN_VALUE_DEPTH}, got {}", value_depth(&stored_arr));
   let stored_obj = bounded.field("obj").expect("obj key must be present");
-  assert!(value_depth(stored_obj) <= MAX_SPAN_VALUE_DEPTH, "object depth must be <= {MAX_SPAN_VALUE_DEPTH}, got {}", value_depth(stored_obj));
+  assert!(value_depth(&stored_obj) <= MAX_SPAN_VALUE_DEPTH, "object depth must be <= {MAX_SPAN_VALUE_DEPTH}, got {}", value_depth(&stored_obj));
   assert!(stored_obj.as_object().unwrap().contains_key(&valid_key));
   assert!(!stored_obj.as_object().unwrap().contains_key(&long_key), "nested oversized object key must be dropped");
 
@@ -4369,8 +4369,8 @@ fn named_spans_enforce_bounds_and_share_parent_chain_without_cloning() {
   }
   assert_eq!(chain.fields_chain_depth(), MAX_SPAN_CHAIN_DEPTH);
   assert_eq!(chain.fields().len(), MAX_SPAN_CHAIN_DEPTH);
-  assert_eq!(chain.field("d00"), Some(&LogValue::Uint(0)));
-  assert_eq!(chain.field(&format!("d{:02}", MAX_SPAN_CHAIN_DEPTH - 1)), Some(&LogValue::Uint((MAX_SPAN_CHAIN_DEPTH - 1) as u64)));
+  assert_eq!(chain.field("d00"), Some(LogValue::Uint(0)));
+  assert_eq!(chain.field(&format!("d{:02}", MAX_SPAN_CHAIN_DEPTH - 1)), Some(LogValue::Uint((MAX_SPAN_CHAIN_DEPTH - 1) as u64)));
   assert_eq!(chain.field(&format!("d{:02}", MAX_SPAN_CHAIN_DEPTH)), None);
 
   // 5. O(1) parent Arc sharing without cloning + child-overrides-parent semantics.
@@ -4381,12 +4381,14 @@ fn named_spans_enforce_bounds_and_share_parent_chain_without_cloning() {
   let child = parent.child_named_with_fields("child", [("b", LogValue::Int(20)), ("c", LogValue::Int(30))]);
   assert_eq!(parent.fields_strong_count(), 2, "child must share parent's SpanFieldNode Arc in O(1)");
   assert_eq!(child.fields_chain_depth(), 2);
-  assert_eq!(child.field("a"), Some(&LogValue::Int(1)));
-  assert_eq!(child.field("b"), Some(&LogValue::Int(20)));
-  assert_eq!(child.field("c"), Some(&LogValue::Int(30)));
+  assert_eq!(child.field("a"), Some(LogValue::Int(1)));
+  assert_eq!(child.field("b"), Some(LogValue::Int(20)));
+  assert_eq!(child.field("c"), Some(LogValue::Int(30)));
   assert_eq!(child.fields().len(), 3);
-  let pairs: Vec<(&str, &LogValue)> = child.fields().iter().collect();
+  let child_fields = child.fields();
+  let pairs: Vec<(&str, &LogValue)> = child_fields.iter().collect();
   assert_eq!(pairs, vec![("a", &LogValue::Int(1)), ("b", &LogValue::Int(20)), ("c", &LogValue::Int(30))]);
+  drop(child_fields);
 
   // Verify multi-node span chain integrates cleanly with Bindings (4-tier precedence).
   {
@@ -4848,13 +4850,14 @@ fn ingress_clamping_bounds_spans_child_bindings_overlays_and_args() {
     ],
   );
   assert!(sp.field(&utf8_key).is_none());
-  let sp_str = sp.field(&valid_key).and_then(LogValue::as_str).expect("valid key must exist");
+  let sp_val = sp.field(&valid_key).expect("valid key must exist");
+  let sp_str = sp_val.as_str().expect("valid key must be string");
   assert_eq!(sp_str.len(), MAX_LOG_STRING_BYTES - 1);
   assert!(sp_str.is_char_boundary(sp_str.len()));
-  assert_eq!(sp.field("arr").and_then(LogValue::as_array).unwrap().len(), MAX_LOG_ARRAY_LEN);
-  assert_eq!(sp.field("obj").and_then(LogValue::as_object).unwrap().len(), MAX_LOG_OBJECT_ENTRIES);
-  assert!(value_depth(sp.field("deep_a").unwrap()) <= MAX_LOG_VALUE_DEPTH);
-  assert!(value_depth(sp.field("deep_o").unwrap()) <= MAX_LOG_VALUE_DEPTH);
+  assert_eq!(sp.field("arr").as_ref().and_then(LogValue::as_array).unwrap().len(), MAX_LOG_ARRAY_LEN);
+  assert_eq!(sp.field("obj").as_ref().and_then(LogValue::as_object).unwrap().len(), MAX_LOG_OBJECT_ENTRIES);
+  assert!(value_depth(&sp.field("deep_a").unwrap()) <= MAX_LOG_VALUE_DEPTH);
+  assert!(value_depth(&sp.field("deep_o").unwrap()) <= MAX_LOG_VALUE_DEPTH);
 
   let big_span = Span::named_with_fields("budget-span", (0..10).map(|i| (format!("b{i}"), LogValue::from("X".repeat(MAX_LOG_STRING_BYTES)))));
   let big_span_bytes: usize = big_span.fields().iter().map(|(k, v)| k.len() + sum_str_bytes(v)).sum();
@@ -5387,10 +5390,10 @@ fn span_events_instrumented_multi_poll_and_cancelled_future() {
 
   // 1. Multi-poll future completing normally.
   {
-    let mut fut = YieldN { remaining: 2 }.instrument(log.span("async:work"));
-    assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
-    assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
-    assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(42));
+    let mut fut = std::pin::pin!(YieldN { remaining: 2 }.instrument(log.span("async:work")));
+    assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(42));
   }
   let snap = r.snapshot();
   let evs: Vec<&str> = snap.iter().map(|m| m.args[0].as_str().unwrap()).collect();
@@ -5403,9 +5406,8 @@ fn span_events_instrumented_multi_poll_and_cancelled_future() {
   svc2.register_exporter(r2.clone());
   svc2.set_span_events(SpanEvents::CLOSE);
   {
-    let mut fut = YieldN { remaining: 5 }.instrument(svc2.logger("async:cancel").span("cancelled"));
-    assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
-    drop(fut);
+    let mut fut = std::pin::pin!(YieldN { remaining: 5 }.instrument(svc2.logger("async:cancel").span("cancelled")));
+    assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
   }
   let snap2 = r2.snapshot();
   assert_eq!(snap2.len(), 1);
@@ -5625,7 +5627,7 @@ fn span_enter_restores_tls_on_exporter_panic() {
   let restored = Span::current().expect("parent span must be restored after child enter panic");
   assert_eq!(restored.context(), parent.context());
   assert_eq!(restored.name(), Some("parent-span"));
-  assert_eq!(restored.field("role"), Some(&LogValue::from("parent")));
+  assert_eq!(restored.field("role"), Some(LogValue::from("parent")));
 
   // Subsequent non-panicking enter must still emit lifecycle events cleanly (IN_SPAN_EVENT was reset).
   exp.should_panic.store(false, Ordering::Release);
@@ -5769,4 +5771,188 @@ fn span_record_propagates_to_nested_logs_child_spans_and_close_events() {
   let deep_msg = cap.snapshot().into_iter().find(|m| m.args.first().and_then(LogValue::as_str) == Some("at-max-depth")).unwrap();
   assert_eq!(deep_msg.bindings.get("d00"), Some(&LogValue::Uint(0)));
   assert_eq!(deep_msg.bindings.get("outcome"), Some(&LogValue::from("ok")));
+}
+
+#[test]
+fn span_dynamic_field_visibility_overwrites_clamping_and_max_depth() {
+  let span = Span::named_with_fields("req", [("method", LogValue::from("GET")), ("status", LogValue::from("pending"))]);
+  assert_eq!(span.fields_chain_depth(), 1);
+  assert_eq!(span.fields_strong_count(), 1);
+  assert_eq!(span.field("status"), Some(LogValue::from("pending")));
+  assert_eq!(span.field("user"), None);
+
+  // Dynamic writes become immediately visible through field(), fields(), depth, and strong_count.
+  span.record("user", "alice").record("status", 200u64).record("user", "bob");
+  assert_eq!(span.field("method"), Some(LogValue::from("GET")));
+  assert_eq!(span.field("status"), Some(LogValue::Uint(200)));
+  assert_eq!(span.field("user"), Some(LogValue::from("bob")));
+  assert_eq!(span.fields_chain_depth(), 2);
+  assert_eq!(span.fields_strong_count(), 1, "strong count must stay exact without leaking extra Arc clones");
+
+  let snap = span.fields();
+  assert_eq!(span.fields_strong_count(), 2);
+  assert_eq!(snap.len(), 3);
+  assert_eq!(snap.get("status"), Some(&LogValue::Uint(200)));
+  assert_eq!(snap.get("user"), Some(&LogValue::from("bob")));
+  let pairs: Vec<(&str, &LogValue)> = snap.iter().collect();
+  assert_eq!(pairs, vec![("method", &LogValue::from("GET")), ("status", &LogValue::Uint(200)), ("user", &LogValue::from("bob"))]);
+  drop(snap);
+  assert_eq!(span.fields_strong_count(), 1);
+
+  // Sequential recording respects MAX_SPAN_FIELDS clamping and preserves sorted order.
+  let capped = Span::named("capped");
+  for i in (0..(MAX_SPAN_FIELDS + 10)).rev() {
+    capped.record(format!("k{i:03}"), i as u64);
+  }
+  let capped_fields = capped.fields();
+  assert_eq!(capped_fields.len(), MAX_SPAN_FIELDS);
+  let keys: Vec<&str> = capped_fields.iter().map(|(k, _)| k).collect();
+  assert!(keys.windows(2).all(|w| w[0] < w[1]), "dynamic span fields must remain strictly sorted");
+
+  // Recording at MAX_SPAN_CHAIN_DEPTH merges into the leaf without exceeding MAX_SPAN_CHAIN_DEPTH.
+  let mut deep = Span::named_with_fields("d00", [("d00", LogValue::Uint(0))]);
+  for i in 1..MAX_SPAN_CHAIN_DEPTH {
+    deep = deep.child_named_with_fields(format!("d{i:02}"), [(format!("d{i:02}"), LogValue::Uint(i as u64))]);
+  }
+  assert_eq!(deep.fields_chain_depth(), MAX_SPAN_CHAIN_DEPTH);
+  deep.record("outcome", "ok").record(format!("d{:02}", MAX_SPAN_CHAIN_DEPTH - 1), 999u64);
+  assert_eq!(deep.fields_chain_depth(), MAX_SPAN_CHAIN_DEPTH);
+  assert_eq!(deep.fields_strong_count(), 1);
+  assert_eq!(deep.field("outcome"), Some(LogValue::from("ok")));
+  assert_eq!(deep.field(&format!("d{:02}", MAX_SPAN_CHAIN_DEPTH - 1)), Some(LogValue::Uint(999)));
+  assert_eq!(deep.fields().len(), MAX_SPAN_CHAIN_DEPTH + 1);
+}
+
+#[test]
+fn span_child_and_current_or_root_isolate_dynamic_fields() {
+  let parent = Span::named_with_fields("parent", [("a", LogValue::Int(1))]);
+  parent.record("shared", "from-parent");
+
+  let child1 = parent.child();
+  let child2 = parent.child();
+  assert_eq!(child1.name(), Some("parent"));
+  assert_eq!(child1.field("shared"), Some(LogValue::from("from-parent")));
+  assert_eq!(child2.field("shared"), Some(LogValue::from("from-parent")));
+
+  // Recording on child1 must not mutate parent or sibling child2.
+  child1.record("child_key", "c1").record("shared", "from-child1");
+  assert_eq!(child1.field("child_key"), Some(LogValue::from("c1")));
+  assert_eq!(child1.field("shared"), Some(LogValue::from("from-child1")));
+  assert_eq!(parent.field("child_key"), None);
+  assert_eq!(parent.field("shared"), Some(LogValue::from("from-parent")));
+  assert_eq!(child2.field("child_key"), None);
+  assert_eq!(child2.field("shared"), Some(LogValue::from("from-parent")));
+
+  // Recording on parent after child creation must not leak into already-created children.
+  parent.record("late_parent", "p2");
+  assert_eq!(parent.field("late_parent"), Some(LogValue::from("p2")));
+  assert_eq!(child1.field("late_parent"), None);
+  assert_eq!(child2.field("late_parent"), None);
+
+  // Span::current_or_root() inside an entered span isolates dynamic fields from the entered parent.
+  parent.in_scope(|| {
+    // Span::current() still shares SpanMeta so recording through current() updates parent.
+    Span::current().unwrap().record("via_current", "yes");
+    assert_eq!(parent.field("via_current"), Some(LogValue::from("yes")));
+
+    let derived = Span::current_or_root();
+    assert_eq!(derived.field("via_current"), Some(LogValue::from("yes")));
+    derived.record("derived_only", "isolated");
+    assert_eq!(derived.field("derived_only"), Some(LogValue::from("isolated")));
+    assert_eq!(parent.field("derived_only"), None);
+  });
+
+  // Invalid and anonymous spans keep meta: None on child().
+  let invalid = Span::new([0; 16], [0; 8], 0);
+  let invalid_child = invalid.child();
+  assert_eq!(invalid_child.name(), None);
+  assert!(invalid_child.fields().is_empty());
+  assert_eq!(invalid_child.fields_strong_count(), 0);
+  assert_eq!(invalid_child.fields_chain_depth(), 0);
+  invalid_child.record("ignored", "v");
+  assert!(invalid_child.fields().is_empty());
+
+  let anon = Span::root();
+  let anon_child = anon.child();
+  assert_eq!(anon_child.name(), None);
+  assert!(anon_child.fields().is_empty());
+  anon_child.record("ignored", "v");
+  assert!(anon_child.fields().is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn span_record_concurrent_writers_and_log_readers_stay_consistent() {
+  let svc = service_clean();
+  let cap = rec(LoggerLevel::Trace);
+  svc.register_exporter(cap.clone());
+  let log = svc.logger("conc:span");
+  let span = Span::named_with_fields("conc", [("base", LogValue::Uint(0))]);
+
+  let barrier = Arc::new(Barrier::new(2));
+  let (b_w, s_w) = (Arc::clone(&barrier), span.clone());
+  let writer = std::thread::spawn(move || {
+    b_w.wait();
+    for i in 0..32u64 {
+      s_w.record(format!("k{i:02}"), i);
+    }
+  });
+
+  barrier.wait();
+  span.in_scope(|| {
+    for _ in 0..32 {
+      log.info(vec!["probe".into()]);
+      let _ = span.fields();
+    }
+  });
+  writer.join().unwrap();
+
+  for i in 0..32u64 {
+    assert_eq!(span.field(&format!("k{i:02}")), Some(LogValue::Uint(i)));
+  }
+  assert_eq!(span.fields().len(), 33);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "current_thread")]
+async fn instrument_inline_non_unpin_and_concrete_wrapper() {
+  use std::future::Future;
+  use std::pin::Pin;
+  use std::task::{Context, Poll, Waker};
+
+  let (svc, cap) = (service_clean(), rec(LoggerLevel::Trace));
+  svc.register_exporter(cap.clone());
+  svc.set_span_events(SpanEvents::FULL);
+  let log = svc.logger("inline:inst");
+
+  // 1. !Unpin async block holding a self-reference across .await.
+  let span = log.span_with_fields("non-unpin", [("stage", LogValue::from("start"))]);
+  let result = async {
+    let local = String::from("borrowed-across-yield");
+    let local_ref = &local;
+    log.info(vec!["before-yield".into()]);
+    tokio::task::yield_now().await;
+    Span::current().unwrap().record("stage", "done");
+    log.info(vec![local_ref.as_str().into()]);
+    local_ref.len()
+  }
+  .instrument(span)
+  .await;
+  assert_eq!(result, "borrowed-across-yield".len());
+
+  let snap = cap.snapshot();
+  let after = snap.iter().find(|m| m.args.first().and_then(LogValue::as_str) == Some("borrowed-across-yield")).unwrap();
+  assert_eq!(after.bindings.get("stage"), Some(&LogValue::from("done")));
+  let close = snap.iter().find(|m| m.args.first().and_then(LogValue::as_str) == Some("close")).unwrap();
+  assert_eq!(close.bindings.get("stage"), Some(&LogValue::from("done")));
+
+  // 2. Concrete Instrumented<F> wrapper retains span(), inner(), into_inner() for Unpin futures.
+  let wrapper_span = Span::named("wrapper");
+  let mut wrapped = cordis_logger::Instrumented::new(std::future::ready(77u32), wrapper_span.clone());
+  assert_eq!(wrapped.span(), wrapper_span);
+  let _inner_ref: &std::future::Ready<u32> = wrapped.inner();
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  assert_eq!(Pin::new(&mut wrapped).poll(&mut cx), Poll::Ready(77));
+  let _inner_owned: std::future::Ready<u32> = wrapped.into_inner();
 }
