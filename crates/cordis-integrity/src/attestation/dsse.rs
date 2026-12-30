@@ -110,10 +110,15 @@ impl DsseEnvelope {
     Ok(decoded)
   }
 
-  fn decode_statement_bytes<P: DeserializeOwned>(payload_type: &str, payload: &[u8]) -> Result<InTotoStatement<P>, IntegrityError> {
+  fn check_in_toto_payload_type(payload_type: &str) -> Result<(), IntegrityError> {
     if payload_type != IN_TOTO_PAYLOAD_TYPE {
       return Err(ser_err(format!("unexpected DSSE payloadType {payload_type:?} (expected {IN_TOTO_PAYLOAD_TYPE:?})")));
     }
+    Ok(())
+  }
+
+  fn decode_statement_bytes<P: DeserializeOwned>(payload_type: &str, payload: &[u8]) -> Result<InTotoStatement<P>, IntegrityError> {
+    Self::check_in_toto_payload_type(payload_type)?;
     let stmt: InTotoStatement<P> = serde_json::from_slice(payload).map_err(ser_err)?;
     stmt.validate()?;
     Ok(stmt)
@@ -129,16 +134,12 @@ impl DsseEnvelope {
   }
 
   pub fn decode_statement<P: DeserializeOwned>(&self) -> Result<InTotoStatement<P>, IntegrityError> {
-    if self.payload_type != IN_TOTO_PAYLOAD_TYPE {
-      return Err(ser_err(format!("unexpected DSSE payloadType {:?} (expected {IN_TOTO_PAYLOAD_TYPE:?})", self.payload_type)));
-    }
+    Self::check_in_toto_payload_type(&self.payload_type)?;
     Self::decode_statement_bytes(&self.payload_type, &self.decode_payload()?)
   }
 
   pub fn decode_typed_statement<P: InTotoPredicate + DeserializeOwned>(&self) -> Result<InTotoStatement<P>, IntegrityError> {
-    if self.payload_type != IN_TOTO_PAYLOAD_TYPE {
-      return Err(ser_err(format!("unexpected DSSE payloadType {:?} (expected {IN_TOTO_PAYLOAD_TYPE:?})", self.payload_type)));
-    }
+    Self::check_in_toto_payload_type(&self.payload_type)?;
     Self::decode_typed_statement_bytes(&self.payload_type, &self.decode_payload()?)
   }
 
