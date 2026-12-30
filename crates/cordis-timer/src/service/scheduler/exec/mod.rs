@@ -324,18 +324,27 @@ pub(super) fn compute_next_repeat_schedule(
         Some(due) => match due.checked_add(period) {
           Some(next) if next > now => (next.saturating_duration_since(now), Some(next)),
           _ if buffer_one => (Duration::ZERO, Some(now)),
-          Some(next) if !threshold.is_zero() && now.saturating_duration_since(next) <= threshold => (Duration::ZERO, Some(next)),
-          next_opt => match misfire.unwrap_or(MisfirePolicy::Delay) {
-            MisfirePolicy::Delay => (period, now.checked_add(period)),
-            MisfirePolicy::Skip => {
-              let pns = period.as_nanos();
-              let wns = pns - (now.saturating_duration_since(due).as_nanos() % pns);
-              let w = Duration::new((wns / 1_000_000_000) as u64, (wns % 1_000_000_000) as u32);
-              (w, now.checked_add(w))
+          next_opt => {
+            let policy = misfire.unwrap_or(MisfirePolicy::Delay);
+            let pns = period.as_nanos();
+            let elapsed = now.saturating_duration_since(due).as_nanos();
+            if next_opt.is_some() && !threshold.is_zero() && !matches!(policy, MisfirePolicy::Burst | MisfirePolicy::FireOnceNow) && pns > 0 && elapsed % pns <= threshold.as_nanos() {
+              let slot_ns = elapsed.saturating_sub(threshold.as_nanos()).div_ceil(pns).max(1) * pns;
+              let slot_dur = Duration::new((slot_ns / 1_000_000_000) as u64, (slot_ns % 1_000_000_000) as u32);
+              (Duration::ZERO, due.checked_add(slot_dur).or(Some(now)))
+            } else {
+              match policy {
+                MisfirePolicy::Delay => (period, now.checked_add(period)),
+                MisfirePolicy::Skip => {
+                  let wns = pns - (elapsed % pns);
+                  let w = Duration::new((wns / 1_000_000_000) as u64, (wns % 1_000_000_000) as u32);
+                  (w, now.checked_add(w))
+                }
+                MisfirePolicy::Burst => (Duration::ZERO, next_opt.or(Some(now))),
+                MisfirePolicy::FireOnceNow => (Duration::ZERO, Some(now)),
+              }
             }
-            MisfirePolicy::Burst => (Duration::ZERO, next_opt.or(Some(now))),
-            MisfirePolicy::FireOnceNow => (Duration::ZERO, Some(now)),
-          },
+          }
         },
       };
       Some(Ok((delay, logical)))

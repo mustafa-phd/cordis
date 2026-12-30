@@ -130,8 +130,8 @@ impl DstRule {
     Some((self.start.utc_secs_in_year_with_start(year_start, leap, self.std_offset_secs)?, self.end.utc_secs_in_year_with_start(year_start, leap, self.dst_offset_secs)?))
   }
   #[inline]
-  fn segment_from_intervals(intervals: [(i64, i64); 3], utc_secs: i64, in_off: i32, out_off: i32) -> Option<OffsetSegment> {
-    let mut merged = [(0i64, 0i64); 3];
+  fn segment_from_intervals(intervals: [(i64, i64); 5], utc_secs: i64, in_off: i32, out_off: i32) -> Option<OffsetSegment> {
+    let mut merged = [(0i64, 0i64); 5];
     let mut len = 0usize;
     for (a, b) in intervals {
       if a >= b {
@@ -145,14 +145,14 @@ impl DstRule {
       }
     }
     if len == 0 {
-      let (a, b) = (intervals[0].0, intervals[2].1);
+      let (a, b) = (intervals[0].0, intervals[4].1);
       return (a < b && utc_secs >= a && utc_secs < b).then_some(OffsetSegment(a, b, out_off, out_off, out_off));
     }
     if utc_secs >= intervals[0].1 && utc_secs < merged[0].0 {
       return Some(OffsetSegment(intervals[0].1, merged[0].0, out_off, out_off, in_off));
     }
     let merged_prev = intervals[0].1 >= intervals[1].0;
-    let merged_next = intervals[1].1 >= intervals[2].0;
+    let merged_next = intervals[3].1 >= intervals[4].0;
     for i in 0..len {
       let (a, b) = merged[i];
       if utc_secs >= a && utc_secs < b {
@@ -164,8 +164,8 @@ impl DstRule {
         return Some(OffsetSegment(b, merged[i + 1].0, out_off, in_off, in_off));
       }
     }
-    if utc_secs >= merged[len - 1].1 && utc_secs < intervals[2].0 {
-      return Some(OffsetSegment(merged[len - 1].1, intervals[2].0, out_off, in_off, out_off));
+    if utc_secs >= merged[len - 1].1 && utc_secs < intervals[4].0 {
+      return Some(OffsetSegment(merged[len - 1].1, intervals[4].0, out_off, in_off, out_off));
     }
     None
   }
@@ -173,19 +173,33 @@ impl DstRule {
   pub(crate) fn segment_at_utc(self, utc_secs: i64) -> Option<OffsetSegment> {
     let days = div_euclid_pos(utc_secs, SECS_PER_DAY);
     let (year, mon, day) = civil_from_days(days);
-    let leap = is_leap_year(year);
-    let year_start = days - i64::from(CUM_DAYS[usize::from(leap)][usize::from(mon - 1)]) - i64::from(day - 1);
-    let (s0, e0) = self.pair_in_year(year_start, leap)?;
-    let (lp, ln) = (is_leap_year(year.checked_sub(1)?), is_leap_year(year.checked_add(1)?));
-    let ((sp, ep), (sn, en), so, doff) =
-      (self.pair_in_year(year_start.checked_sub(365 + i64::from(lp))?, lp)?, self.pair_in_year(year_start.checked_add(365 + i64::from(leap))?, ln)?, self.std_offset_secs, self.dst_offset_secs);
-    if sp <= ep && s0 <= e0 && sn <= en {
-      return Self::segment_from_intervals([(sp, ep), (s0, e0), (sn, en)], utc_secs, doff, so);
+    let l0 = is_leap_year(year);
+    let ys0 = days - i64::from(CUM_DAYS[usize::from(l0)][usize::from(mon - 1)]) - i64::from(day - 1);
+    let (lm2, lm1, lp1, lp2) = (is_leap_year(year.checked_sub(2)?), is_leap_year(year.checked_sub(1)?), is_leap_year(year.checked_add(1)?), is_leap_year(year.checked_add(2)?));
+    let ysm1 = ys0.checked_sub(365 + i64::from(lm1))?;
+    let ysm2 = ysm1.checked_sub(365 + i64::from(lm2))?;
+    let ysp1 = ys0.checked_add(365 + i64::from(l0))?;
+    let ysp2 = ysp1.checked_add(365 + i64::from(lp1))?;
+    let pairs = [self.pair_in_year(ysm2, lm2)?, self.pair_in_year(ysm1, lm1)?, self.pair_in_year(ys0, l0)?, self.pair_in_year(ysp1, lp1)?, self.pair_in_year(ysp2, lp2)?];
+    let (so, doff) = (self.std_offset_secs, self.dst_offset_secs);
+    if pairs.iter().all(|&(s, e)| s <= e) {
+      return Self::segment_from_intervals(pairs, utc_secs, doff, so);
     }
-    if ep <= sp && e0 <= s0 && en <= sn {
-      return Self::segment_from_intervals([(ep, sp), (e0, s0), (en, sn)], utc_secs, so, doff);
+    if pairs.iter().all(|&(s, e)| e <= s) {
+      return Self::segment_from_intervals(pairs.map(|(s, e)| (e, s)), utc_secs, so, doff);
     }
-    let mut tr = [(sp, so, doff), (ep, doff, so), (s0, so, doff), (e0, doff, so), (sn, so, doff), (en, doff, so)];
+    let mut tr = [
+      (pairs[0].0, so, doff),
+      (pairs[0].1, doff, so),
+      (pairs[1].0, so, doff),
+      (pairs[1].1, doff, so),
+      (pairs[2].0, so, doff),
+      (pairs[2].1, doff, so),
+      (pairs[3].0, so, doff),
+      (pairs[3].1, doff, so),
+      (pairs[4].0, so, doff),
+      (pairs[4].1, doff, so),
+    ];
     tr.sort_unstable_by_key(|&(t, _, _)| t);
     tr.windows(2).find(|w| w[0].0 < w[1].0 && utc_secs >= w[0].0 && utc_secs < w[1].0).map(|w| OffsetSegment(w[0].0, w[1].0, w[0].2, w[0].1, w[1].2))
   }

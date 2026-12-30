@@ -520,6 +520,53 @@ mod tzif_tests {
     assert_eq!(perm_std.offset_at_utc(summer), -18_000);
     assert_eq!(perm_std.offset_at_utc(utc(2027, 1, 1, 5, 0, 0)), -18_000);
   }
+
+  #[test]
+  fn rfc8536_year_boundary_dst_transitions_offsets_and_unbounded_cron() {
+    // 1. Positive >24h transition times shifting both transitions of year Y into Jan of Y+1 (northern-style).
+    // J365/160:00:00 at UTC-12 -> Jan 7 04:00Z; J365/167:00:00 at UTC-11 -> Jan 7 10:00Z.
+    let fwd_shift = CronTimeZone::parse("TST12TDT11,J365/160:00:00,J365/167:00:00").unwrap();
+    assert_eq!(fwd_shift.offset_at_utc(utc(2026, 1, 1, 0, 0, 0)), -43_200);
+    assert_eq!(fwd_shift.offset_at_utc(utc(2026, 1, 7, 5, 0, 0)), -39_600);
+    assert_eq!(fwd_shift.offset_at_utc(utc(2026, 1, 7, 11, 0, 0)), -43_200);
+    let fwd_sched = CronSchedule::parse_with_timezone("0 9 * * *", fwd_shift).unwrap();
+    assert_eq!(fwd_sched.next_utc_secs_after(utc(2026, 1, 1, 0, 0, 0)), Some(utc(2026, 1, 1, 21, 0, 0)));
+
+    // 2. Southern-style with >24h transition times: Jan 1 is in DST (out_off = -39_600), not std (-43_200).
+    let south_fwd = CronTimeZone::parse("TST12TDT11,J365/167:00:00,J365/160:00:00").unwrap();
+    assert_eq!(south_fwd.offset_at_utc(utc(2026, 1, 1, 0, 0, 0)), -39_600);
+    assert_eq!(south_fwd.offset_at_utc(utc(2026, 1, 7, 5, 0, 0)), -43_200);
+    assert_eq!(south_fwd.offset_at_utc(utc(2026, 1, 7, 12, 0, 0)), -39_600);
+    let south_fwd_sched = CronSchedule::parse_with_timezone("0 9 * * *", south_fwd).unwrap();
+    assert_eq!(south_fwd_sched.next_utc_secs_after(utc(2026, 1, 1, 0, 0, 0)), Some(utc(2026, 1, 1, 20, 0, 0)));
+
+    // 3. Negative transition times (-167h..-160h) with large positive UTC+13/+14 offsets shifting into Dec of Y-1.
+    // For 2027: end = 2026-12-24 11:00Z, start = 2026-12-24 19:00Z; Dec 31 12:00Z is in DST (+50_400).
+    let neg_shift = CronTimeZone::parse("<+13>-13<+14>-14,J1/-160:00:00,J1/-167:00:00").unwrap();
+    assert_eq!(neg_shift.offset_at_utc(utc(2026, 12, 24, 15, 0, 0)), 46_800);
+    assert_eq!(neg_shift.offset_at_utc(utc(2026, 12, 31, 12, 0, 0)), 50_400);
+    let neg_sched = CronSchedule::parse_with_timezone("0 9 * * *", neg_shift).unwrap();
+    assert_eq!(neg_sched.next_utc_secs_after(utc(2026, 12, 31, 12, 0, 0)), Some(utc(2026, 12, 31, 19, 0, 0)));
+
+    // 4. Large UTC+13/+14 offset alone shifting Jan 1 local transitions into Dec 31 UTC of Y-1.
+    // For 2027: end = 2026-12-31 11:00Z, start = 2026-12-31 15:00Z; Dec 31 20:00Z is in DST (+50_400).
+    let large_off = CronTimeZone::parse("<+13>-13<+14>-14,J1/4,J1/1").unwrap();
+    assert_eq!(large_off.offset_at_utc(utc(2026, 12, 31, 12, 0, 0)), 46_800);
+    assert_eq!(large_off.offset_at_utc(utc(2026, 12, 31, 20, 0, 0)), 50_400);
+    let large_off_sched = CronSchedule::parse_with_timezone("0 9 * * *", large_off).unwrap();
+    assert_eq!(large_off_sched.next_utc_secs_after(utc(2026, 12, 31, 20, 0, 0)), Some(utc(2027, 1, 1, 19, 0, 0)));
+
+    // 5. Continuous stepping across Dec 22 -> Jan 10 never terminates for any year-boundary rule.
+    for sched in [&fwd_sched, &south_fwd_sched, &neg_sched, &large_off_sched] {
+      let mut cur = utc(2026, 12, 22, 0, 0, 0);
+      for _ in 0..20 {
+        let next = sched.next_utc_secs_after(cur).expect("unbounded cron across year boundary must not return None");
+        assert!(next > cur);
+        cur = next;
+      }
+      assert!(cur >= utc(2027, 1, 10, 0, 0, 0));
+    }
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
