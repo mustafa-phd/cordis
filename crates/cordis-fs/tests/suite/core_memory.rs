@@ -2,8 +2,8 @@ use crate::common::{assert_err, recv_timeout, watch_rx};
 #[cfg(feature = "memory")]
 use crate::common::{mkdirs, pos_lt, set_mtime, writes};
 use cordis_fs::{
-  CompiledWatchFilter, CopyOptions, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, GlobMatcher, OpenOptions, WalkOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions,
-  Watcher, assert_location, is_temporary_file, is_url, resolve_path,
+  CompiledWatchFilter, CopyOptions, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, GlobMatcher, OpenOptions, PathInput, WalkOptions, WatchEvent, WatchEventKind, WatchFilter,
+  WatchOptions, Watcher, assert_location, decode_percent_strict, is_scheme_only, is_temporary_file, is_url, percent_decode_segment, resolve_path,
 };
 #[cfg(feature = "memory")]
 use cordis_fs::{EntryType, FileTimes, MemoryFs, MemoryTree, OpContext, RemoveOptions, StatOptions, WriteOptions};
@@ -1924,11 +1924,13 @@ async fn memory_fs_non_recursive_watch_and_prefix_hub() {
   }
 
   // 1. Top-level file: direct child of root only.
+  use tokio::sync::mpsc::error::TryRecvError;
   fs.write_file("memory:///top.txt", "t").await.unwrap();
   let ev = recv_timeout(&mut rx_root_nr).await;
   assert_eq!((ev.kind, ev.url.as_str()), (WatchEventKind::Create, "memory:///top.txt"));
   assert_eq!(recv_timeout(&mut rx_root_rec).await, ev);
-  assert!(rx_dir_nr.try_recv().is_err() && rx_dir_rec.try_recv().is_err());
+  assert_eq!(rx_dir_nr.try_recv(), Err(TryRecvError::Empty));
+  assert_eq!(rx_dir_rec.try_recv(), Err(TryRecvError::Empty));
 
   // 2. Direct child of /dir/ (.rs file): delivered to dir_nr, dir_rec, dir_filt, root_rec; ignored by root_nr & exact_nr.
   fs.write_file("memory:///dir/lib.rs", "fn main() {}").await.unwrap();
@@ -1937,7 +1939,8 @@ async fn memory_fs_non_recursive_watch_and_prefix_hub() {
   assert_eq!(recv_timeout(&mut rx_dir_rec).await, ev_rs);
   assert_eq!(recv_timeout(&mut rx_dir_filt).await, ev_rs);
   assert_eq!(recv_timeout(&mut rx_root_rec).await, ev_rs);
-  assert!(rx_root_nr.try_recv().is_err() && rx_exact_nr.try_recv().is_err());
+  assert_eq!(rx_root_nr.try_recv(), Err(TryRecvError::Empty));
+  assert_eq!(rx_exact_nr.try_recv(), Err(TryRecvError::Empty));
 
   // 3. Exact file watch parity with recursive: false.
   fs.write_file("memory:///dir/exact.txt", "v2").await.unwrap();
@@ -1946,20 +1949,24 @@ async fn memory_fs_non_recursive_watch_and_prefix_hub() {
   assert_eq!(recv_timeout(&mut rx_dir_nr).await, ev_ex);
   assert_eq!(recv_timeout(&mut rx_dir_rec).await, ev_ex);
   assert_eq!(recv_timeout(&mut rx_root_rec).await, ev_ex);
-  assert!(rx_dir_filt.try_recv().is_err() && rx_root_nr.try_recv().is_err());
+  assert_eq!(rx_dir_filt.try_recv(), Err(TryRecvError::Empty));
+  assert_eq!(rx_root_nr.try_recv(), Err(TryRecvError::Empty));
 
   // 4. Nested grandchild under /dir/sub/: delivered to dir_rec & root_rec ONLY; ignored by dir_nr, dir_filt, root_nr, exact_nr.
   fs.write_file("memory:///dir/sub/grandchild.rs", "deep").await.unwrap();
   let ev_deep = recv_timeout(&mut rx_dir_rec).await;
   assert_eq!((ev_deep.kind, ev_deep.url.as_str()), (WatchEventKind::Create, "memory:///dir/sub/grandchild.rs"));
   assert_eq!(recv_timeout(&mut rx_root_rec).await, ev_deep);
-  assert!(rx_dir_nr.try_recv().is_err() && rx_dir_filt.try_recv().is_err() && rx_root_nr.try_recv().is_err() && rx_exact_nr.try_recv().is_err());
+  assert_eq!(rx_dir_nr.try_recv(), Err(TryRecvError::Empty));
+  assert_eq!(rx_dir_filt.try_recv(), Err(TryRecvError::Empty));
+  assert_eq!(rx_root_nr.try_recv(), Err(TryRecvError::Empty));
+  assert_eq!(rx_exact_nr.try_recv(), Err(TryRecvError::Empty));
 
   // 5. Removing direct-child dir /dir/sub recursively: dir_nr receives RemoveDir for /dir/sub/ but NOT Remove for grandchild.rs.
   fs.remove_all("memory:///dir/sub").await.unwrap();
   let ev_rm_dir = recv_timeout(&mut rx_dir_nr).await;
   assert_eq!((ev_rm_dir.kind, ev_rm_dir.url.as_str()), (WatchEventKind::RemoveDir, "memory:///dir/sub/"));
-  assert!(rx_dir_nr.try_recv().is_err());
+  assert_eq!(rx_dir_nr.try_recv(), Err(TryRecvError::Empty));
   let mut rec_rm = Vec::new();
   for _ in 0..2 {
     rec_rm.push(recv_timeout(&mut rx_dir_rec).await);
@@ -2012,14 +2019,15 @@ async fn memory_fs_watcher_parity_self_events_same_name_and_recursive_mkdir() {
   let (mut rx_self, _u1) = watch_rx(&w_self);
   let (mut rx_self_filt, _u2) = watch_rx(&w_self_filt);
 
+  use tokio::sync::mpsc::error::TryRecvError;
   fs.write_file("memory:///self_watch/target/note.txt", "filtered").await.unwrap();
   let ev_child = recv_timeout(&mut rx_self).await;
   assert_eq!((ev_child.kind, ev_child.url.as_str()), (WatchEventKind::Create, "memory:///self_watch/target/note.txt"));
-  assert!(rx_self_filt.try_recv().is_err());
+  assert_eq!(rx_self_filt.try_recv(), Err(TryRecvError::Empty));
 
   fs.remove("memory:///self_watch/target/note.txt").await.unwrap();
   let _ = recv_timeout(&mut rx_self).await;
-  assert!(rx_self_filt.try_recv().is_err());
+  assert_eq!(rx_self_filt.try_recv(), Err(TryRecvError::Empty));
 
   fs.remove("memory:///self_watch/target").await.unwrap();
   let ev_self = recv_timeout(&mut rx_self).await;
@@ -2037,7 +2045,7 @@ async fn memory_fs_watcher_parity_self_events_same_name_and_recursive_mkdir() {
 
   fs.write_file("memory:///same/foo/other.txt", "x").await.unwrap();
   fs.remove("memory:///same/foo/other.txt").await.unwrap();
-  assert!(rx_same.try_recv().is_err());
+  assert_eq!(rx_same.try_recv(), Err(TryRecvError::Empty));
 
   fs.write_file("memory:///same/foo/foo", "v2").await.unwrap();
   let ev_mod = recv_timeout(&mut rx_same).await;
@@ -2057,22 +2065,22 @@ async fn memory_fs_watcher_parity_self_events_same_name_and_recursive_mkdir() {
   let (mut rx_anc_rec, _u5) = watch_rx(&w_anc_rec);
 
   fs.mkdir_all("memory:///anc/existing/mid/leaf").await.unwrap();
-  assert!(rx_anc_nr.try_recv().is_err(), "existing segment must not notify non-recursive ancestor");
+  assert_eq!(rx_anc_nr.try_recv(), Err(TryRecvError::Empty), "existing segment must not notify non-recursive ancestor");
   for exp in ["memory:///anc/existing/mid/", "memory:///anc/existing/mid/leaf/"] {
     let ev = recv_timeout(&mut rx_anc_rec).await;
     assert_eq!((ev.kind, ev.url.as_str()), (WatchEventKind::CreateDir, exp));
   }
-  assert!(rx_anc_rec.try_recv().is_err());
+  assert_eq!(rx_anc_rec.try_recv(), Err(TryRecvError::Empty));
 
   fs.mkdir_all("memory:///anc/fresh/mid/leaf").await.unwrap();
   let ev_nr = recv_timeout(&mut rx_anc_nr).await;
   assert_eq!((ev_nr.kind, ev_nr.url.as_str()), (WatchEventKind::CreateDir, "memory:///anc/fresh/"));
-  assert!(rx_anc_nr.try_recv().is_err());
+  assert_eq!(rx_anc_nr.try_recv(), Err(TryRecvError::Empty));
   for exp in ["memory:///anc/fresh/", "memory:///anc/fresh/mid/", "memory:///anc/fresh/mid/leaf/"] {
     let ev = recv_timeout(&mut rx_anc_rec).await;
     assert_eq!((ev.kind, ev.url.as_str()), (WatchEventKind::CreateDir, exp));
   }
-  assert!(rx_anc_rec.try_recv().is_err());
+  assert_eq!(rx_anc_rec.try_recv(), Err(TryRecvError::Empty));
 
   w_anc_nr.dispose();
   w_anc_rec.dispose();
@@ -2319,7 +2327,7 @@ async fn memory_file_handle_set_permissions_set_times_and_unlinked_watch() {
   let st_unlinked = h.stat().await.unwrap();
   assert_eq!(st_unlinked.mode, Some(0o600));
   assert_eq!(st_unlinked.mtime_ms, 1_700_001_234_000);
-  assert!(rx.try_recv().is_err(), "unlinked handle metadata mutations must not emit watcher events");
+  assert_eq!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty), "unlinked handle metadata mutations must not emit watcher events");
 
   h.close().await.unwrap();
   watcher.dispose();
@@ -2983,4 +2991,104 @@ async fn temp_file_builder_prefix_suffix_rand_bytes_cleanup_and_validation() {
     assert_eq!(fs.temp_file_with("memory:///tmp", &bad).await.unwrap_err().code, FsErrorCode::InvalidPath);
     assert_eq!(fs.temp_dir_with("memory:///tmp", &bad).await.unwrap_err().code, FsErrorCode::InvalidPath);
   }
+}
+
+#[test]
+fn percent_decoding_and_scheme_boundaries() {
+  // 1. decode_percent_strict: valid ASCII, multi-byte UTF-8, null byte, and invalid/truncated/overlong/surrogate sequences.
+  assert_eq!(decode_percent_strict(""), Some(String::new()));
+  assert_eq!(decode_percent_strict("plain-name_1.txt"), Some("plain-name_1.txt".to_owned()));
+  assert_eq!(decode_percent_strict("hello%20world%2f%2F"), Some("hello world//".to_owned()));
+  assert_eq!(decode_percent_strict("caf%C3%A9-%f0%9f%a6%80"), Some("café-🦀".to_owned()));
+  assert_eq!(decode_percent_strict("a%00b"), Some("a\0b".to_owned()));
+  for bad in ["%", "%2", "abc%", "abc%2", "%ZZ", "%G0", "%0G", "%%20", "% 20", "%FF", "%C0%AF", "%E0%80%AF", "%ED%A0%80", "%C3", "%E2%82"] {
+    assert_eq!(decode_percent_strict(bad), None, "expected None for {bad:?}");
+  }
+
+  // 2. percent_decode_segment propagates InvalidPath with URL context on invalid escapes.
+  let sample_url = Url::parse("memory:///dir/file").unwrap();
+  assert_eq!(percent_decode_segment("caf%C3%A9", &sample_url).unwrap(), "café");
+  assert_eq!(percent_decode_segment("a%00b", &sample_url).unwrap(), "a\0b");
+  for bad in ["%", "%2", "%ZZ", "%FF", "%ED%A0%80"] {
+    let err = percent_decode_segment(bad, &sample_url).unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InvalidPath, "segment={bad:?}");
+    assert_eq!(err.url(), Some(&sample_url));
+    assert!(err.message.contains("invalid percent-encoding"), "unexpected message: {}", err.message);
+  }
+
+  // 3. is_url and is_scheme_only scheme prefix boundaries.
+  for (raw, expected) in [
+    ("", false),
+    ("a:", false),
+    ("c:/foo", false),
+    ("c:\\foo", false),
+    ("ab:", true),
+    ("ab:x", true),
+    ("file:///tmp", true),
+    ("a1+.-:rest", true),
+    ("1abc:rest", false),
+    ("+abc:rest", false),
+    (":rest", false),
+    ("a_b:rest", false),
+    ("a/b:rest", false),
+    ("a b:rest", false),
+    ("noscheme", false),
+  ] {
+    assert_eq!(is_url(raw), expected, "is_url({raw:?})");
+  }
+  for (raw, expected) in [
+    ("", false),
+    (":", false),
+    ("a:", true),
+    ("file:", true),
+    ("memory:", true),
+    ("my.scheme+1-2:", true),
+    ("1a:", false),
+    ("+a:", false),
+    ("a_b:", false),
+    ("file://", false),
+    ("file:/", false),
+    ("file", false),
+  ] {
+    assert_eq!(is_scheme_only(raw), expected, "is_scheme_only({raw:?})");
+  }
+
+  // 4. assert_location boundaries: >256-byte percent-encoded fallback, SWAR 8-byte offsets, trailing ?/#, traversal, encoded slash.
+  let long_valid = format!("memory:///{}%20tail.txt", "a".repeat(260));
+  assert!(assert_location(&Url::parse(&long_valid).unwrap()).is_ok());
+  let long_invalid_pct = format!("memory:///{}%ZZtail.txt", "a".repeat(260));
+  assert_err!(assert_location(&Url::parse(&long_invalid_pct).unwrap()), InvalidPath);
+  let long_encoded_slash = format!("memory:///{}%2Ftail.txt", "a".repeat(260));
+  assert_err!(assert_location(&Url::parse(&long_encoded_slash).unwrap()), InvalidPath);
+
+  for pad in 0..=16 {
+    let prefix = "a".repeat(pad);
+    assert_err!(assert_location(&Url::parse(&format!("memory:///{prefix}%2fend")).unwrap()), InvalidPath, "pad={pad}");
+    assert_err!(assert_location(&Url::parse(&format!("memory:///{prefix}%ZZend")).unwrap()), InvalidPath, "pad={pad}");
+    assert_err!(assert_location(&Url::parse(&format!("memory:a{prefix}/%2e")).unwrap()), InvalidPath, "pad={pad}");
+    assert_err!(assert_location(&Url::parse(&format!("memory:a{prefix}/%2e%2e")).unwrap()), InvalidPath, "pad={pad}");
+    assert!(assert_location(&Url::parse(&format!("memory:///{prefix}%20ok")).unwrap()).is_ok(), "pad={pad}");
+  }
+
+  for bad in [
+    "memory:///a?", "memory:///a#", "memory:///a?x=1", "memory:///a#frag", "memory:///a%2Fb", "memory:///a%2fb", "memory:.", "memory:..", "memory:a/./b", "memory:a/../b", "memory:a/.", "memory:a/..",
+    "memory:a/%2e", "memory:a/%2E%2E",
+  ] {
+    assert_err!(assert_location(&Url::parse(bad).unwrap()), InvalidPath, "assert_location({bad:?})");
+  }
+  // Non-hierarchical opaque URL permits %2F in opaque path (not hierarchical), while still rejecting invalid escapes.
+  assert!(assert_location(&Url::parse("opaque:a%2Fb").unwrap()).is_ok());
+  assert_err!(assert_location(&Url::parse("opaque:a%ZZb").unwrap()), InvalidPath);
+
+  // 5. resolve_path boundaries: missing base, non-hierarchical base, invalid segments, Windows drive pipe on file:.
+  assert_err!(resolve_path("rel/file.txt", None), InvalidPath);
+  let opaque_base = Url::parse("opaque:root").unwrap();
+  assert_err!(resolve_path("rel/file.txt", Some(&opaque_base)), InvalidPath);
+  let file_base = Url::parse("file:///root/").unwrap();
+  for bad_segs in [vec!["".to_owned()], vec![".".to_owned()], vec!["..".to_owned()], vec!["a/b".to_owned()]] {
+    assert_err!(resolve_path(PathInput::Segments(bad_segs), Some(&file_base)), InvalidPath);
+  }
+  assert_eq!(resolve_path(["c|", "file.txt"], Some(&Url::parse("file:///").unwrap())).unwrap().as_str(), "file:///c%7C/file.txt");
+  assert_eq!(resolve_path(["c|", "file.txt"], Some(&file_base)).unwrap().as_str(), "file:///root/c|/file.txt");
+  assert_eq!(resolve_path("sub/a.txt", Some(&Url::parse("memory:///base/?q=1#frag").unwrap())).unwrap().as_str(), "memory:///base/sub/a.txt");
 }

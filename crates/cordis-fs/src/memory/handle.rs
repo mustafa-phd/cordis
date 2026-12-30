@@ -77,9 +77,9 @@ impl MemoryFileHandle {
   fn mutate_node<T>(&self, f: impl FnOnce(&mut FileNode) -> FsResult<T>) -> FsResult<T> {
     self.mutate_node_ex(true, f)
   }
-  fn write_slices_impl(&self, offset: u64, bufs: &[Vec<u8>]) -> FsResult<(usize, u64)> {
+  fn write_slices_impl<B: AsRef<[u8]>>(&self, offset: u64, bufs: &[B]) -> FsResult<(usize, u64)> {
     let max = self.fs.max_file_bytes;
-    let total_u64: u64 = bufs.iter().try_fold(0u64, |acc, b| acc.checked_add(b.len() as u64)).ok_or_else(|| size_limit_err(u64::MAX, max, &self.url))?;
+    let total_u64: u64 = bufs.iter().try_fold(0u64, |acc, b| acc.checked_add(b.as_ref().len() as u64)).ok_or_else(|| size_limit_err(u64::MAX, max, &self.url))?;
     if total_u64 == 0 {
       return self.check_access(self.can_write, "writing").map(|()| (0, offset));
     }
@@ -94,11 +94,12 @@ impl MemoryFileHandle {
       let vec = Arc::make_mut(&mut g.data);
       if self.append {
         vec.reserve(total);
-        bufs.iter().for_each(|b| vec.extend_from_slice(b));
+        bufs.iter().for_each(|b| vec.extend_from_slice(b.as_ref()));
       } else {
         (end > vec.len()).then(|| vec.resize(end, 0));
         let mut pos = start_u64 as usize;
         for b in bufs {
+          let b = b.as_ref();
           vec[pos..pos + b.len()].copy_from_slice(b);
           pos += b.len();
         }
@@ -106,12 +107,12 @@ impl MemoryFileHandle {
       (g.tracked_bytes = new_len, Ok((total, end_u64))).1
     })
   }
-  fn write_impl(&self, offset: u64, data: Vec<u8>) -> FsResult<(usize, u64)> {
-    self.write_slices_impl(offset, std::slice::from_ref(&data))
+  fn write_impl(&self, offset: u64, data: &[u8]) -> FsResult<(usize, u64)> {
+    self.write_slices_impl(offset, &[data])
   }
-  fn write_vectored_impl(&self, offset: u64, bufs: Vec<Vec<u8>>) -> FsResult<(usize, u64)> {
+  fn write_vectored_impl(&self, offset: u64, bufs: &[Vec<u8>]) -> FsResult<(usize, u64)> {
     self.check_access(self.can_write, "writing")?;
-    self.write_slices_impl(offset, &bufs)
+    self.write_slices_impl(offset, bufs)
   }
   fn lock_fut(&self, exclusive: bool) -> BoxFuture<'_, FsResult<()>> {
     Box::pin(WaiterFuture::new(
@@ -149,10 +150,10 @@ impl FileHandle for MemoryFileHandle {
       }
       Ok(out)
     })());
-    write_at(&self, offset: u64, data: Vec<u8>) -> usize => ready_fut(self.write_impl(offset, data).map(|(n, _)| n));
-    write_vectored_at(&self, offset: u64, bufs: Vec<Vec<u8>>) -> usize => ready_fut(self.write_vectored_impl(offset, bufs).map(|(n, _)| n));
-    append_write(&self, offset: u64, data: Vec<u8>) -> (usize, u64) => ready_fut(self.write_impl(offset, data));
-    append_write_vectored(&self, offset: u64, bufs: Vec<Vec<u8>>) -> (usize, u64) => ready_fut(self.write_vectored_impl(offset, bufs));
+    write_at(&self, offset: u64, data: Vec<u8>) -> usize => ready_fut(self.write_impl(offset, &data).map(|(n, _)| n));
+    write_vectored_at(&self, offset: u64, bufs: Vec<Vec<u8>>) -> usize => ready_fut(self.write_vectored_impl(offset, &bufs).map(|(n, _)| n));
+    append_write(&self, offset: u64, data: Vec<u8>) -> (usize, u64) => ready_fut(self.write_impl(offset, &data));
+    append_write_vectored(&self, offset: u64, bufs: Vec<Vec<u8>>) -> (usize, u64) => ready_fut(self.write_vectored_impl(offset, &bufs));
     truncate(&self, len: u64) -> () => ready_fut(self.mutate_node(|g| truncate_node(g, len, self.fs.max_file_bytes, &self.url)));
     stat(&self) -> Stats => ready_fut(self.check_open().map(|()| {
       let g = read(&self.node);

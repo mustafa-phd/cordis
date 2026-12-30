@@ -1,9 +1,9 @@
 #[cfg(unix)]
 use crate::common::create_fifo;
-use crate::common::{TestDir, WatchHarness, assert_err, confined_local_fs, local_fs, next_matching_event, pos_lt, recv_timeout, set_mtime};
+use crate::common::{TestDir, WatchHarness, assert_err, confined_local_fs, local_fs, next_matching_event, pos_lt, recv_timeout, set_mtime, wait_until, watch_hub_lock};
 use cordis_fs::local::confine::{
-  ConfineError, canonicalize_confined, canonicalize_under_canon_root, has_traversal_or_abs, normalize_confined_rel_path, read_bounded_bytes, read_bounded_bytes_async, read_bounded_string,
-  read_bounded_string_async, read_bounded_string_nofollow,
+  ConfineError, canonicalize_best_effort, canonicalize_confined, canonicalize_under_canon_root, has_traversal_or_abs, non_empty_parent, normalize_confined_rel_path, parent_dir_or_dot,
+  read_bounded_bytes, read_bounded_bytes_async, read_bounded_string, read_bounded_string_async, read_bounded_string_nofollow, resolve_relative_path,
 };
 use cordis_fs::local::safe_open::{
   SafeOpenOptions, create_dir_all_leaf_nofollow, create_dir_all_nofollow, is_symlink_io_error, open_dir_leaf_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow,
@@ -17,7 +17,7 @@ use cordis_fs::{
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
 use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind, RenameMode};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -27,9 +27,25 @@ use url::Url;
 const W10: WatchOptions = WatchOptions { debounce_ms: Some(10), filter: None, recursive: true };
 
 #[cfg(unix)]
+fn run_unprivileged_self_test(exact_test: &str) {
+  use std::os::unix::process::CommandExt as _;
+  assert!(std::env::var_os("CORDIS_FS_DROPPED_UID").is_none(), "privilege drop failed for {exact_test}: subprocess still running as uid 0 with CORDIS_FS_DROPPED_UID set");
+  let output = std::process::Command::new(std::env::current_exe().unwrap())
+    .args(["--exact", exact_test, "--nocapture"])
+    .env("CORDIS_FS_DROPPED_UID", "1")
+    .uid(65534)
+    .gid(65534)
+    .output()
+    .unwrap_or_else(|e| panic!("spawn unprivileged UID 65534 probe for {exact_test}: {e}"));
+  let stdout = String::from_utf8_lossy(&output.stdout);
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  assert!(output.status.success(), "unprivileged probe {exact_test} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+  assert!(stdout.contains("1 passed"), "unprivileged probe {exact_test} did not execute target test (expected '1 passed'):\nstdout:\n{stdout}\nstderr:\n{stderr}");
+}
+
+#[cfg(unix)]
 async fn assert_single_file_unreadable_and_fifo(dir: &TestDir, fs: &Fs, name: &str, fifo_name: &str, check_head: bool) {
   use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
-  use std::os::unix::process::CommandExt as _;
   let secret = dir.write(name, "secret-body");
   std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
   let file_url = dir.url(name);
@@ -51,15 +67,8 @@ async fn assert_single_file_unreadable_and_fifo(dir: &TestDir, fs: &Fs, name: &s
       let res = confined.resolve_and_open_batch(std::slice::from_ref(&file_url), StatOptions { follow }, 1024).await.unwrap();
       assert_eq!(res[0].as_ref().err().expect("0o000 must fail for non-root").code, FsErrorCode::PermissionDenied, "follow={follow}");
     }
-  } else if std::env::var_os("CORDIS_FS_DROPPED_UID").is_none() {
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .args(["--exact", "local_and_security::confined_single_file_resolve_and_open_propagates_permission_denied", "--nocapture"])
-      .env("CORDIS_FS_DROPPED_UID", "1")
-      .uid(65534)
-      .gid(65534)
-      .output()
-      .expect("spawn unprivileged UID 65534 probe");
-    assert!(output.status.success(), "unprivileged 0o000 permission probe failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+  } else {
+    run_unprivileged_self_test("local_and_security::confined_single_file_resolve_and_open_propagates_permission_denied");
   }
   // Atomic writes against a 0o000 target enforce write-bit checks in LocalFs even under root UID.
   let confined_write = fs.with_intercept(FsIntercept::allow(dir.url("").as_str(), FsPermissionSet::WRITE)).unwrap();
@@ -618,23 +627,9 @@ async fn local_confined_deep_nested_ops_and_symlink_containment() {
   }
 }
 
-async fn wait_until<F, Fut>(msg: &str, mut pred: F)
-where
-  F: FnMut() -> Fut,
-  Fut: std::future::Future<Output = bool>,
-{
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-  loop {
-    if pred().await {
-      return;
-    }
-    assert!(tokio::time::Instant::now() < deadline, "timed out waiting for async root watch invalidation: {msg}");
-    tokio::task::yield_now().await;
-  }
-}
-
 #[tokio::test]
 async fn cached_confinement_root_detects_unlink_swap_and_symlink_replacement() {
+  let _hub_guard = watch_hub_lock().read().await;
   let parent = TestDir::new("conf-root-lifecycle");
   let outside = TestDir::new("conf-root-outside");
   outside.write("secret.txt", "outside-secret");
@@ -693,6 +688,7 @@ async fn local_trailing_slash_symlink_remove_and_rename_do_not_mutate_target() {
 
 #[tokio::test]
 async fn local_root_rotation_cache_eviction_and_confined_symlink_loops() {
+  let _hub_guard = watch_hub_lock().read().await;
   let parent = TestDir::new("root-rotate");
   parent.write("root/file.txt", "gen1");
   parent.write("staging/file.txt", "gen2");
@@ -761,6 +757,7 @@ async fn local_root_rotation_cache_eviction_and_confined_symlink_loops() {
 
 #[tokio::test]
 async fn root_cache_hit_reuse_and_deterministic_lru_eviction() {
+  let _hub_guard = watch_hub_lock().read().await;
   let root_dir = TestDir::new("root-cache-lru");
   let local = Arc::new(LocalFs::new());
   let shared = Fs::new();
@@ -1309,6 +1306,7 @@ async fn concurrent_shorter_non_atomic_write_leaves_zero_stale_tail_bytes() {
 
 #[tokio::test]
 async fn concurrent_root_cache_contention_and_rotation_liveness() {
+  let _hub_guard = watch_hub_lock().read().await;
   let parent = TestDir::new("root-cache-contention");
   let local = Arc::new(LocalFs::new());
   let shared = Fs::new();
@@ -1508,6 +1506,7 @@ fn safe_open_primitives_reject_traversal_symlinks_and_fifos() {
 #[cfg(unix)]
 #[tokio::test]
 async fn cached_root_ancestor_symlink_replacement_fails_closed() {
+  let _hub_guard = watch_hub_lock().read().await;
   use std::os::unix::fs::symlink;
   let dir = TestDir::new("cached-root-ancestor-symlink");
 
@@ -2014,6 +2013,7 @@ async fn local_open_if_match_with_create_on_missing_file_does_not_leak_empty_fil
 
 #[tokio::test]
 async fn confined_root_cache_invalidation_and_concurrent_multi_root_hits() {
+  let _hub_guard = watch_hub_lock().read().await;
   let (base, outside) = (TestDir::new("conf-cache-inval"), TestDir::new("conf-cache-out"));
   outside.write("data.txt", "outside-secret");
   base.write("parent/root/data.txt", "v1");
@@ -2245,10 +2245,10 @@ fn shared_atomic_nofollow_and_canonicalize_best_effort() {
     let sym_err = cordis_fs::write_file_atomic_nofollow(&sym, b"pwn", 0o600, "secret key", true).unwrap_err();
     assert!(sym_err.contains("refusing to overwrite symlink secret key"), "unexpected error: {sym_err}");
     assert_eq!(std::fs::read(&nested).unwrap(), b"v2");
-    assert!(cordis_fs::canonicalize_best_effort(&root.join("sub/./missing/tail.wasm")).unwrap().ends_with("sub/missing/tail.wasm"));
+    assert!(canonicalize_best_effort(&root.join("sub/./missing/tail.wasm")).unwrap().ends_with("sub/missing/tail.wasm"));
     let broken_link = root.join("sub/broken_link");
     std::os::unix::fs::symlink(root.join("sub/nonexistent"), &broken_link).unwrap();
-    assert!(cordis_fs::canonicalize_best_effort(&broken_link).is_none());
+    assert!(canonicalize_best_effort(&broken_link).is_none());
   }
   let dir_err = cordis_fs::write_file_atomic_nofollow(&root.join("sub"), b"x", 0o600, "secret key", true).unwrap_err();
   assert!(dir_err.contains("refusing to overwrite directory secret key"), "unexpected error: {dir_err}");
@@ -2462,6 +2462,7 @@ async fn walk_confined_local_matches_generic_fs_walk() {
 
 #[test]
 fn local_watch_and_watch_path_enforce_policy_confinement_fail_closed() {
+  let _hub_guard = watch_hub_lock().blocking_read();
   let allowed = TestDir::new("watch-pol-allowed");
   let outside = TestDir::new("watch-pol-outside");
   allowed.write("ok.txt", "ok");
@@ -2514,7 +2515,7 @@ fn local_watch_and_watch_path_enforce_policy_confinement_fail_closed() {
     (&outside_missing_url, outside.join("does-not-exist.txt"), &watch_pol, "watch_path outside missing"),
     (&allowed_dir_url, allowed.path().to_path_buf(), &read_only_pol, "watch_path missing WATCH"),
   ] {
-    let err = match watch_path(mk_watcher(url, Some(Arc::clone(pol))), path) {
+    let err = match watch_path(&mk_watcher(url, Some(Arc::clone(pol))), path) {
       Ok(dispose) => {
         dispose();
         panic!("expected InterceptDenied for {label}");
@@ -2545,7 +2546,7 @@ fn local_watch_and_watch_path_enforce_policy_confinement_fail_closed() {
       assert_eq!(res_err.code, FsErrorCode::InterceptDenied, "resolve non-file-path: {res_err}");
     }
 
-    let wp_err = match watch_path(mk_watcher(&host_url, Some(Arc::clone(&host_pol))), outside.join("secret.txt")) {
+    let wp_err = match watch_path(&mk_watcher(&host_url, Some(Arc::clone(&host_pol))), outside.join("secret.txt")) {
       Ok(dispose) => {
         dispose();
         panic!("expected InterceptDenied for watch_path with non-file-path rule prefix");
@@ -2561,7 +2562,7 @@ fn local_watch_and_watch_path_enforce_policy_confinement_fail_closed() {
     d1();
     let d2 = confined.watch(mk_watcher(&allowed_dir_url, pol.clone())).unwrap();
     d2();
-    let d3 = watch_path(mk_watcher(&allowed_dir_url, pol.clone()), allowed.path().to_path_buf()).unwrap();
+    let d3 = watch_path(&mk_watcher(&allowed_dir_url, pol.clone()), allowed.path().to_path_buf()).unwrap();
     d3();
     assert!(local.resolve_watch_url_with_policy(&allowed_file_url, pol.as_deref()).unwrap().is_ok());
   }
@@ -2571,7 +2572,7 @@ fn local_watch_and_watch_path_enforce_policy_confinement_fail_closed() {
   for pol in [Arc::clone(&unrestricted_pol), Arc::clone(&scheme_pol)] {
     let d1 = local.watch(mk_watcher(&outside_dir_url, Some(Arc::clone(&pol)))).unwrap();
     d1();
-    let d2 = watch_path(mk_watcher(&outside_dir_url, Some(Arc::clone(&pol))), outside.path().to_path_buf()).unwrap();
+    let d2 = watch_path(&mk_watcher(&outside_dir_url, Some(Arc::clone(&pol))), outside.path().to_path_buf()).unwrap();
     d2();
     let err = match confined.watch(mk_watcher(&outside_dir_url, Some(pol))) {
       Ok(dispose) => {
@@ -3313,6 +3314,7 @@ async fn watcher_wait_ready_resolves_for_memory_local_error_and_dispose() {
 
 #[tokio::test]
 async fn pinned_confined_local_fs_invalidates_on_root_and_ancestor_mutations() {
+  let _hub_guard = watch_hub_lock().read().await;
   let parent = TestDir::new("pinned-conf-inval");
   let outside = TestDir::new("pinned-conf-outside");
   outside.write("data.txt", "outside-secret");
@@ -3347,6 +3349,7 @@ async fn pinned_confined_local_fs_invalidates_on_root_and_ancestor_mutations() {
   #[cfg(unix)]
   {
     parent.write("anc/root/data.txt", "v3");
+    wait_until("pinned recreated -> v3", || async { fs.read_text(&data_url).await.ok().as_deref() == Some("v3") }).await;
     assert_eq!(fs.read_text(&data_url).await.unwrap(), "v3");
     std::fs::remove_dir_all(&root_path).unwrap();
     parent.symlink(outside.path(), "anc/root");
@@ -3355,6 +3358,7 @@ async fn pinned_confined_local_fs_invalidates_on_root_and_ancestor_mutations() {
 
     std::fs::remove_file(&root_path).unwrap();
     parent.write("anc/root/data.txt", "v4");
+    wait_until("pinned recreated -> v4", || async { fs.read_text(&data_url).await.ok().as_deref() == Some("v4") }).await;
     assert_eq!(fs.read_text(&data_url).await.unwrap(), "v4");
     std::fs::rename(parent.join("anc"), parent.join("anc_moved")).unwrap();
     parent.symlink(parent.join("anc_moved"), "anc");
@@ -3378,6 +3382,7 @@ async fn pinned_confined_local_fs_invalidates_on_root_and_ancestor_mutations() {
 
 #[tokio::test]
 async fn confined_root_handles_queue_overflow_burst_and_cleans_up_watches() {
+  let _hub_guard = watch_hub_lock().read().await;
   // 1. Real inotify queue overflow burst (> max_queued_events) falls back cleanly to dir_is_live.
   {
     let base = TestDir::new("watcher-overflow-rotate");
@@ -3990,6 +3995,7 @@ async fn temp_file_cross_device_persist_and_noclobber_staging_sync_mode_and_clea
 #[cfg(unix)]
 #[tokio::test]
 async fn pinned_root_concurrent_cold_start_and_over_256_eviction_detects_root_swap() {
+  let _hub_guard = watch_hub_lock().read().await;
   use futures_util::future::join_all;
 
   // 1. Concurrent cold-start opens on a pinned LocalFs::confined root must not detach the OnceLock winner.
@@ -4090,7 +4096,7 @@ async fn watcher_confined_root_refresh_detects_swap_after_cache_eviction_detache
 
 #[cfg(unix)]
 struct RestorePermGuard {
-  path: std::path::PathBuf,
+  path: PathBuf,
   mode: u32,
 }
 #[cfg(unix)]
@@ -4105,7 +4111,6 @@ impl Drop for RestorePermGuard {
 #[tokio::test]
 async fn local_walk_and_glob_continue_on_unreadable_subdir_with_exact_url() {
   use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-  use std::os::unix::process::CommandExt as _;
 
   let dir = TestDir::new("walk-unreadable");
   dir.write("root.txt", "root");
@@ -4114,16 +4119,7 @@ async fn local_walk_and_glob_continue_on_unreadable_subdir_with_exact_url() {
   dir.write("c_good/ok2.txt", "ok2");
   let denied_dir = dir.join("b_denied");
   if std::fs::metadata(&denied_dir).unwrap().uid() == 0 {
-    if std::env::var_os("CORDIS_FS_DROPPED_UID").is_none() {
-      let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "local_and_security::local_walk_and_glob_continue_on_unreadable_subdir_with_exact_url", "--nocapture"])
-        .env("CORDIS_FS_DROPPED_UID", "1")
-        .uid(65534)
-        .gid(65534)
-        .output()
-        .expect("spawn unprivileged UID 65534 probe");
-      assert!(output.status.success(), "unprivileged probe failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    }
+    run_unprivileged_self_test("local_and_security::local_walk_and_glob_continue_on_unreadable_subdir_with_exact_url");
     return;
   }
   std::fs::set_permissions(&denied_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -4375,4 +4371,73 @@ async fn local_temp_file_builder_suffix_permissions_and_keep() {
   }
   drop(td);
   assert!(td_path.exists(), "keep(true) must preserve local temp dir on drop");
+}
+
+#[tokio::test]
+async fn path_confinement_helper_boundaries() {
+  // 1. normalize_confined_rel_path boundaries: empty, CurDir, internal ParentDir, exact pop-to-empty, escapes, absolute.
+  assert_eq!(normalize_confined_rel_path(Path::new("")), Some(PathBuf::new()));
+  assert_eq!(normalize_confined_rel_path(Path::new(".")), Some(PathBuf::new()));
+  assert_eq!(normalize_confined_rel_path(Path::new("./a/./b/../c")), Some(PathBuf::from("a/c")));
+  assert_eq!(normalize_confined_rel_path(Path::new("a/b/../..")), Some(PathBuf::new()));
+  for escaping in ["..", "../a", "a/../..", "a/b/../../../c", "/abs", "/abs/path"] {
+    assert_eq!(normalize_confined_rel_path(Path::new(escaping)), None, "expected None for {escaping:?}");
+  }
+
+  // 2. has_traversal_or_abs boundaries.
+  for bad in ["..", "../x", "a/../b", "a/b/..", "/", "/abs", "/a/b"] {
+    assert!(has_traversal_or_abs(Path::new(bad)), "expected traversal/abs for {bad:?}");
+  }
+  for ok in ["", ".", "./a", "a/b.txt", "a/..hidden", "a/file..name"] {
+    assert!(!has_traversal_or_abs(Path::new(ok)), "expected safe relative path for {ok:?}");
+  }
+
+  // 3. non_empty_parent, parent_dir_or_dot, resolve_relative_path boundaries.
+  assert_eq!(non_empty_parent(Path::new("")), None);
+  assert_eq!(non_empty_parent(Path::new("file.txt")), None);
+  assert_eq!(non_empty_parent(Path::new("dir/file.txt")), Some(Path::new("dir")));
+  assert_eq!(parent_dir_or_dot(Path::new("file.txt")), Path::new("."));
+  assert_eq!(parent_dir_or_dot(Path::new("dir/file.txt")), Path::new("dir"));
+  assert_eq!(resolve_relative_path(Path::new("/base"), "rel/a.txt"), PathBuf::from("/base/rel/a.txt"));
+  assert_eq!(resolve_relative_path(Path::new("/base"), "/abs/a.txt"), PathBuf::from("/abs/a.txt"));
+
+  // 4. canonicalize_confined & canonicalize_under_canon_root: allow_equal, sibling prefix collision, missing base/target, symlink escape.
+  let parent = TestDir::new("confine-boundaries");
+  let base = parent.mkdir("root");
+  let sibling = parent.mkdir("root2");
+  let inside = parent.write("root/sub/ok.txt", "ok");
+  let sibling_file = parent.write("root2/evil.txt", "evil");
+
+  assert_eq!(canonicalize_confined(&base, &inside, false).unwrap(), std::fs::canonicalize(&inside).unwrap());
+  assert_eq!(canonicalize_confined(&base, &base, true).unwrap(), std::fs::canonicalize(&base).unwrap());
+  assert!(matches!(canonicalize_confined(&base, &base, false), Err(ConfineError::Escapes)));
+  assert!(matches!(canonicalize_confined(&base, &sibling, true), Err(ConfineError::Escapes)));
+  assert!(matches!(canonicalize_confined(&base, &sibling_file, true), Err(ConfineError::Escapes)));
+  assert!(matches!(canonicalize_confined(&parent.join("missing-base"), &inside, true), Err(ConfineError::BaseIo(_))));
+  assert!(matches!(canonicalize_confined(&base, &parent.join("root/missing.txt"), true), Err(ConfineError::TargetIo(_))));
+
+  let canon_base = std::fs::canonicalize(&base).unwrap();
+  assert!(matches!(canonicalize_under_canon_root(&canon_base, &base, false), Err(ConfineError::Escapes)));
+  assert_eq!(canonicalize_under_canon_root(&canon_base, &base, true).unwrap(), canon_base);
+
+  #[cfg(unix)]
+  {
+    let esc_link = parent.symlink(&sibling_file, "root/esc.txt");
+    assert!(matches!(canonicalize_confined(&base, &esc_link, true), Err(ConfineError::Escapes)));
+    let dangling = parent.symlink(parent.join("root2/nonexistent.txt"), "root/dangling.txt");
+    assert_eq!(canonicalize_best_effort(&dangling), None);
+  }
+
+  // 5. canonicalize_best_effort for existing & non-existing nested descendant.
+  let missing_nested = base.join("new_dir/./leaf.txt");
+  assert_eq!(canonicalize_best_effort(&missing_nested), Some(canon_base.join("new_dir/leaf.txt")));
+
+  // 6. LocalFs rejects null bytes (%00) in URLs rather than accessing truncated OS paths.
+  let fs = confined_local_fs(&parent.url("root/"), FsPermissionSet::ALL);
+  let nul_url = Url::parse(&format!("{}bad%00name.txt", parent.url("root/"))).unwrap();
+  for err in [fs.stat(&nul_url).await.unwrap_err(), fs.read_bytes(&nul_url).await.unwrap_err(), fs.write_file(&nul_url, "nope").await.unwrap_err()] {
+    assert!(matches!(err.code, FsErrorCode::InvalidPath | FsErrorCode::Unknown), "unexpected error code for NUL URL: {err:?}");
+    let msg = err.message.to_ascii_lowercase();
+    assert!(msg.contains("nul") || msg.contains("invalid argument") || msg.contains("invalid file url"), "unexpected error message for NUL URL: {}", err.message);
+  }
 }

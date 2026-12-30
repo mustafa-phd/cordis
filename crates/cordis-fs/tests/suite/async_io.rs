@@ -12,7 +12,7 @@ use std::io::{ErrorKind, SeekFrom};
 use std::sync::Arc;
 
 #[cfg(any(feature = "memory", feature = "local"))]
-fn assert_io_err(err: std::io::Error, kind: ErrorKind, code: FsErrorCode) {
+fn assert_io_err(err: &std::io::Error, kind: ErrorKind, code: FsErrorCode) {
   assert_eq!(err.kind(), kind, "unexpected io::ErrorKind: {err:?}");
   let inner = err.get_ref().and_then(|e| e.downcast_ref::<FsError>()).expect("expected inner FsError payload");
   assert_eq!(inner.code, code, "unexpected inner FsErrorCode: {inner:?}");
@@ -83,12 +83,12 @@ async fn assert_opened_file_async_io(fs: &Fs, base: &str) {
   assert!(f.is_closed());
   assert!(cloned.is_closed());
   f.close().await.unwrap();
-  assert_io_err(f.read(&mut [0u8; 1]).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
-  assert_io_err(f.write(b"x").await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
-  assert_io_err(f.flush().await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
-  assert_io_err(f.seek(SeekFrom::Start(0)).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
-  assert_io_err(f.seek(SeekFrom::Current(0)).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
-  assert_io_err(f.seek(SeekFrom::End(0)).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
+  assert_io_err(&f.read(&mut [0u8; 1]).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
+  assert_io_err(&f.write(b"x").await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
+  assert_io_err(&f.flush().await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
+  assert_io_err(&f.seek(SeekFrom::Start(0)).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
+  assert_io_err(&f.seek(SeekFrom::Current(0)).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
+  assert_io_err(&f.seek(SeekFrom::End(0)).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
 
   // BufWriter + BufReader + AsyncBufReadExt::lines.
   let lines_url = format!("{base}lines.txt");
@@ -123,13 +123,13 @@ async fn assert_opened_file_async_io(fs: &Fs, base: &str) {
 
   // Read-only and write-only permission violations.
   let mut ro = fs.open(lines_url.as_str(), OpenOptions::new().read(true)).await.unwrap();
-  assert_io_err(ro.write(b"nope").await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
-  assert_io_err(ro.write(b"").await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
+  assert_io_err(&ro.write(b"nope").await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
+  assert_io_err(&ro.write(b"").await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
   ro.close().await.unwrap();
 
   let mut wo = fs.open(lines_url.as_str(), OpenOptions::new().write(true)).await.unwrap();
-  assert_io_err(wo.read(&mut [0u8; 4]).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
-  assert_io_err(wo.read(&mut []).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
+  assert_io_err(&wo.read(&mut [0u8; 4]).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
+  assert_io_err(&wo.read(&mut []).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
   wo.close().await.unwrap();
 
   // Append mode: writes always append to EOF and keep cursor coherent.
@@ -831,15 +831,15 @@ async fn assert_opened_file_vectored_io(fs: &Fs, base: &str) {
   let mut ro = fs.open(url.as_str(), OpenOptions::new().read(true)).await.unwrap();
   assert_eq!(ro.write_vectored_at(0, &[IoSlice::new(b"x")]).await.unwrap_err().code, FsErrorCode::PermissionDenied);
   assert_eq!(ro.write_vectored_at(0, &[]).await.unwrap_err().code, FsErrorCode::PermissionDenied);
-  assert_io_err(ro.write_vectored(&[IoSlice::new(b"x")]).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
-  assert_io_err(ro.write_vectored(&[]).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
+  assert_io_err(&ro.write_vectored(&[IoSlice::new(b"x")]).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
+  assert_io_err(&ro.write_vectored(&[]).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
   ro.close().await.unwrap();
 
   let mut wo = fs.open(url.as_str(), OpenOptions::new().write(true)).await.unwrap();
   assert_eq!(wo.read_vectored_at(0, &mut [IoSliceMut::new(&mut [0u8; 2])]).await.unwrap_err().code, FsErrorCode::PermissionDenied);
   assert_eq!(wo.read_vectored_at(0, &mut []).await.unwrap_err().code, FsErrorCode::PermissionDenied);
-  assert_io_err(wo.read_vectored(&mut [IoSliceMut::new(&mut [0u8; 2])]).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
-  assert_io_err(wo.read_vectored(&mut []).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
+  assert_io_err(&wo.read_vectored(&mut [IoSliceMut::new(&mut [0u8; 2])]).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
+  assert_io_err(&wo.read_vectored(&mut []).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
   wo.close().await.unwrap();
 
   // Closed handle checks (including empty slice arrays).
@@ -848,10 +848,10 @@ async fn assert_opened_file_vectored_io(fs: &Fs, base: &str) {
   assert_eq!(f.read_vectored_at(0, &mut []).await.unwrap_err().code, FsErrorCode::InvalidPath);
   assert_eq!(f.write_vectored_at(0, &[IoSlice::new(b"x")]).await.unwrap_err().code, FsErrorCode::InvalidPath);
   assert_eq!(f.write_vectored_at(0, &[]).await.unwrap_err().code, FsErrorCode::InvalidPath);
-  assert_io_err(f.read_vectored(&mut [IoSliceMut::new(&mut [0u8; 2])]).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
-  assert_io_err(f.read_vectored(&mut []).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
-  assert_io_err(f.write_vectored(&[IoSlice::new(b"x")]).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
-  assert_io_err(f.write_vectored(&[]).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
+  assert_io_err(&f.read_vectored(&mut [IoSliceMut::new(&mut [0u8; 2])]).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
+  assert_io_err(&f.read_vectored(&mut []).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
+  assert_io_err(&f.write_vectored(&[IoSlice::new(b"x")]).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
+  assert_io_err(&f.write_vectored(&[]).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
 }
 
 #[cfg(feature = "memory")]

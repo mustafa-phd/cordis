@@ -74,12 +74,13 @@ impl CompiledWatchFilter {
       let (mut base_len, mut base) = (0usize, String::new());
       for &s in &segs {
         let mut sc = cost;
-        let lit = match s.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'*' | b'?' | b'[')) {
-          false => std::borrow::Cow::Borrowed(s),
-          true => match scan_glob(s, s, false, &mut sc) {
+        let lit = if s.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'*' | b'?' | b'[')) {
+          match scan_glob(s, s, false, &mut sc) {
             Ok(ScannedGlob::Literal(l)) => std::borrow::Cow::Owned(l),
             _ => break,
-          },
+          }
+        } else {
+          std::borrow::Cow::Borrowed(s)
         };
         (!base.is_empty()).then(|| base.push('/'));
         base.push_str(&lit);

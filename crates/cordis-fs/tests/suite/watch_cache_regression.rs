@@ -1,39 +1,9 @@
-#![forbid(unsafe_code)]
-#![cfg(all(not(target_arch = "wasm32"), feature = "local"))]
-
-#[path = "../../../tests/common_temp_dir.rs"]
-mod common_temp_dir;
-
-use common_temp_dir::TempDir;
+use crate::common::{dir_url, file_url, wait_until, watch_hub_lock};
+use crate::common_temp_dir::TempDir;
 use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, LocalFs};
-use std::future::Future;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
-use url::Url;
-
-async fn wait_until<F, Fut>(msg: &str, mut pred: F)
-where
-  F: FnMut() -> Fut,
-  Fut: Future<Output = bool>,
-{
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-  loop {
-    if pred().await {
-      return;
-    }
-    assert!(tokio::time::Instant::now() < deadline, "timed out waiting for async root watch invalidation: {msg}");
-    tokio::task::yield_now().await;
-  }
-}
-
-fn file_url(p: &Path) -> Url {
-  Url::from_file_path(p).unwrap()
-}
-
-fn dir_url(p: &Path) -> Url {
-  Url::from_directory_path(p).unwrap()
-}
 
 #[cfg(target_os = "linux")]
 fn count_open_fds_matching(prefix: &Path) -> usize {
@@ -43,6 +13,7 @@ fn count_open_fds_matching(prefix: &Path) -> usize {
 
 #[tokio::test]
 async fn pinned_root_cache_recovers_after_invalidation_and_drops_evicted_fds() {
+  let _hub_guard = watch_hub_lock().read().await;
   let base = TempDir::new_canonical("fs-pinned-arc-swap");
   let root = base.join("root");
   std::fs::create_dir_all(&root).unwrap();
@@ -103,6 +74,7 @@ async fn pinned_root_cache_recovers_after_invalidation_and_drops_evicted_fds() {
 #[cfg(unix)]
 #[tokio::test]
 async fn shared_parent_recreated_root_detects_subsequent_ancestor_symlink_swap() {
+  let _hub_guard = watch_hub_lock().read().await;
   use std::os::unix::fs::symlink;
 
   let base = TempDir::new_canonical("fs-shared-parent-swap");
@@ -147,6 +119,7 @@ async fn shared_parent_recreated_root_detects_subsequent_ancestor_symlink_swap()
 #[cfg(unix)]
 #[tokio::test]
 async fn untouched_sibling_root_evicts_stale_handle_after_ancestor_rename() {
+  let _hub_guard = watch_hub_lock().read().await;
   use std::os::unix::fs::symlink;
 
   let base = TempDir::new_canonical("fs-sibling-evict");
@@ -183,6 +156,7 @@ async fn untouched_sibling_root_evicts_stale_handle_after_ancestor_rename() {
 #[cfg(unix)]
 #[tokio::test]
 async fn healthy_sibling_mutations_keep_parent_watch_live_and_detect_later_swap() {
+  let _hub_guard = watch_hub_lock().read().await;
   use std::os::unix::fs::symlink;
 
   let base = TempDir::new_canonical("fs-healthy-sibling");
@@ -221,6 +195,7 @@ async fn healthy_sibling_mutations_keep_parent_watch_live_and_detect_later_swap(
 
 #[tokio::test]
 async fn pinned_root_cache_concurrent_reads_and_invalidations_recover_cleanly() {
+  let _hub_guard = watch_hub_lock().read().await;
   use std::sync::atomic::{AtomicBool, Ordering};
 
   let base = TempDir::new_canonical("fs-pinned-concurrent-race");
@@ -285,6 +260,7 @@ async fn pinned_root_cache_concurrent_reads_and_invalidations_recover_cleanly() 
 #[cfg(unix)]
 #[tokio::test]
 async fn concurrent_confined_reads_and_eviction_churn_never_resurrect_detached_watch() {
+  let _hub_guard = watch_hub_lock().read().await;
   use std::os::unix::fs::symlink;
   use std::sync::atomic::{AtomicBool, Ordering};
 

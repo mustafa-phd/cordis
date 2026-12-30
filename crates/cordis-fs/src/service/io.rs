@@ -255,7 +255,10 @@ impl Fs {
   }
   pub fn with_intercept(&self, intercept: FsIntercept) -> FsResult<Fs> {
     let base_url = intercept.base_url().map(|u| norm_base(u.clone())).transpose()?.or_else(|| self.base_url.clone());
-    let merged = self.policy.as_ref().map_or(intercept.clone(), |e| e.intercept().intersect(&intercept));
+    let merged = match self.policy.as_ref() {
+      Some(e) => e.intercept().intersect(&intercept),
+      None => intercept,
+    };
     let policy = (!merged.is_unrestricted()).then(|| FsPolicy::compile(merged).map(Arc::new)).transpose()?;
     Ok(Self { inner: Arc::clone(&self.inner), base_url, policy })
   }

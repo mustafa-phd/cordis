@@ -9,7 +9,7 @@ use std::fmt;
 use url::Url;
 
 pub(super) const DEFAULT_TEMP_RAND_BYTES: usize = 6;
-pub(super) const MAX_TEMP_RAND_BYTES: usize = 64;
+const MAX_TEMP_RAND_BYTES: usize = 64;
 
 /// Builder for creating temporary files or directories via [`Fs`] or [`TempDir`]
 /// with customizable prefix, suffix, random byte length, Unix permissions, and
@@ -293,7 +293,7 @@ impl TempFile {
       Err(error) => return Err(PersistError { error, file: self }),
     };
     let src_mode = match self.0.fs.lstat(&self.0.url).await {
-      Ok(st) => st.mode.map(|m| m & 0o7777).unwrap_or(0o600),
+      Ok(st) => st.mode.map_or(0o600, |m| m & 0o7777),
       Err(e) if e.code == FsErrorCode::NotSupported => 0o600,
       Err(error) => return Err(PersistError { error, file: self }),
     };

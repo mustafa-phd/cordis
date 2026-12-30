@@ -248,7 +248,7 @@ impl MemoryFs {
       f(store, root.as_ref(), key, trail, hw)
     })
   }
-  pub(super) fn apply_write(&self, url: Url, incoming: Vec<u8>, opts: WriteOptions) -> FsResult<WriteResult> {
+  pub(super) fn apply_write(&self, url: Url, incoming: Vec<u8>, opts: &WriteOptions) -> FsResult<WriteResult> {
     let (mut incoming, has_im) = (Some(incoming), opts.if_match.is_some());
     if let Some((key, trail)) = fast_key(&url) {
       check_file_target(trail, key.is_empty(), has_im, &url)?;
@@ -258,7 +258,7 @@ impl MemoryFs {
         }
         let now = now_millis();
         store.ensure_root(now);
-        self.write_in_store(store, (root, key, &url), &mut incoming, &opts, (now, hw)).map(|(r, p)| (Some(r), p))
+        self.write_in_store(store, (root, key, &url), &mut incoming, opts, (now, hw)).map(|(r, p)| (Some(r), p))
       })? {
         return Ok(res);
       }
@@ -271,7 +271,7 @@ impl MemoryFs {
       let (key, _) = st.resolve(&loc.root, &loc.segs, &loc.url, if opts.exclusive { NO_FOLLOW_MISS } else { FOLLOW_MISS }).map_err(|e| map_not_found_im(e, has_im, &loc.url))?;
       check_file_target(false, key.is_empty(), has_im, &loc.url)?;
       let store = st.roots.get_mut(&loc.root).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
-      self.write_in_store(store, (&loc.root, &key, &loc.url), &mut incoming, &opts, (now, hw))
+      self.write_in_store(store, (&loc.root, &key, &loc.url), &mut incoming, opts, (now, hw))
     })
   }
   pub(super) fn fast_stat_in(store: Option<&RootStore>, key: &str, trail: bool, url: &Url) -> Option<FsResult<crate::ResolveAndStatResult>> {
