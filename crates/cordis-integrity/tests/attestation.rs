@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 
 use cordis_integrity::{
-  DsseEnvelope, DsseSignature, IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_V1_TYPE, InTotoStatement, IntegrityError, KeyRoles, MAX_DSSE_ENVELOPE_BYTES, MAX_DSSE_PAYLOAD_BYTES, MAX_DSSE_SIGNATURES,
-  MAX_IN_TOTO_SUBJECTS, MlDsa65Keypair, ResourceDescriptor, SLSA_PROVENANCE_V1_PREDICATE_TYPE, SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder, SlsaProvenanceV1, SlsaRunDetails, TrustStore,
-  blake3_hash, dsse_pae,
+  AttestationValue, DsseEnvelope, DsseSignature, IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_V1_TYPE, InTotoStatement, IntegrityError, KeyRoles, MAX_ATTESTATION_VALUE_DEPTH, MAX_DSSE_ENVELOPE_BYTES,
+  MAX_DSSE_PAYLOAD_BYTES, MAX_DSSE_SIGNATURES, MAX_IN_TOTO_SUBJECTS, MAX_SLSA_PARAMETER_ENTRIES, MAX_SLSA_PARAMETER_KEY_BYTES, MAX_SLSA_PARAMETERS_BYTES, MlDsa65Keypair, ResourceDescriptor,
+  SLSA_PROVENANCE_V1_PREDICATE_TYPE, SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder, SlsaProvenanceV1, SlsaRunDetails, TrustStore, blake3_hash, dsse_pae,
 };
 
 fn kp(seed: u8) -> MlDsa65Keypair {
@@ -24,8 +24,8 @@ fn sample_slsa_statement(artifact_bytes: &[u8]) -> InTotoStatement<SlsaProvenanc
   let provenance = SlsaProvenanceV1 {
     build_definition: SlsaBuildDefinition {
       build_type: "https://cordis.dev/build/wasm-plugin/v1".to_owned(),
-      external_parameters: serde_json::json!({ "target": "wasm32-wasip2", "profile": "release" }),
-      internal_parameters: Some(serde_json::json!({ "deterministic": true })),
+      external_parameters: AttestationValue::try_from_json_object(serde_json::json!({ "target": "wasm32-wasip2", "profile": "release" })).unwrap(),
+      internal_parameters: Some(AttestationValue::try_from_json_object(serde_json::json!({ "deterministic": true })).unwrap()),
       resolved_dependencies: vec![ResourceDescriptor {
         name: Some("Cargo.lock".to_owned()),
         uri: Some("git+https://github.com/mustafa-phd/cordis@refs/heads/main".to_owned()),
@@ -361,8 +361,8 @@ fn slsa_provenance_v1_policy_enforcement_and_typed_decoding() {
     .allow_builder("https://cordis.dev/builders/ci/v1")
     .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
     .require_source_uri("git+https://github.com/mustafa-phd/cordis@refs/heads/main")
-    .require_external_parameter("target", serde_json::json!("wasm32-wasip2"))
-    .require_external_parameter("profile", serde_json::json!("release"));
+    .require_external_parameter("target", "wasm32-wasip2")
+    .require_external_parameter("profile", "release");
 
   let (kid, verified_stmt) = verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
   assert_eq!(kid, signer.public_key().key_id());
@@ -387,7 +387,7 @@ fn slsa_provenance_v1_policy_enforcement_and_typed_decoding() {
   assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, None, artifact, &bad_uri_policy), Err(IntegrityError::PolicyViolation(_))));
 
   // Mismatched externalParameters rejected with PolicyViolation.
-  let bad_ext_policy = SlsaProvenancePolicy::new().require_external_parameter("profile", serde_json::json!("debug"));
+  let bad_ext_policy = SlsaProvenancePolicy::new().require_external_parameter("profile", "debug");
   assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, None, artifact, &bad_ext_policy), Err(IntegrityError::PolicyViolation(_))));
 
   #[cfg(feature = "ledger")]
@@ -635,7 +635,7 @@ fn slsa_v1_descriptor_and_builder_dependencies_roundtrip_and_compat() {
 
   let postcard_annotated = ResourceDescriptor {
     uri: Some("git+https://github.com/mustafa-phd/cordis@main".to_owned()),
-    annotations: Some(BTreeMap::from([("channel".to_owned(), serde_json::json!("stable")), ("build".to_owned(), serde_json::json!(42))])),
+    annotations: Some(BTreeMap::from([("channel".to_owned(), AttestationValue::from("stable")), ("build".to_owned(), AttestationValue::from(42u64))])),
     ..ResourceDescriptor::default()
   };
   let encoded_ann = encode_postcard(&postcard_annotated).unwrap();
@@ -714,23 +714,24 @@ fn slsa_v1_split_descriptor_validation_and_bounds() {
   assert!(matches!(long_dl.validate_descriptor(), Err(IntegrityError::LimitExceeded { kind: "in-toto descriptor downloadLocation bytes", .. })));
 
   // Annotations count, key bounds, and serialized byte bounds enforced.
-  let too_many_ann: BTreeMap<String, serde_json::Value> = (0..=MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS).map(|i| (format!("k{i}"), serde_json::json!(i))).collect();
+  let too_many_ann: BTreeMap<String, AttestationValue> = (0..=MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS).map(|i| (format!("k{i}"), AttestationValue::from(i))).collect();
   let over_ann_count = ResourceDescriptor { uri: Some("https://example.com/x".to_owned()), annotations: Some(too_many_ann), ..ResourceDescriptor::default() };
   assert!(matches!(over_ann_count.validate_descriptor(), Err(IntegrityError::LimitExceeded { kind: "in-toto descriptor annotations", .. })));
 
-  let empty_ann_key = ResourceDescriptor { uri: Some("https://example.com/x".to_owned()), annotations: Some(BTreeMap::from([(String::new(), serde_json::json!(1))])), ..ResourceDescriptor::default() };
+  let empty_ann_key =
+    ResourceDescriptor { uri: Some("https://example.com/x".to_owned()), annotations: Some(BTreeMap::from([(String::new(), AttestationValue::from(1))])), ..ResourceDescriptor::default() };
   assert!(matches!(empty_ann_key.validate_descriptor(), Err(IntegrityError::Serialization(_))));
 
   let long_ann_key = ResourceDescriptor {
     uri: Some("https://example.com/x".to_owned()),
-    annotations: Some(BTreeMap::from([("k".repeat(MAX_IN_TOTO_DESCRIPTOR_ANNOTATION_KEY_BYTES + 1), serde_json::json!(1))])),
+    annotations: Some(BTreeMap::from([("k".repeat(MAX_IN_TOTO_DESCRIPTOR_ANNOTATION_KEY_BYTES + 1), AttestationValue::from(1))])),
     ..ResourceDescriptor::default()
   };
   assert!(matches!(long_ann_key.validate_descriptor(), Err(IntegrityError::LimitExceeded { kind: "in-toto descriptor annotation key bytes", .. })));
 
   let huge_ann_val = ResourceDescriptor {
     uri: Some("https://example.com/x".to_owned()),
-    annotations: Some(BTreeMap::from([("blob".to_owned(), serde_json::json!("x".repeat(MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES + 1)))])),
+    annotations: Some(BTreeMap::from([("blob".to_owned(), AttestationValue::from("x".repeat(MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES + 1)))])),
     ..ResourceDescriptor::default()
   };
   assert!(matches!(huge_ann_val.validate_descriptor(), Err(IntegrityError::LimitExceeded { kind: "in-toto descriptor annotations bytes", .. })));
@@ -939,7 +940,7 @@ fn slsa_provenance_v1_validates_builder_version_and_metadata_bounds_and_rfc3339(
 fn slsa_v1_postcard_binary_tagged_roundtrip_without_embedded_json() {
   use cordis_integrity::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits, encode_postcard_bounded};
 
-  let complex_json = serde_json::json!({
+  let complex_map = AttestationValue::try_from_json_object(serde_json::json!({
     "nullVal": null,
     "boolTrue": true,
     "boolFalse": false,
@@ -949,7 +950,8 @@ fn slsa_v1_postcard_binary_tagged_roundtrip_without_embedded_json() {
     "text": "cordis-slsa",
     "nestedArr": [1, -2, "three", true, null, { "k": "v" }],
     "nestedObj": { "a": [10, 20], "b": { "c": false } }
-  });
+  }))
+  .unwrap();
 
   // ResourceDescriptor with rich annotations round-trips via bounded postcard with no embedded JSON string.
   let rd = ResourceDescriptor {
@@ -959,7 +961,7 @@ fn slsa_v1_postcard_binary_tagged_roundtrip_without_embedded_json() {
     download_location: Some("https://releases.cordis.dev/plugin.wasm".to_owned()),
     media_type: Some("application/wasm".to_owned()),
     content: Some("aGVsbG8=".to_owned()),
-    annotations: Some(BTreeMap::from([("meta".to_owned(), complex_json.clone()), ("flag".to_owned(), serde_json::json!(true))])),
+    annotations: Some(BTreeMap::from([("meta".to_owned(), AttestationValue::Object(complex_map.clone())), ("flag".to_owned(), AttestationValue::Bool(true))])),
   };
   let rd_bytes = encode_postcard_bounded(&rd, DEFAULT_MAX_POSTCARD_BYTES).unwrap();
   assert!(!rd_bytes.windows(2).any(|w| w == b"{\""), "ResourceDescriptor postcard encoding must not embed JSON strings");
@@ -969,8 +971,8 @@ fn slsa_v1_postcard_binary_tagged_roundtrip_without_embedded_json() {
   // SlsaBuildDefinition with populated and omitted optional fields round-trips via bounded postcard.
   let build_def = SlsaBuildDefinition {
     build_type: "https://cordis.dev/build/wasm-plugin/v1".to_owned(),
-    external_parameters: complex_json.clone(),
-    internal_parameters: Some(serde_json::json!({ "runner": "hermetic", "retries": 0 })),
+    external_parameters: complex_map,
+    internal_parameters: Some(AttestationValue::try_from_json_object(serde_json::json!({ "runner": "hermetic", "retries": 0 })).unwrap()),
     resolved_dependencies: vec![rd.clone()],
   };
   let bd_bytes = encode_postcard_bounded(&build_def, DEFAULT_MAX_POSTCARD_BYTES).unwrap();
@@ -979,7 +981,7 @@ fn slsa_v1_postcard_binary_tagged_roundtrip_without_embedded_json() {
   assert_eq!(bd_decoded, build_def);
 
   let minimal_build_def =
-    SlsaBuildDefinition { build_type: "https://cordis.dev/build/minimal/v1".to_owned(), external_parameters: serde_json::Value::Null, internal_parameters: None, resolved_dependencies: Vec::new() };
+    SlsaBuildDefinition { build_type: "https://cordis.dev/build/minimal/v1".to_owned(), external_parameters: BTreeMap::new(), internal_parameters: None, resolved_dependencies: Vec::new() };
   let min_bd_bytes = encode_postcard_bounded(&minimal_build_def, DEFAULT_MAX_POSTCARD_BYTES).unwrap();
   let min_bd_decoded: SlsaBuildDefinition = decode_postcard_with_limits(&min_bd_bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH).unwrap();
   assert_eq!(min_bd_decoded, minimal_build_def);
@@ -1005,4 +1007,146 @@ fn slsa_v1_postcard_binary_tagged_roundtrip_without_embedded_json() {
   // JSON round-trip remains untouched and human-readable.
   let json_val = serde_json::to_value(&build_def).unwrap();
   assert_eq!(serde_json::from_value::<SlsaBuildDefinition>(json_val).unwrap(), build_def);
+}
+
+#[test]
+fn attestation_value_strict_numerics_slsa_bounds_and_dsse_base64() {
+  use cordis_integrity::{InTotoPredicate, decode_postcard, encode_postcard};
+
+  // 1. Non-finite floats fail in TryFrom, JSON/postcard serialization, postcard deserialization, and validation.
+  for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    assert!(matches!(AttestationValue::try_from(bad), Err(IntegrityError::Serialization(_))));
+    let v = AttestationValue::Float(bad);
+    assert!(serde_json::to_string(&v).is_err());
+    assert!(encode_postcard(&v).is_err());
+    assert!(serde_json::Value::try_from(v.clone()).is_err());
+    // Crafted raw postcard bytes for Float(bad): variant tag 4 + little-endian f64 bytes.
+    let mut raw = vec![4u8];
+    raw.extend_from_slice(&bad.to_le_bytes());
+    assert!(decode_postcard::<AttestationValue>(&raw).is_err());
+  }
+
+  // Int/Uint cross-equality and JSON conversion round-trip.
+  assert_eq!(AttestationValue::Int(42), AttestationValue::Uint(42));
+  assert_ne!(AttestationValue::Int(-1), AttestationValue::Uint(1));
+  let orig = serde_json::json!({ "a": 1, "b": -5, "c": 2.5, "d": [true, null, "ok"] });
+  let av = AttestationValue::try_from(orig.clone()).unwrap();
+  assert_eq!(serde_json::Value::try_from(av.clone()).unwrap(), orig);
+  assert_eq!(decode_postcard::<AttestationValue>(&encode_postcard(&av).unwrap()).unwrap(), av);
+
+  // 2. Non-object externalParameters rejected at JSON deserialization.
+  for non_obj in
+    [r#"{"buildType":"https://x/v1","externalParameters":null}"#, r#"{"buildType":"https://x/v1","externalParameters":[1,2]}"#, r#"{"buildType":"https://x/v1","externalParameters":"str"}"#]
+  {
+    assert!(serde_json::from_str::<SlsaBuildDefinition>(non_obj).is_err());
+  }
+
+  // 3. SLSA external_parameters & internal_parameters bounds (entries, keys, depth, byte budget, non-finite float).
+  let base = sample_slsa_statement(b"slsa-param-bounds").predicate;
+
+  let mut too_many_ext = base.clone();
+  too_many_ext.build_definition.external_parameters = (0..=MAX_SLSA_PARAMETER_ENTRIES).map(|i| (format!("p{i}"), AttestationValue::from(i))).collect();
+  assert!(matches!(too_many_ext.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA externalParameters entries", .. })));
+
+  let mut empty_key_ext = base.clone();
+  empty_key_ext.build_definition.external_parameters.insert(String::new(), AttestationValue::Bool(true));
+  assert!(matches!(empty_key_ext.validate(), Err(IntegrityError::Serialization(_))));
+
+  let mut long_key_int = base.clone();
+  long_key_int.build_definition.internal_parameters = Some(BTreeMap::from([("k".repeat(MAX_SLSA_PARAMETER_KEY_BYTES + 1), AttestationValue::Bool(true))]));
+  assert!(matches!(long_key_int.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA internalParameters key bytes", .. })));
+
+  let mut huge_ext = base.clone();
+  huge_ext.build_definition.external_parameters.insert("blob".to_owned(), AttestationValue::String("x".repeat(MAX_SLSA_PARAMETERS_BYTES + 1)));
+  assert!(matches!(huge_ext.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA externalParameters bytes", .. })));
+
+  let mut nan_ext = base.clone();
+  nan_ext.build_definition.external_parameters.insert("bad".to_owned(), AttestationValue::Float(f64::NAN));
+  assert!(matches!(nan_ext.validate(), Err(IntegrityError::Serialization(_))));
+
+  let make_deep = |depth: usize| {
+    let mut v = AttestationValue::Uint(1);
+    for _ in 0..depth {
+      v = AttestationValue::Array(vec![v]);
+    }
+    v
+  };
+  let mut ok_depth = base.clone();
+  ok_depth.build_definition.external_parameters.insert("nest".to_owned(), make_deep(MAX_ATTESTATION_VALUE_DEPTH));
+  ok_depth.validate().unwrap();
+
+  let mut bad_depth = base.clone();
+  bad_depth.build_definition.external_parameters.insert("nest".to_owned(), make_deep(MAX_ATTESTATION_VALUE_DEPTH + 1));
+  assert!(matches!(bad_depth.validate(), Err(IntegrityError::Serialization(_))));
+
+  // 4. Zero-allocation DSSE base64 validation edge cases in DsseEnvelope::from_json.
+  let signer = kp(88);
+  for payload in [&b""[..], b"a", b"ab", b"abc", b"abcd"] {
+    let env = DsseEnvelope::sign_deterministic(signer.secret_key(), "application/octet-stream", payload).unwrap();
+    let parsed = DsseEnvelope::from_json(&env.to_json().unwrap()).unwrap();
+    assert_eq!(parsed.decode_payload().unwrap(), payload);
+  }
+  for bad_b64 in ["abc", "!!!=", "AB=A", "AB==", "ABC=", "A=AA", "===="] {
+    let bad_json = format!(r#"{{"payloadType":"application/octet-stream","payload":"{bad_b64}","signatures":[]}}"#);
+    assert!(matches!(DsseEnvelope::from_json(&bad_json), Err(IntegrityError::Serialization(_))), "expected Serialization error for base64 {bad_b64:?}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release --all-features -p cordis-integrity --test attestation bench_attestation_perf -- --exact --ignored --nocapture"]
+fn bench_attestation_perf() {
+  use std::hint::black_box;
+  use std::time::Instant;
+
+  use cordis_integrity::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits, encode_postcard_bounded};
+
+  fn measure(name: &str, rounds: usize, iters: u32, mut f: impl FnMut()) {
+    for _ in 0..(iters / 10).max(1) {
+      f();
+    }
+    let mut samples = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+      let t0 = Instant::now();
+      for _ in 0..iters {
+        f();
+      }
+      samples.push(t0.elapsed().as_nanos() as f64 / f64::from(iters));
+    }
+    samples.sort_by(f64::total_cmp);
+    let med = samples[rounds / 2];
+    println!("{name:<42} {med:>8.1} ns/op  (median of {rounds} x {iters})");
+  }
+
+  let signer = kp(99);
+  let payload_16k = vec![b'A'; 16 * 1024];
+  let env_16k = DsseEnvelope::sign_deterministic(signer.secret_key(), "application/octet-stream", &payload_16k).unwrap();
+  let env_16k_json = env_16k.to_json().unwrap();
+  measure("dsse_from_json_16k", 7, 2_000, || {
+    black_box(DsseEnvelope::from_json(black_box(&env_16k_json)).unwrap());
+  });
+
+  let rd_ann = ResourceDescriptor {
+    name: Some("plugin.wasm".to_owned()),
+    uri: Some("pkg:oci/plugin@1.0".to_owned()),
+    digest: BTreeMap::from([("blake3".to_owned(), blake3_hash(b"plugin").to_hex())]),
+    download_location: Some("https://releases.cordis.dev/plugin.wasm".to_owned()),
+    media_type: Some("application/wasm".to_owned()),
+    content: Some("aGVsbG8td29ybGQtZnJvbS1jb3JkaXM=".to_owned()),
+    annotations: Some(BTreeMap::from([
+      ("channel".to_owned(), AttestationValue::from("stable")),
+      ("build".to_owned(), AttestationValue::from(42u64)),
+      ("tags".to_owned(), AttestationValue::Array(vec!["wasm".into(), "slsa".into(), "v1".into()])),
+      ("meta".to_owned(), AttestationValue::Object(BTreeMap::from([("env".to_owned(), "prod".into()), ("deterministic".to_owned(), true.into())]))),
+    ])),
+  };
+  measure("resource_descriptor_validate_annotations", 7, 20_000, || {
+    black_box(&rd_ann).validate_descriptor().unwrap();
+  });
+
+  let stmt = sample_slsa_statement(b"bench-artifact");
+  measure("slsa_statement_postcard_roundtrip", 7, 10_000, || {
+    let bytes = encode_postcard_bounded(black_box(&stmt), DEFAULT_MAX_POSTCARD_BYTES).unwrap();
+    black_box(decode_postcard_with_limits::<InTotoStatement<SlsaProvenanceV1>>(&bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH).unwrap());
+  });
 }

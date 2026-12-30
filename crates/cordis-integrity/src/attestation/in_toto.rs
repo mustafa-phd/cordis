@@ -1,156 +1,31 @@
+use super::value::{AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MapLimits, validate_attestation_map};
 use super::{
   IN_TOTO_STATEMENT_V1_TYPE, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_IN_TOTO_DESCRIPTOR_ANNOTATION_KEY_BYTES, MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS, MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES,
   MAX_IN_TOTO_DESCRIPTOR_CONTENT_B64_BYTES, MAX_IN_TOTO_DESCRIPTOR_CONTENT_BYTES, MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, MAX_IN_TOTO_DIGEST_ALG_BYTES, MAX_IN_TOTO_DIGEST_HEX_BYTES,
-  MAX_IN_TOTO_DIGESTS_PER_SUBJECT, MAX_IN_TOTO_SUBJECTS, is_valid_lowercase_hex,
+  MAX_IN_TOTO_DIGESTS_PER_SUBJECT, MAX_IN_TOTO_SUBJECTS, is_valid_lowercase_hex, validate_standard_base64,
 };
 use crate::codec::decode_hex_array;
 use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, ser_err};
 use crate::fxhash::FxHashSet;
 use crate::hash::{Blake3Hash, blake3_hash};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use serde::ser::SerializeStruct as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub(super) mod binary_json {
-  use serde::{Deserialize, Deserializer, Serialize, Serializer};
-  use std::collections::BTreeMap;
-
-  #[derive(Serialize)]
-  enum ValueRef<'a> {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Uint(u64),
-    Float(f64),
-    String(&'a str),
-    Array(ArrayRef<'a>),
-    Object(ObjectRef<'a>),
-  }
-
-  struct ArrayRef<'a>(&'a [serde_json::Value]);
-  impl Serialize for ArrayRef<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      serializer.collect_seq(self.0.iter().map(ValueRef::from_value))
-    }
-  }
-
-  struct ObjectRef<'a>(&'a serde_json::Map<String, serde_json::Value>);
-  impl Serialize for ObjectRef<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      serializer.collect_map(self.0.iter().map(|(k, v)| (k.as_str(), ValueRef::from_value(v))))
-    }
-  }
-
-  struct BTreeMapRef<'a>(&'a BTreeMap<String, serde_json::Value>);
-  impl Serialize for BTreeMapRef<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      serializer.collect_map(self.0.iter().map(|(k, v)| (k.as_str(), ValueRef::from_value(v))))
-    }
-  }
-
-  impl<'a> ValueRef<'a> {
-    fn from_value(v: &'a serde_json::Value) -> Self {
-      match v {
-        serde_json::Value::Null => Self::Null,
-        serde_json::Value::Bool(b) => Self::Bool(*b),
-        serde_json::Value::Number(n) => {
-          if let Some(u) = n.as_u64() {
-            Self::Uint(u)
-          } else if let Some(i) = n.as_i64() {
-            Self::Int(i)
-          } else {
-            Self::Float(n.as_f64().unwrap_or(0.0))
-          }
-        }
-        serde_json::Value::String(s) => Self::String(s.as_str()),
-        serde_json::Value::Array(arr) => Self::Array(ArrayRef(arr)),
-        serde_json::Value::Object(map) => Self::Object(ObjectRef(map)),
-      }
-    }
-  }
-
-  #[derive(Deserialize)]
-  enum OwnedValue {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Uint(u64),
-    Float(f64),
-    String(String),
-    Array(Vec<OwnedValue>),
-    Object(BTreeMap<String, OwnedValue>),
-  }
-
-  impl OwnedValue {
-    fn into_value<E: serde::de::Error>(self) -> Result<serde_json::Value, E> {
-      match self {
-        Self::Null => Ok(serde_json::Value::Null),
-        Self::Bool(b) => Ok(serde_json::Value::Bool(b)),
-        Self::Int(i) => Ok(serde_json::Value::from(i)),
-        Self::Uint(u) => Ok(serde_json::Value::from(u)),
-        Self::Float(f) => serde_json::Number::from_f64(f).map(serde_json::Value::Number).ok_or_else(|| E::custom("non-finite float in binary JSON value")),
-        Self::String(s) => Ok(serde_json::Value::String(s)),
-        Self::Array(arr) => arr.into_iter().map(Self::into_value).collect::<Result<Vec<_>, _>>().map(serde_json::Value::Array),
-        Self::Object(map) => {
-          let mut out = serde_json::Map::with_capacity(map.len());
-          for (k, v) in map {
-            out.insert(k, v.into_value()?);
-          }
-          Ok(serde_json::Value::Object(out))
-        }
-      }
-    }
-  }
-
-  pub(in crate::attestation) mod value {
-    use super::*;
-
-    pub(in crate::attestation) fn serialize<S: Serializer>(v: &serde_json::Value, serializer: S) -> Result<S::Ok, S::Error> {
-      if serializer.is_human_readable() { v.serialize(serializer) } else { ValueRef::from_value(v).serialize(serializer) }
-    }
-
-    pub(in crate::attestation) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<serde_json::Value, D::Error> {
-      if deserializer.is_human_readable() { serde_json::Value::deserialize(deserializer) } else { OwnedValue::deserialize(deserializer)?.into_value() }
-    }
-  }
-
-  pub(in crate::attestation) mod opt_value {
-    use super::*;
-
-    pub(in crate::attestation) fn serialize<S: Serializer>(v: &Option<serde_json::Value>, serializer: S) -> Result<S::Ok, S::Error> {
-      if serializer.is_human_readable() { v.serialize(serializer) } else { v.as_ref().map(ValueRef::from_value).serialize(serializer) }
-    }
-
-    pub(in crate::attestation) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error> {
-      if deserializer.is_human_readable() { Option::<serde_json::Value>::deserialize(deserializer) } else { Option::<OwnedValue>::deserialize(deserializer)?.map(OwnedValue::into_value).transpose() }
-    }
-  }
-
-  pub(in crate::attestation) mod opt_map {
-    use super::*;
-
-    pub(in crate::attestation) fn serialize<S: Serializer>(v: &Option<BTreeMap<String, serde_json::Value>>, serializer: S) -> Result<S::Ok, S::Error> {
-      if serializer.is_human_readable() { v.serialize(serializer) } else { v.as_ref().map(BTreeMapRef).serialize(serializer) }
-    }
-
-    pub(in crate::attestation) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<BTreeMap<String, serde_json::Value>>, D::Error> {
-      if deserializer.is_human_readable() {
-        Option::<BTreeMap<String, serde_json::Value>>::deserialize(deserializer)
-      } else {
-        let Some(map) = Option::<BTreeMap<String, OwnedValue>>::deserialize(deserializer)? else { return Ok(None) };
-        let mut out = BTreeMap::new();
-        for (k, val) in map {
-          out.insert(k, val.into_value()?);
-        }
-        Ok(Some(out))
-      }
-    }
-  }
-}
+const ANNOTATION_MAP_LIMITS: MapLimits = MapLimits {
+  max_entries: MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS,
+  max_key_bytes: MAX_IN_TOTO_DESCRIPTOR_ANNOTATION_KEY_BYTES,
+  max_total_bytes: MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES,
+  max_depth: MAX_ATTESTATION_VALUE_DEPTH,
+  entries_kind: "in-toto descriptor annotations",
+  key_kind: "in-toto descriptor annotation key bytes",
+  empty_key_err: "in-toto descriptor annotation key cannot be empty",
+  bytes_kind: "in-toto descriptor annotations bytes",
+};
 
 /// in-toto Attestation Framework v1 ResourceDescriptor.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ResourceDescriptor {
   pub name: Option<String>,
   pub uri: Option<String>,
@@ -158,96 +33,35 @@ pub struct ResourceDescriptor {
   pub download_location: Option<String>,
   pub media_type: Option<String>,
   pub content: Option<String>,
-  pub annotations: Option<BTreeMap<String, serde_json::Value>>,
+  pub annotations: Option<BTreeMap<String, AttestationValue>>,
 }
 
 impl Serialize for ResourceDescriptor {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    if serializer.is_human_readable() {
-      #[derive(Serialize)]
-      #[serde(rename_all = "camelCase")]
-      struct Human<'a> {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        name: &'a Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        uri: &'a Option<String>,
-        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-        digest: &'a BTreeMap<String, String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        download_location: &'a Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        media_type: &'a Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        content: &'a Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        annotations: &'a Option<BTreeMap<String, serde_json::Value>>,
-      }
-      Human { name: &self.name, uri: &self.uri, digest: &self.digest, download_location: &self.download_location, media_type: &self.media_type, content: &self.content, annotations: &self.annotations }
-        .serialize(serializer)
-    } else {
-      #[derive(Serialize)]
-      struct Binary<'a> {
-        name: &'a Option<String>,
-        uri: &'a Option<String>,
-        digest: &'a BTreeMap<String, String>,
-        download_location: &'a Option<String>,
-        media_type: &'a Option<String>,
-        content: &'a Option<String>,
-        #[serde(with = "binary_json::opt_map")]
-        annotations: &'a Option<BTreeMap<String, serde_json::Value>>,
-      }
-      Binary {
-        name: &self.name,
-        uri: &self.uri,
-        digest: &self.digest,
-        download_location: &self.download_location,
-        media_type: &self.media_type,
-        content: &self.content,
-        annotations: &self.annotations,
-      }
-      .serialize(serializer)
+    let hr = serializer.is_human_readable();
+    let mut st = serializer.serialize_struct("ResourceDescriptor", 7)?;
+    if !hr || self.name.is_some() {
+      st.serialize_field("name", &self.name)?;
     }
-  }
-}
-
-impl<'de> Deserialize<'de> for ResourceDescriptor {
-  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    if deserializer.is_human_readable() {
-      #[derive(Deserialize)]
-      #[serde(rename_all = "camelCase")]
-      struct Human {
-        #[serde(default)]
-        name: Option<String>,
-        #[serde(default)]
-        uri: Option<String>,
-        #[serde(default)]
-        digest: BTreeMap<String, String>,
-        #[serde(default)]
-        download_location: Option<String>,
-        #[serde(default)]
-        media_type: Option<String>,
-        #[serde(default)]
-        content: Option<String>,
-        #[serde(default)]
-        annotations: Option<BTreeMap<String, serde_json::Value>>,
-      }
-      let h = Human::deserialize(deserializer)?;
-      Ok(Self { name: h.name, uri: h.uri, digest: h.digest, download_location: h.download_location, media_type: h.media_type, content: h.content, annotations: h.annotations })
-    } else {
-      #[derive(Deserialize)]
-      struct Binary {
-        name: Option<String>,
-        uri: Option<String>,
-        digest: BTreeMap<String, String>,
-        download_location: Option<String>,
-        media_type: Option<String>,
-        content: Option<String>,
-        #[serde(with = "binary_json::opt_map")]
-        annotations: Option<BTreeMap<String, serde_json::Value>>,
-      }
-      let b = Binary::deserialize(deserializer)?;
-      Ok(Self { name: b.name, uri: b.uri, digest: b.digest, download_location: b.download_location, media_type: b.media_type, content: b.content, annotations: b.annotations })
+    if !hr || self.uri.is_some() {
+      st.serialize_field("uri", &self.uri)?;
     }
+    if !hr || !self.digest.is_empty() {
+      st.serialize_field("digest", &self.digest)?;
+    }
+    if !hr || self.download_location.is_some() {
+      st.serialize_field("downloadLocation", &self.download_location)?;
+    }
+    if !hr || self.media_type.is_some() {
+      st.serialize_field("mediaType", &self.media_type)?;
+    }
+    if !hr || self.content.is_some() {
+      st.serialize_field("content", &self.content)?;
+    }
+    if !hr || self.annotations.is_some() {
+      st.serialize_field("annotations", &self.annotations)?;
+    }
+    st.end()
   }
 }
 
@@ -301,19 +115,12 @@ impl ResourceDescriptor {
     }
     let has_content = if let Some(b64) = self.content.as_deref() {
       check_limit(b64.len(), MAX_IN_TOTO_DESCRIPTOR_CONTENT_B64_BYTES, "in-toto descriptor content bytes")?;
-      let decoded = BASE64_STANDARD.decode(b64).map_err(|e| ser_err(format!("invalid in-toto descriptor content base64: {e}")))?;
-      check_limit(decoded.len(), MAX_IN_TOTO_DESCRIPTOR_CONTENT_BYTES, "in-toto descriptor content bytes")?;
-      !decoded.is_empty()
+      validate_standard_base64(b64, MAX_IN_TOTO_DESCRIPTOR_CONTENT_BYTES, "in-toto descriptor content bytes", "in-toto descriptor content")? > 0
     } else {
       false
     };
     if let Some(annotations) = &self.annotations {
-      check_limit(annotations.len(), MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS, "in-toto descriptor annotations")?;
-      for key in annotations.keys() {
-        check_bounded_str(key.len(), MAX_IN_TOTO_DESCRIPTOR_ANNOTATION_KEY_BYTES, "in-toto descriptor annotation key bytes", Some("in-toto descriptor annotation key cannot be empty"))?;
-      }
-      let encoded = serde_json::to_vec(annotations).map_err(ser_err)?;
-      check_limit(encoded.len(), MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES, "in-toto descriptor annotations bytes")?;
+      validate_attestation_map(annotations, &ANNOTATION_MAP_LIMITS)?;
     }
     Ok(has_content)
   }
