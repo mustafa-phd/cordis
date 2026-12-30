@@ -410,41 +410,108 @@ pub(crate) mod native {
     pub(crate) fs: Fs,
     #[cfg(unix)]
     disk_id: Option<(u64, u64)>,
+    #[cfg(unix)]
+    raw_path: Option<std::path::PathBuf>,
+    #[cfg(unix)]
+    root_path: Option<std::path::PathBuf>,
   }
 
   pub(crate) type RootCache = std::sync::RwLock<Option<ConfinedRoot>>;
 
   #[cfg(unix)]
-  fn file_url_disk_id(url: &Url) -> Option<(u64, u64)> {
+  fn file_url_path_trimmed(url: &Url) -> Option<std::path::PathBuf> {
+    if url.scheme() != "file" {
+      return None;
+    }
+    let mut normalized = url.clone();
+    let trimmed = url.path().trim_end_matches('/');
+    if !trimmed.is_empty() && trimmed.len() != url.path().len() {
+      normalized.set_path(trimmed);
+    }
+    normalized.to_file_path().ok()
+  }
+
+  #[cfg(unix)]
+  fn live_dir_id(meta: &std::fs::Metadata, allow_symlink: bool) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
-    (url.scheme() == "file").then(|| url.to_file_path().ok().and_then(|p| std::fs::metadata(p).ok()).map(|m| (m.dev(), m.ino()))).flatten()
+    let ok = meta.nlink() > 0 && meta.is_dir() && (allow_symlink || !meta.file_type().is_symlink());
+    ok.then_some((meta.dev(), meta.ino()))
+  }
+
+  #[cfg(unix)]
+  fn verify_root_paths_sync(raw_path: &std::path::Path, root_path: &std::path::Path, expected_id: (u64, u64)) -> bool {
+    let root_ok = std::fs::symlink_metadata(root_path).ok().and_then(|m| live_dir_id(&m, false)) == Some(expected_id);
+    if !root_ok {
+      return false;
+    }
+    if raw_path == root_path {
+      return true;
+    }
+    std::fs::metadata(raw_path).ok().and_then(|m| live_dir_id(&m, true)) == Some(expected_id)
+  }
+
+  #[cfg(unix)]
+  fn resolve_root_disk_id_sync(raw_path: &std::path::Path, root_path: &std::path::Path) -> Option<(u64, u64)> {
+    let root_id = std::fs::symlink_metadata(root_path).ok().and_then(|m| live_dir_id(&m, false))?;
+    if raw_path == root_path {
+      return Some(root_id);
+    }
+    let raw_id = std::fs::metadata(raw_path).ok().and_then(|m| live_dir_id(&m, true))?;
+    (raw_id == root_id).then_some(root_id)
   }
 
   pub(crate) async fn resolve_confined_root(fs: &Fs, raw_root: &Url, cache: Option<&RootCache>) -> Result<ConfinedRoot, FsError> {
     #[cfg(unix)]
-    let raw_id = cache.and_then(|_| file_url_disk_id(raw_root));
-    #[cfg(unix)]
-    if let (Some(c), Some(id)) = (cache, raw_id)
-      && let Some(hit) = cordis_core::lock::read(c).as_ref().filter(|r| r.disk_id == Some(id))
-    {
-      return Ok(hit.clone());
+    if let Some(c) = cache {
+      let cached = cordis_core::lock::read(c).clone();
+      if let Some(hit) = cached
+        && let (Some(id), Some(raw_p), Some(root_p)) = (hit.disk_id, hit.raw_path.clone(), hit.root_path.clone())
+        && tokio::task::spawn_blocking(move || verify_root_paths_sync(&raw_p, &root_p, id)).await.unwrap_or(false)
+      {
+        return Ok(hit);
+      }
     }
     let real = fs.realpath(raw_root.clone()).await?;
     let trimmed = real.as_str().trim_end_matches('/');
-    if let Some(c) = cache
-      && let Some(hit) = cordis_core::lock::read(c).as_ref().filter(|r| r.root.as_str().trim_end_matches('/') == trimmed)
-    {
-      return Ok(hit.clone());
-    }
     let pfx = format!("{trimmed}/");
     let root = Url::parse(&pfx).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?;
     #[cfg(unix)]
-    let disk_id = raw_id.filter(|&id| file_url_disk_id(&root) == Some(id));
+    let (raw_path, root_path, disk_id) = if cache.is_some() {
+      match (file_url_path_trimmed(raw_root), file_url_path_trimmed(&root)) {
+        (Some(rp), Some(cp)) => {
+          let (rp_b, cp_b) = (rp.clone(), cp.clone());
+          let id = tokio::task::spawn_blocking(move || resolve_root_disk_id_sync(&rp_b, &cp_b)).await.ok().flatten();
+          (Some(rp), Some(cp), id)
+        }
+        _ => (None, None, None),
+      }
+    } else {
+      (None, None, None)
+    };
+    if let Some(c) = cache
+      && let Some(hit) = cordis_core::lock::read(c).as_ref().filter(|r| {
+        let same_root = r.root.as_str().trim_end_matches('/') == trimmed;
+        #[cfg(unix)]
+        {
+          same_root && r.disk_id == disk_id
+        }
+        #[cfg(not(unix))]
+        {
+          same_root
+        }
+      })
+    {
+      return Ok(hit.clone());
+    }
     let confined = ConfinedRoot {
       fs: fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))?,
       root,
       #[cfg(unix)]
       disk_id,
+      #[cfg(unix)]
+      raw_path,
+      #[cfg(unix)]
+      root_path,
     };
     if let Some(c) = cache {
       *cordis_core::lock::write(c) = Some(confined.clone());

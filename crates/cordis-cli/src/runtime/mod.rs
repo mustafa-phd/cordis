@@ -270,6 +270,57 @@ impl RegisteredWasmBridges {
     self.route_registry.detach_http_bridge();
   }
 }
+#[cfg(feature = "server")]
+#[derive(Default)]
+struct ServerMiddlewareConfig {
+  acl: Option<cordis_server::acl::AclConfig>,
+  cors: Option<cordis_server::cors::CorsConfig>,
+  rate_limit: Option<cordis_server::rate_limit::RateLimitConfig>,
+  static_files: Vec<cordis_server::static_files::StaticConfig>,
+  tracing: Option<cordis_server::tracing::TracingConfig>,
+}
+#[cfg(feature = "server")]
+fn parse_server_plugin_config(v: &ConfigValue) -> Result<(cordis_server::ServerConfig, ServerMiddlewareConfig), String> {
+  #[derive(serde::Deserialize)]
+  #[serde(untagged)]
+  enum OneOrManyStatic {
+    One(cordis_server::static_files::StaticConfig),
+    Many(Vec<cordis_server::static_files::StaticConfig>),
+  }
+  let false = matches!(v, ConfigValue::Null) else { return Ok((cordis_server::ServerConfig::default(), ServerMiddlewareConfig::default())) };
+  let obj = v.as_object_ref().ok_or_else(|| format!("expected object, got {}", v.kind()))?;
+  let (mut acl_raw, mut cors_raw, mut rl_raw, mut sf_raw, mut tr_raw) = (None, None, None, None, None);
+  let mut rest = cordis_spec::ConfigObject::with_capacity(obj.len());
+  for (k, val) in obj {
+    match cordis_integrity::normalize_config_key(k).as_ref() {
+      "acl" => acl_raw = Some(val),
+      "cors" => cors_raw = Some(val),
+      "rate_limit" => rl_raw = Some(val),
+      "static_files" => sf_raw = Some(val),
+      "tracing" => tr_raw = Some(val),
+      _ => rest.insert(k.clone(), val.clone()),
+    }
+  }
+  let config: cordis_server::ServerConfig = decode_cv(&ConfigValue::Object(rest))?;
+  let acl = acl_raw.filter(|v| !matches!(v, ConfigValue::Null)).map(decode_cv::<cordis_server::acl::AclConfig>).transpose().map_err(|e| format!("acl: {e}"))?;
+  let cors = cors_raw.filter(|v| !matches!(v, ConfigValue::Null)).map(decode_cv::<cordis_server::cors::CorsConfig>).transpose().map_err(|e| format!("cors: {e}"))?;
+  if let Some(ref c) = cors {
+    ensure(!(c.credentials && matches!(c.origin, cordis_server::cors::OriginPolicy::Any)), || "cors: CORS credentials cannot be combined with wildcard origin '*'".to_owned())?;
+  }
+  let rate_limit = rl_raw.filter(|v| !matches!(v, ConfigValue::Null)).map(decode_cv::<cordis_server::rate_limit::RateLimitConfig>).transpose().map_err(|e| format!("rate_limit: {e}"))?;
+  let static_files = match sf_raw.filter(|v| !matches!(v, ConfigValue::Null)).map(crate::config::extract_config::<OneOrManyStatic>).transpose().map_err(|e| format!("static_files: {e}"))? {
+    Some(OneOrManyStatic::One(s)) => vec![s],
+    Some(OneOrManyStatic::Many(xs)) => xs,
+    None => Vec::new(),
+  };
+  for sf in &static_files {
+    let r = sf.root.trim();
+    ensure(!r.is_empty(), || "static_files: `root` cannot be empty".to_owned())?;
+    ensure(!r.as_bytes().contains(&0), || "static_files: `root` cannot contain NUL bytes".to_owned())?;
+  }
+  let tracing = tr_raw.filter(|v| !matches!(v, ConfigValue::Null)).map(decode_cv::<cordis_server::tracing::TracingConfig>).transpose().map_err(|e| format!("tracing: {e}"))?;
+  Ok((config, ServerMiddlewareConfig { acl, cors, rate_limit, static_files, tracing }))
+}
 pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<(), String> {
   if let Some(cap) = builtin_service_feature(name).filter(|c| !c.enabled) {
     return Err(format!("feature_disabled: built-in service `{name}` is not enabled in this build; rebuild with `--features {}` or `--features full-services`", cap.feature));
@@ -278,7 +329,7 @@ pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<
     "@cordisjs/env" => decode_cv::<EnvConfig>(cfg).map(|_| ()),
     "@cordisjs/fs" | "@cordisjs/logger" => Ok(()),
     #[cfg(feature = "server")]
-    "@cordisjs/server" => decode_cv::<cordis_server::ServerConfig>(cfg).map(|_| ()),
+    "@cordisjs/server" => parse_server_plugin_config(cfg).map(|_| ()),
     #[cfg(feature = "http")]
     "@cordisjs/http" => decode_cv::<HttpConfig>(cfg).map(|_| ()),
     #[cfg(feature = "timer")]
@@ -428,11 +479,11 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
   });
   #[cfg(feature = "server")]
   {
-    let srv_logger = logger.clone();
+    let (srv_logger, srv_base_dir) = (logger.clone(), base_dir.clone());
     reg_async(map, "@cordisjs/server", move |ctx, decl| {
-      let (rr, srv_logger) = (route_registry.clone(), srv_logger.clone());
+      let (rr, srv_logger, srv_base_dir) = (route_registry.clone(), srv_logger.clone(), srv_base_dir.clone());
       async move {
-        let mut cfg: cordis_server::ServerConfig = decode_cv(&decl).map_err(|e| ce("@cordisjs/server config", e))?;
+        let (mut cfg, mw) = parse_server_plugin_config(&decl).map_err(|e| ce("@cordisjs/server config", e))?;
         let requested_port = cfg.port;
         match port_fallback {
           Some(true) if cfg.port > 0 && cfg.max_port.is_none() => cfg.max_port = Some(cfg.port.saturating_add(crate::DEFAULT_DEV_PORT_FALLBACK_RANGE)),
@@ -442,6 +493,27 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
         let server = cordis_server::Server::start(&ctx, cfg).await.map_err(|e| ce("@cordisjs/server", e))?;
         if requested_port > 0 && server.port() != requested_port {
           srv_logger.warn(vec![format!("port {requested_port} is in use, using port {}", server.port()).into()]);
+        }
+        if let Some(tr) = mw.tracing {
+          cordis_server::tracing::register(&ctx, tr).map_err(|e| ce("@cordisjs/server tracing", e))?;
+        }
+        if let Some(acl) = mw.acl {
+          cordis_server::acl::register(&ctx, acl).map_err(|e| ce("@cordisjs/server acl", e))?;
+        }
+        if let Some(cors) = mw.cors {
+          cordis_server::cors::register(&ctx, cors).map_err(|e| ce("@cordisjs/server cors", e))?;
+        }
+        if let Some(rl) = mw.rate_limit {
+          cordis_server::rate_limit::register(&ctx, rl).map_err(|e| ce("@cordisjs/server rate_limit", e))?;
+        }
+        for mut sf in mw.static_files {
+          if !sf.root.contains("://")
+            && !Path::new(&sf.root).is_absolute()
+            && let Some(ref base) = srv_base_dir
+          {
+            sf.root = resolve_relative_path(base, &sf.root).to_string_lossy().into_owned();
+          }
+          cordis_server::static_files::register(&ctx, sf).map_err(|e| ce("@cordisjs/server static_files", e))?;
         }
         let br = Arc::new(wasm_bridges::WasmHttpBridge::new(server));
         ctx.provide_named(WASM_HTTP_BRIDGE_SERVICE, Arc::clone(&br))?;

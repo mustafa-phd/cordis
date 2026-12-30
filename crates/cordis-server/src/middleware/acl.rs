@@ -5,7 +5,9 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AllowedHosts {
+  #[serde(alias = "Any")]
   Any,
+  #[serde(alias = "List")]
   List(Vec<String>),
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

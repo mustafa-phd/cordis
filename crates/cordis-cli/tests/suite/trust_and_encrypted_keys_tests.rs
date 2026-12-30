@@ -673,3 +673,32 @@ fn key_env_flag_does_not_consume_lowercase_positionals_or_hex_tokens() {
   let act = parse(&["sign-wasm", "--key-env=lower_var", "a.wasm"]).unwrap();
   assert!(matches!(act, CliAction::SignWasm(o) if o.wasm_path == "a.wasm" && o.key_env.as_deref() == Some("lower_var")));
 }
+
+#[test]
+fn trust_rotate_rejects_stdin_collisions_before_reading_stdin() {
+  let base = |root_key: &str, new_root_key: &str, password_stdin: bool| TrustRotateOptions {
+    store_path: "nonexistent-store.postcard".into(),
+    root_key_path: Some(root_key.into()),
+    key_env: None,
+    new_root_key_path: Some(new_root_key.into()),
+    new_root_key_env: None,
+    password_stdin,
+    keep_old: false,
+    revoke_old: false,
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    expires_at: None,
+    out_path: None,
+    json: false,
+  };
+
+  let err_old = run_trust_rotate(&base("-", "new.sk", true)).unwrap_err();
+  assert!(err_old.contains("--password-stdin") && err_old.contains("stdin"), "unexpected err: {err_old}");
+
+  let err_new = run_trust_rotate(&base("old.sk", "-", true)).unwrap_err();
+  assert!(err_new.contains("--password-stdin") && err_new.contains("stdin"), "unexpected err: {err_new}");
+
+  let err_both = run_trust_rotate(&base("-", "-", false)).unwrap_err();
+  assert!(err_both.contains("--root-key") && err_both.contains("--new-root-key"), "unexpected err: {err_both}");
+}

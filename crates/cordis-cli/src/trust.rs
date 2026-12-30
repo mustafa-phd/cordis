@@ -413,11 +413,14 @@ pub fn run_trust_revoke(o: &TrustRevokeOptions) -> Result<TrustUpdateOutput, Str
 
 pub fn run_trust_rotate(o: &TrustRotateOptions) -> Result<TrustUpdateOutput, String> {
   ensure(!(o.keep_old && o.revoke_old), || "cannot use `--keep-old` and `--revoke-old` together".to_owned())?;
-  let store_path = PathBuf::from(&o.store_path);
-  let mut store = load_store_file(&store_path)?;
   let old_src = resolve_secret_key_source(o.root_key_path.as_deref(), o.key_env.as_deref())?;
   let new_src = resolve_secret_key_source(o.new_root_key_path.as_deref(), o.new_root_key_env.as_deref())?;
   ensure(!(matches!(old_src, SecretKeySource::Stdin) && matches!(new_src, SecretKeySource::Stdin)), || "cannot read both `--root-key` and `--new-root-key` from stdin".to_owned())?;
+  ensure(!(o.password_stdin && (matches!(old_src, SecretKeySource::Stdin) || matches!(new_src, SecretKeySource::Stdin))), || {
+    "cannot read both a root key (`-`) and passphrase (`--password-stdin`) from stdin".to_owned()
+  })?;
+  let store_path = PathBuf::from(&o.store_path);
+  let mut store = load_store_file(&store_path)?;
   let passphrase: Option<Zeroizing<Vec<u8>>> =
     if o.password_stdin { Some(crate::signing::read_passphrase_stdin()?) } else { std::env::var(DEFAULT_KEY_PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(|s| Zeroizing::new(s.into_bytes())) };
   let new_passphrase: Option<Zeroizing<Vec<u8>>> = std::env::var(NEW_KEY_PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(|s| Zeroizing::new(s.into_bytes())).or_else(|| passphrase.clone());

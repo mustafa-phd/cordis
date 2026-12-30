@@ -2825,3 +2825,56 @@ fn to_json_schema_exports_dependent_schemas() {
   assert_eq!(cc_dep.get("properties").and_then(|p| p.get("billing_address")).and_then(|b| b.get("type")).and_then(ConfigValue::as_str), Some("string"));
   assert_eq!(cc_dep.get("required").and_then(ConfigValue::as_array).and_then(|a| a.first()).and_then(ConfigValue::as_str), Some("billing_address"));
 }
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn declarative_server_middlewares_validate_schema_and_runtime_wiring() {
+  // 1. Validation rejects invalid CORS credentials + wildcard origin and empty static_files.root
+  let bad_cors = cordis_cli::parse_yaml("cors:\n  origin: any\n  credentials: true\n").value;
+  assert!(validate_builtin_service_config("@cordisjs/server", &bad_cors).unwrap_err().contains("credentials"));
+
+  let bad_static = cordis_cli::parse_yaml("static_files:\n  root: \"\"\n").value;
+  assert!(validate_builtin_service_config("@cordisjs/server", &bad_static).unwrap_err().contains("root"));
+
+  // 2. Schema export exposes all built-in server middleware sections
+  let (schema, _, _) = cordis_cli::builtin_config_schema(Some("server")).unwrap();
+  #[cfg(feature = "json")]
+  {
+    let js = cordis_cli::to_json_schema(schema, Some("@cordisjs/server"), None);
+    let props = js.get("properties").expect("server schema properties");
+    for field in ["acl", "cors", "rate_limit", "static_files", "tracing"] {
+      assert!(props.get(field).is_some(), "missing middleware `{field}` in server JSON schema");
+    }
+  }
+  #[cfg(not(feature = "json"))]
+  let _ = schema;
+
+  // 3. End-to-end runtime boot wires acl, cors, rate_limit, static_files, and tracing
+  let dir = TestProject::new("declarative-server-mw")
+    .with_file("public/hello.txt", "hello-from-static")
+    .with_config(
+      "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    port: 0\n    acl:\n      allowed_hosts:\n        list: [\"allowed.test\"]\n      deny_hosts: [\"blocked.test\"]\n    cors:\n      origin:\n        exact: https://app.example\n      credentials: true\n    rate_limit:\n      max: 2\n      window_ms: 60000\n    static_files:\n      root: ./public\n      fallthrough: false\n    tracing:\n      enabled: false\n      min_level: warn\n",
+    );
+  let rt = boot_rt(&WorkerConfig { path: ps(dir.cfg_path()), env: no_env_opts(), ..WorkerConfig::default() }, &BTreeMap::new()).await;
+  let srv = rt.ctx().get_named::<cordis_server::Server>("std:server").expect("std:server registered");
+
+  // Denied host rejected by ACL (404) before consuming rate limit
+  let denied = srv.inject(cordis_server::Request::get("/hello.txt").with_header("host", "blocked.test")).await;
+  assert_eq!(denied.status, 404);
+
+  // Allowed host serves static file with CORS headers and rate-limit headers
+  let r1 = srv.inject(cordis_server::Request::get("/hello.txt").with_header("host", "allowed.test").with_header("origin", "https://app.example")).await;
+  assert_eq!(r1.status, 200);
+  assert_eq!(r1.headers.get("access-control-allow-origin"), Some("https://app.example"));
+  assert_eq!(r1.headers.get("access-control-allow-credentials"), Some("true"));
+  assert_eq!(r1.headers.get("x-ratelimit-limit"), Some("2"));
+  assert_eq!(r1.into_text().await.unwrap(), "hello-from-static");
+
+  // Second request allowed; third request hits rate limit (429)
+  let r2 = srv.inject(cordis_server::Request::get("/hello.txt").with_header("host", "allowed.test")).await;
+  assert_eq!(r2.status, 200);
+  let r3 = srv.inject(cordis_server::Request::get("/hello.txt").with_header("host", "allowed.test")).await;
+  assert_eq!(r3.status, 429);
+
+  rt.shutdown().await;
+}

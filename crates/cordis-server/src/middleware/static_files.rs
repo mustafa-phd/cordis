@@ -6,8 +6,11 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "lowercase")]
 pub enum DotfilesPolicy {
   #[default]
+  #[serde(alias = "Ignore")]
   Ignore,
+  #[serde(alias = "Deny")]
   Deny,
+  #[serde(alias = "Allow")]
   Allow,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
