@@ -96,9 +96,9 @@ pub(super) struct HookMwChain {
 }
 
 #[inline]
-pub(super) fn step_hook_mw(c: Arc<HookMwChain>, idx: usize) -> RouteOut {
+pub(super) fn step_hook_mw(c: &Arc<HookMwChain>, idx: usize) -> RouteOut {
   if let Some(mw) = c.chain.middlewares.get(idx) {
-    let next = RouteNext::new(RouteNextState::Hooks(Arc::clone(&c)), idx + 1);
+    let next = RouteNext::new(RouteNextState::Hooks(Arc::clone(c)), idx + 1);
     mw(c.req.clone(), c.res.clone(), next)
   } else {
     (c.chain.cb)(c.req.clone(), c.res.clone(), c.outer_next.clone())
@@ -110,7 +110,7 @@ pub(super) fn wrap_with_hooks(cb: HttpMiddleware, hooks: RouteHooks) -> HttpMidd
   let has_pre_or_send = !hooks.pre_handlers.is_empty() || !hooks.on_send.is_empty();
   let chain = Arc::new(HookChain { pre_handlers: hooks.pre_handlers.into_boxed_slice(), middlewares: hooks.middlewares.into_boxed_slice(), on_send: hooks.on_send.into_boxed_slice(), cb });
   if !has_pre_or_send {
-    return Arc::new(move |req, res, outer_next| step_hook_mw(Arc::new(HookMwChain { req, res, chain: Arc::clone(&chain), outer_next }), 0));
+    return Arc::new(move |req, res, outer_next| step_hook_mw(&Arc::new(HookMwChain { req, res, chain: Arc::clone(&chain), outer_next }), 0));
   }
   Arc::new(move |req, res, outer_next| {
     let chain = Arc::clone(&chain);
@@ -120,7 +120,7 @@ pub(super) fn wrap_with_hooks(cb: HttpMiddleware, hooks: RouteHooks) -> HttpMidd
         && let Some(d) = if chain.middlewares.is_empty() {
           (chain.cb)(req.clone(), res.clone(), outer_next).await?
         } else {
-          step_hook_mw(Arc::new(HookMwChain { req: req.clone(), res: res.clone(), chain: Arc::clone(&chain), outer_next }), 0).await?
+          step_hook_mw(&Arc::new(HookMwChain { req: req.clone(), res: res.clone(), chain: Arc::clone(&chain), outer_next }), 0).await?
         }
       {
         res.apply_data(d);

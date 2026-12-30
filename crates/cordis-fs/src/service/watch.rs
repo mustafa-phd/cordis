@@ -130,15 +130,14 @@ impl Fs {
       Action::Retry(next) => Some(next),
     }
   }
-  pub(super) fn start_watcher(&self, mount: &Mount, url: Url, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
-    let req_url = url.clone();
-    let url = Self::resolve_watch_for_mount(mount, &url, self.policy.as_deref())?;
+  pub(super) fn start_watcher(&self, mount: &Mount, req_url: &Url, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
+    let url = Self::resolve_watch_for_mount(mount, req_url, self.policy.as_deref())?;
     let w = Arc::new(Watcher::new(url, opts).with_policy(self.policy.clone()));
     let id = {
       let mut st = write(&self.inner.state);
       if let Some(max) = st.max_watchers {
         st.watchers.retain(|_, entry| entry.weak.upgrade().is_some_and(|w| !w.is_closed()));
-        ensure(st.watchers.len() < max, || fserr(FsErrorCode::Busy, &req_url, format!("watcher limit of {max} reached")))?;
+        ensure(st.watchers.len() < max, || fserr(FsErrorCode::Busy, req_url, format!("watcher limit of {max} reached")))?;
       }
       let id = st.next_watcher_id;
       st.next_watcher_id = id.wrapping_add(1);
@@ -156,7 +155,7 @@ impl Fs {
           cur_mount.provider.watch(Arc::clone(&w)).map_err(redact)
         })
       } else {
-        cur_mount.provider.watch(Arc::clone(&w)).map_err(|e| self.redact_err(e, &req_url, FsPermissionSet::WATCH, "watch"))
+        cur_mount.provider.watch(Arc::clone(&w)).map_err(|e| self.redact_err(e, req_url, FsPermissionSet::WATCH, "watch"))
       };
       let d = match res {
         Ok(d) => d,
@@ -225,16 +224,16 @@ impl Fs {
   }
   pub fn watch_with(&self, p: impl Into<PathInput>, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
     let (url, mount) = self.prep_watch(p)?;
-    self.start_watcher(&mount, url, opts)
+    self.start_watcher(&mount, &url, opts)
   }
   pub async fn watch_async_with(&self, p: impl Into<PathInput>, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
     let (url, mount) = self.prep_watch(p)?;
     #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
     return {
       let (fs, url_err) = (self.clone(), url.clone());
-      tokio::task::spawn_blocking(move || fs.start_watcher(&mount, url, opts)).await.map_err(|e| fserr(FsErrorCode::Unknown, &url_err, format!("watch setup task failed: {e}")))?
+      tokio::task::spawn_blocking(move || fs.start_watcher(&mount, &url, opts)).await.map_err(|e| fserr(FsErrorCode::Unknown, &url_err, format!("watch setup task failed: {e}")))?
     };
     #[cfg(any(target_arch = "wasm32", not(feature = "local")))]
-    self.start_watcher(&mount, url, opts)
+    self.start_watcher(&mount, &url, opts)
   }
 }

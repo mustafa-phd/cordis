@@ -27,20 +27,20 @@ impl WaitingDeps {
       dirs.remove(dep_path, dep_path);
     }
   }
-  pub(super) fn add(&mut self, parent: TemplateId, dep_path: Arc<Path>, cap: usize) {
+  pub(super) fn add(&mut self, parent: TemplateId, dep_path: &Arc<Path>, cap: usize) {
     if cap == 0 {
       self.overflowed_parents.insert(parent);
       return;
     }
-    if self.by_parent.insert(parent, Arc::clone(&dep_path), (), cap, |&p, dp| {
+    if self.by_parent.insert(parent, Arc::clone(dep_path), (), cap, |&p, dp| {
       Self::unlink_parent(&mut self.by_path, &mut self.dirs, p, dp);
       self.overflowed_parents.insert(p);
     }) {
-      let entry = self.by_path.entry(Arc::clone(&dep_path));
+      let entry = self.by_path.entry(Arc::clone(dep_path));
       let is_new = matches!(entry, std::collections::hash_map::Entry::Vacant(_));
       entry.or_default().insert(parent);
       if is_new {
-        self.dirs.insert(&dep_path, &dep_path);
+        self.dirs.insert(dep_path, dep_path);
       }
     }
   }
@@ -72,7 +72,7 @@ impl TemplateCache {
       let Some((dep_path, rdeps)) = self.entries.get_mut(&tid).filter(|e| e.hash.is_none() && e.order_seq == seq).map(|e| (Arc::clone(&e.path), std::mem::take(&mut e.rdeps))) else { continue };
       (!rdeps.is_empty()).then(|| self.invalidate_resolved_patched(&self.reverse_dependents_many(rdeps.iter().copied()), &[]));
       for parent in rdeps {
-        self.entries.get_mut(&parent).is_some_and(|p| (p.deps.remove(&tid), p.hash.is_some()).1).then(|| self.waiting_deps.add(parent, Arc::clone(&dep_path), wait_cap));
+        self.entries.get_mut(&parent).is_some_and(|p| (p.deps.remove(&tid), p.hash.is_some()).1).then(|| self.waiting_deps.add(parent, &dep_path, wait_cap));
       }
       self.set_dependencies_inner(tid, HashSet::new());
       self.remove_if_orphan(tid);

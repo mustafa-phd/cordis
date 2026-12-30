@@ -613,8 +613,8 @@ impl Context {
       }
     }
     fiber
-      .attach_provider(self, Arc::clone(inner), Arc::clone(&binding), EffectLabel::Shared(Arc::clone(&name)))
-      .map(|disp| (fiber.is_ready().then(|| inner.notify_service_change(self, &name, realm)), disp).1)
+      .attach_provider(self, Arc::clone(inner), Arc::clone(&binding), EffectLabel::Shared(name))
+      .map(|disp| (fiber.is_ready().then(|| inner.notify_service_change(self, &binding.name, realm)), disp).1)
       .inspect_err(|_| rollback())
   }
 }

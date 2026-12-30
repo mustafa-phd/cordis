@@ -443,7 +443,7 @@ impl Context {
       return Ok(Vec::new());
     };
     let (updated, new_inject) = (old_rt.fibers(), Arc::new(new_comp.inject));
-    updated.iter().for_each(|f| f.replace_runtime(Arc::clone(&new_rt), Arc::clone(&new_inject)));
+    updated.iter().for_each(|f| f.replace_runtime(&new_rt, Arc::clone(&new_inject)));
     if !same_id && old_rt.is_empty() {
       comps.prune_runtime_if_empty(old_rt.id, Some(&old_rt));
     }

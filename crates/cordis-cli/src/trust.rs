@@ -429,8 +429,8 @@ pub fn run_trust_rotate(o: &TrustRotateOptions) -> Result<TrustUpdateOutput, Str
 
   let mut next_store = store.clone();
   match o.signer_name.as_deref() {
-    Some(name) => next_store.insert_with_window_roles_and_signer_name(new_sk.public_key().clone(), o.not_before, o.key_expires_at, KeyRoles::ROOT, name),
-    None => next_store.insert_with_window_and_roles(new_sk.public_key().clone(), o.not_before, o.key_expires_at, KeyRoles::ROOT),
+    Some(name) => next_store.insert_with_window_roles_and_signer_name(new_sk.public_key(), o.not_before, o.key_expires_at, KeyRoles::ROOT, name),
+    None => next_store.insert_with_window_and_roles(new_sk.public_key(), o.not_before, o.key_expires_at, KeyRoles::ROOT),
   }
   .map_err(|e| format!("insert new root key: {e}"))?;
   if o.revoke_old {

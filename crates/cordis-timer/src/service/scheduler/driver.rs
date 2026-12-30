@@ -181,7 +181,7 @@ async fn execute_oneshot_inline(sched: &Arc<Scheduler>, shard: &Shard, dispatch:
           outcome
         }
         Poll::Pending => {
-          spawn_pending_oneshot(sched, state, ctx, run_number, (start, timeout_at, start_gen), job_ctx, fut.map_or_else(|f| f, box_unit));
+          spawn_pending_oneshot(sched, &state, &ctx, run_number, (start, timeout_at, start_gen), job_ctx, fut.map_or_else(|f| f, box_unit));
           *started_at = Some(Instant::now());
           return;
         }

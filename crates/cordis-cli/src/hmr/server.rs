@@ -80,7 +80,7 @@ impl HmrHttpControl {
       return Ok(());
     };
     match (req.method(), req.path()) {
-      ("GET" | "HEAD", HMR_CLIENT_ROUTE) => return self.handle_client_js(req, res, req.method() == "HEAD"),
+      ("GET" | "HEAD", HMR_CLIENT_ROUTE) => self.handle_client_js(req, res, req.method() == "HEAD"),
       ("GET", HMR_EVENTS_ROUTE) if self.has_bearer(req) || self.has_cookie(req) => self.handle_events(req, res),
       ("POST", HMR_RELOAD_ROUTE) if self.has_bearer(req) => return self.handle_reload(req, res).await,
       _ if !self.has_bearer(req) => Self::reply_text(res, 401, "unauthorized"),
@@ -88,23 +88,18 @@ impl HmrHttpControl {
     }
     Ok(())
   }
-  fn handle_client_js(&self, req: &Request, res: &Response, head: bool) -> Result<(), ServerError> {
+  fn handle_client_js(&self, req: &Request, res: &Response, head: bool) {
     let false = (self.auth_token.is_empty() || self.events_cookie_token.is_empty()) else {
       Self::reply_text(res, 401, "unauthorized");
-      return Ok(());
+      return;
     };
     let opts = CookieOptions::new().with_path(HMR_EVENTS_ROUTE).with_same_site(SameSite::Strict);
     res.set_header("cache-control", "no-store");
     let Ok(()) = res.set_cookie(HMR_SESSION_COOKIE_NAME, &self.events_cookie_token, &opts).map(|_| ()) else {
       Self::reply_text(res, 500, "invalid cookie");
-      return Ok(());
+      return;
     };
-    if head {
-      _ = (Self::apply_cors(res, req), res.no_content())
-    } else {
-      _ = res.set_header("content-type", JS_CONTENT_TYPE).bytes(Self::CLIENT_JS.as_bytes())
-    }
-    Ok(())
+    if head { _ = (Self::apply_cors(res, req), res.no_content()) } else { _ = res.set_header("content-type", JS_CONTENT_TYPE).bytes(Self::CLIENT_JS.as_bytes()) }
   }
   async fn handle_reload(&self, req: &Request, res: &Response) -> Result<(), ServerError> {
     let true = Self::single_hdr(req, "content-type", 256).and_then(|r| r.split(';').next()).is_some_and(|m| m.trim().eq_ignore_ascii_case(POSTCARD_CONTENT_TYPE)) else {
