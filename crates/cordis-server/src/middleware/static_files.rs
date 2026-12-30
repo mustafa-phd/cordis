@@ -78,7 +78,7 @@ mod native {
   use crate::http::sanitized_header_value;
   use crate::response::FinalizedBody;
   use crate::response::file::native::{
-    ConfinedRoot, FileCandidate, FileServePolicy, RootCache, apply_file_outcome, decode_rel, dotfile_err, fs_error_status, prepare_file_outcome, push_file_variants, push_segments,
+    ConfinedRoot, FileCandidate, FileServePolicy, RequestFileParams, RootCache, apply_file_outcome, decode_rel, dotfile_err, fs_error_status, prepare_file_outcome, push_file_variants, push_segments,
     request_file_params, resolve_confined_root, resolve_root_url, retry_fs_transient, validate_rel_path,
   };
   use crate::server::router::prefix_from_path;
@@ -156,7 +156,7 @@ mod native {
       return if e.code == FsErrorCode::PermissionDenied { empty(403) } else { reject(404, next).await };
     }
     let Ok(confined) = resolve_confined_root(&st.fs, &st.root, Some(&st.root_cache)).await else { return empty(500) };
-    let (req_hdrs, is_head, pre_buf, pre_len, inline_limit) = request_file_params(Some(&req), st.cfg.precompressed);
+    let RequestFileParams { req_hdrs, is_head, pre_buf, pre_len, inline_limit } = request_file_params(Some(&req), st.cfg.precompressed);
     let rctx = ResolveCtx { st, confined: &confined, pre_encs: &pre_buf[..pre_len], inline_limit };
     let policy = FileServePolicy { etag: st.cfg.etag, last_modified: st.cfg.last_modified, accept_ranges: st.cfg.accept_ranges, content_type: None };
     let outcome = match retry_fs_transient(|| async {

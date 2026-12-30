@@ -339,7 +339,7 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
     return encode_ntex_response(early, version, None::<NoH2Trailers>);
   }
   let bad_req = || encode_ntex_response(early_response(400, b"Bad Request", version != Version::HTTP_2), version, None::<NoH2Trailers>);
-  let authority = match (nreq.head().authority(), nreq.uri().authority().map(|a| a.as_str())) {
+  let authority = match (nreq.head().authority(), nreq.uri().authority().map(ntex::url::Authority::as_str)) {
     (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => return bad_req(),
     (a, b) => a.or(b),
   };
