@@ -171,6 +171,39 @@ fn run_perf_benchmarks() {
   let rich_schema = make_rich_schema();
   b!("schema_compile_rich", 5_000, black_box(&rich_schema).compile());
 
+  let fwd_chain_schema = {
+    let mut defs: Vec<(String, SchemaType)> = (0..4_080).map(|i| (format!("d{i:04}"), SchemaType::ref_def(format!("d{:04}", i + 1)))).collect();
+    defs.push(("d4080".into(), SchemaType::object().field_with_default("x", SchemaType::integer(), ConfigValue::Int(1)).build()));
+    SchemaType::defs(defs, SchemaType::ref_def("d0000"))
+  };
+  b!("schema_compile_fwd_ref_chain_4080", 20, black_box(&fwd_chain_schema).compile());
+
+  let rev_chain_schema = {
+    let mut defs = Vec::with_capacity(4_081);
+    defs.push(("d0000".into(), SchemaType::integer()));
+    for i in 1..=4_080 {
+      defs.push((format!("d{i:04}"), SchemaType::ref_def(format!("d{:04}", i - 1))));
+    }
+    SchemaType::defs(defs, SchemaType::union([SchemaType::string(), SchemaType::ref_def("d4080")]))
+  };
+  b!("schema_compile_rev_ref_chain_4080", 20, black_box(&rev_chain_schema).compile());
+
+  let many_defaults_schema = {
+    let mut defs = Vec::with_capacity(34);
+    for i in 0..32usize {
+      let next = format!("n{i:02}_next");
+      defs.push((format!("n{i:02}"), SchemaType::union([SchemaType::ref_def(&next), SchemaType::ref_def(&next)])));
+      defs.push((next, SchemaType::ref_def(format!("n{:02}", i + 1))));
+    }
+    defs.push(("n32".into(), SchemaType::integer_range(Some(10), Some(20))));
+    let mut obj = SchemaType::object();
+    for i in 0..2_000usize {
+      obj = obj.field_with_default(&format!("f{i:04}"), SchemaType::ref_def("n00"), ConfigValue::Int(0));
+    }
+    SchemaType::defs(defs, obj.build())
+  };
+  b!("schema_compile_2000_defaults_budget", 5, black_box(&many_defaults_schema).compile());
+
   for (name, n, iters) in [("compiled_validate_obj_16", 16, 100_000), ("compiled_validate_obj_96", 96, 20_000)] {
     let (c, v) = (make_obj_schema(n, false).compile(), make_obj_val(n, false));
     b!(ok name, iters, c.validate(black_box(&v)));

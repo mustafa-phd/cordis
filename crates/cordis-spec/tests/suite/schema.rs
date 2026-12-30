@@ -2747,3 +2747,125 @@ fn string_affix_constraints_validation_unicode_serde_and_tagged_unions() {
   assert!(bad_pfx_union.validate(&cfg_val!({ "kind" => "ok", "val" => "hi" })).is_ok());
   assert_compiled_parity(&bad_pfx_union, &[cfg_val!({ "kind" => "alpha", "val" => 1 }), cfg_val!({ "kind" => "ok", "val" => "hi" }), cfg_val!({ "kind" => "ok", "val" => 9 })]);
 }
+
+#[test]
+fn linear_compile_forward_and_reverse_4096_ref_chains() {
+  // 1. Forward 4,080-node Defs/Ref chain with default at tail (O(V+E) propagate_has_defaults)
+  let mut fwd_long: Vec<(String, SchemaType)> = (0..4_080).map(|i| (format!("d{i:04}"), SchemaType::ref_def(format!("d{:04}", i + 1)))).collect();
+  fwd_long.push(("d4080".into(), SchemaType::object().field_with_default("x", s_int(), cfg_val!(7)).build()));
+  let fwd_long_schema = SchemaType::defs(fwd_long, SchemaType::ref_def("d0000"));
+  let fwd_long_compiled = fwd_long_schema.compile();
+  assert_err_contains(fwd_long_compiled.validate(&cfg_val!({})), "nesting depth exceeded");
+  assert_err_contains(fwd_long_compiled.resolve(&cfg_val!({})), "nesting depth exceeded");
+
+  // Forward chain within MAX_SCHEMA_DEPTH verifies exact has_defaults propagation to root
+  let mut fwd_ok: Vec<(String, SchemaType)> = (0..60).map(|i| (format!("d{i:04}"), SchemaType::ref_def(format!("d{:04}", i + 1)))).collect();
+  fwd_ok.push(("d0060".into(), SchemaType::object().field_with_default("x", s_int(), cfg_val!(7)).build()));
+  let fwd_ok_schema = SchemaType::defs(fwd_ok, SchemaType::ref_def("d0000"));
+  assert_eq!(fwd_ok_schema.resolve(&cfg_val!({})).unwrap(), cfg_val!({ "x" => 7 }));
+  assert_compiled_parity(&fwd_ok_schema, &[cfg_val!({}), cfg_val!({ "x" => 9 })]);
+
+  // 2. Reverse 4,080-node Defs/Ref chain inside Union (O(V+E) compute_union_kind_masks + MASK_FATAL)
+  let mut rev_long = Vec::with_capacity(4_081);
+  rev_long.push(("d0000".into(), s_int()));
+  for i in 1..=4_080 {
+    rev_long.push((format!("d{i:04}"), SchemaType::ref_def(format!("d{:04}", i - 1))));
+  }
+  let rev_long_schema = SchemaType::defs(rev_long, SchemaType::union([s_str(), SchemaType::ref_def("d4080")]));
+  let rev_long_compiled = rev_long_schema.compile();
+  assert!(rev_long_compiled.validate(&cfg_val!("ok")).is_ok());
+  assert_err_contains(rev_long_compiled.validate(&cfg_val!(true)), "nesting depth exceeded");
+  assert_err_contains(rev_long_compiled.resolve(&cfg_val!(true)), "nesting depth exceeded");
+  assert_compiled_parity(&rev_long_schema, &[cfg_val!("ok"), cfg_val!(true)]);
+
+  // Reverse chain within MAX_SCHEMA_DEPTH preserves exact non-fatal kind mask dispatch
+  let mut rev_ok = Vec::with_capacity(61);
+  rev_ok.push(("d0000".into(), s_int()));
+  for i in 1..=60 {
+    rev_ok.push((format!("d{i:04}"), SchemaType::ref_def(format!("d{:04}", i - 1))));
+  }
+  let rev_ok_schema = SchemaType::defs(rev_ok, SchemaType::union([s_str(), SchemaType::ref_def("d0060")]));
+  assert!(rev_ok_schema.validate(&cfg_val!("ok")).is_ok());
+  assert!(rev_ok_schema.validate(&cfg_val!(42)).is_ok());
+  assert_err_contains(rev_ok_schema.validate(&cfg_val!(true)), "no union variant matched a boolean");
+  assert_compiled_parity(&rev_ok_schema, &[cfg_val!("ok"), cfg_val!(42), cfg_val!(true)]);
+
+  // 3. 4,080-node cyclic Defs/Ref ring (single large Tarjan SCC) inside Union and OneOf
+  let ring_defs = || (0..4_080usize).map(|i| (format!("r{i:04}"), SchemaType::ref_def(format!("r{:04}", (i + 1) % 4_080)))).collect::<Vec<_>>();
+  let ring_union = SchemaType::defs(ring_defs(), SchemaType::union([s_str(), SchemaType::ref_def("r0000")]));
+  let ring_oneof = SchemaType::defs(ring_defs(), SchemaType::from(SchemaKind::OneOf { variants: vec![s_str(), SchemaType::ref_def("r0000")] }));
+  assert!(ring_union.validate(&cfg_val!("ok")).is_ok());
+  assert_err_contains(ring_union.validate(&cfg_val!(42)), "nesting depth exceeded");
+  assert_err_contains(ring_oneof.validate(&cfg_val!("ok")), "nesting depth exceeded");
+  assert_compiled_parity(&ring_union, &[cfg_val!("ok"), cfg_val!(42)]);
+  assert_compiled_parity(&ring_oneof, &[cfg_val!("ok"), cfg_val!(42)]);
+
+  // 4. Compound has_defaults propagation across Optional, Tuple, AllOf, Conditional, Union, Object
+  let compound = SchemaType::defs(
+    [
+      ("a_root", SchemaType::ref_def("b_opt")),
+      ("b_opt", SchemaType::ref_def("c_cond").optional()),
+      ("c_cond", SchemaType::conditional(SchemaType::boolean(), Some(SchemaType::boolean()), Some(SchemaType::ref_def("d_all")))),
+      ("d_all", SchemaType::all_of([SchemaType::ref_def("e_tuple")])),
+      ("e_tuple", SchemaType::tuple([SchemaType::ref_def("f_union")]).build()),
+      ("f_union", SchemaType::union([s_str(), SchemaType::ref_def("g_obj")])),
+      ("g_obj", SchemaType::object().field_with_default("k", s_int(), cfg_val!(99)).build()),
+    ],
+    SchemaType::ref_def("a_root"),
+  );
+  assert_eq!(compound.resolve(&cfg_val!([{}])).unwrap(), cfg_val!([{ "k" => 99 }]));
+  assert_compiled_parity(&compound, &[cfg_val!(null), cfg_val!([{}]), cfg_val!(["s"])]);
+}
+
+#[test]
+fn shared_compile_budget_across_2000_defaults() {
+  // 1. 2,000 leaf defaults compile quickly and resolve completely
+  let mut leaf_obj = SchemaType::object();
+  for i in 0..2_000usize {
+    leaf_obj = leaf_obj.field_with_default(&format!("f{i:04}"), s_int(), cfg_val!(i as i64));
+  }
+  let leaf_schema = leaf_obj.build();
+  let leaf_resolved = leaf_schema.resolve(&cfg_val!({})).unwrap();
+  assert_eq!(leaf_resolved.as_object().unwrap().len(), 2_000);
+  assert_eq!(leaf_resolved.get("f0000"), Some(&cfg_val!(0)));
+  assert_eq!(leaf_resolved.get("f1999"), Some(&cfg_val!(1999)));
+
+  // 2. 2,000 expensive non-leaf defaults share a single compile-time step budget
+  let mut dag_defs = Vec::with_capacity(65);
+  for i in 0..32usize {
+    let next = format!("n{i:02}_next");
+    dag_defs.push((format!("n{i:02}"), SchemaType::union([SchemaType::ref_def(&next), SchemaType::ref_def(&next)])));
+    dag_defs.push((next, SchemaType::ref_def(format!("n{:02}", i + 1))));
+  }
+  dag_defs.push(("n32".into(), s_ir(Some(10), Some(20))));
+  let mut exp_obj = SchemaType::object();
+  for i in 0..2_000usize {
+    exp_obj = exp_obj.field_with_default(&format!("f{i:04}"), SchemaType::ref_def("n00"), cfg_val!(0));
+  }
+  let exp_schema = SchemaType::defs(dag_defs.clone(), exp_obj.build());
+  let exp_compiled = exp_schema.compile();
+  assert!(exp_compiled.validate(&cfg_val!({})).is_ok());
+  assert_err_contains(exp_compiled.resolve(&cfg_val!({})), "step budget exceeded");
+
+  // 3. When compile-time budget is exhausted by one default, remaining non-leaf defaults stay
+  // uncached (depth 0) and still evaluate lazily and accurately at runtime under MAX_EVAL_STEPS
+  dag_defs.push(("inner".into(), SchemaType::object().field_with_default("x", s_int(), cfg_val!(42)).build()));
+  let mut mixed_obj = SchemaType::object();
+  for i in 0..1_999usize {
+    mixed_obj = mixed_obj.field_with_default(&format!("f{i:04}"), SchemaType::ref_def("inner"), cfg_val!({}));
+  }
+  // f1999 is pre-evaluated first (reverse order) and exhausts the shared compile-time step budget
+  mixed_obj = mixed_obj.field_with_default("f1999", SchemaType::ref_def("n00"), cfg_val!(0));
+  let mixed_schema = SchemaType::defs(dag_defs, mixed_obj.build());
+  let mixed_compiled = mixed_schema.compile();
+  // Provide f1999 explicitly (valid value 15) and most fields, leaving f0000..f0004 omitted
+  let mut input_entries: Vec<(String, ConfigValue)> = (5..1_999usize).map(|i| (format!("f{i:04}"), cfg_val!({ "x" => i as i64 }))).collect();
+  input_entries.push(("f1999".into(), cfg_val!(15)));
+  let input = ConfigValue::object(input_entries);
+  let resolved = mixed_compiled.resolve(&input).unwrap();
+  for i in 0..5usize {
+    assert_eq!(resolved.get(&format!("f{i:04}")), Some(&cfg_val!({ "x" => 42 })));
+  }
+  assert_eq!(resolved.get("f1999"), Some(&cfg_val!(15)));
+  assert_compiled_parity(&mixed_schema, &[input]);
+}
