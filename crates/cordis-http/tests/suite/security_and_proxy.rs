@@ -2108,3 +2108,86 @@ http_test!(ssrf_dual_stack_proxy_retains_and_filters_addresses_for_local_address
 
   ctx.fiber().dispose().await.unwrap();
 });
+
+http_test!(h1_framing_trims_only_ascii_ows_and_rejects_unicode_and_ctl_whitespace, {
+  const BAD_WS: &[&[u8]] = &[
+    &[0xC2, 0xA0],       // UTF-8 U+00A0 NBSP
+    &[0xE2, 0x80, 0x80], // UTF-8 U+2000 EN QUAD
+    &[0xE3, 0x80, 0x80], // UTF-8 U+3000 IDEOGRAPHIC SPACE
+    &[0x0B],             // ASCII VT
+    &[0x0C],             // ASCII FF
+  ];
+
+  let (ctx, http) = single_worker_http(HttpConfig::default());
+
+  // 1. Direct HTTP/1.1 responses: Content-Length & Transfer-Encoding with Unicode or VT/FF padding must be rejected.
+  for ws in BAD_WS {
+    for leading in [true, false] {
+      let mut cl_raw = b"HTTP/1.1 200 OK\r\nContent-Length: ".to_vec();
+      if leading {
+        cl_raw.extend_from_slice(ws);
+        cl_raw.extend_from_slice(b"5");
+      } else {
+        cl_raw.extend_from_slice(b"5");
+        cl_raw.extend_from_slice(ws);
+      }
+      cl_raw.extend_from_slice(b"\r\nConnection: close\r\n\r\nhello");
+      let srv = spawn_raw_once_server(cl_raw).await;
+      assert!(timed(http.get(srv.url_for("/cl")).send(), "bad cl framing").await.is_err(), "expected rejection for Content-Length ws={ws:02x?} leading={leading}");
+
+      let mut te_raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ".to_vec();
+      if leading {
+        te_raw.extend_from_slice(ws);
+        te_raw.extend_from_slice(b"chunked");
+      } else {
+        te_raw.extend_from_slice(b"chunked");
+        te_raw.extend_from_slice(ws);
+      }
+      te_raw.extend_from_slice(b"\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\nX-Tr: smuggled\r\n\r\n");
+      let srv = spawn_raw_once_server(te_raw).await;
+      assert!(timed(http.get(srv.url_for("/te")).send(), "bad te framing").await.is_err(), "expected rejection for Transfer-Encoding ws={ws:02x?} leading={leading}");
+    }
+  }
+
+  // 2. Valid ASCII SP/HTAB OWS padding on Content-Length and Transfer-Encoding: chunked still succeeds.
+  let cl_ok = spawn_raw_once_server(b"HTTP/1.1 200 OK\r\nContent-Length: \t 5 \t\r\nConnection: close\r\n\r\nhello".to_vec()).await;
+  assert_eq!(timed(get_text(&http, &cl_ok.url_for("/cl-ok")), "valid cl ows").await, "hello");
+
+  let te_ok = spawn_raw_once_server(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \t chunked \t\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\nX-Tr: ok\r\n\r\n".to_vec()).await;
+  let resp = timed(http.get(te_ok.url_for("/te-ok")).send(), "valid te ows").await.unwrap();
+  let tr_fut = resp.take_trailers_receiver().expect("chunked response with valid OWS should expose trailers receiver");
+  assert_eq!(resp.text().await.unwrap(), "hello");
+  let tr = tr_fut.await.unwrap().expect("expected chunked trailers");
+  assert_eq!(tr.get("x-tr"), Some("ok"));
+
+  ctx.fiber().dispose().await.unwrap();
+
+  // 3. Proxy CONNECT responses (ConnectCodec -> scan_h1_framing): Unicode and VT/FF Content-Length padding rejected with ProtocolError, valid SP/HTAB passes framing.
+  #[cfg(feature = "tls")]
+  {
+    for ws in BAD_WS {
+      for leading in [true, false] {
+        let mut raw = b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: ".to_vec();
+        if leading {
+          raw.extend_from_slice(ws);
+          raw.extend_from_slice(b"0");
+        } else {
+          raw.extend_from_slice(b"0");
+          raw.extend_from_slice(ws);
+        }
+        raw.extend_from_slice(b"\r\n\r\n");
+        let bp = spawn_stalling_server(raw, None).await;
+        let (c, h) = single_worker_http(HttpConfig::new().proxy(ProxyConfig::https(bp.url())));
+        let err = timed(h.get("https://localhost:443/p").connect_timeout(2_000).send(), "bad connect cl ows").await.unwrap_err();
+        assert_err_code(&err, HttpErrorCode::ProtocolError);
+        c.fiber().dispose().await.unwrap();
+      }
+    }
+
+    let ok_proxy = spawn_raw_once_server(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: \t 0 \t\r\n\r\n".to_vec()).await;
+    let (c, h) = single_worker_http(HttpConfig::new().proxy(ProxyConfig::https(ok_proxy.url())));
+    let err = timed(h.get("https://localhost:443/p").connect_timeout(2_000).send(), "valid connect cl ows").await.unwrap_err();
+    assert_err_code_msg(&err, HttpErrorCode::NetworkError, "HTTP 407");
+    c.fiber().dispose().await.unwrap();
+  }
+});
