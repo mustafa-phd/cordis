@@ -307,7 +307,7 @@ fn read_chunk_with(to_read: usize, f: impl FnOnce(&mut [u8]) -> FsResult<usize>)
   (buf.truncate(filled), Ok(buf)).1
 }
 
-pub(in crate::local) fn read_limit_err(len: u64, max: u64, url: &Url) -> FsError {
+fn read_limit_err(len: u64, max: u64, url: &Url) -> FsError {
   fserr(FsErrorCode::PermissionDenied, url, format!("file size {len} exceeds limit of {max} bytes"))
 }
 pub(in crate::local) fn check_read_limit(len: u64, max_bytes: Option<u64>, url: &Url) -> FsResult<()> {
@@ -316,7 +316,7 @@ pub(in crate::local) fn check_read_limit(len: u64, max_bytes: Option<u64>, url: 
   }
   Ok(())
 }
-pub(in crate::local) fn read_probe_cap(already: u64, max: u64, url: &Url) -> FsResult<usize> {
+fn read_probe_cap(already: u64, max: u64, url: &Url) -> FsResult<usize> {
   ensure(already <= max, || read_limit_err(already, max, url))?;
   Ok(usize::try_from(max - already).unwrap_or(usize::MAX).saturating_add(1))
 }

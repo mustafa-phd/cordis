@@ -202,7 +202,7 @@ impl<T> TrieNode<T> {
 }
 #[derive(Debug, Clone)]
 pub(crate) struct UrlPrefixTrie<T> {
-  pub catch_all: Option<T>,
+  pub(crate) catch_all: Option<T>,
   schemes: Vec<(String, T)>,
   prefixes: Vec<(String, TrieNode<T>)>,
 }
@@ -231,7 +231,7 @@ impl<T> UrlPrefixTrie<T> {
     let root = Self::get_or_insert_in(&mut self.prefixes, sc, TrieNode::default);
     Some(&mut trie_segs(root_seg, tail).fold(root, |n, s| n.get_or_insert_child(s)).value)
   }
-  pub(crate) fn get_or_insert_with(&mut self, prefix: &str, init: impl FnOnce() -> T) -> Option<&mut T> {
+  fn get_or_insert_with(&mut self, prefix: &str, init: impl FnOnce() -> T) -> Option<&mut T> {
     if let Some(sc) = prefix.strip_suffix(':') {
       return Some(Self::get_or_insert_in(&mut self.schemes, sc, init));
     }

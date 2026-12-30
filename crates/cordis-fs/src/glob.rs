@@ -377,7 +377,7 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
           }
         }
         (trim_lead, i) = (false, i + 1);
-        fg.push('}');
+        emit(false, '}');
       }
       b'*' => {
         let j = b[i..].iter().position(|&c| c != b'*').map_or(b.len(), |k| i + k);

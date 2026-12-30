@@ -67,11 +67,7 @@ impl TempFileBuilder {
     ensure(self.rand_bytes <= MAX_TEMP_RAND_BYTES, || inv_path(parent, format!("temp rand_bytes exceeds maximum of {MAX_TEMP_RAND_BYTES}")))?;
     if self.rand_bytes == 0 {
       let combined_len = self.prefix.len() + self.suffix.len();
-      let is_dot = (self.prefix == "." && self.suffix.is_empty())
-        || (self.prefix.is_empty() && self.suffix == ".")
-        || (self.prefix == ".." && self.suffix.is_empty())
-        || (self.prefix.is_empty() && self.suffix == "..")
-        || (self.prefix == "." && self.suffix == ".");
+      let is_dot = combined_len <= 2 && self.prefix.bytes().chain(self.suffix.bytes()).all(|b| b == b'.');
       ensure(combined_len > 0 && !is_dot, || inv_path(parent, "temp name must not be empty or a dot segment"))?;
     }
     Ok(())
