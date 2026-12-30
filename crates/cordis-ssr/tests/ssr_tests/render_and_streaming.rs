@@ -9740,3 +9740,138 @@ assert.deepEqual(order, [
 "#;
   run_node_vm(DETACHED_AND_PREC_VM_JS, &[("CORDIS_SWAP_JS", swap_js)]);
 }
+
+#[tokio::test]
+async fn insights_scanner_nonce_head_swaps_late_meta_and_lifecycle() {
+  use cordis_ssr::{ForeignNsTracker, try_generate_csp_nonce};
+  use std::collections::HashSet;
+  use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  // 1. Fast thread-local CSPRNG produces unique valid 22-char base64url nonces across refills (>30).
+  let nonces: HashSet<String> = (0..100).map(|_| try_generate_csp_nonce().expect("nonce")).collect();
+  assert_eq!(nonces.len(), 100, "100 generated nonces must all be unique");
+  assert!(nonces.iter().all(|n| n.len() == 22 && is_valid_csp_nonce(n)));
+
+  // 2. ForeignNsTracker: <template> save/restore, foreign <script> close restoring nested <svg> depth,
+  //    and HTML integration point (<foreignObject>) inside foreign <script>.
+  let mut tr = ForeignNsTracker::default();
+  tr.on_open("template", "", false);
+  tr.on_open("svg", "", false);
+  assert!(tr.in_foreign());
+  tr.on_close("template");
+  assert!(!tr.in_foreign() && tr.is_root(), "</template> must restore outer HTML namespace");
+
+  tr.on_open("svg", "", false);
+  tr.on_open("script", "", false);
+  assert!(tr.suppresses_nonce());
+  tr.on_open("svg", "", false); // unclosed nested <svg> inside foreign <script>
+  tr.on_close("script");
+  assert!(tr.in_foreign() && !tr.suppresses_nonce());
+  tr.on_close("svg");
+  assert!(!tr.in_foreign() && tr.is_root(), "closing foreign <script> must restore ns depth so </svg> exits foreign");
+
+  tr.on_open("svg", "", false);
+  tr.on_open("script", "", false);
+  tr.on_open("foreignObject", "", false);
+  assert!(!tr.in_foreign() && !tr.suppresses_nonce(), "<foreignObject> inside <svg><script> must enter HTML integration point");
+  tr.on_close("foreignObject");
+  assert!(tr.in_foreign() && tr.suppresses_nonce(), "closing <foreignObject> must return to <svg><script>");
+  tr.on_close("script");
+  tr.on_close("svg");
+  assert!(tr.is_root());
+
+  // 3. Html5Scanner::on_open_element_slow feeds rendered start tags (including void elements) outside ScanMode::Data.
+  let nonce = "GoodNonce1234567890AB";
+  let decl_closed_by_void = fragment([raw("<!bogus "), h("img").attr("alt", "x"), h("script").text("ok()")]);
+  let rendered_decl_close = render_to_string_with_options(decl_closed_by_void, &RenderOptions::new().with_nonce(nonce)).await.expect("decl close");
+  assert!(rendered_decl_close.contains(&format!(r#"<script nonce="{nonce}">ok()</script>"#)), "void element closing raw bogus comment must allow subsequent script nonce: {rendered_decl_close}");
+
+  // 4. Unclosed foreign <template> in OOO slot is closed on finish.
+  let ooo_foreign_tmpl =
+    drain_html_stream(render_stream_with_options(h("div").child(suspense("fb", async { raw("<svg><template>inner") })), RenderOptions::new().with_nonce(nonce))).await.expect("ooo foreign tmpl");
+  assert!(ooo_foreign_tmpl.contains("<svg><template>inner</template></template>"), "unclosed foreign <template> in OOO slot must be closed before outer slot </template>:\n{ooo_foreign_tmpl}");
+
+  // 5. Invalid CSP nonce fails closed across blocking, sync OOO, InOrder, and PPR resume.
+  let bad_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("bad nonce!");
+  assert!(render_to_string_with_options(h("p").text("x"), &bad_opts).await.is_err(), "blocking must reject invalid nonce");
+  assert!(drain_html_stream(render_stream_with_options(h("p").text("x"), bad_opts.clone())).await.is_err(), "sync OOO must reject invalid nonce");
+  assert!(drain_html_stream(render_stream_with_options(h("p").text("x"), bad_opts.clone().with_streaming_mode(StreamingMode::InOrder))).await.is_err(), "InOrder must reject invalid nonce");
+  let ppr = prerender(h("div").child(suspense("fb", async { h("p").text("ok") }))).await.expect("prerender");
+  assert!(prepare_resume(&ppr, PostponedSlots::new(), bad_opts).is_err(), "PPR resume must reject invalid nonce");
+
+  // 6. InOrder mode defers inline head swaps inside <svg> until back in safe HTML context.
+  let (open_svg, wait_svg) = make_gate();
+  let svg_page = document(
+    "en",
+    h("head").child(title("Init")),
+    h("body").child(h("svg").child(suspense("fb", async move {
+      wait_svg.await;
+      fragment([Html::Head(vec![meta("author", "DeferredInSvg")]), h("g")])
+    }))),
+  );
+  let mut svg_stream = render_stream_with_options(svg_page, RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder));
+  let first = svg_stream.next().await.expect("shell").expect("ok");
+  assert!(first.contains("<svg>"), "shell should flush up to <svg>: {first}");
+  open_svg();
+  let mut rest = String::new();
+  while let Some(chunk) = svg_stream.next().await {
+    rest.push_str(&chunk.expect("chunk"));
+  }
+  let full_svg = format!("{first}{rest}");
+  let svg_close = full_svg.find("</svg>").expect("missing </svg>");
+  let head_tpl = full_svg.find("cordis-head-").expect("deferred head swap must be emitted after </svg>");
+  assert!(head_tpl > svg_close, "InOrder head swap must be deferred past </svg>, got:\n{full_svg}");
+  assert!(full_svg.contains("DeferredInSvg"));
+
+  // 7. Server head sorting ignores invalid data-cordis-p when valid precedence is present.
+  let head_order_doc =
+    document("en", h("head").child(h("style").attr("data-cordis-p", "bad!value").attr("precedence", "high").text(".h{}")).child(h("style").attr("precedence", "reset").text(".r{}")), h("body"));
+  let sorted_html = render_to_string(head_order_doc).await;
+  let r_pos = sorted_html.find(".r{}").expect(".r");
+  let h_pos = sorted_html.find(".h{}").expect(".h");
+  assert!(r_pos < h_pos, "valid precedence=high must sort after reset even when invalid data-cordis-p is present:\n{sorted_html}");
+
+  // 8. Late-stream redirect and not_found after ResponseMeta::seal() emit meta-refresh & robots noindex.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let meta_handle = ResponseMeta::new();
+    let m_redir = meta_handle.clone();
+    let m_nf = meta_handle.clone();
+    let (open_late, wait_late) = make_gate();
+    let late_doc = document(
+      "en",
+      h("head").child(title("Late")),
+      h("body").child(suspense("loading", async move {
+        wait_late.await;
+        assert!(!m_redir.redirect(302, "/login?next=a&b=1"), "sealed redirect returns false");
+        assert!(!m_nf.not_found(), "sealed not_found returns false");
+        h("p").text("done")
+      })),
+    );
+    let prepared = prepare_stream_with_options(late_doc, RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode).with_response_meta(meta_handle.clone())).await.expect("prepare");
+    prepared.apply_response_headers(|_| {}, |_| false, |_, _| {}, |_, _| {});
+    assert!(meta_handle.is_sealed());
+    open_late();
+    let out = drain_html_stream(prepared.into_stream()).await.expect("late stream");
+    assert!(out.contains(r#"http-equiv="refresh" content="0;url=/login?next=a&amp;b=1""#), "{mode:?}: missing meta-refresh fallback:\n{out}");
+    assert!(out.contains(r#"name="robots" content="noindex""#), "{mode:?}: missing robots noindex fallback:\n{out}");
+  }
+
+  // 9. render_to_string_with_options invokes on_shell_ready and on_all_ready on success, on_shell_error on failure.
+  let (sh, al, er, she) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (sh_c, al_c, er_c, she_c) = (Arc::clone(&sh), Arc::clone(&al), Arc::clone(&er), Arc::clone(&she));
+  let ok_opts = RenderOptions::new()
+    .with_nonce_policy(NoncePolicy::Disabled)
+    .with_on_shell_ready(move || _ = sh_c.fetch_add(1, Ordering::SeqCst))
+    .with_on_all_ready(move || _ = al_c.fetch_add(1, Ordering::SeqCst))
+    .with_on_error(move |_| _ = er_c.fetch_add(1, Ordering::SeqCst))
+    .with_on_shell_error(move |_| _ = she_c.fetch_add(1, Ordering::SeqCst));
+  render_to_string_with_options(h("p").text("ok"), &ok_opts).await.expect("ok");
+  assert_eq!((sh.load(Ordering::SeqCst), al.load(Ordering::SeqCst), er.load(Ordering::SeqCst), she.load(Ordering::SeqCst)), (1, 1, 0, 0));
+
+  let err_opts = ok_opts.with_nonce("bad nonce!");
+  assert!(render_to_string_with_options(h("p").text("bad"), &err_opts).await.is_err());
+  assert_eq!((sh.load(Ordering::SeqCst), al.load(Ordering::SeqCst), er.load(Ordering::SeqCst), she.load(Ordering::SeqCst)), (1, 1, 1, 1));
+}

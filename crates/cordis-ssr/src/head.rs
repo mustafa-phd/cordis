@@ -107,19 +107,26 @@ fn precedence_bucket(node: &Html) -> Option<Cow<'static, str>> {
   if !is_style && !is_link {
     return None;
   }
-  let (mut is_sheet, mut prec) = (is_style, None);
+  let (mut is_sheet, mut prec): (bool, Option<(&Cow<'static, str>, &str)>) = (is_style, None);
   for (k, v) in attrs {
     if is_link && !is_sheet && k.len() == 3 && k.eq_ignore_ascii_case("rel") {
       is_sheet = v.eq_ignore_ascii_case("stylesheet");
-    } else if (k.len() == 13 && k.eq_ignore_ascii_case("data-cordis-p")) || (prec.is_none() && k.len() == 10 && k.eq_ignore_ascii_case("precedence")) {
-      prec = Some(v);
+    } else if k.len() == 13 && k.eq_ignore_ascii_case("data-cordis-p") {
+      if let Some(clean) = sanitize_precedence(v) {
+        prec = Some((v, clean));
+      }
+    } else if prec.is_none()
+      && k.len() == 10
+      && k.eq_ignore_ascii_case("precedence")
+      && let Some(clean) = sanitize_precedence(v)
+    {
+      prec = Some((v, clean));
     }
   }
   if !is_sheet {
     return None;
   }
-  let raw = prec?;
-  let clean = sanitize_precedence(raw)?;
+  let (raw, clean) = prec?;
   Some(if clean.len() == raw.len() { cow_lower(raw.clone()) } else { Cow::Owned(clean.to_ascii_lowercase()) })
 }
 fn precedence_rank(bucket: &str) -> u8 {

@@ -9,7 +9,7 @@ use super::{
   engine::{EngineMode, OooMode, StreamEngine},
   find_closing_tail_start,
   in_order::InOrderMode,
-  limit_err, make_to, notify_prepare_err, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, valid_nonce, validate_bootstrap,
+  limit_err, make_to, notify_prepare_err, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
   walk::{HeadShell, HeadState, Seg, TmplSink, WalkBudget, WalkMode, alloc_slot_id, emit_slot_marker, hoist_or_flatten_head, segs_bytes, walk_body_then_head, walk_with_sink},
 };
 use crate::{
@@ -340,7 +340,7 @@ fn split_prelude_with_spans(state: &PostponedState, nonce: Option<&str>, max_byt
 }
 
 fn collect_postponed_pending(state: &PostponedState, slots: &mut PostponedSlots, core: &mut StreamCore) -> Result<Vec<PendItem>, SsrError> {
-  let nonce = valid_nonce(core.opts.nonce.as_deref());
+  let nonce = validate_opt_nonce(core.opts.nonce.as_deref())?;
   let mut pending = Vec::with_capacity(state.slots.len());
   for slot in &state.slots {
     let idx = slot_index(slot.id, core.base_id)?;

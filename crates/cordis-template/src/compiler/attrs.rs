@@ -39,9 +39,13 @@ impl<'a> Scanner<'a, '_> {
         if needs_csp_nonce {
           match nonce_plan {
             NoncePlan::Always => {}
-            NoncePlan::None | NoncePlan::Fallback => {
+            NoncePlan::None => {
               Self::flush_lit(ops, lit);
               ops.push(IrOp::CspNonceAttr);
+            }
+            NoncePlan::Fallback => {
+              Self::flush_lit(ops, lit);
+              ops.push(IrOp::CspNonceAttrIfMissing);
             }
             plan @ NoncePlan::Single { .. } => inject_missing_csp_nonce(ops, plan),
           }
@@ -255,7 +259,8 @@ impl NoncePlan {
 fn inject_missing_csp_nonce(ops: &mut Vec<IrOp>, plan: NoncePlan) {
   match plan {
     NoncePlan::Always => {}
-    NoncePlan::None | NoncePlan::Fallback => ops.push(IrOp::CspNonceAttr),
+    NoncePlan::None => ops.push(IrOp::CspNonceAttr),
+    NoncePlan::Fallback => ops.push(IrOp::CspNonceAttrIfMissing),
     NoncePlan::Single { op_idx, kind } => match (&mut ops[op_idx], *kind) {
       (IrOp::Conditional { branches, else_ops }, NonceBranch::Cond { branches: bplans, else_plan }) => {
         for ((_, _, bops), bplan) in branches.iter_mut().zip(bplans) {
@@ -264,7 +269,7 @@ fn inject_missing_csp_nonce(ops: &mut Vec<IrOp>, plan: NoncePlan) {
         inject_missing_csp_nonce(else_ops, else_plan);
       }
       (IrOp::Loop { else_ops, .. }, NonceBranch::Loop { else_plan }) => inject_missing_csp_nonce(else_ops, else_plan),
-      _ => ops.push(IrOp::CspNonceAttr),
+      _ => ops.push(IrOp::CspNonceAttrIfMissing),
     },
   }
 }

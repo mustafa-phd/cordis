@@ -2072,3 +2072,69 @@ fn foreign_svg_math_hooks_and_scope_isolation_across_components_and_slots() {
   let r8 = render_to_string(&compile("<svg><Card><script>{x}</script></Card></svg>"), &p, &ctx).unwrap();
   assert!(r8.contains(r#"<script nonce="n456">42</script>"#), "component body inside outer svg should inherit foreign_depth: {r8}");
 }
+
+#[tokio::test]
+async fn insights_control_flow_foreign_ns_nonce_fallback_and_async_lifecycle() {
+  use cordis_ssr::{NoncePolicy, RenderOptions};
+  use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  };
+  let ctx = RenderContext::new().with_options(RenderOptions::new().with_nonce("n789"));
+
+  // 1. {#if}/{:else if}/{:else} snapshots & restores foreign_ns across branches and after {/if}.
+  let tpl_if = compile("{#if a}<svg>{:else if b}<script>let x = {v}</script>{:else}<script>let y = {v}</script>{/if}<script>let z = {v}</script>");
+  let p_b = props([("a", TemplateValue::Bool(false)), ("b", TemplateValue::Bool(true)), ("v", TemplateValue::Int(7))]);
+  let out_b = render_to_string(&tpl_if, &p_b, &ctx).unwrap();
+  assert_eq!(out_b, r#"<script nonce="n789">let x = {v}</script><script nonce="n789">let z = {v}</script>"#);
+
+  let p_e = props([("a", TemplateValue::Bool(false)), ("b", TemplateValue::Bool(false)), ("v", TemplateValue::Int(7))]);
+  let out_e = render_to_string(&tpl_if, &p_e, &ctx).unwrap();
+  assert_eq!(out_e, r#"<script nonce="n789">let y = {v}</script><script nonce="n789">let z = {v}</script>"#);
+
+  // 2. {#each}/{:else} snapshots & restores foreign_ns across loop body, {:else}, and after {/each}.
+  let tpl_each = compile("{#each xs as _}<svg>{:else}<script>let e = {v}</script>{/each}<script>let after = {v}</script>");
+  let p_empty = props([("xs", TemplateValue::List(vec![])), ("v", TemplateValue::Int(9))]);
+  let out_empty = render_to_string(&tpl_each, &p_empty, &ctx).unwrap();
+  assert_eq!(out_empty, r#"<script nonce="n789">let e = {v}</script><script nonce="n789">let after = {v}</script>"#);
+
+  // 3. NoncePlan::Fallback never emits duplicate nonce attributes when conditional/loop attrs emit a custom nonce.
+  let tpl_fb = compile(r#"<script {#if a}nonce="custom"{/if} {#if b}defer{/if}>1</script>"#);
+  let out_custom = render_to_string(&tpl_fb, &props([("a", TemplateValue::Bool(true)), ("b", TemplateValue::Bool(true))]), &ctx).unwrap();
+  assert_eq!(out_custom.matches("nonce=").count(), 1, "must not emit duplicate nonce: {out_custom}");
+  assert!(out_custom.contains(r#"nonce="custom""#), "expected custom nonce: {out_custom}");
+
+  let out_auto = render_to_string(&tpl_fb, &props([("a", TemplateValue::Bool(false)), ("b", TemplateValue::Bool(true))]), &ctx).unwrap();
+  assert_eq!(out_auto.matches("nonce=").count(), 1, "expected fallback CSP nonce: {out_auto}");
+  assert!(out_auto.contains(r#"nonce="n789""#), "expected n789: {out_auto}");
+
+  // Attribute value containing "nonce=1" must NOT falsely suppress the fallback CSP nonce.
+  let tpl_decoy = compile(r#"<script {#if a}data-x="nonce=1"{/if} {#if b}nonce="custom"{/if}>1</script>"#);
+  let out_decoy = render_to_string(&tpl_decoy, &props([("a", TemplateValue::Bool(true)), ("b", TemplateValue::Bool(false))]), &ctx).unwrap();
+  assert!(out_decoy.contains(r#"nonce="n789""#), "data-x=\"nonce=1\" must not suppress fallback CSP nonce: {out_decoy}");
+
+  // Loop with conditional custom nonce.
+  let tpl_loop_fb = compile(r#"<script {#each xs as x}{#if x}nonce="loopn"{/if}{/each}>1</script>"#);
+  let out_loop_yes = render_to_string(&tpl_loop_fb, &props([("xs", TemplateValue::List(vec![TemplateValue::Bool(true)]))]), &ctx).unwrap();
+  assert_eq!(out_loop_yes.matches("nonce=").count(), 1, "loop fallback must not duplicate nonce: {out_loop_yes}");
+  assert!(out_loop_yes.contains(r#"nonce="loopn""#));
+  let out_loop_no = render_to_string(&tpl_loop_fb, &props([("xs", TemplateValue::List(vec![TemplateValue::Bool(false)]))]), &ctx).unwrap();
+  assert_eq!(out_loop_no.matches("nonce=").count(), 1, "loop fallback must emit CSP nonce when omitted: {out_loop_no}");
+  assert!(out_loop_no.contains(r#"nonce="n789""#));
+
+  // 4. render_to_string_async invokes on_shell_ready and on_all_ready exactly once.
+  let (sh, al) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (sh_c, al_c) = (Arc::clone(&sh), Arc::clone(&al));
+  let async_ctx = RenderContext::new()
+    .with_options(
+      RenderOptions::new()
+        .with_nonce_policy(NoncePolicy::Disabled)
+        .with_on_shell_ready(move || _ = sh_c.fetch_add(1, Ordering::SeqCst))
+        .with_on_all_ready(move || _ = al_c.fetch_add(1, Ordering::SeqCst)),
+    )
+    .with_async_slot("s", || async { Ok("<span>slot</span>".to_owned()) });
+  let async_tpl = compile("<div><slot name=\"s\" /></div>");
+  let rendered = render_to_string_async(&async_tpl, &HashMap::new(), &async_ctx).await.unwrap();
+  assert_eq!(rendered, "<div><span>slot</span></div>");
+  assert_eq!((sh.load(Ordering::SeqCst), al.load(Ordering::SeqCst)), (1, 1), "render_to_string_async must invoke on_shell_ready and on_all_ready once");
+}

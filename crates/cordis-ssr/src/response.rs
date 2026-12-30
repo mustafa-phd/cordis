@@ -3,7 +3,7 @@ use crate::{
   http::{ascii_lower_stack, is_html_limited_bot, is_protocol_relative, is_valid_http_field_value, is_valid_http_token},
 };
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use cordis_integrity::InlineMap;
 use serde::Deserialize;
 use std::{
@@ -251,10 +251,23 @@ struct ResponseMetaState {
   sealed: bool,
   max_headers: usize,
   max_header_bytes: usize,
+  late_redirect: Option<String>,
+  late_not_found: bool,
 }
 impl Default for ResponseMetaState {
   fn default() -> Self {
-    Self { status: None, headers: None, next_seq: 0, count: 0, bytes: 0, sealed: false, max_headers: DEFAULT_MAX_RESPONSE_HEADERS, max_header_bytes: DEFAULT_MAX_RESPONSE_HEADER_BYTES }
+    Self {
+      status: None,
+      headers: None,
+      next_seq: 0,
+      count: 0,
+      bytes: 0,
+      sealed: false,
+      max_headers: DEFAULT_MAX_RESPONSE_HEADERS,
+      max_header_bytes: DEFAULT_MAX_RESPONSE_HEADER_BYTES,
+      late_redirect: None,
+      late_not_found: false,
+    }
   }
 }
 impl ResponseMetaState {
@@ -300,18 +313,23 @@ impl PartialEq for ResponseMetaState {
   }
 }
 impl Eq for ResponseMetaState {}
+#[derive(Default)]
+struct ResponseMetaInner {
+  state: Mutex<ResponseMetaState>,
+  has_late: AtomicBool,
+}
 #[derive(Clone, Default)]
-pub struct ResponseMeta(Arc<Mutex<ResponseMetaState>>);
+pub struct ResponseMeta(Arc<ResponseMetaInner>);
 impl fmt::Debug for ResponseMeta {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let g = lock(&self.0);
+    let g = lock(&self.0.state);
     f.debug_struct("ResponseMeta").field("status", &g.status).field("headers", &g.count).field("sealed", &g.sealed).finish()
   }
 }
 impl PartialEq for ResponseMeta {
   fn eq(&self, other: &Self) -> bool {
     Arc::ptr_eq(&self.0, &other.0) || {
-      let (a, b) = if (Arc::as_ptr(&self.0) as usize) < (Arc::as_ptr(&other.0) as usize) { (&self.0, &other.0) } else { (&other.0, &self.0) };
+      let (a, b) = if (Arc::as_ptr(&self.0) as usize) < (Arc::as_ptr(&other.0) as usize) { (&self.0.state, &other.0.state) } else { (&other.0.state, &self.0.state) };
       *lock(a) == *lock(b)
     }
   }
@@ -322,14 +340,33 @@ impl ResponseMeta {
     Self::default()
   }
   pub fn with_limits(max_headers: usize, max_header_bytes: usize) -> Self {
-    Self(Arc::new(Mutex::new(ResponseMetaState { max_headers, max_header_bytes, ..ResponseMetaState::default() })))
+    Self(Arc::new(ResponseMetaInner { state: Mutex::new(ResponseMetaState { max_headers, max_header_bytes, ..ResponseMetaState::default() }), has_late: AtomicBool::new(false) }))
   }
   pub fn set_status(&self, status: u16) -> bool {
-    (100..=599).contains(&status)
-      && self.try_mutate(|g| {
-        g.status = Some(status);
-        true
-      })
+    if !(100..=599).contains(&status) {
+      return false;
+    }
+    let mut g = lock(&self.0.state);
+    if g.sealed {
+      if status == 404 {
+        g.late_not_found = true;
+        self.0.has_late.store(true, Ordering::Release);
+      }
+      return false;
+    }
+    g.status = Some(status);
+    true
+  }
+  pub fn not_found(&self) -> bool {
+    self.set_status(404)
+  }
+  #[inline]
+  pub(crate) fn take_late_signals(&self) -> (Option<String>, bool) {
+    if !self.0.has_late.swap(false, Ordering::AcqRel) {
+      return (None, false);
+    }
+    let mut g = lock(&self.0.state);
+    (g.late_redirect.take(), std::mem::take(&mut g.late_not_found))
   }
   pub fn insert_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
     self.push_header(name.into(), value.into(), true)
@@ -338,24 +375,24 @@ impl ResponseMeta {
     self.push_header(name.into(), value.into(), false)
   }
   pub fn seal(&self) {
-    lock(&self.0).sealed = true;
+    lock(&self.0.state).sealed = true;
   }
   pub fn is_sealed(&self) -> bool {
-    lock(&self.0).sealed
+    lock(&self.0.state).sealed
   }
   pub fn status(&self) -> Option<u16> {
-    lock(&self.0).status
+    lock(&self.0.state).status
   }
   pub fn headers(&self) -> Vec<(String, String)> {
-    lock(&self.0).sorted_entries().into_iter().map(|(_, _, k, v)| (k.clone(), v.clone())).collect()
+    lock(&self.0.state).sorted_entries().into_iter().map(|(_, _, k, v)| (k.clone(), v.clone())).collect()
   }
   pub fn header_values(&self, name: &str) -> Vec<String> {
     let mut low_buf = [0u8; DEFAULT_MAX_HEADER_NAME_BYTES];
     let Some(low_key) = ascii_lower_stack(name, &mut low_buf) else { return Vec::new() };
-    lock(&self.0).headers.as_deref().and_then(|m| m.get(low_key)).map_or_else(Vec::new, |(_, es)| es.iter().map(|(_, _, _, v)| v.clone()).collect())
+    lock(&self.0.state).headers.as_deref().and_then(|m| m.get(low_key)).map_or_else(Vec::new, |(_, es)| es.iter().map(|(_, _, _, v)| v.clone()).collect())
   }
   fn try_mutate(&self, f: impl FnOnce(&mut ResponseMetaState) -> bool) -> bool {
-    let mut g = lock(&self.0);
+    let mut g = lock(&self.0.state);
     !g.sealed && f(&mut g)
   }
   fn push_header(&self, name: String, value: String, replace: bool) -> bool {
@@ -372,19 +409,22 @@ impl ResponseMeta {
     let raw = location.into();
     let trimmed = raw.trim_start_matches(|c: char| c.is_ascii_control() || c == ' ');
     let loc = if trimmed.len() == raw.len() { raw } else { trimmed.to_owned() };
-    (300..=399).contains(&status)
-      && loc.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES
-      && is_valid_http_field_value(&loc)
-      && is_safe_redirect_location(&loc)
-      && self.try_mutate(|g| {
-        g.try_set_header("location".into(), loc, true) && {
-          g.status = Some(status);
-          true
-        }
-      })
+    if !((300..=399).contains(&status) && loc.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES && is_valid_http_field_value(&loc) && is_safe_redirect_location(&loc)) {
+      return false;
+    }
+    let mut g = lock(&self.0.state);
+    if g.sealed {
+      g.late_redirect = Some(loc);
+      self.0.has_late.store(true, Ordering::Release);
+      return false;
+    }
+    g.try_set_header("location".into(), loc, true) && {
+      g.status = Some(status);
+      true
+    }
   }
   pub fn apply_headers(&self, mut set: impl FnMut(&str, &str), mut append: impl FnMut(&str, &str)) {
-    let ops: Vec<_> = lock(&self.0).sorted_entries().into_iter().map(|&(_, r, ref k, ref v)| (r, k.clone(), v.clone())).collect();
+    let ops: Vec<_> = lock(&self.0.state).sorted_entries().into_iter().map(|&(_, r, ref k, ref v)| (r, k.clone(), v.clone())).collect();
     ops.iter().for_each(|(r, k, v)| if *r { set(k, v) } else { append(k, v) });
   }
 }
@@ -399,10 +439,115 @@ pub enum NoncePolicy {
   Disabled,
 }
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+mod csprng {
+  use super::{SsrError, URL_SAFE_NO_PAD};
+  use base64::Engine as _;
+  use std::{cell::RefCell, format, prelude::v1::*, thread_local};
+
+  const NONCE_BYTES: usize = 16;
+  const BUF_LEN: usize = 30 * NONCE_BYTES; // 32 key bytes + 480 output bytes = 8 ChaCha20 blocks
+
+  struct State {
+    seeded: bool,
+    key: [u8; 32],
+    buf: [u8; BUF_LEN],
+    pos: usize,
+  }
+  impl Default for State {
+    fn default() -> Self {
+      Self { seeded: false, key: [0; 32], buf: [0; BUF_LEN], pos: BUF_LEN }
+    }
+  }
+  #[inline(always)]
+  fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(16);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(12);
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(8);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(7);
+  }
+  fn chacha20_block(key: &[u8; 32], ctr: u32) -> [u8; 64] {
+    let mut st = [
+      0x6170_7865,
+      0x3320_646e,
+      0x7962_2d32,
+      0x6b20_6574,
+      u32::from_le_bytes([key[0], key[1], key[2], key[3]]),
+      u32::from_le_bytes([key[4], key[5], key[6], key[7]]),
+      u32::from_le_bytes([key[8], key[9], key[10], key[11]]),
+      u32::from_le_bytes([key[12], key[13], key[14], key[15]]),
+      u32::from_le_bytes([key[16], key[17], key[18], key[19]]),
+      u32::from_le_bytes([key[20], key[21], key[22], key[23]]),
+      u32::from_le_bytes([key[24], key[25], key[26], key[27]]),
+      u32::from_le_bytes([key[28], key[29], key[30], key[31]]),
+      ctr,
+      0,
+      0,
+      0,
+    ];
+    let orig = st;
+    for _ in 0..10 {
+      qr(&mut st, 0, 4, 8, 12);
+      qr(&mut st, 1, 5, 9, 13);
+      qr(&mut st, 2, 6, 10, 14);
+      qr(&mut st, 3, 7, 11, 15);
+      qr(&mut st, 0, 5, 10, 15);
+      qr(&mut st, 1, 6, 11, 12);
+      qr(&mut st, 2, 7, 8, 13);
+      qr(&mut st, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 64];
+    for (i, (&a, &b)) in st.iter().zip(&orig).enumerate() {
+      out[i * 4..i * 4 + 4].copy_from_slice(&a.wrapping_add(b).to_le_bytes());
+    }
+    out
+  }
+  impl State {
+    #[cold]
+    fn refill(&mut self) -> Result<(), SsrError> {
+      if !self.seeded {
+        getrandom::fill(&mut self.key).map_err(|e| SsrError::from(format!("OS CSPRNG failed: {e}")))?;
+        self.seeded = true;
+      }
+      let b0 = chacha20_block(&self.key, 0);
+      let mut next_key = [0u8; 32];
+      next_key.copy_from_slice(&b0[..32]);
+      self.buf[..32].copy_from_slice(&b0[32..]);
+      for i in 1u32..8 {
+        let blk = chacha20_block(&self.key, i);
+        let off = 32 + (i as usize - 1) * 64;
+        self.buf[off..off + 64].copy_from_slice(&blk);
+      }
+      self.key = next_key;
+      self.pos = 0;
+      Ok(())
+    }
+    #[inline]
+    fn next_nonce(&mut self) -> Result<String, SsrError> {
+      if self.pos >= BUF_LEN {
+        self.refill()?;
+      }
+      let start = self.pos;
+      self.pos = start + NONCE_BYTES;
+      let mut out = String::with_capacity(22);
+      URL_SAFE_NO_PAD.encode_string(&self.buf[start..self.pos], &mut out);
+      self.buf[start..self.pos].fill(0);
+      Ok(out)
+    }
+  }
+  thread_local! {
+    static RNG: RefCell<State> = RefCell::new(State::default());
+  }
+  pub(super) fn try_generate() -> Result<String, SsrError> {
+    RNG.with(|cell| cell.borrow_mut().next_nonce())
+  }
+}
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
-  let mut bytes = [0u8; 16];
-  getrandom::fill(&mut bytes).map_err(|e| SsrError::from(format!("OS CSPRNG failed: {e}")))?;
-  Ok(URL_SAFE_NO_PAD.encode(bytes))
+  csprng::try_generate()
 }
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
@@ -594,7 +739,8 @@ impl RenderOptions {
     if user_agent.is_some_and(is_html_limited_bot) { StreamingMode::InOrder } else { self.streaming_mode }
   }
   pub fn try_for_request(&self) -> Result<Self, SsrError> {
-    if let Some(g) = &self.nonce_generator { self.try_for_request_with(&***g) } else { self.try_for_request_with(try_generate_csp_nonce) }
+    let nonce = self.try_resolve_nonce()?;
+    Ok(Self { response: ResponseMeta::new(), nonce, ..self.clone() })
   }
   pub fn for_request(&self) -> Self {
     self.try_for_request().unwrap_or_else(|_| Self { response: ResponseMeta::new(), nonce: None, ..self.clone() })
@@ -617,8 +763,15 @@ impl RenderOptions {
       .filter(|(k, _)| !has_header(k))
       .for_each(|(k, v)| set_header(k, v));
   }
+  #[inline]
   pub fn try_resolve_nonce(&self) -> Result<Option<String>, SsrError> {
-    if let Some(g) = &self.nonce_generator { self.try_resolve_nonce_with(&***g) } else { self.try_resolve_nonce_with(try_generate_csp_nonce) }
+    if let Some(g) = &self.nonce_generator {
+      self.try_resolve_nonce_with(&***g)
+    } else if self.nonce_policy == NoncePolicy::PerRequest {
+      try_generate_csp_nonce().map(Some)
+    } else {
+      Ok(None)
+    }
   }
   pub fn try_resolve_nonce_with<F: FnOnce() -> Result<String, SsrError>>(&self, gen_nonce: F) -> Result<Option<String>, SsrError> {
     match self.nonce_policy {

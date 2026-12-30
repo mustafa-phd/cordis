@@ -414,8 +414,10 @@ impl<'a> Scanner<'a, '_> {
   }
   fn scan_if(&mut self, cond_src: &str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<(IrOp, NoncePlan), TemplateError> {
     let track_nonce = matches!(mode, BlockMode::HtmlAttrs(_));
+    let saved_ns = self.foreign_ns;
     let cond = self.compile_lower(cond_src, sp)?;
     let (first_ops, first_plan) = self.scan_block_body(mode, &[":else if", ":else", "/if"])?;
+    self.foreign_ns = saved_ns;
     let mut branches = vec![(cond, sp, first_ops)];
     let mut bplans = if track_nonce { vec![first_plan] } else { Vec::new() };
     while self.i < self.end {
@@ -423,11 +425,13 @@ impl<'a> Scanner<'a, '_> {
       let (trimmed, lead) = trim_with_lead(tag);
       match trimmed {
         "/if" => {
+          self.foreign_ns = saved_ns;
           let plan = if track_nonce { NoncePlan::from_cond(bplans, NoncePlan::None) } else { NoncePlan::None };
           return Ok((IrOp::Conditional { branches, else_ops: Vec::new() }, plan));
         }
         ":else" => {
           let (else_ops, else_plan) = self.scan_else("/if", open, mode)?;
+          self.foreign_ns = saved_ns;
           let plan = if track_nonce { NoncePlan::from_cond(bplans, else_plan) } else { NoncePlan::None };
           return Ok((IrOp::Conditional { branches, else_ops }, plan));
         }
@@ -436,6 +440,7 @@ impl<'a> Scanner<'a, '_> {
           let nc_sp = self.sp(tsp.offset + lead + rel);
           let ncond = self.compile_lower(nc, nc_sp)?;
           let (bops, bplan) = self.scan_block_body(mode, &[":else if", ":else", "/if"])?;
+          self.foreign_ns = saved_ns;
           branches.push((ncond, nc_sp, bops));
           if track_nonce {
             bplans.push(bplan);
@@ -446,6 +451,7 @@ impl<'a> Scanner<'a, '_> {
     Err(TemplateError::parse("unclosed `{#if}` block", self.sp(open)))
   }
   fn scan_each(&mut self, header: &'a str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<(IrOp, NoncePlan), TemplateError> {
+    let saved_ns = self.foreign_ns;
     let (iter_src, binding) = split_each_header(header).ok_or_else(|| TemplateError::parse("expected `{#each iterable as item[, index]}`", sp))?;
     let check_ident = |s: &'a str, role: &str| {
       let b = s.as_bytes();
@@ -464,6 +470,7 @@ impl<'a> Scanner<'a, '_> {
     self.lower.next_slot += 1 + u32::from(index.is_some());
     let (idx_undo, item_undo) = (index.map(|n| (item_slot + 1, self.lower.scopes.push_scoped(n, item_slot + 1))), self.lower.scopes.push_scoped(item, item_slot));
     let body_res = self.scan_block_body(mode, &[":else", "/each"]);
+    self.foreign_ns = saved_ns;
     self.lower.scopes.pop_scoped(item_undo);
     idx_undo.into_iter().for_each(|(_, u)| self.lower.scopes.pop_scoped(u));
     self.lower.next_slot = saved_slot;
@@ -479,7 +486,11 @@ impl<'a> Scanner<'a, '_> {
     let (tag, tsp) = self.read_braced()?;
     let (else_ops, else_plan) = match tag.trim() {
       "/each" => (Vec::new(), NoncePlan::None),
-      ":else" => self.scan_else("/each", open, mode)?,
+      ":else" => {
+        let res = self.scan_else("/each", open, mode)?;
+        self.foreign_ns = saved_ns;
+        res
+      }
       other => return Err(TemplateError::parse(format!("expected `{{/each}}`, got `{{{other}}}`"), tsp)),
     };
     Ok((IrOp::Loop { iterable, item_slot, index_slot: idx_undo.map(|(s, _)| s), span: iter_sp, body, else_ops }, NoncePlan::from_loop(body_plan, else_plan)))
