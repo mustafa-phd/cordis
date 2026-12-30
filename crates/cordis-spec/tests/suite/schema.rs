@@ -91,11 +91,7 @@ fn primitives_strings_arrays_objects_builders_and_composition() {
       (cfg_val!(9_223_372_036_854_775_808.0), "outside 64-bit signed integer range"),
     ],
   );
-  check_cases(
-    &SchemaType::from(SchemaKind::String { min_len: Some(2), max_len: Some(4), one_of: None, format: None, starts_with: None, ends_with: None, contains: None }),
-    &[cfg_val!("hé")],
-    &[(cfg_val!("🚀"), "shorter than 2 chars"), (cfg_val!("abcde"), "longer than 4 chars")],
-  );
+  check_cases(&SchemaType::string().min_len(2).max_len(4), &[cfg_val!("hé")], &[(cfg_val!("🚀"), "shorter than 2 chars"), (cfg_val!("abcde"), "longer than 4 chars")]);
   check_cases(&SchemaType::one_of(["red", "green", "blue"]), &[cfg_val!("green")], &[(cfg_val!("yellow"), "value must be one of")]);
   check_cases(&SchemaType::one_of((0..40).map(|i| format!("opt_{i}"))), &[cfg_val!("opt_0"), cfg_val!("opt_39")], &[(cfg_val!("opt_40"), "value must be one of")]);
   check_cases(
@@ -265,15 +261,7 @@ fn string_format_scanners_and_schema_names() {
     assert_compiled_parity(&schema, &samples);
   }
   assert_compiled_parity(
-    &SchemaType::from(SchemaKind::String {
-      min_len: Some(3),
-      max_len: Some(32),
-      one_of: Some(vec!["a@b.co".into(), "c@d.io".into()]),
-      format: Some(StringFormat::Email),
-      starts_with: None,
-      ends_with: None,
-      contains: None,
-    }),
+    &SchemaType::one_of(["a@b.co", "c@d.io"]).min_len(3).max_len(32).with_format(StringFormat::Email),
     &[cfg_val!("a@b.co"), cfg_val!("x@y.zz"), cfg_val!("not-an-email"), cfg_val!("ab")],
   );
 }
@@ -559,10 +547,7 @@ fn unions_one_of_defaults_probing_paths_and_ambiguity() {
   let f1 = SchemaType::all_of([SchemaType::object().field_with_default("x", s_int(), cfg_val!(3)).lenient().build(), SchemaType::object().required_field("x", s_ir(Some(10), None)).lenient().build()]);
   let f2 = SchemaType::all_of([
     SchemaType::object().field_with_default("y", s_str(), cfg_val!("short")).lenient().build(),
-    SchemaType::object()
-      .required_field("y", SchemaType::from(SchemaKind::String { min_len: Some(10), max_len: None, one_of: None, format: None, starts_with: None, ends_with: None, contains: None }))
-      .lenient()
-      .build(),
+    SchemaType::object().required_field("y", SchemaType::string().min_len(10)).lenient().build(),
   ]);
   for s in [SchemaType::from(SchemaKind::Union { variants: vec![f1.clone(), f2.clone()] }), SchemaType::from(SchemaKind::OneOf { variants: vec![f1, f2] })] {
     let e = s.resolve(&cfg_val!({})).unwrap_err();
@@ -893,10 +878,7 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
     ),
     (s_ir(Some(-10), Some(10)), vec![cfg_val!(-10), cfg_val!(10.0), cfg_val!(-11), cfg_val!(11), cfg_val!(2.5), cfg_val!(9_223_372_036_854_775_808.0)]),
     (one_of_64.clone(), vec![cfg_val!("opt_00"), cfg_val!("opt_63"), cfg_val!("missing"), cfg_val!(42)]),
-    (
-      SchemaType::from(SchemaKind::String { min_len: Some(2), max_len: Some(4), one_of: None, format: None, starts_with: None, ends_with: None, contains: None }),
-      vec![cfg_val!("hé"), cfg_val!("🚀"), cfg_val!("abcde")],
-    ),
+    (SchemaType::string().min_len(2).max_len(4), vec![cfg_val!("hé"), cfg_val!("🚀"), cfg_val!("abcde")]),
     (SchemaType::union([s_str().optional(), s_ir(Some(10), None)]), vec![cfg_val!(null), cfg_val!("ok"), cfg_val!(12), cfg_val!(5), cfg_val!(false)]),
     (SchemaType::from(SchemaKind::Union { variants: vec![] }), vec![cfg_val!(1), cfg_val!("x")]),
     (SchemaType::from(SchemaKind::OneOf { variants: vec![] }), vec![cfg_val!(1), cfg_val!(null)]),
@@ -1129,15 +1111,7 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
   assert_eq!(dup_u.resolve(&dup_val).unwrap().get("src"), Some(&cfg_val!("first")));
   assert_err_contains(dup_o.validate(&dup_val), "matched more than one oneOf variant");
 
-  let enum256 = SchemaType::from(SchemaKind::String {
-    min_len: Some(10),
-    max_len: Some(10),
-    one_of: Some((0..256).map(|i| format!("option_{i:03}")).collect()),
-    format: None,
-    starts_with: None,
-    ends_with: None,
-    contains: None,
-  });
+  let enum256 = SchemaType::one_of((0..256).map(|i| format!("option_{i:03}"))).min_len(10).max_len(10);
   assert_compiled_parity(&enum256, &[cfg_val!("option_000"), cfg_val!("option_128"), cfg_val!("option_255"), cfg_val!("option_999"), cfg_val!("short"), cfg_val!(42)]);
 
   let mut mut_obj = SchemaType::object().required_field("port", s_ir(Some(1), Some(100))).field_with_default("mode", SchemaType::one_of(["fast", "safe"]), cfg_val!("safe")).build();
@@ -1771,13 +1745,7 @@ fn fixed_point_kind_masks_step_budget_and_unified_node_limits() {
 fn tagged_union_enforces_discriminator_length_and_format_constraints() {
   // 1. Two-field tagged union with min_len violated by discriminator literal
   let bad_min = SchemaType::union([
-    SchemaType::object()
-      .required_field(
-        "kind",
-        SchemaType::from(SchemaKind::String { min_len: Some(4), max_len: None, one_of: Some(vec!["a".into()]), format: None, starts_with: None, ends_with: None, contains: None }),
-      )
-      .required_field("val", s_int())
-      .build(),
+    SchemaType::object().required_field("kind", SchemaType::one_of(["a"]).min_len(4)).required_field("val", s_int()).build(),
     SchemaType::object().required_field("kind", SchemaType::one_of(["ok"])).required_field("val", s_str()).optional_field("flag", SchemaType::boolean()).with_default(cfg_val!(true)).build(),
   ]);
   assert_compiled_parity(&bad_min, &[cfg_val!({ "kind" => "a", "val" => 1 }), cfg_val!({ "kind" => "ok", "val" => "hi" })]);
@@ -1787,13 +1755,7 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
 
   // 2. Two-field tagged union with max_len violated by discriminator literal (no defaults anywhere)
   let bad_max = SchemaType::union([
-    SchemaType::object()
-      .required_field(
-        "kind",
-        SchemaType::from(SchemaKind::String { min_len: None, max_len: Some(2), one_of: Some(vec!["long_tag".into()]), format: None, starts_with: None, ends_with: None, contains: None }),
-      )
-      .required_field("val", s_int())
-      .build(),
+    SchemaType::object().required_field("kind", SchemaType::one_of(["long_tag"]).max_len(2)).required_field("val", s_int()).build(),
     SchemaType::object().required_field("kind", SchemaType::one_of(["b"])).required_field("val", s_str()).build(),
   ]);
   assert_compiled_parity(&bad_max, &[cfg_val!({ "kind" => "long_tag", "val" => 7 }), cfg_val!({ "kind" => "b", "val" => "x" })]);
@@ -1803,21 +1765,7 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
 
   // 3. Two-field tagged union & oneOf with format constraint violated by discriminator literal
   let bad_fmt_variants = vec![
-    SchemaType::object()
-      .required_field(
-        "kind",
-        SchemaType::from(SchemaKind::String {
-          min_len: None,
-          max_len: None,
-          one_of: Some(vec!["not-an-email".into()]),
-          format: Some(StringFormat::Email),
-          starts_with: None,
-          ends_with: None,
-          contains: None,
-        }),
-      )
-      .required_field("val", s_int())
-      .build(),
+    SchemaType::object().required_field("kind", SchemaType::one_of(["not-an-email"]).with_format(StringFormat::Email)).required_field("val", s_int()).build(),
     SchemaType::object().required_field("kind", SchemaType::one_of(["other"])).required_field("val", s_str()).build(),
   ];
   for s in [SchemaType::union(bad_fmt_variants.clone()), SchemaType::from(SchemaKind::OneOf { variants: bad_fmt_variants })] {
@@ -1831,21 +1779,7 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
 
   // 4. Valid constrained discriminator (satisfies min_len, max_len, and format) + plain tagged union fast path
   let good_constrained = SchemaType::union([
-    SchemaType::object()
-      .required_field(
-        "kind",
-        SchemaType::from(SchemaKind::String {
-          min_len: Some(5),
-          max_len: Some(32),
-          one_of: Some(vec!["a@b.com".into()]),
-          format: Some(StringFormat::Email),
-          starts_with: None,
-          ends_with: None,
-          contains: None,
-        }),
-      )
-      .required_field("val", s_int())
-      .build(),
+    SchemaType::object().required_field("kind", SchemaType::one_of(["a@b.com"]).min_len(5).max_len(32).with_format(StringFormat::Email)).required_field("val", s_int()).build(),
     SchemaType::object().required_field("kind", SchemaType::one_of(["plain"])).required_field("val", s_str()).build(),
   ]);
   assert_compiled_parity(&good_constrained, &[cfg_val!({ "kind" => "a@b.com", "val" => 1 }), cfg_val!({ "kind" => "plain", "val" => "hi" }), cfg_val!({ "kind" => "a@b.com", "val" => "wrong" })]);
@@ -2716,15 +2650,13 @@ fn string_affix_constraints_validation_unicode_serde_and_tagged_unions() {
   assert_compiled_parity(&uni, &[cfg_val!("🚀-café-日本語"), cfg_val!("🚀-cafe-日本語"), cfg_val!("x-café-日本語"), cfg_val!("🚀-café-en")]);
 
   // 4. Combined with min_len, max_len, format, and one_of
-  let combined = SchemaType::from(SchemaKind::String {
-    min_len: Some(10),
-    max_len: Some(40),
-    one_of: Some(vec!["https://api.cordis.dev/v1.json".into(), "http://legacy.cordis.dev/v1.json".into()]),
-    format: Some(StringFormat::Uri),
-    starts_with: Some("https://".into()),
-    ends_with: Some(".json".into()),
-    contains: Some("cordis.dev".into()),
-  });
+  let combined = SchemaType::one_of(["https://api.cordis.dev/v1.json", "http://legacy.cordis.dev/v1.json"])
+    .min_len(10)
+    .max_len(40)
+    .with_format(StringFormat::Uri)
+    .starts_with("https://")
+    .ends_with(".json")
+    .contains("cordis.dev");
   assert!(combined.validate(&cfg_val!("https://api.cordis.dev/v1.json")).is_ok());
   assert_err_contains(combined.validate(&cfg_val!("http://legacy.cordis.dev/v1.json")), "must start with");
   assert_err_contains(combined.validate(&cfg_val!("https://other.cordis.dev/v1.json")), "value must be one of");
@@ -2931,4 +2863,36 @@ fn union_kind_masks_propagate_nested_object_and_tuple_fatals() {
   assert!(rec_tup_union.validate(&cfg_val!("ok")).is_ok());
   assert_err_contains(rec_tup_union.validate(&cfg_val!(true)), "no union variant matched a boolean");
   assert_compiled_parity(&rec_tup_union, &[rec_tup_val, cfg_val!("ok"), cfg_val!(true)]);
+}
+
+#[test]
+fn string_length_builders_min_max_and_non_empty() {
+  let bounded = SchemaType::string().min_len(2).max_len(5);
+  check_cases(&bounded, &[cfg_val!("ab"), cfg_val!("héllo")], &[(cfg_val!("a"), "shorter than 2 chars"), (cfg_val!("abcdef"), "longer than 5 chars")]);
+  assert_compiled_parity(&bounded, &[cfg_val!(""), cfg_val!("a"), cfg_val!("ab"), cfg_val!("héllo"), cfg_val!("abcdef")]);
+
+  let ne = SchemaType::string().non_empty();
+  assert_eq!(ne, SchemaType::string().min_len(1));
+  check_cases(&ne, &[cfg_val!("x"), cfg_val!("🚀")], &[(cfg_val!(""), "shorter than 1 chars")]);
+  assert_compiled_parity(&ne, &[cfg_val!(""), cfg_val!("x")]);
+
+  let chained =
+    SchemaType::one_of(["https://a.example/x", "http://b.example/y"]).non_empty().min_len(12).max_len(24).with_format(StringFormat::Uri).starts_with("https://").ends_with("/x").contains("example");
+  assert!(chained.validate(&cfg_val!("https://a.example/x")).is_ok());
+  assert_err_contains(chained.validate(&cfg_val!("http://b.example/y")), "must start with");
+  assert_compiled_parity(&chained, &[cfg_val!("https://a.example/x"), cfg_val!("http://b.example/y"), cfg_val!("short")]);
+
+  // Overwrite behavior and inverted bounds (min_len > max_len)
+  let overwritten = SchemaType::string().min_len(10).min_len(2).max_len(1).max_len(4);
+  assert_eq!(overwritten, SchemaType::string().min_len(2).max_len(4));
+  let inverted = SchemaType::string().min_len(5).max_len(2);
+  assert_err_contains(inverted.validate(&cfg_val!("abc")), "shorter than 5 chars");
+  assert_compiled_parity(&inverted, &[cfg_val!("a"), cfg_val!("abc"), cfg_val!("abcdef")]);
+
+  // Silent no-op on non-string schemas
+  for base in [SchemaType::integer(), SchemaType::boolean(), SchemaType::number(), SchemaType::object().build(), SchemaType::array(SchemaType::string()).build()] {
+    assert_eq!(base.clone().min_len(3), base);
+    assert_eq!(base.clone().max_len(10), base);
+    assert_eq!(base.clone().non_empty(), base);
+  }
 }

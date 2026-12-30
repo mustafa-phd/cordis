@@ -16,7 +16,9 @@ use error::map_wit_error_code;
 use error::transport_err;
 pub use error::{DnsErrorPayload, ErrorCode, FieldSizePayload, HttpError, TlsAlertReceivedPayload};
 pub use extensions::Extensions;
-pub use extract::{Extension, ExtractionRejection, FromRequest, FromRequestParts, Handler, Headers, Path, Postcard, RequestParts, State, typed};
+pub use extract::{
+  Extension, ExtractionRejection, FromRef, FromRequest, FromRequestParts, Handler, Headers, MiddlewareFn, Path, Postcard, RequestParts, State, StreamingHandler, from_fn_with_state, typed,
+};
 #[cfg(feature = "std")]
 pub use extract::{Form, Query};
 pub use router::{

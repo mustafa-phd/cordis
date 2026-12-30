@@ -70,6 +70,8 @@ fn execute_doctor_fix(
       let opts = SignWasmOptions {
         wasm_path: wasm_path.to_string_lossy().into_owned(),
         secret_key_path: sign_key_path.to_string_lossy().into_owned(),
+        key_env: None,
+        password_stdin: false,
         out_path: None,
         plugin_name,
         manifest_path: None,

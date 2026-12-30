@@ -183,6 +183,8 @@ pub struct KeygenOptions {
   pub out_public: String,
   pub role: KeygenRole,
   pub out_trust_store: Option<String>,
+  pub encrypt: bool,
+  pub password_stdin: bool,
   pub force: bool,
   pub json: bool,
 }
@@ -190,6 +192,8 @@ pub struct KeygenOptions {
 pub struct SignWasmOptions {
   pub wasm_path: String,
   pub secret_key_path: String,
+  pub key_env: Option<String>,
+  pub password_stdin: bool,
   pub out_path: Option<String>,
   pub plugin_name: Option<String>,
   pub manifest_path: Option<String>,
@@ -199,8 +203,97 @@ pub struct SignWasmOptions {
 pub struct SignLedgerOptions {
   pub ledger_path: String,
   pub secret_key_path: String,
+  pub key_env: Option<String>,
+  pub password_stdin: bool,
   pub out_path: Option<String>,
   pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustInspectOptions {
+  pub store_path: String,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustInitOptions {
+  pub store_path: String,
+  pub public_key_path: Option<String>,
+  pub role: Option<String>,
+  pub not_before: Option<u64>,
+  pub key_expires_at: Option<u64>,
+  pub signer_name: Option<String>,
+  pub force: bool,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustAddOptions {
+  pub store_path: String,
+  pub public_key_path: String,
+  pub role: Option<String>,
+  pub not_before: Option<u64>,
+  pub key_expires_at: Option<u64>,
+  pub signer_name: Option<String>,
+  pub root_key_path: Option<String>,
+  pub key_env: Option<String>,
+  pub password_stdin: bool,
+  pub expires_at: Option<u64>,
+  pub out_path: Option<String>,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustRevokeOptions {
+  pub store_path: String,
+  pub key_id: String,
+  pub root_key_path: Option<String>,
+  pub key_env: Option<String>,
+  pub password_stdin: bool,
+  pub expires_at: Option<u64>,
+  pub out_path: Option<String>,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustRotateOptions {
+  pub store_path: String,
+  pub root_key_path: Option<String>,
+  pub key_env: Option<String>,
+  pub new_root_key_path: Option<String>,
+  pub new_root_key_env: Option<String>,
+  pub password_stdin: bool,
+  pub keep_old: bool,
+  pub revoke_old: bool,
+  pub not_before: Option<u64>,
+  pub key_expires_at: Option<u64>,
+  pub signer_name: Option<String>,
+  pub expires_at: Option<u64>,
+  pub out_path: Option<String>,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustApplyOptions {
+  pub store_path: String,
+  pub update_path: String,
+  pub now: Option<u64>,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustAction {
+  Inspect(TrustInspectOptions),
+  Init(TrustInitOptions),
+  Add(TrustAddOptions),
+  Revoke(TrustRevokeOptions),
+  Rotate(TrustRotateOptions),
+  Apply(TrustApplyOptions),
+}
+impl TrustAction {
+  pub const fn json(&self) -> bool {
+    match self {
+      Self::Inspect(o) => o.json,
+      Self::Init(o) => o.json,
+      Self::Add(o) => o.json,
+      Self::Revoke(o) => o.json,
+      Self::Rotate(o) => o.json,
+      Self::Apply(o) => o.json,
+    }
+  }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyLedgerOptions {
@@ -293,6 +386,7 @@ pub enum CliAction {
   SignLedger(SignLedgerOptions),
   VerifyLedger(VerifyLedgerOptions),
   VerifyWasm(VerifyWasmOptions),
+  Trust(TrustAction),
   Wit { version: String, world: String, out_path: Option<String> },
   Schema { service: Option<String>, schema_path: Option<String>, out_path: Option<String> },
   Manifest(ManifestAction),
@@ -322,13 +416,31 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
   let false = p.fl("help") else {
     return Ok(CliAction::Output(p.pos.first().and_then(|sub| show_command_help(&format!("{} {sub}", spec.name))).or_else(|| show_command_help(spec.name)).unwrap_or_else(show_command_list)));
   };
-  let (c, path, graph, req_key) = (
-    spec.name,
-    || p.pos.first().copied().unwrap_or(&base.path).to_owned(),
-    || p.opt("graph").map(|g| GraphFormat::parse(g).map_err(|e| syn(spec.name, e))).transpose(),
-    || p.sopt("key").ok_or_else(|| syn(spec.name, "missing required `--key <path>`")),
-  );
-  let max_p = if matches!(c, "keygen" | "schema") { 0 } else { 1 + usize::from(matches!(c, "manifest" | "help")) };
+  let (c, path, graph) = (spec.name, || p.pos.first().copied().unwrap_or(&base.path).to_owned(), || p.opt("graph").map(|g| GraphFormat::parse(g).map_err(|e| syn(spec.name, e))).transpose());
+  let key_env_opt = || -> Result<Option<String>, CliError> {
+    if !p.fl("key-env") {
+      return Ok(None);
+    }
+    let var = p.opt("key-env").unwrap_or(crate::DEFAULT_SIGNING_KEY_ENV).trim();
+    ensure(!var.is_empty(), || syn(spec.name, "`--key-env` variable name cannot be empty"))?;
+    Ok(Some(var.to_owned()))
+  };
+  let req_signing_key = || -> Result<(String, Option<String>), CliError> {
+    let key = p.sopt("key");
+    let key_env = key_env_opt()?;
+    match (key, key_env) {
+      (Some(_), Some(_)) => Err(syn(spec.name, "cannot use `--key` and `--key-env` together")),
+      (Some(k), None) => Ok((k, None)),
+      (None, Some(ev)) => Ok((String::new(), Some(ev))),
+      (None, None) => Err(syn(spec.name, "missing required `--key <path>` or `--key-env [var]`")),
+    }
+  };
+  let max_p = match c {
+    "keygen" | "schema" => 0,
+    "trust" => 3,
+    "manifest" | "help" => 2,
+    _ => 1,
+  };
   ensure(p.pos.len() <= max_p, || syn(c, format!("unexpected argument `{}`", p.pos[max_p])))?;
   match c {
     "help" => match (p.pos.first().copied(), p.pos.get(1).copied()) {
@@ -414,14 +526,40 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
     "keygen" => {
       let role = p.opt("role").map(|r| KeygenRole::parse(r).map_err(|e| syn(c, e))).transpose()?.unwrap_or_default();
       let (out_secret, out_public) = (p.opt("out-secret").unwrap_or(DEFAULT_SECRET_KEY_PATH).into(), p.opt("out-public").unwrap_or(DEFAULT_PUBLIC_KEY_PATH).into());
-      Ok(CliAction::Keygen(KeygenOptions { out_secret, out_public, role, out_trust_store: p.sopt("out-trust-store"), force: p.fl("force"), json: p.fl("json") }))
+      let (encrypt, password_stdin) = (p.fl("encrypt"), p.fl("password-stdin"));
+      Ok(CliAction::Keygen(KeygenOptions {
+        out_secret,
+        out_public,
+        role,
+        out_trust_store: p.sopt("out-trust-store"),
+        encrypt: encrypt || password_stdin,
+        password_stdin,
+        force: p.fl("force"),
+        json: p.fl("json"),
+      }))
     }
     "sign-wasm" => {
-      let (wasm_path, secret_key_path) = (p.req(c, 0, "missing required <wasm> path")?, req_key()?);
-      Ok(CliAction::SignWasm(SignWasmOptions { wasm_path, secret_key_path, out_path: p.sopt("out"), plugin_name: p.sopt("plugin-name"), manifest_path: p.sopt("manifest"), json: p.fl("json") }))
+      let wasm_path = p.req(c, 0, "missing required <wasm> path")?;
+      let (secret_key_path, key_env) = req_signing_key()?;
+      let password_stdin = p.fl("password-stdin");
+      ensure(!(secret_key_path == "-" && password_stdin), || syn(c, "cannot use `--key -` and `--password-stdin` together"))?;
+      Ok(CliAction::SignWasm(SignWasmOptions {
+        wasm_path,
+        secret_key_path,
+        key_env,
+        password_stdin,
+        out_path: p.sopt("out"),
+        plugin_name: p.sopt("plugin-name"),
+        manifest_path: p.sopt("manifest"),
+        json: p.fl("json"),
+      }))
     }
     "sign-ledger" => {
-      Ok(CliAction::SignLedger(SignLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, secret_key_path: req_key()?, out_path: p.sopt("out"), json: p.fl("json") }))
+      let ledger_path = p.req(c, 0, "missing required <ledger> path")?;
+      let (secret_key_path, key_env) = req_signing_key()?;
+      let password_stdin = p.fl("password-stdin");
+      ensure(!(secret_key_path == "-" && password_stdin), || syn(c, "cannot use `--key -` and `--password-stdin` together"))?;
+      Ok(CliAction::SignLedger(SignLedgerOptions { ledger_path, secret_key_path, key_env, password_stdin, out_path: p.sopt("out"), json: p.fl("json") }))
     }
     "verify-ledger" => Ok(CliAction::VerifyLedger(VerifyLedgerOptions {
       ledger_path: p.req(c, 0, "missing required <ledger> path")?,
@@ -438,6 +576,97 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         plugin_name: p.sopt("plugin-name"),
         manifest_path: p.sopt("manifest"),
         json: p.fl("json"),
+      }))
+    }
+    "trust" => {
+      let sub = p.req(c, 0, "missing subcommand (`inspect`, `init`, `add`, `revoke`, `rotate`, or `apply`)")?;
+      let store_path = p.req(c, 1, "missing required <store> path")?;
+      let json = p.fl("json");
+      let parse_u64 = |flag: &str| p.opt(flag).map(|raw| raw.trim().parse::<u64>().map_err(|_| syn(c, format!("invalid timestamp `{raw}` for `--{flag}`")))).transpose();
+      let (not_before, key_expires_at, expires_at, now) = (parse_u64("not-before")?, parse_u64("key-expires-at")?, parse_u64("expires-at")?, parse_u64("now")?);
+      let key_env = key_env_opt()?;
+      let root_key_path = p.sopt("root-key");
+      let password_stdin = p.fl("password-stdin");
+      if sub != "apply" {
+        ensure(p.pos.len() <= 2, || syn(c, format!("unexpected argument `{}`", p.pos[2])))?;
+      }
+      Ok(CliAction::Trust(match sub.as_str() {
+        "inspect" => TrustAction::Inspect(TrustInspectOptions { store_path, json }),
+        "init" => TrustAction::Init(TrustInitOptions {
+          store_path,
+          public_key_path: p.sopt("public-key"),
+          role: p.sopt("role"),
+          not_before,
+          key_expires_at,
+          signer_name: p.sopt("signer-name"),
+          force: p.fl("force"),
+          json,
+        }),
+        "add" => {
+          ensure(!(root_key_path.is_some() && key_env.is_some()), || syn(c, "cannot use `--root-key` and `--key-env` together"))?;
+          ensure(!(root_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--root-key -` and `--password-stdin` together"))?;
+          let public_key_path = p.sopt("public-key").ok_or_else(|| syn(c, "missing required `--public-key <path>`"))?;
+          TrustAction::Add(TrustAddOptions {
+            store_path,
+            public_key_path,
+            role: p.sopt("role"),
+            not_before,
+            key_expires_at,
+            signer_name: p.sopt("signer-name"),
+            root_key_path,
+            key_env,
+            password_stdin,
+            expires_at,
+            out_path: p.sopt("out"),
+            json,
+          })
+        }
+        "revoke" => {
+          ensure(!(root_key_path.is_some() && key_env.is_some()), || syn(c, "cannot use `--root-key` and `--key-env` together"))?;
+          ensure(root_key_path.is_some() || key_env.is_some(), || syn(c, "missing required `--root-key <path>` or `--key-env [var]`"))?;
+          ensure(!(root_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--root-key -` and `--password-stdin` together"))?;
+          let key_id = p.sopt("key-id").ok_or_else(|| syn(c, "missing required `--key-id <hex>`"))?;
+          TrustAction::Revoke(TrustRevokeOptions { store_path, key_id, root_key_path, key_env, password_stdin, expires_at, out_path: p.sopt("out"), json })
+        }
+        "rotate" => {
+          ensure(!(root_key_path.is_some() && key_env.is_some()), || syn(c, "cannot use `--root-key` and `--key-env` together"))?;
+          ensure(root_key_path.is_some() || key_env.is_some(), || syn(c, "missing required `--root-key <path>` or `--key-env [var]`"))?;
+          let (new_root_key_path, new_root_key_env) = (p.sopt("new-root-key"), p.sopt("new-root-key-env"));
+          ensure(!(new_root_key_path.is_some() && new_root_key_env.is_some()), || syn(c, "cannot use `--new-root-key` and `--new-root-key-env` together"))?;
+          ensure(new_root_key_path.is_some() || new_root_key_env.is_some(), || syn(c, "missing required `--new-root-key <path>` or `--new-root-key-env <var>`"))?;
+          ensure(!((root_key_path.as_deref() == Some("-") || new_root_key_path.as_deref() == Some("-")) && password_stdin), || {
+            syn(c, "cannot combine stdin secret key (`-`) with `--password-stdin`")
+          })?;
+          let (keep_old, revoke_old) = (p.fl("keep-old"), p.fl("revoke-old"));
+          ensure(!(keep_old && revoke_old), || syn(c, "cannot use `--keep-old` and `--revoke-old` together"))?;
+          TrustAction::Rotate(TrustRotateOptions {
+            store_path,
+            root_key_path,
+            key_env,
+            new_root_key_path,
+            new_root_key_env,
+            password_stdin,
+            keep_old,
+            revoke_old,
+            not_before,
+            key_expires_at,
+            signer_name: p.sopt("signer-name"),
+            expires_at,
+            out_path: p.sopt("out"),
+            json,
+          })
+        }
+        "apply" => {
+          let update_opt = p.sopt("update");
+          let update_pos = p.pos.get(2).copied().map(str::to_owned);
+          let update_path = match (update_pos, update_opt) {
+            (Some(_), Some(_)) => return Err(syn(c, "cannot specify both positional <update> and `--update <path>`")),
+            (Some(u), None) | (None, Some(u)) => u,
+            (None, None) => return Err(syn(c, "missing required <update> path (or `--update <path>`)")),
+          };
+          TrustAction::Apply(TrustApplyOptions { store_path, update_path, now, json })
+        }
+        other => return Err(syn(c, format_invalid_choice("unknown trust subcommand", other, spec.subcommands, ""))),
       }))
     }
     "wit" => {

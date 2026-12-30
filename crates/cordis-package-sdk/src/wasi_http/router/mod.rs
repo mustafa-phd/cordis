@@ -35,6 +35,7 @@ macro_rules! define_router {
     pub struct $name<S = ()> {
       root: TrieNode<$handler_ty<S>>,
       middlewares: Vec<$mw_ty<S>>,
+      route_middlewares: Vec<$mw_ty<S>>,
       state: S,
     }
     impl Default for $name<()> {
@@ -49,7 +50,7 @@ macro_rules! define_router {
     }
     impl<S: 'static> $name<S> {
       pub fn with_state(state: S) -> Self {
-        Self { root: TrieNode::default(), middlewares: Vec::new(), state }
+        Self { root: TrieNode::default(), middlewares: Vec::new(), route_middlewares: Vec::new(), state }
       }
       #[inline]
       pub fn state(&self) -> &S {
@@ -69,7 +70,22 @@ macro_rules! define_router {
       fn run_mw(&self, $($arg: $aty),+, leaf: impl Fn($($aty),+, &S) -> $h_ret) -> $h_ret {
         if self.middlewares.is_empty() { leaf($($arg),+, &self.state) } else { Self::dispatch_mw(&self.middlewares, $($arg),+, &self.state, &leaf) }
       }
-      fn into_wrapped_root_parts(root: TrieNode<$handler_ty<S>>, middlewares: Vec<$mw_ty<S>>) -> TrieNode<$handler_ty<S>> {
+      #[inline]
+      fn run_route_mw(&self, $($arg: $aty),+, leaf: impl Fn($($aty),+, &S) -> $h_ret) -> $h_ret {
+        if self.route_middlewares.is_empty() {
+          self.run_mw($($arg),+, leaf)
+        } else {
+          self.run_mw($($arg),+, |$($arg),+, s| Self::dispatch_mw(&self.route_middlewares, $($arg),+, s, &leaf))
+        }
+      }
+      fn into_wrapped_root_parts(mut root: TrieNode<$handler_ty<S>>, middlewares: Vec<$mw_ty<S>>, route_middlewares: Vec<$mw_ty<S>>) -> TrieNode<$handler_ty<S>> {
+        if !route_middlewares.is_empty() {
+          let rmws: Arc<[$mw_ty<S>]> = Arc::from(route_middlewares);
+          root = root.map_route_handlers(&|h| {
+            let rmws = Arc::clone(&rmws);
+            Box::new(move |$($arg),+, state: &S| Self::dispatch_mw(&rmws, $($arg),+, state, &*h)) as $handler_ty<S>
+          });
+        }
         if middlewares.is_empty() {
           root
         } else {
@@ -124,15 +140,23 @@ macro_rules! define_router {
       pub fn layer_with_state<$($r_gen: $r_bound + 'static,)* M: Fn($($aty),+, &S, $stateful_next<'_, S>) -> $ret_ty + 'static>(&mut self, mw: M) -> &mut Self {
         self.middleware_with_state(mw)
       }
+      pub fn route_layer<$($r_gen: $r_bound + 'static,)* M: Fn($($aty),+, $next_ty<'_>) -> $ret_ty + 'static>(&mut self, $amw: M) -> &mut Self {
+        self.route_middlewares.push($arc_expr);
+        self
+      }
+      pub fn route_layer_with_state<$($r_gen: $r_bound + 'static,)* M: Fn($($aty),+, &S, $stateful_next<'_, S>) -> $ret_ty + 'static>(&mut self, $asmw: M) -> &mut Self {
+        self.route_middlewares.push($arc_stateful_expr);
+        self
+      }
       pub fn nest(&mut self, prefix: &str, sub: Self) -> &mut Self {
-        let sub_root = Self::into_wrapped_root_parts(sub.root, sub.middlewares);
+        let sub_root = Self::into_wrapped_root_parts(sub.root, sub.middlewares, sub.route_middlewares);
         let mut params = Vec::new();
         self.root.walk_mut(strip_query(prefix), &mut params).merge_from(sub_root, &params);
         self
       }
       pub fn nest_with_state<S2: 'static>(&mut self, prefix: &str, sub: $name<S2>) -> &mut Self {
         let state = Arc::new(sub.state);
-        let bound_root = $name::<S2>::into_wrapped_root_parts(sub.root, sub.middlewares).map_handlers(&|h| {
+        let bound_root = $name::<S2>::into_wrapped_root_parts(sub.root, sub.middlewares, sub.route_middlewares).map_handlers(&|h| {
           let state = Arc::clone(&state);
           Box::new(move |$($arg),+, _: &S| h($($arg),+, &state)) as $handler_ty<S>
         });
@@ -146,15 +170,18 @@ macro_rules! define_router {
           let state = Arc::clone(&state);
           Box::new(move |$($arg),+, _: &()| h($($arg),+, &state)) as $handler_ty<()>
         });
-        let middlewares = self
-          .middlewares
-          .into_iter()
-          .map(|mw| {
-            let state = Arc::clone(&state);
-            Arc::new(move |$($arg),+, _: &(), next: $stateful_next<'_, ()>| mw($($arg),+, &state, &|$($arg),+, _| next($($arg),+, &()))) as $mw_ty<()>
-          })
-          .collect();
-        $name { root, middlewares, state: () }
+        let wrap_mws = |mws: Vec<$mw_ty<S>>| -> Vec<$mw_ty<()>> {
+          mws
+            .into_iter()
+            .map(|mw| {
+              let state = Arc::clone(&state);
+              Arc::new(move |$($arg),+, _: &(), next: $stateful_next<'_, ()>| mw($($arg),+, &state, &|$($arg),+, _| next($($arg),+, &()))) as $mw_ty<()>
+            })
+            .collect()
+        };
+        let middlewares = wrap_mws(self.middlewares);
+        let route_middlewares = wrap_mws(self.route_middlewares);
+        $name { root, middlewares, route_middlewares, state: () }
       }
       define_router!(@verbs ($($aty),+), [$($r_gen : $r_bound),*], $ret_ty;
         get/get_with_state => Get, post/post_with_state => Post, put/put_with_state => Put,
@@ -215,7 +242,7 @@ define_router!(
   arc_stateful_mw(mw) => Arc::new(move |req, params, state: &S, next: StatefulRouteNext<'_, S>| mw(req, params, state, next).into_response());
   handle(self, request: Request) {
     init => let is_head = request.method == Method::Head;
-    found(e, params) => self.run_mw(request, params, |req, p, s| (e.handler)(req, p, s)),
+    found(e, params) => self.run_route_mw(request, params, |req, p, s| (e.handler)(req, p, s)),
     fallback(fb, params) => self.run_mw(request, params, fb),
     err(resp) => self.run_mw(request, RouteParams::default(), |_, _, _| resp.clone()),
     finish(resp) => super::finalize_response(resp, is_head)
@@ -223,9 +250,9 @@ define_router!(
 );
 
 macro_rules! impl_typed_verbs {
-  ($($fn_name:ident => $method:ident),+ $(,)?) => {
+  ($trait_path:path; $($fn_name:ident => $method:ident),+ $(,)?) => {
     $(
-      pub fn $fn_name<T, H: super::Handler<T, S>>(&mut self, path: &str, handler: H) -> &mut Self {
+      pub fn $fn_name<T, H: $trait_path>(&mut self, path: &str, handler: H) -> &mut Self {
         self.route_typed(Method::$method, path, handler)
       }
     )+
@@ -246,6 +273,7 @@ impl<S: 'static> Router<S> {
     self
   }
   impl_typed_verbs!(
+    super::Handler<T, S>;
     get_typed => Get,
     post_typed => Post,
     put_typed => Put,
@@ -265,12 +293,37 @@ define_router!(
   arc_stateful_mw(mw) => Arc::new(mw);
   handle(self, request: StreamingRequest, writer: ResponseWriter) {
     init => let writer = if request.method == Method::Head { writer.suppress_body() } else { writer };
-    found(e, params) => self.run_mw(request, params, writer, |r, p, w, s| (e.handler)(r, p, w, s)),
+    found(e, params) => self.run_route_mw(request, params, writer, |r, p, w, s| (e.handler)(r, p, w, s)),
     fallback(fb, params) => self.run_mw(request, params, writer, fb),
     err(resp) => self.run_mw(request, RouteParams::default(), writer, |_, _, w, _| w.send(resp.clone())),
     finish(res) => res
   }
 );
+
+impl<S: 'static> StreamingRouter<S> {
+  pub fn route_typed<T, H: super::StreamingHandler<T, S>>(&mut self, method: Method, path: &str, handler: H) -> &mut Self {
+    self.root.insert(strip_query(path), Some(method), Box::new(move |req, params, writer, state: &S| handler.call(req, params, writer, state)));
+    self
+  }
+  pub fn any_typed<T, H: super::StreamingHandler<T, S>>(&mut self, path: &str, handler: H) -> &mut Self {
+    self.root.insert(strip_query(path), None, Box::new(move |req, params, writer, state: &S| handler.call(req, params, writer, state)));
+    self
+  }
+  pub fn fallback_typed<T, H: super::StreamingHandler<T, S>>(&mut self, handler: H) -> &mut Self {
+    self.root.fallback = Some(Box::new(RouteEntry { handler: Box::new(move |req, params, writer, state: &S| handler.call(req, params, writer, state)), param_names: None }));
+    self
+  }
+  impl_typed_verbs!(
+    super::StreamingHandler<T, S>;
+    get_typed => Get,
+    post_typed => Post,
+    put_typed => Put,
+    patch_typed => Patch,
+    delete_typed => Delete,
+    head_typed => Head,
+    options_typed => Options,
+  );
+}
 
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
 impl<S: 'static> StreamingRouter<S> {

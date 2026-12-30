@@ -14,10 +14,28 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::path::Path;
 fn gen_key(dir: &TestProject, pfx: &str, role: KeygenRole, ts: Option<String>, force: bool) -> Result<KeygenOutput, String> {
-  run_keygen(&KeygenOptions { out_secret: ps(dir.path().join(format!("{pfx}.sk"))), out_public: ps(dir.path().join(format!("{pfx}.pk"))), role, out_trust_store: ts, force, json: false })
+  run_keygen(&KeygenOptions {
+    out_secret: ps(dir.path().join(format!("{pfx}.sk"))),
+    out_public: ps(dir.path().join(format!("{pfx}.pk"))),
+    role,
+    out_trust_store: ts,
+    encrypt: false,
+    password_stdin: false,
+    force,
+    json: false,
+  })
 }
 fn sign_w(wasm: &Path, sk: &Path, out: Option<&Path>, name: Option<&str>, man: Option<&Path>) -> Result<cordis_cli::SignWasmOutput, String> {
-  run_sign_wasm(&SignWasmOptions { wasm_path: ps(wasm), secret_key_path: ps(sk), out_path: out.map(ps), plugin_name: name.map(str::to_owned), manifest_path: man.map(ps), json: false })
+  run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(wasm),
+    secret_key_path: ps(sk),
+    key_env: None,
+    password_stdin: false,
+    out_path: out.map(ps),
+    plugin_name: name.map(str::to_owned),
+    manifest_path: man.map(ps),
+    json: false,
+  })
 }
 fn verify_w(wasm: &Path, sig: Option<&Path>, ts: &Path, name: Option<&str>, man: Option<&Path>) -> Result<cordis_cli::VerifyWasmOutput, String> {
   run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(wasm), sig_path: sig.map(ps), trust_keys: vec![ps(ts)], plugin_name: name.map(str::to_owned), manifest_path: man.map(ps), json: false })
@@ -81,7 +99,8 @@ fn keygen_role_scoped_trust_bundles_enforce_separation_of_duties() {
       let e = wr.unwrap_err();
       assert!(e.contains("lacks required role") || e.contains("WASM_PLUGIN"), "{e}");
     }
-    run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&ledger_path), secret_key_path: ps(&kg.secret_key_path), out_path: Some(ps(&cp_sig)), json: false }).unwrap();
+    run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&ledger_path), secret_key_path: ps(&kg.secret_key_path), key_env: None, password_stdin: false, out_path: Some(ps(&cp_sig)), json: false })
+      .unwrap();
     let lr = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), sig_path: Some(ps(&cp_sig)), trust_keys: vec![ps(ts_path)], json: false });
     if exp_role == KeyRoles::CHECKPOINT {
       assert!(lr.is_ok(), "{lr:?}");
@@ -826,7 +845,8 @@ fn signing_commands_parse_json_flag_and_serialize_hex_hashes() {
   assert_eq!(vw_val["digest"], vw.digest.to_hex());
   assert_eq!(vw_val["signer_key_id"], vw.signer_key_id.to_hex());
 
-  let sl = run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&ledger_path), secret_key_path: ps(&op_kg.secret_key_path), out_path: None, json: false }).unwrap();
+  let sl =
+    run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&ledger_path), secret_key_path: ps(&op_kg.secret_key_path), key_env: None, password_stdin: false, out_path: None, json: false }).unwrap();
   let sl_val = serde_json::to_value(&sl).unwrap();
   assert_eq!(sl_val["entry_count"], 1);
   assert_eq!(sl_val["head_hash"], sl.head_hash.to_hex());

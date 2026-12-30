@@ -22,6 +22,9 @@ runtime = [
   "cordis-package-wasm/host",
   "cordis-package-wasm/wasi-cloud",
   "cordis-package-wasm/bridges",
+  "dep:argon2",
+  "dep:base64",
+  "dep:chacha20poly1305",
   "dep:futures-util",
   "dep:getrandom",
   "dep:saphyr-parser",
@@ -46,6 +49,9 @@ cordis-integrity = { path = "../cordis-integrity", default-features = false, fea
 serde = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+argon2 = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
 cordis-core = { path = "../cordis-core", optional = true }
 cordis-fs = { path = "../cordis-fs", default-features = false, optional = true }
 cordis-http = { path = "../cordis-http", optional = true }

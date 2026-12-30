@@ -226,11 +226,13 @@ impl Context {
   pub(super) fn reg_sync<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(
     &self, l: F, once: bool, o: EventOptions,
   ) -> Result<Disposable, CoreError> {
-    let listener = Arc::new(SyncListener::<E::Output, F>(l, std::marker::PhantomData));
-    let bail = (TypeId::of::<E::Output>() != TypeId::of::<()>()).then(|| {
+    let listener = Arc::new(SyncListener::<F, E::Output>(l, std::marker::PhantomData));
+    let bail = if TypeId::of::<E::Output>() == TypeId::of::<()>() {
+      None
+    } else {
       let b = Arc::clone(&listener);
-      Box::new(Arc::new(move |p: &E::Payload| (b.0)(p)) as TypedSync<E::Payload, E::Output>) as AnyBox
-    });
+      Some(Box::new(Arc::new(move |p: &E::Payload| (b.0)(p)) as TypedSync<E::Payload, E::Output>) as AnyBox)
+    };
     let typed: TypedSyncEmit<E::Payload> = listener;
     let handler = HookHandler::Typed { kind: EventListenerKind::Sync, typed: Box::new(typed), pack: pack_fast_sync::<E::Payload, E::Output, F>, bail };
     self.register_entry(RegisterEntrySpec {

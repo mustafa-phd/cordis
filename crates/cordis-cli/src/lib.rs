@@ -28,6 +28,8 @@ mod scaffold;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod signing;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod trust;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod wasm_host;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod yaml;
@@ -86,6 +88,9 @@ pub const DEFAULT_WASM_BUILD_TARGET: &str = "wasm32-wasip2";
 pub const DEFAULT_WIT_WORLD: &str = "plugin";
 pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin", "wasi-http", "wasi-cloud"];
 pub const SECRET_KEY_FILE_VERSION: u16 = 1;
+pub const SECRET_KEY_FILE_VERSION_V2: u16 = 2;
+pub const DEFAULT_SIGNING_KEY_ENV: &str = "CORDIS_SIGNING_KEY";
+pub const DEFAULT_KEY_PASSWORD_ENV: &str = "CORDIS_KEY_PASSWORD";
 pub const DEFAULT_MAX_PENDING: usize = 256;
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 256;
 pub const HMR_RELOAD_ROUTE: &str = "/hmr/reload";
@@ -109,7 +114,7 @@ pub use json_schema::to_json_schema;
 #[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
 pub use {builder::*, dev::*};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub use {commands::*, config::*, include::*, ipc::*, runtime::*, scaffold::*, signing::*, wasm_host::*, yaml::*};
+pub use {commands::*, config::*, include::*, ipc::*, runtime::*, scaffold::*, signing::*, trust::*, wasm_host::*, yaml::*};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use {
   cordis_core::now_epoch_ms,

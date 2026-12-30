@@ -71,11 +71,14 @@ pub fn format_tile_index(mut rem: u64) -> String {
   (0..count).rev().for_each(|i| _ = if i > 0 { write!(out, "x{:03}/", groups[i]) } else { write!(out, "{:03}", groups[i]) });
   out
 }
-fn format_tile_path_with(prefix: &str, segment: impl core::fmt::Display, index: u64, width: usize) -> Result<String, IntegrityError> {
-  validate_tile_width(width)?;
+pub(super) fn validate_tile_prefix(prefix: &str) -> Result<&str, IntegrityError> {
   let trimmed = prefix.trim_end_matches('/');
   let invalid = prefix.starts_with('/') || (!trimmed.is_empty() && (trimmed.bytes().any(|b| matches!(b, b'\\' | b':' | 0)) || trimmed.split('/').any(|s| s.is_empty() || s == "." || s == "..")));
-  (!invalid).then_some(()).ok_or_else(|| IntegrityError::Serialization(format!("invalid tile path prefix: {prefix:?}")))?;
+  (!invalid).then_some(trimmed).ok_or_else(|| IntegrityError::Serialization(format!("invalid tile path prefix: {prefix:?}")))
+}
+fn format_tile_path_with(prefix: &str, segment: impl core::fmt::Display, index: u64, width: usize) -> Result<String, IntegrityError> {
+  validate_tile_width(width)?;
+  let trimmed = validate_tile_prefix(prefix)?;
   let idx = format_tile_index(index);
   let mut out = String::with_capacity(trimmed.len() + idx.len() + 21);
   let _ = if trimmed.is_empty() { write!(out, "tile/{segment}/{idx}") } else { write!(out, "{trimmed}/tile/{segment}/{idx}") };
@@ -237,6 +240,32 @@ pub trait MerkleTileStore: Send + Sync {
     self.write_tiles_with_data(&writes, data_tile.map(|d| (d.index, d.entries)))
   }
 }
+impl<S: MerkleTileStore + ?Sized> MerkleTileStore for Arc<S> {
+  fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
+    (**self).read_tile(level, index, width)
+  }
+  fn write_tile(&self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError> {
+    (**self).write_tile(level, index, hashes)
+  }
+  fn write_tiles(&self, batch: &[TileWrite<'_>]) -> Result<(), IntegrityError> {
+    (**self).write_tiles(batch)
+  }
+  fn read_data_tile(&self, index: u64, width: usize) -> Result<Option<Vec<LedgerEntry>>, IntegrityError> {
+    (**self).read_data_tile(index, width)
+  }
+  fn write_data_tile(&self, index: u64, entries: &[LedgerEntry]) -> Result<(), IntegrityError> {
+    (**self).write_data_tile(index, entries)
+  }
+  fn write_tiles_with_data(&self, batch: &[TileWrite<'_>], data_tile: Option<(u64, &[LedgerEntry])>) -> Result<(), IntegrityError> {
+    (**self).write_tiles_with_data(batch, data_tile)
+  }
+  fn write_tiles_with_data_batch(&self, batch: &[TileWrite<'_>], data_tiles: &[(u64, &[LedgerEntry])]) -> Result<(), IntegrityError> {
+    (**self).write_tiles_with_data_batch(batch, data_tiles)
+  }
+  fn append_tiles_with_data(&self, batch: &[TileAppend<'_>], data_tile: Option<DataTileAppend<'_>>) -> Result<(), IntegrityError> {
+    (**self).append_tiles_with_data(batch, data_tile)
+  }
+}
 fn check_append_item<T: PartialEq>(prior: usize, items: &[T], trailing: &T, kind: &'static str, msg: &'static str) -> Result<(), IntegrityError> {
   (prior.checked_add(1) == Some(items.len())).then_some(()).ok_or(IntegrityError::InvalidLength { kind, expected: prior.saturating_add(1), actual: items.len() })?;
   (items[prior] == *trailing).then_some(()).ok_or_else(|| IntegrityError::Serialization(msg.into()))
@@ -311,9 +340,14 @@ mod ledger_store;
 mod memory;
 #[cfg(not(target_arch = "wasm32"))]
 mod posix;
+mod reader;
 pub(crate) use ledger_store::{LedgerTileStore, ProofTileCache, build_consistency_subproof_with, build_inclusion_path_with};
 pub use ledger_store::{tile_consistency_proof, tile_inclusion_proof, tile_merkle_root};
 use memory::MemoryLevels;
 pub use memory::MemoryTileStore;
 #[cfg(not(target_arch = "wasm32"))]
 pub use posix::PosixTileStore;
+pub use reader::{
+  CheckpointProvider, TILE_CHECKPOINT_CONTENT_TYPE, TILE_IMMUTABLE_CACHE_CONTROL, TILE_NO_CACHE_CONTROL, TILE_OCTET_STREAM_CONTENT_TYPE, TileReadResponse, TileRequest, TlogTileReader,
+  parse_tile_index, parse_tile_path,
+};

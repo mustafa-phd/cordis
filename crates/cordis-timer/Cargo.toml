@@ -12,6 +12,7 @@ default = []
 cron-tz = []
 
 [dependencies]
+cordis-integrity = { path = "../cordis-integrity", default-features = false }
 serde = { workspace = true }
 
 [dev-dependencies]

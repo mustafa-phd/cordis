@@ -164,12 +164,7 @@ impl ServerTlsConfig {
     cfg
   }
   pub fn validate_version_bounds(&self) -> Result<(), ServerError> {
-    ensure!(!matches!((self.min_tls_version, self.max_tls_version), (Some(min), Some(max)) if min > max), ServerError::internal("min_tls_version must not exceed max_tls_version"));
-    ensure!(
-      !(self.require_pq_kex && (self.min_tls_version == Some(TlsVersion::Tls12) || self.max_tls_version == Some(TlsVersion::Tls12))),
-      ServerError::internal("require_pq_kex requires TLS 1.3 and cannot be combined with TLS 1.2 version bounds")
-    );
-    Ok(())
+    TlsVersion::validate_bounds(self.min_tls_version, self.max_tls_version, self.require_pq_kex).map_err(ServerError::internal)
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

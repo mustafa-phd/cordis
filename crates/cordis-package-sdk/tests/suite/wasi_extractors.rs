@@ -328,9 +328,10 @@ fn typed_extractors_eight_arguments_and_custom_extractor() {
 #[test]
 fn typed_extractors_are_reexported_from_prelude() {
   use cordis_package_sdk::prelude::{
-    Extension as PExt, ExtractionRejection as PRej, Form as PForm, FromRequest as PFromReq, FromRequestParts as PFromParts, Handler as PHandler, Headers as PHeaders, Path as PPath,
-    Postcard as PPostcard, Query as PQuery, RequestParts as PParts, State as PState, typed as p_typed,
+    Extension as PExt, ExtractionRejection as PRej, Form as PForm, FromRef as PFromRef, FromRequest as PFromReq, FromRequestParts as PFromParts, Handler as PHandler, Headers as PHeaders,
+    Path as PPath, Postcard as PPostcard, Query as PQuery, RequestParts as PParts, State as PState, StreamingHandler as PStreamHandler, from_fn_with_state as p_from_fn_with_state, typed as p_typed,
   };
+  use cordis_package_sdk::wasi_http::{ResponseWriter, StreamingRequest};
   let _ = core::any::type_name::<PPath<u64>>();
   let _ = core::any::type_name::<PQuery<SearchQuery>>();
   let _ = core::any::type_name::<PForm<LoginForm>>();
@@ -340,11 +341,12 @@ fn typed_extractors_are_reexported_from_prelude() {
   let _ = core::any::type_name::<PExt<AuthUser>>();
   let _ = core::any::type_name::<PParts>();
   let _ = PRej::InvalidPathParams.status_code();
-  fn assert_traits<T: PFromParts<()>, B: PFromReq<()>, H: PHandler<((),), ()>>(_: H) {}
-  assert_traits::<PPath<u64>, PPostcard<ItemPayload>, _>(|| "ok");
+  fn assert_traits<T: PFromParts<()>, B: PFromReq<()>, R: PFromRef<()>, H: PHandler<((),), ()>, SH: PStreamHandler<(), ()>>(_: H, _: SH) {}
+  assert_traits::<PPath<u64>, PPostcard<ItemPayload>, (), _, _>(|| "ok", |_req: StreamingRequest, w: ResponseWriter| w.send(Response::text("ok")));
   let mut r = Router::new();
-  r.get_with_state("/p", p_typed(|| "ok"));
-  assert_eq!(r.handle(Request::get("/p")).body_text().unwrap(), "ok");
+  r.route_layer_with_state(p_from_fn_with_state(|req: Request, next: &dyn Fn(Request) -> Response| next(req).header("x-pre", "1"))).get_with_state("/p", p_typed(|| "ok"));
+  let resp = r.handle(Request::get("/p"));
+  assert_eq!((resp.body_text().unwrap(), resp.header_value("x-pre")), ("ok", Some("1")));
 }
 
 #[test]
@@ -400,4 +402,308 @@ fn router_path_params_percent_decoding_and_malformed_400() {
     assert_eq!(resp.body_text().unwrap(), "invalid path parameters");
   }
   assert_eq!(calls.load(Ordering::SeqCst), before_s_bad, "StreamingRouter handler must not run on malformed path escapes");
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthConfig {
+  api_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TenantConfig {
+  tenant: String,
+}
+
+#[derive(Debug, Clone)]
+struct RootState {
+  auth: AuthConfig,
+  tenant: TenantConfig,
+}
+
+impl cordis_package_sdk::wasi_http::FromRef<RootState> for AuthConfig {
+  fn from_ref(input: &RootState) -> Self {
+    input.auth.clone()
+  }
+}
+
+impl cordis_package_sdk::wasi_http::FromRef<RootState> for TenantConfig {
+  fn from_ref(input: &RootState) -> Self {
+    input.tenant.clone()
+  }
+}
+
+#[test]
+fn from_ref_substate_and_blanket_root_state_on_router_and_streaming_router() {
+  use cordis_package_sdk::wasi_http::{Response, ResponseWriter, StreamingRequest, StreamingRouter};
+
+  let root = RootState { auth: AuthConfig { api_key: "secret-k".into() }, tenant: TenantConfig { tenant: "acme".into() } };
+
+  let mut router = Router::with_state(root.clone());
+  router
+    .get_typed("/auth", |State(auth): State<AuthConfig>| auth.api_key)
+    .get_typed("/both", |State(auth): State<AuthConfig>, State(t): State<TenantConfig>| format!("{}:{}", t.tenant, auth.api_key))
+    .get_typed("/root", |State(r): State<RootState>| format!("{}|{}", r.tenant.tenant, r.auth.api_key));
+
+  assert_eq!(router.handle(Request::get("/auth")).body_text().unwrap(), "secret-k");
+  assert_eq!(router.handle(Request::get("/both")).body_text().unwrap(), "acme:secret-k");
+  assert_eq!(router.handle(Request::get("/root")).body_text().unwrap(), "acme|secret-k");
+
+  let mut srouter = StreamingRouter::with_state(root);
+  srouter
+    .get_typed("/auth", |State(auth): State<AuthConfig>, _req: StreamingRequest, w: ResponseWriter| w.send(Response::text(auth.api_key)))
+    .get_typed("/root", |State(r): State<RootState>, _req: StreamingRequest, w: ResponseWriter| w.send(Response::text(r.tenant.tenant)));
+
+  assert_eq!(srouter.handle_buffered(Request::get("/auth")).unwrap().body_text().unwrap(), "secret-k");
+  assert_eq!(srouter.handle_buffered(Request::get("/root")).unwrap().body_text().unwrap(), "acme");
+}
+
+#[test]
+fn streaming_router_typed_handlers_verbs_streaming_body_and_rejections() {
+  use cordis_package_sdk::wasi_http::{HttpHeaders, Response, ResponseWriter, RouteParams, StreamingRequest, StreamingRouter};
+
+  let root = RootState { auth: AuthConfig { api_key: "k9".into() }, tenant: TenantConfig { tenant: "t1".into() } };
+  let calls = Arc::new(AtomicUsize::new(0));
+  let c_post = Arc::clone(&calls);
+
+  let mut sr = StreamingRouter::with_state(root);
+  sr.middleware(|mut req, params, writer, next| {
+    if let Some(u) = req.header_value("x-user").map(String::from) {
+      req.insert_extension(AuthUser(u));
+    }
+    next(req, params, writer)
+  })
+  .get_typed("/zero", |_req: StreamingRequest, w: ResponseWriter| w.send(Response::text("zero")))
+  .post_typed(
+    "/upload/:id",
+    move |Path(id): Path<u64>, headers: Headers, State(auth): State<AuthConfig>, Extension(AuthUser(user)): Extension<AuthUser>, mut req: StreamingRequest, w: ResponseWriter| {
+      c_post.fetch_add(1, Ordering::SeqCst);
+      let tag = headers.get("x-tag").unwrap_or("none");
+      let mut out = w.start(201, HttpHeaders::from_pairs([("x-streamed".into(), "1".into())]))?;
+      out.write_str(&format!("{id}:{tag}:{}:{user}:", auth.api_key))?;
+      while let Some(chunk) = req.body.next_chunk(4)? {
+        out.write_chunk(&chunk)?;
+      }
+      out.finish()
+    },
+  )
+  .put_typed("/v", |m: Method, _req: StreamingRequest, w: ResponseWriter| w.send(Response::text(m.as_str())))
+  .patch_typed("/v", |m: Method, _req: StreamingRequest, w: ResponseWriter| w.send(Response::text(m.as_str())))
+  .delete_typed("/v", |m: Method, _req: StreamingRequest, w: ResponseWriter| w.send(Response::text(m.as_str())))
+  .head_typed("/h", |_req: StreamingRequest, w: ResponseWriter| w.send(Response::text("body-suppressed").header("x-h", "1")))
+  .options_typed("/v", |m: Method, _req: StreamingRequest, w: ResponseWriter| w.send(Response::text(m.as_str())))
+  .route_typed(Method::Other("PURGE".into()), "/purge", |m: Method, _req: StreamingRequest, w: ResponseWriter| w.send(Response::text(m.as_str())))
+  .any_typed("/any/:k", |params: RouteParams, _req: StreamingRequest, w: ResponseWriter| w.send(Response::text(params.get("k").unwrap_or(""))))
+  .fallback_typed(|m: Method, _req: StreamingRequest, w: ResponseWriter| w.send(Response::not_found(format!("sfb:{m}"))));
+
+  assert_eq!(sr.handle_buffered(Request::get("/zero")).unwrap().body_text().unwrap(), "zero");
+
+  let up = sr.handle_buffered(Request::post("/upload/42").header("x-user", "alice").header("x-tag", "v2").body("hello-stream")).unwrap();
+  assert_eq!((up.status_code(), up.header_value("x-streamed"), up.body_text().unwrap()), (201, Some("1"), "42:v2:k9:alice:hello-stream"));
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // Failing Path extractor writes sanitized 400 directly to ResponseWriter without calling handler.
+  let bad_path = sr.handle_buffered(Request::post("/upload/not-u64").header("x-user", "alice").body("x")).unwrap();
+  assert_eq!((bad_path.status_code(), bad_path.body_text().unwrap()), (400, "invalid path parameters"));
+
+  // Missing Extension writes sanitized 500 directly to ResponseWriter without calling handler.
+  let missing_ext = sr.handle_buffered(Request::post("/upload/42").body("x")).unwrap();
+  assert_eq!((missing_ext.status_code(), missing_ext.body_text().unwrap()), (500, "missing request extension"));
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  for (req, exp) in [
+    (Request::put("/v"), "PUT"),
+    (Request::patch("/v"), "PATCH"),
+    (Request::delete("/v"), "DELETE"),
+    (Request::options("/v"), "OPTIONS"),
+    (Request::new(Method::Other("PURGE".into()), "/purge"), "PURGE"),
+    (Request::get("/any/abc"), "abc"),
+  ] {
+    assert_eq!(sr.handle_buffered(req).unwrap().body_text().unwrap(), exp);
+  }
+  let head_resp = sr.handle_buffered(Request::head("/h")).unwrap();
+  assert_eq!((head_resp.status_code(), head_resp.header_value("x-h"), head_resp.body_bytes()), (200, Some("1"), b"".as_slice()));
+
+  let fb = sr.handle_buffered(Request::get("/no-such-route")).unwrap();
+  assert_eq!((fb.status_code(), fb.body_text().unwrap()), (404, "sfb:GET"));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn streaming_router_typed_query_and_eight_extractors() {
+  use cordis_package_sdk::wasi_http::{ResponseWriter, RouteParams, StreamingRequest, StreamingRouter};
+
+  let root = RootState { auth: AuthConfig { api_key: "k8".into() }, tenant: TenantConfig { tenant: "t8".into() } };
+  let mut sr = StreamingRouter::with_state(root);
+  sr.post_typed(
+    "/s8/:id",
+    |m: Method,
+     Path(id): Path<u64>,
+     Query(q): Query<SearchQuery>,
+     headers: Headers,
+     State(auth): State<AuthConfig>,
+     State(tenant): State<TenantConfig>,
+     Extension(AuthUser(u)): Extension<AuthUser>,
+     params: RouteParams,
+     mut req: StreamingRequest,
+     w: ResponseWriter| {
+      let body = String::from_utf8(req.body.read_to_end(1024)?).unwrap_or_default();
+      w.send(Response::text(format!("{m}:{id}:{}:{}:{}:{}:{u}:{}:{body}", q.q, headers.get("x-h").unwrap_or(""), auth.api_key, tenant.tenant, params.len())))
+    },
+  );
+
+  let ok = sr.handle_buffered(Request::post("/s8/9?q=go").header("x-h", "hv").with_extension(AuthUser("bob".into())).body("data")).unwrap();
+  assert_eq!((ok.status_code(), ok.body_text().unwrap()), (200, "POST:9:go:hv:k8:t8:bob:1:data"));
+
+  let bad_q = sr.handle_buffered(Request::post("/s8/9?page=1").with_extension(AuthUser("bob".into())).body("data")).unwrap();
+  assert_eq!((bad_q.status_code(), bad_q.body_text().unwrap()), (400, "invalid query parameters"));
+}
+
+#[test]
+fn route_layer_runs_only_on_matched_routes_and_skips_404_405_and_fallback() {
+  use cordis_package_sdk::wasi_http::{Response, StreamingRouter};
+
+  let global_hits = Arc::new(AtomicUsize::new(0));
+  let route_hits = Arc::new(AtomicUsize::new(0));
+  let gh = Arc::clone(&global_hits);
+  let rh = Arc::clone(&route_hits);
+
+  let root = RootState { auth: AuthConfig { api_key: "secret".into() }, tenant: TenantConfig { tenant: "org".into() } };
+
+  let mut sub = Router::with_state(root.clone());
+  sub.route_layer(|req, p, next| next(req, p).header("x-sub-rl", "1")).get("/ping", |_, _| "pong");
+
+  let mut router = Router::with_state(root.clone());
+  router
+    .layer(move |req, p, next| {
+      gh.fetch_add(1, Ordering::SeqCst);
+      next(req, p).header("x-global", "1")
+    })
+    .route_layer(move |req, p, next| {
+      rh.fetch_add(1, Ordering::SeqCst);
+      next(req, p).header("x-route-layer", "1")
+    })
+    .route_layer_with_state(|req, p, st, next| next(req, p, st).header("x-tenant", st.tenant.tenant.as_str()))
+    .get("/ok/:id", |_, p| format!("ok:{}", p.get("id").unwrap_or("")))
+    .nest("/sub", sub);
+
+  // Matched route runs global layer + route_layer + route_layer_with_state.
+  let matched = router.handle(Request::get("/ok/7"));
+  assert_eq!(
+    (matched.status_code(), matched.body_text().unwrap(), matched.header_value("x-global"), matched.header_value("x-route-layer"), matched.header_value("x-tenant")),
+    (200, "ok:7", Some("1"), Some("1"), Some("org"))
+  );
+  assert_eq!((global_hits.load(Ordering::SeqCst), route_hits.load(Ordering::SeqCst)), (1, 1));
+
+  // Nested matched route runs parent + sub route_layers.
+  let nested = router.handle(Request::get("/sub/ping"));
+  assert_eq!(
+    (nested.status_code(), nested.body_text().unwrap(), nested.header_value("x-global"), nested.header_value("x-route-layer"), nested.header_value("x-sub-rl")),
+    (200, "pong", Some("1"), Some("1"), Some("1"))
+  );
+  assert_eq!((global_hits.load(Ordering::SeqCst), route_hits.load(Ordering::SeqCst)), (2, 2));
+
+  // 404 skips route_layer, still runs global layer.
+  let r404 = router.handle(Request::get("/missing"));
+  assert_eq!((r404.status_code(), r404.header_value("x-global"), r404.header_value("x-route-layer"), r404.header_value("x-tenant")), (404, Some("1"), None, None));
+
+  // 405 skips route_layer, still runs global layer.
+  let r405 = router.handle(Request::post("/ok/7"));
+  assert_eq!((r405.status_code(), r405.header_value("x-global"), r405.header_value("x-route-layer"), r405.header_value("x-tenant")), (405, Some("1"), None, None));
+
+  // 400 malformed path param skips route_layer, still runs global layer.
+  let r400 = router.handle(Request::get("/ok/bad%ZZ"));
+  assert_eq!((r400.status_code(), r400.header_value("x-global"), r400.header_value("x-route-layer")), (400, Some("1"), None));
+
+  assert_eq!((global_hits.load(Ordering::SeqCst), route_hits.load(Ordering::SeqCst)), (5, 2));
+
+  // into_stateless preserves route_layer scoping.
+  let stateless = router.into_stateless();
+  let s_ok = stateless.handle(Request::get("/ok/9"));
+  assert_eq!((s_ok.status_code(), s_ok.header_value("x-route-layer"), s_ok.header_value("x-tenant")), (200, Some("1"), Some("org")));
+  let s_404 = stateless.handle(Request::get("/nope"));
+  assert_eq!((s_404.status_code(), s_404.header_value("x-global"), s_404.header_value("x-route-layer")), (404, Some("1"), None));
+
+  // Fallback skips route_layer, still runs global layer.
+  let mut fb_router = Router::new();
+  fb_router
+    .layer(|req, p, next| next(req, p).header("x-global", "1"))
+    .route_layer(|req, p, next| next(req, p).header("x-route-layer", "1"))
+    .get("/hit", |_, _| "hit")
+    .fallback(|_, _| (404, "custom-fb"));
+  let fb_resp = fb_router.handle(Request::get("/miss"));
+  assert_eq!((fb_resp.status_code(), fb_resp.body_text().unwrap(), fb_resp.header_value("x-global"), fb_resp.header_value("x-route-layer")), (404, "custom-fb", Some("1"), None));
+
+  // StreamingRouter parity for route_layer and route_layer_with_state.
+  let sr_hits = Arc::new(AtomicUsize::new(0));
+  let srh = Arc::clone(&sr_hits);
+  let mut srouter = StreamingRouter::with_state(root);
+  srouter
+    .route_layer(move |req, p, w, next| {
+      srh.fetch_add(1, Ordering::SeqCst);
+      next(req, p, w)
+    })
+    .route_layer_with_state(|mut req, p, w, st, next| {
+      req.insert_extension(TenantConfig { tenant: st.tenant.tenant.clone() });
+      next(req, p, w, st)
+    })
+    .get_typed("/s", |Extension(TenantConfig { tenant }): Extension<TenantConfig>, _req: cordis_package_sdk::wasi_http::StreamingRequest, w: cordis_package_sdk::wasi_http::ResponseWriter| {
+      w.send(Response::text(tenant))
+    });
+
+  let sm = srouter.handle_buffered(Request::get("/s")).unwrap();
+  assert_eq!((sm.status_code(), sm.body_text().unwrap()), (200, "org"));
+  assert_eq!(sr_hits.load(Ordering::SeqCst), 1);
+
+  assert_eq!(srouter.handle_buffered(Request::get("/nope")).unwrap().status_code(), 404);
+  assert_eq!(srouter.handle_buffered(Request::post("/s")).unwrap().status_code(), 405);
+  assert_eq!(sr_hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn from_fn_with_state_extracts_substate_and_headers_and_short_circuits_rejections() {
+  use cordis_package_sdk::wasi_http::{Response, from_fn_with_state};
+
+  let root = RootState { auth: AuthConfig { api_key: "top-secret".into() }, tenant: TenantConfig { tenant: "cordis".into() } };
+  let mw_calls = Arc::new(AtomicUsize::new(0));
+  let mc = Arc::clone(&mw_calls);
+
+  let mut router = Router::with_state(root);
+  router
+    .route_layer_with_state(from_fn_with_state(move |State(auth): State<AuthConfig>, headers: Headers, mut req: Request, next: &dyn Fn(Request) -> Response| {
+      mc.fetch_add(1, Ordering::SeqCst);
+      if headers.get("x-api-key") != Some(auth.api_key.as_str()) {
+        return Response::unauthorized("bad api key");
+      }
+      req.insert_extension(AuthUser(headers.get("x-user").unwrap_or("anon").to_string()));
+      next(req).header("x-authed", "true")
+    }))
+    .get_typed("/items/:id", |Path(id): Path<u64>, State(t): State<TenantConfig>, Extension(AuthUser(u)): Extension<AuthUser>| format!("{}:{u}:{id}", t.tenant));
+
+  // Authorized matched request passes through middleware and handler.
+  let ok = router.handle(Request::get("/items/5").header("x-api-key", "top-secret").header("x-user", "alice"));
+  assert_eq!((ok.status_code(), ok.header_value("x-authed"), ok.body_text().unwrap()), (200, Some("true"), "cordis:alice:5"));
+
+  // Unauthorized matched request is rejected by middleware.
+  let denied = router.handle(Request::get("/items/5").header("x-api-key", "wrong"));
+  assert_eq!((denied.status_code(), denied.body_text().unwrap()), (401, "bad api key"));
+  assert_eq!(mw_calls.load(Ordering::SeqCst), 2);
+
+  // Unmatched 404 and 405 bypass route_layer_with_state(from_fn_with_state(...)).
+  assert_eq!(router.handle(Request::get("/unknown")).status_code(), 404);
+  assert_eq!(router.handle(Request::post("/items/5")).status_code(), 405);
+  assert_eq!(mw_calls.load(Ordering::SeqCst), 2);
+
+  // Failing extractor inside from_fn_with_state short-circuits without running middleware body or next.
+  let body_calls = Arc::new(AtomicUsize::new(0));
+  let bc = Arc::clone(&body_calls);
+  let mut rej_router = Router::new();
+  rej_router
+    .route_layer_with_state(from_fn_with_state(move |Extension(TraceId(_)): Extension<TraceId>, req: Request, next: &dyn Fn(Request) -> Response| {
+      bc.fetch_add(1, Ordering::SeqCst);
+      next(req)
+    }))
+    .get_typed("/t", || "ok");
+  let rej = rej_router.handle(Request::get("/t"));
+  assert_eq!((rej.status_code(), rej.body_text().unwrap()), (500, "missing request extension"));
+  assert_eq!(body_calls.load(Ordering::SeqCst), 0);
 }

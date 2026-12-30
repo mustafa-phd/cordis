@@ -104,10 +104,11 @@ const fn cmd_index(name: &str) -> Option<usize> {
     b"sign-ledger" => Some(13),
     b"verify-ledger" => Some(14),
     b"verify-wasm" => Some(15),
-    b"wit" => Some(16),
-    b"schema" => Some(17),
-    b"manifest" => Some(18),
-    b"completions" | b"completion" => Some(19),
+    b"trust" => Some(16),
+    b"wit" => Some(17),
+    b"schema" => Some(18),
+    b"manifest" => Some(19),
+    b"completions" | b"completion" => Some(20),
     _ => None,
   }
 }
@@ -253,7 +254,9 @@ const SK: OptSpec = OptSpec::vl("sign-key", None, "path", "ML-DSA-65 secret key 
 const JS: OptSpec = OptSpec::fl("json", None, "Emit JSON");
 const GR: OptSpec = OptSpec::vl("graph", None, "fmt", "Dependency graph format").vals(&["dot", "mermaid", "postcard"]).aliases(&["graphviz", "mmd"]);
 const OUT: OptSpec = OptSpec::vl("out", Some('o'), "path", "Output file path");
-const KEY: OptSpec = OptSpec::vl("key", Some('k'), "path", "ML-DSA-65 secret key file (mode 0600)");
+const KEY: OptSpec = OptSpec::vl("key", Some('k'), "path", "ML-DSA-65 secret key file (mode 0600) or `-` for stdin");
+const KEY_ENV: OptSpec = OptSpec::new("key-env", None, OptKind::OptionalValue("var"), "Load signing key from env var (default: CORDIS_SIGNING_KEY)");
+const PW_STDIN: OptSpec = OptSpec::fl("password-stdin", None, "Read secret key passphrase from stdin");
 const LO: OptSpec = OptSpec::vl("ledger-out", None, "path", "Write integrity ledger on shutdown");
 const PT: OptSpec = OptSpec::vl("port", None, "port", "Override server bind port");
 const HS: OptSpec = OptSpec::new("host", None, OptKind::OptionalValue("host"), "Override server bind host (bare --host binds 0.0.0.0)");
@@ -313,7 +316,31 @@ const KEYGEN_O: &[OptSpec] = &[
   OptSpec::vl("out-public", Some('p'), "path", "Public key output"),
   OptSpec::vl("role", None, "role", "Authorized key role").vals(&["wasm-plugin", "checkpoint", "root", "operational"]),
   OptSpec::vl("out-trust-store", None, "path", "Role-scoped postcard trust store output"),
+  OptSpec::fl("encrypt", None, "Encrypt secret key at rest (Argon2id + ChaCha20-Poly1305)"),
+  PW_STDIN,
   OptSpec::fl("force", Some('f'), "Overwrite existing keys"),
+  JS,
+  H,
+];
+const TRUST_O: &[OptSpec] = &[
+  OptSpec::vl("public-key", Some('p'), "path", "ML-DSA-65 public key or single-key trust store path"),
+  OptSpec::vl("role", None, "role", "Authorized key roles (root, checkpoint, wasm-plugin, witness, operational, all)"),
+  OptSpec::vl("not-before", None, "ts", "Key validity start (UNIX seconds)"),
+  OptSpec::vl("key-expires-at", None, "ts", "Key validity expiry (UNIX seconds)"),
+  OptSpec::vl("signer-name", None, "name", "Canonical C2SP witness signer name"),
+  OptSpec::vl("key-id", None, "hex", "64-character hex BLAKE3 key ID to revoke"),
+  OptSpec::vl("root-key", Some('k'), "path", "Root ML-DSA-65 secret key file (or `-` for stdin)"),
+  KEY_ENV,
+  OptSpec::vl("new-root-key", None, "path", "Incoming root ML-DSA-65 secret key file for rotation (or `-` for stdin)"),
+  OptSpec::vl("new-root-key-env", None, "var", "Load incoming root secret key from env var"),
+  PW_STDIN,
+  OptSpec::vl("expires-at", None, "ts", "Signed trust store update expiry (UNIX seconds)"),
+  OptSpec::fl("keep-old", None, "Keep previous root key active during rotation"),
+  OptSpec::fl("revoke-old", None, "Permanently revoke previous root key during rotation"),
+  OptSpec::vl("update", Some('u'), "path", "Signed trust store update postcard path"),
+  OptSpec::vl("now", None, "ts", "Override current UNIX timestamp for verification"),
+  OUT,
+  OptSpec::fl("force", Some('f'), "Overwrite existing trust store"),
   JS,
   H,
 ];
@@ -337,10 +364,11 @@ pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("config", &[], &[], "cordis config [config] [options]", "Inspect resolved configuration", &[FMT, KY, OR, DF, RV, MD, EF, NE, EP, NEP, CF, H]),
   cmd("doctor", &[], &[], "cordis doctor [config] [options]", "Run env & integrity diagnostics", &[FX, DR, TG, WS, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H]),
   cmd("keygen", &[], &[], "cordis keygen [options]", "Generate ML-DSA-65 signing keypair", KEYGEN_O),
-  cmd("sign-wasm", &[], &[], "cordis sign-wasm <wasm> --key <sk>", "Sign a WASM component", &[KEY, OUT, PNO, MNF, JS, H]),
-  cmd("sign-ledger", &[], &[], "cordis sign-ledger <ledger> --key <sk>", "Sign an integrity ledger", &[KEY, OUT, JS, H]),
+  cmd("sign-wasm", &[], &[], "cordis sign-wasm <wasm> (--key <sk> | --key-env [var])", "Sign a WASM component", &[KEY, KEY_ENV, PW_STDIN, OUT, PNO, MNF, JS, H]),
+  cmd("sign-ledger", &[], &[], "cordis sign-ledger <ledger> (--key <sk> | --key-env [var])", "Sign an integrity ledger", &[KEY, KEY_ENV, PW_STDIN, OUT, JS, H]),
   cmd("verify-ledger", &[], &[], "cordis verify-ledger <ledger> [options]", "Verify integrity ledger & checkpoint", &[VL_SIG, TK, TS, JS, H]),
   cmd("verify-wasm", &[], &[], "cordis verify-wasm <wasm> [options]", "Verify WASM signature", &[SG, TK, TS, PNE, MNF, JS, H]),
+  cmd("trust", &[], &["inspect", "init", "add", "revoke", "rotate", "apply"], "cordis trust <inspect|init|add|revoke|rotate|apply> <store> [options]", "Manage ML-DSA-65 trust stores", TRUST_O),
   cmd("wit", &[], &["export"], "cordis wit [export] [options]", "Export plugin WIT contract", &[OptSpec::vl("version", Some('v'), "ver", "WIT contract version"), WD, OUT, H]),
   cmd("schema", &[], &[], "cordis schema [options]", "Export config JSON Schema", SCHEMA_O),
   cmd("manifest", &[], &["compile", "inspect", "validate"], "cordis manifest <compile|inspect|validate> <path>", "Manage manifests", &[OUT, JS, H]),

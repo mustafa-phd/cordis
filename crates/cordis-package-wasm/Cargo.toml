@@ -21,6 +21,7 @@ bridge-timer = ["bridges", "dep:cordis-timer"]
 bridge-ssr = ["bridges", "ssr", "cordis-ssr/runtime"]
 bridge-template = ["bridge-ssr", "dep:cordis-template"]
 all-bridges = ["bridges", "bridge-server", "bridge-http", "bridge-timer", "bridge-ssr", "bridge-template"]
+debug-symbols = ["host", "wasmtime/addr2line", "wasmtime/coredump"]
 host = [
   "std",
   "safe-open",
