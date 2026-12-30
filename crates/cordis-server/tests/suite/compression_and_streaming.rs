@@ -49,7 +49,7 @@ use futures_util::stream;
 #[cfg(feature = "tls")]
 use ntex::http::{Method, Version};
 use tokio::io::AsyncReadExt;
-#[cfg(feature = "static-files")]
+#[cfg(any(feature = "compression", feature = "static-files"))]
 use tokio::io::AsyncWriteExt;
 #[cfg(feature = "tls")]
 use tokio::sync::Barrier;

@@ -32,7 +32,7 @@ use cordis_server::{
   RouteOptions, RoutePath, Server, ServerConfig, ServerError, ServerErrorEvent, ServerRouteCheckEvent, ServerRouteCheckPayload, async_middleware, typed_handler,
 };
 use futures_util::StreamExt;
-#[cfg(feature = "compression")]
+#[cfg(any(feature = "compression", feature = "static-files"))]
 use futures_util::stream;
 #[cfg(feature = "tls")]
 use ntex::{SharedCfg, client::Client, tls::rustls::TlsConnector};

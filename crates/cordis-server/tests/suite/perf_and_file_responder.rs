@@ -1,13 +1,13 @@
-use crate::common::{get_sync, hdrs, in_mem, inject_get_raw, inject_raw, no_comp_cfg, on_route_check, typed_get};
+use crate::common::{get_sync, hdrs, in_mem, inject_get_raw, inject_raw, no_comp_cfg, on_route_check};
 use cordis_server::sse::{SseEvent, SseKeepAlive};
-use cordis_server::{
-  BodyLimit, ContentDisposition, DispositionType, FinalizedBody, HttpResponseData, IntoResponse, Request, Response, RouteNext, RouteOptions, RoutePath, ServerError, async_middleware,
-};
+use cordis_server::{BodyLimit, ContentDisposition, DispositionType, FinalizedBody, HttpResponseData, Request, RouteNext, RouteOptions, RoutePath, ServerError, async_middleware};
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+#[cfg(feature = "static-files")]
+use crate::common::typed_get;
 #[cfg(feature = "static-files")]
 use crate::common_temp_dir::TempDir;
 #[cfg(feature = "static-files")]
@@ -15,7 +15,7 @@ use cordis_fs::{Fs, LocalFs};
 #[cfg(feature = "static-files")]
 use cordis_server::static_files::DotfilesPolicy;
 #[cfg(feature = "static-files")]
-use cordis_server::{NamedFile, SendFileOptions};
+use cordis_server::{IntoResponse, NamedFile, Response, SendFileOptions};
 
 async fn read_body_bytes(body: FinalizedBody) -> Vec<u8> {
   match body {
