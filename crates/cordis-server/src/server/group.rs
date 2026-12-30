@@ -1,0 +1,171 @@
+use super::{
+  FallbackHandle, HttpMiddleware, OnSendHook, PreHook, Res, RouteNext, RouteRes, Server, ServerHookHandle, async_handler, async_middleware, impl_hook_builders, impl_route_methods, run_mw_chain,
+  typed_handler,
+};
+use crate::extract::Handler;
+use crate::protocol::*;
+use crate::request::{AppStateMap, Request, RoutePath};
+use crate::response::{HttpResponseData, Response};
+use crate::wasm::*;
+use cordis_core::Context;
+use std::any::TypeId;
+use std::future::Future;
+use std::sync::Arc;
+
+pub(super) fn join_prefix(prefix: &str, path: &str) -> String {
+  match (prefix.is_empty(), RoutePath::new(path).as_str()) {
+    (true, s) => s.to_owned(),
+    (false, "/") => prefix.to_owned(),
+    (false, s) => format!("{prefix}{s}"),
+  }
+}
+
+pub(super) async fn run_pre_handlers(pre_handlers: &[PreHook], req: &Request, res: &Response) -> Res {
+  for h in pre_handlers {
+    if let Some(data) = h(req.clone(), res.clone()).await? {
+      res.apply_data(data);
+    }
+    bail_if!(res.is_finalized(), Ok(()));
+  }
+  Ok(())
+}
+
+pub(super) async fn run_on_send_hooks(on_send: &[OnSendHook], req: &Request, res: &Response) -> Res {
+  for h in on_send {
+    h(req.clone(), res.clone()).await?;
+  }
+  Ok(())
+}
+
+pub(super) fn typed_wasm_middleware(h: WasmHttpHandler) -> HttpMiddleware {
+  Arc::new(move |req, _, _| {
+    let h = Arc::clone(&h);
+    Box::pin(async move {
+      let env = HttpRequestEnvelope {
+        method: req.method().to_owned(),
+        url: req.url().to_owned(),
+        path: req.path().to_owned(),
+        query: req.query().to_vec(),
+        headers: req.headers().iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect(),
+        params: req.params().named.clone(),
+        body: req.bytes().await?,
+      };
+      let out = h(env).await?;
+      out.validate_headers().map_err(ServerError::internal)?;
+      let mut res = HttpResponseData::new(out.status, out.body);
+      res.status_text = crate::response::sanitize_status_text(out.status_text);
+      out.headers.iter().for_each(|(k, v)| res.headers.append_sanitized(k, v));
+      Ok(Some(res))
+    })
+  })
+}
+
+#[derive(Clone, Default)]
+pub struct RouteHooks {
+  pre_handlers: Vec<PreHook>,
+  middlewares: Vec<HttpMiddleware>,
+  on_send: Vec<OnSendHook>,
+}
+
+impl RouteHooks {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn extend_from(&mut self, other: &Self) {
+    self.pre_handlers.extend(other.pre_handlers.iter().cloned());
+    self.middlewares.extend(other.middlewares.iter().cloned());
+    self.on_send.extend(other.on_send.iter().cloned());
+  }
+
+  impl_hook_builders!();
+}
+
+pub(super) fn wrap_with_hooks(cb: HttpMiddleware, hooks: RouteHooks) -> HttpMiddleware {
+  bail_if!(hooks.pre_handlers.is_empty() && hooks.middlewares.is_empty() && hooks.on_send.is_empty(), cb);
+  let chain = Arc::new((hooks.pre_handlers.into_boxed_slice(), hooks.middlewares.into_boxed_slice(), hooks.on_send.into_boxed_slice(), cb));
+  Arc::new(move |req, res, outer_next| {
+    let chain = Arc::clone(&chain);
+    Box::pin(async move {
+      run_pre_handlers(&chain.0, &req, &res).await?;
+      if !res.is_finalized()
+        && let Some(d) = if chain.1.is_empty() {
+          (chain.3)(req.clone(), res.clone(), outer_next).await?
+        } else {
+          run_mw_chain(req.clone(), res.clone(), (Arc::clone(&chain), outer_next), |e| &e.0.1, |c| (c.extra.0.3)(c.req.clone(), c.res.clone(), Arc::clone(&c.extra.1))).await?
+        }
+      {
+        res.apply_data(d);
+      }
+      run_on_send_hooks(&chain.2, &req, &res).await?;
+      Ok(None)
+    })
+  })
+}
+
+#[derive(Clone)]
+pub struct RouteGroup {
+  pub(super) server: Server,
+  pub(super) ctx: Context,
+  pub(super) prefix: String,
+  pub(super) options: RouteOptions,
+  pub(super) hooks: RouteHooks,
+  pub(super) state: Option<Arc<AppStateMap>>,
+}
+
+pub(super) fn derive_from_outer<Outer: Send + Sync + 'static, Inner: crate::extract::FromRef<Outer>>(outer: Option<Arc<Outer>>) -> Res<Inner> {
+  outer.map(|o| Inner::from_ref(&o)).ok_or_else(|| ServerError::internal(format!("cannot derive state: missing outer state `{}`", std::any::type_name::<Outer>())))
+}
+
+impl RouteGroup {
+  pub fn prefix(&self) -> &str {
+    &self.prefix
+  }
+
+  pub fn group(&self, sub: impl Into<String>) -> Self {
+    Self { prefix: join_prefix(&self.prefix, &sub.into()), ..self.clone() }
+  }
+
+  pub fn with_options(mut self, o: RouteOptions) -> Self {
+    self.options.merge_overrides(&o);
+    self.options.name = None;
+    self
+  }
+
+  pub fn with_state<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+    let mut map = self.state.as_deref().cloned().unwrap_or_default();
+    map.insert(TypeId::of::<T>(), Arc::new(value));
+    self.state = Some(Arc::new(map));
+    self
+  }
+
+  pub fn derive_state<Outer: Send + Sync + 'static, Inner: crate::extract::FromRef<Outer> + Send + Sync + 'static>(self) -> Res<Self> {
+    let outer = self.state.as_deref().and_then(crate::downcast_arc::<Outer>).or_else(|| self.server.state::<Outer>());
+    Ok(self.with_state(derive_from_outer::<Outer, Inner>(outer)?))
+  }
+
+  pub fn fallback(&self, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> {
+    self.server.prefix_fallback_with_state(&self.ctx, self.prefix.as_str(), wrap_with_hooks(h, self.hooks.clone()), self.options.clone(), self.state.clone())
+  }
+
+  pub fn on_error<F: Fn(ServerError, Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static>(&self, h: F) -> Res<Arc<ServerHookHandle>> {
+    let state = self.state.clone();
+    self.server.prefix_on_error(&self.ctx, self.prefix.as_str(), move |err, req, res| h(err, req.with_scoped_state(state.clone()), res))
+  }
+
+  fn register_http(&self, m: &str, p: impl Into<RoutePath>, cb: HttpMiddleware, o: RouteOptions) -> RouteRes {
+    self.register_http_with_hooks(m, p, cb, o, RouteHooks::new())
+  }
+
+  impl_hook_builders!(hooks);
+
+  pub fn register_http_with_hooks(&self, m: &str, p: impl Into<RoutePath>, cb: HttpMiddleware, o: RouteOptions, rh: RouteHooks) -> RouteRes {
+    let (mut opts, mut hooks) = (self.options.clone(), self.hooks.clone());
+    opts.merge_overrides(&o);
+    opts.name = o.name;
+    hooks.extend_from(&rh);
+    self.server.register_route_with_state(&self.ctx, m, join_prefix(&self.prefix, p.into().as_str()), wrap_with_hooks(cb, hooks), opts, self.state.clone())
+  }
+
+  impl_route_methods!(group);
+}

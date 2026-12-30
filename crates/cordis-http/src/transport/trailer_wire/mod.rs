@@ -1,3 +1,11 @@
+mod framing;
+
+use framing::{
+  H2_PREFACE, MAX_HEAD_BYTES, MAX_TRAILER_HEADERS, MAX_TRAILER_SECTION_BYTES, append_read_slice, encode_h2_trailers_block, move_read_bytes, parse_headers_grow, scan_h1_framing, write_h1_trailers,
+  write_h2_trailer_frames, write_head_with_trailer_id,
+};
+pub(super) use framing::{INTERNAL_TRAILER_ID_HEADER, parse_trailer_id};
+
 use crate::{
   error::HttpError,
   headers::{HttpHeaders, is_valid_http_field_value, is_valid_http_token},
@@ -7,7 +15,6 @@ use ntex::{
   connect::{Connect, ConnectError},
   io::{Filter, FilterBuf, FilterLayer, Io, Layer},
   service::{Ctx, Service},
-  util::BytesMut as NtexBytesMut,
 };
 use std::{
   cell::RefCell,
@@ -16,13 +23,6 @@ use std::{
   rc::Rc,
 };
 use tokio::sync::oneshot;
-
-pub(super) const INTERNAL_TRAILER_ID_HEADER: &str = "x-cordis-internal-trailer-id";
-const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-const MAX_HEAD_BYTES: usize = 64 * 1024;
-const MAX_TRAILER_HEADERS: usize = 256;
-const MAX_TRAILER_SECTION_BYTES: usize = 64 * 1024;
-const H2_MAX_FRAME_SIZE: usize = 16_384;
 
 pub(super) type TrailersRx = oneshot::Receiver<Result<Option<HttpHeaders>, HttpError>>;
 pub(super) type TrailersTx = oneshot::Sender<Result<Option<HttpHeaders>, HttpError>>;
@@ -57,143 +57,6 @@ impl TrailerRegistry {
   pub(super) fn remove(&self, id: u128) {
     self.0.borrow_mut().pending.remove(&id);
   }
-}
-
-pub(super) fn parse_trailer_id(raw: &str) -> Option<u128> {
-  let s = raw.trim();
-  if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-    return None;
-  }
-  u128::from_str_radix(s, 16).ok().filter(|&id| id != 0)
-}
-
-fn parse_content_length(value: &[u8]) -> Option<u64> {
-  cordis_integrity::parse_ascii_u64(std::str::from_utf8(value).ok()?.trim().as_bytes())
-}
-
-fn parse_headers_grow<'a, T>(mut run: impl for<'b> FnMut(&'b mut [httparse::Header<'a>]) -> Result<httparse::Status<T>, httparse::Error>) -> Result<httparse::Status<T>, httparse::Error> {
-  let mut stack = [httparse::EMPTY_HEADER; 64];
-  let res = run(&mut stack);
-  bail_if!(!matches!(res, Err(httparse::Error::TooManyHeaders)), res);
-  let mut cap = 128usize;
-  loop {
-    let mut heap = vec![httparse::EMPTY_HEADER; cap];
-    match run(&mut heap) {
-      Err(httparse::Error::TooManyHeaders) if cap < 1024 => cap = (cap * 2).min(1024),
-      res => return res,
-    }
-  }
-}
-
-fn scan_h1_framing(headers: &[httparse::Header<'_>]) -> Result<(Option<u64>, bool), ()> {
-  let (mut cl, mut chunked) = (None::<u64>, false);
-  for h in headers {
-    if h.name.eq_ignore_ascii_case("content-length") {
-      let n = parse_content_length(h.value).ok_or(())?;
-      if cl.replace(n).is_some() || chunked {
-        return Err(());
-      }
-    } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
-      let v = std::str::from_utf8(h.value).map_err(|_| ())?.trim();
-      if chunked || !v.eq_ignore_ascii_case("chunked") || cl.is_some() {
-        return Err(());
-      }
-      chunked = true;
-    }
-  }
-  Ok((cl, chunked))
-}
-
-fn encode_hpack_len(out: &mut Vec<u8>, len: usize) {
-  if len < 127 {
-    out.push(len as u8);
-  } else {
-    out.push(127);
-    let mut rem = len - 127;
-    while rem >= 128 {
-      out.push(((rem & 0x7F) as u8) | 0x80);
-      rem >>= 7;
-    }
-    out.push(rem as u8);
-  }
-}
-
-fn encode_h2_trailers_block(trailers: &HttpHeaders) -> Vec<u8> {
-  let mut block = Vec::with_capacity(trailers.len().saturating_mul(32));
-  for (name, value) in trailers.iter() {
-    if !is_valid_http_token(name) || !is_valid_http_field_value(value) {
-      continue;
-    }
-    // RFC 7541 §6.2.2: Literal Header Field without Indexing — New Name (does not mutate dynamic table).
-    block.push(0x00);
-    encode_hpack_len(&mut block, name.len());
-    block.extend(name.bytes().map(|b| b.to_ascii_lowercase()));
-    encode_hpack_len(&mut block, value.len());
-    block.extend_from_slice(value.as_bytes());
-  }
-  block
-}
-
-fn write_h2_trailer_frames(dst: &mut ntex::util::BytePages, stream_id: u32, block: &[u8]) {
-  let sid = stream_id & 0x7FFF_FFFF;
-  let total_chunks = block.len().div_ceil(H2_MAX_FRAME_SIZE).max(1);
-  for (idx, chunk) in block.chunks(H2_MAX_FRAME_SIZE).enumerate() {
-    let is_first = idx == 0;
-    let is_last = idx + 1 == total_chunks;
-    let ftype: u8 = if is_first { 0x01 } else { 0x09 }; // HEADERS or CONTINUATION
-    let mut flags: u8 = 0;
-    if is_first {
-      flags |= 0x01; // END_STREAM
-    }
-    if is_last {
-      flags |= 0x04; // END_HEADERS
-    }
-    let len = chunk.len();
-    let hdr =
-      [((len >> 16) & 0xFF) as u8, ((len >> 8) & 0xFF) as u8, (len & 0xFF) as u8, ftype, flags, ((sid >> 24) & 0x7F) as u8, ((sid >> 16) & 0xFF) as u8, ((sid >> 8) & 0xFF) as u8, (sid & 0xFF) as u8];
-    dst.put_slices(&[&hdr, chunk]);
-  }
-}
-
-fn write_h1_trailers(dst: &mut ntex::util::BytePages, trailers: &HttpHeaders) {
-  for (name, value) in trailers.iter() {
-    if !is_valid_http_token(name) || !is_valid_http_field_value(value) {
-      continue;
-    }
-    dst.put_slices(&[name.as_bytes(), b": ", value.as_bytes(), b"\r\n"]);
-  }
-}
-
-fn write_head_with_trailer_id(dst: &mut NtexBytesMut, head: &[u8], id: u128) {
-  let Some(end) = head.len().checked_sub(2) else {
-    dst.extend_from_slice(head);
-    return;
-  };
-  let id_line = format!("{INTERNAL_TRAILER_ID_HEADER}: {id:032x}\r\n");
-  let needle = INTERNAL_TRAILER_ID_HEADER.as_bytes();
-  let has_spoof = head[..end].windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
-  if !has_spoof {
-    dst.extend_from_slice(&head[..end]);
-    dst.extend_from_slice(id_line.as_bytes());
-    dst.extend_from_slice(b"\r\n");
-    return;
-  }
-  let mut pos = 0usize;
-  if let Some(first_lf) = memchr::memchr(b'\n', &head[..end]) {
-    dst.extend_from_slice(&head[..=first_lf]);
-    pos = first_lf + 1;
-  }
-  while pos < end {
-    let line_end = memchr::memchr(b'\n', &head[pos..end]).map_or(end, |i| pos + i + 1);
-    let line = &head[pos..line_end];
-    let is_spoof = line.len() > needle.len() && line[..needle.len()].eq_ignore_ascii_case(needle) && line[needle.len()] == b':';
-    if !is_spoof {
-      dst.extend_from_slice(line);
-    }
-    pos = line_end;
-  }
-  dst.extend_from_slice(id_line.as_bytes());
-  dst.extend_from_slice(b"\r\n");
 }
 
 #[derive(Debug)]
@@ -276,20 +139,11 @@ impl TrailerWireFilter {
   }
 }
 
-fn append_read_slice(dst: &mut NtexBytesMut, data: &[u8]) {
-  if !data.is_empty() {
-    dst.extend_from_slice(data);
-  }
-}
-
-fn move_read_bytes(src: NtexBytesMut, dst: &mut NtexBytesMut) {
-  if src.is_empty() {
-    return;
-  }
-  if dst.is_empty() {
-    *dst = src;
-  } else {
-    dst.extend_from_slice(&src);
+fn flush_write_passthrough(wbuf: &mut Vec<u8>, src: &mut ntex::util::BytePages, dst: &mut ntex::util::BytePages) {
+  dst.extend_from_slice(wbuf);
+  wbuf.clear();
+  if !src.is_empty() {
+    src.move_to(dst);
   }
 }
 
@@ -298,6 +152,7 @@ impl FilterLayer for TrailerWireFilter {
     buf.with_write_buffers(|src, dst| {
       let mut inner = self.state.borrow_mut();
       let inner = &mut *inner;
+      let mut switch_passthrough = false;
       loop {
         match &mut inner.write {
           WriteState::Passthrough => {
@@ -315,8 +170,7 @@ impl FilterLayer for TrailerWireFilter {
             if take > 0 {
               src.split_to(take).iter().for_each(|s| det.extend_from_slice(s));
             }
-            let prefix_matches = H2_PREFACE.starts_with(det);
-            if !prefix_matches {
+            if !H2_PREFACE.starts_with(det) {
               let carried = std::mem::take(det);
               inner.write = WriteState::H1 { phase: H1WritePhase::Head, buf: carried };
               continue;
@@ -343,11 +197,9 @@ impl FilterLayer for TrailerWireFilter {
               *payload_rem -= take;
               continue;
             }
-            let need = 9 - *hdr_len;
-            let take = src.len().min(need);
+            let take = src.len().min(9 - *hdr_len);
             let mut copied = 0usize;
-            let taken = src.split_to(take);
-            for slice in taken.iter() {
+            for slice in src.split_to(take).iter() {
               let n = slice.len();
               hdr[*hdr_len + copied..*hdr_len + copied + n].copy_from_slice(slice);
               copied += n;
@@ -357,8 +209,7 @@ impl FilterLayer for TrailerWireFilter {
               break;
             }
             let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
-            let ftype = hdr[3];
-            let flags = hdr[4];
+            let (ftype, flags) = (hdr[3], hdr[4]);
             let stream_id = u32::from_be_bytes([hdr[5] & 0x7F, hdr[6], hdr[7], hdr[8]]);
             *hdr_len = 0;
             if ftype == 0x00 && len == 0 && (flags & 0x01) != 0 && stream_id != 0 {
@@ -407,7 +258,7 @@ impl FilterLayer for TrailerWireFilter {
               let take = src.len().min(allow);
               src.split_to(take).iter().for_each(|s| wbuf.extend_from_slice(s));
             }
-            match phase {
+            let fallback_passthrough = match phase {
               H1WritePhase::Head => {
                 let parsed = parse_headers_grow(|hdrs| {
                   let mut req = httparse::Request::new(hdrs);
@@ -429,17 +280,10 @@ impl FilterLayer for TrailerWireFilter {
                       (false, Some(rem)) => H1WritePhase::Body { rem, chunked: false },
                       (false, None) => H1WritePhase::Head,
                     };
+                    false
                   }
                   Ok(httparse::Status::Partial) if wbuf.len() <= MAX_HEAD_BYTES => break,
-                  _ => {
-                    dst.extend_from_slice(wbuf);
-                    wbuf.clear();
-                    if !src.is_empty() {
-                      src.move_to(dst);
-                    }
-                    inner.write = WriteState::Passthrough;
-                    break;
-                  }
+                  _ => true,
                 }
               }
               H1WritePhase::ChunkSize => match httparse::parse_chunk_size(wbuf) {
@@ -447,44 +291,29 @@ impl FilterLayer for TrailerWireFilter {
                   dst.extend_from_slice(&wbuf[..n]);
                   wbuf.drain(..n);
                   *phase = if sz == 0 { H1WritePhase::ChunkTrailers } else { H1WritePhase::Body { rem: sz, chunked: true } };
+                  false
                 }
                 Ok(httparse::Status::Partial) if wbuf.len() <= MAX_HEAD_BYTES => break,
-                _ => {
-                  dst.extend_from_slice(wbuf);
-                  wbuf.clear();
-                  if !src.is_empty() {
-                    src.move_to(dst);
-                  }
-                  inner.write = WriteState::Passthrough;
-                  break;
-                }
+                _ => true,
               },
               H1WritePhase::ChunkCrLf => {
                 if wbuf.len() < 2 {
                   break;
                 }
                 if &wbuf[..2] != b"\r\n" {
-                  dst.extend_from_slice(wbuf);
-                  wbuf.clear();
-                  if !src.is_empty() {
-                    src.move_to(dst);
-                  }
-                  inner.write = WriteState::Passthrough;
-                  break;
+                  true
+                } else {
+                  dst.extend_from_slice(b"\r\n");
+                  wbuf.drain(..2);
+                  *phase = H1WritePhase::ChunkSize;
+                  false
                 }
-                dst.extend_from_slice(b"\r\n");
-                wbuf.drain(..2);
-                *phase = H1WritePhase::ChunkSize;
               }
               H1WritePhase::ChunkTrailers => {
                 let Some(lf) = memchr::memchr(b'\n', wbuf) else {
                   if wbuf.len() > MAX_TRAILER_SECTION_BYTES {
-                    dst.extend_from_slice(wbuf);
-                    wbuf.clear();
-                    if !src.is_empty() {
-                      src.move_to(dst);
-                    }
-                    inner.write = WriteState::Passthrough;
+                    flush_write_passthrough(wbuf, src, dst);
+                    switch_passthrough = true;
                   }
                   break;
                 };
@@ -499,11 +328,20 @@ impl FilterLayer for TrailerWireFilter {
                   dst.extend_from_slice(&wbuf[..=lf]);
                   wbuf.drain(..=lf);
                 }
+                false
               }
-              H1WritePhase::Body { .. } => {}
+              H1WritePhase::Body { .. } => false,
+            };
+            if fallback_passthrough {
+              flush_write_passthrough(wbuf, src, dst);
+              switch_passthrough = true;
+              break;
             }
           }
         }
+      }
+      if switch_passthrough {
+        inner.write = WriteState::Passthrough;
       }
     });
     Ok(())
@@ -649,22 +487,19 @@ impl FilterLayer for TrailerWireFilter {
                 }
               }
               Ok(httparse::Status::Partial) if inner.read.buf.len() <= MAX_HEAD_BYTES => break,
-              _ => {
-                inner.read.phase = ReadPhase::Passthrough;
-              }
+              _ => inner.read.phase = ReadPhase::Passthrough,
             }
           }
           ReadPhase::ChunkSize(_) => match httparse::parse_chunk_size(&inner.read.buf) {
             Ok(httparse::Status::Complete((n, sz))) => {
               dst.extend_from_slice(&inner.read.buf[..n]);
               inner.read.buf.drain(..n);
-              let ReadPhase::ChunkSize(tr) = std::mem::replace(&mut inner.read.phase, ReadPhase::Head) else { unreachable!() };
-              inner.read.phase = if sz == 0 { ReadPhase::ChunkTrailers(tr) } else { ReadPhase::Body { rem: sz, chunked: Some(tr) } };
+              if let ReadPhase::ChunkSize(tr) = std::mem::replace(&mut inner.read.phase, ReadPhase::Head) {
+                inner.read.phase = if sz == 0 { ReadPhase::ChunkTrailers(tr) } else { ReadPhase::Body { rem: sz, chunked: Some(tr) } };
+              }
             }
             Ok(httparse::Status::Partial) if inner.read.buf.len() <= MAX_HEAD_BYTES => break,
-            _ => {
-              inner.read.phase = ReadPhase::Passthrough;
-            }
+            _ => inner.read.phase = ReadPhase::Passthrough,
           },
           ReadPhase::ChunkCrLf(_) => {
             if inner.read.buf.len() < 2 {
@@ -676,8 +511,9 @@ impl FilterLayer for TrailerWireFilter {
             }
             dst.extend_from_slice(b"\r\n");
             inner.read.buf.drain(..2);
-            let ReadPhase::ChunkCrLf(tr) = std::mem::replace(&mut inner.read.phase, ReadPhase::Head) else { unreachable!() };
-            inner.read.phase = ReadPhase::ChunkSize(tr);
+            if let ReadPhase::ChunkCrLf(tr) = std::mem::replace(&mut inner.read.phase, ReadPhase::Head) {
+              inner.read.phase = ReadPhase::ChunkSize(tr);
+            }
           }
           ReadPhase::ChunkTrailers(tr) => {
             let Some(lf) = memchr::memchr(b'\n', &inner.read.buf) else {
@@ -694,8 +530,9 @@ impl FilterLayer for TrailerWireFilter {
             dst.extend_from_slice(&inner.read.buf[..=lf]);
             if lf == 1 {
               inner.read.buf.drain(..2);
-              let ReadPhase::ChunkTrailers(mut tr) = std::mem::replace(&mut inner.read.phase, ReadPhase::Head) else { unreachable!() };
-              if let Some(tx) = tr.tx.take() {
+              if let ReadPhase::ChunkTrailers(mut tr) = std::mem::replace(&mut inner.read.phase, ReadPhase::Head)
+                && let Some(tx) = tr.tx.take()
+              {
                 let out = if tr.headers.is_empty() { None } else { Some(tr.headers) };
                 let _ = tx.send(Ok(out));
               }

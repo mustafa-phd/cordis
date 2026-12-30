@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 #[derive(Clone)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) enum ParamVal {
+enum ParamVal {
   Slice(u32, u32),
   Owned(String),
 }
@@ -21,9 +21,9 @@ impl ParamVal {
   }
 }
 pub(crate) struct ParamSchema {
-  pub(crate) names: Box<[Box<str>]>,
-  pub(crate) wildcard_name: Option<Box<str>>,
-  pub(crate) has_dup_names: bool,
+  names: Box<[Box<str>]>,
+  wildcard_name: Option<Box<str>>,
+  has_dup_names: bool,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl ParamSchema {
@@ -33,28 +33,28 @@ impl ParamSchema {
   }
 }
 #[derive(Clone)]
-pub(crate) struct MatchedVals {
+struct MatchedVals {
   vals: Box<[ParamVal]>,
   wildcard: Option<ParamVal>,
 }
 impl MatchedVals {
   #[inline]
-  pub(crate) fn len(&self) -> usize {
+  fn len(&self) -> usize {
     self.vals.len()
   }
   #[inline]
-  pub(crate) fn get_val<'a>(&'a self, idx: usize, path: &'a str) -> Option<&'a str> {
+  fn get_val<'a>(&'a self, idx: usize, path: &'a str) -> Option<&'a str> {
     self.vals.get(idx).map(|v| v.as_str(path))
   }
   #[inline]
-  pub(crate) fn wildcard<'a>(&'a self, path: &'a str) -> Option<&'a str> {
+  fn wildcard<'a>(&'a self, path: &'a str) -> Option<&'a str> {
     self.wildcard.as_ref().map(|w| w.as_str(path))
   }
 }
 pub(crate) struct MatchedParams {
-  pub(crate) schema: Arc<ParamSchema>,
-  pub(crate) vals: MatchedVals,
-  pub(crate) materialized: OnceLock<Box<RouteParams>>,
+  schema: Arc<ParamSchema>,
+  vals: MatchedVals,
+  pub(super) materialized: OnceLock<Box<RouteParams>>,
 }
 impl Clone for MatchedParams {
   fn clone(&self) -> Self {
@@ -83,11 +83,11 @@ impl MatchedParams {
 }
 impl MatchedParams {
   #[inline]
-  pub(crate) fn named_len(&self) -> usize {
+  fn named_len(&self) -> usize {
     self.vals.len().min(self.schema.names.len())
   }
   #[inline]
-  pub(crate) fn get<'a>(&'a self, key: &str, path: &'a str) -> Option<&'a str> {
+  pub(super) fn get<'a>(&'a self, key: &str, path: &'a str) -> Option<&'a str> {
     if self.schema.wildcard_name.as_deref() == Some(key)
       && let Some(w) = self.vals.wildcard(path)
     {
@@ -95,7 +95,7 @@ impl MatchedParams {
     }
     (0..self.named_len()).rev().find_map(|i| (self.schema.names[i].as_ref() == key).then(|| self.vals.get_val(i, path)).flatten())
   }
-  pub(crate) fn to_route_params(&self, path: &str) -> Box<RouteParams> {
+  pub(super) fn to_route_params(&self, path: &str) -> Box<RouteParams> {
     let mut named: BTreeMap<String, String> = (0..self.named_len()).filter_map(|i| self.vals.get_val(i, path).map(|v| (self.schema.names[i].to_string(), v.to_owned()))).collect();
     let wildcard = self.vals.wildcard(path).map(str::to_owned);
     if let (Some(wn), Some(wv)) = (&self.schema.wildcard_name, &wildcard) {

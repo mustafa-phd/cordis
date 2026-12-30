@@ -118,11 +118,19 @@ pub fn sanitize_parsed_url(url: &Url) -> String {
   }
   sanitize_parsed_url_owned(url.clone())
 }
+const SIMPLE_PATH_BYTE: [bool; 256] = byte_table!(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'~'));
 pub(crate) fn resolve_url_with_base(raw: &str, base: Option<&Url>, params: &[(String, String)]) -> Result<Url, HttpError> {
   let join = |b: &Url| b.join(raw).map_err(|e| HttpError::invalid_url(format!("invalid relative URL: {e}")));
-  let mut url = match (matches!(raw.as_bytes().first(), Some(b'/' | b'?' | b'#')), base) {
-    (true, Some(b)) => join(b)?,
-    (false, Some(b)) => Url::parse(raw).or_else(|_| join(b))?,
+  let mut url = match (raw.as_bytes(), base) {
+    ([b'/', rest @ ..], Some(b)) if rest.first() != Some(&b'/') && matches!(b.scheme(), "http" | "https") && rest.iter().all(|&c| SIMPLE_PATH_BYTE[c as usize]) => {
+      let mut u = b.clone();
+      u.set_query(None);
+      u.set_fragment(None);
+      u.set_path(raw);
+      u
+    }
+    ([b'/' | b'?' | b'#', ..], Some(b)) => join(b)?,
+    (_, Some(b)) => Url::parse(raw).or_else(|_| join(b))?,
     (_, None) => Url::parse(raw).map_err(|e| HttpError::invalid_url(format!("invalid URL '{}': {e}", sanitize_url(raw))))?,
   };
   if !params.is_empty() {
