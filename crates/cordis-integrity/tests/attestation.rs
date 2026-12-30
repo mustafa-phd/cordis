@@ -461,16 +461,16 @@ fn slsa_provenance_policy_pins_dependency_digests_and_builder_version() {
   verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
 
   // Dependency digest mismatch rejected.
-  let wrong_digest_policy = SlsaProvenancePolicy::new().require_dependency_digest(source_uri, "gitCommit", "f".repeat(40));
+  let wrong_digest_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_dependency_digest(source_uri, "gitCommit", "f".repeat(40));
   assert!(matches!(wrong_digest_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
 
   // Missing dependency URI rejected.
-  let missing_uri_policy = SlsaProvenancePolicy::new().require_dependency_digest("git+https://github.com/other/repo@main", "gitCommit", git_commit);
+  let missing_uri_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_dependency_digest("git+https://github.com/other/repo@main", "gitCommit", git_commit);
   assert!(matches!(missing_uri_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
 
   // Invalid policy digest hex values (empty, uppercase, non-hex, odd-length) rejected with PolicyViolation.
   for bad_policy_hex in ["", &"A".repeat(40), "zzzz", "abc"] {
-    let bad_hex_policy = SlsaProvenancePolicy::new().require_dependency_digest(source_uri, "gitCommit", bad_policy_hex);
+    let bad_hex_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_dependency_digest(source_uri, "gitCommit", bad_policy_hex);
     assert!(matches!(bad_hex_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))), "expected PolicyViolation for policy hex {bad_policy_hex:?}");
   }
 
@@ -485,23 +485,44 @@ fn slsa_provenance_policy_pins_dependency_digests_and_builder_version() {
       ..ResourceDescriptor::default()
     },
   ];
-  let multi_alg_policy = SlsaProvenancePolicy::new().require_dependency_digest(source_uri, "gitCommit", git_commit).require_dependency_digest(source_uri, "blake3", &cargo_lock_blake3);
+  let multi_alg_policy = SlsaProvenancePolicy::new()
+    .allow_any_builder()
+    .allow_any_build_type()
+    .require_dependency_digest(source_uri, "gitCommit", git_commit)
+    .require_dependency_digest(source_uri, "blake3", &cargo_lock_blake3);
   assert!(matches!(multi_alg_policy.verify(&split_stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
 
-  // Multiple descriptors sharing the same URI pass when a single descriptor satisfies all pinned digests.
+  // Adding a matching descriptor alongside incomplete duplicate-URI descriptors MUST STILL fail (.all() semantics).
   split_stmt.predicate.build_definition.resolved_dependencies.push(ResourceDescriptor {
     name: Some("dep-full".to_owned()),
     uri: Some(source_uri.to_owned()),
-    digest: BTreeMap::from([("gitCommit".to_owned(), git_commit.to_owned()), ("blake3".to_owned(), cargo_lock_blake3)]),
+    digest: BTreeMap::from([("gitCommit".to_owned(), git_commit.to_owned()), ("blake3".to_owned(), cargo_lock_blake3.clone())]),
     ..ResourceDescriptor::default()
   });
+  assert!(matches!(multi_alg_policy.verify(&split_stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  // Multiple descriptors sharing the same URI pass ONLY when every matching descriptor satisfies all pinned digests.
+  split_stmt.predicate.build_definition.resolved_dependencies = vec![
+    ResourceDescriptor {
+      name: Some("dep-1".to_owned()),
+      uri: Some(source_uri.to_owned()),
+      digest: BTreeMap::from([("gitCommit".to_owned(), git_commit.to_owned()), ("blake3".to_owned(), cargo_lock_blake3.clone())]),
+      ..ResourceDescriptor::default()
+    },
+    ResourceDescriptor {
+      name: Some("dep-2".to_owned()),
+      uri: Some(source_uri.to_owned()),
+      digest: BTreeMap::from([("gitCommit".to_owned(), git_commit.to_owned()), ("blake3".to_owned(), cargo_lock_blake3)]),
+      ..ResourceDescriptor::default()
+    },
+  ];
   multi_alg_policy.verify(&split_stmt.predicate).unwrap();
 
   // builder.version missing component and mismatched version rejected.
-  let missing_ver_policy = SlsaProvenancePolicy::new().require_builder_version("rustc", "1.100.1");
+  let missing_ver_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_builder_version("rustc", "1.100.1");
   assert!(matches!(missing_ver_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
 
-  let mismatched_ver_policy = SlsaProvenancePolicy::new().require_builder_version("cordis-builder", "2.0.0");
+  let mismatched_ver_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_builder_version("cordis-builder", "2.0.0");
   assert!(matches!(mismatched_ver_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
 }
 
@@ -746,21 +767,22 @@ fn slsa_provenance_policy_enforces_required_builder_dependencies() {
   // Pinned builderDependencies digests (single + multi-algorithm) pass.
   let policy = SlsaProvenancePolicy::new()
     .allow_builder("https://cordis.dev/builders/ci/v1")
+    .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
     .require_builder_dependency_digest(tool_uri, "sha256", tool_sha256)
     .require_builder_dependency_digest(tool_uri, "blake3", &tool_blake3);
   verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
 
   // Missing builderDependencies URI rejected with PolicyViolation.
-  let missing_policy = SlsaProvenancePolicy::new().require_builder_dependency_digest("pkg:oci/missing-tool@1.0", "sha256", tool_sha256);
+  let missing_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_builder_dependency_digest("pkg:oci/missing-tool@1.0", "sha256", tool_sha256);
   assert!(matches!(missing_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
 
   // Mismatched builderDependencies digest rejected with PolicyViolation.
-  let mismatch_policy = SlsaProvenancePolicy::new().require_builder_dependency_digest(tool_uri, "sha256", "f".repeat(64));
+  let mismatch_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_builder_dependency_digest(tool_uri, "sha256", "f".repeat(64));
   assert!(matches!(mismatch_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
 
   // Invalid policy hex values rejected with PolicyViolation.
   for bad_hex in ["", &"A".repeat(64), "zzzz", "abc"] {
-    let bad_policy = SlsaProvenancePolicy::new().require_builder_dependency_digest(tool_uri, "sha256", bad_hex);
+    let bad_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_builder_dependency_digest(tool_uri, "sha256", bad_hex);
     assert!(matches!(bad_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))), "expected PolicyViolation for {bad_hex:?}");
   }
 
@@ -772,11 +794,215 @@ fn slsa_provenance_policy_enforces_required_builder_dependencies() {
   ];
   assert!(matches!(policy.verify(&split_stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
 
-  // Adding a single descriptor with both pinned digests passes.
+  // Adding a matching descriptor alongside incomplete duplicate-URI descriptors MUST STILL fail (.all() semantics).
   split_stmt.predicate.run_details.builder.builder_dependencies.push(ResourceDescriptor {
     uri: Some(tool_uri.to_owned()),
-    digest: BTreeMap::from([("sha256".to_owned(), tool_sha256.to_owned()), ("blake3".to_owned(), tool_blake3)]),
+    digest: BTreeMap::from([("sha256".to_owned(), tool_sha256.to_owned()), ("blake3".to_owned(), tool_blake3.clone())]),
     ..ResourceDescriptor::default()
   });
+  assert!(matches!(policy.verify(&split_stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  // Passes when all duplicate-URI descriptors carry all pinned digests.
+  split_stmt.predicate.run_details.builder.builder_dependencies = vec![
+    ResourceDescriptor {
+      uri: Some(tool_uri.to_owned()),
+      digest: BTreeMap::from([("sha256".to_owned(), tool_sha256.to_owned()), ("blake3".to_owned(), tool_blake3.clone())]),
+      ..ResourceDescriptor::default()
+    },
+    ResourceDescriptor { uri: Some(tool_uri.to_owned()), digest: BTreeMap::from([("sha256".to_owned(), tool_sha256.to_owned()), ("blake3".to_owned(), tool_blake3)]), ..ResourceDescriptor::default() },
+  ];
   policy.verify(&split_stmt.predicate).unwrap();
+}
+
+#[test]
+fn slsa_provenance_policy_empty_allowlists_fail_closed_with_explicit_wildcards() {
+  use cordis_integrity::SlsaProvenancePolicy;
+
+  let stmt = sample_slsa_statement(b"fail-closed-artifact");
+
+  // Default policy fails closed (both allowlists empty, wildcard flags false).
+  assert!(matches!(SlsaProvenancePolicy::default().verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  // Allowing only builder without buildType fails closed.
+  let builder_only = SlsaProvenancePolicy::new().allow_builder("https://cordis.dev/builders/ci/v1");
+  assert!(matches!(builder_only.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  // Allowing only buildType without builder fails closed.
+  let type_only = SlsaProvenancePolicy::new().allow_build_type("https://cordis.dev/build/wasm-plugin/v1");
+  assert!(matches!(type_only.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  // Explicit opt-in wildcards pass.
+  SlsaProvenancePolicy::new().allow_any_builder().allow_build_type("https://cordis.dev/build/wasm-plugin/v1").verify(&stmt.predicate).unwrap();
+  SlsaProvenancePolicy::new().allow_builder("https://cordis.dev/builders/ci/v1").allow_any_build_type().verify(&stmt.predicate).unwrap();
+  SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().verify(&stmt.predicate).unwrap();
+}
+
+#[test]
+fn slsa_verify_pinned_digests_rejects_tampered_duplicate_uri_descriptors() {
+  use cordis_integrity::SlsaProvenancePolicy;
+
+  let source_uri = "git+https://github.com/mustafa-phd/cordis@refs/heads/main";
+  let good_blake3 = blake3_hash(b"cargo-lock-bytes").to_hex();
+  let tampered_blake3 = blake3_hash(b"tampered-bytes").to_hex();
+
+  let mut stmt = sample_slsa_statement(b"dup-uri-tamper");
+  stmt.predicate.build_definition.resolved_dependencies.push(ResourceDescriptor {
+    name: Some("tampered-dup".to_owned()),
+    uri: Some(source_uri.to_owned()),
+    digest: BTreeMap::from([("blake3".to_owned(), tampered_blake3.clone())]),
+    ..ResourceDescriptor::default()
+  });
+
+  let dep_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_dependency_digest(source_uri, "blake3", &good_blake3);
+  assert!(matches!(dep_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  // Same check for builderDependencies.
+  let tool_uri = "pkg:oci/builder@1.0";
+  let mut bstmt = sample_slsa_statement(b"dup-builder-dep-tamper");
+  bstmt.predicate.run_details.builder.builder_dependencies = vec![
+    ResourceDescriptor { uri: Some(tool_uri.to_owned()), digest: BTreeMap::from([("blake3".to_owned(), good_blake3.clone())]), ..ResourceDescriptor::default() },
+    ResourceDescriptor { uri: Some(tool_uri.to_owned()), digest: BTreeMap::from([("blake3".to_owned(), tampered_blake3)]), ..ResourceDescriptor::default() },
+  ];
+  let bdep_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_builder_dependency_digest(tool_uri, "blake3", &good_blake3);
+  assert!(matches!(bdep_policy.verify(&bstmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+}
+
+#[test]
+fn slsa_provenance_v1_validates_builder_version_and_metadata_bounds_and_rfc3339() {
+  use cordis_integrity::{
+    InTotoPredicate, MAX_SLSA_BUILDER_VERSION_KEY_BYTES, MAX_SLSA_BUILDER_VERSION_VALUE_BYTES, MAX_SLSA_BUILDER_VERSIONS, MAX_SLSA_INVOCATION_ID_BYTES, MAX_SLSA_TIMESTAMP_BYTES,
+  };
+
+  let base = sample_slsa_statement(b"bounds-check").predicate;
+  base.validate().unwrap();
+
+  // builder.version count limit.
+  let mut too_many_versions = base.clone();
+  too_many_versions.run_details.builder.version = (0..=MAX_SLSA_BUILDER_VERSIONS).map(|i| (format!("c-{i}"), "1.0".to_owned())).collect();
+  assert!(matches!(too_many_versions.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA builder.version entries", .. })));
+
+  // builder.version empty & oversized key.
+  let mut empty_vkey = base.clone();
+  empty_vkey.run_details.builder.version.insert(String::new(), "1.0".to_owned());
+  assert!(matches!(empty_vkey.validate(), Err(IntegrityError::Serialization(_))));
+
+  let mut long_vkey = base.clone();
+  long_vkey.run_details.builder.version.insert("k".repeat(MAX_SLSA_BUILDER_VERSION_KEY_BYTES + 1), "1.0".to_owned());
+  assert!(matches!(long_vkey.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA builder.version key bytes", .. })));
+
+  // builder.version empty & oversized value.
+  let mut empty_vval = base.clone();
+  empty_vval.run_details.builder.version.insert("comp".to_owned(), String::new());
+  assert!(matches!(empty_vval.validate(), Err(IntegrityError::Serialization(_))));
+
+  let mut long_vval = base.clone();
+  long_vval.run_details.builder.version.insert("comp".to_owned(), "v".repeat(MAX_SLSA_BUILDER_VERSION_VALUE_BYTES + 1));
+  assert!(matches!(long_vval.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA builder.version value bytes", .. })));
+
+  // metadata.invocation_id empty & oversized.
+  let mut empty_inv = base.clone();
+  empty_inv.run_details.metadata.as_mut().unwrap().invocation_id = Some(String::new());
+  assert!(matches!(empty_inv.validate(), Err(IntegrityError::Serialization(_))));
+
+  let mut long_inv = base.clone();
+  long_inv.run_details.metadata.as_mut().unwrap().invocation_id = Some("i".repeat(MAX_SLSA_INVOCATION_ID_BYTES + 1));
+  assert!(matches!(long_inv.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA metadata.invocationId bytes", .. })));
+
+  // Valid RFC 3339 timestamps (UTC, lowercase t/z, fractional seconds, leap day, leap second, +/- offsets).
+  for valid_ts in ["2026-01-01T00:00:00Z", "2024-02-29T23:59:60.123456789+05:30", "2000-02-29t12:30:45z", "2026-12-31T00:00:00-08:00"] {
+    let mut s = base.clone();
+    s.run_details.metadata.as_mut().unwrap().started_on = Some(valid_ts.to_owned());
+    s.run_details.metadata.as_mut().unwrap().finished_on = Some(valid_ts.to_owned());
+    s.validate().unwrap_or_else(|e| panic!("expected valid RFC 3339 timestamp {valid_ts:?}, got {e:?}"));
+  }
+
+  // Invalid RFC 3339 timestamps rejected.
+  for bad_ts in [
+    "", "not-a-timestamp", "2025-02-29T00:00:00Z", "1900-02-29T00:00:00Z", "2026-13-01T00:00:00Z", "2026-00-01T00:00:00Z", "2026-04-31T00:00:00Z", "2026-01-01T24:00:00Z", "2026-01-01T00:60:00Z",
+    "2026-01-01T00:00:61Z", "2026-01-01T00:00:00.Z", "2026-01-01T00:00:00+24:00", "2026-01-01T00:00:00+00:60", "2026-01-01 00:00:00Z", "2026-01-01T00:00:00Zextra",
+  ] {
+    let mut s1 = base.clone();
+    s1.run_details.metadata.as_mut().unwrap().started_on = Some(bad_ts.to_owned());
+    assert!(matches!(s1.validate(), Err(IntegrityError::Serialization(_))), "expected Serialization error for started_on={bad_ts:?}");
+
+    let mut s2 = base.clone();
+    s2.run_details.metadata.as_mut().unwrap().finished_on = Some(bad_ts.to_owned());
+    assert!(matches!(s2.validate(), Err(IntegrityError::Serialization(_))), "expected Serialization error for finished_on={bad_ts:?}");
+  }
+
+  let mut huge_ts = base.clone();
+  huge_ts.run_details.metadata.as_mut().unwrap().started_on = Some(format!("2026-01-01T00:00:00.{}Z", "0".repeat(MAX_SLSA_TIMESTAMP_BYTES)));
+  assert!(matches!(huge_ts.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA metadata.startedOn", .. })));
+}
+
+#[test]
+fn slsa_v1_postcard_binary_tagged_roundtrip_without_embedded_json() {
+  use cordis_integrity::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits, encode_postcard_bounded};
+
+  let complex_json = serde_json::json!({
+    "nullVal": null,
+    "boolTrue": true,
+    "boolFalse": false,
+    "negInt": -42,
+    "posUint": u64::MAX,
+    "floatVal": 3.25,
+    "text": "cordis-slsa",
+    "nestedArr": [1, -2, "three", true, null, { "k": "v" }],
+    "nestedObj": { "a": [10, 20], "b": { "c": false } }
+  });
+
+  // ResourceDescriptor with rich annotations round-trips via bounded postcard with no embedded JSON string.
+  let rd = ResourceDescriptor {
+    name: Some("plugin.wasm".to_owned()),
+    uri: Some("pkg:oci/plugin@1.0".to_owned()),
+    digest: BTreeMap::from([("blake3".to_owned(), blake3_hash(b"plugin").to_hex())]),
+    download_location: Some("https://releases.cordis.dev/plugin.wasm".to_owned()),
+    media_type: Some("application/wasm".to_owned()),
+    content: Some("aGVsbG8=".to_owned()),
+    annotations: Some(BTreeMap::from([("meta".to_owned(), complex_json.clone()), ("flag".to_owned(), serde_json::json!(true))])),
+  };
+  let rd_bytes = encode_postcard_bounded(&rd, DEFAULT_MAX_POSTCARD_BYTES).unwrap();
+  assert!(!rd_bytes.windows(2).any(|w| w == b"{\""), "ResourceDescriptor postcard encoding must not embed JSON strings");
+  let rd_decoded: ResourceDescriptor = decode_postcard_with_limits(&rd_bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH).unwrap();
+  assert_eq!(rd_decoded, rd);
+
+  // SlsaBuildDefinition with populated and omitted optional fields round-trips via bounded postcard.
+  let build_def = SlsaBuildDefinition {
+    build_type: "https://cordis.dev/build/wasm-plugin/v1".to_owned(),
+    external_parameters: complex_json.clone(),
+    internal_parameters: Some(serde_json::json!({ "runner": "hermetic", "retries": 0 })),
+    resolved_dependencies: vec![rd.clone()],
+  };
+  let bd_bytes = encode_postcard_bounded(&build_def, DEFAULT_MAX_POSTCARD_BYTES).unwrap();
+  assert!(!bd_bytes.windows(2).any(|w| w == b"{\""), "SlsaBuildDefinition postcard encoding must not embed JSON strings");
+  let bd_decoded: SlsaBuildDefinition = decode_postcard_with_limits(&bd_bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH).unwrap();
+  assert_eq!(bd_decoded, build_def);
+
+  let minimal_build_def =
+    SlsaBuildDefinition { build_type: "https://cordis.dev/build/minimal/v1".to_owned(), external_parameters: serde_json::Value::Null, internal_parameters: None, resolved_dependencies: Vec::new() };
+  let min_bd_bytes = encode_postcard_bounded(&minimal_build_def, DEFAULT_MAX_POSTCARD_BYTES).unwrap();
+  let min_bd_decoded: SlsaBuildDefinition = decode_postcard_with_limits(&min_bd_bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH).unwrap();
+  assert_eq!(min_bd_decoded, minimal_build_def);
+
+  // Full SlsaProvenanceV1 and InTotoStatement<SlsaProvenanceV1> (both rich and minimal) round-trip via postcard.
+  let full_stmt = sample_slsa_statement(b"postcard-full-stmt");
+  let stmt_bytes = encode_postcard_bounded(&full_stmt, DEFAULT_MAX_POSTCARD_BYTES).unwrap();
+  let stmt_decoded: InTotoStatement<SlsaProvenanceV1> = decode_postcard_with_limits(&stmt_bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH).unwrap();
+  assert_eq!(stmt_decoded, full_stmt);
+
+  let minimal_prov = SlsaProvenanceV1 {
+    build_definition: minimal_build_def,
+    run_details: SlsaRunDetails {
+      builder: SlsaBuilder { id: "https://cordis.dev/builders/min".to_owned(), version: BTreeMap::new(), builder_dependencies: Vec::new() },
+      metadata: None,
+      byproducts: Vec::new(),
+    },
+  };
+  let min_prov_bytes = encode_postcard_bounded(&minimal_prov, DEFAULT_MAX_POSTCARD_BYTES).unwrap();
+  let min_prov_decoded: SlsaProvenanceV1 = decode_postcard_with_limits(&min_prov_bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH).unwrap();
+  assert_eq!(min_prov_decoded, minimal_prov);
+
+  // JSON round-trip remains untouched and human-readable.
+  let json_val = serde_json::to_value(&build_def).unwrap();
+  assert_eq!(serde_json::from_value::<SlsaBuildDefinition>(json_val).unwrap(), build_def);
 }

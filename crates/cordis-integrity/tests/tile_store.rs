@@ -2816,3 +2816,176 @@ fn ledger_append_batch_matches_sequential_append_and_wal_recovery() {
   let next_eh = reloaded.append("after-batch", blake3_hash(b"after")).unwrap().entry_hash;
   verify_inclusion(&reloaded.merkle_inclusion_proof(total).unwrap(), &next_eh, &reloaded.merkle_root()).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn posix_tile_store_recovered_wal_serves_cache_hits_without_directory_walks() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let tmp = TempDir::new("posix-recovered-no-dirwalk");
+  let hashes = tile_hashes();
+  let entries = sample_ledger_entries(16);
+  {
+    let store = PosixTileStore::new(tmp.path()).unwrap();
+    store.write_tiles_with_data(&[TileWrite { level: 0, index: 0, hashes: &hashes[..8] }], Some((0, &entries[..8]))).unwrap();
+  }
+
+  let reopened = PosixTileStore::new(tmp.path()).unwrap();
+  // Warm lazy lock_reader once, then remove traverse/read permissions from tile/0 and tile/data.
+  assert_eq!(reopened.read_tile(0, 0, 8).unwrap().as_deref(), Some(&hashes[..8]));
+  assert_eq!(reopened.read_data_tile(0, 8).unwrap().as_deref(), Some(&entries[..8]));
+
+  let level0_dir = tmp.path().join("tile/0");
+  let data_dir = tmp.path().join("tile/data");
+  fs::set_permissions(&level0_dir, fs::Permissions::from_mode(0o000)).unwrap();
+  fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+  let hash_hit_full = reopened.read_tile(0, 0, 8);
+  let hash_hit_prefix = reopened.read_tile(0, 0, 4);
+  let data_hit_full = reopened.read_data_tile(0, 8);
+  let data_hit_prefix = reopened.read_data_tile(0, 4);
+
+  fs::set_permissions(&level0_dir, fs::Permissions::from_mode(0o700)).unwrap();
+  fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+  assert_eq!(hash_hit_full.unwrap().as_deref(), Some(&hashes[..8]));
+  assert_eq!(hash_hit_prefix.unwrap().as_deref(), Some(&hashes[..4]));
+  assert_eq!(data_hit_full.unwrap().as_deref(), Some(&entries[..8]));
+  assert_eq!(data_hit_prefix.unwrap().as_deref(), Some(&entries[..4]));
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_tile_store_unlinked_write_lock_reopens_and_invalidates_cache() {
+  let tmp = TempDir::new("posix-unlinked-write-lock");
+  let hashes = tile_hashes();
+  let store_a = PosixTileStore::new(tmp.path()).unwrap();
+  let store_b = PosixTileStore::new(tmp.path()).unwrap();
+
+  // Populate store_a cache and warm its cached .write.lock handle (gen == 1).
+  store_a.write_tile(0, 0, &hashes[..4]).unwrap();
+  assert_eq!(store_a.read_tile(0, 0, 4).unwrap().as_deref(), Some(&hashes[..4]));
+
+  // Unlink .write.lock externally and let store_b recreate it with a new inode whose generation is also 1.
+  let lock_path = tmp.path().join(".write.lock");
+  fs::remove_file(&lock_path).unwrap();
+  store_b.write_tile(0, 0, &hashes[..10]).unwrap();
+  assert_eq!(fs::read(&lock_path).unwrap(), 1u64.to_le_bytes());
+
+  // Even though disk_gen == 1 == store_a's previous local_gen, nlink() == 0 detects the unlinked inode,
+  // reopens .write.lock, clears the stale cache, and serves fresh data from disk.
+  assert_eq!(store_a.read_tile(0, 0, 10).unwrap().as_deref(), Some(&hashes[..10]));
+  assert_eq!(store_a.read_tile(0, 0, 4).unwrap().as_deref(), Some(&hashes[..4]));
+
+  // Unlinking .write.lock without recreating it also invalidates cached tiles when WAL is removed.
+  store_a.write_tile(0, 1, &hashes[..6]).unwrap();
+  assert_eq!(store_a.read_tile(0, 1, 6).unwrap().as_deref(), Some(&hashes[..6]));
+  fs::remove_file(&lock_path).unwrap();
+  fs::remove_file(store_a.tile_wal_path(0, 1).unwrap()).unwrap();
+  assert_eq!(store_a.read_tile(0, 1, 6).unwrap(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_tile_store_write_lock_gen_failure_propagates_error_without_advancing_gen() {
+  const CHILD_ENV: &str = "CORDIS_INTEGRITY_LOCK_GEN_FAIL_DIR";
+  let hashes = tile_hashes();
+  if let Some(dir) = std::env::var_os(CHILD_ENV) {
+    let dir = std::path::PathBuf::from(dir);
+    let store = PosixTileStore::new(&dir).unwrap();
+    // Tile (0, 0, 4) is already present, so commit_tiles performs no WAL writes and only persists
+    // the next generation via write_lock_gen, which must fail with EFBIG under ulimit -f 0.
+    let err = store.write_tile(0, 0, &hashes[..4]).unwrap_err();
+    assert!(matches!(err, IntegrityError::Io { ref path, .. } if path.ends_with(".write.lock")), "expected .write.lock Io error, got {err:?}");
+    assert_eq!(fs::read(dir.join(".write.lock")).unwrap(), 1u64.to_le_bytes());
+    return;
+  }
+
+  let tmp = TempDir::new("posix-lock-gen-fail");
+  {
+    let store = PosixTileStore::new(tmp.path()).unwrap();
+    store.write_tile(0, 0, &hashes[..4]).unwrap();
+    assert_eq!(fs::read(tmp.path().join(".write.lock")).unwrap(), 1u64.to_le_bytes());
+  }
+
+  let exe = std::env::current_exe().unwrap();
+  let output = std::process::Command::new("sh")
+    .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$1\" --exact posix_tile_store_write_lock_gen_failure_propagates_error_without_advancing_gen --nocapture", "--"])
+    .arg(&exe)
+    .env(CHILD_ENV, tmp.path())
+    .output()
+    .unwrap();
+  assert!(output.status.success(), "write_lock_gen failure child failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+  assert_eq!(fs::read(tmp.path().join(".write.lock")).unwrap(), 1u64.to_le_bytes());
+}
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-integrity --all-features --test tile_store posix_tile_store_active_cache_hit_benchmark -- --ignored --nocapture"]
+fn posix_tile_store_active_cache_hit_benchmark() {
+  let tmp = TempDir::new("posix-cache-hit-bench");
+  let store = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let hashes = tile_hashes();
+  let entries = sample_ledger_entries(TILE_WIDTH - 1);
+  store.write_tiles_with_data(&[TileWrite { level: 0, index: 0, hashes: &hashes[..255] }], Some((0, &entries[..255]))).unwrap();
+
+  // Warm lock_reader.
+  assert_eq!(store.read_tile(0, 0, 255).unwrap().unwrap().len(), 255);
+  assert_eq!(store.read_data_tile(0, 255).unwrap().unwrap().len(), 255);
+
+  let iters = 20_000usize;
+  let t0 = Instant::now();
+  for _ in 0..iters {
+    black_box(store.read_tile(0, 0, 255).unwrap().unwrap());
+  }
+  let st_hash_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+  let threads = 4usize;
+  let per_thread = 10_000usize;
+  let start = Arc::new(std::sync::Barrier::new(threads));
+  let t1 = Instant::now();
+  let handles: Vec<_> = (0..threads)
+    .map(|_| {
+      let (s, b) = (Arc::clone(&store), Arc::clone(&start));
+      std::thread::spawn(move || {
+        b.wait();
+        for _ in 0..per_thread {
+          black_box(s.read_tile(0, 0, 255).unwrap().unwrap());
+        }
+      })
+    })
+    .collect();
+  for h in handles {
+    h.join().unwrap();
+  }
+  let mt_hash_ns = t1.elapsed().as_nanos() as f64 / (threads * per_thread) as f64;
+
+  let start_data = Arc::new(std::sync::Barrier::new(threads));
+  let t2 = Instant::now();
+  let handles_data: Vec<_> = (0..threads)
+    .map(|_| {
+      let (s, b) = (Arc::clone(&store), Arc::clone(&start_data));
+      std::thread::spawn(move || {
+        b.wait();
+        for _ in 0..2_000usize {
+          black_box(s.read_data_tile(0, 255).unwrap().unwrap());
+        }
+      })
+    })
+    .collect();
+  for h in handles_data {
+    h.join().unwrap();
+  }
+  let mt_data_ns = t2.elapsed().as_nanos() as f64 / (threads * 2_000) as f64;
+
+  // Post-recovery reads (after reopening store with active partial WAL on disk).
+  drop(store);
+  let reopened = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  assert_eq!(reopened.read_tile(0, 0, 255).unwrap().unwrap().len(), 255);
+  let t3 = Instant::now();
+  for _ in 0..iters {
+    black_box(reopened.read_tile(0, 0, 255).unwrap().unwrap());
+  }
+  let rec_hash_ns = t3.elapsed().as_nanos() as f64 / iters as f64;
+
+  println!("POSIX ACTIVE CACHE HIT: st_hash={st_hash_ns:.1} ns/op, mt4_hash={mt_hash_ns:.1} ns/op, mt4_data={mt_data_ns:.1} ns/op, post_recovery_hash={rec_hash_ns:.1} ns/op");
+}
