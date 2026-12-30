@@ -2284,7 +2284,7 @@ async fn static_files_inlines_small_bodies_streams_large_bodies_and_handles_head
   .await;
   let sr = inject_raw(&app.server, "GET", "/small.txt", &[]).await;
   assert!(sr.status == 200 && matches!(sr.body, FinalizedBody::Bytes(ref b) if b.as_ref() == small.as_slice()));
-  let FinalizedBody::Stream { stream, content_length } = inject_raw(&app.server, "GET", "/large.bin", &[]).await.body else { panic!("expected stream") };
+  let FinalizedBody::NativeStream { stream, content_length } = inject_raw(&app.server, "GET", "/large.bin", &[]).await.body else { panic!("expected native stream") };
   assert_eq!((content_length, collect_stream(stream).await), (Some(large.len() as u64), large.clone()));
   let rr = inject_raw(&app.server, "GET", "/large.bin", &[("range", "bytes=0-15")]).await;
   assert!(rr.status == 206 && rr.headers.get("content-range") == Some("bytes 0-15/307200") && matches!(rr.body, FinalizedBody::Bytes(ref b) if b.as_ref() == &large[..16]));
@@ -2371,7 +2371,7 @@ async fn static_files_concurrent_mutations_framing_and_version_reconciliation() 
     let (initial, chunks) = (vec![b'S'; 300 * 1024], vec![vec![b'S'; 100 * 1024], vec![b'M'; second_len]]);
     std::fs::write(&target, &initial).unwrap();
     provider.set_script(false, vec![ReadAction::StreamChunks(chunks.clone()), ReadAction::StreamChunks(chunks)]);
-    let FinalizedBody::Stream { mut stream, content_length } = inject_raw(&server, "GET", "/data.txt", &[]).await.body else { panic!("expected stream") };
+    let FinalizedBody::NativeStream { mut stream, content_length } = inject_raw(&server, "GET", "/data.txt", &[]).await.body else { panic!("expected native stream") };
     assert_eq!(content_length, Some(initial.len() as u64));
     let (mut total, mut saw_err) = (0usize, false);
     while let Some(item) = stream.next().await {
@@ -2581,7 +2581,7 @@ async fn static_files_single_hop_resolve_and_open_batch_semantics() {
   }
   provider.reset_open_counts();
   let lr = inject_raw(&server, "GET", "/large.bin", &[]).await;
-  let FinalizedBody::Stream { stream, content_length } = lr.body else { panic!("expected stream") };
+  let FinalizedBody::NativeStream { stream, content_length } = lr.body else { panic!("expected native stream") };
   assert_eq!((lr.status, content_length, collect_stream(stream).await, provider.open_counts()), (200, Some(l300k.len() as u64), l300k.clone(), (1, 0, 0)));
 
   provider.reset_open_counts();
@@ -2607,7 +2607,7 @@ async fn static_files_single_hop_resolve_and_open_batch_semantics() {
   assert!(rs.status == 206 && rs.headers.get("content-range") == Some("bytes 100-115/307200") && matches!(rs.body, FinalizedBody::Bytes(ref b) if b.as_ref() == &l300k[100..=115]));
   let rl = inject_raw(&server, "GET", "/large.bin", &[("range", "bytes=1000-299999")]).await;
   assert_eq!((rl.status, rl.headers.get("content-range")), (206, Some("bytes 1000-299999/307200")));
-  let FinalizedBody::Stream { stream, content_length } = rl.body else { panic!("expected stream") };
+  let FinalizedBody::NativeStream { stream, content_length } = rl.body else { panic!("expected native stream") };
   assert_eq!((content_length, collect_stream(stream).await), (Some(299_000), l300k[1000..=299_999].to_vec()));
   provider.reset_open_counts();
   let r416 = send_get_hdr(&server, "/1k.txt", "range", "bytes=2000-2010").await;
@@ -2977,25 +2977,109 @@ async fn live_http10_stream_with_trailers_returns_501_not_implemented() {
 
 #[cfg(feature = "tls")]
 #[tokio::test]
-async fn live_http2_stream_with_trailers_returns_501_not_implemented() {
+async fn live_http2_stream_with_trailers_delivers_trailers() {
   let (ctx, server, cert_pem) = start_h2_server(|cfg| cfg.compression = CompressionConfig::disabled()).await;
   get_sync(&server, &ctx, "/trailers-h2", |_, res| {
     let slot = cordis_server::ResponseTrailers::new();
-    let body = Box::pin(stream::iter([Ok::<_, ServerError>(Bytes::from_static(b"data"))]));
+    let slot_s = slot.clone();
+    let body = Box::pin(stream::unfold((vec![Bytes::from_static(b"hello-"), Bytes::from_static(b"http2")], Some(slot_s)), |(mut chunks, mut slot)| async move {
+      if !chunks.is_empty() {
+        let c = chunks.remove(0);
+        return Some((Ok::<_, ServerError>(c), (chunks, slot)));
+      }
+      if let Some(s) = slot.take() {
+        let mut h = Headers::new();
+        h.append("x-checksum", "sha256=h2ok");
+        h.append("x-trace", "t-42");
+        h.append("content-length", "999"); // forbidden trailer must be filtered
+        s.set(h);
+      }
+      None
+    }));
+    res.status(200).set_header("trailer", "x-checksum, x-trace").stream_with_trailers(body, slot);
+    Ok(())
+  });
+  get_sync(&server, &ctx, "/trailers-h2-empty", |_, res| {
+    let slot = cordis_server::ResponseTrailers::new();
+    let body = Box::pin(stream::iter([Ok::<_, ServerError>(Bytes::from_static(b"no-trailers"))]));
     res.status(200).stream_with_trailers(body, slot);
     Ok(())
   });
 
-  let url = format!("https://127.0.0.1:{}/trailers-h2", server.port());
-  let (status, body) = run_h2_client(cert_pem, move |client| async move {
-    let resp = client.get(&url).send().await.expect("send h2 request");
-    let status = resp.status().as_u16();
-    let body = resp.body().await.expect("read h2 body").to_vec();
-    (status, body)
+  let port = server.port();
+  let (s1, b1, t1, s2, b2, t2) = run_h2_client(cert_pem, move |client| async move {
+    let url1 = format!("https://127.0.0.1:{port}/trailers-h2");
+    let resp1 = client.get(&url1).send().await.expect("send h2 trailers request");
+    let status1 = resp1.status().as_u16();
+    let mut pl1 = resp1.take_payload();
+    let mut body1 = Vec::new();
+    while let Some(chunk) = pl1.next().await {
+      body1.extend_from_slice(&chunk.expect("read h2 chunk"));
+    }
+    let trailers1: Vec<(String, String)> = pl1.trailers().map(|m| m.iter().map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned())).collect()).unwrap_or_default();
+
+    let url2 = format!("https://127.0.0.1:{port}/trailers-h2-empty");
+    let resp2 = client.get(&url2).send().await.expect("send h2 empty-trailers request");
+    let status2 = resp2.status().as_u16();
+    let mut pl2 = resp2.take_payload();
+    let mut body2 = Vec::new();
+    while let Some(chunk) = pl2.next().await {
+      body2.extend_from_slice(&chunk.expect("read h2 chunk"));
+    }
+    let trailers2 = pl2.trailers().is_some();
+
+    (status1, body1, trailers1, status2, body2, trailers2)
   })
   .await;
-  assert_eq!(status, 501, "expected 501 Not Implemented for HTTP/2 trailers");
-  assert_eq!(body, b"streaming response trailers require HTTP/1.1");
+
+  assert_eq!(s1, 200, "expected 200 OK for HTTP/2 trailers");
+  assert_eq!(b1, b"hello-http2");
+  assert!(t1.iter().any(|(k, v)| k == "x-checksum" && v == "sha256=h2ok"), "missing x-checksum trailer: {t1:?}");
+  assert!(t1.iter().any(|(k, v)| k == "x-trace" && v == "t-42"), "missing x-trace trailer: {t1:?}");
+  assert!(!t1.iter().any(|(k, _)| k == "content-length"), "forbidden trailer leaked over HTTP/2: {t1:?}");
+
+  assert_eq!(s2, 200);
+  assert_eq!(b2, b"no-trailers");
+  assert!(!t2, "empty trailer slot should not emit HTTP/2 trailer frame");
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn live_http11_chunked_trailers_reuses_buffer_across_small_and_large_chunks() {
+  let (ctx, server) = start_no_comp().await;
+  let small = Bytes::from(vec![b's'; 128]);
+  let large = Bytes::from(vec![b'L'; 8192]);
+  let expected: Vec<u8> = (0..120).flat_map(|i| if i % 30 == 15 { large.to_vec() } else { small.to_vec() }).collect();
+  get_sync(&server, &ctx, "/mixed-chunks", move |_, res| {
+    let (s, l) = (small.clone(), large.clone());
+    let slot = cordis_server::ResponseTrailers::new();
+    let mut h = Headers::new();
+    h.append("x-digest", "ok-mixed");
+    slot.set(h);
+    let body = Box::pin(stream::iter((0..120).map(move |i| Ok::<_, ServerError>(if i % 30 == 15 { l.clone() } else { s.clone() }))));
+    res.status(200).stream_with_trailers(body, slot);
+    Ok(())
+  });
+
+  let req = format!("GET /mixed-chunks HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.port());
+  let (head, raw_body) = read_raw_response_eof(&server, req.as_bytes()).await;
+  assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+  assert!(head.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+  let mut decoded = Vec::new();
+  let mut rest = raw_body.as_slice();
+  loop {
+    let crlf = rest.windows(2).position(|w| w == b"\r\n").expect("chunk size CRLF");
+    let size = usize::from_str_radix(std::str::from_utf8(&rest[..crlf]).unwrap().trim(), 16).unwrap();
+    rest = &rest[crlf + 2..];
+    if size == 0 {
+      break;
+    }
+    decoded.extend_from_slice(&rest[..size]);
+    assert_eq!(&rest[size..size + 2], b"\r\n");
+    rest = &rest[size + 2..];
+  }
+  assert_eq!(decoded, expected);
+  assert_eq!(rest, b"x-digest: ok-mixed\r\n\r\n");
   dispose(&ctx).await;
 }
 
