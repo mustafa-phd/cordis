@@ -90,7 +90,7 @@ fn push_ps_opt_entries(out: &mut String, cmd: &str, opts: &[OptSpec], first: &mu
     o.all_shorts().for_each(|c| _ = (out.push_str(", "), push_ps_entry(out, "-", c.encode_utf8(&mut buf), o.desc, Some(o.values), ph, dyn_opt)));
   }
 }
-const BASH_HEAD: &str = "# cordis bash completion\n_cordis_dynamic() {\n  cordis __complete -- \"${COMP_WORDS[@]:1:$COMP_CWORD}\" 2>/dev/null\n}\n_cordis_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\" prev=\"\" cmd=\"\" i=1\n  if [[ $COMP_CWORD -gt 0 ]]; then prev=\"${COMP_WORDS[COMP_CWORD-1]}\"; fi\n  case \"$prev\" in\n    --color) COMPREPLY=( $(compgen -W \"auto always never\" -- \"$cur\") ); return 0 ;;\n    -C|--cwd) COMPREPLY=( $(compgen -d -- \"$cur\") ); return 0 ;;\n  esac\n  while [[ $i -lt $COMP_CWORD ]]; do\n    case \"${COMP_WORDS[$i]}\" in\n      -C|--cwd|--color) i=$((i+2)); continue ;;\n      -C=*|--cwd=*|--color=*|-*) i=$((i+1)); continue ;;\n      *) cmd=\"${COMP_WORDS[$i]}\"; break ;;\n    esac\n  done\n  if [[ -z \"$cmd\" ]]; then\n    local dyn=\"\"\n    if [[ \"$cur\" != -* ]]; then dyn=\"$(_cordis_dynamic)\"; fi\n    COMPREPLY=( $(compgen -W \"";
+const BASH_HEAD: &str = "# cordis bash completion\n_cordis_dynamic() {\n  cordis __complete -- \"${COMP_WORDS[@]:1:$COMP_CWORD}\" 2>/dev/null\n}\n_cordis_append_dynamic() {\n  local line\n  while IFS= read -r line; do\n    [[ -n \"$line\" && \"$line\" == \"$cur\"* ]] && COMPREPLY+=(\"$line\")\n  done < <(_cordis_dynamic)\n  return 0\n}\n_cordis_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\" prev=\"\" cmd=\"\" i=1\n  if [[ $COMP_CWORD -gt 0 ]]; then prev=\"${COMP_WORDS[COMP_CWORD-1]}\"; fi\n  case \"$prev\" in\n    --color) COMPREPLY=( $(compgen -W \"auto always never\" -- \"$cur\") ); return 0 ;;\n    -C|--cwd) COMPREPLY=( $(compgen -d -- \"$cur\") ); return 0 ;;\n  esac\n  while [[ $i -lt $COMP_CWORD ]]; do\n    case \"${COMP_WORDS[$i]}\" in\n      -C|--cwd|--color) i=$((i+2)); continue ;;\n      -C=*|--cwd=*|--color=*|-*) i=$((i+1)); continue ;;\n      *) cmd=\"${COMP_WORDS[$i]}\"; break ;;\n    esac\n  done\n  if [[ -z \"$cmd\" ]]; then\n    COMPREPLY=( $(compgen -W \"";
 const PS_TAIL: &str = "  }\n  $completePath = { param($kind) Get-ChildItem -Path \"$wordToComplete*\" -ErrorAction SilentlyContinue | Where-Object { $kind -ne 'dir' -or $_.PSIsContainer } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ProviderItem', $_.FullName) } }\n  $tokens = @($commandAst.CommandElements | ForEach-Object { $_.ToString() })\n  $limit = if ($wordToComplete -ne '') { $tokens.Count - 1 } else { $tokens.Count }\n  $prevIdx = if ($wordToComplete -ne '') { $tokens.Count - 2 } else { $tokens.Count - 1 }\n  $dynamicComplete = {\n    $dynArgs = @('__complete', '--')\n    for ($k = 1; $k -lt $limit; $k++) { $dynArgs += $tokens[$k] }\n    $dynArgs += $wordToComplete\n    & cordis @dynArgs 2>$null\n  }\n  if ($prevIdx -ge 1) {\n    $prevTok = $tokens[$prevIdx]\n    if ($prevTok -eq '--color') {\n      @('auto', 'always', 'never') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n      return\n    }\n    if ($prevTok -eq '-C' -or $prevTok -eq '--cwd') { & $completePath 'dir'; return }\n  }\n  $cmd = $null\n  $i = 1\n  while ($i -lt $limit) {\n    $tok = $tokens[$i]\n    if ($tok -eq '-C' -or $tok -eq '--cwd' -or $tok -eq '--color') { $i += 2; continue }\n    if ($tok -like '-C=*' -or $tok -like '--cwd=*' -or $tok -like '--color=*' -or $tok.StartsWith('-')) { $i += 1; continue }\n    $cmd = $tok; break\n  }\n  if ($null -eq $cmd) {\n    $cands = @($commands + $rootFlags)\n    if (-not $wordToComplete.StartsWith('-')) {\n      foreach ($d in (& $dynamicComplete)) { if ($d) { $cands += @{ Name = $d; Desc = $d } } }\n    }\n    $cands | Where-Object { $_.Name -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }\n    return\n  }\n  if ($wordToComplete -like '--plugin=*' -or $wordToComplete -like '-p=*' -or $wordToComplete -like '--mode=*' -or $wordToComplete -like '-m=*' -or $wordToComplete -like '--diff=*' -or $wordToComplete -like '--key=*' -or $wordToComplete -like '--config=*') {\n    & $dynamicComplete | Where-Object { $_ } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n    return\n  }\n  $opts = $cmdOpts[$cmd]\n  if ($null -eq $opts) { return }\n  if ($prevIdx -ge 1) {\n    $prev = $tokens[$prevIdx]\n    $matched = $opts | Where-Object { $_.Name -eq $prev } | Select-Object -First 1\n    if ($null -ne $matched -and $matched.ContainsKey('Dynamic')) {\n      & $dynamicComplete | Where-Object { $_ } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n      return\n    }\n    if ($null -ne $matched -and $matched.Values.Count -gt 0) {\n      $matched.Values | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n      return\n    }\n    if ($null -ne $matched -and $matched.ContainsKey('PathKind')) { & $completePath $matched.PathKind; return }\n  }\n  $cands = @()\n  if ($cmdSubs.ContainsKey($cmd)) { $cands += $cmdSubs[$cmd] }\n  if (($cmd -eq 'help' -or $cmd -eq 'h') -and -not $wordToComplete.StartsWith('-')) {\n    foreach ($d in (& $dynamicComplete)) { if ($d) { $cands += @{ Name = $d; Desc = $d } } }\n  }\n  $cands += $opts\n  $cands | Where-Object { $_.Name -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }\n}\n";
 pub fn generate_completions(shell: Shell) -> String {
   static CACHE: [LazyLock<String>; 4] = [
@@ -112,7 +112,7 @@ fn build_completions(shell: Shell) -> String {
         out.push_str(BASH_HEAD),
         push_iter(&mut out, cmds.iter().flat_map(cmd_names), " "),
         push_opt_flags(&mut out, ROOT_O, true),
-        out.push_str(" $dyn\" -- \"$cur\") ); return 0\n  fi\n  case \"$cur\" in\n    --plugin=*|-p=*|--mode=*|-m=*|--diff=*|--key=*|--config=*) COMPREPLY=( $(compgen -W \"$(_cordis_dynamic)\" -- \"$cur\") ); return 0 ;;\n  esac\n  case \"$cmd\" in\n"),
+        out.push_str("\" -- \"$cur\") )\n    if [[ \"$cur\" != -* ]]; then _cordis_append_dynamic; fi\n    return 0\n  fi\n  case \"$cur\" in\n    --plugin=*|-p=*|--mode=*|-m=*|--diff=*|--key=*|--config=*) COMPREPLY=(); _cordis_append_dynamic; return 0 ;;\n  esac\n  case \"$cmd\" in\n"),
       );
       push_opt_flags(&mut subcmd_global, SUBCMD_GLOBAL_O, false);
       for sp in cmds {
@@ -120,27 +120,25 @@ fn build_completions(shell: Shell) -> String {
         let mut has_vc = false;
         for o in sp.options.iter().filter(|o| !o.values.is_empty() || is_dynamic_opt(sp.name, o.long) || opt_path_hint(sp.name, o).is_some()) {
           (!std::mem::replace(&mut has_vc, true)).then(|| out.push_str("case \"$prev\" in "));
-          _ = (o.short.map(|c| write!(out, "-{c}|")), _ = write!(out, "--{}) COMPREPLY=( $(compgen ", o.long));
+          _ = (o.short.map(|c| write!(out, "-{c}|")), _ = write!(out, "--{}) ", o.long));
           if !o.values.is_empty() {
-            _ = (out.push_str("-W \""), push_iter(&mut out, o.values.iter().copied(), " "), out.push('"'));
+            _ = (out.push_str("COMPREPLY=( $(compgen -W \""), push_iter(&mut out, o.values.iter().copied(), " "), out.push_str("\" -- \"$cur\") ); return 0 ;; "));
           } else if is_dynamic_opt(sp.name, o.long) {
-            out.push_str("-W \"$(_cordis_dynamic)\"");
+            out.push_str("COMPREPLY=(); _cordis_append_dynamic; return 0 ;; ");
           } else {
-            out.push_str(if opt_path_hint(sp.name, o) == Some("dir") { "-d" } else { "-f" });
+            let flag = if opt_path_hint(sp.name, o) == Some("dir") { "-d" } else { "-f" };
+            _ = write!(out, "COMPREPLY=( $(compgen {flag} -- \"$cur\") ); return 0 ;; ");
           }
-          out.push_str(" -- \"$cur\") ); return 0 ;; ");
         }
         _ = (has_vc.then(|| out.push_str("esac; ")), out.push_str("COMPREPLY=( $(compgen -W \""));
         let subs = subs_for(sp);
         let mut need_sp = !subs.is_empty();
         need_sp.then(|| push_iter(&mut out, subs.iter().copied(), " "));
-        if sp.name == "help" {
-          _ = (need_sp.then(|| out.push(' ')), out.push_str("$(_cordis_dynamic)"), need_sp = true);
-        }
         if !sp.options.is_empty() {
           _ = (push_opt_flags(&mut out, sp.options, need_sp), need_sp = true);
         }
-        _ = writeln!(out, "{}{subcmd_global}\" -- \"$cur\") ) ;;", if need_sp { " " } else { "" });
+        let help_dyn = if sp.name == "help" { "; if [[ \"$cur\" != -* ]]; then _cordis_append_dynamic; fi" } else { "" };
+        _ = writeln!(out, "{}{subcmd_global}\" -- \"$cur\") ){help_dyn} ;;", if need_sp { " " } else { "" });
       }
       (out.push_str("  esac\n}\ncomplete -F _cordis_completions cordis\n"), out).1
     }
@@ -410,10 +408,19 @@ mod dynamic {
     }
     modes
   }
+  fn is_safe_completion_candidate(s: &str) -> bool {
+    !s.is_empty()
+      && s.bytes().all(|b| {
+        !b.is_ascii_control()
+          && !b.is_ascii_whitespace()
+          && !matches!(b, b'$' | b'`' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' | b'{' | b'}' | b'[' | b']' | b'*' | b'?' | b'~' | b'!' | b'\\' | b'\'' | b'"' | b'#')
+      })
+      && (s.is_ascii() || !s.chars().any(|c| c.is_control() || c.is_whitespace()))
+  }
   fn filter_with_prefix(items: impl IntoIterator<Item = String>, value_prefix: &str, flag_prefix: Option<&str>) -> Vec<String> {
     items
       .into_iter()
-      .filter(|item| item.starts_with(value_prefix))
+      .filter(|item| is_safe_completion_candidate(item) && item.starts_with(value_prefix))
       .map(|item| match flag_prefix {
         Some(fp) => format!("{fp}{item}"),
         None => item,

@@ -1828,3 +1828,102 @@ fn dynamic_shell_completions_callback_and_scripts_e2e() {
   let cwd_lines: Vec<String> = String::from_utf8_lossy(&out_cwd.stdout).lines().map(str::to_owned).collect();
   assert_eq!(cwd_lines, sv(&["auth-plugin", "billing-plugin"]));
 }
+
+#[cfg(all(feature = "builder", unix))]
+#[test]
+fn bash_dynamic_completions_prevent_command_injection_and_filter_unsafe_candidates() {
+  let bash_script = generate_completions(Shell::Bash);
+  assert!(bash_script.contains("_cordis_append_dynamic()"), "missing safe Bash helper");
+  assert!(bash_script.contains("while IFS= read -r line; do"), "missing line-by-line Bash reader");
+  assert!(!bash_script.contains("$dyn"), "Bash script must not interpolate $dyn into compgen -W");
+  assert!(!bash_script.contains("$(_cordis_dynamic)"), "Bash script must not interpolate $(_cordis_dynamic) into compgen -W");
+
+  let ws = TestProject::new("cli-bash-completion-injection");
+  let canary = ws.path().join("canary_executed");
+  let canary_str = canary.to_str().unwrap();
+  ws.write_file(
+    "cordis.yml",
+    format!(
+      "\"$(touch {canary_str})\": true\n\"`touch {canary_str}`\": true\n\"bad;key\": true\n\"bad|key\": true\n\"bad&key\": true\n\"bad<key\": true\n\"bad>key\": true\n\"bad(key)\": true\n\"bad{{key}}\": true\n\"bad[key]\": true\n\"bad*key\": true\n\"bad?key\": true\n\"bad~key\": true\n\"bad!key\": true\n\"bad\\\\key\": true\n\"bad'key\": true\n\"bad\\\"key\": true\n\"bad#key\": true\n\"bad key\": true\n\"bad\\tkey\": true\nfoo:\n  bar: 1\nplugins:\n  - id: \"$(touch {canary_str})\"\n    source: plugins/bad\n    output: dist/bad.wasm\n  - id: valid-plugin\n    source: plugins/good\n    output: dist/good.wasm\n"
+    ),
+  );
+
+  let cordis_bin = env!("CARGO_BIN_EXE_cordis");
+  let bin_dir = std::path::Path::new(cordis_bin).parent().unwrap();
+
+  // 1. `cordis __complete` drops unsafe config keys and plugin IDs while keeping valid ones.
+  let run_complete = |args: &[&str]| -> Vec<String> {
+    let mut full = vec![cordis_cli::COMPLETE_FLAG, "--"];
+    full.extend_from_slice(args);
+    let out = Command::new(cordis_bin).current_dir(ws.path()).args(&full).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect()
+  };
+
+  let keys = run_complete(&["config", "--key", ""]);
+  assert!(keys.contains(&"foo".to_owned()) && keys.contains(&"foo.bar".to_owned()), "missing valid keys in {keys:?}");
+  assert!(keys.iter().all(|k| !k.contains("touch") && !k.starts_with("bad")), "unsafe key leaked: {keys:?}");
+
+  let eq_keys = run_complete(&["config", "--key=foo"]);
+  assert!(eq_keys.contains(&"--key=foo.bar".to_owned()), "missing --key=foo.bar in {eq_keys:?}");
+
+  let plugins = run_complete(&["build", "--plugin", ""]);
+  assert_eq!(plugins, sv(&["valid-plugin"]));
+
+  // 2. Sourcing and running `cordis completions bash` in the malicious workspace executes no commands
+  //    and still returns valid completions for `--key foo`, `--key=foo`, `--plugin`, and `--mode`.
+  let comp_script_path = ws.path().join("cordis.bash");
+  let gen_out = Command::new(cordis_bin).args(["completions", "bash"]).output().unwrap();
+  assert!(gen_out.status.success());
+  std::fs::write(&comp_script_path, &gen_out.stdout).unwrap();
+
+  let bash_check = r#"
+set -e
+export PATH="$1:$PATH"
+cd "$2"
+source "$3"
+canary="$4"
+
+COMP_WORDS=(cordis config --key ""); COMP_CWORD=3; COMPREPLY=()
+_cordis_completions
+printf 'KEY_ALL:%s\n' "${COMPREPLY[*]}"
+
+COMP_WORDS=(cordis config --key foo); COMP_CWORD=3; COMPREPLY=()
+_cordis_completions
+printf 'KEY_FOO:%s\n' "${COMPREPLY[*]}"
+
+COMP_WORDS=(cordis config --key=foo); COMP_CWORD=2; COMPREPLY=()
+_cordis_completions
+printf 'KEY_EQ:%s\n' "${COMPREPLY[*]}"
+
+COMP_WORDS=(cordis build --plugin ""); COMP_CWORD=3; COMPREPLY=()
+_cordis_completions
+printf 'PLUGIN:%s\n' "${COMPREPLY[*]}"
+
+COMP_WORDS=(cordis run --mode prod); COMP_CWORD=3; COMPREPLY=()
+_cordis_completions
+printf 'MODE:%s\n' "${COMPREPLY[*]}"
+
+# Defense-in-depth: even if _cordis_dynamic emits raw command-substitution payloads,
+# _cordis_append_dynamic must never evaluate them across any of the 4 dynamic sites.
+_cordis_dynamic() {
+  printf '%s\n' "\$(touch ${canary})" '`touch '"${canary}"'`' '--key=$(touch '"${canary}"')' 'safe-item'
+}
+COMP_WORDS=(cordis ""); COMP_CWORD=1; COMPREPLY=(); _cordis_completions
+COMP_WORDS=(cordis config --key=); COMP_CWORD=2; COMPREPLY=(); _cordis_completions
+COMP_WORDS=(cordis config --key ""); COMP_CWORD=3; COMPREPLY=(); _cordis_completions
+COMP_WORDS=(cordis help ""); COMP_CWORD=2; COMPREPLY=(); _cordis_completions
+"#;
+  let bash_out = Command::new("bash")
+    .args(["--noprofile", "--norc", "-c", bash_check, "_", bin_dir.to_str().unwrap(), ws.path().to_str().unwrap(), comp_script_path.to_str().unwrap(), canary_str])
+    .output()
+    .unwrap();
+  let stdout = String::from_utf8_lossy(&bash_out.stdout);
+  let stderr = String::from_utf8_lossy(&bash_out.stderr);
+  assert!(bash_out.status.success(), "bash failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+  assert!(!canary.exists(), "command injection occurred: canary file was created!");
+  assert!(stdout.contains("KEY_FOO:") && stdout.contains("foo.bar"), "stdout:\n{stdout}");
+  assert!(stdout.contains("KEY_EQ:") && stdout.contains("--key=foo.bar"), "stdout:\n{stdout}");
+  assert!(stdout.contains("PLUGIN:valid-plugin"), "stdout:\n{stdout}");
+  assert!(stdout.contains("MODE:production"), "stdout:\n{stdout}");
+}
