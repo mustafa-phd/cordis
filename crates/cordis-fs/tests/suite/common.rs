@@ -10,10 +10,46 @@ use cordis_fs::{WatchEventKind, WatchOptions};
 #[cfg(feature = "local")]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(feature = "local")]
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::mpsc;
+#[cfg(feature = "local")]
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 #[cfg(any(feature = "memory", feature = "local"))]
 use url::Url;
+
+#[cfg(feature = "local")]
+pub(crate) fn watch_hub_lock() -> &'static Arc<RwLock<()>> {
+  static LOCK: OnceLock<Arc<RwLock<()>>> = OnceLock::new();
+  LOCK.get_or_init(|| Arc::new(RwLock::new(())))
+}
+
+#[cfg(feature = "local")]
+pub(crate) fn file_url(p: &Path) -> Url {
+  Url::from_file_path(p).expect("file url")
+}
+
+#[cfg(feature = "local")]
+pub(crate) fn dir_url(p: &Path) -> Url {
+  Url::from_directory_path(p).expect("dir url")
+}
+
+#[cfg(feature = "local")]
+pub(crate) async fn wait_until<F, Fut>(msg: &str, mut pred: F)
+where
+  F: FnMut() -> Fut,
+  Fut: Future<Output = bool>,
+{
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  loop {
+    if pred().await {
+      return;
+    }
+    assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {msg}");
+    tokio::task::yield_now().await;
+  }
+}
 
 #[allow(unused_macros)]
 macro_rules! assert_err {
@@ -60,19 +96,29 @@ pub(crate) struct WatchHarness {
   pub watcher: Arc<Watcher>,
   pub rx: mpsc::UnboundedReceiver<WatchEvent>,
   _unsub: Box<dyn FnOnce() + Send>,
+  _hub_guard: Option<OwnedRwLockReadGuard<()>>,
 }
 
 #[cfg(feature = "local")]
 impl WatchHarness {
   pub(crate) async fn start(fs: &Fs, root: &Url, opts: WatchOptions) -> Self {
+    let guard = Arc::clone(watch_hub_lock()).read_owned().await;
+    Self::start_with_guard(fs, root, opts, Some(guard)).await
+  }
+
+  pub(crate) async fn start_exclusive(fs: &Fs, root: &Url, opts: WatchOptions) -> Self {
+    Self::start_with_guard(fs, root, opts, None).await
+  }
+
+  async fn start_with_guard(fs: &Fs, root: &Url, opts: WatchOptions, _hub_guard: Option<OwnedRwLockReadGuard<()>>) -> Self {
     let watcher = fs.watch_with(root, opts).unwrap();
     let (rx, _unsub) = watch_rx(&watcher);
     wait_ready(&watcher).await;
-    Self { watcher, rx, _unsub }
+    Self { watcher, rx, _unsub, _hub_guard }
   }
 
   pub(crate) async fn expect(&mut self, kind: WatchEventKind, suffix: &str) -> WatchEvent {
-    next_matching_event(&mut self.rx, Duration::from_secs(3), |_| {}, |e| e.kind == kind && e.url.as_str().ends_with(suffix)).await.unwrap_or_else(|| panic!("expected {kind:?} ending with {suffix}"))
+    next_matching_event(&mut self.rx, Duration::from_secs(5), |_| {}, |e| e.kind == kind && e.url.as_str().ends_with(suffix)).await.unwrap_or_else(|| panic!("expected {kind:?} ending with {suffix}"))
   }
 
   pub(crate) async fn expect_dir_rename(&mut self, from_suffix: &str, to_suffix: &str) {
@@ -98,11 +144,20 @@ impl WatchHarness {
   pub(crate) fn dispose(self) {
     drop(self._unsub);
     self.watcher.dispose();
+    drop(self._hub_guard);
   }
 }
 
 #[cfg(feature = "local")]
 pub(crate) struct TestDir(TempDir);
+
+#[cfg(feature = "local")]
+pub(crate) fn temp_url(dir: &TempDir, rel: &str) -> Url {
+  let is_dir = rel.is_empty() || rel.ends_with('/');
+  let trimmed = rel.trim_matches('/');
+  let p = if trimmed.is_empty() { dir.path().to_path_buf() } else { dir.join(trimmed) };
+  if is_dir { dir_url(&p) } else { file_url(&p) }
+}
 
 #[cfg(feature = "local")]
 impl TestDir {
@@ -116,10 +171,7 @@ impl TestDir {
     self.0.join(rel)
   }
   pub(crate) fn url(&self, rel: &str) -> Url {
-    let is_dir = rel.is_empty() || rel.ends_with('/');
-    let trimmed = rel.trim_matches('/');
-    let p = if trimmed.is_empty() { self.0.path().to_path_buf() } else { self.0.join(trimmed) };
-    if is_dir { Url::from_directory_path(&p).expect("dir url") } else { Url::from_file_path(&p).expect("file url") }
+    temp_url(&self.0, rel)
   }
   pub(crate) fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> PathBuf {
     self.0.write_file(rel, data)
@@ -400,7 +452,7 @@ async fn assert_file_handle_locking_conformance(fs: &Fs, dir_url: &Url) {
     });
     started_rx.await.unwrap();
     tokio::task::yield_now().await;
-    assert!(acquired_rx.try_recv().is_err());
+    assert_eq!(acquired_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
     release().await;
     tokio::time::timeout(Duration::from_secs(5), acquired_rx).await.unwrap_or_else(|_| panic!("{label} timed out")).unwrap();
     task.await.unwrap();

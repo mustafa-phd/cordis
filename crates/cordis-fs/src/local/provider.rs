@@ -231,7 +231,7 @@ impl FsProvider for LocalFs {
     } else {
       WatcherSlotGuard { slot: None }
     };
-    let disposer = watch_path_with_root(watcher, path, conf_root.as_deref(), Some(&self.roots), slot.slot.as_ref().map(Arc::clone))?;
+    let disposer = watch_path_with_root(&watcher, path, conf_root.as_deref(), Some(&self.roots), slot.slot.as_ref().map(Arc::clone))?;
     if let Some(quota_slot) = slot.disarm() {
       Ok(Box::new(move || {
         disposer();
@@ -312,7 +312,7 @@ impl FsProvider for LocalFs {
       assert_file(t, &url)?;
       if opts.atomic {
         let (gf, target) = open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &url, &opts)?;
-        let version = commit_atomic_temp(gf, &data, target, &url, &opts)?;
+        let version = commit_atomic_temp(gf, &data, &target, &url, &opts)?;
         return Ok(WriteResult { version });
       }
       let (mut file, created, orig_len) = open_for_write(&p, ctx.primary_root(), Some(&roots), &url, &opts, false)?;
@@ -348,7 +348,7 @@ impl FsProvider for LocalFs {
         let (op_u, o_opts) = (Arc::clone(&u_arc), opts.clone());
         let (gf, target) = spawn_fs(move || open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &op_u, &o_opts)).await?;
         let (gf, pending) = stream_write_chunks(gf, body, &u_arc, target.is_conf(), false, |f, b| f.file.write_all(b)).await?;
-        return spawn_fs(move || commit_atomic_temp(gf, &pending, target, &u_arc, &opts)).await.map(|version| WriteResult { version });
+        return spawn_fs(move || commit_atomic_temp(gf, &pending, &target, &u_arc, &opts)).await.map(|version| WriteResult { version });
       }
       let (op_p, op_u, o_ctx, o_rs, o_opts) = (p.clone(), Arc::clone(&u_arc), ctx.clone(), Arc::clone(&roots), opts.clone());
       let (sf, created, _) = spawn_fs(move || open_for_write(&op_p, o_ctx.primary_root(), Some(&o_rs), &op_u, &o_opts, true)).await?;
@@ -403,7 +403,7 @@ impl FsProvider for LocalFs {
     self.copy_with(src, dest, CopyOptions::default(), ctx)
   }
   fn copy_with(&self, src: Url, dest: Url, opts: CopyOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
-    self.run_pair(src, dest, ctx, true, move |fp, tp, _, ctx, roots, src, dest| copy_sync((&fp, ctx.primary_root(), &src), (&tp, ctx.secondary_root(), &dest), Some(&roots), opts))
+    self.run_pair(src, dest, ctx, true, move |fp, tp, _, ctx, roots, src, dest| copy_sync((&fp, ctx.primary_root(), &src), (&tp, ctx.secondary_root(), &dest), Some(&roots), &opts))
   }
   fn symlink(&self, target: String, link: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     self.run(link, ctx, true, move |e, _, ctx, r, u| symlink_sync(&target, &e, ctx.primary_root(), Some(&r), &u))

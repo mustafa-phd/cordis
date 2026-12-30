@@ -125,9 +125,8 @@ pub fn merge_event_kind(prev: WatchEventKind, next: WatchEventKind) -> WatchEven
     (_, K::RemoveDir) => K::RemoveDir,
     (_, K::CreateDir) => K::CreateDir,
     (K::Remove | K::RemoveDir | K::CreateDir, K::Modify | K::Any) => prev,
-    (K::Create, K::Create | K::Modify | K::Any) => K::Create,
+    (_, K::Create) | (K::Create, K::Modify | K::Any) => K::Create,
     (K::Any, o) => o,
-    (_, K::Create) => K::Create,
     (_, K::Modify | K::Any) => K::Modify,
   }
 }
@@ -437,12 +436,12 @@ impl Subscriber {
   }
 }
 
-pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDisposer> {
+pub fn watch_path(watcher: &Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDisposer> {
   watch_path_with_root(watcher, filename, None, None, None)
 }
 
 pub(in crate::local) fn watch_path_with_root(
-  watcher: Arc<Watcher>, filename: PathBuf, conf_root: Option<&Path>, roots: Option<&RootCache>, quota_slot: Option<Arc<WatcherQuotaSlot>>,
+  watcher: &Arc<Watcher>, filename: PathBuf, conf_root: Option<&Path>, roots: Option<&RootCache>, quota_slot: Option<Arc<WatcherQuotaSlot>>,
 ) -> FsResult<WatchDisposer> {
   let (u, map_io) = (watcher.url(), |e| io_err(e, watcher.url(), Op::Other));
   let pol_root = match (conf_root, watcher.policy()) {
@@ -477,7 +476,7 @@ pub(in crate::local) fn watch_path_with_root(
     scheduled_due: None,
     known_dirs,
     pending_seed: VecDeque::new(),
-    weak: Arc::downgrade(&watcher),
+    weak: Arc::downgrade(watcher),
     last_refresh_gen: 0,
     last_refresh_ok: true,
   };

@@ -120,7 +120,7 @@ pub(in crate::local) fn rename_sync(src: (&Path, Option<&Path>, &Url), dst: (&Pa
   Ok(())
 }
 
-pub(in crate::local) fn copy_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, opts: CopyOptions) -> FsResult<u64> {
+pub(in crate::local) fn copy_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, opts: &CopyOptions) -> FsResult<u64> {
   let (mut r, sm) = open_local(src.0, src.1, cache, src.2, Op::Read, SafeOpenOptions::read_only(), None)?;
   let spec = SafeOpenOptions { write: true, create: opts.force, create_new: !opts.force, ..Default::default() };
   let (mut w, dm) = match open_local(dst.0, dst.1, cache, dst.2, Op::Mut, spec, None) {

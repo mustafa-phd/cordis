@@ -115,7 +115,7 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
   Ok((gf, AtomicTempTarget { guard, leaf, conf_root }))
 }
 
-pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: AtomicTempTarget, url: &Url, opts: &WriteOptions) -> FsResult<Option<String>> {
+pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: &AtomicTempTarget, url: &Url, opts: &WriteOptions) -> FsResult<Option<String>> {
   let is_conf = target.is_conf();
   flush_file(&mut gf.file, tail, opts.sync).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
   let version = gf.file.metadata().ok().map(|m| to_version(&m));

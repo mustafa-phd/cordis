@@ -198,7 +198,7 @@ impl HubWorker {
     self.emit_any_paths(paths.iter().map(|p| (p.as_path(), 0)));
   }
 
-  fn emit_overflow(&mut self, state: OverflowState) {
+  fn emit_overflow(&mut self, state: &OverflowState) {
     if state.global {
       return self.emit_any_global();
     }
@@ -319,15 +319,15 @@ impl HubWorker {
     self.prune_dead(dead);
   }
 
-  fn run(mut self, rx: mpsc::Receiver<HubMsg>, overflow_flag: Arc<AtomicBool>, overflow_state: Arc<Mutex<OverflowState>>) {
+  fn run(mut self, rx: &mpsc::Receiver<HubMsg>, overflow_flag: &AtomicBool, overflow_state: &Mutex<OverflowState>) {
     'outer: while !self.shutdown.load(Ordering::Acquire) {
       self.drain_control();
       if self.shutdown.load(Ordering::Acquire) {
         break;
       }
       if overflow_flag.swap(false, Ordering::AcqRel) {
-        let state = std::mem::take(&mut *lock(&overflow_state));
-        self.emit_overflow(state);
+        let state = std::mem::take(&mut *lock(overflow_state));
+        self.emit_overflow(&state);
         if self.shutdown.load(Ordering::Acquire) {
           break;
         }
@@ -362,9 +362,8 @@ impl HubWorker {
       for _ in 0..256 {
         let Some(res) = first.take().or_else(|| match rx.try_recv() {
           Ok(HubMsg::Ev(r)) => Some(r),
-          Ok(HubMsg::Overflow | HubMsg::Wake) => None,
+          Ok(HubMsg::Overflow | HubMsg::Wake) | Err(TryRecvError::Empty) => None,
           Err(TryRecvError::Disconnected) => (self.shutdown.store(true, Ordering::Release), None).1,
-          Err(TryRecvError::Empty) => None,
         }) else {
           break;
         };
@@ -425,7 +424,7 @@ impl LocalWatchHub {
         )
         .map_err(map_n)?;
         let worker = HubWorker::new(nw, Arc::clone(&shutdown), Arc::clone(&pending_registers), Arc::clone(&pending_removals));
-        std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(rx, overflow_flag, overflow_state)).map_err(map_io)?;
+        std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(&rx, &overflow_flag, &overflow_state)).map_err(map_io)?;
         let epoch = hub.next_epoch;
         hub.next_epoch = epoch.wrapping_add(1);
         hub.slot = Some(HubState { epoch, active: 0, next_id: 1, tx, shutdown, pending_registers, pending_removals });

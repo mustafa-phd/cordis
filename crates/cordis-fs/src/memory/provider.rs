@@ -51,7 +51,7 @@ impl FsProvider for MemoryFs {
     ready_fut((|| {
       validate_write_opts(&opts, &url)?;
       ensure((data.len() as u64) <= self.inner.max_file_bytes, || size_limit_err(data.len() as u64, self.inner.max_file_bytes, &url))?;
-      self.apply_write(url, data, opts)
+      self.apply_write(url, data, &opts)
     })())
   }
   fn write(&self, url: Url, body: ByteStream, opts: WriteOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
@@ -61,7 +61,7 @@ impl FsProvider for MemoryFs {
     let cap = self.inner.max_file_bytes.min(self.max_total_bytes());
     Box::pin(async move {
       let data = collect_stream_with(body, |total| ensure(total <= cap, || size_limit_err(total, cap, &url))).await?;
-      self.apply_write(url, data, opts)
+      self.apply_write(url, data, &opts)
     })
   }
   fn copy(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
