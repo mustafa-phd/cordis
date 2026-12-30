@@ -75,12 +75,12 @@ impl Fiber {
   }
   #[inline]
   pub(super) fn ensure_derived_root_attached(&self) -> Result<(), CoreError> {
-    let Some((ref root_weak, root_gen)) = self.inner.derived_root else {
-      return Ok(());
-    };
     if self.inner.derived_attached.load(Ordering::Acquire) {
       return Ok(());
     }
+    let Some((ref root_weak, root_gen)) = self.inner.derived_root else {
+      return Ok(());
+    };
     self.ensure_derived_root_attached_slow(root_weak, root_gen)
   }
   #[cold]
