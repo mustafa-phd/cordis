@@ -366,7 +366,11 @@ impl StreamEngine {
     let has_island = state.has_island;
     let has_boot = opts.has_bootstrap();
     let streaming_mode = opts.streaming_mode;
-    let needs_script = (has_slots && streaming_mode == StreamingMode::OutOfOrder) || has_island || has_boot || !state.nonce_offsets.is_empty();
+    let needs_script = (has_slots && streaming_mode == StreamingMode::OutOfOrder)
+      || has_island
+      || has_boot
+      || !state.nonce_offsets.is_empty()
+      || state.slots.iter().any(|s| s.error_fallback_has_island || !s.error_fallback_nonce_offsets.is_empty());
     let nonce_policy = if needs_script { opts.nonce_policy } else { NoncePolicy::Disabled };
     let nonce = require_script_nonce(opts.nonce.as_deref(), nonce_policy)?.map(str::to_owned);
     let nonce_ref = nonce.as_deref();

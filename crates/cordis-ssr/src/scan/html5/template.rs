@@ -1,35 +1,18 @@
 use super::super::TagMatch;
 use super::{Html5Scanner, ScanMode};
 use crate::{html::TemplateChunkFlags, sanitize::TagFlags};
-use std::{borrow::Cow, prelude::v1::*};
+use std::{borrow::Cow, ops::Deref, prelude::v1::*};
 
 #[derive(Default)]
 pub(crate) struct TemplateScanState(Html5Scanner);
+impl Deref for TemplateScanState {
+  type Target = Html5Scanner;
+  #[inline(always)]
+  fn deref(&self) -> &Html5Scanner {
+    &self.0
+  }
+}
 impl TemplateScanState {
-  #[inline]
-  pub(crate) fn in_foreign(&self) -> bool {
-    self.0.in_foreign()
-  }
-  #[inline]
-  pub(crate) fn is_html_data(&self) -> bool {
-    self.0.is_html_data()
-  }
-  #[inline]
-  pub(crate) fn is_root_data(&self) -> bool {
-    self.0.is_root_data()
-  }
-  #[inline]
-  pub(crate) fn suppresses_nonce(&self) -> bool {
-    self.0.suppresses_nonce()
-  }
-  #[inline]
-  pub(crate) fn blocks_slot_markers(&self) -> bool {
-    self.0.blocks_slot_markers()
-  }
-  #[inline]
-  pub(crate) fn in_template(&self) -> bool {
-    self.0.in_template()
-  }
   #[inline(always)]
   pub(crate) fn emit_direct(&mut self, out: &mut String, scratch: &mut String, elem: Option<(&str, TagFlags, bool)>, plain_text: bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool {
     if self.0.buf_len != 0 {

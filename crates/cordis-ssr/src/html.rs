@@ -1,4 +1,4 @@
-use crate::{error::SsrError, escape::escape_style};
+use crate::{error::SsrError, escape::escape_style, scan::CleanHtmlValidator};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, future::Future, prelude::v1::*};
@@ -39,27 +39,7 @@ pub enum DeferredPayload {
 pub struct TemplateChunkFlags(u8);
 impl TemplateChunkFlags {
   pub const EMPTY: Self = Self(0);
-  pub const BALANCED_HTML_DATA: Self = Self(1 << 0);
-  pub const NO_CLOSE_TEMPLATE: Self = Self(1 << 1);
-  pub const NO_RAWTEXT_OR_FOREIGN: Self = Self(1 << 2);
-  pub const NONCES_APPLIED: Self = Self(1 << 3);
-  pub const CLEAN: Self = Self(Self::BALANCED_HTML_DATA.0 | Self::NO_CLOSE_TEMPLATE.0 | Self::NO_RAWTEXT_OR_FOREIGN.0 | Self::NONCES_APPLIED.0);
-  #[inline(always)]
-  pub const fn bits(self) -> u8 {
-    self.0
-  }
-  #[inline(always)]
-  pub const fn from_bits(bits: u8) -> Self {
-    Self(bits & Self::CLEAN.0)
-  }
-  #[inline(always)]
-  pub const fn has(self, flag: Self) -> bool {
-    (self.0 & flag.0) == flag.0
-  }
-  #[inline(always)]
-  pub const fn union(self, other: Self) -> Self {
-    Self(self.0 | other.0)
-  }
+  pub(crate) const CLEAN: Self = Self(1);
   #[inline(always)]
   pub const fn intersect(self, other: Self) -> Self {
     Self(self.0 & other.0)
@@ -69,11 +49,23 @@ impl TemplateChunkFlags {
     (self.0 & Self::CLEAN.0) == Self::CLEAN.0
   }
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedHtmlChunk(pub(crate) Cow<'static, str>, pub(crate) TemplateChunkFlags);
+impl VerifiedHtmlChunk {
+  #[inline(always)]
+  pub fn as_str(&self) -> &str {
+    &self.0
+  }
+  #[inline(always)]
+  pub const fn flags(&self) -> TemplateChunkFlags {
+    self.1
+  }
+}
 pub enum Html {
   Element(&'static str, Attrs, Vec<Html>),
   Text(Cow<'static, str>),
   Raw(Cow<'static, str>),
-  TypedChunk(Cow<'static, str>, TemplateChunkFlags),
+  TypedChunk(VerifiedHtmlChunk),
   Fragment(Vec<Html>),
   Head(Vec<Html>),
   Suspense(Box<Html>, Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
@@ -145,7 +137,14 @@ pub fn raw(s: impl Into<Cow<'static, str>>) -> Html {
 }
 #[inline]
 pub fn typed_chunk(s: impl Into<Cow<'static, str>>, flags: TemplateChunkFlags) -> Html {
-  Html::TypedChunk(s.into(), flags)
+  Html::TypedChunk(VerifiedHtmlChunk(s.into(), flags))
+}
+#[inline]
+pub fn verified_chunk(s: impl Into<Cow<'static, str>>) -> Html {
+  let s = s.into();
+  let mut v = CleanHtmlValidator::default();
+  v.feed_chunk(&s);
+  Html::TypedChunk(VerifiedHtmlChunk(s, v.finish()))
 }
 pub fn fragment(items: impl IntoIterator<Item = impl Into<Html>>) -> Html {
   Html::Fragment(items.into_iter().map(Into::into).collect())
@@ -204,38 +203,30 @@ pub fn postpone(key: impl Into<Cow<'static, str>>, loading: impl Into<Html>) -> 
 pub fn postpone_with_fallback(key: impl Into<Cow<'static, str>>, loading: impl Into<Html>, error_fallback: Option<Html>) -> Html {
   Html::Postponed(key.into(), Box::new(loading.into()), error_fallback.map(Box::new))
 }
-pub fn defer_payload(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = DeferredPayload> + Send + 'static) -> Html {
-  try_defer_payload(key, async move { Ok::<DeferredPayload, SsrError>(fut.await) })
-}
 pub fn try_defer_payload<E: Into<SsrError>>(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = Result<DeferredPayload, E>> + Send + 'static) -> Html {
   Html::DeferredData(key.into(), Box::pin(async move { fut.await.map_err(Into::into) }))
 }
-pub fn defer_bytes(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = Vec<u8>> + Send + 'static) -> Html {
-  defer_payload(key, async move { DeferredPayload::Bytes(fut.await) })
+pub fn defer_payload(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = DeferredPayload> + Send + 'static) -> Html {
+  try_defer_payload(key, async move { Ok::<DeferredPayload, SsrError>(fut.await) })
 }
-pub fn try_defer_bytes<E: Into<SsrError>>(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = Result<Vec<u8>, E>> + Send + 'static) -> Html {
-  try_defer_payload(key, async move { fut.await.map(DeferredPayload::Bytes).map_err(Into::into) })
+macro_rules! defer_helpers {
+  ($(#[$meta:meta])* $plain:ident, $try_fn:ident $(< $t:ident : $b1:ident + $b2:ident + 'static >)?, $in_ty:ty, |$v:ident| $map:expr) => {
+    $(#[$meta])*
+    pub fn $plain $(<$t: $b1 + $b2 + 'static>)? (key: impl Into<Cow<'static, str>>, fut: impl Future<Output = $in_ty> + Send + 'static) -> Html {
+      $try_fn(key, async move { Ok::<$in_ty, SsrError>(fut.await) })
+    }
+    $(#[$meta])*
+    pub fn $try_fn<$($t: $b1 + $b2 + 'static,)? E: Into<SsrError>>(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = Result<$in_ty, E>> + Send + 'static) -> Html {
+      try_defer_payload(key, async move {
+        let $v = fut.await.map_err(Into::into)?;
+        $map
+      })
+    }
+  };
 }
-pub fn defer_postcard<T: Serialize + Send + 'static>(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = T> + Send + 'static) -> Html {
-  try_defer_postcard(key, async move { Ok::<T, SsrError>(fut.await) })
-}
-pub fn try_defer_postcard<T: Serialize + Send + 'static, E: Into<SsrError>>(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = Result<T, E>> + Send + 'static) -> Html {
-  try_defer_payload(key, async move {
-    let val = fut.await.map_err(Into::into)?;
-    postcard::to_allocvec(&val).map(DeferredPayload::Bytes).map_err(|e| SsrError::Codec(e.to_string()))
-  })
-}
-#[cfg(feature = "json")]
-pub fn defer_json<T: Serialize + Send + 'static>(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = T> + Send + 'static) -> Html {
-  try_defer_json(key, async move { Ok::<T, SsrError>(fut.await) })
-}
-#[cfg(feature = "json")]
-pub fn try_defer_json<T: Serialize + Send + 'static, E: Into<SsrError>>(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = Result<T, E>> + Send + 'static) -> Html {
-  try_defer_payload(key, async move {
-    let val = fut.await.map_err(Into::into)?;
-    serde_json::to_string(&val).map(DeferredPayload::Json).map_err(|e| SsrError::Codec(e.to_string()))
-  })
-}
+defer_helpers!(defer_bytes, try_defer_bytes, Vec<u8>, |v| Ok::<_, SsrError>(DeferredPayload::Bytes(v)));
+defer_helpers!(defer_postcard, try_defer_postcard<T: Serialize + Send + 'static>, T, |v| postcard::to_allocvec(&v).map(DeferredPayload::Bytes).map_err(|e| SsrError::Codec(e.to_string())));
+defer_helpers!(#[cfg(feature = "json")] defer_json, try_defer_json<T: Serialize + Send + 'static>, T, |v| serde_json::to_string(&v).map(DeferredPayload::Json).map_err(|e| SsrError::Codec(e.to_string())));
 impl Html {
   #[inline]
   pub fn attr(mut self, k: impl Into<Cow<'static, str>>, v: impl Into<Cow<'static, str>>) -> Self {

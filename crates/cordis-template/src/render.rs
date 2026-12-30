@@ -5,10 +5,14 @@ use crate::{
   ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, HostRegistry, VmLimits},
 };
 use cordis_ssr::{
-  AbortSignal, ErrorMode, FALLBACK, Html, HtmlStream, NoncePolicy, PageInfo, RenderHead, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue, fragment, h, raw, render_stream_with_options,
-  render_to_string_with_options, try_suspense_with_fallback, typed_chunk,
+  AbortSignal, CleanHtmlValidator, ErrorMode, FALLBACK, Html, HtmlStream, NoncePolicy, PageInfo, RenderHead, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue, fragment, h, raw,
+  render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback, typed_chunk,
 };
-use futures_util::{future::BoxFuture, stream::Stream};
+use futures_util::{
+  StreamExt,
+  future::BoxFuture,
+  stream::{FuturesUnordered, Stream},
+};
 use std::{
   collections::HashMap,
   pin::Pin,
@@ -203,9 +207,13 @@ pub(crate) fn render_raw_via_ssr_sync(html: String, flags: TemplateChunkFlags, o
     .ok_or_else(|| TemplateError::Render("synchronous SSR render unexpectedly yielded pending".into()))?
     .map_err(map_ssr_err)
 }
+#[inline(always)]
+pub(crate) fn can_bypass_ssr(opts: &RenderOptions, emit_bootstrap: bool) -> bool {
+  !(emit_bootstrap && opts.has_bootstrap()) && opts.abort_signal.is_none() && opts.on_shell_ready.is_none() && opts.on_all_ready.is_none()
+}
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
   let (html, flags) = eval_to_chunk(tpl, props, &ctx.eval_ctx()?, &ctx.options)?;
-  if !ctx.options.has_bootstrap() { Ok(html) } else { render_raw_via_ssr_sync(html, flags, &ctx.options) }
+  if can_bypass_ssr(&ctx.options, true) { Ok(html) } else { render_raw_via_ssr_sync(html, flags, &ctx.options) }
 }
 pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<TemplateStream, TemplateError> {
   if ctx.options.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
@@ -213,7 +221,7 @@ pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateVal
     return Ok(TemplateStream::new(render_stream_with_options(Html::Empty, ctx.options.clone()), ctx.cancel.clone(), None));
   }
   let (seg_buf, o) = (eval_root(tpl, props, &ctx.eval_ctx()?, true)?, &ctx.options);
-  if seg_buf.segs.is_empty() && !o.has_bootstrap() && o.abort_signal.is_none() && o.on_shell_ready.is_none() && o.on_all_ready.is_none() && o.max_output_bytes.is_none_or(|m| seg_buf.buf.len() <= m) {
+  if seg_buf.segs.is_empty() && can_bypass_ssr(o, true) && o.max_output_bytes.is_none_or(|m| seg_buf.buf.len() <= m) {
     check_not_cancelled(ctx.cancel.as_ref())?;
     return Ok(TemplateStream::from_inner((!seg_buf.buf.is_empty()).then_some(StreamInner::Ready(Some(seg_buf.buf))), ctx.cancel.clone(), None));
   }
@@ -276,36 +284,23 @@ async fn resolve_async_segments(seg_buf: SegBuf, ctx: &RenderContext) -> Result<
 pub(crate) async fn resolve_async_segments_body(seg_buf: SegBuf, ctx: &RenderContext) -> Result<(String, TemplateChunkFlags), TemplateError> {
   resolve_async_segments_inner(seg_buf, ctx, false).await
 }
-fn assemble_flat_segs(mut seg_buf: SegBuf, total: usize) -> String {
-  let mut out = if seg_buf.segs.len() == 1
-    && let Seg::Ready(s, _) = std::mem::replace(&mut seg_buf.segs[0], Seg::Ready(String::new(), TemplateChunkFlags::EMPTY))
-  {
-    s
-  } else if seg_buf.segs.len() == 2
-    && let Seg::Ready(mut first, _) = std::mem::replace(&mut seg_buf.segs[0], Seg::Ready(String::new(), TemplateChunkFlags::EMPTY))
-  {
-    first.reserve(total.saturating_sub(first.len()));
-    first.push_str(seg_buf.segs[1].as_str().unwrap_or(""));
-    first
-  } else {
-    let mut s = String::with_capacity(total);
-    for seg in seg_buf.segs {
-      s.push_str(seg.as_str().unwrap_or(""));
-    }
-    s
-  };
+fn assemble_flat_segs(seg_buf: SegBuf, total: usize) -> String {
+  let mut out = String::with_capacity(total);
+  for seg in seg_buf.segs {
+    out.push_str(seg.as_str().unwrap_or(""));
+  }
   out.push_str(&seg_buf.buf);
   out
 }
 async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, emit_bootstrap: bool) -> Result<(String, TemplateChunkFlags), TemplateError> {
-  let (opts, bootstrap) = (&ctx.options, emit_bootstrap && ctx.options.has_bootstrap());
-  if !bootstrap && seg_buf.segs.is_empty() && opts.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
+  let (opts, bypass) = (&ctx.options, can_bypass_ssr(&ctx.options, emit_bootstrap));
+  if bypass && seg_buf.segs.is_empty() && opts.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
     check_ready(ctx.cancel.as_ref(), opts)?;
     return Ok((seg_buf.buf, seg_buf.buf_flags));
   }
   let mut pending_indices = Vec::new();
   let mut total_static = seg_buf.buf.len();
-  let mut can_fast = !bootstrap;
+  let mut can_fast = bypass;
   if can_fast {
     for (i, seg) in seg_buf.segs.iter().enumerate() {
       match seg {
@@ -327,7 +322,7 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
     let total = if pending_indices.len() == 1 {
       let pi = pending_indices[0];
       let Seg::Pending(fb, src) = std::mem::replace(&mut seg_buf.segs[pi], Seg::Ready(String::new(), TemplateChunkFlags::EMPTY)) else {
-        return Ok((String::new(), TemplateChunkFlags::CLEAN));
+        return Ok((String::new(), CleanHtmlValidator::default().finish()));
       };
       let slot_html = resolve_one_flat_pending(src, fb.as_deref().map_or("", |f| f.buf.as_str()), ctx.cancel.as_ref(), opts).await?;
       let total = total_static.saturating_add(slot_html.len());
@@ -335,20 +330,22 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
       seg_buf.segs[pi] = Seg::Ready(slot_html, TemplateChunkFlags::EMPTY);
       total
     } else {
-      let futs: Vec<_> = pending_indices
-        .iter()
-        .map(|&pi| {
-          let Seg::Pending(fb, src) = std::mem::replace(&mut seg_buf.segs[pi], Seg::Ready(String::new(), TemplateChunkFlags::EMPTY)) else {
-            return Box::pin(async { Ok(String::new()) }) as BoxFuture<'_, Result<String, TemplateError>>;
-          };
-          let cancel = ctx.cancel.as_ref();
-          Box::pin(async move { resolve_one_flat_pending(src, fb.as_deref().map_or("", |f| f.buf.as_str()), cancel, opts).await })
-        })
-        .collect();
-      let resolved = futures_util::future::try_join_all(futs).await?;
-      let total = resolved.iter().fold(total_static, |acc, s| acc.saturating_add(s.len()));
-      check_max_output_with_opts(total, opts)?;
-      for (pi, html) in pending_indices.into_iter().zip(resolved) {
+      let mut futs = FuturesUnordered::new();
+      for pi in pending_indices {
+        let Seg::Pending(fb, src) = std::mem::replace(&mut seg_buf.segs[pi], Seg::Ready(String::new(), TemplateChunkFlags::EMPTY)) else {
+          continue;
+        };
+        let cancel = ctx.cancel.as_ref();
+        futs.push(async move {
+          let html = resolve_one_flat_pending(src, fb.as_deref().map_or("", |f| f.buf.as_str()), cancel, opts).await?;
+          Ok::<(usize, String), TemplateError>((pi, html))
+        });
+      }
+      let mut total = total_static;
+      while let Some(res) = futs.next().await {
+        let (pi, html) = res?;
+        total = total.saturating_add(html.len());
+        check_max_output_with_opts(total, opts)?;
         seg_buf.segs[pi] = Seg::Ready(html, TemplateChunkFlags::EMPTY);
       }
       total
@@ -369,7 +366,7 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn finish_html_with_head(html: String, flags: TemplateChunkFlags, nodes: Vec<Html>, opts: &RenderOptions, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
   check_not_cancelled(cancel)?;
-  if nodes.is_empty() && !opts.has_bootstrap() {
+  if nodes.is_empty() && can_bypass_ssr(opts, true) {
     return Ok(html);
   }
   let body = if html.is_empty() { Html::Empty } else { typed_chunk(html, flags) };
@@ -387,7 +384,8 @@ pub(crate) fn render_to_ssr_html_inner(
 }
 fn pending_to_ssr_html(fb: Option<Arc<SegBuf>>, src: PendingSource, cancel: Option<&Arc<AtomicBool>>, include_loading: bool, slot_cancelled: Option<&Arc<AtomicBool>>) -> Html {
   let (non_empty_fb, mut loading_s) = (fb.filter(|f| !f.is_empty()), String::new());
-  let loading_flags = if include_loading { non_empty_fb.as_ref().map_or(TemplateChunkFlags::CLEAN, |f| f.push_loading_text(&mut loading_s)) } else { TemplateChunkFlags::CLEAN };
+  let loading_flags =
+    if include_loading { non_empty_fb.as_ref().map_or_else(|| CleanHtmlValidator::default().finish(), |f| f.push_loading_text(&mut loading_s)) } else { CleanHtmlValidator::default().finish() };
   let loading = if loading_s.is_empty() { Html::Empty } else { typed_chunk(loading_s, loading_flags) };
   let fb_html = || non_empty_fb.as_ref().map(|f| seg_buf_to_ssr_html((**f).clone(), cancel, include_loading, slot_cancelled));
   let (err_fb, none_fb, cancel_cl, slot_cancelled_cl) = (fb_html(), matches!(src, PendingSource::Resolver(..)).then(fb_html).flatten(), cancel.cloned(), slot_cancelled.cloned());

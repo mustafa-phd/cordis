@@ -6,7 +6,7 @@ use crate::{
   head::HeadCollector,
   html::{Attrs, Html, TemplateChunkFlags},
   sanitize::TagFlags,
-  scan::TemplateScanState,
+  scan::{Html5Scanner, TemplateScanState},
   stream::{DeferFut, Pend, SuspFut},
 };
 use std::{borrow::Cow, prelude::v1::*};
@@ -149,6 +149,7 @@ pub(in crate::stream) struct BufferedWalk {
   pub(in crate::stream) blocked_defer: bool,
   pub(in crate::stream) dirty_tail: bool,
   pub(in crate::stream) blocked_slots: Vec<u64>,
+  pub(in crate::stream) slot_scanners: Vec<(u64, Box<Html5Scanner>)>,
 }
 impl BufferedWalk {
   #[cold]
@@ -220,7 +221,7 @@ impl WalkMode for BufferedWalk {
     if !self.in_order && self.hoist_head {
       self.hs.capture_head_tag(tag, ch, out, Some(budget), true);
       true
-    } else if self.in_order {
+    } else if self.in_order && !self.blocked_defer {
       self.push_seg_clean(out, Seg::HeadTag(tag, ch), budget);
       true
     } else {
@@ -235,6 +236,9 @@ impl WalkMode for BufferedWalk {
     let id = push_pend(&mut self.pend.0, &mut self.pend.1, err_fb, content, budget)?;
     if blocked {
       self.blocked_slots.push(id);
+    }
+    if !budget.html5.is_root_data() {
+      self.slot_scanners.push((id, Box::new(budget.html5.clone())));
     }
     self.push_seg_clean(out, Seg::Slot(id), budget);
     None
@@ -259,7 +263,7 @@ pub(in crate::stream) struct OooWalk<'a, 'b, 'p> {
 impl WalkMode for OooWalk<'_, '_, '_> {
   #[inline(always)]
   fn track_rawtext(&self) -> bool {
-    self.pend.is_some()
+    self.pend.is_some() || self.head.is_some()
   }
   #[inline(always)]
   fn wants_island_preload(&self) -> bool {

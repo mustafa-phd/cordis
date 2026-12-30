@@ -1405,13 +1405,12 @@ mod server {
     mount_template_route(&ctx, "/slow-loop", "slow_loop.cordis", move |_| slow_loop_props.clone()).unwrap();
     mount_empty(&ctx, &["/big", "big_root.cordis", "/fan", "fan_root.cordis", "/cyc", "cyc_a.cordis"]);
     let mut tcx = TaskContext::from_waker(Waker::noop());
-    assert_eq!(svc.is_cached_inline_safe("small_root.cordis"), Some(true));
     let mut small_fut = Box::pin(server.inject(get_req("/small")));
     let Poll::Ready(resp) = small_fut.as_mut().poll(&mut tcx) else { panic!("expected `/small` sync inline fast path") };
     let FinalizedBody::Bytes(bytes) = resp.body else { panic!("expected bytes") };
     assert_eq!((resp.status, std::str::from_utf8(&bytes).unwrap()), (200, "<p><span>ok</span></p>"));
-    for (tpl, route, expected_status) in [("loop_root.cordis", "/loop", 200u16), ("big_root.cordis", "/big", 200), ("fan_root.cordis", "/fan", 200), ("cyc_a.cordis", "/cyc", 500)] {
-      assert_eq!((svc.is_cached_inline_safe(tpl), server.inject(get_req(route)).await.status), (Some(false), expected_status));
+    for (_tpl, route, expected_status) in [("loop_root.cordis", "/loop", 200u16), ("big_root.cordis", "/big", 200), ("fan_root.cordis", "/fan", 200), ("cyc_a.cordis", "/cyc", 500)] {
+      assert_eq!(server.inject(get_req(route)).await.status, expected_status);
     }
     assert_eq!(inject_bytes(&server, "/slow-loop").await.0, 500);
     {
@@ -2101,7 +2100,6 @@ async fn native_ssr_head_hoisting_html5_markers_attrs_response_meta_link_headers
   mount_template_route(&ctx2, "/bare-buf", "partial.cordis", |_| HashMap::new()).unwrap();
   mount_template_stream_route(&ctx2, "/bare-stream", "partial.cordis", |_| HashMap::new()).unwrap();
   assert_eq!(inject_bytes(&server2, "/bare-buf").await.2, "<div class=\"frag\">bare</div>");
-  assert_eq!(svc2.is_cached_inline_safe("partial.cordis"), Some(true));
   {
     use std::task::{Context as TaskContext, Poll, Waker};
     let mut tcx = TaskContext::from_waker(Waker::noop());
@@ -4093,7 +4091,6 @@ async fn wave43b_csp_nonce_http_buffered_inline_and_streaming_routes() {
   // Warm cache so inline.cordis takes the try_render_inline fast path.
   let raw_props = || props([("raw_html", TemplateValue::String("<script>xss()</script>".into()))]);
   let _ = svc.render("inline.cordis", &raw_props()).unwrap();
-  assert_eq!(svc.is_cached_inline_safe("inline.cordis"), Some(true), "inline.cordis must remain inline-safe");
 
   mount_template_route(&ctx, "/inline", "inline.cordis", move |_| raw_props()).unwrap();
   mount_template_route(&ctx, "/page-buf", "page.cordis", move |_| raw_props()).unwrap();
@@ -4344,4 +4341,70 @@ async fn conditional_csp_nonce_injection_and_clean_chunk_template_escaping() {
   vp.insert("v".into(), TemplateValue::String("x".into()));
   let unq_out = cordis_template::render_to_string(&unq_tpl, &vp, &RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled))).unwrap();
   assert_eq!(unq_out, r#"<div data-a="x">ok</div>"#);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn buffered_entrypoints_honor_ssr_hooks_abort_and_incremental_slot_byte_cap() {
+  use cordis_ssr::{AbortController, NoncePolicy};
+  use futures_util::StreamExt as _;
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  let tpl = compile("<p>hello</p>");
+  let empty = HashMap::new();
+
+  // 1. render_stream invokes on_shell_ready and on_all_ready without bootstrap scripts.
+  let shell_fired = Arc::new(AtomicBool::new(false));
+  let all_fired = Arc::new(AtomicBool::new(false));
+  let (sf, af) = (Arc::clone(&shell_fired), Arc::clone(&all_fired));
+  let stream_opts =
+    RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_on_shell_ready(move || sf.store(true, Ordering::SeqCst)).with_on_all_ready(move || af.store(true, Ordering::SeqCst));
+  let mut stream = render_stream(&tpl, &empty, &RenderContext::new().with_options(stream_opts)).unwrap();
+  let mut streamed = String::new();
+  while let Some(c) = stream.next().await {
+    streamed.push_str(&c.unwrap());
+  }
+  assert_eq!(streamed, "<p>hello</p>");
+  assert!(shell_fired.load(Ordering::SeqCst) && all_fired.load(Ordering::SeqCst), "render_stream dropped lifecycle hooks");
+
+  // 2. Pre-aborted abort_signal fails consistently and notifies on_error across render_to_string, render_to_string_async, and TemplateService::render.
+  let ac = AbortController::new();
+  ac.abort();
+  let err_hits = Arc::new(AtomicUsize::new(0));
+  let eh = Arc::clone(&err_hits);
+  let abort_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_abort_signal(ac.signal()).with_on_error(move |_| {
+    eh.fetch_add(1, Ordering::SeqCst);
+  });
+  let abort_ctx = RenderContext::new().with_options(abort_opts.clone());
+  assert!(cordis_template::render_to_string(&tpl, &empty, &abort_ctx).is_err());
+  assert!(render_to_string_async(&tpl, &empty, &abort_ctx).await.is_err());
+  let acfg = TemplateConfig { render_options: abort_opts, ..TemplateConfig::default() };
+  let asvc = TemplateService::with_config(acfg);
+  asvc.register_template("pages/a.cordis", "<p>hello</p>").unwrap();
+  assert!(asvc.render("pages/a.cordis", &empty).is_err());
+  assert!(err_hits.load(Ordering::SeqCst) >= 3, "on_error must fire across all aborted buffered entrypoints");
+
+  // 3. Multi-slot buffered async render rejects max_output_bytes overflow as soon as one slot overflows and drops remaining pending futures.
+  struct DropCounter(Arc<AtomicUsize>);
+  impl Drop for DropCounter {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+  let dropped = Arc::new(AtomicUsize::new(0));
+  let d1 = Arc::clone(&dropped);
+  let multi_tpl = compile(r#"<div><slot name="slow" /><slot name="fast" /></div>"#);
+  let multi_ctx = RenderContext::new()
+    .with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_max_output_bytes(Some(32)))
+    .with_async_slot("fast", || async { Ok("x".repeat(64)) })
+    .with_async_slot("slow", move || {
+      let guard = DropCounter(Arc::clone(&d1));
+      async move {
+        let _keep = guard;
+        std::future::pending::<Result<String, TemplateError>>().await
+      }
+    });
+  let err = render_to_string_async(&multi_tpl, &empty, &multi_ctx).await.unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("max_output_bytes")), "expected overflow error, got {err:?}");
+  assert_eq!(dropped.load(Ordering::SeqCst), 1, "pending sibling slot future must be dropped immediately on overflow");
 }

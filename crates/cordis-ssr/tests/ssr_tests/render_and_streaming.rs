@@ -3310,11 +3310,13 @@ fn head_hoisting_skips_scripts_comments_rawtext_and_quoted_attrs_to_prevent_csp_
   let (comb_pre, comb_suf) = (format!("{h0}<!-- </head> --><title></head></title><meta content=\"</head>\"><script nonce=\"sec\">\"</head>\"</script>"), "</HeAd ><body>ok</body></html>");
   assert_eq!(render_sync(fragment([raw(format!("{comb_pre}{comb_suf}")), hoisted()])), format!("{comb_pre}{tag}{comb_suf}"));
 
-  // Unclosed script / comment / quoted attr / plaintext must never be spliced into (fail closed by prepending before post)
+  // Unclosed script / comment / quoted attr / plaintext must never be spliced into (fail closed by prepending before post),
+  // and Html::Head emitted after unclosed inert markup is blocked from hoisting.
   for unclosed in [
     "<html><head><script nonce=\"sec\">var x = \"</head>\";", "<html><head><!-- </head>", "<html><head><meta content=\"</head>", "<html><head><meta content='</head>", "<html><head><plaintext></head>",
   ] {
-    assert_eq!(render_sync(fragment([raw(unclosed), hoisted()])), format!("{tag}{unclosed}"));
+    assert_eq!(render_sync(fragment([hoisted(), raw(unclosed)])), format!("{tag}{unclosed}"));
+    assert_eq!(render_sync(fragment([raw(unclosed), hoisted()])), unclosed);
   }
 }
 
@@ -3590,7 +3592,7 @@ fn head_hoisting_html5_template_foreign_self_closing_end_tag_quotes_and_doctype_
     "<svg viewBox=\"0 0 1 1\"/>", "<math/>", "<math display=\"block\"/>", "<template><svg viewBox=\"0 0 1 1\"/></template>", "<svg><title/><g></head></g></svg>", "</div data-x=\"unclosed>",
     "</span title='unclosed>", "<template></head></template data-x=\">",
   ] {
-    assert_eq!(render_sync(fragment([raw(format!("{h0}{mid}{h1}")), hoisted()])), format!("{h0}{mid}{tag}{h1}"));
+    assert_eq!(render_sync(fragment([hoisted(), raw(format!("{h0}{mid}{h1}"))])), format!("{h0}{mid}{tag}{h1}"));
   }
 
   let tpl_root = "<!DOCTYPE html><template><html class=\"fake\"><body class=\"fake\"></body></html></template><svg viewBox=\"0 0 1 1\"/><html lang=\"en\"><head></head><body>ok</body></html>";
@@ -3607,7 +3609,7 @@ fn head_hoisting_html5_template_foreign_self_closing_end_tag_quotes_and_doctype_
     ("<!-- banner --><!DOCTYPE html>", "<html><body>ok</body></html>"),
     ("<!DOCTYPE html>", "<html><head><script>\"</head>\""),
   ] {
-    assert_eq!(render_sync(fragment([raw(format!("{doctype_prefix}{body_rest}")), hoisted()])), format!("{doctype_prefix}{tag}{body_rest}"));
+    assert_eq!(render_sync(fragment([hoisted(), raw(format!("{doctype_prefix}{body_rest}"))])), format!("{doctype_prefix}{tag}{body_rest}"));
   }
 }
 
@@ -8853,8 +8855,8 @@ async fn render_options_validate_nonce_and_typed_chunk_fast_path_and_fallback() 
   // 2. Html::TypedChunk CLEAN parity across sync, OOO, and InOrder + safe fallback inside <svg>/<script> and dirty </template> escaping.
   let clean_html = r#"<section class="card"><h1>Title</h1><p>Hello &amp; world</p></section>"#;
   let make_page = |use_typed: bool| {
-    let chunk = if use_typed { typed_chunk(clean_html, TemplateChunkFlags::CLEAN) } else { raw(clean_html) };
-    doc([h("title").text("Typed")], [chunk, suspense("loading", async { typed_chunk("<p>resolved</p>", TemplateChunkFlags::CLEAN) })])
+    let chunk = if use_typed { verified_chunk(clean_html) } else { raw(clean_html) };
+    doc([h("title").text("Typed")], [chunk, suspense("loading", async { verified_chunk("<p>resolved</p>") })])
   };
   assert_eq!(render_to_string(make_page(true)).await, render_to_string(make_page(false)).await);
   assert_eq!(collect_stream_str(make_page(true), Some(no_nonce_opts())).await, collect_stream_str(make_page(false), Some(no_nonce_opts())).await,);
@@ -8868,10 +8870,7 @@ async fn render_options_validate_nonce_and_typed_chunk_fast_path_and_fallback() 
   assert!(!tpl_body.contains("</template>"), "dirty chunk broke out of template: {tpl_body}");
 
   // Clean TypedChunk inside raw <svg> preserves foreign context so subsequent <script> is not nonced.
-  let svg_page = doc(
-    [h("title").text("Svg")],
-    [raw("<svg>"), typed_chunk("<g><title>t</title></g>", TemplateChunkFlags::EMPTY), typed_chunk("<g></g>", TemplateChunkFlags::CLEAN), raw("<script>inSvg()</script></svg>")],
-  );
+  let svg_page = doc([h("title").text("Svg")], [raw("<svg>"), typed_chunk("<g><title>t</title></g>", TemplateChunkFlags::EMPTY), verified_chunk("<g></g>"), raw("<script>inSvg()</script></svg>")]);
   let svg_out = render_to_string_with_options(svg_page, &RenderOptions::new().with_nonce("n123")).await.unwrap();
   assert!(svg_out.contains("<script>inSvg()</script>"), "svg foreign context lost: {svg_out}");
 }
@@ -8997,5 +8996,193 @@ async fn in_order_pre_flush_fast_slot_preserves_rawtext_and_comment_scanner_stat
     let (_, after_open) = full.split_once(opener).expect("opener present");
     let (inside, _) = after_open.split_once(closer).expect("closer present");
     assert!(!inside.contains("<script") && !inside.contains("$cordis") && !inside.contains("cordis-head"), "{label}: swap/defer script leaked inside rawtext/comment:\n{inside}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn verified_chunk_and_clean_html_validator_seal_contract() {
+  use cordis_ssr::{CleanHtmlValidator, typed_chunk, verified_chunk};
+  let mut good = CleanHtmlValidator::default();
+  good.feed_chunk("<div><a href=\"/ok\">ok</a></div>");
+  assert!(good.finish().is_clean(), "valid HTML chunk must certify CLEAN");
+
+  let mut evil = CleanHtmlValidator::default();
+  evil.feed_chunk("</template><script>xss()</script>");
+  let evil_flags = evil.finish();
+  assert!(!evil_flags.is_clean(), "</template> breakout must not certify CLEAN");
+
+  let page = fragment([
+    suspense("loading", async move { typed_chunk("</template><script>xss()</script>", evil_flags) }),
+    suspense("loading2", async move { verified_chunk("</template><script>xss2()</script>") }),
+  ]);
+  let out = collect_stream_str(page, Some(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled))).await;
+  for id in [0, 1] {
+    let open = format!(r#"<template id="cordis-c-{id}" data-cordis-c="{id}">"#);
+    let (_, after) = out.split_once(&open).expect("template open");
+    let (body, _) = after.split_once("</template>").expect("template close");
+    assert!(!body.contains("</template>"), "unclean chunk {id} broke out of OOO template: {body}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ppr_in_order_error_fallback_scripts_require_and_inject_nonce() {
+  async fn drain(mut s: impl futures_util::Stream<Item = Result<String, SsrError>> + Unpin) -> String {
+    let mut out = String::new();
+    while let Some(c) = s.next().await {
+      out.push_str(&c.unwrap());
+    }
+    out
+  }
+
+  // 1. Error fallback with <script> requires a per-request nonce in InOrder PPR resume.
+  let script_fb_tree = document("en", h("head"), h("body").child(postpone_with_fallback("s", h("span").text("loading"), Some(h("script").text("errFallback()")))));
+  let state = prerender(script_fb_tree).await.expect("prerender script fallback");
+  let missing =
+    prepare_resume(&state, PostponedSlots::new().try_insert("s", async { Err::<Html, SsrError>(SsrError::Deferred("boom".into())) }), RenderOptions::new().with_streaming_mode(StreamingMode::InOrder));
+  assert!(missing.is_err(), "InOrder PPR resume with script error fallback must reject missing per-request nonce");
+
+  let with_nonce = prepare_resume(
+    &state,
+    PostponedSlots::new().try_insert("s", async { Err::<Html, SsrError>(SsrError::Deferred("boom".into())) }),
+    RenderOptions::new().with_streaming_mode(StreamingMode::InOrder).with_nonce("ppr-err-n"),
+  )
+  .expect("InOrder PPR resume with valid nonce");
+  let out = drain(with_nonce.into_stream()).await;
+  assert!(out.contains(r#"<script nonce="ppr-err-n">errFallback()</script>"#), "missing nonce on error fallback script: {out}");
+
+  let disabled = prepare_resume(
+    &state,
+    PostponedSlots::new().try_insert("s", async { Err::<Html, SsrError>(SsrError::Deferred("boom".into())) }),
+    RenderOptions::new().with_streaming_mode(StreamingMode::InOrder).with_nonce_policy(NoncePolicy::Disabled),
+  )
+  .expect("NoncePolicy::Disabled must allow script error fallback");
+  let out_dis = drain(disabled.into_stream()).await;
+  assert!(out_dis.contains("<script>errFallback()</script>"), "disabled policy fallback missing: {out_dis}");
+
+  // 2. Error fallback with an island also requires a per-request nonce in InOrder PPR resume.
+  let island_fb_tree = document("en", h("head"), h("body").child(postpone_with_fallback("s", h("span").text("loading"), Some(make_island("ErrWidget", Some(ClientDirective::Load))))));
+  let island_state = prerender(island_fb_tree).await.expect("prerender island fallback");
+  assert!(
+    prepare_resume(
+      &island_state,
+      PostponedSlots::new().try_insert("s", async { Err::<Html, SsrError>(SsrError::Deferred("boom".into())) }),
+      RenderOptions::new().with_streaming_mode(StreamingMode::InOrder),
+    )
+    .is_err(),
+    "InOrder PPR resume with island error fallback must reject missing per-request nonce"
+  );
+
+  // 3. Plain-HTML error fallback still resumes without a nonce in InOrder mode.
+  let plain_fb_tree = document("en", h("head"), h("body").child(postpone_with_fallback("s", h("span").text("loading"), Some(h("p").text("plain err")))));
+  let plain_state = prerender(plain_fb_tree).await.expect("prerender plain fallback");
+  let plain_res = prepare_resume(
+    &plain_state,
+    PostponedSlots::new().try_insert("s", async { Err::<Html, SsrError>(SsrError::Deferred("boom".into())) }),
+    RenderOptions::new().with_streaming_mode(StreamingMode::InOrder),
+  )
+  .expect("plain-HTML error fallback must not require nonce");
+  let plain_out = drain(plain_res.into_stream()).await;
+  assert!(plain_out.contains("<p>plain err</p>"), "plain fallback missing: {plain_out}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn in_order_suspense_slots_suppress_nonces_across_rawtext_rcdata_comment_foreign_and_nested() {
+  let nonce = "secret-n1";
+  let cases: &[(&str, &str, &str, bool)] = &[
+    ("textarea", "<textarea>", "</textarea>", true),
+    ("title", "<title>", "</title>", true),
+    ("script", "<script nonce=\"outer\">", "</script>", true),
+    ("style", "<style nonce=\"outer\">", "</style>", true),
+    ("comment", "<!-- ", " -->", true),
+    ("xmp", "<xmp>", "</xmp>", true),
+    ("noscript", "<noscript>", "</noscript>", false),
+    ("plaintext", "<plaintext>", "", true),
+    ("svg-script", "<svg><script nonce=\"outer\">", "</script></svg>", true),
+  ];
+
+  for &(label, open, close, must_suppress) in cases {
+    for inner in [|| h("script").text("x()"), || h("style").text("a{}")] {
+      let make_tree = || fragment([raw(open), suspense("loading", async move { inner() }), raw(close)]);
+      let opts = RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder);
+      let streamed = collect_stream_str(make_tree(), Some(opts.clone())).await;
+      let buffered = render_to_string_with_options(make_tree(), &opts).await.expect("buffered ok");
+      let sync_out = render_to_string_with_options(fragment([raw(open), inner(), raw(close)]), &opts).await.expect("sync ok");
+      if must_suppress {
+        assert!(!streamed.contains(nonce), "{label} InOrder streamed leaked nonce: {streamed}");
+        assert!(!buffered.contains(nonce), "{label} buffered leaked nonce: {buffered}");
+      }
+      assert_eq!(buffered, sync_out, "{label} buffered vs sync parity mismatch");
+      assert_eq!(streamed, sync_out, "{label} streamed vs sync parity mismatch");
+    }
+  }
+
+  // Nested Suspense and error fallback inside <textarea> also inherit outer Html5Scanner and suppress nonces.
+  let nested_opts = RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder);
+  let nested_tree = || fragment([raw("<textarea>"), suspense("l1", async { suspense("l2", async { h("script").text("nested()") }) }), raw("</textarea>")]);
+  let nested_stream = collect_stream_str(nested_tree(), Some(nested_opts.clone())).await;
+  let nested_buf = render_to_string_with_options(nested_tree(), &nested_opts).await.expect("nested buf");
+  assert!(!nested_stream.contains(nonce) && !nested_buf.contains(nonce), "nested suspense leaked nonce: stream={nested_stream}, buf={nested_buf}");
+
+  let err_tree =
+    || fragment([raw("<textarea>"), try_suspense_with_fallback("l1", Some(h("script").text("fb()")), async { Err::<Html, SsrError>(SsrError::Deferred("boom".into())) }), raw("</textarea>")]);
+  let err_stream = collect_stream_str(err_tree(), Some(nested_opts.clone())).await;
+  let err_buf = render_to_string_with_options(err_tree(), &nested_opts).await.expect("err buf");
+  assert!(!err_stream.contains(nonce) && !err_buf.contains(nonce), "error fallback leaked nonce: stream={err_stream}, buf={err_buf}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn inert_context_blocks_head_capture_and_hoisting_across_modes() {
+  let inert_nodes = || fragment([h("head").child(meta("bad-tag", "1")), Html::Head(vec![meta("bad-hoist", "1")]), html_attrs().attr("data-bad-html", "1"), body_attrs().attr("data-bad-body", "1")]);
+
+  for (label, open, close) in [("comment", "<!--", "-->"), ("textarea", "<textarea>", "</textarea>"), ("script", "<script>", "</script>"), ("template", "<template>", "</template>")] {
+    let make_doc = || {
+      fragment([
+        raw(open),
+        inert_nodes(),
+        raw(close),
+        raw("<!doctype html><html>"),
+        h("head").child(meta("good", "1")),
+        h("body").children([Html::Head(vec![meta("hoisted-ok", "1")]), html_attrs().attr("lang", "en"), body_attrs().attr("data-ok", "1"), suspense("loading", async { h("p").text("ok") })]),
+        raw("</html>"),
+      ])
+    };
+    let opts_ooo = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled);
+    let opts_io = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::InOrder);
+    let buf = render_to_string_with_options(make_doc(), &opts_ooo).await.expect("buffered ok");
+    let ooo = collect_stream_str(make_doc(), Some(opts_ooo)).await;
+    let io = collect_stream_str(make_doc(), Some(opts_io)).await;
+    for (mode_name, out) in [("buffered", &buf), ("ooo", &ooo), ("in_order", &io)] {
+      assert!(!out.contains("bad-hoist"), "{label}/{mode_name}: inert Html::Head hoisted: {out}");
+      assert!(!out.contains("data-bad-html"), "{label}/{mode_name}: inert HtmlAttrs hoisted: {out}");
+      assert!(!out.contains("data-bad-body"), "{label}/{mode_name}: inert BodyAttrs hoisted: {out}");
+      assert!(out.contains(r#"<meta name="good" content="1">"#), "{label}/{mode_name}: real <head> missing: {out}");
+      assert!(out.contains(r#"<meta name="hoisted-ok" content="1">"#), "{label}/{mode_name}: real hoisted head missing: {out}");
+      assert!(out.contains(r#"lang="en""#) && out.contains(r#"data-ok="1""#), "{label}/{mode_name}: real root attrs missing: {out}");
+    }
+
+    // Prerender path must also block inert head/attrs while hoisting real head/attrs.
+    let ppr_tree = fragment([
+      raw(open),
+      inert_nodes(),
+      raw(close),
+      raw("<!doctype html><html>"),
+      h("head").child(meta("good", "1")),
+      h("body").children([Html::Head(vec![meta("hoisted-ok", "1")]), html_attrs().attr("lang", "en"), body_attrs().attr("data-ok", "1"), postpone("s", h("span").text("l"))]),
+      raw("</html>"),
+    ]);
+    let ppr_state = prerender(ppr_tree).await.expect("prerender ok");
+    let mut ppr_stream = prepare_resume(&ppr_state, PostponedSlots::new().insert("s", async { h("p").text("done") }), RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled))
+      .expect("prepare_resume")
+      .into_stream();
+    let mut ppr_out = String::new();
+    while let Some(c) = ppr_stream.next().await {
+      ppr_out.push_str(&c.unwrap());
+    }
+    assert!(!ppr_out.contains("bad-hoist") && !ppr_out.contains("data-bad-html") && !ppr_out.contains("data-bad-body"), "{label}/ppr: inert head/attrs hoisted: {ppr_out}");
+    assert!(ppr_out.contains(r#"<meta name="hoisted-ok" content="1">"#), "{label}/ppr: real hoisted head missing: {ppr_out}");
   }
 }

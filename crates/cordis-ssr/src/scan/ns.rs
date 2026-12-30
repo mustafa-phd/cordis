@@ -35,6 +35,7 @@ impl TagMatch {
     if self != Self::None { self } else { f() }
   }
 }
+#[derive(Clone)]
 pub(super) struct NsStack {
   stack: [u8; 64],
   pub(super) len: u8,
