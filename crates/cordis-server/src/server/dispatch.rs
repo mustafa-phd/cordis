@@ -376,6 +376,19 @@ fn resolve_other_methods(state: &ServerState, req: &Request, res: &Response, is_
   allowed.insert("OPTIONS".to_owned());
   respond_allow(state, res, is_options, Cow::Owned(allowed.into_iter().collect::<Vec<_>>().join(", ")))
 }
+struct ChainPersistGuard<'a> {
+  req: &'a Request,
+  route: &'a Arc<RouteDescriptor>,
+  params: Option<&'a Arc<MatchedParams>>,
+  armed: bool,
+}
+impl Drop for ChainPersistGuard<'_> {
+  fn drop(&mut self) {
+    if self.armed {
+      self.req.set_matched(self.route, self.params.cloned());
+    }
+  }
+}
 async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &mut RequestDeadline) -> Res<Option<HttpResponseData>> {
   let is_options = req.method().as_bytes() == b"OPTIONS";
   bail_if!(is_options && req.path() == "*", {
@@ -391,22 +404,20 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
   let (has_route_check, mut all_bailed) = (state.ctx.has_hooks_of::<ServerRouteCheckEvent>(), false);
   let out = match snap.routes.lookup(req.method(), req.path(), has_route_check) {
     RouteLookup::Single(entry, params) => {
-      if has_route_check {
-        let params_arc = params.map(Arc::new);
-        let check_req = if params_arc.is_some() || entry.2.is_some() { req.with_step(params_arc.clone(), None, entry.2.clone()) } else { req.clone() };
-        if route_bailed(state, check_req.clone(), &entry.0) {
-          all_bailed = true;
-          None
-        } else {
-          let _g = apply_route_request_overrides(req, state, &entry.0.options);
-          req.set_matched(&entry.0, params_arc);
-          with_route_timeout_mut(entry.0.options.timeout_ms, dl, call_route_entry(state, entry, check_req, res, noop_next())).await?
-        }
+      let params_arc = params.map(Arc::new);
+      if has_route_check && route_bailed(state, if params_arc.is_some() || entry.2.is_some() { req.with_step(params_arc.clone(), None, entry.2.clone()) } else { req.clone() }, &entry.0) {
+        all_bailed = true;
+        None
       } else {
         let _g = apply_route_request_overrides(req, state, &entry.0.options);
-        req.set_matched(&entry.0, params.map(Arc::new));
-        let req_for_route = if entry.2.is_some() { req.with_scoped_state(entry.2.clone()) } else { req.clone() };
-        with_route_timeout_mut(entry.0.options.timeout_ms, dl, call_route_entry(state, entry, req_for_route, res, noop_next())).await?
+        let mut persist = ChainPersistGuard { req, route: &entry.0, params: params_arc.as_ref(), armed: true };
+        let req_for_route = req.with_step(params_arc.clone(), Some(Arc::clone(&entry.0)), entry.2.clone());
+        let result = with_route_timeout_mut(entry.0.options.timeout_ms, dl, call_route_entry(state, entry, req_for_route, res, noop_next())).await;
+        if !(result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized()) {
+          persist.armed = false;
+        }
+        drop(persist);
+        result?
       }
     }
     RouteLookup::Matched(matched) => {
@@ -494,19 +505,6 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
       Arc::new(move || run_chain(Arc::clone(&n), idx + 1))
     };
     ctx.5.store(true, Ordering::Release);
-    struct ChainPersistGuard<'a> {
-      req: &'a Request,
-      route: &'a Arc<RouteDescriptor>,
-      params: Option<&'a Arc<MatchedParams>>,
-      armed: bool,
-    }
-    impl Drop for ChainPersistGuard<'_> {
-      fn drop(&mut self) {
-        if self.armed {
-          self.req.set_matched(self.route, self.params.cloned());
-        }
-      }
-    }
     let mut persist = ChainPersistGuard { req: &ctx.1, route: &entry.0, params: params.as_ref(), armed: true };
     let result = with_route_timeout(entry.0.options.timeout_ms, dl, call_route_entry(state, entry, ctx.1.with_step(params.clone(), Some(Arc::clone(&entry.0)), entry.2.clone()), res, next)).await;
     if !(result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized()) {

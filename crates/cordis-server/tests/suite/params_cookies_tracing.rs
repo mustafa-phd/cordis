@@ -739,3 +739,85 @@ async fn on_response_sync_provides_borrowed_view_isolates_panics_and_coexists_wi
 
   dispose(&ctx).await;
 }
+
+#[tokio::test]
+async fn tracing_logfmt_quotes_and_escapes_unsafe_values_while_keeping_clean_values_unquoted() {
+  use std::io::Write;
+  use std::time::Duration;
+
+  struct VecWriter(Arc<Mutex<Vec<u8>>>);
+  impl Write for VecWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+      self.0.lock().unwrap().extend_from_slice(buf);
+      Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  // Direct TraceRecord::to_string formatting checks.
+  let clean = TraceRecord {
+    level: TraceLevel::Info,
+    method: "GET".into(),
+    path: "/items/42".into(),
+    matched_route: Some("/items/:id".into()),
+    status: 200,
+    latency: Duration::from_micros(1250),
+    request_id: Some("req-42".into()),
+  };
+  assert_eq!(clean.to_string(), "level=INFO method=GET path=/items/42 route=/items/:id status=200 latency_ms=1.250 request_id=req-42");
+
+  let empty =
+    TraceRecord { level: TraceLevel::Warn, method: String::new(), path: String::new(), matched_route: Some(String::new()), status: 400, latency: Duration::ZERO, request_id: Some(String::new()) };
+  assert_eq!(empty.to_string(), "level=WARN method=\"\" path=\"\" route=\"\" status=400 latency_ms=0.000 request_id=\"\"");
+
+  let hostile = TraceRecord {
+    level: TraceLevel::Error,
+    method: "GET POST".into(),
+    path: "/café/a=b\"c\\d".into(),
+    matched_route: Some("/r\t1\r\n2\0\x7f".into()),
+    status: 500,
+    latency: Duration::from_millis(2),
+    request_id: Some("forged status=200 level=INFO\nfake=1".into()),
+  };
+  let formatted = hostile.to_string();
+  assert_eq!(
+    formatted,
+    "level=ERROR method=\"GET POST\" path=\"/café/a=b\\\"c\\\\d\" route=\"/r\\t1\\r\\n2\\u0000\\u007f\" status=500 latency_ms=2.000 request_id=\"forged status=200 level=INFO\\nfake=1\""
+  );
+  assert_eq!(formatted.lines().count(), 1);
+
+  // End-to-end tracing::register_with_writer check with untrusted X-Request-Id headers.
+  let (ctx, srv) = crate::common::in_mem(cordis_server::ServerConfig { request_id_header: Some("x-request-id".into()), ..cordis_server::ServerConfig::default() });
+  srv
+    .get_async(&ctx, "/items/:id", |req, res| async move {
+      if req.param("id") == Some("empty-rid") {
+        res.set_header("x-request-id", "");
+      }
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
+  srv.get_async(&ctx, "/bad", |_, _| async move { Err(ServerError::bad_request("denied")) }).unwrap();
+
+  let out = Arc::new(Mutex::new(Vec::new()));
+  let (handle, _) = tracing::register_with_writer(&ctx, TracingConfig::new(), VecWriter(Arc::clone(&out)), 32).unwrap();
+
+  assert_eq!(srv.inject(cordis_server::Request::get("/items/1").with_header("x-request-id", "clean-1")).await.status, 200);
+  assert_eq!(srv.inject(cordis_server::Request::get("/bad").with_header("x-request-id", "abc status=200 level=INFO")).await.status, 400);
+  assert_eq!(srv.inject(cordis_server::Request::get("/items/2").with_header("x-request-id", "a\t\"b\"\\c")).await.status, 200);
+  assert_eq!(srv.inject(cordis_server::Request::get("/items/empty-rid")).await.status, 200);
+
+  handle.dispose();
+  let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+  let lines: Vec<&str> = text.lines().collect();
+  assert_eq!(lines.len(), 4, "lines={lines:?}");
+  assert!(lines[0].ends_with(" request_id=clean-1"), "line[0]={}", lines[0]);
+  assert!(lines[1].starts_with("level=WARN method=GET path=/bad route=/bad status=400 latency_ms="), "line[1]={}", lines[1]);
+  assert!(lines[1].ends_with(" request_id=\"abc status=200 level=INFO\""), "line[1]={}", lines[1]);
+  assert!(lines[2].ends_with(" request_id=\"a\\t\\\"b\\\"\\\\c\""), "line[2]={}", lines[2]);
+  assert!(lines[3].ends_with(" request_id=\"\""), "line[3]={}", lines[3]);
+
+  dispose(&ctx).await;
+}

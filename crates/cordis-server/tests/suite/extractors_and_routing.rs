@@ -987,3 +987,129 @@ async fn async_from_request_parts_composes_with_body_extractors_and_rejects() {
 
   dispose(&ctx).await;
 }
+
+#[tokio::test]
+async fn single_route_fallthrough_does_not_pollute_matched_route_or_params() {
+  type ResponseSnapshot = (u16, Option<String>, Option<String>, Option<String>);
+  type CheckEntry = (String, Option<String>);
+
+  async fn run_case(with_route_check: bool) {
+    let (ctx, srv) = in_mem(ServerConfig::default());
+    let sync_log: Arc<Mutex<Vec<ResponseSnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+    let async_log: Arc<Mutex<Vec<ResponseSnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+    let check_log: Arc<Mutex<Vec<CheckEntry>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let sl = Arc::clone(&sync_log);
+    srv
+      .on_response_sync(&ctx, move |req, info| {
+        sl.lock().unwrap().push((info.status(), info.matched_route().map(str::to_owned), req.matched_route().map(str::to_owned), req.param("id").map(str::to_owned)));
+      })
+      .unwrap();
+    let al = Arc::clone(&async_log);
+    srv
+      .on_response(&ctx, move |req, info| {
+        let al = Arc::clone(&al);
+        async move {
+          al.lock().unwrap().push((info.status(), info.matched_route().map(str::to_owned), req.matched_route().map(str::to_owned), req.param("id").map(str::to_owned)));
+        }
+      })
+      .unwrap();
+
+    if with_route_check {
+      let cl = Arc::clone(&check_log);
+      ctx
+        .on::<ServerRouteCheckEvent, _>(
+          move |p| {
+            cl.lock().unwrap().push((p.req.path().to_owned(), p.req.matched_route().map(str::to_owned)));
+            Ok((p.req.param("id") == Some("bailed")).then_some(true))
+          },
+          Default::default(),
+        )
+        .unwrap();
+    }
+
+    // Single route without fallback under /only/:id
+    srv
+      .get(
+        &ctx,
+        "/only/:id",
+        async_middleware(|req, res, _| async move {
+          assert_eq!(req.matched_route(), Some("/only/:id"));
+          match req.param("id") {
+            Some("fallthrough") => Ok(None),
+            Some("finalize") => {
+              res.text("finalized");
+              Ok(None)
+            }
+            Some("err") => Err(ServerError::bad_request("single-err")),
+            Some("panic") => panic!("single-panic"),
+            other => {
+              res.text(other.unwrap_or("-").to_owned());
+              Ok(None)
+            }
+          }
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    // Single route with a prefix fallback under /fb/:id
+    srv
+      .get(
+        &ctx,
+        "/fb/:id",
+        async_middleware(|req, _res, _| async move {
+          assert_eq!(req.matched_route(), Some("/fb/:id"));
+          assert_eq!(req.param("id"), Some("decline"));
+          Ok(None)
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+    srv
+      .prefix_fallback(
+        &ctx,
+        "/fb",
+        async_middleware(|req, res, _| async move {
+          assert_eq!(req.matched_route(), None);
+          assert_eq!(req.param("id"), None);
+          res.status(200).text("fb-handled");
+          Ok(None)
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    // 1. Fallthrough to 404 leaves matched_route and params unset.
+    assert_eq!(srv.inject(Request::get("/only/fallthrough")).await.status, 404);
+    // 2. Fallthrough to fallback handler leaves matched_route and params unset.
+    check_inject(&srv, Request::get("/fb/decline"), 200, "fb-handled").await;
+    // 3. Finalized Ok(None), Err, and panic still persist matched_route and params.
+    check_inject(&srv, Request::get("/only/finalize"), 200, "finalized").await;
+    assert_eq!(srv.inject(Request::get("/only/err")).await.status, 400);
+    assert_eq!(srv.inject(Request::get("/only/panic")).await.status, 500);
+    // 4. Bailed via ServerRouteCheckEvent (when enabled) also leaves matched_route unset.
+    if with_route_check {
+      assert_eq!(srv.inject(Request::get("/only/bailed")).await.status, 404);
+    }
+
+    let mut expected = vec![
+      (404, None, None, None),
+      (200, None, None, None),
+      (200, Some("/only/:id".into()), Some("/only/:id".into()), Some("finalize".into())),
+      (400, Some("/only/:id".into()), Some("/only/:id".into()), Some("err".into())),
+      (500, Some("/only/:id".into()), Some("/only/:id".into()), Some("panic".into())),
+    ];
+    if with_route_check {
+      expected.push((404, None, None, None));
+      assert!(check_log.lock().unwrap().iter().all(|(_, route)| route.is_none()), "route check must see matched_route=None: {:?}", *check_log.lock().unwrap());
+    }
+    assert_eq!(*sync_log.lock().unwrap(), expected, "with_route_check={with_route_check}");
+    assert_eq!(*async_log.lock().unwrap(), expected, "with_route_check={with_route_check}");
+
+    dispose(&ctx).await;
+  }
+
+  run_case(false).await;
+  run_case(true).await;
+}
