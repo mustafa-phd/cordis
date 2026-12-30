@@ -1,8 +1,9 @@
 #[cfg(feature = "json")]
 use cordis_package_sdk::wasi_http::Json;
-use cordis_package_sdk::wasi_http::{Extension, ExtractionRejection, Headers, Method, Path, Postcard, Request, Router, State, typed};
-#[cfg(feature = "std")]
-use cordis_package_sdk::wasi_http::{FORM_CONTENT_TYPE, Form, FromRequestParts, IntoResponse, MAX_URLENCODED_BYTES, Query, RequestParts, Response};
+use cordis_package_sdk::wasi_http::{
+  Extension, ExtractionRejection, FORM_CONTENT_TYPE, Form, FromRequestParts, Headers, IntoResponse, MAX_URLENCODED_BYTES, Method, Path, Postcard, Query, Request, RequestParts, Response, Router,
+  State, typed,
+};
 use cordis_package_sdk::{Deserialize, POSTCARD_CONTENT_TYPE, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,7 +23,6 @@ struct OrgUserParams {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct ItemId(u64);
 
-#[cfg(feature = "std")]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct SearchQuery {
   q: String,
@@ -30,7 +30,6 @@ struct SearchQuery {
   page: u32,
 }
 
-#[cfg(feature = "std")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct LoginForm {
   username: String,
@@ -100,7 +99,6 @@ fn typed_extractors_path_rejections_do_not_run_handler() {
   assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn typed_extractors_query_and_form() {
   let calls = Arc::new(AtomicUsize::new(0));
@@ -284,7 +282,6 @@ fn typed_extractors_postcard_headers_state_extension_and_combinators() {
   assert_eq!((fb.status_code(), fb.body_text().unwrap()), (404, "fallback:GET"));
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn typed_extractors_eight_arguments_and_custom_extractor() {
   struct BearerToken(String);
@@ -527,7 +524,6 @@ fn streaming_router_typed_handlers_verbs_streaming_body_and_rejections() {
   assert_eq!((fb.status_code(), fb.body_text().unwrap()), (404, "sfb:GET"));
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn streaming_router_typed_query_and_eight_extractors() {
   use cordis_package_sdk::wasi_http::{ResponseWriter, RouteParams, StreamingRequest, StreamingRouter};

@@ -3,9 +3,10 @@ mod path_de;
 
 #[cfg(feature = "json")]
 use super::Json;
-use super::{Extensions, HttpError, HttpHeaders, IntoErrorResponse, IntoResponse, Method, Request, Response, ResponseWriter, RouteParams, Scheme, StatefulRouteNext, StreamingRequest};
-#[cfg(feature = "std")]
-use super::{FORM_CONTENT_TYPE, urlencoded::validate_urlencoded_input};
+use super::{
+  Extensions, FORM_CONTENT_TYPE, HttpError, HttpHeaders, IntoErrorResponse, IntoResponse, Method, Request, Response, ResponseWriter, RouteParams, Scheme, StatefulRouteNext, StreamingRequest,
+  urlencoded::{from_urlencoded_bytes, from_urlencoded_bytes_unchecked, validate_urlencoded_input},
+};
 use alloc::{string::String, vec::Vec};
 use cordis_package_wasm::wire::{codec::decode, services::server::POSTCARD_CONTENT_TYPE};
 use core::{convert::Infallible, fmt, ops::Deref};
@@ -224,13 +225,11 @@ impl<S> FromRequest<S> for String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Path<T>(pub T);
 
-/// Extracts typed URL query parameters using `serde_urlencoded`.
-#[cfg(feature = "std")]
+/// Extracts typed URL query parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Query<T>(pub T);
 
-/// Extracts typed `application/x-www-form-urlencoded` request bodies using `serde_urlencoded`.
-#[cfg(feature = "std")]
+/// Extracts typed `application/x-www-form-urlencoded` request bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Form<T>(pub T);
 
@@ -318,18 +317,15 @@ impl<S, T: Clone + Send + Sync + 'static> FromRequestParts<S> for Extension<T> {
   }
 }
 
-#[cfg(feature = "std")]
 impl<S, T: DeserializeOwned> FromRequestParts<S> for Query<T> {
   type Rejection = ExtractionRejection;
   #[inline]
   fn from_request_parts(parts: &mut RequestParts, _state: &S) -> Result<Self, Self::Rejection> {
     let raw = parts.query().unwrap_or("");
-    validate_urlencoded_input(raw.as_bytes()).map_err(|_| ExtractionRejection::InvalidQuery)?;
-    serde_urlencoded::from_str(raw).map(Self).map_err(|_| ExtractionRejection::InvalidQuery)
+    from_urlencoded_bytes(raw.as_bytes()).map(Self).map_err(|_| ExtractionRejection::InvalidQuery)
   }
 }
 
-#[cfg(feature = "std")]
 impl<S, T: DeserializeOwned> FromRequest<S> for Form<T> {
   type Rejection = ExtractionRejection;
   #[inline]
@@ -338,7 +334,7 @@ impl<S, T: DeserializeOwned> FromRequest<S> for Form<T> {
       return Err(ExtractionRejection::UnsupportedMediaType);
     }
     validate_urlencoded_input(&req.body).map_err(|_| ExtractionRejection::InvalidForm)?;
-    serde_urlencoded::from_bytes(&req.body).map(Self).map_err(|_| ExtractionRejection::UnprocessableForm)
+    from_urlencoded_bytes_unchecked(&req.body).map(Self).map_err(|_| ExtractionRejection::UnprocessableForm)
   }
 }
 
