@@ -74,7 +74,8 @@ impl LocalFs {
     Self::default()
   }
   pub fn confined(root: impl Into<PathBuf>) -> Self {
-    Self { confined_root: Some(Arc::from(root.into().into_boxed_path())), ..Self::default() }
+    let root: Arc<Path> = Arc::from(root.into().into_boxed_path());
+    Self { roots: Arc::new(RootCache::new_pinned(Arc::clone(&root))), confined_root: Some(root), ..Self::default() }
   }
   pub fn with_max_watchers(mut self, max: usize) -> Self {
     self.max_watchers = Some(max);
@@ -157,9 +158,7 @@ fn remove_local_sync(e: &Path, t: bool, ctx: &OpContext, r: &RootCache, u: &Url,
   let st = target.run_io(false, false, u, Op::DirMut, false, |tg| tg.stat_raw(false))?;
   ensure_dir_stats(&st, t, u)?;
   target.run_io(false, false, u, Op::DirMut, false, |tg| tg.remove(st.entry_type == EntryType::Directory, recursive))?;
-  if let Some(rp) = ctx.primary_root().filter(|&rp| e == rp) {
-    r.remove(rp);
-  }
+  r.invalidate_path(e);
   Ok(())
 }
 

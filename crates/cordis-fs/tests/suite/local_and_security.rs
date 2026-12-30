@@ -3269,3 +3269,108 @@ async fn watcher_wait_ready_resolves_for_memory_local_error_and_dispose() {
   w_disp.dispose();
   assert!(h_disp.await.unwrap().unwrap_err().message.contains("disposed"));
 }
+
+#[tokio::test]
+async fn pinned_confined_local_fs_invalidates_on_root_and_ancestor_mutations() {
+  let parent = TestDir::new("pinned-conf-inval");
+  let outside = TestDir::new("pinned-conf-outside");
+  outside.write("data.txt", "outside-secret");
+  parent.write("anc/root/data.txt", "v1");
+
+  let root_path = parent.join("anc/root");
+  let data_url = parent.url("anc/root/data.txt");
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::new(LocalFs::confined(&root_path))).unwrap();
+
+  // Warm pinned fast path and verify repeated reads/stats plus in-root churn stay valid.
+  for _ in 0..8 {
+    assert_eq!(fs.stat(&data_url).await.unwrap().size, 2);
+    assert_eq!(fs.read_text(&data_url).await.unwrap(), "v1");
+  }
+  fs.write_file(parent.url("anc/root/ephemeral.txt"), "tmp").await.unwrap();
+  fs.remove(parent.url("anc/root/ephemeral.txt")).await.unwrap();
+  assert_eq!(fs.read_text(&data_url).await.unwrap(), "v1");
+
+  // External rename + replacement of confinement root invalidates pinned handle.
+  parent.write("anc/staging/data.txt", "v2-rotated");
+  std::fs::rename(&root_path, parent.join("anc/root_old")).unwrap();
+  std::fs::rename(parent.join("anc/staging"), &root_path).unwrap();
+  assert_eq!(fs.read_text(&data_url).await.unwrap(), "v2-rotated");
+
+  // External deletion of confinement root fails closed with NotFound.
+  std::fs::remove_dir_all(&root_path).unwrap();
+  assert_err!(fs.stat(&data_url).await, NotFound);
+  assert_err!(fs.read_text(&data_url).await, NotFound);
+
+  // External symlink swap of root and ancestor directory both fail closed with InterceptDenied.
+  #[cfg(unix)]
+  {
+    parent.write("anc/root/data.txt", "v3");
+    assert_eq!(fs.read_text(&data_url).await.unwrap(), "v3");
+    std::fs::remove_dir_all(&root_path).unwrap();
+    parent.symlink(outside.path(), "anc/root");
+    assert_err!(fs.stat(&data_url).await, InterceptDenied);
+    assert_err!(fs.read_text(&data_url).await, InterceptDenied);
+
+    std::fs::remove_file(&root_path).unwrap();
+    parent.write("anc/root/data.txt", "v4");
+    assert_eq!(fs.read_text(&data_url).await.unwrap(), "v4");
+    std::fs::rename(parent.join("anc"), parent.join("anc_moved")).unwrap();
+    parent.symlink(parent.join("anc_moved"), "anc");
+    assert_err!(fs.stat(&data_url).await, InterceptDenied);
+    assert_err!(fs.read_text(&data_url).await, InterceptDenied);
+  }
+
+  // In-process LocalFs remove/rename targeting an ancestor eagerly evicts cached roots.
+  let inproc = TestDir::new("inproc-ancestor-inval");
+  inproc.write("parent/child/f.txt", "ok");
+  let shared_local = Arc::new(LocalFs::new());
+  let shared_fs = Fs::new();
+  let _sg = shared_fs.mount("file:", shared_local.clone()).unwrap();
+  let cfs = shared_fs.with_intercept(FsIntercept::allow(inproc.url("parent/child/").as_str(), FsPermissionSet::ALL)).unwrap();
+  assert_eq!(cfs.read_text(inproc.url("parent/child/f.txt")).await.unwrap(), "ok");
+  assert_eq!(format!("{shared_local:?}"), "LocalFs { cached_roots: 1 }");
+  shared_fs.rename(inproc.url("parent"), inproc.url("parent_moved")).await.unwrap();
+  assert_eq!(format!("{shared_local:?}"), "LocalFs { cached_roots: 0 }");
+  assert_err!(cfs.stat(inproc.url("parent/child/f.txt")).await, NotFound);
+}
+
+#[tokio::test]
+async fn confined_root_handles_queue_overflow_burst_and_cleans_up_watches() {
+  // 1. Real inotify queue overflow burst (> max_queued_events) falls back cleanly to dir_is_live.
+  {
+    let base = TestDir::new("watcher-overflow-rotate");
+    let outside = TestDir::new("watcher-overflow-outside");
+    outside.write("secret.txt", "outside-secret");
+    base.write("root/target.txt", "before");
+    base.write("next/target.txt", "after");
+    let root = base.join("root");
+    let target_url = base.url("root/target.txt");
+    let fs = Fs::new();
+    let _g = fs.mount("file:", Arc::new(LocalFs::confined(&root))).unwrap();
+    assert_eq!(fs.read_text(&target_url).await.unwrap(), "before");
+
+    // Generate enough create+remove events to overflow the kernel inotify queue when small.
+    #[cfg(target_os = "linux")]
+    let burst: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events").ok().and_then(|s| s.trim().parse::<usize>().ok()).map_or(256, |cap| (cap / 2 + 64).min(9_000));
+    #[cfg(not(target_os = "linux"))]
+    let burst: usize = 256;
+
+    let churn_file = root.join("churn.tmp");
+    for _ in 0..burst {
+      std::fs::File::create(&churn_file).unwrap();
+      std::fs::remove_file(&churn_file).unwrap();
+    }
+    std::fs::rename(&root, base.join("root_old")).unwrap();
+    std::fs::rename(base.join("next"), &root).unwrap();
+    assert_eq!(fs.read_text(&target_url).await.unwrap(), "after");
+
+    #[cfg(unix)]
+    {
+      std::fs::remove_dir_all(&root).unwrap();
+      std::os::unix::fs::symlink(outside.path(), &root).unwrap();
+      assert_err!(fs.read_text(base.url("root/secret.txt")).await, InterceptDenied);
+      assert_err!(fs.stat(base.url("root/secret.txt")).await, InterceptDenied);
+    }
+  }
+}

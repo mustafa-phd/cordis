@@ -243,3 +243,88 @@ fn strace_confined_read_1k() {
   });
   let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-fs --bench fs_perf bench_confined_root_depth_and_small_read -- --ignored --nocapture --test-threads=1"]
+fn bench_confined_root_depth_and_small_read() {
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+  let base = PathBuf::from(format!("/tmp/cordis-fs-depth-bench-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&base);
+  let d3 = base.join("a/b/c");
+  let d10 = base.join("d1/d2/d3/d4/d5/d6/d7/d8/d9/d10");
+  std::fs::create_dir_all(&d3).expect("mkdir d3");
+  std::fs::create_dir_all(&d10).expect("mkdir d10");
+  let f3 = d3.join("target.txt");
+  let f10 = d10.join("target.txt");
+  std::fs::write(&f3, b"small-payload-1234").expect("write f3");
+  std::fs::write(&f10, b"small-payload-1234").expect("write f10");
+  let u3 = Url::from_file_path(&f3).expect("u3");
+  let u10 = Url::from_file_path(&f10).expect("u10");
+
+  let unconf = LocalFs::new();
+  let conf3 = LocalFs::confined(&d3);
+  let conf10 = LocalFs::confined(&d10);
+  let ctx = OpContext::unconfined();
+
+  rt.block_on(async {
+    let _ = unconf.stat(u3.clone(), true, &ctx).await.expect("warm u3");
+    let _ = conf3.stat(u3.clone(), true, &ctx).await.expect("warm c3");
+    let _ = unconf.stat(u10.clone(), true, &ctx).await.expect("warm u10");
+    let _ = conf10.stat(u10.clone(), true, &ctx).await.expect("warm c10");
+  });
+
+  let iters = 5_000usize;
+  let stat_d3_unconf = bench_ms(7, || {
+    rt.block_on(async {
+      for _ in 0..iters {
+        assert_eq!(unconf.stat(u3.clone(), true, &ctx).await.expect("u3").size, 18);
+      }
+    });
+  });
+  let stat_d3_conf = bench_ms(7, || {
+    rt.block_on(async {
+      for _ in 0..iters {
+        assert_eq!(conf3.stat(u3.clone(), true, &ctx).await.expect("c3").size, 18);
+      }
+    });
+  });
+  let stat_d10_unconf = bench_ms(7, || {
+    rt.block_on(async {
+      for _ in 0..iters {
+        assert_eq!(unconf.stat(u10.clone(), true, &ctx).await.expect("u10").size, 18);
+      }
+    });
+  });
+  let stat_d10_conf = bench_ms(7, || {
+    rt.block_on(async {
+      for _ in 0..iters {
+        assert_eq!(conf10.stat(u10.clone(), true, &ctx).await.expect("c10").size, 18);
+      }
+    });
+  });
+  let read_small_unconf = bench_ms(7, || {
+    rt.block_on(async {
+      for _ in 0..iters {
+        let rd = unconf.read(u3.clone(), ReadOptions::default(), &ctx).await.expect("ru3");
+        assert_eq!(collect_stream(rd.stream).await.expect("col").len(), 18);
+      }
+    });
+  });
+  let read_small_conf = bench_ms(7, || {
+    rt.block_on(async {
+      for _ in 0..iters {
+        let rd = conf3.read(u3.clone(), ReadOptions::default(), &ctx).await.expect("rc3");
+        assert_eq!(collect_stream(rd.stream).await.expect("col").len(), 18);
+      }
+    });
+  });
+
+  println!("stat_depth3_unconfined_us:  {:.3}", stat_d3_unconf * 1000.0 / iters as f64);
+  println!("stat_depth3_confined_us:    {:.3}", stat_d3_conf * 1000.0 / iters as f64);
+  println!("stat_depth10_unconfined_us: {:.3}", stat_d10_unconf * 1000.0 / iters as f64);
+  println!("stat_depth10_confined_us:   {:.3}", stat_d10_conf * 1000.0 / iters as f64);
+  println!("read_small_unconfined_us:   {:.3}", read_small_unconf * 1000.0 / iters as f64);
+  println!("read_small_confined_us:     {:.3}", read_small_conf * 1000.0 / iters as f64);
+
+  let _ = std::fs::remove_dir_all(&base);
+}
