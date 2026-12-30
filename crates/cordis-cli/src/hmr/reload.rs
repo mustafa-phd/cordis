@@ -86,7 +86,7 @@ impl WasmHmr {
   pub(crate) fn registered_paths(&self) -> Vec<PathBuf> {
     lock(&self.inner.plugins).keys().cloned().collect()
   }
-  #[cfg(any(feature = "builder", feature = "template"))]
+  #[cfg(feature = "template")]
   pub(crate) fn is_dir_watched(&self, canon_dir: &Path) -> bool {
     lock(&self.inner.watches).iter().any(|(_, root, _)| root.as_deref().is_some_and(|r| canon_dir.starts_with(r)))
   }

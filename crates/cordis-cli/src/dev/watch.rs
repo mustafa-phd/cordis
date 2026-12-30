@@ -32,23 +32,45 @@ pub(super) async fn sync_hmr_wasm_plugins_async(hmr: &WasmHmr, include: &Include
   let plugins_b = plugins.clone();
   _ = tokio::task::spawn_blocking(move || sync_hmr_wasm_plugins(&hmr_b, &plugins_b)).await;
   let raw_dirs: Vec<PathBuf> = extra_dirs.iter().cloned().chain(plugins.all().into_iter().filter_map(|p| non_empty_parent(&p.path).map(Path::to_path_buf))).collect();
-  let false = raw_dirs.is_empty() else { return };
-  let mut candidates: Vec<PathBuf> = tokio::task::spawn_blocking(move || raw_dirs.into_iter().filter_map(|d| std::fs::canonicalize(&d).ok()).collect()).await.unwrap_or_default();
+  let mut candidates: Vec<PathBuf> =
+    if raw_dirs.is_empty() { Vec::new() } else { tokio::task::spawn_blocking(move || raw_dirs.into_iter().filter_map(|d| std::fs::canonicalize(&d).ok()).collect()).await.unwrap_or_default() };
   candidates.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
+  candidates.dedup();
+  #[cfg(feature = "template")]
+  let children: Vec<_> = include.children().into_iter().map(|(_, f)| f).collect();
+  #[cfg(feature = "template")]
+  let mut attached = HashSet::new();
+  #[cfg(feature = "template")]
+  let mut attach_children = |watcher: &Arc<cordis_fs::Watcher>| {
+    if attached.insert(Arc::as_ptr(watcher) as usize) {
+      let _ = hmr.attach_child_template_watchers(watcher, children.iter().cloned());
+    }
+  };
   let mut watched = HashSet::with_capacity(candidates.len());
   for dir in candidates {
-    if !hmr.is_dir_watched(&dir)
+    let mut ready = hmr.wait_covering_watchers_ready(&dir).await;
+    if ready.is_empty()
       && !dir.ancestors().any(|a| watched.contains(a))
       && let Ok(url) = Url::from_directory_path(&dir)
       && let Ok(watcher) = hmr.watch_dir_async(fs, url).await
     {
+      ready.push(watcher);
+    }
+    if !ready.is_empty() {
       #[cfg(feature = "template")]
-      let _ = hmr.attach_child_template_watchers(&watcher, include.children().into_iter().map(|(_, f)| f));
-      #[cfg(not(feature = "template"))]
-      let _ = watcher;
+      for watcher in &ready {
+        attach_children(watcher);
+      }
       watched.insert(dir);
     }
   }
+  let all_ready = hmr.wait_watchers_ready().await;
+  #[cfg(feature = "template")]
+  for watcher in &all_ready {
+    attach_children(watcher);
+  }
+  #[cfg(not(feature = "template"))]
+  let _ = all_ready;
 }
 fn is_routable_lan_ip(ip: std::net::IpAddr) -> bool {
   match ip {
