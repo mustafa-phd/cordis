@@ -158,8 +158,8 @@ impl HubWorker {
   }
   fn remove_subscriber(&mut self, id: u64) {
     let Some(loc) = self.by_id.remove(&id) else { return };
-    if let Some(bucket) = self.by_root.get_mut(&loc.root) {
-      bucket.swap_remove(loc.recursive, loc.idx, |moved, new_idx| {
+    let removed = if let Some(bucket) = self.by_root.get_mut(&loc.root) {
+      let removed = bucket.swap_remove(loc.recursive, loc.idx, |moved, new_idx| {
         if let Some(moved_loc) = self.by_id.get_mut(&moved.id) {
           moved_loc.idx = new_idx;
         }
@@ -167,8 +167,14 @@ impl HubWorker {
       if bucket.is_empty() {
         self.by_root.remove(&loc.root);
       }
-    }
+      removed
+    } else {
+      None
+    };
     self.remove_os_watch(&loc.root, loc.recursive);
+    if let Some(sub) = removed {
+      LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
+    }
   }
   fn drain_control(&mut self) {
     let regs = std::mem::take(&mut *lock(&self.pending_registers));
@@ -375,6 +381,9 @@ impl HubWorker {
       if overflow_flag.swap(false, Ordering::AcqRel) {
         let state = std::mem::take(&mut *lock(&overflow_state));
         self.emit_overflow(state);
+        if self.shutdown.load(Ordering::Acquire) {
+          break;
+        }
       }
       let mut first = match self.next_due() {
         None => match rx.recv() {

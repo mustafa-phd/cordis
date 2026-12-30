@@ -461,3 +461,121 @@ async fn confined_root_falls_back_to_dir_is_live_when_inotify_quota_exhausted() 
   let after = count_inotify_watches();
   assert!(after <= before, "expected deterministic watch cleanup after dropping exhausted holders (before={before}, after={after})");
 }
+
+#[cfg(target_os = "linux")]
+async fn wait_for_watcher_threads(expected: usize) {
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while count_watcher_threads() != expected {
+    assert!(tokio::time::Instant::now() < deadline, "timed out waiting for cordis-fs-watcher thread count to reach {expected} (current={})", count_watcher_threads());
+    tokio::task::yield_now().await;
+  }
+}
+
+async fn wait_watcher_ready(watcher: &Arc<Watcher>) {
+  if !watcher.is_ready() {
+    let (rtx, rrx) = oneshot::channel();
+    let rtx = std::sync::Mutex::new(Some(rtx));
+    let _runsub = watcher.on_ready(move || {
+      if let Some(tx) = rtx.lock().unwrap().take() {
+        let _ = tx.send(());
+      }
+    });
+    if !watcher.is_ready() {
+      tokio::time::timeout(Duration::from_secs(5), rrx).await.expect("watcher did not become ready").unwrap();
+    }
+  }
+}
+
+#[tokio::test]
+async fn pruning_dead_subscriber_releases_active_hub_count_and_exits_watcher_thread() {
+  let _test_guard = HUB_TEST_LOCK.lock().await;
+  struct DropNotify(Option<oneshot::Sender<()>>);
+  impl Drop for DropNotify {
+    fn drop(&mut self) {
+      if let Some(tx) = self.0.take() {
+        let _ = tx.send(());
+      }
+    }
+  }
+
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+
+  let dir = TempDir::new_canonical("fs-hub-pruned-exit");
+  let root_url = dir_url(&dir, "");
+
+  // 1. Drop WatchDisposer uninvoked, drop Watcher, trigger an event to prune the dead subscriber,
+  //    and verify the cordis-fs-watcher thread exits cleanly.
+  let (pruned_tx, pruned_rx) = oneshot::channel();
+  let guard = Arc::new(DropNotify(Some(pruned_tx)));
+  let watcher = Arc::new(Watcher::new(
+    root_url.clone(),
+    WatchOptions {
+      debounce_ms: Some(10),
+      filter: Some(WatchFilter::Predicate(Arc::new(move |_, _| {
+        let _keep = &guard;
+        true
+      }))),
+      recursive: false,
+    },
+  ));
+  let disposer = cordis_fs::local::watcher::watch_path(Arc::clone(&watcher), dir.path().to_path_buf()).unwrap();
+  wait_watcher_ready(&watcher).await;
+
+  #[cfg(target_os = "linux")]
+  assert_eq!(count_watcher_threads(), 1, "expected 1 cordis-fs-watcher thread while watch is active");
+
+  drop(disposer);
+  drop(watcher);
+  dir.write_file("prune.txt", "trigger");
+
+  tokio::time::timeout(Duration::from_secs(5), pruned_rx).await.expect("dead subscriber was not pruned").unwrap();
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+
+  // 2. Verify a subsequent watch starts cleanly on a fresh hub thread and receives events.
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let mut next = WatchHarness::start(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  #[cfg(target_os = "linux")]
+  assert_eq!(count_watcher_threads(), 1, "expected 1 cordis-fs-watcher thread after restarting hub");
+  dir.write_file("after_restart.txt", "ok");
+  next.expect(WatchEventKind::Create, "/after_restart.txt").await;
+  next.dispose();
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+
+  // 3. Verify invoking a stale WatchDisposer after dead-subscriber pruning is idempotent and
+  //    does not decrement the active count of a newly started hub epoch.
+  let (pruned2_tx, pruned2_rx) = oneshot::channel();
+  let guard2 = Arc::new(DropNotify(Some(pruned2_tx)));
+  let watcher2 = Arc::new(Watcher::new(
+    root_url.clone(),
+    WatchOptions {
+      debounce_ms: Some(10),
+      filter: Some(WatchFilter::Predicate(Arc::new(move |_, _| {
+        let _keep = &guard2;
+        true
+      }))),
+      recursive: false,
+    },
+  ));
+  let stale_disposer = cordis_fs::local::watcher::watch_path(Arc::clone(&watcher2), dir.path().to_path_buf()).unwrap();
+  wait_watcher_ready(&watcher2).await;
+  drop(watcher2);
+  dir.write_file("prune2.txt", "trigger");
+
+  tokio::time::timeout(Duration::from_secs(5), pruned2_rx).await.expect("second dead subscriber was not pruned").unwrap();
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+
+  let mut active = WatchHarness::start(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  stale_disposer();
+  #[cfg(target_os = "linux")]
+  assert_eq!(count_watcher_threads(), 1, "invoking stale disposer must not shut down active hub");
+  dir.write_file("after_stale_dispose.txt", "ok");
+  active.expect(WatchEventKind::Create, "/after_stale_dispose.txt").await;
+  active.dispose();
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+}
