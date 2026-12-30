@@ -1,7 +1,11 @@
 use super::file::FileState;
 use std::cell::Cell;
 use std::io::{self, BufWriter, Write};
-use std::sync::{Condvar, LazyLock, OnceLock, atomic::AtomicUsize, mpsc as std_mpsc};
+use std::sync::{
+  Condvar, LazyLock, OnceLock,
+  atomic::{AtomicUsize, fence},
+  mpsc as std_mpsc,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -42,6 +46,11 @@ struct ShardState {
   queued_bytes: u64,
   last_tag: usize,
 }
+#[derive(Default)]
+struct Shard {
+  avail: AtomicU64,
+  state: Mutex<ShardState>,
+}
 fn disconnected_err() -> io::Error {
   io::Error::new(io::ErrorKind::BrokenPipe, STATIC_ERRS[3])
 }
@@ -75,30 +84,100 @@ impl ParkState {
 }
 #[derive(Default)]
 struct SharedQueue {
-  cap: u64,
   max_bytes: u64,
+  batch_items: u64,
+  batch_bytes: u64,
   shard_arena_cap: usize,
-  used: CachePadded<AtomicU64>,
+  global_avail: CachePadded<AtomicU64>,
   non_empty_mask: CachePadded<AtomicU64>,
   worker_sleeping: CachePadded<AtomicBool>,
   waiters_full: CachePadded<AtomicUsize>,
   closed: AtomicBool,
   urgent: AtomicBool,
-  shards: [CachePadded<Mutex<ShardState>>; QUEUE_SHARDS],
+  shards: [CachePadded<Shard>; QUEUE_SHARDS],
   park: Mutex<ParkState>,
   not_empty: Condvar,
   not_full: Condvar,
 }
 impl SharedQueue {
-  fn can_fit(&self, cur: u64, charged: u64) -> bool {
-    charged <= self.max_bytes && (cur >> ITEMS_SHIFT) < self.cap && (cur & BYTES_MASK) + charged <= self.max_bytes
-  }
-  fn release_budget(&self, items: u64, bytes: u64) {
-    self.used.0.fetch_sub((items << ITEMS_SHIFT) | bytes, Ordering::SeqCst);
-    if self.waiters_full.0.load(Ordering::SeqCst) > 0 {
-      let _g = lock(&self.park);
-      self.not_full.notify_all();
+  #[inline]
+  fn has_budget(&self, shard_idx: usize) -> bool {
+    let local = self.shards[shard_idx].0.avail.load(Ordering::Relaxed);
+    let (items, bytes) = (local >> ITEMS_SHIFT, local & BYTES_MASK);
+    if items > 0 && bytes > 0 {
+      return true;
     }
+    let g = self.global_avail.0.load(Ordering::Relaxed);
+    (items | (g >> ITEMS_SHIFT)) > 0 && (bytes | (g & BYTES_MASK)) > 0
+  }
+  #[inline]
+  fn try_take_local(&self, shard_idx: usize, charged: u64) -> bool {
+    let need = (1u64 << ITEMS_SHIFT) | charged;
+    self.shards[shard_idx].0.avail.try_update(Ordering::Relaxed, Ordering::Relaxed, |av| ((av >> ITEMS_SHIFT) >= 1 && (av & BYTES_MASK) >= charged).then(|| av - need)).is_ok()
+  }
+  fn pull_from_global(&self, shard_idx: usize, charged: u64) -> bool {
+    let local = self.shards[shard_idx].0.avail.load(Ordering::Relaxed);
+    let want_items = if (local >> ITEMS_SHIFT) < 1 { self.batch_items } else { 0 };
+    let local_bytes = local & BYTES_MASK;
+    let want_bytes = if local_bytes < charged { self.batch_bytes.max(charged - local_bytes) } else { 0 };
+    if want_items == 0 && want_bytes == 0 {
+      return true;
+    }
+    let mut taken = 0u64;
+    let _ = self.global_avail.0.try_update(Ordering::Relaxed, Ordering::Relaxed, |g| {
+      let t = ((g >> ITEMS_SHIFT).min(want_items) << ITEMS_SHIFT) | (g & BYTES_MASK).min(want_bytes);
+      if t == 0 {
+        return None;
+      }
+      taken = t;
+      Some(g - t)
+    });
+    if taken != 0 {
+      self.shards[shard_idx].0.avail.fetch_add(taken, Ordering::Relaxed);
+      true
+    } else {
+      false
+    }
+  }
+  fn reclaim_to_global(&self, skip_idx: usize) {
+    let mut reclaimed = 0u64;
+    for (j, shard) in self.shards.iter().enumerate() {
+      if j != skip_idx && shard.0.avail.load(Ordering::Relaxed) != 0 {
+        reclaimed += shard.0.avail.swap(0, Ordering::Relaxed);
+      }
+    }
+    if reclaimed != 0 {
+      self.global_avail.0.fetch_add(reclaimed, Ordering::Relaxed);
+    }
+  }
+  #[inline]
+  fn try_acquire(&self, shard_idx: usize, charged: u64, allow_reclaim: bool) -> bool {
+    self.try_take_local(shard_idx, charged) || self.try_acquire_slow(shard_idx, charged, allow_reclaim)
+  }
+  #[cold]
+  fn try_acquire_slow(&self, shard_idx: usize, charged: u64, allow_reclaim: bool) -> bool {
+    if self.pull_from_global(shard_idx, charged) && self.try_take_local(shard_idx, charged) {
+      return true;
+    }
+    if !allow_reclaim {
+      return false;
+    }
+    self.reclaim_to_global(shard_idx);
+    self.pull_from_global(shard_idx, charged) && self.try_take_local(shard_idx, charged)
+  }
+  fn release_budget(&self, shard_idx: usize, items: u64, bytes: u64) {
+    let delta = (items << ITEMS_SHIFT) | bytes;
+    if self.waiters_full.0.load(Ordering::Relaxed) == 0 {
+      self.shards[shard_idx].0.avail.fetch_add(delta, Ordering::Release);
+      fence(Ordering::SeqCst);
+      if self.waiters_full.0.load(Ordering::Relaxed) == 0 {
+        return;
+      }
+    } else {
+      self.global_avail.0.fetch_add(delta, Ordering::Release);
+    }
+    let _g = lock(&self.park);
+    self.not_full.notify_all();
   }
 }
 struct SendCtx<'a>(BackpressureMode, &'a AtomicU64, &'a Arc<ErrorSlot>, u8, Option<&'a AtomicU8>, bool);
@@ -206,8 +285,9 @@ struct WorkerHandle {
 impl WorkerHandle {
   fn spawn(name: &str, cap: usize, max_bytes: usize, mut sink: Sink) -> Result<Self, String> {
     let (cap, max_bytes) = ((cap.max(1) as u64).min((1u64 << 24) - 1), (max_bytes.max(1) as u64).min(BYTES_MASK));
+    let (batch_items, batch_bytes) = ((cap / QUEUE_SHARDS as u64).max(1), (max_bytes / QUEUE_SHARDS as u64).max(1));
     let shard_arena_cap = (max_bytes as usize).min(256 * 1024);
-    let q = Arc::new(SharedQueue { cap, max_bytes, shard_arena_cap, ..SharedQueue::default() });
+    let q = Arc::new(SharedQueue { max_bytes, batch_items, batch_bytes, shard_arena_cap, global_avail: CachePadded(AtomicU64::new((cap << ITEMS_SHIFT) | max_bytes)), ..SharedQueue::default() });
     let wq = Arc::clone(&q);
     let handle = thread::Builder::new()
       .name(name.to_owned())
@@ -234,6 +314,7 @@ impl WorkerHandle {
                 wq.worker_sleeping.0.store(false, Ordering::Relaxed);
                 break;
               }
+              wq.reclaim_to_global(usize::MAX);
               let timed_out = if let Some(rem) = dirty_since.map(|s| WORKER_FLUSH_INTERVAL.saturating_sub(s.elapsed())) {
                 rem.is_zero() || {
                   let (np, res) = wq.not_empty.wait_timeout(p, rem).unwrap_or_else(|e| e.into_inner());
@@ -257,7 +338,7 @@ impl WorkerHandle {
             let idx = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let (batch_items, batch_bytes) = {
-              let mut s = lock(&wq.shards[idx].0);
+              let mut s = lock(&wq.shards[idx].0.state);
               if s.queue.is_empty() {
                 continue;
               }
@@ -300,10 +381,11 @@ impl WorkerHandle {
             }
             drop(drain);
             local_bytes.clear();
-            wq.release_budget(batch_items, batch_bytes);
+            wq.release_budget(idx, batch_items, batch_bytes);
           }
           if !flushes.is_empty() {
             sink.flush(true);
+            wq.reclaim_to_global(usize::MAX);
             (dirty_since, writes_since_check) = (None, 0);
             flushes.drain(..).for_each(|ack| _ = ack.send(()));
           }
@@ -333,11 +415,9 @@ impl WorkerHandle {
     if ctx.is_closed(&self.q) {
       return ctx.fail(true);
     }
-    if ctx.0 == BackpressureMode::Lossy {
-      let cur = self.q.used.0.load(Ordering::Relaxed);
-      if (cur >> ITEMS_SHIFT) >= self.q.cap || (cur & BYTES_MASK) >= self.q.max_bytes {
-        return ctx.drop_lossy();
-      }
+    let shard_idx = producer_shard_idx();
+    if ctx.0 == BackpressureMode::Lossy && !self.q.has_budget(shard_idx) {
+      return ctx.drop_lossy();
     }
     with_encoded_record(opts, msg, |bytes| {
       let (err_gen, len, ts) = ((ctx.2.state.0.load(Ordering::Relaxed) >> 32) as u32, bytes.len(), msg.ts);
@@ -345,7 +425,7 @@ impl WorkerHandle {
       if charged > self.q.max_bytes {
         return ctx.drop_lossy();
       }
-      while self.q.used.0.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| self.q.can_fit(cur, charged).then_some(cur + ((1u64 << ITEMS_SHIFT) | charged))).is_err() {
+      if !self.q.try_acquire(shard_idx, charged, block || charged > self.q.batch_bytes) {
         if ctx.is_closed(&self.q) {
           return ctx.fail(true);
         }
@@ -353,20 +433,30 @@ impl WorkerHandle {
           return ctx.drop_lossy();
         }
         let mut p = lock(&self.q.park);
-        self.q.waiters_full.0.fetch_add(1, Ordering::SeqCst);
-        while !ctx.is_closed(&self.q) && !self.q.can_fit(self.q.used.0.load(Ordering::SeqCst), charged) {
+        self.q.waiters_full.0.fetch_add(1, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        let acquired = loop {
+          if ctx.is_closed(&self.q) {
+            break false;
+          }
+          if self.q.try_acquire(shard_idx, charged, true) {
+            break true;
+          }
           self.q.urgent.store(true, Ordering::Release);
           self.q.not_empty.notify_one();
           p = self.q.not_full.wait(p).unwrap_or_else(|e| e.into_inner());
+        };
+        self.q.waiters_full.0.fetch_sub(1, Ordering::Relaxed);
+        drop(p);
+        if !acquired {
+          return ctx.fail(true);
         }
-        self.q.waiters_full.0.fetch_sub(1, Ordering::SeqCst);
       }
-      let shard_idx = producer_shard_idx();
       let wake = {
-        let mut s = lock(&self.q.shards[shard_idx].0);
+        let mut s = lock(&self.q.shards[shard_idx].0.state);
         if ctx.is_closed(&self.q) {
           drop(s);
-          self.q.release_budget(1, charged);
+          self.q.release_budget(shard_idx, 1, charged);
           return ctx.fail(true);
         }
         let (was_empty, s) = (s.queue.is_empty(), &mut *s);

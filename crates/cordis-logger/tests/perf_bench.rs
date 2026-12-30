@@ -516,3 +516,65 @@ fn run_exporter_scaling_benchmarks() {
     exp.shutdown();
   }
 }
+
+#[test]
+#[ignore = "SharedQueue multi-threaded scaling benchmark; run with cargo test --release --all-features -p cordis-logger --test perf_bench bench_shared_queue_mt_scaling -- --ignored --nocapture"]
+fn bench_shared_queue_mt_scaling() {
+  use cordis_logger::WriterExporter;
+
+  let msg = ascii_msg();
+  let formats: &[(&str, OutputFormat)] = &[
+    ("pretty", OutputFormat::Pretty),
+    #[cfg(feature = "json")]
+    ("json", OutputFormat::Json),
+  ];
+
+  for &(fmt_name, fmt) in formats {
+    for (mode_name, mode) in [("Lossy", BackpressureMode::Lossy), ("Block", BackpressureMode::Block)] {
+      println!("\n=== SharedQueue WriterExporter ({fmt_name}, {mode_name}) ===");
+      for &threads in &[1usize, 2, 4, 8] {
+        let per_thread = 100_000usize;
+        let exp = Arc::new(WriterExporter::with_config(std::io::sink(), ExporterConfig::new().with_format(fmt).with_backpressure(mode)));
+        let _ = exp.export_shared(&msg);
+        exp.flush();
+
+        let barrier = Arc::new(Barrier::new(threads));
+        let start_barrier = Arc::new(Barrier::new(threads + 1));
+        let end_barrier = Arc::new(Barrier::new(threads + 1));
+        let handles: Vec<_> = (0..threads)
+          .map(|_| {
+            let (exp, msg, b, sb, eb) = (Arc::clone(&exp), Arc::clone(&msg), Arc::clone(&barrier), Arc::clone(&start_barrier), Arc::clone(&end_barrier));
+            std::thread::spawn(move || {
+              b.wait();
+              sb.wait();
+              for _ in 0..per_thread {
+                let _ = exp.export_shared(&msg);
+              }
+              eb.wait();
+            })
+          })
+          .collect();
+
+        start_barrier.wait();
+        let t0 = Instant::now();
+        end_barrier.wait();
+        let prod_elapsed = t0.elapsed();
+        exp.flush();
+        let total_elapsed = t0.elapsed();
+        for h in handles {
+          h.join().unwrap();
+        }
+        let total_ops = (threads * per_thread) as f64;
+        let drops = exp.dropped_count();
+        let drop_pct = (drops as f64) * 100.0 / total_ops;
+        println!(
+          "sq_{fmt_name:<6}_{mode_name:<5} {threads}T: {:>6.2} M rec/s (enqueue) | {:>6.2} M rec/s (incl flush) | drops={drops:>6}/{:.0} ({drop_pct:>5.2}%)",
+          total_ops / prod_elapsed.as_secs_f64() / 1e6,
+          total_ops / total_elapsed.as_secs_f64() / 1e6,
+          total_ops
+        );
+        exp.shutdown();
+      }
+    }
+  }
+}
