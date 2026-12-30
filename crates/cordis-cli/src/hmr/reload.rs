@@ -214,15 +214,25 @@ impl WasmHmr {
     Ok(self.finish_watch_dir(fs.watch_with(input, self.watch_dir_options()).map_err(HmrError::Fs)?, root))
   }
   pub async fn watch_dir_async(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
+    struct PendingWatcherGuard {
+      watcher: Arc<Watcher>,
+      disarmed: bool,
+    }
+    impl Drop for PendingWatcherGuard {
+      fn drop(&mut self) {
+        if !self.disarmed {
+          self.watcher.dispose();
+        }
+      }
+    }
     #[cfg(feature = "template")]
     self.record_watch_fs(fs);
     let input = dir.into();
     let root = if let Some(p) = Self::resolve_file_root(fs, &input) { tokio::task::spawn_blocking(move || Self::canon(&p)).await.ok() } else { None };
-    let watcher = self.finish_watch_dir(fs.watch_async_with(input, self.watch_dir_options()).await.map_err(HmrError::Fs)?, root);
-    if let Err(err) = watcher.wait_ready().await {
-      watcher.dispose();
-      return Err(HmrError::Fs(err));
-    }
+    let mut pending = PendingWatcherGuard { watcher: fs.watch_async_with(input, self.watch_dir_options()).await.map_err(HmrError::Fs)?, disarmed: false };
+    pending.watcher.wait_ready().await.map_err(HmrError::Fs)?;
+    let watcher = self.finish_watch_dir(Arc::clone(&pending.watcher), root);
+    pending.disarmed = true;
     Ok(watcher)
   }
   pub async fn reload_path(&self, path: impl AsRef<Path>) -> ReloadEvent {
