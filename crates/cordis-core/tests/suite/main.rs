@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod bench_r2;
+mod core_insights;
 mod dx;
 mod events;
 mod introspection_and_perf;

@@ -162,7 +162,7 @@ impl Context {
     let scope = &self.inner.scope;
     let mut args = Some((payload, inner));
     let built = EVENT_TLS.with(|tls| {
-      bus.try_fast_snap_tls(tls, shard_idx, nh, E::NAME, TRACE_ACTIVE_BIT, None, (), |snap, ()| {
+      bus.try_fast_snap_tls::<E, _, _>(tls, shard_idx, nh, TRACE_ACTIVE_BIT, None, (), |snap, ()| {
         let fast = snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>()).ok_or(())?;
         let (payload, inner) = args.take().ok_or(())?;
         match fast {

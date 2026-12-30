@@ -14,7 +14,7 @@ use std::{
   fmt,
   panic::AssertUnwindSafe,
   sync::{
-    Arc, Weak,
+    Arc,
     atomic::{AtomicU64, Ordering},
   },
 };
@@ -66,7 +66,7 @@ fn run_unscoped_sync_resume<F, E: fmt::Display>(
 }
 
 #[inline(always)]
-fn run_unscoped_sync_loop<const CHUNK8: bool, F, E: fmt::Display>(
+fn run_unscoped_sync_loop<F, E: fmt::Display>(
   name: &'static str, snap_disp_ep: u64, entries: &[Arc<HookEntry>], disp_ep: &AtomicU64, fns: &[F], mut call: impl FnMut(&F) -> Option<E>,
 ) -> Result<usize, Box<AggregateError>> {
   let (snap_ep, mut next_i, mut skipped, mut errs): (u64, usize, usize, Option<Box<ErrList>>) = (snap_disp_ep & DISPOSE_EPOCH_MASK, 0, 0, None);
@@ -78,39 +78,13 @@ fn run_unscoped_sync_loop<const CHUNK8: bool, F, E: fmt::Display>(
       if let Some(err) = call(first) {
         EventBus::push_err(&mut errs, err);
       }
-      if CHUNK8 {
-        let mut idx = 1usize;
-        let (chunks, rem) = rest.as_chunks::<8>();
-        for chunk in chunks {
-          for (off, f) in chunk.iter().enumerate() {
-            let cur = idx.wrapping_add(off);
-            progress.next = cur.wrapping_add(1);
-            if disp_ep.load(Ordering::Relaxed) != ep && !EventBus::check_entry_alive_cold(entries, cur) {
-              skipped = skipped.wrapping_add(1);
-            } else if let Some(err) = call(f) {
-              EventBus::push_err(&mut errs, err);
-            }
-          }
-          idx = idx.wrapping_add(8);
-        }
-        for f in rem {
-          progress.next = idx.wrapping_add(1);
-          if disp_ep.load(Ordering::Relaxed) != ep && !EventBus::check_entry_alive_cold(entries, idx) {
-            skipped = skipped.wrapping_add(1);
-          } else if let Some(err) = call(f) {
-            EventBus::push_err(&mut errs, err);
-          }
-          idx = idx.wrapping_add(1);
-        }
-      } else {
-        for (off, f) in rest.iter().enumerate() {
-          let idx = off.wrapping_add(1);
-          progress.next = idx.wrapping_add(1);
-          if disp_ep.load(Ordering::Relaxed) != ep && !EventBus::check_entry_alive_cold(entries, idx) {
-            skipped = skipped.wrapping_add(1);
-          } else if let Some(err) = call(f) {
-            EventBus::push_err(&mut errs, err);
-          }
+      for (off, f) in rest.iter().enumerate() {
+        let idx = off.wrapping_add(1);
+        progress.next = idx.wrapping_add(1);
+        if disp_ep.load(Ordering::Relaxed) != ep && !EventBus::check_entry_alive_cold(entries, idx) {
+          skipped = skipped.wrapping_add(1);
+        } else if let Some(err) = call(f) {
+          EventBus::push_err(&mut errs, err);
         }
       }
     }
@@ -168,7 +142,7 @@ struct MonoSyncBatch<P, O, F> {
 }
 impl<P: 'static, O: 'static, F: Fn(&P) -> Result<O, CoreError> + Send + Sync + 'static> SyncBatch<P> for MonoSyncBatch<P, O, F> {
   fn run_unscoped(&self, name: &'static str, snap_disp_ep: u64, entries: &[Arc<HookEntry>], disp_ep: &AtomicU64, payload: &P) -> Result<usize, Box<AggregateError>> {
-    run_unscoped_sync_loop::<true, _, _>(name, snap_disp_ep, entries, disp_ep, &self.fns, |f| (f.0)(payload).err())
+    run_unscoped_sync_loop(name, snap_disp_ep, entries, disp_ep, &self.fns, |f| (f.0)(payload).err())
   }
   fn run_auto(&self, ctx: FastDispatchCtx<'_>, payload: &P) -> Result<usize, Box<AggregateError>> {
     EventBus::run_fast_auto::<false, P, _, _>(ctx, &self.fns, &mut (), |h, _| h.allows_payload(payload), |f, _| Context::err_to_msg((f.0)(payload)), |_| false)
@@ -401,7 +375,7 @@ impl EventBus {
   fn run_fast_sync_unscoped<P: 'static>(
     name: &'static str, snap_disp_ep: u64, entries: &[Arc<HookEntry>], disp_ep: &AtomicU64, fns: &[TypedSyncEmit<P>], payload: &P,
   ) -> Result<usize, Box<AggregateError>> {
-    run_unscoped_sync_loop::<false, _, _>(name, snap_disp_ep, entries, disp_ep, fns, |f| f.call(payload))
+    run_unscoped_sync_loop(name, snap_disp_ep, entries, disp_ep, fns, |f| f.call(payload))
   }
   #[inline(never)]
   fn run_fast_many<const SCOPED: bool, const STOPPABLE: bool, P: 'static, F, S>(
@@ -421,38 +395,21 @@ impl EventBus {
     while next_i < len && (!STOPPABLE || !stopped(state)) {
       let start = next_i;
       let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        if !SCOPED && !is_err_rep {
-          for (off, f) in fns[start..len].iter().enumerate() {
-            let idx = start.wrapping_add(off);
-            next_i = idx.wrapping_add(1);
-            if bus_disp_ep.load(Ordering::Relaxed) != snap_disp_ep && !Self::check_entry_alive_cold(&snap.entries, idx) {
-              skipped = skipped.wrapping_add(1);
-              continue;
-            }
-            if let Some(err) = call(f, state) {
-              Self::push_err(&mut errs, err);
-            }
-            if STOPPABLE && stopped(state) {
-              return;
-            }
+        for (off, f) in fns[start..len].iter().enumerate() {
+          let idx = start.wrapping_add(off);
+          next_i = idx.wrapping_add(1);
+          if (SCOPED && !scope_tag_matches(scopes[idx], target_scope))
+            || (is_err_rep && !allows(&snap.entries[idx], state))
+            || (bus_disp_ep.load(Ordering::Relaxed) != snap_disp_ep && !Self::check_entry_alive_cold(&snap.entries, idx))
+          {
+            skipped = skipped.wrapping_add(1);
+            continue;
           }
-        } else {
-          for (off, f) in fns[start..len].iter().enumerate() {
-            let idx = start.wrapping_add(off);
-            next_i = idx.wrapping_add(1);
-            if (SCOPED && !scope_tag_matches(scopes[idx], target_scope))
-              || (is_err_rep && !allows(&snap.entries[idx], state))
-              || (bus_disp_ep.load(Ordering::Relaxed) != snap_disp_ep && !Self::check_entry_alive_cold(&snap.entries, idx))
-            {
-              skipped = skipped.wrapping_add(1);
-              continue;
-            }
-            if let Some(err) = call(f, state) {
-              Self::push_err(&mut errs, err);
-            }
-            if STOPPABLE && stopped(state) {
-              return;
-            }
+          if let Some(err) = call(f, state) {
+            Self::push_err(&mut errs, err);
+          }
+          if STOPPABLE && stopped(state) {
+            return;
           }
         }
       }));
@@ -484,14 +441,8 @@ impl EventBus {
     let shard_idx = Self::shard_idx(nh);
     let shard = &self.shards[shard_idx];
     let scope = &ctx.inner.scope;
-    EVENT_TLS.with(|tls| {
-      let prev = tls.depth.get();
-      if prev >= MAX_SYNC_EMIT_DEPTH {
-        return Err(Self::make_agg_err(E::NAME, vec![SyncDepthGuard::depth_err(E::NAME)]));
-      }
-      tls.depth.set(prev.wrapping_add(1));
-      let _reset = ResetDepth(&tls.depth, prev);
-      match self.try_fast_snap_tls(tls, shard_idx, nh, E::NAME, SYNC_FLAG_BITS, Some(true), (), |snap, ()| {
+    SyncDepthGuard::with_depth(E::NAME, |tls| {
+      match self.try_fast_snap_tls::<E, _, _>(tls, shard_idx, nh, SYNC_FLAG_BITS, Some(true), (), |snap, ()| {
         Ok(D::run_fast(shard, snap, scope, arg).unwrap_or_else(|| D::run_entries(self, &snap.entries, scope, arg)))
       }) {
         Ok(Some(res)) => res,
@@ -499,18 +450,6 @@ impl EventBus {
         Err(()) => self.emit_sync_miss::<E, D>(shard, ctx, arg),
       }
     })
-  }
-  #[cold]
-  #[inline(never)]
-  fn emit_sync_miss_fast<E: EventKey, D: SyncDispatch<E>>(&self, shard: &EventShard, ctx: &Context, arg: &mut D::Arg<'_>) -> Result<usize, Box<AggregateError>> {
-    let scope = &ctx.inner.scope;
-    match self
-      .try_fast_snap_miss(shard, E::NAME, TRACE_ACTIVE_BIT, Some(true), (), |snap, ()| Ok(D::run_fast(shard, snap, scope, arg).unwrap_or_else(|| D::run_entries(self, &snap.entries, scope, arg))))
-    {
-      Ok(Some(res)) => res,
-      Ok(None) => Ok(0),
-      Err(()) => self.emit_sync_miss::<E, D>(shard, ctx, arg),
-    }
   }
   #[cold]
   #[inline(never)]
@@ -538,84 +477,9 @@ impl EventBus {
       .wildcards
       .lookup_resolved(nh, E::NAME, true, |matched| matched.map_or(Ok(0), |cached| D::run_wild_fast(self, cached, scope, arg).unwrap_or_else(|| D::run_entries(self, &cached.entries, scope, arg))))
   }
-  #[cold]
-  #[inline(never)]
-  fn emit_sync_tls_miss<E: EventKey<Mode = SyncMode>>(&self, c: &EventTlsState, shard: &EventShard, ctx: &Context, mut payload: &E::Payload) -> Result<usize, Box<AggregateError>> {
-    let cur_gen = EVENT_TLS_DROP_GEN.load(Ordering::Relaxed);
-    if c.sync_drop_gen.get() != cur_gen {
-      c.sweep_dropped_sync_slots(cur_gen);
-    }
-    let nh = const { hash_str_const(E::NAME) };
-    let fs_guard = shard.fast_snap.load();
-    if let Some(fs) = fs_guard.as_ref().and_then(|s| s.lookup(nh, E::NAME)) {
-      let snap = &fs.snap;
-      let ver = shard.version.load(Ordering::Acquire);
-      if (ver & TRACE_ACTIVE_BIT) == 0 {
-        let wild_active = self.wildcards.counts[0].load(Ordering::Acquire) != 0;
-        let wild_ep = if !wild_active {
-          0
-        } else {
-          let ep = self.wildcards.epoch_for(true);
-          if snap.cold.clean_ep[0].load(Ordering::Acquire) != ep {
-            let scope = &ctx.inner.scope;
-            if let Some(res) = snap.with_wild_merged_sync(E::NAME, &self.wildcards, |wc| {
-              wc.map(|w| {
-                <SyncModeDispatch as SyncDispatch<E>>::run_merged_fast(self, w, scope, &mut payload)
-                  .unwrap_or_else(|| w.sync_entries.as_deref().map_or(Ok(0), |m| <SyncModeDispatch as SyncDispatch<E>>::run_entries(self, m, scope, &mut payload)))
-              })
-            }) {
-              return res;
-            }
-          }
-          ep
-        };
-        if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>()
-          && snap.all_unscoped()
-          && let Some(weak) = snap.sync_lease_weak::<E::Payload>(c.lease_shard())
-        {
-          let sl = &c.sync_slots[evt_tls_idx(self.id, nh)];
-          sl.bus_id.set(self.id);
-          sl.drop_gen.set(cur_gen);
-          sl.ver.set(ver);
-          sl.wild_ep.set(wild_ep);
-          sl.tid.set(TypeId::of::<E>());
-          sl.weak.set(Some(weak));
-        }
-        let scope = &ctx.inner.scope;
-        return <SyncModeDispatch as SyncDispatch<E>>::run_fast(shard, snap, scope, &mut payload)
-          .unwrap_or_else(|| <SyncModeDispatch as SyncDispatch<E>>::run_entries(self, &snap.entries, scope, &mut payload));
-      }
-    }
-    drop(fs_guard);
-    self.emit_sync_miss_fast::<E, SyncModeDispatch>(shard, ctx, &mut payload)
-  }
   #[inline(always)]
-  pub(super) fn emit_sync<E: EventKey<Mode = SyncMode>>(&self, ctx: &Context, payload: &E::Payload) -> Result<usize, Box<AggregateError>> {
-    SyncDepthGuard::with_depth(E::NAME, |c| {
-      let nh = const { hash_str_const(E::NAME) };
-      let shard = self.shard_hashed(nh);
-      let ver = shard.version.load(Ordering::Acquire);
-      let sl = &c.sync_slots[evt_tls_idx(self.id, nh)];
-      if sl.ver.get() == ver && sl.bus_id.get() == self.id && sl.tid.get() == TypeId::of::<E>() && ((ver & WILD_ACTIVE_BIT) == 0 || sl.wild_ep.get() == self.wildcards.epoch_for(true)) {
-        let w = sl.weak.take();
-        if let Some(up) = w.as_ref().and_then(Weak::upgrade) {
-          sl.weak.set(w);
-          if let Some(lease) = up.downcast_ref::<crate::context::PaddedLease<TypedFastSync<E::Payload>>>()
-            && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == lease.0.dispose_epoch
-          {
-            return match &lease.0.fast {
-              FastSync::One(f) => SyncModeDispatch::run_fast_one(E::NAME, || f.call(payload)).map(|()| 1),
-              FastSync::Two(pair) => Self::run_fast_two::<false, _, _>(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, pair, &mut (), |f, _| f.call(payload), |_| false),
-              FastSync::Many(slice) => Self::run_fast_sync_unscoped(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, slice, payload),
-              FastSync::Mono(batch) => batch.run_unscoped(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, payload),
-            };
-          }
-        } else {
-          sl.bus_id.set(0);
-        }
-      }
-      self.emit_sync_tls_miss::<E>(c, shard, ctx, payload)
-    })
+  pub(super) fn emit_sync<E: EventKey<Mode = SyncMode>>(&self, ctx: &Context, mut payload: &E::Payload) -> Result<usize, Box<AggregateError>> {
+    self.emit_sync_core::<E, SyncModeDispatch>(ctx, &mut payload)
   }
   #[allow(clippy::too_many_arguments)]
   fn run_sync_entries<const TRACED: bool, E: EventKey, A>(

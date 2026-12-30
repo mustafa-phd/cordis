@@ -129,7 +129,7 @@ impl EventBus {
     std::future::poll_fn(move |cx| match &mut st {
       FastFut::Start(slot) => {
         let mut inp = slot.take();
-        let hit = EVENT_TLS.with(|tls| bus.try_fast_snap_tls(tls, shard_idx, nh, E::NAME, FLAG_MASK, Some(WILD_SYNC_ONLY), (), |snap, ()| try_fast(ctx, shard, cx, snap, &mut inp).ok_or(())).ok());
+        let hit = EVENT_TLS.with(|tls| bus.try_fast_snap_tls::<E, _, _>(tls, shard_idx, nh, FLAG_MASK, Some(WILD_SYNC_ONLY), (), |snap, ()| try_fast(ctx, shard, cx, snap, &mut inp).ok_or(())).ok());
         match hit {
           Some(None) => Poll::Ready(on_empty(inp)),
           Some(Some(Ok(done))) => Poll::Ready(done),

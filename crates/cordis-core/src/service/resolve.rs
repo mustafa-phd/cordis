@@ -256,7 +256,7 @@ impl ServiceRegistryInner {
         .try_with(|c| {
           let sl = &c.slots[tls_idx];
           let sf = sl.shard_and_flags.get();
-          if (sf & SVC_TLS_COMBINED) != 0 && sl.ctx_ptr.get() == ctx_ptr && sl.tid.get() == tid {
+          if (sf & SVC_TLS_COMBINED) != 0 && sl.ctx_ptr.get() == ctx_ptr && sl.tid.get() == tid && sl.adm_fiber_id.get() != u64::MAX {
             let si = (sf as usize) & (SVC_SHARDS - 1);
             let ok = if (sf & SVC_TLS_SKIP_ADM) != 0 {
               ((sf >> 31) == 0 || ctx.fiber().is_active_or_unloading()) && self.by_type[si & (SVC_SHARDS - 1)].ver.load(Ordering::Acquire) == sl.shard_ver.get()
@@ -329,6 +329,9 @@ impl ServiceRegistryInner {
   }
   #[inline]
   fn populate_tls_cache(&self, l: SlotLookup<'_>, tid: TypeId, shard_idx: usize, fast_weak: Option<(u64, Weak<dyn Any + Send + Sync>, usize, bool)>) {
+    if l.6.0 == u64::MAX {
+      return;
+    }
     _ = SVC_TLS_CACHE.try_with(|c| {
       let sl = &c.slots[svc_tls_idx(self.id, l.1, l.5)];
       sl.reg_id.set(self.id);
@@ -433,6 +436,9 @@ impl ServiceRegistryInner {
         return Err(CoreError::InactiveContext(name.to_owned()));
       }
       return Ok((ctx.realm_id(name), (fiber.id(), 0, 0, true), Some(fiber.clone())));
+    }
+    if ctx.fiber().state() == crate::fiber::FiberState::Disposed {
+      return Err(CoreError::InactiveContext(name.to_owned()));
     }
     let ((realm, iso_ver), (struct_ep, svc_ep)) = (ctx.realm_and_version(name), ctx.inner.root.adm_epochs(name_hash));
     let adm = resolve_admission(ctx, name, realm, iso_ver);

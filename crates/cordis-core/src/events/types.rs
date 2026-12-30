@@ -1,6 +1,6 @@
 use super::{
   bus::EventBus,
-  store::{HookEntry, HookSnap},
+  store::HookEntry,
   wildcard::{WildcardKey, parse_wildcard_pattern},
 };
 use crate::{
@@ -55,66 +55,37 @@ pub(super) static EVENT_TLS_DROP_GEN: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct EventTlsSlot {
   pub(super) bus_and_shard: Cell<u64>,
-  pub(super) drop_gen: Cell<u64>,
   pub(super) version: Cell<u64>,
-  pub(super) topic: Cell<&'static str>,
-  pub(super) weak: Cell<Option<Weak<PaddedLease<Arc<HookSnap>>>>>,
+  pub(super) name_hash: Cell<u64>,
+  pub(super) weak: Cell<Option<Weak<PaddedLease<Arc<super::store::HookSnap>>>>>,
 }
 impl EventTlsSlot {
   const fn empty() -> Self {
-    Self { bus_and_shard: Cell::new(0), drop_gen: Cell::new(0), version: Cell::new(0), topic: Cell::new(""), weak: Cell::new(None) }
+    Self { bus_and_shard: Cell::new(0), version: Cell::new(0), name_hash: Cell::new(0), weak: Cell::new(None) }
   }
-}
-pub(super) const EVT_TLS_SLOTS: usize = 64;
-pub(super) struct EvtTlsSlot {
-  pub(super) bus_id: Cell<u64>,
-  pub(super) drop_gen: Cell<u64>,
-  pub(super) ver: Cell<u64>,
-  pub(super) wild_ep: Cell<u64>,
-  pub(super) tid: Cell<std::any::TypeId>,
-  pub(super) weak: Cell<Option<Weak<dyn Any + Send + Sync>>>,
-}
-impl EvtTlsSlot {
-  const fn empty() -> Self {
-    Self { bus_id: Cell::new(0), drop_gen: Cell::new(0), ver: Cell::new(0), wild_ep: Cell::new(0), tid: Cell::new(std::any::TypeId::of::<()>()), weak: Cell::new(None) }
-  }
-}
-#[inline(always)]
-pub(super) const fn evt_tls_idx(bus_id: u64, name_hash: u64) -> usize {
-  ((bus_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ name_hash ^ (name_hash >> 32)) as usize) & (EVT_TLS_SLOTS - 1)
 }
 pub(super) struct EventTlsState {
   pub(super) depth: Cell<u16>,
   lease_shard: Cell<u8>,
-  pub(super) sync_drop_gen: Cell<u64>,
+  pub(super) drop_gen: Cell<u64>,
   pub(super) slots: [EventTlsSlot; EVENT_TLS_SIZE],
-  pub(super) sync_slots: [EvtTlsSlot; EVT_TLS_SLOTS],
 }
 impl EventTlsState {
   const fn empty() -> Self {
-    Self {
-      depth: Cell::new(0),
-      lease_shard: Cell::new(u8::MAX),
-      sync_drop_gen: Cell::new(0),
-      slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SIZE],
-      sync_slots: [const { EvtTlsSlot::empty() }; EVT_TLS_SLOTS],
-    }
+    Self { depth: Cell::new(0), lease_shard: Cell::new(u8::MAX), drop_gen: Cell::new(0), slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SIZE] }
   }
   #[cold]
   #[inline(never)]
-  pub(super) fn sweep_dropped_sync_slots(&self, cur_gen: u64) {
-    for sl in &self.sync_slots {
-      if sl.bus_id.get() != 0 && sl.drop_gen.get() != cur_gen {
-        let w = sl.weak.take();
-        if w.as_ref().is_some_and(|weak| weak.strong_count() > 0) {
-          sl.weak.set(w);
-        } else {
-          sl.bus_id.set(0);
-        }
-        sl.drop_gen.set(cur_gen);
+  pub(super) fn sweep_dropped(&self, cur_gen: u64) {
+    self.drop_gen.set(cur_gen);
+    for sl in &self.slots {
+      let w = sl.weak.take();
+      if w.as_ref().is_some_and(|w| w.strong_count() > 0) {
+        sl.weak.set(w);
+      } else {
+        sl.bus_and_shard.set(0);
       }
     }
-    self.sync_drop_gen.set(cur_gen);
   }
   #[inline(always)]
   pub(super) fn lease_shard(&self) -> usize {
@@ -233,17 +204,6 @@ pub(super) enum FastSync<P: 'static> {
   Two([TypedSyncEmit<P>; 2]),
   Many(Arc<[TypedSyncEmit<P>]>),
   Mono(Arc<dyn SyncBatch<P>>),
-}
-impl<P: 'static> Clone for FastSync<P> {
-  #[inline(always)]
-  fn clone(&self) -> Self {
-    match self {
-      Self::One(f) => Self::One(Arc::clone(f)),
-      Self::Two(pair) => Self::Two(pair.clone()),
-      Self::Many(s) => Self::Many(Arc::clone(s)),
-      Self::Mono(b) => Self::Mono(Arc::clone(b)),
-    }
-  }
 }
 pub(super) type FastMutSync<P> = FastSlice<TypedMutSyncEmit<P>>;
 pub(super) type FastAsync<P> = FastSlice<TypedAsyncEmit<P>>;

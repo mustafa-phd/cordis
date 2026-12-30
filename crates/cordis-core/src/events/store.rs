@@ -323,6 +323,7 @@ pub(super) struct MergedSyncFast<P> {
 pub(super) struct WildSnapCache {
   pub(super) sync_ep: u64,
   pub(super) sync_entries: Option<Arc<[Arc<HookEntry>]>>,
+  sync_seen: AtomicBool,
   pub(super) sync_fast: OnceLock<AnyBox>,
   pub(super) all_ep: u64,
   pub(super) all_entries: Option<Arc<[Arc<HookEntry>]>>,
@@ -331,6 +332,10 @@ impl WildSnapCache {
   #[inline]
   pub(super) fn sync_fast_for<P: Send + Sync + 'static>(&self) -> Option<&MergedSyncFast<P>> {
     let entries = self.sync_entries.as_deref()?;
+    if !self.sync_seen.load(Ordering::Relaxed) {
+      self.sync_seen.store(true, Ordering::Relaxed);
+      return None;
+    }
     let boxed = self.sync_fast.get_or_init(|| {
       let packed: Option<MergedSyncFast<P>> = (!entries.is_empty() && !entries.iter().any(|h| h.capped))
         .then(|| {
@@ -352,18 +357,10 @@ impl WildSnapCache {
   }
 }
 
-pub(super) struct TypedFastSync<P: 'static> {
-  pub(super) dispose_epoch: u64,
-  pub(super) entries: Arc<[Arc<HookEntry>]>,
-  pub(super) fast: FastSync<P>,
-}
-type SyncLeaseTable<P> = Option<Box<[Arc<crate::context::PaddedLease<TypedFastSync<P>>>; crate::context::LEASE_SHARDS]>>;
-
 pub(super) struct HookSnapCold {
   pub(super) scopes: Box<[ScopeTag]>,
   pub(super) clean_ep: [AtomicU64; 2],
   pub(super) wild_cache: ArcSwapOption<WildSnapCache>,
-  pub(super) sync_leases: OnceLock<AnyBox>,
 }
 
 pub(super) struct HookSnap {
@@ -383,16 +380,6 @@ impl HookSnap {
   impl_ctx_fwd!(priv:
     load_wild_merged(name: &str, wildcards: &WildcardRegistry, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> => |s| s.with_wild_merged(name, wildcards, sync_only, |m| m.cloned());
   );
-  #[inline]
-  pub(super) fn sync_lease_weak<P: Send + Sync + 'static>(&self, shard: usize) -> Option<Weak<dyn Any + Send + Sync>> {
-    let table = self.cold.sync_leases.get_or_init(|| {
-      let fast = self.fast.as_ref().and_then(|f| f.downcast_ref::<FastSync<P>>()).cloned();
-      let boxed: SyncLeaseTable<P> = fast
-        .map(|f| Box::new(std::array::from_fn(|_| Arc::new(crate::context::PaddedLease(TypedFastSync { dispose_epoch: self.dispose_epoch, entries: Arc::clone(&self.entries), fast: f.clone() })))));
-      Box::new(boxed) as AnyBox
-    });
-    table.downcast_ref::<SyncLeaseTable<P>>()?.as_deref().map(|arr| Arc::downgrade(&arr[shard]) as Weak<dyn Any + Send + Sync>)
-  }
   #[inline(always)]
   fn with_wild_cache<R>(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool, f: impl FnOnce(Option<&WildSnapCache>) -> R) -> R {
     if !wildcards.has_any_for(sync_only) {
@@ -433,9 +420,9 @@ impl HookSnap {
     let prev = self.cold.wild_cache.load();
     let (se, s_ent, ae, a_ent) = prev.as_deref().map_or((0, None, 0, None), |w| (w.sync_ep, w.sync_entries.clone(), w.all_ep, w.all_entries.clone()));
     let next = Arc::new(if sync_only {
-      WildSnapCache { sync_ep: ep, sync_entries: merged, sync_fast: OnceLock::new(), all_ep: ae, all_entries: a_ent }
+      WildSnapCache { sync_ep: ep, sync_entries: merged, sync_seen: AtomicBool::new(false), sync_fast: OnceLock::new(), all_ep: ae, all_entries: a_ent }
     } else {
-      WildSnapCache { sync_ep: se, sync_entries: s_ent, sync_fast: OnceLock::new(), all_ep: ep, all_entries: merged }
+      WildSnapCache { sync_ep: se, sync_entries: s_ent, sync_seen: AtomicBool::new(false), sync_fast: OnceLock::new(), all_ep: ep, all_entries: merged }
     });
     drop(prev);
     if wildcards.epoch_for(sync_only) == ep {
@@ -458,7 +445,7 @@ fn build_hook_snap(topic: &'static str, by_prio: &TopicBuckets, shard_dispose_ep
       _ => None,
     })
     .flatten();
-  let cold = Box::new(HookSnapCold { scopes, clean_ep: [AtomicU64::new(0), AtomicU64::new(0)], wild_cache: ArcSwapOption::empty(), sync_leases: OnceLock::new() });
+  let cold = Box::new(HookSnapCold { scopes, clean_ep: [AtomicU64::new(0), AtomicU64::new(0)], wild_cache: ArcSwapOption::empty() });
   HookSnap { topic, dispose_epoch: ep | if all_unscoped { UNSCOPED_BIT } else { 0 }, fast, entries: v, cold }
 }
 
@@ -556,7 +543,7 @@ pub(super) fn bump_even_version(atom: &AtomicU64, mask: u64, flag_mask: u64) {
   });
 }
 fn bump_shard_version(atom: &AtomicU64, set_nonempty: Option<bool>) {
-  _ = atom.try_update(Ordering::Release, Ordering::Relaxed, |v| {
+  _ = atom.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
     let next = (v & VERSION_MASK).wrapping_add(2) & VERSION_MASK;
     let flags = match set_nonempty {
       Some(true) => (v & ALL_FLAG_BITS) | SHARD_NONEMPTY_BIT,
