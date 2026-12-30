@@ -41,20 +41,20 @@ pub(super) struct PoolKeyBase(
   pub(super) u64,
   pub(super) TcpSocketOptions,
 );
-pub(super) type PoolTarget<S> = Option<(bool, bool, S, u16, Option<SocketAddr>, Option<[u8; 32]>)>;
+pub(super) type PoolTarget<S, A> = Option<(bool, bool, S, u16, Option<A>, Option<[u8; 32]>)>;
 pub(super) type PoolIsolation = Option<Option<SocketAddr>>;
 #[derive(Debug, Clone)]
-pub(super) struct ClientPoolKey(PoolKeyBase, PoolTarget<String>, PoolIsolation, Option<String>);
+pub(super) struct ClientPoolKey(PoolKeyBase, PoolTarget<String, Box<[SocketAddr]>>, PoolIsolation, Option<String>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct ClientPoolKeyRef<'a>(pub(super) PoolKeyBase, pub(super) PoolTarget<AsciiStr<'a>>, pub(super) PoolIsolation, pub(super) Option<&'a str>);
+pub(super) struct ClientPoolKeyRef<'a>(pub(super) PoolKeyBase, pub(super) PoolTarget<AsciiStr<'a>, &'a [SocketAddr]>, pub(super) PoolIsolation, pub(super) Option<&'a str>);
 impl ClientPoolKeyRef<'_> {
   fn to_owned(self) -> ClientPoolKey {
-    ClientPoolKey(self.0, self.1.map(|(a, b, h, p, pa, au)| (a, b, h.0.to_ascii_lowercase(), p, pa, au)), self.2, self.3.map(str::to_owned))
+    ClientPoolKey(self.0, self.1.map(|(a, b, h, p, pa, au)| (a, b, h.0.to_ascii_lowercase(), p, pa.map(|s| s.to_vec().into_boxed_slice()), au)), self.2, self.3.map(str::to_owned))
   }
 }
 impl ClientPoolKey {
   fn as_ref(&self) -> ClientPoolKeyRef<'_> {
-    ClientPoolKeyRef(self.0, self.1.as_ref().map(|(a, b, h, p, pa, au)| (*a, *b, AsciiStr(h.as_str()), *p, *pa, *au)), self.2, self.3.as_deref())
+    ClientPoolKeyRef(self.0, self.1.as_ref().map(|(a, b, h, p, pa, au)| (*a, *b, AsciiStr(h.as_str()), *p, pa.as_deref(), *au)), self.2, self.3.as_deref())
   }
 }
 impl_key_lookup!(ClientPoolLookup, as_pool_ref, ClientPoolKey, ClientPoolKeyRef<'_>);
@@ -192,7 +192,7 @@ fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef
     }
     SharedCfg::new(if no_ka { a } else { b }).add(c).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build()
   };
-  let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa| ProxyBase::new(p.host.clone(), p.port, pa, bp, ph, tls, tcp_opts);
+  let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa: Option<&[SocketAddr]>| ProxyBase::new(p.host.clone(), p.port, pa.map(Arc::from), bp, ph, tls, tcp_opts);
   let trailers = (env.trailer_registry.clone(), req_trailers);
   match (key.3, key.1, &init.proxy) {
     #[cfg(unix)]

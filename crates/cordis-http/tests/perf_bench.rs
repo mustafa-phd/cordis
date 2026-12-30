@@ -393,3 +393,134 @@ fn perf_bench_bytes_bridge() {
     });
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "release performance benchmark harness"]
+fn perf_bench_h1_wire() {
+  use cordis_http::{NtexHttpTransport, NtexTransportConfig, RequestBody};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
+  println!("=== cordis-http HTTP/1.1 Wire Filter Benchmarks ===");
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+  // Build a 64 KiB payload of 1-byte chunks: "1\r\na\r\n" * 65536 (393,216 bytes on wire).
+  const TINY_CHUNKS: usize = 64 * 1024;
+  let mut tiny_chunked_resp = Vec::with_capacity(64 + TINY_CHUNKS * 6 + 5);
+  tiny_chunked_resp.extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+  for _ in 0..TINY_CHUNKS {
+    tiny_chunked_resp.extend_from_slice(b"1\r\na\r\n");
+  }
+  tiny_chunked_resp.extend_from_slice(b"0\r\n\r\n");
+  let tiny_chunked_resp = Arc::new(tiny_chunked_resp);
+
+  // Build a 64 KiB non-chunked HTTP/1.1 keep-alive response.
+  let fixed_body = vec![b'x'; 64 * 1024];
+  let mut fixed_resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", fixed_body.len()).into_bytes();
+  fixed_resp.extend_from_slice(&fixed_body);
+  let fixed_resp = Arc::new(fixed_resp);
+
+  let (tiny_port, fixed_port, proxy_port) = rt.block_on(async {
+    // 1. 1-byte chunked server
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p1 = l1.local_addr().unwrap().port();
+    let r1 = Arc::clone(&tiny_chunked_resp);
+    tokio::spawn(async move {
+      while let Ok((mut sock, _)) = l1.accept().await {
+        let r1 = Arc::clone(&r1);
+        tokio::spawn(async move {
+          let mut buf = [0u8; 4096];
+          while let Ok(n) = sock.read(&mut buf).await {
+            if n == 0 || sock.write_all(&r1).await.is_err() {
+              break;
+            }
+          }
+        });
+      }
+    });
+
+    // 2. Non-chunked keep-alive server
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p2 = l2.local_addr().unwrap().port();
+    let r2 = Arc::clone(&fixed_resp);
+    tokio::spawn(async move {
+      while let Ok((mut sock, _)) = l2.accept().await {
+        let r2 = Arc::clone(&r2);
+        tokio::spawn(async move {
+          let mut buf = [0u8; 4096];
+          while let Ok(n) = sock.read(&mut buf).await {
+            if n == 0 || sock.write_all(&r2).await.is_err() {
+              break;
+            }
+          }
+        });
+      }
+    });
+
+    // 3. HTTP forward proxy server that drains chunked request bodies and replies 200 OK
+    let l3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p3 = l3.local_addr().unwrap().port();
+    tokio::spawn(async move {
+      while let Ok((mut sock, _)) = l3.accept().await {
+        tokio::spawn(async move {
+          let mut raw = Vec::new();
+          let mut tmp = [0u8; 16384];
+          while let Ok(n) = sock.read(&mut tmp).await {
+            if n == 0 {
+              break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            if raw.windows(5).any(|w| w == b"0\r\n\r\n") {
+              raw.clear();
+              if sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.is_err() {
+                break;
+              }
+            }
+          }
+        });
+      }
+    });
+
+    (p1, p2, p3)
+  });
+
+  let ctx = Context::new();
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let http = Http::register_with_transport(&ctx, HttpConfig::default(), transport).unwrap();
+
+  let tiny_url = format!("http://127.0.0.1:{tiny_port}/tiny");
+  let fixed_url = format!("http://127.0.0.1:{fixed_port}/fixed");
+
+  // Warm up connections
+  rt.block_on(async {
+    assert_eq!(http.get(&tiny_url).send().await.unwrap().bytes().await.unwrap().len(), TINY_CHUNKS);
+    assert_eq!(http.get(&fixed_url).send().await.unwrap().bytes().await.unwrap().len(), 64 * 1024);
+  });
+
+  bench("h1_wire_64kib_1byte_chunks_read", 10, || {
+    let body = rt.block_on(async { http.get(&tiny_url).send().await.unwrap().bytes().await.unwrap() });
+    assert_eq!(body.len(), TINY_CHUNKS);
+    black_box(body);
+  });
+
+  bench("h1_wire_64kib_fixed_keepalive", 500, || {
+    let body = rt.block_on(async { http.get(&fixed_url).send().await.unwrap().bytes().await.unwrap() });
+    assert_eq!(body.len(), 64 * 1024);
+    black_box(body);
+  });
+
+  let ctx_p = Context::new();
+  let p_transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let http_p = Http::register_with_transport(&ctx_p, HttpConfig::new().proxy(ProxyConfig::http(format!("http://127.0.0.1:{proxy_port}"))), p_transport).unwrap();
+  let proxy_target = "http://origin.example.test/upload";
+
+  bench("h1_wire_proxy_chunked_1byte_write", 10, || {
+    let body = rt.block_on(async {
+      let chunks = (0..4096).map(|_| Ok::<_, cordis_http::HttpError>(bytes::Bytes::from_static(b"a")));
+      http_p.post(proxy_target).body(RequestBody::stream(Box::pin(futures_util::stream::iter(chunks)), None)).send().await.unwrap().text().await.unwrap()
+    });
+    assert_eq!(body, "ok");
+    black_box(body);
+  });
+}
