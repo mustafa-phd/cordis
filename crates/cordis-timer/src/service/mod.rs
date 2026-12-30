@@ -243,7 +243,7 @@ impl TimerService {
   );
   repeat_in_pair!(
     cron_in, cron_in_with_context, "Schedules a repeating cron timer job that receives a [`JobContext`] on each execution.",
-    schedule: CronSchedule, RepeatSpec::Cron(Box::new((schedule, NONE_TS)))
+    schedule: CronSchedule, RepeatSpec::Cron(std::sync::Arc::new(schedule), NONE_TS)
   );
   fn schedule_inner<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
     ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: T, wrap_after: impl FnOnce(T) -> AfterTask,
@@ -253,7 +253,7 @@ impl TimerService {
       TimerSchedule::After(delay) => schedule_after_job(ctx, wrap_after(task), Ok(delay), extra),
       TimerSchedule::At(timestamp_ms) => schedule_after_job(ctx, wrap_after(task), Err(timestamp_ms), extra),
       TimerSchedule::Every(period) => schedule_repeat_job(ctx, RepeatSpec::Every(period.max(MIN_INTERVAL)), extra, task),
-      TimerSchedule::Cron(cron) => schedule_repeat_job(ctx, RepeatSpec::Cron(Box::new((apply_cron_options(cron, extra.as_deref())?, NONE_TS))), extra, task),
+      TimerSchedule::Cron(cron) => schedule_repeat_job(ctx, RepeatSpec::Cron(std::sync::Arc::new(apply_cron_options(cron, extra.as_deref())?), NONE_TS), extra, task),
     }
   }
   fn schedule_zero<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(

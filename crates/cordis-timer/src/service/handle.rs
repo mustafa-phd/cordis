@@ -59,8 +59,8 @@ struct JobContextInner {
 pub struct JobContext(Arc<JobContextInner>);
 
 macro_rules! field_getters {
-  ($($vis:vis $fn_name:ident -> $ty:ty : |$s:ident| $body:expr),* $(,)?) => {
-    $(#[inline] $vis fn $fn_name(&self) -> $ty { let $s = self; $body })*
+  ($($(#[$meta:meta])* $vis:vis $fn_name:ident -> $ty:ty : |$s:ident| $body:expr),* $(,)?) => {
+    $($(#[$meta])* #[inline] $vis fn $fn_name(&self) -> $ty { let $s = self; $body })*
   };
 }
 
@@ -395,27 +395,15 @@ impl TimerHandle {
     pub runs -> u64: |h| h.0.as_deref().map_or(0, JobState::runs),
     pub error_count -> u64: |h| h.0.as_deref().map_or(0, |s| s.error_count.load(Ordering::Acquire)),
     pub consecutive_failures -> u64: |h| h.0.as_deref().map_or(0, |s| s.consecutive_failures.load(Ordering::Acquire)),
+    pub last_error_at -> Option<i64>: |h| h.0.as_deref().and_then(|s| load_ts(&s.last_error_at_ms)),
+    pub last_run_duration -> Option<Duration>: |h| h.0.as_deref().and_then(|s| load_ts(&s.last_run_duration_ms)).map(|ms| Duration::from_millis(ms as u64)),
+    pub pause -> bool: |h| h.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::pause_job(&sh, s.id))),
+    pub resume -> bool: |h| h.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::resume_job(&sh, s.id))),
+    pub trigger -> bool: |h| h.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::trigger_job(&sh, s.id))),
+    /// Cooperatively interrupts any currently in-flight execution of this job without cancelling its future schedule.
+    /// Returns `true` only if the job is active and currently running.
+    pub interrupt -> bool: |h| h.0.as_deref().is_some_and(JobState::interrupt),
   );
-  pub fn last_error_at(&self) -> Option<i64> {
-    self.0.as_deref().and_then(|s| load_ts(&s.last_error_at_ms))
-  }
-  pub fn last_run_duration(&self) -> Option<Duration> {
-    self.0.as_deref().and_then(|s| load_ts(&s.last_run_duration_ms)).map(|ms| Duration::from_millis(ms as u64))
-  }
-  pub fn pause(&self) -> bool {
-    self.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::pause_job(&sh, s.id)))
-  }
-  pub fn resume(&self) -> bool {
-    self.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::resume_job(&sh, s.id)))
-  }
-  pub fn trigger(&self) -> bool {
-    self.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::trigger_job(&sh, s.id)))
-  }
-  /// Cooperatively interrupts any currently in-flight execution of this job without cancelling its future schedule.
-  /// Returns `true` only if the job is active and currently running.
-  pub fn interrupt(&self) -> bool {
-    self.0.as_deref().is_some_and(JobState::interrupt)
-  }
   pub fn dispose(&self) {
     self.cancel();
   }
