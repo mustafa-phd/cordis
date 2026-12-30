@@ -48,6 +48,7 @@ mod flat_wire {
   use serde::de::{DeserializeSeed, Deserializer, EnumAccess, Error as DeError, SeqAccess, VariantAccess, Visitor};
 
   const INLINE_CAP: usize = 16;
+  const MAX_PREALLOC_CAP: usize = 64;
   const VARIANTS: &[&str] = &["Null", "Bool", "Int", "Float", "String", "Array", "Object"];
 
   #[derive(Deserialize)]
@@ -108,6 +109,32 @@ mod flat_wire {
       }
     }
     #[inline]
+    fn extend_from_slice(&mut self, slice: &[T]) -> Option<usize> {
+      match self {
+        Self::Inline { buf, len } => {
+          let start = *len;
+          let end = start.checked_add(slice.len())?;
+          if end <= INLINE_CAP {
+            buf[start..end].copy_from_slice(slice);
+            *len = end;
+            Some(start)
+          } else {
+            let mut v = Vec::with_capacity(end);
+            v.extend_from_slice(&buf[..start]);
+            v.extend_from_slice(slice);
+            *self = Self::Heap(v);
+            Some(start)
+          }
+        }
+        Self::Heap(v) => {
+          let start = v.len();
+          start.checked_add(slice.len())?;
+          v.extend_from_slice(slice);
+          Some(start)
+        }
+      }
+    }
+    #[inline]
     fn set(&mut self, idx: usize, val: T) {
       match self {
         Self::Inline { buf, .. } => buf[idx] = val,
@@ -126,14 +153,24 @@ mod flat_wire {
   struct FlatArena<'de> {
     nodes: SmallBuf<FlatNode<'de>>,
     entries: SmallBuf<(&'de str, FlatNode<'de>)>,
+    remaining_budget: usize,
     wire_depth_exceeded: bool,
     max_config_depth: usize,
   }
 
   impl<'de> FlatArena<'de> {
     #[inline]
-    fn new() -> Self {
-      Self { nodes: SmallBuf::new(FlatNode::Null), entries: SmallBuf::new(("", FlatNode::Null)), wire_depth_exceeded: false, max_config_depth: 0 }
+    fn new(input_len: usize) -> Self {
+      Self { nodes: SmallBuf::new(FlatNode::Null), entries: SmallBuf::new(("", FlatNode::Null)), remaining_budget: input_len, wire_depth_exceeded: false, max_config_depth: 0 }
+    }
+    #[inline]
+    fn consume_budget(&mut self, bytes: usize) -> bool {
+      if let Some(rem) = self.remaining_budget.checked_sub(bytes) {
+        self.remaining_budget = rem;
+        true
+      } else {
+        false
+      }
     }
   }
 
@@ -209,14 +246,24 @@ mod flat_wire {
     #[inline]
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
       let len = seq.size_hint().ok_or_else(|| A::Error::custom("missing sequence length"))?;
-      if len > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-        return Err(A::Error::custom("array length exceeds payload limit"));
+      if !self.arena.consume_budget(len) {
+        return Err(A::Error::custom("array length exceeds input byte budget"));
       }
-      let start = self.arena.nodes.reserve_slots(len, FlatNode::Null).ok_or_else(|| A::Error::custom("arena overflow"))?;
-      for i in 0..len {
-        let item = seq.next_element_seed(NodeSeed { arena: self.arena, config_depth: self.config_depth, wire_depth: self.wire_depth })?.ok_or_else(|| A::Error::custom("unexpected end of array"))?;
-        self.arena.nodes.set(start + i, item);
-      }
+      let start = if len <= INLINE_CAP {
+        let start = self.arena.nodes.reserve_slots(len, FlatNode::Null).ok_or_else(|| A::Error::custom("arena overflow"))?;
+        for i in 0..len {
+          let item = seq.next_element_seed(NodeSeed { arena: self.arena, config_depth: self.config_depth, wire_depth: self.wire_depth })?.ok_or_else(|| A::Error::custom("unexpected end of array"))?;
+          self.arena.nodes.set(start + i, item);
+        }
+        start
+      } else {
+        let mut items = Vec::with_capacity(len.min(MAX_PREALLOC_CAP));
+        for _ in 0..len {
+          let item = seq.next_element_seed(NodeSeed { arena: self.arena, config_depth: self.config_depth, wire_depth: self.wire_depth })?.ok_or_else(|| A::Error::custom("unexpected end of array"))?;
+          items.push(item);
+        }
+        self.arena.nodes.extend_from_slice(&items).ok_or_else(|| A::Error::custom("arena overflow"))?
+      };
       Ok(FlatNode::Array { start: start as u32, len: len as u32 })
     }
   }
@@ -270,15 +317,27 @@ mod flat_wire {
     #[inline]
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
       let len = seq.size_hint().ok_or_else(|| A::Error::custom("missing object length"))?;
-      if len > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-        return Err(A::Error::custom("object length exceeds payload limit"));
+      let min_bytes = len.checked_mul(2).ok_or_else(|| A::Error::custom("object length overflow"))?;
+      if !self.arena.consume_budget(min_bytes) {
+        return Err(A::Error::custom("object length exceeds input byte budget"));
       }
-      let start = self.arena.entries.reserve_slots(len, ("", FlatNode::Null)).ok_or_else(|| A::Error::custom("arena overflow"))?;
-      for i in 0..len {
-        let entry =
-          seq.next_element_seed(EntrySeed { arena: self.arena, config_depth: self.config_depth, wire_depth: self.wire_depth })?.ok_or_else(|| A::Error::custom("unexpected end of object"))?;
-        self.arena.entries.set(start + i, entry);
-      }
+      let start = if len <= INLINE_CAP {
+        let start = self.arena.entries.reserve_slots(len, ("", FlatNode::Null)).ok_or_else(|| A::Error::custom("arena overflow"))?;
+        for i in 0..len {
+          let entry =
+            seq.next_element_seed(EntrySeed { arena: self.arena, config_depth: self.config_depth, wire_depth: self.wire_depth })?.ok_or_else(|| A::Error::custom("unexpected end of object"))?;
+          self.arena.entries.set(start + i, entry);
+        }
+        start
+      } else {
+        let mut items = Vec::with_capacity(len.min(MAX_PREALLOC_CAP));
+        for _ in 0..len {
+          let entry =
+            seq.next_element_seed(EntrySeed { arena: self.arena, config_depth: self.config_depth, wire_depth: self.wire_depth })?.ok_or_else(|| A::Error::custom("unexpected end of object"))?;
+          items.push(entry);
+        }
+        self.arena.entries.extend_from_slice(&items).ok_or_else(|| A::Error::custom("arena overflow"))?
+      };
       Ok(FlatNode::Object { start: start as u32, len: len as u32 })
     }
   }
@@ -332,7 +391,7 @@ mod flat_wire {
     deserialize_config_node(EmptyObj, WIRE_OPTS).map_err(map_cfg_err)
   }
   pub(crate) fn decode_wire_config_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
-    let mut arena = FlatArena::new();
+    let mut arena = FlatArena::new(bytes.len());
     let root = match decode_bounded_seed(NodeSeed { arena: &mut arena, config_depth: 0, wire_depth: 0 }, bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES) {
       Ok(root) => root,
       Err(_) if arena.wire_depth_exceeded => return Err(GuestError::DepthExceeded { max: DEFAULT_MAX_WIRE_DEPTH }),
