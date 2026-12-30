@@ -249,40 +249,30 @@ define_router!(
   }
 );
 
-macro_rules! impl_typed_verbs {
-  ($trait_path:path; $($fn_name:ident => $method:ident),+ $(,)?) => {
-    $(
-      pub fn $fn_name<T, H: $trait_path>(&mut self, path: &str, handler: H) -> &mut Self {
-        self.route_typed(Method::$method, path, handler)
+macro_rules! impl_typed_router_methods {
+  ($router:ident, $trait_path:path, |$h:ident| $wrap:expr) => {
+    impl<S: 'static> $router<S> {
+      pub fn route_typed<T, H: $trait_path>(&mut self, method: Method, path: &str, $h: H) -> &mut Self {
+        self.root.insert(strip_query(path), Some(method), Box::new($wrap));
+        self
       }
-    )+
+      pub fn any_typed<T, H: $trait_path>(&mut self, path: &str, $h: H) -> &mut Self {
+        self.root.insert(strip_query(path), None, Box::new($wrap));
+        self
+      }
+      pub fn fallback_typed<T, H: $trait_path>(&mut self, $h: H) -> &mut Self {
+        self.root.fallback = Some(Box::new(RouteEntry { handler: Box::new($wrap), param_names: None }));
+        self
+      }
+      impl_typed_router_methods!(@verbs $trait_path; get_typed => Get, post_typed => Post, put_typed => Put, patch_typed => Patch, delete_typed => Delete, head_typed => Head, options_typed => Options);
+    }
+  };
+  (@verbs $trait_path:path; $($fn_name:ident => $method:ident),+ $(,)?) => {
+    $(pub fn $fn_name<T, H: $trait_path>(&mut self, path: &str, handler: H) -> &mut Self { self.route_typed(Method::$method, path, handler) })+
   };
 }
 
-impl<S: 'static> Router<S> {
-  pub fn route_typed<T, H: super::Handler<T, S>>(&mut self, method: Method, path: &str, handler: H) -> &mut Self {
-    self.root.insert(strip_query(path), Some(method), Box::new(move |req, params, state: &S| handler.call(req, params, state)));
-    self
-  }
-  pub fn any_typed<T, H: super::Handler<T, S>>(&mut self, path: &str, handler: H) -> &mut Self {
-    self.root.insert(strip_query(path), None, Box::new(move |req, params, state: &S| handler.call(req, params, state)));
-    self
-  }
-  pub fn fallback_typed<T, H: super::Handler<T, S>>(&mut self, handler: H) -> &mut Self {
-    self.root.fallback = Some(Box::new(RouteEntry { handler: Box::new(move |req, params, state: &S| handler.call(req, params, state)), param_names: None }));
-    self
-  }
-  impl_typed_verbs!(
-    super::Handler<T, S>;
-    get_typed => Get,
-    post_typed => Post,
-    put_typed => Put,
-    patch_typed => Patch,
-    delete_typed => Delete,
-    head_typed => Head,
-    options_typed => Options,
-  );
-}
+impl_typed_router_methods!(Router, super::Handler<T, S>, |handler| move |req, params, state: &S| handler.call(req, params, state));
 
 define_router!(
   StreamingRouter, StatefulStreamingRouteHandler, StatefulStreamingRouteMiddleware, StreamingRouteNext, StatefulStreamingRouteNext,
@@ -300,30 +290,7 @@ define_router!(
   }
 );
 
-impl<S: 'static> StreamingRouter<S> {
-  pub fn route_typed<T, H: super::StreamingHandler<T, S>>(&mut self, method: Method, path: &str, handler: H) -> &mut Self {
-    self.root.insert(strip_query(path), Some(method), Box::new(move |req, params, writer, state: &S| handler.call(req, params, writer, state)));
-    self
-  }
-  pub fn any_typed<T, H: super::StreamingHandler<T, S>>(&mut self, path: &str, handler: H) -> &mut Self {
-    self.root.insert(strip_query(path), None, Box::new(move |req, params, writer, state: &S| handler.call(req, params, writer, state)));
-    self
-  }
-  pub fn fallback_typed<T, H: super::StreamingHandler<T, S>>(&mut self, handler: H) -> &mut Self {
-    self.root.fallback = Some(Box::new(RouteEntry { handler: Box::new(move |req, params, writer, state: &S| handler.call(req, params, writer, state)), param_names: None }));
-    self
-  }
-  impl_typed_verbs!(
-    super::StreamingHandler<T, S>;
-    get_typed => Get,
-    post_typed => Post,
-    put_typed => Put,
-    patch_typed => Patch,
-    delete_typed => Delete,
-    head_typed => Head,
-    options_typed => Options,
-  );
-}
+impl_typed_router_methods!(StreamingRouter, super::StreamingHandler<T, S>, |handler| move |req, params, writer, state: &S| handler.call(req, params, writer, state));
 
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
 impl<S: 'static> StreamingRouter<S> {

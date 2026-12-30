@@ -221,6 +221,19 @@ impl<'de> de::Deserializer<'de> for UrlEncodedDeserializer<'de> {
     visitor.visit_seq(UrlEncodedSeqAccess { iter: self.iter })
   }
 
+  fn deserialize_tuple<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error> {
+    let mut access = UrlEncodedSeqAccess { iter: self.iter };
+    let val = visitor.visit_seq(&mut access)?;
+    if access.iter.peek().is_some() {
+      return Err(de::Error::custom(format!("expected {len} URL-encoded pairs, found more")));
+    }
+    Ok(val)
+  }
+
+  fn deserialize_tuple_struct<V: Visitor<'de>>(self, _name: &'static str, len: usize, visitor: V) -> Result<V::Value, Self::Error> {
+    self.deserialize_tuple(len, visitor)
+  }
+
   fn deserialize_unit<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
     if self.iter.peek().is_some() {
       return Err(de::Error::custom("expected empty URL-encoded payload for unit"));
@@ -241,7 +254,7 @@ impl<'de> de::Deserializer<'de> for UrlEncodedDeserializer<'de> {
   }
 
   serde::forward_to_deserialize_any! {
-    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf tuple tuple_struct enum identifier ignored_any
+    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf enum identifier ignored_any
   }
 }
 
@@ -294,8 +307,16 @@ impl<'de> de::Deserializer<'de> for PairDeserializer<'de> {
     self.deserialize_any(visitor)
   }
 
+  fn deserialize_tuple_struct<V: Visitor<'de>>(self, _name: &'static str, len: usize, visitor: V) -> Result<V::Value, Self::Error> {
+    self.deserialize_tuple(len, visitor)
+  }
+
+  fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
+    visitor.visit_newtype_struct(self)
+  }
+
   serde::forward_to_deserialize_any! {
-    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit unit_struct newtype_struct seq tuple_struct map struct enum identifier ignored_any
+    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit unit_struct seq map struct enum identifier ignored_any
   }
 }
 
@@ -314,12 +335,67 @@ impl<'de> SeqAccess<'de> for PairSeqAccess<'de> {
 }
 
 macro_rules! unsupported_ser_primitives {
-  ($msg:literal; $($ser_fn:ident($ty:ty)),+ $(,)?) => {
-    $(
-      fn $ser_fn(self, _v: $ty) -> Result<Self::Ok, Self::Error> {
-        Err(ser::Error::custom($msg))
+  ($msg:literal) => {
+    unsupported_ser_primitives!(@each $msg;
+      serialize_bool(bool), serialize_i8(i8), serialize_i16(i16), serialize_i32(i32), serialize_i64(i64), serialize_i128(i128),
+      serialize_u8(u8), serialize_u16(u16), serialize_u32(u32), serialize_u64(u64), serialize_u128(u128),
+      serialize_f32(f32), serialize_f64(f64), serialize_char(char), serialize_str(&str), serialize_bytes(&[u8]),
+    );
+  };
+  (@each $msg:literal; $($ser_fn:ident($ty:ty)),+ $(,)?) => {
+    $(fn $ser_fn(self, _v: $ty) -> Result<Self::Ok, Self::Error> { Err(ser::Error::custom($msg)) })+
+  };
+}
+
+macro_rules! unsupported_ser_variants {
+  ($msg:literal) => {
+    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<Self::Ok, Self::Error> {
+      Err(ser::Error::custom($msg))
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<Self::Ok, Self::Error> {
+      Err(ser::Error::custom($msg))
+    }
+    fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, Self::Error> {
+      Err(ser::Error::custom($msg))
+    }
+    fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, Self::Error> {
+      Err(ser::Error::custom($msg))
+    }
+  };
+}
+
+macro_rules! impl_seq_tuple_ser {
+  ($ty:ty, $ok:ty, |$self:ident, $val:ident| $push:expr, |$end_self:ident| $end:expr) => {
+    impl SerializeSeq for $ty {
+      type Ok = $ok;
+      type Error = UrlEncodedError;
+      fn serialize_element<T: Serialize + ?Sized>(&mut $self, $val: &T) -> Result<(), Self::Error> {
+        $push
       }
-    )+
+      fn end($end_self) -> Result<Self::Ok, Self::Error> {
+        $end
+      }
+    }
+    impl SerializeTuple for $ty {
+      type Ok = $ok;
+      type Error = UrlEncodedError;
+      fn serialize_element<T: Serialize + ?Sized>(&mut $self, $val: &T) -> Result<(), Self::Error> {
+        $push
+      }
+      fn end($end_self) -> Result<Self::Ok, Self::Error> {
+        $end
+      }
+    }
+    impl SerializeTupleStruct for $ty {
+      type Ok = $ok;
+      type Error = UrlEncodedError;
+      fn serialize_field<T: Serialize + ?Sized>(&mut $self, $val: &T) -> Result<(), Self::Error> {
+        $push
+      }
+      fn end($end_self) -> Result<Self::Ok, Self::Error> {
+        $end
+      }
+    }
   };
 }
 
@@ -336,24 +412,8 @@ impl ser::Serializer for UrlEncodedSerializer {
   type SerializeStruct = MapStructSerializer;
   type SerializeStructVariant = Impossible<String, UrlEncodedError>;
 
-  unsupported_ser_primitives!("top-level scalar cannot be URL-encoded";
-    serialize_bool(bool),
-    serialize_i8(i8),
-    serialize_i16(i16),
-    serialize_i32(i32),
-    serialize_i64(i64),
-    serialize_i128(i128),
-    serialize_u8(u8),
-    serialize_u16(u16),
-    serialize_u32(u32),
-    serialize_u64(u64),
-    serialize_u128(u128),
-    serialize_f32(f32),
-    serialize_f64(f64),
-    serialize_char(char),
-    serialize_str(&str),
-    serialize_bytes(&[u8]),
-  );
+  unsupported_ser_primitives!("top-level scalar cannot be URL-encoded");
+  unsupported_ser_variants!("top-level enum variant cannot be URL-encoded");
 
   fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
     Ok(String::new())
@@ -367,14 +427,8 @@ impl ser::Serializer for UrlEncodedSerializer {
   fn serialize_unit_struct(self, _name: &'static str) -> Result<Self::Ok, Self::Error> {
     Ok(String::new())
   }
-  fn serialize_unit_variant(self, _name: &'static str, _idx: u32, _variant: &'static str) -> Result<Self::Ok, Self::Error> {
-    Err(ser::Error::custom("top-level enum variant cannot be URL-encoded"))
-  }
   fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &'static str, value: &T) -> Result<Self::Ok, Self::Error> {
     value.serialize(self)
-  }
-  fn serialize_newtype_variant<T: Serialize + ?Sized>(self, _name: &'static str, _idx: u32, _variant: &'static str, _value: &T) -> Result<Self::Ok, Self::Error> {
-    Err(ser::Error::custom("top-level enum variant cannot be URL-encoded"))
   }
   fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
     Ok(SeqPairsSerializer { encoder: PairEncoder::new() })
@@ -385,17 +439,11 @@ impl ser::Serializer for UrlEncodedSerializer {
   fn serialize_tuple_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
     Ok(SeqPairsSerializer { encoder: PairEncoder::new() })
   }
-  fn serialize_tuple_variant(self, _name: &'static str, _idx: u32, _variant: &'static str, _len: usize) -> Result<Self::SerializeTupleVariant, Self::Error> {
-    Err(ser::Error::custom("top-level enum variant cannot be URL-encoded"))
-  }
   fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
     Ok(MapStructSerializer { encoder: PairEncoder::new(), pending_key: None })
   }
   fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeStruct, Self::Error> {
     Ok(MapStructSerializer { encoder: PairEncoder::new(), pending_key: None })
-  }
-  fn serialize_struct_variant(self, _name: &'static str, _idx: u32, _variant: &'static str, _len: usize) -> Result<Self::SerializeStructVariant, Self::Error> {
-    Err(ser::Error::custom("top-level enum variant cannot be URL-encoded"))
   }
 }
 
@@ -449,44 +497,7 @@ struct SeqPairsSerializer {
   encoder: PairEncoder,
 }
 
-impl SerializeSeq for SeqPairsSerializer {
-  type Ok = String;
-  type Error = UrlEncodedError;
-
-  fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-    value.serialize(PairEntrySerializer { encoder: &mut self.encoder })
-  }
-
-  fn end(self) -> Result<Self::Ok, Self::Error> {
-    self.encoder.finish().map_err(UrlEncodedError::from_http)
-  }
-}
-
-impl SerializeTuple for SeqPairsSerializer {
-  type Ok = String;
-  type Error = UrlEncodedError;
-
-  fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-    value.serialize(PairEntrySerializer { encoder: &mut self.encoder })
-  }
-
-  fn end(self) -> Result<Self::Ok, Self::Error> {
-    self.encoder.finish().map_err(UrlEncodedError::from_http)
-  }
-}
-
-impl SerializeTupleStruct for SeqPairsSerializer {
-  type Ok = String;
-  type Error = UrlEncodedError;
-
-  fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-    value.serialize(PairEntrySerializer { encoder: &mut self.encoder })
-  }
-
-  fn end(self) -> Result<Self::Ok, Self::Error> {
-    self.encoder.finish().map_err(UrlEncodedError::from_http)
-  }
-}
+impl_seq_tuple_ser!(SeqPairsSerializer, String, |self, value| value.serialize(PairEntrySerializer { encoder: &mut self.encoder }), |self| self.encoder.finish().map_err(UrlEncodedError::from_http));
 
 struct PairEntrySerializer<'a> {
   encoder: &'a mut PairEncoder,
@@ -503,24 +514,8 @@ impl<'a> ser::Serializer for PairEntrySerializer<'a> {
   type SerializeStruct = Impossible<(), UrlEncodedError>;
   type SerializeStructVariant = Impossible<(), UrlEncodedError>;
 
-  unsupported_ser_primitives!("expected key-value pair in URL-encoded sequence";
-    serialize_bool(bool),
-    serialize_i8(i8),
-    serialize_i16(i16),
-    serialize_i32(i32),
-    serialize_i64(i64),
-    serialize_i128(i128),
-    serialize_u8(u8),
-    serialize_u16(u16),
-    serialize_u32(u32),
-    serialize_u64(u64),
-    serialize_u128(u128),
-    serialize_f32(f32),
-    serialize_f64(f64),
-    serialize_char(char),
-    serialize_str(&str),
-    serialize_bytes(&[u8]),
-  );
+  unsupported_ser_primitives!("expected key-value pair in URL-encoded sequence");
+  unsupported_ser_variants!("expected key-value pair in URL-encoded sequence");
 
   fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
     Err(ser::Error::custom("expected key-value pair in URL-encoded sequence"))
@@ -534,14 +529,8 @@ impl<'a> ser::Serializer for PairEntrySerializer<'a> {
   fn serialize_unit_struct(self, _name: &'static str) -> Result<Self::Ok, Self::Error> {
     Err(ser::Error::custom("expected key-value pair in URL-encoded sequence"))
   }
-  fn serialize_unit_variant(self, _name: &'static str, _idx: u32, _variant: &'static str) -> Result<Self::Ok, Self::Error> {
-    Err(ser::Error::custom("expected key-value pair in URL-encoded sequence"))
-  }
   fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &'static str, value: &T) -> Result<Self::Ok, Self::Error> {
     value.serialize(self)
-  }
-  fn serialize_newtype_variant<T: Serialize + ?Sized>(self, _name: &'static str, _idx: u32, _variant: &'static str, _value: &T) -> Result<Self::Ok, Self::Error> {
-    Err(ser::Error::custom("expected key-value pair in URL-encoded sequence"))
   }
   fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
     if len.is_some_and(|n| n != 2) {
@@ -558,16 +547,10 @@ impl<'a> ser::Serializer for PairEntrySerializer<'a> {
   fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
     self.serialize_tuple(len)
   }
-  fn serialize_tuple_variant(self, _name: &'static str, _idx: u32, _variant: &'static str, _len: usize) -> Result<Self::SerializeTupleVariant, Self::Error> {
-    Err(ser::Error::custom("expected key-value pair in URL-encoded sequence"))
-  }
   fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
     Err(ser::Error::custom("expected key-value pair in URL-encoded sequence"))
   }
   fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeStruct, Self::Error> {
-    Err(ser::Error::custom("expected key-value pair in URL-encoded sequence"))
-  }
-  fn serialize_struct_variant(self, _name: &'static str, _idx: u32, _variant: &'static str, _len: usize) -> Result<Self::SerializeStructVariant, Self::Error> {
     Err(ser::Error::custom("expected key-value pair in URL-encoded sequence"))
   }
 }
@@ -606,46 +589,11 @@ impl PairTupleSerializer<'_> {
   }
 }
 
-impl SerializeSeq for PairTupleSerializer<'_> {
-  type Ok = ();
-  type Error = UrlEncodedError;
-  fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-    self.push_part(value)
-  }
-  fn end(self) -> Result<Self::Ok, Self::Error> {
-    self.finish()
-  }
-}
-
-impl SerializeTuple for PairTupleSerializer<'_> {
-  type Ok = ();
-  type Error = UrlEncodedError;
-  fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-    self.push_part(value)
-  }
-  fn end(self) -> Result<Self::Ok, Self::Error> {
-    self.finish()
-  }
-}
-
-impl SerializeTupleStruct for PairTupleSerializer<'_> {
-  type Ok = ();
-  type Error = UrlEncodedError;
-  fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-    self.push_part(value)
-  }
-  fn end(self) -> Result<Self::Ok, Self::Error> {
-    self.finish()
-  }
-}
+impl_seq_tuple_ser!(PairTupleSerializer<'_>, (), |self, value| self.push_part(value), |self| self.finish());
 
 macro_rules! serialize_part_to_string {
   ($($ser_fn:ident($ty:ty)),+ $(,)?) => {
-    $(
-      fn $ser_fn(self, v: $ty) -> Result<Self::Ok, Self::Error> {
-        Ok(Some(v.to_string()))
-      }
-    )+
+    $(fn $ser_fn(self, v: $ty) -> Result<Self::Ok, Self::Error> { Ok(Some(v.to_string())) })+
   };
 }
 
@@ -703,28 +651,28 @@ impl ser::Serializer for PartSerializer {
   fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &'static str, value: &T) -> Result<Self::Ok, Self::Error> {
     value.serialize(self)
   }
-  fn serialize_newtype_variant<T: Serialize + ?Sized>(self, _name: &'static str, _idx: u32, _variant: &'static str, _value: &T) -> Result<Self::Ok, Self::Error> {
+  fn serialize_newtype_variant<T: Serialize + ?Sized>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<Self::Ok, Self::Error> {
     Err(ser::Error::custom("unsupported nested enum variant in URL-encoded value"))
   }
-  fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+  fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
     Err(ser::Error::custom("unsupported nested sequence in URL-encoded value"))
   }
-  fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+  fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
     Err(ser::Error::custom("unsupported nested tuple in URL-encoded value"))
   }
-  fn serialize_tuple_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
+  fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
     Err(ser::Error::custom("unsupported nested tuple struct in URL-encoded value"))
   }
-  fn serialize_tuple_variant(self, _name: &'static str, _idx: u32, _variant: &'static str, _len: usize) -> Result<Self::SerializeTupleVariant, Self::Error> {
+  fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, Self::Error> {
     Err(ser::Error::custom("unsupported nested tuple variant in URL-encoded value"))
   }
-  fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+  fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
     Err(ser::Error::custom("unsupported nested map in URL-encoded value"))
   }
-  fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeStruct, Self::Error> {
+  fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, Self::Error> {
     Err(ser::Error::custom("unsupported nested struct in URL-encoded value"))
   }
-  fn serialize_struct_variant(self, _name: &'static str, _idx: u32, _variant: &'static str, _len: usize) -> Result<Self::SerializeStructVariant, Self::Error> {
+  fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, Self::Error> {
     Err(ser::Error::custom("unsupported nested struct variant in URL-encoded value"))
   }
 }
