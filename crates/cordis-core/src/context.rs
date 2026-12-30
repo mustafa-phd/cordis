@@ -37,6 +37,7 @@ type ContextLeaseTable = OnceLock<Box<[Arc<PaddedLease<Context>>; LEASE_SHARDS]>
 
 pub(super) struct RootState {
   runtime_id: u64,
+  pub(super) root_generation: AtomicU64,
   pub(super) runtime: Arc<RuntimeTracker>,
   pub(super) services: Arc<ServiceRegistryInner>,
   pub(super) components: Arc<ComponentRegistryInner>,
@@ -47,7 +48,16 @@ pub(super) struct RootState {
 impl Default for RootState {
   fn default() -> Self {
     let (runtime_id, runtime, services, components, events) = (NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed), Arc::default(), Arc::default(), Arc::default(), Arc::default());
-    Self { runtime_id, runtime, services, components, events, adm_svc_epochs: std::array::from_fn(|_| CachePadded(AtomicU64::new(0))), adm_struct_epoch: CachePadded(AtomicU64::new(0)) }
+    Self {
+      runtime_id,
+      root_generation: AtomicU64::new(1),
+      runtime,
+      services,
+      components,
+      events,
+      adm_svc_epochs: std::array::from_fn(|_| CachePadded(AtomicU64::new(0))),
+      adm_struct_epoch: CachePadded(AtomicU64::new(0)),
+    }
   }
 }
 impl RootState {
@@ -181,14 +191,23 @@ impl Context {
   }
   #[inline]
   pub(super) fn set_child_fiber(&self, fiber: Fiber, generation: u64) -> Self {
-    let mut ctx = self.map_inner(|i| {
-      i.fiber = fiber;
-      i.generation = generation;
-      i.is_root_fiber = false;
-      i.is_root_admin = false;
-    });
-    ctx.leases = Some(Arc::new(OnceLock::new()));
-    ctx
+    let s = &*self.inner;
+    Self {
+      inner: Arc::new(ContextInner {
+        root: Arc::clone(&s.root),
+        fiber,
+        is_root_fiber: false,
+        is_root_admin: false,
+        generation,
+        scope: s.scope.clone(),
+        scoped_instances: s.scoped_instances.clone(),
+        isolate_id: s.isolate_id,
+        isolate_named: s.isolate_named.clone(),
+        intercepts: s.intercepts.clone(),
+        meta: s.meta.clone(),
+      }),
+      leases: None,
+    }
   }
   #[inline]
   pub(super) fn scoped_exec_ctx(&self, caller: &Context) -> Context {

@@ -31,7 +31,7 @@ impl Fiber {
   }
   #[inline]
   fn can_dispose_sync_locked(&self, d: &FiberData, depth: Option<usize>) -> bool {
-    !d.driver_active && !d.disposed && self.inner.active_tasks.load(Ordering::Acquire) == 0 && d.provisions.is_empty() && d.disposables.iter().all(|(_, e)| e.is_sync_disposable(Some(depth)))
+    !d.driver_active && !d.disposed && self.inner.active_tasks.load(Ordering::Acquire) == 0 && !d.has_provisions() && d.disposables.iter().all(|(_, e)| e.is_sync_disposable(Some(depth)))
   }
   pub(super) fn can_dispose_sync_tree(&self, depth: usize) -> bool {
     depth <= 64 && {
@@ -41,11 +41,11 @@ impl Fiber {
   }
   pub(super) fn fiber_outcome(&self) -> Result<(), CoreError> {
     let d = read(&self.inner.data);
-    if d.disposed { Err(CoreError::Disposed) } else { d.failure.clone().map_or(Ok(()), Err) }
+    if d.disposed { Err(CoreError::Disposed) } else { d.failure().cloned().map_or(Ok(()), Err) }
   }
   #[inline]
   pub(super) fn has_pending_work(&self, d: &FiberData) -> bool {
-    d.needs_restart || d.needs_reeval || d.pending_update.is_some() || (!self.inner.is_root && d.disposed && d.state != FiberState::Disposed)
+    d.needs_restart || d.needs_reeval || d.has_pending_update() || (!self.inner.is_root && d.disposed && d.state != FiberState::Disposed)
   }
   pub fn begin_dispose(&self) {
     if !self.inner.is_root {
@@ -139,7 +139,7 @@ impl Fiber {
       }
       d.needs_reeval |= reeval;
       self.set_state_locked(&mut d, FiberState::Pending);
-      if reeval { Vec::new() } else { std::mem::take(&mut d.withheld_contender_keys) }
+      if reeval { Vec::new() } else { d.cold.as_deref_mut().map_or_else(Vec::new, |c| std::mem::take(&mut c.withheld_contender_keys)) }
     };
     self.wake_withheld_contenders(withheld);
   }
@@ -165,7 +165,7 @@ impl Fiber {
   }
   pub(super) fn notify_provisions_if(&self, notify: bool) {
     if notify {
-      let provs: Vec<_> = read(&self.inner.data).provisions.values().cloned().collect();
+      let provs: Vec<_> = read(&self.inner.data).cold.as_deref().map_or_else(Vec::new, |c| c.provisions.values().cloned().collect());
       let svcs = &self.inner.root.services;
       for b in provs {
         if svcs.has_binding_id(&b.name, b.realm, b.id) {
@@ -186,8 +186,10 @@ impl Fiber {
     let deps = {
       let mut d = write(&self.inner.data);
       d.live = false;
-      d.optional_ids.clear();
-      std::mem::take(&mut d.dependencies)
+      d.cold.as_deref_mut().map_or_else(RealmMap::default, |c| {
+        c.optional_ids.clear();
+        std::mem::take(&mut c.dependencies)
+      })
     };
     deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
   }
@@ -195,8 +197,10 @@ impl Fiber {
     self.inner.active_tasks.fetch_add(1, Ordering::AcqRel);
     let inner = Arc::clone(&self.inner);
     DropGuard(Some(move || {
-      if inner.active_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
-        inner.tasks_notify.notify_waiters();
+      if inner.active_tasks.fetch_sub(1, Ordering::AcqRel) == 1
+        && let Some(n) = inner.tasks_notify.get()
+      {
+        n.notify_waiters();
       }
     }))
   }
@@ -230,8 +234,11 @@ impl Fiber {
   pub(crate) fn retry_contender(&self) {
     if !self.inner.is_root {
       self.poke_and_notify(|d| {
-        if !d.disposed && matches!(d.failure, Some(CoreError::AlreadyRegistered { .. })) {
-          (d.failure, d.needs_reeval, d.contender_retry) = (None, true, false);
+        if !d.disposed && matches!(d.failure(), Some(CoreError::AlreadyRegistered { .. })) {
+          if let Some(c) = d.cold.as_deref_mut() {
+            c.failure = None;
+          }
+          (d.needs_reeval, d.contender_retry) = (true, false);
           true
         } else {
           if !d.disposed {
@@ -248,7 +255,7 @@ impl Fiber {
       if let Some((k, _)) = detach.filter(|&(k, id)| d.disposables.get(k).is_some_and(|e| e.id == id)) {
         d.disposables.remove(k);
       }
-      d.provisions.get(&b.name, b.realm).is_some_and(|c| c.id == b.id) && d.provisions.remove(&b.name, b.realm).is_some()
+      d.cold.as_deref_mut().is_some_and(|c| c.provisions.get(&b.name, b.realm).is_some_and(|cur| cur.id == b.id) && c.provisions.remove(&b.name, b.realm).is_some())
     };
     if removed {
       self.inner.root.bump_adm_service_hashed(b.name_hash);
@@ -270,7 +277,7 @@ impl Fiber {
   pub(crate) fn provides_in_realm(&self, name: &str, realm: RealmId) -> bool {
     let ctx = {
       let d = read(&self.inner.data);
-      if d.provisions.contains(name, realm) {
+      if d.cold.as_deref().is_some_and(|c| c.provisions.contains(name, realm)) {
         return true;
       } else if !d.runtime.as_ref().is_some_and(|rt| rt.provide.iter().any(|p| p == name)) {
         return false;
@@ -305,7 +312,10 @@ impl Fiber {
       if disp {
         return false;
       }
-      (d.failure, d.needs_restart, d.needs_reeval) = (None, true, true);
+      if let Some(c) = d.cold.as_deref_mut() {
+        c.failure = None;
+      }
+      (d.needs_restart, d.needs_reeval) = (true, true);
       true
     });
     if disp { Err(CoreError::Disposed) } else { Ok(()) }
@@ -316,13 +326,13 @@ impl Fiber {
     }
     let existing = {
       let d = read(&self.inner.data);
-      if !d.is_running() { Some(AbortSignal::new(true)) } else { d.signal.clone() }
+      if !d.is_running() { Some(AbortSignal::new(true)) } else { d.cold.as_deref().and_then(|c| c.signal.clone()) }
     };
     if let Some(sig) = existing {
       return sig;
     }
     let mut d = write(&self.inner.data);
-    if !d.is_running() { AbortSignal::new(true) } else { d.signal.get_or_insert_with(|| AbortSignal::new(false)).clone() }
+    if !d.is_running() { AbortSignal::new(true) } else { d.cold_mut().signal.get_or_insert_with(|| AbortSignal::new(false)).clone() }
   }
   #[inline]
   fn finish_disposed_cleanup(&self, c: DisposedCleanup) {
@@ -363,7 +373,7 @@ impl Fiber {
       if !d.is_running() {
         return;
       }
-      (d.tasks_cancel.get_or_insert_with(|| AbortSignal::new(false)).clone(), self.enter_task())
+      (d.cold_mut().tasks_cancel.get_or_insert_with(|| AbortSignal::new(false)).clone(), self.enter_task())
     };
     self.inner.root.runtime.spawn(Box::pin(async move {
       let _g = guard;
@@ -392,10 +402,15 @@ impl Fiber {
       return;
     }
     if std::mem::take(&mut d.contender_retry) && matches!(err, CoreError::AlreadyRegistered { .. }) {
-      return (d.failure, d.needs_reeval) = (None, true);
+      if let Some(c) = d.cold.as_deref_mut() {
+        c.failure = None;
+      }
+      d.needs_reeval = true;
+      return;
     }
-    d.failure = Some(err.clone());
-    let withheld = std::mem::take(&mut d.withheld_contender_keys);
+    let cold = d.cold_mut();
+    cold.failure = Some(err.clone());
+    let withheld = std::mem::take(&mut cold.withheld_contender_keys);
     self.set_state_locked(&mut d, FiberState::Failed);
     drop(d);
     self.wake_withheld_contenders(withheld);
@@ -407,7 +422,7 @@ impl Fiber {
     }
     let (state, reason, pi) = {
       let d = read(&self.inner.data);
-      (d.state, d.failure.as_ref().map(ToString::to_string), (d.state == FiberState::Pending).then(|| (d.ctx.clone(), d.generation, d.inject.clone())))
+      (d.state, d.failure().map(ToString::to_string), (d.state == FiberState::Pending).then(|| (d.ctx.clone(), d.generation, d.inject.clone())))
     };
     match state {
       FiberState::Pending => {
@@ -471,17 +486,25 @@ impl Fiber {
   }
   fn extract_disposed_locked(&self, d: &mut FiberData, clear_driver: bool) -> DisposedCleanup {
     (d.live, d.needs_reeval, d.needs_restart, d.observed) = (false, false, false, d.requested);
-    d.optional_ids.clear();
     clear_driver.then(|| d.driver_active = false);
-    let (has_prov, pending_update, contender_keys, withheld_contender_keys, deps) =
-      (std::mem::take(&mut d.has_provider_entry), d.pending_update.take(), std::mem::take(&mut d.contender_keys), std::mem::take(&mut d.withheld_contender_keys), std::mem::take(&mut d.dependencies));
+    let has_prov = std::mem::take(&mut d.has_provider_entry);
+    let (pending_update, contender_keys, withheld_contender_keys, deps) = match d.cold.as_deref_mut() {
+      Some(c) => {
+        c.optional_ids.clear();
+        if !self.inner.is_root {
+          c.failure = None;
+        }
+        (c.pending_update.take(), std::mem::take(&mut c.contender_keys), std::mem::take(&mut c.withheld_contender_keys), std::mem::take(&mut c.dependencies))
+      }
+      None => (None, Vec::new(), Vec::new(), RealmMap::default()),
+    };
     self.set_state_locked(d, FiberState::Disposed);
     let (base, declared, rt_id, old_inject) = if self.inner.is_root {
       (None, Vec::new(), None, None)
     } else {
       let (decl, old_inj) = (d.runtime.as_ref().map(|r| r.provide.clone()).unwrap_or_default(), d.inject.take().filter(|i| !i.is_empty()));
       let base = old_inj.as_ref().map(|_| d.ctx.take().unwrap_or_else(|| self.make_ctx(d.generation)));
-      (d.config, d.ctx, d.failure) = (None, None, None);
+      (d.config, d.ctx) = (None, None);
       let rt_id = d.runtime.take().and_then(|r| r.remove_fiber(self.id()).then_some(r.id));
       (base, decl, rt_id, old_inj)
     };
@@ -507,7 +530,8 @@ impl Fiber {
     let w = &self.inner.settle_waiters;
     w.fetch_add(1, Ordering::AcqRel);
     let _g = DropGuard(Some(|| _ = w.fetch_sub(1, Ordering::AcqRel)));
-    self.inner.root.runtime.wait_until(&self.inner.settle_notify, pred).await;
+    let notify = self.inner.settle_notify.get_or_init(|| Box::new(tokio::sync::Notify::new()));
+    self.inner.root.runtime.wait_until(notify, pred).await;
   }
   pub async fn await_active(&self) -> Result<(), CoreError> {
     let b = self.inner.state_bits.load(Ordering::Acquire);
@@ -520,7 +544,7 @@ impl Fiber {
     }
     match self.settle().await {
       FiberSnapshot::Active => Ok(()),
-      FiberSnapshot::Failed { reason } => Err(read(&self.inner.data).failure.clone().unwrap_or(CoreError::Custom(reason))),
+      FiberSnapshot::Failed { reason } => Err(read(&self.inner.data).failure().cloned().unwrap_or(CoreError::Custom(reason))),
       FiberSnapshot::Pending { missing } => Err(CoreError::Pending(missing)),
       FiberSnapshot::Disposed => Err(CoreError::Disposed),
       _ => Err(CoreError::NotRunning),
@@ -532,8 +556,9 @@ impl Fiber {
     let (inserted, disp) = {
       let mut d = write(&self.inner.data);
       self.ensure_running_gen_locked(&d, ctx.generation(), true)?;
-      let inserted = d.provisions.insert(Arc::clone(&n), r, Arc::clone(&binding)).is_none();
-      (!d.withheld_contender_keys.is_empty()).then(|| d.withheld_contender_keys.retain(|(kn, kr)| !(*kr == r && kn.as_ref() == n.as_ref())));
+      let cold = d.cold_mut();
+      let inserted = cold.provisions.insert(Arc::clone(&n), r, Arc::clone(&binding)).is_none();
+      (!cold.withheld_contender_keys.is_empty()).then(|| cold.withheld_contender_keys.retain(|(kn, kr)| !(*kr == r && kn.as_ref() == n.as_ref())));
       d.has_provider_entry |= inserted && !self.inner.is_root;
       (inserted, self.push_internal_disposable(&mut d, InternalDisposer::Provider { svcs, binding }, Some(label)))
     };
@@ -549,8 +574,8 @@ impl Fiber {
       &ctx,
       move || {
         let entry = Arc::new((AtomicBool::new(true), handler));
-        let (key, inner_d) = (write(&inner.data).update_hooks.push_back(Arc::clone(&entry)), Arc::clone(&inner));
-        Ok(EffectOutput::sync(move || Ok(_ = entry.0.swap(false, Ordering::AcqRel).then(|| write(&inner_d.data).update_hooks.remove(key)))))
+        let (key, inner_d) = (write(&inner.data).cold_mut().update_hooks.push_back(Arc::clone(&entry)), Arc::clone(&inner));
+        Ok(EffectOutput::sync(move || Ok(_ = entry.0.swap(false, Ordering::AcqRel).then(|| write(&inner_d.data).cold.as_deref_mut().and_then(|c| c.update_hooks.remove(key))))))
       },
       Some("update"),
     )
@@ -562,7 +587,7 @@ impl Fiber {
     let ((tx, rx), mut disposed, mut superseded) = (oneshot::channel(), false, None);
     self.poke_and_notify(|d| {
       disposed = d.disposed;
-      !disposed && (superseded = d.pending_update.replace((config, tx)), true).1
+      !disposed && (superseded = d.cold_mut().pending_update.replace((config, tx)), true).1
     });
     if disposed {
       return Box::pin(ready(Err(CoreError::Disposed)));
@@ -587,7 +612,11 @@ impl Fiber {
       }
       (d.disposed, d.needs_restart, d.needs_reeval, d.requested) = (true, false, false, d.requested + 1);
       let parent_disp = detach_parent.then(|| d.parent_disposer.take()).flatten();
-      let (signal, tasks_cancel, disposables) = (d.signal.take(), d.tasks_cancel.take(), std::mem::take(&mut d.disposables));
+      let (signal, tasks_cancel) = match d.cold.as_deref_mut() {
+        Some(c) => (c.signal.take(), c.tasks_cancel.take()),
+        None => (None, None),
+      };
+      let disposables = std::mem::take(&mut d.disposables);
       let fast = if disposables.is_empty() && signal.is_none() {
         Some(self.extract_disposed_locked(&mut d, true))
       } else {
@@ -595,7 +624,13 @@ impl Fiber {
       };
       (parent_disp, signal, tasks_cancel, disposables, fast)
     };
-    parent_disp.into_iter().for_each(|pd| pd.entry.detach_from_owner());
+    if let Some(pd) = parent_disp {
+      if let Some(parent) = &self.inner.parent {
+        pd.entry.detach_from_known_owner(&parent.fiber().inner);
+      } else {
+        pd.entry.detach_from_owner();
+      }
+    }
     drop(tasks_cancel);
     if let Some(cleanup) = fast_cleanup {
       return (self.finish_disposed_cleanup(cleanup), true).1;
@@ -629,6 +664,7 @@ impl Fiber {
         return;
       }
       d.has_provider_entry |= !runtime.provide.is_empty();
+      self.inner.has_explicit_name.store(runtime.name.is_some(), Ordering::Release);
       (d.runtime.replace(Arc::clone(&runtime)), std::mem::replace(&mut d.inject, (!inject.is_empty()).then_some(inject)))
     };
     self.inner.root.bump_adm_structural();

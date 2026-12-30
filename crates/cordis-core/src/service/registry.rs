@@ -15,7 +15,7 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use std::{
   any::{Any, TypeId},
-  cell::Cell,
+  cell::{Cell, RefCell},
   future::Future,
   sync::{
     Arc, LazyLock, Mutex, OnceLock, RwLock, Weak,
@@ -208,6 +208,7 @@ pub(super) const SVC_TLS_SIZE: usize = 16;
 
 pub(super) const SVC_TLS_FAST_WEAK: u32 = 1 << 30;
 pub(super) const SVC_TLS_COMBINED: u32 = 1 << 29;
+pub(super) const SVC_TLS_SKIP_ADM: u32 = 1 << 28;
 pub(super) struct SvcTlsSlot {
   pub(super) reg_id: Cell<u64>,
   pub(super) iso_id: Cell<u64>,
@@ -218,7 +219,7 @@ pub(super) struct SvcTlsSlot {
   pub(super) ctx_ptr: Cell<usize>,
   pub(super) shard_and_flags: Cell<u32>,
   pub(super) shard_ver: Cell<u64>,
-  pub(super) weak: Cell<Option<Weak<dyn Any + Send + Sync>>>,
+  pub(super) weak: RefCell<Option<Weak<dyn Any + Send + Sync>>>,
 }
 impl SvcTlsSlot {
   const fn empty() -> Self {
@@ -233,7 +234,7 @@ impl SvcTlsSlot {
       ctx_ptr: Cell::new(0),
       shard_and_flags: Cell::new(0),
       shard_ver: Cell::new(0),
-      weak: Cell::new(None),
+      weak: RefCell::new(None),
     }
   }
 }
@@ -262,6 +263,10 @@ thread_local! { pub(super) static SVC_TLS_CACHE: SvcTlsCache = const { SvcTlsCac
 
 pub(super) type NamedCell = Arc<ArcSwapOption<SlotEntry>>;
 pub(super) type NamedShard = RealmMap<NamedCell>;
+pub(super) struct LastCombined {
+  pub(super) ctx_ptr: usize,
+  pub(super) table: Box<dyn Any + Send + Sync>,
+}
 pub(super) struct TypedEntry {
   pub(super) tid: TypeId,
   pub(super) realm: RealmId,
@@ -273,13 +278,14 @@ pub(super) struct TypedEntry {
   pub(super) provider_ctx: Context,
   pub(super) leases: OnceLock<Box<dyn Any + Send + Sync>>,
   pub(super) combined_leases: OnceLock<Box<dyn Any + Send + Sync>>,
+  pub(super) last_combined: ArcSwapOption<LastCombined>,
 }
 type ServiceLeaseTable<S> = Option<Box<[Arc<PaddedLease<Arc<S>>>; LEASE_SHARDS]>>;
 type CombinedLeaseTable<S> = Option<Box<[Arc<PaddedLease<CombinedLease<S>>>; LEASE_SHARDS]>>;
 impl TypedEntry {
   #[allow(clippy::too_many_arguments)]
   pub(super) fn new(tid: TypeId, realm: RealmId, provider_is_root: bool, value: AnyArc, check: Option<ValueCheckFn>, binding_id: u64, provider: Fiber, provider_ctx: Context) -> Self {
-    Self { tid, realm, provider_is_root, value, check, binding_id, provider, provider_ctx, leases: OnceLock::new(), combined_leases: OnceLock::new() }
+    Self { tid, realm, provider_is_root, value, check, binding_id, provider, provider_ctx, leases: OnceLock::new(), combined_leases: OnceLock::new(), last_combined: ArcSwapOption::empty() }
   }
   #[inline]
   pub(super) fn lease_for<S: Service>(&self, shard: usize) -> Option<&Arc<PaddedLease<Arc<S>>>> {
@@ -291,23 +297,36 @@ impl TypedEntry {
     table.downcast_ref::<ServiceLeaseTable<S>>()?.as_deref().map(|arr| &arr[shard])
   }
   #[inline]
+  fn build_combined_table<S: Service>(&self, use_site: &Context) -> Box<dyn Any + Send + Sync> {
+    let svc = Arc::clone(&self.value).downcast::<S>().ok();
+    let base = use_site.without_leases();
+    let boxed: CombinedLeaseTable<S> = svc.map(|s| Box::new(std::array::from_fn(|_| Arc::new(PaddedLease(CombinedLease { service: Arc::clone(&s), use_site: base.clone() })))));
+    Box::new(boxed) as Box<dyn Any + Send + Sync>
+  }
+  #[inline]
   pub(super) fn combined_lease_for<S: Service>(&self, shard: usize) -> Option<&Arc<PaddedLease<CombinedLease<S>>>> {
-    let table = self.combined_leases.get_or_init(|| {
-      let svc = Arc::clone(&self.value).downcast::<S>().ok();
-      let boxed: CombinedLeaseTable<S> = svc.map(|s| Box::new(std::array::from_fn(|_| Arc::new(PaddedLease(CombinedLease { service: Arc::clone(&s), use_site: self.provider_ctx.clone() })))));
-      Box::new(boxed) as Box<dyn Any + Send + Sync>
-    });
+    let table = self.combined_leases.get_or_init(|| self.build_combined_table::<S>(&self.provider_ctx));
     table.downcast_ref::<CombinedLeaseTable<S>>()?.as_deref().map(|arr| &arr[shard])
   }
-  pub(super) fn weak_lease_for<S: Service>(&self, shard: usize, combined: bool) -> Option<Weak<dyn Any + Send + Sync>> {
-    if combined {
-      self.combined_lease_for::<S>(shard).map(|a| Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>)))
-    } else {
-      self.lease_for::<S>(shard).map(|a| Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>)))
+  pub(super) fn weak_lease_for<S: Service>(&self, shard: usize, ctx: &Context) -> Option<(Weak<dyn Any + Send + Sync>, bool)> {
+    if ctx.ptr_eq(&self.provider_ctx) {
+      return self.combined_lease_for::<S>(shard).map(|a| (Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>)), true));
     }
+    let ctx_ptr = ctx.inner_ptr();
+    let guard = self.last_combined.load();
+    if let Some(lc) = guard.as_deref().filter(|lc| lc.ctx_ptr == ctx_ptr)
+      && let Some(arr) = lc.table.downcast_ref::<CombinedLeaseTable<S>>().and_then(|o| o.as_deref())
+    {
+      return Some((Arc::downgrade(&(Arc::clone(&arr[shard]) as Arc<dyn Any + Send + Sync>)), true));
+    }
+    drop(guard);
+    let table = self.build_combined_table::<S>(ctx);
+    let weak = table.downcast_ref::<CombinedLeaseTable<S>>()?.as_deref().map(|arr| Arc::downgrade(&(Arc::clone(&arr[shard]) as Arc<dyn Any + Send + Sync>)))?;
+    self.last_combined.store(Some(Arc::new(LastCombined { ctx_ptr, table })));
+    Some((weak, true))
   }
 }
-pub(super) type MakeWeakFn = fn(&TypedEntry, usize, bool) -> Option<Weak<dyn Any + Send + Sync>>;
+pub(super) type MakeWeakFn = fn(&TypedEntry, usize, &Context) -> Option<(Weak<dyn Any + Send + Sync>, bool)>;
 pub(super) type TypedCell = Arc<ArcSwapOption<TypedEntry>>;
 pub(super) type TypedShard = SingleOrMap<(TypeId, RealmId), TypedCell>;
 pub(super) type OldTypedSlot = (Option<Arc<TypedShard>>, Option<Arc<TypedEntry>>, Option<Arc<TypedEntry>>);

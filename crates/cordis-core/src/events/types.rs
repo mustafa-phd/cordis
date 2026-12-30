@@ -51,24 +51,81 @@ pub(super) static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
-  static SYNC_EMIT_DEPTH: Cell<u16> = const { Cell::new(0) };
+  pub(super) static EVT_TLS_CACHE: EvtTlsCache = const { EvtTlsCache::empty() };
+}
+pub(super) const EVT_TLS_SLOTS: usize = 64;
+pub(super) struct EvtTlsSlot {
+  pub(super) bus_id: Cell<u64>,
+  pub(super) ver: Cell<u64>,
+  pub(super) tid: Cell<std::any::TypeId>,
+  pub(super) weak: std::cell::RefCell<Option<std::sync::Weak<dyn Any + Send + Sync>>>,
+}
+impl EvtTlsSlot {
+  const fn empty() -> Self {
+    Self { bus_id: Cell::new(0), ver: Cell::new(0), tid: Cell::new(std::any::TypeId::of::<()>()), weak: std::cell::RefCell::new(None) }
+  }
+}
+pub(super) struct EvtTlsCache {
+  pub(super) sync_depth: Cell<u16>,
+  lease_shard: Cell<u8>,
+  pub(super) slots: [EvtTlsSlot; EVT_TLS_SLOTS],
+}
+impl EvtTlsCache {
+  const fn empty() -> Self {
+    Self { sync_depth: Cell::new(0), lease_shard: Cell::new(u8::MAX), slots: [const { EvtTlsSlot::empty() }; EVT_TLS_SLOTS] }
+  }
+  #[inline(always)]
+  pub(super) fn lease_shard(&self) -> usize {
+    let s = self.lease_shard.get();
+    if s != u8::MAX { s as usize } else { self.init_lease_shard() }
+  }
+  #[cold]
+  #[inline(never)]
+  fn init_lease_shard(&self) -> usize {
+    let s = crate::context::next_lease_shard();
+    self.lease_shard.set(s as u8);
+    s
+  }
+}
+#[inline(always)]
+pub(super) const fn evt_tls_idx(bus_id: u64, name_hash: u64) -> usize {
+  ((bus_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ name_hash ^ (name_hash >> 32)) as usize) & (EVT_TLS_SLOTS - 1)
 }
 pub(super) struct SyncDepthGuard(u16);
 impl SyncDepthGuard {
   #[inline(always)]
   pub(super) fn enter() -> Option<Self> {
-    SYNC_EMIT_DEPTH.with(|c| {
-      let d = c.get();
+    EVT_TLS_CACHE.with(|c| {
+      let d = c.sync_depth.get();
       if d >= MAX_SYNC_EMIT_DEPTH {
         return None;
       }
-      c.set(d + 1);
+      c.sync_depth.set(d.wrapping_add(1));
       Some(Self(d))
     })
   }
   #[inline(always)]
+  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce(&EvtTlsCache) -> Result<R, Box<AggregateError>>) -> Result<R, Box<AggregateError>> {
+    struct Reset<'a>(&'a Cell<u16>, u16);
+    impl Drop for Reset<'_> {
+      #[inline(always)]
+      fn drop(&mut self) {
+        self.0.set(self.1);
+      }
+    }
+    EVT_TLS_CACHE.with(|c| {
+      let d = c.sync_depth.get();
+      if d >= MAX_SYNC_EMIT_DEPTH {
+        return Err(EventBus::make_agg_err(name, vec![Self::depth_err(name)]));
+      }
+      c.sync_depth.set(d.wrapping_add(1));
+      let _reset = Reset(&c.sync_depth, d);
+      f(c)
+    })
+  }
+  #[inline(always)]
   pub(super) fn is_at_limit() -> bool {
-    SYNC_EMIT_DEPTH.with(|c| c.get() >= MAX_SYNC_EMIT_DEPTH)
+    EVT_TLS_CACHE.with(|c| c.sync_depth.get() >= MAX_SYNC_EMIT_DEPTH)
   }
   #[cold]
   #[inline(never)]
@@ -80,7 +137,7 @@ impl Drop for SyncDepthGuard {
   #[inline(always)]
   fn drop(&mut self) {
     let prev = self.0;
-    let _ = SYNC_EMIT_DEPTH.try_with(|c| c.set(prev));
+    let _ = EVT_TLS_CACHE.try_with(|c| c.sync_depth.set(prev));
   }
 }
 

@@ -278,8 +278,12 @@ impl Context {
     let (bus, fiber, priority, wild_bits) = (&self.inner.root.events, self.fiber(), options.priority, handler.wild_bits());
     let slot = match &target {
       Ok((nh, name)) => HookSlot::Exact(*nh, name, priority),
-      Err(wk) => HookSlot::Wildcard(wk.clone(), priority),
+      Err(wk) => HookSlot::Wildcard(Box::new(wk.clone()), priority),
     };
+    let fiber_name = OnceLock::new();
+    if let Some(n) = fiber.explicit_name() {
+      _ = fiber_name.set(n);
+    }
     let entry = Arc::new(HookEntry {
       state: AtomicUsize::new(effective_max.map_or(STATE_UNBOUNDED, |n| n.min(STATE_UNBOUNDED - 1))),
       chain_key: AtomicU64::new(Key::NONE_RAW),
@@ -295,7 +299,7 @@ impl Context {
       priority,
       fiber_id: fiber.id(),
       fiber_path: (!fiber.is_root()).then(|| fiber.ancestor_ids().clone()),
-      fiber_name: (!fiber.is_root()).then(|| fiber.name_arc()),
+      fiber_name,
       label: options.label,
       payload_ty,
       payload_name,
@@ -348,7 +352,7 @@ impl SyncModeDispatch {
     EventBus::make_agg_err(name, vec![err.map_or_else(|p| CoreError::from_panic(p, name).to_string(), |e| *e)])
   }
   #[inline(always)]
-  fn run_fast_one(name: &'static str, f: impl FnOnce() -> Option<Box<ErrMsg>>, ok_val: impl FnOnce() -> usize) -> Result<usize, Box<AggregateError>> {
+  pub(super) fn run_fast_one(name: &'static str, f: impl FnOnce() -> Option<Box<ErrMsg>>, ok_val: impl FnOnce() -> usize) -> Result<usize, Box<AggregateError>> {
     match std::panic::catch_unwind(AssertUnwindSafe(f)) {
       Ok(None) => Ok(ok_val()),
       Ok(Some(err)) => Err(Self::fast_one_err(name, Ok(err))),
@@ -370,7 +374,10 @@ impl<E: EventKey<Mode = SyncMode>> SyncDispatch<E> for SyncModeDispatch {
           return Some(Self::run_fast_one(E::NAME, || f(payload), || 1));
         }
         FastSlice::Two(pair) if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() => {
-          return Some(EventBus::run_fast_two::<false, _, _>(E::NAME, snap, &shard.dispose_epoch, pair, &mut (), |f, _| f(payload), |_| false));
+          return Some(EventBus::run_fast_two::<false, _, _>(E::NAME, snap.dispose_epoch, &snap.entries, &shard.dispose_epoch, pair, &mut (), |f, _| f(payload), |_| false));
+        }
+        FastSlice::Many(slice) if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() => {
+          return Some(EventBus::run_fast_sync_unscoped(E::NAME, snap.dispose_epoch, &snap.entries, &shard.dispose_epoch, slice, payload));
         }
         _ => {}
       }
@@ -401,7 +408,7 @@ impl<E: EventKey<Mode = MutSyncMode>> SyncDispatch<E> for MutSyncModeDispatch {
       match fast {
         FastSlice::One(f) => return Some(SyncModeDispatch::run_fast_one(E::NAME, || f(state.0, &mut state.1), || 0).map(|_| usize::from(state.1.is_propagation_stopped()))),
         FastSlice::Two(pair) => {
-          let res = EventBus::run_fast_two::<true, _, _>(E::NAME, snap, &shard.dispose_epoch, pair, &mut state, |f, s| f(s.0, &mut s.1), |s| s.1.is_propagation_stopped());
+          let res = EventBus::run_fast_two::<true, _, _>(E::NAME, snap.dispose_epoch, &snap.entries, &shard.dispose_epoch, pair, &mut state, |f, s| f(s.0, &mut s.1), |s| s.1.is_propagation_stopped());
           return Some(res.map(|_| usize::from(state.1.is_propagation_stopped())));
         }
         FastSlice::Many(_) => {}
