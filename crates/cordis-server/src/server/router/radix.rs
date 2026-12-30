@@ -683,6 +683,11 @@ fn render_route_template(segs: &[ParsedSeg], route_name: &str, pairs: &[(&str, &
         let key = name.as_deref().unwrap_or("*");
         let raw = find(key).ok_or_else(|| missing(key))?;
         let trimmed = raw.strip_prefix('/').unwrap_or(raw);
+        if !trimmed.is_empty()
+          && let Some(prev) = omitted_opt
+        {
+          return Err(bad(key, &format!("cannot provide non-empty wildcard parameter while earlier optional parameter '{prev}' is omitted")));
+        }
         for part in trimmed.split('/').filter(|_| !trimmed.is_empty()) {
           ensure!(
             !(part.is_empty() || part == "." || part == ".."),

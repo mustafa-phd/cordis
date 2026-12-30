@@ -879,6 +879,74 @@ async fn url_for_security_multi_optional_inline_separators_and_group_naming() {
 }
 
 #[tokio::test]
+async fn url_for_optional_before_wildcard_prevents_param_shifting() {
+  let (ctx, srv) = start_no_comp().await;
+  let assert_invalid = |res: Result<String, ServerError>| {
+    let err = res.unwrap_err();
+    assert!(matches!(err, ServerError::Http(ref e) if e.code.as_deref() == Some("INVALID_ROUTE_PARAM")), "expected INVALID_ROUTE_PARAM, got {err:?}");
+  };
+
+  // 1. Optional param directly before wildcard: empty wildcard and populated optional both round-trip;
+  // omitted (or empty) optional + non-empty wildcard is rejected to prevent shifting.
+  let h_opt_wild = srv
+    .on_with_options(&ctx, "GET", "/files/:lang?/*filepath", RouteOptions::new().name("opt_files"), |req, res| async move {
+      res.text(format!("lang={};filepath={}", req.param("lang").unwrap_or("none"), req.param("filepath").unwrap_or("")));
+      Ok(())
+    })
+    .unwrap();
+
+  for (params, expected_url, expected_body) in [
+    (vec![("filepath", "")], "/files", "lang=none;filepath="),
+    (vec![("lang", ""), ("filepath", "")], "/files", "lang=none;filepath="),
+    (vec![("lang", "en"), ("filepath", "docs/a.txt")], "/files/en/docs/a.txt", "lang=en;filepath=docs/a.txt"),
+  ] {
+    let url = srv.url_for("opt_files", params).unwrap();
+    assert_eq!(url, expected_url);
+    let resp = send(&srv, TestRequest::get(&url)).await;
+    assert_eq!((resp.status, resp.text().as_str()), (200, expected_body));
+  }
+  assert_invalid(srv.url_for("opt_files", [("filepath", "docs/a.txt")]));
+  assert_invalid(srv.url_for("opt_files", [("lang", ""), ("filepath", "docs/a.txt")]));
+  h_opt_wild.dispose();
+
+  // 2. Optional param separated from wildcard by a static delimiter renders and round-trips cleanly.
+  let _h_delimited_wild = srv
+    .on_with_options(&ctx, "GET", "/:lang?/files/*filepath", RouteOptions::new().name("lang_files"), |req, res| async move {
+      res.text(format!("lang={};filepath={}", req.param("lang").unwrap_or("none"), req.param("filepath").unwrap_or("")));
+      Ok(())
+    })
+    .unwrap();
+
+  for (params, expected_url, expected_body) in [
+    (vec![("filepath", "docs/a.txt")], "/files/docs/a.txt", "lang=none;filepath=docs/a.txt"),
+    (vec![("lang", "en"), ("filepath", "docs/a.txt")], "/en/files/docs/a.txt", "lang=en;filepath=docs/a.txt"),
+  ] {
+    let url = srv.url_for("lang_files", params).unwrap();
+    assert_eq!(url, expected_url);
+    let resp = send(&srv, TestRequest::get(&url)).await;
+    assert_eq!((resp.status, resp.text().as_str()), (200, expected_body));
+  }
+
+  // 3. Optional param bridged by a required param before wildcard: rejects non-empty wildcard when omitted,
+  // while empty wildcard round-trips cleanly.
+  let _h_bridge_wild = srv
+    .on_with_options(&ctx, "GET", "/bridge/:a?/:req/*filepath", RouteOptions::new().name("bridge_files"), |req, res| async move {
+      res.text(format!("a={};req={};filepath={}", req.param("a").unwrap_or("none"), req.param("req").unwrap_or("none"), req.param("filepath").unwrap_or("")));
+      Ok(())
+    })
+    .unwrap();
+
+  let url = srv.url_for("bridge_files", [("req", "mid"), ("filepath", "")]).unwrap();
+  assert_eq!(url, "/bridge/mid");
+  let resp = send(&srv, TestRequest::get(&url)).await;
+  assert_eq!((resp.status, resp.text().as_str()), (200, "a=none;req=mid;filepath="));
+  assert_invalid(srv.url_for("bridge_files", [("req", "mid"), ("filepath", "x/y")]));
+  assert_invalid(srv.url_for("bridge_files", [("a", ""), ("req", "mid"), ("filepath", "x/y")]));
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
 async fn router_param_cap_backtracking_does_not_leak_stale_params() {
   let (ctx, srv) = in_mem(ServerConfig::default());
   srv
