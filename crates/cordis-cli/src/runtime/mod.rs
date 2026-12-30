@@ -588,6 +588,7 @@ pub struct LiveEnvReader(LiveEnvMap);
 
 mod boot;
 mod services;
+#[cfg(feature = "builder")]
 pub(crate) use boot::flush_logger_async;
 pub use boot::{
   WatchBatch, WatchDebouncer, build_logger_async, matches_env_watch_path, next_debounced_batch, run_debounced_channel_loop, run_in_process_with_boot_options, run_in_process_with_env,

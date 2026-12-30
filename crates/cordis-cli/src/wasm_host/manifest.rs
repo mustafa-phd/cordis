@@ -56,7 +56,7 @@ impl F {
     match self {
       Self::Str => s(),
       #[cfg(feature = "template")]
-      Self::Str1 => SchemaType::from(cordis_spec::SchemaKind::String { min_len: Some(1), max_len: None, one_of: None, format: None }),
+      Self::Str1 => SchemaType::from(cordis_spec::SchemaKind::String { min_len: Some(1), max_len: None, one_of: None, format: None, starts_with: None, ends_with: None, contains: None }),
       Self::Bool => SchemaType::boolean(),
       Self::AnyObj => SchemaType::object().lenient().build(),
       Self::StrArr => sa(),

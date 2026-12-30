@@ -1577,7 +1577,7 @@ async fn integrity_rejects_oversized_and_non_regular_files() {
   let big_wasm = dir.join("big.wasm");
   create_sparse(&big_wasm, (MAX_WASM_FILE_BYTES + 1) as u64);
   assert!(
-    run_sign_wasm(&SignWasmOptions { wasm_path: ps(&big_wasm), secret_key_path: ps(&sk), out_path: None, plugin_name: Some("p".into()), manifest_path: None })
+    run_sign_wasm(&SignWasmOptions { wasm_path: ps(&big_wasm), secret_key_path: ps(&sk), out_path: None, plugin_name: Some("p".into()), manifest_path: None, json: false })
       .unwrap_err()
       .contains("exceeds maximum allowed size")
   );
@@ -1585,16 +1585,20 @@ async fn integrity_rejects_oversized_and_non_regular_files() {
   let big_sig = dir.join("big.sig");
   create_sparse(&big_sig, (MAX_SIGNATURE_FILE_BYTES + 1) as u64);
   assert!(
-    run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&ok_wasm), sig_path: Some(ps(&big_sig)), trust_keys: vec![ps(&pk)], plugin_name: None, manifest_path: None })
+    run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&ok_wasm), sig_path: Some(ps(&big_sig)), trust_keys: vec![ps(&pk)], plugin_name: None, manifest_path: None, json: false })
       .unwrap_err()
       .contains("exceeds maximum allowed size")
   );
   let big_ledger = dir.join("big.ledger");
   create_sparse(&big_ledger, (MAX_LEDGER_FILE_BYTES + 1) as u64);
-  assert!(run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&big_ledger), secret_key_path: ps(&sk), out_path: None }).unwrap_err().contains("exceeds maximum allowed size"));
-  assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&big_ledger), sig_path: None, trust_keys: vec![] }).unwrap_err().contains("exceeds maximum allowed size"));
+  assert!(run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&big_ledger), secret_key_path: ps(&sk), out_path: None, json: false }).unwrap_err().contains("exceeds maximum allowed size"));
+  assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&big_ledger), sig_path: None, trust_keys: vec![], json: false }).unwrap_err().contains("exceeds maximum allowed size"));
   let valid_ledger = dir.write_file("ok.ledger", IntegrityLedger::new().to_postcard().unwrap());
-  assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&valid_ledger), sig_path: Some(ps(&big_sig)), trust_keys: vec![ps(&pk)] }).unwrap_err().contains("exceeds maximum allowed size"));
+  assert!(
+    run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&valid_ledger), sig_path: Some(ps(&big_sig)), trust_keys: vec![ps(&pk)], json: false })
+      .unwrap_err()
+      .contains("exceeds maximum allowed size")
+  );
   let txt = dir.write_file("note.txt", "hello bounded async");
   assert_eq!(read_bounded_string_async(&txt, 64).await.unwrap(), "hello bounded async");
   assert!(read_bounded_string_async(&txt, 5).await.unwrap_err().to_string().contains("exceeds maximum allowed size"));

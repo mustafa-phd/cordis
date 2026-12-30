@@ -485,9 +485,10 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
 }
 
 mod watch;
+#[cfg(feature = "server")]
+pub use watch::resolve_dev_server_urls_from_tree;
 pub(crate) use watch::run_build_watch_loop;
-use watch::{
-  active_dev_server_url, active_dev_server_urls, collect_hmr_extra_dirs, log_hmr_reload_events, plugin_build_eq, rebuild_dev_plugins, reload_watch_batch, spawn_tty_shortcut_reader,
-  start_watch_context, sync_and_reload_hmr, sync_hmr_wasm_plugins_async,
-};
-pub use watch::{reload_dev_specs_with_env_on_watch_batch, resolve_dev_server_urls_from_tree, resolve_dev_server_urls_with_lan_ips};
+use watch::{active_dev_server_url, active_dev_server_urls, plugin_build_eq, rebuild_dev_plugins, reload_watch_batch, spawn_tty_shortcut_reader, start_watch_context};
+#[cfg(feature = "hmr")]
+use watch::{collect_hmr_extra_dirs, log_hmr_reload_events, sync_and_reload_hmr, sync_hmr_wasm_plugins_async};
+pub use watch::{reload_dev_specs_with_env_on_watch_batch, resolve_dev_server_urls_with_lan_ips};

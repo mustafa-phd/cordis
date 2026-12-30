@@ -314,6 +314,7 @@ const KEYGEN_O: &[OptSpec] = &[
   OptSpec::vl("role", None, "role", "Authorized key role").vals(&["wasm-plugin", "checkpoint", "root", "operational"]),
   OptSpec::vl("out-trust-store", None, "path", "Role-scoped postcard trust store output"),
   OptSpec::fl("force", Some('f'), "Overwrite existing keys"),
+  JS,
   H,
 ];
 const VL_SIG: OptSpec = OptSpec::vl("sig", None, "path", "Detached checkpoint signature path");
@@ -336,10 +337,10 @@ pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("config", &[], &[], "cordis config [config] [options]", "Inspect resolved configuration", &[FMT, KY, OR, DF, RV, MD, EF, NE, EP, NEP, CF, H]),
   cmd("doctor", &[], &[], "cordis doctor [config] [options]", "Run env & integrity diagnostics", &[FX, DR, TG, WS, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H]),
   cmd("keygen", &[], &[], "cordis keygen [options]", "Generate ML-DSA-65 signing keypair", KEYGEN_O),
-  cmd("sign-wasm", &[], &[], "cordis sign-wasm <wasm> --key <sk>", "Sign a WASM component", &[KEY, OUT, PNO, MNF, H]),
-  cmd("sign-ledger", &[], &[], "cordis sign-ledger <ledger> --key <sk>", "Sign an integrity ledger", &[KEY, OUT, H]),
-  cmd("verify-ledger", &[], &[], "cordis verify-ledger <ledger> [options]", "Verify integrity ledger & checkpoint", &[VL_SIG, TK, TS, H]),
-  cmd("verify-wasm", &[], &[], "cordis verify-wasm <wasm> [options]", "Verify WASM signature", &[SG, TK, TS, PNE, MNF, H]),
+  cmd("sign-wasm", &[], &[], "cordis sign-wasm <wasm> --key <sk>", "Sign a WASM component", &[KEY, OUT, PNO, MNF, JS, H]),
+  cmd("sign-ledger", &[], &[], "cordis sign-ledger <ledger> --key <sk>", "Sign an integrity ledger", &[KEY, OUT, JS, H]),
+  cmd("verify-ledger", &[], &[], "cordis verify-ledger <ledger> [options]", "Verify integrity ledger & checkpoint", &[VL_SIG, TK, TS, JS, H]),
+  cmd("verify-wasm", &[], &[], "cordis verify-wasm <wasm> [options]", "Verify WASM signature", &[SG, TK, TS, PNE, MNF, JS, H]),
   cmd("wit", &[], &["export"], "cordis wit [export] [options]", "Export plugin WIT contract", &[OptSpec::vl("version", Some('v'), "ver", "WIT contract version"), WD, OUT, H]),
   cmd("schema", &[], &[], "cordis schema [options]", "Export config JSON Schema", SCHEMA_O),
   cmd("manifest", &[], &["compile", "inspect", "validate"], "cordis manifest <compile|inspect|validate> <path>", "Manage manifests", &[OUT, JS, H]),

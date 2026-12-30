@@ -50,6 +50,12 @@ pub enum SchemaKind {
     one_of: Option<Vec<String>>,
     #[serde(default)]
     format: Option<StringFormat>,
+    #[serde(default)]
+    starts_with: Option<String>,
+    #[serde(default)]
+    ends_with: Option<String>,
+    #[serde(default)]
+    contains: Option<String>,
   },
   Array {
     #[serde(with = "guarded")]

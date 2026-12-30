@@ -2,8 +2,11 @@ use super::*;
 
 fn tag_of(f: &Field) -> Option<&str> {
   (f.required && f.default.is_none()).then(|| match f.schema.kind() {
-    SchemaKind::String { min_len, max_len, one_of: Some(vs), format }
-      if vs.len() == 1 && ((min_len.is_none() && max_len.is_none() && format.is_none()) || check_str::<true>(&vs[0], min_len.unwrap_or(0), max_len.unwrap_or(usize::MAX), *format).is_ok()) =>
+    SchemaKind::String { min_len, max_len, one_of: Some(vs), format, starts_with, ends_with, contains }
+      if vs.len() == 1
+        && ((min_len.is_none() && max_len.is_none() && format.is_none() && starts_with.is_none() && ends_with.is_none() && contains.is_none())
+          || (check_str::<true>(&vs[0], min_len.unwrap_or(0), max_len.unwrap_or(usize::MAX), *format).is_ok()
+            && check_str_affixes::<true>(&vs[0], starts_with.as_deref(), ends_with.as_deref(), contains.as_deref()).is_ok())) =>
     {
       Some(vs[0].as_str())
     }
@@ -210,14 +213,26 @@ impl CompiledSchema {
         let n = multiple_of.is_none().then(|| i32::try_from(lo).ok().zip(i32::try_from(hi).ok())).flatten();
         (n.map_or_else(|| CompiledNode::Integer(push_idx(&mut self.integers, (lo, hi, *multiple_of))), |(a, b)| CompiledNode::Integer32(a, b)), false)
       }
-      SchemaKind::String { min_len: None, max_len: None, one_of: Some(vs), format: None } if vs.len() == 1 => (CompiledNode::StringConst(self.push_str(&vs[0])), false),
-      SchemaKind::String { min_len, max_len, one_of: None, format: None } if min_len.is_none_or(|n| n <= u32::MAX as usize) && max_len.is_none_or(|n| n < u32::MAX as usize) => {
+      SchemaKind::String { min_len: None, max_len: None, one_of: Some(vs), format: None, starts_with: None, ends_with: None, contains: None } if vs.len() == 1 => {
+        (CompiledNode::StringConst(self.push_str(&vs[0])), false)
+      }
+      SchemaKind::String { min_len, max_len, one_of: None, format: None, starts_with: None, ends_with: None, contains: None }
+        if min_len.is_none_or(|n| n <= u32::MAX as usize) && max_len.is_none_or(|n| n < u32::MAX as usize) =>
+      {
         (CompiledNode::String(min_len.unwrap_or(0) as u32, max_len.map_or(u32::MAX, |n| n as u32)), false)
       }
-      SchemaKind::String { min_len, max_len, one_of, format } => {
+      SchemaKind::String { min_len, max_len, one_of, format, starts_with, ends_with, contains } => {
         let s = hash_seed();
-        let set = one_of.as_ref().map(|vs| self.push_str_set(vs.iter().map(String::as_str), (vs.len() >= INDEX_THRESHOLD).then(|| (s, SlotTable::build(vs.len(), |i| hash_str_with_seed(&vs[i], s))))));
-        (CompiledNode::StringRule(push_idx(&mut self.str_rules, (min_len.unwrap_or(0), max_len.unwrap_or(usize::MAX), *format, set))), false)
+        let one_of =
+          one_of.as_ref().map(|vs| self.push_str_set(vs.iter().map(String::as_str), (vs.len() >= INDEX_THRESHOLD).then(|| (s, SlotTable::build(vs.len(), |i| hash_str_with_seed(&vs[i], s))))));
+        let (starts_with, ends_with, contains) = (starts_with.as_deref().map(|v| self.push_str(v)), ends_with.as_deref().map(|v| self.push_str(v)), contains.as_deref().map(|v| self.push_str(v)));
+        (
+          CompiledNode::StringRule(push_idx(
+            &mut self.str_rules,
+            CompiledStrRule { min_len: min_len.unwrap_or(0), max_len: max_len.unwrap_or(usize::MAX), format: *format, one_of, starts_with, ends_with, contains },
+          )),
+          false,
+        )
       }
       SchemaKind::Array { items, max_items, min_items, unique_items, contains, min_contains, max_contains } => {
         let (c, hd) = self.compile_node(items, depth + 1, defs, hr)?;
