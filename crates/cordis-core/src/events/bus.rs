@@ -146,7 +146,7 @@ impl EventBus {
   }
   #[cold]
   #[inline(never)]
-  pub(super) fn try_fast_snap_miss<Ctx, R>(
+  fn try_fast_snap_miss<Ctx, R>(
     &self, shard: &EventShard, name: &'static str, flag_mask: u64, wild_sync_only: Option<bool>, ctx: Ctx, on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>,
   ) -> Result<Option<R>, Ctx> {
     let ver = shard.version.load(Ordering::Acquire);

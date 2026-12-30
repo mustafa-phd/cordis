@@ -468,7 +468,7 @@ fn config_schema_validates_render_options_and_limits_in_sync_with_template_confi
     match v {
       Value::Null => ConfigValue::Null,
       Value::Bool(b) => ConfigValue::Bool(*b),
-      Value::Number(n) => n.as_i64().map(ConfigValue::Int).unwrap_or_else(|| ConfigValue::Float(n.as_f64().unwrap())),
+      Value::Number(n) => n.as_i64().map_or_else(|| ConfigValue::Float(n.as_f64().unwrap()), ConfigValue::Int),
       Value::String(s) => ConfigValue::String(s.clone()),
       Value::Array(arr) => ConfigValue::Array(arr.iter().map(to_cv).collect()),
       Value::Object(map) => ConfigValue::Object(map.iter().fold(ConfigObject::with_capacity(map.len()), |mut o, (k, val)| {
@@ -2134,7 +2134,8 @@ async fn slot_resolver_per_slot_provider_check_300_item_loop_and_nested_fallback
   assert_eq!(render_to_string_async(&nested_tpl, &HashMap::new(), &err_ctx).await.unwrap(), "<article><div><i>RECOVERED</i></div></article>");
   assert_eq!(collect_stream(render_stream(&nested_tpl, &HashMap::new(), &err_ctx).unwrap()).await, "<article><div><i>RECOVERED</i></div></article>");
   err_ctx.options.error_mode = cordis_ssr::ErrorMode::Strict;
-  assert!(render_to_string_async(&nested_tpl, &HashMap::new(), &err_ctx).await.is_err());
+  let strict_err = render_to_string_async(&nested_tpl, &HashMap::new(), &err_ctx).await.expect_err("strict mode must propagate async slot error");
+  assert!(matches!(&strict_err, TemplateError::Render(m) if m.contains("outer boom")), "expected Render error containing `outer boom`, got {strict_err:?}");
 }
 
 #[cfg(feature = "server")]
@@ -3207,9 +3208,11 @@ fn waiting_deps_fifo_overflow_restores_reverse_deps_and_invalidates_shards_and_a
 
   // 5. Remove `app/late.cordis`: both per-root shard and `resolved.all` must be invalidated.
   svc.cache().write().unwrap().remove_path("app/late.cordis");
-  assert!(svc.render("app/parent.cordis", &empty).is_err(), "per-root shard must be invalidated when late-bound dep is removed");
+  let per_root_err = svc.render("app/parent.cordis", &empty).expect_err("per-root shard must be invalidated when late-bound dep is removed");
+  assert!(matches!(&per_root_err, TemplateError::Render(m) if m.contains("not registered")), "expected unregistered component error, got {per_root_err:?}");
   let all_ctx_removed = svc.render_context().unwrap();
-  assert!(cordis_template::render_to_string(&parent_tpl, &empty, &all_ctx_removed).is_err(), "resolved.all must be invalidated when late-bound dep is removed");
+  let all_err = cordis_template::render_to_string(&parent_tpl, &empty, &all_ctx_removed).expect_err("resolved.all must be invalidated when late-bound dep is removed");
+  assert!(matches!(&all_err, TemplateError::Render(m) if m.contains("not registered")), "expected unregistered component error, got {all_err:?}");
 
   // 6. Shrinking `max_artifacts` via `set_max_artifacts` triggers `WaitingDeps::evict_to` and records overflowed parents
   //    WITHOUT re-registering `s/p.cordis`; late bind + update + interning unrelated missing imports must preserve relinking.
@@ -3355,7 +3358,8 @@ fn bind_mid_loop_unbound_stub_pruning_tracks_preexisting_and_duplicate_imports()
   svc2.register_template("dup/dup.cordis", "<b>v2</b>").unwrap();
   assert_eq!(svc2.render("dup/parent.cordis", &empty).unwrap().html, "<div><b>v2</b>|<b>v2</b></div>");
   assert!(!svc2.cache().write().unwrap().remove_path("dup/dup.cordis").is_empty());
-  assert!(svc2.render("dup/parent.cordis", &empty).is_err());
+  let dup_err = svc2.render("dup/parent.cordis", &empty).expect_err("removing dup component must fail render");
+  assert!(matches!(&dup_err, TemplateError::Render(m) if m.contains("not registered")), "expected unregistered component error, got {dup_err:?}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3562,7 +3566,8 @@ async fn slot_props_postcard_helpers_and_scoped_render_with_slots_and_head() {
     })
     .unwrap();
   assert!(svc.has_host_fn("shout"));
-  assert!(svc.try_register_postcard_host_fn("shout", 4096, |_| Ok(Vec::new())).is_err(), "duplicate helper name must be rejected");
+  let dup_host_err = svc.try_register_postcard_host_fn("shout", 4096, |_| Ok(Vec::new())).expect_err("duplicate helper name must be rejected");
+  assert!(dup_host_err.contains("already registered"), "expected duplicate helper message, got {dup_host_err}");
 
   let mut head = RenderHead::new();
   head.register_fn(|page| vec![h("meta").attr("name", "page-title").attr("content", page.title.clone())]);
@@ -3763,7 +3768,8 @@ async fn flat_async_failing_slots_prefer_inline_fallback_over_error_fallback() {
   // Strict mode still fails early.
   let mut strict_ctx = ctx_inline.clone();
   strict_ctx.options.error_mode = ErrorMode::Strict;
-  assert!(render_to_string_async(&inline_tpl, &HashMap::new(), &strict_ctx).await.is_err());
+  let strict_err = render_to_string_async(&inline_tpl, &HashMap::new(), &strict_ctx).await.expect_err("strict mode must fail on slot error");
+  assert!(matches!(&strict_err, TemplateError::Render(m) if m.contains("slot-a boom")), "expected Render error containing `slot-a boom`, got {strict_err:?}");
 
   // 2. Single failing slot with empty inline fallback: invokes error_fallback when set, else FALLBACK.
   let empty_tpl = compile(r#"<section><slot name="a"></slot></section>"#);
@@ -3882,7 +3888,8 @@ async fn cooperative_cancel_aborts_head_collection_and_html_assembly_and_release
 
   let cancel = Arc::new(AtomicBool::new(false));
   let permit = scoped.try_acquire_render_permit().unwrap();
-  assert!(scoped.try_acquire_render_permit().is_err(), "single permit must be held while render is in flight");
+  let permit_err = scoped.try_acquire_render_permit().expect_err("single permit must be held while render is in flight");
+  assert!(matches!(permit_err, TemplateError::Overloaded), "expected Overloaded error, got {permit_err:?}");
   let req = TemplateRequest { path: "page.cordis".into(), props: HashMap::from([("title".into(), TemplateValue::String("T".into()))]) };
   let (scoped_t, ctx_t, req_t, cancel_t) = (scoped.clone(), ctx.clone(), req.clone(), Arc::clone(&cancel));
   let task = tokio::spawn(async move { TemplateService::render_scoped_with_permit_and_cancel_with_scope(&scoped_t, Some(&ctx_t), req_t, permit, cancel_t, || ()).await });
@@ -4173,7 +4180,8 @@ fn wave43b_csp_nonce_compile_ops_dollar_nonce_and_service_render() {
     RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_nonce("\" onclick=\"alert(1)"),
     RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_nonce(""),
   ] {
-    assert!(render_to_string(&rt, &p, &RenderContext::new().with_options(bad_opts)).is_err(), "missing or invalid CSP nonce must fail closed");
+    let nonce_err = render_to_string(&rt, &p, &RenderContext::new().with_options(bad_opts)).expect_err("missing or invalid CSP nonce must fail closed");
+    assert!(matches!(&nonce_err, TemplateError::Render(m) if m.contains("nonce")), "expected nonce Render error, got {nonce_err:?}");
   }
 
   // 3. $nonce is read-only and cannot be bound in frontmatter or #each.
@@ -4336,16 +4344,16 @@ async fn unified_csp_nonce_cancellation_and_typed_template_chunks() {
   // 1. Fail-closed missing & invalid nonces across render_to_string, render_to_string_async, render_stream, and TemplateService.
   let script_tpl = compile(r#"<script>a()</script><p>{$nonce}</p>"#);
   let missing_ctx = RenderContext::new().with_options(RenderOptions::new()); // PerRequest, nonce: None
-  assert!(cordis_template::render_to_string(&script_tpl, &HashMap::new(), &missing_ctx).is_err());
-  assert!(render_to_string_async(&script_tpl, &HashMap::new(), &missing_ctx).await.is_err());
-  assert!(render_stream(&script_tpl, &HashMap::new(), &missing_ctx).is_err());
+  assert!(matches!(cordis_template::render_to_string(&script_tpl, &HashMap::new(), &missing_ctx), Err(TemplateError::Render(m)) if m.contains("nonce")));
+  assert!(matches!(render_to_string_async(&script_tpl, &HashMap::new(), &missing_ctx).await, Err(TemplateError::Render(m)) if m.contains("nonce")));
+  assert!(matches!(render_stream(&script_tpl, &HashMap::new(), &missing_ctx), Err(TemplateError::Render(m)) if m.contains("nonce")));
 
   let invalid_per_req = RenderContext::new().with_options(RenderOptions::new().with_nonce("bad nonce!"));
   let invalid_disabled = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("bad nonce!"));
   for ctx in [&invalid_per_req, &invalid_disabled] {
-    assert!(cordis_template::render_to_string(&script_tpl, &HashMap::new(), ctx).is_err());
-    assert!(render_to_string_async(&script_tpl, &HashMap::new(), ctx).await.is_err());
-    assert!(render_stream(&script_tpl, &HashMap::new(), ctx).is_err());
+    assert!(matches!(cordis_template::render_to_string(&script_tpl, &HashMap::new(), ctx), Err(TemplateError::Render(m)) if m.contains("nonce")));
+    assert!(matches!(render_to_string_async(&script_tpl, &HashMap::new(), ctx).await, Err(TemplateError::Render(m)) if m.contains("nonce")));
+    assert!(matches!(render_stream(&script_tpl, &HashMap::new(), ctx), Err(TemplateError::Render(m)) if m.contains("nonce")));
   }
 
   // Explicit valid nonce under NoncePolicy::Disabled is honored consistently.
@@ -4367,7 +4375,8 @@ async fn unified_csp_nonce_cancellation_and_typed_template_chunks() {
     }
     let svc = TemplateService::with_config(TemplateConfig { render_options: ro, ..Default::default() });
     svc.register_template("p.cordis", "<script>x()</script>").unwrap();
-    assert!(svc.render("p.cordis", &HashMap::new()).is_err(), "bootstrap={with_boot} must fail closed on invalid nonce");
+    let nonce_err = svc.render("p.cordis", &HashMap::new()).expect_err("must fail closed on invalid nonce");
+    assert!(matches!(&nonce_err, TemplateError::Render(m) if m.contains("nonce")), "bootstrap={with_boot} expected nonce error, got {nonce_err:?}");
   }
 
   // 2. Conditional nonce attribute in scan_html_attrs produces no duplicate nonce; rawtext/noscript suppress nonce while <svg><script> and <template><script> receive nonce.
@@ -4505,7 +4514,8 @@ async fn conditional_csp_nonce_injection_and_clean_chunk_template_escaping() {
   }
 
   // Bare quote in start-tag attribute position is rejected at template compile time.
-  assert!(cordis_template::TemplateCompiler::new().compile(r#"<div "></template><script>xss()</script>"</div>"#).is_err());
+  let attr_err = cordis_template::TemplateCompiler::new().compile(r#"<div "></template><script>xss()</script>"</div>"#).expect_err("bare quote in start-tag must fail compile");
+  assert!(matches!(attr_err, TemplateError::Parse { .. }), "expected Parse error for bare quote in start-tag, got {attr_err:?}");
 
   // Unquoted dynamic attribute write must not leave scanner in BeforeAttrValue across chunks.
   let unq_tpl = compile(r#"<div data-a={props.v}>ok</div>"#);
@@ -4548,12 +4558,12 @@ async fn buffered_entrypoints_honor_ssr_hooks_abort_and_incremental_slot_byte_ca
     eh.fetch_add(1, Ordering::SeqCst);
   });
   let abort_ctx = RenderContext::new().with_options(abort_opts.clone());
-  assert!(cordis_template::render_to_string(&tpl, &empty, &abort_ctx).is_err());
-  assert!(render_to_string_async(&tpl, &empty, &abort_ctx).await.is_err());
+  assert!(matches!(cordis_template::render_to_string(&tpl, &empty, &abort_ctx), Err(TemplateError::Render(m)) if m.contains("abort")));
+  assert!(matches!(render_to_string_async(&tpl, &empty, &abort_ctx).await, Err(TemplateError::Render(m)) if m.contains("abort")));
   let acfg = TemplateConfig { render_options: abort_opts, ..TemplateConfig::default() };
   let asvc = TemplateService::with_config(acfg);
   asvc.register_template("pages/a.cordis", "<p>hello</p>").unwrap();
-  assert!(asvc.render("pages/a.cordis", &empty).is_err());
+  assert!(matches!(asvc.render("pages/a.cordis", &empty), Err(TemplateError::Render(m)) if m.contains("abort")));
   assert!(err_hits.load(Ordering::SeqCst) >= 3, "on_error must fire across all aborted buffered entrypoints");
 
   // 3. Multi-slot buffered async render rejects max_output_bytes overflow as soon as one slot overflows and drops remaining pending futures.

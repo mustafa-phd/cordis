@@ -119,10 +119,18 @@ fn cron_quartz_7th_year_field_parsing_evaluation_and_wire_roundtrip() {
   assert_eq!(cron("0 0 0 1 1 * 2099").next_utc_secs_after(utc(2100, 1, 1, 0, 0, 0)), None);
 
   // Invalid year inputs.
-  for bad in ["0 0 0 1 1 * 2028-2026", "0 0 0 1 1 * ?", "0 0 0 1 1 * */0", "0 0 0 1 1 * 2026/0", "0 0 0 1 1 * 1969", "0 0 0 1 1 * 2100", "0 0 0 1 1 * 2026 *"] {
-    assert!(CronSchedule::parse(bad).is_err(), "expected error for {bad:?}");
+  for (bad, expected_substr) in [
+    ("0 0 0 1 1 * 2028-2026", "cannot wrap around"),
+    ("0 0 0 1 1 * ?", "invalid"),
+    ("0 0 0 1 1 * */0", "step"),
+    ("0 0 0 1 1 * 2026/0", "step"),
+    ("0 0 0 1 1 * 1969", "out of range"),
+    ("0 0 0 1 1 * 2100", "out of range"),
+    ("0 0 0 1 1 * 2026 *", "expected 5, 6, or 7 cron fields"),
+  ] {
+    let err = CronSchedule::parse(bad).unwrap_err().to_string();
+    assert!(err.contains(expected_substr), "expected {expected_substr:?} in error for {bad:?}, got {err:?}");
   }
-  assert!(CronSchedule::parse("0 0 0 1 1 * 2026 *").unwrap_err().to_string().contains("expected 5, 6, or 7 cron fields"));
 
   // Postcard round-trip.
   let sched = cron("0 0 12 1 1 ? 2026-2030/2");

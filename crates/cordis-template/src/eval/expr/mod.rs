@@ -235,11 +235,11 @@ where
           continue;
         }
         let r = stack_pop(stack, &mut top, sp)?;
-        map_top(stack, top, sp, |l| eval_bin_slow(op, l, r, budget, sp))?;
+        map_top(stack, top, sp, |l| eval_bin_slow(op, l, &r, budget, sp))?;
       }
       ExprInstr::BinIntImm(op, imm) => {
         let (slot, b) = (stack_top_mut(stack, top, sp)?, i64::from(imm));
-        *slot = if let FastVal::Int(a) = *slot { eval_int_binop(op, a, b, sp)? } else { eval_bin_slow(op, std::mem::replace(slot, FastVal::Null), FastVal::Int(b), budget, sp)? };
+        *slot = if let FastVal::Int(a) = *slot { eval_int_binop(op, a, b, sp)? } else { eval_bin_slow(op, std::mem::replace(slot, FastVal::Null), &FastVal::Int(b), budget, sp)? };
       }
       ExprInstr::JumpIfFalse(target) => {
         let cond = if top > 0

@@ -76,12 +76,10 @@ pub const fn normalize_ip(ip: IpAddr) -> IpAddr {
 pub const fn classify_ipv4(ip: Ipv4Addr) -> IpClass {
   let o = ip.octets();
   match IPV4_FIRST_OCTET[o[0] as usize] {
-    0 => IpClass::Public,
     1 => IpClass::Unspecified,
     2 => IpClass::Private,
     3 => IpClass::Loopback,
     4 => IpClass::Multicast,
-    5 => IpClass::Reserved,
     6 if (o[1] & 0xC0) == 64 => IpClass::CarrierGradeNat,
     7 if o[1] == 254 => IpClass::LinkLocal,
     8 if (o[1] & 0xF0) == 16 => IpClass::Private,
@@ -95,7 +93,7 @@ pub const fn classify_ipv4(ip: Ipv4Addr) -> IpClass {
     10 if o[1] == 51 && o[2] == 100 => IpClass::Documentation,
     11 if o[1] == 0 && o[2] == 113 => IpClass::Documentation,
     12 if o[1] == 255 && o[2] == 255 && o[3] == 255 => IpClass::Broadcast,
-    12 => IpClass::Reserved,
+    5 | 12 => IpClass::Reserved,
     _ => IpClass::Public,
   }
 }

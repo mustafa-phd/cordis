@@ -324,17 +324,17 @@ impl TemplateService {
     });
     changed.load(AtomicOrdering::Relaxed)
   }
-  fn rcu_insert<V: Clone>(map: &ArcSwap<HashMap<String, V>>, name: String, val: V) {
+  fn rcu_insert<V: Clone>(map: &ArcSwap<HashMap<String, V>>, name: &str, val: &V) {
     Self::rcu_update(map, |next| {
-      next.insert(name.clone(), val.clone());
+      next.insert(name.to_owned(), val.clone());
       true
     });
   }
   pub fn register_host_fn<F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static>(&self, name: impl Into<String>, f: F) {
-    Self::rcu_insert(&self.hosts, name.into(), HostEntry::Slice(Arc::new(f)));
+    Self::rcu_insert(&self.hosts, &name.into(), &HostEntry::Slice(Arc::new(f)));
   }
   pub fn register_host_fn_ref<F: Fn(&[&TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static>(&self, name: impl Into<String>, f: F) {
-    Self::rcu_insert(&self.hosts, name.into(), HostEntry::Ref(Arc::new(f)));
+    Self::rcu_insert(&self.hosts, &name.into(), &HostEntry::Ref(Arc::new(f)));
   }
   pub fn has_host_fn(&self, name: &str) -> bool {
     self.hosts.load().contains_key(name)
@@ -398,7 +398,8 @@ impl TemplateService {
     F: Fn() -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<String, TemplateError>> + Send + 'static,
   {
-    Self::rcu_insert(&self.async_slots, name.into(), Arc::new(move || Box::pin(producer())));
+    let producer: AsyncSlotProducer = Arc::new(move || Box::pin(producer()));
+    Self::rcu_insert(&self.async_slots, &name.into(), &producer);
     self.has_async_slots.store(true, AtomicOrdering::Release);
   }
   pub(crate) fn request_opts(&self) -> Result<RenderOptions, TemplateError> {
@@ -441,7 +442,7 @@ impl TemplateService {
     TemplateCache::with_resolved_entry(&self.cache, &self.resolved, path, namespace, |entry| {
       if !can_bypass_ssr(&self.cfg.render_options, true) {
         let opts = self.request_opts()?;
-        let nonce = opts.validate_nonce().map_err(|e| notify_ssr_err(&opts, e))?;
+        let nonce = opts.validate_nonce().map_err(|e| notify_ssr_err(&opts, &e))?;
         let (html, flags) = self.eval_entry_with_limits((entry, namespace), props, self.cfg.limits, cancel, &opts, nonce)?;
         let html = render_raw_via_ssr_sync(html, flags, &opts)?;
         let link_headers = opts.response.header_values("link");
@@ -476,18 +477,18 @@ impl TemplateService {
   pub fn render_with_cancel(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Result<TemplateResponse, TemplateError> {
     self.render_buffered(path.as_ref(), None, props, cancel.into().as_ref(), true)
   }
-  fn call_scoped(scope: &Scoped<Self>, input: TemplateRequest, cancel: impl Into<Option<Arc<AtomicBool>>>, acquire_permit: bool) -> Result<TemplateResponse, TemplateError> {
+  fn call_scoped(scope: &Scoped<Self>, input: &TemplateRequest, cancel: impl Into<Option<Arc<AtomicBool>>>, acquire_permit: bool) -> Result<TemplateResponse, TemplateError> {
     let (path, ns) = resolve_scoped_entry(scope, &input.path)?;
     scope.render_buffered(&path, ns.as_deref(), &input.props, cancel.into().as_ref(), acquire_permit)
   }
   pub fn call_with_cancel(scope: &Scoped<Self>, input: TemplateRequest, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Result<TemplateResponse, TemplateError> {
-    Self::call_scoped(scope, input, cancel, true)
+    Self::call_scoped(scope, &input, cancel, true)
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn call_with_permit_and_cancel(
     scope: &Scoped<Self>, input: TemplateRequest, _permit: tokio::sync::OwnedSemaphorePermit, cancel: impl Into<Option<Arc<AtomicBool>>>,
   ) -> Result<TemplateResponse, TemplateError> {
-    Self::call_scoped(scope, input, cancel, false)
+    Self::call_scoped(scope, &input, cancel, false)
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn resolve_async_hooks(&self, ctx: Option<&CordisContext>) -> (Option<Scoped<RenderHead>>, Option<TemplateSlotResolverService>, bool, bool) {
@@ -563,7 +564,7 @@ impl TemplateService {
     };
     let inline_limits = VmLimits { max_fuel: self.cfg.limits.max_fuel.min(1024), max_allocations: self.cfg.limits.max_allocations.min(32 * 1024), ..self.cfg.limits };
     let opts = self.request_opts()?;
-    let nonce = opts.validate_nonce().map_err(|e| notify_ssr_err(&opts, e))?;
+    let nonce = opts.validate_nonce().map_err(|e| notify_ssr_err(&opts, &e))?;
     match self.eval_entry_with_limits((&entry, namespace), props, inline_limits, None, &opts, nonce) {
       Ok((html, _)) => Ok(Some((html, opts))),
       Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit }, .. }) if limit < self.cfg.limits.max_fuel => Ok(None),

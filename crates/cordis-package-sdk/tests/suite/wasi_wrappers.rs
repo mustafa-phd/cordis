@@ -2224,8 +2224,12 @@ fn wasi_http_urlencoded_roundtrips_tuples_tuple_structs_and_fixed_arrays() {
   assert_eq!(req_w.form::<[WrappedPair; 2]>().unwrap(), wrapped_arr);
 
   // Arity mismatches must be rejected (both too few and too many pairs)
-  assert!(Request::get("/q?a=1").query_as::<[(String, String); 2]>().is_err());
-  assert!(Request::get("/q?a=1&b=2&c=3").query_as::<[(String, String); 2]>().is_err());
-  assert!(Request::get("/q?a=1").query_as::<[(String, String); 0]>().is_err());
-  assert!(Request::get("/q?x=1&ok=true&extra=3").query_as::<PairList>().is_err());
+  let err_few = Request::get("/q?a=1").query_as::<[(String, String); 2]>().expect_err("too few pairs must fail").to_string();
+  assert!(err_few.contains("invalid length") || err_few.contains("expected"), "unexpected too-few error: {err_few}");
+  let err_many = Request::get("/q?a=1&b=2&c=3").query_as::<[(String, String); 2]>().expect_err("too many pairs must fail").to_string();
+  assert!(err_many.contains("trailing") || err_many.contains("invalid length") || err_many.contains("expected"), "unexpected too-many error: {err_many}");
+  let err_zero = Request::get("/q?a=1").query_as::<[(String, String); 0]>().expect_err("non-empty for 0-len array must fail").to_string();
+  assert!(err_zero.contains("trailing") || err_zero.contains("invalid length") || err_zero.contains("expected"), "unexpected zero-len error: {err_zero}");
+  let err_tuple = Request::get("/q?x=1&ok=true&extra=3").query_as::<PairList>().expect_err("extra pair for PairList must fail").to_string();
+  assert!(err_tuple.contains("trailing") || err_tuple.contains("invalid length") || err_tuple.contains("expected"), "unexpected extra-pair error: {err_tuple}");
 }

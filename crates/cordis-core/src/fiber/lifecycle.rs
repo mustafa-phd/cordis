@@ -128,7 +128,7 @@ impl Fiber {
     self.sync_bits(d);
     ch
   }
-  pub(super) fn wake_withheld_contenders(&self, keys: Vec<(Arc<str>, RealmId)>) {
+  pub(super) fn wake_withheld_contenders(&self, keys: &[(Arc<str>, RealmId)]) {
     keys.iter().for_each(|(name, realm)| self.inner.root.services.wake_contenders(name, *realm));
   }
   pub(super) fn set_pending_reeval(&self, reeval: bool) {
@@ -141,7 +141,7 @@ impl Fiber {
       self.set_state_locked(&mut d, FiberState::Pending);
       if reeval { Vec::new() } else { d.cold.as_deref_mut().map_or_else(Vec::new, |c| std::mem::take(&mut c.withheld_contender_keys)) }
     };
-    self.wake_withheld_contenders(withheld);
+    self.wake_withheld_contenders(&withheld);
   }
   pub(super) fn attach_disposable_locked(&self, d: &mut FiberData, gen_id: u64, entry: &Arc<EffectEntry>) -> bool {
     if d.is_running() && (self.inner.is_root || d.generation == gen_id) {
@@ -348,7 +348,7 @@ impl Fiber {
       self.inner.root.components.prune_runtime_if_empty(id, None);
     }
     self.unregister_providers_and_watchers(&declared, has_prov, base.as_ref(), old_inject.as_deref());
-    self.wake_withheld_contenders(withheld_contender_keys);
+    self.wake_withheld_contenders(&withheld_contender_keys);
     deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
     self.notify_settle();
   }
@@ -413,7 +413,7 @@ impl Fiber {
     let withheld = std::mem::take(&mut cold.withheld_contender_keys);
     self.set_state_locked(&mut d, FiberState::Failed);
     drop(d);
-    self.wake_withheld_contenders(withheld);
+    self.wake_withheld_contenders(&withheld);
     self.ctx().report_error(err);
   }
   pub fn snapshot(&self) -> FiberSnapshot {
@@ -502,7 +502,7 @@ impl Fiber {
     let (base, declared, rt_id, old_inject) = if self.inner.is_root {
       (None, Vec::new(), None, None)
     } else {
-      let (decl, old_inj) = (d.runtime.as_ref().map(|r| r.provide.clone()).unwrap_or_default(), d.inject.take().filter(|i| !i.is_empty()));
+      let (decl, old_inj) = (d.runtime.as_ref().map_or_default(|r| r.provide.clone()), d.inject.take().filter(|i| !i.is_empty()));
       let base = old_inj.as_ref().map(|_| d.ctx.take().unwrap_or_else(|| self.make_ctx(d.generation)));
       (d.config, d.ctx) = (None, None);
       let rt_id = d.runtime.take().and_then(|r| r.remove_fiber(self.id()).then_some(r.id));

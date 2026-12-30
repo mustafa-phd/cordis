@@ -160,13 +160,13 @@ async fn derived_root_tls_invalidation_expiration_and_depth64_leased_8t() {
     assert_eq!(d_clone.service::<DerivedSvc>().unwrap().0, 20);
     b_clone.wait();
     b_clone.wait();
-    d_clone.service::<DerivedSvc>().is_err()
+    matches!(d_clone.service::<DerivedSvc>(), Err(CoreError::NotProvided(_)))
   });
   barrier.wait();
   d1.dispose().await.unwrap();
   barrier.wait();
   assert!(reader.join().unwrap(), "cross-thread TLS cache must invalidate after derived-root disposal");
-  assert!(derived.service::<DerivedSvc>().is_err());
+  assert!(matches!(derived.service::<DerivedSvc>(), Err(CoreError::NotProvided(_))));
 
   // Depth-64 isolated context owned lookup across 8 threads.
   let mut deep = root.context().clone();

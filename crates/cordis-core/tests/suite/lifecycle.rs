@@ -290,9 +290,8 @@ async fn assert_sync_mount_cancels_spawned_task(should_panic: bool, name: &str, 
         }));
         if should_panic {
           panic!("{expected}");
-        } else {
-          Err(CoreError::custom(expected))
         }
+        Err(CoreError::custom(expected))
       })
       .with_name(name),
       Arc::new(()),
@@ -1638,9 +1637,8 @@ async fn assert_on_update_pre_restart_failure(should_panic: bool, expected: &'st
       Box::pin(async move {
         if should_panic {
           panic!("{expected}");
-        } else {
-          Err(CoreError::custom(expected))
         }
+        Err(CoreError::custom(expected))
       })
     })?;
     Ok(EffectOutput::None)

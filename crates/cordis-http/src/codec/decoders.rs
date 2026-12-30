@@ -68,7 +68,7 @@ fn new_raw_zstd_decoder() -> Result<zstd::stream::raw::Decoder<'static>, HttpErr
 #[derive(Default)]
 pub(super) struct FrameStats {
   frame_out: usize,
-  pub(super) frames: usize,
+  frames: usize,
   empty_frames: usize,
 }
 
@@ -340,7 +340,7 @@ pub(super) struct GzParser {
   state: GzState,
   buf: [u8; 10],
   len: u8,
-  pub(super) st: FrameStats,
+  st: FrameStats,
 }
 
 impl GzParser {

@@ -41,7 +41,7 @@ pub enum FiberState {
 }
 impl FiberState {
   pub(super) const STATE_MASK: u8 = 0x0f;
-  pub(super) const DISPOSED_BIT: u8 = 0x10;
+  const DISPOSED_BIT: u8 = 0x10;
   pub(super) const BUSY_BIT: u8 = 0x20;
   pub(super) const DERIVED_UNATTACHED_BIT: u8 = 0x40;
   const READY_MASK: u8 = 0x0b | Self::DISPOSED_BIT;

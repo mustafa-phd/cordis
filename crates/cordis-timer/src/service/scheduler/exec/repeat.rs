@@ -201,7 +201,7 @@ pub(in crate::service::scheduler) struct FinishRepeatCtx {
 }
 
 pub(in crate::service::scheduler) fn finish_repeat_locked(
-  sched: &Scheduler, shard: &Shard, inner: &mut ShardInner, state: &JobState, task_fn: Option<RepeatTaskFn>, ctx: FinishRepeatCtx,
+  sched: &Scheduler, shard: &Shard, inner: &mut ShardInner, state: &JobState, task_fn: Option<RepeatTaskFn>, ctx: &FinishRepeatCtx,
 ) -> (Option<u64>, bool, Option<EvictedJob>, Option<RepeatTaskFn>) {
   let dropped_task = task_fn.and_then(|tf| return_repeat_task_locked(inner, state.id, tf));
   ctx.mode.is_ok().then(|| sched.clear_running(state));
@@ -263,7 +263,7 @@ pub(in crate::service::scheduler) fn finish_repeat_locked(
   (dg, notify, ev, dropped_task)
 }
 
-fn finish_repeat_drained(sched: &Arc<Scheduler>, state: &JobState, ctx: FinishRepeatCtx) {
+fn finish_repeat_drained(sched: &Arc<Scheduler>, state: &JobState, ctx: &FinishRepeatCtx) {
   Arc::clone(sched.shard_for_id(state.id)).run_drained(Some(sched), |shard, inner| {
     let (dg, notify, ev, _) = finish_repeat_locked(sched, shard, inner, state, None, ctx);
     ((), ev, dg, notify)
@@ -362,7 +362,7 @@ pub(in crate::service::scheduler) fn spawn_pending_repeat(sched: &Arc<Scheduler>
     let (now, now_ms) = (Instant::now(), guard.sched.clock.now_ms_at(Instant::now()));
     let disposition = eval_repeat_disposition(&task_ctx, &guard.state, run.label, run.run_number, (run.started_at, now), || now_ms, outcome);
     if let Some((dd, ct, rg)) = run.kind {
-      finish_repeat_drained(&guard.sched, &guard.state, FinishRepeatCtx { now, now_ms, resched_gen: rg, was_cron_backoff: run.was_cron_backoff, disposition, mode: Ok((dd, ct)) });
+      finish_repeat_drained(&guard.sched, &guard.state, &FinishRepeatCtx { now, now_ms, resched_gen: rg, was_cron_backoff: run.was_cron_backoff, disposition, mode: Ok((dd, ct)) });
       guard.completed = true;
     } else if !matches!(disposition, None | Some(Some(None))) || run.was_cron_backoff {
       Arc::clone(guard.sched.shard_for_id(guard.state.id)).run_drained(Some(&guard.sched), |shard, inner| {
@@ -447,7 +447,7 @@ pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Schedul
         finish_repeat_drained(
           &guard.sched,
           &guard.state,
-          FinishRepeatCtx { now, now_ms, resched_gen: run.resched_gen, was_cron_backoff: run.was_cron_backoff, disposition, mode: Err(run.handle.run_gen) },
+          &FinishRepeatCtx { now, now_ms, resched_gen: run.resched_gen, was_cron_backoff: run.was_cron_backoff, disposition, mode: Err(run.handle.run_gen) },
         );
       }
       guard.completed = true;

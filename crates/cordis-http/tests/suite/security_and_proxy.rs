@@ -515,7 +515,7 @@ http_test!(ssrf_dns_rotation_pin_ttl_and_single_lookup_invariants, {
   let lookups = Arc::new(AtomicUsize::new(0));
   let ls = Arc::clone(&lookups);
   let host_srv = spawn_raw_reply_server(|_, hdrs, _| {
-    assert!(hdrs.iter().find(|(k, _)| k == "host").map(|(_, v)| v.as_str()).unwrap_or("").starts_with("single-dns.cordis.test:"));
+    assert!(hdrs.iter().find(|(k, _)| k == "host").map_or("", |(_, v)| v.as_str()).starts_with("single-dns.cordis.test:"));
     http_ok_response(b"single-dns-ok", false)
   })
   .await;
@@ -2133,7 +2133,8 @@ http_test!(h1_framing_trims_only_ascii_ows_and_rejects_unicode_and_ctl_whitespac
       }
       cl_raw.extend_from_slice(b"\r\nConnection: close\r\n\r\nhello");
       let srv = spawn_raw_once_server(cl_raw).await;
-      assert!(timed(http.get(srv.url_for("/cl")).send(), "bad cl framing").await.is_err(), "expected rejection for Content-Length ws={ws:02x?} leading={leading}");
+      let cl_err = timed(http.get(srv.url_for("/cl")).send(), "bad cl framing").await.unwrap_err();
+      assert_err_code(&cl_err, HttpErrorCode::ProtocolError);
 
       let mut te_raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ".to_vec();
       if leading {
@@ -2145,7 +2146,8 @@ http_test!(h1_framing_trims_only_ascii_ows_and_rejects_unicode_and_ctl_whitespac
       }
       te_raw.extend_from_slice(b"\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\nX-Tr: smuggled\r\n\r\n");
       let srv = spawn_raw_once_server(te_raw).await;
-      assert!(timed(http.get(srv.url_for("/te")).send(), "bad te framing").await.is_err(), "expected rejection for Transfer-Encoding ws={ws:02x?} leading={leading}");
+      let te_err = timed(http.get(srv.url_for("/te")).send(), "bad te framing").await.unwrap_err();
+      assert_err_code(&te_err, HttpErrorCode::ProtocolError);
     }
   }
 

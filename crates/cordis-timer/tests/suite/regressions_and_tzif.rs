@@ -195,6 +195,152 @@ mod tzif_tests {
     assert!(output.status.success(), "TZif child validation failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
   }
 
+  fn build_tzif_header(magic: &[u8; 4], ver: u8, counts: [u32; 6]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(44);
+    out.extend_from_slice(magic);
+    out.push(ver);
+    out.extend_from_slice(&[0u8; 15]);
+    for v in counts {
+      out.extend_from_slice(&v.to_be_bytes());
+    }
+    out
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  #[test]
+  fn tzif_header_and_block_validation_boundaries() {
+    if std::env::var_os("CORDIS_TZIF_HDR_CHILD").is_some() {
+      let cases = [
+        ("Hdr/Truncated43", "malformed TZif header"),
+        ("Hdr/BadMagic44", "malformed TZif header"),
+        ("Hdr/UnsupportedV1Char", "unsupported TZif version (expected v2 or v3)"),
+        ("Hdr/UnsupportedV4", "unsupported TZif version (expected v2 or v3)"),
+        ("Hdr/ZeroTypes", "invalid TZif local time type count"),
+        ("Hdr/TooManyTypes257", "invalid TZif local time type count"),
+        ("Hdr/BadIsstdCount", "invalid TZif isstd count"),
+        ("Hdr/BadIsutCount", "invalid TZif isut count"),
+        ("Hdr/TruncatedV1Body", "truncated TZif v1 block"),
+        ("Hdr/TruncatedV2Header", "malformed TZif header"),
+        ("Hdr/MismatchedV1V2", "mismatched TZif v1/v2 header versions"),
+        ("Hdr/TruncatedTransitions", "truncated TZif transitions"),
+        ("Hdr/TruncatedTypeIndices", "truncated TZif type indices"),
+        ("Hdr/TruncatedLocalTypes", "truncated TZif local time types"),
+        ("Hdr/DesigOutOfBounds", "TZif designation index out of bounds"),
+        ("Hdr/TruncatedDesigLeap", "truncated TZif designations or leap records"),
+        ("Hdr/TruncatedIsstd", "truncated TZif isstd flags"),
+        ("Hdr/InvalidIsstdFlag", "invalid TZif isstd flag"),
+        ("Hdr/TruncatedIsut", "truncated TZif isut flags"),
+        ("Hdr/InvalidIsutFlag", "invalid TZif isut flag"),
+        ("Hdr/FooterInnerNewline", "unexpected newline inside TZif POSIX footer"),
+        ("Hdr/FooterNonUtf8", "non-UTF-8 TZif POSIX footer"),
+      ];
+      for (zone, expected) in cases {
+        let err = CronTimeZone::parse(zone).unwrap_err();
+        assert_eq!(err.to_string(), expected, "unexpected TZif boundary error for {zone}");
+      }
+      // Verify boundary-valid v3 with typ=1, isstd=1, isut=1 succeeds.
+      let v3 = CronTimeZone::parse("Hdr/ValidV3").expect("boundary-valid v3 TZif must parse");
+      assert_eq!(v3.offset_at_utc(utc(2026, 1, 15, 0, 0, 0)), 3600);
+      return;
+    }
+
+    let dir = TempDir::new("tzif-header-boundaries");
+    let v1_hdr_ok = build_tzif_header(b"TZif", b'2', [0, 0, 0, 0, 1, 4]);
+    let v1_body_ok = [0u8, 0, 0, 0, 0, 0, b'U', b'T', b'C', 0];
+    let v1_block = [v1_hdr_ok.as_slice(), &v1_body_ok].concat();
+
+    // 1. Truncated header (43 bytes with valid TZif magic).
+    let truncated_43 = v1_hdr_ok[..43].to_vec();
+    // 2. Bad magic with full 44-byte header.
+    let bad_magic_44 = build_tzif_header(b"NOPE", b'2', [0, 0, 0, 0, 1, 4]);
+    // 3-4. Unsupported versions ('1', '4').
+    let unsupported_v1_char = build_tzif_header(b"TZif", b'1', [0, 0, 0, 0, 1, 4]);
+    let unsupported_v4 = build_tzif_header(b"TZif", b'4', [0, 0, 0, 0, 1, 4]);
+    // 5-6. Invalid local time type count (0 and 257).
+    let zero_types = build_tzif_header(b"TZif", b'2', [0, 0, 0, 0, 0, 4]);
+    let too_many_types = build_tzif_header(b"TZif", b'2', [0, 0, 0, 0, 257, 4]);
+    // 7-8. Invalid isstd / isut counts (must be 0 or == typ).
+    let bad_isstd_cnt = build_tzif_header(b"TZif", b'2', [0, 2, 0, 0, 1, 4]);
+    let bad_isut_cnt = build_tzif_header(b"TZif", b'2', [2, 0, 0, 0, 1, 4]);
+    // 9. Truncated v1 body (header valid, body cut short by 1 byte).
+    let truncated_v1_body = [v1_hdr_ok.as_slice(), &v1_body_ok[..v1_body_ok.len() - 1]].concat();
+    // 10. Truncated v2 header (valid v1 block + only 20 bytes of v2 header).
+    let truncated_v2_hdr = [v1_block.as_slice(), &v1_hdr_ok[..20]].concat();
+    // 11. Mismatched v1/v2 versions (v1='2', v2='3').
+    let mismatched_v1_v2 = [v1_block.as_slice(), &build_tzif_header(b"TZif", b'3', [0, 0, 0, 0, 1, 4])].concat();
+    // 12. Truncated v2 transitions (claims 1 transition = 8 bytes, provides 4).
+    let truncated_trans = [v1_block.as_slice(), &build_tzif_header(b"TZif", b'2', [0, 0, 0, 1, 1, 4]), &[0u8; 4]].concat();
+    // 13. Truncated v2 type indices (claims 1 transition, provides 8 transition bytes, 0 index bytes).
+    let truncated_idx = [v1_block.as_slice(), &build_tzif_header(b"TZif", b'2', [0, 0, 0, 1, 1, 4]), &1_000i64.to_be_bytes()].concat();
+    // 14. Truncated v2 local time types (claims 1 type = 6 bytes, provides 3).
+    let truncated_types = [v1_block.as_slice(), &build_tzif_header(b"TZif", b'2', [0, 0, 0, 0, 1, 4]), &[0u8; 3]].concat();
+    // 15. Designation index out of bounds (desig=4 when ch2=4).
+    let desig_oob = build_minimal_tzif(b'2', &[], &[], &[(0, 0, 4)], b"\nUTC0\n");
+    // 16. Truncated designations/leap records (claims ch2=4, provides 2).
+    let truncated_desig = [v1_block.as_slice(), &build_tzif_header(b"TZif", b'2', [0, 0, 0, 0, 1, 4]), &[0, 0, 0, 0, 0, 0], b"UT"].concat();
+    // 17. Truncated isstd flags (claims isstd2=1, provides 0).
+    let truncated_isstd = [v1_block.as_slice(), &build_tzif_header(b"TZif", b'2', [0, 1, 0, 0, 1, 4]), &v1_body_ok].concat();
+    // 18. Invalid isstd flag (> 1).
+    let invalid_isstd_flag = [v1_block.as_slice(), &build_tzif_header(b"TZif", b'2', [0, 1, 0, 0, 1, 4]), &v1_body_ok, &[2u8], b"\nUTC0\n"].concat();
+    // 19. Truncated isut flags (claims isut2=1, provides 0).
+    let truncated_isut = [v1_block.as_slice(), &build_tzif_header(b"TZif", b'2', [1, 0, 0, 0, 1, 4]), &v1_body_ok].concat();
+    // 20. Invalid isut flag (> 1).
+    let invalid_isut_flag = [v1_block.as_slice(), &build_tzif_header(b"TZif", b'2', [1, 0, 0, 0, 1, 4]), &v1_body_ok, &[2u8], b"\nUTC0\n"].concat();
+    // 21. Unexpected newline inside POSIX footer.
+    let footer_inner_nl = build_minimal_tzif(b'2', &[], &[], &[(0, 0, 0)], b"\nUTC0\nEXTRA\n");
+    // 22. Non-UTF-8 POSIX footer.
+    let footer_non_utf8 = build_minimal_tzif(b'2', &[], &[], &[(0, 0, 0)], b"\n\xFF\xFE\n");
+    // Boundary-valid v3 with isstd=1, isut=1.
+    let valid_v3 = [
+      build_tzif_header(b"TZif", b'3', [0, 0, 0, 0, 1, 4]).as_slice(),
+      &v1_body_ok,
+      &build_tzif_header(b"TZif", b'3', [1, 1, 0, 0, 1, 4]),
+      &3600i32.to_be_bytes(),
+      &[0, 0],
+      b"CET\0",
+      &[1u8, 1u8],
+      b"\nCET-1\n",
+    ]
+    .concat();
+
+    for (file, data) in [
+      ("Hdr/Truncated43", truncated_43.as_slice()),
+      ("Hdr/BadMagic44", bad_magic_44.as_slice()),
+      ("Hdr/UnsupportedV1Char", unsupported_v1_char.as_slice()),
+      ("Hdr/UnsupportedV4", unsupported_v4.as_slice()),
+      ("Hdr/ZeroTypes", zero_types.as_slice()),
+      ("Hdr/TooManyTypes257", too_many_types.as_slice()),
+      ("Hdr/BadIsstdCount", bad_isstd_cnt.as_slice()),
+      ("Hdr/BadIsutCount", bad_isut_cnt.as_slice()),
+      ("Hdr/TruncatedV1Body", truncated_v1_body.as_slice()),
+      ("Hdr/TruncatedV2Header", truncated_v2_hdr.as_slice()),
+      ("Hdr/MismatchedV1V2", mismatched_v1_v2.as_slice()),
+      ("Hdr/TruncatedTransitions", truncated_trans.as_slice()),
+      ("Hdr/TruncatedTypeIndices", truncated_idx.as_slice()),
+      ("Hdr/TruncatedLocalTypes", truncated_types.as_slice()),
+      ("Hdr/DesigOutOfBounds", desig_oob.as_slice()),
+      ("Hdr/TruncatedDesigLeap", truncated_desig.as_slice()),
+      ("Hdr/TruncatedIsstd", truncated_isstd.as_slice()),
+      ("Hdr/InvalidIsstdFlag", invalid_isstd_flag.as_slice()),
+      ("Hdr/TruncatedIsut", truncated_isut.as_slice()),
+      ("Hdr/InvalidIsutFlag", invalid_isut_flag.as_slice()),
+      ("Hdr/FooterInnerNewline", footer_inner_nl.as_slice()),
+      ("Hdr/FooterNonUtf8", footer_non_utf8.as_slice()),
+      ("Hdr/ValidV3", valid_v3.as_slice()),
+    ] {
+      dir.write_file(file, data);
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "regressions_and_tzif::tzif_tests::tzif_header_and_block_validation_boundaries", "--nocapture"])
+      .env("TZDIR", dir.path())
+      .env("CORDIS_TZIF_HDR_CHILD", "1")
+      .output()
+      .unwrap();
+    drop(dir);
+    assert!(output.status.success(), "TZif header boundary child failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+  }
+
   #[test]
   fn tzif_postcard_roundtrip_and_invalid_name_deserialization_rejection() {
     for zone in ["America/Mexico_City", "America/Santiago", "Asia/Manila", "Africa/Cairo", "Europe/Oslo"] {
@@ -259,11 +405,11 @@ mod tzif_tests {
     // negative cache is bounded and isolated so it must never evict valid positive entries.
     for i in 0..1_100 {
       let bad = format!("Fake/Zone_{i}");
-      assert!(CronTimeZone::parse(&bad).is_err());
+      assert_eq!(CronTimeZone::parse(&bad).unwrap_err().to_string(), format!("unknown timezone '{bad}'"));
       let bad_wire = postcard::to_allocvec(&FakeWireTz::Iana(&bad)).unwrap();
       assert_eq!(postcard::from_bytes::<CronTimeZone>(&bad_wire), Err(postcard::Error::SerdeDeCustom));
     }
-    assert!(CronTimeZone::parse("Fake/Zone_1099").is_err());
+    assert_eq!(CronTimeZone::parse("Fake/Zone_1099").unwrap_err().to_string(), "unknown timezone 'Fake/Zone_1099'");
 
     // Previously cached disk-only zone must remain cached and intact after negative-cache flood.
     let decoded_after: CronTimeZone = postcard::from_bytes(&fiji_wire).unwrap();

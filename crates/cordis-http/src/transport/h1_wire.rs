@@ -287,7 +287,7 @@ fn scan_chunked_run<T>(phase: &mut H1Phase<T>, data: &[u8], max_head: usize) -> 
   while pos < data.len() {
     match phase {
       H1Phase::ChunkSize(_) => match httparse::parse_chunk_size(&data[pos..]) {
-        Ok(httparse::Status::Complete((n, sz))) => {
+        Ok(Status::Complete((n, sz))) => {
           pos += n;
           if let Some(tr) = phase.take_chunked() {
             *phase = if sz == 0 { H1Phase::ChunkTrailers(tr) } else { H1Phase::Body { rem: sz, chunked: Some(tr) } };
@@ -296,7 +296,7 @@ fn scan_chunked_run<T>(phase: &mut H1Phase<T>, data: &[u8], max_head: usize) -> 
             break;
           }
         }
-        Ok(httparse::Status::Partial) if data.len() - pos <= max_head => break,
+        Ok(Status::Partial) if data.len() - pos <= max_head => break,
         _ => return (pos, Some(H1FramingError::InvalidChunkSize)),
       },
       H1Phase::Body { rem, chunked: Some(_) } => {
@@ -388,7 +388,7 @@ pub(super) fn drive_h1_framing<T, B: WireBufs, E, H: H1FramingHooks<T, B, E>>(ph
         HeadStep::Passthrough => return (io.flush_all(cursor), Ok(true)).1,
       },
       H1Phase::ChunkSize(_) => match httparse::parse_chunk_size(cursor.as_slice()) {
-        Ok(httparse::Status::Complete((n, sz))) => {
+        Ok(Status::Complete((n, sz))) => {
           io.emit_slice(&cursor.as_slice()[..n]);
           cursor.consume(n);
           if let Some(tr) = phase.take_chunked() {
@@ -396,7 +396,7 @@ pub(super) fn drive_h1_framing<T, B: WireBufs, E, H: H1FramingHooks<T, B, E>>(ph
           }
           false
         }
-        Ok(httparse::Status::Partial) if cursor.len() <= H::MAX_HEAD_BYTES => true,
+        Ok(Status::Partial) if cursor.len() <= H::MAX_HEAD_BYTES => true,
         _ => (err_kind = Some(H1FramingError::InvalidChunkSize), false).1,
       },
       H1Phase::ChunkCrLf(_) => {

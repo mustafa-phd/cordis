@@ -28,11 +28,12 @@ type MutPending<P> = (Arc<HookSnap>, usize, BoxFuture<'static, Result<(P, EventC
 type FastMutAsyncPoll<P> = Result<Result<(P, bool), CoreError>, Box<MutPending<P>>>;
 type SeqPending<P> = (Arc<HookSnap>, usize, Option<Arc<P>>, BoxFuture<'static, Option<Box<str>>>, Option<Box<ErrList>>);
 
+#[derive(Clone, Copy)]
 struct AsyncFastCtx<'a> {
-  pub(super) snap: &'a Arc<HookSnap>,
-  pub(super) shard_ep: &'a AtomicU64,
-  pub(super) scope: &'a Scope,
-  pub(super) start_idx: usize,
+  snap: &'a Arc<HookSnap>,
+  shard_ep: &'a AtomicU64,
+  scope: &'a Scope,
+  start_idx: usize,
 }
 
 impl EventBus {

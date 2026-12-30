@@ -42,28 +42,28 @@ pub(crate) fn check_not_cancelled(cancel: Option<&Arc<AtomicBool>>) -> Result<()
   if cancel.is_some_and(|f| f.load(AtomicOrdering::Acquire)) { Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())) } else { Ok(()) }
 }
 
-pub(crate) fn notify_ssr_err(opts: &RenderOptions, err: SsrError) -> TemplateError {
-  (opts.notify_error(&err), TemplateError::Render(err.to_string())).1
+pub(crate) fn notify_ssr_err(opts: &RenderOptions, err: &SsrError) -> TemplateError {
+  (opts.notify_error(err), TemplateError::Render(err.to_string())).1
 }
 
 #[inline(always)]
 pub(crate) fn check_ready(cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions) -> Result<(), TemplateError> {
   check_not_cancelled(cancel)?;
-  if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) { Err(notify_ssr_err(opts, SsrError::Aborted)) } else { Ok(()) }
+  if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) { Err(notify_ssr_err(opts, &SsrError::Aborted)) } else { Ok(()) }
 }
 
 #[inline]
 pub(crate) fn resolve_eval_nonce(opts: &RenderOptions) -> Result<(Option<&str>, bool), TemplateError> {
   match opts.validate_nonce() {
     Ok(nonce) => Ok((nonce, false)),
-    Err(err) if opts.nonce.is_some() => Err(notify_ssr_err(opts, err)),
+    Err(err) if opts.nonce.is_some() => Err(notify_ssr_err(opts, &err)),
     Err(_) => Ok((None, true)),
   }
 }
 
 #[inline(always)]
 pub(crate) fn check_max_output_with_opts(len: usize, opts: &RenderOptions) -> Result<(), TemplateError> {
-  if let Some(max) = opts.max_output_bytes.filter(|&m| len > m) { Err(notify_ssr_err(opts, SsrError::Limit(format!("output exceeded max_output_bytes ({max})")))) } else { Ok(()) }
+  if let Some(max) = opts.max_output_bytes.filter(|&m| len > m) { Err(notify_ssr_err(opts, &SsrError::Limit(format!("output exceeded max_output_bytes ({max})")))) } else { Ok(()) }
 }
 
 #[derive(Debug, Clone)]
@@ -459,7 +459,7 @@ pub(crate) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, Template
 pub(crate) fn eval_to_chunk(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &EvalCtx<'_>, opts: &RenderOptions) -> Result<(String, TemplateChunkFlags), TemplateError> {
   check_ready(ctx.cancel, opts)?;
   let seg_buf = eval_root(tpl, props, ctx, false).map_err(|e| {
-    if matches!(e, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }) && opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) { notify_ssr_err(opts, SsrError::Aborted) } else { e }
+    if matches!(e, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }) && opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) { notify_ssr_err(opts, &SsrError::Aborted) } else { e }
   })?;
   (check_ready(ctx.cancel, opts)?, check_max_output_with_opts(seg_buf.buf.len(), opts)?, Ok((seg_buf.buf, seg_buf.buf_flags))).2
 }

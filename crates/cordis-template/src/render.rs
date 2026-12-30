@@ -259,7 +259,7 @@ async fn resolve_one_flat_pending(src: PendingSource, fb_str: &str, cancel: Opti
   };
   match opts.await_boundary(slot_fut).await {
     Ok(html) => Ok(html),
-    Err(SsrError::Aborted) => Err(notify_ssr_err(opts, SsrError::Aborted)),
+    Err(SsrError::Aborted) => Err(notify_ssr_err(opts, &SsrError::Aborted)),
     Err(err) => {
       if let Some(e @ TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }) = err.downcast_source::<TemplateError>() {
         return Err(e.clone());

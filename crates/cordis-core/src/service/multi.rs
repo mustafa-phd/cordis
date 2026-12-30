@@ -102,16 +102,16 @@ impl MultiRegistry {
 }
 
 impl Context {
-  fn provide_multi_inner(&self, name: Arc<str>, value: AnyArc, priority: i32, check: Option<ValueCheckFn>) -> Result<Disposable, CoreError> {
+  fn provide_multi_inner(&self, name: &Arc<str>, value: AnyArc, priority: i32, check: Option<ValueCheckFn>) -> Result<Disposable, CoreError> {
     let fiber = self.fiber();
     fiber.assert_running_generation(self.generation())?;
-    let realm = self.realm_id(&name);
+    let realm = self.realm_id(name);
     let id = NEXT_BINDING_ID.fetch_add(1, Ordering::Relaxed);
     let entry = MultiEntry { id, priority, provider_is_root: fiber.is_root(), provider: fiber.clone(), value, check };
     let reg = Arc::clone(&self.inner.root.services);
-    reg.multi_registry().insert(Arc::clone(&name), realm, entry);
+    reg.multi_registry().insert(Arc::clone(name), realm, entry);
     let removed = Arc::new(AtomicBool::new(false));
-    let (r_cb, n_cb, rm_cb) = (Arc::clone(&reg), Arc::clone(&name), Arc::clone(&removed));
+    let (r_cb, n_cb, rm_cb) = (Arc::clone(&reg), Arc::clone(name), Arc::clone(&removed));
     self
       .on_dispose(move || {
         if !rm_cb.swap(true, Ordering::AcqRel) {
@@ -121,7 +121,7 @@ impl Context {
       })
       .inspect_err(|_| {
         if !removed.swap(true, Ordering::AcqRel) {
-          reg.multi_registry().remove(&name, realm, id);
+          reg.multi_registry().remove(name, realm, id);
         }
       })
   }
@@ -129,13 +129,13 @@ impl Context {
     self.provide_multi_priority(value, 0)
   }
   pub fn provide_multi_priority<S: Service>(&self, value: Arc<S>, priority: i32) -> Result<Disposable, CoreError> {
-    self.provide_multi_inner(Arc::from(S::NAME), value as AnyArc, priority, S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn))
+    self.provide_multi_inner(&Arc::from(S::NAME), value as AnyArc, priority, S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn))
   }
   pub fn provide_multi_named<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> {
     self.provide_multi_named_priority(name, value, 0)
   }
   pub fn provide_multi_named_priority<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>, priority: i32) -> Result<Disposable, CoreError> {
-    self.provide_multi_inner(Arc::from(name.into()), value as AnyArc, priority, None)
+    self.provide_multi_inner(&Arc::from(name.into()), value as AnyArc, priority, None)
   }
   fn load_multi_bucket(&self, name: &str) -> Result<Option<Arc<MultiBucket>>, CoreError> {
     self.fiber().assert_running_generation(self.generation()).map_err(|_| CoreError::InactiveContext(name.to_owned()))?;

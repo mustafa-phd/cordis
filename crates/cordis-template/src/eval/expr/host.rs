@@ -10,7 +10,7 @@ use cordis_ssr::TemplateValue;
 use std::{collections::BTreeMap, sync::Arc};
 
 fn map_postcard_alloc_err(
-  e: cordis_integrity::codec::PostcardDecodeError, budget: &mut VmBudget, alloc_exceeded: bool, sp: SourceSpan, fallback: impl FnOnce(String) -> TemplateError,
+  e: &cordis_integrity::codec::PostcardDecodeError, budget: &mut VmBudget, alloc_exceeded: bool, sp: SourceSpan, fallback: impl FnOnce(String) -> TemplateError,
 ) -> TemplateError {
   if matches!(e, cordis_integrity::codec::PostcardDecodeError::PayloadTooLarge { .. }) && alloc_exceeded {
     let _ = budget.alloc_exceeded(sp);
@@ -27,11 +27,11 @@ pub(super) fn call_postcard_host(func: &HostPostcardFn, args: &[TemplateValue], 
     budget.charge_alloc(encoded.len(), sp)?;
     func(encoded).map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp))
   })
-  .map_err(|e| map_postcard_alloc_err(e, budget, budget.alloc_remaining < max_payload_bytes, sp, |m| vm_err(VmErrorKind::HostCallFailed(m), sp)))??;
+  .map_err(|e| map_postcard_alloc_err(&e, budget, budget.alloc_remaining < max_payload_bytes, sp, |m| vm_err(VmErrorKind::HostCallFailed(m), sp)))??;
   let resp_limit = max_payload_bytes.min(budget.alloc_remaining);
   if resp.len() > resp_limit {
     let err = PostcardDecodeError::PayloadTooLarge { actual: resp.len(), max: max_payload_bytes };
-    return Err(map_postcard_alloc_err(err, budget, budget.alloc_remaining < max_payload_bytes, sp, |m| vm_err(VmErrorKind::HostCallFailed(m), sp)));
+    return Err(map_postcard_alloc_err(&err, budget, budget.alloc_remaining < max_payload_bytes, sp, |m| vm_err(VmErrorKind::HostCallFailed(m), sp)));
   }
   let max_depth = budget.limits.max_depth.saturating_sub(budget.depth).min(DEFAULT_MAX_POSTCARD_DEPTH);
   decode_postcard_with_limits::<TemplateValue>(&resp, resp_limit, max_depth).map_err(|e| match e {
@@ -64,6 +64,6 @@ pub(in super::super) fn encode_slot_props(env: &EvalEnv<'_, '_>, budget: &mut Vm
   })
   .map_err(|e| {
     let over = matches!(e, PostcardDecodeError::PayloadTooLarge { actual, .. } if actual > budget.alloc_remaining);
-    map_postcard_alloc_err(e, budget, over, sp, TemplateError::Codec)
+    map_postcard_alloc_err(&e, budget, over, sp, TemplateError::Codec)
   })?
 }

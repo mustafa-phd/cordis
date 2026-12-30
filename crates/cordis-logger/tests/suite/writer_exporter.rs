@@ -67,7 +67,8 @@ fn writer_exporter_formats_pretty_postcard_and_json_into_custom_sink() {
     span_name: None,
     tracestate: None,
   });
-  assert!(err.is_err());
+  let err = err.expect_err("export after shutdown must fail");
+  assert!(err.to_string().contains("disconnected"), "expected disconnected error, got: {err}");
   assert!(exp.last_error().is_some_and(|e| e.contains("disconnected")));
 
   // Postcard framed format
