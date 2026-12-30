@@ -395,8 +395,7 @@ impl CompiledTemplate {
     hash: Blake3Hash, frontmatter: Option<&Frontmatter>, prop_schema: PropSchema, imports: Vec<TemplateImport>, exprs: &[ExprNode], fm_slots: u32, ops: &[IrOp],
   ) -> Result<Self, TemplateError> {
     let est_pool = ops.iter().fold(64usize, |acc, op| if let IrOp::StaticHtml(s) = op { acc.saturating_add(s.len()) } else { acc.saturating_add(32) });
-    let prog = ExecProgram::build(frontmatter, exprs, ops, fm_slots, est_pool)?;
-    let (inline_summary, estimated_size, chunk_flags) = prog.validate_decoded(fm_slots, None)?;
+    let (prog, inline_summary, estimated_size, chunk_flags) = ExecProgram::build(frontmatter, exprs, ops, fm_slots, est_pool)?;
     Ok(Self { hash, prop_schema, imports, fm_slots, estimated_size, exec: Arc::new(prog), inline_summary, chunk_flags })
   }
   #[inline]
@@ -428,7 +427,7 @@ impl CompiledTemplate {
   pub fn from_postcard_with_limits(b: &[u8], limits: &VmLimits) -> Result<Self, TemplateError> {
     let mut tpl: Self = decode_postcard_with_limits(b, DEFAULT_MAX_POSTCARD_BYTES, limits.max_depth.saturating_add(8).min(DEFAULT_MAX_POSTCARD_DEPTH))
       .map_err(|e| if matches!(e, PostcardDecodeError::DepthExceeded { .. }) { depth_err(limits.max_depth) } else { TemplateError::from(e) })?;
-    let (summary, estimated_size, chunk_flags) = tpl.exec.validate_decoded(tpl.fm_slots, Some(limits.max_depth))?;
+    let (summary, estimated_size, chunk_flags) = tpl.exec.validate_decoded(tpl.fm_slots, limits.max_depth)?;
     (tpl.estimated_size, tpl.inline_summary, tpl.chunk_flags) = (estimated_size, summary, chunk_flags);
     Ok(tpl)
   }

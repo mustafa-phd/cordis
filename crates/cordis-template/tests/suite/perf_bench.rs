@@ -76,11 +76,24 @@ fn perf_bench_all() {
     bench_sync("vm_loop_10k", 3, 25, || render_to_string(&tpl, &p, &ctx).unwrap().len());
   }
 
-  // 2. compile_complex: full template compilation (frontmatter, HTML scanner, attrs, exprs, IR)
+  // 2. compile_{small,complex,large}: full template compilation across small, medium, and large templates
   {
     let compiler = TemplateCompiler::new();
-    let src = complex_template_source();
-    bench_sync("compile_complex", 100, 3_000, || compiler.compile(src).unwrap().op_count());
+    let small_src = r#"<div class="card"><h2>{title}</h2><p>{body}</p></div>"#;
+    let medium_src = complex_template_source();
+    let large_src = {
+      let mut s = String::from("---\nconst title = props.title || \"Report\"\nconst limit = 100\n---\n<main class=\"report\"><h1>{title}</h1>");
+      for i in 0..40 {
+        s.push_str(&format!(
+          "<section id={{sec_{i}}} class=\"blk\"><h3>Section {i}: {{heading_{i}}}</h3>{{#if show_{i}}}<div class=\"body\">{{#each rows_{i} as row, idx}}<p class={{row.ok ? \"ok\" : \"bad\"}}>{{idx + 1}}: <a href={{row.url}}>{{row.name}}</a></p>{{/each}}</div>{{:else}}<p>Empty {i}</p>{{/if}}</section>"
+        ));
+      }
+      s.push_str("</main>");
+      s
+    };
+    bench_sync("compile_small", 500, 15_000, || compiler.compile(small_src).unwrap().op_count());
+    bench_sync("compile_complex", 100, 3_000, || compiler.compile(medium_src).unwrap().op_count());
+    bench_sync("compile_large", 10, 200, || compiler.compile(&large_src).unwrap().op_count());
   }
 
   // 3. render_expr_heavy: expression evaluation (arithmetic, comparisons, string concat, ternary, locals, props)

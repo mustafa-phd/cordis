@@ -60,8 +60,7 @@ impl ExecProgram {
       SimpleRef::PropField(pid, _) => self.check_prop(pid),
     }
   }
-  pub(super) fn validate_decoded(&self, fm_slots: u32, max_depth: Option<usize>) -> Result<(InlineSummary, usize, TemplateChunkFlags), TemplateError> {
-    let depth_limit = max_depth.unwrap_or(usize::MAX);
+  pub(super) fn validate_decoded(&self, fm_slots: u32, depth_limit: usize) -> Result<(InlineSummary, usize, TemplateChunkFlags), TemplateError> {
     check_max(self.expr_instrs.len() <= MAX_EXPR_INSTRS, || format!("compiled expression bytecode length {} exceeds maximum of {MAX_EXPR_INSTRS}", self.expr_instrs.len()))?;
     check_max(self.expr_progs.len() <= MAX_EXPR_NODES, || format!("expression program count {} exceeds maximum of {MAX_EXPR_NODES}", self.expr_progs.len()))?;
     check_max(fm_slots as usize <= self.fm_bindings.len(), || format!("frontmatter slot count {fm_slots} exceeds binding count {}", self.fm_bindings.len()))?;
@@ -123,8 +122,8 @@ impl ExecProgram {
               return Err(depth_err(depth_limit));
             }
           }
-          ExprInstr::OobErr(id) if max_depth.is_some() => return Err(TemplateError::Codec(format!("expression index {id} out of bounds"))),
-          ExprInstr::StackOverflowErr if max_depth.is_some() => return Err(TemplateError::Codec(format!("expression stack depth exceeds maximum of {MAX_EXPR_STACK}"))),
+          ExprInstr::OobErr(id) => return Err(TemplateError::Codec(format!("expression index {id} out of bounds"))),
+          ExprInstr::StackOverflowErr => return Err(TemplateError::Codec(format!("expression stack depth exceeds maximum of {MAX_EXPR_STACK}"))),
           _ => {}
         }
         let cur = min_credit[pc];
