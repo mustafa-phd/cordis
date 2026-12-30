@@ -160,6 +160,90 @@ async fn every_misfire_threshold_fires_within_window_and_skips_past_window() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn every_misfire_threshold_multi_period_overrun_aligns_with_cron() {
+  let (root, timer) = (Context::new(), TimerService);
+  let schedule_slow_every = |sleep_first_ms: u64, opts: JobOptions| {
+    let (tx, rx) = mpsc::unbounded_channel::<u64>();
+    let n = Arc::new(AtomicUsize::new(0));
+    let n_cl = Arc::clone(&n);
+    let h = timer
+      .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(100)), opts, move || {
+        let idx = n_cl.fetch_add(1, Ordering::SeqCst) + 1;
+        let tx = tx.clone();
+        async move {
+          let _ = tx.send(idx as u64);
+          if idx == 1 {
+            tokio::time::sleep(Duration::from_millis(sleep_first_ms)).await;
+          }
+        }
+      })
+      .unwrap();
+    (h, rx)
+  };
+
+  // 1. Overrun 2 periods (sleep 230 ms on 100 ms period, 50 ms threshold):
+  // +100 ms slot is 130 ms late (skipped), +200 ms slot is 30 ms late (within 50 ms -> fires immediately),
+  // then next tick resumes grid 70 ms later.
+  let (h_within, mut rx_within) = schedule_slow_every(230, JobOptions::new().with_misfire(MisfirePolicy::Skip).with_misfire_threshold(Duration::from_millis(50)));
+  adv_ms(100).await;
+  assert_eq!(recv_tick(&mut rx_within, "multi within tick 1").await, 1);
+  adv_ms(230).await;
+  assert_eq!(recv_tick(&mut rx_within, "multi within immediate tick 2").await, 2);
+  yield_until(|| !h_within.is_running(), "multi within tick 2 finish").await;
+  assert!(rx_within.try_recv().is_err(), "only the eligible slot within threshold should fire");
+  adv_ms(69).await;
+  assert!(rx_within.try_recv().is_err());
+  adv_ms(1).await;
+  assert_eq!(recv_tick(&mut rx_within, "multi within grid tick 3").await, 3);
+  h_within.cancel();
+
+  // 2. Overrun 2 periods outside grace window (sleep 260 ms on 100 ms period, 50 ms threshold):
+  // +100 ms slot is 160 ms late, +200 ms slot is 60 ms late -> both skipped, next tick fires 40 ms later on grid.
+  let (h_past, mut rx_past) = schedule_slow_every(260, JobOptions::new().with_misfire(MisfirePolicy::Skip).with_misfire_threshold(Duration::from_millis(50)));
+  adv_ms(100).await;
+  assert_eq!(recv_tick(&mut rx_past, "multi past tick 1").await, 1);
+  adv_ms(260).await;
+  yield_until(|| !h_past.is_running(), "multi past tick 1 finish").await;
+  assert!(rx_past.try_recv().is_err(), "all missed slots exceed 50 ms threshold");
+  adv_ms(39).await;
+  assert!(rx_past.try_recv().is_err());
+  adv_ms(1).await;
+  assert_eq!(recv_tick(&mut rx_past, "multi past grid tick 2").await, 2);
+  h_past.cancel();
+
+  // 3. Multi-period overrun with threshold > period (sleep 330 ms on 100 ms period, 150 ms threshold):
+  // +100 ms slot is 230 ms late (skipped), +200 ms (130 ms late) & +300 ms (30 ms late) both fire immediately,
+  // then next tick resumes grid 70 ms later.
+  let (h_wide, mut rx_wide) = schedule_slow_every(330, JobOptions::new().with_misfire(MisfirePolicy::Skip).with_misfire_threshold(Duration::from_millis(150)));
+  adv_ms(100).await;
+  assert_eq!(recv_tick(&mut rx_wide, "wide tick 1").await, 1);
+  adv_ms(330).await;
+  assert_eq!(recv_tick(&mut rx_wide, "wide eligible tick 2").await, 2);
+  assert_eq!(recv_tick(&mut rx_wide, "wide eligible tick 3").await, 3);
+  yield_until(|| !h_wide.is_running(), "wide tick 3 finish").await;
+  assert!(rx_wide.try_recv().is_err(), "no extra immediate ticks beyond grace window");
+  adv_ms(69).await;
+  assert!(rx_wide.try_recv().is_err());
+  adv_ms(1).await;
+  assert_eq!(recv_tick(&mut rx_wide, "wide grid tick 4").await, 4);
+  h_wide.cancel();
+
+  // 4. MisfirePolicy::Burst with misfire_threshold still bursts all missed slots (does not skip older ones).
+  let (h_burst, mut rx_burst) = schedule_slow_every(230, JobOptions::new().with_misfire(MisfirePolicy::Burst).with_misfire_threshold(Duration::from_millis(50)));
+  adv_ms(100).await;
+  assert_eq!(recv_tick(&mut rx_burst, "burst tick 1").await, 1);
+  adv_ms(230).await;
+  assert_eq!(recv_tick(&mut rx_burst, "burst missed tick 2").await, 2);
+  assert_eq!(recv_tick(&mut rx_burst, "burst missed tick 3").await, 3);
+  yield_until(|| !h_burst.is_running(), "burst tick 3 finish").await;
+  assert!(rx_burst.try_recv().is_err());
+  h_burst.cancel();
+
+  assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn cron_misfire_threshold_fires_within_window_and_skips_past_window() {
   let (root, timer) = (Context::new(), TimerService);
   let every_sec = CronSchedule::parse("* * * * * *").unwrap();
