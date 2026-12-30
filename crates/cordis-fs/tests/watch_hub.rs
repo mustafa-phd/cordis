@@ -815,3 +815,83 @@ async fn watch_hub_child_changes_under_recursive_ancestor_preserve_parent_and_ne
   #[cfg(target_os = "linux")]
   wait_for_watcher_threads(0).await;
 }
+
+#[tokio::test]
+async fn async_watch_error_callback_can_immediately_reacquire_quota_slot() {
+  let _test_guard = HUB_TEST_LOCK.lock().await;
+  use cordis_fs::{FsErrorCode, FsProvider};
+
+  let pause_dir = TempDir::new_canonical("fs-hub-quota-cb-pauser");
+  let victim_dir = TempDir::new_canonical("fs-hub-quota-cb-victim");
+  let ok_dir = TempDir::new_canonical("fs-hub-quota-cb-ok");
+
+  let fs_pauser = Fs::new();
+  let _mp = fs_pauser.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let (paused_tx, paused_rx) = oneshot::channel();
+  let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+  let paused_tx = std::sync::Mutex::new(Some(paused_tx));
+  let resume_rx = std::sync::Mutex::new(Some(resume_rx));
+
+  let pauser = WatchHarness::start(
+    &fs_pauser,
+    &dir_url(&pause_dir, ""),
+    WatchOptions {
+      debounce_ms: Some(5),
+      filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+        if rel.ends_with("pause.txt")
+          && let Some(tx) = paused_tx.lock().unwrap().take()
+        {
+          let _ = tx.send(());
+          if let Some(rx) = resume_rx.lock().unwrap().take() {
+            let _ = rx.recv();
+          }
+        }
+        true
+      }))),
+      recursive: false,
+    },
+  )
+  .await;
+
+  pause_dir.write_file("pause.txt", "1");
+  tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("pauser did not trigger").unwrap();
+
+  let capped = LocalFs::new().with_max_watchers(1);
+  let w_fail = Arc::new(Watcher::new(dir_url(&victim_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
+  let w_ok = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
+
+  let (res_tx, res_rx) = oneshot::channel();
+  let res_tx = std::sync::Mutex::new(Some(res_tx));
+  let capped_cb = capped.clone();
+  let w_ok_cb = Arc::clone(&w_ok);
+  let _err_unsub = w_fail.on_error(move |err| {
+    let reacquire = capped_cb.watch(Arc::clone(&w_ok_cb));
+    if let Some(tx) = res_tx.lock().unwrap().take() {
+      let _ = tx.send((err, reacquire));
+    }
+  });
+
+  // Occupy the single quota slot (1/1).
+  let d_fail = capped.watch(Arc::clone(&w_fail)).expect("initial watch should acquire quota slot");
+
+  // Delete victim_dir while HubWorker is paused, then resume so async os_watches.add fails.
+  std::fs::remove_dir_all(victim_dir.path()).unwrap();
+  let _ = resume_tx.send(());
+
+  let (async_err, reacquire) = tokio::time::timeout(Duration::from_secs(5), res_rx).await.expect("timed out waiting for async watch error callback").unwrap();
+  assert!(matches!(async_err.code, FsErrorCode::NotFound | FsErrorCode::Unknown), "unexpected async error: {async_err:?}");
+
+  // Re-acquiring the single quota slot directly inside on_error must succeed deterministically.
+  let d_ok = reacquire.expect("quota slot must already be released before on_error runs");
+
+  // The re-acquired watch must become ready, and disposing the failed watcher must not underflow quota.
+  wait_watcher_ready(&w_ok).await;
+  d_fail();
+  let w_busy = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
+  assert_eq!(capped.watch(w_busy).err().expect("quota should still be 1/1 occupied by w_ok").code, FsErrorCode::Busy);
+
+  d_ok();
+  pauser.dispose();
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+}
