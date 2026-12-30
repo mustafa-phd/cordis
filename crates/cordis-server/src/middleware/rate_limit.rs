@@ -276,12 +276,7 @@ mod native {
   }
   #[inline]
   fn u64_header_value(n: u64) -> HeaderValue {
-    macro_rules! small_hv { ($($v:literal),* $(,)?) => { [$(HeaderValue::from_static(stringify!($v))),*] }; }
-    const SMALL: [HeaderValue; 65] = small_hv!(
-      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
-      51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64
-    );
-    SMALL.get(n as usize).cloned().unwrap_or_else(|| HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(n, &mut [0u8; 20])).unwrap_or_else(|_| HeaderValue::from_static("0")))
+    HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(n, &mut [0u8; 20])).unwrap_or_else(|_| HeaderValue::from_static("0"))
   }
   pub fn register(ctx: &cordis_core::Context, cfg: RateLimitConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
     register_with(ctx, cfg.clone(), ClientIpKeyExtractor::new(&cfg.trust_proxy), |_| false)

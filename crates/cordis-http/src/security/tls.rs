@@ -68,6 +68,20 @@ pub enum TlsVersion {
   Tls12,
   Tls13,
 }
+impl TlsVersion {
+  pub const fn validate_bounds(min: Option<Self>, max: Option<Self>, require_pq_kex: bool) -> Result<(), &'static str> {
+    if matches!((min, max), (Some(Self::Tls13), Some(Self::Tls12))) {
+      return Err("min_tls_version must not exceed max_tls_version");
+    }
+    if require_pq_kex && matches!(max, Some(Self::Tls12)) {
+      return Err("require_pq_kex requires TLS 1.3 and cannot be combined with max_tls_version Tls12");
+    }
+    if require_pq_kex && matches!(min, Some(Self::Tls12)) {
+      return Err("require_pq_kex requires TLS 1.3 and cannot be combined with min_tls_version Tls12");
+    }
+    Ok(())
+  }
+}
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ClientIdentity {
   Pem { cert_chain_pem: Vec<u8>, private_key_pem: SecretBytes },
@@ -159,10 +173,7 @@ impl HttpTlsConfig {
     ((self.client_identity, self.cached_digest) = (Some(id), DigestCache::default()), self).1
   }
   pub(crate) fn validate_version_bounds(&self) -> Result<(), &'static str> {
-    ensure!(!matches!((self.min_tls_version, self.max_tls_version), (Some(min), Some(max)) if min > max), "min_tls_version must not exceed max_tls_version");
-    ensure!(!(self.require_pq_kex && self.max_tls_version == Some(TlsVersion::Tls12)), "require_pq_kex requires TLS 1.3 and cannot be combined with max_tls_version Tls12");
-    ensure!(!(self.require_pq_kex && self.min_tls_version == Some(TlsVersion::Tls12)), "require_pq_kex requires TLS 1.3 and cannot be combined with min_tls_version Tls12");
-    Ok(())
+    TlsVersion::validate_bounds(self.min_tls_version, self.max_tls_version, self.require_pq_kex)
   }
   pub fn digest(&self) -> [u8; 32] {
     *self.cached_digest.0.get_or_init(|| {

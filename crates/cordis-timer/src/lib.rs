@@ -39,16 +39,7 @@ macro_rules! define_string_error {
   };
 }
 
-pub(crate) const fn civil_from_days(z: i64) -> (i64, u8, u8) {
-  let z = z + 719_468;
-  let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
-  let doe = (z - era * 146_097) as u64;
-  let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  let mp = (5 * doy + 2) / 153;
-  let (d, m) = ((doy - (153 * mp + 2) / 5 + 1) as u8, (if mp < 10 { mp + 3 } else { mp - 9 }) as u8);
-  (yoe as i64 + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
-}
+pub(crate) use cordis_integrity::civil_from_days;
 
 pub mod calendar;
 pub mod cron;
