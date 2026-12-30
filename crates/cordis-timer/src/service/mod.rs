@@ -192,6 +192,18 @@ fn box_unit(f: impl Future<Output = ()> + Send + 'static) -> BoxFuture<'static, 
     RunOutcome::Completed
   })
 }
+macro_rules! oneshot_in_pair {
+  ($plain:ident, $plain_doc:literal, $ctx_fn:ident, $ctx_doc:literal, $arg:ident: $arg_ty:ty, $target:expr) => {
+    #[doc = $plain_doc]
+    pub fn $plain<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, $arg: $arg_ty, task: Fut) -> TimerHandle {
+      schedule_after_job(ctx, AfterTask::Unit(Box::pin(task)), $target, None).unwrap_or(TimerHandle(None))
+    }
+    #[doc = $ctx_doc]
+    pub fn $ctx_fn<F: FnOnce(JobContext) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, $arg: $arg_ty, task: F) -> TimerHandle {
+      schedule_after_job(ctx, AfterTask::WithContext(Box::new(move |jctx| box_unit(task(jctx)))), $target, None).unwrap_or(TimerHandle(None))
+    }
+  };
+}
 macro_rules! repeat_in_pair {
   ($plain:ident, $ctx_fn:ident, $ctx_doc:literal, $arg:ident: $arg_ty:ty, $spec:expr) => {
     pub fn $plain<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, $arg: $arg_ty, task: F) -> TimerHandle {
@@ -216,21 +228,15 @@ impl TimerService {
   pub fn throttle_in<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(&self, ctx: &Context, delay: Duration, trailing: bool, callback: F) -> ScheduledHandle<T> {
     ScheduledHandle(ScheduledInner::new(ctx, delay, Some(trailing), Arc::new(callback)))
   }
-  pub fn after_in<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, delay: Duration, task: Fut) -> TimerHandle {
-    schedule_after_job(ctx, AfterTask::Unit(Box::pin(task)), Ok(delay), None).unwrap_or(TimerHandle(None))
-  }
-  /// Schedules a one-shot timer job that receives a [`JobContext`] for metadata and cooperative cancellation.
-  pub fn after_in_with_context<F: FnOnce(JobContext) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, delay: Duration, task: F) -> TimerHandle {
-    schedule_after_job(ctx, AfterTask::WithContext(Box::new(move |jctx| box_unit(task(jctx)))), Ok(delay), None).unwrap_or(TimerHandle(None))
-  }
-  /// Schedules a one-shot timer job to run at the given UTC epoch millisecond timestamp.
-  pub fn at_in<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, timestamp_ms: i64, task: Fut) -> TimerHandle {
-    schedule_after_job(ctx, AfterTask::Unit(Box::pin(task)), Err(timestamp_ms), None).unwrap_or(TimerHandle(None))
-  }
-  /// Schedules a one-shot timer job at the given UTC epoch millisecond timestamp that receives a [`JobContext`] for metadata and cooperative cancellation.
-  pub fn at_in_with_context<F: FnOnce(JobContext) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, timestamp_ms: i64, task: F) -> TimerHandle {
-    schedule_after_job(ctx, AfterTask::WithContext(Box::new(move |jctx| box_unit(task(jctx)))), Err(timestamp_ms), None).unwrap_or(TimerHandle(None))
-  }
+  oneshot_in_pair!(
+    after_in, "Schedules a one-shot timer job to run after the given delay.", after_in_with_context, "Schedules a one-shot timer job that receives a [`JobContext`] for metadata and cooperative cancellation.",
+    delay: Duration, Ok(delay)
+  );
+  oneshot_in_pair!(
+    at_in, "Schedules a one-shot timer job to run at the given UTC epoch millisecond timestamp.",
+    at_in_with_context, "Schedules a one-shot timer job at the given UTC epoch millisecond timestamp that receives a [`JobContext`] for metadata and cooperative cancellation.",
+    timestamp_ms: i64, Err(timestamp_ms)
+  );
   repeat_in_pair!(
     every_in, every_in_with_context, "Schedules a repeating interval timer job that receives a [`JobContext`] on each execution.",
     period: Duration, RepeatSpec::Every(period.max(MIN_INTERVAL))

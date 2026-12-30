@@ -1,8 +1,8 @@
 use crate::civil_from_days;
 
 use super::{
-  CUM_DAYS, CronSchedule, DOM_LW, DOM_WILD, DOW_WILD, FLAG_ALL_WILD, FLAG_DOM_SIMPLE, FLAG_DOW_ONLY, FLAG_EVERY_SEC, FLAG_SINGLE_TOD, SECS_PER_DAY, YEAR_MAX, YEAR_MIN, days_from_year_start_checked,
-  days_in_month_leap, div_euclid_pos, dow_from_days, is_leap_year, valid_days,
+  ALL_24_MASK, ALL_60_MASK, ALL_MONTHS_MASK, CUM_DAYS, CronSchedule, DOM_LW, DOM_WILD, DOW_WILD, FLAG_ALL_WILD, FLAG_DOM_SIMPLE, FLAG_DOW_ONLY, FLAG_EVERY_SEC, FLAG_SINGLE_TOD, SECS_PER_DAY,
+  YEAR_MAX, YEAR_MIN, days_from_year_start_checked, days_in_month_leap, div_euclid_pos, dow_from_days, is_leap_year, valid_days,
 };
 #[cfg(feature = "cron-tz")]
 use super::{CronTimeZone, DstFoldPolicy, DstGapPolicy};
@@ -55,11 +55,129 @@ fn next_bit(mask: u64, from: u8) -> Option<u8> {
 }
 
 #[inline(always)]
+fn run_end_bit(mask: u64, from: u8, limit: u8) -> u8 {
+  from.saturating_add((mask >> from).trailing_ones() as u8).min(limit)
+}
+
+#[inline(always)]
 const fn fastmod_u32(n: u32, d: u32, recip: u64) -> u32 {
   (((recip.wrapping_mul(n as u64) as u128) * (d as u128)) >> 64) as u32
 }
 
 impl CronSchedule {
+  #[inline]
+  pub(crate) fn match_end_utc_secs(&self, utc_secs: i64) -> Option<i64> {
+    #[cfg(feature = "cron-tz")]
+    {
+      let off = match &self.timezone {
+        CronTimeZone::Utc => 0i64,
+        CronTimeZone::FixedOffset(o) => i64::from(*o),
+        CronTimeZone::Dst(_) | CronTimeZone::Iana(_) => {
+          ret_if!(self.next_utc_secs_after(utc_secs.checked_sub(1)?) != Some(utc_secs), None);
+          let Some(seg) = self.timezone.segment_at_utc(utc_secs) else {
+            return utc_secs.checked_add(1);
+          };
+          let (off, next_off) = (i64::from(seg.2), i64::from(seg.4));
+          let local_secs = utc_secs.checked_add(off)?;
+          let mut end_utc = match self.match_end_local_secs(local_secs) {
+            Some(i64::MAX) => seg.1,
+            Some(end_local) => end_local.checked_sub(off)?.min(seg.1),
+            None => utc_secs.checked_add(1)?,
+          };
+          if next_off < off
+            && self.dst_policy.fold == DstFoldPolicy::Second
+            && let Some(fold_start) = seg.1.checked_sub(off - next_off)
+            && utc_secs < fold_start
+          {
+            end_utc = end_utc.min(fold_start);
+          }
+          return if end_utc > utc_secs { Some(end_utc) } else { utc_secs.checked_add(1) };
+        }
+      };
+      let end_local = self.match_end_local_secs(utc_secs.checked_add(off)?)?;
+      if end_local == i64::MAX { Some(i64::MAX) } else { end_local.checked_sub(off) }
+    }
+    #[cfg(not(feature = "cron-tz"))]
+    {
+      let off = i64::from(self.utc_offset_secs);
+      let end_local = self.match_end_local_secs(utc_secs.checked_add(off)?)?;
+      if end_local == i64::MAX { Some(i64::MAX) } else { end_local.checked_sub(off) }
+    }
+  }
+
+  fn match_end_local_secs(&self, local_secs: i64) -> Option<i64> {
+    let days = div_euclid_pos(local_secs, SECS_PER_DAY);
+    let sod = local_secs.wrapping_sub(days.wrapping_mul(SECS_PER_DAY)) as u32;
+    let (h, m, s) = ((sod / 3600) as u8, ((sod % 3600) / 60) as u8, (sod % 60) as u8);
+    ret_if!((self.m.0 & (1u64 << s)) == 0 || (self.m.1 & (1u64 << m)) == 0 || (self.m.2 & (1u32 << h)) == 0, None);
+    let (all_wild, dow_only) = ((self.f.4 & FLAG_ALL_WILD) != 0, (self.f.4 & FLAG_DOW_ONLY) != 0);
+    let year_constrained = self.year != [0; 3];
+    let cal_info = if all_wild {
+      None
+    } else if dow_only {
+      ret_if!((self.m.5[0] & (1u8 << dow_from_days(days))) == 0, None);
+      None
+    } else {
+      let (y, mon, dom) = civil_from_days(days);
+      ret_if!((year_constrained && !has_year(self.year, y)) || (self.m.4 & (1u16 << mon)) == 0, None);
+      let leap = is_leap_year(y);
+      let month_start = days - i64::from(dom - 1);
+      let dm = self.day_mask_with_start(leap, mon, month_start);
+      ret_if!((dm & (1u32 << dom)) == 0, None);
+      Some((y, mon, dom, leap, month_start, dm))
+    };
+
+    let sec_end = run_end_bit(self.m.0, s, 60);
+    if sec_end < 60 || self.m.0 != ALL_60_MASK {
+      return local_secs.checked_add(i64::from(sec_end - s));
+    }
+    let min_end = run_end_bit(self.m.1, m, 60);
+    if min_end < 60 || self.m.1 != ALL_60_MASK {
+      return days.checked_mul(SECS_PER_DAY)?.checked_add(i64::from(h) * 3600 + i64::from(min_end) * 60);
+    }
+    let hour_end = run_end_bit(u64::from(self.m.2), h, 24);
+    if hour_end < 24 || self.m.2 != ALL_24_MASK {
+      return days.checked_mul(SECS_PER_DAY)?.checked_add(i64::from(hour_end) * 3600);
+    }
+    ret_if!((self.f.4 & FLAG_EVERY_SEC) != 0, Some(i64::MAX));
+    if dow_only {
+      let dow_mask = self.m.5[0] & 0x7F;
+      ret_if!(dow_mask == 0x7F, Some(i64::MAX));
+      let not_mask = !dow_mask & 0x7F;
+      let delta_days = i64::from(((u32::from(not_mask) | (u32::from(not_mask) << 7)) >> (dow_from_days(days) + 1)).trailing_zeros()) + 1;
+      return days.checked_add(delta_days)?.checked_mul(SECS_PER_DAY);
+    }
+    let Some((mut y, mut mon, dom, leap, month_start, dm)) = cal_info else {
+      return Some(i64::MAX);
+    };
+    let dim = days_in_month_leap(leap, mon);
+    let dom_end = run_end_bit(u64::from(dm), dom, dim + 1);
+    if dom_end <= dim {
+      return days.checked_add(i64::from(dom_end - dom))?.checked_mul(SECS_PER_DAY);
+    }
+    let mut cur_days = month_start.checked_add(i64::from(dim))?;
+    let max_months = if year_constrained { (YEAR_MAX - YEAR_MIN + 2) * 12 } else { 40 * 12 };
+    for _ in 0..max_months {
+      if mon == 12 {
+        y = y.checked_add(1)?;
+        mon = 1;
+      } else {
+        mon += 1;
+      }
+      if (year_constrained && !has_year(self.year, y)) || (self.m.4 & (1u16 << mon)) == 0 {
+        return cur_days.checked_mul(SECS_PER_DAY);
+      }
+      let dim_m = days_in_month_leap(is_leap_year(y), mon);
+      let dm_m = self.day_mask_with_start(is_leap_year(y), mon, cur_days);
+      let end_d = run_end_bit(u64::from(dm_m), 1, dim_m + 1);
+      if end_d <= dim_m {
+        return cur_days.checked_add(i64::from(end_d - 1))?.checked_mul(SECS_PER_DAY);
+      }
+      cur_days = cur_days.checked_add(i64::from(dim_m))?;
+    }
+    if !year_constrained && self.m.4 == ALL_MONTHS_MASK { Some(i64::MAX) } else { cur_days.checked_mul(SECS_PER_DAY) }
+  }
+
   #[inline]
   pub fn next_utc_secs_after(&self, after_unix_secs: i64) -> Option<i64> {
     let next = after_unix_secs.checked_add(1)?;

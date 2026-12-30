@@ -223,7 +223,22 @@ struct PendingCancelOther {
   task_fn: RepeatTaskFn,
 }
 
-async fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pending: PendingCancelOther) {
+struct PendingCancelCleanupGuard {
+  sched: Arc<Scheduler>,
+  state: Arc<JobState>,
+  evicted: bool,
+}
+
+impl Drop for PendingCancelCleanupGuard {
+  fn drop(&mut self) {
+    self.evicted.then(|| self.state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel));
+    self.sched.dec_running();
+    self.sched.sync.active_drivers.fetch_sub(1, Ordering::AcqRel);
+    self.sched.prune_if_idle();
+  }
+}
+
+fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pending: PendingCancelOther) {
   let PendingCancelOther { state, ctx, label, run_number, is_manual_trigger, run_gen, resched_gen, was_cron_backoff, start, timeout_at, start_gen, job_ctx, mut fut, task_fn } = pending;
   let handle = ActiveCancelHandle::new(run_gen);
   let (stored, evicted, dt) = {
@@ -244,8 +259,23 @@ async fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pend
   drop(dt);
   if stored {
     spawn_cancel_other_task(sched, CancelOtherRun { state, ctx, label, run_number, handle, resched_gen, is_manual_trigger, was_cron_backoff, init: Ok((start, timeout_at, job_ctx, fut, start_gen)) });
+  } else if let Some(jctx) = job_ctx {
+    jctx.cancel();
+    sched.sync.active_drivers.fetch_add(1, Ordering::AcqRel);
+    let guard = PendingCancelCleanupGuard { sched: Arc::clone(sched), state, evicted };
+    let cleanup = async move {
+      let _guard = guard;
+      finish_cooperative_cancel(Some(&jctx), _guard.state.cancel_grace_period(), &mut |cx| fut.as_mut().poll(cx)).await;
+      drop(fut);
+    };
+    if is_context_live(&ctx) && !ctx.fiber().signal().is_aborted() {
+      if let Ok(tracked) = ctx.fiber().task(cleanup) {
+        drop(sched.runtime.spawn(tracked));
+      }
+    } else {
+      drop(sched.runtime.spawn(cleanup));
+    }
   } else {
-    finish_cooperative_cancel(job_ctx.as_ref(), state.cancel_grace_period(), &mut |cx| fut.as_mut().poll(cx)).await;
     drop(fut);
     evicted.then(|| state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel));
     sched.dec_running();
@@ -254,10 +284,13 @@ async fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pend
 
 #[inline]
 async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Box<RepeatDispatch>, started_at: &mut Option<Instant>) {
-  let (state, ctx, label, run_number, scheduled_ms, fire_time_ms, is_manual_trigger, mode) = *rd;
+  let (state, ctx, label, run_number, fire_times, is_manual_trigger, mode) = *rd;
   let (mut task_fn, kind) = match mode {
     RepeatDispatchMode::CancelOtherChained(prev, handle, resched_gen, was_cron_backoff) => {
-      spawn_cancel_other_task(sched, CancelOtherRun { state, ctx, label, run_number, handle, resched_gen, is_manual_trigger, was_cron_backoff, init: Err((scheduled_ms, prev)) });
+      spawn_cancel_other_task(
+        sched,
+        CancelOtherRun { state, ctx, label, run_number, handle, resched_gen, is_manual_trigger, was_cron_backoff, init: Err((fire_times.0, fire_times.2, fire_times.3, prev)) },
+      );
       return;
     }
     RepeatDispatchMode::Serial(tf, due_deadline, cron_target, resched_gen, was_cron_backoff) => (tf, InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff }),
@@ -265,7 +298,7 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Box<Re
     RepeatDispatchMode::CancelOtherFresh(tf, run_gen, resched_gen, was_cron_backoff) => (tf, InlineRepeatKind::CancelOther { run_gen, resched_gen, was_cron_backoff }),
   };
   let (start, start_gen) = (*started_at.get_or_insert_with(Instant::now), state.interrupt_gen());
-  let (timeout_at, job_ctx, inv) = invoke_repeat_fn(sched, &ctx, &state, &mut task_fn, (run_number, is_manual_trigger), (scheduled_ms, fire_time_ms), start);
+  let (timeout_at, job_ctx, inv) = invoke_repeat_fn(sched, &ctx, &state, &mut task_fn, (run_number, is_manual_trigger), fire_times, start);
   let ready_outcome = match inv {
     Ok(out) => out,
     Err(mut fut) => match std::future::poll_fn(|cx| Poll::Ready(poll_once_caught(cx, &mut |cx| fut.as_mut().poll(cx)))).await {
@@ -275,6 +308,11 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Box<Re
       }
       Poll::Pending => {
         match kind {
+          InlineRepeatKind::CancelOther { run_gen, resched_gen, was_cron_backoff } => handle_pending_cancel_other(
+            sched,
+            shard,
+            PendingCancelOther { state, ctx, label, run_number, is_manual_trigger, run_gen, resched_gen, was_cron_backoff, start, timeout_at, start_gen, job_ctx, fut, task_fn },
+          ),
           InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff } => {
             drop(return_repeat_task_locked(&mut lock(&shard.inner), state.id, task_fn));
             spawn_pending_repeat(
@@ -285,14 +323,6 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Box<Re
           InlineRepeatKind::AllowAll { was_cron_backoff } => {
             drop(return_repeat_task_locked(&mut lock(&shard.inner), state.id, task_fn));
             spawn_pending_repeat(sched, PendingRepeatRun { state, ctx, label, run_number, started_at: start, timeout_at, start_gen, was_cron_backoff, job_ctx, fut, kind: None });
-          }
-          InlineRepeatKind::CancelOther { run_gen, resched_gen, was_cron_backoff } => {
-            handle_pending_cancel_other(
-              sched,
-              shard,
-              PendingCancelOther { state, ctx, label, run_number, is_manual_trigger, run_gen, resched_gen, was_cron_backoff, start, timeout_at, start_gen, job_ctx, fut, task_fn },
-            )
-            .await;
           }
         }
         *started_at = Some(Instant::now());

@@ -1,4 +1,4 @@
-use super::scheduler::{FiberKey, JobBody, RepeatSpec, Scheduler, Shard};
+use super::scheduler::{FiberKey, JobBody, Scheduler, Shard};
 use super::types::{
   DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, FailurePolicy, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, TimerKind,
   TimerRemovalReason, TimerSchedule,
@@ -41,9 +41,13 @@ pub(super) async fn wait_until(notify: &Notify, mut cond: impl FnMut() -> bool) 
 struct JobContextInner {
   job_id: u64,
   name: Option<Arc<str>>,
+  group: Option<Arc<str>>,
   run_number: u64,
   scheduled_fire_time_ms: i64,
   fire_time_ms: i64,
+  previous_fire_time_ms: Option<i64>,
+  next_fire_time_ms: Option<i64>,
+  consecutive_failures: u64,
   is_manual_trigger: bool,
   deadline: Option<Instant>,
   cancelled: AtomicBool,
@@ -61,13 +65,17 @@ macro_rules! field_getters {
 }
 
 impl JobContext {
-  pub(super) fn new(s: &JobState, run_number: u64, scheduled_ms: i64, fire_ms: i64, manual: bool, deadline: Option<Instant>) -> Self {
+  pub(super) fn new(s: &JobState, run_number: u64, (scheduled_ms, fire_ms, prev_ms, next_ms): (i64, i64, Option<i64>, Option<i64>), manual: bool, deadline: Option<Instant>) -> Self {
     Self(Arc::new(JobContextInner {
       job_id: s.id,
       name: s.name_arc(),
+      group: s.group_arc(),
       run_number,
       scheduled_fire_time_ms: scheduled_ms,
       fire_time_ms: fire_ms,
+      previous_fire_time_ms: prev_ms,
+      next_fire_time_ms: next_ms,
+      consecutive_failures: s.consecutive_failures.load(Ordering::Acquire),
       is_manual_trigger: manual,
       deadline,
       cancelled: AtomicBool::new(false),
@@ -82,9 +90,13 @@ impl JobContext {
     pub run_number -> u64: |s| s.0.run_number,
     pub scheduled_fire_time_ms -> i64: |s| s.0.scheduled_fire_time_ms,
     pub fire_time_ms -> i64: |s| s.0.fire_time_ms,
+    pub previous_fire_time_ms -> Option<i64>: |s| s.0.previous_fire_time_ms,
+    pub next_fire_time_ms -> Option<i64>: |s| s.0.next_fire_time_ms,
+    pub consecutive_failures -> u64: |s| s.0.consecutive_failures,
     pub is_manual_trigger -> bool: |s| s.0.is_manual_trigger,
     pub deadline -> Option<Instant>: |s| s.0.deadline,
     pub name -> Option<&str>: |s| s.0.name.as_deref(),
+    pub group -> Option<&str>: |s| s.0.group.as_deref(),
     pub is_cancelled -> bool: |s| s.0.cancelled.load(Ordering::Acquire),
   );
   pub async fn cancelled(&self) {
@@ -301,17 +313,17 @@ impl JobState {
     (f & FLAG_CANCELLED != 0) || (f & FLAG_FINISHED == 0 && self.signal.is_aborted())
   }
   #[inline]
-  fn next_run_ms(&self) -> Option<i64> {
+  pub(super) fn next_run_ms(&self) -> Option<i64> {
     (self.is_active() && !self.is_paused() && !self.has_flag(FLAG_STOPPED) && !self.has_reached_max_runs())
       .then(|| self.next_run_ms.load(Ordering::Acquire))
       .filter(|&ts| ts != NONE_TS && self.is_within_end_at(ts))
   }
   #[inline]
-  pub(super) fn record_run(&self, ts_ms: i64) -> u64 {
-    self.previous_run_ms.store(ts_ms, Ordering::Release);
+  pub(super) fn record_run(&self, ts_ms: i64) -> (u64, Option<i64>) {
+    let prev = self.previous_run_ms.swap(ts_ms, Ordering::AcqRel);
     let next = self.runs.load(Ordering::Relaxed).wrapping_add(1);
     self.runs.store(next, Ordering::Release);
-    next
+    (next, (prev != NONE_TS).then_some(prev))
   }
   pub(super) fn finish_oneshot(&self, completed_normally: bool, shard: &Shard, sched: &Scheduler) -> bool {
     let prev = self.transition_flags(if completed_normally { FLAG_FINISHED } else { FLAG_FINISHED | FLAG_CANCELLED }, FLAG_RUNNING | FLAG_COUNTED);
@@ -429,25 +441,10 @@ impl TimerHandle {
       Some(JobBody::After(..)) => return vec![cur],
       None => return Vec::new(),
     };
-    let cal = s.exclusion_calendar();
-    let end_at_ms = s.opts().and_then(|o| o.end_at_ms);
     let mut out = Vec::with_capacity(limit.min(1024));
     out.push(cur);
     for _ in 1..limit {
-      let next = match &spec {
-        RepeatSpec::Every(p) => i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0).and_then(|ms| {
-          let cand = cur.checked_add(ms)?;
-          if let Some(cal) = cal { cal.next_allowed_every_ms(cand, ms, end_at_ms) } else { Some(cand) }
-        }),
-        RepeatSpec::Cron(cs) => {
-          if let Some(cal) = cal {
-            cal.next_allowed_cron_ms(&cs.0, cur, end_at_ms)
-          } else {
-            cs.0.next_utc_millis_after(cur)
-          }
-        }
-      };
-      let Some(next) = next.filter(|&ts| s.is_within_end_at(ts)) else { break };
+      let Some(next) = spec.next_fire_ms(s, cur) else { break };
       out.push(next);
       cur = next;
     }

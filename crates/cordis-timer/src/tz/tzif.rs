@@ -399,29 +399,22 @@ pub(super) fn lookup_cached_iana(name: &str) -> Option<Option<CronTimeZone>> {
   cache.negative.contains_key(name).then_some(None)
 }
 #[cfg(not(target_arch = "wasm32"))]
+fn push_bounded_cache<V>(map: &mut cordis_core::FastMap<Box<str>, V>, order: &mut VecDeque<Box<str>>, cap: usize, name: &str, val: V) {
+  while map.len() >= cap {
+    let Some(old) = order.pop_front() else { break };
+    map.remove(&old);
+  }
+  order.push_back(Box::from(name));
+  map.insert(Box::from(name), val);
+}
+#[cfg(not(target_arch = "wasm32"))]
 fn insert_cached_iana(name: &str, val: Option<Arc<TzifZone>>) {
-  let mut cache = cordis_core::lock::lock(&TZIF_CACHE);
+  let mut guard = cordis_core::lock::lock(&TZIF_CACHE);
+  let cache = &mut *guard;
   match val {
-    Some(tz) => {
-      if !cache.positive.contains_key(name) {
-        while cache.positive.len() >= MAX_CACHED_TZIF_ZONES {
-          let Some(old) = cache.positive_order.pop_front() else { break };
-          cache.positive.remove(&old);
-        }
-        cache.positive_order.push_back(Box::from(name));
-        cache.positive.insert(Box::from(name), tz);
-      }
-    }
-    None => {
-      if !cache.positive.contains_key(name) && !cache.negative.contains_key(name) {
-        while cache.negative.len() >= MAX_NEGATIVE_TZIF_ZONES {
-          let Some(old) = cache.negative_order.pop_front() else { break };
-          cache.negative.remove(&old);
-        }
-        cache.negative_order.push_back(Box::from(name));
-        cache.negative.insert(Box::from(name), ());
-      }
-    }
+    Some(tz) if !cache.positive.contains_key(name) => push_bounded_cache(&mut cache.positive, &mut cache.positive_order, MAX_CACHED_TZIF_ZONES, name, tz),
+    None if !cache.positive.contains_key(name) && !cache.negative.contains_key(name) => push_bounded_cache(&mut cache.negative, &mut cache.negative_order, MAX_NEGATIVE_TZIF_ZONES, name, ()),
+    _ => {}
   }
 }
 #[cfg(not(target_arch = "wasm32"))]

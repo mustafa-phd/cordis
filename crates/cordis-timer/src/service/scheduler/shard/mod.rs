@@ -75,6 +75,23 @@ pub(in crate::service) struct JobRecord {
 }
 
 impl JobRecord {
+  pub(super) fn defer_evict_if_inflight(&self) -> bool {
+    match (self.state.overlap_policy(), &self.body) {
+      (OverlapPolicy::AllowAll, JobBody::Repeat(_)) => self.state.allow_all_active().is_some_and(|c| {
+        if c.load(Ordering::Acquire) > 0 {
+          self.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
+          c.load(Ordering::SeqCst) > 0
+        } else {
+          false
+        }
+      }),
+      (OverlapPolicy::CancelOther, JobBody::Repeat(_)) if self.state.has_flag(FLAG_RUNNING) => {
+        self.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
+        true
+      }
+      _ => false,
+    }
+  }
   fn plan_repeat_body(&mut self, now: Instant, now_ms: i64, next: NextSchedule) -> Option<RepeatPlan> {
     let JobBody::Repeat(rb) = &mut self.body else { return None };
     let plan = rb.spec.plan(&self.state, now, now_ms, next)?;

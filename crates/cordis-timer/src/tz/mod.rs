@@ -5,9 +5,9 @@ use crate::cron::{CUM_DAYS, CronError, MAX_TIMEZONE_BYTES, SECS_PER_DAY, check_u
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{borrow::Cow, fmt, str::FromStr};
 pub use tzif::IanaZone;
-use tzif::validate_iana_name;
 #[cfg(not(target_arch = "wasm32"))]
-use tzif::{load_cached_iana, lookup_cached_iana};
+use tzif::load_cached_iana;
+use tzif::validate_iana_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DstGapPolicy {
@@ -225,20 +225,18 @@ impl<'de> Deserialize<'de> for CronTimeZone {
       WireTimeZone::Utc => Ok(Self::Utc),
       WireTimeZone::FixedOffset(off) => Self::fixed_offset(off).map_err(serde::de::Error::custom),
       WireTimeZone::Dst(rule) => rule.validate().map(Self::Dst).map_err(serde::de::Error::custom),
-      WireTimeZone::Iana(name) => Self::resolve_iana(&name, true).map_err(serde::de::Error::custom),
+      WireTimeZone::Iana(name) => Self::resolve_iana(&name).map_err(serde::de::Error::custom),
     }
   }
 }
 impl CronTimeZone {
-  fn resolve_iana(name: &str, load_disk: bool) -> Result<Self, CronError> {
+  fn resolve_iana(name: &str) -> Result<Self, CronError> {
     ret_if!(matches!(name, "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Z"), Ok(Self::Utc));
     ensure!(validate_iana_name(name), cron_err(format!("invalid IANA timezone name '{name}'")));
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(tz) = if load_disk { load_cached_iana(name)? } else { lookup_cached_iana(name).flatten() } {
+    if let Some(tz) = load_cached_iana(name)? {
       return Ok(tz);
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = load_disk;
     lookup_iana_zone(name).ok_or_else(|| cron_err(format!("unknown timezone '{name}'")))
   }
   pub fn parse(tz: &str) -> Result<Self, CronError> {
@@ -247,7 +245,7 @@ impl CronTimeZone {
     ensure!(!tz.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()), cron_err(format!("invalid whitespace or control character in timezone '{tz}'")));
     ret_if!(matches!(tz, "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Z"), Ok(Self::Utc));
     if validate_iana_name(tz) {
-      return Self::resolve_iana(tz, true);
+      return Self::resolve_iana(tz);
     }
     parse_posix_tz(tz)
   }
