@@ -144,6 +144,16 @@ impl<'a> Scanner<'a, '_> {
       self.foreign_raw_depth = self.foreign_raw_depth.saturating_sub(1);
     }
   }
+  #[inline]
+  pub(super) fn with_foreign_scope<T>(&mut self, reset: bool, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
+    let saved = (self.foreign_depth, self.foreign_raw_depth);
+    if reset {
+      (self.foreign_depth, self.foreign_raw_depth) = (0, 0);
+    }
+    let res = f(self);
+    (self.foreign_depth, self.foreign_raw_depth) = saved;
+    res
+  }
   pub(super) fn compile_lower(&mut self, src: &str, sp: SourceSpan) -> Result<ExprId, TemplateError> {
     let scopes = &self.lower.scopes;
     compile_expr_into(src, sp, self.limits, &mut self.lower.exprs, &|name| scopes.get(name))
@@ -237,6 +247,9 @@ impl<'a> Scanner<'a, '_> {
               break;
             }
             same_tag_depth -= 1;
+            if let Some(ct) = close_tag {
+              self.on_html_close(ct);
+            }
             lit.push_str(&rest[..clen]);
             self.i += clen;
             continue;
@@ -289,7 +302,12 @@ impl<'a> Scanner<'a, '_> {
                     let (open, mut elem_ops, mut elem_lit, mut detected_slot) = (self.i, Vec::new(), String::new(), None);
                     let (tag_name, sc) = self.scan_html_start_tag_known(nlen, &mut elem_ops, &mut elem_lit, Some(&mut detected_slot))?;
                     named_slots.reject_if_forbidden(detected_slot.is_some(), || self.sp(open))?;
-                    let (ro, rl) = if detected_slot.is_some() { (self.finish_slotted_html_element(open, tag_name, sc, elem_ops, elem_lit)?, String::new()) } else { (elem_ops, elem_lit) };
+                    let (ro, rl) = if detected_slot.is_some() {
+                      (self.finish_slotted_html_element(open, tag_name, sc, elem_ops, elem_lit)?, String::new())
+                    } else {
+                      self.on_html_open(tag_name, sc);
+                      (elem_ops, elem_lit)
+                    };
                     Self::route_slotted(&mut ops, &mut lit, detected_slot.is_some().then(|| named_slots.route_mut()).flatten(), detected_slot, ro, rl);
                   } else {
                     let (tag_name, sc) = self.scan_html_start_tag_known(nlen, &mut ops, &mut lit, None)?;
@@ -329,7 +347,10 @@ impl<'a> Scanner<'a, '_> {
       Self::flush_lit(&mut elem_ops, &mut elem_lit)
     }
     if !self_closing && (is_tpl || !is_void_tag(tag)) {
-      let body = self.dive(open, |sc| sc.scan_body(Some(tag), &[], EscapeContext::Text, SlotTarget::None))?;
+      let body = self.with_foreign_scope(true, |sc| {
+        sc.on_html_open(tag, false);
+        sc.dive(open, |sc| sc.scan_body(Some(tag), &[], EscapeContext::Text, SlotTarget::None))
+      })?;
       let clen = scan_close_tag(self.rest(), tag).ok_or_else(|| TemplateError::parse(format!("missing `</{tag}>`"), self.sp(open)))?;
       let mut close_str = self.rest()[..clen].to_owned();
       self.i += clen;

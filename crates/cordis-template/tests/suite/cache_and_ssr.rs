@@ -1547,8 +1547,39 @@ mod server {
     ctx_no.fiber().dispose().await.unwrap();
   }
 
+  #[derive(serde::Deserialize)]
+  struct WireLegacyError {
+    status: u16,
+    message: String,
+    code: Option<String>,
+  }
+  #[derive(serde::Deserialize)]
+  struct WireProblemError {
+    #[serde(rename = "type")]
+    kind: String,
+    title: String,
+    status: u16,
+    detail: String,
+    code: Option<String>,
+  }
+  fn decode_legacy_error(ct: Option<&str>, raw: &[u8]) -> WireLegacyError {
+    match ct {
+      Some("application/json") => serde_json::from_slice(raw).unwrap(),
+      Some(cordis_server::POSTCARD_CONTENT_TYPE) => cordis_integrity::codec::decode_postcard(raw).unwrap(),
+      other => panic!("unexpected legacy error content-type: {other:?}"),
+    }
+  }
+  fn decode_problem_error(ct: Option<&str>, raw: &[u8]) -> WireProblemError {
+    match ct {
+      Some("application/problem+json") => serde_json::from_slice(raw).unwrap(),
+      Some(cordis_server::POSTCARD_CONTENT_TYPE) => cordis_integrity::codec::decode_postcard(raw).unwrap(),
+      other => panic!("unexpected problem+json error content-type: {other:?}"),
+    }
+  }
+
   #[tokio::test]
   async fn mounted_routes_return_utf8_text_plain_errors_on_404_500_503() {
+    use crate::inject_raw;
     let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..Default::default() };
     let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
     let observed = observe_server_errors(&ctx);
@@ -1558,35 +1589,175 @@ mod server {
     mount_empty(&ctx, &["/missing-buf", "nope.cordis", "/boom-buf", "boom.cordis", "/ok-buf", "ok.cordis"]);
     mount_stream_empty(&ctx, &["/missing-stream", "nope.cordis", "/boom-stream", "boom.cordis", "/ok-stream", "ok.cordis"]);
 
-    for (path, exp_status, exp_body, expect_retry_after) in [
-      ("/missing-buf", 404, "Not Found", false),
-      ("/missing-stream", 404, "Not Found", false),
-      ("/boom-buf", 500, "Internal Server Error", false),
-      ("/boom-stream", 500, "Internal Server Error", false),
+    for (path, exp_status, exp_msg, exp_code, expect_retry_after) in [
+      ("/missing-buf", 404, "Not Found", "TEMPLATE_NOT_FOUND", false),
+      ("/missing-stream", 404, "Not Found", "TEMPLATE_NOT_FOUND", false),
+      ("/boom-buf", 500, "Internal Server Error", "INTERNAL_ERROR", false),
+      ("/boom-stream", 500, "Internal Server Error", "INTERNAL_ERROR", false),
     ] {
-      let (status, headers, body) = inject_bytes(&server, path).await;
-      assert_eq!(status, exp_status, "status for {path}");
-      assert_eq!(headers.get("content-type"), Some("text/plain; charset=utf-8"), "content-type for {path}");
-      assert_eq!(headers.get("x-content-type-options"), Some("nosniff"), "nosniff for {path}");
+      let (status, headers, raw) = inject_raw(&server, path).await;
+      let err = decode_legacy_error(headers.get("content-type"), &raw);
+      assert_eq!((status, err.status, err.message.as_str(), err.code.as_deref()), (exp_status, exp_status, exp_msg, Some(exp_code)), "payload for {path}");
       assert_eq!(headers.get("retry-after").is_some(), expect_retry_after, "retry-after for {path}");
-      assert_eq!(body, exp_body, "body for {path}");
-      assert!(!body.contains("SECRET_DB_TOKEN_12345"));
+      assert!(!String::from_utf8_lossy(&raw).contains("SECRET_DB_TOKEN_12345"));
     }
 
     let _held = svc.try_acquire_render_permit().unwrap();
     for path in ["/ok-buf", "/ok-stream"] {
-      let (status, headers, body) = inject_bytes(&server, path).await;
-      assert_eq!(status, 503, "status for {path}");
-      assert_eq!(headers.get("content-type"), Some("text/plain; charset=utf-8"), "content-type for {path}");
-      assert_eq!(headers.get("x-content-type-options"), Some("nosniff"), "nosniff for {path}");
+      let (status, headers, raw) = inject_raw(&server, path).await;
+      let err = decode_legacy_error(headers.get("content-type"), &raw);
+      assert_eq!((status, err.status, err.message.as_str()), (503, 503, "Service Unavailable"), "payload for {path}");
       assert_eq!(headers.get("retry-after"), Some("1"), "retry-after for {path}");
-      assert_eq!(body, "Service Unavailable", "body for {path}");
     }
     drop(_held);
 
     let errs = observed.lock().unwrap().clone();
     assert_eq!(errs.len(), 6, "expected 6 ServerErrorEvent observations, got {errs:?}");
     assert!(errs.iter().all(|e| !e.contains("SECRET_DB_TOKEN_12345")), "secret leaked into ServerErrorEvent: {errs:?}");
+    ctx.fiber().dispose().await.unwrap();
+
+    // Verify ServerConfig::error_format = ErrorFormat::ProblemDetails is honored by delegated errors.
+    let pctx = cordis_core::Context::new();
+    let pserver = cordis_server::Server::new_in_memory(&pctx, cordis_server::ServerConfig { error_format: cordis_server::ErrorFormat::ProblemDetails, ..Default::default() }).unwrap();
+    pctx.use_component(cordis_template::template_component()).unwrap().await_active().await.unwrap();
+    mount_empty(&pctx, &["/missing-pd", "nope.cordis"]);
+    let (st, hdrs, raw) = inject_raw(&pserver, "/missing-pd").await;
+    let pd = decode_problem_error(hdrs.get("content-type"), &raw);
+    assert_eq!((st, pd.kind.as_str(), pd.title.as_str(), pd.status, pd.detail.as_str(), pd.code.as_deref()), (404, "about:blank", "Not Found", 404, "Not Found", Some("TEMPLATE_NOT_FOUND")));
+    pctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn warm_mounted_buffered_route_honors_ssr_hooks_and_pre_aborted_signal() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let shell_calls = Arc::new(AtomicUsize::new(0));
+    let all_calls = Arc::new(AtomicUsize::new(0));
+    let (sh, al) = (Arc::clone(&shell_calls), Arc::clone(&all_calls));
+    let cfg = TemplateConfig {
+      render_options: RenderOptions::default().with_on_shell_ready(move || _ = sh.fetch_add(1, Ordering::SeqCst)).with_on_all_ready(move || _ = al.fetch_add(1, Ordering::SeqCst)),
+      ..Default::default()
+    };
+    let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+    svc.register_template("warm.cordis", "<p>warm</p>").unwrap();
+    mount_empty(&ctx, &["/warm", "warm.cordis"]);
+    for _ in 0..2 {
+      let (st, _, body) = inject_bytes(&server, "/warm").await;
+      assert_eq!((st, body.as_str()), (200, "<p>warm</p>"));
+    }
+    assert_eq!((shell_calls.load(Ordering::SeqCst), all_calls.load(Ordering::SeqCst)), (2, 2), "both cold and warm requests must fire on_shell_ready and on_all_ready");
+    ctx.fiber().dispose().await.unwrap();
+
+    // Pre-aborted abort_signal must not be bypassed on warm cache or masked by per-request AbortController.
+    let abort_ctrl = cordis_ssr::AbortController::new();
+    abort_ctrl.abort();
+    let on_err_calls = Arc::new(AtomicUsize::new(0));
+    let oe = Arc::clone(&on_err_calls);
+    let abort_cfg =
+      TemplateConfig { render_options: RenderOptions::default().with_abort_signal(abort_ctrl.signal()).with_on_error(move |_| _ = oe.fetch_add(1, Ordering::SeqCst)), ..Default::default() };
+    let (actx, aserver, asvc) = start_server_with_templates(Some(abort_cfg)).await;
+    asvc.register_template("aborted.cordis", "<p>never</p>").unwrap();
+    mount_empty(&actx, &["/aborted", "aborted.cordis"]);
+    for attempt in 0..2 {
+      let (st, _, _) = inject_bytes(&aserver, "/aborted").await;
+      assert_eq!(st, 500, "pre-aborted signal must fail on attempt {attempt}");
+    }
+    assert!(on_err_calls.load(Ordering::SeqCst) >= 2, "expected on_error to fire for cold and warm pre-aborted requests, got {}", on_err_calls.load(Ordering::SeqCst));
+    actx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn mounted_route_errors_strip_upstream_headers_and_run_error_hooks_safely() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..Default::default() };
+    let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+    svc.register_host_fn("boom", |_| Err("TOP_SECRET_CREDENTIAL".into()));
+    svc.register_template("boom.cordis", "<p>{boom()}</p>").unwrap();
+    svc.register_template("ok.cordis", "<p>ok</p>").unwrap();
+
+    // Upstream middleware injects caching, session, and CORS headers before route runs.
+    ctx
+      .on_cascade_async::<cordis_server::ServerRequestEvent, _>(
+        |p, next| {
+          p.res
+            .set_header("cache-control", "public, max-age=3600")
+            .set_header("set-cookie", "sid=secret")
+            .set_header("etag", "\"v1\"")
+            .set_header("access-control-allow-origin", "https://app.example")
+            .set_header("vary", "Origin");
+          Box::pin(next())
+        },
+        Default::default(),
+      )
+      .unwrap();
+
+    let global_hits = Arc::new(AtomicUsize::new(0));
+    let gh = Arc::clone(&global_hits);
+    server
+      .on_error(&ctx, move |_err, _req, res| {
+        let gh = Arc::clone(&gh);
+        async move {
+          gh.fetch_add(1, Ordering::SeqCst);
+          // Non-finalizing hook setting a header must be reset by cordis-server.
+          res.set_header("x-leaked-from-hook", "nope");
+          Ok(())
+        }
+      })
+      .unwrap();
+
+    let group_hits = Arc::new(AtomicUsize::new(0));
+    let grp_h = Arc::clone(&group_hits);
+    let grp = server.group(&ctx, "/scoped");
+    grp
+      .on_error(move |_err, _req, res| {
+        let grp_h = Arc::clone(&grp_h);
+        async move {
+          grp_h.fetch_add(1, Ordering::SeqCst);
+          res.status(418).text("custom-group-error");
+          Ok(())
+        }
+      })
+      .unwrap();
+
+    let panic_grp = server.group(&ctx, "/panic");
+    panic_grp
+      .on_error(|_err, _req, res| async move {
+        res.set_header("x-panic-leak", "bad");
+        panic!("intentional test hook panic");
+      })
+      .unwrap();
+
+    mount_empty(&ctx, &["/missing", "nope.cordis", "/boom", "boom.cordis", "/ok", "ok.cordis", "/scoped/missing", "nope.cordis", "/panic/boom", "boom.cordis"]);
+
+    for (path, exp_status) in [("/missing", 404), ("/boom", 500)] {
+      let (st, hdrs, body) = inject_bytes(&server, path).await;
+      assert_eq!(st, exp_status, "status for {path}");
+      assert!(hdrs.get("cache-control").is_none(), "cache-control leaked on {path}");
+      assert!(hdrs.get("set-cookie").is_none(), "set-cookie leaked on {path}");
+      assert!(hdrs.get("etag").is_none(), "etag leaked on {path}");
+      assert!(hdrs.get("x-leaked-from-hook").is_none(), "non-finalizing hook header leaked on {path}");
+      assert_eq!(hdrs.get("access-control-allow-origin"), Some("https://app.example"), "CORS header lost on {path}");
+      assert_eq!(hdrs.get("vary"), Some("Origin"), "vary header lost on {path}");
+      assert!(!body.contains("TOP_SECRET_CREDENTIAL"));
+    }
+
+    let _held = svc.try_acquire_render_permit().unwrap();
+    let (st503, hdr503, _) = inject_bytes(&server, "/ok").await;
+    assert_eq!((st503, hdr503.get("retry-after")), (503, Some("1")));
+    assert!(hdr503.get("cache-control").is_none() && hdr503.get("set-cookie").is_none() && hdr503.get("etag").is_none());
+    assert_eq!(hdr503.get("access-control-allow-origin"), Some("https://app.example"));
+    drop(_held);
+    assert_eq!(global_hits.load(Ordering::SeqCst), 3, "Server::on_error must run for 404, 500, and 503");
+
+    // Scoped group.on_error handles /scoped/missing.
+    let (st_grp, hdr_grp, body_grp) = inject_bytes(&server, "/scoped/missing").await;
+    assert_eq!((st_grp, body_grp.as_str()), (418, "custom-group-error"));
+    assert!(hdr_grp.get("cache-control").is_none() && hdr_grp.get("set-cookie").is_none());
+    assert_eq!(group_hits.load(Ordering::SeqCst), 1);
+
+    // Panicking on_error hook is caught safely without leaking headers or crashing the server.
+    let (st_p, hdr_p, _) = inject_bytes(&server, "/panic/boom").await;
+    assert_eq!(st_p, 500);
+    assert!(hdr_p.get("x-panic-leak").is_none() && hdr_p.get("set-cookie").is_none());
     ctx.fiber().dispose().await.unwrap();
   }
 }
@@ -1738,7 +1909,7 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
     let mut stream_errors = Vec::new();
     let body = match resp.body {
       cordis_server::FinalizedBody::Empty | cordis_server::FinalizedBody::Head { .. } => String::new(),
-      cordis_server::FinalizedBody::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
+      cordis_server::FinalizedBody::Bytes(b) => crate::decode_body_str(resp.headers.get("content-type"), b.to_vec()),
       cordis_server::FinalizedBody::Stream { mut stream, .. } => {
         let mut out = Vec::new();
         while let Some(chunk) = stream.next().await {

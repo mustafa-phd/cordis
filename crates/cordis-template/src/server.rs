@@ -1,12 +1,12 @@
 use crate::{
   error::{TemplateError, VmErrorKind},
-  eval::eval_root,
+  eval::{check_ready, eval_root},
   ir::CompiledTemplate,
   render::{RenderContext, TemplateSlotResolverService, TemplateStream, finish_html_with_head, map_ssr_err, render_to_ssr_html_inner, resolve_async_segments_body},
   service::{TemplateService, collect_head_nodes, extract_page_title, resolve_scoped_entry},
 };
 use cordis_core::{Context as CordisContext, Scoped};
-use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, Response, RouteOptions, RoutePath, Server, ServerError, ServerErrorEvent, ServerErrorPayload};
+use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, RouteOptions, RoutePath, Server, ServerError};
 use cordis_ssr::{AbortController, ErrorMode, Html, RenderHead, RenderOptions, TemplateValue, fragment, prepare_stream_with_options};
 use futures_util::{future::try_join, stream::Stream};
 use std::{
@@ -62,22 +62,6 @@ async fn render_mounted<T: Send + 'static>(
     run_until_deadline(deadline, abort, TemplateService::spawn_resolve_and_eval_with_scope(t, (resolved.0.clone(), resolved.1.clone()), opts, slot_resolver, None, || (), render)).await?;
   Ok((out, rc, permit))
 }
-async fn write_error_response(ctx: &CordisContext, req: &Request, res: &Response, err: ServerError) {
-  if ctx.has_hooks_of::<ServerErrorEvent>() {
-    let payload = Arc::new(ServerErrorPayload { error: err.clone(), req: req.clone(), res: res.clone() });
-    let _ = ctx.cascade_async::<ServerErrorEvent, _>(payload, || Box::pin(async { Ok(Ok(())) })).await;
-    if res.is_finalized() {
-      return;
-    }
-  }
-  let (status, msg, extra) = match err {
-    ServerError::Http(e) => (e.status, e.message, e.headers),
-    ServerError::Internal(_) | ServerError::Core(_) => (500, "Internal Server Error".to_owned(), Vec::new()),
-  };
-  res.status(status);
-  extra.into_iter().for_each(|(k, v)| _ = res.append_header(k, v));
-  res.set_header("content-type", "text/plain; charset=utf-8").set_header("x-content-type-options", "nosniff").text(msg);
-}
 fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static>(
   ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, props_fn: F, stream: bool,
 ) -> Result<Arc<HttpRoute>, TemplateError> {
@@ -105,6 +89,10 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         let (mut guard, active_resolver) = (AbortOnDrop(abort.clone(), true), slots_active.then_some(resolver).flatten());
         let page_title = extract_page_title(&props, head_active);
         let mut opts = t.request_opts().map_err(map_tpl_err)?;
+        if opts.abort_signal.as_ref().is_some_and(|s| s.is_aborted()) {
+          abort.abort();
+          check_ready(None, &opts).map_err(map_tpl_err)?;
+        }
         (opts.abort_signal, opts.render_timeout) = (Some(abort.signal()), rem());
         if stream {
           if t.auto_detect_bots() {
@@ -140,10 +128,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         Ok(())
       }
       .await;
-      if let Err(err) = result {
-        write_error_response(&req_ctx, &req, &res, err).await;
-      }
-      Ok(None)
+      result.map(|()| None)
     })
   });
   server.get(ctx, path, h, RouteOptions::new()).map_err(|e| TemplateError::Render(e.to_string()))

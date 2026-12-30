@@ -57,7 +57,7 @@ impl Scanner<'_, '_> {
     }
     let (mut fallback, mut slots) = (Vec::new(), BTreeMap::new());
     if !self_closing {
-      let body = self.dive(open, |sc| sc.scan_body(Some(name), &[], EscapeContext::Text, if is_slot { SlotTarget::None } else { SlotTarget::Route(&mut slots) }))?;
+      let body = self.with_foreign_scope(false, |sc| sc.dive(open, |sc| sc.scan_body(Some(name), &[], EscapeContext::Text, if is_slot { SlotTarget::None } else { SlotTarget::Route(&mut slots) })))?;
       if is_slot {
         fallback = body;
       } else if !body.is_empty() && !(!slots.is_empty() && body.iter().all(|op| matches!(op, IrOp::StaticHtml(s) if s.trim().is_empty()))) {

@@ -17,6 +17,22 @@ use crate::{
 use cordis_ssr::TemplateValue;
 use std::{borrow::Cow, collections::BTreeMap};
 
+#[derive(Clone, Copy)]
+enum ExprSlots<'e> {
+  Table(&'e [SlotVal<'e>]),
+  Frontmatter(&'e [Option<Cow<'e, TemplateValue>>]),
+}
+
+impl<'e> ExprSlots<'e> {
+  #[inline(always)]
+  fn get(self, slot: u32) -> SlotVal<'e> {
+    match self {
+      Self::Table(s) => s.get(slot as usize).copied().unwrap_or(SlotVal::Empty),
+      Self::Frontmatter(s) => s.get(slot as usize).and_then(Option::as_deref).map_or(SlotVal::Empty, SlotVal::Ref),
+    }
+  }
+}
+
 pub(super) fn fill_slot_table<'s>(dst: &mut [SlotVal<'s>], src: &'s [Option<Cow<'_, TemplateValue>>]) {
   dst.iter_mut().zip(src).filter_map(|(d, s)| s.as_ref().map(|v| (d, v))).for_each(|(d, v)| *d = SlotVal::Ref(v.as_ref()));
 }
@@ -25,12 +41,12 @@ pub(super) fn fill_slot_table<'s>(dst: &mut [SlotVal<'s>], src: &'s [Option<Cow<
 pub(super) fn run_frontmatter<'a>(
   prog: &'a ExecProgram, fm_slots: u32, props: Props<'a>, prop_schema: Option<&'a PropSchema>, (nonce, require_nonce): (Option<&'a str>, bool), hosts: HostLookup<'_>, budget: &mut VmBudget,
 ) -> Result<InlineSlots<Option<Cow<'a, TemplateValue>>, 4>, TemplateError> {
-  let (n, mut slots) = (fm_slots as usize, InlineSlots::new_with(fm_slots as usize, size_of::<usize>(), || None, budget, SourceSpan::default())?);
+  let mut slots = InlineSlots::new_with(fm_slots as usize, size_of::<Option<Cow<'a, TemplateValue>>>(), || None, budget, SourceSpan::default())?;
+  let env = EvalEnv { props, prop_schema, slots: &[], nonce, require_nonce };
   for &(slot, prog_idx, sp_idx) in &prog.fm_bindings {
-    let (sp, mut vi, mut vh) = (prog.span(sp_idx), [SlotVal::Empty; 16], Vec::new());
-    let view = if n <= 16 { &mut vi[..n] } else { (vh.resize(n, SlotVal::Empty), &mut vh).1 };
-    fill_slot_table(view, slots.as_slice());
-    let val = eval_expr_prog(prog, prog_idx, &EvalEnv { props, prop_schema, slots: view, nonce, require_nonce }, hosts, budget, sp, false)?.into_cow_cloned(budget, sp)?;
+    let sp = prog.span(sp_idx);
+    budget.charge_fuel(1, sp)?;
+    let val = eval_expr_prog_inner(prog, prog_idx, (&env, ExprSlots::Frontmatter(slots.as_slice())), hosts, budget, sp, false)?.into_cow_cloned(budget, sp)?;
     if let Some(c) = slots.as_mut_slice().get_mut(slot as usize) {
       *c = Some(val);
     }
@@ -117,26 +133,35 @@ pub(super) fn eval_expr_prog<'a, 'e>(
 where
   'a: 'e,
 {
+  eval_expr_prog_inner(prog, prog_idx, (env, ExprSlots::Table(env.slots)), hosts, budget, sp, precharged)
+}
+
+fn eval_expr_prog_inner<'a, 'e>(
+  prog: &'a ExecProgram, prog_idx: u32, env_slots: (&'e EvalEnv<'a, 'e>, ExprSlots<'e>), hosts: HostLookup<'_>, budget: &mut VmBudget, sp: SourceSpan, precharged: bool,
+) -> Result<FastVal<'a, 'e>, TemplateError>
+where
+  'a: 'e,
+{
   let (instrs, static_fuel, max_depth, max_stack) = prog.expr_prog(prog_idx);
   if !precharged {
     budget.check_depth(max_depth as usize, sp)?;
     budget.charge_fuel(u64::from(static_fuel), sp)?;
   }
   match max_stack as usize {
-    0..=4 => eval_expr_prog_with_stack(&mut [const { FastVal::Null }; 4], prog, instrs, env, hosts, budget, sp),
-    5..=16 => eval_expr_prog_with_stack(&mut [const { FastVal::Null }; 16], prog, instrs, env, hosts, budget, sp),
-    n if n <= MAX_EXPR_STACK => (budget.charge_alloc(n, sp)?, eval_expr_prog_with_stack(&mut (0..n).map(|_| FastVal::Null).collect::<Vec<_>>(), prog, instrs, env, hosts, budget, sp)).1,
+    0..=4 => eval_expr_prog_with_stack(&mut [const { FastVal::Null }; 4], prog, instrs, env_slots, hosts, budget, sp),
+    5..=16 => eval_expr_prog_with_stack(&mut [const { FastVal::Null }; 16], prog, instrs, env_slots, hosts, budget, sp),
+    n if n <= MAX_EXPR_STACK => (budget.charge_alloc(n, sp)?, eval_expr_prog_with_stack(&mut (0..n).map(|_| FastVal::Null).collect::<Vec<_>>(), prog, instrs, env_slots, hosts, budget, sp)).1,
     _ => Err(vm_err(VmErrorKind::DepthExceeded { limit: MAX_EXPR_STACK }, sp)),
   }
 }
 
 fn eval_expr_prog_with_stack<'a, 'e>(
-  stack: &mut [FastVal<'a, 'e>], prog: &'a ExecProgram, instrs: &[ExprInstr], env: &'e EvalEnv<'a, 'e>, hosts: HostLookup<'_>, budget: &mut VmBudget, sp: SourceSpan,
+  stack: &mut [FastVal<'a, 'e>], prog: &'a ExecProgram, instrs: &[ExprInstr], (env, slots): (&'e EvalEnv<'a, 'e>, ExprSlots<'e>), hosts: HostLookup<'_>, budget: &mut VmBudget, sp: SourceSpan,
 ) -> Result<FastVal<'a, 'e>, TemplateError>
 where
   'a: 'e,
 {
-  let (mut top, mut pc, slot_slice) = (0usize, 0usize, env.slots);
+  let (mut top, mut pc) = (0usize, 0usize);
   while let Some(&instr) = instrs.get(pc) {
     match instr {
       ExprInstr::PushInt(n) => stack_push(stack, &mut top, FastVal::Int(n), sp)?,
@@ -145,9 +170,9 @@ where
       ExprInstr::PushNull => stack_push(stack, &mut top, FastVal::Null, sp)?,
       ExprInstr::PushStr(s) => stack_push(stack, &mut top, FastVal::Str(prog.pool_str(s)), sp)?,
       ExprInstr::PushConst(idx) => stack_push(stack, &mut top, FastVal::from_borrowed(prog.const_val(idx)), sp)?,
-      ExprInstr::LoadLocal(slot) => stack_push(stack, &mut top, slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty).to_fast(), sp)?,
+      ExprInstr::LoadLocal(slot) => stack_push(stack, &mut top, slots.get(slot).to_fast(), sp)?,
       ExprInstr::LoadLocalField(slot, fspan) => {
-        let v = match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
+        let v = match slots.get(slot) {
           SlotVal::Ref(TemplateValue::Map(m)) => m.get(prog.pool_str(fspan)).map_or(FastVal::Null, FastVal::from_local),
           SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => FastVal::Null,
           other => fast_field(other.to_fast(), prog.pool_str(fspan), sp)?,

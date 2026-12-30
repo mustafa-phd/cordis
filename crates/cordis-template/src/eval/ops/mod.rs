@@ -165,10 +165,11 @@ impl<'b, 'a> Eval<'b, 'a> {
   #[inline(never)]
   fn eval_tpl_with_slots(&mut self, call: TplCall<'_>, chunk_flags: TemplateChunkFlags, scope: FrameScope<'_>, prop_schema: Option<&PropSchema>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let ChildTarget(tpl, prog, _, plan_node) = call.target;
-    let fm = (!prog.fm_bindings.is_empty())
-      .then(|| run_frontmatter(prog, tpl.fm_slots, call.props, prop_schema, (self.ctx.nonce, self.ctx.require_nonce), self.ctx.host_lookup(), self.budget))
-      .transpose()?;
+    let mut fm = None;
     let mut table = InlineSlots::<SlotVal<'_>, 16>::new_with(prog.max_slots as usize, size_of::<SlotVal<'_>>(), SlotVal::default, self.budget, SourceSpan::default())?;
+    if !prog.fm_bindings.is_empty() {
+      fm = Some(run_frontmatter(prog, tpl.fm_slots, call.props, prop_schema, (self.ctx.nonce, self.ctx.require_nonce), self.ctx.host_lookup(), self.budget)?);
+    }
     if let Some(f) = fm.as_ref() {
       fill_slot_table(table.as_mut_slice(), f.as_slice());
     }

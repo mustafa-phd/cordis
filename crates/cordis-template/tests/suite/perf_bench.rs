@@ -319,6 +319,20 @@ import C2 from "../components/c2.cordis"
     bench_sync("postcard_decode_validate", 100, 5_000, || CompiledTemplate::from_postcard(&encoded).unwrap().op_count());
   }
 
+  // 10. render_frontmatter_bindings: O(N) frontmatter evaluation scaling (>16 slots)
+  for (label, count) in [("render_frontmatter_64", 64usize), ("render_frontmatter_256", 256usize)] {
+    let mut src = String::from("---\nconst v0 = props.seed\n");
+    for i in 1..count {
+      src.push_str(&format!("const v{i} = v{} + 1\n", i - 1));
+    }
+    src.push_str(&format!("---\n<span>{{v{}}}</span>", count - 1));
+    let tpl = compile(&src);
+    let p = props([("seed", TemplateValue::Int(1))]);
+    let mut ctx = RenderContext::new();
+    ctx.limits = VmLimits { max_fuel: 500_000, max_depth: 64, max_loop_iterations: 10_000, max_allocations: 4 * 1024 * 1024 };
+    bench_sync(label, 50, 2_000, || render_to_string(&tpl, &p, &ctx).unwrap().len());
+  }
+
   println!("====================================================================\n");
 }
 
