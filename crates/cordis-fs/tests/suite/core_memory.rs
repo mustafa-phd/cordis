@@ -116,6 +116,91 @@ async fn glob_non_separated_globstar_finds_nested_files() {
 }
 
 #[test]
+fn glob_matcher_preserves_unmatched_closing_braces_in_escaped_literals() {
+  for (pat, yes, no) in [
+    (r"\a}", &["a}"][..], &["a", "a}}"][..]),
+    (r"foo\ bar}", &["foo bar}"][..], &["foo bar", "foo\\ bar}"][..]),
+    (r"\a}}", &["a}}"][..], &["a", "a}"][..]),
+    (r"}\a", &["}a"][..], &["a", "a}"][..]),
+    (r"\a}/", &["a}/"][..], &["a", "a/", "a}"][..]),
+    ("a}", &["a}"][..], &["a"][..]),
+    (r"\a}*", &["a}", "a}foo"][..], &["a", "afoo"][..]),
+    ("{a,b}", &["a", "b"][..], &["a}", "b}", "{a,b}"][..]),
+  ] {
+    let m = GlobMatcher::try_new([pat]).unwrap_or_else(|e| panic!("pattern {pat:?} failed: {e}"));
+    for p in yes {
+      assert!(m.is_match(p), "expected {pat:?} to match {p:?}");
+    }
+    for p in no {
+      assert!(!m.is_match(p), "expected {pat:?} NOT to match {p:?}");
+    }
+  }
+  assert_eq!(GlobMatcher::try_new([r"\a}"]).unwrap().max_depth(), Some(1));
+  assert_eq!(GlobMatcher::try_new([r"\a}/"]).unwrap().max_depth(), Some(1));
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_fs_glob_walk_and_copy_preserve_unmatched_closing_braces() {
+  let fs = mounted_mem();
+  mkdirs(&fs, &["memory:///ws/a}", "memory:///ws/a"]).await;
+  writes(
+    &fs,
+    &[
+      ("memory:///ws/f}", "brace"),
+      ("memory:///ws/f", "plain"),
+      ("memory:///ws/foo%20bar}", "space-brace"),
+      ("memory:///ws/foo%20bar", "space-plain"),
+      ("memory:///ws/d}}", "double-brace"),
+      ("memory:///ws/d", "double-plain"),
+      ("memory:///ws/}lead", "lead-brace"),
+      ("memory:///ws/lead", "lead-plain"),
+      ("memory:///ws/a}/inside.txt", "in-brace-dir"),
+      ("memory:///ws/a/inside.txt", "in-plain-dir"),
+    ],
+  )
+  .await;
+
+  let glob_rels = |pats: &[&str]| {
+    let fs = fs.clone();
+    let pats: Vec<String> = pats.iter().map(|s| (*s).to_owned()).collect();
+    async move {
+      let mut rels: Vec<String> = fs.glob("memory:///ws/", pats).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+      rels.sort();
+      rels
+    }
+  };
+  assert_eq!(glob_rels(&[r"\f}"]).await, vec!["f}"]);
+  assert_eq!(glob_rels(&[r"foo\ bar}"]).await, vec!["foo bar}"]);
+  assert_eq!(glob_rels(&[r"\d}}"]).await, vec!["d}}"]);
+  assert_eq!(glob_rels(&[r"}\lead"]).await, vec!["}lead"]);
+  assert_eq!(glob_rels(&[r"\a}/"]).await, vec!["a}"]);
+  assert_eq!(glob_rels(&[r"\f}*"]).await, vec!["f}"]);
+
+  let mut walked: Vec<String> = fs
+    .walk_with("memory:///ws/", WalkOptions { exclude: vec![r"\f}".into(), r"foo\ bar}".into(), r"\d}}".into(), r"}\lead".into(), r"\a}/".into()], ..WalkOptions::default() })
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|e| e.relative_path)
+    .collect();
+  walked.sort();
+  assert_eq!(walked, vec!["a", "a/inside.txt", "d", "f", "foo bar", "lead"]);
+
+  fs.copy_with(
+    "memory:///ws/",
+    "memory:///dst/",
+    CopyOptions { recursive: true, exclude: vec![r"\f}".into(), r"foo\ bar}".into(), r"\d}}".into(), r"}\lead".into(), r"\a}/".into()], ..CopyOptions::default() },
+  )
+  .await
+  .unwrap();
+  let mut copied: Vec<String> = fs.walk("memory:///dst/").try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+  copied.sort();
+  assert_eq!(copied, vec!["a", "a/inside.txt", "d", "f", "foo bar", "lead"]);
+}
+
+#[test]
 fn watch_filter_and_temp_file_detection() {
   for (name, ok) in [(".cordis-0123456789ab.tmp", true), (".cordis-ABCDEF012345.TMP", true), (".cordis-short.tmp", false), ("main.rs", false)] {
     assert_eq!(is_temporary_file(name), ok);

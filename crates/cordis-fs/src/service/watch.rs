@@ -15,6 +15,14 @@ impl Fs {
     }
     Ok(url.clone())
   }
+  fn watch_on_remount(mount: &Mount, w: &Arc<Watcher>) -> FsResult<crate::WatchDisposer> {
+    let pol = w.policy().map(AsRef::as_ref);
+    let redact = |e| redact_err_any(pol, e, &[(w.url(), FsPermissionSet::WATCH)], "watch");
+    Self::resolve_watch_for_mount(mount, w.url(), pol).and_then(|resolved| {
+      ensure(resolved == *w.url(), || redact(denied(w.url(), "watch target URL changed on remount")))?;
+      mount.provider.watch(Arc::clone(w)).map_err(redact)
+    })
+  }
   pub(super) fn reroute_watchers(&self) {
     let (mut disp, mut conn) = (Vec::new(), Vec::new());
     {
@@ -39,24 +47,11 @@ impl Fs {
     }
     disp.into_iter().for_each(|d| d());
     for (id, w, m) in conn.into_iter().filter(|(_, w, _)| !w.is_closed()) {
-      let pol = w.policy().map(AsRef::as_ref);
-      let redact = |e| redact_err_any(pol, e, &[(w.url(), FsPermissionSet::WATCH)], "watch");
-      let res = Self::resolve_watch_for_mount(&m, w.url(), pol).and_then(|resolved| {
-        ensure(resolved == *w.url(), || redact(denied(w.url(), "watch target URL changed on remount")))?;
-        m.provider.watch(Arc::clone(&w)).map_err(redact)
-      });
-      match res {
+      match Self::watch_on_remount(&m, &w) {
         Ok(d) => {
           let to_dispose = {
             let st = read(&self.inner.state);
-            if st.watchers.get(&id).is_some_and(|e| e.active && e.mount_id == Some(m.id)) {
-              match w.set_disposer(Some(d)) {
-                Ok(prev) => prev,
-                Err(rejected) => Some(rejected),
-              }
-            } else {
-              Some(d)
-            }
+            if st.watchers.get(&id).is_some_and(|e| e.active && e.mount_id == Some(m.id)) { w.set_disposer(Some(d)).unwrap_or_else(Some) } else { Some(d) }
           };
           if let Some(old) = to_dispose {
             old();
@@ -73,10 +68,8 @@ impl Fs {
   fn install_watch_unregister(&self, w: &Watcher, id: u64) {
     let wi = Arc::downgrade(&self.inner);
     let unreg = Box::new(move || wi.upgrade().into_iter().for_each(|i| _ = write(&i.state).watchers.remove(&id)));
-    match w.set_unregister(Some(unreg)) {
-      Ok(Some(prev)) => prev(),
-      Ok(None) => {}
-      Err(rejected) => rejected(),
+    if let Some(f) = w.set_unregister(Some(unreg)).unwrap_or_else(Some) {
+      f();
     }
   }
   fn prep_watch(&self, p: impl Into<PathInput>) -> FsResult<(Url, Mount)> {
@@ -147,16 +140,7 @@ impl Fs {
     let mut cur_mount = Arc::clone(mount);
     let mut is_remount = false;
     loop {
-      let res = if is_remount {
-        let pol = w.policy().map(AsRef::as_ref);
-        let redact = |e| redact_err_any(pol, e, &[(w.url(), FsPermissionSet::WATCH)], "watch");
-        Self::resolve_watch_for_mount(&cur_mount, w.url(), pol).and_then(|resolved| {
-          ensure(resolved == *w.url(), || redact(denied(w.url(), "watch target URL changed on remount")))?;
-          cur_mount.provider.watch(Arc::clone(&w)).map_err(redact)
-        })
-      } else {
-        cur_mount.provider.watch(Arc::clone(&w)).map_err(|e| self.redact_err(e, req_url, FsPermissionSet::WATCH, "watch"))
-      };
+      let res = if is_remount { Self::watch_on_remount(&cur_mount, &w) } else { cur_mount.provider.watch(Arc::clone(&w)).map_err(|e| self.redact_err(e, req_url, FsPermissionSet::WATCH, "watch")) };
       let d = match res {
         Ok(d) => d,
         Err(err) => {
