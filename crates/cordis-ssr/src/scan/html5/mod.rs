@@ -1,225 +1,24 @@
+mod attr;
+mod clean;
+mod template;
+
+pub use clean::{CleanHtmlScanState, scan_clean_html_chunk};
+pub(crate) use template::TemplateScanState;
+
 use super::{
-  NsStack, TagMatch, TagPending, TagScanStop, decode_entities, gt_script_esc_u8, is_boundary_byte, is_foreign_font_breakout_attr, is_html_annotation_encoding, scan_tag_unquoted_kernel, step_comment,
-  step_script_esc_u8, step_tag_attr_state, tail_window,
+  NsStack, TagMatch, TagPending, TagScanStop, gt_script_esc_u8, is_boundary_byte, is_foreign_font_breakout_attr, is_html_annotation_encoding, scan_tag_unquoted_kernel, step_comment,
+  step_script_esc_u8, tail_window,
 };
-use crate::{html::TemplateChunkFlags, sanitize::TagFlags};
+use crate::sanitize::TagFlags;
+use attr::{TagAttrTrack, scan_tag_unquoted_tracked};
 use memchr::{memchr, memchr2};
 use std::{borrow::Cow, prelude::v1::*};
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct CleanHtmlScanState {
-  tag_state: u8,
-  quote: u8,
-}
-impl CleanHtmlScanState {
-  #[inline(always)]
-  pub const fn is_root_data(self) -> bool {
-    self.tag_state == 0 && self.quote == 0
-  }
-  #[inline(always)]
-  pub const fn in_unquoted_tag(self) -> bool {
-    self.tag_state != 0 && self.quote == 0
-  }
-}
-
-pub fn scan_clean_html_chunk(s: &str, state: &mut CleanHtmlScanState) -> bool {
-  let b = s.as_bytes();
-  let mut i = 0usize;
-  'outer: while i < b.len() {
-    if state.tag_state == 0 {
-      let Some(rel) = memchr(b'<', &b[i..]) else { return true };
-      i += rel + 1;
-      if i >= b.len() {
-        return false;
-      }
-      match b[i] {
-        b'!' => {
-          if b[i..].len() >= 14 && b[i..i + 14].eq_ignore_ascii_case(b"!doctype html>") {
-            i += 14;
-            continue;
-          }
-          return false;
-        }
-        b'?' => return false,
-        b'/' => {
-          i += 1;
-          let start = i;
-          while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'-') {
-            i += 1;
-          }
-          if i == start || b[start..i].eq_ignore_ascii_case(b"template") {
-            return false;
-          }
-          state.tag_state = 8;
-          state.quote = 0;
-        }
-        c if c.is_ascii_alphabetic() => {
-          let start = i;
-          i += 1;
-          while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'-') {
-            i += 1;
-          }
-          let Ok(name) = std::str::from_utf8(&b[start..i]) else { return false };
-          if TagFlags::classify(name).has(TagFlags::SPECIAL_TMPL) {
-            return false;
-          }
-          state.tag_state = 1;
-          state.quote = 0;
-        }
-        _ => {}
-      }
-    } else if state.tag_state == 8 {
-      while i < b.len() {
-        let c = b[i];
-        i += 1;
-        if c == b'>' {
-          state.tag_state = 0;
-          continue 'outer;
-        }
-        if !c.is_ascii_whitespace() {
-          return false;
-        }
-      }
-    } else if state.quote != 0 {
-      let Some(rel) = memchr(state.quote, &b[i..]) else { return true };
-      i += rel + 1;
-      state.quote = 0;
-      state.tag_state = 2;
-    } else {
-      let mut st = state.tag_state - 1;
-      while i < b.len() {
-        let c = b[i];
-        i += 1;
-        match c {
-          b'>' => {
-            state.tag_state = 0;
-            continue 'outer;
-          }
-          b'<' => return false,
-          b'"' | b'\'' => {
-            if st != 4 {
-              return false;
-            }
-            state.quote = c;
-            state.tag_state = 2;
-            continue 'outer;
-          }
-          _ if st == 0 => {
-            if c.is_ascii_whitespace() {
-              st = 1;
-            } else if c == b'/' {
-              st = 6;
-            } else {
-              return false;
-            }
-          }
-          b'/' if !matches!(st, 4 | 5) => st = 6,
-          _ => st = step_tag_attr_state(st, c),
-        }
-      }
-      state.tag_state = st + 1;
-    }
-  }
-  true
-}
-
 const SCAN_BUF_CAP: usize = 16;
 const SCAN_LOOKAHEAD: usize = SCAN_BUF_CAP + 1;
-#[derive(Default, Clone, Copy)]
-struct TagAttrTrack {
-  buf: [u8; 24],
-  len: u8,
-  capture_val: bool,
-  encoding_seen: bool,
-  matched: bool,
-  ent_buf: [u8; 16],
-  ent_len: u8,
-}
-impl TagAttrTrack {
-  fn push_raw_byte(&mut self, c: u8, cap: usize) {
-    if (self.len as usize) < cap {
-      self.buf[self.len as usize] = c.to_ascii_lowercase();
-      self.len += 1;
-    } else {
-      self.len = u8::MAX;
-    }
-  }
-  fn push_raw_bytes(&mut self, bytes: &[u8]) {
-    for &b in bytes {
-      self.push_raw_byte(b, 24);
-    }
-  }
-  fn push_name_byte(&mut self, c: u8) {
-    self.push_raw_byte(c, 10);
-  }
-  fn push_val_byte(&mut self, c: u8) {
-    if self.ent_len == 0 {
-      if c == b'&' {
-        self.ent_buf[0] = b'&';
-        self.ent_len = 1;
-      } else {
-        self.push_raw_byte(c, 24);
-      }
-      return;
-    }
-    if c == b'&' {
-      self.flush_entity();
-      self.ent_buf[0] = b'&';
-      self.ent_len = 1;
-      return;
-    }
-    let len = self.ent_len as usize;
-    if len >= 2 && self.ent_buf[1] == b'#' && c == b'0' {
-      let digits_start = 2 + usize::from(matches!(self.ent_buf.get(2), Some(b'x' | b'X')));
-      if len > digits_start && self.ent_buf[digits_start..len].iter().all(|&b| b == b'0') {
-        return;
-      }
-    }
-    if len < self.ent_buf.len() {
-      self.ent_buf[len] = c;
-      self.ent_len += 1;
-      if c == b';' || (!c.is_ascii_alphanumeric() && !(len == 1 && c == b'#')) {
-        self.flush_entity();
-      }
-    } else {
-      self.flush_entity();
-      self.push_raw_byte(c, 24);
-    }
-  }
-  fn flush_entity(&mut self) {
-    let n = std::mem::take(&mut self.ent_len) as usize;
-    if n == 0 {
-      return;
-    }
-    let tmp = self.ent_buf;
-    if let Ok(s) = std::str::from_utf8(&tmp[..n]) {
-      for c in decode_entities(s).chars() {
-        self.push_raw_byte(if c.is_ascii() { c as u8 } else { 0xFF }, 24);
-      }
-    } else {
-      self.push_raw_bytes(&tmp[..n]);
-    }
-  }
-  fn finish(&mut self, pending: TagPending) {
-    if self.capture_val {
-      self.flush_entity();
-    }
-    let tok = (self.len != 0 && self.len != u8::MAX).then_some(&self.buf[..self.len as usize]);
-    if self.capture_val {
-      self.matched |= tok.is_some_and(is_html_annotation_encoding);
-      self.capture_val = false;
-    } else if let Some(name) = tok {
-      match pending {
-        TagPending::ForeignFont if is_foreign_font_breakout_attr(name) => self.matched = true,
-        TagPending::MathAnnotationXml if !self.encoding_seen && name == b"encoding" => (self.encoding_seen, self.capture_val) = (true, true),
-        _ => {}
-      }
-    }
-    self.len = 0;
-  }
-}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum ScanMode {
+pub(super) enum ScanMode {
   #[default]
   Data,
   Tag(u8, u8, TagPending),
@@ -243,46 +42,41 @@ enum Classify {
   Partial,
   Hit(ClassifyKind, usize),
 }
-fn scan_tag_unquoted_tracked(b: &[u8], i: usize, st: &mut u8, pending: TagPending, t: &mut TagAttrTrack) -> TagScanStop {
-  for (p, &c) in b.iter().enumerate().skip(i) {
-    let prev = *st;
-    *st = match c {
-      b'>' => return TagScanStop::Gt(p, prev == 6),
-      b'"' | b'\'' if prev == 4 => return TagScanStop::Quote(p, c),
-      b'/' if prev <= 3 || prev == 6 => 6,
-      _ => step_tag_attr_state(prev, c),
-    };
-    if (prev == 2 && *st != 2) || (prev == 5 && *st != 5) {
-      t.finish(pending);
-    } else if prev == 3 && !matches!(*st, 3 | 4) {
-      t.capture_val = false;
+
+#[inline]
+fn push_bytes_str(out: &mut String, bytes: &[u8], escape_lt: bool) {
+  match std::str::from_utf8(bytes) {
+    Ok(s) if escape_lt => {
+      out.push_str("&lt;");
+      out.push_str(&s[1..]);
     }
-    if *st == 2 {
-      t.push_name_byte(c);
-    } else if *st == 5 && t.capture_val {
-      t.push_val_byte(c);
-    }
-    if c == b'<' {
-      return TagScanStop::Lt(p);
+    Ok(s) => out.push_str(s),
+    Err(_) => {
+      let s = String::from_utf8_lossy(bytes);
+      if escape_lt {
+        out.extend(["&lt;", &s[1..]]);
+      } else {
+        out.push_str(&s);
+      }
     }
   }
-  TagScanStop::Eof
 }
+
 #[derive(Default)]
 pub(crate) struct Html5Scanner {
-  pub(super) ns: NsStack,
-  raw_tag: Option<&'static str>,
-  script_esc: u8,
-  mode: ScanMode,
+  pub(in crate::scan) ns: NsStack,
+  pub(super) raw_tag: Option<&'static str>,
+  pub(super) script_esc: u8,
+  pub(super) mode: ScanMode,
   attr_track: TagAttrTrack,
-  pub(super) tmpl_ns: Vec<(u8, usize)>,
+  pub(in crate::scan) tmpl_ns: Vec<(u8, usize)>,
   foreign_tmpl: Vec<(u8, usize)>,
-  pub(super) foreign_raw: Vec<(&'static str, u8, usize)>,
-  noscript_depth: usize,
-  raw_elem_depth: usize,
+  pub(in crate::scan) foreign_raw: Vec<(&'static str, u8, usize)>,
+  pub(super) noscript_depth: usize,
+  pub(super) raw_elem_depth: usize,
   escaped_plaintext: bool,
   buf: [u8; SCAN_BUF_CAP],
-  buf_len: u8,
+  pub(super) buf_len: u8,
 }
 impl Html5Scanner {
   #[inline(always)]
@@ -328,7 +122,7 @@ impl Html5Scanner {
     !self.tmpl_ns.is_empty() || !self.foreign_tmpl.is_empty()
   }
   #[inline]
-  fn prune_foreign(&mut self) {
+  pub(super) fn prune_foreign(&mut self) {
     let cur = (self.ns.len, self.ns.overflow);
     while self.foreign_tmpl.last().is_some_and(|&top| top > cur) {
       self.foreign_tmpl.pop();
@@ -350,7 +144,7 @@ impl Html5Scanner {
       self.foreign_raw.push(("style", self.ns.len, self.ns.overflow));
     }
   }
-  pub(super) fn apply_foreign_open<const TRACK_FOREIGN_RAW: bool>(&mut self, tag: &[u8], pending: TagPending, self_closing: bool, attr_hit: bool) -> bool {
+  pub(in crate::scan) fn apply_foreign_open<const TRACK_FOREIGN_RAW: bool>(&mut self, tag: &[u8], pending: TagPending, self_closing: bool, attr_hit: bool) -> bool {
     let is_breakout = pending == TagPending::BreakoutForeign || (pending == TagPending::ForeignFont && attr_hit);
     if !self.foreign_raw.is_empty() {
       if is_breakout {
@@ -377,7 +171,7 @@ impl Html5Scanner {
     }
     false
   }
-  pub(super) fn apply_close_tag<const TRACK_NOSCRIPT: bool>(&mut self, tag: &[u8]) -> bool {
+  pub(in crate::scan) fn apply_close_tag<const TRACK_NOSCRIPT: bool>(&mut self, tag: &[u8]) -> bool {
     if !self.foreign_raw.is_empty()
       && let Some(idx) = self.foreign_raw.iter().rposition(|&(rt, _, _)| tag.eq_ignore_ascii_case(rt.as_bytes()))
     {
@@ -419,7 +213,7 @@ impl Html5Scanner {
     let mut tmp = [0u8; SCAN_LOOKAHEAD];
     tmp[..old].copy_from_slice(&self.buf[..old]);
     tmp[old] = b'<';
-    let _ = self.scan_cand::<false>(&tmp[..old + 1], old, None);
+    let _ = self.scan_cand::<false>(&tmp[..old + 1], None, old, None);
     self.buf_len = 0;
   }
   #[inline(always)]
@@ -545,23 +339,23 @@ impl Html5Scanner {
     }
     let _ = self.apply_close_tag::<true>(tag.as_bytes());
   }
+  #[inline(always)]
   fn scan_lt<const ESCAPE_TMPL: bool>(&mut self, s: &str, pos: usize, out: Option<&mut String>) -> Option<usize> {
-    self.scan_cand::<ESCAPE_TMPL>(&s.as_bytes()[pos..s.len().min(pos + SCAN_LOOKAHEAD)], 0, out).map(|adv| pos + adv)
+    self.scan_cand::<ESCAPE_TMPL>(&s.as_bytes()[pos..s.len().min(pos + SCAN_LOOKAHEAD)], Some(&s[pos..]), 0, out).map(|adv| pos + adv)
   }
   #[cold]
   #[inline(never)]
-  fn flush_non_empty(&mut self, out: Option<&mut String>) {
+  pub(super) fn flush_non_empty(&mut self, out: Option<&mut String>) {
     let (buf, n) = (self.buf, self.buf_len as usize);
     self.buf_len = 0;
     if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc > 0 {
       step_script_esc_u8(&mut self.script_esc, &buf[..n]);
     }
     if let Some(out) = out {
-      let text = String::from_utf8_lossy(&buf[..n]);
-      if let Some(rest) = text.strip_prefix('<') { out.extend(["&lt;", rest]) } else { out.push_str(&text) }
+      push_bytes_str(out, &buf[..n], buf[0] == b'<');
     }
   }
-  fn finish_template(&mut self, out: &mut String) {
+  pub(super) fn finish_template(&mut self, out: &mut String) {
     if self.buf_len != 0 {
       self.flush_non_empty(Some(out));
     }
@@ -733,7 +527,7 @@ impl Html5Scanner {
       }
     }
   }
-  fn scan_cand<const ESCAPE_TMPL: bool>(&mut self, cand: &[u8], old: usize, out: Option<&mut String>) -> Option<usize> {
+  fn scan_cand<const ESCAPE_TMPL: bool>(&mut self, cand: &[u8], direct_str: Option<&str>, old: usize, out: Option<&mut String>) -> Option<usize> {
     let (kind, len) = match self.classify::<ESCAPE_TMPL>(cand) {
       Classify::Partial => {
         self.buf[..cand.len()].copy_from_slice(cand);
@@ -743,7 +537,11 @@ impl Html5Scanner {
       Classify::None => {
         let lit = if old > 0 { &cand[..old] } else { b"<" };
         if let Some(out) = out {
-          out.push_str(&String::from_utf8_lossy(lit));
+          if old == 0 {
+            out.push('<');
+          } else {
+            push_bytes_str(out, lit, false);
+          }
         }
         self.buf_len = 0;
         if self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc > 0 {
@@ -759,15 +557,22 @@ impl Html5Scanner {
     if is_escaped_plaintext {
       self.escaped_plaintext = true;
     }
-    if escaped {
-      if let Some(out) = out {
-        let tok = String::from_utf8_lossy(&cand[..len.max(old)]);
-        out.extend(["&lt;", &tok[1..]]);
+    if let Some(out) = out {
+      let emit_len = len.max(old);
+      if let Some(s) = direct_str
+        && old == 0
+      {
+        if escaped {
+          out.push_str("&lt;");
+          out.push_str(&s[1..emit_len]);
+        } else {
+          out.push_str(&s[..emit_len]);
+        }
+      } else {
+        push_bytes_str(out, &cand[..emit_len], escaped);
       }
-    } else {
-      if let Some(out) = out {
-        out.push_str(&String::from_utf8_lossy(&cand[..len.max(old)]));
-      }
+    }
+    if !escaped {
       match kind {
         ClassifyKind::CloseTemplate => {
           self.tmpl_ns.pop();
@@ -839,7 +644,7 @@ impl Html5Scanner {
       self.scan_lt::<ESCAPE_TMPL>(s, pos, out)
     }
   }
-  fn feed_str<const ESCAPE_TMPL: bool>(&mut self, s: &str, mut out: Option<&mut String>) {
+  pub(super) fn feed_str<const ESCAPE_TMPL: bool>(&mut self, s: &str, mut out: Option<&mut String>) {
     let b = s.as_bytes();
     if b.is_empty() {
       return;
@@ -853,7 +658,7 @@ impl Html5Scanner {
       let mut tmp = [0u8; SCAN_LOOKAHEAD];
       tmp[..old].copy_from_slice(&self.buf[..old]);
       tmp[old..old + take].copy_from_slice(&b[..take]);
-      let Some(adv) = self.scan_cand::<ESCAPE_TMPL>(&tmp[..old + take], old, out.as_deref_mut()) else { return };
+      let Some(adv) = self.scan_cand::<ESCAPE_TMPL>(&tmp[..old + take], None, old, out.as_deref_mut()) else { return };
       i = adv;
     }
     let mut copy_start = i;
@@ -952,107 +757,5 @@ impl Html5Scanner {
     {
       o.push_str(&s[copy_start..]);
     }
-  }
-}
-#[derive(Default)]
-pub(crate) struct TemplateScanState(Html5Scanner);
-impl TemplateScanState {
-  #[inline]
-  pub(crate) fn in_foreign(&self) -> bool {
-    self.0.in_foreign()
-  }
-  #[inline]
-  pub(crate) fn is_html_data(&self) -> bool {
-    self.0.is_html_data()
-  }
-  #[inline]
-  pub(crate) fn is_root_data(&self) -> bool {
-    self.0.is_root_data()
-  }
-  #[inline]
-  pub(crate) fn suppresses_nonce(&self) -> bool {
-    self.0.suppresses_nonce()
-  }
-  #[inline]
-  pub(crate) fn blocks_slot_markers(&self) -> bool {
-    self.0.blocks_slot_markers()
-  }
-  #[inline]
-  pub(crate) fn in_template(&self) -> bool {
-    self.0.in_template()
-  }
-  #[inline(always)]
-  pub(crate) fn emit_direct(&mut self, out: &mut String, scratch: &mut String, elem: Option<(&str, TagFlags, bool)>, plain_text: bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool {
-    if self.0.buf_len != 0 {
-      self.0.flush_non_empty(Some(out));
-    }
-    let track_raw_elem = elem.filter(|&(_, flags, _)| flags.has(TagFlags::RAWTEXT_OR_RCDATA) && !flags.has(TagFlags::PLAINTEXT));
-    if let Some((_, _, false)) = track_raw_elem {
-      self.0.raw_elem_depth = self.0.raw_elem_depth.saturating_sub(1);
-    }
-    let direct = match elem {
-      Some((tag, flags, is_open)) => self.try_direct_element(tag, flags, is_open),
-      None if plain_text => self.0.mode == ScanMode::Data && self.0.script_esc == 0,
-      None => self.0.mode == ScanMode::Data && self.0.raw_tag.is_none() && self.0.ns.is_root(),
-    };
-    if direct {
-      return write_fn(out, 0);
-    }
-    scratch.clear();
-    if !write_fn(scratch, out.len()) {
-      return false;
-    }
-    let inc_raw = matches!(track_raw_elem, Some((_, _, true))) && (self.0.raw_elem_depth > 0 || !self.0.in_foreign());
-    self.push_raw(scratch, out);
-    if inc_raw {
-      self.0.raw_elem_depth += 1;
-    }
-    true
-  }
-  #[inline(always)]
-  fn try_direct_element(&mut self, tag: &str, flags: TagFlags, is_open: bool) -> bool {
-    if self.0.mode != ScanMode::Data || self.0.raw_tag.is_some() {
-      return false;
-    }
-    if self.0.ns.is_root() {
-      if !flags.has(TagFlags::SPECIAL_TMPL) {
-        return true;
-      }
-      if self.0.noscript_depth == 0 && flags.has(TagFlags::TEMPLATE) {
-        return if is_open {
-          self.0.tmpl_ns.push((0, 0));
-          true
-        } else {
-          self.0.tmpl_ns.pop().is_some()
-        };
-      }
-      return is_open && tag.eq_ignore_ascii_case("svg") && {
-        self.0.ns.push(0);
-        true
-      };
-    }
-    if !is_open && self.0.ns.in_foreign() && tag.eq_ignore_ascii_case("svg") {
-      self.0.ns.pop(0);
-      self.0.prune_foreign();
-      return true;
-    }
-    !flags.has(TagFlags::SPECIAL_TMPL) && self.0.ns.classify_tag(is_open, tag.as_bytes(), true) == TagMatch::None
-  }
-  pub(crate) fn finish(&mut self, out: &mut String) {
-    self.0.finish_template(out);
-  }
-  pub(crate) fn push_raw(&mut self, s: &str, out: &mut String) {
-    self.0.feed_str::<true>(s, Some(out));
-  }
-  #[inline(always)]
-  pub(crate) fn push_typed_chunk(&mut self, s: Cow<'static, str>, flags: TemplateChunkFlags, out: &mut String) {
-    if flags.is_clean() && self.0.is_root_data() {
-      match s {
-        Cow::Owned(owned) if out.is_empty() => *out = owned,
-        other => out.push_str(&other),
-      }
-      return;
-    }
-    self.push_raw(&s, out);
   }
 }

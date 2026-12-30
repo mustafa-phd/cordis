@@ -273,11 +273,11 @@ impl TemplateService {
   }
   #[cfg(not(target_arch = "wasm32"))]
   fn resolve_render_head(&self, ctx: Option<&CordisContext>) -> Option<Scoped<RenderHead>> {
-    ctx.and_then(|c| c.get_named::<RenderHead>("std:ssr")).or_else(|| self.render_head.load_full().map(|h| (*h).clone()))
+    ctx.and_then(|c| c.get_named::<RenderHead>("std:ssr")).or_else(|| self.render_head.load().as_deref().cloned())
   }
   #[cfg(not(target_arch = "wasm32"))]
   fn resolve_slot_resolver(&self, ctx: Option<&CordisContext>) -> Option<TemplateSlotResolverService> {
-    ctx.and_then(|c| c.get_named::<TemplateSlotResolverService>(SERVICE_TEMPLATE_SLOT_RESOLVER)).map(|s| (*s).clone()).or_else(|| self.slot_resolver.load_full().map(|r| (*r).clone()))
+    ctx.and_then(|c| c.get_named::<TemplateSlotResolverService>(SERVICE_TEMPLATE_SLOT_RESOLVER)).map(|s| (*s).clone()).or_else(|| self.slot_resolver.load().as_deref().cloned())
   }
   pub fn auto_detect_bots(&self) -> bool {
     self.cfg.auto_detect_bots
@@ -537,14 +537,20 @@ impl TemplateService {
     let opts = scope.request_opts()?;
     let page_title = extract_page_title(&input.props, head_active);
     let props = input.props;
-    let ((digest, seg_buf), rc) =
-      Self::spawn_resolve_and_eval_with_scope(scope.clone(), (path, ns), opts.clone(), slots_active.then_some(resolver).flatten(), Some(Arc::clone(&cancel)), enter_blocking, move |tpl, rc| {
-        Ok((tpl.hash, eval_root(tpl, &props, &rc.eval_ctx()?, slots_active)?))
-      })
-      .await?;
+    let render_fut = {
+      let (svc, opts_cl, cancel_cl) = (scope.clone(), opts.clone(), Arc::clone(&cancel));
+      let slot_resolver = slots_active.then_some(resolver).flatten();
+      async move {
+        let ((digest, seg_buf), rc) = Self::spawn_resolve_and_eval_with_scope(svc, (path, ns), opts_cl, slot_resolver, Some(cancel_cl), enter_blocking, move |tpl, rc| {
+          Ok((tpl.hash, eval_root(tpl, &props, &rc.eval_ctx()?, slots_active)?))
+        })
+        .await?;
+        let (body_html, body_flags) = resolve_async_segments_body(seg_buf, &rc).await?;
+        Ok::<_, TemplateError>((digest, body_html, body_flags, rc.options))
+      }
+    };
     let head_fut = collect_head_nodes(&input.path, head.as_ref(), page_title, &opts, Some(&cancel));
-    let ((body_html, body_flags), nodes) = futures_util::future::try_join(resolve_async_segments_body(seg_buf, &rc), head_fut).await?;
-    let final_opts = rc.options;
+    let ((digest, body_html, body_flags, final_opts), nodes) = futures_util::future::try_join(render_fut, head_fut).await?;
     let html = finish_html_with_head(body_html, body_flags, nodes, &final_opts, Some(&cancel)).await?;
     drop(permit);
     let link_headers = final_opts.response.header_values("link");
@@ -587,7 +593,10 @@ impl TemplateService {
   ) -> RenderContext {
     let mut rc = RenderContext::from_resolved(graph.components_for_context(), hosts, scoped_hosts, self.cfg.limits, opts, Some(Arc::clone(&graph.scoped)), plan);
     self.has_async_slots.load(AtomicOrdering::Acquire).then(|| rc.async_slots = (**self.async_slots.load()).clone());
-    (self.slot_resolver.load_full().filter(|r| r.has_providers()).into_iter().for_each(|r| rc.set_slot_resolver(Some((*r).clone()))), rc).1
+    if let Some(r) = self.slot_resolver.load().as_deref().filter(|r| r.has_providers()) {
+      rc.set_slot_resolver(Some(r.clone()));
+    }
+    rc
   }
 }
 impl Service for TemplateService {

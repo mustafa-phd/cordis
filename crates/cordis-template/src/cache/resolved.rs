@@ -424,22 +424,24 @@ impl ResolvedCache {
     remove(&mut s);
   }
   pub(super) fn invalidate_paths<'a>(&self, paths: impl IntoIterator<Item = &'a Path>, clear_all: bool) -> bool {
-    let mut items: Vec<(usize, &Path)> = paths.into_iter().map(|p| (path_shard_idx(p), p)).collect();
-    if items.is_empty() {
-      return false;
-    }
+    let mut iter = paths.into_iter();
+    let Some(first) = iter.next() else { return false };
     self.all_version.fetch_add(1, AtomicOrdering::AcqRel);
     let remove_one = |s: &mut ResolvedShard, p: &Path| {
       s.unscoped.remove(p);
       s.scoped.remove_k1(p);
     };
-    if items.len() == 1 {
-      self.invalidate_shard(items[0].0, |s| remove_one(s, items[0].1), Some(items[0].1));
-    } else {
+    if let Some(second) = iter.next() {
+      let mut items = Vec::with_capacity(iter.size_hint().0 + 2);
+      items.push((path_shard_idx(first), first));
+      items.push((path_shard_idx(second), second));
+      items.extend(iter.map(|p| (path_shard_idx(p), p)));
       items.sort_unstable_by_key(|&(s, _)| s);
       for group in items.chunk_by(|a, b| a.0 == b.0) {
         self.invalidate_shard(group[0].0, |s| group.iter().for_each(|&(_, p)| remove_one(s, p)), None);
       }
+    } else {
+      self.invalidate_shard(path_shard_idx(first), |s| remove_one(s, first), Some(first));
     }
     clear_all.then(|| {
       let _g = lock::lock(&self.all_write_lock);
