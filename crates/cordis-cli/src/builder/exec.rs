@@ -154,7 +154,8 @@ pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &
   let unselected: Vec<_> = specs.iter().filter(|s| !selected.contains(s.id.as_str()) && s.output_path.is_file()).collect();
   let false = unselected.is_empty() else { return Ok(()) };
   let base_dir = cfg.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
-  let cfg_dir = parent_dir_or_dot(Path::new(&cfg.path));
+  let cfg_path = resolve_relative_path(&base_dir, &cfg.path);
+  let cfg_dir = non_empty_parent(&cfg_path).unwrap_or(&base_dir);
   let store = (!cfg.trust_keys.is_empty()).then(|| load_trust_store_from_paths_with_fallback(&cfg.trust_keys, Some(&base_dir), Some(cfg_dir)).map_err(bmsg)).transpose()?;
   let unsigned: Vec<&str> = unselected
     .iter()
