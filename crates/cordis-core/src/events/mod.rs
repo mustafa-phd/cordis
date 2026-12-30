@@ -8,6 +8,9 @@ macro_rules! impl_ctx_fwd {
   (priv: $($m:ident $([$($gen:tt)*])? ($($arg:ident: $ty:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => {
     $(pub(super) fn $m $(<$($gen)*>)? (&self, $($arg: $ty),*) -> $ret { let $s = self; $body })+
   };
+  (priv_mut: $($m:ident $([$($gen:tt)*])? ($($arg:ident: $ty:ty),*) -> $ret:ty => |$s:ident| $body:expr;)+) => {
+    $(pub(super) fn $m $(<$($gen)*>)? (&mut self, $($arg: $ty),*) -> $ret { let $s = self; $body })+
+  };
 }
 
 macro_rules! impl_reg_pair {
