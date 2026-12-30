@@ -38,7 +38,7 @@ ntex = { workspace = true, features = ["tokio"] }
 ntex-httparse = { workspace = true }
 rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
-socket2 = { version = "0.6.7", features = ["all"] }
+socket2 = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 webpki-roots = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }

@@ -44,6 +44,7 @@ fast-glob = "1.1"
 fips203 = { version = "0.5.0", default-features = false, features = ["ml-kem-768"] }
 fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-65"] }
 flate2 = "1.1"
+form_urlencoded = { version = "1.2", default-features = false, features = ["alloc"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 getrandom = "0.4"
 httpdate = "1"
@@ -62,6 +63,7 @@ saphyr-parser = "0.0.6"
 serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 serde_urlencoded = "0.7"
+socket2 = { version = "0.6.7", features = ["all"] }
 tokio = "1.54.2"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
 url = "2.5"
