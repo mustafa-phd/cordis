@@ -1228,7 +1228,8 @@ http_test!(builder_options_and_live_error_predicates, {
   assert!(aerr.is_aborted() && !aerr.is_retryable());
   let terr = http.get("/slow").timeout(50).send().await.unwrap_err();
   assert!(terr.is_timeout() && terr.is_retryable());
-  let nerr = http.get(format!("http://127.0.0.1:{}/unreachable", closed_ephemeral_port().await)).send().await.unwrap_err();
+  let closed_port = closed_ephemeral_port();
+  let nerr = http.get(format!("http://127.0.0.1:{}/unreachable", closed_port.port())).send().await.unwrap_err();
   assert!(nerr.is_connection_refused() && nerr.is_retryable());
 });
 

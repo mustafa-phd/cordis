@@ -244,8 +244,8 @@ async fn non_replayable_request_stream_fails_over_across_connect_attempts() {
   use futures_util::stream;
   use tokio::io::AsyncWriteExt;
 
-  let closed_port = crate::common::closed_ephemeral_port().await;
-  let closed_addr: SocketAddr = format!("127.0.0.1:{closed_port}").parse().unwrap();
+  let closed_port = crate::common::closed_ephemeral_port();
+  let closed_addr = SocketAddr::from(([127, 0, 0, 1], closed_port.port()));
 
   let srv = crate::common::spawn_raw_server(|mut sock| async move {
     let mut leftover = Vec::new();
@@ -1430,7 +1430,7 @@ fn tls_cache_concurrent_lock_free_hits_and_cached_native_roots() {
   use std::sync::{Arc, Barrier};
   use std::thread;
 
-  let _tls_guard = crate::common::tls_cache_read_guard_blocking();
+  let _tls_guard = crate::common::tls_cache_exclusive_guard();
 
   // 1. 8-thread concurrent hits on shared and distinct configs preserve Arc::ptr_eq and exact hit accounting.
   let shared_cfg = HttpTlsConfig::new().with_session_cache_capacity(9_100);
@@ -1568,4 +1568,145 @@ async fn retry_budget_sharded_concurrent_hosts_isolation_and_case_folding() {
 
   ctx.fiber().dispose().await.unwrap();
   ctx_c.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+#[test]
+fn tls_cache_concurrent_eviction_refreshes_tl_cache_and_snap_epoch() {
+  use cordis_http::{DEFAULT_VALIDATED_TLS_CACHE_CAPACITY, HttpTlsConfig, HttpVersionPolicy, cached_http_rustls_client_config_for_version, validated_tls_cache_builds, validated_tls_cache_len};
+  use std::sync::{Arc, Barrier};
+  use std::thread;
+
+  let _guard = crate::common::tls_cache_exclusive_guard();
+  let cap = DEFAULT_VALIDATED_TLS_CACHE_CAPACITY;
+  assert_eq!(cap, 64);
+
+  const THREADS: usize = 8;
+  const PER_THREAD: usize = 12; // 8 * 12 = 96 > 64 distinct configs
+
+  let probe_cfg = HttpTlsConfig::new().with_session_cache_capacity(299_999);
+  let (probe_arc, probe_dig) = cached_http_rustls_client_config_for_version(&probe_cfg, HttpVersionPolicy::Auto).unwrap();
+  let builds_before = validated_tls_cache_builds();
+
+  let barrier = Arc::new(Barrier::new(THREADS));
+  thread::scope(|s| {
+    for tid in 0..THREADS {
+      let b = Arc::clone(&barrier);
+      let probe = probe_cfg.clone();
+      let probe_orig = Arc::clone(&probe_arc);
+      s.spawn(move || {
+        // Phase 1: populate this thread's TL_CACHE with the pre-churn snapshot & SNAP_EPOCH.
+        let (warm, warm_dig) = cached_http_rustls_client_config_for_version(&probe, HttpVersionPolicy::Auto).unwrap();
+        assert_eq!(warm_dig, probe_dig);
+        assert!(Arc::ptr_eq(&warm, &probe_orig));
+        b.wait();
+
+        // Phase 2: concurrently churn 96 (> 64) distinct TLS configs to force LRU eviction & SNAP_EPOCH bumps.
+        for k in 0..PER_THREAD {
+          let cfg = HttpTlsConfig::new().with_session_cache_capacity(300_000 + tid * PER_THREAD + k);
+          let (built, dig) = cached_http_rustls_client_config_for_version(&cfg, HttpVersionPolicy::Auto).unwrap();
+          assert_eq!(dig, cfg.digest());
+          assert_eq!(built.alpn_protocols.len(), 2);
+          assert!(validated_tls_cache_len() <= cap);
+        }
+        b.wait();
+
+        // Phase 3: verify TL_CACHE observed the bumped SNAP_EPOCH and does not return the stale evicted probe.
+        let (after, after_dig) = cached_http_rustls_client_config_for_version(&probe, HttpVersionPolicy::Auto).unwrap();
+        assert_eq!(after_dig, probe_dig);
+        assert!(!Arc::ptr_eq(&after, &probe_orig), "TL_CACHE must refresh on SNAP_EPOCH and not serve evicted config");
+      });
+    }
+  });
+
+  assert_eq!(validated_tls_cache_len(), cap);
+  assert!(validated_tls_cache_builds() >= builds_before + (THREADS * PER_THREAD) as u64);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn retry_budget_shard_overflow_eviction_and_port_isolation() {
+  use cordis_core::Context;
+  use cordis_http::{FetchFuture, FetchInit, Http, HttpConfig, HttpResponse, HttpTransport, RetryBudgetConfig, RetryConfig};
+  use std::sync::{
+    Arc, Barrier,
+    atomic::{AtomicUsize, Ordering},
+  };
+  use std::thread;
+
+  struct Fail503Transport {
+    calls: Arc<AtomicUsize>,
+  }
+  impl HttpTransport for Fail503Transport {
+    fn fetch(&self, _url: Url, _init: FetchInit) -> FetchFuture {
+      self.calls.fetch_add(1, Ordering::Relaxed);
+      Box::pin(async { Ok(HttpResponse::new(503, "Service Unavailable", "")) })
+    }
+  }
+
+  let calls = Arc::new(AtomicUsize::new(0));
+  let ctx = Context::new();
+  // Reserve = min_retries_per_sec(1) * ttl_ms(5_000) / 1000 = 5 retry tokens per (host, port), zero deposit ratio.
+  // Fresh (or evicted) bucket -> 1 initial + 5 retries = 6 calls; cached exhausted bucket -> 1 call.
+  let budget = RetryBudgetConfig::new().ttl_ms(5_000).min_retries_per_sec(1).retry_ratio(0.0);
+  let retry = RetryConfig::new().max_retries(6).delay(0).max_delay(0).jitter(false).budget(budget);
+  let http = Http::register_with_transport(&ctx, HttpConfig::new().retry(retry), Arc::new(Fail503Transport { calls: Arc::clone(&calls) })).unwrap();
+
+  async fn probe(client: &Http, calls: &AtomicUsize, url: &str) -> usize {
+    let before = calls.load(Ordering::Relaxed);
+    let resp = client.get(url).send().await.unwrap();
+    assert_eq!(resp.status, 503);
+    calls.load(Ordering::Relaxed) - before
+  }
+
+  // 1. (host, port) isolation: different ports on the same host maintain independent retry budgets,
+  //    while explicit :443 and implicit https:// share the same (host, Some(443)) bucket.
+  assert_eq!(probe(&http, &calls, "https://port-iso.example.com:8443/fail").await, 6);
+  assert_eq!(probe(&http, &calls, "https://port-iso.example.com:8443/fail").await, 1);
+  assert_eq!(probe(&http, &calls, "https://port-iso.example.com:8444/fail").await, 6);
+  assert_eq!(probe(&http, &calls, "https://port-iso.example.com:8444/fail").await, 1);
+  assert_eq!(probe(&http, &calls, "https://port-iso.example.com:443/fail").await, 6);
+  assert_eq!(probe(&http, &calls, "https://port-iso.example.com/fail").await, 1);
+  assert_eq!(probe(&http, &calls, "http://port-iso.example.com/fail").await, 6);
+
+  // 2. Concurrent shard overflow: 8 threads x 40 distinct hosts = 320 hosts > 16 shards x 16/shard (256 total),
+  //    forcing per-shard (> 16) LRU eviction by the pigeonhole principle.
+  const THREADS: usize = 8;
+  const PER_THREAD: usize = 40;
+  const TOTAL_HOSTS: usize = THREADS * PER_THREAD;
+  let barrier = Arc::new(Barrier::new(THREADS));
+  thread::scope(|s| {
+    for tid in 0..THREADS {
+      let b = Arc::clone(&barrier);
+      let client = http.clone();
+      s.spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        b.wait();
+        rt.block_on(async {
+          for i in 0..PER_THREAD {
+            let id = tid * PER_THREAD + i;
+            let resp = client.get(format!("https://overflow-{id}.example.com/fail")).send().await.unwrap();
+            assert_eq!(resp.status, 503);
+          }
+        });
+      });
+    }
+  });
+
+  // A freshly exhausted MRU host remains cached in its shard (1 call on immediate re-probe).
+  assert_eq!(probe(&http, &calls, "https://overflow-mru.example.com/fail").await, 6);
+  assert_eq!(probe(&http, &calls, "https://overflow-mru.example.com/fail").await, 1);
+
+  // Re-probing all 320 hosts must observe at least 320 - 256 = 64 shard evictions (fresh 6-call budgets).
+  let mut evicted = 0usize;
+  for id in 0..TOTAL_HOSTS {
+    let delta = probe(&http, &calls, &format!("https://overflow-{id}.example.com/fail")).await;
+    assert!(delta == 1 || delta == 6, "unexpected call count {delta} for overflow-{id}");
+    if delta == 6 {
+      evicted += 1;
+    }
+  }
+  assert!(evicted >= TOTAL_HOSTS - 256, "expected at least {} per-shard evictions, got {evicted}", TOTAL_HOSTS - 256);
+
+  ctx.fiber().dispose().await.unwrap();
 }

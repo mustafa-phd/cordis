@@ -119,8 +119,22 @@ pub(crate) fn assert_ssrf_blocked(err: &HttpError) {
   assert_err_code_msg(err, HttpErrorCode::PolicyDenied, SSRF_BLOCKED_PREFIX);
 }
 
-pub(crate) async fn closed_ephemeral_port() -> u16 {
-  TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+pub(crate) struct ReservedClosedPort {
+  _socket: socket2::Socket,
+  port: u16,
+}
+
+impl ReservedClosedPort {
+  pub(crate) fn port(&self) -> u16 {
+    self.port
+  }
+}
+
+pub(crate) fn closed_ephemeral_port() -> ReservedClosedPort {
+  let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP)).unwrap();
+  socket.bind(&socket2::SockAddr::from(SocketAddr::from(([127, 0, 0, 1], 0)))).unwrap();
+  let port = socket.local_addr().unwrap().as_socket_ipv4().unwrap().port();
+  ReservedClosedPort { _socket: socket, port }
 }
 
 pub(crate) fn http_ok_response(body: &[u8], keep_alive: bool) -> Vec<u8> {
