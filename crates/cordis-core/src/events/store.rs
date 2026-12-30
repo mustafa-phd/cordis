@@ -24,7 +24,7 @@ use std::{
 
 pub(super) enum HookSlot {
   Exact(u64, &'static str, i32),
-  Wildcard(WildcardKey, i32),
+  Wildcard(Box<WildcardKey>, i32),
 }
 
 pub(super) enum HookHandler {
@@ -59,7 +59,7 @@ pub(crate) struct HookEntry {
   pub(super) abort_sub: OnceLock<Box<Mutex<Option<AbortSubscription>>>>,
   pub(super) scope: Scope,
   pub(super) fiber_path: Option<IdPath>,
-  pub(super) fiber_name: Option<Arc<str>>,
+  pub(super) fiber_name: OnceLock<Arc<str>>,
   pub(super) label: Option<Arc<str>>,
   pub(super) payload_ty: TypeId,
   pub(super) payload_name: &'static str,
@@ -86,7 +86,7 @@ macro_rules! hook_meta {
 }
 impl HookEntry {
   impl_ctx_fwd!(priv:
-    fiber_name_str() -> &str => |s| s.fiber_name.as_deref().unwrap_or("root");
+    fiber_name_str() -> &str => |s| if s.fiber_id == 0 { "root" } else { s.fiber_name.get_or_init(|| Arc::from(format!("fiber#{}", s.fiber_id))) };
     matches(scope: &Scope) -> bool => |s| s.global || s.scope.hears(scope);
     clone_fiber_path() -> IdPath => |s| s.fiber_path.clone().unwrap_or_else(|| IdPath::single(s.fiber_id));
     is_eligible(scope: Option<&Scope>) -> bool => |s| scope.map_or_else(|| s.is_alive(), |sc| s.check_eligible(sc).is_ok());
@@ -178,17 +178,23 @@ pub(super) enum TopicBuckets {
   #[default]
   Empty,
   One(i32, Arc<HookEntry>),
+  OnePrio(i32, Chain<Arc<HookEntry>>),
   Multi(usize, BTreeMap<i32, Chain<Arc<HookEntry>>>),
 }
 impl TopicBuckets {
   impl_ctx_fwd!(priv:
-    len() -> usize => |s| match s { Self::Empty => 0, Self::One(..) => 1, Self::Multi(n, _) => *n };
+    len() -> usize => |s| match s { Self::Empty => 0, Self::One(..) => 1, Self::OnePrio(_, c) => c.len(), Self::Multi(n, _) => *n };
     is_empty() -> bool => |s| matches!(s, Self::Empty);
   );
   pub(super) fn flatten(&self) -> Arc<[Arc<HookEntry>]> {
     match self {
       Self::Empty => Arc::clone(&EMPTY_HOOK_SLICE),
       Self::One(_, e) => Arc::from([Arc::clone(e)]),
+      Self::OnePrio(_, c) => {
+        let mut v = Vec::with_capacity(c.len());
+        v.extend(c.iter().map(|(_, e)| Arc::clone(e)));
+        Arc::from(v)
+      }
       Self::Multi(n, m) => {
         let mut v = Vec::with_capacity(*n);
         m.values().for_each(|c| v.extend(c.iter().map(|(_, e)| Arc::clone(e))));
@@ -196,27 +202,44 @@ impl TopicBuckets {
       }
     }
   }
+  #[inline]
+  fn push_chain(c: &mut Chain<Arc<HookEntry>>, entry: Arc<HookEntry>, prepend: bool) {
+    let key = if prepend { c.push_front(entry) } else { c.push_back(entry) };
+    if let Some(e) = c.get(key) {
+      e.chain_key.store(key.to_raw(), Ordering::Release);
+    }
+  }
   pub(super) fn insert(&mut self, priority: i32, entry: Arc<HookEntry>, prepend: bool) {
     match self {
       Self::Empty => *self = Self::One(priority, entry),
+      Self::One(p0, _) if *p0 == priority => {
+        if let Self::One(p0, e0) = std::mem::take(self) {
+          let mut c = Chain::new();
+          Self::push_chain(&mut c, e0, false);
+          Self::push_chain(&mut c, entry, prepend);
+          *self = Self::OnePrio(p0, c);
+        }
+      }
       Self::One(..) => {
         if let Self::One(p0, e0) = std::mem::take(self) {
           let mut m = BTreeMap::<i32, Chain<Arc<HookEntry>>>::new();
-          let c0 = m.entry(p0).or_default();
-          let k0 = c0.push_back(e0);
-          if let Some(e) = c0.get(k0) {
-            e.chain_key.store(k0.to_raw(), Ordering::Release);
-          }
-          *self = Self::Multi(1, m);
-          self.insert(priority, entry, prepend);
+          Self::push_chain(m.entry(p0).or_default(), e0, false);
+          Self::push_chain(m.entry(priority).or_default(), entry, prepend);
+          *self = Self::Multi(2, m);
+        }
+      }
+      Self::OnePrio(p0, c) if *p0 == priority => Self::push_chain(c, entry, prepend),
+      Self::OnePrio(..) => {
+        if let Self::OnePrio(p0, c0) = std::mem::take(self) {
+          let n = c0.len();
+          let mut m = BTreeMap::<i32, Chain<Arc<HookEntry>>>::new();
+          m.insert(p0, c0);
+          Self::push_chain(m.entry(priority).or_default(), entry, prepend);
+          *self = Self::Multi(n + 1, m);
         }
       }
       Self::Multi(n, m) => {
-        let c = m.entry(priority).or_default();
-        let key = if prepend { c.push_front(entry) } else { c.push_back(entry) };
-        if let Some(e) = c.get(key) {
-          e.chain_key.store(key.to_raw(), Ordering::Release);
-        }
+        Self::push_chain(m.entry(priority).or_default(), entry, prepend);
         *n += 1;
       }
     }
@@ -227,6 +250,12 @@ impl TopicBuckets {
         Self::One(_, e) => Some(e),
         _ => None,
       },
+      Self::OnePrio(p, c) if *p == priority => {
+        let key = Key::from_raw(entry.chain_key.swap(Key::NONE_RAW, Ordering::AcqRel))?;
+        let r = c.remove(key)?;
+        c.is_empty().then(|| *self = Self::Empty);
+        Some(r)
+      }
       Self::Multi(n, m) => {
         let key = Key::from_raw(entry.chain_key.swap(Key::NONE_RAW, Ordering::AcqRel))?;
         let c = m.get_mut(&priority)?;
@@ -243,6 +272,10 @@ impl TopicBuckets {
         if let Self::One(_, e) = std::mem::take(self) {
           out.push(e);
         }
+      }
+      Self::OnePrio(_, c) => {
+        c.iter().filter(|(_, e)| pred(e)).map(|(k, _)| k).collect::<Vec<_>>().into_iter().for_each(|k| _ = c.remove(k).map(|e| (e.chain_key.store(Key::NONE_RAW, Ordering::Release), out.push(e))));
+        c.is_empty().then(|| *self = Self::Empty);
       }
       Self::Multi(n, m) => {
         m.retain(|_, c| {
@@ -270,10 +303,18 @@ pub(super) struct WildSnapCache {
   pub(super) all_entries: Option<Arc<[Arc<HookEntry>]>>,
 }
 
+pub(super) struct TypedFastSync<P> {
+  pub(super) dispose_epoch: u64,
+  pub(super) entries: Arc<[Arc<HookEntry>]>,
+  pub(super) fast: FastSync<P>,
+}
+type SyncLeaseTable<P> = Option<Box<[Arc<crate::context::PaddedLease<TypedFastSync<P>>>; crate::context::LEASE_SHARDS]>>;
+
 pub(super) struct HookSnapCold {
   pub(super) scopes: Box<[ScopeTag]>,
   pub(super) clean_ep: [AtomicU64; 2],
   pub(super) wild_cache: ArcSwapOption<WildSnapCache>,
+  pub(super) sync_leases: OnceLock<AnyBox>,
 }
 
 pub(super) struct HookSnap {
@@ -293,6 +334,16 @@ impl HookSnap {
   impl_ctx_fwd!(priv:
     load_wild_merged(name: &str, wildcards: &WildcardRegistry, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> => |s| s.with_wild_merged(name, wildcards, sync_only, |m| m.cloned());
   );
+  #[inline]
+  pub(super) fn sync_lease_weak<P: Send + Sync + 'static>(&self, shard: usize) -> Option<Weak<dyn Any + Send + Sync>> {
+    let table = self.cold.sync_leases.get_or_init(|| {
+      let fast = self.fast.as_ref().and_then(|f| f.downcast_ref::<FastSync<P>>()).cloned();
+      let boxed: SyncLeaseTable<P> = fast
+        .map(|f| Box::new(std::array::from_fn(|_| Arc::new(crate::context::PaddedLease(TypedFastSync { dispose_epoch: self.dispose_epoch, entries: Arc::clone(&self.entries), fast: f.clone() })))));
+      Box::new(boxed) as AnyBox
+    });
+    table.downcast_ref::<SyncLeaseTable<P>>()?.as_deref().map(|arr| Arc::downgrade(&arr[shard]) as Weak<dyn Any + Send + Sync>)
+  }
   #[inline]
   pub(super) fn with_wild_merged<R>(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool, f: impl FnOnce(Option<&Arc<[Arc<HookEntry>]>>) -> R) -> R {
     if !wildcards.has_any_for(sync_only) {
@@ -353,7 +404,7 @@ pub(super) fn build_hook_snap(topic: &'static str, by_prio: &TopicBuckets, shard
       _ => None,
     })
     .flatten();
-  let cold = Box::new(HookSnapCold { scopes, clean_ep: [AtomicU64::new(0), AtomicU64::new(0)], wild_cache: ArcSwapOption::empty() });
+  let cold = Box::new(HookSnapCold { scopes, clean_ep: [AtomicU64::new(0), AtomicU64::new(0)], wild_cache: ArcSwapOption::empty(), sync_leases: OnceLock::new() });
   HookSnap { topic, dispose_epoch: ep | if all_unscoped { UNSCOPED_BIT } else { 0 }, fast, entries: v, cold }
 }
 

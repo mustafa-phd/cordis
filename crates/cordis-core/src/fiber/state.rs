@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
   fmt,
   sync::{
-    Arc, RwLock, Weak,
+    Arc, OnceLock, RwLock, Weak,
     atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
   },
   time::Duration,
@@ -99,6 +99,19 @@ pub(super) type DisposedCleanup =
 pub(super) type CleanupParts = (Option<AbortSignal>, Option<AbortSignal>, Chain<Arc<EffectEntry>>, RealmMap<Arc<ServiceBinding>>);
 
 #[derive(Default)]
+pub(super) struct FiberCold {
+  pub(super) signal: Option<AbortSignal>,
+  pub(super) tasks_cancel: Option<AbortSignal>,
+  pub(super) failure: Option<CoreError>,
+  pub(super) update_hooks: Chain<Arc<UpdateHookEntry>>,
+  pub(super) provisions: RealmMap<Arc<ServiceBinding>>,
+  pub(super) dependencies: RealmMap<BindingChain>,
+  pub(super) optional_ids: Vec<(String, Option<BindingChainIds>)>,
+  pub(super) contender_keys: Vec<(Arc<str>, RealmId)>,
+  pub(super) withheld_contender_keys: Vec<(Arc<str>, RealmId)>,
+  pub(super) pending_update: Option<PendingUpdate>,
+}
+#[derive(Default)]
 pub(super) struct FiberData {
   pub(super) state: FiberState,
   pub(super) generation: u64,
@@ -116,36 +129,52 @@ pub(super) struct FiberData {
   pub(super) runtime: Option<Arc<ComponentRuntime>>,
   pub(super) parent_disposer: Option<Disposable>,
   pub(super) ctx: Option<Context>,
-  pub(super) signal: Option<AbortSignal>,
-  pub(super) tasks_cancel: Option<AbortSignal>,
-  pub(super) failure: Option<CoreError>,
   pub(super) disposables: Chain<Arc<EffectEntry>>,
-  pub(super) update_hooks: Chain<Arc<UpdateHookEntry>>,
-  pub(super) provisions: RealmMap<Arc<ServiceBinding>>,
-  pub(super) dependencies: RealmMap<BindingChain>,
-  pub(super) optional_ids: Vec<(String, Option<BindingChainIds>)>,
-  pub(super) contender_keys: Vec<(Arc<str>, RealmId)>,
-  pub(super) withheld_contender_keys: Vec<(Arc<str>, RealmId)>,
-  pub(super) pending_update: Option<PendingUpdate>,
+  pub(super) cold: Option<Box<FiberCold>>,
 }
 impl FiberData {
+  #[inline]
+  pub(super) fn cold_mut(&mut self) -> &mut FiberCold {
+    self.cold.get_or_insert_with(Box::default)
+  }
+  #[inline]
+  pub(super) fn has_provisions(&self) -> bool {
+    self.cold.as_deref().is_some_and(|c| !c.provisions.is_empty())
+  }
+  #[inline]
+  pub(super) fn has_pending_update(&self) -> bool {
+    self.cold.as_deref().is_some_and(|c| c.pending_update.is_some())
+  }
+  #[inline]
+  pub(super) fn failure(&self) -> Option<&CoreError> {
+    self.cold.as_deref().and_then(|c| c.failure.as_ref())
+  }
   pub(super) fn is_running(&self) -> bool {
     !self.disposed && matches!(self.state, FiberState::Loading | FiberState::Active | FiberState::Updating)
   }
   pub(super) fn is_busy(&self) -> bool {
-    self.driver_active || self.needs_restart || self.needs_reeval || self.pending_update.is_some()
+    self.driver_active || self.needs_restart || self.needs_reeval || self.has_pending_update()
   }
   pub(super) fn take_cleanup_parts(&mut self) -> CleanupParts {
-    (self.signal.take(), self.tasks_cancel.take(), std::mem::take(&mut self.disposables), std::mem::take(&mut self.provisions))
+    let (sig, tc, prov) = match self.cold.as_deref_mut() {
+      Some(c) => (c.signal.take(), c.tasks_cancel.take(), std::mem::take(&mut c.provisions)),
+      None => (None, None, RealmMap::default()),
+    };
+    (sig, tc, std::mem::take(&mut self.disposables), prov)
   }
   fn provision_keys(&self) -> Vec<(String, RealmId)> {
-    self.provisions.values().map(|p| (p.name.as_ref().to_owned(), p.realm)).collect()
+    self.cold.as_deref().map_or_else(Vec::new, |c| c.provisions.values().map(|p| (p.name.as_ref().to_owned(), p.realm)).collect())
   }
 }
 impl Drop for FiberInner {
   fn drop(&mut self) {
-    let keys = std::mem::take(&mut self.data.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).contender_keys);
-    (!keys.is_empty()).then(|| self.root.services.remove_contender(self.id, &keys));
+    if self.is_root {
+      self.root.root_generation.store(0, Ordering::Release);
+    }
+    if let Some(c) = self.data.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).cold.as_deref_mut() {
+      let keys = std::mem::take(&mut c.contender_keys);
+      (!keys.is_empty()).then(|| self.root.services.remove_contender(self.id, &keys));
+    }
   }
 }
 impl PartialEq for Fiber {
@@ -164,12 +193,13 @@ pub(super) struct FiberInner {
   pub(super) ancestor_ids: IdPath,
   pub(super) options: FiberOptions,
   pub(super) derived_attached: AtomicBool,
+  pub(super) has_explicit_name: AtomicBool,
   pub(super) state_bits: AtomicU8,
   pub(super) generation: AtomicU64,
   pub(super) active_tasks: AtomicUsize,
   pub(super) settle_waiters: AtomicUsize,
-  pub(super) tasks_notify: Notify,
-  pub(super) settle_notify: Notify,
+  pub(super) tasks_notify: OnceLock<Box<Notify>>,
+  pub(super) settle_notify: OnceLock<Box<Notify>>,
   pub(super) data: RwLock<FiberData>,
 }
 
@@ -199,9 +229,10 @@ impl Fiber {
   #[allow(clippy::too_many_arguments)]
   fn build(id: u64, is_root: bool, root: Arc<RootState>, parent: Option<Context>, derived_root: Option<(Weak<FiberInner>, u64)>, ancestor_ids: IdPath, options: FiberOptions, data: FiberData) -> Self {
     let unattached = derived_root.is_some();
+    let has_explicit_name = AtomicBool::new(data.runtime.as_deref().is_some_and(|r| r.name.is_some()));
     let (state_bits, generation, active_tasks, settle_waiters) =
       (AtomicU8::new(data.state.encode(data.disposed, data.is_busy(), unattached)), AtomicU64::new(data.generation), AtomicUsize::new(0), AtomicUsize::new(0));
-    let (tasks_notify, settle_notify, data) = (Notify::new(), Notify::new(), RwLock::new(data));
+    let (tasks_notify, settle_notify, data) = (OnceLock::new(), OnceLock::new(), RwLock::new(data));
     Self {
       inner: Arc::new(FiberInner {
         id,
@@ -209,6 +240,7 @@ impl Fiber {
         root,
         parent,
         derived_attached: AtomicBool::new(derived_root.is_none()),
+        has_explicit_name,
         derived_root,
         ancestor_ids,
         options,
@@ -239,24 +271,19 @@ impl Fiber {
       FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() },
     )
   }
-  pub(crate) fn new_child(root: Arc<RootState>, parent: Context, options: FiberOptions, config: AnyArc, inject: Arc<Inject>, runtime: Arc<ComponentRuntime>) -> Self {
+  pub(crate) fn new_child(root: Arc<RootState>, parent: Context, options: FiberOptions, config: AnyArc, inject: Arc<Inject>, runtime: Arc<ComponentRuntime>, fast_loading: bool) -> Self {
     let id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
     let ancestor_ids = parent.fiber().inner.ancestor_ids.push(id);
-    Self::build(
-      id,
-      false,
-      root,
-      Some(parent),
-      None,
-      ancestor_ids,
-      options,
-      FiberData { state: FiberState::Pending, config: Some(config), inject: (!inject.is_empty()).then_some(inject), runtime: Some(runtime), ..Default::default() },
-    )
+    let data = if fast_loading {
+      FiberData { state: FiberState::Loading, generation: 1, live: true, driver_active: true, config: Some(config), inject: None, runtime: Some(runtime), ..Default::default() }
+    } else {
+      FiberData { state: FiberState::Pending, config: Some(config), inject: (!inject.is_empty()).then_some(inject), runtime: Some(runtime), ..Default::default() }
+    };
+    Self::build(id, false, root, Some(parent), None, ancestor_ids, options, data)
   }
-  #[cold]
-  #[inline(never)]
+  #[inline(always)]
   pub(super) fn is_derived_root_expired_slow(&self) -> bool {
-    !self.inner.derived_attached.load(Ordering::Acquire) && self.inner.derived_root.as_ref().is_some_and(|(w, gen_id)| w.upgrade().is_none_or(|rf| rf.generation.load(Ordering::Acquire) != *gen_id))
+    self.inner.derived_root.as_ref().is_some_and(|(_, gen_id)| self.inner.root.root_generation.load(Ordering::Acquire) != *gen_id)
   }
   #[inline(always)]
   pub(super) fn is_derived_root_expired(&self) -> bool {
@@ -287,6 +314,13 @@ impl Fiber {
   }
   pub(crate) fn name_arc(&self) -> Arc<str> {
     if self.inner.is_root { Arc::clone(&ROOT_NAME) } else { read(&self.inner.data).runtime.as_deref().and_then(|r| r.name.clone()).unwrap_or_else(|| Arc::from(format!("fiber#{}", self.inner.id))) }
+  }
+  #[inline]
+  pub(crate) fn explicit_name(&self) -> Option<Arc<str>> {
+    if self.inner.is_root || !self.inner.has_explicit_name.load(Ordering::Acquire) {
+      return None;
+    }
+    read(&self.inner.data).runtime.as_deref().and_then(|r| r.name.clone())
   }
   pub fn parent(&self) -> Option<Fiber> {
     self.inner.parent.as_ref().map(|p| p.fiber().clone())
@@ -328,8 +362,10 @@ impl Fiber {
     }
   }
   pub(super) fn notify_settle(&self) {
-    if self.inner.settle_waiters.load(Ordering::Acquire) > 0 {
-      self.inner.settle_notify.notify_waiters();
+    if self.inner.settle_waiters.load(Ordering::Acquire) > 0
+      && let Some(n) = self.inner.settle_notify.get()
+    {
+      n.notify_waiters();
     }
   }
   #[inline]
@@ -411,8 +447,9 @@ impl Fiber {
     if d.disposed {
       return false;
     }
-    if !d.contender_keys.iter().any(|(n, r)| *r == realm && n.as_ref() == name.as_ref()) {
-      d.contender_keys.push((Arc::clone(name), realm));
+    let keys = &mut d.cold_mut().contender_keys;
+    if !keys.iter().any(|(n, r)| *r == realm && n.as_ref() == name.as_ref()) {
+      keys.push((Arc::clone(name), realm));
     }
     true
   }
@@ -421,7 +458,7 @@ impl Fiber {
     let check_inject = !self.inner.is_root && self.inner.parent.as_ref().map_or(0, |p| p.realm_and_version(name).1) == iso_ver;
     let adm = {
       let d = read(&self.inner.data);
-      if d.provisions.contains(name, realm) {
+      if d.cold.as_deref().is_some_and(|c| c.provisions.contains(name, realm)) {
         Some(false)
       } else if check_inject {
         d.inject.as_deref().and_then(|i| i.requirement(name).or_else(|| prefix.and_then(|p| i.requirement(p)))).map(|req| !req)
@@ -435,10 +472,10 @@ impl Fiber {
   #[inline]
   pub(crate) fn intercept_metadata<M: Clone + Send + Sync + 'static>(&self, name: &str, realm: RealmId) -> Option<M> {
     let d = read(&self.inner.data);
-    (!d.provisions.contains(name, realm)).then(|| d.inject.as_deref().and_then(|i| i.get_metadata::<M>(name)))?
+    (!d.cold.as_deref().is_some_and(|c| c.provisions.contains(name, realm))).then(|| d.inject.as_deref().and_then(|i| i.get_metadata::<M>(name)))?
   }
   #[inline]
   pub(crate) fn bound_dependency_chain(&self, name: &str, realm: RealmId) -> Option<BindingChain> {
-    read(&self.inner.data).dependencies.get(name, realm).cloned()
+    read(&self.inner.data).cold.as_deref()?.dependencies.get(name, realm).cloned()
   }
 }

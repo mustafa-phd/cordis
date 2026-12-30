@@ -114,24 +114,53 @@ impl std::ops::Deref for EffectLabel {
 }
 impl_debug! { EffectLabel: |s, f| fmt::Debug::fmt(s.as_str(), f); }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub(crate) struct IdPath(Option<Arc<[u64]>>);
-impl IdPath {
+#[derive(Debug, Clone, Default)]
+pub(crate) enum IdPath {
+  #[default]
+  Empty,
+  One(u64),
+  Two([u64; 2]),
+  Many(Arc<[u64]>),
+}
+impl PartialEq for IdPath {
+  #[inline(always)]
+  fn eq(&self, other: &Self) -> bool {
+    self.as_slice() == other.as_slice()
+  }
+}
+impl Eq for IdPath {}
+impl std::hash::Hash for IdPath {
   #[inline]
-  pub(crate) fn single(id: u64) -> Self {
-    Self(Some(Arc::from([id])))
+  fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    self.as_slice().hash(state);
+  }
+}
+impl IdPath {
+  #[inline(always)]
+  pub(crate) const fn single(id: u64) -> Self {
+    Self::One(id)
   }
   #[inline(always)]
   pub(crate) fn is_empty(&self) -> bool {
-    self.0.is_none()
+    matches!(self, Self::Empty)
   }
   #[inline(always)]
   pub(crate) fn as_slice(&self) -> &[u64] {
-    self.0.as_deref().unwrap_or(&[])
+    match self {
+      Self::Empty => &[],
+      Self::One(a) => std::slice::from_ref(a),
+      Self::Two(ab) => ab.as_slice(),
+      Self::Many(s) => s,
+    }
   }
   #[inline]
   pub(crate) fn push(&self, id: u64) -> Self {
-    Self(Some(self.as_slice().iter().copied().chain([id]).collect()))
+    match self {
+      Self::Empty => Self::One(id),
+      Self::One(a) => Self::Two([*a, id]),
+      Self::Two([a, b]) => Self::Many(Arc::from([*a, *b, id])),
+      Self::Many(s) => Self::Many(s.iter().copied().chain([id]).collect()),
+    }
   }
   #[inline(always)]
   pub(crate) fn is_ancestor_of(&self, other: &Self) -> bool {

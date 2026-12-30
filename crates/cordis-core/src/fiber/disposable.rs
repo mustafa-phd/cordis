@@ -1,4 +1,4 @@
-use super::state::{Fiber, FiberInner};
+use super::state::{Fiber, FiberInner, FiberState};
 use crate::{
   events::{AsyncNext, EventBus, HookEntry},
   service::{ServiceBinding, ServiceRegistryInner},
@@ -92,7 +92,7 @@ pub(crate) struct EffectEntry {
   has_async_subtree: bool,
   pub(super) disposed: AtomicBool,
   done: AtomicBool,
-  done_notify: OnceLock<Notify>,
+  done_notify: OnceLock<Box<Notify>>,
   pub(super) state: Mutex<EffectState>,
 }
 pub(super) enum SyncMode<'a> {
@@ -120,7 +120,7 @@ impl EffectEntry {
     if !self.has_async_subtree || self.done.load(Ordering::Acquire) {
       return;
     }
-    let notify = self.done_notify.get_or_init(Notify::new);
+    let notify = self.done_notify.get_or_init(|| Box::new(Notify::new()));
     loop {
       let notified = notify.notified();
       tokio::pin!(notified);
@@ -143,6 +143,9 @@ impl EffectEntry {
   }
   fn detach_step(id: u64, owner: Option<Weak<FiberInner>>, key: Option<Key>) {
     if let Some((i, k)) = owner.and_then(|w| w.upgrade()).zip(key) {
+      if FiberState::is_disposed_bits(i.state_bits.load(Ordering::Acquire)) {
+        return;
+      }
       let mut d = write(&i.data);
       d.disposables.get(k).is_some_and(|e| e.id == id).then(|| d.disposables.remove(k));
     }
@@ -153,6 +156,20 @@ impl EffectEntry {
       (st.2.take(), st.3.take())
     };
     Self::detach_step(self.id, o, k);
+  }
+  pub(super) fn detach_from_known_owner(&self, owner: &FiberInner) {
+    let k = {
+      let mut st = lock(&self.state);
+      st.2 = None;
+      st.3.take()
+    };
+    if let Some(k) = k {
+      if FiberState::is_disposed_bits(owner.state_bits.load(Ordering::Acquire)) {
+        return;
+      }
+      let mut d = write(&owner.data);
+      d.disposables.get(k).is_some_and(|e| e.id == self.id).then(|| d.disposables.remove(k));
+    }
   }
   pub(super) fn mk(has_async_subtree: bool, children: Vec<Arc<Self>>, disposer: Option<InternalDisposer>, label: Option<EffectLabel>, owner: Option<Weak<FiberInner>>, key: Option<Key>) -> Arc<Self> {
     Arc::new(Self {
@@ -402,6 +419,9 @@ pub(crate) struct RuntimeTracker {
 }
 impl RuntimeTracker {
   pub(crate) async fn wait_idle(&self) {
+    if self.active.load(Ordering::Acquire) == 0 {
+      return;
+    }
     self.wait_until(&self.idle, || self.active.load(Ordering::Acquire) == 0).await;
   }
   pub(super) fn exit_work(&self) {

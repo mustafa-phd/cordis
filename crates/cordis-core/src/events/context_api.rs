@@ -270,8 +270,12 @@ impl Context {
     let (bus, fiber, priority, wild_bits) = (&self.inner.root.events, self.fiber(), options.priority, handler.wild_bits());
     let slot = match &target {
       Ok((nh, name)) => HookSlot::Exact(*nh, name, priority),
-      Err(wk) => HookSlot::Wildcard(wk.clone(), priority),
+      Err(wk) => HookSlot::Wildcard(Box::new(wk.clone()), priority),
     };
+    let fiber_name = OnceLock::new();
+    if let Some(n) = fiber.explicit_name() {
+      _ = fiber_name.set(n);
+    }
     let entry = Arc::new(HookEntry {
       state: AtomicUsize::new(effective_max.map_or(STATE_UNBOUNDED, |n| n.min(STATE_UNBOUNDED - 1))),
       chain_key: AtomicU64::new(Key::NONE_RAW),
@@ -287,7 +291,7 @@ impl Context {
       priority,
       fiber_id: fiber.id(),
       fiber_path: (!fiber.is_root()).then(|| fiber.ancestor_ids().clone()),
-      fiber_name: (!fiber.is_root()).then(|| fiber.name_arc()),
+      fiber_name,
       label: options.label,
       payload_ty,
       payload_name,

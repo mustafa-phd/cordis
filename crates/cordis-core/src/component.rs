@@ -208,14 +208,16 @@ pub(super) struct ComponentRuntime {
   pub(super) name: Option<Arc<str>>,
   pub(super) provide: Vec<String>,
   pub(super) executor: ComponentExecutor,
+  fiber_count: AtomicUsize,
   fibers: Mutex<SingleOrMap<u64, Fiber>>,
 }
 impl ComponentRuntime {
   fn new(id: u64, name: Option<Arc<str>>, provide: Vec<String>, executor: ComponentExecutor) -> Arc<Self> {
-    Arc::new(Self { id, name, provide, executor, fibers: Mutex::new(SingleOrMap::Empty) })
+    Arc::new(Self { id, name, provide, executor, fiber_count: AtomicUsize::new(0), fibers: Mutex::new(SingleOrMap::Empty) })
   }
+  #[inline]
   pub(super) fn is_empty(&self) -> bool {
-    lock(&self.fibers).is_empty()
+    self.fiber_count.load(Ordering::Acquire) == 0
   }
   fn fibers(&self) -> Vec<Fiber> {
     let mut fs: Vec<Fiber> = lock(&self.fibers).values().cloned().collect();
@@ -223,14 +225,14 @@ impl ComponentRuntime {
     fs
   }
   pub(super) fn add_fiber(&self, fiber: Fiber) {
-    let _prev = lock(&self.fibers).insert(fiber.id(), fiber);
+    let mut fs = lock(&self.fibers);
+    if fs.insert(fiber.id(), fiber).is_none() {
+      self.fiber_count.fetch_add(1, Ordering::Release);
+    }
   }
   pub(super) fn remove_fiber(&self, fiber_id: u64) -> bool {
-    let (_removed, empty) = {
-      let mut fs = lock(&self.fibers);
-      (fs.remove(&fiber_id), fs.is_empty())
-    };
-    empty
+    let mut fs = lock(&self.fibers);
+    if fs.remove(&fiber_id).is_some() { self.fiber_count.fetch_sub(1, Ordering::AcqRel) == 1 } else { fs.is_empty() }
   }
 }
 
@@ -428,7 +430,9 @@ impl Context {
     let Component { id, name, inject: comp_inject, provide, executor } = component;
     let runtime = Arc::clone(write(comps.runtime_shard(id)).entry(id).or_insert_with(|| ComponentRuntime::new(id, name, provide, executor)));
     let (has_inject, inject) = (!comp_inject.is_empty(), if !comp_inject.is_empty() { Arc::new(comp_inject) } else { empty_inject() });
-    let fiber = Fiber::new_child(Arc::clone(&self.inner.root), self.clone(), options, config, Arc::clone(&inject), Arc::clone(&runtime));
+    let fast_loading = !has_inject;
+    let fast_args = fast_loading.then(|| (Arc::clone(&config), Arc::clone(&runtime)));
+    let fiber = Fiber::new_child(Arc::clone(&self.inner.root), self.without_leases(), options, config, Arc::clone(&inject), Arc::clone(&runtime), fast_loading);
     let fiber_ctx = self.set_child_fiber(fiber.clone(), 1);
     runtime.add_fiber(fiber.clone());
     let parent_disp = self.fiber().attach_child_fiber(self, fiber.clone()).inspect_err(|_| {
@@ -439,7 +443,7 @@ impl Context {
       runtime.provide.iter().for_each(|svc| idx.add(&fiber, svc));
     }
     has_inject.then(|| self.inner.root.services.update_watchers(&fiber, &fiber_ctx, &Inject::empty(), &inject));
-    fiber.finish_mount(fiber_ctx, parent_disp);
+    fiber.finish_mount(fiber_ctx, parent_disp, fast_args);
     Ok(fiber)
   }
 }

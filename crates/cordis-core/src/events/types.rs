@@ -65,14 +65,31 @@ impl EventTlsSlot {
     Self { bus_and_shard: Cell::new(0), drop_gen: Cell::new(0), version: Cell::new(0), topic: Cell::new(""), weak: Cell::new(None) }
   }
 }
+pub(super) const EVT_TLS_SLOTS: usize = 64;
+pub(super) struct EvtTlsSlot {
+  pub(super) bus_id: Cell<u64>,
+  pub(super) ver: Cell<u64>,
+  pub(super) tid: Cell<std::any::TypeId>,
+  pub(super) weak: std::cell::RefCell<Option<Weak<dyn Any + Send + Sync>>>,
+}
+impl EvtTlsSlot {
+  const fn empty() -> Self {
+    Self { bus_id: Cell::new(0), ver: Cell::new(0), tid: Cell::new(std::any::TypeId::of::<()>()), weak: std::cell::RefCell::new(None) }
+  }
+}
+#[inline(always)]
+pub(super) const fn evt_tls_idx(bus_id: u64, name_hash: u64) -> usize {
+  ((bus_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ name_hash ^ (name_hash >> 32)) as usize) & (EVT_TLS_SLOTS - 1)
+}
 pub(super) struct EventTlsState {
   pub(super) depth: Cell<u16>,
   lease_shard: Cell<u8>,
   pub(super) slots: [EventTlsSlot; EVENT_TLS_SIZE],
+  pub(super) sync_slots: [EvtTlsSlot; EVT_TLS_SLOTS],
 }
 impl EventTlsState {
   const fn empty() -> Self {
-    Self { depth: Cell::new(0), lease_shard: Cell::new(u8::MAX), slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SIZE] }
+    Self { depth: Cell::new(0), lease_shard: Cell::new(u8::MAX), slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SIZE], sync_slots: [const { EvtTlsSlot::empty() }; EVT_TLS_SLOTS] }
   }
   #[inline(always)]
   pub(super) fn lease_shard(&self) -> usize {
@@ -106,8 +123,20 @@ impl SyncDepthGuard {
       if d >= MAX_SYNC_EMIT_DEPTH {
         return None;
       }
-      tls.depth.set(d + 1);
+      tls.depth.set(d.wrapping_add(1));
       Some(Self(d))
+    })
+  }
+  #[inline(always)]
+  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, Box<AggregateError>>) -> Result<R, Box<AggregateError>> {
+    EVENT_TLS.with(|tls| {
+      let d = tls.depth.get();
+      if d >= MAX_SYNC_EMIT_DEPTH {
+        return Err(EventBus::make_agg_err(name, vec![Self::depth_err(name)]));
+      }
+      tls.depth.set(d.wrapping_add(1));
+      let _reset = ResetDepth(&tls.depth, d);
+      f(tls)
     })
   }
   #[inline(always)]
