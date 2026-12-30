@@ -284,7 +284,7 @@ fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pending: P
 
 #[inline]
 async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Box<RepeatDispatch>, started_at: &mut Option<Instant>) {
-  let (state, ctx, label, run_number, fire_times, is_manual_trigger, mode) = *rd;
+  let (state, ctx, label, run_number, mut fire_times, is_manual_trigger, mode) = *rd;
   let (mut task_fn, kind) = match mode {
     RepeatDispatchMode::CancelOtherChained(prev, handle, resched_gen, was_cron_backoff) => {
       spawn_cancel_other_task(
@@ -293,7 +293,10 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Box<Re
       );
       return;
     }
-    RepeatDispatchMode::Serial(tf, due_deadline, cron_target, resched_gen, was_cron_backoff) => (tf, InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff }),
+    RepeatDispatchMode::Serial(tf, due_deadline, cron_target, resched_gen, was_cron_backoff, deferred_spec) => {
+      fire_times.3 = deferred_spec.and_then(|spec| spec.next_fire_ms(&state, if is_manual_trigger { fire_times.1 } else { cron_target.unwrap_or(fire_times.0).max(fire_times.1) }));
+      (tf, InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff })
+    }
     RepeatDispatchMode::AllowAll(tf, was_cron_backoff) => (tf, InlineRepeatKind::AllowAll { was_cron_backoff }),
     RepeatDispatchMode::CancelOtherFresh(tf, run_gen, resched_gen, was_cron_backoff) => (tf, InlineRepeatKind::CancelOther { run_gen, resched_gen, was_cron_backoff }),
   };

@@ -70,7 +70,7 @@ fn parse_local_service_host(host: &str) -> Option<String> {
     return None;
   }
   let split = trimmed.len() - LOCAL_HTTP_SERVICE_DOMAIN.len();
-  if !trimmed[split..].eq_ignore_ascii_case(LOCAL_HTTP_SERVICE_DOMAIN) {
+  if !trimmed.as_bytes()[split..].eq_ignore_ascii_case(LOCAL_HTTP_SERVICE_DOMAIN.as_bytes()) {
     return None;
   }
   let label = &trimmed[..split];

@@ -673,3 +673,64 @@ fn key_env_flag_does_not_consume_lowercase_positionals_or_hex_tokens() {
   let act = parse(&["sign-wasm", "--key-env=lower_var", "a.wasm"]).unwrap();
   assert!(matches!(act, CliAction::SignWasm(o) if o.wasm_path == "a.wasm" && o.key_env.as_deref() == Some("lower_var")));
 }
+
+#[test]
+fn trust_rotate_rejects_password_stdin_with_stdin_secret_key() {
+  let dir = TestProject::new("trust-rotate-stdin-collision");
+  let store_path = dir.path().join("root.trust.postcard");
+  let gen_key = |name: &str| {
+    run_keygen(&KeygenOptions {
+      out_secret: ps(dir.path().join(format!("{name}.sk"))),
+      out_public: ps(dir.path().join(format!("{name}.pk"))),
+      role: KeygenRole::Root,
+      out_trust_store: None,
+      encrypt: false,
+      password_stdin: false,
+      force: true,
+      json: false,
+    })
+    .unwrap()
+  };
+  let root1 = gen_key("root1");
+  let root2 = gen_key("root2");
+
+  run_trust_init(&TrustInitOptions {
+    store_path: ps(&store_path),
+    public_key_path: Some(ps(&root1.public_key_path)),
+    role: Some("root".into()),
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    force: true,
+    json: false,
+  })
+  .unwrap();
+
+  let make_opts = |root_key: &str, new_root_key: &str, password_stdin: bool| TrustRotateOptions {
+    store_path: ps(&store_path),
+    root_key_path: Some(root_key.to_owned()),
+    key_env: None,
+    new_root_key_path: Some(new_root_key.to_owned()),
+    new_root_key_env: None,
+    password_stdin,
+    keep_old: false,
+    revoke_old: true,
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    expires_at: Some(9_999_999_999),
+    out_path: None,
+    json: false,
+  };
+
+  // --password-stdin combined with --root-key -
+  assert_err_contains(run_trust_rotate(&make_opts("-", &ps(&root2.secret_key_path), true)), "cannot read both secret key");
+  assert_err_contains(run_trust_rotate(&make_opts("-", &ps(&root2.secret_key_path), true)), "--password-stdin");
+
+  // --password-stdin combined with --new-root-key -
+  assert_err_contains(run_trust_rotate(&make_opts(&ps(&root1.secret_key_path), "-", true)), "cannot read both secret key");
+  assert_err_contains(run_trust_rotate(&make_opts(&ps(&root1.secret_key_path), "-", true)), "--password-stdin");
+
+  // Both --root-key - and --new-root-key - without --password-stdin
+  assert_err_contains(run_trust_rotate(&make_opts("-", "-", false)), "cannot read both `--root-key` and `--new-root-key` from stdin");
+}

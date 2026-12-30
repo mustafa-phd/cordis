@@ -231,7 +231,7 @@ pub fn validate_confined_wasm_specifier_with_canon<'a>(base: &Path, canon_base: 
   let clean = normalize_wasm_specifier(spec);
   let p = Path::new(clean);
   let esc = || format!("wasm `{spec}` escapes {}", base.display());
-  if clean.is_empty() || clean.contains('\0') || clean.as_bytes().get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:")) {
+  if clean.is_empty() || clean.contains('\0') || clean.as_bytes().get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"file:")) {
     return Err(format!("wasm `{spec}` must be relative to {}", base.display()));
   }
   let rel_candidate = if p.is_absolute() {

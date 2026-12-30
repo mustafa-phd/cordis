@@ -9,27 +9,23 @@ use crate::hash::constant_time_eq_bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-const EXTERNAL_PARAM_LIMITS: MapLimits = MapLimits {
-  max_entries: MAX_SLSA_PARAMETER_ENTRIES,
-  max_key_bytes: MAX_SLSA_PARAMETER_KEY_BYTES,
-  max_total_bytes: MAX_SLSA_PARAMETERS_BYTES,
-  max_depth: MAX_ATTESTATION_VALUE_DEPTH,
-  entries_kind: "SLSA externalParameters entries",
-  key_kind: "SLSA externalParameters key bytes",
-  empty_key_err: "SLSA externalParameters key cannot be empty",
-  bytes_kind: "SLSA externalParameters bytes",
-};
+macro_rules! slsa_param_limits {
+  ($field:literal) => {
+    MapLimits {
+      max_entries: MAX_SLSA_PARAMETER_ENTRIES,
+      max_key_bytes: MAX_SLSA_PARAMETER_KEY_BYTES,
+      max_total_bytes: MAX_SLSA_PARAMETERS_BYTES,
+      max_depth: MAX_ATTESTATION_VALUE_DEPTH,
+      entries_kind: concat!("SLSA ", $field, " entries"),
+      key_kind: concat!("SLSA ", $field, " key bytes"),
+      empty_key_err: concat!("SLSA ", $field, " key cannot be empty"),
+      bytes_kind: concat!("SLSA ", $field, " bytes"),
+    }
+  };
+}
 
-const INTERNAL_PARAM_LIMITS: MapLimits = MapLimits {
-  max_entries: MAX_SLSA_PARAMETER_ENTRIES,
-  max_key_bytes: MAX_SLSA_PARAMETER_KEY_BYTES,
-  max_total_bytes: MAX_SLSA_PARAMETERS_BYTES,
-  max_depth: MAX_ATTESTATION_VALUE_DEPTH,
-  entries_kind: "SLSA internalParameters entries",
-  key_kind: "SLSA internalParameters key bytes",
-  empty_key_err: "SLSA internalParameters key cannot be empty",
-  bytes_kind: "SLSA internalParameters bytes",
-};
+const EXTERNAL_PARAM_LIMITS: MapLimits = slsa_param_limits!("externalParameters");
+const INTERNAL_PARAM_LIMITS: MapLimits = slsa_param_limits!("internalParameters");
 
 fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
   if bytes.is_empty() {

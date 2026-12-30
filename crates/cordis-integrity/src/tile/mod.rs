@@ -71,10 +71,37 @@ pub fn format_tile_index(mut rem: u64) -> String {
   (0..count).rev().for_each(|i| _ = if i > 0 { write!(out, "x{:03}/", groups[i]) } else { write!(out, "{:03}", groups[i]) });
   out
 }
-pub(super) fn validate_tile_prefix(prefix: &str) -> Result<&str, IntegrityError> {
+fn validate_tile_prefix(prefix: &str) -> Result<&str, IntegrityError> {
   let trimmed = prefix.trim_end_matches('/');
   let invalid = prefix.starts_with('/') || (!trimmed.is_empty() && (trimmed.bytes().any(|b| matches!(b, b'\\' | b':' | 0)) || trimmed.split('/').any(|s| s.is_empty() || s == "." || s == "..")));
   (!invalid).then_some(trimmed).ok_or_else(|| IntegrityError::Serialization(format!("invalid tile path prefix: {prefix:?}")))
+}
+#[inline]
+fn parse_3_digits(b: &[u8]) -> Option<u64> {
+  let [d0, d1, d2] = *b else { return None };
+  let (a, b, c) = (d0.wrapping_sub(b'0'), d1.wrapping_sub(b'0'), d2.wrapping_sub(b'0'));
+  (a <= 9 && b <= 9 && c <= 9).then(|| u64::from(a) * 100 + u64::from(b) * 10 + u64::from(c))
+}
+#[inline]
+fn parse_partial_width_bytes(bytes: &[u8]) -> Option<usize> {
+  let (&first, rest) = bytes.split_first()?;
+  if !(b'1'..=b'9').contains(&first) || bytes.len() > 3 {
+    return None;
+  }
+  let mut width = usize::from(first - b'0');
+  for &b in rest {
+    let d = b.wrapping_sub(b'0');
+    if d > 9 {
+      return None;
+    }
+    width = width * 10 + usize::from(d);
+  }
+  (width < TILE_WIDTH).then_some(width)
+}
+fn encode_hash_tile(hashes: &[Blake3Hash]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(hashes.len() * TILE_HASH_LEN);
+  hashes.iter().for_each(|h| out.extend_from_slice(h.as_bytes()));
+  out
 }
 fn format_tile_path_with(prefix: &str, segment: impl core::fmt::Display, index: u64, width: usize) -> Result<String, IntegrityError> {
   validate_tile_width(width)?;

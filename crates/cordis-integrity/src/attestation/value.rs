@@ -109,18 +109,8 @@ impl_attestation_from!(Int as i64: isize);
 impl_attestation_from!(Uint: u8, u16, u32, u64);
 impl_attestation_from!(Uint as u64: usize);
 impl_attestation_from!(String: String, &str);
-
-impl From<Vec<AttestationValue>> for AttestationValue {
-  fn from(v: Vec<Self>) -> Self {
-    Self::Array(v)
-  }
-}
-
-impl From<BTreeMap<String, AttestationValue>> for AttestationValue {
-  fn from(m: BTreeMap<String, Self>) -> Self {
-    Self::Object(m)
-  }
-}
+impl_attestation_from!(Array: Vec<AttestationValue>);
+impl_attestation_from!(Object: BTreeMap<String, AttestationValue>);
 
 impl TryFrom<f64> for AttestationValue {
   type Error = IntegrityError;
@@ -222,34 +212,27 @@ impl<'de> Deserialize<'de> for AttestationValue {
   fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
     if d.is_human_readable() {
       struct HumanVisitor;
+      macro_rules! visit_val {
+        ($($fn:ident($($arg:ident: $ty:ty)?) => $body:expr),+ $(,)?) => {
+          $(fn $fn<E: de::Error>(self $(, $arg: $ty)?) -> Result<Self::Value, E> { Ok($body) })+
+        };
+      }
       impl<'de> Visitor<'de> for HumanVisitor {
         type Value = AttestationValue;
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
           f.write_str("a valid JSON attestation value")
         }
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-          Ok(AttestationValue::Null)
-        }
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-          Ok(AttestationValue::Null)
-        }
-        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-          Ok(AttestationValue::Bool(v))
-        }
-        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-          Ok(AttestationValue::Int(v))
-        }
-        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-          Ok(AttestationValue::Uint(v))
-        }
+        visit_val!(
+          visit_unit() => AttestationValue::Null,
+          visit_none() => AttestationValue::Null,
+          visit_bool(v: bool) => AttestationValue::Bool(v),
+          visit_i64(v: i64) => AttestationValue::Int(v),
+          visit_u64(v: u64) => AttestationValue::Uint(v),
+          visit_str(v: &str) => AttestationValue::String(v.to_owned()),
+          visit_string(v: String) => AttestationValue::String(v),
+        );
         fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
           if v.is_finite() { Ok(AttestationValue::Float(v)) } else { Err(E::custom("non-finite float in attestation value")) }
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-          Ok(AttestationValue::String(v.to_owned()))
-        }
-        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-          Ok(AttestationValue::String(v))
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
           let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64));
@@ -331,18 +314,13 @@ fn json_str_encoded_len(s: &str) -> usize {
 }
 
 #[inline]
-const fn u64_decimal_len(mut v: u64) -> usize {
-  let mut n = 1usize;
-  while v >= 10 {
-    v /= 10;
-    n += 1;
-  }
-  n
+fn u64_decimal_len(v: u64) -> usize {
+  v.checked_ilog10().map_or(1, |d| d as usize + 1)
 }
 
 #[inline]
-const fn i64_decimal_len(v: i64) -> usize {
-  if v < 0 { 1 + u64_decimal_len(v.unsigned_abs()) } else { u64_decimal_len(v as u64) }
+fn i64_decimal_len(v: i64) -> usize {
+  usize::from(v < 0) + u64_decimal_len(v.unsigned_abs())
 }
 
 fn add_bytes(used: &mut usize, add: usize, limits: &MapLimits) -> Result<(), IntegrityError> {

@@ -280,9 +280,20 @@ fn validate_confined_wasm_specifier_with_canon_boundary_cases() {
   }
 
   // 3. Rejections: empty, whitespace, query/fragment-only, NUL byte, and file: schemes (case-insensitive).
-  for bad in ["", "   ", "?v=1", "#frag", "plugin\0.wasm", "\0", "file:///tmp/a.wasm", "FILE://a.wasm", "File:a.wasm"] {
+  for bad in ["", "   ", "?v=1", "#frag", "plugin\0.wasm", "\0", "file:///tmp/a.wasm", "FILE://a.wasm", "File:a.wasm", "file:插件.wasm", "FILE:///插件.wasm", "FiLe:éé.wasm"] {
     let err = validate_confined_wasm_specifier_with_canon(&base, Some(&canon_base), bad).unwrap_err();
     assert!(err.contains("must be relative to"), "expected relative error for {bad:?}, got: {err}");
+  }
+
+  // 3b. Non-ASCII specifiers crossing byte index 5 must not panic and must resolve cleanly.
+  for (spec, expected_clean, expected_rel) in [
+    ("插件.wasm", "插件.wasm", "插件.wasm"),
+    ("a插件.wasm", "a插件.wasm", "a插件.wasm"),
+    ("ééé.wasm", "ééé.wasm", "ééé.wasm"),
+    ("abcdé.wasm", "abcdé.wasm", "abcdé.wasm"),
+    ("  café/插件.wasm?v=1#top  ", "café/插件.wasm", "café/插件.wasm"),
+  ] {
+    assert_eq!(validate_confined_wasm_specifier_with_canon(&base, Some(&canon_base), spec).unwrap(), (expected_clean, PathBuf::from(expected_rel)));
   }
 
   // 4. Rejections: parent traversal, absolute outside base, base itself / dot-only, and escaping absolute path.

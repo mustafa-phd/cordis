@@ -145,18 +145,48 @@ pub fn wait_any(pending: &mut Vec<PendingOutgoingResponse>) -> Result<Option<(us
   let idx = *poll_ready(pending)?.first().ok_or_else(|| transport_err("wasi:io/poll returned no ready responses"))?;
   Ok(Some((idx, pending.remove(idx).wait())))
 }
-pub fn wait_all(mut pending: Vec<PendingOutgoingResponse>) -> Vec<OutgoingResponseResult> {
-  let (mut indices, mut results): (Vec<usize>, Vec<Option<OutgoingResponseResult>>) = ((0..pending.len()).collect(), (0..pending.len()).map(|_| None).collect());
-  while let Some(step) = wait_any(&mut pending).transpose() {
-    match step {
-      Ok((idx, res)) => results[indices.remove(idx)] = Some(res),
+#[doc(hidden)]
+pub fn __wait_all_with<T, R>(mut pending: Vec<T>, mut poll_fn: impl FnMut(&[T]) -> Result<Vec<usize>, HttpError>, mut wait_fn: impl FnMut(T) -> Result<R, HttpError>) -> Vec<Result<R, HttpError>> {
+  if pending.is_empty() {
+    return Vec::new();
+  }
+  let len = pending.len();
+  let mut indices: Vec<usize> = (0..len).collect();
+  let mut results: Vec<Option<Result<R, HttpError>>> = (0..len).map(|_| None).collect();
+  while !pending.is_empty() {
+    if pending.len() == 1 {
+      let orig = indices.pop().expect("non-empty indices");
+      let item = pending.pop().expect("non-empty pending");
+      results[orig] = Some(wait_fn(item));
+      break;
+    }
+    let mut ready = match poll_fn(&pending) {
+      Ok(mut r) => {
+        r.retain(|&i| i < pending.len());
+        if r.is_empty() {
+          let err = transport_err("wasi:io/poll returned no ready responses");
+          indices.drain(..).for_each(|i| results[i] = Some(Err(err.clone())));
+          break;
+        }
+        r
+      }
       Err(err) => {
         indices.drain(..).for_each(|i| results[i] = Some(Err(err.clone())));
         break;
       }
+    };
+    ready.sort_unstable_by(|a, b| b.cmp(a));
+    ready.dedup();
+    for idx in ready {
+      let orig = indices.swap_remove(idx);
+      let item = pending.swap_remove(idx);
+      results[orig] = Some(wait_fn(item));
     }
   }
   results.into_iter().map(|o| o.unwrap_or_else(|| Err(transport_err("pending outgoing HTTP response missing result")))).collect()
+}
+pub fn wait_all(pending: Vec<PendingOutgoingResponse>) -> Vec<OutgoingResponseResult> {
+  __wait_all_with(pending, poll_ready, PendingOutgoingResponse::wait)
 }
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 pub(super) mod imp {
@@ -341,9 +371,20 @@ pub(super) mod imp {
     }
   }
   pub(super) fn poll_ready_impl(pending: &[PendingOutgoingResponse]) -> Result<Vec<usize>, HttpError> {
-    let pollables: Vec<_> = pending.iter().map(|i| i.future.as_ref().ok_or_else(|| transport_err(AWAITED)).map(|f| f.subscribe())).collect::<Result<_, _>>()?;
-    let ready = poll::poll(&pollables.iter().collect::<Vec<_>>());
-    Ok(ready.into_iter().map(|i| i as usize).filter(|&i| i < pending.len()).collect())
+    let mut pollables = Vec::with_capacity(pending.len());
+    for item in pending {
+      pollables.push(item.future.as_ref().ok_or_else(|| transport_err(AWAITED))?.subscribe());
+    }
+    let refs: Vec<_> = pollables.iter().collect();
+    let ready = poll::poll(&refs);
+    let mut out = Vec::with_capacity(ready.len());
+    for idx in ready {
+      let i = idx as usize;
+      if i < pending.len() {
+        out.push(i);
+      }
+    }
+    Ok(out)
   }
   pub(super) fn start_request_impl(request: &Request, options: Option<&RequestOptions>) -> Result<PendingOutgoingResponse, HttpError> {
     if request.body.is_empty() {

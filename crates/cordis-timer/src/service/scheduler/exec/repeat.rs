@@ -33,7 +33,7 @@ pub(in crate::service::scheduler) fn eval_repeat_disposition(
   })
 }
 pub(in crate::service::scheduler) enum RepeatDispatchMode {
-  Serial(RepeatTaskFn, Option<Instant>, Option<i64>, u64, bool),
+  Serial(RepeatTaskFn, Option<Instant>, Option<i64>, u64, bool, Option<RepeatSpec>),
   AllowAll(RepeatTaskFn, bool),
   CancelOtherFresh(RepeatTaskFn, u64, u64, bool),
   CancelOtherChained(ActiveCancelHandle, ActiveCancelHandle, u64, bool),
@@ -99,7 +99,7 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
       let next = if let JobBody::Repeat(rb) = &job.body {
         match &rb.spec {
           RepeatSpec::Every(p) => Some(Ok((*p, now.checked_add(*p)))),
-          RepeatSpec::Cron(_) => Some(Err(now_ms)),
+          RepeatSpec::Cron(..) => Some(Err(now_ms)),
         }
       } else {
         None
@@ -134,18 +134,16 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
     let ct = rb.cron_target();
     (rb.logical_deadline.take().or(heap_deadline), ct, ct.or(rb.scheduled_ms).unwrap_or(now_ms))
   };
-  let (label, resched_gen, was_cron_backoff) = (rb.spec.label(), rb.resched_gen, matches!(&rb.spec, RepeatSpec::Cron(cs) if cs.1 == NONE_TS));
+  let (label, resched_gen, was_cron_backoff) = (rb.spec.label(), rb.resched_gen, matches!(&rb.spec, RepeatSpec::Cron(_, ts) if *ts == NONE_TS));
   let ((run_number, prev_fire_ms), state, ctx) = (job.state.record_run(now_ms), Arc::clone(&job.state), job.ctx.clone());
   let (mode, newly_running, next_fire_ms) = match policy {
     OverlapPolicy::Skip | OverlapPolicy::BufferOne => {
       let Some(task_fn) = rb.task_fn.take() else { return (None, 0, None) };
-      let next_fire_ms = (!job.state.has_reached_max_runs() && !job.state.is_paused() && !job.state.has_flag(FLAG_STOPPED))
-        .then(|| rb.spec.next_fire_ms(&job.state, if is_manual_trigger { now_ms } else { cron_target_ms.unwrap_or(scheduled_ms).max(now_ms) }))
-        .flatten();
+      let deferred_spec = (task_fn.0 && !job.state.has_reached_max_runs() && !job.state.is_paused() && !job.state.has_flag(FLAG_STOPPED)).then(|| rb.spec.clone());
       job.state.set_next_run_ms(None);
       let nr = usize::from(job.state.flags.fetch_or(FLAG_RUNNING, Ordering::AcqRel) & FLAG_RUNNING == 0);
       is_manual_trigger.then(|| inner.heap_remove_slot(slot));
-      (RepeatDispatchMode::Serial(task_fn, due_deadline, cron_target_ms, resched_gen, was_cron_backoff), nr, next_fire_ms)
+      (RepeatDispatchMode::Serial(task_fn, due_deadline, cron_target_ms, resched_gen, was_cron_backoff, deferred_spec), nr, None)
     }
     OverlapPolicy::AllowAll => {
       let Some(task_fn) = rb.task_fn.take() else { return (None, 0, None) };

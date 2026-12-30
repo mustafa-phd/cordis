@@ -330,7 +330,7 @@ impl CronTimeZone {
       Self::Iana(tz) => tz.0.offset_at_utc(utc_secs),
     }
   }
-  pub(crate) fn segment_at_utc(&self, utc_secs: i64) -> Option<OffsetSegment> {
+  fn segment_at_utc(&self, utc_secs: i64) -> Option<OffsetSegment> {
     match self {
       Self::Utc | Self::FixedOffset(_) => None,
       Self::Dst(rule) => rule.segment_at_utc(utc_secs),

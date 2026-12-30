@@ -2174,6 +2174,41 @@ fn svg_and_math_script_style_forbid_interpolation_and_allow_literal_braces() {
 }
 
 #[test]
+fn foreign_script_and_style_start_tag_sequences_do_not_bypass_interpolation_hardening() {
+  use cordis_ssr::RenderOptions;
+  let ctx = ctx_with_components([("Card", r#"<section><slot name="icon" /><slot /></section>"#)]).with_options(RenderOptions::new().with_nonce("n-xss"));
+  let attacker = props([("user", TemplateValue::String("'; alert(1); //".into())), ("ok", TemplateValue::Bool(true))]);
+
+  // 1. Start-tag-like sequences with quoted/unquoted/control-block/raw interpolations inside <svg><script>, <math><script>, <svg><style>, and <math><style>.
+  let cases = [
+    (r#"<svg><script>const s = '<a title="{user}">';</script></svg>"#, r#"<svg><script nonce="n-xss">const s = '<a title="{user}">';</script></svg>"#),
+    (r#"<svg><script>const s = '<x a={user}>';</script></svg>"#, r#"<svg><script nonce="n-xss">const s = '<x a={user}>';</script></svg>"#),
+    (r#"<svg><script>const s = '<x {#if ok}data={user}{/if}>';</script></svg>"#, r#"<svg><script nonce="n-xss">const s = '<x {#if ok}data={user}{/if}>';</script></svg>"#),
+    (r#"<svg><script>const s = '<a href="{user}" onclick="f()">';</script></svg>"#, r#"<svg><script nonce="n-xss">const s = '<a href="{user}" onclick="f()">';</script></svg>"#),
+    (r#"<math><script>const s = '<a title="{user}">';</script></math>"#, r#"<math><script nonce="n-xss">const s = '<a title="{user}">';</script></math>"#),
+    (r#"<math><script>const s = '<x a={user}>';</script></math>"#, r#"<math><script nonce="n-xss">const s = '<x a={user}>';</script></math>"#),
+    (r#"<svg><style>/* <a title="{user}"> */</style></svg>"#, r#"<svg><style nonce="n-xss">/* <a title="{user}"> */</style></svg>"#),
+    (r#"<math><style>/* <x a={user}> */</style></math>"#, r#"<math><style nonce="n-xss">/* <x a={user}> */</style></math>"#),
+    // Unclosed quote / `<` comparison followed by interpolation inside foreign script must not error or interpolate.
+    (r#"<svg><script>const s = "<a title='unclosed"; const x = "{user}";</script></svg>"#, r#"<svg><script nonce="n-xss">const s = "<a title='unclosed"; const x = "{user}";</script></svg>"#),
+    (r#"<svg><script>if (a<x && c==1) { const y = "{user}"; }</script></svg>"#, r#"<svg><script nonce="n-xss">if (a<x && c==1) { const y = "{user}"; }</script></svg>"#),
+    // Nested <script> inside foreign <script> must neither interpolate attributes, inject a second nonce, nor exit suppression early.
+    (r#"<svg><script><script title="{user}">inner()</script>{user}</script></svg>"#, r#"<svg><script nonce="n-xss"><script title="{user}">inner()</script>{user}</script></svg>"#),
+    (r#"<math><script><script a={user}>inner()</script>{user}</script></math>"#, r#"<math><script nonce="n-xss"><script a={user}>inner()</script>{user}</script></math>"#),
+  ];
+  for (src, expected) in cases {
+    let out = render_to_string(&compile(src), &attacker, &ctx).unwrap();
+    assert_eq!(out, expected, "unexpected output for {src}");
+    assert!(!out.contains("alert(1)"), "attacker prop interpolated inside foreign script/style for {src}: {out}");
+  }
+
+  // 2. Slot-like start tags inside foreign <script> in a component body must not route slots or reset foreign scope.
+  let slotted = render_to_string(&compile(r#"<Card><svg><script>const s = '<a slot="icon">{user}</a>';</script></svg></Card>"#), &attacker, &ctx).unwrap();
+  assert_eq!(slotted, r#"<section><svg><script nonce="n-xss">const s = '<a slot="icon">{user}</a>';</script></svg></section>"#);
+  assert!(!slotted.contains("alert(1)"), "slot-like tag inside foreign script bypassed hardening: {slotted}");
+}
+
+#[test]
 fn sanitized_url_and_srcset_enforce_vm_allocation_limits() {
   let check_limit = |tpl_src: &str, p: &HashMap<String, TemplateValue>, expected: &str| {
     let tpl = compile(tpl_src);
@@ -2206,4 +2241,28 @@ fn sanitized_url_and_srcset_enforce_vm_allocation_limits() {
   check_limit(r#"<img srcset="{s}">"#, &props([("s", TemplateValue::String(":".into()))]), r#"<img srcset="about:blank">"#);
   check_limit(r#"<img srcset="{s}">"#, &props([("s", TemplateValue::String(":, :".into()))]), r#"<img srcset="about:blank, about:blank">"#);
   check_limit(r#"<img srcset="{a}, {b}">"#, &props([("a", TemplateValue::String(":".into())), ("b", TemplateValue::String(":".into()))]), r#"<img srcset="about:blank, about:blank">"#);
+}
+
+#[test]
+fn compiled_and_decoded_metadata_parity() {
+  let cases = [
+    r#"<div class="plain">hello</div>"#,
+    r#"---
+import Card from "./card.cordis"
+const msg = greet("cordis")
+const n = props.x + 1
+---
+<main id={rootId} data-k="{k}"><script>ok()</script>{#if ok}<Card a="1" b="2" c="3" d="4" e="5" f="6" g="7" h="8" i={n}><span slot="head">{msg}</span><p>{n}</p></Card>{:else if alt}<a href={url}>x</a>{:else}<img srcset={ss} style={st} />{/if}{#each items as it, idx}<tr class={it.ok ? "on" : "off"} id="row-{idx}"><td>{idx + 1}</td><td>{it.name}</td></tr>{:else}<p>none</p>{/each}<slot name="s">fb</slot><slot /></main>"#,
+    r#"<div>{@html raw}</div>"#,
+    r#"<div><slot name="dup" /><slot name="dup" /></div>"#,
+    r#"<div {#if ok}class="a"{/if}>x</div>"#,
+    r#"<template><p>{x}</p></template>"#,
+    r#"<div id='{a}-{b}'>guarded parts</div>"#,
+    r#"<div>{#if a}<!-- comment -->{/if}</div>"#,
+  ];
+  for src in cases {
+    let compiled = compile(src);
+    let decoded = CompiledTemplate::from_postcard(&compiled.to_postcard().unwrap()).unwrap();
+    assert_eq!(compiled, decoded, "compiled vs decoded metadata mismatch for: {src}");
+  }
 }

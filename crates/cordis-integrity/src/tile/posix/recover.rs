@@ -71,13 +71,13 @@ impl PosixTileStore {
       let name = entry.file_name();
       let Some(s) = name.to_str() else { continue };
       if let Some(rest) = s.strip_prefix('x')
-        && let Some(chunk) = parse_3digit(rest)
+        && let Some(chunk) = parse_3_digits(rest.as_bytes())
         && let Some(next_acc) = acc.checked_mul(1000).and_then(|v| v.checked_add(chunk))
         && let Ok(child) = open_dir_step(dir, &name, false)
       {
         Self::scan_wal_tree(&child, &rel_dir.join(&name), next_acc, on_wal);
       } else if let Some(stem) = s.strip_suffix(".p")
-        && let Some(chunk) = parse_3digit(stem)
+        && let Some(chunk) = parse_3_digits(stem.as_bytes())
         && let Some(idx) = acc.checked_mul(1000).and_then(|v| v.checked_add(chunk))
         && let Ok(pdir_cap) = open_dir_step(dir, &name, false)
         && pdir_cap.symlink_metadata(Path::new(WAL_FILE_NAME)).is_ok_and(|m| m.is_file())
@@ -101,7 +101,7 @@ impl PosixTileStore {
         Err(e) if e.kind() == ErrorKind::NotFound => continue,
         Err(e) => return Err(self.root.rel_err(pdir, &e)),
       };
-      if let Some(w) = parse_partial_width(&name) {
+      if let Some(w) = name.to_str().and_then(|s| parse_partial_width_bytes(s.as_bytes())) {
         f(w, name)?;
       }
     }

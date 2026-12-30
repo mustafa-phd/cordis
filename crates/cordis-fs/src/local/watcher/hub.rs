@@ -15,6 +15,7 @@ struct HubWorker {
   by_id: FastHashMap<u64, SubLoc>,
   due_heap: BinaryHeap<Reverse<(Instant, u64)>>,
   seeding_ids: VecDeque<u64>,
+  canon_dirs: CanonDirCache,
   shutdown: Arc<AtomicBool>,
   pending_registers: Arc<Mutex<Vec<Subscriber>>>,
   pending_removals: Arc<Mutex<Vec<u64>>>,
@@ -22,13 +23,14 @@ struct HubWorker {
 }
 
 impl HubWorker {
-  fn new(nw: RecommendedWatcher, shutdown: Arc<AtomicBool>, pending_registers: Arc<Mutex<Vec<Subscriber>>>, pending_removals: Arc<Mutex<Vec<u64>>>) -> Self {
+  fn new(os_watches: OsWatchTable, shutdown: Arc<AtomicBool>, pending_registers: Arc<Mutex<Vec<Subscriber>>>, pending_removals: Arc<Mutex<Vec<u64>>>) -> Self {
     Self {
-      os_watches: OsWatchTable::new(nw),
+      os_watches,
       by_root: FastHashMap::default(),
       by_id: FastHashMap::default(),
       due_heap: BinaryHeap::new(),
       seeding_ids: VecDeque::new(),
+      canon_dirs: CanonDirCache::default(),
       shutdown,
       pending_registers,
       pending_removals,
@@ -199,6 +201,7 @@ impl HubWorker {
   }
 
   fn emit_overflow(&mut self, state: &OverflowState) {
+    self.canon_dirs.clear();
     if state.global {
       return self.emit_any_global();
     }
@@ -273,10 +276,17 @@ impl HubWorker {
       }
     };
     if ev.need_rescan() {
+      self.canon_dirs.clear();
       self.emit_any_for_paths(&ev.paths);
     }
     if map_event_kind(&ev.kind).is_none() {
       return;
+    }
+    self.os_watches.sync_linux_event(&ev);
+    if matches!(ev.kind, EventKind::Remove(_) | EventKind::Modify(MK::Name(_))) {
+      for p in &ev.paths {
+        self.canon_dirs.remove_subtree(p);
+      }
     }
     let both_dst = matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both))).then(|| ev.paths.get(1).cloned()).flatten();
     let ctx = DispatchCtx { kind: ev.kind, both_dst: both_dst.as_deref(), batch_gen: self.batch_gen, now, shutdown: &self.shutdown };
@@ -292,7 +302,7 @@ impl HubWorker {
               if self.shutdown.load(Ordering::Acquire) {
                 return;
               }
-              match sub.handle_path(p, idx, &ctx) {
+              match sub.handle_path(p, idx, &ctx, &mut self.canon_dirs) {
                 Ok((due, needs_seed)) => {
                   if let Some(d) = due {
                     new_dues.push((d, sub.id));
@@ -332,8 +342,12 @@ impl HubWorker {
           break;
         }
       }
-      let mut first = if !self.seeding_ids.is_empty() {
-        self.step_seeding();
+      let mut first = if self.os_watches.has_pending_unwatch() || !self.seeding_ids.is_empty() {
+        if self.os_watches.has_pending_unwatch() {
+          self.os_watches.step_unwatch(PRUNE_SLICE_DIRS);
+        } else {
+          self.step_seeding();
+        }
         match rx.try_recv() {
           Err(TryRecvError::Disconnected) => break,
           Ok(HubMsg::Ev(res)) => Some(res),
@@ -410,20 +424,8 @@ impl LocalWatchHub {
         let pending_registers = Arc::new(Mutex::new(Vec::new()));
         let pending_removals = Arc::new(Mutex::new(Vec::new()));
         let (ctx, cov_flag, cov_state, csh) = (tx.clone(), Arc::clone(&overflow_flag), Arc::clone(&overflow_state), Arc::clone(&shutdown));
-        let nw = RecommendedWatcher::new(
-          move |res| {
-            if !csh.load(Ordering::Acquire)
-              && let Err(TrySendError::Full(HubMsg::Ev(dropped))) = ctx.try_send(HubMsg::Ev(res))
-            {
-              lock(&cov_state).record(dropped);
-              cov_flag.store(true, Ordering::Release);
-              let _ = ctx.try_send(HubMsg::Overflow);
-            }
-          },
-          Config::default().with_follow_symlinks(false),
-        )
-        .map_err(map_n)?;
-        let worker = HubWorker::new(nw, Arc::clone(&shutdown), Arc::clone(&pending_registers), Arc::clone(&pending_removals));
+        let os_watches = OsWatchTable::start(ctx, cov_flag, cov_state, csh).map_err(map_n)?;
+        let worker = HubWorker::new(os_watches, Arc::clone(&shutdown), Arc::clone(&pending_registers), Arc::clone(&pending_removals));
         std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(&rx, &overflow_flag, &overflow_state)).map_err(map_io)?;
         let epoch = hub.next_epoch;
         hub.next_epoch = epoch.wrapping_add(1);

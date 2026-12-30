@@ -79,24 +79,17 @@ macro_rules! export_plugin {
 }
 #[macro_export]
 macro_rules! plugin {
+  (@impl $enc:expr, $config:ty, $apply:expr $(, $dispose:expr)? $(,)?) => {
+    struct __CordisFnPlugin;
+    impl $crate::CordisPlugin for __CordisFnPlugin {
+      type Config = $config;
+      const CONFIG_ENCODING: $crate::ConfigEncoding = $enc;
+      fn apply(config: Self::Config) -> Result<(), $crate::String> { let f: fn($config) -> Result<(), $crate::String> = $apply; f(config) }
+      $(fn dispose() { let d: fn() = $dispose; d(); $crate::runtime::run_disposers(); })?
+    }
+    $crate::export_plugin!(__CordisFnPlugin);
+  };
   ($apply:expr) => { $crate::plugin!((), |()| { let f: fn() -> Result<(), $crate::String> = $apply; f() }); };
-  (raw $config:ty, $apply:expr $(, $dispose:expr)? $(,)?) => {
-    struct __CordisFnPlugin;
-    impl $crate::CordisPlugin for __CordisFnPlugin {
-      type Config = $config;
-      const CONFIG_ENCODING: $crate::ConfigEncoding = $crate::ConfigEncoding::Raw;
-      fn apply(config: Self::Config) -> Result<(), $crate::String> { let f: fn($config) -> Result<(), $crate::String> = $apply; f(config) }
-      $(fn dispose() { let d: fn() = $dispose; d(); $crate::runtime::run_disposers(); })?
-    }
-    $crate::export_plugin!(__CordisFnPlugin);
-  };
-  ($config:ty, $apply:expr $(, $dispose:expr)? $(,)?) => {
-    struct __CordisFnPlugin;
-    impl $crate::CordisPlugin for __CordisFnPlugin {
-      type Config = $config;
-      fn apply(config: Self::Config) -> Result<(), $crate::String> { let f: fn($config) -> Result<(), $crate::String> = $apply; f(config) }
-      $(fn dispose() { let d: fn() = $dispose; d(); $crate::runtime::run_disposers(); })?
-    }
-    $crate::export_plugin!(__CordisFnPlugin);
-  };
+  (raw $config:ty, $apply:expr $(, $dispose:expr)? $(,)?) => { $crate::plugin!(@impl $crate::ConfigEncoding::Raw, $config, $apply $(, $dispose)?); };
+  ($config:ty, $apply:expr $(, $dispose:expr)? $(,)?) => { $crate::plugin!(@impl $crate::ConfigEncoding::Wire, $config, $apply $(, $dispose)?); };
 }

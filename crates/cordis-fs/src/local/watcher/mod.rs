@@ -5,8 +5,10 @@ use super::{
 };
 use crate::{CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher, error::fserr, is_temporary_file};
 use cordis_core::{FastMap as FastHashMap, FastSet as FastHashSet, lock::lock};
+#[cfg(not(target_os = "linux"))]
+use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
 use notify::{
-  Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
+  Event, EventKind,
   event::{ModifyKind as MK, RemoveKind as RK, RenameMode as RM},
 };
 use std::{
@@ -27,8 +29,10 @@ use url::Url;
 
 const MAX_DEBOUNCE_PENDING: usize = 16_384;
 const MAX_KNOWN_DIRS: usize = 16_384;
+const MAX_CANON_CACHE: usize = 4_096;
 const MAX_SEED_DEPTH: usize = 32;
 const SEED_SLICE_DIRS: usize = 32;
+const PRUNE_SLICE_DIRS: usize = 256;
 const HUB_CHANNEL_CAPACITY: usize = 4_096;
 const MAX_OVERFLOW_PATHS: usize = 4_096;
 const MAX_OVERFLOW_DIRS: usize = 1_024;
@@ -215,6 +219,64 @@ impl KnownDirs {
 }
 
 #[derive(Default)]
+struct CanonDirCache {
+  entries: BTreeMap<PathBuf, (PathBuf, u64)>,
+  gq: GenQueue<(u64, PathBuf)>,
+}
+impl CanonDirCache {
+  fn maybe_compact(&mut self) {
+    self.gq.maybe_compact(self.entries.len(), |(seq, p)| self.entries.get(p).is_some_and(|&(_, cur)| cur == *seq));
+  }
+  fn clear(&mut self) {
+    if !self.entries.is_empty() {
+      self.entries.clear();
+      self.gq.queue.clear();
+    }
+  }
+  fn remove_subtree(&mut self, prefix: &Path) {
+    if self.entries.is_empty() {
+      return;
+    }
+    let keys: Vec<PathBuf> = self.entries.range::<Path, _>((Bound::Included(prefix), Bound::Unbounded)).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, _)| k.clone()).collect();
+    if !keys.is_empty() {
+      keys.iter().for_each(|k| _ = self.entries.remove(k));
+      self.maybe_compact();
+    }
+  }
+  fn resolve_dir(&mut self, dir: &Path) -> Option<PathBuf> {
+    if let Some((canon, _)) = self.entries.get(dir) {
+      return Some(canon.clone());
+    }
+    let canon = std::fs::canonicalize(dir).ok()?;
+    let seq = self.gq.next_seq();
+    while self.entries.len() >= MAX_CANON_CACHE {
+      let Some((old_seq, old_p)) = self.gq.queue.pop_front() else { break };
+      if self.entries.get(&old_p).is_some_and(|&(_, cur)| cur == old_seq) {
+        self.entries.remove(&old_p);
+      }
+    }
+    let key = dir.to_path_buf();
+    self.entries.insert(key.clone(), (canon.clone(), seq));
+    self.gq.queue.push_back((seq, key));
+    self.maybe_compact();
+    Some(canon)
+  }
+  fn join_parent(&mut self, p: &Path) -> PathBuf {
+    p.parent().and_then(|par| self.resolve_dir(par)).zip(p.file_name()).map_or_else(|| p.to_path_buf(), |(par, n)| par.join(n))
+  }
+  fn resolve_unconfined(&mut self, p: &Path, is_dir: bool, is_symlink: bool) -> PathBuf {
+    if is_symlink {
+      self.remove_subtree(p);
+      std::fs::canonicalize(p).unwrap_or_else(|_| self.join_parent(p))
+    } else if is_dir {
+      self.resolve_dir(p).unwrap_or_else(|| self.join_parent(p))
+    } else {
+      self.join_parent(p)
+    }
+  }
+}
+
+#[derive(Default)]
 struct DebounceQueue {
   pending: FastHashMap<PathBuf, (WatchEventKind, u64)>,
   gq: GenQueue<(Instant, PathBuf, u64)>,
@@ -353,7 +415,7 @@ impl Subscriber {
     }
     !self.pending_seed.is_empty()
   }
-  fn handle_path(&mut self, p: &Path, idx: usize, ctx: &DispatchCtx<'_>) -> Result<(Option<Instant>, bool), ()> {
+  fn handle_path(&mut self, p: &Path, idx: usize, ctx: &DispatchCtx<'_>, canon_dirs: &mut CanonDirCache) -> Result<(Option<Instant>, bool), ()> {
     let Some(w) = self.alive() else { return Err(()) };
     if if self.is_file {
       p.parent() != Some(self.root.as_path()) || self.target_file.as_deref() != p.file_name()
@@ -386,9 +448,7 @@ impl Subscriber {
     let classified = classify_event_kind(&kind, meta.is_some(), is_dir, was_dir);
     let cp = match &self.conf {
       Some(cs) => cs.resolve_path_buf(p, w.url(), true).ok(),
-      None => pol
-        .is_some()
-        .then(|| std::fs::canonicalize(p).unwrap_or_else(|_| p.parent().and_then(|par| std::fs::canonicalize(par).ok()).zip(p.file_name()).map_or_else(|| p.to_path_buf(), |(par, n)| par.join(n)))),
+      None => pol.is_some().then(|| canon_dirs.resolve_unconfined(p, is_dir, meta.is_some_and(|(_, _, s)| s))),
     };
     let perm_ok = pol.is_none_or(|po| path_url(cp.as_deref().unwrap_or(p), is_dir || classified == Some(WatchEventKind::RemoveDir)).is_ok_and(|u| po.permits(&u, FsPermissionSet::WATCH)));
     if (self.conf.is_some() && cp.is_none()) || !perm_ok {
