@@ -49,7 +49,7 @@ fn cascade_invoke_inner<O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Res
   )
 }
 
-struct CascadeState<L, O, R, F>(pub(super) Arc<[L]>, pub(super) &'static str, pub(super) R, pub(super) Mutex<Option<F>>, pub(super) CascadeCalled, pub(super) std::marker::PhantomData<fn() -> O>);
+struct CascadeState<L, O, R, F>(Arc<[L]>, &'static str, R, Mutex<Option<F>>, CascadeCalled, std::marker::PhantomData<fn() -> O>);
 fn cascade_step<
   L: Send + Sync + 'static,
   O: Send + 'static,
@@ -88,13 +88,13 @@ pub(crate) fn run_cascade<
 }
 
 struct FastCascadeState<P, O, F> {
-  pub(super) snap: Arc<HookSnap>,
-  pub(super) fast: FastCascade<P, O>,
-  pub(super) payload: Arc<P>,
-  pub(super) scope: Option<Scope>,
-  pub(super) name: &'static str,
-  pub(super) inner: Mutex<Option<F>>,
-  pub(super) called: CascadeCalled,
+  snap: Arc<HookSnap>,
+  fast: FastCascade<P, O>,
+  payload: Arc<P>,
+  scope: Option<Scope>,
+  name: &'static str,
+  inner: Mutex<Option<F>>,
+  called: CascadeCalled,
 }
 fn fast_cascade_step_inner<P: Send + Sync + 'static, O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
   state: &Arc<FastCascadeState<P, O, F>>, idx: usize,
@@ -162,7 +162,7 @@ impl Context {
     let scope = &self.inner.scope;
     let mut args = Some((payload, inner));
     let built = EVENT_TLS.with(|tls| {
-      bus.try_fast_snap_tls::<E, _, _>(tls, shard_idx, nh, TRACE_ACTIVE_BIT, None, (), |snap, ()| {
+      bus.try_fast_snap_tls::<E, _>(tls, shard_idx, nh, None, |snap| {
         let fast = snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>()).ok_or(())?;
         let (payload, inner) = args.take().ok_or(())?;
         match fast {
@@ -363,10 +363,10 @@ impl Context {
       let rep = trace_st.and_then(|(st, _)| {
         let mut s = lock(&st);
         let reason = if s.4 || res.is_err() { SkipReason::PriorError } else { SkipReason::PropagationStopped };
-        layers_tail[s.2..].iter().for_each(|(_, e, _)| _ = acc.check_skip::<TRACED, _>(e, payload_tail.as_ref(), Some(reason)));
         let panic_err = res.as_ref().err().map(ToString::to_string);
         std::mem::take(&mut s.0).into_iter().for_each(|(e, tr)| acc.push_called(tr.unwrap_or_else(|| e.to_trace(E::NAME, Duration::ZERO, false, panic_err.clone())), e.clone_fiber_path()));
         std::mem::take(&mut s.1).into_iter().for_each(|(sk, fp)| acc.push_skipped(sk, fp));
+        layers_tail[s.2..].iter().for_each(|(_, e, _)| _ = acc.check_skip::<TRACED, _>(e, payload_tail.as_ref(), Some(reason)));
         acc.stopped_by = s.3;
         acc.finish()
       });

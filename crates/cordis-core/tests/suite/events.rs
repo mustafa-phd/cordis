@@ -6682,9 +6682,9 @@ async fn wave28_wildcard_matching_cursor_cache_invalidation_and_negative_cache()
   ctx.emit::<DotOnly>(&1).unwrap();
   ctx.emit::<SlashTopic>(&1).unwrap();
   let got = log_take(&seen);
-  assert!(got.contains(&"lead:.a".to_owned()));
-  assert!(got.contains(&"trail:a.".to_owned()));
-  assert!(got.contains(&"mid:a..b".to_owned()));
+  assert!(!got.contains(&"lead:.a".to_owned()), "multi-segment wildcard must reject empty leading segment");
+  assert!(!got.contains(&"trail:a.".to_owned()), "multi-segment wildcard must reject empty trailing segment");
+  assert!(!got.contains(&"mid:a..b".to_owned()), "multi-segment wildcard must reject empty middle segment");
   assert!(!got.iter().any(|x| x.starts_with("single:")));
   assert!(!got.iter().any(|x| x.ends_with("svc/auth/done")));
   d_lead_multi.dispose_sync().unwrap();
@@ -9304,4 +9304,285 @@ fn evt_tls_slot_clears_dropped_bus_weak_lease_on_drop_gen_sweep() {
     }
     assert_eq!(dropped_total.load(Ordering::SeqCst), (round + 1) as usize);
   }
+}
+
+#[test]
+fn traced_sync_recursion_depth_propagates_error_and_records_trace() {
+  cordis_core::event_key!(DepthSyncEv => "depth/traced/sync", SyncMode, u64);
+  cordis_core::event_key!(DepthMutEv => "depth/traced/mut", MutSyncMode, u64);
+  cordis_core::event_key!(DepthBailEv => "depth/traced/bail", SyncMode, u64, Option<u64>);
+  cordis_core::event_key!(DepthCollectEv => "depth/traced/collect", SyncMode, u64, u64);
+
+  let root = RootHandle::new();
+  let trace_hit = Arc::new(AtomicUsize::new(0));
+  let hit_sync = Arc::clone(&trace_hit);
+  let r1 = root.context().clone();
+  let _d1 = root
+    .on_default::<DepthSyncEv, _>(move |v| {
+      let rep = r1.emit_traced::<DepthSyncEv>(&(*v + 1));
+      if rep.has_errors() {
+        hit_sync.fetch_add(1, Ordering::SeqCst);
+        assert!(rep.called.iter().any(|t| t.error.as_deref().is_some_and(|e| e.contains("recursion depth"))));
+      }
+      Ok(())
+    })
+    .unwrap();
+  root.set_event_tracing(true);
+  let rep = root.emit_traced::<DepthSyncEv>(&0);
+  assert!(!rep.has_errors());
+  assert!(trace_hit.load(Ordering::SeqCst) >= 1, "emit_traced must report recursion depth error at limit");
+  let recorded = root.event_trace_report();
+  assert!(
+    recorded.dispatches.iter().any(|d| d.event == DepthSyncEv::NAME && d.called.iter().any(|t| t.error.as_deref().is_some_and(|e| e.contains("recursion depth")))),
+    "ambient trace must record depth-limit dispatch for emit_traced"
+  );
+  root.clear_event_trace();
+
+  // emit_mut_traced
+  let mut_hit = Arc::new(AtomicUsize::new(0));
+  let mh = Arc::clone(&mut_hit);
+  let r2 = root.context().clone();
+  let _d2 = root
+    .on_mut_default::<DepthMutEv, _>(move |v, _| {
+      *v += 1;
+      let mut next = *v;
+      let rep = r2.emit_mut_traced::<DepthMutEv>(&mut next);
+      if rep.has_errors() {
+        mh.fetch_add(1, Ordering::SeqCst);
+        assert!(rep.called.iter().any(|t| t.error.as_deref().is_some_and(|e| e.contains("recursion depth"))));
+      }
+      Ok(())
+    })
+    .unwrap();
+  let mut val = 0u64;
+  let _ = root.emit_mut_traced::<DepthMutEv>(&mut val);
+  assert!(mut_hit.load(Ordering::SeqCst) >= 1, "emit_mut_traced must report recursion depth error at limit");
+  let recorded = root.event_trace_report();
+  assert!(
+    recorded.dispatches.iter().any(|d| d.event == DepthMutEv::NAME && d.called.iter().any(|t| t.error.as_deref().is_some_and(|e| e.contains("recursion depth")))),
+    "ambient trace must record depth-limit dispatch for emit_mut_traced"
+  );
+  root.clear_event_trace();
+
+  // bail_traced
+  let bail_hit = Arc::new(AtomicUsize::new(0));
+  let bh = Arc::clone(&bail_hit);
+  let r3 = root.context().clone();
+  let _d3 = root
+    .on_default::<DepthBailEv, _>(move |v| {
+      let (res, rep) = r3.bail_traced::<DepthBailEv, _>(&(*v + 1));
+      if res.is_err() {
+        bh.fetch_add(1, Ordering::SeqCst);
+        assert!(rep.has_errors(), "bail_traced report must include depth-limit error");
+      }
+      Ok(None)
+    })
+    .unwrap();
+  let _ = root.bail_traced::<DepthBailEv, _>(&0);
+  assert!(bail_hit.load(Ordering::SeqCst) >= 1, "bail_traced must return Err and error report at depth limit");
+  let recorded = root.event_trace_report();
+  assert!(
+    recorded.dispatches.iter().any(|d| d.event == DepthBailEv::NAME && d.called.iter().any(|t| t.error.as_deref().is_some_and(|e| e.contains("recursion depth")))),
+    "ambient trace must record depth-limit dispatch for bail_traced"
+  );
+  root.clear_event_trace();
+
+  // emit_collect with ambient tracing
+  let collect_hit = Arc::new(AtomicUsize::new(0));
+  let ch = Arc::clone(&collect_hit);
+  let r4 = root.context().clone();
+  let _d4 = root
+    .on_default::<DepthCollectEv, _>(move |v| {
+      if r4.emit_collect::<DepthCollectEv>(&(*v + 1)).is_err() {
+        ch.fetch_add(1, Ordering::SeqCst);
+      }
+      Ok(*v)
+    })
+    .unwrap();
+  let _ = root.emit_collect::<DepthCollectEv>(&0);
+  assert!(collect_hit.load(Ordering::SeqCst) >= 1, "emit_collect must return Err at depth limit");
+  let recorded = root.event_trace_report();
+  assert!(
+    recorded.dispatches.iter().any(|d| d.event == DepthCollectEv::NAME && d.called.iter().any(|t| t.error.as_deref().is_some_and(|e| e.contains("recursion depth")))),
+    "ambient trace must record depth-limit dispatch for emit_collect"
+  );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn traced_cascade_preserves_priority_order_in_skipped_layers() {
+  cordis_core::event_key!(CascadeSkipOrdEv => "cascade/traced/skip-order", AsyncCascadeMode, u64, u64);
+
+  let root = Context::new();
+  let other_scope = root.with_child_scope();
+
+  // Priority 10: out-of-scope (skipped before priority 20 runs)
+  let _d10 = other_scope
+    .on_cascade_async::<CascadeSkipOrdEv, _>(
+      |v, next| {
+        Box::pin(async move {
+          let r = next().await?;
+          Ok(r + *v)
+        })
+      },
+      EventOptions::priority(10),
+    )
+    .unwrap();
+  // Priority 20: runs and short-circuits without calling next()
+  let _d20 = root.on_cascade_async::<CascadeSkipOrdEv, _>(|v, _next| Box::pin(async move { Ok(*v * 10) }), EventOptions::priority(20)).unwrap();
+  // Priority 30 and 40: unreached trailing layers
+  let _d30 = root.on_cascade_async::<CascadeSkipOrdEv, _>(|v, next| Box::pin(async move { Ok(next().await? + *v) }), EventOptions::priority(30)).unwrap();
+  let _d40 = root.on_cascade_async::<CascadeSkipOrdEv, _>(|v, next| Box::pin(async move { Ok(next().await? + *v) }), EventOptions::priority(40)).unwrap();
+
+  let (res, rep) = root.cascade_async_traced::<CascadeSkipOrdEv, _>(Arc::new(7), || Box::pin(async { Ok(0u64) })).await;
+  assert_eq!(res.unwrap(), 70);
+  assert_eq!(rep.called.len(), 1);
+  assert_eq!(rep.called[0].priority, 20);
+  let skip_prios: Vec<(i32, SkipReason)> = rep.skipped.iter().map(|s| (s.priority, s.reason)).collect();
+  assert_eq!(
+    skip_prios,
+    vec![(10, SkipReason::OutOfScope), (30, SkipReason::PropagationStopped), (40, SkipReason::PropagationStopped)],
+    "skipped layers in traced cascade must preserve priority order"
+  );
+}
+
+#[test]
+fn wildcard_multi_segment_rejects_empty_delimiter_segments() {
+  cordis_core::event_key!(MsLead => ".alpha", SyncMode, u64);
+  cordis_core::event_key!(MsTrail => "alpha.", SyncMode, u64);
+  cordis_core::event_key!(MsMid => "alpha..beta", SyncMode, u64);
+  cordis_core::event_key!(MsSlashEmpty => "svc//done", SyncMode, u64);
+  cordis_core::event_key!(MsValid1 => "x.alpha", SyncMode, u64);
+  cordis_core::event_key!(MsValid2 => "alpha.y", SyncMode, u64);
+  cordis_core::event_key!(MsValid3 => "alpha.x.y.beta", SyncMode, u64);
+  cordis_core::event_key!(MsSlashValid => "svc/auth/done", SyncMode, u64);
+
+  let root = Context::new();
+  let seen = log_new();
+  let (s1, s2, s3, s4) = (Arc::clone(&seen), Arc::clone(&seen), Arc::clone(&seen), Arc::clone(&seen));
+  let _d1 = root.on_pattern_default("**.alpha", move |ev| (s1.lock().unwrap().push(format!("lead:{}", ev.name)), Ok(())).1).unwrap();
+  let _d2 = root.on_pattern_default("alpha.**", move |ev| (s2.lock().unwrap().push(format!("trail:{}", ev.name)), Ok(())).1).unwrap();
+  let _d3 = root.on_pattern_default("alpha.**.beta", move |ev| (s3.lock().unwrap().push(format!("mid:{}", ev.name)), Ok(())).1).unwrap();
+  let _d4 = root.on_pattern_default("svc/**/done", move |ev| (s4.lock().unwrap().push(format!("slash:{}", ev.name)), Ok(())).1).unwrap();
+
+  root.emit::<MsLead>(&1).unwrap();
+  root.emit::<MsTrail>(&1).unwrap();
+  root.emit::<MsMid>(&1).unwrap();
+  root.emit::<MsSlashEmpty>(&1).unwrap();
+  assert!(log_take(&seen).is_empty(), "empty delimiter segments must never match multi-segment wildcards");
+
+  root.emit::<MsValid1>(&1).unwrap();
+  root.emit::<MsValid2>(&1).unwrap();
+  root.emit::<MsValid3>(&1).unwrap();
+  root.emit::<MsSlashValid>(&1).unwrap();
+  let got = log_take(&seen);
+  assert_eq!(got, vec!["lead:x.alpha", "trail:alpha.y", "trail:alpha.x.y.beta", "mid:alpha.x.y.beta", "slash:svc/auth/done"]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn emit_async_parallel_and_parallel_collect_fast_path_semantics() {
+  cordis_core::event_key!(ParFastEv => "par/fast/ev", AsyncMode, u64, u64);
+
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+
+  // Immediately-ready listeners with explicit priorities (lower number first)
+  let h1 = Arc::clone(&hits);
+  let _d1 = root
+    .on_async::<ParFastEv, _, _>(
+      move |v| {
+        h1.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(*v + 10))
+      },
+      EventOptions::priority(10),
+    )
+    .unwrap();
+  let h2 = Arc::clone(&hits);
+  let _d2 = root
+    .on_async::<ParFastEv, _, _>(
+      move |v| {
+        h2.fetch_add(1, Ordering::SeqCst);
+        async move {
+          tokio::task::yield_now().await;
+          Ok(*v + 20)
+        }
+      },
+      EventOptions::priority(20),
+    )
+    .unwrap();
+  let h3 = Arc::clone(&hits);
+  let _d3 = root
+    .on_async::<ParFastEv, _, _>(
+      move |v| {
+        h3.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(*v + 30))
+      },
+      EventOptions::priority(30),
+    )
+    .unwrap();
+
+  // Prime TLS and exercise parallel emit + collect (unbounded and bounded concurrency)
+  root.emit_async_parallel::<ParFastEv>(Arc::new(1), 0).await.unwrap();
+  root.emit_async_parallel::<ParFastEv>(Arc::new(2), 2).await.unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 6);
+
+  let out_unbounded = root.parallel_collect::<ParFastEv>(Arc::new(5), 0).await.unwrap();
+  assert_eq!(out_unbounded, vec![15, 25, 35]);
+
+  let out_bounded = root.parallel_collect::<ParFastEv>(Arc::new(7), 2).await.unwrap();
+  assert_eq!(out_bounded, vec![17, 27, 37]);
+
+  let out_serial = root.serial_collect::<ParFastEv>(Arc::new(3)).await.unwrap();
+  assert_eq!(out_serial, vec![13, 23, 33]);
+
+  // With an unrelated async wildcard active, exact-topic fast path still produces identical results
+  let _dw = root.on_pattern_async_default("unrelated/*", |_| async { Ok(()) }).unwrap();
+  let out_after_wild = root.parallel_collect::<ParFastEv>(Arc::new(9), 0).await.unwrap();
+  assert_eq!(out_after_wild, vec![19, 29, 39]);
+
+  // Error aggregation on fast path
+  let _d_err = root.on_async::<ParFastEv, _, _>(|_| std::future::ready(Err(CoreError::custom("par-boom"))), EventOptions::priority(40)).unwrap();
+  let err = root.emit_async_parallel::<ParFastEv>(Arc::new(1), 0).await.unwrap_err();
+  assert!(err.to_string().contains("par-boom"));
+}
+
+#[test]
+fn sync_emit_rotating_topics_and_unrelated_wildcard_stay_correct() {
+  macro_rules! def_rot {
+    ($($name:ident => $lit:literal),+ $(,)?) => { $(cordis_core::event_key!($name => $lit, SyncMode, u64);)+ };
+  }
+  def_rot!(
+    Rot0 => "rot/0", Rot1 => "rot/1", Rot2 => "rot/2", Rot3 => "rot/3",
+    Rot4 => "rot/4", Rot5 => "rot/5", Rot6 => "rot/6", Rot7 => "rot/7",
+    Rot8 => "rot/8", Rot9 => "rot/9", Rot10 => "rot/10", Rot11 => "rot/11",
+    Rot12 => "rot/12", Rot13 => "rot/13", Rot14 => "rot/14", Rot15 => "rot/15",
+    Rot16 => "rot/16", Rot17 => "rot/17", Rot18 => "rot/18", Rot19 => "rot/19",
+  );
+
+  let root = Context::new();
+  let total = Arc::new(AtomicUsize::new(0));
+  let mut _disps = Vec::new();
+  macro_rules! reg_rot {
+    ($($t:ident),+ $(,)?) => { $(
+      let tc = Arc::clone(&total);
+      _disps.push(root.on_default::<$t, _>(move |v| { tc.fetch_add(*v as usize, Ordering::Relaxed); Ok(()) }).unwrap());
+    )+ };
+  }
+  reg_rot!(Rot0, Rot1, Rot2, Rot3, Rot4, Rot5, Rot6, Rot7, Rot8, Rot9, Rot10, Rot11, Rot12, Rot13, Rot14, Rot15, Rot16, Rot17, Rot18, Rot19);
+
+  // Register an unrelated sync wildcard; exact topics must remain fast and accurate.
+  let wild_hits = Arc::new(AtomicUsize::new(0));
+  let wh = Arc::clone(&wild_hits);
+  let _dw = root
+    .on_pattern_default("other/*", move |_| {
+      wh.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+
+  for _ in 0..4 {
+    macro_rules! emit_rot { ($($t:ident),+ $(,)?) => { $(root.emit::<$t>(&1).unwrap();)+ }; }
+    emit_rot!(Rot0, Rot1, Rot2, Rot3, Rot4, Rot5, Rot6, Rot7, Rot8, Rot9, Rot10, Rot11, Rot12, Rot13, Rot14, Rot15, Rot16, Rot17, Rot18, Rot19);
+  }
+  assert_eq!(total.load(Ordering::Relaxed), 80);
+  assert_eq!(wild_hits.load(Ordering::Relaxed), 0);
 }
