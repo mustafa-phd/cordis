@@ -293,10 +293,10 @@ impl HostRuleTable {
       Self::Small(a) => {
         let start = a.buf.len() as u32;
         if lowercase {
-          a.buf.extend(key.bytes().map(|b| b.to_ascii_lowercase() as char))
+          a.buf.extend(key.bytes().map(|b| b.to_ascii_lowercase() as char));
         } else {
-          a.buf.push_str(key)
-        };
+          a.buf.push_str(key);
+        }
         let idx = a.entries.len();
         a.entries.push((start, a.buf.len() as u32, SchemePortRules::default()));
         &mut a.entries[idx].2

@@ -2165,17 +2165,17 @@ async fn http_stream_deadline_reaper_wakes_on_shorter_deadline_and_restores_quot
   let caller = WasmRpcCallerContext::for_plugin(77, Arc::new(HashSet::new()), &limits).with_allowed_outbound_hosts(Arc::new(OutboundHostMatcher::compile([origin.as_str()]).unwrap()));
 
   // 1. Open a download stream with 20s timeout (slot 1/2).
-  let dl_req = HttpStreamOpenRequest { url: format!("http://{addr}/dl"), method: "GET".into(), headers: vec![], body: vec![], timeout_ms: Some(20_000) };
+  let dl_req = HttpStreamOpenRequest { url: format!("http://{addr}/dl"), method: "GET".into(), headers: Default::default(), body: vec![], timeout_ms: Some(20_000) };
   let dl_raw = svc.call_with_context(&caller, "stream_open", encode_postcard(&dl_req).unwrap()).await.unwrap();
   let _dl: HttpStreamOpenResponse = decode_postcard(&dl_raw).unwrap();
 
   // 2. Open an upload stream with a SHORTER 2s timeout (slot 2/2) -> must wake background reaper earlier!
-  let up_req = HttpStreamRequestOpenRequest { url: format!("http://{addr}/up"), method: "POST".into(), headers: vec![], timeout_ms: Some(2_000) };
+  let up_req = HttpStreamRequestOpenRequest { url: format!("http://{addr}/up"), method: "POST".into(), headers: Default::default(), timeout_ms: Some(2_000) };
   let up_raw = svc.call_with_context(&caller, "stream_request_open", encode_postcard(&up_req).unwrap()).await.unwrap();
   let _up: HttpStreamRequestOpenResponse = decode_postcard(&up_raw).unwrap();
 
   // Quota is now full (2/2): a buffered request must fail with stream limit exceeded.
-  let blocked_req = HttpRpcRequest { url: format!("http://{addr}/ok"), method: "GET".into(), headers: vec![], body: vec![], timeout_ms: Some(5_000) };
+  let blocked_req = HttpRpcRequest { url: format!("http://{addr}/ok"), method: "GET".into(), headers: Default::default(), body: vec![], timeout_ms: Some(5_000) };
   let err = svc.call_with_context(&caller, "request", encode_postcard(&blocked_req).unwrap()).await.unwrap_err();
   assert!(err.contains("stream limit exceeded"), "expected quota error when 2/2 streams open, got: {err}");
 

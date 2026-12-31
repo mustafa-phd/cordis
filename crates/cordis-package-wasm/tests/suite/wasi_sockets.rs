@@ -20,6 +20,162 @@ fn e2e_cfg(service_name: &str) -> WasmPluginConfig {
   WasmPluginConfig::from_value(&E2eConfig { service_name: service_name.to_owned(), ..Default::default() }).unwrap()
 }
 
+const WAT_SOCKETS_NETWORK_MINIMAL: &str = r#"
+      (import "wasi:sockets/network@0.2.0" (instance $net
+        (export "network" (type (sub resource)))
+      ))
+      (alias export $net "network" (type $network))"#;
+
+const WAT_SOCKETS_NETWORK: &str = r#"
+      (import "wasi:sockets/network@0.2.0" (instance $net
+        (export "network" (type (sub resource)))
+        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
+        (export "error-code" (type (eq $net_err_def)))
+        (type $af_def (enum "ipv4" "ipv6"))
+        (export "ip-address-family" (type (eq $af_def)))
+        (type $v4_def (tuple u8 u8 u8 u8))
+        (type $v6_def (tuple u16 u16 u16 u16 u16 u16 u16 u16))
+        (type $ip_def (variant (case "ipv4" $v4_def) (case "ipv6" $v6_def)))
+        (export "ip-address" (type (eq $ip_def)))
+        (type $v4sa_def (record (field "port" u16) (field "address" $v4_def)))
+        (export "ipv4-socket-address" (type $v4sa (eq $v4sa_def)))
+        (type $v6sa_def (record (field "port" u16) (field "flow-info" u32) (field "address" $v6_def) (field "scope-id" u32)))
+        (export "ipv6-socket-address" (type $v6sa (eq $v6sa_def)))
+        (type $ipsa_def (variant (case "ipv4" $v4sa) (case "ipv6" $v6sa)))
+        (export "ip-socket-address" (type (eq $ipsa_def)))
+      ))
+      (alias export $net "network" (type $network))
+      (alias export $net "error-code" (type $net_err))
+      (alias export $net "ip-address-family" (type $af))
+      (alias export $net "ip-address" (type $ip_addr))
+      (alias export $net "ip-socket-address" (type $ipsa))"#;
+
+const WAT_SOCKETS_INSTANCE_NETWORK: &str = r#"
+      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
+        (alias outer 1 $network (type $nw))
+        (export "instance-network" (func (result (own $nw))))
+      ))"#;
+
+const WAT_SOCKETS_TCP_CREATE: &str = r#"
+      (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
+        (alias outer 1 $af (type $taf))
+        (alias outer 1 $tcp_sock (type $tcs))
+        (alias outer 1 $net_err (type $tcerr))
+        (export "create-tcp-socket" (func (param "address-family" $taf) (result (result (own $tcs) (error $tcerr)))))
+      ))"#;
+
+const WAT_SOCKETS_UDP_CREATE: &str = r#"
+      (import "wasi:sockets/udp-create-socket@0.2.0" (instance $uc
+        (alias outer 1 $af (type $uaf))
+        (alias outer 1 $udp_sock (type $ucs))
+        (alias outer 1 $net_err (type $ucerr))
+        (export "create-udp-socket" (func (param "address-family" $uaf) (result (result (own $ucs) (error $ucerr)))))
+      ))"#;
+
+fn wat_sockets_tcp(with_pollable: bool, with_streams: bool, methods: &[&str]) -> String {
+  let mut body = String::new();
+  if with_pollable {
+    body.push_str("        (alias outer 1 $pollable (type $tp))\n");
+  }
+  if with_streams {
+    body.push_str("        (alias outer 1 $in_stream (type $tin))\n        (alias outer 1 $out_stream (type $tout))\n");
+  }
+  if !methods.is_empty() {
+    body.push_str("        (alias outer 1 $network (type $tnw))\n        (alias outer 1 $net_err (type $terr))\n        (alias outer 1 $ipsa (type $tipsa))\n");
+  }
+  body.push_str("        (export \"tcp-socket\" (type $ts (sub resource)))\n");
+  for &m in methods {
+    let decl = match m {
+      "start-bind" => {
+        r#"        (export "[method]tcp-socket.start-bind" (func (param "self" (borrow $ts)) (param "network" (borrow $tnw)) (param "local-address" $tipsa) (result (result (error $terr)))))"#
+      }
+      "finish-bind" => r#"        (export "[method]tcp-socket.finish-bind" (func (param "self" (borrow $ts)) (result (result (error $terr)))))"#,
+      "start-connect" => {
+        r#"        (export "[method]tcp-socket.start-connect" (func (param "self" (borrow $ts)) (param "network" (borrow $tnw)) (param "remote-address" $tipsa) (result (result (error $terr)))))"#
+      }
+      "finish-connect" => r#"        (export "[method]tcp-socket.finish-connect" (func (param "self" (borrow $ts)) (result (result (tuple (own $tin) (own $tout)) (error $terr)))))"#,
+      "start-listen" => r#"        (export "[method]tcp-socket.start-listen" (func (param "self" (borrow $ts)) (result (result (error $terr)))))"#,
+      "finish-listen" => r#"        (export "[method]tcp-socket.finish-listen" (func (param "self" (borrow $ts)) (result (result (error $terr)))))"#,
+      "accept" => r#"        (export "[method]tcp-socket.accept" (func (param "self" (borrow $ts)) (result (result (tuple (own $ts) (own $tin) (own $tout)) (error $terr)))))"#,
+      "local-address" => r#"        (export "[method]tcp-socket.local-address" (func (param "self" (borrow $ts)) (result (result $tipsa (error $terr)))))"#,
+      "subscribe" => r#"        (export "[method]tcp-socket.subscribe" (func (param "self" (borrow $ts)) (result (own $tp))))"#,
+      other => panic!("unknown tcp method: {other}"),
+    };
+    body.push_str(decl);
+    body.push('\n');
+  }
+  format!(
+    r#"      (import "wasi:sockets/tcp@0.2.0" (instance $tcp
+{body}      ))
+      (alias export $tcp "tcp-socket" (type $tcp_sock)){WAT_SOCKETS_TCP_CREATE}"#
+  )
+}
+
+fn wat_sockets_udp(with_pollable: bool, methods: &[&str]) -> String {
+  let mut body = String::new();
+  if with_pollable {
+    body.push_str("        (alias outer 1 $pollable (type $up))\n");
+  }
+  body.push_str("        (alias outer 1 $network (type $unw))\n        (alias outer 1 $net_err (type $uerr))\n        (alias outer 1 $ipsa (type $uipsa))\n");
+  if methods.contains(&"receive") {
+    body
+      .push_str("        (type $in_dg_rec_def (record (field \"data\" (list u8)) (field \"remote-address\" $uipsa)))\n        (export \"incoming-datagram\" (type $in_dg_rec (eq $in_dg_rec_def)))\n");
+  }
+  if methods.contains(&"send") {
+    body.push_str(
+      "        (type $out_dg_rec_def (record (field \"data\" (list u8)) (field \"remote-address\" (option $uipsa))))\n        (export \"outgoing-datagram\" (type $out_dg_rec (eq $out_dg_rec_def)))\n",
+    );
+  }
+  body.push_str("        (export \"udp-socket\" (type $us (sub resource)))\n        (export \"incoming-datagram-stream\" (type $in_dg (sub resource)))\n        (export \"outgoing-datagram-stream\" (type $out_dg (sub resource)))\n");
+  for &m in methods {
+    let decl = match m {
+      "start-bind" => {
+        r#"        (export "[method]udp-socket.start-bind" (func (param "self" (borrow $us)) (param "network" (borrow $unw)) (param "local-address" $uipsa) (result (result (error $uerr)))))"#
+      }
+      "finish-bind" => r#"        (export "[method]udp-socket.finish-bind" (func (param "self" (borrow $us)) (result (result (error $uerr)))))"#,
+      "stream" => {
+        r#"        (export "[method]udp-socket.stream" (func (param "self" (borrow $us)) (param "remote-address" (option $uipsa)) (result (result (tuple (own $in_dg) (own $out_dg)) (error $uerr)))))"#
+      }
+      "subscribe" => r#"        (export "[method]udp-socket.subscribe" (func (param "self" (borrow $us)) (result (own $up))))"#,
+      "in-subscribe" => r#"        (export "[method]incoming-datagram-stream.subscribe" (func (param "self" (borrow $in_dg)) (result (own $up))))"#,
+      "out-subscribe" => r#"        (export "[method]outgoing-datagram-stream.subscribe" (func (param "self" (borrow $out_dg)) (result (own $up))))"#,
+      "check-send" => r#"        (export "[method]outgoing-datagram-stream.check-send" (func (param "self" (borrow $out_dg)) (result (result u64 (error $uerr)))))"#,
+      "send" => r#"        (export "[method]outgoing-datagram-stream.send" (func (param "self" (borrow $out_dg)) (param "datagrams" (list $out_dg_rec)) (result (result u64 (error $uerr)))))"#,
+      "receive" => r#"        (export "[method]incoming-datagram-stream.receive" (func (param "self" (borrow $in_dg)) (param "max-results" u64) (result (result (list $in_dg_rec) (error $uerr)))))"#,
+      other => panic!("unknown udp method: {other}"),
+    };
+    body.push_str(decl);
+    body.push('\n');
+  }
+  format!(
+    r#"      (import "wasi:sockets/udp@0.2.0" (instance $udp
+{body}      ))
+      (alias export $udp "udp-socket" (type $udp_sock)){WAT_SOCKETS_UDP_CREATE}"#
+  )
+}
+
+fn wat_sockets_ip_name_lookup(with_pollable: bool, with_resolve_next: bool) -> String {
+  let mut body = String::from("        (alias outer 1 $network (type $dnw))\n        (alias outer 1 $net_err (type $derr))\n");
+  if with_resolve_next {
+    body.push_str("        (alias outer 1 $ip_addr (type $dip))\n");
+  }
+  if with_pollable {
+    body.push_str("        (alias outer 1 $pollable (type $dp))\n");
+  }
+  body.push_str("        (export \"resolve-address-stream\" (type $ras (sub resource)))\n");
+  body.push_str("        (export \"resolve-addresses\" (func (param \"network\" (borrow $dnw)) (param \"name\" string) (result (result (own $ras) (error $derr)))))\n");
+  if with_resolve_next {
+    body.push_str("        (export \"[method]resolve-address-stream.resolve-next-address\" (func (param \"self\" (borrow $ras)) (result (result (option $dip) (error $derr)))))\n");
+  }
+  if with_pollable {
+    body.push_str("        (export \"[method]resolve-address-stream.subscribe\" (func (param \"self\" (borrow $ras)) (result (own $dp))))\n");
+  }
+  format!(
+    r#"      (import "wasi:sockets/ip-name-lookup@0.2.0" (instance $dns
+{body}      ))"#
+  )
+}
+
 #[test]
 fn wasi_socket_policy_validation_clamping_and_canonical_digest() {
   // Default policy and resource limits are strictly deny-by-default.
@@ -290,24 +446,11 @@ async fn wasi_sockets_per_invocation_cleanup_reclaims_leaked_sockets() {
   // Component creates 3 TCP sockets per invocation and never drops them.
   // With max_wasi_resources = 10 and 6 pooled invocations (18 total sockets), per-invocation cleanup must reclaim them.
   let mem_mod = mem_mod_wat(1, 4096, "");
+  let tcp_imports = wat_sockets_tcp(false, false, &[]);
   let leak_wat = format!(
     r#"
-    (component
-      (type $af_ty (enum "ipv4" "ipv6"))
-      (type $ec_ty (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
-      (import "wasi:sockets/network@0.2.0" (instance $net
-        (export "ip-address-family" (type $af (eq $af_ty)))
-        (export "error-code" (type $ec (eq $ec_ty)))
-      ))
-      (alias export $net "ip-address-family" (type $ip_af))
-      (alias export $net "error-code" (type $err_code))
-      (import "wasi:sockets/tcp@0.2.0" (instance $tcp
-        (export "tcp-socket" (type $sock (sub resource)))
-      ))
-      (alias export $tcp "tcp-socket" (type $tcp_sock))
-      (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
-        (export "create-tcp-socket" (func (param "address-family" $ip_af) (result (result (own $tcp_sock) (error $err_code)))))
-      ))
+    (component{WAT_SOCKETS_NETWORK}
+{tcp_imports}
       {mem_mod}
       (alias export $tc "create-tcp-socket" (func $create_fn))
       (core func $f_create (canon lower (func $create_fn) (memory $memory)))
@@ -356,81 +499,19 @@ async fn wasi_sockets_per_invocation_cleanup_reclaims_active_child_handles() {
   //    and max_concurrent_instances = 1, running 6 pooled invocations (72 handles total) must reclaim
   //    every child and parent cleanly without HasChildren errors or ResourceTable exhaustion.
   let mem_mod = mem_mod_wat(1, 4096, r#"(data (i32.const 512) "localhost")"#);
+  let tcp_imports = wat_sockets_tcp(true, false, &["subscribe"]);
+  let udp_imports = wat_sockets_udp(true, &["start-bind", "finish-bind", "stream", "subscribe", "in-subscribe", "out-subscribe"]);
+  let dns_imports = wat_sockets_ip_name_lookup(true, false);
   let leak_children_wat = format!(
     r#"
     (component
       (import "wasi:io/poll@0.2.0" (instance $poll
         (export "pollable" (type $pollable (sub resource)))
       ))
-      (alias export $poll "pollable" (type $pollable_ty))
-      (type $af_ty (enum "ipv4" "ipv6"))
-      (type $ec_ty (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
-      (type $ipv4_addr (tuple u8 u8 u8 u8))
-      (type $ipv6_addr (tuple u16 u16 u16 u16 u16 u16 u16 u16))
-      (import "wasi:sockets/network@0.2.0" (instance $net
-        (export "network" (type $network (sub resource)))
-        (export "ip-address-family" (type $af (eq $af_ty)))
-        (export "error-code" (type $ec (eq $ec_ty)))
-        (export "ipv4-address" (type $v4 (eq $ipv4_addr)))
-        (export "ipv6-address" (type $v6 (eq $ipv6_addr)))
-        (type $v4_sa_ty (record (field "port" u16) (field "address" $v4)))
-        (export "ipv4-socket-address" (type $v4_sa (eq $v4_sa_ty)))
-        (type $v6_sa_ty (record (field "port" u16) (field "flow-info" u32) (field "address" $v6) (field "scope-id" u32)))
-        (export "ipv6-socket-address" (type $v6_sa (eq $v6_sa_ty)))
-        (type $ip_sa_ty (variant (case "ipv4" $v4_sa) (case "ipv6" $v6_sa)))
-        (export "ip-socket-address" (type $isa (eq $ip_sa_ty)))
-      ))
-      (alias export $net "network" (type $net_ty))
-      (alias export $net "ip-address-family" (type $ip_af))
-      (alias export $net "error-code" (type $err_code))
-      (alias export $net "ip-socket-address" (type $sock_addr))
-      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
-        (export "network" (type $inet_net (eq $net_ty)))
-        (export "instance-network" (func (result (own $inet_net))))
-      ))
-      (import "wasi:sockets/tcp@0.2.0" (instance $tcp
-        (export "pollable" (type $tcp_poll (eq $pollable_ty)))
-        (export "tcp-socket" (type $sock (sub resource)))
-        (export "[method]tcp-socket.subscribe" (func (param "self" (borrow $sock)) (result (own $tcp_poll))))
-      ))
-      (alias export $tcp "tcp-socket" (type $tcp_sock))
-      (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
-        (export "network" (type $tc_net (eq $net_ty)))
-        (export "ip-address-family" (type $tc_af (eq $ip_af)))
-        (export "error-code" (type $tc_ec (eq $err_code)))
-        (export "tcp-socket" (type $tc_sock (eq $tcp_sock)))
-        (export "create-tcp-socket" (func (param "address-family" $tc_af) (result (result (own $tc_sock) (error $tc_ec)))))
-      ))
-      (import "wasi:sockets/udp@0.2.0" (instance $udp
-        (export "pollable" (type $udp_poll (eq $pollable_ty)))
-        (export "network" (type $udp_net (eq $net_ty)))
-        (export "error-code" (type $udp_ec (eq $err_code)))
-        (export "ip-socket-address" (type $udp_sa (eq $sock_addr)))
-        (export "udp-socket" (type $usock (sub resource)))
-        (export "incoming-datagram-stream" (type $in_dg (sub resource)))
-        (export "outgoing-datagram-stream" (type $out_dg (sub resource)))
-        (export "[method]udp-socket.start-bind" (func (param "self" (borrow $usock)) (param "network" (borrow $udp_net)) (param "local-address" $udp_sa) (result (result (error $udp_ec)))))
-        (export "[method]udp-socket.finish-bind" (func (param "self" (borrow $usock)) (result (result (error $udp_ec)))))
-        (export "[method]udp-socket.stream" (func (param "self" (borrow $usock)) (param "remote-address" (option $udp_sa)) (result (result (tuple (own $in_dg) (own $out_dg)) (error $udp_ec)))))
-        (export "[method]udp-socket.subscribe" (func (param "self" (borrow $usock)) (result (own $udp_poll))))
-        (export "[method]incoming-datagram-stream.subscribe" (func (param "self" (borrow $in_dg)) (result (own $udp_poll))))
-        (export "[method]outgoing-datagram-stream.subscribe" (func (param "self" (borrow $out_dg)) (result (own $udp_poll))))
-      ))
-      (alias export $udp "udp-socket" (type $udp_sock))
-      (import "wasi:sockets/udp-create-socket@0.2.0" (instance $uc
-        (export "ip-address-family" (type $uc_af (eq $ip_af)))
-        (export "error-code" (type $uc_ec (eq $err_code)))
-        (export "udp-socket" (type $uc_sock (eq $udp_sock)))
-        (export "create-udp-socket" (func (param "address-family" $uc_af) (result (result (own $uc_sock) (error $uc_ec)))))
-      ))
-      (import "wasi:sockets/ip-name-lookup@0.2.0" (instance $dns
-        (export "pollable" (type $dns_poll (eq $pollable_ty)))
-        (export "network" (type $dns_net (eq $net_ty)))
-        (export "error-code" (type $dns_ec (eq $err_code)))
-        (export "resolve-address-stream" (type $ras (sub resource)))
-        (export "resolve-addresses" (func (param "network" (borrow $dns_net)) (param "name" string) (result (result (own $ras) (error $dns_ec)))))
-        (export "[method]resolve-address-stream.subscribe" (func (param "self" (borrow $ras)) (result (own $dns_poll))))
-      ))
+      (alias export $poll "pollable" (type $pollable)){WAT_SOCKETS_NETWORK}{WAT_SOCKETS_INSTANCE_NETWORK}
+{tcp_imports}
+{udp_imports}
+{dns_imports}
       {mem_mod}
       (alias export $inet "instance-network" (func $inet_fn))
       (alias export $tc "create-tcp-socket" (func $tc_fn))
@@ -630,6 +711,7 @@ async fn wasi_borrowed_wrappers_enforce_budgets_and_caps_before_allocation() {
 
   // 1. Poll count cap, blocking-write-and-flush cap, and DNS hostname length/policy checks on borrowed slices.
   let mem_mod = mem_mod_wat(2, 65536, r#"(data (i32.const 512) "evil.example")"#);
+  let dns_imports = wat_sockets_ip_name_lookup(false, false);
   let poll_stream_dns_wat = format!(
     r#"
     (component
@@ -659,24 +741,8 @@ async fn wasi_borrowed_wrappers_enforce_budgets_and_caps_before_allocation() {
         (alias outer 1 $out_stream (type $os))
         (export "get-stdout" (func (result (own $os))))
       ))
-      (import "wasi:sockets/network@0.2.0" (instance $net
-        (export "network" (type (sub resource)))
-        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
-        (export "error-code" (type (eq $net_err_def)))
-      ))
-      (alias export $net "network" (type $network))
-      (alias export $net "error-code" (type $net_err))
-      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
-        (alias outer 1 $network (type $nw))
-        (export "instance-network" (func (result (own $nw))))
-      ))
-      (import "wasi:sockets/ip-name-lookup@0.2.0" (instance $dns
-        (alias outer 1 $network (type $dnw))
-        (alias outer 1 $net_err (type $derr))
-        (export "resolve-address-stream" (type (sub resource)))
-        (alias outer 0 2 (type $res_stream))
-        (export "resolve-addresses" (func (param "network" (borrow $dnw)) (param "name" string) (result (result (own $res_stream) (error $derr)))))
-      ))
+      {WAT_SOCKETS_NETWORK}{WAT_SOCKETS_INSTANCE_NETWORK}
+      {dns_imports}
       {mem_mod}
       (alias export $poll "poll" (func $poll_fn))
       (alias export $clk "subscribe-duration" (func $sub_dur_fn))
@@ -793,52 +859,11 @@ async fn wasi_borrowed_wrappers_enforce_budgets_and_caps_before_allocation() {
   let peer_port = peer.local_addr().unwrap().port();
   let peer_addr = peer.local_addr().unwrap().to_string();
   let mem_mod = mem_mod_wat(2, 65536, "");
+  let udp_imports = wat_sockets_udp(false, &["start-bind", "finish-bind", "stream", "check-send", "send"]);
   let udp_alias_wat = format!(
     r#"
-    (component
-      (import "wasi:sockets/network@0.2.0" (instance $net
-        (export "network" (type (sub resource)))
-        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
-        (export "error-code" (type (eq $net_err_def)))
-        (type $af_def (enum "ipv4" "ipv6"))
-        (export "ip-address-family" (type (eq $af_def)))
-        (type $v4sa_def (record (field "port" u16) (field "address" (tuple u8 u8 u8 u8))))
-        (export "ipv4-socket-address" (type $v4sa (eq $v4sa_def)))
-        (type $v6sa_def (record (field "port" u16) (field "flow-info" u32) (field "address" (tuple u16 u16 u16 u16 u16 u16 u16 u16)) (field "scope-id" u32)))
-        (export "ipv6-socket-address" (type $v6sa (eq $v6sa_def)))
-        (type $ipsa_def (variant (case "ipv4" $v4sa) (case "ipv6" $v6sa)))
-        (export "ip-socket-address" (type (eq $ipsa_def)))
-      ))
-      (alias export $net "network" (type $network))
-      (alias export $net "error-code" (type $net_err))
-      (alias export $net "ip-address-family" (type $af))
-      (alias export $net "ip-socket-address" (type $ipsa))
-      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
-        (alias outer 1 $network (type $nw))
-        (export "instance-network" (func (result (own $nw))))
-      ))
-      (import "wasi:sockets/udp@0.2.0" (instance $udp
-        (alias outer 1 $network (type $unw))
-        (alias outer 1 $net_err (type $uerr))
-        (alias outer 1 $ipsa (type $uipsa))
-        (type $out_dg_rec_def (record (field "data" (list u8)) (field "remote-address" (option $uipsa))))
-        (export "outgoing-datagram" (type $out_dg_rec (eq $out_dg_rec_def)))
-        (export "udp-socket" (type $udp_sock (sub resource)))
-        (export "incoming-datagram-stream" (type $in_dg (sub resource)))
-        (export "outgoing-datagram-stream" (type $out_dg (sub resource)))
-        (export "[method]udp-socket.start-bind" (func (param "self" (borrow $udp_sock)) (param "network" (borrow $unw)) (param "local-address" $uipsa) (result (result (error $uerr)))))
-        (export "[method]udp-socket.finish-bind" (func (param "self" (borrow $udp_sock)) (result (result (error $uerr)))))
-        (export "[method]udp-socket.stream" (func (param "self" (borrow $udp_sock)) (param "remote-address" (option $uipsa)) (result (result (tuple (own $in_dg) (own $out_dg)) (error $uerr)))))
-        (export "[method]outgoing-datagram-stream.check-send" (func (param "self" (borrow $out_dg)) (result (result u64 (error $uerr)))))
-        (export "[method]outgoing-datagram-stream.send" (func (param "self" (borrow $out_dg)) (param "datagrams" (list $out_dg_rec)) (result (result u64 (error $uerr)))))
-      ))
-      (alias export $udp "udp-socket" (type $udp_sock))
-      (import "wasi:sockets/udp-create-socket@0.2.0" (instance $uc
-        (alias outer 1 $af (type $uaf))
-        (alias outer 1 $udp_sock (type $us))
-        (alias outer 1 $net_err (type $ucerr))
-        (export "create-udp-socket" (func (param "address-family" $uaf) (result (result (own $us) (error $ucerr)))))
-      ))
+    (component{WAT_SOCKETS_NETWORK}{WAT_SOCKETS_INSTANCE_NETWORK}
+{udp_imports}
       {mem_mod}
       (alias export $inet "instance-network" (func $inet_fn))
       (alias export $uc "create-udp-socket" (func $uc_fn))
@@ -971,15 +996,7 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
       (import "wasi:cli/stderr@0.2.0" (instance $stderr
         (alias outer 1 $out_stream (type $es))
         (export "get-stderr" (func (result (own $es))))
-      ))
-      (import "wasi:sockets/network@0.2.0" (instance $net
-        (export "network" (type (sub resource)))
-      ))
-      (alias export $net "network" (type $network))
-      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
-        (alias outer 1 $network (type $nw))
-        (export "instance-network" (func (result (own $nw))))
-      ))
+      )){WAT_SOCKETS_NETWORK_MINIMAL}{WAT_SOCKETS_INSTANCE_NETWORK}
       {mem_mod}
       (alias export $stdin "get-stdin" (func $stdin_fn))
       (alias export $stdout "get-stdout" (func $stdout_fn))
@@ -1107,15 +1124,7 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
       (import "wasi:cli/stdout@0.2.0" (instance $stdout
         (alias outer 1 $out_stream (type $os))
         (export "get-stdout" (func (result (own $os))))
-      ))
-      (import "wasi:sockets/network@0.2.0" (instance $net
-        (export "network" (type (sub resource)))
-      ))
-      (alias export $net "network" (type $network))
-      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
-        (alias outer 1 $network (type $nw))
-        (export "instance-network" (func (result (own $nw))))
-      ))
+      )){WAT_SOCKETS_NETWORK_MINIMAL}{WAT_SOCKETS_INSTANCE_NETWORK}
       {mem_mod}
       (alias export $stdout "get-stdout" (func $stdout_fn))
       (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $bwf_fn))
@@ -1311,6 +1320,7 @@ async fn wasi_sockets_outbound_tcp_ephemeral_bind_works_without_bind_allowlist()
   // 's': IPv4 start-bind(0.0.0.0:0) + finish-bind + start-listen -> Err(AccessDenied=1)
   // 'n': IPv4 start-bind(0.0.0.0:0) -> Err(AccessDenied=1) (used when allowed_socket_addrs is empty)
   let mem_mod = mem_mod_wat(1, 4096, "");
+  let tcp_imports = wat_sockets_tcp(true, true, &["start-bind", "finish-bind", "start-connect", "finish-connect", "start-listen", "subscribe"]);
   let tcp_ephemeral_wat = format!(
     r#"
     (component
@@ -1325,49 +1335,8 @@ async fn wasi_sockets_outbound_tcp_ephemeral_bind_works_without_bind_allowlist()
       ))
       (alias export $streams "input-stream" (type $in_stream))
       (alias export $streams "output-stream" (type $out_stream))
-      (import "wasi:sockets/network@0.2.0" (instance $net
-        (export "network" (type (sub resource)))
-        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
-        (export "error-code" (type (eq $net_err_def)))
-        (type $af_def (enum "ipv4" "ipv6"))
-        (export "ip-address-family" (type (eq $af_def)))
-        (type $v4sa_def (record (field "port" u16) (field "address" (tuple u8 u8 u8 u8))))
-        (export "ipv4-socket-address" (type $v4sa (eq $v4sa_def)))
-        (type $v6sa_def (record (field "port" u16) (field "flow-info" u32) (field "address" (tuple u16 u16 u16 u16 u16 u16 u16 u16)) (field "scope-id" u32)))
-        (export "ipv6-socket-address" (type $v6sa (eq $v6sa_def)))
-        (type $ipsa_def (variant (case "ipv4" $v4sa) (case "ipv6" $v6sa)))
-        (export "ip-socket-address" (type (eq $ipsa_def)))
-      ))
-      (alias export $net "network" (type $network))
-      (alias export $net "error-code" (type $net_err))
-      (alias export $net "ip-address-family" (type $af))
-      (alias export $net "ip-socket-address" (type $ipsa))
-      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
-        (alias outer 1 $network (type $nw))
-        (export "instance-network" (func (result (own $nw))))
-      ))
-      (import "wasi:sockets/tcp@0.2.0" (instance $tcp
-        (alias outer 1 $pollable (type $tp))
-        (alias outer 1 $in_stream (type $tis))
-        (alias outer 1 $out_stream (type $tos))
-        (alias outer 1 $network (type $tnw))
-        (alias outer 1 $net_err (type $terr))
-        (alias outer 1 $ipsa (type $tipsa))
-        (export "tcp-socket" (type $ts (sub resource)))
-        (export "[method]tcp-socket.start-bind" (func (param "self" (borrow $ts)) (param "network" (borrow $tnw)) (param "local-address" $tipsa) (result (result (error $terr)))))
-        (export "[method]tcp-socket.finish-bind" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
-        (export "[method]tcp-socket.start-connect" (func (param "self" (borrow $ts)) (param "network" (borrow $tnw)) (param "remote-address" $tipsa) (result (result (error $terr)))))
-        (export "[method]tcp-socket.finish-connect" (func (param "self" (borrow $ts)) (result (result (tuple (own $tis) (own $tos)) (error $terr)))))
-        (export "[method]tcp-socket.start-listen" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
-        (export "[method]tcp-socket.subscribe" (func (param "self" (borrow $ts)) (result (own $tp))))
-      ))
-      (alias export $tcp "tcp-socket" (type $tcp_sock))
-      (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
-        (alias outer 1 $af (type $taf))
-        (alias outer 1 $tcp_sock (type $tcs))
-        (alias outer 1 $net_err (type $tcerr))
-        (export "create-tcp-socket" (func (param "address-family" $taf) (result (result (own $tcs) (error $tcerr)))))
-      ))
+      {WAT_SOCKETS_NETWORK}{WAT_SOCKETS_INSTANCE_NETWORK}
+{tcp_imports}
       {mem_mod}
       (alias export $poll "[method]pollable.block" (func $pblock_fn))
       (alias export $inet "instance-network" (func $inet_fn))
@@ -1529,6 +1498,7 @@ async fn wasi_sockets_wildcard_tcp_and_udp_binds_and_listens_succeed_when_allowl
   // 'e': bind 0.0.0.0:{explicit_v4_port} -> start-listen + finish-listen -> succeeds
   // 'd': bind 0.0.0.0:54322 (not allowlisted) -> Err(AccessDenied=1)
   let mem_mod = mem_mod_wat(1, 4096, "");
+  let tcp_imports = wat_sockets_tcp(true, false, &["start-bind", "finish-bind", "start-listen", "finish-listen", "local-address", "subscribe"]);
   let wildcard_tcp_wat = format!(
     r#"
     (component
@@ -1537,47 +1507,8 @@ async fn wasi_sockets_wildcard_tcp_and_udp_binds_and_listens_succeed_when_allowl
         (export "[method]pollable.block" (func (param "self" (borrow $p_self))))
       ))
       (alias export $poll "pollable" (type $pollable))
-      (import "wasi:sockets/network@0.2.0" (instance $net
-        (export "network" (type (sub resource)))
-        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
-        (export "error-code" (type (eq $net_err_def)))
-        (type $af_def (enum "ipv4" "ipv6"))
-        (export "ip-address-family" (type (eq $af_def)))
-        (type $v4sa_def (record (field "port" u16) (field "address" (tuple u8 u8 u8 u8))))
-        (export "ipv4-socket-address" (type $v4sa (eq $v4sa_def)))
-        (type $v6sa_def (record (field "port" u16) (field "flow-info" u32) (field "address" (tuple u16 u16 u16 u16 u16 u16 u16 u16)) (field "scope-id" u32)))
-        (export "ipv6-socket-address" (type $v6sa (eq $v6sa_def)))
-        (type $ipsa_def (variant (case "ipv4" $v4sa) (case "ipv6" $v6sa)))
-        (export "ip-socket-address" (type (eq $ipsa_def)))
-      ))
-      (alias export $net "network" (type $network))
-      (alias export $net "error-code" (type $net_err))
-      (alias export $net "ip-address-family" (type $af))
-      (alias export $net "ip-socket-address" (type $ipsa))
-      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
-        (alias outer 1 $network (type $nw))
-        (export "instance-network" (func (result (own $nw))))
-      ))
-      (import "wasi:sockets/tcp@0.2.0" (instance $tcp
-        (alias outer 1 $pollable (type $tp))
-        (alias outer 1 $network (type $tnw))
-        (alias outer 1 $net_err (type $terr))
-        (alias outer 1 $ipsa (type $tipsa))
-        (export "tcp-socket" (type $ts (sub resource)))
-        (export "[method]tcp-socket.start-bind" (func (param "self" (borrow $ts)) (param "network" (borrow $tnw)) (param "local-address" $tipsa) (result (result (error $terr)))))
-        (export "[method]tcp-socket.finish-bind" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
-        (export "[method]tcp-socket.start-listen" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
-        (export "[method]tcp-socket.finish-listen" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
-        (export "[method]tcp-socket.local-address" (func (param "self" (borrow $ts)) (result (result $tipsa (error $terr)))))
-        (export "[method]tcp-socket.subscribe" (func (param "self" (borrow $ts)) (result (own $tp))))
-      ))
-      (alias export $tcp "tcp-socket" (type $tcp_sock))
-      (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
-        (alias outer 1 $af (type $taf))
-        (alias outer 1 $tcp_sock (type $tcs))
-        (alias outer 1 $net_err (type $tcerr))
-        (export "create-tcp-socket" (func (param "address-family" $taf) (result (result (own $tcs) (error $tcerr)))))
-      ))
+      {WAT_SOCKETS_NETWORK}{WAT_SOCKETS_INSTANCE_NETWORK}
+{tcp_imports}
       {mem_mod}
       (alias export $poll "[method]pollable.block" (func $pblock_fn))
       (alias export $inet "instance-network" (func $inet_fn))
@@ -1760,6 +1691,8 @@ async fn wasi_sockets_outbound_rejects_unspecified_ips_even_when_allowlisted() {
   // WAT component testing outbound TcpConnect, connected UdpStream (UdpSend+UdpReceive),
   // and unconnected UdpSend to 0.0.0.0:8080 and [::]:8080 -> all must return AccessDenied (1).
   let mem_mod = mem_mod_wat(1, 16384, "");
+  let tcp_imports = wat_sockets_tcp(false, false, &["start-connect"]);
+  let udp_imports = wat_sockets_udp(true, &["start-bind", "finish-bind", "stream", "subscribe", "check-send", "send"]);
   let outbound_unspec_wat = format!(
     r#"
     (component
@@ -1768,65 +1701,9 @@ async fn wasi_sockets_outbound_rejects_unspecified_ips_even_when_allowlisted() {
         (export "[method]pollable.block" (func (param "self" (borrow $p_self))))
       ))
       (alias export $poll "pollable" (type $pollable))
-      (import "wasi:sockets/network@0.2.0" (instance $net
-        (export "network" (type (sub resource)))
-        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
-        (export "error-code" (type (eq $net_err_def)))
-        (type $af_def (enum "ipv4" "ipv6"))
-        (export "ip-address-family" (type (eq $af_def)))
-        (type $v4sa_def (record (field "port" u16) (field "address" (tuple u8 u8 u8 u8))))
-        (export "ipv4-socket-address" (type $v4sa (eq $v4sa_def)))
-        (type $v6sa_def (record (field "port" u16) (field "flow-info" u32) (field "address" (tuple u16 u16 u16 u16 u16 u16 u16 u16)) (field "scope-id" u32)))
-        (export "ipv6-socket-address" (type $v6sa (eq $v6sa_def)))
-        (type $ipsa_def (variant (case "ipv4" $v4sa) (case "ipv6" $v6sa)))
-        (export "ip-socket-address" (type (eq $ipsa_def)))
-      ))
-      (alias export $net "network" (type $network))
-      (alias export $net "error-code" (type $net_err))
-      (alias export $net "ip-address-family" (type $af))
-      (alias export $net "ip-socket-address" (type $ipsa))
-      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
-        (alias outer 1 $network (type $nw))
-        (export "instance-network" (func (result (own $nw))))
-      ))
-      (import "wasi:sockets/tcp@0.2.0" (instance $tcp
-        (alias outer 1 $network (type $tnw))
-        (alias outer 1 $net_err (type $terr))
-        (alias outer 1 $ipsa (type $tipsa))
-        (export "tcp-socket" (type $ts (sub resource)))
-        (export "[method]tcp-socket.start-connect" (func (param "self" (borrow $ts)) (param "network" (borrow $tnw)) (param "remote-address" $tipsa) (result (result (error $terr)))))
-      ))
-      (alias export $tcp "tcp-socket" (type $tcp_sock))
-      (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
-        (alias outer 1 $af (type $taf))
-        (alias outer 1 $tcp_sock (type $tcs))
-        (alias outer 1 $net_err (type $tcerr))
-        (export "create-tcp-socket" (func (param "address-family" $taf) (result (result (own $tcs) (error $tcerr)))))
-      ))
-      (import "wasi:sockets/udp@0.2.0" (instance $udp
-        (alias outer 1 $pollable (type $up))
-        (alias outer 1 $network (type $unw))
-        (alias outer 1 $net_err (type $uerr))
-        (alias outer 1 $ipsa (type $uipsa))
-        (type $out_dg_rec_def (record (field "data" (list u8)) (field "remote-address" (option $uipsa))))
-        (export "outgoing-datagram" (type $out_dg_rec (eq $out_dg_rec_def)))
-        (export "udp-socket" (type $us (sub resource)))
-        (export "incoming-datagram-stream" (type $in_dg (sub resource)))
-        (export "outgoing-datagram-stream" (type $out_dg (sub resource)))
-        (export "[method]udp-socket.start-bind" (func (param "self" (borrow $us)) (param "network" (borrow $unw)) (param "local-address" $uipsa) (result (result (error $uerr)))))
-        (export "[method]udp-socket.finish-bind" (func (param "self" (borrow $us)) (result (result (error $uerr)))))
-        (export "[method]udp-socket.stream" (func (param "self" (borrow $us)) (param "remote-address" (option $uipsa)) (result (result (tuple (own $in_dg) (own $out_dg)) (error $uerr)))))
-        (export "[method]udp-socket.subscribe" (func (param "self" (borrow $us)) (result (own $up))))
-        (export "[method]outgoing-datagram-stream.check-send" (func (param "self" (borrow $out_dg)) (result (result u64 (error $uerr)))))
-        (export "[method]outgoing-datagram-stream.send" (func (param "self" (borrow $out_dg)) (param "datagrams" (list $out_dg_rec)) (result (result u64 (error $uerr)))))
-      ))
-      (alias export $udp "udp-socket" (type $udp_sock))
-      (import "wasi:sockets/udp-create-socket@0.2.0" (instance $uc
-        (alias outer 1 $af (type $uaf))
-        (alias outer 1 $udp_sock (type $ucs))
-        (alias outer 1 $net_err (type $ucerr))
-        (export "create-udp-socket" (func (param "address-family" $uaf) (result (result (own $ucs) (error $ucerr)))))
-      ))
+      {WAT_SOCKETS_NETWORK}{WAT_SOCKETS_INSTANCE_NETWORK}
+{tcp_imports}
+{udp_imports}
       {mem_mod}
       (alias export $poll "[method]pollable.block" (func $pblock_fn))
       (alias export $inet "instance-network" (func $inet_fn))
@@ -2119,50 +1996,10 @@ async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
   let recv_addr = receiver.local_addr().unwrap();
   drop(receiver);
   let mem_mod = mem_mod_wat(4, 65536, "");
+  let udp_imports = wat_sockets_udp(false, &["start-bind", "finish-bind", "stream", "receive"]);
   let udp_recv_wat = format!(
-    r#"(component
-      (import "wasi:sockets/network@0.2.0" (instance $net
-        (export "network" (type (sub resource)))
-        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
-        (export "error-code" (type (eq $net_err_def)))
-        (type $af_def (enum "ipv4" "ipv6"))
-        (export "ip-address-family" (type (eq $af_def)))
-        (type $v4sa_def (record (field "port" u16) (field "address" (tuple u8 u8 u8 u8))))
-        (export "ipv4-socket-address" (type $v4sa (eq $v4sa_def)))
-        (type $v6sa_def (record (field "port" u16) (field "flow-info" u32) (field "address" (tuple u16 u16 u16 u16 u16 u16 u16 u16)) (field "scope-id" u32)))
-        (export "ipv6-socket-address" (type $v6sa (eq $v6sa_def)))
-        (type $ipsa_def (variant (case "ipv4" $v4sa) (case "ipv6" $v6sa)))
-        (export "ip-socket-address" (type (eq $ipsa_def)))
-      ))
-      (alias export $net "network" (type $network))
-      (alias export $net "error-code" (type $net_err))
-      (alias export $net "ip-address-family" (type $af))
-      (alias export $net "ip-socket-address" (type $ipsa))
-      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
-        (alias outer 1 $network (type $nw))
-        (export "instance-network" (func (result (own $nw))))
-      ))
-      (import "wasi:sockets/udp@0.2.0" (instance $udp
-        (alias outer 1 $network (type $unw))
-        (alias outer 1 $net_err (type $uerr))
-        (alias outer 1 $ipsa (type $uipsa))
-        (type $in_dg_rec_def (record (field "data" (list u8)) (field "remote-address" $uipsa)))
-        (export "incoming-datagram" (type $in_dg_rec (eq $in_dg_rec_def)))
-        (export "udp-socket" (type $udp_sock (sub resource)))
-        (export "incoming-datagram-stream" (type $in_dg (sub resource)))
-        (export "outgoing-datagram-stream" (type $out_dg (sub resource)))
-        (export "[method]udp-socket.start-bind" (func (param "self" (borrow $udp_sock)) (param "network" (borrow $unw)) (param "local-address" $uipsa) (result (result (error $uerr)))))
-        (export "[method]udp-socket.finish-bind" (func (param "self" (borrow $udp_sock)) (result (result (error $uerr)))))
-        (export "[method]udp-socket.stream" (func (param "self" (borrow $udp_sock)) (param "remote-address" (option $uipsa)) (result (result (tuple (own $in_dg) (own $out_dg)) (error $uerr)))))
-        (export "[method]incoming-datagram-stream.receive" (func (param "self" (borrow $in_dg)) (param "max-results" u64) (result (result (list $in_dg_rec) (error $uerr)))))
-      ))
-      (alias export $udp "udp-socket" (type $udp_sock))
-      (import "wasi:sockets/udp-create-socket@0.2.0" (instance $uc
-        (alias outer 1 $af (type $uaf))
-        (alias outer 1 $udp_sock (type $us))
-        (alias outer 1 $net_err (type $ucerr))
-        (export "create-udp-socket" (func (param "address-family" $uaf) (result (result (own $us) (error $ucerr)))))
-      ))
+    r#"(component{WAT_SOCKETS_NETWORK}{WAT_SOCKETS_INSTANCE_NETWORK}
+{udp_imports}
       {mem_mod}
       (alias export $inet "instance-network" (func $inet_fn))
       (alias export $uc "create-udp-socket" (func $uc_fn))
@@ -2247,6 +2084,7 @@ async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
   };
   if let Some(probe_host) = dns_probe_host {
     let mem_mod = mem_mod_wat(2, 65536, "");
+    let dns_imports = wat_sockets_ip_name_lookup(true, true);
     let dns_skip_wat = format!(
       r#"(component
     (import "wasi:io/poll@0.2.0" (instance $poll
@@ -2254,30 +2092,8 @@ async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
       (export "[method]pollable.block" (func (param "self" (borrow 0))))
     ))
     (alias export $poll "pollable" (type $pollable))
-    (import "wasi:sockets/network@0.2.0" (instance $net
-      (export "network" (type (sub resource)))
-      (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
-      (export "error-code" (type (eq $net_err_def)))
-      (type $ip_def (variant (case "ipv4" (tuple u8 u8 u8 u8)) (case "ipv6" (tuple u16 u16 u16 u16 u16 u16 u16 u16))))
-      (export "ip-address" (type (eq $ip_def)))
-    ))
-    (alias export $net "network" (type $network))
-    (alias export $net "error-code" (type $net_err))
-    (alias export $net "ip-address" (type $ip))
-    (import "wasi:sockets/instance-network@0.2.0" (instance $inet
-      (alias outer 1 $network (type $nw))
-      (export "instance-network" (func (result (own $nw))))
-    ))
-    (import "wasi:sockets/ip-name-lookup@0.2.0" (instance $dns
-      (alias outer 1 $network (type $dnw))
-      (alias outer 1 $net_err (type $derr))
-      (alias outer 1 $ip (type $dip))
-      (alias outer 1 $pollable (type $dpoll))
-      (export "resolve-address-stream" (type $ras (sub resource)))
-      (export "resolve-addresses" (func (param "network" (borrow $dnw)) (param "name" string) (result (result (own $ras) (error $derr)))))
-      (export "[method]resolve-address-stream.resolve-next-address" (func (param "self" (borrow $ras)) (result (result (option $dip) (error $derr)))))
-      (export "[method]resolve-address-stream.subscribe" (func (param "self" (borrow $ras)) (result (own $dpoll))))
-    ))
+    {WAT_SOCKETS_NETWORK}{WAT_SOCKETS_INSTANCE_NETWORK}
+{dns_imports}
     {mem_mod}
     (alias export $inet "instance-network" (func $inet_fn))
     (alias export $dns "resolve-addresses" (func $res_fn))
@@ -2472,26 +2288,11 @@ async fn wasi_sockets_runtime_enforces_cidr_port_range_wildcard_port_and_wildcar
   // 3. Wildcard DNS policy (*.example.test): subdomain passes policy check (returns Ok stream), while apex (example.test) and unrelated host return AccessDenied (=1).
   let mem_mod =
     mem_mod_wat(2, 65536, r#"(data (i32.const 512) "api.example.test") (data (i32.const 544) "a.b.example.test") (data (i32.const 576) "example.test") (data (i32.const 608) "evil.other.test")"#);
+  let dns_imports = wat_sockets_ip_name_lookup(false, false);
   let dns_wat = format!(
     r#"
-    (component
-      (import "wasi:sockets/network@0.2.0" (instance $net
-        (export "network" (type (sub resource)))
-        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
-        (export "error-code" (type (eq $net_err_def)))
-      ))
-      (alias export $net "network" (type $network))
-      (alias export $net "error-code" (type $net_err))
-      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
-        (alias outer 1 $network (type $nw))
-        (export "instance-network" (func (result (own $nw))))
-      ))
-      (import "wasi:sockets/ip-name-lookup@0.2.0" (instance $dns
-        (alias outer 1 $network (type $dnw))
-        (alias outer 1 $net_err (type $derr))
-        (export "resolve-address-stream" (type $ras (sub resource)))
-        (export "resolve-addresses" (func (param "network" (borrow $dnw)) (param "name" string) (result (result (own $ras) (error $derr)))))
-      ))
+    (component{WAT_SOCKETS_NETWORK}{WAT_SOCKETS_INSTANCE_NETWORK}
+{dns_imports}
       {mem_mod}
       (alias export $inet "instance-network" (func $inet_fn))
       (alias export $dns "resolve-addresses" (func $res_fn))
@@ -2553,6 +2354,7 @@ async fn wasi_sockets_tcp_accept_enforces_bind_and_peer_ip_policy() {
   // - topic 'w': binds 0.0.0.0:0, listens, notifies host of bound port via cordis host RPC,
   //   waits for a loopback connection, calls tcp-socket.accept and asserts Err(AccessDenied = 1).
   let mem_mod = mem_mod_wat(2, 8192, r#"(data (i32.const 512) "tcp_notify") (data (i32.const 544) "ready") (data (i32.const 576) "pong")"#);
+  let tcp_imports = wat_sockets_tcp(true, true, &["start-bind", "finish-bind", "start-listen", "finish-listen", "accept", "local-address", "subscribe"]);
   let tcp_accept_wat = format!(
     r#"
     (component
@@ -2579,50 +2381,8 @@ async fn wasi_sockets_tcp_accept_enforces_bind_and_peer_ip_policy() {
       ))
       (alias export $streams "input-stream" (type $in_stream))
       (alias export $streams "output-stream" (type $out_stream))
-      (import "wasi:sockets/network@0.2.0" (instance $net
-        (export "network" (type (sub resource)))
-        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
-        (export "error-code" (type (eq $net_err_def)))
-        (type $af_def (enum "ipv4" "ipv6"))
-        (export "ip-address-family" (type (eq $af_def)))
-        (type $v4sa_def (record (field "port" u16) (field "address" (tuple u8 u8 u8 u8))))
-        (export "ipv4-socket-address" (type $v4sa (eq $v4sa_def)))
-        (type $v6sa_def (record (field "port" u16) (field "flow-info" u32) (field "address" (tuple u16 u16 u16 u16 u16 u16 u16 u16)) (field "scope-id" u32)))
-        (export "ipv6-socket-address" (type $v6sa (eq $v6sa_def)))
-        (type $ipsa_def (variant (case "ipv4" $v4sa) (case "ipv6" $v6sa)))
-        (export "ip-socket-address" (type (eq $ipsa_def)))
-      ))
-      (alias export $net "network" (type $network))
-      (alias export $net "error-code" (type $net_err))
-      (alias export $net "ip-address-family" (type $af))
-      (alias export $net "ip-socket-address" (type $ipsa))
-      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
-        (alias outer 1 $network (type $nw))
-        (export "instance-network" (func (result (own $nw))))
-      ))
-      (import "wasi:sockets/tcp@0.2.0" (instance $tcp
-        (alias outer 1 $pollable (type $tp))
-        (alias outer 1 $in_stream (type $tin))
-        (alias outer 1 $out_stream (type $tout))
-        (alias outer 1 $network (type $tnw))
-        (alias outer 1 $net_err (type $terr))
-        (alias outer 1 $ipsa (type $tipsa))
-        (export "tcp-socket" (type $ts (sub resource)))
-        (export "[method]tcp-socket.start-bind" (func (param "self" (borrow $ts)) (param "network" (borrow $tnw)) (param "local-address" $tipsa) (result (result (error $terr)))))
-        (export "[method]tcp-socket.finish-bind" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
-        (export "[method]tcp-socket.start-listen" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
-        (export "[method]tcp-socket.finish-listen" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
-        (export "[method]tcp-socket.accept" (func (param "self" (borrow $ts)) (result (result (tuple (own $ts) (own $tin) (own $tout)) (error $terr)))))
-        (export "[method]tcp-socket.local-address" (func (param "self" (borrow $ts)) (result (result $tipsa (error $terr)))))
-        (export "[method]tcp-socket.subscribe" (func (param "self" (borrow $ts)) (result (own $tp))))
-      ))
-      (alias export $tcp "tcp-socket" (type $tcp_sock))
-      (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
-        (alias outer 1 $af (type $taf))
-        (alias outer 1 $tcp_sock (type $tcs))
-        (alias outer 1 $net_err (type $tcerr))
-        (export "create-tcp-socket" (func (param "address-family" $taf) (result (result (own $tcs) (error $tcerr)))))
-      ))
+      {WAT_SOCKETS_NETWORK}{WAT_SOCKETS_INSTANCE_NETWORK}
+{tcp_imports}
       {mem_mod}
       (alias export $host "call" (func $hc_fn))
       (alias export $poll "[method]pollable.block" (func $pblock_fn))
@@ -2851,6 +2611,8 @@ async fn wasi_socket_and_dns_ssrf_policy_blocks_transition_reserved_and_gates_pr
   //                   calls resolve-addresses + poll + resolve-next-address,
   //                   returns [0, has_ip] on Ok, [1, err_code] on resolve-addresses Err, [2, err_code] on resolve-next-address Err.
   let mem_mod = mem_mod_wat(2, 8192, "");
+  let tcp_imports = wat_sockets_tcp(true, true, &["start-connect", "finish-connect", "subscribe"]);
+  let dns_imports = wat_sockets_ip_name_lookup(true, true);
   let probe_wat = format!(
     r#"
     (component
@@ -2859,67 +2621,15 @@ async fn wasi_socket_and_dns_ssrf_policy_blocks_transition_reserved_and_gates_pr
         (export "[method]pollable.block" (func (param "self" (borrow $p))))
       ))
       (alias export $poll "pollable" (type $pollable))
-      (import "wasi:sockets/network@0.2.0" (instance $net
-        (export "network" (type $n (sub resource)))
-        (type $ec_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
-        (export "error-code" (type $ec (eq $ec_def)))
-        (type $af_def (enum "ipv4" "ipv6"))
-        (export "ip-address-family" (type (eq $af_def)))
-        (type $v4_def (tuple u8 u8 u8 u8))
-        (type $v6_def (tuple u16 u16 u16 u16 u16 u16 u16 u16))
-        (type $ip_def (variant (case "ipv4" $v4_def) (case "ipv6" $v6_def)))
-        (export "ip-address" (type (eq $ip_def)))
-        (type $v4sa_def (record (field "port" u16) (field "address" $v4_def)))
-        (export "ipv4-socket-address" (type $v4sa (eq $v4sa_def)))
-        (type $v6sa_def (record (field "port" u16) (field "flow-info" u32) (field "address" $v6_def) (field "scope-id" u32)))
-        (export "ipv6-socket-address" (type $v6sa (eq $v6sa_def)))
-        (type $ipsa_def (variant (case "ipv4" $v4sa) (case "ipv6" $v6sa)))
-        (export "ip-socket-address" (type (eq $ipsa_def)))
-      ))
-      (alias export $net "network" (type $network))
-      (alias export $net "error-code" (type $net_err))
-      (alias export $net "ip-address-family" (type $af))
-      (alias export $net "ip-address" (type $ip_addr))
-      (alias export $net "ip-socket-address" (type $ipsa))
-      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
-        (alias outer 1 $network (type $nw))
-        (export "instance-network" (func (result (own $nw))))
-      ))
+      {WAT_SOCKETS_NETWORK}{WAT_SOCKETS_INSTANCE_NETWORK}
       (import "wasi:io/streams@0.2.0" (instance $streams
         (export "input-stream" (type $is (sub resource)))
         (export "output-stream" (type $os (sub resource)))
       ))
       (alias export $streams "input-stream" (type $in_stream))
       (alias export $streams "output-stream" (type $out_stream))
-      (import "wasi:sockets/tcp@0.2.0" (instance $tcp
-        (alias outer 1 $pollable (type $tp))
-        (alias outer 1 $in_stream (type $tis))
-        (alias outer 1 $out_stream (type $tos))
-        (alias outer 1 $network (type $tnw))
-        (alias outer 1 $net_err (type $terr))
-        (alias outer 1 $ipsa (type $tipsa))
-        (export "tcp-socket" (type $ts (sub resource)))
-        (export "[method]tcp-socket.start-connect" (func (param "self" (borrow $ts)) (param "network" (borrow $tnw)) (param "remote-address" $tipsa) (result (result (error $terr)))))
-        (export "[method]tcp-socket.finish-connect" (func (param "self" (borrow $ts)) (result (result (tuple (own $tis) (own $tos)) (error $terr)))))
-        (export "[method]tcp-socket.subscribe" (func (param "self" (borrow $ts)) (result (own $tp))))
-      ))
-      (alias export $tcp "tcp-socket" (type $tcp_sock))
-      (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
-        (alias outer 1 $af (type $taf))
-        (alias outer 1 $tcp_sock (type $tcs))
-        (alias outer 1 $net_err (type $tcerr))
-        (export "create-tcp-socket" (func (param "address-family" $taf) (result (result (own $tcs) (error $tcerr)))))
-      ))
-      (import "wasi:sockets/ip-name-lookup@0.2.0" (instance $dns
-        (alias outer 1 $network (type $dnw))
-        (alias outer 1 $net_err (type $derr))
-        (alias outer 1 $ip_addr (type $dip))
-        (alias outer 1 $pollable (type $dp))
-        (export "resolve-address-stream" (type $ras (sub resource)))
-        (export "resolve-addresses" (func (param "network" (borrow $dnw)) (param "name" string) (result (result (own $ras) (error $derr)))))
-        (export "[method]resolve-address-stream.resolve-next-address" (func (param "self" (borrow $ras)) (result (result (option $dip) (error $derr)))))
-        (export "[method]resolve-address-stream.subscribe" (func (param "self" (borrow $ras)) (result (own $dp))))
-      ))
+{tcp_imports}
+{dns_imports}
       {mem_mod}
       (alias export $poll "[method]pollable.block" (func $pblock_fn))
       (alias export $inet "instance-network" (func $inet_fn))

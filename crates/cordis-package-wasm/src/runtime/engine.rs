@@ -276,7 +276,7 @@ pub(super) struct LivePluginInstance {
   pub(super) invocations: u64,
   pub(super) last_used_at: Option<tokio::time::Instant>,
   pub(super) disposed: bool,
-  pub(super) ephemeral: bool,
+  ephemeral: bool,
 }
 static SHARED_EPOCH_TICKER: LazyLock<Arc<SharedEpochTicker>> = LazyLock::new(|| {
   let state = Arc::new(SharedEpochTicker { registry: Mutex::new(EpochTickerRegistry { entries: HashMap::new(), heap: BinaryHeap::new(), next_id: 0, generation: 0 }), notify: Condvar::new() });

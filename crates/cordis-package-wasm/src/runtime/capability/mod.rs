@@ -175,10 +175,10 @@ impl WasmCapabilitySet {
     let pats: Vec<S> = hosts.into_iter().collect();
     let compiled = OutboundHostMatcher::compile(pats.iter().map(AsRef::as_ref))?;
     if self.allowed_outbound_hosts.is_empty() {
-      self.allowed_outbound_hosts = Arc::new(compiled)
+      self.allowed_outbound_hosts = Arc::new(compiled);
     } else {
-      Arc::make_mut(&mut self.allowed_outbound_hosts).merge(compiled)
-    };
+      Arc::make_mut(&mut self.allowed_outbound_hosts).merge(compiled);
+    }
     Ok(self)
   }
 }

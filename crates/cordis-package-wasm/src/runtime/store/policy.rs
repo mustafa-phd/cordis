@@ -7,8 +7,8 @@ fn is_blocked_hostname_for_wasi_policy(host: &str, allow_loopback: bool, block_p
 }
 pub(in crate::runtime) struct WasiDnsPolicy {
   pub(in crate::runtime) allow_ip_name_lookup: bool,
-  pub(in crate::runtime) exact_dns_hosts: FxHashSet<String>,
-  pub(in crate::runtime) wildcard_dns_suffixes: FxHashSet<String>,
+  exact_dns_hosts: FxHashSet<String>,
+  wildcard_dns_suffixes: FxHashSet<String>,
   pub(in crate::runtime) allow_loopback: bool,
   pub(in crate::runtime) block_private_ips: bool,
 }

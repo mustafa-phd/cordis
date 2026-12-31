@@ -385,7 +385,7 @@ pub(crate) enum WasmRpcOutput {
   Future(BoxFuture<'static, Result<Vec<u8>, String>>),
 }
 #[derive(Clone)]
-pub(super) enum WasmRpcHandler {
+enum WasmRpcHandler {
   Dynamic(WasmRpcDispatchHandler),
   #[cfg(feature = "bridges")]
   DynamicBorrowed(WasmRpcBorrowedDispatchHandler),
@@ -398,7 +398,7 @@ type WasmRpcBorrowedSyncHandler = Arc<dyn Fn(&WasmRpcCallerContext, &str, &[u8])
 #[derive(Clone)]
 pub struct WasmRpcService {
   pub(super) name: String,
-  pub(super) handler: WasmRpcHandler,
+  handler: WasmRpcHandler,
 }
 impl WasmRpcService {
   pub fn new<F: Fn(&str, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {

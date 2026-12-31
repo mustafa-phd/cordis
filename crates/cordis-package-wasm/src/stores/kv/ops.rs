@@ -238,7 +238,7 @@ impl KvStore {
     };
     drop(_wguard);
     drop(displaced);
-    self.maybe_auto_compact(backend.as_ref(), store);
+    self.maybe_auto_compact(backend.as_ref());
     Ok(())
   }
   pub fn delete_many(&self, store: &str, keys: &[String]) -> Result<u32, String> {
@@ -293,7 +293,7 @@ impl KvStore {
     drop(displaced);
     self.inner.apply_purged(deleted_count, deleted_bytes);
     if deleted_count > 0 {
-      self.maybe_auto_compact(backend.as_ref(), store);
+      self.maybe_auto_compact(backend.as_ref());
     }
     Ok(u32::try_from(deleted_count).unwrap_or(u32::MAX))
   }
@@ -491,7 +491,7 @@ impl KvStore {
       }
     }
     let (mut imported, mut displaced) = (0usize, Vec::new());
-    let mut compact_targets: Vec<(String, Arc<dyn KvBackend>)> = Vec::new();
+    let mut compact_targets: Vec<Arc<dyn KvBackend>> = Vec::new();
     let mut remaining_stores = staged.into_iter().zip(target_buckets.iter()).zip(locked_existing).zip(per_store_mutations);
     while let Some(((((store_name, entries), bucket), existing_guard), pending)) = remaining_stores.next() {
       let PendingStoreImport { backend, ops, added_keys: s_add, old_bytes: s_old, new_bytes: s_new } = pending;
@@ -525,12 +525,12 @@ impl KvStore {
         imported = imported.saturating_add(count);
       }
       if let Some(be) = backend {
-        compact_targets.push((store_name.to_owned(), be));
+        compact_targets.push(be);
       }
     }
     drop((_write_guards, displaced));
-    for (store_name, be) in compact_targets {
-      self.maybe_auto_compact(Some(&be), &store_name);
+    for be in compact_targets {
+      self.maybe_auto_compact(Some(&be));
     }
     Ok(imported)
   }

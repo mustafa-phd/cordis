@@ -20,29 +20,29 @@ pub struct WasmPluginMetricsSnapshot {
 pub struct WasmPluginHandleSlot {
   pub(in crate::runtime) inner: Arc<RwLock<Option<WasmPluginHandle>>>,
 }
-pub(in crate::runtime) type WasmPluginSpanHook = Arc<dyn Fn(&crate::runtime::trace::WasmSpanRecord) + Send + Sync>;
+type WasmPluginSpanHook = Arc<dyn Fn(&crate::runtime::trace::WasmSpanRecord) + Send + Sync>;
 #[derive(Default)]
-pub(in crate::runtime) struct ObserverInner {
+struct ObserverInner {
   // Type-erased `WasmPluginHandle` to break auto-trait (`Send`/`Sync`) recursion
   // through `WasmPluginObserver -> WasmPluginHandle -> InstancePool -> Context`.
-  pub(in crate::runtime) latest_handle: Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>,
-  pub(in crate::runtime) dropped_events: AtomicU64,
-  pub(in crate::runtime) error_count: AtomicU64,
-  pub(in crate::runtime) invocation_count: AtomicU64,
-  pub(in crate::runtime) total_fuel_consumed: AtomicU64,
-  pub(in crate::runtime) last_fuel_consumed: AtomicU64,
-  pub(in crate::runtime) total_latency_us: AtomicU64,
-  pub(in crate::runtime) max_latency_us: AtomicU64,
-  pub(in crate::runtime) has_drop_hook: AtomicBool,
-  pub(in crate::runtime) has_error_hook: AtomicBool,
-  pub(in crate::runtime) has_span_hook: AtomicBool,
-  pub(in crate::runtime) on_event_dropped: Mutex<Option<WasmEventDropHook>>,
-  pub(in crate::runtime) on_error: Mutex<Option<WasmPluginErrorHook>>,
-  pub(in crate::runtime) on_span: Mutex<Option<WasmPluginSpanHook>>,
+  latest_handle: Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>,
+  dropped_events: AtomicU64,
+  error_count: AtomicU64,
+  invocation_count: AtomicU64,
+  total_fuel_consumed: AtomicU64,
+  last_fuel_consumed: AtomicU64,
+  total_latency_us: AtomicU64,
+  max_latency_us: AtomicU64,
+  has_drop_hook: AtomicBool,
+  has_error_hook: AtomicBool,
+  has_span_hook: AtomicBool,
+  on_event_dropped: Mutex<Option<WasmEventDropHook>>,
+  on_error: Mutex<Option<WasmPluginErrorHook>>,
+  on_span: Mutex<Option<WasmPluginSpanHook>>,
 }
 #[derive(Clone, Default)]
 pub struct WasmPluginObserver {
-  pub(in crate::runtime) inner: Arc<ObserverInner>,
+  inner: Arc<ObserverInner>,
 }
 impl WasmPluginHandleSlot {
   pub fn new() -> Self {

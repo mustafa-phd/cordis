@@ -1064,47 +1064,8 @@ async fn wasi_kv_cas_set_cas_delete_exhausts_shared_host_heap_budget_on_minimal(
 
 #[tokio::test]
 async fn wasi_keyvalue_backed_write_offloads_async_and_respects_max_call_duration() {
-  use cordis_package_wasm::{KvBackend, KvLoadedState, KvMutation};
-  use std::sync::{Condvar, Mutex};
+  use crate::common::GatedKvBackend;
   use std::time::Duration;
-
-  struct SlowKvBackend {
-    entered: (Mutex<bool>, Condvar),
-    release: (Mutex<bool>, Condvar),
-  }
-  impl SlowKvBackend {
-    fn new() -> Self {
-      Self { entered: (Mutex::new(false), Condvar::new()), release: (Mutex::new(false), Condvar::new()) }
-    }
-    fn wait_entered(&self) {
-      let mut g = self.entered.0.lock().unwrap();
-      while !*g {
-        g = self.entered.1.wait(g).unwrap();
-      }
-    }
-    fn release_all(&self) {
-      let mut g = self.release.0.lock().unwrap();
-      *g = true;
-      self.release.1.notify_all();
-    }
-  }
-  impl KvBackend for SlowKvBackend {
-    fn load(&self) -> Result<KvLoadedState, String> {
-      Ok(KvLoadedState::default())
-    }
-    fn apply(&self, _mutation: &KvMutation) -> Result<(), String> {
-      {
-        let mut g = self.entered.0.lock().unwrap();
-        *g = true;
-        self.entered.1.notify_all();
-      }
-      let mut r = self.release.0.lock().unwrap();
-      while !*r {
-        r = self.release.1.wait(r).unwrap();
-      }
-      Ok(())
-    }
-  }
 
   let wat = format!(
     r#"(component
@@ -1159,7 +1120,7 @@ async fn wasi_keyvalue_backed_write_offloads_async_and_respects_max_call_duratio
   let wasm = wat::parse_str(&wat).expect("parse wasi:kv async offload WAT");
 
   // 1. Slow backend write does not block concurrent Tokio task, then completes when released.
-  let backend = Arc::new(SlowKvBackend::new());
+  let backend = Arc::new(GatedKvBackend::new());
   let kv = KvStore::new().with_store_backend("app", backend.clone()).expect("attach slow backend");
   let ctx = Context::new();
   let loader = permissive_loader(WasmResourceLimits::default()).with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
@@ -1185,7 +1146,7 @@ async fn wasi_keyvalue_backed_write_offloads_async_and_respects_max_call_duratio
   fiber.dispose().await.expect("dispose");
 
   // 2. Backed WASI keyvalue write respects max_call_duration timeout.
-  let stuck_backend = Arc::new(SlowKvBackend::new());
+  let stuck_backend = Arc::new(GatedKvBackend::new());
   let kv2 = KvStore::new().with_store_backend("app", stuck_backend.clone()).expect("attach stuck backend");
   let limits = WasmResourceLimits { max_call_duration: Some(Duration::from_millis(50)), ..Default::default() };
   let loader2 = permissive_loader(limits).with_kv_store(kv2).with_allowed_kv_stores(["app"]);

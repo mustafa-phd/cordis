@@ -11,13 +11,13 @@ use cordis_integrity::fxhash::{FxBuildHasher, FxHashMap};
 use std::sync::Arc;
 
 #[derive(Clone)]
-pub(super) struct FieldBucket {
-  pub(super) values: Vec<Vec<u8>>,
-  pub(super) bytes: usize,
+struct FieldBucket {
+  values: Vec<Vec<u8>>,
+  bytes: usize,
 }
 
 pub(super) struct FieldsInner {
-  pub(super) buckets: FxHashMap<String, FieldBucket>,
+  buckets: FxHashMap<String, FieldBucket>,
   pub(super) entry_count: usize,
   pub(super) total_bytes: usize,
   pub(super) reservation: HostHeapReservation,

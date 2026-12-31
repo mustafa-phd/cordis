@@ -53,7 +53,7 @@ use wasmtime_wasi::{
 };
 pub struct WasmStoreState {
   pub(super) limits: TrackingStoreLimits,
-  pub(super) wasi_ctx: wasmtime_wasi::WasiCtx,
+  wasi_ctx: wasmtime_wasi::WasiCtx,
   pub(super) wasi_table: wasmtime_wasi::ResourceTable,
   pub(super) wasi_dns_policy: Arc<WasiDnsPolicy>,
   pub(super) has_bind_addrs: bool,
@@ -82,8 +82,8 @@ pub struct WasmStoreState {
   pub(super) max_span_events: usize,
   #[cfg(feature = "wasi-cloud")]
   pub(super) max_span_string_bytes: usize,
-  pub(super) stdout_stream: BoundedStdioStream,
-  pub(super) stderr_stream: BoundedStdioStream,
+  stdout_stream: BoundedStdioStream,
+  stderr_stream: BoundedStdioStream,
   pub(super) stdio_enabled: bool,
   pub(super) max_stdio_line_bytes: usize,
   pub(super) max_stdio_buffer_bytes: usize,
@@ -100,9 +100,9 @@ pub struct WasmStoreState {
   pub(super) observer: Option<WasmPluginObserver>,
   pub(super) slot_id: u64,
   pub(super) resources: Arc<PluginResourceRegistry>,
-  pub(super) service_cache: FxHashMap<String, Arc<WasmRpcService>>,
-  pub(super) service_cache_epoch: (u64, u64),
-  pub(super) host_calls_used: Arc<AtomicU32>,
+  service_cache: FxHashMap<String, Arc<WasmRpcService>>,
+  service_cache_epoch: (u64, u64),
+  host_calls_used: Arc<AtomicU32>,
   pub(super) pending_wasi_fuel: AtomicU64,
   pub(super) invocation_fuel_budget: Option<u64>,
   pub(super) tick_epoch: Arc<AtomicU64>,
