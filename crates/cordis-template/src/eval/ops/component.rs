@@ -16,7 +16,19 @@ use std::{borrow::Cow, cell::RefCell, collections::HashMap, path::Path, sync::Ar
 pub(super) const COMP_CACHE_SIZE: usize = 32;
 
 #[derive(Clone, Copy)]
-pub(super) struct CachedCall<'a>(*const ExecProgram, *const ScopeMap, bool, u32, &'a CompiledTemplate, &'a ExecProgram, Option<&'a Path>, [u8; 8], u8, [u8; 8], u8);
+pub(super) struct CachedCall<'a> {
+  prog_ptr: *const ExecProgram,
+  scope_map_ptr: *const ScopeMap,
+  allow_flat: bool,
+  idx: u32,
+  child: &'a CompiledTemplate,
+  cprog: &'a ExecProgram,
+  child_path: Option<&'a Path>,
+  prop_map: [u8; 8],
+  prop_len: u8,
+  slot_map: [u8; 8],
+  slot_len: u8,
+}
 
 #[derive(Clone, Copy)]
 struct CompMiss<'a> {
@@ -113,9 +125,11 @@ impl<'a> Eval<'_, 'a> {
     let h = (prog_ptr as usize).wrapping_mul(0x9e37_79b9) ^ (idx as usize).wrapping_mul(0x517c_c1b7);
     let cache_slot = ((h >> 6) ^ h) & (COMP_CACHE_SIZE - 1);
     let (mut pbuf, mut sbuf) = ([u8::MAX; 8], [u8::MAX; 8]);
-    let (target, plen, slen) = if let Some(h) = self.comp_cache.as_deref().and_then(|c| c[cache_slot].as_ref()).filter(|h| h.0 == prog_ptr && h.3 == idx && h.1 == scope_map_ptr && h.2 == allow_flat) {
-      (pbuf, sbuf) = (h.7, h.9);
-      (ChildTarget(h.4, h.5, h.6, None), if comp.props.len() > 1 { h.8 } else { 0 }, if !comp.slots.is_empty() { h.10 } else { 0 })
+    let (target, plen, slen) = if let Some(h) =
+      self.comp_cache.as_deref().and_then(|c| c[cache_slot].as_ref()).filter(|h| h.prog_ptr == prog_ptr && h.idx == idx && h.scope_map_ptr == scope_map_ptr && h.allow_flat == allow_flat)
+    {
+      (pbuf, sbuf) = (h.prop_map, h.slot_map);
+      (ChildTarget(h.child, h.cprog, h.child_path, None), if comp.props.len() > 1 { h.prop_len } else { 0 }, if !comp.slots.is_empty() { h.slot_len } else { 0 })
     } else {
       self.resolve_component_miss(CompMiss { prog, idx, cache_slot, scope, allow_flat, comp }, &mut pbuf, &mut sbuf)?
     };
@@ -170,7 +184,7 @@ impl<'a> Eval<'_, 'a> {
     let (plen, slen) = prog.fill_call_maps(comp, cprog, pbuf, sbuf);
     let (prog_ptr, scope_map_ptr) = (std::ptr::from_ref(prog), scope.1.map_or(std::ptr::null(), std::ptr::from_ref));
     self.comp_cache.get_or_insert_with(|| Box::new([None; COMP_CACHE_SIZE]))[cache_slot] =
-      Some(CachedCall(prog_ptr, scope_map_ptr, allow_flat, idx, child, cprog, child_path, *pbuf, plen, *sbuf, slen));
+      Some(CachedCall { prog_ptr, scope_map_ptr, allow_flat, idx, child, cprog, child_path, prop_map: *pbuf, prop_len: plen, slot_map: *sbuf, slot_len: slen });
     Ok((ChildTarget(child, cprog, child_path, None), plen, slen))
   }
   #[inline(always)]
