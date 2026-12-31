@@ -3,7 +3,7 @@ use super::h1_wire::{
 };
 use super::native::{HAPPY_EYEBALLS_DELAY, TcpSocketOptions, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
 use crate::{error::HttpErrorCode, headers::is_valid_http_field_value, proxy::ProxyScheme, security::SSRF_BLOCKED_PREFIX, security::is_blocked_ip};
-use ntex::{Error as NtexError, SharedCfg, codec::Decoder, connect::Connect, connect::ConnectError, http::StatusCode, util::BytesMut as NtexBytesMut};
+use ntex::{Error as NtexError, SharedCfg, codec::Decoder, connect::Connect, connect::ConnectError, http::StatusCode, util::BytePages, util::BytesMut as NtexBytesMut};
 use ntex::{io::Base, io::FilterBuf, io::FilterLayer, io::Io, io::Layer, io::Sealed, service::Ctx, service::Service};
 use std::{borrow::Cow, cell::RefCell, fmt, io, net::IpAddr, net::SocketAddr, sync::Arc};
 #[cfg(feature = "tls")]
@@ -70,7 +70,7 @@ impl H1FramingHooks<(), WriteBufs<'_>, io::Error> for ProxyWriteHooks<'_> {
   const MAX_TRAILER_BYTES: usize = MAX_HEAD_BYTES;
   const REQUIRE_TRAILER_CRLF: bool = true;
 
-  fn on_head(&mut self, buf: &[u8], io: &mut WriteBufs<'_>) -> io::Result<HeadStep<()>> {
+  fn on_head(&mut self, buf: &[u8], dst: &mut BytePages, _can_defer: bool) -> io::Result<HeadStep<()>> {
     let parsed = match parse_h1_request_head(buf, MAX_HEAD_BYTES) {
       Ok(ntex_httparse::Status::Complete(p)) if p.head_len <= MAX_HEAD_BYTES => p,
       Ok(ntex_httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => return Ok(HeadStep::NeedMore),
@@ -79,9 +79,9 @@ impl H1FramingHooks<(), WriteBufs<'_>, io::Error> for ProxyWriteHooks<'_> {
     };
     let head = &buf[..parsed.head_len];
     if let Some(sp) = memchr::memchr(b' ', head).filter(|&sp| head.get(sp + 1) == Some(&b'/')) {
-      io.1.put_slices(&[&head[..=sp], self.origin.as_bytes(), &head[sp + 1..]]);
+      dst.put_slices(&[&head[..=sp], self.origin.as_bytes(), &head[sp + 1..]]);
     } else {
-      io.1.extend_from_slice(head);
+      dst.extend_from_slice(head);
     }
     let next = match (parsed.framing.chunked, parsed.framing.content_length.filter(|&n| n > 0)) {
       (true, _) => H1Phase::ChunkSize(()),
@@ -91,7 +91,7 @@ impl H1FramingHooks<(), WriteBufs<'_>, io::Error> for ProxyWriteHooks<'_> {
     Ok(HeadStep::Advance { consumed: parsed.head_len, next })
   }
 
-  fn on_framing_error(&mut self, err: H1FramingError, _tr: Option<()>, _io: &mut WriteBufs<'_>) -> io::Result<bool> {
+  fn on_framing_error(&mut self, err: H1FramingError, _tr: Option<()>, _dst: &mut BytePages) -> io::Result<bool> {
     Err(match err {
       H1FramingError::InvalidChunkSize => inv("invalid HTTP chunk size"),
       H1FramingError::InvalidChunkCrLf => inv("invalid HTTP chunk terminator"),

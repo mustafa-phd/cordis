@@ -1324,3 +1324,253 @@ async fn http1_keepalive_head_after_write_only_fallback_drains_read_framing() {
   assert_eq!(transport.pending_trailers_len(), 0, "all trailer slots must be reclaimed");
   stream_srv.abort();
 }
+
+#[tokio::test]
+async fn http1_framing_single_read_and_split_read_parity() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  use tokio::sync::Notify;
+
+  async fn write_wire(sock: &mut tokio::net::TcpStream, wire: &[u8], split_points: &[usize]) -> bool {
+    if split_points.is_empty() {
+      return sock.write_all(wire).await.is_ok() && sock.flush().await.is_ok();
+    }
+    let mut start = 0usize;
+    for &end in split_points {
+      let end = end.min(wire.len());
+      if end > start {
+        if sock.write_all(&wire[start..end]).await.is_err() || sock.flush().await.is_err() {
+          return false;
+        }
+        tokio::task::yield_now().await;
+        start = end;
+      }
+    }
+    start >= wire.len() || (sock.write_all(&wire[start..]).await.is_ok() && sock.flush().await.is_ok())
+  }
+
+  // 1. Keep-alive parity: 1xx + fixed, 1xx + chunked (no trailers), 1xx + chunked (with trailers & spoofed header),
+  //    204 No Content, plain fixed body, plain chunked without trailers, plain chunked with trailers.
+  for split_mode in [false, true] {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind parity server");
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+
+    let srv = tokio::spawn(async move {
+      loop {
+        let Ok((mut sock, _)) = listener.accept().await else { break };
+        let _ = sock.set_nodelay(true);
+        accepts_srv.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(async move {
+          while let Some((head, _, _)) = read_h1_request_full(&mut sock).await {
+            let path = request_path(&head);
+            let (wire, splits): (&[u8], &[usize]) = match path {
+              "/1xx-fixed" => (
+                b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nfixed-body",
+                &[12, 35, 57, 72, 95, 100],
+              ),
+              "/1xx-chunked-no-tr" => (
+                b"HTTP/1.1 103 Early Hints\r\nLink: </b.js>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                &[15, 56, 70, 101, 104, 111, 116],
+              ),
+              "/1xx-chunked-tr" => (
+                b"HTTP/1.1 103 Early Hints\r\nLink: </c.js>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Cordis-Internal-Trailer-Id: 00000000000000000000000000000001\r\n\r\n4\r\npart\r\n0\r\nX-Parity: yes\r\n\r\n",
+                &[20, 56, 90, 165, 173, 185, 198],
+              ),
+              "/no-body" => (b"HTTP/1.1 204 No Content\r\nX-Empty: 1\r\n\r\n", &[10, 28, 38]),
+              "/fixed" => (b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello-fixed", &[10, 38, 44]),
+              "/chunked-no-tr" => (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", &[20, 48, 52, 57, 63, 66]),
+              "/chunked-tr" => (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nX-One: 1\r\nX-Two: 2\r\n\r\n", &[22, 49, 53, 59, 68, 79]),
+              _ => break,
+            };
+            if !write_wire(&mut sock, wire, if split_mode { splits } else { &[] }).await {
+              break;
+            }
+          }
+        });
+      }
+    });
+
+    let transport = Arc::new(single_worker_transport());
+    let (_ctx, http) = http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
+    let base = format!("http://127.0.0.1:{port}");
+
+    let r1 = http.get(format!("{base}/1xx-fixed")).send().await.expect("1xx-fixed");
+    assert_eq!(r1.status, 200);
+    assert!(r1.take_trailers_receiver().is_none());
+    assert_eq!(r1.text().await.unwrap(), "fixed-body");
+
+    let r2 = http.get(format!("{base}/1xx-chunked-no-tr")).send().await.expect("1xx-chunked-no-tr");
+    let tr2 = r2.take_trailers_receiver().expect("1xx-chunked-no-tr trailers receiver");
+    assert_eq!(r2.text().await.unwrap(), "hello");
+    assert!(tr2.await.unwrap().is_none(), "expected no trailers (split={split_mode})");
+
+    let r3 = http.get(format!("{base}/1xx-chunked-tr")).send().await.expect("1xx-chunked-tr");
+    assert!(r3.headers.get("x-cordis-internal-trailer-id").is_none());
+    let tr3 = r3.take_trailers_receiver().expect("1xx-chunked-tr trailers receiver");
+    assert_eq!(r3.text().await.unwrap(), "part");
+    assert_eq!(tr3.await.unwrap().unwrap().get("x-parity"), Some("yes"));
+
+    let r4 = http.get(format!("{base}/no-body")).send().await.expect("no-body");
+    assert_eq!(r4.status, 204);
+    assert!(r4.take_trailers_receiver().is_none());
+
+    let r5 = http.get(format!("{base}/fixed")).send().await.expect("fixed");
+    assert!(r5.take_trailers_receiver().is_none());
+    assert_eq!(r5.text().await.unwrap(), "hello-fixed");
+
+    let r6 = http.get(format!("{base}/chunked-no-tr")).send().await.expect("chunked-no-tr");
+    let tr6 = r6.take_trailers_receiver().expect("chunked-no-tr trailers receiver");
+    assert_eq!(r6.text().await.unwrap(), "abcde");
+    assert!(tr6.await.unwrap().is_none(), "expected no trailers (split={split_mode})");
+
+    let r7 = http.get(format!("{base}/chunked-tr")).send().await.expect("chunked-tr");
+    let tr7 = r7.take_trailers_receiver().expect("chunked-tr trailers receiver");
+    assert_eq!(r7.text().await.unwrap(), "hi");
+    let t7 = tr7.await.unwrap().unwrap();
+    assert_eq!(t7.get("x-one"), Some("1"));
+    assert_eq!(t7.get("x-two"), Some("2"));
+
+    assert_eq!(accepts.load(Ordering::Relaxed), 1, "expected keep-alive reuse (split={split_mode})");
+    assert_eq!(transport.pending_trailers_len(), 0, "no leaked trailer slots (split={split_mode})");
+    srv.abort();
+  }
+
+  // 2. Bare LF trailer rejection & oversized trailer section parity (single-read vs split-read).
+  for split_mode in [false, true] {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind edge parity server");
+    let port = listener.local_addr().unwrap().port();
+    let release_split = Arc::new(Notify::new());
+    let release_srv = Arc::clone(&release_split);
+
+    let srv = tokio::spawn(async move {
+      loop {
+        let Ok((mut sock, _)) = listener.accept().await else { break };
+        let _ = sock.set_nodelay(true);
+        let rel = Arc::clone(&release_srv);
+        tokio::spawn(async move {
+          let mut buf = [0u8; 4096];
+          let Ok(n) = sock.read(&mut buf).await else { return };
+          let head = String::from_utf8_lossy(&buf[..n]);
+          let path = request_path(&head);
+          match path {
+            "/bare-lf-trailer" => {
+              let part1 = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n";
+              let part2 = b"0\r\nX-Bad: val\n\r\n";
+              if split_mode {
+                if sock.write_all(part1).await.is_ok() && sock.flush().await.is_ok() {
+                  rel.notified().await;
+                  let _ = sock.write_all(part2).await;
+                }
+              } else {
+                let mut all = Vec::with_capacity(part1.len() + part2.len());
+                all.extend_from_slice(part1);
+                all.extend_from_slice(part2);
+                let _ = sock.write_all(&all).await;
+              }
+            }
+            "/oversized-single-line" => {
+              let part1 = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n";
+              let mut part2 = Vec::with_capacity(70 * 1024);
+              part2.extend_from_slice(b"0\r\nX-Huge: ");
+              part2.resize(part2.len() + 65 * 1024, b'a');
+              part2.extend_from_slice(b"\r\n\r\n");
+              if split_mode {
+                if sock.write_all(part1).await.is_ok() && sock.flush().await.is_ok() {
+                  rel.notified().await;
+                  let _ = sock.write_all(&part2).await;
+                }
+              } else {
+                let mut all = Vec::with_capacity(part1.len() + part2.len());
+                all.extend_from_slice(part1);
+                all.extend_from_slice(&part2);
+                let _ = sock.write_all(&all).await;
+              }
+            }
+            "/oversized-multi-line" => {
+              let part1 = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n";
+              let mut part2 = Vec::with_capacity(76 * 1024);
+              part2.extend_from_slice(b"0\r\nX-First: ok\r\n");
+              let pad = "p".repeat(1000);
+              for i in 0..70usize {
+                part2.extend_from_slice(format!("X-Pad-{i:02}: {pad}\r\n").as_bytes());
+              }
+              part2.extend_from_slice(b"X-After-Limit: dropped\r\n\r\n");
+              if split_mode {
+                if sock.write_all(part1).await.is_ok() && sock.flush().await.is_ok() {
+                  rel.notified().await;
+                  for chunk in part2.chunks(4096) {
+                    if sock.write_all(chunk).await.is_err() || sock.flush().await.is_err() {
+                      break;
+                    }
+                    tokio::task::yield_now().await;
+                  }
+                }
+              } else {
+                let mut all = Vec::with_capacity(part1.len() + part2.len());
+                all.extend_from_slice(part1);
+                all.extend_from_slice(&part2);
+                let _ = sock.write_all(&all).await;
+              }
+            }
+            _ => {}
+          }
+        });
+      }
+    });
+
+    let transport = Arc::new(single_worker_transport());
+    let (_ctx, http) = http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
+    let base = format!("http://127.0.0.1:{port}");
+
+    // Bare LF trailer rejection: must never deliver `x-bad` as a valid trailer.
+    if let Ok(r) = http.get(format!("{base}/bare-lf-trailer")).send().await {
+      let tr_fut = r.take_trailers_receiver();
+      if split_mode {
+        release_split.notify_one();
+      }
+      let _ = r.bytes().await;
+      if let Some(tr_fut) = tr_fut
+        && let Ok(Some(hdrs)) = tr_fut.await
+      {
+        assert!(hdrs.get("x-bad").is_none(), "bare LF trailer must be rejected (split={split_mode})");
+      }
+    }
+    assert_eq!(transport.pending_trailers_len(), 0, "bare LF must not leak slots (split={split_mode})");
+
+    // Oversized single trailer line (>64 KiB) terminated with CRLF: must trigger TrailerSectionTooLarge and not deliver `x-huge`.
+    if let Ok(r) = http.get(format!("{base}/oversized-single-line")).send().await {
+      let tr_fut = r.take_trailers_receiver();
+      if split_mode {
+        release_split.notify_one();
+      }
+      let _ = r.bytes().await;
+      if let Some(tr_fut) = tr_fut
+        && let Ok(Some(hdrs)) = tr_fut.await
+      {
+        assert!(hdrs.get("x-huge").is_none(), "oversized single trailer line must be rejected (split={split_mode})");
+      }
+    }
+    assert_eq!(transport.pending_trailers_len(), 0, "oversized single line must not leak slots (split={split_mode})");
+
+    // Cumulative multi-line trailer section (>64 KiB): never delivers trailers past MAX_TRAILER_SECTION_BYTES and never leaks slots.
+    if let Ok(r) = http.get(format!("{base}/oversized-multi-line")).send().await {
+      let tr_fut = r.take_trailers_receiver();
+      if split_mode {
+        release_split.notify_one();
+      }
+      if let Ok(body) = r.text().await {
+        assert_eq!(body, "ok", "unexpected body on oversized-multi-line (split={split_mode})");
+        if let Some(tr_fut) = tr_fut
+          && let Ok(Some(hdrs)) = tr_fut.await
+        {
+          assert_eq!(hdrs.get("x-first"), Some("ok"), "first trailer before 64 KiB limit should be parsed (split={split_mode})");
+          assert!(hdrs.get("x-after-limit").is_none(), "trailer past 64 KiB section limit must be dropped (split={split_mode})");
+        }
+      }
+    }
+    assert_eq!(transport.pending_trailers_len(), 0, "oversized multi-line must not leak slots (split={split_mode})");
+
+    srv.abort();
+  }
+}

@@ -184,22 +184,42 @@ pub(super) fn move_read_bytes(src: NtexBytesMut, dst: &mut NtexBytesMut) {
   if dst.is_empty() { *dst = src } else { dst.extend_from_slice(&src) }
 }
 
-pub(super) trait WireBufs {
-  fn src_is_empty(&self) -> bool;
-  fn src_front_slice(&self) -> Option<&[u8]>;
-  fn refill_cursor(&mut self, cursor: &mut CursorBuf, max_len: usize) -> bool;
+pub(super) trait WireDst {
   fn emit_slice(&mut self, s: &[u8]);
+}
+impl WireDst for BytePages {
+  fn emit_slice(&mut self, s: &[u8]) {
+    (!s.is_empty()).then(|| self.extend_from_slice(s));
+  }
+}
+impl WireDst for NtexBytesMut {
+  fn emit_slice(&mut self, s: &[u8]) {
+    (!s.is_empty()).then(|| self.extend_from_slice(s));
+  }
+}
+
+pub(super) trait WireBufs {
+  type Dst: WireDst;
+  fn src_is_empty(&self) -> bool;
+  fn split_front(&mut self) -> (Option<&[u8]>, &mut Self::Dst);
+  fn dst_mut(&mut self) -> &mut Self::Dst;
+  fn refill_cursor(&mut self, cursor: &mut CursorBuf, max_len: usize) -> bool;
+  fn discard_src(&mut self, n: usize);
   fn forward_src(&mut self, max_bytes: usize) -> usize;
   fn flush_all(&mut self, cursor: &mut CursorBuf);
 }
 
 pub(super) struct WriteBufs<'a>(pub(super) &'a mut BytePages, pub(super) &'a mut BytePages);
 impl WireBufs for WriteBufs<'_> {
+  type Dst = BytePages;
   fn src_is_empty(&self) -> bool {
     self.0.is_empty()
   }
-  fn src_front_slice(&self) -> Option<&[u8]> {
-    self.0.iter().next().filter(|s| !s.is_empty())
+  fn split_front(&mut self) -> (Option<&[u8]>, &mut Self::Dst) {
+    (self.0.iter().next().filter(|s| !s.is_empty()), self.1)
+  }
+  fn dst_mut(&mut self) -> &mut Self::Dst {
+    self.1
   }
   fn refill_cursor(&mut self, cursor: &mut CursorBuf, max_len: usize) -> bool {
     let take = self.0.len().min(max_len.saturating_sub(cursor.len()));
@@ -208,8 +228,10 @@ impl WireBufs for WriteBufs<'_> {
     self.0.split_to(take).iter().for_each(|s| cursor.buf.extend_from_slice(s));
     true
   }
-  fn emit_slice(&mut self, s: &[u8]) {
-    (!s.is_empty()).then(|| self.1.extend_from_slice(s));
+  fn discard_src(&mut self, n: usize) {
+    if n > 0 {
+      let _ = self.0.split_to(n);
+    }
   }
   fn forward_src(&mut self, max_bytes: usize) -> usize {
     let t = max_bytes.min(self.0.len());
@@ -221,7 +243,7 @@ impl WireBufs for WriteBufs<'_> {
     t
   }
   fn flush_all(&mut self, cursor: &mut CursorBuf) {
-    self.emit_slice(cursor.as_slice());
+    self.1.emit_slice(cursor.as_slice());
     cursor.clear();
     (!self.0.is_empty()).then(|| self.0.move_to(self.1));
   }
@@ -229,11 +251,15 @@ impl WireBufs for WriteBufs<'_> {
 
 pub(super) struct ReadBufs<'a>(pub(super) &'a mut NtexBytesMut, pub(super) &'a mut NtexBytesMut);
 impl WireBufs for ReadBufs<'_> {
+  type Dst = NtexBytesMut;
   fn src_is_empty(&self) -> bool {
     self.0.is_empty()
   }
-  fn src_front_slice(&self) -> Option<&[u8]> {
-    (!self.0.is_empty()).then_some(&self.0[..])
+  fn split_front(&mut self) -> (Option<&[u8]>, &mut Self::Dst) {
+    ((!self.0.is_empty()).then_some(&self.0[..]), self.1)
+  }
+  fn dst_mut(&mut self) -> &mut Self::Dst {
+    self.1
   }
   fn refill_cursor(&mut self, cursor: &mut CursorBuf, max_len: usize) -> bool {
     let take = self.0.len().min(max_len.saturating_sub(cursor.len()));
@@ -242,8 +268,12 @@ impl WireBufs for ReadBufs<'_> {
     cursor.buf.extend_from_slice(&self.0.split_to(take));
     true
   }
-  fn emit_slice(&mut self, s: &[u8]) {
-    (!s.is_empty()).then(|| self.1.extend_from_slice(s));
+  fn discard_src(&mut self, n: usize) {
+    if n >= self.0.len() {
+      self.0.clear();
+    } else if n > 0 {
+      let _ = self.0.split_to(n);
+    }
   }
   fn forward_src(&mut self, max_bytes: usize) -> usize {
     let t = max_bytes.min(self.0.len());
@@ -255,7 +285,7 @@ impl WireBufs for ReadBufs<'_> {
     t
   }
   fn flush_all(&mut self, cursor: &mut CursorBuf) {
-    self.emit_slice(cursor.as_slice());
+    self.1.emit_slice(cursor.as_slice());
     cursor.clear();
     move_read_bytes(std::mem::take(self.0), self.1);
   }
@@ -270,6 +300,13 @@ pub(super) enum H1Phase<T = ()> {
   ChunkTrailers(T),
 }
 impl<T> H1Phase<T> {
+  pub(super) fn chunked_mut(&mut self) -> Option<&mut T> {
+    match self {
+      H1Phase::Body { chunked, .. } => chunked.as_mut(),
+      H1Phase::ChunkSize(tr) | H1Phase::ChunkCrLf(tr) | H1Phase::ChunkTrailers(tr) => Some(tr),
+      H1Phase::Head => None,
+    }
+  }
   pub(super) fn take_chunked(&mut self) -> Option<T> {
     match std::mem::replace(self, H1Phase::Head) {
       H1Phase::Body { chunked, .. } => chunked,
@@ -282,7 +319,14 @@ impl<T> H1Phase<T> {
 pub(super) enum HeadStep<T> {
   NeedMore,
   Advance { consumed: usize, next: H1Phase<T> },
+  Forward { consumed: usize, next: H1Phase<T> },
+  Defer { consumed: usize, next: H1Phase<T> },
   Passthrough,
+}
+
+pub(super) enum DeferredEnd {
+  ForwardUnchanged { passthrough: bool },
+  Emitted { passthrough: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,164 +341,199 @@ pub(super) trait H1FramingHooks<T, B: WireBufs, E> {
   const MAX_HEAD_BYTES: usize;
   const MAX_TRAILER_BYTES: usize;
   const REQUIRE_TRAILER_CRLF: bool;
-  fn on_head(&mut self, buf: &[u8], io: &mut B) -> Result<HeadStep<T>, E>;
-  fn on_fixed_body_end(&mut self, _io: &mut B) -> bool {
+  fn on_head(&mut self, buf: &[u8], dst: &mut B::Dst, can_defer: bool) -> Result<HeadStep<T>, E>;
+  fn on_fixed_body_end(&mut self, _dst: &mut B::Dst) -> bool {
     false
   }
-  fn on_trailer_line(&mut self, line: &[u8], _tr: &mut T, io: &mut B) {
-    io.emit_slice(line);
-  }
-  fn on_trailers_end(&mut self, _tr: T, io: &mut B) -> bool {
-    io.emit_slice(b"\r\n");
+  fn on_trailer_line(&mut self, _line: &[u8], _tr: &mut T) {}
+  fn on_trailers_end(&mut self, _tr: T, dst: &mut B::Dst) -> bool {
+    dst.emit_slice(b"\r\n");
     false
   }
-  fn on_framing_error(&mut self, err: H1FramingError, tr: Option<T>, io: &mut B) -> Result<bool, E>;
+  fn on_deferred_head_stream(&mut self, _head: &[u8], _tr: Option<&mut T>, _dst: &mut B::Dst) -> bool {
+    true
+  }
+  fn on_deferred_trailers_end(&mut self, _head: &[u8], _body_and_trailers: &[u8], _tr: T, _dst: &mut B::Dst) -> DeferredEnd {
+    DeferredEnd::ForwardUnchanged { passthrough: false }
+  }
+  fn on_framing_error(&mut self, err: H1FramingError, tr: Option<T>, dst: &mut B::Dst) -> Result<bool, E>;
 }
 
-pub(super) fn scan_chunked_run<T>(phase: &mut H1Phase<T>, data: &[u8], max_head: usize) -> (usize, Option<H1FramingError>) {
+enum SliceExit<T> {
+  Flush(usize),
+  Discard { pos: usize, passthrough: bool },
+  Refill { forward_pos: usize, discard_pos: usize, prev_rem: usize },
+  TrailersEnd { forward_pos: usize, tr: T },
+  Passthrough,
+}
+
+fn scan_slice<T, B: WireBufs, E, H: H1FramingHooks<T, B, E>>(phase: &mut H1Phase<T>, data: &[u8], dst: &mut B::Dst, hooks: &mut H, can_defer: bool) -> Result<SliceExit<T>, E> {
   let mut pos = 0usize;
+  let mut deferred_head: Option<usize> = None;
+  let materialize_refill = |deferred_head: &mut Option<usize>, phase: &mut H1Phase<T>, pos: usize, dst: &mut B::Dst, hooks: &mut H| -> SliceExit<T> {
+    if let Some(head_len) = deferred_head.take() {
+      if hooks.on_deferred_head_stream(&data[..head_len], phase.chunked_mut(), dst) {
+        return SliceExit::Passthrough;
+      }
+      dst.emit_slice(&data[head_len..pos]);
+      SliceExit::Refill { forward_pos: 0, discard_pos: pos, prev_rem: data.len() - pos }
+    } else {
+      SliceExit::Refill { forward_pos: pos, discard_pos: 0, prev_rem: data.len() - pos }
+    }
+  };
   while pos < data.len() {
-    match phase {
+    let err_kind = match phase {
+      H1Phase::Head => {
+        if pos > 0 {
+          return Ok(SliceExit::Flush(pos));
+        }
+        match hooks.on_head(data, dst, can_defer)? {
+          HeadStep::NeedMore => return Ok(SliceExit::Refill { forward_pos: 0, discard_pos: 0, prev_rem: data.len() }),
+          HeadStep::Advance { consumed, next } => return (*phase = next, Ok(SliceExit::Discard { pos: consumed, passthrough: false })).1,
+          HeadStep::Forward { consumed, next } => (pos = consumed, *phase = next, None).2,
+          HeadStep::Defer { consumed, next } => (can_defer.then(|| deferred_head = Some(consumed)), pos = consumed, *phase = next, None).3,
+          HeadStep::Passthrough => return Ok(SliceExit::Passthrough),
+        }
+      }
       H1Phase::ChunkSize(_) => match httparse::parse_chunk_size(&data[pos..]) {
         Ok(Status::Complete((n, sz))) => {
           pos += n;
           if let Some(tr) = phase.take_chunked() {
             *phase = if sz == 0 { H1Phase::ChunkTrailers(tr) } else { H1Phase::Body { rem: sz, chunked: Some(tr) } };
           }
-          if sz == 0 {
-            break;
-          }
+          None
         }
-        Ok(Status::Partial) if data.len() - pos <= max_head => break,
-        _ => return (pos, Some(H1FramingError::InvalidChunkSize)),
+        Ok(Status::Partial) if data.len() - pos <= H::MAX_HEAD_BYTES => return Ok(materialize_refill(&mut deferred_head, phase, pos, dst, hooks)),
+        _ => Some(H1FramingError::InvalidChunkSize),
       },
-      H1Phase::Body { rem, chunked: Some(_) } => {
+      H1Phase::Body { rem, .. } => {
         let take = usize::try_from(*rem).unwrap_or(usize::MAX).min(data.len() - pos);
         pos += take;
         *rem -= take as u64;
-        if *rem == 0
-          && let Some(tr) = phase.take_chunked()
-        {
-          *phase = H1Phase::ChunkCrLf(tr);
+        if *rem == 0 {
+          if let Some(tr) = phase.take_chunked() {
+            *phase = H1Phase::ChunkCrLf(tr);
+          } else if hooks.on_fixed_body_end(dst) {
+            return Ok(SliceExit::Passthrough);
+          }
         }
+        None
       }
       H1Phase::ChunkCrLf(_) => {
         if data.len() - pos < 2 {
-          break;
+          return Ok(materialize_refill(&mut deferred_head, phase, pos, dst, hooks));
         }
         if &data[pos..pos + 2] != b"\r\n" {
-          return (pos, Some(H1FramingError::InvalidChunkCrLf));
-        }
-        pos += 2;
-        if let Some(tr) = phase.take_chunked() {
-          *phase = H1Phase::ChunkSize(tr);
+          Some(H1FramingError::InvalidChunkCrLf)
+        } else {
+          pos += 2;
+          if let Some(tr) = phase.take_chunked() {
+            *phase = H1Phase::ChunkSize(tr);
+          }
+          None
         }
       }
-      _ => break,
+      H1Phase::ChunkTrailers(tr) => {
+        let slice = &data[pos..];
+        let limit = slice.len().min(H::MAX_TRAILER_BYTES);
+        if let Some(lf) = memchr::memchr(b'\n', &slice[..limit]) {
+          if H::REQUIRE_TRAILER_CRLF && (lf == 0 || slice[lf - 1] != b'\r') {
+            Some(H1FramingError::InvalidTrailerLine)
+          } else if lf == 1 && slice[0] == b'\r' {
+            pos += 2;
+            if let Some(tr) = phase.take_chunked() {
+              if let Some(head_len) = deferred_head.take() {
+                match hooks.on_deferred_trailers_end(&data[..head_len], &data[head_len..pos], tr, dst) {
+                  DeferredEnd::ForwardUnchanged { passthrough: false } => {}
+                  DeferredEnd::ForwardUnchanged { passthrough: true } => return Ok(SliceExit::Passthrough),
+                  DeferredEnd::Emitted { passthrough } => return Ok(SliceExit::Discard { pos, passthrough }),
+                }
+              } else {
+                return Ok(SliceExit::TrailersEnd { forward_pos: pos - 2, tr });
+              }
+            }
+            None
+          } else {
+            hooks.on_trailer_line(&slice[..=lf], tr);
+            pos += lf + 1;
+            None
+          }
+        } else if slice.len() > H::MAX_TRAILER_BYTES {
+          Some(H1FramingError::TrailerSectionTooLarge)
+        } else {
+          return Ok(materialize_refill(&mut deferred_head, phase, pos, dst, hooks));
+        }
+      }
+    };
+    if let Some(err) = err_kind {
+      deferred_head = None;
+      if hooks.on_framing_error(err, phase.take_chunked(), dst)? {
+        return Ok(SliceExit::Passthrough);
+      }
     }
   }
-  (pos, None)
+  if let Some(head_len) = deferred_head.take() {
+    if hooks.on_deferred_head_stream(&data[..head_len], phase.chunked_mut(), dst) {
+      return Ok(SliceExit::Passthrough);
+    }
+    dst.emit_slice(&data[head_len..pos]);
+    return Ok(SliceExit::Discard { pos, passthrough: false });
+  }
+  Ok(SliceExit::Flush(pos))
 }
 
 pub(super) fn drive_h1_framing<T, B: WireBufs, E, H: H1FramingHooks<T, B, E>>(phase: &mut H1Phase<T>, cursor: &mut CursorBuf, io: &mut B, hooks: &mut H) -> Result<bool, E> {
   let refill_cap = H::MAX_HEAD_BYTES.max(H::MAX_TRAILER_BYTES) + 1;
   loop {
     bail_if!(io.src_is_empty() && cursor.is_empty(), Ok(false));
-    if matches!(phase, H1Phase::ChunkSize(_) | H1Phase::ChunkCrLf(_) | H1Phase::Body { chunked: Some(_), .. }) {
-      let (consumed, err_kind) = if cursor.is_empty() {
-        if let Some(front) = io.src_front_slice() {
-          let (c, e) = scan_chunked_run(phase, front, H::MAX_HEAD_BYTES);
-          if c > 0 {
-            let _ = io.forward_src(c);
-          }
-          (c, e)
-        } else {
-          (0, None)
-        }
-      } else {
-        let (c, e) = scan_chunked_run(phase, cursor.as_slice(), H::MAX_HEAD_BYTES);
-        if c > 0 {
-          io.emit_slice(&cursor.as_slice()[..c]);
-          cursor.consume(c);
-        }
-        (c, e)
+    let from_front = cursor.is_empty();
+    let exit = if from_front {
+      let (Some(front), dst) = io.split_front() else {
+        return Ok(false);
       };
-      if let Some(err) = err_kind {
-        let tr = phase.take_chunked();
-        if hooks.on_framing_error(err, tr, io)? {
+      scan_slice(phase, front, dst, hooks, true)?
+    } else {
+      scan_slice(phase, cursor.as_slice(), io.dst_mut(), hooks, false)?
+    };
+    let forward = |n: usize, cursor: &mut CursorBuf, io: &mut B| {
+      if n > 0 {
+        if from_front {
+          let _ = io.forward_src(n);
+        } else {
+          io.dst_mut().emit_slice(&cursor.as_slice()[..n]);
+          cursor.consume(n);
+        }
+      }
+    };
+    let discard = |n: usize, cursor: &mut CursorBuf, io: &mut B| {
+      if n > 0 {
+        if from_front { io.discard_src(n) } else { cursor.consume(n) }
+      }
+    };
+    match exit {
+      SliceExit::Flush(pos) => forward(pos, cursor, io),
+      SliceExit::Discard { pos, passthrough } => {
+        discard(pos, cursor, io);
+        if passthrough {
           return (io.flush_all(cursor), Ok(true)).1;
         }
-        continue;
       }
-      if consumed > 0 {
-        continue;
-      }
-      if matches!(phase, H1Phase::ChunkSize(_) | H1Phase::ChunkCrLf(_)) {
-        if !io.refill_cursor(cursor, refill_cap) {
+      SliceExit::Refill { forward_pos, discard_pos, prev_rem } => {
+        forward(forward_pos, cursor, io);
+        discard(discard_pos, cursor, io);
+        if !io.refill_cursor(cursor, refill_cap) || (from_front && cursor.len() <= prev_rem) {
           return Ok(false);
         }
-        continue;
       }
-    }
-    if let H1Phase::Body { rem, .. } = phase {
-      let cap = usize::try_from(*rem).unwrap_or(usize::MAX);
-      let take = if !cursor.is_empty() {
-        let t = cap.min(cursor.len());
-        (io.emit_slice(&cursor.as_slice()[..t]), cursor.consume(t), t).2
-      } else {
-        io.forward_src(cap)
-      };
-      *rem -= take as u64;
-      if *rem == 0 {
-        if let Some(tr) = phase.take_chunked() {
-          *phase = H1Phase::ChunkCrLf(tr);
-        } else if hooks.on_fixed_body_end(io) {
+      SliceExit::TrailersEnd { forward_pos, tr } => {
+        forward(forward_pos, cursor, io);
+        let passthrough = hooks.on_trailers_end(tr, io.dst_mut());
+        discard(2, cursor, io);
+        if passthrough {
           return (io.flush_all(cursor), Ok(true)).1;
         }
       }
-      continue;
-    }
-    if cursor.is_empty() {
-      io.refill_cursor(cursor, refill_cap);
-    }
-    let mut err_kind = None;
-    let need_more = match phase {
-      H1Phase::Head => match hooks.on_head(cursor.as_slice(), io)? {
-        HeadStep::Advance { consumed, next } => (cursor.consume(consumed), *phase = next, false).2,
-        HeadStep::NeedMore => true,
-        HeadStep::Passthrough => return (io.flush_all(cursor), Ok(true)).1,
-      },
-      H1Phase::ChunkTrailers(tr) => {
-        let slice = cursor.as_slice();
-        if let Some(lf) = memchr::memchr(b'\n', slice) {
-          if H::REQUIRE_TRAILER_CRLF && (lf == 0 || slice[lf - 1] != b'\r') {
-            (err_kind = Some(H1FramingError::InvalidTrailerLine), false).1
-          } else if lf == 1 && slice[0] == b'\r' {
-            cursor.consume(2);
-            if let Some(tr) = phase.take_chunked()
-              && hooks.on_trailers_end(tr, io)
-            {
-              return (io.flush_all(cursor), Ok(true)).1;
-            }
-            false
-          } else {
-            (hooks.on_trailer_line(&slice[..=lf], tr, io), cursor.consume(lf + 1), false).2
-          }
-        } else if cursor.len() > H::MAX_TRAILER_BYTES {
-          (err_kind = Some(H1FramingError::TrailerSectionTooLarge), false).1
-        } else {
-          true
-        }
-      }
-      H1Phase::ChunkSize(_) | H1Phase::ChunkCrLf(_) | H1Phase::Body { .. } => false,
-    };
-    if let Some(err) = err_kind {
-      let tr = phase.take_chunked();
-      if hooks.on_framing_error(err, tr, io)? {
-        return (io.flush_all(cursor), Ok(true)).1;
-      }
-    } else if need_more && !io.refill_cursor(cursor, refill_cap) {
-      return Ok(false);
+      SliceExit::Passthrough => return (io.flush_all(cursor), Ok(true)).1,
     }
   }
 }
