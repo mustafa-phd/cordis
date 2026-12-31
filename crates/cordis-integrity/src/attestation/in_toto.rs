@@ -1,8 +1,8 @@
-use super::value::{AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MapLimits, validate_attestation_map};
+use super::value::{AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MapLimits, de_opt_attestation_map, validate_attestation_map};
 use super::{
   IN_TOTO_STATEMENT_V1_TYPE, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_IN_TOTO_DESCRIPTOR_ANNOTATION_KEY_BYTES, MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS, MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES,
   MAX_IN_TOTO_DESCRIPTOR_CONTENT_B64_BYTES, MAX_IN_TOTO_DESCRIPTOR_CONTENT_BYTES, MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, MAX_IN_TOTO_DIGEST_ALG_BYTES, MAX_IN_TOTO_DIGEST_HEX_BYTES,
-  MAX_IN_TOTO_DIGESTS_PER_SUBJECT, MAX_IN_TOTO_SUBJECTS, is_valid_lowercase_hex, validate_standard_base64,
+  MAX_IN_TOTO_DIGESTS_PER_SUBJECT, MAX_IN_TOTO_SUBJECTS, StrMapLimits, de_bounded_seq, de_bounded_str, de_bounded_str_map, de_opt_bounded_str, is_valid_lowercase_hex, validate_standard_base64,
 };
 use crate::codec::decode_hex_array;
 use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, ser_err};
@@ -18,20 +18,60 @@ const ANNOTATION_MAP_LIMITS: MapLimits = MapLimits {
   max_depth: MAX_ATTESTATION_VALUE_DEPTH,
   entries_kind: "in-toto descriptor annotations",
   key_kind: "in-toto descriptor annotation key bytes",
-  empty_key_err: "in-toto descriptor annotation key cannot be empty",
+  empty_key_err: Some("in-toto descriptor annotation key cannot be empty"),
   bytes_kind: "in-toto descriptor annotations bytes",
 };
+
+fn de_desc_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+  de_opt_bounded_str(d, MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, "in-toto descriptor name bytes", None)
+}
+fn de_desc_uri<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+  de_opt_bounded_str(d, MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, "in-toto descriptor uri bytes", None)
+}
+const DIGEST_MAP_LIMITS: StrMapLimits = StrMapLimits {
+  max_entries: MAX_IN_TOTO_DIGESTS_PER_SUBJECT,
+  entries_kind: "in-toto subject digests",
+  max_key: MAX_IN_TOTO_DIGEST_ALG_BYTES,
+  key_kind: "in-toto digest algorithm bytes",
+  empty_key_err: Some("in-toto digest algorithm cannot be empty"),
+  max_val: MAX_IN_TOTO_DIGEST_HEX_BYTES,
+  val_kind: "in-toto digest hex bytes",
+  empty_val_err: Some("in-toto subject digest hex cannot be empty"),
+};
+
+fn de_desc_digest<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+  de_bounded_str_map(d, &DIGEST_MAP_LIMITS)
+}
+fn de_desc_download_location<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+  de_opt_bounded_str(d, MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, "in-toto descriptor downloadLocation bytes", Some("in-toto descriptor downloadLocation cannot be empty"))
+}
+fn de_desc_media_type<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+  de_opt_bounded_str(d, MAX_DSSE_PAYLOAD_TYPE_BYTES, "in-toto descriptor mediaType bytes", None)
+}
+fn de_desc_content<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+  de_opt_bounded_str(d, MAX_IN_TOTO_DESCRIPTOR_CONTENT_B64_BYTES, "in-toto descriptor content bytes", None)
+}
+fn de_desc_annotations<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BTreeMap<String, AttestationValue>>, D::Error> {
+  de_opt_attestation_map(d, &ANNOTATION_MAP_LIMITS)
+}
 
 /// in-toto Attestation Framework v1 ResourceDescriptor.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ResourceDescriptor {
+  #[serde(deserialize_with = "de_desc_name")]
   pub name: Option<String>,
+  #[serde(deserialize_with = "de_desc_uri")]
   pub uri: Option<String>,
+  #[serde(deserialize_with = "de_desc_digest")]
   pub digest: BTreeMap<String, String>,
+  #[serde(deserialize_with = "de_desc_download_location")]
   pub download_location: Option<String>,
+  #[serde(deserialize_with = "de_desc_media_type")]
   pub media_type: Option<String>,
+  #[serde(deserialize_with = "de_desc_content")]
   pub content: Option<String>,
+  #[serde(deserialize_with = "de_desc_annotations")]
   pub annotations: Option<BTreeMap<String, AttestationValue>>,
 }
 
@@ -149,13 +189,25 @@ pub trait InTotoPredicate {
   fn validate(&self) -> Result<(), IntegrityError>;
 }
 
+fn de_statement_type<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+  de_bounded_str(d, MAX_DSSE_PAYLOAD_TYPE_BYTES, "in-toto statement _type bytes", Some("in-toto statement _type cannot be empty"))
+}
+fn de_statement_subjects<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ResourceDescriptor>, D::Error> {
+  de_bounded_seq(d, MAX_IN_TOTO_SUBJECTS, "in-toto statement subjects")
+}
+fn de_predicate_type<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+  de_bounded_str(d, MAX_DSSE_PAYLOAD_TYPE_BYTES, "in-toto predicateType bytes", Some("in-toto predicateType cannot be empty"))
+}
+
 /// in-toto Attestation Statement v1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InTotoStatement<P> {
-  #[serde(rename = "_type")]
+  #[serde(rename = "_type", deserialize_with = "de_statement_type")]
   pub statement_type: String,
+  #[serde(deserialize_with = "de_statement_subjects")]
   pub subject: Vec<ResourceDescriptor>,
+  #[serde(deserialize_with = "de_predicate_type")]
   pub predicate_type: String,
   pub predicate: P,
 }

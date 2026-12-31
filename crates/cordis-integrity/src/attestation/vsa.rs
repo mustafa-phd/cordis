@@ -1,20 +1,72 @@
 use super::slsa::{index_descriptors_by_uri, parse_rfc3339_unix_secs, validate_rfc3339_timestamp, validate_version_map, verify_pinned_digests, verify_required_versions};
 use super::{
-  InTotoPredicate, InTotoStatement, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, MAX_IN_TOTO_SUBJECTS, MAX_SLSA_VSA_DEPENDENCY_LEVELS, MAX_SLSA_VSA_LEVEL_BYTES,
-  MAX_SLSA_VSA_VERIFIED_LEVELS, MAX_SLSA_VSA_VERSION_BYTES, ResourceDescriptor, SLSA_VSA_V1_PREDICATE_TYPE, is_valid_lowercase_hex,
+  BoundedUniqueMapSeed, InTotoPredicate, InTotoStatement, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, MAX_IN_TOTO_SUBJECTS, MAX_SLSA_BUILDER_VERSION_KEY_BYTES,
+  MAX_SLSA_BUILDER_VERSION_VALUE_BYTES, MAX_SLSA_BUILDER_VERSIONS, MAX_SLSA_TIMESTAMP_BYTES, MAX_SLSA_VSA_DEPENDENCY_LEVELS, MAX_SLSA_VSA_LEVEL_BYTES, MAX_SLSA_VSA_VERIFIED_LEVELS,
+  MAX_SLSA_VSA_VERSION_BYTES, ResourceDescriptor, SLSA_VSA_V1_PREDICATE_TYPE, StrMapLimits, de_bounded_seq, de_bounded_str, de_bounded_str_map, de_opt_bounded_str, is_valid_lowercase_hex,
 };
-use crate::error::{IntegrityError, check_bounded_str, check_limit};
+use crate::error::{IntegrityError, bounded_seq_seed, bounded_str_seed, check_bounded_str, check_limit};
 use crate::fxhash::FxHashSet;
 use crate::hash::constant_time_eq_bytes;
+use serde::de::DeserializeSeed as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
+
+fn de_vsa_verifier_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+  de_bounded_str(d, MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA VSA verifier.id bytes", Some("SLSA VSA verifier.id cannot be empty"))
+}
+const VSA_VERIFIER_VERSION_LIMITS: StrMapLimits = StrMapLimits {
+  max_entries: MAX_SLSA_BUILDER_VERSIONS,
+  entries_kind: "SLSA VSA verifier.version entries",
+  max_key: MAX_SLSA_BUILDER_VERSION_KEY_BYTES,
+  key_kind: "SLSA VSA verifier.version key bytes",
+  empty_key_err: Some("SLSA version key cannot be empty"),
+  max_val: MAX_SLSA_BUILDER_VERSION_VALUE_BYTES,
+  val_kind: "SLSA VSA verifier.version value bytes",
+  empty_val_err: Some("SLSA version value cannot be empty"),
+};
+
+fn de_vsa_verifier_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+  de_bounded_str_map(d, &VSA_VERIFIER_VERSION_LIMITS)
+}
+fn de_vsa_time_verified<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+  de_opt_bounded_str(d, MAX_SLSA_TIMESTAMP_BYTES, "SLSA VSA timeVerified", Some("SLSA metadata timestamp cannot be empty"))
+}
+fn de_vsa_resource_uri<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+  de_opt_bounded_str(d, MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, "SLSA VSA resourceUri bytes", Some("SLSA VSA resourceUri cannot be empty"))
+}
+fn de_vsa_input_attestations<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ResourceDescriptor>, D::Error> {
+  de_bounded_seq(d, MAX_IN_TOTO_SUBJECTS, "SLSA VSA inputAttestations")
+}
+fn de_vsa_verified_levels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+  bounded_seq_seed(
+    MAX_SLSA_VSA_VERIFIED_LEVELS,
+    "SLSA VSA verifiedLevels",
+    None,
+    bounded_str_seed(MAX_SLSA_VSA_LEVEL_BYTES, "SLSA VSA verifiedLevel bytes", Some("SLSA VSA verifiedLevel cannot be empty"), None),
+  )
+  .deserialize(d)
+}
+fn de_vsa_dependency_levels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, u64>, D::Error> {
+  BoundedUniqueMapSeed {
+    max_entries: MAX_SLSA_VSA_DEPENDENCY_LEVELS,
+    entries_kind: "SLSA VSA dependencyLevels",
+    key_seed: bounded_str_seed(MAX_SLSA_VSA_LEVEL_BYTES, "SLSA VSA dependencyLevel bytes", Some("SLSA VSA dependencyLevel cannot be empty"), None),
+    val_seed: PhantomData::<u64>,
+  }
+  .deserialize(d)
+}
+fn de_vsa_slsa_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+  de_opt_bounded_str(d, MAX_SLSA_VSA_VERSION_BYTES, "SLSA VSA slsaVersion bytes", Some("SLSA VSA slsaVersion cannot be empty"))
+}
 
 /// SLSA VSA v1.0 `verifier` identity and component versions.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SlsaVsaVerifier {
+  #[serde(deserialize_with = "de_vsa_verifier_id")]
   pub id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_vsa_verifier_version")]
   pub version: BTreeMap<String, String>,
 }
 
@@ -43,20 +95,20 @@ impl SlsaVerificationResult {
 #[serde(rename_all = "camelCase")]
 pub struct SlsaVerificationSummaryV1 {
   pub verifier: SlsaVsaVerifier,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_vsa_time_verified")]
   pub time_verified: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_vsa_resource_uri")]
   pub resource_uri: Option<String>,
   #[serde(default)]
   pub policy: Option<ResourceDescriptor>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_vsa_input_attestations")]
   pub input_attestations: Vec<ResourceDescriptor>,
   pub verification_result: SlsaVerificationResult,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_vsa_verified_levels")]
   pub verified_levels: Vec<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_vsa_dependency_levels")]
   pub dependency_levels: BTreeMap<String, u64>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_vsa_slsa_version")]
   pub slsa_version: Option<String>,
 }
 

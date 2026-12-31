@@ -1399,3 +1399,263 @@ fn slsa_vsa_v1_validation_bounds_json_and_postcard_roundtrip() {
   too_many_inputs.input_attestations = (0..=MAX_IN_TOTO_SUBJECTS).map(|i| ResourceDescriptor { uri: Some(format!("https://cordis.dev/att/{i}")), ..ResourceDescriptor::default() }).collect();
   assert!(matches!(too_many_inputs.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA VSA inputAttestations", .. })));
 }
+
+#[test]
+fn attestation_rejects_duplicate_keys_in_json_and_postcard() {
+  use cordis_integrity::{SlsaVerificationSummaryV1, SlsaVsaVerifier, decode_postcard, write_varint_u64};
+
+  fn push_postcard_str(buf: &mut Vec<u8>, s: &str) {
+    write_varint_u64(buf, s.len() as u64);
+    buf.extend_from_slice(s.as_bytes());
+  }
+
+  // 1. AttestationValue duplicate keys (top-level & nested) in JSON.
+  for json in [r#"{"a":1,"a":2}"#, r#"{"outer":{"dup":"first","dup":"second"}}"#, r#"[{"k":true,"k":false}]"#] {
+    let err = serde_json::from_str::<AttestationValue>(json).unwrap_err().to_string();
+    assert!(err.contains("duplicate key"), "expected duplicate key error for {json}, got: {err}");
+  }
+
+  // 2. AttestationValue duplicate keys in postcard: tag 7 (Object), len 2, "a" -> Uint(1), "a" -> Uint(2).
+  let mut dup_av_postcard = vec![7u8, 2u8];
+  push_postcard_str(&mut dup_av_postcard, "a");
+  dup_av_postcard.extend_from_slice(&[3u8, 1u8]);
+  push_postcard_str(&mut dup_av_postcard, "a");
+  dup_av_postcard.extend_from_slice(&[3u8, 2u8]);
+  assert!(decode_postcard::<AttestationValue>(&dup_av_postcard).is_err());
+
+  // 3. ResourceDescriptor::digest & ResourceDescriptor::annotations duplicate keys in JSON.
+  let dup_digest_json =
+    r#"{"name":"a.wasm","digest":{"sha256":"0000000000000000000000000000000000000000000000000000000000000000","sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}}"#;
+  let err = serde_json::from_str::<ResourceDescriptor>(dup_digest_json).unwrap_err().to_string();
+  assert!(err.contains("duplicate key"), "expected duplicate key error for digest, got: {err}");
+
+  let dup_ann_json = r#"{"uri":"https://example.com/a","annotations":{"env":"prod","env":"staging"}}"#;
+  let err = serde_json::from_str::<ResourceDescriptor>(dup_ann_json).unwrap_err().to_string();
+  assert!(err.contains("duplicate key"), "expected duplicate key error for annotations, got: {err}");
+
+  let dup_nested_ann_json = r#"{"uri":"https://example.com/a","annotations":{"meta":{"x":1,"x":2}}}"#;
+  let err = serde_json::from_str::<ResourceDescriptor>(dup_nested_ann_json).unwrap_err().to_string();
+  assert!(err.contains("duplicate key"), "expected duplicate key error for nested annotations, got: {err}");
+
+  // ResourceDescriptor::digest duplicate key in postcard:
+  // fields: name=None(0), uri=None(0), digest=map(2, "blake3"->..., "blake3"->...), download_location=None(0), media_type=None(0), content=None(0), annotations=None(0)
+  let mut dup_rd_postcard = vec![0u8, 0u8, 2u8];
+  push_postcard_str(&mut dup_rd_postcard, "blake3");
+  push_postcard_str(&mut dup_rd_postcard, &"0".repeat(64));
+  push_postcard_str(&mut dup_rd_postcard, "blake3");
+  push_postcard_str(&mut dup_rd_postcard, &"f".repeat(64));
+  dup_rd_postcard.extend_from_slice(&[0u8, 0u8, 0u8, 0u8]);
+  assert!(decode_postcard::<ResourceDescriptor>(&dup_rd_postcard).is_err());
+
+  // 4. SlsaBuildDefinition::external_parameters & internal_parameters duplicate keys in JSON.
+  let dup_ext_json = r#"{"buildType":"https://x/v1","externalParameters":{"target":"a","target":"b"}}"#;
+  let err = serde_json::from_str::<SlsaBuildDefinition>(dup_ext_json).unwrap_err().to_string();
+  assert!(err.contains("duplicate key"), "expected duplicate key error for externalParameters, got: {err}");
+
+  let dup_int_json = r#"{"buildType":"https://x/v1","externalParameters":{},"internalParameters":{"k":1,"k":2}}"#;
+  let err = serde_json::from_str::<SlsaBuildDefinition>(dup_int_json).unwrap_err().to_string();
+  assert!(err.contains("duplicate key"), "expected duplicate key error for internalParameters, got: {err}");
+
+  // SlsaBuildDefinition::external_parameters duplicate key in postcard.
+  let mut dup_bd_postcard = Vec::new();
+  push_postcard_str(&mut dup_bd_postcard, "https://x/v1");
+  dup_bd_postcard.push(2u8); // external_parameters len = 2
+  push_postcard_str(&mut dup_bd_postcard, "target");
+  dup_bd_postcard.extend_from_slice(&[3u8, 1u8]);
+  push_postcard_str(&mut dup_bd_postcard, "target");
+  dup_bd_postcard.extend_from_slice(&[3u8, 2u8]);
+  dup_bd_postcard.extend_from_slice(&[0u8, 0u8]); // internal_parameters=None, resolved_dependencies=[]
+  assert!(decode_postcard::<SlsaBuildDefinition>(&dup_bd_postcard).is_err());
+
+  // 5. SlsaBuilder::version duplicate keys in JSON & postcard.
+  let dup_builder_ver_json = r#"{"id":"https://builder/v1","version":{"rustc":"1.0","rustc":"2.0"}}"#;
+  let err = serde_json::from_str::<SlsaBuilder>(dup_builder_ver_json).unwrap_err().to_string();
+  assert!(err.contains("duplicate key"), "expected duplicate key error for SlsaBuilder::version, got: {err}");
+
+  let mut dup_builder_postcard = Vec::new();
+  push_postcard_str(&mut dup_builder_postcard, "https://builder/v1");
+  dup_builder_postcard.push(2u8);
+  push_postcard_str(&mut dup_builder_postcard, "rustc");
+  push_postcard_str(&mut dup_builder_postcard, "1.0");
+  push_postcard_str(&mut dup_builder_postcard, "rustc");
+  push_postcard_str(&mut dup_builder_postcard, "2.0");
+  dup_builder_postcard.push(0u8); // builder_dependencies=[]
+  assert!(decode_postcard::<SlsaBuilder>(&dup_builder_postcard).is_err());
+
+  // 6. SlsaVsaVerifier::version duplicate keys in JSON & postcard.
+  let dup_vsa_ver_json = r#"{"id":"https://verifier/v1","version":{"v":"1.0","v":"2.0"}}"#;
+  let err = serde_json::from_str::<SlsaVsaVerifier>(dup_vsa_ver_json).unwrap_err().to_string();
+  assert!(err.contains("duplicate key"), "expected duplicate key error for SlsaVsaVerifier::version, got: {err}");
+
+  let mut dup_vsa_ver_postcard = Vec::new();
+  push_postcard_str(&mut dup_vsa_ver_postcard, "https://verifier/v1");
+  dup_vsa_ver_postcard.push(2u8);
+  push_postcard_str(&mut dup_vsa_ver_postcard, "v");
+  push_postcard_str(&mut dup_vsa_ver_postcard, "1.0");
+  push_postcard_str(&mut dup_vsa_ver_postcard, "v");
+  push_postcard_str(&mut dup_vsa_ver_postcard, "2.0");
+  assert!(decode_postcard::<SlsaVsaVerifier>(&dup_vsa_ver_postcard).is_err());
+
+  // 7. SlsaVerificationSummaryV1::dependency_levels duplicate keys in JSON & postcard.
+  let dup_dep_levels_json = r#"{"verifier":{"id":"https://verifier/v1"},"verificationResult":"PASSED","dependencyLevels":{"L2":1,"L2":2}}"#;
+  let err = serde_json::from_str::<SlsaVerificationSummaryV1>(dup_dep_levels_json).unwrap_err().to_string();
+  assert!(err.contains("duplicate key"), "expected duplicate key error for dependencyLevels, got: {err}");
+
+  let mut dup_vsa_postcard = Vec::new();
+  push_postcard_str(&mut dup_vsa_postcard, "https://verifier/v1");
+  dup_vsa_postcard.push(0u8); // verifier.version = {}
+  dup_vsa_postcard.extend_from_slice(&[0u8, 0u8, 0u8, 0u8]); // time_verified, resource_uri, policy, input_attestations
+  dup_vsa_postcard.push(0u8); // verification_result = Passed
+  dup_vsa_postcard.push(0u8); // verified_levels = []
+  dup_vsa_postcard.push(2u8); // dependency_levels len = 2
+  push_postcard_str(&mut dup_vsa_postcard, "L2");
+  dup_vsa_postcard.push(1u8);
+  push_postcard_str(&mut dup_vsa_postcard, "L2");
+  dup_vsa_postcard.push(2u8);
+  dup_vsa_postcard.push(0u8); // slsa_version = None
+  assert!(decode_postcard::<SlsaVerificationSummaryV1>(&dup_vsa_postcard).is_err());
+
+  // 8. Duplicate struct fields in DSSE envelope JSON rejected.
+  let dup_dsse_json = r#"{"payloadType":"a","payloadType":"b","payload":"","signatures":[]}"#;
+  assert!(matches!(DsseEnvelope::from_json(dup_dsse_json), Err(IntegrityError::Serialization(_))));
+}
+
+#[test]
+fn attestation_enforces_depth_bounds_in_deserialization_and_try_from() {
+  use cordis_integrity::{decode_postcard, encode_postcard};
+
+  fn make_deep_json_arr(depth: usize) -> String {
+    format!("{}1{}", "[".repeat(depth), "]".repeat(depth))
+  }
+  fn make_deep_json_obj(depth: usize) -> String {
+    format!("{}1{}", r#"{"a":"#.repeat(depth), "}".repeat(depth))
+  }
+  fn make_deep_av_arr(depth: usize) -> AttestationValue {
+    let mut v = AttestationValue::Uint(1);
+    for _ in 0..depth {
+      v = AttestationValue::Array(vec![v]);
+    }
+    v
+  }
+  fn make_deep_av_obj(depth: usize) -> AttestationValue {
+    let mut v = AttestationValue::Uint(1);
+    for _ in 0..depth {
+      v = AttestationValue::Object(BTreeMap::from([("a".to_owned(), v)]));
+    }
+    v
+  }
+
+  // Exact MAX_ATTESTATION_VALUE_DEPTH succeeds in JSON, postcard, and both TryFrom directions.
+  for (json_str, av) in
+    [(make_deep_json_arr(MAX_ATTESTATION_VALUE_DEPTH), make_deep_av_arr(MAX_ATTESTATION_VALUE_DEPTH)), (make_deep_json_obj(MAX_ATTESTATION_VALUE_DEPTH), make_deep_av_obj(MAX_ATTESTATION_VALUE_DEPTH))]
+  {
+    let parsed: AttestationValue = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(parsed, av);
+    let pc = encode_postcard(&av).unwrap();
+    assert_eq!(decode_postcard::<AttestationValue>(&pc).unwrap(), av);
+    let jv: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(AttestationValue::try_from(jv.clone()).unwrap(), av);
+    assert_eq!(serde_json::Value::try_from(av).unwrap(), jv);
+  }
+
+  // MAX_ATTESTATION_VALUE_DEPTH + 1 fails closed in JSON, postcard, and both TryFrom directions.
+  for (json_str, av) in [
+    (make_deep_json_arr(MAX_ATTESTATION_VALUE_DEPTH + 1), make_deep_av_arr(MAX_ATTESTATION_VALUE_DEPTH + 1)),
+    (make_deep_json_obj(MAX_ATTESTATION_VALUE_DEPTH + 1), make_deep_av_obj(MAX_ATTESTATION_VALUE_DEPTH + 1)),
+  ] {
+    let err = serde_json::from_str::<AttestationValue>(&json_str).unwrap_err().to_string();
+    assert!(err.contains("depth"), "expected depth error for JSON, got: {err}");
+
+    let pc = encode_postcard(&av).unwrap();
+    assert!(decode_postcard::<AttestationValue>(&pc).is_err(), "expected postcard depth error");
+
+    let jv: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    assert!(matches!(AttestationValue::try_from(jv), Err(IntegrityError::Serialization(ref m)) if m.contains("depth")));
+    assert!(matches!(serde_json::Value::try_from(av), Err(IntegrityError::Serialization(ref m)) if m.contains("depth")));
+  }
+
+  // try_from_json_object matches validate_attestation_map depth semantics (depth 16 ok, depth 17 rejected).
+  let ok_map_val: serde_json::Value = serde_json::from_str(&format!(r#"{{"nest":{}}}"#, make_deep_json_arr(MAX_ATTESTATION_VALUE_DEPTH))).unwrap();
+  AttestationValue::try_from_json_object(ok_map_val).unwrap();
+  let bad_map_val: serde_json::Value = serde_json::from_str(&format!(r#"{{"nest":{}}}"#, make_deep_json_arr(MAX_ATTESTATION_VALUE_DEPTH + 1))).unwrap();
+  assert!(matches!(AttestationValue::try_from_json_object(bad_map_val), Err(IntegrityError::Serialization(ref m)) if m.contains("depth")));
+
+  // Deep nesting inside SlsaBuildDefinition::externalParameters fails inline during JSON deserialization.
+  let bad_slsa_json = format!(r#"{{"buildType":"https://x/v1","externalParameters":{{"nest":{}}}}}"#, make_deep_json_arr(MAX_ATTESTATION_VALUE_DEPTH + 1));
+  assert!(serde_json::from_str::<SlsaBuildDefinition>(&bad_slsa_json).is_err());
+}
+
+#[test]
+fn attestation_streaming_bounds_reject_oversized_inputs_without_unbounded_allocation() {
+  use cordis_integrity::{
+    MAX_DSSE_KEYID_BYTES, MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS, MAX_IN_TOTO_DIGESTS_PER_SUBJECT, MAX_SLSA_BUILDER_VERSIONS, MAX_SLSA_VSA_DEPENDENCY_LEVELS, MAX_SLSA_VSA_VERIFIED_LEVELS,
+    SlsaVerificationSummaryV1, SlsaVsaVerifier, decode_postcard, write_varint_u64,
+  };
+
+  // 1. Streaming JSON bounds on DSSE envelope (too many signatures, oversized keyid, empty payloadType).
+  let sigs_json: Vec<String> = (0..=MAX_DSSE_SIGNATURES).map(|_| r#"{"keyid":"aa","sig":""}"#.to_owned()).collect();
+  let too_many_sigs_json = format!(r#"{{"payloadType":"application/octet-stream","payload":"","signatures":[{}]}}"#, sigs_json.join(","));
+  assert!(matches!(DsseEnvelope::from_json(&too_many_sigs_json), Err(IntegrityError::Serialization(_))));
+
+  let long_keyid_json = format!(r#"{{"payloadType":"application/octet-stream","payload":"","signatures":[{{"keyid":"{}","sig":""}}]}}"#, "a".repeat(MAX_DSSE_KEYID_BYTES + 1));
+  assert!(matches!(DsseEnvelope::from_json(&long_keyid_json), Err(IntegrityError::Serialization(_))));
+
+  let empty_pt_json = r#"{"payloadType":"","payload":"","signatures":[]}"#;
+  assert!(matches!(DsseEnvelope::from_json(empty_pt_json), Err(IntegrityError::Serialization(_))));
+
+  // 2. Streaming JSON bounds on maps and sequences across attestation types.
+  let over_digests: Vec<String> = (0..=MAX_IN_TOTO_DIGESTS_PER_SUBJECT).map(|i| format!(r#""alg{i}":"00""#)).collect();
+  let over_digests_json = format!(r#"{{"digest":{{{}}}}}"#, over_digests.join(","));
+  assert!(serde_json::from_str::<ResourceDescriptor>(&over_digests_json).is_err());
+
+  let over_ann: Vec<String> = (0..=MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS).map(|i| format!(r#""k{i}":{i}"#)).collect();
+  let over_ann_json = format!(r#"{{"annotations":{{{}}}}}"#, over_ann.join(","));
+  assert!(serde_json::from_str::<ResourceDescriptor>(&over_ann_json).is_err());
+
+  let over_ext: Vec<String> = (0..=MAX_SLSA_PARAMETER_ENTRIES).map(|i| format!(r#""p{i}":{i}"#)).collect();
+  let over_ext_json = format!(r#"{{"buildType":"https://x/v1","externalParameters":{{{}}}}}"#, over_ext.join(","));
+  assert!(serde_json::from_str::<SlsaBuildDefinition>(&over_ext_json).is_err());
+
+  let huge_av_str = format!(r#""{}""#, "x".repeat(MAX_SLSA_PARAMETERS_BYTES + 1));
+  assert!(serde_json::from_str::<AttestationValue>(&huge_av_str).is_err());
+
+  let over_builder_ver: Vec<String> = (0..=MAX_SLSA_BUILDER_VERSIONS).map(|i| format!(r#""c{i}":"1.0""#)).collect();
+  let over_builder_ver_json = format!(r#"{{"id":"https://b/v1","version":{{{}}}}}"#, over_builder_ver.join(","));
+  assert!(serde_json::from_str::<SlsaBuilder>(&over_builder_ver_json).is_err());
+
+  let over_levels: Vec<String> = (0..=MAX_SLSA_VSA_VERIFIED_LEVELS).map(|i| format!(r#""L{i}""#)).collect();
+  let over_levels_json = format!(r#"{{"verifier":{{"id":"https://v/v1"}},"verificationResult":"PASSED","verifiedLevels":[{}]}}"#, over_levels.join(","));
+  assert!(serde_json::from_str::<SlsaVerificationSummaryV1>(&over_levels_json).is_err());
+
+  let over_dep_levels: Vec<String> = (0..=MAX_SLSA_VSA_DEPENDENCY_LEVELS).map(|i| format!(r#""L{i}":{i}"#)).collect();
+  let over_dep_levels_json = format!(r#"{{"verifier":{{"id":"https://v/v1"}},"verificationResult":"PASSED","dependencyLevels":{{{}}}}}"#, over_dep_levels.join(","));
+  assert!(serde_json::from_str::<SlsaVerificationSummaryV1>(&over_dep_levels_json).is_err());
+
+  // 3. Crafted postcard length-prefix OOM payloads (claiming 1_000_000 elements in <16 bytes) fail immediately.
+  let huge_len = 1_000_000u64;
+
+  // AttestationValue::Array claiming 1_000_000 elements.
+  let mut pc_arr = vec![6u8];
+  write_varint_u64(&mut pc_arr, huge_len);
+  assert!(decode_postcard::<AttestationValue>(&pc_arr).is_err());
+
+  // AttestationValue::Object claiming 1_000_000 entries.
+  let mut pc_obj = vec![7u8];
+  write_varint_u64(&mut pc_obj, huge_len);
+  assert!(decode_postcard::<AttestationValue>(&pc_obj).is_err());
+
+  // DsseEnvelope claiming 1_000_000 signatures.
+  let mut pc_dsse = vec![1u8, b'a', 0u8]; // payload_type="a", payload=""
+  write_varint_u64(&mut pc_dsse, huge_len);
+  assert!(decode_postcard::<DsseEnvelope>(&pc_dsse).is_err());
+
+  // SlsaVsaVerifier claiming 1_000_000 version entries.
+  let mut pc_vsa_ver = vec![1u8, b'v']; // id="v"
+  write_varint_u64(&mut pc_vsa_ver, huge_len);
+  assert!(decode_postcard::<SlsaVsaVerifier>(&pc_vsa_ver).is_err());
+
+  // InTotoStatement claiming 1_000_000 subjects.
+  let mut pc_stmt = vec![1u8, b't']; // statement_type="t"
+  write_varint_u64(&mut pc_stmt, huge_len);
+  assert!(decode_postcard::<InTotoStatement<AttestationValue>>(&pc_stmt).is_err());
+}
