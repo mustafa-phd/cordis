@@ -558,8 +558,8 @@ impl HeaderPatch {
   }
 }
 
-pub(crate) const CROSS_ORIGIN_STRIP_HEADERS: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "host"];
-pub(crate) const BODY_STRIP_HEADERS: [&str; 3] = ["content-length", "content-type", "transfer-encoding"];
+const CROSS_ORIGIN_STRIP_HEADERS: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "host"];
+const BODY_STRIP_HEADERS: [&str; 3] = ["content-length", "content-type", "transfer-encoding"];
 
 impl HttpHeaders {
   pub(crate) fn strip_cross_origin_headers(&mut self) {
