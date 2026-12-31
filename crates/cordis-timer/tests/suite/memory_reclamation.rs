@@ -284,3 +284,106 @@ async fn deferred_reclaim_detaches_after_grace_and_preserves_standby() {
   assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
   root.fiber().dispose().await.unwrap();
 }
+
+#[test]
+fn concurrent_other_runtime_lookups_unblocked_during_idle_pruning() {
+  let timer = TimerService;
+  let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let barrier = Arc::new(std::sync::Barrier::new(2));
+
+  // Runtime A continuously schedules, cancels, and drains/prunes all 32 shards.
+  let (stop_a, barrier_a) = (Arc::clone(&stop), Arc::clone(&barrier));
+  let pruner = std::thread::spawn(move || {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+      let root = Context::new();
+      barrier_a.wait();
+      let mut prunes = 0usize;
+      while !stop_a.load(Ordering::Acquire) {
+        let h = timer.after_in(&root, Duration::from_secs(60), async {});
+        h.cancel();
+        assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+        prunes += 1;
+      }
+      root.fiber().dispose().await.unwrap();
+      prunes
+    })
+  });
+
+  // Runtime B performs concurrent scheduler lookups and timer ops while Runtime A prunes.
+  let (stop_b, barrier_b) = (Arc::clone(&stop), Arc::clone(&barrier));
+  let lookup = std::thread::spawn(move || {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    rt.block_on(async {
+      let root = Context::new();
+      let _anchor = timer.after_in(&root, Duration::from_secs(3600), async {});
+      barrier_b.wait();
+      for _ in 0..2_000usize {
+        assert_eq!(timer.active_count(), 1);
+        let h = timer.after_in(&root, Duration::from_secs(60), async {});
+        assert!(h.is_active());
+        h.cancel();
+      }
+      stop_b.store(true, Ordering::Release);
+      _anchor.cancel();
+      assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+      root.fiber().dispose().await.unwrap();
+    });
+  });
+
+  lookup.join().unwrap();
+  let prunes = pruner.join().unwrap();
+  assert!(prunes > 0, "pruner runtime must execute idle prunes concurrently");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_scheduling_during_idle_pruning_never_loses_active_timers() {
+  let (root, timer) = (Context::new(), TimerService);
+  let fired = Arc::new(AtomicUsize::new(0));
+  let scheduled = Arc::new(AtomicUsize::new(0));
+  let barrier = Arc::new(tokio::sync::Barrier::new(4));
+
+  // 3 workers schedule short-lived timers while 1 worker repeatedly drives idle transitions.
+  let mut joins = Vec::new();
+  for _ in 0..3 {
+    let (ctx, b, f, s) = (root.clone(), Arc::clone(&barrier), Arc::clone(&fired), Arc::clone(&scheduled));
+    joins.push(tokio::spawn(async move {
+      b.wait().await;
+      for _ in 0..200usize {
+        let f_inner = Arc::clone(&f);
+        let h = timer.after_in(&ctx, Duration::ZERO, async move {
+          f_inner.fetch_add(1, Ordering::AcqRel);
+        });
+        if h.id() != 0 {
+          s.fetch_add(1, Ordering::AcqRel);
+        }
+        tokio::task::yield_now().await;
+      }
+    }));
+  }
+  {
+    let (ctx, b) = (root.clone(), Arc::clone(&barrier));
+    joins.push(tokio::spawn(async move {
+      b.wait().await;
+      for _ in 0..100usize {
+        let h = timer.after_in(&ctx, Duration::from_secs(60), async {});
+        h.cancel();
+        tokio::task::yield_now().await;
+      }
+    }));
+  }
+
+  for j in joins {
+    j.await.unwrap();
+  }
+
+  assert!(timer.wait_idle(Some(Duration::from_secs(5))).await);
+  let deadline = std::time::Instant::now() + Duration::from_secs(5);
+  while fired.load(Ordering::Acquire) < scheduled.load(Ordering::Acquire) {
+    assert!(std::time::Instant::now() < deadline, "active timers were lost during concurrent idle pruning (fired={}, scheduled={})", fired.load(Ordering::Acquire), scheduled.load(Ordering::Acquire));
+    tokio::task::yield_now().await;
+  }
+  assert_eq!(fired.load(Ordering::Acquire), scheduled.load(Ordering::Acquire));
+  assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+  root.fiber().dispose().await.unwrap();
+}
