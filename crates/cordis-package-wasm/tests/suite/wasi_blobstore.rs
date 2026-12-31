@@ -2643,3 +2643,71 @@ export_plugin!(BlobSdkGuest);
   assert!(summary.starts_with("hello-sdk-fs|note.txt,streamed.bin|"), "unexpected helper summary: {summary}");
   assert!(summary.contains("outgoing-value already bound to a write-data operation"), "expected double write_data error, got: {summary}");
 }
+
+#[test]
+fn fs_blob_delete_container_with_open_write_stream_returns_quotas_to_zero() {
+  let dir = TempDir::new("cordis-fs-blob-del-open-stream");
+  let quotas = BlobQuotaConfig { max_total_bytes: 32, max_container_bytes: 32, max_in_flight_streams: 1, ..BlobQuotaConfig::default() };
+  let backend = FsBlobBackend::open_with_quotas(dir.path(), quotas).unwrap();
+  backend.create_container("c").unwrap();
+
+  let mut stream = backend.begin_write("c", "in-flight.bin").unwrap();
+  stream.write_chunk(b"0123456789abcdef").unwrap();
+
+  // Deleting the container while a write stream is open must succeed cleanly.
+  backend.delete_container("c").unwrap();
+  assert!(!backend.container_exists("c").unwrap());
+
+  // Finishing the stale stream must error with container-does-not-exist and release all quotas.
+  let err = stream.finish().unwrap_err();
+  assert!(err.contains("does not exist"), "expected container-does-not-exist error, got: {err}");
+  assert_eq!(backend.total_bytes(), 0);
+  assert_eq!(backend.total_objects(), 0);
+
+  // Recreating and writing the full quota proves in_flight_streams and total_in_flight_bytes returned to zero.
+  backend.create_container("c2").unwrap();
+  let mut s2 = backend.begin_write("c2", "full.bin").unwrap();
+  s2.write_chunk(&[b'x'; 32]).unwrap();
+  s2.finish().unwrap();
+  assert_eq!(backend.total_bytes(), 32);
+  assert_eq!(backend.total_objects(), 1);
+}
+
+#[test]
+fn fs_blob_delete_and_recreate_container_isolates_stale_write_streams() {
+  let dir = TempDir::new("cordis-fs-blob-recreate-stale-stream");
+  let quotas = BlobQuotaConfig { max_total_bytes: 32, max_container_bytes: 32, max_in_flight_streams: 2, ..BlobQuotaConfig::default() };
+  let backend = FsBlobBackend::open_with_quotas(dir.path(), quotas).unwrap();
+  backend.create_container("c").unwrap();
+
+  let mut stale_finish = backend.begin_write("c", "stale.bin").unwrap();
+  stale_finish.write_chunk(b"stale-data-12345").unwrap();
+  let mut stale_drop = backend.begin_write("c", "stale-drop.bin").unwrap();
+  stale_drop.write_chunk(b"drop-bytes").unwrap();
+
+  // Delete and recreate container with the same name.
+  backend.delete_container("c").unwrap();
+  backend.create_container("c").unwrap();
+
+  // Dropping stale_drop must release total in-flight bytes/streams without corrupting recreated container.
+  drop(stale_drop);
+
+  // Write a fresh object into the recreated container.
+  let mut fresh = backend.begin_write("c", "fresh.bin").unwrap();
+  fresh.write_chunk(b"fresh").unwrap();
+  fresh.finish().unwrap();
+
+  // Stale stream finish must fail and leave the recreated container's objects and quotas untouched.
+  let err = stale_finish.finish().unwrap_err();
+  assert!(err.contains("does not exist"), "expected container-does-not-exist error, got: {err}");
+  assert_eq!(backend.list_objects("c").unwrap(), vec!["fresh.bin".to_owned()]);
+  assert_eq!(backend.total_objects(), 1);
+  assert_eq!(backend.total_bytes(), 5);
+
+  // Remaining container quota (32 - 5 = 27 bytes) must still be fully usable.
+  let mut fill = backend.begin_write("c", "fill.bin").unwrap();
+  fill.write_chunk(&[b'y'; 27]).unwrap();
+  fill.finish().unwrap();
+  assert_eq!(backend.total_objects(), 2);
+  assert_eq!(backend.total_bytes(), 32);
+}
