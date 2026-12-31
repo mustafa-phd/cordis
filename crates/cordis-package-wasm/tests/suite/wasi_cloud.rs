@@ -2169,3 +2169,134 @@ async fn wasi_otel_tracing_sdk_e2e_wall_clock_timestamps_json_attrs_and_small_st
   }
   fiber_s.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn wasi_otel_tracing_truncates_multibyte_json_attr_values_without_suffix_corruption() {
+  use crate::common::{compile_bytes, mount_compiled};
+  use cordis_core::Inject;
+  use cordis_package_wasm::{CompileOptions, WasmPluginConfig, WasmPluginObserver, WasmSpanRecord};
+
+  let mem = mem_mod_wat(2, 16384, r#"(data (i32.const 2048) "s")(data (i32.const 2064) "k")(data (i32.const 2080) "e")"#);
+  let wat = format!(
+    r#"(component
+      (import "wasi:otel/tracing@0.2.0-rc.2" (instance $tr
+        (type $dt-def (record (field "seconds" u64) (field "nanoseconds" u32)))
+        (export "datetime" (type $dt (eq $dt-def)))
+        (type $kv-def (record (field "key" string) (field "value" string)))
+        (export "key-value" (type $kv (eq $kv-def)))
+        (type $scope-def (record (field "name" string) (field "version" (option string)) (field "schema-url" (option string)) (field "attributes" (list $kv))))
+        (export "instrumentation-scope" (type $scope (eq $scope-def)))
+        (type $flags-def (flags "sampled"))
+        (export "trace-flags" (type $flags (eq $flags-def)))
+        (type $ctx-def (record (field "trace-id" string) (field "span-id" string) (field "trace-flags" $flags) (field "is-remote" bool) (field "trace-state" (list (tuple string string)))))
+        (export "span-context" (type $ctx (eq $ctx-def)))
+        (type $kind-def (enum "client" "server" "producer" "consumer" "internal"))
+        (export "span-kind" (type $kind (eq $kind-def)))
+        (type $ev-def (record (field "name" string) (field "time" $dt) (field "attributes" (list $kv))))
+        (export "event" (type $ev (eq $ev-def)))
+        (type $link-def (record (field "span-context" $ctx) (field "attributes" (list $kv))))
+        (export "link" (type $link (eq $link-def)))
+        (type $status-def (variant (case "unset") (case "ok") (case "error" string)))
+        (export "status" (type $status (eq $status-def)))
+        (type $sd-def (record
+          (field "name" string) (field "span-context" $ctx) (field "parent-span-id" string) (field "span-kind" $kind)
+          (field "start-time" $dt) (field "end-time" $dt) (field "attributes" (list $kv)) (field "events" (list $ev))
+          (field "links" (list $link)) (field "status" $status) (field "instrumentation-scope" $scope)
+          (field "dropped-attributes" u32) (field "dropped-events" u32) (field "dropped-links" u32)
+        ))
+        (export "span-data" (type $sd (eq $sd-def)))
+        (export "on-end" (func (param "span-data" $sd)))
+      ))
+      (alias export $tr "on-end" (func $f-end))
+      {mem}
+      (core func $c-end (canon lower (func $f-end) (memory $memory) (realloc $realloc)))
+      (core module $impl
+        (import "env" "memory" (memory 2))
+        (import "env" "on-end" (func $on-end (param i32)))
+        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "dispose"))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          ;; key-value at 2112 (16 bytes): key="k", value=payload
+          (i32.store (i32.const 2112) (i32.const 2064))
+          (i32.store (i32.const 2116) (i32.const 1))
+          (i32.store (i32.const 2120) (local.get $pp))
+          (i32.store (i32.const 2124) (local.get $pl))
+          ;; event at 2144 (32 bytes): name="e", time=0, attributes=[kv@2112]
+          (memory.fill (i32.const 2144) (i32.const 0) (i32.const 32))
+          (i32.store (i32.const 2144) (i32.const 2080))
+          (i32.store (i32.const 2148) (i32.const 1))
+          (i32.store (i32.const 2168) (i32.const 2112))
+          (i32.store (i32.const 2172) (i32.const 1))
+          ;; span-data at 1024 (168 bytes): name="s", attributes=[kv@2112], events=[ev@2144]
+          (memory.fill (i32.const 1024) (i32.const 0) (i32.const 168))
+          (i32.store (i32.const 1024) (i32.const 2048))
+          (i32.store (i32.const 1028) (i32.const 1))
+          (i32.store (i32.const 1104) (i32.const 2112))
+          (i32.store (i32.const 1108) (i32.const 1))
+          (i32.store (i32.const 1112) (i32.const 2144))
+          (i32.store (i32.const 1116) (i32.const 1))
+          (call $on-end (i32.const 1024))
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 0))
+          (i32.store (i32.const 264) (i32.const 0))
+          (i32.const 256)
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "on-end" (func $c-end))
+      ))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse otel attr truncation WAT");
+
+  let ctx = Context::new();
+  let spans: Arc<Mutex<Vec<WasmSpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
+  let spans_cb = Arc::clone(&spans);
+  let observer = WasmPluginObserver::new().with_on_span(move |span| spans_cb.lock().unwrap().push(span.clone()));
+  let limits = WasmResourceLimits { max_span_string_bytes: 4, ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits);
+  let compiled = compile_bytes(&loader, "otel-attr-trunc-4", wasm.clone(), CompileOptions::default()).await.unwrap();
+  let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), Some(observer)).await;
+
+  let cases: &[(&str, &str, &str)] = &[
+    ("literal-utf8", "\"ab€z\"", "ab"),
+    ("unicode-escape", "\"ab\\u20ACz\"", "ab"),
+    ("surrogate-pair", "\"a\\uD83D\\uDE00z\"", "a"),
+    ("bad-escape-after-trunc", "\"ab€\\q\"", "\"ab"),
+    ("lone-surrogate-after-trunc", "\"ab€\\uD800\"", "\"ab"),
+    ("unescaped-quote-after-trunc", "\"ab€\"x\"", "\"ab"),
+    ("control-byte-after-trunc", "\"ab€\n\"", "\"ab"),
+    ("trailing-backslash-after-trunc", "\"ab€\\\"", "\"ab"),
+  ];
+  for &(label, raw_attr, expected) in cases {
+    spans.lock().unwrap().clear();
+    handle.call_service("svc", label, raw_attr.as_bytes().to_vec()).await.unwrap();
+    let recorded = spans.lock().unwrap();
+    let guest_span = recorded.iter().find(|s| s.name == "s").expect("guest span");
+    assert_eq!(guest_span.attributes, vec![("k".to_owned(), expected.to_owned())], "span attr mismatch for {label}");
+    assert_eq!(guest_span.events.len(), 1, "expected 1 event for {label}");
+    assert_eq!(guest_span.events[0].attributes, vec![("k".to_owned(), expected.to_owned())], "event attr mismatch for {label}");
+  }
+  fiber.dispose().await.unwrap();
+
+  // When max_span_string_bytes is smaller than the first multi-byte char, valid JSON yields an empty prefix (not trailing ASCII).
+  let tiny_spans: Arc<Mutex<Vec<WasmSpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
+  let tiny_cb = Arc::clone(&tiny_spans);
+  let tiny_obs = WasmPluginObserver::new().with_on_span(move |span| tiny_cb.lock().unwrap().push(span.clone()));
+  let tiny_loader = permissive_loader(WasmResourceLimits { max_span_string_bytes: 2, ..WasmResourceLimits::default() });
+  let compiled_tiny = compile_bytes(&tiny_loader, "otel-attr-trunc-2", wasm, CompileOptions::default()).await.unwrap();
+  let (fiber_tiny, handle_tiny, _) = mount_compiled(&ctx, &tiny_loader, compiled_tiny, Inject::default(), None, WasmPluginConfig::default(), Some(tiny_obs)).await;
+
+  for &(label, raw_attr, expected) in &[("leading-literal-utf8", "\"€z\"", ""), ("leading-unicode-escape", "\"\\u20ACz\"", ""), ("leading-malformed", "\"€\\q\"", "\"")] {
+    tiny_spans.lock().unwrap().clear();
+    handle_tiny.call_service("svc", label, raw_attr.as_bytes().to_vec()).await.unwrap();
+    let recorded = tiny_spans.lock().unwrap();
+    let guest_span = recorded.iter().find(|s| s.name == "s").expect("guest span");
+    assert_eq!(guest_span.attributes, vec![("k".to_owned(), expected.to_owned())], "span attr mismatch for {label}");
+    assert_eq!(guest_span.events[0].attributes, vec![("k".to_owned(), expected.to_owned())], "event attr mismatch for {label}");
+  }
+  fiber_tiny.dispose().await.unwrap();
+}
