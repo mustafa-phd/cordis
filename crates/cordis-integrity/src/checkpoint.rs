@@ -550,15 +550,17 @@ impl LedgerCheckpoint {
   pub fn verify(&self, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
     self.verify_sigs(self.resolve_verified_key(policy)?, policy)
   }
-  /// Verifies the checkpoint signature and witness cosignatures under `policy`, returning
-  /// the sorted Unix timestamps of all verified witness cosignatures.
-  pub fn verify_with_witness_timestamps(&self, policy: &VerifyPolicy<'_>) -> Result<Vec<u64>, IntegrityError> {
-    let pk = self.resolve_verified_key(policy)?;
+  fn verify_sigs_with_witness_timestamps(&self, pk: &MlDsa65PublicKey, policy: &VerifyPolicy<'_>) -> Result<Vec<u64>, IntegrityError> {
     self.find_verified_signature_index(pk, policy)?;
     let indices = self.collect_verified_witness_indices(policy)?;
     let mut timestamps: Vec<u64> = indices.into_iter().map(|i| self.cosignatures[i].timestamp).collect();
     timestamps.sort_unstable();
     Ok(timestamps)
+  }
+  /// Verifies the checkpoint signature and witness cosignatures under `policy`, returning
+  /// the sorted Unix timestamps of all verified witness cosignatures.
+  pub fn verify_with_witness_timestamps(&self, policy: &VerifyPolicy<'_>) -> Result<Vec<u64>, IntegrityError> {
+    self.verify_sigs_with_witness_timestamps(self.resolve_verified_key(policy)?, policy)
   }
   pub fn verify_inclusion(&self, proof: &MerkleInclusionProof, entry_hash: &Blake3Hash) -> Result<(), IntegrityError> {
     (proof.tree_size == self.entry_count).then_some(()).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: self.entry_count, actual: proof.tree_size })?;
@@ -593,7 +595,7 @@ impl IntegrityLedger {
   pub fn sign_checkpoint_for_origin_deterministic(&self, sk: &MlDsa65SecretKey, origin: &str) -> Result<LedgerCheckpoint, IntegrityError> {
     self.build_cp(sk, origin, true)
   }
-  pub fn verify_checkpoint(&self, cp: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
+  fn verify_checkpoint_binding<'a>(&self, cp: &LedgerCheckpoint, policy: &VerifyPolicy<'a>) -> Result<&'a MlDsa65PublicKey, IntegrityError> {
     check_version(cp.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
     cp.check_origin(policy.origin)?;
     (cp.entry_count == self.total_count()).then_some(()).ok_or(IntegrityError::SequenceMismatch { index: self.len(), expected: cp.entry_count, actual: self.total_count() })?;
@@ -601,7 +603,17 @@ impl IntegrityLedger {
     check_digest("ledger checkpoint merkle root", cp.merkle_root, self.merkle_root())?;
     let pk = policy.resolve_key(&cp.key_id)?;
     self.ensure_verified()?;
+    Ok(pk)
+  }
+  pub fn verify_checkpoint(&self, cp: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
+    let pk = self.verify_checkpoint_binding(cp, policy)?;
     cp.verify_sigs(pk, policy)
+  }
+  /// Verifies ledger binding, primary checkpoint signature, and witness cosignatures in a single
+  /// pass under `policy`, returning the sorted Unix timestamps of all verified witness cosignatures.
+  pub fn verify_checkpoint_with_witness_timestamps(&self, cp: &LedgerCheckpoint, policy: &VerifyPolicy<'_>) -> Result<Vec<u64>, IntegrityError> {
+    let pk = self.verify_checkpoint_binding(cp, policy)?;
+    cp.verify_sigs_with_witness_timestamps(pk, policy)
   }
   fn verify_prefix_with_root(&self, cp: &LedgerCheckpoint) -> Result<(), IntegrityError> {
     self.verify_prefix(cp.entry_count, &cp.head_hash)?;

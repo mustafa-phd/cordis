@@ -1437,3 +1437,63 @@ fn witness_rejects_same_size_head_hash_equivocation_and_preserves_stored_note() 
   let tmp = TempDir::new("cordis-witness-head-equivocation");
   run_scenario(PosixWitnessStore::new(tmp.path()).unwrap());
 }
+
+#[test]
+fn verify_checkpoint_with_witness_timestamps_single_pass_and_tamper_rejection() {
+  let log_kp = kp(110);
+  let w1_kp = kp(111);
+  let w2_kp = kp(112);
+  let mut ledger = IntegrityLedger::new();
+  append_entries(&mut ledger, 0..6, "single-pass");
+
+  let bare_cp = ledger.sign_checkpoint_for_origin_deterministic(log_kp.secret_key(), ORIGIN_A).unwrap();
+  let mut cp = bare_cp.clone();
+  let c1 = cp.cosign(w1_kp.secret_key(), "witness-1", 1_700_050_200).unwrap().clone();
+  let c2 = cp.cosign(w2_kp.secret_key(), "witness-2", 1_700_050_100).unwrap().clone();
+
+  let mut primary_store = TrustStore::new();
+  primary_store.insert_with_roles(log_kp.public_key().clone(), KeyRoles::CHECKPOINT).unwrap();
+  let mut witness_store = TrustStore::new();
+  witness_store.insert_with_roles(w1_kp.public_key().clone(), KeyRoles::WITNESS).unwrap();
+  witness_store.insert_with_roles(w2_kp.public_key().clone(), KeyRoles::WITNESS).unwrap();
+
+  // 1. min_witnesses > 0 returns exact sorted timestamps.
+  let policy_quorum = VerifyPolicy::with_trust_store(&primary_store).with_origin(ORIGIN_A).with_witness_store(&witness_store).with_min_witnesses(2).at(1_700_050_150);
+  let ts = ledger.verify_checkpoint_with_witness_timestamps(&cp, &policy_quorum).unwrap();
+  assert_eq!(ts, vec![1_700_050_100, 1_700_050_200]);
+
+  // 2. min_witnesses == 0 with witness_store still collects verified witness timestamps,
+  //    and returns empty Vec when no cosignatures are present.
+  let policy_zero = VerifyPolicy::with_trust_store(&primary_store).with_origin(ORIGIN_A).with_witness_store(&witness_store).at(1_700_050_150);
+  assert_eq!(ledger.verify_checkpoint_with_witness_timestamps(&cp, &policy_zero).unwrap(), vec![1_700_050_100, 1_700_050_200]);
+  assert!(ledger.verify_checkpoint_with_witness_timestamps(&bare_cp, &policy_zero).unwrap().is_empty());
+
+  // 3. Untrusted primary key fails with UntrustedKey before witness verification.
+  let empty_store = TrustStore::new();
+  let untrusted_policy = VerifyPolicy::with_trust_store(&empty_store).with_origin(ORIGIN_A).with_witness_store(&witness_store).with_min_witnesses(2).at(1_700_050_150);
+  assert!(matches!(ledger.verify_checkpoint_with_witness_timestamps(&cp, &untrusted_policy), Err(IntegrityError::UntrustedKey(_))));
+
+  // 4. Tampered primary signature is rejected.
+  let mut bad_primary = cp.clone();
+  let mut sig_bytes = bad_primary.signature.as_bytes().to_vec();
+  sig_bytes[0] ^= 0xFF;
+  bad_primary.signature = cordis_integrity::MlDsa65Signature::try_from_slice(&sig_bytes).unwrap();
+  assert!(matches!(ledger.verify_checkpoint_with_witness_timestamps(&bad_primary, &policy_quorum), Err(IntegrityError::VerificationFailed)));
+
+  // 5. Tampered witness cosignature fails quorum.
+  let mut bad_c1 = c1;
+  let mut c_sig = bad_c1.signature.as_bytes().to_vec();
+  c_sig[0] ^= 0xFF;
+  bad_c1.signature = cordis_integrity::MlDsa65Signature::try_from_slice(&c_sig).unwrap();
+  let mut bad_witness = bare_cp;
+  bad_witness.add_cosignature(bad_c1).unwrap();
+  bad_witness.add_cosignature(c2).unwrap();
+  assert!(matches!(ledger.verify_checkpoint_with_witness_timestamps(&bad_witness, &policy_quorum), Err(IntegrityError::VerificationFailed)));
+  // With min_witnesses == 0, only the 1 valid witness is counted.
+  assert_eq!(ledger.verify_checkpoint_with_witness_timestamps(&bad_witness, &policy_zero).unwrap(), vec![1_700_050_100]);
+
+  // 6. Ledger mismatch (head/count) is rejected.
+  let mut other_ledger = IntegrityLedger::new();
+  append_entries(&mut other_ledger, 0..6, "other-ledger");
+  assert!(matches!(other_ledger.verify_checkpoint_with_witness_timestamps(&cp, &policy_quorum), Err(IntegrityError::DigestMismatch { .. })));
+}

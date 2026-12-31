@@ -11,7 +11,8 @@ use cordis_core::{Component as CoreComponent, Context, FiberSnapshot, lock::lock
 use cordis_fs::{Fs, FsError, PathInput, WatchFilter, WatchOptions, Watcher, non_empty_parent};
 use cordis_integrity::{Blake3Hash, blake3_hash, encode_hex_lower};
 use cordis_package_wasm::{
-  CompileOptions, ComponentOptions, WasmHostError, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmSource, is_forbidden_native_extension, is_wasm_path, wasm_signature_sidecar_path,
+  CompileOptions, ComponentOptions, DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, WasmHostError, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmSource, is_forbidden_native_extension,
+  is_wasm_path, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
 };
 use cordis_server::cookie::{CookieOptions, SameSite, parse_cookie_header_into};
 use cordis_server::sse::SseEvent;
@@ -158,6 +159,7 @@ enum Change {
   Wasm(PathBuf),
   WasmSig(PathBuf),
   WasmManifest(PathBuf),
+  WasmProvenance(PathBuf),
   Css(PathBuf, Option<Arc<Path>>),
   #[cfg(feature = "template")]
   Template(PathBuf, cordis_fs::WatchEventKind),
@@ -206,6 +208,7 @@ struct Entry {
   digest: Blake3Hash,
   sig_digest: Option<Blake3Hash>,
   manifest_digest: Option<Blake3Hash>,
+  prov_digest: Option<Blake3Hash>,
   canon_sidecar_base: Option<Arc<Path>>,
   reload_context: Option<WasmDeclReloadContext>,
 }

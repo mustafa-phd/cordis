@@ -338,3 +338,170 @@ fn cli_sign_and_verify_ledger_c2sp_witness_quorum_split_view_and_tiles() {
   let other_pk = dir.write_file("other.pk", other_kp.public_key().to_bytes());
   assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), trust_keys: vec![ps(&other_pk)], origin: Some(origin.into()), ..Default::default() }).is_err());
 }
+
+#[test]
+fn cli_verify_wasm_binds_slsa_subject_name_and_accepts_multi_subject() {
+  use std::collections::BTreeMap;
+
+  use cordis_integrity::{DsseEnvelope, InTotoStatement, ResourceDescriptor, SlsaBuildDefinition, SlsaBuilder, SlsaProvenanceV1, SlsaRunDetails};
+  use cordis_package_wasm::sign_wasm_slsa_provenance;
+
+  let dir = TestProject::new("cli-slsa-subject-binding");
+  let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM);
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let sk_path = dir.write_file("wasm.sk", kp.secret_key().try_to_bytes().unwrap());
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&sk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+  }
+  let mut trust = TrustStore::new();
+  trust.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  let ts = dir.write_file("wasm.trust.postcard", postcard::to_allocvec(&trust).unwrap());
+  let sk = kp.secret_key();
+
+  let _signed = run_sign_wasm(&SignWasmOptions { wasm_path: ps(&wasm_path), secret_key_path: ps(&sk_path), plugin_name: Some("plug".into()), ..Default::default() }).unwrap();
+
+  // 1. Single-subject provenance with matching digest but mismatched subject name must fail.
+  let wrong_dsse = sign_wasm_slsa_provenance(sk, VALID_COMPONENT_WASM, "other-plugin", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
+  let wrong_prov = dir.write_file("wrong-subject.intoto.json", wrong_dsse.to_json().unwrap());
+  let err = run_verify_wasm(&VerifyWasmOptions {
+    wasm_path: ps(&wasm_path),
+    trust_keys: vec![ps(&ts)],
+    plugin_name: Some("plug".into()),
+    provenance_path: Some(ps(&wrong_prov)),
+    builder_id: Some(DEFAULT_SLSA_BUILDER_ID.into()),
+    build_type: Some(DEFAULT_SLSA_BUILD_TYPE.into()),
+    ..Default::default()
+  })
+  .unwrap_err();
+  assert!(err.contains("provenance") || err.contains("subject"), "expected subject mismatch error, got: {err}");
+
+  // 2. Multi-subject in-toto statement containing verified plugin name must succeed.
+  let provenance = SlsaProvenanceV1 {
+    build_definition: SlsaBuildDefinition { build_type: DEFAULT_SLSA_BUILD_TYPE.into(), external_parameters: BTreeMap::new(), internal_parameters: None, resolved_dependencies: Vec::new() },
+    run_details: SlsaRunDetails { builder: SlsaBuilder { id: DEFAULT_SLSA_BUILDER_ID.into(), version: BTreeMap::new(), builder_dependencies: Vec::new() }, metadata: None, byproducts: Vec::new() },
+  };
+  let multi_stmt =
+    InTotoStatement::slsa_v1(vec![ResourceDescriptor::with_blake3("other-plugin", blake3_hash(b"other")), ResourceDescriptor::with_blake3("plug", blake3_hash(VALID_COMPONENT_WASM))], provenance);
+  let multi_dsse = DsseEnvelope::sign_statement(sk, &multi_stmt).unwrap();
+  let multi_prov = dir.write_file("multi.intoto.json", multi_dsse.to_json().unwrap());
+  let verified = run_verify_wasm(&VerifyWasmOptions {
+    wasm_path: ps(&wasm_path),
+    trust_keys: vec![ps(&ts)],
+    plugin_name: Some("plug".into()),
+    provenance_path: Some(ps(&multi_prov)),
+    builder_id: Some(DEFAULT_SLSA_BUILDER_ID.into()),
+    build_type: Some(DEFAULT_SLSA_BUILD_TYPE.into()),
+    ..Default::default()
+  })
+  .unwrap();
+  assert_eq!(verified.provenance_builder_id.as_deref(), Some(DEFAULT_SLSA_BUILDER_ID));
+  assert_eq!(verified.provenance_build_type.as_deref(), Some(DEFAULT_SLSA_BUILD_TYPE));
+}
+
+#[test]
+fn cli_verify_ledger_witness_directory_roles_and_min_witnesses_zero() {
+  let dir = TestProject::new("cli-witness-dir-roles");
+  let mut ledger = IntegrityLedger::new();
+  for i in 0..4u32 {
+    ledger.append("dir.event", blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let ledger_path = dir.write_file("dir.ledger.postcard", ledger.to_postcard().unwrap());
+  let cp_kg = gen_key(&dir, "cp", KeygenRole::Checkpoint);
+  let w1_kg = gen_key(&dir, "w1", KeygenRole::Checkpoint);
+  let w2_kg = gen_key(&dir, "w2", KeygenRole::Checkpoint);
+  let origin = "example.com/cordis/witness-dir";
+
+  run_sign_ledger(&SignLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    secret_key_path: ps(&cp_kg.secret_key_path),
+    origin: Some(origin.into()),
+    witness_keys: vec![ps(&w1_kg.secret_key_path), ps(&w2_kg.secret_key_path)],
+    witness_names: vec!["w1".into(), "w2".into()],
+    ..Default::default()
+  })
+  .unwrap();
+
+  let w1_pk = cordis_integrity::MlDsa65PublicKey::from_postcard(&std::fs::read(&w1_kg.public_key_path).unwrap()).unwrap();
+  let w2_pk = cordis_integrity::MlDsa65PublicKey::from_postcard(&std::fs::read(&w2_kg.public_key_path).unwrap()).unwrap();
+
+  // 1. Directory containing raw .pk and .pub witness keys grants KeyRoles::WITNESS.
+  let witness_dir = dir.create_dir("witnesses");
+  std::fs::write(witness_dir.join("w1.pk"), w1_pk.to_bytes()).unwrap();
+  std::fs::write(witness_dir.join("w2.pub"), w2_pk.to_bytes()).unwrap();
+
+  let verified_quorum = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some(origin.into()),
+    min_witnesses: 2,
+    witness_trust_keys: vec![ps(&witness_dir)],
+    ..Default::default()
+  })
+  .unwrap();
+  assert_eq!(verified_quorum.verified_witnesses, 2);
+
+  // 2. Single-pass verification with min_witnesses == 0 and witness_store still counts witnesses.
+  let verified_zero = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some(origin.into()),
+    min_witnesses: 0,
+    witness_trust_keys: vec![ps(&witness_dir)],
+    ..Default::default()
+  })
+  .unwrap();
+  assert_eq!(verified_zero.verified_witnesses, 2);
+
+  // 3. Mixed directory with .pk + .trust.postcard preserves explicit roles and revocations.
+  let mixed_dir = dir.create_dir("witnesses-mixed");
+  std::fs::write(mixed_dir.join("w1.pk"), w1_pk.to_bytes()).unwrap();
+  let mut w2_store = TrustStore::new();
+  w2_store.insert_with_roles(w2_pk.clone(), KeyRoles::WITNESS).unwrap();
+  std::fs::write(mixed_dir.join("w2.trust.postcard"), postcard::to_allocvec(&w2_store).unwrap()).unwrap();
+  let verified_mixed = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some(origin.into()),
+    min_witnesses: 2,
+    witness_trust_keys: vec![ps(&mixed_dir)],
+    ..Default::default()
+  })
+  .unwrap();
+  assert_eq!(verified_mixed.verified_witnesses, 2);
+
+  // 4. Revoked witness key in .trust.postcard within directory must fail 2-of-2 quorum.
+  let revoked_dir = dir.create_dir("witnesses-revoked");
+  std::fs::write(revoked_dir.join("w1.pk"), w1_pk.to_bytes()).unwrap();
+  std::fs::write(revoked_dir.join("w2.pub"), w2_pk.to_bytes()).unwrap();
+  let mut rev_store = TrustStore::new();
+  let w1_id = rev_store.insert_with_roles(w1_pk, KeyRoles::WITNESS).unwrap();
+  rev_store.revoke(w1_id);
+  std::fs::write(revoked_dir.join("z-revocations.trust.postcard"), postcard::to_allocvec(&rev_store).unwrap()).unwrap();
+  let rev_err = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some(origin.into()),
+    min_witnesses: 2,
+    witness_trust_keys: vec![ps(&revoked_dir)],
+    ..Default::default()
+  })
+  .unwrap_err();
+  let rev_low = rev_err.to_ascii_lowercase();
+  assert!(rev_low.contains("revoked") || rev_low.contains("verification failed") || rev_low.contains("checkpoint"), "unexpected error: {rev_err}");
+
+  // 5. Untrusted primary key preserves "checkpoint signed by untrusted key ..." error format.
+  let other_kp = MlDsa65Keypair::generate().unwrap();
+  let other_pk = dir.write_file("untrusted-primary.pk", other_kp.public_key().to_bytes());
+  let untrusted_err = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    trust_keys: vec![ps(&other_pk)],
+    origin: Some(origin.into()),
+    min_witnesses: 2,
+    witness_trust_keys: vec![ps(&witness_dir)],
+    ..Default::default()
+  })
+  .unwrap_err();
+  assert!(untrusted_err.contains("checkpoint signed by untrusted key"), "unexpected error: {untrusted_err}");
+}

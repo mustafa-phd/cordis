@@ -565,6 +565,8 @@ impl BlobBackend for FsBlobBackend {
       if fname.to_str().is_some_and(|s| s.starts_with(TEMP_PREFIX)) {
         continue;
       }
+      let mut qs = lock(&self.quota_state);
+      qs.container_with_gen(container, container_generation)?;
       let meta = match cdir.symlink_metadata(&fname) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -579,7 +581,7 @@ impl BlobBackend for FsBlobBackend {
         match cdir.remove_file(&fname) {
           Ok(()) => {
             if tracked {
-              lock(&self.quota_state).record_delete(container, container_generation, len);
+              qs.record_delete(container, container_generation, len);
             }
           }
           Err(e) if e.kind() == ErrorKind::NotFound => continue,

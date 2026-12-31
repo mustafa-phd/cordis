@@ -3098,3 +3098,161 @@ fn wasi_blobstore_fs_sigkill_mid_move_and_delete_container_preserve_integrity_an
   assert_eq!(keep_bytes.len(), 4096);
   assert!(keep_bytes.iter().all(|&b| b == b'K'), "keep container corrupted after delete_container SIGKILL");
 }
+
+#[tokio::test]
+async fn wasi_blobstore_streaming_write_no_lost_wakeup_and_early_drop_cleanup() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::time::Duration;
+
+  struct FastBlockingWriter {
+    active: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+  }
+  impl Drop for FastBlockingWriter {
+    fn drop(&mut self) {
+      self.active.fetch_sub(1, Ordering::AcqRel);
+      self.dropped.fetch_add(1, Ordering::AcqRel);
+    }
+  }
+  impl BlobWriteStream for FastBlockingWriter {
+    fn write_chunk(&mut self, _chunk: &[u8]) -> Result<(), String> {
+      Ok(())
+    }
+    fn finish(self: Box<Self>) -> Result<(), String> {
+      Ok(())
+    }
+  }
+  struct FastBlockingBackend {
+    active: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+  }
+  impl BlobBackend for FastBlockingBackend {
+    fn is_blocking(&self) -> bool {
+      true
+    }
+    fn create_container(&self, _name: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn container_exists(&self, _name: &str) -> Result<bool, String> {
+      Ok(true)
+    }
+    fn get_container_info(&self, name: &str) -> Result<BlobContainerMetadata, String> {
+      Ok(BlobContainerMetadata { name: name.to_owned(), created_at: 0 })
+    }
+    fn delete_container(&self, _name: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn list_objects(&self, _container: &str) -> Result<Vec<String>, String> {
+      Ok(Vec::new())
+    }
+    fn has_object(&self, _container: &str, _object: &str) -> Result<bool, String> {
+      Ok(false)
+    }
+    fn object_info(&self, _container: &str, _object: &str) -> Result<BlobObjectMetadata, String> {
+      Err("not found".to_owned())
+    }
+    fn open_read(&self, _container: &str, _object: &str, _start: u64, _end: u64) -> Result<Box<dyn BlobReadStream>, String> {
+      Err("not found".to_owned())
+    }
+    fn begin_write(&self, _container: &str, _object: &str) -> Result<Box<dyn BlobWriteStream>, String> {
+      self.active.fetch_add(1, Ordering::AcqRel);
+      Ok(Box::new(FastBlockingWriter { active: Arc::clone(&self.active), dropped: Arc::clone(&self.dropped) }))
+    }
+    fn delete_object(&self, _container: &str, _object: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn clear(&self, _container: &str) -> Result<(), String> {
+      Ok(())
+    }
+  }
+
+  let active = Arc::new(AtomicUsize::new(0));
+  let dropped = Arc::new(AtomicUsize::new(0));
+  let store = BlobStore::with_backend(FastBlockingBackend { active: Arc::clone(&active), dropped: Arc::clone(&dropped) });
+  let loader = default_loader().with_blob_store(store).with_allowed_blob_containers(["fast"]);
+  let (_ctx, _fiber, handle) = load_blob_handle(&loader, "blob-wakeup-stress", build_wasi_blobstore_component()).await.unwrap();
+
+  let rounds = 32usize;
+  tokio::time::timeout(Duration::from_secs(15), async {
+    for i in 0..rounds {
+      let mut stream_arg = enc_pair("fast", &format!("stream-{i}.bin"));
+      stream_arg.extend_from_slice(&4u16.to_le_bytes());
+      stream_arg.push(b'A');
+      assert_eq!(handle.call_service("s", "put_stream_mb", stream_arg).await.unwrap(), vec![0]);
+
+      let abort_arg = enc_put("fast", &format!("abort-{i}.bin"), &[b'B'; 512]);
+      assert_eq!(handle.call_service("s", "put_abort", abort_arg).await.unwrap(), vec![0]);
+    }
+  })
+  .await
+  .expect("streaming writes and early outgoing-value drops must not deadlock on lost wakeups");
+
+  assert_eq!(active.load(Ordering::Acquire), 0, "all streaming writers must be cleanly dropped");
+  assert_eq!(dropped.load(Ordering::Acquire), rounds * 2);
+}
+
+#[test]
+fn wasi_blobstore_fs_clear_concurrent_with_writes_preserves_exact_quotas() {
+  use std::sync::Barrier;
+
+  let tmp = TempDir::new("cordis-blob-clear-race");
+  let quotas = BlobQuotaConfig::default().with_max_object_bytes(64 * 1024).with_max_container_bytes(4 * 1024 * 1024).with_max_total_bytes(4 * 1024 * 1024);
+  let backend = Arc::new(FsBlobBackend::open_with_quotas(tmp.path(), quotas).expect("open FsBlobBackend"));
+  backend.create_container("race").expect("create container");
+
+  let writer_threads = 3usize;
+  let barrier = Arc::new(Barrier::new(writer_threads + 1));
+  let mut handles = Vec::new();
+  let sizes = [17usize, 1024, 4096, 13_337, 257];
+
+  for tid in 0..writer_threads {
+    let b = Arc::clone(&backend);
+    let bar = Arc::clone(&barrier);
+    handles.push(std::thread::spawn(move || {
+      bar.wait();
+      for iter in 0..80usize {
+        let obj = format!("slot-{}.bin", iter % 4);
+        let sz = sizes[(iter + tid) % sizes.len()];
+        let payload = vec![b'a' + ((iter + tid) % 26) as u8; sz];
+        let mut w = b.begin_write("race", &obj).expect("begin_write");
+        w.write_chunk(&payload).expect("write_chunk");
+        w.finish().expect("finish");
+      }
+    }));
+  }
+  {
+    let b = Arc::clone(&backend);
+    let bar = Arc::clone(&barrier);
+    handles.push(std::thread::spawn(move || {
+      bar.wait();
+      for _ in 0..60usize {
+        b.clear("race").expect("clear");
+      }
+    }));
+  }
+
+  for h in handles {
+    h.join().expect("thread panicked");
+  }
+
+  let (mut disk_bytes, mut disk_objects) = (0u64, 0usize);
+  for entry in std::fs::read_dir(tmp.path().join("race")).expect("read_dir race") {
+    let entry = entry.expect("dir entry");
+    let fname = entry.file_name();
+    if fname.to_str().is_some_and(|s| s.starts_with(".cordis-blob-tmp-")) {
+      continue;
+    }
+    let meta = entry.metadata().expect("metadata");
+    if meta.is_file() {
+      disk_bytes += meta.len();
+      disk_objects += 1;
+    }
+  }
+
+  assert_eq!(backend.total_bytes(), disk_bytes, "total_bytes drifted from on-disk regular files after concurrent clear/write");
+  assert_eq!(backend.total_objects(), disk_objects, "total_objects drifted from on-disk regular files after concurrent clear/write");
+
+  backend.clear("race").expect("final clear");
+  assert_eq!(backend.total_bytes(), 0);
+  assert_eq!(backend.total_objects(), 0);
+}

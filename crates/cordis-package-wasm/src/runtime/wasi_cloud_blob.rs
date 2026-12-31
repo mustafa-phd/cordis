@@ -51,6 +51,8 @@ struct OutgoingBlobState {
   write_done: Arc<tokio::sync::Notify>,
   budget: HostHeapBudget,
   body_taken: bool,
+  stream_open: bool,
+  outgoing_dropped: bool,
   bound: bool,
   finished: bool,
   error: Option<String>,
@@ -72,6 +74,8 @@ impl OutgoingBlobState {
       write_done: Arc::new(tokio::sync::Notify::new()),
       budget: budget.clone(),
       body_taken: false,
+      stream_open: false,
+      outgoing_dropped: false,
       bound: false,
       finished: false,
       error: None,
@@ -277,6 +281,41 @@ struct BlobOutputStream {
   _reservation: HostHeapReservation,
 }
 
+impl Drop for BlobOutputStream {
+  fn drop(&mut self) {
+    let mut g = lock(&self.state);
+    g.stream_open = false;
+    if g.outgoing_dropped {
+      g.finished = true;
+      if let OutgoingSink::StreamingIdle { writer, store, .. } = std::mem::replace(&mut g.sink, OutgoingSink::Done) {
+        store.spawn_blocking_drop(writer);
+      }
+    }
+  }
+}
+
+async fn wait_not_in_flight(state: &Arc<Mutex<OutgoingBlobState>>) {
+  let notify = {
+    let g = lock(state);
+    if !matches!(g.sink, OutgoingSink::StreamingInFlight { .. }) {
+      return;
+    }
+    Arc::clone(&g.write_done)
+  };
+  loop {
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    {
+      let g = lock(state);
+      if !matches!(g.sink, OutgoingSink::StreamingInFlight { .. }) {
+        return;
+      }
+      notified.as_mut().enable();
+    }
+    notified.await;
+  }
+}
+
 impl OutputStream for BlobOutputStream {
   fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
     let mut g = lock(&self.state);
@@ -387,16 +426,7 @@ impl Pollable for BlobOutputStream {
   {
     let state = Arc::clone(&self.state);
     Box::pin(async move {
-      loop {
-        let notified = {
-          let g = lock(&state);
-          if !matches!(g.sink, OutgoingSink::StreamingInFlight { .. }) {
-            return;
-          }
-          Arc::clone(&g.write_done).notified_owned()
-        };
-        notified.await;
-      }
+      wait_not_in_flight(&state).await;
     })
   }
 }
@@ -454,36 +484,35 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
           let d = store.data_mut();
           d.wasi_cloud_resources.take_owned(&mut d.wasi_table, Resource::<WasiBlobOutgoingValue>::new_own(rep)).map_err(wasmtime::Error::new)?
         };
-        if Arc::strong_count(&ov.state) == 1 {
-          loop {
-            let (in_flight_notify, idle_writer) = {
-              let mut g = lock(&ov.state);
-              match std::mem::replace(&mut g.sink, OutgoingSink::Done) {
-                OutgoingSink::StreamingIdle { writer, store, .. } => (None, Some((writer, store))),
-                sink @ OutgoingSink::StreamingInFlight { .. } => {
-                  let notify = Arc::clone(&g.write_done);
-                  g.sink = sink;
-                  (Some(notify), None)
-                }
-                other => {
-                  g.sink = other;
-                  (None, None)
-                }
+        let should_wait = {
+          let mut g = lock(&ov.state);
+          g.outgoing_dropped = true;
+          if g.stream_open {
+            false
+          } else {
+            g.finished = true;
+            true
+          }
+        };
+        if should_wait {
+          wait_not_in_flight(&ov.state).await;
+          let idle_writer = {
+            let mut g = lock(&ov.state);
+            match std::mem::replace(&mut g.sink, OutgoingSink::Done) {
+              OutgoingSink::StreamingIdle { writer, store, .. } => Some((writer, store)),
+              other => {
+                g.sink = other;
+                None
               }
-            };
-            if let Some(notify) = in_flight_notify {
-              notify.notified().await;
-              continue;
             }
-            if let Some((writer, blob_store)) = idle_writer {
-              let _ = blob_store
-                .run_blocking(move |_| {
-                  drop(writer);
-                  Ok::<(), String>(())
-                })
-                .await;
-            }
-            break;
+          };
+          if let Some((writer, blob_store)) = idle_writer {
+            let _ = blob_store
+              .run_blocking(move |_| {
+                drop(writer);
+                Ok::<(), String>(())
+              })
+              .await;
           }
         }
         Ok(())
@@ -512,13 +541,16 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
           return Ok((Err(()),));
         }
         g.body_taken = true;
+        g.stream_open = true;
       }
       let cloud_guard = d.wasi_cloud_resources.acquire_guard();
       let stream: DynOutputStream = Box::new(BlobOutputStream { state: Arc::clone(&state), _cloud_guard: cloud_guard, _reservation: reservation });
       match d.wasi_table.push(stream) {
         Ok(res) => Ok((Ok(res),)),
         Err(_) => {
-          lock(&state).body_taken = false;
+          let mut g = lock(&state);
+          g.body_taken = false;
+          g.stream_open = false;
           Ok((Err(()),))
         }
       }
@@ -534,16 +566,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
         ready_ret!(Ok((Err(NO_STORE_ERR.to_owned()),)));
       };
       Box::new(async move {
-        loop {
-          let notified = {
-            let g = lock(&state);
-            if !matches!(g.sink, OutgoingSink::StreamingInFlight { .. }) {
-              break;
-            }
-            Arc::clone(&g.write_done).notified_owned()
-          };
-          notified.await;
-        }
+        wait_not_in_flight(&state).await;
         let writer_res: Result<Box<dyn BlobWriteStream>, String> = {
           let mut g = lock(&state);
           g.finished = true;
