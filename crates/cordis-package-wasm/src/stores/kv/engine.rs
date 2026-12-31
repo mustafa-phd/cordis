@@ -141,8 +141,7 @@ impl KvInner {
     if offset_ms == 0 { now } else { now.checked_add(Duration::from_millis(offset_ms)).unwrap_or(now) }
   }
   pub(super) fn unix_now_ms(&self) -> u64 {
-    let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-    u64::try_from(wall).unwrap_or(u64::MAX).saturating_add(self.clock_offset_ms.load(Ordering::Acquire))
+    cordis_core::now_epoch_ms().saturating_add(self.clock_offset_ms.load(Ordering::Acquire))
   }
   pub(super) fn expires_at_to_unix_ms(&self, now: Instant, expires_at: Option<Instant>) -> Option<u64> {
     let exp = expires_at?;

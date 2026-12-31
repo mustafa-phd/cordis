@@ -12,7 +12,7 @@ use std::{
   ops::Bound,
   sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   sync::{Arc, Mutex, RwLock},
-  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+  time::{Duration, Instant},
 };
 const EXPIRY_HEAP_COMPACT_MIN: usize = 64;
 const KV_SNAPSHOT_VERSION: u8 = 1;

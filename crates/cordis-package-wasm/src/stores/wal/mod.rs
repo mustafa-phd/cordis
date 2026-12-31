@@ -440,7 +440,7 @@ impl KvBackend for PostcardWalBackend {
           if staged_snapshot.is_some() {
             return Err(format!("corrupt KV WAL {}: incomplete multi-chunk snapshot interrupted at offset {offset}", self.path.display()));
           }
-          if let Ok(mutation) = postcard::from_bytes::<KvMutation>(payload) {
+          if let Ok(mutation) = cordis_integrity::decode_postcard_with_limits::<KvMutation>(payload, MAX_WAL_FRAME_BYTES, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_DEPTH) {
             replay.apply_mutation(mutation);
             bytes_since_compact = bytes_since_compact.saturating_add(frame_bytes);
             ops_since_compact = ops_since_compact.saturating_add(1);
