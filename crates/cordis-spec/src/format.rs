@@ -8,7 +8,7 @@ const F_HEX: u8 = 1 << 2;
 const F_HOST: u8 = 1 << 3;
 const F_SCHEME: u8 = 1 << 4;
 const F_EMAIL: u8 = 1 << 5;
-const F_URI: u8 = 1 << 6;
+const F_URI_REG: u8 = 1 << 6;
 const F_URI_DELIM: u8 = 1 << 7;
 
 const LUT: [u8; 256] = {
@@ -18,25 +18,25 @@ const LUT: [u8; 256] = {
     let c = i as u8;
     let mut f = 0u8;
     if c.is_ascii_alphabetic() {
-      f |= F_ALPHA | F_HOST | F_SCHEME | F_EMAIL | F_URI;
+      f |= F_ALPHA | F_HOST | F_SCHEME | F_EMAIL | F_URI_REG;
     }
     if c.is_ascii_digit() {
-      f |= F_DIGIT | F_HEX | F_HOST | F_SCHEME | F_EMAIL | F_URI;
+      f |= F_DIGIT | F_HEX | F_HOST | F_SCHEME | F_EMAIL | F_URI_REG;
     }
     if matches!(c, b'a'..=b'f' | b'A'..=b'F') {
       f |= F_HEX;
     }
     if c == b'-' {
-      f |= F_HOST | F_SCHEME | F_EMAIL | F_URI;
+      f |= F_HOST | F_SCHEME | F_EMAIL | F_URI_REG;
     }
     if matches!(c, b'+' | b'.') {
-      f |= F_SCHEME | F_EMAIL | F_URI;
+      f |= F_SCHEME | F_EMAIL | F_URI_REG;
     }
     if matches!(c, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'/' | b'=' | b'?' | b'^' | b'_' | b'`' | b'{' | b'|' | b'}' | b'~') {
       f |= F_EMAIL;
     }
-    if matches!(c, b'_' | b'~' | b':' | b'/' | b'?' | b'#' | b'[' | b']' | b'@' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b',' | b';' | b'=') {
-      f |= F_URI;
+    if matches!(c, b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b',' | b';' | b'=') {
+      f |= F_URI_REG;
     }
     if matches!(c, b':' | b'/' | b'?' | b'#') {
       f |= F_URI_DELIM;
@@ -52,7 +52,7 @@ pub(super) fn check_format(format: StringFormat, s: &str) -> bool {
   let b = s.as_bytes();
   match format {
     StringFormat::Email => is_email(b),
-    StringFormat::Uri => b.iter().position(|&c| c == b':').is_some_and(|col| is_scheme(&b[..col]) && !b[col + 1..].is_empty() && is_uri_chars(&b[col + 1..])),
+    StringFormat::Uri => is_uri(b),
     StringFormat::Uuid => is_uuid(b),
     StringFormat::DateTime => b.len() >= 20 && is_date_prefix(b) && matches!(b[10], b'T' | b't') && is_time(&b[11..]),
     StringFormat::Date => b.len() == 10 && is_date_prefix(b),
@@ -183,13 +183,18 @@ fn is_json_pointer(b: &[u8]) -> bool {
 fn is_scheme(b: &[u8]) -> bool {
   !b.is_empty() && (LUT[b[0] as usize] & F_ALPHA) != 0 && b[1..].iter().all(|&c| (LUT[c as usize] & F_SCHEME) != 0)
 }
-fn is_uri_chars(b: &[u8]) -> bool {
+#[inline]
+fn is_pct_encoded(b: &[u8], i: usize) -> bool {
+  b[i] == b'%' && i + 2 < b.len() && (LUT[b[i + 1] as usize] & F_HEX) != 0 && (LUT[b[i + 2] as usize] & F_HEX) != 0
+}
+#[inline]
+fn is_pct_chars(b: &[u8], allow_extra: impl Fn(u8) -> bool) -> bool {
   let mut i = 0;
   while i < b.len() {
     let c = b[i];
-    if (LUT[c as usize] & F_URI) != 0 {
+    if (LUT[c as usize] & F_URI_REG) != 0 || allow_extra(c) {
       i += 1;
-    } else if c == b'%' && i + 2 < b.len() && (LUT[b[i + 1] as usize] & F_HEX) != 0 && (LUT[b[i + 2] as usize] & F_HEX) != 0 {
+    } else if is_pct_encoded(b, i) {
       i += 3;
     } else {
       return false;
@@ -197,13 +202,84 @@ fn is_uri_chars(b: &[u8]) -> bool {
   }
   true
 }
+fn is_ip_literal(inner: &[u8]) -> bool {
+  if let Some((b'v' | b'V', rest)) = inner.split_first() {
+    let hex = rest.iter().take_while(|&&c| (LUT[c as usize] & F_HEX) != 0).count();
+    return hex > 0 && rest.get(hex) == Some(&b'.') && !rest[hex + 1..].is_empty() && rest[hex + 1..].iter().all(|&c| (LUT[c as usize] & F_URI_REG) != 0 || c == b':');
+  }
+  std::str::from_utf8(inner).is_ok_and(|s| s.parse::<Ipv6Addr>().is_ok())
+}
+fn is_authority(auth: &[u8]) -> bool {
+  let host_port = if let Some(at) = auth.iter().position(|&c| c == b'@') {
+    if !is_pct_chars(&auth[..at], |c| c == b':') {
+      return false;
+    }
+    &auth[at + 1..]
+  } else {
+    auth
+  };
+  if let Some(rest) = host_port.strip_prefix(b"[") {
+    let Some(close) = rest.iter().position(|&c| c == b']') else { return false };
+    let (inner, after) = (&rest[..close], &rest[close + 1..]);
+    let port_ok = after.is_empty() || (after[0] == b':' && after[1..].iter().all(u8::is_ascii_digit));
+    return port_ok && is_ip_literal(inner);
+  }
+  match host_port.iter().position(|&c| c == b':') {
+    Some(col) => is_pct_chars(&host_port[..col], |_| false) && host_port[col + 1..].iter().all(u8::is_ascii_digit),
+    None => is_pct_chars(host_port, |_| false),
+  }
+}
+fn is_uri_after_scheme(mut b: &[u8]) -> bool {
+  if let Some(rest) = b.strip_prefix(b"//") {
+    let end = rest.iter().position(|&c| matches!(c, b'/' | b'?' | b'#')).unwrap_or(rest.len());
+    if !is_authority(&rest[..end]) {
+      return false;
+    }
+    b = &rest[end..];
+  }
+  let mut i = 0;
+  while i < b.len() && !matches!(b[i], b'?' | b'#') {
+    let c = b[i];
+    if (LUT[c as usize] & F_URI_REG) != 0 || matches!(c, b':' | b'@' | b'/') {
+      i += 1;
+    } else if is_pct_encoded(b, i) {
+      i += 3;
+    } else {
+      return false;
+    }
+  }
+  if b.get(i) == Some(&b'?') {
+    i += 1;
+    while i < b.len() && b[i] != b'#' {
+      let c = b[i];
+      if (LUT[c as usize] & F_URI_REG) != 0 || matches!(c, b':' | b'@' | b'/' | b'?') {
+        i += 1;
+      } else if is_pct_encoded(b, i) {
+        i += 3;
+      } else {
+        return false;
+      }
+    }
+  }
+  if b.get(i) == Some(&b'#') {
+    return is_pct_chars(&b[i + 1..], |c| matches!(c, b':' | b'@' | b'/' | b'?'));
+  }
+  true
+}
+fn is_uri(b: &[u8]) -> bool {
+  if b.is_empty() || (LUT[b[0] as usize] & F_ALPHA) == 0 {
+    return false;
+  }
+  let col = 1 + b[1..].iter().take_while(|&&c| (LUT[c as usize] & F_SCHEME) != 0).count();
+  b.get(col) == Some(&b':') && is_uri_after_scheme(&b[col + 1..])
+}
 fn is_uri_reference(b: &[u8]) -> bool {
   if let Some(i) = b.iter().position(|&c| (LUT[c as usize] & F_URI_DELIM) != 0)
     && b[i] == b':'
   {
-    return is_scheme(&b[..i]) && is_uri_chars(&b[i + 1..]);
+    return is_scheme(&b[..i]) && is_uri_after_scheme(&b[i + 1..]);
   }
-  is_uri_chars(b)
+  is_uri_after_scheme(b)
 }
 fn is_hostname_impl(b: &[u8], require_dot: bool) -> bool {
   if !(1..=253).contains(&b.len()) {

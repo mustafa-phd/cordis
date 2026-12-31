@@ -3652,14 +3652,14 @@ fn format_lut_boundaries_swar_json_pointer_and_fast_rule_parity() {
     assert_err_contains(host.validate(&cfg_val!(s)), "does not match format \"hostname\"");
   }
 
-  // URI & URI-Reference: RFC chars, %XX hex boundaries, scheme validation
+  // URI & URI-Reference: RFC 3986 chars, %XX hex boundaries, scheme validation, empty hier-part
   let uri = SchemaType::string_format(StringFormat::Uri);
   let uri_ref = SchemaType::string_format(StringFormat::UriReference);
-  for s in ["https://example.com/a-b._~:/?#[]@!$&'()*+,;=%00%af%AF", "custom+1.2-3:path"] {
+  for s in ["https://[::1]/a-b._~:@!$&'()*+,;=%00%af%AF?q=/a?b#f=/a?b", "custom+1.2-3:path", "http:", "mailto:", "urn:"] {
     assert!(uri.validate(&cfg_val!(s)).is_ok(), "expected valid uri: {s}");
     assert!(uri_ref.validate(&cfg_val!(s)).is_ok(), "expected valid uri-ref: {s}");
   }
-  for s in ["http:", "1bad:foo", "http://bad space", "http://a%2", "http://a%", "http://a%zz", "http://a\u{0080}"] {
+  for s in ["1bad:foo", "http://bad space", "http://a%2", "http://a%", "http://a%zz", "http://a\u{0080}"] {
     assert_err_contains(uri.validate(&cfg_val!(s)), "does not match format \"uri\"");
   }
   for s in ["", "/relative/path?x=1&y=%20#frag", "http:", "a/b:c"] {
@@ -3751,4 +3751,74 @@ fn eval_object_fast_prefix_resume_word_boundaries_errors_and_budgets() {
   let opt_v = ConfigValue::object(opt_entries);
   assert_err_path_contains(opt_schema.compile().validate(&opt_v), "$", "unknown field \"bogus\"");
   assert_compiled_parity(&opt_schema, &[opt_v]);
+}
+
+#[test]
+fn uri_and_uri_reference_rfc3986_structural_validation() {
+  let uri = SchemaType::string_format(StringFormat::Uri);
+  let uri_ref = SchemaType::string_format(StringFormat::UriReference);
+
+  let valid_uris = [
+    // Empty hier-part & scheme-only variants
+    "mailto:", "urn:", "http:", "a:", "mailto:?subject=hello", "urn:#frag", "foo:?q=1#f", // Authority: userinfo, reg-name, IPv4, empty/numeric ports
+    "file:///etc/hosts", "http://", "http://example.com", "http://example.com:", "http://example.com:/path", "http://example.com:8080/path", "http://:8080/path", "http://@example.com/path",
+    "http://user:pass@example.com:8080/path", "http://user%20name:p%3Ass@example.com/a%2Fb", "http://127.0.0.1:3000/api", "http://sub-1.example.com/a/b//c",
+    // Authority: IPv6 and IPvFuture IP-literals
+    "http://[::1]/path", "http://[::1]:8080/path", "http://[::1]:/path", "http://[2001:db8::1]/", "http://[::ffff:192.0.2.128]:443/v1", "http://user:pass@[2001:db8:0:0:0:0:2:1]:8443/x",
+    "http://[v1.fe80::a+en1]/path", "http://[V1aF.a-b._~:!$&'()*+,;=]:9000/path", // Queries and fragments containing '/' and '?'
+    "https://example.com/p?a=1?b=2/c#frag?x=1/y", "urn:isbn:0451450523", "custom+scheme-1.0:opaque/part:with@chars",
+  ];
+
+  let invalid_both = [
+    // Duplicate '#' fragment
+    "http://example.com#a#b", "http://example.com/path?q=1#a#b", "mailto:#a#b", // Unbalanced brackets or brackets outside host IP-literal
+    "http://[::1/path", "http://::1]/path", "http://[::1]]/path", "http://[[::1]]/path", "http://example.com/a[b", "http://example.com/a]b", "http://example.com/a[b]c", "http://example.com?a=[1]",
+    "http://example.com#a[b]", "http://u[s]@example.com/", "http://ex[ample.com/", "http://example.com]/", // Invalid IP-literals
+    "http://[]/", "http://[not-an-ip]/", "http://[2001:db8::1::2]/", "http://[1:2:3:4:5:6:7:8:9]/", "http://[fe80::1%25eth0]/", "http://[v.abc]/", "http://[v1.]/", "http://[v1]/",
+    "http://[v1.a%20b]/", "http://[v1.a@b]/", "http://[v1g.abc]/", // Non-numeric ports and trailing garbage after IP-literal
+    "http://example.com:abc/path", "http://example.com:80a/path", "http://example.com:-1/path", "http://example.com:80:90/path", "http://[::1]:abc/path", "http://[::1]:80:90/path",
+    "http://[::1]extra/path",  // Multiple '@' in authority
+    "http://a@b@example.com/", // Bad percent-escapes across components
+    "http://user%2@example.com/", "http://user%2g@example.com/", "http://exa%2mple.com/", "http://example.com/bad%2", "http://example.com/bad%ZZ", "http://example.com/?q=%2",
+    "http://example.com/#%GG", "http%3a://example.com/",
+  ];
+
+  let valid_rel_refs = [
+    "", "/", "///path", "//example.com:8080/path?x=1#f", "//example.com:/path", "//[::1]:8080/path", "//[v1.fe80::a+en1]/path", "relative/path:with:colons", "a%3Ab", "foo?a:b?c/d", "foo#a:b?c/d",
+    "?q=1?2#frag?3", "#frag",
+  ];
+
+  let invalid_rel_refs =
+    ["//example.com:abc/path", "//[::1]:abc/path", "//[::1/path", "//[]/path", "/path#a#b", "/path/a[b", "/path/a]b", "?q=1#a#b", "#a#b", "#a[b]", "foo[bar]", "1abc:foo", ":missing"];
+
+  let mut uri_samples = Vec::new();
+  let mut ref_samples = Vec::new();
+
+  for s in valid_uris {
+    assert!(uri.validate(&cfg_val!(s)).is_ok(), "expected valid URI: {s}");
+    assert!(uri_ref.validate(&cfg_val!(s)).is_ok(), "expected valid URI-Reference: {s}");
+    uri_samples.push(cfg_val!(s));
+    ref_samples.push(cfg_val!(s));
+  }
+  for s in invalid_both {
+    assert_err_contains(uri.validate(&cfg_val!(s)), "does not match format \"uri\"");
+    assert_err_contains(uri_ref.validate(&cfg_val!(s)), "does not match format \"uri-reference\"");
+    uri_samples.push(cfg_val!(s));
+    ref_samples.push(cfg_val!(s));
+  }
+  for s in valid_rel_refs {
+    assert_err_contains(uri.validate(&cfg_val!(s)), "does not match format \"uri\"");
+    assert!(uri_ref.validate(&cfg_val!(s)).is_ok(), "expected valid URI-Reference: {s}");
+    uri_samples.push(cfg_val!(s));
+    ref_samples.push(cfg_val!(s));
+  }
+  for s in invalid_rel_refs {
+    assert_err_contains(uri.validate(&cfg_val!(s)), "does not match format \"uri\"");
+    assert_err_contains(uri_ref.validate(&cfg_val!(s)), "does not match format \"uri-reference\"");
+    uri_samples.push(cfg_val!(s));
+    ref_samples.push(cfg_val!(s));
+  }
+
+  assert_compiled_parity(&uri, &uri_samples);
+  assert_compiled_parity(&uri_ref, &ref_samples);
 }
