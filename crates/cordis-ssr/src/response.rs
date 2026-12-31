@@ -4,7 +4,7 @@ use crate::{
 };
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use cordis_integrity::InlineMap;
+use cordis_integrity::{InlineMap, blake3_hash, encode_hex_lower_stack};
 use serde::Deserialize;
 use std::{
   fmt,
@@ -241,6 +241,16 @@ pub enum ErrorMode {
   Fallback,
   #[serde(alias = "Strict")]
   Strict,
+}
+/// Controls whether server error details are redacted or exposed in client-visible SSR output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorRedaction {
+  #[default]
+  #[serde(alias = "Redact")]
+  Redact,
+  #[serde(alias = "Expose")]
+  Expose,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -584,6 +594,19 @@ pub(crate) fn validate_identifier_prefix(prefix: Option<&str>) -> Result<&str, S
     Some(_) => Err(SsrError::from("invalid identifier_prefix")),
   }
 }
+pub(crate) fn compute_error_digest(err: &SsrError) -> String {
+  const DOMAIN: &str = "cordis-ssr:error-digest:v1\0";
+  let mut input = String::with_capacity(DOMAIN.len() + 64);
+  input.push_str(DOMAIN);
+  let _ = fmt::Write::write_fmt(&mut input, format_args!("{err}"));
+  let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *blake3_hash(input.as_bytes()).as_bytes();
+  let hex = encode_hex_lower_stack::<8, 16>(&[b0, b1, b2, b3, b4, b5, b6, b7]);
+  let mut out = String::with_capacity(16);
+  for b in hex {
+    out.push(b as char);
+  }
+  out
+}
 pub(crate) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> Result<Option<&str>, SsrError> {
   match (nonce, policy) {
     (Some(n), _) if is_valid_csp_nonce(n) => Ok(Some(n)),
@@ -610,7 +633,9 @@ impl<T: ?Sized> std::ops::Deref for DebugFn<T> {
   }
 }
 type ErrorFallback = DebugFn<dyn Fn(&SsrError) -> String + Send + Sync>;
+type ErrorFallbackWithDigest = DebugFn<dyn Fn(&SsrError, Option<&str>) -> String + Send + Sync>;
 type ErrorObserver = DebugFn<dyn Fn(&SsrError) + Send + Sync>;
+type ErrorDigestObserver = DebugFn<dyn Fn(&SsrError) -> Option<String> + Send + Sync>;
 type LifecycleObserver = DebugFn<dyn Fn() + Send + Sync>;
 type NonceGenerator = DebugFn<dyn Fn() -> Result<String, SsrError> + Send + Sync>;
 #[derive(Clone, Debug)]
@@ -619,6 +644,7 @@ pub struct RenderOptions {
   pub nonce_policy: NoncePolicy,
   pub nonce_generator: Option<NonceGenerator>,
   pub error_mode: ErrorMode,
+  pub error_redaction: ErrorRedaction,
   pub streaming_mode: StreamingMode,
   pub boundary_timeout: Option<Duration>,
   pub shell_timeout: Option<Duration>,
@@ -626,7 +652,9 @@ pub struct RenderOptions {
   pub max_output_bytes: Option<usize>,
   pub max_suspense_boundaries: Option<usize>,
   pub error_fallback: Option<ErrorFallback>,
+  pub error_fallback_with_digest: Option<ErrorFallbackWithDigest>,
   pub on_error: Option<ErrorObserver>,
+  pub on_error_digest: Option<ErrorDigestObserver>,
   pub on_shell_ready: Option<LifecycleObserver>,
   pub on_shell_error: Option<ErrorObserver>,
   pub on_all_ready: Option<LifecycleObserver>,
@@ -645,6 +673,7 @@ impl Default for RenderOptions {
       nonce_policy: NoncePolicy::PerRequest,
       nonce_generator: None,
       error_mode: ErrorMode::Fallback,
+      error_redaction: ErrorRedaction::Redact,
       streaming_mode: StreamingMode::OutOfOrder,
       boundary_timeout: Some(DEFAULT_BOUNDARY_TIMEOUT),
       shell_timeout: None,
@@ -652,7 +681,9 @@ impl Default for RenderOptions {
       max_output_bytes: Some(DEFAULT_MAX_OUTPUT_BYTES),
       max_suspense_boundaries: Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES),
       error_fallback: None,
+      error_fallback_with_digest: None,
       on_error: None,
+      on_error_digest: None,
       on_shell_ready: None,
       on_shell_error: None,
       on_all_ready: None,
@@ -698,6 +729,7 @@ impl RenderOptions {
   opt_builders!(set
     with_nonce_policy: nonce_policy: NoncePolicy,
     with_error_mode: error_mode: ErrorMode,
+    with_error_redaction: error_redaction: ErrorRedaction,
     with_streaming_mode: streaming_mode: StreamingMode,
     with_boundary_timeout: boundary_timeout: Option<Duration>,
     with_shell_timeout: shell_timeout: Option<Duration>,
@@ -720,7 +752,9 @@ impl RenderOptions {
   opt_builders!(cb
     with_nonce_generator: nonce_generator: impl Fn() -> Result<String, SsrError> + Send + Sync + 'static,
     with_error_fallback: error_fallback: impl Fn(&SsrError) -> String + Send + Sync + 'static,
+    with_error_fallback_with_digest: error_fallback_with_digest: impl Fn(&SsrError, Option<&str>) -> String + Send + Sync + 'static,
     with_on_error: on_error: impl Fn(&SsrError) + Send + Sync + 'static,
+    with_on_error_digest: on_error_digest: impl Fn(&SsrError) -> Option<String> + Send + Sync + 'static,
     with_on_shell_ready: on_shell_ready: impl Fn() + Send + Sync + 'static,
     with_on_shell_error: on_shell_error: impl Fn(&SsrError) + Send + Sync + 'static,
     with_on_all_ready: on_all_ready: impl Fn() + Send + Sync + 'static,
@@ -731,6 +765,13 @@ impl RenderOptions {
     notify_shell_error: on_shell_error(err: &SsrError),
     notify_all_ready: on_all_ready(),
   );
+  pub(crate) fn notify_error_with_digest(&self, err: &SsrError) -> Option<String> {
+    self.notify_error(err);
+    if let Some(digest) = self.on_error_digest.as_ref().and_then(|cb| cb(err)) {
+      return Some(digest);
+    }
+    (self.error_redaction == ErrorRedaction::Redact).then(|| compute_error_digest(err))
+  }
   pub async fn await_boundary<T, F: Future<Output = Result<T, SsrError>>>(&self, fut: F) -> Result<T, SsrError> {
     await_timeout(fut, self.boundary_timeout, self.render_timeout, "boundary", 0, self.abort_signal.clone()).await
   }

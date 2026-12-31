@@ -47,7 +47,7 @@ pub(super) fn write_bootstrap_scripts(out: &mut String, nonce: Option<&str>, opt
     }
   }
 }
-pub(super) fn find_closing_tail_start(s: &str, known_root_data: impl FnOnce(usize) -> Option<bool>) -> Option<usize> {
+fn find_closing_tail_start(s: &str, known_root_data: impl FnOnce(usize) -> Option<bool>) -> Option<usize> {
   find_closing_tail_start_with_head(s, None, known_root_data)
 }
 pub(super) fn find_closing_tail_start_with_head(s: &str, head_prefix: Option<(&HeadShell, &str)>, known_root_data: impl FnOnce(usize) -> Option<bool>) -> Option<usize> {

@@ -9,10 +9,10 @@ pub use ppr::{PostponedSlot, PostponedSlots, PostponedState, PprKey, PprKeyRing,
 
 use crate::{
   error::SsrError,
-  escape::write_js_escaped_string,
+  escape::{escape_attr, write_js_escaped_string},
   head::{AttrCollector, HeadCollector, HeadKeySet, LinkHeaderSet},
   html::{DeferredPayload, Html},
-  response::{AbortRegistration, AbortSignal, NoncePolicy, RenderOptions, ResponseMeta, TimeoutFuture, require_script_nonce},
+  response::{AbortRegistration, AbortSignal, ErrorRedaction, NoncePolicy, RenderOptions, ResponseMeta, TimeoutFuture, require_script_nonce},
   scan::Html5Scanner,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -31,6 +31,7 @@ use std::{borrow::Cow, pin::Pin, prelude::v1::*, time::Duration};
 use walk::{Seg, WalkBudget};
 
 pub const FALLBACK: &str = "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
+const REDACTED_DEFERRED_ERROR_MSG: &str = "An error occurred while rendering deferred data.";
 const SWAP_RUNTIME_BODY: &str = include_str!("../swap_runtime.js");
 const ISLAND_RUNTIME_BODY: &str = include_str!("../island_runtime.js");
 const DEFER_RUNTIME_BODY: &str = include_str!("../defer_runtime.js");
@@ -44,13 +45,12 @@ const ISLAND_GUARD_PREFIX_LEN: usize = {
   if i < b.len() { i + 1 } else { 0 }
 };
 const fn runtime_len(island: bool, include_defer: bool) -> usize {
-  let body = match (island, include_defer) {
+  match (island, include_defer) {
     (true, true) => ISLAND_RUNTIME_BODY.len() + 1 + DEFER_RUNTIME_BODY.len(),
-    (true, false) => ISLAND_RUNTIME_BODY.len(),
+    (true, false) => ISLAND_RUNTIME_BODY.len() + SCRIPT_SELF_REMOVE.len(),
     (false, true) => DEFER_RUNTIME_BODY.len(),
     (false, false) => 0,
-  };
-  body + SCRIPT_SELF_REMOVE.len()
+  }
 }
 fn write_runtime_body(out: &mut String, island: bool, include_defer: bool) {
   match (island, include_defer) {
@@ -58,11 +58,10 @@ fn write_runtime_body(out: &mut String, island: bool, include_defer: bool) {
       let (head, tail) = ISLAND_RUNTIME_BODY.split_at(ISLAND_GUARD_PREFIX_LEN);
       out.extend([head, "\n", DEFER_RUNTIME_BODY, tail]);
     }
-    (true, false) => out.push_str(ISLAND_RUNTIME_BODY),
+    (true, false) => out.extend([ISLAND_RUNTIME_BODY, SCRIPT_SELF_REMOVE]),
     (false, true) => out.push_str(DEFER_RUNTIME_BODY),
-    (false, false) => return,
+    (false, false) => {}
   }
-  out.push_str(SCRIPT_SELF_REMOVE);
 }
 fn write_runtime_script(out: &mut String, open: &str, island: bool, include_defer: bool) {
   out.push_str(open);
@@ -122,8 +121,28 @@ fn codec_ensure(cond: bool, msg: &str) -> Result<(), SsrError> {
 fn limit_err(what: &str, max: usize) -> SsrError {
   SsrError::Limit(format!("max {what} ({max}) exceeded"))
 }
-fn err_fallback_str(opts: &RenderOptions, e: &SsrError) -> Cow<'static, str> {
-  opts.error_fallback.as_ref().map_or(Cow::Borrowed(FALLBACK), |f| Cow::Owned(f(e)))
+pub(super) struct DeferredErrPayload {
+  pub(super) message: Cow<'static, str>,
+  pub(super) digest: Option<String>,
+}
+fn err_fallback_str(opts: &RenderOptions, e: &SsrError, digest: Option<&str>) -> Cow<'static, str> {
+  if let Some(f) = opts.error_fallback_with_digest.as_ref() {
+    return Cow::Owned(f(e, digest));
+  }
+  if let Some(f) = opts.error_fallback.as_ref() {
+    return Cow::Owned(f(e));
+  }
+  match digest {
+    Some(d) => {
+      let escaped = escape_attr(d);
+      let mut out = String::with_capacity(FALLBACK.len() + 28 + escaped.len());
+      out.push_str("<section role=\"alert\" data-cordis-error-digest=\"");
+      out.push_str(&escaped);
+      out.push_str("\"><p>This section is temporarily unavailable.</p></section>");
+      Cow::Owned(out)
+    }
+    None => Cow::Borrowed(FALLBACK),
+  }
 }
 fn slot_index(id: u64, base_id: u64) -> Result<usize, SsrError> {
   id.checked_sub(base_id).and_then(|d| usize::try_from(d).ok()).ok_or_else(|| SsrError::Codec("slot index out of range".into()))
@@ -286,7 +305,15 @@ impl StreamCore {
     self.nid = pend.1;
     self.spawn(pend.0, None);
   }
-  fn emit_deferred_script(&mut self, key: &str, payload: Result<&DeferredPayload, &str>, out: &mut String) -> Result<(), SsrError> {
+  pub(super) fn resolve_deferred_error(&self, err: &SsrError) -> DeferredErrPayload {
+    let digest = self.opts.notify_error_with_digest(err);
+    let message = match self.opts.error_redaction {
+      ErrorRedaction::Redact => Cow::Borrowed(REDACTED_DEFERRED_ERROR_MSG),
+      ErrorRedaction::Expose => Cow::Owned(err.to_string()),
+    };
+    DeferredErrPayload { message, digest }
+  }
+  fn emit_deferred_script(&mut self, key: &str, payload: Result<&DeferredPayload, &DeferredErrPayload>, out: &mut String) -> Result<(), SsrError> {
     let nonce = require_script_nonce(self.opts.nonce.as_deref(), self.opts.nonce_policy)?;
     if !self.defer_emitted && !self.island_emitted {
       self.defer_emitted = true;
@@ -310,11 +337,15 @@ impl StreamCore {
         STANDARD.encode_string(bytes, out);
         out.push_str("\",1)</script>");
       }
-      Err(msg) => {
+      Err(err) => {
         out.push_str("window.$cordisDE(");
         write_js_escaped_string(key, out);
         out.push(',');
-        write_js_escaped_string(msg, out);
+        write_js_escaped_string(&err.message, out);
+        if let Some(digest) = err.digest.as_deref() {
+          out.push(',');
+          write_js_escaped_string(digest, out);
+        }
         out.push_str(")</script>");
       }
     }

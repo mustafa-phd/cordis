@@ -30,32 +30,6 @@ pub const fn first_mask_offset(mask: u64) -> usize {
   (mask.trailing_zeros() >> 3) as usize
 }
 #[inline(always)]
-const fn swar_html_mask<const ATTR: bool>(w: u64) -> u64 {
-  if ATTR { swar_attr_mask(w) } else { swar_text_mask(w) }
-}
-#[inline(always)]
-const fn is_esc_byte<const ATTR: bool>(c: u8) -> bool {
-  if ATTR { ((c & 0xFE) == 0x26) | ((c & 0xFD) == 0x3C) | (c == b'"') } else { ((c & 0xFD) == 0x3C) | (c == b'&') }
-}
-#[inline(always)]
-fn push_esc_html_byte<const ATTR: bool>(c: u8, o: &mut String) {
-  if ATTR {
-    match c {
-      b'&' => o.push_str("&amp;"),
-      b'<' => o.push_str("&lt;"),
-      b'>' => o.push_str("&gt;"),
-      b'"' => o.push_str("&quot;"),
-      _ => o.push_str("&#39;"),
-    }
-  } else {
-    match c {
-      b'&' => o.push_str("&amp;"),
-      b'<' => o.push_str("&lt;"),
-      _ => o.push_str("&gt;"),
-    }
-  }
-}
-#[inline(always)]
 const fn swar_js_mask(w: u64) -> u64 {
   has_zero_byte(w & 0xE0E0_E0E0_E0E0_E0E0)
     | has_zero_byte((w & 0xFBFB_FBFB_FBFB_FBFB) ^ 0x2222_2222_2222_2222)
@@ -66,6 +40,10 @@ const fn swar_js_mask(w: u64) -> u64 {
 trait EscapeSpec {
   fn is_dirty(c: u8) -> bool;
   fn swar_mask(w: u64) -> u64;
+}
+trait HtmlEscapeSpec: EscapeSpec {
+  const ATTR: bool;
+  fn push_escaped(c: u8, o: &mut String);
 }
 struct HtmlTextSpec;
 impl EscapeSpec for HtmlTextSpec {
@@ -78,6 +56,17 @@ impl EscapeSpec for HtmlTextSpec {
     swar_text_mask(w)
   }
 }
+impl HtmlEscapeSpec for HtmlTextSpec {
+  const ATTR: bool = false;
+  #[inline(always)]
+  fn push_escaped(c: u8, o: &mut String) {
+    match c {
+      b'&' => o.push_str("&amp;"),
+      b'<' => o.push_str("&lt;"),
+      _ => o.push_str("&gt;"),
+    }
+  }
+}
 struct HtmlAttrSpec;
 impl EscapeSpec for HtmlAttrSpec {
   #[inline(always)]
@@ -87,6 +76,19 @@ impl EscapeSpec for HtmlAttrSpec {
   #[inline(always)]
   fn swar_mask(w: u64) -> u64 {
     swar_attr_mask(w)
+  }
+}
+impl HtmlEscapeSpec for HtmlAttrSpec {
+  const ATTR: bool = true;
+  #[inline(always)]
+  fn push_escaped(c: u8, o: &mut String) {
+    match c {
+      b'&' => o.push_str("&amp;"),
+      b'<' => o.push_str("&lt;"),
+      b'>' => o.push_str("&gt;"),
+      b'"' => o.push_str("&quot;"),
+      _ => o.push_str("&#39;"),
+    }
   }
 }
 struct JsStringSpec;
@@ -170,12 +172,12 @@ fn push_clean_seg(s: &str, b: &[u8], last: usize, pos: usize, o: &mut String) {
 }
 #[cold]
 #[inline(never)]
-fn write_escaped_html_tail<const ATTR: bool>(s: &str, mut last: usize, base: usize, o: &mut String) {
+fn write_escaped_html_tail<S: HtmlEscapeSpec>(s: &str, mut last: usize, base: usize, o: &mut String) {
   let b = s.as_bytes();
   for (j, &c) in b[base..].iter().enumerate() {
-    if is_esc_byte::<ATTR>(c) {
+    if S::is_dirty(c) {
       push_clean_seg(s, b, last, base + j, o);
-      push_esc_html_byte::<ATTR>(c, o);
+      S::push_escaped(c, o);
       last = base + j + 1;
     }
   }
@@ -184,7 +186,7 @@ fn write_escaped_html_tail<const ATTR: bool>(s: &str, mut last: usize, base: usi
   }
 }
 #[inline(never)]
-fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) {
+fn write_escaped_html_from<S: HtmlEscapeSpec>(s: &str, p: usize, o: &mut String) {
   let b = s.as_bytes();
   let need = b.len().saturating_add(b.len().max(32));
   if o.capacity() - o.len() < need {
@@ -193,22 +195,22 @@ fn write_escaped_html_from<const ATTR: bool>(s: &str, p: usize, o: &mut String) 
   if p > 0 {
     o.push_str(&s[..p]);
   }
-  push_esc_html_byte::<ATTR>(b[p], o);
+  S::push_escaped(b[p], o);
   let (mut last, mut base) = (p + 1, p + 1);
   let (chunks, rem) = b[last..].as_chunks::<8>();
   for chunk in chunks {
-    let mut m = swar_html_mask::<ATTR>(u64::from_le_bytes(*chunk));
+    let mut m = S::swar_mask(u64::from_le_bytes(*chunk));
     while m != 0 {
       let pos = base + first_mask_offset(m);
       m &= m - 1;
       push_clean_seg(s, b, last, pos, o);
-      push_esc_html_byte::<ATTR>(b[pos], o);
+      S::push_escaped(b[pos], o);
       last = pos + 1;
     }
     base += 8;
   }
-  if !rem.is_empty() && rem.iter().any(|&c| is_esc_byte::<ATTR>(c)) {
-    write_escaped_html_tail::<ATTR>(s, last, base, o);
+  if !rem.is_empty() && rem.iter().any(|&c| S::is_dirty(c)) {
+    write_escaped_html_tail::<S>(s, last, base, o);
   } else if last < b.len() {
     o.push_str(&s[last..]);
   }
@@ -241,7 +243,7 @@ pub(crate) fn write_escaped_attr_preserving_entities(s: &str, o: &mut String) {
       i += len;
     } else {
       o.push_str(&s[last..i]);
-      push_esc_html_byte::<true>(c, o);
+      HtmlAttrSpec::push_escaped(c, o);
       last = i + 1;
       i += 1;
     }
@@ -251,12 +253,12 @@ pub(crate) fn write_escaped_attr_preserving_entities(s: &str, o: &mut String) {
   o.push_str(&s[last..]);
 }
 #[inline(always)]
-fn find_html_escape<const ATTR: bool>(b: &[u8]) -> Option<usize> {
+fn find_html_escape<S: HtmlEscapeSpec>(b: &[u8]) -> Option<usize> {
   if b.len() < 16 {
-    if ATTR { find_dirty_swar_8::<HtmlAttrSpec>(b) } else { find_dirty_swar_8::<HtmlTextSpec>(b) }
+    find_dirty_swar_8::<S>(b)
   } else if b.len() < 128 {
-    if ATTR { find_dirty_simd_16::<HtmlAttrSpec>(b) } else { find_dirty_simd_16::<HtmlTextSpec>(b) }
-  } else if !ATTR {
+    find_dirty_simd_16::<S>(b)
+  } else if !S::ATTR {
     memchr3(b'&', b'<', b'>', b)
   } else {
     match memchr3(b'&', b'<', b'>', b) {
@@ -340,37 +342,37 @@ pub(crate) fn write_js_escaped_string(s: &str, out: &mut String) {
 /// SIMD/SWAR hybrid search for the first HTML text byte requiring escaping (`&`, `<`, `>`).
 #[inline]
 pub fn find_text_escape(b: &[u8]) -> Option<usize> {
-  find_html_escape::<false>(b)
+  find_html_escape::<HtmlTextSpec>(b)
 }
 /// SIMD/SWAR hybrid search for the first HTML attribute byte requiring escaping (`&`, `<`, `>`, `"`, `'`).
 #[inline]
 pub fn find_attr_escape(b: &[u8]) -> Option<usize> {
-  find_html_escape::<true>(b)
+  find_html_escape::<HtmlAttrSpec>(b)
 }
 #[inline]
 pub fn write_escaped_text(s: &str, o: &mut String) {
-  if let Some(p) = find_html_escape::<false>(s.as_bytes()) { write_escaped_html_from::<false>(s, p, o) } else { o.push_str(s) }
+  if let Some(p) = find_html_escape::<HtmlTextSpec>(s.as_bytes()) { write_escaped_html_from::<HtmlTextSpec>(s, p, o) } else { o.push_str(s) }
 }
 #[inline]
 pub fn escape_text(s: &str) -> Cow<'_, str> {
-  escape_html::<false>(s)
+  escape_html::<HtmlTextSpec>(s)
 }
 #[inline]
 pub fn write_escaped_attr(s: &str, o: &mut String) {
-  if let Some(p) = find_html_escape::<true>(s.as_bytes()) { write_escaped_html_from::<true>(s, p, o) } else { o.push_str(s) }
+  if let Some(p) = find_html_escape::<HtmlAttrSpec>(s.as_bytes()) { write_escaped_html_from::<HtmlAttrSpec>(s, p, o) } else { o.push_str(s) }
 }
 /// Escapes an HTML attribute value (`&`, `<`, `>`, `"`, `'`), borrowing `s` when clean.
 #[inline]
 pub fn escape_attr(s: &str) -> Cow<'_, str> {
-  escape_html::<true>(s)
+  escape_html::<HtmlAttrSpec>(s)
 }
 #[inline(always)]
-fn escape_html<const ATTR: bool>(s: &str) -> Cow<'_, str> {
-  match find_html_escape::<ATTR>(s.as_bytes()) {
+fn escape_html<S: HtmlEscapeSpec>(s: &str) -> Cow<'_, str> {
+  match find_html_escape::<S>(s.as_bytes()) {
     None => Cow::Borrowed(s),
     Some(p) => {
       let mut o = String::with_capacity(s.len().saturating_add(s.len().max(32)));
-      write_escaped_html_from::<ATTR>(s, p, &mut o);
+      write_escaped_html_from::<S>(s, p, &mut o);
       Cow::Owned(o)
     }
   }

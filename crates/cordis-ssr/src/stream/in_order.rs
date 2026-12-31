@@ -1,5 +1,5 @@
 use super::{
-  PendingOutcome, StreamCore, apply_doc_splices, assemble_with_root_attrs, attrs_empty,
+  DeferredErrPayload, PendingOutcome, StreamCore, apply_doc_splices, assemble_with_root_attrs, attrs_empty,
   blocking::walk_sync,
   check_max_bytes,
   engine::{BoundaryOutcome, DrainStop, resolve_boundary_outcome},
@@ -54,7 +54,7 @@ pub(super) struct InOrderMode {
   pending_late_attrs: [AttrCollector; 2],
   deferred_head: Vec<Html>,
   deferred_root_attrs: [AttrCollector; 2],
-  deferred_data: Vec<(Cow<'static, str>, Result<DeferredPayload, String>)>,
+  deferred_data: Vec<(Cow<'static, str>, Result<DeferredPayload, DeferredErrPayload>)>,
   unspliced_attrs: [AttrCollector; 2],
   ready: Vec<Option<ReadySlot>>,
   pub(super) buffered_bytes: usize,
@@ -305,7 +305,7 @@ impl InOrderMode {
           if self.blocks_deferred_data() {
             continue;
           }
-          core.emit_deferred_script(&key, res.as_ref().map_err(String::as_str), out)?;
+          core.emit_deferred_script(&key, res.as_ref(), out)?;
         }
         Seg::Slot(id) => {
           let idx = slot_index(id, core.base_id)?;
@@ -350,10 +350,7 @@ impl InOrderMode {
                 Ok(payload) => Ok(payload),
                 Err(SsrError::Aborted) => return Err(SsrError::Aborted),
                 Err(e) if core.opts.error_mode == ErrorMode::Strict => return Ok(DrainStop::StrictErr(id, e)),
-                Err(e) => {
-                  core.opts.notify_error(&e);
-                  Err(e.to_string())
-                }
+                Err(e) => Err(core.resolve_deferred_error(&e)),
               };
               if self.can_defer_deferred_data() {
                 let bytes = deferred_entry_bytes(&key, &resolved);
@@ -365,7 +362,7 @@ impl InOrderMode {
               if self.blocks_deferred_data() {
                 continue;
               }
-              core.emit_deferred_script(&key, resolved.as_ref().map_err(String::as_str), out)?;
+              core.emit_deferred_script(&key, resolved.as_ref(), out)?;
             }
             ReadySlot::Html(h, clean) => {
               slot_take(&mut core.err_fbs, idx);

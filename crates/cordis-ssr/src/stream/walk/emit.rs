@@ -11,11 +11,11 @@ use std::{borrow::Cow, collections::VecDeque, prelude::v1::*};
 pub(in crate::stream) fn shell_bytes(s: &HeadShell) -> usize {
   s.0.as_ref().map_or(0, String::len).saturating_add(s.1.map_or(0, |t| t.len() + 3))
 }
-pub(in crate::stream) fn deferred_entry_bytes(key: &str, payload: &Result<crate::html::DeferredPayload, String>) -> usize {
+pub(in crate::stream) fn deferred_entry_bytes(key: &str, payload: &Result<crate::html::DeferredPayload, crate::stream::DeferredErrPayload>) -> usize {
   key.len().saturating_add(match payload {
     Ok(crate::html::DeferredPayload::Json(j)) => j.len(),
     Ok(crate::html::DeferredPayload::Bytes(b)) => b.len(),
-    Err(msg) => msg.len(),
+    Err(err) => err.message.len().saturating_add(err.digest.as_deref().map_or(0, str::len)),
   })
 }
 pub(in crate::stream) fn segs_bytes(segs: &[Seg]) -> usize {
