@@ -106,9 +106,70 @@ impl SamplingPolicy {
   }
 }
 
-#[inline(always)]
-fn should_emit(policy: SamplingPolicy, n: u32) -> bool {
-  n <= policy.initial || (policy.thereafter > 0 && (n - policy.initial).is_multiple_of(policy.thereafter))
+#[derive(Clone, Copy)]
+enum TickDivisor {
+  Zero,
+  Shift(u32),
+  MulShift { mult: u64, shift: u32 },
+  MulAddShift { mult: u64, shift: u32 },
+}
+
+impl TickDivisor {
+  const fn new(d: u64) -> Self {
+    if d == 0 {
+      return Self::Zero;
+    }
+    if d.is_power_of_two() {
+      return Self::Shift(d.trailing_zeros());
+    }
+    let l = d.ilog2();
+    let d128 = d as u128;
+    let p = 1u128 << (64 + l);
+    let e = d128 - (p % d128);
+    if e <= (1u128 << l) {
+      Self::MulShift { mult: ((p / d128) + 1) as u64, shift: l }
+    } else {
+      let mult = ((((1u128 << (l + 1)) - d128) << 64) / d128 + 1) as u64;
+      Self::MulAddShift { mult, shift: l }
+    }
+  }
+
+  #[inline(always)]
+  const fn div(self, n: u64) -> Option<u64> {
+    match self {
+      Self::Zero => None,
+      Self::Shift(shift) => Some(n >> shift),
+      Self::MulShift { mult, shift } => Some((((n as u128) * (mult as u128)) >> 64) as u64 >> shift),
+      Self::MulAddShift { mult, shift } => {
+        let hi = (((n as u128) * (mult as u128)) >> 64) as u64;
+        Some((hi + ((n - hi) >> 1)) >> shift)
+      }
+    }
+  }
+}
+
+#[derive(Clone, Copy)]
+struct ThereafterDiv {
+  mult: u64,
+  bound: u64,
+}
+
+impl ThereafterDiv {
+  const fn new(d: u32) -> Self {
+    match d {
+      0 => Self { mult: 0, bound: 0 },
+      1 => Self { mult: 0, bound: 1 },
+      _ => {
+        let c = (u64::MAX / (d as u64)) + 1;
+        Self { mult: c, bound: c }
+      }
+    }
+  }
+
+  #[inline(always)]
+  const fn divides(self, x: u32) -> bool {
+    (x as u64).wrapping_mul(self.mult) < self.bound
+  }
 }
 
 #[inline(always)]
@@ -163,6 +224,8 @@ impl Set {
 
 pub(crate) struct Sampler {
   policy: SamplingPolicy,
+  tick_div: TickDivisor,
+  thereafter_div: ThereafterDiv,
   k0: u64,
   k1: u64,
   sets: Box<[Set]>,
@@ -173,7 +236,14 @@ impl Sampler {
     let state = RandomState::new();
     let k0 = state.hash_one(0u64);
     let k1 = (state.hash_one(1u64) ^ HASH_P0) | 1;
-    Self { policy, k0, k1, sets: (0..SAMPLER_SETS).map(|_| Set::new()).collect::<Vec<_>>().into_boxed_slice() }
+    Self {
+      policy,
+      tick_div: TickDivisor::new(policy.tick_ms),
+      thereafter_div: ThereafterDiv::new(policy.thereafter),
+      k0,
+      k1,
+      sets: (0..SAMPLER_SETS).map(|_| Set::new()).collect::<Vec<_>>().into_boxed_slice(),
+    }
   }
 
   #[inline(always)]
@@ -181,9 +251,14 @@ impl Sampler {
     self.policy
   }
 
+  #[inline(always)]
+  const fn should_emit(&self, n: u32) -> bool {
+    n <= self.policy.initial || self.thereafter_div.divides(n - self.policy.initial)
+  }
+
   #[inline]
   pub(crate) fn allow_at(&self, level: u8, target: &str, first_arg: Option<&LogValue>, now_ms: u64) -> bool {
-    let window = match now_ms.checked_div(self.policy.tick_ms) {
+    let window = match self.tick_div.div(now_ms) {
       Some(w) => w,
       None => {
         if self.policy.initial > 0 || self.policy.thereafter == 1 {
@@ -231,7 +306,7 @@ impl Sampler {
             if slot.state.compare_exchange_weak(cur, cur | UPDATING_BIT, Ordering::Acquire, Ordering::Relaxed).is_ok() {
               slot.window.store(window, Ordering::Relaxed);
               slot.state.store(pack_state(tag, cur_gen.wrapping_add(1), 1), Ordering::Release);
-              return should_emit(self.policy, 1);
+              return self.should_emit(1);
             }
             continue;
           }
@@ -247,7 +322,7 @@ impl Sampler {
           if slot.state.compare_exchange_weak(cur, cur | UPDATING_BIT, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             slot.window.store(window, Ordering::Relaxed);
             slot.state.store(pack_state(tag, cur_gen.wrapping_add(1), 1), Ordering::Release);
-            return should_emit(self.policy, 1);
+            return self.should_emit(1);
           }
           continue;
         }
@@ -260,12 +335,12 @@ impl Sampler {
         let next = pack_state(tag, cur_gen, next_count);
         if next == cur {
           if slot.state.load(Ordering::Acquire) == cur {
-            return should_emit(self.policy, next_count);
+            return self.should_emit(next_count);
           }
           continue;
         }
         if slot.state.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-          return should_emit(self.policy, next_count);
+          return self.should_emit(next_count);
         }
         continue;
       }

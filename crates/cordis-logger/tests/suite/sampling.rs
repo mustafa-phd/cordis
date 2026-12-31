@@ -866,3 +866,89 @@ fn sampler_concurrent_cas_eviction_across_stale_ways() {
     assert_eq!(count, expected_per_key, "key {k} had unexpected emission count after concurrent CAS eviction");
   }
 }
+
+#[test]
+fn tick_ms_divisor_edge_values_match_exact_integer_division() {
+  let (svc, cap, now) = new_clocked_service(LoggerLevel::Info);
+  let log = svc.logger("svc:div");
+  let emit = |ts: u64| {
+    now.store(ts, Ordering::Release);
+    let before = cap.snapshot().len();
+    log.info(vec![LogValue::from("tick-edge")]);
+    cap.snapshot().len() > before
+  };
+
+  // Covers tick_ms == 1 (shift 0), powers of two (2, 64, 1024, 1<<63),
+  // odd/non-power-of-two MulShift and MulAddShift cases (3, 5, 7, 11, 13, 1000, 60_000),
+  // and extreme upper-bound values (u64::MAX / 2, u64::MAX - 1, u64::MAX).
+  let tick_values: [u64; 15] = [1, 2, 3, 5, 7, 11, 13, 64, 1_000, 1_024, 60_000, 1u64 << 63, u64::MAX / 2, u64::MAX - 1, u64::MAX];
+  for tick_ms in tick_values {
+    cap.clear();
+    svc.set_sampling_policy(Some(SamplingPolicy::new(tick_ms, 1, 0)));
+
+    // Window 0: ts = 0 emits, ts = tick_ms - 1 stays in window 0 and drops (for tick_ms > 1).
+    assert!(emit(0), "tick_ms={tick_ms}: ts=0 must emit");
+    assert!(!emit(0), "tick_ms={tick_ms}: repeated ts=0 must drop");
+    if tick_ms > 1 {
+      assert!(!emit(tick_ms - 1), "tick_ms={tick_ms}: ts=tick_ms-1 must stay in window 0");
+    }
+
+    // Window 1: ts = tick_ms rolls over and emits.
+    assert!(emit(tick_ms), "tick_ms={tick_ms}: ts=tick_ms must roll over to window 1");
+    assert!(!emit(tick_ms), "tick_ms={tick_ms}: repeated ts=tick_ms must drop");
+
+    // Window 2 when 2 * tick_ms does not overflow u64.
+    if let Some(two_ticks) = tick_ms.checked_mul(2) {
+      assert!(!emit(two_ticks - 1), "tick_ms={tick_ms}: ts=2*tick_ms-1 must stay in window 1");
+      assert!(emit(two_ticks), "tick_ms={tick_ms}: ts=2*tick_ms must roll over to window 2");
+    }
+
+    // Highest window near u64::MAX: verify exact boundary between max_w - 1, max_w, and u64::MAX.
+    let max_w = u64::MAX / tick_ms;
+    if max_w >= 3 {
+      let boundary = max_w * tick_ms;
+      assert!(emit(boundary - 1), "tick_ms={tick_ms}: ts=max_w*tick_ms-1 must enter window max_w-1");
+      assert!(!emit(boundary - 1), "tick_ms={tick_ms}: repeated ts=max_w*tick_ms-1 must drop");
+      assert!(emit(boundary), "tick_ms={tick_ms}: ts=max_w*tick_ms must roll over to window max_w");
+      assert!(!emit(u64::MAX), "tick_ms={tick_ms}: ts=u64::MAX must stay in window max_w");
+    } else if tick_ms < u64::MAX {
+      assert!(!emit(u64::MAX), "tick_ms={tick_ms}: ts=u64::MAX must stay in window 1");
+    }
+  }
+}
+
+#[test]
+fn thereafter_divisibility_edge_values_match_modulo() {
+  let (svc, cap) = new_test_service(0, LoggerLevel::Info);
+  let log = svc.logger("svc:thereafter");
+
+  let initial = 3u32;
+  for thereafter in [0u32, 1, 2, 3, 5, 7, 16, 100] {
+    cap.clear();
+    svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, initial, thereafter)));
+    let total = 250u32;
+    for i in 1..=total {
+      log.info(vec![LogValue::from("div-check"), LogValue::Uint(u64::from(i))]);
+    }
+    let emitted: Vec<u32> = cap
+      .snapshot()
+      .iter()
+      .map(|m| match m.args.get(1) {
+        Some(LogValue::Uint(v)) => *v as u32,
+        other => panic!("unexpected arg: {other:?}"),
+      })
+      .collect();
+    let expected: Vec<u32> = (1..=total).filter(|&n| n <= initial || (thereafter > 0 && (n - initial).is_multiple_of(thereafter))).collect();
+    assert_eq!(emitted, expected, "thereafter={thereafter} diverged from exact divisibility");
+  }
+
+  // Large thereafter values (including u32::MAX / 2 and u32::MAX) must not falsely match small offsets.
+  for thereafter in [1_000u32, u32::MAX / 2, u32::MAX] {
+    cap.clear();
+    svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, initial, thereafter)));
+    for i in 1..=(initial + 20) {
+      log.info(vec![LogValue::from("div-large"), LogValue::Uint(u64::from(i))]);
+    }
+    assert_eq!(cap.snapshot().len(), initial as usize, "thereafter={thereafter} must only emit initial burst for small offsets");
+  }
+}
