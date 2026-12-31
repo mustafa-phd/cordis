@@ -66,6 +66,8 @@ fn writer_exporter_formats_pretty_postcard_and_json_into_custom_sink() {
     trace_flags: 0,
     span_name: None,
     tracestate: None,
+    file: None,
+    line: None,
   });
   let err = err.expect_err("export after shutdown must fail");
   assert!(err.to_string().contains("disconnected"), "expected disconnected error, got: {err}");

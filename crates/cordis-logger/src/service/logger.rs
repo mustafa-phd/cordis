@@ -20,10 +20,12 @@ pub struct Logger {
 macro_rules! impl_level_methods {
   ($(($name:ident, $fields:ident, $kind:ident, $lvl:literal)),+ $(,)?) => {
     $(
+      #[track_caller]
       #[inline(always)]
       pub fn $name(&self, args: Vec<LogValue>) {
         self.log(LoggerType::$kind, $lvl, args);
       }
+      #[track_caller]
       #[inline(always)]
       pub fn $fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
         self.log_with_fields(LoggerType::$kind, $lvl, args, fields);
@@ -79,11 +81,11 @@ impl Logger {
     if let Some(known_epoch) = self.check_enabled_with_gate(self.service.inner.gate.0.1.load(Ordering::Relaxed), level) {
       let args = vec![LogValue::String(event.to_owned())];
       if let Some((busy_ns, idle_ns)) = timing {
-        self.service.dispatch_with_span((kind, level, false, known_epoch), (&self.name, &self.shared_name, self.level), args, Some((ctx, meta)), |b, span| {
+        self.service.dispatch_with_span((kind, level, false, known_epoch, None), (&self.name, &self.shared_name, self.level), args, Some((ctx, meta)), |b, span| {
           b.fill_flat_overlay(span, self.flat_bindings.as_ref(), [("time.busy", LogValue::Uint(busy_ns)), ("time.idle", LogValue::Uint(idle_ns))])
         });
       } else {
-        self.service.dispatch_with_span((kind, level, false, known_epoch), (&self.name, &self.shared_name, self.level), args, Some((ctx, meta)), |b, span| {
+        self.service.dispatch_with_span((kind, level, false, known_epoch, None), (&self.name, &self.shared_name, self.level), args, Some((ctx, meta)), |b, span| {
           b.set_or_clear_flat_parents(span, self.flat_bindings.as_ref())
         });
       }
@@ -120,24 +122,28 @@ impl Logger {
     (level < snap.effective_max_p1(&self.name, self.level)).then_some(snap.epoch)
   }
 
+  #[track_caller]
   #[inline(always)]
   pub fn log(&self, kind: LoggerType, level: u8, args: Vec<LogValue>) {
     if self.service.maybe_enabled(level, self.level) {
-      self.dispatch_enabled(kind, level, args, |b, span| b.set_or_clear_flat_parents(span, self.flat_bindings.as_ref()));
+      let loc = std::panic::Location::caller();
+      self.dispatch_enabled(kind, level, loc, args, |b, span| b.set_or_clear_flat_parents(span, self.flat_bindings.as_ref()));
     }
   }
 
+  #[track_caller]
   #[inline(always)]
   pub fn log_with_fields<K: Into<String>>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
     if self.service.maybe_enabled(level, self.level) {
-      self.dispatch_enabled(kind, level, args, |b, span| b.fill_flat_overlay(span, self.flat_bindings.as_ref(), fields));
+      let loc = std::panic::Location::caller();
+      self.dispatch_enabled(kind, level, loc, args, |b, span| b.fill_flat_overlay(span, self.flat_bindings.as_ref(), fields));
     }
   }
 
   #[inline(never)]
-  fn dispatch_enabled<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fill: F) {
+  fn dispatch_enabled<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(&self, kind: LoggerType, level: u8, loc: &'static std::panic::Location<'static>, args: Vec<LogValue>, fill: F) {
     if let Some(known_epoch) = self.check_enabled_with_gate(self.service.inner.gate.0.1.load(Ordering::Relaxed), level) {
-      self.service.dispatch_with_span((kind, level, false, known_epoch), (&self.name, &self.shared_name, self.level), args, None, fill);
+      self.service.dispatch_with_span((kind, level, false, known_epoch, Some((loc.file(), loc.line()))), (&self.name, &self.shared_name, self.level), args, None, fill);
     }
   }
 

@@ -397,7 +397,7 @@ impl LoggerService {
   }
 
   pub(super) fn dispatch_with_span<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
-    &self, (kind, level, is_report, known_epoch): (LoggerType, u8, bool, u64), (name, shared_name, ov): (&str, &Arc<str>, Option<u8>), args: Vec<LogValue>,
+    &self, (kind, level, is_report, known_epoch, location): (LoggerType, u8, bool, u64, Option<(&'static str, u32)>), (name, shared_name, ov): (&str, &Arc<str>, Option<u8>), args: Vec<LogValue>,
     explicit_span: Option<(SpanContext, Option<&SpanMeta>)>, fill_bindings: F,
   ) {
     let snap = self.inner.snapshot.0.load();
@@ -425,7 +425,7 @@ impl LoggerService {
       self.now_ms()
     };
     let (sn, pooled, shard_idx) = self.acquire_local(is_report);
-    let make = |span: Option<(SpanContext, Option<&SpanMeta>)>| alloc_message((sn, ts, kind, level), name, shared_name, args, span, pooled, fill_bindings);
+    let make = |span: Option<(SpanContext, Option<&SpanMeta>)>| alloc_message((sn, ts, kind, level, location), name, shared_name, args, span, pooled, fill_bindings);
     let msg = if is_report {
       make(None)
     } else if explicit_span.is_some() {
@@ -458,7 +458,7 @@ impl LoggerService {
         b.set_or_clear_flat_parents(None, None);
       }
       let name: Arc<str> = Arc::from("logger");
-      failures.into_iter().for_each(|err| self.dispatch_with_span((LoggerType::Error, 0, true, 0), (&name, &name, None), vec![LogValue::String(err)], None, clear));
+      failures.into_iter().for_each(|err| self.dispatch_with_span((LoggerType::Error, 0, true, 0, None), (&name, &name, None), vec![LogValue::String(err)], None, clear));
     }
   }
 }

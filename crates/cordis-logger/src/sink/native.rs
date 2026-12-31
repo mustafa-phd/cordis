@@ -38,7 +38,13 @@ enum Payload {
   Inline(usize, usize),
   Owned(Box<[u8]>),
 }
-struct QueuedRecord(Payload, u64, bool, u32, Option<Arc<ErrorSlot>>);
+struct QueuedRecord {
+  payload: Payload,
+  ts: u64,
+  is_stderr: bool,
+  err_gen: u32,
+  slot: Option<Arc<ErrorSlot>>,
+}
 #[derive(Default)]
 struct ShardState {
   queue: Vec<QueuedRecord>,
@@ -317,12 +323,12 @@ impl WorkerHandle {
               wq.reclaim_to_global(usize::MAX);
               let timed_out = if let Some(rem) = dirty_since.map(|s| WORKER_FLUSH_INTERVAL.saturating_sub(s.elapsed())) {
                 rem.is_zero() || {
-                  let (np, res) = wq.not_empty.wait_timeout(p, rem).unwrap_or_else(|e| e.into_inner());
+                  let (np, res) = wq.not_empty.wait_timeout(p, rem).unwrap_or_else(std::sync::PoisonError::into_inner);
                   p = np;
                   res.timed_out() && !wq.closed.load(Ordering::Acquire) && p.is_empty() && wq.non_empty_mask.0.load(Ordering::SeqCst) == 0
                 }
               } else {
-                p = wq.not_empty.wait(p).unwrap_or_else(|e| e.into_inner());
+                p = wq.not_empty.wait(p).unwrap_or_else(std::sync::PoisonError::into_inner);
                 false
               };
               wq.worker_sleeping.0.store(false, Ordering::Relaxed);
@@ -347,12 +353,12 @@ impl WorkerHandle {
               (local.len() as u64, std::mem::take(&mut s.queued_bytes))
             };
             let mut drain = local.drain(..);
-            while let Some(QueuedRecord(mut payload, ts, is_stderr, mut err_gen, slot)) = drain.next() {
+            while let Some(QueuedRecord { mut payload, ts, is_stderr, mut err_gen, slot }) = drain.next() {
               let mut merged = 1u32;
               if let Payload::Inline(start, ref mut end) = payload {
                 let (b0, b1, mut head) = sink.coalesce_budget(ts, *end - start);
                 while head > 0
-                  && let Some(QueuedRecord(Payload::Inline(ns, ne), nts, nerr, ng, nslot)) = drain.as_slice().first()
+                  && let Some(QueuedRecord { payload: Payload::Inline(ns, ne), ts: nts, is_stderr: nerr, err_gen: ng, slot: nslot }) = drain.as_slice().first()
                   && *ns == *end
                   && *nerr == is_stderr
                   && (nslot.is_none() || matches!((nslot, &slot), (Some(a), Some(b)) if Arc::ptr_eq(a, b)))
@@ -444,7 +450,7 @@ impl WorkerHandle {
           }
           self.q.urgent.store(true, Ordering::Release);
           self.q.not_empty.notify_one();
-          p = self.q.not_full.wait(p).unwrap_or_else(|e| e.into_inner());
+          p = self.q.not_full.wait(p).unwrap_or_else(std::sync::PoisonError::into_inner);
         };
         self.q.waiters_full.0.fetch_sub(1, Ordering::Relaxed);
         drop(p);
@@ -475,7 +481,7 @@ impl WorkerHandle {
           s.last_tag = tag;
           Arc::clone(ctx.2)
         });
-        s.queue.push(QueuedRecord(payload, ts, is_stderr, err_gen, slot));
+        s.queue.push(QueuedRecord { payload, ts, is_stderr, err_gen, slot });
         s.queued_bytes = s.queued_bytes.saturating_add(charged);
         if was_empty {
           self.q.non_empty_mask.0.fetch_or(1u64 << shard_idx, Ordering::SeqCst);

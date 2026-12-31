@@ -5,7 +5,7 @@ use std::sync::{
   atomic::{AtomicU64, Ordering},
 };
 
-use cordis_integrity::codec::{decode_hex_array, encode_hex_lower};
+use cordis_integrity::codec::{format_traceparent, parse_traceparent};
 
 use super::CURRENT_SPAN;
 
@@ -76,31 +76,12 @@ impl SpanContext {
   }
 
   pub fn from_traceparent(header: &str) -> Option<Self> {
-    let trimmed = header.trim_matches([' ', '\t']);
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 55 || bytes[2] != b'-' || bytes[35] != b'-' || bytes[52] != b'-' || bytes[..55].iter().any(|b| !b.is_ascii() || b.is_ascii_uppercase()) {
-      return None;
-    }
-    let [version] = decode_hex_array::<1>(&trimmed[..2]).ok()?;
-    if version == 0xff {
-      return None;
-    }
-    if version == 0x00 {
-      if bytes.len() != 55 {
-        return None;
-      }
-    } else if bytes.len() != 55 && (bytes.len() <= 56 || bytes[55] != b'-') {
-      return None;
-    }
-    let trace_id = decode_hex_array::<16>(&trimmed[3..35]).ok()?;
-    let span_id = decode_hex_array::<8>(&trimmed[36..52]).ok()?;
-    let [trace_flags] = decode_hex_array::<1>(&trimmed[53..55]).ok()?;
-    let ctx = Self { trace_id, span_id, parent_span_id: [0; 8], trace_flags };
-    ctx.is_valid().then_some(ctx)
+    let (trace_id, span_id, trace_flags) = parse_traceparent(header)?;
+    Some(Self { trace_id, span_id, parent_span_id: [0; 8], trace_flags })
   }
 
   pub fn to_traceparent(&self) -> Option<String> {
-    self.is_valid().then(|| format!("00-{}-{}-{}", encode_hex_lower(&self.trace_id), encode_hex_lower(&self.span_id), encode_hex_lower(&[self.trace_flags])))
+    format_traceparent(&self.trace_id, &self.span_id, self.trace_flags)
   }
 
   pub fn child(&self) -> Self {

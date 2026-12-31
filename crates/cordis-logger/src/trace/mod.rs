@@ -15,8 +15,8 @@ use std::sync::{
 use std::task::{Context, Poll};
 
 pub use context::{SpanContext, TRACE_FLAG_SAMPLED};
+pub(crate) use fields::{SpanFieldNode, SpanFieldsArc, SpanMeta};
 pub use fields::{SpanFields, SpanFieldsIter};
-pub(crate) use fields::{SpanFieldsArc, SpanMeta};
 pub use lifecycle::SpanEvents;
 pub use tracestate::{MAX_TRACESTATE_BYTES, MAX_TRACESTATE_ENTRIES, TraceState, TraceStateIter};
 

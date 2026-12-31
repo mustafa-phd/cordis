@@ -145,6 +145,10 @@ struct JsonEnvelope<'a> {
   trace_flags: Option<u8>,
   #[serde(skip_serializing_if = "Option::is_none")]
   tracestate: Option<&'a str>,
+  #[serde(rename = "code.file.path", skip_serializing_if = "Option::is_none")]
+  code_file_path: Option<&'a str>,
+  #[serde(rename = "code.line.number", skip_serializing_if = "Option::is_none")]
+  code_line_number: Option<u32>,
 }
 
 pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
@@ -177,6 +181,8 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
     }
     None => (None, None, None, None, None, None, None),
   };
+  let code_file_path = opts.file.then_some(msg.file.as_deref()).flatten();
+  let code_line_number = opts.line_number.then_some(msg.line).flatten();
   let env = JsonEnvelope {
     sn: msg.sn,
     ts,
@@ -192,6 +198,8 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
     parent_span_id,
     trace_flags,
     tracestate,
+    code_file_path,
+    code_line_number,
   };
   scratch.buf.reserve(256.min(max_bytes));
   let mut writer = BoundedVecWriter { buf: &mut scratch.buf, max_bytes, overflow: false };

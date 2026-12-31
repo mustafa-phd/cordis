@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -8,8 +9,8 @@ use serde::Deserialize;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 
 use super::{
-  Bindings, LOG_VALUE_BASE_BYTES, LogValue, MAX_LOG_ARGS, MAX_LOG_ARRAY_LEN, MAX_LOG_BINDINGS, MAX_LOG_KEY_BYTES, MAX_LOG_OBJECT_ENTRIES, MAX_LOG_STRING_BYTES, MAX_LOG_TOTAL_BYTES,
-  MAX_LOG_VALUE_DEPTH, MESSAGE_FIELDS, Message,
+  Bindings, LOG_VALUE_BASE_BYTES, LogValue, MAX_LOG_ARGS, MAX_LOG_ARRAY_LEN, MAX_LOG_BINDINGS, MAX_LOG_FILE_BYTES, MAX_LOG_KEY_BYTES, MAX_LOG_OBJECT_ENTRIES, MAX_LOG_STRING_BYTES,
+  MAX_LOG_TOTAL_BYTES, MAX_LOG_VALUE_DEPTH, MESSAGE_FIELDS, Message,
 };
 use crate::level::LoggerType;
 use crate::trace::{MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_NAME_BYTES, TraceState};
@@ -238,6 +239,7 @@ impl<'de> Deserialize<'de> for Bindings {
 
 type BoundedArgs = BoundedVec<LogValueInner, MAX_LOG_ARGS>;
 type BoundedSpanNames = BoundedVec<BoundedName, MAX_SPAN_CHAIN_DEPTH>;
+type BoundedFile = BoundedStr<String, MAX_LOG_FILE_BYTES>;
 
 #[derive(Deserialize)]
 #[serde(rename = "MessageWire")]
@@ -265,6 +267,10 @@ struct MessageWireDe {
   span_names: Option<BoundedSpanNames>,
   #[serde(default)]
   tracestate: Option<TraceState>,
+  #[serde(default)]
+  file: Option<BoundedFile>,
+  #[serde(default)]
+  line: Option<u32>,
 }
 
 impl From<MessageWireDe> for Message {
@@ -284,6 +290,8 @@ impl From<MessageWireDe> for Message {
       trace_flags: w.trace_flags,
       span_name: w.span_name.map(|s| s.0),
       tracestate: w.tracestate.filter(|ts| !ts.is_empty()).map(Arc::new),
+      file: w.file.map(|s| Cow::Owned(s.0)),
+      line: w.line,
     }
   }
 }

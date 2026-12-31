@@ -1,5 +1,6 @@
 mod decode;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError};
 use serde::Serialize;
 
 use crate::level::LoggerType;
-use crate::trace::{MAX_SPAN_CHAIN_DEPTH, SpanContext, SpanFieldsArc, TraceState};
+use crate::trace::{MAX_SPAN_CHAIN_DEPTH, SpanContext, SpanFieldNode, SpanFieldsArc, TraceState};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum LogValue {
@@ -111,6 +112,7 @@ pub const MAX_TLS_POOL_BINDING_ENTRIES: usize = 16;
 pub const MAX_TLS_POOL_BINDING_BYTES: usize = 4096;
 pub const MAX_LOG_STRING_BYTES: usize = 16 * 1024;
 pub const MAX_LOG_KEY_BYTES: usize = 128;
+pub const MAX_LOG_FILE_BYTES: usize = 1024;
 pub const MAX_LOG_VALUE_DEPTH: usize = 16;
 pub const MAX_LOG_ARRAY_LEN: usize = 64;
 pub const MAX_LOG_OBJECT_ENTRIES: usize = 64;
@@ -120,7 +122,8 @@ pub const MAX_LOG_TOTAL_BYTES: usize = 64 * 1024;
 
 const LOG_VALUE_BASE_BYTES: usize = size_of::<LogValue>();
 const LOG_ENTRY_BASE_BYTES: usize = size_of::<(String, LogValue)>();
-const MESSAGE_FIELDS: &[&str] = &["sn", "ts", "name", "type", "level", "args", "bindings", "trace_id", "span_id", "parent_span_id", "trace_flags", "span_name", "span_names", "tracestate"];
+const MESSAGE_FIELDS: &[&str] =
+  &["sn", "ts", "name", "type", "level", "args", "bindings", "trace_id", "span_id", "parent_span_id", "trace_flags", "span_name", "span_names", "tracestate", "file", "line"];
 
 #[inline]
 fn clamp_string_in_place(s: &mut String, max_bytes: usize) {
@@ -327,7 +330,7 @@ impl Bindings {
     self.set_or_clear_flat_parents(span, parent);
   }
   pub(crate) fn approx_bytes(&self) -> usize {
-    self.span.as_deref().map_or(0, |s| s.approx_bytes()).saturating_add(self.parent.as_deref().map_or(0, |p| p.approx_bytes())).saturating_add(approx_entries_bytes(&self.overlay))
+    self.span.as_deref().map_or(0, SpanFieldNode::approx_bytes).saturating_add(self.parent.as_deref().map_or(0, FlatBindings::approx_bytes)).saturating_add(approx_entries_bytes(&self.overlay))
   }
   #[inline]
   fn single_slice(&self) -> Option<&[(String, LogValue)]> {
@@ -354,7 +357,7 @@ impl Bindings {
   }
   #[inline]
   pub fn len(&self) -> usize {
-    self.single_slice().map_or_else(|| self.iter().count(), |s| s.len())
+    self.single_slice().map_or_else(|| self.iter().count(), <[_]>::len)
   }
   #[inline]
   pub fn iter(&self) -> BindingsIter<'_> {
@@ -458,6 +461,8 @@ pub struct Message {
   pub trace_flags: u8,
   pub span_name: Option<Arc<str>>,
   pub tracestate: Option<Arc<TraceState>>,
+  pub file: Option<Cow<'static, str>>,
+  pub line: Option<u32>,
 }
 impl PartialEq for Message {
   fn eq(&self, other: &Self) -> bool {
@@ -475,10 +480,12 @@ impl PartialEq for Message {
       && self.span_name == other.span_name
       && self.tracestate == other.tracestate
       && self.bindings.span_names == other.bindings.span_names
+      && self.file == other.file
+      && self.line == other.line
   }
 }
 #[derive(Serialize)]
-struct MessageWire<N, A, B, SN, SNS, TS> {
+struct MessageWire<N, A, B, SN, SNS, TS, F> {
   sn: u64,
   ts: u64,
   name: N,
@@ -494,6 +501,8 @@ struct MessageWire<N, A, B, SN, SNS, TS> {
   span_name: SN,
   span_names: SNS,
   tracestate: TS,
+  file: F,
+  line: Option<u32>,
 }
 impl Serialize for Message {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -512,6 +521,8 @@ impl Serialize for Message {
       span_name: &self.span_name,
       span_names: &self.bindings.span_names,
       tracestate: &self.tracestate,
+      file: self.file.as_deref(),
+      line: self.line,
     }
     .serialize(serializer)
   }
@@ -529,10 +540,15 @@ impl Message {
   pub(crate) fn approx_bytes(&self) -> usize {
     let args_bytes = self.args.iter().fold(self.args.capacity().saturating_sub(self.args.len()).saturating_mul(LOG_VALUE_BASE_BYTES), |a, v| a.saturating_add(approx_log_value_bytes(v, 0)));
     let span_names_bytes = self.bindings.span_names.as_deref().map_or(0, |ns| ns.len().saturating_mul(size_of::<Arc<str>>()).saturating_add(ns.iter().map(|s| s.len()).sum::<usize>()));
+    let file_bytes = match &self.file {
+      Some(Cow::Owned(s)) => s.capacity(),
+      _ => 0,
+    };
     size_of::<Self>()
       .saturating_add(self.name.len())
       .saturating_add(self.span_name.as_deref().map_or(0, str::len))
       .saturating_add(self.tracestate.as_deref().map_or(0, TraceState::approx_bytes))
+      .saturating_add(file_bytes)
       .saturating_add(span_names_bytes)
       .saturating_add(args_bytes)
       .saturating_add(self.bindings.approx_bytes())

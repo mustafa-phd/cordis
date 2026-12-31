@@ -66,7 +66,7 @@ impl SpanFields {
   }
 
   pub fn len(&self) -> usize {
-    self.node.as_deref().map_or(0, |n| n.single_entries().map_or_else(|| n.iter().count(), |e| e.len()))
+    self.node.as_deref().map_or(0, |n| n.single_entries().map_or_else(|| n.iter().count(), <[_]>::len))
   }
 
   pub fn iter(&self) -> SpanFieldsIter<'_> {
