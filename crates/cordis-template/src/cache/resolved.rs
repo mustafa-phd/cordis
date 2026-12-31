@@ -3,10 +3,10 @@ use super::{DEFAULT_MAX_SCOPED_PER_SHARD, RESOLVED_SHARDS};
 use crate::ir::DEFAULT_MAX_COMPONENT_DEPTH;
 use crate::ir::{CompiledTemplate, ComponentLibrary, ExecProgram};
 use arc_swap::ArcSwapOption;
-use cordis_core::lock;
+use cordis_core::{FastMap, FastSet, lock};
 use cordis_integrity::Blake3Hash;
 use std::{
-  collections::{HashMap, HashSet, VecDeque},
+  collections::VecDeque,
   path::Path,
   sync::{
     Arc, LazyLock, Mutex, OnceLock, RwLock,
@@ -15,13 +15,13 @@ use std::{
 };
 
 pub(super) static EMPTY_COMPONENTS: LazyLock<Arc<ComponentLibrary>> = LazyLock::new(|| Arc::new(ComponentLibrary::new()));
-static EMPTY_BY_PATH: LazyLock<Arc<ScopedByPath>> = LazyLock::new(|| Arc::new(HashMap::new()));
-static EMPTY_HASH_PATH: LazyLock<Arc<HashPathTable>> = LazyLock::new(|| Arc::new(HashMap::new()));
-static EMPTY_FLAT_PATHS: LazyLock<Arc<FlatPaths>> = LazyLock::new(|| Arc::new(HashMap::new()));
-pub(crate) type ScopeMap = HashMap<Arc<str>, (Arc<Path>, Arc<CompiledTemplate>)>;
-type ScopedByPath = HashMap<Arc<Path>, ScopeMap>;
-type FlatPaths = HashMap<Arc<str>, (Blake3Hash, Arc<Path>)>;
-type HashPathTable = HashMap<Blake3Hash, Option<Arc<Path>>>;
+static EMPTY_BY_PATH: LazyLock<Arc<ScopedByPath>> = LazyLock::new(|| Arc::new(FastMap::default()));
+static EMPTY_HASH_PATH: LazyLock<Arc<HashPathTable>> = LazyLock::new(|| Arc::new(FastMap::default()));
+static EMPTY_FLAT_PATHS: LazyLock<Arc<FlatPaths>> = LazyLock::new(|| Arc::new(FastMap::default()));
+pub(crate) type ScopeMap = FastMap<Arc<str>, (Arc<Path>, Arc<CompiledTemplate>)>;
+type ScopedByPath = FastMap<Arc<Path>, ScopeMap>;
+type FlatPaths = FastMap<Arc<str>, (Blake3Hash, Arc<Path>)>;
+type HashPathTable = FastMap<Blake3Hash, Option<Arc<Path>>>;
 type PlanCallEntry = (u32, Option<Box<[u8]>>, Option<Box<[u8]>>);
 type PlanNode = (Arc<CompiledTemplate>, Arc<ExecProgram>, Option<Arc<Path>>, Vec<Option<PlanCallEntry>>);
 type ResolvedPlanCall<'a> = (&'a CompiledTemplate, &'a ExecProgram, Option<&'a Path>, u32, Option<&'a [u8]>, Option<&'a [u8]>);
@@ -42,7 +42,7 @@ impl ResolvedPlan {
   }
   fn build(tpl: &Arc<CompiledTemplate>, root_path: Option<&Arc<Path>>, graph: &ResolvedGraph) -> Option<Arc<Self>> {
     let mut nodes = vec![(Arc::clone(tpl), tpl.summary_flags().2.then(|| tpl.exec_program_arc())?, root_path.cloned(), Vec::new())];
-    let mut node_index: HashMap<(*const CompiledTemplate, Option<Arc<Path>>), u32> = HashMap::new();
+    let mut node_index: FastMap<(*const CompiledTemplate, Option<Arc<Path>>), u32> = FastMap::default();
     node_index.insert((Arc::as_ptr(tpl), root_path.cloned()), 0);
     for cur in 0.. {
       let Some((cur_tpl, cur_prog, cur_path)) = nodes.get(cur).map(|n| (Arc::clone(&n.0), Arc::clone(&n.1), n.2.clone())) else { break };
@@ -80,12 +80,12 @@ pub(crate) struct ScopedComponents {
   hash_delta: Vec<(Blake3Hash, Option<Option<Arc<Path>>>)>,
   flat_paths: Arc<FlatPaths>,
 }
-fn arc_or_empty<K, V>(map: HashMap<K, V>, empty: &LazyLock<Arc<HashMap<K, V>>>) -> Arc<HashMap<K, V>> {
+fn arc_or_empty<K, V>(map: FastMap<K, V>, empty: &LazyLock<Arc<FastMap<K, V>>>) -> Arc<FastMap<K, V>> {
   if map.is_empty() { Arc::clone(empty) } else { Arc::new(map) }
 }
 impl ScopedComponents {
   pub(crate) fn with_root(root: Option<Arc<Path>>, root_hash: Option<Blake3Hash>) -> Self {
-    Self::from_parts(root, root_hash, HashMap::new(), HashMap::new(), HashMap::new())
+    Self::from_parts(root, root_hash, FastMap::default(), FastMap::default(), FastMap::default())
   }
   pub(super) fn from_parts(root: Option<Arc<Path>>, root_hash: Option<Blake3Hash>, by_path: ScopedByPath, hash_to_path: HashPathTable, flat_paths: FlatPaths) -> Self {
     let (by_path, hash_to_path, flat_paths) = (arc_or_empty(by_path, &EMPTY_BY_PATH), arc_or_empty(hash_to_path, &EMPTY_HASH_PATH), arc_or_empty(flat_paths, &EMPTY_FLAT_PATHS));
@@ -209,7 +209,7 @@ impl ResolvedEntry {
     *self.inline_safe.get_or_init(|| is_inline_safe(&self.tpl, &self.graph))
   }
 }
-pub(super) fn push_inline_unique<T: Eq + std::hash::Hash + Clone>(item: T, out: &mut Vec<T>, seen: &mut Option<HashSet<T>>) {
+pub(super) fn push_inline_unique<T: Eq + std::hash::Hash + Clone>(item: T, out: &mut Vec<T>, seen: &mut Option<FastSet<T>>) {
   if let Some(set) = seen.as_mut() {
     set.insert(item.clone()).then(|| out.push(item));
   } else if !out.contains(&item) {
@@ -220,7 +220,7 @@ pub(super) fn push_inline_unique<T: Eq + std::hash::Hash + Clone>(item: T, out: 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
   fn visit<'a>(
-    g: &'a ResolvedGraph, p: Option<&'a Path>, t: &'a CompiledTemplate, act: &mut Vec<*const CompiledTemplate>, seen: &mut HashSet<*const CompiledTemplate>, st: &mut (usize, usize),
+    g: &'a ResolvedGraph, p: Option<&'a Path>, t: &'a CompiledTemplate, act: &mut Vec<*const CompiledTemplate>, seen: &mut FastSet<*const CompiledTemplate>, st: &mut (usize, usize),
   ) -> bool {
     let (ptr, (has_host, has_loop, has_comp, op_count)) = (std::ptr::from_ref(t), t.summary_flags());
     *st = (st.0.saturating_add(op_count), st.1.saturating_add(t.estimated_size));
@@ -239,8 +239,8 @@ fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
       });
     (act.pop(), ok).1
   }
-  let (mut act, mut seen, mut st) = (Vec::new(), HashSet::new(), (0, 0));
-  let ok_u = |c: &CompiledTemplate, seen: &mut HashSet<*const CompiledTemplate>| !seen.insert(std::ptr::from_ref(c)) || matches!(c.summary_flags(), (false, false, _, _));
+  let (mut act, mut seen, mut st) = (Vec::new(), FastSet::default(), (0, 0));
+  let ok_u = |c: &CompiledTemplate, seen: &mut FastSet<*const CompiledTemplate>| !seen.insert(std::ptr::from_ref(c)) || matches!(c.summary_flags(), (false, false, _, _));
   visit(g, g.scoped.root.as_deref(), tpl, &mut act, &mut seen, &mut st)
     && g.components.values().all(|c| ok_u(c.as_ref(), &mut seen))
     && g.scoped.by_path.values().flat_map(|m| m.values().map(|(_, c)| c)).all(|c| ok_u(c, &mut seen))
@@ -250,18 +250,18 @@ pub(super) fn path_shard_idx(path: &Path) -> usize {
   let h = path.as_os_str().as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
   ((h ^ (h >> 32)) as usize) & (RESOLVED_SHARDS - 1)
 }
-pub(super) fn map_remove_if_empty<K: Eq + std::hash::Hash + std::borrow::Borrow<Q>, Q: std::hash::Hash + Eq + ?Sized, V>(map: &mut HashMap<K, V>, key: &Q, mut pred: impl FnMut(&mut V) -> bool) {
+pub(super) fn map_remove_if_empty<K: Eq + std::hash::Hash + std::borrow::Borrow<Q>, Q: std::hash::Hash + Eq + ?Sized, V>(map: &mut FastMap<K, V>, key: &Q, mut pred: impl FnMut(&mut V) -> bool) {
   map.get_mut(key).is_some_and(&mut pred).then(|| map.remove(key));
 }
 pub(super) struct FifoMap<K1, K2, V> {
-  pub(super) map: HashMap<K1, HashMap<K2, (u64, V)>>,
+  pub(super) map: FastMap<K1, FastMap<K2, (u64, V)>>,
   pub(super) order: VecDeque<(u64, K1, K2)>,
   pub(super) len: usize,
   seq: u64,
 }
 impl<K1, K2, V> Default for FifoMap<K1, K2, V> {
   fn default() -> Self {
-    Self { map: HashMap::new(), order: VecDeque::new(), len: 0, seq: 0 }
+    Self { map: FastMap::default(), order: VecDeque::new(), len: 0, seq: 0 }
   }
 }
 impl<K1: Eq + std::hash::Hash + Clone, K2: Eq + std::hash::Hash + Clone, V> FifoMap<K1, K2, V> {
@@ -286,7 +286,7 @@ impl<K1: Eq + std::hash::Hash + Clone, K2: Eq + std::hash::Hash + Clone, V> Fifo
       self.order.retain(|(seq, k1, k2)| self.map.get(k1).and_then(|m| m.get(k2)).is_some_and(|(s, _)| *s == *seq));
     }
   }
-  pub(super) fn remove_k1<Q: std::hash::Hash + Eq + ?Sized>(&mut self, k1: &Q) -> Option<HashMap<K2, (u64, V)>>
+  pub(super) fn remove_k1<Q: std::hash::Hash + Eq + ?Sized>(&mut self, k1: &Q) -> Option<FastMap<K2, (u64, V)>>
   where
     K1: std::borrow::Borrow<Q>,
   {
@@ -297,9 +297,9 @@ impl<K1: Eq + std::hash::Hash + Clone, K2: Eq + std::hash::Hash + Clone, V> Fifo
 }
 pub(super) struct DirIndex<V> {
   #[cfg(not(target_arch = "wasm32"))]
-  by_dir: HashMap<Arc<Path>, HashSet<V>>,
+  by_dir: FastMap<Arc<Path>, FastSet<V>>,
   #[cfg(not(target_arch = "wasm32"))]
-  pub(super) relative: HashSet<V>,
+  pub(super) relative: FastSet<V>,
   #[cfg(target_arch = "wasm32")]
   _marker: std::marker::PhantomData<V>,
 }
@@ -307,9 +307,9 @@ impl<V> Default for DirIndex<V> {
   fn default() -> Self {
     Self {
       #[cfg(not(target_arch = "wasm32"))]
-      by_dir: HashMap::new(),
+      by_dir: FastMap::default(),
       #[cfg(not(target_arch = "wasm32"))]
-      relative: HashSet::new(),
+      relative: FastSet::default(),
       #[cfg(target_arch = "wasm32")]
       _marker: std::marker::PhantomData,
     }
@@ -325,7 +325,9 @@ impl<V: Eq + std::hash::Hash + Clone> DirIndex<V> {
       if let Some(set) = self.by_dir.get_mut(anc) {
         set.insert(val.clone());
       } else {
-        self.by_dir.insert(Arc::from(anc), HashSet::from([val.clone()]));
+        let mut set = FastSet::default();
+        set.insert(val.clone());
+        self.by_dir.insert(Arc::from(anc), set);
       }
     }
   }
@@ -347,13 +349,13 @@ impl<V: Eq + std::hash::Hash + Clone> DirIndex<V> {
     self.by_dir.contains_key(dir)
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(super) fn descendants(&self, dir: &Path) -> Option<&HashSet<V>> {
+  pub(super) fn descendants(&self, dir: &Path) -> Option<&FastSet<V>> {
     self.by_dir.get(dir)
   }
 }
 #[derive(Default)]
 pub(super) struct ResolvedShard {
-  pub(super) unscoped: HashMap<Arc<Path>, Arc<ResolvedEntry>>,
+  pub(super) unscoped: FastMap<Arc<Path>, Arc<ResolvedEntry>>,
   pub(super) scoped: FifoMap<Arc<Path>, Arc<Path>, Arc<ResolvedEntry>>,
 }
 #[derive(Default)]

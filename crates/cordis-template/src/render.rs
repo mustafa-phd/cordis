@@ -244,12 +244,12 @@ async fn resolve_pending_opt(src: PendingSource) -> Result<Option<String>, Templ
     PendingSource::Resolver(r, n, p) => r.resolve_slot(&n, &p).await,
   }
 }
-fn resolve_pending_source<'a>(src: PendingSource, fb_str: &'a str) -> BoxFuture<'a, Result<String, TemplateError>> {
-  Box::pin(async move { resolve_pending_opt(src).await.map(|o| o.unwrap_or_else(|| fb_str.to_owned())) })
+async fn resolve_pending_source(src: PendingSource, fb_str: &str) -> Result<String, TemplateError> {
+  resolve_pending_opt(src).await.map(|o| o.unwrap_or_else(|| fb_str.to_owned()))
 }
 #[cold]
 async fn resolve_pending_cancellable(src: PendingSource, fb_str: &str, cancel: &Arc<AtomicBool>) -> Result<String, TemplateError> {
-  let mut fut = resolve_pending_source(src, fb_str);
+  let mut fut = std::pin::pin!(resolve_pending_source(src, fb_str));
   std::future::poll_fn(|cx| poll_cancellable(Some(cancel), None, || fut.as_mut().poll(cx)).unwrap_or_else(|e| Poll::Ready(Err(e)))).await
 }
 async fn resolve_one_flat_pending(src: PendingSource, fb_str: &str, cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions) -> Result<String, TemplateError> {
