@@ -6,7 +6,7 @@ mod common_bench;
 use std::hint::black_box;
 
 use common_bench::bench;
-use cordis_spec::schema::{SchemaKind, SchemaType};
+use cordis_spec::schema::{SchemaKind, SchemaType, StringFormat};
 use cordis_spec::value::{ConfigObject, ConfigValue, deep_equal};
 
 fn str_len(min: usize, max: usize) -> SchemaType {
@@ -452,4 +452,59 @@ fn run_multiple_of_benchmarks() {
   b!(ok "mult_obj4_int_dec_001_01_005", 200_000, obj_dec.validate(black_box(&obj_int_v)));
   b!(ok "mult_obj4_flt_pow2", 200_000, obj_pow2.validate(black_box(&obj_pow2_flt_v)));
   b!(ok "mult_obj4_flt_dec_001_01_005", 200_000, obj_dec.validate(black_box(&obj_flt_v)));
+}
+
+#[test]
+#[ignore]
+fn run_format_and_object_benchmarks() {
+  macro_rules! b {
+    (ok $name:expr, $n:expr, $e:expr) => {
+      bench($name, $n, || {
+        black_box($e).unwrap();
+      });
+    };
+    (err $name:expr, $n:expr, $e:expr) => {
+      bench($name, $n, || {
+        assert!(black_box($e).is_err());
+      });
+    };
+  }
+
+  for (name, fmt, val, ok) in [
+    ("fmt_email_valid", StringFormat::Email, "alice.bob+tag_123@sub.example-domain.com", true),
+    ("fmt_email_invalid_dots", StringFormat::Email, "alice..bob@example.com", false),
+    ("fmt_uri_valid", StringFormat::Uri, "https://api.example.com:8443/v1/items/123?q=hello%20world&sort=asc#top", true),
+    ("fmt_uri_ref_relative", StringFormat::UriReference, "/v1/projects/alpha-beta/resources/42?filter=active&page=2#sec", true),
+    ("fmt_uri_ref_full", StringFormat::UriReference, "https://cdn.example.org/assets/app.bundle.js?v=12345", true),
+    ("fmt_hostname_valid", StringFormat::Hostname, "us-east-1.prod.internal.example-service.io", true),
+    ("fmt_json_ptr_clean_long", StringFormat::JsonPointer, "/services/gateway/routes/v1/clusters/primary/endpoints/0/address", true),
+    ("fmt_json_ptr_escaped", StringFormat::JsonPointer, "/paths/~1v1~1users~1{id}/responses/200/content/application~1json~0patch", true),
+    ("fmt_uuid_valid", StringFormat::Uuid, "550e8400-e29b-41d4-a716-446655440000", true),
+    ("fmt_datetime_valid", StringFormat::DateTime, "2026-12-30T16:16:31.123456+08:00", true),
+  ] {
+    let c = SchemaType::string_format(fmt).compile();
+    let v = ConfigValue::String(val.into());
+    if ok {
+      b!(ok name, 500_000, c.validate(black_box(&v)));
+    } else {
+      b!(err name, 200_000, c.validate(black_box(&v)));
+    }
+  }
+
+  for (n, iters) in [(16, 100_000), (64, 30_000), (96, 20_000), (256, 5_000)] {
+    let c = make_obj_schema(n, false).compile();
+    let in_order = make_obj_val(n, false);
+
+    let mut partial_entries = in_order.as_object().unwrap().to_vec();
+    partial_entries.swap(n - 2, n - 1);
+    let partial = ConfigValue::object(partial_entries);
+
+    let mut rev_entries = in_order.as_object().unwrap().to_vec();
+    rev_entries.reverse();
+    let out_of_order = ConfigValue::object(rev_entries);
+
+    b!(ok format!("obj_{n}_in_order").as_str(), iters, c.validate(black_box(&in_order)));
+    b!(ok format!("obj_{n}_partial_tail_swap").as_str(), iters, c.validate(black_box(&partial)));
+    b!(ok format!("obj_{n}_out_of_order").as_str(), iters, c.validate(black_box(&out_of_order)));
+  }
 }
