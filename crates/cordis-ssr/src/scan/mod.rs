@@ -425,11 +425,17 @@ fn scan_close_tag_inner(src: &str, tag: &str, exact: bool) -> CloseTagScan {
   let after = &rest[tag.len()..];
   match after.as_bytes().first() {
     Some(b'>') => CloseTagScan::Matched(tag.len() + 3),
-    Some(&b) if b.is_ascii_whitespace() || b == b'/' => memchr(b'>', after.as_bytes()).map_or(CloseTagScan::NoGt, |pos| CloseTagScan::Matched(tag.len() + 3 + pos)),
+    Some(&b) if b.is_ascii_whitespace() || b == b'/' => {
+      let mut st = if b == b'/' { 6u8 } else { 1u8 };
+      match scan_tag_unquoted_kernel::<false, false>(after.as_bytes(), 1, &mut st) {
+        TagScanStop::Gt(pos, _) => CloseTagScan::Matched(tag.len() + 3 + pos),
+        TagScanStop::Quote(..) | TagScanStop::Eof | TagScanStop::Lt(_) | TagScanStop::Brace(_) => CloseTagScan::NoGt,
+      }
+    }
     _ => CloseTagScan::NoMatch,
   }
 }
-/// Finds the first `</tag([ \t\r\n\f/][^>]*)?>` closing tag in `src`, returning `(start_offset, end_offset)`.
+/// Finds the first quote-aware HTML5 `</tag...>` closing tag in `src`, returning `(start_offset, end_offset)`.
 pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
   let (b, is_script, mut i, mut esc) = (src.as_bytes(), tag.eq_ignore_ascii_case("script"), 0, 0u8);
   while let Some(rel) = if esc > 0 { memchr2(b'<', b'>', &b[i..]) } else { memchr(b'<', &b[i..]) } {
