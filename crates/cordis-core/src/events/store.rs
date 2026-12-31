@@ -46,6 +46,7 @@ impl HookHandler {
   impl_ctx_fwd!(priv:
     kind() -> EventListenerKind => |s| match s { Self::Typed { kind, .. } => *kind, Self::Wildcard(_) => EventListenerKind::Wildcard, Self::AsyncWildcard(_) => EventListenerKind::AsyncWildcard };
     wild_bits() -> u8 => |s| match s { Self::Typed { .. } => 0, Self::Wildcard(_) => 1, Self::AsyncWildcard(_) => 2 };
+    is_unit_output(expected: EventListenerKind) -> bool => |s| matches!(s, Self::Typed { kind, bail: None, .. } if *kind == expected);
     downcast[T: 'static](expected: EventListenerKind, bail: bool) -> Option<&T> => |s| match s {
       Self::Typed { kind, bail: Some(b), .. } if bail && *kind == expected => b.downcast_ref::<T>(),
       Self::Typed { kind, typed, .. } if !bail && *kind == expected => typed.downcast_ref::<T>(),
@@ -395,8 +396,9 @@ impl WildSnapCache {
 pub(super) struct HookSnapCold {
   pub(super) scopes: Box<[ScopeTag]>,
   pub(super) clean_ep: [AtomicU64; 2],
+  pub(super) all_unit_output: bool,
   wild_cache: ArcSwapOption<WildSnapCache>,
-  output_fast: OnceLock<Option<AnyBox>>,
+  output_fast: OnceLock<AnyBox>,
 }
 
 pub(super) struct HookSnap {
@@ -419,7 +421,12 @@ impl HookSnap {
   #[inline(always)]
   pub(super) fn output_fast<T: Clone + Send + Sync + 'static>(&self, expected: EventListenerKind) -> Option<&FastSlice<T>> {
     self.fast.as_ref()?;
-    self.cold.output_fast.get_or_init(|| pack_fast_bail::<T>(&self.entries, expected)).as_ref()?.downcast_ref::<FastSlice<T>>()
+    if let Some(cached) = self.cold.output_fast.get() {
+      return cached.downcast_ref::<FastSlice<T>>();
+    }
+    let packed = pack_fast_bail::<T>(&self.entries, expected)?;
+    let _ = self.cold.output_fast.set(packed);
+    self.cold.output_fast.get()?.downcast_ref::<FastSlice<T>>()
   }
   #[inline(always)]
   fn with_wild_cache<R>(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool, f: impl FnOnce(Option<&WildSnapCache>) -> R) -> R {
@@ -485,7 +492,8 @@ fn build_hook_snap(topic: &'static str, by_prio: &TopicBuckets, shard_dispose_ep
       _ => None,
     })
     .flatten();
-  let cold = Box::new(HookSnapCold { scopes, clean_ep: [AtomicU64::new(0), AtomicU64::new(0)], wild_cache: ArcSwapOption::empty(), output_fast: OnceLock::new() });
+  let all_unit_output = v.iter().all(|h| matches!(h.handler, HookHandler::Typed { bail: None, .. }));
+  let cold = Box::new(HookSnapCold { scopes, clean_ep: [AtomicU64::new(0), AtomicU64::new(0)], all_unit_output, wild_cache: ArcSwapOption::empty(), output_fast: OnceLock::new() });
   HookSnap { topic, dispose_epoch: ep | if all_unscoped { UNSCOPED_BIT } else { 0 }, fast, entries: v, cold }
 }
 

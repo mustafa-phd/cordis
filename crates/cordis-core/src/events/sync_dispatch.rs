@@ -566,6 +566,9 @@ impl EventBus {
   #[inline(always)]
   fn run_fast_collect_sync<E: EventKey<Mode = SyncMode>>(shard: &EventShard, snap: &HookSnap, scope: &Scope, mut payload: &E::Payload) -> Option<Result<Vec<E::Output>, Box<AggregateError>>> {
     if TypeId::of::<E::Output>() == TypeId::of::<()>() {
+      if !snap.cold.all_unit_output {
+        return None;
+      }
       return <SyncModeDispatch as SyncDispatch<E>>::run_fast(shard, snap, scope, &mut payload).map(|res| res.map(|n| (0..n).filter_map(|_| unit_output::<E::Output>()).collect()));
     }
     let fast = snap.output_fast::<TypedSync<E::Payload, E::Output>>(EventListenerKind::Sync)?;
@@ -653,12 +656,14 @@ impl EventBus {
       scope,
       &mut arg,
       |a| a.0,
-      |h| is_unit || h.handler.downcast::<TypedSync<E::Payload, E::Output>>(EventListenerKind::Sync, true).is_some(),
+      |h| {
+        if is_unit { h.handler.is_unit_output(EventListenerKind::Sync) } else { h.handler.downcast::<TypedSync<E::Payload, E::Output>>(EventListenerKind::Sync, true).is_some() }
+      },
       |h, (p, outs), _| {
         let out: Option<E::Output> = if h.handler.wild_bits() != 0 {
           Self::dispatch_wild_or_err::<E>(h, p, EventListenerKind::Sync)?;
           None
-        } else if is_unit {
+        } else if is_unit && h.handler.is_unit_output(EventListenerKind::Sync) {
           Self::dispatch_sync::<E>(h, p)?;
           unit_output::<E::Output>()
         } else if let Some(f) = h.handler.downcast::<TypedSync<E::Payload, E::Output>>(EventListenerKind::Sync, true) {

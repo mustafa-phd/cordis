@@ -172,6 +172,8 @@ impl EventBus {
       return;
     }
     if st.max_dispatches == 0 {
+      let seq = st.next_seq();
+      st.record_drop(seq, scope, emitter);
       st.base_seq += 1;
     } else {
       let cap = st.max_dispatches - 1;
@@ -228,7 +230,7 @@ impl EventBus {
           Some(cf) => Self::filter_dispatch_report(&td.report, &td.called_fibers, &td.skipped_fibers, cf),
         })
         .collect();
-      (dispatches, st.base_seq.saturating_sub(eff))
+      (dispatches, st.dropped_for(eff, scope, caller_fiber))
     };
     let (mut called, mut skipped, mut orphaned_events, mut orphaned_seen, mut called_ids, mut total_duration) =
       (Vec::new(), Vec::new(), Vec::new(), FastSet::default(), FastSet::default(), Duration::ZERO);
