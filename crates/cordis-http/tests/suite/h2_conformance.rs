@@ -18,6 +18,7 @@ const FRAME_RST_STREAM: u8 = 0x03;
 const FRAME_SETTINGS: u8 = 0x04;
 const FRAME_PING: u8 = 0x06;
 const FRAME_GOAWAY: u8 = 0x07;
+const FRAME_WINDOW_UPDATE: u8 = 0x08;
 const FRAME_CONTINUATION: u8 = 0x09;
 
 const FLAG_END_STREAM: u8 = 0x01;
@@ -130,6 +131,7 @@ where
 
 const H2_ERR_NO_ERROR: u32 = 0x0;
 const H2_ERR_PROTOCOL_ERROR: u32 = 0x1;
+const H2_ERR_COMPRESSION_ERROR: u32 = 0x9;
 
 fn assert_h2_protocol_rejection(err: &cordis_http::HttpError, label: &str) {
   let is_protocol = err.code() == Some(HttpErrorCode::ProtocolError);
@@ -267,6 +269,7 @@ async fn rfc9113_h2_client_rejects_excessive_continuation_and_oversized_header_b
     }
     let val = "a".repeat(2048);
     let single_hdr = h2_encode_literal_headers(&[("x-oversized", &val)]);
+    let _ = stream.sock.set_read_timeout(Some(std::time::Duration::from_millis(10)));
     // Cap at 128 CONTINUATION frames (~256 KiB total) so even an unbounded test peer stays bounded.
     for idx in 0..128usize {
       let flags = if idx == 127 { FLAG_END_HEADERS } else { 0x00 };
@@ -274,7 +277,14 @@ async fn rfc9113_h2_client_rejects_excessive_continuation_and_oversized_header_b
         break;
       }
       sent_ref.fetch_add(1, Ordering::Relaxed);
+      match read_h2_frame_sync(stream) {
+        Ok((FRAME_GOAWAY | FRAME_RST_STREAM, _, _, _)) => break,
+        Ok(_) => {}
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+        Err(_) => break,
+      }
     }
+    let _ = stream.sock.set_read_timeout(None);
     drain_until_close(stream);
   })
   .await;
@@ -286,6 +296,8 @@ async fn rfc9113_h2_client_rejects_excessive_continuation_and_oversized_header_b
     matches!(err_oversized.code(), Some(HttpErrorCode::HeaderSectionTooLarge | HttpErrorCode::ProtocolError)),
     "expected HeaderSectionTooLarge or ProtocolError for oversized header block, got: {err_oversized:?}"
   );
+  let sent_oversized = frames_sent_oversized.load(Ordering::Relaxed);
+  assert!(sent_oversized < 128, "client must abort oversized header block before peer sends all 128 CONTINUATION frames, sent={sent_oversized}");
 
   // 2. Excessive CONTINUATION frames (many small frames without END_HEADERS).
   let cont_srv = spawn_h2_peer(move |stream, sid| {
@@ -406,4 +418,108 @@ async fn rfc9113_h2_client_handles_graceful_goaway_and_drains_connection() {
 
   assert!(!reused_drained.load(Ordering::SeqCst), "client must not reuse a connection that sent GOAWAY");
   assert_eq!(conn_seq.load(Ordering::SeqCst), 2, "client must open a fresh TLS/h2 connection after GOAWAY");
+}
+
+#[tokio::test]
+async fn rfc9113_h2_client_rejects_hpack_continuation_window_update_and_cl_mismatch() {
+  let _guard = tls_cache_read_guard().await;
+
+  // 1. HPACK COMPRESSION_ERROR (RFC 9113 §4.3 / RFC 7541 §6.1: indexed header field with index 0).
+  {
+    let (wire_tx, wire_rx) = oneshot::channel::<Option<(u8, u32)>>();
+    let wire_tx = Arc::new(std::sync::Mutex::new(Some(wire_tx)));
+    let srv = spawn_h2_peer(move |stream, sid| {
+      let _ = write_h2_frame_sync(stream, FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, sid, &[0x80]);
+      let obs = read_client_h2_error_code(stream, sid);
+      if let Some(tx) = wire_tx.lock().unwrap().take() {
+        let _ = tx.send(obs);
+      }
+    })
+    .await;
+    let (_ctx, client) = h2_client();
+    let err = timed(client.get(format!("https://127.0.0.1:{}/hpack-err", srv.port())).send(), "HPACK COMPRESSION_ERROR").await.expect_err("invalid HPACK block must be rejected");
+    assert_h2_protocol_rejection(&err, "HPACK COMPRESSION_ERROR");
+    let wire = timed(wire_rx, "HPACK wire error frame").await.expect("wire channel");
+    assert_eq!(wire, Some((FRAME_GOAWAY, H2_ERR_COMPRESSION_ERROR)), "HPACK error must emit GOAWAY(COMPRESSION_ERROR), got: {wire:?}");
+  }
+
+  // 2. Invalid CONTINUATION framing (RFC 9113 §6.10):
+  //    (a) unsolicited CONTINUATION without preceding HEADERS
+  //    (b) interleaved PING between HEADERS (without END_HEADERS) and CONTINUATION
+  for (label, interleaved) in [("unsolicited CONTINUATION", false), ("interleaved PING before CONTINUATION", true)] {
+    let (wire_tx, wire_rx) = oneshot::channel::<Option<(u8, u32)>>();
+    let wire_tx = Arc::new(std::sync::Mutex::new(Some(wire_tx)));
+    let srv = spawn_h2_peer(move |stream, sid| {
+      let head = h2_encode_literal_headers(&[(":status", "200")]);
+      if interleaved {
+        if write_h2_frame_sync(stream, FRAME_HEADERS, 0x00, sid, &head).is_ok() {
+          let _ = write_h2_frame_sync(stream, FRAME_PING, 0x00, 0, &[0u8; 8]);
+          let _ = write_h2_frame_sync(stream, FRAME_CONTINUATION, FLAG_END_HEADERS | FLAG_END_STREAM, sid, &[]);
+        }
+      } else {
+        let _ = write_h2_frame_sync(stream, FRAME_CONTINUATION, FLAG_END_HEADERS, sid, &head);
+      }
+      let obs = read_client_h2_error_code(stream, sid);
+      if let Some(tx) = wire_tx.lock().unwrap().take() {
+        let _ = tx.send(obs);
+      }
+    })
+    .await;
+    let (_ctx, client) = h2_client();
+    let err = timed(client.get(format!("https://127.0.0.1:{}/bad-cont", srv.port())).send(), label).await.expect_err(&format!("{label} must be rejected"));
+    assert_h2_protocol_rejection(&err, label);
+    let wire = timed(wire_rx, "CONTINUATION wire error frame").await.expect("wire channel");
+    assert_eq!(wire, Some((FRAME_GOAWAY, H2_ERR_PROTOCOL_ERROR)), "{label} must emit GOAWAY(PROTOCOL_ERROR), got: {wire:?}");
+  }
+
+  // 3. WINDOW_UPDATE with zero increment (RFC 9113 §6.9): connection-level (sid=0) and stream-level (sid=stream).
+  for (label, conn_level) in [("connection WINDOW_UPDATE(0)", true), ("stream WINDOW_UPDATE(0)", false)] {
+    let (wire_tx, wire_rx) = oneshot::channel::<Option<(u8, u32)>>();
+    let wire_tx = Arc::new(std::sync::Mutex::new(Some(wire_tx)));
+    let srv = spawn_h2_peer(move |stream, sid| {
+      let target_sid = if conn_level { 0 } else { sid };
+      let _ = write_h2_frame_sync(stream, FRAME_WINDOW_UPDATE, 0x00, target_sid, &0u32.to_be_bytes());
+      let obs = read_client_h2_error_code(stream, sid);
+      if let Some(tx) = wire_tx.lock().unwrap().take() {
+        let _ = tx.send(obs);
+      }
+    })
+    .await;
+    let (_ctx, client) = h2_client();
+    let err = timed(client.get(format!("https://127.0.0.1:{}/wu-zero", srv.port())).send(), label).await.expect_err(&format!("{label} must be rejected"));
+    assert_h2_protocol_rejection(&err, label);
+    let wire = timed(wire_rx, "WINDOW_UPDATE(0) wire error frame").await.expect("wire channel");
+    if conn_level {
+      assert_eq!(wire, Some((FRAME_GOAWAY, H2_ERR_PROTOCOL_ERROR)), "{label} must emit GOAWAY(PROTOCOL_ERROR), got: {wire:?}");
+    } else {
+      assert!(matches!(wire, Some((FRAME_RST_STREAM | FRAME_GOAWAY, H2_ERR_PROTOCOL_ERROR))), "{label} must emit RST_STREAM/GOAWAY(PROTOCOL_ERROR), got: {wire:?}");
+    }
+  }
+
+  // 4. Content-Length vs DATA mismatch (RFC 9113 §8.1.1): both overflow and underflow.
+  for (label, declared_cl, body) in [("Content-Length overflow", "3", b"abcdef".as_slice()), ("Content-Length underflow", "10", b"abc".as_slice())] {
+    let block = h2_encode_literal_headers(&[(":status", "200"), ("content-length", declared_cl)]);
+    let body = body.to_vec();
+    let (wire_tx, wire_rx) = oneshot::channel::<Option<(u8, u32)>>();
+    let wire_tx = Arc::new(std::sync::Mutex::new(Some(wire_tx)));
+    let srv = spawn_h2_peer(move |stream, sid| {
+      if write_h2_frame_sync(stream, FRAME_HEADERS, FLAG_END_HEADERS, sid, &block).is_ok() {
+        let _ = write_h2_frame_sync(stream, FRAME_DATA, FLAG_END_STREAM, sid, &body);
+      }
+      let obs = read_client_h2_error_code(stream, sid);
+      if let Some(tx) = wire_tx.lock().unwrap().take() {
+        let _ = tx.send(obs);
+      }
+    })
+    .await;
+    let (_ctx, client) = h2_client();
+    let outcome = match timed(client.get(format!("https://127.0.0.1:{}/cl-mismatch", srv.port())).send(), label).await {
+      Err(err) => Err(err),
+      Ok(resp) => timed(resp.bytes(), label).await,
+    };
+    let err = outcome.expect_err(&format!("{label} must be rejected"));
+    assert_h2_protocol_rejection(&err, label);
+    let wire = timed(wire_rx, "Content-Length mismatch wire error frame").await.expect("wire channel");
+    assert!(matches!(wire, Some((FRAME_RST_STREAM | FRAME_GOAWAY, H2_ERR_PROTOCOL_ERROR))), "{label} must emit RST_STREAM/GOAWAY(PROTOCOL_ERROR), got: {wire:?}");
+  }
 }

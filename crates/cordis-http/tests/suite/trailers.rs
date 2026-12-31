@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use cordis_http::{HttpConfig, HttpError, HttpHeaders, RequestBody, RequestConfig, ready_trailers};
+use cordis_http::{HttpConfig, HttpError, HttpErrorCode, HttpHeaders, RequestBody, RequestConfig, ready_trailers};
 use futures_util::stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1524,48 +1524,105 @@ async fn http1_framing_single_read_and_split_read_parity() {
     let base = format!("http://127.0.0.1:{port}");
 
     // Bare LF trailer rejection: must never deliver `x-bad` as a valid trailer.
-    if let Ok(r) = http.get(format!("{base}/bare-lf-trailer")).send().await {
-      let tr_fut = r.take_trailers_receiver();
-      if split_mode {
-        release_split.notify_one();
-      }
-      let _ = r.bytes().await;
-      if let Some(tr_fut) = tr_fut
-        && let Ok(Some(hdrs)) = tr_fut.await
-      {
-        assert!(hdrs.get("x-bad").is_none(), "bare LF trailer must be rejected (split={split_mode})");
-      }
+    let r = match http.get(format!("{base}/bare-lf-trailer")).send().await {
+      Ok(r) => r,
+      Err(e) => panic!("bare-lf-trailer request head should be parsed before trailer error (split={split_mode}): {e:?}"),
+    };
+    let tr_fut = r.take_trailers_receiver();
+    if split_mode {
+      release_split.notify_one();
+    }
+    match r.bytes().await {
+      Ok(body) => assert_eq!(body.as_ref(), b"ok", "bare-lf-trailer body mismatch (split={split_mode})"),
+      Err(e) => assert!(matches!(e.code(), Some(HttpErrorCode::ProtocolError | HttpErrorCode::NetworkError)), "bare-lf-trailer unexpected body error (split={split_mode}): {e:?}"),
+    }
+    match (split_mode, tr_fut) {
+      (false, None) => {}
+      (false, Some(tr_fut)) => match tr_fut.await {
+        Ok(None) | Err(_) => {}
+        Ok(Some(hdrs)) => panic!("bare LF trailer must not deliver trailers in single-read mode: {hdrs:?}"),
+      },
+      (true, Some(tr_fut)) => match tr_fut.await {
+        Ok(None) | Err(_) => {}
+        Ok(Some(hdrs)) => panic!("bare LF trailer must be rejected in split mode, got: {hdrs:?}"),
+      },
+      (true, None) => panic!("expected pending trailers receiver in split mode for bare-lf-trailer"),
     }
     assert_eq!(transport.pending_trailers_len(), 0, "bare LF must not leak slots (split={split_mode})");
 
     // Oversized single trailer line (>64 KiB) terminated with CRLF: must trigger TrailerSectionTooLarge and not deliver `x-huge`.
-    if let Ok(r) = http.get(format!("{base}/oversized-single-line")).send().await {
-      let tr_fut = r.take_trailers_receiver();
-      if split_mode {
-        release_split.notify_one();
-      }
-      let _ = r.bytes().await;
-      if let Some(tr_fut) = tr_fut
-        && let Ok(Some(hdrs)) = tr_fut.await
-      {
-        assert!(hdrs.get("x-huge").is_none(), "oversized single trailer line must be rejected (split={split_mode})");
-      }
+    let r = match http.get(format!("{base}/oversized-single-line")).send().await {
+      Ok(r) => r,
+      Err(e) => panic!("oversized-single-line request head should be parsed before trailer error (split={split_mode}): {e:?}"),
+    };
+    let tr_fut = r.take_trailers_receiver();
+    if split_mode {
+      release_split.notify_one();
+    }
+    match r.bytes().await {
+      Ok(body) => assert_eq!(body.as_ref(), b"ok", "oversized-single-line body mismatch (split={split_mode})"),
+      Err(e) => assert!(
+        matches!(e.code(), Some(HttpErrorCode::ProtocolError | HttpErrorCode::HeaderSectionTooLarge | HttpErrorCode::NetworkError)),
+        "oversized-single-line unexpected body error (split={split_mode}): {e:?}"
+      ),
+    }
+    match (split_mode, tr_fut) {
+      (false, None) => {}
+      (false, Some(tr_fut)) => match tr_fut.await {
+        Ok(None) | Err(_) => {}
+        Ok(Some(hdrs)) => panic!("oversized single trailer line must not deliver trailers in single-read mode: {hdrs:?}"),
+      },
+      (true, Some(tr_fut)) => match tr_fut.await {
+        Ok(None) | Err(_) => {}
+        Ok(Some(hdrs)) => panic!("oversized single trailer line must be rejected in split mode, got: {hdrs:?}"),
+      },
+      (true, None) => panic!("expected pending trailers receiver in split mode for oversized-single-line"),
     }
     assert_eq!(transport.pending_trailers_len(), 0, "oversized single line must not leak slots (split={split_mode})");
 
     // Cumulative multi-line trailer section (>64 KiB): never delivers trailers past MAX_TRAILER_SECTION_BYTES and never leaks slots.
-    if let Ok(r) = http.get(format!("{base}/oversized-multi-line")).send().await {
-      let tr_fut = r.take_trailers_receiver();
-      if split_mode {
-        release_split.notify_one();
-      }
-      if let Ok(body) = r.text().await {
+    let r = match http.get(format!("{base}/oversized-multi-line")).send().await {
+      Ok(r) => r,
+      Err(e) => panic!("oversized-multi-line request head should be parsed (split={split_mode}): {e:?}"),
+    };
+    let tr_fut = r.take_trailers_receiver();
+    if split_mode {
+      release_split.notify_one();
+    }
+    match r.text().await {
+      Ok(body) => {
         assert_eq!(body, "ok", "unexpected body on oversized-multi-line (split={split_mode})");
-        if let Some(tr_fut) = tr_fut
-          && let Ok(Some(hdrs)) = tr_fut.await
-        {
-          assert_eq!(hdrs.get("x-first"), Some("ok"), "first trailer before 64 KiB limit should be parsed (split={split_mode})");
-          assert!(hdrs.get("x-after-limit").is_none(), "trailer past 64 KiB section limit must be dropped (split={split_mode})");
+        let tr_fut = match tr_fut {
+          Some(fut) => fut,
+          None => panic!("expected trailers receiver when oversized-multi-line body succeeded (split={split_mode})"),
+        };
+        match tr_fut.await {
+          Ok(Some(hdrs)) => {
+            assert_eq!(hdrs.get("x-first"), Some("ok"), "first trailer before 64 KiB limit should be parsed (split={split_mode})");
+            assert!(hdrs.get("x-after-limit").is_none(), "trailer past 64 KiB section limit must be dropped (split={split_mode})");
+          }
+          other => panic!("expected truncated trailers with x-first on oversized-multi-line (split={split_mode}), got: {other:?}"),
+        }
+      }
+      Err(e) => {
+        assert!(
+          matches!(e.code(), Some(HttpErrorCode::ProtocolError | HttpErrorCode::HeaderSectionTooLarge | HttpErrorCode::NetworkError)),
+          "oversized-multi-line unexpected body error (split={split_mode}): {e:?}"
+        );
+        match (split_mode, tr_fut) {
+          (false, None) => {}
+          (_, Some(tr_fut)) => match tr_fut.await {
+            Ok(Some(hdrs)) => {
+              assert_eq!(hdrs.get("x-first"), Some("ok"), "first trailer before 64 KiB limit should be parsed (split={split_mode})");
+              assert!(hdrs.get("x-after-limit").is_none(), "trailer past 64 KiB section limit must be dropped (split={split_mode})");
+            }
+            Ok(None) => {}
+            Err(e) => assert!(
+              matches!(e.code(), Some(HttpErrorCode::ProtocolError | HttpErrorCode::HeaderSectionTooLarge | HttpErrorCode::NetworkError)),
+              "oversized-multi-line unexpected trailer error (split={split_mode}): {e:?}"
+            ),
+          },
+          (true, None) => panic!("expected trailers receiver in split mode on oversized-multi-line"),
         }
       }
     }
