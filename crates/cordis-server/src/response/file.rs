@@ -190,7 +190,28 @@ pub(crate) mod native {
   use url::Url;
 
   const INLINE_STATIC_LIMIT: u64 = 64 * 1024;
-  pub(crate) type FileCandidate = (Url, Url, Option<&'static str>);
+  pub(crate) struct FileProbeBatch {
+    pub(crate) probe_urls: Vec<Url>,
+    pub(crate) logical_urls: Vec<Url>,
+    pub(crate) meta: Vec<(usize, Option<&'static str>)>,
+  }
+  impl FileProbeBatch {
+    pub(crate) fn new() -> Self {
+      Self { probe_urls: Vec::new(), logical_urls: Vec::new(), meta: Vec::new() }
+    }
+    pub(crate) fn push_variants(&mut self, logical: Url, pre_encs: &[(&'static str, &'static str)]) {
+      let logical_idx = self.logical_urls.len();
+      for &(enc, ext) in pre_encs {
+        if let Some(u) = build_precompressed_url(&logical, ext) {
+          self.probe_urls.push(u);
+          self.meta.push((logical_idx, Some(enc)));
+        }
+      }
+      self.probe_urls.push(logical.clone());
+      self.logical_urls.push(logical);
+      self.meta.push((logical_idx, None));
+    }
+  }
 
   pub(crate) struct SegBuf<'a> {
     buf: [&'a str; 16],
@@ -314,14 +335,11 @@ pub(crate) mod native {
     Ok(u)
   }
 
-  pub(crate) fn push_file_variants(out: &mut Vec<FileCandidate>, logical: Url, pre_encs: &[(&'static str, &'static str)]) {
-    out.extend(pre_encs.iter().filter_map(|&(enc, ext)| {
-      let mut u = logical.clone();
-      let dec = cordis_fs::decode_percent_strict(u.path_segments()?.next_back().filter(|s| !s.is_empty())?)?;
-      u.path_segments_mut().ok()?.pop().push(&format!("{dec}{ext}"));
-      Some((u, logical.clone(), Some(enc)))
-    }));
-    out.push((logical.clone(), logical, None));
+  pub(crate) fn build_precompressed_url(logical: &Url, ext: &str) -> Option<Url> {
+    let mut u = logical.clone();
+    let dec = cordis_fs::decode_percent_strict(u.path_segments()?.next_back().filter(|s| !s.is_empty())?)?;
+    u.path_segments_mut().ok()?.pop().push(&format!("{dec}{ext}"));
+    Some(u)
   }
 
   fn negotiate_precompressed(header: &str) -> ([(&'static str, &'static str); 3], usize) {
@@ -444,7 +462,6 @@ pub(crate) mod native {
   const SINGLE_FILE_ROOT_CACHE_MAX: usize = 64;
 
   struct PathEntryCheck {
-    url: Url,
     entry_type: EntryType,
     dev: u64,
     ino: u64,
@@ -452,6 +469,7 @@ pub(crate) mod native {
   }
 
   struct RootValidation {
+    urls: Box<[Url]>,
     checks: Box<[PathEntryCheck]>,
     target_id: Option<(u64, u64)>,
   }
@@ -517,14 +535,18 @@ pub(crate) mod native {
     if urls.is_empty() {
       return None;
     }
+    let batch = fs.resolve_and_stat_batch(&urls, StatOptions { follow: false }).await.ok()?;
+    if batch.len() != urls.len() {
+      return None;
+    }
     let mut checks = Vec::with_capacity(urls.len());
     let mut has_symlink = false;
-    for url in urls {
-      let ls = fs.lstat(&url).await.ok()?;
+    for res in batch {
+      let ls = res.ok()?.stats;
       let (dev, ino) = (ls.dev?, ls.ino?);
       let is_symlink = ls.entry_type == EntryType::Symlink;
       has_symlink |= is_symlink;
-      checks.push(PathEntryCheck { url, entry_type: ls.entry_type, dev, ino, symlink_mtime: is_symlink.then_some(ls.mtime_ms) });
+      checks.push(PathEntryCheck { entry_type: ls.entry_type, dev, ino, symlink_mtime: is_symlink.then_some(ls.mtime_ms) });
     }
     let target_id = if has_symlink || differs {
       let st = fs.stat(raw_root).await.ok()?;
@@ -535,12 +557,17 @@ pub(crate) mod native {
     } else {
       None
     };
-    Some(RootValidation { checks: checks.into_boxed_slice(), target_id })
+    Some(RootValidation { urls: urls.into_boxed_slice(), checks: checks.into_boxed_slice(), target_id })
   }
 
   async fn validate_cached_root(fs: &Fs, raw_root: &Url, v: &RootValidation) -> bool {
-    for check in &v.checks {
-      let Ok(ls) = fs.lstat(&check.url).await else { return false };
+    let Ok(batch) = fs.resolve_and_stat_batch(&v.urls, StatOptions { follow: false }).await else { return false };
+    if batch.len() != v.checks.len() {
+      return false;
+    }
+    for (check, res) in v.checks.iter().zip(batch) {
+      let Ok(r) = res else { return false };
+      let ls = r.stats;
       if ls.entry_type != check.entry_type || ls.dev != Some(check.dev) || ls.ino != Some(check.ino) || check.symlink_mtime.is_some_and(|m| ls.mtime_ms != m) {
         return false;
       }
@@ -762,32 +789,51 @@ pub(crate) mod native {
     let policy = FileServePolicy { etag: opts.etag, last_modified: opts.last_modified, accept_ranges: opts.accept_ranges, content_type: opts.content_type.as_deref() };
 
     retry_fs_transient(|| async {
-      let mut cands = Vec::with_capacity(pre_encs.len() + 1);
-      push_file_variants(&mut cands, target.clone(), pre_encs);
-      let batch: Vec<Url> = cands.iter().map(|c| c.0.clone()).collect();
-      let results = confined.resolve_and_open_batch(&batch, StatOptions::default(), inline_limit).await?;
       let mut chosen = None;
       let mut primary_err = None;
-      for ((_, logical, pre), res) in cands.into_iter().zip(results) {
-        match res {
-          Ok(r) if r.stats.entry_type == EntryType::File => match check_confined_canonical(&r.url, root_pfx.as_deref(), opts.dotfiles) {
-            Ok(()) => {
-              chosen = Some((logical, r.url, r.stats, r.body, pre));
-              break;
-            }
-            Err(e) if pre.is_none() => return Err(e),
-            Err(_) => {}
-          },
-          Ok(_) if pre.is_none() => primary_err = Some(FsError::new(FsErrorCode::NotFound, None, "not a file")),
-          Err(e) if matches!(e.code, FsErrorCode::VersionMismatch | FsErrorCode::Busy) => return Err(e),
-          Err(e) if pre.is_none() => primary_err = Some(e),
-          _ => {}
+      if pre_encs.is_empty() {
+        let mut results = confined.resolve_and_open_batch(std::slice::from_ref(&target), StatOptions::default(), inline_limit).await?;
+        match results.pop().unwrap_or_else(|| Err(FsError::new(FsErrorCode::NotFound, None, "not found"))) {
+          Ok(r) if r.stats.entry_type == EntryType::File => {
+            check_confined_canonical(&r.url, root_pfx.as_deref(), opts.dotfiles)?;
+            chosen = Some((r.url, r.stats, r.body, None));
+          }
+          Ok(_) => primary_err = Some(FsError::new(FsErrorCode::NotFound, None, "not a file")),
+          Err(e) => return Err(e),
+        }
+      } else {
+        let mut batch = Vec::with_capacity(pre_encs.len() + 1);
+        let mut encs = Vec::with_capacity(pre_encs.len() + 1);
+        for &(enc, ext) in pre_encs {
+          if let Some(u) = build_precompressed_url(&target, ext) {
+            batch.push(u);
+            encs.push(Some(enc));
+          }
+        }
+        batch.push(target.clone());
+        encs.push(None);
+        let results = confined.resolve_and_open_batch(&batch, StatOptions::default(), inline_limit).await?;
+        for (pre, res) in encs.into_iter().zip(results) {
+          match res {
+            Ok(r) if r.stats.entry_type == EntryType::File => match check_confined_canonical(&r.url, root_pfx.as_deref(), opts.dotfiles) {
+              Ok(()) => {
+                chosen = Some((r.url, r.stats, r.body, pre));
+                break;
+              }
+              Err(e) if pre.is_none() => return Err(e),
+              Err(_) => {}
+            },
+            Ok(_) if pre.is_none() => primary_err = Some(FsError::new(FsErrorCode::NotFound, None, "not a file")),
+            Err(e) if matches!(e.code, FsErrorCode::VersionMismatch | FsErrorCode::Busy) => return Err(e),
+            Err(e) if pre.is_none() => primary_err = Some(e),
+            _ => {}
+          }
         }
       }
-      let Some((logical, canonical, s, body, pre)) = chosen else {
+      let Some((canonical, s, body, pre)) = chosen else {
         return Err(primary_err.unwrap_or_else(|| FsError::new(FsErrorCode::NotFound, None, "not found")));
       };
-      prepare_file_outcome(&confined, req_hdrs, is_head, &policy, logical, canonical, s, body, pre).await
+      prepare_file_outcome(&confined, req_hdrs, is_head, &policy, target.clone(), canonical, s, body, pre).await
     })
     .await
     .map_err(fs_err_to_server_error)

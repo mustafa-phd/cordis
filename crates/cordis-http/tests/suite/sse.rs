@@ -14,6 +14,7 @@ where
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn sse_basic_framing_multiline_event_id_retry_comments_and_bom() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let payload = concat!(
     "\u{FEFF}", ": leading comment\n", "data: first line\n", "data: second line\n", "\n", "event: custom\n", "id: 42\n", "retry: 2500\n", "data:  two leading spaces\n", "data:\ttab preserved\n",
     "data: a:b:c\n", "\n", // Persists id=42; null byte in id must be ignored; invalid retries must be ignored.
@@ -62,6 +63,7 @@ async fn sse_basic_framing_multiline_event_id_retry_comments_and_bom() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn sse_chunked_1byte_splits_utf8_bom_and_crlf_boundaries() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let raw = concat!("\u{FEFF}", "event: greet\r\nid: u-1\r\ndata: héllo 🌍 世界\r\n\r\n", "data: bare-cr-1\rdata: bare-cr-2\r\r", "data: lf-only\n\n",);
   let mut chunks: Vec<Result<Bytes, HttpError>> = Vec::new();
   for &b in raw.as_bytes() {
@@ -91,6 +93,7 @@ async fn sse_chunked_1byte_splits_utf8_bom_and_crlf_boundaries() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn sse_enforces_line_and_event_buffer_limits_and_propagates_errors() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   // 1. Line buffer limit exceeded across split chunks.
   let line_chunks = vec![Ok(Bytes::from_static(b"data: 123456")), Ok(Bytes::from_static(b"78901234567890\n\n"))];
   let mut line_sse = sse_response_from_chunks(line_chunks).sse_with_config(SseConfig::new().with_max_line_bytes(16));
@@ -120,6 +123,7 @@ async fn sse_enforces_line_and_event_buffer_limits_and_propagates_errors() {
 #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 #[tokio::test]
 async fn sse_event_json_decoding() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   #[derive(Debug, PartialEq, serde::Deserialize)]
   struct Payload {
     seq: u32,
@@ -136,6 +140,7 @@ async fn sse_event_json_decoding() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn sse_real_http_streaming_over_tcp() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::HttpConfig;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::TcpListener;
@@ -188,6 +193,7 @@ async fn sse_real_http_streaming_over_tcp() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn sse_exempts_implicit_default_max_body_bytes_and_honors_explicit_limit() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{DEFAULT_MAX_BODY_BYTES, HttpConfig};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::TcpListener;
@@ -297,6 +303,7 @@ async fn sse_exempts_implicit_default_max_body_bytes_and_honors_explicit_limit()
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 #[tokio::test]
 async fn sse_compressed_event_stream_exempts_default_limit_and_enforces_ratio() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{CompressionEncoding, DEFAULT_MAX_BODY_BYTES, HttpConfig, codec::compress_stream};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::TcpListener;

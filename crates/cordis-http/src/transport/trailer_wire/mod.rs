@@ -17,6 +17,7 @@ use ntex::{
 use ntex_httparse::Status;
 use std::{
   cell::RefCell,
+  collections::VecDeque,
   convert::Infallible,
   io,
   rc::Rc,
@@ -167,7 +168,6 @@ impl TrailerRegistry {
 
 #[derive(Debug)]
 enum WriteState {
-  TrackHead { prefix: [u8; 5], len: u8, active: bool },
   Detect(Vec<u8>),
   H1 { phase: H1Phase, buf: CursorBuf },
   H2Frames { hdr: [u8; 9], hdr_len: usize, payload_rem: usize, end_stream_trailers: Option<(u32, Vec<u8>)> },
@@ -269,21 +269,11 @@ impl ReadState {
 struct FilterInner {
   write: WriteState,
   read: ReadState,
-  current_req_is_head: bool,
-  awaiting_response_done: bool,
+  pending_req_is_head: VecDeque<bool>,
 }
 impl FilterInner {
-  #[inline]
-  fn reset_write_head(&mut self) {
-    self.awaiting_response_done = false;
-    if let WriteState::TrackHead { len, active, .. } = &mut self.write {
-      *len = 0;
-      *active = false;
-    }
-  }
   fn fallback_to_passthrough(&mut self, registry: &TrailerRegistry, keep_write_for_req_trailers: bool) {
-    self.current_req_is_head = false;
-    self.awaiting_response_done = false;
+    self.pending_req_is_head.clear();
     if let ReadMode::Framing(phase) = &mut self.read.mode
       && let Some(mut tr) = phase.take_chunked()
       && let Some(tx) = tr.tx.take()
@@ -296,7 +286,7 @@ impl FilterInner {
       let leftover = match std::mem::replace(&mut self.write, WriteState::Passthrough(CursorBuf::new())) {
         WriteState::H1 { buf, .. } | WriteState::Passthrough(buf) => buf,
         WriteState::Detect(det) => CursorBuf::from_vec(det),
-        WriteState::TrackHead { .. } | WriteState::H2Frames { .. } => CursorBuf::new(),
+        WriteState::H2Frames { .. } => CursorBuf::new(),
       };
       self.write = WriteState::Passthrough(leftover);
     }
@@ -329,20 +319,16 @@ impl TrailerWireFilter {
     let write = if req_trailers.is_some() {
       WriteState::Detect(Vec::new())
     } else if capture_trailers && !is_h2 {
-      WriteState::TrackHead { prefix: [0; 5], len: 0, active: false }
+      WriteState::H1 { phase: H1Phase::Head, buf: CursorBuf::new() }
     } else {
       WriteState::Passthrough(CursorBuf::new())
     };
     let mode = if capture_trailers && !is_h2 { ReadMode::Framing(H1Phase::Head) } else { ReadMode::Passthrough };
-    Self {
-      registry,
-      req_trailers,
-      state: RefCell::new(FilterInner { write, read: ReadState { mode, buf: CursorBuf::new(), pending_trailer_id: None }, current_req_is_head: false, awaiting_response_done: false }),
-    }
+    Self { registry, req_trailers, state: RefCell::new(FilterInner { write, read: ReadState { mode, buf: CursorBuf::new(), pending_trailer_id: None }, pending_req_is_head: VecDeque::new() }) }
   }
 }
 
-struct H1WriteHooks<'a>(&'a mut bool, Option<&'a PendingReqTrailers>, bool);
+struct H1WriteHooks<'a>(&'a mut VecDeque<bool>, Option<&'a PendingReqTrailers>, bool);
 impl H1FramingHooks<(), WriteBufs<'_>, Infallible> for H1WriteHooks<'_> {
   const MAX_HEAD_BYTES: usize = MAX_HEAD_BYTES;
   const MAX_TRAILER_BYTES: usize = MAX_TRAILER_SECTION_BYTES;
@@ -351,7 +337,7 @@ impl H1FramingHooks<(), WriteBufs<'_>, Infallible> for H1WriteHooks<'_> {
     Ok(match parse_h1_request_head(buf, MAX_HEADER_SLOTS) {
       Ok(Status::Complete(p)) if p.head_len <= MAX_HEAD_BYTES => {
         if self.2 {
-          *self.0 = p.is_head;
+          self.0.push_back(p.is_head);
         }
         io.emit_slice(&buf[..p.head_len]);
         let next = match (p.framing.chunked, p.framing.content_length.filter(|&c| c > 0)) {
@@ -376,10 +362,10 @@ impl H1FramingHooks<(), WriteBufs<'_>, Infallible> for H1WriteHooks<'_> {
   }
 }
 
-struct H1ReadHooks<'a>(&'a TrailerRegistry, &'a mut bool, &'a mut bool, &'a mut Option<u128>);
+struct H1ReadHooks<'a>(&'a TrailerRegistry, &'a mut VecDeque<bool>, &'a mut Option<u128>);
 impl H1ReadHooks<'_> {
   fn clear_pending(&mut self) {
-    if let Some(id) = self.3.take() {
+    if let Some(id) = self.2.take() {
       self.0.remove(id);
     }
   }
@@ -396,11 +382,10 @@ impl H1FramingHooks<ChunkedReadTrailers, ReadBufs<'_>, Infallible> for H1ReadHoo
           io.emit_slice(&buf[..n]);
           return Ok(if p.code == 101 { (self.clear_pending(), HeadStep::Passthrough).1 } else { HeadStep::Advance { consumed: n, next: H1Phase::Head } });
         }
-        let no_body = std::mem::take(self.1) || p.code == 204 || p.code == 304;
-        *self.2 = true;
+        let no_body = self.1.pop_front().unwrap_or(false) || p.code == 204 || p.code == 304;
         if p.is_http11 && p.framing.chunked && !no_body {
           if let Some((id, tx)) = self.0.register() {
-            if let Some(prev) = self.3.replace(id) {
+            if let Some(prev) = self.2.replace(id) {
               self.0.remove(prev);
             }
             write_head_with_trailer_id(io.1, &buf[..n], id, p.has_detected_header);
@@ -450,32 +435,6 @@ impl FilterLayer for TrailerWireFilter {
       let inner = &mut *self.state.borrow_mut();
       loop {
         match &mut inner.write {
-          WriteState::TrackHead { prefix, len, active } => {
-            if !*active && !src.is_empty() {
-              if *len == 0
-                && let Some(front) = src.iter().next()
-                && front.len() >= 5
-              {
-                inner.current_req_is_head = front[..5].eq_ignore_ascii_case(b"HEAD ");
-                *active = true;
-              } else {
-                for slice in src.iter() {
-                  let need = 5 - usize::from(*len);
-                  let take = slice.len().min(need);
-                  prefix[usize::from(*len)..usize::from(*len) + take].copy_from_slice(&slice[..take]);
-                  *len += take as u8;
-                  if *len == 5 {
-                    inner.current_req_is_head = prefix.eq_ignore_ascii_case(b"HEAD ");
-                    *active = true;
-                    break;
-                  }
-                }
-              }
-            }
-            break if !src.is_empty() {
-              src.move_to(dst)
-            };
-          }
           WriteState::Passthrough(buf) => {
             if !buf.is_empty() {
               dst.extend_from_slice(buf.as_slice());
@@ -565,7 +524,7 @@ impl FilterLayer for TrailerWireFilter {
           }
           WriteState::H1 { phase, buf: wbuf } => {
             let track_head = !matches!(inner.read.mode, ReadMode::Passthrough);
-            let Ok(switched) = drive_h1_framing(phase, wbuf, &mut WriteBufs(src, dst), &mut H1WriteHooks(&mut inner.current_req_is_head, self.req_trailers.as_ref(), track_head));
+            let Ok(switched) = drive_h1_framing(phase, wbuf, &mut WriteBufs(src, dst), &mut H1WriteHooks(&mut inner.pending_req_is_head, self.req_trailers.as_ref(), track_head));
             if switched {
               inner.fallback_to_passthrough(&self.registry, false);
             }
@@ -608,12 +567,11 @@ impl FilterLayer for TrailerWireFilter {
               dst.extend_from_slice(&src.split_to(n));
               continue;
             }
-            let no_body = std::mem::take(&mut inner.current_req_is_head) || p.code == 204 || p.code == 304;
+            let no_body = inner.pending_req_is_head.pop_front().unwrap_or(false) || p.code == 204 || p.code == 304;
             if p.is_http11 && p.framing.chunked && !no_body {
               match scan_single_read_chunked(&src[n..]) {
                 SingleReadChunked::Complete { consumed: body_len, headers: None } if !p.has_detected_header => {
                   inner.read.clear_pending_trailer(&self.registry);
-                  inner.reset_write_head();
                   let total = n + body_len;
                   if src.len() == total {
                     return move_read_bytes(src, dst);
@@ -626,7 +584,6 @@ impl FilterLayer for TrailerWireFilter {
                     if let Some(prev) = inner.read.pending_trailer_id.replace(id) {
                       self.registry.remove(prev);
                     }
-                    inner.reset_write_head();
                     write_head_with_trailer_id(dst, &src[..n], id, p.has_detected_header);
                     let _ = src.split_to(n);
                     if src.len() == body_len {
@@ -646,7 +603,6 @@ impl FilterLayer for TrailerWireFilter {
                 if let Some(prev) = inner.read.pending_trailer_id.replace(id) {
                   self.registry.remove(prev);
                 }
-                inner.awaiting_response_done = true;
                 write_head_with_trailer_id(dst, &src[..n], id, p.has_detected_header);
                 let _ = src.split_to(n);
                 inner.read.mode = ReadMode::Framing(H1Phase::ChunkSize(ChunkedReadTrailers { tx: Some(tx), headers: HttpHeaders::new(), count: 0, bytes: 0 }));
@@ -661,7 +617,6 @@ impl FilterLayer for TrailerWireFilter {
             }
             inner.read.clear_pending_trailer(&self.registry);
             if no_body || p.framing.content_length == Some(0) {
-              inner.reset_write_head();
               if src.len() == n {
                 return move_read_bytes(src, dst);
               }
@@ -672,14 +627,10 @@ impl FilterLayer for TrailerWireFilter {
                 let rem = body_len - (src.len() - n) as u64;
                 move_read_bytes(src, dst);
                 if rem > 0 {
-                  inner.awaiting_response_done = true;
                   inner.read.mode = ReadMode::Framing(H1Phase::Body { rem, chunked: None });
-                } else {
-                  inner.reset_write_head();
                 }
                 return;
               }
-              inner.reset_write_head();
               dst.extend_from_slice(&src.split_to(total));
             } else {
               move_read_bytes(src, dst);
@@ -695,16 +646,10 @@ impl FilterLayer for TrailerWireFilter {
         }
       }
       if let ReadMode::Framing(phase) = &mut inner.read.mode {
-        let Ok(switched) = drive_h1_framing(
-          phase,
-          &mut inner.read.buf,
-          &mut ReadBufs(&mut src, dst),
-          &mut H1ReadHooks(&self.registry, &mut inner.current_req_is_head, &mut inner.awaiting_response_done, &mut inner.read.pending_trailer_id),
-        );
+        let Ok(switched) =
+          drive_h1_framing(phase, &mut inner.read.buf, &mut ReadBufs(&mut src, dst), &mut H1ReadHooks(&self.registry, &mut inner.pending_req_is_head, &mut inner.read.pending_trailer_id));
         if switched {
           inner.fallback_to_passthrough(&self.registry, self.req_trailers.is_some());
-        } else if inner.awaiting_response_done && matches!(inner.read.mode, ReadMode::Framing(H1Phase::Head)) {
-          inner.reset_write_head();
         }
       }
     });

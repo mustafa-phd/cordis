@@ -133,6 +133,9 @@ pub(super) async fn execute_http_pipeline_with_snap(state: &Arc<ServerState>, sn
     snap.routes.named_index(),
     #[cfg(feature = "compression")]
     has_headers.then_some(state.request_decompression.as_ref()).flatten(),
+    state.config.tls.is_some(),
+    #[cfg(feature = "forwarded")]
+    state.trust_proxy.as_ref(),
   );
   let req_id_val = state.request_id_header.as_ref().and_then(|h| {
     has_headers

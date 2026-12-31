@@ -123,6 +123,8 @@ pub(super) struct ServerState {
   pub(super) config: ServerConfig,
   #[cfg(feature = "compression")]
   pub(super) request_decompression: Option<Arc<RequestDecompressionConfig>>,
+  #[cfg(feature = "forwarded")]
+  pub(super) trust_proxy: Option<Arc<crate::middleware::forwarded::TrustProxyMatcher>>,
   pub(super) request_id_header: Option<HeaderName>,
   pub(super) security_headers: Vec<(HeaderName, HeaderValue)>,
   pub(super) bound_port: u16,

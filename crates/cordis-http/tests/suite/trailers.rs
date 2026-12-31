@@ -75,6 +75,7 @@ async fn read_h1_request_with_trailers(sock: &mut TcpStream) -> (String, Vec<u8>
 
 #[tokio::test]
 async fn http1_chunked_request_and_response_trailers_roundtrip() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h1 trailer server");
   let port = listener.local_addr().unwrap().port();
   let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, Vec<(String, String)>)>();
@@ -152,6 +153,7 @@ async fn http1_chunked_request_and_response_trailers_roundtrip() {
 
 #[tokio::test]
 async fn http1_keepalive_chunked_response_trailers_no_cross_request_leak() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind keepalive server");
   let port = listener.local_addr().unwrap().port();
   let accepts = Arc::new(AtomicUsize::new(0));
@@ -183,6 +185,7 @@ async fn http1_keepalive_chunked_response_trailers_no_cross_request_leak() {
 #[cfg(feature = "compression")]
 #[tokio::test]
 async fn http1_gzip_chunked_response_preserves_trailers_across_decompression() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use flate2::Compression;
   use flate2::write::GzEncoder;
   use std::io::Write;
@@ -313,6 +316,7 @@ async fn read_h2_frame(sock: &mut TcpStream) -> (u8, u8, u32, Vec<u8>) {
 
 #[tokio::test]
 async fn http2_prior_knowledge_request_and_response_trailers_roundtrip() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h2c server");
   let port = listener.local_addr().unwrap().port();
   let (captured_tx, captured_rx) = oneshot::channel::<(Vec<u8>, Vec<(String, String)>)>();
@@ -401,6 +405,7 @@ async fn http2_prior_knowledge_request_and_response_trailers_roundtrip() {
 
 #[tokio::test]
 async fn spoofed_internal_trailer_header_cannot_steal_concurrent_victim_trailers() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use tokio::sync::Notify;
 
   const SPOOF_IDS: [&str; 3] = ["1", "00000000000000000000000000000001", "00000000000000000000000000000002"];
@@ -535,6 +540,7 @@ async fn spoofed_internal_trailer_header_cannot_steal_concurrent_victim_trailers
 
 #[tokio::test]
 async fn dropped_streaming_trailers_propagate_transport_error_and_clean_eof_returns_none() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{AbortController, HttpErrorCode};
   use futures_util::StreamExt;
   use tokio::sync::Notify;
@@ -655,6 +661,7 @@ async fn dropped_streaming_trailers_propagate_transport_error_and_clean_eof_retu
 
 #[tokio::test]
 async fn http10_gating_and_malformed_or_aborted_chunked_responses_reclaim_trailer_registry() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{NtexHttpTransport, NtexTransportConfig};
 
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind leak test server");
@@ -740,6 +747,7 @@ async fn http10_gating_and_malformed_or_aborted_chunked_responses_reclaim_traile
 
 #[tokio::test]
 async fn h1_wire_64kib_one_byte_chunks_and_1xx_head_and_proxy_origin_rewrite() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::ProxyConfig;
 
   const PAYLOAD_LEN: usize = 64 * 1024;
@@ -833,6 +841,7 @@ async fn h1_wire_64kib_one_byte_chunks_and_1xx_head_and_proxy_origin_rewrite() {
 
 #[tokio::test]
 async fn h2_streaming_request_trailers_and_h1_passthrough_sync() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   // 1. HTTP/2 streaming request with trailers: DATA frames must never carry END_STREAM before trailer HEADERS.
   let h2_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h2 stream trailer server");
   let h2_port = h2_listener.local_addr().unwrap().port();
@@ -917,6 +926,7 @@ async fn h2_streaming_request_trailers_and_h1_passthrough_sync() {
 
 #[tokio::test]
 async fn single_read_chunked_fast_path_inline_trailers_spoof_and_slab_reuse() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{NtexHttpTransport, NtexTransportConfig};
   use tokio::sync::Notify;
 
@@ -1052,6 +1062,7 @@ async fn single_read_chunked_fast_path_inline_trailers_spoof_and_slab_reuse() {
 
 #[tokio::test]
 async fn capture_trailers_false_bypasses_h1_wire_while_preserving_anti_spoof_req_trailers_and_h2() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{NtexHttpTransport, NtexTransportConfig};
 
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gated h1 server");
