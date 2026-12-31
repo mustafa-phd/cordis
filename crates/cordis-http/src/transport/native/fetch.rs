@@ -164,7 +164,8 @@ pub(super) async fn execute_fetch(
     let key_target =
       init.proxy.as_ref().map(|p| PoolTarget { is_https, scheme: p.scheme, host: AsciiStr(p.host.as_str()), port: p.port, addrs: resolved_proxy_addrs.as_deref(), auth_digest: p.auth_digest() });
     let shared_pool_key = ClientPoolKeyRef { base, target: key_target, isolation: None, unix_socket: init.unix_socket.as_deref() };
-    let proxy_auth = init.proxy.as_ref().filter(|p| !is_https && !p.is_socks() && !init.headers.as_ntex().contains_key(&PROXY_AUTHORIZATION)).and_then(|p| p.authorization.as_deref());
+    let proxy_auth =
+      init.proxy.as_ref().filter(|p| !is_https && !p.is_socks() && !init.headers.as_ntex().contains_key(&PROXY_AUTHORIZATION)).and_then(|p| p.authorization.as_deref().map(String::as_str));
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
     let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !wants_close && !is_https;
     let (target_host, target_port) = (url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }));

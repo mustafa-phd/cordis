@@ -6,7 +6,7 @@ use ntex::http::header::{ACCEPT_ENCODING, HeaderName, HeaderValue, SET_COOKIE};
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
-use std::{borrow::Cow, collections::HashMap, sync::Arc, sync::LazyLock};
+use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc, sync::LazyLock};
 #[cfg(feature = "compression")]
 const AUTO_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
 #[cfg(not(feature = "compression"))]
@@ -44,9 +44,45 @@ type HeaderMapInner = ntex::http::HeaderMap;
 #[cfg(target_arch = "wasm32")]
 type HeaderMapInner = HashMap<String, Vec<String>>;
 static EMPTY_HEADERS: LazyLock<Arc<HeaderMapInner>> = LazyLock::new(|| Arc::new(HeaderMapInner::default()));
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn is_sensitive_header_name(name: &str) -> bool {
+  let b = name.as_bytes();
+  bail_if!(b.is_empty() || b.len() > 32, false);
+  let mut buf = [0u8; 32];
+  buf.iter_mut().zip(b).for_each(|(d, &s)| *d = s.to_ascii_lowercase());
+  matches!(
+    &buf[..b.len()],
+    b"authorization"
+      | b"proxy-authorization"
+      | b"cookie"
+      | b"set-cookie"
+      | b"x-api-key"
+      | b"api-key"
+      | b"x-auth-token"
+      | b"x-access-token"
+      | b"x-csrf-token"
+      | b"x-xsrf-token"
+      | b"x-session-token"
+      | b"x-secret-key"
+      | b"x-secret"
+      | b"proxy-authenticate"
+      | b"www-authenticate"
+      | b"x-amz-security-token"
+      | b"x-goog-api-key"
+  )
+}
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpHeaders {
   map: Arc<HeaderMapInner>,
+}
+impl fmt::Debug for HttpHeaders {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut map = f.debug_map();
+    for (k, v) in self.iter() {
+      let display_v = if is_sensitive_header_name(k) { "[REDACTED]" } else { v };
+      map.entry(&k, &display_v);
+    }
+    map.finish()
+  }
 }
 impl Default for HttpHeaders {
   fn default() -> Self {
@@ -261,11 +297,20 @@ impl HttpHeaders {
     (!self.map.keys().all(|k| keep(k.as_str()))).then(|| Arc::make_mut(&mut self.map).retain(|k, _| keep(k.as_str())));
   }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HeaderPatchOp {
   Set(String),
   Append(String),
   Omit,
+}
+impl fmt::Debug for HeaderPatchOp {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Set(_) => f.debug_tuple("Set").field(&"[REDACTED]").finish(),
+      Self::Append(_) => f.debug_tuple("Append").field(&"[REDACTED]").finish(),
+      Self::Omit => f.write_str("Omit"),
+    }
+  }
 }
 pub(crate) const INVALID_BASIC_AUTH_SENTINEL: &str = "\0basic-auth-username-colon";
 #[inline]
@@ -277,14 +322,13 @@ fn check_patch_op(k: &str, op: &HeaderPatchOp) -> (Option<&'static str>, bool) {
   (None, touches)
 }
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum CompiledPatchOp {
   Set(HeaderName, HeaderValue),
   Append(HeaderName, HeaderValue),
   Omit(HeaderName),
 }
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug)]
 struct CompiledPatch {
   ops: Vec<CompiledPatchOp>,
   validation_err: Option<(String, &'static str)>,
@@ -293,7 +337,6 @@ struct CompiledPatch {
   prebaked: Option<Arc<HeaderMapInner>>,
   omitted_keys: Vec<HeaderName>,
 }
-#[derive(Debug)]
 struct HeaderPatchInner {
   ops: Vec<(String, HeaderPatchOp)>,
   #[cfg(not(target_arch = "wasm32"))]
@@ -312,9 +355,30 @@ impl HeaderPatchInner {
     Self { ops }
   }
 }
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct HeaderPatch {
   inner: Option<Arc<HeaderPatchInner>>,
+}
+impl fmt::Debug for HeaderPatch {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    struct DebugOp<'a>(&'a HeaderPatchOp, bool);
+    impl fmt::Debug for DebugOp<'_> {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.0, self.1) {
+          (HeaderPatchOp::Set(_), true) => f.debug_tuple("Set").field(&"[REDACTED]").finish(),
+          (HeaderPatchOp::Append(_), true) => f.debug_tuple("Append").field(&"[REDACTED]").finish(),
+          (HeaderPatchOp::Set(v), false) => f.debug_tuple("Set").field(v).finish(),
+          (HeaderPatchOp::Append(v), false) => f.debug_tuple("Append").field(v).finish(),
+          (HeaderPatchOp::Omit, _) => f.write_str("Omit"),
+        }
+      }
+    }
+    let mut list = f.debug_list();
+    for (k, op) in self.entries() {
+      list.entry(&(k.as_str(), DebugOp(op, is_sensitive_header_name(k))));
+    }
+    list.finish()
+  }
 }
 impl PartialEq for HeaderPatch {
   fn eq(&self, other: &Self) -> bool {

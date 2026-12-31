@@ -1710,3 +1710,135 @@ async fn retry_budget_shard_overflow_eviction_and_port_isolation() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[test]
+fn debug_redacts_credentials_in_config_redirect_hop_headers_and_patches() {
+  use cordis_http::{HeaderPatch, HeaderPatchOp, HttpConfig, HttpHeaders, RedirectHop, ResolvedProxy, sanitize_url};
+  use url::Url;
+  use zeroize::Zeroizing;
+
+  // 1. HttpConfig::fmt sanitizes base_url (userinfo + sensitive query params)
+  let cfg = HttpConfig::new().base_url("https://alice:top-secret-pw@api.example.com:8443/v1?api_key=sk_live_999&token=tok_abc&page=2#sec");
+  let cfg_dbg = format!("{cfg:?}");
+  for secret in ["alice", "top-secret-pw", "sk_live_999", "tok_abc"] {
+    assert!(!cfg_dbg.contains(secret), "HttpConfig Debug leaked {secret:?}: {cfg_dbg}");
+  }
+  assert!(cfg_dbg.contains("https://api.example.com:8443/v1?api_key=[REDACTED]&token=[REDACTED]&page=2#sec"), "unexpected HttpConfig Debug: {cfg_dbg}");
+  assert_eq!(sanitize_url("https://api.example.com/v1?API_KEY=sec123&safe=ok"), "https://api.example.com/v1?API_KEY=[REDACTED]&safe=ok");
+
+  // 2. HttpHeaders manual Debug redacts sensitive headers while preserving non-sensitive ones
+  let mut headers = HttpHeaders::new();
+  headers.set("Authorization", "Bearer hdr-bearer-secret");
+  headers.set("Proxy-Authorization", "Basic cHJveHktc2VjcmV0");
+  headers.set("Cookie", "sid=cookie-secret-val");
+  headers.set("Set-Cookie", "sid=set-cookie-secret; HttpOnly");
+  headers.set("X-Api-Key", "x-api-key-secret");
+  headers.set("X-Auth-Token", "x-auth-token-secret");
+  headers.set("Content-Type", "application/json");
+  headers.set("X-Request-Id", "req-42");
+  let hdr_dbg = format!("{headers:?}");
+  for secret in ["hdr-bearer-secret", "cHJveHktc2VjcmV0", "cookie-secret-val", "set-cookie-secret", "x-api-key-secret", "x-auth-token-secret"] {
+    assert!(!hdr_dbg.contains(secret), "HttpHeaders Debug leaked {secret:?}: {hdr_dbg}");
+  }
+  assert!(hdr_dbg.contains("[REDACTED]"), "HttpHeaders Debug missing [REDACTED]: {hdr_dbg}");
+  assert!(hdr_dbg.contains("application/json") && hdr_dbg.contains("req-42"), "HttpHeaders Debug dropped non-sensitive values: {hdr_dbg}");
+
+  // 3. RedirectHop manual Debug sanitizes from/to/previous URLs and redacts headers
+  let hop = RedirectHop {
+    status: 302,
+    hop: 1,
+    from: Url::parse("https://u1:p1@a.example.com/start?password=hop-from-secret&safe=1").unwrap(),
+    to: Url::parse("https://u2:p2@b.example.com/next?access_token=hop-to-secret&page=3").unwrap(),
+    previous: vec![Url::parse("https://u0:p0@init.example.com/?client_secret=hop-prev-secret&ok=yes").unwrap()],
+    headers: headers.clone(),
+  };
+  let hop_dbg = format!("{hop:?}");
+  for secret in ["u1", "p1", "hop-from-secret", "u2", "p2", "hop-to-secret", "u0", "p0", "hop-prev-secret", "hdr-bearer-secret", "cookie-secret-val", "x-api-key-secret"] {
+    assert!(!hop_dbg.contains(secret), "RedirectHop Debug leaked {secret:?}: {hop_dbg}");
+  }
+  assert!(hop_dbg.contains("safe=1") && hop_dbg.contains("page=3") && hop_dbg.contains("ok=yes") && hop_dbg.contains("application/json"), "RedirectHop Debug dropped non-sensitive fields: {hop_dbg}");
+
+  // 4. HeaderPatchOp manual Debug redacts Set/Append values and preserves Omit
+  let op_set = HeaderPatchOp::Set("Bearer standalone-op-secret".into());
+  let op_app = HeaderPatchOp::Append("sid=standalone-append-secret".into());
+  let op_omit = HeaderPatchOp::Omit;
+  let (set_dbg, app_dbg, omit_dbg) = (format!("{op_set:?}"), format!("{op_app:?}"), format!("{op_omit:?}"));
+  assert!(!set_dbg.contains("standalone-op-secret") && set_dbg.contains("[REDACTED]"), "HeaderPatchOp::Set leaked: {set_dbg}");
+  assert!(!app_dbg.contains("standalone-append-secret") && app_dbg.contains("[REDACTED]"), "HeaderPatchOp::Append leaked: {app_dbg}");
+  assert_eq!(omit_dbg, "Omit");
+
+  // 5. HeaderPatch manual Debug redacts sensitive header values and preserves non-sensitive ones
+  let patch = HeaderPatch::new()
+    .set("Authorization", "Bearer patch-auth-secret")
+    .append("Cookie", "sid=patch-cookie-secret")
+    .set("Proxy-Authorization", "Basic cGF0Y2gtcHJveHk=")
+    .set("Set-Cookie", "sid=patch-set-cookie")
+    .set("X-Api-Key", "patch-api-key-secret")
+    .set("Accept", "text/plain")
+    .append("X-Multi", "multi-ok")
+    .omit("X-Removed");
+  let patch_dbg = format!("{patch:?}");
+  for secret in ["patch-auth-secret", "patch-cookie-secret", "cGF0Y2gtcHJveHk=", "patch-set-cookie", "patch-api-key-secret"] {
+    assert!(!patch_dbg.contains(secret), "HeaderPatch Debug leaked {secret:?}: {patch_dbg}");
+  }
+  assert!(patch_dbg.contains("[REDACTED]") && patch_dbg.contains("text/plain") && patch_dbg.contains("multi-ok") && patch_dbg.contains("Omit"), "HeaderPatch Debug unexpected output: {patch_dbg}");
+
+  // 6. ResolvedProxy wraps authorization in Zeroizing<String> and redacts HTTP & SOCKS credentials in Debug
+  let mut http_proxy = ResolvedProxy::from_url("http://proxyuser:proxypass@proxy.example:8080").unwrap();
+  let auth_ref: &Option<Zeroizing<String>> = &http_proxy.authorization;
+  assert!(auth_ref.as_deref().is_some_and(|a| a.starts_with("Basic ")));
+  let http_proxy_dbg = format!("{http_proxy:?}");
+  assert!(!http_proxy_dbg.contains("proxyuser") && !http_proxy_dbg.contains("proxypass") && !http_proxy_dbg.contains("Basic ") && http_proxy_dbg.contains("[REDACTED]"));
+  http_proxy.zeroize();
+  assert!(http_proxy.authorization.is_none() && http_proxy.auth_digest().is_none());
+
+  let mut socks_proxy = ResolvedProxy::from_url("socks5h://socksuser:sockspass@proxy.example:1080").unwrap();
+  assert!(socks_proxy.authorization.is_none() && socks_proxy.auth_digest().is_some());
+  let socks_proxy_dbg = format!("{socks_proxy:?}");
+  assert!(!socks_proxy_dbg.contains("socksuser") && !socks_proxy_dbg.contains("sockspass") && socks_proxy_dbg.contains("[REDACTED]"));
+  socks_proxy.zeroize();
+  assert!(socks_proxy.auth_digest().is_none());
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+#[test]
+fn tls_native_root_load_error_propagates_across_all_root_combinations() {
+  use cordis_http::{HttpErrorCode, HttpTlsConfig, build_rustls_client_config};
+
+  if std::env::var_os("CORDIS_TEST_NATIVE_ROOTS_CHILD").is_some() {
+    let custom_pem = crate::common::tls_pki::TEST_CA_CERT_PEM.as_bytes().to_vec();
+    let cases = [
+      ("native-only", HttpTlsConfig::new().with_webpki_roots(false).with_native_roots(true)),
+      ("native+webpki", HttpTlsConfig::new().with_webpki_roots(true).with_native_roots(true)),
+      ("native+custom-ca", HttpTlsConfig::new().with_webpki_roots(false).with_native_roots(true).with_custom_ca_pem(custom_pem.clone())),
+      ("native+webpki+custom-ca", HttpTlsConfig::new().with_webpki_roots(true).with_native_roots(true).with_custom_ca_pem(custom_pem)),
+    ];
+    for (label, cfg) in cases {
+      let err = build_rustls_client_config(&cfg, vec![b"http/1.1".to_vec()]).expect_err(&format!("{label} must fail when native roots cannot be loaded"));
+      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "{label} wrong error code: {err}");
+      assert!(err.message().contains("failed to load native root certificates"), "{label} unexpected error message: {}", err.message());
+    }
+    // Webpki-only must still succeed even when native root store is broken.
+    let webpki_only = HttpTlsConfig::new().with_webpki_roots(true).with_native_roots(false);
+    build_rustls_client_config(&webpki_only, vec![b"http/1.1".to_vec()]).expect("webpki-only must not fail when native roots are unavailable");
+    return;
+  }
+
+  let exe = std::env::current_exe().expect("current_exe");
+  let output = std::process::Command::new(exe)
+    .arg("--exact")
+    .arg("insights_regression::tls_native_root_load_error_propagates_across_all_root_combinations")
+    .arg("--nocapture")
+    .env("CORDIS_TEST_NATIVE_ROOTS_CHILD", "1")
+    .env("SSL_CERT_FILE", "/nonexistent/cordis-missing-native-ca.pem")
+    .env("SSL_CERT_DIR", "/nonexistent/cordis-missing-native-ca-dir")
+    .output()
+    .expect("spawn child test process");
+  assert!(
+    output.status.success(),
+    "native roots child test failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+    output.status,
+    String::from_utf8_lossy(&output.stdout),
+    String::from_utf8_lossy(&output.stderr)
+  );
+}

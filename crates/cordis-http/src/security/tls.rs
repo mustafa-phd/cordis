@@ -460,24 +460,27 @@ mod native {
     static COMBINED_ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
     let ce = |m: &str, e: &dyn std::fmt::Display| HttpError::config_error(format!("{m}: {e}"));
     let no_custom = tls.custom_ca_certs_pem.is_empty() && tls.custom_ca_certs_der.is_empty();
-    let roots = match (tls.use_webpki_roots, tls.use_native_roots, no_custom) {
-      (true, false, true) => Arc::clone(&ROOTS),
-      (false, true, true) => {
-        let native = cached_native_roots();
-        if let Some(err) = &native.first_error {
-          return Err(HttpError::config_error(format!("failed to load native root certificates: {err}")));
-        }
-        Arc::clone(&native.store)
+    let native_roots = if tls.use_native_roots {
+      let native = cached_native_roots();
+      if let Some(err) = &native.first_error {
+        return Err(HttpError::config_error(format!("failed to load native root certificates: {err}")));
       }
-      (true, true, true) => Arc::clone(COMBINED_ROOTS.get_or_init(|| {
+      Some(&native.store)
+    } else {
+      None
+    };
+    let roots = match (tls.use_webpki_roots, native_roots, no_custom) {
+      (true, None, true) => Arc::clone(&ROOTS),
+      (false, Some(native), true) => Arc::clone(native),
+      (true, Some(native), true) => Arc::clone(COMBINED_ROOTS.get_or_init(|| {
         let mut r = (**ROOTS).clone();
-        r.roots.extend(cached_native_roots().store.roots.iter().cloned());
+        r.roots.extend(native.roots.iter().cloned());
         Arc::new(r)
       })),
-      _ => {
-        let mut r = if tls.use_webpki_roots { (**ROOTS).clone() } else { RootCertStore::empty() };
-        if tls.use_native_roots {
-          r.roots.extend(cached_native_roots().store.roots.iter().cloned());
+      (use_webpki, native, _) => {
+        let mut r = if use_webpki { (**ROOTS).clone() } else { RootCertStore::empty() };
+        if let Some(native) = native {
+          r.roots.extend(native.roots.iter().cloned());
         }
         tls.custom_ca_certs_pem.iter().try_for_each(|p| parse_pem_certs(p)?.into_iter().try_for_each(|c| r.add(c).map_err(|e| ce("invalid CA cert", &e))))?;
         tls.custom_ca_certs_der.iter().try_for_each(|d| r.add(CertificateDer::from(d.clone())).map_err(|e| ce("invalid CA DER", &e)))?;

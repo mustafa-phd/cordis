@@ -1,6 +1,9 @@
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 use crate::security::cached_http_rustls_client_config;
-use crate::{body::RequestBody, error::ConfigValidationError, error::HttpError, headers::HeaderPatch, headers::HttpHeaders, proxy::CompiledProxy, proxy::ProxyConfig, proxy::encode_basic_auth};
+use crate::{
+  body::RequestBody, error::ConfigValidationError, error::HttpError, headers::HeaderPatch, headers::HttpHeaders, proxy::CompiledProxy, proxy::ProxyConfig, proxy::encode_basic_auth,
+  url::sanitize_parsed_url, url::sanitize_url,
+};
 use crate::{retry::RetryConfig, retry::validate_retry_config, security::ClientIdentity, security::DnsResolver, security::HttpTlsConfig, security::SharedDnsResolver};
 use cordis_core::AbortSignal;
 use serde::{Deserialize, Serialize};
@@ -51,7 +54,7 @@ impl TcpKeepaliveConfig {
     self
   }
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RedirectHop {
   pub status: u16,
   pub hop: usize,
@@ -59,6 +62,28 @@ pub struct RedirectHop {
   pub to: Url,
   pub previous: Vec<Url>,
   pub headers: HttpHeaders,
+}
+impl fmt::Debug for RedirectHop {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    struct SanitizedUrls<'a>(&'a [Url]);
+    impl fmt::Debug for SanitizedUrls<'_> {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        for u in self.0 {
+          list.entry(&sanitize_parsed_url(u));
+        }
+        list.finish()
+      }
+    }
+    f.debug_struct("RedirectHop")
+      .field("status", &self.status)
+      .field("hop", &self.hop)
+      .field("from", &sanitize_parsed_url(&self.from))
+      .field("to", &sanitize_parsed_url(&self.to))
+      .field("previous", &SanitizedUrls(&self.previous))
+      .field("headers", &self.headers)
+      .finish()
+  }
 }
 #[derive(Debug, Clone, Default)]
 pub struct RedirectAction {
@@ -141,7 +166,7 @@ pub struct HttpConfig {
 impl fmt::Debug for HttpConfig {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("HttpConfig")
-      .field("base_url", &self.base_url)
+      .field("base_url", &self.base_url.as_deref().map(sanitize_url))
       .field("timeout", &self.timeout)
       .field("tls", &self.tls)
       .field("proxy", &self.proxy)
