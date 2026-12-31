@@ -466,15 +466,25 @@ impl Response {
 }
 
 #[cfg(feature = "ssr")]
+impl cordis_ssr::SsrHeaderSink for HttpResponseData {
+  fn set_status(&mut self, status: u16) {
+    self.set_status(status);
+  }
+  fn has_header(&self, name: &str) -> bool {
+    self.headers.has(name)
+  }
+  fn set_header(&mut self, name: &str, value: &str) {
+    self.headers.set_sanitized(name, value);
+  }
+  fn append_header(&mut self, name: &str, value: &str) {
+    self.headers.append_sanitized(name, value);
+  }
+}
+
+#[cfg(feature = "ssr")]
 impl Response {
   fn apply_ssr_options_inner(d: &mut HttpResponseData, opts: &cordis_ssr::RenderOptions) {
-    let data = std::cell::RefCell::new(d);
-    opts.apply_response_headers(
-      |s| data.borrow_mut().set_status(s),
-      |k| data.borrow().headers.has(k),
-      |k, v| data.borrow_mut().headers.set_sanitized(k, v),
-      |k, v| data.borrow_mut().headers.append_sanitized(k, v),
-    );
+    opts.apply_response_headers_to(d);
   }
 
   pub fn set_html_with_options(&self, html: impl Into<String>, opts: &cordis_ssr::RenderOptions) -> &Self {

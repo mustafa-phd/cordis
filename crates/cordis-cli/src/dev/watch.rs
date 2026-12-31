@@ -1,26 +1,64 @@
 use super::*;
 
+#[cfg(all(feature = "hmr", feature = "server"))]
+type MountedHmrRoutes = Arc<std::sync::Mutex<Option<(u64, Vec<Arc<cordis_server::HttpRoute>>)>>>;
 #[cfg(feature = "hmr")]
 #[derive(Clone)]
 pub(super) struct HmrSyncCtx {
   pub(super) hmr: WasmHmr,
+  ctrl: HmrHttpControl,
+  rt_ctx: cordis_core::Context,
   include: Include,
   fs: Fs,
   cfg_dir: PathBuf,
   #[cfg(feature = "template")]
   tpl_services: crate::runtime::TemplateServiceRegistry,
+  #[cfg(feature = "server")]
+  mounted_server_routes: MountedHmrRoutes,
 }
 #[cfg(feature = "hmr")]
 impl HmrSyncCtx {
-  pub(super) fn new(hmr: WasmHmr, rt: &NativeRuntime, fs: Fs, cfg_dir: PathBuf) -> Self {
+  pub(super) fn new(hmr: WasmHmr, ctrl: HmrHttpControl, rt: &NativeRuntime, fs: Fs, cfg_dir: PathBuf) -> Self {
     Self {
       hmr,
+      ctrl,
+      rt_ctx: rt.ctx().clone(),
       include: rt.include().clone(),
       fs,
       cfg_dir,
       #[cfg(feature = "template")]
       tpl_services: rt.template_services().clone(),
+      #[cfg(feature = "server")]
+      mounted_server_routes: Arc::new(std::sync::Mutex::new(None)),
     }
+  }
+  pub(super) fn dispose(&self) {
+    #[cfg(feature = "server")]
+    {
+      let _ = lock(&self.mounted_server_routes).take();
+    }
+  }
+  fn sync_dev_server_hmr_routes(&self) {
+    #[cfg(feature = "server")]
+    {
+      let provider_id = self.rt_ctx.service_provider("std:server").map(|f| f.id());
+      let Some(provider_id) = provider_id else {
+        let _ = lock(&self.mounted_server_routes).take();
+        return;
+      };
+      let mut guard = lock(&self.mounted_server_routes);
+      if guard.as_ref().is_some_and(|(id, _)| *id == provider_id) {
+        return;
+      }
+      *guard = None;
+      if let Some(server) = self.rt_ctx.get_named::<cordis_server::Server>("std:server")
+        && let Ok(routes) = self.ctrl.mount_client_routes(&self.rt_ctx, &server)
+      {
+        *guard = Some((provider_id, routes));
+      }
+    }
+    #[cfg(not(feature = "server"))]
+    let _ = (&self.ctrl, &self.rt_ctx);
   }
   fn extra_dirs(&self) -> Vec<PathBuf> {
     #[cfg(feature = "template")]
@@ -33,6 +71,7 @@ impl HmrSyncCtx {
     }
   }
   pub(super) async fn sync(&self) {
+    self.sync_dev_server_hmr_routes();
     sync_hmr_wasm_plugins_async(&self.hmr, &self.include, &self.fs, &self.extra_dirs()).await;
   }
   pub(super) async fn sync_and_reload(&self, paths: &[String], output: CliOutputOptions) {

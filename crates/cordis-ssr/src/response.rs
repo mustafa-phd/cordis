@@ -411,17 +411,17 @@ impl ResponseMeta {
   pub fn append_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
     self.push_header(name.into(), value.into(), false)
   }
-  fn apply_and_seal(&self, mut set_status: impl FnMut(u16), mut set_header: impl FnMut(&str, &str), mut append_header: impl FnMut(&str, &str)) {
+  fn apply_and_seal(&self, sink: &mut (impl SsrHeaderSink + ?Sized)) {
     let mut g = lock(&self.0.state);
     if let Some(status) = g.status {
-      set_status(status);
+      sink.set_status(status);
     }
     if g.count > 0 {
       for entry in g.sorted_entries() {
         if entry.replace {
-          set_header(&entry.name, &entry.value);
+          sink.set_header(&entry.name, &entry.value);
         } else {
-          append_header(&entry.name, &entry.value);
+          sink.append_header(&entry.name, &entry.value);
         }
       }
     }
@@ -722,6 +722,12 @@ macro_rules! opt_builders {
     $( #[inline] pub fn $m(&self $(, $a: $at )*) { if let Some(cb) = &self.$f { cb($( $a ),*); } } )*
   };
 }
+pub trait SsrHeaderSink {
+  fn set_status(&mut self, status: u16);
+  fn has_header(&self, name: &str) -> bool;
+  fn set_header(&mut self, name: &str, value: &str);
+  fn append_header(&mut self, name: &str, value: &str);
+}
 impl RenderOptions {
   pub fn new() -> Self {
     Self::default()
@@ -817,9 +823,9 @@ impl RenderOptions {
   pub fn for_request(&self) -> Self {
     self.try_for_request().unwrap_or_else(|_| Self { response: ResponseMeta::new(), nonce: None, ..self.clone() })
   }
-  pub fn apply_response_headers(&self, set_status: impl FnMut(u16), mut has_header: impl FnMut(&str) -> bool, mut set_header: impl FnMut(&str, &str), mut append_header: impl FnMut(&str, &str)) {
-    self.response.apply_and_seal(set_status, &mut set_header, &mut append_header);
-    if !has_header("content-security-policy") {
+  pub fn apply_response_headers_to(&self, sink: &mut (impl SsrHeaderSink + ?Sized)) {
+    self.response.apply_and_seal(sink);
+    if !sink.has_header("content-security-policy") {
       if let Some(nonce) = self.nonce.as_deref().filter(|n| is_valid_csp_nonce(n)) {
         const PRE: &[u8] = b"script-src 'nonce-";
         const SUF: &[u8] = b"' 'strict-dynamic'; object-src 'none'; base-uri 'none'";
@@ -830,19 +836,38 @@ impl RenderOptions {
           stack[PRE.len()..PRE.len() + nonce.len()].copy_from_slice(nonce.as_bytes());
           stack[PRE.len() + nonce.len()..total].copy_from_slice(SUF);
           if let Ok(csp) = core::str::from_utf8(&stack[..total]) {
-            set_header("content-security-policy", csp);
+            sink.set_header("content-security-policy", csp);
           }
         } else {
-          set_header("content-security-policy", &format!("script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'"));
+          sink.set_header("content-security-policy", &format!("script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'"));
         }
       } else if self.nonce_policy == NoncePolicy::PerRequest {
-        set_header("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'");
+        sink.set_header("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'");
       }
     }
-    [("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")]
-      .into_iter()
-      .filter(|(k, _)| !has_header(k))
-      .for_each(|(k, v)| set_header(k, v));
+    for (k, v) in [("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")] {
+      if !sink.has_header(k) {
+        sink.set_header(k, v);
+      }
+    }
+  }
+  pub fn apply_response_headers(&self, set_status: impl FnMut(u16), has_header: impl FnMut(&str) -> bool, set_header: impl FnMut(&str, &str), append_header: impl FnMut(&str, &str)) {
+    struct ClosureSink<S, H, T, A>(S, core::cell::RefCell<H>, T, A);
+    impl<S: FnMut(u16), H: FnMut(&str) -> bool, T: FnMut(&str, &str), A: FnMut(&str, &str)> SsrHeaderSink for ClosureSink<S, H, T, A> {
+      fn set_status(&mut self, status: u16) {
+        (self.0)(status);
+      }
+      fn has_header(&self, name: &str) -> bool {
+        (self.1.borrow_mut())(name)
+      }
+      fn set_header(&mut self, name: &str, value: &str) {
+        (self.2)(name, value);
+      }
+      fn append_header(&mut self, name: &str, value: &str) {
+        (self.3)(name, value);
+      }
+    }
+    self.apply_response_headers_to(&mut ClosureSink(set_status, core::cell::RefCell::new(has_header), set_header, append_header));
   }
   #[inline]
   pub fn try_resolve_nonce(&self) -> Result<Option<String>, SsrError> {

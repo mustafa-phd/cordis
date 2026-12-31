@@ -55,6 +55,17 @@ impl HmrHttpControl {
       }),
     )
   }
+  pub fn mount_client_routes(&self, ctx: &Context, server: &Server) -> Result<Vec<Arc<cordis_server::HttpRoute>>, ServerError> {
+    let mut routes = Vec::with_capacity(3);
+    for (method, path) in [("GET", HMR_CLIENT_ROUTE), ("HEAD", HMR_CLIENT_ROUTE), ("GET", HMR_EVENTS_ROUTE)] {
+      let ctrl = self.clone();
+      routes.push(server.on(ctx, method, path, move |req, res| {
+        let ctrl = ctrl.clone();
+        async move { ctrl.handle_request(&req, &res).await }
+      })?);
+    }
+    Ok(routes)
+  }
   fn has_bearer(&self, req: &Request) -> bool {
     Self::single_hdr(req, "authorization", 4096).is_some_and(|raw| {
       let s = raw.trim();

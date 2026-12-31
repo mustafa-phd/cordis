@@ -177,12 +177,12 @@ pub fn predecrypt_signing_keys(cli_key_path: Option<&Path>, cli_key: Option<Arc<
   }
   Ok(cache)
 }
-pub(crate) fn resolve_specs_sync(path: &str, opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)]) -> BuildResult<Vec<ResolvedPluginBuild>> {
+fn resolve_specs_sync(path: &str, opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)]) -> BuildResult<Vec<ResolvedPluginBuild>> {
   let p = Path::new(path);
   let resolved = resolve_config_sync(p, env, env_prefix, config_overrides).map_err(bmsg)?;
   resolve_plugin_builds(parent_dir_or_dot(p), &extract_plugin_builds(&resolved.value)?, opts)
 }
-pub(crate) fn prepare_signing_keys_for_specs(opts: &BuildRunOptions, specs: &[ResolvedPluginBuild]) -> BuildResult<(Option<Arc<MlDsa65SecretKey>>, SignKeyCache)> {
+fn prepare_signing_keys_for_specs(opts: &BuildRunOptions, specs: &[ResolvedPluginBuild]) -> BuildResult<(Option<Arc<MlDsa65SecretKey>>, SignKeyCache)> {
   let cli_key_path = opts.sign_key.as_deref().map(resolve_cli_sign_key_path);
   let cli_key = cli_key_path.as_deref().map(|p| load_secret_key(p).map(Arc::new)).transpose().map_err(bmsg)?;
   let cache = predecrypt_signing_keys(cli_key_path.as_deref(), cli_key.clone(), specs)?;

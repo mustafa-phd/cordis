@@ -357,9 +357,6 @@ impl cordis_template::TemplateSlotResolver for SsrBridgeSlotResolver {
   fn has_provider_for(&self, slot_name: &str) -> bool {
     self.0.has_slot_provider(slot_name)
   }
-  fn has_head_hooks(&self) -> Option<bool> {
-    Some(self.0.head_hook_count() > 0)
-  }
   fn resolve_slot(&self, slot_name: &str, props: &[u8]) -> cordis_template::SlotFuture {
     let (br, name, props) = (self.0.clone(), slot_name.to_owned(), props.to_vec());
     Box::pin(async move { br.try_render_slot(&name, &props).await.map_err(|e| cordis_template::TemplateError::Render(format!("WASM slot provider `{name}` failed: {e}"))) })
@@ -370,11 +367,17 @@ fn provide_ssr_bridge(ctx: &Context) -> Result<(), CoreError> {
   let None = ctx.service_provider(cordis_package_wasm::wire::services::SERVICE_SSR) else { return Ok(()) };
   let (br, mut head) = (wasm_bridges::SsrBridge::new(), cordis_ssr::RenderHead::new());
   let (bridge_for_pred, hook_br) = (br.clone(), br.clone());
-  head.register_async_fn_when(
+  head.register_fallible_async_fn_when(
     move || bridge_for_pred.head_hook_count() > 0,
     move |info| {
       let (br, path, title) = (hook_br.clone(), info.path.clone(), info.title.clone());
-      async move { br.collect_head_elements(&path, &title).await.iter().map(|el| cordis_ssr::IntoHtml::into_html(wasm_bridges::ssr::SsrBridge::to_ssr_head_element(el))).collect() }
+      async move {
+        let (els, errs) = br.collect_head_elements_with_errors(&path, &title).await;
+        if let Some(first) = errs.into_iter().next() {
+          return Err(cordis_ssr::SsrError::from(format!("WASM {first}")));
+        }
+        Ok(els.into_iter().map(cordis_ssr::IntoHtml::into_html).collect())
+      }
     },
   );
   pn(ctx, "std:ssr", head)?;
@@ -448,9 +451,9 @@ fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Pat
   (ok_paths, errors)
 }
 pub fn register_builtin_components_with_wasm_loader(map: &ComponentMap, deps: BuiltinComponentDeps) {
-  register_builtin_components_internal(map, deps, None);
+  register_builtin_components_internal(map, deps, None, false);
 }
-fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinComponentDeps, port_fallback: Option<bool>) {
+fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinComponentDeps, port_fallback: Option<bool>, inject_hmr_client: bool) {
   let (fs, logger, base_dir, env_map, route_registry, allow_loopback_http, wasm_loader, env_reload) =
     (deps.fs, deps.logger, deps.base_dir, deps.env_map, deps.route_registry, deps.allow_loopback_http, deps.wasm_loader, deps.env_reload);
   #[cfg(feature = "template")]
@@ -540,7 +543,10 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
     reg_async(map, "@cordisjs/template", move |ctx, decl| {
       let (template_registry, tpl_base_dir, tpl_logger) = (template_registry.clone(), base_dir.clone(), tpl_logger.clone());
       async move {
-        let (cfg, parsed_dir, parsed_routes) = parse_template_plugin_config(&decl).map_err(|e| ce("@cordisjs/template config", e))?;
+        let (mut cfg, parsed_dir, parsed_routes) = parse_template_plugin_config(&decl).map_err(|e| ce("@cordisjs/template config", e))?;
+        if inject_hmr_client && !cfg.render_options.bootstrap_scripts.iter().any(|s| s == crate::HMR_CLIENT_ROUTE) {
+          cfg.render_options.bootstrap_scripts.push(crate::HMR_CLIENT_ROUTE.to_owned());
+        }
         let (max_src, max_art, svc) = (cfg.max_source_bytes, cfg.max_artifacts, Arc::new(cordis_template::TemplateService::with_config(cfg)));
         let (preload_dir, preloaded_paths, preload_errors) = if tpl_base_dir.is_some() || parsed_dir.is_some() {
           let svc_b = Arc::clone(&svc);
@@ -611,6 +617,8 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
     pn(&ctx, "std:hmr", hmr)?;
     Ok(sync_disposer(move || h.dispose()))
   });
+  #[cfg(not(feature = "template"))]
+  let _ = inject_hmr_client;
   #[cfg(not(feature = "hmr"))]
   let _ = wasm_loader;
 }
@@ -662,6 +670,7 @@ pub struct BootOptions<'a> {
   pub preloaded_env: Option<&'a CliEnvResult>,
   pub extra_trust_keys: &'a [MlDsa65PublicKey],
   pub port_fallback: Option<bool>,
+  pub inject_hmr_client: bool,
 }
 #[derive(Clone)]
 pub struct LiveEnvReader(LiveEnvMap);

@@ -10953,3 +10953,66 @@ async fn late_sealed_redirect_rejects_quoted_and_malformed_targets() {
     }
   }
 }
+
+#[tokio::test]
+async fn ssr_header_sink_and_fallible_async_head_hooks() {
+  use std::sync::{Arc, Mutex};
+
+  #[derive(Default)]
+  struct VecSink {
+    status: Option<u16>,
+    headers: Vec<(String, String)>,
+  }
+  impl SsrHeaderSink for VecSink {
+    fn set_status(&mut self, status: u16) {
+      self.status = Some(status);
+    }
+    fn has_header(&self, name: &str) -> bool {
+      self.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+    }
+    fn set_header(&mut self, name: &str, value: &str) {
+      self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+      self.headers.push((name.to_owned(), value.to_owned()));
+    }
+    fn append_header(&mut self, name: &str, value: &str) {
+      self.headers.push((name.to_owned(), value.to_owned()));
+    }
+  }
+
+  let meta = ResponseMeta::new();
+  meta.set_status(201);
+  meta.insert_header("x-custom", "yes");
+  meta.append_header("set-cookie", "a=1");
+  meta.append_header("set-cookie", "b=2");
+  let opts = RenderOptions::new().with_nonce("sinkNonce123").with_response_meta(meta.clone());
+  let mut sink = VecSink::default();
+  opts.apply_response_headers_to(&mut sink);
+  assert_eq!(sink.status, Some(201));
+  assert!(meta.is_sealed());
+  assert!(sink.headers.iter().any(|(k, v)| k == "content-security-policy" && v.contains("'nonce-sinkNonce123'")));
+  assert!(sink.headers.iter().any(|(k, v)| k == "content-type" && v == "text/html; charset=utf-8"));
+  assert_eq!(sink.headers.iter().filter(|(k, _)| k == "set-cookie").count(), 2);
+
+  let prepared = prepare_stream_with_options(h("p").text("ok"), RenderOptions::new().with_nonce("prepSink456")).await.expect("prepare");
+  let mut stream_sink = VecSink::default();
+  prepared.apply_response_headers_to(&mut stream_sink);
+  assert!(stream_sink.headers.iter().any(|(k, v)| k == "content-security-policy" && v.contains("'nonce-prepSink456'")));
+
+  let mut head = RenderHead::new();
+  head.register_fallible_async_fn(|_| async { Ok(vec![h("meta").attr("name", "healthy").attr("content", "1")]) });
+  head.register_fallible_async_fn_when(|| false, |_| async { Err(SsrError::from("inactive hook must not run")) });
+  head.register_fallible_async_fn_when(|| true, |_| async { Err(SsrError::from("boom head hook")) });
+
+  let info = PageInfo::new("/page", "Page");
+  let strict_err = head.collect_async_with_options(&info, &RenderOptions::new().with_error_mode(ErrorMode::Strict)).await.err().expect("strict mode must propagate fallible head hook error");
+  assert!(strict_err.to_string().contains("boom head hook"), "unexpected strict error: {strict_err}");
+
+  let seen_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+  let seen_cb = Arc::clone(&seen_errors);
+  let fallback_opts = RenderOptions::new().with_error_mode(ErrorMode::Fallback).with_on_error(move |err| {
+    seen_cb.lock().unwrap().push(err.to_string());
+  });
+  let nodes = head.collect_async_with_options(&info, &fallback_opts).await.expect("fallback mode must return healthy nodes");
+  assert_eq!(nodes.len(), 1);
+  assert!(seen_errors.lock().unwrap().iter().any(|m| m.contains("boom head hook")));
+}

@@ -3605,3 +3605,170 @@ crate::common::mt_test!(merge_component_inject_preserves_optional_deps_and_metad
   hmr.dispose();
   hmr_ctx.fiber().dispose().await.unwrap();
 });
+
+#[cfg(all(feature = "hmr", feature = "server", feature = "template"))]
+crate::common::mt_test!(dev_server_injects_hmr_client_script_and_streams_template_reload_events, async {
+  use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+  async fn raw_http_get(port: u16, path: &str, extra_headers: &str) -> (u16, String, String) {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{extra_headers}\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let raw = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let status = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    (status, head.to_owned(), body.to_owned())
+  }
+
+  let dir = TestProject::new("dev-hmr-script-inject");
+  let index_path = dir.write_file("views/index.cordis", "<!doctype html><html><head><title>Dev</title></head><body><h1>v1</h1></body></html>");
+  let free_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let app_port = free_listener.local_addr().unwrap().port();
+  drop(free_listener);
+  let cfg_path = dir.write_file(
+    "cordis.yml",
+    format!(
+      "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: {app_port}\n    workers: 1\n- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: views\n    routes:\n      - path: /\n        template: index.cordis\n"
+    ),
+  );
+
+  // 1. Production / non-dev NativeRuntime::boot does NOT inject /hmr/client.js.
+  {
+    let prod_cfg = WorkerConfig { base_url: Some(ps(dir.path())), path: ps(&cfg_path), env: no_env_opts(), allow_unsigned_wasm: true, ..Default::default() };
+    let prod_rt = crate::common::boot_runtime_with_env(&prod_cfg, &BTreeMap::new()).await;
+    let prod_port = prod_rt.ctx().get_named::<cordis_server::Server>("std:server").unwrap().port();
+    let (st, _, body) = raw_http_get(prod_port, "/", "").await;
+    assert_eq!(st, 200);
+    assert!(body.contains("<h1>v1</h1>") && !body.contains("/hmr/client.js"), "production boot must not inject HMR script: {body}");
+    prod_rt.shutdown().await;
+  }
+
+  // 2. cordis dev injects /hmr/client.js with valid CSP nonce and serves /hmr/client.js & /hmr/events on the same origin.
+  let dev_opts = DevOptions {
+    config: WorkerConfig { base_url: Some(ps(dir.path())), path: ps(&cfg_path), env: no_env_opts(), allow_unsigned_wasm: true, ..Default::default() },
+    env: no_env_opts(),
+    debounce_ms: 25,
+    hmr_port: 0,
+    strict_port: false,
+    no_hmr: false,
+    ..Default::default()
+  };
+  let env_res = cordis_cli::load_cli_env_for_config(&dev_opts.config.path, &dev_opts.config.env, Some(&BTreeMap::new())).unwrap();
+  let ((ready_tx, ready_rx), (stop_tx, stop_rx)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel());
+  let dev_task = tokio::spawn(async move {
+    run_dev(
+      dev_opts,
+      cordis_cli::DevExec { cli_env: Some(&env_res), output: cordis_cli::CliOutputOptions { quiet: true, ..Default::default() }, ready: Some(ready_tx), ..Default::default() },
+      async move {
+        let _ = stop_rx.await;
+      },
+    )
+    .await
+  });
+  tokio::time::timeout(Duration::from_secs(10), ready_rx).await.unwrap().unwrap();
+
+  let (st, head, body) = raw_http_get(app_port, "/", "").await;
+  assert_eq!(st, 200, "dev GET / failed:\n{head}\n{body}");
+  assert!(body.contains("<h1>v1</h1>"), "missing v1 body: {body}");
+  assert!(body.contains(r#"src="/hmr/client.js""#), "dev HTML must inject /hmr/client.js: {body}");
+  let csp_nonce =
+    head.lines().find(|l| l.to_ascii_lowercase().starts_with("content-security-policy:")).and_then(|l| l.split("'nonce-").nth(1)).and_then(|r| r.split('\'').next()).expect("CSP nonce header");
+  assert!(body.contains(&format!(r#"nonce="{csp_nonce}" src="/hmr/client.js""#)), "injected script must carry matching CSP nonce `{csp_nonce}`: {body}");
+
+  let (js_st, js_head, js_body) = raw_http_get(app_port, "/hmr/client.js", "").await;
+  assert_eq!(js_st, 200, "dev GET /hmr/client.js failed:\n{js_head}");
+  assert!(js_body.contains("__CORDIS_HMR_CLIENT__"));
+  let cookie_pair = js_head
+    .lines()
+    .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim()))
+    .and_then(|v| v.split(';').next())
+    .expect("HMR session cookie")
+    .to_owned();
+
+  let mut sse_stream = tokio::net::TcpStream::connect(("127.0.0.1", app_port)).await.unwrap();
+  let sse_req = format!("GET /hmr/events HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nAccept: text/event-stream\r\nCookie: {cookie_pair}\r\n\r\n");
+  sse_stream.write_all(sse_req.as_bytes()).await.unwrap();
+  let mut reader = BufReader::new(sse_stream);
+  let mut line = String::new();
+  loop {
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.unwrap().unwrap();
+    if line == "\r\n" || line == "\n" || line.is_empty() {
+      break;
+    }
+  }
+  let mut saw_connected = false;
+  while !saw_connected {
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await.unwrap().unwrap();
+    if line.starts_with("event: connected") {
+      saw_connected = true;
+    }
+  }
+
+  wr(&index_path, "<!doctype html><html><head><title>Dev</title></head><body><h1>v2</h1></body></html>");
+  let mut saw_full_reload = false;
+  while !saw_full_reload {
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)).await.unwrap().unwrap();
+    if line.starts_with("event: full-reload") {
+      saw_full_reload = true;
+    }
+  }
+
+  let (st2, _, body2) = raw_http_get(app_port, "/", "").await;
+  assert_eq!(st2, 200);
+  assert!(body2.contains("<h1>v2</h1>") && body2.contains(r#"src="/hmr/client.js""#), "updated dev HTML must keep /hmr/client.js: {body2}");
+
+  drop(reader);
+  let _ = stop_tx.send(());
+  assert_eq!(tokio::time::timeout(Duration::from_secs(10), dev_task).await.unwrap().unwrap().unwrap(), 0);
+});
+
+#[cfg(feature = "ssr")]
+crate::common::mt_test!(wasm_head_hook_error_reaches_strict_ssr_render_head, async {
+  let dir = TestProject::new("wasm-head-hook-strict");
+  let cfg_path = dir.write_file("cordis.yml", "- id: ssr\n  name: \"@cordisjs/ssr\"\n");
+  let cfg = WorkerConfig { base_url: Some(ps(dir.path())), path: ps(&cfg_path), env: no_env_opts(), allow_unsigned_wasm: true, ..Default::default() };
+  let rt = crate::common::boot_runtime_with_env(&cfg, &BTreeMap::new()).await;
+
+  let head = rt.ctx().get_named::<cordis_ssr::RenderHead>("std:ssr").expect("std:ssr RenderHead");
+  let ssr_svc = rt.ctx().get_named::<cordis_package_wasm::WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_SSR).expect("std:ssr rpc");
+
+  let wasm_path = dir.path().join("bad-head.wasm");
+  wr(&wasm_path, build_static_plugin_wasm(&[0xff, 0xff, 0xff], b""));
+  let (obs, man) = (WasmPluginObserver::new(), WasmPluginManifest::new("bad-head"));
+  let loader = crate::common::allow_unsigned_wasm_loader();
+  let compiled = loader.compile(cordis_package_wasm::WasmSource::File(wasm_path), cordis_package_wasm::CompileOptions { manifest: Some(man.clone()), ..Default::default() }).await.unwrap().unwrap();
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(man), observer: Some(obs.clone()) }).unwrap();
+  let fiber = rt.ctx().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let slot = WasmPluginHandleSlot::new();
+  slot.set(obs.latest_handle().unwrap());
+  let caller = cordis_package_wasm::WasmRpcCallerContext::host().with_context(rt.ctx().clone()).with_plugin_handle(slot);
+  let req = RegisterHeadHookRequest { event_name: "boom-head".into(), priority: 0 };
+  ssr_svc.call_with_context(&caller, "register_head_hook", encode_postcard(&req).unwrap()).await.unwrap();
+
+  let info = cordis_ssr::PageInfo::new("/strict", "Strict");
+  let strict_err = head
+    .collect_async_with_options(&info, &cordis_ssr::RenderOptions::new().with_error_mode(cordis_ssr::ErrorMode::Strict))
+    .await
+    .err()
+    .expect("failing WASM head hook must fail strict SSR head collection");
+  assert!(strict_err.to_string().contains("boom-head"), "expected event name in error, got: {strict_err}");
+
+  let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+  let seen_cb = Arc::clone(&seen);
+  let fb_opts = cordis_ssr::RenderOptions::new().with_error_mode(cordis_ssr::ErrorMode::Fallback).with_on_error(move |e| {
+    seen_cb.lock().unwrap().push(e.to_string());
+  });
+  let nodes = head.collect_async_with_options(&info, &fb_opts).await.expect("fallback mode must not fail");
+  assert!(nodes.is_empty());
+  assert!(seen.lock().unwrap().iter().any(|m| m.contains("boom-head")));
+
+  fiber.dispose().await.unwrap();
+  rt.shutdown().await;
+});

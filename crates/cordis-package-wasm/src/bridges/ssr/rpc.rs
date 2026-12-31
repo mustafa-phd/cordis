@@ -277,7 +277,6 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             Ok(None) => SsrFragmentBody::Text(req.path.clone()),
             Ok(Some((SlotRawBody::Text(text), _))) => SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text(text)]),
             Ok(Some((SlotRawBody::Nodes(nodes), _))) => SsrFragmentBody::Nodes(nodes),
-            Ok(Some((SlotRawBody::Error(err), _))) => SsrFragmentBody::Error(err),
             Err(err) => SsrFragmentBody::Error(err.to_string()),
           };
           encode_rpc_bounded(&RenderFragmentResponse { head, body }, max_bytes)

@@ -385,6 +385,9 @@ impl PreparedStream {
   pub fn link_headers(&self) -> &[String] {
     &self.link_headers
   }
+  pub fn apply_response_headers_to(&self, sink: &mut (impl crate::SsrHeaderSink + ?Sized)) {
+    self.options.apply_response_headers_to(sink);
+  }
   pub fn apply_response_headers(&self, set_status: impl FnMut(u16), has_header: impl FnMut(&str) -> bool, set_header: impl FnMut(&str, &str), append_header: impl FnMut(&str, &str)) {
     self.options.apply_response_headers(set_status, has_header, set_header, append_header);
   }
