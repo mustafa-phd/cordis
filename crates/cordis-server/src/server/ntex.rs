@@ -468,16 +468,7 @@ where
 fn encode_ntex_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(mut b: ntex::http::ResponseBuilder, stream: S, content_length: Option<u64>) -> HttpResponse {
   match content_length {
     Some(0) => b.body(NativeBytes::new()),
-    Some(len) => b.body(Body::from_message(SizedStream::new(
-      len,
-      crate::response::ExactLengthStream::new(
-        stream,
-        len,
-        |e| Rc::new(e) as NtexBoxErr,
-        || Rc::new(std::io::Error::other("response stream exceeded content-length")) as NtexBoxErr,
-        || Rc::new(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "response stream truncated")) as NtexBoxErr,
-      ),
-    ))),
+    Some(len) => b.body(Body::from_message(SizedStream::new(len, stream.map(|x| x.map_err(|e| Rc::new(e) as NtexBoxErr))))),
     None => b.streaming(stream.map(|x| x.map_err(|e| std::io::Error::other(e.to_string())))),
   }
 }

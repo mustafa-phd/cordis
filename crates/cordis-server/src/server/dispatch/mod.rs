@@ -186,11 +186,26 @@ pub(super) async fn execute_http_pipeline_with_snap(state: &Arc<ServerState>, sn
   } else {
     #[cfg(feature = "compression")]
     apply_response_compression(&state.config.compression, ae.as_deref(), &mut data).await;
-    match &mut data.body {
-      FinalizedBody::Stream { content_length, .. } | FinalizedBody::NativeStream { content_length, .. } => {
-        *content_length = content_length.or_else(|| single_content_length(&data.headers));
+    if data.trailers.is_none() {
+      match std::mem::replace(&mut data.body, FinalizedBody::Empty) {
+        FinalizedBody::Stream { stream, content_length } => {
+          let len = content_length.or_else(|| single_content_length(&data.headers));
+          let stream = match len {
+            Some(n) => Box::pin(crate::response::ExactLengthStream::new(stream, n)) as crate::BoxByteStream,
+            None => stream,
+          };
+          data.body = FinalizedBody::Stream { stream, content_length: len };
+        }
+        FinalizedBody::NativeStream { stream, content_length } => {
+          let len = content_length.or_else(|| single_content_length(&data.headers));
+          let stream = match len {
+            Some(n) => Box::pin(crate::response::ExactLengthStream::new(stream, n)) as crate::BoxNativeByteStream,
+            None => stream,
+          };
+          data.body = FinalizedBody::NativeStream { stream, content_length: len };
+        }
+        other => data.body = other,
       }
-      _ => {}
     }
   }
   if has_on_response && (!snap.global_hooks.on_response_sync.is_empty() || !snap.global_hooks.on_response.is_empty()) {

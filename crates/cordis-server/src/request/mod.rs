@@ -12,7 +12,7 @@ pub use params::{RouteParams, RoutePath};
 use crate::NativeBytes;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 use crate::RequestDecompressionConfig;
-use crate::protocol::{RouteDescriptor, RoutePatternDescriptor};
+use crate::protocol::RouteDescriptor;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::server::router::{NamedRouteIndex, UrlParam};
 use crate::{BodyLimit, Headers, Res, ServerError, downcast_arc, http};
@@ -315,22 +315,18 @@ impl Request {
   }
 
   #[cfg(feature = "forwarded")]
-  fn forwarded_for_value(&self) -> Option<Cow<'_, str>> {
-    self.inner.headers.get_joined("x-forwarded-for").or_else(|| self.inner.headers.get_joined("forwarded").and_then(|f| crate::middleware::forwarded::extract_forwarded_for_list(&f).map(Cow::Owned)))
-  }
-
-  #[cfg(feature = "forwarded")]
   #[inline]
-  fn is_peer_trusted(&self) -> bool {
-    let Some(matcher) = self.inner.trust_proxy.get() else { return false };
-    self.inner.remote_ip.is_some_and(|ip| matcher.is_trusted_peer(ip))
+  fn trusted_proxy_peer(&self) -> Option<(std::net::IpAddr, &crate::middleware::forwarded::TrustProxyMatcher)> {
+    let matcher = self.inner.trust_proxy.get()?;
+    let peer = self.inner.remote_ip?;
+    matcher.is_trusted_peer(peer).then_some((peer, matcher.as_ref()))
   }
 
   pub fn client_ip(&self) -> Option<std::net::IpAddr> {
     let peer = self.inner.remote_ip?;
     #[cfg(feature = "forwarded")]
     if let Some(matcher) = self.inner.trust_proxy.get() {
-      return Some(matcher.resolve_client_ip(peer, self.forwarded_for_value().as_deref()));
+      return Some(matcher.resolve_client_ip_from_headers(peer, &self.inner.headers));
     }
     Some(cordis_http::normalize_ip(peer))
   }
@@ -338,22 +334,19 @@ impl Request {
   pub fn ips(&self) -> Vec<std::net::IpAddr> {
     #[cfg(feature = "forwarded")]
     if let (Some(peer), Some(matcher)) = (self.inner.remote_ip, self.inner.trust_proxy.get()) {
-      return matcher.resolve_ips(peer, self.forwarded_for_value().as_deref());
+      return matcher.resolve_ips_from_headers(peer, &self.inner.headers);
     }
     Vec::new()
   }
 
   pub fn scheme(&self) -> &str {
     #[cfg(feature = "forwarded")]
-    if self.is_peer_trusted() {
-      let proto = self
-        .inner
-        .headers
-        .get_first("x-forwarded-proto")
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| self.inner.headers.get_first("forwarded").and_then(|f| crate::middleware::forwarded::extract_forwarded_param(f, "proto")));
+    if let Some((peer, matcher)) = self.trusted_proxy_peer() {
+      let xff_hops = matcher.trusted_hops_from_headers(peer, &self.inner.headers);
+      let proto = crate::middleware::forwarded::extract_header_hop(&self.inner.headers, "x-forwarded-proto", xff_hops).or_else(|| {
+        let fwd_hops = matcher.trusted_hops_from_forwarded(peer, &self.inner.headers);
+        crate::middleware::forwarded::extract_forwarded_param_headers(&self.inner.headers, "proto", fwd_hops)
+      });
       if let Some(p) = proto {
         if p.eq_ignore_ascii_case("https") {
           return "https";
@@ -373,15 +366,12 @@ impl Request {
 
   pub fn host(&self) -> Option<&str> {
     #[cfg(feature = "forwarded")]
-    if self.is_peer_trusted() {
-      let fwd_host = self
-        .inner
-        .headers
-        .get_first("x-forwarded-host")
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| self.inner.headers.get_first("forwarded").and_then(|f| crate::middleware::forwarded::extract_forwarded_param(f, "host")));
+    if let Some((peer, matcher)) = self.trusted_proxy_peer() {
+      let xff_hops = matcher.trusted_hops_from_headers(peer, &self.inner.headers);
+      let fwd_host = crate::middleware::forwarded::extract_header_hop(&self.inner.headers, "x-forwarded-host", xff_hops).or_else(|| {
+        let fwd_hops = matcher.trusted_hops_from_forwarded(peer, &self.inner.headers);
+        crate::middleware::forwarded::extract_forwarded_param_headers(&self.inner.headers, "host", fwd_hops)
+      });
       if let Some(h) = fwd_host
         && cordis_http::is_valid_http_host(h)
       {
@@ -586,10 +576,7 @@ impl Request {
   }
 
   pub fn matched_route(&self) -> Option<&str> {
-    self.active_route().map(|r| {
-      let RoutePatternDescriptor::Pattern { full_pattern, .. } = &r.pattern;
-      full_pattern.as_str()
-    })
+    self.active_route().map(|r| r.pattern.full_pattern())
   }
 
   pub(crate) fn matched_route_descriptor(&self) -> Option<Arc<RouteDescriptor>> {

@@ -63,59 +63,123 @@ impl TrustProxyMatcher {
   }
 
   #[inline]
-  pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr {
-    let mut client = if peer_ip.is_ipv6() { normalize_ip(peer_ip) } else { peer_ip };
-    let Some(xff) = xff else { return client };
+  fn walk_right_to_left<'a>(&self, peer_ip: IpAddr, tokens: impl Iterator<Item = Option<&'a str>>, mut on_ip: impl FnMut(IpAddr)) -> usize {
+    let mut hops = 0usize;
     match &self.0 {
-      CompiledTrustProxy::Hops(n) => {
-        for part in xff.rsplit(',').take(*n) {
-          let Some(ip) = parse_ip(part) else { break };
-          client = ip;
+      CompiledTrustProxy::Hops(n) if *n > 0 => {
+        for tok in tokens.take(*n) {
+          let Some(ip) = tok.and_then(parse_ip) else { break };
+          on_ip(ip);
+          hops += 1;
         }
       }
       CompiledTrustProxy::Ranges(cidrs) if cidrs.matches_cidr_ip(peer_ip) => {
-        for part in xff.rsplit(',') {
-          let Some(raw) = parse_ip_raw(part) else { break };
-          client = if raw.is_ipv6() { normalize_ip(raw) } else { raw };
+        for tok in tokens {
+          let Some(raw) = tok.and_then(parse_ip_raw) else { break };
+          on_ip(if raw.is_ipv6() { normalize_ip(raw) } else { raw });
+          hops += 1;
           if !cidrs.matches_cidr_ip(raw) {
             break;
           }
         }
       }
-      CompiledTrustProxy::None | CompiledTrustProxy::Ranges(_) => {}
+      _ => {}
     }
+    hops
+  }
+
+  #[inline]
+  pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr {
+    let mut client = if peer_ip.is_ipv6() { normalize_ip(peer_ip) } else { peer_ip };
+    let Some(xff) = xff else { return client };
+    self.walk_right_to_left(peer_ip, xff.rsplit(',').map(Some), |ip| client = ip);
     client
   }
 
   pub fn resolve_ips(&self, peer_ip: IpAddr, xff: Option<&str>) -> Vec<IpAddr> {
     let Some(xff) = xff else { return Vec::new() };
     let mut out = Vec::new();
-    match &self.0 {
-      CompiledTrustProxy::Hops(n) if *n > 0 => {
-        for part in xff.rsplit(',').take(*n) {
-          let Some(ip) = parse_ip(part) else { break };
-          out.push(ip);
-        }
-      }
-      CompiledTrustProxy::Ranges(cidrs) if cidrs.matches_cidr_ip(peer_ip) => {
-        for part in xff.rsplit(',') {
-          let Some(raw) = parse_ip_raw(part) else { break };
-          out.push(if raw.is_ipv6() { normalize_ip(raw) } else { raw });
-          if !cidrs.matches_cidr_ip(raw) {
-            break;
-          }
-        }
-      }
-      _ => return Vec::new(),
-    }
+    self.walk_right_to_left(peer_ip, xff.rsplit(',').map(Some), |ip| out.push(ip));
     out.reverse();
     out
   }
+
+  #[inline]
+  fn walk_headers(&self, peer_ip: IpAddr, headers: &crate::Headers, forwarded_only: bool, on_ip: impl FnMut(IpAddr)) -> usize {
+    if !forwarded_only {
+      let xff = collect_header_lines(headers, "x-forwarded-for");
+      if !xff.as_slice().is_empty() {
+        return self.walk_right_to_left(peer_ip, xff.as_slice().iter().rev().flat_map(|line| line.rsplit(',')).map(Some), on_ip);
+      }
+    }
+    let fwd = collect_header_lines(headers, "forwarded");
+    if !fwd.as_slice().is_empty() {
+      return self.walk_right_to_left(peer_ip, fwd.as_slice().iter().rev().flat_map(|line| line.rsplit(',')).map(|elem| extract_forwarded_param_from_elem(elem, "for")), on_ip);
+    }
+    0
+  }
+
+  #[inline]
+  pub(crate) fn resolve_client_ip_from_headers(&self, peer_ip: IpAddr, headers: &crate::Headers) -> IpAddr {
+    let mut client = if peer_ip.is_ipv6() { normalize_ip(peer_ip) } else { peer_ip };
+    if self.is_trusted_peer(peer_ip) {
+      self.walk_headers(peer_ip, headers, false, |ip| client = ip);
+    }
+    client
+  }
+
+  pub(crate) fn resolve_ips_from_headers(&self, peer_ip: IpAddr, headers: &crate::Headers) -> Vec<IpAddr> {
+    if !self.is_trusted_peer(peer_ip) {
+      return Vec::new();
+    }
+    let mut out = Vec::new();
+    self.walk_headers(peer_ip, headers, false, |ip| out.push(ip));
+    out.reverse();
+    out
+  }
+
+  #[inline]
+  pub(crate) fn trusted_hops_from_headers(&self, peer_ip: IpAddr, headers: &crate::Headers) -> usize {
+    if !self.is_trusted_peer(peer_ip) {
+      return 0;
+    }
+    self.walk_headers(peer_ip, headers, false, |_| {}).max(1)
+  }
+
+  #[inline]
+  pub(crate) fn trusted_hops_from_forwarded(&self, peer_ip: IpAddr, headers: &crate::Headers) -> usize {
+    if !self.is_trusted_peer(peer_ip) {
+      return 0;
+    }
+    self.walk_headers(peer_ip, headers, true, |_| {}).max(1)
+  }
 }
 
-pub(crate) fn extract_forwarded_param<'a>(header: &'a str, key: &str) -> Option<&'a str> {
-  let first_elem = header.split(',').next()?.trim();
-  for pair in first_elem.split(';') {
+#[inline]
+fn collect_header_lines<'a>(headers: &'a crate::Headers, name: &str) -> crate::InlineBuf<&'a str, 8> {
+  let mut lines = crate::InlineBuf::new("");
+  for line in headers.get_all_iter(name) {
+    lines.push(line);
+  }
+  lines
+}
+
+#[inline]
+pub(crate) fn extract_header_hop<'a>(headers: &'a crate::Headers, name: &str, trusted_hops: usize) -> Option<&'a str> {
+  let lines = collect_header_lines(headers, name);
+  let mut selected = None;
+  for seg in lines.as_slice().iter().rev().flat_map(|line| line.rsplit(',')).take(trusted_hops) {
+    let v = seg.trim();
+    if !v.is_empty() {
+      selected = Some(v);
+    }
+  }
+  selected
+}
+
+#[inline]
+fn extract_forwarded_param_from_elem<'a>(elem: &'a str, key: &str) -> Option<&'a str> {
+  for pair in elem.trim().split(';') {
     let Some((k, v)) = pair.trim().split_once('=') else { continue };
     if k.trim().eq_ignore_ascii_case(key) {
       let v = v.trim();
@@ -128,28 +192,16 @@ pub(crate) fn extract_forwarded_param<'a>(header: &'a str, key: &str) -> Option<
   None
 }
 
-pub(crate) fn extract_forwarded_for_list(header: &str) -> Option<String> {
-  let mut out = String::new();
-  for elem in header.split(',') {
-    let mut found = None;
-    for pair in elem.trim().split(';') {
-      let Some((k, v)) = pair.trim().split_once('=') else { continue };
-      if k.trim().eq_ignore_ascii_case("for") {
-        let v = v.trim();
-        let v = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
-        if !v.is_empty() {
-          found = Some(v);
-          break;
-        }
-      }
+#[inline]
+pub(crate) fn extract_forwarded_param_headers<'a>(headers: &'a crate::Headers, key: &str, trusted_hops: usize) -> Option<&'a str> {
+  let lines = collect_header_lines(headers, "forwarded");
+  let mut selected = None;
+  for elem in lines.as_slice().iter().rev().flat_map(|line| line.rsplit(',')).take(trusted_hops) {
+    if let Some(v) = extract_forwarded_param_from_elem(elem, key) {
+      selected = Some(v);
     }
-    let hop = found?;
-    if !out.is_empty() {
-      out.push(',');
-    }
-    out.push_str(hop);
   }
-  (!out.is_empty()).then_some(out)
+  selected
 }
 
 impl TrustProxyConfig {
