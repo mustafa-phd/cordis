@@ -2349,6 +2349,7 @@ fn leaf_nofollow_helpers_reject_parent_traversal_upfront() {
 
 #[tokio::test]
 async fn confined_local_watch_and_reroute_enforce_confinement_and_policy() {
+  let _hub_guard = watch_hub_lock().read().await;
   let tmp = TestDir::new("watch-confine");
   let root = tmp.path().join("root");
   let inside = root.join("inside");
@@ -3137,6 +3138,7 @@ async fn direct_local_write_validates_options_and_preserves_existing_file() {
 
 #[tokio::test]
 async fn watcher_quotas_enforce_busy_in_fs_and_local_fs() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("watcher-quotas");
   dir.mkdir("a");
   dir.mkdir("b");
@@ -3374,6 +3376,7 @@ async fn confined_raii_temp_dir_and_temp_file_local() {
 
 #[tokio::test]
 async fn watcher_wait_ready_resolves_for_memory_local_error_and_dispose() {
+  let _hub_guard = watch_hub_lock().read().await;
   // 1. MemoryFs watcher is immediately ready.
   #[cfg(feature = "memory")]
   {
@@ -4156,6 +4159,7 @@ async fn pinned_root_concurrent_cold_start_and_over_256_eviction_detects_root_sw
 async fn watcher_confined_root_refresh_detects_swap_after_cache_eviction_detaches_handle() {
   use crate::common::{WatchHarness, wait_ready, watch_rx};
 
+  let _hub_guard = watch_hub_lock().read().await;
   let base = TestDir::new("watcher-detach-refresh");
   let watched_dir = base.mkdir("watched");
   let outside_dir = base.mkdir("outside");
@@ -4173,7 +4177,7 @@ async fn watcher_confined_root_refresh_detects_swap_after_cache_eviction_detache
   let (mut ev_rx, _unsub_ev) = watch_rx(&watcher);
   wait_ready(&watcher).await;
 
-  let mut sentinel = WatchHarness::start(&fs, &base.url("sentinel/"), WatchOptions { recursive: false, debounce_ms: Some(0), ..Default::default() }).await;
+  let mut sentinel = WatchHarness::start_exclusive(&fs, &base.url("sentinel/"), WatchOptions { recursive: false, debounce_ms: Some(0), ..Default::default() }).await;
 
   // Evict watched_dir from LocalFs's RootCache so detach_watch() runs on the ConfinedDir held by the watcher.
   for i in 0..270 {
@@ -4634,6 +4638,7 @@ async fn confined_chained_symlink_escape_blocked_on_symlink_and_read_link() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn watch_async_convenience_and_nonblocking_local_handle_unlock_close() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("watch-async-unlock-close");
   let fs = local_fs();
   let w = fs.watch_async(dir.url("")).await.unwrap();
