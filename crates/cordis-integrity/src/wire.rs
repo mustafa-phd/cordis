@@ -1,7 +1,7 @@
 //! `#![no_std]` + `alloc` canonical HTTP and filesystem wire DTOs shared across host and WASM crates.
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits, encode_postcard_bounded};
-use crate::http::{is_valid_http_header_value, validate_http_headers};
+use crate::http::{is_valid_http_field_value, validate_http_headers};
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -135,7 +135,7 @@ impl HttpResponseEnvelope {
   }
   #[inline]
   pub fn validate_headers(&self) -> Result<(), &'static str> {
-    is_valid_http_header_value(&self.status_text).then_some(()).ok_or("invalid HTTP status text")?;
+    is_valid_http_field_value(&self.status_text).then_some(()).ok_or("invalid HTTP status text")?;
     validate_http_headers(&self.headers)
   }
 }

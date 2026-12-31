@@ -289,10 +289,18 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
   String::from_utf8(out).unwrap_or_default()
 }
 
-#[cfg(all(feature = "ledger", feature = "pqc"))]
-pub(crate) fn encode_hex_lower_32(bytes: &[u8; 32]) -> [u8; 64] {
-  let mut out = [0u8; 64];
-  write_hex_lower(bytes, &mut out);
+/// Encodes a fixed-size byte array into a stack-allocated lowercase ASCII hex byte array (`M == N * 2`).
+#[inline]
+pub const fn encode_hex_lower_stack<const N: usize, const M: usize>(bytes: &[u8; N]) -> [u8; M] {
+  const { assert!(M == N * 2) };
+  let mut out = [0u8; M];
+  let mut i = 0;
+  while i < N {
+    let b = bytes[i];
+    out[i * 2] = HEX_LOWER[(b >> 4) as usize];
+    out[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+    i += 1;
+  }
   out
 }
 

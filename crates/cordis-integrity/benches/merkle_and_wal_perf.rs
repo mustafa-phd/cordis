@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use cordis_integrity::{IntegrityLedger, LedgerLimits, PosixTileStore, blake3_hash};
 
@@ -28,22 +29,8 @@ impl Drop for BenchTempDir {
   }
 }
 
-fn bench_samples<F: FnMut()>(label: &str, samples: usize, iters_per_sample: usize, mut f: F) {
-  for _ in 0..iters_per_sample.min(3) {
-    f();
-  }
-  let mut us_per_op = Vec::with_capacity(samples);
-  for _ in 0..samples {
-    let start = Instant::now();
-    for _ in 0..iters_per_sample {
-      f();
-    }
-    us_per_op.push(start.elapsed().as_secs_f64() * 1e6 / iters_per_sample as f64);
-  }
-  us_per_op.sort_by(|a, b| a.total_cmp(b));
-  let median = us_per_op[samples / 2];
-  let min = us_per_op[0];
-  println!("{label}: median={median:.2} us/op, min={min:.2} us/op [samples={samples}x{iters_per_sample}]");
+fn bench_samples<F: FnMut()>(label: &str, samples: usize, iters_per_sample: usize, f: F) {
+  common::bench_samples(label, samples, iters_per_sample, 3, "us", f);
 }
 
 fn bench_default_ledger(n: usize, samples: usize, proof_iters: usize) {
