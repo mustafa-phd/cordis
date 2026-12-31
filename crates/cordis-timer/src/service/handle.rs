@@ -232,6 +232,8 @@ pub(super) struct JobState {
   pub(super) removal_reason: AtomicU8,
   pub(super) next_run_ms: AtomicI64,
   pub(super) previous_run_ms: AtomicI64,
+  pub(super) last_scheduled_ms: AtomicI64,
+  pub(super) last_completion_ms: AtomicI64,
   pub(super) last_error_at_ms: AtomicI64,
   pub(super) last_run_duration_ms: AtomicI64,
   pub(super) runs: AtomicU64,
@@ -284,7 +286,7 @@ impl JobState {
     pub(super) opts -> Option<&JobOptions>: |s| s.extra.as_deref().map(|e| &e.options),
     pub(super) exclusion_calendar -> Option<&ExclusionCalendar>: |s| s.opts().and_then(|o| o.exclusion_calendar.as_deref()),
     pub(super) overlap_policy -> OverlapPolicy: |s| s.opts().and_then(|o| o.overlap).unwrap_or_default(),
-    pub(super) kind -> TimerKind: |s| [TimerKind::After, TimerKind::Every, TimerKind::Cron, TimerKind::At, TimerKind::FixedDelay][s.kind.load(Ordering::Acquire).min(4) as usize],
+    pub(super) kind -> TimerKind: |s| [TimerKind::After, TimerKind::Every, TimerKind::Cron, TimerKind::At, TimerKind::FixedDelay, TimerKind::Custom][s.kind.load(Ordering::Acquire).min(5) as usize],
     pub(super) has_reached_max_runs -> bool: |s| s.opts().and_then(|o| o.max_runs).is_some_and(|max| s.runs() >= max),
     pub(super) is_active -> bool: |s| !s.has_flag(FLAG_CANCELLED | FLAG_FINISHED) && !s.signal.is_aborted(),
     pub(super) is_paused -> bool: |s| s.has_flag(FLAG_PAUSED) && s.is_active(),
@@ -444,8 +446,12 @@ impl TimerHandle {
     };
     let mut out = Vec::with_capacity(limit.min(1024));
     out.push(cur);
-    for _ in 1..limit {
-      let Some(next) = spec.next_fire_ms(s, cur) else { break };
+    let base_runs = s.runs();
+    for step in 1..limit {
+      let Some(next) = spec.next_fire_ms_at(s, cur, base_runs.saturating_add(step as u64)) else { break };
+      if next <= cur {
+        break;
+      }
       out.push(next);
       cur = next;
     }

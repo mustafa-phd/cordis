@@ -1,12 +1,12 @@
 use super::exec::{compute_bounded_jitter, compute_delay_plan};
 use super::{NextSchedule, RepeatPlan, split_sleep_chunk};
-use crate::CronSchedule;
-use crate::service::handle::{ActiveCancelHandle, JobContext, JobExtra, JobState, NONE_TS};
+use crate::service::handle::{ActiveCancelHandle, JobContext, JobExtra, JobState, NONE_TS, load_ts};
 use crate::service::types::{FailurePolicy, JobOptions, OverlapPolicy, ScheduleError, TimerRemovalReason};
+use crate::{CronSchedule, CustomTrigger, MAX_CALENDAR_SKIP_ITERATIONS, TriggerContext};
 use cordis_core::{BoxFuture, CoreError};
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -82,11 +82,66 @@ pub(in crate::service) enum RunOutcome {
   TimedOut(Duration),
 }
 
+pub(super) fn eval_custom_trigger_once(trigger: &CustomTrigger, state: &JobState, ctx: TriggerContext, min_exclusive_ms: Option<i64>) -> Option<i64> {
+  let end_at_ms = state.opts().and_then(|o| o.end_at_ms);
+  if let Some(cal) = state.exclusion_calendar() {
+    cal.next_allowed_trigger_ms(trigger, ctx, min_exclusive_ms, end_at_ms)
+  } else {
+    let cand = trigger.safe_next_fire_ms(&ctx)?;
+    ret_if!(min_exclusive_ms.is_some_and(|m| cand <= m), None);
+    end_at_ms.is_none_or(|e| cand <= e).then_some(cand)
+  }
+}
+
+pub(super) fn advance_custom_until(trigger: &CustomTrigger, state: &JobState, mut ctx: TriggerContext, mut cand: i64, target_ms: i64) -> Option<i64> {
+  for _ in 0..MAX_CALENDAR_SKIP_ITERATIONS {
+    ret_if!(cand >= target_ms, Some(cand));
+    ctx.last_scheduled_ms = Some(cand);
+    cand = eval_custom_trigger_once(trigger, state, ctx, Some(cand))?;
+  }
+  ret_if!(cand >= target_ms, Some(cand));
+  ctx.last_scheduled_ms = Some(target_ms.saturating_sub(1).max(cand));
+  ctx.now_ms = ctx.now_ms.max(target_ms);
+  let jumped = eval_custom_trigger_once(trigger, state, ctx, Some(cand))?;
+  (jumped >= target_ms).then_some(jumped)
+}
+
+pub(super) fn eval_custom_cursor(trigger: &CustomTrigger, state: &JobState, now_ms: i64, last_scheduled_ms: Option<i64>, skip_past_now: bool) -> Option<i64> {
+  let start_at_ms = state.opts().and_then(|o| o.start_at_ms);
+  let eff_now_ms = if last_scheduled_ms.is_none() { start_at_ms.map_or(now_ms, |s| now_ms.max(s)) } else { now_ms };
+  let ctx = TriggerContext {
+    now_ms: eff_now_ms,
+    last_scheduled_ms,
+    last_actual_ms: load_ts(&state.previous_run_ms),
+    last_completion_ms: load_ts(&state.last_completion_ms),
+    runs: state.runs(),
+    consecutive_failures: state.consecutive_failures.load(Ordering::Acquire),
+  };
+  let mut cand = eval_custom_trigger_once(trigger, state, ctx, last_scheduled_ms)?;
+  if let Some(start) = start_at_ms
+    && cand < start
+  {
+    cand = advance_custom_until(trigger, state, ctx, cand, start)?;
+  }
+  if skip_past_now && cand < now_ms {
+    cand = advance_custom_until(trigger, state, ctx, cand, now_ms)?;
+  }
+  if cand <= now_ms
+    && let Some(cal) = state.exclusion_calendar()
+    && let Some(excl_end) = cal.exclusion_end_ms(now_ms)
+  {
+    ret_if!(excl_end == i64::MAX, None);
+    cand = advance_custom_until(trigger, state, ctx, cand, excl_end)?;
+  }
+  state.is_within_end_at(cand).then_some(cand)
+}
+
 #[derive(Clone)]
 pub(in crate::service) enum RepeatSpec {
   Every(Duration),
   FixedDelay(Duration),
   Cron(Arc<CronSchedule>, i64),
+  Custom(CustomTrigger, i64),
 }
 impl RepeatSpec {
   pub(super) fn label(&self) -> &'static str {
@@ -94,9 +149,13 @@ impl RepeatSpec {
       Self::Every(_) => "timer every",
       Self::FixedDelay(_) => "timer fixed_delay",
       Self::Cron(..) => "timer cron",
+      Self::Custom(..) => "timer custom",
     }
   }
   pub(in crate::service) fn next_fire_ms(&self, state: &JobState, cur_ms: i64) -> Option<i64> {
+    self.next_fire_ms_at(state, cur_ms, state.runs())
+  }
+  pub(in crate::service) fn next_fire_ms_at(&self, state: &JobState, cur_ms: i64, sim_runs: u64) -> Option<i64> {
     let (cal, end_at_ms) = (state.exclusion_calendar(), state.opts().and_then(|o| o.end_at_ms));
     match self {
       Self::Every(p) => i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0).and_then(|ms| {
@@ -109,45 +168,67 @@ impl RepeatSpec {
         let eff = state.opts().and_then(|o| o.start_at_ms).map_or(cur_ms, |s| cur_ms.max(s.saturating_sub(1)));
         if let Some(cal) = cal { cal.next_allowed_cron_ms(cron, eff, end_at_ms) } else { cron.next_utc_millis_after(eff) }
       }
+      Self::Custom(trigger, _) => {
+        let start_at_ms = state.opts().and_then(|o| o.start_at_ms);
+        let eff_now_ms = start_at_ms.map_or(cur_ms, |s| cur_ms.max(s));
+        let ctx = TriggerContext { now_ms: eff_now_ms, last_scheduled_ms: Some(cur_ms), last_actual_ms: Some(cur_ms), last_completion_ms: Some(cur_ms), runs: sim_runs, consecutive_failures: 0 };
+        let mut cand = eval_custom_trigger_once(trigger, state, ctx, Some(cur_ms))?;
+        if let Some(start) = start_at_ms
+          && cand < start
+        {
+          cand = advance_custom_until(trigger, state, ctx, cand, start)?;
+        }
+        Some(cand)
+      }
     }
     .filter(|&ts| state.is_within_end_at(ts))
   }
   pub(super) fn is_wall_clock(&self, opts: Option<&JobOptions>) -> bool {
-    matches!(self, Self::Cron(..)) || opts.is_some_and(|o| o.start_at_ms.is_some() || o.end_at_ms.is_some() || o.exclusion_calendar.is_some())
+    matches!(self, Self::Cron(..) | Self::Custom(..)) || opts.is_some_and(|o| o.start_at_ms.is_some() || o.end_at_ms.is_some() || o.exclusion_calendar.is_some())
   }
   pub(super) fn initial_next(&self, now: Instant, now_ms: i64, saved_rem: Option<Duration>, initial_delay: Option<Duration>) -> NextSchedule {
     match self {
-      Self::Every(period) | Self::FixedDelay(period) => Some(Ok((saved_rem.or(initial_delay).unwrap_or(*period), None))),
-      Self::Cron(..) => saved_rem.map_or(Some(Err(now_ms)), |delay| Some(Ok((delay, now.checked_add(delay))))),
+      Self::Every(period) | Self::FixedDelay(period) => NextSchedule::Delay(saved_rem.or(initial_delay).unwrap_or(*period), None),
+      Self::Cron(..) | Self::Custom(..) => saved_rem.map_or(NextSchedule::Cursor(now_ms), |delay| NextSchedule::Delay(delay, now.checked_add(delay))),
     }
   }
   pub(super) fn plan(&mut self, state: &JobState, now: Instant, now_ms: i64, next: NextSchedule) -> Option<RepeatPlan> {
     match next {
-      Some(Ok((delay, logical))) => {
+      NextSchedule::Delay(delay, logical) => {
         let period_ms = match self {
           Self::Every(p) => i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0),
-          Self::FixedDelay(_) | Self::Cron(..) => None,
+          Self::FixedDelay(_) | Self::Cron(..) | Self::Custom(..) => None,
         };
         compute_delay_plan(state, now, now_ms, delay, logical, period_ms)
       }
-      Some(Err(cursor)) => {
-        let Self::Cron(cron, next_ts) = self else { return None };
+      NextSchedule::Cursor(cursor) => {
         ret_if!(state.has_reached_max_runs(), (state.set_removal_reason(TimerRemovalReason::MaxRuns), None).1);
-        let end_at_ms = state.opts().and_then(|o| o.end_at_ms);
-        let eff = state.opts().and_then(|o| o.start_at_ms).map_or(cursor, |s| cursor.max(s.saturating_sub(1)));
-        let next = if let Some(cal) = state.exclusion_calendar() {
-          let mut candidate = cal.next_allowed_cron_ms(cron, eff, end_at_ms);
-          if let Some(ts) = candidate
-            && ts <= now_ms
-            && cal.is_excluded_ms(now_ms)
-          {
-            candidate = cal.next_allowed_ms(now_ms, end_at_ms);
+        let (next, next_ts) = match self {
+          Self::Cron(cron, next_ts) => {
+            let end_at_ms = state.opts().and_then(|o| o.end_at_ms);
+            let eff = state.opts().and_then(|o| o.start_at_ms).map_or(cursor, |s| cursor.max(s.saturating_sub(1)));
+            let cand = if let Some(cal) = state.exclusion_calendar() {
+              let mut c = cal.next_allowed_cron_ms(cron, eff, end_at_ms);
+              if let Some(ts) = c
+                && ts <= now_ms
+                && cal.is_excluded_ms(now_ms)
+              {
+                c = cal.next_allowed_ms(now_ms, end_at_ms);
+              }
+              c
+            } else {
+              cron.next_utc_millis_after(eff)
+            }
+            .filter(|&ts| state.is_within_end_at(ts));
+            (cand, next_ts)
           }
-          candidate
-        } else {
-          cron.next_utc_millis_after(eff)
-        }
-        .filter(|&ts| state.is_within_end_at(ts));
+          Self::Custom(trigger, next_ts) => {
+            let last_sched = load_ts(&state.last_scheduled_ms);
+            let cand = eval_custom_cursor(trigger, state, cursor, last_sched, last_sched.is_some());
+            (cand, next_ts)
+          }
+          Self::Every(_) | Self::FixedDelay(_) => return None,
+        };
         *next_ts = next.unwrap_or(NONE_TS);
         state.set_next_run_ms(next);
         let target_ms = next?;
@@ -155,7 +236,21 @@ impl RepeatSpec {
         let (chunk, rem) = split_sleep_chunk(now, base_delay.saturating_add(compute_bounded_jitter(state, now_ms, Some(target_ms))));
         Some(RepeatPlan { deadline: chunk, remaining: rem, logical_deadline: None, target_ms: Some(target_ms), wc_anchored: false })
       }
-      None => None,
+      NextSchedule::CustomTarget(target_ms) => {
+        let Self::Custom(_, next_ts) = self else { return None };
+        ret_if!(state.has_reached_max_runs(), (state.set_removal_reason(TimerRemovalReason::MaxRuns), None).1);
+        if !state.is_within_end_at(target_ms) {
+          *next_ts = NONE_TS;
+          state.set_next_run_ms(None);
+          return None;
+        }
+        *next_ts = target_ms;
+        state.set_next_run_ms(Some(target_ms));
+        let base_delay = Duration::from_millis(target_ms.saturating_sub(now_ms).max(0) as u64);
+        let (chunk, rem) = split_sleep_chunk(now, base_delay.saturating_add(compute_bounded_jitter(state, now_ms, Some(target_ms))));
+        Some(RepeatPlan { deadline: chunk, remaining: rem, logical_deadline: None, target_ms: Some(target_ms), wc_anchored: false })
+      }
+      NextSchedule::None => None,
     }
   }
 }
@@ -175,12 +270,9 @@ impl RepeatBody {
     Self { spec, task_fn: Some(task), logical_deadline: None, scheduled_ms: None, resched_gen: 0, run_gen: 0, active_cancel: None }
   }
   pub(super) fn cron_target(&self) -> Option<i64> {
-    if let RepeatSpec::Cron(_, ts) = &self.spec
-      && *ts != NONE_TS
-    {
-      Some(*ts)
-    } else {
-      None
+    match &self.spec {
+      RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) if *ts != NONE_TS => Some(*ts),
+      _ => None,
     }
   }
   pub(super) fn can_dispatch(&self, policy: OverlapPolicy) -> bool {

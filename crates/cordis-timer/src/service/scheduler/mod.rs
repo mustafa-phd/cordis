@@ -377,7 +377,12 @@ pub(super) struct RepeatPlan {
   pub(super) wc_anchored: bool,
 }
 
-type NextSchedule = Option<Result<(Duration, Option<Instant>), i64>>;
+pub(super) enum NextSchedule {
+  None,
+  Delay(Duration, Option<Instant>),
+  Cursor(i64),
+  CustomTarget(i64),
+}
 fn split_sleep_chunk(now: Instant, delay: Duration) -> (Option<Instant>, Duration) {
   if delay <= MAX_SLEEP_CHUNK {
     (now.checked_add(delay), Duration::ZERO)
