@@ -6203,6 +6203,166 @@ fn log_value_from_error_handles_single_chain_cycles_and_depth_bounds() {
   let deep_causes = deep_obj.get("causes").and_then(LogValue::as_array).unwrap();
   assert_eq!(deep_causes.len(), MAX_LOG_ARRAY_LEN);
   assert_eq!(deep_obj.get("causes_truncated"), Some(&LogValue::Bool(true)));
+
+  // 7. #[repr(transparent)] newtype wrapper around std::io::Error preserves causes without false cycle truncation.
+  #[derive(Debug)]
+  #[repr(transparent)]
+  struct TransparentIoError(std::io::Error);
+  impl std::fmt::Display for TransparentIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str("transparent-io")
+    }
+  }
+  impl std::error::Error for TransparentIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+      Some(&self.0)
+    }
+  }
+  let transparent_err = TransparentIoError(std::io::Error::other("io-boom"));
+  let transparent_val = LogValue::from_error(&transparent_err);
+  let transparent_obj = transparent_val.as_object().unwrap();
+  assert_eq!(transparent_obj.get("message"), Some(&LogValue::from("transparent-io")));
+  assert_eq!(transparent_obj.get("causes").and_then(LogValue::as_array), Some(&[LogValue::from("io-boom")][..]));
+  assert_eq!(transparent_obj.get("causes_truncated"), None);
+
+  // 8. Multi-level nested by-value wrappers (Outer(Middle(Inner))) sharing one data address preserve full chain.
+  #[derive(Debug)]
+  struct InnerValError(&'static str);
+  #[derive(Debug)]
+  #[repr(transparent)]
+  struct MiddleValError(InnerValError);
+  #[derive(Debug)]
+  #[repr(transparent)]
+  struct OuterValError(MiddleValError);
+  impl std::fmt::Display for InnerValError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str(self.0)
+    }
+  }
+  impl std::error::Error for InnerValError {}
+  impl std::fmt::Display for MiddleValError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str("middle-val")
+    }
+  }
+  impl std::error::Error for MiddleValError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+      Some(&self.0)
+    }
+  }
+  impl std::fmt::Display for OuterValError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str("outer-val")
+    }
+  }
+  impl std::error::Error for OuterValError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+      Some(&self.0)
+    }
+  }
+  let nested = OuterValError(MiddleValError(InnerValError("inner-val")));
+  let nested_val = LogValue::from_error(&nested);
+  let nested_obj = nested_val.as_object().unwrap();
+  assert_eq!(nested_obj.get("message"), Some(&LogValue::from("outer-val")));
+  assert_eq!(nested_obj.get("causes").and_then(LogValue::as_array), Some(&[LogValue::from("middle-val"), LogValue::from("inner-val")][..]));
+  assert_eq!(nested_obj.get("causes_truncated"), None);
+
+  // 9. Offset-zero struct wrapper with extra fields preserves full cause chain.
+  #[derive(Debug)]
+  #[repr(C)]
+  struct OffsetZeroStructError {
+    inner: std::io::Error,
+    code: u32,
+  }
+  impl std::fmt::Display for OffsetZeroStructError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      write!(f, "offset-zero-struct({})", self.code)
+    }
+  }
+  impl std::error::Error for OffsetZeroStructError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+      Some(&self.inner)
+    }
+  }
+  let offset_zero = OffsetZeroStructError { inner: std::io::Error::other("offset-zero-inner"), code: 42 };
+  let offset_zero_val = LogValue::from_error(&offset_zero);
+  let offset_zero_obj = offset_zero_val.as_object().unwrap();
+  assert_eq!(offset_zero_obj.get("message"), Some(&LogValue::from("offset-zero-struct(42)")));
+  assert_eq!(offset_zero_obj.get("causes").and_then(LogValue::as_array), Some(&[LogValue::from("offset-zero-inner")][..]));
+  assert_eq!(offset_zero_obj.get("causes_truncated"), None);
+
+  // 10. Payload-first enum wrapper preserves full cause chain.
+  #[derive(Debug)]
+  enum PayloadFirstEnumError {
+    Wrapped(std::io::Error),
+  }
+  impl std::fmt::Display for PayloadFirstEnumError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str("payload-first-enum")
+    }
+  }
+  impl std::error::Error for PayloadFirstEnumError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+      match self {
+        Self::Wrapped(e) => Some(e),
+      }
+    }
+  }
+  let enum_err = PayloadFirstEnumError::Wrapped(std::io::Error::other("enum-inner"));
+  let enum_val = LogValue::from_error(&enum_err);
+  let enum_obj = enum_val.as_object().unwrap();
+  assert_eq!(enum_obj.get("message"), Some(&LogValue::from("payload-first-enum")));
+  assert_eq!(enum_obj.get("causes").and_then(LogValue::as_array), Some(&[LogValue::from("enum-inner")][..]));
+  assert_eq!(enum_obj.get("causes_truncated"), None);
+
+  // 11. ZST wrapper error around ZST inner error preserves full cause chain.
+  #[derive(Debug)]
+  struct ZstInnerError;
+  #[derive(Debug)]
+  struct ZstOuterError(ZstInnerError);
+  impl std::fmt::Display for ZstInnerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str("zst-inner")
+    }
+  }
+  impl std::error::Error for ZstInnerError {}
+  impl std::fmt::Display for ZstOuterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str("zst-outer")
+    }
+  }
+  impl std::error::Error for ZstOuterError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+      Some(&self.0)
+    }
+  }
+  let zst_err = ZstOuterError(ZstInnerError);
+  let zst_val = LogValue::from_error(&zst_err);
+  let zst_obj = zst_val.as_object().unwrap();
+  assert_eq!(zst_obj.get("message"), Some(&LogValue::from("zst-outer")));
+  assert_eq!(zst_obj.get("causes").and_then(LogValue::as_array), Some(&[LogValue::from("zst-inner")][..]));
+  assert_eq!(zst_obj.get("causes_truncated"), None);
+
+  // 12. Wrapped cyclic error preserves immediate cause and still stops cleanly with causes_truncated=true.
+  #[derive(Debug)]
+  #[repr(transparent)]
+  struct WrappedSelfCycle(SelfCycleError);
+  impl std::fmt::Display for WrappedSelfCycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str("wrapped-self-cycle")
+    }
+  }
+  impl std::error::Error for WrappedSelfCycle {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+      Some(&self.0)
+    }
+  }
+  let wrapped_cycle = WrappedSelfCycle(SelfCycleError);
+  let wrapped_cycle_val = LogValue::from_error(&wrapped_cycle);
+  let wrapped_cycle_obj = wrapped_cycle_val.as_object().unwrap();
+  assert_eq!(wrapped_cycle_obj.get("message"), Some(&LogValue::from("wrapped-self-cycle")));
+  assert_eq!(wrapped_cycle_obj.get("causes").and_then(LogValue::as_array), Some(&[LogValue::from("self-cycle")][..]));
+  assert_eq!(wrapped_cycle_obj.get("causes_truncated"), Some(&LogValue::Bool(true)));
 }
 
 #[test]
