@@ -452,43 +452,63 @@ impl HeaderPatch {
     #[cfg(target_arch = "wasm32")]
     Self::validate_ops(self.entries())
   }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn parse_patch_op(k: &str, op: &HeaderPatchOp) -> Option<CompiledPatchOp> {
+    let n = HeaderName::from_bytes(k.as_bytes()).ok()?;
+    match op {
+      HeaderPatchOp::Omit => Some(CompiledPatchOp::Omit(n)),
+      HeaderPatchOp::Set(v) => HeaderValue::from_bytes(v.as_bytes()).ok().map(|hv| CompiledPatchOp::Set(n, hv)),
+      HeaderPatchOp::Append(v) => HeaderValue::from_bytes(v.as_bytes()).ok().map(|hv| CompiledPatchOp::Append(n, hv)),
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn apply_compiled_op(map: &mut HeaderMapInner, op: CompiledPatchOp) {
+    match op {
+      CompiledPatchOp::Set(n, hv) => map.insert(n, hv),
+      CompiledPatchOp::Append(n, hv) => map.append(n, hv),
+      CompiledPatchOp::Omit(n) => map.remove(n),
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn apply_compiled(compiled: &CompiledPatch, target: &mut HttpHeaders) {
+    bail_if!(compiled.ops.is_empty());
+    if let Some(pre) = &compiled.prebaked {
+      bail_if!(target.map.is_empty(), target.map = Arc::clone(pre));
+      if target.map.len() < pre.len() {
+        let mut out = (**pre).clone();
+        out.reserve(target.map.len());
+        target.map.iter().for_each(|(k, v)| _ = (!pre.contains_key(k) && !compiled.omitted_keys.contains(k)).then(|| out.append(k.clone(), v.clone())));
+        return target.map = Arc::new(out);
+      }
+    }
+    bail_if!(compiled.write_count == 0 && !compiled.ops.iter().any(|op| matches!(op, CompiledPatchOp::Omit(n) if target.map.contains_key(n))));
+    let map = Arc::make_mut(&mut target.map);
+    (compiled.write_count > 1).then(|| map.reserve(compiled.write_count));
+    compiled.ops.iter().for_each(|op| Self::apply_compiled_op(map, op.clone()));
+  }
   pub(crate) fn apply_to_unique(&self, target: &mut HttpHeaders) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(inner) = &self.inner {
-      let ops_len = inner.ops.len();
+      if let Some(compiled) = inner.compiled.get() {
+        return Self::apply_compiled(compiled, target);
+      }
       let mut reserved = false;
       for (k, op) in &inner.ops {
         if check_patch_op(k, op).0.is_some() {
           continue;
         }
-        let Ok(n) = HeaderName::from_bytes(k.as_bytes()) else { continue };
-        match op {
-          HeaderPatchOp::Omit => {
-            if target.map.contains_key(&n) {
-              Arc::make_mut(&mut target.map).remove(n);
-            }
-          }
-          HeaderPatchOp::Set(v) => {
-            if let Ok(hv) = HeaderValue::from_bytes(v.as_bytes()) {
-              let m = Arc::make_mut(&mut target.map);
-              if !reserved {
-                m.reserve(ops_len);
-                reserved = true;
-              }
-              m.insert(n, hv);
-            }
-          }
-          HeaderPatchOp::Append(v) => {
-            if let Ok(hv) = HeaderValue::from_bytes(v.as_bytes()) {
-              let m = Arc::make_mut(&mut target.map);
-              if !reserved {
-                m.reserve(ops_len);
-                reserved = true;
-              }
-              m.append(n, hv);
-            }
-          }
+        let Some(cop) = Self::parse_patch_op(k, op) else { continue };
+        if let CompiledPatchOp::Omit(ref n) = cop
+          && !target.map.contains_key(n)
+        {
+          continue;
         }
+        let map = Arc::make_mut(&mut target.map);
+        if !reserved && !matches!(cop, CompiledPatchOp::Omit(_)) {
+          map.reserve(inner.ops.len());
+          reserved = true;
+        }
+        Self::apply_compiled_op(map, cop);
       }
     }
     #[cfg(target_arch = "wasm32")]
@@ -506,17 +526,13 @@ impl HeaderPatch {
             validation_err.get_or_insert_with(|| (k.clone(), msg));
             continue;
           }
-          let Ok(n) = HeaderName::from_bytes(k.as_bytes()) else { continue };
-          match op {
-            HeaderPatchOp::Omit => ops.push(CompiledPatchOp::Omit(n)),
-            HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) => {
-              if let Ok(hv) = HeaderValue::from_bytes(v.as_bytes()) {
-                let is_app = matches!(op, HeaderPatchOp::Append(_));
-                (write_count, has_append) = (write_count + 1, has_append || is_app);
-                ops.push(if is_app { CompiledPatchOp::Append(n, hv) } else { CompiledPatchOp::Set(n, hv) });
-              }
-            }
+          let Some(cop) = Self::parse_patch_op(k, op) else { continue };
+          match &cop {
+            CompiledPatchOp::Set(_, _) => write_count += 1,
+            CompiledPatchOp::Append(_, _) => (write_count, has_append) = (write_count + 1, true),
+            CompiledPatchOp::Omit(_) => {}
           }
+          ops.push(cop);
         }
         let (prebaked, omitted_keys) = if !has_append && write_count >= 2 {
           let (mut pre, mut omitted) = (HeaderMapInner::with_capacity(write_count), Vec::new());
@@ -531,24 +547,7 @@ impl HeaderPatch {
         };
         CompiledPatch { ops, validation_err, touches_ae_or_range, write_count, prebaked, omitted_keys }
       });
-      bail_if!(compiled.ops.is_empty());
-      if let Some(pre) = &compiled.prebaked {
-        bail_if!(target.map.is_empty(), target.map = Arc::clone(pre));
-        if target.map.len() < pre.len() {
-          let mut out = (**pre).clone();
-          out.reserve(target.map.len());
-          target.map.iter().for_each(|(k, v)| _ = (!pre.contains_key(k) && !compiled.omitted_keys.contains(k)).then(|| out.append(k.clone(), v.clone())));
-          return target.map = Arc::new(out);
-        }
-      }
-      bail_if!(compiled.write_count == 0 && !compiled.ops.iter().any(|op| matches!(op, CompiledPatchOp::Omit(n) if target.map.contains_key(n))));
-      let map = Arc::make_mut(&mut target.map);
-      (compiled.write_count > 1).then(|| map.reserve(compiled.write_count));
-      compiled.ops.iter().for_each(|op| match op {
-        CompiledPatchOp::Set(n, hv) => map.insert(n.clone(), hv.clone()),
-        CompiledPatchOp::Append(n, hv) => map.append(n.clone(), hv.clone()),
-        CompiledPatchOp::Omit(n) => map.remove(n),
-      });
+      Self::apply_compiled(compiled, target);
     }
     #[cfg(target_arch = "wasm32")]
     self.entries().iter().for_each(|(k, op)| match op {

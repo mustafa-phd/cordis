@@ -451,20 +451,20 @@ impl StreamDecoder {
   }
 
   #[inline(never)]
-  pub(super) fn finish_into(self, b: &mut Budget, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<(), HttpError> {
+  pub(super) fn finish_into(&mut self, b: &mut Budget, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<(), HttpError> {
     match self {
       Self::DeflateInit(None) | Self::Inflate { ended: true, .. } | Self::Br { ended: true, .. } => {}
       Self::DeflateInit(Some(byte)) => {
-        Self::init_deflate(Some(byte), &[], b, out, scratch, true, None)?;
+        Self::init_deflate(Some(*byte), &[], b, out, scratch, true, None)?;
       }
-      Self::Inflate { mut dec, .. } => drop(inflate_into(dec.dec_mut()?, &[], b, out, scratch, true, None)?),
+      Self::Inflate { dec, .. } => drop(inflate_into(dec.dec_mut()?, &[], b, out, scratch, true, None)?),
       Self::Gz(g) => g.1.finish()?,
-      Self::Br { mut state, .. } => drop(brotli_run_chunk(&mut state, &[], b, out, scratch, true, None)?),
-      Self::Zstd(mut p, mut inf, mut st) => {
-        if inf {
-          zstd_run_chunk(p.dec_mut()?, &[], b, (out, scratch), &mut inf, &mut st, None)?;
+      Self::Br { state, .. } => drop(brotli_run_chunk(state, &[], b, out, scratch, true, None)?),
+      Self::Zstd(p, inf, st) => {
+        if *inf {
+          zstd_run_chunk(p.dec_mut()?, &[], b, (out, scratch), inf, st, None)?;
         }
-        ensure!(!inf, dec_msg("decompress: incomplete zstd frame"));
+        ensure!(!*inf, dec_msg("decompress: incomplete zstd frame"));
       }
     }
     Ok(())
