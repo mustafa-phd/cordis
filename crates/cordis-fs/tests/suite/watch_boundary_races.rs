@@ -1207,14 +1207,103 @@ async fn linux_stale_dir_replacement_before_new_subdir_watch_under_recursive_anc
     sub.expect(WatchEventKind::Create, "/outer/ancestor/sub/after.txt").await;
     ancestor.expect(WatchEventKind::Create, "/outer/ancestor/sub/after.txt").await;
 
+    dir.write_file("outer/ancestor/sub/nested/deep_after.txt", "3");
     if recursive {
-      dir.write_file("outer/ancestor/sub/nested/deep_after.txt", "3");
       sub.expect(WatchEventKind::Create, "/outer/ancestor/sub/nested/deep_after.txt").await;
-      ancestor.expect(WatchEventKind::Create, "/outer/ancestor/sub/nested/deep_after.txt").await;
     }
+    ancestor.expect(WatchEventKind::Create, "/outer/ancestor/sub/nested/deep_after.txt").await;
 
     sub.dispose();
     ancestor.dispose();
     wait_until("stale new subdir cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+  }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_stale_restore_preserves_recursive_ancestor_and_independent_descendants() {
+  let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+
+  // 1. Existing non-recursive subdir watch under an active recursive ancestor:
+  // replacing the directory and adding another non-recursive watch on `sub/` must preserve
+  // recursive coverage for nested files under `ancestor/`.
+  {
+    let dir = TempDir::new_canonical("fs-stale-existing-sub-covered");
+    dir.create_dir("outer/ancestor/sub/nested");
+    let ancestor_url = dir_url(&dir, "outer/ancestor/");
+    let sub_url = dir_url(&dir, "outer/ancestor/sub/");
+
+    let mut ancestor = WatchHarness::start_exclusive(&fs, &ancestor_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+    let mut sub1 = WatchHarness::start_exclusive(&fs, &sub_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+    dir.write_file("outer/ancestor/sub/before.txt", "1");
+    sub1.expect(WatchEventKind::Create, "/outer/ancestor/sub/before.txt").await;
+    ancestor.expect(WatchEventKind::Create, "/outer/ancestor/sub/before.txt").await;
+
+    std::fs::rename(dir.join("outer"), dir.join("outer_old")).unwrap();
+    dir.create_dir("outer/ancestor/sub/nested");
+
+    let mut sub2 = WatchHarness::start_exclusive(&fs, &sub_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+    dir.write_file("outer/ancestor/sub/after.txt", "2");
+    sub2.expect(WatchEventKind::Create, "/outer/ancestor/sub/after.txt").await;
+    ancestor.expect(WatchEventKind::Create, "/outer/ancestor/sub/after.txt").await;
+
+    dir.write_file("outer/ancestor/sub/nested/deep_after.txt", "3");
+    ancestor.expect(WatchEventKind::Create, "/outer/ancestor/sub/nested/deep_after.txt").await;
+
+    sub2.dispose();
+    sub1.dispose();
+    ancestor.dispose();
+    wait_until("stale existing sub covered cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+  }
+
+  // 2. Non-recursive root watch with independent descendant watches (recursive, non-recursive, and
+  // one deleted during replacement): stale restore on `root/` must re-register surviving siblings
+  // without aborting on the deleted descendant.
+  {
+    let dir = TempDir::new_canonical("fs-stale-independent-descendants");
+    dir.create_dir("outer/root/keep_rec/deep");
+    dir.create_dir("outer/root/keep_nonrec");
+    dir.create_dir("outer/root/deleted");
+    let root_url = dir_url(&dir, "outer/root/");
+    let keep_rec_url = dir_url(&dir, "outer/root/keep_rec/");
+    let keep_nonrec_url = dir_url(&dir, "outer/root/keep_nonrec/");
+    let deleted_url = dir_url(&dir, "outer/root/deleted/");
+
+    let mut root1 = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+    let mut keep_rec = WatchHarness::start_exclusive(&fs, &keep_rec_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+    let mut keep_nonrec = WatchHarness::start_exclusive(&fs, &keep_nonrec_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+    let deleted = WatchHarness::start_exclusive(&fs, &deleted_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+
+    dir.write_file("outer/root/before.txt", "1");
+    root1.expect(WatchEventKind::Create, "/outer/root/before.txt").await;
+
+    // Replace unwatched `outer/` and recreate only `keep_rec/deep` and `keep_nonrec` (omit `deleted`).
+    std::fs::rename(dir.join("outer"), dir.join("outer_old")).unwrap();
+    dir.create_dir("outer/root/keep_rec/deep");
+    dir.create_dir("outer/root/keep_nonrec");
+
+    // Adding a non-recursive watch on `outer/root/` triggers stale restore with `!effective_rec`.
+    let mut root2 = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+
+    dir.write_file("outer/root/after.txt", "2");
+    root2.expect(WatchEventKind::Create, "/outer/root/after.txt").await;
+    root1.expect(WatchEventKind::Create, "/outer/root/after.txt").await;
+
+    dir.write_file("outer/root/keep_rec/deep/nested.txt", "3");
+    keep_rec.expect(WatchEventKind::Create, "/outer/root/keep_rec/deep/nested.txt").await;
+
+    dir.write_file("outer/root/keep_nonrec/direct.txt", "4");
+    keep_nonrec.expect(WatchEventKind::Create, "/outer/root/keep_nonrec/direct.txt").await;
+
+    root2.dispose();
+    deleted.dispose();
+    keep_nonrec.dispose();
+    keep_rec.dispose();
+    root1.dispose();
+    wait_until("stale independent descendants cleanup", || async { count_inotify_watches() <= initial_wd }).await;
   }
 }
