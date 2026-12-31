@@ -600,12 +600,13 @@ fn decode_json_string_bounded(raw: &str, max_bytes: usize) -> Option<String> {
   let mut out = String::with_capacity(inner.len().min(max_bytes));
   let mut i = 0;
   let validate_full = inner.len() <= max_bytes.saturating_mul(6);
+  let mut truncated = false;
   while i < inner.len() {
     let b = inner[i];
     if b == b'"' || b < 0x20 {
       return None;
     }
-    if b == b'\\' {
+    let ch = if b == b'\\' {
       i += 1;
       if i >= inner.len() {
         return None;
@@ -640,19 +641,20 @@ fn decode_json_string_bounded(raw: &str, max_bytes: usize) -> Option<String> {
         _ => return None,
       };
       i += 1;
-      if out.len().saturating_add(ch.len_utf8()) <= max_bytes {
-        out.push(ch);
-      } else if !validate_full {
-        return Some(out);
-      }
+      ch
     } else {
       let rest = &raw[1 + i..raw.len() - 1];
       let ch = rest.chars().next()?;
       i += ch.len_utf8();
+      ch
+    };
+    if !truncated {
       if out.len().saturating_add(ch.len_utf8()) <= max_bytes {
         out.push(ch);
       } else if !validate_full {
         return Some(out);
+      } else {
+        truncated = true;
       }
     }
   }
