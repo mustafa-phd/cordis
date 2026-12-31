@@ -954,12 +954,39 @@ pub mod blobstore {
     handle: wit_ty::IncomingValue,
   }
 
+  pub struct IncomingValueStream {
+    size: u64,
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    stream: Option<wit_streams::InputStream>,
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    data: Vec<u8>,
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    offset: usize,
+  }
+
   pub struct OutgoingValue {
     #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
     handle: wit_ty::OutgoingValue,
   }
 
-  impl_named_debug! { Container => "Container", name; IncomingValue => "IncomingValue", size; }
+  pub struct OutgoingValueWriter {
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    stream: Option<wit_streams::OutputStream>,
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    value: Option<wit_ty::OutgoingValue>,
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    sink: Option<alloc::rc::Rc<core::cell::RefCell<Vec<u8>>>>,
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    closed: bool,
+  }
+
+  impl_named_debug! { Container => "Container", name; IncomingValue => "IncomingValue", size; IncomingValueStream => "IncomingValueStream", size; }
+
+  impl fmt::Debug for OutgoingValueWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.debug_struct("OutgoingValueWriter").finish_non_exhaustive()
+    }
+  }
 
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
   fn map_stream_err(err: wit_streams::StreamError) -> BlobError {
@@ -1008,6 +1035,11 @@ pub mod blobstore {
       self.write_data(name, &out)?;
       out.write_all_and_finish(data)
     }
+    pub fn write_stream(&self, name: &str) -> Result<OutgoingValueWriter, BlobError> {
+      let out = OutgoingValue::new()?;
+      self.write_data(name, &out)?;
+      out.into_writer()
+    }
     pub fn list_all_objects(&self) -> Result<Vec<String>, BlobError> {
       let stream = self.list_objects()?;
       let mut all = Vec::new();
@@ -1028,39 +1060,224 @@ pub mod blobstore {
 
   impl_wasi_methods! { IncomingValue;
     consume_sync(self) -> Result<Vec<u8>, BlobError> { wit_ty::IncomingValue::incoming_value_consume_sync(self.handle).map_err(BlobError::Store) }
-    read_all(self) -> Result<Vec<u8>, BlobError> {
-      {
-        let stream = wit_ty::IncomingValue::incoming_value_consume_async(self.handle).map_err(BlobError::Store)?;
-        let mut out = Vec::new();
-        loop {
-          match stream.blocking_read(64 * 1024) {
-            Ok(chunk) if !chunk.is_empty() => out.extend_from_slice(&chunk),
-            Ok(_) => {}
-            Err(wit_streams::StreamError::Closed) => return Ok(out),
-            Err(err) => return Err(map_stream_err(err)),
-          }
-        }
-      }
+    into_stream(self) -> Result<IncomingValueStream, BlobError> {
+      wit_ty::IncomingValue::incoming_value_consume_async(self.handle)
+        .map(|stream| IncomingValueStream { size: self.size, stream: Some(stream) })
+        .map_err(BlobError::Store)
     }
   }
   impl IncomingValue {
     pub fn size(&self) -> u64 {
       self.size
     }
+    pub fn read_all(self) -> Result<Vec<u8>, BlobError> {
+      let mut stream = self.into_stream()?;
+      let mut out = Vec::new();
+      while let Some(chunk) = stream.next_chunk(65_536)? {
+        if out.is_empty() {
+          out = chunk;
+        } else {
+          out.extend_from_slice(&chunk);
+        }
+      }
+      Ok(out)
+    }
+  }
+
+  impl IncomingValueStream {
+    pub fn size(&self) -> u64 {
+      self.size
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    pub fn from_bytes(data: impl Into<Vec<u8>>) -> Self {
+      let data = data.into();
+      let size = data.len() as u64;
+      Self { size, data, offset: 0 }
+    }
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, BlobError> {
+      let Some(stream) = self.stream.as_ref() else {
+        return Ok(None);
+      };
+      let max = max_bytes.clamp(1, 65_536) as u64;
+      loop {
+        match stream.blocking_read(max) {
+          Ok(chunk) if chunk.is_empty() => continue,
+          Ok(chunk) => return Ok(Some(chunk)),
+          Err(wit_streams::StreamError::Closed) => {
+            self.stream = None;
+            return Ok(None);
+          }
+          Err(err) => {
+            self.stream = None;
+            return Err(map_stream_err(err));
+          }
+        }
+      }
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, BlobError> {
+      if self.offset >= self.data.len() {
+        return Ok(None);
+      }
+      let n = (self.data.len() - self.offset).min(max_bytes.clamp(1, 65_536));
+      if self.offset == 0 && n == self.data.len() {
+        return Ok(Some(core::mem::take(&mut self.data)));
+      }
+      let end = self.offset + n;
+      let chunk = self.data[self.offset..end].to_vec();
+      self.offset = end;
+      Ok(Some(chunk))
+    }
+  }
+
+  #[cfg(feature = "std")]
+  impl std::io::Read for IncomingValueStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+      if buf.is_empty() {
+        return Ok(0);
+      }
+      loop {
+        match self.next_chunk(buf.len()).map_err(|e| std::io::Error::other(e.to_string()))? {
+          Some(chunk) if chunk.is_empty() => continue,
+          Some(chunk) => {
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            return Ok(n);
+          }
+          None => return Ok(0),
+        }
+      }
+    }
   }
 
   impl_wasi_methods! { OutgoingValue;
     new() -> Result<Self, BlobError> { Ok(Self { handle: wit_ty::OutgoingValue::new_outgoing_value() }) }
     finish(self) -> Result<(), BlobError> { wit_ty::OutgoingValue::finish(self.handle).map_err(BlobError::Store) }
-    write_all_and_finish(self, data: &[u8]) -> Result<(), BlobError> {
-      {
-        let stream = self.handle.outgoing_value_write_body().map_err(|()| BlobError::Stream(String::from("failed to open outgoing-value body stream")))?;
-        for chunk in data.chunks(4096) {
-          stream.blocking_write_and_flush(chunk).map_err(map_stream_err)?;
-        }
-        drop(stream);
-        wit_ty::OutgoingValue::finish(self.handle).map_err(BlobError::Store)
+    into_writer(self) -> Result<OutgoingValueWriter, BlobError> {
+      self
+        .handle
+        .outgoing_value_write_body()
+        .map(|stream| OutgoingValueWriter { stream: Some(stream), value: Some(self.handle) })
+        .map_err(|()| BlobError::Stream(String::from("failed to open outgoing-value body stream")))
+    }
+  }
+
+  impl OutgoingValue {
+    pub fn write_all_and_finish(self, data: &[u8]) -> Result<(), BlobError> {
+      let mut writer = self.into_writer()?;
+      writer.write_chunk(data)?;
+      writer.finish()
+    }
+  }
+
+  const OUTGOING_STREAM_CLOSED_ERR: &str = "outgoing blobstore stream already finished or closed";
+
+  impl OutgoingValueWriter {
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    pub fn in_memory() -> (Self, alloc::rc::Rc<core::cell::RefCell<Vec<u8>>>) {
+      let sink = alloc::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
+      (Self { sink: Some(alloc::rc::Rc::clone(&sink)), closed: false }, sink)
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    pub fn closed() -> Self {
+      Self { sink: None, closed: true }
+    }
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    pub fn write_chunk(&mut self, data: &[u8]) -> Result<(), BlobError> {
+      let Some(stream) = self.stream.as_ref() else {
+        return Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR)));
+      };
+      if data.is_empty() {
+        return Ok(());
       }
+      for chunk in data.chunks(4096) {
+        if let Err(err) = stream.blocking_write_and_flush(chunk) {
+          if matches!(err, wit_streams::StreamError::Closed) {
+            self.stream = None;
+          }
+          return Err(map_stream_err(err));
+        }
+      }
+      Ok(())
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    pub fn write_chunk(&mut self, data: &[u8]) -> Result<(), BlobError> {
+      let Some(sink) = self.sink.as_ref().filter(|_| !self.closed) else {
+        return Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR)));
+      };
+      if data.is_empty() {
+        return Ok(());
+      }
+      let mut buf = sink.borrow_mut();
+      for chunk in data.chunks(4096) {
+        buf.extend_from_slice(chunk);
+      }
+      Ok(())
+    }
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    pub fn flush(&mut self) -> Result<(), BlobError> {
+      let Some(stream) = self.stream.as_ref() else {
+        return Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR)));
+      };
+      if let Err(err) = stream.blocking_flush() {
+        if matches!(err, wit_streams::StreamError::Closed) {
+          self.stream = None;
+        }
+        return Err(map_stream_err(err));
+      }
+      Ok(())
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    pub fn flush(&mut self) -> Result<(), BlobError> {
+      if self.closed || self.sink.is_none() {
+        return Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR)));
+      }
+      Ok(())
+    }
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    pub fn finish(mut self) -> Result<(), BlobError> {
+      drop(self.stream.take());
+      match self.value.take() {
+        Some(handle) => wit_ty::OutgoingValue::finish(handle).map_err(BlobError::Store),
+        None => Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR))),
+      }
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    pub fn finish(mut self) -> Result<(), BlobError> {
+      if self.closed || self.sink.is_none() {
+        return Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR)));
+      }
+      self.closed = true;
+      self.sink = None;
+      Ok(())
+    }
+  }
+
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  impl Drop for OutgoingValueWriter {
+    fn drop(&mut self) {
+      drop(self.stream.take());
+      drop(self.value.take());
+    }
+  }
+
+  impl fmt::Write for OutgoingValueWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+      self.write_chunk(s.as_bytes()).map_err(|_| fmt::Error)
+    }
+  }
+
+  #[cfg(feature = "std")]
+  impl std::io::Write for OutgoingValueWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+      if buf.is_empty() {
+        return Ok(0);
+      }
+      self.write_chunk(buf).map(|()| buf.len()).map_err(|e| std::io::Error::other(e.to_string()))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      OutgoingValueWriter::flush(self).map_err(|e| std::io::Error::other(e.to_string()))
     }
   }
 
