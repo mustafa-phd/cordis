@@ -355,12 +355,12 @@ impl<V: Eq + std::hash::Hash + Clone> DirIndex<V> {
 }
 #[derive(Default)]
 pub(super) struct ResolvedShard {
-  pub(super) unscoped: FastMap<Arc<Path>, Arc<ResolvedEntry>>,
+  unscoped: FastMap<Arc<Path>, Arc<ResolvedEntry>>,
   pub(super) scoped: FifoMap<Arc<Path>, Arc<Path>, Arc<ResolvedEntry>>,
 }
 #[derive(Default)]
 pub(super) struct ShardSlot {
-  pub(super) last: ArcSwapOption<ResolvedEntry>,
+  last: ArcSwapOption<ResolvedEntry>,
   pub(super) data: RwLock<ResolvedShard>,
   pub(super) resolve_lock: Mutex<()>,
   pub(super) version: AtomicU64,

@@ -276,10 +276,37 @@ pub(crate) struct ComponentExec {
   pub has_dup_props: bool,
   pub has_props_key: bool,
 }
-type ExprProg = (OpRange, u32, u16, u16);
-type TernaryFieldExec = (u32, StrSpan, u32, u32, StrSpan, StrSpan, bool, WriteCtx, u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExprProg {
+  pub range: OpRange,
+  pub static_fuel: u32,
+  pub max_depth: u16,
+  pub max_stack: u16,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TernaryFieldExec {
+  pub slot: u32,
+  pub field: StrSpan,
+  pub then_prog: u32,
+  pub else_prog: u32,
+  pub then_str: StrSpan,
+  pub else_str: StrSpan,
+  pub has_pre: bool,
+  pub ctx: WriteCtx,
+  pub span: u32,
+}
 type CondExec = (Vec<(u32, u32, OpRange)>, OpRange, u32);
-type LoopExec = (u32, u32, Option<u32>, u32, OpRange, OpRange, u32, BlockBatch);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LoopExec {
+  pub iterable_prog: u32,
+  pub item_slot: u32,
+  pub index_slot: Option<u32>,
+  pub span: u32,
+  pub body: OpRange,
+  pub else_range: OpRange,
+  pub est_body_bytes: u32,
+  pub batch: BlockBatch,
+}
 type SanitizedExec = (SanitizedAttrKind, OpRange, u32);
 type GuardedExec = (StrSpan, char, GuardedTarget, u32);
 type SlotExec = (Option<StrSpan>, OpRange);
@@ -329,8 +356,8 @@ impl ExecProgram {
   }
   #[inline]
   pub(crate) fn expr_prog(&self, idx: u32) -> (&[ExprInstr], u32, u16, u16) {
-    let (r, f, d, s) = self.expr_progs[idx as usize];
-    (&self.expr_instrs[r.0 as usize..r.1 as usize], f, d, s)
+    let ep = self.expr_progs[idx as usize];
+    (&self.expr_instrs[ep.range.0 as usize..ep.range.1 as usize], ep.static_fuel, ep.max_depth, ep.max_stack)
   }
   pub(crate) fn fill_call_maps(&self, comp: &ComponentExec, callee: &Self, pbuf: &mut [u8], sbuf: &mut [u8]) -> (u8, u8) {
     fn fill_map<'a, S, T>(src: &'a [S], dst: &'a [T], out: &mut [u8], src_key: impl Fn(&'a S) -> &'a str, dst_key: impl Fn(&'a T) -> &'a str) -> u8 {

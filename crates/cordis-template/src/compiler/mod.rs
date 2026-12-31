@@ -87,38 +87,38 @@ impl TemplateCompiler {
 }
 
 #[inline]
-pub(super) fn tag_delim(b: Option<&u8>) -> bool {
+fn tag_delim(b: Option<&u8>) -> bool {
   b.is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
 }
 
 #[inline]
-pub(super) fn is_tag_end(bytes: &[u8], i: usize, end: usize) -> bool {
+fn is_tag_end(bytes: &[u8], i: usize, end: usize) -> bool {
   bytes[i] == b'>' || (bytes[i] == b'/' && i + 1 < end && bytes[i + 1] == b'>')
 }
 
-pub(super) struct LowerState<'a> {
-  pub(super) exprs: Vec<ExprNode>,
-  pub(super) scopes: ScopeTable<'a>,
-  pub(super) next_slot: u32,
+struct LowerState<'a> {
+  exprs: Vec<ExprNode>,
+  scopes: ScopeTable<'a>,
+  next_slot: u32,
 }
 
-pub(super) struct Scanner<'a, 'b> {
-  pub(super) src: &'a str,
-  pub(super) line_starts: &'a [usize],
-  pub(super) last_line: Cell<usize>,
-  pub(super) i: usize,
-  pub(super) end: usize,
-  pub(super) depth: usize,
-  pub(super) max_depth: usize,
-  pub(super) limits: &'a VmLimits,
-  pub(super) eof_no_gt: bool,
-  pub(super) foreign_ns: ForeignNsTracker,
-  pub(super) lower: &'b mut LowerState<'a>,
+struct Scanner<'a, 'b> {
+  src: &'a str,
+  line_starts: &'a [usize],
+  last_line: Cell<usize>,
+  i: usize,
+  end: usize,
+  depth: usize,
+  max_depth: usize,
+  limits: &'a VmLimits,
+  eof_no_gt: bool,
+  foreign_ns: ForeignNsTracker,
+  lower: &'b mut LowerState<'a>,
 }
 
 impl<'a> Scanner<'a, '_> {
   #[inline(always)]
-  pub(super) fn suppresses_nonce(&self) -> bool {
+  fn suppresses_nonce(&self) -> bool {
     self.foreign_ns.suppresses_nonce()
   }
   #[inline]
@@ -130,7 +130,7 @@ impl<'a> Scanner<'a, '_> {
     self.foreign_ns.on_close(tag);
   }
   #[inline]
-  pub(super) fn with_foreign_scope<T>(&mut self, reset: bool, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
+  fn with_foreign_scope<T>(&mut self, reset: bool, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
     let saved = self.foreign_ns;
     if reset {
       self.foreign_ns.reset();
@@ -139,15 +139,15 @@ impl<'a> Scanner<'a, '_> {
     self.foreign_ns = saved;
     res
   }
-  pub(super) fn compile_lower(&mut self, src: &str, sp: SourceSpan) -> Result<ExprId, TemplateError> {
+  fn compile_lower(&mut self, src: &str, sp: SourceSpan) -> Result<ExprId, TemplateError> {
     let scopes = &self.lower.scopes;
     compile_expr_into(src, sp, self.limits, &mut self.lower.exprs, &|name| scopes.get(name))
   }
-  pub(super) fn rest(&self) -> &'a str {
+  fn rest(&self) -> &'a str {
     &self.src[self.i..self.end]
   }
   #[inline]
-  pub(super) fn sp(&self, off: usize) -> SourceSpan {
+  fn sp(&self, off: usize) -> SourceSpan {
     let (end, cur, ls) = (off.min(self.src.len()), self.last_line.get(), self.line_starts);
     let idx = if end < ls[cur] {
       ls[..cur].partition_point(|&s| s <= end).saturating_sub(1)
@@ -162,7 +162,7 @@ impl<'a> Scanner<'a, '_> {
     SourceSpan::new(idx + 1, end - ls[idx] + 1, end)
   }
   #[inline]
-  pub(super) fn flush_lit(ops: &mut Vec<IrOp>, lit: &mut String) {
+  fn flush_lit(ops: &mut Vec<IrOp>, lit: &mut String) {
     if !lit.is_empty() {
       match ops.last_mut() {
         Some(IrOp::StaticHtml(prev)) => (prev.push_str(lit), lit.clear()).1,
@@ -170,10 +170,10 @@ impl<'a> Scanner<'a, '_> {
       }
     }
   }
-  pub(super) fn push_ops(ops: &mut Vec<IrOp>, parts: Vec<IrOp>) {
+  fn push_ops(ops: &mut Vec<IrOp>, parts: Vec<IrOp>) {
     parts.into_iter().for_each(|op| if let IrOp::StaticHtml(mut s) = op { Self::flush_lit(ops, &mut s) } else { ops.push(op) });
   }
-  pub(super) fn dive<T>(&mut self, off: usize, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
+  fn dive<T>(&mut self, off: usize, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
     (self.depth < self.max_depth).then_some(()).ok_or_else(|| TemplateError::parse(format!("maximum template nesting depth ({}) exceeded", self.max_depth), self.sp(off)))?;
     (self.depth += 1, {
       let r = f(self);
@@ -202,7 +202,7 @@ impl<'a> Scanner<'a, '_> {
     let res = self.scan_block_body(mode, &[close_kw])?;
     (self.i < self.end && self.read_braced()?.0.trim() == close_kw).then_some(res).ok_or_else(|| TemplateError::parse(format!("expected `{{{close_kw}}}` after `{{:else}}`"), self.sp(open)))
   }
-  pub(super) fn scan_body(&mut self, close_tag: Option<&str>, stop_kws: &[&str], text_ctx: EscapeContext, mut named_slots: SlotTarget<'_>) -> Result<Vec<IrOp>, TemplateError> {
+  fn scan_body(&mut self, close_tag: Option<&str>, stop_kws: &[&str], text_ctx: EscapeContext, mut named_slots: SlotTarget<'_>) -> Result<Vec<IrOp>, TemplateError> {
     let rem = if self.depth == 0 { self.end.saturating_sub(self.i) } else { 0 };
     let (mut ops, mut lit, mut same_tag_depth, check_lt) =
       (Vec::with_capacity((rem / 64).clamp(usize::from(rem > 0) * 4, 64)), String::with_capacity(rem.min(256)), 0usize, text_ctx == EscapeContext::Text || close_tag.is_some());
@@ -442,7 +442,7 @@ impl<'a> Scanner<'a, '_> {
     self.i = full_end;
     (Self::route_slotted(ops, lit, named_slots.route_mut(), detected_slot, elem_ops, elem_lit), Ok(())).1
   }
-  pub(super) fn scan_sub_range(&mut self, start: usize, end: usize, text_ctx: EscapeContext) -> Result<Vec<IrOp>, TemplateError> {
+  fn scan_sub_range(&mut self, start: usize, end: usize, text_ctx: EscapeContext) -> Result<Vec<IrOp>, TemplateError> {
     Scanner { last_line: Cell::new(self.last_line.get()), i: start, end, eof_no_gt: false, lower: self.lower, ..*self }.scan_body(None, &[], text_ctx, SlotTarget::None)
   }
   fn scan_if(&mut self, cond_src: &str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<(IrOp, NoncePlan), TemplateError> {
@@ -530,7 +530,7 @@ impl<'a> Scanner<'a, '_> {
   }
 }
 
-pub(super) enum SlotTarget<'s> {
+enum SlotTarget<'s> {
   None,
   Route(&'s mut BTreeMap<String, Vec<IrOp>>),
   ForbidInBlock,
@@ -547,12 +547,12 @@ impl SlotTarget<'_> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum BlockMode {
+enum BlockMode {
   Content(EscapeContext, bool),
   HtmlAttrs(bool, bool),
 }
 
-pub(super) fn is_stop_kw(rest: &str, stop_kws: &[&str]) -> bool {
+fn is_stop_kw(rest: &str, stop_kws: &[&str]) -> bool {
   !stop_kws.is_empty() && rest.starts_with('{') && !rest.starts_with("{{") && stop_kws.iter().any(|kw| strip_kw_rel(rest[1..].trim_start(), kw).is_some())
 }
 
@@ -586,7 +586,7 @@ fn split_each_header(header: &str) -> Option<(&str, &str)> {
   split_at.map(|p| (&header[..p], &header[p + 2..]))
 }
 
-pub(super) fn strip_kw_rel<'a>(s: &'a str, kw: &str) -> Option<(&'a str, usize)> {
+fn strip_kw_rel<'a>(s: &'a str, kw: &str) -> Option<(&'a str, usize)> {
   let after = s.strip_prefix(kw).filter(|r| r.is_empty() || r.starts_with(|c: char| c.is_ascii_whitespace() || c == '}'))?;
   let ws = after.len() - after.trim_start().len();
   Some((after[ws..].trim_end(), kw.len() + ws))

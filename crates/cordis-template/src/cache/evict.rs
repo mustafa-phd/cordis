@@ -14,10 +14,10 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct WaitingDeps {
-  pub(super) by_path: FastMap<Arc<Path>, FastSet<TemplateId>>,
+  by_path: FastMap<Arc<Path>, FastSet<TemplateId>>,
   pub(super) by_parent: FifoMap<TemplateId, Arc<Path>, ()>,
   pub(super) overflowed_parents: FastSet<TemplateId>,
-  pub(super) dirs: DirIndex<Arc<Path>>,
+  dirs: DirIndex<Arc<Path>>,
 }
 
 impl WaitingDeps {

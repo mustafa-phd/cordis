@@ -1,6 +1,6 @@
 use super::{
-  BinOp, BlockBatch, ComponentExec, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, ExprId, ExprInstr, ExprNode, FastPropArg, Frontmatter, GuardedTarget, InlineSummary, IrOp, MAX_EXEC_BUILD_DEPTH,
-  MAX_EXPR_INSTRS, MAX_EXPR_NODES, MAX_EXPR_STACK, OpRange, PropArg, SimpleRef, StrSpan, WriteCtx, check_max, checked_u32, depth_err, push_table,
+  BinOp, BlockBatch, ComponentExec, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, ExprId, ExprInstr, ExprNode, ExprProg, FastPropArg, Frontmatter, GuardedTarget, InlineSummary, IrOp, LoopExec,
+  MAX_EXEC_BUILD_DEPTH, MAX_EXPR_INSTRS, MAX_EXPR_NODES, MAX_EXPR_STACK, OpRange, PropArg, SimpleRef, StrSpan, TernaryFieldExec, WriteCtx, check_max, checked_u32, depth_err, push_table,
 };
 use crate::error::{SourceSpan, TemplateError};
 use cordis_ssr::{CleanHtmlScanState, CleanHtmlValidator, TemplateChunkFlags, TemplateValue, scan_clean_html_chunk};
@@ -242,7 +242,7 @@ impl ExecProgram {
     })?;
     let start = checked_u32(self.expr_instrs.len(), "expression instruction")?;
     self.expr_instrs.extend(instrs);
-    push_table(&mut self.expr_progs, ((start, checked_u32(self.expr_instrs.len(), "expression instruction")?), static_fuel, max_depth, max_stack), "expression program")
+    push_table(&mut self.expr_progs, ExprProg { range: (start, checked_u32(self.expr_instrs.len(), "expression instruction")?), static_fuel, max_depth, max_stack }, "expression program")
   }
   fn lower_write(&mut self, exprs: &[ExprNode], expr: ExprId, ctx: WriteCtx, span: u32, prop_idx: &mut Option<HashMap<String, u32>>, meta: &mut BuildMeta) -> Result<ExecOp, TemplateError> {
     if let Some(target) = self.try_lower_simple_ref(exprs, expr, prop_idx)? {
@@ -267,7 +267,7 @@ impl ExecProgram {
         let pre = self.pre_render_literal(tv, ctx)?.and_then(|ts| self.pre_render_literal(ev, ctx).transpose().map(|r| r.map(|es| (ts, es)))).transpose()?;
         let (then_str, else_str, has_pre) = pre.map_or(((0, 0), (0, 0), false), |(ts, es)| (ts, es, true));
         let (then_prog, else_prog) = (self.compile_expr(exprs, *then_expr, prop_idx, meta)?, self.compile_expr(exprs, *else_expr, prop_idx, meta)?);
-        Ok(ExecOp::WriteLocalFieldTernary(push_table(&mut self.ternaries, (*slot, field, then_prog, else_prog, then_str, else_str, has_pre, ctx, span), "ternary op")?))
+        Ok(ExecOp::WriteLocalFieldTernary(push_table(&mut self.ternaries, TernaryFieldExec { slot: *slot, field, then_prog, else_prog, then_str, else_str, has_pre, ctx, span }, "ternary op")?))
       }
       _ => Ok(ExecOp::WriteExpr { prog_idx: self.compile_expr(exprs, expr, prop_idx, meta)?, ctx, span }),
     }
@@ -280,7 +280,10 @@ impl ExecProgram {
       ExecOp::WriteRef { target, .. } => Some((target.fuel_and_depth().0, 0, target.fuel_and_depth().1)),
       ExecOp::WriteLocalAddInt { .. } => Some((4, 0, 2)),
       ExecOp::WriteLocalFieldTernary(_) => Some((5, 0, 2)),
-      ExecOp::WriteExpr { prog_idx, .. } => Some((self.expr_progs[prog_idx as usize].1.saturating_add(1), 0, self.expr_progs[prog_idx as usize].2)),
+      ExecOp::WriteExpr { prog_idx, .. } => {
+        let ep = self.expr_progs[prog_idx as usize];
+        Some((ep.static_fuel.saturating_add(1), 0, ep.max_depth))
+      }
       ExecOp::GuardedAttr(idx) if let GuardedTarget::Ref(r) = self.guarded[idx as usize].2 => Some((r.fuel_and_depth().0, 0, r.fuel_and_depth().1)),
       _ => None,
     }
@@ -333,10 +336,11 @@ impl ExecProgram {
           if let ExecOp::WriteLocalFieldTernary(idx) = e
             && track_html
             && meta.validator.is_clean()
-            && let (_, _, _, _, then_str, else_str, true, _, _) = self.ternaries[idx as usize]
+            && self.ternaries[idx as usize].has_pre
           {
+            let t = self.ternaries[idx as usize];
             let saved = meta.validator.snapshot();
-            for sp in [then_str, else_str] {
+            for sp in [t.then_str, t.else_str] {
               let mut st = saved;
               if !scan_clean_html_chunk(self.pool_str(sp), &mut st) || st != saved {
                 meta.validator.mark_dirty();
@@ -346,7 +350,10 @@ impl ExecProgram {
           }
           est_bytes = est_bytes.saturating_add(match e {
             ExecOp::WriteLocalAddInt { .. } => 6,
-            ExecOp::WriteLocalFieldTernary(idx) if self.ternaries[idx as usize].6 => self.ternaries[idx as usize].4.1.max(self.ternaries[idx as usize].5.1),
+            ExecOp::WriteLocalFieldTernary(idx) if self.ternaries[idx as usize].has_pre => {
+              let t = self.ternaries[idx as usize];
+              t.then_str.1.max(t.else_str.1)
+            }
             _ if ctx == Some(EscapeContext::SrcsetAttr) => 84,
             _ if ctx == Some(EscapeContext::UrlAttr) => 36,
             _ => 18,
@@ -429,7 +436,7 @@ impl ExecProgram {
             meta.validator.mark_dirty();
           }
           meta.validator.restore(saved);
-          ExecOp::Loop(push_table(&mut self.loops, (iterable_prog, *item_slot, *index_slot, sp, body, else_range, est_body_bytes, batch), "loop op")?)
+          ExecOp::Loop(push_table(&mut self.loops, LoopExec { iterable_prog, item_slot: *item_slot, index_slot: *index_slot, span: sp, body, else_range, est_body_bytes, batch }, "loop op")?)
         }
         IrOp::SlotOutlet { name, fallback } => {
           batch.straight_line = false;

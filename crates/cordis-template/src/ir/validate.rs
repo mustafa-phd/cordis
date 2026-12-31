@@ -44,8 +44,8 @@ impl ExecProgram {
   }
   fn check_expr_budget(&self, idx: u32, max_fuel: u32, max_depth: u16) -> Result<(), TemplateError> {
     self.check_expr(idx)?;
-    let (_, static_fuel, prog_depth, _) = self.expr_progs[idx as usize];
-    check_max(static_fuel <= max_fuel && prog_depth <= max_depth, || format!("expr_prog {idx} budget ({static_fuel}, {prog_depth}) exceeds precharge ({max_fuel}, {max_depth})"))
+    let ep = self.expr_progs[idx as usize];
+    check_max(ep.static_fuel <= max_fuel && ep.max_depth <= max_depth, || format!("expr_prog {idx} budget ({}, {}) exceeds precharge ({max_fuel}, {max_depth})", ep.static_fuel, ep.max_depth))
   }
   fn check_slot(&self, slot: u32) -> Result<(), TemplateError> {
     check_max(slot < self.max_slots, || format!("local slot {slot} out of bounds ({})", self.max_slots))
@@ -74,20 +74,20 @@ impl ExecProgram {
       self.check_str_span(comp.name)?;
     }
     let (mut has_host_call, mut expr_lit_bytes, mut min_credit) = (false, 0usize, Vec::<u64>::new());
-    for &((start, end), static_fuel, prog_depth, prog_stack) in &self.expr_progs {
-      let r = Self::check_op_range(self.expr_instrs.len(), (start, end), "expr_instrs")?;
+    for &ep in &self.expr_progs {
+      let r = Self::check_op_range(self.expr_instrs.len(), ep.range, "expr_instrs")?;
       if !r.is_empty() && depth_limit == 0 {
         return Err(depth_err(0));
       }
-      if usize::from(prog_depth) > depth_limit {
+      if usize::from(ep.max_depth) > depth_limit {
         return Err(depth_err(depth_limit));
       }
-      check_max(usize::from(prog_stack) <= MAX_EXPR_STACK, || format!("expression stack depth {prog_stack} exceeds maximum of {MAX_EXPR_STACK}"))?;
+      check_max(usize::from(ep.max_stack) <= MAX_EXPR_STACK, || format!("expression stack depth {} exceeds maximum of {MAX_EXPR_STACK}", ep.max_stack))?;
       let slice = &self.expr_instrs[r];
       if !slice.is_empty() {
         min_credit.clear();
         min_credit.resize(slice.len(), u64::MAX);
-        min_credit[0] = u64::from(static_fuel).saturating_mul(3).min(u64::MAX - 1);
+        min_credit[0] = u64::from(ep.static_fuel).saturating_mul(3).min(u64::MAX - 1);
       }
       for (pc, &instr) in slice.iter().enumerate() {
         match instr {
@@ -223,18 +223,18 @@ impl ExecProgram {
             }
             ExecOp::WriteLocalFieldTernary(idx) => {
               check_max((idx as usize) < self.prog.ternaries.len(), || format!("ternary index {idx} out of bounds (len {})", self.prog.ternaries.len()))?;
-              let (slot, field, then_prog, else_prog, then_str, else_str, has_pre, ctx, span) = self.prog.ternaries[idx as usize];
-              check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots))?;
-              self.prog.check_str_span(field)?;
-              self.prog.check_expr_budget(then_prog, 1, 2)?;
-              self.prog.check_expr_budget(else_prog, 1, 2)?;
-              self.prog.check_str_span(then_str)?;
-              self.prog.check_str_span(else_str)?;
-              self.prog.check_span(span)?;
-              self.check_write_clean(track_html, ctx.is_none());
-              if has_pre && track_html && self.validator.is_clean() {
+              let t = self.prog.ternaries[idx as usize];
+              check_max(t.slot < self.prog.max_slots, || format!("local slot {} out of bounds ({})", t.slot, self.prog.max_slots))?;
+              self.prog.check_str_span(t.field)?;
+              self.prog.check_expr_budget(t.then_prog, 1, 2)?;
+              self.prog.check_expr_budget(t.else_prog, 1, 2)?;
+              self.prog.check_str_span(t.then_str)?;
+              self.prog.check_str_span(t.else_str)?;
+              self.prog.check_span(t.span)?;
+              self.check_write_clean(track_html, t.ctx.is_none());
+              if t.has_pre && track_html && self.validator.is_clean() {
                 let saved = self.validator.snapshot();
-                for sp in [then_str, else_str] {
+                for sp in [t.then_str, t.else_str] {
                   let mut st = saved;
                   if !scan_clean_html_chunk(self.prog.pool_str(sp), &mut st) || st != saved {
                     self.validator.mark_dirty();
@@ -280,22 +280,22 @@ impl ExecProgram {
             ExecOp::Loop(idx) => {
               self.summary.1 = true;
               check_max((idx as usize) < self.prog.loops.len(), || format!("loop index {idx} out of bounds (len {})", self.prog.loops.len()))?;
-              let (iter_prog, item_slot, index_slot, span, body, else_range, _, batch) = self.prog.loops[idx as usize];
-              self.prog.check_expr(iter_prog)?;
-              self.prog.check_span(span)?;
+              let lp = self.prog.loops[idx as usize];
+              self.prog.check_expr(lp.iterable_prog)?;
+              self.prog.check_span(lp.span)?;
               let max_slot = (self.fm_slots as u64).saturating_add((depth as u64 + 1) * 2).min(u32::MAX as u64 - 1) as u32;
-              check_max(item_slot < max_slot && item_slot < self.prog.max_slots, || format!("loop item_slot {item_slot} out of bounds (max {max_slot})"))?;
-              if let Some(is) = index_slot {
+              check_max(lp.item_slot < max_slot && lp.item_slot < self.prog.max_slots, || format!("loop item_slot {} out of bounds (max {max_slot})", lp.item_slot))?;
+              if let Some(is) = lp.index_slot {
                 check_max(is < max_slot && is < self.prog.max_slots, || format!("loop index_slot {is} out of bounds (max {max_slot})"))?;
               }
               let saved = self.validator.snapshot();
-              self.walk_range(body, depth + 1, false, track_html)?;
+              self.walk_range(lp.body, depth + 1, false, track_html)?;
               if track_html && self.validator.snapshot() != saved {
                 self.validator.mark_dirty();
               }
-              self.prog.verify_batch(body, batch)?;
+              self.prog.verify_batch(lp.body, lp.batch)?;
               self.validator.restore(saved);
-              self.walk_range(else_range, depth + 1, false, track_html)?;
+              self.walk_range(lp.else_range, depth + 1, false, track_html)?;
               if track_html && self.validator.snapshot() != saved {
                 self.validator.mark_dirty();
               }
