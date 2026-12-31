@@ -41,6 +41,8 @@ pub mod confine {
 }
 #[cfg(not(target_arch = "wasm32"))]
 mod io_util;
+#[cfg(target_os = "linux")]
+mod linux_inotify;
 #[cfg(not(target_arch = "wasm32"))]
 mod ops;
 #[cfg(not(target_arch = "wasm32"))]

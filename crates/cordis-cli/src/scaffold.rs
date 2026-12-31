@@ -112,321 +112,189 @@ pub enum PluginLang {
 }
 pub const PLUGIN_LANGS: &[PluginLang] = &[PluginLang::Rust, PluginLang::C, PluginLang::Cpp, PluginLang::Go, PluginLang::Js, PluginLang::Python, PluginLang::Ts];
 const SHARED_GITIGNORE: &str = include_str!("../templates/shared/gitignore.tmpl");
-const POLYGLOT_C_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis C WASM plugin ({{project_name}}, cordis:plugin@1.0.0)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: c\n  profile: standard\n  allowed_provides: [{{project_name}}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n",
-  ),
-  tf(
-    "src/plugin.c",
-    "#include \"plugin.h\"\n#include <string.h>\n\nbool exports_cordis_plugin_guest_apply(plugin_list_u8_t *cfg, plugin_string_t *err) {\n  (void)cfg;\n  plugin_string_t svc = { .ptr = (uint8_t *)\"{{project_name}}\", .len = sizeof(\"{{project_name}}\") - 1 };\n  return cordis_plugin_host_provide(&svc, err);\n}\nbool exports_cordis_plugin_guest_on_event(plugin_string_t *topic, plugin_list_u8_t *payload, plugin_string_t *err) {\n  (void)topic; (void)payload; (void)err;\n  return true;\n}\nbool exports_cordis_plugin_guest_on_call(plugin_string_t *svc, plugin_string_t *m, plugin_list_u8_t *a, plugin_list_u8_t *ret, plugin_string_t *err) {\n  (void)svc; (void)m; (void)a; (void)err;\n  ret->ptr = NULL; ret->len = 0;\n  return true;\n}\nvoid exports_cordis_plugin_guest_dispose(void) {\n  plugin_string_t ev = { .ptr = (uint8_t *)\"lifecycle:disposed\", .len = 18 };\n  plugin_list_u8_t payload = { .ptr = NULL, .len = 0 };\n  uint32_t delivered = 0;\n  plugin_string_t err = { 0 };\n  if (!cordis_plugin_host_emit(&ev, &payload, &delivered, &err)) {\n    plugin_string_free(&err);\n  }\n}\n",
-  ),
-  tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis C WASM plugin (`cordis:plugin@1.0.0`). Requires WASI SDK (`WASI_SDK_PATH` / `clang`) and `wit-bindgen`.\n\n```bash\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_CPP_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis C++ WASM plugin ({{project_name}}, cordis:plugin@1.0.0)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: cpp\n  profile: standard\n  allowed_provides: [{{project_name}}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n",
-  ),
-  tf(
-    "src/plugin.cpp",
-    "extern \"C\" {\n#include \"plugin.h\"\n}\n\nextern \"C\" bool exports_cordis_plugin_guest_apply(plugin_list_u8_t *, plugin_string_t *err) {\n  plugin_string_t svc{reinterpret_cast<uint8_t *>(const_cast<char *>(\"{{project_name}}\")), sizeof(\"{{project_name}}\") - 1};\n  return cordis_plugin_host_provide(&svc, err);\n}\nextern \"C\" bool exports_cordis_plugin_guest_on_event(plugin_string_t *, plugin_list_u8_t *, plugin_string_t *) {\n  return true;\n}\nextern \"C\" bool exports_cordis_plugin_guest_on_call(plugin_string_t *, plugin_string_t *, plugin_list_u8_t *, plugin_list_u8_t *ret, plugin_string_t *) {\n  ret->ptr = nullptr; ret->len = 0;\n  return true;\n}\nextern \"C\" void exports_cordis_plugin_guest_dispose(void) {\n  plugin_string_t ev{reinterpret_cast<uint8_t *>(const_cast<char *>(\"lifecycle:disposed\")), 18};\n  plugin_list_u8_t payload{nullptr, 0};\n  uint32_t delivered = 0;\n  plugin_string_t err{};\n  if (!cordis_plugin_host_emit(&ev, &payload, &delivered, &err)) {\n    plugin_string_free(&err);\n  }\n}\n",
-  ),
-  tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis C++ WASM plugin (`cordis:plugin@1.0.0`). Requires WASI SDK (`WASI_SDK_PATH` / `clang++`) and `wit-bindgen`.\n\n```bash\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_GO_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis Go (TinyGo) WASM plugin ({{project_name}}, cordis:plugin@1.0.0)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: go\n  profile: standard\n  allowed_provides: [{{project_name}}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n",
-  ),
-  tf("go.mod", "module {{project_name}}\n\ngo 1.23\n\nrequire go.bytecodealliance.org/cm v0.2.2\n"),
-  tf(
-    "main.go",
-    "package main\n\nimport (\n\t\"go.bytecodealliance.org/cm\"\n\t\"{{project_name}}/internal/gen/cordis/plugin/guest\"\n\t\"{{project_name}}/internal/gen/cordis/plugin/host\"\n)\n\nfunc init() {\n\tguest.Exports.Apply = func(_ cm.List[uint8]) cm.Result[string, struct{}, string] {\n\t\tif r := host.Provide(\"{{project_name}}\"); r.IsErr() {\n\t\t\treturn cm.Err[cm.Result[string, struct{}, string]](*r.Err())\n\t\t}\n\t\treturn cm.OK[cm.Result[string, struct{}, string]](struct{}{})\n\t}\n\tguest.Exports.OnEvent = func(_ string, _ cm.List[uint8]) cm.Result[string, struct{}, string] {\n\t\treturn cm.OK[cm.Result[string, struct{}, string]](struct{}{})\n\t}\n\tguest.Exports.OnCall = func(_, _ string, _ cm.List[uint8]) cm.Result[string, cm.List[uint8], string] {\n\t\treturn cm.OK[cm.Result[string, cm.List[uint8], string]](cm.NewList[uint8](nil, 0))\n\t}\n\tguest.Exports.Dispose = func() {\n\t\t_ = host.Emit(\"lifecycle:disposed\", cm.NewList[uint8](nil, 0))\n\t}\n}\n\nfunc main() {}\n",
-  ),
-  tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf("README.md", "# {{project_name}}\n\nCordis Go (TinyGo) WASM plugin (`cordis:plugin@1.0.0`). Requires `tinygo` and `wit-bindgen-go`.\n\n```bash\ncordis check\ncordis doctor\ncordis build\n```\n"),
-];
-const POLYGLOT_JS_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis JavaScript WASM plugin ({{project_name}}, cordis:plugin@1.0.0)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: js\n  profile: polyglot\n  allowed_provides: [{{project_name}}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n",
-  ),
-  tf(
-    "package.json",
-    "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"build\": \"npx --no-install jco componentize src/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm\"\n  },\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\"\n  }\n}\n",
-  ),
-  tf(
-    "src/plugin.js",
-    "import { emit, provide } from 'cordis:plugin/host@1.0.0';\n\nexport const guest = {\n  apply() { provide('{{project_name}}'); },\n  onEvent(_topic, _payload) {},\n  onCall() { return new Uint8Array(); },\n  dispose() { try { emit('lifecycle:disposed', new Uint8Array()); } catch {} },\n};\n",
-  ),
-  tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis JavaScript WASM plugin (`cordis:plugin@1.0.0`). Requires Node.js `>= 20` and `jco`.\n\n```bash\nnpm install\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_PYTHON_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis Python WASM plugin ({{project_name}}, cordis:plugin@1.0.0)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: python\n  profile: polyglot\n  allowed_provides: [{{project_name}}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n",
-  ),
-  tf(
-    "pyproject.toml",
-    "[project]\nname = \"{{project_name}}\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\ndependencies = []\n\n[project.optional-dependencies]\ndev = [\"componentize-py>=0.16\"]\n",
-  ),
-  tf(
-    "app.py",
-    "from plugin.exports import Guest as BaseGuest\nfrom plugin.imports import host\n\nclass Guest(BaseGuest):\n    def apply(self, config: bytes) -> None:\n        host.provide(\"{{project_name}}\")\n\n    def on_event(self, topic: str, payload: bytes) -> None:\n        del topic, payload\n\n    def on_call(self, service: str, method: str, args: bytes) -> bytes:\n        return b\"\"\n\n    def dispose(self) -> None:\n        try:\n            host.emit(\"lifecycle:disposed\", b\"\")\n        except Exception:\n            pass\n",
-  ),
-  tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis Python WASM plugin (`cordis:plugin@1.0.0`). Requires Python `>= 3.11` and `componentize-py`.\n\n```bash\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_TS_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis TypeScript WASM plugin ({{project_name}}, cordis:plugin@1.0.0)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: ts\n  profile: polyglot\n  allowed_provides: [{{project_name}}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n",
-  ),
-  tf(
-    "package.json",
-    "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"typecheck\": \"npx --no-install tsc --noEmit\",\n    \"build\": \"npx --no-install tsc && npx --no-install jco componentize dist/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm\"\n  },\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\",\n    \"typescript\": \"^5.7.0\"\n  }\n}\n",
-  ),
-  tf(
-    "tsconfig.json",
-    "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"ES2022\",\n    \"moduleResolution\": \"bundler\",\n    \"outDir\": \"dist\",\n    \"rootDir\": \"src\",\n    \"strict\": true,\n    \"skipLibCheck\": true\n  },\n  \"include\": [\"src/**/*.ts\"]\n}\n",
-  ),
-  tf(
-    "src/wit.d.ts",
-    "declare module 'cordis:plugin/host@1.0.0' {\n  export type Level = 'trace' | 'debug' | 'info' | 'warn' | 'error';\n  export function log(level: Level, message: string): void;\n  export function subscribe(topic: string): void;\n  export function emit(topic: string, payload: Uint8Array): number;\n  export function provide(service: string): void;\n  export function call(service: string, method: string, payload: Uint8Array): Uint8Array;\n}\n",
-  ),
-  tf(
-    "src/plugin.ts",
-    "import { emit, provide } from 'cordis:plugin/host@1.0.0';\n\nexport const guest = {\n  apply(_config: Uint8Array): void { provide('{{project_name}}'); },\n  onEvent(_topic: string, _payload: Uint8Array): void {},\n  onCall(_service: string, _method: string, _args: Uint8Array): Uint8Array { return new Uint8Array(); },\n  dispose(): void { try { emit('lifecycle:disposed', new Uint8Array()); } catch {} },\n};\n",
-  ),
-  tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis TypeScript WASM plugin (`cordis:plugin@1.0.0`). Requires Node.js `>= 20`, `typescript`, and `jco`.\n\n```bash\nnpm install\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_WASI_HTTP_C_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis C WASI HTTP proxy plugin ({{project_name}}, wasi:http/proxy)\n- id: server\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 5140\n\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: c\n  world: wasi-http\n  profile: standard\n  routes:\n    - method: GET\n      path: /\n    - method: GET\n      path: /health\n",
-  ),
-  tf(
-    "src/plugin.c",
-    "#include \"proxy.h\"\n#include <string.h>\n\nvoid exports_wasi_http_incoming_handler_handle(wasi_http_types_own_incoming_request_t req, wasi_http_types_own_response_outparam_t out) {\n  (void)req;\n  wasi_http_types_own_fields_t hdrs = wasi_http_types_constructor_fields();\n  wasi_http_types_own_outgoing_response_t resp = wasi_http_types_constructor_outgoing_response(hdrs);\n  wasi_http_types_result_own_outgoing_response_error_code_t res = { .is_err = false, .val = { .ok = resp } };\n  wasi_http_types_static_response_outparam_set(out, &res);\n}\n",
-  ),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis C WASI HTTP plugin (`wasi:http/proxy`). Requires WASI SDK (`WASI_SDK_PATH` / `clang`) and `wit-bindgen`.\n\n```bash\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_WASI_HTTP_CPP_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis C++ WASI HTTP proxy plugin ({{project_name}}, wasi:http/proxy)\n- id: server\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 5140\n\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: cpp\n  world: wasi-http\n  profile: standard\n  routes:\n    - method: GET\n      path: /\n    - method: GET\n      path: /health\n",
-  ),
-  tf(
-    "src/plugin.cpp",
-    "extern \"C\" {\n#include \"proxy.h\"\n}\n\nextern \"C\" void exports_wasi_http_incoming_handler_handle(wasi_http_types_own_incoming_request_t, wasi_http_types_own_response_outparam_t out) {\n  auto hdrs = wasi_http_types_constructor_fields();\n  auto resp = wasi_http_types_constructor_outgoing_response(hdrs);\n  wasi_http_types_result_own_outgoing_response_error_code_t res{};\n  res.is_err = false;\n  res.val.ok = resp;\n  wasi_http_types_static_response_outparam_set(out, &res);\n}\n",
-  ),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis C++ WASI HTTP plugin (`wasi:http/proxy`). Requires WASI SDK (`WASI_SDK_PATH` / `clang++`) and `wit-bindgen`.\n\n```bash\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_WASI_HTTP_GO_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis Go (TinyGo) WASI HTTP proxy plugin ({{project_name}}, wasi:http/proxy)\n- id: server\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 5140\n\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: go\n  world: wasi-http\n  profile: standard\n  routes:\n    - method: GET\n      path: /\n    - method: GET\n      path: /health\n",
-  ),
-  tf("go.mod", "module {{project_name}}\n\ngo 1.23\n\nrequire go.bytecodealliance.org/cm v0.2.2\n"),
-  tf(
-    "main.go",
-    "package main\n\nimport (\n\t\"go.bytecodealliance.org/cm\"\n\t\"{{project_name}}/internal/gen/wasi/http/incoming-handler\"\n\t\"{{project_name}}/internal/gen/wasi/http/types\"\n)\n\nfunc init() {\n\tincominghandler.Exports.Handle = func(_ types.IncomingRequest, out types.ResponseOutparam) {\n\t\tresp := types.NewOutgoingResponse(types.NewFields())\n\t\tresp.SetStatusCode(200)\n\t\ttypes.ResponseOutparamSet(out, cm.OK[cm.Result[types.ErrorCodeShape, types.OutgoingResponse, types.ErrorCode]](resp))\n\t}\n}\n\nfunc main() {}\n",
-  ),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md", "# {{project_name}}\n\nCordis Go (TinyGo) WASI HTTP plugin (`wasi:http/proxy`). Requires `tinygo` and `wit-bindgen-go`.\n\n```bash\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_WASI_HTTP_JS_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis JavaScript WASI HTTP proxy plugin ({{project_name}}, wasi:http/proxy)\n- id: server\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 5140\n\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: js\n  world: wasi-http\n  profile: polyglot\n  routes:\n    - method: GET\n      path: /\n    - method: GET\n      path: /health\n",
-  ),
-  tf(
-    "package.json",
-    "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\"\n  }\n}\n",
-  ),
-  tf(
-    "src/plugin.js",
-    "import { Fields, OutgoingBody, OutgoingResponse, ResponseOutparam } from 'wasi:http/types@0.2.0';\n\nexport const incomingHandler = {\n  handle(_req, out) {\n    const resp = new OutgoingResponse(new Fields());\n    resp.setStatusCode(200);\n    const body = resp.body();\n    const stream = body.write();\n    stream.blockingWriteAndFlush(new TextEncoder().encode('Hello from {{project_name}}\\n'));\n    OutgoingBody.finish(body, undefined);\n    ResponseOutparam.set(out, { tag: 'ok', val: resp });\n  },\n};\n",
-  ),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis JavaScript WASI HTTP plugin (`wasi:http/proxy`). Requires Node.js `>= 20` and `jco`.\n\n```bash\nnpm install\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_WASI_HTTP_TS_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis TypeScript WASI HTTP proxy plugin ({{project_name}}, wasi:http/proxy)\n- id: server\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 5140\n\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: ts\n  world: wasi-http\n  profile: polyglot\n  routes:\n    - method: GET\n      path: /\n    - method: GET\n      path: /health\n",
-  ),
-  tf(
-    "package.json",
-    "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\",\n    \"typescript\": \"^5.7.0\"\n  }\n}\n",
-  ),
-  tf(
-    "tsconfig.json",
-    "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"ES2022\",\n    \"moduleResolution\": \"bundler\",\n    \"outDir\": \"dist\",\n    \"rootDir\": \"src\",\n    \"strict\": true,\n    \"skipLibCheck\": true\n  },\n  \"include\": [\"src/**/*.ts\"]\n}\n",
-  ),
-  tf(
-    "src/plugin.ts",
-    "import { Fields, OutgoingBody, OutgoingResponse, ResponseOutparam } from 'wasi:http/types@0.2.0';\n\nexport const incomingHandler = {\n  handle(_req: unknown, out: unknown): void {\n    const resp = new OutgoingResponse(new Fields());\n    resp.setStatusCode(200);\n    const body = resp.body();\n    const stream = body.write();\n    stream.blockingWriteAndFlush(new TextEncoder().encode('Hello from {{project_name}}\\n'));\n    OutgoingBody.finish(body, undefined);\n    ResponseOutparam.set(out, { tag: 'ok', val: resp });\n  },\n};\n",
-  ),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis TypeScript WASI HTTP plugin (`wasi:http/proxy`). Requires Node.js `>= 20`, `typescript`, and `jco`.\n\n```bash\nnpm install\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_WASI_HTTP_PYTHON_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis Python WASI HTTP proxy plugin ({{project_name}}, wasi:http/proxy)\n- id: server\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 5140\n\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: python\n  world: wasi-http\n  profile: polyglot\n  routes:\n    - method: GET\n      path: /\n    - method: GET\n      path: /health\n",
-  ),
-  tf(
-    "pyproject.toml",
-    "[project]\nname = \"{{project_name}}\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\ndependencies = []\n\n[project.optional-dependencies]\ndev = [\"componentize-py>=0.16\"]\n",
-  ),
-  tf(
-    "app.py",
-    "from proxy import exports\nfrom proxy.imports.types import Fields, OutgoingBody, OutgoingResponse, ResponseOutparam\nfrom proxy.types import Ok\n\nclass IncomingHandler(exports.IncomingHandler):\n    def handle(self, request, response_out):\n        del request\n        resp = OutgoingResponse(Fields())\n        resp.set_status_code(200)\n        body = resp.body()\n        stream = body.write()\n        stream.blocking_write_and_flush(b\"Hello from {{project_name}}\\n\")\n        OutgoingBody.finish(body, None)\n        ResponseOutparam.set(response_out, Ok(resp))\n",
-  ),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis Python WASI HTTP plugin (`wasi:http/proxy`). Requires Python `>= 3.11` and `componentize-py`.\n\n```bash\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_WASI_CLOUD_C_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis C WASI Cloud plugin ({{project_name}}, cordis:wasi-cloud)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: c\n  world: wasi-cloud\n  profile: standard\n  allowed_provides: [{{project_name}}]\n  allowed_kv_stores:\n    - default\n  allowed_blob_containers:\n    - default\n  allowed_variables:\n    - greeting\n",
-  ),
-  tf("src/plugin.c", "#include \"wasi_cloud.h\"\n#include <stddef.h>\n\n/* Implement cordis:wasi-cloud handlers using generated wasi_cloud.h bindings. */\nvoid {{crate_name}}_init(void) {}\n"),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis C WASI Cloud plugin (`cordis:wasi-cloud`). Requires WASI SDK (`WASI_SDK_PATH` / `clang`) and `wit-bindgen`.\n\n```bash\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_WASI_CLOUD_CPP_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis C++ WASI Cloud plugin ({{project_name}}, cordis:wasi-cloud)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: cpp\n  world: wasi-cloud\n  profile: standard\n  allowed_provides: [{{project_name}}]\n  allowed_kv_stores:\n    - default\n  allowed_blob_containers:\n    - default\n  allowed_variables:\n    - greeting\n",
-  ),
-  tf(
-    "src/plugin.cpp",
-    "extern \"C\" {\n#include \"wasi_cloud.h\"\n}\n\n/* Implement cordis:wasi-cloud handlers using generated wasi_cloud.h bindings. */\nextern \"C\" void {{crate_name}}_init(void) {}\n",
-  ),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis C++ WASI Cloud plugin (`cordis:wasi-cloud`). Requires WASI SDK (`WASI_SDK_PATH` / `clang++`) and `wit-bindgen`.\n\n```bash\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_WASI_CLOUD_GO_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis Go (TinyGo) WASI Cloud plugin ({{project_name}}, cordis:wasi-cloud)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: go\n  world: wasi-cloud\n  profile: standard\n  allowed_provides: [{{project_name}}]\n  allowed_kv_stores:\n    - default\n  allowed_blob_containers:\n    - default\n  allowed_variables:\n    - greeting\n",
-  ),
-  tf("go.mod", "module {{project_name}}\n\ngo 1.23\n\nrequire go.bytecodealliance.org/cm v0.2.2\n"),
-  tf("main.go", "package main\n\n// Import generated bindings from {{project_name}}/internal/gen/wasi/*.\nfunc main() {}\n"),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis Go (TinyGo) WASI Cloud plugin (`cordis:wasi-cloud`). Requires `tinygo` and `wit-bindgen-go`.\n\n```bash\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_WASI_CLOUD_JS_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis JavaScript WASI Cloud plugin ({{project_name}}, cordis:wasi-cloud)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: js\n  world: wasi-cloud\n  profile: polyglot\n  allowed_provides: [{{project_name}}]\n  allowed_kv_stores:\n    - default\n  allowed_blob_containers:\n    - default\n  allowed_variables:\n    - greeting\n",
-  ),
-  tf(
-    "package.json",
-    "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\"\n  }\n}\n",
-  ),
-  tf("src/plugin.js", "import { log } from 'wasi:logging/logging@0.1.0-draft';\n\nlog('info', '{{project_name}}', 'initialized');\n"),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis JavaScript WASI Cloud plugin (`cordis:wasi-cloud`). Requires Node.js `>= 20` and `jco`.\n\n```bash\nnpm install\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_WASI_CLOUD_TS_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis TypeScript WASI Cloud plugin ({{project_name}}, cordis:wasi-cloud)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: ts\n  world: wasi-cloud\n  profile: polyglot\n  allowed_provides: [{{project_name}}]\n  allowed_kv_stores:\n    - default\n  allowed_blob_containers:\n    - default\n  allowed_variables:\n    - greeting\n",
-  ),
-  tf(
-    "package.json",
-    "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\",\n    \"typescript\": \"^5.7.0\"\n  }\n}\n",
-  ),
-  tf(
-    "tsconfig.json",
-    "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"ES2022\",\n    \"moduleResolution\": \"bundler\",\n    \"outDir\": \"dist\",\n    \"rootDir\": \"src\",\n    \"strict\": true,\n    \"skipLibCheck\": true\n  },\n  \"include\": [\"src/**/*.ts\"]\n}\n",
-  ),
-  tf("src/plugin.ts", "import { log } from 'wasi:logging/logging@0.1.0-draft';\n\nlog('info', '{{project_name}}', 'initialized');\n"),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis TypeScript WASI Cloud plugin (`cordis:wasi-cloud`). Requires Node.js `>= 20`, `typescript`, and `jco`.\n\n```bash\nnpm install\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
-const POLYGLOT_WASI_CLOUD_PYTHON_FILES: &[TemplateFile] = &[
-  tf(
-    "cordis.yml",
-    "# Cordis Python WASI Cloud plugin ({{project_name}}, cordis:wasi-cloud)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  toolchain: python\n  world: wasi-cloud\n  profile: polyglot\n  allowed_provides: [{{project_name}}]\n  allowed_kv_stores:\n    - default\n  allowed_blob_containers:\n    - default\n  allowed_variables:\n    - greeting\n",
-  ),
-  tf(
-    "pyproject.toml",
-    "[project]\nname = \"{{project_name}}\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\ndependencies = []\n\n[project.optional-dependencies]\ndev = [\"componentize-py>=0.16\"]\n",
-  ),
-  tf("app.py", "from wasi_cloud.imports import logging\n\nlogging.log(logging.Level.INFO, \"{{project_name}}\", \"initialized\")\n"),
-  tf(".gitignore", SHARED_GITIGNORE),
-  tf(
-    "README.md",
-    "# {{project_name}}\n\nCordis Python WASI Cloud plugin (`cordis:wasi-cloud`). Requires Python `>= 3.11` and `componentize-py`.\n\n```bash\ncordis check\ncordis doctor\ncordis build\n```\n",
-  ),
-];
+const SHARED_GO_MOD: &str = "module {{project_name}}\n\ngo 1.23\n\nrequire go.bytecodealliance.org/cm v0.2.2\n";
+const SHARED_PYPROJECT_TOML: &str =
+  "[project]\nname = \"{{project_name}}\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\ndependencies = []\n\n[project.optional-dependencies]\ndev = [\"componentize-py>=0.16\"]\n";
+const SHARED_TSCONFIG_JSON: &str = "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"ES2022\",\n    \"moduleResolution\": \"bundler\",\n    \"outDir\": \"dist\",\n    \"rootDir\": \"src\",\n    \"strict\": true,\n    \"skipLibCheck\": true\n  },\n  \"include\": [\"src/**/*.ts\"]\n}\n";
+const SHARED_JS_PACKAGE_JSON: &str = "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\"\n  }\n}\n";
+const SHARED_TS_PACKAGE_JSON: &str = "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\",\n    \"typescript\": \"^5.7.0\"\n  }\n}\n";
+
+fn polyglot_lang_meta(lang: PluginLang) -> (&'static str, &'static str, bool) {
+  match lang {
+    PluginLang::C => ("C", "WASI SDK (`WASI_SDK_PATH` / `clang`) and `wit-bindgen`", false),
+    PluginLang::Cpp => ("C++", "WASI SDK (`WASI_SDK_PATH` / `clang++`) and `wit-bindgen`", false),
+    PluginLang::Go => ("Go (TinyGo)", "`tinygo` and `wit-bindgen-go`", false),
+    PluginLang::Js => ("JavaScript", "Node.js `>= 20` and `jco`", true),
+    PluginLang::Python => ("Python", "Python `>= 3.11` and `componentize-py`", false),
+    PluginLang::Ts => ("TypeScript", "Node.js `>= 20`, `typescript`, and `jco`", true),
+    PluginLang::Rust => ("Rust", "Rust", false),
+  }
+}
+
+fn polyglot_cordis_yml(lang: PluginLang, tpl: BuiltinTemplate) -> String {
+  let (label, _, _) = polyglot_lang_meta(lang);
+  let (tc, prof) = (lang.name(), lang.default_profile());
+  match tpl {
+    BuiltinTemplate::WasmPlugin => format!(
+      "# Cordis {label} WASM plugin ({{{{project_name}}}}, cordis:plugin@1.0.0)\n- id: {{{{project_name}}}}\n  name: ./build/{{{{crate_name}}}}.wasm\n  source: .\n  toolchain: {tc}\n  profile: {prof}\n  allowed_provides: [{{{{project_name}}}}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n"
+    ),
+    BuiltinTemplate::WasiHttp => format!(
+      "# Cordis {label} WASI HTTP proxy plugin ({{{{project_name}}}}, wasi:http/proxy)\n- id: server\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 5140\n\n- id: {{{{project_name}}}}\n  name: ./build/{{{{crate_name}}}}.wasm\n  source: .\n  toolchain: {tc}\n  world: wasi-http\n  profile: {prof}\n  routes:\n    - method: GET\n      path: /\n    - method: GET\n      path: /health\n"
+    ),
+    BuiltinTemplate::WasiCloud => format!(
+      "# Cordis {label} WASI Cloud plugin ({{{{project_name}}}}, cordis:wasi-cloud)\n- id: {{{{project_name}}}}\n  name: ./build/{{{{crate_name}}}}.wasm\n  source: .\n  toolchain: {tc}\n  world: wasi-cloud\n  profile: {prof}\n  allowed_provides: [{{{{project_name}}}}]\n  allowed_kv_stores:\n    - default\n  allowed_blob_containers:\n    - default\n  allowed_variables:\n    - greeting\n"
+    ),
+    BuiltinTemplate::RustApp => String::new(),
+  }
+}
+
+fn polyglot_readme(lang: PluginLang, tpl: BuiltinTemplate) -> String {
+  let (label, reqs, has_npm) = polyglot_lang_meta(lang);
+  let (kind, wit) = match tpl {
+    BuiltinTemplate::WasmPlugin => ("WASM", "cordis:plugin@1.0.0"),
+    BuiltinTemplate::WasiHttp => ("WASI HTTP", "wasi:http/proxy"),
+    BuiltinTemplate::WasiCloud => ("WASI Cloud", "cordis:wasi-cloud"),
+    BuiltinTemplate::RustApp => ("", ""),
+  };
+  let npm = if has_npm { "npm install\n" } else { "" };
+  format!("# {{{{project_name}}}}\n\nCordis {label} {kind} plugin (`{wit}`). Requires {reqs}.\n\n```bash\n{npm}cordis check\ncordis doctor\ncordis build\n```\n")
+}
+
+fn push_polyglot_src_files(lang: PluginLang, tpl: BuiltinTemplate, out: &mut Vec<TemplateFile>) {
+  let files: &[TemplateFile] = match (tpl, lang) {
+    (BuiltinTemplate::WasmPlugin, PluginLang::C) => &[tf(
+      "src/plugin.c",
+      "#include \"plugin.h\"\n#include <string.h>\n\nbool exports_cordis_plugin_guest_apply(plugin_list_u8_t *cfg, plugin_string_t *err) {\n  (void)cfg;\n  plugin_string_t svc = { .ptr = (uint8_t *)\"{{project_name}}\", .len = sizeof(\"{{project_name}}\") - 1 };\n  return cordis_plugin_host_provide(&svc, err);\n}\nbool exports_cordis_plugin_guest_on_event(plugin_string_t *topic, plugin_list_u8_t *payload, plugin_string_t *err) {\n  (void)topic; (void)payload; (void)err;\n  return true;\n}\nbool exports_cordis_plugin_guest_on_call(plugin_string_t *svc, plugin_string_t *m, plugin_list_u8_t *a, plugin_list_u8_t *ret, plugin_string_t *err) {\n  (void)svc; (void)m; (void)a; (void)err;\n  ret->ptr = NULL; ret->len = 0;\n  return true;\n}\nvoid exports_cordis_plugin_guest_dispose(void) {\n  plugin_string_t ev = { .ptr = (uint8_t *)\"lifecycle:disposed\", .len = 18 };\n  plugin_list_u8_t payload = { .ptr = NULL, .len = 0 };\n  uint32_t delivered = 0;\n  plugin_string_t err = { 0 };\n  if (!cordis_plugin_host_emit(&ev, &payload, &delivered, &err)) {\n    plugin_string_free(&err);\n  }\n}\n",
+    )],
+    (BuiltinTemplate::WasmPlugin, PluginLang::Cpp) => &[tf(
+      "src/plugin.cpp",
+      "extern \"C\" {\n#include \"plugin.h\"\n}\n\nextern \"C\" bool exports_cordis_plugin_guest_apply(plugin_list_u8_t *, plugin_string_t *err) {\n  plugin_string_t svc{reinterpret_cast<uint8_t *>(const_cast<char *>(\"{{project_name}}\")), sizeof(\"{{project_name}}\") - 1};\n  return cordis_plugin_host_provide(&svc, err);\n}\nextern \"C\" bool exports_cordis_plugin_guest_on_event(plugin_string_t *, plugin_list_u8_t *, plugin_string_t *) {\n  return true;\n}\nextern \"C\" bool exports_cordis_plugin_guest_on_call(plugin_string_t *, plugin_string_t *, plugin_list_u8_t *, plugin_list_u8_t *ret, plugin_string_t *) {\n  ret->ptr = nullptr; ret->len = 0;\n  return true;\n}\nextern \"C\" void exports_cordis_plugin_guest_dispose(void) {\n  plugin_string_t ev{reinterpret_cast<uint8_t *>(const_cast<char *>(\"lifecycle:disposed\")), 18};\n  plugin_list_u8_t payload{nullptr, 0};\n  uint32_t delivered = 0;\n  plugin_string_t err{};\n  if (!cordis_plugin_host_emit(&ev, &payload, &delivered, &err)) {\n    plugin_string_free(&err);\n  }\n}\n",
+    )],
+    (BuiltinTemplate::WasmPlugin, PluginLang::Go) => &[
+      tf("go.mod", SHARED_GO_MOD),
+      tf(
+        "main.go",
+        "package main\n\nimport (\n\t\"go.bytecodealliance.org/cm\"\n\t\"{{project_name}}/internal/gen/cordis/plugin/guest\"\n\t\"{{project_name}}/internal/gen/cordis/plugin/host\"\n)\n\nfunc init() {\n\tguest.Exports.Apply = func(_ cm.List[uint8]) cm.Result[string, struct{}, string] {\n\t\tif r := host.Provide(\"{{project_name}}\"); r.IsErr() {\n\t\t\treturn cm.Err[cm.Result[string, struct{}, string]](*r.Err())\n\t\t}\n\t\treturn cm.OK[cm.Result[string, struct{}, string]](struct{}{})\n\t}\n\tguest.Exports.OnEvent = func(_ string, _ cm.List[uint8]) cm.Result[string, struct{}, string] {\n\t\treturn cm.OK[cm.Result[string, struct{}, string]](struct{}{})\n\t}\n\tguest.Exports.OnCall = func(_, _ string, _ cm.List[uint8]) cm.Result[string, cm.List[uint8], string] {\n\t\treturn cm.OK[cm.Result[string, cm.List[uint8], string]](cm.NewList[uint8](nil, 0))\n\t}\n\tguest.Exports.Dispose = func() {\n\t\t_ = host.Emit(\"lifecycle:disposed\", cm.NewList[uint8](nil, 0))\n\t}\n}\n\nfunc main() {}\n",
+      ),
+    ],
+    (BuiltinTemplate::WasmPlugin, PluginLang::Js) => &[
+      tf(
+        "package.json",
+        "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"build\": \"npx --no-install jco componentize src/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm\"\n  },\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\"\n  }\n}\n",
+      ),
+      tf(
+        "src/plugin.js",
+        "import { emit, provide } from 'cordis:plugin/host@1.0.0';\n\nexport const guest = {\n  apply() { provide('{{project_name}}'); },\n  onEvent(_topic, _payload) {},\n  onCall() { return new Uint8Array(); },\n  dispose() { try { emit('lifecycle:disposed', new Uint8Array()); } catch {} },\n};\n",
+      ),
+    ],
+    (BuiltinTemplate::WasmPlugin, PluginLang::Python) => &[
+      tf("pyproject.toml", SHARED_PYPROJECT_TOML),
+      tf(
+        "app.py",
+        "from plugin.exports import Guest as BaseGuest\nfrom plugin.imports import host\n\nclass Guest(BaseGuest):\n    def apply(self, config: bytes) -> None:\n        host.provide(\"{{project_name}}\")\n\n    def on_event(self, topic: str, payload: bytes) -> None:\n        del topic, payload\n\n    def on_call(self, service: str, method: str, args: bytes) -> bytes:\n        return b\"\"\n\n    def dispose(self) -> None:\n        try:\n            host.emit(\"lifecycle:disposed\", b\"\")\n        except Exception:\n            pass\n",
+      ),
+    ],
+    (BuiltinTemplate::WasmPlugin, PluginLang::Ts) => &[
+      tf(
+        "package.json",
+        "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"typecheck\": \"npx --no-install tsc --noEmit\",\n    \"build\": \"npx --no-install tsc && npx --no-install jco componentize dist/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm\"\n  },\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\",\n    \"typescript\": \"^5.7.0\"\n  }\n}\n",
+      ),
+      tf("tsconfig.json", SHARED_TSCONFIG_JSON),
+      tf(
+        "src/wit.d.ts",
+        "declare module 'cordis:plugin/host@1.0.0' {\n  export type Level = 'trace' | 'debug' | 'info' | 'warn' | 'error';\n  export function log(level: Level, message: string): void;\n  export function subscribe(topic: string): void;\n  export function emit(topic: string, payload: Uint8Array): number;\n  export function provide(service: string): void;\n  export function call(service: string, method: string, payload: Uint8Array): Uint8Array;\n}\n",
+      ),
+      tf(
+        "src/plugin.ts",
+        "import { emit, provide } from 'cordis:plugin/host@1.0.0';\n\nexport const guest = {\n  apply(_config: Uint8Array): void { provide('{{project_name}}'); },\n  onEvent(_topic: string, _payload: Uint8Array): void {},\n  onCall(_service: string, _method: string, _args: Uint8Array): Uint8Array { return new Uint8Array(); },\n  dispose(): void { try { emit('lifecycle:disposed', new Uint8Array()); } catch {} },\n};\n",
+      ),
+    ],
+    (BuiltinTemplate::WasiHttp, PluginLang::C) => &[tf(
+      "src/plugin.c",
+      "#include \"proxy.h\"\n#include <string.h>\n\nvoid exports_wasi_http_incoming_handler_handle(wasi_http_types_own_incoming_request_t req, wasi_http_types_own_response_outparam_t out) {\n  (void)req;\n  wasi_http_types_own_fields_t hdrs = wasi_http_types_constructor_fields();\n  wasi_http_types_own_outgoing_response_t resp = wasi_http_types_constructor_outgoing_response(hdrs);\n  wasi_http_types_result_own_outgoing_response_error_code_t res = { .is_err = false, .val = { .ok = resp } };\n  wasi_http_types_static_response_outparam_set(out, &res);\n}\n",
+    )],
+    (BuiltinTemplate::WasiHttp, PluginLang::Cpp) => &[tf(
+      "src/plugin.cpp",
+      "extern \"C\" {\n#include \"proxy.h\"\n}\n\nextern \"C\" void exports_wasi_http_incoming_handler_handle(wasi_http_types_own_incoming_request_t, wasi_http_types_own_response_outparam_t out) {\n  auto hdrs = wasi_http_types_constructor_fields();\n  auto resp = wasi_http_types_constructor_outgoing_response(hdrs);\n  wasi_http_types_result_own_outgoing_response_error_code_t res{};\n  res.is_err = false;\n  res.val.ok = resp;\n  wasi_http_types_static_response_outparam_set(out, &res);\n}\n",
+    )],
+    (BuiltinTemplate::WasiHttp, PluginLang::Go) => &[
+      tf("go.mod", SHARED_GO_MOD),
+      tf(
+        "main.go",
+        "package main\n\nimport (\n\t\"go.bytecodealliance.org/cm\"\n\t\"{{project_name}}/internal/gen/wasi/http/incoming-handler\"\n\t\"{{project_name}}/internal/gen/wasi/http/types\"\n)\n\nfunc init() {\n\tincominghandler.Exports.Handle = func(_ types.IncomingRequest, out types.ResponseOutparam) {\n\t\tresp := types.NewOutgoingResponse(types.NewFields())\n\t\tresp.SetStatusCode(200)\n\t\ttypes.ResponseOutparamSet(out, cm.OK[cm.Result[types.ErrorCodeShape, types.OutgoingResponse, types.ErrorCode]](resp))\n\t}\n}\n\nfunc main() {}\n",
+      ),
+    ],
+    (BuiltinTemplate::WasiHttp, PluginLang::Js) => &[
+      tf("package.json", SHARED_JS_PACKAGE_JSON),
+      tf(
+        "src/plugin.js",
+        "import { Fields, OutgoingBody, OutgoingResponse, ResponseOutparam } from 'wasi:http/types@0.2.0';\n\nexport const incomingHandler = {\n  handle(_req, out) {\n    const resp = new OutgoingResponse(new Fields());\n    resp.setStatusCode(200);\n    const body = resp.body();\n    const stream = body.write();\n    stream.blockingWriteAndFlush(new TextEncoder().encode('Hello from {{project_name}}\\n'));\n    OutgoingBody.finish(body, undefined);\n    ResponseOutparam.set(out, { tag: 'ok', val: resp });\n  },\n};\n",
+      ),
+    ],
+    (BuiltinTemplate::WasiHttp, PluginLang::Ts) => &[
+      tf("package.json", SHARED_TS_PACKAGE_JSON),
+      tf("tsconfig.json", SHARED_TSCONFIG_JSON),
+      tf(
+        "src/plugin.ts",
+        "import { Fields, OutgoingBody, OutgoingResponse, ResponseOutparam } from 'wasi:http/types@0.2.0';\n\nexport const incomingHandler = {\n  handle(_req: unknown, out: unknown): void {\n    const resp = new OutgoingResponse(new Fields());\n    resp.setStatusCode(200);\n    const body = resp.body();\n    const stream = body.write();\n    stream.blockingWriteAndFlush(new TextEncoder().encode('Hello from {{project_name}}\\n'));\n    OutgoingBody.finish(body, undefined);\n    ResponseOutparam.set(out, { tag: 'ok', val: resp });\n  },\n};\n",
+      ),
+    ],
+    (BuiltinTemplate::WasiHttp, PluginLang::Python) => &[
+      tf("pyproject.toml", SHARED_PYPROJECT_TOML),
+      tf(
+        "app.py",
+        "from proxy import exports\nfrom proxy.imports.types import Fields, OutgoingBody, OutgoingResponse, ResponseOutparam\nfrom proxy.types import Ok\n\nclass IncomingHandler(exports.IncomingHandler):\n    def handle(self, request, response_out):\n        del request\n        resp = OutgoingResponse(Fields())\n        resp.set_status_code(200)\n        body = resp.body()\n        stream = body.write()\n        stream.blocking_write_and_flush(b\"Hello from {{project_name}}\\n\")\n        OutgoingBody.finish(body, None)\n        ResponseOutparam.set(response_out, Ok(resp))\n",
+      ),
+    ],
+    (BuiltinTemplate::WasiCloud, PluginLang::C) => {
+      &[tf("src/plugin.c", "#include \"wasi_cloud.h\"\n#include <stddef.h>\n\n/* Implement cordis:wasi-cloud handlers using generated wasi_cloud.h bindings. */\nvoid {{crate_name}}_init(void) {}\n")]
+    }
+    (BuiltinTemplate::WasiCloud, PluginLang::Cpp) => &[tf(
+      "src/plugin.cpp",
+      "extern \"C\" {\n#include \"wasi_cloud.h\"\n}\n\n/* Implement cordis:wasi-cloud handlers using generated wasi_cloud.h bindings. */\nextern \"C\" void {{crate_name}}_init(void) {}\n",
+    )],
+    (BuiltinTemplate::WasiCloud, PluginLang::Go) => {
+      &[tf("go.mod", SHARED_GO_MOD), tf("main.go", "package main\n\n// Import generated bindings from {{project_name}}/internal/gen/wasi/*.\nfunc main() {}\n")]
+    }
+    (BuiltinTemplate::WasiCloud, PluginLang::Js) => {
+      &[tf("package.json", SHARED_JS_PACKAGE_JSON), tf("src/plugin.js", "import { log } from 'wasi:logging/logging@0.1.0-draft';\n\nlog('info', '{{project_name}}', 'initialized');\n")]
+    }
+    (BuiltinTemplate::WasiCloud, PluginLang::Ts) => &[
+      tf("package.json", SHARED_TS_PACKAGE_JSON),
+      tf("tsconfig.json", SHARED_TSCONFIG_JSON),
+      tf("src/plugin.ts", "import { log } from 'wasi:logging/logging@0.1.0-draft';\n\nlog('info', '{{project_name}}', 'initialized');\n"),
+    ],
+    (BuiltinTemplate::WasiCloud, PluginLang::Python) => {
+      &[tf("pyproject.toml", SHARED_PYPROJECT_TOML), tf("app.py", "from wasi_cloud.imports import logging\n\nlogging.log(logging.Level.INFO, \"{{project_name}}\", \"initialized\")\n")]
+    }
+    _ => &[],
+  };
+  out.extend_from_slice(files);
+}
+
+fn extend_wit_files(out: &mut Vec<TemplateFile>, wit: &'static [(&'static str, &'static str)]) {
+  out.extend(wit.iter().map(|&(rel, contents)| TemplateFile { path: Box::leak(format!("wit/{rel}").into_boxed_str()), contents }));
+}
+
 fn merge_wit_files(base: &'static [TemplateFile], wit: &'static [(&'static str, &'static str)]) -> Vec<TemplateFile> {
   let mut out = base.to_vec();
-  out.extend(wit.iter().map(|&(rel, contents)| TemplateFile { path: Box::leak(format!("wit/{rel}").into_boxed_str()), contents }));
+  extend_wit_files(&mut out, wit);
+  out
+}
+
+fn build_polyglot_files(lang: PluginLang, tpl: BuiltinTemplate) -> Vec<TemplateFile> {
+  let mut out = vec![tf("cordis.yml", Box::leak(polyglot_cordis_yml(lang, tpl).into_boxed_str()))];
+  push_polyglot_src_files(lang, tpl, &mut out);
+  if tpl == BuiltinTemplate::WasmPlugin {
+    out.push(tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT));
+  }
+  out.push(tf(".gitignore", SHARED_GITIGNORE));
+  out.push(tf("README.md", Box::leak(polyglot_readme(lang, tpl).into_boxed_str())));
+  match tpl {
+    BuiltinTemplate::WasiHttp => extend_wit_files(&mut out, CANONICAL_WASI_HTTP_WIT_FILES),
+    BuiltinTemplate::WasiCloud => extend_wit_files(&mut out, CANONICAL_WASI_CLOUD_WIT_FILES),
+    _ => {}
+  }
   out
 }
 impl PluginLang {
@@ -461,56 +329,11 @@ impl PluginLang {
     self.template_files(BuiltinTemplate::WasmPlugin)
   }
   pub fn template_files(self, tpl: BuiltinTemplate) -> &'static [TemplateFile] {
-    use std::sync::LazyLock;
     if self == Self::Rust || tpl == BuiltinTemplate::RustApp {
       return tpl.files();
     }
-    match tpl {
-      BuiltinTemplate::WasmPlugin => match self {
-        Self::C => POLYGLOT_C_FILES,
-        Self::Cpp => POLYGLOT_CPP_FILES,
-        Self::Go => POLYGLOT_GO_FILES,
-        Self::Js => POLYGLOT_JS_FILES,
-        Self::Python => POLYGLOT_PYTHON_FILES,
-        Self::Ts => POLYGLOT_TS_FILES,
-        Self::Rust => BuiltinTemplate::WasmPlugin.files(),
-      },
-      BuiltinTemplate::WasiHttp => {
-        static HTTP_C: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(POLYGLOT_WASI_HTTP_C_FILES, CANONICAL_WASI_HTTP_WIT_FILES));
-        static HTTP_CPP: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(POLYGLOT_WASI_HTTP_CPP_FILES, CANONICAL_WASI_HTTP_WIT_FILES));
-        static HTTP_GO: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(POLYGLOT_WASI_HTTP_GO_FILES, CANONICAL_WASI_HTTP_WIT_FILES));
-        static HTTP_JS: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(POLYGLOT_WASI_HTTP_JS_FILES, CANONICAL_WASI_HTTP_WIT_FILES));
-        static HTTP_PY: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(POLYGLOT_WASI_HTTP_PYTHON_FILES, CANONICAL_WASI_HTTP_WIT_FILES));
-        static HTTP_TS: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(POLYGLOT_WASI_HTTP_TS_FILES, CANONICAL_WASI_HTTP_WIT_FILES));
-        match self {
-          Self::C => &HTTP_C,
-          Self::Cpp => &HTTP_CPP,
-          Self::Go => &HTTP_GO,
-          Self::Js => &HTTP_JS,
-          Self::Python => &HTTP_PY,
-          Self::Ts => &HTTP_TS,
-          Self::Rust => BuiltinTemplate::WasiHttp.files(),
-        }
-      }
-      BuiltinTemplate::WasiCloud => {
-        static CLOUD_C: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(POLYGLOT_WASI_CLOUD_C_FILES, CANONICAL_WASI_CLOUD_WIT_FILES));
-        static CLOUD_CPP: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(POLYGLOT_WASI_CLOUD_CPP_FILES, CANONICAL_WASI_CLOUD_WIT_FILES));
-        static CLOUD_GO: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(POLYGLOT_WASI_CLOUD_GO_FILES, CANONICAL_WASI_CLOUD_WIT_FILES));
-        static CLOUD_JS: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(POLYGLOT_WASI_CLOUD_JS_FILES, CANONICAL_WASI_CLOUD_WIT_FILES));
-        static CLOUD_PY: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(POLYGLOT_WASI_CLOUD_PYTHON_FILES, CANONICAL_WASI_CLOUD_WIT_FILES));
-        static CLOUD_TS: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(POLYGLOT_WASI_CLOUD_TS_FILES, CANONICAL_WASI_CLOUD_WIT_FILES));
-        match self {
-          Self::C => &CLOUD_C,
-          Self::Cpp => &CLOUD_CPP,
-          Self::Go => &CLOUD_GO,
-          Self::Js => &CLOUD_JS,
-          Self::Python => &CLOUD_PY,
-          Self::Ts => &CLOUD_TS,
-          Self::Rust => BuiltinTemplate::WasiCloud.files(),
-        }
-      }
-      BuiltinTemplate::RustApp => BuiltinTemplate::RustApp.files(),
-    }
+    static CACHE: [[std::sync::OnceLock<Vec<TemplateFile>>; 6]; 3] = [const { [const { std::sync::OnceLock::new() }; 6] }; 3];
+    CACHE[tpl as usize - 1][self as usize - 1].get_or_init(|| build_polyglot_files(self, tpl))
   }
 }
 pub fn format_unknown_lang_error(lang: &str) -> String {
@@ -537,13 +360,8 @@ impl BuiltinTemplate {
   }
   pub fn files(self) -> &'static [TemplateFile] {
     use std::sync::LazyLock;
-    fn merge_wit(base: &'static [TemplateFile], wit: &'static [(&'static str, &'static str)]) -> Vec<TemplateFile> {
-      let mut out = base.to_vec();
-      out.extend(wit.iter().map(|&(rel, contents)| TemplateFile { path: Box::leak(format!("wit/{rel}").into_boxed_str()), contents }));
-      out
-    }
-    static WASI_HTTP_ALL: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit(META[BuiltinTemplate::WasiHttp as usize].2, CANONICAL_WASI_HTTP_WIT_FILES));
-    static WASI_CLOUD_ALL: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit(META[BuiltinTemplate::WasiCloud as usize].2, CANONICAL_WASI_CLOUD_WIT_FILES));
+    static WASI_HTTP_ALL: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(META[BuiltinTemplate::WasiHttp as usize].2, CANONICAL_WASI_HTTP_WIT_FILES));
+    static WASI_CLOUD_ALL: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(META[BuiltinTemplate::WasiCloud as usize].2, CANONICAL_WASI_CLOUD_WIT_FILES));
     match self {
       Self::WasiHttp => &WASI_HTTP_ALL,
       Self::WasiCloud => &WASI_CLOUD_ALL,
@@ -778,6 +596,37 @@ fn merge_plugin_yaml(existing: &str, items: &[cordis_spec::value::ConfigValue], 
   })?;
   Ok(updated)
 }
+fn prompt_template_choice<R: BufRead>(header: &str, choices: &[BuiltinTemplate], default: BuiltinTemplate, msg: &str, eof: &str, r: &mut R) -> ScaffoldRes<BuiltinTemplate> {
+  println!("{header}");
+  choices.iter().enumerate().for_each(|(i, &t)| println!("  {}) {:<18} - {}", i + 1, t.name(), t.description()));
+  loop {
+    let ans = scaffold_prompt(msg, eof, r)?;
+    let t = ans.trim();
+    if t.is_empty() {
+      return Ok(default);
+    }
+    if let Some(tpl) = choices.get(t.parse::<usize>().unwrap_or(0).wrapping_sub(1)).copied().or_else(|| BuiltinTemplate::from_name(t).filter(|x| choices.contains(x))) {
+      return Ok(tpl);
+    }
+    eprintln!("Invalid template selection.");
+  }
+}
+fn probe_target_state(path: &Path) -> ScaffoldRes<TargetState> {
+  use TargetState::*;
+  match cordis_integrity::fs_confinement::open_path_nofollow(path) {
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(NotFound),
+    Err(e) if cordis_integrity::fs_confinement::is_eloop(&e) || (e.kind() == std::io::ErrorKind::InvalidInput && e.to_string().contains("symlink")) => Err("refusing symlink target".into()),
+    Err(e) => Err(e.into()),
+    Ok(cordis_integrity::fs_confinement::PathTarget::Dir(dir)) => {
+      if dir.entries()?.any(|e| !e.is_ok_and(|e| e.file_name().eq_ignore_ascii_case(".git"))) {
+        Ok(NonEmptyDir)
+      } else {
+        Ok(EmptyDir)
+      }
+    }
+    Ok(cordis_integrity::fs_confinement::PathTarget::File(_)) => Ok(File),
+  }
+}
 fn pick_add_tpl<R: BufRead>(a: &AddArgs, r: &mut R) -> ScaffoldRes<BuiltinTemplate> {
   let raw = a.template.as_deref().unwrap_or("").trim();
   if !raw.is_empty() {
@@ -788,20 +637,14 @@ fn pick_add_tpl<R: BufRead>(a: &AddArgs, r: &mut R) -> ScaffoldRes<BuiltinTempla
   if a.yes {
     return Ok(BuiltinTemplate::WasmPlugin);
   }
-  println!("Select a plugin template:");
-  ADD_PLUGIN_TEMPLATES.iter().enumerate().for_each(|(i, &t)| println!("  {}) {:<18} - {}", i + 1, t.name(), t.description()));
-  let (eof, msg) = ("pass --template <wasm-plugin|wasi-http|wasi-cloud> or --yes", "Template [1-3 or name] (wasm-plugin): ");
-  loop {
-    let ans = scaffold_prompt(msg, eof, r)?;
-    let t = ans.trim();
-    if t.is_empty() {
-      return Ok(BuiltinTemplate::WasmPlugin);
-    }
-    if let Some(tpl) = ADD_PLUGIN_TEMPLATES.get(t.parse::<usize>().unwrap_or(0).wrapping_sub(1)).copied().or_else(|| BuiltinTemplate::from_name(t).filter(|&x| x != BuiltinTemplate::RustApp)) {
-      return Ok(tpl);
-    }
-    eprintln!("Invalid template selection.");
-  }
+  prompt_template_choice(
+    "Select a plugin template:",
+    ADD_PLUGIN_TEMPLATES,
+    BuiltinTemplate::WasmPlugin,
+    "Template [1-3 or name] (wasm-plugin): ",
+    "pass --template <wasm-plugin|wasi-http|wasi-cloud> or --yes",
+    r,
+  )
 }
 fn add_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &AddArgs, cwd: &Path, r: &mut R) -> ScaffoldRes {
   use TargetState::*;
@@ -858,21 +701,7 @@ fn add_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &AddArgs, cwd: &Path, r: &m
   let wasm_name = lang.output_wasm_rel(&rel_dir, &crate_name);
   let snippet = render_add_yaml_snippet(tpl, lang, &cargo, &wasm_name, &rel_dir, &items);
   let updated_yaml = merge_plugin_yaml(&manifest_raw, &items, &snippet, &cargo, &wasm_name, &rel_dir)?;
-  let st = match cordis_integrity::fs_confinement::open_path_nofollow(&target_dir) {
-    Err(e) if e.kind() == std::io::ErrorKind::NotFound => NotFound,
-    Err(e) if cordis_integrity::fs_confinement::is_eloop(&e) || (e.kind() == std::io::ErrorKind::InvalidInput && e.to_string().contains("symlink")) => {
-      return Err("refusing symlink target".into());
-    }
-    Err(e) => return Err(e.into()),
-    Ok(cordis_integrity::fs_confinement::PathTarget::Dir(dir)) => {
-      if dir.entries()?.any(|e| !e.is_ok_and(|e| e.file_name().eq_ignore_ascii_case(".git"))) {
-        NonEmptyDir
-      } else {
-        EmptyDir
-      }
-    }
-    Ok(cordis_integrity::fs_confinement::PathTarget::File(_)) => File,
-  };
+  let st = probe_target_state(&target_dir)?;
   match st {
     File if !a.force && !a.dry_run => return Err(format!("target \"{rel_dir}\" is a file; pass --force to replace").into()),
     NonEmptyDir if !a.force && !a.dry_run => return Err(format!("target directory \"{rel_dir}\" is not empty; pass --force to overwrite").into()),
@@ -1073,21 +902,7 @@ fn scaffold_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &CreateArgs, cwd: &Pat
   };
   ensure(lang == PluginLang::Rust || tpl != RustApp, || format!("--lang \"{}\" is not supported with `--template rust-app`; use wasm-plugin, wasi-http, or wasi-cloud", lang.name()))?;
   let tpl_files = lang.template_files(tpl);
-  let st = match cordis_integrity::fs_confinement::open_path_nofollow(&root) {
-    Err(e) if e.kind() == std::io::ErrorKind::NotFound => NotFound,
-    Err(e) if cordis_integrity::fs_confinement::is_eloop(&e) || (e.kind() == std::io::ErrorKind::InvalidInput && e.to_string().contains("symlink")) => {
-      return Err("refusing symlink target".into());
-    }
-    Err(e) => return Err(e.into()),
-    Ok(cordis_integrity::fs_confinement::PathTarget::Dir(dir)) => {
-      if dir.entries()?.any(|e| !e.is_ok_and(|e| e.file_name().eq_ignore_ascii_case(".git"))) {
-        NonEmptyDir
-      } else {
-        EmptyDir
-      }
-    }
-    Ok(cordis_integrity::fs_confinement::PathTarget::File(_)) => File,
-  };
+  let st = probe_target_state(&root)?;
   let ign = match st {
     File if a.ignore_existing => return Err("not a directory; --ignore-existing".into()),
     File if a.yes && !a.forced && !a.dry_run => return Err("not a directory; pass --force".into()),
@@ -1162,16 +977,6 @@ fn pick_tpl<R: BufRead>(a: &CreateArgs, o: &ScaffoldOptions, r: &mut R) -> Scaff
   let t = a.template.as_deref().unwrap_or("").trim();
   let true = t.is_empty() else { return BuiltinTemplate::from_name(t).ok_or_else(|| format_unknown_template_error(t).into()) };
   let false = a.yes else { return Ok(BuiltinTemplate::from_name(&o.template).unwrap_or(BuiltinTemplate::RustApp)) };
-  println!("Select a template:");
-  BUILTIN_TEMPLATES.iter().enumerate().for_each(|(i, &t)| println!("  {}) {:<18} - {}", i + 1, t.name(), t.description()));
   let (eof, msg) = (format!("pass --template <{SUPPORTED_TEMPLATE_NAMES}> or --yes"), format!("Template [1-{} or name] (rust-app): ", BUILTIN_TEMPLATES.len()));
-  loop {
-    let raw = scaffold_prompt(&msg, &eof, r)?;
-    let t = raw.trim();
-    let false = t.is_empty() else { return Ok(BuiltinTemplate::RustApp) };
-    if let Some(tpl) = BUILTIN_TEMPLATES.get(t.parse::<usize>().unwrap_or(0).wrapping_sub(1)).copied().or_else(|| BuiltinTemplate::from_name(t)) {
-      return Ok(tpl);
-    }
-    eprintln!("Invalid template selection.");
-  }
+  prompt_template_choice("Select a template:", BUILTIN_TEMPLATES, BuiltinTemplate::RustApp, &msg, &eof, r)
 }

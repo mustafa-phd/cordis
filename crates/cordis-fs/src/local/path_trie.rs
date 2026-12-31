@@ -103,16 +103,7 @@ impl<V> PathTrie<V> {
   }
 
   pub(in crate::local) fn remove(&mut self, path: &Path) {
-    let mut cur = 0usize;
-    let mut trail = Vec::new();
-    for comp in path.components() {
-      let key = comp.as_os_str();
-      let Some(&next) = self.nodes[cur].children.get(key) else { return };
-      trail.push((cur, key.to_os_string(), next));
-      cur = next;
-    }
-    self.nodes[cur].value = None;
-    self.prune(trail);
+    self.mutate_or_remove(path, |_| true);
   }
 
   pub(in crate::local) fn mutate_or_remove(&mut self, path: &Path, f: impl FnOnce(&mut V) -> bool) {
@@ -124,8 +115,7 @@ impl<V> PathTrie<V> {
       trail.push((cur, key.to_os_string(), next));
       cur = next;
     }
-    let should_remove = self.nodes[cur].value.as_mut().is_some_and(f);
-    if should_remove {
+    if self.nodes[cur].value.as_mut().is_some_and(f) {
       self.nodes[cur].value = None;
       self.prune(trail);
     }
@@ -160,32 +150,32 @@ impl<V> PathTrie<V> {
     found
   }
 
-  pub(in crate::local) fn visit_subtree(&self, prefix: &Path, include_self: bool, mut f: impl FnMut(&V)) {
-    let Some(cur) = self.walk(prefix) else { return };
-    if include_self && let Some(v) = &self.nodes[cur].value {
-      f(v);
-    }
-    let mut stack: Vec<usize> = self.nodes[cur].children.values().copied().collect();
-    while let Some(idx) = stack.pop() {
-      let node = &self.nodes[idx];
-      if let Some(v) = &node.value {
-        f(v);
-      }
-      stack.extend(node.children.values().copied());
-    }
-  }
-
-  pub(in crate::local) fn visit_maximal_descendants(&self, root: &Path, mut f: impl FnMut(&V) -> bool) {
-    let Some(cur) = self.walk(root) else { return };
+  fn visit_descendants_while(&self, cur: usize, mut should_stop: impl FnMut(&V) -> bool) {
     let mut stack: Vec<usize> = self.nodes[cur].children.values().copied().collect();
     while let Some(idx) = stack.pop() {
       let node = &self.nodes[idx];
       if let Some(v) = &node.value
-        && f(v)
+        && should_stop(v)
       {
         continue;
       }
       stack.extend(node.children.values().copied());
     }
+  }
+
+  pub(in crate::local) fn visit_subtree(&self, prefix: &Path, include_self: bool, mut f: impl FnMut(&V)) {
+    let Some(cur) = self.walk(prefix) else { return };
+    if include_self && let Some(v) = &self.nodes[cur].value {
+      f(v);
+    }
+    self.visit_descendants_while(cur, |v| {
+      f(v);
+      false
+    });
+  }
+
+  pub(in crate::local) fn visit_maximal_descendants(&self, root: &Path, f: impl FnMut(&V) -> bool) {
+    let Some(cur) = self.walk(root) else { return };
+    self.visit_descendants_while(cur, f);
   }
 }

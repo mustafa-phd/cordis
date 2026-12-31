@@ -1,20 +1,22 @@
 //! Reference-counted OS watch table with O(1) exact lookups and O(depth + D) trie descendant reassertion.
 
 #[cfg(target_os = "linux")]
-use crate::local::confinement::open_dir_nofollow;
+use crate::local::{
+  confinement::open_dir_nofollow,
+  linux_inotify::{InotifyInitError, InotifyStep, InotifyThread, assemble_event_path, run_inotify_loop},
+};
 #[cfg(target_os = "linux")]
 use cordis_core::lock::{read, write};
 #[cfg(target_os = "linux")]
 use notify::event::{CreateKind, DataChange, Flag, MetadataKind};
 #[cfg(target_os = "linux")]
 use rustix::{
-  event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
   fd::OwnedFd,
-  fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags},
+  fs::inotify::{self, ReadFlags, WatchFlags},
   io::Errno,
 };
 #[cfg(target_os = "linux")]
-use std::{mem::MaybeUninit, os::unix::ffi::OsStrExt, sync::RwLock};
+use std::{ops::ControlFlow, sync::RwLock};
 
 use super::*;
 
@@ -78,169 +80,135 @@ const LINUX_EMIT_FLAGS: ReadFlags = ReadFlags::MOVED_FROM
 const MAX_PENDING_RENAMES: usize = 64;
 
 #[cfg(target_os = "linux")]
+fn for_each_subdir_nofollow<E>(dir: &Path, mut f: impl FnMut(PathBuf) -> Result<(), E>) -> Result<(), E> {
+  let Ok(dir_cap) = open_dir_nofollow(dir) else { return Ok(()) };
+  let Ok(rd) = dir_cap.entries() else { return Ok(()) };
+  for entry in rd.flatten() {
+    if entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) {
+      f(dir.join(entry.file_name()))?;
+    }
+  }
+  Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn run_linux_inotify_reader(
   fd: &OwnedFd, wake_fd: &OwnedFd, wd_to_path: &RwLock<WdMap>, tx: &mpsc::SyncSender<HubMsg>, overflow_flag: &AtomicBool, overflow_state: &Mutex<OverflowState>, shutdown: &AtomicBool,
 ) {
-  let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
   let mut pending_renames: VecDeque<(u32, PathBuf, bool)> = VecDeque::new();
   let mut paired_dirs_in_batch: Vec<PathBuf> = Vec::new();
-  'outer: while !shutdown.load(Ordering::Acquire) {
-    let mut reader = inotify::Reader::new(fd, &mut buf);
-    loop {
-      if shutdown.load(Ordering::Acquire) {
-        break 'outer;
-      }
-      let ev = match reader.next() {
-        Ok(ev) => ev,
-        Err(Errno::INTR) => continue,
-        Err(Errno::AGAIN) => {
-          paired_dirs_in_batch.clear();
-          for (_, from_path, emitted) in &mut pending_renames {
-            if !*emitted {
-              *emitted = true;
-              send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Ok(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(from_path.clone())));
-            }
+  run_inotify_loop(fd, wake_fd, shutdown, |step| {
+    let ev = match step {
+      InotifyStep::Event(ev) => ev,
+      InotifyStep::Again => {
+        paired_dirs_in_batch.clear();
+        for (_, from_path, emitted) in &mut pending_renames {
+          if !*emitted {
+            *emitted = true;
+            send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Ok(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(from_path.clone())));
           }
-          break;
         }
-        Err(e) => {
-          if !shutdown.load(Ordering::Acquire) {
-            send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Err(errno_to_notify(e, None)));
-          }
-          break 'outer;
-        }
-      };
-      if shutdown.load(Ordering::Acquire) {
-        break 'outer;
+        return ControlFlow::Continue(());
       }
-      let flags = ev.events();
-      if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
-        send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
-        continue;
+      InotifyStep::Err(e) => {
+        send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Err(errno_to_notify(e, None)));
+        return ControlFlow::Break(());
       }
-      if flags.contains(ReadFlags::IGNORED) {
-        continue;
-      }
-      let mut rem = flags & LINUX_EMIT_FLAGS;
-      if rem.is_empty() {
-        continue;
-      }
-      let mut path = {
-        let Some(base) = read(wd_to_path).get(&ev.wd()).cloned() else { continue };
-        Some(match ev.file_name() {
-          Some(name) => {
-            let name_bytes = name.to_bytes();
-            let mut pb = PathBuf::with_capacity(base.as_os_str().len() + 1 + name_bytes.len());
-            pb.push(base.as_ref());
-            pb.push(OsStr::from_bytes(name_bytes));
-            pb
-          }
-          None => base.to_path_buf(),
-        })
-      };
-      let is_dir = flags.contains(ReadFlags::ISDIR);
-      let emit = |event: Event| send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Ok(event));
-      let mut take_path = |more: bool| if more { path.as_ref().cloned() } else { path.take() };
-      if rem.contains(ReadFlags::MOVED_FROM) {
-        rem.remove(ReadFlags::MOVED_FROM | ReadFlags::MOVED_TO);
-        let cookie = ev.cookie();
-        if cookie != 0 {
-          if let Some(p) = take_path(!rem.is_empty()) {
-            let evicted = if let Some(pos) = pending_renames.iter().position(|(c, _, _)| *c == cookie) {
-              pending_renames.remove(pos)
-            } else if pending_renames.len() >= MAX_PENDING_RENAMES {
-              pending_renames.pop_front()
-            } else {
-              None
-            };
-            if let Some((_, old_p, false)) = evicted {
-              emit(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(old_p));
-            }
-            pending_renames.push_back((cookie, p, false));
-          }
-        } else if let Some(p) = take_path(!rem.is_empty()) {
-          emit(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(p));
-        }
-      } else if rem.contains(ReadFlags::MOVED_TO) {
-        rem.remove(ReadFlags::MOVED_TO);
-        let cookie = ev.cookie();
-        let paired = (cookie != 0).then(|| pending_renames.iter().position(|(c, _, _)| *c == cookie).and_then(|pos| pending_renames.remove(pos))).flatten();
-        if let Some((_, from_path, _)) = paired {
-          if let Some(p) = take_path(!rem.is_empty()) {
-            if is_dir {
-              paired_dirs_in_batch.push(from_path.clone());
-            }
-            emit(Event::new(EventKind::Modify(MK::Name(RM::Both))).add_path(from_path).add_path(p));
-          }
-        } else if let Some(p) = take_path(!rem.is_empty()) {
-          emit(Event::new(EventKind::Modify(MK::Name(RM::To))).add_path(p));
-        }
-      }
-      if rem.contains(ReadFlags::MOVE_SELF) {
-        rem.remove(ReadFlags::MOVE_SELF);
-        if let Some(p) = take_path(!rem.is_empty())
-          && !paired_dirs_in_batch.iter().any(|d| d == &p)
-        {
-          emit(Event::new(EventKind::Remove(RK::Folder)).add_path(p));
-        }
-      }
-      if rem.contains(ReadFlags::CREATE) {
-        rem.remove(ReadFlags::CREATE);
+    };
+    let flags = ev.events();
+    if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
+      send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
+      return ControlFlow::Continue(());
+    }
+    if flags.contains(ReadFlags::IGNORED) {
+      return ControlFlow::Continue(());
+    }
+    let mut rem = flags & LINUX_EMIT_FLAGS;
+    if rem.is_empty() {
+      return ControlFlow::Continue(());
+    }
+    let mut path = {
+      let Some(base) = read(wd_to_path).get(&ev.wd()).cloned() else { return ControlFlow::Continue(()) };
+      Some(assemble_event_path(base.as_ref(), ev.file_name()))
+    };
+    let is_dir = flags.contains(ReadFlags::ISDIR);
+    let emit = |event: Event| send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Ok(event));
+    let mut take_path = |more: bool| if more { path.as_ref().cloned() } else { path.take() };
+    if rem.contains(ReadFlags::MOVED_FROM) {
+      rem.remove(ReadFlags::MOVED_FROM | ReadFlags::MOVED_TO);
+      let cookie = ev.cookie();
+      if cookie != 0 {
         if let Some(p) = take_path(!rem.is_empty()) {
-          emit(Event::new(EventKind::Create(if is_dir { CreateKind::Folder } else { CreateKind::File })).add_path(p));
+          let evicted = if let Some(pos) = pending_renames.iter().position(|(c, _, _)| *c == cookie) {
+            pending_renames.remove(pos)
+          } else if pending_renames.len() >= MAX_PENDING_RENAMES {
+            pending_renames.pop_front()
+          } else {
+            None
+          };
+          if let Some((_, old_p, false)) = evicted {
+            emit(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(old_p));
+          }
+          pending_renames.push_back((cookie, p, false));
         }
+      } else if let Some(p) = take_path(!rem.is_empty()) {
+        emit(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(p));
       }
-      if rem.contains(ReadFlags::DELETE) {
-        rem.remove(ReadFlags::DELETE);
+    } else if rem.contains(ReadFlags::MOVED_TO) {
+      rem.remove(ReadFlags::MOVED_TO);
+      let cookie = ev.cookie();
+      let paired = (cookie != 0).then(|| pending_renames.iter().position(|(c, _, _)| *c == cookie).and_then(|pos| pending_renames.remove(pos))).flatten();
+      if let Some((_, from_path, _)) = paired {
         if let Some(p) = take_path(!rem.is_empty()) {
-          emit(Event::new(EventKind::Remove(if is_dir { RK::Folder } else { RK::File })).add_path(p));
+          if is_dir {
+            paired_dirs_in_batch.push(from_path.clone());
+          }
+          emit(Event::new(EventKind::Modify(MK::Name(RM::Both))).add_path(from_path).add_path(p));
         }
-      }
-      if rem.contains(ReadFlags::DELETE_SELF) {
-        rem.remove(ReadFlags::DELETE_SELF);
-        if let Some(p) = take_path(!rem.is_empty()) {
-          emit(Event::new(EventKind::Remove(RK::Folder)).add_path(p));
-        }
-      }
-      if rem.contains(ReadFlags::MODIFY) {
-        rem.remove(ReadFlags::MODIFY);
-        if let Some(p) = take_path(!rem.is_empty()) {
-          emit(Event::new(EventKind::Modify(MK::Data(DataChange::Any))).add_path(p));
-        }
-      }
-      if rem.contains(ReadFlags::ATTRIB) {
-        rem.remove(ReadFlags::ATTRIB);
-        if let Some(p) = take_path(false) {
-          emit(Event::new(EventKind::Modify(MK::Metadata(MetadataKind::Any))).add_path(p));
-        }
+      } else if let Some(p) = take_path(!rem.is_empty()) {
+        emit(Event::new(EventKind::Modify(MK::Name(RM::To))).add_path(p));
       }
     }
-    if shutdown.load(Ordering::Acquire) {
-      break;
-    }
-    loop {
-      let mut fds = [PollFd::new(fd, PollFlags::IN), PollFd::new(wake_fd, PollFlags::IN)];
-      match poll(&mut fds, None) {
-        Ok(_) => {
-          if fds[1].revents().contains(PollFlags::IN) || shutdown.load(Ordering::Acquire) {
-            break 'outer;
-          }
-          break;
-        }
-        Err(Errno::INTR) => {
-          if shutdown.load(Ordering::Acquire) {
-            break 'outer;
-          }
-        }
-        Err(e) => {
-          if !shutdown.load(Ordering::Acquire) {
-            send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Err(errno_to_notify(e, None)));
-          }
-          break 'outer;
-        }
+    if rem.contains(ReadFlags::MOVE_SELF) {
+      rem.remove(ReadFlags::MOVE_SELF);
+      if let Some(p) = take_path(!rem.is_empty())
+        && !paired_dirs_in_batch.iter().any(|d| d == &p)
+      {
+        emit(Event::new(EventKind::Remove(RK::Folder)).add_path(p));
       }
     }
-  }
+    if rem.contains(ReadFlags::CREATE) {
+      rem.remove(ReadFlags::CREATE);
+      if let Some(p) = take_path(!rem.is_empty()) {
+        emit(Event::new(EventKind::Create(if is_dir { CreateKind::Folder } else { CreateKind::File })).add_path(p));
+      }
+    }
+    if rem.contains(ReadFlags::DELETE) {
+      rem.remove(ReadFlags::DELETE);
+      if let Some(p) = take_path(!rem.is_empty()) {
+        emit(Event::new(EventKind::Remove(if is_dir { RK::Folder } else { RK::File })).add_path(p));
+      }
+    }
+    if rem.contains(ReadFlags::DELETE_SELF) {
+      rem.remove(ReadFlags::DELETE_SELF);
+      if let Some(p) = take_path(!rem.is_empty()) {
+        emit(Event::new(EventKind::Remove(RK::Folder)).add_path(p));
+      }
+    }
+    if rem.contains(ReadFlags::MODIFY) {
+      rem.remove(ReadFlags::MODIFY);
+      if let Some(p) = take_path(!rem.is_empty()) {
+        emit(Event::new(EventKind::Modify(MK::Data(DataChange::Any))).add_path(p));
+      }
+    }
+    if rem.contains(ReadFlags::ATTRIB) {
+      rem.remove(ReadFlags::ATTRIB);
+      if let Some(p) = take_path(false) {
+        emit(Event::new(EventKind::Modify(MK::Metadata(MetadataKind::Any))).add_path(p));
+      }
+    }
+    ControlFlow::Continue(())
+  });
 }
 
 struct OsWatchRef {
@@ -290,13 +258,9 @@ pub(super) struct OsWatchTable {
   #[cfg(not(target_os = "linux"))]
   nw: RecommendedWatcher,
   #[cfg(target_os = "linux")]
-  fd: Arc<OwnedFd>,
-  #[cfg(target_os = "linux")]
-  wake_fd: Arc<OwnedFd>,
+  thread: InotifyThread,
   #[cfg(target_os = "linux")]
   wd_to_path: Arc<RwLock<WdMap>>,
-  #[cfg(target_os = "linux")]
-  shutdown: Arc<AtomicBool>,
   watches: FastHashMap<PathBuf, OsWatchRef>,
   trie: OsWatchTrie,
   #[cfg(target_os = "linux")]
@@ -314,16 +278,15 @@ pub(super) struct OsWatchTable {
 #[cfg(target_os = "linux")]
 impl Drop for OsWatchTable {
   fn drop(&mut self) {
-    self.shutdown.store(true, Ordering::Release);
+    self.thread.signal_shutdown();
     self.pending_watch.clear();
     for (_, wd) in std::mem::take(&mut self.os_dirs) {
-      let _ = inotify::remove_watch(&*self.fd, wd);
+      let _ = inotify::remove_watch(&*self.thread.fd, wd);
     }
     for (_, wd) in self.pending_unwatch.drain(..) {
-      let _ = inotify::remove_watch(&*self.fd, wd);
+      let _ = inotify::remove_watch(&*self.thread.fd, wd);
     }
     write(&self.wd_to_path).clear();
-    let _ = rustix::io::write(&*self.wake_fd, &1u64.to_ne_bytes());
   }
 }
 
@@ -331,19 +294,18 @@ impl OsWatchTable {
   pub(super) fn start(tx: mpsc::SyncSender<HubMsg>, overflow_flag: Arc<AtomicBool>, overflow_state: Arc<Mutex<OverflowState>>, shutdown: Arc<AtomicBool>) -> notify::Result<Self> {
     #[cfg(target_os = "linux")]
     {
-      let fd = Arc::new(inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map_err(|e| errno_to_notify(e, None))?);
-      let wake_fd = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).map_err(|e| errno_to_notify(e, None))?);
       let wd_to_path = Arc::new(RwLock::new(FastHashMap::default()));
-      let (r_fd, r_wake, r_map, r_sh) = (Arc::clone(&fd), Arc::clone(&wake_fd), Arc::clone(&wd_to_path), Arc::clone(&shutdown));
-      std::thread::Builder::new()
-        .name("cordis-fs-inotify".into())
-        .spawn(move || run_linux_inotify_reader(&r_fd, &r_wake, &r_map, &tx, &overflow_flag, &overflow_state, &r_sh))
-        .map_err(notify::Error::io)?;
+      let r_map = Arc::clone(&wd_to_path);
+      let thread = InotifyThread::start("cordis-fs-inotify", shutdown, move |fd, wake_fd, sh| {
+        run_linux_inotify_reader(&fd, &wake_fd, &r_map, &tx, &overflow_flag, &overflow_state, &sh);
+      })
+      .map_err(|e| match e {
+        InotifyInitError::Errno(err) => errno_to_notify(err, None),
+        InotifyInitError::Spawn(io_err) => notify::Error::io(io_err),
+      })?;
       Ok(Self {
-        fd,
-        wake_fd,
+        thread,
         wd_to_path,
-        shutdown,
         watches: FastHashMap::default(),
         trie: OsWatchTrie::new(),
         os_dirs: BTreeMap::new(),
@@ -379,14 +341,14 @@ impl OsWatchTable {
 
   #[cfg(target_os = "linux")]
   fn add_watch_linux(&self, path: &Path, replacing: Option<i32>) -> Result<i32, Errno> {
-    let wd = inotify::add_watch(&*self.fd, path, LINUX_WATCH_FLAGS)?;
+    let wd = inotify::add_watch(&*self.thread.fd, path, LINUX_WATCH_FLAGS)?;
     let cap = MAX_OS_WATCHES.load(Ordering::Acquire);
     if cap < usize::MAX {
       let map = read(&self.wd_to_path);
       let effective_len = if replacing.is_some_and(|old| old != wd && map.get(&old).is_some_and(|cur| cur.as_ref() == path)) { map.len().saturating_sub(1) } else { map.len() };
       if !map.contains_key(&wd) && effective_len >= cap {
         drop(map);
-        let _ = inotify::remove_watch(&*self.fd, wd);
+        let _ = inotify::remove_watch(&*self.thread.fd, wd);
         return Err(Errno::NOSPC);
       }
     }
@@ -403,7 +365,7 @@ impl OsWatchTable {
       && map.get(&prev_wd).is_some_and(|cur| cur.as_ref() == path)
     {
       map.remove(&prev_wd);
-      let _ = inotify::remove_watch(&*self.fd, prev_wd);
+      let _ = inotify::remove_watch(&*self.thread.fd, prev_wd);
     }
     let prev_path = map.insert(wd, Arc::from(path));
     Ok((wd, prev_path))
@@ -454,17 +416,12 @@ impl OsWatchTable {
       }
       let stepped = to_scan.len();
       for dir in to_scan {
-        let Ok(dir_cap) = open_dir_nofollow(&dir) else { continue };
-        let Ok(rd) = dir_cap.entries() else { continue };
-        for entry in rd.flatten() {
-          if !entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) {
-            continue;
-          }
-          let child = dir.join(entry.file_name());
+        let _ = for_each_subdir_nofollow::<std::convert::Infallible>(&dir, |child| {
           if !self.watches.get(&child).is_some_and(|rc| rc.recursive > 0) || !self.os_dirs.contains_key(&child) {
             self.pending_watch.push_back(child);
           }
-        }
+          Ok(())
+        });
       }
       stepped
     }
@@ -507,7 +464,7 @@ impl OsWatchTable {
       for _ in 0..budget {
         let Some((p, wd)) = self.pending_unwatch.pop_front() else { break };
         if !self.os_dirs.contains_key(&p) && map.get(&wd).is_some_and(|cur| cur.as_ref() == p.as_path()) {
-          let _ = inotify::remove_watch(&*self.fd, wd);
+          let _ = inotify::remove_watch(&*self.thread.fd, wd);
           map.remove(&wd);
         }
       }
@@ -538,7 +495,7 @@ impl OsWatchTable {
         map.insert(wd, old);
       } else {
         map.remove(&wd);
-        let _ = inotify::remove_watch(&*self.fd, wd);
+        let _ = inotify::remove_watch(&*self.thread.fd, wd);
       }
     }
   }
@@ -556,22 +513,13 @@ impl OsWatchTable {
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     let mut seeded: Vec<bool> = Vec::new();
     while let Some(dir) = stack.pop() {
-      let Ok(dir_cap) = open_dir_nofollow(&dir) else { continue };
-      let Ok(rd) = dir_cap.entries() else { continue };
-      for entry in rd.flatten() {
-        if !entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) {
-          continue;
-        }
-        let child = dir.join(entry.file_name());
+      let scan_res = for_each_subdir_nofollow(&dir, |child| {
         let was_watched = self.os_dirs.contains_key(&child);
         if !was_watched {
           match self.register_watch_linux(&child) {
             Ok((wd, prev)) => added.push((child.clone(), wd, prev)),
-            Err(Errno::NOSPC) => {
-              self.rollback_linux_added(added);
-              return Err(errno_to_notify(Errno::NOSPC, Some(&child)));
-            }
-            Err(_) => continue,
+            Err(Errno::NOSPC) => return Err(errno_to_notify(Errno::NOSPC, Some(&child))),
+            Err(_) => return Ok(()),
           }
         }
         if !was_watched || !self.watches.get(&child).is_some_and(|rc| rc.recursive > 0) {
@@ -589,16 +537,18 @@ impl OsWatchTable {
             if !self.os_dirs.contains_key(&p) {
               match self.register_watch_linux(&p) {
                 Ok((wd, prev)) => added.push((p.clone(), wd, prev)),
-                Err(Errno::NOSPC) => {
-                  self.rollback_linux_added(added);
-                  return Err(errno_to_notify(Errno::NOSPC, Some(&p)));
-                }
+                Err(Errno::NOSPC) => return Err(errno_to_notify(Errno::NOSPC, Some(&p))),
                 Err(_) => continue,
               }
             }
             stack.push(p);
           }
         }
+        Ok(())
+      });
+      if let Err(err) = scan_res {
+        self.rollback_linux_added(added);
+        return Err(err);
       }
     }
     Ok(())
@@ -639,7 +589,7 @@ impl OsWatchTable {
     for (p, wd) in keys {
       self.os_dirs.remove(&p);
       if map.get(&wd).is_some_and(|cur| cur.as_ref() == p.as_path()) {
-        let _ = inotify::remove_watch(&*self.fd, wd);
+        let _ = inotify::remove_watch(&*self.thread.fd, wd);
         map.remove(&wd);
       }
     }
@@ -729,7 +679,7 @@ impl OsWatchTable {
     if let Some(wd) = probe_wd
       && !read(&self.wd_to_path).contains_key(&wd)
     {
-      let _ = inotify::remove_watch(&*self.fd, wd);
+      let _ = inotify::remove_watch(&*self.thread.fd, wd);
     }
     res
   }
@@ -831,7 +781,7 @@ impl OsWatchTable {
           if let Some(wd) = self.os_dirs.remove(root) {
             let mut map = write(&self.wd_to_path);
             if map.get(&wd).is_some_and(|cur| cur.as_ref() == root) {
-              let _ = inotify::remove_watch(&*self.fd, wd);
+              let _ = inotify::remove_watch(&*self.thread.fd, wd);
               map.remove(&wd);
             }
           }

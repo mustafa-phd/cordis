@@ -126,8 +126,8 @@ impl ReloadEvent {
   }
 }
 #[cfg(feature = "template")]
-struct TemplateCacheSnapshot {
-  key: usize,
+#[derive(Clone)]
+struct TemplateCacheMeta {
   cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,
   service: Option<Arc<cordis_template::TemplateService>>,
   root_dir: Option<Arc<Path>>,
@@ -136,24 +136,21 @@ struct TemplateCacheSnapshot {
   known_paths: Arc<HashSet<PathBuf>>,
 }
 #[cfg(feature = "template")]
+struct TemplateCacheSnapshot {
+  key: usize,
+  meta: TemplateCacheMeta,
+}
+#[cfg(feature = "template")]
 struct TrackedTemplateCache {
-  cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,
-  service: Option<Arc<cordis_template::TemplateService>>,
-  root_dir: Option<Arc<Path>>,
-  norm_root_dir: Option<Arc<Path>>,
-  canon_root: Option<Arc<Path>>,
-  known_paths: Arc<HashSet<PathBuf>>,
+  meta: TemplateCacheMeta,
   registry_refs: usize,
   watchers: HashMap<usize, cordis_template::TemplateWatcher>,
   child_disposables: HashMap<u64, cordis_core::Disposable>,
 }
 #[cfg(feature = "template")]
 impl TrackedTemplateCache {
-  fn new(
-    cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, service: Option<Arc<cordis_template::TemplateService>>, root_dir: Option<Arc<Path>>, norm_root_dir: Option<Arc<Path>>,
-    canon_root: Option<Arc<Path>>, known_paths: HashSet<PathBuf>, registry_refs: usize,
-  ) -> Self {
-    Self { cache, service, root_dir, norm_root_dir, canon_root, known_paths: Arc::new(known_paths), registry_refs, watchers: HashMap::new(), child_disposables: HashMap::new() }
+  fn new(meta: TemplateCacheMeta, registry_refs: usize) -> Self {
+    Self { meta, registry_refs, watchers: HashMap::new(), child_disposables: HashMap::new() }
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

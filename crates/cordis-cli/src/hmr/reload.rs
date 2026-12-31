@@ -216,7 +216,7 @@ impl WasmHmr {
     {
       self.inner.ctx.get_service::<cordis_template::TemplateService>().into_iter().for_each(|s| self.attach_template_watcher_with_service(Arc::clone(&watcher), s.cache(), Some(s.into_inner())));
       let wkey = Arc::as_ptr(&watcher) as usize;
-      let caches: Vec<_> = lock(&self.inner.template_caches).iter().filter(|(_, e)| !e.watchers.contains_key(&wkey)).map(|(&k, e)| (k, e.root_dir.clone(), Arc::clone(&e.cache))).collect();
+      let caches: Vec<_> = lock(&self.inner.template_caches).iter().filter(|(_, e)| !e.watchers.contains_key(&wkey)).map(|(&k, e)| (k, e.meta.root_dir.clone(), Arc::clone(&e.meta.cache))).collect();
       self.attach_template_watchers(caches.into_iter().map(|(k, r, c)| (k, Arc::clone(&watcher), r, c)));
     }
     Ok(watcher)

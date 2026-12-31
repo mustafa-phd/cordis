@@ -1,15 +1,16 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::local::linux_inotify::{InotifyStep, InotifyThread, assemble_event_path, run_inotify_loop};
 use crate::local::path_trie::PathTrie;
 #[cfg(target_os = "linux")]
 use rustix::{
-  event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
   fd::OwnedFd,
-  fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags},
+  fs::inotify::{self, ReadFlags, WatchFlags},
   io::Errno,
 };
-use std::sync::LazyLock;
 #[cfg(target_os = "linux")]
-use std::{mem::MaybeUninit, os::unix::ffi::OsStrExt, thread::JoinHandle};
+use std::ops::ControlFlow;
+use std::sync::LazyLock;
 
 const ROOT_CACHE_MAX: usize = 256;
 const RING_NONE: usize = usize::MAX;
@@ -166,127 +167,79 @@ const LINUX_DETACH_FLAGS: ReadFlags = ReadFlags::DELETE.union(ReadFlags::DELETE_
 
 #[cfg(target_os = "linux")]
 fn run_linux_root_reader(fd: &OwnedFd, wake_fd: &OwnedFd, wd_to_path: &RwLock<FastHashMap<i32, PathBuf>>, registry: &Mutex<WatchRegistry>, shutdown: &AtomicBool) {
-  let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
-  'outer: while !shutdown.load(Ordering::Acquire) {
-    let mut reader = inotify::Reader::new(fd, &mut buf);
-    loop {
-      if shutdown.load(Ordering::Acquire) {
-        break 'outer;
-      }
-      let ev = match reader.next() {
-        Ok(ev) => ev,
-        Err(Errno::INTR) => continue,
-        Err(Errno::AGAIN) => break,
-        Err(_) => {
-          let mut reg = lock(registry);
-          if !shutdown.load(Ordering::Acquire) {
-            reg.detach_all();
-          }
-          break 'outer;
-        }
-      };
-      if shutdown.load(Ordering::Acquire) {
-        break 'outer;
-      }
-      let flags = ev.events();
-      if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
-        let mut reg = lock(registry);
-        if !shutdown.load(Ordering::Acquire) {
-          reg.detach_all();
-        }
-        continue;
-      }
-      if flags.contains(ReadFlags::IGNORED) {
-        continue;
-      }
-      let is_detach = flags.intersects(LINUX_DETACH_FLAGS);
-      let is_create = flags.contains(ReadFlags::CREATE);
-      if !is_detach && !is_create {
-        continue;
-      }
-      let path = {
-        let map = read(wd_to_path);
-        let Some(base) = map.get(&ev.wd()) else { continue };
-        match ev.file_name() {
-          Some(name) => {
-            let name_bytes = name.to_bytes();
-            let mut pb = PathBuf::with_capacity(base.as_os_str().len() + 1 + name_bytes.len());
-            pb.push(base);
-            pb.push(OsStr::from_bytes(name_bytes));
-            pb
-          }
-          None => base.clone(),
-        }
-      };
-      let mut reg = lock(registry);
-      if shutdown.load(Ordering::Acquire) {
-        break 'outer;
-      }
-      if is_detach {
-        let mut desc = Vec::new();
-        reg.live_trie.visit_subtree(&path, false, |cand| desc.push(cand.clone()));
-        reg.detach_paths(std::slice::from_ref(&path));
-        if !desc.is_empty() {
-          reg.detach_paths(&desc);
-        }
-      } else {
-        reg.mark_paths(std::slice::from_ref(&path));
-      }
+  let detach_all = || {
+    let mut reg = lock(registry);
+    if !shutdown.load(Ordering::Acquire) {
+      reg.detach_all();
     }
+  };
+  run_inotify_loop(fd, wake_fd, shutdown, |step| {
+    let ev = match step {
+      InotifyStep::Event(ev) => ev,
+      InotifyStep::Again => return ControlFlow::Continue(()),
+      InotifyStep::Err(_) => {
+        detach_all();
+        return ControlFlow::Break(());
+      }
+    };
+    let flags = ev.events();
+    if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
+      detach_all();
+      return ControlFlow::Continue(());
+    }
+    if flags.contains(ReadFlags::IGNORED) {
+      return ControlFlow::Continue(());
+    }
+    let is_detach = flags.intersects(LINUX_DETACH_FLAGS);
+    let is_create = flags.contains(ReadFlags::CREATE);
+    if !is_detach && !is_create {
+      return ControlFlow::Continue(());
+    }
+    let path = {
+      let map = read(wd_to_path);
+      let Some(base) = map.get(&ev.wd()) else { return ControlFlow::Continue(()) };
+      assemble_event_path(base, ev.file_name())
+    };
+    let mut reg = lock(registry);
     if shutdown.load(Ordering::Acquire) {
-      break;
+      return ControlFlow::Break(());
     }
-    loop {
-      let mut fds = [PollFd::new(fd, PollFlags::IN), PollFd::new(wake_fd, PollFlags::IN)];
-      match poll(&mut fds, None) {
-        Ok(_) => {
-          if fds[1].revents().contains(PollFlags::IN) || shutdown.load(Ordering::Acquire) {
-            break 'outer;
-          }
-          break;
-        }
-        Err(Errno::INTR) => {
-          if shutdown.load(Ordering::Acquire) {
-            break 'outer;
-          }
-        }
-        Err(_) => {
-          let mut reg = lock(registry);
-          if !shutdown.load(Ordering::Acquire) {
-            reg.detach_all();
-          }
-          break 'outer;
-        }
+    if is_detach {
+      let mut desc = Vec::new();
+      reg.live_trie.visit_subtree(&path, false, |cand| desc.push(cand.clone()));
+      reg.detach_paths(std::slice::from_ref(&path));
+      if !desc.is_empty() {
+        reg.detach_paths(&desc);
       }
+    } else {
+      reg.mark_paths(std::slice::from_ref(&path));
     }
-  }
+    ControlFlow::Continue(())
+  });
 }
 
 #[cfg(target_os = "linux")]
 struct LinuxRootWatcher {
-  fd: Arc<OwnedFd>,
-  wake_fd: Arc<OwnedFd>,
+  thread: InotifyThread,
   wd_to_path: Arc<RwLock<FastHashMap<i32, PathBuf>>>,
   path_to_wd: FastHashMap<PathBuf, i32>,
-  shutdown: Arc<AtomicBool>,
-  reader: Option<JoinHandle<()>>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxRootWatcher {
   fn start(registry: Arc<Mutex<WatchRegistry>>) -> Option<Self> {
-    let fd = Arc::new(inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?);
-    let wake_fd = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).ok()?);
     let wd_to_path = Arc::new(RwLock::new(FastHashMap::default()));
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let (r_fd, r_wake, r_map, r_sh) = (Arc::clone(&fd), Arc::clone(&wake_fd), Arc::clone(&wd_to_path), Arc::clone(&shutdown));
-    let reader = std::thread::Builder::new().name("cordis-fs-root".into()).spawn(move || run_linux_root_reader(&r_fd, &r_wake, &r_map, &registry, &r_sh)).ok()?;
-    Some(Self { fd, wake_fd, wd_to_path, path_to_wd: FastHashMap::default(), shutdown, reader: Some(reader) })
+    let r_map = Arc::clone(&wd_to_path);
+    let thread = InotifyThread::start("cordis-fs-root", Arc::new(AtomicBool::new(false)), move |fd, wake_fd, shutdown| {
+      run_linux_root_reader(&fd, &wake_fd, &r_map, &registry, &shutdown);
+    })
+    .ok()?;
+    Some(Self { thread, wd_to_path, path_to_wd: FastHashMap::default() })
   }
 
   fn watch_path(&mut self, path: &Path) -> Result<(), Errno> {
     self.unwatch_path(path);
-    let wd = inotify::add_watch(&*self.fd, path, LINUX_ROOT_WATCH_FLAGS)?;
+    let wd = inotify::add_watch(&*self.thread.fd, path, LINUX_ROOT_WATCH_FLAGS)?;
     self.path_to_wd.insert(path.to_path_buf(), wd);
     write(&self.wd_to_path).insert(wd, path.to_path_buf());
     Ok(())
@@ -297,26 +250,20 @@ impl LinuxRootWatcher {
       let mut map = write(&self.wd_to_path);
       if map.get(&wd).is_some_and(|cur| cur == path) {
         map.remove(&wd);
-        let _ = inotify::remove_watch(&*self.fd, wd);
+        let _ = inotify::remove_watch(&*self.thread.fd, wd);
       }
     }
   }
 
   fn signal_shutdown(&self) {
-    self.shutdown.store(true, Ordering::Release);
-    let _ = rustix::io::write(&*self.wake_fd, &1u64.to_ne_bytes());
+    self.thread.signal_shutdown();
   }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for LinuxRootWatcher {
   fn drop(&mut self) {
-    self.signal_shutdown();
-    if let Some(handle) = self.reader.take()
-      && handle.thread().id() != std::thread::current().id()
-    {
-      let _ = handle.join();
-    }
+    self.thread.signal_shutdown();
     self.path_to_wd.clear();
     write(&self.wd_to_path).clear();
   }
