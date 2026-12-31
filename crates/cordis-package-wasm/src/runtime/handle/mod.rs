@@ -37,6 +37,12 @@ pub(super) use support::{
   run_with_timeout, truncate_guest_error, with_active_plugin_fiber,
 };
 pub use support::{CompiledWasmPlugin, WasiCommandInput, WasiCommandOutput};
+struct CheckinMeta {
+  hops: u8,
+  started: Option<Instant>,
+  initial_fuel: u64,
+  timeout: Option<Duration>,
+}
 #[derive(Clone)]
 pub struct WasmPluginHandle {
   pub(super) plugin_name: Arc<str>,
@@ -263,10 +269,10 @@ impl WasmPluginHandle {
   }
   #[inline]
   async fn checkin_and_dispose<P>(
-    host: &PluginInstanceHost, plugin_name: &str, live: LivePluginInstance, permit: P, meta: (u8, Option<Instant>, u64, Option<Duration>), deadline: &mut Option<Option<tokio::time::Instant>>,
+    host: &PluginInstanceHost, plugin_name: &str, live: LivePluginInstance, permit: P, meta: CheckinMeta, deadline: &mut Option<Option<tokio::time::Instant>>,
     dispose_rx: &mut Option<watch::Receiver<bool>>,
   ) {
-    let (hops, started, initial_fuel, timeout) = meta;
+    let CheckinMeta { hops, started, initial_fuel, timeout } = meta;
     let (expired, discarded) = Self::checkin_sync(host, live, permit, hops, started, initial_fuel);
     if !expired.is_empty() || discarded.is_some() {
       Self::dispose_checked_in(host, plugin_name, expired, discarded, timeout, deadline, dispose_rx).await;
@@ -317,7 +323,7 @@ impl WasmPluginHandle {
       match result.and_then(|val| fuel_res.map(|()| val)) {
         Ok(val) => {
           let out = post(&mut live, val, &reentrant_slot);
-          Self::checkin_and_dispose(&self.host, &self.plugin_name, live, permit, (hops, started, initial_fuel, timeout), &mut deadline, &mut dispose_rx).await;
+          Self::checkin_and_dispose(&self.host, &self.plugin_name, live, permit, CheckinMeta { hops, started, initial_fuel, timeout }, &mut deadline, &mut dispose_rx).await;
           out
         }
         Err(err) => {
@@ -664,7 +670,7 @@ impl WasmPluginHandle {
         Some(Ok(Ok(()))) => match fuel_res {
           Ok(()) => {
             inv_guard.recorded = true;
-            Self::checkin_and_dispose(&host, &plugin_name, live, permit, (0, started, initial_fuel, timeout), &mut deadline, &mut dispose_rx).await;
+            Self::checkin_and_dispose(&host, &plugin_name, live, permit, CheckinMeta { hops: 0, started, initial_fuel, timeout }, &mut deadline, &mut dispose_rx).await;
             return Ok(());
           }
           Err(err) => (Self::map_wasmtime_call_err(&host, &plugin_name, stage, label_str, &mut live, err), false),

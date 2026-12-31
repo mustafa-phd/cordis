@@ -4,6 +4,7 @@ use crate::common::{
   read_http_headers, sign_bytes, spawn_holding_tcp_server, spawn_static_http_server, spawn_tcp_server, spawn_tcp_server_concurrent, trusted_loader, wasi_empty_streaming_get, wasi_get_request,
   wasi_streaming_request,
 };
+use crate::common_wat::{WAT_HTTP_INCOMING_HANDLER_EXPORT, WAT_HTTP_TYPES_FIELDS_IMPORT};
 use cordis_core::Context;
 #[cfg(any(feature = "bridge-http", feature = "bridge-server"))]
 use cordis_http::{Http, HttpConfig};
@@ -2588,7 +2589,7 @@ async fn wasi_http_aliased_fields_from_list_and_set_reject_without_oom() {
       r#"(local $i i32) (local $off i32) (memory.fill (i32.const 4096) (i32.const 97) (i32.const 4096)) (loop $fill (local.set $off (i32.add (i32.const 16384) (i32.mul (local.get $i) (i32.const 16)))) (i32.store (local.get $off) (i32.const 1024)) (i32.store (i32.add (local.get $off) (i32.const 4)) (i32.const 6)) (i32.store (i32.add (local.get $off) (i32.const 8)) (i32.const 4096)) (i32.store (i32.add (local.get $off) (i32.const 12)) (i32.const 4096)) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $fill (i32.lt_u (local.get $i) (i32.const 2048)))) (call $fields-from-list (i32.const 16384) (i32.const 2048) (i32.const 2048))"#
     };
     let wat = format!(
-      r#"(component (import "wasi:http/types@0.2.0" (instance $http-types (type $hdr-err-def (variant (case "invalid-syntax") (case "forbidden") (case "immutable"))) (export "header-error" (type $hdr-err (eq $hdr-err-def))) (export "fields" (type $fields (sub resource))) (export "incoming-request" (type $inc-req (sub resource))) (export "response-outparam" (type $resp-out (sub resource))) (export "[constructor]fields" (func (result (own $fields)))) (export "[static]fields.from-list" (func (param "entries" (list (tuple string (list u8)))) (result (result (own $fields) (error $hdr-err))))) (export "[method]fields.set" (func (param "self" (borrow $fields)) (param "name" string) (param "value" (list (list u8))) (result (result (error $hdr-err))))))) {mem} (alias export $http-types "[constructor]fields" (func $fields-new)) (alias export $http-types "[static]fields.from-list" (func $fields-from-list)) (alias export $http-types "[method]fields.set" (func $fields-set)) (core func $c-fields-new (canon lower (func $fields-new))) (core func $c-fields-from-list (canon lower (func $fields-from-list) (memory $memory))) (core func $c-fields-set (canon lower (func $fields-set) (memory $memory))) (core module $impl (import "env" "memory" (memory 2)) (import "env" "fields-new" (func $fields-new (result i32))) (import "env" "fields-from-list" (func $fields-from-list (param i32 i32 i32))) (import "env" "fields-set" (func $fields-set (param i32 i32 i32 i32 i32 i32))) (func (export "handle") (param $req i32) (param $out i32) {body})) (core instance $impl_inst (instantiate $impl (with "env" (instance (export "memory" (memory $memory)) (export "fields-new" (func $c-fields-new)) (export "fields-from-list" (func $c-fields-from-list)) (export "fields-set" (func $c-fields-set)))))) (alias export $http-types "incoming-request" (type $inc-req)) (alias export $http-types "response-outparam" (type $resp-out)) (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle"))) (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle))) (export "wasi:http/incoming-handler@0.2.0" (instance $ih)))"#,
+      r#"(component {WAT_HTTP_TYPES_FIELDS_IMPORT} {mem} (alias export $http-types "[constructor]fields" (func $fields-new)) (alias export $http-types "[static]fields.from-list" (func $fields-from-list)) (alias export $http-types "[method]fields.set" (func $fields-set)) (core func $c-fields-new (canon lower (func $fields-new))) (core func $c-fields-from-list (canon lower (func $fields-from-list) (memory $memory))) (core func $c-fields-set (canon lower (func $fields-set) (memory $memory))) (core module $impl (import "env" "memory" (memory 2)) (import "env" "fields-new" (func $fields-new (result i32))) (import "env" "fields-from-list" (func $fields-from-list (param i32 i32 i32))) (import "env" "fields-set" (func $fields-set (param i32 i32 i32 i32 i32 i32))) (func (export "handle") (param $req i32) (param $out i32) {body})) (core instance $impl_inst (instantiate $impl (with "env" (instance (export "memory" (memory $memory)) (export "fields-new" (func $c-fields-new)) (export "fields-from-list" (func $c-fields-from-list)) (export "fields-set" (func $c-fields-set)))))) {WAT_HTTP_INCOMING_HANDLER_EXPORT})"#,
       mem = common::mem_mod_wat(2, 65536, r#"(data (i32.const 1024) "x-test")"#),
     );
     wat::parse_str(&wat).expect("parse aliased fields WAT")
@@ -4131,15 +4132,7 @@ async fn wasi_http_fields_pre_budget_and_http_handle_cap() {
   // 1. 256 x 8 KiB fields.set under Minimal 4 MiB profile must fail closed in Pass 1 before allocating Vec<u8>.
   let set_256x8k_wat = format!(
     r#"(component
-      (import "wasi:http/types@0.2.0" (instance $http-types
-        (type $hdr-err-def (variant (case "invalid-syntax") (case "forbidden") (case "immutable")))
-        (export "header-error" (type $hdr-err (eq $hdr-err-def)))
-        (export "fields" (type $fields (sub resource)))
-        (export "incoming-request" (type $inc-req (sub resource)))
-        (export "response-outparam" (type $resp-out (sub resource)))
-        (export "[constructor]fields" (func (result (own $fields))))
-        (export "[method]fields.set" (func (param "self" (borrow $fields)) (param "name" string) (param "value" (list (list u8))) (result (result (error $hdr-err)))))
-      ))
+      {WAT_HTTP_TYPES_FIELDS_IMPORT}
       {mem}
       (alias export $http-types "[constructor]fields" (func $fields-new))
       (alias export $http-types "[method]fields.set" (func $fields-set))
@@ -4168,11 +4161,7 @@ async fn wasi_http_fields_pre_budget_and_http_handle_cap() {
         (export "fields-new" (func $c-fields-new))
         (export "fields-set" (func $c-fields-set))
       ))))
-      (alias export $http-types "incoming-request" (type $inc-req))
-      (alias export $http-types "response-outparam" (type $resp-out))
-      (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle")))
-      (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle)))
-      (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
+      {WAT_HTTP_INCOMING_HANDLER_EXPORT}
     )"#,
     mem = common::mem_mod_wat(2, 32768, r#"(data (i32.const 1024) "x-bulk")"#),
   );
@@ -4185,16 +4174,7 @@ async fn wasi_http_fields_pre_budget_and_http_handle_cap() {
   // 2. fields.append and fields.entries fail closed when HostHeapBudget is exhausted.
   let append_entries_wat = format!(
     r#"(component
-      (import "wasi:http/types@0.2.0" (instance $http-types
-        (type $hdr-err-def (variant (case "invalid-syntax") (case "forbidden") (case "immutable")))
-        (export "header-error" (type $hdr-err (eq $hdr-err-def)))
-        (export "fields" (type $fields (sub resource)))
-        (export "incoming-request" (type $inc-req (sub resource)))
-        (export "response-outparam" (type $resp-out (sub resource)))
-        (export "[constructor]fields" (func (result (own $fields))))
-        (export "[method]fields.append" (func (param "self" (borrow $fields)) (param "name" string) (param "value" (list u8)) (result (result (error $hdr-err)))))
-        (export "[method]fields.entries" (func (param "self" (borrow $fields)) (result (list (tuple string (list u8))))))
-      ))
+      {WAT_HTTP_TYPES_FIELDS_IMPORT}
       {mem}
       (alias export $http-types "[constructor]fields" (func $fields-new))
       (alias export $http-types "[method]fields.append" (func $fields-append))
@@ -4221,11 +4201,7 @@ async fn wasi_http_fields_pre_budget_and_http_handle_cap() {
         (export "fields-append" (func $c-fields-append))
         (export "fields-entries" (func $c-fields-entries))
       ))))
-      (alias export $http-types "incoming-request" (type $inc-req))
-      (alias export $http-types "response-outparam" (type $resp-out))
-      (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle")))
-      (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle)))
-      (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
+      {WAT_HTTP_INCOMING_HANDLER_EXPORT}
     )"#,
     mem = common::mem_mod_wat(2, 16384, r#"(data (i32.const 1024) "x-val")"#),
   );
@@ -4247,15 +4223,7 @@ async fn wasi_http_fields_pre_budget_and_http_handle_cap() {
   // 3. Empty HTTP handles (fields, request-options, shared headers) hit max_wasi_http_resources before wasi_table starvation.
   let handle_flood_wat = format!(
     r#"(component
-      (import "wasi:http/types@0.2.0" (instance $http-types
-        (export "fields" (type $fields (sub resource)))
-        (export "request-options" (type $req-opts (sub resource)))
-        (export "incoming-request" (type $inc-req (sub resource)))
-        (export "response-outparam" (type $resp-out (sub resource)))
-        (export "[constructor]fields" (func (result (own $fields))))
-        (export "[constructor]request-options" (func (result (own $req-opts))))
-        (export "[method]incoming-request.headers" (func (param "self" (borrow $inc-req)) (result (own $fields))))
-      ))
+      {WAT_HTTP_TYPES_FIELDS_IMPORT}
       {mem}
       (alias export $http-types "[constructor]fields" (func $fields-new))
       (alias export $http-types "[constructor]request-options" (func $opts-new))
@@ -4285,11 +4253,7 @@ async fn wasi_http_fields_pre_budget_and_http_handle_cap() {
         (export "opts-new" (func $c-opts-new))
         (export "req-hdrs" (func $c-req-hdrs))
       ))))
-      (alias export $http-types "incoming-request" (type $inc-req))
-      (alias export $http-types "response-outparam" (type $resp-out))
-      (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle")))
-      (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle)))
-      (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
+      {WAT_HTTP_INCOMING_HANDLER_EXPORT}
     )"#,
     mem = common::mem_mod_wat(1, 8192, ""),
   );

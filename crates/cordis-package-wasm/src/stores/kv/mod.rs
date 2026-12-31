@@ -243,6 +243,13 @@ struct KeyScanQuery<'a> {
   max_bytes: Option<usize>,
   paginated: bool,
 }
+#[derive(Clone, Copy)]
+struct AtomicOpCtx<'a> {
+  store: &'a str,
+  key: &'a str,
+  bucket: &'a Arc<BucketSlot>,
+  backend: Option<&'a Arc<dyn KvBackend>>,
+}
 enum AtomicOpPlan<R, D> {
   Done(WriteOutcome<R>),
   BackendDelete { apply_delete: bool, next_version: Option<u64>, state: D },
@@ -661,10 +668,10 @@ impl KvStore {
     val
   }
   fn execute_atomic_op<R, D>(
-    &self, (store, key, bucket, backend): (&str, &str, &Arc<BucketSlot>, Option<&Arc<dyn KvBackend>>), now: &mut Option<Instant>,
-    plan_fn: impl FnMut(&mut StoreBucket) -> Result<AtomicOpPlan<R, D>, Result<GlobalReserveErr, String>>, commit_delete: impl FnOnce(&mut StoreBucket, D) -> WriteOutcome<R>,
-    map_put_result: impl FnOnce(u64) -> R, should_compact: impl FnOnce(&R) -> bool,
+    &self, ctx: AtomicOpCtx<'_>, now: &mut Option<Instant>, plan_fn: impl FnMut(&mut StoreBucket) -> Result<AtomicOpPlan<R, D>, Result<GlobalReserveErr, String>>,
+    commit_delete: impl FnOnce(&mut StoreBucket, D) -> WriteOutcome<R>, map_put_result: impl FnOnce(u64) -> R, should_compact: impl FnOnce(&R) -> bool,
   ) -> Result<R, String> {
+    let AtomicOpCtx { store, key, bucket, backend } = ctx;
     let wguard = backend.map(|_| lock(&bucket.write_mu));
     let plan = self.inner.retry_in_bucket_lazy(bucket, now, plan_fn)?;
     let outcome = match (plan, backend.map(Arc::as_ref)) {
@@ -704,7 +711,7 @@ impl KvStore {
     };
     let next_val = std::cell::Cell::new(0i64);
     self.execute_atomic_op(
-      (store, key, &bucket, backend.as_ref()),
+      AtomicOpCtx { store, key, bucket: &bucket, backend: backend.as_ref() },
       &mut now,
       |g| {
         let mut inner_now = None;
@@ -756,7 +763,7 @@ impl KvStore {
     };
     let mut slot = Some(value);
     self.execute_atomic_op(
-      (store, key, &bucket, backend.as_ref()),
+      AtomicOpCtx { store, key, bucket: &bucket, backend: backend.as_ref() },
       &mut now,
       |g| {
         let mut inner_now = None;

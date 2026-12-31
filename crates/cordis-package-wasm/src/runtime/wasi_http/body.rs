@@ -198,13 +198,13 @@ pub(super) struct StreamingBodyInner {
   pub(super) _permit: Option<Arc<Mutex<Option<OwnedSemaphorePermit>>>>,
 }
 impl StreamingBodyInner {
-  fn cancel_and_release(&mut self) {
+  fn cancel_and_release(&self) {
     if let Some(cancel) = &self.cancel_body {
       cancel.cancel();
     }
     self.release_permit();
   }
-  fn release_permit(&mut self) {
+  fn release_permit(&self) {
     if let Some(permit) = &self._permit {
       let _ = lock(permit).take();
     }

@@ -2,6 +2,7 @@
 use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, WasiKvWatSpec, compile_wasi_kv_component, default_loader, escape_wat_bytes, mem_mod_wat, mount_loaded, permissive_loader};
 #[cfg(feature = "wasi-http")]
 use crate::common::{WasiHttpWatSpec, compile_wasi_http_component, wasi_get_request};
+use crate::common_wat::{WAT_OTEL_TRACING_IMPORT, WAT_OTEL_TRACING_SHARED_TYPES_IMPORT};
 use cordis_core::{Context, Fiber};
 use cordis_package_wasm::{KvStore, VariablesStore, WasmHostError, WasmLogLevel, WasmPluginHandle, WasmPluginLoader, WasmResourceLimits, WasmTrapKind};
 use std::sync::{Arc, Mutex};
@@ -1180,57 +1181,7 @@ fn build_wasi_otel_tracing_component() -> Vec<u8> {
   );
   let wat = format!(
     r#"(component
-      (import "wasi:otel/tracing@0.2.0-rc.2" (instance $tr
-        (type $dt-def (record (field "seconds" u64) (field "nanoseconds" u32)))
-        (export "datetime" (type $dt (eq $dt-def)))
-        (type $kv-def (record (field "key" string) (field "value" string)))
-        (export "key-value" (type $kv (eq $kv-def)))
-        (type $scope-def (record
-          (field "name" string)
-          (field "version" (option string))
-          (field "schema-url" (option string))
-          (field "attributes" (list $kv))
-        ))
-        (export "instrumentation-scope" (type $scope (eq $scope-def)))
-        (type $flags-def (flags "sampled"))
-        (export "trace-flags" (type $flags (eq $flags-def)))
-        (type $ctx-def (record
-          (field "trace-id" string)
-          (field "span-id" string)
-          (field "trace-flags" $flags)
-          (field "is-remote" bool)
-          (field "trace-state" (list (tuple string string)))
-        ))
-        (export "span-context" (type $ctx (eq $ctx-def)))
-        (type $kind-def (enum "client" "server" "producer" "consumer" "internal"))
-        (export "span-kind" (type $kind (eq $kind-def)))
-        (type $ev-def (record (field "name" string) (field "time" $dt) (field "attributes" (list $kv))))
-        (export "event" (type $ev (eq $ev-def)))
-        (type $link-def (record (field "span-context" $ctx) (field "attributes" (list $kv))))
-        (export "link" (type $link (eq $link-def)))
-        (type $status-def (variant (case "unset") (case "ok") (case "error" string)))
-        (export "status" (type $status (eq $status-def)))
-        (type $sd-def (record
-          (field "name" string)
-          (field "span-context" $ctx)
-          (field "parent-span-id" string)
-          (field "span-kind" $kind)
-          (field "start-time" $dt)
-          (field "end-time" $dt)
-          (field "attributes" (list $kv))
-          (field "events" (list $ev))
-          (field "links" (list $link))
-          (field "status" $status)
-          (field "instrumentation-scope" $scope)
-          (field "dropped-attributes" u32)
-          (field "dropped-events" u32)
-          (field "dropped-links" u32)
-        ))
-        (export "span-data" (type $sd (eq $sd-def)))
-        (export "outer-span-context" (func (result $ctx)))
-        (export "on-start" (func (param "context" $ctx)))
-        (export "on-end" (func (param "span-data" $sd)))
-      ))
+      {WAT_OTEL_TRACING_IMPORT}
       (alias export $tr "outer-span-context" (func $f-outer))
       (alias export $tr "on-start" (func $f-start))
       (alias export $tr "on-end" (func $f-end))
@@ -1502,35 +1453,7 @@ async fn wasi_http_component_correlates_otel_child_span_with_inbound_traceparent
       bump_start: 16384,
       data: r#"(data (i32.const 2048) "aabbccddeeff0011") (data (i32.const 2080) "http.guest.span") (data (i32.const 2112) "ok")"#,
       imports: &["fields-new", "resp-new", "resp-body", "body-write", "stream-write", "stream-drop", "body-finish", "outparam-set"],
-      extra_imports: r#"(import "wasi:otel/tracing@0.2.0-rc.2" (instance $tr
-        (type $dt-def (record (field "seconds" u64) (field "nanoseconds" u32)))
-        (export "datetime" (type $dt (eq $dt-def)))
-        (type $kv-def (record (field "key" string) (field "value" string)))
-        (export "key-value" (type $kv (eq $kv-def)))
-        (type $scope-def (record (field "name" string) (field "version" (option string)) (field "schema-url" (option string)) (field "attributes" (list $kv))))
-        (export "instrumentation-scope" (type $scope (eq $scope-def)))
-        (type $flags-def (flags "sampled"))
-        (export "trace-flags" (type $flags (eq $flags-def)))
-        (type $ctx-def (record (field "trace-id" string) (field "span-id" string) (field "trace-flags" $flags) (field "is-remote" bool) (field "trace-state" (list (tuple string string)))))
-        (export "span-context" (type $ctx (eq $ctx-def)))
-        (type $kind-def (enum "client" "server" "producer" "consumer" "internal"))
-        (export "span-kind" (type $kind (eq $kind-def)))
-        (type $ev-def (record (field "name" string) (field "time" $dt) (field "attributes" (list $kv))))
-        (export "event" (type $ev (eq $ev-def)))
-        (type $link-def (record (field "span-context" $ctx) (field "attributes" (list $kv))))
-        (export "link" (type $link (eq $link-def)))
-        (type $status-def (variant (case "unset") (case "ok") (case "error" string)))
-        (export "status" (type $status (eq $status-def)))
-        (type $sd-def (record
-          (field "name" string) (field "span-context" $ctx) (field "parent-span-id" string) (field "span-kind" $kind)
-          (field "start-time" $dt) (field "end-time" $dt) (field "attributes" (list $kv)) (field "events" (list $ev))
-          (field "links" (list $link)) (field "status" $status) (field "instrumentation-scope" $scope)
-          (field "dropped-attributes" u32) (field "dropped-events" u32) (field "dropped-links" u32)
-        ))
-        (export "span-data" (type $sd (eq $sd-def)))
-        (export "outer-span-context" (func (result $ctx)))
-        (export "on-end" (func (param "span-data" $sd)))
-      ))"#,
+      extra_imports: WAT_OTEL_TRACING_IMPORT,
       extra_aliases: r#"(alias export $tr "outer-span-context" (func $f-outer)) (alias export $tr "on-end" (func $f-end))"#,
       extra_lowers: r#"(core func $c-outer (canon lower (func $f-outer) (memory $memory) (realloc $realloc))) (core func $c-end (canon lower (func $f-end) (memory $memory) (realloc $realloc)))"#,
       extra_core_imports: r#"(import "env" "outer" (func $outer (param i32))) (import "env" "on-end" (func $on-end (param i32)))"#,
@@ -1618,35 +1541,7 @@ fn build_wasi_otel_amplification_component() -> Vec<u8> {
   );
   let wat = format!(
     r#"(component
-      (import "wasi:otel/tracing@0.2.0-rc.2" (instance $tr
-        (type $dt-def (record (field "seconds" u64) (field "nanoseconds" u32)))
-        (export "datetime" (type $dt (eq $dt-def)))
-        (type $kv-def (record (field "key" string) (field "value" string)))
-        (export "key-value" (type $kv (eq $kv-def)))
-        (type $scope-def (record (field "name" string) (field "version" (option string)) (field "schema-url" (option string)) (field "attributes" (list $kv))))
-        (export "instrumentation-scope" (type $scope (eq $scope-def)))
-        (type $flags-def (flags "sampled"))
-        (export "trace-flags" (type $flags (eq $flags-def)))
-        (type $ctx-def (record (field "trace-id" string) (field "span-id" string) (field "trace-flags" $flags) (field "is-remote" bool) (field "trace-state" (list (tuple string string)))))
-        (export "span-context" (type $ctx (eq $ctx-def)))
-        (type $kind-def (enum "client" "server" "producer" "consumer" "internal"))
-        (export "span-kind" (type $kind (eq $kind-def)))
-        (type $ev-def (record (field "name" string) (field "time" $dt) (field "attributes" (list $kv))))
-        (export "event" (type $ev (eq $ev-def)))
-        (type $link-def (record (field "span-context" $ctx) (field "attributes" (list $kv))))
-        (export "link" (type $link (eq $link-def)))
-        (type $status-def (variant (case "unset") (case "ok") (case "error" string)))
-        (export "status" (type $status (eq $status-def)))
-        (type $sd-def (record
-          (field "name" string) (field "span-context" $ctx) (field "parent-span-id" string) (field "span-kind" $kind)
-          (field "start-time" $dt) (field "end-time" $dt) (field "attributes" (list $kv)) (field "events" (list $ev))
-          (field "links" (list $link)) (field "status" $status) (field "instrumentation-scope" $scope)
-          (field "dropped-attributes" u32) (field "dropped-events" u32) (field "dropped-links" u32)
-        ))
-        (export "span-data" (type $sd (eq $sd-def)))
-        (export "on-start" (func (param "context" $ctx)))
-        (export "on-end" (func (param "span-data" $sd)))
-      ))
+      {WAT_OTEL_TRACING_IMPORT}
       (alias export $tr "on-start" (func $f-start))
       (alias export $tr "on-end" (func $f-end))
       {mem}
@@ -1823,34 +1718,7 @@ async fn wasi_otel_tracing_validates_w3c_hex_ids_and_rejects_control_chars() {
   let mem = mem_mod_wat(2, 16384, r#"(data (i32.const 2048) "id.check")"#);
   let wat = format!(
     r#"(component
-      (import "wasi:otel/tracing@0.2.0-rc.2" (instance $tr
-        (type $dt-def (record (field "seconds" u64) (field "nanoseconds" u32)))
-        (export "datetime" (type $dt (eq $dt-def)))
-        (type $kv-def (record (field "key" string) (field "value" string)))
-        (export "key-value" (type $kv (eq $kv-def)))
-        (type $scope-def (record (field "name" string) (field "version" (option string)) (field "schema-url" (option string)) (field "attributes" (list $kv))))
-        (export "instrumentation-scope" (type $scope (eq $scope-def)))
-        (type $flags-def (flags "sampled"))
-        (export "trace-flags" (type $flags (eq $flags-def)))
-        (type $ctx-def (record (field "trace-id" string) (field "span-id" string) (field "trace-flags" $flags) (field "is-remote" bool) (field "trace-state" (list (tuple string string)))))
-        (export "span-context" (type $ctx (eq $ctx-def)))
-        (type $kind-def (enum "client" "server" "producer" "consumer" "internal"))
-        (export "span-kind" (type $kind (eq $kind-def)))
-        (type $ev-def (record (field "name" string) (field "time" $dt) (field "attributes" (list $kv))))
-        (export "event" (type $ev (eq $ev-def)))
-        (type $link-def (record (field "span-context" $ctx) (field "attributes" (list $kv))))
-        (export "link" (type $link (eq $link-def)))
-        (type $status-def (variant (case "unset") (case "ok") (case "error" string)))
-        (export "status" (type $status (eq $status-def)))
-        (type $sd-def (record
-          (field "name" string) (field "span-context" $ctx) (field "parent-span-id" string) (field "span-kind" $kind)
-          (field "start-time" $dt) (field "end-time" $dt) (field "attributes" (list $kv)) (field "events" (list $ev))
-          (field "links" (list $link)) (field "status" $status) (field "instrumentation-scope" $scope)
-          (field "dropped-attributes" u32) (field "dropped-events" u32) (field "dropped-links" u32)
-        ))
-        (export "span-data" (type $sd (eq $sd-def)))
-        (export "on-end" (func (param "span-data" $sd)))
-      ))
+      {WAT_OTEL_TRACING_IMPORT}
       (alias export $tr "on-end" (func $f-end))
       {mem}
       (core func $c-end (canon lower (func $f-end) (memory $memory) (realloc $realloc)))
@@ -2179,34 +2047,7 @@ async fn wasi_otel_tracing_truncates_multibyte_json_attr_values_without_suffix_c
   let mem = mem_mod_wat(2, 16384, r#"(data (i32.const 2048) "s")(data (i32.const 2064) "k")(data (i32.const 2080) "e")"#);
   let wat = format!(
     r#"(component
-      (import "wasi:otel/tracing@0.2.0-rc.2" (instance $tr
-        (type $dt-def (record (field "seconds" u64) (field "nanoseconds" u32)))
-        (export "datetime" (type $dt (eq $dt-def)))
-        (type $kv-def (record (field "key" string) (field "value" string)))
-        (export "key-value" (type $kv (eq $kv-def)))
-        (type $scope-def (record (field "name" string) (field "version" (option string)) (field "schema-url" (option string)) (field "attributes" (list $kv))))
-        (export "instrumentation-scope" (type $scope (eq $scope-def)))
-        (type $flags-def (flags "sampled"))
-        (export "trace-flags" (type $flags (eq $flags-def)))
-        (type $ctx-def (record (field "trace-id" string) (field "span-id" string) (field "trace-flags" $flags) (field "is-remote" bool) (field "trace-state" (list (tuple string string)))))
-        (export "span-context" (type $ctx (eq $ctx-def)))
-        (type $kind-def (enum "client" "server" "producer" "consumer" "internal"))
-        (export "span-kind" (type $kind (eq $kind-def)))
-        (type $ev-def (record (field "name" string) (field "time" $dt) (field "attributes" (list $kv))))
-        (export "event" (type $ev (eq $ev-def)))
-        (type $link-def (record (field "span-context" $ctx) (field "attributes" (list $kv))))
-        (export "link" (type $link (eq $link-def)))
-        (type $status-def (variant (case "unset") (case "ok") (case "error" string)))
-        (export "status" (type $status (eq $status-def)))
-        (type $sd-def (record
-          (field "name" string) (field "span-context" $ctx) (field "parent-span-id" string) (field "span-kind" $kind)
-          (field "start-time" $dt) (field "end-time" $dt) (field "attributes" (list $kv)) (field "events" (list $ev))
-          (field "links" (list $link)) (field "status" $status) (field "instrumentation-scope" $scope)
-          (field "dropped-attributes" u32) (field "dropped-events" u32) (field "dropped-links" u32)
-        ))
-        (export "span-data" (type $sd (eq $sd-def)))
-        (export "on-end" (func (param "span-data" $sd)))
-      ))
+      {WAT_OTEL_TRACING_IMPORT}
       (alias export $tr "on-end" (func $f-end))
       {mem}
       (core func $c-end (canon lower (func $f-end) (memory $memory) (realloc $realloc)))
@@ -2343,30 +2184,7 @@ async fn wasi_otel_guest_root_span_oversize_json_and_metrics_logs() {
       (alias export $otel_types "key-value" (type $kv))
       (alias export $otel_types "resource" (type $res))
       (alias export $otel_types "instrumentation-scope" (type $is))
-      (import "wasi:otel/tracing@0.2.0-rc.2" (instance $otel_tracing
-        (alias outer 1 $dt (type $tdt))
-        (alias outer 1 $kv (type $tkv))
-        (alias outer 1 $is (type $tis))
-        (type $tf_def (flags "sampled"))
-        (export "trace-flags" (type $tf (eq $tf_def)))
-        (type $sc_def (record (field "trace-id" string) (field "span-id" string) (field "trace-flags" $tf) (field "is-remote" bool) (field "trace-state" (list (tuple string string)))))
-        (export "span-context" (type $sc (eq $sc_def)))
-        (type $sk_def (enum "client" "server" "producer" "consumer" "internal"))
-        (export "span-kind" (type $sk (eq $sk_def)))
-        (type $ev_def (record (field "name" string) (field "time" $tdt) (field "attributes" (list $tkv))))
-        (export "event" (type $ev (eq $ev_def)))
-        (type $lk_def (record (field "span-context" $sc) (field "attributes" (list $tkv))))
-        (export "link" (type $lk (eq $lk_def)))
-        (type $st_def (variant (case "unset") (case "ok") (case "error" string)))
-        (export "status" (type $st (eq $st_def)))
-        (type $sd_def (record
-          (field "name" string) (field "span-context" $sc) (field "parent-span-id" string) (field "span-kind" $sk)
-          (field "start-time" $tdt) (field "end-time" $tdt) (field "attributes" (list $tkv)) (field "events" (list $ev))
-          (field "links" (list $lk)) (field "status" $st) (field "instrumentation-scope" $tis)
-          (field "dropped-attributes" u32) (field "dropped-events" u32) (field "dropped-links" u32)))
-        (export "span-data" (type $sd (eq $sd_def)))
-        (export "on-end" (func (param "span-data" $sd)))
-      ))
+      {WAT_OTEL_TRACING_SHARED_TYPES_IMPORT}
       (import "wasi:otel/metrics@0.2.0-rc.2" (instance $otel_metrics
         (alias outer 1 $dt (type $mdt))
         (alias outer 1 $kv (type $mkv))
@@ -2617,30 +2435,7 @@ async fn wasi_otel_metric_and_log_budgets_are_isolated_from_span_limits() {
       (alias export $otel_types "key-value" (type $kv))
       (alias export $otel_types "resource" (type $res))
       (alias export $otel_types "instrumentation-scope" (type $is))
-      (import "wasi:otel/tracing@0.2.0-rc.2" (instance $otel_tracing
-        (alias outer 1 $dt (type $tdt))
-        (alias outer 1 $kv (type $tkv))
-        (alias outer 1 $is (type $tis))
-        (type $tf_def (flags "sampled"))
-        (export "trace-flags" (type $tf (eq $tf_def)))
-        (type $sc_def (record (field "trace-id" string) (field "span-id" string) (field "trace-flags" $tf) (field "is-remote" bool) (field "trace-state" (list (tuple string string)))))
-        (export "span-context" (type $sc (eq $sc_def)))
-        (type $sk_def (enum "client" "server" "producer" "consumer" "internal"))
-        (export "span-kind" (type $sk (eq $sk_def)))
-        (type $ev_def (record (field "name" string) (field "time" $tdt) (field "attributes" (list $tkv))))
-        (export "event" (type $ev (eq $ev_def)))
-        (type $lk_def (record (field "span-context" $sc) (field "attributes" (list $tkv))))
-        (export "link" (type $lk (eq $lk_def)))
-        (type $st_def (variant (case "unset") (case "ok") (case "error" string)))
-        (export "status" (type $st (eq $st_def)))
-        (type $sd_def (record
-          (field "name" string) (field "span-context" $sc) (field "parent-span-id" string) (field "span-kind" $sk)
-          (field "start-time" $tdt) (field "end-time" $tdt) (field "attributes" (list $tkv)) (field "events" (list $ev))
-          (field "links" (list $lk)) (field "status" $st) (field "instrumentation-scope" $tis)
-          (field "dropped-attributes" u32) (field "dropped-events" u32) (field "dropped-links" u32)))
-        (export "span-data" (type $sd (eq $sd_def)))
-        (export "on-end" (func (param "span-data" $sd)))
-      ))
+      {WAT_OTEL_TRACING_SHARED_TYPES_IMPORT}
       (import "wasi:otel/metrics@0.2.0-rc.2" (instance $otel_metrics
         (alias outer 1 $dt (type $mdt))
         (alias outer 1 $kv (type $mkv))

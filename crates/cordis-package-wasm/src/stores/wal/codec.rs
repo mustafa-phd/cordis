@@ -147,13 +147,8 @@ pub(super) fn encode_snapshot_frames(loaded_state: &KvLoadedState) -> Result<Vec
 }
 
 pub(super) fn decode_snapshot_payload(payload: &[u8]) -> Result<KvLoadedState, String> {
-  if let Ok(state) = cordis_integrity::decode_postcard_with_limits::<KvLoadedState>(payload, MAX_WAL_FRAME_BYTES, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_DEPTH) {
-    return Ok(state);
-  }
-  if let Ok((_legacy_snap, state)) = cordis_integrity::decode_postcard_with_limits::<(Vec<u8>, KvLoadedState)>(payload, MAX_WAL_FRAME_BYTES, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_DEPTH) {
-    return Ok(state);
-  }
-  Err("invalid KV WAL snapshot payload".to_owned())
+  cordis_integrity::decode_postcard_with_limits::<KvLoadedState>(payload, MAX_WAL_FRAME_BYTES, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_DEPTH)
+    .map_err(|_| "invalid KV WAL snapshot payload".to_owned())
 }
 
 type ReplayEntry = (Vec<u8>, Option<u64>, u64);
