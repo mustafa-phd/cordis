@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use cordis_package_sdk::{decode, encode};
 use {{crate_name}}::{
     PluginConfig, PluginRequest, PluginResponse, handle_request, handle_request_bytes,

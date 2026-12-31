@@ -201,19 +201,20 @@ fn inspect_metadata_packages(
       } else if src != DEFAULT_CRATES_IO_SOURCE {
         ensure(allowed, || pol(format!("non-default registry dependency `{pkg_lbl}` ({src}) is forbidden")))?;
       }
-      check_forbidden_targets(&pkg.targets, allowed, &format!("dependency `{pkg_lbl}`"), pol)?;
+      check_forbidden_targets(&pkg.targets, allowed, &format!("dependency `{pkg_lbl}`"), true, pol)?;
     } else {
-      check_forbidden_targets(&pkg.targets, false, &format!("crate `{pkg_lbl}`"), pol)?;
+      check_forbidden_targets(&pkg.targets, false, &format!("crate `{pkg_lbl}`"), false, pol)?;
     }
   }
   Ok(())
 }
-fn check_forbidden_targets(targets: &[CargoMetadataTarget], allowed: bool, scope: &str, pol: &impl Fn(String) -> BuildError) -> BuildResult<()> {
+fn check_forbidden_targets(targets: &[CargoMetadataTarget], allowed: bool, scope: &str, external: bool, pol: &impl Fn(String) -> BuildError) -> BuildResult<()> {
+  let hint = if external { "; add a pinned entry (name, version, checksum) to `allowed_crates` in cordis.yml to permit audited crates" } else { "" };
   for kind in targets.iter().flat_map(|t| &t.kind) {
     if kind == "custom-build" {
-      ensure(allowed, || pol(format!("custom package.build is forbidden in {scope}")))?;
+      ensure(allowed, || pol(format!("custom package.build is forbidden in {scope}{hint}")))?;
     } else if kind == "proc-macro" {
-      ensure(allowed, || pol(format!("proc-macro crates are forbidden in {scope}")))?;
+      ensure(allowed, || pol(format!("proc-macro crates are forbidden in {scope}{hint}")))?;
     }
   }
   Ok(())
@@ -232,7 +233,7 @@ pub(super) fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str, al
   let ws_raw = PathBuf::from(&meta.workspace_root);
   let ws_root = std::fs::canonicalize(&ws_raw).unwrap_or(ws_raw);
   let (enclosing_ws, mut pkg_by_dir) = (ws_root != root, HashMap::<PathBuf, CargoMetadataPackage>::new());
-  let lock_checksums = if allowed_crates.is_empty() { LockChecksums::new() } else { load_cargo_lock_checksums(&ws_root, &pol)? };
+  let lock_checksums = if allowed_crates.is_empty() || !ws_root.join("Cargo.lock").is_file() { LockChecksums::new() } else { load_cargo_lock_checksums(&ws_root, &pol)? };
   let reachable = enclosing_ws.then(|| reachable_package_ids(&meta, &root_manifest)).flatten();
   inspect_metadata_packages(&meta.packages, reachable.as_ref(), &lock_checksums, allowed_crates, &pol)?;
   let (confinement_root, scope_label) = if enclosing_ws { (ws_root.as_path(), "workspace root") } else { (root.as_path(), "plugin root") };
@@ -277,7 +278,7 @@ pub(super) fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str, al
         index_local_pkgs(sub.packages, &mut pkg_by_dir);
       }
       if let Some(pkg) = pkg_by_dir.get(&cdir) {
-        check_forbidden_targets(&pkg.targets, false, &lbl, &pol)?;
+        check_forbidden_targets(&pkg.targets, false, &lbl, false, &pol)?;
       }
       let pkg_deps = pkg_by_dir.get(&cdir).into_iter().flat_map(|p| &p.dependencies).filter_map(|d| Some((format!("dependency `{}`", d.name.as_deref()?), PathBuf::from(d.path.as_deref()?))));
       let override_deps = collect_override_paths_from_toml(&text, cdir == root).into_iter().map(|(dlbl, dp)| (dlbl, cdir.join(dp)));

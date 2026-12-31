@@ -33,6 +33,9 @@ fn is_plain_yaml_str(s: &str) -> bool {
   let b = s.as_bytes();
   let (Some(&first), Some(&last)) = (b.first(), b.last()) else { return false };
   let false = (s == "<<"
+    || s == "..."
+    || s.starts_with("... ")
+    || s.starts_with("...\t")
     || first <= 0x20
     || first == 0x7f
     || matches!(first, b'-' | b'?' | b':' | b',' | b'[' | b']' | b'{' | b'}' | b'#' | b'&' | b'*' | b'!' | b'|' | b'>' | b'\'' | b'"' | b'%' | b'@' | b'`')

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use {{crate_name}}::{format_greeting, kv_key};
 
 #[test]

@@ -184,9 +184,9 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
     assert!(sw(Some(&wl)).unwrap_err().contains("symlink") && sl(Some(&ll)).unwrap_err().contains("symlink") && rd(&victim) == "untouched");
     assert!(sw(None).unwrap().signature_path.is_file() && sl(None).unwrap().signature_path.is_file());
   }
-  // `examples/wasm-plugin` omits Cargo.lock and uses `serde` with `derive` (`serde_derive` proc-macro), so frozen offline validation fails closed by default.
+  // `examples/wasm-plugin` omits Cargo.lock and uses `serde` with `derive` (`serde_derive` proc-macro / build scripts), so policy validation fails closed by default.
   assert!(
-    matches!(validate_rust_plugin_source(&repo_root().join("examples/wasm-plugin"), "cordis-example-wasm-plugin"), Err(cordis_cli::BuildError::Policy(ref e)) if e.reason.contains("cargo metadata") || e.reason.contains("Cargo.lock") || e.reason.contains("proc-macro"))
+    matches!(validate_rust_plugin_source(&repo_root().join("examples/wasm-plugin"), "cordis-example-wasm-plugin"), Err(cordis_cli::BuildError::Policy(ref e)) if e.reason.contains("cargo metadata") || e.reason.contains("Cargo.lock") || e.reason.contains("proc-macro") || e.reason.contains("custom package.build"))
   );
   let mk_crate = |d: &Path, name: &str, ws_hdr: bool, deps: &str| {
     std::fs::create_dir_all(d.join("src")).unwrap();
@@ -682,7 +682,8 @@ crate::common::mt_test!(dev_preboot_failure_recovers_when_dotenv_is_restored, as
     })
     .await
   });
-  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("PREBOOT_FAIL"))).await && ready_rx.try_recv().is_err());
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("PREBOOT_FAIL"))).await);
+  assert!(matches!(ready_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
   wr(&env_path, [0xff, 0xfe, b'\n']);
   wr(&cfg_path, format!("{cfg_body}# bad-utf8\n"));
   wr(&env_path, "BOOT_TOKEN=ready\n");
@@ -1731,9 +1732,12 @@ async fn rust_build_hardening_enforces_full_graph_policy_pinned_allowlist_and_ro
   let swap_err = build_single_plugin_with_signing_and_env(&swap_spec, None, None).await.unwrap_err();
   assert!(matches!(swap_err, BuildError::Policy(_)), "expected policy error on escaping artifact symlink, got: {swap_err}");
 
-  // 3. Missing Cargo.lock fails closed under `--frozen --offline`.
-  let unlocked = TestProject::new("rust-no-lock").with_file("Cargo.toml", "[package]\nname = \"unlocked\"\nversion = \"0.1.0\"\nedition = \"2024\"\n").with_file("src/lib.rs", "");
-  assert!(matches!(validate_rust_plugin_source(unlocked.path(), "unlocked"), Err(BuildError::Policy(_))));
+  // 3. Clean lockfile-less Rust crate omits `--frozen --offline` flags when no Cargo.lock exists and passes validation cleanly.
+  let unlocked = TestProject::new("rust-no-lock").with_file("Cargo.toml", "[workspace]\n\n[package]\nname = \"unlocked\"\nversion = \"0.1.0\"\nedition = \"2024\"\n").with_file("src/lib.rs", "");
+  let unlocked_spec =
+    resolve_plugin_builds(unlocked.path(), &[mk_build_cfg(Some("unlocked"), Path::new("."), Path::new("./dist/out.wasm"), vec![])], &BuildRunOptions::default()).unwrap().pop().unwrap();
+  assert!(!unlocked_spec.command_steps[0].iter().any(|a| a == "--frozen" || a == "--offline"), "lockfile-less build must omit --frozen/--offline: {:?}", unlocked_spec.command_steps);
+  validate_rust_plugin_source(unlocked.path(), "unlocked").expect("clean lockfile-less crate should pass validation");
 
   // 4. Full-graph metadata inspection rejects external custom-build, proc-macro, git, and non-default registry deps, and honors pinned allowlist (name + version + Cargo.lock checksum).
   let valid_checksum = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
@@ -2096,13 +2100,14 @@ crate::common::mt_test!(cli_build_json_watch_emits_valid_single_line_ndjson_per_
   assert_eq!(v1["outcomes"][0]["status"], "success");
 
   let mut line2 = String::new();
-  let mut tick = tokio::time::interval(Duration::from_millis(50));
-  let mut rev = 2u32;
+  wr(&go_file, "package main // edit 2\n");
+  let mut retry = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_millis(300), Duration::from_millis(300));
+  let mut rev = 3u32;
   let n2 = tokio::time::timeout(Duration::from_secs(10), async {
     loop {
       tokio::select! {
         res = reader.read_line(&mut line2) => break res.unwrap(),
-        _ = tick.tick() => {
+        _ = retry.tick() => {
           wr(&go_file, format!("package main // edit {rev}\n"));
           rev += 1;
         }

@@ -458,6 +458,24 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
   let false = p.fl("help") else {
     return Ok(CliAction::Output(p.pos.first().and_then(|sub| show_command_help(&format!("{} {sub}", spec.name))).or_else(|| show_command_help(spec.name)).unwrap_or_else(show_command_list)));
   };
+  if let Some(&sub) = p.pos.first()
+    && let Some(allowed_opts) = subcommand_options(spec.name, sub)
+  {
+    let seen = p.flags | p.set_vals;
+    for (oi, opt) in spec.options.iter().enumerate() {
+      if (seen & (1u64 << oi)) != 0 && !allowed_opts.iter().any(|ao| ao.long == opt.long) {
+        let mut owners = spec.subcommands.iter().copied().filter(|&sc| subcommand_options(spec.name, sc).is_some_and(|os| os.iter().any(|ao| ao.long == opt.long)));
+        let msg = match (owners.next(), owners.next()) {
+          (Some(only), None) => format!("`--{}` is only valid with `cordis {} {only}`", opt.long, spec.name),
+          _ => {
+            let valid: Vec<String> = allowed_opts.iter().map(|o| format!("--{}", o.long)).collect();
+            format!("option `--{}` is not valid for `cordis {} {sub}` (valid options: {})", opt.long, spec.name, valid.join(", "))
+          }
+        };
+        return Err(syn(&format!("{} {sub}", spec.name), msg));
+      }
+    }
+  }
   let (c, path, graph) = (spec.name, || p.pos.first().copied().unwrap_or(&base.path).to_owned(), || p.opt("graph").map(|g| GraphFormat::parse(g).map_err(|e| syn(spec.name, e))).transpose());
   let key_env_opt = || -> Result<Option<String>, CliError> {
     if !p.fl("key-env") {
@@ -598,14 +616,8 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       ensure(!(secret_key_path == "-" && new_password_stdin), || syn(c, "cannot use `--key -` and `--new-password-stdin` together"))?;
       ensure(!(password_stdin && new_password_stdin), || syn(c, "cannot use `--password-stdin` and `--new-password-stdin` together"))?;
       Ok(CliAction::Key(match sub.as_str() {
-        "inspect" => {
-          ensure(!new_password_stdin, || syn(c, "`--new-password-stdin` is only valid with `cordis key passwd`"))?;
-          KeyAction::Inspect(KeyInspectOptions { secret_key_path, key_env, password_stdin, json })
-        }
-        "public-key" => {
-          ensure(!new_password_stdin, || syn(c, "`--new-password-stdin` is only valid with `cordis key passwd`"))?;
-          KeyAction::PublicKey(KeyPublicKeyOptions { secret_key_path, key_env, password_stdin, out_path, force, json })
-        }
+        "inspect" => KeyAction::Inspect(KeyInspectOptions { secret_key_path, key_env, password_stdin, json }),
+        "public-key" => KeyAction::PublicKey(KeyPublicKeyOptions { secret_key_path, key_env, password_stdin, out_path, force, json }),
         "passwd" => {
           ensure(out_path.is_some() || (key_env.is_none() && secret_key_path != "-"), || syn(c, "`key passwd` requires `--out <path>` when reading key from stdin or `--key-env`"))?;
           KeyAction::Passwd(KeyPasswdOptions { secret_key_path, key_env, password_stdin, new_password_stdin, out_path, force, json })

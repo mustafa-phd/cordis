@@ -578,17 +578,28 @@ pub fn load_secret_key_from_source(source: &SecretKeySource, passphrase: Option<
   let (bytes, label, try_b64) = read_secret_key_source_bytes(source)?;
   with_base64_fallback(&bytes, try_b64, |b| decode_secret_key_bytes_inner(b, &label, passphrase))
 }
-pub fn load_secret_key_with_password_stdin(source: &SecretKeySource, password_stdin: bool) -> Result<MlDsa65SecretKey, String> {
-  ensure(!(matches!(source, SecretKeySource::Stdin) && password_stdin), || "cannot read both secret key (`--key -`) and passphrase (`--password-stdin`) from stdin".to_owned())?;
-  let pw = resolve_passphrase(password_stdin, None)?;
-  match load_secret_key_from_source(source, pw.as_deref().map(Vec::as_slice)) {
+pub(crate) fn load_secret_key_interactive(source: &SecretKeySource, passphrase: Option<&[u8]>, allow_tty_prompt: bool, prompt: &str, env_hint: &str) -> Result<MlDsa65SecretKey, String> {
+  let (bytes, label, try_b64) = read_secret_key_source_bytes(source)?;
+  let decode = |pw: Option<&[u8]>| with_base64_fallback(&bytes, try_b64, |b| decode_secret_key_bytes_inner(b, &label, pw));
+  match decode(passphrase) {
     Ok(sk) => Ok(sk),
-    Err(err) if pw.is_none() && !password_stdin && !matches!(source, SecretKeySource::Stdin) && err.contains("is encrypted") && is_interactive_tty() => {
-      let tty_pw = prompt_passphrase_tty_line("Enter key passphrase: ")?;
-      load_secret_key_from_source(source, Some(tty_pw.as_slice()))
+    Err(err) if passphrase.is_none() && err.contains("is encrypted") => {
+      if allow_tty_prompt && !matches!(source, SecretKeySource::Stdin) && is_interactive_tty() {
+        let tty_pw = prompt_passphrase_tty_line(prompt)?;
+        decode(Some(tty_pw.as_slice()))
+      } else if env_hint != DEFAULT_KEY_PASSWORD_ENV {
+        Err(format!("secret key {label} is encrypted; provide passphrase via {env_hint}"))
+      } else {
+        Err(err)
+      }
     }
     Err(err) => Err(err),
   }
+}
+pub fn load_secret_key_with_password_stdin(source: &SecretKeySource, password_stdin: bool) -> Result<MlDsa65SecretKey, String> {
+  ensure(!(matches!(source, SecretKeySource::Stdin) && password_stdin), || "cannot read both secret key (`--key -`) and passphrase (`--password-stdin`) from stdin".to_owned())?;
+  let pw = resolve_passphrase(password_stdin, None)?;
+  load_secret_key_interactive(source, pw.as_deref().map(Vec::as_slice), !password_stdin, "Enter key passphrase: ", DEFAULT_KEY_PASSWORD_ENV)
 }
 pub fn load_secret_key(p: &Path) -> Result<MlDsa65SecretKey, String> {
   load_secret_key_with_password_stdin(&SecretKeySource::File(p.to_path_buf()), false)

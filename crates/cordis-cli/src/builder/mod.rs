@@ -133,10 +133,32 @@ pub fn parse_cargo_metadata_json(bytes: &[u8]) -> Result<CargoMetadata, String> 
   ensure(!meta.workspace_root.is_empty(), || "cargo metadata missing workspace_root".to_owned())?;
   Ok(meta)
 }
+fn manifest_defines_workspace(dir: &Path) -> bool {
+  let path = dir.join("Cargo.toml");
+  path.is_file() && cordis_fs::read_bounded_string_nofollow(&path, MAX_CONFIG_FILE_BYTES).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()).and_then(|v| v.get("workspace").cloned()).is_some()
+}
+pub(crate) fn has_cargo_lock_for_dir(dir: &Path) -> bool {
+  let start = canonicalize_best_effort(dir).unwrap_or_else(|| dir.to_path_buf());
+  let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
+  for anc in start.ancestors().take_while(|a| home.as_deref() != Some(*a)) {
+    if anc.join("Cargo.lock").is_file() {
+      return true;
+    }
+    if manifest_defines_workspace(anc) {
+      return false;
+    }
+  }
+  false
+}
 fn run_cargo_metadata(manifest_path: &Path) -> Result<CargoMetadata, String> {
   let cargo = std::env::var_os("CARGO").filter(|v| !v.is_empty()).unwrap_or_else(|| "cargo".into());
   let mut cmd = std::process::Command::new(cargo);
-  cmd.env_clear().envs(preset_build_host_env()).args(["metadata", "--frozen", "--offline", "--format-version", "1", "--manifest-path"]).arg(manifest_path);
+  let locked = manifest_path.parent().is_some_and(has_cargo_lock_for_dir);
+  cmd.env_clear().envs(preset_build_host_env()).arg("metadata");
+  if locked {
+    cmd.args(["--frozen", "--offline"]);
+  }
+  cmd.args(["--format-version", "1", "--manifest-path"]).arg(manifest_path);
   let (status, out_bytes, err_bytes) = run_command_bounded_sync(&mut cmd, "cargo metadata", CARGO_METADATA_TIMEOUT, MAX_CARGO_METADATA_BYTES + 1).map_err(|e| e.to_string())?;
   ensure(status.success(), || format!("cargo metadata failed: {}", String::from_utf8_lossy(&err_bytes).trim()))?;
   parse_cargo_metadata_json(&out_bytes)
@@ -175,13 +197,6 @@ pub(crate) fn prepare_signing_keys_for_specs(opts: &BuildRunOptions, specs: &[Re
   let cache = predecrypt_signing_keys(cli_key_path.as_deref(), cli_key.clone(), specs)?;
   Ok((cli_key, cache))
 }
-pub(crate) fn prepare_builds(
-  path: &str, opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)],
-) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>, SignKeyCache)> {
-  let specs = resolve_specs_sync(path, opts, env, env_prefix, config_overrides)?;
-  let (key, cache) = prepare_signing_keys_for_specs(opts, &specs)?;
-  Ok((specs, key, cache))
-}
 pub(crate) async fn load_env_async(path: &str, env_opts: &EnvLoadOptions, env_map: Option<&BTreeMap<String, String>>) -> BuildResult<CliEnvResult> {
   let (path, env_opts, env_map) = (path.to_owned(), env_opts.clone(), env_map.cloned());
   crate::blocking(move || load_cli_env_for_config(&path, &env_opts, env_map.as_ref()).map_err(|e| bctx("failed to load .env files", e)), |e| bctx("env load task failed", e)).await
@@ -195,26 +210,58 @@ fn cmd_timeout_err(prog: &str, timeout: Duration) -> BuildError {
 fn take_pipe<T>(pipe: Option<T>, prog: &str, name: &str) -> BuildResult<T> {
   pipe.ok_or_else(|| cmd_err("spawn", prog, format!("missing {name} pipe")))
 }
+struct ChildReapGuard(Option<std::process::Child>);
+impl ChildReapGuard {
+  fn as_mut(&mut self) -> Option<&mut std::process::Child> {
+    self.0.as_mut()
+  }
+  fn disarm(&mut self) {
+    self.0 = None;
+  }
+}
+impl Drop for ChildReapGuard {
+  fn drop(&mut self) {
+    if let Some(mut c) = self.0.take() {
+      let _ = (c.kill(), c.wait());
+    }
+  }
+}
 #[doc(hidden)]
 pub fn run_command_bounded_sync(cmd: &mut std::process::Command, prog: &str, timeout: Duration, max_output_bytes: usize) -> BuildResult<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
   cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-  let mut child = cmd.spawn().map_err(|e| cmd_err("spawn", prog, e))?;
+  let mut guard = ChildReapGuard(Some(cmd.spawn().map_err(|e| cmd_err("spawn", prog, e))?));
+  let child = guard.as_mut().ok_or_else(|| cmd_err("spawn", prog, "missing child handle"))?;
   let (stdout, stderr) = (take_pipe(child.stdout.take(), prog, "stdout")?, take_pipe(child.stderr.take(), prog, "stderr")?);
   let out_t = std::thread::spawn(move || read_stream_bounded_sync(stdout, max_output_bytes));
   let err_t = std::thread::spawn(move || read_stream_bounded_sync(stderr, max_output_bytes));
-  let cleanup = |child: &mut std::process::Child, out_t: std::thread::JoinHandle<_>, err_t: std::thread::JoinHandle<_>| {
-    let _ = (child.kill(), child.wait(), out_t.join(), err_t.join());
-  };
-  let deadline = Instant::now() + timeout;
+  let deadline = Instant::now().checked_add(timeout);
   let status = loop {
-    match child.try_wait() {
-      Ok(Some(st)) => break st,
-      Ok(None) => {
-        let now = Instant::now();
-        let false = now >= deadline else { return (cleanup(&mut child, out_t, err_t), Err(cmd_timeout_err(prog, timeout))).1 };
-        std::thread::sleep(Duration::from_millis(5).min(deadline - now));
+    let try_res = guard.as_mut().ok_or_else(|| cmd_err("run", prog, "missing child handle"))?.try_wait();
+    match try_res {
+      Ok(Some(st)) => {
+        guard.disarm();
+        break st;
       }
-      Err(e) => return (cleanup(&mut child, out_t, err_t), Err(cmd_err("run", prog, e))).1,
+      Ok(None) => {
+        let sleep_for = match deadline {
+          Some(dl) => {
+            let now = Instant::now();
+            if now >= dl {
+              drop(guard);
+              let _ = (out_t.join(), err_t.join());
+              return Err(cmd_timeout_err(prog, timeout));
+            }
+            Duration::from_millis(5).min(dl.saturating_duration_since(now))
+          }
+          None => Duration::from_millis(5),
+        };
+        std::thread::sleep(sleep_for);
+      }
+      Err(e) => {
+        drop(guard);
+        let _ = (out_t.join(), err_t.join());
+        return Err(cmd_err("run", prog, e));
+      }
     }
   };
   let join_pipe = |h: std::thread::JoinHandle<std::io::Result<Vec<u8>>>, lbl: &str| h.join().map_err(|_| cmd_err("run", prog, format!("{lbl} reader panicked")))?.map_err(|e| cmd_err("run", prog, e));
@@ -228,10 +275,13 @@ pub async fn run_command_bounded(cmd: &mut tokio::process::Command, prog: &str, 
     let (out_res, err_res, wait_res) = tokio::join!(read_stream_bounded(stdout, max_output_bytes), read_stream_bounded(stderr, max_output_bytes), child.wait());
     Ok::<_, std::io::Error>((wait_res?, out_res?, err_res?))
   };
-  match tokio::time::timeout(timeout, fut).await {
-    Ok(Ok(triple)) => Ok(triple),
-    Ok(Err(e)) => Err(cmd_err("run", prog, e)),
-    Err(_) => (_ = (child.kill().await, child.wait().await), Err(cmd_timeout_err(prog, timeout))).1,
+  if tokio::time::Instant::now().checked_add(timeout).is_some() {
+    match tokio::time::timeout(timeout, fut).await {
+      Ok(inner) => inner.map_err(|e| cmd_err("run", prog, e)),
+      Err(_) => (_ = (child.kill().await, child.wait().await), Err(cmd_timeout_err(prog, timeout))).1,
+    }
+  } else {
+    fut.await.map_err(|e| cmd_err("run", prog, e))
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -454,7 +504,12 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
       let world = validate_wit_world(c.world.as_deref().or(opts.world.as_deref()).unwrap_or(DEFAULT_WIT_WORLD)).map_err(bmsg)?.to_owned();
       let (tc, steps, def_cargo, preset) = if c.build.is_empty() {
         let tc = resolve_plugin_toolchain(c.toolchain, &source_dir)?;
-        let st = preset_build_steps(tc, target, opts.release);
+        let mut st = preset_build_steps(tc, target, opts.release);
+        if matches!(tc, PluginToolchain::Auto | PluginToolchain::Rust) && !has_cargo_lock_for_dir(&source_dir) {
+          for step in &mut st {
+            step.retain(|a| a != "--frozen" && a != "--offline");
+          }
+        }
         (tc, st, matches!(tc, PluginToolchain::Auto | PluginToolchain::Rust), true)
       } else {
         let tc = match c.toolchain {
@@ -585,12 +640,15 @@ pub fn format_build_summary_lines(sum: &BuildSummary, quiet: bool, color_stdout:
   (stdout_lines, stderr_lines)
 }
 pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl Future<Output = ()>) -> BuildResult<i32> {
+  run_build_with_trust_keys(opts, exec, shutdown).await.map(|(code, _)| code)
+}
+pub async fn run_build_with_trust_keys(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl Future<Output = ()>) -> BuildResult<(i32, Vec<cordis_integrity::MlDsa65PublicKey>)> {
   #[cfg(not(feature = "json"))]
   let false = opts.json else { return Err(bmsg("`cordis build --json` requires the `json` feature")) };
   let base_process_env = resolve_base_process_env(exec.process_env, exec.cli_env);
   let mut current_env = if let Some(e) = exec.cli_env { e.clone() } else { load_env_async(&opts.path, &opts.env, Some(&base_process_env)).await? };
   let (env_prefix, config_overrides, output) = (opts.env.env_prefix.as_deref(), opts.config_overrides.as_slice(), exec.output);
-  let (mut specs, key, key_cache) = prepare_filtered_builds_async(&opts.path, &opts.build, &current_env, env_prefix, config_overrides, &opts.plugins).await?;
+  let (mut specs, key, key_cache) = prepare_filtered_builds_async(&opts.path, &opts.build, &current_env, env_prefix, config_overrides, &opts.plugins, None).await?;
   let key_cache = Arc::new(key_cache);
   let emit = |sum: &BuildSummary| -> BuildResult<()> {
     #[cfg(feature = "json")]
@@ -602,26 +660,30 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
   };
   if specs.is_empty() {
     #[cfg(feature = "json")]
-    let false = opts.json else { return emit(&BuildSummary::default()).map(|()| 0) };
-    return Ok(((!output.quiet).then(|| println!("No plugin builds configured in {}", opts.path)), 0).1);
+    let false = opts.json else { return emit(&BuildSummary::default()).map(|()| (0, Vec::new())) };
+    return Ok(((!output.quiet).then(|| println!("No plugin builds configured in {}", opts.path)), (0, Vec::new())).1);
   }
   let sum = build_all_plugins_with_key_cache(&specs, opts.build.jobs, key.clone(), Some(&key_cache), Some(current_env.loaded.env.as_map())).await;
   emit(&sum)?;
-  let true = opts.watch else { return Ok(i32::from(!sum.all_succeeded())) };
+  let true = opts.watch else {
+    let code = i32::from(!sum.all_succeeded());
+    let trust_keys = if code == 0 && opts.run && !opts.allow_unsigned_wasm { collect_build_trust_keys_with_cache(key.as_deref(), &specs, Some(&key_cache))? } else { Vec::new() };
+    return Ok((code, trust_keys));
+  };
   let spec = crate::dev::WatchReloadSpec::new(opts.path.clone(), opts.build.clone(), opts.env.clone(), base_process_env, config_overrides.to_vec(), opts.plugins.clone());
   crate::dev::run_build_watch_loop(&mut specs, &mut current_env, spec, DEFAULT_DEV_DEBOUNCE_MS, exec.ready, shutdown, |dirty, env_map| {
     let (key, cache, jobs) = (key.clone(), Arc::clone(&key_cache), opts.build.jobs);
     async move { emit(&build_all_plugins_with_key_cache(&dirty, jobs, key, Some(&cache), Some(&env_map)).await) }
   })
   .await?;
-  Ok(0)
+  Ok((0, Vec::new()))
 }
 
 mod exec;
 mod validate;
-use exec::{build_single_plugin_with_timeout, prepare_filtered_builds_async};
-pub(crate) use exec::{check_unselected_signed, collect_build_trust_keys_with_cache, prepare_builds_async, select_plugin_ids};
+use exec::build_single_plugin_with_timeout;
 pub use exec::{collect_build_trust_keys, collect_build_trust_keys_for_options};
+pub(crate) use exec::{collect_build_trust_keys_with_cache, prepare_filtered_builds_async, select_plugin_ids};
 #[cfg(feature = "json")]
 #[doc(hidden)]
 pub use exec::{format_build_summary_json, format_build_summary_json_compact};

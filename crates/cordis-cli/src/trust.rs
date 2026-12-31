@@ -390,9 +390,10 @@ pub fn run_trust_rotate(o: &TrustRotateOptions) -> Result<TrustUpdateOutput, Str
   })?;
   let passphrase: Option<Zeroizing<Vec<u8>>> =
     if o.password_stdin { Some(crate::signing::read_passphrase_stdin()?) } else { std::env::var(DEFAULT_KEY_PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(|s| Zeroizing::new(s.into_bytes())) };
-  let new_passphrase: Option<Zeroizing<Vec<u8>>> = std::env::var(NEW_KEY_PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(|s| Zeroizing::new(s.into_bytes())).or_else(|| passphrase.clone());
-  let old_sk = crate::signing::load_secret_key_from_source(&old_src, passphrase.as_deref().map(Vec::as_slice))?;
-  let new_sk = crate::signing::load_secret_key_from_source(&new_src, new_passphrase.as_deref().map(Vec::as_slice))?;
+  let new_passphrase: Option<Zeroizing<Vec<u8>>> = std::env::var(NEW_KEY_PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(|s| Zeroizing::new(s.into_bytes()));
+  let stdin_busy = o.password_stdin || matches!(old_src, SecretKeySource::Stdin) || matches!(new_src, SecretKeySource::Stdin);
+  let old_sk = crate::signing::load_secret_key_interactive(&old_src, passphrase.as_deref().map(Vec::as_slice), !stdin_busy, "Enter current root key passphrase: ", DEFAULT_KEY_PASSWORD_ENV)?;
+  let new_sk = crate::signing::load_secret_key_interactive(&new_src, new_passphrase.as_deref().map(Vec::as_slice), !stdin_busy, "Enter new root key passphrase: ", NEW_KEY_PASSWORD_ENV)?;
   let old_id = old_sk.key_id();
   let new_id = new_sk.key_id();
   ensure(old_id != new_id, || "new root key must be different from the current root key".to_owned())?;

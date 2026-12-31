@@ -293,5 +293,5 @@ pub fn show_command_help(name: &str) -> Option<String> {
   let Some(sub) = sub else { return Some(HELP_CACHE[ci].clone()) };
   let s = &CMD_SPECS[ci];
   let (d, u) = resolve_subcommand_help(s, sub)?;
-  Some(render_help_body(d, &u, &[], &[], s.options))
+  Some(render_help_body(d, &u, &[], &[], subcommand_options(s.name, sub).unwrap_or(s.options)))
 }

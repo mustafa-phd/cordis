@@ -164,12 +164,6 @@ pub(crate) fn select_plugin_ids<'a>(specs: &[ResolvedPluginBuild], plugins: &'a 
   }
   Ok(selected)
 }
-pub(crate) async fn prepare_builds_async(
-  path: &str, build_opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)],
-) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>, SignKeyCache)> {
-  let (path, build_opts, env_owned, prefix_owned, overrides_owned) = (path.to_owned(), build_opts.clone(), env.clone(), env_prefix.map(str::to_owned), config_overrides.to_vec());
-  crate::blocking(move || prepare_builds(&path, &build_opts, &env_owned, prefix_owned.as_deref(), &overrides_owned), |e| bctx("prepare builds task failed", e)).await
-}
 pub(crate) fn collect_build_trust_keys_with_cache(cli_key: Option<&MlDsa65SecretKey>, specs: &[ResolvedPluginBuild], cache: Option<&SignKeyCache>) -> BuildResult<Vec<MlDsa65PublicKey>> {
   let (mut keys, mut seen_ids, mut seen_paths) = (Vec::new(), HashSet::<Blake3Hash>::new(), HashSet::<PathBuf>::new());
   let mut push_unique = |pk: MlDsa65PublicKey| _ = seen_ids.insert(pk.key_id()).then(|| keys.push(pk));
@@ -188,16 +182,21 @@ pub(crate) fn collect_build_trust_keys_with_cache(cli_key: Option<&MlDsa65Secret
 pub fn collect_build_trust_keys(cli_key: Option<&MlDsa65SecretKey>, specs: &[ResolvedPluginBuild]) -> BuildResult<Vec<MlDsa65PublicKey>> {
   collect_build_trust_keys_with_cache(cli_key, specs, None)
 }
-pub(super) async fn prepare_filtered_builds_async(
-  path: &str, build_opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)], plugins: &[String],
+pub(crate) async fn prepare_filtered_builds_async(
+  path: &str, build_opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)], plugins: &[String], check_unselected: Option<&WorkerConfig>,
 ) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>, SignKeyCache)> {
-  let (path, build_opts, env_owned, prefix_owned, overrides_owned, plugins_owned) =
-    (path.to_owned(), build_opts.clone(), env.clone(), env_prefix.map(str::to_owned), config_overrides.to_vec(), plugins.to_vec());
+  let (path, build_opts, env_owned, prefix_owned, overrides_owned, plugins_owned, check_cfg) =
+    (path.to_owned(), build_opts.clone(), env.clone(), env_prefix.map(str::to_owned), config_overrides.to_vec(), plugins.to_vec(), check_unselected.cloned());
   crate::blocking(
     move || {
       let mut specs = resolve_specs_sync(&path, &build_opts, &env_owned, prefix_owned.as_deref(), &overrides_owned)?;
       if !plugins_owned.is_empty() {
         let selected = select_plugin_ids(&specs, &plugins_owned, &path)?;
+        if let Some(ref cfg) = check_cfg
+          && !cfg.allow_unsigned_wasm
+        {
+          check_unselected_signed(&specs, &selected, cfg)?;
+        }
         specs.retain(|s| selected.contains(s.id.as_str()));
       }
       let (key, cache) = prepare_signing_keys_for_specs(&build_opts, &specs)?;
@@ -209,7 +208,7 @@ pub(super) async fn prepare_filtered_builds_async(
 }
 pub async fn collect_build_trust_keys_for_options(opts: &BuildOptions, env: &CliEnvResult) -> BuildResult<Vec<MlDsa65PublicKey>> {
   let false = opts.allow_unsigned_wasm else { return Ok(Vec::new()) };
-  let (specs, key, cache) = prepare_filtered_builds_async(&opts.path, &opts.build, env, opts.env.env_prefix.as_deref(), &opts.config_overrides, &opts.plugins).await?;
+  let (specs, key, cache) = prepare_filtered_builds_async(&opts.path, &opts.build, env, opts.env.env_prefix.as_deref(), &opts.config_overrides, &opts.plugins, None).await?;
   crate::blocking(move || collect_build_trust_keys_with_cache(key.as_deref(), &specs, Some(&cache)), |e| bctx("collect build signing public keys task failed", e)).await
 }
 pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &HashSet<&str>, cfg: &WorkerConfig) -> BuildResult<()> {

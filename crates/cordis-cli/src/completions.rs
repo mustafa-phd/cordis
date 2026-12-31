@@ -1,5 +1,8 @@
-use crate::cli::{CMD_SPECS, CmdSpec, OptKind, OptSpec, ROOT_O, SUBCMD_GLOBAL_O, Shell};
+use crate::cli::{CMD_SPECS, CmdSpec, OptKind, OptSpec, ROOT_O, SUBCMD_GLOBAL_O, Shell, subcommand_options};
 use std::{fmt::Write as _, sync::LazyLock};
+fn has_scoped_subcommands(sp: &CmdSpec) -> bool {
+  sp.subcommands.iter().any(|sub| subcommand_options(sp.name, sub).is_some())
+}
 fn cmd_names(sp: &CmdSpec) -> impl Iterator<Item = &'static str> + '_ {
   std::iter::once(sp.name).chain(sp.aliases.iter().copied())
 }
@@ -92,7 +95,7 @@ fn push_ps_opt_entries(out: &mut String, cmd: &str, opts: &[OptSpec], first: &mu
   }
 }
 const BASH_HEAD: &str = "# cordis bash completion\n_cordis_dynamic() {\n  cordis __complete -- \"${COMP_WORDS[@]:1:$COMP_CWORD}\" 2>/dev/null\n}\n_cordis_append_dynamic() {\n  local line pfx=\"\" val=\"$cur\"\n  if [[ \"$cur\" == *=* ]]; then\n    pfx=\"${cur%%=*}=\"\n    val=\"${cur#*=}\"\n  fi\n  while IFS= read -r line; do\n    [[ -n \"$line\" && \"$line\" == \"$val\"* ]] && COMPREPLY+=(\"${pfx}${line}\")\n  done < <(_cordis_dynamic)\n  return 0\n}\n_cordis_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\" prev=\"\" cmd=\"\" i=1\n  if [[ $COMP_CWORD -gt 0 ]]; then prev=\"${COMP_WORDS[COMP_CWORD-1]}\"; fi\n  if [[ \"$prev\" == \"=\" && $COMP_CWORD -ge 2 ]]; then prev=\"${COMP_WORDS[COMP_CWORD-2]}\"; fi\n  case \"$prev\" in\n    --color) COMPREPLY=( $(compgen -W \"auto always never\" -- \"$cur\") ); return 0 ;;\n    -C|--cwd) COMPREPLY=( $(compgen -d -- \"$cur\") ); return 0 ;;\n  esac\n  while [[ $i -lt $COMP_CWORD ]]; do\n    case \"${COMP_WORDS[$i]}\" in\n      -C|--cwd|--color) if [[ $((i+1)) -lt $COMP_CWORD && \"${COMP_WORDS[$((i+1))]}\" == \"=\" ]]; then i=$((i+3)); else i=$((i+2)); fi; continue ;;\n      -C=*|--cwd=*|--color=*|-*) i=$((i+1)); continue ;;\n      *) cmd=\"${COMP_WORDS[$i]}\"; break ;;\n    esac\n  done\n  if [[ -z \"$cmd\" ]]; then\n    COMPREPLY=( $(compgen -W \"";
-const PS_TAIL: &str = "  }\n  $completePath = { param($kind) Get-ChildItem -Path \"$wordToComplete*\" -ErrorAction SilentlyContinue | Where-Object { $kind -ne 'dir' -or $_.PSIsContainer } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ProviderItem', $_.FullName) } }\n  $tokens = @($commandAst.CommandElements | ForEach-Object { $_.ToString() })\n  $limit = if ($wordToComplete -ne '') { $tokens.Count - 1 } else { $tokens.Count }\n  $prevIdx = if ($wordToComplete -ne '') { $tokens.Count - 2 } else { $tokens.Count - 1 }\n  $dynamicComplete = {\n    $dynArgs = @('__complete', '--')\n    for ($k = 1; $k -lt $limit; $k++) { $dynArgs += $tokens[$k] }\n    $dynArgs += $wordToComplete\n    & cordis @dynArgs 2>$null\n  }\n  if ($prevIdx -ge 1) {\n    $prevTok = $tokens[$prevIdx]\n    if ($prevTok -eq '--color') {\n      @('auto', 'always', 'never') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n      return\n    }\n    if ($prevTok -eq '-C' -or $prevTok -eq '--cwd') { & $completePath 'dir'; return }\n  }\n  $cmd = $null\n  $i = 1\n  while ($i -lt $limit) {\n    $tok = $tokens[$i]\n    if ($tok -eq '-C' -or $tok -eq '--cwd' -or $tok -eq '--color') { $i += 2; continue }\n    if ($tok -like '-C=*' -or $tok -like '--cwd=*' -or $tok -like '--color=*' -or $tok.StartsWith('-')) { $i += 1; continue }\n    $cmd = $tok; break\n  }\n  if ($null -eq $cmd) {\n    $cands = @($commands + $rootFlags)\n    if (-not $wordToComplete.StartsWith('-')) {\n      foreach ($d in (& $dynamicComplete)) { if ($d) { $cands += @{ Name = $d; Desc = $d } } }\n    }\n    $cands | Where-Object { $_.Name -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }\n    return\n  }\n  if ($wordToComplete -like '--plugin=*' -or $wordToComplete -like '-p=*' -or $wordToComplete -like '--mode=*' -or $wordToComplete -like '-m=*' -or $wordToComplete -like '--diff=*' -or $wordToComplete -like '--key=*' -or $wordToComplete -like '--config=*') {\n    $pfx = $wordToComplete.Substring(0, $wordToComplete.IndexOf('=') + 1)\n    & $dynamicComplete | Where-Object { $_ } | ForEach-Object { $v = \"$pfx$_\"; [System.Management.Automation.CompletionResult]::new($v, $v, 'ParameterValue', $v) }\n    return\n  }\n  $opts = $cmdOpts[$cmd]\n  if ($null -eq $opts) { return }\n  if ($prevIdx -ge 1) {\n    $prev = $tokens[$prevIdx]\n    $matched = $opts | Where-Object { $_.Name -eq $prev } | Select-Object -First 1\n    if ($null -ne $matched -and $matched.ContainsKey('Dynamic')) {\n      & $dynamicComplete | Where-Object { $_ } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n      return\n    }\n    if ($null -ne $matched -and $matched.Values.Count -gt 0) {\n      $matched.Values | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n      return\n    }\n    if ($null -ne $matched -and $matched.ContainsKey('PathKind')) { & $completePath $matched.PathKind; return }\n  }\n  $cands = @()\n  if ($cmdSubs.ContainsKey($cmd)) { $cands += $cmdSubs[$cmd] }\n  if (($cmd -eq 'help' -or $cmd -eq 'h') -and -not $wordToComplete.StartsWith('-')) {\n    foreach ($d in (& $dynamicComplete)) { if ($d) { $cands += @{ Name = $d; Desc = $d } } }\n  }\n  $cands += $opts\n  $cands | Where-Object { $_.Name -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }\n}\n";
+const PS_TAIL: &str = "  }\n  $completePath = { param($kind) Get-ChildItem -Path \"$wordToComplete*\" -ErrorAction SilentlyContinue | Where-Object { $kind -ne 'dir' -or $_.PSIsContainer } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ProviderItem', $_.FullName) } }\n  $tokens = @($commandAst.CommandElements | ForEach-Object { $_.ToString() })\n  $limit = if ($wordToComplete -ne '') { $tokens.Count - 1 } else { $tokens.Count }\n  $prevIdx = if ($wordToComplete -ne '') { $tokens.Count - 2 } else { $tokens.Count - 1 }\n  $dynamicComplete = {\n    $dynArgs = @('__complete', '--')\n    for ($k = 1; $k -lt $limit; $k++) { $dynArgs += $tokens[$k] }\n    $dynArgs += $wordToComplete\n    & cordis @dynArgs 2>$null\n  }\n  if ($prevIdx -ge 1) {\n    $prevTok = $tokens[$prevIdx]\n    if ($prevTok -eq '--color') {\n      @('auto', 'always', 'never') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n      return\n    }\n    if ($prevTok -eq '-C' -or $prevTok -eq '--cwd') { & $completePath 'dir'; return }\n  }\n  $cmd = $null\n  $i = 1\n  while ($i -lt $limit) {\n    $tok = $tokens[$i]\n    if ($tok -eq '-C' -or $tok -eq '--cwd' -or $tok -eq '--color') { $i += 2; continue }\n    if ($tok -like '-C=*' -or $tok -like '--cwd=*' -or $tok -like '--color=*' -or $tok.StartsWith('-')) { $i += 1; continue }\n    $cmd = $tok; break\n  }\n  if ($null -eq $cmd) {\n    $cands = @($commands + $rootFlags)\n    if (-not $wordToComplete.StartsWith('-')) {\n      foreach ($d in (& $dynamicComplete)) { if ($d) { $cands += @{ Name = $d; Desc = $d } } }\n    }\n    $cands | Where-Object { $_.Name -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }\n    return\n  }\n  if ($wordToComplete -like '--plugin=*' -or $wordToComplete -like '-p=*' -or $wordToComplete -like '--mode=*' -or $wordToComplete -like '-m=*' -or $wordToComplete -like '--diff=*' -or $wordToComplete -like '--key=*' -or $wordToComplete -like '--config=*') {\n    $pfx = $wordToComplete.Substring(0, $wordToComplete.IndexOf('=') + 1)\n    & $dynamicComplete | Where-Object { $_ } | ForEach-Object { $v = \"$pfx$_\"; [System.Management.Automation.CompletionResult]::new($v, $v, 'ParameterValue', $v) }\n    return\n  }\n  $opts = $cmdOpts[$cmd]\n  if ($null -eq $opts) { return }\n  $sub = $null\n  if ($cmdSubs.ContainsKey($cmd)) {\n    $j = $i + 1\n    while ($j -lt $limit) {\n      $st = $tokens[$j]\n      if ($st.StartsWith('-')) { $j += 1; continue }\n      $sub = $st; break\n    }\n    if ($null -ne $sub -and $subOpts.ContainsKey(\"$cmd $sub\")) { $opts = $subOpts[\"$cmd $sub\"] }\n  }\n  if ($prevIdx -ge 1) {\n    $prev = $tokens[$prevIdx]\n    $matched = $opts | Where-Object { $_.Name -eq $prev } | Select-Object -First 1\n    if ($null -ne $matched -and $matched.ContainsKey('Dynamic')) {\n      & $dynamicComplete | Where-Object { $_ } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n      return\n    }\n    if ($null -ne $matched -and $matched.Values.Count -gt 0) {\n      $matched.Values | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n      return\n    }\n    if ($null -ne $matched -and $matched.ContainsKey('PathKind')) { & $completePath $matched.PathKind; return }\n  }\n  $cands = @()\n  if ($null -eq $sub -and $cmdSubs.ContainsKey($cmd)) { $cands += $cmdSubs[$cmd] }\n  if (($cmd -eq 'help' -or $cmd -eq 'h') -and -not $wordToComplete.StartsWith('-')) {\n    foreach ($d in (& $dynamicComplete)) { if ($d) { $cands += @{ Name = $d; Desc = $d } } }\n  }\n  $cands += $opts\n  $cands | Where-Object { $_.Name -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }\n}\n";
 pub fn generate_completions(shell: Shell) -> String {
   static CACHE: [LazyLock<String>; 4] = [
     LazyLock::new(|| build_completions(Shell::Bash)),
@@ -116,30 +119,48 @@ fn build_completions(shell: Shell) -> String {
         out.push_str("\" -- \"$cur\") )\n    if [[ \"$cur\" != -* ]]; then _cordis_append_dynamic; fi\n    return 0\n  fi\n  case \"$cur\" in\n    --plugin=*|-p=*|--mode=*|-m=*|--diff=*|--key=*|--config=*) COMPREPLY=(); _cordis_append_dynamic; return 0 ;;\n  esac\n  case \"$cmd\" in\n"),
       );
       push_opt_flags(&mut subcmd_global, SUBCMD_GLOBAL_O, false);
-      for sp in cmds {
-        _ = (out.push_str("    "), push_iter(&mut out, cmd_names(sp), "|"), out.push_str(") "));
+      let emit_bash_opts = |out: &mut String, cmd_name: &str, opts: &[OptSpec], subs: &[&str], help_dyn: &str, subcmd_global: &str| {
         let mut has_vc = false;
-        for o in sp.options.iter().filter(|o| !o.values.is_empty() || is_dynamic_opt(sp.name, o.long) || opt_path_hint(sp.name, o).is_some()) {
+        for o in opts.iter().filter(|o| !o.values.is_empty() || is_dynamic_opt(cmd_name, o.long) || opt_path_hint(cmd_name, o).is_some()) {
           (!std::mem::replace(&mut has_vc, true)).then(|| out.push_str("case \"$prev\" in "));
           _ = (o.short.map(|c| write!(out, "-{c}|")), _ = write!(out, "--{}) ", o.long));
           if !o.values.is_empty() {
-            _ = (out.push_str("COMPREPLY=( $(compgen -W \""), push_iter(&mut out, o.values.iter().copied(), " "), out.push_str("\" -- \"$cur\") ); return 0 ;; "));
-          } else if is_dynamic_opt(sp.name, o.long) {
+            _ = (out.push_str("COMPREPLY=( $(compgen -W \""), push_iter(out, o.values.iter().copied(), " "), out.push_str("\" -- \"$cur\") ); return 0 ;; "));
+          } else if is_dynamic_opt(cmd_name, o.long) {
             out.push_str("COMPREPLY=(); _cordis_append_dynamic; return 0 ;; ");
           } else {
-            let flag = if opt_path_hint(sp.name, o) == Some("dir") { "-d" } else { "-f" };
+            let flag = if opt_path_hint(cmd_name, o) == Some("dir") { "-d" } else { "-f" };
             _ = write!(out, "COMPREPLY=( $(compgen {flag} -- \"$cur\") ); return 0 ;; ");
           }
         }
         _ = (has_vc.then(|| out.push_str("esac; ")), out.push_str("COMPREPLY=( $(compgen -W \""));
-        let subs = subs_for(sp);
         let mut need_sp = !subs.is_empty();
-        need_sp.then(|| push_iter(&mut out, subs.iter().copied(), " "));
-        if !sp.options.is_empty() {
-          _ = (push_opt_flags(&mut out, sp.options, need_sp), need_sp = true);
+        need_sp.then(|| push_iter(out, subs.iter().copied(), " "));
+        if !opts.is_empty() {
+          _ = (push_opt_flags(out, opts, need_sp), need_sp = true);
         }
-        let help_dyn = if sp.name == "help" { "; if [[ \"$cur\" != -* ]]; then _cordis_append_dynamic; fi" } else { "" };
-        _ = writeln!(out, "{}{subcmd_global}\" -- \"$cur\") ){help_dyn} ;;", if need_sp { " " } else { "" });
+        _ = write!(out, "{}{subcmd_global}\" -- \"$cur\") ){help_dyn}", if need_sp { " " } else { "" });
+      };
+      for sp in cmds {
+        _ = (out.push_str("    "), push_iter(&mut out, cmd_names(sp), "|"), out.push_str(") "));
+        if has_scoped_subcommands(sp) {
+          out.push_str(
+            "local sub=\"\" j=$((i+1)); while [[ $j -lt $COMP_CWORD ]]; do case \"${COMP_WORDS[$j]}\" in -*) j=$((j+1)) ;; *) sub=\"${COMP_WORDS[$j]}\"; break ;; esac; done; case \"$sub\" in ",
+          );
+          for &sub in sp.subcommands {
+            let sub_opts = subcommand_options(sp.name, sub).unwrap_or(sp.options);
+            _ = write!(out, "{sub}) ");
+            emit_bash_opts(&mut out, sp.name, sub_opts, &[], "", &subcmd_global);
+            out.push_str(" ;; ");
+          }
+          out.push_str("*) ");
+          emit_bash_opts(&mut out, sp.name, &[], sp.subcommands, "", &subcmd_global);
+          out.push_str(" ;; esac ;;\n");
+        } else {
+          let help_dyn = if sp.name == "help" { "; if [[ \"$cur\" != -* ]]; then _cordis_append_dynamic; fi" } else { "" };
+          emit_bash_opts(&mut out, sp.name, sp.options, subs_for(sp), help_dyn, &subcmd_global);
+          out.push_str(" ;;\n");
+        }
       }
       (out.push_str("  esac\n}\ncomplete -F _cordis_completions cordis\n"), out).1
     }
@@ -153,14 +174,32 @@ fn build_completions(shell: Shell) -> String {
       _ = (out.push_str("  )\n  _arguments -C \\\n"), ROOT_O.iter().for_each(|o| _ = (out.push_str("    "), push_zsh_opt(&mut out, "", o), out.push_str(" \\\n"))));
       out.push_str("    '1:command:->cmd' '*::arg:->args'\n  case $state in\n    cmd) _describe 'command' commands; _cordis_dynamic ;;\n    args) case $words[1] in\n");
       for sp in cmds {
-        _ = (out.push_str("      "), push_iter(&mut out, cmd_names(sp), "|"), out.push_str(") _arguments "), push_sep(&mut out, sp.options, " ", |o, opt| push_zsh_opt(o, sp.name, opt)));
-        (!g_zsh.is_empty()).then(|| write!(out, "{}{g_zsh}", if sp.options.is_empty() { "" } else { " " }));
-        let subs = subs_for(sp);
-        (!subs.is_empty()).then(|| (out.push_str(" '1:subcommand:("), push_iter(&mut out, subs.iter().copied(), " "), out.push_str(")'")));
-        if sp.name == "help" {
-          out.push_str("; _cordis_dynamic");
+        _ = (out.push_str("      "), push_iter(&mut out, cmd_names(sp), "|"), out.push_str(") "));
+        if has_scoped_subcommands(sp) {
+          _ = (
+            out.push_str("_arguments -C "),
+            (!g_zsh.is_empty()).then(|| write!(out, "{g_zsh} ")),
+            out.push_str("'1:subcommand:("),
+            push_iter(&mut out, sp.subcommands.iter().copied(), " "),
+            out.push_str(")' '*::subarg:->subargs'; case $state in subargs) case $words[1] in "),
+          );
+          for &sub in sp.subcommands {
+            let sub_opts = subcommand_options(sp.name, sub).unwrap_or(sp.options);
+            _ = (write!(out, "{sub}) _arguments "), push_sep(&mut out, sub_opts, " ", |o, opt| push_zsh_opt(o, sp.name, opt)));
+            (!g_zsh.is_empty()).then(|| write!(out, "{}{g_zsh}", if sub_opts.is_empty() { "" } else { " " }));
+            out.push_str(" ;; ");
+          }
+          out.push_str("esac ;; esac ;;\n");
+        } else {
+          _ = (out.push_str("_arguments "), push_sep(&mut out, sp.options, " ", |o, opt| push_zsh_opt(o, sp.name, opt)));
+          (!g_zsh.is_empty()).then(|| write!(out, "{}{g_zsh}", if sp.options.is_empty() { "" } else { " " }));
+          let subs = subs_for(sp);
+          (!subs.is_empty()).then(|| (out.push_str(" '1:subcommand:("), push_iter(&mut out, subs.iter().copied(), " "), out.push_str(")'")));
+          if sp.name == "help" {
+            out.push_str("; _cordis_dynamic");
+          }
+          out.push_str(" ;;\n");
         }
-        out.push_str(" ;;\n");
       }
       (out.push_str("    esac ;;\n  esac\n}\ncompdef _cordis cordis\n"), out).1
     }
@@ -201,7 +240,17 @@ fn build_completions(shell: Shell) -> String {
             _ = writeln!(out, "complete -c cordis -n \"{scond}\" -f -a '(__cordis_dynamic_complete)'");
           }
         }
-        sp.options.iter().chain(SUBCMD_GLOBAL_O).for_each(|o| emit_fish(&mut out, sp.name, &sc, o));
+        if has_scoped_subcommands(sp) {
+          SUBCMD_GLOBAL_O.iter().for_each(|o| emit_fish(&mut out, sp.name, &sc, o));
+          let mut sub_cond = String::with_capacity(96);
+          for &sub in sp.subcommands {
+            let sub_opts = subcommand_options(sp.name, sub).unwrap_or(sp.options);
+            _ = (sub_cond.clear(), write!(sub_cond, "{sc}; and __fish_seen_subcommand_from {sub}"));
+            sub_opts.iter().for_each(|o| emit_fish(&mut out, sp.name, &sub_cond, o));
+          }
+        } else {
+          sp.options.iter().chain(SUBCMD_GLOBAL_O).for_each(|o| emit_fish(&mut out, sp.name, &sc, o));
+        }
       }
       out
     }
@@ -224,6 +273,16 @@ fn build_completions(shell: Shell) -> String {
         _ = (buf.clear(), buf.push_str("@("), push_ps_opt_entries(&mut buf, sp.name, sp.options, &mut first));
         _ = ((!g_ps.is_empty()).then(|| write!(buf, "{}{g_ps}", if first { "" } else { ", " })), buf.push(')'));
         cmd_names(sp).for_each(|n| _ = writeln!(out, "    '{n}' = {buf}"));
+      }
+      out.push_str("  }\n  $subOpts = @{\n");
+      for sp in cmds.iter().filter(|sp| has_scoped_subcommands(sp)) {
+        for &sub in sp.subcommands {
+          let sub_opts = subcommand_options(sp.name, sub).unwrap_or(sp.options);
+          let mut first = true;
+          _ = (buf.clear(), buf.push_str("@("), push_ps_opt_entries(&mut buf, sp.name, sub_opts, &mut first));
+          _ = ((!g_ps.is_empty()).then(|| write!(buf, "{}{g_ps}", if first { "" } else { ", " })), buf.push(')'));
+          cmd_names(sp).for_each(|n| _ = writeln!(out, "    '{n} {sub}' = {buf}"));
+        }
       }
       out.push_str("  }\n  $cmdSubs = @{\n");
       for sp in cmds {

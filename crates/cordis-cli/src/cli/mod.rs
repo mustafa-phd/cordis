@@ -324,29 +324,51 @@ const KEYGEN_O: &[OptSpec] = &[
   JS,
   H,
 ];
-const KEY_O: &[OptSpec] = &[KEY, KEY_ENV, PW_STDIN, NEW_PW_STDIN, OUT, OptSpec::fl("force", Some('f'), "Overwrite existing output file"), JS, H];
-const TRUST_O: &[OptSpec] = &[
-  OptSpec::vl("public-key", Some('p'), "path", "ML-DSA-65 public key or single-key trust store path"),
-  OptSpec::vl("role", None, "role", "Authorized key roles (root, checkpoint, wasm-plugin, witness, operational, all)"),
-  OptSpec::vl("not-before", None, "ts", "Key validity start (UNIX seconds)"),
-  OptSpec::vl("key-expires-at", None, "ts", "Key validity expiry (UNIX seconds)"),
-  OptSpec::vl("signer-name", None, "name", "Canonical C2SP witness signer name"),
-  OptSpec::vl("key-id", None, "hex", "64-character hex BLAKE3 key ID to revoke"),
-  OptSpec::vl("root-key", Some('k'), "path", "Root ML-DSA-65 secret key file (or `-` for stdin)"),
-  KEY_ENV,
-  OptSpec::vl("new-root-key", None, "path", "Incoming root ML-DSA-65 secret key file for rotation (or `-` for stdin)"),
-  OptSpec::vl("new-root-key-env", None, "var", "Load incoming root secret key from env var"),
-  PW_STDIN,
-  OptSpec::vl("expires-at", None, "ts", "Signed trust store update expiry (UNIX seconds)"),
-  OptSpec::fl("keep-old", None, "Keep previous root key active during rotation"),
-  OptSpec::fl("revoke-old", None, "Permanently revoke previous root key during rotation"),
-  OptSpec::vl("update", Some('u'), "path", "Signed trust store update postcard path"),
-  OptSpec::vl("now", None, "ts", "Override current UNIX timestamp for verification"),
-  OUT,
-  OptSpec::fl("force", Some('f'), "Overwrite existing trust store"),
-  JS,
-  H,
-];
+const KEY_FORCE: OptSpec = OptSpec::fl("force", Some('f'), "Overwrite existing output file");
+const KEY_INSPECT_O: &[OptSpec] = &[KEY, KEY_ENV, PW_STDIN, JS, H];
+const KEY_PUBLIC_O: &[OptSpec] = &[KEY, KEY_ENV, PW_STDIN, OUT, KEY_FORCE, JS, H];
+const KEY_PASSWD_O: &[OptSpec] = &[KEY, KEY_ENV, PW_STDIN, NEW_PW_STDIN, OUT, KEY_FORCE, JS, H];
+const KEY_O: &[OptSpec] = KEY_PASSWD_O;
+const TR_PK: OptSpec = OptSpec::vl("public-key", Some('p'), "path", "ML-DSA-65 public key or single-key trust store path");
+const TR_ROLE: OptSpec = OptSpec::vl("role", None, "role", "Authorized key roles (root, checkpoint, wasm-plugin, witness, operational, all)");
+const TR_NB: OptSpec = OptSpec::vl("not-before", None, "ts", "Key validity start (UNIX seconds)");
+const TR_KEXP: OptSpec = OptSpec::vl("key-expires-at", None, "ts", "Key validity expiry (UNIX seconds)");
+const TR_SIGNER: OptSpec = OptSpec::vl("signer-name", None, "name", "Canonical C2SP witness signer name");
+const TR_KID: OptSpec = OptSpec::vl("key-id", None, "hex", "64-character hex BLAKE3 key ID to revoke");
+const TR_RK: OptSpec = OptSpec::vl("root-key", Some('k'), "path", "Root ML-DSA-65 secret key file (or `-` for stdin)");
+const TR_NRK: OptSpec = OptSpec::vl("new-root-key", None, "path", "Incoming root ML-DSA-65 secret key file for rotation (or `-` for stdin)");
+const TR_NRKE: OptSpec = OptSpec::vl("new-root-key-env", None, "var", "Load incoming root secret key from env var");
+const TR_EXP: OptSpec = OptSpec::vl("expires-at", None, "ts", "Signed trust store update expiry (UNIX seconds)");
+const TR_KEEP: OptSpec = OptSpec::fl("keep-old", None, "Keep previous root key active during rotation");
+const TR_REV: OptSpec = OptSpec::fl("revoke-old", None, "Permanently revoke previous root key during rotation");
+const TR_UPD: OptSpec = OptSpec::vl("update", Some('u'), "path", "Signed trust store update postcard path");
+const TR_NOW: OptSpec = OptSpec::vl("now", None, "ts", "Override current UNIX timestamp for verification");
+const TR_FORCE: OptSpec = OptSpec::fl("force", Some('f'), "Overwrite existing trust store");
+const TRUST_INSPECT_O: &[OptSpec] = &[JS, H];
+const TRUST_INIT_O: &[OptSpec] = &[TR_PK, TR_ROLE, TR_NB, TR_KEXP, TR_SIGNER, TR_FORCE, JS, H];
+const TRUST_ADD_O: &[OptSpec] = &[TR_PK, TR_ROLE, TR_NB, TR_KEXP, TR_SIGNER, TR_RK, KEY_ENV, PW_STDIN, TR_EXP, OUT, JS, H];
+const TRUST_REVOKE_O: &[OptSpec] = &[TR_KID, TR_RK, KEY_ENV, PW_STDIN, TR_EXP, OUT, JS, H];
+const TRUST_ROTATE_O: &[OptSpec] = &[TR_RK, KEY_ENV, TR_NRK, TR_NRKE, PW_STDIN, TR_NB, TR_KEXP, TR_SIGNER, TR_EXP, TR_KEEP, TR_REV, OUT, JS, H];
+const TRUST_APPLY_O: &[OptSpec] = &[TR_UPD, TR_NOW, JS, H];
+const TRUST_O: &[OptSpec] = &[TR_PK, TR_ROLE, TR_NB, TR_KEXP, TR_SIGNER, TR_KID, TR_RK, KEY_ENV, TR_NRK, TR_NRKE, PW_STDIN, TR_EXP, TR_KEEP, TR_REV, TR_UPD, TR_NOW, OUT, TR_FORCE, JS, H];
+const MANIFEST_COMPILE_O: &[OptSpec] = &[OUT, H];
+const MANIFEST_READ_O: &[OptSpec] = &[JS, H];
+pub(crate) fn subcommand_options(cmd: &str, sub: &str) -> Option<&'static [OptSpec]> {
+  match (cmd, sub) {
+    ("key", "inspect") => Some(KEY_INSPECT_O),
+    ("key", "public-key") => Some(KEY_PUBLIC_O),
+    ("key", "passwd") => Some(KEY_PASSWD_O),
+    ("trust", "inspect") => Some(TRUST_INSPECT_O),
+    ("trust", "init") => Some(TRUST_INIT_O),
+    ("trust", "add") => Some(TRUST_ADD_O),
+    ("trust", "revoke") => Some(TRUST_REVOKE_O),
+    ("trust", "rotate") => Some(TRUST_ROTATE_O),
+    ("trust", "apply") => Some(TRUST_APPLY_O),
+    ("manifest", "compile") => Some(MANIFEST_COMPILE_O),
+    ("manifest", "inspect" | "validate") => Some(MANIFEST_READ_O),
+    _ => None,
+  }
+}
 const VL_SIG: OptSpec = OptSpec::vl("sig", None, "path", "Detached checkpoint signature path");
 const SCHEMA_O: &[OptSpec] = &[
   OptSpec::vl("service", None, "name", "Built-in service or wasm-manifest").vals(&["server", "http", "env", "template", "wasm-manifest"]),
