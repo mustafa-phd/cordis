@@ -1113,3 +1113,34 @@ async fn live_jobs_survive_multi_hour_cron_exclusion_window() {
   assert!(!h_cron.is_active());
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[test]
+fn next_allowed_every_ms_wide_spans_and_overflow_bounds() {
+  const DAY_MS: i64 = 86_400_000;
+
+  // 1. excl_end - cur > i64::MAX, yet cur + steps * period_ms fits in i64:
+  //    cur = i64::MIN, excl_end = 1, period_ms = DAY_MS -> 60_424_192.
+  let wide_diff_cal = ExclusionCalendar::new().exclude_range_ms(i64::MIN, 1).unwrap();
+  assert_eq!(wide_diff_cal.next_allowed_every_ms(i64::MIN, DAY_MS, None), Some(60_424_192));
+  assert_eq!(wide_diff_cal.next_allowed_every_ms(i64::MIN, DAY_MS, Some(60_424_192)), Some(60_424_192));
+  assert_eq!(wide_diff_cal.next_allowed_every_ms(i64::MIN, DAY_MS, Some(60_424_191)), None);
+
+  // 2. excl_end - cur <= i64::MAX, but steps * period_ms > i64::MAX while final tick fits in i64:
+  //    cur = -1_000_000_000, excl_end = i64::MAX - 1_000_000_000, period_ms = DAY_MS -> 9_223_372_035_915_200_000.
+  let cur = -1_000_000_000_i64;
+  let excl_end = i64::MAX - 1_000_000_000;
+  let wide_mul_cal = ExclusionCalendar::new().exclude_range_ms(cur, excl_end).unwrap();
+  assert_eq!(wide_mul_cal.next_allowed_every_ms(cur, DAY_MS, None), Some(9_223_372_035_915_200_000));
+
+  // 3. True i64::MAX overflow returns None cleanly without wrapping.
+  let near_max_cal = ExclusionCalendar::new().exclude_range_ms(i64::MAX - 10, i64::MAX - 1).unwrap();
+  assert_eq!(near_max_cal.next_allowed_every_ms(i64::MAX - 10, 100, None), None);
+  let full_span_cal = ExclusionCalendar::new().exclude_range_ms(i64::MIN, i64::MAX - 1).unwrap();
+  assert_eq!(full_span_cal.next_allowed_every_ms(i64::MIN, i64::MAX - 1, None), None);
+  assert_eq!(full_span_cal.next_allowed_every_ms(i64::MIN, i64::MAX, None), Some(i64::MAX - 1));
+
+  // 4. Non-positive periods return None.
+  assert_eq!(wide_diff_cal.next_allowed_every_ms(0, 0, None), None);
+  assert_eq!(wide_diff_cal.next_allowed_every_ms(0, -1, None), None);
+  assert_eq!(wide_diff_cal.next_allowed_every_ms(0, i64::MIN, None), None);
+}

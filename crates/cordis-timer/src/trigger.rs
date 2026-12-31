@@ -190,8 +190,8 @@ impl CalendarIntervalTrigger {
     ret_if!(k < 0, None);
     let step = i64::from(self.step);
     match self.unit {
-      CalendarIntervalUnit::Day => self.anchor_ms.checked_add(k.checked_mul(step)?.checked_mul(MS_PER_DAY)?),
-      CalendarIntervalUnit::Week => self.anchor_ms.checked_add(k.checked_mul(step)?.checked_mul(7)?.checked_mul(MS_PER_DAY)?),
+      CalendarIntervalUnit::Day => i64::try_from(i128::from(self.anchor_ms) + i128::from(k) * i128::from(step) * i128::from(MS_PER_DAY)).ok(),
+      CalendarIntervalUnit::Week => i64::try_from(i128::from(self.anchor_ms) + i128::from(k) * i128::from(step) * 7 * i128::from(MS_PER_DAY)).ok(),
       CalendarIntervalUnit::Month => {
         let anchor_day = self.anchor_ms.div_euclid(MS_PER_DAY);
         let tod_ms = self.anchor_ms.rem_euclid(MS_PER_DAY);
@@ -231,10 +231,10 @@ impl Trigger for CalendarIntervalTrigger {
     match self.unit {
       CalendarIntervalUnit::Day | CalendarIntervalUnit::Week => {
         let mult = if matches!(self.unit, CalendarIntervalUnit::Week) { 7 } else { 1 };
-        let period_ms = step.checked_mul(mult)?.checked_mul(MS_PER_DAY)?;
-        let diff = target.checked_sub(self.anchor_ms)?;
+        let period_ms = i128::from(step) * mult * i128::from(MS_PER_DAY);
+        let diff = i128::from(target) - i128::from(self.anchor_ms);
         let k = (diff - 1) / period_ms + 1;
-        self.occurrence(k)
+        self.occurrence(i64::try_from(k).ok()?)
       }
       CalendarIntervalUnit::Month => {
         let (ay, am, _) = civil_from_days(self.anchor_ms.div_euclid(MS_PER_DAY));

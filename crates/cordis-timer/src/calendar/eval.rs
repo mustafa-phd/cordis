@@ -203,9 +203,11 @@ impl ExclusionCalendar {
   /// rules in bounded iterations, returning the earliest non-excluded tick `<= end_at_ms`.
   pub fn next_allowed_every_ms(&self, cand_ms: i64, period_ms: i64, end_at_ms: Option<i64>) -> Option<i64> {
     ret_if!(period_ms <= 0, None);
+    let period = i128::from(period_ms);
     self.skip_excluded_loop(end_at_ms, cand_ms, |cur, excl_end| {
-      let steps = (excl_end.checked_sub(cur)? - 1) / period_ms + 1;
-      cur.checked_add(steps.checked_mul(period_ms)?)
+      let cur = i128::from(cur);
+      let steps = (i128::from(excl_end) - cur - 1) / period + 1;
+      i64::try_from(cur + steps * period).ok()
     })
   }
 
