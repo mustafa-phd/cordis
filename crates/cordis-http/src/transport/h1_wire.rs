@@ -298,11 +298,15 @@ pub(super) trait H1FramingHooks<T, B: WireBufs, E> {
   const MAX_TRAILER_BYTES: usize;
   const REQUIRE_TRAILER_CRLF: bool;
   fn on_head(&mut self, buf: &[u8], io: &mut B) -> Result<HeadStep<T>, E>;
+  fn on_fixed_body_end(&mut self, _io: &mut B) -> bool {
+    false
+  }
   fn on_trailer_line(&mut self, line: &[u8], _tr: &mut T, io: &mut B) {
     io.emit_slice(line);
   }
-  fn on_trailers_end(&mut self, _tr: T, io: &mut B) {
+  fn on_trailers_end(&mut self, _tr: T, io: &mut B) -> bool {
     io.emit_slice(b"\r\n");
+    false
   }
   fn on_framing_error(&mut self, err: H1FramingError, tr: Option<T>, io: &mut B) -> Result<bool, E>;
 }
@@ -401,10 +405,12 @@ pub(super) fn drive_h1_framing<T, B: WireBufs, E, H: H1FramingHooks<T, B, E>>(ph
         io.forward_src(cap)
       };
       *rem -= take as u64;
-      if *rem == 0
-        && let Some(tr) = phase.take_chunked()
-      {
-        *phase = H1Phase::ChunkCrLf(tr);
+      if *rem == 0 {
+        if let Some(tr) = phase.take_chunked() {
+          *phase = H1Phase::ChunkCrLf(tr);
+        } else if hooks.on_fixed_body_end(io) {
+          return (io.flush_all(cursor), Ok(true)).1;
+        }
       }
       continue;
     }
@@ -425,8 +431,10 @@ pub(super) fn drive_h1_framing<T, B: WireBufs, E, H: H1FramingHooks<T, B, E>>(ph
             (err_kind = Some(H1FramingError::InvalidTrailerLine), false).1
           } else if lf == 1 && slice[0] == b'\r' {
             cursor.consume(2);
-            if let Some(tr) = phase.take_chunked() {
-              hooks.on_trailers_end(tr, io);
+            if let Some(tr) = phase.take_chunked()
+              && hooks.on_trailers_end(tr, io)
+            {
+              return (io.flush_all(cursor), Ok(true)).1;
             }
             false
           } else {

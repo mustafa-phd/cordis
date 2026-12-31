@@ -1157,3 +1157,170 @@ async fn http1_large_request_head_with_fixed_and_chunked_bodies_keepalive_and_re
   assert_eq!(transport.pending_trailers_len(), 0, "all trailer slots must be reclaimed");
   srv.abort();
 }
+
+#[tokio::test]
+async fn http1_keepalive_head_after_write_only_fallback_drains_read_framing() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fallback drain server");
+  let port = listener.local_addr().unwrap().port();
+  let accepts = Arc::new(AtomicUsize::new(0));
+  let accepts_srv = Arc::clone(&accepts);
+
+  let srv = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else { break };
+      accepts_srv.fetch_add(1, Ordering::Relaxed);
+      tokio::spawn(async move {
+        let mut seq = 0usize;
+        while let Some((head, body, _trailers)) = read_h1_request_full(&mut sock).await {
+          let first_line = head.lines().next().unwrap_or("");
+          let path = request_path(&head);
+          let resp = if path == "/trigger-fallback" {
+            assert!(head.to_ascii_lowercase().contains("content-length: 0000000000000000000000005"), "expected 25-digit Content-Length on wire to trigger H1HeadScan FallbackWriteOnly, got: {head}");
+            assert_eq!(body, b"hello");
+            // Send an interim 103 Early Hints before the final chunked response with trailers to ensure
+            // 1xx does not decrement passthrough_after_responses prematurely.
+            "HTTP/1.1 103 Early Hints\r\nLink: </app.js>; rel=preload\r\n\r\n\
+             HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+             8\r\nfallback\r\n0\r\nX-Drained-Trailer: intact\r\n\r\n"
+              .to_owned()
+          } else if first_line.starts_with("HEAD /head-chunked") {
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_owned()
+          } else if first_line.starts_with("HEAD /head-cl") {
+            "HTTP/1.1 200 OK\r\nContent-Length: 1234\r\n\r\n".to_owned()
+          } else if path == "/after-head" {
+            let payload = format!("after-head-{seq}");
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{payload}", payload.len())
+          } else {
+            break;
+          };
+          if sock.write_all(resp.as_bytes()).await.is_err() {
+            break;
+          }
+          seq += 1;
+        }
+      });
+    }
+  });
+
+  let transport = Arc::new(single_worker_transport());
+  let (_ctx, http) = http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
+  let base_url = format!("http://127.0.0.1:{port}");
+
+  // 1. Trigger H1HeadScan FallbackWriteOnly on a pooled HTTP/1.1 connection and verify its
+  //    in-flight chunked response (preceded by 103 Early Hints) still captures trailers.
+  let body_stream = stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"hello"))]);
+  let r0 = http
+    .post(format!("{base_url}/trigger-fallback"))
+    .header("content-length", "0000000000000000000000005")
+    .body(RequestBody::stream(Box::pin(body_stream), None))
+    .send()
+    .await
+    .expect("fallback trigger post");
+  assert_eq!(r0.status, 200);
+  let tr0 = r0.take_trailers_receiver().expect("in-flight chunked response must still capture trailers");
+  assert_eq!(r0.text().await.expect("r0 body"), "fallback");
+  let tr0_map = tr0.await.expect("tr0 ok").expect("tr0 some");
+  assert_eq!(tr0_map.get("x-drained-trailer"), Some("intact"));
+
+  // 2. Subsequent HEAD responses with Transfer-Encoding: chunked and Content-Length on the same
+  //    keep-alive connection must not desync read framing.
+  let r1 = http.head(format!("{base_url}/head-chunked")).send().await.expect("head chunked after fallback");
+  assert_eq!(r1.status, 200);
+  assert!(r1.take_trailers_receiver().is_none());
+
+  let r2 = http.head(format!("{base_url}/head-cl")).send().await.expect("head cl after fallback");
+  assert_eq!(r2.status, 200);
+  assert!(r2.take_trailers_receiver().is_none());
+
+  // 3. Subsequent normal GET on the same keep-alive connection returns cleanly.
+  let r3 = http.get(format!("{base_url}/after-head")).send().await.expect("get after head");
+  assert_eq!(r3.status, 200);
+  assert_eq!(r3.text().await.expect("r3 body"), "after-head-3");
+
+  assert_eq!(accepts.load(Ordering::Relaxed), 1, "all requests must reuse the same pooled HTTP/1.1 keep-alive connection");
+  assert_eq!(transport.pending_trailers_len(), 0, "all trailer slots must be reclaimed");
+  srv.abort();
+
+  // 4. Same scenario when the in-flight chunked response is split across multiple TCP reads
+  //    (exercising H1ReadHooks::on_trailers_end drain transition instead of single-read fast path).
+  use futures_util::StreamExt;
+  use tokio::sync::Notify;
+
+  let stream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind streamed fallback server");
+  let stream_port = stream_listener.local_addr().unwrap().port();
+  let stream_accepts = Arc::new(AtomicUsize::new(0));
+  let stream_accepts_srv = Arc::clone(&stream_accepts);
+  let release_trailers = Arc::new(Notify::new());
+  let release_trailers_srv = Arc::clone(&release_trailers);
+
+  let stream_srv = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = stream_listener.accept().await else { break };
+      stream_accepts_srv.fetch_add(1, Ordering::Relaxed);
+      let rel = Arc::clone(&release_trailers_srv);
+      tokio::spawn(async move {
+        let mut seq = 0usize;
+        while let Some((head, body, _trailers)) = read_h1_request_full(&mut sock).await {
+          let first_line = head.lines().next().unwrap_or("");
+          let path = request_path(&head);
+          if path == "/trigger-streamed" {
+            assert!(head.to_ascii_lowercase().contains("content-length: 0000000000000000000000005"));
+            assert_eq!(body, b"hello");
+            if sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\npart-1\r\n").await.is_err() || sock.flush().await.is_err() {
+              break;
+            }
+            rel.notified().await;
+            if sock.write_all(b"0\r\nX-Streamed-Drained: yes\r\n\r\n").await.is_err() {
+              break;
+            }
+          } else if first_line.starts_with("HEAD /head-cl") {
+            if sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n").await.is_err() {
+              break;
+            }
+          } else if path == "/after-streamed-head" {
+            let payload = format!("streamed-after-{seq}");
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
+            if sock.write_all(resp.as_bytes()).await.is_err() {
+              break;
+            }
+          } else {
+            break;
+          }
+          seq += 1;
+        }
+      });
+    }
+  });
+
+  let stream_base = format!("http://127.0.0.1:{stream_port}");
+  let s_body = stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"hello"))]);
+  let sr0 = http
+    .post(format!("{stream_base}/trigger-streamed"))
+    .header("content-length", "0000000000000000000000005")
+    .body(RequestBody::stream(Box::pin(s_body), None))
+    .send()
+    .await
+    .expect("streamed fallback trigger post");
+  let str0 = sr0.take_trailers_receiver().expect("streamed in-flight chunked response must capture trailers");
+  let mut st = sr0.stream();
+  let chunk = st.next().await.expect("first chunk").expect("first chunk ok");
+  assert_eq!(chunk.as_ref(), b"part-1");
+  release_trailers.notify_one();
+  assert!(st.next().await.is_none());
+  let str0_map = str0.await.expect("str0 ok").expect("str0 some");
+  assert_eq!(str0_map.get("x-streamed-drained"), Some("yes"));
+
+  let sr1 = http.head(format!("{stream_base}/head-cl")).send().await.expect("head after streamed fallback");
+  assert_eq!(sr1.status, 200);
+  assert!(sr1.take_trailers_receiver().is_none());
+
+  let sr2 = http.get(format!("{stream_base}/after-streamed-head")).send().await.expect("get after streamed head");
+  assert_eq!(sr2.status, 200);
+  assert_eq!(sr2.text().await.expect("sr2 body"), "streamed-after-2");
+
+  assert_eq!(stream_accepts.load(Ordering::Relaxed), 1, "streamed fallback requests must reuse one keep-alive connection");
+  assert_eq!(transport.pending_trailers_len(), 0, "all trailer slots must be reclaimed");
+  stream_srv.abort();
+}

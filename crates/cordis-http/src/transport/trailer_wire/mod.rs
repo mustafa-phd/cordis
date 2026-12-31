@@ -566,16 +566,37 @@ enum ReadMode {
   Framing(H1Phase<ChunkedReadTrailers>),
   Passthrough,
 }
+#[inline]
+fn decrement_drain_counter(slot: &mut Option<usize>) -> bool {
+  let Some(rem) = slot.as_mut() else {
+    return false;
+  };
+  *rem = rem.saturating_sub(1);
+  if *rem == 0 {
+    *slot = None;
+    return true;
+  }
+  false
+}
+
 struct ReadState {
   mode: ReadMode,
   buf: CursorBuf,
   pending_trailer_id: Option<u128>,
+  passthrough_after_responses: Option<usize>,
 }
 impl ReadState {
   fn clear_pending_trailer(&mut self, registry: &TrailerRegistry) {
     if let Some(id) = self.pending_trailer_id.take() {
       registry.remove(id);
     }
+  }
+  fn finish_response(&mut self) -> bool {
+    if decrement_drain_counter(&mut self.passthrough_after_responses) {
+      self.mode = ReadMode::Passthrough;
+      return true;
+    }
+    false
   }
 }
 
@@ -592,6 +613,15 @@ impl FilterInner {
       WriteState::H1HeadScan(_) | WriteState::H2Frames { .. } => CursorBuf::new(),
     };
     self.write = WriteState::Passthrough(leftover);
+    if matches!(self.read.mode, ReadMode::Framing(_)) {
+      let remaining = self.pending_req_is_head.len() + usize::from(!matches!(self.read.mode, ReadMode::Framing(H1Phase::Head)));
+      if remaining == 0 {
+        self.read.passthrough_after_responses = None;
+        self.read.mode = ReadMode::Passthrough;
+      } else {
+        self.read.passthrough_after_responses = Some(remaining);
+      }
+    }
   }
   fn fallback_to_passthrough(&mut self, registry: &TrailerRegistry, keep_write_for_req_trailers: bool) {
     self.pending_req_is_head.clear();
@@ -602,6 +632,7 @@ impl FilterInner {
       let _ = tx.send(Err(HttpError::network("", "", "transport closed", None)));
     }
     self.read.clear_pending_trailer(registry);
+    self.read.passthrough_after_responses = None;
     self.read.mode = ReadMode::Passthrough;
     if !keep_write_for_req_trailers {
       self.fallback_write_to_passthrough();
@@ -640,7 +671,11 @@ impl TrailerWireFilter {
       WriteState::Passthrough(CursorBuf::new())
     };
     let mode = if capture_trailers && !is_h2 { ReadMode::Framing(H1Phase::Head) } else { ReadMode::Passthrough };
-    Self { registry, req_trailers, state: RefCell::new(FilterInner { write, read: ReadState { mode, buf: CursorBuf::new(), pending_trailer_id: None }, pending_req_is_head: VecDeque::new() }) }
+    Self {
+      registry,
+      req_trailers,
+      state: RefCell::new(FilterInner { write, read: ReadState { mode, buf: CursorBuf::new(), pending_trailer_id: None, passthrough_after_responses: None }, pending_req_is_head: VecDeque::new() }),
+    }
   }
 }
 
@@ -691,12 +726,13 @@ impl H1FramingHooks<(), WriteBufs<'_>, Infallible> for H1WriteHooks<'_> {
       }
     })
   }
-  fn on_trailers_end(&mut self, _tr: (), io: &mut WriteBufs<'_>) {
+  fn on_trailers_end(&mut self, _tr: (), io: &mut WriteBufs<'_>) -> bool {
     *self.current_req_is_head = None;
     if let Some(trailers) = self.req_trailers.and_then(|t| t.borrow_mut().take()).filter(|t| !t.is_empty()) {
       write_h1_trailers(io.1, &trailers);
     }
     io.1.extend_from_slice(b"\r\n");
+    false
   }
   fn on_framing_error(&mut self, _err: H1FramingError, _tr: Option<()>, _io: &mut WriteBufs<'_>) -> Result<bool, Infallible> {
     if self.current_req_is_head.take() == Some(false) {
@@ -747,12 +783,25 @@ fn replace_pending_trailer(registry: &TrailerRegistry, slot: &mut Option<u128>, 
   }
 }
 
-struct H1ReadHooks<'a>(&'a TrailerRegistry, &'a mut VecDeque<bool>, &'a mut Option<u128>);
+struct H1ReadHooks<'a> {
+  registry: &'a TrailerRegistry,
+  pending_req_is_head: &'a mut VecDeque<bool>,
+  pending_trailer_id: &'a mut Option<u128>,
+  passthrough_after_responses: &'a mut Option<usize>,
+  drained: bool,
+}
 impl H1ReadHooks<'_> {
   fn clear_pending(&mut self) {
-    if let Some(id) = self.2.take() {
-      self.0.remove(id);
+    if let Some(id) = self.pending_trailer_id.take() {
+      self.registry.remove(id);
     }
+  }
+  fn finish_response(&mut self) -> bool {
+    if decrement_drain_counter(self.passthrough_after_responses) {
+      self.drained = true;
+      return true;
+    }
+    false
   }
 }
 impl H1FramingHooks<ChunkedReadTrailers, ReadBufs<'_>, Infallible> for H1ReadHooks<'_> {
@@ -760,26 +809,37 @@ impl H1FramingHooks<ChunkedReadTrailers, ReadBufs<'_>, Infallible> for H1ReadHoo
   const MAX_TRAILER_BYTES: usize = MAX_TRAILER_SECTION_BYTES;
   const REQUIRE_TRAILER_CRLF: bool = true;
   fn on_head(&mut self, buf: &[u8], io: &mut ReadBufs<'_>) -> Result<HeadStep<ChunkedReadTrailers>, Infallible> {
-    Ok(match classify_h1_response_head(buf, self.1) {
+    Ok(match classify_h1_response_head(buf, self.pending_req_is_head) {
       ClassifiedRespHead::NeedMore => HeadStep::NeedMore,
       ClassifiedRespHead::Passthrough => (self.clear_pending(), HeadStep::Passthrough).1,
       ClassifiedRespHead::Upgrade101(n) => (io.emit_slice(&buf[..n]), self.clear_pending(), HeadStep::Passthrough).2,
       ClassifiedRespHead::Info1xx(n) => (io.emit_slice(&buf[..n]), HeadStep::Advance { consumed: n, next: H1Phase::Head }).1,
       ClassifiedRespHead::Chunked { head_len: n, has_detected_header } => {
-        if let Some((id, tx)) = self.0.register() {
-          replace_pending_trailer(self.0, self.2, id);
+        if let Some((id, tx)) = self.registry.register() {
+          replace_pending_trailer(self.registry, self.pending_trailer_id, id);
           write_head_with_trailer_id(io.1, &buf[..n], id, has_detected_header);
           HeadStep::Advance { consumed: n, next: H1Phase::ChunkSize(ChunkedReadTrailers { tx: Some(tx), headers: HttpHeaders::new(), count: 0, bytes: 0 }) }
         } else {
           (self.clear_pending(), io.emit_slice(&buf[..n]), HeadStep::Passthrough).2
         }
       }
-      ClassifiedRespHead::NoBody(n) => (self.clear_pending(), io.emit_slice(&buf[..n]), HeadStep::Advance { consumed: n, next: H1Phase::Head }).2,
+      ClassifiedRespHead::NoBody(n) => {
+        self.clear_pending();
+        if self.finish_response() {
+          HeadStep::Passthrough
+        } else {
+          io.emit_slice(&buf[..n]);
+          HeadStep::Advance { consumed: n, next: H1Phase::Head }
+        }
+      }
       ClassifiedRespHead::FixedBody { head_len: n, content_length } => {
         (self.clear_pending(), io.emit_slice(&buf[..n]), HeadStep::Advance { consumed: n, next: H1Phase::Body { rem: content_length, chunked: None } }).2
       }
       ClassifiedRespHead::EofDelimited(n) => (self.clear_pending(), io.emit_slice(&buf[..n]), HeadStep::Passthrough).2,
     })
+  }
+  fn on_fixed_body_end(&mut self, _io: &mut ReadBufs<'_>) -> bool {
+    self.finish_response()
   }
   fn on_trailer_line(&mut self, line: &[u8], tr: &mut ChunkedReadTrailers, io: &mut ReadBufs<'_>) {
     io.emit_slice(line);
@@ -788,13 +848,14 @@ impl H1FramingHooks<ChunkedReadTrailers, ReadBufs<'_>, Infallible> for H1ReadHoo
       append_trailer_line(&line[..line.len() - 2], &mut tr.headers, &mut tr.count);
     }
   }
-  fn on_trailers_end(&mut self, mut tr: ChunkedReadTrailers, io: &mut ReadBufs<'_>) {
+  fn on_trailers_end(&mut self, mut tr: ChunkedReadTrailers, io: &mut ReadBufs<'_>) -> bool {
     io.emit_slice(b"\r\n");
     if let Some(tx) = tr.tx.take()
       && tx.send(Ok((!tr.headers.is_empty()).then_some(tr.headers))).is_err()
     {
       self.clear_pending();
     }
+    self.finish_response()
   }
   fn on_framing_error(&mut self, _err: H1FramingError, tr: Option<ChunkedReadTrailers>, _io: &mut ReadBufs<'_>) -> Result<bool, Infallible> {
     (drop(tr), self.clear_pending(), Ok(true)).2
@@ -835,6 +896,7 @@ impl FilterLayer for TrailerWireFilter {
             if det.len() == H2_PREFACE.len() {
               dst.extend_from_slice(det);
               inner.read.clear_pending_trailer(&self.registry);
+              inner.read.passthrough_after_responses = None;
               inner.read.mode = ReadMode::Passthrough;
               inner.write =
                 if self.req_trailers.is_some() { WriteState::H2Frames { hdr: [0; 9], hdr_len: 0, payload_rem: 0, end_stream_trailers: None } } else { WriteState::Passthrough(CursorBuf::new()) };
@@ -960,7 +1022,7 @@ impl FilterLayer for TrailerWireFilter {
               SingleReadChunked::Complete { consumed: body_len, headers: None } if !has_detected_header => {
                 inner.read.clear_pending_trailer(&self.registry);
                 let total = n + body_len;
-                if src.len() == total {
+                if inner.read.finish_response() || src.len() == total {
                   return move_read_bytes(src, dst);
                 }
                 dst.extend_from_slice(&src.split_to(total));
@@ -971,7 +1033,7 @@ impl FilterLayer for TrailerWireFilter {
                   replace_pending_trailer(&self.registry, &mut inner.read.pending_trailer_id, id);
                   write_head_with_trailer_id(dst, &src[..n], id, has_detected_header);
                   let _ = src.split_to(n);
-                  if src.len() == body_len {
+                  if inner.read.finish_response() || src.len() == body_len {
                     dst.extend_from_slice(&src);
                     return;
                   }
@@ -1000,7 +1062,7 @@ impl FilterLayer for TrailerWireFilter {
           }
           ClassifiedRespHead::NoBody(n) => {
             inner.read.clear_pending_trailer(&self.registry);
-            if src.len() == n {
+            if inner.read.finish_response() || src.len() == n {
               return move_read_bytes(src, dst);
             }
             dst.extend_from_slice(&src.split_to(n));
@@ -1013,8 +1075,13 @@ impl FilterLayer for TrailerWireFilter {
               move_read_bytes(src, dst);
               if rem > 0 {
                 inner.read.mode = ReadMode::Framing(H1Phase::Body { rem, chunked: None });
+              } else {
+                let _ = inner.read.finish_response();
               }
               return;
+            }
+            if inner.read.finish_response() {
+              return move_read_bytes(src, dst);
             }
             dst.extend_from_slice(&src.split_to(total));
           }
@@ -1026,10 +1093,20 @@ impl FilterLayer for TrailerWireFilter {
         }
       }
       if let ReadMode::Framing(phase) = &mut inner.read.mode {
-        let Ok(switched) =
-          drive_h1_framing(phase, &mut inner.read.buf, &mut ReadBufs(&mut src, dst), &mut H1ReadHooks(&self.registry, &mut inner.pending_req_is_head, &mut inner.read.pending_trailer_id));
+        let mut hooks = H1ReadHooks {
+          registry: &self.registry,
+          pending_req_is_head: &mut inner.pending_req_is_head,
+          pending_trailer_id: &mut inner.read.pending_trailer_id,
+          passthrough_after_responses: &mut inner.read.passthrough_after_responses,
+          drained: false,
+        };
+        let Ok(switched) = drive_h1_framing(phase, &mut inner.read.buf, &mut ReadBufs(&mut src, dst), &mut hooks);
         if switched {
-          inner.fallback_to_passthrough(&self.registry, self.req_trailers.is_some());
+          if hooks.drained {
+            inner.read.mode = ReadMode::Passthrough;
+          } else {
+            inner.fallback_to_passthrough(&self.registry, self.req_trailers.is_some());
+          }
         }
       }
     });
