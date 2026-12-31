@@ -256,6 +256,22 @@ impl HubWorker {
     self.prune_dead(dead);
   }
 
+  fn flush_nospc(&mut self) {
+    let paths = self.os_watches.take_nospc_paths();
+    if paths.is_empty() {
+      return;
+    }
+    let (mut seen, mut dead) = (FastHashSet::default(), Vec::new());
+    for p in &paths {
+      let msg = format!("inotify watch limit reached while watching {}", p.display());
+      self.visit_matching_path(p, 0, &mut seen, &mut dead, |w| {
+        w.emit_error(fserr(FsErrorCode::Busy, w.url(), msg.clone()));
+        w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
+      });
+    }
+    self.prune_dead(dead);
+  }
+
   fn handle(&mut self, res: notify::Result<Event>, now: Instant) {
     let ev = match res {
       Ok(ev) => ev,
@@ -283,6 +299,7 @@ impl HubWorker {
       return;
     }
     self.os_watches.sync_linux_event(&ev);
+    self.flush_nospc();
     if matches!(ev.kind, EventKind::Remove(_) | EventKind::Modify(MK::Name(_))) {
       for p in &ev.paths {
         self.canon_dirs.remove_subtree(p);
@@ -346,6 +363,7 @@ impl HubWorker {
       let mut first = if self.os_watches.has_pending_watch() || self.os_watches.has_pending_unwatch() || !self.seeding_ids.is_empty() {
         if self.os_watches.has_pending_watch() {
           self.os_watches.step_watch(WATCH_SLICE_DIRS);
+          self.flush_nospc();
           stepped_watch = true;
         } else if self.os_watches.has_pending_unwatch() {
           self.os_watches.step_unwatch(PRUNE_SLICE_DIRS);
@@ -391,7 +409,6 @@ impl HubWorker {
         }
         self.handle(res, batch_now);
       }
-      self.os_watches.flush_wd_map();
       if !self.shutdown.load(Ordering::Acquire) {
         self.flush_due(Instant::now());
       }

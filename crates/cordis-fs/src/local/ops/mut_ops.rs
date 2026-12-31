@@ -1,6 +1,7 @@
 //! Local filesystem mutating and link operations (mkdir, rename, copy, links, unlink, sync).
 
 use super::*;
+use crate::local::confinement::validate_symlink_target_in_dir;
 
 pub(in crate::local) fn unlink_if_inode(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, dev_ino: (u64, u64), url: &Url) {
   let Ok(mut target) = Target::open(path, root, cache, url, Op::DirMut, true, false) else { return };
@@ -181,29 +182,24 @@ pub(in crate::local) fn hard_link_sync(src: (&Path, Option<&Path>, &Url), dst: (
   })
 }
 
-fn validate_symlink_target_confined(root: &Path, canon_root: &Path, link_rel: &Path, target: &str, url: &Url) -> FsResult<()> {
-  let (deny, t) = (|| denied(url, "symlink escapes confinement"), Path::new(target));
-  let (depth, comps_path) = if t.is_absolute() {
-    (0, t.strip_prefix(canon_root).or_else(|_| t.strip_prefix(root)).map_err(|_| deny())?)
-  } else {
-    (link_rel.parent().map_or(0, |p| p.components().filter(|c| matches!(c, Component::Normal(_))).count()), t)
-  };
-  comps_path.components().try_fold(depth, |d, c| match c {
-    Component::Normal(_) => Ok(d + 1),
-    Component::CurDir => Ok(d),
-    Component::ParentDir => d.checked_sub(1).ok_or_else(deny),
-    _ => Err(deny()),
-  })?;
-  Ok(())
+struct SymlinkTarget {
+  root: CapHandle,
+  par: Option<CapDir>,
+  leaf: OsString,
+  confined: Option<(PathBuf, PathBuf)>,
 }
 
-type SymlinkTarget = (CapHandle, OsString, Option<(PathBuf, PathBuf)>);
+impl SymlinkTarget {
+  fn parent_dir(&self) -> &CapDir {
+    self.par.as_ref().unwrap_or(&self.root)
+  }
+}
 
 fn open_symlink_target(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, op: Op) -> FsResult<SymlinkTarget> {
   let t = Target::open(path, root, cache, url, op, false, false)?;
   let Some(rp) = root else {
     ensure(!t.is_root, || inv(url, "no filename"))?;
-    return Ok((t.handle, t.rel.into_os_string(), None));
+    return Ok(SymlinkTarget { root: t.handle, par: None, leaf: t.rel.into_os_string(), confined: None });
   };
   ensure(!t.is_root, || inv(url, "cannot operate on confinement root"))?;
   let leaf = t.rel.file_name().filter(|n| !n.is_empty()).ok_or_else(|| inv(url, "no filename"))?.to_os_string();
@@ -213,21 +209,21 @@ fn open_symlink_target(path: &Path, root: Option<&Path>, cache: Option<&RootCach
   };
   let par = t.rel.parent().unwrap_or_else(|| Path::new(""));
   let par_rel = if par.as_os_str().is_empty() { PathBuf::new() } else { resolve_rel_in_dir(&t.handle, rp, &canon_root, par, true, url, false)?.0 };
-  let par_handle = if par_rel.as_os_str().is_empty() { t.handle } else { CapHandle::Owned(t.handle.open_dir(&par_rel).map_err(|e| err_for(true, e, url, op))?) };
-  let canon_rel = par_rel.join(&leaf);
-  Ok((par_handle, leaf, Some((canon_rel, canon_root))))
+  let par_dir = (!par_rel.as_os_str().is_empty()).then(|| t.handle.open_dir(&par_rel).map_err(|e| err_for(true, e, url, op))).transpose()?;
+  Ok(SymlinkTarget { root: t.handle, par: par_dir, leaf, confined: Some((par_rel, canon_root)) })
 }
 
 pub(in crate::local) fn symlink_sync(target: &str, link: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url) -> FsResult<()> {
-  let (ph, leaf, conf) = open_symlink_target(link, root, cache, url, Op::Mut)?;
-  if let (Some(rp), Some((crel, croot))) = (root, &conf) {
-    validate_symlink_target_confined(rp, croot, crel, target, url)?;
+  let st = open_symlink_target(link, root, cache, url, Op::Mut)?;
+  if let (Some(rp), Some((par_rel, croot))) = (root, &st.confined) {
+    validate_symlink_target_in_dir(&st.root, rp, croot, par_rel, target, url)?;
   }
+  let ph = st.parent_dir();
   #[cfg(not(windows))]
-  let res = ph.symlink_contents(target, &leaf);
+  let res = ph.symlink_contents(target, &st.leaf);
   #[cfg(windows)]
-  let res = if ph.metadata(target).is_ok_and(|m| m.is_dir()) { ph.symlink_dir(target, &leaf) } else { ph.symlink_file(target, &leaf) };
-  res.map_err(|e| err_for(conf.is_some(), e, url, Op::Mut))?;
+  let res = if ph.metadata(target).is_ok_and(|m| m.is_dir()) { ph.symlink_dir(target, &st.leaf) } else { ph.symlink_file(target, &st.leaf) };
+  res.map_err(|e| err_for(st.confined.is_some(), e, url, Op::Mut))?;
   if let Some(c) = cache {
     c.invalidate_path(link);
   }
@@ -235,10 +231,10 @@ pub(in crate::local) fn symlink_sync(target: &str, link: &Path, root: Option<&Pa
 }
 
 pub(in crate::local) fn read_link_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url) -> FsResult<String> {
-  let (ph, leaf, conf) = open_symlink_target(path, root, cache, url, Op::Read)?;
-  let s = decode_os(ph.read_link_contents(&leaf).map_err(|e| err_for(conf.is_some(), e, url, Op::Read))?.as_os_str(), url)?;
-  if let (Some(rp), Some((crel, croot))) = (root, &conf) {
-    validate_symlink_target_confined(rp, croot, crel, &s, url)?;
+  let st = open_symlink_target(path, root, cache, url, Op::Read)?;
+  let s = decode_os(st.parent_dir().read_link_contents(&st.leaf).map_err(|e| err_for(st.confined.is_some(), e, url, Op::Read))?.as_os_str(), url)?;
+  if let (Some(rp), Some((par_rel, croot))) = (root, &st.confined) {
+    validate_symlink_target_in_dir(&st.root, rp, croot, par_rel, &s, url)?;
   }
   Ok(s)
 }

@@ -2992,14 +2992,7 @@ async fn local_walk_follow_symlinks_filter_entry_called_once_with_resolved_type(
 
 #[tokio::test]
 async fn local_watcher_idle_disposal_debounce_flush_and_overflow() {
-  struct DropNotify(Option<oneshot::Sender<()>>);
-  impl Drop for DropNotify {
-    fn drop(&mut self) {
-      if let Some(tx) = self.0.take() {
-        let _ = tx.send(());
-      }
-    }
-  }
+  use crate::common::DropNotify;
 
   let fs = local_fs();
 
@@ -4563,4 +4556,133 @@ async fn local_fs_mkdir_with_mode_single_recursive_and_masking() {
   let confined_dir = TestDir::new("mkdir-mode-confined");
   let confined = confined_local_fs(&confined_dir.url(""), FsPermissionSet::ALL);
   exercise_mkdir_mode(&confined_dir, &confined).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_chained_symlink_escape_blocked_on_symlink_and_read_link() {
+  let root = TestDir::new("chained-sym-root");
+  let outside = TestDir::new("chained-sym-out");
+  outside.write("secret.txt", "top-secret");
+  root.mkdir("a/b/c");
+  root.mkdir("sub");
+
+  let fs = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
+
+  // Valid in-root symlinks that land at confinement root.
+  fs.symlink("../..", root.url("a/b/hop")).await.unwrap();
+  let canon_root = std::fs::canonicalize(root.path()).unwrap();
+  fs.symlink(canon_root.to_string_lossy().as_ref(), root.url("sub/abs_hop")).await.unwrap();
+
+  // Chained relative and absolute symlinks attempting to traverse above root via hop/.. must be denied.
+  assert_err!(fs.symlink("hop/..", root.url("a/b/esc_rel")).await, InterceptDenied);
+  assert_err!(fs.symlink("hop/../../secret.txt", root.url("a/b/esc_rel2")).await, InterceptDenied);
+  assert_err!(fs.symlink(format!("{}/sub/abs_hop/..", canon_root.display()), root.url("sub/esc_abs")).await, InterceptDenied);
+  assert_err!(fs.symlink("missing/../hop/..", root.url("a/b/esc_after_missing")).await, InterceptDenied);
+
+  // Chained symlinks that stay inside root (including dangling targets) are permitted.
+  fs.symlink("hop/a/b/ok.txt", root.url("a/b/valid_chain")).await.unwrap();
+  assert_eq!(fs.read_link(root.url("a/b/valid_chain")).await.unwrap(), "hop/a/b/ok.txt");
+  fs.symlink("hop/nonexistent/deep/../ok", root.url("a/b/valid_dangling")).await.unwrap();
+
+  // Pre-existing on-disk chained escape symlink must also be blocked on read_link().
+  root.symlink("hop/..", "a/b/pre_existing_esc");
+  assert_err!(fs.read_link(root.url("a/b/pre_existing_esc")).await, InterceptDenied);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn watch_async_convenience_and_nonblocking_local_handle_unlock_close() {
+  let dir = TestDir::new("watch-async-unlock-close");
+  let fs = local_fs();
+  let w = fs.watch_async(dir.url("")).await.unwrap();
+  let (mut rx, _unsub) = crate::common::watch_rx(&w);
+  crate::common::wait_ready(&w).await;
+  dir.write("probe.txt", "hi");
+  assert!(
+    crate::common::next_matching_event(&mut rx, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/probe.txt")).await.is_some(),
+    "watch_async missed file creation event"
+  );
+  w.dispose();
+
+  // Verify unlock(), close(), and Drop on LocalFileHandle release locks without stalling a current_thread runtime.
+  let lock_url = dir.url("lock.bin");
+  let opts = OpenOptions::new().read(true).write(true).create(true);
+  let a = fs.open(&lock_url, opts.clone()).await.unwrap();
+  let b = fs.open(&lock_url, opts.clone()).await.unwrap();
+  a.lock().await.unwrap();
+  let b_wait = b.clone();
+  let waiter = tokio::spawn(async move { b_wait.lock().await.unwrap() });
+  tokio::task::yield_now().await;
+  a.unlock().await.unwrap();
+  tokio::time::timeout(Duration::from_secs(5), waiter).await.expect("unlock handoff timed out").unwrap();
+  b.close().await.unwrap();
+
+  let c = fs.open(&lock_url, opts).await.unwrap();
+  c.lock().await.unwrap();
+  let a_wait = a.clone();
+  let drop_waiter = tokio::spawn(async move { a_wait.lock().await.unwrap() });
+  tokio::task::yield_now().await;
+  drop(c);
+  tokio::time::timeout(Duration::from_secs(5), drop_waiter).await.expect("drop handoff timed out").unwrap();
+  a.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mkdir_with_symlink_target_and_restrictive_mode_edges() {
+  use cordis_fs::MkdirOptions;
+  use std::os::unix::fs::PermissionsExt as _;
+
+  // 1. Symlink target edges (existing symlink to dir, dangling symlink, symlink intermediate component).
+  let conf_dir = TestDir::new("mkdir-sym-confined");
+  conf_dir.mkdir("real_dir");
+  conf_dir.symlink("real_dir", "link_to_dir");
+  conf_dir.symlink("no_such_target", "dangling_link");
+  let conf_fs = confined_local_fs(&conf_dir.url(""), FsPermissionSet::ALL);
+
+  for (rel, recursive) in [("link_to_dir", false), ("link_to_dir", true), ("dangling_link", false), ("dangling_link", true), ("link_to_dir/child", false), ("link_to_dir/child/deep", true)] {
+    assert_err!(
+      conf_fs.mkdir_with(conf_dir.url(rel), MkdirOptions { recursive, mode: Some(0o700) }).await,
+      InterceptDenied,
+      "confined mkdir_with({rel}, recursive={recursive}) must reject symlink component"
+    );
+  }
+
+  let unconf_dir = TestDir::new("mkdir-sym-unconfined");
+  unconf_dir.mkdir("real_dir");
+  unconf_dir.symlink("real_dir", "link_to_dir");
+  unconf_dir.symlink("no_such_target", "dangling_link");
+  let unconf_fs = local_fs();
+  assert_err!(unconf_fs.mkdir_with(unconf_dir.url("link_to_dir"), MkdirOptions { recursive: false, mode: Some(0o700) }).await, AlreadyExists);
+  assert_err!(unconf_fs.mkdir_with(unconf_dir.url("dangling_link"), MkdirOptions { recursive: false, mode: Some(0o700) }).await, AlreadyExists);
+  assert_err!(unconf_fs.mkdir_with(unconf_dir.url("dangling_link"), MkdirOptions { recursive: true, mode: Some(0o700) }).await, AlreadyExists);
+
+  // 2. Restrictive mode edges (0o500 and 0o000) in both unconfined and confined modes.
+  for (label, is_confined) in [("unconfined", false), ("confined", true)] {
+    let dir = TestDir::new(&format!("mkdir-restrictive-{label}"));
+    let fs = if is_confined { confined_local_fs(&dir.url(""), FsPermissionSet::ALL) } else { local_fs() };
+
+    let ro_url = dir.url("mode_500");
+    fs.mkdir_with(&ro_url, MkdirOptions { recursive: false, mode: Some(0o500) }).await.unwrap();
+    assert_eq!(fs.stat(&ro_url).await.unwrap().mode.unwrap() & 0o777, 0o500, "{label}: 0o500 mode mismatch");
+
+    let zero_url = dir.url("mode_000");
+    fs.mkdir_with(&zero_url, MkdirOptions { recursive: false, mode: Some(0o000) }).await.unwrap();
+    assert_eq!(fs.stat(&zero_url).await.unwrap().mode.unwrap() & 0o777, 0o000, "{label}: 0o000 mode mismatch");
+
+    // Recursive mkdir with mode 0o000 on a multi-level path fails when descending into the 0o000 parent (for non-root UID).
+    let rec_zero = dir.url("rec_000/child");
+    let rec_res = fs.mkdir_with(&rec_zero, MkdirOptions { recursive: true, mode: Some(0o000) }).await;
+    if let Err(err) = rec_res {
+      assert_eq!(err.code, FsErrorCode::PermissionDenied, "{label}: expected PermissionDenied descending into 0o000 dir");
+    }
+
+    // Restore owner rwx so TempDir cleanup succeeds cleanly.
+    for rel in ["mode_500", "mode_000", "rec_000"] {
+      let p = dir.join(rel);
+      if p.exists() {
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
+      }
+    }
+  }
 }

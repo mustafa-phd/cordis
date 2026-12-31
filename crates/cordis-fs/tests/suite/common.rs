@@ -20,6 +20,24 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 use url::Url;
 
 #[cfg(feature = "local")]
+pub(crate) struct DropNotify(pub(crate) Option<tokio::sync::oneshot::Sender<()>>);
+
+#[cfg(feature = "local")]
+impl Drop for DropNotify {
+  fn drop(&mut self) {
+    if let Some(tx) = self.0.take() {
+      let _ = tx.send(());
+    }
+  }
+}
+
+#[cfg(all(feature = "local", target_os = "linux"))]
+pub(crate) fn count_inotify_watches() -> usize {
+  let Ok(rd) = std::fs::read_dir("/proc/self/fdinfo") else { return 0 };
+  rd.flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()).map(|content| content.lines().filter(|l| l.starts_with("inotify wd:")).count()).sum()
+}
+
+#[cfg(feature = "local")]
 pub(crate) fn watch_hub_lock() -> &'static Arc<RwLock<()>> {
   static LOCK: OnceLock<Arc<RwLock<()>>> = OnceLock::new();
   LOCK.get_or_init(|| Arc::new(RwLock::new(())))

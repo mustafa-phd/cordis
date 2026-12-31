@@ -210,6 +210,9 @@ impl Fs {
     let (url, mount) = self.prep_watch(p)?;
     self.start_watcher(&mount, &url, opts)
   }
+  pub async fn watch_async(&self, p: impl Into<PathInput>) -> FsResult<Arc<Watcher>> {
+    self.watch_async_with(p, WatchOptions::default()).await
+  }
   pub async fn watch_async_with(&self, p: impl Into<PathInput>, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
     let (url, mount) = self.prep_watch(p)?;
     #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]

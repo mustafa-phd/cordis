@@ -1,4 +1,6 @@
-use crate::common::{WatchHarness, temp_url as dir_url, wait_ready, watch_hub_lock};
+#[cfg(target_os = "linux")]
+use crate::common::count_inotify_watches;
+use crate::common::{DropNotify, WatchHarness, temp_url as dir_url, wait_ready, watch_hub_lock};
 use crate::common_temp_dir::TempDir;
 use cordis_fs::{Fs, LocalFs, MountGuard, WatchEventKind, WatchFilter, WatchOptions, Watcher};
 use std::{sync::Arc, time::Duration};
@@ -72,14 +74,6 @@ fn count_watcher_threads() -> usize {
 #[tokio::test]
 async fn local_watch_hub_multiplexes_200_concurrent_watches_and_shuts_down() {
   let _test_guard = watch_hub_lock().write().await;
-  struct DropNotify(Option<oneshot::Sender<()>>);
-  impl Drop for DropNotify {
-    fn drop(&mut self) {
-      if let Some(tx) = self.0.take() {
-        let _ = tx.send(());
-      }
-    }
-  }
 
   let fs = Fs::new();
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
@@ -185,12 +179,6 @@ async fn local_watch_hub_multiplexes_200_concurrent_watches_and_shuts_down() {
     assert!(saw_any, "cycle {cycle}: expected WatchEventKind::Any overflow wakeup without follow-up writes");
     wh.dispose();
   }
-}
-
-#[cfg(target_os = "linux")]
-fn count_inotify_watches() -> usize {
-  let Ok(rd) = std::fs::read_dir("/proc/self/fdinfo") else { return 0 };
-  rd.flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()).map(|content| content.lines().filter(|l| l.starts_with("inotify wd:")).count()).sum()
 }
 
 #[tokio::test]
@@ -448,14 +436,6 @@ async fn wait_for_watcher_threads(expected: usize) {
 #[tokio::test]
 async fn pruning_dead_subscriber_releases_active_hub_count_and_exits_watcher_thread() {
   let _test_guard = watch_hub_lock().write().await;
-  struct DropNotify(Option<oneshot::Sender<()>>);
-  impl Drop for DropNotify {
-    fn drop(&mut self) {
-      if let Some(tx) = self.0.take() {
-        let _ = tx.send(());
-      }
-    }
-  }
 
   #[cfg(target_os = "linux")]
   wait_for_watcher_threads(0).await;
@@ -1072,7 +1052,7 @@ async fn linux_pending_watch_slices_cover_burst_nested_dirs_and_create_delete_ra
   let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true }).await;
   let baseline_wd = count_inotify_watches();
 
-  // 1. Create a nested burst of 80 directories (> WATCH_SLICE_DIRS) so multiple watch slices execute.
+  // 1. Create a nested burst of 101 directories (burst + 4 a + 16 b + 80 c > WATCH_SLICE_DIRS) so multiple watch slices execute.
   for a in 0..4usize {
     for b in 0..4usize {
       for c in 0..5usize {
@@ -1080,7 +1060,7 @@ async fn linux_pending_watch_slices_cover_burst_nested_dirs_and_create_delete_ra
       }
     }
   }
-  crate::common::wait_until("burst nested inotify watches", || async { count_inotify_watches() >= baseline_wd + 80 }).await;
+  crate::common::wait_until("burst nested inotify watches", || async { count_inotify_watches() >= baseline_wd + 101 }).await;
 
   dir.write_file("root/burst/a0/b0/c0/first.txt", "1");
   dir.write_file("root/burst/a3/b3/c4/last.txt", "2");
@@ -1094,8 +1074,10 @@ async fn linux_pending_watch_slices_cover_burst_nested_dirs_and_create_delete_ra
   std::fs::remove_dir_all(dir.join("root/ephemeral")).unwrap();
   dir.create_dir("root/survivor");
   wh.expect(WatchEventKind::CreateDir, "/root/survivor/").await;
+  crate::common::wait_until("survivor dir watched", || async { count_inotify_watches() == baseline_wd + 102 }).await;
   dir.create_dir("root/survivor/deep");
   wh.expect(WatchEventKind::CreateDir, "/root/survivor/deep/").await;
+  crate::common::wait_until("survivor/deep dir watched", || async { count_inotify_watches() == baseline_wd + 103 }).await;
   dir.write_file("root/survivor/deep/ok.txt", "alive");
   wh.expect(WatchEventKind::Create, "/root/survivor/deep/ok.txt").await;
 
@@ -1126,13 +1108,14 @@ async fn linux_pending_watch_slices_rewatch_renamed_subtrees_and_shutdown_cleanl
 
   // 1. Move a 37-dir subtree into watched root (MOVED_TO) and verify deep watch coverage across slices.
   std::fs::rename(dir.join("staging/moved_in"), dir.join("root/moved_in")).unwrap();
-  crate::common::wait_until("moved_in subtree watched", || async { count_inotify_watches() >= base_wd + 36 }).await;
+  crate::common::wait_until("moved_in subtree watched", || async { count_inotify_watches() >= base_wd + 37 }).await;
   dir.write_file("root/moved_in/a3/b7/inside.txt", "in");
   wh.expect(WatchEventKind::Create, "/root/moved_in/a3/b7/inside.txt").await;
 
   // 2. Rename the subtree internally (MOVED_FROM + MOVED_TO) and verify re-watching at destination.
   std::fs::rename(dir.join("root/moved_in"), dir.join("root/renamed_dst")).unwrap();
-  crate::common::wait_until("renamed_dst subtree watched", || async { count_inotify_watches() >= base_wd + 36 }).await;
+  wh.expect(WatchEventKind::CreateDir, "/root/renamed_dst/").await;
+  crate::common::wait_until("renamed_dst subtree watched", || async { count_inotify_watches() >= base_wd + 37 }).await;
   dir.write_file("root/renamed_dst/a0/b0/after_rename.txt", "ok");
   wh.expect(WatchEventKind::Create, "/root/renamed_dst/a0/b0/after_rename.txt").await;
 

@@ -547,3 +547,4 @@ pub(in crate::local) fn watch_path_with_root(
 mod hub;
 mod os_watch;
 use hub::LocalWatchHub;
+pub use os_watch::set_max_os_watches;

@@ -152,10 +152,6 @@ impl LocalFileHandle {
   fn wake_waiters(&self) {
     WaiterQueue::wake(lock_mutex(&self.waiters.state).take_all());
   }
-  fn close_inner(&self) {
-    drop(lock_write(&self.file).take());
-    self.wake_waiters();
-  }
   fn try_lock_raw(&self, exclusive: bool) -> FsResult<bool> {
     let file = self.get_file()?;
     match if exclusive { file.try_lock() } else { file.try_lock_shared() } {
@@ -355,13 +351,51 @@ impl FileHandle for LocalFileHandle {
     lock_shared(&self) -> () => self.lock_async(false);
     try_lock(&self) -> () => ready_fut(self.try_lock_sync(true));
     try_lock_shared(&self) -> () => ready_fut(self.try_lock_sync(false));
-    unlock(&self) -> () => ready_fut(self.get_file().and_then(|f| f.unlock().map_err(|e| io_err(e, &self.url, Op::Mut)).map(|()| (drop(f), self.wake_waiters()).1)));
-    close(&self) -> () => ready_fut((self.close_inner(), Ok(())).1);
+    unlock(&self) -> () => {
+      let waiters = Arc::clone(&self.waiters);
+      self.run_with(self.get_file(), move |file, url| {
+        let res = file.unlock().map_err(|e| io_err(e, &url, Op::Mut));
+        drop(file);
+        if res.is_ok() {
+          WaiterQueue::wake(lock_mutex(&waiters.state).take_all());
+        }
+        res
+      })
+    };
+    close(&self) -> () => {
+      let file = lock_write(&self.file).take();
+      let waiters = Arc::clone(&self.waiters);
+      if let Some(f) = file {
+        Box::pin(async move {
+          let _ = spawn_fs(move || {
+            drop(f);
+            WaiterQueue::wake(lock_mutex(&waiters.state).take_all());
+            Ok(())
+          })
+          .await;
+          Ok(())
+        })
+      } else {
+        self.wake_waiters();
+        ready_fut(Ok(()))
+      }
+    };
   }
 }
 impl Drop for LocalFileHandle {
   fn drop(&mut self) {
-    self.close_inner();
+    if let Some(f) = lock_write(&self.file).take() {
+      let waiters = Arc::clone(&self.waiters);
+      if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn_blocking(move || {
+          drop(f);
+          WaiterQueue::wake(lock_mutex(&waiters.state).take_all());
+        });
+        return;
+      }
+      drop(f);
+    }
+    self.wake_waiters();
   }
 }
 

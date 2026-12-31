@@ -53,10 +53,18 @@ pub struct OpenedFile {
   inner: Arc<OpenedFileInner>,
   cursor: u64,
   state: Mutex<IoState>,
+  #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+  pending_seek: Option<SeekFrom>,
 }
 impl Clone for OpenedFile {
   fn clone(&self) -> Self {
-    Self { inner: Arc::clone(&self.inner), cursor: self.cursor, state: Mutex::new(IoState::Idle) }
+    Self {
+      inner: Arc::clone(&self.inner),
+      cursor: self.cursor,
+      state: Mutex::new(IoState::Idle),
+      #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+      pending_seek: None,
+    }
   }
 }
 
@@ -98,7 +106,13 @@ macro_rules! fwd_active {
 }
 impl OpenedFile {
   pub(super) fn new(url: Url, handle: Box<dyn FileHandle>, can_read: bool, can_write: bool, append: bool) -> Self {
-    Self { inner: Arc::new(OpenedFileInner { url, can_read, can_write, append, handle: RwLock::new(Some(Arc::from(handle))) }), cursor: 0, state: Mutex::new(IoState::Idle) }
+    Self {
+      inner: Arc::new(OpenedFileInner { url, can_read, can_write, append, handle: RwLock::new(Some(Arc::from(handle))) }),
+      cursor: 0,
+      state: Mutex::new(IoState::Idle),
+      #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+      pending_seek: None,
+    }
   }
   pub fn url(&self) -> &Url {
     &self.inner.url
@@ -197,28 +211,78 @@ impl FileHandle for OpenedFile {
     fn append_write_vectored(&self, can_write, "writing", offset: u64, bufs: Vec<Vec<u8>>) -> (usize, u64);
   }
 }
-impl AsyncRead for OpenedFile {
-  fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-    let this = self.get_mut();
-    ready!(this.poll_drain_write(cx))?;
+impl OpenedFile {
+  fn poll_read_slice(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+    ready!(self.poll_drain_write(cx))?;
     let res = loop {
-      if let IoState::Read(fut) = this.state_mut() {
+      if let IoState::Read(fut) = self.state_mut() {
         break ready!(fut.as_mut().poll(cx));
       }
-      *this.state_mut() = IoState::Idle;
-      let handle = this.inner.active_for(this.inner.can_read, "reading")?;
+      *self.state_mut() = IoState::Idle;
+      let handle = self.inner.active_for(self.inner.can_read, "reading")?;
       if buf.is_empty() {
         return Poll::Ready(Ok(0));
       }
-      let (offset, len) = (this.cursor, buf.len());
-      *this.state_mut() = IoState::Read(Box::pin(async move { handle.read_at(offset, len).await }));
+      let (offset, len) = (self.cursor, buf.len());
+      *self.state_mut() = IoState::Read(Box::pin(async move { handle.read_at(offset, len).await }));
     };
-    *this.state_mut() = IoState::Idle;
+    *self.state_mut() = IoState::Idle;
     let bytes = res?;
     let n = bytes.len().min(buf.len());
     buf[..n].copy_from_slice(&bytes[..n]);
-    this.cursor = this.cursor.saturating_add(n as u64);
+    self.cursor = self.cursor.saturating_add(n as u64);
     Poll::Ready(Ok(n))
+  }
+  fn poll_write_slice(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    self.poll_write_inner(
+      cx,
+      buf.len(),
+      || write_slices_hash(&[IoSlice::new(buf)]),
+      |handle, append, offset| {
+        let data = buf.to_vec();
+        Box::pin(async move { if append { handle.append_write(offset, data).await } else { handle.write_at(offset, data).await.map(|n| (n, offset.saturating_add(n as u64))) } })
+      },
+    )
+  }
+  fn poll_write_slices(&mut self, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+    let total_len: usize = bufs.iter().map(|b| b.len()).fold(0, usize::saturating_add);
+    self.poll_write_inner(
+      cx,
+      total_len,
+      || write_slices_hash(bufs),
+      |handle, append, offset| {
+        let data: Vec<Vec<u8>> = bufs.iter().filter(|b| !b.is_empty()).map(|b| b.to_vec()).collect();
+        Box::pin(async move { if append { handle.append_write_vectored(offset, data).await } else { handle.write_vectored_at(offset, data).await.map(|n| (n, offset.saturating_add(n as u64))) } })
+      },
+    )
+  }
+  fn poll_seek_inner(&mut self, cx: &mut Context<'_>, pos: SeekFrom) -> Poll<io::Result<u64>> {
+    ready!(self.poll_drain_write(cx))?;
+    let next = match pos {
+      SeekFrom::Start(offset) => (*self.state_mut() = IoState::Idle, self.inner.active()?, offset).2,
+      SeekFrom::Current(delta) => (*self.state_mut() = IoState::Idle, self.inner.active()?, checked_seek(self.cursor, delta)?).2,
+      SeekFrom::End(delta) => {
+        let res = loop {
+          if let IoState::SeekEnd { delta: prev, fut } = self.state_mut()
+            && *prev == delta
+          {
+            break ready!(fut.as_mut().poll(cx));
+          }
+          *self.state_mut() = IoState::Idle;
+          let handle = self.inner.active()?;
+          *self.state_mut() = IoState::SeekEnd { delta, fut: Box::pin(async move { handle.stat().await }) };
+        };
+        *self.state_mut() = IoState::Idle;
+        checked_seek(res?.size, delta)?
+      }
+    };
+    self.cursor = next;
+    Poll::Ready(Ok(next))
+  }
+}
+impl AsyncRead for OpenedFile {
+  fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+    self.get_mut().poll_read_slice(cx, buf)
   }
   fn poll_read_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &mut [IoSliceMut<'_>]) -> Poll<io::Result<usize>> {
     let this = self.get_mut();
@@ -270,27 +334,10 @@ impl OpenedFile {
 }
 impl AsyncWrite for OpenedFile {
   fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-    self.get_mut().poll_write_inner(
-      cx,
-      buf.len(),
-      || write_slices_hash(&[IoSlice::new(buf)]),
-      |handle, append, offset| {
-        let data = buf.to_vec();
-        Box::pin(async move { if append { handle.append_write(offset, data).await } else { handle.write_at(offset, data).await.map(|n| (n, offset.saturating_add(n as u64))) } })
-      },
-    )
+    self.get_mut().poll_write_slice(cx, buf)
   }
   fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
-    let total_len: usize = bufs.iter().map(|b| b.len()).fold(0, usize::saturating_add);
-    self.get_mut().poll_write_inner(
-      cx,
-      total_len,
-      || write_slices_hash(bufs),
-      |handle, append, offset| {
-        let data: Vec<Vec<u8>> = bufs.iter().filter(|b| !b.is_empty()).map(|b| b.to_vec()).collect();
-        Box::pin(async move { if append { handle.append_write_vectored(offset, data).await } else { handle.write_vectored_at(offset, data).await.map(|n| (n, offset.saturating_add(n as u64))) } })
-      },
-    )
+    self.get_mut().poll_write_slices(cx, bufs)
   }
   fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     self.get_mut().poll_unit(cx, false)
@@ -301,28 +348,50 @@ impl AsyncWrite for OpenedFile {
 }
 impl AsyncSeek for OpenedFile {
   fn poll_seek(self: Pin<&mut Self>, cx: &mut Context<'_>, pos: SeekFrom) -> Poll<io::Result<u64>> {
+    self.get_mut().poll_seek_inner(cx, pos)
+  }
+}
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+impl tokio::io::AsyncRead for OpenedFile {
+  fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<io::Result<()>> {
+    let n = ready!(self.get_mut().poll_read_slice(cx, buf.initialize_unfilled()))?;
+    buf.advance(n);
+    Poll::Ready(Ok(()))
+  }
+}
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+impl tokio::io::AsyncWrite for OpenedFile {
+  fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    self.get_mut().poll_write_slice(cx, buf)
+  }
+  fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+    self.get_mut().poll_write_slices(cx, bufs)
+  }
+  fn is_write_vectored(&self) -> bool {
+    true
+  }
+  fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    self.get_mut().poll_unit(cx, false)
+  }
+  fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    self.get_mut().poll_unit(cx, true)
+  }
+}
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+impl tokio::io::AsyncSeek for OpenedFile {
+  fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
+    self.get_mut().pending_seek = Some(position);
+    Ok(())
+  }
+  fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
     let this = self.get_mut();
-    ready!(this.poll_drain_write(cx))?;
-    let next = match pos {
-      SeekFrom::Start(offset) => (*this.state_mut() = IoState::Idle, this.inner.active()?, offset).2,
-      SeekFrom::Current(delta) => (*this.state_mut() = IoState::Idle, this.inner.active()?, checked_seek(this.cursor, delta)?).2,
-      SeekFrom::End(delta) => {
-        let res = loop {
-          if let IoState::SeekEnd { delta: prev, fut } = this.state_mut()
-            && *prev == delta
-          {
-            break ready!(fut.as_mut().poll(cx));
-          }
-          *this.state_mut() = IoState::Idle;
-          let handle = this.inner.active()?;
-          *this.state_mut() = IoState::SeekEnd { delta, fut: Box::pin(async move { handle.stat().await }) };
-        };
-        *this.state_mut() = IoState::Idle;
-        checked_seek(res?.size, delta)?
-      }
+    let Some(pos) = this.pending_seek else {
+      ready!(this.poll_drain_write(cx))?;
+      return Poll::Ready(Ok(this.cursor));
     };
-    this.cursor = next;
-    Poll::Ready(Ok(next))
+    let res = ready!(this.poll_seek_inner(cx, pos));
+    this.pending_seek = None;
+    Poll::Ready(res)
   }
 }
 impl fmt::Debug for OpenedFile {

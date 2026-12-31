@@ -1,19 +1,31 @@
 //! Reference-counted OS watch table with O(1) exact lookups and O(depth + D) trie descendant reassertion.
 
 #[cfg(target_os = "linux")]
-use arc_swap::{ArcSwap, Cache};
+use crate::local::confinement::open_dir_nofollow;
+#[cfg(target_os = "linux")]
+use cordis_core::lock::{read, write};
 #[cfg(target_os = "linux")]
 use notify::event::{CreateKind, DataChange, Flag, MetadataKind};
 #[cfg(target_os = "linux")]
 use rustix::{
+  event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
   fd::OwnedFd,
   fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags},
   io::Errno,
 };
 #[cfg(target_os = "linux")]
-use std::{mem::MaybeUninit, os::unix::ffi::OsStrExt};
+use std::{mem::MaybeUninit, os::unix::ffi::OsStrExt, sync::RwLock};
 
 use super::*;
+
+static MAX_OS_WATCHES: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Sets an optional process-wide cap on Linux inotify watch descriptors managed by `LocalWatchHub`,
+/// returning the previous cap. Passing `None` restores the unbounded default.
+pub fn set_max_os_watches(limit: Option<usize>) -> Option<usize> {
+  let prev = MAX_OS_WATCHES.swap(limit.unwrap_or(usize::MAX), Ordering::AcqRel);
+  (prev != usize::MAX).then_some(prev)
+}
 
 #[cfg(target_os = "linux")]
 const LINUX_WATCH_FLAGS: WatchFlags = WatchFlags::ATTRIB
@@ -68,117 +80,147 @@ const MAX_PENDING_RENAMES: usize = 64;
 
 #[cfg(target_os = "linux")]
 fn run_linux_inotify_reader(
-  fd: Arc<OwnedFd>, wd_to_path: Arc<ArcSwap<WdMap>>, tx: mpsc::SyncSender<HubMsg>, overflow_flag: Arc<AtomicBool>, overflow_state: Arc<Mutex<OverflowState>>, shutdown: Arc<AtomicBool>,
+  fd: Arc<OwnedFd>, wake_fd: Arc<OwnedFd>, wd_to_path: Arc<RwLock<WdMap>>, tx: mpsc::SyncSender<HubMsg>, overflow_flag: Arc<AtomicBool>, overflow_state: Arc<Mutex<OverflowState>>,
+  shutdown: Arc<AtomicBool>,
 ) {
   let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
-  let mut reader = inotify::Reader::new(&*fd, &mut buf);
-  let mut wd_cache = Cache::new(wd_to_path);
   let mut pending_renames: VecDeque<(u32, PathBuf)> = VecDeque::new();
-  while !shutdown.load(Ordering::Acquire) {
-    let ev = match reader.next() {
-      Ok(ev) => ev,
-      Err(Errno::INTR) => continue,
-      Err(e) => {
-        if !shutdown.load(Ordering::Acquire) {
-          send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, Err(errno_to_notify(e, None)));
-        }
-        break;
+  'outer: while !shutdown.load(Ordering::Acquire) {
+    let mut reader = inotify::Reader::new(&*fd, &mut buf);
+    loop {
+      if shutdown.load(Ordering::Acquire) {
+        break 'outer;
       }
-    };
+      let ev = match reader.next() {
+        Ok(ev) => ev,
+        Err(Errno::INTR) => continue,
+        Err(Errno::AGAIN) => break,
+        Err(e) => {
+          if !shutdown.load(Ordering::Acquire) {
+            send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, Err(errno_to_notify(e, None)));
+          }
+          break 'outer;
+        }
+      };
+      if shutdown.load(Ordering::Acquire) {
+        break 'outer;
+      }
+      let flags = ev.events();
+      if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
+        send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
+        continue;
+      }
+      if flags.contains(ReadFlags::IGNORED) {
+        continue;
+      }
+      let mut rem = flags & LINUX_EMIT_FLAGS;
+      if rem.is_empty() {
+        continue;
+      }
+      let mut path = {
+        let Some(base) = read(&wd_to_path).get(&ev.wd()).cloned() else { continue };
+        Some(match ev.file_name() {
+          Some(name) => {
+            let name_bytes = name.to_bytes();
+            let mut pb = PathBuf::with_capacity(base.as_os_str().len() + 1 + name_bytes.len());
+            pb.push(base.as_ref());
+            pb.push(OsStr::from_bytes(name_bytes));
+            pb
+          }
+          None => base.to_path_buf(),
+        })
+      };
+      let is_dir = flags.contains(ReadFlags::ISDIR);
+      let emit = |event: Event| send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, Ok(event));
+      let mut take_path = |more: bool| if more { path.as_ref().cloned() } else { path.take() };
+      if rem.contains(ReadFlags::MOVED_FROM) {
+        rem.remove(ReadFlags::MOVED_FROM | ReadFlags::MOVED_TO);
+        let cookie = ev.cookie();
+        if cookie != 0
+          && let Some(p) = take_path(true)
+        {
+          if let Some(pos) = pending_renames.iter().position(|(c, _)| *c == cookie) {
+            pending_renames.remove(pos);
+          } else if pending_renames.len() >= MAX_PENDING_RENAMES {
+            pending_renames.pop_front();
+          }
+          pending_renames.push_back((cookie, p));
+        }
+        if let Some(p) = take_path(!rem.is_empty()) {
+          emit(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(p));
+        }
+      } else if rem.contains(ReadFlags::MOVED_TO) {
+        rem.remove(ReadFlags::MOVED_TO);
+        let cookie = ev.cookie();
+        let paired = (cookie != 0).then(|| pending_renames.iter().position(|(c, _)| *c == cookie).and_then(|pos| pending_renames.remove(pos))).flatten();
+        if let Some((_, from_path)) = paired {
+          if let Some(p) = take_path(!rem.is_empty()) {
+            emit(Event::new(EventKind::Modify(MK::Name(RM::Both))).add_path(from_path).add_path(p));
+          }
+        } else if let Some(p) = take_path(!rem.is_empty()) {
+          emit(Event::new(EventKind::Modify(MK::Name(RM::To))).add_path(p));
+        }
+      }
+      if rem.contains(ReadFlags::MOVE_SELF) {
+        rem.remove(ReadFlags::MOVE_SELF);
+        if let Some(p) = take_path(!rem.is_empty()) {
+          emit(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(p));
+        }
+      }
+      if rem.contains(ReadFlags::CREATE) {
+        rem.remove(ReadFlags::CREATE);
+        if let Some(p) = take_path(!rem.is_empty()) {
+          emit(Event::new(EventKind::Create(if is_dir { CreateKind::Folder } else { CreateKind::File })).add_path(p));
+        }
+      }
+      if rem.contains(ReadFlags::DELETE) {
+        rem.remove(ReadFlags::DELETE);
+        if let Some(p) = take_path(!rem.is_empty()) {
+          emit(Event::new(EventKind::Remove(if is_dir { RK::Folder } else { RK::File })).add_path(p));
+        }
+      }
+      if rem.contains(ReadFlags::DELETE_SELF) {
+        rem.remove(ReadFlags::DELETE_SELF);
+        if let Some(p) = take_path(!rem.is_empty()) {
+          emit(Event::new(EventKind::Remove(RK::Folder)).add_path(p));
+        }
+      }
+      if rem.contains(ReadFlags::MODIFY) {
+        rem.remove(ReadFlags::MODIFY);
+        if let Some(p) = take_path(!rem.is_empty()) {
+          emit(Event::new(EventKind::Modify(MK::Data(DataChange::Any))).add_path(p));
+        }
+      }
+      if rem.contains(ReadFlags::ATTRIB) {
+        rem.remove(ReadFlags::ATTRIB);
+        if let Some(p) = take_path(false) {
+          emit(Event::new(EventKind::Modify(MK::Metadata(MetadataKind::Any))).add_path(p));
+        }
+      }
+    }
     if shutdown.load(Ordering::Acquire) {
       break;
     }
-    let flags = ev.events();
-    if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
-      send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
-      continue;
-    }
-    if flags.contains(ReadFlags::IGNORED) {
-      continue;
-    }
-    let mut rem = flags & LINUX_EMIT_FLAGS;
-    if rem.is_empty() {
-      continue;
-    }
-    let mut path = {
-      let map = wd_cache.load();
-      let Some(base) = map.get(&ev.wd()) else { continue };
-      Some(match ev.file_name() {
-        Some(name) => {
-          let name_bytes = name.to_bytes();
-          let mut pb = PathBuf::with_capacity(base.as_os_str().len() + 1 + name_bytes.len());
-          pb.push(base.as_ref());
-          pb.push(OsStr::from_bytes(name_bytes));
-          pb
+    loop {
+      let mut fds = [PollFd::new(&*fd, PollFlags::IN), PollFd::new(&*wake_fd, PollFlags::IN)];
+      match poll(&mut fds, None) {
+        Ok(_) => {
+          if fds[1].revents().contains(PollFlags::IN) || shutdown.load(Ordering::Acquire) {
+            break 'outer;
+          }
+          break;
         }
-        None => base.to_path_buf(),
-      })
-    };
-    let is_dir = flags.contains(ReadFlags::ISDIR);
-    let emit = |event: Event| send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, Ok(event));
-    let mut take_path = |more: bool| if more { path.as_ref().cloned() } else { path.take() };
-    if rem.contains(ReadFlags::MOVED_FROM) {
-      rem.remove(ReadFlags::MOVED_FROM | ReadFlags::MOVED_TO);
-      let cookie = ev.cookie();
-      if cookie != 0
-        && let Some(p) = take_path(true)
-      {
-        if let Some(pos) = pending_renames.iter().position(|(c, _)| *c == cookie) {
-          pending_renames.remove(pos);
-        } else if pending_renames.len() >= MAX_PENDING_RENAMES {
-          pending_renames.pop_front();
+        Err(Errno::INTR) => {
+          if shutdown.load(Ordering::Acquire) {
+            break 'outer;
+          }
         }
-        pending_renames.push_back((cookie, p));
-      }
-      if let Some(p) = take_path(!rem.is_empty()) {
-        emit(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(p));
-      }
-    } else if rem.contains(ReadFlags::MOVED_TO) {
-      rem.remove(ReadFlags::MOVED_TO);
-      let cookie = ev.cookie();
-      let paired = (cookie != 0).then(|| pending_renames.iter().position(|(c, _)| *c == cookie).and_then(|pos| pending_renames.remove(pos))).flatten();
-      if let Some((_, from_path)) = paired {
-        if let Some(p) = take_path(!rem.is_empty()) {
-          emit(Event::new(EventKind::Modify(MK::Name(RM::Both))).add_path(from_path).add_path(p));
+        Err(e) => {
+          if !shutdown.load(Ordering::Acquire) {
+            send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, Err(errno_to_notify(e, None)));
+          }
+          break 'outer;
         }
-      } else if let Some(p) = take_path(!rem.is_empty()) {
-        emit(Event::new(EventKind::Modify(MK::Name(RM::To))).add_path(p));
-      }
-    }
-    if rem.contains(ReadFlags::MOVE_SELF) {
-      rem.remove(ReadFlags::MOVE_SELF);
-      if let Some(p) = take_path(!rem.is_empty()) {
-        emit(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(p));
-      }
-    }
-    if rem.contains(ReadFlags::CREATE) {
-      rem.remove(ReadFlags::CREATE);
-      if let Some(p) = take_path(!rem.is_empty()) {
-        emit(Event::new(EventKind::Create(if is_dir { CreateKind::Folder } else { CreateKind::File })).add_path(p));
-      }
-    }
-    if rem.contains(ReadFlags::DELETE) {
-      rem.remove(ReadFlags::DELETE);
-      if let Some(p) = take_path(!rem.is_empty()) {
-        emit(Event::new(EventKind::Remove(if is_dir { RK::Folder } else { RK::File })).add_path(p));
-      }
-    }
-    if rem.contains(ReadFlags::DELETE_SELF) {
-      rem.remove(ReadFlags::DELETE_SELF);
-      if let Some(p) = take_path(!rem.is_empty()) {
-        emit(Event::new(EventKind::Remove(RK::Folder)).add_path(p));
-      }
-    }
-    if rem.contains(ReadFlags::MODIFY) {
-      rem.remove(ReadFlags::MODIFY);
-      if let Some(p) = take_path(!rem.is_empty()) {
-        emit(Event::new(EventKind::Modify(MK::Data(DataChange::Any))).add_path(p));
-      }
-    }
-    if rem.contains(ReadFlags::ATTRIB) {
-      rem.remove(ReadFlags::ATTRIB);
-      if let Some(p) = take_path(false) {
-        emit(Event::new(EventKind::Modify(MK::Metadata(MetadataKind::Any))).add_path(p));
       }
     }
   }
@@ -279,6 +321,23 @@ impl PathTrie {
     false
   }
 
+  #[cfg(target_os = "linux")]
+  fn recursive_root_for(&self, path: &Path) -> Option<PathBuf> {
+    let mut cur = 0usize;
+    let mut found = None;
+    for comp in path.components() {
+      if let Some((p, true)) = &self.nodes[cur].watch {
+        found = Some(p.clone());
+      }
+      let Some(&next) = self.nodes[cur].children.get(comp.as_os_str()) else { break };
+      cur = next;
+    }
+    if let Some((p, true)) = &self.nodes[cur].watch {
+      found = Some(p.clone());
+    }
+    found
+  }
+
   #[cfg(not(target_os = "linux"))]
   fn maximal_descendants(&self, root: &Path, out: &mut Vec<(PathBuf, bool)>) {
     let mut cur = 0usize;
@@ -306,11 +365,9 @@ pub(super) struct OsWatchTable {
   #[cfg(target_os = "linux")]
   fd: Arc<OwnedFd>,
   #[cfg(target_os = "linux")]
-  wd_to_path: Arc<ArcSwap<WdMap>>,
+  wake_fd: Arc<OwnedFd>,
   #[cfg(target_os = "linux")]
-  wd_map: WdMap,
-  #[cfg(target_os = "linux")]
-  wd_dirty: bool,
+  wd_to_path: Arc<RwLock<WdMap>>,
   #[cfg(target_os = "linux")]
   shutdown: Arc<AtomicBool>,
   watches: FastHashMap<PathBuf, OsWatchRef>,
@@ -323,6 +380,8 @@ pub(super) struct OsWatchTable {
   batch_watch_budget: usize,
   #[cfg(target_os = "linux")]
   pending_unwatch: VecDeque<(PathBuf, i32)>,
+  #[cfg(target_os = "linux")]
+  nospc_paths: Vec<PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
@@ -330,22 +389,14 @@ impl Drop for OsWatchTable {
   fn drop(&mut self) {
     self.shutdown.store(true, Ordering::Release);
     self.pending_watch.clear();
-    let mut woke = false;
     for (_, wd) in std::mem::take(&mut self.os_dirs) {
-      if inotify::remove_watch(&*self.fd, wd).is_ok() {
-        woke = true;
-      }
-    }
-    for (_, wd) in self.pending_unwatch.drain(..) {
-      if inotify::remove_watch(&*self.fd, wd).is_ok() {
-        woke = true;
-      }
-    }
-    if !woke && let Ok(wd) = inotify::add_watch(&*self.fd, "/", WatchFlags::ATTRIB) {
       let _ = inotify::remove_watch(&*self.fd, wd);
     }
-    self.wd_map.clear();
-    self.publish_wd_map();
+    for (_, wd) in self.pending_unwatch.drain(..) {
+      let _ = inotify::remove_watch(&*self.fd, wd);
+    }
+    write(&self.wd_to_path).clear();
+    let _ = rustix::io::write(&*self.wake_fd, &1u64.to_ne_bytes());
   }
 }
 
@@ -353,15 +404,15 @@ impl OsWatchTable {
   pub(super) fn start(tx: mpsc::SyncSender<HubMsg>, overflow_flag: Arc<AtomicBool>, overflow_state: Arc<Mutex<OverflowState>>, shutdown: Arc<AtomicBool>) -> notify::Result<Self> {
     #[cfg(target_os = "linux")]
     {
-      let fd = Arc::new(inotify::init(CreateFlags::CLOEXEC).map_err(|e| errno_to_notify(e, None))?);
-      let wd_to_path = Arc::new(ArcSwap::from_pointee(FastHashMap::default()));
-      let (r_fd, r_map, r_sh) = (Arc::clone(&fd), Arc::clone(&wd_to_path), Arc::clone(&shutdown));
-      std::thread::Builder::new().name("cordis-fs-inotify".into()).spawn(move || run_linux_inotify_reader(r_fd, r_map, tx, overflow_flag, overflow_state, r_sh)).map_err(notify::Error::io)?;
+      let fd = Arc::new(inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map_err(|e| errno_to_notify(e, None))?);
+      let wake_fd = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).map_err(|e| errno_to_notify(e, None))?);
+      let wd_to_path = Arc::new(RwLock::new(FastHashMap::default()));
+      let (r_fd, r_wake, r_map, r_sh) = (Arc::clone(&fd), Arc::clone(&wake_fd), Arc::clone(&wd_to_path), Arc::clone(&shutdown));
+      std::thread::Builder::new().name("cordis-fs-inotify".into()).spawn(move || run_linux_inotify_reader(r_fd, r_wake, r_map, tx, overflow_flag, overflow_state, r_sh)).map_err(notify::Error::io)?;
       Ok(Self {
         fd,
+        wake_fd,
         wd_to_path,
-        wd_map: FastHashMap::default(),
-        wd_dirty: false,
         shutdown,
         watches: FastHashMap::default(),
         trie: PathTrie::new(),
@@ -369,6 +420,7 @@ impl OsWatchTable {
         pending_watch: VecDeque::new(),
         batch_watch_budget: WATCH_SLICE_DIRS,
         pending_unwatch: VecDeque::new(),
+        nospc_paths: Vec::new(),
       })
     }
     #[cfg(not(target_os = "linux"))]
@@ -395,17 +447,46 @@ impl OsWatchTable {
     }
   }
 
-  #[cfg(target_os = "linux")]
-  fn publish_wd_map(&mut self) {
-    self.wd_to_path.store(Arc::new(self.wd_map.clone()));
-    self.wd_dirty = false;
+  pub(super) fn take_nospc_paths(&mut self) -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+      std::mem::take(&mut self.nospc_paths)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+      Vec::new()
+    }
   }
 
-  pub(super) fn flush_wd_map(&mut self) {
-    #[cfg(target_os = "linux")]
-    if self.wd_dirty {
-      self.publish_wd_map();
+  #[cfg(target_os = "linux")]
+  fn add_watch_linux(&self, path: &Path) -> Result<i32, Errno> {
+    let wd = inotify::add_watch(&*self.fd, path, LINUX_WATCH_FLAGS)?;
+    let cap = MAX_OS_WATCHES.load(Ordering::Acquire);
+    if cap < usize::MAX {
+      let map = read(&self.wd_to_path);
+      if !map.contains_key(&wd) && map.len() >= cap {
+        drop(map);
+        let _ = inotify::remove_watch(&*self.fd, wd);
+        return Err(Errno::NOSPC);
+      }
     }
+    Ok(wd)
+  }
+
+  #[cfg(target_os = "linux")]
+  fn register_watch_linux(&mut self, path: PathBuf) -> Result<(i32, Option<Arc<Path>>), Errno> {
+    let wd = self.add_watch_linux(&path)?;
+    let old_wd = self.os_dirs.insert(path.clone(), wd);
+    let mut map = write(&self.wd_to_path);
+    if let Some(prev_wd) = old_wd
+      && prev_wd != wd
+      && map.get(&prev_wd).is_some_and(|cur| cur.as_ref() == path.as_path())
+    {
+      map.remove(&prev_wd);
+      let _ = inotify::remove_watch(&*self.fd, prev_wd);
+    }
+    let prev_path = map.insert(wd, Arc::from(path.as_path()));
+    Ok((wd, prev_path))
   }
 
   pub(super) fn reset_watch_budget(&mut self, budget: usize) {
@@ -432,21 +513,18 @@ impl OsWatchTable {
     #[cfg(target_os = "linux")]
     {
       let mut to_scan = Vec::with_capacity(budget.min(self.pending_watch.len()));
-      let mut changed = false;
       while to_scan.len() < budget {
         let Some(dir) = self.pending_watch.pop_front() else { break };
         if !self.is_covered_recursive(&dir) {
           continue;
         }
         if !self.os_dirs.contains_key(&dir) {
-          match inotify::add_watch(&*self.fd, &dir, LINUX_WATCH_FLAGS) {
-            Ok(wd) => {
-              self.os_dirs.insert(dir.clone(), wd);
-              self.wd_map.insert(wd, Arc::from(dir.as_path()));
-              changed = true;
-            }
+          match self.register_watch_linux(dir.clone()) {
+            Ok(_) => {}
             Err(Errno::NOSPC) => {
-              self.pending_watch.clear();
+              let drop_prefix = self.trie.recursive_root_for(&dir).unwrap_or_else(|| dir.clone());
+              self.pending_watch.retain(|p| !p.starts_with(&drop_prefix));
+              self.nospc_paths.push(dir);
               break;
             }
             Err(_) => continue,
@@ -454,18 +532,15 @@ impl OsWatchTable {
         }
         to_scan.push(dir);
       }
-      // Publish before read_dir so any child created after read_dir sees its parent wd in wd_to_path.
-      if changed || self.wd_dirty {
-        self.publish_wd_map();
-      }
       let stepped = to_scan.len();
       for dir in to_scan {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(dir_cap) = open_dir_nofollow(&dir) else { continue };
+        let Ok(rd) = dir_cap.entries() else { continue };
         for entry in rd.flatten() {
           if !entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) {
             continue;
           }
-          let child = entry.path();
+          let child = dir.join(entry.file_name());
           if !self.watches.get(&child).is_some_and(|rc| rc.recursive > 0) || !self.os_dirs.contains_key(&child) {
             self.pending_watch.push_back(child);
           }
@@ -508,17 +583,13 @@ impl OsWatchTable {
   pub(super) fn step_unwatch(&mut self, budget: usize) {
     #[cfg(target_os = "linux")]
     {
-      let mut changed = false;
+      let mut map = write(&self.wd_to_path);
       for _ in 0..budget {
         let Some((p, wd)) = self.pending_unwatch.pop_front() else { break };
-        if !self.os_dirs.contains_key(&p) && self.wd_map.get(&wd).is_some_and(|cur| cur.as_ref() == p.as_path()) {
+        if !self.os_dirs.contains_key(&p) && map.get(&wd).is_some_and(|cur| cur.as_ref() == p.as_path()) {
           let _ = inotify::remove_watch(&*self.fd, wd);
-          self.wd_map.remove(&wd);
-          changed = true;
+          map.remove(&wd);
         }
-      }
-      if changed {
-        self.publish_wd_map();
       }
     }
     #[cfg(not(target_os = "linux"))]
@@ -535,20 +606,18 @@ impl OsWatchTable {
     if self.os_dirs.contains_key(path) {
       return Ok(());
     }
-    let wd = inotify::add_watch(&*self.fd, path, LINUX_WATCH_FLAGS).map_err(|e| errno_to_notify(e, Some(path)))?;
-    let pb = path.to_path_buf();
-    self.os_dirs.insert(pb.clone(), wd);
-    self.wd_map.insert(wd, Arc::from(pb));
-    self.publish_wd_map();
-    Ok(())
+    self.register_watch_linux(path.to_path_buf()).map(|_| ()).map_err(|e| errno_to_notify(e, Some(path)))
   }
 
   #[cfg(target_os = "linux")]
-  fn rollback_linux_added(&mut self, added: Vec<(PathBuf, i32)>) {
-    let mut removed: FastHashSet<i32> = FastHashSet::default();
-    for (p, wd) in added {
+  fn rollback_linux_added(&mut self, added: Vec<(PathBuf, i32, Option<Arc<Path>>)>) {
+    let mut map = write(&self.wd_to_path);
+    for (p, wd, prev) in added.into_iter().rev() {
       self.os_dirs.remove(&p);
-      if !self.wd_map.contains_key(&wd) && removed.insert(wd) {
+      if let Some(old) = prev {
+        map.insert(wd, old);
+      } else {
+        map.remove(&wd);
         let _ = inotify::remove_watch(&*self.fd, wd);
       }
     }
@@ -556,29 +625,29 @@ impl OsWatchTable {
 
   #[cfg(target_os = "linux")]
   fn watch_tree_linux(&mut self, root: &Path) -> notify::Result<()> {
-    let mut added: Vec<(PathBuf, i32)> = Vec::new();
+    let mut added: Vec<(PathBuf, i32, Option<Arc<Path>>)> = Vec::new();
+    let _ = open_dir_nofollow(root).map_err(|e| {
+      if e.kind() == std::io::ErrorKind::NotFound { notify::Error::new(notify::ErrorKind::PathNotFound).add_path(root.to_path_buf()) } else { notify::Error::io(e).add_path(root.to_path_buf()) }
+    })?;
     if !self.os_dirs.contains_key(root) {
-      let wd = inotify::add_watch(&*self.fd, root, LINUX_WATCH_FLAGS).map_err(|e| errno_to_notify(e, Some(root)))?;
       let pb = root.to_path_buf();
-      self.os_dirs.insert(pb.clone(), wd);
-      added.push((pb, wd));
+      let (wd, prev) = self.register_watch_linux(pb.clone()).map_err(|e| errno_to_notify(e, Some(root)))?;
+      added.push((pb, wd, prev));
     }
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     let mut seeded: Vec<bool> = Vec::new();
     while let Some(dir) = stack.pop() {
-      let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+      let Ok(dir_cap) = open_dir_nofollow(&dir) else { continue };
+      let Ok(rd) = dir_cap.entries() else { continue };
       for entry in rd.flatten() {
         if !entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) {
           continue;
         }
-        let child = entry.path();
+        let child = dir.join(entry.file_name());
         let was_watched = self.os_dirs.contains_key(&child);
         if !was_watched {
-          match inotify::add_watch(&*self.fd, &child, LINUX_WATCH_FLAGS) {
-            Ok(wd) => {
-              self.os_dirs.insert(child.clone(), wd);
-              added.push((child.clone(), wd));
-            }
+          match self.register_watch_linux(child.clone()) {
+            Ok((wd, prev)) => added.push((child.clone(), wd, prev)),
             Err(Errno::NOSPC) => {
               self.rollback_linux_added(added);
               return Err(errno_to_notify(Errno::NOSPC, Some(&child)));
@@ -598,15 +667,9 @@ impl OsWatchTable {
             }
             seeded[idx] = true;
             let p = self.pending_watch[idx].clone();
-            if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
-              continue;
-            }
             if !self.os_dirs.contains_key(&p) {
-              match inotify::add_watch(&*self.fd, &p, LINUX_WATCH_FLAGS) {
-                Ok(wd) => {
-                  self.os_dirs.insert(p.clone(), wd);
-                  added.push((p.clone(), wd));
-                }
+              match self.register_watch_linux(p.clone()) {
+                Ok((wd, prev)) => added.push((p.clone(), wd, prev)),
                 Err(Errno::NOSPC) => {
                   self.rollback_linux_added(added);
                   return Err(errno_to_notify(Errno::NOSPC, Some(&p)));
@@ -618,12 +681,6 @@ impl OsWatchTable {
           }
         }
       }
-    }
-    if !added.is_empty() {
-      for (p, wd) in added {
-        self.wd_map.insert(wd, Arc::from(p));
-      }
-      self.publish_wd_map();
     }
     Ok(())
   }
@@ -659,12 +716,12 @@ impl OsWatchTable {
     if keys.is_empty() {
       return;
     }
+    let mut map = write(&self.wd_to_path);
     for (p, wd) in keys {
       self.os_dirs.remove(&p);
-      if self.wd_map.get(&wd).is_some_and(|cur| cur.as_ref() == p.as_path()) {
+      if map.get(&wd).is_some_and(|cur| cur.as_ref() == p.as_path()) {
         let _ = inotify::remove_watch(&*self.fd, wd);
-        self.wd_map.remove(&wd);
-        self.wd_dirty = true;
+        map.remove(&wd);
       }
     }
   }
@@ -717,9 +774,27 @@ impl OsWatchTable {
     Ok(())
   }
 
+  #[cfg(target_os = "linux")]
+  fn restore_linux_watch_if_stale(&mut self, root: &Path, want_rec: bool) -> notify::Result<()> {
+    if let Some(&old_wd) = self.os_dirs.get(root) {
+      let wd = self.add_watch_linux(root).map_err(|e| errno_to_notify(e, Some(root)))?;
+      if wd == old_wd {
+        return Ok(());
+      }
+      self.forget_linux_subtree(root);
+    }
+    if want_rec {
+      self.watch_tree_linux(root)?;
+      self.pending_watch.retain(|p| !p.starts_with(root));
+      Ok(())
+    } else {
+      self.watch_single_linux(root)
+    }
+  }
+
   pub(super) fn add(&mut self, root: &Path, recursive: bool) -> notify::Result<()> {
     let covered = self.trie.has_recursive_ancestor(root);
-    if let Some(needs_upgrade) = self.watches.get(root).map(|rc| recursive && rc.recursive == 0) {
+    if let Some((needs_upgrade, _want_rec)) = self.watches.get(root).map(|rc| (recursive && rc.recursive == 0, recursive || rc.recursive > 0)) {
       if needs_upgrade {
         #[cfg(target_os = "linux")]
         self.ensure_linux_tree_watch(root, covered)?;
@@ -728,6 +803,9 @@ impl OsWatchTable {
           self.nw.watch(root, RecursiveMode::Recursive)?;
         }
         self.trie.set_recursive(root, true);
+      } else {
+        #[cfg(target_os = "linux")]
+        self.restore_linux_watch_if_stale(root, _want_rec)?;
       }
       if let Some(rc) = self.watches.get_mut(root) {
         if recursive {
@@ -797,12 +875,12 @@ impl OsWatchTable {
         }
         #[cfg(target_os = "linux")]
         {
-          if let Some(wd) = self.os_dirs.remove(root)
-            && self.wd_map.get(&wd).is_some_and(|cur| cur.as_ref() == root)
-          {
-            let _ = inotify::remove_watch(&*self.fd, wd);
-            self.wd_map.remove(&wd);
-            self.publish_wd_map();
+          if let Some(wd) = self.os_dirs.remove(root) {
+            let mut map = write(&self.wd_to_path);
+            if map.get(&wd).is_some_and(|cur| cur.as_ref() == root) {
+              let _ = inotify::remove_watch(&*self.fd, wd);
+              map.remove(&wd);
+            }
           }
           if recursive {
             self.queue_prune_linux(root);

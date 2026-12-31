@@ -792,3 +792,36 @@ fn bench_linux_sibling_latency_under_500_dir_subtree() {
   tree_w.dispose();
   let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-fs --bench fs_perf bench_copy_tree -- --ignored --nocapture --test-threads=1"]
+fn bench_copy_tree() {
+  use cordis_fs::CopyOptions;
+
+  let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("rt");
+  let base = PathBuf::from(format!("/tmp/cordis-fs-copy-bench-{}", std::process::id()));
+  let src = base.join("src");
+  setup_tree(&src);
+
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).expect("mount");
+  let src_url = Url::from_directory_path(&src).expect("src url");
+
+  let mut samples = Vec::with_capacity(7);
+  for iter in 0..9usize {
+    let dst = base.join(format!("dst_{iter}"));
+    let _ = std::fs::remove_dir_all(&dst);
+    let dst_url = Url::from_directory_path(&dst).expect("dst url");
+    let t0 = Instant::now();
+    let bytes = rt.block_on(fs.copy_with(&src_url, &dst_url, CopyOptions { recursive: true, ..CopyOptions::default() })).expect("copy_tree");
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(bytes, 13_000);
+    if iter >= 2 {
+      samples.push(elapsed_ms);
+    }
+    let _ = std::fs::remove_dir_all(&dst);
+  }
+  samples.sort_by(f64::total_cmp);
+  println!("copy_tree_1000f_55d_ms: median={:.3} min={:.3}", samples[samples.len() / 2], samples[0]);
+  let _ = std::fs::remove_dir_all(&base);
+}
