@@ -172,7 +172,7 @@ pub enum SchemaKind {
   },
 }
 pub struct SchemaType {
-  pub(super) kind: SchemaKind,
+  kind: SchemaKind,
   pub(crate) compiled: OnceLock<Box<CompiledSchema>>,
 }
 impl SchemaType {

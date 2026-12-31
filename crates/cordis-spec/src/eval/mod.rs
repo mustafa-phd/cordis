@@ -446,11 +446,35 @@ struct CompiledStrRule {
   ends_with: Option<Span>,
   contains: Option<Span>,
 }
+#[derive(Debug, Clone, Copy)]
+struct CompiledNumber {
+  min: f64,
+  max: f64,
+  flags: u8,
+  mult: u32,
+}
+#[derive(Debug, Clone, Copy)]
+struct CompiledUnion {
+  variants: Span,
+  exclusive: bool,
+  all_mask: u8,
+  unique_by_kind: [u32; 6],
+  tag_idx: u32,
+}
+#[derive(Debug, Clone, Copy)]
+struct CompiledTuple {
+  prefix: Span,
+  rest: u32,
+  min_items: usize,
+  max_items: usize,
+  unique_items: bool,
+  contains: u32,
+}
 #[derive(Debug, Clone, Default)]
 pub struct CompiledSchema {
   nodes: Vec<CompiledNode>,
   has_defaults: Vec<bool>,
-  numbers: Vec<(f64, f64, u8, u32)>,
+  numbers: Vec<CompiledNumber>,
   mults: Vec<CompiledMult>,
   integers: Vec<(i64, i64, Option<i64>)>,
   objects: Vec<CompiledObject>,
@@ -458,14 +482,14 @@ pub struct CompiledSchema {
   bitmasks: Vec<u64>,
   fields: Vec<CompiledField>,
   defaults: Vec<(u32, ConfigValue, u8)>,
-  unions: Vec<(Span, bool, u8, [u32; 6], u32)>,
+  unions: Vec<CompiledUnion>,
   union_tags: Vec<(Span, u64, CompiledStrSet)>,
   variants: Vec<(u32, u8)>,
   str_enums: Vec<CompiledStrSet>,
   str_rules: Vec<CompiledStrRule>,
   vals: Vec<ConfigValue>,
   enums: Vec<CompiledEnum>,
-  tuples: Vec<(Span, u32, usize, usize, bool, u32)>,
+  tuples: Vec<CompiledTuple>,
   strings: String,
   str_spans: Vec<Span>,
   dep_reqs: Vec<(Span, Span)>,

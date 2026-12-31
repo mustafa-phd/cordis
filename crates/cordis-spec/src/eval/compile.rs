@@ -93,7 +93,7 @@ impl CompiledSchema {
   fn kind_mask_child(&self, u: usize, idx: usize) -> Option<u32> {
     match self.nodes[u] {
       CompiledNode::Ref(t) | CompiledNode::Optional(t) | CompiledNode::Not(t) => (idx == 0).then_some(t),
-      CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].0).get(idx).map(|&(v, _)| v),
+      CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].variants).get(idx).map(|&(v, _)| v),
       CompiledNode::AllOf(vspan) => self.variant_slice(vspan).get(idx).map(|&(v, _)| v),
       CompiledNode::Conditional(ci) => {
         let (ic, tc, ec) = self.conditionals[ci as usize];
@@ -111,7 +111,7 @@ impl CompiledSchema {
       CompiledNode::Object(..) => 32,
       CompiledNode::Optional(inner) => 1 | masks[inner as usize],
       CompiledNode::Ref(t) => masks[t as usize],
-      CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].0).iter().fold(0u8, |a, &(v, _)| a | masks[v as usize]),
+      CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].variants).iter().fold(0u8, |a, &(v, _)| a | masks[v as usize]),
       CompiledNode::AllOf(vspan) => {
         let (kind, fatal) = self.variant_slice(vspan).iter().fold((63u8, 0u8), |(k, f), &(v, _)| (k & masks[v as usize], f | (masks[v as usize] & MASK_FATAL)));
         kind | fatal
@@ -128,7 +128,7 @@ impl CompiledSchema {
     }
   }
   fn compute_union_kind_masks(&mut self, has_refs: bool) {
-    if self.unions.iter().all(|u| u.4 != NO_IDX) {
+    if self.unions.iter().all(|u| u.tag_idx != NO_IDX) {
       return;
     }
     let n = self.nodes.len();
@@ -200,15 +200,16 @@ impl CompiledSchema {
       }
     }
     self.propagate_ancestors::<true, _>(&mut masks, |&m| (m & MASK_FATAL) != 0, |m| *m |= MASK_FATAL);
-    for u in self.unions.iter_mut().filter(|u| u.4 == NO_IDX) {
-      let (s, e, mut all, mut twice) = (u.0.0 as usize, u.0.1 as usize, 0u8, 0u8);
+    for u in self.unions.iter_mut().filter(|u| u.tag_idx == NO_IDX) {
+      let (s, e, mut all, mut twice) = (u.variants.0 as usize, u.variants.1 as usize, 0u8, 0u8);
       self.variants[s..e].iter_mut().for_each(|(v, vm)| {
         let m = masks[*v as usize];
         let m = if (m & MASK_FATAL) != 0 { 63 | MASK_FATAL } else { m };
         (*vm, twice, all) = (m, twice | (all & m), all | m);
       });
-      u.2 = all;
-      u.3 = std::array::from_fn(|k| (((all & !twice) & (1u8 << k)) != 0).then(|| self.variants[s..e].iter().find_map(|&(v, m)| ((m & (1u8 << k)) != 0).then_some(v))).flatten().unwrap_or(NO_IDX));
+      u.all_mask = all;
+      u.unique_by_kind =
+        std::array::from_fn(|k| (((all & !twice) & (1u8 << k)) != 0).then(|| self.variants[s..e].iter().find_map(|&(v, m)| ((m & (1u8 << k)) != 0).then_some(v))).flatten().unwrap_or(NO_IDX));
     }
   }
   fn for_each_child<const ALL: bool>(&self, i: usize, mut f: impl FnMut(u32)) {
@@ -226,14 +227,14 @@ impl CompiledSchema {
         emit(obj.addl);
         self.dep_schemas[obj.dep_schemas.0 as usize..obj.dep_schemas.1 as usize].iter().for_each(|&(_, cn)| emit(cn));
       }
-      CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].0).iter().for_each(|&(v, _)| emit(v)),
+      CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].variants).iter().for_each(|&(v, _)| emit(v)),
       CompiledNode::AllOf(vspan) => self.variant_slice(vspan).iter().for_each(|&(v, _)| emit(v)),
       CompiledNode::Tuple(tid) => {
-        let (prefix, rest, _, _, _, cidx) = self.tuples[tid as usize];
-        self.variant_slice(prefix).iter().for_each(|&(v, _)| emit(v));
-        emit(rest);
-        if ALL && cidx != NO_IDX {
-          emit(self.tuple_contains[cidx as usize].0);
+        let tuple = self.tuples[tid as usize];
+        self.variant_slice(tuple.prefix).iter().for_each(|&(v, _)| emit(v));
+        emit(tuple.rest);
+        if ALL && tuple.contains != NO_IDX {
+          emit(self.tuple_contains[tuple.contains as usize].0);
         }
       }
       CompiledNode::Conditional(ci) => {
@@ -312,7 +313,7 @@ impl CompiledSchema {
         };
         let ((lo, fl), (hi, fh)) = (pick(*min, *exclusive_min, NUM_MIN, NUM_EMIN, true), pick(*max, *exclusive_max, NUM_MAX, NUM_EMAX, false));
         let mult_idx = multiple_of.map_or(NO_IDX, |step| push_idx(&mut self.mults, CompiledMult::compile(step)));
-        (CompiledNode::Number(push_idx(&mut self.numbers, (lo, hi, u8::from(*integer) | fl | fh, mult_idx))), false)
+        (CompiledNode::Number(push_idx(&mut self.numbers, CompiledNumber { min: lo, max: hi, flags: u8::from(*integer) | fl | fh, mult: mult_idx })), false)
       }
       SchemaKind::Integer { min, max, exclusive_min, exclusive_max, multiple_of } => {
         let (a, b) = (min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX));
@@ -347,7 +348,13 @@ impl CompiledSchema {
       SchemaKind::Array { items, max_items, min_items, unique_items, contains, min_contains, max_contains } => {
         let (c, hd) = self.compile_node(items, depth + 1, defs, hr)?;
         let cidx = self.compile_contains(contains.as_deref(), *min_contains, *max_contains, depth, defs, hr)?;
-        (CompiledNode::Tuple(push_idx(&mut self.tuples, ((0, 0), c, min_items.unwrap_or(0), max_items.unwrap_or(usize::MAX), *unique_items, cidx))), hd)
+        (
+          CompiledNode::Tuple(push_idx(
+            &mut self.tuples,
+            CompiledTuple { prefix: (0, 0), rest: c, min_items: min_items.unwrap_or(0), max_items: max_items.unwrap_or(usize::MAX), unique_items: *unique_items, contains: cidx },
+          )),
+          hd,
+        )
       }
       SchemaKind::Optional { inner } => self.compile_node(inner, depth + 1, defs, hr).map(|(c, hd)| (CompiledNode::Optional(c), hd))?,
       SchemaKind::Map { values, min_properties, max_properties } => {
@@ -418,7 +425,13 @@ impl CompiledSchema {
         });
         let fm = if tag_idx != NO_IDX { 32 } else { 0 };
         let (vspan, any_def) = self.compile_variants(variants, depth + 1, fm, defs, hr)?;
-        (CompiledNode::Union(push_idx(&mut self.unions, (vspan, matches!(schema.kind(), SchemaKind::OneOf { .. }), fm, [NO_IDX; 6], tag_idx))), any_def)
+        (
+          CompiledNode::Union(push_idx(
+            &mut self.unions,
+            CompiledUnion { variants: vspan, exclusive: matches!(schema.kind(), SchemaKind::OneOf { .. }), all_mask: fm, unique_by_kind: [NO_IDX; 6], tag_idx },
+          )),
+          any_def,
+        )
       }
       SchemaKind::AllOf { variants } => self.compile_variants(variants, depth + 1, 63, defs, hr).map(|(v, hd)| (CompiledNode::AllOf(v), hd))?,
       SchemaKind::Tuple { prefix_items, rest, min_items, max_items, unique_items, contains, min_contains, max_contains } => {
@@ -427,7 +440,10 @@ impl CompiledSchema {
           .as_opt()
           .map_or(Some((NO_IDX, max)), |o| o.map_or(Some((NO_IDX, max.min(prefix_items.len()))), |s| self.compile_node(s, depth + 1, defs, hr).map(|(rn, rhd)| (any_def |= rhd, (rn, max)).1)))?;
         let cidx = self.compile_contains(contains.as_deref(), *min_contains, *max_contains, depth, defs, hr)?;
-        (CompiledNode::Tuple(push_idx(&mut self.tuples, (prefix, rest_node, min_items.unwrap_or(0), fmax, *unique_items, cidx))), any_def)
+        (
+          CompiledNode::Tuple(push_idx(&mut self.tuples, CompiledTuple { prefix, rest: rest_node, min_items: min_items.unwrap_or(0), max_items: fmax, unique_items: *unique_items, contains: cidx })),
+          any_def,
+        )
       }
       SchemaKind::Const(v) => (CompiledNode::Const(push_idx(&mut self.vals, v.clone())), false),
       SchemaKind::Enum(vals) => {
