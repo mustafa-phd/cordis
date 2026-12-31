@@ -234,7 +234,7 @@ impl Drop for PendingCancelCleanupGuard {
     self.evicted.then(|| self.state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel));
     self.sched.dec_running();
     self.sched.sync.active_drivers.fetch_sub(1, Ordering::AcqRel);
-    self.sched.prune_if_idle();
+    self.sched.schedule_reclaim_if_idle();
   }
 }
 
@@ -262,6 +262,7 @@ fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pending: P
   } else if let Some(jctx) = job_ctx {
     jctx.cancel();
     sched.sync.active_drivers.fetch_add(1, Ordering::AcqRel);
+    sched.sync.activity_gen.fetch_add(1, Ordering::AcqRel);
     let guard = PendingCancelCleanupGuard { sched: Arc::clone(sched), state, evicted };
     let cleanup = async move {
       let _guard = guard;
@@ -384,7 +385,7 @@ fn try_teardown_idle_driver(sched: &Arc<Scheduler>, shard: &Shard, guard: &mut D
       lock(&shard.inner).evict_ids(pending_ids, shard, evicted_batch);
       drop_evicted(Some(sched), None, std::mem::take(evicted_batch));
     }
-    sched.prune_if_idle();
+    sched.schedule_reclaim_if_idle();
     return true;
   }
   inner.notify_pending = false;

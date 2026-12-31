@@ -327,12 +327,13 @@ impl Drop for RepeatRunGuard {
       _ => {}
     }
     self.sched.sync.active_drivers.fetch_sub(1, Ordering::AcqRel);
-    self.sched.prune_if_idle();
+    self.sched.schedule_reclaim_if_idle();
   }
 }
 
 fn spawn_repeat_bg(sched: &Arc<Scheduler>, ctx: &Context, fut: impl Future<Output = ()> + Send + 'static) {
   sched.sync.active_drivers.fetch_add(1, Ordering::AcqRel);
+  sched.sync.activity_gen.fetch_add(1, Ordering::AcqRel);
   ctx.fiber().task(fut).ok().map(|tracked| sched.runtime.spawn(tracked));
 }
 

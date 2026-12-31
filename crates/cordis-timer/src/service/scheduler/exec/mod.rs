@@ -228,15 +228,20 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
   loop {
     let has_name = extra_opt.as_deref().and_then(|e| e.name.as_ref()).is_some();
     fiber_meta_opt.take_if(|(s, _)| s.sync.detached.load(Ordering::Acquire));
+    let now = Instant::now();
     let (sched_opt, shard) = if let Some((ms, _)) = &fiber_meta_opt {
+      ms.note_activity(now);
       (Some(Arc::clone(ms)), Arc::clone(&ms.shards[shard_idx]))
     } else if has_name {
       let s = get_or_create_scheduler_for(&handle);
+      s.note_activity(now);
       (Some(Arc::clone(&s)), Arc::clone(&s.shards[shard_idx]))
     } else {
-      (None, cached_scheduler(handle.id()).map_or_else(|| Arc::clone(&get_or_create_scheduler_for(&handle).shards[shard_idx]), |s| Arc::clone(&s.shards[shard_idx])))
+      let s = cached_scheduler(handle.id()).unwrap_or_else(|| get_or_create_scheduler_for(&handle));
+      s.note_activity(now);
+      (None, Arc::clone(&s.shards[shard_idx]))
     };
-    let (now, pending_ids, mut pending_evicted) = (Instant::now(), shard.take_pending_evictions(), Vec::new());
+    let (pending_ids, mut pending_evicted) = (shard.take_pending_evictions(), Vec::new());
     let now_ms = shard.clock.now_ms_at(now);
     let locked_res = 'locked: {
       let mut by_name_guard = has_name.then(|| sched_opt.as_ref().map(|s| lock(&s.sync.by_name))).flatten();
@@ -304,7 +309,7 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
       Ok(done) => done,
     };
     if needs_prune {
-      sched_opt.as_ref().cloned().or_else(|| shard.sched()).inspect(|s| s.prune_if_idle());
+      sched_opt.as_ref().cloned().or_else(|| shard.sched()).inspect(|s| s.schedule_reclaim_if_idle());
     } else {
       shard.maybe_wake(sched_opt.as_ref(), driver_gen, should_notify)
     }
