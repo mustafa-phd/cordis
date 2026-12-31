@@ -367,7 +367,8 @@ pub(in crate::service::scheduler) fn spawn_pending_repeat(sched: &Arc<Scheduler>
   spawn_repeat_bg(sched, &run.ctx, async move {
     let outcome = run_guarded_poll(&guard.sched, &guard.state, &task_ctx, run.timeout_at, run.job_ctx.as_ref(), run.start_gen, |cx| fut.as_mut().poll(cx)).await;
     drop(fut);
-    let (now, now_ms) = (Instant::now(), guard.sched.clock.now_ms_at(Instant::now()));
+    let now = Instant::now();
+    let now_ms = guard.sched.clock.now_ms_at(now);
     let disposition = eval_repeat_disposition(&task_ctx, &guard.state, run.label, run.run_number, (run.started_at, now), || now_ms, outcome);
     if let Some((dd, ct, rg)) = run.kind {
       finish_repeat_drained(&guard.sched, &guard.state, &FinishRepeatCtx { now, now_ms, resched_gen: rg, was_cron_backoff: run.was_cron_backoff, disposition, mode: Ok((dd, ct)) });
@@ -437,7 +438,8 @@ pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Schedul
           })
           .flatten();
         task_opt.map(|mut task_fn| {
-          let (started_at, fms, start_gen) = (Instant::now(), guard.sched.clock.now_ms_at(Instant::now()), guard.state.interrupt_gen());
+          let started_at = Instant::now();
+          let (fms, start_gen) = (guard.sched.clock.now_ms_at(started_at), guard.state.interrupt_gen());
           let (timeout_at, job_ctx, fut_or_out) =
             invoke_repeat_fn(&guard.sched, &task_ctx, &guard.state, &mut task_fn, (run.run_number, run.is_manual_trigger), (scheduled_ms, fms, prev_ms, next_ms), started_at);
           drop(return_repeat_task_locked(&mut lock(&shard.inner), guard.state.id, task_fn));
@@ -461,7 +463,8 @@ pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Schedul
         }
       };
       if let Ok(outcome) = res {
-        let (now, now_ms) = (Instant::now(), guard.sched.clock.now_ms_at(Instant::now()));
+        let now = Instant::now();
+        let now_ms = guard.sched.clock.now_ms_at(now);
         let disposition = eval_repeat_disposition(&task_ctx, &guard.state, run.label, run.run_number, (started_at, now), || now_ms, outcome);
         finish_repeat_drained(
           &guard.sched,

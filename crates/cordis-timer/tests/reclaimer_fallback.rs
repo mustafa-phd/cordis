@@ -19,6 +19,7 @@ struct ReclaimTestGuard {
 impl ReclaimTestGuard {
   fn acquire() -> Self {
     let lock = RECLAIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    __reclaim_test::disable_virtual_clock();
     __reclaim_test::set_spawn_disabled(false);
     __reclaim_test::stop_worker();
     Self { _lock: lock }
@@ -27,6 +28,7 @@ impl ReclaimTestGuard {
 
 impl Drop for ReclaimTestGuard {
   fn drop(&mut self) {
+    __reclaim_test::disable_virtual_clock();
     __reclaim_test::set_spawn_disabled(false);
     __reclaim_test::stop_worker();
   }
@@ -34,12 +36,6 @@ impl Drop for ReclaimTestGuard {
 
 fn job_seq(h: &TimerHandle) -> u64 {
   h.id() >> JOB_SEQ_SHIFT
-}
-
-fn wait_for_grace(dur: Duration) {
-  let pair = (Mutex::new(false), Condvar::new());
-  let guard = pair.0.lock().unwrap();
-  let _ = pair.1.wait_timeout(guard, dur).unwrap();
 }
 
 fn wait_until_cond(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
@@ -164,6 +160,7 @@ fn reclaim_worker_exit_drains_pending_entries_inline_and_respawns() {
 #[test]
 fn reclaim_heap_orders_earliest_ready_entries_first() {
   let _guard = ReclaimTestGuard::acquire();
+  __reclaim_test::enable_virtual_clock();
   let timer = TimerService;
 
   let make_wave = |count: usize| -> Vec<(tokio::runtime::Runtime, Context, u64)> {
@@ -183,14 +180,15 @@ fn reclaim_heap_orders_earliest_ready_entries_first() {
       .collect()
   };
 
-  // Wave A goes idle at t0 (deadline ~t0 + 500ms).
+  // Wave A goes idle at t0 (deadline t0 + 500ms).
   let wave_a = make_wave(12);
-  wait_for_grace(Duration::from_millis(250));
-  // Wave B goes idle at t0 + 250ms (deadline ~t0 + 750ms).
+  __reclaim_test::advance_virtual_clock(Duration::from_millis(250));
+  // Wave B goes idle at t0 + 250ms (deadline t0 + 750ms).
   let wave_b = make_wave(12);
 
-  // Wait until t0 + 580ms: Wave A's deadlines are due, Wave B's deadlines are still in the future.
-  wait_for_grace(Duration::from_millis(330));
+  // Advance to t0 + 580ms: Wave A's deadlines are due, Wave B's deadlines are still in the future.
+  __reclaim_test::advance_virtual_clock(Duration::from_millis(330));
+  assert!(wait_until_cond(Duration::from_secs(3), || __reclaim_test::pending_len() == 12), "wave A entries must be reclaimed while wave B remains pending");
 
   for (idx, (rt, root, seq_before)) in wave_a.iter().enumerate() {
     rt.block_on(async {
@@ -212,8 +210,17 @@ fn reclaim_heap_orders_earliest_ready_entries_first() {
     });
   }
 
-  // Wait for Wave B's re-armed grace window to drain cleanly to 0 pending entries.
-  assert!(wait_until_cond(Duration::from_secs(3), || __reclaim_test::pending_len() == 0), "wave B entries must drain cleanly after grace window");
+  // Advance past Wave B's original deadline and its re-armed grace window (500ms) to drain cleanly to 0 pending entries.
+  assert!(
+    wait_until_cond(Duration::from_secs(3), || {
+      if __reclaim_test::pending_len() == 0 {
+        return true;
+      }
+      __reclaim_test::advance_virtual_clock(Duration::from_millis(600));
+      false
+    }),
+    "wave B entries must drain cleanly after grace window"
+  );
 
   for (rt, root, _) in wave_a.into_iter().chain(wave_b) {
     rt.block_on(async {

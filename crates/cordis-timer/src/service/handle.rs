@@ -126,14 +126,11 @@ impl VirtualClock {
   }
   #[inline]
   pub(super) fn rebase_if_skewed(&self, now: Instant) {
-    let tokio_s = now.saturating_duration_since(self.origin_tokio).as_secs();
+    let new_skew = now.saturating_duration_since(self.origin_tokio).saturating_sub(self.origin_std.elapsed()).as_secs();
     let prev = self.skew_secs.load(Ordering::Relaxed);
-    if tokio_s >= prev.saturating_add(5) {
-      let new_skew = tokio_s.saturating_sub(self.origin_std.elapsed().as_secs());
-      if new_skew > prev {
-        self.skew_secs.fetch_max(new_skew, Ordering::Release);
-        self.last_sync_tokio_ms.store(0, Ordering::Relaxed);
-      }
+    if new_skew >= prev.saturating_add(5) {
+      self.skew_secs.fetch_max(new_skew, Ordering::Release);
+      self.last_sync_tokio_ms.store(0, Ordering::Relaxed);
     }
   }
   #[inline]
@@ -382,6 +379,7 @@ impl TimerHandle {
     priority => priority: i32,
     run_timeout => run_timeout: Duration,
     jitter => jitter: Duration,
+    initial_delay => initial_delay: Duration,
     failure_policy => failure_policy: FailurePolicy,
     max_consecutive_failures => max_consecutive_failures: u64,
     overlap => overlap: OverlapPolicy,

@@ -2,7 +2,7 @@ use crate::{civil_from_days, days_from_civil};
 
 use super::{
   ALL_24_MASK, ALL_60_MASK, ALL_MONTHS_MASK, CUM_DAYS, CronSchedule, DOM_LW, DOM_WILD, DOW_WILD, FLAG_ALL_WILD, FLAG_DOM_SIMPLE, FLAG_DOW_ONLY, FLAG_EVERY_SEC, FLAG_SINGLE_TOD, SECS_PER_DAY,
-  YEAR_MAX, YEAR_MIN, days_in_month_leap, div_euclid_pos, dow_from_days, is_leap_year, valid_days,
+  YEAR_MAX, YEAR_MIN, days_in_month_leap, div_euclid_pos, dow_from_days, is_leap_year, next_dow_delta, valid_days,
 };
 #[cfg(feature = "cron-tz")]
 use super::{CronTimeZone, DstFoldPolicy, DstGapPolicy};
@@ -77,42 +77,36 @@ impl CronSchedule {
   #[inline]
   pub(crate) fn match_end_utc_secs(&self, utc_secs: i64) -> Option<i64> {
     #[cfg(feature = "cron-tz")]
-    {
-      let off = match &self.timezone {
-        CronTimeZone::Utc => 0i64,
-        CronTimeZone::FixedOffset(o) => i64::from(*o),
-        CronTimeZone::Dst(_) | CronTimeZone::Iana(_) => {
-          let mut seg_cache = None;
-          ret_if!(self.next_utc_secs_after_cached(utc_secs.checked_sub(1)?, &mut seg_cache) != Some(utc_secs), None);
-          let Some(seg) = self.timezone.segment_at_utc_cached(utc_secs, &mut seg_cache) else {
-            return utc_secs.checked_add(1);
-          };
-          let (off, next_off) = (i64::from(seg.offset_secs), i64::from(seg.next_offset_secs));
-          let local_secs = utc_secs.checked_add(off)?;
-          let mut end_utc = match self.match_end_local_secs(local_secs) {
-            Some(i64::MAX) => seg.end_utc,
-            Some(end_local) => end_local.checked_sub(off)?.min(seg.end_utc),
-            None => utc_secs.checked_add(1)?,
-          };
-          if next_off < off
-            && self.dst_policy.fold == DstFoldPolicy::Second
-            && let Some(fold_start) = seg.end_utc.checked_sub(off - next_off)
-            && utc_secs < fold_start
-          {
-            end_utc = end_utc.min(fold_start);
-          }
-          return if end_utc > utc_secs { Some(end_utc) } else { utc_secs.checked_add(1) };
+    let off = match &self.timezone {
+      CronTimeZone::Utc => 0i64,
+      CronTimeZone::FixedOffset(o) => i64::from(*o),
+      CronTimeZone::Dst(_) | CronTimeZone::Iana(_) => {
+        let mut seg_cache = None;
+        ret_if!(self.next_utc_secs_after_inner(utc_secs.checked_sub(1)?, Some(&mut seg_cache)) != Some(utc_secs), None);
+        let Some(seg) = self.timezone.segment_at_utc_cached(utc_secs, &mut seg_cache) else {
+          return utc_secs.checked_add(1);
+        };
+        let (off, next_off) = (i64::from(seg.offset_secs), i64::from(seg.next_offset_secs));
+        let local_secs = utc_secs.checked_add(off)?;
+        let mut end_utc = match self.match_end_local_secs(local_secs) {
+          Some(i64::MAX) => seg.end_utc,
+          Some(end_local) => end_local.checked_sub(off)?.min(seg.end_utc),
+          None => utc_secs.checked_add(1)?,
+        };
+        if next_off < off
+          && self.dst_policy.fold == DstFoldPolicy::Second
+          && let Some(fold_start) = seg.end_utc.checked_sub(off - next_off)
+          && utc_secs < fold_start
+        {
+          end_utc = end_utc.min(fold_start);
         }
-      };
-      let end_local = self.match_end_local_secs(utc_secs.checked_add(off)?)?;
-      if end_local == i64::MAX { Some(i64::MAX) } else { end_local.checked_sub(off) }
-    }
+        return if end_utc > utc_secs { Some(end_utc) } else { utc_secs.checked_add(1) };
+      }
+    };
     #[cfg(not(feature = "cron-tz"))]
-    {
-      let off = i64::from(self.utc_offset_secs);
-      let end_local = self.match_end_local_secs(utc_secs.checked_add(off)?)?;
-      if end_local == i64::MAX { Some(i64::MAX) } else { end_local.checked_sub(off) }
-    }
+    let off = i64::from(self.utc_offset_secs);
+    let end_local = self.match_end_local_secs(utc_secs.checked_add(off)?)?;
+    if end_local == i64::MAX { Some(i64::MAX) } else { end_local.checked_sub(off) }
   }
 
   fn match_end_local_secs(&self, local_secs: i64) -> Option<i64> {
@@ -153,9 +147,7 @@ impl CronSchedule {
     if dow_only {
       let dow_mask = self.m.dow[0] & 0x7F;
       ret_if!(dow_mask == 0x7F, Some(i64::MAX));
-      let not_mask = !dow_mask & 0x7F;
-      let delta_days = i64::from(((u32::from(not_mask) | (u32::from(not_mask) << 7)) >> (dow_from_days(days) + 1)).trailing_zeros()) + 1;
-      return days.checked_add(delta_days)?.checked_mul(SECS_PER_DAY);
+      return days.checked_add(next_dow_delta(!dow_mask, dow_from_days(days)))?.checked_mul(SECS_PER_DAY);
     }
     let Some(MatchedCalendarDay { year: mut y, month: mut mon, day: dom, leap, month_start, day_mask: dm }) = cal_info else {
       return Some(i64::MAX);
@@ -190,39 +182,38 @@ impl CronSchedule {
 
   #[inline]
   pub fn next_utc_secs_after(&self, after_unix_secs: i64) -> Option<i64> {
-    let next = after_unix_secs.checked_add(1)?;
     #[cfg(feature = "cron-tz")]
-    match &self.timezone {
-      CronTimeZone::Utc => self.next_local_secs_at_or_after(next),
-      CronTimeZone::FixedOffset(off) => self.next_local_secs_at_or_after(next.checked_add(i64::from(*off))?)?.checked_sub(i64::from(*off)),
-      CronTimeZone::Dst(rule) => self.next_utc_secs_segmented(next, i64::from(rule.max_offset_secs()), None, |u| rule.segment_at_utc(u)),
-      CronTimeZone::Iana(tz) => self.next_utc_secs_segmented(next, i64::from(tz.max_offset_secs()), None, |u| tz.segment_at_utc(u)),
+    {
+      self.next_utc_secs_after_inner(after_unix_secs, None)
     }
     #[cfg(not(feature = "cron-tz"))]
-    if self.utc_offset_secs == 0 {
-      self.next_local_secs_at_or_after(next)
-    } else {
-      let off = i64::from(self.utc_offset_secs);
-      self.next_local_secs_at_or_after(next.checked_add(off)?)?.checked_sub(off)
+    {
+      let next = after_unix_secs.checked_add(1)?;
+      if self.utc_offset_secs == 0 {
+        self.next_local_secs_at_or_after(next)
+      } else {
+        let off = i64::from(self.utc_offset_secs);
+        self.next_local_secs_at_or_after(next.checked_add(off)?)?.checked_sub(off)
+      }
     }
   }
 
   #[cfg(feature = "cron-tz")]
   #[inline]
-  fn next_utc_secs_after_cached(&self, after_unix_secs: i64, seg_cache: &mut Option<crate::tz::OffsetSegment>) -> Option<i64> {
+  fn next_utc_secs_after_inner(&self, after_unix_secs: i64, seg_cache: Option<&mut Option<crate::tz::OffsetSegment>>) -> Option<i64> {
     let next = after_unix_secs.checked_add(1)?;
     match &self.timezone {
       CronTimeZone::Utc => self.next_local_secs_at_or_after(next),
       CronTimeZone::FixedOffset(off) => self.next_local_secs_at_or_after(next.checked_add(i64::from(*off))?)?.checked_sub(i64::from(*off)),
-      CronTimeZone::Dst(rule) => self.next_utc_secs_segmented(next, i64::from(rule.max_offset_secs()), Some(seg_cache), |u| rule.segment_at_utc(u)),
-      CronTimeZone::Iana(tz) => self.next_utc_secs_segmented(next, i64::from(tz.max_offset_secs()), Some(seg_cache), |u| tz.segment_at_utc(u)),
+      CronTimeZone::Dst(rule) => self.next_utc_secs_segmented(next, i64::from(rule.max_offset_secs()), seg_cache, |u| rule.segment_at_utc(u)),
+      CronTimeZone::Iana(tz) => self.next_utc_secs_segmented(next, i64::from(tz.max_offset_secs()), seg_cache, |u| tz.segment_at_utc(u)),
     }
   }
 
   #[cfg(feature = "cron-tz")]
   #[inline]
   pub(crate) fn next_utc_millis_after_cached(&self, after_unix_millis: i64, seg_cache: &mut Option<crate::tz::OffsetSegment>) -> Option<i64> {
-    self.next_utc_secs_after_cached(div_euclid_pos(after_unix_millis, 1_000), seg_cache)?.checked_mul(1_000)
+    self.next_utc_secs_after_inner(div_euclid_pos(after_unix_millis, 1_000), Some(seg_cache))?.checked_mul(1_000)
   }
 
   #[cfg(feature = "cron-tz")]
@@ -322,8 +313,7 @@ impl CronSchedule {
       {
         return local_secs.checked_add(i64::from(delta));
       }
-      let delta_days = i64::from(((u32::from(dow_mask) | (u32::from(dow_mask) << 7)) >> (dow + 1)).trailing_zeros()) + 1;
-      return local_secs.checked_add(delta_days * SECS_PER_DAY + i64::from(self.f.first_sod) - i64::from(sod));
+      return local_secs.checked_add(next_dow_delta(dow_mask, dow) * SECS_PER_DAY + i64::from(self.f.first_sod) - i64::from(sod));
     }
     let (y0, mon, dom) = civil_from_days(days);
     let year_constrained = self.year != [0; 3];

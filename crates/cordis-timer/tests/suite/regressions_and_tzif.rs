@@ -1195,4 +1195,64 @@ mod native_regressions {
 
     root.fiber().dispose().await.unwrap();
   }
+
+  #[cfg(feature = "cron-tz")]
+  #[test]
+  fn dst_rule_crossover_and_simultaneous_transitions_do_not_invent_fake_gaps() {
+    use crate::common::utc;
+    use cordis_timer::{CronSchedule, CronTimeZone, DstGapPolicy, DstPolicy, DstRule, DstTransition};
+
+    // Crossover rule: start = 1st Sunday of March at 02:00 (M3.1.0/2), end = March 3 at 02:00 (J62/2).
+    // In 2024: Mar 3 is Sunday -> end (Mar 3 01:00 UTC) < start (Mar 3 02:00 UTC), so 2024 ends in DST (+3600).
+    // In 2025: Mar 2 is Sunday -> start (Mar 2 02:00 UTC) < end (Mar 3 01:00 UTC), so 2025's start is a
+    // same-offset no-op (+3600 -> +3600) that must collapse instead of synthesizing a fake spring-forward gap.
+    let crossover = DstRule::new(0, 3600, DstTransition::MonthWeekDay { month: 3, week: 1, weekday: 0, time_secs: 2 * 3600 }, DstTransition::Julian1 { day: 62, time_secs: 2 * 3600 }).unwrap();
+    let tz = CronTimeZone::Dst(crossover);
+    let sched = CronSchedule::parse_with_timezone("30 2 * * *", tz.clone()).unwrap().with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, cordis_timer::DstFoldPolicy::First));
+
+    // 2025-03-02 01:00 UTC is 02:00 local (+3600, already in DST since 2024-03-03).
+    // Next 02:30 local MUST be 2025-03-02 01:30 UTC (not shifted forward to 02:00 UTC as a fake gap).
+    let probe = utc(2025, 3, 2, 1, 0, 0);
+    assert_eq!(tz.offset_at_utc(probe), 3600);
+    assert_eq!(tz.offset_at_utc(utc(2025, 3, 2, 2, 30, 0)), 3600);
+    assert_eq!(sched.next_utc_secs_after(probe), Some(utc(2025, 3, 2, 1, 30, 0)));
+
+    // Simultaneous transitions: start = J60/2 (Mar 1 02:00 UTC) and end = J60/3 (Mar 1 03:00 DST = 02:00 UTC)
+    // occur at the exact same UTC instant and cancel out to constant standard offset.
+    let cancelled = DstRule::new(0, 3600, DstTransition::Julian1 { day: 60, time_secs: 2 * 3600 }, DstTransition::Julian1 { day: 60, time_secs: 3 * 3600 }).unwrap();
+    let tz_c = CronTimeZone::Dst(cancelled);
+    assert_eq!(tz_c.offset_at_utc(utc(2026, 3, 1, 1, 59, 59)), 0);
+    assert_eq!(tz_c.offset_at_utc(utc(2026, 3, 1, 2, 0, 0)), 0);
+    assert_eq!(tz_c.offset_at_utc(utc(2026, 7, 1, 12, 0, 0)), 0);
+    let sched_c = CronSchedule::parse_with_timezone("30 2 * * *", tz_c).unwrap();
+    assert_eq!(sched_c.next_utc_secs_after(utc(2026, 3, 1, 1, 0, 0)), Some(utc(2026, 3, 1, 2, 30, 0)));
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn virtual_clock_does_not_rebase_every_second_after_initial_skew() {
+    let root = Context::new();
+    let timer = TimerService;
+
+    // Initialize the scheduler's VirtualClock, then trigger an initial 6.1s skew rebase.
+    let init = timer.after_in(&root, Duration::from_secs(60), async {});
+    init.cancel();
+    tokio::time::advance(Duration::from_millis(6_100)).await;
+
+    let probe1 = timer.after_in(&root, Duration::from_secs(10), async {});
+    let t1 = probe1.next_run().unwrap() - 10_000;
+    probe1.cancel();
+
+    // Advance 1,000ms across an integer-second boundary (6.1s -> 7.1s, delta skew = 1s < 5s threshold).
+    // VirtualClock must NOT spuriously rebase back to SystemTime::now().
+    tokio::time::advance(Duration::from_millis(1_000)).await;
+
+    let probe2 = timer.after_in(&root, Duration::from_secs(10), async {});
+    let t2 = probe2.next_run().unwrap() - 10_000;
+    probe2.cancel();
+
+    let delta = t2 - t1;
+    assert!((950..=1_050).contains(&delta), "expected ~1000ms advance without spurious 1s rebase, got {delta}ms");
+
+    root.fiber().dispose().await.unwrap();
+  }
 }
