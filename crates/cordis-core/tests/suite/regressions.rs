@@ -1644,3 +1644,92 @@ async fn inject_retain_preserves_order_required_count_and_metadata() {
   f2.await_active().await.unwrap();
   assert_eq!(f2.state(), FiberState::Active);
 }
+
+#[tokio::test]
+async fn isolated_service_provision_releases_base_realm_reservation_on_commit() {
+  let root = Context::new();
+  let iso_realm = RealmId::new();
+  let started = Arc::new(tokio::sync::Notify::new());
+  let proceed = Arc::new(tokio::sync::Notify::new());
+  let (st, pr) = (Arc::clone(&started), Arc::clone(&proceed));
+
+  let iso_provider = root
+    .use_component(
+      Component::new_async(move |ctx| {
+        let (st, pr) = (Arc::clone(&st), Arc::clone(&pr));
+        async move {
+          st.notify_one();
+          pr.notified().await;
+          ctx.isolate::<RegSvc>(Some(iso_realm)).provide(Arc::new(RegSvc { val: 11, dropped: None }))?;
+          Ok(EffectOutput::None)
+        }
+      })
+      .with_provide([RegSvc::NAME]),
+    )
+    .unwrap();
+
+  started.notified().await;
+
+  // Contender fiber tries to reserve and provide RegSvc in the base realm while iso_provider holds the reservation.
+  let base_provider = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(RegSvc { val: 22, dropped: None }))?;
+        Ok(EffectOutput::None)
+      })
+      .with_provide([RegSvc::NAME]),
+    )
+    .unwrap();
+
+  proceed.notify_one();
+  iso_provider.await_active().await.unwrap();
+  base_provider.await_active().await.unwrap();
+
+  assert_eq!(root.service::<RegSvc>().unwrap().val, 22);
+  assert_eq!(root.isolate::<RegSvc>(Some(iso_realm)).service::<RegSvc>().unwrap().val, 11);
+}
+
+#[tokio::test]
+async fn replace_runtime_releases_pending_service_reservations() {
+  let root = Context::new();
+  let started = Arc::new(tokio::sync::Notify::new());
+  let proceed = Arc::new(tokio::sync::Notify::new());
+  let (st, pr) = (Arc::clone(&started), Arc::clone(&proceed));
+
+  let old_comp = Component::new_async(move |_ctx| {
+    let (st, pr) = (Arc::clone(&st), Arc::clone(&pr));
+    async move {
+      st.notify_one();
+      pr.notified().await;
+      Ok(EffectOutput::None)
+    }
+  })
+  .with_provide([RegSvc::NAME]);
+
+  let replaced_fiber = root.use_component(old_comp.clone()).unwrap();
+  started.notified().await;
+
+  // Contending fiber waits on the reserved RegSvc slot while old_comp is mid-activation.
+  let contender = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(RegSvc { val: 33, dropped: None }))?;
+        Ok(EffectOutput::None)
+      })
+      .with_provide([RegSvc::NAME]),
+    )
+    .unwrap();
+
+  // Replace old_comp with a component that no longer declares RegSvc while activation is still paused.
+  let new_comp = Component::new(|_| Ok(EffectOutput::None));
+  let updated = root.try_replace(&old_comp, new_comp).unwrap();
+  assert_eq!(updated.len(), 1);
+
+  // Contender must wake and claim the released slot immediately without waiting for old_comp to finish.
+  contender.await_active().await.unwrap();
+  assert_eq!(root.service::<RegSvc>().unwrap().val, 33);
+
+  proceed.notify_one();
+  replaced_fiber.await_active().await.unwrap();
+  assert_eq!(root.service::<RegSvc>().unwrap().val, 33);
+}

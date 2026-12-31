@@ -170,7 +170,7 @@ impl Fiber {
     let out = match res {
       Ok(output) => {
         let entry = (!matches!(output, EffectOutput::None)).then(|| EffectEntry::from_output(output, Some(crate::utils::EffectLabel::Borrowed("component")), Some(Arc::downgrade(&self.inner))));
-        let (notify, finish, withheld) = {
+        let (notify, finish, reserved, withheld) = {
           let mut d = write(&self.inner.data);
           detach_pd = d.attach_mount(mount_attach);
           if let Some(entry) = entry
@@ -189,17 +189,20 @@ impl Fiber {
               return (Some(Err((CoreError::custom(format!("component `{}` did not provide declared service(s): {}", self.name(), missing.join(", "))), true))), None);
             }
           }
-          let mut withheld = Vec::new();
+          let (mut reserved, mut withheld) = (Vec::new(), Vec::new());
           let active = !d.disposed && !d.needs_restart && {
             d.contender_retry = false;
             if let Some(c) = d.cold.as_deref_mut() {
-              c.reserved_provisions.clear();
+              reserved = std::mem::take(&mut c.reserved_provisions);
               withheld = std::mem::take(&mut c.withheld_contender_keys);
             }
             self.set_state_locked(&mut d, FiberState::Active)
           };
-          (active && d.has_provisions(), if finish_sync { self.finish_sync_driver_locked(&mut d) } else { None }, withheld)
+          (active && d.has_provisions(), if finish_sync { self.finish_sync_driver_locked(&mut d) } else { None }, reserved, withheld)
         };
+        if !reserved.is_empty() {
+          _ = self.inner.root.services.release_reservations(&reserved, true);
+        }
         self.wake_withheld_contenders(&withheld);
         self.notify_provisions_if(notify);
         (None, finish)
