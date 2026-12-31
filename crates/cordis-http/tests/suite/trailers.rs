@@ -1163,3 +1163,290 @@ async fn capture_trailers_false_bypasses_h1_wire_while_preserving_anti_spoof_req
   srv.abort();
   h2_srv.abort();
 }
+
+async fn read_h1_request_full(sock: &mut TcpStream) -> Option<(String, Vec<u8>, Vec<(String, String)>)> {
+  let mut raw = Vec::new();
+  let mut buf = [0u8; 8192];
+  let mut scanned = 0usize;
+  let head_end = loop {
+    let search_from = scanned.saturating_sub(3);
+    if let Some(rel) = raw[search_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+      break search_from + rel + 4;
+    }
+    scanned = raw.len();
+    let n = sock.read(&mut buf).await.ok()?;
+    if n == 0 {
+      return None;
+    }
+    raw.extend_from_slice(&buf[..n]);
+  };
+  let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+  let mut rest = raw[head_end..].to_vec();
+  let mut body = Vec::new();
+  let mut trailers = Vec::new();
+  let mut is_chunked = false;
+  let mut content_length: Option<usize> = None;
+  for line in head.lines().skip(1) {
+    if let Some((k, v)) = line.split_once(':') {
+      if k.eq_ignore_ascii_case("transfer-encoding") && v.trim().eq_ignore_ascii_case("chunked") {
+        is_chunked = true;
+      } else if k.eq_ignore_ascii_case("content-length") {
+        content_length = v.trim().parse::<usize>().ok();
+      }
+    }
+  }
+  if is_chunked {
+    loop {
+      let line_end = loop {
+        if let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+          break pos;
+        }
+        let n = sock.read(&mut buf).await.expect("read chunk size");
+        assert!(n > 0, "eof before chunk size");
+        rest.extend_from_slice(&buf[..n]);
+      };
+      let sz_str = std::str::from_utf8(&rest[..line_end]).expect("utf8 chunk size").split(';').next().unwrap().trim();
+      let sz = usize::from_str_radix(sz_str, 16).expect("hex chunk size");
+      rest.drain(..line_end + 2);
+      if sz == 0 {
+        break;
+      }
+      while rest.len() < sz + 2 {
+        let n = sock.read(&mut buf).await.expect("read chunk data");
+        assert!(n > 0, "eof in chunk data");
+        rest.extend_from_slice(&buf[..n]);
+      }
+      body.extend_from_slice(&rest[..sz]);
+      assert_eq!(&rest[sz..sz + 2], b"\r\n");
+      rest.drain(..sz + 2);
+    }
+    loop {
+      let line_end = loop {
+        if let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+          break pos;
+        }
+        let n = sock.read(&mut buf).await.expect("read trailer line");
+        assert!(n > 0, "eof before trailer terminator");
+        rest.extend_from_slice(&buf[..n]);
+      };
+      if line_end == 0 {
+        rest.drain(..2);
+        break;
+      }
+      let line = std::str::from_utf8(&rest[..line_end]).expect("utf8 trailer line").to_owned();
+      rest.drain(..line_end + 2);
+      if let Some((k, v)) = line.split_once(':') {
+        trailers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+      }
+    }
+  } else if let Some(cl) = content_length {
+    while rest.len() < cl {
+      let n = sock.read(&mut buf).await.expect("read fixed body");
+      assert!(n > 0, "eof in fixed body");
+      rest.extend_from_slice(&buf[..n]);
+    }
+    body.extend_from_slice(&rest[..cl]);
+  }
+  Some((head, body, trailers))
+}
+
+#[tokio::test]
+async fn http1_large_request_head_and_many_headers_preserve_keepalive_response_trailers() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  use cordis_http::{NtexHttpTransport, NtexTransportConfig};
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind large head server");
+  let port = listener.local_addr().unwrap().port();
+  let accepts = Arc::new(AtomicUsize::new(0));
+  let accepts_srv = Arc::clone(&accepts);
+
+  let srv = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else { break };
+      accepts_srv.fetch_add(1, Ordering::Relaxed);
+      tokio::spawn(async move {
+        let mut seq = 0usize;
+        while let Some((head, _body, _trailers)) = read_h1_request_full(&mut sock).await {
+          let first_line = head.lines().next().unwrap_or("");
+          let is_head = first_line.starts_with("HEAD ");
+          let resp = if is_head {
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_owned()
+          } else {
+            let payload = format!("resp-{seq}-headlen-{}", head.len());
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{payload}\r\n0\r\nX-Seq: {seq}\r\nX-Head-Bytes: {}\r\n\r\n", payload.len(), head.len())
+          };
+          if sock.write_all(resp.as_bytes()).await.is_err() {
+            break;
+          }
+          seq += 1;
+        }
+      });
+    }
+  });
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let (_ctx, http) = crate::common::http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
+  let base_url = format!("http://127.0.0.1:{port}");
+
+  // 1. GET with >64 KiB request head (~80 KiB across 10 x 8 KiB headers).
+  let mut req_large = http.get(format!("{base_url}/large-head"));
+  let pad = "a".repeat(8 * 1024);
+  for i in 0..10usize {
+    req_large = req_large.header(format!("x-pad-{i}"), &pad);
+  }
+  let r0 = req_large.send().await.expect("large head get");
+  let tr0 = r0.take_trailers_receiver().expect("large head response must expose trailers receiver");
+  let body0 = r0.text().await.expect("large head body");
+  assert!(body0.starts_with("resp-0-headlen-"), "unexpected body0: {body0}");
+  let tr0_map = tr0.await.expect("tr0 ok").expect("tr0 some");
+  assert_eq!(tr0_map.get("x-seq"), Some("0"));
+  assert!(tr0_map.get("x-head-bytes").and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| n > 64 * 1024));
+
+  // 2. Follow-up GET on the same keep-alive connection.
+  let r1 = http.get(format!("{base_url}/after-large")).send().await.expect("after-large get");
+  let tr1 = r1.take_trailers_receiver().expect("follow-up after large head must capture trailers");
+  assert!(r1.text().await.expect("body1").starts_with("resp-1-"));
+  assert_eq!(tr1.await.expect("tr1 ok").expect("tr1 some").get("x-seq"), Some("1"));
+
+  // 3. GET with >1024 headers (1100 custom headers).
+  let mut req_many = http.get(format!("{base_url}/many-headers"));
+  for i in 0..1100usize {
+    req_many = req_many.header(format!("x-hdr-{i}"), "v");
+  }
+  let r2 = req_many.send().await.expect("many headers get");
+  let tr2 = r2.take_trailers_receiver().expect("many headers response must expose trailers receiver");
+  assert!(r2.text().await.expect("body2").starts_with("resp-2-"));
+  assert_eq!(tr2.await.expect("tr2 ok").expect("tr2 some").get("x-seq"), Some("2"));
+
+  // 4. Follow-up GET on the same keep-alive connection.
+  let r3 = http.get(format!("{base_url}/after-many")).send().await.expect("after-many get");
+  let tr3 = r3.take_trailers_receiver().expect("follow-up after many headers must capture trailers");
+  assert!(r3.text().await.expect("body3").starts_with("resp-3-"));
+  assert_eq!(tr3.await.expect("tr3 ok").expect("tr3 some").get("x-seq"), Some("3"));
+
+  // 5. HEAD with >64 KiB request head followed by GET on the same keep-alive connection.
+  let mut head_large = http.head(format!("{base_url}/head-large"));
+  for i in 0..10usize {
+    head_large = head_large.header(format!("x-hpad-{i}"), &pad);
+  }
+  let r4 = head_large.send().await.expect("large head HEAD");
+  assert_eq!(r4.status, 200);
+  assert!(r4.take_trailers_receiver().is_none(), "HEAD response must not attach trailers receiver");
+
+  let r5 = http.get(format!("{base_url}/after-head-large")).send().await.expect("after head-large get");
+  let tr5 = r5.take_trailers_receiver().expect("GET after large HEAD must capture trailers");
+  assert!(r5.text().await.expect("body5").starts_with("resp-5-"));
+  assert_eq!(tr5.await.expect("tr5 ok").expect("tr5 some").get("x-seq"), Some("5"));
+
+  // 6. HEAD with >1024 headers followed by GET on the same keep-alive connection.
+  let mut head_many = http.head(format!("{base_url}/head-many"));
+  for i in 0..1100usize {
+    head_many = head_many.header(format!("x-hhdr-{i}"), "v");
+  }
+  let r6 = head_many.send().await.expect("many headers HEAD");
+  assert_eq!(r6.status, 200);
+  assert!(r6.take_trailers_receiver().is_none(), "many-header HEAD response must not attach trailers receiver");
+
+  let r7 = http.get(format!("{base_url}/after-head-many")).send().await.expect("after head-many get");
+  let tr7 = r7.take_trailers_receiver().expect("GET after many-header HEAD must capture trailers");
+  assert!(r7.text().await.expect("body7").starts_with("resp-7-"));
+  assert_eq!(tr7.await.expect("tr7 ok").expect("tr7 some").get("x-seq"), Some("7"));
+
+  assert_eq!(accepts.load(Ordering::Relaxed), 1, "all requests should reuse one keep-alive connection");
+  assert_eq!(transport.pending_trailers_len(), 0, "all trailer slots must be reclaimed");
+  srv.abort();
+}
+
+#[tokio::test]
+async fn http1_large_request_head_with_fixed_and_chunked_bodies_keepalive_and_req_trailers_fallback() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  use cordis_http::{NtexHttpTransport, NtexTransportConfig};
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind large body server");
+  let port = listener.local_addr().unwrap().port();
+  let accepts = Arc::new(AtomicUsize::new(0));
+  let accepts_srv = Arc::clone(&accepts);
+
+  let srv = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else { break };
+      accepts_srv.fetch_add(1, Ordering::Relaxed);
+      tokio::spawn(async move {
+        let mut seq = 0usize;
+        while let Some((head, body, _trailers)) = read_h1_request_full(&mut sock).await {
+          let first_line = head.lines().next().unwrap_or("");
+          let is_head = first_line.starts_with("HEAD ");
+          let resp = if is_head {
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_owned()
+          } else {
+            let payload = format!("seq-{seq}-body-{}", body.len());
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{payload}\r\n0\r\nX-Body-Len: {}\r\nX-Seq: {seq}\r\n\r\n", payload.len(), body.len())
+          };
+          if sock.write_all(resp.as_bytes()).await.is_err() {
+            break;
+          }
+          seq += 1;
+        }
+      });
+    }
+  });
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let (_ctx, http) = crate::common::http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
+  let base_url = format!("http://127.0.0.1:{port}");
+  let pad = "b".repeat(8 * 1024);
+
+  // 1. POST with >64 KiB head + Content-Length body on keep-alive connection.
+  let fixed_body = vec![b'F'; 20 * 1024];
+  let mut req_cl = http.post(format!("{base_url}/large-cl")).body(RequestBody::bytes(fixed_body.clone()));
+  for i in 0..10usize {
+    req_cl = req_cl.header(format!("x-cl-pad-{i}"), &pad);
+  }
+  let r0 = req_cl.send().await.expect("large head fixed body post");
+  let tr0 = r0.take_trailers_receiver().expect("large-cl response trailers");
+  assert_eq!(r0.text().await.expect("r0 body"), format!("seq-0-body-{}", fixed_body.len()));
+  let tr0_map = tr0.await.expect("tr0 ok").expect("tr0 some");
+  assert_eq!(tr0_map.get("x-body-len"), Some(fixed_body.len().to_string().as_str()));
+
+  // 2. POST with >1024 headers + streaming chunked body (split across multiple write buffers) on the same keep-alive connection.
+  let chunks: Vec<Result<Bytes, HttpError>> = (0..64).map(|_| Ok(Bytes::from(vec![b'C'; 256]))).collect();
+  let expected_chunked_len = 64 * 256;
+  let mut req_ch = http.post(format!("{base_url}/many-chunked")).body(RequestBody::stream(Box::pin(stream::iter(chunks)), None));
+  for i in 0..1100usize {
+    req_ch = req_ch.header(format!("x-ch-hdr-{i}"), "1");
+  }
+  let r1 = req_ch.send().await.expect("many headers chunked post");
+  let tr1 = r1.take_trailers_receiver().expect("many-chunked response trailers");
+  assert_eq!(r1.text().await.expect("r1 body"), format!("seq-1-body-{expected_chunked_len}"));
+  let tr1_map = tr1.await.expect("tr1 ok").expect("tr1 some");
+  assert_eq!(tr1_map.get("x-body-len"), Some(expected_chunked_len.to_string().as_str()));
+
+  // 3. Follow-up HEAD and GET on the same keep-alive connection verify framing stayed synchronized after both bodies.
+  let r2 = http.head(format!("{base_url}/ka-head")).send().await.expect("ka head after bodies");
+  assert_eq!(r2.status, 200);
+  assert!(r2.take_trailers_receiver().is_none(), "HEAD after bodies must not attach trailers receiver");
+
+  let r3 = http.get(format!("{base_url}/ka-get")).send().await.expect("ka get after head");
+  let tr3 = r3.take_trailers_receiver().expect("ka get after head must capture trailers");
+  assert_eq!(r3.text().await.expect("r3 body"), "seq-3-body-0");
+  assert_eq!(tr3.await.expect("tr3 ok").expect("tr3 some").get("x-seq"), Some("3"));
+  assert_eq!(accepts.load(Ordering::Relaxed), 1, "expected keep-alive reuse across fixed/chunked/HEAD/GET");
+
+  // 4. Write-side fallback isolation when req_trailers is Some on a >64 KiB non-HEAD request:
+  //    write-side hits MAX_HEAD_BYTES passthrough fallback, but read-side must still capture response trailers.
+  let mut req_tr = HttpHeaders::new();
+  req_tr.append("x-req-tr", "ignored-on-oversized-head");
+  let mut req_fallback = http.post(format!("{base_url}/large-with-req-trailers")).body(RequestBody::bytes(b"fallback-body".to_vec()).with_trailers(ready_trailers(Some(req_tr))));
+  for i in 0..10usize {
+    req_fallback = req_fallback.header(format!("x-fb-pad-{i}"), &pad);
+  }
+  let r4 = req_fallback.send().await.expect("large head with req_trailers");
+  let tr4 = r4.take_trailers_receiver().expect("non-HEAD write-side fallback must not disable read-side trailer capture");
+  assert_eq!(r4.text().await.expect("r4 body"), "seq-0-body-13");
+  let tr4_map = tr4.await.expect("tr4 ok").expect("tr4 some");
+  assert_eq!(tr4_map.get("x-body-len"), Some("13"));
+  assert_eq!(tr4_map.get("x-seq"), Some("0"));
+
+  assert_eq!(transport.pending_trailers_len(), 0, "all trailer slots must be reclaimed");
+  srv.abort();
+}
