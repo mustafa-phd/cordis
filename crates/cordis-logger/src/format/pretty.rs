@@ -210,7 +210,7 @@ fn push_ts(scratch: &mut EncodeScratch, ts: u64, fmt: TimestampFormat, ansi: boo
 }
 
 #[inline(always)]
-fn write_text_body(out: &mut Vec<u8>, msg: &Message, span_list: bool, max_bytes: usize) -> Result<(), EncErr> {
+fn write_text_body(out: &mut Vec<u8>, msg: &Message, opts: FormatOptions, max_bytes: usize) -> Result<(), EncErr> {
   (|| {
     for (i, arg) in msg.args.iter().enumerate() {
       if i > 0 {
@@ -228,6 +228,21 @@ fn write_text_body(out: &mut Vec<u8>, msg: &Message, span_list: bool, max_bytes:
       write_val(out, v, max_bytes)?;
       if out.len() <= max_bytes { Ok(()) } else { Err(EncErr::MaxBytes) }
     })?;
+    if opts.thread_ids
+      && let Some(tid) = msg.thread_id()
+    {
+      check_cap(out.len(), 11, max_bytes)?;
+      out.extend_from_slice(b" thread_id=");
+      push_u64_bytes(out, tid);
+      check_cap(out.len(), 0, max_bytes)?;
+    }
+    if opts.thread_names
+      && let Some(tn) = msg.thread_name()
+    {
+      check_cap(out.len(), 13, max_bytes)?;
+      out.extend_from_slice(b" thread_name=");
+      push_str(out, tn, max_bytes)?;
+    }
     if let Some(ctx) = msg.valid_span_context() {
       if let Some(sn) = msg.span_name.as_deref() {
         out.extend_from_slice(b" span_name=");
@@ -244,7 +259,7 @@ fn write_text_body(out: &mut Vec<u8>, msg: &Message, span_list: bool, max_bytes:
         out.extend_from_slice(b" parent_span_id=");
         out.extend_from_slice(&phex);
       }
-      if span_list {
+      if opts.span_list {
         let spans = msg.span_names();
         if !spans.is_empty() {
           check_cap(out.len(), 8, max_bytes)?;
@@ -297,7 +312,7 @@ pub(super) fn encode_pretty_into(opts: FormatOptions, msg: &Message, scratch: &m
       }
       check_cap(out.len(), 1, max_bytes)?;
       out.push(b' ');
-      write_text_body(out, msg, opts.span_list, max_bytes)
+      write_text_body(out, msg, opts, max_bytes)
     })
     .inspect_err(|_| out.clear())
     .map_err(|e| enc_err_msg(e, max_bytes))

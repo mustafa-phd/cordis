@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 use std::sync::{
-  Arc, Mutex,
+  Arc,
   atomic::{AtomicBool, Ordering},
 };
 
@@ -8,29 +8,9 @@ use std::sync::{
 use cordis_logger::TimestampFormat;
 use cordis_logger::{BackpressureMode, Exporter, ExporterConfig, LogValue, LoggerLevel, LoggerService, Message, OutputFormat, WriterExporter};
 
-use crate::common::strip_console;
-
-#[derive(Clone, Default)]
-struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-
-impl SharedBuf {
-  fn bytes(&self) -> Vec<u8> {
-    self.0.lock().unwrap().clone()
-  }
-  fn text(&self) -> String {
-    String::from_utf8(self.bytes()).unwrap()
-  }
-}
-
-impl Write for SharedBuf {
-  fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-    self.0.lock().unwrap().extend_from_slice(buf);
-    Ok(buf.len())
-  }
-  fn flush(&mut self) -> io::Result<()> {
-    Ok(())
-  }
-}
+#[cfg(not(target_arch = "wasm32"))]
+use crate::common::{GatedWriter, WriteGate};
+use crate::common::{SharedBuf, strip_console};
 
 #[test]
 fn writer_exporter_formats_pretty_postcard_and_json_into_custom_sink() {
@@ -151,39 +131,13 @@ fn writer_exporter_reports_and_recovers_from_io_errors() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn writer_exporter_lossy_backpressure_and_concurrent_writes() {
-  use std::sync::{Barrier, Condvar};
-
-  struct BlockingWriter {
-    gate: Arc<(Mutex<bool>, Condvar)>,
-    entered: Arc<AtomicBool>,
-    out: SharedBuf,
-  }
-  impl Write for BlockingWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-      self.entered.store(true, Ordering::Release);
-      let (lock, cv) = &*self.gate;
-      let mut released = lock.lock().unwrap();
-      while !*released {
-        released = cv.wait(released).unwrap();
-      }
-      self.out.write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-      let (lock, cv) = &*self.gate;
-      let mut released = lock.lock().unwrap();
-      while !*released {
-        released = cv.wait(released).unwrap();
-      }
-      Ok(())
-    }
-  }
+  use std::sync::Barrier;
 
   // Test Lossy backpressure drops when bounded queue is saturated.
-  let gate = Arc::new((Mutex::new(false), Condvar::new()));
-  let entered = Arc::new(AtomicBool::new(false));
+  let gate = WriteGate::new();
   let blocked_out = SharedBuf::default();
   let lossy = Arc::new(WriterExporter::with_config(
-    BlockingWriter { gate: Arc::clone(&gate), entered: Arc::clone(&entered), out: blocked_out.clone() },
+    GatedWriter::new(Arc::clone(&gate), blocked_out.clone(), true),
     ExporterConfig::new().with_timestamps(false).with_queue_capacity(2).with_queue_max_bytes(256).with_backpressure(BackpressureMode::Lossy),
   ));
   let svc = LoggerService::new();
@@ -194,11 +148,7 @@ fn writer_exporter_lossy_backpressure_and_concurrent_writes() {
     log.info(vec![LogValue::from(format!("payload-{i:02}-xxxxxxxxxxxx"))]);
   }
   assert!(lossy.dropped_count() > 0, "expected bounded lossy queue to drop records under saturation");
-  {
-    let (lock, cv) = &*gate;
-    *lock.lock().unwrap() = true;
-    cv.notify_all();
-  }
+  gate.release();
   lossy.shutdown();
 
   // Test concurrent multi-threaded writes with Block backpressure lose zero records.

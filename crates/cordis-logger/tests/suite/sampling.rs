@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use cordis_logger::{Exporter, ExporterConfig, LogValue, LoggerLevel, LoggerService, Message, SamplingPolicy};
 
-use crate::common::{PINNED_EPOCH_MS, RecordingExporter, new_test_service, strip_console};
+use crate::common::{CountingExporter, PINNED_EPOCH_MS, RecordingExporter, new_test_service, strip_console};
 
 #[test]
 fn none_policy_emits_all_level_matched_records() {
@@ -652,27 +652,9 @@ fn equal_length_array_and_object_keys_hash_distinctly() {
 
 #[test]
 fn two_way_set_saturation_fails_open_without_cross_key_suppression() {
-  struct CountingExporter(AtomicUsize);
-  impl Exporter for CountingExporter {
-    fn config(&self) -> ExporterConfig {
-      ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())
-    }
-    fn export(&self, _msg: &Message) -> Result<(), String> {
-      self.0.fetch_add(1, Ordering::Relaxed);
-      Ok(())
-    }
-    fn export_shared(&self, _msg: &Arc<Message>) -> Result<(), String> {
-      self.0.fetch_add(1, Ordering::Relaxed);
-      Ok(())
-    }
-  }
-
   let svc = LoggerService::with_buffer_capacity(0);
-  if let Some(id) = svc.console_exporter_id() {
-    svc.remove_exporter(id);
-  }
-  svc.refresh_env_log_filter_from(|_| None);
-  let counter = Arc::new(CountingExporter(AtomicUsize::new(0)));
+  strip_console(&svc);
+  let counter = CountingExporter::with_level(LoggerLevel::Info);
   svc.register_exporter(counter.clone());
   svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 1, 0)));
 
@@ -684,33 +666,15 @@ fn two_way_set_saturation_fails_open_without_cross_key_suppression() {
   }
 
   // Every distinct key must be emitted on its first occurrence (fail open on saturated sets).
-  assert_eq!(counter.0.load(Ordering::Relaxed), DISTINCT_KEYS);
+  assert_eq!(counter.count(), DISTINCT_KEYS);
   assert_eq!(svc.sampled_dropped_count(), 0);
 }
 
 #[test]
 fn counter_folding_preserves_exact_thereafter_periodicity_past_20bit_max() {
-  struct CountingExporter(AtomicUsize);
-  impl Exporter for CountingExporter {
-    fn config(&self) -> ExporterConfig {
-      ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())
-    }
-    fn export(&self, _msg: &Message) -> Result<(), String> {
-      self.0.fetch_add(1, Ordering::Relaxed);
-      Ok(())
-    }
-    fn export_shared(&self, _msg: &Arc<Message>) -> Result<(), String> {
-      self.0.fetch_add(1, Ordering::Relaxed);
-      Ok(())
-    }
-  }
-
   let svc = LoggerService::with_buffer_capacity(0);
-  if let Some(id) = svc.console_exporter_id() {
-    svc.remove_exporter(id);
-  }
-  svc.refresh_env_log_filter_from(|_| None);
-  let counter = Arc::new(CountingExporter(AtomicUsize::new(0)));
+  strip_console(&svc);
+  let counter = CountingExporter::with_level(LoggerLevel::Info);
   svc.register_exporter(counter.clone());
 
   let initial = 3u32;
@@ -725,7 +689,7 @@ fn counter_folding_preserves_exact_thereafter_periodicity_past_20bit_max() {
   }
 
   let expected_emitted = (initial as usize) + (TOTAL - initial as usize) / (thereafter as usize);
-  assert_eq!(counter.0.load(Ordering::Relaxed), expected_emitted);
+  assert_eq!(counter.count(), expected_emitted);
   assert_eq!(svc.sampled_dropped_count(), (TOTAL - expected_emitted) as u64);
 }
 
@@ -783,5 +747,136 @@ fn idle_gaps_across_half_epoch_and_full_epoch_do_not_blackout_or_block_eviction(
       log.info(vec![format!("fresh-{label}").into()]);
     }
     assert_eq!(cap.snapshot().len(), 1, "{label} gap ({gap} ticks): stale slots must be evicted so new key is sampled, not failed open");
+  }
+}
+
+#[test]
+fn tick_ms_zero_with_initial_zero_and_thereafter_gt_one_emits_periodically() {
+  let (svc, cap, now) = new_clocked_service(LoggerLevel::Info);
+  let log = svc.logger("svc:zero-tick-periodic");
+
+  // initial == 0, thereafter == 3 with tick_ms == 0 must emit 3rd, 6th, 9th (not silently drop all).
+  svc.set_sampling_policy(Some(SamplingPolicy::new(0, 0, 3)));
+  let timestamps = [0u64, 1, 500, 1_000, 999_999, u64::MAX / 2, u64::MAX - 1, u64::MAX, 42];
+  for (idx, &ts) in timestamps.iter().enumerate() {
+    now.store(ts, Ordering::Release);
+    log.info(vec!["periodic".into(), LogValue::Uint((idx + 1) as u64)]);
+  }
+  let emitted: Vec<u64> = cap
+    .snapshot()
+    .iter()
+    .map(|m| match m.args.get(1) {
+      Some(LogValue::Uint(v)) => *v,
+      other => panic!("unexpected second arg: {other:?}"),
+    })
+    .collect();
+  assert_eq!(emitted, vec![3, 6, 9]);
+  assert_eq!(svc.sampled_dropped_count(), 6);
+
+  // initial == 0, thereafter == 1 with tick_ms == 0 emits every record.
+  cap.clear();
+  svc.set_sampling_policy(Some(SamplingPolicy::new(0, 0, 1)));
+  for i in 0..5u64 {
+    now.store(i, Ordering::Release);
+    log.info(vec!["every-one".into()]);
+  }
+  assert_eq!(cap.snapshot().len(), 5);
+  assert_eq!(svc.sampled_dropped_count(), 6);
+}
+
+#[test]
+fn sampler_hasher_eight_byte_chunk_boundaries_and_nul_padding() {
+  let (svc, cap) = new_test_service(0, LoggerLevel::Info);
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 1, 0)));
+  let log = svc.logger("svc:chunk");
+
+  // Lengths spanning 0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25 plus NUL-padded tail pairs
+  // that would collide if write_bytes omitted the length prefix or dropped tail bytes.
+  let mut distinct_strs: Vec<String> = [0usize, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25].into_iter().map(|n| "a".repeat(n)).collect();
+  distinct_strs.extend(["\0", "\0\0\0\0\0\0\0", "\0\0\0\0\0\0\0\0", "abcdefg", "abcdefg\0", "12345678", "12345678\0", "123456789012345", "123456789012345\0"].into_iter().map(str::to_owned));
+
+  // Single-byte flips at every 8-byte chunk boundary (0, 7, 8, 15, 16, 23, 24).
+  let base = b"0123456789abcdef012345678";
+  distinct_strs.push(String::from_utf8(base.to_vec()).unwrap());
+  for pos in [0usize, 7, 8, 15, 16, 23, 24] {
+    let mut mutated = base.to_vec();
+    mutated[pos] ^= 1;
+    distinct_strs.push(String::from_utf8(mutated).unwrap());
+  }
+
+  // Exercise both first_arg string hashing and target name hashing across chunk boundaries.
+  for s in &distinct_strs {
+    for _ in 0..3 {
+      log.info(vec![LogValue::String(s.clone())]);
+    }
+  }
+  assert_eq!(cap.snapshot().len(), distinct_strs.len());
+  assert_eq!(svc.sampled_dropped_count(), (distinct_strs.len() * 2) as u64);
+
+  cap.clear();
+  for s in &distinct_strs {
+    let tlog = svc.logger(s.as_str());
+    for _ in 0..2 {
+      tlog.info(vec![LogValue::Uint(99)]);
+    }
+  }
+  assert_eq!(cap.snapshot().len(), distinct_strs.len());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sampler_concurrent_cas_eviction_across_stale_ways() {
+  use std::sync::Barrier;
+
+  let (svc, cap, now) = new_clocked_service(LoggerLevel::Info);
+  let tick_ms = 1_000u64;
+  svc.set_sampling_policy(Some(SamplingPolicy::new(tick_ms, 2, 4)));
+
+  // Saturate all 4,096 x 2 = 8,192 slots at window 1 so every set has stale entries in both ways.
+  now.store(tick_ms, Ordering::Release);
+  let seed_log = svc.logger("svc:evict:seed");
+  for i in 0..20_000u64 {
+    seed_log.info(vec![LogValue::Uint(i)]);
+  }
+
+  // Advance to window 2 and race 8 threads on shared fresh keys to force concurrent CAS eviction
+  // (UPDATING_BIT contention + stale slot0/slot1 replacement).
+  now.store(2 * tick_ms, Ordering::Release);
+  cap.clear();
+
+  const THREADS: usize = 8;
+  const KEYS: usize = 16;
+  const PER_KEY_PER_THREAD: usize = 10;
+  let barrier = Arc::new(Barrier::new(THREADS));
+
+  let handles: Vec<_> = (0..THREADS)
+    .map(|_| {
+      let (svc, b) = (svc.clone(), Arc::clone(&barrier));
+      std::thread::spawn(move || {
+        let log = svc.logger("svc:evict:fresh");
+        b.wait();
+        for _ in 0..PER_KEY_PER_THREAD {
+          for k in 0..KEYS {
+            log.info(vec![LogValue::String(format!("fresh-evict-key-{k:02}"))]);
+          }
+        }
+      })
+    })
+    .collect();
+  for h in handles {
+    h.join().unwrap();
+  }
+
+  // Each of the 16 keys receives 80 events with initial=2, thereafter=4 -> 2 + (80 - 2) / 4 = 21 emitted.
+  let expected_per_key = 2 + (THREADS * PER_KEY_PER_THREAD - 2) / 4;
+  let mut per_key = BTreeMap::<String, usize>::new();
+  for m in cap.snapshot() {
+    if let Some(LogValue::String(k)) = m.args.first() {
+      *per_key.entry(k.clone()).or_default() += 1;
+    }
+  }
+  assert_eq!(per_key.len(), KEYS);
+  for (k, count) in per_key {
+    assert_eq!(count, expected_per_key, "key {k} had unexpected emission count after concurrent CAS eviction");
   }
 }

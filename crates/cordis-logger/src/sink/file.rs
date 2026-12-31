@@ -114,7 +114,9 @@ impl FileState {
   pub(super) fn reopen(&mut self) -> io::Result<()> {
     self.flush_buf()?;
     (self.file, self.size, self.bucket) = (None, 0, None);
-    self.open_in_dir(None)
+    self.open_in_dir(None)?;
+    self.last_error.clear();
+    Ok(())
   }
   fn archive_active_file(&mut self, archive_bucket: u64) -> io::Result<Option<(OsString, [u8; 16], u64)>> {
     match self.dir.symlink_metadata(&self.file_name) {

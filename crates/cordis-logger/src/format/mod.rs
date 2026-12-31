@@ -138,15 +138,37 @@ pub struct FormatOptions {
   pub span_list: bool,
   pub file: bool,
   pub line_number: bool,
+  pub thread_ids: bool,
+  pub thread_names: bool,
 }
 impl Default for FormatOptions {
   fn default() -> Self {
-    Self { format: OutputFormat::Pretty, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false, span_list: true, file: false, line_number: false }
+    Self {
+      format: OutputFormat::Pretty,
+      timestamps: false,
+      timestamp_format: TimestampFormat::Iso8601,
+      ansi: false,
+      span_list: true,
+      file: false,
+      line_number: false,
+      thread_ids: false,
+      thread_names: false,
+    }
   }
 }
 impl FormatOptions {
   pub const fn from_config(cfg: &ExporterConfig) -> Self {
-    Self { format: cfg.format, timestamps: cfg.timestamps, timestamp_format: cfg.timestamp_format, ansi: cfg.ansi, span_list: cfg.span_list, file: cfg.file, line_number: cfg.line_number }
+    Self {
+      format: cfg.format,
+      timestamps: cfg.timestamps,
+      timestamp_format: cfg.timestamp_format,
+      ansi: cfg.ansi,
+      span_list: cfg.span_list,
+      file: cfg.file,
+      line_number: cfg.line_number,
+      thread_ids: cfg.thread_ids,
+      thread_names: cfg.thread_names,
+    }
   }
   pub const fn with_file(mut self, file: bool) -> Self {
     self.file = file;
@@ -154,6 +176,14 @@ impl FormatOptions {
   }
   pub const fn with_line_number(mut self, line_number: bool) -> Self {
     self.line_number = line_number;
+    self
+  }
+  pub const fn with_thread_ids(mut self, thread_ids: bool) -> Self {
+    self.thread_ids = thread_ids;
+    self
+  }
+  pub const fn with_thread_names(mut self, thread_names: bool) -> Self {
+    self.thread_names = thread_names;
     self
   }
 }

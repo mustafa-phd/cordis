@@ -121,13 +121,16 @@ fn reopen_rejects_symlink_and_records_last_error() {
   let target = dir.join("outside.log");
   std::fs::write(&target, b"").unwrap();
 
-  // 1. Pre-spawn symlink rejection
+  // 1. Pre-spawn symlink rejection + recovery clears last_error immediately on reopen
   let pre_exp = FileExporter::new(FileExporterConfig::new(&active).with_exporter_config(block_cfg())).unwrap();
   std::fs::remove_file(&active).unwrap();
   symlink(&target, &active).unwrap();
   let pre_err = pre_exp.reopen().unwrap_err();
   assert_eq!(pre_err.kind(), io::ErrorKind::InvalidInput);
   assert_eq!(pre_exp.last_error().as_deref(), Some(pre_err.to_string().as_str()));
+  std::fs::remove_file(&active).unwrap();
+  pre_exp.reopen().unwrap();
+  assert_eq!(pre_exp.last_error(), None, "successful pre-spawn reopen must clear stale last_error");
   pre_exp.shutdown();
 
   // 2. Post-spawn symlink rejection + recovery after symlink removal
@@ -144,9 +147,11 @@ fn reopen_rejects_symlink_and_records_last_error() {
   assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
   assert_eq!(exp.last_error().as_deref(), Some(err.to_string().as_str()));
 
-  // Replacing the symlink with a clean path allows subsequent reopen + writes to recover.
+  // Replacing the symlink with a clean path allows subsequent reopen + writes to recover,
+  // and reopen itself clears last_error before any subsequent write.
   std::fs::remove_file(&active).unwrap();
   exp.reopen().unwrap();
+  assert_eq!(exp.last_error(), None, "successful post-spawn reopen must clear stale last_error");
   exp.export(&make_msg(2, 1_700_000_000_002, "recovered")).unwrap();
   exp.flush();
   exp.shutdown();

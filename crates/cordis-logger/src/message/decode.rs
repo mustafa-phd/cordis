@@ -271,11 +271,17 @@ struct MessageWireDe {
   file: Option<BoundedFile>,
   #[serde(default)]
   line: Option<u32>,
+  #[serde(default)]
+  thread_id: Option<u64>,
+  #[serde(default)]
+  thread_name: Option<BoundedName>,
 }
 
 impl From<MessageWireDe> for Message {
   fn from(mut w: MessageWireDe) -> Self {
     w.bindings.0.span_names = w.span_names.map(|v| v.0.into_iter().map(|s| s.0).collect::<Vec<_>>().into());
+    w.bindings.0.thread_id = w.thread_id;
+    w.bindings.0.thread_name = w.thread_name.map(|s| s.0);
     Self {
       sn: w.sn,
       ts: w.ts,

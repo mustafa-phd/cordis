@@ -171,6 +171,10 @@ impl SpanMeta {
     self.with_fields(|f| f.cloned())
   }
 
+  pub(super) fn fork(&self, tracestate: Option<Arc<TraceState>>) -> Arc<Self> {
+    Arc::new(Self { name: self.name.clone(), names: Arc::clone(&self.names), fields: self.current_fields_arc(), tracestate, dynamic: OnceLock::new() })
+  }
+
   pub(super) fn record_fields<K: Into<String>>(&self, fields: impl IntoIterator<Item = (K, LogValue)>) {
     let mut iter = fields.into_iter().peekable();
     if iter.peek().is_none() {

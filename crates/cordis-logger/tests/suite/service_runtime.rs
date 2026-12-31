@@ -5,6 +5,8 @@ use cordis_logger::{
   DEFAULT_BUFFER_CAPACITY, Exporter, ExporterConfig, LogValue, LoggerIntercept, LoggerLevel, LoggerService, LoggerType, Message, logger_component, logger_component_with_buffer_capacity,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::common::PtrObserver;
 use crate::common::{RecordingExporter, strip_console};
 
 #[test]
@@ -230,25 +232,11 @@ fn ring_buffer_retains_in_order_evicts_oldest_and_clears() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn ring_buffer_capacity_zero_disables_retention_and_keeps_tls_recycling_active() {
-  struct PtrObserver(Mutex<Vec<(usize, usize)>>);
-  impl Exporter for PtrObserver {
-    fn config(&self) -> ExporterConfig {
-      ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8())
-    }
-    fn export(&self, _: &Message) -> Result<(), String> {
-      Ok(())
-    }
-    fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
-      self.0.lock().unwrap().push((Arc::as_ptr(msg) as usize, Arc::strong_count(msg)));
-      Ok(())
-    }
-  }
-
   // Run on a fresh thread so TLS message pool state is isolated.
   std::thread::spawn(|| {
     let svc = LoggerService::with_buffer_capacity(0);
     strip_console(&svc);
-    let obs = Arc::new(PtrObserver(Mutex::new(Vec::new())));
+    let obs = PtrObserver::new();
     svc.register_exporter(obs.clone());
 
     let log = svc.logger("zero:cap");
@@ -257,7 +245,7 @@ fn ring_buffer_capacity_zero_disables_retention_and_keeps_tls_recycling_active()
     }
 
     assert!(svc.history().is_empty(), "capacity 0 must not retain messages");
-    let recs = obs.0.lock().unwrap();
+    let recs = obs.records();
     assert_eq!(recs.len(), 8);
     assert!(recs.iter().all(|&(_, count)| count == 1), "Arc::strong_count must stay 1 when ring buffer is disabled: {recs:?}");
     assert!(recs.windows(2).all(|w| w[0].0 == w[1].0), "TLS Arc<Message> pointer must be recycled when capacity is 0: {recs:?}");

@@ -59,7 +59,7 @@ pub struct SpanGuard {
   prev_meta: Option<Arc<SpanMeta>>,
   prev_state: u8,
   cur_state: u8,
-  lifecycle: Option<Box<LifecycleGuard>>,
+  lifecycle: Option<LifecycleGuard>,
   _not_send_sync: PhantomData<Rc<()>>,
 }
 impl Drop for SpanGuard {
@@ -95,7 +95,7 @@ impl PartialEq for Span {
 impl Span {
   fn with_meta(context: SpanContext, parent_names: Option<&Arc<[Arc<str>]>>, name: impl Into<Arc<str>>, fields: Option<SpanFieldsArc>, tracestate: Option<Arc<TraceState>>) -> Self {
     let arc = name.into();
-    let name = if arc.len() <= MAX_SPAN_NAME_BYTES { arc } else { Arc::from(&arc[..arc.floor_char_boundary(MAX_SPAN_NAME_BYTES)]) };
+    let name = if arc.len() <= MAX_SPAN_NAME_BYTES { arc } else { Arc::from(crate::clamp_str(&arc, MAX_SPAN_NAME_BYTES)) };
     let names = match parent_names {
       Some(p) if p.len() >= MAX_SPAN_CHAIN_DEPTH => Arc::clone(p),
       Some(p) if !p.is_empty() => p.iter().cloned().chain(std::iter::once(Arc::clone(&name))).collect(),
@@ -201,16 +201,7 @@ impl Span {
     self.meta.as_deref().and_then(SpanMeta::current_fields_arc).and_then(|n| n.get(key).cloned())
   }
   pub fn child(&self) -> Self {
-    let meta = self
-      .context
-      .is_valid()
-      .then(|| {
-        self
-          .meta
-          .as_deref()
-          .map(|m| Arc::new(SpanMeta { name: m.name.clone(), names: Arc::clone(&m.names), fields: m.current_fields_arc(), tracestate: m.tracestate.clone(), dynamic: OnceLock::new() }))
-      })
-      .flatten();
+    let meta = self.context.is_valid().then(|| self.meta.as_deref().map(|m| m.fork(m.tracestate.clone()))).flatten();
     Self { context: self.context.child(), meta, lifecycle: None }
   }
 
@@ -218,9 +209,8 @@ impl Span {
     let ts = (!tracestate.is_empty()).then(|| Arc::new(tracestate));
     self.meta = match self.meta.as_deref() {
       Some(m) => {
-        let fields = m.current_fields_arc();
-        (m.name.is_some() || !m.names.is_empty() || fields.is_some() || ts.is_some())
-          .then(|| Arc::new(SpanMeta { name: m.name.clone(), names: Arc::clone(&m.names), fields, tracestate: ts, dynamic: OnceLock::new() }))
+        let forked = m.fork(ts);
+        (forked.name.is_some() || !forked.names.is_empty() || forked.fields.is_some() || forked.tracestate.is_some()).then_some(forked)
       }
       None => ts.map(|tracestate| Arc::new(SpanMeta { name: None, names: Arc::from([]), fields: None, tracestate: Some(tracestate), dynamic: OnceLock::new() })),
     };

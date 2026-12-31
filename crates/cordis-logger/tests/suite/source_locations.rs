@@ -249,3 +249,108 @@ fn pooled_message_recycle_does_not_leak_callsite_into_internal_error_report() {
   assert_eq!(rows[2], ("logger".into(), LoggerType::Error, None, None));
   assert_eq!(rows[3], ("pool:iso".into(), LoggerType::Info, Some(file!().into()), Some(third_line)));
 }
+
+#[test]
+fn thread_ids_and_names_opt_in_formatting_wire_roundtrip_and_sanitization() {
+  let msg = make_msg(20, 1_700_000_000_020, "app", LoggerType::Info, "hello").with_thread_id(Some(7)).with_thread_name(Some("worker-alpha"));
+  assert_eq!(msg.thread_id(), Some(7));
+  assert_eq!(msg.thread_name(), Some("worker-alpha"));
+
+  let base = FormatOptions::default();
+  assert!(!base.thread_ids && !base.thread_names);
+  assert!(!ExporterConfig::default().thread_ids && !ExporterConfig::default().thread_names);
+
+  let render = |opts: FormatOptions, m: &Message| String::from_utf8(encode_record(opts, m).unwrap()).unwrap();
+  assert_eq!(render(base, &msg), "[I] app hello\n");
+  assert_eq!(render(base.with_thread_ids(true), &msg), "[I] app hello thread_id=7\n");
+  assert_eq!(render(base.with_thread_names(true), &msg), "[I] app hello thread_name=worker-alpha\n");
+  assert_eq!(render(base.with_thread_ids(true).with_thread_names(true), &msg), "[I] app hello thread_id=7 thread_name=worker-alpha\n");
+
+  let cfg = ExporterConfig::new().with_timestamps(false).with_thread_ids(true).with_thread_names(true);
+  assert_eq!(render(FormatOptions::from_config(&cfg), &msg), "[I] app hello thread_id=7 thread_name=worker-alpha\n");
+
+  // Sanitization of untrusted thread_name in pretty output.
+  let evil = msg.clone().with_thread_name(Some("bad\x1b[31m\n\u{202E}name"));
+  let evil_out = render(base.with_thread_names(true), &evil);
+  assert!(!evil_out.contains('\x1b'));
+  assert_eq!(evil_out.matches('\n').count(), 1);
+  assert!(evil_out.contains(r#"thread_name="bad\x1b[31m\n\u{202e}name""#), "unexpected sanitized thread_name: {evil_out:?}");
+
+  // Postcard roundtrip preserves thread_id and thread_name.
+  let raw = msg.to_postcard().unwrap();
+  let decoded = Message::from_postcard(&raw).unwrap();
+  assert_eq!(decoded, msg);
+  assert_eq!(decoded.thread_id(), Some(7));
+  assert_eq!(decoded.thread_name(), Some("worker-alpha"));
+
+  // Oversized thread_name (> MAX_SPAN_NAME_BYTES) is rejected on postcard decode.
+  let oversized = msg.clone().with_thread_name(Some("t".repeat(cordis_logger::MAX_SPAN_NAME_BYTES + 1)));
+  let over_err = Message::from_postcard(&oversized.to_postcard().unwrap()).expect_err("oversized thread_name must be rejected");
+  assert!(matches!(over_err, PostcardDecodeError::Postcard(postcard::Error::SerdeDeCustom)), "unexpected error: {over_err:?}");
+
+  #[cfg(feature = "json")]
+  {
+    let jbase = FormatOptions { format: OutputFormat::Json, ..FormatOptions::default() };
+    let render_json = |opts: FormatOptions, m: &Message| -> serde_json::Value { serde_json::from_slice(&encode_record(opts, m).unwrap()).unwrap() };
+
+    let v_off = render_json(jbase, &msg);
+    assert!(v_off.get("thread.id").is_none());
+    assert!(v_off.get("thread.name").is_none());
+
+    let v_both = render_json(jbase.with_thread_ids(true).with_thread_names(true), &msg);
+    assert_eq!(v_both["thread.id"], 7);
+    assert_eq!(v_both["thread.name"], "worker-alpha");
+
+    let wire_json = serde_json::to_string(&msg).unwrap();
+    assert_eq!(serde_json::from_str::<Message>(&wire_json).unwrap(), msg);
+
+    let legacy: Message = serde_json::from_str(r#"{"sn":1,"ts":2,"name":"legacy","type":"info","level":2,"args":[]}"#).unwrap();
+    assert_eq!(legacy.thread_id(), None);
+    assert_eq!(legacy.thread_name(), None);
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn service_captures_thread_metadata_only_when_opted_in() {
+  use crate::common::RecordingExporter;
+
+  // 1. Disabled by default: thread_id and thread_name are None (zero capture overhead).
+  let (svc_off, cap_off) = new_test_service(0, LoggerLevel::Info);
+  svc_off.logger("thr:off").info(vec!["no-thread".into()]);
+  let recs_off = cap_off.snapshot();
+  assert_eq!(recs_off.len(), 1);
+  assert_eq!(recs_off[0].thread_id(), None);
+  assert_eq!(recs_off[0].thread_name(), None);
+
+  // 2. Enabled on exporter: captures unique non-zero thread_id and exact thread name on named threads.
+  let svc_on = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc_on);
+  let cap_on = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8()).with_thread_ids(true).with_thread_names(true)));
+  svc_on.register_exporter(cap_on.clone());
+
+  let h1 = std::thread::Builder::new()
+    .name("cordis-worker-a".into())
+    .spawn({
+      let svc = svc_on.clone();
+      move || svc.logger("thr:on").info(vec!["from-a".into()])
+    })
+    .unwrap();
+  let h2 = std::thread::Builder::new()
+    .name("cordis-worker-b".into())
+    .spawn({
+      let svc = svc_on.clone();
+      move || svc.logger("thr:on").info(vec!["from-b".into()])
+    })
+    .unwrap();
+  h1.join().unwrap();
+  h2.join().unwrap();
+
+  let recs = cap_on.snapshot();
+  assert_eq!(recs.len(), 2);
+  let a = recs.iter().find(|m| m.thread_name() == Some("cordis-worker-a")).expect("worker-a record");
+  let b = recs.iter().find(|m| m.thread_name() == Some("cordis-worker-b")).expect("worker-b record");
+  assert!(a.thread_id().is_some_and(|id| id > 0));
+  assert!(b.thread_id().is_some_and(|id| id > 0));
+  assert_ne!(a.thread_id(), b.thread_id());
+}

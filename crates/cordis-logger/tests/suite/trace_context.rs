@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use cordis_logger::{
   FormatOptions, Instrument as _, LogValue, LoggerLevel, LoggerService, MAX_TRACESTATE_BYTES, MAX_TRACESTATE_ENTRIES, Message, OutputFormat, Span, SpanContext, SpanEvents, TRACE_FLAG_SAMPLED,
-  TimestampFormat, TraceState, encode_record,
+  TraceState, encode_record,
 };
 
 use crate::common::{RecordingExporter, service_clean};
@@ -193,7 +193,7 @@ fn local_parent_child_tree_emits_parent_span_id_in_message_json_pretty_and_postc
   }
 
   // Pretty format omits parent_span_id for root and includes 16-char lowercase hex for child.
-  let pretty_opts = FormatOptions { format: OutputFormat::Pretty, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false, span_list: true, file: false, line_number: false };
+  let pretty_opts = FormatOptions { format: OutputFormat::Pretty, ..FormatOptions::default() };
   let root_pretty = String::from_utf8(encode_record(pretty_opts, &msgs[0]).unwrap()).unwrap();
   let child_pretty = String::from_utf8(encode_record(pretty_opts, &msgs[1]).unwrap()).unwrap();
   assert!(!root_pretty.contains("parent_span_id="));
@@ -202,7 +202,7 @@ fn local_parent_child_tree_emits_parent_span_id_in_message_json_pretty_and_postc
 
   #[cfg(feature = "json")]
   {
-    let json_opts = FormatOptions { format: OutputFormat::Json, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false, span_list: true, file: false, line_number: false };
+    let json_opts = FormatOptions { format: OutputFormat::Json, ..FormatOptions::default() };
     let j_root: serde_json::Value = serde_json::from_slice(&encode_record(json_opts, &msgs[0]).unwrap()).unwrap();
     let j_child: serde_json::Value = serde_json::from_slice(&encode_record(json_opts, &msgs[1]).unwrap()).unwrap();
 

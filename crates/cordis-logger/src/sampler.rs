@@ -183,12 +183,20 @@ impl Sampler {
 
   #[inline]
   pub(crate) fn allow_at(&self, level: u8, target: &str, first_arg: Option<&LogValue>, now_ms: u64) -> bool {
-    if self.policy.tick_ms == 0 {
-      return should_emit(self.policy, 1);
-    }
+    let window = match now_ms.checked_div(self.policy.tick_ms) {
+      Some(w) => w,
+      None => {
+        if self.policy.initial > 0 || self.policy.thereafter == 1 {
+          return true;
+        }
+        if self.policy.thereafter == 0 {
+          return false;
+        }
+        0
+      }
+    };
     let (set_idx, tag) = self.hash_key(level, target, first_arg);
     let [slot0, slot1] = &self.sets[set_idx].slots;
-    let window = now_ms / self.policy.tick_ms;
 
     loop {
       let s0 = slot0.state.load(Ordering::Acquire);

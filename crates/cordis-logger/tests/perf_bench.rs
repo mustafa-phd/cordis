@@ -26,6 +26,21 @@ fn bench(name: &str, iters: u32, f: impl FnMut()) {
   let _ = bench_median(name, 7, iters, f);
 }
 
+struct NoopExporter(ExporterConfig);
+impl Exporter for NoopExporter {
+  fn config(&self) -> ExporterConfig {
+    self.0.clone()
+  }
+  fn export(&self, msg: &Message) -> Result<(), String> {
+    black_box(msg.sn);
+    Ok(())
+  }
+  fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
+    black_box(msg.sn);
+    Ok(())
+  }
+}
+
 fn ascii_msg() -> Arc<Message> {
   Arc::new(Message {
     sn: 12_345,
@@ -78,9 +93,9 @@ fn run_perf_benchmarks() {
   let msg_esc = escaped_msg();
   let mut scratch = EncodeScratch::new(512);
 
-  let opts_pretty = FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: false, span_list: true, file: false, line_number: false };
-  let opts_pretty_ansi = FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: true, span_list: true, file: false, line_number: false };
-  let opts_pc = FormatOptions { format: OutputFormat::Postcard, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: false, span_list: true, file: false, line_number: false };
+  let opts_pretty = FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ..FormatOptions::default() };
+  let opts_pretty_ansi = FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: true, ..FormatOptions::default() };
+  let opts_pc = FormatOptions { format: OutputFormat::Postcard, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ..FormatOptions::default() };
 
   bench("encode_pretty_ascii_iso", 50_000, || {
     encode_record_into(opts_pretty, &msg_ascii, &mut scratch).unwrap();
@@ -94,8 +109,8 @@ fn run_perf_benchmarks() {
 
   #[cfg(feature = "json")]
   {
-    let opts_json = FormatOptions { format: OutputFormat::Json, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: false, span_list: true, file: false, line_number: false };
-    let opts_json_epoch = FormatOptions { format: OutputFormat::Json, timestamps: true, timestamp_format: TimestampFormat::EpochMs, ansi: false, span_list: true, file: false, line_number: false };
+    let opts_json = FormatOptions { format: OutputFormat::Json, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ..FormatOptions::default() };
+    let opts_json_epoch = FormatOptions { format: OutputFormat::Json, timestamps: true, timestamp_format: TimestampFormat::EpochMs, ..FormatOptions::default() };
 
     bench("encode_json_ascii_iso", 50_000, || {
       encode_record_into(opts_json, &msg_ascii, &mut scratch).unwrap();
@@ -210,20 +225,6 @@ fn run_perf_benchmarks() {
     });
   }
 
-  struct NoopExporter(ExporterConfig);
-  impl Exporter for NoopExporter {
-    fn config(&self) -> ExporterConfig {
-      self.0.clone()
-    }
-    fn export(&self, msg: &Message) -> Result<(), String> {
-      black_box(msg.sn);
-      Ok(())
-    }
-    fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
-      black_box(msg.sn);
-      Ok(())
-    }
-  }
   let noop_svc = LoggerService::new();
   if let Some(cid) = noop_svc.console_exporter_id() {
     noop_svc.remove_exporter(cid);
@@ -593,21 +594,6 @@ fn bench_shared_queue_mt_scaling() {
 #[test]
 #[ignore = "Sampler single- and multi-threaded hot-path benchmark; run with cargo test --release --all-features -p cordis-logger --test perf_bench bench_sampler_hot_paths -- --exact --ignored --nocapture --test-threads=1"]
 fn bench_sampler_hot_paths() {
-  struct NoopExporter(ExporterConfig);
-  impl Exporter for NoopExporter {
-    fn config(&self) -> ExporterConfig {
-      self.0.clone()
-    }
-    fn export(&self, msg: &Message) -> Result<(), String> {
-      black_box(msg.sn);
-      Ok(())
-    }
-    fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
-      black_box(msg.sn);
-      Ok(())
-    }
-  }
-
   let make_svc = |policy: SamplingPolicy| {
     let svc = LoggerService::with_clock(0, || 1_700_000_000_000);
     if let Some(cid) = svc.console_exporter_id() {
@@ -732,4 +718,71 @@ fn bench_sampler_hot_paths() {
     let total_ops = (threads * per_thread) as f64;
     println!("sampler_mt_{threads}t_shared_int                {:>6.2} M ops/s  ({:>5.1} ns/op wall)", total_ops / med / 1e6, med * 1e9 / total_ops);
   }
+}
+
+#[test]
+#[ignore = "Span ID contention & lifecycle entry benchmark; run with cargo test --release --all-features -p cordis-logger --test perf_bench bench_span_contention_and_lifecycle -- --exact --ignored --nocapture --test-threads=1"]
+fn bench_span_contention_and_lifecycle() {
+  use cordis_logger::SpanEvents;
+
+  for &threads in &[1usize, 4, 8] {
+    let per_thread = 250_000usize;
+    let mut medians = Vec::with_capacity(5);
+    for _ in 0..5 {
+      let barrier = Arc::new(Barrier::new(threads));
+      let start_b = Arc::new(Barrier::new(threads + 1));
+      let end_b = Arc::new(Barrier::new(threads + 1));
+      let handles: Vec<_> = (0..threads)
+        .map(|_| {
+          let (b, sb, eb) = (Arc::clone(&barrier), Arc::clone(&start_b), Arc::clone(&end_b));
+          std::thread::spawn(move || {
+            b.wait();
+            sb.wait();
+            let mut acc = 0u64;
+            for _ in 0..per_thread {
+              let root = SpanContext::generate();
+              let child = root.child();
+              acc ^= u64::from_ne_bytes(child.span_id());
+            }
+            black_box(acc);
+            eb.wait();
+          })
+        })
+        .collect();
+      start_b.wait();
+      let t0 = Instant::now();
+      end_b.wait();
+      let elapsed = t0.elapsed();
+      for h in handles {
+        h.join().unwrap();
+      }
+      medians.push(elapsed.as_secs_f64());
+    }
+    medians.sort_by(f64::total_cmp);
+    let med = medians[medians.len() / 2];
+    let total_ops = (threads * per_thread) as f64;
+    println!("span_ctx_gen_child_{threads}t                  {:>6.2} M ops/s  ({:>5.1} ns/op wall)", total_ops / med / 1e6, med * 1e9 / total_ops);
+  }
+
+  let svc = LoggerService::new();
+  if let Some(cid) = svc.console_exporter_id() {
+    svc.remove_exporter(cid);
+  }
+  svc.refresh_env_log_filter_from(|_| None);
+  svc.register_exporter(Arc::new(NoopExporter(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8()))));
+  svc.set_span_events(SpanEvents::CLOSE);
+  let log = svc.logger("bench:lc");
+  let close_span = log.span("close_only");
+  bench("span_enter_exit_lifecycle_close", 500_000, || {
+    let _g = close_span.enter();
+    black_box(SpanContext::current());
+  });
+
+  svc.set_span_events(SpanEvents::EXIT | SpanEvents::CLOSE);
+  svc.set_span_event_level(LoggerLevel::Info);
+  let exit_close_span = log.span("exit_close");
+  bench("span_enter_exit_lifecycle_exit_close", 200_000, || {
+    let _g = exit_close_span.enter();
+    black_box(SpanContext::current());
+  });
 }

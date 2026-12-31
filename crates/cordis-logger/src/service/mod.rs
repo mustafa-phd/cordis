@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 pub use logger::Logger;
 
-use dispatch::{CACHE_EPOCH_MASK, DispatchSnapshot, Entry, OK_SHARDS, RingBuffer, alloc_message, classify_levels, compute_gate, level_allows, recycle_message};
+use dispatch::{CACHE_EPOCH_MASK, DispatchSnapshot, Entry, OK_SHARDS, RingBuffer, alloc_message, classify_levels, compute_capture_thread, compute_gate, level_allows, recycle_message};
 #[cfg(not(target_arch = "wasm32"))]
 use dispatch::{LOCAL, LOCAL_SHARD, SEQ_BATCH, SeqBatch};
 
@@ -131,6 +131,7 @@ impl LoggerService {
       exporters: vec![Entry { id: 1, exporter: Arc::new(ConsoleExporter::new()), config: cfg, rule, status: Arc::default() }],
       env_filter,
       buffer_enabled: capacity > 0,
+      capture_thread: 0,
       sampler: None,
     });
     let (max_p1, gate) = compute_gate(&snap);
@@ -165,14 +166,7 @@ impl LoggerService {
     #[cfg(not(target_arch = "wasm32"))]
     {
       static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
-      LOCAL_SHARD.with(|s| match s.get() {
-        usize::MAX => {
-          let i = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (OK_SHARDS - 1);
-          s.set(i);
-          i
-        }
-        i => i,
-      })
+      crate::tls_shard_idx(&LOCAL_SHARD, &NEXT_SHARD, OK_SHARDS)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -210,6 +204,7 @@ impl LoggerService {
     let mut reg = lock(&self.inner.reg);
     let mut next = (**self.inner.snapshot.0.load()).clone();
     let out = f(&mut reg, &mut next)?;
+    next.capture_thread = compute_capture_thread(&next.exporters);
     next.epoch = (next.epoch.wrapping_add(1) & CACHE_EPOCH_MASK).max(1);
     let (max_p1, gate) = compute_gate(&next);
     self.inner.snapshot.0.store(Arc::new(next));
@@ -311,20 +306,16 @@ impl LoggerService {
   }
 
   pub fn attach(&self, ctx: &Context) -> Result<Disposable, CoreError> {
-    struct Guard;
-    impl Drop for Guard {
-      fn drop(&mut self) {
-        let _ = IN_ERROR_LOG.try_with(|f| f.set(false));
-      }
-    }
     let (svc, realm) = (self.clone(), ctx.realm_id(Self::NAME));
     ctx.on_error(move |report| {
-      if report.realm_id(Self::NAME) != realm || !IN_ERROR_LOG.try_with(|f| !f.replace(true)).unwrap_or(false) {
+      if report.realm_id(Self::NAME) != realm {
         return Ok(());
       }
-      let (_g, msg) = (Guard, vec![LogValue::from(report.error.to_string())]);
-      let ic = report.resolve_intercept(&svc);
-      svc.make_logger(ic.name.filter(|s| !s.is_empty()).unwrap_or_else(|| hyphenate(&report.fiber_name())), ic.level).error(msg);
+      crate::with_reentrancy_guard(&IN_ERROR_LOG, || {
+        let msg = vec![LogValue::from(report.error.to_string())];
+        let ic = report.resolve_intercept(&svc);
+        svc.make_logger(ic.name.filter(|s| !s.is_empty()).unwrap_or_else(|| hyphenate(&report.fiber_name())), ic.level).error(msg);
+      });
       Ok(())
     })
   }
@@ -404,8 +395,9 @@ impl LoggerService {
   }
 
   fn make_logger(&self, mut name: String, level: Option<u8>) -> Logger {
-    if name.len() > MAX_SPAN_NAME_BYTES {
-      name.truncate(name.floor_char_boundary(MAX_SPAN_NAME_BYTES));
+    let clamped = crate::clamp_str(&name, MAX_SPAN_NAME_BYTES).len();
+    if clamped < name.len() {
+      name.truncate(clamped);
       name.shrink_to_fit();
     }
     let shared_name = Arc::from(name.as_str());
@@ -441,7 +433,8 @@ impl LoggerService {
       self.now_ms()
     };
     let (sn, pooled, shard_idx) = self.acquire_local(is_report);
-    let make = |span: Option<(SpanContext, Option<&SpanMeta>)>| alloc_message((sn, ts, kind, level, location), name, shared_name, args, span, pooled, fill_bindings);
+    let capture_thread = if is_report { 0 } else { snap.capture_thread };
+    let make = |span: Option<(SpanContext, Option<&SpanMeta>)>| alloc_message((sn, ts, kind, level, location), (name, shared_name), args, span, capture_thread, pooled, fill_bindings);
     let msg = if is_report {
       make(None)
     } else if explicit_span.is_some() {

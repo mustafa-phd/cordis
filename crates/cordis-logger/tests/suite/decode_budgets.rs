@@ -7,47 +7,7 @@ use cordis_logger::{
 };
 use serde::Serialize;
 
-#[derive(Serialize)]
-struct RawMessageWireMap {
-  sn: u64,
-  ts: u64,
-  name: String,
-  #[serde(rename = "type")]
-  kind: LoggerType,
-  level: u8,
-  args: Vec<LogValue>,
-  bindings: BTreeMap<String, LogValue>,
-  trace_id: Option<[u8; 16]>,
-  span_id: Option<[u8; 8]>,
-  parent_span_id: Option<[u8; 8]>,
-  trace_flags: u8,
-  span_name: Option<String>,
-  span_names: Option<Vec<String>>,
-  tracestate: Option<String>,
-  file: Option<String>,
-  line: Option<u32>,
-}
-
-fn base_wire_map() -> RawMessageWireMap {
-  RawMessageWireMap {
-    sn: 1,
-    ts: 1_700_000_000_000,
-    name: "svc:test".into(),
-    kind: LoggerType::Info,
-    level: LoggerLevel::Info.as_u8(),
-    args: Vec::new(),
-    bindings: BTreeMap::new(),
-    trace_id: None,
-    span_id: None,
-    parent_span_id: None,
-    trace_flags: 0,
-    span_name: None,
-    span_names: None,
-    tracestate: None,
-    file: None,
-    line: None,
-  }
-}
+use crate::common::base_wire_map;
 
 fn make_nested_array(depth: usize) -> LogValue {
   let mut v = LogValue::Int(1);

@@ -149,6 +149,10 @@ struct JsonEnvelope<'a> {
   code_file_path: Option<&'a str>,
   #[serde(rename = "code.line.number", skip_serializing_if = "Option::is_none")]
   code_line_number: Option<u32>,
+  #[serde(rename = "thread.id", skip_serializing_if = "Option::is_none")]
+  thread_id: Option<u64>,
+  #[serde(rename = "thread.name", skip_serializing_if = "Option::is_none")]
+  thread_name: Option<&'a str>,
 }
 
 pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
@@ -183,6 +187,8 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
   };
   let code_file_path = opts.file.then_some(msg.file.as_deref()).flatten();
   let code_line_number = opts.line_number.then_some(msg.line).flatten();
+  let thread_id = opts.thread_ids.then(|| msg.thread_id()).flatten();
+  let thread_name = opts.thread_names.then(|| msg.thread_name()).flatten();
   let env = JsonEnvelope {
     sn: msg.sn,
     ts,
@@ -200,6 +206,8 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
     tracestate,
     code_file_path,
     code_line_number,
+    thread_id,
+    thread_name,
   };
   scratch.buf.reserve(256.min(max_bytes));
   let mut writer = BoundedVecWriter { buf: &mut scratch.buf, max_bytes, overflow: false };
