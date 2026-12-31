@@ -926,3 +926,183 @@ async fn linux_recreated_dir_restores_watch_on_add_while_old_handle_open() {
   w1.dispose();
   wait_until("recreated target cleanup", || async { count_inotify_watches() <= initial_wd }).await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_stale_dir_replacement_at_max_os_watches_succeeds_1_for_1() {
+  let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
+
+  let local: Arc<dyn FsProvider> = Arc::new(LocalFs::new());
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::clone(&local)).unwrap();
+
+  for recursive in [false, true] {
+    let dir = TempDir::new_canonical(&format!("fs-stale-cap-1for1-rec-{recursive}"));
+    dir.create_dir("parent/target");
+    dir.create_dir("other");
+    let target_url = dir_url(&dir, "parent/target/");
+
+    let mut w1 = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive }).await;
+    assert_eq!(count_inotify_watches(), initial_wd + 1, "recursive={recursive}: expected 1 active watch");
+
+    // Rename unwatched parent/ so parent/target/ becomes a new inode without emitting events on target/.
+    std::fs::rename(dir.join("parent"), dir.join("parent_old")).unwrap();
+    dir.create_dir("parent/target");
+
+    // Hold exact cap = 1: 1-for-1 replacement of stale parent/target/ must succeed, while adding a new path must still fail.
+    let quota_guard = MaxOsWatchesGuard::set(1);
+    let mut w2 = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive }).await;
+    assert_eq!(count_inotify_watches(), initial_wd + 1, "recursive={recursive}: 1-for-1 refresh must keep watch count at cap");
+
+    let w_extra = Arc::new(Watcher::new(dir_url(&dir, "other/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }));
+    let (err_tx, err_rx) = oneshot::channel();
+    let err_tx = std::sync::Mutex::new(Some(err_tx));
+    let _err_unsub = w_extra.on_error(move |err| {
+      if let Some(tx) = err_tx.lock().unwrap().take() {
+        let _ = tx.send(err);
+      }
+    });
+    let extra_disposer = {
+      let (l, w) = (Arc::clone(&local), Arc::clone(&w_extra));
+      crate::common::watch_off_runtime(move || l.watch(w)).unwrap()
+    };
+    let err = tokio::time::timeout(Duration::from_secs(5), err_rx).await.expect("timed out waiting for cap ENOSPC").unwrap();
+    assert_eq!(err.code, FsErrorCode::Busy, "recursive={recursive}: new unrelated path at cap must fail with Busy");
+    extra_disposer();
+    w_extra.dispose();
+    drop(quota_guard);
+
+    dir.write_file("parent/target/live.txt", "ok");
+    w2.expect(WatchEventKind::Create, "/parent/target/live.txt").await;
+    w1.expect(WatchEventKind::Create, "/parent/target/live.txt").await;
+
+    w2.dispose();
+    w1.dispose();
+    wait_until("stale 1-for-1 cap cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+  }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_stale_dir_refresh_failure_rolls_back_probe_wd() {
+  let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
+
+  let local: Arc<dyn FsProvider> = Arc::new(LocalFs::new());
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::clone(&local)).unwrap();
+
+  // 1. Failure in open_dir_nofollow after probe add_watch_linux succeeds on a replaced non-directory.
+  {
+    let dir = TempDir::new_canonical("fs-stale-refresh-open-fail");
+    dir.create_dir("pauser");
+    dir.create_dir("parent/target");
+
+    let (pause_tx, pause_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let pause_tx = std::sync::Mutex::new(Some(pause_tx));
+    let resume_rx = std::sync::Mutex::new(Some(resume_rx));
+
+    let pauser = WatchHarness::start_exclusive(
+      &fs,
+      &dir_url(&dir, "pauser/"),
+      WatchOptions {
+        debounce_ms: Some(0),
+        filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+          if rel.ends_with("pause.txt")
+            && let Some(tx) = pause_tx.lock().unwrap().take()
+          {
+            let _ = tx.send(());
+            if let Some(rx) = resume_rx.lock().unwrap().take() {
+              let _ = rx.recv();
+            }
+          }
+          true
+        }))),
+        recursive: false,
+      },
+    )
+    .await;
+    let pauser_wd = count_inotify_watches();
+
+    let target_url = dir_url(&dir, "parent/target/");
+    let w1 = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+    assert_eq!(count_inotify_watches(), pauser_wd + 1);
+
+    dir.write_file("pauser/pause.txt", "1");
+    tokio::time::timeout(Duration::from_secs(5), pause_rx).await.expect("pauser did not trigger").unwrap();
+
+    // Move unwatched parent/ away and create a new parent/target/ directory so watch registration accepts it.
+    std::fs::rename(dir.join("parent"), dir.join("parent_old")).unwrap();
+    dir.create_dir("parent/target");
+
+    let w2 = Arc::new(Watcher::new(target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }));
+    let (err_tx, err_rx) = oneshot::channel();
+    let err_tx = std::sync::Mutex::new(Some(err_tx));
+    let _err_unsub = w2.on_error(move |err| {
+      if let Some(tx) = err_tx.lock().unwrap().take() {
+        let _ = tx.send(err);
+      }
+    });
+    let w2_disposer = {
+      let (l, w) = (Arc::clone(&local), Arc::clone(&w2));
+      crate::common::watch_off_runtime(move || l.watch(w)).unwrap()
+    };
+
+    // Before the hub worker resumes, swap parent/target with a regular file so inotify::add_watch succeeds
+    // with a brand-new probe wd while watch_tree_linux's open_dir_nofollow fails with ENOTDIR.
+    std::fs::remove_dir_all(dir.join("parent/target")).unwrap();
+    dir.write_file("parent/target", "not-a-dir");
+
+    let _ = resume_tx.send(());
+    let _err = tokio::time::timeout(Duration::from_secs(5), err_rx).await.expect("timed out waiting for refresh error").unwrap();
+
+    // Only pauser's watch must remain; neither old_wd nor the probe wd may leak.
+    assert_eq!(count_inotify_watches(), pauser_wd, "stale refresh open_dir_nofollow failure leaked probe wd");
+
+    w2_disposer();
+    w2.dispose();
+    w1.dispose();
+    pauser.dispose();
+    wait_until("stale refresh open_dir_nofollow cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+  }
+
+  // 2. ENOSPC failure during recursive refresh when replaced directory now has a subdirectory exceeding cap.
+  {
+    let dir = TempDir::new_canonical("fs-stale-refresh-enospc-fail");
+    dir.create_dir("parent/target");
+    let target_url = dir_url(&dir, "parent/target/");
+
+    let w1 = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+    assert_eq!(count_inotify_watches(), initial_wd + 1);
+
+    std::fs::rename(dir.join("parent"), dir.join("parent_old")).unwrap();
+    dir.create_dir("parent/target/sub");
+
+    let quota_guard = MaxOsWatchesGuard::set(1);
+    let w2 = Arc::new(Watcher::new(target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }));
+    let (err_tx, err_rx) = oneshot::channel();
+    let err_tx = std::sync::Mutex::new(Some(err_tx));
+    let _err_unsub = w2.on_error(move |err| {
+      if let Some(tx) = err_tx.lock().unwrap().take() {
+        let _ = tx.send(err);
+      }
+    });
+    let w2_disposer = {
+      let (l, w) = (Arc::clone(&local), Arc::clone(&w2));
+      crate::common::watch_off_runtime(move || l.watch(w)).unwrap()
+    };
+
+    let err = tokio::time::timeout(Duration::from_secs(5), err_rx).await.expect("timed out waiting for ENOSPC refresh error").unwrap();
+    assert_eq!(err.code, FsErrorCode::Busy, "expected Busy on recursive refresh ENOSPC, got {err:?}");
+    drop(quota_guard);
+
+    assert_eq!(count_inotify_watches(), initial_wd, "stale recursive refresh ENOSPC leaked inotify wd");
+
+    w2_disposer();
+    w2.dispose();
+    w1.dispose();
+    wait_until("stale refresh enospc cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+  }
+}

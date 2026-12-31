@@ -358,12 +358,13 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
-  fn add_watch_linux(&self, path: &Path) -> Result<i32, Errno> {
+  fn add_watch_linux(&self, path: &Path, replacing: Option<i32>) -> Result<i32, Errno> {
     let wd = inotify::add_watch(&*self.fd, path, LINUX_WATCH_FLAGS)?;
     let cap = MAX_OS_WATCHES.load(Ordering::Acquire);
     if cap < usize::MAX {
       let map = read(&self.wd_to_path);
-      if !map.contains_key(&wd) && map.len() >= cap {
+      let effective_len = if replacing.is_some_and(|old| old != wd && map.get(&old).is_some_and(|cur| cur.as_ref() == path)) { map.len().saturating_sub(1) } else { map.len() };
+      if !map.contains_key(&wd) && effective_len >= cap {
         drop(map);
         let _ = inotify::remove_watch(&*self.fd, wd);
         return Err(Errno::NOSPC);
@@ -374,7 +375,7 @@ impl OsWatchTable {
 
   #[cfg(target_os = "linux")]
   fn register_watch_linux(&mut self, path: PathBuf) -> Result<(i32, Option<Arc<Path>>), Errno> {
-    let wd = self.add_watch_linux(&path)?;
+    let wd = self.add_watch_linux(&path, self.os_dirs.get(&path).copied())?;
     let old_wd = self.os_dirs.insert(path.clone(), wd);
     let mut map = write(&self.wd_to_path);
     if let Some(prev_wd) = old_wd
@@ -675,20 +676,22 @@ impl OsWatchTable {
 
   #[cfg(target_os = "linux")]
   fn restore_linux_watch_if_stale(&mut self, root: &Path, want_rec: bool) -> notify::Result<()> {
+    let mut probe_wd = None;
     if let Some(&old_wd) = self.os_dirs.get(root) {
-      let wd = self.add_watch_linux(root).map_err(|e| errno_to_notify(e, Some(root)))?;
+      let wd = self.add_watch_linux(root, Some(old_wd)).map_err(|e| errno_to_notify(e, Some(root)))?;
       if wd == old_wd {
         return Ok(());
       }
       self.forget_linux_subtree(root);
+      probe_wd = Some(wd);
     }
-    if want_rec {
-      self.watch_tree_linux(root)?;
-      self.pending_watch.retain(|p| !p.starts_with(root));
-      Ok(())
-    } else {
-      self.watch_single_linux(root)
+    let res = if want_rec { self.watch_tree_linux(root).inspect(|()| self.pending_watch.retain(|p| !p.starts_with(root))) } else { self.watch_single_linux(root) };
+    if let Some(wd) = probe_wd
+      && !read(&self.wd_to_path).contains_key(&wd)
+    {
+      let _ = inotify::remove_watch(&*self.fd, wd);
     }
+    res
   }
 
   pub(super) fn add(&mut self, root: &Path, recursive: bool) -> notify::Result<()> {

@@ -4783,3 +4783,116 @@ async fn local_watch_and_resolve_watch_url_guard_tokio_runtime_threads() {
   .await;
   w.dispose();
 }
+
+#[tokio::test]
+async fn exclusive_atomic_writes_concurrent_symlink_refusal_and_no_temp_leaks() {
+  let root = TestDir::new("exclusive-atomic-writes");
+  let assert_no_temp_files = |dir: &Path| {
+    let temps: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| is_temporary_file(name)).collect();
+    assert!(temps.is_empty(), "leftover temp files in {}: {temps:?}", dir.display());
+  };
+
+  // 1. Concurrent write_file_atomic_nofollow(..., force = false): exactly one writer succeeds and no temp files remain.
+  {
+    let sub = root.join("nofollow_race");
+    std::fs::create_dir_all(&sub).unwrap();
+    let target = sub.join("secret.key");
+    const WRITERS: usize = 8;
+    let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
+    let mut handles = Vec::with_capacity(WRITERS);
+    for id in 0..WRITERS {
+      let b = Arc::clone(&barrier);
+      let p = target.clone();
+      handles.push(std::thread::spawn(move || {
+        let payload = format!("writer-{id}");
+        b.wait();
+        cordis_fs::write_file_atomic_nofollow(&p, payload.as_bytes(), 0o600, "secret key", false).map(|()| payload)
+      }));
+    }
+    let mut winners = Vec::new();
+    let mut losers = Vec::new();
+    for h in handles {
+      match h.join().unwrap() {
+        Ok(payload) => winners.push(payload),
+        Err(err) => losers.push(err),
+      }
+    }
+    assert_eq!(winners.len(), 1, "expected exactly 1 exclusive nofollow winner, got {winners:?}");
+    assert_eq!(losers.len(), WRITERS - 1);
+    for err in &losers {
+      assert!(err.contains("refusing to overwrite existing secret key"), "unexpected loser error: {err}");
+    }
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), winners[0]);
+    assert_no_temp_files(&sub);
+  }
+
+  // 2. Concurrent LocalFs exclusive atomic writes: exactly one writer succeeds, others get AlreadyExists, no temp leaks.
+  {
+    let sub = root.join("localfs_race");
+    std::fs::create_dir_all(&sub).unwrap();
+    let fs = Arc::new(confined_local_fs(&root.url(""), FsPermissionSet::ALL));
+    let target_url = root.url("localfs_race/token.dat");
+    const WRITERS: usize = 8;
+    let barrier = Arc::new(tokio::sync::Barrier::new(WRITERS));
+    let mut handles = Vec::with_capacity(WRITERS);
+    for id in 0..WRITERS {
+      let b = Arc::clone(&barrier);
+      let fs = Arc::clone(&fs);
+      let u = target_url.clone();
+      handles.push(tokio::spawn(async move {
+        let payload = format!("async-writer-{id}");
+        b.wait().await;
+        fs.write_file_with(&u, payload.as_bytes(), WriteOptions { atomic: true, exclusive: true, ..Default::default() }).await.map(|_| payload)
+      }));
+    }
+    let mut winners = Vec::new();
+    let mut losers = Vec::new();
+    for h in handles {
+      match h.await.unwrap() {
+        Ok(payload) => winners.push(payload),
+        Err(err) => losers.push(err),
+      }
+    }
+    assert_eq!(winners.len(), 1, "expected exactly 1 exclusive LocalFs winner, got {winners:?}");
+    assert_eq!(losers.len(), WRITERS - 1);
+    for err in &losers {
+      assert_eq!(err.code, FsErrorCode::AlreadyExists, "unexpected LocalFs loser error: {err:?}");
+    }
+    assert_eq!(std::fs::read_to_string(sub.join("token.dat")).unwrap(), winners[0]);
+    assert_no_temp_files(&sub);
+  }
+
+  // 3. Existing symlink refusal (live + dangling) for exclusive writes leaves targets intact and leaks no temp files.
+  #[cfg(unix)]
+  {
+    let sub = root.join("symlink_refusal");
+    std::fs::create_dir_all(&sub).unwrap();
+    let real_target = sub.join("real.txt");
+    std::fs::write(&real_target, "original").unwrap();
+    let live_link = sub.join("live_link.txt");
+    let dangling_link = sub.join("dangling_link.txt");
+    let missing_target = sub.join("missing.txt");
+    std::os::unix::fs::symlink(&real_target, &live_link).unwrap();
+    std::os::unix::fs::symlink(&missing_target, &dangling_link).unwrap();
+
+    for (path, name) in [(&live_link, "live_link.txt"), (&dangling_link, "dangling_link.txt")] {
+      let err = cordis_fs::write_file_atomic_nofollow(path, b"clobber", 0o600, "secret key", false).unwrap_err();
+      assert!(err.contains("refusing to overwrite symlink secret key"), "nofollow {name}: {err}");
+    }
+
+    let confined = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
+    let unconfined = local_fs();
+    let opts = WriteOptions { atomic: true, exclusive: true, ..Default::default() };
+    for name in ["live_link.txt", "dangling_link.txt"] {
+      let u = root.url(&format!("symlink_refusal/{name}"));
+      assert_err!(confined.write_file_with(&u, "clobber", opts.clone()).await, InterceptDenied, "confined {name}");
+      assert_err!(unconfined.write_file_with(&u, "clobber", opts.clone()).await, AlreadyExists, "unconfined {name}");
+    }
+
+    assert_eq!(std::fs::read_to_string(&real_target).unwrap(), "original");
+    assert!(!missing_target.exists(), "dangling symlink target must not be created");
+    assert!(std::fs::symlink_metadata(&live_link).unwrap().file_type().is_symlink());
+    assert!(std::fs::symlink_metadata(&dangling_link).unwrap().file_type().is_symlink());
+    assert_no_temp_files(&sub);
+  }
+}
