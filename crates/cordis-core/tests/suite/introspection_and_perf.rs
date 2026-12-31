@@ -406,7 +406,7 @@ async fn root_handle_container_snapshot_services_fibers_edges_postcard_and_concu
 
   let pending_info = snap.fibers.iter().find(|f| f.id == f_pending.id()).unwrap();
   assert_eq!(pending_info.name, "pending-consumer");
-  assert_eq!(pending_info.snapshot, FiberSnapshot::Pending { missing: vec!["not.yet.provided".to_owned()] });
+  assert_eq!(pending_info.snapshot, FiberSnapshot::Pending { missing: vec!["not.yet.provided".to_owned()], contended: Vec::new() });
   assert_eq!(pending_info.provisions, vec!["pending.out".to_owned()]);
 
   // Verify resolved and unresolved dependency edges.

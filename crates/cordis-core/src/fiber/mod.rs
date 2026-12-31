@@ -187,6 +187,10 @@ impl Fiber {
     self.record_contender_key_inner(name, realm)
   }
   #[inline]
+  pub(crate) fn record_contender_keys(&self, keys: &[(Arc<str>, RealmId)]) -> bool {
+    self.record_contender_keys_inner(keys)
+  }
+  #[inline]
   pub(crate) fn check_admission_step(&self, name: &str, prefix: Option<&str>, realm: RealmId, iso_ver: u64) -> (Option<bool>, Option<&Context>) {
     self.check_admission_step_inner(name, prefix, realm, iso_ver)
   }

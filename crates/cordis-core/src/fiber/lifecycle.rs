@@ -34,6 +34,7 @@ impl Fiber {
       && !d.disposed
       && self.inner.active_tasks.load(Ordering::Acquire) == 0
       && !d.has_provisions()
+      && !d.has_reserved_provisions()
       && d.disposables.iter().all(|(_, slot)| match slot {
         DisposableSlot::Entry(e) => e.is_sync_disposable(Some(depth)),
         DisposableSlot::Child(child) => !depth.is_some_and(|d| d > 64) && depth.is_none_or(|d| child.can_dispose_sync_tree(d + 1)),
@@ -279,16 +280,20 @@ impl Fiber {
   pub(super) fn retry_contender_inner(&self) {
     if !self.inner.is_root {
       self.poke_and_notify(|d| {
-        if !d.disposed && matches!(d.failure(), Some(CoreError::AlreadyRegistered { .. })) {
+        if d.disposed {
+          return false;
+        }
+        if d.state == FiberState::Pending {
+          (d.needs_reeval, d.contender_retry) = (true, false);
+          true
+        } else if matches!(d.failure(), Some(CoreError::AlreadyRegistered { .. })) {
           if let Some(c) = d.cold.as_deref_mut() {
             c.failure = None;
           }
           (d.needs_reeval, d.contender_retry) = (true, false);
           true
         } else {
-          if !d.disposed {
-            d.contender_retry |= d.state == FiberState::Loading;
-          }
+          d.contender_retry |= d.state == FiberState::Loading;
           false
         }
       });
@@ -393,12 +398,27 @@ impl Fiber {
   }
   #[inline]
   fn finish_disposed_cleanup(&self, cleanup: DisposedCleanup) {
-    let DisposedCleanup { base_ctx, declared_provisions, runtime_id, old_inject, pending_update, has_provider_entry, contender_keys, withheld_contender_keys, dependencies, combined_leases } = cleanup;
+    let DisposedCleanup {
+      base_ctx,
+      declared_provisions,
+      runtime_id,
+      old_inject,
+      pending_update,
+      has_provider_entry,
+      contender_keys,
+      withheld_contender_keys,
+      reserved_provisions,
+      dependencies,
+      combined_leases,
+    } = cleanup;
     release_combined_lease_backrefs(combined_leases);
     if old_inject.is_some() || has_provider_entry {
       self.inner.root.bump_adm_structural();
     }
     drop(pending_update);
+    if !reserved_provisions.is_empty() {
+      _ = self.inner.root.services.release_reservations(&reserved_provisions, true);
+    }
     if !contender_keys.is_empty() {
       self.inner.root.services.remove_contender(self.id(), &contender_keys);
     }
@@ -491,16 +511,21 @@ impl Fiber {
     }
     let (state, reason, pi) = {
       let d = read(&self.inner.data);
-      (d.state, d.failure().map(ToString::to_string), (d.state == FiberState::Pending).then(|| (d.ctx.clone(), d.generation, d.inject.clone())))
+      (
+        d.state,
+        d.failure().map(ToString::to_string),
+        (d.state == FiberState::Pending).then(|| (d.ctx.clone(), d.generation, d.inject.clone(), d.runtime.as_deref().map_or_else(Vec::new, |rt| rt.provide.clone()))),
+      )
     };
     match state {
       FiberState::Pending => {
-        let (ctx_opt, gid, inj) = pi.unwrap_or((None, self.generation(), None));
+        let (ctx_opt, gid, inj, provide) = pi.unwrap_or((None, self.generation(), None, Vec::new()));
         let base = ctx_opt.unwrap_or_else(|| self.make_ctx(gid));
         FiberSnapshot::Pending {
           missing: inj
             .as_deref()
             .map_or_else(Vec::new, |i| i.names_by(true).filter(|dep| self.inner.root.services.lookup_slot(dep, base.realm_id(dep), &base, true).is_none()).map(str::to_owned).collect()),
+          contended: provide.into_iter().filter(|name| self.inner.root.services.is_slot_occupied_by_other(name, base.realm_id(name), self.id())).collect(),
         }
       }
       FiberState::Failed => FiberSnapshot::Failed { reason: reason.unwrap_or_else(|| "fiber failed".to_owned()) },
@@ -591,15 +616,22 @@ impl Fiber {
     (d.live, d.needs_reeval, d.needs_restart, d.observed) = (false, false, false, d.requested);
     clear_driver.then(|| d.driver_active = false);
     let has_provider_entry = std::mem::take(&mut d.has_provider_entry);
-    let (pending_update, contender_keys, withheld_contender_keys, dependencies, combined_leases) = match d.cold.as_deref_mut() {
+    let (pending_update, contender_keys, withheld_contender_keys, reserved_provisions, dependencies, combined_leases) = match d.cold.as_deref_mut() {
       Some(c) => {
         c.optional_ids.clear();
         if !self.inner.is_root {
           c.failure = None;
         }
-        (c.pending_update.take(), std::mem::take(&mut c.contender_keys), std::mem::take(&mut c.withheld_contender_keys), std::mem::take(&mut c.dependencies), std::mem::take(&mut c.combined_leases))
+        (
+          c.pending_update.take(),
+          std::mem::take(&mut c.contender_keys),
+          std::mem::take(&mut c.withheld_contender_keys),
+          std::mem::take(&mut c.reserved_provisions),
+          std::mem::take(&mut c.dependencies),
+          std::mem::take(&mut c.combined_leases),
+        )
       }
-      None => (None, Vec::new(), Vec::new(), RealmMap::default(), Vec::new()),
+      None => (None, Vec::new(), Vec::new(), Vec::new(), RealmMap::default(), Vec::new()),
     };
     self.set_state_locked(d, FiberState::Disposed);
     let (base_ctx, declared_provisions, runtime_id, old_inject) = if self.inner.is_root {
@@ -611,7 +643,19 @@ impl Fiber {
       let rt_id = d.runtime.take().map(|r| r.id);
       (base, decl, rt_id, old_inj)
     };
-    DisposedCleanup { base_ctx, declared_provisions, runtime_id, old_inject, pending_update, has_provider_entry, contender_keys, withheld_contender_keys, dependencies, combined_leases }
+    DisposedCleanup {
+      base_ctx,
+      declared_provisions,
+      runtime_id,
+      old_inject,
+      pending_update,
+      has_provider_entry,
+      contender_keys,
+      withheld_contender_keys,
+      reserved_provisions,
+      dependencies,
+      combined_leases,
+    }
   }
   pub(super) fn take_inline_driver(&self) -> Option<BoxFuture<'_, ()>> {
     let bits = self.inner.state_bits.load(Ordering::Acquire);
@@ -648,7 +692,7 @@ impl Fiber {
     match self.settle().await {
       FiberSnapshot::Active => Ok(()),
       FiberSnapshot::Failed { reason } => Err(read(&self.inner.data).failure().cloned().unwrap_or(CoreError::Custom(reason))),
-      FiberSnapshot::Pending { missing } => Err(CoreError::Pending(missing)),
+      FiberSnapshot::Pending { missing, contended } => Err(CoreError::Pending { missing, contended }),
       FiberSnapshot::Disposed => Err(CoreError::Disposed),
       _ => Err(CoreError::NotRunning),
     }
@@ -766,7 +810,7 @@ impl Fiber {
   }
   pub(super) fn replace_runtime_inner(&self, runtime: &Arc<ComponentRuntime>, inject: Arc<Inject>) {
     let (base, new_inject) = (self.ctx(), Arc::clone(&inject));
-    let (old_rt, old_inject) = {
+    let (old_rt, old_inject, stale_contenders) = {
       let mut d = write(&self.inner.data);
       if d.disposed {
         drop(d);
@@ -775,8 +819,12 @@ impl Fiber {
       }
       d.has_provider_entry |= !runtime.provide.is_empty();
       self.inner.has_explicit_name.store(runtime.name.is_some(), Ordering::Release);
-      (d.runtime.replace(Arc::clone(runtime)), std::mem::replace(&mut d.inject, (!inject.is_empty()).then_some(inject)))
+      let stale = d.cold.as_deref_mut().map_or_else(Vec::new, |c| std::mem::take(&mut c.contender_keys));
+      (d.runtime.replace(Arc::clone(runtime)), std::mem::replace(&mut d.inject, (!inject.is_empty()).then_some(inject)), stale)
     };
+    if !stale_contenders.is_empty() {
+      self.inner.root.services.remove_contender(self.id(), &stale_contenders);
+    }
     self.inner.root.bump_adm_structural();
     if !self.inner.is_root {
       let old_provs = old_rt.as_ref().map_or(&[][..], |r| r.provide.as_slice());

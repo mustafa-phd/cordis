@@ -305,11 +305,16 @@ impl ComponentRegistryInner {
       {
         return Err(CoreError::CircularDependency { component: Some(spec.0.clone()), cycle });
       }
+      if !spec.2.is_empty()
+        && let Some((svc, _)) = spec.3.iter().find(|(svc, realm)| spec.2.contains(svc) && spec.1.realm_id(svc) == *realm)
+      {
+        return Err(CoreError::custom(format!("cannot inject and provide the same service \"{svc}\"")));
+      }
     }
     Ok(())
   }
   pub(super) fn detect_cycle_for(&self, id: u64, name: &str, ctx: &Context, inject: &Inject, provide: &[(String, RealmId)]) -> Result<(), CoreError> {
-    if !inject.has_required() || provide.is_empty() {
+    if inject.is_empty() || provide.is_empty() {
       return Ok(());
     }
     let mut ov: FastMap<String, Vec<u64>> = FastMap::default();
@@ -385,6 +390,12 @@ impl Context {
         overrides.insert(fid, (new_comp.name.as_deref().map_or_else(|| f.name(), str::to_owned), fctx, &new_comp.inject, provide));
         replaced_ids.push(fid);
       }
+    }
+    if replaced_ids.is_empty()
+      && !new_comp.inject.is_empty()
+      && let Some(svc) = new_comp.provide.iter().find(|svc| new_comp.inject.contains(svc))
+    {
+      return Err(CoreError::custom(format!("cannot inject and provide the same service \"{svc}\"")));
     }
     comps.check_cycles(&replaced_ids, &overrides, &overlay)?;
     let (same_id, mk_rt) = (old_id == new_comp.id, |c: &Component| ComponentRuntime::new(c.id, c.name.clone(), c.provide.clone(), c.executor.clone()));
@@ -470,13 +481,13 @@ impl Context {
       a.targets.get(a.ids.get(&component.id).unwrap_or(&component.id)).cloned().unwrap_or(component)
     };
     self.fiber().assert_running_generation(self.generation())?;
-    if component.inject.has_required() && !component.provide.is_empty() {
+    if !component.inject.is_empty() && !component.provide.is_empty() {
       let name = component.name.as_deref().map_or_else(|| format!("component#{}", component.id), str::to_owned);
       comps.detect_cycle_for(0, &name, self, &component.inject, &declared_provisions(self, &component.provide))?;
     }
     let Component { id, name, inject: comp_inject, provide, executor } = component;
     let (has_inject, inject) = (!comp_inject.is_empty(), if !comp_inject.is_empty() { Arc::new(comp_inject) } else { empty_inject() });
-    let fast_loading = !has_inject;
+    let fast_loading = !has_inject && provide.is_empty();
     let (runtime, fiber) = {
       let mut shard = write(comps.runtime_shard(id));
       let slot = shard.entry(id).or_insert_with(|| (ComponentRuntime::new(id, name, provide, executor), SingleOrMap::Empty));

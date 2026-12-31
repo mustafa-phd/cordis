@@ -104,6 +104,7 @@ impl BindingChain {
 
 #[derive(Clone)]
 pub(super) enum SlotData {
+  Reserved,
   Eager(AnyArc),
   StaleEager,
   Lazy(Arc<LazySlot<LazyFactoryFn>>),
@@ -125,7 +126,7 @@ impl SlotData {
   }
   fn kind(&self) -> ServiceKind {
     match self {
-      Self::Eager(_) | Self::StaleEager => ServiceKind::Eager,
+      Self::Eager(_) | Self::StaleEager | Self::Reserved => ServiceKind::Eager,
       Self::Lazy(_) => ServiceKind::Lazy,
       Self::Transient(_) => ServiceKind::Transient,
       Self::Scoped(_) => ServiceKind::Scoped,
@@ -161,6 +162,8 @@ pub(super) fn empty_hop_checks() -> HopChecks {
 }
 pub(super) type SlotValue = (SlotData, Option<TypeId>, Option<ValueCheckFn>);
 pub(super) type ServiceDependents = (bool, SingleOrMap<u64, Fiber>);
+
+pub(crate) type ReservedSlot = (Arc<str>, RealmId, u64);
 
 pub(crate) struct ServiceBinding {
   pub(super) id: u64,
@@ -551,7 +554,12 @@ macro_rules! impl_provide_factory {
 impl Context {
   pub fn service_provider(&self, name: &str) -> Option<Fiber> {
     let r = self.realm_id(name);
-    self.inner.root.services.by_name[self.inner.root.services.shard_idx(hash_str_const(name), r)].load().get(name, r).and_then(|c| c.load_full()).map(|e| e.provider.clone())
+    self.inner.root.services.by_name[self.inner.root.services.shard_idx(hash_str_const(name), r)]
+      .load()
+      .get(name, r)
+      .and_then(|c| c.load_full())
+      .filter(|e| !matches!(e.data, SlotData::Reserved))
+      .map(|e| e.provider.clone())
   }
   #[inline(always)]
   pub fn service<S: Service>(&self) -> Result<Scoped<S>, CoreError> {
@@ -645,7 +653,7 @@ impl Context {
     };
     let old = loop {
       let (published, dec_ver) = if inner.decorators.get().is_some() {
-        let Some(entry) = inner.by_name[si].load().get(name, realm).and_then(|c| c.load_full()) else {
+        let Some(entry) = inner.by_name[si].load().get(name, realm).and_then(|c| c.load_full()).filter(|e| !matches!(e.data, SlotData::Reserved)) else {
           return Err(CoreError::CannotSetWithoutProvide(name.to_owned()));
         };
         check_owner(&entry)?;
@@ -654,7 +662,9 @@ impl Context {
         (Arc::clone(value), 0)
       };
       let (_w, guard) = (lock(&inner.shard_locks[si]), inner.by_name[si].load());
-      let Some(entry) = guard.get(name, realm).and_then(|c| c.load_full()) else { return Err(CoreError::CannotSetWithoutProvide(name.to_owned())) };
+      let Some(entry) = guard.get(name, realm).and_then(|c| c.load_full()).filter(|e| !matches!(e.data, SlotData::Reserved)) else {
+        return Err(CoreError::CannotSetWithoutProvide(name.to_owned()));
+      };
       check_owner(&entry)?;
       if inner.decorator_version(name, realm) != dec_ver {
         continue;
@@ -713,7 +723,10 @@ impl Context {
     };
     let (conflict, old_slot, slot_entry) = loop {
       let (pub_data, dec_ver) = match &data {
-        SlotData::Eager(base) if inner.decorators.get().is_some() && inner.by_name[si].load().get(&name, realm).and_then(|c| c.load_full()).is_none() => {
+        SlotData::Eager(base)
+          if inner.decorators.get().is_some()
+            && inner.by_name[si].load().get(&name, realm).and_then(|c| c.load_full()).is_none_or(|e| matches!(e.data, SlotData::Reserved) && e.provider.id() == fiber.id()) =>
+        {
           let (published, ver) = inner.compose_for_slot(&name, realm, Arc::clone(base))?;
           (SlotData::Eager(published), ver)
         }
@@ -721,7 +734,7 @@ impl Context {
       };
       let slot_entry = Arc::new(SlotEntry { provider_is_root: fiber.is_root(), data: pub_data, typed_key, check, binding: Arc::clone(&binding), provider: fiber.clone() });
       let (_w, guard) = (lock(&inner.shard_locks[si]), inner.by_name[si].load());
-      if let Some(ex) = guard.get(&name, realm).and_then(|c| c.load_full()) {
+      if let Some(ex) = guard.get(&name, realm).and_then(|c| c.load_full()).filter(|e| !(matches!(e.data, SlotData::Reserved) && e.provider.id() == fiber.id())) {
         let ex = &ex.binding;
         let registered = register_contender && !fiber.is_root() && ex.ctx.fiber().id() != fiber.id() && {
           let mut cs = lock(&inner.contenders);
@@ -762,12 +775,103 @@ impl Context {
 }
 
 impl ServiceRegistryInner {
+  #[inline]
+  pub(super) fn is_slot_occupied_by_other_inner(&self, name: &str, realm: RealmId, fiber_id: u64) -> bool {
+    self.by_name[self.shard_idx(hash_str_const(name), realm)].load().get(name, realm).and_then(|c| c.load_full()).is_some_and(|e| e.provider.id() != fiber_id)
+  }
+  pub(super) fn reserve_slots_inner(&self, fiber: &Fiber, ctx: &Context, provide: &[String]) -> Result<Vec<ReservedSlot>, Vec<String>> {
+    let mut targets: Vec<(Arc<str>, u64, RealmId, usize)> = Vec::with_capacity(provide.len());
+    for name in provide {
+      let realm = ctx.realm_id(name);
+      if !targets.iter().any(|(n, _, r, _)| *r == realm && n.as_ref() == name.as_str()) {
+        let h = hash_str_const(name);
+        targets.push((Arc::from(name.as_str()), h, realm, self.shard_idx(h, realm)));
+      }
+    }
+    let mut shards: Vec<usize> = targets.iter().map(|t| t.3).collect();
+    shards.sort_unstable();
+    shards.dedup();
+    let (res, contender_keys) = {
+      let _guards: Vec<_> = shards.iter().map(|&si| lock(&self.shard_locks[si])).collect();
+      let mut contended_keys: Vec<(Arc<str>, RealmId)> = Vec::new();
+      for (name, _, realm, si) in &targets {
+        if self.by_name[*si].load().get(name, *realm).and_then(|c| c.load_full()).is_some_and(|ex| ex.provider.id() != fiber.id()) {
+          contended_keys.push((Arc::clone(name), *realm));
+        }
+      }
+      if !contended_keys.is_empty() {
+        let mut cs = lock(&self.contenders);
+        let weak = fiber.downgrade();
+        for (name, realm) in &contended_keys {
+          prune_realm_map(&mut cs, name, *realm, None, Some(weak_alive));
+          cs.with_entry_or_default(Arc::clone(name), *realm, |m| m.insert(fiber.id(), weak.clone()));
+        }
+        self.contender_count.store(cs.len(), Ordering::Release);
+        drop(cs);
+        let names = contended_keys.iter().map(|(n, _)| n.as_ref().to_owned()).collect();
+        (Err(names), contended_keys)
+      } else {
+        let mut reserved = Vec::with_capacity(targets.len());
+        for (name, name_hash, realm, si) in targets {
+          let guard = self.by_name[si].load();
+          if let Some(ex) = guard.get(&name, realm).and_then(|c| c.load_full()) {
+            if matches!(ex.data, SlotData::Reserved) && ex.provider.id() == fiber.id() {
+              reserved.push((name, realm, ex.binding.id));
+            }
+            continue;
+          }
+          let bid = NEXT_BINDING_ID.fetch_add(1, Ordering::Relaxed);
+          let binding = Arc::new(ServiceBinding {
+            id: bid,
+            name_hash,
+            name: Arc::clone(&name),
+            ctx: ctx.clone(),
+            realm,
+            val: RwLock::new((SlotData::Reserved, None, None)),
+            base_ver: AtomicU64::new(0),
+            dependents: Mutex::new((false, SingleOrMap::Empty)),
+            release_notify: Notify::new(),
+          });
+          let entry = Arc::new(SlotEntry { provider_is_root: fiber.is_root(), data: SlotData::Reserved, typed_key: None, check: None, binding, provider: fiber.clone() });
+          drop(self.write_slot(si, &guard, &name, realm, None, entry));
+          reserved.push((name, realm, bid));
+        }
+        (Ok(reserved), Vec::new())
+      }
+    };
+    if !contender_keys.is_empty() && !fiber.record_contender_keys(&contender_keys) {
+      self.remove_contender_inner(fiber.id(), &contender_keys);
+    }
+    res
+  }
+  pub(super) fn release_reservations_inner(&self, reserved: &[ReservedSlot], wake: bool) -> Vec<(Arc<str>, RealmId)> {
+    let mut released = Vec::new();
+    for (name, realm, bid) in reserved {
+      let si = self.shard_idx(hash_str_const(name), *realm);
+      let removed = {
+        let (_w, cur) = (lock(&self.shard_locks[si]), self.by_name[si].load());
+        cur.get(name, *realm).and_then(|cell| {
+          let e = cell.load_full().filter(|e| matches!(e.data, SlotData::Reserved) && e.binding.id == *bid)?;
+          Some((e, cell.swap(None)))
+        })
+      };
+      if removed.is_some() {
+        released.push((Arc::clone(name), *realm));
+      }
+    }
+    if wake {
+      for (name, realm) in &released {
+        self.wake_contenders_inner(name, *realm);
+      }
+    }
+    released
+  }
   pub(super) fn snapshot_services_inner(&self) -> Vec<ServiceInfo> {
     let mut entries = Vec::new();
     for shard in &self.by_name {
       let map = shard.load();
       for cell in map.values() {
-        if let Some(entry) = cell.load_full() {
+        if let Some(entry) = cell.load_full().filter(|e| !matches!(e.data, SlotData::Reserved)) {
           entries.push(entry);
         }
       }
@@ -813,7 +917,7 @@ impl ServiceRegistryInner {
     let (mut cur_name, mut cur_hash, mut cur_realm) = (Cow::Borrowed(name), hash_str_const(name), realm);
     for _ in 0..=MAX_ALIAS_HOPS {
       let entry = self.by_name[self.shard_idx(cur_hash, cur_realm)].load().get(cur_name.as_ref(), cur_realm).and_then(|c| c.load_full())?;
-      if !entry.provider.is_ready() {
+      if matches!(entry.data, SlotData::Reserved) || !entry.provider.is_ready() {
         return None;
       }
       match &entry.data {

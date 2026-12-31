@@ -138,7 +138,7 @@ impl ServiceRegistryInner {
       SlotData::Transient(transient) => self.apply_decorators(&binding.name, binding.realm, transient.create()?).map(Some),
       SlotData::Scoped(scoped) => self.apply_decorators(&binding.name, binding.realm, scoped.get_or_init_scoped(ctx, &self.lazy_coord)?).map(Some),
       SlotData::AsyncLazy(_) | SlotData::AsyncTransient(_) | SlotData::AsyncScoped(_) => Err(CoreError::AsyncResolutionRequired(binding.name.as_ref().to_owned())),
-      SlotData::Alias { .. } => Ok(None),
+      SlotData::Alias { .. } | SlotData::Reserved => Ok(None),
     }
   }
   async fn materialize_data_async(&self, ctx: &Context, binding: &Arc<ServiceBinding>, data: SlotData) -> Result<Option<AnyArc>, CoreError> {
@@ -428,7 +428,7 @@ impl ServiceRegistryInner {
       let guard = self.by_name[target.shard_idx].load();
       let Some(cell) = guard.get(target.name, target.realm) else { return Ok(None) };
       let e_guard = cell.load();
-      let Some(e) = e_guard.as_deref().filter(|e| is_vis(e)) else { return Ok(None) };
+      let Some(e) = e_guard.as_deref().filter(|e| !matches!(e.data, SlotData::Reserved) && is_vis(e)) else { return Ok(None) };
       match &e.data {
         SlotData::Eager(val) => return on_found(&e.binding, None, Some(val), e.check, e.typed_key, None).map(Some),
         d if target.allow_unmaterialized_lazy && d.is_deferred() && (e.check.is_none() || d.defers_check()) => {
@@ -577,7 +577,11 @@ impl ServiceRegistryInner {
   fn load_async_slot_target(&self, ctx: &Context, si: usize, name: &str, realm: RealmId) -> Result<Option<AsyncSlotTarget>, CoreError> {
     let loaded = {
       let guard = self.by_name[si].load();
-      guard.get(name, realm).and_then(|c| c.load_full()).filter(|e| provider_visible_to(e.provider_is_root, &e.provider, ctx)).map(|e| (Arc::clone(&e.binding), e.data.clone(), e.check, e.typed_key))
+      guard
+        .get(name, realm)
+        .and_then(|c| c.load_full())
+        .filter(|e| !matches!(e.data, SlotData::Reserved) && provider_visible_to(e.provider_is_root, &e.provider, ctx))
+        .map(|e| (Arc::clone(&e.binding), e.data.clone(), e.check, e.typed_key))
     };
     let Some((binding, data, check, typed_key)) = loaded else { return Ok(None) };
     match data {

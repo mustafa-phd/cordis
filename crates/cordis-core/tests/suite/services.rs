@@ -887,7 +887,7 @@ async fn lazy_service_set_replacement_check_gating_realm_and_inject_resolution()
       Ok(EffectOutput::None)
     })
     .with_name("UndeclaredLazy")
-    .with_provide(["db"]),
+    .with_provide(["undeclared.lazy.other"]),
   )?;
   let undeclared_err = undeclared_fiber.await_active().await.unwrap_err().to_string();
   assert!(undeclared_err.contains("calc") || undeclared_err.contains("provide") || undeclared_err.contains("declare"), "unexpected undeclared lazy error: {undeclared_err}");
@@ -941,7 +941,7 @@ async fn lazy_lookup_defers_materialization_during_snapshot_and_step_eval() -> R
   let pending = root.inject(Inject::of::<Db>().require::<Calc>(), |_| Ok(EffectOutput::None))?;
   root.flush().await;
   assert_eq!(pending.state(), FiberState::Pending);
-  assert_eq!(pending.snapshot(), FiberSnapshot::Pending { missing: vec!["calc".to_owned()] });
+  assert_eq!(pending.snapshot(), FiberSnapshot::Pending { missing: vec!["calc".to_owned()], contended: Vec::new() });
   assert_eq!(db_calls.load(Ordering::SeqCst), 0);
 
   // 2. Active fiber with optional unchecked lazy dependency that it never reads during setup:
@@ -994,7 +994,7 @@ async fn lazy_lookup_defers_materialization_during_snapshot_and_step_eval() -> R
     }))
   })?;
   root.flush().await;
-  assert_eq!(alias_fiber.snapshot(), FiberSnapshot::Pending { missing: vec!["lazy.alias.gate".to_owned()] });
+  assert_eq!(alias_fiber.snapshot(), FiberSnapshot::Pending { missing: vec!["lazy.alias.gate".to_owned()], contended: Vec::new() });
   assert_eq!(alias_calls.load(Ordering::SeqCst), 0);
 
   let d_gate = root.provide_named("lazy.alias.gate", Arc::new(true))?;
@@ -1021,8 +1021,8 @@ async fn lazy_lookup_defers_materialization_during_snapshot_and_step_eval() -> R
   let chk_alias_fiber = root.inject(Inject::empty().with_name("lazy.checked.alias"), |_| Ok(EffectOutput::None))?;
   root.flush().await;
   assert_eq!(chk_calls.load(Ordering::SeqCst), 1);
-  assert_eq!(chk_fiber.snapshot(), FiberSnapshot::Pending { missing: vec![CheckedLazyDep::NAME.to_owned()] });
-  assert_eq!(chk_alias_fiber.snapshot(), FiberSnapshot::Pending { missing: vec!["lazy.checked.alias".to_owned()] });
+  assert_eq!(chk_fiber.snapshot(), FiberSnapshot::Pending { missing: vec![CheckedLazyDep::NAME.to_owned()], contended: Vec::new() });
+  assert_eq!(chk_alias_fiber.snapshot(), FiberSnapshot::Pending { missing: vec!["lazy.checked.alias".to_owned()], contended: Vec::new() });
   assert!(root.get_service::<CheckedLazyDep>().is_none());
   assert_eq!(root.service::<CheckedLazyDep>().unwrap_err(), CoreError::NotProvided(CheckedLazyDep::NAME.into()));
   assert_eq!(root.with_service::<CheckedLazyDep, _>(|s| s.val).unwrap_err(), CoreError::NotProvided(CheckedLazyDep::NAME.into()));
@@ -1161,8 +1161,8 @@ async fn alias_forward_registration_chained_hops_and_snapshot_missing() -> Resul
   })?;
 
   root.flush().await;
-  assert_eq!(f_typed.snapshot(), FiberSnapshot::Pending { missing: vec!["db".to_owned()] });
-  assert_eq!(f_legacy.snapshot(), FiberSnapshot::Pending { missing: vec!["legacy.db".to_owned()] });
+  assert_eq!(f_typed.snapshot(), FiberSnapshot::Pending { missing: vec!["db".to_owned()], contended: Vec::new() });
+  assert_eq!(f_legacy.snapshot(), FiberSnapshot::Pending { missing: vec!["legacy.db".to_owned()], contended: Vec::new() });
 
   let provider = root.use_component(Component::new(|ctx| {
     ctx.provide_named("postgres.db", Arc::new(Db { url: "pg://delayed".into() }))?;
@@ -1258,7 +1258,7 @@ async fn alias_hot_swap_event_propagation_and_target_disposal_reactivation() -> 
   d_pg.dispose().await?;
   root.flush().await;
   assert_eq!(consumer.state(), FiberState::Pending);
-  assert_eq!(consumer.snapshot(), FiberSnapshot::Pending { missing: vec!["db".to_owned()] });
+  assert_eq!(consumer.snapshot(), FiberSnapshot::Pending { missing: vec!["db".to_owned()], contended: Vec::new() });
   assert_eq!(unloads.load(Ordering::SeqCst), 1);
   assert!(root.get_service::<Db>().is_none());
 
@@ -2351,7 +2351,7 @@ async fn fiber_begin_dispose_blocks_readiness_lookups_dependents_and_preserves_u
   })
   .with_inject(Inject::of::<Db>());
   let dep_fiber = root.use_component(dep_comp)?;
-  assert_eq!(dep_fiber.settle().await, FiberSnapshot::Pending { missing: vec!["db".to_owned()] });
+  assert_eq!(dep_fiber.settle().await, FiberSnapshot::Pending { missing: vec!["db".to_owned()], contended: Vec::new() });
   assert!(!dep_ran.load(Ordering::SeqCst));
 
   update_gate.notify_waiters();
@@ -3437,7 +3437,7 @@ async fn checked_async_and_scoped_services_activate_and_enforce_runtime_check() 
   // Synchronous checked Lazy still evaluates Service::check during lookup_slot.
   let sync_denied = denied_ctx.inject(Inject::empty().require::<CheckedSyncLazy>(), |_| Ok(EffectOutput::None))?;
   root.flush().await;
-  assert_eq!(sync_denied.snapshot(), FiberSnapshot::Pending { missing: vec![CheckedSyncLazy::NAME.into()] });
+  assert_eq!(sync_denied.snapshot(), FiberSnapshot::Pending { missing: vec![CheckedSyncLazy::NAME.into()], contended: Vec::new() });
 
   let sync_allowed = allowed_ctx.inject(Inject::empty().require::<CheckedSyncLazy>(), |_| Ok(EffectOutput::None))?;
   sync_allowed.await_active().await?;
@@ -3499,7 +3499,7 @@ async fn promote_lazy_slot_notifies_direct_watchers_and_respects_provider_readin
   root.flush().await;
   // Direct service event fired for PromoAsyncLazy, and denied_fiber was re-evaluated (now Pending because Eager check fails).
   assert_eq!(seen.lock().unwrap().as_slice(), &[PromoAsyncLazy::NAME.to_owned()]);
-  assert_eq!(denied_fiber.snapshot(), FiberSnapshot::Pending { missing: vec![PromoAsyncLazy::NAME.into()] });
+  assert_eq!(denied_fiber.snapshot(), FiberSnapshot::Pending { missing: vec![PromoAsyncLazy::NAME.into()], contended: Vec::new() });
 
   // Promotion while provider fiber is not ready must NOT notify direct watchers.
   seen.lock().unwrap().clear();
@@ -4000,5 +4000,362 @@ fn cross_scope_and_lazy_to_scoped_sync_init_cycles_and_parallel_scopes() -> Resu
   let hp2 = std::thread::spawn(move || pb2.service::<ScopedB>().map(|s| s.0));
   assert!(hp1.join().unwrap().is_ok());
   assert!(hp2.join().unwrap().is_ok());
+  Ok(())
+}
+
+#[tokio::test]
+async fn declarative_provide_contention_pends_without_apply_and_wakes_on_dispose() -> Result<(), CoreError> {
+  let root_handle = cordis_core::RootHandle::new();
+  let root = (*root_handle).clone();
+  let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+  let err_c = Arc::clone(&errors);
+  let _d_err = root.on_error(move |rep| {
+    err_c.lock().unwrap().push(rep.error.to_string());
+    Ok(())
+  })?;
+
+  let primary = root.use_component(
+    Component::new(|ctx| {
+      ctx.provide(Arc::new(Db { url: "primary".into() }))?;
+      Ok(EffectOutput::None)
+    })
+    .with_static_name("primary-db")
+    .provide_service::<Db>(),
+  )?;
+  primary.await_active().await?;
+
+  let fallback_runs = Arc::new(AtomicUsize::new(0));
+  let fr = Arc::clone(&fallback_runs);
+  let fallback = root.use_component(
+    Component::new(move |ctx| {
+      fr.fetch_add(1, Ordering::SeqCst);
+      ctx.provide(Arc::new(Db { url: "fallback".into() }))?;
+      Ok(EffectOutput::None)
+    })
+    .with_static_name("fallback-db")
+    .provide_service::<Db>(),
+  )?;
+
+  assert_eq!(fallback.settle().await, FiberSnapshot::Pending { missing: Vec::new(), contended: vec!["db".to_owned()] });
+  assert_eq!(fallback.state(), FiberState::Pending);
+  assert_eq!(fallback_runs.load(Ordering::SeqCst), 0);
+  assert!(errors.lock().unwrap().is_empty());
+
+  let err = fallback.await_active().await.unwrap_err();
+  assert_eq!(err, CoreError::Pending { missing: Vec::new(), contended: vec!["db".to_owned()] });
+  assert_eq!(err.to_string(), "fiber is pending: contended db");
+
+  let svcs = root_handle.services();
+  let db_info = svcs.iter().find(|s| s.name == "db").unwrap();
+  assert_eq!(db_info.provider_fiber_id, primary.id());
+  assert_eq!(db_info.contenders, vec![fallback.id()]);
+
+  let report = root_handle.validate(cordis_core::ValidationOptions::strict());
+  assert!(report.issues.iter().any(|i| matches!(
+    i,
+    cordis_core::ValidationIssue::PendingFiber { fiber_id, missing, contended, .. }
+      if *fiber_id == fallback.id() && missing.is_empty() && contended == &["db"]
+  )));
+
+  primary.dispose().await?;
+  fallback.await_active().await?;
+  assert_eq!(fallback_runs.load(Ordering::SeqCst), 1);
+  assert_eq!(root.service::<Db>()?.url, "fallback");
+  assert!(errors.lock().unwrap().is_empty());
+
+  fallback.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn declarative_provide_pending_reports_both_missing_inject_and_contended_provide() -> Result<(), CoreError> {
+  let root = Context::new();
+  let primary = root.use_component(
+    Component::new(|ctx| {
+      ctx.provide(Arc::new(Db { url: "primary".into() }))?;
+      Ok(EffectOutput::None)
+    })
+    .provide_service::<Db>(),
+  )?;
+  primary.await_active().await?;
+
+  let runs = Arc::new(AtomicUsize::new(0));
+  let rc = Arc::clone(&runs);
+  let waiting = root.use_component(
+    Component::new(move |ctx| {
+      rc.fetch_add(1, Ordering::SeqCst);
+      let _ = ctx.service::<Calc>()?;
+      ctx.provide(Arc::new(Db { url: "waiting".into() }))?;
+      Ok(EffectOutput::None)
+    })
+    .require::<Calc>()
+    .provide_service::<Db>(),
+  )?;
+
+  assert_eq!(waiting.settle().await, FiberSnapshot::Pending { missing: vec!["calc".to_owned()], contended: vec!["db".to_owned()] });
+  let err = waiting.await_active().await.unwrap_err();
+  assert_eq!(err, CoreError::Pending { missing: vec!["calc".to_owned()], contended: vec!["db".to_owned()] });
+  assert_eq!(err.to_string(), "fiber is pending: missing calc; contended db");
+  assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+  let _d_calc = root.provide(Arc::new(Calc { factor: 3 }))?;
+  root.flush().await;
+  assert_eq!(waiting.snapshot(), FiberSnapshot::Pending { missing: Vec::new(), contended: vec!["db".to_owned()] });
+  assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+  primary.dispose().await?;
+  waiting.await_active().await?;
+  assert_eq!(runs.load(Ordering::SeqCst), 1);
+  assert_eq!(root.service::<Db>()?.url, "waiting");
+
+  waiting.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn declarative_multi_slot_atomic_reservation_concurrent_no_partial_leak() -> Result<(), CoreError> {
+  for round in 0..8usize {
+    let root = Context::new();
+    let barrier = Arc::new(Barrier::new(2));
+    let runs_a = Arc::new(AtomicUsize::new(0));
+    let runs_b = Arc::new(AtomicUsize::new(0));
+
+    let (r1, b1, ra) = (root.clone(), Arc::clone(&barrier), Arc::clone(&runs_a));
+    let h1 = std::thread::spawn(move || {
+      let comp = Component::new(move |ctx| {
+        ra.fetch_add(1, Ordering::SeqCst);
+        ctx.provide_named("multi.a", Arc::new(format!("a-{round}")))?;
+        ctx.provide_named("multi.b", Arc::new(format!("b-{round}")))?;
+        ctx.provide_named("multi.c", Arc::new(format!("c-{round}")))?;
+        Ok(EffectOutput::None)
+      })
+      .with_provide(["multi.a", "multi.b", "multi.c"]);
+      b1.wait();
+      r1.use_component(comp)
+    });
+
+    let (r2, b2, rb) = (root.clone(), Arc::clone(&barrier), Arc::clone(&runs_b));
+    let h2 = std::thread::spawn(move || {
+      let comp = Component::new(move |ctx| {
+        rb.fetch_add(1, Ordering::SeqCst);
+        ctx.provide_named("multi.c", Arc::new(format!("c2-{round}")))?;
+        ctx.provide_named("multi.b", Arc::new(format!("b2-{round}")))?;
+        ctx.provide_named("multi.a", Arc::new(format!("a2-{round}")))?;
+        Ok(EffectOutput::None)
+      })
+      .with_provide(["multi.c", "multi.b", "multi.a"]);
+      b2.wait();
+      r2.use_component(comp)
+    });
+
+    let f1 = h1.join().unwrap()?;
+    let f2 = h2.join().unwrap()?;
+    let s1 = f1.settle().await;
+    let s2 = f2.settle().await;
+
+    let (winner, loser, loser_runs) = match (&s1, &s2) {
+      (FiberSnapshot::Active, FiberSnapshot::Pending { missing, contended }) => {
+        assert!(missing.is_empty());
+        assert_eq!(contended.len(), 3);
+        (f1, f2, Arc::clone(&runs_b))
+      }
+      (FiberSnapshot::Pending { missing, contended }, FiberSnapshot::Active) => {
+        assert!(missing.is_empty());
+        assert_eq!(contended.len(), 3);
+        (f2, f1, Arc::clone(&runs_a))
+      }
+      other => panic!("round {round}: expected exactly one Active and one Pending, got {other:?}"),
+    };
+    assert_eq!(loser_runs.load(Ordering::SeqCst), 0);
+
+    winner.dispose().await?;
+    loser.await_active().await?;
+    assert_eq!(loser_runs.load(Ordering::SeqCst), 1);
+    loser.dispose().await?;
+  }
+
+  // Partial overlap: releasing one of two contended slots must not leak a partial reservation.
+  let root = Context::new();
+  let d_a = root.provide_named("part.a", Arc::new(1u32))?;
+  let d_b = root.provide_named("part.b", Arc::new(2u32))?;
+  let runs = Arc::new(AtomicUsize::new(0));
+  let rc = Arc::clone(&runs);
+  let contender = root.use_component(
+    Component::new(move |ctx| {
+      rc.fetch_add(1, Ordering::SeqCst);
+      ctx.provide_named("part.a", Arc::new(10u32))?;
+      ctx.provide_named("part.b", Arc::new(20u32))?;
+      Ok(EffectOutput::None)
+    })
+    .with_provide(["part.a", "part.b"]),
+  )?;
+  assert_eq!(contender.settle().await, FiberSnapshot::Pending { missing: Vec::new(), contended: vec!["part.a".to_owned(), "part.b".to_owned()] });
+
+  d_a.dispose().await?;
+  root.flush().await;
+  assert_eq!(contender.snapshot(), FiberSnapshot::Pending { missing: Vec::new(), contended: vec!["part.b".to_owned()] });
+  assert_eq!(runs.load(Ordering::SeqCst), 0);
+  // "part.a" must still be free (not partially reserved by contender).
+  let temp_a = root.provide_named("part.a", Arc::new(99u32))?;
+  temp_a.dispose().await?;
+
+  d_b.dispose().await?;
+  contender.await_active().await?;
+  assert_eq!(runs.load(Ordering::SeqCst), 1);
+  assert_eq!(*root.service_named::<u32>("part.a")?, 10);
+  assert_eq!(*root.service_named::<u32>("part.b")?, 20);
+  contender.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn declarative_provide_multiple_contenders_and_disposal_cleans_waiters() -> Result<(), CoreError> {
+  let root_handle = cordis_core::RootHandle::new();
+  let root = (*root_handle).clone();
+  let primary = root.use_component(
+    Component::new(|ctx| {
+      ctx.provide(Arc::new(Db { url: "p0".into() }))?;
+      Ok(EffectOutput::None)
+    })
+    .provide_service::<Db>(),
+  )?;
+  primary.await_active().await?;
+
+  let mk_contender = |label: &'static str, counter: Arc<AtomicUsize>| {
+    Component::new(move |ctx| {
+      counter.fetch_add(1, Ordering::SeqCst);
+      ctx.provide(Arc::new(Db { url: label.into() }))?;
+      Ok(EffectOutput::None)
+    })
+    .with_static_name(label)
+    .provide_service::<Db>()
+  };
+  let (r1, r2, r3) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let c1 = root.use_component(mk_contender("c1", Arc::clone(&r1)))?;
+  let c2 = root.use_component(mk_contender("c2", Arc::clone(&r2)))?;
+  let c3 = root.use_component(mk_contender("c3", Arc::clone(&r3)))?;
+  for c in [&c1, &c2, &c3] {
+    assert_eq!(c.settle().await, FiberSnapshot::Pending { missing: Vec::new(), contended: vec!["db".to_owned()] });
+  }
+  assert_eq!((r1.load(Ordering::SeqCst), r2.load(Ordering::SeqCst), r3.load(Ordering::SeqCst)), (0, 0, 0));
+
+  // Dispose waiting contender c2 and verify it is removed from contenders list (no waiter leak).
+  c2.dispose().await?;
+  let db_info = root_handle.services().into_iter().find(|s| s.name == "db").unwrap();
+  assert!(!db_info.contenders.contains(&c2.id()));
+  assert!(db_info.contenders.contains(&c1.id()));
+  assert!(db_info.contenders.contains(&c3.id()));
+
+  primary.dispose().await?;
+  root.flush().await;
+  let (active, pending, active_url, pending_runs) = match (c1.state(), c3.state()) {
+    (FiberState::Active, FiberState::Pending) => (c1, c3, "c1", Arc::clone(&r3)),
+    (FiberState::Pending, FiberState::Active) => (c3, c1, "c3", Arc::clone(&r1)),
+    other => panic!("expected one Active and one Pending contender, got {other:?}"),
+  };
+  assert_eq!(root.service::<Db>()?.url, active_url);
+  assert_eq!(pending_runs.load(Ordering::SeqCst), 0);
+  assert_eq!(pending.snapshot(), FiberSnapshot::Pending { missing: Vec::new(), contended: vec!["db".to_owned()] });
+
+  active.dispose().await?;
+  pending.await_active().await?;
+  assert_eq!(pending_runs.load(Ordering::SeqCst), 1);
+  pending.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn declarative_provide_failed_apply_releases_unupgraded_reservations_and_wakes_contender() -> Result<(), CoreError> {
+  let root = Context::new();
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let release = Arc::new(tokio::sync::Notify::new());
+  let (e1, r1) = (Arc::clone(&entered), Arc::clone(&release));
+
+  let failing = root.use_component(
+    Component::new_async(move |ctx| {
+      let (e, r) = (Arc::clone(&e1), Arc::clone(&r1));
+      async move {
+        ctx.provide_named("res.a", Arc::new(1u32))?;
+        e.notify_one();
+        r.notified().await;
+        Err(CoreError::custom("boom before providing res.b"))
+      }
+    })
+    .with_provide(["res.a", "res.b"]),
+  )?;
+  entered.notified().await;
+
+  let contender_runs = Arc::new(AtomicUsize::new(0));
+  let cr = Arc::clone(&contender_runs);
+  let contender = root.use_component(
+    Component::new(move |ctx| {
+      cr.fetch_add(1, Ordering::SeqCst);
+      ctx.provide_named("res.a", Arc::new(2u32))?;
+      ctx.provide_named("res.b", Arc::new(3u32))?;
+      Ok(EffectOutput::None)
+    })
+    .with_provide(["res.a", "res.b"]),
+  )?;
+  assert_eq!(contender.settle().await, FiberSnapshot::Pending { missing: Vec::new(), contended: vec!["res.a".to_owned(), "res.b".to_owned()] });
+  assert_eq!(contender_runs.load(Ordering::SeqCst), 0);
+
+  release.notify_one();
+  assert!(failing.await_active().await.is_err());
+  assert_eq!(failing.state(), FiberState::Failed);
+
+  contender.await_active().await?;
+  assert_eq!(contender_runs.load(Ordering::SeqCst), 1);
+  assert_eq!(*root.service_named::<u32>("res.a")?, 2);
+  assert_eq!(*root.service_named::<u32>("res.b")?, 3);
+
+  failing.dispose().await?;
+  contender.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn inject_provide_full_disjointness_enforced_for_optional_on_mount_replace_and_runtime() -> Result<(), CoreError> {
+  let root_handle = cordis_core::RootHandle::new();
+  let root = (*root_handle).clone();
+
+  // 1. Mount rejects optional inject + provide overlap immediately before any fiber mounts.
+  let overlap = Component::new(|_| Ok(EffectOutput::None)).optional::<Db>().provide_service::<Db>();
+  let err = root.use_component(overlap).unwrap_err();
+  assert!(err.to_string().contains("cannot inject and provide"), "unexpected error: {err}");
+
+  // 2. Replacement rejects optional inject + provide overlap (both unmounted and mounted).
+  let base = Component::new(|_| Ok(EffectOutput::None)).with_static_name("disjoint-base");
+  let bad_replacement = base.clone().optional::<Db>().provide_service::<Db>();
+  let err_unmounted = root.try_replace(&base, bad_replacement.clone()).unwrap_err();
+  assert!(err_unmounted.to_string().contains("cannot inject and provide"), "unexpected error: {err_unmounted}");
+
+  let mounted = root.use_component(base.clone())?;
+  mounted.await_active().await?;
+  let err_mounted = root.try_replace(&base, bad_replacement).unwrap_err();
+  assert!(err_mounted.to_string().contains("cannot inject and provide"), "unexpected error: {err_mounted}");
+  mounted.dispose().await?;
+
+  // 3. Runtime ctx.provide rejects providing an optionally-injected service in the same realm,
+  //    while providing it in an isolated realm succeeds.
+  let runtime_overlap = root.use_component(
+    Component::new(|ctx| {
+      ctx.provide(Arc::new(Db { url: "self-opt".into() }))?;
+      Ok(EffectOutput::None)
+    })
+    .optional::<Db>(),
+  )?;
+  let rt_err = runtime_overlap.await_active().await.unwrap_err();
+  assert!(rt_err.to_string().contains("cannot inject and provide"), "unexpected runtime error: {rt_err}");
+  runtime_overlap.dispose().await?;
+
+  let iso_ok = root.use_component(
+    Component::new(|ctx| {
+      ctx.isolate::<Db>(Some(RealmId::new())).provide(Arc::new(Db { url: "isolated-realm".into() }))?;
+      Ok(EffectOutput::None)
+    })
+    .optional::<Db>(),
+  )?;
+  iso_ok.await_active().await?;
+  iso_ok.dispose().await?;
   Ok(())
 }
