@@ -2114,8 +2114,8 @@ async fn streaming_output_byte_and_suspense_fanout_caps_across_modes() {
     assert!(matches!(render_to_string_with_options(tree, o).await, Err(SsrError::Limit(_))));
   }
 
-  // Shell under 6500-byte cap succeeds for small deferred payload
-  let mut ooo_def = render_stream_with_options(h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) })), no_nonce.clone().with_max_output_bytes(Some(6500)));
+  // Shell under 9500-byte cap succeeds for small deferred payload
+  let mut ooo_def = render_stream_with_options(h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) })), no_nonce.clone().with_max_output_bytes(Some(9500)));
   let _shell = next_ok(&mut ooo_def).await;
 
   // Streaming limit rejections across OutOfOrder & InOrder (initial & deferred chunks, flat & nested fan-out)
@@ -2123,7 +2123,7 @@ async fn streaming_output_byte_and_suspense_fanout_caps_across_modes() {
     (h("p").text("x".repeat(128)), big_opts, false),
     (h("p").text("x".repeat(128)), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(64)), false),
     (h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) })), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(64)), true),
-    (h("div").child(suspense("w", async { h("p").text("z".repeat(2048)) })), no_nonce.with_max_output_bytes(Some(6500)), true),
+    (h("div").child(suspense("w", async { h("p").text("z".repeat(2048)) })), no_nonce.with_max_output_bytes(Some(9500)), true),
     (make_fanout(), cap3_opts, false),
     (make_fanout(), in_order_opts(ErrorMode::Fallback).with_max_suspense_boundaries(Some(3)), false),
     (make_nested_fanout(), cap2_opts, true),
@@ -3426,7 +3426,7 @@ async fn pre_encode_byte_budget_enforced_for_islands_and_element_attrs_with_exac
   assert!(matches!(render_to_string_with_options(big_island(), &small_cap).await, Err(SsrError::Limit(_))));
   assert_limit_err(big_island(), small_cap.clone(), false).await;
   assert_limit_err(big_island(), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(512)), false).await;
-  assert_limit_err(h("div").child(suspense("wait", async move { big_island() })), no_nonce.clone().with_max_output_bytes(Some(6600)), true).await;
+  assert_limit_err(h("div").child(suspense("wait", async move { big_island() })), no_nonce.clone().with_max_output_bytes(Some(9600)), true).await;
 
   // 3. Large single, cumulative, and srcset element attrs rejected across buffered, OutOfOrder, InOrder, and template-scanned OOO slot
   let big_attr = || h("div").attr("data-payload", "a".repeat(2048));
@@ -3447,7 +3447,7 @@ async fn pre_encode_byte_budget_enforced_for_islands_and_element_attrs_with_exac
     }
     h("img").attr("srcset", srcset)
   };
-  for (make_tree, ooo_cap) in [(big_attr as fn() -> Html, 6600usize), (cumulative_attrs as fn() -> Html, 6600usize), (big_srcset as fn() -> Html, 6600usize)] {
+  for (make_tree, ooo_cap) in [(big_attr as fn() -> Html, 9600usize), (cumulative_attrs as fn() -> Html, 9600usize), (big_srcset as fn() -> Html, 9600usize)] {
     assert!(matches!(render_to_string_with_options(make_tree(), &small_cap).await, Err(SsrError::Limit(_))));
     assert_limit_err(make_tree(), small_cap.clone(), false).await;
     assert_limit_err(make_tree(), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(512)), false).await;
@@ -6456,7 +6456,9 @@ fn response_meta_redirect_hardening_and_csp_object_base_uri_directives() {
   // ResponseMeta::redirect must reject unsafe URLs and leave status & headers untouched.
   for bad in [
     "", "   ", "\t\r\n ", "//evil.example/phish", " //evil.example/phish", "\\\\evil.example/phish", "/\\evil.example/phish", "\\evil.example/phish", "javascript:alert(1)", "\t\njavascript:alert(1)",
-    "data:text/html,<script>alert(1)</script>", "vbscript:msgbox(1)", "http:evil.example", "https:evil.example", "ftp://evil.example/file", "/ok\r\nX-Evil: 1",
+    "data:text/html,<script>alert(1)</script>", "vbscript:msgbox(1)", "http:evil.example", "https:evil.example", "ftp://evil.example/file", "/ok\r\nX-Evil: 1", "'//attacker.example'",
+    "\"//attacker.example\"", "  '//attacker.example' ", "\t\"//attacker.example\"", "'//attacker.example", "\"//attacker.example", "'\\evil.example'", "\"\\\\evil.example\"", "'/\\evil.example'",
+    "'javascript:alert(1)'", "\"javascript:alert(1)\"",
   ] {
     let m = ResponseMeta::new();
     m.set_status(200);
@@ -6470,6 +6472,7 @@ fn response_meta_redirect_hardening_and_csp_object_base_uri_directives() {
   for (input, expected) in [
     ("/dashboard", "/dashboard"),
     ("  /dashboard?tab=1", "/dashboard?tab=1"),
+    ("/login?next=/home;tab=1", "/login?next=/home;tab=1"),
     ("login", "login"),
     ("./profile", "./profile"),
     ("../home", "../home"),
@@ -10892,4 +10895,61 @@ async fn error_redaction_and_digest_pipeline_across_modes_and_hooks() {
 })().catch((e) => { console.error(e); process.exit(1); });
 "#;
   run_node_vm(vm_script, &[("CORDIS_DEFER_JS", defer_rt_js)]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn late_sealed_redirect_rejects_quoted_and_malformed_targets() {
+  let nonce = "dGVzdG5vbmNlMTIzNDU2Nzg";
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    for bad in [
+      "'//attacker.example'", "\"//attacker.example\"", "  '//attacker.example' ", "\t\"//attacker.example\"", "'\\evil.example'", "\"\\\\evil.example\"", "'//attacker.example", "/login?next='x'",
+      "/login?next=\"x\"", "/login?a=1;url=https://attacker.example",
+    ] {
+      let meta_handle = ResponseMeta::new();
+      let m_redir = meta_handle.clone();
+      let (open_late, wait_late) = make_gate();
+      let target = bad.to_owned();
+      let late_doc = document(
+        "en",
+        h("head").child(title("Late Bad")),
+        h("body").child(suspense("loading", async move {
+          wait_late.await;
+          assert!(!m_redir.redirect(302, target), "sealed redirect must return false");
+          h("p").text("done")
+        })),
+      );
+      let prepared = prepare_stream_with_options(late_doc, RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode).with_response_meta(meta_handle.clone())).await.expect("prepare");
+      prepared.apply_response_headers(|_| {}, |_| false, |_, _| {}, |_, _| {});
+      assert!(meta_handle.is_sealed());
+      open_late();
+      let out = drain_html_stream(prepared.into_stream()).await.expect("late stream");
+      assert!(!out.contains(r#"http-equiv="refresh""#), "{mode:?}: unsafe late redirect {bad:?} must not emit meta-refresh:\n{out}");
+    }
+
+    for (good, expected_attr) in [
+      ("/login?next=/home&a=1", r#"http-equiv="refresh" content="0;url=/login?next=/home&amp;a=1""#),
+      ("https://example.com/callback?ok=1", r#"http-equiv="refresh" content="0;url=https://example.com/callback?ok=1""#),
+    ] {
+      let meta_handle = ResponseMeta::new();
+      let m_redir = meta_handle.clone();
+      let (open_late, wait_late) = make_gate();
+      let target = good.to_owned();
+      let late_doc = document(
+        "en",
+        h("head").child(title("Late Good")),
+        h("body").child(suspense("loading", async move {
+          wait_late.await;
+          assert!(!m_redir.redirect(302, target), "sealed redirect returns false");
+          h("p").text("done")
+        })),
+      );
+      let prepared = prepare_stream_with_options(late_doc, RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode).with_response_meta(meta_handle.clone())).await.expect("prepare");
+      prepared.apply_response_headers(|_| {}, |_| false, |_, _| {}, |_, _| {});
+      assert!(meta_handle.is_sealed());
+      open_late();
+      let out = drain_html_stream(prepared.into_stream()).await.expect("late stream");
+      assert!(out.contains(expected_attr), "{mode:?}: valid late redirect {good:?} missing meta-refresh:\n{out}");
+    }
+  }
 }

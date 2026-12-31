@@ -5155,3 +5155,70 @@ async fn template_watcher_watch_async_helpers_work_on_tokio_and_sync_errors() {
       .expect("watch_async_with_options");
   drop(w3);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn resolved_cache_concurrent_multi_shard_lookups_and_invalidations() {
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig { max_artifacts: 512, ..Default::default() }));
+  svc.register_template("shared/badge.cordis", "<em>{props.label}</em>").unwrap();
+
+  // Select 8 templates guaranteed to map to distinct ResolvedCache shards (4 read-only, 4 churned).
+  let mut chosen: Vec<(usize, String)> = Vec::with_capacity(8);
+  let mut seen_shards = HashSet::new();
+  let mut idx = 0usize;
+  while chosen.len() < 8 {
+    let path = format!("shards/page_{idx}.cordis");
+    idx += 1;
+    let shard = fnv_shard(&path);
+    if seen_shards.insert(shard) {
+      let src = format!("---\nimport Badge from '../shared/badge.cordis';\n---\n<section data-s=\"{shard}\"><Badge label=\"v0\" /></section>");
+      svc.register_template(&path, &src).unwrap();
+      chosen.push((shard, path));
+    }
+  }
+
+  let stable_paths: Vec<(usize, String)> = chosen[..4].to_vec();
+  let churn_paths: Vec<(usize, String)> = chosen[4..].to_vec();
+
+  // Prime stable shards so their Arc<ComponentLibrary> pointers are cached.
+  let baseline_ptrs: Vec<_> = stable_paths.iter().map(|(_, p)| svc.render_context_for(p).unwrap().components).collect();
+
+  let barrier = Arc::new(std::sync::Barrier::new(8));
+  let mut handles = Vec::with_capacity(8);
+
+  // 4 reader threads pounding distinct stable shards concurrently with invalidations on other shards.
+  for (slot, (shard, path)) in stable_paths.into_iter().enumerate() {
+    let (svc, bar, base_ptr) = (Arc::clone(&svc), Arc::clone(&barrier), Arc::clone(&baseline_ptrs[slot]));
+    let expected = format!("<section data-s=\"{shard}\"><em>v0</em></section>");
+    handles.push(std::thread::spawn(move || {
+      bar.wait();
+      for _ in 0..400 {
+        let ctx = svc.render_context_for(&path).unwrap();
+        assert!(Arc::ptr_eq(&ctx.components, &base_ptr), "unrelated shard invalidation must not evict shard {shard}");
+        assert_eq!(svc.render(&path, &HashMap::new()).unwrap().html, expected);
+      }
+    }));
+  }
+
+  // 4 writer+reader threads concurrently invalidating and re-resolving their own distinct shards.
+  for (shard, path) in churn_paths.clone() {
+    let (svc, bar) = (Arc::clone(&svc), Arc::clone(&barrier));
+    handles.push(std::thread::spawn(move || {
+      bar.wait();
+      for rev in 1..=60 {
+        let src = format!("---\nimport Badge from '../shared/badge.cordis';\n---\n<section data-s=\"{shard}\"><Badge label=\"v{rev}\" /></section>");
+        svc.register_template(&path, &src).unwrap();
+        let html = svc.render(&path, &HashMap::new()).unwrap().html;
+        assert_eq!(html, format!("<section data-s=\"{shard}\"><em>v{rev}</em></section>"));
+      }
+    }));
+  }
+
+  for h in handles {
+    h.join().expect("shard worker thread panicked");
+  }
+
+  for (shard, path) in churn_paths {
+    assert_eq!(svc.render(&path, &HashMap::new()).unwrap().html, format!("<section data-s=\"{shard}\"><em>v60</em></section>"));
+  }
+}
