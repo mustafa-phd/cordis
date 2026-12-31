@@ -312,7 +312,7 @@ fn decode_hex_into(bytes: &[u8], out: &mut [u8]) -> Result<(), String> {
   })
 }
 
-#[cfg(any(feature = "c2sp", feature = "attestation"))]
+#[cfg(any(feature = "pqc", feature = "attestation"))]
 pub(crate) fn is_lowercase_hex(hex: &str) -> bool {
   hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
