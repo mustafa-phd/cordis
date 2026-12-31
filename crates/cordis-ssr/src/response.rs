@@ -392,6 +392,22 @@ impl ResponseMeta {
   pub fn append_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
     self.push_header(name.into(), value.into(), false)
   }
+  fn apply_and_seal(&self, mut set_status: impl FnMut(u16), mut set_header: impl FnMut(&str, &str), mut append_header: impl FnMut(&str, &str)) {
+    let mut g = lock(&self.0.state);
+    if let Some(status) = g.status {
+      set_status(status);
+    }
+    if g.count > 0 {
+      for &(_, replace, ref k, ref v) in g.sorted_entries() {
+        if replace {
+          set_header(k, v);
+        } else {
+          append_header(k, v);
+        }
+      }
+    }
+    g.sealed = true;
+  }
   pub fn seal(&self) {
     lock(&self.0.state).sealed = true;
   }
@@ -458,8 +474,29 @@ pub enum NoncePolicy {
 }
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
+  const POOL_BYTES: usize = 2048;
+  struct NoncePool {
+    buf: [u8; POOL_BYTES],
+    pos: usize,
+  }
+  thread_local! {
+    static POOL: std::cell::RefCell<NoncePool> = const {
+      std::cell::RefCell::new(NoncePool { buf: [0u8; POOL_BYTES], pos: POOL_BYTES })
+    };
+  }
   let mut buf = [0u8; 16];
-  getrandom::fill(&mut buf).map_err(|e| SsrError::from(format!("OS CSPRNG failed: {e}")))?;
+  POOL.with(|cell| -> Result<(), SsrError> {
+    let mut pool = cell.borrow_mut();
+    if pool.pos + 16 > POOL_BYTES {
+      getrandom::fill(&mut pool.buf).map_err(|e| SsrError::from(format!("OS CSPRNG failed: {e}")))?;
+      pool.pos = 0;
+    }
+    let pos = pool.pos;
+    buf.copy_from_slice(&pool.buf[pos..pos + 16]);
+    pool.buf[pos..pos + 16].fill(0);
+    pool.pos = pos + 16;
+    Ok(())
+  })?;
   let mut out = String::with_capacity(22);
   URL_SAFE_NO_PAD.encode_string(buf, &mut out);
   Ok(out)
@@ -660,15 +697,24 @@ impl RenderOptions {
   pub fn for_request(&self) -> Self {
     self.try_for_request().unwrap_or_else(|_| Self { response: ResponseMeta::new(), nonce: None, ..self.clone() })
   }
-  pub fn apply_response_headers(&self, mut set_status: impl FnMut(u16), mut has_header: impl FnMut(&str) -> bool, mut set_header: impl FnMut(&str, &str), mut append_header: impl FnMut(&str, &str)) {
-    if let Some(status) = self.response.status() {
-      set_status(status);
-    }
-    self.response.apply_headers(&mut set_header, &mut append_header);
-    self.response.seal();
+  pub fn apply_response_headers(&self, set_status: impl FnMut(u16), mut has_header: impl FnMut(&str) -> bool, mut set_header: impl FnMut(&str, &str), mut append_header: impl FnMut(&str, &str)) {
+    self.response.apply_and_seal(set_status, &mut set_header, &mut append_header);
     if !has_header("content-security-policy") {
       if let Some(nonce) = self.nonce.as_deref().filter(|n| is_valid_csp_nonce(n)) {
-        set_header("content-security-policy", &format!("script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'"));
+        const PRE: &[u8] = b"script-src 'nonce-";
+        const SUF: &[u8] = b"' 'strict-dynamic'; object-src 'none'; base-uri 'none'";
+        let total = PRE.len() + nonce.len() + SUF.len();
+        let mut stack = [0u8; 160];
+        if total <= stack.len() {
+          stack[..PRE.len()].copy_from_slice(PRE);
+          stack[PRE.len()..PRE.len() + nonce.len()].copy_from_slice(nonce.as_bytes());
+          stack[PRE.len() + nonce.len()..total].copy_from_slice(SUF);
+          if let Ok(csp) = core::str::from_utf8(&stack[..total]) {
+            set_header("content-security-policy", csp);
+          }
+        } else {
+          set_header("content-security-policy", &format!("script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'"));
+        }
       } else if self.nonce_policy == NoncePolicy::PerRequest {
         set_header("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'");
       }

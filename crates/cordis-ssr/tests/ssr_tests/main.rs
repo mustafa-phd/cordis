@@ -633,6 +633,85 @@ function createIslandEnv({ preIslands, readyState = 'loading', moduleLoader, ori
   const unmount = (el) => { el.isConnected = false; el.disconnectedCallback(); };
   return { sandbox, mount, unmount, ioCalls, idleCbs, activeTimers, mediaListeners, docEvents };
 }
+function createSwapVm(swapJs, opts = {}) {
+  const headChildren = [], timers = new Map();
+  let nextTimerId = 1;
+  function makeEl(tag, attrs = {}, text = '') {
+    const listeners = Object.create(null);
+    return {
+      nodeType: 1, tagName: tag.toUpperCase(), _attrs: { ...attrs }, textContent: text,
+      parentNode: null, nextSibling: null, nextElementSibling: null, removed: false,
+      sheet: null, disabled: false,
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k); },
+      getAttribute(k) { return this.hasAttribute(k) ? this._attrs[k] : null; },
+      setAttribute(k, v) { this._attrs[k] = String(v); },
+      addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+      removeEventListener(ev, fn) { const a = listeners[ev]; if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } },
+      fire(ev) { for (const fn of (listeners[ev] || []).slice()) fn({ type: ev }); },
+      remove() { this.removed = true; },
+    };
+  }
+  function relink() {
+    for (let i = 0; i < headChildren.length; i++) {
+      headChildren[i].parentNode = head;
+      headChildren[i].nextSibling = headChildren[i + 1] || null;
+      headChildren[i].nextElementSibling = headChildren[i + 1] || null;
+    }
+  }
+  function detachFromHead(el) {
+    const idx = headChildren.indexOf(el);
+    if (idx !== -1) headChildren.splice(idx, 1);
+    el.parentNode = el.nextSibling = el.nextElementSibling = null;
+    relink();
+  }
+  const head = {
+    get firstElementChild() { return headChildren[0] || null; },
+    appendChild(n) { headChildren.push(n); relink(); return n; },
+    insertBefore(n, ref) {
+      if (!ref) return this.appendChild(n);
+      const idx = headChildren.indexOf(ref);
+      if (idx === -1) throw new Error('DOMException: NotFoundError');
+      headChildren.splice(idx, 0, n);
+      relink();
+      return n;
+    },
+  };
+  function makeHeadTpl(nodes) {
+    return {
+      content: { get firstChild() { return nodes.find((n) => !n.removed && n.parentNode !== head) || null; } },
+      removed: false,
+      remove() { this.removed = true; },
+    };
+  }
+  function makeSlotPair(id) {
+    let replaced = false;
+    const content = { querySelector() { return null; }, firstElementChild: null };
+    const tpl = { content, removed: false, remove() { this.removed = true; } };
+    const endComment = { nodeType: 8, nodeValue: '/cordis-s-' + id, nextSibling: null, remove() { this.removed = true; } };
+    const marker = { nextSibling: endComment, replaceWith() { replaced = true; }, isReplaced() { return replaced; } };
+    return { tpl, marker };
+  }
+  const byIdMap = new Map();
+  class Document {}
+  Object.defineProperties(Document.prototype, {
+    head: { get() { return head; } },
+    body: { get() { return opts.body ?? null; } },
+    documentElement: { get() { return opts.documentElement ?? null; } },
+    activeElement: { get() { return opts.activeElement ?? null; } },
+    currentScript: { get() { return opts.currentScript ?? null; } },
+  });
+  Document.prototype.getElementById = (id) => byIdMap.get(id) || null;
+  Document.prototype.createElement = (tag) => makeEl(tag);
+  const sandbox = {
+    console, Object, Document, document: new Document(),
+    setTimeout: opts.manualTimers ? (fn, ms) => { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; } : (fn) => fn(),
+    clearTimeout: (id) => { timers.delete(id); },
+    matchMedia: opts.matchMedia || ((q) => ({ matches: q !== 'print' })),
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(swapJs, sandbox);
+  return { sandbox, head, headChildren, byIdMap, makeEl, makeHeadTpl, makeSlotPair, detachFromHead, timers };
+}
 "#;
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

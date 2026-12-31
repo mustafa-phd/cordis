@@ -105,7 +105,7 @@ pub(in crate::stream) trait WalkMode {
   fn on_island_preload<T: TmplSink>(&mut self, _preload: Html, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {}
   fn seed_raw_context(&mut self, _out: &str, _budget: &mut WalkBudget) {}
   fn mark_dirty_tail(&mut self) {}
-  fn on_head_tag(&mut self, _tag: &'static str, _ch: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> bool {
+  fn on_head_tag(&mut self, _tag: &'static str, _ch: &mut Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> bool {
     false
   }
   fn on_async<T: TmplSink>(
@@ -217,12 +217,12 @@ impl WalkMode for BufferedWalk {
       self.hs.hoisted.extend([preload]);
     }
   }
-  fn on_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
+  fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
     if !self.in_order && self.hoist_head {
-      self.hs.capture_head_tag(tag, ch, out, Some(budget), true);
+      self.hs.capture_head_tag(tag, std::mem::take(ch), out, Some(budget), true);
       true
     } else if self.in_order && !self.blocked_defer {
-      self.push_seg_clean(out, Seg::HeadTag(tag, ch), budget);
+      self.push_seg_clean(out, Seg::HeadTag(tag, std::mem::take(ch)), budget);
       true
     } else {
       false
@@ -289,9 +289,9 @@ impl WalkMode for OooWalk<'_, '_, '_> {
       hs.hoisted.extend([preload]);
     }
   }
-  fn on_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
+  fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
     if let Some(hs) = self.head.as_deref_mut() {
-      hs.capture_head_tag(tag, ch, out, Some(budget), false);
+      hs.capture_head_tag(tag, std::mem::take(ch), out, Some(budget), false);
       true
     } else {
       false

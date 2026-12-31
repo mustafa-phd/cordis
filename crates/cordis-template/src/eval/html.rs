@@ -84,6 +84,16 @@ fn write_sanitized_slow(s: &str, kind: SanitizedAttrKind, precharged: usize, out
     .inspect_err(|_| out.buf.truncate(before))
 }
 
+#[inline(never)]
+fn write_sanitized_other(s: &str, kind: SanitizedAttrKind, precharged: usize, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
+  let max_out = match kind {
+    SanitizedAttrKind::Url => s.len().saturating_mul(6).max("about:blank".len()),
+    SanitizedAttrKind::Srcset => s.len().saturating_mul("about:blank".len()),
+    SanitizedAttrKind::Style => s.len().saturating_mul(6),
+  };
+  write_optimistic_charged(max_out, precharged, out, |buf| kind.write_escaped(s, buf), |out| write_sanitized_slow(s, kind, precharged, out))
+}
+
 #[inline(always)]
 pub(super) fn write_sanitized_charged(s: &str, kind: SanitizedAttrKind, precharged: usize, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
   if s.is_empty() {
@@ -93,12 +103,7 @@ pub(super) fn write_sanitized_charged(s: &str, kind: SanitizedAttrKind, precharg
   if kind == SanitizedAttrKind::Url && (s.starts_with("https://") || s.starts_with("http://")) && !s.as_bytes().last().is_some_and(u8::is_ascii_whitespace) {
     return write_escaped_fast::<true, false>(s, precharged, out);
   }
-  let max_out = match kind {
-    SanitizedAttrKind::Url => s.len().saturating_mul(6).max("about:blank".len()),
-    SanitizedAttrKind::Srcset => s.len().saturating_mul("about:blank".len()),
-    SanitizedAttrKind::Style => s.len().saturating_mul(6),
-  };
-  write_optimistic_charged(max_out, precharged, out, |buf| kind.write_escaped(s, buf), |out| write_sanitized_slow(s, kind, precharged, out))
+  write_sanitized_other(s, kind, precharged, out)
 }
 
 #[inline(always)]

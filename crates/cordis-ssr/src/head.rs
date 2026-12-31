@@ -302,9 +302,14 @@ impl HeadCollector {
         if key.is_none_or(|k| self.keys.get_or_insert_with(Default::default).insert_if_absent(k, self.nodes.len())) {
           if let Some(sk) = style_key
             && let Html::Element(_, attrs, _) = &mut n
-            && !attrs.iter().any(|(k, _)| k.len() == 14 && k.eq_ignore_ascii_case("data-cordis-sk"))
           {
-            attrs.push((Cow::Borrowed("data-cordis-sk"), sk));
+            if let Some((_, val)) = attrs.iter_mut().find(|(k, _)| k.len() == 14 && k.eq_ignore_ascii_case("data-cordis-sk")) {
+              if val.is_empty() {
+                *val = sk;
+              }
+            } else {
+              attrs.push((Cow::Borrowed("data-cordis-sk"), sk));
+            }
           }
           if !self.has_precedence && precedence_bucket(&n).is_some() {
             self.has_precedence = true;

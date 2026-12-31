@@ -37,9 +37,12 @@ async fn maybe_collect_head(
 ) -> Result<Vec<Html>, ServerError> {
   run_ssr_until(deadline, opts.error_mode, abort, collect_head_nodes(req.path(), head, page_title, opts, None)).await
 }
-struct AbortOnDrop(AbortController, bool);
+struct AbortOnDrop(AbortController, bool, Option<tokio::task::JoinHandle<()>>);
 impl Drop for AbortOnDrop {
   fn drop(&mut self) {
+    if let Some(h) = self.2.take() {
+      h.abort();
+    }
     self.1.then(|| self.0.abort());
   }
 }
@@ -87,13 +90,23 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         }
         let (deadline, abort) = (t.render_timeout().and_then(|d| Instant::now().checked_add(d)), AbortController::new());
         let rem = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
-        let (mut guard, active_resolver) = (AbortOnDrop(abort.clone(), true), slots_active.then_some(resolver).flatten());
+        let active_resolver = slots_active.then_some(resolver).flatten();
         let page_title = extract_page_title(&props, head_active);
         let mut opts = t.request_opts().map_err(map_tpl_err)?;
-        if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+        let caller_abort = opts.abort_signal.take();
+        if caller_abort.as_ref().is_some_and(AbortSignal::is_aborted) {
           abort.abort();
+          opts.abort_signal = Some(abort.signal());
           check_ready(None, &opts).map_err(map_tpl_err)?;
         }
+        let abort_bridge = caller_abort.map(|sig| {
+          let abort_cl = abort.clone();
+          tokio::spawn(async move {
+            sig.cancelled().await;
+            abort_cl.abort();
+          })
+        });
+        let mut guard = AbortOnDrop(abort.clone(), true, abort_bridge);
         (opts.abort_signal, opts.render_timeout) = (Some(abort.signal()), rem());
         if stream {
           if t.auto_detect_bots() {
@@ -110,7 +123,14 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           opts.render_timeout = rem();
           let error_mode = opts.error_mode;
           let prepared = run_ssr_until(deadline, error_mode, &abort, async { prepare_stream_with_options(html, opts).await.map_err(map_ssr_err) }).await?;
-          prepared.apply_response_headers(|s| _ = res.status(s), |k| res.has_header(k), |k, v| _ = res.set_header(k, v), |k, v| _ = res.append_header(k, v));
+          let mut status = None;
+          res.with_headers(|hdrs| {
+            let hdrs = std::cell::RefCell::new(hdrs);
+            prepared.apply_response_headers(|s| status = Some(s), |k| hdrs.borrow().has(k), |k, v| hdrs.borrow_mut().set(k, v), |k, v| hdrs.borrow_mut().append(k, v));
+          });
+          if let Some(s) = status {
+            res.status(s);
+          }
           res.native_stream(Box::pin(GuardedTemplateStream(TemplateStream::new(prepared.into_stream(), None, Some(slot_cancelled)).with_permit(permit), guard)));
         } else {
           let render_opts = opts.clone();

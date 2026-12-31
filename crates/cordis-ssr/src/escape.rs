@@ -33,22 +33,9 @@ pub const fn first_mask_offset(mask: u64) -> usize {
 const fn swar_html_mask<const ATTR: bool>(w: u64) -> u64 {
   if ATTR { swar_attr_mask(w) } else { swar_text_mask(w) }
 }
-const TEXT_ESC_LUT: [u8; 256] = {
-  let mut t = [0u8; 256];
-  t[b'&' as usize] = 1;
-  t[b'<' as usize] = 1;
-  t[b'>' as usize] = 1;
-  t
-};
-const ATTR_ESC_LUT: [u8; 256] = {
-  let mut t = TEXT_ESC_LUT;
-  t[b'"' as usize] = 1;
-  t[b'\'' as usize] = 1;
-  t
-};
 #[inline(always)]
 const fn is_esc_byte<const ATTR: bool>(c: u8) -> bool {
-  (if ATTR { ATTR_ESC_LUT } else { TEXT_ESC_LUT })[c as usize] != 0
+  if ATTR { ((c & 0xFE) == 0x26) | ((c & 0xFD) == 0x3C) | (c == b'"') } else { ((c & 0xFD) == 0x3C) | (c == b'&') }
 }
 #[inline(always)]
 fn push_esc_html_byte<const ATTR: bool>(c: u8, o: &mut String) {

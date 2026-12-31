@@ -130,6 +130,14 @@ impl ForeignNsTracker {
   pub fn reset(&mut self) {
     self.0.reset();
   }
+  /// Returns `true` if the given start tag and raw attribute slice would break out of foreign content into HTML.
+  pub fn would_breakout(&self, tag: &str, attrs: &str) -> bool {
+    if !self.0.in_foreign() {
+      return false;
+    }
+    let pending = self.0.ns.hit(true, tag.as_bytes());
+    pending == TagPending::BreakoutForeign || (pending == TagPending::ForeignFont && match_foreign_attrs(pending, attrs))
+  }
   /// Advances foreign namespace state on an HTML/foreign start tag. Returns `true` if a breakout occurred.
   pub fn on_open(&mut self, tag: &str, attrs: &str, self_closing: bool) -> bool {
     let tb = tag.as_bytes();

@@ -44,7 +44,7 @@ fn is_valid_https_origin(s: &str) -> bool {
   }
   let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
     let Some((ip, tail)) = rest.split_once(']') else { return false };
-    if ip.is_empty() || !ip.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.')) {
+    if ip.parse::<core::net::Ipv6Addr>().is_err() {
       return false;
     }
     return tail.is_empty() || tail.strip_prefix(':').is_some_and(is_valid_origin_port);

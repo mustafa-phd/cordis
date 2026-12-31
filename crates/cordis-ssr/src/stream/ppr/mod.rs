@@ -80,10 +80,12 @@ impl WalkMode for PrerenderWalk<'_> {
       hs.hoisted.extend([preload]);
     }
   }
-  fn on_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
-    if let Some(hs) = self.head.as_deref_mut() {
+  fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
+    if self.slot_depth == 0
+      && let Some(hs) = self.head.as_deref_mut()
+    {
       let capture_first = hs.shell.0.is_none();
-      hs.capture_head_tag(tag, ch, out, Some(budget), false);
+      hs.capture_head_tag(tag, std::mem::take(ch), out, Some(budget), false);
       if capture_first {
         self.pre_nonce_offsets = std::mem::take(&mut self.nonce_offsets);
         self.pre_slot_count = self.slots.len();
@@ -258,7 +260,7 @@ pub async fn prerender_with_options(mut html: Html, opts: &RenderOptions) -> Res
     ),
   )?;
   let (mut slots, _, nid) = walk_state;
-  let tail = find_closing_tail_start(&body).map(|idx| body.split_off(idx));
+  let tail = find_closing_tail_start(&body, |idx| budget.tail_root_data(idx)).map(|idx| body.split_off(idx));
   let (prelude, nonce_offsets) =
     assemble_prerender_prelude(shell, (head_html, body), &root_attrs, (pre_offsets, head_offsets, body_offsets), &mut slots, (pre_slot_end, body_slot_end), opts.max_output_bytes)?;
   check_max_bytes(prelude.len().saturating_add(tail.as_deref().map_or(0, str::len)), opts.max_output_bytes)?;

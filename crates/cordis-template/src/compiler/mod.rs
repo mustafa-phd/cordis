@@ -227,7 +227,9 @@ impl<'a> Scanner<'a, '_> {
           let close_scan = close_tag
             .filter(|_| !self.eof_no_gt)
             .map_or(CloseTagScan::NoMatch, |ct| if matches!(named_slots, SlotTarget::Route(_)) { scan_close_tag_exact_status(rest, ct) } else { scan_close_tag_status(rest, ct) });
-          self.eof_no_gt |= close_scan == CloseTagScan::NoGt;
+          if close_scan == CloseTagScan::NoGt && find_byte(b'>', rest.as_bytes()).is_none() {
+            self.eof_no_gt = true;
+          }
           if let CloseTagScan::Matched(clen) = close_scan {
             if same_tag_depth == 0 {
               break;
@@ -299,16 +301,25 @@ impl<'a> Scanner<'a, '_> {
                 }
                 if nlen > 0 && tag_delim(ab.get(nlen)) {
                   let tag = &after_lt[..nlen];
-                  if self.suppresses_nonce() {
-                    if let Ok((attrs, after, sc)) = scan_tag_open_with(&rest[1 + nlen..], None) {
-                      let len = rest.len() - after.len();
-                      lit.push_str(&rest[..len]);
-                      self.i += len;
-                      self.on_html_open(tag, attrs, sc);
-                      same_tag_depth +=
-                        usize::from(!sc && close_tag.is_some_and(|ct| if matches!(named_slots, SlotTarget::Route(_)) { ct == tag } else { ct.eq_ignore_ascii_case(tag) }) && !is_void_tag(tag));
-                      continue;
+                  let skip_normal = if self.suppresses_nonce() {
+                    match scan_tag_open_with(&rest[1 + nlen..], None) {
+                      Ok((attrs, after, sc)) if !self.foreign_ns.would_breakout(tag, attrs) => {
+                        let len = rest.len() - after.len();
+                        lit.push_str(&rest[..len]);
+                        self.i += len;
+                        self.on_html_open(tag, attrs, sc);
+                        same_tag_depth +=
+                          usize::from(!sc && close_tag.is_some_and(|ct| if matches!(named_slots, SlotTarget::Route(_)) { ct == tag } else { ct.eq_ignore_ascii_case(tag) }) && !is_void_tag(tag));
+                        continue;
+                      }
+                      Ok(_) => false,
+                      Err(_) => true,
                     }
+                  } else {
+                    false
+                  };
+                  if skip_normal {
+                    // Malformed tag inside suppressed foreign/template raw-text: emit literal '<'.
                   } else if !self.foreign_ns.in_foreign()
                     && matches!(b.to_ascii_lowercase(), b's' | b't' | b'x' | b'i' | b'n' | b'p')
                     && (is_raw_text_tag(tag) || tag.eq_ignore_ascii_case("iframe") || tag.eq_ignore_ascii_case("noscript"))

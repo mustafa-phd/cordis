@@ -198,7 +198,7 @@ fn render_to_string_sync_pass(html: Html, opts: Option<&RenderOptions>) -> Resul
         }))));
       }
     }
-    return assemble_sync_final(bw.hs.shell, head_html, out, &root_attrs, has_island, opts).map(Ok);
+    return assemble_sync_final(bw.hs.shell, head_html, out, &root_attrs, has_island, opts, budget.saw_raw).map(Ok);
   }
   bw.segs.extend((!out.is_empty()).then_some(Seg::Html(out)));
   Ok(Err(AsyncRender::Body(Box::new(AsyncBodyPayload { hs: bw.hs, segs: bw.segs, pend: bw.pend, blocked_slots: bw.blocked_slots, slot_scanners: bw.slot_scanners, has_island }))))
