@@ -74,7 +74,7 @@ fn with_http_date_cache<R>(s: u64, f: impl FnOnce(&mut DateCacheEntry) -> R) -> 
   })
 }
 
-pub(crate) fn format_http_date_buf(s: u64) -> Option<[u8; 29]> {
+fn format_http_date_buf(s: u64) -> Option<[u8; 29]> {
   with_http_date_cache(s, |e| e.buf)
 }
 #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]

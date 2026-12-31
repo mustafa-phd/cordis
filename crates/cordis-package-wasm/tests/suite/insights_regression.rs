@@ -1479,3 +1479,69 @@ async fn wasi_http_output_stream_overflow_and_heap_exhaustion_notify_trailers() 
   assert!(matches!(heap_late_err, cordis_package_wasm::WasiHttpErrorCode::HttpResponseIncomplete), "expected HttpResponseIncomplete on late aborted attachment, got {heap_late_err:?}");
   f_heap.dispose().await.expect("dispose heap");
 }
+
+#[cfg(feature = "bridge-ssr")]
+#[tokio::test]
+async fn ssr_slot_failover_across_providers_and_head_hook_error_propagation() {
+  use crate::common::build_static_plugin_wasm;
+  use cordis_package_wasm::bridges::{SlotRenderError, SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::wire::services::ssr::{FragmentBody, HeadElement, RegisterHeadHookRequest, RegisterSlotProviderRequest, SlotProviderSource};
+  use cordis_package_wasm::{WasmPluginHandleSlot, WasmRpcCallerContext, encode_postcard};
+
+  let ctx = Context::new();
+  let bridge = SsrBridge::new();
+  let ssr_svc = ssr_rpc_service(bridge.clone());
+  let loader = default_loader().with_allowed_provides(["ssr"]);
+
+  let trap_compiled = compile_bytes(&loader, "ssr-trap", compile_plugin("ssr-trap", PluginSpec { on_call: "(unreachable)", ..Default::default() }), CompileOptions::default()).await.unwrap();
+  let bad_decode_compiled = compile_bytes(&loader, "ssr-bad-decode", build_static_plugin_wasm(b"", &[0xff, 0xff, 0xff]), CompileOptions::default()).await.unwrap();
+  let provider_err_bytes = encode_postcard(&FragmentBody::Error("provider-declared-failure".into())).unwrap();
+  let provider_err_compiled = compile_bytes(&loader, "ssr-prov-err", build_static_plugin_wasm(b"", &provider_err_bytes), CompileOptions::default()).await.unwrap();
+  let ok_slot_bytes = encode_postcard(&"healthy-lower-priority".to_owned()).unwrap();
+  let ok_slot_compiled = compile_bytes(&loader, "ssr-ok-slot", build_static_plugin_wasm(b"", &ok_slot_bytes), CompileOptions::default()).await.unwrap();
+  let ok_head_bytes = encode_postcard(&vec![HeadElement::Meta { name: "author".into(), content: "cordis".into() }]).unwrap();
+  let ok_head_compiled = compile_bytes(&loader, "ssr-ok-head", build_static_plugin_wasm(b"", &ok_head_bytes), CompileOptions::default()).await.unwrap();
+
+  let (f_trap, h_trap, _) = mount_compiled(&ctx, &loader, trap_compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let (f_bad, h_bad, _) = mount_compiled(&ctx, &loader, bad_decode_compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let (f_perr, h_perr, _) = mount_compiled(&ctx, &loader, provider_err_compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let (f_ok_slot, h_ok_slot, _) = mount_compiled(&ctx, &loader, ok_slot_compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let (f_ok_head, h_ok_head, _) = mount_compiled(&ctx, &loader, ok_head_compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+
+  let mk_caller = |h| {
+    let slot = WasmPluginHandleSlot::new();
+    slot.set(h);
+    WasmRpcCallerContext::host().with_context(ctx.clone()).with_plugin_handle(slot)
+  };
+  let (c_trap, c_bad, c_perr, c_ok_slot, c_ok_head) = (mk_caller(h_trap), mk_caller(h_bad), mk_caller(h_perr), mk_caller(h_ok_slot), mk_caller(h_ok_head));
+
+  // 1. Multi-provider slot failover: priority 0 traps, priority 1 returns FragmentBody::Error, priority 2 succeeds.
+  for (caller, priority, src) in
+    [(&c_trap, 0, SlotProviderSource::Event("slot-trap".into())), (&c_perr, 1, SlotProviderSource::FragmentEvent("slot-perr".into())), (&c_ok_slot, 2, SlotProviderSource::Event("slot-ok".into()))]
+  {
+    ssr_svc.call_with_context(caller, "register_slot_provider", encode_postcard(&RegisterSlotProviderRequest { slot_name: "failover".into(), source: src, priority }).unwrap()).await.unwrap();
+  }
+  assert_eq!(bridge.try_render_slot("failover", &[]).await.unwrap().as_deref(), Some("healthy-lower-priority"));
+
+  // 2. When all providers fail, try_render_slot returns the highest-priority error.
+  for (caller, priority, src) in [(&c_trap, 0, SlotProviderSource::Event("all-fail-trap".into())), (&c_bad, 1, SlotProviderSource::FragmentEvent("all-fail-bad".into()))] {
+    ssr_svc.call_with_context(caller, "register_slot_provider", encode_postcard(&RegisterSlotProviderRequest { slot_name: "all-fail".into(), source: src, priority }).unwrap()).await.unwrap();
+  }
+  let all_fail_err = bridge.try_render_slot("all-fail", &[]).await.expect_err("all failing providers must return Err");
+  assert!(matches!(all_fail_err, SlotRenderError::Invocation(_)), "expected highest-priority Invocation error, got: {all_fail_err:?}");
+
+  // 3. Fallible head hook collection propagates trap and decode errors while keeping healthy elements.
+  for (caller, priority, ev) in [(&c_trap, 0, "head-trap"), (&c_ok_head, 1, "head-ok"), (&c_bad, 2, "head-bad-decode")] {
+    ssr_svc.call_with_context(caller, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { event_name: ev.into(), priority }).unwrap()).await.unwrap();
+  }
+  let (els, errs) = bridge.collect_head_elements_with_errors("/home", "Home").await;
+  assert_eq!(els, vec![HeadElement::Meta { name: "author".into(), content: "cordis".into() }]);
+  assert_eq!(errs.len(), 2, "expected trap and decode errors, got: {errs:?}");
+  assert_eq!(errs[0].event_name, "head-trap");
+  assert_eq!(errs[1].event_name, "head-bad-decode");
+  assert_eq!(bridge.collect_head_elements("/home", "Home").await, els);
+
+  for f in [f_trap, f_bad, f_perr, f_ok_slot, f_ok_head] {
+    f.dispose().await.unwrap();
+  }
+}

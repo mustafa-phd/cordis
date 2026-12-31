@@ -272,7 +272,13 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
     }
   }
   let svc = build_logger_async(&opts.config).await.map_err(crate::builder::bmsg)?;
-  let boot = BootOptions { preloaded_env: Some(&current_env), base_process_env: Some(&base_process_env), extra_trust_keys: &extra_trust_keys, port_fallback: Some(!opts.strict_port) };
+  let boot = BootOptions {
+    preloaded_env: Some(&current_env),
+    base_process_env: Some(&base_process_env),
+    extra_trust_keys: &extra_trust_keys,
+    port_fallback: Some(!opts.strict_port),
+    inject_hmr_client: cfg!(feature = "hmr") && !opts.no_hmr,
+  };
   let rt = match NativeRuntime::boot(&opts.config, &svc.logger("cordis"), boot).await {
     Ok(rt) => rt,
     Err(e) => return (flush_logger_async(svc).await, Err(crate::builder::bmsg(e))).1,
@@ -285,13 +291,14 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
       hmr.record_watch_fs(&fs);
       hmr.bind_template_registry(rt.template_services());
     }
-    let sync_ctx = HmrSyncCtx::new(hmr.clone(), &rt, fs.clone(), cfg_dir.clone());
-    sync_ctx.sync().await;
-    let srv = match HmrHttpControl::try_new(hmr.clone()).map_err(crate::builder::bmsg) {
-      Ok(ctrl) => HmrServerHandle::start_with_port_fallback(opts.hmr_port, opts.strict_port, ctrl).await.map_err(crate::builder::bmsg),
-      Err(e) => Err(e),
+    let ctrl = match HmrHttpControl::try_new(hmr.clone()).map_err(crate::builder::bmsg) {
+      Ok(ctrl) => ctrl,
+      Err(e) => return (_ = (hmr.dispose(), rt.shutdown().await, flush_logger_async(svc).await), Err(e)).1,
     };
-    let Ok(srv) = srv else { return (_ = (hmr.dispose(), rt.shutdown().await, flush_logger_async(svc).await), srv.map(|_| 0)).1 };
+    let sync_ctx = HmrSyncCtx::new(hmr.clone(), ctrl.clone(), &rt, fs.clone(), cfg_dir.clone());
+    sync_ctx.sync().await;
+    let srv = HmrServerHandle::start_with_port_fallback(opts.hmr_port, opts.strict_port, ctrl).await.map_err(crate::builder::bmsg);
+    let Ok(srv) = srv else { return (_ = (sync_ctx.dispose(), hmr.dispose(), rt.shutdown().await, flush_logger_async(svc).await), srv.map(|_| 0)).1 };
     if !opts.strict_port && opts.hmr_port > 0 && srv.addr().port() != opts.hmr_port && !output.quiet {
       eprintln!("cordis dev: HMR port {} is in use, trying another one: {}", opts.hmr_port, srv.addr().port());
     }
@@ -459,7 +466,10 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
     if let Some(srv) = hmr_server {
       srv.shutdown().await;
     }
-    hmr_sync.into_iter().for_each(|s| s.hmr.dispose());
+    hmr_sync.into_iter().for_each(|s| {
+      s.dispose();
+      s.hmr.dispose();
+    });
   }
   _ = (rt.shutdown().await, flush_logger_async(svc).await);
   Ok(0)

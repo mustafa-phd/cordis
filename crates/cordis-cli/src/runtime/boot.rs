@@ -160,7 +160,7 @@ impl NativeRuntime {
       #[cfg(feature = "template")]
       template_registry: Some(template_services.clone()),
     };
-    register_builtin_components_internal(&components, deps, opts.port_fallback);
+    register_builtin_components_internal(&components, deps, opts.port_fallback, opts.inject_hmr_client);
     let (watched_env_paths, env_watches, env_watch_rx) = if config.watch {
       let (cfg_dir_b, env_opts_b, penv_b, logger_b) = (cfg_dir.clone(), config.env.clone(), Arc::clone(&penv), logger.clone());
       let (paths, by_dir) = boot_blocking("env watch target scan", move || Ok(collect_confined_env_watch_targets(&cfg_dir_b, &env_opts_b, &penv_b, &logger_b))).await?;

@@ -2271,14 +2271,11 @@ async fn native_ssr_head_hoisting_html5_markers_attrs_response_meta_link_headers
   use cordis_ssr::{RenderHead, RenderOptions, body_attrs, h, html_attrs};
   use cordis_template::{SERVICE_TEMPLATE_SLOT_RESOLVER, SlotFuture, TemplateConfig, TemplateSlotResolver, TemplateSlotResolverService, mount_template_route, mount_template_stream_route};
 
-  // Resolver explicitly reporting has_head_hooks() == Some(false) must NOT suppress native Rust RenderHead.
+  // Resolver with no slot providers must NOT suppress native Rust RenderHead.
   struct ZeroWasmHeadResolver;
   impl TemplateSlotResolver for ZeroWasmHeadResolver {
     fn has_providers(&self) -> bool {
       false
-    }
-    fn has_head_hooks(&self) -> Option<bool> {
-      Some(false)
     }
     fn resolve_slot(&self, _slot_name: &str, _props: &[u8]) -> SlotFuture {
       Box::pin(async { Ok(None) })

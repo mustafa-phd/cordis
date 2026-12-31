@@ -111,7 +111,6 @@ fn render_validated_slot_nodes(nodes: Vec<SsrHtmlNode>, max_bytes: usize) -> Opt
 pub(super) enum SlotRawBody {
   Text(String),
   Nodes(Vec<SsrHtmlNode>),
-  Error(String),
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
@@ -414,26 +413,24 @@ impl SsrBridge {
   pub fn has_slot_provider(&self, slot_name: &str) -> bool {
     read(&self.state.slots_snapshot).get(slot_name).is_some_and(|providers| !providers.is_empty())
   }
-  pub fn to_ssr_head_element(el: &SsrHeadElement) -> cordis_ssr::HeadElement {
-    el.clone()
-  }
   pub fn render_head_elements(elements: &[SsrHeadElement]) -> String {
     cordis_ssr::render_head_elements(elements)
   }
-  pub async fn collect_head_elements(&self, path: &str, title: &str) -> Vec<SsrHeadElement> {
+  pub async fn collect_head_elements_with_errors(&self, path: &str, title: &str) -> (Vec<SsrHeadElement>, Vec<HeadHookError>) {
     use futures_util::StreamExt as _;
     if in_ssr_render() {
-      return Vec::new();
+      return (Vec::new(), vec![HeadHookError { event_name: String::new(), message: "re-entrant SSR head hook collection is forbidden".to_owned() }]);
     }
     let head_hooks = self.load_head_snapshot();
     if head_hooks.is_empty() {
-      return Vec::new();
+      return (Vec::new(), Vec::new());
     }
-    let Ok(payload) = crate::encode_postcard(&(path, title)) else {
-      return Vec::new();
+    let payload = match crate::encode_postcard(&(path, title)) {
+      Ok(p) => p,
+      Err(err) => return (Vec::new(), vec![HeadHookError { event_name: String::new(), message: format!("head hook request encode error: {err}") }]),
     };
     let (max_elements, max_bytes, concurrency) = (MAX_COLLECTED_HEAD_ELEMENTS, MAX_COLLECTED_HEAD_BYTES, self.state.head_hook_concurrency.load(Ordering::Acquire).max(1));
-    let (mut out, mut total_bytes) = (Vec::new(), 0usize);
+    let (mut out, mut errs, mut total_bytes) = (Vec::new(), Vec::new(), 0usize);
     let payload: Arc<[u8]> = payload.into();
     let active: Vec<(Arc<str>, crate::WasmPluginHandle, bool)> = head_hooks.iter().filter_map(|(ev, slot, trusted)| slot.get().map(|handle| (Arc::clone(ev), handle, *trusted))).collect();
     IN_SSR_RENDER
@@ -443,36 +440,54 @@ impl SsrBridge {
             let payload = Arc::clone(&payload);
             async move {
               let res = handle.call_service_bytes(SERVICE_SSR, &ev, &payload).await.and_then(|bytes| crate::decode_postcard::<Vec<SsrHeadElement>>(&bytes));
-              (trusted, res)
+              (ev, trusted, res)
             }
           })
           .buffered(concurrency);
-        'outer: while let Some((trusted, res)) = stream.next().await {
-          if out.len() >= max_elements || total_bytes >= max_bytes {
-            break;
-          }
-          if let Ok(els) = res {
-            for el in els {
-              if !trusted && !cordis_ssr::is_safe_head_element(&el) {
-                continue;
+        let mut limit_reached = false;
+        while let Some((ev, trusted, res)) = stream.next().await {
+          match res {
+            Ok(els) if !limit_reached => {
+              for el in els {
+                if !trusted && !cordis_ssr::is_safe_head_element(&el) {
+                  continue;
+                }
+                if out.len() >= max_elements {
+                  limit_reached = true;
+                  break;
+                }
+                let next_bytes = total_bytes.saturating_add(el.byte_len());
+                if next_bytes > max_bytes {
+                  limit_reached = true;
+                  break;
+                }
+                total_bytes = next_bytes;
+                out.push(el);
               }
-              if out.len() >= max_elements {
-                break 'outer;
-              }
-              let next_bytes = total_bytes.saturating_add(el.byte_len());
-              if next_bytes > max_bytes {
-                break 'outer;
-              }
-              total_bytes = next_bytes;
-              out.push(el);
             }
+            Ok(_) => {}
+            Err(err) => errs.push(HeadHookError { event_name: ev.to_string(), message: err.to_string() }),
           }
         }
       })
       .await;
-    out
+    (out, errs)
+  }
+  pub async fn collect_head_elements(&self, path: &str, title: &str) -> Vec<SsrHeadElement> {
+    self.collect_head_elements_with_errors(path, title).await.0
   }
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadHookError {
+  pub event_name: String,
+  pub message: String,
+}
+impl std::fmt::Display for HeadHookError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    if self.event_name.is_empty() { f.write_str(&self.message) } else { write!(f, "head hook `{}` failed: {}", self.event_name, self.message) }
+  }
+}
+impl std::error::Error for HeadHookError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlotRenderError {
   Reentrant,
@@ -504,7 +519,7 @@ impl SsrBridge {
       Ok(SsrFragmentBody::Nodes(nodes)) => {
         validate_slot_nodes(&nodes, MAX_SLOT_HTML_DEPTH, MAX_SLOT_HTML_NODES).map(|()| (SlotRawBody::Nodes(nodes), max_slot_bytes)).map_err(SlotRenderError::LimitExceeded)
       }
-      Ok(SsrFragmentBody::Error(err)) => Ok((SlotRawBody::Error(truncate_string(err, max_slot_bytes)), max_slot_bytes)),
+      Ok(SsrFragmentBody::Error(err)) => Err(SlotRenderError::Provider(truncate_string(err, max_slot_bytes))),
       Err(err) => Err(SlotRenderError::Decode(err.to_string())),
     }
   }
@@ -517,6 +532,7 @@ impl SsrBridge {
     };
     let max_slot_bytes = self.state.max_rendered_slot_bytes.load(Ordering::Acquire);
     let req_payload = crate::encode_postcard(&(slot_name, props)).map_err(|e| SlotRenderError::Encode(e.to_string()))?;
+    let mut first_err: Option<SlotRenderError> = None;
     for (source, slot) in providers.iter() {
       match source {
         StoredSlotSource::Text(text) => return Ok(Some((SlotRawBody::Text(truncate_utf8(text, max_slot_bytes).to_owned()), max_slot_bytes))),
@@ -524,17 +540,31 @@ impl SsrBridge {
           let Some(handle) = slot.as_ref().and_then(WasmPluginHandleSlot::get) else {
             continue;
           };
-          let bytes = IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, event_name, &req_payload)).await.map_err(|e| SlotRenderError::Invocation(e.to_string()))?;
+          let bytes = match IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, event_name, &req_payload)).await {
+            Ok(b) => b,
+            Err(e) => {
+              first_err.get_or_insert_with(|| SlotRenderError::Invocation(e.to_string()));
+              continue;
+            }
+          };
           if matches!(source, StoredSlotSource::Event(_))
             && let Ok(text) = crate::decode_postcard::<String>(&bytes)
           {
             return Ok(Some((SlotRawBody::Text(truncate_string(text, max_slot_bytes)), max_slot_bytes)));
           }
-          return Self::decode_fragment_body(&bytes, max_slot_bytes).map(Some);
+          match Self::decode_fragment_body(&bytes, max_slot_bytes) {
+            Ok(body) => return Ok(Some(body)),
+            Err(err) => {
+              first_err.get_or_insert(err);
+            }
+          }
         }
       }
     }
-    Ok(None)
+    match first_err {
+      Some(err) => Err(err),
+      None => Ok(None),
+    }
   }
   pub async fn try_render_slot(&self, slot_name: &str, props: &[u8]) -> Result<Option<String>, SlotRenderError> {
     match self.render_slot_raw(slot_name, props).await? {
@@ -543,7 +573,6 @@ impl SsrBridge {
       Some((SlotRawBody::Nodes(nodes), max_bytes)) => {
         render_validated_slot_nodes(nodes, max_bytes).map(Some).ok_or_else(|| SlotRenderError::Render("slot HTML render exceeded size or depth limit".to_owned()))
       }
-      Some((SlotRawBody::Error(err), _)) => Err(SlotRenderError::Provider(err)),
     }
   }
   pub async fn render_slot(&self, slot_name: &str, props: &[u8]) -> Option<String> {

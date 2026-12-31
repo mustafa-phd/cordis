@@ -32,9 +32,6 @@ pub trait TemplateSlotResolver: Send + Sync + 'static {
   fn has_provider_for(&self, _slot_name: &str) -> bool {
     self.has_providers()
   }
-  fn has_head_hooks(&self) -> Option<bool> {
-    None
-  }
   fn resolve_slot(&self, slot_name: &str, props: &[u8]) -> SlotFuture;
 }
 #[derive(Clone)]
@@ -48,9 +45,6 @@ impl TemplateSlotResolverService {
   }
   pub fn has_provider_for(&self, slot_name: &str) -> bool {
     self.0.has_provider_for(slot_name)
-  }
-  pub fn has_head_hooks(&self) -> Option<bool> {
-    self.0.has_head_hooks()
   }
   pub fn resolve_slot(&self, slot_name: &str, props: &[u8]) -> SlotFuture {
     self.0.resolve_slot(slot_name, props)

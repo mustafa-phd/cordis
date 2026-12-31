@@ -126,10 +126,29 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           opts.render_timeout = rem();
           let error_mode = opts.error_mode;
           let prepared = run_ssr_until(deadline, error_mode, &abort, async { prepare_stream_with_options(html, opts).await.map_err(map_ssr_err) }).await?;
+          struct HeaderMapSink<'a> {
+            status: Option<u16>,
+            hdrs: &'a mut cordis_server::Headers,
+          }
+          impl cordis_ssr::SsrHeaderSink for HeaderMapSink<'_> {
+            fn set_status(&mut self, status: u16) {
+              self.status = Some(status);
+            }
+            fn has_header(&self, name: &str) -> bool {
+              self.hdrs.has(name)
+            }
+            fn set_header(&mut self, name: &str, value: &str) {
+              self.hdrs.set(name, value);
+            }
+            fn append_header(&mut self, name: &str, value: &str) {
+              self.hdrs.append(name, value);
+            }
+          }
           let mut status = None;
           res.with_headers(|hdrs| {
-            let hdrs = std::cell::RefCell::new(hdrs);
-            prepared.apply_response_headers(|s| status = Some(s), |k| hdrs.borrow().has(k), |k, v| hdrs.borrow_mut().set(k, v), |k, v| hdrs.borrow_mut().append(k, v));
+            let mut sink = HeaderMapSink { status: None, hdrs };
+            prepared.apply_response_headers_to(&mut sink);
+            status = sink.status;
           });
           if let Some(s) = status {
             res.status(s);

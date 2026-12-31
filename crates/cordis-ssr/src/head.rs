@@ -423,7 +423,7 @@ impl PageInfo {
   }
 }
 type SyncHeadFn = Box<dyn Fn(&PageInfo) -> Vec<Html> + Send + Sync>;
-type AsyncHeadFn = Box<dyn Fn(&PageInfo) -> BoxFuture<'static, Vec<Html>> + Send + Sync>;
+type AsyncHeadFn = Box<dyn Fn(&PageInfo) -> BoxFuture<'static, Result<Vec<Html>, SsrError>> + Send + Sync>;
 enum HeadHook {
   Sync(SyncHeadFn),
   Async(AsyncHeadFn),
@@ -464,10 +464,24 @@ impl RenderHead {
     self
   }
   pub fn register_async_fn<Fut: Future<Output = Vec<Html>> + Send + 'static>(&mut self, f: impl Fn(&PageInfo) -> Fut + Send + Sync + 'static) -> &mut Self {
+    self.register_fallible_async_fn(move |info| {
+      let fut = f(info);
+      async move { Ok(fut.await) }
+    })
+  }
+  pub fn register_async_fn_when<P: Fn() -> bool + Send + Sync + 'static, Fut: Future<Output = Vec<Html>> + Send + 'static>(
+    &mut self, active: P, f: impl Fn(&PageInfo) -> Fut + Send + Sync + 'static,
+  ) -> &mut Self {
+    self.register_fallible_async_fn_when(active, move |info| {
+      let fut = f(info);
+      async move { Ok(fut.await) }
+    })
+  }
+  pub fn register_fallible_async_fn<Fut: Future<Output = Result<Vec<Html>, SsrError>> + Send + 'static>(&mut self, f: impl Fn(&PageInfo) -> Fut + Send + Sync + 'static) -> &mut Self {
     self.0.push((HeadHook::Async(Box::new(move |info| Box::pin(f(info)))), None));
     self
   }
-  pub fn register_async_fn_when<P: Fn() -> bool + Send + Sync + 'static, Fut: Future<Output = Vec<Html>> + Send + 'static>(
+  pub fn register_fallible_async_fn_when<P: Fn() -> bool + Send + Sync + 'static, Fut: Future<Output = Result<Vec<Html>, SsrError>> + Send + 'static>(
     &mut self, active: P, f: impl Fn(&PageInfo) -> Fut + Send + Sync + 'static,
   ) -> &mut Self {
     self.0.push((HeadHook::Async(Box::new(move |info| Box::pin(f(info)))), Some(Arc::new(active))));
@@ -529,7 +543,7 @@ impl RenderHead {
           let has_rt = tokio::runtime::Handle::try_current().is_ok();
           #[cfg(target_arch = "wasm32")]
           let has_rt = false;
-          Some(TimeoutFuture::new_checked(Box::pin(async move { Ok(fut.await) }), opts.boundary_timeout, opts.render_timeout, "head hook", i as u64, has_rt, opts.abort_signal.clone()))
+          Some(TimeoutFuture::new_checked(fut, opts.boundary_timeout, opts.render_timeout, "head hook", i as u64, has_rt, opts.abort_signal.clone()))
         }
         HeadHook::Sync(_) => None,
       })
