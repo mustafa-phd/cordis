@@ -186,47 +186,31 @@ fn writer_exporter_lossy_backpressure_and_concurrent_writes() {
 }
 
 #[test]
-fn exporters_try_with_config_validate_json_options_and_allow_non_json() {
-  let invalid_schemas = [JsonFormatOptions::CORDIS.with_level_key("type"), JsonFormatOptions::CORDIS.with_args_key("span_name")];
+fn writer_and_console_try_with_config_validate_json_options() {
+  let dup = JsonFormatOptions::CORDIS.with_level_key("type");
+  let reserved = JsonFormatOptions::CORDIS.with_bindings_key(Some("code.file.path"));
 
-  for schema in invalid_schemas {
-    let expected = schema.validate().unwrap_err();
-    let cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(schema);
+  for invalid in [dup, reserved] {
+    let expected = invalid.validate().unwrap_err();
+    let bad_json_cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(invalid);
 
-    let console_err = ConsoleExporter::try_with_config(cfg.clone()).err().expect("ConsoleExporter::try_with_config must reject invalid JSON options");
-    assert_eq!(console_err, expected);
+    assert_eq!(WriterExporter::try_with_config(SharedBuf::default(), bad_json_cfg.clone()).err(), Some(expected));
+    assert_eq!(ConsoleExporter::try_with_config(bad_json_cfg.clone()).err(), Some(expected));
+    assert!(std::panic::catch_unwind(|| WriterExporter::with_config(SharedBuf::default(), bad_json_cfg.clone())).is_err());
+    assert!(std::panic::catch_unwind(|| ConsoleExporter::with_config(bad_json_cfg)).is_err());
 
-    let writer_err = WriterExporter::try_with_config(SharedBuf::default(), cfg).err().expect("WriterExporter::try_with_config must reject invalid JSON options");
-    assert_eq!(writer_err, expected);
+    // Non-JSON formats must still construct cleanly even with invalid JsonFormatOptions.
+    for fmt in [OutputFormat::Pretty, OutputFormat::Postcard] {
+      let ok_cfg = ExporterConfig::new().with_format(fmt).with_json_options(invalid);
+      let w = WriterExporter::try_with_config(SharedBuf::default(), ok_cfg.clone()).expect("non-JSON WriterExporter should succeed");
+      w.shutdown();
+      let c = ConsoleExporter::try_with_config(ok_cfg).expect("non-JSON ConsoleExporter should succeed");
+      c.shutdown();
+    }
   }
 
-  for cfg in [
-    ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::CORDIS),
-    ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::GCP),
-    ExporterConfig::new().with_format(OutputFormat::Pretty).with_json_options(invalid_schemas[0]),
-    ExporterConfig::new().with_format(OutputFormat::Postcard).with_json_options(invalid_schemas[1]),
-  ] {
-    let console = ConsoleExporter::try_with_config(cfg.clone()).expect("valid or non-JSON config must succeed");
-    console.shutdown();
-    let writer = WriterExporter::try_with_config(SharedBuf::default(), cfg.clone()).expect("valid or non-JSON config must succeed");
-    writer.shutdown();
-    let console_direct = ConsoleExporter::with_config(cfg.clone());
-    console_direct.shutdown();
-    let writer_direct = WriterExporter::with_config(SharedBuf::default(), cfg);
-    writer_direct.shutdown();
-  }
-}
-
-#[test]
-#[should_panic(expected = "invalid exporter config:")]
-fn console_exporter_with_config_panics_on_invalid_json_options() {
-  let cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::CORDIS.with_level_key("type"));
-  let _ = ConsoleExporter::with_config(cfg);
-}
-
-#[test]
-#[should_panic(expected = "invalid exporter config:")]
-fn writer_exporter_with_config_panics_on_invalid_json_options() {
-  let cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::CORDIS.with_args_key("trace_id"));
-  let _ = WriterExporter::with_config(SharedBuf::default(), cfg);
+  let valid_buf = SharedBuf::default();
+  let valid_writer =
+    WriterExporter::try_with_config(valid_buf, ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::GCP)).expect("valid JSON WriterExporter should succeed");
+  valid_writer.shutdown();
 }

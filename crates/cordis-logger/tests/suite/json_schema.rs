@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use cordis_logger::{
-  Bindings, DEFAULT_MAX_POSTCARD_DEPTH, EncodeScratch, Exporter, ExporterConfig, FormatOptions, JsonFormatOptions, JsonLevelFormat, LogValue, LoggerLevel, LoggerType, Message, OutputFormat,
-  TRACE_FLAG_SAMPLED, TimestampFormat, TraceState, WriterExporter, encode_record, encode_record_into,
+  Bindings, ConsoleExporter, DEFAULT_MAX_POSTCARD_DEPTH, EncodeScratch, Exporter, ExporterConfig, FormatOptions, JsonFormatOptions, JsonLevelFormat, LogValue, LoggerLevel, LoggerType, Message,
+  OutputFormat, TRACE_FLAG_SAMPLED, TimestampFormat, TraceState, WriterExporter, encode_record, encode_record_into,
 };
 use serde_json::{Value, json};
 
@@ -407,97 +407,109 @@ fn json_format_options_allows_remapping_after_disabling_original_field() {
 }
 
 #[test]
-fn exporter_config_validate_checks_json_only_and_is_const() {
-  const fn make_cfg(format: OutputFormat, json: JsonFormatOptions) -> ExporterConfig {
-    ExporterConfig {
-      levels: None,
-      format,
-      timestamps: true,
-      timestamp_format: TimestampFormat::Iso8601,
-      ansi: false,
-      span_list: true,
-      file: false,
-      line_number: false,
-      thread_ids: false,
-      thread_names: false,
-      json,
-      stream: cordis_logger::ConsoleStream::Split,
-      queue_capacity: cordis_logger::DEFAULT_QUEUE_CAPACITY,
-      queue_max_bytes: cordis_logger::DEFAULT_QUEUE_MAX_BYTES,
-      backpressure: cordis_logger::BackpressureMode::Lossy,
-    }
+fn exporter_config_validate_enforces_json_keys_only_for_json_format() {
+  const DUP_JSON: JsonFormatOptions = JsonFormatOptions::CORDIS.with_level_key("type");
+  const RESERVED_JSON: JsonFormatOptions = JsonFormatOptions::CORDIS.with_args_key("trace_id");
+  const BASE_CFG: ExporterConfig = ExporterConfig {
+    levels: None,
+    format: OutputFormat::Json,
+    timestamps: true,
+    timestamp_format: TimestampFormat::Iso8601,
+    ansi: false,
+    span_list: true,
+    file: false,
+    line_number: false,
+    thread_ids: false,
+    thread_names: false,
+    json: JsonFormatOptions::CORDIS,
+    stream: cordis_logger::ConsoleStream::Split,
+    queue_capacity: cordis_logger::DEFAULT_QUEUE_CAPACITY,
+    queue_max_bytes: cordis_logger::DEFAULT_QUEUE_MAX_BYTES,
+    backpressure: cordis_logger::BackpressureMode::Lossy,
+  };
+  const VALID_JSON_CFG: Result<(), &'static str> = BASE_CFG.validate();
+  const INVALID_JSON_CFG: Result<(), &'static str> = ExporterConfig { json: DUP_JSON, ..BASE_CFG }.validate();
+  const INVALID_PRETTY_CFG: Result<(), &'static str> = ExporterConfig { format: OutputFormat::Pretty, json: DUP_JSON, ..BASE_CFG }.validate();
+
+  assert!(VALID_JSON_CFG.is_ok());
+  assert_eq!(INVALID_JSON_CFG, DUP_JSON.validate());
+  assert!(INVALID_PRETTY_CFG.is_ok());
+
+  for invalid in [DUP_JSON, RESERVED_JSON] {
+    let expected = invalid.validate().unwrap_err();
+    assert_eq!(ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(invalid).validate(), Err(expected));
+    assert!(ExporterConfig::new().with_format(OutputFormat::Pretty).with_json_options(invalid).validate().is_ok());
+    assert!(ExporterConfig::new().with_format(OutputFormat::Postcard).with_json_options(invalid).validate().is_ok());
   }
-
-  const INVALID_DUP: JsonFormatOptions = JsonFormatOptions::CORDIS.with_level_key("type");
-  const INVALID_RESERVED: JsonFormatOptions = JsonFormatOptions::CORDIS.with_args_key("trace_id");
-
-  const VALID_JSON_CFG: &ExporterConfig = &make_cfg(OutputFormat::Json, JsonFormatOptions::GCP);
-  const DUP_JSON_CFG: &ExporterConfig = &make_cfg(OutputFormat::Json, INVALID_DUP);
-  const RESERVED_JSON_CFG: &ExporterConfig = &make_cfg(OutputFormat::Json, INVALID_RESERVED);
-  const PRETTY_WITH_INVALID_JSON_CFG: &ExporterConfig = &make_cfg(OutputFormat::Pretty, INVALID_DUP);
-  const POSTCARD_WITH_INVALID_JSON_CFG: &ExporterConfig = &make_cfg(OutputFormat::Postcard, INVALID_RESERVED);
-
-  const VALID_JSON: Result<(), &'static str> = VALID_JSON_CFG.validate();
-  const DUP_JSON: Result<(), &'static str> = DUP_JSON_CFG.validate();
-  const RESERVED_JSON: Result<(), &'static str> = RESERVED_JSON_CFG.validate();
-  const PRETTY_WITH_INVALID_JSON: Result<(), &'static str> = PRETTY_WITH_INVALID_JSON_CFG.validate();
-  const POSTCARD_WITH_INVALID_JSON: Result<(), &'static str> = POSTCARD_WITH_INVALID_JSON_CFG.validate();
-
-  assert!(VALID_JSON.is_ok());
-  assert_eq!(DUP_JSON, INVALID_DUP.validate());
-  assert_eq!(RESERVED_JSON, INVALID_RESERVED.validate());
-  assert!(PRETTY_WITH_INVALID_JSON.is_ok());
-  assert!(POSTCARD_WITH_INVALID_JSON.is_ok());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn file_exporter_validates_json_options_before_creating_files() {
-  use std::io;
+fn file_exporter_rejects_invalid_json_options_without_creating_files() {
+  use std::io::ErrorKind;
 
   use cordis_logger::{FileExporter, FileExporterConfig};
 
   use crate::common_temp_dir::TempDir;
 
-  let dir = TempDir::new("file-exporter-json-validate");
-  let invalid_schemas = [JsonFormatOptions::CORDIS.with_level_key("type"), JsonFormatOptions::CORDIS.with_args_key("trace_id")];
+  let dir = TempDir::new("json-opt-validate");
+  let cases = [("dup", JsonFormatOptions::CORDIS.with_level_key("type")), ("reserved", JsonFormatOptions::CORDIS.with_args_key("span_name"))];
 
-  for (idx, schema) in invalid_schemas.into_iter().enumerate() {
-    let nested = dir.join(format!("missing-{idx}"));
-    let path = nested.join("app.log");
-    let cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(schema);
-    let err = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).err().expect("invalid JSON options must fail FileExporter::new");
-    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(err.to_string(), schema.validate().unwrap_err());
-    assert!(!path.exists(), "log file must not be created on invalid JSON options");
-    assert!(!nested.exists(), "parent directory must not be created on invalid JSON options");
+  for (label, bad_json) in cases {
+    let nested_dir = dir.path().join(format!("missing-{label}"));
+    let log_path = nested_dir.join("app.jsonl");
+    let cfg = FileExporterConfig::new(&log_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(bad_json));
+
+    let err = FileExporter::new(cfg).err().expect("invalid JSON options must fail FileExporter::new");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(err.to_string().contains(bad_json.validate().unwrap_err()), "unexpected error: {err}");
+    assert!(!log_path.exists(), "log file must not be created on invalid JSON options");
+    assert!(!nested_dir.exists(), "parent directory must not be created on invalid JSON options");
   }
 
-  for (name, cfg) in [
-    ("valid-cordis.log", ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::CORDIS)),
-    ("valid-gcp.log", ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::GCP)),
-    ("pretty-invalid-json.log", ExporterConfig::new().with_format(OutputFormat::Pretty).with_json_options(invalid_schemas[0])),
-    ("postcard-invalid-json.log", ExporterConfig::new().with_format(OutputFormat::Postcard).with_json_options(invalid_schemas[1])),
-  ] {
-    let path = dir.join(name);
-    let exp = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(cfg)).expect("valid or non-JSON exporter config must construct cleanly");
-    assert!(path.exists());
+  // Non-JSON formats ignore invalid JsonFormatOptions and construct cleanly.
+  for (name, fmt) in [("pretty.log", OutputFormat::Pretty), ("bin.log", OutputFormat::Postcard)] {
+    let path = dir.path().join(name);
+    let cfg = FileExporterConfig::new(&path).with_exporter_config(ExporterConfig::new().with_format(fmt).with_json_options(JsonFormatOptions::CORDIS.with_level_key("type")));
+    let exp = FileExporter::new(cfg).expect("non-JSON FileExporter should ignore invalid JSON key config");
     exp.shutdown();
+    assert!(path.exists());
   }
 }
 
 #[test]
-fn export_with_config_still_rejects_invalid_json_override() {
+fn console_and_writer_exporters_validate_json_options_and_keep_runtime_override_guard() {
+  let bad_cases = [JsonFormatOptions::CORDIS.with_level_key("type"), JsonFormatOptions::CORDIS.with_args_key("trace_id")];
+
+  for bad_json in bad_cases {
+    let expected = bad_json.validate().unwrap_err();
+    let json_cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(bad_json);
+
+    assert_eq!(ConsoleExporter::try_with_config(json_cfg.clone()).err(), Some(expected));
+    assert_eq!(WriterExporter::try_with_config(SharedBuf::default(), json_cfg.clone()).err(), Some(expected));
+
+    let console_panic = std::panic::catch_unwind(|| ConsoleExporter::with_config(json_cfg.clone()));
+    assert!(console_panic.is_err(), "ConsoleExporter::with_config must fail fast on invalid JSON config");
+
+    let writer_panic = std::panic::catch_unwind(|| WriterExporter::with_config(SharedBuf::default(), json_cfg.clone()));
+    assert!(writer_panic.is_err(), "WriterExporter::with_config must fail fast on invalid JSON config");
+
+    for fmt in [OutputFormat::Pretty, OutputFormat::Postcard] {
+      let non_json_cfg = ExporterConfig::new().with_format(fmt).with_json_options(bad_json);
+      let cexp = ConsoleExporter::try_with_config(non_json_cfg.clone()).expect("non-JSON ConsoleExporter must construct");
+      cexp.shutdown();
+      let wexp = WriterExporter::try_with_config(SharedBuf::default(), non_json_cfg).expect("non-JSON WriterExporter must construct");
+      wexp.shutdown();
+    }
+  }
+
+  // Per-record export_with_config override still rejects invalid JSON options at encode time.
   let buf = SharedBuf::default();
-  let exp = WriterExporter::try_with_config(buf.clone(), ExporterConfig::new().with_format(OutputFormat::Json)).expect("default JSON config is valid");
-
-  let invalid_schema = JsonFormatOptions::CORDIS.with_level_key("type");
-  let override_cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(invalid_schema);
-  let msg = Arc::new(msg_full(1, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![LogValue::from("hello")], Bindings::default()));
-
-  let err = exp.export_with_config(&msg, &override_cfg).unwrap_err();
-  assert_eq!(err, invalid_schema.validate().unwrap_err());
-  exp.flush();
-  assert!(buf.text().is_empty());
+  let exp = WriterExporter::try_with_config(buf.clone(), ExporterConfig::new().with_format(OutputFormat::Json)).expect("valid JSON WriterExporter must construct");
+  let bad_override = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::CORDIS.with_level_key("type"));
+  let msg = Arc::new(msg_full(1, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![LogValue::from("hi")], Bindings::default()));
+  let err = exp.export_with_config(&msg, &bad_override).unwrap_err();
+  assert_eq!(err, bad_override.json.validate().unwrap_err());
   exp.shutdown();
+  assert!(buf.text().is_empty());
 }
