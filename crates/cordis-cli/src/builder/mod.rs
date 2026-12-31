@@ -537,7 +537,17 @@ pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<
       .then(|| canonicalize_under_canon_root(&root, &cand, true).map_err(|e| map_confine(e, &format!("WIT path `{rel}`"), "plugin source directory", &pol)))
       .transpose()
       .map(|_| ())
-  })
+  })?;
+  for prog in steps.iter().filter_map(|s| s.first()).filter(|p| matches!(p.as_str(), "jco" | "tsc")) {
+    for suffix in NODE_BIN_SUFFIXES {
+      let name = append_bin_suffix(prog, suffix);
+      let cand = spec.source_dir.join("node_modules").join(".bin").join(name.as_ref());
+      if std::fs::symlink_metadata(&cand).is_ok() {
+        canonicalize_under_canon_root(&root, &cand, false).map_err(|e| map_confine(e, &format!("local toolchain binary `node_modules/.bin/{name}`"), "plugin source directory", &pol))?;
+      }
+    }
+  }
+  Ok(())
 }
 fn confine_rel_path(canon_base: &Path, rel_raw: &Path, display: &dyn fmt::Display, label: &str, err_path: &str) -> BuildResult<PathBuf> {
   let pol = |reason: String| BuildError::Policy(PluginPolicyError { path: err_path.to_owned(), reason });
@@ -770,5 +780,7 @@ pub(crate) use exec::{collect_build_trust_keys_async, collect_build_trust_keys_w
 #[cfg(feature = "json")]
 #[doc(hidden)]
 pub use exec::{format_build_summary_json, format_build_summary_json_compact};
-use validate::{CARGO_METADATA_TIMEOUT, MAX_CARGO_METADATA_BYTES, PRESET_BUILD_HOST_ENV_ALLOWLIST, validate_rust_plugin_source_with_artifact};
+use validate::{
+  CARGO_METADATA_TIMEOUT, MAX_CARGO_METADATA_BYTES, NODE_BIN_SUFFIXES, PRESET_BUILD_HOST_ENV_ALLOWLIST, append_bin_suffix, resolve_preset_executable, validate_rust_plugin_source_with_artifact,
+};
 pub(crate) use validate::{check_plugin_build_toolchains, install_rust_wasm_target};
