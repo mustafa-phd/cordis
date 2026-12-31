@@ -1,26 +1,14 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::hint::black_box;
 use std::time::Instant;
 
 use cordis_integrity::{Blake3Hash, KeyRoles, MlDsa65Keypair, TrustStore, TrustStoreUpdate, blake3_hash};
 
-fn bench_samples<F: FnMut()>(label: &str, samples: usize, iters_per_sample: usize, mut f: F) {
-  for _ in 0..iters_per_sample.min(8) {
-    f();
-  }
-  let mut ns_per_op = Vec::with_capacity(samples);
-  for _ in 0..samples {
-    let start = Instant::now();
-    for _ in 0..iters_per_sample {
-      f();
-    }
-    ns_per_op.push(start.elapsed().as_nanos() as f64 / iters_per_sample as f64);
-  }
-  ns_per_op.sort_by(|a, b| a.total_cmp(b));
-  let median = ns_per_op[samples / 2];
-  let min = ns_per_op[0];
-  println!("{label}: median={median:.1} ns/op, min={min:.1} ns/op [samples={samples}x{iters_per_sample}]");
+fn bench_samples<F: FnMut()>(label: &str, samples: usize, iters_per_sample: usize, f: F) {
+  common::bench_samples(label, samples, iters_per_sample, 8, "ns", f);
 }
 
 fn run_max_capacity_ops(samples: usize) {

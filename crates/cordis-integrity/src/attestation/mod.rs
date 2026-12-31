@@ -338,6 +338,12 @@ pub fn verify_slsa_vsa_v1(
   verify_slsa_vsa_v1_at(envelope, store, required_role, current_unix_secs("verify_slsa_vsa_v1_at")?, subject_name, artifact_bytes, policy)
 }
 
+#[cfg(feature = "ledger")]
+fn append_dsse_digest<'a>(ledger: &'a mut crate::ledger::IntegrityLedger, envelope: &DsseEnvelope, payload: &[u8]) -> Result<&'a crate::ledger::LedgerEntry, IntegrityError> {
+  let digest = DsseEnvelope::digest_parts(&envelope.payload_type, payload);
+  ledger.append(DSSE_ATTESTATION_LEDGER_KIND, digest)
+}
+
 /// Verifies a [`DsseEnvelope`] against `store` for `required_role` at `now_unix_secs`
 /// and anchors its canonical BLAKE3 digest into `ledger` under [`DSSE_ATTESTATION_LEDGER_KIND`].
 #[cfg(feature = "ledger")]
@@ -345,9 +351,7 @@ pub fn anchor_verified_dsse_envelope<'a>(
   ledger: &'a mut crate::ledger::IntegrityLedger, envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64,
 ) -> Result<(Blake3Hash, &'a crate::ledger::LedgerEntry), IntegrityError> {
   let (signer_id, payload) = envelope.verify_with_trust_store_for_role_at(store, required_role, now_unix_secs)?;
-  let digest = DsseEnvelope::digest_parts(&envelope.payload_type, &payload);
-  let entry = ledger.append(DSSE_ATTESTATION_LEDGER_KIND, digest)?;
-  Ok((signer_id, entry))
+  Ok((signer_id, append_dsse_digest(ledger, envelope, &payload)?))
 }
 
 /// Verifies a DSSE-wrapped SLSA Provenance v1.0 attestation against `store`, `artifact_bytes`, and `policy`,
@@ -359,9 +363,7 @@ pub fn anchor_verified_slsa_provenance<'a>(
   policy: &SlsaProvenancePolicy,
 ) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>, &'a crate::ledger::LedgerEntry), IntegrityError> {
   let (signer_id, payload, stmt) = verify_typed_attestation_with_payload(envelope, store, required_role, now_unix_secs, subject_name, artifact_bytes, |p| policy.verify_validated(p))?;
-  let digest = DsseEnvelope::digest_parts(&envelope.payload_type, &payload);
-  let entry = ledger.append(DSSE_ATTESTATION_LEDGER_KIND, digest)?;
-  Ok((signer_id, stmt, entry))
+  Ok((signer_id, stmt, append_dsse_digest(ledger, envelope, &payload)?))
 }
 
 /// Verifies a DSSE-wrapped SLSA Verification Summary Attestation (VSA) v1.0 against `store`, `artifact_bytes`, and `policy`,
@@ -374,9 +376,7 @@ pub fn anchor_verified_slsa_vsa<'a>(
 ) -> Result<(Blake3Hash, InTotoStatement<SlsaVerificationSummaryV1>, &'a crate::ledger::LedgerEntry), IntegrityError> {
   let (signer_id, payload, stmt) =
     verify_typed_attestation_with_payload(envelope, store, required_role, now_unix_secs, subject_name, artifact_bytes, |v| policy.verify_validated(v, Some(now_unix_secs)))?;
-  let digest = DsseEnvelope::digest_parts(&envelope.payload_type, &payload);
-  let entry = ledger.append(DSSE_ATTESTATION_LEDGER_KIND, digest)?;
-  Ok((signer_id, stmt, entry))
+  Ok((signer_id, stmt, append_dsse_digest(ledger, envelope, &payload)?))
 }
 
 /// Offline transparency-log inclusion evidence proving that a DSSE attestation was
@@ -420,6 +420,14 @@ fn verify_log_inclusion_timestamp(inclusion: &AttestationLogInclusion<'_>) -> Re
   Ok(median_sorted_u64(&timestamps))
 }
 
+#[cfg(feature = "ledger")]
+fn verify_inclusion_digest(inclusion: &AttestationLogInclusion<'_>, envelope: &DsseEnvelope, payload: &[u8]) -> Result<(), IntegrityError> {
+  if inclusion.entry.payload_hash != DsseEnvelope::digest_parts(&envelope.payload_type, payload) {
+    return Err(IntegrityError::VerificationFailed);
+  }
+  Ok(())
+}
+
 /// Verifies a [`DsseEnvelope`] offline against `store` for `required_role` using the authenticated
 /// median witness timestamp from `inclusion` rather than the current wall clock, allowing rotated
 /// or expired short-lived keys to verify offline while still rejecting revoked keys.
@@ -431,10 +439,7 @@ pub fn verify_dsse_envelope_with_log_inclusion(
 ) -> Result<(Blake3Hash, Vec<u8>, u64), IntegrityError> {
   let log_timestamp = verify_log_inclusion_timestamp(inclusion)?;
   let (signer_id, payload) = envelope.verify_with_trust_store_for_role_at(store, required_role, log_timestamp)?;
-  let digest = DsseEnvelope::digest_parts(&envelope.payload_type, &payload);
-  if inclusion.entry.payload_hash != digest {
-    return Err(IntegrityError::VerificationFailed);
-  }
+  verify_inclusion_digest(inclusion, envelope, &payload)?;
   Ok((signer_id, payload, log_timestamp))
 }
 
@@ -448,10 +453,7 @@ pub fn verify_slsa_provenance_v1_with_log_inclusion(
 ) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>, u64), IntegrityError> {
   let log_timestamp = verify_log_inclusion_timestamp(inclusion)?;
   let (signer_id, payload, stmt) = verify_typed_attestation_with_payload(envelope, store, required_role, log_timestamp, subject_name, artifact_bytes, |p| policy.verify_validated(p))?;
-  let digest = DsseEnvelope::digest_parts(&envelope.payload_type, &payload);
-  if inclusion.entry.payload_hash != digest {
-    return Err(IntegrityError::VerificationFailed);
-  }
+  verify_inclusion_digest(inclusion, envelope, &payload)?;
   Ok((signer_id, stmt, log_timestamp))
 }
 
@@ -466,9 +468,6 @@ pub fn verify_slsa_vsa_v1_with_log_inclusion(
   let log_timestamp = verify_log_inclusion_timestamp(inclusion)?;
   let (signer_id, payload, stmt) =
     verify_typed_attestation_with_payload(envelope, store, required_role, log_timestamp, subject_name, artifact_bytes, |v| policy.verify_validated(v, Some(log_timestamp)))?;
-  let digest = DsseEnvelope::digest_parts(&envelope.payload_type, &payload);
-  if inclusion.entry.payload_hash != digest {
-    return Err(IntegrityError::VerificationFailed);
-  }
+  verify_inclusion_digest(inclusion, envelope, &payload)?;
   Ok((signer_id, stmt, log_timestamp))
 }

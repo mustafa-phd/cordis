@@ -12,7 +12,7 @@ use cordis_integrity::PostcardError;
 use cordis_integrity::WitnessCosignature;
 use cordis_integrity::codec::{
   DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardCodec, PostcardDecodeError, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_bounded,
-  decode_postcard_with_limits, encode_hex_lower, encode_postcard, hex_nibble,
+  decode_postcard_with_limits, encode_hex_lower, encode_hex_lower_stack, encode_postcard, hex_nibble,
 };
 #[cfg(feature = "hash")]
 use cordis_integrity::{BLAKE3_HASH_LEN, Blake3HashFlavor, constant_time_eq_32, constant_time_eq_bytes};
@@ -134,6 +134,14 @@ fn postcard_and_hex_codecs_enforce_bounds_and_strict_decoding() {
 
   assert_eq!(encode_hex_lower(&[0x00, 0xAB, 0xFF]), "00abff");
   assert_eq!(encode_hex_lower(&[]), "");
+  const STACK_HEX_CONST: [u8; 6] = encode_hex_lower_stack::<3, 6>(&[0x00, 0xAB, 0xFF]);
+  assert_eq!(&STACK_HEX_CONST, b"00abff");
+  assert_eq!(encode_hex_lower_stack::<0, 0>(&[]), [0u8; 0]);
+  assert_eq!(&encode_hex_lower_stack::<8, 16>(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]), b"0123456789abcdef");
+  let bytes16 = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+  assert_eq!(encode_hex_lower_stack::<16, 32>(&bytes16).as_slice(), encode_hex_lower(&bytes16).as_bytes());
+  let bytes32 = [0xA5u8; 32];
+  assert_eq!(encode_hex_lower_stack::<32, 64>(&bytes32).as_slice(), encode_hex_lower(&bytes32).as_bytes());
   assert_eq!(decode_hex_array::<3>("00AbFf").unwrap(), [0x00, 0xAB, 0xFF]);
   assert_eq!(decode_hex_bytes("deadbeef").unwrap(), vec![0xDE, 0xAD, 0xBE, 0xEF]);
   assert_eq!(decode_hex_bytes("").unwrap(), Vec::<u8>::new());
@@ -288,7 +296,7 @@ fn ledger_append_eviction_verify_tamper_and_postcard_limits() {
   let mut ledger = IntegrityLedger::with_max_entries(3);
   assert!(ledger.is_empty() && ledger.is_verified());
   ledger.append("a", blake3_hash(b"1")).unwrap();
-  ledger.try_append("b", blake3_hash(b"2")).unwrap();
+  ledger.append("b", blake3_hash(b"2")).unwrap();
   ledger.append_postcard("c", &42u32).unwrap();
   assert_eq!((ledger.len(), ledger.total_count(), ledger.evicted_count()), (3, 3, 0));
   assert!(ledger.verify().is_ok());
@@ -324,7 +332,6 @@ fn ledger_append_eviction_verify_tamper_and_postcard_limits() {
   let limits = LedgerLimits { max_entries: 2, max_bytes: 256, max_kind_bytes: 8 };
   let mut lim = IntegrityLedger::with_limits(limits);
   let over = Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 8, actual: 9 });
-  assert_eq!(lim.try_append("123456789", blake3_hash(b"x")).map(|_| ()), over);
   assert_eq!(lim.append("123456789", blake3_hash(b"x")).map(|_| ()), over);
   assert!(lim.is_empty());
   assert!(matches!(IntegrityLedger::from_postcard_verified_with_limits(&bytes, limits), Err(IntegrityError::LimitExceeded { .. })));
@@ -485,7 +492,6 @@ fn ledger_zero_bound_and_normalized_limits() {
   let zk_err = Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 0, actual: 1 });
   assert_eq!(zk.limits().max_kind_bytes, 0);
   assert_eq!(zk.append("a", blake3_hash(b"1")).map(|_| ()), zk_err);
-  assert_eq!(zk.try_append("a", blake3_hash(b"1")).map(|_| ()), zk_err);
   assert_eq!(zk.append_postcard("a", &1u8).map(|_| ()), zk_err);
   assert!(zk.is_empty());
   assert!(zk.append("", blake3_hash(b"empty")).is_ok() && zk.append_postcard("", &7u32).is_ok());

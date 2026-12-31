@@ -344,13 +344,10 @@ impl IntegrityLedger {
     let seed = LedgerSeed { limits, verify: true, err: Some(&err) };
     decode_postcard_canonical_seed_with_limits(seed, bytes, limits.max_bytes, DEFAULT_MAX_POSTCARD_DEPTH, "ledger bytes", "ledger", &err)
   }
-  pub fn try_append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
+  pub fn append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
     let kind = kind.into();
     self.check_kind(&kind)?;
     self.try_push_entry(kind, payload_hash)
-  }
-  pub fn append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
-    self.try_append(kind, payload_hash)
   }
   /// Appends a batch of `(kind, payload_hash)` entries atomically, coalescing tile-store WAL
   /// frames and durability syncs into a single commit cycle.

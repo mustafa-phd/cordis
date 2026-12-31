@@ -1,5 +1,5 @@
 use crate::codec::{
-  DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_prefix, decode_postcard_canonical_seed_with_limits, encode_hex_lower_32, encode_postcard_into_bounded,
+  DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_prefix, decode_postcard_canonical_seed_with_limits, encode_hex_lower_stack, encode_postcard_into_bounded,
 };
 use crate::error::{
   ErrorSlot, IntegrityError, bounded_seq_seed, bounded_str_seed, check_bounded_str, check_digest, check_limit, check_version, de_bounded_seq, de_bounded_str, map_decode_err, ser_err, slot_check,
@@ -389,7 +389,7 @@ impl LedgerCheckpoint {
   fn write_c2sp_body(&self, out: &mut String) -> Result<(), IntegrityError> {
     validate_c2sp_origin(&self.origin)?;
     check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-    let (r, h, k) = (encode_b64_32_arr(self.merkle_root.as_bytes()), encode_hex_lower_32(self.head_hash.as_bytes()), encode_hex_lower_32(self.key_id.as_bytes()));
+    let (r, h, k) = (encode_b64_32_arr(self.merkle_root.as_bytes()), encode_hex_lower_stack::<32, 64>(self.head_hash.as_bytes()), encode_hex_lower_stack::<32, 64>(self.key_id.as_bytes()));
     let (rs, hs, ks) = (core::str::from_utf8(&r).unwrap_or(""), core::str::from_utf8(&h).unwrap_or(""), core::str::from_utf8(&k).unwrap_or(""));
     let _ = write!(out, "{}\n{}\n{}\n{C2SP_EXT_PREFIX}v={} head={} key={}\n", self.origin, self.entry_count, rs, self.version, hs, ks);
     Ok(())
