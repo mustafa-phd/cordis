@@ -42,10 +42,189 @@ pub use value::{AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MAX_SLSA_PARAMETE
 pub use vsa::{SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier};
 
 use crate::codec::is_lowercase_hex;
-use crate::error::IntegrityError;
+use crate::error::{IntegrityError, check_bounded_str, de_bounded_seq};
 use crate::hash::Blake3Hash;
 use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, current_unix_secs};
 use crate::trust_store::{KeyRoles, TrustStore};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, Visitor};
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::fmt;
+
+#[cold]
+#[inline(never)]
+pub(super) fn dup_key_err<E: de::Error>(key: &str, kind: &'static str) -> E {
+  E::custom(format!("duplicate key {key:?} in {kind}"))
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn limit_err<E: de::Error>(kind: &'static str, limit: usize, actual: usize) -> E {
+  E::custom(IntegrityError::LimitExceeded { kind, limit, actual })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BoundedStrSeed {
+  pub max: usize,
+  pub kind: &'static str,
+  pub empty_err: Option<&'static str>,
+}
+
+impl Visitor<'_> for BoundedStrSeed {
+  type Value = String;
+
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{} (max {} bytes)", self.kind, self.max)
+  }
+
+  #[inline]
+  fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
+    if v.len() > self.max || (v.is_empty() && self.empty_err.is_some()) {
+      return check_bounded_str(v.len(), self.max, self.kind, self.empty_err).map(|()| String::new()).map_err(de::Error::custom);
+    }
+    Ok(v.to_owned())
+  }
+
+  #[inline]
+  fn visit_string<E: de::Error>(self, v: String) -> Result<String, E> {
+    if v.len() > self.max || (v.is_empty() && self.empty_err.is_some()) {
+      return check_bounded_str(v.len(), self.max, self.kind, self.empty_err).map(|()| String::new()).map_err(de::Error::custom);
+    }
+    Ok(v)
+  }
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedStrSeed {
+  type Value = String;
+
+  #[inline]
+  fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
+    d.deserialize_str(self)
+  }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct OptionSeed<S>(pub(super) S);
+
+impl<'de, S: DeserializeSeed<'de>> Visitor<'de> for OptionSeed<S> {
+  type Value = Option<S::Value>;
+
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("optional value")
+  }
+
+  #[inline]
+  fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+    Ok(None)
+  }
+
+  #[inline]
+  fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+    Ok(None)
+  }
+
+  #[inline]
+  fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    self.0.deserialize(d).map(Some)
+  }
+}
+
+impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for OptionSeed<S> {
+  type Value = Option<S::Value>;
+
+  #[inline]
+  fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_option(self)
+  }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BoundedUniqueMapSeed<K, V> {
+  pub max_entries: usize,
+  pub entries_kind: &'static str,
+  pub key_seed: K,
+  pub val_seed: V,
+}
+
+impl<'de, K, V> Visitor<'de> for BoundedUniqueMapSeed<K, V>
+where
+  K: Copy + DeserializeSeed<'de, Value = String>,
+  V: Copy + DeserializeSeed<'de>,
+{
+  type Value = BTreeMap<String, V::Value>;
+
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "a map of at most {} {}", self.max_entries, self.entries_kind)
+  }
+
+  #[inline]
+  fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+    if let Some(h) = map.size_hint()
+      && h > self.max_entries
+    {
+      return Err(limit_err(self.entries_kind, self.max_entries, h));
+    }
+    let mut out = BTreeMap::new();
+    while let Some(k) = map.next_key_seed(self.key_seed)? {
+      if out.len() >= self.max_entries {
+        let actual = out.len().saturating_add(1).saturating_add(map.size_hint().unwrap_or(0));
+        return Err(limit_err(self.entries_kind, self.max_entries, actual));
+      }
+      match out.entry(k) {
+        Entry::Occupied(occ) => return Err(dup_key_err(occ.key(), self.entries_kind)),
+        Entry::Vacant(vac) => {
+          vac.insert(map.next_value_seed(self.val_seed)?);
+        }
+      }
+    }
+    Ok(out)
+  }
+}
+
+impl<'de, K, V> DeserializeSeed<'de> for BoundedUniqueMapSeed<K, V>
+where
+  K: Copy + DeserializeSeed<'de, Value = String>,
+  V: Copy + DeserializeSeed<'de>,
+{
+  type Value = BTreeMap<String, V::Value>;
+
+  #[inline]
+  fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_map(self)
+  }
+}
+
+#[inline]
+pub(super) fn de_bounded_str<'de, D: Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<String, D::Error> {
+  BoundedStrSeed { max, kind, empty_err }.deserialize(d)
+}
+
+#[inline]
+pub(super) fn de_opt_bounded_str<'de, D: Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<Option<String>, D::Error> {
+  OptionSeed(BoundedStrSeed { max, kind, empty_err }).deserialize(d)
+}
+
+pub(super) struct StrMapLimits {
+  pub max_entries: usize,
+  pub entries_kind: &'static str,
+  pub max_key: usize,
+  pub key_kind: &'static str,
+  pub empty_key_err: Option<&'static str>,
+  pub max_val: usize,
+  pub val_kind: &'static str,
+  pub empty_val_err: Option<&'static str>,
+}
+
+#[inline]
+pub(super) fn de_bounded_str_map<'de, D: Deserializer<'de>>(d: D, limits: &StrMapLimits) -> Result<BTreeMap<String, String>, D::Error> {
+  BoundedUniqueMapSeed {
+    max_entries: limits.max_entries,
+    entries_kind: limits.entries_kind,
+    key_seed: BoundedStrSeed { max: limits.max_key, kind: limits.key_kind, empty_err: limits.empty_key_err },
+    val_seed: BoundedStrSeed { max: limits.max_val, kind: limits.val_kind, empty_err: limits.empty_val_err },
+  }
+  .deserialize(d)
+}
 
 pub const DSSE_PAE_PREFIX: &str = "DSSEv1";
 pub const IN_TOTO_STATEMENT_V1_TYPE: &str = "https://in-toto.io/Statement/v1";

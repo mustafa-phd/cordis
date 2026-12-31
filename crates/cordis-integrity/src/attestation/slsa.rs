@@ -1,7 +1,11 @@
-use super::value::{AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MAX_SLSA_PARAMETER_ENTRIES, MAX_SLSA_PARAMETER_KEY_BYTES, MAX_SLSA_PARAMETERS_BYTES, MapLimits, validate_attestation_map};
+use super::value::{
+  AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MAX_SLSA_PARAMETER_ENTRIES, MAX_SLSA_PARAMETER_KEY_BYTES, MAX_SLSA_PARAMETERS_BYTES, MapLimits, de_attestation_map, de_opt_attestation_map,
+  validate_attestation_map,
+};
 use super::{
   InTotoPredicate, InTotoStatement, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_IN_TOTO_SUBJECTS, MAX_SLSA_BUILDER_VERSION_KEY_BYTES, MAX_SLSA_BUILDER_VERSION_VALUE_BYTES, MAX_SLSA_BUILDER_VERSIONS,
-  MAX_SLSA_INVOCATION_ID_BYTES, MAX_SLSA_TIMESTAMP_BYTES, ResourceDescriptor, SLSA_PROVENANCE_V1_PREDICATE_TYPE, is_valid_lowercase_hex,
+  MAX_SLSA_INVOCATION_ID_BYTES, MAX_SLSA_TIMESTAMP_BYTES, ResourceDescriptor, SLSA_PROVENANCE_V1_PREDICATE_TYPE, StrMapLimits, de_bounded_seq, de_bounded_str, de_bounded_str_map, de_opt_bounded_str,
+  is_valid_lowercase_hex,
 };
 use crate::error::{IntegrityError, check_bounded_str, check_limit, ser_err};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -18,7 +22,7 @@ macro_rules! slsa_param_limits {
       max_depth: MAX_ATTESTATION_VALUE_DEPTH,
       entries_kind: concat!("SLSA ", $field, " entries"),
       key_kind: concat!("SLSA ", $field, " key bytes"),
-      empty_key_err: concat!("SLSA ", $field, " key cannot be empty"),
+      empty_key_err: Some(concat!("SLSA ", $field, " key cannot be empty")),
       bytes_kind: concat!("SLSA ", $field, " bytes"),
     }
   };
@@ -147,16 +151,62 @@ pub(super) fn verify_required_versions(actual_map: &BTreeMap<String, String>, re
   Ok(())
 }
 
+fn de_build_type<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+  de_bounded_str(d, MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA buildType bytes", Some("SLSA buildType cannot be empty"))
+}
+fn de_external_parameters<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, AttestationValue>, D::Error> {
+  de_attestation_map(d, &EXTERNAL_PARAM_LIMITS)
+}
+fn de_internal_parameters<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BTreeMap<String, AttestationValue>>, D::Error> {
+  de_opt_attestation_map(d, &INTERNAL_PARAM_LIMITS)
+}
+fn de_resolved_dependencies<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ResourceDescriptor>, D::Error> {
+  de_bounded_seq(d, MAX_IN_TOTO_SUBJECTS, "SLSA resolvedDependencies")
+}
+fn de_builder_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+  de_bounded_str(d, MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA builder.id bytes", Some("SLSA builder.id cannot be empty"))
+}
+const BUILDER_VERSION_LIMITS: StrMapLimits = StrMapLimits {
+  max_entries: MAX_SLSA_BUILDER_VERSIONS,
+  entries_kind: "SLSA builder.version entries",
+  max_key: MAX_SLSA_BUILDER_VERSION_KEY_BYTES,
+  key_kind: "SLSA builder.version key bytes",
+  empty_key_err: Some("SLSA version key cannot be empty"),
+  max_val: MAX_SLSA_BUILDER_VERSION_VALUE_BYTES,
+  val_kind: "SLSA builder.version value bytes",
+  empty_val_err: Some("SLSA version value cannot be empty"),
+};
+
+fn de_builder_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+  de_bounded_str_map(d, &BUILDER_VERSION_LIMITS)
+}
+fn de_builder_dependencies<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ResourceDescriptor>, D::Error> {
+  de_bounded_seq(d, MAX_IN_TOTO_SUBJECTS, "SLSA builderDependencies")
+}
+fn de_invocation_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+  de_opt_bounded_str(d, MAX_SLSA_INVOCATION_ID_BYTES, "SLSA metadata.invocationId bytes", Some("SLSA metadata.invocationId cannot be empty"))
+}
+fn de_started_on<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+  de_opt_bounded_str(d, MAX_SLSA_TIMESTAMP_BYTES, "SLSA metadata.startedOn", Some("SLSA metadata timestamp cannot be empty"))
+}
+fn de_finished_on<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+  de_opt_bounded_str(d, MAX_SLSA_TIMESTAMP_BYTES, "SLSA metadata.finishedOn", Some("SLSA metadata timestamp cannot be empty"))
+}
+fn de_byproducts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ResourceDescriptor>, D::Error> {
+  de_bounded_seq(d, MAX_IN_TOTO_SUBJECTS, "SLSA byproducts")
+}
+
 /// SLSA Provenance v1.0 `buildDefinition`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SlsaBuildDefinition {
+  #[serde(deserialize_with = "de_build_type")]
   pub build_type: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_external_parameters")]
   pub external_parameters: BTreeMap<String, AttestationValue>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_internal_parameters")]
   pub internal_parameters: Option<BTreeMap<String, AttestationValue>>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_resolved_dependencies")]
   pub resolved_dependencies: Vec<ResourceDescriptor>,
 }
 
@@ -171,10 +221,11 @@ impl_dual_format_serialize!(SlsaBuildDefinition, 4, {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SlsaBuilder {
+  #[serde(deserialize_with = "de_builder_id")]
   pub id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_builder_version")]
   pub version: BTreeMap<String, String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_builder_dependencies")]
   pub builder_dependencies: Vec<ResourceDescriptor>,
 }
 
@@ -188,8 +239,11 @@ impl_dual_format_serialize!(SlsaBuilder, 3, {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SlsaBuildMetadata {
+  #[serde(deserialize_with = "de_invocation_id")]
   pub invocation_id: Option<String>,
+  #[serde(deserialize_with = "de_started_on")]
   pub started_on: Option<String>,
+  #[serde(deserialize_with = "de_finished_on")]
   pub finished_on: Option<String>,
 }
 
@@ -206,7 +260,7 @@ pub struct SlsaRunDetails {
   pub builder: SlsaBuilder,
   #[serde(default)]
   pub metadata: Option<SlsaBuildMetadata>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_byproducts")]
   pub byproducts: Vec<ResourceDescriptor>,
 }
 

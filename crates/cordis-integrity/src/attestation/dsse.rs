@@ -1,6 +1,6 @@
 use super::{
   DSSE_ENVELOPE_DIGEST_DOMAIN, DSSE_ML_DSA_65_CONTEXT, DSSE_PAE_PREFIX, IN_TOTO_PAYLOAD_TYPE, InTotoPredicate, InTotoStatement, MAX_DSSE_ENVELOPE_BYTES, MAX_DSSE_KEYID_BYTES,
-  MAX_DSSE_PAYLOAD_B64_BYTES, MAX_DSSE_PAYLOAD_BYTES, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_DSSE_SIG_B64_BYTES, MAX_DSSE_SIGNATURES, validate_standard_base64,
+  MAX_DSSE_PAYLOAD_B64_BYTES, MAX_DSSE_PAYLOAD_BYTES, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_DSSE_SIG_B64_BYTES, MAX_DSSE_SIGNATURES, de_bounded_seq, de_bounded_str, validate_standard_base64,
 };
 use crate::error::{IntegrityError, check_bounded_str, check_limit, ser_err};
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
@@ -24,10 +24,28 @@ pub fn dsse_pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
   out
 }
 
+fn de_dsse_keyid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+  de_bounded_str(d, MAX_DSSE_KEYID_BYTES, "DSSE keyid bytes", None)
+}
+fn de_dsse_sig<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+  de_bounded_str(d, MAX_DSSE_SIG_B64_BYTES, "DSSE signature bytes", None)
+}
+fn de_dsse_payload_type<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+  de_bounded_str(d, MAX_DSSE_PAYLOAD_TYPE_BYTES, "DSSE payloadType bytes", Some("DSSE payloadType cannot be empty"))
+}
+fn de_dsse_payload<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+  de_bounded_str(d, MAX_DSSE_PAYLOAD_B64_BYTES, "DSSE payload bytes", None)
+}
+fn de_dsse_signatures<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<DsseSignature>, D::Error> {
+  de_bounded_seq(d, MAX_DSSE_SIGNATURES, "DSSE signatures")
+}
+
 /// Single DSSE signature entry binding a hex `Blake3Hash` key ID and base64 ML-DSA-65 signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DsseSignature {
+  #[serde(deserialize_with = "de_dsse_keyid")]
   pub keyid: String,
+  #[serde(deserialize_with = "de_dsse_sig")]
   pub sig: String,
 }
 
@@ -35,8 +53,11 @@ pub struct DsseSignature {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DsseEnvelope {
+  #[serde(deserialize_with = "de_dsse_payload_type")]
   pub payload_type: String,
+  #[serde(deserialize_with = "de_dsse_payload")]
   pub payload: String,
+  #[serde(deserialize_with = "de_dsse_signatures")]
   pub signatures: Vec<DsseSignature>,
 }
 
@@ -119,6 +140,7 @@ impl DsseEnvelope {
 
   fn decode_statement_bytes<P: DeserializeOwned>(payload_type: &str, payload: &[u8]) -> Result<InTotoStatement<P>, IntegrityError> {
     Self::check_in_toto_payload_type(payload_type)?;
+    check_limit(payload.len(), MAX_DSSE_PAYLOAD_BYTES, "DSSE payload bytes")?;
     let stmt: InTotoStatement<P> = serde_json::from_slice(payload).map_err(ser_err)?;
     stmt.validate()?;
     Ok(stmt)
