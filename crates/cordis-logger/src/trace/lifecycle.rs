@@ -66,7 +66,7 @@ impl MonotonicTime {
     }
   }
   #[inline]
-  pub(super) fn elapsed_ns(self) -> u64 {
+  fn elapsed_ns(self) -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
       u64::try_from(self.0.elapsed().as_nanos()).unwrap_or(u64::MAX)

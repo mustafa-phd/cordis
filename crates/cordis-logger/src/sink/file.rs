@@ -62,7 +62,7 @@ pub(super) struct FileState {
   file_name: String,
   pub(super) policy: (u64, u64),
   max_files: Option<usize>,
-  pub(super) file: Option<File>,
+  file: Option<File>,
   write_buf: Vec<u8>,
   pub(super) size: u64,
   bucket: Option<u64>,

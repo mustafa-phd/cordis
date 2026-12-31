@@ -42,7 +42,7 @@ fn next_nonzero_u64() -> u64 {
 pub struct SpanContext {
   pub(super) trace_id: [u8; 16],
   pub(super) span_id: [u8; 8],
-  pub(super) parent_span_id: [u8; 8],
+  parent_span_id: [u8; 8],
   pub(super) trace_flags: u8,
 }
 const _: () = assert!(!std::mem::needs_drop::<SpanContext>());
