@@ -314,6 +314,73 @@ pub(in crate::local) fn resolve_rel_in_dir(
   }
   Ok((cur_rel, false, None, None))
 }
+
+pub(in crate::local) fn validate_symlink_target_in_dir(root_dir: &CapDir, root: &Path, canon_root: &Path, par_rel: &Path, target: &str, url: &Url) -> FsResult<()> {
+  let (deny, me, t) = (|| denied(url, "symlink escapes confinement"), |e| err_for(true, e, url, Op::Other), Path::new(target));
+  let mut queue = VecDeque::new();
+  let mut cur_rel = if t.is_absolute() {
+    let stripped = t.strip_prefix(canon_root).or_else(|_| t.strip_prefix(root)).map_err(|_| deny())?;
+    push_target_front(&mut queue, stripped, url)?;
+    PathBuf::new()
+  } else {
+    push_target_front(&mut queue, t, url)?;
+    par_rel.to_path_buf()
+  };
+  let mut cur_dir = (!cur_rel.as_os_str().is_empty() && !queue.is_empty()).then(|| reopen_rel_dir(root_dir, &cur_rel, true).map_err(me)).transpose()?;
+  let (mut missing_depth, mut links) = (0usize, 0usize);
+  while let Some(seg) = queue.pop_front() {
+    if seg == OsStr::new("..") {
+      if missing_depth > 0 {
+        missing_depth -= 1;
+        cur_rel.pop();
+      } else {
+        ensure(cur_rel.pop(), deny)?;
+        cur_dir = (!cur_rel.as_os_str().is_empty() && !queue.is_empty()).then(|| reopen_rel_dir(root_dir, &cur_rel, true).map_err(me)).transpose()?;
+      }
+      continue;
+    }
+    if missing_depth > 0 {
+      cur_rel.push(seg);
+      missing_depth += 1;
+      continue;
+    }
+    let (base, seg_path) = (cur_dir.as_ref().unwrap_or(root_dir), Path::new(&seg));
+    match base.symlink_metadata(seg_path) {
+      Ok(m) if m.file_type().is_symlink() => {
+        ensure(links < MAX_LINKS, || inv(url, "too many symlinks"))?;
+        links += 1;
+        let lt = base.read_link_contents(seg_path).map_err(me)?;
+        let lt_rel = if lt.is_absolute() {
+          cur_rel.clear();
+          cur_dir = None;
+          lt.strip_prefix(canon_root).or_else(|_| lt.strip_prefix(root)).map_err(|_| deny())?
+        } else {
+          lt.as_path()
+        };
+        push_target_front(&mut queue, lt_rel, url)?;
+      }
+      Ok(m) if m.is_dir() => {
+        cur_rel.push(&seg);
+        if !queue.is_empty() {
+          match open_dir_step(base, &seg, true) {
+            Ok(next) => cur_dir = Some(next),
+            Err(_) => missing_depth = 1,
+          }
+        }
+      }
+      Ok(_) => {
+        cur_rel.push(&seg);
+        missing_depth = 1;
+      }
+      Err(e) if e.kind() == ErrorKind::NotFound => {
+        cur_rel.push(&seg);
+        missing_depth = 1;
+      }
+      Err(e) => return Err(me(e)),
+    }
+  }
+  Ok(())
+}
 pub(in crate::local) fn resolve_realpath_sync(path: &Path, trailing: bool, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, deep_missing: bool) -> FsResult<Url> {
   if let Some(rp) = root {
     let entry = to_entry(path);

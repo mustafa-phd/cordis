@@ -4,7 +4,7 @@ use crate::{
   error::{ensure, fserr, inv_path},
   path::ensure_trailing_slash,
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
   collections::HashSet,
   sync::{
@@ -15,9 +15,10 @@ use std::{
 use url::Url;
 
 const MAX_COPY_DEPTH: usize = 64;
+const COPY_CONCURRENCY: usize = 8;
 
 enum CopyTask {
-  Visit { src: Url, dst: Url, dst_canon: Option<Url>, rel: String, depth: usize },
+  Visit { src: Url, dst: Url, dst_canon: Option<Url>, rel: String, depth: usize, known_type: Option<EntryType>, mounts: Option<(Mount, Mount)> },
   LeaveDir { canon: Option<Url>, dst_times: Option<(Url, FileTimes)> },
 }
 
@@ -155,22 +156,37 @@ impl Fs {
   async fn copy_tree_inner(&self, from: Url, to: Url, opts: CopyOptions, created_root: &mut bool) -> FsResult<u64> {
     let exclude = (!opts.exclude.is_empty()).then(|| GlobMatcher::try_new(&opts.exclude)).transpose()?;
     let dst_canon = if opts.dereference { Some(self.resolve_for_containment(&to).await) } else { None };
-    let (mut stack, mut ancestors, mut total, mut rel_buf) = (vec![CopyTask::Visit { src: from, dst: to, dst_canon, rel: String::new(), depth: 0 }], HashSet::new(), 0u64, String::new());
+    let mut stack = vec![CopyTask::Visit { src: from, dst: to, dst_canon, rel: String::new(), depth: 0, known_type: None, mounts: None }];
+    let (mut ancestors, mut total, mut rel_buf) = (HashSet::new(), 0u64, String::new());
+    let mut in_flight = FuturesUnordered::new();
     while let Some(task) = stack.pop() {
-      let (src, dst, dst_canon, rel, depth) = match task {
+      let (src, dst, dst_canon, rel, depth, known_type, cached_mounts) = match task {
         CopyTask::LeaveDir { canon, dst_times } => {
           canon.map(|c| ancestors.remove(&c));
           if let Some((dir_dst, times)) = dst_times {
+            while let Some(res) = in_flight.next().await {
+              total += res?;
+            }
             self.set_times(&dir_dst, times).await?;
           }
           continue;
         }
-        CopyTask::Visit { src, dst, dst_canon, rel, depth } => (src, dst, dst_canon, rel, depth),
+        CopyTask::Visit { src, dst, dst_canon, rel, depth, known_type, mounts } => (src, dst, dst_canon, rel, depth, known_type, mounts),
       };
       ensure(depth <= MAX_COPY_DEPTH, || inv_path(&src, format!("copy tree depth exceeds {MAX_COPY_DEPTH}")))?;
-      let (sm, dm) = self.route_pair(&src, FsPermissionSet::READ, &dst, FsPermissionSet::WRITE, "copy")?;
-      let st = if sm.provider.supported_ops().stat { Some(if opts.dereference { self.stat(&src).await? } else { self.lstat(&src).await? }) } else { None };
-      let et = st.as_ref().map_or(EntryType::File, |s| s.entry_type);
+      let (sm, dm) = match cached_mounts {
+        Some(pair) => pair,
+        None => self.route_pair(&src, FsPermissionSet::READ, &dst, FsPermissionSet::WRITE, "copy")?,
+      };
+      let need_stat = sm.provider.supported_ops().stat
+        && match known_type {
+          Some(EntryType::File) => false,
+          Some(EntryType::Symlink) => opts.dereference,
+          Some(EntryType::Directory) => opts.preserve_timestamps && dm.provider.supported_ops().set_times,
+          Some(EntryType::Other) | None => true,
+        };
+      let st = if need_stat { Some(if opts.dereference { self.stat(&src).await? } else { self.lstat(&src).await? }) } else { None };
+      let et = st.as_ref().map(|s| s.entry_type).or(known_type).unwrap_or(EntryType::File);
       match et {
         EntryType::Directory => {
           if !rel.is_empty() && exclude.as_ref().is_some_and(|ex| ex.is_match_dir(&rel)) {
@@ -213,6 +229,7 @@ impl Fs {
           if let Some(d) = dc.as_mut() {
             ensure_trailing_slash(d);
           }
+          let child_mounts = (self.policy.is_none() && !self.has_nested_mount(&sd) && !self.has_nested_mount(&dd)).then_some((sm, dm));
           let mut entries = self.readdir_stream(&sd).await?;
           let mut children = Vec::new();
           while let Some(ent) = entries.next().await.transpose()? {
@@ -226,6 +243,8 @@ impl Fs {
               dst_canon: dc.as_ref().map(|d| join_child_url(d, &ent.name)).transpose()?,
               rel: child_rel.to_owned(),
               depth: depth + 1,
+              known_type: Some(ent.entry_type),
+              mounts: child_mounts.clone(),
             });
           }
           (canon.is_some() || dst_times.is_some()).then(|| stack.push(CopyTask::LeaveDir { canon, dst_times }));
@@ -249,8 +268,19 @@ impl Fs {
             Err(e) => return Err(e),
           }
         }
-        _ => total += self.copy_single(&src, &dst, &sm, &dm, &opts).await?,
+        _ => {
+          let opts_ref = &opts;
+          in_flight.push(async move { self.copy_single(&src, &dst, &sm, &dm, opts_ref).await });
+          if in_flight.len() >= COPY_CONCURRENCY
+            && let Some(res) = in_flight.next().await
+          {
+            total += res?;
+          }
+        }
       }
+    }
+    while let Some(res) = in_flight.next().await {
+      total += res?;
     }
     Ok(total)
   }

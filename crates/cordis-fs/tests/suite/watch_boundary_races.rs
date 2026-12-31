@@ -1,18 +1,10 @@
-use crate::common::{WatchHarness, temp_url as dir_url, watch_hub_lock};
 #[cfg(target_os = "linux")]
-use crate::common::{wait_ready, wait_until, watch_rx};
+use crate::common::{DropNotify, count_inotify_watches, wait_ready, wait_until, watch_rx};
+use crate::common::{WatchHarness, temp_url as dir_url, watch_hub_lock};
 use crate::common_temp_dir::TempDir;
 use cordis_fs::{Fs, FsIntercept, FsPermissionSet, LocalFs, WatchEventKind, WatchOptions};
 #[cfg(target_os = "linux")]
-use cordis_fs::{FsErrorCode, FsProvider, WatchFilter, Watcher};
-#[cfg(target_os = "linux")]
-use rustix::{
-  fd::OwnedFd,
-  fs::inotify::{self, CreateFlags, WatchFlags},
-  io::Errno,
-};
-#[cfg(target_os = "linux")]
-use std::collections::VecDeque;
+use cordis_fs::{FsErrorCode, FsProvider, WatchFilter, Watcher, local::watcher::set_max_os_watches};
 use std::{
   sync::{Arc, Barrier},
   time::Duration,
@@ -21,23 +13,8 @@ use std::{
 use tokio::sync::oneshot;
 
 #[cfg(target_os = "linux")]
-fn count_inotify_watches() -> usize {
-  let Ok(rd) = std::fs::read_dir("/proc/self/fdinfo") else { return 0 };
-  rd.flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()).map(|content| content.lines().filter(|l| l.starts_with("inotify wd:")).count()).sum()
-}
-
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn linux_inotify_rewatch_during_pending_unwatch_pruning_keeps_emitting_events() {
-  struct DropNotify(Option<oneshot::Sender<()>>);
-  impl Drop for DropNotify {
-    fn drop(&mut self) {
-      if let Some(tx) = self.0.take() {
-        let _ = tx.send(());
-      }
-    }
-  }
-
   let _test_guard = watch_hub_lock().write().await;
 
   let fs = Fs::new();
@@ -354,15 +331,6 @@ async fn canon_dir_cache_eviction_past_4096_dirs_stays_bounded_and_delivers_even
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn linux_inotify_wd_reuse_during_deferred_step_unwatch_keeps_active_watches_alive() {
-  struct DropNotify(Option<oneshot::Sender<()>>);
-  impl Drop for DropNotify {
-    fn drop(&mut self) {
-      if let Some(tx) = self.0.take() {
-        let _ = tx.send(());
-      }
-    }
-  }
-
   let _test_guard = watch_hub_lock().write().await;
 
   let fs = Fs::new();
@@ -630,7 +598,7 @@ async fn linux_nested_recursive_watch_during_pending_watch_traversal_delivers_ev
 
   // Wait for deferred step_watch to finish covering the entire 97-dir moved_in tree,
   // then verify both nested subtrees AND an unwatched sibling subtree still emit events.
-  wait_until("moved_in deferred traversal complete", || async { count_inotify_watches() >= baseline_wd + 96 }).await;
+  wait_until("moved_in deferred traversal complete", || async { count_inotify_watches() >= baseline_wd + 97 }).await;
 
   dir.write_file("root/moved_in/s00/child/deep/after_scan.txt", "v3");
   dir.write_file("root/moved_in/s01/child/deep/after_scan.txt", "v4");
@@ -695,56 +663,20 @@ async fn linux_nested_recursive_watch_during_pending_watch_traversal_delivers_ev
 }
 
 #[cfg(target_os = "linux")]
-struct InotifyQuotaGuard {
-  _fds: Vec<OwnedFd>,
-  _dir: TempDir,
+struct MaxOsWatchesGuard(Option<usize>);
+
+#[cfg(target_os = "linux")]
+impl MaxOsWatchesGuard {
+  fn set(limit: usize) -> Self {
+    Self(set_max_os_watches(Some(limit)))
+  }
 }
 
 #[cfg(target_os = "linux")]
-fn exhaust_inotify_watches_leaving(headroom: usize) -> Option<InotifyQuotaGuard> {
-  let max_watches: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches").ok()?.trim().parse().ok()?;
-  if max_watches > 1_000_000 {
-    return None;
+impl Drop for MaxOsWatchesGuard {
+  fn drop(&mut self) {
+    set_max_os_watches(self.0);
   }
-  let mut fds = Vec::new();
-  for _ in 0..64 {
-    match inotify::init(CreateFlags::CLOEXEC) {
-      Ok(fd) => fds.push(fd),
-      Err(_) => break,
-    }
-  }
-  if fds.is_empty() {
-    return None;
-  }
-  let dir = TempDir::new_canonical("fs-inotify-quota");
-  let mut recent: VecDeque<(usize, i32)> = VecDeque::with_capacity(headroom + 1);
-  let mut hit_nospc = false;
-  let max_dirs = (max_watches / fds.len()).saturating_add(32);
-  'fill: for d_idx in 0..max_dirs {
-    let sub = dir.create_dir(format!("q{d_idx}"));
-    for (fd_idx, fd) in fds.iter().enumerate() {
-      match inotify::add_watch(fd, &sub, WatchFlags::ATTRIB) {
-        Ok(wd) => {
-          if recent.len() == headroom {
-            recent.pop_front();
-          }
-          recent.push_back((fd_idx, wd));
-        }
-        Err(Errno::NOSPC) => {
-          hit_nospc = true;
-          break 'fill;
-        }
-        Err(_) => return None,
-      }
-    }
-  }
-  if !hit_nospc || recent.len() < headroom {
-    return None;
-  }
-  for (fd_idx, wd) in recent {
-    let _ = inotify::remove_watch(&fds[fd_idx], wd);
-  }
-  Some(InotifyQuotaGuard { _fds: fds, _dir: dir })
 }
 
 #[cfg(target_os = "linux")]
@@ -769,9 +701,9 @@ async fn linux_enospc_rollback_preserves_reused_watch_descriptors() {
   // live_parent/live's inode (and reuses its inotify wd) without emitting MOVE_SELF on live/.
   std::fs::rename(dir.join("live_parent"), dir.join("fail_tree/moved_parent")).unwrap();
 
-  // Leave headroom for: fail_tree (1) + moved_parent (1) + one child nX (1) = 3 new wds.
+  // Cap at 4 hub watches: live (1) + fail_tree (1) + moved_parent (1) + one child nX (1) = 4.
   // moved_parent/live reuses live's existing wd (0 new wds), and the 2nd child nY hits ENOSPC.
-  let quota_guard = exhaust_inotify_watches_leaving(3).expect("expected to exhaust Linux inotify max_user_watches");
+  let quota_guard = MaxOsWatchesGuard::set(4);
 
   let w_fail = Arc::new(Watcher::new(dir_url(&dir, "fail_tree/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }));
   let (err_tx, err_rx) = oneshot::channel();
@@ -912,4 +844,82 @@ async fn linux_deleted_and_recreated_nested_recursive_root_descends_on_ancestor_
   ancestor.dispose();
   nested.dispose();
   wait_until("recreated nested root inotify cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_step_watch_enospc_notifies_affected_watcher_and_preserves_unrelated_roots() {
+  let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-step-watch-enospc-iso");
+  dir.create_dir("root_a");
+  dir.create_dir("root_b");
+  for i in 0..6usize {
+    dir.create_dir(format!("staging/burst_a/d{i}"));
+  }
+
+  let mut wa = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root_a/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+  let mut wb = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root_b/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+
+  let (err_tx, err_rx) = oneshot::channel();
+  let err_tx = std::sync::Mutex::new(Some(err_tx));
+  let _err_unsub = wa.watcher.on_error(move |err| {
+    if let Some(tx) = err_tx.lock().unwrap().take() {
+      let _ = tx.send(err);
+    }
+  });
+
+  // Allow root_a (1) + root_b (1) + 2 more watches = 4; moving burst_a (7 dirs) into root_a hits ENOSPC in step_watch.
+  let quota_guard = MaxOsWatchesGuard::set(4);
+  std::fs::rename(dir.join("staging/burst_a"), dir.join("root_a/burst_a")).unwrap();
+
+  let err = tokio::time::timeout(Duration::from_secs(5), err_rx).await.expect("timed out waiting for step_watch ENOSPC error").unwrap();
+  assert_eq!(err.code, FsErrorCode::Busy, "expected Busy on step_watch ENOSPC, got {err:?}");
+  wa.expect(WatchEventKind::Any, "/root_a/").await;
+
+  drop(quota_guard);
+
+  // Unrelated root_b must continue watching new subdirectories and delivering events cleanly.
+  dir.create_dir("root_b/sub");
+  wb.expect(WatchEventKind::CreateDir, "/root_b/sub/").await;
+  dir.write_file("root_b/sub/ok.txt", "alive");
+  wb.expect(WatchEventKind::Create, "/root_b/sub/ok.txt").await;
+
+  wb.dispose();
+  wa.dispose();
+  wait_until("step_watch enospc cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_recreated_dir_restores_watch_on_add_while_old_handle_open() {
+  let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-recreated-dir-restore-on-add");
+  dir.create_dir("target");
+
+  let mut w1 = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "target/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+  dir.write_file("target/before.txt", "1");
+  w1.expect(WatchEventKind::Create, "/target/before.txt").await;
+
+  // Delete and recreate target/ with a new inode while w1 stays open.
+  std::fs::remove_dir_all(dir.join("target")).unwrap();
+  wait_until("deleted target watch cleared", || async { count_inotify_watches() <= initial_wd }).await;
+  dir.create_dir("target");
+
+  // Adding a second watcher on the same root must restore the OS inotify watch.
+  let mut w2 = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "target/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+  dir.write_file("target/after.txt", "2");
+  w2.expect(WatchEventKind::Create, "/target/after.txt").await;
+  w1.expect(WatchEventKind::Create, "/target/after.txt").await;
+
+  w2.dispose();
+  w1.dispose();
+  wait_until("recreated target cleanup", || async { count_inotify_watches() <= initial_wd }).await;
 }

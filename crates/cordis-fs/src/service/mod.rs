@@ -358,6 +358,9 @@ impl Fs {
     self.check_policy(to, dp, op)?;
     Ok((self.route(from)?, self.route(to)?))
   }
+  fn has_nested_mount(&self, dir: &Url) -> bool {
+    read(&self.inner.state).mounts.has_descendant_prefix(dir.as_str())
+  }
   fn redact_err(&self, err: FsError, req: &Url, perm: FsPermissionSet, op: &str) -> FsError {
     redact_err_any(self.policy.as_deref(), err, &[(req, perm)], op)
   }

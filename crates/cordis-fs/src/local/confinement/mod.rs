@@ -52,7 +52,7 @@ pub use nofollow::{
   open_file_nofollow_in_dir, parent_dir_or_dot, read_bounded_bytes, read_bounded_bytes_async, read_bounded_string, read_bounded_string_async, read_bounded_string_display, read_bounded_string_in_dir,
   read_bounded_string_nofollow, resolve_relative_path, write_file_atomic_nofollow,
 };
-pub(in crate::local) use target::{CapHandle, ConfinedRoot, FileRootIdentity, Target, reopen_rel_dir, resolve_realpath_sync, resolve_rel_in_dir};
+pub(in crate::local) use target::{CapHandle, ConfinedRoot, FileRootIdentity, Target, reopen_rel_dir, resolve_realpath_sync, resolve_rel_in_dir, validate_symlink_target_in_dir};
 pub(in crate::local) use watch_cache::RootCache;
 use watch_cache::{RootWatchGuard, RootWatchHub, WATCH_ACTIVE, WATCH_DETACHED, WATCH_DIRTY, WATCH_EVICTED, collect_watch_paths, mark_watch_detached, mark_watch_evicted};
 

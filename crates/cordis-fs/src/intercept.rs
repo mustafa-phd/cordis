@@ -216,6 +216,16 @@ impl<T> UrlPrefixTrie<T> {
   pub(crate) fn get_scheme(&self, sc: &str) -> Option<&T> {
     self.schemes.iter().find(|(k, _)| k == sc).map(|(_, v)| v)
   }
+  pub(crate) fn has_descendant_prefix(&self, url: &str) -> bool {
+    let Some((sc, root_seg, tail)) = url_segments(url) else { return false };
+    let Some((_, root)) = self.prefixes.iter().find(|(k, _)| k == sc) else { return false };
+    let mut node = root;
+    for seg in trie_segs(root_seg, tail) {
+      let Ok(i) = node.children.binary_search_by(|(k, _)| k.as_str().cmp(seg)) else { return false };
+      node = &node.children[i].1;
+    }
+    !node.children.is_empty()
+  }
   fn get_or_insert_in<'a, V>(list: &'a mut Vec<(String, V)>, key: &str, init: impl FnOnce() -> V) -> &'a mut V {
     if let Some(i) = list.iter().position(|(k, _)| k == key) {
       return &mut list[i].1;
