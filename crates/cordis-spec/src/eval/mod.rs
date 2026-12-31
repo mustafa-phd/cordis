@@ -14,7 +14,6 @@ const MAX_UNIQUE_SCRATCH: usize = 4_096;
 const NO_IDX: u32 = u32::MAX;
 const ADDL_OPEN: u32 = u32::MAX - 1;
 const ADDL_STRIP: u32 = u32::MAX - 2;
-const NUM_INT: u8 = 1;
 const NUM_MIN: u8 = 2;
 const NUM_MAX: u8 = 4;
 const NUM_EMIN: u8 = 8;
@@ -202,11 +201,11 @@ fn eq_span(bytes: &[u8], (s, e): Span, key: &[u8]) -> bool {
   e - s == key.len() && &bytes[s..e] == key
 }
 #[cold]
-fn float_int_err(f: f64, req_int: bool) -> Option<(SchemaErrorCode, String)> {
+fn float_int_err(f: f64) -> Option<(SchemaErrorCode, String)> {
   match f {
     f if !f.is_finite() => Some((SchemaErrorCode::NonFiniteNumber, format!("expected finite number, got {f}"))),
-    f if req_int && !(I64_MIN_F64..-I64_MIN_F64).contains(&f) => Some((SchemaErrorCode::NotInteger, format!("{f} is outside 64-bit signed integer range"))),
-    f if req_int && (f as i64) as f64 != f => Some((SchemaErrorCode::NotInteger, format!("expected integer, got {f}"))),
+    f if !(I64_MIN_F64..-I64_MIN_F64).contains(&f) => Some((SchemaErrorCode::NotInteger, format!("{f} is outside 64-bit signed integer range"))),
+    f if (f as i64) as f64 != f => Some((SchemaErrorCode::NotInteger, format!("expected integer, got {f}"))),
     _ => None,
   }
 }
@@ -226,7 +225,7 @@ fn check_i64<const SILENT: bool>(val: &ConfigValue, (min, max, mult): (i64, i64,
       return Err(err_plain::<SILENT>(c, || m));
     }
     ConfigValue::Float(f) => {
-      let (c, m) = float_int_err(f, true).unwrap_or_else(|| bnd(&f, f as i64));
+      let (c, m) = float_int_err(f).unwrap_or_else(|| bnd(&f, f as i64));
       return Err(err_plain::<SILENT>(c, || m));
     }
     _ => return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected number, got {}", val.kind()))),
@@ -369,7 +368,8 @@ impl CompiledMult {
 }
 fn check_f64<const SILENT: bool>(val: &ConfigValue, (min, max, flags): (f64, f64, u8), mult: Option<CompiledMult>) -> Result<(), EvalErr> {
   let (o_min, o_max) = match *val {
-    ConfigValue::Float(f) => float_int_err(f, (flags & NUM_INT) != 0).map_or(Ok((f.partial_cmp(&min), f.partial_cmp(&max))), |(c, m)| Err(err_plain::<SILENT>(c, || m)))?,
+    ConfigValue::Float(f) if !f.is_finite() => return Err(err_plain::<SILENT>(SchemaErrorCode::NonFiniteNumber, || format!("expected finite number, got {f}"))),
+    ConfigValue::Float(f) => (f.partial_cmp(&min), f.partial_cmp(&max)),
     ConfigValue::Int(_) if (flags & (NUM_MIN | NUM_MAX)) == 0 => (Some(Ordering::Equal), Some(Ordering::Equal)),
     ConfigValue::Int(i) if i.unsigned_abs() <= (1u64 << 53) => ((i as f64).partial_cmp(&min), (i as f64).partial_cmp(&max)),
     ConfigValue::Int(i) => (cmp_i64_f64(i, min), cmp_i64_f64(i, max)),

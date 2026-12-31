@@ -76,11 +76,7 @@ fn primitives_strings_arrays_objects_builders_and_composition() {
     &[cfg_val!(5), cfg_val!(9.5)],
     &[(cfg_val!(-0.1), "below the minimum"), (cfg_val!(10.1), "above the maximum"), (cfg_val!(f64::NAN), "expected finite number"), (cfg_val!(f64::INFINITY), "expected finite number")],
   );
-  check_cases(
-    &SchemaType::from(SchemaKind::Number { min: Some(0.0), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None }),
-    &[cfg_val!(4), cfg_val!(4.0)],
-    &[(cfg_val!(4.5), "expected integer")],
-  );
+  check_cases(&SchemaType::integer_range(Some(0), Some(10)), &[cfg_val!(4), cfg_val!(4.0)], &[(cfg_val!(4.5), "expected integer")]);
   check_cases(
     &s_ir(Some(-10), Some(10)),
     &[cfg_val!(-10), cfg_val!(10.0)],
@@ -303,7 +299,7 @@ fn numeric_bounds_multiple_of_properties_unique_items_and_all_of() {
   check_cases(&num, &[cfg_val!(0.001), cfg_val!(5), cfg_val!(9.999)], &[(cfg_val!(0.0), "must be greater than 0"), (cfg_val!(0), "must be greater than 0"), (cfg_val!(10.0), "must be less than 10")]);
   assert_compiled_parity(&num, &[cfg_val!(-1.0), cfg_val!(0.0), cfg_val!(0.5), cfg_val!(10.0), cfg_val!(11.0)]);
 
-  let tightened = SchemaType::from(SchemaKind::Number { min: Some(0.0), max: Some(10.0), integer: false, exclusive_min: Some(0.0), exclusive_max: Some(10.0), multiple_of: None });
+  let tightened = SchemaType::from(SchemaKind::Number { min: Some(0.0), max: Some(10.0), exclusive_min: Some(0.0), exclusive_max: Some(10.0), multiple_of: None });
   assert_compiled_parity(&tightened, &[cfg_val!(0.0), cfg_val!(0.1), cfg_val!(9.9), cfg_val!(10.0)]);
   assert_err_contains(tightened.validate(&cfg_val!(0.0)), "must be greater than 0");
   assert_err_contains(tightened.validate(&cfg_val!(10.0)), "must be less than 10");
@@ -911,10 +907,7 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
   let one_of_64 = SchemaType::one_of((0..64).map(|i| format!("opt_{i:02}")));
   for (s, cases) in [
     (SchemaType::boolean(), vec![cfg_val!(true), cfg_val!(false), cfg_val!(1), cfg_val!(null)]),
-    (
-      SchemaType::from(SchemaKind::Number { min: Some(-2.5), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None }),
-      vec![cfg_val!(0), cfg_val!(4.0), cfg_val!(-3), cfg_val!(10.5), cfg_val!(4.25), cfg_val!(f64::NAN), cfg_val!("x")],
-    ),
+    (SchemaType::integer_range(Some(-2), Some(10)), vec![cfg_val!(0), cfg_val!(4.0), cfg_val!(-3), cfg_val!(10.5), cfg_val!(4.25), cfg_val!(f64::NAN), cfg_val!("x")]),
     (s_ir(Some(-10), Some(10)), vec![cfg_val!(-10), cfg_val!(10.0), cfg_val!(-11), cfg_val!(11), cfg_val!(2.5), cfg_val!(9_223_372_036_854_775_808.0)]),
     (one_of_64.clone(), vec![cfg_val!("opt_00"), cfg_val!("opt_63"), cfg_val!("missing"), cfg_val!(42)]),
     (SchemaType::string().min_len(2).max_len(4), vec![cfg_val!("hé"), cfg_val!("🚀"), cfg_val!("abcde")]),
@@ -3314,7 +3307,7 @@ fn precompiled_multiple_of_boundaries_and_parity() {
   check_cases(&half_min_pos, &[cfg_val!(0), cfg_val!(1), cfg_val!(i64::MIN), cfg_val!(i64::MAX), cfg_val!(f64::MIN_POSITIVE)], &[]);
   assert_compiled_parity(&half_min_pos, &[cfg_val!(0), cfg_val!(i64::MIN), cfg_val!(f64::MIN_POSITIVE)]);
 
-  // 5. Bounds + multiple_of + Number { integer: true } + > 2^53 precision
+  // 5. Bounds + multiple_of + Integer + > 2^53 precision
   let bounded = SchemaType::number_exclusive_range(Some(-10.0), Some(10.0)).multiple_of_f64(0.05);
   check_cases(
     &bounded,
@@ -3331,7 +3324,7 @@ fn precompiled_multiple_of_boundaries_and_parity() {
   );
   assert_compiled_parity(&big_bound, &[cfg_val!(9_007_199_254_740_993_i64), cfg_val!(9_007_199_254_740_994_i64), cfg_val!(9_007_199_254_740_995_i64)]);
 
-  let int_num = SchemaType::from(SchemaKind::Number { min: None, max: None, integer: true, exclusive_min: None, exclusive_max: None, multiple_of: Some(0.1) });
+  let int_num = SchemaType::from(SchemaKind::Integer { min: None, max: None, exclusive_min: None, exclusive_max: None, multiple_of: Some(1) });
   check_cases(&int_num, &[cfg_val!(0), cfg_val!(5), cfg_val!(5.0)], &[(cfg_val!(0.5), "expected integer, got 0.5")]);
   assert_compiled_parity(&int_num, &[cfg_val!(0), cfg_val!(5), cfg_val!(5.0), cfg_val!(0.5)]);
 

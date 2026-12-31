@@ -1,13 +1,13 @@
 /// Static, target-independent [`cordis_spec::SchemaType`] for declarative `.wasm` manifest fields.
 pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
-  use cordis_spec::{ObjectBuilder, SchemaKind, SchemaType};
+  use cordis_spec::{ObjectBuilder, SchemaType};
   static SCHEMA: std::sync::LazyLock<SchemaType> = std::sync::LazyLock::new(|| {
     let s = SchemaType::string;
     let s_enum = |vals: &[&str]| SchemaType::one_of(vals.iter().copied());
     let arr = |item: SchemaType| SchemaType::array(item).build();
     let sa = || arr(s());
     let str_or_arr = || SchemaType::union([s(), sa()]);
-    let num = |max: Option<f64>| SchemaType::from(SchemaKind::Number { min: Some(0.0), max, integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None });
+    let num = |max: Option<i64>| SchemaType::integer_range(Some(0), max);
     let u = || num(None);
     let opt = SchemaType::optional;
     let add_opt = |mut b: ObjectBuilder, keys: &str, ty: &dyn Fn() -> SchemaType| -> ObjectBuilder {
@@ -16,9 +16,9 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       }
       b
     };
-    let fixed_bytes = |len: usize| SchemaType::array(num(Some(255.0))).min_items(len).max_items(len).build();
+    let fixed_bytes = |len: usize| SchemaType::array(num(Some(255))).min_items(len).max_items(len).build();
     let limits = add_opt(
-      SchemaType::object().field("max_event_hops", opt(num(Some(255.0))), false),
+      SchemaType::object().field("max_event_hops", opt(num(Some(255))), false),
       concat!(
         "max_memory_bytes max_payload_bytes max_stdio_line_bytes max_stdio_buffer_bytes max_subscriptions ",
         "max_provided_services maxProvidedServices max_routes_per_plugin max_head_hooks_per_plugin max_slot_providers_per_plugin max_template_helpers_per_plugin max_active_timers ",
@@ -58,7 +58,7 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
     )
     .build();
     let sig = SchemaType::object()
-      .field("version", num(Some(65535.0)), true)
+      .field("version", num(Some(65535)), true)
       .field("key_id", fixed_bytes(cordis_integrity::BLAKE3_HASH_LEN), true)
       .field("body", sig_body, true)
       .field("signature", fixed_bytes(cordis_integrity::ML_DSA_65_SIGNATURE_LEN), true)

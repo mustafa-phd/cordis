@@ -308,7 +308,7 @@ impl CompiledSchema {
     self.node_names[idx] = schema.name();
     let (node, has_def) = match schema.kind() {
       SchemaKind::Boolean => (CompiledNode::Boolean, false),
-      SchemaKind::Number { min, max, integer, exclusive_min, exclusive_max, multiple_of } => {
+      SchemaKind::Number { min, max, exclusive_min, exclusive_max, multiple_of } => {
         let pick = |incl: Option<f64>, excl: Option<f64>, hb: u8, eb: u8, is_min: bool| match (incl, excl) {
           (Some(a), Some(b)) if !a.is_nan() && (b.is_nan() || if is_min { b >= a } else { b <= a }) => (b, hb | eb),
           (Some(a), _) => (a, hb),
@@ -317,7 +317,7 @@ impl CompiledSchema {
         };
         let ((lo, fl), (hi, fh)) = (pick(*min, *exclusive_min, NUM_MIN, NUM_EMIN, true), pick(*max, *exclusive_max, NUM_MAX, NUM_EMAX, false));
         let mult_idx = multiple_of.map_or(NO_IDX, |step| push_idx(&mut self.mults, CompiledMult::compile(step)));
-        (CompiledNode::Number(push_idx(&mut self.numbers, CompiledNumber { min: lo, max: hi, flags: u8::from(*integer) | fl | fh, mult: mult_idx })), false)
+        (CompiledNode::Number(push_idx(&mut self.numbers, CompiledNumber { min: lo, max: hi, flags: fl | fh, mult: mult_idx })), false)
       }
       SchemaKind::Integer { min, max, exclusive_min, exclusive_max, multiple_of } => {
         let (a, b) = (min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX));

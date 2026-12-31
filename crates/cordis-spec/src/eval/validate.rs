@@ -302,7 +302,6 @@ impl CompiledSchema {
       (CompiledNode::Number(nx), V::Float(f)) => {
         let num = self.numbers[nx as usize];
         f.is_finite()
-          && (num.flags & NUM_INT) == 0
           && ((num.flags & NUM_MIN) == 0 || if (num.flags & NUM_EMIN) != 0 { *f > num.min } else { *f >= num.min })
           && ((num.flags & NUM_MAX) == 0 || if (num.flags & NUM_EMAX) != 0 { *f < num.max } else { *f <= num.max })
           && (num.mult == NO_IDX || self.mults[num.mult as usize].matches_f64(*f))

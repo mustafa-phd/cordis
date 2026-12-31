@@ -159,7 +159,7 @@ impl SchemaType {
     Self::new(SchemaKind::Integer { min, max, exclusive_min, exclusive_max, multiple_of: None })
   }
   const fn num_bounds(min: Option<f64>, max: Option<f64>, exclusive_min: Option<f64>, exclusive_max: Option<f64>) -> Self {
-    Self::new(SchemaKind::Number { min, max, integer: false, exclusive_min, exclusive_max, multiple_of: None })
+    Self::new(SchemaKind::Number { min, max, exclusive_min, exclusive_max, multiple_of: None })
   }
   pub const fn number() -> Self {
     Self::num_bounds(None, None, None, None)

@@ -61,7 +61,6 @@ pub enum SchemaKind {
   Number {
     min: Option<f64>,
     max: Option<f64>,
-    integer: bool,
     #[serde(default)]
     exclusive_min: Option<f64>,
     #[serde(default)]

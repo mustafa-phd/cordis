@@ -150,7 +150,7 @@ fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSche
     | SchemaKind::Ref(_)
     | SchemaKind::Defs { .. }
     | SchemaKind::Not { .. } => None,
-    SchemaKind::Number { integer: true, .. } | SchemaKind::Integer { .. } => Some("integer"),
+    SchemaKind::Integer { .. } => Some("integer"),
     SchemaKind::Map { .. } => Some("object"),
     _ => Some(schema.name()),
   };
