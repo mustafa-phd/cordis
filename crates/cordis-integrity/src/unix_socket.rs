@@ -1,9 +1,11 @@
 //! Safe Unix domain socket binding, atomic dirfd-pinned staging, and `dev`/`ino`-verified cleanup.
 
-use rustix::fd::OwnedFd;
-use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, chmodat, mkdirat, openat, renameat, statat, unlinkat};
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use rustix::fs::{RenameFlags, renameat_with};
+use rustix::fd::AsRawFd;
+use rustix::fd::OwnedFd;
+use rustix::fs::{AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, chmodat, flock, linkat, mkdirat, openat, statat, unlinkat};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use rustix::fs::{RenameFlags, fstat, renameat_with};
 use rustix::io::Errno;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind};
@@ -176,7 +178,55 @@ impl Drop for UnixSocketStageGuard<'_> {
   }
 }
 
-fn verify_unix_socket_target(parent_fd: &OwnedFd, leaf: &OsStr, path: &Path) -> io::Result<bool> {
+struct ParentDirLockGuard<'a> {
+  parent_fd: &'a OwnedFd,
+}
+
+impl<'a> ParentDirLockGuard<'a> {
+  fn lock(parent_fd: &'a OwnedFd) -> io::Result<Self> {
+    loop {
+      match flock(parent_fd, FlockOperation::LockExclusive) {
+        Ok(()) => return Ok(Self { parent_fd }),
+        Err(Errno::INTR) => continue,
+        Err(e) => return Err(errno_to_io(e)),
+      }
+    }
+  }
+}
+
+impl Drop for ParentDirLockGuard<'_> {
+  fn drop(&mut self) {
+    let _ = flock(self.parent_fd, FlockOperation::Unlock);
+  }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn verify_unix_socket_target(parent_fd: &OwnedFd, leaf: &OsStr, path: &Path) -> io::Result<Option<(u64, u64)>> {
+  let sock_fd = match openat(parent_fd, leaf.as_bytes(), OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+    Ok(fd) => fd,
+    Err(Errno::NOENT) => return Ok(None),
+    Err(e) => {
+      let e = errno_to_io(e);
+      return Err(io::Error::new(e.kind(), format!("open unix socket {}: {e}", path.display())));
+    }
+  };
+  let st = fstat(&sock_fd).map_err(|e| {
+    let e = errno_to_io(e);
+    io::Error::new(e.kind(), format!("stat unix socket {}: {e}", path.display()))
+  })?;
+  if FileType::from_raw_mode(st.st_mode) != FileType::Socket {
+    return Err(io::Error::new(ErrorKind::AlreadyExists, format!("bind unix socket {}: path already exists and is not a socket", path.display())));
+  }
+  let proc_fd_path = format!("/proc/self/fd/{}", sock_fd.as_raw_fd());
+  match UnixStream::connect(&proc_fd_path) {
+    Ok(_) => Err(io::Error::new(ErrorKind::AddrInUse, format!("bind unix socket {}: socket is already in use", path.display()))),
+    Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => Ok(Some(stat_dev_ino(&st))),
+    Err(e) => Err(io::Error::new(e.kind(), format!("probe unix socket {}: {e}", path.display()))),
+  }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn verify_unix_socket_target(parent_fd: &OwnedFd, leaf: &OsStr, path: &Path) -> io::Result<Option<(u64, u64)>> {
   match statat(parent_fd, leaf.as_bytes(), AtFlags::SYMLINK_NOFOLLOW) {
     Ok(st) => {
       if FileType::from_raw_mode(st.st_mode) != FileType::Socket {
@@ -184,11 +234,11 @@ fn verify_unix_socket_target(parent_fd: &OwnedFd, leaf: &OsStr, path: &Path) -> 
       }
       match UnixStream::connect(path) {
         Ok(_) => Err(io::Error::new(ErrorKind::AddrInUse, format!("bind unix socket {}: socket is already in use", path.display()))),
-        Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => Ok(true),
+        Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => Ok(Some(stat_dev_ino(&st))),
         Err(e) => Err(io::Error::new(e.kind(), format!("probe unix socket {}: {e}", path.display()))),
       }
     }
-    Err(Errno::NOENT) => Ok(false),
+    Err(Errno::NOENT) => Ok(None),
     Err(e) => {
       let e = errno_to_io(e);
       Err(io::Error::new(e.kind(), format!("stat unix socket {}: {e}", path.display())))
@@ -196,7 +246,7 @@ fn verify_unix_socket_target(parent_fd: &OwnedFd, leaf: &OsStr, path: &Path) -> 
   }
 }
 
-fn create_unix_stage_dir(parent_fd: &OwnedFd, parent: &Path, path: &Path) -> io::Result<(String, OwnedFd, PathBuf)> {
+fn create_unix_stage_dir(parent_fd: &OwnedFd, path: &Path) -> io::Result<(String, OwnedFd)> {
   static NEXT_UNIX_STAGE_ID: AtomicU64 = AtomicU64::new(0);
   let pid = std::process::id();
   let mode = Mode::from_raw_mode(0o700);
@@ -213,8 +263,7 @@ fn create_unix_stage_dir(parent_fd: &OwnedFd, parent: &Path, path: &Path) -> io:
             return Err(io::Error::new(e.kind(), format!("open unix socket staging directory for {}: {e}", path.display())));
           }
         };
-        let dir_path = if parent == Path::new(".") { PathBuf::from(&name) } else { parent.join(&name) };
-        return Ok((name, stage_fd, dir_path));
+        return Ok((name, stage_fd));
       }
       Err(Errno::EXIST) => {}
       Err(e) => {
@@ -226,32 +275,45 @@ fn create_unix_stage_dir(parent_fd: &OwnedFd, parent: &Path, path: &Path) -> io:
   Err(io::Error::new(ErrorKind::AlreadyExists, format!("create unix socket staging directory for {}: too many name collisions", path.display())))
 }
 
-fn publish_staged_socket(stage_fd: &OwnedFd, parent_fd: &OwnedFd, leaf: &OsStr, replace_stale: bool) -> io::Result<()> {
-  let leaf_bytes = leaf.as_bytes();
+fn staged_socket_bind_path(stage_fd: &OwnedFd, parent: &Path, stage_name: &str) -> PathBuf {
   #[cfg(any(target_os = "linux", target_os = "android"))]
-  if !replace_stale {
-    match renameat_with(stage_fd, "s", parent_fd, leaf_bytes, RenameFlags::NOREPLACE) {
-      Ok(()) => return Ok(()),
-      Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {}
-      Err(e) => return Err(errno_to_io(e)),
-    }
+  {
+    let _ = (parent, stage_name);
+    PathBuf::from(format!("/proc/self/fd/{}/s", stage_fd.as_raw_fd()))
   }
   #[cfg(not(any(target_os = "linux", target_os = "android")))]
-  let _ = replace_stale;
-  renameat(stage_fd, "s", parent_fd, leaf_bytes).map_err(errno_to_io)
+  {
+    let _ = stage_fd;
+    let dir_path = if parent == Path::new(".") { PathBuf::from(stage_name) } else { parent.join(stage_name) };
+    dir_path.join("s")
+  }
+}
+
+fn publish_staged_socket(stage_fd: &OwnedFd, parent_fd: &OwnedFd, leaf: &OsStr) -> io::Result<()> {
+  let leaf_bytes = leaf.as_bytes();
+  #[cfg(any(target_os = "linux", target_os = "android"))]
+  match renameat_with(stage_fd, "s", parent_fd, leaf_bytes, RenameFlags::NOREPLACE) {
+    Ok(()) => return Ok(()),
+    Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {}
+    Err(e) => return Err(errno_to_io(e)),
+  }
+  linkat(stage_fd, "s", parent_fd, leaf_bytes, AtFlags::empty()).map_err(errno_to_io)?;
+  let _ = unlinkat(stage_fd, "s", AtFlags::empty());
+  Ok(())
 }
 
 /// Safely binds a Unix domain socket at `path` via a pinned parent dirfd, a `0o700` staging
-/// directory, and atomic `renameat` publication.
+/// directory, exclusive parent-directory locking, and non-overwriting publication.
 ///
 /// Rejects existing non-socket files, symlinks, and active sockets without modifying them.
-/// Stale sockets (where `connect` returns `ConnectionRefused` or `NotFound`) are atomically replaced.
+/// Stale sockets (where `connect` returns `ConnectionRefused` or `NotFound`) are verified by
+/// `(dev, ino)` under the parent lock, unlinked, and replaced without overwriting concurrent entries.
 pub fn bind_unix_listener(path: &Path, mode: Option<u32>) -> io::Result<BoundUnixSocket> {
   let (parent, leaf) = split_parent_leaf(path)?;
   let parent_fd = open_dir_pinned(parent).map_err(|e| io::Error::new(e.kind(), format!("open unix socket parent directory for {}: {e}", path.display())))?;
   let _ = verify_unix_socket_target(&parent_fd, leaf, path)?;
-  let (stage_name, stage_fd, stage_dir) = create_unix_stage_dir(&parent_fd, parent, path)?;
-  let staged_sock = stage_dir.join("s");
+  let (stage_name, stage_fd) = create_unix_stage_dir(&parent_fd, path)?;
+  let staged_sock = staged_socket_bind_path(&stage_fd, parent, &stage_name);
   let mut stage_guard = UnixSocketStageGuard { parent_fd: &parent_fd, stage_name, stage_fd: Some(stage_fd), has_sock: true };
   let listener = UnixListener::bind(&staged_sock).map_err(|e| {
     if e.kind() == ErrorKind::InvalidInput {
@@ -275,8 +337,12 @@ pub fn bind_unix_listener(path: &Path, mode: Option<u32>) -> io::Result<BoundUni
       io::Error::new(e.kind(), format!("set unix socket permissions {}: {e}", path.display()))
     })?;
   }
-  let replace_stale = verify_unix_socket_target(&parent_fd, leaf, path)?;
-  publish_staged_socket(stage_fd, &parent_fd, leaf, replace_stale).map_err(|e| io::Error::new(e.kind(), format!("publish unix socket {}: {e}", path.display())))?;
+  let lock_guard = ParentDirLockGuard::lock(&parent_fd).map_err(|e| io::Error::new(e.kind(), format!("lock unix socket parent directory for {}: {e}", path.display())))?;
+  if let Some((stale_dev, stale_ino)) = verify_unix_socket_target(&parent_fd, leaf, path)? {
+    let _ = remove_socket_in_dir(&parent_fd, leaf, stale_dev, stale_ino);
+  }
+  publish_staged_socket(stage_fd, &parent_fd, leaf).map_err(|e| io::Error::new(e.kind(), format!("publish unix socket {}: {e}", path.display())))?;
+  drop(lock_guard);
   stage_guard.has_sock = false;
   drop(stage_guard);
   Ok(BoundUnixSocket { listener, cleanup: UnixSocketCleanup::with_pinned(path.to_path_buf(), dev, ino, parent_fd, leaf.to_os_string()) })

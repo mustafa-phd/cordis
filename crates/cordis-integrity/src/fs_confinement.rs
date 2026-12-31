@@ -383,6 +383,24 @@ impl<D: Borrow<CapDir>> TempFileGuard<D> {
   pub fn commit(&self, leaf: &OsStr, exclusive: bool) -> io::Result<()> {
     let dir = self.parent.borrow();
     if exclusive {
+      #[cfg(any(target_os = "linux", target_os = "android"))]
+      {
+        use rustix::fs::{RenameFlags, renameat_with};
+        use std::os::fd::AsFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        let leaf_bytes = leaf.as_bytes();
+        if !leaf_bytes.is_empty() && leaf_bytes != b"." && leaf_bytes != b".." && !leaf_bytes.contains(&b'/') {
+          match renameat_with(dir.as_fd(), self.temp_name.as_str(), dir.as_fd(), leaf_bytes, RenameFlags::NOREPLACE) {
+            Ok(()) => {
+              self.committed.store(true, Ordering::Release);
+              return Ok(());
+            }
+            Err(Errno::EXIST) => return Err(io::Error::from_raw_os_error(Errno::EXIST.raw_os_error())),
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {}
+            Err(e) => return Err(io::Error::from_raw_os_error(e.raw_os_error())),
+          }
+        }
+      }
       dir.hard_link(&self.temp_name, dir, leaf)?;
       let _ = dir.remove_file(&self.temp_name);
     } else {
