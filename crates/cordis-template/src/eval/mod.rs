@@ -8,7 +8,7 @@ use crate::{
   ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, ExecProgram, FastPropArg, HostEntry, HostRegistry, PropSchema, VmLimits},
   render::TemplateSlotResolverService,
 };
-use cordis_ssr::{AbortSignal, CleanHtmlValidator, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue};
+use cordis_ssr::{__internal::CleanHtmlValidator, AbortSignal, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue};
 use std::{
   borrow::Cow,
   collections::HashMap,

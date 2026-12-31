@@ -33,7 +33,7 @@ use std::{
 };
 
 pub const DEFAULT_MAX_ARTIFACTS: usize = 1024;
-pub const DEFAULT_MAX_SCOPED_PER_SHARD: usize = 256;
+pub(crate) const DEFAULT_MAX_SCOPED_PER_SHARD: usize = 256;
 const MAX_CLOCK_SECOND_CHANCES: usize = 8;
 const RESOLVED_SHARDS: usize = 64;
 
@@ -128,19 +128,18 @@ impl TemplateCache {
     self.order_seq = self.order_seq.wrapping_add(1);
     seq
   }
-  fn compact_evict_order(&mut self) {
-    if self.bound_paths == 0 {
-      self.evict_order.clear();
-    } else if self.evict_order.len() > self.max_artifacts.saturating_mul(4).max(32) {
-      self.evict_order.retain(|&(seq, tid)| self.entries.get(&tid).is_some_and(|e| e.hash.is_some() && e.order_seq == seq));
+  fn compact_order_queue(queue: &mut VecDeque<(u64, TemplateId)>, entries: &FastMap<TemplateId, Entry>, empty: bool, limit: usize, bound: bool) {
+    if empty {
+      queue.clear();
+    } else if queue.len() > limit {
+      queue.retain(|&(seq, tid)| entries.get(&tid).is_some_and(|e| e.hash.is_some() == bound && e.order_seq == seq));
     }
   }
+  fn compact_evict_order(&mut self) {
+    Self::compact_order_queue(&mut self.evict_order, &self.entries, self.bound_paths == 0, self.max_artifacts.saturating_mul(4).max(32), true);
+  }
   fn compact_unbound_order(&mut self) {
-    if self.entries.len() == self.bound_paths {
-      self.unbound_order.clear();
-    } else if self.unbound_order.len() > self.max_artifacts.saturating_mul(8).max(32) {
-      self.unbound_order.retain(|&(seq, tid)| self.entries.get(&tid).is_some_and(|e| e.hash.is_none() && e.order_seq == seq));
-    }
+    Self::compact_order_queue(&mut self.unbound_order, &self.entries, self.entries.len() == self.bound_paths, self.max_artifacts.saturating_mul(8).max(32), false);
   }
   pub(crate) fn configured(max_artifacts: usize, max_scoped: usize, compiler: TemplateCompiler) -> (Self, Arc<ResolvedCache>) {
     let mut cache = Self { compiler, ..Self::new() };

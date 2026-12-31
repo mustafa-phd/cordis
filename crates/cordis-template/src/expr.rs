@@ -1,6 +1,9 @@
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use crate::ir::{BinOp, ExprId, ExprNode, Frontmatter, MAX_EXEC_BUILD_DEPTH, MAX_EXPR_ARITY, MAX_EXPR_NODES, MAX_EXPR_STACK, TemplateImport, VmLimits};
-use cordis_ssr::{TemplateValue, find_byte, find_byte2, scan_unquoted_bytes};
+use cordis_ssr::{
+  __internal::{find_byte, find_byte2, scan_unquoted_bytes},
+  TemplateValue,
+};
 use std::collections::HashMap;
 pub(crate) struct ScopeTable<'a>(HashMap<&'a str, u32>);
 impl<'a> ScopeTable<'a> {

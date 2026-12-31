@@ -27,8 +27,8 @@ mod value;
 pub use error::{DeferredError, SsrError};
 #[cfg(feature = "runtime")]
 pub use escape::{
-  escape_attr, escape_script_content, escape_script_json, escape_style, escape_template, escape_text, find_attr_escape, find_byte, find_byte2, find_byte3, find_text_escape, first_mask_offset,
-  has_zero_byte, swar_attr_mask, swar_text_mask, write_attr, write_escaped_attr, write_escaped_script_content, write_escaped_style, write_escaped_template, write_escaped_text,
+  escape_attr, escape_script_content, escape_script_json, escape_style, escape_template, escape_text, write_attr, write_escaped_attr, write_escaped_script_content, write_escaped_style,
+  write_escaped_template, write_escaped_text,
 };
 pub use fragment::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode};
 #[cfg(feature = "runtime")]
@@ -56,14 +56,19 @@ pub use sanitize::{
   is_url_attr, is_void_tag, sanitize_precedence, sanitize_style_attr, sanitize_url_slice, visit_sanitized_srcset_attr, visit_sanitized_style_attr, visit_sanitized_url_attr,
 };
 #[cfg(feature = "runtime")]
-pub use scan::{
-  AttrScanError, CleanHtmlScanState, CleanHtmlValidator, CloseTagScan, ForeignNsTracker, HtmlAttr, TagOpenError, decode_entities, decode_entities_strict, decode_named_entity, find_closing_brace,
-  find_head_close, find_raw_tag_close, html_tag_name_len, scan_clean_html_chunk, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status, scan_html_attr_with,
-  scan_markup_decl, scan_markup_decl_in, scan_tag_open_with, scan_unquoted_bytes,
-};
-#[cfg(feature = "runtime")]
 pub use stream::{
   BoxByteStream, FALLBACK, HtmlStream, PostponedSlot, PostponedSlots, PostponedState, PprKey, PprKeyRing, PreparedStream, into_box_byte_stream, prepare_resume, prepare_stream,
   prepare_stream_with_options, prerender, prerender_with_options, render_stream, render_stream_with_options, render_to_string, render_to_string_with_options, resume,
 };
 pub use value::{DEFAULT_MAX_JSON_DEPTH, TemplateValue};
+
+#[cfg(feature = "runtime")]
+#[doc(hidden)]
+pub mod __internal {
+  pub use crate::escape::{find_attr_escape, find_byte, find_byte2, find_byte3, find_text_escape, first_mask_offset, has_zero_byte, swar_attr_mask, swar_text_mask};
+  pub use crate::scan::{
+    AttrScanError, CleanHtmlScanState, CleanHtmlValidator, CloseTagScan, ForeignNsTracker, HtmlAttr, TagOpenError, decode_entities, decode_entities_strict, decode_named_entity, find_closing_brace,
+    find_head_close, find_raw_tag_close, html_tag_name_len, scan_clean_html_chunk, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status, scan_html_attr_with,
+    scan_markup_decl, scan_markup_decl_in, scan_tag_open_with, scan_unquoted_bytes,
+  };
+}

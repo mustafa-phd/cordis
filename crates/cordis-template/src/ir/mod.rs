@@ -13,7 +13,7 @@ use std::{
   sync::Arc,
 };
 pub(crate) const DEFAULT_SLOT: &str = "default";
-pub const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v5\0";
+const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v5\0";
 pub(crate) const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
 pub const MAX_EXEC_BUILD_DEPTH: usize = 64;
@@ -47,7 +47,7 @@ pub type PropSchema = BTreeMap<String, Option<TemplateValue>>;
 pub type ComponentLibrary = HashMap<String, Arc<CompiledTemplate>>;
 type HostSliceFn = Arc<dyn Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync>;
 type HostRefFn = Arc<dyn Fn(&[&TemplateValue]) -> Result<TemplateValue, String> + Send + Sync>;
-pub type HostPostcardFn = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
+pub(crate) type HostPostcardFn = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
 #[derive(Clone)]
 pub enum HostEntry {
   Slice(HostSliceFn),
@@ -113,9 +113,9 @@ pub enum ExprNode {
   CspNonce,
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Frontmatter {
-  pub imports: Vec<TemplateImport>,
-  pub bindings: Vec<(u32, ExprId, SourceSpan)>,
+pub(crate) struct Frontmatter {
+  pub(crate) imports: Vec<TemplateImport>,
+  pub(crate) bindings: Vec<(u32, ExprId, SourceSpan)>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EscapeContext {
@@ -165,12 +165,12 @@ impl SanitizedAttrKind {
   }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum PropArg {
+pub(crate) enum PropArg {
   Static(TemplateValue),
   Expr { expr: ExprId, span: SourceSpan },
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum IrOp {
+pub(crate) enum IrOp {
   StaticHtml(String),
   TextExpr { expr: ExprId, span: SourceSpan, context: EscapeContext },
   RawExpr { expr: ExprId, span: SourceSpan },

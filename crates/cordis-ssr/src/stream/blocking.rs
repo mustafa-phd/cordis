@@ -212,24 +212,17 @@ async fn render_to_string_async_tail(outcome: AsyncRender, opts: Option<&RenderO
   let (mut io, shell, mut attrs, head) = match outcome {
     AsyncRender::Head(state) => {
       let AsyncHeadPayload { out, has_island, segs: hsegs, pend: hpend, blocked_slots: hblocked, slot_scanners: hscanners, mut hs, attrs } = *state;
-      core.nid = hpend.1;
       let _ = hs.hoisted.finish(Some(&mut core.head_keys));
-      core.mark_head_slots(&hpend.0);
-      core.mark_blocked_defer_slots(&hblocked);
-      core.record_slot_scanners(hscanners);
-      core.spawn(hpend.0, None);
+      core.register_buffered_pending(hpend, true, &hblocked, hscanners);
       let mut io = InOrderMode::from_blocking(HeadState::default(), has_island, segs_bytes(&hsegs));
       io.out = out;
       (io, hs.shell, attrs, Err(VecDeque::from(hsegs)))
     }
     AsyncRender::Body(state) => {
       let AsyncBodyPayload { hs, segs, pend, blocked_slots: blocked, slot_scanners: scanners, has_island } = *state;
-      core.nid = pend.1;
       core.synthesize_links_with(Some(hs.hoisted.nodes()));
       core.synthesize_links_from_segs(&segs, &[]);
-      core.mark_blocked_defer_slots(&blocked);
-      core.record_slot_scanners(scanners);
-      core.spawn(pend.0, None);
+      core.register_buffered_pending(pend, false, &blocked, scanners);
       let mut io = InOrderMode::from_blocking(hs, has_island, segs_bytes(&segs));
       let (mut q, mut out) = (VecDeque::from(segs), String::new());
       io.drain_to_completion(&mut core, &mut q, &mut out, true, None).await?;

@@ -109,9 +109,18 @@ fn validate_nonce_offset_bounds(src: &str, offsets: &[usize], msg: &str) -> Resu
 }
 
 #[inline]
-fn count_static_nonce_offsets(offsets: &[usize], ordered: &[(usize, usize, u64)]) -> usize {
+fn count_static_nonce_offsets<const CHECK_BOUNDARY: bool>(offsets: &[usize], ordered: &[(usize, usize, u64)]) -> Result<usize, SsrError> {
+  if ordered.is_empty() {
+    return Ok(offsets.len());
+  }
   let (mut si, mut count) = (0usize, 0usize);
   for &off in offsets {
+    if CHECK_BOUNDARY {
+      while si < ordered.len() && ordered[si].1 < off {
+        si += 1;
+      }
+      codec_ensure(!(si < ordered.len() && (off == ordered[si].0 || off == ordered[si].1)), "nonce offset falls on prelude_span boundary in postponed state")?;
+    }
     while si < ordered.len() && ordered[si].1 <= off {
       si += 1;
     }
@@ -119,7 +128,7 @@ fn count_static_nonce_offsets(offsets: &[usize], ordered: &[(usize, usize, u64)]
       count += 1;
     }
   }
-  count
+  Ok(count)
 }
 
 type InOrderIndex = (Vec<(usize, usize, u64)>, usize, usize, bool);
@@ -154,7 +163,7 @@ impl PostponedState {
     }
     let span_bytes: usize = ordered.iter().map(|&(s, e, _)| e - s).sum();
     self.static_bytes = self.prelude.len() - span_bytes;
-    self.static_nonce_count = count_static_nonce_offsets(&self.nonce_offsets, &ordered);
+    self.static_nonce_count = count_static_nonce_offsets::<false>(&self.nonce_offsets, &ordered).unwrap_or(0);
     self.has_error_fallback_script = self.slots.iter().any(|s| s.error_fallback_has_island || !s.error_fallback_nonce_offsets.is_empty());
     self.ordered_spans = ordered;
   }
@@ -202,26 +211,7 @@ impl PostponedState {
         codec_ensure(w[0].1 <= w[1].0, "overlapping prelude_span in postponed state")?;
       }
     }
-    let static_nonce_count = if ordered.is_empty() {
-      self.nonce_offsets.len()
-    } else {
-      let (mut si, mut count) = (0usize, 0usize);
-      for &off in &self.nonce_offsets {
-        while si < ordered.len() && ordered[si].1 < off {
-          si += 1;
-        }
-        if FULL {
-          codec_ensure(!(si < ordered.len() && (off == ordered[si].0 || off == ordered[si].1)), "nonce offset falls on prelude_span boundary in postponed state")?;
-        }
-        while si < ordered.len() && ordered[si].1 <= off {
-          si += 1;
-        }
-        if si >= ordered.len() || off < ordered[si].0 {
-          count += 1;
-        }
-      }
-      count
-    };
+    let static_nonce_count = if FULL { count_static_nonce_offsets::<true>(&self.nonce_offsets, &ordered)? } else { count_static_nonce_offsets::<false>(&self.nonce_offsets, &ordered)? };
     if FULL {
       for hdr in &self.link_headers {
         codec_ensure(hdr.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES && is_valid_http_field_value(hdr) && is_valid_same_origin_link_header(hdr), "invalid link header in postponed state")?;

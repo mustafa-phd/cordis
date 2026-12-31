@@ -270,6 +270,15 @@ impl StreamCore {
       }
     }
   }
+  fn register_buffered_pending(&mut self, pend: Pend, is_head: bool, blocked_slots: &[u64], slot_scanners: Vec<(u64, Box<Html5Scanner>)>) {
+    if is_head {
+      self.mark_head_slots(&pend.0);
+    }
+    self.mark_blocked_defer_slots(blocked_slots);
+    self.record_slot_scanners(slot_scanners);
+    self.nid = pend.1;
+    self.spawn(pend.0, None);
+  }
   fn emit_deferred_script(&mut self, key: &str, payload: Result<&DeferredPayload, &str>, out: &mut String) -> Result<(), SsrError> {
     let nonce = require_script_nonce(self.opts.nonce.as_deref(), self.opts.nonce_policy)?;
     if !self.defer_emitted && !self.island_emitted {

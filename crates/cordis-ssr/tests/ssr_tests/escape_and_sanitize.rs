@@ -3,6 +3,7 @@ use std::borrow::Cow;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{assert_slot_body, assert_slot_chunks, body_doc, collect_slot, collect_stream, slot_template_body};
 use super::{he_charset, he_http_equiv, he_link, he_meta, he_preload, he_prop, he_style, render_sync};
+use cordis_ssr::__internal::*;
 use cordis_ssr::*;
 
 fn assert_borrowed_eq(res: Cow<'_, str>, expected: &str, ctx: &str) {

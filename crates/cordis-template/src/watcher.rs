@@ -77,15 +77,12 @@ impl TemplateWatcher {
         let fresh = canonicalize_distinct(root);
         _ = lock::lock(cell).get_or_insert((fresh, None));
       };
-      #[cfg(not(target_arch = "wasm32"))]
       if let Ok(h) = tokio::runtime::Handle::try_current() {
         let (cell, root) = (Arc::clone(&canon_root), raw_root.clone());
         h.spawn_blocking(move || init(&cell, &root));
       } else {
         init(&canon_root, &raw_root);
       }
-      #[cfg(target_arch = "wasm32")]
-      init(&canon_root, &raw_root);
     }
     let unsub = watcher.on_event(move |ev: WatchEvent| {
       let path = url_to_normalized_path(ev.url.to_file_path(), ev.url.path());

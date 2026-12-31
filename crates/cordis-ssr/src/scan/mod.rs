@@ -584,7 +584,6 @@ pub struct HtmlAttr<'a> {
 pub enum AttrScanError {
   MissingValue(usize),
   UnclosedQuote(usize),
-  UnquotedQuote(usize),
   UnbalancedBrace(usize),
 }
 /// Scans one HTML attribute starting at `start` within `src[..end]`.

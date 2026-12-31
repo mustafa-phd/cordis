@@ -1,9 +1,13 @@
 use super::{
   BinOp, BlockBatch, ComponentExec, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, ExprId, ExprInstr, ExprNode, ExprProg, FastPropArg, Frontmatter, GuardedTarget, InlineSummary, IrOp, LoopExec,
   MAX_EXEC_BUILD_DEPTH, MAX_EXPR_INSTRS, MAX_EXPR_NODES, MAX_EXPR_STACK, OpRange, PropArg, SimpleRef, StrSpan, TernaryFieldExec, WriteCtx, check_max, checked_u32, depth_err, push_table,
+  validate::{check_guarded_attr_clean, check_ternary_pre_clean},
 };
 use crate::error::{SourceSpan, TemplateError};
-use cordis_ssr::{CleanHtmlScanState, CleanHtmlValidator, TemplateChunkFlags, TemplateValue, scan_clean_html_chunk};
+use cordis_ssr::{
+  __internal::{CleanHtmlScanState, CleanHtmlValidator},
+  TemplateChunkFlags, TemplateValue,
+};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
@@ -335,18 +339,10 @@ impl ExecProgram {
           }
           if let ExecOp::WriteLocalFieldTernary(idx) = e
             && track_html
-            && meta.validator.is_clean()
             && self.ternaries[idx as usize].has_pre
           {
             let t = self.ternaries[idx as usize];
-            let saved = meta.validator.snapshot();
-            for sp in [t.then_str, t.else_str] {
-              let mut st = saved;
-              if !scan_clean_html_chunk(self.pool_str(sp), &mut st) || st != saved {
-                meta.validator.mark_dirty();
-                break;
-              }
-            }
+            check_ternary_pre_clean(&mut meta.validator, self.pool_str(t.then_str), self.pool_str(t.else_str));
           }
           est_bytes = est_bytes.saturating_add(match e {
             ExecOp::WriteLocalAddInt { .. } => 6,
@@ -373,22 +369,8 @@ impl ExecProgram {
           est_bytes = est_bytes.saturating_add(u32::try_from(prefix.len()).unwrap_or(u32::MAX)).saturating_add(14);
           let pq = self.push_pool(&format!("{prefix}{quote}"))?;
           meta.est = meta.est.saturating_add((pq.1 as usize).saturating_add(1));
-          if track_html && meta.validator.is_clean() {
-            let (saved, pq_str) = (meta.validator.snapshot(), self.pool_str(pq));
-            if !saved.in_unquoted_tag() || pq_str.as_bytes().contains(&b'>') {
-              meta.validator.mark_dirty();
-            } else {
-              meta.validator.feed_chunk(pq_str);
-              if !meta.validator.is_clean() || !meta.validator.in_quoted_attr() {
-                meta.validator.mark_dirty();
-              } else {
-                meta.validator.feed_chunk(if *quote == '"' { "\"" } else { "'" });
-                if !meta.validator.is_clean() || !meta.validator.in_unquoted_tag() {
-                  meta.validator.mark_dirty();
-                }
-              }
-              meta.validator.restore(saved);
-            }
+          if track_html {
+            check_guarded_attr_clean(&mut meta.validator, self.pool_str(pq), *quote);
           }
           let (target, sp) = if let [IrOp::TextExpr { expr, span: esp, .. }] = parts.as_slice()
             && let Some(r) = self.try_lower_simple_ref(exprs, *expr, prop_idx)?

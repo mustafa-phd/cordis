@@ -9,8 +9,11 @@ use crate::{
 };
 use cordis_integrity::Blake3Hash;
 use cordis_ssr::{
-  CloseTagScan, ForeignNsTracker, TagOpenError, find_byte, find_byte2, find_byte3, find_closing_brace, find_raw_tag_close, html_tag_name_len, is_raw_text_tag, is_void_tag, scan_close_tag,
-  scan_close_tag_exact_status, scan_close_tag_status, scan_markup_decl_in, scan_tag_open_with, scan_unquoted_bytes,
+  __internal::{
+    CloseTagScan, ForeignNsTracker, TagOpenError, find_byte, find_byte2, find_byte3, find_closing_brace, find_raw_tag_close, html_tag_name_len, scan_close_tag, scan_close_tag_exact_status,
+    scan_close_tag_status, scan_markup_decl_in, scan_tag_open_with, scan_unquoted_bytes,
+  },
+  is_raw_text_tag, is_void_tag,
 };
 use std::{cell::Cell, collections::BTreeMap};
 

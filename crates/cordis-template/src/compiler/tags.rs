@@ -4,7 +4,10 @@ use crate::{
   expr::trim_with_lead,
   ir::{DEFAULT_SLOT, EscapeContext, IrOp, PropArg},
 };
-use cordis_ssr::{TagOpenError, TemplateValue, find_closing_brace, scan_close_tag, scan_close_tag_exact, scan_html_attr_with, scan_tag_open_with};
+use cordis_ssr::{
+  __internal::{TagOpenError, find_closing_brace, scan_close_tag, scan_close_tag_exact, scan_html_attr_with, scan_tag_open_with},
+  TemplateValue,
+};
 use std::collections::BTreeMap;
 
 impl Scanner<'_, '_> {

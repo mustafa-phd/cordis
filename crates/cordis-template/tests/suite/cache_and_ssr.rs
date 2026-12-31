@@ -4715,9 +4715,9 @@ fn cdata_outside_foreign_namespaces_closes_as_bogus_comment_and_sanitizes_html()
   assert_eq!(cordis_template::render_to_string(&compile("<![CDATA[unclosed"), &empty, &ctx).unwrap(), "<![CDATA[unclosed");
 
   // 5. Agreement with cordis_ssr::find_head_close and scan_markup_decl_in.
-  assert_eq!(cordis_ssr::find_head_close("<head><![CDATA[></head>]]>"), Some(16));
-  assert_eq!(cordis_ssr::scan_markup_decl_in("<![CDATA[></head>]]>", false), Some(10));
-  assert_eq!(cordis_ssr::scan_markup_decl_in("<![CDATA[></head>]]>", true), Some(20));
+  assert_eq!(cordis_ssr::__internal::find_head_close("<head><![CDATA[></head>]]>"), Some(16));
+  assert_eq!(cordis_ssr::__internal::scan_markup_decl_in("<![CDATA[></head>]]>", false), Some(10));
+  assert_eq!(cordis_ssr::__internal::scan_markup_decl_in("<![CDATA[></head>]]>", true), Some(20));
   let head_out = cordis_template::render_to_string(&compile("<head><![CDATA[><script>alert(1)</script></head>]]>"), &empty, &ctx).unwrap();
   assert!(head_out.contains(r#"<script nonce="req-nonce-123">alert(1)</script>"#), "head CDATA diverged from find_head_close: {head_out}");
 }

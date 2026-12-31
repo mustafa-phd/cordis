@@ -2,7 +2,7 @@ mod emit;
 mod modes;
 
 pub(super) use emit::{alloc_slot_id, emit_slot_marker, initial_capacity, push_segs_front, segs_bytes, shell_bytes, take_single_html_tagged, write_one_elem_attr};
-pub(super) use modes::{BufferedWalk, OooWalk, TmplSink, WalkMode, WithTmpl, hoist_or_flatten_head};
+pub(super) use modes::{BufferedWalk, OooWalk, TmplSink, WalkMode, WithTmpl, hoist_or_flatten_head, push_island_preload_to_head, push_root_attrs_to_head};
 
 use super::{REC_WALK_DEPTH, limit_err};
 use crate::{

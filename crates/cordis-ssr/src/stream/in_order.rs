@@ -44,7 +44,8 @@ pub(super) struct InOrderMode {
   pub(super) out: String,
   hs: HeadState,
   flushed: bool,
-  pre_flush_dirty: bool,
+  head_dirty: bool,
+  head_shell_dirty: bool,
   next_head_id: u64,
   pub(super) has_island: bool,
   head_tmpl: Option<TemplateScanState>,
@@ -114,7 +115,7 @@ impl InOrderMode {
     push_segs_front(q, &mut self.buffered_bytes, segs);
     Ok(())
   }
-  fn append_buffered_html(&mut self, h: String, clean: bool, out: &mut String) {
+  fn append_buffered_html(&mut self, h: String, clean: bool, out: &mut String, hoist_head: bool) {
     self.buffered_bytes = self.buffered_bytes.saturating_sub(h.len());
     if let Some(tmpl) = self.head_tmpl.as_mut() {
       if clean && tmpl.is_root_data() {
@@ -127,12 +128,12 @@ impl InOrderMode {
         tmpl.push_raw(&h, out);
       }
     } else {
-      if self.flushed {
-        if !(clean && self.out_scan.is_root_data()) {
-          self.out_scan.feed_raw(&h);
+      if !hoist_head {
+        if !clean {
+          self.head_dirty = true;
         }
-      } else if !clean {
-        self.pre_flush_dirty = true;
+      } else if !(clean && self.out_scan.is_root_data()) {
+        self.out_scan.feed_raw(&h);
       }
       if out.is_empty() { *out = h } else { out.push_str(&h) }
     }
@@ -149,13 +150,7 @@ impl InOrderMode {
     if hoist_island_preload {
       self.shell_island_preloads.extend(bw.hs.hoisted.finish(None).0);
     }
-    if is_head {
-      core.mark_head_slots(&bw.pend.0);
-    }
-    core.mark_blocked_defer_slots(&bw.blocked_slots);
-    core.record_slot_scanners(bw.slot_scanners);
-    core.nid = bw.pend.1;
-    core.spawn(bw.pend.0, None);
+    core.register_buffered_pending(bw.pend, is_head, &bw.blocked_slots, bw.slot_scanners);
     Ok((bw.segs, !bw.dirty_tail))
   }
   fn push_root_attrs(&mut self, core: &mut StreamCore, out: &mut String, hoist_head: bool, root_attrs: &mut Option<&mut [AttrCollector; 2]>, mut attrs: [AttrCollector; 2]) -> Result<(), SsrError> {
@@ -218,11 +213,11 @@ impl InOrderMode {
       check_max_bytes(core.emitted_bytes.saturating_add(out.len()).saturating_add(self.pending_bytes()), core.opts.max_output_bytes)?;
       match seg {
         Seg::Html(h) => {
-          self.append_buffered_html(h, false, out);
+          self.append_buffered_html(h, false, out, hoist_head);
           self.flush_deferred_swaps(q, hoist_head);
         }
         Seg::CleanHtml(h) => {
-          self.append_buffered_html(h, true, out);
+          self.append_buffered_html(h, true, out, hoist_head);
           self.flush_deferred_swaps(q, hoist_head);
         }
         Seg::RootAttrs(is_body, a) => {
@@ -275,7 +270,12 @@ impl InOrderMode {
           }
           core.emit_swap_rc(out, hid)?;
         }
-        Seg::HeadTag(tag, ch) if hoist_head && !self.flushed => self.hs.capture_head_tag(tag, ch, out, None, true),
+        Seg::HeadTag(tag, ch) if hoist_head && !self.flushed => {
+          if !self.out_scan.is_root_data() {
+            self.head_shell_dirty = true;
+          }
+          self.hs.capture_head_tag(tag, ch, out, None, true);
+        }
         Seg::HeadTag(tag, ch) => self.enqueue_walk(core, q, ch, out.len(), (false, false, None), Some(Seg::Html(format!("</{tag}>"))))?,
         Seg::Slot(id) => {
           let idx = slot_index(id, core.base_id)?;
@@ -333,7 +333,7 @@ impl InOrderMode {
             ReadySlot::Html(h, clean) => {
               slot_take(&mut core.err_fbs, idx);
               slot_take(&mut core.err_fb_islands, idx);
-              self.append_buffered_html(h, clean, out);
+              self.append_buffered_html(h, clean, out, hoist_head);
               self.flush_deferred_swaps(q, hoist_head);
             }
             ReadySlot::Segs(segs) => {
@@ -412,6 +412,15 @@ impl InOrderMode {
     let (need_island, need_bootstrap) = (is_final && self.has_island && !core.island_emitted, is_final && core.opts.has_bootstrap() && !core.bootstrap_emitted);
     let boot = need_bootstrap.then_some(&core.opts);
     let max_bytes = core.opts.max_output_bytes.map(|m| m.saturating_sub(core.emitted_bytes));
+    let need_rescan = !is_final
+      && !head_html.is_empty()
+      && (self.head_shell_dirty
+        || !self.out_scan.is_root_data()
+        || (self.head_dirty && {
+          let mut hs = Html5Scanner::default();
+          hs.feed_raw(&head_html);
+          !hs.is_root_data()
+        }));
     let (mut chunk, ok) = if shell.0.is_some() || shell.1.is_some() || !out.is_empty() || !head_html.is_empty() {
       let (c, ok) = assemble_with_root_attrs(shell, head_html, out, &attrs, tail_scripts_extra(need_island, boot, core.opts.nonce.as_deref()), max_bytes)?;
       (Some(c), ok)
@@ -430,7 +439,8 @@ impl InOrderMode {
       self.retain_unspliced(ok, attrs);
       if let Some(ref c) = chunk {
         self.flushed = true;
-        if self.pre_flush_dirty {
+        if need_rescan {
+          self.out_scan = Html5Scanner::default();
           self.out_scan.feed_raw(c);
         }
         if let Some((id, e)) = ds {
@@ -454,7 +464,7 @@ impl InOrderMode {
     let head = match take_single_html_tagged(self.walk_segs(core, Html::Fragment(nodes), shell_bytes(&shell).saturating_add(self.out.len()), (true, false, false), None, 256)?) {
       Ok((h, clean)) => {
         if !clean {
-          self.pre_flush_dirty = true;
+          self.head_dirty = true;
         }
         Ok(h)
       }

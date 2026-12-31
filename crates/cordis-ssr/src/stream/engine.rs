@@ -362,7 +362,7 @@ impl StreamEngine {
     if pending.is_empty() {
       core.bootstrap_emitted = core.opts.has_bootstrap();
       let init = assemble_sync_final(shell, head_html, body, &root_attrs, has_island, Some(&core.opts), budget.saw_raw)?;
-      return Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), ..OooMode::default() }) });
+      return Ok(Self::queued_ooo_chunk(core, init));
     }
     let nonce = require_script_nonce(core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
     let open = Self::make_script_open(nonce);
@@ -376,6 +376,9 @@ impl StreamEngine {
     let (mut init, _) = assemble_with_root_attrs(shell, head_html, body, &root_attrs, extra, core.opts.max_output_bytes)?;
     Self::append_ooo_scripts(&mut core, &mut init, &open, has_slots, has_island, has_deferred);
     Self::finish_ooo_pending(core, init, tail, open, pending)
+  }
+  pub(super) fn queued_ooo_chunk(core: StreamCore, init: String) -> Self {
+    Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), ..OooMode::default() }) }
   }
   pub(super) fn make_script_open(nonce: Option<&str>) -> String {
     let mut open = String::with_capacity(nonce.map_or(8, |n| n.len() + 18));

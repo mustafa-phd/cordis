@@ -1,5 +1,5 @@
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-use crate::error::VmErrorKind;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::error::{SourceSpan, VmErrorKind};
 use crate::{
   cache::{
     CacheUpdateOutcome, DEFAULT_MAX_ARTIFACTS, DEFAULT_MAX_SCOPED_PER_SHARD, ResolvedCache, ResolvedEntry, ResolvedGraph, ScopedComponents, TemplateCache, check_confined_rel, normalize_path,
@@ -515,15 +515,69 @@ impl TemplateService {
     .map_err(|_| TemplateError::Render("template render task failed".into()))?
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub async fn render_scoped_with_permit_and_cancel_with_scope<G>(
-    scope: &Scoped<Self>, ctx: Option<&CordisContext>, input: TemplateRequest, permit: tokio::sync::OwnedSemaphorePermit, cancel: Arc<AtomicBool>, enter_blocking: impl FnOnce() -> G + Send + 'static,
-  ) -> Result<TemplateResponse, TemplateError> {
+  pub(crate) async fn render_async_buffered<G>(
+    scope: &Scoped<Self>, params: AsyncBufferedParams<'_>, enter_blocking: impl FnOnce() -> G + Send + 'static,
+  ) -> Result<(Blake3Hash, String, RenderOptions), TemplateError> {
     use crate::{
       eval::eval_root,
       render::{finish_html_with_head, resolve_async_segments_body},
     };
-    let (path, ns) = resolve_scoped_entry(scope, &input.path)?;
-    let (head, resolver, slots_active, head_active) = scope.resolve_async_hooks(ctx);
+    let AsyncBufferedParams { resolved, head_path, props, opts, head, slot_resolver, slots_active, head_active, deadline, cancel, abort, enforce_ssr_deadline } = params;
+    let rem = || deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+    let page_title = extract_page_title(&props, head_active);
+    let active_resolver = slots_active.then_some(slot_resolver).flatten();
+    async fn run_ssr<T>(
+      enforce: bool, deadline: Option<tokio::time::Instant>, error_mode: cordis_ssr::ErrorMode, cancel: Option<&Arc<AtomicBool>>, abort: Option<&cordis_ssr::AbortController>,
+      fut: impl std::future::Future<Output = Result<T, TemplateError>>,
+    ) -> Result<T, TemplateError> {
+      if enforce
+        && error_mode != cordis_ssr::ErrorMode::Fallback
+        && let Some(d) = deadline
+      {
+        tokio::time::timeout_at(d, fut).await.map_err(|_| timeout_err(cancel, abort))?
+      } else {
+        fut.await
+      }
+    }
+    fn timeout_err(cancel: Option<&Arc<AtomicBool>>, abort: Option<&cordis_ssr::AbortController>) -> TemplateError {
+      if let Some(c) = cancel {
+        c.store(true, std::sync::atomic::Ordering::Release);
+      }
+      if let Some(a) = abort {
+        a.abort();
+        TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())
+      } else {
+        TemplateError::Render("template render timed out".into())
+      }
+    }
+    let render_fut = {
+      let (svc, opts_cl, cancel_cl) = (scope.clone(), opts.clone(), cancel.clone());
+      let cancel_ref = cancel.as_ref();
+      async move {
+        let eval_fut = Self::spawn_resolve_and_eval_with_scope(svc, resolved, opts_cl, active_resolver, cancel_cl, enter_blocking, move |tpl, rc| {
+          Ok((tpl.hash, eval_root(tpl, &props, &rc.eval_ctx()?, slots_active)?))
+        });
+        let ((digest, seg_buf), mut rc) = match deadline {
+          Some(d) => tokio::time::timeout_at(d, eval_fut).await.map_err(|_| timeout_err(cancel_ref, abort))??,
+          None => eval_fut.await?,
+        };
+        rc.options.render_timeout = rem();
+        let (body_html, body_flags) = run_ssr(enforce_ssr_deadline, deadline, rc.options.error_mode, cancel_ref, abort, resolve_async_segments_body(seg_buf, &rc)).await?;
+        Ok::<_, TemplateError>((digest, body_html, body_flags, rc.options))
+      }
+    };
+    let head_fut = run_ssr(enforce_ssr_deadline, deadline, opts.error_mode, cancel.as_ref(), abort, collect_head_nodes(head_path, head.as_ref(), page_title, &opts, cancel.as_ref()));
+    let ((digest, body_html, body_flags, mut final_opts), nodes) = futures_util::future::try_join(render_fut, head_fut).await?;
+    final_opts.render_timeout = rem();
+    let html = run_ssr(enforce_ssr_deadline, deadline, final_opts.error_mode, cancel.as_ref(), abort, finish_html_with_head(body_html, body_flags, nodes, &final_opts, cancel.as_ref())).await?;
+    Ok((digest, html, final_opts))
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub async fn render_scoped_with_permit_and_cancel_with_scope<G>(
+    scope: &Scoped<Self>, ctx: Option<&CordisContext>, input: TemplateRequest, permit: tokio::sync::OwnedSemaphorePermit, cancel: Arc<AtomicBool>, enter_blocking: impl FnOnce() -> G + Send + 'static,
+  ) -> Result<TemplateResponse, TemplateError> {
+    let resolved = resolve_scoped_entry(scope, &input.path)?;
+    let (head, slot_resolver, slots_active, head_active) = scope.resolve_async_hooks(ctx);
     if !slots_active && !head_active {
       let (svc, cancel_cl) = (scope.clone(), Arc::clone(&cancel));
       return tokio::task::spawn_blocking(move || {
@@ -535,32 +589,25 @@ impl TemplateService {
     }
     let opts = scope.request_opts()?;
     let deadline = opts.render_timeout.and_then(|d| tokio::time::Instant::now().checked_add(d));
-    let rem = || deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
-    let page_title = extract_page_title(&input.props, head_active);
-    let props = input.props;
-    let render_fut = {
-      let (svc, opts_cl, cancel_cl) = (scope.clone(), opts.clone(), Arc::clone(&cancel));
-      let slot_resolver = slots_active.then_some(resolver).flatten();
-      async move {
-        let eval_fut = Self::spawn_resolve_and_eval_with_scope(svc, (path, ns), opts_cl, slot_resolver, Some(Arc::clone(&cancel_cl)), enter_blocking, move |tpl, rc| {
-          Ok((tpl.hash, eval_root(tpl, &props, &rc.eval_ctx()?, slots_active)?))
-        });
-        let ((digest, seg_buf), mut rc) = match deadline {
-          Some(d) => tokio::time::timeout_at(d, eval_fut).await.map_err(|_| {
-            cancel_cl.store(true, std::sync::atomic::Ordering::Release);
-            TemplateError::Render("template render timed out".into())
-          })??,
-          None => eval_fut.await?,
-        };
-        rc.options.render_timeout = rem();
-        let (body_html, body_flags) = resolve_async_segments_body(seg_buf, &rc).await?;
-        Ok::<_, TemplateError>((digest, body_html, body_flags, rc.options))
-      }
-    };
-    let head_fut = collect_head_nodes(&input.path, head.as_ref(), page_title, &opts, Some(&cancel));
-    let ((digest, body_html, body_flags, mut final_opts), nodes) = futures_util::future::try_join(render_fut, head_fut).await?;
-    final_opts.render_timeout = rem();
-    let html = finish_html_with_head(body_html, body_flags, nodes, &final_opts, Some(&cancel)).await?;
+    let (digest, html, final_opts) = Self::render_async_buffered(
+      scope,
+      AsyncBufferedParams {
+        resolved,
+        head_path: &input.path,
+        props: input.props,
+        opts,
+        head,
+        slot_resolver,
+        slots_active,
+        head_active,
+        deadline,
+        cancel: Some(cancel),
+        abort: None,
+        enforce_ssr_deadline: false,
+      },
+      enter_blocking,
+    )
+    .await?;
     drop(permit);
     let link_headers = final_opts.response.header_values("link");
     Ok(TemplateResponse { digest, html, nonce: final_opts.nonce, link_headers })
@@ -616,6 +663,21 @@ impl Service for TemplateService {
   fn merge_intercept(&self, values: &[Self::Metadata]) -> Self::Metadata {
     values.iter().fold(TemplateInterceptMeta::default(), |acc, layer| acc.intersect(layer))
   }
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct AsyncBufferedParams<'a> {
+  pub(crate) resolved: (PathBuf, Option<PathBuf>),
+  pub(crate) head_path: &'a str,
+  pub(crate) props: HashMap<String, TemplateValue>,
+  pub(crate) opts: RenderOptions,
+  pub(crate) head: Option<Scoped<RenderHead>>,
+  pub(crate) slot_resolver: Option<TemplateSlotResolverService>,
+  pub(crate) slots_active: bool,
+  pub(crate) head_active: bool,
+  pub(crate) deadline: Option<tokio::time::Instant>,
+  pub(crate) cancel: Option<Arc<AtomicBool>>,
+  pub(crate) abort: Option<&'a cordis_ssr::AbortController>,
+  pub(crate) enforce_ssr_deadline: bool,
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn extract_page_title(props: &HashMap<String, TemplateValue>, head_active: bool) -> Option<String> {
