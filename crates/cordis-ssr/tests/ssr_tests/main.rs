@@ -573,7 +573,7 @@ const makeRegistry = () => { const m = new Map(); return { map: m, api: { get: (
 const strictAtob = (s) => { if (!/^[A-Za-z0-9+/]*={0,2}$/.test(s) || s.length % 4 !== 0) throw new Error('Invalid base64'); return Buffer.from(s, 'base64').toString('binary'); };
 function createIslandEnv({ preIslands, readyState = 'loading', moduleLoader, origin = 'https://cordis.example' } = {}) {
   const runtimeSrc = process.env.CORDIS_RUNTIME_JS;
-  assert.ok(runtimeSrc && runtimeSrc.startsWith("if (!customElements.get('cordis-island'))"));
+  assert.ok(runtimeSrc && runtimeSrc.includes("if (!customElements.get('cordis-island'))"));
   const { map: defs, api: customElements } = makeRegistry();
   const docListeners = new Map(), docEvents = [], ioCalls = [], idleCbs = [], mediaListeners = new Map(), activeTimers = new Map();
   let nextTimerId = 1;

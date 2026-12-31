@@ -96,6 +96,9 @@ window.$cordisRC = (() => {
         }
       }
     }
+    if (n === 'SCRIPT' && (u = ga(e, 'src'))) {
+      return 'j:' + (lc((ga(e, 'type') || '').trim()) === 'module' ? 'm:' : 's:') + u
+    }
     return ''
   }
   function mh(h, w) {

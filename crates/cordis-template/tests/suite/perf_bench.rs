@@ -542,3 +542,55 @@ fn perf_bench_watcher_and_resolved_cache() {
 
   println!("=================================================================\n");
 }
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[test]
+#[ignore]
+fn perf_bench_mounted_routes() {
+  use cordis_core::Context;
+  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request, Server, ServerConfig};
+  use cordis_template::{TemplateConfig, VmLimits, mount_template_route};
+  use std::sync::Arc;
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  let (ctx, server) = rt.block_on(async {
+    let ctx = Context::new();
+    let cfg = TemplateConfig { limits: VmLimits { max_fuel: 2_000_000, max_depth: 64, max_loop_iterations: 20_000, max_allocations: 8 * 1024 * 1024 }, ..Default::default() };
+    let svc = Arc::new(TemplateService::with_config(cfg));
+    svc.register_template("pages/simple.cordis", "<article><h1>{title}</h1><p>{body}</p></article>").unwrap();
+    svc.register_template("pages/small_loop.cordis", "<ul>{#each items as x}<li>{x}</li>{/each}</ul>").unwrap();
+    svc.register_template("pages/large_loop.cordis", "<ul>{#each items as x}<li>{x}</li>{/each}</ul>").unwrap();
+    let simple_p = props([("title", "Home".into()), ("body", "Fast".into())]);
+    let small_p = props([("items", TemplateValue::List((0..20).map(TemplateValue::Int).collect()))]);
+    let large_p = props([("items", TemplateValue::List((0..500).map(TemplateValue::Int).collect()))]);
+    // Warm up resolved cache
+    let _ = svc.render("pages/simple.cordis", &simple_p).unwrap();
+    let _ = svc.render("pages/small_loop.cordis", &small_p).unwrap();
+    let _ = svc.render("pages/large_loop.cordis", &large_p).unwrap();
+    let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+    ctx.provide(Arc::clone(&svc)).unwrap();
+    let (sp, sm, lg) = (Arc::new(simple_p), Arc::new(small_p), Arc::new(large_p));
+    mount_template_route(&ctx, "/simple", "pages/simple.cordis", move |_| (*sp).clone()).unwrap();
+    mount_template_route(&ctx, "/small-loop", "pages/small_loop.cordis", move |_| (*sm).clone()).unwrap();
+    mount_template_route(&ctx, "/large-loop", "pages/large_loop.cordis", move |_| (*lg).clone()).unwrap();
+    (ctx, server)
+  });
+
+  println!("\n========== MOUNTED HTTP ROUTE RELEASE BENCHMARKS ==========");
+  let inject = |path: &'static str| {
+    rt.block_on(async {
+      let req = Request::new("GET", path, Headers::new(), None, BodyLimit::default());
+      let resp = server.inject(req).await;
+      assert_eq!(resp.status, 200);
+      match resp.body {
+        FinalizedBody::Bytes(b) => b.len(),
+        _ => 0,
+      }
+    })
+  };
+  bench_sync("mount_http_simple", 100, 3_000, || inject("/simple"));
+  bench_sync("mount_http_small_loop_20", 100, 3_000, || inject("/small-loop"));
+  bench_sync("mount_http_large_loop_500", 20, 400, || inject("/large-loop"));
+  println!("===========================================================\n");
+  rt.block_on(async { ctx.fiber().dispose().await.unwrap() });
+}

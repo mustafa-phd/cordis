@@ -12,11 +12,11 @@ pub use self::watcher::{InvalidationListener, TemplateWatchEviction, TemplateWat
 use self::{
   evict::WaitingDeps,
   path::{record_hash_path, resolve_import_path, resolve_rel_path},
-  resolved::{EMPTY_COMPONENTS, map_remove_if_empty, path_shard_idx, push_inline_unique},
+  resolved::{EMPTY_COMPONENTS, map_remove_if_empty, push_inline_unique},
 };
 pub(crate) use self::{
   path::{normalize_path, resolve_scoped_path},
-  resolved::{ResolvedCache, ResolvedEntry, ResolvedGraph, ResolvedPlan, ScopeMap, ScopedComponents},
+  resolved::{ResolvedCache, ResolvedEntry, ResolvedGraph, ResolvedPlan, ScopeMap, ScopedComponents, path_shard_idx},
 };
 use crate::{
   error::TemplateError,

@@ -754,7 +754,7 @@ async fn island_runtime_streaming_dedupe_and_escaped_csp_nonce() {
   let make_page = || doc([h("title").text("Nonce")], [make_island("First", Some(ClientDirective::Load)), make_island("Second", Some(ClientDirective::Visible(None)))]);
   let make_async = || doc([h("title").text("Async")], [make_island("First", Some(ClientDirective::Load)), suspense("loading", async { make_island("Second", Some(ClientDirective::Idle(None))) })]);
   let nonce = "n1_2-3+4/5==";
-  let expected_open = "<script nonce=\"n1_2-3+4/5==\">if (!customElements.get('cordis-island'))";
+  let expected_open = "<script nonce=\"n1_2-3+4/5==\">;(function () {";
 
   let sync_html = render_to_string_with_options(make_page(), &RenderOptions::new().with_nonce(nonce)).await.unwrap();
   assert_eq!(sync_html.matches(ISLAND_RUNTIME_MARKER).count(), 1);
@@ -790,7 +790,7 @@ async fn island_runtime_streaming_dedupe_and_escaped_csp_nonce() {
   assert_eq!(shell.matches(ISLAND_RUNTIME_MARKER).count(), 0);
   let c1 = next_ok(&mut stream).await;
   assert_eq!(c1.matches(ISLAND_RUNTIME_MARKER).count(), 1);
-  assert!(c1.find("<script nonce=\"tok-42\">if (!customElements.get('cordis-island'))").unwrap() < c1.find("<script nonce=\"tok-42\">$cordisRC(0)</script>").unwrap());
+  assert!(c1.find("<script nonce=\"tok-42\">;(function () {").unwrap() < c1.find("<script nonce=\"tok-42\">$cordisRC(0)</script>").unwrap());
   open_second();
   let c2 = next_ok(&mut stream).await;
   assert!(c2.matches(ISLAND_RUNTIME_MARKER).count() == 0 && c2.contains("data-cordis-island=\"StreamedB\""));
@@ -1631,7 +1631,7 @@ async fn streaming_template_scan_blocks_empty_comment_script_esc_split_prefix_an
 #[tokio::test]
 async fn in_order_streaming_defers_island_runtime_until_final_chunk() {
   let nonce = "io_n1-2+3/4=";
-  let expected_open = "<script nonce=\"io_n1-2+3/4=\">if (!customElements.get('cordis-island'))";
+  let expected_open = "<script nonce=\"io_n1-2+3/4=\">;(function () {";
 
   // Multi-chunk InOrder: chunk 1 has an island, chunk 2 resolves another island with children.
   // Runtime must NOT appear in chunk 1; it must appear once in the final chunk before </body></html>.
@@ -1677,7 +1677,7 @@ async fn in_order_streaming_defers_island_runtime_until_final_chunk() {
   let fc2 = next_ok(&mut fstream).await;
   assert!(fstream.next().await.is_none());
   assert_eq!(fc2.matches(ISLAND_RUNTIME_MARKER).count(), 1);
-  assert!(fc2.starts_with("<script nonce=\"frag-nonce\">if (!customElements.get('cordis-island'))") && fc2.ends_with("</script>"));
+  assert!(fc2.starts_with("<script nonce=\"frag-nonce\">;(function () {") && fc2.contains("if (!customElements.get('cordis-island'))") && fc2.ends_with("</script>"));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2236,7 +2236,7 @@ async fn csp_nonce_per_request_fails_closed_when_missing_and_generate_nonce_vali
   let expected_nonce = req_opts.nonce.clone().expect("for_request populates nonce");
   let ooo_ok = collect_stream_str(h("div").child(suspense("loading", async { make_island("Counter", Some(ClientDirective::Load)) })), Some(req_opts)).await;
   assert!(ooo_ok.contains(&format!("<script nonce=\"{expected_nonce}\">window.$cordisRC =")));
-  assert!(ooo_ok.contains(&format!("<script nonce=\"{expected_nonce}\">if (!customElements.get('cordis-island'))")));
+  assert!(ooo_ok.contains(&format!("<script nonce=\"{expected_nonce}\">;(function () {{")) && ooo_ok.contains("if (!customElements.get('cordis-island'))"));
   assert!(ooo_ok.contains(&format!("<script nonce=\"{expected_nonce}\">$cordisRC(0)</script>")));
 }
 
@@ -11015,4 +11015,163 @@ async fn ssr_header_sink_and_fallible_async_head_hooks() {
   let nodes = head.collect_async_with_options(&info, &fallback_opts).await.expect("fallback mode must return healthy nodes");
   assert_eq!(nodes.len(), 1);
   assert!(seen_errors.lock().unwrap().iter().any(|m| m.contains("boom head hook")));
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[tokio::test]
+async fn combined_island_defer_runtime_initializes_and_cleans_up_when_island_preregistered() {
+  let opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=");
+  let combined = doc([h("title").text("Combined")], [make_island("App", Some(ClientDirective::Load)), defer_json("k2", async { serde_json::json!({"ok": 2}) })]);
+  let out = collect_stream(combined, Some(opts)).await.concat();
+  let start = out.find("<script nonce=").expect("combined script open");
+  let body_start = out[start..].find('>').expect("script >") + start + 1;
+  let body_end = out[body_start..].find("</script>").expect("script close") + body_start;
+  let runtime_js = &out[body_start..body_end];
+
+  // Defer runtime must precede the cordis-island guard so it executes even when cordis-island is already defined.
+  let defer_pos = runtime_js.find("window.$cordisData").expect("defer runtime");
+  let island_guard_pos = runtime_js.find("if (!customElements.get('cordis-island'))").expect("island guard");
+  assert!(defer_pos < island_guard_pos, "defer runtime must be emitted before island guard");
+
+  const NODE_TEST_JS: &str = r#"
+let removed = 0;
+globalThis.window = globalThis;
+globalThis.customElements = { get: (n) => (n === 'cordis-island' ? function Existing() {} : undefined), define: () => { throw new Error('must not redefine'); } };
+globalThis.document = { currentScript: { remove: () => { removed++; } } };
+globalThis.Document = function Document() {};
+const code = process.env.CORDIS_COMBINED_JS;
+eval(code);
+const hasApi = typeof window.$cordisData === 'function' && typeof window.$cordisD === 'function' && typeof window.$cordisDE === 'function';
+window.$cordisD('k2', '{"v":42}', 0);
+eval(code);
+window.$cordisData('k2').then((val) => {
+  console.log(JSON.stringify({ hasApi, removed, val }));
+});
+"#;
+  let output = std::process::Command::new("node").arg("-e").arg(NODE_TEST_JS).env("CORDIS_COMBINED_JS", runtime_js).output().expect("run node");
+  assert!(output.status.success(), "node failed: {}", String::from_utf8_lossy(&output.stderr));
+  let parsed: serde_json::Value = serde_json::from_str(String::from_utf8(output.stdout).expect("utf8").trim()).expect("json");
+  assert_eq!(parsed["hasApi"], true);
+  assert_eq!(parsed["removed"], 3);
+  assert_eq!(parsed["val"]["v"], 42);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[tokio::test]
+async fn in_order_head_drain_emits_deferred_data_with_body_rawtext_foreign_template() {
+  for (open_tag, close_tag) in [("<textarea>", "</textarea>"), ("<script>", "</script>"), ("<svg>", "</svg>"), ("<template>", "</template>")] {
+    let make_doc = || {
+      let head_node = h("head").child(h("title").text("T")).child(defer_json("head_k", async { serde_json::json!({"ok": 1}) }));
+      let body_node = h("body").children([raw(open_tag), suspense(h("span").text("load"), async { Html::Text("done".into()) }), raw(close_tag)]);
+      document("en", head_node, body_node)
+    };
+    let opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=").with_streaming_mode(StreamingMode::InOrder);
+    let streamed = collect_stream(make_doc(), Some(opts.clone())).await.concat();
+    assert!(streamed.contains("$cordisD(\"head_k\""), "in-order stream dropped head DeferData for {open_tag}: {streamed}");
+
+    let buffered = render_to_string_with_options(make_doc(), &opts).await.expect("render_to_string");
+    assert!(buffered.contains("$cordisD(\"head_k\""), "render_to_string dropped head DeferData for {open_tag}: {buffered}");
+  }
+}
+
+#[tokio::test]
+async fn compute_error_digest_matches_redacted_fallback_and_on_error() {
+  let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+  let obs_cl = Arc::clone(&observed);
+  let opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=").with_error_redaction(ErrorRedaction::Redact).with_on_error(move |err| {
+    obs_cl.lock().unwrap().push(cordis_ssr::compute_error_digest(err));
+  });
+  let tree = doc([h("title").text("Err")], [try_suspense(h("p").text("loading"), async { Err::<Html, SsrError>(SsrError::from("secret db failure")) })]);
+  let html = render_to_string_with_options(tree, &opts).await.expect("render");
+  let digests = observed.lock().unwrap().clone();
+  assert_eq!(digests.len(), 1);
+  assert_eq!(digests[0].len(), 16);
+  assert!(digests[0].bytes().all(|b| b.is_ascii_hexdigit()));
+  let attr = format!("data-cordis-error-digest=\"{}\"", digests[0]);
+  assert!(html.contains(&attr), "expected HTML to contain {attr}, got: {html}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn preinit_script_and_module_hoist_dedup_link_headers_swap_runtime_and_ppr() {
+  let meta = ResponseMeta::new();
+  let opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=").with_response_meta(meta.clone());
+  let tree = doc(
+    [h("title").text("Preinit")],
+    [
+      cordis_ssr::preinit_script("/assets/app.js", Some("anonymous")),
+      cordis_ssr::preinit_script("/assets/app.js", Some("anonymous")),
+      cordis_ssr::preinit_module("/assets/app.js", None),
+      cordis_ssr::preinit_module("/assets/mod.js", Some("anonymous")),
+      cordis_ssr::preinit_module("/assets/mod.js", Some("anonymous")),
+      cordis_ssr::preinit_script("https://evil.example/ext.js", None),
+      Html::Head(vec![h("script").text("window.__inlineA = 1;"), h("script").text("window.__inlineB = 2;")]),
+      suspense(h("div").text("loading"), async {
+        fragment([cordis_ssr::preinit_script("/assets/app.js", Some("anonymous")), cordis_ssr::preinit_module("/assets/late.js", None), h("p").text("ready")])
+      }),
+    ],
+  );
+  let html = render_to_string_with_options(tree, &opts).await.expect("render");
+  assert_eq!(html.matches("src=\"/assets/app.js\"").count(), 2, "classic and module with same src must be distinct and deduplicated once each: {html}");
+  assert_eq!(html.matches("src=\"/assets/mod.js\"").count(), 1, "duplicate module script must be deduplicated: {html}");
+  assert_eq!(html.matches("src=\"/assets/late.js\"").count(), 1, "late suspense module script must be hoisted: {html}");
+  assert!(html.contains("window.__inlineA = 1;") && html.contains("window.__inlineB = 2;"), "inline scripts without src must remain unkeyed: {html}");
+
+  let links = meta.header_values("link");
+  assert!(links.iter().any(|h| h == "</assets/app.js>; rel=preload; as=script; crossorigin=anonymous"), "missing classic preload header: {links:?}");
+  assert!(links.iter().any(|h| h == "</assets/app.js>; rel=modulepreload"), "missing modulepreload header: {links:?}");
+  assert!(links.iter().any(|h| h == "</assets/mod.js>; rel=modulepreload; crossorigin=anonymous"), "missing mod modulepreload header: {links:?}");
+  assert!(!links.iter().any(|h| h.contains("evil.example")), "cross-origin script must not emit Link header: {links:?}");
+  assert_eq!(links.iter().filter(|h| h.as_str() == "</assets/mod.js>; rel=modulepreload; crossorigin=anonymous").count(), 1, "Link headers must be deduplicated: {links:?}");
+
+  // Verify swap_runtime.js k(e) deduplicates external scripts by src + module/classic distinction while preserving inline scripts.
+  let swap_js = include_str!("../../src/swap_runtime.js");
+  const SCRIPT_DEDUP_JS: &str = r#"
+const mkEl = (tag, attrs = {}) => ({
+  nodeType: 1, tagName: tag.toUpperCase(), parentNode: null, _a: attrs,
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._a, k) ? this._a[k] : null; },
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this._a, k); },
+  setAttribute(k, v) { this._a[k] = String(v); },
+  remove() { if (this.parentNode) this.parentNode._rm(this); },
+});
+const mkCont = () => {
+  const ch = [];
+  const obj = {
+    get firstChild() { return ch[0] || null; },
+    get firstElementChild() { return ch[0] || null; },
+    appendChild(n) { n.remove(); n.parentNode = obj; ch.push(n); sync(); return n; },
+    _rm(n) { const i = ch.indexOf(n); if (i >= 0) ch.splice(i, 1); n.parentNode = null; sync(); },
+    _ch: ch,
+  };
+  const sync = () => { for (let i = 0; i < ch.length; i++) { ch[i].nextSibling = ch[i + 1] || null; ch[i].nextElementSibling = ch[i + 1] || null; } };
+  return obj;
+};
+const head = mkCont();
+head.appendChild(mkEl('script', { src: '/a.js', async: '' }));
+head.appendChild(mkEl('script', { src: '/m.js', type: 'module' }));
+const tpl = { content: mkCont(), remove() {} };
+tpl.content.appendChild(mkEl('script', { src: '/a.js', async: '' }));
+tpl.content.appendChild(mkEl('script', { src: '/a.js', type: 'module' }));
+tpl.content.appendChild(mkEl('script', { src: '/m.js', type: 'module' }));
+tpl.content.appendChild(mkEl('script', {}));
+globalThis.window = globalThis;
+globalThis.Document = function Document() {};
+globalThis.document = { head, body: mkCont(), documentElement: mkEl('html'), getElementById: (id) => (id === 'cordis-head-1' ? tpl : null), createElement: (t) => mkEl(t) };
+eval(process.env.CORDIS_SWAP_JS);
+window.$cordisRC(1);
+console.log(JSON.stringify(head._ch.map((e) => (e.getAttribute('type') || 'classic') + ':' + (e.getAttribute('src') || 'inline'))));
+"#;
+  let output = std::process::Command::new("node").arg("-e").arg(SCRIPT_DEDUP_JS).env("CORDIS_SWAP_JS", swap_js).output().expect("run node");
+  assert!(output.status.success(), "node failed: {}", String::from_utf8_lossy(&output.stderr));
+  let got: Vec<String> = serde_json::from_str(String::from_utf8(output.stdout).expect("utf8").trim()).expect("json");
+  assert_eq!(got, vec!["classic:/a.js", "module:/m.js", "module:/a.js", "classic:inline"]);
+
+  // Verify PPR PostponedState roundtrip preserves Script and ModuleScript HeadKey validation.
+  let ppr_opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=");
+  let ppr_doc = doc([h("title").text("PPR")], [cordis_ssr::preinit_script("/ppr/a.js", None), cordis_ssr::preinit_module("/ppr/m.js", None), postpone("slot1", h("span").text("loading"))]);
+  let state = prerender_with_options(ppr_doc, &ppr_opts).await.expect("prerender");
+  let bytes = state.to_bytes().expect("serialize");
+  let decoded = PostponedState::from_bytes(&bytes).expect("deserialize valid script HeadKeys");
+  assert_eq!(decoded.prelude().matches("src=\"/ppr/a.js\"").count(), 1);
+  assert_eq!(decoded.prelude().matches("src=\"/ppr/m.js\"").count(), 1);
 }

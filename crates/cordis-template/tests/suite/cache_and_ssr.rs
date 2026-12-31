@@ -5238,3 +5238,90 @@ fn resolved_cache_concurrent_multi_shard_lookups_and_invalidations() {
     assert_eq!(svc.render(&path, &HashMap::new()).unwrap().html, format!("<section data-s=\"{shard}\"><em>v60</em></section>"));
   }
 }
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mounted_inline_small_loop_and_sync_fallback_parity() {
+  use cordis_core::Context;
+  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request, Server, ServerConfig};
+  use cordis_ssr::{AbortController, RenderOptions};
+  use cordis_template::{TemplateConfig, VmLimits, mount_template_route};
+  use std::task::{Context as TaskContext, Poll, Waker};
+  use std::time::Duration;
+
+  let cfg = TemplateConfig {
+    render_options: RenderOptions::default().with_render_timeout(Some(Duration::from_millis(20))),
+    limits: VmLimits { max_fuel: 2_000_000, max_depth: 64, max_loop_iterations: 200_000, max_allocations: 8 * 1024 * 1024 },
+    ..Default::default()
+  };
+  let ctx = Context::new();
+  let svc = Arc::new(TemplateService::with_config(cfg));
+  svc.register_template("small_loop.cordis", "<ul>{#each items as x}<li>{x}</li>{/each}</ul>").unwrap();
+  svc.register_template("alloc_loop.cordis", "<div>{#each items as x}<p>{x}</p>{/each}</div>").unwrap();
+  svc.register_template("slow_loop.cordis", "{#each outer as a}{#each inner as b}<i>{a}:{b}</i>{/each}{/each}").unwrap();
+
+  let small_items = props([("items", TemplateValue::List(vec!["<b>a</b>".into(), "b&c".into(), "c".into()]))]);
+  let fuel_items = props([("items", TemplateValue::List((0..500).map(TemplateValue::Int).collect()))]);
+  let big_chunk = "x".repeat(12 * 1024);
+  let alloc_items = props([("items", TemplateValue::List(vec![big_chunk.clone().into(), big_chunk.clone().into(), big_chunk.clone().into(), big_chunk.into()]))]);
+  let slow_items = props([("outer", TemplateValue::List((0..400).map(TemplateValue::Int).collect())), ("inner", TemplateValue::List((0..400).map(TemplateValue::Int).collect()))]);
+
+  // Warm resolved cache so inline path is eligible.
+  assert_eq!(svc.render("small_loop.cordis", &small_items).unwrap().html, "<ul><li>&lt;b&gt;a&lt;/b&gt;</li><li>b&amp;c</li><li>c</li></ul>");
+  let _ = svc.render("alloc_loop.cordis", &props([("items", TemplateValue::List(vec![]))])).unwrap();
+  let _ = svc.render("slow_loop.cordis", &props([("outer", TemplateValue::List(vec![])), ("inner", TemplateValue::List(vec![]))])).unwrap();
+
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  ctx.provide(Arc::clone(&svc)).unwrap();
+  mount_template_route(&ctx, "/small-loop", "small_loop.cordis", move |_| small_items.clone()).unwrap();
+  mount_template_route(&ctx, "/fuel-loop", "small_loop.cordis", move |_| fuel_items.clone()).unwrap();
+  mount_template_route(&ctx, "/alloc-loop", "alloc_loop.cordis", move |_| alloc_items.clone()).unwrap();
+  mount_template_route(&ctx, "/slow-loop", "slow_loop.cordis", move |_| slow_items.clone()).unwrap();
+
+  let get = |p: &str| Request::new("GET", p, Headers::new(), None, BodyLimit::default());
+  let mut tcx = TaskContext::from_waker(Waker::noop());
+
+  // 1. Small loop renders synchronously inline (Poll::Ready on first poll) with HTML escaping & unique CSP nonces.
+  let mut f1 = Box::pin(server.inject(get("/small-loop")));
+  let Poll::Ready(r1) = f1.as_mut().poll(&mut tcx) else { panic!("expected small loop to render inline") };
+  let FinalizedBody::Bytes(b1) = r1.body else { panic!("expected bytes") };
+  assert_eq!((r1.status, std::str::from_utf8(&b1).unwrap()), (200, "<ul><li>&lt;b&gt;a&lt;/b&gt;</li><li>b&amp;c</li><li>c</li></ul>"));
+  let csp1 = r1.headers.get("content-security-policy").unwrap().to_owned();
+  assert!(csp1.contains("'nonce-"));
+  assert_eq!(r1.headers.get("x-content-type-options"), Some("nosniff"));
+  assert_eq!(r1.headers.get("cache-control"), Some("no-store"));
+
+  let mut f2 = Box::pin(server.inject(get("/small-loop")));
+  let Poll::Ready(r2) = f2.as_mut().poll(&mut tcx) else { panic!("expected second small loop inline") };
+  assert_ne!(csp1, r2.headers.get("content-security-policy").unwrap());
+
+  // 2. Fuel-exhausted loop (>1024 fuel) falls back transparently to blocking render_buffered.
+  let r_fuel = server.inject(get("/fuel-loop")).await;
+  let FinalizedBody::Bytes(b_fuel) = r_fuel.body else { panic!("expected bytes") };
+  let fuel_html = std::str::from_utf8(&b_fuel).unwrap();
+  assert_eq!(r_fuel.status, 200);
+  assert!(fuel_html.starts_with("<ul><li>0</li>") && fuel_html.ends_with("<li>499</li></ul>"));
+
+  // 3. Allocation-exhausted loop (>32 KiB) falls back transparently to blocking render_buffered.
+  let r_alloc = server.inject(get("/alloc-loop")).await;
+  let FinalizedBody::Bytes(b_alloc) = r_alloc.body else { panic!("expected bytes") };
+  assert_eq!(r_alloc.status, 200);
+  assert!(b_alloc.len() > 48 * 1024);
+
+  // 4. Slow loop hits render_timeout and cancels VM execution cleanly.
+  assert_eq!(server.inject(get("/slow-loop")).await.status, 500);
+  ctx.fiber().dispose().await.unwrap();
+
+  // 5. Caller AbortController abort cancels sync fallback cleanly.
+  let ac = AbortController::new();
+  ac.abort();
+  let abort_cfg = TemplateConfig { render_options: RenderOptions::default().with_abort_signal(ac.signal()), ..Default::default() };
+  let ctx2 = Context::new();
+  let svc2 = Arc::new(TemplateService::with_config(abort_cfg));
+  svc2.register_template("ok.cordis", "<p>hi</p>").unwrap();
+  let server2 = Server::new_in_memory(&ctx2, ServerConfig::default()).unwrap();
+  ctx2.provide(svc2).unwrap();
+  mount_template_route(&ctx2, "/aborted", "ok.cordis", |_| HashMap::new()).unwrap();
+  assert_eq!(server2.inject(get("/aborted")).await.status, 500);
+  ctx2.fiber().dispose().await.unwrap();
+}

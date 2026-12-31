@@ -4,18 +4,22 @@ use super::{
   resolve_scoped_entry,
 };
 use crate::{
+  cache::path_shard_idx,
   error::{TemplateError, VmErrorKind},
   ir::CompiledTemplate,
 };
 use cordis_core::{Context as CordisContext, Scoped};
-use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, RouteOptions, RoutePath, Server, ServerError};
-use cordis_ssr::{AbortController, AbortSignal, ErrorMode, Html, RenderHead, RenderOptions, TemplateValue, fragment, prepare_stream_with_options};
+use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, Response, RouteOptions, RoutePath, Server, ServerError};
+use cordis_ssr::{AbortController, AbortSignal, ErrorMode, Html, NoncePolicy, RenderHead, RenderOptions, TemplateValue, fragment, is_valid_csp_nonce, prepare_stream_with_options};
 use futures_util::{future::try_join, stream::Stream};
 use std::{
   collections::HashMap,
   path::PathBuf,
   pin::Pin,
-  sync::{Arc, atomic::AtomicBool},
+  sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+  },
   task::{Context, Poll},
 };
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
@@ -24,6 +28,30 @@ fn map_tpl_err(e: TemplateError) -> ServerError {
     TemplateError::Cache(_) => HttpError::new(404, Some("Not Found")).with_code("TEMPLATE_NOT_FOUND").into(),
     other => ServerError::internal(other.redacted_message()),
   }
+}
+fn finish_html_response(res: &Response, html: String, nonce: Option<&str>, nonce_policy: NoncePolicy, link_headers: &[String]) {
+  res.batch(|b| {
+    if !b.headers().has("content-security-policy") {
+      if let Some(n) = nonce.filter(|n| is_valid_csp_nonce(n)) {
+        let mut csp = String::with_capacity(69 + n.len());
+        csp.push_str("script-src 'nonce-");
+        csp.push_str(n);
+        csp.push_str("' 'strict-dynamic'; object-src 'none'; base-uri 'none'");
+        b.set_header("content-security-policy", csp);
+      } else if nonce_policy == NoncePolicy::PerRequest {
+        b.set_header("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'");
+      }
+    }
+    for hdr in link_headers {
+      b.append_header("link", hdr);
+    }
+    for (k, v) in [("x-content-type-options", "nosniff"), ("cache-control", "no-store")] {
+      if !b.headers().has(k) {
+        b.set_header(k, v);
+      }
+    }
+    b.html(html);
+  });
 }
 async fn run_until_deadline<T>(deadline: Option<Instant>, abort: &AbortController, fut: impl Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
   match deadline {
@@ -48,6 +76,15 @@ impl Drop for AbortOnDrop {
     self.1.then(|| self.0.abort());
   }
 }
+struct CancelOnDrop(Arc<AtomicBool>, bool, Option<tokio::task::JoinHandle<()>>);
+impl Drop for CancelOnDrop {
+  fn drop(&mut self) {
+    if let Some(h) = self.2.take() {
+      h.abort();
+    }
+    self.1.then(|| self.0.store(true, Ordering::Release));
+  }
+}
 struct GuardedTemplateStream(TemplateStream, AbortOnDrop);
 impl Stream for GuardedTemplateStream {
   type Item = Result<NativeBytes, ServerError>;
@@ -60,12 +97,13 @@ impl Stream for GuardedTemplateStream {
     })
   }
 }
+type MountedEntry = (PathBuf, usize, Option<PathBuf>);
 async fn render_mounted<T: Send + 'static>(
-  t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, (deadline, abort): (Option<Instant>, &AbortController),
-  slot_resolver: Option<TemplateSlotResolverService>, opts: RenderOptions, render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
+  t: Scoped<TemplateService>, resolved: Arc<MountedEntry>, permit: OwnedSemaphorePermit, (deadline, abort): (Option<Instant>, &AbortController), slot_resolver: Option<TemplateSlotResolverService>,
+  opts: RenderOptions, render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
 ) -> Result<(T, RenderContext, OwnedSemaphorePermit), ServerError> {
   let (out, rc) =
-    run_until_deadline(deadline, abort, TemplateService::spawn_resolve_and_eval_with_scope(t, (resolved.0.clone(), resolved.1.clone()), opts, slot_resolver, None, || (), render)).await?;
+    run_until_deadline(deadline, abort, TemplateService::spawn_resolve_and_eval_with_scope(t, (resolved.0.clone(), resolved.2.clone()), opts, slot_resolver, None, || (), render)).await?;
   Ok((out, rc, permit))
 }
 fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static>(
@@ -73,7 +111,9 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
 ) -> Result<Arc<HttpRoute>, TemplateError> {
   let server = ctx.get_service::<Server>().ok_or_else(|| TemplateError::Render("cordis-server `Server` service is not registered".into()))?;
   let templates = ctx.get_service::<TemplateService>().ok_or_else(|| TemplateError::Render("std:template `TemplateService` is not registered".into()))?;
-  let (req_ctx, resolved, pfn) = (ctx.clone(), Arc::new(resolve_scoped_entry(&templates, &template_id.into())?), Arc::new(props_fn));
+  let (norm_path, ns) = resolve_scoped_entry(&templates, &template_id.into())?;
+  let shard_idx = path_shard_idx(&norm_path);
+  let (req_ctx, resolved, pfn) = (ctx.clone(), Arc::new((norm_path, shard_idx, ns)), Arc::new(props_fn));
   let h: HttpMiddleware = Arc::new(move |req, res, _| {
     let (t, req_ctx, resolved, f) = (templates.clone(), req_ctx.clone(), Arc::clone(&resolved), Arc::clone(&pfn));
     Box::pin(async move {
@@ -81,13 +121,40 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         let permit = t.acquire_render_permit().await.map_err(|err| HttpError::new(503, Some("Service Unavailable")).with_code(err.redacted_message()).with_header("retry-after", "1"))?;
         let props = f(&req);
         let hooks = t.resolve_async_hooks(Some(&req_ctx));
-        if !stream
-          && !hooks.slots_active
-          && !hooks.head_active
-          && let Some((html, opts)) = t.try_render_inline(&resolved.0, resolved.1.as_deref(), &props).map_err(map_tpl_err)?
-        {
+        if !stream && !hooks.slots_active && !hooks.head_active {
+          if let Some((html, nonce)) = t.try_render_inline(&resolved.0, resolved.1, resolved.2.as_deref(), &props).map_err(map_tpl_err)? {
+            drop(permit);
+            finish_html_response(&res, html, nonce.as_deref(), t.cfg.render_options.nonce_policy, &[]);
+            return Ok(());
+          }
+          if t.cfg.render_options.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+            check_render_ready(None, Some(&t.cfg.render_options)).map_err(map_tpl_err)?;
+          }
+          let cancel = Arc::new(AtomicBool::new(false));
+          let abort_bridge = t.cfg.render_options.abort_signal.clone().map(|sig| {
+            let cancel_sig = Arc::clone(&cancel);
+            tokio::spawn(async move {
+              sig.cancelled().await;
+              cancel_sig.store(true, Ordering::Release);
+            })
+          });
+          let mut guard = CancelOnDrop(Arc::clone(&cancel), true, abort_bridge);
+          let deadline = t.render_timeout().and_then(|d| Instant::now().checked_add(d));
+          let (svc, res_bg, cancel_bg) = (t.clone(), Arc::clone(&resolved), Arc::clone(&cancel));
+          let task = async move {
+            tokio::task::spawn_blocking(move || svc.render_buffered(&res_bg.0, res_bg.2.as_deref(), &props, Some(&cancel_bg), false))
+              .await
+              .map_err(|_| TemplateError::Render("template render task failed".into()))?
+          };
+          let resp = match deadline {
+            Some(d) => {
+              tokio::time::timeout_at(d, task).await.map_err(|_| (cancel.store(true, Ordering::Release), ServerError::internal(VmErrorKind::Cancelled.redacted_label())).1)?.map_err(map_tpl_err)?
+            }
+            None => task.await.map_err(map_tpl_err)?,
+          };
+          guard.1 = false;
           drop(permit);
-          res.set_html_with_options(html, &opts);
+          finish_html_response(&res, resp.html, resp.nonce.as_deref(), t.cfg.render_options.nonce_policy, &resp.link_headers);
           return Ok(());
         }
         let (deadline, abort) = (t.render_timeout().and_then(|d| Instant::now().checked_add(d)), AbortController::new());
@@ -157,7 +224,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         } else {
           let (_digest, html, final_opts) = TemplateService::render_async_buffered(
             &t,
-            BufferedTarget { resolved: (resolved.0.clone(), resolved.1.clone()), head_path: req.path(), props, opts },
+            BufferedTarget { resolved: (resolved.0.clone(), resolved.2.clone()), head_path: req.path(), props, opts },
             hooks,
             RenderDeadline { deadline, cancel: None, abort: Some(&abort), enforce_ssr_deadline: true },
             || (),

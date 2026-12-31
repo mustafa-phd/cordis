@@ -600,15 +600,14 @@ impl TemplateService {
     Ok(stream)
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  fn try_render_inline(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<Option<(String, RenderOptions)>, TemplateError> {
-    let Some(entry) = can_bypass_ssr(&self.cfg.render_options, true).then(|| self.resolved.get(path, namespace).filter(|e| e.exec_hints().1)).flatten() else {
+  fn try_render_inline(&self, norm_path: &Path, shard_idx: usize, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<Option<(String, Option<String>)>, TemplateError> {
+    let Some(entry) = can_bypass_ssr(&self.cfg.render_options, true).then(|| self.resolved.get_in_shard(norm_path, shard_idx, namespace).filter(|e| e.exec_hints().1)).flatten() else {
       return Ok(None);
     };
     let inline_limits = VmLimits { max_fuel: self.cfg.limits.max_fuel.min(1024), max_allocations: self.cfg.limits.max_allocations.min(32 * 1024), ..self.cfg.limits };
-    let opts = self.request_opts()?;
-    let nonce = opts.validate_nonce().map_err(|e| notify_render_err(&opts, &e))?;
-    match self.eval_entry_with_limits((&entry, namespace), props, inline_limits, None, &opts, nonce) {
-      Ok((html, _)) => Ok(Some((html, opts))),
+    let nonce = self.cfg.render_options.try_resolve_nonce().map_err(|e| TemplateError::Render(e.to_string()))?;
+    match self.eval_entry_with_limits((&entry, namespace), props, inline_limits, None, &self.cfg.render_options, nonce.as_deref()) {
+      Ok((html, _)) => Ok(Some((html, nonce))),
       Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit }, .. }) if limit < self.cfg.limits.max_fuel => Ok(None),
       Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. }) if limit < self.cfg.limits.max_allocations => Ok(None),
       Err(e) => Err(e),
