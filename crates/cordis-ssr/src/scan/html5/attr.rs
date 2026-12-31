@@ -79,7 +79,7 @@ impl TagAttrTrack {
     if self.capture_val {
       self.flush_entity();
     }
-    let tok = (self.len != 0 && self.len != u8::MAX).then_some(&self.buf[..self.len as usize]);
+    let tok = (self.len != 0 && self.len != u8::MAX).then(|| &self.buf[..self.len as usize]);
     if self.capture_val {
       self.matched |= tok.is_some_and(is_html_annotation_encoding);
       self.capture_val = false;

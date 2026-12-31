@@ -25,7 +25,7 @@ impl TemplateScanState {
     let direct = match elem {
       Some((tag, flags, is_open)) => self.try_direct_element(tag, flags, is_open),
       None if plain_text => self.0.mode == ScanMode::Data && self.0.script_esc == 0,
-      None => self.0.mode == ScanMode::Data && self.0.raw_tag.is_none() && self.0.ns.is_root(),
+      None => self.0.mode == ScanMode::Data && self.0.raw_tag.is_none() && self.0.scope.ns.is_root(),
     };
     if direct {
       return write_fn(out, 0);
@@ -46,35 +46,35 @@ impl TemplateScanState {
     if self.0.mode != ScanMode::Data || self.0.raw_tag.is_some() {
       return false;
     }
-    if self.0.ns.is_root() {
+    if self.0.scope.ns.is_root() {
       if !flags.has(TagFlags::SPECIAL_TMPL) {
         return true;
       }
       if self.0.noscript_depth == 0 && flags.has(TagFlags::TEMPLATE) {
         return if is_open {
-          self.0.tmpl_ns.push((0, 0));
+          self.0.scope.tmpl_ns.push((0, 0));
           true
         } else {
-          self.0.tmpl_ns.pop().is_some()
+          self.0.scope.tmpl_ns.pop().is_some()
         };
       }
       return is_open && tag.eq_ignore_ascii_case("svg") && {
-        self.0.ns.push(0);
+        self.0.scope.ns.push(0);
         true
       };
     }
-    if !is_open && self.0.ns.in_foreign() && tag.eq_ignore_ascii_case("svg") {
-      self.0.ns.pop(0);
-      self.0.prune_foreign();
+    if !is_open && self.0.scope.in_foreign() && tag.eq_ignore_ascii_case("svg") {
+      self.0.scope.ns.pop(0);
+      self.0.scope.prune_foreign();
       return true;
     }
-    !flags.has(TagFlags::SPECIAL_TMPL) && self.0.ns.classify_tag(is_open, tag.as_bytes(), true) == TagMatch::None
+    !flags.has(TagFlags::SPECIAL_TMPL) && self.0.scope.ns.classify_tag(is_open, tag.as_bytes(), true) == TagMatch::None
   }
   pub(crate) fn finish(&mut self, out: &mut String) {
     self.0.finish_template(out);
   }
   pub(crate) fn push_raw(&mut self, s: &str, out: &mut String) {
-    self.0.feed_str::<true>(s, Some(out));
+    let _ = self.0.scan_str::<true, false, false, ()>(s, Some(out), |_, _, _, _, _, _| None);
   }
   #[inline(always)]
   pub(crate) fn push_typed_chunk(&mut self, s: Cow<'static, str>, flags: TemplateChunkFlags, out: &mut String) {

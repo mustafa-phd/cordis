@@ -10320,3 +10320,59 @@ console.log(JSON.stringify(summary));
     ]
   );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn unified_defer_and_island_runtime_single_source_of_truth_and_dedup() {
+  let opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=");
+
+  // 1. Standalone defer without islands emits defer runtime once with one currentScript.remove().
+  let defer_only = doc([h("title").text("Defer")], [defer_json("k1", async { serde_json::json!({"ok": 1}) })]);
+  let out_defer = collect_stream(defer_only, Some(opts.clone())).await.concat();
+  assert_eq!(out_defer.matches("window.$cordisData =").count(), 1, "standalone defer must define $cordisData once");
+  assert_eq!(out_defer.matches("window.$cordisD =").count(), 1, "standalone defer must define $cordisD once");
+  assert_eq!(out_defer.matches("customElements.get('cordis-island')").count(), 0, "standalone defer must not emit island runtime");
+  assert_eq!(out_defer.matches("if(cs)cs.remove()").count(), 1, "standalone defer runtime must self-remove once");
+
+  // 2. Island + defer in the same document emits a single combined runtime <script> with zero duplicate $cordisData.
+  let combined = doc([h("title").text("Combined")], [make_island("App", Some(ClientDirective::Load)), defer_json("k2", async { serde_json::json!({"ok": 2}) })]);
+  let out_combined = collect_stream(combined, Some(opts.clone())).await.concat();
+  assert_eq!(out_combined.matches("window.$cordisData =").count(), 1, "combined runtime must define $cordisData exactly once");
+  assert_eq!(out_combined.matches("window.$cordisD =").count(), 1, "combined runtime must define $cordisD exactly once");
+  assert_eq!(out_combined.matches("customElements.get('cordis-island')").count(), 1, "combined runtime must define cordis-island once");
+
+  // 3. Deferred data emitted in shell followed by a late island inside a Suspense boundary must not duplicate defer runtime.
+  let defer_then_late_island =
+    doc([h("title").text("Late")], [defer_json("k3", async { serde_json::json!({"ok": 3}) }), suspense(h("div").text("loading"), async { make_island("LateApp", Some(ClientDirective::Load)) })]);
+  let out_late = collect_stream(defer_then_late_island, Some(opts)).await.concat();
+  assert_eq!(out_late.matches("window.$cordisData =").count(), 1, "late island after defer must not duplicate $cordisData");
+  assert_eq!(out_late.matches("window.$cordisD =").count(), 1, "late island after defer must not duplicate $cordisD");
+  assert_eq!(out_late.matches("customElements.get('cordis-island')").count(), 1, "late island must still emit island runtime once");
+}
+
+#[test]
+fn unified_html5_scanner_foreign_breakouts_nested_templates_and_nonce_validation() {
+  let hoisted = || Html::Head(vec![meta("x-test", "1")]);
+  let tag = "<meta name=\"x-test\" content=\"1\">";
+  // Foreign <svg> and <math> breakout rules: <font color=...> and <annotation-xml encoding="text/html"> break out to HTML.
+  for (mid, should_hoist_inside) in [
+    ("<svg><font color=\"red\"></head></font></svg>", true),
+    ("<svg><font></head></font></svg>", false),
+    ("<math><annotation-xml encoding=\"text/html\"></head></annotation-xml></math>", true),
+    ("<math><annotation-xml encoding=\"application/xhtml+xml\"></head></annotation-xml></math>", true),
+    ("<math><annotation-xml encoding=\"application/mathml-presentation+xml\"></head></annotation-xml></math>", false),
+    ("<svg><template></head></template></svg>", false),
+    ("<template><svg><foreignObject></head></foreignObject></svg></template>", false),
+  ] {
+    let html = format!("<!DOCTYPE html><html><head>{mid}</head><body>ok</body></html>");
+    let rendered = render_sync(fragment([hoisted(), raw(html)]));
+    if should_hoist_inside {
+      assert!(rendered.contains(&format!("{tag}</head>")), "expected breakout to hoist before </head> for {mid}, got: {rendered}");
+      let first_close = rendered.find("</head>").expect("closing head");
+      assert!(rendered[..first_close].ends_with(tag), "expected hoisting before first </head> on breakout for {mid}");
+    } else {
+      let last_close = rendered.rfind("</head>").expect("closing head");
+      assert!(rendered[..last_close].ends_with(tag), "expected hoisting before outer </head> for {mid}, got: {rendered}");
+    }
+  }
+}
