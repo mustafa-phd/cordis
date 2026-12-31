@@ -825,6 +825,126 @@ async fn multipart_form_buffered_streaming_redirect_and_escaping() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn multipart_file_helpers_disk_upload_mime_length_empty_and_errors() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  use cordis_http::{Form, HttpConfig, Part, RequestBody};
+  use std::io::ErrorKind;
+  use std::sync::{Arc, Mutex};
+
+  let tmp = crate::common::TempDir::new("multipart-file-helpers");
+  let txt_path = tmp.path().join("notes.txt");
+  let png_path = tmp.path().join("pixel.png");
+  let large_path = tmp.path().join("payload.bin");
+  let empty_path = tmp.path().join("empty.json");
+  let missing_path = tmp.path().join("does-not-exist.txt");
+
+  let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+  let large_bytes: Vec<u8> = (0..(140 * 1024)).map(|i| (i % 251) as u8).collect();
+  std::fs::write(&txt_path, b"hello from disk").unwrap();
+  std::fs::write(&png_path, &png_bytes).unwrap();
+  std::fs::write(&large_path, &large_bytes).unwrap();
+  std::fs::write(&empty_path, b"").unwrap();
+
+  // Missing paths propagate std::io::ErrorKind::NotFound for both Part::file and Form::file
+  let part_missing_err = Part::file(&missing_path).await.unwrap_err();
+  assert_eq!(part_missing_err.kind(), ErrorKind::NotFound);
+  let form_missing_err = Form::new().file("missing", &missing_path).await.unwrap_err();
+  assert_eq!(form_missing_err.kind(), ErrorKind::NotFound);
+
+  let captured = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>, Vec<u8>)>::new()));
+  let cap_s = Arc::clone(&captured);
+  let srv = crate::common::spawn_http_server(move |r| {
+    let cap = Arc::clone(&cap_s);
+    async move {
+      let ct = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).and_then(|(_, v)| v.first().cloned());
+      let cl = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.first().cloned());
+      cap.lock().unwrap().push((ct, cl, r.body));
+      crate::common::ok_text(b"ok")
+    }
+  })
+  .await;
+  let (_ctx, http) = crate::common::http_client(HttpConfig::new().base_url(srv.url()));
+
+  // 1. Multi-file upload via Form::file and Part::file (multi-chunk, inferred MIME, custom header, exact Content-Length)
+  let custom_png_part = Part::file(&png_path).await.unwrap().header("X-Source", "disk").unwrap();
+  let form = Form::with_boundary("disk-upload-b").unwrap().text("meta", "v1").file("notes", &txt_path).await.unwrap().part("image", custom_png_part).file("blob", &large_path).await.unwrap();
+  let body = RequestBody::multipart(form);
+  assert!(!body.is_replayable());
+  let expected_len = body.content_length().expect("regular files compute exact Content-Length");
+  let resp = http.post("/upload").body(body).send().await.unwrap();
+  assert_eq!((resp.status, resp.text().await.unwrap().as_str()), (200, "ok"));
+
+  // 2. Empty file upload computes exact Content-Length and infers MIME type
+  let empty_form = Form::with_boundary("empty-file-b").unwrap().file("empty", &empty_path).await.unwrap();
+  let empty_body = RequestBody::multipart(empty_form);
+  let empty_len = empty_body.content_length().expect("empty regular file has exact Content-Length");
+  let empty_resp = http.post("/upload").body(empty_body).send().await.unwrap();
+  assert_eq!((empty_resp.status, empty_resp.text().await.unwrap().as_str()), (200, "ok"));
+
+  {
+    let log = captured.lock().unwrap();
+    assert_eq!(log.len(), 2);
+
+    // Verify multi-file upload framing, inferred MIME types, exact Content-Length, and binary contents
+    assert_eq!(log[0].0.as_deref(), Some("multipart/form-data; boundary=disk-upload-b"));
+    assert_eq!(log[0].1.as_deref(), Some(expected_len.to_string().as_str()));
+    assert_eq!(log[0].2.len() as u64, expected_len);
+    let mut expected_payload = Vec::new();
+    expected_payload.extend_from_slice(
+      concat!(
+        "--disk-upload-b\r\n", "Content-Disposition: form-data; name=\"meta\"\r\n\r\n", "v1\r\n", "--disk-upload-b\r\n", "Content-Disposition: form-data; name=\"notes\"; filename=\"notes.txt\"\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n", "hello from disk\r\n", "--disk-upload-b\r\n", "Content-Disposition: form-data; name=\"image\"; filename=\"pixel.png\"\r\n",
+        "Content-Type: image/png\r\n", "X-Source: disk\r\n\r\n",
+      )
+      .as_bytes(),
+    );
+    expected_payload.extend_from_slice(&png_bytes);
+    expected_payload.extend_from_slice(
+      concat!("\r\n--disk-upload-b\r\n", "Content-Disposition: form-data; name=\"blob\"; filename=\"payload.bin\"\r\n", "Content-Type: application/octet-stream\r\n\r\n",).as_bytes(),
+    );
+    expected_payload.extend_from_slice(&large_bytes);
+    expected_payload.extend_from_slice(b"\r\n--disk-upload-b--\r\n");
+    assert_eq!(log[0].2, expected_payload);
+
+    // Verify empty file framing and exact Content-Length
+    let expected_empty = concat!(
+      "--empty-file-b\r\n", "Content-Disposition: form-data; name=\"empty\"; filename=\"empty.json\"\r\n", "Content-Type: application/json; charset=utf-8\r\n\r\n", "\r\n--empty-file-b--\r\n",
+    );
+    assert_eq!(log[1].0.as_deref(), Some("multipart/form-data; boundary=empty-file-b"));
+    assert_eq!(log[1].1.as_deref(), Some(empty_len.to_string().as_str()));
+    assert_eq!(log[1].2.len() as u64, empty_len);
+    assert_eq!(log[1].2.as_slice(), expected_empty.as_bytes());
+  }
+
+  // 3. Non-regular file (directory on Unix) omits fixed Content-Length and surfaces mid-stream read error with cause
+  #[cfg(unix)]
+  {
+    use futures_util::StreamExt;
+
+    let dir_part = Part::file(tmp.path()).await.unwrap();
+    let dir_body = RequestBody::multipart(Form::with_boundary("dir-b").unwrap().part("dir", dir_part));
+    assert_eq!(dir_body.content_length(), None);
+    if let RequestBody::NativeStream { stream, .. } = dir_body {
+      let mut s = stream.lock().unwrap().take().unwrap();
+      let mut saw_err = None;
+      while let Some(item) = s.next().await {
+        if let Err(err) = item {
+          saw_err = Some(err);
+          break;
+        }
+      }
+      let err = saw_err.expect("reading a directory mid-stream must yield HttpError");
+      assert!(err.is_network());
+      assert!(err.cause().is_some(), "mid-stream read error must attach io::Error cause");
+      assert!(std::error::Error::source(&err).is_some());
+    } else {
+      panic!("expected NativeStream for non-regular file");
+    }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn bytes_to_native_handles_unique_sliced_and_shared_bytes() {
   use bytes::Bytes;
