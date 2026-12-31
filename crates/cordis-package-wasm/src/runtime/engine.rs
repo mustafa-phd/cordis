@@ -116,6 +116,12 @@ pub(super) fn has_wasm_sig_suffix(path: &Path) -> bool {
     b.len() >= 9 && b[b.len() - 9..].eq_ignore_ascii_case(b".wasm.sig")
   })
 }
+pub(super) fn has_wasm_provenance_suffix(path: &Path) -> bool {
+  path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+    let b = n.as_bytes();
+    b.len() >= 17 && b[b.len() - 17..].eq_ignore_ascii_case(b".wasm.intoto.json")
+  })
+}
 pub(super) fn record_wasm_ledger_event(ledger: &Mutex<IntegrityLedger>, kind: &str, plugin: &str, digest: Blake3Hash, signer: Option<Blake3Hash>) {
   let mut h = Blake3Hasher::new();
   h.update(WASM_LEDGER_PAYLOAD_DOMAIN).update_len_prefixed(kind.as_bytes()).update_len_prefixed(plugin.as_bytes()).update(digest.as_bytes());

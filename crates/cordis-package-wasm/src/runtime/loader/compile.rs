@@ -1,4 +1,19 @@
 use super::*;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConfinedArtifactKind {
+  Module,
+  Signature,
+  Provenance,
+}
+impl ConfinedArtifactKind {
+  fn label(self) -> &'static str {
+    match self {
+      Self::Module => "module",
+      Self::Signature => "signature",
+      Self::Provenance => "provenance",
+    }
+  }
+}
 impl WasmPluginLoader {
   fn module_root_anchor_sync(&self) -> Result<Option<&ModuleRootAnchor>, WasmHostError> {
     let Some(ref root) = self.module_root else {
@@ -11,17 +26,24 @@ impl WasmPluginLoader {
     let dir = open_dir_nofollow(&canonical_root).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open wasm module root {}: {e}", root.display())))?;
     Ok(Some(self.module_root_anchor.get_or_init(|| ModuleRootAnchor { canonical_root, dir })))
   }
-  pub(super) fn resolve_confined_path_sync(&self, path: &Path, is_sig: bool) -> Result<ResolvedModuleTarget<'_>, WasmHostError> {
-    if is_sig {
-      if !has_wasm_sig_suffix(path) {
-        return Err(WasmHostError::CapabilityDenied(format!("wasm signature path {} lacks required .wasm.sig suffix", path.display())));
+  pub(super) fn resolve_confined_path_sync(&self, path: &Path, kind: ConfinedArtifactKind) -> Result<ResolvedModuleTarget<'_>, WasmHostError> {
+    match kind {
+      ConfinedArtifactKind::Module => validate_wasm_file_path(path)?,
+      ConfinedArtifactKind::Signature => {
+        if !has_wasm_sig_suffix(path) {
+          return Err(WasmHostError::CapabilityDenied(format!("wasm signature path {} lacks required .wasm.sig suffix", path.display())));
+        }
       }
-    } else {
-      validate_wasm_file_path(path)?;
+      ConfinedArtifactKind::Provenance => {
+        if !has_wasm_provenance_suffix(path) {
+          return Err(WasmHostError::CapabilityDenied(format!("wasm provenance path {} lacks required .wasm.intoto.json suffix", path.display())));
+        }
+      }
     }
     let Some(anchor) = self.module_root_anchor_sync()? else {
       return Ok(ResolvedModuleTarget::Unconfined(path.to_path_buf()));
     };
+    let label = kind.label();
     let raw_rel = if !path.is_absolute() {
       path
     } else if let Ok(r) = path.strip_prefix(&anchor.canonical_root) {
@@ -33,45 +55,48 @@ impl WasmPluginLoader {
     } else {
       let matched = path.ancestors().skip(1).find_map(|anc| if std::fs::canonicalize(anc).ok().as_deref() == Some(anchor.canonical_root.as_path()) { path.strip_prefix(anc).ok() } else { None });
       let Some(r) = matched else {
-        let kind = if is_sig { "signature" } else { "module" };
-        return Err(WasmHostError::CapabilityDenied(format!("wasm {kind} path {} escapes configured module root {}", path.display(), anchor.canonical_root.display())));
+        return Err(WasmHostError::CapabilityDenied(format!("wasm {label} path {} escapes configured module root {}", path.display(), anchor.canonical_root.display())));
       };
       r
     };
-    let rel = crate::normalize_confined_rel(raw_rel, path, &anchor.canonical_root, if is_sig { "signature" } else { "module" }, "configured module root")?;
+    let rel = crate::normalize_confined_rel(raw_rel, path, &anchor.canonical_root, label, "configured module root")?;
     let display = anchor.canonical_root.join(&rel);
     Ok(ResolvedModuleTarget::Confined { anchor, rel, display })
   }
-  pub(super) fn read_resolved_file_bounded(target: &ResolvedModuleTarget<'_>, max_bytes: usize, is_sig: bool) -> Result<Vec<u8>, WasmHostError> {
-    let kind = if is_sig { "signature" } else { "module" };
+  pub(super) fn read_resolved_file_bounded(target: &ResolvedModuleTarget<'_>, max_bytes: usize, kind: ConfinedArtifactKind) -> Result<Vec<u8>, WasmHostError> {
+    let label = kind.label();
     match target {
       ResolvedModuleTarget::Unconfined(path) => read_regular_file_bounded_io(path, max_bytes).map_err(|err| match err {
-        WasmHostError::Io { path, source } if is_sig && source.kind() == std::io::ErrorKind::NotFound => WasmHostError::MissingSignature { path },
+        WasmHostError::Io { path, source } if source.kind() == std::io::ErrorKind::NotFound => match kind {
+          ConfinedArtifactKind::Signature => WasmHostError::MissingSignature { path },
+          ConfinedArtifactKind::Provenance => WasmHostError::IntegrityMismatch { plugin_name: path.display().to_string(), reason: format!("missing SLSA provenance sidecar {}", path.display()) },
+          ConfinedArtifactKind::Module => WasmHostError::Io { path, source },
+        },
         other => other,
       }),
       ResolvedModuleTarget::Confined { anchor, rel, display } => read_regular_file_relative_bounded_io(&anchor.dir, rel, display, max_bytes).map_err(|err| match err {
-        WasmHostError::Io { path, source } if source.kind() == std::io::ErrorKind::NotFound => {
-          if is_sig {
-            WasmHostError::MissingSignature { path }
-          } else {
+        WasmHostError::Io { path, source } if source.kind() == std::io::ErrorKind::NotFound => match kind {
+          ConfinedArtifactKind::Signature => WasmHostError::MissingSignature { path },
+          ConfinedArtifactKind::Provenance => WasmHostError::IntegrityMismatch { plugin_name: path.display().to_string(), reason: format!("missing SLSA provenance sidecar {}", path.display()) },
+          ConfinedArtifactKind::Module => {
             WasmHostError::CapabilityDenied(format!("failed to open wasm module path {} within module root {}: {source}", path.display(), anchor.canonical_root.display()))
           }
-        }
+        },
         WasmHostError::Io { path, source } if is_symlink_io_error(&source, &anchor.dir, rel) => {
-          if !is_sig
+          if kind == ConfinedArtifactKind::Module
             && let Ok(link_target) = anchor.dir.read_link_contents(rel)
             && let Err(e @ WasmHostError::NativeAddonForbidden { .. }) = validate_wasm_file_path(&link_target)
           {
             return e;
           }
-          WasmHostError::CapabilityDenied(format!("symlink rejected for wasm {kind} path {} within module root {}: {source}", path.display(), anchor.canonical_root.display()))
+          WasmHostError::CapabilityDenied(format!("symlink rejected for wasm {label} path {} within module root {}: {source}", path.display(), anchor.canonical_root.display()))
         }
         other => other,
       }),
     }
   }
   fn prepare_input(&self, source: WasmSource, options: CompileOptions) -> Result<Option<PreparedWasmModule>, WasmHostError> {
-    let CompileOptions { envelope, mut manifest, skip_if_digest } = options;
+    let CompileOptions { envelope, mut manifest, provenance, skip_if_digest } = options;
     let (bytes, digest, path, source_name) = match source {
       WasmSource::Bytes { name, bytes } => {
         let source_name = if name.trim().is_empty() { "wasm-plugin".to_owned() } else { name };
@@ -86,7 +111,7 @@ impl WasmPluginLoader {
       }
     };
     let require_signature = self.trust_policy == WasmTrustPolicy::Strict;
-    if !require_signature && envelope.is_none() && manifest.is_none() {
+    if !require_signature && envelope.is_none() && manifest.is_none() && self.provenance_policy.is_none() && provenance.is_none() {
       if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
         return Ok(None);
       }
@@ -140,6 +165,18 @@ impl WasmPluginLoader {
     } else {
       source_name
     };
+    if let Some(policy) = self.provenance_policy.as_deref() {
+      let prov_env = if let Some(env) = provenance {
+        env
+      } else if let Some(p) = path.as_deref() {
+        self.load_sidecar_provenance_sync(p, &name, digest)?
+      } else {
+        self.record_ledger_event("wasm.rejected", &name, digest, None);
+        return Err(WasmHostError::IntegrityMismatch { plugin_name: name, reason: "SLSA provenance policy is configured but no provenance attestation was provided".into() });
+      };
+      verify_wasm_provenance_cached(&trust_store, trust_store_gen, &bytes, digest, &prov_env, None, policy, &self.verified_provenances)
+        .inspect_err(|_| self.record_ledger_event("wasm.rejected", &name, digest, None))?;
+    }
     if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
       return Ok(None);
     }
@@ -227,6 +264,8 @@ impl WasmPluginLoader {
     const INLINE_PREPARE_MAX_BYTES: usize = 256 * 1024;
     let is_small_bytes = matches!(&source, WasmSource::Bytes { bytes, .. } if bytes.len() <= INLINE_PREPARE_MAX_BYTES);
     let run_inline = is_small_bytes
+      && self.provenance_policy.is_none()
+      && options.provenance.is_none()
       && ((self.trust_policy != WasmTrustPolicy::Strict && options.envelope.is_none() && options.manifest.as_ref().is_none_or(|m| m.signature.is_none()))
         || (options.envelope.is_some() || options.manifest.as_ref().is_some_and(|m| m.signature.is_some()))
           && [options.envelope.as_ref(), options.manifest.as_ref().and_then(|m| m.signature.as_ref())]

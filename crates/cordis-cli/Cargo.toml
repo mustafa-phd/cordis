@@ -16,6 +16,8 @@ runtime = [
   "cordis-fs/local",
   "cordis-integrity/pqc",
   "cordis-integrity/ledger",
+  "cordis-integrity/attestation",
+  "cordis-integrity/c2sp",
   "dep:cordis-logger",
   "dep:cordis-spec",
   "dep:cordis-package-wasm",

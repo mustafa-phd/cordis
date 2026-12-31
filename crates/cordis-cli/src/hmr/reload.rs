@@ -381,7 +381,7 @@ impl WasmHmr {
     let name = Some(effective_manifest.name.trim()).filter(|n| !n.is_empty()).map_or(fallback_name, str::to_owned);
     let skip = (skip_unchanged && sig_unchanged && manifest_unchanged && e.digest != Blake3Hash::ZERO).then_some(e.digest);
     let source = WasmSource::bytes(name.clone(), preread_wasm);
-    let comp = match loader.compile(source, CompileOptions { envelope: detached_envelope, manifest: Some((*effective_manifest).clone()), skip_if_digest: skip }).await {
+    let comp = match loader.compile(source, CompileOptions { envelope: detached_envelope, provenance: None, manifest: Some((*effective_manifest).clone()), skip_if_digest: skip }).await {
       Ok(Some(c)) => c,
       Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
       Err(er) => return (invalidate_digests(), compile_err(&name, er.to_string())).1,

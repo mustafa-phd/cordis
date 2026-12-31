@@ -2,8 +2,8 @@ mod compile;
 mod component;
 use super::capability::{CapabilitySource, WasmCapabilityCeilingPolicy, WasmCapabilitySet};
 use super::engine::{
-  ComponentSpec, InstanceFactory, LazyEventDelivery, PluginInstanceHost, build_engine_components, default_plugin_name_from_path, extract_config_bytes, has_wasm_sig_suffix, instantiate_plugin_pre,
-  record_wasm_ledger_event, resolve_manifest_plugin_name, validate_fs_root, validate_manifest_config_bytes, validate_wasm_component_header, validate_wasm_file_path,
+  ComponentSpec, InstanceFactory, LazyEventDelivery, PluginInstanceHost, build_engine_components, default_plugin_name_from_path, extract_config_bytes, has_wasm_provenance_suffix, has_wasm_sig_suffix,
+  instantiate_plugin_pre, record_wasm_ledger_event, resolve_manifest_plugin_name, validate_fs_root, validate_manifest_config_bytes, validate_wasm_component_header, validate_wasm_file_path,
 };
 use super::handle::{
   CachedCompiledPlugin, CompiledWasmPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, PluginPre, WasmPluginHandle, WasmPluginHandleSlot,
@@ -16,8 +16,9 @@ use super::{
   store::{CompiledWasiPolicy, WasmStoreState},
 };
 use crate::signature::{
-  TrustStore, VerifiedSigCacheKey, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, manifest_canonical_digest, reject_unbound_policy_overrides,
-  revalidate_cached_signer, verified_sig_cache_key, verify_wasm_envelope_cached_with_precomputed_digest, wasm_signature_sidecar_path,
+  DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, SlsaProvenancePolicy, TrustStore, VerifiedProvenanceCacheKey, VerifiedSigCacheKey, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy,
+  decode_wasm_envelope, manifest_canonical_digest, reject_unbound_policy_overrides, revalidate_cached_signer, verified_sig_cache_key, verify_wasm_envelope_cached_with_precomputed_digest,
+  verify_wasm_provenance_cached, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
 };
 use crate::{
   abi::WasmLogSink,
@@ -96,6 +97,7 @@ struct PreparedWasmModule {
 pub struct CompileOptions {
   pub envelope: Option<WasmSignedEnvelope>,
   pub manifest: Option<WasmPluginManifest>,
+  pub provenance: Option<DsseEnvelope>,
   pub skip_if_digest: Option<Blake3Hash>,
 }
 /// Options for building a Cordis [`Component`] via [`WasmPluginLoader::into_component`].
@@ -136,6 +138,8 @@ pub struct WasmPluginLoader {
   trust_store: Arc<RwLock<(Arc<TrustStore>, u64)>>,
   trust_store_gen: Arc<AtomicU64>,
   verified_signatures: Arc<Mutex<LruCache<VerifiedSigCacheKey, ()>>>,
+  provenance_policy: Option<Arc<SlsaProvenancePolicy>>,
+  verified_provenances: Arc<Mutex<LruCache<VerifiedProvenanceCacheKey, Blake3Hash>>>,
   ledger: Arc<Mutex<IntegrityLedger>>,
   component_cache: Arc<Mutex<LruCache<Blake3Hash, CachedCompiledPlugin>>>,
   in_flight: InFlightCompileMap,
@@ -180,6 +184,7 @@ impl CompileOptions {
   opt_builders! {
     with_envelope(envelope: WasmSignedEnvelope) => envelope = Some(envelope);
     with_manifest(manifest: WasmPluginManifest) => manifest = Some(manifest);
+    with_provenance(provenance: DsseEnvelope) => provenance = Some(provenance);
     with_skip_if_digest(digest: Option<Blake3Hash>) => skip_if_digest = digest;
   }
 }
@@ -266,6 +271,8 @@ impl WasmPluginLoader {
       trust_store: Arc::new(RwLock::new((Arc::new(TrustStore::new()), init_gen))),
       trust_store_gen: Arc::new(AtomicU64::new(init_gen)),
       verified_signatures: Arc::new(Mutex::new(LruCache::with_capacity(cap.clamp(64, 1024)))),
+      provenance_policy: None,
+      verified_provenances: Arc::new(Mutex::new(LruCache::with_capacity(cap.clamp(64, 1024)))),
       ledger: Arc::new(Mutex::new(IntegrityLedger::new())),
       component_cache: Arc::new(Mutex::new(LruCache::with_capacity(cap))),
       in_flight: Arc::default(),
@@ -290,6 +297,12 @@ impl WasmPluginLoader {
   pub fn with_module_root(mut self, root: impl Into<PathBuf>) -> Self {
     self.module_root = Some(root.into());
     self.module_root_anchor = Arc::new(OnceLock::new());
+    self
+  }
+  pub fn with_provenance_policy(mut self, policy: SlsaProvenancePolicy) -> Self {
+    let cap = self.limits.max_cached_components.clamp(64, 1024);
+    self.provenance_policy = Some(Arc::new(policy));
+    self.verified_provenances = Arc::new(Mutex::new(LruCache::with_capacity(cap)));
     self
   }
   #[cfg(feature = "wasi-http")]
@@ -348,6 +361,7 @@ impl WasmPluginLoader {
     #[cfg(feature = "wasi-http")] allow_loopback_http(&self) -> bool => self.wasi_http.allow_loopback;
     trust_policy(&self) -> WasmTrustPolicy => self.trust_policy;
     trust_store(&self) -> Arc<TrustStore> => Arc::clone(&read(&self.trust_store).0);
+    provenance_policy(&self) -> Option<&SlsaProvenancePolicy> => self.provenance_policy.as_deref();
     ledger_snapshot(&self) -> IntegrityLedger => lock(&self.ledger).clone();
     ledger_len(&self) -> usize => lock(&self.ledger).len();
     verify_ledger(&self) -> Result<(), IntegrityError> => lock(&self.ledger).verify();
@@ -493,13 +507,24 @@ impl WasmPluginLoader {
   }
   fn load_sidecar_envelope_sync(&self, path: &Path, name: &str, bytes: &[u8], digest: Option<Blake3Hash>) -> Result<WasmSignedEnvelope, WasmHostError> {
     let (sig_path, reject) = (wasm_signature_sidecar_path(path), || self.record_ledger_event("wasm.rejected", name, digest.unwrap_or_else(|| blake3_hash(bytes)), None));
-    let confined = self.resolve_confined_path_sync(&sig_path, true).inspect_err(|_| reject())?;
-    let sig_bytes = Self::read_resolved_file_bounded(&confined, self.limits.max_signature_bytes, true).inspect_err(|_| reject())?;
+    let confined = self.resolve_confined_path_sync(&sig_path, compile::ConfinedArtifactKind::Signature).inspect_err(|_| reject())?;
+    let sig_bytes = Self::read_resolved_file_bounded(&confined, self.limits.max_signature_bytes, compile::ConfinedArtifactKind::Signature).inspect_err(|_| reject())?;
     decode_wasm_envelope(&sig_bytes).inspect_err(|_| reject())
   }
+  fn load_sidecar_provenance_sync(&self, path: &Path, name: &str, digest: Blake3Hash) -> Result<DsseEnvelope, WasmHostError> {
+    let (prov_path, reject) = (wasm_provenance_sidecar_path(path), || self.record_ledger_event("wasm.rejected", name, digest, None));
+    let confined = self.resolve_confined_path_sync(&prov_path, compile::ConfinedArtifactKind::Provenance).inspect_err(|_| reject())?;
+    let prov_bytes = Self::read_resolved_file_bounded(&confined, MAX_DSSE_ENVELOPE_BYTES, compile::ConfinedArtifactKind::Provenance).inspect_err(|_| reject())?;
+    let json = std::str::from_utf8(&prov_bytes)
+      .map_err(|err| WasmHostError::IntegrityMismatch { plugin_name: name.to_owned(), reason: format!("invalid UTF-8 in SLSA provenance sidecar {}: {err}", prov_path.display()) })
+      .inspect_err(|_| reject())?;
+    DsseEnvelope::from_json(json)
+      .map_err(|err| WasmHostError::IntegrityMismatch { plugin_name: name.to_owned(), reason: format!("invalid SLSA provenance sidecar {}: {err}", prov_path.display()) })
+      .inspect_err(|_| reject())
+  }
   fn read_verified_wasm_file(&self, path: &Path) -> Result<(PathBuf, Vec<u8>, Blake3Hash), WasmHostError> {
-    let resolved = self.resolve_confined_path_sync(path, false)?;
-    let (bytes, display) = (Self::read_resolved_file_bounded(&resolved, self.limits.max_wasm_module_bytes, false)?, resolved.display_path().to_path_buf());
+    let resolved = self.resolve_confined_path_sync(path, compile::ConfinedArtifactKind::Module)?;
+    let (bytes, display) = (Self::read_resolved_file_bounded(&resolved, self.limits.max_wasm_module_bytes, compile::ConfinedArtifactKind::Module)?, resolved.display_path().to_path_buf());
     validate_wasm_component_header(Some(&display), &bytes)?;
     let digest = blake3_hash(&bytes);
     Ok((display, bytes, digest))

@@ -71,8 +71,8 @@ async fn build_single_plugin_inner(
     }
   }
   let post_spec = spec.clone();
-  let (byte_len, signed) = crate::blocking(
-    move || -> BuildResult<(usize, bool)> {
+  let (byte_len, signed, provenance_path) = crate::blocking(
+    move || -> BuildResult<(usize, bool, Option<PathBuf>)> {
       let canon_root = std::fs::canonicalize(&post_spec.project_root).map_err(|e| bctx("canonicalize project root", e))?;
       let confined_output = reconfine_output_path(&canon_root, &post_spec.project_root, &post_spec.output_path, &post_spec.id)?;
       let src = if let Some(art) = post_spec.artifact_path.as_deref() {
@@ -108,18 +108,37 @@ async fn build_single_plugin_inner(
         PluginSigningKey::FallbackCli(cli_key) => post_spec.sign_key_path.as_deref().map(|p| load_secret_key(p).map(Arc::new).map_err(bmsg)).transpose()?.or(cli_key),
       };
       let signed = sk.is_some();
+      let mut provenance_path = None;
       if let Some(key) = sk {
         let sidecar = load_confined_sidecar_manifest(&confined_output, Some(&canon_root)).map_err(bmsg)?.map(|(_, m)| m);
         let plugin_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&confined_output, None, sidecar.as_ref(), post_spec.explicit_id.as_deref());
-        let env = sign_wasm_artifact(&key, &bytes, plugin_name, sidecar.as_ref()).map_err(bmsg)?;
+        let env = sign_wasm_artifact(&key, &bytes, plugin_name.clone(), sidecar.as_ref()).map_err(bmsg)?;
         write_file_atomic(&wasm_signature_sidecar_path(&confined_output), &encode_wasm_envelope(&env).map_err(bmsg)?, "wasm signature").map_err(bmsg)?;
+        if post_spec.emit_provenance {
+          let subject_name = plugin_name.unwrap_or_else(|| post_spec.id.clone());
+          let builder_id = post_spec.builder_id.as_deref().unwrap_or(DEFAULT_SLSA_BUILDER_ID);
+          let build_type = post_spec.build_type.as_deref().unwrap_or(DEFAULT_SLSA_BUILD_TYPE);
+          let mut external_parameters = BTreeMap::new();
+          external_parameters.insert("pluginId".into(), AttestationValue::String(post_spec.id.clone()));
+          external_parameters.insert("target".into(), AttestationValue::String(post_spec.target.clone()));
+          external_parameters.insert("world".into(), AttestationValue::String(post_spec.world.clone()));
+          external_parameters.insert("release".into(), AttestationValue::Bool(post_spec.release));
+          external_parameters.insert("toolchain".into(), AttestationValue::String(post_spec.toolchain.as_str().to_owned()));
+          let prov_env = sign_wasm_slsa_provenance(&key, &bytes, subject_name, builder_id, build_type, external_parameters, Vec::new()).map_err(bmsg)?;
+          let prov_json = prov_env.to_json().map_err(bmsg)?;
+          let pp = wasm_provenance_sidecar_path(&confined_output);
+          write_file_atomic(&pp, prov_json.as_bytes(), "wasm provenance").map_err(bmsg)?;
+          provenance_path = Some(pp);
+        }
+      } else if post_spec.emit_provenance {
+        return Err(bmsg("`--provenance` requires a signing key (`--sign-key <path>` or plugin `sign_key` in cordis.yml)"));
       }
-      Ok((bytes.len(), signed))
+      Ok((bytes.len(), signed, provenance_path))
     },
     |e| bctx("build finalization task failed", e),
   )
   .await?;
-  Ok(PluginBuildSuccess { id: spec.id.clone(), output_path: spec.output_path.clone(), bytes: byte_len, duration_ms: start.elapsed().as_millis() as u64, signed })
+  Ok(PluginBuildSuccess { id: spec.id.clone(), output_path: spec.output_path.clone(), bytes: byte_len, duration_ms: start.elapsed().as_millis() as u64, signed, provenance_path })
 }
 #[cfg(feature = "json")]
 fn format_build_summary_json_impl(sum: &BuildSummary, pretty: bool) -> BuildResult<String> {
@@ -132,14 +151,32 @@ fn format_build_summary_json_impl(sum: &BuildSummary, pretty: bool) -> BuildResu
   #[derive(serde::Serialize)]
   #[serde(tag = "status", rename_all = "lowercase")]
   enum OutcomeJson<'a> {
-    Success { id: &'a str, output_path: std::borrow::Cow<'a, str>, bytes: usize, duration_ms: u64, signed: bool },
-    Failed { id: &'a str, error: DisplayStr<'a> },
+    Success {
+      id: &'a str,
+      output_path: std::borrow::Cow<'a, str>,
+      bytes: usize,
+      duration_ms: u64,
+      signed: bool,
+      #[serde(skip_serializing_if = "Option::is_none")]
+      provenance_path: Option<std::borrow::Cow<'a, str>>,
+    },
+    Failed {
+      id: &'a str,
+      error: DisplayStr<'a>,
+    },
   }
   struct OutcomesJson<'a>(&'a [PluginBuildOutcome]);
   impl serde::Serialize for OutcomesJson<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
       serializer.collect_seq(self.0.iter().map(|o| match o {
-        PluginBuildOutcome::Success(s) => OutcomeJson::Success { id: &s.id, output_path: s.output_path.to_string_lossy(), bytes: s.bytes, duration_ms: s.duration_ms, signed: s.signed },
+        PluginBuildOutcome::Success(s) => OutcomeJson::Success {
+          id: &s.id,
+          output_path: s.output_path.to_string_lossy(),
+          bytes: s.bytes,
+          duration_ms: s.duration_ms,
+          signed: s.signed,
+          provenance_path: s.provenance_path.as_ref().map(|p| p.to_string_lossy()),
+        },
         PluginBuildOutcome::Failed { id, error } => OutcomeJson::Failed { id, error: DisplayStr(error) },
       }))
     }

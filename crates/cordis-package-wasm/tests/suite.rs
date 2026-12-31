@@ -33,6 +33,9 @@ mod runtime_and_loader;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/security_and_faults.rs"]
 mod security_and_faults;
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+#[path = "suite/slsa_provenance.rs"]
+mod slsa_provenance;
 #[cfg(all(feature = "host", feature = "wasi-cloud", not(target_arch = "wasm32")))]
 #[path = "suite/wasi_blobstore.rs"]
 mod wasi_blobstore;

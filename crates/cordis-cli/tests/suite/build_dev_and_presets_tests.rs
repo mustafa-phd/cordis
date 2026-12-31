@@ -108,11 +108,7 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
   let broken = dir.write_file("broken_graph.yml", "plugins: [broken\n");
   let berr = build_dependency_graph(&broken, &EnvLoadOptions::default(), None, &[]).unwrap_err();
   assert!(berr.contains("YAML") || berr.contains("yaml") || berr.contains("parse") || berr.contains("broken_graph.yml"));
-  assert!(
-    run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&wasm_path), sig_path: None, trust_keys: vec![], plugin_name: None, manifest_path: None, json: false })
-      .unwrap_err()
-      .contains("--trust-key <path>")
-  );
+  assert!(run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&wasm_path), ..Default::default() }).unwrap_err().contains("--trust-key <path>"));
   let tdir = TestProject::new("toolchain-presets").with_file("zig-plugin/src/plugin.zig", "pub fn main() void {}\n");
   let zig = tdir.join("zig-plugin");
   for tc in [None, Some(PluginToolchain::Auto)] {
@@ -162,21 +158,8 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
     let mut ledger = IntegrityLedger::new();
     ledger.append("plugin:init", blake3_hash(b"hello")).unwrap();
     wr(&lp, ledger.to_postcard().unwrap());
-    let sw = |out: Option<&Path>| {
-      run_sign_wasm(&SignWasmOptions {
-        wasm_path: ps(&wp),
-        secret_key_path: ps(&sk),
-        key_env: None,
-        password_stdin: false,
-        out_path: out.map(ps),
-        plugin_name: Some("plug".into()),
-        manifest_path: None,
-        not_before: None,
-        expires_at: None,
-        json: false,
-      })
-    };
-    let sl = |out: Option<&Path>| run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&lp), secret_key_path: ps(&sk), key_env: None, password_stdin: false, out_path: out.map(ps), json: false });
+    let sw = |out: Option<&Path>| run_sign_wasm(&SignWasmOptions { wasm_path: ps(&wp), secret_key_path: ps(&sk), out_path: out.map(ps), plugin_name: Some("plug".into()), ..Default::default() });
+    let sl = |out: Option<&Path>| run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&lp), secret_key_path: ps(&sk), out_path: out.map(ps), ..Default::default() });
     std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(sw(None).unwrap_err().contains("0644") && sl(None).unwrap_err().contains("0644"));
     std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -2065,8 +2048,8 @@ fn format_build_summary_json_matches_expected_wire_schema() {
 
   let mixed = BuildSummary {
     outcomes: vec![
-      PluginBuildOutcome::Success(PluginBuildSuccess { id: "alpha".into(), output_path: PathBuf::from("dist/alpha.wasm"), bytes: 1024, duration_ms: 55, signed: true }),
-      PluginBuildOutcome::Success(PluginBuildSuccess { id: "beta".into(), output_path: PathBuf::from("dist/beta.wasm"), bytes: 512, duration_ms: 12, signed: false }),
+      PluginBuildOutcome::Success(PluginBuildSuccess { id: "alpha".into(), output_path: PathBuf::from("dist/alpha.wasm"), bytes: 1024, duration_ms: 55, signed: true, provenance_path: None }),
+      PluginBuildOutcome::Success(PluginBuildSuccess { id: "beta".into(), output_path: PathBuf::from("dist/beta.wasm"), bytes: 512, duration_ms: 12, signed: false, provenance_path: None }),
       PluginBuildOutcome::Failed { id: "gamma".into(), error: BuildError::Message("compile failed: \"missing export\"".into()) },
     ],
   };
@@ -2096,7 +2079,7 @@ fn format_build_summary_json_compact_emits_single_line_ndjson() {
 
   let mixed = BuildSummary {
     outcomes: vec![
-      PluginBuildOutcome::Success(PluginBuildSuccess { id: "alpha".into(), output_path: PathBuf::from("dist/alpha.wasm"), bytes: 256, duration_ms: 9, signed: true }),
+      PluginBuildOutcome::Success(PluginBuildSuccess { id: "alpha".into(), output_path: PathBuf::from("dist/alpha.wasm"), bytes: 256, duration_ms: 9, signed: true, provenance_path: None }),
       PluginBuildOutcome::Failed { id: "beta".into(), error: BuildError::Message("line1\nline2".into()) },
     ],
   };
@@ -2286,7 +2269,7 @@ fn predecrypt_signing_keys_shares_arc_and_multi_plugin_encrypted_cli_build_succe
   let build_out = Command::new(bin).args(["build", "--no-env", "--jobs", "3", "--sign-key", &ps(&enc_sk), &ps(&cfg_path)]).env("CORDIS_KEY_PASSWORD", pw).output().unwrap();
   assert!(build_out.status.success(), "multi-plugin encrypted build failed:\n{}\n{}", String::from_utf8_lossy(&build_out.stdout), String::from_utf8_lossy(&build_out.stderr));
   for name in ["a.wasm", "b.wasm", "c.wasm"] {
-    let verify = run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(dir.join(name)), sig_path: None, trust_keys: vec![ps(&enc_pk)], plugin_name: None, manifest_path: None, json: false });
+    let verify = run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(dir.join(name)), trust_keys: vec![ps(&enc_pk)], ..Default::default() });
     assert!(verify.is_ok(), "expected valid signature on {name}: {verify:?}");
   }
 }

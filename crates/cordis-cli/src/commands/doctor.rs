@@ -67,18 +67,7 @@ fn execute_doctor_fix(
       rt.map_or_else(|| Err(rt_err.unwrap_or("tokio runtime unavailable").to_owned()), |rt| rt.block_on(crate::builder::build_plugin_for_doctor_async(base, &cfg, target, penv)))
     }
     DoctorFixKind::SignPlugin(wasm_path, sign_key_path, plugin_name) => {
-      let opts = SignWasmOptions {
-        wasm_path: wasm_path.to_string_lossy().into_owned(),
-        secret_key_path: sign_key_path.to_string_lossy().into_owned(),
-        key_env: None,
-        password_stdin: false,
-        out_path: None,
-        plugin_name,
-        manifest_path: None,
-        not_before: None,
-        expires_at: None,
-        json: false,
-      };
+      let opts = SignWasmOptions { wasm_path: wasm_path.to_string_lossy().into_owned(), secret_key_path: sign_key_path.to_string_lossy().into_owned(), plugin_name, ..Default::default() };
       run_sign_wasm(&opts).map(|out| format!("signed {} -> {}", out.wasm_path.display(), out.signature_path.display()))
     }
   };

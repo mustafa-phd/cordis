@@ -26,21 +26,10 @@ fn gen_key(dir: &TestProject, pfx: &str, role: KeygenRole, ts: Option<String>, f
   })
 }
 fn sign_w(wasm: &Path, sk: &Path, out: Option<&Path>, name: Option<&str>, man: Option<&Path>) -> Result<cordis_cli::SignWasmOutput, String> {
-  run_sign_wasm(&SignWasmOptions {
-    wasm_path: ps(wasm),
-    secret_key_path: ps(sk),
-    key_env: None,
-    password_stdin: false,
-    out_path: out.map(ps),
-    plugin_name: name.map(str::to_owned),
-    manifest_path: man.map(ps),
-    not_before: None,
-    expires_at: None,
-    json: false,
-  })
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(wasm), secret_key_path: ps(sk), out_path: out.map(ps), plugin_name: name.map(str::to_owned), manifest_path: man.map(ps), ..Default::default() })
 }
 fn verify_w(wasm: &Path, sig: Option<&Path>, ts: &Path, name: Option<&str>, man: Option<&Path>) -> Result<cordis_cli::VerifyWasmOutput, String> {
-  run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(wasm), sig_path: sig.map(ps), trust_keys: vec![ps(ts)], plugin_name: name.map(str::to_owned), manifest_path: man.map(ps), json: false })
+  run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(wasm), sig_path: sig.map(ps), trust_keys: vec![ps(ts)], plugin_name: name.map(str::to_owned), manifest_path: man.map(ps), ..Default::default() })
 }
 fn write_detached(dir: &TestProject, stem: &str, kp: &MlDsa65Keypair, bytes: &[u8], name: &str, sidecar: Option<&WasmPluginManifest>, write_sidecar: bool) -> std::path::PathBuf {
   let wp = dir.write_file(&format!("{stem}.wasm"), bytes);
@@ -101,9 +90,8 @@ fn keygen_role_scoped_trust_bundles_enforce_separation_of_duties() {
       let e = wr.unwrap_err();
       assert!(e.contains("lacks required role") || e.contains("WASM_PLUGIN"), "{e}");
     }
-    run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&ledger_path), secret_key_path: ps(&kg.secret_key_path), key_env: None, password_stdin: false, out_path: Some(ps(&cp_sig)), json: false })
-      .unwrap();
-    let lr = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), sig_path: Some(ps(&cp_sig)), trust_keys: vec![ps(ts_path)], json: false });
+    run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&ledger_path), secret_key_path: ps(&kg.secret_key_path), out_path: Some(ps(&cp_sig)), ..Default::default() }).unwrap();
+    let lr = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), sig_path: Some(ps(&cp_sig)), trust_keys: vec![ps(ts_path)], ..Default::default() });
     if exp_role == KeyRoles::CHECKPOINT {
       assert!(lr.is_ok(), "{lr:?}");
     } else {
@@ -847,21 +835,20 @@ fn signing_commands_parse_json_flag_and_serialize_hex_hashes() {
   assert_eq!(vw_val["digest"], vw.digest.to_hex());
   assert_eq!(vw_val["signer_key_id"], vw.signer_key_id.to_hex());
 
-  let sl =
-    run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&ledger_path), secret_key_path: ps(&op_kg.secret_key_path), key_env: None, password_stdin: false, out_path: None, json: false }).unwrap();
+  let sl = run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&ledger_path), secret_key_path: ps(&op_kg.secret_key_path), ..Default::default() }).unwrap();
   let sl_val = serde_json::to_value(&sl).unwrap();
   assert_eq!(sl_val["entry_count"], 1);
   assert_eq!(sl_val["head_hash"], sl.head_hash.to_hex());
   assert_eq!(sl_val["signer_key_id"], sl.signer_key_id.to_hex());
 
-  let vl_unsigned = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), sig_path: None, trust_keys: vec![], json: false }).unwrap();
+  let vl_unsigned = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), ..Default::default() }).unwrap();
   let vl_unsigned_val = serde_json::to_value(&vl_unsigned).unwrap();
   assert_eq!(vl_unsigned_val["entry_count"], 1);
   assert_eq!(vl_unsigned_val["head_hash"], vl_unsigned.head_hash.to_hex());
   assert!(vl_unsigned_val["signature_path"].is_null());
   assert!(vl_unsigned_val["signer_key_id"].is_null());
 
-  let vl_signed = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), sig_path: None, trust_keys: vec![ps(&op_kg.public_key_path)], json: false }).unwrap();
+  let vl_signed = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), trust_keys: vec![ps(&op_kg.public_key_path)], ..Default::default() }).unwrap();
   let vl_signed_val = serde_json::to_value(&vl_signed).unwrap();
   assert_eq!(vl_signed_val["signer_key_id"], op_kg.key_id.to_hex());
   assert!(vl_signed_val["signature_path"].is_string());
@@ -968,14 +955,11 @@ fn sign_wasm_validity_window_cli_parsing_signing_verification_and_completions() 
   let inv_err = run_sign_wasm(&SignWasmOptions {
     wasm_path: ps(&wasm_path),
     secret_key_path: ps(&kg.secret_key_path),
-    key_env: None,
-    password_stdin: false,
     out_path: Some(ps(&inv_sig)),
     plugin_name: Some("win-cli".into()),
-    manifest_path: None,
     not_before: Some(2_500),
     expires_at: Some(2_000),
-    json: false,
+    ..Default::default()
   })
   .unwrap_err();
   assert!(inv_err.contains("invalid validity window"), "{inv_err}");
@@ -985,14 +969,11 @@ fn sign_wasm_validity_window_cli_parsing_signing_verification_and_completions() 
   let out = run_sign_wasm(&SignWasmOptions {
     wasm_path: ps(&wasm_path),
     secret_key_path: ps(&kg.secret_key_path),
-    key_env: None,
-    password_stdin: false,
     out_path: Some(ps(&sig_path)),
     plugin_name: Some("win-cli".into()),
-    manifest_path: None,
     not_before: Some(1_000),
     expires_at: Some(2_000),
-    json: false,
+    ..Default::default()
   })
   .unwrap();
   assert_eq!((out.not_before, out.expires_at), (Some(1_000), Some(2_000)));

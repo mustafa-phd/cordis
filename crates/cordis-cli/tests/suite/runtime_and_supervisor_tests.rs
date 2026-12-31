@@ -1551,40 +1551,23 @@ async fn integrity_rejects_oversized_and_non_regular_files() {
   let big_wasm = dir.join("big.wasm");
   create_sparse(&big_wasm, (MAX_WASM_FILE_BYTES + 1) as u64);
   assert!(
-    run_sign_wasm(&SignWasmOptions {
-      wasm_path: ps(&big_wasm),
-      secret_key_path: ps(&sk),
-      key_env: None,
-      password_stdin: false,
-      out_path: None,
-      plugin_name: Some("p".into()),
-      manifest_path: None,
-      not_before: None,
-      expires_at: None,
-      json: false
-    })
-    .unwrap_err()
-    .contains("exceeds maximum allowed size")
+    run_sign_wasm(&SignWasmOptions { wasm_path: ps(&big_wasm), secret_key_path: ps(&sk), plugin_name: Some("p".into()), ..Default::default() }).unwrap_err().contains("exceeds maximum allowed size")
   );
   let ok_wasm = dir.write_file("ok.wasm", VALID_COMPONENT_WASM);
   let big_sig = dir.join("big.sig");
   create_sparse(&big_sig, (MAX_SIGNATURE_FILE_BYTES + 1) as u64);
   assert!(
-    run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&ok_wasm), sig_path: Some(ps(&big_sig)), trust_keys: vec![ps(&pk)], plugin_name: None, manifest_path: None, json: false })
+    run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&ok_wasm), sig_path: Some(ps(&big_sig)), trust_keys: vec![ps(&pk)], ..Default::default() })
       .unwrap_err()
       .contains("exceeds maximum allowed size")
   );
   let big_ledger = dir.join("big.ledger");
   create_sparse(&big_ledger, (MAX_LEDGER_FILE_BYTES + 1) as u64);
-  assert!(
-    run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&big_ledger), secret_key_path: ps(&sk), key_env: None, password_stdin: false, out_path: None, json: false })
-      .unwrap_err()
-      .contains("exceeds maximum allowed size")
-  );
-  assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&big_ledger), sig_path: None, trust_keys: vec![], json: false }).unwrap_err().contains("exceeds maximum allowed size"));
+  assert!(run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&big_ledger), secret_key_path: ps(&sk), ..Default::default() }).unwrap_err().contains("exceeds maximum allowed size"));
+  assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&big_ledger), ..Default::default() }).unwrap_err().contains("exceeds maximum allowed size"));
   let valid_ledger = dir.write_file("ok.ledger", IntegrityLedger::new().to_postcard().unwrap());
   assert!(
-    run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&valid_ledger), sig_path: Some(ps(&big_sig)), trust_keys: vec![ps(&pk)], json: false })
+    run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&valid_ledger), sig_path: Some(ps(&big_sig)), trust_keys: vec![ps(&pk)], ..Default::default() })
       .unwrap_err()
       .contains("exceeds maximum allowed size")
   );
@@ -1983,7 +1966,7 @@ async fn group_duplicate_provider_against_active_or_restarting_owner_fails_immed
   group.settle().await.unwrap();
   group.reconcile(vec![dup_decl("p1"), dup_decl("p2")]).unwrap();
   let active_err = tokio::time::timeout(Duration::from_secs(5), group.settle()).await.expect("active dup must not block").unwrap_err().to_string();
-  assert!(active_err.contains("has been registered at"), "expected AlreadyRegistered error, got: {active_err}");
+  assert!(active_err.contains("contended demo:dup"), "expected contended provider error, got: {active_err}");
 
   let restart_decl = |id: &str| cfg_val!({ "id": ConfigValue::String(id.into()), "name": "restarting-provider" });
   group.reconcile(vec![restart_decl("r1")]).unwrap();
@@ -1996,10 +1979,10 @@ async fn group_duplicate_provider_against_active_or_restarting_owner_fails_immed
   group.reconcile(vec![restart_decl("r1"), restart_decl("r2")]).unwrap();
   let r2 = group.child("r2").expect("r2 spawned");
   let restart_err = tokio::time::timeout(Duration::from_secs(5), r2.await_active()).await.expect("restarting dup must not block").unwrap_err().to_string();
-  assert!(restart_err.contains("has been registered at"), "expected AlreadyRegistered error, got: {restart_err}");
+  assert!(restart_err.contains("contended demo:restarting"), "expected contended provider error, got: {restart_err}");
   restart_release.notify_one();
   let settle_err = tokio::time::timeout(Duration::from_secs(5), group.settle()).await.expect("settle after release").unwrap_err().to_string();
-  assert!(settle_err.contains("has been registered at"), "expected AlreadyRegistered error, got: {settle_err}");
+  assert!(settle_err.contains("contended demo:restarting"), "expected contended provider error, got: {settle_err}");
   group.dispose().await;
 }
 

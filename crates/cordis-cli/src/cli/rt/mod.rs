@@ -75,7 +75,16 @@ impl Parsed {
     let target = validate_wasm_build_target(self.opt("target").unwrap_or(DEFAULT_WASM_BUILD_TARGET)).map_err(|e| syn(c, e))?.to_owned();
     let world = self.opt("world").map(|w| validate_wit_world(w).map(str::to_string).map_err(|e| syn(c, e))).transpose()?;
     let jobs = self.opt("jobs").map(|j| posint(c, "jobs", j)).transpose()?;
-    Ok(BuildRunOptions { target, world, release: self.fl("release"), jobs, sign_key: self.sopt("sign-key") })
+    Ok(BuildRunOptions {
+      target,
+      world,
+      release: self.fl("release"),
+      jobs,
+      sign_key: self.sopt("sign-key"),
+      provenance: self.fl("provenance"),
+      builder_id: self.sopt("builder-id"),
+      build_type: self.sopt("build-type"),
+    })
   }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,7 +244,7 @@ impl KeyAction {
     }
   }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SignWasmOptions {
   pub wasm_path: String,
   pub secret_key_path: String,
@@ -246,6 +255,10 @@ pub struct SignWasmOptions {
   pub manifest_path: Option<String>,
   pub not_before: Option<u64>,
   pub expires_at: Option<u64>,
+  pub provenance: bool,
+  pub provenance_out: Option<String>,
+  pub builder_id: Option<String>,
+  pub build_type: Option<String>,
   pub json: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,13 +269,18 @@ pub struct InspectOptions {
   pub manifest_path: Option<String>,
   pub check_link: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SignLedgerOptions {
   pub ledger_path: String,
   pub secret_key_path: String,
   pub key_env: Option<String>,
   pub password_stdin: bool,
   pub out_path: Option<String>,
+  pub origin: Option<String>,
+  pub witness_keys: Vec<String>,
+  pub witness_names: Vec<String>,
+  pub witness_store: Option<String>,
+  pub tile_dir: Option<String>,
   pub json: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,20 +370,28 @@ impl TrustAction {
     }
   }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerifyLedgerOptions {
   pub ledger_path: String,
   pub sig_path: Option<String>,
   pub trust_keys: Vec<String>,
+  pub origin: Option<String>,
+  pub min_witnesses: usize,
+  pub witness_trust_keys: Vec<String>,
+  pub max_witness_skew: Option<u64>,
+  pub tile_dir: Option<String>,
   pub json: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerifyWasmOptions {
   pub wasm_path: String,
   pub sig_path: Option<String>,
   pub trust_keys: Vec<String>,
   pub plugin_name: Option<String>,
   pub manifest_path: Option<String>,
+  pub provenance_path: Option<String>,
+  pub builder_id: Option<String>,
+  pub build_type: Option<String>,
   pub json: bool,
 }
 impl Default for DevOptions {
@@ -664,6 +690,8 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       if let (Some(nb), Some(exp)) = (not_before, expires_at) {
         ensure(nb <= exp, || syn(c, format!("invalid validity window: `--not-before` ({nb}) cannot exceed `--expires-at` ({exp})")))?;
       }
+      let provenance_out = p.sopt("provenance-out");
+      let provenance = p.fl("provenance") || provenance_out.is_some();
       Ok(CliAction::SignWasm(SignWasmOptions {
         wasm_path,
         secret_key_path,
@@ -674,6 +702,10 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         manifest_path: p.sopt("manifest"),
         not_before,
         expires_at,
+        provenance,
+        provenance_out,
+        builder_id: p.sopt("builder-id"),
+        build_type: p.sopt("build-type"),
         json: p.fl("json"),
       }))
     }
@@ -686,14 +718,40 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       let (secret_key_path, key_env) = req_signing_key()?;
       let password_stdin = p.fl("password-stdin");
       ensure(!(secret_key_path == "-" && password_stdin), || syn(c, "cannot use `--key -` and `--password-stdin` together"))?;
-      Ok(CliAction::SignLedger(SignLedgerOptions { ledger_path, secret_key_path, key_env, password_stdin, out_path: p.sopt("out"), json: p.fl("json") }))
+      let witness_keys = p.list("witness-key");
+      let witness_names = p.list("witness-name");
+      let witness_store = p.sopt("witness-store");
+      ensure(witness_names.is_empty() || witness_names.len() == witness_keys.len(), || syn(c, "`--witness-name` count must match `--witness-key` count"))?;
+      ensure(witness_store.is_none() || !witness_keys.is_empty(), || syn(c, "`--witness-store` requires at least one `--witness-key <path>`"))?;
+      Ok(CliAction::SignLedger(SignLedgerOptions {
+        ledger_path,
+        secret_key_path,
+        key_env,
+        password_stdin,
+        out_path: p.sopt("out"),
+        origin: p.sopt("origin"),
+        witness_keys,
+        witness_names,
+        witness_store,
+        tile_dir: p.sopt("tile-dir"),
+        json: p.fl("json"),
+      }))
     }
-    "verify-ledger" => Ok(CliAction::VerifyLedger(VerifyLedgerOptions {
-      ledger_path: p.req(c, 0, "missing required <ledger> path")?,
-      sig_path: p.sopt("sig"),
-      trust_keys: p.trust_keys(Vec::new()),
-      json: p.fl("json"),
-    })),
+    "verify-ledger" => {
+      let min_witnesses = p.opt("min-witnesses").map_or(Ok(0), |raw| raw.trim().parse::<usize>().map_err(|_| syn(c, format!("invalid integer `{raw}` for `--min-witnesses`"))))?;
+      let max_witness_skew = p.opt("max-witness-skew").map(|raw| raw.trim().parse::<u64>().map_err(|_| syn(c, format!("invalid integer `{raw}` for `--max-witness-skew`")))).transpose()?;
+      Ok(CliAction::VerifyLedger(VerifyLedgerOptions {
+        ledger_path: p.req(c, 0, "missing required <ledger> path")?,
+        sig_path: p.sopt("sig"),
+        trust_keys: p.trust_keys(Vec::new()),
+        origin: p.sopt("origin"),
+        min_witnesses,
+        witness_trust_keys: p.list("witness-trust-key"),
+        max_witness_skew,
+        tile_dir: p.sopt("tile-dir"),
+        json: p.fl("json"),
+      }))
+    }
     "verify-wasm" => {
       let wasm_path = p.req(c, 0, "missing required <wasm> path")?;
       Ok(CliAction::VerifyWasm(VerifyWasmOptions {
@@ -702,6 +760,9 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         trust_keys: p.trust_keys(Vec::new()),
         plugin_name: p.sopt("plugin-name"),
         manifest_path: p.sopt("manifest"),
+        provenance_path: p.sopt("provenance"),
+        builder_id: p.sopt("builder-id"),
+        build_type: p.sopt("build-type"),
         json: p.fl("json"),
       }))
     }
