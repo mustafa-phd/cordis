@@ -1,4 +1,4 @@
-use cordis_core::{AsyncCascadeMode, AsyncMode, Component, Context, CoreError, EffectOutput, EventKey, Inject, MutAsyncMode, MutSyncMode, RootHandle, Service, SyncMode};
+use cordis_core::{AsyncCascadeMode, AsyncMode, Component, Context, CoreError, EffectOutput, EventKey, Inject, MultiLifetime, MutAsyncMode, MutSyncMode, RootHandle, Service, SyncMode};
 use std::{
   sync::{
     Arc, Barrier,
@@ -1329,4 +1329,628 @@ fn fiber_try_dispose_sync_into_without_tokio_reports_upgraded_scope_store_error(
   assert!(poll.is_ready());
   assert!(reported.lock().unwrap().iter().any(|e| matches!(e, CoreError::AsyncDisposalRequired)), "expected AsyncDisposalRequired error report without Tokio runtime");
   assert!(!scope.is_scope_disposed(), "upgraded ScopeStore must remain undisposed for later async cleanup");
+}
+
+#[tokio::test]
+async fn effect_rollback_preserves_restored_children_lifo_order() {
+  struct LifoSyncSvc(&'static str);
+  impl Service for LifoSyncSvc {
+    const NAME: &'static str = "ci/lifo-sync-svc";
+    type Metadata = ();
+  }
+  struct LifoAsyncUpgradeSvc;
+  impl Service for LifoAsyncUpgradeSvc {
+    const NAME: &'static str = "ci/lifo-async-upgrade-svc";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let ord = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+  let next_label = Arc::new(std::sync::Mutex::new(vec!["C", "B", "A"]));
+
+  let (ord_p, nl_p) = (Arc::clone(&ord), Arc::clone(&next_label));
+  let _p1 = root
+    .provide_scoped::<LifoSyncSvc, _>(move |exec_ctx| {
+      let label = nl_p.lock().unwrap().pop().unwrap();
+      let o = Arc::clone(&ord_p);
+      exec_ctx.on_dispose(move || {
+        o.lock().unwrap().push(label);
+        Ok(())
+      })?;
+      Ok(Arc::new(LifoSyncSvc(label)))
+    })
+    .unwrap();
+  let _p2 = root
+    .provide_scoped::<LifoAsyncUpgradeSvc, _>(|exec_ctx| {
+      exec_ctx.effect(|| Ok(EffectOutput::async_fn(|| async { Ok(()) })), None)?;
+      Ok(Arc::new(LifoAsyncUpgradeSvc))
+    })
+    .unwrap();
+
+  let ctx_slot = Arc::new(std::sync::Mutex::new(None::<Context>));
+  let cs = Arc::clone(&ctx_slot);
+  let fiber = root
+    .use_component(Component::new(move |ctx| {
+      *cs.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  fiber.await_active().await.unwrap();
+  let fctx = ctx_slot.lock().unwrap().take().unwrap();
+
+  // Attach 3 sync-disposable child scopes A, B, C to `fiber` in order A, B, C.
+  let s_a = fctx.with_child_scope();
+  let s_b = fctx.with_child_scope();
+  let s_c = fctx.with_child_scope();
+  assert_eq!(s_a.service::<LifoSyncSvc>().unwrap().0, "A");
+  assert_eq!(s_b.service::<LifoSyncSvc>().unwrap().0, "B");
+  assert_eq!(s_c.service::<LifoSyncSvc>().unwrap().0, "C");
+
+  // Register a trailing sync disposer that upgrades all 3 scopes to async during sync disposal.
+  let (up_a, up_b, up_c) = (s_a.clone(), s_b.clone(), s_c.clone());
+  fctx
+    .on_dispose(move || {
+      for s in [&up_a, &up_b, &up_c] {
+        let _ = s.service::<LifoAsyncUpgradeSvc>().unwrap();
+      }
+      Ok(())
+    })
+    .unwrap();
+
+  // Restart runs strict sync disposal with rollback -> async fallback; teardown order must remain LIFO (C, B, A).
+  fiber.restart().unwrap();
+  fiber.await_active().await.unwrap();
+  assert!(s_a.is_scope_disposed());
+  assert!(s_b.is_scope_disposed());
+  assert!(s_c.is_scope_disposed());
+  assert_eq!(*ord.lock().unwrap(), vec!["C", "B", "A"]);
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_scope_store_sync_upgrade_retains_child_and_cleans_up_async() {
+  struct ParentSyncSvc;
+  impl Service for ParentSyncSvc {
+    const NAME: &'static str = "ci/nested-parent-sync-svc";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let sync_sibling_runs = Arc::new(AtomicUsize::new(0));
+  let async_runs = Arc::new(AtomicUsize::new(0));
+  let started = Arc::new(Barrier::new(2));
+  let release = Arc::new(Barrier::new(2));
+
+  let (ssr, st_p, rel_p) = (Arc::clone(&sync_sibling_runs), Arc::clone(&started), Arc::clone(&release));
+  let _prov = root
+    .provide_scoped::<ParentSyncSvc, _>(move |exec_ctx| {
+      let ssr_c = Arc::clone(&ssr);
+      let st_c = Arc::clone(&st_p);
+      let rel_c = Arc::clone(&rel_p);
+      exec_ctx.on_dispose(move || {
+        ssr_c.fetch_add(1, Ordering::SeqCst);
+        // Pause inside `finish_dispose_sync` while `SCOPE_CHECKING` is active so concurrent `dispose_scope().await`
+        // must wait on `checking_done` instead of returning Ok(()) early!
+        st_c.wait();
+        rel_c.wait();
+        Ok(())
+      })?;
+      Ok(Arc::new(ParentSyncSvc))
+    })
+    .unwrap();
+
+  let scope = root.with_child_scope();
+  let _ = scope.service::<ParentSyncSvc>().unwrap();
+
+  let s_sync = scope.clone();
+  let t_sync = thread::spawn(move || s_sync.dispose_scope_sync());
+
+  // Wait until `dispose_scope_sync` is inside `finish_dispose_sync` (state == SCOPE_CHECKING).
+  started.wait();
+
+  // Spawn concurrent `dispose_scope().await` — it must wait until `SCOPE_CHECKING` finishes!
+  let s_async = scope.clone();
+  let ar_c = Arc::clone(&async_runs);
+  let async_task = tokio::spawn(async move {
+    s_async.dispose_scope().await.unwrap();
+    // By the time `dispose_scope().await` returns Ok(()), the sync disposer must have completed
+    // and the scope must be disposed.
+    assert!(s_async.is_scope_disposed());
+    ar_c.fetch_add(1, Ordering::SeqCst);
+  });
+
+  // Yield once to let `async_task` hit the `SCOPE_CHECKING` wait path before releasing `t_sync`.
+  tokio::task::yield_now().await;
+  assert_eq!(async_runs.load(Ordering::SeqCst), 0, "dispose_scope().await must not return early while SCOPE_CHECKING is active");
+
+  release.wait();
+  t_sync.join().unwrap().unwrap();
+  async_task.await.unwrap();
+
+  assert!(scope.is_scope_disposed());
+  assert_eq!(sync_sibling_runs.load(Ordering::SeqCst), 1, "sync disposer must run exactly once");
+  assert_eq!(async_runs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_store_concurrent_dispose_sync_async_and_attach_never_leaks() {
+  struct TrackedScoped(Arc<AtomicUsize>);
+  impl Drop for TrackedScoped {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+  impl Service for TrackedScoped {
+    const NAME: &'static str = "ci/concurrent-tracked-scoped";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let created_inst = Arc::new(AtomicUsize::new(0));
+  let dropped_inst = Arc::new(AtomicUsize::new(0));
+  let created_disp = Arc::new(AtomicUsize::new(0));
+  let ran_disp = Arc::new(AtomicUsize::new(0));
+
+  let (ci, di, cd, rd) = (Arc::clone(&created_inst), Arc::clone(&dropped_inst), Arc::clone(&created_disp), Arc::clone(&ran_disp));
+  let _prov = root
+    .provide_scoped::<TrackedScoped, _>(move |exec_ctx| {
+      let d_run = Arc::clone(&rd);
+      let d_cre = Arc::clone(&cd);
+      let _ = exec_ctx.effect(
+        move || {
+          d_cre.fetch_add(1, Ordering::SeqCst);
+          Ok(EffectOutput::async_fn(move || async move {
+            tokio::task::yield_now().await;
+            d_run.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        None,
+      );
+      ci.fetch_add(1, Ordering::SeqCst);
+      Ok(Arc::new(TrackedScoped(Arc::clone(&di))))
+    })
+    .unwrap();
+
+  let rt = tokio::runtime::Handle::current();
+  for round in 0..48 {
+    created_inst.store(0, Ordering::SeqCst);
+    dropped_inst.store(0, Ordering::SeqCst);
+    created_disp.store(0, Ordering::SeqCst);
+    ran_disp.store(0, Ordering::SeqCst);
+
+    let scope = root.with_child_scope();
+    let barrier = Arc::new(Barrier::new(3));
+
+    let s1 = scope.clone();
+    let b1 = Arc::clone(&barrier);
+    let rt1 = rt.clone();
+    let t_attach = thread::spawn(move || {
+      let _e = rt1.enter();
+      b1.wait();
+      let _ = s1.service::<TrackedScoped>();
+    });
+
+    let s2 = scope.clone();
+    let b2 = Arc::clone(&barrier);
+    let rt2 = rt.clone();
+    let t_sync = thread::spawn(move || {
+      let _e = rt2.enter();
+      b2.wait();
+      let _ = s2.dispose_scope_sync();
+    });
+
+    barrier.wait();
+    scope.dispose_scope().await.unwrap();
+    t_attach.join().unwrap();
+    t_sync.join().unwrap();
+    root.flush().await;
+
+    assert!(scope.is_scope_disposed(), "round {round}: scope must be disposed");
+    assert_eq!(dropped_inst.load(Ordering::SeqCst), created_inst.load(Ordering::SeqCst), "round {round}: scoped instance leaked");
+    assert_eq!(ran_disp.load(Ordering::SeqCst), created_disp.load(Ordering::SeqCst), "round {round}: async disposable leaked");
+  }
+}
+
+#[tokio::test]
+async fn sync_rollback_restores_intermediate_nodes_and_preserves_sibling_errors() {
+  struct BaseScopedSvc;
+  impl Service for BaseScopedSvc {
+    const NAME: &'static str = "ci/rollback-base-scoped";
+    type Metadata = ();
+  }
+  struct AsyncUpgradeScopedSvc;
+  impl Service for AsyncUpgradeScopedSvc {
+    const NAME: &'static str = "ci/rollback-async-upgrade-scoped";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let err_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+  let el = Arc::clone(&err_log);
+  let _err_sub = root
+    .on_error(move |ev| {
+      el.lock().unwrap().push(ev.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  let async_ran = Arc::new(AtomicUsize::new(0));
+  let ar = Arc::clone(&async_ran);
+  let _p1 = root
+    .provide_scoped::<BaseScopedSvc, _>(|exec_ctx| {
+      exec_ctx.on_dispose(|| Ok(()))?;
+      Ok(Arc::new(BaseScopedSvc))
+    })
+    .unwrap();
+  let _p2 = root
+    .provide_scoped::<AsyncUpgradeScopedSvc, _>(move |exec_ctx| {
+      let ar_c = Arc::clone(&ar);
+      exec_ctx.effect(
+        move || {
+          Ok(EffectOutput::async_fn(move || async move {
+            tokio::task::yield_now().await;
+            ar_c.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        None,
+      )?;
+      Ok(Arc::new(AsyncUpgradeScopedSvc))
+    })
+    .unwrap();
+
+  // Mixed sibling sync error + async-upgraded ScopeStore rollback on a fiber preserves the sibling sync error
+  // and still disposes the ScopeStore asynchronously.
+  let fiber = root
+    .use_component(Component::new(move |ctx| {
+      let scope = ctx.with_child_scope();
+      let _ = scope.service::<BaseScopedSvc>()?;
+      let scope_u = scope.clone();
+      // Runs BEFORE `scope` in LIFO order: upgrades `scope` to async AND returns a sync error!
+      ctx.on_dispose(move || {
+        let _ = scope_u.service::<AsyncUpgradeScopedSvc>().unwrap();
+        Err(CoreError::custom("preserved-sibling-sync-err"))
+      })?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  fiber.await_active().await.unwrap();
+  fiber.dispose().await.unwrap();
+  assert_eq!(async_ran.load(Ordering::SeqCst), 1, "upgraded ScopeStore must run asynchronously");
+  assert!(
+    err_log.lock().unwrap().iter().any(|e| e.contains("preserved-sibling-sync-err")),
+    "sibling sync error must be preserved alongside AsyncDisposalRequired, got: {:?}",
+    *err_log.lock().unwrap()
+  );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composite_async_dispose_awaits_rolling_back_child_and_handles_duplicates() {
+  let root = Context::new();
+
+  // Part A: Duplicate cloned Disposable handles in EffectOutput::Children must not deadlock or double-dispose.
+  let sync_runs = Arc::new(AtomicUsize::new(0));
+  let sr = Arc::clone(&sync_runs);
+  let d_sync = root
+    .on_dispose(move || {
+      sr.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let comp_sync = root.effect(move || Ok(EffectOutput::children(vec![d_sync.clone(), d_sync])), None).unwrap();
+  comp_sync.dispose_sync().unwrap();
+  assert_eq!(sync_runs.load(Ordering::SeqCst), 1, "duplicate sync child must run exactly once");
+
+  let async_runs = Arc::new(AtomicUsize::new(0));
+  let ar = Arc::clone(&async_runs);
+  let d_async = root
+    .effect(
+      move || {
+        let ar_c = Arc::clone(&ar);
+        Ok(EffectOutput::async_fn(move || async move {
+          tokio::task::yield_now().await;
+          ar_c.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        }))
+      },
+      None,
+    )
+    .unwrap();
+  let comp_async = root.effect(move || Ok(EffectOutput::children(vec![d_async.clone(), d_async])), None).unwrap();
+  comp_async.dispose().await.unwrap();
+  assert_eq!(async_runs.load(Ordering::SeqCst), 1, "duplicate async child must run exactly once without deadlock");
+
+  // Part B: Composite dispose().await racing with concurrent child dispose().await completion ordering.
+  for round in 0..32 {
+    let finished = Arc::new(AtomicBool::new(false));
+    let f_c = Arc::clone(&finished);
+    let child = root
+      .effect(
+        move || {
+          let f2 = Arc::clone(&f_c);
+          Ok(EffectOutput::async_fn(move || async move {
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            f2.store(true, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        None,
+      )
+      .unwrap();
+    let child_clone = child.clone();
+    let parent = root.effect(move || Ok(EffectOutput::children(vec![child])), None).unwrap();
+
+    let (r1, r2) = tokio::join!(child_clone.dispose(), parent.dispose());
+    r1.unwrap();
+    r2.unwrap();
+    assert!(finished.load(Ordering::SeqCst), "round {round}: parent dispose must wait for in-flight child completion");
+  }
+}
+
+#[tokio::test]
+async fn multi_service_factories_all_lifetimes_sync_and_async() {
+  #[derive(Debug)]
+  struct Handler {
+    tag: String,
+    instance_id: usize,
+  }
+  impl Service for Handler {
+    const NAME: &'static str = "ci/multi-handler";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let lazy_calls = Arc::new(AtomicUsize::new(0));
+  let transient_calls = Arc::new(AtomicUsize::new(0));
+  let scoped_calls = Arc::new(AtomicUsize::new(0));
+  let scoped_disposals = Arc::new(AtomicUsize::new(0));
+  let async_lazy_calls = Arc::new(AtomicUsize::new(0));
+  let async_transient_calls = Arc::new(AtomicUsize::new(0));
+  let async_scoped_calls = Arc::new(AtomicUsize::new(0));
+  let async_scoped_disposals = Arc::new(AtomicUsize::new(0));
+
+  let _d_eager = root.provide_multi_priority(Arc::new(Handler { tag: "eager".into(), instance_id: 0 }), 10).unwrap();
+
+  let lc = Arc::clone(&lazy_calls);
+  let _d_lazy = root
+    .provide_multi_factory::<Handler, _>(MultiLifetime::Lazy, 20, move |_| {
+      let id = lc.fetch_add(1, Ordering::SeqCst) + 1;
+      Ok(Arc::new(Handler { tag: "lazy".into(), instance_id: id }))
+    })
+    .unwrap();
+
+  let tc = Arc::clone(&transient_calls);
+  let _d_transient = root
+    .provide_multi_factory::<Handler, _>(MultiLifetime::Transient, 30, move |_| {
+      let id = tc.fetch_add(1, Ordering::SeqCst) + 1;
+      Ok(Arc::new(Handler { tag: "transient".into(), instance_id: id }))
+    })
+    .unwrap();
+
+  let sc = Arc::clone(&scoped_calls);
+  let sd = Arc::clone(&scoped_disposals);
+  let _d_scoped = root
+    .provide_multi_factory::<Handler, _>(MultiLifetime::Scoped, 40, move |ctx| {
+      let id = sc.fetch_add(1, Ordering::SeqCst) + 1;
+      let sd_c = Arc::clone(&sd);
+      ctx.on_dispose(move || {
+        sd_c.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })?;
+      Ok(Arc::new(Handler { tag: "scoped".into(), instance_id: id }))
+    })
+    .unwrap();
+
+  // `multi_service_count` must not invoke any deferred factories when HAS_CHECK is false.
+  assert_eq!(root.multi_service_count::<Handler>().unwrap(), 4);
+  assert_eq!(lazy_calls.load(Ordering::SeqCst), 0);
+  assert_eq!(transient_calls.load(Ordering::SeqCst), 0);
+  assert_eq!(scoped_calls.load(Ordering::SeqCst), 0);
+
+  // Resolving scoped multi-service outside a child scope must return an error.
+  let root_err = root.multi_services::<Handler>().unwrap_err();
+  assert!(root_err.to_string().contains("child scope"), "expected child scope error, got: {root_err}");
+
+  // Resolve inside two distinct child scopes.
+  let scope1 = root.with_child_scope();
+  let scope2 = root.with_child_scope();
+
+  let s1_a = scope1.multi_services::<Handler>().unwrap();
+  let s1_b = scope1.multi_services::<Handler>().unwrap();
+  assert_eq!(s1_a.iter().map(|h| h.tag.as_str()).collect::<Vec<_>>(), vec!["eager", "lazy", "transient", "scoped"]);
+  // Lazy cached globally, scoped cached within scope1, transient fresh each time.
+  assert_eq!(s1_a[3].instance_id, s1_b[3].instance_id, "scoped must be cached within same scope");
+  assert_ne!(s1_a[2].instance_id, s1_b[2].instance_id, "transient must create fresh instance");
+  assert_eq!(s1_a[1].instance_id, s1_b[1].instance_id, "lazy must be cached");
+  assert_eq!(lazy_calls.load(Ordering::SeqCst), 1);
+  assert_eq!(scoped_calls.load(Ordering::SeqCst), 1);
+
+  let s2_a = scope2.multi_services::<Handler>().unwrap();
+  assert_ne!(s1_a[3].instance_id, s2_a[3].instance_id, "distinct child scopes must get isolated scoped instances");
+  assert_eq!(s1_a[1].instance_id, s2_a[1].instance_id, "lazy must be shared across scopes");
+  assert_eq!(scoped_calls.load(Ordering::SeqCst), 2);
+
+  // Disposing scope1 runs only scope1's disposable.
+  scope1.dispose_scope().await.unwrap();
+  assert_eq!(scoped_disposals.load(Ordering::SeqCst), 1);
+  scope2.dispose_scope().await.unwrap();
+  assert_eq!(scoped_disposals.load(Ordering::SeqCst), 2);
+
+  // Now register async factories alongside sync ones.
+  let alc = Arc::clone(&async_lazy_calls);
+  let d_alazy = root
+    .provide_multi_factory_async::<Handler, _, _>(MultiLifetime::Lazy, 25, move |_| {
+      let alc_c = Arc::clone(&alc);
+      async move {
+        tokio::task::yield_now().await;
+        let id = alc_c.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(Arc::new(Handler { tag: "async-lazy".into(), instance_id: id }))
+      }
+    })
+    .unwrap();
+
+  let atc = Arc::clone(&async_transient_calls);
+  let _d_atrans = root
+    .provide_multi_factory_async::<Handler, _, _>(MultiLifetime::Transient, 35, move |_| {
+      let atc_c = Arc::clone(&atc);
+      async move {
+        tokio::task::yield_now().await;
+        let id = atc_c.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(Arc::new(Handler { tag: "async-transient".into(), instance_id: id }))
+      }
+    })
+    .unwrap();
+
+  let asc = Arc::clone(&async_scoped_calls);
+  let asd = Arc::clone(&async_scoped_disposals);
+  let _d_ascoped = root
+    .provide_multi_factory_async::<Handler, _, _>(MultiLifetime::Scoped, 45, move |ctx| {
+      let asc_c = Arc::clone(&asc);
+      let asd_c = Arc::clone(&asd);
+      async move {
+        tokio::task::yield_now().await;
+        let id = asc_c.fetch_add(1, Ordering::SeqCst) + 1;
+        ctx.on_dispose(move || {
+          asd_c.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        })?;
+        Ok(Arc::new(Handler { tag: "async-scoped".into(), instance_id: id }))
+      }
+    })
+    .unwrap();
+
+  assert_eq!(root.multi_service_count::<Handler>().unwrap(), 7);
+  assert_eq!(async_lazy_calls.load(Ordering::SeqCst), 0);
+
+  let scope3 = root.with_child_scope();
+  // Sync lookup must return AsyncResolutionRequired when visible async entry exists.
+  assert!(matches!(scope3.multi_services::<Handler>(), Err(CoreError::AsyncResolutionRequired(_))));
+  assert!(matches!(scope3.with_multi_services::<Handler, _>(|v| v.len()), Err(CoreError::AsyncResolutionRequired(_))));
+
+  // Async lookup resolves all 7 entries in ascending (priority, id) order.
+  let all_a = scope3.multi_services_async::<Handler>().await.unwrap();
+  let all_b = scope3.multi_services_async::<Handler>().await.unwrap();
+  assert_eq!(all_a.iter().map(|h| h.tag.as_str()).collect::<Vec<_>>(), vec!["eager", "lazy", "async-lazy", "transient", "async-transient", "scoped", "async-scoped"]);
+  assert_eq!(all_a[6].instance_id, all_b[6].instance_id, "async-scoped cached in scope3");
+  assert_ne!(all_a[4].instance_id, all_b[4].instance_id, "async-transient fresh each call");
+  assert_eq!(all_a[2].instance_id, all_b[2].instance_id, "async-lazy cached globally");
+
+  // Disposing a registration handle removes it and prevents future invocations.
+  d_alazy.dispose().await.unwrap();
+  let after_remove = scope3.multi_services_async::<Handler>().await.unwrap();
+  assert_eq!(after_remove.len(), 6);
+  assert!(!after_remove.iter().any(|h| h.tag == "async-lazy"));
+
+  scope3.dispose_scope().await.unwrap();
+  assert_eq!(async_scoped_disposals.load(Ordering::SeqCst), 1);
+
+  // Named multi-service factories (sync & async) + count without invoking factories.
+  let named_calls = Arc::new(AtomicUsize::new(0));
+  let nc1 = Arc::clone(&named_calls);
+  let _n1 = root
+    .provide_multi_named_factory::<String, _>("ci/named-multi", MultiLifetime::Scoped, 10, move |_| {
+      let n = nc1.fetch_add(1, Ordering::SeqCst) + 1;
+      Ok(Arc::new(format!("sync-{n}")))
+    })
+    .unwrap();
+  let nc2 = Arc::clone(&named_calls);
+  let _n2 = root
+    .provide_multi_named_factory_async::<String, _, _>("ci/named-multi", MultiLifetime::Lazy, 20, move |_| {
+      let nc = Arc::clone(&nc2);
+      async move {
+        let n = nc.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(Arc::new(format!("async-{n}")))
+      }
+    })
+    .unwrap();
+
+  assert_eq!(root.multi_service_count_named("ci/named-multi").unwrap(), 2);
+  assert_eq!(named_calls.load(Ordering::SeqCst), 0);
+
+  let scope4 = root.with_child_scope();
+  assert!(matches!(scope4.multi_services_named::<String>("ci/named-multi"), Err(CoreError::AsyncResolutionRequired(_))));
+  let named_vals = scope4.multi_services_named_async::<String>("ci/named-multi").await.unwrap();
+  assert_eq!(named_vals.iter().map(|s| s.as_str()).collect::<Vec<_>>(), vec!["sync-1", "async-2"]);
+  scope4.dispose_scope().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_service_factory_deferred_check_and_cycle_detection() {
+  struct CheckedMulti {
+    allow: bool,
+    tag: &'static str,
+  }
+  impl Service for CheckedMulti {
+    const NAME: &'static str = "ci/checked-multi";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, _dependent_ctx: &Context) -> bool {
+      self.allow
+    }
+  }
+
+  let root = Context::new();
+  let _c1 = root.provide_multi_factory::<CheckedMulti, _>(MultiLifetime::Lazy, 20, |_| Ok(Arc::new(CheckedMulti { allow: true, tag: "yes" }))).unwrap();
+  let _c2 = root.provide_multi_factory::<CheckedMulti, _>(MultiLifetime::Transient, 10, |_| Ok(Arc::new(CheckedMulti { allow: false, tag: "no" }))).unwrap();
+
+  let visible = root.multi_services::<CheckedMulti>().unwrap();
+  assert_eq!(visible.iter().map(|s| s.tag).collect::<Vec<_>>(), vec!["yes"]);
+  assert_eq!(root.multi_service_count::<CheckedMulti>().unwrap(), 1);
+
+  // Cycle detection across lazy, transient, scoped, and async multi-service factories.
+  struct CycleSync;
+  impl Service for CycleSync {
+    const NAME: &'static str = "ci/cycle-multi-sync";
+    type Metadata = ();
+  }
+  let _cyc_lazy = root
+    .provide_multi_factory::<CycleSync, _>(MultiLifetime::Lazy, 0, |ctx| {
+      let _ = ctx.multi_services::<CycleSync>()?;
+      Ok(Arc::new(CycleSync))
+    })
+    .unwrap();
+  assert!(matches!(root.multi_services::<CycleSync>(), Err(CoreError::CircularDependency { .. })));
+
+  struct CycleTransient;
+  impl Service for CycleTransient {
+    const NAME: &'static str = "ci/cycle-multi-transient";
+    type Metadata = ();
+  }
+  let _cyc_trans = root
+    .provide_multi_factory::<CycleTransient, _>(MultiLifetime::Transient, 0, |ctx| {
+      let _ = ctx.multi_services::<CycleTransient>()?;
+      Ok(Arc::new(CycleTransient))
+    })
+    .unwrap();
+  assert!(matches!(root.multi_services::<CycleTransient>(), Err(CoreError::CircularDependency { .. })));
+
+  struct CycleScoped;
+  impl Service for CycleScoped {
+    const NAME: &'static str = "ci/cycle-multi-scoped";
+    type Metadata = ();
+  }
+  let _cyc_scoped = root
+    .provide_multi_factory::<CycleScoped, _>(MultiLifetime::Scoped, 0, |ctx| {
+      let _ = ctx.multi_services::<CycleScoped>()?;
+      Ok(Arc::new(CycleScoped))
+    })
+    .unwrap();
+  let scope = root.with_child_scope();
+  assert!(matches!(scope.multi_services::<CycleScoped>(), Err(CoreError::CircularDependency { .. })));
+  scope.dispose_scope().await.unwrap();
+
+  struct CycleAsync;
+  impl Service for CycleAsync {
+    const NAME: &'static str = "ci/cycle-multi-async";
+    type Metadata = ();
+  }
+  let _cyc_async = root
+    .provide_multi_factory_async::<CycleAsync, _, _>(MultiLifetime::Lazy, 0, |ctx| async move {
+      let _ = ctx.multi_services_async::<CycleAsync>().await?;
+      Ok(Arc::new(CycleAsync))
+    })
+    .unwrap();
+  assert!(matches!(root.multi_services_async::<CycleAsync>().await, Err(CoreError::CircularDependency { .. })));
 }

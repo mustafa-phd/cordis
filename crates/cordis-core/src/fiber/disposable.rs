@@ -109,6 +109,7 @@ impl Drop for DoneOnDrop {
 }
 struct EffectStep {
   id: u64,
+  depth: usize,
   entry: Option<Arc<EffectEntry>>,
   disposer: Option<InternalDisposer>,
   owner: Option<Weak<FiberInner>>,
@@ -274,48 +275,17 @@ impl EffectEntry {
       _ => SyncDisposerResult::Ok,
     }
   }
-  fn restore_scope_store_entry(entry: &Arc<Self>, store: Arc<ScopeStore>, owner: Option<Weak<FiberInner>>, key: Option<Key>, done: &mut Option<DoneOnDrop>) {
+  fn restore_entry(entry: &Arc<Self>, children: Vec<Arc<Self>>, disposer: Option<InternalDisposer>, owner: Option<Weak<FiberInner>>, key: Option<Key>, done: &mut Option<DoneOnDrop>) {
     {
       let mut st = lock(&entry.state);
-      st.disposer = Some(InternalDisposer::ScopeStore(store));
+      st.children = children;
+      if disposer.is_some() {
+        st.disposer = disposer;
+      }
       st.owner = owner;
       st.key = key;
     }
     entry.rollback_disposed(done);
-  }
-  fn restore_root_entry(
-    root_entry: &Arc<Self>, restored_children: &mut Vec<Arc<Self>>, store: Option<Arc<ScopeStore>>, owner: Option<Weak<FiberInner>>, key: Option<Key>, done: &mut Option<DoneOnDrop>,
-  ) {
-    {
-      let mut st = lock(&root_entry.state);
-      st.children = std::mem::take(restored_children);
-      if let Some(store) = store {
-        st.disposer = Some(InternalDisposer::ScopeStore(store));
-      }
-      st.owner = owner;
-      st.key = key;
-    }
-    root_entry.rollback_disposed(done);
-  }
-  fn collect_steps(id: u64, EffectState { children, disposer, owner, key }: EffectState) -> Vec<EffectStep> {
-    if children.is_empty() {
-      return vec![EffectStep { id, entry: None, disposer, owner, key, done_guard: None }];
-    }
-    let (mut stack, mut steps): (Vec<Result<Arc<EffectEntry>, EffectStep>>, _) =
-      (std::iter::once(Err(EffectStep { id, entry: None, disposer, owner, key, done_guard: None })).chain(children.into_iter().map(Ok)).collect(), Vec::new());
-    while let Some(frame) = stack.pop() {
-      match frame {
-        Err(step) => steps.push(step),
-        Ok(node) if !node.disposed.swap(true, Ordering::SeqCst) => {
-          let EffectState { children, disposer, owner, key } = std::mem::take(&mut *lock(&node.state));
-          let child_done = node.done_guard();
-          stack.push(Err(EffectStep { id: node.id, entry: Some(Arc::clone(&node)), disposer, owner, key, done_guard: child_done }));
-          stack.extend(children.into_iter().map(Ok));
-        }
-        Ok(_) => {}
-      }
-    }
-    steps
   }
   pub(super) fn run_sync_steps(id: u64, state: EffectState, detach: bool, mode: &mut SyncMode<'_>, entry: Option<&Arc<Self>>, done: &mut Option<DoneOnDrop>) -> Result<(), CoreError> {
     if state.children.is_empty() {
@@ -334,43 +304,63 @@ impl EffectEntry {
         }
         SyncDisposerResult::RestoreScopeStore(store) => {
           if let Some(entry) = entry {
-            Self::restore_scope_store_entry(entry, store, state.owner, state.key, done);
+            Self::restore_entry(entry, Vec::new(), Some(InternalDisposer::ScopeStore(store)), state.owner, state.key, done);
           }
           Err(CoreError::AsyncDisposalRequired)
         }
       };
     }
+    let EffectState { children, disposer, owner, key } = state;
+    let mut stack: Vec<Result<(usize, Arc<EffectEntry>), EffectStep>> =
+      std::iter::once(Err(EffectStep { id, depth: 0, entry: None, disposer, owner, key, done_guard: None })).chain(children.into_iter().map(|c| Ok((1, c)))).collect();
     let mut err = None;
     let mut async_required = false;
-    let mut restored_children = Vec::new();
-    for EffectStep { id: sid, entry: step_entry, disposer, owner, key, mut done_guard } in Self::collect_steps(id, state) {
-      match Self::run_sync_disposer(disposer, mode) {
-        SyncDisposerResult::Ok => {
-          if step_entry.is_none() && !restored_children.is_empty() {
-            if let Some(root_entry) = entry {
-              Self::restore_root_entry(root_entry, &mut restored_children, None, owner, key, done);
+    let mut restored: Vec<(usize, Arc<EffectEntry>)> = Vec::new();
+    while let Some(frame) = stack.pop() {
+      match frame {
+        Ok((depth, node)) => {
+          if restored.iter().any(|(_, existing)| Arc::ptr_eq(existing, &node)) {
+            continue;
+          }
+          if let Some(EffectState { children, disposer, owner, key }) = node.take_if_undisposed(true) {
+            let child_done = node.done_guard();
+            stack.push(Err(EffectStep { id: node.id, depth, entry: Some(Arc::clone(&node)), disposer, owner, key, done_guard: child_done }));
+            stack.extend(children.into_iter().map(|c| Ok((depth + 1, c))));
+          } else if matches!(mode, SyncMode::Strict) && !node.is_done() {
+            async_required = true;
+            restored.push((depth, node));
+          }
+        }
+        Err(EffectStep { id: sid, depth, entry: step_entry, disposer, owner, key, mut done_guard }) => {
+          let mut node_children = Vec::new();
+          while restored.last().is_some_and(|(ed, _)| *ed > depth) {
+            if let Some((_, child)) = restored.pop() {
+              node_children.push(child);
+            }
+          }
+          let restored_store = match Self::run_sync_disposer(disposer, mode) {
+            SyncDisposerResult::Ok => None,
+            SyncDisposerResult::Err(e) => {
+              err = err.or(Some(e));
+              None
+            }
+            SyncDisposerResult::RestoreScopeStore(store) => {
+              async_required = true;
+              Some(InternalDisposer::ScopeStore(store))
+            }
+          };
+          if restored_store.is_some() || !node_children.is_empty() {
+            if let Some(node_entry) = step_entry {
+              Self::restore_entry(&node_entry, node_children, restored_store, owner, key, &mut done_guard);
+              restored.push((depth, node_entry));
+            } else if let Some(root_entry) = entry {
+              if let Some(e) = err.take() {
+                node_children.push(Self::mk(false, Vec::new(), Some(InternalDisposer::User(DisposerFn::Sync(Box::new(move || Err(e))))), None, None, None));
+              }
+              Self::restore_entry(root_entry, node_children, restored_store, owner, key, done);
             }
           } else if detach {
             Self::detach_step(sid, owner, key);
-          }
-        }
-        SyncDisposerResult::Err(e) => {
-          err = err.or(Some(e));
-          if step_entry.is_none() && !restored_children.is_empty() {
-            if let Some(root_entry) = entry {
-              Self::restore_root_entry(root_entry, &mut restored_children, None, owner, key, done);
-            }
-          } else if detach {
-            Self::detach_step(sid, owner, key);
-          }
-        }
-        SyncDisposerResult::RestoreScopeStore(store) => {
-          async_required = true;
-          if let Some(child_entry) = step_entry {
-            Self::restore_scope_store_entry(&child_entry, store, owner, key, &mut done_guard);
-            restored_children.push(child_entry);
-          } else if let Some(root_entry) = entry {
-            Self::restore_root_entry(root_entry, &mut restored_children, Some(store), owner, key, done);
           }
         }
       }
@@ -427,36 +417,52 @@ impl EffectEntry {
     }
   }
   pub(super) async fn run_async_parts(id: u64, state: EffectState, detach: bool, user_timeout_owner: Option<Option<Fiber>>) -> Result<(), CoreError> {
+    let EffectState { children, disposer, owner, key } = state;
+    let mut stack: Vec<Result<Arc<EffectEntry>, EffectStep>> =
+      std::iter::once(Err(EffectStep { id, depth: 0, entry: None, disposer, owner, key, done_guard: None })).chain(children.into_iter().map(Ok)).collect();
     let mut err = None;
     let mut user_deadline: Option<Deadline> = None;
-    for EffectStep { id: sid, entry: _, disposer, owner, key, done_guard: _child_done } in Self::collect_steps(id, state) {
-      let res = match disposer {
-        Some(InternalDisposer::User(DisposerFn::Async(f))) => match &user_timeout_owner {
-          Some(owner_opt) => {
-            let dl = *user_deadline.get_or_insert_with(|| owner_opt.as_ref().map_or_else(|| start_deadline(Some(DEFAULT_TIMEOUT)), |fiber| fiber.deadline(false)));
-            run_before(dl, catch_async_res("async disposer", f)).await.unwrap_or_else(|d| Err(timeout_err_for(owner_opt.as_ref(), "dispose", d)))
+    while let Some(frame) = stack.pop() {
+      match frame {
+        Ok(node) => {
+          if let Some(EffectState { children, disposer, owner, key }) = node.take_if_undisposed(true) {
+            let child_done = node.done_guard();
+            stack.push(Err(EffectStep { id: node.id, depth: 0, entry: None, disposer, owner, key, done_guard: child_done }));
+            stack.extend(children.into_iter().map(Ok));
+          } else if !node.wait_done_or_rollback().await {
+            stack.push(Ok(node));
           }
-          None => catch_async_res("async disposer", f).await,
-        },
-        Some(InternalDisposer::Provider { svcs, binding }) => {
-          Self::dispose_provider(&svcs, &binding, None).await;
-          Ok(())
         }
-        Some(InternalDisposer::ChildFiber(fiber)) => {
-          fiber.mark_disposed_and_cleanup().await;
-          Ok(())
+        Err(EffectStep { id: sid, depth: _, entry: _, disposer, owner, key, done_guard: _child_done }) => {
+          let res = match disposer {
+            Some(InternalDisposer::User(DisposerFn::Async(f))) => match &user_timeout_owner {
+              Some(owner_opt) => {
+                let dl = *user_deadline.get_or_insert_with(|| owner_opt.as_ref().map_or_else(|| start_deadline(Some(DEFAULT_TIMEOUT)), |fiber| fiber.deadline(false)));
+                run_before(dl, catch_async_res("async disposer", f)).await.unwrap_or_else(|d| Err(timeout_err_for(owner_opt.as_ref(), "dispose", d)))
+              }
+              None => catch_async_res("async disposer", f).await,
+            },
+            Some(InternalDisposer::Provider { svcs, binding }) => {
+              Self::dispose_provider(&svcs, &binding, None).await;
+              Ok(())
+            }
+            Some(InternalDisposer::ChildFiber(fiber)) => {
+              fiber.mark_disposed_and_cleanup().await;
+              Ok(())
+            }
+            Some(InternalDisposer::ScopeStore(store)) => store.dispose().await,
+            other => match Self::run_sync_disposer(other, &mut SyncMode::Strict) {
+              SyncDisposerResult::Ok => Ok(()),
+              SyncDisposerResult::Err(e) => Err(e),
+              SyncDisposerResult::RestoreScopeStore(_) => Err(CoreError::AsyncDisposalRequired),
+            },
+          };
+          if detach {
+            Self::detach_step(sid, owner, key);
+          }
+          err = err.or_else(|| res.err());
         }
-        Some(InternalDisposer::ScopeStore(store)) => store.dispose().await,
-        other => match Self::run_sync_disposer(other, &mut SyncMode::Strict) {
-          SyncDisposerResult::Ok => Ok(()),
-          SyncDisposerResult::Err(e) => Err(e),
-          SyncDisposerResult::RestoreScopeStore(_) => Err(CoreError::AsyncDisposalRequired),
-        },
-      };
-      if detach {
-        Self::detach_step(sid, owner, key);
       }
-      err = err.or_else(|| res.err());
     }
     err.map_or(Ok(()), Err)
   }
