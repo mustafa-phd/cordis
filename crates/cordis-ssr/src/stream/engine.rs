@@ -117,6 +117,14 @@ pub(super) fn resolve_boundary_outcome(res: Result<Html, SsrError>, slot_fb: Opt
   }
 }
 
+struct TemplateWriteCtx<'a> {
+  out: &'a mut String,
+  has_island: &'a mut bool,
+  nonce: Option<&'a str>,
+  id_prefix: &'a str,
+  budget: &'a mut WalkBudget,
+}
+
 #[derive(Default)]
 pub(super) struct OooMode {
   pub(super) queued: Option<Result<String, SsrError>>,
@@ -127,10 +135,8 @@ pub(super) struct OooMode {
   pub(super) tmpl_scratch: String,
 }
 impl OooMode {
-  fn write_template<I: IntoIterator<Item = Html>>(
-    &mut self, write_open: impl FnOnce(&mut String), nodes: I, (out, has_island, nonce, id_prefix, budget): (&mut String, &mut bool, Option<&str>, &str, &mut WalkBudget),
-    head: Option<&mut HeadState>, p: Option<&mut Pend>,
-  ) {
+  fn write_template<I: IntoIterator<Item = Html>>(&mut self, write_open: impl FnOnce(&mut String), nodes: I, ctx: TemplateWriteCtx<'_>, head: Option<&mut HeadState>, p: Option<&mut Pend>) {
+    let TemplateWriteCtx { out, has_island, nonce, id_prefix, budget } = ctx;
     let state = self.tmpl_state.get_or_insert_with(Box::default);
     write_open(out);
     self.tmpl_scratch.clear();
@@ -150,7 +156,13 @@ impl OooMode {
     let (pend_start, mut hs, mut has_island) = (p.as_deref().map_or(0, |(v, _)| v.len()), HeadState::default(), init_has_island);
     let prefix = core.id_prefix.as_str();
     let nonce = core.opts.nonce.as_deref();
-    self.write_template(|o| write_tpl_open(o, "cordis-c-", prefix, id, Some("data-cordis-c"), "\">"), [body], (out, &mut has_island, nonce, prefix, budget), Some(&mut hs), p.as_deref_mut());
+    self.write_template(
+      |o| write_tpl_open(o, "cordis-c-", prefix, id, Some("data-cordis-c"), "\">"),
+      [body],
+      TemplateWriteCtx { out, has_island: &mut has_island, nonce, id_prefix: prefix, budget },
+      Some(&mut hs),
+      p.as_deref_mut(),
+    );
     if budget.err.is_some() {
       return;
     }
@@ -165,7 +177,13 @@ impl OooMode {
     if !nodes.is_empty() {
       let head_pend_start = p.as_deref().map_or(0, |(v, _)| v.len());
       let (prefix, nonce) = (core.id_prefix.as_str(), core.opts.nonce.as_deref());
-      self.write_template(|o| write_tpl_open(o, "cordis-head-", prefix, id, None, "\">"), nodes, (out, &mut has_island, nonce, prefix, budget), None, p.as_deref_mut());
+      self.write_template(
+        |o| write_tpl_open(o, "cordis-head-", prefix, id, None, "\">"),
+        nodes,
+        TemplateWriteCtx { out, has_island: &mut has_island, nonce, id_prefix: prefix, budget },
+        None,
+        p.as_deref_mut(),
+      );
       if budget.err.is_some() {
         return;
       }
@@ -232,7 +250,13 @@ impl OooMode {
           let (nodes, _) = hc.finish(Some(&mut core.head_keys));
           if !nodes.is_empty() {
             let (prefix, nonce, mut has_island) = (core.id_prefix.as_str(), core.opts.nonce.as_deref(), false);
-            self.write_template(|o| write_tpl_open(o, "cordis-head-", prefix, id, None, "\">"), nodes, (&mut chunk, &mut has_island, nonce, prefix, &mut budget), None, None);
+            self.write_template(
+              |o| write_tpl_open(o, "cordis-head-", prefix, id, None, "\">"),
+              nodes,
+              TemplateWriteCtx { out: &mut chunk, has_island: &mut has_island, nonce, id_prefix: prefix, budget: &mut budget },
+              None,
+              None,
+            );
             budget.check_err()?;
             core.emit_swap_rc(&mut chunk, id)?;
           }

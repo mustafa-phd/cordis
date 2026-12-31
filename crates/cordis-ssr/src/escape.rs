@@ -1,4 +1,5 @@
 use crate::{sanitize::has_ascii_prefix, scan::is_tag_match};
+use cordis_integrity::HEX_LOWER;
 use memchr::{memchr, memchr2, memchr3};
 pub use memchr::{memchr as find_byte, memchr2 as find_byte2, memchr3 as find_byte3};
 use std::{borrow::Cow, prelude::v1::*};
@@ -275,7 +276,6 @@ fn find_html_escape<const ATTR: bool>(b: &[u8]) -> Option<usize> {
     }
   }
 }
-const HEX: &[u8; 16] = b"0123456789abcdef";
 #[inline(always)]
 fn push_js_esc(s: &str, b: &[u8], pos: usize, last: &mut usize, out: &mut String) {
   let c = b[pos];
@@ -294,8 +294,8 @@ fn push_js_esc(s: &str, b: &[u8], pos: usize, last: &mut usize, out: &mut String
         out.push_str(&s[*last..pos]);
       }
       out.push_str("\\u00");
-      out.push(HEX[(c >> 4) as usize] as char);
-      out.push(HEX[(c & 0x0f) as usize] as char);
+      out.push(HEX_LOWER[(c >> 4) as usize] as char);
+      out.push(HEX_LOWER[(c & 0x0f) as usize] as char);
       *last = pos + 1;
       return;
     }
