@@ -511,3 +511,177 @@ async fn linux_interleaved_directory_renames_pair_all_cookies_without_duplicate_
 
   wh.dispose();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_nested_recursive_watch_during_pending_watch_traversal_delivers_events_to_both_watchers() {
+  let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-nested-rec-pending-watch");
+  dir.create_dir("root");
+  dir.create_dir("staging/moved_in");
+  // > WATCH_SLICE_DIRS (16) so sync_linux_event leaves depth>=2 subdirs in pending_watch.
+  for i in 0..32usize {
+    dir.create_dir(format!("staging/moved_in/s{i:02}/child/deep"));
+  }
+  dir.create_dir("staging/moved_in_2");
+  for i in 0..32usize {
+    dir.create_dir(format!("staging/moved_in_2/t{i:02}/deep"));
+  }
+
+  let (p1_tx, p1_rx) = oneshot::channel();
+  let (r1_tx, r1_rx) = std::sync::mpsc::sync_channel::<()>(1);
+  let (p2_tx, p2_rx) = oneshot::channel();
+  let (r2_tx, r2_rx) = std::sync::mpsc::sync_channel::<()>(1);
+  let p1_tx = std::sync::Mutex::new(Some(p1_tx));
+  let r1_rx = std::sync::Mutex::new(Some(r1_rx));
+  let p2_tx = std::sync::Mutex::new(Some(p2_tx));
+  let r2_rx = std::sync::Mutex::new(Some(r2_rx));
+
+  let mut ancestor = WatchHarness::start_exclusive(
+    &fs,
+    &dir_url(&dir, "root/"),
+    WatchOptions {
+      debounce_ms: Some(0),
+      filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+        if rel == "moved_in"
+          && let Some(tx) = p1_tx.lock().unwrap().take()
+        {
+          let _ = tx.send(());
+          if let Some(rx) = r1_rx.lock().unwrap().take() {
+            let _ = rx.recv();
+          }
+        } else if rel == "moved_in_2"
+          && let Some(tx) = p2_tx.lock().unwrap().take()
+        {
+          let _ = tx.send(());
+          if let Some(rx) = r2_rx.lock().unwrap().take() {
+            let _ = rx.recv();
+          }
+        }
+        true
+      }))),
+      recursive: true,
+    },
+  )
+  .await;
+  let baseline_wd = count_inotify_watches();
+
+  // Phase 1: Move a 97-dir tree into watched root/. When the predicate pauses on "moved_in",
+  // sync_linux_event has already exhausted its 16-dir slice budget on moved_in + 15 of s00..s31,
+  // so every sXX/child and sXX/child/deep is still unwatched and pending deferred step_watch.
+  std::fs::rename(dir.join("staging/moved_in"), dir.join("root/moved_in")).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), p1_rx).await.expect("timed out waiting for phase 1 pauser").unwrap();
+
+  // Register (a) a brand-new nested recursive watch on s00/child/, and
+  // (b) a non-recursive watch immediately upgraded to recursive on s01/child/.
+  // Both execute in drain_control() before the next deferred step_watch slice runs.
+  let w_child = fs.watch_with(dir_url(&dir, "root/moved_in/s00/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).unwrap();
+  let (mut rx_child, _u_child) = watch_rx(&w_child);
+
+  let w_upgrade_nonrec = fs.watch_with(dir_url(&dir, "root/moved_in/s01/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).unwrap();
+  let w_upgrade_rec = fs.watch_with(dir_url(&dir, "root/moved_in/s01/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).unwrap();
+  let (mut rx_upgrade, _u_upgrade) = watch_rx(&w_upgrade_rec);
+
+  let _ = r1_tx.send(());
+  wait_ready(&w_child).await;
+  wait_ready(&w_upgrade_nonrec).await;
+  wait_ready(&w_upgrade_rec).await;
+
+  // Immediately after readiness, writes in both nested subtrees must reach BOTH the nested watcher and the ancestor watcher.
+  dir.write_file("root/moved_in/s00/child/deep/immediate_new.txt", "v1");
+  dir.write_file("root/moved_in/s01/child/deep/immediate_upgrade.txt", "v2");
+
+  assert!(
+    crate::common::next_matching_event(
+      &mut rx_child,
+      Duration::from_secs(5),
+      |_| {},
+      |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/root/moved_in/s00/child/deep/immediate_new.txt")
+    )
+    .await
+    .is_some(),
+    "nested recursive watcher on s00/child missed immediate deep event"
+  );
+  assert!(
+    crate::common::next_matching_event(
+      &mut rx_upgrade,
+      Duration::from_secs(5),
+      |_| {},
+      |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/root/moved_in/s01/child/deep/immediate_upgrade.txt")
+    )
+    .await
+    .is_some(),
+    "upgraded nested recursive watcher on s01/child missed immediate deep event"
+  );
+  ancestor.expect(WatchEventKind::Create, "/root/moved_in/s00/child/deep/immediate_new.txt").await;
+  ancestor.expect(WatchEventKind::Create, "/root/moved_in/s01/child/deep/immediate_upgrade.txt").await;
+
+  // Wait for deferred step_watch to finish covering the entire 97-dir moved_in tree,
+  // then verify both nested subtrees AND an unwatched sibling subtree still emit events.
+  wait_until("moved_in deferred traversal complete", || async { count_inotify_watches() >= baseline_wd + 96 }).await;
+
+  dir.write_file("root/moved_in/s00/child/deep/after_scan.txt", "v3");
+  dir.write_file("root/moved_in/s01/child/deep/after_scan.txt", "v4");
+  dir.write_file("root/moved_in/s31/child/deep/sibling.txt", "v5");
+
+  assert!(
+    crate::common::next_matching_event(&mut rx_child, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/root/moved_in/s00/child/deep/after_scan.txt"))
+      .await
+      .is_some(),
+    "nested recursive watcher on s00/child missed post-scan deep event"
+  );
+  assert!(
+    crate::common::next_matching_event(
+      &mut rx_upgrade,
+      Duration::from_secs(5),
+      |_| {},
+      |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/root/moved_in/s01/child/deep/after_scan.txt")
+    )
+    .await
+    .is_some(),
+    "upgraded nested recursive watcher on s01/child missed post-scan deep event"
+  );
+  ancestor.expect(WatchEventKind::Create, "/root/moved_in/s00/child/deep/after_scan.txt").await;
+  ancestor.expect(WatchEventKind::Create, "/root/moved_in/s01/child/deep/after_scan.txt").await;
+  ancestor.expect(WatchEventKind::Create, "/root/moved_in/s31/child/deep/sibling.txt").await;
+
+  // Phase 2: Register a nested recursive watch on moved_in_2/ itself while moved_in_2/ IS already
+  // in os_dirs from the first step_watch slice, but its descendants t00..t31/deep are still in pending_watch.
+  std::fs::rename(dir.join("staging/moved_in_2"), dir.join("root/moved_in_2")).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), p2_rx).await.expect("timed out waiting for phase 2 pauser").unwrap();
+
+  let w_mid = fs.watch_with(dir_url(&dir, "root/moved_in_2/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).unwrap();
+  let (mut rx_mid, _u_mid) = watch_rx(&w_mid);
+
+  let _ = r2_tx.send(());
+  wait_ready(&w_mid).await;
+
+  dir.write_file("root/moved_in_2/t00/deep/first.txt", "a");
+  dir.write_file("root/moved_in_2/t31/deep/last.txt", "b");
+
+  assert!(
+    crate::common::next_matching_event(&mut rx_mid, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/root/moved_in_2/t00/deep/first.txt"))
+      .await
+      .is_some(),
+    "nested watcher on already-watched root/moved_in_2 missed t00/deep event"
+  );
+  assert!(
+    crate::common::next_matching_event(&mut rx_mid, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/root/moved_in_2/t31/deep/last.txt"))
+      .await
+      .is_some(),
+    "nested watcher on already-watched root/moved_in_2 missed t31/deep event"
+  );
+  ancestor.expect(WatchEventKind::Create, "/root/moved_in_2/t00/deep/first.txt").await;
+  ancestor.expect(WatchEventKind::Create, "/root/moved_in_2/t31/deep/last.txt").await;
+
+  w_mid.dispose();
+  w_upgrade_rec.dispose();
+  w_upgrade_nonrec.dispose();
+  w_child.dispose();
+  ancestor.dispose();
+  wait_until("nested watch inotify cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+}
