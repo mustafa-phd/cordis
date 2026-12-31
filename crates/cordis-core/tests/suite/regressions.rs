@@ -661,7 +661,7 @@ async fn cascade_async_1_2_3_layers_double_next_mid_dispose_and_scope_filtering(
     assert_eq!(r_child, 111);
   }
 
-  // 3-layer cascade_async with owned Arc::try_unwrap fallback
+  // 3-layer cascade_async: ordering, duplicate next() after short-circuit, mid-flight disposal, panic recovery, scope filtering
   {
     let root = Context::new();
     for p in 1..=3 {
@@ -669,6 +669,102 @@ async fn cascade_async_1_2_3_layers_double_next_mid_dispose_and_scope_filtering(
     }
     let res = root.cascade_async::<RegCascadeEv, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(10)))).await.unwrap();
     assert_eq!(res, 16);
+  }
+  {
+    // 3-layer duplicate next() after middle layer short-circuits without calling next()
+    let root = Context::new();
+    let _d1 = root
+      .on_cascade_async::<RegCascadeEv, _>(
+        |_, next| {
+          Box::pin(async move {
+            let v = next().await?;
+            assert_eq!(v, 77);
+            let dup = next().await.expect_err("3-layer duplicate next() after short-circuit must fail");
+            assert!(dup.to_string().contains("next"));
+            Ok(v)
+          })
+        },
+        EventOptions::priority(1),
+      )
+      .unwrap();
+    let _d2 = root.on_cascade_async::<RegCascadeEv, _>(|_, _next| Box::pin(std::future::ready(Ok(77))), EventOptions::priority(2)).unwrap();
+    let _d3 = root.on_cascade_async::<RegCascadeEv, _>(|_, next| Box::pin(async move { Ok(next().await? + 1) }), EventOptions::priority(3)).unwrap();
+    let res = root.cascade_async::<RegCascadeEv, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(999)))).await.unwrap();
+    assert_eq!(res, 77);
+  }
+  {
+    // 3-layer mid-flight disposal of layers 1 and 2 + panic recovery + scope filtering
+    let root = Context::new();
+    let child = root.with_child_scope();
+    let d2_slot: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+    let d2_cl = Arc::clone(&d2_slot);
+    let _d1 = root
+      .on_cascade_async::<RegCascadeEv, _>(
+        move |_, next| {
+          let d2_cl = Arc::clone(&d2_cl);
+          Box::pin(async move {
+            if let Some(d) = d2_cl.lock().unwrap().take() {
+              d.dispose_sync().unwrap();
+            }
+            Ok(next().await? + 1)
+          })
+        },
+        EventOptions::priority(1),
+      )
+      .unwrap();
+    let d2 = root.on_cascade_async::<RegCascadeEv, _>(|_, next| Box::pin(async move { Ok(next().await? + 100) }), EventOptions::priority(2)).unwrap();
+    *d2_slot.lock().unwrap() = Some(d2);
+    let _d3_child = child.on_cascade_async::<RegCascadeEv, _>(|_, next| Box::pin(async move { Ok(next().await? + 10) }), EventOptions::priority(3)).unwrap();
+    assert_eq!(root.cascade_async::<RegCascadeEv, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(5)))).await.unwrap(), 6);
+    assert_eq!(child.cascade_async::<RegCascadeEv, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(5)))).await.unwrap(), 16);
+
+    // Panic in 3-layer cascade is recovered as CoreError
+    let p_root = Context::new();
+    let _p1 = p_root.on_cascade_async::<RegCascadeEv, _>(|_, next| Box::pin(async move { next().await }), EventOptions::priority(1)).unwrap();
+    let _p2 = p_root
+      .on_cascade_async::<RegCascadeEv, _>(
+        |_, _| {
+          Box::pin(async move {
+            panic!("cascade-3-boom");
+          })
+        },
+        EventOptions::priority(2),
+      )
+      .unwrap();
+    let _p3 = p_root.on_cascade_async::<RegCascadeEv, _>(|_, next| Box::pin(async move { next().await }), EventOptions::priority(3)).unwrap();
+    let err = p_root.cascade_async::<RegCascadeEv, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(1)))).await.unwrap_err();
+    assert!(err.to_string().contains("cascade-3-boom"), "unexpected panic err: {err}");
+  }
+
+  // 4-layer cascade_async: ordering, duplicate next() after short-circuit, mid-flight disposal, panic recovery, scope filtering
+  {
+    let root = Context::new();
+    let child = root.with_child_scope();
+    let d3_slot: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+    let d3_cl = Arc::clone(&d3_slot);
+    let _d1 = root
+      .on_cascade_async::<RegCascadeEv, _>(
+        move |_, next| {
+          let d3_cl = Arc::clone(&d3_cl);
+          Box::pin(async move {
+            if let Some(d) = d3_cl.lock().unwrap().take() {
+              d.dispose_sync().unwrap();
+            }
+            let v = next().await?;
+            let dup = next().await.expect_err("4-layer duplicate next() must fail");
+            assert!(dup.to_string().contains("next"));
+            Ok(v + 1)
+          })
+        },
+        EventOptions::priority(1),
+      )
+      .unwrap();
+    let _d2 = root.on_cascade_async::<RegCascadeEv, _>(|_, next| Box::pin(async move { Ok(next().await? + 2) }), EventOptions::priority(2)).unwrap();
+    let d3 = root.on_cascade_async::<RegCascadeEv, _>(|_, next| Box::pin(async move { Ok(next().await? + 1000) }), EventOptions::priority(3)).unwrap();
+    *d3_slot.lock().unwrap() = Some(d3);
+    let _d4_child = child.on_cascade_async::<RegCascadeEv, _>(|_, next| Box::pin(async move { Ok(next().await? + 4) }), EventOptions::priority(4)).unwrap();
+    assert_eq!(root.cascade_async::<RegCascadeEv, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(10)))).await.unwrap(), 13);
+    assert_eq!(child.cascade_async::<RegCascadeEv, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(10)))).await.unwrap(), 17);
   }
 }
 
@@ -984,5 +1080,161 @@ async fn ancestor_admission_tls_cache_required_optional_and_invalidation() {
     assert!(matches!(leaf_ctx.service::<RegSvc>(), Err(CoreError::NotInjected(_) | CoreError::InactiveContext(_))));
     assert!(matches!(leaf_ctx.with_service::<RegSvc, _>(|s| s.val), Err(CoreError::NotInjected(_) | CoreError::InactiveContext(_))));
     anc.dispose().await.unwrap();
+  }
+}
+
+#[test]
+fn single_listener_emit_sync_never_fires_after_concurrent_dispose() {
+  cordis_core::event_key!(SingleDisposeRaceEv => "reg/single-dispose-race", bool);
+
+  let root = Context::new();
+  for _ in 0..400 {
+    let post_dispose_hits = Arc::new(AtomicUsize::new(0));
+    let disposed = Arc::new(AtomicBool::new(false));
+    let hits_cb = Arc::clone(&post_dispose_hits);
+    let disp = root
+      .on_default::<SingleDisposeRaceEv, _>(move |after_dispose| {
+        if *after_dispose {
+          hits_cb.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+      })
+      .unwrap();
+
+    // Warm fast snapshot path on this thread.
+    root.emit::<SingleDisposeRaceEv>(&false).unwrap();
+
+    let bar = Arc::new(std::sync::Barrier::new(3));
+    let mut readers = Vec::with_capacity(2);
+    for _ in 0..2 {
+      let r = root.clone();
+      let b = Arc::clone(&bar);
+      let d_flag = Arc::clone(&disposed);
+      readers.push(std::thread::spawn(move || {
+        // Warm reader thread before racing.
+        r.emit::<SingleDisposeRaceEv>(&false).unwrap();
+        b.wait();
+        for _ in 0..200 {
+          let after = d_flag.load(Ordering::Acquire);
+          r.emit::<SingleDisposeRaceEv>(&after).unwrap();
+        }
+      }));
+    }
+
+    bar.wait();
+    disp.dispose_sync().unwrap();
+    disposed.store(true, Ordering::Release);
+
+    for th in readers {
+      th.join().unwrap();
+    }
+    assert_eq!(post_dispose_hits.load(Ordering::SeqCst), 0, "disposed single listener must never fire for emits started after dispose_sync() returned");
+  }
+}
+
+#[test]
+fn mono_50_listener_sync_dispatch_zst_and_stateful_ordering_dispose_and_panic() {
+  // 1. Stateless ZST monomorphic 50-listener dispatch + mid-emit disposal + panic aggregation
+  {
+    static ZST_HITS: AtomicUsize = AtomicUsize::new(0);
+    cordis_core::event_key!(MonoZstEv => "reg/mono-50-zst", usize);
+    let root = Context::new();
+    let mut disps = Vec::with_capacity(50);
+    for i in 0..50usize {
+      disps.push(
+        root
+          .on::<MonoZstEv, _>(
+            |v| {
+              ZST_HITS.fetch_add(*v, Ordering::Relaxed);
+              Ok(())
+            },
+            EventOptions::priority(50 - i as i32),
+          )
+          .unwrap(),
+      );
+    }
+    ZST_HITS.store(0, Ordering::SeqCst);
+    root.emit::<MonoZstEv>(&2).unwrap();
+    assert_eq!(ZST_HITS.load(Ordering::SeqCst), 100);
+
+    // Dispose half and re-emit
+    for d in disps.drain(..25) {
+      d.dispose_sync().unwrap();
+    }
+    ZST_HITS.store(0, Ordering::SeqCst);
+    root.emit::<MonoZstEv>(&1).unwrap();
+    assert_eq!(ZST_HITS.load(Ordering::SeqCst), 25);
+
+    // ZST monomorphic panicking listeners aggregate all panics
+    cordis_core::event_key!(MonoZstPanicEv => "reg/mono-50-zst-panic", usize);
+    let p_root = Context::new();
+    let _p_disps: Vec<_> = (0..10)
+      .map(|i| {
+        p_root
+          .on::<MonoZstPanicEv, _>(
+            |v| {
+              if *v == 1 {
+                panic!("zst-boom");
+              }
+              Ok(())
+            },
+            EventOptions::priority(i),
+          )
+          .unwrap()
+      })
+      .collect();
+    let agg = p_root.emit::<MonoZstPanicEv>(&1).unwrap_err();
+    assert_eq!(agg.errors.len(), 10);
+  }
+
+  // 2. Stateful monomorphic 50-listener dispatch: priority order, mid-emit disposal, panic aggregation
+  {
+    cordis_core::event_key!(MonoStatefulEv => "reg/mono-50-stateful", usize);
+    let root = Context::new();
+    let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let victim_slot: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+    let mut disps = Vec::with_capacity(50);
+    for i in (0..50usize).rev() {
+      let ord = Arc::clone(&order);
+      let vs = Arc::clone(&victim_slot);
+      disps.push(
+        root
+          .on::<MonoStatefulEv, _>(
+            move |mode| {
+              ord.lock().unwrap().push(i);
+              if *mode == 1
+                && i == 10
+                && let Some(d) = vs.lock().unwrap().take()
+              {
+                d.dispose_sync().unwrap();
+              }
+              if *mode == 2 && (i == 5 || i == 40) {
+                panic!("stateful-boom-{i}");
+              }
+              Ok(())
+            },
+            EventOptions::priority(i as i32),
+          )
+          .unwrap(),
+      );
+    }
+    // Lower-numeric-priority-first ordering
+    root.emit::<MonoStatefulEv>(&0).unwrap();
+    assert_eq!(*order.lock().unwrap(), (0..50).collect::<Vec<_>>());
+    order.lock().unwrap().clear();
+
+    // Mid-emit disposal of listener #30 by listener #10 (disps is in reverse registration order: index 50-1-30 = 19)
+    let victim = disps.remove(19);
+    *victim_slot.lock().unwrap() = Some(victim);
+    root.emit::<MonoStatefulEv>(&1).unwrap();
+    let ran = std::mem::take(&mut *order.lock().unwrap());
+    assert_eq!(ran.len(), 49);
+    assert!(!ran.contains(&30), "disposed listener #30 must not run mid-emit");
+
+    // Panic aggregation across remaining 49 stateful listeners
+    let agg = root.emit::<MonoStatefulEv>(&2).unwrap_err();
+    assert_eq!(agg.errors.len(), 2);
+    assert!(agg.errors.iter().any(|e| e.contains("stateful-boom-5")));
+    assert!(agg.errors.iter().any(|e| e.contains("stateful-boom-40")));
   }
 }

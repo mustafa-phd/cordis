@@ -4,23 +4,23 @@ use super::{
   wildcard::{WildcardKey, parse_wildcard_pattern},
 };
 use crate::{
-  context::{Context, LEASE_SHARDS, next_lease_shard},
+  context::Context,
   fiber::{Disposable, FiberState},
   reflect::RealmId,
   service::Service,
-  utils::{AbortSignal, AggregateError, CachePadded, CoreError, HASH_GOLDEN_RATIO, IdPath, PollStep, finish_agg, lock::lock},
+  utils::{AbortSignal, AggregateError, CoreError, IdPath, PollStep, finish_agg, lock::lock},
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
-  any::{Any, TypeId},
+  any::Any,
   cell::Cell,
   collections::VecDeque,
   fmt,
   future::Future,
   panic::AssertUnwindSafe,
   sync::{
-    Arc, Weak,
+    Arc,
     atomic::{AtomicU64, Ordering},
   },
   task::Context as TaskContext,
@@ -37,7 +37,6 @@ pub(super) const SHARD_NONEMPTY_BIT: u64 = 1;
 pub(super) const VERSION_MASK: u64 = !(ALL_FLAG_BITS | SHARD_NONEMPTY_BIT);
 pub(super) const UNSCOPED_BIT: u64 = 1 << 63;
 pub(super) const DISPOSE_EPOCH_MASK: u64 = !UNSCOPED_BIT;
-pub(super) const WILD_EP_SYNC_TAG: u64 = 1 << 63;
 pub(super) const WILD_PREFIX_SHARDS: usize = 64;
 pub(super) const MAX_WILD_CACHE_PER_SHARD: usize = 64;
 pub(super) const MAX_WILDCARD_PATTERN_BYTES: usize = 512;
@@ -47,93 +46,15 @@ pub(super) const STATE_DEAD: usize = 0;
 pub(super) const STATE_UNBOUNDED: usize = usize::MAX;
 const DEFAULT_MAX_TRACE_DISPATCHES: usize = 4096;
 const MAX_SYNC_EMIT_DEPTH: u16 = 64;
-const EVENT_TLS_SLOTS: usize = 64;
-pub(super) static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
-pub(super) static EVENT_TLS_DROP_GEN: AtomicU64 = AtomicU64::new(0);
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
-#[inline(always)]
-pub(super) const fn evt_tls_idx(bus_id: u64, name_hash: u64) -> usize {
-  ((bus_id.wrapping_mul(HASH_GOLDEN_RATIO) ^ name_hash ^ (name_hash >> 32)) as usize) & (EVENT_TLS_SLOTS - 1)
-}
 #[inline(always)]
 pub(super) fn unit_output<O: 'static>() -> Option<O> {
   (Box::new(()) as Box<dyn Any>).downcast::<O>().ok().map(|b| *b)
 }
-fn sweep_slot_weak<T: ?Sized>(weak: &Cell<Option<Weak<T>>>, key: &Cell<u64>) {
-  let w = weak.take();
-  if w.as_ref().is_some_and(|w| w.strong_count() > 0) {
-    weak.set(w);
-  } else {
-    key.set(0);
-  }
-}
-pub(super) struct EventTlsSlot {
-  pub(super) bus_and_shard: Cell<u64>,
-  pub(super) version: Cell<u64>,
-  pub(super) name_hash: Cell<u64>,
-  pub(super) wild_ep: Cell<u64>,
-  pub(super) weak: Cell<Option<Weak<CachePadded<Arc<super::store::HookSnap>>>>>,
-}
-impl EventTlsSlot {
-  const fn empty() -> Self {
-    Self { bus_and_shard: Cell::new(0), version: Cell::new(0), name_hash: Cell::new(0), wild_ep: Cell::new(0), weak: Cell::new(None) }
-  }
-}
-pub(super) struct EvtTlsSlot {
-  pub(super) bus_id: Cell<u64>,
-  pub(super) ver: Cell<u64>,
-  pub(super) wild_ep: Cell<u64>,
-  pub(super) tid: Cell<TypeId>,
-  pub(super) weak: Cell<Option<Weak<dyn Any + Send + Sync>>>,
-}
-impl EvtTlsSlot {
-  const fn empty() -> Self {
-    Self { bus_id: Cell::new(0), ver: Cell::new(0), wild_ep: Cell::new(0), tid: Cell::new(TypeId::of::<()>()), weak: Cell::new(None) }
-  }
-}
-pub(super) struct EventTlsState {
-  depth: Cell<u16>,
-  lease_shard: Cell<u8>,
-  pub(super) drop_gen: Cell<u64>,
-  pub(super) slots: [EventTlsSlot; EVENT_TLS_SLOTS],
-  pub(super) sync_slots: [EvtTlsSlot; EVENT_TLS_SLOTS],
-}
-impl EventTlsState {
-  const fn empty() -> Self {
-    Self {
-      depth: Cell::new(0),
-      lease_shard: Cell::new(u8::MAX),
-      drop_gen: Cell::new(0),
-      slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SLOTS],
-      sync_slots: [const { EvtTlsSlot::empty() }; EVENT_TLS_SLOTS],
-    }
-  }
-  #[cold]
-  #[inline(never)]
-  pub(super) fn sweep_dropped(&self, cur_gen: u64) {
-    self.drop_gen.set(cur_gen);
-    for sl in &self.slots {
-      sweep_slot_weak(&sl.weak, &sl.bus_and_shard);
-    }
-    for sl in &self.sync_slots {
-      sweep_slot_weak(&sl.weak, &sl.bus_id);
-    }
-  }
-  #[inline(always)]
-  pub(super) fn lease_shard(&self) -> usize {
-    let s = self.lease_shard.get();
-    if s < LEASE_SHARDS as u8 {
-      return s as usize;
-    }
-    let idx = next_lease_shard();
-    self.lease_shard.set(idx as u8);
-    idx
-  }
-}
 thread_local! {
-  pub(super) static EVENT_TLS: EventTlsState = const { EventTlsState::empty() };
+  static EVENT_TLS: Cell<u16> = const { Cell::new(0) };
 }
 struct ResetDepth<'a>(&'a Cell<u16>, u16);
 impl Drop for ResetDepth<'_> {
@@ -146,31 +67,31 @@ pub(super) struct SyncDepthGuard(u16);
 impl SyncDepthGuard {
   #[inline(always)]
   pub(super) fn enter() -> Option<Self> {
-    EVENT_TLS.with(|tls| {
-      let d = tls.depth.get();
+    EVENT_TLS.with(|depth| {
+      let d = depth.get();
       if d >= MAX_SYNC_EMIT_DEPTH {
         return None;
       }
-      tls.depth.set(d.wrapping_add(1));
+      depth.set(d.wrapping_add(1));
       Some(Self(d))
     })
   }
   #[inline(always)]
-  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
-    EVENT_TLS.with(|tls| {
-      let d = tls.depth.get();
+  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce() -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
+    EVENT_TLS.with(|depth| {
+      let d = depth.get();
       if d >= MAX_SYNC_EMIT_DEPTH {
         on_limit();
         return Err(EventBus::make_agg_err(name, vec![Self::depth_err(name)]));
       }
-      tls.depth.set(d.wrapping_add(1));
-      let _reset = ResetDepth(&tls.depth, d);
-      f(tls)
+      depth.set(d.wrapping_add(1));
+      let _reset = ResetDepth(depth, d);
+      f()
     })
   }
   #[inline(always)]
   pub(super) fn is_at_limit() -> bool {
-    EVENT_TLS.with(|tls| tls.depth.get() >= MAX_SYNC_EMIT_DEPTH)
+    EVENT_TLS.with(|depth| depth.get() >= MAX_SYNC_EMIT_DEPTH)
   }
   #[cold]
   #[inline(never)]
@@ -182,7 +103,7 @@ impl Drop for SyncDepthGuard {
   #[inline(always)]
   fn drop(&mut self) {
     let prev = self.0;
-    let _ = EVENT_TLS.try_with(|tls| tls.depth.set(prev));
+    let _ = EVENT_TLS.try_with(|depth| depth.set(prev));
   }
 }
 
@@ -272,10 +193,6 @@ impl TraceTimer {
     Duration::ZERO
   }
 }
-
-const OPT_PREPEND_SET: u8 = 1 << 0;
-const OPT_GLOBAL_SET: u8 = 1 << 1;
-const OPT_PRIORITY_SET: u8 = 1 << 2;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Scope(pub(super) IdPath);
@@ -436,26 +353,25 @@ impl_debug! { AsyncWildcardEvent: |s, f| f.debug_struct("AsyncWildcardEvent").fi
 
 #[derive(Debug, Clone, Default)]
 pub struct EventOptions {
-  pub prepend: bool,
-  pub global: bool,
-  pub priority: i32,
-  pub label: Option<Arc<str>>,
-  pub max_calls: Option<usize>,
-  pub signal: Option<AbortSignal>,
-  explicit: u8,
+  pub(super) prepend: Option<bool>,
+  pub(super) global: Option<bool>,
+  pub(super) priority: Option<i32>,
+  pub(super) label: Option<Arc<str>>,
+  pub(super) max_calls: Option<usize>,
+  pub(super) signal: Option<AbortSignal>,
 }
 impl PartialEq for EventOptions {
   fn eq(&self, o: &Self) -> bool {
-    (self.prepend, self.global, self.priority, &self.label, self.max_calls) == (o.prepend, o.global, o.priority, &o.label, o.max_calls)
+    (self.is_prepend(), self.is_global(), self.get_priority(), &self.label, self.max_calls) == (o.is_prepend(), o.is_global(), o.get_priority(), &o.label, o.max_calls)
       && self.signal.as_ref().zip(o.signal.as_ref()).map_or(self.signal.is_none() && o.signal.is_none(), |(a, b)| a.ptr_eq(b))
   }
 }
 impl Eq for EventOptions {}
 macro_rules! impl_event_options {
-  (flag: $(($ctor:ident, $with:ident, $field:ident: $ty:ty, $flag:ident $(= $def:ident)?)),+ $(,)?) => {
+  (flag: $(($ctor:ident, $with:ident, $field:ident: $ty:ty $(= $def:ident)?)),+ $(,)?) => {
     $(
       pub fn $ctor($($def: $ty)?) -> Self { Self::default().$with(impl_event_options!(@arg $($def)?)) }
-      pub fn $with(mut self, v: $ty) -> Self { self.$field = v; self.explicit |= $flag; self }
+      pub fn $with(mut self, v: $ty) -> Self { self.$field = Some(v); self }
     )+
   };
   (@arg $v:ident) => { $v };
@@ -468,13 +384,31 @@ macro_rules! impl_event_options {
   };
 }
 impl EventOptions {
-  impl_event_options!(flag: (prepend, with_prepend, prepend: bool, OPT_PREPEND_SET), (global, with_global, global: bool, OPT_GLOBAL_SET), (priority, with_priority, priority: i32, OPT_PRIORITY_SET = v));
+  impl_event_options!(flag: (prepend, with_prepend, prepend: bool), (global, with_global, global: bool), (priority, with_priority, priority: i32 = v));
   impl_event_options!(opt:
     (max_calls, with_max_calls, max_calls, usize, |v| v),
     (times, with_times, max_calls, usize, |v| v),
     (signal, with_signal, signal, AbortSignal, |v| v),
     (label, with_label, label, impl Into<Arc<str>>, Into::into),
   );
+  pub fn is_prepend(&self) -> bool {
+    self.prepend.unwrap_or(false)
+  }
+  pub fn is_global(&self) -> bool {
+    self.global.unwrap_or(false)
+  }
+  pub fn get_priority(&self) -> i32 {
+    self.priority.unwrap_or(0)
+  }
+  pub fn get_label(&self) -> Option<&str> {
+    self.label.as_deref()
+  }
+  pub fn get_max_calls(&self) -> Option<usize> {
+    self.max_calls
+  }
+  pub fn get_signal(&self) -> Option<&AbortSignal> {
+    self.signal.as_ref()
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -663,13 +597,12 @@ impl<'a> EventSubscriptions<'a> {
   pub(super) fn merge_options(&self, o: EventOptions) -> EventOptions {
     let Some(d) = &self.defaults else { return o };
     EventOptions {
-      prepend: if (o.explicit & OPT_PREPEND_SET) != 0 { o.prepend } else { o.prepend || d.prepend },
-      global: if (o.explicit & OPT_GLOBAL_SET) != 0 { o.global } else { o.global || d.global },
-      priority: if (o.explicit & OPT_PRIORITY_SET) != 0 || o.priority != 0 { o.priority } else { d.priority },
+      prepend: o.prepend.or(d.prepend),
+      global: o.global.or(d.global),
+      priority: o.priority.or(d.priority),
       label: o.label.or_else(|| d.label.clone()),
       max_calls: o.max_calls.or(d.max_calls),
       signal: o.signal.or_else(|| d.signal.clone()),
-      explicit: o.explicit | d.explicit,
     }
   }
   pub fn add(&mut self, handle: Disposable) -> &mut Self {

@@ -200,7 +200,7 @@ impl Context {
   pub(super) fn bail_async_fast<'a, E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static>(
     &'a self, payload: Arc<E::Payload>,
   ) -> impl Future<Output = Result<Option<R>, CoreError>> + 'a {
-    EventBus::drive_fast_fut::<false, E, _, _, _, _>(
+    EventBus::drive_fast_fut::<E, _, _, _, _>(
       self,
       payload,
       None,

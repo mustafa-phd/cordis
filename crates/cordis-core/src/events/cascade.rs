@@ -96,26 +96,35 @@ pub(crate) fn run_cascade<
 
 struct FastCascadeState<P, O, F> {
   snap: Arc<HookSnap>,
-  fast: FastCascade<P, O>,
   payload: Arc<P>,
-  scope: Option<Scope>,
+  scope: Option<Box<Scope>>,
   name: &'static str,
-  inner: Mutex<Option<F>>,
-  called: CascadeCalled,
+  inner: F,
+  _marker: std::marker::PhantomData<fn() -> O>,
 }
-fn fast_cascade_step_inner<P: Send + Sync + 'static, O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
-  state: &Arc<FastCascadeState<P, O, F>>, idx: usize,
-) -> Option<BoxFuture<'static, Result<O, CoreError>>> {
-  if idx > 0
-    && let Some(err) = cascade_mark_dup(&state.called, idx, state.name)
-  {
-    return Some(err);
-  }
-  let slice = state.fast.as_slice();
-  let entries = &state.snap.entries;
+#[inline]
+fn fast_cascade_next<P: Send + Sync + 'static, O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
+  state: FastCascadeState<P, O, F>, next_idx: usize,
+) -> AsyncNext<O> {
+  let name = state.name;
+  let slot = Mutex::new(Some(state));
+  Arc::new(move || {
+    let Some(state) = lock(&slot).take() else { return cascade_dup_err(name) };
+    fast_cascade_step(state, next_idx)
+  })
+}
+fn fast_cascade_step<P: Send + Sync + 'static, O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
+  state: FastCascadeState<P, O, F>, idx: usize,
+) -> BoxFuture<'static, Result<O, CoreError>> {
+  let name = state.name;
+  let Some(fast) = state.snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<P, O>>()) else {
+    return cascade_invoke_inner(name, Some(state.inner));
+  };
+  let slice = fast.as_slice();
   if idx >= slice.len() {
-    return None;
+    return cascade_invoke_inner(name, Some(state.inner));
   }
+  let entries = &state.snap.entries;
   let target_scope = state.scope.as_ref().map(|sc| sc.0.as_slice());
   let check_err_report = TypeId::of::<P>() == TypeId::of::<FiberErrorReport>();
   let len = slice.len();
@@ -130,18 +139,14 @@ fn fast_cascade_step_inner<P: Send + Sync + 'static, O: Send + 'static, F: FnOnc
       continue;
     }
     let next_idx = cur_idx + 1;
-    let st = Arc::clone(state);
-    let next: AsyncNext<O> = if next_idx >= len {
-      Arc::new(move || match lock(&st.inner).take() {
-        Some(f) => catch_sync(st.name, || Ok(f())).unwrap_or_else(|e| Box::pin(ready(Err(e)))),
-        None => Box::pin(ready(Err(CoreError::custom(format!("{} next() called multiple times", st.name))))),
-      })
-    } else {
-      Arc::new(move || fast_cascade_step_inner(&st, next_idx).unwrap_or_else(|| cascade_invoke_inner(st.name, lock(&st.inner).take())))
-    };
-    return Some(f(Arc::clone(&state.payload), next));
+    if next_idx >= len {
+      return f(state.payload, make_terminal_next(name, state.inner));
+    }
+    let f = Arc::clone(f);
+    let payload = Arc::clone(&state.payload);
+    return f(payload, fast_cascade_next(state, next_idx));
   }
-  None
+  cascade_invoke_inner(name, Some(state.inner))
 }
 
 #[cold]
@@ -186,41 +191,16 @@ impl Context {
           });
           Ok(Some(f0(payload, next1)))
         }
-        FastSlice::Many(slice)
-          if slice.len() == 3 && TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch =>
-        {
-          let slot1 = Mutex::new(Some((Arc::clone(&payload), inner, Arc::clone(slice), Arc::clone(&snap.entries))));
-          let next1: AsyncNext<E::Output> = Arc::new(move || {
-            let Some((p, inn, sl, entries)) = lock(&slot1).take() else { return cascade_dup_err(E::NAME) };
-            if entries[1].is_alive() {
-              let f1 = Arc::clone(&sl[1]);
-              let p1 = Arc::clone(&p);
-              let slot2 = Mutex::new(Some((p, inn, sl, entries)));
-              let next2: AsyncNext<E::Output> = Arc::new(move || {
-                let Some((p2, inn2, sl2, entries2)) = lock(&slot2).take() else { return cascade_dup_err(E::NAME) };
-                if entries2[2].is_alive() { (sl2[2])(p2, make_terminal_next(E::NAME, inn2)) } else { cascade_invoke_inner(E::NAME, Some(inn2)) }
-              });
-              return f1(p1, next2);
-            }
-            if entries[2].is_alive() {
-              return (sl[2])(p, make_terminal_next(E::NAME, inn));
-            }
-            cascade_invoke_inner(E::NAME, Some(inn))
-          });
-          Ok(Some((slice[0])(payload, next1)))
-        }
         FastSlice::Two(_) | FastSlice::Many(_) => {
           let slice = fast.as_slice();
           let all_unscoped = snap.all_unscoped();
-          let target_scope = scope.0.as_slice();
-          let snap_ep = snap.dispose_epoch();
-          let mut first_idx = None;
-          for i in 0..slice.len() {
-            if EventBus::fast_entry_eligible(snap, &shard.dispose_epoch, all_unscoped, target_scope, snap_ep, i, payload.as_ref()) {
-              first_idx = Some(i);
-              break;
-            }
-          }
+          let first_idx = if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
+            Some(0)
+          } else {
+            let target_scope = scope.0.as_slice();
+            let snap_ep = snap.dispose_epoch();
+            (0..slice.len()).find(|&i| EventBus::fast_entry_eligible(snap, &shard.dispose_epoch, all_unscoped, target_scope, snap_ep, i, payload.as_ref()))
+          };
           let Some(i0) = first_idx else {
             args = Some((payload, inner));
             return Ok(None);
@@ -229,16 +209,17 @@ impl Context {
           let next: AsyncNext<E::Output> = if next_idx >= slice.len() {
             make_terminal_next(E::NAME, inner)
           } else {
-            let state = Arc::new(FastCascadeState {
-              snap: Arc::clone(snap),
-              fast: fast.clone(),
-              payload: Arc::clone(&payload),
-              scope: (!all_unscoped).then(|| scope.clone()),
-              name: E::NAME,
-              inner: Mutex::new(Some(inner)),
-              called: new_cascade_called(slice.len()),
-            });
-            Arc::new(move || fast_cascade_step_inner(&state, next_idx).unwrap_or_else(|| cascade_invoke_inner(state.name, lock(&state.inner).take())))
+            fast_cascade_next(
+              FastCascadeState {
+                snap: Arc::clone(snap),
+                payload: Arc::clone(&payload),
+                scope: (!all_unscoped).then(|| Box::new(scope.clone())),
+                name: E::NAME,
+                inner,
+                _marker: std::marker::PhantomData,
+              },
+              next_idx,
+            )
           };
           Ok(Some((slice[i0])(payload, next)))
         }
