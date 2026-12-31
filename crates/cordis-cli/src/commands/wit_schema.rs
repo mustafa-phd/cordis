@@ -101,13 +101,28 @@ pub fn run_schema_output(service: Option<&str>, out_path: Option<&str>) -> Resul
   Err(((service, out_path), "`cordis schema` requires the `json` feature".into()).1)
 }
 
+#[cfg(feature = "json")]
+fn has_explicit_title(mut schema: &SchemaType) -> bool {
+  for _ in 0..128 {
+    if schema.meta().and_then(|m| m.title.as_deref()).is_some_and(|t| !t.trim().is_empty()) {
+      return true;
+    }
+    match schema.kind() {
+      cordis_spec::schema::SchemaKind::Defs { root, .. } => schema = root,
+      _ => return false,
+    }
+  }
+  false
+}
+
 pub fn run_schema_file_output(schema_path: &str, out_path: Option<&str>) -> Result<CommandOutput, String> {
   #[cfg(feature = "json")]
   {
     let path = Path::new(schema_path);
     let schema: SchemaType = serde_json::from_slice(&read_bounded_bytes(path, MAX_CONFIG_FILE_BYTES).map_err(|e| format!("read schema {schema_path}: {e}"))?)
       .map_err(|e| format!("invalid SchemaType JSON {schema_path}: {e}"))?;
-    emit_schema_command_output(export_schema_type_json_schema(&schema, path.file_stem().and_then(|s| s.to_str()), None)?, out_path)
+    let fallback_title = (!has_explicit_title(&schema)).then(|| path.file_stem().and_then(|s| s.to_str())).flatten();
+    emit_schema_command_output(export_schema_type_json_schema(&schema, fallback_title, None)?, out_path)
   }
   #[cfg(not(feature = "json"))]
   Err(((schema_path, out_path), "`cordis schema --schema` requires the `json` feature".into()).1)

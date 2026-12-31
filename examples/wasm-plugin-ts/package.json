@@ -4,8 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "build": "tsc && mkdir -p build && npx jco componentize dist/plugin.js --wit ../wit --world-name plugin -o build/cordis_example_wasm_plugin_ts.wasm"
+    "typecheck": "npx --no-install tsc --noEmit",
+    "build": "npx --no-install tsc && mkdir -p build && npx --no-install jco componentize dist/plugin.js --wit ../wit --world-name plugin -o build/cordis_example_wasm_plugin_ts.wasm"
   },
   "devDependencies": {
     "@bytecodealliance/componentize-js": "^0.18.0",

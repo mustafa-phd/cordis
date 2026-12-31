@@ -121,7 +121,7 @@ const POLYGLOT_C_FILES: &[TemplateFile] = &[
   ),
   tf(
     "src/plugin.c",
-    "#include \"plugin.h\"\n#include <string.h>\n\nbool exports_cordis_plugin_guest_apply(plugin_list_u8_t *cfg, plugin_string_t *err) {\n  (void)cfg; (void)err;\n  plugin_string_t svc = { .ptr = (uint8_t *)\"{{project_name}}\", .len = sizeof(\"{{project_name}}\") - 1 };\n  return cordis_plugin_host_provide(&svc, err);\n}\nvoid exports_cordis_plugin_guest_dispose(void) {\n  plugin_string_t ev = { .ptr = (uint8_t *)\"lifecycle:disposed\", .len = 18 };\n  plugin_list_u8_t payload = { .ptr = NULL, .len = 0 };\n  cordis_plugin_host_emit(&ev, &payload);\n}\nbool exports_cordis_plugin_guest_on_call(plugin_string_t *svc, plugin_string_t *m, plugin_list_u8_t *a, plugin_list_u8_t *ret, plugin_string_t *err) {\n  (void)svc; (void)m; (void)a; (void)err;\n  ret->ptr = NULL; ret->len = 0;\n  return true;\n}\n",
+    "#include \"plugin.h\"\n#include <string.h>\n\nbool exports_cordis_plugin_guest_apply(plugin_list_u8_t *cfg, plugin_string_t *err) {\n  (void)cfg;\n  plugin_string_t svc = { .ptr = (uint8_t *)\"{{project_name}}\", .len = sizeof(\"{{project_name}}\") - 1 };\n  return cordis_plugin_host_provide(&svc, err);\n}\nbool exports_cordis_plugin_guest_on_event(plugin_string_t *topic, plugin_list_u8_t *payload, plugin_string_t *err) {\n  (void)topic; (void)payload; (void)err;\n  return true;\n}\nbool exports_cordis_plugin_guest_on_call(plugin_string_t *svc, plugin_string_t *m, plugin_list_u8_t *a, plugin_list_u8_t *ret, plugin_string_t *err) {\n  (void)svc; (void)m; (void)a; (void)err;\n  ret->ptr = NULL; ret->len = 0;\n  return true;\n}\nvoid exports_cordis_plugin_guest_dispose(void) {\n  plugin_string_t ev = { .ptr = (uint8_t *)\"lifecycle:disposed\", .len = 18 };\n  plugin_list_u8_t payload = { .ptr = NULL, .len = 0 };\n  uint32_t delivered = 0;\n  plugin_string_t err = { 0 };\n  if (!cordis_plugin_host_emit(&ev, &payload, &delivered, &err)) {\n    plugin_string_free(&err);\n  }\n}\n",
   ),
   tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
   tf(".gitignore", SHARED_GITIGNORE),
@@ -138,7 +138,7 @@ const POLYGLOT_CPP_FILES: &[TemplateFile] = &[
   ),
   tf(
     "src/plugin.cpp",
-    "extern \"C\" {\n#include \"plugin.h\"\n}\n\nextern \"C\" bool exports_cordis_plugin_guest_apply(plugin_list_u8_t *, plugin_string_t *err) {\n  plugin_string_t svc{reinterpret_cast<uint8_t *>(const_cast<char *>(\"{{project_name}}\")), sizeof(\"{{project_name}}\") - 1};\n  return cordis_plugin_host_provide(&svc, err);\n}\nextern \"C\" void exports_cordis_plugin_guest_dispose(void) {\n  plugin_string_t ev{reinterpret_cast<uint8_t *>(const_cast<char *>(\"lifecycle:disposed\")), 18};\n  plugin_list_u8_t payload{nullptr, 0};\n  cordis_plugin_host_emit(&ev, &payload);\n}\nextern \"C\" bool exports_cordis_plugin_guest_on_call(plugin_string_t *, plugin_string_t *, plugin_list_u8_t *, plugin_list_u8_t *ret, plugin_string_t *) {\n  ret->ptr = nullptr; ret->len = 0;\n  return true;\n}\n",
+    "extern \"C\" {\n#include \"plugin.h\"\n}\n\nextern \"C\" bool exports_cordis_plugin_guest_apply(plugin_list_u8_t *, plugin_string_t *err) {\n  plugin_string_t svc{reinterpret_cast<uint8_t *>(const_cast<char *>(\"{{project_name}}\")), sizeof(\"{{project_name}}\") - 1};\n  return cordis_plugin_host_provide(&svc, err);\n}\nextern \"C\" bool exports_cordis_plugin_guest_on_event(plugin_string_t *, plugin_list_u8_t *, plugin_string_t *) {\n  return true;\n}\nextern \"C\" bool exports_cordis_plugin_guest_on_call(plugin_string_t *, plugin_string_t *, plugin_list_u8_t *, plugin_list_u8_t *ret, plugin_string_t *) {\n  ret->ptr = nullptr; ret->len = 0;\n  return true;\n}\nextern \"C\" void exports_cordis_plugin_guest_dispose(void) {\n  plugin_string_t ev{reinterpret_cast<uint8_t *>(const_cast<char *>(\"lifecycle:disposed\")), 18};\n  plugin_list_u8_t payload{nullptr, 0};\n  uint32_t delivered = 0;\n  plugin_string_t err{};\n  if (!cordis_plugin_host_emit(&ev, &payload, &delivered, &err)) {\n    plugin_string_free(&err);\n  }\n}\n",
   ),
   tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
   tf(".gitignore", SHARED_GITIGNORE),
@@ -152,7 +152,7 @@ const POLYGLOT_GO_FILES: &[TemplateFile] = &[
   tf("go.mod", "module {{project_name}}\n\ngo 1.23\n\nrequire go.bytecodealliance.org/cm v0.2.2\n"),
   tf(
     "main.go",
-    "package main\n\nimport (\n\t\"go.bytecodealliance.org/cm\"\n\t\"{{project_name}}/internal/gen/cordis/plugin/guest\"\n\t\"{{project_name}}/internal/gen/cordis/plugin/host\"\n)\n\nfunc init() {\n\tguest.Exports.Apply = func(_ cm.List[uint8]) cm.Result[string, struct{}, string] {\n\t\tif r := host.Provide(\"{{project_name}}\"); r.IsErr() {\n\t\t\treturn cm.Err[cm.Result[string, struct{}, string]](*r.Err())\n\t\t}\n\t\treturn cm.OK[cm.Result[string, struct{}, string]](struct{}{})\n\t}\n\tguest.Exports.Dispose = func() { host.Emit(\"lifecycle:disposed\", cm.NewList[uint8](nil, 0)) }\n\tguest.Exports.OnCall = func(_, _ string, _ cm.List[uint8]) cm.Result[cm.List[uint8], cm.List[uint8], string] {\n\t\treturn cm.OK[cm.Result[cm.List[uint8], cm.List[uint8], string]](cm.NewList[uint8](nil, 0))\n\t}\n}\n\nfunc main() {}\n",
+    "package main\n\nimport (\n\t\"go.bytecodealliance.org/cm\"\n\t\"{{project_name}}/internal/gen/cordis/plugin/guest\"\n\t\"{{project_name}}/internal/gen/cordis/plugin/host\"\n)\n\nfunc init() {\n\tguest.Exports.Apply = func(_ cm.List[uint8]) cm.Result[string, struct{}, string] {\n\t\tif r := host.Provide(\"{{project_name}}\"); r.IsErr() {\n\t\t\treturn cm.Err[cm.Result[string, struct{}, string]](*r.Err())\n\t\t}\n\t\treturn cm.OK[cm.Result[string, struct{}, string]](struct{}{})\n\t}\n\tguest.Exports.OnEvent = func(_ string, _ cm.List[uint8]) cm.Result[string, struct{}, string] {\n\t\treturn cm.OK[cm.Result[string, struct{}, string]](struct{}{})\n\t}\n\tguest.Exports.OnCall = func(_, _ string, _ cm.List[uint8]) cm.Result[string, cm.List[uint8], string] {\n\t\treturn cm.OK[cm.Result[string, cm.List[uint8], string]](cm.NewList[uint8](nil, 0))\n\t}\n\tguest.Exports.Dispose = func() {\n\t\t_ = host.Emit(\"lifecycle:disposed\", cm.NewList[uint8](nil, 0))\n\t}\n}\n\nfunc main() {}\n",
   ),
   tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
   tf(".gitignore", SHARED_GITIGNORE),
@@ -161,15 +161,15 @@ const POLYGLOT_GO_FILES: &[TemplateFile] = &[
 const POLYGLOT_JS_FILES: &[TemplateFile] = &[
   tf(
     "cordis.yml",
-    "# Cordis JavaScript WASM plugin ({{project_name}}, cordis:plugin@1.0.0)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  profile: polyglot\n  build:\n    - sh\n    - -c\n    - mkdir -p build && jco componentize src/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm\n  watch_extensions: [\"js\", \"mjs\", \"cjs\", \"wit\"]\n  allowed_provides: [{{project_name}}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n",
+    "# Cordis JavaScript WASM plugin ({{project_name}}, cordis:plugin@1.0.0)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  profile: polyglot\n  build: [\"npm\", \"run\", \"build\"]\n  watch_extensions: [\"js\", \"mjs\", \"cjs\", \"wit\"]\n  allowed_provides: [{{project_name}}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n",
   ),
   tf(
     "package.json",
-    "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"build\": \"mkdir -p build && npx jco componentize src/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm\"\n  },\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\"\n  }\n}\n",
+    "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"build\": \"mkdir -p build && npx --no-install jco componentize src/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm\"\n  },\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\"\n  }\n}\n",
   ),
   tf(
     "src/plugin.js",
-    "import { emit, provide } from 'cordis:plugin/host@1.0.0';\n\nexport const guest = {\n  apply() { provide('{{project_name}}'); },\n  dispose() { emit('lifecycle:disposed', new Uint8Array()); },\n  onCall() { return new Uint8Array(); },\n};\n",
+    "import { emit, provide } from 'cordis:plugin/host@1.0.0';\n\nexport const guest = {\n  apply() { provide('{{project_name}}'); },\n  onEvent(_topic, _payload) {},\n  onCall() { return new Uint8Array(); },\n  dispose() { try { emit('lifecycle:disposed', new Uint8Array()); } catch {} },\n};\n",
   ),
   tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
   tf(".gitignore", SHARED_GITIGNORE),
@@ -186,7 +186,7 @@ const POLYGLOT_PYTHON_FILES: &[TemplateFile] = &[
   ),
   tf(
     "app.py",
-    "from plugin.exports import Guest as BaseGuest\nfrom plugin.imports import host\n\nclass Guest(BaseGuest):\n    def apply(self, config: bytes) -> None:\n        host.provide(\"{{project_name}}\")\n\n    def dispose(self) -> None:\n        host.emit(\"lifecycle:disposed\", b\"\")\n\n    def on_call(self, service: str, method: str, args: bytes) -> bytes:\n        return b\"\"\n",
+    "from plugin.exports import Guest as BaseGuest\nfrom plugin.imports import host\n\nclass Guest(BaseGuest):\n    def apply(self, config: bytes) -> None:\n        host.provide(\"{{project_name}}\")\n\n    def on_event(self, topic: str, payload: bytes) -> None:\n        del topic, payload\n\n    def on_call(self, service: str, method: str, args: bytes) -> bytes:\n        return b\"\"\n\n    def dispose(self) -> None:\n        try:\n            host.emit(\"lifecycle:disposed\", b\"\")\n        except Exception:\n            pass\n",
   ),
   tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
   tf(".gitignore", SHARED_GITIGNORE),
@@ -195,19 +195,23 @@ const POLYGLOT_PYTHON_FILES: &[TemplateFile] = &[
 const POLYGLOT_TS_FILES: &[TemplateFile] = &[
   tf(
     "cordis.yml",
-    "# Cordis TypeScript WASM plugin ({{project_name}}, cordis:plugin@1.0.0)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  profile: polyglot\n  build:\n    - sh\n    - -c\n    - tsc && mkdir -p build && jco componentize dist/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm\n  watch_extensions: [\"ts\", \"mts\", \"cts\", \"wit\"]\n  allowed_provides: [{{project_name}}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n",
+    "# Cordis TypeScript WASM plugin ({{project_name}}, cordis:plugin@1.0.0)\n- id: {{project_name}}\n  name: ./build/{{crate_name}}.wasm\n  source: .\n  profile: polyglot\n  build: [\"npm\", \"run\", \"build\"]\n  watch_extensions: [\"ts\", \"mts\", \"cts\", \"wit\"]\n  allowed_provides: [{{project_name}}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n",
   ),
   tf(
     "package.json",
-    "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"typecheck\": \"tsc --noEmit\",\n    \"build\": \"tsc && mkdir -p build && npx jco componentize dist/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm\"\n  },\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\",\n    \"typescript\": \"^5.7.0\"\n  }\n}\n",
+    "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"typecheck\": \"npx --no-install tsc --noEmit\",\n    \"build\": \"npx --no-install tsc && mkdir -p build && npx --no-install jco componentize dist/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm\"\n  },\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\",\n    \"typescript\": \"^5.7.0\"\n  }\n}\n",
   ),
   tf(
     "tsconfig.json",
     "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"ES2022\",\n    \"moduleResolution\": \"bundler\",\n    \"outDir\": \"dist\",\n    \"rootDir\": \"src\",\n    \"strict\": true,\n    \"skipLibCheck\": true\n  },\n  \"include\": [\"src/**/*.ts\"]\n}\n",
   ),
   tf(
+    "src/wit.d.ts",
+    "declare module 'cordis:plugin/host@1.0.0' {\n  export type Level = 'trace' | 'debug' | 'info' | 'warn' | 'error';\n  export function log(level: Level, message: string): void;\n  export function subscribe(topic: string): void;\n  export function emit(topic: string, payload: Uint8Array): number;\n  export function provide(service: string): void;\n  export function call(service: string, method: string, payload: Uint8Array): Uint8Array;\n}\n",
+  ),
+  tf(
     "src/plugin.ts",
-    "import { emit, provide } from 'cordis:plugin/host@1.0.0';\n\nexport const guest = {\n  apply(_config: Uint8Array): void { provide('{{project_name}}'); },\n  dispose(): void { emit('lifecycle:disposed', new Uint8Array()); },\n  onCall(_service: string, _method: string, _args: Uint8Array): Uint8Array { return new Uint8Array(); },\n};\n",
+    "import { emit, provide } from 'cordis:plugin/host@1.0.0';\n\nexport const guest = {\n  apply(_config: Uint8Array): void { provide('{{project_name}}'); },\n  onEvent(_topic: string, _payload: Uint8Array): void {},\n  onCall(_service: string, _method: string, _args: Uint8Array): Uint8Array { return new Uint8Array(); },\n  dispose(): void { try { emit('lifecycle:disposed', new Uint8Array()); } catch {} },\n};\n",
   ),
   tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
   tf(".gitignore", SHARED_GITIGNORE),
@@ -297,7 +301,7 @@ pub fn to_valid_cargo_name(name: &str) -> String {
 }
 pub fn validate_template_rel_path(p: &str) -> Result<PathBuf, String> {
   let (err, path) = (|| format!("unsafe template path \"{p}\""), Path::new(p));
-  ensure(!(p.is_empty() || p.bytes().any(|b| matches!(b, 0 | b'\\')) || cordis_fs::has_traversal_or_abs(path)), err)?;
+  ensure(!(p.is_empty() || p.contains('\\') || p.chars().any(char::is_control) || cordis_fs::has_traversal_or_abs(path)), err)?;
   let mut clean = PathBuf::new();
   for c in path.components() {
     if let Component::Normal(s) = c {
@@ -401,33 +405,50 @@ fn find_empty_flow_seq_span(raw: &str) -> Option<(usize, usize)> {
   }
   None
 }
-fn render_add_yaml_snippet(tpl: BuiltinTemplate, cargo: &str, crate_name: &str, rel_dir: &str, items: &[cordis_spec::value::ConfigValue]) -> String {
+fn pick_unique_server_id(items: &[cordis_spec::value::ConfigValue], new_plugin_id: &str) -> String {
+  let is_taken = |cand: &str| cand == new_plugin_id || items.iter().any(|it| it.spec_id() == Some(cand));
+  if !is_taken("server") {
+    return "server".to_owned();
+  }
+  if !is_taken("http-server") {
+    return "http-server".to_owned();
+  }
+  (2usize..).map(|n| format!("http-server-{n}")).find(|cand| !is_taken(cand)).unwrap_or_else(|| "http-server".to_owned())
+}
+fn yaml_scalar(s: &str) -> String {
+  let mut out = String::with_capacity(s.len() + 2);
+  crate::yaml::write_yaml_str(&mut out, s);
+  out
+}
+fn render_add_yaml_snippet(tpl: BuiltinTemplate, cargo: &str, wasm_name: &str, rel_dir: &str, items: &[cordis_spec::value::ConfigValue]) -> String {
   let mut out = String::with_capacity(256);
   if tpl == BuiltinTemplate::WasiHttp && !items.iter().any(|it| it.spec_name() == Some("@cordisjs/server")) {
-    let server_id = if items.iter().any(|it| it.spec_id() == Some("server")) { "http-server" } else { "server" };
+    let server_id = pick_unique_server_id(items, cargo);
     out.push_str(&format!("- id: {server_id}\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 5140\n\n"));
   }
+  let name_yaml = yaml_scalar(wasm_name);
+  let source_yaml = yaml_scalar(rel_dir);
   match tpl {
     BuiltinTemplate::WasmPlugin => {
       out.push_str(&format!(
-        "- id: {cargo}\n  name: ./{rel_dir}/target/wasm32-wasip2/release/{crate_name}.wasm\n  source: {rel_dir}\n  toolchain: rust\n  profile: standard\n  allowed_provides: [{cargo}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n"
+        "- id: {cargo}\n  name: {name_yaml}\n  source: {source_yaml}\n  toolchain: rust\n  profile: standard\n  allowed_provides: [{cargo}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n"
       ));
     }
     BuiltinTemplate::WasiHttp => {
       out.push_str(&format!(
-        "- id: {cargo}\n  name: ./{rel_dir}/target/wasm32-wasip2/release/{crate_name}.wasm\n  source: {rel_dir}\n  toolchain: rust\n  world: wasi-http\n  profile: standard\n  routes:\n    - method: GET\n      path: /\n    - method: GET\n      path: /health\n"
+        "- id: {cargo}\n  name: {name_yaml}\n  source: {source_yaml}\n  toolchain: rust\n  world: wasi-http\n  profile: standard\n  routes:\n    - method: GET\n      path: /\n    - method: GET\n      path: /health\n"
       ));
     }
     BuiltinTemplate::WasiCloud => {
       out.push_str(&format!(
-        "- id: {cargo}\n  name: ./{rel_dir}/target/wasm32-wasip2/release/{crate_name}.wasm\n  source: {rel_dir}\n  toolchain: rust\n  world: wasi-cloud\n  profile: standard\n  allowed_provides: [{cargo}]\n  allowed_kv_stores:\n    - default\n  allowed_variables:\n    - greeting\n"
+        "- id: {cargo}\n  name: {name_yaml}\n  source: {source_yaml}\n  toolchain: rust\n  world: wasi-cloud\n  profile: standard\n  allowed_provides: [{cargo}]\n  allowed_kv_stores:\n    - default\n  allowed_variables:\n    - greeting\n"
       ));
     }
     BuiltinTemplate::RustApp => {}
   }
   out
 }
-fn merge_plugin_yaml(existing: &str, items: &[cordis_spec::value::ConfigValue], snippet: &str) -> Result<String, String> {
+fn merge_plugin_yaml(existing: &str, items: &[cordis_spec::value::ConfigValue], snippet: &str, expected_id: &str, expected_name: &str, expected_source: &str) -> Result<String, String> {
   let updated = if items.is_empty() {
     if let Some((start, end)) = find_empty_flow_seq_span(existing) {
       let before = &existing[..start];
@@ -470,7 +491,24 @@ fn merge_plugin_yaml(existing: &str, items: &[cordis_spec::value::ConfigValue], 
   if let Some(err) = reparsed.errors.first() {
     return Err(format!("updated cordis.yml failed YAML validation: {err}"));
   }
-  ensure(matches!(reparsed.value, cordis_spec::value::ConfigValue::Array(_)), || "updated cordis.yml is not a top-level YAML sequence".to_owned())?;
+  let cordis_spec::value::ConfigValue::Array(reparsed_items) = reparsed.value else {
+    return Err("updated cordis.yml is not a top-level YAML sequence".to_owned());
+  };
+  let mut seen_ids = std::collections::HashSet::with_capacity(reparsed_items.len());
+  for item in &reparsed_items {
+    if let Some(id) = item.spec_id()
+      && !seen_ids.insert(id)
+    {
+      return Err(format!("updated cordis.yml contains duplicate plugin id \"{id}\""));
+    }
+  }
+  let Some(last) = reparsed_items.last() else {
+    return Err("updated cordis.yml is empty after appending plugin".to_owned());
+  };
+  let actual_source = last.as_object_ref().and_then(|o| o.get("source")).and_then(cordis_spec::value::ConfigValue::as_str);
+  ensure(last.spec_id() == Some(expected_id) && last.spec_name() == Some(expected_name) && actual_source == Some(expected_source), || {
+    "updated cordis.yml failed integrity verification for appended plugin entry".to_owned()
+  })?;
   Ok(updated)
 }
 fn pick_add_tpl<R: BufRead>(a: &AddArgs, r: &mut R) -> ScaffoldRes<BuiltinTemplate> {
@@ -546,8 +584,9 @@ fn add_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &AddArgs, cwd: &Path, r: &m
   };
   let rel_dir = rel_path.to_string_lossy().replace('\\', "/");
   let target_dir = manifest_dir.join(&rel_path);
-  let snippet = render_add_yaml_snippet(tpl, &cargo, &crate_name, &rel_dir, &items);
-  let updated_yaml = merge_plugin_yaml(&manifest_raw, &items, &snippet)?;
+  let wasm_name = format!("./{rel_dir}/target/wasm32-wasip2/release/{crate_name}.wasm");
+  let snippet = render_add_yaml_snippet(tpl, &cargo, &wasm_name, &rel_dir, &items);
+  let updated_yaml = merge_plugin_yaml(&manifest_raw, &items, &snippet, &cargo, &wasm_name, &rel_dir)?;
   let st = match cordis_integrity::fs_confinement::open_path_nofollow(&target_dir) {
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => NotFound,
     Err(e) if cordis_integrity::fs_confinement::is_eloop(&e) || (e.kind() == std::io::ErrorKind::InvalidInput && e.to_string().contains("symlink")) => {
