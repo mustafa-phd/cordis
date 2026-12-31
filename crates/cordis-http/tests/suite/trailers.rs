@@ -5,73 +5,13 @@ use bytes::Bytes;
 use cordis_http::{HttpConfig, HttpError, HttpHeaders, RequestBody, RequestConfig, ready_trailers};
 use futures_util::stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-use crate::common::single_worker_http;
-
-async fn read_h1_request_with_trailers(sock: &mut TcpStream) -> (String, Vec<u8>, Vec<(String, String)>) {
-  let mut raw = Vec::new();
-  let mut buf = [0u8; 4096];
-  let head_end = loop {
-    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-      break pos + 4;
-    }
-    let n = sock.read(&mut buf).await.expect("read h1 headers");
-    assert!(n > 0, "eof before headers");
-    raw.extend_from_slice(&buf[..n]);
-  };
-  let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
-  let mut rest = raw[head_end..].to_vec();
-  let mut body = Vec::new();
-  let mut trailers = Vec::new();
-  if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-    loop {
-      let line_end = loop {
-        if let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
-          break pos;
-        }
-        let n = sock.read(&mut buf).await.expect("read chunk size");
-        assert!(n > 0, "eof before chunk size");
-        rest.extend_from_slice(&buf[..n]);
-      };
-      let sz_str = std::str::from_utf8(&rest[..line_end]).expect("utf8 chunk size").split(';').next().unwrap().trim();
-      let sz = usize::from_str_radix(sz_str, 16).expect("hex chunk size");
-      rest.drain(..line_end + 2);
-      if sz == 0 {
-        break;
-      }
-      while rest.len() < sz + 2 {
-        let n = sock.read(&mut buf).await.expect("read chunk data");
-        assert!(n > 0, "eof in chunk data");
-        rest.extend_from_slice(&buf[..n]);
-      }
-      body.extend_from_slice(&rest[..sz]);
-      assert_eq!(&rest[sz..sz + 2], b"\r\n");
-      rest.drain(..sz + 2);
-    }
-    loop {
-      let line_end = loop {
-        if let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
-          break pos;
-        }
-        let n = sock.read(&mut buf).await.expect("read trailer line");
-        assert!(n > 0, "eof before trailer terminator");
-        rest.extend_from_slice(&buf[..n]);
-      };
-      if line_end == 0 {
-        rest.drain(..2);
-        break;
-      }
-      let line = std::str::from_utf8(&rest[..line_end]).expect("utf8 trailer line").to_owned();
-      rest.drain(..line_end + 2);
-      if let Some((k, v)) = line.split_once(':') {
-        trailers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
-      }
-    }
-  }
-  (head, body, trailers)
-}
+use crate::common::{
+  accept_h2_get_stream, h2_decode_literal_block, h2_encode_literal_headers, http_with_transport, read_h1_request_full, read_h1_request_with_trailers, read_h2_frame, request_path, single_worker_http,
+  single_worker_transport, write_h2_frame,
+};
 
 #[tokio::test]
 async fn http1_chunked_request_and_response_trailers_roundtrip() {
@@ -186,13 +126,7 @@ async fn http1_keepalive_chunked_response_trailers_no_cross_request_leak() {
 #[tokio::test]
 async fn http1_gzip_chunked_response_preserves_trailers_across_decompression() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
-  use flate2::Compression;
-  use flate2::write::GzEncoder;
-  use std::io::Write;
-
-  let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-  enc.write_all(b"compressed-payload-with-trailers").unwrap();
-  let gz = enc.finish().unwrap();
+  let gz = crate::common::compression::gzip_bytes(b"compressed-payload-with-trailers");
 
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gz server");
   let port = listener.local_addr().unwrap().port();
@@ -212,106 +146,6 @@ async fn http1_gzip_chunked_response_preserves_trailers_across_decompression() {
   let tr = tr_fut.await.expect("gz tr ok").expect("gz tr some");
   assert_eq!(tr.get("x-compressed-trailer"), Some("intact"));
   server_task.await.expect("server task");
-}
-
-fn h2_encode_int(dst: &mut Vec<u8>, prefix_bits: u8, prefix_mask: u8, value: usize) {
-  let max_prefix = (1usize << prefix_bits) - 1;
-  if value < max_prefix {
-    dst.push(prefix_mask | (value as u8));
-  } else {
-    dst.push(prefix_mask | (max_prefix as u8));
-    let mut rem = value - max_prefix;
-    while rem >= 128 {
-      dst.push(((rem & 0x7F) as u8) | 0x80);
-      rem >>= 7;
-    }
-    dst.push(rem as u8);
-  }
-}
-
-fn h2_encode_literal_headers(headers: &[(&str, &str)]) -> Vec<u8> {
-  let mut out = Vec::new();
-  for (k, v) in headers {
-    out.push(0x00);
-    h2_encode_int(&mut out, 7, 0x00, k.len());
-    out.extend_from_slice(k.as_bytes());
-    h2_encode_int(&mut out, 7, 0x00, v.len());
-    out.extend_from_slice(v.as_bytes());
-  }
-  out
-}
-
-fn h2_decode_int(buf: &[u8], pos: &mut usize, prefix_bits: u8) -> usize {
-  let max_prefix = (1usize << prefix_bits) - 1;
-  let first = (buf[*pos] as usize) & max_prefix;
-  *pos += 1;
-  if first < max_prefix {
-    return first;
-  }
-  let mut m = 0u32;
-  let mut val = first;
-  loop {
-    let b = buf[*pos] as usize;
-    *pos += 1;
-    val += (b & 0x7F) << m;
-    if (b & 0x80) == 0 {
-      break;
-    }
-    m += 7;
-  }
-  val
-}
-
-fn h2_decode_literal_block(block: &[u8]) -> Vec<(String, String)> {
-  let mut out = Vec::new();
-  let mut pos = 0usize;
-  while pos < block.len() {
-    assert_eq!(block[pos], 0x00, "expected literal without indexing new name");
-    pos += 1;
-    assert_eq!(block[pos] & 0x80, 0, "expected non-huffman name");
-    let nlen = h2_decode_int(block, &mut pos, 7);
-    let name = std::str::from_utf8(&block[pos..pos + nlen]).unwrap().to_owned();
-    pos += nlen;
-    assert_eq!(block[pos] & 0x80, 0, "expected non-huffman value");
-    let vlen = h2_decode_int(block, &mut pos, 7);
-    let val = std::str::from_utf8(&block[pos..pos + vlen]).unwrap().to_owned();
-    pos += vlen;
-    out.push((name, val));
-  }
-  out
-}
-
-async fn write_h2_frame(sock: &mut TcpStream, ftype: u8, flags: u8, stream_id: u32, payload: &[u8]) {
-  let len = payload.len();
-  let hdr = [
-    ((len >> 16) & 0xFF) as u8,
-    ((len >> 8) & 0xFF) as u8,
-    (len & 0xFF) as u8,
-    ftype,
-    flags,
-    ((stream_id >> 24) & 0x7F) as u8,
-    ((stream_id >> 16) & 0xFF) as u8,
-    ((stream_id >> 8) & 0xFF) as u8,
-    (stream_id & 0xFF) as u8,
-  ];
-  sock.write_all(&hdr).await.unwrap();
-  if !payload.is_empty() {
-    sock.write_all(payload).await.unwrap();
-  }
-}
-
-async fn read_h2_frame(sock: &mut TcpStream) -> (u8, u8, u32, Vec<u8>) {
-  let mut hdr = [0u8; 9];
-  sock.read_exact(&mut hdr).await.unwrap();
-  let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
-  let ftype = hdr[3];
-  let flags = hdr[4];
-  let stream_id = u32::from_be_bytes([hdr[5] & 0x7F, hdr[6], hdr[7], hdr[8]]);
-  let mut payload = vec![0u8; len];
-  if len > 0 {
-    sock.read_exact(&mut payload).await.unwrap();
-  }
-  (ftype, flags, stream_id, payload)
 }
 
 #[tokio::test]
@@ -435,7 +269,7 @@ async fn spoofed_internal_trailer_header_cannot_steal_concurrent_victim_trailers
       let Ok((mut sock, _)) = h1_att_listener.accept().await else { break };
       tokio::spawn(async move {
         let (head, _, _) = read_h1_request_with_trailers(&mut sock).await;
-        let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+        let path = request_path(&head);
         let spoof_id = path.rsplit('/').next().unwrap_or("1");
         let resp = if path.starts_with("/non-chunked/") {
           format!("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nX-Cordis-Internal-Trailer-Id: {spoof_id}\r\nConnection: close\r\n\r\nattacker")
@@ -459,19 +293,7 @@ async fn spoofed_internal_trailer_header_cannot_steal_concurrent_victim_trailers
   let h2_att_port = h2_att_listener.local_addr().unwrap().port();
   let h2_att_srv = tokio::spawn(async move {
     let Ok((mut sock, _)) = h2_att_listener.accept().await else { return };
-    let mut preface = [0u8; 24];
-    if sock.read_exact(&mut preface).await.is_err() {
-      return;
-    }
-    write_h2_frame(&mut sock, 0x04, 0x00, 0, &[]).await;
-    let req_sid = loop {
-      let (ftype, flags, sid, _) = read_h2_frame(&mut sock).await;
-      if ftype == 0x04 && (flags & 0x01) == 0 {
-        write_h2_frame(&mut sock, 0x04, 0x01, 0, &[]).await;
-      } else if ftype == 0x01 {
-        break sid;
-      }
-    };
+    let Some(req_sid) = accept_h2_get_stream(&mut sock).await else { return };
     let mut hdr_block = vec![0x88]; // :status 200
     hdr_block.extend_from_slice(&h2_encode_literal_headers(&[("x-cordis-internal-trailer-id", SPOOF_IDS[1])]));
     write_h2_frame(&mut sock, 0x01, 0x04, req_sid, &hdr_block).await;
@@ -574,19 +396,7 @@ async fn dropped_streaming_trailers_propagate_transport_error_and_clean_eof_retu
     let port = listener.local_addr().unwrap().port();
     let task = tokio::spawn(async move {
       let Ok((mut sock, _)) = listener.accept().await else { return };
-      let mut preface = [0u8; 24];
-      if sock.read_exact(&mut preface).await.is_err() {
-        return;
-      }
-      write_h2_frame(&mut sock, 0x04, 0x00, 0, &[]).await;
-      let sid = loop {
-        let (ftype, flags, sid, _) = read_h2_frame(&mut sock).await;
-        if ftype == 0x04 && (flags & 0x01) == 0 {
-          write_h2_frame(&mut sock, 0x04, 0x01, 0, &[]).await;
-        } else if ftype == 0x01 {
-          break sid;
-        }
-      };
+      let Some(sid) = accept_h2_get_stream(&mut sock).await else { return };
       write_h2_frame(&mut sock, 0x01, 0x04, sid, &[0x88]).await;
       if clean_eof {
         write_h2_frame(&mut sock, 0x00, 0x01, sid, b"h2-clean-ok").await;
@@ -662,7 +472,6 @@ async fn dropped_streaming_trailers_propagate_transport_error_and_clean_eof_retu
 #[tokio::test]
 async fn http10_gating_and_malformed_or_aborted_chunked_responses_reclaim_trailer_registry() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
-  use cordis_http::{NtexHttpTransport, NtexTransportConfig};
 
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind leak test server");
   let port = listener.local_addr().unwrap().port();
@@ -673,7 +482,7 @@ async fn http10_gating_and_malformed_or_aborted_chunked_responses_reclaim_traile
         let mut buf = [0u8; 4096];
         let Ok(n) = sock.read(&mut buf).await else { return };
         let head = String::from_utf8_lossy(&buf[..n]);
-        let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+        let path = request_path(&head);
         match path {
           "/http10-chunked" => {
             let _ = sock.write_all(b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nX-Cordis-Internal-Trailer-Id: 00000000000000000000000000000001\r\n\r\n5\r\nhello\r\n0\r\n\r\n").await;
@@ -702,8 +511,8 @@ async fn http10_gating_and_malformed_or_aborted_chunked_responses_reclaim_traile
     }
   });
 
-  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-  let (_ctx, http) = crate::common::http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
+  let transport = Arc::new(single_worker_transport());
+  let (_ctx, http) = http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
 
   // 1a. HTTP/1.0 response with Transfer-Encoding: chunked must never register or leak a TrailerRegistry entry.
   if let Ok(r10) = http.get(format!("http://127.0.0.1:{port}/http10-chunked")).send().await {
@@ -927,7 +736,6 @@ async fn h2_streaming_request_trailers_and_h1_passthrough_sync() {
 #[tokio::test]
 async fn single_read_chunked_fast_path_inline_trailers_spoof_and_slab_reuse() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
-  use cordis_http::{NtexHttpTransport, NtexTransportConfig};
   use tokio::sync::Notify;
 
   // 1. Keep-alive server serving:
@@ -959,7 +767,7 @@ async fn single_read_chunked_fast_path_inline_trailers_spoof_and_slab_reuse() {
             break;
           }
           let req = String::from_utf8_lossy(&buf[..n]);
-          let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+          let path = request_path(&req);
           let res = if path.starts_with("/empty-tr/") {
             sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n").await
           } else if path.starts_with("/inline-tr/") {
@@ -998,8 +806,8 @@ async fn single_read_chunked_fast_path_inline_trailers_spoof_and_slab_reuse() {
     sock.write_all(b"0\r\nX-Victim-Tag: safe\r\n\r\n").await.unwrap();
   });
 
-  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-  let (_ctx, http) = crate::common::http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
+  let transport = Arc::new(single_worker_transport());
+  let (_ctx, http) = http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
 
   // Start concurrent victim on the same single worker.
   let victim_resp = http.get(format!("http://127.0.0.1:{victim_port}/victim")).send().await.expect("victim head");
@@ -1063,7 +871,6 @@ async fn single_read_chunked_fast_path_inline_trailers_spoof_and_slab_reuse() {
 #[tokio::test]
 async fn capture_trailers_false_bypasses_h1_wire_while_preserving_anti_spoof_req_trailers_and_h2() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
-  use cordis_http::{NtexHttpTransport, NtexTransportConfig};
 
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gated h1 server");
   let port = listener.local_addr().unwrap().port();
@@ -1080,7 +887,7 @@ async fn capture_trailers_false_bypasses_h1_wire_while_preserving_anti_spoof_req
             break;
           }
           let (head, body, trailers) = read_h1_request_with_trailers(&mut sock).await;
-          let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+          let path = request_path(&head);
           if path == "/req-tr" {
             if let Some(tx) = tx_slot.lock().await.take() {
               let _ = tx.send((body, trailers));
@@ -1108,19 +915,7 @@ async fn capture_trailers_false_bypasses_h1_wire_while_preserving_anti_spoof_req
   let h2_port = h2_listener.local_addr().unwrap().port();
   let h2_srv = tokio::spawn(async move {
     let Ok((mut sock, _)) = h2_listener.accept().await else { return };
-    let mut preface = [0u8; 24];
-    if sock.read_exact(&mut preface).await.is_err() {
-      return;
-    }
-    write_h2_frame(&mut sock, 0x04, 0x00, 0, &[]).await;
-    let sid = loop {
-      let (ftype, flags, sid, _) = read_h2_frame(&mut sock).await;
-      if ftype == 0x04 && (flags & 0x01) == 0 {
-        write_h2_frame(&mut sock, 0x04, 0x01, 0, &[]).await;
-      } else if ftype == 0x01 {
-        break sid;
-      }
-    };
+    let Some(sid) = accept_h2_get_stream(&mut sock).await else { return };
     write_h2_frame(&mut sock, 0x01, 0x04, sid, &[0x88]).await;
     write_h2_frame(&mut sock, 0x00, 0x00, sid, b"h2-ok").await;
     let tr_block = h2_encode_literal_headers(&[("x-h2-native", "present")]);
@@ -1129,8 +924,8 @@ async fn capture_trailers_false_bypasses_h1_wire_while_preserving_anti_spoof_req
     let _ = sock.read(&mut drain).await;
   });
 
-  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-  let (_ctx, http) = crate::common::http_with_transport(HttpConfig::new().capture_trailers(false), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
+  let transport = Arc::new(single_worker_transport());
+  let (_ctx, http) = http_with_transport(HttpConfig::new().capture_trailers(false), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
 
   // 1. Default capture_trailers(false) skips H1 trailer capture and still strips spoofed internal header.
   let r1 = http.get(format!("http://127.0.0.1:{port}/spoof")).send().await.expect("spoof gated");
@@ -1164,96 +959,9 @@ async fn capture_trailers_false_bypasses_h1_wire_while_preserving_anti_spoof_req
   h2_srv.abort();
 }
 
-async fn read_h1_request_full(sock: &mut TcpStream) -> Option<(String, Vec<u8>, Vec<(String, String)>)> {
-  let mut raw = Vec::new();
-  let mut buf = [0u8; 8192];
-  let mut scanned = 0usize;
-  let head_end = loop {
-    let search_from = scanned.saturating_sub(3);
-    if let Some(rel) = raw[search_from..].windows(4).position(|w| w == b"\r\n\r\n") {
-      break search_from + rel + 4;
-    }
-    scanned = raw.len();
-    let n = sock.read(&mut buf).await.ok()?;
-    if n == 0 {
-      return None;
-    }
-    raw.extend_from_slice(&buf[..n]);
-  };
-  let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
-  let mut rest = raw[head_end..].to_vec();
-  let mut body = Vec::new();
-  let mut trailers = Vec::new();
-  let mut is_chunked = false;
-  let mut content_length: Option<usize> = None;
-  for line in head.lines().skip(1) {
-    if let Some((k, v)) = line.split_once(':') {
-      if k.eq_ignore_ascii_case("transfer-encoding") && v.trim().eq_ignore_ascii_case("chunked") {
-        is_chunked = true;
-      } else if k.eq_ignore_ascii_case("content-length") {
-        content_length = v.trim().parse::<usize>().ok();
-      }
-    }
-  }
-  if is_chunked {
-    loop {
-      let line_end = loop {
-        if let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
-          break pos;
-        }
-        let n = sock.read(&mut buf).await.expect("read chunk size");
-        assert!(n > 0, "eof before chunk size");
-        rest.extend_from_slice(&buf[..n]);
-      };
-      let sz_str = std::str::from_utf8(&rest[..line_end]).expect("utf8 chunk size").split(';').next().unwrap().trim();
-      let sz = usize::from_str_radix(sz_str, 16).expect("hex chunk size");
-      rest.drain(..line_end + 2);
-      if sz == 0 {
-        break;
-      }
-      while rest.len() < sz + 2 {
-        let n = sock.read(&mut buf).await.expect("read chunk data");
-        assert!(n > 0, "eof in chunk data");
-        rest.extend_from_slice(&buf[..n]);
-      }
-      body.extend_from_slice(&rest[..sz]);
-      assert_eq!(&rest[sz..sz + 2], b"\r\n");
-      rest.drain(..sz + 2);
-    }
-    loop {
-      let line_end = loop {
-        if let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
-          break pos;
-        }
-        let n = sock.read(&mut buf).await.expect("read trailer line");
-        assert!(n > 0, "eof before trailer terminator");
-        rest.extend_from_slice(&buf[..n]);
-      };
-      if line_end == 0 {
-        rest.drain(..2);
-        break;
-      }
-      let line = std::str::from_utf8(&rest[..line_end]).expect("utf8 trailer line").to_owned();
-      rest.drain(..line_end + 2);
-      if let Some((k, v)) = line.split_once(':') {
-        trailers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
-      }
-    }
-  } else if let Some(cl) = content_length {
-    while rest.len() < cl {
-      let n = sock.read(&mut buf).await.expect("read fixed body");
-      assert!(n > 0, "eof in fixed body");
-      rest.extend_from_slice(&buf[..n]);
-    }
-    body.extend_from_slice(&rest[..cl]);
-  }
-  Some((head, body, trailers))
-}
-
 #[tokio::test]
 async fn http1_large_request_head_and_many_headers_preserve_keepalive_response_trailers() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
-  use cordis_http::{NtexHttpTransport, NtexTransportConfig};
 
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind large head server");
   let port = listener.local_addr().unwrap().port();
@@ -1284,8 +992,8 @@ async fn http1_large_request_head_and_many_headers_preserve_keepalive_response_t
     }
   });
 
-  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-  let (_ctx, http) = crate::common::http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
+  let transport = Arc::new(single_worker_transport());
+  let (_ctx, http) = http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
   let base_url = format!("http://127.0.0.1:{port}");
 
   // 1. GET with >64 KiB request head (~80 KiB across 10 x 8 KiB headers).
@@ -1360,7 +1068,6 @@ async fn http1_large_request_head_and_many_headers_preserve_keepalive_response_t
 #[tokio::test]
 async fn http1_large_request_head_with_fixed_and_chunked_bodies_keepalive_and_req_trailers_fallback() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
-  use cordis_http::{NtexHttpTransport, NtexTransportConfig};
 
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind large body server");
   let port = listener.local_addr().unwrap().port();
@@ -1391,8 +1098,8 @@ async fn http1_large_request_head_with_fixed_and_chunked_bodies_keepalive_and_re
     }
   });
 
-  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-  let (_ctx, http) = crate::common::http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
+  let transport = Arc::new(single_worker_transport());
+  let (_ctx, http) = http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
   let base_url = format!("http://127.0.0.1:{port}");
   let pad = "b".repeat(8 * 1024);
 

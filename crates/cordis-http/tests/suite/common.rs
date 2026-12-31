@@ -999,6 +999,212 @@ async fn read_test_request(socket: &mut TcpStream) -> Option<TestRequest> {
   Some(TestRequest { method, path, headers, body })
 }
 
+pub(crate) async fn read_h1_request_full(sock: &mut TcpStream) -> Option<(String, Vec<u8>, Vec<(String, String)>)> {
+  let mut raw = Vec::new();
+  let mut buf = [0u8; 8192];
+  let mut scanned = 0usize;
+  let head_end = loop {
+    let search_from = scanned.saturating_sub(3);
+    if let Some(rel) = raw[search_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+      break search_from + rel + 4;
+    }
+    scanned = raw.len();
+    let n = sock.read(&mut buf).await.ok()?;
+    if n == 0 {
+      return None;
+    }
+    raw.extend_from_slice(&buf[..n]);
+  };
+  let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+  let mut rest = raw[head_end..].to_vec();
+  let mut body = Vec::new();
+  let mut trailers = Vec::new();
+  let mut is_chunked = false;
+  let mut content_length: Option<usize> = None;
+  for line in head.lines().skip(1) {
+    if let Some((k, v)) = line.split_once(':') {
+      if k.eq_ignore_ascii_case("transfer-encoding") && v.trim().eq_ignore_ascii_case("chunked") {
+        is_chunked = true;
+      } else if k.eq_ignore_ascii_case("content-length") {
+        content_length = v.trim().parse::<usize>().ok();
+      }
+    }
+  }
+  if is_chunked {
+    loop {
+      let line_end = loop {
+        if let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+          break pos;
+        }
+        let n = sock.read(&mut buf).await.expect("read chunk size");
+        assert!(n > 0, "eof before chunk size");
+        rest.extend_from_slice(&buf[..n]);
+      };
+      let sz_str = std::str::from_utf8(&rest[..line_end]).expect("utf8 chunk size").split(';').next().unwrap().trim();
+      let sz = usize::from_str_radix(sz_str, 16).expect("hex chunk size");
+      rest.drain(..line_end + 2);
+      if sz == 0 {
+        break;
+      }
+      while rest.len() < sz + 2 {
+        let n = sock.read(&mut buf).await.expect("read chunk data");
+        assert!(n > 0, "eof in chunk data");
+        rest.extend_from_slice(&buf[..n]);
+      }
+      body.extend_from_slice(&rest[..sz]);
+      assert_eq!(&rest[sz..sz + 2], b"\r\n");
+      rest.drain(..sz + 2);
+    }
+    loop {
+      let line_end = loop {
+        if let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+          break pos;
+        }
+        let n = sock.read(&mut buf).await.expect("read trailer line");
+        assert!(n > 0, "eof before trailer terminator");
+        rest.extend_from_slice(&buf[..n]);
+      };
+      if line_end == 0 {
+        rest.drain(..2);
+        break;
+      }
+      let line = std::str::from_utf8(&rest[..line_end]).expect("utf8 trailer line").to_owned();
+      rest.drain(..line_end + 2);
+      if let Some((k, v)) = line.split_once(':') {
+        trailers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+      }
+    }
+  } else if let Some(cl) = content_length {
+    while rest.len() < cl {
+      let n = sock.read(&mut buf).await.expect("read fixed body");
+      assert!(n > 0, "eof in fixed body");
+      rest.extend_from_slice(&buf[..n]);
+    }
+    body.extend_from_slice(&rest[..cl]);
+  }
+  Some((head, body, trailers))
+}
+
+pub(crate) async fn read_h1_request_with_trailers(sock: &mut TcpStream) -> (String, Vec<u8>, Vec<(String, String)>) {
+  read_h1_request_full(sock).await.expect("eof before headers")
+}
+
+fn h2_encode_int(dst: &mut Vec<u8>, prefix_bits: u8, prefix_mask: u8, value: usize) {
+  let max_prefix = (1usize << prefix_bits) - 1;
+  if value < max_prefix {
+    dst.push(prefix_mask | (value as u8));
+  } else {
+    dst.push(prefix_mask | (max_prefix as u8));
+    let mut rem = value - max_prefix;
+    while rem >= 128 {
+      dst.push(((rem & 0x7F) as u8) | 0x80);
+      rem >>= 7;
+    }
+    dst.push(rem as u8);
+  }
+}
+
+pub(crate) fn h2_encode_literal_headers(headers: &[(&str, &str)]) -> Vec<u8> {
+  let mut out = Vec::new();
+  for (k, v) in headers {
+    out.push(0x00);
+    h2_encode_int(&mut out, 7, 0x00, k.len());
+    out.extend_from_slice(k.as_bytes());
+    h2_encode_int(&mut out, 7, 0x00, v.len());
+    out.extend_from_slice(v.as_bytes());
+  }
+  out
+}
+
+fn h2_decode_int(buf: &[u8], pos: &mut usize, prefix_bits: u8) -> usize {
+  let max_prefix = (1usize << prefix_bits) - 1;
+  let first = (buf[*pos] as usize) & max_prefix;
+  *pos += 1;
+  if first < max_prefix {
+    return first;
+  }
+  let mut m = 0u32;
+  let mut val = first;
+  loop {
+    let b = buf[*pos] as usize;
+    *pos += 1;
+    val += (b & 0x7F) << m;
+    if (b & 0x80) == 0 {
+      break;
+    }
+    m += 7;
+  }
+  val
+}
+
+pub(crate) fn h2_decode_literal_block(block: &[u8]) -> Vec<(String, String)> {
+  let mut out = Vec::new();
+  let mut pos = 0usize;
+  while pos < block.len() {
+    assert_eq!(block[pos], 0x00, "expected literal without indexing new name");
+    pos += 1;
+    assert_eq!(block[pos] & 0x80, 0, "expected non-huffman name");
+    let nlen = h2_decode_int(block, &mut pos, 7);
+    let name = std::str::from_utf8(&block[pos..pos + nlen]).unwrap().to_owned();
+    pos += nlen;
+    assert_eq!(block[pos] & 0x80, 0, "expected non-huffman value");
+    let vlen = h2_decode_int(block, &mut pos, 7);
+    let val = std::str::from_utf8(&block[pos..pos + vlen]).unwrap().to_owned();
+    pos += vlen;
+    out.push((name, val));
+  }
+  out
+}
+
+pub(crate) async fn write_h2_frame(sock: &mut TcpStream, ftype: u8, flags: u8, stream_id: u32, payload: &[u8]) {
+  let len = payload.len();
+  let hdr = [
+    ((len >> 16) & 0xFF) as u8,
+    ((len >> 8) & 0xFF) as u8,
+    (len & 0xFF) as u8,
+    ftype,
+    flags,
+    ((stream_id >> 24) & 0x7F) as u8,
+    ((stream_id >> 16) & 0xFF) as u8,
+    ((stream_id >> 8) & 0xFF) as u8,
+    (stream_id & 0xFF) as u8,
+  ];
+  sock.write_all(&hdr).await.unwrap();
+  if !payload.is_empty() {
+    sock.write_all(payload).await.unwrap();
+  }
+}
+
+pub(crate) async fn read_h2_frame(sock: &mut TcpStream) -> (u8, u8, u32, Vec<u8>) {
+  let mut hdr = [0u8; 9];
+  sock.read_exact(&mut hdr).await.unwrap();
+  let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+  let ftype = hdr[3];
+  let flags = hdr[4];
+  let stream_id = u32::from_be_bytes([hdr[5] & 0x7F, hdr[6], hdr[7], hdr[8]]);
+  let mut payload = vec![0u8; len];
+  if len > 0 {
+    sock.read_exact(&mut payload).await.unwrap();
+  }
+  (ftype, flags, stream_id, payload)
+}
+
+pub(crate) async fn accept_h2_get_stream(sock: &mut TcpStream) -> Option<u32> {
+  let mut preface = [0u8; 24];
+  if sock.read_exact(&mut preface).await.is_err() {
+    return None;
+  }
+  write_h2_frame(sock, 0x04, 0x00, 0, &[]).await;
+  loop {
+    let (ftype, flags, sid, _) = read_h2_frame(sock).await;
+    if ftype == 0x04 && (flags & 0x01) == 0 {
+      write_h2_frame(sock, 0x04, 0x01, 0, &[]).await;
+    } else if ftype == 0x01 {
+      return Some(sid);
+    }
+  }
+}
+
 #[cfg(feature = "compression")]
 pub(crate) mod compression {
   use flate2::Compression;

@@ -4,7 +4,7 @@ use crate::{
   body::RequestBody, error::ConfigValidationError, error::HttpError, headers::HeaderPatch, headers::HttpHeaders, proxy::CompiledProxy, proxy::ProxyConfig, proxy::encode_basic_auth,
   url::sanitize_parsed_url, url::sanitize_url,
 };
-use crate::{retry::RetryConfig, retry::validate_retry_config, security::ClientIdentity, security::DnsResolver, security::HttpTlsConfig, security::SharedDnsResolver};
+use crate::{retry::RetryConfig, retry::validate_retry_config, security::DnsResolver, security::HttpTlsConfig, security::SharedDnsResolver};
 use cordis_core::AbortSignal;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt, future::Future, net::IpAddr, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
@@ -387,12 +387,9 @@ pub(crate) fn validate_http_config_full(config: &HttpConfig) -> Result<(Option<U
   }
   if let Some(tls) = &config.tls {
     tls.validate_version_bounds().map_err(|m| ve("tls".into(), m))?;
-    let empty = tls.client_identity().is_some_and(|id| match id {
-      ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => c.is_empty() || k.is_empty(),
-      ClientIdentity::PemBundle(b) => b.is_empty(),
-      ClientIdentity::Der { cert_chain_der: c, private_key_der: k } => c.is_empty() || c.iter().any(Vec::is_empty) || k.is_empty(),
-    });
-    ensure!(!empty, ve("tls.clientIdentity".into(), "client identity buffers must not be empty"));
+    if let Some(id) = tls.client_identity() {
+      id.validate_non_empty().map_err(|m| ve("tls.clientIdentity".into(), m))?;
+    }
     #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
     cached_http_rustls_client_config(tls).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() })?;
     #[cfg(all(not(target_arch = "wasm32"), not(feature = "tls")))]
