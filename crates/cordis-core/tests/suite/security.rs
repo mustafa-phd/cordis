@@ -1,4 +1,4 @@
-use cordis_core::{Component, Context, CoreError, EffectOutput, EventKey, EventListenerObserver, EventOptions, Fiber, FiberSnapshot, FiberState, Inject, ListenerEvent, RootHandle, Service, SyncMode};
+use cordis_core::{Component, Context, CoreError, EffectOutput, EventKey, EventOptions, Fiber, FiberSnapshot, FiberState, Inject, RootHandle, Service, SyncMode};
 use std::sync::{
   Arc, Mutex,
   atomic::{AtomicUsize, Ordering},
@@ -42,12 +42,7 @@ impl EventKey for SecOnlyB {
   type Output = ();
 }
 
-struct CountingObserver(Arc<AtomicUsize>);
-impl EventListenerObserver for CountingObserver {
-  fn on_enter(&self, _listener: &ListenerEvent<'_>) {
-    self.0.fetch_add(1, Ordering::Relaxed);
-  }
-}
+use crate::common::CountingObserver;
 
 #[tokio::test]
 async fn root_handle_constructs_runtime_and_child_contexts_cannot_escalate() {

@@ -23,9 +23,6 @@ static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 const ADM_SVC_STRIPES: usize = 64;
 pub(super) const LEASE_SHARDS: usize = 16;
 
-#[repr(align(64))]
-pub(super) struct PaddedLease<T>(pub(super) T);
-
 static NEXT_LEASE_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 #[inline(always)]
@@ -97,10 +94,13 @@ impl ContextInner {
       self.generation = 1;
     }
   }
+  fn push_isolate_entry(&mut self, name: Cow<'static, str>, realm: Option<RealmId>) {
+    self.isolate_named.insert(name, (realm.unwrap_or_default(), self.isolate_id));
+  }
   fn push_isolate(&mut self, name: Cow<'static, str>, realm: Option<RealmId>) {
     self.drop_root_admin();
     self.isolate_id = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
-    self.isolate_named.insert(name, (realm.unwrap_or_default(), self.isolate_id));
+    self.push_isolate_entry(name, realm);
   }
   fn push_intercept(&mut self, name: Cow<'static, str>, value: AnyArc) {
     let parent = self.intercepts.get(name.as_ref()).cloned();
@@ -297,7 +297,10 @@ impl Context {
     }
     self.map_inner(|i| {
       i.drop_root_admin();
-      it.for_each(|(n, r)| i.push_isolate(Cow::Owned(n.into()), r));
+      if it.peek().is_some() {
+        i.isolate_id = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
+        it.for_each(|(n, r)| i.push_isolate_entry(Cow::Owned(n.into()), r));
+      }
     })
   }
   pub fn intercept_named_batch<I: IntoIterator<Item = (N, AnyArc)>, N: Into<String>>(&self, entries: I) -> Context {
@@ -325,6 +328,8 @@ impl Context {
       vals.extend(node.value.downcast_ref::<M>().cloned());
       cur = node.parent.as_deref();
     }
-    (vals.extend(leading), vals.reverse(), f(&vals)).2
+    vals.extend(leading);
+    vals.reverse();
+    f(&vals)
   }
 }

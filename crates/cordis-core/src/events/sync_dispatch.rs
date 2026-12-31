@@ -583,7 +583,7 @@ impl EventBus {
           let w = sl.weak.take();
           if let Some(up) = w.as_ref().and_then(Weak::upgrade) {
             sl.weak.set(w);
-            if let Some(lease) = up.downcast_ref::<crate::context::PaddedLease<TypedFastSync<E::Payload>>>() {
+            if let Some(lease) = up.downcast_ref::<crate::utils::CachePadded<TypedFastSync<E::Payload>>>() {
               if let FastSync::One(f) = &lease.0.fast {
                 return SyncModeDispatch::run_fast_one(E::NAME, || f.call(payload)).map(|()| 1);
               }
@@ -631,8 +631,7 @@ impl EventBus {
   #[inline(always)]
   fn run_fast_collect_sync<E: EventKey<Mode = SyncMode>>(shard: &EventShard, snap: &HookSnap, scope: &Scope, mut payload: &E::Payload) -> Option<Result<Vec<E::Output>, Box<AggregateError>>> {
     if TypeId::of::<E::Output>() == TypeId::of::<()>() {
-      return <SyncModeDispatch as SyncDispatch<E>>::run_fast(shard, snap, scope, &mut payload)
-        .map(|res| res.map(|n| (0..n).filter_map(|_| (Box::new(()) as Box<dyn Any>).downcast::<E::Output>().ok().map(|b| *b)).collect()));
+      return <SyncModeDispatch as SyncDispatch<E>>::run_fast(shard, snap, scope, &mut payload).map(|res| res.map(|n| (0..n).filter_map(|_| unit_output::<E::Output>()).collect()));
     }
     let fast = snap.output_fast::<TypedSync<E::Payload, E::Output>>(EventListenerKind::Sync)?;
     let (snap_ep, is_err_rep) = (snap.dispose_epoch(), TypeId::of::<E::Payload>() == TypeId::of::<FiberErrorReport>());
@@ -727,7 +726,7 @@ impl EventBus {
           None
         } else if is_unit {
           Self::dispatch_sync::<E>(h, p)?;
-          (Box::new(()) as Box<dyn Any>).downcast::<E::Output>().ok().map(|b| *b)
+          unit_output::<E::Output>()
         } else if let Some(f) = h.handler.downcast::<TypedSync<E::Payload, E::Output>>(EventListenerKind::Sync, true) {
           Some(catch_sync(E::NAME, || f(p))?)
         } else {

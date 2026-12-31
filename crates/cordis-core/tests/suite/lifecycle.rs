@@ -22,9 +22,7 @@ impl Drop for OnDrop {
   }
 }
 
-fn noop_comp() -> Component {
-  Component::new(|_| Ok(EffectOutput::None))
-}
+use crate::common::noop_comp;
 fn poll_once_noop<F: Future>(fut: F) -> Poll<F::Output> {
   pin!(fut).poll(&mut TaskContext::from_waker(Waker::noop()))
 }

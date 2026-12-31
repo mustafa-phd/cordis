@@ -1,13 +1,13 @@
 use super::disposable::{DEFAULT_TIMEOUT, Disposable, DisposerFn, EffectEntry, EffectOutput, InternalDisposer, NEXT_FIBER_ID, UpdateHookFn, timeout_err_for};
 use crate::{
   component::ComponentRuntime,
-  context::{Context, LEASE_SHARDS, PaddedLease, RootState},
+  context::{Context, LEASE_SHARDS, RootState},
   events::{EventBus, HookEntry},
   inspect::{DependencyEdge, FiberInfo},
   reflect::{Inject, RealmId, declared_provisions, empty_inject},
   service::{BindingChain, BindingChainIds, CombinedLease, Service, ServiceBinding},
   utils::{
-    AbortSignal, AnyArc, CoreError, Deadline, EffectLabel, FastMap, IdPath, RealmMap, catch_sync,
+    AbortSignal, AnyArc, CachePadded, CoreError, Deadline, EffectLabel, FastMap, IdPath, RealmMap, catch_sync,
     chain::Chain,
     lock::{read, write},
     start_deadline, unit_arc,
@@ -102,7 +102,7 @@ pub(super) type UpdateHookEntry = (AtomicBool, UpdateHookFn);
 pub(super) type PendingUpdate = (AnyArc, oneshot::Sender<Result<(), CoreError>>);
 pub(super) type ApplyOutcome = Option<Result<Arc<EffectEntry>, (CoreError, bool)>>;
 pub(crate) type ChildCombinedMap = RwLock<FastMap<usize, Box<dyn Any + Send + Sync>>>;
-pub(crate) type ChildCombinedTable<S> = Box<[OnceLock<Arc<PaddedLease<CombinedLease<S>>>>; LEASE_SHARDS]>;
+pub(crate) type ChildCombinedTable<S> = Box<[OnceLock<Arc<CachePadded<CombinedLease<S>>>>; LEASE_SHARDS]>;
 pub(super) type CombinedLeaseBackrefs = Vec<(Weak<ChildCombinedMap>, usize)>;
 
 pub(super) fn release_combined_lease_backrefs(backrefs: CombinedLeaseBackrefs) {
@@ -185,6 +185,16 @@ impl FiberData {
   }
   pub(super) fn is_busy(&self) -> bool {
     self.driver_active || self.needs_restart || self.needs_reeval || self.has_pending_update()
+  }
+  #[inline]
+  pub(super) fn attach_mount(&mut self, mount_attach: Option<(Context, Disposable)>) -> Option<Disposable> {
+    let (fctx, pd) = mount_attach?;
+    if self.disposed {
+      Some(pd)
+    } else {
+      (self.ctx, self.parent_disposer) = (Some(fctx), Some(pd));
+      None
+    }
   }
   pub(super) fn take_cleanup_parts(&mut self) -> CleanupParts {
     let (sig, tc, prov, leases) = match self.cold.as_deref_mut() {
@@ -527,19 +537,14 @@ impl Fiber {
     provisions.dedup();
     let (mut required, mut optional, mut edges) = (Vec::new(), Vec::new(), Vec::new());
     if let Some(inj) = inject {
-      for req_name in inj.names_by(true) {
-        required.push(req_name.to_owned());
-        let realm = ctx.as_ref().map_or(RealmId::SHARED, |c| c.realm_id(req_name));
-        let provider_fiber_id =
-          bound_deps.iter().find(|(n, r, _)| n == req_name && *r == realm).map(|(_, _, pid)| *pid).or_else(|| self.inner.root.services.resolve_provider_fiber_id(req_name, realm));
-        edges.push(DependencyEdge { consumer_fiber_id: self.inner.id, service_name: req_name.to_owned(), realm, required: true, provider_fiber_id });
-      }
-      for opt_name in inj.names_by(false) {
-        optional.push(opt_name.to_owned());
-        let realm = ctx.as_ref().map_or(RealmId::SHARED, |c| c.realm_id(opt_name));
-        let provider_fiber_id =
-          bound_deps.iter().find(|(n, r, _)| n == opt_name && *r == realm).map(|(_, _, pid)| *pid).or_else(|| self.inner.root.services.resolve_provider_fiber_id(opt_name, realm));
-        edges.push(DependencyEdge { consumer_fiber_id: self.inner.id, service_name: opt_name.to_owned(), realm, required: false, provider_fiber_id });
+      for (is_req, target) in [(true, &mut required), (false, &mut optional)] {
+        for dep_name in inj.names_by(is_req) {
+          target.push(dep_name.to_owned());
+          let realm = ctx.as_ref().map_or(RealmId::SHARED, |c| c.realm_id(dep_name));
+          let provider_fiber_id =
+            bound_deps.iter().find(|(n, r, _)| n == dep_name && *r == realm).map(|(_, _, pid)| *pid).or_else(|| self.inner.root.services.resolve_provider_fiber_id(dep_name, realm));
+          edges.push(DependencyEdge { consumer_fiber_id: self.inner.id, service_name: dep_name.to_owned(), realm, required: is_req, provider_fiber_id });
+        }
       }
     }
     required.sort_unstable();
@@ -559,7 +564,7 @@ impl Fiber {
     }
     let svc = Arc::clone(value).downcast::<S>().ok()?;
     let arr: ChildCombinedTable<S> = Box::new(std::array::from_fn(|_| OnceLock::new()));
-    let first = arr[shard].get_or_init(|| Arc::new(PaddedLease(CombinedLease { service: Arc::clone(&svc), use_site: ctx.clone() })));
+    let first = arr[shard].get_or_init(|| Arc::new(CachePadded(CombinedLease { service: Arc::clone(&svc), use_site: ctx.clone() })));
     let new_weak = Arc::downgrade(&(Arc::clone(first) as Arc<dyn Any + Send + Sync>));
     let mut new_table: Option<Box<dyn Any + Send + Sync>> = Some(Box::new(arr));
     let result = {
@@ -569,7 +574,7 @@ impl Fiber {
       } else {
         let mut mg = write(map);
         if let Some(existing) = mg.get(&ctx_ptr).and_then(|t| t.downcast_ref::<ChildCombinedTable<S>>()) {
-          let a = existing[shard].get_or_init(|| Arc::new(PaddedLease(CombinedLease { service: svc, use_site: ctx.clone() })));
+          let a = existing[shard].get_or_init(|| Arc::new(CachePadded(CombinedLease { service: svc, use_site: ctx.clone() })));
           Some(Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>)))
         } else if let Some(table) = new_table.take() {
           mg.insert(ctx_ptr, table);

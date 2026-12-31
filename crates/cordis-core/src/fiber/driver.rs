@@ -136,19 +136,13 @@ impl Fiber {
   fn commit_apply_result(
     &self, run_gen: u64, rt: &ComponentRuntime, res: Result<EffectOutput, CoreError>, finish_sync: bool, mount_attach: Option<(Context, Disposable)>,
   ) -> (ApplyOutcome, Option<bool>) {
-    let mut detach_pd = None;
+    let detach_pd;
     let out = match res {
       Ok(output) => {
         let entry = (!matches!(output, EffectOutput::None)).then(|| EffectEntry::from_output(output, Some(crate::utils::EffectLabel::Borrowed("component")), Some(Arc::downgrade(&self.inner))));
         let (notify, finish, withheld) = {
           let mut d = write(&self.inner.data);
-          if let Some((fctx, pd)) = mount_attach {
-            if d.disposed {
-              detach_pd = Some(pd);
-            } else {
-              (d.ctx, d.parent_disposer) = (Some(fctx), Some(pd));
-            }
-          }
+          detach_pd = d.attach_mount(mount_attach);
           if let Some(entry) = entry
             && !self.attach_disposable_locked(&mut d, run_gen, &entry)
           {
@@ -182,13 +176,7 @@ impl Fiber {
       Err(err) => {
         let (disposed, cleanup, finish) = {
           let mut d = write(&self.inner.data);
-          if let Some((fctx, pd)) = mount_attach {
-            if d.disposed {
-              detach_pd = Some(pd);
-            } else {
-              (d.ctx, d.parent_disposer) = (Some(fctx), Some(pd));
-            }
-          }
+          detach_pd = d.attach_mount(mount_attach);
           let cold_clean = d.cold.as_deref().is_none_or(|c| c.signal.is_none() && c.tasks_cancel.is_none() && c.provisions.is_empty() && c.dependencies.is_empty());
           let c = !(d.disposables.is_empty() && cold_clean) || self.inner.active_tasks.load(Ordering::Acquire) > 0;
           (!d.disposed && !c).then(|| d.live = false);
@@ -232,19 +220,8 @@ impl Fiber {
         catch_sync("component apply", || f(run_ctx, config))
       }
       ComponentExecutor::Async(_) => {
-        if let Some((fctx, pd)) = mount_attach.take() {
-          let detach = {
-            let mut d = write(&self.inner.data);
-            if d.disposed {
-              Some(pd)
-            } else {
-              (d.ctx, d.parent_disposer) = (Some(fctx), Some(pd));
-              None
-            }
-          };
-          if let Some(pd) = detach {
-            pd.entry.detach_from_owner();
-          }
+        if let Some(pd) = write(&self.inner.data).attach_mount(mount_attach.take()) {
+          pd.entry.detach_from_owner();
         }
         let rt_c = Arc::clone(&rt);
         if self.spawn_then_drive(move |f| async move {

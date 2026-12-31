@@ -45,6 +45,11 @@ impl EventKey for BenchMutAsyncEvent {
   type Output = ();
 }
 
+cordis_core::event_key!(BenchBailEvent => "bench/bail", SyncMode, u64, Option<u64>);
+cordis_core::event_key!(BenchBailAsyncEvent => "bench/bail-async", AsyncMode, u64, Option<u64>);
+cordis_core::event_key!(BenchCollectEvent => "bench/collect", SyncMode, u64, u64);
+cordis_core::event_key!(BenchCollectAsyncEvent => "bench/collect-async", AsyncMode, u64, u64);
+
 #[derive(Debug)]
 struct BenchService {
   version: u64,
@@ -695,4 +700,106 @@ fn main() {
     1e3 / intercept_miss_ns,
     1e3 / intercept_hit_ns,
   );
+
+  run_bail_and_collect_benchmarks(&rt);
+}
+
+fn bench_med_p99(rounds: usize, iters: u64, mut f: impl FnMut()) -> (f64, f64) {
+  f();
+  let mut samples = Vec::with_capacity(rounds);
+  for _ in 0..rounds {
+    let t = Instant::now();
+    f();
+    samples.push(t.elapsed().as_nanos() as f64 / iters as f64);
+  }
+  samples.sort_by(f64::total_cmp);
+  let p99_idx = ((rounds * 99) / 100).min(rounds - 1);
+  (samples[rounds / 2], samples[p99_idx])
+}
+
+fn run_bail_and_collect_benchmarks(rt: &tokio::runtime::Runtime) {
+  const R: usize = 5;
+  let mut res: Vec<(String, f64, f64)> = Vec::new();
+
+  for &n in &[1usize, 4, 16] {
+    let iters_sync = match n {
+      1 => 100_000u64,
+      4 => 50_000,
+      _ => 20_000,
+    };
+    let iters_async = match n {
+      1 => 20_000u64,
+      4 => 10_000,
+      _ => 3_000,
+    };
+
+    {
+      let r = Context::new();
+      let mut _ds = Vec::with_capacity(n);
+      for idx in 0..n {
+        let is_last = idx + 1 == n;
+        _ds.push(r.on_default::<BenchBailEvent, _>(move |v| Ok(is_last.then(|| v.wrapping_add(1)))).unwrap());
+      }
+      let (med, p99) = bench_med_p99(R, iters_sync, || {
+        for i in 0..iters_sync {
+          black_box(r.bail::<BenchBailEvent, _>(&i).unwrap());
+        }
+      });
+      res.push((format!("bail_{n}"), med, p99));
+    }
+
+    {
+      let (r, payload) = (Context::new(), Arc::new(42u64));
+      let mut _ds = Vec::with_capacity(n);
+      for idx in 0..n {
+        let is_last = idx + 1 == n;
+        _ds.push(r.on_async_default::<BenchBailAsyncEvent, _, _>(move |v| async move { Ok(is_last.then(|| v.wrapping_add(1))) }).unwrap());
+      }
+      let (med, p99) = bench_med_p99(R, iters_async, || {
+        rt.block_on(async {
+          for _ in 0..iters_async {
+            black_box(r.bail_async::<BenchBailAsyncEvent, _>(Arc::clone(&payload)).await.unwrap());
+          }
+        });
+      });
+      res.push((format!("bail_async_{n}"), med, p99));
+    }
+
+    {
+      let r = Context::new();
+      let _ds: Vec<_> = (0..n).map(|idx| r.on_default::<BenchCollectEvent, _>(move |v| Ok(v.wrapping_add(idx as u64))).unwrap()).collect();
+      let (med, p99) = bench_med_p99(R, iters_sync, || {
+        for i in 0..iters_sync {
+          black_box(r.emit_collect::<BenchCollectEvent>(&i).unwrap());
+        }
+      });
+      res.push((format!("emit_collect_{n}"), med, p99));
+    }
+
+    {
+      let (r, payload) = (Context::new(), Arc::new(42u64));
+      let _ds: Vec<_> = (0..n).map(|idx| r.on_async_default::<BenchCollectAsyncEvent, _, _>(move |v| async move { Ok(v.wrapping_add(idx as u64)) }).unwrap()).collect();
+      let (med, p99) = bench_med_p99(R, iters_async, || {
+        rt.block_on(async {
+          for _ in 0..iters_async {
+            black_box(r.serial_collect::<BenchCollectAsyncEvent>(Arc::clone(&payload)).await.unwrap());
+          }
+        });
+      });
+      res.push((format!("serial_collect_{n}"), med, p99));
+      let (med, p99) = bench_med_p99(R, iters_async, || {
+        rt.block_on(async {
+          for _ in 0..iters_async {
+            black_box(r.parallel_collect::<BenchCollectAsyncEvent>(Arc::clone(&payload), 4).await.unwrap());
+          }
+        });
+      });
+      res.push((format!("parallel_collect_{n}"), med, p99));
+    }
+  }
+
+  eprintln!("\nbail & collect benchmark (ns/op):");
+  for (name, med, p99) in &res {
+    eprintln!("  {name:<24} med={med:10.2}  p99={p99:10.2} ns/op");
+  }
 }

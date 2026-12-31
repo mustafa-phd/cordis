@@ -1,6 +1,4 @@
-use cordis_core::{
-  AsyncCascadeMode, AsyncMode, Component, Context, CoreError, EffectOutput, EventKey, EventListenerObserver, Inject, ListenerEvent, MutAsyncMode, MutSyncMode, RootHandle, Service, SyncMode,
-};
+use cordis_core::{AsyncCascadeMode, AsyncMode, Component, Context, CoreError, EffectOutput, EventKey, Inject, MutAsyncMode, MutSyncMode, RootHandle, Service, SyncMode};
 use std::{
   sync::{
     Arc, Barrier,
@@ -84,12 +82,7 @@ impl Service for HandlerPlugin {
   }
 }
 
-struct CountingObserver(Arc<AtomicUsize>);
-impl EventListenerObserver for CountingObserver {
-  fn on_enter(&self, _listener: &ListenerEvent<'_>) {
-    self.0.fetch_add(1, Ordering::AcqRel);
-  }
-}
+use crate::common::CountingObserver;
 
 #[test]
 fn eventbus_tls_concurrent_on_never_poisons_stale_snapshot() {

@@ -4,7 +4,7 @@ use super::{
   wildcard::{WildcardKey, WildcardRegistry},
 };
 use crate::{
-  context::{LEASE_SHARDS, PaddedLease},
+  context::LEASE_SHARDS,
   fiber::{Disposable, EffectEntry},
   utils::{
     AbortSubscription, CachePadded, CoreError, DirtyKeys, FastBuildHasher, FastMap, IdPath, SingleOrMap,
@@ -370,14 +370,14 @@ impl WildSnapCache {
   }
 }
 
-struct SnapLeaseTable<T: Send + Sync + 'static>([OnceLock<Arc<PaddedLease<T>>>; LEASE_SHARDS]);
+struct SnapLeaseTable<T: Send + Sync + 'static>([OnceLock<Arc<CachePadded<T>>>; LEASE_SHARDS]);
 impl<T: Send + Sync + 'static> SnapLeaseTable<T> {
   fn new() -> Self {
     Self(std::array::from_fn(|_| OnceLock::new()))
   }
   #[inline]
-  fn weak_for(&self, shard: usize, init: impl FnOnce() -> T) -> Weak<PaddedLease<T>> {
-    Arc::downgrade(self.0[shard & (LEASE_SHARDS - 1)].get_or_init(|| Arc::new(PaddedLease(init()))))
+  fn weak_for(&self, shard: usize, init: impl FnOnce() -> T) -> Weak<CachePadded<T>> {
+    Arc::downgrade(self.0[shard & (LEASE_SHARDS - 1)].get_or_init(|| Arc::new(CachePadded(init()))))
   }
 }
 pub(super) struct TypedFastSync<P: 'static> {
@@ -419,7 +419,7 @@ impl HookSnap {
   pub(super) fn sync_lease_weak<P: Send + Sync + 'static>(&self, shard: usize) -> Option<Weak<dyn Any + Send + Sync>> {
     let fast = self.fast.as_ref()?.downcast_ref::<FastSync<P>>()?;
     let table = self.cold.sync_leases.get_or_init(|| Box::new(SnapLeaseTable::<TypedFastSync<P>>::new()) as AnyBox).downcast_ref::<SnapLeaseTable<TypedFastSync<P>>>()?;
-    let w: Weak<PaddedLease<TypedFastSync<P>>> = table.weak_for(shard, || TypedFastSync { dispose_epoch: self.dispose_epoch, fast: fast.clone(), entries: Arc::clone(&self.entries) });
+    let w: Weak<CachePadded<TypedFastSync<P>>> = table.weak_for(shard, || TypedFastSync { dispose_epoch: self.dispose_epoch, fast: fast.clone(), entries: Arc::clone(&self.entries) });
     Some(w as Weak<dyn Any + Send + Sync>)
   }
   #[inline(always)]
@@ -522,7 +522,7 @@ impl FastSingleSnap {
     Self { snap, leases: OnceLock::new() }
   }
   #[inline]
-  pub(super) fn weak_lease(&self, shard: usize) -> Weak<PaddedLease<Arc<HookSnap>>> {
+  pub(super) fn weak_lease(&self, shard: usize) -> Weak<CachePadded<Arc<HookSnap>>> {
     self.leases.get_or_init(|| Box::new(SnapLeaseTable::new())).weak_for(shard, || Arc::clone(&self.snap))
   }
 }

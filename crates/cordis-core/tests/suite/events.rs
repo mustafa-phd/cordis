@@ -2796,12 +2796,7 @@ async fn traced_mut_async_sync_wildcard_error_matches_untraced_parity() {
   );
 }
 
-struct DropCounter(Arc<AtomicUsize>);
-impl Drop for DropCounter {
-  fn drop(&mut self) {
-    self.0.fetch_add(1, Ordering::SeqCst);
-  }
-}
+use crate::common::DropCounter;
 
 #[test]
 fn cross_thread_emit_and_dispose_drops_listeners_before_worker_exit() {

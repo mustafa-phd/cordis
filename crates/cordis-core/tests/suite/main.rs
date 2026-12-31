@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-mod bench_r2;
+mod common;
 mod core_insights;
 mod decorators;
 mod dx;

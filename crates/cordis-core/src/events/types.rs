@@ -4,11 +4,11 @@ use super::{
   wildcard::{WildcardKey, parse_wildcard_pattern},
 };
 use crate::{
-  context::{Context, LEASE_SHARDS, PaddedLease, next_lease_shard},
+  context::{Context, LEASE_SHARDS, next_lease_shard},
   fiber::{Disposable, FiberState},
   reflect::RealmId,
   service::Service,
-  utils::{AbortSignal, AggregateError, CoreError, IdPath, PollStep, finish_agg, lock::lock},
+  utils::{AbortSignal, AggregateError, CachePadded, CoreError, HASH_GOLDEN_RATIO, IdPath, PollStep, finish_agg, lock::lock},
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -55,14 +55,26 @@ static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[inline(always)]
 pub(super) const fn evt_tls_idx(bus_id: u64, name_hash: u64) -> usize {
-  ((bus_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ name_hash ^ (name_hash >> 32)) as usize) & (EVENT_TLS_SLOTS - 1)
+  ((bus_id.wrapping_mul(HASH_GOLDEN_RATIO) ^ name_hash ^ (name_hash >> 32)) as usize) & (EVENT_TLS_SLOTS - 1)
+}
+#[inline(always)]
+pub(super) fn unit_output<O: 'static>() -> Option<O> {
+  (Box::new(()) as Box<dyn Any>).downcast::<O>().ok().map(|b| *b)
+}
+fn sweep_slot_weak<T: ?Sized>(weak: &Cell<Option<Weak<T>>>, key: &Cell<u64>) {
+  let w = weak.take();
+  if w.as_ref().is_some_and(|w| w.strong_count() > 0) {
+    weak.set(w);
+  } else {
+    key.set(0);
+  }
 }
 pub(super) struct EventTlsSlot {
   pub(super) bus_and_shard: Cell<u64>,
   pub(super) version: Cell<u64>,
   pub(super) name_hash: Cell<u64>,
   pub(super) wild_ep: Cell<u64>,
-  pub(super) weak: Cell<Option<Weak<PaddedLease<Arc<super::store::HookSnap>>>>>,
+  pub(super) weak: Cell<Option<Weak<CachePadded<Arc<super::store::HookSnap>>>>>,
 }
 impl EventTlsSlot {
   const fn empty() -> Self {
@@ -103,20 +115,10 @@ impl EventTlsState {
   pub(super) fn sweep_dropped(&self, cur_gen: u64) {
     self.drop_gen.set(cur_gen);
     for sl in &self.slots {
-      let w = sl.weak.take();
-      if w.as_ref().is_some_and(|w| w.strong_count() > 0) {
-        sl.weak.set(w);
-      } else {
-        sl.bus_and_shard.set(0);
-      }
+      sweep_slot_weak(&sl.weak, &sl.bus_and_shard);
     }
     for sl in &self.sync_slots {
-      let w = sl.weak.take();
-      if w.as_ref().is_some_and(|w| w.strong_count() > 0) {
-        sl.weak.set(w);
-      } else {
-        sl.bus_id.set(0);
-      }
+      sweep_slot_weak(&sl.weak, &sl.bus_id);
     }
   }
   #[inline(always)]

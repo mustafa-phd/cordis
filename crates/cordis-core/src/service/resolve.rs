@@ -7,11 +7,11 @@ use super::{
   },
 };
 use crate::{
-  context::{Context, PaddedLease},
+  context::Context,
   fiber::{Fiber, FiberState, WeakFiber},
   reflect::{RealmId, resolve_admission},
   utils::{
-    AnyArc, CoreError, hash_str_const,
+    AnyArc, CachePadded, CoreError, hash_str_const,
     lock::{lock, read, write},
   },
 };
@@ -22,7 +22,7 @@ use std::{
 
 type AsyncSlotTarget = (Arc<ServiceBinding>, Option<BindingChain>, SlotData, HopChecks, Option<ValueCheckFn>, Option<TypeId>, Option<bool>);
 enum FastOwnedHit<S: ?Sized> {
-  Leased(Arc<PaddedLease<Arc<S>>>),
+  Leased(Arc<CachePadded<Arc<S>>>),
   Bucket(usize, RealmId, usize),
 }
 
@@ -182,7 +182,7 @@ impl ServiceRegistryInner {
     })
   }
   #[inline(always)]
-  fn lookup_typed_bucket_leased<S: Service>(&self, ctx: &Context, si: usize, realm: RealmId, shard: usize) -> Option<Arc<PaddedLease<Arc<S>>>> {
+  fn lookup_typed_bucket_leased<S: Service>(&self, ctx: &Context, si: usize, realm: RealmId, shard: usize) -> Option<Arc<CachePadded<Arc<S>>>> {
     self
       .with_typed_entry::<false, _, _>(si, TypeId::of::<S>(), realm, (), |e, _, ()| {
         Ok(
@@ -218,7 +218,7 @@ impl ServiceRegistryInner {
       && (sf & SVC_TLS_FAST_WEAK) != 0
       && (sf & SVC_TLS_COMBINED) == 0
       && self.by_type[si].ver.load(Ordering::Acquire) == sl.shard_ver.get()
-      && let Some(Ok(lease)) = Self::upgrade_slot_weak(sl).map(Arc::downcast::<PaddedLease<Arc<S>>>)
+      && let Some(Ok(lease)) = Self::upgrade_slot_weak(sl).map(Arc::downcast::<CachePadded<Arc<S>>>)
     {
       return FastOwnedHit::Leased(lease);
     }
@@ -282,10 +282,10 @@ impl ServiceRegistryInner {
       };
       if ok {
         if is_combined {
-          if let Some(Ok(comb)) = Self::upgrade_slot_weak(sl).map(Arc::downcast::<PaddedLease<CombinedLease<S>>>) {
+          if let Some(Ok(comb)) = Self::upgrade_slot_weak(sl).map(Arc::downcast::<CachePadded<CombinedLease<S>>>) {
             return Some(Scoped::from_combined(comb));
           }
-        } else if let Some(Ok(lease)) = Self::upgrade_slot_weak(sl).map(Arc::downcast::<PaddedLease<Arc<S>>>) {
+        } else if let Some(Ok(lease)) = Self::upgrade_slot_weak(sl).map(Arc::downcast::<CachePadded<Arc<S>>>) {
           return Some(Scoped::from_leased(lease, ctx.clone()));
         }
       }
@@ -547,6 +547,17 @@ impl ServiceRegistryInner {
       },
     )
   }
+  fn finalize_bound_dep(&self, ctx: &Context, name: &str, chain: &BindingChain, checks: &HopChecks, is_eager: bool, materialized: Option<AnyArc>) -> Result<AnyArc, CoreError> {
+    let bound = chain.terminal();
+    let raw = match materialized {
+      Some(v) => {
+        let v = if is_eager { self.apply_decorators(&bound.name, bound.realm, v)? } else { v };
+        Some(self.apply_alias_decorators(chain, v)?)
+      }
+      None => None,
+    };
+    Self::verify_checks_and_return(checks, raw, ctx, name)?.ok_or_else(|| CoreError::NotProvided(name.to_owned()))
+  }
   #[inline]
   fn resolve_slot_hashed<R>(
     &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_weak: Option<MakeWeakFn>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>,
@@ -559,16 +570,9 @@ impl ServiceRegistryInner {
       return Ok(res);
     }
     let (chain, slot, checks) = Self::resolve_bound_dep(af.as_ref(), name, realm)?;
-    let bound = chain.terminal();
     let is_eager = matches!(slot, SlotData::Eager(_));
-    let raw = match self.materialize_data(ctx, bound, slot)? {
-      Some(v) => {
-        let v = if is_eager { self.apply_decorators(&bound.name, bound.realm, v)? } else { v };
-        Some(self.apply_alias_decorators(&chain, v)?)
-      }
-      None => None,
-    };
-    let val = Self::verify_checks_and_return(&checks, raw, ctx, name)?.ok_or_else(miss)?;
+    let materialized = self.materialize_data(ctx, chain.terminal(), slot)?;
+    let val = self.finalize_bound_dep(ctx, name, &chain, &checks, is_eager, materialized)?;
     f.ok_or_else(miss)?(&val, None)
   }
   fn load_async_slot_target(&self, ctx: &Context, si: usize, name: &str, realm: RealmId) -> Result<Option<AsyncSlotTarget>, CoreError> {
@@ -593,7 +597,6 @@ impl ServiceRegistryInner {
     &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_weak: Option<MakeWeakFn>,
   ) -> Result<Scoped<T>, CoreError> {
     let (realm, tls_meta, af_opt) = Self::prepare_slot_lookup(ctx, name, name_hash)?;
-    let miss = || CoreError::NotProvided(name.to_owned());
     let l = SlotLookup { name, name_hash, typed, make_weak, realm, isolate_id: ctx.inner.isolate_id, tls_meta };
     let si = self.shard_idx(name_hash, realm);
     let to_scoped = |val: &AnyArc, chk| Self::check_and_apply::<T, _>(ctx, name, val, chk, |v, _| Self::to_scoped::<T>(ctx, name, v))?;
@@ -611,16 +614,9 @@ impl ServiceRegistryInner {
       }
     }
     let (chain, slot, checks) = Self::resolve_bound_dep(af_opt.as_ref(), name, realm)?;
-    let bound = chain.terminal();
     let is_eager = matches!(slot, SlotData::Eager(_));
-    let raw = match self.materialize_data_async(ctx, bound, slot).await? {
-      Some(v) => {
-        let v = if is_eager { self.apply_decorators(&bound.name, bound.realm, v)? } else { v };
-        Some(self.apply_alias_decorators(&chain, v)?)
-      }
-      None => None,
-    };
-    let val = Self::verify_checks_and_return(&checks, raw, ctx, name)?.ok_or_else(miss)?;
+    let materialized = self.materialize_data_async(ctx, chain.terminal(), slot).await?;
+    let val = self.finalize_bound_dep(ctx, name, &chain, &checks, is_eager, materialized)?;
     to_scoped(&val, None)
   }
 }

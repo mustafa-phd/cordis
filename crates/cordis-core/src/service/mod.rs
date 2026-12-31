@@ -10,8 +10,9 @@ pub(crate) use init::ScopeStore;
 pub(crate) use registry::{BindingChain, BindingChainIds, ServiceBinding, ServiceRegistryInner, TlsCacheMeta};
 
 use crate::{
-  context::{Context, PaddedLease},
+  context::Context,
   reflect::{RealmId, check_admission},
+  utils::CachePadded,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -81,8 +82,8 @@ pub(crate) struct CombinedLease<T: ?Sized> {
 }
 
 enum ScopedRepr<T: ?Sized> {
-  Combined(Arc<PaddedLease<CombinedLease<T>>>),
-  Leased(Arc<PaddedLease<Arc<T>>>, Context),
+  Combined(Arc<CachePadded<CombinedLease<T>>>),
+  Leased(Arc<CachePadded<Arc<T>>>, Context),
   Direct(Arc<T>, Context),
 }
 
@@ -126,11 +127,11 @@ impl<T: ?Sized> Scoped<T> {
     Self(ScopedRepr::Direct(service, use_site))
   }
   #[inline(always)]
-  pub(super) fn from_leased(service: Arc<PaddedLease<Arc<T>>>, use_site: Context) -> Self {
+  pub(super) fn from_leased(service: Arc<CachePadded<Arc<T>>>, use_site: Context) -> Self {
     Self(ScopedRepr::Leased(service, use_site))
   }
   #[inline(always)]
-  pub(super) fn from_combined(combined: Arc<PaddedLease<CombinedLease<T>>>) -> Self {
+  pub(super) fn from_combined(combined: Arc<CachePadded<CombinedLease<T>>>) -> Self {
     Self(ScopedRepr::Combined(combined))
   }
   #[inline(always)]
@@ -159,7 +160,7 @@ impl<T: ?Sized> Scoped<T> {
     self.use_site()
   }
   pub fn extend<U: ?Sized>(&self, derived: Arc<U>) -> Scoped<U> {
-    Scoped(ScopedRepr::Direct(derived, self.use_site().clone()))
+    Scoped::from_direct(derived, self.use_site().clone())
   }
 }
 
