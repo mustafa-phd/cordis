@@ -1,5 +1,9 @@
 use super::super::{is_ascii_ws, is_tag_name_byte, step_tag_attr_state};
-use crate::{html::TemplateChunkFlags, sanitize::TagFlags};
+use crate::{
+  escape::{first_mask_offset, has_zero_byte},
+  html::TemplateChunkFlags,
+  sanitize::TagFlags,
+};
 use memchr::memchr;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +78,82 @@ impl CleanHtmlValidator {
   }
 }
 
+const H80: u64 = 0x8080_8080_8080_8080;
+const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+#[inline(always)]
+const fn splat(b: u8) -> u64 {
+  u64::from_ne_bytes([b; 8])
+}
+#[inline(always)]
+fn scan_tag_name_end(b: &[u8], mut i: usize) -> usize {
+  if i >= b.len() || !is_tag_name_byte(b[i]) {
+    return i;
+  }
+  let (chunks, rem) = b[i..].as_chunks::<8>();
+  for chunk in chunks {
+    let w = u64::from_le_bytes(*chunk);
+    let u = w & LOW7;
+    let lo = u | 0x2020_2020_2020_2020;
+    let is_alpha = (lo | H80).wrapping_sub(splat(b'a')) & !(lo.wrapping_add(splat(0x7F - b'z')));
+    let is_digit = (u | H80).wrapping_sub(splat(b'0')) & !(u.wrapping_add(splat(0x7F - b'9')));
+    let is_dash = has_zero_byte(w ^ splat(b'-'));
+    let non_tag = (!w & (is_alpha | is_digit | is_dash) & H80) ^ H80;
+    if non_tag != 0 {
+      return i + first_mask_offset(non_tag);
+    }
+    i += 8;
+  }
+  for &c in rem {
+    if !is_tag_name_byte(c) {
+      return i;
+    }
+    i += 1;
+  }
+  i
+}
+#[inline(always)]
+fn all_ascii_ws(b: &[u8]) -> bool {
+  let (chunks, rem) = b.as_chunks::<8>();
+  for chunk in chunks {
+    let w = u64::from_le_bytes(*chunk);
+    let ws = has_zero_byte(w ^ splat(b' ')) | has_zero_byte(w ^ splat(b'\t')) | has_zero_byte(w ^ splat(b'\n')) | has_zero_byte((w & 0xFEFE_FEFE_FEFE_FEFE) ^ splat(0x0C));
+    if ws != H80 {
+      return false;
+    }
+  }
+  rem.iter().all(|&c| is_ascii_ws(c))
+}
+#[inline(always)]
+fn scan_attr_name_stop(b: &[u8], mut i: usize) -> usize {
+  let (chunks, _) = b[i..].as_chunks::<8>();
+  for chunk in chunks {
+    let w = u64::from_le_bytes(*chunk);
+    let m = (w.wrapping_sub(splat(0x21)) & !w & H80)
+      | has_zero_byte(w ^ splat(b'"'))
+      | has_zero_byte(w ^ splat(b'\''))
+      | has_zero_byte(w ^ splat(b'/'))
+      | has_zero_byte((w & 0xFCFC_FCFC_FCFC_FCFC) ^ splat(0x3C));
+    if m != 0 {
+      return i + first_mask_offset(m);
+    }
+    i += 8;
+  }
+  i
+}
+#[inline(always)]
+fn scan_unquoted_val_stop(b: &[u8], mut i: usize) -> usize {
+  let (chunks, _) = b[i..].as_chunks::<8>();
+  for chunk in chunks {
+    let w = u64::from_le_bytes(*chunk);
+    let m = (w.wrapping_sub(splat(0x21)) & !w & H80) | has_zero_byte(w ^ splat(b'"')) | has_zero_byte(w ^ splat(b'\'')) | has_zero_byte((w & 0xFDFD_FDFD_FDFD_FDFD) ^ splat(0x3C));
+    if m != 0 {
+      return i + first_mask_offset(m);
+    }
+    i += 8;
+  }
+  i
+}
+
 pub fn scan_clean_html_chunk(s: &str, state: &mut CleanHtmlScanState) -> bool {
   let b = s.as_bytes();
   let mut i = 0usize;
@@ -96,23 +176,26 @@ pub fn scan_clean_html_chunk(s: &str, state: &mut CleanHtmlScanState) -> bool {
         b'/' => {
           i += 1;
           let start = i;
-          while i < b.len() && is_tag_name_byte(b[i]) {
-            i += 1;
-          }
+          i = scan_tag_name_end(b, i);
           if i == start || b[start..i].eq_ignore_ascii_case(b"template") {
             return false;
+          }
+          if b.get(i) == Some(&b'>') {
+            i += 1;
+            continue;
           }
           state.tag_state = 8;
           state.quote = 0;
         }
         c if c.is_ascii_alphabetic() => {
           let start = i;
-          i += 1;
-          while i < b.len() && is_tag_name_byte(b[i]) {
-            i += 1;
-          }
+          i = scan_tag_name_end(b, i + 1);
           if TagFlags::classify(&s[start..i]).has(TagFlags::SPECIAL_TMPL) {
             return false;
+          }
+          if b.get(i) == Some(&b'>') {
+            i += 1;
+            continue;
           }
           state.tag_state = 1;
           state.quote = 0;
@@ -120,16 +203,20 @@ pub fn scan_clean_html_chunk(s: &str, state: &mut CleanHtmlScanState) -> bool {
         _ => {}
       }
     } else if state.tag_state == 8 {
-      while i < b.len() {
-        let c = b[i];
+      if b[i] == b'>' {
         i += 1;
-        if c == b'>' {
+        state.tag_state = 0;
+        continue 'outer;
+      }
+      match memchr(b'>', &b[i..]) {
+        Some(rel) => {
+          if !all_ascii_ws(&b[i..i + rel]) {
+            return false;
+          }
+          i += rel + 1;
           state.tag_state = 0;
-          continue 'outer;
         }
-        if !is_ascii_ws(c) {
-          return false;
-        }
+        None => return all_ascii_ws(&b[i..]),
       }
     } else if state.quote != 0 {
       let Some(rel) = memchr(state.quote, &b[i..]) else { return true };
@@ -139,6 +226,17 @@ pub fn scan_clean_html_chunk(s: &str, state: &mut CleanHtmlScanState) -> bool {
     } else {
       let mut st = state.tag_state - 1;
       while i < b.len() {
+        if st == 2 {
+          i = scan_attr_name_stop(b, i);
+          if i >= b.len() {
+            break;
+          }
+        } else if st == 5 {
+          i = scan_unquoted_val_stop(b, i);
+          if i >= b.len() {
+            break;
+          }
+        }
         let c = b[i];
         i += 1;
         match c {
@@ -147,13 +245,31 @@ pub fn scan_clean_html_chunk(s: &str, state: &mut CleanHtmlScanState) -> bool {
             continue 'outer;
           }
           b'<' => return false,
+          b'=' if matches!(st, 2 | 3) => {
+            if let Some(&q @ (b'"' | b'\'')) = b.get(i) {
+              i += 1;
+              let Some(rel) = memchr(q, &b[i..]) else {
+                state.quote = q;
+                state.tag_state = 2;
+                return true;
+              };
+              i += rel + 1;
+              st = 1;
+            } else {
+              st = 4;
+            }
+          }
           b'"' | b'\'' => {
             if st != 4 {
               return false;
             }
-            state.quote = c;
-            state.tag_state = 2;
-            continue 'outer;
+            let Some(rel) = memchr(c, &b[i..]) else {
+              state.quote = c;
+              state.tag_state = 2;
+              return true;
+            };
+            i += rel + 1;
+            st = 1;
           }
           _ if st == 0 => {
             if is_ascii_ws(c) {

@@ -2175,3 +2175,147 @@ fn escape_script_json_swar_short_and_boundary_cases() {
   assert_eq!(escape_script_json("0123456\u{2029}"), r"0123456\u2029");
   assert_eq!(escape_script_json(r#"{"a":"x&y<z>w"}"#), r#"{"a":"x\u0026y\u003cz\u003ew"}"#);
 }
+
+#[test]
+fn scan_clean_html_chunk_swar_boundaries_unquoted_attrs_and_template_close() {
+  // Valid HTML with long tag names, closing-tag whitespace, quoted & unquoted attributes, and self-closing tags.
+  let valid_samples = [
+    r#"<custom-element-name class="alpha-beta-gamma" data-long-attribute-name=unquoted_value_1234567890/path?x=1 disabled></custom-element-name   	
+ >"#,
+    r#"<!doctype html><div data-a=1234567890123456 data-b="quoted" data-c='single' flag><span id=s0123456789>ok</span></div>"#,
+    r#"<input type=text name=user_0123456789 value=https://example.com/a/b/c?d=1&e=2 />"#,
+  ];
+  for html in valid_samples {
+    let mut whole = CleanHtmlScanState::default();
+    assert!(scan_clean_html_chunk(html, &mut whole), "whole chunk must be clean: {html:?}");
+    assert!(whole.is_root_data());
+
+    // Verify chunk-boundary splits across offsets 0..=16 (and around tag/attr boundaries).
+    for split in 0..=16.min(html.len()) {
+      if !html.is_char_boundary(split) {
+        continue;
+      }
+      let (left, right) = html.split_at(split);
+      let mut st = CleanHtmlScanState::default();
+      let ok_left = scan_clean_html_chunk(left, &mut st);
+      // Splitting right after `<` or mid-tag-name is conservatively rejected by CleanHtmlScanState;
+      // otherwise the two-chunk scan must stay clean and return to root data.
+      if ok_left && !left.ends_with('<') && !left.ends_with("</") {
+        let mid_tag = left.rfind('<').is_some_and(|lt| !left[lt..].contains(['>', ' ', '\t', '\n', '\r', '\x0C', '/']));
+        if !mid_tag {
+          assert!(scan_clean_html_chunk(right, &mut st), "split at {split} failed for {html:?}");
+          assert!(st.is_root_data(), "split at {split} did not return to root data");
+        }
+      }
+    }
+  }
+
+  // Closing-tag whitespace > 8 bytes (exercises SWAR all_ascii_ws) and split across chunks.
+  let long_ws_close = "<div>ok</div            \t\r\n\x0C>";
+  let mut st = CleanHtmlScanState::default();
+  assert!(scan_clean_html_chunk(long_ws_close, &mut st) && st.is_root_data());
+  let mut split_st = CleanHtmlScanState::default();
+  assert!(scan_clean_html_chunk("<div>ok</div        ", &mut split_st));
+  assert!(scan_clean_html_chunk("    \t\n>", &mut split_st) && split_st.is_root_data());
+
+  // Malformed unquoted attributes, stray quotes, nested `<`, invalid closing whitespace, and </template>.
+  for bad in [
+    r#"<div data-val=abc"def>x</div>"#, r#"<div data-val=0123456789'bad>x</div>"#, r#"<div data-val=0123456789<bad>x</div>"#, r#"<div data-long-attr"name=1>x</div>"#,
+    r#"<div data-long-attr'name=1>x</div>"#, r#"<div data-long-attr<name=1>x</div>"#, r#"<div>x</div            bad>"#, r#"<div>x</div            bad"#, r#"<div></template></div>"#,
+    r#"<div></TeMpLaTe   ></div>"#, r#"<template><div>x</div></template>"#,
+  ] {
+    let mut st = CleanHtmlScanState::default();
+    assert!(!scan_clean_html_chunk(bad, &mut st), "must reject malformed/special HTML: {bad:?}");
+  }
+
+  // Split </template> across chunks must still be rejected.
+  let mut v = CleanHtmlValidator::default();
+  v.feed_chunk("<div></temp");
+  v.feed_chunk("late></div>");
+  assert!(!v.is_clean());
+}
+
+#[test]
+fn is_safe_css_swar_fast_path_comment_memchr_and_attack_vectors() {
+  // Clean CSS exercising SWAR word boundaries, `/` division, safe `-` identifiers, and comments.
+  for safe in [
+    "", "color: #111;", "grid-column: 1 / 2; aspect-ratio: 16/9;", "foo-moz-binding: none; my-url(1); xdata: 1; xjavascript: 1;",
+    "/* header comment with ** stars * and / slashes */ .card { color: #222; /* inline */ background: #fff; }", "/* ** */ .a { padding: 4px 8px; } /* end */",
+    ".grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }",
+  ] {
+    assert!(is_safe_css(safe), "expected safe CSS: {safe:?}");
+  }
+
+  // Offset sweep 0..=16 for blocked primitives on SWAR word boundaries.
+  for pad_len in 0..=16 {
+    let pad = " ".repeat(pad_len);
+    for attack in [
+      "url(https://evil.test/x)", "URL (https://evil.test/x)", "url\t\n\x0C(x)", "src(https://evil.test/x)", "image(a.png)", "image-set(a.png 1x)", "-webkit-image-set(a.png 1x)", "cross-fade(a, b)",
+      "-webkit-cross-fade(a, b)", "expression(alert(1))", "data:text/html,1", "DATA :text/html,1", "javascript:alert(1)", "vbscript:msgbox(1)", "behavior:x", "@import 'x.css'", "@IMPORT",
+      "@charset 'utf-8'", "-moz-binding: none", "-MOZ-BINDING", "color: red;\0", "/* \0 */", "/* a*\0*/", "/* unclosed", "/* unclosed *",
+    ] {
+      let css = format!("{pad}{attack}");
+      assert!(!is_safe_css(&css), "must reject offset={pad_len} CSS: {css:?}");
+    }
+  }
+
+  // Comment-split and backslash-escaped attacks must still fall back and be rejected.
+  for bypass in [
+    "background: u/**/rl(https://evil.test)", "background: url/**/(https://evil.test)", "background: url /**/ (https://evil.test)", "width: ex/**/pression(alert(1))", "@im/**/port 'x.css';",
+    "@char/**/set 'utf-8';", "-moz-/**/binding: none;", "background: java/**/script:alert(1);", r"background: \75rl(https://evil.test)", r"background: u\72 l(https://evil.test)",
+    r"background: \6a avascript:alert(1)", r"@\69mport 'x.css';", "content: \"unclosed", "content: \"multi\nline\"",
+  ] {
+    assert!(!is_safe_css(bypass), "must reject CSS bypass: {bypass:?}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn write_js_escaped_string_swar_simd_offsets_and_utf8_boundaries() {
+  use cordis_ssr::{DeferredPayload, defer_payload};
+
+  let extract_js_literal = |html: &str| -> String {
+    let start = html.find("window.$cordisD(\"k\",").expect("deferred call") + "window.$cordisD(\"k\",".len();
+    let end = html[start..].find(")</script>").expect("deferred end") + start;
+    html[start..end].to_owned()
+  };
+
+  let render_deferred = |payload: String| async move {
+    let page = body_doc([defer_payload("k", async move { DeferredPayload::Json(payload) })]);
+    let chunks = collect_stream(page, Some(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled))).await;
+    extract_js_literal(&chunks.concat())
+  };
+
+  // Exhaustive control bytes 0x00..=0x1F, quotes, backslash, HTML delimiters, single quote, and non-LS/PS 0xE2.
+  let mut all = String::new();
+  for b in 0u8..=0x1F {
+    all.push(b as char);
+  }
+  all.push_str(r#"'"\<>&&—…€→"#);
+  all.push('\u{2028}');
+  all.push('\u{2029}');
+  let lit = render_deferred(all.clone()).await;
+  assert!(lit.starts_with('"') && lit.ends_with('"'));
+  assert!(!lit.contains('<') && !lit.contains('>') && !lit.contains('&') && !lit.contains('\u{2028}') && !lit.contains('\u{2029}'));
+  assert!(lit.contains(r"\n") && lit.contains(r"\r") && lit.contains(r"\t") && lit.contains(r"\u0000") && lit.contains(r"\u001f"));
+  assert!(lit.contains(r"\u003c") && lit.contains(r"\u003e") && lit.contains(r"\u0026") && lit.contains(r"\u2028") && lit.contains(r"\u2029"));
+  assert!(lit.contains("'") && lit.contains("—…€→"));
+  let parsed: String = serde_json::from_str(&lit).expect("valid JSON string literal");
+  assert_eq!(parsed, all);
+
+  // Clean string with non-LS/PS 0xE2 and single quotes at offsets 0..=16 (exercises 16-byte SIMD + 8-byte SWAR + tail).
+  for pad in 0..=16 {
+    let clean_e2 = format!("{}'—…€→{}", "a".repeat(pad), "b".repeat(24));
+    let got = render_deferred(clean_e2.clone()).await;
+    assert_eq!(got, format!("\"{clean_e2}\""), "clean 0xE2 mismatch at offset {pad}");
+  }
+
+  // U+2028 / U+2029 and escapable ASCII straddling 8-byte and 16-byte boundaries (offsets 0..=17).
+  for pos in 0..=17 {
+    for (ch, esc) in [('\u{2028}', r"\u2028"), ('\u{2029}', r"\u2029"), ('<', r"\u003c"), ('&', r"\u0026"), ('"', r#"\""#), ('\\', r"\\"), ('\x07', r"\u0007")] {
+      let input = format!("{}{ch}{}", "z".repeat(pos), "y".repeat(20));
+      let got = render_deferred(input).await;
+      assert_eq!(got, format!("\"{}{esc}{}\"", "z".repeat(pos), "y".repeat(20)), "boundary mismatch for {ch:?} at offset {pos}");
+    }
+  }
+}
