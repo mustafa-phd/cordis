@@ -6,6 +6,8 @@ use cordis_core::prelude::{
 };
 use cordis_core::{AbortController, AsyncCascadeMode, AsyncMode, Context, CoreError, Disposable, EventKey, EventOptions, RootHandle, SyncMode};
 
+use crate::common::CountingObserver;
+
 fn assert_invalid_pattern(res: Result<Disposable, CoreError>, pattern: &str) {
   let err = res.expect_err(&format!("expected invalid pattern to be rejected: {pattern}"));
   assert!(matches!(&err, CoreError::Custom(msg) if msg == &format!("invalid wildcard pattern \"{pattern}\"")), "unexpected error for pattern {pattern:?}: {err:?}");
@@ -8145,10 +8147,6 @@ fn single_topic_dirty_insert_promoted_to_map_flushes_both_listeners() {
 
 #[test]
 fn fast_single_transitions_flag_invalidation_and_concurrent_emit() {
-  use cordis_core::{EventListenerObserver, ListenerEvent};
-  use std::sync::Barrier;
-  use std::time::Duration;
-
   const FAST_NAMES: [&str; 8] = ["fast-single/0", "fast-single/1", "fast-single/2", "fast-single/3", "fast-single/4", "fast-single/5", "fast-single/6", "fast-single/7"];
 
   struct FastEv<const N: usize>;
@@ -8157,18 +8155,6 @@ fn fast_single_transitions_flag_invalidation_and_concurrent_emit() {
     type Mode = SyncMode;
     type Payload = usize;
     type Output = ();
-  }
-
-  struct CountingObserver {
-    hits: Arc<AtomicUsize>,
-  }
-  impl EventListenerObserver for CountingObserver {
-    fn on_enter(&self, l: &ListenerEvent<'_>) {
-      if l.event == "fast-single/0" {
-        self.hits.fetch_add(1, Ordering::SeqCst);
-      }
-    }
-    fn on_exit(&self, _l: &ListenerEvent<'_>, _dur: Duration, _stopped: bool, _err: Option<&str>) {}
   }
 
   let root = RootHandle::new();
@@ -8227,7 +8213,7 @@ fn fast_single_transitions_flag_invalidation_and_concurrent_emit() {
   assert_eq!((hits.load(Ordering::SeqCst), wild_hits.load(Ordering::SeqCst)), (18, 1));
 
   let obs_hits = cnt_new();
-  root.set_event_listener_observer(CountingObserver { hits: Arc::clone(&obs_hits) });
+  root.set_event_listener_observer(CountingObserver(Arc::clone(&obs_hits)));
   root.emit::<FastEv<0>>(&1).unwrap();
   assert_eq!((hits.load(Ordering::SeqCst), obs_hits.load(Ordering::SeqCst)), (19, 1));
   root.clear_event_listener_observer();
@@ -8259,7 +8245,7 @@ fn fast_single_transitions_flag_invalidation_and_concurrent_emit() {
       b.wait();
       for i in 0..60 {
         let dw = ctx.on_pattern_default("fast-single/*", |_| Ok(())).unwrap();
-        ctx.set_event_listener_observer(CountingObserver { hits: Arc::clone(&race_obs) });
+        ctx.set_event_listener_observer(CountingObserver(Arc::clone(&race_obs)));
         let ds = ctx.on_default::<FastEv<1>, _>(|_| Ok(())).unwrap();
         if i % 3 == 0 {
           let session = ctx.trace_events();
@@ -8954,15 +8940,6 @@ async fn collect_mismatch_errors_when_traced_and_preserves_once_and_max_calls_bu
     type Mode = AsyncMode;
     type Payload = i32;
     type Output = String;
-  }
-
-  struct CountingObserver(Arc<AtomicUsize>);
-  impl cordis_core::EventListenerObserver for CountingObserver {
-    fn on_exit(&self, _listener: &cordis_core::ListenerEvent<'_>, _duration: std::time::Duration, _stopped_propagation: bool, error: Option<&str>) {
-      if error.is_some() {
-        self.0.fetch_add(1, Ordering::SeqCst);
-      }
-    }
   }
 
   let root = RootHandle::new();
@@ -9901,7 +9878,7 @@ async fn fast_packed_bail_and_collect_slow_fallbacks() {
 
   // Observer fallback
   let obs_hits = cnt_new();
-  root.set_event_listener_observer(crate::common::CountingObserver(Arc::clone(&obs_hits)));
+  root.set_event_listener_observer(CountingObserver(Arc::clone(&obs_hits)));
   assert_eq!(ctx.bail::<FbBailSync, _>(&2).unwrap(), Some(3));
   assert_eq!(ctx.bail_async::<FbBailAsync, _>(Arc::new(2)).await.unwrap(), Some(4));
   assert_eq!(ctx.emit_collect::<FbCollectSync>(&2).unwrap(), vec![5]);
