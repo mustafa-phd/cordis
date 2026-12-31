@@ -216,6 +216,10 @@ fn whatwg_foreign_ns_and_owasp_mxss_breakout_corpus() {
     (r#"<svg><desc><![CDATA[</desc><script>alert(1)</script>]]></desc></svg>"#, true),
     (r#"<math><annotation-xml encoding="text/html"><style><script>alert(1)</script></style></annotation-xml></math>"#, false),
     (r#"<svg><font color="red"><script>alert(1)</script></font></svg>"#, true),
+    (r#"<template><img src=x onerror=alert(1)></template>"#, false),
+    (r#"<noembed><img src=x onerror=alert(1)></noembed>"#, false),
+    (r#"<noframes><img src=x onerror=alert(1)></noframes>"#, false),
+    (r#"<iframe><img src=x onerror=alert(1)></iframe>"#, false),
   ];
   let nonce = "mxssNonce12345678";
   let nonce_attr = format!("nonce=\"{nonce}\"");

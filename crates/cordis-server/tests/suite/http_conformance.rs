@@ -312,7 +312,19 @@ async fn live_wire_crlf_and_nul_response_header_injection_prevented() {
 #[cfg(feature = "tls")]
 const H2_ERR_PROTOCOL_ERROR: u32 = 0x1;
 #[cfg(feature = "tls")]
+const H2_ERR_FLOW_CONTROL_ERROR: u32 = 0x3;
+#[cfg(feature = "tls")]
+const H2_ERR_FRAME_SIZE_ERROR: u32 = 0x6;
+#[cfg(feature = "tls")]
 const H2_ERR_COMPRESSION_ERROR: u32 = 0x9;
+
+#[cfg(feature = "tls")]
+fn h2_setting(id: u16, value: u32) -> [u8; 6] {
+  let mut out = [0u8; 6];
+  out[0..2].copy_from_slice(&id.to_be_bytes());
+  out[2..6].copy_from_slice(&value.to_be_bytes());
+  out
+}
 
 #[cfg(feature = "tls")]
 #[derive(Debug, PartialEq, Eq)]
@@ -507,11 +519,51 @@ async fn rfc9113_http2_protocol_error_conformance() {
       let cl_underflow_hdrs = h2_encode_literal(&[(":method", "POST".into()), (":scheme", "https".into()), (":path", "/echo".into()), (":authority", auth), ("content-length", "10".into())]);
       let cl_underflow = send_raw_h2_frames(vec![h2_frame(0x01, 0x04, 1, &cl_underflow_hdrs), h2_frame(0x00, 0x01, 1, b"abc")]).await;
 
-      let _ = tx.send((valid, header_cases, hpack_err, unsolicited_cont, interleaved_cont, conn_wu_zero, stream_wu_zero, cl_overflow, cl_underflow));
+      // 13. Out-of-range SETTINGS (RFC 9113 §6.5.2): ENABLE_PUSH, INITIAL_WINDOW_SIZE, MAX_FRAME_SIZE
+      let settings_cases: Vec<(&'static str, u32, H2WireOutcome)> = vec![
+        ("SETTINGS ENABLE_PUSH=2", H2_ERR_PROTOCOL_ERROR, send_raw_h2_frames(vec![h2_frame(0x04, 0x00, 0, &h2_setting(0x0002, 2))]).await),
+        ("SETTINGS INITIAL_WINDOW_SIZE > 2^31-1", H2_ERR_FLOW_CONTROL_ERROR, send_raw_h2_frames(vec![h2_frame(0x04, 0x00, 0, &h2_setting(0x0004, 0x8000_0000))]).await),
+        ("SETTINGS MAX_FRAME_SIZE < 16384", H2_ERR_PROTOCOL_ERROR, send_raw_h2_frames(vec![h2_frame(0x04, 0x00, 0, &h2_setting(0x0005, 16_383))]).await),
+        ("SETTINGS MAX_FRAME_SIZE > 16777215", H2_ERR_PROTOCOL_ERROR, send_raw_h2_frames(vec![h2_frame(0x04, 0x00, 0, &h2_setting(0x0005, 16_777_216))]).await),
+      ];
+
+      // 14. WINDOW_UPDATE overflow above 2^31 - 1 (RFC 9113 §6.9.1): connection-level (sid=0) and stream-level (sid=1)
+      let conn_wu_overflow = send_raw_h2_frames(vec![h2_frame(0x08, 0x00, 0, &0x7FFF_FFFFu32.to_be_bytes())]).await;
+      let stream_wu_overflow = send_raw_h2_frames(vec![h2_frame(0x01, 0x04, 1, &post_block), h2_frame(0x08, 0x00, 1, &0x7FFF_FFFFu32.to_be_bytes())]).await;
+
+      // 15. Invalid PING (RFC 9113 §6.7): non-zero stream (PROTOCOL_ERROR) and payload length != 8 (FRAME_SIZE_ERROR)
+      let ping_nonzero_sid = send_raw_h2_frames(vec![h2_frame(0x06, 0x00, 1, &[0u8; 8])]).await;
+      let ping_bad_len = send_raw_h2_frames(vec![h2_frame(0x06, 0x00, 0, &[0u8; 4])]).await;
+
+      // 16. DATA and RST_STREAM on stream 0 (RFC 9113 §6.1 / §6.4 -> GOAWAY(PROTOCOL_ERROR))
+      let data_sid0 = send_raw_h2_frames(vec![h2_frame(0x00, 0x00, 0, b"bad")]).await;
+      let rst_sid0 = send_raw_h2_frames(vec![h2_frame(0x03, 0x00, 0, &0u32.to_be_bytes())]).await;
+
+      let _ = tx.send((
+        valid, header_cases, hpack_err, unsolicited_cont, interleaved_cont, conn_wu_zero, stream_wu_zero, cl_overflow, cl_underflow, settings_cases, conn_wu_overflow, stream_wu_overflow,
+        ping_nonzero_sid, ping_bad_len, data_sid0, rst_sid0,
+      ));
     });
   });
 
-  let (valid, header_cases, hpack_err, unsolicited_cont, interleaved_cont, conn_wu_zero, stream_wu_zero, cl_overflow, cl_underflow) = rx.await.expect("h2 conformance results");
+  let (
+    valid,
+    header_cases,
+    hpack_err,
+    unsolicited_cont,
+    interleaved_cont,
+    conn_wu_zero,
+    stream_wu_zero,
+    cl_overflow,
+    cl_underflow,
+    settings_cases,
+    conn_wu_overflow,
+    stream_wu_overflow,
+    ping_nonzero_sid,
+    ping_bad_len,
+    data_sid0,
+    rst_sid0,
+  ) = rx.await.expect("h2 conformance results");
   assert_eq!(valid, H2WireOutcome::Headers { status: 200 }, "baseline valid HTTP/2 request must return 200");
 
   for (label, res) in header_cases {
@@ -538,6 +590,21 @@ async fn rfc9113_http2_protocol_error_conformance() {
       "{label} must emit RST_STREAM/GOAWAY(PROTOCOL_ERROR), got {res:?}"
     );
   }
+  for (label, expected_err, res) in settings_cases {
+    assert!(matches!(res, H2WireOutcome::GoAway { error_code, .. } if error_code == expected_err), "{label} must emit GOAWAY({expected_err:#x}), got {res:?}");
+  }
+  assert!(
+    matches!(conn_wu_overflow, H2WireOutcome::GoAway { error_code: H2_ERR_FLOW_CONTROL_ERROR, .. }),
+    "connection WINDOW_UPDATE overflow must emit GOAWAY(FLOW_CONTROL_ERROR), got {conn_wu_overflow:?}"
+  );
+  assert!(
+    matches!(stream_wu_overflow, H2WireOutcome::RstStream { stream_id: 1, error_code: H2_ERR_FLOW_CONTROL_ERROR } | H2WireOutcome::GoAway { error_code: H2_ERR_FLOW_CONTROL_ERROR, .. }),
+    "stream WINDOW_UPDATE overflow must emit RST_STREAM/GOAWAY(FLOW_CONTROL_ERROR), got {stream_wu_overflow:?}"
+  );
+  assert!(matches!(ping_nonzero_sid, H2WireOutcome::GoAway { error_code: H2_ERR_PROTOCOL_ERROR, .. }), "PING on non-zero stream must emit GOAWAY(PROTOCOL_ERROR), got {ping_nonzero_sid:?}");
+  assert!(matches!(ping_bad_len, H2WireOutcome::GoAway { error_code: H2_ERR_FRAME_SIZE_ERROR, .. }), "PING with length != 8 must emit GOAWAY(FRAME_SIZE_ERROR), got {ping_bad_len:?}");
+  assert!(matches!(data_sid0, H2WireOutcome::GoAway { error_code: H2_ERR_PROTOCOL_ERROR, .. }), "DATA on stream 0 must emit GOAWAY(PROTOCOL_ERROR), got {data_sid0:?}");
+  assert!(matches!(rst_sid0, H2WireOutcome::GoAway { error_code: H2_ERR_PROTOCOL_ERROR, .. }), "RST_STREAM on stream 0 must emit GOAWAY(PROTOCOL_ERROR), got {rst_sid0:?}");
 
   dispose(&ctx).await;
 }
