@@ -1,7 +1,21 @@
 use super::*;
 
+enum PluginSigningKey {
+  Resolved(Option<Arc<MlDsa65SecretKey>>),
+  FallbackCli(Option<Arc<MlDsa65SecretKey>>),
+}
 pub(super) async fn build_single_plugin_with_timeout(
   spec: &ResolvedPluginBuild, cli_key: Option<Arc<MlDsa65SecretKey>>, env_map: Option<&BTreeMap<String, String>>, cmd_timeout: Duration, max_output_bytes: usize,
+) -> BuildResult<PluginBuildSuccess> {
+  build_single_plugin_inner(spec, PluginSigningKey::FallbackCli(cli_key), env_map, cmd_timeout, max_output_bytes).await
+}
+pub(super) async fn build_single_plugin_with_resolved_key(
+  spec: &ResolvedPluginBuild, resolved_key: Option<Arc<MlDsa65SecretKey>>, env_map: Option<&BTreeMap<String, String>>, cmd_timeout: Duration, max_output_bytes: usize,
+) -> BuildResult<PluginBuildSuccess> {
+  build_single_plugin_inner(spec, PluginSigningKey::Resolved(resolved_key), env_map, cmd_timeout, max_output_bytes).await
+}
+async fn build_single_plugin_inner(
+  spec: &ResolvedPluginBuild, signing_key: PluginSigningKey, env_map: Option<&BTreeMap<String, String>>, cmd_timeout: Duration, max_output_bytes: usize,
 ) -> BuildResult<PluginBuildSuccess> {
   let start = Instant::now();
   let (prep_spec, prep_env) = (spec.clone(), env_map.cloned());
@@ -76,7 +90,10 @@ pub(super) async fn build_single_plugin_with_timeout(
       } else {
         validate_wasm_component_header(Some(&confined_output), &bytes).map_err(bmsg)?
       }
-      let sk = post_spec.sign_key_path.as_deref().map(|p| load_secret_key(p).map(Arc::new).map_err(bmsg)).transpose()?.or(cli_key);
+      let sk = match signing_key {
+        PluginSigningKey::Resolved(k) => k,
+        PluginSigningKey::FallbackCli(cli_key) => post_spec.sign_key_path.as_deref().map(|p| load_secret_key(p).map(Arc::new).map_err(bmsg)).transpose()?.or(cli_key),
+      };
       let signed = sk.is_some();
       if let Some(key) = sk {
         let sidecar = load_confined_sidecar_manifest(&confined_output, Some(&canon_root)).map_err(bmsg)?.map(|(_, m)| m);
@@ -92,8 +109,7 @@ pub(super) async fn build_single_plugin_with_timeout(
   Ok(PluginBuildSuccess { id: spec.id.clone(), output_path: spec.output_path.clone(), bytes: byte_len, duration_ms: start.elapsed().as_millis() as u64, signed })
 }
 #[cfg(feature = "json")]
-#[doc(hidden)]
-pub fn format_build_summary_json(sum: &BuildSummary) -> BuildResult<String> {
+fn format_build_summary_json_impl(sum: &BuildSummary, pretty: bool) -> BuildResult<String> {
   struct DisplayStr<'a>(&'a dyn fmt::Display);
   impl serde::Serialize for DisplayStr<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -120,7 +136,18 @@ pub fn format_build_summary_json(sum: &BuildSummary) -> BuildResult<String> {
     ok: bool,
     outcomes: OutcomesJson<'a>,
   }
-  serde_json::to_string_pretty(&BuildSummaryJson { ok: sum.all_succeeded(), outcomes: OutcomesJson(&sum.outcomes) }).map_err(bmsg)
+  let payload = BuildSummaryJson { ok: sum.all_succeeded(), outcomes: OutcomesJson(&sum.outcomes) };
+  if pretty { serde_json::to_string_pretty(&payload).map_err(bmsg) } else { serde_json::to_string(&payload).map_err(bmsg) }
+}
+#[cfg(feature = "json")]
+#[doc(hidden)]
+pub fn format_build_summary_json(sum: &BuildSummary) -> BuildResult<String> {
+  format_build_summary_json_impl(sum, true)
+}
+#[cfg(feature = "json")]
+#[doc(hidden)]
+pub fn format_build_summary_json_compact(sum: &BuildSummary) -> BuildResult<String> {
+  format_build_summary_json_impl(sum, false)
 }
 pub(crate) fn select_plugin_ids<'a>(specs: &[ResolvedPluginBuild], plugins: &'a [String], config_path: &str) -> BuildResult<HashSet<&'a str>> {
   let available: HashSet<&str> = specs.iter().map(|s| s.id.as_str()).collect();
@@ -139,34 +166,51 @@ pub(crate) fn select_plugin_ids<'a>(specs: &[ResolvedPluginBuild], plugins: &'a 
 }
 pub(crate) async fn prepare_builds_async(
   path: &str, build_opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)],
-) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> {
+) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>, SignKeyCache)> {
   let (path, build_opts, env_owned, prefix_owned, overrides_owned) = (path.to_owned(), build_opts.clone(), env.clone(), env_prefix.map(str::to_owned), config_overrides.to_vec());
   crate::blocking(move || prepare_builds(&path, &build_opts, &env_owned, prefix_owned.as_deref(), &overrides_owned), |e| bctx("prepare builds task failed", e)).await
 }
-pub fn collect_build_trust_keys(cli_key: Option<&MlDsa65SecretKey>, specs: &[ResolvedPluginBuild]) -> BuildResult<Vec<MlDsa65PublicKey>> {
+pub(crate) fn collect_build_trust_keys_with_cache(cli_key: Option<&MlDsa65SecretKey>, specs: &[ResolvedPluginBuild], cache: Option<&SignKeyCache>) -> BuildResult<Vec<MlDsa65PublicKey>> {
   let (mut keys, mut seen_ids, mut seen_paths) = (Vec::new(), HashSet::<Blake3Hash>::new(), HashSet::<PathBuf>::new());
   let mut push_unique = |pk: MlDsa65PublicKey| _ = seen_ids.insert(pk.key_id()).then(|| keys.push(pk));
   cli_key.into_iter().for_each(|sk| push_unique(sk.public_key()));
-  for p in specs.iter().filter_map(|s| s.sign_key_path.as_ref()) {
-    let true = seen_paths.insert(p.clone()) else { continue };
-    push_unique(load_secret_key(p).map_err(bmsg)?.public_key());
+  for p in specs.iter().filter_map(|s| s.sign_key_path.as_deref()) {
+    let canon = canonical_key_path(p);
+    let true = seen_paths.insert(canon.clone()) else { continue };
+    if let Some(sk) = cache.and_then(|c| c.get(&canon)) {
+      push_unique(sk.public_key());
+    } else {
+      push_unique(load_secret_key(p).map_err(bmsg)?.public_key());
+    }
   }
   Ok(keys)
 }
+pub fn collect_build_trust_keys(cli_key: Option<&MlDsa65SecretKey>, specs: &[ResolvedPluginBuild]) -> BuildResult<Vec<MlDsa65PublicKey>> {
+  collect_build_trust_keys_with_cache(cli_key, specs, None)
+}
 pub(super) async fn prepare_filtered_builds_async(
   path: &str, build_opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)], plugins: &[String],
-) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> {
-  let (mut specs, key) = prepare_builds_async(path, build_opts, env, env_prefix, config_overrides).await?;
-  if !plugins.is_empty() {
-    let selected = select_plugin_ids(&specs, plugins, path)?;
-    specs.retain(|s| selected.contains(s.id.as_str()));
-  }
-  Ok((specs, key))
+) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>, SignKeyCache)> {
+  let (path, build_opts, env_owned, prefix_owned, overrides_owned, plugins_owned) =
+    (path.to_owned(), build_opts.clone(), env.clone(), env_prefix.map(str::to_owned), config_overrides.to_vec(), plugins.to_vec());
+  crate::blocking(
+    move || {
+      let mut specs = resolve_specs_sync(&path, &build_opts, &env_owned, prefix_owned.as_deref(), &overrides_owned)?;
+      if !plugins_owned.is_empty() {
+        let selected = select_plugin_ids(&specs, &plugins_owned, &path)?;
+        specs.retain(|s| selected.contains(s.id.as_str()));
+      }
+      let (key, cache) = prepare_signing_keys_for_specs(&build_opts, &specs)?;
+      Ok((specs, key, cache))
+    },
+    |e| bctx("prepare builds task failed", e),
+  )
+  .await
 }
 pub async fn collect_build_trust_keys_for_options(opts: &BuildOptions, env: &CliEnvResult) -> BuildResult<Vec<MlDsa65PublicKey>> {
   let false = opts.allow_unsigned_wasm else { return Ok(Vec::new()) };
-  let (specs, key) = prepare_filtered_builds_async(&opts.path, &opts.build, env, opts.env.env_prefix.as_deref(), &opts.config_overrides, &opts.plugins).await?;
-  crate::blocking(move || collect_build_trust_keys(key.as_deref(), &specs), |e| bctx("collect build signing public keys task failed", e)).await
+  let (specs, key, cache) = prepare_filtered_builds_async(&opts.path, &opts.build, env, opts.env.env_prefix.as_deref(), &opts.config_overrides, &opts.plugins).await?;
+  crate::blocking(move || collect_build_trust_keys_with_cache(key.as_deref(), &specs, Some(&cache)), |e| bctx("collect build signing public keys task failed", e)).await
 }
 pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &HashSet<&str>, cfg: &WorkerConfig) -> BuildResult<()> {
   let unselected: Vec<_> = specs.iter().filter(|s| !selected.contains(s.id.as_str()) && s.output_path.is_file()).collect();

@@ -257,9 +257,10 @@ impl WatchBatchReload {
   }
 }
 pub(super) async fn rebuild_dev_plugins(
-  specs: &[ResolvedPluginBuild], jobs: Option<usize>, key: Option<Arc<cordis_integrity::MlDsa65SecretKey>>, env: &BTreeMap<String, String>, clear_screen: bool, output: CliOutputOptions,
+  specs: &[ResolvedPluginBuild], jobs: Option<usize>, key: Option<Arc<cordis_integrity::MlDsa65SecretKey>>, key_cache: Option<&SignKeyCache>, env: &BTreeMap<String, String>, clear_screen: bool,
+  output: CliOutputOptions,
 ) -> crate::builder::BuildSummary {
-  let sum = build_all_plugins_with_signing_and_env(specs, jobs, key, Some(env)).await;
+  let sum = build_all_plugins_with_key_cache(specs, jobs, key, key_cache, Some(env)).await;
   _ = (maybe_clear_dev_screen(clear_screen, output), crate::builder::print_build_summary_with_output(&sum, output));
   sum
 }
@@ -354,7 +355,7 @@ pub async fn reload_dev_specs_with_env_on_watch_batch(
     crate::blocking(
       move || {
         let env_res = load_cli_env_for_config(&cp, &eo, Some(&pe)).map_err(|e| crate::builder::bctx("failed to load .env files", e))?;
-        let (mut specs, _) = crate::builder::prepare_builds(&cp, &bo, &env_res, eo.env_prefix.as_deref(), &ov)?;
+        let mut specs = crate::builder::resolve_specs_sync(&cp, &bo, &env_res, eo.env_prefix.as_deref(), &ov)?;
         if !pl.is_empty() {
           let selected = crate::builder::select_plugin_ids(&specs, &pl, &cp)?;
           specs.retain(|s| selected.contains(s.id.as_str()));
