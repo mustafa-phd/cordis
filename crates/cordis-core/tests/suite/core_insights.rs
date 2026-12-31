@@ -539,3 +539,59 @@ async fn service_lease_multithreaded_alternating_children_and_concurrent_disposa
     f.dispose().await.unwrap();
   }
 }
+
+struct SharedWildSyncEv;
+impl EventKey for SharedWildSyncEv {
+  const NAME: &'static str = "ci/tls-wild-alias";
+  type Mode = SyncMode;
+  type Payload = u64;
+  type Output = u64;
+}
+
+struct SharedWildAsyncEv;
+impl EventKey for SharedWildAsyncEv {
+  const NAME: &'static str = "ci/tls-wild-alias";
+  type Mode = AsyncMode;
+  type Payload = u64;
+  type Output = ();
+}
+
+#[tokio::test]
+async fn eventbus_tls_does_not_alias_sync_and_async_wildcard_epochs() {
+  let root = Context::new();
+  let exact_hits = Arc::new(AtomicUsize::new(0));
+  let eh = Arc::clone(&exact_hits);
+  let _d_exact = root
+    .on_default::<SharedWildSyncEv, _>(move |v| {
+      eh.fetch_add(1, Ordering::AcqRel);
+      Ok(*v + 1)
+    })
+    .unwrap();
+
+  // Advance async wildcard epoch to 2 (sync stays 1) with a non-matching async wildcard.
+  let _d_other_async = root.on_pattern_async_default("other-async/*", |_| async { Ok(()) }).unwrap();
+  // Advance sync wildcard epoch to 2 and async wildcard epoch to 3 with a non-matching sync wildcard.
+  let _d_other_sync = root.on_pattern_default("other-sync/*", |_| Ok(())).unwrap();
+
+  // Warm the EventTlsSlot via async dispatch (wild_sync_only = Some(false), async epoch = 3).
+  // First emit marks clean_ep[1] = 3; second emit populates EventTlsSlot with the async epoch.
+  let _ = root.emit_async::<SharedWildAsyncEv>(Arc::new(10)).await;
+  let _ = root.emit_async::<SharedWildAsyncEv>(Arc::new(10)).await;
+
+  // Register a matching sync wildcard: sync epoch advances 2 -> 3 (matching the cached async epoch 3),
+  // while WILD_ACTIVE_BIT was already set so shard.version does not change.
+  let wild_hits = Arc::new(AtomicUsize::new(0));
+  let wh = Arc::clone(&wild_hits);
+  let _d_match_sync = root
+    .on_pattern_default("ci/*", move |_| {
+      wh.fetch_add(1, Ordering::AcqRel);
+      Ok(())
+    })
+    .unwrap();
+
+  // Sync dispatch using try_fast_snap_tls (emit_collect) MUST NOT treat the async epoch 3 slot as valid.
+  let outs = root.emit_collect::<SharedWildSyncEv>(&41).unwrap();
+  assert_eq!(outs, vec![42]);
+  assert_eq!(wild_hits.load(Ordering::Acquire), 1, "newly registered sync wildcard listener was skipped due to TLS wildcard epoch aliasing");
+  assert_eq!(exact_hits.load(Ordering::Acquire), 1);
+}

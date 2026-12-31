@@ -20,7 +20,7 @@ use std::{
   sync::{Arc, Weak, atomic::Ordering},
 };
 
-type AsyncSlotTarget = (Arc<ServiceBinding>, SlotData, HopChecks, Option<ValueCheckFn>, Option<TypeId>, Option<bool>);
+type AsyncSlotTarget = (Arc<ServiceBinding>, Option<BindingChain>, SlotData, HopChecks, Option<ValueCheckFn>, Option<TypeId>, Option<bool>);
 enum FastOwnedHit<S: ?Sized> {
   Leased(Arc<PaddedLease<Arc<S>>>),
   Bucket(usize, RealmId, usize),
@@ -122,6 +122,7 @@ impl ServiceRegistryInner {
   fn materialize_data(&self, ctx: &Context, binding: &Arc<ServiceBinding>, data: SlotData) -> Result<Option<AnyArc>, CoreError> {
     match data {
       SlotData::Eager(v) => Ok(Some(v)),
+      SlotData::StaleEager => self.recompose_stale_eager(binding).map(Some),
       SlotData::Lazy(lazy) => self.materialize_slot(binding, &lazy).map(Some),
       SlotData::Transient(transient) => self.apply_decorators(&binding.name, binding.realm, transient.create()?).map(Some),
       SlotData::Scoped(scoped) => self.apply_decorators(&binding.name, binding.realm, scoped.get_or_init_scoped(ctx, &self.lazy_coord)?).map(Some),
@@ -430,16 +431,17 @@ impl ServiceRegistryInner {
           return Ok(None);
         };
         let target_b = Arc::clone(chain.terminal());
-        if target.allow_unmaterialized_lazy && td.is_deferred() && (checks.is_empty() || td.defers_check()) {
+        if target.allow_unmaterialized_lazy && !matches!(td, SlotData::StaleEager) && (checks.is_empty() || (td.is_deferred() && td.defers_check())) {
           return on_found(&target_b, Some(chain), None, None, typed_key, Some(true)).map(Some);
         }
-        let Some(val) = Self::verify_checks_and_return(&checks, self.materialize_data(ctx, &target_b, td)?, ctx, target.name)? else {
+        let raw = self.materialize_data(ctx, &target_b, td)?.map(|v| self.apply_alias_decorators(&chain, v)).transpose()?;
+        let Some(val) = Self::verify_checks_and_return(&checks, raw, ctx, target.name)? else {
           return Ok(None);
         };
         on_found(&target_b, Some(chain), Some(&val), None, typed_key, Some(true)).map(Some)
       }
       other => {
-        let slow_alias = matches!(other, SlotData::Lazy(_)).then_some(false);
+        let slow_alias = matches!(other, SlotData::Lazy(_) | SlotData::StaleEager).then_some(false);
         let Some(val) = self.materialize_data(ctx, &binding, other)? else { return Ok(None) };
         on_found(&binding, None, Some(&val), check, typed_key, slow_alias).map(Some)
       }
@@ -497,21 +499,20 @@ impl ServiceRegistryInner {
     }
     Ok((realm, adm.tls_cache_meta(ctx.fiber().id(), struct_ep, svc_ep), af.cloned()))
   }
-  fn resolve_bound_dep(af: Option<&Fiber>, name: &str, realm: RealmId) -> Result<(Arc<ServiceBinding>, SlotData, HopChecks), CoreError> {
+  fn resolve_bound_dep(af: Option<&Fiber>, name: &str, realm: RealmId) -> Result<(BindingChain, SlotData, HopChecks), CoreError> {
     let miss = || CoreError::NotProvided(name.to_owned());
     let chain = af.and_then(|af| af.bound_dependency_chain(name, realm)).ok_or_else(miss)?;
-    let bound = Arc::clone(chain.terminal());
     let mut checks = empty_hop_checks();
     for hop in chain.iter() {
       if let Some(c) = read(&hop.val).2 {
         checks.push(c);
       }
     }
-    let slot = match &read(&bound.val).0 {
+    let slot = match &read(&chain.terminal().val).0 {
       SlotData::Alias { .. } => return Err(miss()),
       other => other.clone(),
     };
-    Ok((bound, slot, checks))
+    Ok((chain, slot, checks))
   }
   #[inline]
   fn with_slot_and_cache<R>(&self, ctx: &Context, l: SlotLookup<'_>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>) -> Result<Option<R>, CoreError> {
@@ -539,11 +540,15 @@ impl ServiceRegistryInner {
     if let Some(res) = self.with_slot_and_cache(ctx, (name, name_hash, typed, make_weak, realm, ctx.inner.isolate_id, tls_meta), |val, chk| f.take().ok_or_else(miss)?(val, chk))? {
       return Ok(res);
     }
-    let (bound, slot, checks) = Self::resolve_bound_dep(af.as_ref(), name, realm)?;
+    let (chain, slot, checks) = Self::resolve_bound_dep(af.as_ref(), name, realm)?;
+    let bound = chain.terminal();
     let is_eager = matches!(slot, SlotData::Eager(_));
-    let raw = match self.materialize_data(ctx, &bound, slot)? {
-      Some(v) if is_eager => Some(self.apply_decorators(&bound.name, bound.realm, v)?),
-      other => other,
+    let raw = match self.materialize_data(ctx, bound, slot)? {
+      Some(v) => {
+        let v = if is_eager { self.apply_decorators(&bound.name, bound.realm, v)? } else { v };
+        Some(self.apply_alias_decorators(&chain, v)?)
+      }
+      None => None,
     };
     let val = Self::verify_checks_and_return(&checks, raw, ctx, name)?.ok_or_else(miss)?;
     f.ok_or_else(miss)?(&val, None)
@@ -558,11 +563,11 @@ impl ServiceRegistryInner {
       SlotData::Alias { target, target_hash, target_realm } => Ok(
         self
           .resolve_alias_or_err(ctx, &binding, check, (&target, target_hash, target_realm), |e| provider_visible_to(e.provider_is_root, &e.provider, ctx))?
-          .map(|(chain, td, checks)| (Arc::clone(chain.terminal()), td, checks, None, typed_key, Some(true))),
+          .map(|(chain, td, checks)| (Arc::clone(chain.terminal()), Some(chain), td, checks, None, typed_key, Some(true))),
       ),
       other => {
-        let slow_alias = matches!(other, SlotData::Lazy(_) | SlotData::AsyncLazy(_)).then_some(false);
-        Ok(Some((binding, other, empty_hop_checks(), check, typed_key, slow_alias)))
+        let slow_alias = matches!(other, SlotData::Lazy(_) | SlotData::AsyncLazy(_) | SlotData::StaleEager).then_some(false);
+        Ok(Some((binding, None, other, empty_hop_checks(), check, typed_key, slow_alias)))
       }
     }
   }
@@ -576,17 +581,25 @@ impl ServiceRegistryInner {
     if let Some(Some((val, chk))) = self.lookup_typed_and_cache(ctx, si, &l) {
       return to_scoped(&val, chk);
     }
-    if let Some((bound, data, checks, chk, typed_key, slow_alias)) = self.load_async_slot_target(ctx, si, name, realm)?
-      && let Some(val) = Self::verify_checks_and_return(&checks, self.materialize_data_async(ctx, &bound, data).await?, ctx, name)?
-    {
-      self.cache_slow_typed(ctx, si, &l, typed_key, slow_alias);
-      return to_scoped(&val, chk);
+    if let Some((bound, chain, data, checks, chk, typed_key, slow_alias)) = self.load_async_slot_target(ctx, si, name, realm)? {
+      let raw = match (self.materialize_data_async(ctx, &bound, data).await?, &chain) {
+        (Some(v), Some(ch)) => Some(self.apply_alias_decorators(ch, v)?),
+        (other, _) => other,
+      };
+      if let Some(val) = Self::verify_checks_and_return(&checks, raw, ctx, name)? {
+        self.cache_slow_typed(ctx, si, &l, typed_key, slow_alias);
+        return to_scoped(&val, chk);
+      }
     }
-    let (bound, slot, checks) = Self::resolve_bound_dep(af_opt.as_ref(), name, realm)?;
+    let (chain, slot, checks) = Self::resolve_bound_dep(af_opt.as_ref(), name, realm)?;
+    let bound = chain.terminal();
     let is_eager = matches!(slot, SlotData::Eager(_));
-    let raw = match self.materialize_data_async(ctx, &bound, slot).await? {
-      Some(v) if is_eager => Some(self.apply_decorators(&bound.name, bound.realm, v)?),
-      other => other,
+    let raw = match self.materialize_data_async(ctx, bound, slot).await? {
+      Some(v) => {
+        let v = if is_eager { self.apply_decorators(&bound.name, bound.realm, v)? } else { v };
+        Some(self.apply_alias_decorators(&chain, v)?)
+      }
+      None => None,
     };
     let val = Self::verify_checks_and_return(&checks, raw, ctx, name)?.ok_or_else(miss)?;
     to_scoped(&val, None)
