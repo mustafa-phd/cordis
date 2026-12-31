@@ -131,7 +131,7 @@ pub use {
 fn ensure<E>(ok: bool, err: impl FnOnce() -> E) -> Result<(), E> {
   ok.then_some(()).ok_or_else(err)
 }
-pub(crate) fn check_mode_name(mode: &str) -> Result<&str, &'static str> {
+fn check_mode_name(mode: &str) -> Result<&str, &'static str> {
   let t = mode.trim();
   let bad = [
     (mode.contains('\0'), "mode name cannot contain null bytes"),
@@ -142,7 +142,7 @@ pub(crate) fn check_mode_name(mode: &str) -> Result<&str, &'static str> {
   bad.into_iter().find_map(|(c, r)| c.then_some(Err(r))).unwrap_or(Ok(t))
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) fn ensure_url_trailing_slash(url: &mut url::Url) {
+fn ensure_url_trailing_slash(url: &mut url::Url) {
   if !url.path().ends_with('/') {
     url.set_path(&format!("{}/", url.path()));
   }

@@ -126,14 +126,16 @@ impl ReloadEvent {
   }
 }
 #[cfg(feature = "template")]
-type TemplateCacheSnapshot = (usize, Arc<std::sync::RwLock<cordis_template::TemplateCache>>, Option<Arc<cordis_template::TemplateService>>, Option<PathBuf>, Option<PathBuf>, HashSet<PathBuf>);
+type TemplateCacheSnapshot =
+  (usize, Arc<std::sync::RwLock<cordis_template::TemplateCache>>, Option<Arc<cordis_template::TemplateService>>, Option<Arc<Path>>, Option<Arc<Path>>, Option<Arc<Path>>, Arc<HashSet<PathBuf>>);
 #[cfg(feature = "template")]
 struct TrackedTemplateCache {
   cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,
   service: Option<Arc<cordis_template::TemplateService>>,
-  root_dir: Option<PathBuf>,
-  canon_root: Option<PathBuf>,
-  known_paths: HashSet<PathBuf>,
+  root_dir: Option<Arc<Path>>,
+  norm_root_dir: Option<Arc<Path>>,
+  canon_root: Option<Arc<Path>>,
+  known_paths: Arc<HashSet<PathBuf>>,
   registry_refs: usize,
   watchers: HashMap<usize, cordis_template::TemplateWatcher>,
   child_disposables: HashMap<u64, cordis_core::Disposable>,
@@ -141,10 +143,10 @@ struct TrackedTemplateCache {
 #[cfg(feature = "template")]
 impl TrackedTemplateCache {
   fn new(
-    cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, service: Option<Arc<cordis_template::TemplateService>>, root_dir: Option<PathBuf>, canon_root: Option<PathBuf>,
-    known_paths: HashSet<PathBuf>, registry_refs: usize,
+    cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, service: Option<Arc<cordis_template::TemplateService>>, root_dir: Option<Arc<Path>>, norm_root_dir: Option<Arc<Path>>,
+    canon_root: Option<Arc<Path>>, known_paths: HashSet<PathBuf>, registry_refs: usize,
   ) -> Self {
-    Self { cache, service, root_dir, canon_root, known_paths, registry_refs, watchers: HashMap::new(), child_disposables: HashMap::new() }
+    Self { cache, service, root_dir, norm_root_dir, canon_root, known_paths: Arc::new(known_paths), registry_refs, watchers: HashMap::new(), child_disposables: HashMap::new() }
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -174,7 +176,7 @@ impl Inner {
       }
     }
     let watches = std::mem::take(&mut *lock(&self.watches));
-    watches.into_iter().for_each(|(w, _, u)| _ = (u(), w.dispose()));
+    watches.into_iter().for_each(|e| _ = ((e.unsub)(), e.watcher.dispose()));
     #[cfg(feature = "template")]
     {
       let _ = lock(&self.watch_fs).take();
@@ -197,7 +199,16 @@ struct Entry {
   canon_sidecar_base: Option<Arc<Path>>,
   reload_context: Option<WasmDeclReloadContext>,
 }
-type WatchEntry = (Arc<Watcher>, Option<PathBuf>, Box<dyn FnOnce() + Send>);
+struct WatchEntry {
+  watcher: Arc<Watcher>,
+  #[cfg(any(feature = "template", feature = "builder"))]
+  canon_root: Option<Arc<Path>>,
+  #[cfg(feature = "template")]
+  raw_root: Arc<Path>,
+  #[cfg(feature = "template")]
+  norm_canon_root: Arc<Path>,
+  unsub: Box<dyn FnOnce() + Send>,
+}
 type DebounceTask = (mpsc::Sender<Change>, Arc<AtomicBool>, JoinHandle<()>);
 struct Inner {
   ctx: Context,

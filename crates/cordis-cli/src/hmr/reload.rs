@@ -87,8 +87,8 @@ impl WasmHmr {
     lock(&self.inner.plugins).keys().cloned().collect()
   }
   #[cfg(feature = "template")]
-  pub(crate) fn is_dir_watched(&self, canon_dir: &Path) -> bool {
-    lock(&self.inner.watches).iter().any(|(_, root, _)| root.as_deref().is_some_and(|r| canon_dir.starts_with(r)))
+  pub(super) fn is_dir_watched(&self, canon_dir: &Path) -> bool {
+    lock(&self.inner.watches).iter().any(|e| e.canon_root.as_deref().is_some_and(|r| canon_dir.starts_with(r)))
   }
   #[cfg(feature = "builder")]
   pub(crate) fn source_component_id(&self, path: impl AsRef<Path>) -> Option<u64> {
@@ -164,6 +164,7 @@ impl WasmHmr {
   fn finish_watch_dir(&self, watcher: Arc<Watcher>, root: Option<PathBuf>) -> Arc<Watcher> {
     let (tx, overflow) = self.ensure_debounce_sender();
     let weak = Arc::downgrade(&self.inner);
+    let root: Option<Arc<Path>> = root.map(Arc::from);
     let closure_root = root.clone();
     let unsub = watcher.on_change(move |url| {
       let Some(inner) = weak.upgrade() else { return };
@@ -177,6 +178,10 @@ impl WasmHmr {
       } else if let Some(wasm_name) = fname.and_then(Self::sidecar_manifest_wasm_name) {
         Change::WasmManifest(Self::canon(&p.with_file_name(wasm_name)))
       } else {
+        let ps = p.to_string_lossy();
+        if !is_css_path(&ps) && !is_wasm_path(&ps) {
+          return;
+        }
         let c = Self::canon(&p);
         let cs = c.to_string_lossy();
         if is_css_path(&cs) {
@@ -190,7 +195,18 @@ impl WasmHmr {
       };
       matches!(tx.try_send(ch), Err(mpsc::error::TrySendError::Full(_))).then(|| overflow.store(true, Ordering::Release));
     });
-    lock(&self.inner.watches).push((Arc::clone(&watcher), root, unsub));
+    #[cfg(feature = "template")]
+    let (raw_root, norm_canon_root) = Self::watcher_roots(&watcher, root.as_deref());
+    lock(&self.inner.watches).push(WatchEntry {
+      watcher: Arc::clone(&watcher),
+      #[cfg(any(feature = "template", feature = "builder"))]
+      canon_root: root,
+      #[cfg(feature = "template")]
+      raw_root,
+      #[cfg(feature = "template")]
+      norm_canon_root,
+      unsub,
+    });
     #[cfg(feature = "template")]
     {
       self.inner.ctx.get_service::<cordis_template::TemplateService>().into_iter().for_each(|s| self.attach_template_watcher_with_service(Arc::clone(&watcher), s.cache(), Some(s.into_inner())));
@@ -242,12 +258,17 @@ impl WasmHmr {
   }
   pub async fn reload_paths(&self, paths: &[String]) -> Vec<ReloadEvent> {
     let _g = self.inner.reload_lock.lock().await;
-    let targets = if paths.is_empty() {
+    if paths.is_empty() {
       let mut ks: Vec<_> = lock(&self.inner.plugins).keys().cloned().collect();
-      (ks.sort(), ks).1
-    } else {
-      paths.iter().map(PathBuf::from).collect()
-    };
+      ks.sort();
+      let mut out = Vec::with_capacity(ks.len());
+      for key in ks {
+        let ev = self.reload_one(&key, false).await;
+        out.push(self.publish_event(ev).event);
+      }
+      return out;
+    }
+    let targets: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     let canonicalized = tokio::task::spawn_blocking(move || targets.into_iter().map(|raw| (Self::canon(&raw), raw)).collect::<Vec<_>>()).await.unwrap_or_default();
     let (mut seen, mut out) = (HashSet::new(), Vec::with_capacity(canonicalized.len()));
     for (c, raw) in canonicalized {
