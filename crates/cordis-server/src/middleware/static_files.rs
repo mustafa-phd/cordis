@@ -60,6 +60,32 @@ impl StaticConfig {
     Self { root: root.into(), ..Self::default() }
   }
 }
+pub(crate) fn config_schema() -> cordis_spec::SchemaType {
+  use cordis_spec::SchemaType;
+  let s = SchemaType::string;
+  let b = SchemaType::boolean;
+  let u0 = || SchemaType::integer_range(Some(0), None);
+  let sa = || SchemaType::array(s()).build();
+  let item = SchemaType::object()
+    .required_field("root", s().non_empty())
+    .field("index", sa(), false)
+    .field("extensions", sa(), false)
+    .field("dotfiles", SchemaType::one_of(["ignore", "Ignore", "deny", "Deny", "allow", "Allow"]), false)
+    .field("etag", b(), false)
+    .field("last_modified", b(), false)
+    .field("max_age", u0(), false)
+    .field("immutable", b(), false)
+    .field("cache_control", b(), false)
+    .field("redirect", b(), false)
+    .field("precompressed", b(), false)
+    .field("fallthrough", b(), false)
+    .field("accept_ranges", b(), false)
+    .field("spa_fallback", s().optional(), false)
+    .field("exclude", sa(), false)
+    .field("headers", SchemaType::map(s()), false)
+    .build();
+  SchemaType::union([item.clone(), SchemaType::array(item).build()])
+}
 pub fn parse_single_byte_range(hdr: &str, total: u64) -> Result<Option<(u64, u64)>, &'static str> {
   let trimmed = crate::http::trim_http_ows(hdr);
   bail_if!(!trimmed.as_bytes().get(..6).is_some_and(|p| p.eq_ignore_ascii_case(b"bytes=")) || trimmed.as_bytes()[6..].contains(&b','), Ok(None));

@@ -129,6 +129,181 @@ fn server_config_schema_matches_serde_and_rejects_invalid_and_phantom_fields() {
   }
 }
 
+#[test]
+fn server_middleware_config_schemas_match_serde_and_feature_gates() {
+  let schema = config_schema();
+
+  // Tracing is always active regardless of feature flags.
+  let valid_tracing = cfg_obj(vec![(
+    "tracing",
+    cfg_obj(vec![("enabled", ConfigValue::Bool(true)), ("skip_paths", ConfigValue::Array(vec![ConfigValue::String("/health".into())])), ("min_level", ConfigValue::String("warn".into()))]),
+  )]);
+  assert!(schema.validate(&valid_tracing).is_ok());
+  assert!(schema.validate(&cfg_obj(vec![("tracing", ConfigValue::Null)])).is_ok());
+  assert!(schema.validate(&cfg_obj(vec![("tracing", cfg_obj(vec![("min_level", ConfigValue::String("trace".into()))]))])).is_err());
+  assert!(schema.validate(&cfg_obj(vec![("tracing", cfg_obj(vec![("unknown_field", ConfigValue::Bool(true))]))])).is_err());
+
+  #[cfg(feature = "json")]
+  {
+    use cordis_server::tracing::{TraceLevel, TracingConfig};
+    crate::common_cfg_val::define_json_helpers!();
+    for lvl in [TraceLevel::Info, TraceLevel::Warn, TraceLevel::Error] {
+      let tr = TracingConfig::new().with_enabled(true).with_skip_paths(["/health", "/ready"]).with_min_level(lvl);
+      let cv = cfg_obj(vec![("tracing", json_to_cv(&serde_json::to_value(&tr).unwrap()))]);
+      assert!(schema.validate(&cv).is_ok(), "tracing {lvl:?}");
+    }
+  }
+
+  #[cfg(feature = "acl")]
+  {
+    let valid_acl = cfg_obj(vec![(
+      "acl",
+      cfg_obj(vec![
+        ("allowed_hosts", cfg_obj(vec![("list", ConfigValue::Array(vec![ConfigValue::String("example.com".into())]))])),
+        ("deny_hosts", ConfigValue::Array(vec![ConfigValue::String("bad.example.com".into())])),
+      ]),
+    )]);
+    assert!(schema.validate(&valid_acl).is_ok());
+    assert!(schema.validate(&cfg_obj(vec![("acl", cfg_obj(vec![("allowed_hosts", ConfigValue::String("any".into()))]))])).is_ok());
+    assert!(schema.validate(&cfg_obj(vec![("acl", ConfigValue::Null)])).is_ok());
+    assert!(schema.validate(&cfg_obj(vec![("acl", cfg_obj(vec![("unknown_acl", ConfigValue::Bool(true))]))])).is_err());
+    #[cfg(feature = "json")]
+    {
+      crate::common_cfg_val::define_json_helpers!();
+      for allowed in [None, Some(AllowedHosts::Any), Some(AllowedHosts::List(vec!["*.example.com".into()]))] {
+        let cfg = AclConfig { allowed_hosts: allowed, deny_hosts: vec!["blocked.local".into()] };
+        let cv = cfg_obj(vec![("acl", json_to_cv(&serde_json::to_value(&cfg).unwrap()))]);
+        assert!(schema.validate(&cv).is_ok());
+      }
+    }
+  }
+  #[cfg(not(feature = "acl"))]
+  {
+    assert!(schema.validate(&cfg_obj(vec![("acl", cfg_obj(vec![]))])).is_err());
+  }
+
+  #[cfg(feature = "cors")]
+  {
+    let valid_cors = cfg_obj(vec![(
+      "cors",
+      cfg_obj(vec![
+        ("origin", cfg_obj(vec![("exact", ConfigValue::String("https://app.example.com".into()))])),
+        ("methods", ConfigValue::Array(vec![ConfigValue::String("GET".into()), ConfigValue::String("POST".into())])),
+        ("allowed_headers", ConfigValue::Array(vec![ConfigValue::String("authorization".into())])),
+        ("exposed_headers", ConfigValue::Array(vec![ConfigValue::String("x-req-id".into())])),
+        ("credentials", ConfigValue::Bool(true)),
+        ("max_age", ConfigValue::Int(600)),
+        ("preflight_continue", ConfigValue::Bool(false)),
+        ("options_success_status", ConfigValue::Int(204)),
+      ]),
+    )]);
+    assert!(schema.validate(&valid_cors).is_ok());
+    assert!(schema.validate(&cfg_obj(vec![("cors", ConfigValue::Null)])).is_ok());
+    assert!(schema.validate(&cfg_obj(vec![("cors", cfg_obj(vec![("options_success_status", ConfigValue::Int(99))]))])).is_err());
+    assert!(schema.validate(&cfg_obj(vec![("cors", cfg_obj(vec![("options_success_status", ConfigValue::Int(600))]))])).is_err());
+    assert!(schema.validate(&cfg_obj(vec![("cors", cfg_obj(vec![("unknown_cors", ConfigValue::Bool(true))]))])).is_err());
+    #[cfg(feature = "json")]
+    {
+      crate::common_cfg_val::define_json_helpers!();
+      for origin in [OriginPolicy::Any, OriginPolicy::Reflect, OriginPolicy::Exact("https://a.test".into()), OriginPolicy::List(vec!["https://a.test".into(), "https://b.test".into()])] {
+        let cfg = CorsConfig {
+          origin,
+          allowed_headers: Some(vec!["content-type".into()]),
+          exposed_headers: vec!["x-trace".into()],
+          credentials: true,
+          max_age: Some(3600),
+          preflight_continue: false,
+          options_success_status: 200,
+          ..CorsConfig::default()
+        };
+        let cv = cfg_obj(vec![("cors", json_to_cv(&serde_json::to_value(&cfg).unwrap()))]);
+        assert!(schema.validate(&cv).is_ok());
+      }
+    }
+  }
+  #[cfg(not(feature = "cors"))]
+  {
+    assert!(schema.validate(&cfg_obj(vec![("cors", cfg_obj(vec![]))])).is_err());
+  }
+
+  #[cfg(feature = "rate-limit")]
+  {
+    let valid_rl = cfg_obj(vec![(
+      "rate_limit",
+      cfg_obj(vec![
+        ("max", ConfigValue::Int(120)),
+        ("window_ms", ConfigValue::Int(60_000)),
+        ("max_keys", ConfigValue::Int(5_000)),
+        ("add_headers", ConfigValue::Bool(true)),
+        ("error_message", ConfigValue::String("Slow down".into())),
+        ("trust_proxy", cfg_obj(vec![("hops", ConfigValue::Int(1))])),
+      ]),
+    )]);
+    assert!(schema.validate(&valid_rl).is_ok());
+    assert!(schema.validate(&cfg_obj(vec![("rate_limit", ConfigValue::Null)])).is_ok());
+    assert!(schema.validate(&cfg_obj(vec![("rate_limit", cfg_obj(vec![("max", ConfigValue::Int(-1))]))])).is_err());
+    assert!(schema.validate(&cfg_obj(vec![("rate_limit", cfg_obj(vec![("unknown_rl", ConfigValue::Bool(true))]))])).is_err());
+    #[cfg(feature = "json")]
+    {
+      use cordis_server::forwarded::TrustProxyConfig;
+      use cordis_server::rate_limit::RateLimitConfig;
+      crate::common_cfg_val::define_json_helpers!();
+      for tp in [TrustProxyConfig::None, TrustProxyConfig::All(true), TrustProxyConfig::Hops(2), TrustProxyConfig::Ranges(vec!["loopback".into(), "10.0.0.0/8".into()])] {
+        let cfg = RateLimitConfig { max: 50, window_ms: 10_000, max_keys: 256, add_headers: false, error_message: "Limited".into(), trust_proxy: tp };
+        let cv = cfg_obj(vec![("rate_limit", json_to_cv(&serde_json::to_value(&cfg).unwrap()))]);
+        assert!(schema.validate(&cv).is_ok());
+      }
+    }
+  }
+  #[cfg(not(feature = "rate-limit"))]
+  {
+    assert!(schema.validate(&cfg_obj(vec![("rate_limit", cfg_obj(vec![]))])).is_err());
+  }
+
+  #[cfg(feature = "static-files")]
+  {
+    let item = cfg_obj(vec![
+      ("root", ConfigValue::String("./public".into())),
+      ("index", ConfigValue::Array(vec![ConfigValue::String("index.html".into())])),
+      ("dotfiles", ConfigValue::String("deny".into())),
+      ("etag", ConfigValue::Bool(true)),
+      ("max_age", ConfigValue::Int(3600)),
+      ("spa_fallback", ConfigValue::String("index.html".into())),
+      ("headers", cfg_obj(vec![("x-static", ConfigValue::String("1".into()))])),
+    ]);
+    assert!(schema.validate(&cfg_obj(vec![("static_files", item.clone())])).is_ok());
+    assert!(schema.validate(&cfg_obj(vec![("static_files", ConfigValue::Array(vec![item]))])).is_ok());
+    assert!(schema.validate(&cfg_obj(vec![("static_files", ConfigValue::Null)])).is_ok());
+    assert!(schema.validate(&cfg_obj(vec![("static_files", cfg_obj(vec![("root", ConfigValue::String(String::new()))]))])).is_err());
+    assert!(schema.validate(&cfg_obj(vec![("static_files", cfg_obj(vec![("root", ConfigValue::String("./public".into())), ("unknown_sf", ConfigValue::Bool(true))]))])).is_err());
+    #[cfg(feature = "json")]
+    {
+      use cordis_server::static_files::{DotfilesPolicy, StaticConfig};
+      crate::common_cfg_val::define_json_helpers!();
+      let mut headers = BTreeMap::new();
+      headers.insert("x-served-by".into(), "cordis".into());
+      for df in [DotfilesPolicy::Ignore, DotfilesPolicy::Deny, DotfilesPolicy::Allow] {
+        let mut cfg = StaticConfig::new("./assets");
+        cfg.dotfiles = df;
+        cfg.max_age = 86_400;
+        cfg.immutable = true;
+        cfg.precompressed = true;
+        cfg.spa_fallback = Some("index.html".into());
+        cfg.exclude = vec!["*.map".into()];
+        cfg.headers = headers.clone();
+        let single_cv = cfg_obj(vec![("static_files", json_to_cv(&serde_json::to_value(&cfg).unwrap()))]);
+        let list_cv = cfg_obj(vec![("static_files", json_to_cv(&serde_json::to_value(vec![&cfg]).unwrap()))]);
+        assert!(schema.validate(&single_cv).is_ok(), "static_files single {df:?}");
+        assert!(schema.validate(&list_cv).is_ok(), "static_files list {df:?}");
+      }
+    }
+  }
+  #[cfg(not(feature = "static-files"))]
+  {
+    assert!(schema.validate(&cfg_obj(vec![("static_files", cfg_obj(vec![("root", ConfigValue::String("./public".into()))]))])).is_err());
+  }
+}
+
 #[cfg(all(feature = "static-files", feature = "compression"))]
 #[tokio::test]
 async fn static_files_precompressed_respects_directories_denied_paths_and_precompressed_only() {

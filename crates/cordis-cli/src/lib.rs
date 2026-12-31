@@ -44,13 +44,19 @@ pub const CANONICAL_WASI_HTTP_WIT_FILES: &[(&str, &str)] = &[
 pub const CANONICAL_WASI_CLOUD_WORLD_WIT: &str = include_str!("../../cordis-package-wasm/wit/wasi-cloud/world.wit");
 pub const CANONICAL_WASI_CLOUD_WIT_FILES: &[(&str, &str)] = &[
   ("world.wit", CANONICAL_WASI_CLOUD_WORLD_WIT),
+  ("deps/clocks/clocks.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/clocks/clocks.wit")),
   ("deps/config-draft/store.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/config-draft/store.wit")),
   ("deps/config-rc1/store.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/config-rc1/store.wit")),
   ("deps/keyvalue-draft/keyvalue.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/keyvalue-draft/keyvalue.wit")),
   ("deps/keyvalue-draft2/keyvalue.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/keyvalue-draft2/keyvalue.wit")),
   ("deps/logging-draft/logging.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/logging-draft/logging.wit")),
+  ("deps/otel-rc2/logs.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/otel-rc2/logs.wit")),
+  ("deps/otel-rc2/metrics.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/otel-rc2/metrics.wit")),
+  ("deps/otel-rc2/tracing.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/otel-rc2/tracing.wit")),
+  ("deps/otel-rc2/types.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/otel-rc2/types.wit")),
 ];
 pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasi-http, wasi-cloud";
+pub const SUPPORTED_PLUGIN_LANGS: &str = "rust, c, cpp, go, js, python, ts";
 pub const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MANIFEST_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_KEY_FILE_BYTES: usize = 64 * 1024;

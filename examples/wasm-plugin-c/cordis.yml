@@ -1,0 +1,13 @@
+# Cordis configuration for cordis-example-wasm-plugin-c (cordis:plugin@1.0.0)
+# Prerequisites: WASI SDK (WASI_SDK_PATH=/opt/wasi-sdk) and wit-bindgen.
+# Validate with `cordis check`, build with `cordis build`, or develop with `cordis dev`.
+- id: cordis-example-wasm-plugin-c
+  name: ./build/cordis_example_wasm_plugin_c.wasm
+  source: .
+  profile: standard
+  build: ["make"]
+  watch_extensions: ["c", "h", "wit"]
+  allowed_provides: [example]
+  allowed_events: [lifecycle:disposed]
+  config:
+    greeting: Hello

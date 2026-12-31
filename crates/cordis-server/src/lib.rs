@@ -211,6 +211,17 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("request_id_header", s().optional(), None),
       ("error_format", SchemaType::one_of(["Legacy", "ProblemDetails"]), None),
       ("expose_internal_errors", SchemaType::boolean(), Some("Include internal error details in HTTP 500 responses")),
+      #[cfg(feature = "forwarded")]
+      ("trust_proxy", middleware::forwarded::trust_proxy_schema(), Some("Trusted reverse proxy configuration")),
+      #[cfg(feature = "acl")]
+      ("acl", middleware::acl::config_schema().optional(), Some("Host access control list middleware configuration")),
+      #[cfg(feature = "cors")]
+      ("cors", middleware::cors::config_schema().optional(), Some("Cross-Origin Resource Sharing middleware configuration")),
+      #[cfg(feature = "rate-limit")]
+      ("rate_limit", middleware::rate_limit::config_schema().optional(), Some("In-memory sliding-window rate limiter middleware configuration")),
+      #[cfg(feature = "static-files")]
+      ("static_files", middleware::static_files::config_schema().optional(), Some("Static file serving middleware configuration (object or list)")),
+      ("tracing", middleware::tracing::config_schema().optional(), Some("Structured HTTP request/response tracing middleware configuration")),
     ] {
       b = desc.into_iter().fold(b.field(k, ty, false), cordis_spec::ObjectBuilder::with_description);
     }

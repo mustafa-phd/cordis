@@ -283,6 +283,7 @@ pub(crate) const ROOT_O: &[OptSpec] = &[
 ];
 const SCAF_O: &[OptSpec] = &[
   OptSpec::vl("template", Some('t'), "tpl", "Project template").vals(&["rust-app", "wasm-plugin", "wasi-http", "wasi-cloud"]).aliases(&["wasi-http-plugin", "wasi-cloud-plugin"]),
+  OptSpec::vl("lang", None, "lang", "Plugin language for --template wasm-plugin (default: rust)").vals(&["rust", "c", "cpp", "go", "js", "python", "ts"]),
   OptSpec::fl("yes", Some('y'), "Accept defaults"),
   OptSpec::fl("force", Some('f'), "Overwrite non-empty dir"),
   OptSpec::fl("ignore-existing", None, "Keep existing files in non-empty dir"),
