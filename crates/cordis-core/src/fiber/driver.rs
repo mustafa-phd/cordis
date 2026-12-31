@@ -43,7 +43,7 @@ impl Fiber {
     while let Some(entry) = disposables.pop_back() {
       self.report_if_err(match Arc::try_unwrap(entry) {
         Ok(owned) if owned.disposed.load(Ordering::Relaxed) => Ok(()),
-        Ok(owned) => EffectEntry::run_sync_steps(owned.id, crate::utils::lock::into_inner(owned.state), false, mode),
+        Ok(owned) => EffectEntry::run_sync_steps(owned.id, crate::utils::lock::into_inner(owned.state), false, mode, None, &mut None),
         Err(shared) => shared.dispose_sync_inner(false, mode),
       });
     }
@@ -262,8 +262,13 @@ impl Fiber {
   }
   async fn dispose_effect_entry(&self, entry: Arc<EffectEntry>, get_deadline: impl FnOnce() -> Deadline) -> Option<CoreError> {
     if entry.is_sync_disposable(None) {
-      self.report_if_err(entry.dispose_sync_inner(false, &mut SyncMode::Strict));
-      return None;
+      match entry.dispose_sync_inner(false, &mut SyncMode::Strict) {
+        Err(CoreError::AsyncDisposalRequired) => {}
+        res => {
+          self.report_if_err(res);
+          return None;
+        }
+      }
     }
     let Some(p) = entry.take_if_undisposed(true) else {
       return run_before(get_deadline(), entry.wait_done()).await.err().map(|d| self.timeout_err("dispose", d));
