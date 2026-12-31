@@ -160,7 +160,7 @@ pub(in crate::local) struct ConfinedDir {
   pub(in crate::local) root: PathBuf,
   entry_root: PathBuf,
   pub(in crate::local) canon_root: PathBuf,
-  pub(in crate::local) canon_root_url: Option<Url>,
+  canon_root_url: Option<Url>,
   has_distinct_canon: bool,
   pub(in crate::local) dir: CapDir,
   referenced: AtomicBool,
@@ -217,7 +217,7 @@ impl ConfinedDir {
     clean_rel(&self.canon_root, &entry, url).or_else(|_| clean_rel(&self.root, &entry, url))
   }
   #[inline]
-  pub(in crate::local) fn is_still_valid(&self) -> bool {
+  fn is_still_valid(&self) -> bool {
     let snap = self.watch_state.load(Ordering::Acquire);
     if (snap & (WATCH_ACTIVE | WATCH_DIRTY | WATCH_DETACHED | WATCH_EVICTED)) == WATCH_ACTIVE {
       return true;

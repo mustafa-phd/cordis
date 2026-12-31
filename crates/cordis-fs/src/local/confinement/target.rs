@@ -2,9 +2,9 @@ use super::*;
 
 #[derive(Debug, Clone)]
 pub(in crate::local) struct FileRootIdentity {
-  pub(in crate::local) root: PathBuf,
+  root: PathBuf,
   pub(in crate::local) canon_path: PathBuf,
-  pub(in crate::local) parent_dev_ino: (u64, u64),
+  parent_dev_ino: (u64, u64),
 }
 impl FileRootIdentity {
   pub(in crate::local) fn is_still_valid(&self, dir: &CapDir, name: &OsStr) -> bool {
@@ -113,7 +113,7 @@ pub(in crate::local) struct Target {
   pub(in crate::local) rel: PathBuf,
   pub(in crate::local) is_root: bool,
   pub(in crate::local) confined: bool,
-  pub(in crate::local) ambient_path: Option<PathBuf>,
+  ambient_path: Option<PathBuf>,
 }
 impl Target {
   pub(in crate::local) fn open(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, op: Op, parent_for_root: bool, allow_missing_root: bool) -> FsResult<Self> {
