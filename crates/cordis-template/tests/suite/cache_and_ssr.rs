@@ -857,6 +857,73 @@ mod native {
     }
   }
 
+  #[cfg(unix)]
+  #[test]
+  fn watcher_normal_root_skips_out_of_root_canonicalize_and_refreshes_on_root_or_ancestor() {
+    use cordis_fs::{WatchEvent, WatchOptions, Watcher};
+    use cordis_template::TemplateWatcher;
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("tpl-normal-root-gate");
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let (normal_root, target_a, target_b, other_dir) = (base.join("normal"), base.join("target_a"), base.join("target_b"), base.join("other"));
+    for d in [&normal_root, &target_a, &target_b, &other_dir] {
+      std::fs::create_dir_all(d).unwrap();
+    }
+    let (base_url, normal_url) = (url::Url::from_directory_path(&base).unwrap(), url::Url::from_directory_path(&normal_root).unwrap());
+    let (cache, events) = (Arc::new(RwLock::new(TemplateCache::new())), Arc::new(std::sync::Mutex::new(Vec::new())));
+    let watcher = Arc::new(Watcher::new(base_url.clone(), WatchOptions::default()));
+    let ev_sink = Arc::clone(&events);
+    let _tw = TemplateWatcher::attach_with_options(
+      Arc::clone(&watcher),
+      Arc::clone(&cache),
+      TemplateWatchOptions::new().with_root_dir(&normal_root),
+      Some(Arc::new(move |inv| ev_sink.lock().unwrap().push(inv))),
+    );
+
+    // Silently swap the normal directory root to a symlink without emitting a root/ancestor event.
+    // Because `cur` is `None` for a normal root, out-of-root non-template and template events must
+    // NOT call `canonicalize_distinct`, so `target_a/a.cordis` must remain unseen as an in-root hit.
+    std::fs::remove_dir(&normal_root).unwrap();
+    symlink(&target_a, &normal_root).unwrap();
+    cache.write().unwrap().compile_and_insert(normal_root.join("a.cordis"), "<p>a</p>").unwrap();
+    for kind in [WatchEventKind::Create, WatchEventKind::Modify, WatchEventKind::Remove] {
+      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(other_dir.join("notes.txt")).unwrap(), kind });
+      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(target_a.join("notes.txt")).unwrap(), kind });
+      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(other_dir.join("other.cordis")).unwrap(), kind });
+      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(target_a.join("a.cordis")).unwrap(), kind });
+    }
+    assert!(events.lock().unwrap().is_empty(), "out-of-root events on normal root must not trigger canonicalize refresh");
+    assert!(cache.read().unwrap().get_by_path(normal_root.join("a.cordis")).is_some());
+
+    // A root event (`path == raw_root`) must refresh `canon_root` and detect the symlink replacement.
+    watcher.emit_event(WatchEvent { url: normal_url, kind: WatchEventKind::CreateDir });
+    events.lock().unwrap().clear();
+    {
+      let mut g = cache.write().unwrap();
+      g.compile_and_insert(normal_root.join("b.cordis"), "<p>b</p>").unwrap();
+      g.compile_and_insert(target_a.join("b.cordis"), "<p>b2</p>").unwrap();
+    }
+    watcher.emit_event(WatchEvent { url: url::Url::from_file_path(target_a.join("b.cordis")).unwrap(), kind: WatchEventKind::Modify });
+    assert_eq!(events.lock().unwrap().len(), 1);
+    assert!(cache.read().unwrap().get_by_path(normal_root.join("b.cordis")).is_none() && cache.read().unwrap().get_by_path(target_a.join("b.cordis")).is_none());
+
+    // Verify ancestor event (`raw_root.starts_with(&path)`) also refreshes a normal root replaced by a symlink.
+    let normal_root2 = base.join("normal2");
+    std::fs::create_dir_all(&normal_root2).unwrap();
+    let cache2 = Arc::new(RwLock::new(TemplateCache::new()));
+    let watcher2 = Arc::new(Watcher::new(base_url.clone(), WatchOptions::default()));
+    let _tw2 = TemplateWatcher::attach_with_options(Arc::clone(&watcher2), Arc::clone(&cache2), TemplateWatchOptions::new().with_root_dir(&normal_root2), None);
+    std::fs::remove_dir(&normal_root2).unwrap();
+    symlink(&target_b, &normal_root2).unwrap();
+    cache2.write().unwrap().compile_and_insert(normal_root2.join("c.cordis"), "<p>c</p>").unwrap();
+    watcher2.emit_event(WatchEvent { url: url::Url::from_file_path(target_b.join("c.cordis")).unwrap(), kind: WatchEventKind::Modify });
+    assert!(cache2.read().unwrap().get_by_path(normal_root2.join("c.cordis")).is_some());
+    watcher2.emit_event(WatchEvent { url: base_url, kind: WatchEventKind::Any });
+    watcher2.emit_event(WatchEvent { url: url::Url::from_file_path(target_b.join("c.cordis")).unwrap(), kind: WatchEventKind::Modify });
+    assert!(cache2.read().unwrap().get_by_path(normal_root2.join("c.cordis")).is_none());
+  }
+
   #[tokio::test]
   async fn call_with_permit_and_cancel_enforces_single_permit_and_cancellation() {
     let (app, svc) = start_template_service_with_config(TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..Default::default() }).await;
