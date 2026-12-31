@@ -849,3 +849,50 @@ fn w3c_traceparent_parse_and_format_vectors() {
   assert_eq!(format_traceparent(&[1; 16], &[0; 8], 0x01), None);
   assert_eq!(format_traceparent(&[0; 16], &[0; 8], 0x00), None);
 }
+
+#[test]
+fn days_from_civil_and_civil_from_days_round_trip() {
+  use cordis_integrity::{civil_from_days, days_from_civil};
+
+  assert_eq!(days_from_civil(1970, 1, 1), 0);
+  assert_eq!(days_from_civil(1969, 12, 31), -1);
+  assert_eq!(days_from_civil(2000, 1, 1), 10_957);
+  assert_eq!(days_from_civil(2000, 2, 29), 11_016);
+  assert_eq!(days_from_civil(2024, 2, 29), 19_782);
+  assert_eq!(days_from_civil(2100, 3, 1), 47_541);
+  assert_eq!(days_from_civil(0, 1, 1), -719_528);
+
+  for z in [-719_528i64, -100_000, -1, 0, 1, 10_957, 11_016, 19_782, 47_541, 100_000] {
+    let (y, m, d) = civil_from_days(z);
+    assert_eq!(days_from_civil(y, u32::from(m), u32::from(d)), z, "round-trip failed for z={z}");
+  }
+  for z in -1_500i64..=1_500 {
+    let (y, m, d) = civil_from_days(z);
+    assert_eq!(days_from_civil(y, u32::from(m), u32::from(d)), z);
+  }
+}
+
+#[test]
+fn find_byte_swar_all_offsets_and_edge_bytes() {
+  use cordis_integrity::find_byte_swar;
+
+  assert_eq!(find_byte_swar(b"", b'%'), None);
+  assert_eq!(find_byte_swar(b"abcdefg", b'%'), None);
+  assert_eq!(find_byte_swar(b"abcdefgh", b'%'), None);
+  assert_eq!(find_byte_swar(b"abcdefghijklmnop", b'%'), None);
+
+  for len in 1..=25usize {
+    for pos in 0..len {
+      for needle in [0x00u8, b'%', b'/', 0x7F, 0x80, 0xFF] {
+        let fill = if needle == b'a' { b'b' } else { b'a' };
+        let mut buf = vec![fill; len];
+        buf[pos] = needle;
+        assert_eq!(find_byte_swar(&buf, needle), Some(pos), "len={len} pos={pos} needle={needle:#x}");
+        if pos + 1 < len {
+          buf[len - 1] = needle;
+          assert_eq!(find_byte_swar(&buf, needle), Some(pos), "first-match len={len} pos={pos} needle={needle:#x}");
+        }
+      }
+    }
+  }
+}
