@@ -164,102 +164,85 @@ impl Context {
   ) -> Result<E::Output, CoreError> {
     let bus = &self.inner.root.events;
     let nh = const { hash_str_const(E::NAME) };
-    let shard_idx = EventBus::shard_idx(nh);
-    let shard = &bus.shards[shard_idx];
+    let shard = bus.shard_hashed(nh);
     let scope = &self.inner.scope;
     let mut args = Some((payload, inner));
-    let built = EVENT_TLS.with(|tls| {
-      bus.try_fast_snap_tls::<E, _>(tls, shard_idx, nh, None, |snap| {
-        let fast = snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>()).ok_or(())?;
-        let (payload, inner) = args.take().ok_or(())?;
-        match fast {
-          FastSlice::One(f) => {
-            if !EventBus::fast_entry_eligible(snap, &shard.dispose_epoch, snap.all_unscoped(), scope.0.as_slice(), snap.dispose_epoch(), 0, payload.as_ref()) {
-              args = Some((payload, inner));
-              return Ok(None);
-            }
-            Ok(Some(f(payload, make_terminal_next(E::NAME, inner))))
+    let built = bus.try_fast_snap::<E, _>(shard, nh, None, |snap| {
+      let fast = snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>()).ok_or(())?;
+      let (payload, inner) = args.take().ok_or(())?;
+      match fast {
+        FastSlice::One(f) => {
+          if !EventBus::fast_entry_eligible(snap, &shard.dispose_epoch, snap.all_unscoped(), scope.0.as_slice(), snap.dispose_epoch(), 0, payload.as_ref()) {
+            args = Some((payload, inner));
+            return Ok(None);
           }
-          FastSlice::Two([f0, _]) if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch => {
-            let snap1 = Arc::clone(snap);
-            let slot1 = Mutex::new(Some((Arc::clone(&payload), inner)));
-            let next1: AsyncNext<E::Output> = Arc::new(move || {
-              let Some((p, inn)) = lock(&slot1).take() else { return cascade_dup_err(E::NAME) };
-              if snap1.entries[1].is_alive()
-                && let Some(FastSlice::Two([_, f1])) = snap1.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>())
-              {
-                return f1(p, make_terminal_next(E::NAME, inn));
-              }
-              cascade_invoke_inner(E::NAME, Some(inn))
-            });
-            Ok(Some(f0(payload, next1)))
-          }
-          FastSlice::Many(slice)
-            if slice.len() == 3 && TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch =>
-          {
-            let snap1 = Arc::clone(snap);
-            let slot1 = Mutex::new(Some((Arc::clone(&payload), inner)));
-            let next1: AsyncNext<E::Output> = Arc::new(move || {
-              let Some((p, inn)) = lock(&slot1).take() else { return cascade_dup_err(E::NAME) };
-              let Some(FastSlice::Many(sl)) = snap1.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>()) else {
-                return cascade_invoke_inner(E::NAME, Some(inn));
-              };
-              if snap1.entries[1].is_alive() {
-                let snap2 = Arc::clone(&snap1);
-                let slot2 = Mutex::new(Some((Arc::clone(&p), inn)));
-                let next2: AsyncNext<E::Output> = Arc::new(move || {
-                  let Some((p2, inn2)) = lock(&slot2).take() else { return cascade_dup_err(E::NAME) };
-                  if snap2.entries[2].is_alive()
-                    && let Some(FastSlice::Many(sl2)) = snap2.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>())
-                  {
-                    return (sl2[2])(p2, make_terminal_next(E::NAME, inn2));
-                  }
-                  cascade_invoke_inner(E::NAME, Some(inn2))
-                });
-                return (sl[1])(p, next2);
-              }
-              if snap1.entries[2].is_alive() {
-                return (sl[2])(p, make_terminal_next(E::NAME, inn));
-              }
-              cascade_invoke_inner(E::NAME, Some(inn))
-            });
-            Ok(Some((slice[0])(payload, next1)))
-          }
-          FastSlice::Two(_) | FastSlice::Many(_) => {
-            let slice = fast.as_slice();
-            let all_unscoped = snap.all_unscoped();
-            let target_scope = scope.0.as_slice();
-            let snap_ep = snap.dispose_epoch();
-            let mut first_idx = None;
-            for i in 0..slice.len() {
-              if EventBus::fast_entry_eligible(snap, &shard.dispose_epoch, all_unscoped, target_scope, snap_ep, i, payload.as_ref()) {
-                first_idx = Some(i);
-                break;
-              }
-            }
-            let Some(i0) = first_idx else {
-              args = Some((payload, inner));
-              return Ok(None);
-            };
-            let next_idx = i0 + 1;
-            let next: AsyncNext<E::Output> = if next_idx >= slice.len() {
-              make_terminal_next(E::NAME, inner)
-            } else {
-              let state = Arc::new(FastCascadeState {
-                snap: Arc::clone(snap),
-                fast: fast.clone(),
-                payload: Arc::clone(&payload),
-                scope: (!all_unscoped).then(|| scope.clone()),
-                name: E::NAME,
-                inner: Mutex::new(Some(inner)),
-                called: new_cascade_called(slice.len()),
-              });
-              Arc::new(move || fast_cascade_step_inner(&state, next_idx).unwrap_or_else(|| cascade_invoke_inner(state.name, lock(&state.inner).take())))
-            };
-            Ok(Some((slice[i0])(payload, next)))
-          }
+          Ok(Some(f(payload, make_terminal_next(E::NAME, inner))))
         }
-      })
+        FastSlice::Two([f0, f1]) if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch => {
+          let slot1 = Mutex::new(Some((Arc::clone(&payload), inner, Arc::clone(f1), Arc::clone(&snap.entries[1]))));
+          let next1: AsyncNext<E::Output> = Arc::new(move || {
+            let Some((p, inn, f1, e1)) = lock(&slot1).take() else { return cascade_dup_err(E::NAME) };
+            if e1.is_alive() { f1(p, make_terminal_next(E::NAME, inn)) } else { cascade_invoke_inner(E::NAME, Some(inn)) }
+          });
+          Ok(Some(f0(payload, next1)))
+        }
+        FastSlice::Many(slice)
+          if slice.len() == 3 && TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch =>
+        {
+          let slot1 = Mutex::new(Some((Arc::clone(&payload), inner, Arc::clone(slice), Arc::clone(&snap.entries))));
+          let next1: AsyncNext<E::Output> = Arc::new(move || {
+            let Some((p, inn, sl, entries)) = lock(&slot1).take() else { return cascade_dup_err(E::NAME) };
+            if entries[1].is_alive() {
+              let f1 = Arc::clone(&sl[1]);
+              let p1 = Arc::clone(&p);
+              let slot2 = Mutex::new(Some((p, inn, sl, entries)));
+              let next2: AsyncNext<E::Output> = Arc::new(move || {
+                let Some((p2, inn2, sl2, entries2)) = lock(&slot2).take() else { return cascade_dup_err(E::NAME) };
+                if entries2[2].is_alive() { (sl2[2])(p2, make_terminal_next(E::NAME, inn2)) } else { cascade_invoke_inner(E::NAME, Some(inn2)) }
+              });
+              return f1(p1, next2);
+            }
+            if entries[2].is_alive() {
+              return (sl[2])(p, make_terminal_next(E::NAME, inn));
+            }
+            cascade_invoke_inner(E::NAME, Some(inn))
+          });
+          Ok(Some((slice[0])(payload, next1)))
+        }
+        FastSlice::Two(_) | FastSlice::Many(_) => {
+          let slice = fast.as_slice();
+          let all_unscoped = snap.all_unscoped();
+          let target_scope = scope.0.as_slice();
+          let snap_ep = snap.dispose_epoch();
+          let mut first_idx = None;
+          for i in 0..slice.len() {
+            if EventBus::fast_entry_eligible(snap, &shard.dispose_epoch, all_unscoped, target_scope, snap_ep, i, payload.as_ref()) {
+              first_idx = Some(i);
+              break;
+            }
+          }
+          let Some(i0) = first_idx else {
+            args = Some((payload, inner));
+            return Ok(None);
+          };
+          let next_idx = i0 + 1;
+          let next: AsyncNext<E::Output> = if next_idx >= slice.len() {
+            make_terminal_next(E::NAME, inner)
+          } else {
+            let state = Arc::new(FastCascadeState {
+              snap: Arc::clone(snap),
+              fast: fast.clone(),
+              payload: Arc::clone(&payload),
+              scope: (!all_unscoped).then(|| scope.clone()),
+              name: E::NAME,
+              inner: Mutex::new(Some(inner)),
+              called: new_cascade_called(slice.len()),
+            });
+            Arc::new(move || fast_cascade_step_inner(&state, next_idx).unwrap_or_else(|| cascade_invoke_inner(state.name, lock(&state.inner).take())))
+          };
+          Ok(Some((slice[i0])(payload, next)))
+        }
+      }
     });
     match built {
       Ok(Some(Some(fut))) => AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, E::NAME))),

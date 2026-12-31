@@ -366,7 +366,8 @@ impl Fiber {
     self.effect_in_context(&self.ctx(), setup, label)
   }
   pub(crate) fn effect_in_context<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, ctx: &Context, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
-    self.effect_with_entry(ctx, || Ok(EffectEntry::from_output(catch_sync(label.unwrap_or("effect"), setup)?, label.map(|l| EffectLabel::Shared(Arc::from(l))), Some(Arc::downgrade(&self.inner)))))
+    let owner = (!ctx.inner.scope_owned_disposables).then(|| Arc::downgrade(&self.inner));
+    self.effect_with_entry(ctx, || Ok(EffectEntry::from_output(catch_sync(label.unwrap_or("effect"), setup)?, label.map(|l| EffectLabel::Shared(Arc::from(l))), owner)))
   }
   #[inline]
   pub(crate) fn attach_event_hook(&self, ctx: &Context, bus: Arc<EventBus>, entry: Arc<HookEntry>, label: EffectLabel) -> Result<Disposable, CoreError> {

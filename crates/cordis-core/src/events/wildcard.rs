@@ -7,7 +7,7 @@ use crate::utils::{
   CachePadded, CoreError, DirtyKeys, EffectLabel, FAST_HASH_K, FastMap, HASH_GOLDEN_RATIO, SingleOrMap, hash_str_const,
   lock::{lock, read, write},
 };
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwapOption;
 use std::{
   hash::Hash,
   sync::{
@@ -216,19 +216,14 @@ impl WildCachedEntry {
   }
 }
 type WildCacheMap = FastMap<Arc<str>, Option<Arc<WildCachedEntry>>>;
+#[derive(Default)]
 struct WildCacheSnap {
   epoch: u64,
   entries: WildCacheMap,
 }
-static EMPTY_WILD_CACHE_SNAP: LazyLock<Arc<WildCacheSnap>> = LazyLock::new(|| Arc::new(WildCacheSnap { epoch: 0, entries: FastMap::default() }));
+#[derive(Default)]
 struct WildCacheShard {
-  snap: CachePadded<ArcSwap<WildCacheSnap>>,
-  write_lock: Mutex<()>,
-}
-impl Default for WildCacheShard {
-  fn default() -> Self {
-    Self { snap: CachePadded(ArcSwap::new(Arc::clone(&EMPTY_WILD_CACHE_SNAP))), write_lock: Mutex::new(()) }
-  }
+  snap: CachePadded<RwLock<WildCacheSnap>>,
 }
 
 struct WildcardState {
@@ -479,7 +474,7 @@ impl WildcardRegistry {
   pub(super) fn lookup_resolved<R>(&self, name_hash: u64, name: &str, sync_only: bool, f: impl FnOnce(Option<&WildCachedEntry>) -> R) -> R {
     let (mode, ep) = (usize::from(!sync_only), self.epoch_for(sync_only));
     let cache = &self.resolve_cache[mode][EventBus::shard_idx(name_hash)];
-    let guard = cache.snap.load();
+    let guard = read(&cache.snap);
     if guard.epoch == ep
       && let Some(cached) = guard.entries.get(name)
     {
@@ -495,31 +490,32 @@ impl WildcardRegistry {
     if self.epoch_for(sync_only) != ep {
       return resolved;
     }
-    let old_snap = {
-      let _lk = lock(&cache.write_lock);
+    let evicted = {
+      let mut w = write(&cache.snap);
       if self.epoch_for(sync_only) != ep {
         return resolved;
       }
-      let cur = cache.snap.load();
-      let mut entries = if cur.epoch == ep {
-        if let Some(existing) = cur.entries.get(name) {
-          return existing.clone();
-        }
-        cur.entries.clone()
-      } else {
-        FastMap::default()
-      };
-      drop(cur);
-      if entries.len() >= MAX_WILD_CACHE_PER_SHARD
-        && let Some(evict) = entries.keys().next().cloned()
-      {
-        entries.remove(&evict);
+      if w.epoch != ep {
+        w.entries.clear();
+        w.epoch = ep;
+      } else if let Some(existing) = w.entries.get(name) {
+        return existing.clone();
       }
-      entries.insert(Arc::from(name), resolved.clone());
-      let next = if self.epoch_for(sync_only) == ep { Arc::new(WildCacheSnap { epoch: ep, entries }) } else { Arc::clone(&EMPTY_WILD_CACHE_SNAP) };
-      cache.snap.swap(next)
+      let ev = if w.entries.len() >= MAX_WILD_CACHE_PER_SHARD
+        && let Some(k) = w.entries.keys().next().cloned()
+      {
+        w.entries.remove(&k)
+      } else {
+        None
+      };
+      w.entries.insert(Arc::from(name), resolved.clone());
+      if self.epoch_for(sync_only) != ep {
+        w.entries.clear();
+        w.epoch = 0;
+      }
+      ev
     };
-    drop(old_snap);
+    drop(evicted);
     resolved
   }
   pub(super) fn insert(&self, wk: WildcardKey, priority: i32, entry: Arc<HookEntry>, prepend: bool, max_guard: Option<(usize, u64)>) -> Option<usize> {

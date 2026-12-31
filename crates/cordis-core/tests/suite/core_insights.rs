@@ -595,3 +595,261 @@ async fn eventbus_tls_does_not_alias_sync_and_async_wildcard_epochs() {
   assert_eq!(wild_hits.load(Ordering::Acquire), 1, "newly registered sync wildcard listener was skipped due to TLS wildcard epoch aliasing");
   assert_eq!(exact_hits.load(Ordering::Acquire), 1);
 }
+
+#[tokio::test]
+async fn parallel_async_and_collect_fast_paths_do_not_double_poll_pending_futures() {
+  struct YieldOnce {
+    polls: Arc<AtomicUsize>,
+    yielded: bool,
+  }
+  impl std::future::Future for YieldOnce {
+    type Output = Result<usize, CoreError>;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+      let n = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+      if !self.yielded {
+        self.yielded = true;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+      } else {
+        std::task::Poll::Ready(Ok(n))
+      }
+    }
+  }
+
+  struct ParUnitEv;
+  impl EventKey for ParUnitEv {
+    const NAME: &'static str = "ci/par-no-double-poll-unit";
+    type Mode = AsyncMode;
+    type Payload = ();
+    type Output = ();
+  }
+  struct ParCollectEv;
+  impl EventKey for ParCollectEv {
+    const NAME: &'static str = "ci/par-no-double-poll-collect";
+    type Mode = AsyncMode;
+    type Payload = ();
+    type Output = usize;
+  }
+
+  let root = Context::new();
+  let mut unit_polls = Vec::new();
+  let mut unit_disps = Vec::new();
+  for _ in 0..4 {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let p = Arc::clone(&polls);
+    unit_disps.push(
+      root
+        .on_async_default::<ParUnitEv, _, _>(move |_| {
+          let p = Arc::clone(&p);
+          async move {
+            let _ = YieldOnce { polls: p, yielded: false }.await?;
+            Ok(())
+          }
+        })
+        .unwrap(),
+    );
+    unit_polls.push(polls);
+  }
+  root.emit_async_parallel::<ParUnitEv>(Arc::new(()), 2).await.unwrap();
+  for (i, p) in unit_polls.iter().enumerate() {
+    assert_eq!(p.load(Ordering::SeqCst), 2, "parallel emit listener {i} was double-polled in same poll");
+  }
+
+  let mut collect_polls = Vec::new();
+  let mut collect_disps = Vec::new();
+  for _ in 0..4 {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let p = Arc::clone(&polls);
+    collect_disps.push(root.on_async_default::<ParCollectEv, _, _>(move |_| YieldOnce { polls: Arc::clone(&p), yielded: false }).unwrap());
+    collect_polls.push(polls);
+  }
+  let outs = root.parallel_collect::<ParCollectEv>(Arc::new(()), 2).await.unwrap();
+  assert_eq!(outs, vec![2, 2, 2, 2]);
+  for (i, p) in collect_polls.iter().enumerate() {
+    assert_eq!(p.load(Ordering::SeqCst), 2, "parallel_collect listener {i} was double-polled in same poll");
+  }
+}
+
+#[tokio::test]
+async fn child_scope_disposal_lifo_sync_async_and_zero_provider_fiber_leak() {
+  struct ScopedRes {
+    id: usize,
+    dropped: Arc<AtomicUsize>,
+  }
+  impl Drop for ScopedRes {
+    fn drop(&mut self) {
+      self.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+  cordis_core::impl_service!(ScopedRes => "ci-scoped-res");
+
+  struct AsyncScopedRes(usize);
+  cordis_core::impl_service!(AsyncScopedRes => "ci-async-scoped-res");
+
+  struct ScopeEv;
+  impl EventKey for ScopeEv {
+    const NAME: &'static str = "ci/scope-ev";
+    type Mode = SyncMode;
+    type Payload = usize;
+    type Output = ();
+  }
+
+  let root = Context::new();
+  let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+  let dropped = Arc::new(AtomicUsize::new(0));
+  let ev_hits = Arc::new(AtomicUsize::new(0));
+
+  let ord_s = Arc::clone(&order);
+  let drp_s = Arc::clone(&dropped);
+  let eh_s = Arc::clone(&ev_hits);
+  let _p1 = root
+    .provide_scoped::<ScopedRes, _>(move |ctx| {
+      let o1 = Arc::clone(&ord_s);
+      ctx
+        .on_dispose(move || {
+          o1.lock().unwrap().push("sync-1");
+          Ok(())
+        })
+        .unwrap();
+      let eh = Arc::clone(&eh_s);
+      ctx
+        .on_default::<ScopeEv, _>(move |v| {
+          eh.fetch_add(*v, Ordering::SeqCst);
+          Ok(())
+        })
+        .unwrap();
+      let o2 = Arc::clone(&ord_s);
+      ctx
+        .on_dispose(move || {
+          o2.lock().unwrap().push("sync-2");
+          Ok(())
+        })
+        .unwrap();
+      Ok(Arc::new(ScopedRes { id: 1, dropped: Arc::clone(&drp_s) }))
+    })
+    .unwrap();
+
+  let ord_a = Arc::clone(&order);
+  let _p2 = root
+    .provide_scoped_async::<AsyncScopedRes, _, _>(move |ctx| {
+      let oa = Arc::clone(&ord_a);
+      async move {
+        ctx
+          .effect(
+            move || {
+              Ok(EffectOutput::async_fn(move || async move {
+                tokio::task::yield_now().await;
+                oa.lock().unwrap().push("async-3");
+                Ok(())
+              }))
+            },
+            Some("async-scoped-hook"),
+          )
+          .unwrap();
+        Ok(Arc::new(AsyncScopedRes(2)))
+      }
+    })
+    .unwrap();
+
+  // 1. Sync-only child scope disposes cleanly via dispose_scope_sync in LIFO order.
+  {
+    let s1 = root.with_child_scope();
+    let res = s1.service::<ScopedRes>().unwrap();
+    assert_eq!(res.id, 1);
+    drop(res);
+    s1.emit::<ScopeEv>(&5).unwrap();
+    assert_eq!(ev_hits.load(Ordering::SeqCst), 5);
+    assert!(!s1.is_scope_disposed());
+    s1.dispose_scope_sync().unwrap();
+    assert!(s1.is_scope_disposed());
+    assert_eq!(*order.lock().unwrap(), vec!["sync-2", "sync-1"]);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    s1.emit::<ScopeEv>(&5).unwrap();
+    assert_eq!(ev_hits.load(Ordering::SeqCst), 5, "event listener from disposed child scope must be removed");
+    assert!(matches!(s1.service::<ScopedRes>(), Err(CoreError::Disposed)));
+    assert!(matches!(s1.on_dispose(|| Ok(())), Err(CoreError::Disposed)));
+  }
+
+  // 2. Mixed sync + async child scope rejects dispose_scope_sync with AsyncDisposalRequired without partial teardown,
+  //    then tears down cleanly in exact LIFO order with dispose_scope().await.
+  order.lock().unwrap().clear();
+  {
+    let s2 = root.with_child_scope();
+    let _ = s2.service::<ScopedRes>().unwrap();
+    assert_eq!(s2.service_async::<AsyncScopedRes>().await.unwrap().0, 2);
+    assert!(matches!(s2.dispose_scope_sync(), Err(CoreError::AsyncDisposalRequired)));
+    assert!(!s2.is_scope_disposed(), "failed sync dispose must not mark scope disposed");
+    assert!(order.lock().unwrap().is_empty(), "failed sync dispose must not run partial teardown");
+
+    s2.dispose_scope().await.unwrap();
+    assert!(s2.is_scope_disposed());
+    assert_eq!(*order.lock().unwrap(), vec!["async-3", "sync-2", "sync-1"]);
+    assert_eq!(dropped.load(Ordering::SeqCst), 2);
+  }
+}
+
+#[test]
+fn abort_signal_already_aborted_listener_panic_isolated_and_any_dedups_linearly() {
+  let aborted_ctrl = cordis_core::AbortController::new();
+  aborted_ctrl.abort();
+  let sig = aborted_ctrl.signal();
+  let ran_after = Arc::new(AtomicUsize::new(0));
+  let ra = Arc::clone(&ran_after);
+
+  // Registering a panicking listener on an already-aborted signal must not unwind the caller.
+  sig.on_abort(|| panic!("already-aborted listener boom"));
+  sig.on_abort(move || {
+    ra.fetch_add(1, Ordering::SeqCst);
+  });
+  assert_eq!(ran_after.load(Ordering::SeqCst), 1);
+
+  // AbortSignal::any deduplicates many repeated signals linearly and fires once.
+  let ctrl = cordis_core::AbortController::new();
+  let base = ctrl.signal();
+  let dupes: Vec<cordis_core::AbortSignal> = (0..128).map(|_| base.clone()).collect();
+  let combined = cordis_core::AbortSignal::any(dupes);
+  let hits = Arc::new(AtomicUsize::new(0));
+  let h = Arc::clone(&hits);
+  combined.on_abort(move || {
+    h.fetch_add(1, Ordering::SeqCst);
+  });
+  ctrl.abort();
+  assert!(combined.is_aborted());
+  assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn derived_contexts_isolated_scoped_extended_intercepted_fast_path_without_pinning() {
+  #[derive(Clone, Default, Debug, PartialEq, Eq)]
+  struct MetaTag(u32);
+  struct DerivedSvc(u32);
+  impl Service for DerivedSvc {
+    const NAME: &'static str = "ci-derived-svc";
+    type Metadata = MetaTag;
+  }
+
+  let root = Context::new();
+  let _p = root.provide(Arc::new(DerivedSvc(100))).unwrap();
+
+  let iso_realm = cordis_core::RealmId::new();
+  let iso_ctx = root.isolate::<DerivedSvc>(Some(iso_realm));
+  let _p_iso = iso_ctx.provide(Arc::new(DerivedSvc(200))).unwrap();
+
+  let drop_count = Arc::new(AtomicUsize::new(0));
+  {
+    let scoped = root.with_child_scope().extend_with("p1", LeaseDropProbe(Arc::clone(&drop_count)));
+    let extended = root.extend_with("p2", LeaseDropProbe(Arc::clone(&drop_count)));
+    let intercepted = root.intercept::<DerivedSvc>(MetaTag(7)).extend_with("p3", LeaseDropProbe(Arc::clone(&drop_count)));
+    let isolated = iso_ctx.extend_with("p4", LeaseDropProbe(Arc::clone(&drop_count)));
+
+    for _ in 0..16 {
+      assert_eq!(scoped.service::<DerivedSvc>().unwrap().0, 100);
+      assert_eq!(extended.service::<DerivedSvc>().unwrap().0, 100);
+      let s_int = intercepted.service::<DerivedSvc>().unwrap();
+      assert_eq!(s_int.0, 100);
+      assert_eq!(s_int.resolve_intercept(), MetaTag(7));
+      assert_eq!(isolated.service::<DerivedSvc>().unwrap().0, 200);
+    }
+  }
+  assert_eq!(drop_count.load(Ordering::SeqCst), 4, "all 4 derived contexts must drop immediately without being pinned by TypedEntry");
+}

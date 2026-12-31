@@ -756,85 +756,113 @@ async fn child_component_under_derived_root_enforces_inject_admission() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_replace_provide_dispose_and_cycle_detection_no_deadlock() {
-  let root = Context::new();
-  let _d_err = root.on_error(|_| Ok(())).unwrap();
+  tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    let root = Context::new();
+    let _d_err = root.on_error(|_| Ok(())).unwrap();
 
-  let comp_a = Component::new(|ctx| {
-    let _ = ctx.provide_named("lock.svc.a", Arc::new(1u32));
-    Ok(EffectOutput::None)
-  })
-  .with_name("lock-comp-a")
-  .with_provide(["lock.svc.a"]);
+    let comp_a = Component::new(|ctx| {
+      let _ = ctx.provide_named("lock.svc.a", Arc::new(1u32));
+      Ok(EffectOutput::None)
+    })
+    .with_name("lock-comp-a")
+    .with_provide(["lock.svc.a"]);
 
-  let comp_b = Component::new(|ctx| {
-    let _ = ctx.provide_named("lock.svc.b", Arc::new(2u32));
-    Ok(EffectOutput::None)
-  })
-  .with_name("lock-comp-b")
-  .with_inject(["lock.svc.a"])
-  .with_provide(["lock.svc.b"]);
+    let comp_b = Component::new(|ctx| {
+      let _ = ctx.provide_named("lock.svc.b", Arc::new(2u32));
+      Ok(EffectOutput::None)
+    })
+    .with_name("lock-comp-b")
+    .with_inject(["lock.svc.a"])
+    .with_provide(["lock.svc.b"]);
 
-  let fa = root.use_component(comp_a.clone()).unwrap();
-  let fb = root.use_component(comp_b.clone()).unwrap();
-  fa.await_active().await.unwrap();
-  fb.await_active().await.unwrap();
+    let fa = root.use_component(comp_a.clone()).unwrap();
+    let fb = root.use_component(comp_b.clone()).unwrap();
+    fa.await_active().await.unwrap();
+    fb.await_active().await.unwrap();
 
-  let r1 = root.clone();
-  let ca1 = comp_a.clone();
-  let t_replace = tokio::spawn(async move {
-    let mut cur = ca1;
-    for i in 0..64u32 {
-      let next = Component::new(move |ctx| {
-        let _ = ctx.provide_named("lock.svc.a", Arc::new(i + 10));
-        Ok(EffectOutput::None)
-      })
-      .with_name(format!("lock-comp-a-{i}"))
-      .with_provide(["lock.svc.a"]);
-      let _ = r1.try_replace(&cur, next.clone());
-      cur = next;
-      tokio::task::yield_now().await;
-    }
-  });
+    let replaced = Arc::new(AtomicUsize::new(0));
+    let cycle_rejected = Arc::new(AtomicUsize::new(0));
+    let churn_disposed = Arc::new(AtomicUsize::new(0));
 
-  let r2 = root.clone();
-  let t_cycle_checks = tokio::spawn(async move {
-    for i in 0..64u32 {
-      // Attempt cyclic component mount (provides a, injects b) which exercises CycleDfs::visit + provides_in_realm.
-      let cyclic = Component::new(|ctx| {
-        let _ = ctx.provide_named("lock.svc.a", Arc::new(0u32));
-        Ok(EffectOutput::None)
-      })
-      .with_name(format!("lock-cyclic-{i}"))
-      .with_inject(["lock.svc.b"])
-      .with_provide(["lock.svc.a"]);
-      let res = r2.use_component(cyclic);
-      if let Ok(f) = res {
-        let _ = f.dispose().await;
+    let r1 = root.clone();
+    let ca1 = comp_a.clone();
+    let rep_cnt = Arc::clone(&replaced);
+    let t_replace = tokio::spawn(async move {
+      let mut cur = ca1;
+      for i in 0..64u32 {
+        let next = Component::new(move |ctx| {
+          let _ = ctx.provide_named("lock.svc.a", Arc::new(i + 10));
+          Ok(EffectOutput::None)
+        })
+        .with_name(format!("lock-comp-a-{i}"))
+        .with_provide(["lock.svc.a"]);
+        if r1.try_replace(&cur, next.clone()).is_ok_and(|fibers| !fibers.is_empty()) {
+          rep_cnt.fetch_add(1, Ordering::SeqCst);
+        }
+        cur = next;
+        tokio::task::yield_now().await;
       }
-      tokio::task::yield_now().await;
-    }
-  });
+    });
 
-  let r3 = root.clone();
-  let t_churn = tokio::spawn(async move {
-    for i in 0..64u32 {
-      let c = Component::new(move |ctx| {
-        let _ = ctx.provide_named(format!("lock.tmp.{i}"), Arc::new(i));
-        Ok(EffectOutput::None)
-      })
-      .with_name(format!("lock-tmp-{i}"))
-      .with_inject(["lock.svc.a"]);
-      if let Ok(f) = r3.use_component(c) {
-        let _ = f.dispose().await;
+    let r2 = root.clone();
+    let cyc_cnt = Arc::clone(&cycle_rejected);
+    let t_cycle_checks = tokio::spawn(async move {
+      for i in 0..64u32 {
+        // Attempt cyclic component mount (provides a, injects b) which exercises CycleDfs::visit + provides_in_realm.
+        let cyclic = Component::new(|ctx| {
+          let _ = ctx.provide_named("lock.svc.a", Arc::new(0u32));
+          Ok(EffectOutput::None)
+        })
+        .with_name(format!("lock-cyclic-{i}"))
+        .with_inject(["lock.svc.b"])
+        .with_provide(["lock.svc.a"]);
+        match r2.use_component(cyclic) {
+          Ok(f) => {
+            f.dispose().await.unwrap();
+          }
+          Err(CoreError::CircularDependency { .. }) => {
+            cyc_cnt.fetch_add(1, Ordering::SeqCst);
+          }
+          Err(other) => panic!("unexpected error on cyclic mount: {other:?}"),
+        }
+        tokio::task::yield_now().await;
       }
-    }
-  });
+    });
 
-  t_replace.await.unwrap();
-  t_cycle_checks.await.unwrap();
-  t_churn.await.unwrap();
-  fb.dispose().await.unwrap();
-  fa.dispose().await.unwrap();
+    let r3 = root.clone();
+    let ch_cnt = Arc::clone(&churn_disposed);
+    let t_churn = tokio::spawn(async move {
+      for i in 0..64u32 {
+        let c = Component::new(move |ctx| {
+          let _ = ctx.provide_named(format!("lock.tmp.{i}"), Arc::new(i));
+          Ok(EffectOutput::None)
+        })
+        .with_name(format!("lock-tmp-{i}"))
+        .with_inject(["lock.svc.a"]);
+        let f = r3.use_component(c).unwrap();
+        f.dispose().await.unwrap();
+        assert!(f.is_disposed());
+        ch_cnt.fetch_add(1, Ordering::SeqCst);
+      }
+    });
+
+    t_replace.await.unwrap();
+    t_cycle_checks.await.unwrap();
+    t_churn.await.unwrap();
+
+    assert_eq!(replaced.load(Ordering::SeqCst), 64, "all sequential component replacements must succeed");
+    assert_eq!(cycle_rejected.load(Ordering::SeqCst), 64, "all cyclic component mounts must be rejected with CircularDependency");
+    assert_eq!(churn_disposed.load(Ordering::SeqCst), 64, "all churn components must mount and dispose cleanly");
+
+    fb.dispose().await.unwrap();
+    fa.dispose().await.unwrap();
+    assert!(fb.is_disposed());
+    assert!(fa.is_disposed());
+    assert!(matches!(root.service_named::<u32>("lock.svc.a"), Err(CoreError::NotProvided(_))));
+    assert!(matches!(root.service_named::<u32>("lock.svc.b"), Err(CoreError::NotProvided(_))));
+  })
+  .await
+  .expect("concurrent replace/provide/dispose/cycle detection timed out or deadlocked");
 }
 
 #[test]

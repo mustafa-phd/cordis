@@ -81,6 +81,7 @@ pub(super) struct ContextInner {
   pub(super) generation: u64,
   pub(super) scope: Scope,
   pub(super) scoped_instances: Option<Arc<ScopeStore>>,
+  pub(super) scope_owned_disposables: bool,
   pub(super) isolate_id: u64,
   isolate_named: SmallArcMap<Cow<'static, str>, (RealmId, u64)>,
   intercepts: SmallArcMap<Cow<'static, str>, Arc<InterceptLink>>,
@@ -150,8 +151,25 @@ impl Context {
   }
   pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber, is_root_admin: bool) -> Self {
     let (is_root, is_derived_root) = (fiber.is_root(), fiber.is_derived_root());
-    let (generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta) = (1, Scope::default(), None, 0, SmallArcMap::Empty, SmallArcMap::Empty, SmallArcMap::Empty);
-    Self { inner: Arc::new(ContextInner { root, fiber, is_root_fiber: is_root, is_derived_root, is_root_admin, generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta }) }
+    let (generation, scope, scoped_instances, scope_owned_disposables, isolate_id, isolate_named, intercepts, meta) =
+      (1, Scope::default(), None, false, 0, SmallArcMap::Empty, SmallArcMap::Empty, SmallArcMap::Empty);
+    Self {
+      inner: Arc::new(ContextInner {
+        root,
+        fiber,
+        is_root_fiber: is_root,
+        is_derived_root,
+        is_root_admin,
+        generation,
+        scope,
+        scoped_instances,
+        scope_owned_disposables,
+        isolate_id,
+        isolate_named,
+        intercepts,
+        meta,
+      }),
+    }
   }
   pub fn fiber_context(&self, fiber: &Fiber) -> Option<Context> {
     (self.inner.is_root_admin && fiber.same_runtime(&self.inner.root)).then(|| fiber.ctx())
@@ -175,6 +193,7 @@ impl Context {
         generation,
         scope: s.scope.clone(),
         scoped_instances: s.scoped_instances.clone(),
+        scope_owned_disposables: false,
         isolate_id: s.isolate_id,
         isolate_named: s.isolate_named.clone(),
         intercepts: s.intercepts.clone(),
@@ -188,6 +207,7 @@ impl Context {
       i.drop_root_admin();
       i.scope = caller.inner.scope.clone();
       i.scoped_instances = caller.inner.scoped_instances.clone();
+      i.scope_owned_disposables = caller.inner.scoped_instances.is_some();
       i.meta = caller.inner.meta.clone();
     })
   }
@@ -215,8 +235,24 @@ impl Context {
     self.map_inner(|i| {
       i.drop_root_admin();
       i.scope = i.scope.child();
-      i.scoped_instances = Some(Arc::new(ScopeStore::new()));
+      i.scoped_instances = Some(Arc::new(ScopeStore::new(i.fiber.downgrade())));
+      i.scope_owned_disposables = false;
     })
+  }
+  pub fn is_scope_disposed(&self) -> bool {
+    self.inner.scoped_instances.as_deref().is_some_and(ScopeStore::is_disposed)
+  }
+  pub fn dispose_scope_sync(&self) -> Result<(), CoreError> {
+    match self.inner.scoped_instances.as_deref() {
+      Some(store) => store.dispose_sync(),
+      None => Ok(()),
+    }
+  }
+  pub async fn dispose_scope(&self) -> Result<(), CoreError> {
+    match self.inner.scoped_instances.as_deref() {
+      Some(store) => store.dispose().await,
+      None => Ok(()),
+    }
   }
   #[inline(always)]
   pub(super) fn inner_ptr(&self) -> usize {

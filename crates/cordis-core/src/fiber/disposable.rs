@@ -1,7 +1,7 @@
 use super::state::{Fiber, FiberInner, FiberState};
 use crate::{
   events::{AsyncNext, EventBus, HookEntry},
-  service::{ServiceBinding, ServiceRegistryInner},
+  service::{ScopeStore, ServiceBinding, ServiceRegistryInner},
   utils::{
     AnyArc, CoreError, Deadline, DropGuard, EffectLabel, catch_async_res, catch_sync,
     chain::Key,
@@ -75,6 +75,7 @@ pub(super) enum InternalDisposer {
   Provider { svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding> },
   ChildFiber(Fiber),
   EventHook { bus: Arc<EventBus>, entry: Arc<HookEntry> },
+  ScopeStore(Arc<ScopeStore>),
 }
 
 type EffectState = (Vec<Arc<EffectEntry>>, Option<InternalDisposer>, Option<Weak<FiberInner>>, Option<Key>);
@@ -205,6 +206,7 @@ impl EffectEntry {
         }
         Ok(())
       }
+      Some(InternalDisposer::ScopeStore(store)) => store.dispose_sync(),
       _ => Ok(()),
     }
   }
@@ -259,6 +261,7 @@ impl EffectEntry {
       let cs = lock(&c.state);
       let ok = match (&cs.1, child_depth) {
         (Some(InternalDisposer::User(DisposerFn::Sync(_)) | InternalDisposer::EventHook { .. }) | None, _) => true,
+        (Some(InternalDisposer::ScopeStore(store)), _) => store.is_sync_disposable(),
         (Some(InternalDisposer::ChildFiber(child)), Some(depth)) => !depth.is_some_and(|d| d > 64) && cs.0.is_empty() && depth.is_none_or(|d| child.can_dispose_sync_tree(d + 1)),
         _ => false,
       };
@@ -311,6 +314,7 @@ impl EffectEntry {
           fiber.mark_disposed_and_cleanup().await;
           Ok(())
         }
+        Some(InternalDisposer::ScopeStore(store)) => store.dispose().await,
         other => Self::run_sync_disposer(other, &mut SyncMode::Strict),
       };
       if detach {
@@ -333,6 +337,12 @@ impl Disposable {
   }
   pub fn id(&self) -> u64 {
     self.entry.id
+  }
+  pub(crate) fn is_sync_disposable(&self) -> bool {
+    self.entry.is_sync_disposable(None)
+  }
+  pub(crate) fn detach_from_owner(&self) {
+    self.entry.detach_from_owner();
   }
   pub fn dispose_sync(&self) -> Result<(), CoreError> {
     self.entry.dispose_sync_inner(true, &mut SyncMode::Strict)

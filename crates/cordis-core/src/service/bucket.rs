@@ -1,9 +1,13 @@
 use crate::{
   reflect::RealmId,
-  utils::{RealmMap, lock::lock},
+  utils::{
+    CachePadded, HASH_GOLDEN_RATIO, RealmMap, hash_str_const,
+    lock::{read, write},
+  },
 };
-use arc_swap::ArcSwap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
+
+const BUCKET_SHARDS: usize = 32;
 
 pub(super) trait SortedRealmEntry: Clone {
   fn id(&self) -> u64;
@@ -16,48 +20,51 @@ pub(super) trait RealmBucket {
 }
 
 pub(super) struct RealmBucketRegistry<B> {
-  write_lock: Mutex<()>,
-  buckets: ArcSwap<RealmMap<Arc<B>>>,
+  shards: [CachePadded<RwLock<RealmMap<Arc<B>>>>; BUCKET_SHARDS],
+}
+
+impl<B> Default for RealmBucketRegistry<B> {
+  fn default() -> Self {
+    Self { shards: std::array::from_fn(|_| CachePadded(RwLock::new(RealmMap::default()))) }
+  }
 }
 
 impl<B: RealmBucket> RealmBucketRegistry<B> {
-  pub(super) fn new(empty: Arc<RealmMap<Arc<B>>>) -> Self {
-    Self { write_lock: Mutex::new(()), buckets: ArcSwap::new(empty) }
+  #[inline(always)]
+  fn shard_idx(name: &str, realm: RealmId) -> usize {
+    let h = hash_str_const(name) ^ realm.raw().wrapping_mul(HASH_GOLDEN_RATIO);
+    ((h ^ (h >> 32)) as usize) & (BUCKET_SHARDS - 1)
   }
   pub(super) fn insert_with(&self, name: Arc<str>, realm: RealmId, entry: B::Entry, build: impl FnOnce(Vec<B::Entry>) -> Arc<B>) {
     let old = {
-      let _lk = lock(&self.write_lock);
-      let mut next = (**self.buckets.load()).clone();
-      let mut list = next.get(&name, realm).map_or_else(Vec::new, |b| b.entries().to_vec());
+      let mut shard = write(&self.shards[Self::shard_idx(&name, realm)]);
+      let mut list = shard.get(&name, realm).map_or_else(Vec::new, |b| b.entries().to_vec());
       let pos = list.partition_point(|e| (e.priority(), e.id()) <= (entry.priority(), entry.id()));
       list.insert(pos, entry);
-      next.insert(name, realm, build(list));
-      self.buckets.swap(Arc::new(next))
+      shard.insert(name, realm, build(list))
     };
     drop(old);
   }
   pub(super) fn remove_with(&self, name: &str, realm: RealmId, id: u64, build: impl FnOnce(Vec<B::Entry>) -> Arc<B>) -> bool {
     let (removed, old) = {
-      let _lk = lock(&self.write_lock);
-      let cur = self.buckets.load();
-      let Some(bucket) = cur.get(name, realm) else { return false };
+      let mut shard = write(&self.shards[Self::shard_idx(name, realm)]);
+      let Some(bucket) = shard.get(name, realm) else { return false };
       let entries = bucket.entries();
       let Some(pos) = entries.iter().position(|e| e.id() == id) else { return false };
-      let mut next = (**cur).clone();
-      if entries.len() == 1 {
-        next.remove(name, realm);
+      let old = if entries.len() == 1 {
+        shard.remove(name, realm)
       } else {
         let mut list = entries.to_vec();
         list.remove(pos);
-        next.insert(Arc::from(name), realm, build(list));
-      }
-      (true, self.buckets.swap(Arc::new(next)))
+        shard.insert(Arc::from(name), realm, build(list))
+      };
+      (true, old)
     };
     drop(old);
     removed
   }
   #[inline(always)]
   pub(super) fn get_bucket(&self, name: &str, realm: RealmId) -> Option<Arc<B>> {
-    self.buckets.load().get(name, realm).cloned()
+    read(&self.shards[Self::shard_idx(name, realm)]).get(name, realm).cloned()
   }
 }

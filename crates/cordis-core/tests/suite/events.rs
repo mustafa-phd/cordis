@@ -9915,11 +9915,17 @@ async fn fast_packed_bail_and_collect_slow_fallbacks() {
   assert_eq!(ctx.emit_collect::<FbCollectSync>(&1).unwrap(), vec![4]);
   assert_eq!(ctx.parallel_collect::<FbCollectAsync>(Arc::new(1), 2).await.unwrap(), vec![5]);
 
-  // Mismatched output types fall back and return mismatch error
-  assert!(ctx.bail::<FbBailSyncWrong, _>(&1).is_err());
-  assert!(ctx.bail_async::<FbBailAsyncWrong, _>(Arc::new(1)).await.is_err());
-  assert!(ctx.emit_collect::<FbCollectSyncWrong>(&1).is_err());
-  assert!(ctx.parallel_collect::<FbCollectAsyncWrong>(Arc::new(1), 2).await.is_err());
+  // Mismatched output types fall back and return exact output type-mismatch errors
+  let err_bail_sync = ctx.bail::<FbBailSyncWrong, _>(&1).unwrap_err();
+  assert!(matches!(&err_bail_sync, CoreError::Custom(m) if m.contains("output type mismatch")), "unexpected bail sync mismatch error: {err_bail_sync:?}");
+  let err_bail_async = ctx.bail_async::<FbBailAsyncWrong, _>(Arc::new(1)).await.unwrap_err();
+  assert!(matches!(&err_bail_async, CoreError::Custom(m) if m.contains("output type mismatch")), "unexpected bail async mismatch error: {err_bail_async:?}");
+  let err_collect_sync = ctx.emit_collect::<FbCollectSyncWrong>(&1).unwrap_err();
+  assert_eq!(err_collect_sync.errors.len(), 1);
+  assert!(err_collect_sync.errors[0].contains("output type mismatch"), "unexpected collect sync mismatch error: {:?}", err_collect_sync.errors);
+  let err_collect_async = ctx.parallel_collect::<FbCollectAsyncWrong>(Arc::new(1), 2).await.unwrap_err();
+  assert_eq!(err_collect_async.errors.len(), 1);
+  assert!(err_collect_async.errors[0].contains("output type mismatch"), "unexpected collect async mismatch error: {:?}", err_collect_async.errors);
 
   // Observer fallback
   let obs_hits = cnt_new();

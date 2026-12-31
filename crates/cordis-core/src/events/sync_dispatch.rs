@@ -79,39 +79,30 @@ fn run_unscoped_sync_loop<const CHUNK8: bool, F, E: fmt::Display>(
       if let Some(err) = call(first) {
         EventBus::push_err(&mut errs, err);
       }
+      let mut step = |idx: usize, f: &F| {
+        progress.next = idx.wrapping_add(1);
+        if disp_ep.load(Ordering::Relaxed) != ep && !EventBus::check_entry_alive_cold(entries, idx) {
+          skipped = skipped.wrapping_add(1);
+        } else if let Some(err) = call(f) {
+          EventBus::push_err(&mut errs, err);
+        }
+      };
       if CHUNK8 {
         let mut idx = 1usize;
         let (chunks, rem) = rest.as_chunks::<8>();
         for chunk in chunks {
           for (off, f) in chunk.iter().enumerate() {
-            let cur = idx.wrapping_add(off);
-            progress.next = cur.wrapping_add(1);
-            if disp_ep.load(Ordering::Relaxed) != ep && !EventBus::check_entry_alive_cold(entries, cur) {
-              skipped = skipped.wrapping_add(1);
-            } else if let Some(err) = call(f) {
-              EventBus::push_err(&mut errs, err);
-            }
+            step(idx.wrapping_add(off), f);
           }
           idx = idx.wrapping_add(8);
         }
         for f in rem {
-          progress.next = idx.wrapping_add(1);
-          if disp_ep.load(Ordering::Relaxed) != ep && !EventBus::check_entry_alive_cold(entries, idx) {
-            skipped = skipped.wrapping_add(1);
-          } else if let Some(err) = call(f) {
-            EventBus::push_err(&mut errs, err);
-          }
+          step(idx, f);
           idx = idx.wrapping_add(1);
         }
       } else {
         for (off, f) in rest.iter().enumerate() {
-          let idx = off.wrapping_add(1);
-          progress.next = idx.wrapping_add(1);
-          if disp_ep.load(Ordering::Relaxed) != ep && !EventBus::check_entry_alive_cold(entries, idx) {
-            skipped = skipped.wrapping_add(1);
-          } else if let Some(err) = call(f) {
-            EventBus::push_err(&mut errs, err);
-          }
+          step(off.wrapping_add(1), f);
         }
       }
     }
@@ -263,12 +254,13 @@ impl<E: EventKey<Mode = SyncMode>> SyncDispatch<E> for SyncModeDispatch {
       }
     }
     let ctx = FastDispatchCtx { name: E::NAME, snap, dispose_epoch: &shard.dispose_epoch, scope };
-    match fast {
-      FastSync::One(f) => Some(EventBus::run_fast_auto::<false, E::Payload, _, _>(ctx, std::slice::from_ref(f), &mut (), |h, _| h.allows_payload(payload), |f, _| f.call(payload), |_| false)),
-      FastSync::Two(pair) => Some(EventBus::run_fast_auto::<false, E::Payload, _, _>(ctx, pair.as_slice(), &mut (), |h, _| h.allows_payload(payload), |f, _| f.call(payload), |_| false)),
-      FastSync::Many(slice) => Some(EventBus::run_fast_auto::<false, E::Payload, _, _>(ctx, slice, &mut (), |h, _| h.allows_payload(payload), |f, _| f.call(payload), |_| false)),
-      FastSync::Mono(batch) => Some(batch.run_auto(ctx, payload)),
-    }
+    let slice = match fast {
+      FastSync::One(f) => std::slice::from_ref(f),
+      FastSync::Two(pair) => pair.as_slice(),
+      FastSync::Many(slice) => slice,
+      FastSync::Mono(batch) => return Some(batch.run_auto(ctx, payload)),
+    };
+    Some(EventBus::run_fast_auto::<false, E::Payload, _, _>(ctx, slice, &mut (), |h, _| h.allows_payload(payload), |f, _| f.call(payload), |_| false))
   }
   #[inline]
   fn run_merged_fast(_bus: &EventBus, wc: &WildSnapCache, scope: &Scope, arg: &mut &E::Payload) -> Option<Result<usize, Box<AggregateError>>> {
@@ -465,6 +457,13 @@ impl EventBus {
       MergedSyncStep::Wild => dispatch_wild_slot(h, ev, errs),
     })
   }
+  #[cold]
+  #[inline(never)]
+  fn record_depth_limit(&self, ctx: &Context, name: &'static str, kind: EventListenerKind) {
+    if self.trace_active.load(Ordering::Acquire) {
+      self.record_trace(&ctx.inner.scope, ctx.fiber().ancestor_ids(), ctx.depth_limit_trace(name, kind));
+    }
+  }
   #[inline(always)]
   pub(super) fn emit_sync_core<E: EventKey, D: SyncDispatch<E>>(&self, ctx: &Context, arg: &mut D::Arg<'_>) -> Result<usize, Box<AggregateError>> {
     let nh = const { hash_str_const(E::NAME) };
@@ -478,11 +477,7 @@ impl EventBus {
         Ok(None) => Ok(0),
         Err(()) => self.emit_sync_miss::<E, D>(shard, ctx, arg),
       },
-      || {
-        if self.trace_active.load(Ordering::Acquire) {
-          self.record_trace(scope, ctx.fiber().ancestor_ids(), ctx.depth_limit_trace(E::NAME, D::KIND));
-        }
-      },
+      || self.record_depth_limit(ctx, E::NAME, D::KIND),
     )
   }
   #[cold]
@@ -556,6 +551,7 @@ impl EventBus {
           if ver2 == ver1
             && TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>()
             && snap.all_unscoped()
+            && snap.dispose_epoch() != DISPOSE_EPOCH_MASK
             && let Some(weak) = snap.sync_lease_weak::<E::Payload>(c.lease_shard())
           {
             let sl = &c.sync_slots[evt_tls_idx(self.id, nh)];
@@ -578,7 +574,6 @@ impl EventBus {
   pub(super) fn emit_sync<E: EventKey<Mode = SyncMode>>(&self, ctx: &Context, payload: &E::Payload) -> Result<usize, Box<AggregateError>> {
     let nh = const { hash_str_const(E::NAME) };
     let shard = self.shard_hashed(nh);
-    let scope = &ctx.inner.scope;
     SyncDepthGuard::with_depth(
       E::NAME,
       |c| {
@@ -588,15 +583,18 @@ impl EventBus {
           let w = sl.weak.take();
           if let Some(up) = w.as_ref().and_then(Weak::upgrade) {
             sl.weak.set(w);
-            if let Some(lease) = up.downcast_ref::<crate::context::PaddedLease<TypedFastSync<E::Payload>>>()
-              && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == lease.0.dispose_epoch
-            {
-              return match &lease.0.fast {
-                FastSync::One(f) => SyncModeDispatch::run_fast_one(E::NAME, || f.call(payload)).map(|()| 1),
-                FastSync::Two(pair) => Self::run_fast_two::<false, _, _>(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, pair, &mut (), |f, _| f.call(payload), |_| false),
-                FastSync::Many(slice) => Self::run_fast_sync_unscoped(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, slice, payload),
-                FastSync::Mono(batch) => batch.run_unscoped(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, payload),
-              };
+            if let Some(lease) = up.downcast_ref::<crate::context::PaddedLease<TypedFastSync<E::Payload>>>() {
+              if let FastSync::One(f) = &lease.0.fast {
+                return SyncModeDispatch::run_fast_one(E::NAME, || f.call(payload)).map(|()| 1);
+              }
+              if (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == lease.0.dispose_epoch {
+                return match &lease.0.fast {
+                  FastSync::One(f) => SyncModeDispatch::run_fast_one(E::NAME, || f.call(payload)).map(|()| 1),
+                  FastSync::Two(pair) => Self::run_fast_two::<false, _, _>(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, pair, &mut (), |f, _| f.call(payload), |_| false),
+                  FastSync::Many(slice) => Self::run_fast_sync_unscoped(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, slice, payload),
+                  FastSync::Mono(batch) => batch.run_unscoped(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, payload),
+                };
+              }
             }
           } else {
             sl.bus_id.set(0);
@@ -604,11 +602,7 @@ impl EventBus {
         }
         self.emit_sync_tls_miss::<E>(c, shard, ctx, payload)
       },
-      || {
-        if self.trace_active.load(Ordering::Acquire) {
-          self.record_trace(scope, ctx.fiber().ancestor_ids(), ctx.depth_limit_trace(E::NAME, EventListenerKind::Sync));
-        }
-      },
+      || self.record_depth_limit(ctx, E::NAME, EventListenerKind::Sync),
     )
   }
   #[allow(clippy::too_many_arguments)]
@@ -712,11 +706,7 @@ impl EventBus {
         Ok(None) => Ok(Vec::new()),
         Err(()) => self.emit_collect_sync_miss::<E>(shard, ctx, payload),
       },
-      || {
-        if self.trace_active.load(Ordering::Acquire) {
-          self.record_trace(scope, ctx.fiber().ancestor_ids(), ctx.depth_limit_trace(E::NAME, EventListenerKind::Sync));
-        }
-      },
+      || self.record_depth_limit(ctx, E::NAME, EventListenerKind::Sync),
     )
   }
   fn run_sync_collect<const TRACED: bool, E: EventKey<Mode = SyncMode>>(
