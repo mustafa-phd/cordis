@@ -365,3 +365,177 @@ async fn multi_binding_services_priority_isolation_lifecycle_and_single_slot_com
   assert!(matches!(cctx.multi_services::<HandlerPlugin>(), Err(CoreError::InactiveContext(_))));
   assert!(matches!(cctx.multi_services_named::<String>("ci/tags"), Err(CoreError::InactiveContext(_))));
 }
+
+struct LeaseDropProbe(Arc<AtomicUsize>);
+impl Drop for LeaseDropProbe {
+  fn drop(&mut self) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+#[tokio::test]
+async fn service_lease_disposed_child_context_is_not_pinned_by_provider() {
+  let root = Context::new();
+  let _provider_disp = root.provide(Arc::new(AdmSvc(42))).unwrap();
+
+  // 1. Child fiber context with a Drop probe attached via context metadata.
+  let fiber_probe_dropped = Arc::new(AtomicUsize::new(0));
+  {
+    let parent_with_probe = root.extend_with("child-probe", LeaseDropProbe(Arc::clone(&fiber_probe_dropped)));
+    let f = parent_with_probe
+      .use_component(
+        Component::new(|ctx: Context| {
+          let svc = ctx.service::<AdmSvc>()?;
+          assert_eq!(svc.0, 42);
+          Ok(EffectOutput::None)
+        })
+        .with_name("lease-child")
+        .with_inject([AdmSvc::NAME]),
+      )
+      .unwrap();
+    f.await_active().await.unwrap();
+    let child_ctx = root.fiber_context(&f).unwrap();
+    for _ in 0..8 {
+      let svc = child_ctx.service::<AdmSvc>().unwrap();
+      assert_eq!(svc.0, 42);
+      assert!(svc.caller().ptr_eq(&child_ctx));
+    }
+    drop(child_ctx);
+    drop(parent_with_probe);
+    f.dispose().await.unwrap();
+    drop(f);
+  }
+  // Provider TypedEntry is STILL alive and no other context has resolved AdmSvc:
+  // the disposed child context must already be released.
+  assert_eq!(fiber_probe_dropped.load(Ordering::SeqCst), 1, "disposed child fiber context must not be strongly pinned by provider TypedEntry");
+
+  // 2. Non-fiber child contexts (with_child_scope / extend_with) dropped without explicit dispose.
+  let scope_probe_dropped = Arc::new(AtomicUsize::new(0));
+  {
+    let scoped_ctx = root.with_child_scope().extend_with("scope-probe", LeaseDropProbe(Arc::clone(&scope_probe_dropped)));
+    for _ in 0..8 {
+      let svc = scoped_ctx.service::<AdmSvc>().unwrap();
+      assert_eq!(svc.0, 42);
+      assert!(svc.caller().ptr_eq(&scoped_ctx));
+    }
+  }
+  assert_eq!(scope_probe_dropped.load(Ordering::SeqCst), 1, "dropped child scope context must not be strongly pinned by provider TypedEntry");
+
+  let ext_probe_dropped = Arc::new(AtomicUsize::new(0));
+  {
+    let ext_ctx = root.extend_with("ext-probe", LeaseDropProbe(Arc::clone(&ext_probe_dropped)));
+    for _ in 0..8 {
+      let svc = ext_ctx.service::<AdmSvc>().unwrap();
+      assert_eq!(svc.0, 42);
+      assert!(svc.caller().ptr_eq(&ext_ctx));
+    }
+  }
+  assert_eq!(ext_probe_dropped.load(Ordering::SeqCst), 1, "dropped extended context must not be strongly pinned by provider TypedEntry");
+}
+
+#[tokio::test]
+async fn service_lease_alternating_multi_scope_lookups_and_lifecycle() {
+  let root = Context::new();
+  let disp = root.provide(Arc::new(AdmSvc(10))).unwrap();
+
+  let mut fibers = Vec::with_capacity(8);
+  let mut contexts = Vec::with_capacity(8);
+  for i in 0..8usize {
+    let f = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name(format!("alt-child-{i}")).with_inject([AdmSvc::NAME])).unwrap();
+    f.await_active().await.unwrap();
+    contexts.push(root.fiber_context(&f).unwrap());
+    fibers.push(f);
+  }
+
+  // Alternating lookups across 2, 4, and 8 non-provider child contexts.
+  for count in [2usize, 4, 8] {
+    for iter in 0..256usize {
+      let ctx = &contexts[iter % count];
+      let svc = ctx.service::<AdmSvc>().unwrap();
+      assert_eq!(svc.0, 10);
+      assert!(svc.caller().ptr_eq(ctx));
+    }
+  }
+
+  // Provider replacement immediately visible across all alternating child contexts.
+  root.set_service(Arc::new(AdmSvc(20))).unwrap();
+  for iter in 0..64usize {
+    let ctx = &contexts[iter % 8];
+    let svc = ctx.service::<AdmSvc>().unwrap();
+    assert_eq!(svc.0, 20);
+    assert!(svc.caller().ptr_eq(ctx));
+  }
+
+  // Disposing odd children rejects only disposed children while even children stay fast and valid.
+  for i in (1..8).step_by(2) {
+    fibers[i].dispose().await.unwrap();
+  }
+  for (i, ctx) in contexts.iter().enumerate() {
+    if i % 2 == 1 {
+      assert!(matches!(ctx.service::<AdmSvc>(), Err(CoreError::InactiveContext(_))));
+    } else {
+      let svc = ctx.service::<AdmSvc>().unwrap();
+      assert_eq!(svc.0, 20);
+      assert!(svc.caller().ptr_eq(ctx));
+    }
+  }
+
+  // Unregistering provider immediately invalidates surviving children.
+  disp.dispose().await.unwrap();
+  for i in (0..8).step_by(2) {
+    let res = contexts[i].service::<AdmSvc>();
+    assert!(matches!(res, Err(CoreError::NotProvided(_) | CoreError::InactiveContext(_))), "unexpected result after provider dispose: {res:?}");
+  }
+}
+
+#[tokio::test]
+async fn service_lease_multithreaded_alternating_children_and_concurrent_disposal() {
+  let root = Context::new();
+  let _disp = root.provide(Arc::new(AdmSvc(77))).unwrap();
+
+  let mut live_contexts = Vec::with_capacity(4);
+  let mut live_fibers = Vec::with_capacity(4);
+  for i in 0..4usize {
+    let f = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name(format!("mt-child-{i}")).with_inject([AdmSvc::NAME])).unwrap();
+    f.await_active().await.unwrap();
+    live_contexts.push(root.fiber_context(&f).unwrap());
+    live_fibers.push(f);
+  }
+
+  let probe_dropped = Arc::new(AtomicUsize::new(0));
+  let ephemeral_fiber = {
+    let p = root.extend_with("mt-probe", LeaseDropProbe(Arc::clone(&probe_dropped)));
+    let f = p.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("mt-ephemeral").with_inject([AdmSvc::NAME])).unwrap();
+    f.await_active().await.unwrap();
+    let c = root.fiber_context(&f).unwrap();
+    assert_eq!(c.service::<AdmSvc>().unwrap().0, 77);
+    f
+  };
+
+  let barrier = Arc::new(Barrier::new(4));
+  let mut handles = Vec::with_capacity(4);
+  for _ in 0..4 {
+    let ctxs = live_contexts.clone();
+    let b = Arc::clone(&barrier);
+    handles.push(thread::spawn(move || {
+      b.wait();
+      for i in 0..4_000usize {
+        let c = &ctxs[i & 3];
+        let svc = c.service::<AdmSvc>().unwrap();
+        assert_eq!(svc.0, 77);
+        assert!(svc.caller().ptr_eq(c));
+      }
+    }));
+  }
+
+  ephemeral_fiber.dispose().await.unwrap();
+  drop(ephemeral_fiber);
+  assert_eq!(probe_dropped.load(Ordering::SeqCst), 1, "ephemeral child context must drop immediately even during concurrent lookups");
+
+  for h in handles {
+    h.join().unwrap();
+  }
+  for f in live_fibers {
+    f.dispose().await.unwrap();
+  }
+}

@@ -1,15 +1,21 @@
 use super::disposable::{DEFAULT_TIMEOUT, Disposable, DisposerFn, EffectEntry, EffectOutput, InternalDisposer, NEXT_FIBER_ID, UpdateHookFn, timeout_err_for};
 use crate::{
   component::ComponentRuntime,
-  context::{Context, RootState},
+  context::{Context, LEASE_SHARDS, PaddedLease, RootState},
   events::{EventBus, HookEntry},
   inspect::{DependencyEdge, FiberInfo},
   reflect::{Inject, RealmId, declared_provisions, empty_inject},
-  service::{BindingChain, BindingChainIds, ServiceBinding},
-  utils::{AbortSignal, AnyArc, CoreError, Deadline, EffectLabel, IdPath, RealmMap, catch_sync, chain::Chain, lock::read, start_deadline, unit_arc},
+  service::{BindingChain, BindingChainIds, CombinedLease, Service, ServiceBinding},
+  utils::{
+    AbortSignal, AnyArc, CoreError, Deadline, EffectLabel, FastMap, IdPath, RealmMap, catch_sync,
+    chain::Chain,
+    lock::{read, write},
+    start_deadline, unit_arc,
+  },
 };
 use serde::{Deserialize, Serialize};
 use std::{
+  any::Any,
   fmt,
   sync::{
     Arc, OnceLock, RwLock, Weak,
@@ -95,6 +101,19 @@ impl FiberSnapshot {
 pub(super) type UpdateHookEntry = (AtomicBool, UpdateHookFn);
 pub(super) type PendingUpdate = (AnyArc, oneshot::Sender<Result<(), CoreError>>);
 pub(super) type ApplyOutcome = Option<Result<Arc<EffectEntry>, (CoreError, bool)>>;
+pub(crate) type ChildCombinedMap = RwLock<FastMap<usize, Box<dyn Any + Send + Sync>>>;
+pub(crate) type ChildCombinedTable<S> = Box<[OnceLock<Arc<PaddedLease<CombinedLease<S>>>>; LEASE_SHARDS]>;
+pub(super) type CombinedLeaseBackrefs = Vec<(Weak<ChildCombinedMap>, usize)>;
+
+pub(super) fn release_combined_lease_backrefs(backrefs: CombinedLeaseBackrefs) {
+  for (weak_map, ctx_ptr) in backrefs {
+    if let Some(map) = weak_map.upgrade() {
+      let removed = write(&map).remove(&ctx_ptr);
+      drop(removed);
+    }
+  }
+}
+
 pub(super) struct DisposedCleanup {
   pub(super) base_ctx: Option<Context>,
   pub(super) declared_provisions: Vec<String>,
@@ -105,8 +124,9 @@ pub(super) struct DisposedCleanup {
   pub(super) contender_keys: Vec<(Arc<str>, RealmId)>,
   pub(super) withheld_contender_keys: Vec<(Arc<str>, RealmId)>,
   pub(super) dependencies: RealmMap<BindingChain>,
+  pub(super) combined_leases: CombinedLeaseBackrefs,
 }
-pub(super) type CleanupParts = (Option<AbortSignal>, Option<AbortSignal>, Chain<Arc<EffectEntry>>, RealmMap<Arc<ServiceBinding>>);
+pub(super) type CleanupParts = (Option<AbortSignal>, Option<AbortSignal>, Chain<Arc<EffectEntry>>, RealmMap<Arc<ServiceBinding>>, CombinedLeaseBackrefs);
 
 #[derive(Default)]
 pub(super) struct FiberCold {
@@ -120,6 +140,7 @@ pub(super) struct FiberCold {
   pub(super) contender_keys: Vec<(Arc<str>, RealmId)>,
   pub(super) withheld_contender_keys: Vec<(Arc<str>, RealmId)>,
   pub(super) pending_update: Option<PendingUpdate>,
+  pub(super) combined_leases: CombinedLeaseBackrefs,
 }
 #[derive(Default)]
 pub(super) struct FiberData {
@@ -166,11 +187,11 @@ impl FiberData {
     self.driver_active || self.needs_restart || self.needs_reeval || self.has_pending_update()
   }
   pub(super) fn take_cleanup_parts(&mut self) -> CleanupParts {
-    let (sig, tc, prov) = match self.cold.as_deref_mut() {
-      Some(c) => (c.signal.take(), c.tasks_cancel.take(), std::mem::take(&mut c.provisions)),
-      None => (None, None, RealmMap::default()),
+    let (sig, tc, prov, leases) = match self.cold.as_deref_mut() {
+      Some(c) => (c.signal.take(), c.tasks_cancel.take(), std::mem::take(&mut c.provisions), std::mem::take(&mut c.combined_leases)),
+      None => (None, None, RealmMap::default(), Vec::new()),
     };
-    (sig, tc, std::mem::take(&mut self.disposables), prov)
+    (sig, tc, std::mem::take(&mut self.disposables), prov, leases)
   }
   fn provision_keys(&self) -> Vec<(String, RealmId)> {
     self.cold.as_deref().map_or_else(Vec::new, |c| c.provisions.values().map(|p| (p.name.as_ref().to_owned(), p.realm)).collect())
@@ -523,5 +544,47 @@ impl Fiber {
     required.sort_unstable();
     optional.sort_unstable();
     (FiberInfo { id: self.inner.id, name, snapshot, provisions, required, optional }, edges)
+  }
+  pub(crate) fn attach_child_combined<S: Service>(&self, ctx: &Context, map: &Arc<ChildCombinedMap>, value: &AnyArc, shard: usize) -> Option<Weak<dyn Any + Send + Sync>> {
+    if self.inner.is_root {
+      return None;
+    }
+    let ctx_ptr = ctx.inner_ptr();
+    {
+      let d = read(&self.inner.data);
+      if d.disposed || d.state == FiberState::Disposed || !d.ctx.as_ref().is_some_and(|c| c.ptr_eq(ctx)) {
+        return None;
+      }
+    }
+    let svc = Arc::clone(value).downcast::<S>().ok()?;
+    let arr: ChildCombinedTable<S> = Box::new(std::array::from_fn(|_| OnceLock::new()));
+    let first = arr[shard].get_or_init(|| Arc::new(PaddedLease(CombinedLease { service: Arc::clone(&svc), use_site: ctx.clone() })));
+    let new_weak = Arc::downgrade(&(Arc::clone(first) as Arc<dyn Any + Send + Sync>));
+    let mut new_table: Option<Box<dyn Any + Send + Sync>> = Some(Box::new(arr));
+    let result = {
+      let mut d = write(&self.inner.data);
+      if d.disposed || d.state == FiberState::Disposed || !d.ctx.as_ref().is_some_and(|c| c.ptr_eq(ctx)) {
+        None
+      } else {
+        let mut mg = write(map);
+        if let Some(existing) = mg.get(&ctx_ptr).and_then(|t| t.downcast_ref::<ChildCombinedTable<S>>()) {
+          let a = existing[shard].get_or_init(|| Arc::new(PaddedLease(CombinedLease { service: svc, use_site: ctx.clone() })));
+          Some(Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>)))
+        } else if let Some(table) = new_table.take() {
+          mg.insert(ctx_ptr, table);
+          drop(mg);
+          let backrefs = &mut d.cold_mut().combined_leases;
+          if backrefs.len() >= 8 {
+            backrefs.retain(|(w, _)| w.strong_count() > 0);
+          }
+          backrefs.push((Arc::downgrade(map), ctx_ptr));
+          Some(new_weak)
+        } else {
+          None
+        }
+      }
+    };
+    drop(new_table);
+    result
   }
 }

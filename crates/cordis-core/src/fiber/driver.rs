@@ -1,6 +1,6 @@
 use super::{
   disposable::{Disposable, EffectEntry, EffectOutput, SyncMode, in_active_apply, push_active_apply, scope_active_apply},
-  state::{ApplyOutcome, CleanupParts, Fiber, FiberData, FiberState, UpdateHookEntry},
+  state::{ApplyOutcome, CleanupParts, Fiber, FiberData, FiberState, UpdateHookEntry, release_combined_lease_backrefs},
 };
 use crate::{
   component::{ComponentExecutor, ComponentRuntime},
@@ -48,7 +48,8 @@ impl Fiber {
       });
     }
   }
-  fn run_sync_fallback_cleanup(&self, (signal, tasks_cancel, mut disposables, provisions): CleanupParts, complete: bool) {
+  fn run_sync_fallback_cleanup(&self, (signal, tasks_cancel, mut disposables, provisions, combined_leases): CleanupParts, complete: bool) {
+    release_combined_lease_backrefs(combined_leases);
     if !provisions.is_empty() {
       self.detach_provisions_from_providers(&provisions);
       provisions.values().for_each(|b| _ = self.inner.root.services.unregister_binding(b, false));
@@ -300,12 +301,12 @@ impl Fiber {
     }
   }
   async fn cleanup_effects_and_deps(&self, notify: bool) -> Result<(), CoreError> {
-    let (signal, tasks_cancel, mut disposables, provisions, fast_deps) = {
+    let (signal, tasks_cancel, mut disposables, provisions, combined_leases, fast_deps) = {
       let mut d = write(&self.inner.data);
       if !self.inner.is_root {
         self.set_state_locked(&mut d, FiberState::Unloading);
       }
-      let (signal, tasks_cancel, disposables, provisions) = d.take_cleanup_parts();
+      let (signal, tasks_cancel, disposables, provisions, combined_leases) = d.take_cleanup_parts();
       let fast_deps = (signal.is_none() && tasks_cancel.is_none() && disposables.is_empty() && provisions.is_empty() && self.inner.active_tasks.load(Ordering::Acquire) == 0).then(|| {
         d.live = false;
         d.cold.as_deref_mut().map_or_else(RealmMap::default, |c| {
@@ -313,8 +314,9 @@ impl Fiber {
           std::mem::take(&mut c.dependencies)
         })
       });
-      (signal, tasks_cancel, disposables, provisions, fast_deps)
+      (signal, tasks_cancel, disposables, provisions, combined_leases, fast_deps)
     };
+    release_combined_lease_backrefs(combined_leases);
     if let Some(deps) = fast_deps {
       return (deps.into_values().for_each(|dep| dep.remove_dependent(self.id())), Ok(())).1;
     }
