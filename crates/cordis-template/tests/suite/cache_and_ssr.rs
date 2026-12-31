@@ -4642,6 +4642,52 @@ fn foreign_namespace_breakout_and_integration_points_enforce_nonce_and_raw_text(
 }
 
 #[test]
+fn malformed_foreign_close_tags_preserve_raw_content_and_suppress_nonce() {
+  let ctx = RenderContext::new().with_options(RenderOptions::new().with_nonce("req-nonce-123"));
+  let secret = props([("v", "INJECTED_PAYLOAD".into())]);
+
+  // 1. Incomplete close tags with no `>` inside <svg><script>, <svg><style>, and <math><script>
+  // must NOT pop foreign_raw or interpolate `{v}`.
+  let unclosed_cases = [
+    r#"<svg><script>const s = "</script {v}""#, r#"<svg><script>const s = "</script"; const y = "{v}""#, r#"<svg><style>.a { content: "</style {v}"; }"#, r#"<math><script>const s = "</script {v}";"#,
+  ];
+  for src in unclosed_cases {
+    let out = cordis_template::render_to_string(&compile(src), &secret, &ctx).unwrap();
+    assert!(out.contains("{v}"), "literal braces were lost for `{src}`: {out}");
+    assert!(!out.contains("INJECTED_PAYLOAD"), "template interpolation leaked for `{src}`: {out}");
+    assert_eq!(out.matches(r#"nonce="req-nonce-123""#).count(), 1, "unexpected extra CSP nonce for `{src}`: {out}");
+  }
+
+  // 2. Quoted or malformed close-tag fragments before a real closing tag must advance past `>`
+  // without prematurely exiting foreign_raw and interpolating `{v}` or noncing inner tags.
+  let quoted_cases = [
+    r#"<svg><script>const s = "</script "; const y = "{v}";</script></svg>"#, r#"<svg><script>const s = "</script/"; const y = "{v}";</script></svg>"#,
+    r#"<svg><script>const s = "</script"; const y = "{v}"; <style>a{color:red}</style></script></svg>"#,
+    r#"<svg><script>const s = "</script x='>"; const y = "{v}"; <style>a{color:red}</style></script></svg>"#, r#"<svg><script>const s = "</script x='>'"; const y = "{v}";</script></svg>"#,
+    r#"<svg><script>const s = "</script "; const y = "{v}"; <style>a</style></script></svg>"#, r#"<svg><style>.a { content: "</style "; } .b { content: "{v}"; }</style></svg>"#,
+    r#"<svg><style>.a { content: "</style {v}"; } <script>alert(1)</script></style></svg>"#, r#"<math><script>const s = "</script "; const y = "{v}";</script></math>"#,
+    r#"<math><script>const s = "</script x='>"; const y = "{v}"; <style>a{color:red}</style></script></math>"#, r#"<math><script>const s = "</script {v}"; <style>a</style></script></math>"#,
+  ];
+  for src in quoted_cases {
+    let out = cordis_template::render_to_string(&compile(src), &secret, &ctx).unwrap();
+    assert!(out.contains("{v}") || !src.contains("{v}"), "literal braces were lost for `{src}`: {out}");
+    assert!(!out.contains("INJECTED_PAYLOAD"), "template interpolation leaked for `{src}`: {out}");
+    assert_eq!(out.matches(r#"nonce="req-nonce-123""#).count(), 1, "unexpected extra CSP nonce for `{src}`: {out}");
+  }
+
+  // 3. Valid closing tag after a quoted/unclosed fragment still exits foreign_raw so subsequent
+  // SVG/MathML content interpolates normally and subsequent <script> tags receive CSP nonces.
+  let after_svg = cordis_template::render_to_string(&compile(r#"<svg><script>const s = "</script"; const y = "{v}";</script><text>{v}</text><script>ok()</script></svg>"#), &secret, &ctx).unwrap();
+  assert!(after_svg.contains(r#"const y = "{v}";</script>"#), "inner script braces must stay literal: {after_svg}");
+  assert!(after_svg.contains("<text>INJECTED_PAYLOAD</text>"), "interpolation after valid </script> failed: {after_svg}");
+  assert_eq!(after_svg.matches(r#"nonce="req-nonce-123""#).count(), 2, "second <script> after valid </script> must receive nonce: {after_svg}");
+
+  let after_math = cordis_template::render_to_string(&compile(r#"<math><script>const s = "</script "; const y = "{v}";</script><mtext>{v}</mtext></math>"#), &secret, &ctx).unwrap();
+  assert!(after_math.contains(r#"const y = "{v}";</script>"#), "inner math script braces must stay literal: {after_math}");
+  assert!(after_math.contains("<mtext>INJECTED_PAYLOAD</mtext>"), "interpolation after valid </script> in <math> failed: {after_math}");
+}
+
+#[test]
 fn cdata_outside_foreign_namespaces_closes_as_bogus_comment_and_sanitizes_html() {
   let ctx = RenderContext::new().with_options(RenderOptions::new().with_nonce("req-nonce-123"));
   let empty = HashMap::new();

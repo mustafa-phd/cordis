@@ -9,7 +9,7 @@ use crate::{
 };
 use cordis_integrity::Blake3Hash;
 use cordis_ssr::{
-  CloseTagScan, ForeignNsTracker, find_byte, find_byte2, find_byte3, find_closing_brace, find_raw_tag_close, html_tag_name_len, is_raw_text_tag, is_void_tag, scan_close_tag,
+  CloseTagScan, ForeignNsTracker, TagOpenError, find_byte, find_byte2, find_byte3, find_closing_brace, find_raw_tag_close, html_tag_name_len, is_raw_text_tag, is_void_tag, scan_close_tag,
   scan_close_tag_exact_status, scan_close_tag_status, scan_markup_decl_in, scan_tag_open_with, scan_unquoted_bytes,
 };
 use std::{cell::Cell, collections::BTreeMap};
@@ -255,8 +255,20 @@ impl<'a> Scanner<'a, '_> {
               Some(b'/') if !self.foreign_ns.is_root() && rest.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic) => {
                 let after = &rest[2..];
                 let nlen = after.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'-').count();
-                if nlen > 0 && tag_delim(after.as_bytes().get(nlen)) {
-                  self.on_html_close(&after[..nlen]);
+                if nlen > 0 && tag_delim(after.as_bytes().get(nlen)) && !self.eof_no_gt {
+                  match scan_tag_open_with(&after[nlen..], None) {
+                    Ok((_, rem, _)) => {
+                      let len = rest.len() - rem.len();
+                      lit.push_str(&rest[..len]);
+                      self.i += len;
+                      self.on_html_close(&after[..nlen]);
+                      continue;
+                    }
+                    Err(TagOpenError::UnclosedTag) if find_byte(b'>', &after.as_bytes()[nlen..]).is_none() => {
+                      self.eof_no_gt = true;
+                    }
+                    Err(_) => {}
+                  }
                 }
               }
               Some(b) if b.is_ascii_alphabetic() => {
