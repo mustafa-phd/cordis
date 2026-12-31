@@ -846,3 +846,503 @@ async fn derived_contexts_isolated_scoped_extended_intercepted_fast_path_without
   }
   assert_eq!(drop_count.load(Ordering::SeqCst), 4, "all 4 derived contexts must drop immediately without being pinned by TypedEntry");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_store_concurrent_dispose_vs_attach_and_get_or_init_never_leaks() {
+  struct Probe(Arc<AtomicUsize>);
+  impl Drop for Probe {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+  struct RaceScopedSvc {
+    _probe: Probe,
+  }
+  impl Service for RaceScopedSvc {
+    const NAME: &'static str = "ci/race-scoped-svc";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let created_instances = Arc::new(AtomicUsize::new(0));
+  let dropped_instances = Arc::new(AtomicUsize::new(0));
+  let created_disposables = Arc::new(AtomicUsize::new(0));
+  let ran_disposables = Arc::new(AtomicUsize::new(0));
+
+  let (ci, di, cd, rd) = (Arc::clone(&created_instances), Arc::clone(&dropped_instances), Arc::clone(&created_disposables), Arc::clone(&ran_disposables));
+  let _prov = root
+    .provide_scoped::<RaceScopedSvc, _>(move |exec_ctx| {
+      ci.fetch_add(1, Ordering::SeqCst);
+      let rd_clone = Arc::clone(&rd);
+      let cd_clone = Arc::clone(&cd);
+      let _ = exec_ctx.on_dispose(move || {
+        rd_clone.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      });
+      // Count every disposable whose setup succeeded; if on_dispose returned Err(Disposed),
+      // cleanup_detached_entry already ran it, so only count when we actually registered or ran.
+      // Instead, use effect() so setup increments created_disposables iff setup ran.
+      let rd_clone2 = Arc::clone(&rd);
+      let _ = exec_ctx.effect(
+        move || {
+          cd_clone.fetch_add(1, Ordering::SeqCst);
+          Ok(EffectOutput::sync(move || {
+            rd_clone2.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        None,
+      );
+      Ok(Arc::new(RaceScopedSvc { _probe: Probe(Arc::clone(&di)) }))
+    })
+    .unwrap();
+
+  for round in 0..64 {
+    created_instances.store(0, Ordering::SeqCst);
+    dropped_instances.store(0, Ordering::SeqCst);
+    created_disposables.store(0, Ordering::SeqCst);
+    ran_disposables.store(0, Ordering::SeqCst);
+
+    let scope = root.with_child_scope();
+    let barrier = Arc::new(Barrier::new(2));
+    let scope_worker = scope.clone();
+    let barrier_worker = Arc::clone(&barrier);
+    let cd_direct = Arc::clone(&created_disposables);
+    let rd_direct = Arc::clone(&ran_disposables);
+
+    let handle = thread::spawn(move || {
+      barrier_worker.wait();
+      let _svc = scope_worker.service::<RaceScopedSvc>();
+      let rd_c = Arc::clone(&rd_direct);
+      let cd_c = Arc::clone(&cd_direct);
+      let _ = scope_worker.effect(
+        move || {
+          cd_c.fetch_add(1, Ordering::SeqCst);
+          Ok(EffectOutput::sync(move || {
+            rd_c.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        None,
+      );
+    });
+
+    barrier.wait();
+    if round % 2 == 0 {
+      scope.dispose_scope().await.unwrap();
+    } else {
+      scope.dispose_scope_sync().unwrap();
+    }
+    handle.join().unwrap();
+    assert!(scope.is_scope_disposed());
+    assert_eq!(dropped_instances.load(Ordering::SeqCst), created_instances.load(Ordering::SeqCst), "round {round}: scoped instance leaked in ScopeStore after concurrent dispose");
+    // Every effect whose setup ran must have been disposed (on_dispose above may also have incremented ran_disposables).
+    assert!(ran_disposables.load(Ordering::SeqCst) >= created_disposables.load(Ordering::SeqCst), "round {round}: scoped disposable leaked after concurrent dispose");
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_store_dispose_sync_racing_with_async_disposable_reverts_and_cleans_up() {
+  struct AsyncRaceSvc;
+  impl Service for AsyncRaceSvc {
+    const NAME: &'static str = "ci/async-race-svc";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let created = Arc::new(AtomicUsize::new(0));
+  let disposed = Arc::new(AtomicUsize::new(0));
+  let (c_prov, d_prov) = (Arc::clone(&created), Arc::clone(&disposed));
+
+  let _prov = root
+    .provide_scoped::<AsyncRaceSvc, _>(move |exec_ctx| {
+      let c = Arc::clone(&c_prov);
+      let d = Arc::clone(&d_prov);
+      let _ = exec_ctx.effect(
+        move || {
+          c.fetch_add(1, Ordering::SeqCst);
+          Ok(EffectOutput::async_fn(move || async move {
+            tokio::task::yield_now().await;
+            d.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        None,
+      );
+      Ok(Arc::new(AsyncRaceSvc))
+    })
+    .unwrap();
+
+  let rt_handle = tokio::runtime::Handle::current();
+  for round in 0..64 {
+    created.store(0, Ordering::SeqCst);
+    disposed.store(0, Ordering::SeqCst);
+
+    let scope = root.with_child_scope();
+    let barrier = Arc::new(Barrier::new(2));
+    let scope_worker = scope.clone();
+    let barrier_worker = Arc::clone(&barrier);
+    let rt = rt_handle.clone();
+
+    let worker = thread::spawn(move || {
+      let _enter = rt.enter();
+      barrier_worker.wait();
+      let _ = scope_worker.service::<AsyncRaceSvc>();
+    });
+
+    barrier.wait();
+    let sync_res = scope.dispose_scope_sync();
+    worker.join().unwrap();
+
+    match sync_res {
+      Ok(()) => {
+        assert!(scope.is_scope_disposed(), "round {round}: successful dispose_scope_sync must mark scope disposed");
+      }
+      Err(CoreError::AsyncDisposalRequired) => {
+        assert!(!scope.is_scope_disposed(), "round {round}: dispose_scope_sync must revert disposed flag on AsyncDisposalRequired");
+        scope.dispose_scope().await.unwrap();
+        assert!(scope.is_scope_disposed());
+      }
+      Err(other) => panic!("round {round}: unexpected error from dispose_scope_sync: {other:?}"),
+    }
+    root.flush().await;
+    assert_eq!(disposed.load(Ordering::SeqCst), created.load(Ordering::SeqCst), "round {round}: async disposable leaked after dispose_sync race");
+  }
+}
+
+#[tokio::test]
+async fn scope_store_attach_disposable_rolls_back_when_owner_fiber_disposed() {
+  struct OwnerDisposedSvc;
+  impl Service for OwnerDisposedSvc {
+    const NAME: &'static str = "ci/owner-disposed-svc";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let child_ctx_slot = Arc::new(std::sync::Mutex::new(None::<Context>));
+  let slot_clone = Arc::clone(&child_ctx_slot);
+  let child_fiber = root
+    .use_component(Component::new(move |ctx| {
+      *slot_clone.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  child_fiber.await_active().await.unwrap();
+
+  let child_ctx = child_ctx_slot.lock().unwrap().take().unwrap();
+  let scope = child_ctx.with_child_scope();
+
+  let effect_cleanups = Arc::new(AtomicUsize::new(0));
+  let ev_hits = Arc::new(AtomicUsize::new(0));
+  let on_dispose_err = Arc::new(std::sync::Mutex::new(None::<CoreError>));
+  let on_event_err = Arc::new(std::sync::Mutex::new(None::<CoreError>));
+
+  let (ec, eh, ode, oee) = (Arc::clone(&effect_cleanups), Arc::clone(&ev_hits), Arc::clone(&on_dispose_err), Arc::clone(&on_event_err));
+  let child_for_factory = child_fiber.clone();
+  let _prov = root
+    .provide_scoped_async::<OwnerDisposedSvc, _, _>(move |exec_ctx| {
+      let ec_c = Arc::clone(&ec);
+      let eh_c = Arc::clone(&eh);
+      let ode_c = Arc::clone(&ode);
+      let oee_c = Arc::clone(&oee);
+      let owner = child_for_factory.clone();
+      async move {
+        // Dispose the scope's owner fiber while the async scoped factory is in flight
+        // and before the ScopeStore has attached its owner_hook.
+        owner.dispose().await.unwrap();
+
+        let res1 = exec_ctx.on_dispose(move || {
+          ec_c.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        });
+        *ode_c.lock().unwrap() = res1.err();
+
+        let res2 = exec_ctx.on_default::<SyncEv, _>(move |v| {
+          eh_c.fetch_add(*v as usize, Ordering::SeqCst);
+          Ok(*v)
+        });
+        *oee_c.lock().unwrap() = res2.err();
+
+        Ok(Arc::new(OwnerDisposedSvc))
+      }
+    })
+    .unwrap();
+
+  let _ = scope.service_async::<OwnerDisposedSvc>().await.unwrap();
+
+  assert!(matches!(*on_dispose_err.lock().unwrap(), Some(CoreError::Disposed)), "effect_with_entry must return Err(Disposed) when owner fiber is disposed");
+  assert!(matches!(*on_event_err.lock().unwrap(), Some(CoreError::Disposed)), "attach_running_disposable must return Err(Disposed) when owner fiber is disposed");
+  assert_eq!(effect_cleanups.load(Ordering::SeqCst), 1, "rolled-back disposable must be cleaned up immediately");
+
+  root.emit::<SyncEv>(&7).unwrap();
+  assert_eq!(ev_hits.load(Ordering::SeqCst), 0, "rolled-back event hook must be detached immediately");
+
+  // Disposing the scope afterwards must not re-run the rolled-back disposable.
+  scope.dispose_scope_sync().unwrap();
+  assert_eq!(effect_cleanups.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn fiber_try_dispose_sync_into_defers_upgraded_scope_store_without_leaks() {
+  struct InitialSyncSvc;
+  impl Service for InitialSyncSvc {
+    const NAME: &'static str = "ci/initial-sync-svc";
+    type Metadata = ();
+  }
+  struct UpgradeAsyncSvc;
+  impl Service for UpgradeAsyncSvc {
+    const NAME: &'static str = "ci/upgrade-async-svc";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+  let err_c = Arc::clone(&errors);
+  let _err_sub = root
+    .on_error(move |ev| {
+      err_c.lock().unwrap().push(ev.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+  let o1 = Arc::clone(&order);
+  let _p1 = root
+    .provide_scoped::<InitialSyncSvc, _>(move |exec_ctx| {
+      let o = Arc::clone(&o1);
+      exec_ctx
+        .on_dispose(move || {
+          o.lock().unwrap().push("sync-in-scope");
+          Ok(())
+        })
+        .unwrap();
+      Ok(Arc::new(InitialSyncSvc))
+    })
+    .unwrap();
+
+  let o2 = Arc::clone(&order);
+  let _p2 = root
+    .provide_scoped::<UpgradeAsyncSvc, _>(move |exec_ctx| {
+      let o = Arc::clone(&o2);
+      exec_ctx
+        .effect(
+          move || {
+            Ok(EffectOutput::async_fn(move || async move {
+              tokio::task::yield_now().await;
+              o.lock().unwrap().push("async-upgraded-in-scope");
+              Ok(())
+            }))
+          },
+          None,
+        )
+        .unwrap();
+      Ok(Arc::new(UpgradeAsyncSvc))
+    })
+    .unwrap();
+
+  let child_ctx_slot = Arc::new(std::sync::Mutex::new(None::<Context>));
+  let slot_c = Arc::clone(&child_ctx_slot);
+  let fiber = root
+    .use_component(Component::new(move |ctx| {
+      *slot_c.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  fiber.await_active().await.unwrap();
+  let child_ctx = child_ctx_slot.lock().unwrap().take().unwrap();
+
+  // 1. Attach a sync-only ScopeStore to `fiber`.
+  let scope = child_ctx.with_child_scope();
+  let _ = scope.service::<InitialSyncSvc>().unwrap();
+
+  // 2. Register a LIFO sync disposer on `fiber` AFTER the ScopeStore so that during
+  //    `try_dispose_sync_into` (after `can_dispose_sync_locked` passes), this disposer
+  //    upgrades `scope`'s ScopeStore with an async disposable before `drain_disposables_sync`
+  //    reaches the ScopeStore.
+  let scope_for_upgrade = scope.clone();
+  child_ctx
+    .on_dispose(move || {
+      let _ = scope_for_upgrade.service::<UpgradeAsyncSvc>().unwrap();
+      Ok(())
+    })
+    .unwrap();
+
+  fiber.dispose().await.unwrap();
+  assert!(scope.is_scope_disposed(), "deferred upgraded ScopeStore must be disposed asynchronously");
+  assert_eq!(*order.lock().unwrap(), vec!["async-upgraded-in-scope", "sync-in-scope"]);
+  assert!(errors.lock().unwrap().is_empty(), "expected no errors, got: {:?}", *errors.lock().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_dispose_sync_on_upgraded_scope_store_preserves_for_async_dispose() {
+  struct BaseSyncSvc;
+  impl Service for BaseSyncSvc {
+    const NAME: &'static str = "ci/strict-base-sync-svc";
+    type Metadata = ();
+  }
+  struct LateAsyncSvc;
+  impl Service for LateAsyncSvc {
+    const NAME: &'static str = "ci/strict-late-async-svc";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let sync_disposed = Arc::new(AtomicUsize::new(0));
+  let async_created = Arc::new(AtomicUsize::new(0));
+  let async_disposed = Arc::new(AtomicUsize::new(0));
+  let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+  let err_c = Arc::clone(&errors);
+  let _err_sub = root
+    .on_error(move |ev| {
+      err_c.lock().unwrap().push(ev.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  let sd = Arc::clone(&sync_disposed);
+  let _p1 = root
+    .provide_scoped::<BaseSyncSvc, _>(move |exec_ctx| {
+      let sd_c = Arc::clone(&sd);
+      exec_ctx
+        .on_dispose(move || {
+          sd_c.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        })
+        .unwrap();
+      Ok(Arc::new(BaseSyncSvc))
+    })
+    .unwrap();
+
+  let (ac, ad) = (Arc::clone(&async_created), Arc::clone(&async_disposed));
+  let _p2 = root
+    .provide_scoped::<LateAsyncSvc, _>(move |exec_ctx| {
+      let ac_c = Arc::clone(&ac);
+      let ad_c = Arc::clone(&ad);
+      let _ = exec_ctx.effect(
+        move || {
+          ac_c.fetch_add(1, Ordering::SeqCst);
+          Ok(EffectOutput::async_fn(move || async move {
+            tokio::task::yield_now().await;
+            ad_c.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        None,
+      );
+      Ok(Arc::new(LateAsyncSvc))
+    })
+    .unwrap();
+
+  let rt_handle = tokio::runtime::Handle::current();
+  for round in 0..48 {
+    sync_disposed.store(0, Ordering::SeqCst);
+    async_created.store(0, Ordering::SeqCst);
+    async_disposed.store(0, Ordering::SeqCst);
+
+    let child_ctx_slot = Arc::new(std::sync::Mutex::new(None::<Context>));
+    let slot_c = Arc::clone(&child_ctx_slot);
+    let fiber = root
+      .use_component(Component::new(move |ctx| {
+        *slot_c.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      }))
+      .unwrap();
+    fiber.await_active().await.unwrap();
+    let child_ctx = child_ctx_slot.lock().unwrap().take().unwrap();
+
+    // Attach sync-only ScopeStore to `fiber`.
+    let scope = child_ctx.with_child_scope();
+    let _ = scope.service::<BaseSyncSvc>().unwrap();
+
+    // Race `fiber.restart()` (which runs `dispose_effect_entry` using `SyncMode::Strict`)
+    // against upgrading `scope` with an async disposable.
+    let barrier = Arc::new(Barrier::new(2));
+    let scope_worker = scope.clone();
+    let barrier_worker = Arc::clone(&barrier);
+    let rt = rt_handle.clone();
+    let worker = thread::spawn(move || {
+      let _enter = rt.enter();
+      barrier_worker.wait();
+      let _ = scope_worker.service::<LateAsyncSvc>();
+    });
+
+    barrier.wait();
+    fiber.restart().unwrap();
+    fiber.await_active().await.unwrap();
+    worker.join().unwrap();
+    root.flush().await;
+
+    assert!(scope.is_scope_disposed(), "round {round}: upgraded ScopeStore must be disposed");
+    assert_eq!(sync_disposed.load(Ordering::SeqCst), 1, "round {round}: base sync disposable must run");
+    assert_eq!(async_disposed.load(Ordering::SeqCst), async_created.load(Ordering::SeqCst), "round {round}: upgraded async disposable must not be dropped or leaked");
+    fiber.dispose().await.unwrap();
+  }
+  assert!(errors.lock().unwrap().is_empty(), "expected no errors, got: {:?}", *errors.lock().unwrap());
+}
+
+#[test]
+fn fiber_try_dispose_sync_into_without_tokio_reports_upgraded_scope_store_error() {
+  struct NoRtSyncSvc;
+  impl Service for NoRtSyncSvc {
+    const NAME: &'static str = "ci/no-rt-sync-svc";
+    type Metadata = ();
+  }
+  struct NoRtAsyncSvc;
+  impl Service for NoRtAsyncSvc {
+    const NAME: &'static str = "ci/no-rt-async-svc";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let reported = Arc::new(std::sync::Mutex::new(Vec::<CoreError>::new()));
+  let rep_c = Arc::clone(&reported);
+  let _err_sub = root
+    .on_error(move |ev| {
+      rep_c.lock().unwrap().push(ev.error.clone());
+      Ok(())
+    })
+    .unwrap();
+
+  let _p1 = root
+    .provide_scoped::<NoRtSyncSvc, _>(|exec_ctx| {
+      exec_ctx.on_dispose(|| Ok(())).unwrap();
+      Ok(Arc::new(NoRtSyncSvc))
+    })
+    .unwrap();
+  let _p2 = root
+    .provide_scoped::<NoRtAsyncSvc, _>(|exec_ctx| {
+      exec_ctx.effect(|| Ok(EffectOutput::async_fn(|| async { Ok(()) })), None).unwrap();
+      Ok(Arc::new(NoRtAsyncSvc))
+    })
+    .unwrap();
+
+  let child_ctx_slot = Arc::new(std::sync::Mutex::new(None::<Context>));
+  let slot_c = Arc::clone(&child_ctx_slot);
+  let fiber = root
+    .use_component(Component::new(move |ctx| {
+      *slot_c.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  let child_ctx = child_ctx_slot.lock().unwrap().take().unwrap();
+  let scope = child_ctx.with_child_scope();
+  let _ = scope.service::<NoRtSyncSvc>().unwrap();
+
+  let scope_upgrade = scope.clone();
+  child_ctx
+    .on_dispose(move || {
+      let _ = scope_upgrade.service::<NoRtAsyncSvc>().unwrap();
+      Ok(())
+    })
+    .unwrap();
+
+  // Poll `fiber.dispose()` once outside any Tokio runtime to exercise the non-runtime fallback.
+  let mut fut = std::pin::pin!(fiber.dispose());
+  let waker = std::task::Waker::noop();
+  let mut cx = std::task::Context::from_waker(waker);
+  let poll = std::future::Future::poll(fut.as_mut(), &mut cx);
+  assert!(poll.is_ready());
+  assert!(reported.lock().unwrap().iter().any(|e| matches!(e, CoreError::AsyncDisposalRequired)), "expected AsyncDisposalRequired error report without Tokio runtime");
+  assert!(!scope.is_scope_disposed(), "upgraded ScopeStore must remain undisposed for later async cleanup");
+}

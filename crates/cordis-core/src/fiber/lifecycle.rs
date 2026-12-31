@@ -1,5 +1,5 @@
 use super::{
-  disposable::{Disposable, DisposerFn, EffectEntry, EffectOutput, InternalDisposer, SyncMode, UpdateHookFn, in_active_apply},
+  disposable::{DeferredCleanup, Disposable, DisposerFn, EffectEntry, EffectOutput, InternalDisposer, SyncMode, UpdateHookFn, in_active_apply},
   state::{DisposedCleanup, Fiber, FiberData, FiberSnapshot, FiberState, release_combined_lease_backrefs},
 };
 use crate::{
@@ -478,17 +478,19 @@ impl Fiber {
     }
   }
   fn cleanup_detached_entry(&self, entry: &Arc<EffectEntry>) {
-    if !entry.is_sync_disposable(None) {
-      let (f, entry) = (self.clone(), Arc::clone(entry));
-      self.inner.root.runtime.spawn(Box::pin(async move {
-        if let Some(p) = entry.take_if_undisposed(true) {
-          let _done = entry.done_guard();
-          f.report_if_err(EffectEntry::run_async_parts(entry.id, p, true, None).await);
-        }
-      }));
-    } else {
-      self.report_if_err(entry.dispose_sync_inner(true, &mut SyncMode::Strict));
+    if entry.is_sync_disposable(None) {
+      match entry.dispose_sync_inner(true, &mut SyncMode::Strict) {
+        Err(CoreError::AsyncDisposalRequired) => {}
+        res => return self.report_if_err(res),
+      }
     }
+    let (f, entry) = (self.clone(), Arc::clone(entry));
+    self.inner.root.runtime.spawn(Box::pin(async move {
+      if let Some(p) = entry.take_if_undisposed(true) {
+        let _done = entry.done_guard();
+        f.report_if_err(EffectEntry::run_async_parts(entry.id, p, true, None).await);
+      }
+    }));
   }
   pub(super) fn effect_with_entry<F: FnOnce() -> Result<Arc<EffectEntry>, CoreError>>(&self, ctx: &Context, setup: F) -> Result<Disposable, CoreError> {
     if let Some(store) = ctx.inner.scoped_instances.as_ref() {
@@ -701,17 +703,25 @@ impl Fiber {
       if let Ok(h) = tokio::runtime::Handle::try_current() {
         self.inner.root.runtime.active.fetch_add(1, Ordering::AcqRel);
         h.spawn({
-          let fiber = self.clone();
+          let (fiber, guard_fiber) = (self.clone(), self.clone());
           async move {
-            let _guard = DropGuard(Some(move || (fiber.complete_disposed(true), fiber.inner.root.runtime.exit_work()).0));
-            for child in deferred {
-              child.mark_disposed_and_cleanup().await;
+            let _guard = DropGuard(Some(move || (guard_fiber.complete_disposed(true), guard_fiber.inner.root.runtime.exit_work()).0));
+            for item in deferred {
+              match item {
+                DeferredCleanup::Fiber(child) => child.mark_disposed_and_cleanup().await,
+                DeferredCleanup::ScopeStore(store) => fiber.report_if_err(store.dispose().await),
+              }
             }
           }
         });
         return false;
       }
-      deferred.into_iter().for_each(|c| c.dispose_sync_fallback());
+      for item in deferred {
+        match item {
+          DeferredCleanup::Fiber(child) => child.dispose_sync_fallback(),
+          DeferredCleanup::ScopeStore(store) => self.report_if_err(store.dispose_sync()),
+        }
+      }
     }
     (self.complete_disposed(true), true).1
   }
