@@ -574,6 +574,9 @@ async fn single_async_slot_zero_budget_and_stream_permit_release() {
   (ctx.options.render_timeout, ctx.options.error_mode) = (Some(Duration::ZERO), cordis_ssr::ErrorMode::Strict);
   assert!(matches!(render_to_string_async(&tpl, &HashMap::new(), &ctx).await, Err(TemplateError::Render(ref m)) if m.contains("timed out")));
   ctx.options.error_mode = cordis_ssr::ErrorMode::Fallback;
+  let zero_fb = render_to_string_async(&tpl, &HashMap::new(), &ctx).await.unwrap();
+  assert!(zero_fb.contains("data-cordis-error-digest=\"") && zero_fb.contains("This section is temporarily unavailable.") && polls_zero.load(Ordering::SeqCst) == 0, "{zero_fb}");
+  ctx.options.error_redaction = cordis_ssr::ErrorRedaction::Expose;
   assert!(render_to_string_async(&tpl, &HashMap::new(), &ctx).await.unwrap().contains(cordis_ssr::FALLBACK) && polls_zero.load(Ordering::SeqCst) == 0);
   let (mut lim_ctx, polls_limit) = mk_ctx();
   lim_ctx.options.max_output_bytes = Some(8);
@@ -3801,7 +3804,7 @@ async fn wave35a_postcard_host_faults_slot_props_typed_errors_past_64_and_single
 
 #[tokio::test]
 async fn flat_async_failing_slots_prefer_inline_fallback_over_error_fallback() {
-  use cordis_ssr::{ErrorMode, FALLBACK, StreamingMode};
+  use cordis_ssr::{ErrorMode, ErrorRedaction, FALLBACK, StreamingMode};
 
   let mk_opts = |fb_calls: Arc<AtomicUsize>, err_calls: Arc<AtomicUsize>, with_global_fb: bool| {
     let mut opts = no_nonce_opts().with_error_mode(ErrorMode::Fallback).with_streaming_mode(StreamingMode::InOrder).with_on_error(move |_| {
@@ -3849,8 +3852,16 @@ async fn flat_async_failing_slots_prefer_inline_fallback_over_error_fallback() {
     RenderContext::new().with_options(mk_opts(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), false)).with_async_slot("a", || async { Err(TemplateError::Render("slot-a boom".into())) });
   let buffered_def = render_to_string_async(&empty_tpl, &HashMap::new(), &ctx_default_fb).await.unwrap();
   let streamed_def = collect_stream(render_stream(&empty_tpl, &HashMap::new(), &ctx_default_fb).unwrap()).await;
-  assert_eq!(buffered_def, format!("<section>{FALLBACK}</section>"));
   assert_eq!(buffered_def, streamed_def);
+  assert!(buffered_def.contains("data-cordis-error-digest=\"") && buffered_def.contains("This section is temporarily unavailable.") && !buffered_def.contains("slot-a boom"), "{buffered_def}");
+
+  let ctx_exposed_fb = RenderContext::new()
+    .with_options(mk_opts(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), false).with_error_redaction(ErrorRedaction::Expose))
+    .with_async_slot("a", || async { Err(TemplateError::Render("slot-a boom".into())) });
+  let buffered_exp = render_to_string_async(&empty_tpl, &HashMap::new(), &ctx_exposed_fb).await.unwrap();
+  let streamed_exp = collect_stream(render_stream(&empty_tpl, &HashMap::new(), &ctx_exposed_fb).unwrap()).await;
+  assert_eq!(buffered_exp, format!("<section>{FALLBACK}</section>"));
+  assert_eq!(buffered_exp, streamed_exp);
 
   // 3. Multi-slot flat path: non-empty inline fallback skips error_fallback while empty fallback uses it.
   let multi_tpl = compile(r#"<section><slot name="a"><span>inline-a</span></slot><slot name="b"></slot></section>"#);
@@ -3870,7 +3881,7 @@ async fn flat_async_failing_slots_prefer_inline_fallback_over_error_fallback() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(start_paused = true)]
 async fn flat_async_timed_out_slots_prefer_inline_fallback_over_error_fallback() {
-  use cordis_ssr::{ErrorMode, FALLBACK, StreamingMode};
+  use cordis_ssr::{ErrorMode, ErrorRedaction, FALLBACK, StreamingMode};
 
   let mk_opts = |fb_calls: Arc<AtomicUsize>, err_calls: Arc<AtomicUsize>, with_global_fb: bool| {
     let mut opts =
@@ -3914,8 +3925,16 @@ async fn flat_async_timed_out_slots_prefer_inline_fallback_over_error_fallback()
     RenderContext::new().with_options(mk_opts(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), false)).with_async_slot("slow", std::future::pending::<Result<String, TemplateError>>);
   let buffered_def = render_to_string_async(&empty_tpl, &HashMap::new(), &ctx_default_fb).await.unwrap();
   let streamed_def = collect_stream(render_stream(&empty_tpl, &HashMap::new(), &ctx_default_fb).unwrap()).await;
-  assert_eq!(buffered_def, format!("<section>{FALLBACK}</section>"));
   assert_eq!(buffered_def, streamed_def);
+  assert!(buffered_def.contains("data-cordis-error-digest=\"") && buffered_def.contains("This section is temporarily unavailable."), "{buffered_def}");
+
+  let ctx_exposed_fb = RenderContext::new()
+    .with_options(mk_opts(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), false).with_error_redaction(ErrorRedaction::Expose))
+    .with_async_slot("slow", std::future::pending::<Result<String, TemplateError>>);
+  let buffered_exp = render_to_string_async(&empty_tpl, &HashMap::new(), &ctx_exposed_fb).await.unwrap();
+  let streamed_exp = collect_stream(render_stream(&empty_tpl, &HashMap::new(), &ctx_exposed_fb).unwrap()).await;
+  assert_eq!(buffered_exp, format!("<section>{FALLBACK}</section>"));
+  assert_eq!(buffered_exp, streamed_exp);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

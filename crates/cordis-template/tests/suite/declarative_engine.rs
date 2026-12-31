@@ -1241,21 +1241,25 @@ fn render_to_string_async_single_slot_timeout_outside_tokio_runtime_does_not_pan
 #[tokio::test(start_paused = true)]
 async fn render_to_string_async_single_slot_failure_and_timeout_emit_default_fallback() {
   let (no_fb, empty_fb, inline_fb) = (compile("<main><slot name=\"s\" /></main>"), compile("<main><slot name=\"s\"></slot></main>"), compile("<main><slot name=\"s\"><em>local</em></slot></main>"));
-  let expected_default = format!("<main>{}</main>", cordis_ssr::FALLBACK);
   let fail_ctx = RenderContext::new().with_async_slot("s", || async { Err(TemplateError::Render("slot failed".into())) });
   let timeout_ctx = RenderContext::new()
     .with_options(cordis_ssr::RenderOptions { boundary_timeout: Some(std::time::Duration::from_millis(50)), ..cordis_ssr::RenderOptions::default() })
     .with_async_slot("s", std::future::pending::<Result<String, TemplateError>>);
   for ctx in [&fail_ctx, &timeout_ctx] {
-    assert_eq!(
-      (
-        render_to_string_async(&no_fb, &HashMap::new(), ctx).await.unwrap(),
-        render_to_string_async(&empty_fb, &HashMap::new(), ctx).await.unwrap(),
-        render_to_string_async(&inline_fb, &HashMap::new(), ctx).await.unwrap()
-      ),
-      (expected_default.clone(), expected_default.clone(), "<main><em>local</em></main>".into())
+    let (r_no, r_empty, r_inline) = (
+      render_to_string_async(&no_fb, &HashMap::new(), ctx).await.unwrap(),
+      render_to_string_async(&empty_fb, &HashMap::new(), ctx).await.unwrap(),
+      render_to_string_async(&inline_fb, &HashMap::new(), ctx).await.unwrap(),
     );
+    assert_eq!(r_no, r_empty);
+    assert!(r_no.starts_with("<main><section role=\"alert\" data-cordis-error-digest=\"") && r_no.ends_with("\"><p>This section is temporarily unavailable.</p></section></main>"), "{r_no}");
+    assert_eq!(r_inline, "<main><em>local</em></main>");
   }
+  let expected_exposed = format!("<main>{}</main>", cordis_ssr::FALLBACK);
+  let exposed_ctx = RenderContext::new()
+    .with_options(cordis_ssr::RenderOptions::default().with_error_redaction(cordis_ssr::ErrorRedaction::Expose))
+    .with_async_slot("s", || async { Err(TemplateError::Render("slot failed".into())) });
+  assert_eq!(render_to_string_async(&no_fb, &HashMap::new(), &exposed_ctx).await.unwrap(), expected_exposed);
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@ use super::super::{is_ascii_ws, is_tag_name_byte, step_tag_attr_state};
 use crate::{
   escape::{first_mask_offset, has_zero_byte},
   html::TemplateChunkFlags,
-  sanitize::TagFlags,
+  sanitize::{TagFlag, TagFlags},
 };
 use memchr::memchr;
 
@@ -73,8 +73,8 @@ impl CleanHtmlValidator {
     self.state = state;
   }
   #[inline(always)]
-  pub const fn finish(self) -> TemplateChunkFlags {
-    if self.clean && self.state.is_root_data() { TemplateChunkFlags::CLEAN } else { TemplateChunkFlags::EMPTY }
+  pub fn finish(self) -> TemplateChunkFlags {
+    TemplateChunkFlags::from(self.clean && self.state.is_root_data())
   }
 }
 
@@ -190,7 +190,7 @@ pub fn scan_clean_html_chunk(s: &str, state: &mut CleanHtmlScanState) -> bool {
         c if c.is_ascii_alphabetic() => {
           let start = i;
           i = scan_tag_name_end(b, i + 1);
-          if TagFlags::classify(&s[start..i]).has(TagFlags::SPECIAL_TMPL) {
+          if TagFlags::from(&s[start..i]).has(TagFlag::SpecialTmpl) {
             return false;
           }
           if b.get(i) == Some(&b'>') {

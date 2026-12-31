@@ -2,10 +2,10 @@ use super::super::{SuspFut, codec_ensure};
 use crate::{
   error::SsrError,
   fragment::decode_postcard,
-  head::{DEFAULT_MAX_HEAD_ELEMENTS, HeadKey},
+  head::{HeadKey, HeadKeySet},
   html::Html,
   http::{is_valid_http_field_value, is_valid_same_origin_link_header},
-  response::{DEFAULT_MAX_HEADER_VALUE_BYTES, DEFAULT_MAX_OUTPUT_BYTES, is_valid_identifier_prefix},
+  response::{DEFAULT_MAX_HEADER_VALUE_BYTES, DEFAULT_MAX_OUTPUT_BYTES, validate_identifier_prefix},
   scan::validate_script_style_nonce_offsets,
 };
 use cordis_integrity::{
@@ -171,12 +171,8 @@ impl PostponedState {
     codec_ensure(self.emitted_bytes == self.prelude.len(), "invalid emitted_bytes in postponed state")?;
     codec_ensure(self.next_id == self.slots.len() as u64, "invalid next_id in postponed state")?;
     if FULL {
-      codec_ensure(self.identifier_prefix.is_empty() || is_valid_identifier_prefix(&self.identifier_prefix), "invalid identifier_prefix in postponed state")?;
-      codec_ensure(self.head_keys.len() <= DEFAULT_MAX_HEAD_ELEMENTS, "head_keys limit exceeded in postponed state")?;
-      let mut seen_head_keys: HashSet<&HeadKey> = HashSet::with_capacity(self.head_keys.len());
-      for key in &self.head_keys {
-        codec_ensure(key.is_normalized() && seen_head_keys.insert(key), "invalid or duplicate head_key in postponed state")?;
-      }
+      codec_ensure(self.identifier_prefix.is_empty() || validate_identifier_prefix(Some(&self.identifier_prefix)).is_ok(), "invalid identifier_prefix in postponed state")?;
+      codec_ensure(HeadKeySet::try_from(self.head_keys.as_slice()).is_ok(), "invalid or duplicate head_key in postponed state")?;
       codec_ensure(validate_script_style_nonce_offsets(&self.prelude, &self.nonce_offsets), "invalid nonce offset in postponed state")?;
     } else {
       validate_nonce_offset_bounds(&self.prelude, &self.nonce_offsets, "invalid nonce offset in postponed state")?;

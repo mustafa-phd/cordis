@@ -1,22 +1,26 @@
 mod evict;
 mod path;
 mod resolved;
+#[cfg(not(target_arch = "wasm32"))]
+mod watcher;
 
+use self::path::normalize_path_cow;
 #[cfg(not(target_arch = "wasm32"))]
 use self::resolved::DirIndex;
+#[cfg(not(target_arch = "wasm32"))]
+pub use self::watcher::{InvalidationListener, TemplateWatchEviction, TemplateWatchInvalidation, TemplateWatchOptions, TemplateWatcher, is_template_path};
 use self::{
   evict::WaitingDeps,
   path::{record_hash_path, resolve_import_path, resolve_rel_path},
   resolved::{EMPTY_COMPONENTS, map_remove_if_empty, path_shard_idx, push_inline_unique},
 };
 pub(crate) use self::{
-  path::{check_confined_rel, normalize_path, normalize_path_cow},
+  path::{normalize_path, resolve_scoped_path},
   resolved::{ResolvedCache, ResolvedEntry, ResolvedGraph, ResolvedPlan, ScopeMap, ScopedComponents},
 };
 use crate::{
-  compiler::TemplateCompiler,
   error::TemplateError,
-  ir::{CompiledTemplate, ComponentLibrary, PropSchema, compute_template_hash},
+  ir::{CompiledTemplate, ComponentLibrary, PropSchema, TemplateCompiler, compute_template_hash},
 };
 use cordis_core::{FastBuildHasher, FastMap, FastSet, lock};
 use cordis_integrity::{Blake3Hash, IntegrityLedger};
@@ -33,7 +37,7 @@ use std::{
 };
 
 pub const DEFAULT_MAX_ARTIFACTS: usize = 1024;
-pub(crate) const DEFAULT_MAX_SCOPED_PER_SHARD: usize = 256;
+const DEFAULT_MAX_SCOPED_PER_SHARD: usize = 256;
 const MAX_CLOCK_SECOND_CHANCES: usize = 8;
 const RESOLVED_SHARDS: usize = 64;
 
@@ -196,7 +200,9 @@ impl TemplateCache {
     compiler: TemplateCompiler, state: &mut S, path: &Path, source: &str, lookup: impl FnOnce(&S, &Path, Blake3Hash) -> Result<Option<Arc<CompiledTemplate>>, CacheUpdateOutcome>,
     commit: impl FnOnce(&mut S, &Path, Blake3Hash, Arc<CompiledTemplate>) -> CacheUpdateOutcome,
   ) -> Result<CacheUpdateOutcome, TemplateError> {
-    compiler.check_source_size(source)?;
+    if source.len() > compiler.max_source_bytes {
+      return Err(TemplateError::parse(format!("template source size ({} bytes) exceeds maximum limit ({} bytes)", source.len(), compiler.max_source_bytes), crate::error::SourceSpan::new(1, 1, 0)));
+    }
     let (norm, hash) = (normalize_path_cow(path), compute_template_hash(source, &PropSchema::new()));
     let tpl = match lookup(state, &norm, hash) {
       Err(unchanged) => return Ok(unchanged),
@@ -454,9 +460,9 @@ impl TemplateCache {
       && rtpl.imports.is_empty()
     {
       let scoped = Arc::new(ScopedComponents::from_parts(Some(Arc::clone(rpath)), Some(rtpl.hash), FastMap::default(), FastMap::default(), FastMap::default()));
-      return Ok((ResolvedGraph::new(Arc::clone(&EMPTY_COMPONENTS), scoped), rtpl.summary_flags().has_host));
+      return Ok((ResolvedGraph::new(Arc::clone(&EMPTY_COMPONENTS), scoped), rtpl.exec_meta().1.has_host));
     }
-    let (has_root, mut has_host, mut seen, mut queue) = (root.is_some(), root.as_ref().is_some_and(|(_, _, t)| t.summary_flags().has_host), FastSet::default(), VecDeque::new());
+    let (has_root, mut has_host, mut seen, mut queue) = (root.is_some(), root.as_ref().is_some_and(|(_, _, t)| t.exec_meta().1.has_host), FastSet::default(), VecDeque::new());
     let cap = root.as_ref().map_or(self.entries.len(), |(_, _, t)| t.imports.len() + 1);
     let (mut by_path, mut hash_to_path) =
       (FastMap::with_capacity_and_hasher(if has_root { 1 } else { cap }, FastBuildHasher::default()), FastMap::with_capacity_and_hasher(cap, FastBuildHasher::default()));
@@ -480,7 +486,7 @@ impl TemplateCache {
         let Some((dep_id, dep_path, dep_tpl)) = resolve_import_path(&cur_path, &imp.path, namespace)?.and_then(|p| self.lookup_node(&p)) else {
           continue;
         };
-        has_host |= skip_id.is_some() && dep_tpl.summary_flags().has_host;
+        has_host |= skip_id.is_some() && dep_tpl.exec_meta().1.has_host;
         let imp_name: Arc<str> = Arc::from(imp.name.as_str());
         skip_id.is_none().then(|| (flat.insert(imp.name.clone(), Arc::clone(&dep_tpl)), flat_paths.insert(Arc::clone(&imp_name), (dep_tpl.hash, Arc::clone(&dep_path)))));
         local.insert(imp_name, (Arc::clone(&dep_path), Arc::clone(&dep_tpl)));

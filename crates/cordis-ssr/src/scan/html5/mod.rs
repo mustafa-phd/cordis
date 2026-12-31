@@ -1,15 +1,13 @@
 mod attr;
 mod clean;
-mod template;
 
 pub use clean::{CleanHtmlScanState, CleanHtmlValidator, scan_clean_html_chunk};
-pub(crate) use template::TemplateScanState;
 
 use super::{
   TagMatch, TagPending, TagScanStop, VecNsScope, foreign_raw_kind, gt_script_esc_u8, html_tag_name_len, is_boundary_byte, is_foreign_font_breakout_attr, is_html_annotation_encoding,
   scan_tag_unquoted_kernel, step_comment, step_script_esc_u8, tail_window,
 };
-use crate::sanitize::TagFlags;
+use crate::sanitize::{TagFlag, TagFlags};
 use attr::{TagAttrTrack, scan_tag_unquoted_tracked};
 use memchr::{memchr, memchr2};
 use std::{borrow::Cow, prelude::v1::*};
@@ -70,6 +68,40 @@ fn push_bytes_str(out: &mut String, bytes: &[u8], escape_lt: bool) {
   }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Html5State {
+  pub in_foreign: bool,
+  pub is_html_data: bool,
+  pub is_root_data: bool,
+  pub needs_text_scan: bool,
+  pub suppresses_nonce: bool,
+  pub blocks_slot_markers: bool,
+  pub in_template: bool,
+}
+impl From<&Html5Scanner> for Html5State {
+  #[inline(always)]
+  fn from(s: &Html5Scanner) -> Self {
+    let suppresses_nonce = s.suppresses_nonce();
+    Self {
+      in_foreign: s.in_foreign(),
+      is_html_data: s.is_html_data(),
+      is_root_data: s.is_root_data(),
+      needs_text_scan: s.needs_text_scan(),
+      suppresses_nonce,
+      blocks_slot_markers: suppresses_nonce || s.noscript_depth > 0,
+      in_template: s.in_template(),
+    }
+  }
+}
+#[must_use]
+pub(crate) struct OpenElementToken(());
+pub(crate) enum Html5Op<'a> {
+  Reset,
+  FeedRaw(&'a str),
+  Open { token: OpenElementToken, tag: &'a str, flags: TagFlags, attrs: &'a [(Cow<'static, str>, Cow<'static, str>)], rendered_tag: &'a str, skip_close: bool },
+  Close { tag: &'a str, flags: TagFlags },
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct Html5Scanner {
   pub(super) scope: VecNsScope,
@@ -85,7 +117,21 @@ pub(crate) struct Html5Scanner {
 }
 impl Html5Scanner {
   #[inline(always)]
-  pub(crate) fn reset(&mut self) {
+  pub(crate) fn begin_element(&mut self, tag: &str, attrs: &[(Cow<'static, str>, Cow<'static, str>)]) -> OpenElementToken {
+    self.check_foreign_breakout(tag, attrs);
+    OpenElementToken(())
+  }
+  #[inline(always)]
+  pub(crate) fn apply(&mut self, op: Html5Op<'_>) {
+    match op {
+      Html5Op::Reset => self.reset(),
+      Html5Op::FeedRaw(s) => self.feed_raw(s),
+      Html5Op::Open { token: OpenElementToken(()), tag, flags, attrs, rendered_tag, skip_close } => self.on_open_element(tag, flags, attrs, rendered_tag, skip_close),
+      Html5Op::Close { tag, flags } => self.on_close_element(tag, flags),
+    }
+  }
+  #[inline(always)]
+  fn reset(&mut self) {
     self.scope.reset();
     self.raw_tag = None;
     self.script_esc = 0;
@@ -96,31 +142,27 @@ impl Html5Scanner {
     self.buf_len = 0;
   }
   #[inline(always)]
-  pub(crate) fn in_foreign(&self) -> bool {
+  pub(super) fn in_foreign(&self) -> bool {
     self.scope.in_foreign()
   }
   #[inline(always)]
-  pub(crate) fn is_html_data(&self) -> bool {
+  fn is_html_data(&self) -> bool {
     self.mode == ScanMode::Data && self.raw_tag.is_none() && !self.in_foreign()
   }
   #[inline(always)]
-  pub(crate) fn is_root_data(&self) -> bool {
+  pub(super) fn is_root_data(&self) -> bool {
     self.buf_len == 0 && self.mode == ScanMode::Data && self.raw_tag.is_none() && self.raw_elem_depth == 0 && self.noscript_depth == 0 && !self.escaped_plaintext && self.scope.is_root()
   }
   #[inline(always)]
-  pub(crate) fn needs_text_scan(&self) -> bool {
+  fn needs_text_scan(&self) -> bool {
     self.buf_len != 0 || self.mode != ScanMode::Data || self.script_esc != 0
   }
   #[inline(always)]
-  pub(crate) fn suppresses_nonce(&self) -> bool {
+  fn suppresses_nonce(&self) -> bool {
     self.mode != ScanMode::Data || self.raw_tag.is_some() || self.raw_elem_depth > 0 || self.scope.suppresses_foreign_raw() || self.escaped_plaintext
   }
   #[inline(always)]
-  pub(crate) fn blocks_slot_markers(&self) -> bool {
-    self.suppresses_nonce() || self.noscript_depth > 0
-  }
-  #[inline(always)]
-  pub(crate) fn in_template(&self) -> bool {
+  fn in_template(&self) -> bool {
     self.scope.in_template()
   }
   fn apply_close_tag(&mut self, tag: &[u8]) -> bool {
@@ -134,7 +176,7 @@ impl Html5Scanner {
     false
   }
   #[inline]
-  pub(crate) fn feed_raw(&mut self, s: &str) {
+  fn feed_raw(&mut self, s: &str) {
     let _ = self.scan_str::<false, false, false, ()>(s, None, |_, _, _, _, _, _| None);
   }
   pub(in crate::scan) fn scan_tags<const SKIP_TEMPLATE: bool, const VISIT_FOREIGN_AND_NOSCRIPT: bool, T>(
@@ -170,7 +212,7 @@ impl Html5Scanner {
     self.buf_len = 0;
   }
   #[inline(always)]
-  pub(crate) fn check_foreign_breakout(&mut self, tag: &str, attrs: &[(Cow<'static, str>, Cow<'static, str>)]) {
+  fn check_foreign_breakout(&mut self, tag: &str, attrs: &[(Cow<'static, str>, Cow<'static, str>)]) {
     if self.buf_len != 0 {
       self.resolve_pending_before_lt();
     }
@@ -184,8 +226,8 @@ impl Html5Scanner {
     }
   }
   #[inline(always)]
-  pub(crate) fn on_open_element(&mut self, tag: &str, flags: TagFlags, attrs: &[(Cow<'static, str>, Cow<'static, str>)], rendered_tag: &str, skip_close: bool) {
-    if self.is_root_data() && !flags.has(TagFlags::SPECIAL_TMPL) {
+  fn on_open_element(&mut self, tag: &str, flags: TagFlags, attrs: &[(Cow<'static, str>, Cow<'static, str>)], rendered_tag: &str, skip_close: bool) {
+    if self.is_root_data() && !flags.has(TagFlag::SpecialTmpl) {
       return;
     }
     self.on_open_element_slow(tag, flags, attrs, rendered_tag, skip_close);
@@ -201,7 +243,7 @@ impl Html5Scanner {
       return;
     }
     if let Some(rt) = self.raw_tag {
-      if !skip_close && flags.has(TagFlags::RAWTEXT_OR_RCDATA) && !flags.has(TagFlags::PLAINTEXT) {
+      if !skip_close && flags.has(TagFlag::RawtextOrRcdata) && !flags.has(TagFlag::Plaintext) {
         self.raw_elem_depth += 1;
       }
       if rt == "script" && self.script_esc > 0 {
@@ -210,7 +252,7 @@ impl Html5Scanner {
       return;
     }
     if self.raw_elem_depth > 0 {
-      if !skip_close && flags.has(TagFlags::RAWTEXT_OR_RCDATA) && !flags.has(TagFlags::PLAINTEXT) {
+      if !skip_close && flags.has(TagFlag::RawtextOrRcdata) && !flags.has(TagFlag::Plaintext) {
         self.raw_elem_depth += 1;
       }
       return;
@@ -226,14 +268,14 @@ impl Html5Scanner {
         return;
       }
     }
-    if flags.has(TagFlags::PLAINTEXT) {
+    if flags.has(TagFlag::Plaintext) {
       (self.raw_tag, self.script_esc) = (Some("plaintext"), 0);
       return;
     }
     if skip_close {
       return;
     }
-    if flags.has(TagFlags::NOSCRIPT) {
+    if flags.has(TagFlag::Noscript) {
       self.noscript_depth += 1;
       return;
     }
@@ -249,8 +291,8 @@ impl Html5Scanner {
     }
   }
   #[inline(always)]
-  pub(crate) fn on_close_element(&mut self, tag: &str, flags: TagFlags) {
-    if self.is_root_data() && self.raw_elem_depth == 0 && !flags.has(TagFlags::SPECIAL_TMPL) {
+  fn on_close_element(&mut self, tag: &str, flags: TagFlags) {
+    if self.is_root_data() && self.raw_elem_depth == 0 && !flags.has(TagFlag::SpecialTmpl) {
       return;
     }
     self.on_close_element_slow(tag, flags);
@@ -267,7 +309,7 @@ impl Html5Scanner {
       self.feed_raw(">");
       return;
     }
-    if self.raw_elem_depth > 0 && flags.has(TagFlags::RAWTEXT_OR_RCDATA) && !flags.has(TagFlags::PLAINTEXT) {
+    if self.raw_elem_depth > 0 && flags.has(TagFlag::RawtextOrRcdata) && !flags.has(TagFlag::Plaintext) {
       self.raw_elem_depth -= 1;
     }
     if let Some(rt) = self.raw_tag {
@@ -733,5 +775,92 @@ impl Html5Scanner {
       o.push_str(&s[copy_start..]);
     }
     None
+  }
+}
+
+#[derive(Default)]
+pub(crate) struct TemplateScanState(Html5Scanner);
+impl std::ops::Deref for TemplateScanState {
+  type Target = Html5Scanner;
+  #[inline(always)]
+  fn deref(&self) -> &Html5Scanner {
+    &self.0
+  }
+}
+impl TemplateScanState {
+  #[inline(always)]
+  pub(crate) fn emit_direct(&mut self, out: &mut String, scratch: &mut String, elem: Option<(&str, TagFlags, bool)>, plain_text: bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool {
+    if self.0.buf_len != 0 {
+      self.0.flush_non_empty(Some(out));
+    }
+    let track_raw_elem = elem.filter(|&(_, flags, _)| flags.has(TagFlag::RawtextOrRcdata) && !flags.has(TagFlag::Plaintext));
+    if let Some((_, _, false)) = track_raw_elem {
+      self.0.raw_elem_depth = self.0.raw_elem_depth.saturating_sub(1);
+    }
+    let direct = match elem {
+      Some((tag, flags, is_open)) => self.try_direct_element(tag, flags, is_open),
+      None if plain_text => self.0.mode == ScanMode::Data && self.0.script_esc == 0,
+      None => self.0.mode == ScanMode::Data && self.0.raw_tag.is_none() && self.0.scope.ns.is_root(),
+    };
+    if direct {
+      return write_fn(out, 0);
+    }
+    scratch.clear();
+    if !write_fn(scratch, out.len()) {
+      return false;
+    }
+    let inc_raw = matches!(track_raw_elem, Some((_, _, true))) && (self.0.raw_elem_depth > 0 || !self.0.in_foreign());
+    self.push_raw(scratch, out);
+    if inc_raw {
+      self.0.raw_elem_depth += 1;
+    }
+    true
+  }
+  #[inline(always)]
+  fn try_direct_element(&mut self, tag: &str, flags: TagFlags, is_open: bool) -> bool {
+    if self.0.mode != ScanMode::Data || self.0.raw_tag.is_some() {
+      return false;
+    }
+    if self.0.scope.ns.is_root() {
+      if !flags.has(TagFlag::SpecialTmpl) {
+        return true;
+      }
+      if self.0.noscript_depth == 0 && flags.has(TagFlag::Template) {
+        return if is_open {
+          self.0.scope.tmpl_ns.push((0, 0));
+          true
+        } else {
+          self.0.scope.tmpl_ns.pop().is_some()
+        };
+      }
+      return is_open && tag.eq_ignore_ascii_case("svg") && {
+        self.0.scope.ns.push(0);
+        true
+      };
+    }
+    if !is_open && self.0.scope.in_foreign() && tag.eq_ignore_ascii_case("svg") {
+      self.0.scope.ns.pop(0);
+      self.0.scope.prune_foreign();
+      return true;
+    }
+    !flags.has(TagFlag::SpecialTmpl) && self.0.scope.ns.classify_tag(is_open, tag.as_bytes(), true) == TagMatch::None
+  }
+  fn push_raw(&mut self, s: &str, out: &mut String) {
+    let _ = self.0.scan_str::<true, false, false, ()>(s, Some(out), |_, _, _, _, _, _| None);
+  }
+  #[inline(always)]
+  pub(crate) fn push<'a>(&mut self, chunk: Option<(Cow<'a, str>, crate::html::TemplateChunkFlags)>, out: &mut String) {
+    let Some((s, flags)) = chunk else {
+      self.0.finish_template(out);
+      return;
+    };
+    if flags.is_clean() && self.0.is_root_data() {
+      match s {
+        Cow::Owned(owned) if out.is_empty() => *out = owned,
+        other => out.push_str(&other),
+      }
+      return;
+    }
+    self.push_raw(&s, out);
   }
 }

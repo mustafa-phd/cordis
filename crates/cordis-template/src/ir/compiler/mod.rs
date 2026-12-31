@@ -1,10 +1,14 @@
 mod attrs;
+mod expr;
 mod tags;
 
-use self::attrs::NoncePlan;
+pub use self::expr::compile_expression;
+use self::{
+  attrs::NoncePlan,
+  expr::{ScopeTable, compile_expr_into, compile_frontmatter_into, trim_with_lead},
+};
 use crate::{
   error::{SourceSpan, TemplateError},
-  expr::{ScopeTable, compile_expr_into, compile_frontmatter_into, trim_with_lead},
   ir::{CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, ExprId, ExprNode, IrOp, MAX_EXEC_BUILD_DEPTH, PropSchema, VmLimits, compute_template_hash},
 };
 use cordis_integrity::Blake3Hash;
@@ -57,7 +61,7 @@ impl TemplateCompiler {
     let hash = compute_template_hash(source, &prop_schema);
     self.compile_with_props_and_hash(source, prop_schema, hash)
   }
-  pub(crate) fn check_source_size(&self, source: &str) -> Result<(), TemplateError> {
+  fn check_source_size(&self, source: &str) -> Result<(), TemplateError> {
     (source.len() <= self.max_source_bytes)
       .then_some(())
       .ok_or_else(|| TemplateError::parse(format!("template source size ({} bytes) exceeds maximum limit ({} bytes)", source.len(), self.max_source_bytes), SourceSpan::new(1, 1, 0)))

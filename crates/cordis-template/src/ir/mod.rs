@@ -1,6 +1,8 @@
 mod build;
+mod compiler;
 mod validate;
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
+pub use compiler::{TemplateCompiler, compile_expression};
 use cordis_integrity::{
   Blake3Hash, Blake3Hasher,
   codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits, encode_postcard},
@@ -12,7 +14,7 @@ use std::{
   collections::{BTreeMap, HashMap, HashSet},
   sync::Arc,
 };
-pub(crate) const DEFAULT_SLOT: &str = "default";
+pub(super) const DEFAULT_SLOT: &str = "default";
 const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v6\0";
 pub(crate) const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
@@ -26,10 +28,10 @@ type OpRange = (u32, u32);
 type WriteCtx = Option<EscapeContext>;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct InlineSummary {
-  pub(crate) has_host: bool,
-  pub(crate) has_loop: bool,
-  pub(crate) has_comp: bool,
-  pub(crate) op_count: usize,
+  pub has_host: bool,
+  pub has_loop: bool,
+  pub has_comp: bool,
+  pub op_count: usize,
 }
 #[inline(always)]
 fn check_max(cond: bool, msg: impl FnOnce() -> String) -> Result<(), TemplateError> {
@@ -53,7 +55,7 @@ pub type PropSchema = BTreeMap<String, Option<TemplateValue>>;
 pub type ComponentLibrary = HashMap<String, Arc<CompiledTemplate>>;
 type HostSliceFn = Arc<dyn Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync>;
 type HostRefFn = Arc<dyn Fn(&[&TemplateValue]) -> Result<TemplateValue, String> + Send + Sync>;
-pub(crate) type HostPostcardFn = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
+type HostPostcardFn = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
 #[derive(Clone)]
 pub enum HostEntry {
   Slice(HostSliceFn),
@@ -118,9 +120,9 @@ pub enum ExprNode {
   CspNonce,
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Frontmatter {
-  pub(crate) imports: Vec<TemplateImport>,
-  pub(crate) bindings: Vec<(u32, ExprId, SourceSpan)>,
+pub(super) struct Frontmatter {
+  pub imports: Vec<TemplateImport>,
+  pub bindings: Vec<(u32, ExprId, SourceSpan)>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EscapeContext {
@@ -137,22 +139,25 @@ pub enum SanitizedAttrKind {
   Srcset,
   Style,
 }
+impl TryFrom<EscapeContext> for SanitizedAttrKind {
+  type Error = ();
+  #[inline]
+  fn try_from(ctx: EscapeContext) -> Result<Self, ()> {
+    match ctx {
+      EscapeContext::UrlAttr => Ok(Self::Url),
+      EscapeContext::SrcsetAttr => Ok(Self::Srcset),
+      EscapeContext::StyleAttr => Ok(Self::Style),
+      _ => Err(()),
+    }
+  }
+}
 impl SanitizedAttrKind {
   #[inline]
-  pub(crate) const fn from_attr_kind(kind: cordis_ssr::AttrKind) -> Option<(Self, EscapeContext)> {
+  pub(super) const fn from_attr_kind(kind: cordis_ssr::AttrKind) -> Option<(Self, EscapeContext)> {
     match kind {
       cordis_ssr::AttrKind::Url => Some((Self::Url, EscapeContext::UrlAttr)),
       cordis_ssr::AttrKind::Srcset => Some((Self::Srcset, EscapeContext::SrcsetAttr)),
       cordis_ssr::AttrKind::Style => Some((Self::Style, EscapeContext::StyleAttr)),
-      _ => None,
-    }
-  }
-  #[inline]
-  pub(crate) const fn from_escape_context(ctx: EscapeContext) -> Option<Self> {
-    match ctx {
-      EscapeContext::UrlAttr => Some(Self::Url),
-      EscapeContext::SrcsetAttr => Some(Self::Srcset),
-      EscapeContext::StyleAttr => Some(Self::Style),
       _ => None,
     }
   }
@@ -165,17 +170,17 @@ impl SanitizedAttrKind {
     }
   }
   #[inline]
-  pub(crate) fn write_escaped(self, val: &str, out: &mut String) {
+  pub(super) fn write_escaped(self, val: &str, out: &mut String) {
     let _ = self.visit(val, &mut |seg| (cordis_ssr::write_escaped_attr(seg, out), Ok::<(), std::convert::Infallible>(())).1);
   }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) enum PropArg {
+pub(super) enum PropArg {
   Static(TemplateValue),
   Expr { expr: ExprId, span: SourceSpan },
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) enum IrOp {
+pub(super) enum IrOp {
   StaticHtml(String),
   TextExpr { expr: ExprId, span: SourceSpan, context: EscapeContext },
   RawExpr { expr: ExprId, span: SourceSpan },
@@ -304,7 +309,7 @@ pub(super) fn compute_component_prop_meta(pool: &str, props: &[(StrSpan, FastPro
   (has_dup_props, has_props_key, prop_order)
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ExprProg {
+struct ExprProg {
   pub range: OpRange,
   pub static_fuel: u32,
   pub max_depth: u16,
@@ -342,62 +347,83 @@ pub(crate) struct GuardedExec {
   pub target: GuardedTarget,
   pub span: u32,
 }
-#[derive(Clone, Copy)]
-pub(crate) struct ExprProgView<'a> {
-  pub instrs: &'a [ExprInstr],
-  pub static_fuel: u32,
-  pub max_depth: u16,
-  pub max_stack: u16,
-}
 type SlotExec = (Option<StrSpan>, OpRange);
+#[derive(Clone, Copy)]
+pub(crate) struct ExecProgramView<'a> {
+  pub prop_names: &'a [StrSpan],
+  pub consts: &'a [TemplateValue],
+  pub ops: &'a [ExecOp],
+  pub fm_bindings: &'a [(u32, u32, u32)],
+  pub root_range: OpRange,
+  pub root_batch: BlockBatch,
+  pub max_slots: u32,
+  pub single_use_slots: bool,
+  pub ternaries: &'a [TernaryFieldExec],
+  pub batches: &'a [(OpRange, BlockBatch)],
+  pub conds: &'a [CondExec],
+  pub loops: &'a [LoopExec],
+  pub sanitized: &'a [SanitizedExec],
+  pub guarded: &'a [GuardedExec],
+  pub slots: &'a [SlotExec],
+  pub components: &'a [ComponentExec],
+}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ExecProgram {
   pool: String,
-  pub prop_names: Vec<StrSpan>,
+  prop_names: Vec<StrSpan>,
   consts: Vec<TemplateValue>,
   spans: Vec<SourceSpan>,
   ops: Vec<ExecOp>,
   expr_instrs: Vec<ExprInstr>,
   expr_progs: Vec<ExprProg>,
-  pub fm_bindings: Vec<(u32, u32, u32)>,
-  pub root_range: OpRange,
-  pub root_batch: BlockBatch,
-  pub max_slots: u32,
-  pub single_use_slots: bool,
-  pub ternaries: Vec<TernaryFieldExec>,
-  pub batches: Vec<(OpRange, BlockBatch)>,
-  pub conds: Vec<CondExec>,
-  pub loops: Vec<LoopExec>,
-  pub sanitized: Vec<SanitizedExec>,
-  pub guarded: Vec<GuardedExec>,
-  pub slots: Vec<SlotExec>,
-  pub components: Vec<ComponentExec>,
+  fm_bindings: Vec<(u32, u32, u32)>,
+  root_range: OpRange,
+  root_batch: BlockBatch,
+  max_slots: u32,
+  single_use_slots: bool,
+  ternaries: Vec<TernaryFieldExec>,
+  batches: Vec<(OpRange, BlockBatch)>,
+  conds: Vec<CondExec>,
+  loops: Vec<LoopExec>,
+  sanitized: Vec<SanitizedExec>,
+  guarded: Vec<GuardedExec>,
+  slots: Vec<SlotExec>,
+  components: Vec<ComponentExec>,
 }
 impl ExecProgram {
+  #[inline(always)]
+  pub(crate) fn view(&self) -> ExecProgramView<'_> {
+    ExecProgramView {
+      prop_names: &self.prop_names,
+      consts: &self.consts,
+      ops: &self.ops,
+      fm_bindings: &self.fm_bindings,
+      root_range: self.root_range,
+      root_batch: self.root_batch,
+      max_slots: self.max_slots,
+      single_use_slots: self.single_use_slots,
+      ternaries: &self.ternaries,
+      batches: &self.batches,
+      conds: &self.conds,
+      loops: &self.loops,
+      sanitized: &self.sanitized,
+      guarded: &self.guarded,
+      slots: &self.slots,
+      components: &self.components,
+    }
+  }
   #[inline(always)]
   pub(crate) fn pool_str(&self, (off, len): StrSpan) -> &str {
     &self.pool[off as usize..off as usize + len as usize]
   }
   #[inline]
-  pub(crate) fn prop_name(&self, prop_id: u32) -> &str {
-    self.pool_str(self.prop_names[prop_id as usize])
-  }
-  #[inline]
-  pub(crate) fn const_val(&self, idx: u32) -> &TemplateValue {
-    &self.consts[idx as usize]
-  }
-  #[inline]
   pub(crate) fn span(&self, idx: u32) -> SourceSpan {
     if idx == 0 { SourceSpan::default() } else { self.spans.get(idx as usize - 1).copied().unwrap_or_default() }
   }
-  #[inline(always)]
-  pub(crate) fn ops_slice(&self, (start, end): OpRange) -> &[ExecOp] {
-    &self.ops[start as usize..end as usize]
-  }
   #[inline]
-  pub(crate) fn expr_prog(&self, idx: u32) -> ExprProgView<'_> {
+  pub(crate) fn expr_prog(&self, idx: u32) -> (&[ExprInstr], u32, u16, u16) {
     let ep = self.expr_progs[idx as usize];
-    ExprProgView { instrs: &self.expr_instrs[ep.range.0 as usize..ep.range.1 as usize], static_fuel: ep.static_fuel, max_depth: ep.max_depth, max_stack: ep.max_stack }
+    (&self.expr_instrs[ep.range.0 as usize..ep.range.1 as usize], ep.static_fuel, ep.max_depth, ep.max_stack)
   }
   pub(crate) fn fill_call_maps(&self, comp: &ComponentExec, callee: &Self, pbuf: &mut [u8], sbuf: &mut [u8]) -> (u8, u8) {
     fn fill_map<'a, S, T>(src: &'a [S], dst: &'a [T], out: &mut [u8], src_key: impl Fn(&'a S) -> &'a str, dst_key: impl Fn(&'a T) -> &'a str) -> u8 {
@@ -460,7 +486,7 @@ pub struct CompiledTemplate {
   chunk_flags: TemplateChunkFlags,
 }
 impl CompiledTemplate {
-  pub(crate) fn from_compiled(
+  pub(super) fn from_compiled(
     hash: Blake3Hash, frontmatter: Option<&Frontmatter>, prop_schema: PropSchema, imports: Vec<TemplateImport>, exprs: &[ExprNode], fm_slots: u32, ops: &[IrOp],
   ) -> Result<Self, TemplateError> {
     let est_pool = ops.iter().fold(64usize, |acc, op| if let IrOp::StaticHtml(s) = op { acc.saturating_add(s.len()) } else { acc.saturating_add(32) });
@@ -471,21 +497,9 @@ impl CompiledTemplate {
   pub fn op_count(&self) -> usize {
     self.exec.ops.len()
   }
-  #[inline]
-  pub(crate) fn summary_flags(&self) -> InlineSummary {
-    self.inline_summary
-  }
-  #[inline]
-  pub(crate) fn chunk_flags(&self) -> TemplateChunkFlags {
-    self.chunk_flags
-  }
-  #[inline]
-  pub(crate) fn exec_program(&self) -> &ExecProgram {
-    self.exec.as_ref()
-  }
-  #[inline]
-  pub(crate) fn exec_program_arc(&self) -> Arc<ExecProgram> {
-    Arc::clone(&self.exec)
+  #[inline(always)]
+  pub(crate) fn exec_meta(&self) -> (&Arc<ExecProgram>, InlineSummary, TemplateChunkFlags) {
+    (&self.exec, self.inline_summary, self.chunk_flags)
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
     encode_postcard(self).map_err(|e| TemplateError::Codec(e.to_string()))

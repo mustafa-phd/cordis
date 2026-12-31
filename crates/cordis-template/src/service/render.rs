@@ -1,11 +1,14 @@
+mod eval;
+
+pub use self::eval::VmBudget;
+use self::eval::{EvalCtx, PendingSource, Seg, SegBuf, check_max_output_with_opts, check_not_cancelled, check_ready, eval_root, eval_to_chunk, notify_ssr_err, resolve_eval_nonce};
 use crate::{
-  cache::{ResolvedPlan, ScopedComponents},
+  cache::{ResolvedEntry, ResolvedPlan, ScopedComponents},
   error::{TemplateError, VmErrorKind},
-  eval::{EvalCtx, PendingSource, Seg, SegBuf, check_max_output_with_opts, check_not_cancelled, check_ready, eval_root, eval_to_chunk, notify_ssr_err, resolve_eval_nonce},
   ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, HostRegistry, VmLimits},
 };
 use cordis_ssr::{
-  __internal::CleanHtmlValidator, AbortSignal, ErrorMode, FALLBACK, Html, HtmlStream, NoncePolicy, PageInfo, RenderHead, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue, fragment, h, raw,
+  __internal::CleanHtmlValidator, AbortSignal, ErrorMode, Html, HtmlStream, NoncePolicy, PageInfo, RenderHead, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue, fragment, h, raw,
   render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback, typed_chunk,
 };
 use futures_util::{
@@ -99,7 +102,7 @@ impl RenderContext {
   pub fn set_slot_resolver(&mut self, resolver: Option<TemplateSlotResolverService>) {
     self.slot_resolver = resolver;
   }
-  pub(crate) fn from_resolved(
+  pub(super) fn from_resolved(
     components: Arc<ComponentLibrary>, hosts: Arc<HostRegistry>, scoped_hosts: Option<Arc<HostRegistry>>, limits: VmLimits, options: RenderOptions, scoped_components: Option<Arc<ScopedComponents>>,
     resolved_plan: Option<Arc<ResolvedPlan>>,
   ) -> Self {
@@ -108,7 +111,7 @@ impl RenderContext {
     Self { components, hosts, limits, options, max_component_depth, async_slots, slot_resolver, scoped_components, scoped_hosts, resolved_plan, base_components, cancel }
   }
   #[inline(always)]
-  pub(crate) fn eval_ctx(&self) -> Result<EvalCtx<'_>, TemplateError> {
+  fn eval_ctx(&self) -> Result<EvalCtx<'_>, TemplateError> {
     let over = self.base_components.as_ref().is_some_and(|b| !Arc::ptr_eq(b, &self.components));
     let (components, hosts, scoped_hosts, limits, max_component_depth, max_output_bytes) =
       (&*self.components, &*self.hosts, self.scoped_hosts.as_deref(), self.limits, self.max_component_depth, self.options.max_output_bytes);
@@ -160,11 +163,11 @@ impl TemplateStream {
   fn from_inner(inner: Option<StreamInner>, cancel: Option<Arc<AtomicBool>>, slot_cancelled: Option<Arc<AtomicBool>>) -> Self {
     Self { inner, cancel, slot_cancelled, permit: StreamPermit::default() }
   }
-  pub(crate) fn new(inner: HtmlStream, cancel: Option<Arc<AtomicBool>>, slot_cancelled: Option<Arc<AtomicBool>>) -> Self {
+  pub(super) fn new(inner: HtmlStream, cancel: Option<Arc<AtomicBool>>, slot_cancelled: Option<Arc<AtomicBool>>) -> Self {
     Self::from_inner(Some(StreamInner::Ssr(inner)), cancel, slot_cancelled)
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn with_permit(mut self, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+  pub(super) fn with_permit(mut self, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
     (self.permit = Some(permit), self).1
   }
   fn finish(&mut self, item: Option<Result<String, TemplateError>>) -> Poll<Option<Result<String, TemplateError>>> {
@@ -191,7 +194,43 @@ impl Stream for TemplateStream {
     }
   }
 }
-pub(crate) fn map_ssr_err(e: SsrError) -> TemplateError {
+pub(super) struct EvalSegments(SegBuf);
+pub(super) fn eval_entry_to_chunk(
+  entry: &ResolvedEntry, (hosts, scoped_hosts): (&HostRegistry, Option<&HostRegistry>), props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>,
+  opts: &RenderOptions, nonce: Option<&str>,
+) -> Result<(String, TemplateChunkFlags), TemplateError> {
+  let ctx = EvalCtx {
+    components: &entry.graph.components,
+    hosts,
+    scoped_hosts,
+    limits,
+    max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
+    max_output_bytes: opts.max_output_bytes,
+    async_slots: None,
+    slot_resolver: None,
+    scoped_components: Some(&entry.graph.scoped),
+    resolved_plan: entry.exec_hints().0.map(Arc::as_ref),
+    components_overridden: false,
+    cancel,
+    abort: None,
+    nonce,
+    require_nonce: false,
+  };
+  eval_to_chunk(&entry.tpl, props, &ctx, opts)
+}
+pub(super) fn eval_ctx_segments(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, rc: &RenderContext, allow_async: bool) -> Result<EvalSegments, TemplateError> {
+  eval_root(tpl, props, &rc.eval_ctx()?, allow_async).map(EvalSegments)
+}
+pub(super) fn check_render_ready(cancel: Option<&Arc<AtomicBool>>, opts: Option<&RenderOptions>) -> Result<(), TemplateError> {
+  match opts {
+    Some(o) => check_ready(cancel, o),
+    None => check_not_cancelled(cancel),
+  }
+}
+pub(super) fn notify_render_err(opts: &RenderOptions, err: &SsrError) -> TemplateError {
+  notify_ssr_err(opts, err)
+}
+pub(super) fn map_ssr_err(e: SsrError) -> TemplateError {
   if let Some(err) = e.downcast_source::<TemplateError>() {
     return err.clone();
   }
@@ -201,14 +240,14 @@ pub(crate) fn map_ssr_err(e: SsrError) -> TemplateError {
     o => TemplateError::Render(o.to_string()),
   }
 }
-pub(crate) fn render_raw_via_ssr_sync(html: String, flags: TemplateChunkFlags, opts: &RenderOptions) -> Result<String, TemplateError> {
+pub(super) fn render_raw_via_ssr_sync(html: String, flags: TemplateChunkFlags, opts: &RenderOptions) -> Result<String, TemplateError> {
   let node = if html.is_empty() { Html::Empty } else { typed_chunk(html, flags) };
   futures_util::FutureExt::now_or_never(render_to_string_with_options(node, opts))
     .ok_or_else(|| TemplateError::Render("synchronous SSR render unexpectedly yielded pending".into()))?
     .map_err(map_ssr_err)
 }
 #[inline(always)]
-pub(crate) fn can_bypass_ssr(opts: &RenderOptions, emit_bootstrap: bool) -> bool {
+pub(super) fn can_bypass_ssr(opts: &RenderOptions, emit_bootstrap: bool) -> bool {
   !(emit_bootstrap && opts.has_bootstrap()) && opts.abort_signal.is_none() && opts.on_shell_ready.is_none() && opts.on_all_ready.is_none()
 }
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
@@ -229,7 +268,7 @@ pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateVal
   let html = seg_buf_to_ssr_html(seg_buf, ctx.cancel.as_ref(), true, Some(&slot_cancelled));
   Ok(TemplateStream::new(render_stream_with_options(html, ctx.options.clone()), ctx.cancel.clone(), Some(slot_cancelled)))
 }
-pub(crate) async fn await_cancellable<T>(fut: impl Future<Output = Result<T, SsrError>>, cancel: Option<&Arc<AtomicBool>>, slot_cancelled: Option<&Arc<AtomicBool>>) -> Result<T, TemplateError> {
+pub(super) async fn await_cancellable<T>(fut: impl Future<Output = Result<T, SsrError>>, cancel: Option<&Arc<AtomicBool>>, slot_cancelled: Option<&Arc<AtomicBool>>) -> Result<T, TemplateError> {
   let mut fut = std::pin::pin!(fut);
   std::future::poll_fn(|cx| match poll_cancellable(cancel, slot_cancelled, || fut.as_mut().poll(cx)) {
     Err(err) => Poll::Ready(Err(err)),
@@ -265,15 +304,14 @@ async fn resolve_one_flat_pending(src: PendingSource, fb_str: &str, cancel: Opti
         return Err(e.clone());
       }
       let ssr_err = match &err {
-        SsrError::Timeout(_) => SsrError::Timeout("suspense boundary timed out".into()),
-        SsrError::Deferred(_) => err.clone(),
+        SsrError::Timeout(_) | SsrError::Deferred(_) => err.clone(),
         other => SsrError::from(other.to_string()),
       };
-      opts.notify_error(&ssr_err);
+      let digest = opts.notify_error_with_digest(&ssr_err);
       if opts.error_mode == ErrorMode::Strict {
         return Err(map_ssr_err(err));
       }
-      Ok(if !fb_str.is_empty() { fb_str.to_owned() } else { opts.error_fallback.as_ref().map_or_else(|| FALLBACK.to_owned(), |f| f(&ssr_err)) })
+      Ok(if !fb_str.is_empty() { fb_str.to_owned() } else { opts.fallback_html_for_error(&ssr_err, digest.as_deref()).into_owned() })
     }
   }
 }
@@ -281,7 +319,10 @@ async fn resolve_async_segments(seg_buf: SegBuf, ctx: &RenderContext) -> Result<
   resolve_async_segments_inner(seg_buf, ctx, true).await.map(|(html, _)| html)
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn resolve_async_segments_body(seg_buf: SegBuf, ctx: &RenderContext) -> Result<(String, TemplateChunkFlags), TemplateError> {
+pub(super) async fn resolve_async_segments_body(seg_buf: EvalSegments, ctx: &RenderContext) -> Result<(String, TemplateChunkFlags), TemplateError> {
+  resolve_async_segments_body_inner(seg_buf.0, ctx).await
+}
+async fn resolve_async_segments_body_inner(seg_buf: SegBuf, ctx: &RenderContext) -> Result<(String, TemplateChunkFlags), TemplateError> {
   resolve_async_segments_inner(seg_buf, ctx, false).await
 }
 #[inline]
@@ -365,7 +406,7 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
   Ok((rendered, TemplateChunkFlags::EMPTY))
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn finish_html_with_head(html: String, flags: TemplateChunkFlags, nodes: Vec<Html>, opts: &RenderOptions, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
+pub(super) async fn finish_html_with_head(html: String, flags: TemplateChunkFlags, nodes: Vec<Html>, opts: &RenderOptions, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
   check_not_cancelled(cancel)?;
   if nodes.is_empty() && can_bypass_ssr(opts, true) {
     return Ok(html);
@@ -378,7 +419,7 @@ pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<Stri
   check_ready(ctx.cancel.as_ref(), &ctx.options)?;
   resolve_async_segments(eval_root(tpl, props, &ctx.eval_ctx()?, true)?, ctx).await
 }
-pub(crate) fn render_to_ssr_html_inner(
+pub(super) fn render_to_ssr_html_inner(
   tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, include_loading: bool, slot_cancelled: Option<&Arc<AtomicBool>>,
 ) -> Result<Html, TemplateError> {
   Ok(seg_buf_to_ssr_html(eval_root(tpl, props, &ctx.eval_ctx()?, true)?, ctx.cancel.as_ref(), include_loading, slot_cancelled))

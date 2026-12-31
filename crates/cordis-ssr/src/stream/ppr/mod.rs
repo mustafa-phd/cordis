@@ -3,13 +3,13 @@ mod state;
 pub use state::{PostponedSlot, PostponedSlots, PostponedState, PprKey, PprKeyRing};
 
 use super::{
-  HtmlStream, PendItem, PendKind, PreparedStream, SWAP_RUNTIME_BODY, SpliceTrack, StreamCore, To, assemble_with_root_attrs_tracked,
+  AttrCollector, HtmlStream, PendItem, PendKind, PreparedStream, SWAP_RUNTIME_BODY, SpliceTrack, StreamCore, To, assemble_with_root_attrs_tracked,
   blocking::resolve_blocking_slice_inner,
   check_aborted, check_max_bytes,
   engine::{EngineMode, StreamEngine},
   find_closing_tail_start_with_head,
   in_order::InOrderMode,
-  limit_err, make_to, notify_prepare_err, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
+  limit_err, make_to, notify_prepare_err, require_script_nonce, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
   walk::{
     HeadShell, HeadState, Seg, TmplSink, WalkBudget, WalkMode, alloc_slot_id, emit_slot_marker, hoist_or_flatten_head, push_island_preload_to_head, push_root_attrs_to_head, segs_bytes,
     walk_body_then_head, walk_with_sink,
@@ -17,9 +17,9 @@ use super::{
 };
 use crate::{
   error::SsrError,
-  head::{AttrCollector, HeadKeySet, LinkHeaderSet},
+  head::{HeadKeySet, LinkHeaderSet},
   html::{Attrs, Html, raw},
-  response::{NoncePolicy, RenderOptions, StreamingMode, require_script_nonce, validate_identifier_prefix},
+  response::{NoncePolicy, RenderOptions, StreamingMode, validate_identifier_prefix},
 };
 use std::{
   borrow::Cow,
@@ -246,7 +246,7 @@ pub async fn prerender_with_options(mut html: Html, opts: &RenderOptions) -> Res
       },
       |_, hoisted| {
         if opts.emit_link_headers {
-          LinkHeaderSet::default().collect(Some(hoisted), &[], &[], |hdr| link_headers.push(hdr));
+          LinkHeaderSet::default().collect(Some(hoisted), &[], &[], &[], |hdr| link_headers.push(hdr));
         }
         Ok(())
       },
@@ -268,7 +268,7 @@ pub async fn prerender_with_options(mut html: Html, opts: &RenderOptions) -> Res
     tail,
     slots,
     nonce_offsets,
-    head_keys: head_keys.to_vec(),
+    head_keys: Vec::from(&head_keys),
     has_island,
     link_headers,
     emitted_bytes,
@@ -398,13 +398,14 @@ impl StreamEngine {
     let nonce_ref = nonce.as_deref();
     let mut core = StreamCore::from_owned(opts, 0, to, id_prefix);
     core.nid = state.next_id;
-    core.head_keys = HeadKeySet::from_vec(state.head_keys.clone());
+    core.head_keys = HeadKeySet::from(state.head_keys.clone());
     if core.opts.emit_link_headers {
-      for hdr in &state.link_headers {
-        if core.emitted_links.insert(hdr.clone()) && core.opts.response.append_validated_link_header(hdr.clone()) {
-          core.link_headers.push(hdr.clone());
+      let (opts_ref, link_headers) = (&core.opts, &mut core.link_headers);
+      core.emitted_links.collect(None, &[], &[], &state.link_headers, |hdr| {
+        if opts_ref.response.append_validated_link_header(hdr.clone()) {
+          link_headers.push(hdr);
         }
-      }
+      });
       core.synthesize_links_with(None);
     }
     let boot = has_boot.then_some(&core.opts);

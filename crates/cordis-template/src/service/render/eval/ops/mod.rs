@@ -13,7 +13,7 @@ use super::{
 use crate::{
   cache::ScopeMap,
   error::{SourceSpan, TemplateError, VmErrorKind},
-  ir::{BlockBatch, CompiledTemplate, DEFAULT_SLOT, ExecOp, ExecProgram, GuardedExec, GuardedTarget, PropSchema},
+  ir::{BlockBatch, CompiledTemplate, ExecOp, ExecProgram, GuardedExec, GuardedTarget, PropSchema},
 };
 use cordis_ssr::{TemplateChunkFlags, TemplateValue};
 use std::{cell::RefCell, path::Path};
@@ -95,12 +95,13 @@ impl<'b, 'a> Eval<'b, 'a> {
   }
   #[inline]
   fn exec_maybe_batched(&mut self, range: (u32, u32), extra_fuel: u64, batch: BlockBatch, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
+    let ops = &frame.prog.view().ops[range.0 as usize..range.1 as usize];
     if batch.straight_line && !self.raw_attr_mode && self.budget.try_commit_batch(extra_fuel + u64::from(batch.static_fuel), batch.static_bytes as usize, usize::from(batch.max_depth)) {
       let mut st = StraightLine { prog: frame.prog, env: frame.env, hosts: self.ctx.host_lookup(), budget: self.budget, buf: &mut out.buf, tag_has_nonce: &mut self.tag_has_nonce };
-      return exec_straight_line(frame.prog.ops_slice(range), &mut st);
+      return exec_straight_line(ops, &mut st);
     }
     (extra_fuel > 0).then(|| self.budget.charge_fuel(extra_fuel, SourceSpan::default())).transpose()?;
-    self.exec_ops(frame.prog.ops_slice(range), frame, out)
+    self.exec_ops(ops, frame, out)
   }
   fn eval_buffered(&mut self, range: (u32, u32), frame: EvalFrame<'_>, sp: SourceSpan, raw_attr: bool, allow_async: bool, bump_depth: bool) -> Result<SegBuf, TemplateError> {
     let mut tmp = std::mem::take(&mut self.scratch);
@@ -109,7 +110,7 @@ impl<'b, 'a> Eval<'b, 'a> {
     tmp.segs.clear();
     let (prev_async, prev_raw) = (std::mem::replace(&mut self.allow_async, allow_async), std::mem::replace(&mut self.raw_attr_mode, raw_attr));
     self.depth += usize::from(bump_depth);
-    let r = self.with_op_depth(sp, |e| e.exec_ops(frame.prog.ops_slice(range), frame, &mut tmp));
+    let r = self.with_op_depth(sp, |e| e.exec_ops(&frame.prog.view().ops[range.0 as usize..range.1 as usize], frame, &mut tmp));
     (self.depth, self.allow_async, self.raw_attr_mode) = (self.depth - usize::from(bump_depth), prev_async, prev_raw);
     r.map(|()| tmp)
   }
@@ -140,43 +141,45 @@ impl<'b, 'a> Eval<'b, 'a> {
     if self.depth > self.ctx.max_component_depth {
       return Err(TemplateError::Render(format!("maximum component nesting depth ({}) exceeded", self.ctx.max_component_depth)));
     }
-    let chunk_flags = tpl.chunk_flags();
+    let chunk_flags = tpl.exec_meta().2;
     out.buf_flags = out.buf_flags.intersect(chunk_flags);
     let prop_schema = (!tpl.prop_schema.is_empty()).then_some(&tpl.prop_schema);
-    if prog.max_slots == 0
-      && prog.fm_bindings.is_empty()
-      && prog.root_batch.straight_line
+    let pv = prog.view();
+    if pv.max_slots == 0
+      && pv.fm_bindings.is_empty()
+      && pv.root_batch.straight_line
       && !self.raw_attr_mode
-      && self.budget.try_commit_batch(1 + u64::from(prog.root_batch.static_fuel), prog.root_batch.static_bytes as usize, usize::from(prog.root_batch.max_depth))
+      && self.budget.try_commit_batch(1 + u64::from(pv.root_batch.static_fuel), pv.root_batch.static_bytes as usize, usize::from(pv.root_batch.max_depth))
     {
       let env = EvalEnv { props: call.props, prop_schema, slots: &[], nonce: self.ctx.nonce, require_nonce: self.ctx.require_nonce };
       let mut st = StraightLine { prog, env: &env, hosts: self.ctx.host_lookup(), budget: self.budget, buf: &mut out.buf, tag_has_nonce: &mut self.tag_has_nonce };
-      return exec_straight_line(prog.ops_slice(prog.root_range), &mut st);
+      return exec_straight_line(&pv.ops[pv.root_range.0 as usize..pv.root_range.1 as usize], &mut st);
     }
     self.budget.charge_fuel(1, SourceSpan::default())?;
     let scope = FrameScope(cur_path, (plan_node.is_none() && !tpl.imports.is_empty()).then(|| self.ctx.scoped_components.zip(cur_path).and_then(|(sc, p)| sc.scope_map(p))).flatten());
-    if prog.max_slots == 0 && prog.fm_bindings.is_empty() {
+    if pv.max_slots == 0 && pv.fm_bindings.is_empty() {
       let env = EvalEnv { props: call.props, prop_schema, slots: &[], nonce: self.ctx.nonce, require_nonce: self.ctx.require_nonce };
-      return self.exec_ops(prog.ops_slice(prog.root_range), EvalFrame { prog, chunk_flags, scope, plan_node, env: &env, slots: call.slots }, out);
+      return self.exec_ops(&pv.ops[pv.root_range.0 as usize..pv.root_range.1 as usize], EvalFrame { prog, chunk_flags, scope, plan_node, env: &env, slots: call.slots }, out);
     }
     self.eval_tpl_with_slots(call, chunk_flags, scope, prop_schema, out)
   }
   #[inline(never)]
   fn eval_tpl_with_slots(&mut self, call: TplCall<'_>, chunk_flags: TemplateChunkFlags, scope: FrameScope<'_>, prop_schema: Option<&PropSchema>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let ChildTarget(tpl, prog, _, plan_node) = call.target;
+    let pv = prog.view();
     let mut fm = None;
-    let mut table = InlineSlots::<SlotVal<'_>, 16>::new_with(prog.max_slots as usize, size_of::<SlotVal<'_>>(), SlotVal::default, self.budget, SourceSpan::default())?;
-    if !prog.fm_bindings.is_empty() {
+    let mut table = InlineSlots::<SlotVal<'_>, 16>::new_with(pv.max_slots as usize, size_of::<SlotVal<'_>>(), SlotVal::default, self.budget, SourceSpan::default())?;
+    if !pv.fm_bindings.is_empty() {
       fm = Some(run_frontmatter(prog, tpl.fm_slots, call.props, prop_schema, (self.ctx.nonce, self.ctx.require_nonce), self.ctx.host_lookup(), self.budget)?);
     }
     if let Some(f) = fm.as_ref() {
       fill_slot_table(table.as_mut_slice(), f.as_slice());
     }
     let env = EvalEnv { props: call.props, prop_schema, slots: table.as_slice(), nonce: self.ctx.nonce, require_nonce: self.ctx.require_nonce };
-    self.exec_maybe_batched(prog.root_range, 0, prog.root_batch, EvalFrame { prog, chunk_flags, scope, plan_node, env: &env, slots: call.slots }, out)
+    self.exec_maybe_batched(pv.root_range, 0, pv.root_batch, EvalFrame { prog, chunk_flags, scope, plan_node, env: &env, slots: call.slots }, out)
   }
   fn run_loop_slice<'s>(&mut self, lp_idx: u32, sp: SourceSpan, slice: &'s [TemplateValue], frame: EvalFrame<'s>, out: &mut SegBuf) -> Result<(), TemplateError> {
-    let lp = frame.prog.loops[lp_idx as usize];
+    let lp = frame.prog.view().loops[lp_idx as usize];
     if lp.est_body_bytes > 0 {
       let rem_iters = self.budget.limits.max_loop_iterations.saturating_sub(self.budget.loop_iterations);
       let rem_out = self.ctx.max_output_bytes.map_or(usize::MAX, |m| m.saturating_sub(out.buf.len()));
@@ -188,8 +191,12 @@ impl<'b, 'a> Eval<'b, 'a> {
     let mut table = InlineSlots::<SlotVal<'s>, 16>::new_with(frame.env.slots.len(), size_of::<SlotVal<'_>>(), SlotVal::default, self.budget, sp)?;
     let slot_buf: &mut [SlotVal<'s>] = table.as_mut_slice();
     slot_buf.copy_from_slice(frame.env.slots);
-    let (item_idx, idx_slot, can_batch, body_ops) =
-      (lp.item_slot as usize, lp.index_slot.map(|s| s as usize).filter(|&s| s < slot_buf.len()), lp.batch.straight_line && !self.raw_attr_mode, frame.prog.ops_slice(lp.body));
+    let (item_idx, idx_slot, can_batch, body_ops) = (
+      lp.item_slot as usize,
+      lp.index_slot.map(|s| s as usize).filter(|&s| s < slot_buf.len()),
+      lp.batch.straight_line && !self.raw_attr_mode,
+      &frame.prog.view().ops[lp.body.0 as usize..lp.body.1 as usize],
+    );
     let has_item = item_idx < slot_buf.len();
     self.with_op_depth(sp, |e| {
       let bind_iter = |slot_buf: &mut [SlotVal<'s>], idx: usize, elem: &'s TemplateValue| {
@@ -227,10 +234,11 @@ impl<'b, 'a> Eval<'b, 'a> {
   }
   fn exec_ops(&mut self, ops: &[ExecOp], frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let EvalFrame { prog, env, slots, .. } = frame;
+    let pv = prog.view();
     let hosts = self.ctx.host_lookup();
     for &op in ops {
       match op {
-        ExecOp::GuardedAttr(idx) if let GuardedExec { prefix_quote: pq_sp, quote, target: GuardedTarget::Parts(parts), span } = prog.guarded[idx as usize] => {
+        ExecOp::GuardedAttr(idx) if let GuardedExec { prefix_quote: pq_sp, quote, target: GuardedTarget::Parts(parts), span } = pv.guarded[idx as usize] => {
           self.budget.charge_fuel(1, SourceSpan::default())?;
           let pq = prog.pool_str(pq_sp);
           self.with_buffered_str(parts, frame, out, prog.span(span), |e, combined, dst| {
@@ -248,18 +256,18 @@ impl<'b, 'a> Eval<'b, 'a> {
         | ExecOp::WriteExpr { .. }
         | ExecOp::GuardedAttr(_) => exec_leaf_op::<false>(op, LeafCtx { prog, env, hosts, raw_attr: self.raw_attr_mode }, self.budget, &mut out.buf, &mut self.tag_has_nonce)?,
         ExecOp::BatchRun(idx) => {
-          let (r, b) = prog.batches[idx as usize];
+          let (r, b) = pv.batches[idx as usize];
           self.exec_maybe_batched(r, 0, b, frame, out)?;
         }
         ExecOp::SanitizedAttr(idx) => {
-          let (kind, parts, span) = (self.budget.charge_fuel(1, SourceSpan::default())?, prog.sanitized[idx as usize]).1;
+          let (kind, parts, span) = (self.budget.charge_fuel(1, SourceSpan::default())?, pv.sanitized[idx as usize]).1;
           self.with_buffered_str(parts, frame, out, prog.span(span), |e, combined, dst| {
             write_sanitized_charged::<false>(combined, kind, combined.len(), &mut HtmlOut { budget: e.budget, prog, span, buf: &mut dst.buf })
           })?;
         }
         ExecOp::Cond(idx) => {
           self.budget.charge_fuel(1, SourceSpan::default())?;
-          let (branches, else_range, default_span) = &prog.conds[idx as usize];
+          let (branches, else_range, default_span) = &pv.conds[idx as usize];
           let mut target = (prog.span(*default_span), *else_range);
           for &(cprog, sp_idx, brange) in branches {
             let sp = prog.span(sp_idx);
@@ -268,11 +276,11 @@ impl<'b, 'a> Eval<'b, 'a> {
               break;
             }
           }
-          self.with_op_depth(target.0, |e| e.exec_ops(prog.ops_slice(target.1), frame, out))?;
+          self.with_op_depth(target.0, |e| e.exec_ops(&pv.ops[target.1.0 as usize..target.1.1 as usize], frame, out))?;
         }
         ExecOp::Loop(idx) => {
           self.budget.charge_fuel(1, SourceSpan::default())?;
-          let lp = prog.loops[idx as usize];
+          let lp = pv.loops[idx as usize];
           let sp = prog.span(lp.span);
           let val = eval_expr_prog(prog, lp.iterable_prog, env, hosts, self.budget, sp, false)?;
           let slice: &[TemplateValue] = match &val {
@@ -281,11 +289,15 @@ impl<'b, 'a> Eval<'b, 'a> {
             FastVal::Null => &[],
             o => return Err(vm_err(VmErrorKind::TypeMismatch(format!("cannot iterate over {}", o.type_name())), sp)),
           };
-          if slice.is_empty() { self.with_op_depth(sp, |e| e.exec_ops(prog.ops_slice(lp.else_range), frame, out))? } else { self.run_loop_slice(idx, sp, slice, frame, out)? }
+          if slice.is_empty() {
+            self.with_op_depth(sp, |e| e.exec_ops(&pv.ops[lp.else_range.0 as usize..lp.else_range.1 as usize], frame, out))?
+          } else {
+            self.run_loop_slice(idx, sp, slice, frame, out)?
+          }
         }
         ExecOp::SlotOutlet(idx) => {
           if let Some(slot_scope) = slots
-            && let Some((slot_idx, slot_info)) = slot_scope.find_lazy(idx, || prog.slots[idx as usize].0.map_or(DEFAULT_SLOT, |n| prog.pool_str(n)))
+            && let Some((slot_idx, slot_info)) = slot_scope.find_lazy(idx, || pv.slots[idx as usize].0.map_or("default", |n| prog.pool_str(n)))
           {
             if slot_scope.states.is_empty() {
               let (seg_idx, before) = (out.segs.len(), out.buf.len());
@@ -296,7 +308,7 @@ impl<'b, 'a> Eval<'b, 'a> {
               {
                 self.budget.depth += 1;
                 let mut st = StraightLine { prog: slot_scope.parent.prog, env: slot_scope.parent.env, hosts, budget: self.budget, buf: &mut out.buf, tag_has_nonce: &mut self.tag_has_nonce };
-                let res = exec_straight_line(slot_scope.parent.prog.ops_slice(slot_info.1), &mut st);
+                let res = exec_straight_line(&slot_scope.parent.prog.view().ops[slot_info.1.0 as usize..slot_info.1.1 as usize], &mut st);
                 self.budget.exit_depth();
                 res?;
               } else {

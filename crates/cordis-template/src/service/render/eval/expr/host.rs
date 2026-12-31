@@ -2,10 +2,7 @@ use super::{
   super::{EvalEnv, VmBudget},
   val::vm_err,
 };
-use crate::{
-  error::{SourceSpan, TemplateError, VmErrorKind},
-  ir::HostPostcardFn,
-};
+use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use cordis_ssr::TemplateValue;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -20,7 +17,9 @@ fn map_postcard_alloc_err(
   }
 }
 
-pub(super) fn call_postcard_host(func: &HostPostcardFn, args: &[TemplateValue], max_payload_bytes: usize, budget: &mut VmBudget, sp: SourceSpan) -> Result<TemplateValue, TemplateError> {
+type PostcardFn = dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync;
+
+pub(super) fn call_postcard_host(func: &PostcardFn, args: &[TemplateValue], max_payload_bytes: usize, budget: &mut VmBudget, sp: SourceSpan) -> Result<TemplateValue, TemplateError> {
   use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits, with_encoded_postcard_bounded};
   let req_limit = max_payload_bytes.min(budget.alloc_remaining);
   let resp = with_encoded_postcard_bounded(args, req_limit, |encoded| {

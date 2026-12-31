@@ -4,15 +4,15 @@ mod modes;
 pub(super) use emit::{alloc_slot_id, deferred_entry_bytes, emit_slot_marker, initial_capacity, push_segs_front, segs_bytes, shell_bytes, take_single_html_tagged, write_one_elem_attr};
 pub(super) use modes::{BufferedWalk, OooWalk, TmplSink, WalkMode, WithTmpl, hoist_or_flatten_head, push_island_preload_to_head, push_root_attrs_to_head};
 
-use super::{REC_WALK_DEPTH, limit_err};
+use super::{AttrCollector, REC_WALK_DEPTH, limit_err};
 use crate::{
   error::SsrError,
   escape::write_escaped_text,
-  head::{AttrCollector, HeadCollector, HeadKeySet},
+  head::{HeadCollector, HeadKeySet},
   html::{Attrs, ClientDirective, DeferredPayload, Html},
   http::is_same_origin_path,
-  sanitize::{TagFlags, sanitize_precedence},
-  scan::Html5Scanner,
+  sanitize::{TagFlag, TagFlags, sanitize_precedence},
+  scan::{Html5Op, Html5Scanner, Html5State},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cordis_integrity::ascii::push_u64;
@@ -94,19 +94,19 @@ impl WalkBudget {
   }
   #[inline(always)]
   pub(in crate::stream) fn reset_context(&mut self) {
-    self.html5.reset();
+    self.html5.apply(Html5Op::Reset);
   }
   #[inline(always)]
   pub(super) fn in_rawtext(&self) -> bool {
-    self.html5.blocks_slot_markers()
+    Html5State::from(&self.html5).blocks_slot_markers
   }
   #[inline(always)]
   pub(super) fn in_template(&self) -> bool {
-    self.html5.in_template()
+    Html5State::from(&self.html5).in_template
   }
   #[inline(always)]
   fn suppresses_nonce(&self) -> bool {
-    self.html5.suppresses_nonce()
+    Html5State::from(&self.html5).suppresses_nonce
   }
   #[cold]
   #[inline(never)]
@@ -149,7 +149,6 @@ struct WalkCtx<'a, M, T, const WITH_OPTS: bool> {
   ctx_elem_depth: usize,
   saw_raw: bool,
 }
-const CTX_ELEM_MASK: u16 = TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL | TagFlags::PLAINTEXT | TagFlags::TEMPLATE | TagFlags::NOSCRIPT;
 impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPTS> {
   #[inline(always)]
   fn sync_raw_ctx(&mut self, track_ctx: bool) {
@@ -169,14 +168,14 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
   fn emit_frame(&mut self, frame: Frame) {
     match frame {
       Frame::Close(t, flags, track_ctx) => {
-        if flags.has(TagFlags::TEMPLATE) {
+        if flags.has(TagFlag::Template) {
           self.tmpl_depth = self.tmpl_depth.saturating_sub(1);
         }
-        if flags.has(CTX_ELEM_MASK) {
+        if flags.has(TagFlag::SpecialTmpl) {
           self.ctx_elem_depth = self.ctx_elem_depth.saturating_sub(1);
         }
         if track_ctx || (!T::HAS_TMPL && self.mode.track_rawtext()) {
-          self.budget.html5.on_close_element(t, flags);
+          self.budget.html5.apply(Html5Op::Close { tag: t, flags });
         }
         self.tmpl.emit_ok(self.out, Some((t, flags, false)), false, |o| {
           o.reserve(t.len() + 3);
@@ -247,7 +246,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
     if !self.budget.check_bytes(self.out.len()) {
       return;
     }
-    let track_ctx = !T::HAS_TMPL && ((WITH_OPTS && (self.nonce.is_some() || self.require_nonce)) || M::TRACK_NONCES || self.mode.track_rawtext() || !self.budget.html5.is_root_data());
+    let track_ctx = !T::HAS_TMPL && ((WITH_OPTS && (self.nonce.is_some() || self.require_nonce)) || M::TRACK_NONCES || self.mode.track_rawtext() || !Html5State::from(&self.budget.html5).is_root_data);
     match &mut node {
       Html::HtmlAttrs(a) => {
         if !self.blocks_head_hoist(track_ctx) {
@@ -260,10 +259,10 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         }
       }
       Html::Text(t) if self.budget.check_bytes(self.out.len().saturating_add(t.len())) => {
-        if track_ctx && self.budget.html5.needs_text_scan() {
+        if track_ctx && Html5State::from(&self.budget.html5).needs_text_scan {
           let start = self.out.len();
           self.tmpl.emit_ok(self.out, None, true, |o| write_escaped_text(t, o));
-          self.budget.html5.feed_raw(&self.out[start..]);
+          self.budget.html5.apply(Html5Op::FeedRaw(&self.out[start..]));
         } else {
           self.tmpl.emit_ok(self.out, None, true, |o| write_escaped_text(t, o));
         }
@@ -272,21 +271,20 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         self.saw_raw = true;
         self.mode.mark_dirty_tail();
         if track_ctx {
-          self.budget.html5.feed_raw(r);
+          self.budget.html5.apply(Html5Op::FeedRaw(r));
         }
         self.tmpl.push_raw(r, self.out);
         self.budget.last_raw_end = self.out.len();
       }
-      Html::TypedChunk(c) if self.budget.check_bytes(self.out.len().saturating_add(c.0.len())) => {
-        let flags = c.1;
-        let chunk = std::mem::replace(&mut c.0, Cow::Borrowed(""));
-        if flags.is_clean() && (T::HAS_TMPL || !track_ctx || self.budget.html5.is_root_data()) {
+      Html::TypedChunk(c) if self.budget.check_bytes(self.out.len().saturating_add(c.as_str().len())) => {
+        let (chunk, flags): (Cow<'static, str>, _) = std::mem::take(c).into();
+        if flags.is_clean() && (T::HAS_TMPL || !track_ctx || Html5State::from(&self.budget.html5).is_root_data) {
           self.tmpl.push_typed_chunk(chunk, flags, self.out);
         } else {
           self.saw_raw = true;
           self.mode.mark_dirty_tail();
           if track_ctx {
-            self.budget.html5.feed_raw(&chunk);
+            self.budget.html5.apply(Html5Op::FeedRaw(&chunk));
           }
           self.tmpl.push_raw(&chunk, self.out);
           self.budget.last_raw_end = self.out.len();
@@ -302,27 +300,25 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         }
       }
       Html::Element(tag, attrs, ch) => {
-        let (tag, flags) = (*tag, TagFlags::classify(tag));
-        if !flags.has(TagFlags::VALID) {
+        let (tag, flags) = (*tag, TagFlags::from(*tag));
+        if !flags.has(TagFlag::Valid) {
           self.walk_list(std::mem::take(ch), depth);
           return;
         }
-        let skip_close = T::HAS_TMPL && flags.has(TagFlags::PLAINTEXT) && self.tmpl.state().is_some_and(|s| s.is_html_data());
-        let can_capture_head = !T::HAS_TMPL && flags.has(TagFlags::HEAD) && !self.blocks_head_hoist(track_ctx);
-        if track_ctx {
-          self.budget.html5.check_foreign_breakout(tag, attrs);
-        }
+        let skip_close = T::HAS_TMPL && flags.has(TagFlag::Plaintext) && self.tmpl.state().is_some_and(|s| Html5State::from(&**s).is_html_data);
+        let can_capture_head = !T::HAS_TMPL && flags.has(TagFlag::Head) && !self.blocks_head_hoist(track_ctx);
+        let open_token = track_ctx.then(|| self.budget.html5.begin_element(tag, attrs));
         let nonce_ctx = WITH_OPTS || M::TRACK_NONCES;
         let suppresses_nonce = if T::HAS_TMPL { self.tmpl.suppresses_nonce() } else { self.budget.suppresses_nonce() };
-        let needs_nonce = nonce_ctx && !suppresses_nonce && flags.has(TagFlags::SCRIPT_OR_STYLE) && (attrs.is_empty() || !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")));
+        let needs_nonce = nonce_ctx && !suppresses_nonce && flags.has(TagFlag::ScriptOrStyle) && (attrs.is_empty() || !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")));
         if WITH_OPTS && needs_nonce && self.nonce.is_none() && self.require_nonce {
           self.budget.err.get_or_insert_with(|| SsrError::from("missing CSP nonce for NoncePolicy::PerRequest"));
           return;
         }
         let auto_nonce = if WITH_OPTS && needs_nonce { self.nonce } else { None };
         let record_nonce = M::TRACK_NONCES && needs_nonce;
-        let is_style = flags.has(TagFlags::SCRIPT_OR_STYLE) && tag.eq_ignore_ascii_case("style");
-        let is_link = !is_style && flags.has(TagFlags::VOID) && tag.eq_ignore_ascii_case("link");
+        let is_style = flags.has(TagFlag::ScriptOrStyle) && tag.eq_ignore_ascii_case("style");
+        let is_link = !is_style && flags.has(TagFlag::Void) && tag.eq_ignore_ascii_case("link");
         let mut nonce_pos = None;
         let tag_start = self.out.len();
         let ok = self.tmpl.emit(self.out, Some((tag, flags, true)), false, |o, prefix_len| {
@@ -359,25 +355,30 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           self.mode.record_nonce_offset(pos);
         }
         let rendered_tag_end = self.out.len();
-        if !ok || self.budget.err.is_some() || flags.has(TagFlags::VOID) {
-          if track_ctx && ok && self.budget.err.is_none() && flags.has(TagFlags::VOID) && !self.budget.html5.is_root_data() {
-            self.budget.html5.on_open_element(tag, flags, attrs, &self.out[tag_start..rendered_tag_end], true);
+        if !ok || self.budget.err.is_some() || flags.has(TagFlag::Void) {
+          if let Some(token) = open_token
+            && ok
+            && self.budget.err.is_none()
+            && flags.has(TagFlag::Void)
+            && !Html5State::from(&self.budget.html5).is_root_data
+          {
+            self.budget.html5.apply(Html5Op::Open { token, tag, flags, attrs, rendered_tag: &self.out[tag_start..rendered_tag_end], skip_close: true });
           }
           return;
         }
         if can_capture_head && self.mode.on_head_tag(tag, ch, self.out, self.budget) {
           return;
         }
-        if track_ctx {
-          self.budget.html5.on_open_element(tag, flags, attrs, &self.out[tag_start..rendered_tag_end], skip_close);
+        if let Some(token) = open_token {
+          self.budget.html5.apply(Html5Op::Open { token, tag, flags, attrs, rendered_tag: &self.out[tag_start..rendered_tag_end], skip_close });
         }
-        let is_tmpl = flags.has(TagFlags::TEMPLATE) && !skip_close;
-        let is_ctx_elem = flags.has(CTX_ELEM_MASK) && !skip_close;
-        if flags.has(TagFlags::PLAINTEXT) {
+        let is_tmpl = flags.has(TagFlag::Template) && !skip_close;
+        let is_ctx_elem = flags.has(TagFlag::SpecialTmpl) && !skip_close;
+        if flags.has(TagFlag::Plaintext) {
           self.saw_raw = true;
           self.budget.last_raw_end = self.out.len();
         }
-        if is_tmpl || is_ctx_elem || flags.has(TagFlags::PLAINTEXT) {
+        if is_tmpl || is_ctx_elem || flags.has(TagFlag::Plaintext) {
           self.mode.mark_dirty_tail();
         }
         if is_tmpl {
@@ -398,7 +399,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
             self.ctx_elem_depth = self.ctx_elem_depth.saturating_sub(1);
           }
           if track_ctx || (!T::HAS_TMPL && self.mode.track_rawtext()) {
-            self.budget.html5.on_close_element(tag, flags);
+            self.budget.html5.apply(Html5Op::Close { tag, flags });
           }
         } else if depth > 0 && !skip_close {
           self.emit_frame(Frame::Close(tag, flags, track_ctx));
@@ -486,7 +487,7 @@ pub(super) fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplS
   }
   ctx.budget.saw_raw |= ctx.saw_raw;
   if !T::HAS_TMPL && ctx.mode.track_rawtext() {
-    ctx.budget.body_root_data = Some(ctx.budget.html5.is_root_data());
+    ctx.budget.body_root_data = Some(Html5State::from(&ctx.budget.html5).is_root_data);
   }
   ctx.budget.check_bytes(ctx.out.len());
 }
@@ -512,7 +513,7 @@ pub(super) fn walk_body_then_head<S>(
   walk_head(state, hoisted_nodes, &mut head_html, has_island, nonce, budget);
   budget.check_err()?;
   let head_saw_raw = budget.saw_raw;
-  let head_non_root_data = !budget.html5.is_root_data();
+  let head_non_root_data = !Html5State::from(&budget.html5).is_root_data;
   (budget.saw_raw, budget.body_root_data, budget.last_raw_end) = (body_tail.0 || head_saw_raw, body_tail.1, body_tail.2);
   budget.head_non_root_data = head_non_root_data;
   Ok((hs.shell, head_html, body, root_attrs))

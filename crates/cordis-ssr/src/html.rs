@@ -37,9 +37,15 @@ pub enum DeferredPayload {
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TemplateChunkFlags(u8);
+impl From<bool> for TemplateChunkFlags {
+  #[inline(always)]
+  fn from(clean: bool) -> Self {
+    if clean { Self::CLEAN } else { Self::EMPTY }
+  }
+}
 impl TemplateChunkFlags {
   pub const EMPTY: Self = Self(0);
-  pub(crate) const CLEAN: Self = Self(1);
+  const CLEAN: Self = Self(1);
   #[inline(always)]
   pub const fn intersect(self, other: Self) -> Self {
     Self(self.0 & other.0)
@@ -49,8 +55,14 @@ impl TemplateChunkFlags {
     (self.0 & Self::CLEAN.0) == Self::CLEAN.0
   }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedHtmlChunk(pub(crate) Cow<'static, str>, pub(crate) TemplateChunkFlags);
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerifiedHtmlChunk(Cow<'static, str>, TemplateChunkFlags);
+impl From<VerifiedHtmlChunk> for (Cow<'static, str>, TemplateChunkFlags) {
+  #[inline(always)]
+  fn from(c: VerifiedHtmlChunk) -> Self {
+    (c.0, c.1)
+  }
+}
 impl VerifiedHtmlChunk {
   #[inline(always)]
   pub fn as_str(&self) -> &str {
