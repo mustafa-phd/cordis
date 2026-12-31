@@ -6,7 +6,7 @@ use std::sync::{
 
 #[cfg(feature = "json")]
 use cordis_logger::TimestampFormat;
-use cordis_logger::{BackpressureMode, Exporter, ExporterConfig, LogValue, LoggerLevel, LoggerService, Message, OutputFormat, WriterExporter};
+use cordis_logger::{BackpressureMode, ConsoleExporter, Exporter, ExporterConfig, JsonFormatOptions, LogValue, LoggerLevel, LoggerService, Message, OutputFormat, WriterExporter};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::common::{GatedWriter, WriteGate};
@@ -183,4 +183,50 @@ fn writer_exporter_lossy_backpressure_and_concurrent_writes() {
   assert_eq!(mt_exp.dropped_count(), 0);
   assert_eq!(mt_buf.text().lines().count(), threads * per_thread);
   mt_exp.shutdown();
+}
+
+#[test]
+fn exporters_try_with_config_validate_json_options_and_allow_non_json() {
+  let invalid_schemas = [JsonFormatOptions::CORDIS.with_level_key("type"), JsonFormatOptions::CORDIS.with_args_key("span_name")];
+
+  for schema in invalid_schemas {
+    let expected = schema.validate().unwrap_err();
+    let cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(schema);
+
+    let console_err = ConsoleExporter::try_with_config(cfg.clone()).err().expect("ConsoleExporter::try_with_config must reject invalid JSON options");
+    assert_eq!(console_err, expected);
+
+    let writer_err = WriterExporter::try_with_config(SharedBuf::default(), cfg).err().expect("WriterExporter::try_with_config must reject invalid JSON options");
+    assert_eq!(writer_err, expected);
+  }
+
+  for cfg in [
+    ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::CORDIS),
+    ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::GCP),
+    ExporterConfig::new().with_format(OutputFormat::Pretty).with_json_options(invalid_schemas[0]),
+    ExporterConfig::new().with_format(OutputFormat::Postcard).with_json_options(invalid_schemas[1]),
+  ] {
+    let console = ConsoleExporter::try_with_config(cfg.clone()).expect("valid or non-JSON config must succeed");
+    console.shutdown();
+    let writer = WriterExporter::try_with_config(SharedBuf::default(), cfg.clone()).expect("valid or non-JSON config must succeed");
+    writer.shutdown();
+    let console_direct = ConsoleExporter::with_config(cfg.clone());
+    console_direct.shutdown();
+    let writer_direct = WriterExporter::with_config(SharedBuf::default(), cfg);
+    writer_direct.shutdown();
+  }
+}
+
+#[test]
+#[should_panic(expected = "invalid exporter config:")]
+fn console_exporter_with_config_panics_on_invalid_json_options() {
+  let cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::CORDIS.with_level_key("type"));
+  let _ = ConsoleExporter::with_config(cfg);
+}
+
+#[test]
+#[should_panic(expected = "invalid exporter config:")]
+fn writer_exporter_with_config_panics_on_invalid_json_options() {
+  let cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::CORDIS.with_args_key("trace_id"));
+  let _ = WriterExporter::with_config(SharedBuf::default(), cfg);
 }
