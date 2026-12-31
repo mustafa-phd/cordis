@@ -3141,7 +3141,7 @@ fn default_hash_tile_index_matches_memory_and_posix_across_eviction_batch_and_po
   let check_ledger = |l: &IntegrityLedger, tag: &str| {
     // Evicted entries must still be rejected without an attached tile store.
     for evicted_seq in [0u64, 1, 255, 299] {
-      assert!(l.merkle_inclusion_proof(evicted_seq).is_err(), "{tag}: expected evicted seq={evicted_seq} rejected");
+      assert_eq!(l.merkle_inclusion_proof(evicted_seq), Err(IntegrityError::SequenceMismatch { index: 0, expected: evicted_seq, actual: 300 }), "{tag}: expected evicted seq={evicted_seq} rejected");
     }
     // Retained entries across straddling tile 1 (300..512) and tile 2 (512..700) must match memory & posix.
     for seq in [300u64, 301, 383, 384, 511, 512, 513, 639, 699] {
@@ -3178,7 +3178,7 @@ fn default_hash_tile_index_matches_memory_and_posix_across_eviction_batch_and_po
   let h_extra = restored.append("ev.post", extra_payload).unwrap().entry_hash;
   mem_l.append("ev.post", extra_payload).unwrap();
   assert_eq!(restored.evicted_count(), 301);
-  assert!(restored.merkle_inclusion_proof(300).is_err());
+  assert_eq!(restored.merkle_inclusion_proof(300), Err(IntegrityError::SequenceMismatch { index: 0, expected: 300, actual: 301 }));
   let p_last = restored.merkle_inclusion_proof(700).unwrap();
   assert_eq!(p_last, mem_l.merkle_inclusion_proof(700).unwrap());
   p_last.verify_inclusion(&h_extra, &restored.merkle_root()).unwrap();

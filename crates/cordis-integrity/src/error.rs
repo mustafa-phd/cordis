@@ -240,9 +240,44 @@ pub(crate) fn bounded_str_seed<'a>(
 ) -> impl for<'de> serde::de::DeserializeSeed<'de, Value = String> + Copy + use<'a> {
   BoundedStrSeed { max, kind, empty_err, err }
 }
-#[cfg(feature = "ledger")]
+#[cfg(any(feature = "ledger", feature = "pqc"))]
 pub(crate) fn de_bounded_str<'de, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<String, D::Error> {
   serde::de::DeserializeSeed::deserialize(BoundedStrSeed { max, kind, empty_err, err: None }, d)
+}
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[derive(Clone, Copy)]
+pub(crate) struct OptionSeed<S>(pub(crate) S);
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+impl<'de, S: serde::de::DeserializeSeed<'de>> serde::de::Visitor<'de> for OptionSeed<S> {
+  type Value = Option<S::Value>;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("optional value")
+  }
+  #[inline]
+  fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+    Ok(None)
+  }
+  #[inline]
+  fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+    Ok(None)
+  }
+  #[inline]
+  fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    self.0.deserialize(d).map(Some)
+  }
+}
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+impl<'de, S: serde::de::DeserializeSeed<'de>> serde::de::DeserializeSeed<'de> for OptionSeed<S> {
+  type Value = Option<S::Value>;
+  #[inline]
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_option(self)
+  }
+}
+#[cfg(feature = "attestation")]
+#[inline]
+pub(crate) fn de_opt_bounded_str<'de, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<Option<String>, D::Error> {
+  serde::de::DeserializeSeed::deserialize(OptionSeed(BoundedStrSeed { max, kind, empty_err, err: None }), d)
 }
 #[derive(Clone, Copy)]
 struct BoundedSeqSeed<'a, S> {

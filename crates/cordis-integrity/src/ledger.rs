@@ -54,11 +54,17 @@ pub struct LedgerEntry {
   pub entry_hash: Blake3Hash,
 }
 impl LedgerEntry {
-  pub(crate) fn compute_entry_hash(seq: u64, prev: &Blake3Hash, payload: &Blake3Hash, kind: &str) -> Blake3Hash {
+  pub fn compute_entry_hash(seq: u64, prev: &Blake3Hash, payload: &Blake3Hash, kind: &str) -> Blake3Hash {
     let mut h = StackBlake3Hasher::<384>::new();
     [LEDGER_DOMAIN, &seq.to_le_bytes(), prev.as_bytes(), payload.as_bytes()].into_iter().for_each(|p| h.update(p));
     h.update_len_prefixed(kind.as_bytes());
     h.finalize()
+  }
+
+  /// Verifies that `self.entry_hash` matches [`Self::compute_entry_hash`] over its fields.
+  pub fn verify_hash(&self) -> Result<(), IntegrityError> {
+    let expected = Self::compute_entry_hash(self.seq, &self.prev_hash, &self.payload_hash, &self.kind);
+    (self.entry_hash == expected).then_some(()).ok_or(IntegrityError::EntryHashMismatch { index: usize::try_from(self.seq).unwrap_or(usize::MAX), expected, actual: self.entry_hash })
   }
 }
 #[derive(Clone, Copy)]

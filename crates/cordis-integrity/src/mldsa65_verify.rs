@@ -21,6 +21,8 @@ const W1_POLY_BYTES: usize = 128;
 const W1_LEN: usize = K * W1_POLY_BYTES;
 const F_MONT: i64 = to_centered_mont(8_347_681) as i64;
 const F_ZETA1_MONT: i64 = mont_reduce(F_MONT * (-ZETA_TABLE_MONT[1] as i64)) as i64;
+const R2_MOD_Q: i64 = to_centered_mont(((1i64 << 32) % Q_I64) as i32) as i64;
+const R2_D_MOD_Q: i64 = to_centered_mont(((1i64 << (D + 32)) % Q_I64) as i32) as i64;
 const SHAKE128_RATE: usize = 168;
 const SHAKE256_RATE: usize = 136;
 const ZETA_TABLE_MONT: [i32; 256] = {
@@ -230,7 +232,7 @@ fn expand_a_poly_mont(rho: &[u8; 32], s: u8, r: u8) -> [i32; 256] {
     for &[b0, b1, b2] in block.as_chunks::<3>().0 {
       let z = (i32::from(b2 & 0x7F) << 16) | (i32::from(b1) << 8) | i32::from(b0);
       if z < Q {
-        (out[j], j) = (to_centered_mont(z), j + 1);
+        (out[j], j) = (mont_reduce(i64::from(z) * R2_MOD_Q), j + 1);
         if j == 256 {
           break;
         }
@@ -308,8 +310,7 @@ impl ExpandedVerifyKey {
       }
       ntt_inplace(poly);
       for coeff in poly.iter_mut() {
-        let m = (((i128::from(*coeff)) << (D + 32)).rem_euclid(Q as i128)) as i32;
-        *coeff = if m > Q / 2 { m - Q } else { m };
+        *coeff = mont_reduce(i64::from(*coeff) * R2_D_MOD_Q);
       }
     }
     Self { tr_words, a_hat_mont, t1_d2_hat_mont }
