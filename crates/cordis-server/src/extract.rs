@@ -1,3 +1,4 @@
+use crate::http::cookie::{CookieJar, CookieKeyRing, SignedCookieJar};
 #[cfg(feature = "json")]
 use crate::response::Json;
 #[cfg(not(target_arch = "wasm32"))]
@@ -95,6 +96,13 @@ impl_extract! {
   impl[T: Send + Sync + 'static] Extension<T> => |req| req.ext::<T>().map(Self).ok_or_else(|| ServerError::internal(format!("missing request extension: {}", std::any::type_name::<T>())));
   impl[] Headers => |req| Ok(req.headers().clone());
   impl[] MatchedPath => |req| req.matched_route_descriptor().map(Self).ok_or_else(|| ServerError::internal("missing matched route path"));
+  impl[] CookieJar => |req| Ok(CookieJar::from_cookies(req.cookies().clone()));
+  impl[] SignedCookieJar => |req| {
+    req
+      .state::<CookieKeyRing>()
+      .map(|ring| SignedCookieJar::from_jar(CookieJar::from_cookies(req.cookies().clone()), ring))
+      .ok_or_else(|| ServerError::internal(format!("missing application state: {}", std::any::type_name::<CookieKeyRing>())))
+  };
 }
 impl<T: FromRequestParts + Send> FromRequestParts for Option<T> {
   #[inline]

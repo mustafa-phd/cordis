@@ -1,6 +1,7 @@
 use super::{CT_TEXT_PLAIN, FinalizedBody, HttpResponseData, Response, set_static_ct};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::NativeBytes;
+use crate::http::cookie::{CookieJar, SignedCookieJar};
 use crate::{Headers, Res, ServerError};
 use bytes::Bytes;
 use cordis_core::lock::lock;
@@ -139,6 +140,23 @@ impl<K: AsRef<str>, V: AsRef<str>> IntoResponseParts for AppendHeaders<&[(K, V)]
   }
 }
 
+impl IntoResponseParts for CookieJar {
+  type Error = ServerError;
+  #[inline]
+  fn into_response_parts<'a>(self, mut res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
+    self.apply_to_headers(res.headers_mut())?;
+    Ok(res)
+  }
+}
+
+impl IntoResponseParts for SignedCookieJar {
+  type Error = ServerError;
+  #[inline]
+  fn into_response_parts<'a>(self, res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
+    self.into_jar().into_response_parts(res)
+  }
+}
+
 macro_rules! def_resp_wrappers {
   ($($(#[$m:meta])* $ty:ident),* $(,)?) => {
     $($(#[$m])* #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct $ty<T>(pub T);)*
@@ -215,6 +233,8 @@ impl_into_resp! {
   #[cfg(not(target_arch = "wasm32"))] impl[T: IntoResponse] (ntex::http::StatusCode, T) => |self, r| { self.1.into_response(r)?; r.status(self.0.as_u16()); Ok(()) };
   impl[] Headers => |self, r| part_into_response(self, r);
   impl[K: AsRef<str>, V: AsRef<str>, const N: usize] [(K, V); N] => |self, r| part_into_response(self, r);
+  impl[] CookieJar => |self, r| part_into_response(self, r);
+  impl[] SignedCookieJar => |self, r| part_into_response(self, r);
   impl[T: IntoResponse, E: Into<ServerError>] Result<T, E> => |self, r| match self { Ok(v) => v.into_response(r), Err(e) => Err(e.into()) };
 }
 

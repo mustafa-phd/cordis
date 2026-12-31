@@ -1,7 +1,8 @@
-use crate::Res;
+use crate::{Headers, Res};
 use cordis_integrity::symmetric_key::{SYMMETRIC_KEY_LEN, SymmetricKey, SymmetricKeyRing};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SameSite {
@@ -150,4 +151,102 @@ pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<St
   }
   opt.partitioned.then(|| out.push_str("; Partitioned"));
   Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CookieMutation {
+  name: String,
+  value: String,
+  options: CookieOptions,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CookieJar {
+  cookies: HashMap<String, String>,
+  pending: Vec<CookieMutation>,
+}
+
+impl CookieJar {
+  #[inline]
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  #[inline]
+  pub(crate) fn from_cookies(cookies: HashMap<String, String>) -> Self {
+    Self { cookies, pending: Vec::new() }
+  }
+
+  #[inline]
+  pub fn get(&self, name: &str) -> Option<&str> {
+    self.cookies.get(name).map(String::as_str)
+  }
+
+  #[inline]
+  pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+    self.cookies.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+  }
+
+  pub fn add(mut self, name: impl Into<String>, value: impl Into<String>, options: CookieOptions) -> Self {
+    let (name, value) = (name.into(), value.into());
+    self.cookies.insert(name.clone(), value.clone());
+    self.pending.push(CookieMutation { name, value, options });
+    self
+  }
+
+  pub fn remove(mut self, name: impl Into<String>, options: CookieOptions) -> Self {
+    let name = name.into();
+    self.cookies.remove(&name);
+    self.pending.push(CookieMutation { name, value: String::new(), options: CookieOptions { max_age: Some(0), expires: Some(0), ..options } });
+    self
+  }
+
+  pub(crate) fn apply_to_headers(&self, headers: &mut Headers) -> Res<()> {
+    bail_if!(self.pending.is_empty(), Ok(()));
+    let formatted: Vec<String> = self.pending.iter().map(|m| format_set_cookie(&m.name, &m.value, &m.options)).collect::<Res<_>>()?;
+    for value in formatted {
+      headers.append_sanitized("set-cookie", &value);
+    }
+    Ok(())
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct SignedCookieJar {
+  jar: CookieJar,
+  ring: Arc<CookieKeyRing>,
+}
+
+impl SignedCookieJar {
+  #[inline]
+  pub fn from_jar(jar: CookieJar, ring: Arc<CookieKeyRing>) -> Self {
+    Self { jar, ring }
+  }
+
+  #[inline]
+  pub fn get_verified(&self, name: &str) -> Option<VerifiedCookie<'_>> {
+    verify_cookie_value(name, self.jar.get(name)?, &self.ring)
+  }
+
+  #[inline]
+  pub fn get(&self, name: &str) -> Option<&str> {
+    self.get_verified(name).map(|v| v.value)
+  }
+
+  pub fn add(mut self, name: impl Into<String>, value: impl Into<String>, options: CookieOptions) -> Self {
+    let (name, value) = (name.into(), value.into());
+    let signed = sign_cookie_value(&name, &value, &self.ring);
+    self.jar = self.jar.add(name, signed, options);
+    self
+  }
+
+  pub fn remove(mut self, name: impl Into<String>, options: CookieOptions) -> Self {
+    self.jar = self.jar.remove(name, options);
+    self
+  }
+
+  #[inline]
+  pub(crate) fn into_jar(self) -> CookieJar {
+    self.jar
+  }
 }
