@@ -176,7 +176,7 @@ pub(crate) fn maybe_decompress_response(resp: HttpResponse, max_body: Option<usi
     #[cfg(not(feature = "compression"))]
     {
       let _ = (max_body, max_ratio);
-      let ce_owned = resp.headers.get_ntex_joined(&ntex::http::header::CONTENT_ENCODING).map_or_else(String::new, std::borrow::Cow::into_owned);
+      let ce_owned = resp.headers.get_ntex_joined(&ntex::http::header::CONTENT_ENCODING).map_or_else(String::new, Cow::into_owned);
       resp.cancel();
       Err(HttpError::decode_error(format!("compressed response ('{ce_owned}') requires the `compression` feature")))
     }

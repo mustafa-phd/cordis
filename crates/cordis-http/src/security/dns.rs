@@ -63,7 +63,7 @@ mod native {
   use std::collections::{HashMap, hash_map::RandomState};
   use std::sync::{Arc, Mutex, atomic::AtomicU64, atomic::Ordering};
   use std::{hash::BuildHasher, net::IpAddr, net::SocketAddr, net::ToSocketAddrs, time::Duration, time::Instant};
-  use tokio::sync::{Semaphore, watch};
+  use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
   pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 512;
   pub const DEFAULT_DNS_CACHE_TTL_MS: u64 = 30_000;
@@ -128,6 +128,18 @@ mod native {
   #[inline]
   fn dns_simple_err(msg: impl Into<String>) -> HttpError {
     HttpError::new(msg, Some(HttpErrorCode::DnsError), None, None, None, None, None)
+  }
+
+  async fn run_blocking_dns(permit: OwnedSemaphorePermit, deadline: tokio::time::Instant, f: impl FnOnce() -> Result<Vec<SocketAddr>, HttpError> + Send + 'static) -> DnsResult {
+    let blocking = tokio::task::spawn_blocking(move || {
+      let _permit = permit;
+      f().and_then(|addrs| if addrs.is_empty() { Err(dns_simple_err("no addresses returned")) } else { Ok(Arc::<[SocketAddr]>::from(addrs)) })
+    });
+    match tokio::time::timeout_at(deadline, blocking).await {
+      Ok(Ok(res)) => res,
+      Ok(Err(e)) => Err(dns_simple_err(format!("DNS lookup task failed: {e}"))),
+      Err(_) => Err(dns_simple_err("DNS lookup timed out")),
+    }
   }
 
   #[derive(Clone)]
@@ -245,34 +257,14 @@ mod native {
             }
             DnsBackend::Sync(sync_fn) => {
               let host_bg = Arc::clone(&key.0);
-              let blocking = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                sync_fn(host_bg.as_ref(), port)
-                  .map(|ips| ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect::<Vec<_>>())
-                  .map_err(dns_simple_err)
-                  .and_then(|addrs| if addrs.is_empty() { Err(dns_simple_err("no addresses returned")) } else { Ok(Arc::<[SocketAddr]>::from(addrs)) })
-              });
-              match tokio::time::timeout_at(deadline, blocking).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(e)) => Err(dns_simple_err(format!("DNS lookup task failed: {e}"))),
-                Err(_) => Err(dns_simple_err("DNS lookup timed out")),
-              }
+              run_blocking_dns(permit, deadline, move || sync_fn(host_bg.as_ref(), port).map(|ips| ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect()).map_err(dns_simple_err)).await
             }
             DnsBackend::System => {
               let host_bg = Arc::clone(&key.0);
-              let blocking = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                (host_bg.as_ref(), port)
-                  .to_socket_addrs()
-                  .map(|it| it.map(|sa| SocketAddr::new(sa.ip(), 0)).collect::<Vec<_>>())
-                  .map_err(|e| dns_simple_err(e.to_string()))
-                  .and_then(|addrs| if addrs.is_empty() { Err(dns_simple_err("no addresses returned")) } else { Ok(Arc::<[SocketAddr]>::from(addrs)) })
-              });
-              match tokio::time::timeout_at(deadline, blocking).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(e)) => Err(dns_simple_err(format!("DNS lookup task failed: {e}"))),
-                Err(_) => Err(dns_simple_err("DNS lookup timed out")),
-              }
+              run_blocking_dns(permit, deadline, move || {
+                (host_bg.as_ref(), port).to_socket_addrs().map(|it| it.map(|sa| SocketAddr::new(sa.ip(), 0)).collect()).map_err(|e| dns_simple_err(e.to_string()))
+              })
+              .await
             }
           };
           if let Ok(mut g) = shards[sidx].lock() {

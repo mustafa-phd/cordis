@@ -129,12 +129,12 @@ impl TrailerRegistry {
     let tag = siphash24_u64(k0, k1, meta);
     Some((u128::from(tag) << 64) | u128::from(meta))
   }
-  pub(super) fn register(&self) -> Option<(u128, TrailersTx)> {
+  fn register(&self) -> Option<(u128, TrailersTx)> {
     let (tx, rx) = oneshot::channel();
     let id = self.insert_slot(SlotState::Pending(rx))?;
     Some((id, tx))
   }
-  pub(super) fn register_ready(&self, trailers: Option<HttpHeaders>) -> Option<u128> {
+  fn register_ready(&self, trailers: Option<HttpHeaders>) -> Option<u128> {
     self.insert_slot(SlotState::Ready(trailers))
   }
   pub(super) fn take(&self, id: u128) -> Option<SlotState> {
@@ -160,7 +160,7 @@ impl TrailerRegistry {
       SlabSlot::Vacant { .. } => None,
     }
   }
-  pub(super) fn remove(&self, id: u128) {
+  fn remove(&self, id: u128) {
     let _ = self.take(id);
   }
 }
@@ -190,8 +190,7 @@ fn append_trailer_line(content: &[u8], headers: &mut HttpHeaders, count: &mut us
 
 enum SingleReadChunked {
   IncompleteOrInvalid,
-  CompleteNoTrailers(usize),
-  CompleteWithTrailers { consumed: usize, headers: HttpHeaders },
+  Complete { consumed: usize, headers: Option<HttpHeaders> },
 }
 
 fn scan_single_read_chunked(data: &[u8]) -> SingleReadChunked {
@@ -218,7 +217,7 @@ fn scan_single_read_chunked(data: &[u8]) -> SingleReadChunked {
     }
   }
   if data.len().saturating_sub(pos) >= 2 && &data[pos..pos + 2] == b"\r\n" {
-    return SingleReadChunked::CompleteNoTrailers(pos + 2);
+    return SingleReadChunked::Complete { consumed: pos + 2, headers: None };
   }
   let mut headers = HttpHeaders::new();
   let (mut count, mut bytes) = (0usize, 0usize);
@@ -232,7 +231,7 @@ fn scan_single_read_chunked(data: &[u8]) -> SingleReadChunked {
     }
     if lf == 1 {
       pos += 2;
-      return if headers.is_empty() { SingleReadChunked::CompleteNoTrailers(pos) } else { SingleReadChunked::CompleteWithTrailers { consumed: pos, headers } };
+      return SingleReadChunked::Complete { consumed: pos, headers: (!headers.is_empty()).then_some(headers) };
     }
     let line_len = lf + 1;
     bytes = bytes.saturating_add(line_len);
@@ -303,7 +302,7 @@ impl FilterInner {
     }
   }
 }
-pub(super) struct TrailerWireFilter {
+struct TrailerWireFilter {
   registry: TrailerRegistry,
   req_trailers: Option<PendingReqTrailers>,
   state: RefCell<FilterInner>,
@@ -612,7 +611,7 @@ impl FilterLayer for TrailerWireFilter {
             let no_body = std::mem::take(&mut inner.current_req_is_head) || p.code == 204 || p.code == 304;
             if p.is_http11 && p.framing.chunked && !no_body {
               match scan_single_read_chunked(&src[n..]) {
-                SingleReadChunked::CompleteNoTrailers(body_len) if !p.has_detected_header => {
+                SingleReadChunked::Complete { consumed: body_len, headers: None } if !p.has_detected_header => {
                   inner.read.clear_pending_trailer(&self.registry);
                   inner.reset_write_head();
                   let total = n + body_len;
@@ -622,27 +621,8 @@ impl FilterLayer for TrailerWireFilter {
                   dst.extend_from_slice(&src.split_to(total));
                   continue;
                 }
-                SingleReadChunked::CompleteNoTrailers(body_len) => {
-                  if let Some(id) = self.registry.register_ready(None) {
-                    if let Some(prev) = inner.read.pending_trailer_id.replace(id) {
-                      self.registry.remove(prev);
-                    }
-                    inner.reset_write_head();
-                    write_head_with_trailer_id(dst, &src[..n], id, true);
-                    let _ = src.split_to(n);
-                    if src.len() == body_len {
-                      dst.extend_from_slice(&src);
-                      return;
-                    }
-                    dst.extend_from_slice(&src.split_to(body_len));
-                    continue;
-                  }
-                  move_read_bytes(src, dst);
-                  inner.fallback_to_passthrough(&self.registry, self.req_trailers.is_some());
-                  return;
-                }
-                SingleReadChunked::CompleteWithTrailers { consumed: body_len, headers } => {
-                  if let Some(id) = self.registry.register_ready(Some(headers)) {
+                SingleReadChunked::Complete { consumed: body_len, headers } => {
+                  if let Some(id) = self.registry.register_ready(headers) {
                     if let Some(prev) = inner.read.pending_trailer_id.replace(id) {
                       self.registry.remove(prev);
                     }

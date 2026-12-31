@@ -570,7 +570,6 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "httpdate",
- "ipnet",
  "memchr",
  "ntex",
  "ntex-httparse",

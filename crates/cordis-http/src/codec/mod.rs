@@ -91,6 +91,32 @@ impl DecompressWork {
   }
 }
 
+enum IngestStep {
+  Empty,
+  Pushed,
+  Eof,
+}
+
+fn ingest_chunk<E>(
+  item: Option<Result<Bytes, E>>, work: &mut Option<DecompressWork>, in_budget: &mut Budget, comp_in: &mut usize, batch: &mut ChunkBatch<Bytes>, map_err: fn(HttpError) -> E,
+) -> Result<IngestStep, E> {
+  match item {
+    Some(Ok(c)) if c.is_empty() => Ok(IngestStep::Empty),
+    Some(Ok(c)) => {
+      *comp_in = comp_in.saturating_add(c.len());
+      match work {
+        Some(w) => w.layers.iter_mut().try_for_each(|(_, b)| b.add_input(c.len())),
+        None => in_budget.add_input(c.len()),
+      }
+      .map_err(map_err)?;
+      batch.push(c);
+      Ok(IngestStep::Pushed)
+    }
+    Some(Err(e)) => Err(e),
+    None => Ok(IngestStep::Eof),
+  }
+}
+
 pub fn decompress_stream<E: Send + 'static, S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static>(
   inp: S, encs: &[CompressionEncoding], max_body: Option<usize>, max_ratio: Option<usize>, map_err: fn(HttpError) -> E,
 ) -> Result<BoxCodecStream<E>, E> {
@@ -104,46 +130,19 @@ pub fn decompress_stream<E: Send + 'static, S: Stream<Item = Result<Bytes, E>> +
       if !pending.is_empty() {
         batch.push(std::mem::take(&mut pending));
       } else if !eof_seen {
-        match raw.next().await {
-          Some(Ok(c)) if c.is_empty() => continue,
-          Some(Ok(c)) => {
-            comp_in = comp_in.saturating_add(c.len());
-            let add_res = match &mut work {
-              Some(w) => w.layers.iter_mut().try_for_each(|(_, b)| b.add_input(c.len())),
-              None => in_budget.add_input(c.len()),
-            };
-            if let Err(e) = add_res {
-              return Some((Err(map_err(e)), None));
-            }
-            batch.push(c);
-          }
-          Some(Err(e)) => return Some((Err(e), None)),
-          None => {
-            eof = true;
-            eof_seen = true;
-          }
+        match ingest_chunk(raw.next().await, &mut work, &mut in_budget, &mut comp_in, &mut batch, map_err) {
+          Ok(IngestStep::Empty) => continue,
+          Ok(IngestStep::Pushed) => {}
+          Ok(IngestStep::Eof) => (eof, eof_seen) = (true, true),
+          Err(e) => return Some((Err(e), None)),
         }
       }
       while !eof && batch.len() < DECOMPRESS_BATCH_CAP {
-        match futures_util::FutureExt::now_or_never(raw.next()) {
-          Some(Some(Ok(c))) if c.is_empty() => continue,
-          Some(Some(Ok(c))) => {
-            comp_in = comp_in.saturating_add(c.len());
-            let add_res = match &mut work {
-              Some(w) => w.layers.iter_mut().try_for_each(|(_, b)| b.add_input(c.len())),
-              None => in_budget.add_input(c.len()),
-            };
-            if let Err(e) = add_res {
-              return Some((Err(map_err(e)), None));
-            }
-            batch.push(c);
-          }
-          Some(Some(Err(e))) => return Some((Err(e), None)),
-          Some(None) => {
-            eof = true;
-            eof_seen = true;
-          }
-          None => break,
+        let Some(item) = futures_util::FutureExt::now_or_never(raw.next()) else { break };
+        match ingest_chunk(item, &mut work, &mut in_budget, &mut comp_in, &mut batch, map_err) {
+          Ok(IngestStep::Empty | IngestStep::Pushed) => {}
+          Ok(IngestStep::Eof) => (eof, eof_seen) = (true, true),
+          Err(e) => return Some((Err(e), None)),
         }
       }
       bail_if!(eof && comp_in == 0, None);
