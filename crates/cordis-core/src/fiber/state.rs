@@ -294,11 +294,11 @@ pub(super) struct FiberInner {
 pub(crate) struct WeakFiber(Weak<FiberInner>);
 impl WeakFiber {
   #[inline]
-  pub(super) fn upgrade_inner(&self) -> Option<Fiber> {
+  pub(crate) fn upgrade(&self) -> Option<Fiber> {
     self.0.upgrade().map(|inner| Fiber { inner })
   }
   #[inline]
-  pub(super) fn is_alive_inner(&self) -> bool {
+  pub(crate) fn is_alive(&self) -> bool {
     self.0.strong_count() > 0
   }
 }
@@ -341,24 +341,19 @@ impl Fiber {
       }),
     }
   }
-  pub(super) fn new_root_inner(root: Arc<RootState>) -> Self {
-    Self::build(0, true, root, None, None, IdPath::from(0), FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() })
+  #[inline]
+  pub(crate) fn new_root(root: Arc<RootState>, derived_from: Option<&Fiber>) -> Self {
+    let (id, is_root, derived_root, ancestor_ids) = match derived_from {
+      Some(rf) => {
+        let id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
+        (id, false, Some((Arc::downgrade(&rf.inner), rf.generation())), IdPath::from(0).push(id))
+      }
+      None => (0, true, None, IdPath::from(0)),
+    };
+    Self::build(id, is_root, root, None, derived_root, ancestor_ids, FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() })
   }
-  pub(super) fn new_derived_root_inner(root: Arc<RootState>, root_fiber: &Fiber) -> Self {
-    let id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
-    let derived_root = Some((Arc::downgrade(&root_fiber.inner), root_fiber.generation()));
-    Self::build(
-      id,
-      false,
-      root,
-      None,
-      derived_root,
-      IdPath::from(0).push(id),
-      FiberOptions::default(),
-      FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() },
-    )
-  }
-  pub(super) fn new_child_inner(root: Arc<RootState>, parent: Context, options: FiberOptions, config: AnyArc, inject: Arc<Inject>, runtime: Arc<ComponentRuntime>, fast_loading: bool) -> Self {
+  #[inline]
+  pub(crate) fn new_child(root: Arc<RootState>, parent: Context, options: FiberOptions, config: AnyArc, inject: Arc<Inject>, runtime: Arc<ComponentRuntime>, fast_loading: bool) -> Self {
     let id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
     let ancestor_ids = parent.fiber().inner.ancestor_ids.push(id);
     let data = if fast_loading {
@@ -393,14 +388,17 @@ impl Fiber {
     FiberState::is_disposed_bits(b) || ((b & FiberState::DERIVED_UNATTACHED_BIT) != 0 && self.is_derived_root_expired_slow())
   }
   #[inline(always)]
-  pub(super) fn ancestor_ids_inner(&self) -> &IdPath {
+  pub(crate) fn ancestor_ids(&self) -> &IdPath {
     &self.inner.ancestor_ids
   }
+  fn fiber_name(&self, d: &FiberData) -> String {
+    if self.inner.is_root { "root".to_owned() } else { d.runtime.as_deref().and_then(|r| r.name.as_deref()).map_or_else(|| format!("fiber#{}", self.inner.id), str::to_owned) }
+  }
   pub fn name(&self) -> String {
-    if self.inner.is_root { "root".to_owned() } else { read(&self.inner.data).runtime.as_deref().and_then(|r| r.name.as_deref()).map_or_else(|| format!("fiber#{}", self.inner.id), str::to_owned) }
+    if self.inner.is_root { "root".to_owned() } else { self.fiber_name(&read(&self.inner.data)) }
   }
   #[inline]
-  pub(super) fn explicit_name_inner(&self) -> Option<Arc<str>> {
+  pub(crate) fn explicit_name(&self) -> Option<Arc<str>> {
     if self.inner.is_root || !self.inner.has_explicit_name.load(Ordering::Acquire) {
       return None;
     }
@@ -419,14 +417,15 @@ impl Fiber {
     self.inner.generation.load(Ordering::Acquire)
   }
   pub fn effect<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
-    self.effect_in_context_inner(&self.ctx(), setup, label)
+    self.effect_in_context(&self.ctx(), setup, label)
   }
-  pub(super) fn effect_in_context_inner<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, ctx: &Context, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
+  #[inline]
+  pub(crate) fn effect_in_context<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, ctx: &Context, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
     let owner = (!ctx.inner.scope_owned_disposables).then(|| Arc::downgrade(&self.inner));
     self.effect_with_entry(ctx, || Ok(EffectEntry::from_output(catch_sync(label.unwrap_or("effect"), setup)?, label.map(|l| EffectLabel::Shared(Arc::from(l))), owner)))
   }
   #[inline]
-  pub(super) fn attach_event_hook_inner(&self, ctx: &Context, bus: Arc<EventBus>, entry: Arc<HookEntry>, label: EffectLabel) -> Result<Disposable, CoreError> {
+  pub(crate) fn attach_event_hook(&self, ctx: &Context, bus: Arc<EventBus>, entry: Arc<HookEntry>, label: EffectLabel) -> Result<Disposable, CoreError> {
     self.attach_running_disposable(ctx, InternalDisposer::EventHook { bus, entry }, label, true)
   }
   #[inline]
@@ -454,19 +453,9 @@ impl Fiber {
     self.ensure_running_gen_locked(&d, ctx.generation(), false)?;
     Ok(ParentDisposer::Direct(d.disposables.push_back(DisposableSlot::Child(child))))
   }
-  pub(super) fn effect_sync_dispose_inner<F: FnOnce() -> Result<(), CoreError> + Send + 'static>(&self, ctx: &Context, f: F) -> Result<Disposable, CoreError> {
+  #[inline]
+  pub(crate) fn effect_sync_dispose<F: FnOnce() -> Result<(), CoreError> + Send + 'static>(&self, ctx: &Context, f: F) -> Result<Disposable, CoreError> {
     self.attach_running_disposable(ctx, InternalDisposer::User(DisposerFn::Sync(Box::new(f))), EffectLabel::Borrowed("dispose"), true)
-  }
-  pub(super) fn trigger_reevaluate_inner(&self) {
-    if !self.inner.is_root {
-      self.poke_and_notify(|d| {
-        if d.disposed {
-          return false;
-        }
-        d.needs_reeval = true;
-        true
-      });
-    }
   }
   pub(super) fn notify_settle(&self) {
     if self.inner.settle_waiters.load(Ordering::Acquire) > 0
@@ -500,22 +489,25 @@ impl Fiber {
     }
     FiberState::decode(self.inner.state_bits.load(Ordering::Acquire))
   }
-  pub(super) fn ctx_inner(&self) -> Context {
+  #[inline]
+  pub(crate) fn ctx(&self) -> Context {
     let d = read(&self.inner.data);
     d.ctx.clone().unwrap_or_else(|| self.make_ctx(d.generation))
   }
-  pub(super) fn same_runtime_inner(&self, root: &Arc<RootState>) -> bool {
+  #[inline]
+  pub(crate) fn same_runtime(&self, root: &Arc<RootState>) -> bool {
     Arc::ptr_eq(&self.inner.root, root)
   }
-  pub(super) fn is_ancestor_of_inner(&self, other: &Fiber) -> bool {
+  #[inline]
+  pub(crate) fn is_ancestor_of(&self, other: &Fiber) -> bool {
     Arc::ptr_eq(&self.inner.root, &other.inner.root) && self.inner.ancestor_ids.is_ancestor_of(&other.inner.ancestor_ids)
   }
   #[inline(always)]
-  pub(super) fn is_derived_root_inner(&self) -> bool {
+  pub(crate) fn is_derived_root(&self) -> bool {
     self.inner.derived_root.is_some()
   }
   #[inline(always)]
-  pub(super) fn is_active_or_unloading_inner(&self) -> bool {
+  pub(crate) fn is_active_or_unloading(&self) -> bool {
     let b = self.inner.state_bits.load(Ordering::Acquire);
     if (b & FiberState::DERIVED_UNATTACHED_BIT) != 0 && self.is_derived_root_expired_slow() {
       return false;
@@ -523,21 +515,23 @@ impl Fiber {
     FiberState::is_running_bits(b) || (b & FiberState::STATE_MASK) == FiberState::Unloading as u8
   }
   #[inline]
-  pub(super) fn downgrade_inner(&self) -> WeakFiber {
+  pub(crate) fn downgrade(&self) -> WeakFiber {
     WeakFiber(Arc::downgrade(&self.inner))
   }
-  pub(super) fn inject_or_empty_inner(&self) -> Arc<Inject> {
+  #[inline]
+  pub(crate) fn inject_or_empty(&self) -> Arc<Inject> {
     read(&self.inner.data).inject.clone().unwrap_or_else(empty_inject)
   }
-  pub(super) fn live_provisions_inner(&self) -> Vec<(String, RealmId)> {
+  #[inline]
+  pub(crate) fn live_provisions(&self) -> Vec<(String, RealmId)> {
     read(&self.inner.data).provision_keys()
   }
-  pub(super) fn validate_provide_inner(&self, name: &str, realm: RealmId) -> Result<(), CoreError> {
+  #[inline]
+  pub(crate) fn validate_provide(&self, name: &str, realm: RealmId) -> Result<(), CoreError> {
     let snap = {
       let d = read(&self.inner.data);
       if d.runtime.as_ref().is_some_and(|rt| !rt.provide.is_empty() && !rt.provide.iter().any(|p| p == name)) {
-        let fiber_name = d.runtime.as_deref().and_then(|r| r.name.as_deref()).map_or_else(|| format!("fiber#{}", self.inner.id), str::to_owned);
-        return Err(CoreError::custom(format!("component `{fiber_name}` attempted to provide undeclared service `{name}`")));
+        return Err(CoreError::custom(format!("component `{}` attempted to provide undeclared service `{name}`", self.fiber_name(&d))));
       }
       let Some(inject) = d.inject.as_ref().filter(|i| !i.is_empty()).cloned() else {
         return Ok(());
@@ -552,10 +546,12 @@ impl Fiber {
     };
     self.inner.root.components.detect_cycle_for(self.id(), &self.name(), &snap.0, &snap.1, &snap.2)
   }
-  pub(super) fn record_contender_key_inner(&self, name: &Arc<str>, realm: RealmId) -> bool {
-    self.record_contender_keys_inner(&[(Arc::clone(name), realm)])
+  #[inline]
+  pub(crate) fn record_contender_key(&self, name: &Arc<str>, realm: RealmId) -> bool {
+    self.record_contender_keys(&[(Arc::clone(name), realm)])
   }
-  pub(super) fn record_contender_keys_inner(&self, new_keys: &[(Arc<str>, RealmId)]) -> bool {
+  #[inline]
+  pub(crate) fn record_contender_keys(&self, new_keys: &[(Arc<str>, RealmId)]) -> bool {
     let mut d = write(&self.inner.data);
     if d.disposed {
       return false;
@@ -569,7 +565,7 @@ impl Fiber {
     true
   }
   #[inline]
-  pub(super) fn check_admission_step_inner(&self, name: &str, prefix: Option<&str>, realm: RealmId, iso_ver: u64) -> (Option<bool>, Option<&Context>) {
+  pub(crate) fn check_admission_step(&self, name: &str, prefix: Option<&str>, realm: RealmId, iso_ver: u64) -> (Option<bool>, Option<&Context>) {
     let check_inject = !self.inner.is_root && self.inner.parent.as_ref().map_or(0, |p| p.realm_and_version(name).1) == iso_ver;
     let adm = {
       let d = read(&self.inner.data);
@@ -585,19 +581,20 @@ impl Fiber {
     (adm, next)
   }
   #[inline]
-  pub(super) fn intercept_metadata_inner<M: Clone + Send + Sync + 'static>(&self, name: &str, realm: RealmId) -> Option<M> {
+  pub(crate) fn intercept_metadata<M: Clone + Send + Sync + 'static>(&self, name: &str, realm: RealmId) -> Option<M> {
     let d = read(&self.inner.data);
     (!d.cold.as_deref().is_some_and(|c| c.provisions.get(name, realm).is_some())).then(|| d.inject.as_deref().and_then(|i| i.get_metadata::<M>(name)))?
   }
   #[inline]
-  pub(super) fn bound_dependency_chain_inner(&self, name: &str, realm: RealmId) -> Option<BindingChain> {
+  pub(crate) fn bound_dependency_chain(&self, name: &str, realm: RealmId) -> Option<BindingChain> {
     read(&self.inner.data).cold.as_deref()?.dependencies.get(name, realm).cloned()
   }
-  pub(super) fn inspect_info_inner(&self) -> (FiberInfo, Vec<DependencyEdge>) {
+  #[inline]
+  pub(crate) fn inspect_info(&self) -> (FiberInfo, Vec<DependencyEdge>) {
     let snapshot = self.snapshot();
     let (name, inject, mut provisions, bound_deps, ctx) = {
       let d = read(&self.inner.data);
-      let name = if self.inner.is_root { "root".to_owned() } else { d.runtime.as_deref().and_then(|r| r.name.as_deref()).map_or_else(|| format!("fiber#{}", self.inner.id), str::to_owned) };
+      let name = self.fiber_name(&d);
       let mut provs: Vec<String> = d.runtime.as_deref().map_or_else(Vec::new, |r| r.provide.clone());
       let mut deps = Vec::new();
       if let Some(c) = d.cold.as_deref() {
@@ -628,18 +625,17 @@ impl Fiber {
     let is_scoped = ctx.as_ref().or(self.inner.parent.as_ref()).is_some_and(|c| c.inner.scoped_instances.is_some());
     (FiberInfo { id: self.inner.id, name, is_scoped, snapshot, provisions, required, optional }, edges)
   }
-  pub(super) fn attach_child_lease_inner<R>(&self, ctx: &Context, insert: impl FnOnce() -> (R, Option<ChildLeaseCleanup>)) -> Option<R> {
+  #[inline]
+  pub(crate) fn attach_child_lease<R>(&self, ctx: &Context, insert: impl FnOnce() -> (R, Option<ChildLeaseCleanup>)) -> Option<R> {
     if self.inner.is_root {
       return None;
     }
-    {
-      let d = read(&self.inner.data);
-      if d.disposed || d.state == FiberState::Disposed || !d.ctx.as_ref().is_some_and(|c| c.ptr_eq(ctx)) {
-        return None;
-      }
+    let can_attach = |d: &FiberData| !d.disposed && d.state != FiberState::Disposed && d.ctx.as_ref().is_some_and(|c| c.ptr_eq(ctx));
+    if !can_attach(&read(&self.inner.data)) {
+      return None;
     }
     let mut d = write(&self.inner.data);
-    if d.disposed || d.state == FiberState::Disposed || !d.ctx.as_ref().is_some_and(|c| c.ptr_eq(ctx)) {
+    if !can_attach(&d) {
       return None;
     }
     let (res, cleanup) = insert();

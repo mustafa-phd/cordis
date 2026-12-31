@@ -122,7 +122,8 @@ impl Fiber {
     }
     if err { Err(CoreError::Disposed) } else { Ok(()) }
   }
-  pub(super) fn attach_scope_store_inner(&self, store: Arc<ScopeStore>) -> Result<Disposable, CoreError> {
+  #[inline]
+  pub(crate) fn attach_scope_store(&self, store: Arc<ScopeStore>) -> Result<Disposable, CoreError> {
     self.ensure_derived_root_attached()?;
     let mut d = write(&self.inner.data);
     if !d.is_running() {
@@ -261,7 +262,7 @@ impl Fiber {
     }
   }
   #[inline]
-  pub(super) fn assert_running_generation_inner(&self, g: u64) -> Result<(), CoreError> {
+  pub(crate) fn assert_running_generation(&self, g: u64) -> Result<(), CoreError> {
     let b = self.inner.state_bits.load(Ordering::Acquire);
     if (b & FiberState::DERIVED_UNATTACHED_BIT) != 0 && self.is_derived_root_expired_slow() {
       self.mark_derived_root_disposed();
@@ -277,11 +278,16 @@ impl Fiber {
       Ok(())
     }
   }
-  pub(super) fn retry_contender_inner(&self) {
+  #[inline]
+  pub(crate) fn wake_for_service(&self, retry_contender: bool) {
     if !self.inner.is_root {
       self.poke_and_notify(|d| {
         if d.disposed {
           return false;
+        }
+        if !retry_contender {
+          d.needs_reeval = true;
+          return true;
         }
         if d.state == FiberState::Pending {
           (d.needs_reeval, d.contender_retry) = (true, false);
@@ -299,7 +305,8 @@ impl Fiber {
       });
     }
   }
-  pub(super) fn remove_provision_inner(&self, b: &ServiceBinding, detach: Option<(Key, u64)>) {
+  #[inline]
+  pub(crate) fn remove_provision(&self, b: &ServiceBinding, detach: Option<(Key, u64)>) {
     let (name, realm, name_hash, id) = b.key_info();
     let removed = {
       let mut d = write(&self.inner.data);
@@ -325,7 +332,8 @@ impl Fiber {
       }
     }
   }
-  pub(super) fn provides_in_realm_inner(&self, name: &str, realm: RealmId) -> bool {
+  #[inline]
+  pub(crate) fn provides_in_realm(&self, name: &str, realm: RealmId) -> bool {
     let ctx = {
       let d = read(&self.inner.data);
       if d.cold.as_deref().is_some_and(|c| c.provisions.get(name, realm).is_some()) {
@@ -440,7 +448,8 @@ impl Fiber {
     });
     Disposable { entry: out.unwrap_or_else(|| EffectEntry::from_output(EffectOutput::None, None, None)) }
   }
-  pub(super) fn spawn_inner(&self, fut: BoxFuture<'static, ()>) {
+  #[inline]
+  pub(crate) fn spawn(&self, fut: BoxFuture<'static, ()>) {
     if self.inner.is_root {
       return self.inner.root.runtime.spawn(fut);
     }
@@ -697,7 +706,8 @@ impl Fiber {
       _ => Err(CoreError::NotRunning),
     }
   }
-  pub(super) fn attach_provider_inner(&self, ctx: &Context, svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding>, label: EffectLabel) -> Result<Disposable, CoreError> {
+  #[inline]
+  pub(crate) fn attach_provider(&self, ctx: &Context, svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding>, label: EffectLabel) -> Result<Disposable, CoreError> {
     self.ensure_derived_root_attached()?;
     let (bn, r, h, _) = binding.key_info();
     let n = Arc::clone(bn);
@@ -808,7 +818,8 @@ impl Fiber {
     }
     (self.complete_disposed(true), true).1
   }
-  pub(super) fn replace_runtime_inner(&self, runtime: &Arc<ComponentRuntime>, inject: Arc<Inject>) {
+  #[inline]
+  pub(crate) fn replace_runtime(&self, runtime: &Arc<ComponentRuntime>, inject: Arc<Inject>) {
     let (base, new_inject) = (self.ctx(), Arc::clone(&inject));
     let (old_rt, old_inject, stale_contenders) = {
       let mut d = write(&self.inner.data);

@@ -60,22 +60,20 @@ impl CompiledSchema {
       if !self.has_dep_key(dr.trig_field, dr.trig_span, seen, entries) {
         continue;
       }
+      let miss_err = |req: &str| Err(err_plain::<SILENT>(SchemaErrorCode::DependentRequired, || format!("missing required field \"{req}\" (required by \"{}\")", self.str_at(dr.trig_span))));
       if dr.req_mask_off != NO_IDX {
         let off = dr.req_mask_off as usize;
         for (wi, (&rm, &s)) in self.bitmasks[off..off + mw].iter().zip(seen).enumerate() {
           let miss = rm & !s;
           if miss != 0 {
-            let fi = (wi << 6) + miss.trailing_zeros() as usize;
-            return Err(err_plain::<SILENT>(SchemaErrorCode::DependentRequired, || {
-              format!("missing required field \"{}\" (required by \"{}\")", self.str_at(fields[fi].0), self.str_at(dr.trig_span))
-            }));
+            return miss_err(self.str_at(fields[(wi << 6) + miss.trailing_zeros() as usize].0));
           }
         }
       }
       if dr.extra_reqs.0 != dr.extra_reqs.1
         && let Some(req) = self.span_slice(dr.extra_reqs).iter().map(|&sp| self.str_at(sp)).find(|x| !entries.contains_key(x))
       {
-        return Err(err_plain::<SILENT>(SchemaErrorCode::DependentRequired, || format!("missing required field \"{req}\" (required by \"{}\")", self.str_at(dr.trig_span))));
+        return miss_err(req);
       }
     }
     Ok(())
@@ -237,12 +235,13 @@ impl CompiledSchema {
       } else {
         obj.addl
       };
-      if !M::RESOLVE || !self.has_defaults[node_id as usize] {
+      let updated = if !M::RESOLVE || !self.has_defaults[node_id as usize] {
         self.eval_val::<SILENT>(node_id, v, child_depth, steps).map_err(|e| err_key::<SILENT>(e, k))?;
-        if let Some(v_out) = &mut out {
-          v_out.push((k.clone(), v.clone()));
-        }
-      } else if let Some(u) = self.eval_node::<SILENT, Option<ConfigValue>>(node_id, v, child_depth, steps).map_err(|e| err_key::<SILENT>(e, k))? {
+        None
+      } else {
+        self.eval_node::<SILENT, Option<ConfigValue>>(node_id, v, child_depth, steps).map_err(|e| err_key::<SILENT>(e, k))?
+      };
+      if let Some(u) = updated {
         cow_vec(&mut out, &slice[..prefix + off], target_cap).push((k.clone(), u));
       } else if let Some(v_out) = &mut out {
         v_out.push((k.clone(), v.clone()));
@@ -292,6 +291,11 @@ impl CompiledSchema {
     }
     Ok(M::from_opt(cur))
   }
+  #[inline(always)]
+  fn num_bounds_ok(num: CompiledNumber, v: f64) -> bool {
+    ((num.flags & NUM_MIN) == 0 || if (num.flags & NUM_EMIN) != 0 { v > num.min } else { v >= num.min })
+      && ((num.flags & NUM_MAX) == 0 || if (num.flags & NUM_EMAX) != 0 { v < num.max } else { v <= num.max })
+  }
   #[cfg_attr(not(debug_assertions), inline(always))]
   pub(super) fn validate_leaf(&self, node: u32, val: &ConfigValue) -> bool {
     use ConfigValue as V;
@@ -301,18 +305,11 @@ impl CompiledSchema {
       (CompiledNode::Integer(ix), V::Int(i)) => self.integers[ix as usize].2.is_none() && *i >= self.integers[ix as usize].0 && *i <= self.integers[ix as usize].1,
       (CompiledNode::Number(nx), V::Float(f)) => {
         let num = self.numbers[nx as usize];
-        f.is_finite()
-          && ((num.flags & NUM_MIN) == 0 || if (num.flags & NUM_EMIN) != 0 { *f > num.min } else { *f >= num.min })
-          && ((num.flags & NUM_MAX) == 0 || if (num.flags & NUM_EMAX) != 0 { *f < num.max } else { *f <= num.max })
-          && (num.mult == NO_IDX || self.mults[num.mult as usize].matches_f64(*f))
+        f.is_finite() && Self::num_bounds_ok(num, *f) && (num.mult == NO_IDX || self.mults[num.mult as usize].matches_f64(*f))
       }
       (CompiledNode::Number(nx), V::Int(i)) => {
         let num = self.numbers[nx as usize];
-        ((num.flags & (NUM_MIN | NUM_MAX)) == 0
-          || (i.unsigned_abs() <= (1u64 << 53)
-            && ((num.flags & NUM_MIN) == 0 || if (num.flags & NUM_EMIN) != 0 { (*i as f64) > num.min } else { (*i as f64) >= num.min })
-            && ((num.flags & NUM_MAX) == 0 || if (num.flags & NUM_EMAX) != 0 { (*i as f64) < num.max } else { (*i as f64) <= num.max })))
-          && (num.mult == NO_IDX || self.mults[num.mult as usize].matches_i64(*i))
+        ((num.flags & (NUM_MIN | NUM_MAX)) == 0 || (i.unsigned_abs() <= (1u64 << 53) && Self::num_bounds_ok(num, *i as f64))) && (num.mult == NO_IDX || self.mults[num.mult as usize].matches_i64(*i))
       }
       (CompiledNode::String(min_l, max_l), V::String(s)) => min_l <= 1 && s.len() >= min_l as usize && (max_l == u32::MAX || s.len() <= max_l as usize),
       (CompiledNode::StringConst(sp), V::String(s)) => eq_span(self.strings.as_bytes(), sp, s.as_bytes()),
@@ -343,8 +340,9 @@ impl CompiledSchema {
     if min == 0 && max == usize::MAX {
       return Ok(());
     }
+    let too_few = || err_plain::<SILENT>(SchemaErrorCode::Contains, || format!("fewer than {min} matching items for contains"));
     if arr.len() < min {
-      return Err(err_plain::<SILENT>(SchemaErrorCode::Contains, || format!("fewer than {min} matching items for contains")));
+      return Err(too_few());
     }
     if arr.is_empty() {
       return Ok(());
@@ -369,7 +367,7 @@ impl CompiledSchema {
         Err(_) => {}
       }
       if matches + (arr.len() - i - 1) < min {
-        return Err(err_plain::<SILENT>(SchemaErrorCode::Contains, || format!("fewer than {min} matching items for contains")));
+        return Err(too_few());
       }
     }
     Ok(())

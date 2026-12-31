@@ -14,12 +14,10 @@ pub(crate) use {
 
 use crate::{
   context::Context,
-  fiber::{Disposable, Fiber, WeakFiber},
-  inspect::ServiceInfo,
-  reflect::{Inject, RealmId, check_admission},
-  utils::{CachePadded, CoreError, FastSet, Key},
+  fiber::Fiber,
+  reflect::{RealmId, check_admission},
+  utils::{CachePadded, FastSet},
 };
-use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
   any::{Any, type_name},
@@ -187,21 +185,9 @@ impl ServiceBinding {
   pub(crate) fn provider_fiber(&self) -> &Fiber {
     self.ctx.fiber()
   }
-  #[inline]
-  pub(crate) async fn wait_dependents_empty(&self) {
-    self.wait_dependents_empty_inner().await
-  }
 }
 
 impl BindingChain {
-  #[inline]
-  pub(crate) fn ids(&self) -> BindingChainIds {
-    self.ids_inner()
-  }
-  #[inline]
-  pub(crate) fn remove_dependent(&self, fiber_id: u64) {
-    self.remove_dependent_inner(fiber_id);
-  }
   #[inline]
   pub(crate) fn try_add_dependent(&self, fiber: &Fiber, svcs: &ServiceRegistryInner) -> bool {
     for (j, dep) in self.iter().enumerate() {
@@ -238,74 +224,5 @@ impl ServiceRegistryInner {
     if self.has_binding_id(&binding.name, binding.realm, binding.id) {
       self.notify_service_change(&binding.ctx, &binding.name, binding.realm);
     }
-  }
-  #[inline]
-  pub(crate) fn remove_contender(&self, fid: u64, keys: &[(Arc<str>, RealmId)]) {
-    self.remove_contender_inner(fid, keys);
-  }
-  #[inline]
-  pub(crate) fn unregister_binding(&self, binding: &Arc<ServiceBinding>, notify: bool, detach: Option<(Key, u64)>) -> (bool, bool) {
-    self.unregister_binding_with_detach(binding, notify, detach)
-  }
-  #[inline]
-  pub(crate) fn wake_contenders(&self, name: &str, realm: RealmId) {
-    self.wake_contenders_inner(name, realm);
-  }
-  #[inline]
-  pub(crate) fn is_slot_occupied_by_other(&self, name: &str, realm: RealmId, fiber_id: u64) -> bool {
-    self.is_slot_occupied_by_other_inner(name, realm, fiber_id)
-  }
-  #[inline]
-  pub(crate) fn reserve_slots(&self, fiber: &Fiber, ctx: &Context, provide: &[String]) -> Result<Vec<ReservedSlot>, Vec<String>> {
-    self.reserve_slots_inner(fiber, ctx, provide)
-  }
-  #[inline]
-  pub(crate) fn release_reservations(&self, reserved: &[ReservedSlot], wake: bool) -> Vec<(Arc<str>, RealmId)> {
-    self.release_reservations_inner(reserved, wake)
-  }
-  #[inline]
-  pub(crate) fn update_watchers(&self, fiber: &Fiber, ctx: &Context, old_inject: &Inject, new_inject: &Inject) {
-    self.update_watchers_inner(fiber, ctx, old_inject, new_inject);
-  }
-  #[inline]
-  pub(crate) fn snapshot_services(&self) -> Vec<ServiceInfo> {
-    self.snapshot_services_inner()
-  }
-  #[inline]
-  pub(crate) fn resolve_provider_fiber_id(&self, name: &str, realm: RealmId) -> Option<u64> {
-    self.resolve_provider_fiber_id_inner(name, realm)
-  }
-  #[inline]
-  pub(crate) fn lookup_slot(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<BindingChain> {
-    self.lookup_slot_inner(name, realm, check_ctx, strict)
-  }
-}
-
-impl From<WeakFiber> for ScopeStore {
-  #[inline]
-  fn from(owner_fiber: WeakFiber) -> Self {
-    Self::new_inner(owner_fiber)
-  }
-}
-impl ScopeStore {
-  #[inline(always)]
-  pub(crate) fn is_disposed(&self) -> bool {
-    self.is_disposed_inner()
-  }
-  #[inline]
-  pub(crate) fn is_sync_disposable(&self) -> bool {
-    self.is_sync_disposable_inner()
-  }
-  #[inline]
-  pub(crate) fn attach_disposable(self: &Arc<Self>, disp: Disposable, attach_owner: bool) -> Result<(), CoreError> {
-    self.attach_disposable_inner(disp, attach_owner)
-  }
-  #[inline]
-  pub(crate) fn dispose_sync(&self) -> Result<(), CoreError> {
-    self.dispose_sync_inner()
-  }
-  #[inline]
-  pub(crate) fn dispose(&self) -> BoxFuture<'_, Result<(), CoreError>> {
-    self.dispose_inner()
   }
 }

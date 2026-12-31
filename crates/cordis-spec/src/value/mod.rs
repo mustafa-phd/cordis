@@ -159,28 +159,26 @@ fn eq_objects<'a, const BUDGETED: bool>(x: &'a ConfigObject, y: &'a ConfigObject
     }
     i += 1;
   }
-  match y.0.as_deref() {
-    _ if i == xs.len() => Ok(true),
-    Some(yd) if !yd.1.0.is_empty() => {
-      let seed = hash_seed();
-      for (k, v) in &xs[i..] {
+  if i == xs.len() {
+    return Ok(true);
+  }
+  let indexed = y.0.as_deref().filter(|yd| !yd.1.0.is_empty()).map(|yd| (yd, hash_seed()));
+  for (k, v) in &xs[i..] {
+    let yv = match indexed {
+      Some((yd, seed)) => {
         let Some(j) = yd.1.get_hashed(hash_str_with_seed(k, seed), |j| yd.0[j].0.as_bytes() == k.as_bytes()) else { return Ok(false) };
-        if !eq_or_push::<BUDGETED>(v, &yd.0[j].1, next_d, steps, st)? {
-          return Ok(false);
-        }
+        &yd.0[j].1
       }
-      Ok(true)
-    }
-    _ => {
-      for (k, v) in &xs[i..] {
+      None => {
         let Some((_, yv)) = ys.iter().find(|(yk, _)| yk.as_bytes() == k.as_bytes()) else { return Ok(false) };
-        if !eq_or_push::<BUDGETED>(v, yv, next_d, steps, st)? {
-          return Ok(false);
-        }
+        yv
       }
-      Ok(true)
+    };
+    if !eq_or_push::<BUDGETED>(v, yv, next_d, steps, st)? {
+      return Ok(false);
     }
   }
+  Ok(true)
 }
 #[inline(never)]
 fn eq_loop<'a, const BUDGETED: bool>(steps: &mut usize, first: impl FnOnce(&mut Vec<(&'a ConfigValue, &'a ConfigValue, usize)>, &mut usize) -> Result<bool, bool>) -> Result<bool, bool> {

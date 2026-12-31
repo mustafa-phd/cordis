@@ -198,19 +198,10 @@ impl WildSegMap {
         }
         None => {
           let Some(pos) = v.iter().position(|(k, _)| *k == key) else { return 0 };
-          let cur = &v[pos].1;
-          if cur.len() == 1 && cur[0].0 == delim && cur[0].1.as_ref() == segments.as_ref() {
-            v.swap_remove(pos);
-            return -1;
-          }
-          let mut vec = cur.to_vec();
-          if !remove_wild_pat(&mut vec, delim, segments) {
-            return 0;
-          }
-          if vec.is_empty() {
-            v.swap_remove(pos);
-          } else {
-            v[pos].1 = Arc::from(vec);
+          let Some(next) = remove_from_wild_pats(&v[pos].1, delim, segments) else { return 0 };
+          match next {
+            None => _ = v.swap_remove(pos),
+            Some(arc) => v[pos].1 = arc,
           }
           -1
         }
@@ -242,6 +233,13 @@ fn upsert_wild_pat(vec: &mut Vec<WildPat>, delim: u8, segments: &Arc<[WildcardSe
 fn remove_wild_pat(vec: &mut Vec<WildPat>, delim: u8, segments: &[WildcardSeg]) -> bool {
   vec.iter().position(|p| p.0 == delim && p.1.as_ref() == segments).is_some_and(|pos| (vec.swap_remove(pos), true).1)
 }
+fn remove_from_wild_pats(cur: &[WildPat], delim: u8, segments: &[WildcardSeg]) -> Option<Option<Arc<[WildPat]>>> {
+  if cur.len() == 1 && cur[0].0 == delim && cur[0].1.as_ref() == segments {
+    return Some(None);
+  }
+  let mut vec = cur.to_vec();
+  remove_wild_pat(&mut vec, delim, segments).then(|| (!vec.is_empty()).then(|| Arc::from(vec)))
+}
 fn update_seg_map<K: Eq + Hash>(map: &mut FastMap<K, Arc<[WildPat]>>, key: K, delim: u8, segments: &Arc<[WildcardSeg]>, pattern: &Arc<str>, entries: Option<Arc<[Arc<HookEntry>]>>) -> isize {
   match entries {
     Some(es) => {
@@ -250,20 +248,11 @@ fn update_seg_map<K: Eq + Hash>(map: &mut FastMap<K, Arc<[WildPat]>>, key: K, de
       (map.insert(key, Arc::from(vec)), isize::from(added)).1
     }
     None => {
-      let Some(cur) = map.get(&key) else { return 0 };
-      if cur.len() == 1 && cur[0].0 == delim && cur[0].1.as_ref() == segments.as_ref() {
-        map.remove(&key);
-        return -1;
+      let Some(next) = map.get(&key).and_then(|cur| remove_from_wild_pats(cur, delim, segments)) else { return 0 };
+      match next {
+        None => _ = map.remove(&key),
+        Some(arc) => _ = map.insert(key, arc),
       }
-      let mut vec = cur.to_vec();
-      if !remove_wild_pat(&mut vec, delim, segments) {
-        return 0;
-      }
-      if vec.is_empty() {
-        map.remove(&key)
-      } else {
-        map.insert(key, Arc::from(vec))
-      };
       -1
     }
   }

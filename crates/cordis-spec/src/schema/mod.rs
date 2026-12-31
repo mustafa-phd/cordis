@@ -204,39 +204,32 @@ impl SchemaMeta {
     self.title.is_none() && self.description.is_none() && self.default.is_none() && self.examples.is_none() && self.deprecated.is_none() && self.read_only.is_none() && self.write_only.is_none()
   }
 }
-impl Serialize for SchemaMeta {
+struct GuardedRef<'a, T>(&'a T);
+impl<T: Serialize> Serialize for GuardedRef<'_, T> {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeStruct as _;
-    let hr = s.is_human_readable();
-    let (et, ed, ef, ex, ep, er, ew) = (
-      !hr || self.title.is_some(),
-      !hr || self.description.is_some(),
-      !hr || self.default.is_some(),
-      !hr || self.examples.is_some(),
-      !hr || self.deprecated.is_some(),
-      !hr || self.read_only.is_some(),
-      !hr || self.write_only.is_some(),
-    );
-    let len = usize::from(et) + usize::from(ed) + usize::from(ef) + usize::from(ex) + usize::from(ep) + usize::from(er) + usize::from(ew);
-    let mut st = s.serialize_struct("SchemaMeta", len)?;
-    et.then(|| st.serialize_field("title", &self.title)).transpose()?;
-    ed.then(|| st.serialize_field("description", &self.description)).transpose()?;
-    ef.then(|| st.serialize_field("default", &self.default)).transpose()?;
-    if ex {
-      struct GuardedExamples<'a>(&'a Option<Vec<ConfigValue>>);
-      impl Serialize for GuardedExamples<'_> {
-        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-          guarded::serialize(self.0, s)
-        }
-      }
-      st.serialize_field("examples", &GuardedExamples(&self.examples))?;
-    }
-    ep.then(|| st.serialize_field("deprecated", &self.deprecated)).transpose()?;
-    er.then(|| st.serialize_field("read_only", &self.read_only)).transpose()?;
-    ew.then(|| st.serialize_field("write_only", &self.write_only)).transpose()?;
-    st.end()
+    guarded::serialize(self.0, s)
   }
 }
+macro_rules! impl_hr_serialize {
+  ($ty:ident, $name:literal; req: [$($rf:ident),*]; opt: [$($of:ident $(as $wrap:ident)?),+]) => {
+    impl Serialize for $ty {
+      fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        let hr = s.is_human_readable();
+        let len = 0usize $(+ { let _ = stringify!($rf); 1 })* $(+ usize::from(!hr || self.$of.is_some()))+;
+        let mut st = s.serialize_struct($name, len)?;
+        $(st.serialize_field(stringify!($rf), &self.$rf)?;)*
+        $(if !hr || self.$of.is_some() {
+          st.serialize_field(stringify!($of), &impl_hr_serialize!(@val &self.$of $(, $wrap)?))?;
+        })+
+        st.end()
+      }
+    }
+  };
+  (@val $e:expr) => { $e };
+  (@val $e:expr, GuardedRef) => { GuardedRef($e) };
+}
+impl_hr_serialize!(SchemaMeta, "SchemaMeta"; req: []; opt: [title, description, default, examples as GuardedRef, deprecated, read_only, write_only]);
 pub struct SchemaType {
   kind: SchemaKind,
   meta: Option<Box<SchemaMeta>>,
@@ -308,64 +301,17 @@ impl<'de> Deserialize<'de> for SchemaType {
       let (kind, meta) = <(SchemaKind, Option<Box<SchemaMeta>>)>::deserialize(d)?;
       return Ok(Self::from_parts(kind, meta));
     }
-    struct LegacyVariantAccess<'a, A>(&'a mut A);
-    impl<'de, A: serde::de::MapAccess<'de>> serde::de::VariantAccess<'de> for LegacyVariantAccess<'_, A> {
+    struct PrependKey<'a, A>(Option<String>, &'a mut A);
+    impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for PrependKey<'_, A> {
       type Error = A::Error;
-      fn unit_variant(self) -> Result<(), Self::Error> {
-        self.0.next_value()
-      }
-      fn newtype_variant_seed<T: serde::de::DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Self::Error> {
-        self.0.next_value_seed(seed)
-      }
-      fn tuple_variant<V: serde::de::Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error> {
-        struct TupleSeed<V>(usize, V);
-        impl<'de, V: serde::de::Visitor<'de>> serde::de::DeserializeSeed<'de> for TupleSeed<V> {
-          type Value = V::Value;
-          fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-            d.deserialize_tuple(self.0, self.1)
-          }
+      fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+        match self.0.take() {
+          Some(k) => seed.deserialize(serde::de::value::StringDeserializer::<A::Error>::new(k)).map(Some),
+          None => self.1.next_key_seed(seed),
         }
-        self.0.next_value_seed(TupleSeed(len, visitor))
       }
-      fn struct_variant<V: serde::de::Visitor<'de>>(self, fields: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
-        struct StructSeed<V>(&'static [&'static str], V);
-        impl<'de, V: serde::de::Visitor<'de>> serde::de::DeserializeSeed<'de> for StructSeed<V> {
-          type Value = V::Value;
-          fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-            d.deserialize_struct("", self.0, self.1)
-          }
-        }
-        self.0.next_value_seed(StructSeed(fields, visitor))
-      }
-    }
-    struct LegacyEnumAccess<'a, A> {
-      key: String,
-      map: &'a mut A,
-    }
-    impl<'a, 'de, A: serde::de::MapAccess<'de>> serde::de::EnumAccess<'de> for LegacyEnumAccess<'a, A> {
-      type Error = A::Error;
-      type Variant = LegacyVariantAccess<'a, A>;
-      fn variant_seed<V: serde::de::DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error> {
-        let v = seed.deserialize(serde::de::value::StringDeserializer::<A::Error>::new(self.key))?;
-        Ok((v, LegacyVariantAccess(self.map)))
-      }
-    }
-    struct LegacyKindDeserializer<'a, A> {
-      key: String,
-      map: &'a mut A,
-    }
-    impl<'de, A: serde::de::MapAccess<'de>> serde::Deserializer<'de> for LegacyKindDeserializer<'_, A> {
-      type Error = A::Error;
-      fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        self.deserialize_enum("SchemaType", &[], visitor)
-      }
-      fn deserialize_enum<V: serde::de::Visitor<'de>>(self, _name: &'static str, _variants: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
-        visitor.visit_enum(LegacyEnumAccess { key: self.key, map: self.map })
-      }
-      serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf option unit unit_struct newtype_struct seq tuple
-        tuple_struct map struct identifier ignored_any
+      fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+        self.1.next_value_seed(seed)
       }
     }
     struct SchemaTypeVisitor;
@@ -386,26 +332,17 @@ impl<'de> Deserialize<'de> for SchemaType {
           let mut cur = Some(first_key);
           while let Some(k) = cur {
             match k.as_str() {
-              "kind" => {
-                if kind.is_some() {
-                  return Err(serde::de::Error::duplicate_field("kind"));
-                }
-                kind = Some(map.next_value()?);
-              }
-              "meta" => {
-                if meta.is_some() {
-                  return Err(serde::de::Error::duplicate_field("meta"));
-                }
-                meta = Some(map.next_value()?);
-              }
+              "kind" if kind.is_none() => kind = Some(map.next_value()?),
+              "kind" => return Err(serde::de::Error::duplicate_field("kind")),
+              "meta" if meta.is_none() => meta = Some(map.next_value()?),
+              "meta" => return Err(serde::de::Error::duplicate_field("meta")),
               other => return Err(serde::de::Error::unknown_field(other, &["kind", "meta"])),
             }
             cur = map.next_key()?;
           }
-          let kind = kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?;
-          Ok(SchemaType::from_parts(kind, meta.flatten()))
+          Ok(SchemaType::from_parts(kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?, meta.flatten()))
         } else {
-          let kind = SchemaKind::deserialize(LegacyKindDeserializer { key: first_key, map: &mut map })?;
+          let kind = SchemaKind::deserialize(serde::de::value::MapAccessDeserializer::new(PrependKey(Some(first_key), &mut map)))?;
           if let Some(extra) = map.next_key::<String>()? {
             return Err(serde::de::Error::custom(format!("unexpected trailing field `{extra}` in SchemaType")));
           }
@@ -439,18 +376,7 @@ impl Field {
     with_description(description: impl Into<String>) => description = Some(description.into());
   }
 }
-impl Serialize for Field {
-  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeStruct as _;
-    let (ed, es) = (!s.is_human_readable() || self.default.is_some(), !s.is_human_readable() || self.description.is_some());
-    let mut st = s.serialize_struct("Field", 2 + usize::from(ed) + usize::from(es))?;
-    st.serialize_field("schema", &self.schema)?;
-    st.serialize_field("required", &self.required)?;
-    ed.then(|| st.serialize_field("default", &self.default)).transpose()?;
-    es.then(|| st.serialize_field("description", &self.description)).transpose()?;
-    st.end()
-  }
-}
+impl_hr_serialize!(Field, "Field"; req: [schema, required]; opt: [default, description]);
 macro_rules! schema_mutators {
   ($($m:ident($ty:ty) => $($pat:ident)|+ { $field:ident };)+) => {
     $(pub fn $m(mut self, val: $ty) -> Self {

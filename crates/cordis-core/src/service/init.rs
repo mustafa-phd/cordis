@@ -380,16 +380,19 @@ pub(crate) struct ScopeStore {
   owner_fiber: WeakFiber,
   state: OnceLock<Box<ScopeStoreInner>>,
 }
-impl ScopeStore {
-  pub(super) fn new_inner(owner_fiber: WeakFiber) -> Self {
+impl From<WeakFiber> for ScopeStore {
+  #[inline]
+  fn from(owner_fiber: WeakFiber) -> Self {
     Self { disposed: AtomicU8::new(SCOPE_OPEN), owner_fiber, state: OnceLock::new() }
   }
+}
+impl ScopeStore {
   #[inline]
   fn inner(&self) -> &ScopeStoreInner {
     self.state.get_or_init(|| Box::new(ScopeStoreInner::default()))
   }
   #[inline(always)]
-  pub(super) fn is_disposed_inner(&self) -> bool {
+  pub(crate) fn is_disposed(&self) -> bool {
     self.disposed.load(Ordering::Acquire) == SCOPE_DISPOSED
   }
   #[inline(always)]
@@ -402,7 +405,8 @@ impl ScopeStore {
       inner.checking_done.notify_waiters();
     }
   }
-  pub(super) fn is_sync_disposable_inner(&self) -> bool {
+  #[inline]
+  pub(crate) fn is_sync_disposable(&self) -> bool {
     match self.disposed.load(Ordering::Acquire) {
       SCOPE_DISPOSED => return true,
       SCOPE_CHECKING => return false,
@@ -410,7 +414,8 @@ impl ScopeStore {
     }
     self.state.get().is_none_or(|inner| lock(&inner.disposables).items.iter().all(Disposable::is_sync_disposable))
   }
-  pub(super) fn attach_disposable_inner(self: &Arc<Self>, disp: Disposable, attach_owner: bool) -> Result<(), CoreError> {
+  #[inline]
+  pub(crate) fn attach_disposable(self: &Arc<Self>, disp: Disposable, attach_owner: bool) -> Result<(), CoreError> {
     if !self.is_open() {
       return Err(CoreError::Disposed);
     }
@@ -423,7 +428,7 @@ impl ScopeStore {
       }
       state.items.push(disp);
     }
-    if attach_owner && lock(&inner.owner_hook).is_none() && !self.is_disposed_inner() {
+    if attach_owner && lock(&inner.owner_hook).is_none() && !self.is_disposed() {
       let Some(hook) = self.owner_fiber.upgrade().and_then(|owner| owner.attach_scope_store(Arc::clone(self)).ok()) else {
         let mut state = lock(&inner.disposables);
         if let Some(pos) = state.items.iter().rposition(|d| d.id() == disp_id) {
@@ -432,7 +437,7 @@ impl ScopeStore {
         return Err(CoreError::Disposed);
       };
       let mut slot = lock(&inner.owner_hook);
-      if self.is_disposed_inner() || slot.is_some() {
+      if self.is_disposed() || slot.is_some() {
         drop(slot);
         hook.detach_from_owner();
       } else {
@@ -478,17 +483,23 @@ impl ScopeStore {
     inner.checking_done.notify_waiters();
     first_err.map_or(Ok(()), Err)
   }
-  pub(super) fn dispose_sync_inner(&self) -> Result<(), CoreError> {
+  fn try_claim_checking(&self) -> Result<bool, CoreError> {
+    match self.disposed.compare_exchange(SCOPE_OPEN, SCOPE_CHECKING, Ordering::SeqCst, Ordering::SeqCst) {
+      Ok(_) => Ok(true),
+      Err(SCOPE_DISPOSED) => Ok(false),
+      Err(_) => Err(CoreError::AsyncDisposalRequired),
+    }
+  }
+  #[inline]
+  pub(crate) fn dispose_sync(&self) -> Result<(), CoreError> {
     match self.disposed.load(Ordering::Acquire) {
       SCOPE_DISPOSED => return Ok(()),
       SCOPE_CHECKING => return Err(CoreError::AsyncDisposalRequired),
       _ => {}
     }
     let Some(inner) = self.state.get() else {
-      match self.disposed.compare_exchange(SCOPE_OPEN, SCOPE_CHECKING, Ordering::SeqCst, Ordering::SeqCst) {
-        Ok(_) => {}
-        Err(SCOPE_DISPOSED) => return Ok(()),
-        Err(_) => return Err(CoreError::AsyncDisposalRequired),
+      if !self.try_claim_checking()? {
+        return Ok(());
       }
       let Some(inner) = self.state.get() else {
         self.finish_checking(SCOPE_DISPOSED);
@@ -515,15 +526,15 @@ impl ScopeStore {
       if state.items.iter().any(|d| !d.is_sync_disposable()) {
         return Err(CoreError::AsyncDisposalRequired);
       }
-      match self.disposed.compare_exchange(SCOPE_OPEN, SCOPE_CHECKING, Ordering::SeqCst, Ordering::SeqCst) {
-        Ok(_) => (std::mem::take(&mut state.items), state.pending_err.take()),
-        Err(SCOPE_DISPOSED) => return Ok(()),
-        Err(_) => return Err(CoreError::AsyncDisposalRequired),
+      if !self.try_claim_checking()? {
+        return Ok(());
       }
+      (std::mem::take(&mut state.items), state.pending_err.take())
     };
     self.finish_dispose_sync(inner, drained, prior_err)
   }
-  pub(super) fn dispose_inner(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+  #[inline]
+  pub(crate) fn dispose(&self) -> BoxFuture<'_, Result<(), CoreError>> {
     Box::pin(async move {
       loop {
         match self.disposed.compare_exchange(SCOPE_OPEN, SCOPE_DISPOSED, Ordering::SeqCst, Ordering::SeqCst) {
@@ -552,6 +563,18 @@ impl ScopeStore {
       first_err.map_or(Ok(()), Err)
     })
   }
+  fn store_instance(&self, inner: &ScopeStoreInner, binding_id: u64, val: &AnyArc) {
+    let mut instances = write(&inner.instances);
+    if self.disposed.load(Ordering::SeqCst) == SCOPE_OPEN {
+      _ = instances.insert(binding_id, Arc::clone(val));
+    }
+  }
+  fn prepare_scoped_exec(&self, ctx: &Context, provider_ctx: &Context) -> Result<Context, CoreError> {
+    if self.disposed.load(Ordering::SeqCst) != SCOPE_OPEN {
+      return Err(CoreError::Disposed);
+    }
+    Ok(provider_ctx.scoped_exec_ctx(ctx))
+  }
   pub(super) fn get_or_init(&self, ctx: &Context, slot: &FactorySlot<LazyFactoryFn>, coord: &InitCoordinator) -> Result<AnyArc, CoreError> {
     if !self.is_open() {
       return Err(CoreError::Disposed);
@@ -563,18 +586,10 @@ impl ScopeStore {
       slot.provider_ctx.fiber(),
       || read(&inner.instances).get(&slot.binding_id).cloned(),
       || {
-        if self.disposed.load(Ordering::SeqCst) != SCOPE_OPEN {
-          return Err(CoreError::Disposed);
-        }
-        let exec_ctx = slot.provider_ctx.scoped_exec_ctx(ctx);
+        let exec_ctx = self.prepare_scoped_exec(ctx, &slot.provider_ctx)?;
         crate::utils::catch_sync(&slot.name, || (slot.factory)(&exec_ctx))
       },
-      |val| {
-        let mut instances = write(&inner.instances);
-        if self.disposed.load(Ordering::SeqCst) == SCOPE_OPEN {
-          _ = instances.insert(slot.binding_id, Arc::clone(val));
-        }
-      },
+      |val| self.store_instance(inner, slot.binding_id, val),
     )
   }
   pub(super) async fn get_or_init_async(&self, ctx: &Context, slot: &FactorySlot<AsyncFactoryFn>, coord: &AsyncInitCoordinator) -> Result<AnyArc, CoreError> {
@@ -589,18 +604,10 @@ impl ScopeStore {
         slot.provider_ctx.fiber(),
         || read(&inner.instances).get(&slot.binding_id).cloned(),
         || async {
-          if self.disposed.load(Ordering::SeqCst) != SCOPE_OPEN {
-            return Err(CoreError::Disposed);
-          }
-          let exec_ctx = slot.provider_ctx.scoped_exec_ctx(ctx);
+          let exec_ctx = self.prepare_scoped_exec(ctx, &slot.provider_ctx)?;
           catch_async_res(&slot.name, || (slot.factory)(exec_ctx)).await
         },
-        |val| {
-          let mut instances = write(&inner.instances);
-          if self.disposed.load(Ordering::SeqCst) == SCOPE_OPEN {
-            _ = instances.insert(slot.binding_id, Arc::clone(val));
-          }
-        },
+        |val| self.store_instance(inner, slot.binding_id, val),
       )
       .await
   }

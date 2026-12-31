@@ -242,18 +242,6 @@ impl Context {
       Err(e) => Some(Self::box_err_msg(&e)),
     }
   }
-  #[inline(always)]
-  fn reg_with_bail<E: EventKey, T: Clone + Send + Sync + 'static, F: Send + Sync + 'static>(
-    &self, kind: EventListenerKind, l: F, once: bool, o: EventOptions, mk_unit: impl FnOnce(F) -> T, mk_shared: impl FnOnce(Arc<F>) -> (T, AnyBox),
-  ) -> Result<Disposable, CoreError> {
-    let (typed, bail) = if TypeId::of::<E::Output>() == TypeId::of::<()>() {
-      (mk_unit(l), None)
-    } else {
-      let (t, b) = mk_shared(Arc::new(l));
-      (t, Some(b))
-    };
-    self.reg_typed::<E, _>(kind, typed, bail, o, once)
-  }
   pub(super) fn reg_sync<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(
     &self, l: F, once: bool, o: EventOptions,
   ) -> Result<Disposable, CoreError> {
@@ -271,20 +259,17 @@ impl Context {
   pub(super) fn reg_async<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
     &self, l: F, once: bool, o: EventOptions,
   ) -> Result<Disposable, CoreError> {
-    self.reg_with_bail::<E, TypedAsyncEmit<E::Payload>, _>(
-      EventListenerKind::Async,
-      l,
-      once,
-      o,
-      |l| Arc::new(move |p: Arc<E::Payload>, cx: &mut TaskContext<'_>| poll_async_unit(E::NAME, cx, || l(p))),
-      |a| {
-        let le = Arc::clone(&a);
-        (
-          Arc::new(move |p: Arc<E::Payload>, cx: &mut TaskContext<'_>| poll_async_unit(E::NAME, cx, || le(p))),
-          Box::new(Arc::new(move |p: Arc<E::Payload>, cx: &mut TaskContext<'_>| poll_async_res(E::NAME, cx, || a(p))) as TypedAsync<E::Payload, E::Output>),
-        )
-      },
-    )
+    let (typed, bail): (TypedAsyncEmit<E::Payload>, Option<AnyBox>) = if TypeId::of::<E::Output>() == TypeId::of::<()>() {
+      (Arc::new(move |p: Arc<E::Payload>, cx: &mut TaskContext<'_>| poll_async_unit(E::NAME, cx, || l(p))), None)
+    } else {
+      let a = Arc::new(l);
+      let le = Arc::clone(&a);
+      (
+        Arc::new(move |p: Arc<E::Payload>, cx: &mut TaskContext<'_>| poll_async_unit(E::NAME, cx, || le(p))),
+        Some(Box::new(Arc::new(move |p: Arc<E::Payload>, cx: &mut TaskContext<'_>| poll_async_res(E::NAME, cx, || a(p))) as TypedAsync<E::Payload, E::Output>)),
+      )
+    };
+    self.reg_typed::<E, _>(EventListenerKind::Async, typed, bail, o, once)
   }
   #[allow(clippy::too_many_arguments)]
   fn register_entry(
@@ -336,15 +321,13 @@ impl Context {
     let disp = fiber.attach_event_hook(self, Arc::clone(bus), Arc::clone(&entry), effect_label).inspect_err(|_| {
       (entry.state.swap(STATE_DEAD, Ordering::SeqCst) != STATE_DEAD).then(|| bus.delta_live(wild_bits, false));
     })?;
+    let disp_weak = disp.downgrade();
+    _ = entry.disposable.set(disp_weak.clone());
     if let Some(sig) = options.signal {
-      let disp_weak = disp.downgrade();
-      _ = entry.disposable.set(disp_weak.clone());
       let sub = sig.on_abort_scoped(move || disp_weak.dispose_sync());
       _ = entry.abort_sub.set(Box::new(Mutex::new(Some(sub))));
       std::sync::atomic::fence(Ordering::SeqCst);
       (!entry.is_alive()).then(|| entry.abort_sub.get().map(|slot| lock(slot).take()));
-    } else {
-      _ = entry.disposable.set(disp.downgrade());
     }
     if entry.is_alive() {
       let max = bus.max_listeners.load(Ordering::Relaxed);

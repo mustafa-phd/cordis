@@ -468,24 +468,14 @@ impl EventOptions {
     (signal, with_signal, signal, AbortSignal, |v| v),
     (label, with_label, label, impl Into<Arc<str>>, Into::into),
   );
-  pub fn is_prepend(&self) -> bool {
-    self.prepend.unwrap_or(false)
-  }
-  pub fn is_global(&self) -> bool {
-    self.global.unwrap_or(false)
-  }
-  pub fn get_priority(&self) -> i32 {
-    self.priority.unwrap_or(0)
-  }
-  pub fn get_label(&self) -> Option<&str> {
-    self.label.as_deref()
-  }
-  pub fn get_max_calls(&self) -> Option<usize> {
-    self.max_calls
-  }
-  pub fn get_signal(&self) -> Option<&AbortSignal> {
-    self.signal.as_ref()
-  }
+  impl_ctx_fwd!(sync:
+    is_prepend() -> bool => |s| s.prepend.unwrap_or(false);
+    is_global() -> bool => |s| s.global.unwrap_or(false);
+    get_priority() -> i32 => |s| s.priority.unwrap_or(0);
+    get_label() -> Option<&str> => |s| s.label.as_deref();
+    get_max_calls() -> Option<usize> => |s| s.max_calls;
+    get_signal() -> Option<&AbortSignal> => |s| s.signal.as_ref();
+  );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

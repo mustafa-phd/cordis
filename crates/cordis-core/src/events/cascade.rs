@@ -55,7 +55,7 @@ fn invoke_inner_slot<O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result
   slot: &Mutex<Option<F>>, name: &'static str, is_terminal_dup: bool,
 ) -> BoxFuture<'static, Result<O, CoreError>> {
   match lock(slot).take() {
-    Some(f) => catch_sync(name, || Ok(f())).unwrap_or_else(|e| Box::pin(ready(Err(e)))),
+    Some(f) => cascade_invoke_inner(name, Some(f)),
     None if is_terminal_dup => cascade_dup_err(name),
     None => cascade_invoke_inner::<O, F>(name, None),
   }
@@ -166,10 +166,7 @@ fn cascade_dup_err<O: Send + 'static>(name: &'static str) -> BoxFuture<'static, 
 #[inline]
 fn terminal_next<O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(name: &'static str, inner: F) -> AsyncNext<O> {
   let inner_slot = Mutex::new(Some(inner));
-  Arc::new(move || match lock(&inner_slot).take() {
-    Some(f) => catch_sync(name, || Ok(f())).unwrap_or_else(|e| Box::pin(ready(Err(e)))),
-    None => cascade_dup_err(name),
-  })
+  Arc::new(move || invoke_inner_slot(&inner_slot, name, true))
 }
 
 impl Context {
