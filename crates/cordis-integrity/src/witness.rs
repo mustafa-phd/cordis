@@ -8,7 +8,7 @@ use crate::hash::{BLAKE3_HASH_LEN, Blake3Hash, blake3_hash};
 use crate::merkle::{MAX_MERKLE_PROOF_LEN, MerkleConsistencyProof, merkle_empty_root, verify_consistency};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pqc::current_unix_secs;
-use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey};
+use crate::pqc::{C2spKeyType, MlDsa65PublicKey, MlDsa65SecretKey};
 use crate::trust_store::{TrustStore, validate_c2sp_signer_name};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
@@ -275,6 +275,13 @@ impl WitnessLogConfig {
   }
   pub fn with_trust_store(origin: impl Into<String>, store: Arc<TrustStore>) -> Result<Self, IntegrityError> {
     Self::new(origin, WitnessLogKey::TrustStore(store))
+  }
+  pub fn from_c2sp_vkey(vkey: &str) -> Result<Self, IntegrityError> {
+    let (signer_name, key_type, pk) = MlDsa65PublicKey::from_c2sp_vkey(vkey)?;
+    if key_type != C2spKeyType::Checkpoint {
+      return Err(IntegrityError::InvalidKey(format!("C2SP witness verifier key cannot configure a log origin (expected type 0x{:02x}, got 0x{:02x})", C2spKeyType::Checkpoint as u8, key_type as u8)));
+    }
+    Self::with_public_key(signer_name.clone(), pk)?.with_signer_name(signer_name)
   }
   pub fn with_signer_name(mut self, signer_name: impl Into<String>) -> Result<Self, IntegrityError> {
     let signer_name = signer_name.into();

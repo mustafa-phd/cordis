@@ -4,7 +4,7 @@ mod update;
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_with_limits, encode_postcard_into_bounded};
 use crate::error::{ErrorSlot, IntegrityError, bounded_seq_seed, bounded_str_seed, check_bounded_str, check_limit, map_encode_bounded_err, ser_err, slot_check};
 use crate::hash::Blake3Hash;
-use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey};
+use crate::pqc::{C2spKeyType, ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey};
 use serde_wire::{TrustStoreSeed, TrustStoreUpdateSeed};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -535,6 +535,21 @@ impl TrustStore {
   }
   pub fn insert_witness(&mut self, pk: MlDsa65PublicKey, signer_name: impl Into<String>) -> Result<Blake3Hash, IntegrityError> {
     self.insert_with_window_roles_and_signer_name(pk, None, None, KeyRoles::WITNESS, signer_name)
+  }
+  pub fn insert_c2sp_vkey(&mut self, vkey: &str) -> Result<Blake3Hash, IntegrityError> {
+    self.insert_c2sp_vkey_with_window(vkey, None, None)
+  }
+  pub fn insert_c2sp_vkey_with_window(&mut self, vkey: &str, not_before: Option<u64>, expires_at: Option<u64>) -> Result<Blake3Hash, IntegrityError> {
+    let (signer_name, key_type, pk) = MlDsa65PublicKey::from_c2sp_vkey(vkey)?;
+    self.insert_with_window_roles_and_signer_name(pk, not_before, expires_at, key_type.role(), signer_name)
+  }
+  pub fn export_c2sp_vkey(&self, id: &Blake3Hash, key_type: C2spKeyType) -> Result<String, IntegrityError> {
+    let pk = self.resolve_key(id)?;
+    let required = key_type.role();
+    let actual = self.roles(id).unwrap_or(KeyRoles::NONE);
+    actual.contains(required).then_some(()).ok_or_else(|| IntegrityError::InvalidKey(format!("ML-DSA-65 key {id} lacks required role {required} for C2SP vkey export (has {actual})")))?;
+    let signer_name = self.signer_name(id).ok_or_else(|| IntegrityError::InvalidKey(format!("ML-DSA-65 key {id} has no bound C2SP signer name")))?;
+    pk.to_c2sp_vkey(signer_name, key_type)
   }
   pub fn try_extend_from(&mut self, other: Self) -> Result<(), IntegrityError> {
     let next_revoked = Self::merge_sorted_revoked(&self.revoked, &other.revoked, Self::DEFAULT_MAX_TRUST_STORE_REVOKED)?;

@@ -1,11 +1,15 @@
 //! Post-quantum signing (FIPS 204 ML-DSA-65), key encapsulation (FIPS 203 ML-KEM-768),
 //! and revocation-aware [`TrustStore`].
 
-use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_with_limits, encode_postcard_bounded};
-use crate::error::{ErrorSlot, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, check_version, map_decode_err, slot_check, to_arr};
+use crate::codec::{
+  DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_hex_array, decode_postcard_canonical_seed_with_limits, encode_hex_lower_stack, encode_postcard_bounded, is_lowercase_hex,
+};
+use crate::error::{ErrorSlot, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, check_limit, check_version, map_decode_err, slot_check, to_arr};
 use crate::hash::{Blake3Hash, blake3_hash, constant_time_eq_32};
 use crate::mldsa65_verify::ExpandedVerifyKey;
 pub use crate::trust_store::{KeyRoles, RootCounterSignature, SignedTrustStoreUpdate, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate};
+use crate::trust_store::{MAX_C2SP_SIGNER_NAME_BYTES, validate_c2sp_signer_name};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps as KemDecaps, Encaps as KemEncaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips204::ml_dsa_65;
@@ -28,6 +32,39 @@ pub const ML_KEM_768_CIPHERTEXT_LEN: usize = ml_kem_768::CT_LEN;
 pub const ML_KEM_768_SHARED_SECRET_LEN: usize = fips203::SSK_LEN;
 pub const ML_KEM_768_SEED_LEN: usize = 32;
 pub const ML_KEM_768_SESSION_KEY_LEN: usize = 32;
+const C2SP_VKEY_HASH_LEN: usize = 4;
+const C2SP_VKEY_RAW_LEN: usize = 1 + ML_DSA_65_PUBLIC_KEY_LEN;
+const C2SP_VKEY_B64_LEN: usize = C2SP_VKEY_RAW_LEN.div_ceil(3) * 4;
+const MAX_C2SP_VKEY_BYTES: usize = MAX_C2SP_SIGNER_NAME_BYTES + 1 + C2SP_VKEY_HASH_LEN * 2 + 1 + C2SP_VKEY_B64_LEN;
+
+/// C2SP signed-note / tlog-witness verifier key type byte for Cordis ML-DSA-65 keys.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum C2spKeyType {
+  /// Checkpoint / log origin verifier key (`0x81`).
+  Checkpoint = 0x81,
+  /// Witness cosignature verifier key (`0x84`).
+  Witness = 0x84,
+}
+impl C2spKeyType {
+  /// Parses a C2SP verifier key type byte.
+  #[must_use]
+  pub const fn from_byte(byte: u8) -> Option<Self> {
+    match byte {
+      0x81 => Some(Self::Checkpoint),
+      0x84 => Some(Self::Witness),
+      _ => None,
+    }
+  }
+  /// Returns the [`KeyRoles`] bit corresponding to this C2SP verifier key type.
+  #[must_use]
+  pub const fn role(self) -> KeyRoles {
+    match self {
+      Self::Checkpoint => KeyRoles::CHECKPOINT,
+      Self::Witness => KeyRoles::WITNESS,
+    }
+  }
+}
 pub fn current_unix_secs(at_method: &'static str) -> Result<u64, IntegrityError> {
   #[cfg(not(target_arch = "wasm32"))]
   {
@@ -277,6 +314,44 @@ impl MlDsa65PublicKey {
   pub fn verify_strict(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> Result<(), IntegrityError> {
     check_pqc_ctx(ctx)?;
     self.verify(msg, sig, ctx).then_some(()).ok_or(IntegrityError::VerificationFailed)
+  }
+  /// Formats this public key as a single-line C2SP verifier key (`<name>+<hex_keyhash>+<base64_key>`).
+  pub fn to_c2sp_vkey(&self, signer_name: &str, key_type: C2spKeyType) -> Result<String, IntegrityError> {
+    validate_c2sp_signer_name(signer_name)?;
+    let [b0, b1, b2, b3, ..] = *self.key_id().as_bytes();
+    let hex_buf = encode_hex_lower_stack::<4, 8>(&[b0, b1, b2, b3]);
+    let hex_str = core::str::from_utf8(&hex_buf).unwrap_or("");
+    let mut raw = [0u8; C2SP_VKEY_RAW_LEN];
+    raw[0] = key_type as u8;
+    raw[1..].copy_from_slice(self.as_bytes());
+    let mut out = String::with_capacity(signer_name.len() + 1 + C2SP_VKEY_HASH_LEN * 2 + 1 + C2SP_VKEY_B64_LEN);
+    out.push_str(signer_name);
+    out.push('+');
+    out.push_str(hex_str);
+    out.push('+');
+    BASE64_STANDARD.encode_string(raw, &mut out);
+    Ok(out)
+  }
+  /// Parses and self-checks a single-line C2SP verifier key (`<name>+<hex_keyhash>+<base64_key>`).
+  pub fn from_c2sp_vkey(vkey: &str) -> Result<(String, C2spKeyType, Self), IntegrityError> {
+    check_limit(vkey.len(), MAX_C2SP_VKEY_BYTES, "C2SP verifier key bytes")?;
+    let (signer_name, rest) = vkey.split_once('+').ok_or_else(|| IntegrityError::InvalidKey("invalid C2SP verifier key: missing '+' separator".into()))?;
+    validate_c2sp_signer_name(signer_name)?;
+    let (hex_hash, key_b64) = rest.split_once('+').ok_or_else(|| IntegrityError::InvalidKey("invalid C2SP verifier key: missing key hash separator".into()))?;
+    is_lowercase_hex(hex_hash).then_some(()).ok_or_else(|| IntegrityError::InvalidHex("C2SP verifier key hash must be canonical lowercase hex".into()))?;
+    let expected_hash = decode_hex_array::<4>(hex_hash).map_err(IntegrityError::InvalidHex)?;
+    (key_b64.len() == C2SP_VKEY_B64_LEN)
+      .then_some(())
+      .ok_or_else(|| IntegrityError::InvalidKey(format!("invalid C2SP verifier key base64 length: expected {C2SP_VKEY_B64_LEN}, got {}", key_b64.len())))?;
+    let mut raw = [0u8; C2SP_VKEY_RAW_LEN + 3];
+    let decoded_len = BASE64_STANDARD.decode_slice(key_b64, &mut raw).map_err(|e| IntegrityError::InvalidKey(format!("invalid C2SP verifier key base64: {e}")))?;
+    (decoded_len == C2SP_VKEY_RAW_LEN)
+      .then_some(())
+      .ok_or_else(|| IntegrityError::InvalidKey(format!("invalid C2SP verifier key decoded length: expected {C2SP_VKEY_RAW_LEN} bytes, got {decoded_len}")))?;
+    let key_type = C2spKeyType::from_byte(raw[0]).ok_or_else(|| IntegrityError::InvalidKey(format!("unknown C2SP verifier key type byte 0x{:02x}", raw[0])))?;
+    let pk = Self::try_from_slice(&raw[1..C2SP_VKEY_RAW_LEN])?;
+    (pk.key_id().as_bytes()[..C2SP_VKEY_HASH_LEN] == expected_hash).then_some(()).ok_or_else(|| IntegrityError::InvalidKey("C2SP verifier key hash prefix does not match public key".into()))?;
+    Ok((signer_name.to_owned(), key_type, pk))
   }
 }
 impl_pqc_secret_key!(MlDsa65SecretKey, MlDsa65PublicKey, ml_dsa_65::PrivateKey, ML_DSA_65_SECRET_KEY_LEN, "ML-DSA-65 secret key", "ML-DSA-65 secret key has been zeroized", |inner, _s| {

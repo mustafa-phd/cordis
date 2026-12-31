@@ -6,7 +6,7 @@ use std::thread;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cordis_integrity::{
-  AddCheckpointRequest, AddCheckpointResponse, Blake3Hash, DEFAULT_MAX_POSTCARD_BYTES, FxHashMap, GetCheckpointResponse, IntegrityError, IntegrityLedger, KeyRoles, LedgerCheckpoint,
+  AddCheckpointRequest, AddCheckpointResponse, Blake3Hash, C2spKeyType, DEFAULT_MAX_POSTCARD_BYTES, FxHashMap, GetCheckpointResponse, IntegrityError, IntegrityLedger, KeyRoles, LedgerCheckpoint,
   MemoryWitnessStore, MlDsa65Keypair, PosixWitnessStore, TEXT_PLAIN_CONTENT_TYPE, TLOG_SIZE_CONTENT_TYPE, TlogWitness, TrustStore, VerifyPolicy, WITNESS_NO_CACHE_CONTROL, WitnessAdvanceOutcome,
   WitnessCosignature, WitnessLogConfig, WitnessOriginState, WitnessStateStore, blake3_hash, encode_postcard_bounded,
 };
@@ -1130,4 +1130,53 @@ fn witness_trust_store_recosign_replaces_stale_cosignature_timestamp() {
   let verified_t2 = LedgerCheckpoint::from_c2sp_note_verified(&note_t2, &pol_t2).unwrap();
   assert_eq!(verified_t2.cosignatures().len(), 1);
   assert_eq!(verified_t2.cosignatures()[0].timestamp, t2);
+}
+
+#[test]
+fn witness_log_config_and_e2e_verification_from_c2sp_vkeys() {
+  let witness_kp = kp(97);
+  let log_kp = kp(98);
+
+  let log_vkey = log_kp.public_key().to_c2sp_vkey(ORIGIN_A, C2spKeyType::Checkpoint).unwrap();
+  let witness_vkey = witness_kp.public_key().to_c2sp_vkey(WITNESS_NAME, C2spKeyType::Witness).unwrap();
+
+  // WitnessLogConfig::from_c2sp_vkey rejects witness-typed keys
+  assert!(matches!(WitnessLogConfig::from_c2sp_vkey(&witness_vkey), Err(IntegrityError::InvalidKey(_))));
+
+  // Configure TlogWitness from a single checkpoint vkey string
+  let cfg = WitnessLogConfig::from_c2sp_vkey(&log_vkey).unwrap();
+  assert_eq!(cfg.origin, ORIGIN_A);
+  assert_eq!(cfg.signer_name.as_deref(), Some(ORIGIN_A));
+  let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg], MemoryWitnessStore::new()).unwrap().with_deterministic_signing(true);
+
+  let mut ledger = IntegrityLedger::new();
+  append_entries(&mut ledger, 0..4, "vkey-e2e");
+  let (cp, wire) = build_request_wire(&ledger, 0, &log_kp, ORIGIN_A, ORIGIN_A);
+
+  let now = 1_700_010_000u64;
+  let resp = witness.handle_add_checkpoint_at(&wire, now).unwrap();
+  assert_eq!(resp.status_code(), 200);
+  let AddCheckpointResponse::Cosigned { cosignature, signature_line } = resp else {
+    panic!("expected Cosigned response, got {resp:?}");
+  };
+
+  // Verify the cosigned C2SP note using a TrustStore populated exclusively via C2SP vkeys
+  let mut store = TrustStore::new();
+  let imported_log_id = store.insert_c2sp_vkey(&log_vkey).unwrap();
+  let imported_witness_id = store.insert_c2sp_vkey_with_window(&witness_vkey, Some(now - 60), Some(now + 60)).unwrap();
+  assert_eq!(store.export_c2sp_vkey(&imported_log_id, C2spKeyType::Checkpoint).unwrap(), log_vkey);
+  assert_eq!(store.export_c2sp_vkey(&imported_witness_id, C2spKeyType::Witness).unwrap(), witness_vkey);
+
+  let mut combined_note = cp.to_c2sp_note(ORIGIN_A).unwrap();
+  combined_note.push_str(&signature_line);
+  let policy = VerifyPolicy::with_trust_store(&store).with_origin(ORIGIN_A).at(now).with_min_witnesses(1).with_max_witness_skew_secs(5);
+  let verified = LedgerCheckpoint::from_c2sp_note_verified(&combined_note, &policy).unwrap();
+  assert_eq!(verified.cosignatures().len(), 1);
+  assert_eq!(verified.cosignatures()[0], cosignature);
+
+  // Stored witness note also verifies cleanly with the vkey-populated TrustStore
+  let stored_note = witness.get_checkpoint(ORIGIN_A).unwrap().expect("stored witness note");
+  let verified_stored = LedgerCheckpoint::from_c2sp_note_verified(&stored_note, &policy).unwrap();
+  assert_eq!(verified_stored.cosignatures().len(), 1);
+  assert_eq!(verified_stored.cosignatures()[0], cosignature);
 }

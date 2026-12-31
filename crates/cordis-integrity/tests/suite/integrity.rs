@@ -20,18 +20,18 @@ use cordis_integrity::{BLAKE3_HASH_LEN, Blake3HashFlavor, constant_time_eq_32, c
 use cordis_integrity::{Blake3Hash, IntegrityError};
 #[cfg(any(feature = "hash", feature = "ledger"))]
 use cordis_integrity::{Blake3Hasher, blake3_hash};
+#[cfg(feature = "pqc")]
+use cordis_integrity::{
+  C2spKeyType, KeyRoles, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN,
+  ML_KEM_768_SECRET_KEY_LEN, ML_KEM_768_SEED_LEN, ML_KEM_768_SESSION_KEY_LEN, MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, MlKem768Ciphertext, MlKem768Keypair,
+  MlKem768PublicKey, MlKem768SecretKey, MlKem768SessionKey, RootCounterSignature, SignedEnvelope, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate, Zeroizing,
+};
 #[cfg(feature = "ledger")]
 use cordis_integrity::{
   DEFAULT_LEDGER_MAX_ENTRIES, IntegrityLedger, LedgerEntry, LedgerLimits, MerkleConsistencyProof, MerkleFrontier, merkle_empty_root, merkle_leaf_hash, merkle_node_hash, verify_inclusion,
 };
 #[cfg(all(feature = "ledger", feature = "pqc"))]
 use cordis_integrity::{DEFAULT_LEDGER_ORIGIN, LedgerCheckpoint, MAX_LEDGER_ORIGIN_BYTES, VerifyPolicy, verify_consistency};
-#[cfg(feature = "pqc")]
-use cordis_integrity::{
-  KeyRoles, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN, ML_KEM_768_SECRET_KEY_LEN,
-  ML_KEM_768_SEED_LEN, ML_KEM_768_SESSION_KEY_LEN, MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, MlKem768Ciphertext, MlKem768Keypair, MlKem768PublicKey, MlKem768SecretKey,
-  MlKem768SessionKey, RootCounterSignature, SignedEnvelope, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate, Zeroizing,
-};
 
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 const ABOVE_U32_MAX_VARINT: [u8; 5] = [0x80, 0x80, 0x80, 0x80, 0x10];
@@ -3678,4 +3678,141 @@ fn c2sp_note_roundtrips_max_witness_cosignatures_and_rejects_excess_signature_li
   let mut over_limit = note;
   over_limit.push_str("\u{2014} overflow.example/w AAAAAAAA\n");
   assert_eq!(LedgerCheckpoint::from_c2sp_note(&over_limit), Err(IntegrityError::LimitExceeded { kind: "C2SP signature lines", limit: max_cosigs + 1, actual: max_cosigs + 2 }));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn c2sp_vkey_roundtrip_validation_and_trust_store_helpers() {
+  use base64::Engine as _;
+  use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+  // C2spKeyType conversions and role mapping
+  assert_eq!(C2spKeyType::from_byte(0x81), Some(C2spKeyType::Checkpoint));
+  assert_eq!(C2spKeyType::from_byte(0x84), Some(C2spKeyType::Witness));
+  assert_eq!(C2spKeyType::from_byte(0x00), None);
+  assert_eq!(C2spKeyType::from_byte(0x01), None);
+  assert_eq!(C2spKeyType::from_byte(0x82), None);
+  assert_eq!(C2spKeyType::from_byte(0xFF), None);
+  assert_eq!(C2spKeyType::Checkpoint.role(), KeyRoles::CHECKPOINT);
+  assert_eq!(C2spKeyType::Witness.role(), KeyRoles::WITNESS);
+
+  let log_kp = kp(190);
+  let witness_kp = kp(191);
+  let other_kp = kp(192);
+  let log_name = "cordis.example/log/v1";
+  let witness_name = "witness.cordis.example/v1";
+
+  // Round-trip Checkpoint and Witness vkeys
+  let log_vkey = log_kp.public_key().to_c2sp_vkey(log_name, C2spKeyType::Checkpoint).unwrap();
+  let (parsed_log_name, parsed_log_type, parsed_log_pk) = MlDsa65PublicKey::from_c2sp_vkey(&log_vkey).unwrap();
+  assert_eq!(parsed_log_name, log_name);
+  assert_eq!(parsed_log_type, C2spKeyType::Checkpoint);
+  assert_eq!(parsed_log_pk, *log_kp.public_key());
+
+  let witness_vkey = witness_kp.public_key().to_c2sp_vkey(witness_name, C2spKeyType::Witness).unwrap();
+  let (parsed_w_name, parsed_w_type, parsed_w_pk) = MlDsa65PublicKey::from_c2sp_vkey(&witness_vkey).unwrap();
+  assert_eq!(parsed_w_name, witness_name);
+  assert_eq!(parsed_w_type, C2spKeyType::Witness);
+  assert_eq!(parsed_w_pk, *witness_kp.public_key());
+
+  // Exact max-length signer name (256 bytes) round-trips, 257 bytes fails
+  let max_name = "a".repeat(256);
+  let max_vkey = log_kp.public_key().to_c2sp_vkey(&max_name, C2spKeyType::Checkpoint).unwrap();
+  assert_eq!(max_vkey.len(), 256 + 1 + 8 + 1 + 2604);
+  let (rt_max_name, rt_max_type, rt_max_pk) = MlDsa65PublicKey::from_c2sp_vkey(&max_vkey).unwrap();
+  assert_eq!(rt_max_name, max_name);
+  assert_eq!(rt_max_type, C2spKeyType::Checkpoint);
+  assert_eq!(rt_max_pk, *log_kp.public_key());
+
+  let too_long_name = "a".repeat(257);
+  assert!(matches!(log_kp.public_key().to_c2sp_vkey(&too_long_name, C2spKeyType::Checkpoint), Err(IntegrityError::LimitExceeded { .. })));
+
+  // Reject inputs exceeding exact max byte length before base64 decoding
+  let over_max = format!("{max_vkey}A");
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey(&over_max), Err(IntegrityError::LimitExceeded { kind: "C2SP verifier key bytes", limit: 2870, actual: 2871 })));
+
+  // Reject invalid signer names on format
+  for bad_name in ["", "bad name", "bad+name", "bad\nname", "bad\tname"] {
+    assert!(log_kp.public_key().to_c2sp_vkey(bad_name, C2spKeyType::Checkpoint).is_err());
+  }
+
+  let (v_name, rest) = log_vkey.split_once('+').unwrap();
+  let (v_hex, v_b64) = rest.split_once('+').unwrap();
+  assert_eq!(v_name, log_name);
+  assert_eq!(v_hex.len(), 8);
+  assert_eq!(v_b64.len(), 2604);
+
+  // Reject malformed separator / structure cases
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey("no-plus-separator"), Err(IntegrityError::InvalidKey(_))));
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey("only-one+plus"), Err(IntegrityError::InvalidKey(_))));
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey(&format!("+{v_hex}+{v_b64}")), Err(IntegrityError::Serialization(_))));
+
+  // Reject uppercase hex key hash (ensure at least one alpha hex digit is uppercased)
+  let upper_hex = if v_hex.bytes().any(|b| b.is_ascii_lowercase()) { v_hex.to_ascii_uppercase() } else { "DEADBEEF".to_owned() };
+  let upper_vkey = format!("{v_name}+{upper_hex}+{v_b64}");
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey(&upper_vkey), Err(IntegrityError::InvalidHex(_))));
+
+  // Reject wrong hex hash length and non-hex chars
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey(&format!("{v_name}+123456+{v_b64}")), Err(IntegrityError::InvalidHex(_))));
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey(&format!("{v_name}+1234567890+{v_b64}")), Err(IntegrityError::InvalidHex(_))));
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey(&format!("{v_name}+zzzzzzzz+{v_b64}")), Err(IntegrityError::InvalidHex(_))));
+
+  // Reject extra '+' separators
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey(&format!("a+b+{v_hex}+{v_b64}")), Err(IntegrityError::InvalidHex(_))));
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey(&format!("{v_name}+{v_hex}++{v_b64}")), Err(IntegrityError::InvalidKey(_))));
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey(&format!("{v_name}+{v_hex}+{v_b64}+extra")), Err(IntegrityError::InvalidKey(_))));
+
+  // Reject trailing base64 bytes, padded/truncated base64, and invalid base64
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey(&format!("{log_vkey}AAAA")), Err(IntegrityError::InvalidKey(_))));
+  let mut padded_b64 = v_b64[..2602].to_owned();
+  padded_b64.push_str("==");
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey(&format!("{v_name}+{v_hex}+{padded_b64}")), Err(IntegrityError::InvalidKey(_))));
+  let bad_b64 = format!("!{}", &v_b64[1..]);
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey(&format!("{v_name}+{v_hex}+{bad_b64}")), Err(IntegrityError::InvalidKey(_))));
+
+  // Reject unknown type byte
+  let mut bad_type_raw = vec![0x82u8];
+  bad_type_raw.extend_from_slice(log_kp.public_key().as_bytes());
+  let bad_type_b64 = BASE64_STANDARD.encode(&bad_type_raw);
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey(&format!("{v_name}+{v_hex}+{bad_type_b64}")), Err(IntegrityError::InvalidKey(_))));
+
+  // Reject mismatched 4-byte key_id prefix
+  let wrong_hex = encode_hex_lower(&other_kp.public_key().key_id().as_bytes()[..4]);
+  assert_ne!(wrong_hex, v_hex);
+  assert!(matches!(MlDsa65PublicKey::from_c2sp_vkey(&format!("{v_name}+{wrong_hex}+{v_b64}")), Err(IntegrityError::InvalidKey(_))));
+
+  // TrustStore insert_c2sp_vkey, insert_c2sp_vkey_with_window, export_c2sp_vkey
+  let mut store = TrustStore::new();
+  let log_id = store.insert_c2sp_vkey(&log_vkey).unwrap();
+  assert_eq!(log_id, log_kp.public_key().key_id());
+  assert_eq!(store.roles(&log_id), Some(KeyRoles::CHECKPOINT));
+  assert_eq!(store.signer_name(&log_id), Some(log_name));
+  assert_eq!(store.export_c2sp_vkey(&log_id, C2spKeyType::Checkpoint).unwrap(), log_vkey);
+  // Wrong role on export returns InvalidKey
+  assert!(matches!(store.export_c2sp_vkey(&log_id, C2spKeyType::Witness), Err(IntegrityError::InvalidKey(_))));
+
+  let witness_id = store.insert_c2sp_vkey_with_window(&witness_vkey, Some(1_000), Some(2_000)).unwrap();
+  assert_eq!(witness_id, witness_kp.public_key().key_id());
+  assert_eq!(store.roles(&witness_id), Some(KeyRoles::WITNESS));
+  assert_eq!(store.signer_name(&witness_id), Some(witness_name));
+  assert_eq!(store.validity_window(&witness_id), Some((Some(1_000), Some(2_000))));
+  assert!(matches!(store.resolve_key_for_role_at(&witness_id, KeyRoles::WITNESS, 999), Err(IntegrityError::NotYetValid { .. })));
+  assert!(store.resolve_key_for_role_at(&witness_id, KeyRoles::WITNESS, 1_500).is_ok());
+  assert!(matches!(store.resolve_key_for_role_at(&witness_id, KeyRoles::WITNESS, 2_001), Err(IntegrityError::Expired { .. })));
+  assert_eq!(store.export_c2sp_vkey(&witness_id, C2spKeyType::Witness).unwrap(), witness_vkey);
+  assert!(matches!(store.export_c2sp_vkey(&witness_id, C2spKeyType::Checkpoint), Err(IntegrityError::InvalidKey(_))));
+
+  // Missing bound signer name on export returns InvalidKey
+  let unnamed_id = store.insert_with_roles(other_kp.public_key().clone(), KeyRoles::CHECKPOINT).unwrap();
+  assert!(matches!(store.export_c2sp_vkey(&unnamed_id, C2spKeyType::Checkpoint), Err(IntegrityError::InvalidKey(_))));
+
+  // Revoked-key rejection on import and export
+  assert!(store.revoke(log_id));
+  assert!(matches!(store.export_c2sp_vkey(&log_id, C2spKeyType::Checkpoint), Err(IntegrityError::RevokedKey(id)) if id == log_id));
+  assert!(matches!(store.insert_c2sp_vkey(&log_vkey), Err(IntegrityError::InvalidKey(_))));
+  assert!(matches!(store.insert_c2sp_vkey_with_window(&log_vkey, Some(100), Some(200)), Err(IntegrityError::InvalidKey(_))));
+
+  // Untrusted key export returns UntrustedKey
+  let unknown_id = kp(193).public_key().key_id();
+  assert!(matches!(store.export_c2sp_vkey(&unknown_id, C2spKeyType::Checkpoint), Err(IntegrityError::UntrustedKey(id)) if id == unknown_id));
 }
