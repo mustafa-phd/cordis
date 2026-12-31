@@ -207,7 +207,7 @@ enum CollectFast<'a, P, O> {
 #[inline(always)]
 fn collect_fast<E: EventKey<Mode = AsyncMode>>(snap: &HookSnap) -> Option<CollectFast<'_, E::Payload, E::Output>> {
   if TypeId::of::<E::Output>() == TypeId::of::<()>() {
-    snap.fast.as_ref()?.downcast_ref::<FastAsync<E::Payload>>().map(|f| CollectFast::Unit(f.as_slice()))
+    snap.cold.all_unit_output.then(|| snap.fast.as_ref()?.downcast_ref::<FastAsync<E::Payload>>().map(|f| CollectFast::Unit(f.as_slice()))).flatten()
   } else {
     snap.output_fast::<TypedAsync<E::Payload, E::Output>>(EventListenerKind::Async).map(|f| CollectFast::Typed(f.as_slice()))
   }
@@ -867,6 +867,9 @@ impl EventBus {
       return Self::dispatch_async::<E>(h, payload, payload_any).await.map(|()| None);
     }
     if TypeId::of::<E::Output>() == TypeId::of::<()>() {
+      if !h.handler.is_unit_output(EventListenerKind::Async) {
+        return Err(mismatch_err::<E>(h, EventListenerKind::Async, "output"));
+      }
       return Self::dispatch_async::<E>(h, payload, payload_any).await.map(|()| unit_output::<E::Output>());
     }
     match h.handler.downcast::<TypedAsync<E::Payload, E::Output>>(EventListenerKind::Async, true) {
@@ -885,7 +888,9 @@ impl EventBus {
         payload,
         concurrency,
         &mut ordered,
-        |h| is_unit || h.handler.downcast::<TypedAsync<E::Payload, E::Output>>(EventListenerKind::Async, true).is_some(),
+        |h| {
+          if is_unit { h.handler.is_unit_output(EventListenerKind::Async) } else { h.handler.downcast::<TypedAsync<E::Payload, E::Output>>(EventListenerKind::Async, true).is_some() }
+        },
         |h, p, pa| async move { Self::dispatch_async_collect::<E>(&h, p, pa).await },
         |o| (o.push(None), o.len() - 1).1,
         |o, i, v| {

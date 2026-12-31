@@ -9916,3 +9916,345 @@ async fn fast_packed_bail_and_collect_slow_fallbacks() {
   assert_eq!(ctx.emit_collect::<FbCollectSync>(&1).unwrap(), vec![100, 4]);
   assert_eq!(ctx.emit_collect::<FbCollectSync>(&1).unwrap(), vec![4]);
 }
+
+#[tokio::test]
+async fn output_fast_mismatched_first_hit_does_not_poison_cache() {
+  cordis_core::event_key!(FhBailSync => "first-hit/bail-sync", SyncMode, i32, Option<i32>);
+  cordis_core::event_key!(FhBailSyncWrong => "first-hit/bail-sync", SyncMode, i32, Option<String>);
+  cordis_core::event_key!(FhBailAsync => "first-hit/bail-async", AsyncMode, i32, Option<i32>);
+  cordis_core::event_key!(FhBailAsyncWrong => "first-hit/bail-async", AsyncMode, i32, Option<String>);
+  cordis_core::event_key!(FhCollectSync => "first-hit/collect-sync", SyncMode, i32, i32);
+  cordis_core::event_key!(FhCollectSyncWrong => "first-hit/collect-sync", SyncMode, i32, String);
+  cordis_core::event_key!(FhCollectAsync => "first-hit/collect-async", AsyncMode, i32, i32);
+  cordis_core::event_key!(FhCollectAsyncWrong => "first-hit/collect-async", AsyncMode, i32, String);
+
+  let root = RootHandle::new();
+  let ctx = root.context();
+  let _d1 = ctx.on_default::<FhBailSync, _>(|v| Ok(Some(*v + 10))).unwrap();
+  let _d2 = ctx.on_async_default::<FhBailAsync, _, _>(|v| std::future::ready(Ok(Some(*v + 20)))).unwrap();
+  let _d3 = ctx.on_default::<FhCollectSync, _>(|v| Ok(*v + 30)).unwrap();
+  let _d4 = ctx.on_async_default::<FhCollectAsync, _, _>(|v| std::future::ready(Ok(*v + 40))).unwrap();
+
+  // Hit every fresh snapshot with a mismatched EventKey FIRST (before any valid call).
+  let err_bs = ctx.bail::<FhBailSyncWrong, _>(&1).unwrap_err();
+  assert!(matches!(&err_bs, CoreError::Custom(m) if m.contains("output type mismatch")), "unexpected error: {err_bs:?}");
+  let err_ba = ctx.bail_async::<FhBailAsyncWrong, _>(Arc::new(1)).await.unwrap_err();
+  assert!(matches!(&err_ba, CoreError::Custom(m) if m.contains("output type mismatch")), "unexpected error: {err_ba:?}");
+  let err_cs = ctx.emit_collect::<FhCollectSyncWrong>(&1).unwrap_err();
+  assert_eq!(err_cs.errors.len(), 1);
+  assert!(err_cs.errors[0].contains("output type mismatch"), "unexpected error: {:?}", err_cs.errors);
+  let err_cas = ctx.serial_collect::<FhCollectAsyncWrong>(Arc::new(1)).await.unwrap_err();
+  assert_eq!(err_cas.errors.len(), 1);
+  assert!(err_cas.errors[0].contains("output type mismatch"), "unexpected error: {:?}", err_cas.errors);
+  let err_cap = ctx.parallel_collect::<FhCollectAsyncWrong>(Arc::new(1), 2).await.unwrap_err();
+  assert_eq!(err_cap.errors.len(), 1);
+  assert!(err_cap.errors[0].contains("output type mismatch"), "unexpected error: {:?}", err_cap.errors);
+
+  // Valid calls must still succeed and populate output_fast (not permanently poisoned to None).
+  for i in 1..=3_i32 {
+    assert_eq!(ctx.bail::<FhBailSync, _>(&i).unwrap(), Some(i + 10));
+    assert_eq!(ctx.bail_async::<FhBailAsync, _>(Arc::new(i)).await.unwrap(), Some(i + 20));
+    assert_eq!(ctx.emit_collect::<FhCollectSync>(&i).unwrap(), vec![i + 30]);
+    assert_eq!(ctx.serial_collect::<FhCollectAsync>(Arc::new(i)).await.unwrap(), vec![i + 40]);
+    assert_eq!(ctx.parallel_collect::<FhCollectAsync>(Arc::new(i), 2).await.unwrap(), vec![i + 40]);
+  }
+
+  // Subsequent mismatched calls still fail cleanly without breaking subsequent valid calls.
+  assert!(ctx.bail::<FhBailSyncWrong, _>(&5).is_err());
+  assert!(ctx.bail_async::<FhBailAsyncWrong, _>(Arc::new(5)).await.is_err());
+  assert!(ctx.emit_collect::<FhCollectSyncWrong>(&5).is_err());
+  assert!(ctx.parallel_collect::<FhCollectAsyncWrong>(Arc::new(5), 2).await.is_err());
+  assert_eq!(ctx.bail::<FhBailSync, _>(&5).unwrap(), Some(15));
+  assert_eq!(ctx.bail_async::<FhBailAsync, _>(Arc::new(5)).await.unwrap(), Some(25));
+  assert_eq!(ctx.emit_collect::<FhCollectSync>(&5).unwrap(), vec![35]);
+  assert_eq!(ctx.parallel_collect::<FhCollectAsync>(Arc::new(5), 2).await.unwrap(), vec![45]);
+}
+
+#[tokio::test]
+async fn unit_output_collect_rejects_non_unit_listeners_without_consuming_budgets() {
+  cordis_core::event_key!(SyncVal => "unit-check/sync", SyncMode, i32, i32);
+  cordis_core::event_key!(SyncUnit => "unit-check/sync", SyncMode, i32, ());
+  cordis_core::event_key!(AsyncVal => "unit-check/async", AsyncMode, i32, i32);
+  cordis_core::event_key!(AsyncUnit => "unit-check/async", AsyncMode, i32, ());
+
+  // 1. Unbounded fast-path snapshots with non-unit listeners must reject unit-output collect.
+  let root_fast = RootHandle::new();
+  let ctx_fast = root_fast.context();
+  let sync_fast_hits = cnt_new();
+  let async_fast_hits = cnt_new();
+  let sfh = Arc::clone(&sync_fast_hits);
+  let _dsf = ctx_fast
+    .on_default::<SyncVal, _>(move |v| {
+      sfh.fetch_add(1, Ordering::SeqCst);
+      Ok(*v + 1)
+    })
+    .unwrap();
+  let afh = Arc::clone(&async_fast_hits);
+  let _daf = ctx_fast
+    .on_async_default::<AsyncVal, _, _>(move |v| {
+      afh.fetch_add(1, Ordering::SeqCst);
+      std::future::ready(Ok(*v + 2))
+    })
+    .unwrap();
+
+  let err_sf = ctx_fast.emit_collect::<SyncUnit>(&5).unwrap_err();
+  assert_eq!(err_sf.errors.len(), 1);
+  assert!(err_sf.errors[0].contains("output type mismatch"), "unexpected sync fast error: {:?}", err_sf.errors);
+  assert_eq!(sync_fast_hits.load(Ordering::SeqCst), 0);
+
+  let err_afs = ctx_fast.serial_collect::<AsyncUnit>(Arc::new(5)).await.unwrap_err();
+  assert_eq!(err_afs.errors.len(), 1);
+  assert!(err_afs.errors[0].contains("output type mismatch"), "unexpected async serial fast error: {:?}", err_afs.errors);
+  let err_afp = ctx_fast.parallel_collect::<AsyncUnit>(Arc::new(5), 2).await.unwrap_err();
+  assert_eq!(err_afp.errors.len(), 1);
+  assert!(err_afp.errors[0].contains("output type mismatch"), "unexpected async parallel fast error: {:?}", err_afp.errors);
+  assert_eq!(async_fast_hits.load(Ordering::SeqCst), 0);
+
+  // Real non-unit collect still works on the same snapshots.
+  assert_eq!(ctx_fast.emit_collect::<SyncVal>(&5).unwrap(), vec![6]);
+  assert_eq!(ctx_fast.serial_collect::<AsyncVal>(Arc::new(5)).await.unwrap(), vec![7]);
+  assert_eq!(ctx_fast.parallel_collect::<AsyncVal>(Arc::new(5), 2).await.unwrap(), vec![7]);
+
+  // 2. Capped (once / max_calls) non-unit listeners must NOT lose budgets on unit-output collect,
+  //    while wildcard listeners still execute without pushing outputs.
+  let root = RootHandle::new();
+  let ctx = root.context();
+  let sync_once_hits = cnt_new();
+  let sync_cap2_hits = cnt_new();
+  let sync_wild_hits = cnt_new();
+  let async_once_hits = cnt_new();
+  let async_cap2_hits = cnt_new();
+  let async_wild_hits = cnt_new();
+
+  let soh = Arc::clone(&sync_once_hits);
+  let _d_so = ctx
+    .once::<SyncVal, _>(
+      move |v| {
+        soh.fetch_add(1, Ordering::SeqCst);
+        Ok(*v + 10)
+      },
+      opt_p(-10),
+    )
+    .unwrap();
+  let sc2 = Arc::clone(&sync_cap2_hits);
+  let _d_sc = ctx
+    .on::<SyncVal, _>(
+      move |v| {
+        sc2.fetch_add(1, Ordering::SeqCst);
+        Ok(*v + 20)
+      },
+      EventOptions::priority(0).with_max_calls(2),
+    )
+    .unwrap();
+  let swh = Arc::clone(&sync_wild_hits);
+  let _d_sw = ctx
+    .on_pattern_default("unit-check/*", move |_| {
+      swh.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+
+  let aoh = Arc::clone(&async_once_hits);
+  let _d_ao = ctx
+    .once_async::<AsyncVal, _, _>(
+      move |v| {
+        aoh.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(*v + 30))
+      },
+      opt_p(-10),
+    )
+    .unwrap();
+  let ac2 = Arc::clone(&async_cap2_hits);
+  let _d_ac = ctx
+    .on_async::<AsyncVal, _, _>(
+      move |v| {
+        ac2.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(*v + 40))
+      },
+      EventOptions::priority(0).with_max_calls(2),
+    )
+    .unwrap();
+  let awh = Arc::clone(&async_wild_hits);
+  let _d_aw = ctx
+    .on_pattern_async_default("unit-check/*", move |_| {
+      awh.fetch_add(1, Ordering::SeqCst);
+      std::future::ready(Ok(()))
+    })
+    .unwrap();
+
+  // Sync unit collect fails for both non-unit listeners, does not run them or consume budgets, but runs sync wildcard.
+  let err_s = ctx.emit_collect::<SyncUnit>(&1).unwrap_err();
+  assert_eq!(err_s.errors.len(), 2);
+  assert!(err_s.errors.iter().all(|e| e.contains("output type mismatch")), "unexpected sync errors: {:?}", err_s.errors);
+  assert_eq!((sync_once_hits.load(Ordering::SeqCst), sync_cap2_hits.load(Ordering::SeqCst), sync_wild_hits.load(Ordering::SeqCst)), (0, 0, 1));
+
+  // Async unit collect (serial & parallel) fails for both non-unit listeners without consuming budgets, while running wildcards.
+  let err_as = ctx.serial_collect::<AsyncUnit>(Arc::new(1)).await.unwrap_err();
+  assert_eq!(err_as.errors.len(), 2);
+  assert!(err_as.errors.iter().all(|e| e.contains("output type mismatch")), "unexpected async serial errors: {:?}", err_as.errors);
+  let err_ap = ctx.parallel_collect::<AsyncUnit>(Arc::new(1), 2).await.unwrap_err();
+  assert_eq!(err_ap.errors.len(), 2);
+  assert!(err_ap.errors.iter().all(|e| e.contains("output type mismatch")), "unexpected async parallel errors: {:?}", err_ap.errors);
+  assert_eq!((async_once_hits.load(Ordering::SeqCst), async_cap2_hits.load(Ordering::SeqCst), async_wild_hits.load(Ordering::SeqCst)), (0, 0, 2));
+
+  // Budgets remain intact for valid non-unit collect calls.
+  assert_eq!(ctx.emit_collect::<SyncVal>(&1).unwrap(), vec![11, 21]);
+  assert_eq!(ctx.emit_collect::<SyncVal>(&2).unwrap(), vec![22]);
+  assert_eq!(ctx.emit_collect::<SyncVal>(&3).unwrap(), Vec::<i32>::new());
+
+  assert_eq!(ctx.serial_collect::<AsyncVal>(Arc::new(1)).await.unwrap(), vec![31, 41]);
+  assert_eq!(ctx.parallel_collect::<AsyncVal>(Arc::new(2), 2).await.unwrap(), vec![42]);
+  assert_eq!(ctx.parallel_collect::<AsyncVal>(Arc::new(3), 2).await.unwrap(), Vec::<i32>::new());
+}
+
+#[tokio::test]
+async fn trace_report_dropped_dispatches_scoped_to_caller_fiber_and_scope() {
+  use cordis_core::{Component, EffectOutput, FiberSnapshot};
+  cordis_core::event_key!(TdEv => "trace-drop/ev", u32);
+
+  let root = RootHandle::new();
+  let a_slot = Arc::new(Mutex::new(None::<Context>));
+  let b_slot = Arc::new(Mutex::new(None::<Context>));
+  let gc_slot = Arc::new(Mutex::new(None::<Context>));
+
+  let a_s = Arc::clone(&a_slot);
+  let fiber_a = root
+    .use_component(
+      Component::new(move |ctx| {
+        *a_s.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .with_name("td-fiber-a"),
+    )
+    .unwrap();
+  assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+
+  let b_s = Arc::clone(&b_slot);
+  let fiber_b = root
+    .use_component(
+      Component::new(move |ctx| {
+        *b_s.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .with_name("td-fiber-b"),
+    )
+    .unwrap();
+  assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+  let ctx_a = a_slot.lock().unwrap().clone().unwrap();
+  let ctx_b = b_slot.lock().unwrap().clone().unwrap();
+
+  let gc_s = Arc::clone(&gc_slot);
+  let fiber_gc = ctx_a
+    .use_component(
+      Component::new(move |ctx| {
+        *gc_s.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .with_name("td-fiber-grandchild"),
+    )
+    .unwrap();
+  assert_eq!(fiber_gc.settle().await, FiberSnapshot::Active);
+  let ctx_gc = gc_slot.lock().unwrap().clone().unwrap();
+
+  // 1. Root & sibling overflow must NOT appear as dropped_dispatches in isolated child fiber A.
+  root.set_event_trace_limit(2);
+  root.set_event_tracing(true);
+  for i in 0..4_u32 {
+    root.emit::<TdEv>(&i).unwrap();
+    ctx_b.emit::<TdEv>(&i).unwrap();
+  }
+  let rep_root = root.context().event_trace_report();
+  let rep_a = ctx_a.event_trace_report();
+  let rep_b = ctx_b.event_trace_report();
+  assert!(rep_root.dropped_dispatches == 6 && rep_root.is_truncated());
+  assert!(rep_a.dropped_dispatches == 0 && !rep_a.is_truncated() && rep_a.dispatches.is_empty());
+  assert!(rep_b.dropped_dispatches == 3 && rep_b.is_truncated());
+
+  // 2. Descendant fiber drops are visible to ancestor fiber A, but ancestor drops are NOT visible to grandchild.
+  ctx_gc.emit::<TdEv>(&10).unwrap();
+  root.emit::<TdEv>(&11).unwrap();
+  root.emit::<TdEv>(&12).unwrap(); // evicts ctx_gc's dispatch
+  assert_eq!(ctx_gc.event_trace_report().dropped_dispatches, 1);
+  assert!(ctx_gc.event_trace_report().is_truncated());
+  assert_eq!(ctx_a.event_trace_report().dropped_dispatches, 1);
+  assert!(ctx_a.event_trace_report().is_truncated());
+  assert_eq!(ctx_b.event_trace_report().dropped_dispatches, 4);
+
+  ctx_a.emit::<TdEv>(&20).unwrap();
+  root.emit::<TdEv>(&21).unwrap();
+  root.emit::<TdEv>(&22).unwrap(); // evicts ctx_a's dispatch
+  assert_eq!(ctx_a.event_trace_report().dropped_dispatches, 2);
+  assert_eq!(ctx_gc.event_trace_report().dropped_dispatches, 1);
+
+  // 3. Sibling scope isolation on the same fiber.
+  root.clear_event_trace();
+  let (scope_a, scope_b) = (root.with_child_scope(), root.with_child_scope());
+  for i in 0..4_u32 {
+    scope_a.emit::<TdEv>(&i).unwrap();
+  }
+  let rep_sa = scope_a.event_trace_report();
+  let rep_sb = scope_b.event_trace_report();
+  assert!(rep_sa.dropped_dispatches == 2 && rep_sa.is_truncated());
+  assert!(rep_sb.dropped_dispatches == 0 && !rep_sb.is_truncated());
+  assert!(root.context().event_trace_report().dropped_dispatches == 2 && root.context().event_trace_report().is_truncated());
+
+  // 4. Zero-limit tracing records scoped drops per origin without leaking across fibers/scopes.
+  root.clear_event_trace();
+  root.set_event_trace_limit(0);
+  ctx_a.emit::<TdEv>(&1).unwrap();
+  ctx_a.emit::<TdEv>(&2).unwrap();
+  ctx_gc.emit::<TdEv>(&3).unwrap();
+  ctx_b.emit::<TdEv>(&4).unwrap();
+  scope_a.emit::<TdEv>(&5).unwrap();
+  assert_eq!(ctx_gc.event_trace_report().dropped_dispatches, 1);
+  assert_eq!(ctx_a.event_trace_report().dropped_dispatches, 3);
+  assert_eq!(ctx_b.event_trace_report().dropped_dispatches, 1);
+  assert_eq!(scope_a.event_trace_report().dropped_dispatches, 1);
+  assert_eq!(scope_b.event_trace_report().dropped_dispatches, 0);
+  assert_eq!(root.context().event_trace_report().dropped_dispatches, 5);
+
+  // 5. clear_event_trace during an active EventTraceSession must clear scoped drops and ignore
+  //    subsequent eviction of pre-clear retained entries, while preserving the session's full count.
+  root.set_event_tracing(false);
+  root.clear_event_trace();
+  root.set_event_trace_limit(2);
+  let session = root.trace_events();
+  ctx_a.emit::<TdEv>(&100).unwrap(); // seq 0 (evicted by seq 2)
+  ctx_a.emit::<TdEv>(&101).unwrap(); // seq 1 (retained)
+  ctx_a.emit::<TdEv>(&102).unwrap(); // seq 2 (retained)
+  assert_eq!(ctx_a.event_trace_report().dropped_dispatches, 1);
+
+  root.clear_event_trace();
+  let after_clear_a = ctx_a.event_trace_report();
+  assert!(after_clear_a.dropped_dispatches == 0 && !after_clear_a.is_truncated() && after_clear_a.dispatches.is_empty());
+
+  // Evict pre-clear retained dispatches (seqs 1 and 2) with root emits (seqs 3 and 4).
+  root.emit::<TdEv>(&103).unwrap();
+  root.emit::<TdEv>(&104).unwrap();
+  let after_evict_preclear_a = ctx_a.event_trace_report();
+  assert!(after_evict_preclear_a.dropped_dispatches == 0 && !after_evict_preclear_a.is_truncated());
+
+  // Evict post-clear root dispatch (seq 3) with root emit (seq 5).
+  root.emit::<TdEv>(&105).unwrap();
+  assert_eq!(ctx_a.event_trace_report().dropped_dispatches, 0);
+  assert!(!ctx_a.event_trace_report().is_truncated());
+  assert_eq!(root.context().event_trace_report().dropped_dispatches, 1);
+
+  // Post-clear dispatch from A (seq 6) evicted by root emits (seqs 7 and 8) is tracked for A.
+  ctx_a.emit::<TdEv>(&106).unwrap();
+  root.emit::<TdEv>(&107).unwrap();
+  root.emit::<TdEv>(&108).unwrap();
+  assert_eq!(ctx_a.event_trace_report().dropped_dispatches, 1);
+  assert!(ctx_a.event_trace_report().is_truncated());
+
+  // Session still observes all 9 dispatches (2 retained, 7 dropped).
+  let session_rep = session.finish();
+  assert_eq!(session_rep.dispatches.len(), 2);
+  assert_eq!(session_rep.dropped_dispatches, 7);
+  assert!(session_rep.is_truncated());
+
+  fiber_gc.dispose().await.unwrap();
+  fiber_b.dispose().await.unwrap();
+  fiber_a.dispose().await.unwrap();
+}

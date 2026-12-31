@@ -9,7 +9,7 @@ use crate::{
   fiber::{Disposable, FiberState},
   reflect::RealmId,
   service::Service,
-  utils::{AbortSignal, AggregateError, CachePadded, CoreError, IdPath, lock::lock},
+  utils::{AbortSignal, AggregateError, CachePadded, CoreError, FastMap, IdPath, lock::lock},
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,7 @@ pub(super) const MAX_WILDCARD_MULTI_SEGMENTS: usize = 16;
 pub(super) const STATE_DEAD: usize = 0;
 pub(super) const STATE_UNBOUNDED: usize = usize::MAX;
 const DEFAULT_MAX_TRACE_DISPATCHES: usize = 4096;
+const MAX_DROPPED_TRACE_ORIGINS: usize = 4096;
 const MAX_SYNC_EMIT_DEPTH: u16 = 64;
 pub(super) static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
@@ -628,10 +629,11 @@ pub(super) struct TracerState {
   pub(super) manual_start_seq: u64,
   pub(super) max_dispatches: usize,
   pub(super) dispatches: VecDeque<TracedDispatch>,
+  pub(super) dropped_by_origin: FastMap<(Scope, IdPath), u64>,
 }
 impl Default for TracerState {
   fn default() -> Self {
-    Self { manual_enabled: false, sessions: 0, base_seq: 0, manual_start_seq: 0, max_dispatches: DEFAULT_MAX_TRACE_DISPATCHES, dispatches: VecDeque::new() }
+    Self { manual_enabled: false, sessions: 0, base_seq: 0, manual_start_seq: 0, max_dispatches: DEFAULT_MAX_TRACE_DISPATCHES, dispatches: VecDeque::new(), dropped_by_origin: FastMap::default() }
   }
 }
 impl TracerState {
@@ -639,10 +641,42 @@ impl TracerState {
     active() -> bool => |s| s.manual_enabled || s.sessions > 0;
     next_seq() -> u64 => |s| s.base_seq + s.dispatches.len() as u64;
   );
-  impl_ctx_fwd!(priv_mut:
-    trim_to(cap: usize) -> () => |s| { let n = s.dispatches.len().saturating_sub(cap); s.dispatches.drain(..n); s.base_seq += n as u64; };
-    reset_buf() -> () => |s| { let next = s.next_seq(); (s.base_seq, s.manual_start_seq) = (next, next); s.dispatches.clear(); };
-  );
+  pub(super) fn record_drop(&mut self, seq: u64, scope: &Scope, emitter: &IdPath) {
+    if seq < self.manual_start_seq {
+      return;
+    }
+    let key = (scope.clone(), emitter.clone());
+    if let Some(count) = self.dropped_by_origin.get_mut(&key) {
+      *count += 1;
+    } else if self.dropped_by_origin.len() < MAX_DROPPED_TRACE_ORIGINS {
+      self.dropped_by_origin.insert(key, 1);
+    }
+  }
+  pub(super) fn dropped_for(&self, eff: u64, scope: &Scope, caller_fiber: Option<&IdPath>) -> u64 {
+    if self.base_seq <= eff {
+      return 0;
+    }
+    if scope.0.is_empty() && caller_fiber.is_none() {
+      return self.base_seq - eff;
+    }
+    self.dropped_by_origin.iter().filter(|((s, emitter), _)| scope.hears(s) && caller_fiber.is_none_or(|cf| cf.is_ancestor_of(emitter))).map(|(_, &n)| n).sum()
+  }
+  pub(super) fn trim_to(&mut self, cap: usize) {
+    let n = self.dispatches.len().saturating_sub(cap);
+    for _ in 0..n {
+      if let Some(td) = self.dispatches.pop_front() {
+        let seq = self.base_seq;
+        self.base_seq += 1;
+        self.record_drop(seq, &td.scope, &td.emitter);
+      }
+    }
+  }
+  pub(super) fn reset_buf(&mut self) {
+    let next = self.next_seq();
+    (self.base_seq, self.manual_start_seq) = (next, next);
+    self.dispatches.clear();
+    self.dropped_by_origin.clear();
+  }
 }
 
 pub trait EventSubscriber {
