@@ -127,7 +127,10 @@ pub struct GlobMatcher {
 }
 impl GlobMatcher {
   fn finalize_prune(mut self) -> Self {
-    (!self.prune_disabled && self.prune_prefixes.len() > 1).then(|| (self.prune_prefixes.sort_unstable(), self.prune_prefixes.dedup()));
+    if !self.prune_disabled && self.prune_prefixes.len() > 1 {
+      self.prune_prefixes.sort_unstable();
+      self.prune_prefixes.dedup();
+    }
     self
   }
   pub fn try_new<I: IntoIterator<Item = S>, S: AsRef<str>>(raw: I) -> FsResult<Self> {
@@ -247,7 +250,10 @@ impl GlobMatcher {
       return self.charge_unbounded(raw).map(|()| self.any_depth_dirs.insert(dir.to_owned()));
     }
     let lead = raw.len() - t.len();
-    (lead > 0).then(|| (self.cost = self.cost.saturating_add(lead), check_cost(self.cost, raw)).1).transpose()?;
+    if lead > 0 {
+      self.cost = self.cost.saturating_add(lead);
+      check_cost(self.cost, raw)?;
+    }
     match scan_glob(t, raw, braces, &mut self.cost)? {
       ScannedGlob::Invalid => {}
       ScannedGlob::Literal(lit) => {
@@ -325,7 +331,9 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
   let may_be_lit = s.as_bytes().contains(&b'\\');
   let (b, mut i, mut fg, mut lit) = (s.as_bytes(), 0, String::with_capacity(s.len() + 4), if may_be_lit { String::with_capacity(s.len()) } else { String::new() });
   let (mut is_lit, mut dangling, mut unbounded, mut stack, mut slashes, mut trim_lead, mut expanded) = (may_be_lit, false, false, Vec::<BraceFrame>::new(), 0usize, braces, 1usize);
-  (b.first() == Some(&b'!')).then(|| fg.push('\\'));
+  if b.first() == Some(&b'!') {
+    fg.push('\\');
+  }
   while i < b.len() {
     *cost = cost.saturating_add(1);
     let byte = b[i];
@@ -334,9 +342,13 @@ pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> 
       continue;
     }
     let mut emit = |esc: bool, c: char| {
-      esc.then(|| fg.push('\\'));
+      if esc {
+        fg.push('\\');
+      }
       fg.push(c);
-      is_lit.then(|| lit.push(c));
+      if is_lit {
+        lit.push(c);
+      }
     };
     match byte {
       b'\\' => match s[i + 1..].chars().next() {

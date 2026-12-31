@@ -154,7 +154,7 @@ enum Change {
   Wasm(PathBuf),
   WasmSig(PathBuf),
   WasmManifest(PathBuf),
-  Css(PathBuf, String),
+  Css(PathBuf, Option<Arc<Path>>),
   #[cfg(feature = "template")]
   Template(PathBuf, cordis_fs::WatchEventKind),
 }
@@ -167,6 +167,8 @@ impl Inner {
   fn dispose(&self) {
     #[cfg(feature = "template")]
     {
+      let pending = std::mem::take(&mut *lock(&self.pending_template_tasks));
+      pending.into_iter().for_each(|t| t.abort());
       let unsubs = std::mem::take(&mut *lock(&self.template_registry_unsubs));
       unsubs.into_values().for_each(|u| u());
       let caches = std::mem::take(&mut *lock(&self.template_caches));
@@ -225,6 +227,8 @@ struct Inner {
   template_registry_unsubs: Mutex<HashMap<usize, Box<dyn FnOnce() + Send>>>,
   #[cfg(feature = "template")]
   watch_fs: Mutex<Option<(Fs, Option<cordis_fs::MountGuard>)>>,
+  #[cfg(feature = "template")]
+  pending_template_tasks: Mutex<Vec<JoinHandle<()>>>,
   debounce: Mutex<Option<DebounceTask>>,
 }
 #[derive(Clone)]

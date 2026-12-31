@@ -256,7 +256,12 @@ impl<T> UrlPrefixTrie<T> {
       return Ok(());
     }
     let slot = self.slot_mut(prefix).ok_or(None)?;
-    if slot.is_some() { Err(slot.as_ref()) } else { (*slot = Some(value), Ok(())).1 }
+    if slot.is_some() {
+      Err(slot.as_ref())
+    } else {
+      *slot = Some(value);
+      Ok(())
+    }
   }
   pub(crate) fn remove(&mut self, prefix: &str) {
     if prefix.is_empty() {
@@ -318,7 +323,12 @@ impl PolicyEntry {
   }
   #[inline]
   fn grants(&self, acc: &mut FsPermissionSet, req: FsPermissionSet) -> bool {
-    !self.perms.is_empty() && self.prefix_url.is_some() && (*acc |= self.perms, acc.contains(req)).1
+    if !self.perms.is_empty() && self.prefix_url.is_some() {
+      *acc |= self.perms;
+      acc.contains(req)
+    } else {
+      false
+    }
   }
 }
 #[derive(Debug, Clone, Default)]
@@ -348,7 +358,9 @@ impl PolicyIndex {
     self.has_base_perms |= !is_prefix;
     if let Some(entry) = self.trie.get_or_insert_with(prefix, PolicyEntry::default) {
       entry.perms |= perms;
-      (is_prefix && store_key && entry.prefix_url.is_none()).then(|| entry.set_prefix_key(trim_prefix_key(prefix)));
+      if is_prefix && store_key && entry.prefix_url.is_none() {
+        entry.set_prefix_key(trim_prefix_key(prefix));
+      }
     }
   }
   fn finalize_fast(&mut self, rules: &[FsInterceptRule]) {
@@ -406,7 +418,10 @@ impl PolicyIndex {
     }
     let Some((sc, _, _)) = (!prefix.is_empty()).then(|| url_segments(prefix)).flatten() else { return self.trie.catch_all.as_ref().map_or(FsPermissionSet::NONE, |e| e.perms) };
     let mut g = self.base_perms(sc);
-    self.trie.walk_prefixes(sc, prefix, |e| (g |= e.perms, false).1);
+    self.trie.walk_prefixes(sc, prefix, |e| {
+      g |= e.perms;
+      false
+    });
     g
   }
   #[inline]
@@ -416,7 +431,14 @@ impl PolicyIndex {
       PolicyFastPath::Flat(items) => items.iter().find(|(pre, e)| flat_prefix_matches(pre, url.as_str()) && e.grants(&mut g, req)).map(|(_, e)| e),
       PolicyFastPath::DisjointFixedDepth { common, rem_slashes, entries } => {
         let (tail, mut seen) = (url.as_str().strip_prefix(common.as_str())?, 0usize);
-        let cand = match tail.as_bytes().iter().position(|&b| b == b'/' && (seen += 1, seen - 1 == *rem_slashes).1) {
+        let cand = match tail.as_bytes().iter().position(|&b| {
+          if b == b'/' {
+            seen += 1;
+            seen - 1 == *rem_slashes
+          } else {
+            false
+          }
+        }) {
           Some(p) => &tail[..p],
           None if seen == *rem_slashes => tail,
           None => return None,
@@ -425,7 +447,14 @@ impl PolicyIndex {
       }
       PolicyFastPath::None => {
         let mut hit = None;
-        self.trie.walk_prefixes(url.scheme(), url.as_str(), |e| if e.grants(&mut g, req) { (hit = Some(e), true).1 } else { false });
+        self.trie.walk_prefixes(url.scheme(), url.as_str(), |e| {
+          if e.grants(&mut g, req) {
+            hit = Some(e);
+            true
+          } else {
+            false
+          }
+        });
         hit
       }
     }

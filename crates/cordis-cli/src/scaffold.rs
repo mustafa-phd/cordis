@@ -38,14 +38,14 @@ pub enum BuiltinTemplate {
 }
 pub const BUILTIN_TEMPLATES: &[BuiltinTemplate] = &[BuiltinTemplate::RustApp, BuiltinTemplate::WasmPlugin, BuiltinTemplate::WasiHttp, BuiltinTemplate::WasiCloud];
 macro_rules! common_tpl_files {
-  ($dir:literal, $($extra:expr),* $(,)?) => {
+  ($dir:literal, $toolchain:literal, $($extra:expr),* $(,)?) => {
     &[
-      tf("rust-toolchain.toml", include_str!(concat!("../templates/", $dir, "/rust-toolchain.toml"))),
+      tf("rust-toolchain.toml", include_str!(concat!("../templates/", $toolchain))),
       tf("Cargo.toml", include_str!(concat!("../templates/", $dir, "/Cargo.toml.tmpl"))),
       tf("cordis.yml", include_str!(concat!("../templates/", $dir, "/cordis.yml"))),
       tf("src/lib.rs", include_str!(concat!("../templates/", $dir, "/src/lib.rs"))),
       $($extra,)*
-      tf(".gitignore", include_str!(concat!("../templates/", $dir, "/gitignore.tmpl"))),
+      tf(".gitignore", include_str!("../templates/shared/gitignore.tmpl")),
       tf("README.md", include_str!(concat!("../templates/", $dir, "/README.md"))),
     ]
   };
@@ -54,18 +54,29 @@ const META: &[(&str, &str, &[TemplateFile])] = &[
   (
     "rust-app",
     "Cordis Rust app (cordis-core, cordis-server, ntex, tokio, serde, futures-util, postcard)",
-    common_tpl_files!("rust-app", tf("src/main.rs", include_str!("../templates/rust-app/src/main.rs")), tf("tests/health_tests.rs", include_str!("../templates/rust-app/tests/health_tests.rs")),),
+    common_tpl_files!(
+      "rust-app",
+      "rust-app/rust-toolchain.toml",
+      tf("src/main.rs", include_str!("../templates/rust-app/src/main.rs")),
+      tf("tests/health_tests.rs", include_str!("../templates/rust-app/tests/health_tests.rs")),
+    ),
   ),
   (
     "wasm-plugin",
     "Cordis Rust WASM Component Model plugin (cordis:plugin@1.0.0, cordis-package-sdk, wasm32-wasip2, postcard)",
-    common_tpl_files!("wasm-plugin", tf("tests/plugin_tests.rs", include_str!("../templates/wasm-plugin/tests/plugin_tests.rs")), tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),),
+    common_tpl_files!(
+      "wasm-plugin",
+      "shared/wasm-rust-toolchain.toml",
+      tf("tests/plugin_tests.rs", include_str!("../templates/wasm-plugin/tests/plugin_tests.rs")),
+      tf("wit/cordis-plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT),
+    ),
   ),
   (
     "wasi-http",
     "Cordis Rust WASI HTTP proxy plugin (wasi:http/proxy, wasm32-wasip2, declarative HTTP routes)",
     common_tpl_files!(
       "wasi-http",
+      "shared/wasm-rust-toolchain.toml",
       tf("tests/http_tests.rs", include_str!("../templates/wasi-http/tests/http_tests.rs")),
       tf("wit/proxy.wit", CANONICAL_WASI_HTTP_WIT_FILES[0].1),
       tf("wit/deps/clocks/clocks.wit", CANONICAL_WASI_HTTP_WIT_FILES[1].1),
@@ -77,6 +88,7 @@ const META: &[(&str, &str, &[TemplateFile])] = &[
     "Cordis Rust WASI Cloud plugin (cordis:wasi-cloud, wasm32-wasip2, keyvalue/config/logging)",
     common_tpl_files!(
       "wasi-cloud",
+      "shared/wasm-rust-toolchain.toml",
       tf("tests/cloud_tests.rs", include_str!("../templates/wasi-cloud/tests/cloud_tests.rs")),
       tf("wit/world.wit", CANONICAL_WASI_CLOUD_WIT_FILES[0].1),
       tf("wit/deps/config-draft/store.wit", CANONICAL_WASI_CLOUD_WIT_FILES[1].1),
@@ -279,23 +291,6 @@ fn scaffold_prompt<R: BufRead>(msg: &str, eof: &str, r: &mut R) -> ScaffoldRes<S
   let mut s = String::new();
   (r.read_line(&mut s)? > 0).then_some(s).ok_or_else(|| eof.into())
 }
-fn normalize_target_path(p: &Path) -> PathBuf {
-  let mut out = PathBuf::new();
-  for c in p.components() {
-    match c {
-      Component::CurDir => {}
-      Component::ParentDir => {
-        if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-          out.pop();
-        } else if !out.has_root() {
-          out.push(c);
-        }
-      }
-      _ => out.push(c),
-    }
-  }
-  if out.as_os_str().is_empty() { PathBuf::from(".") } else { out }
-}
 fn scaffold_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &CreateArgs, cwd: &Path, r: &mut R) -> ScaffoldRes {
   use {BuiltinTemplate::*, TargetState::*};
   ensure(!(a.forced && a.ignore_existing), || "cannot use --force and --ignore-existing together")?;
@@ -309,7 +304,7 @@ fn scaffold_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &CreateArgs, cwd: &Pat
     None => Some(scaffold_prompt(&format!("Project name ({def}): "), "pass name or --yes", r)?.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or(def),
   };
   ensure(!(name.is_empty() || name.bytes().any(|b| b == 0)), || "invalid project name")?;
-  let root = normalize_target_path(&if name == "." { cwd.to_path_buf() } else { cwd.join(&name) });
+  let root = cordis_fs::normalize_lexical_path(&if name == "." { cwd.to_path_buf() } else { cwd.join(&name) });
   let (proj, tpl) = (root.file_name().and_then(|s| s.to_str()).unwrap_or(&name), pick_tpl(a, o, r)?);
   let st = match cordis_integrity::fs_confinement::open_path_nofollow(&root) {
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => NotFound,

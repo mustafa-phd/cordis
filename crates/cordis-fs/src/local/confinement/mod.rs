@@ -49,7 +49,7 @@ use nofollow::dir_or_dot;
 pub use nofollow::{
   ConfineError, canonicalize_best_effort, canonicalize_confined, canonicalize_under_canon_root, create_dir_all_leaf_nofollow, create_dir_all_nofollow, ensure_parent, has_traversal_or_abs,
   is_symlink_io_error, non_empty_parent, normalize_confined_rel_path, open_dir_leaf_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow, open_file_nofollow_in,
-  open_file_nofollow_in_dir, parent_dir_or_dot, read_bounded_bytes, read_bounded_bytes_async, read_bounded_string, read_bounded_string_async, read_bounded_string_display, read_bounded_string_in_dir,
+  open_file_nofollow_in_dir, parent_dir_or_dot, read_bounded_bytes, read_bounded_string, read_bounded_string_async, read_bounded_string_display, read_bounded_string_in_dir,
   read_bounded_string_nofollow, resolve_relative_path, write_file_atomic_nofollow,
 };
 pub(in crate::local) use target::{CapHandle, ConfinedRoot, FileRootIdentity, Target, reopen_rel_dir, resolve_realpath_sync, resolve_rel_in_dir, validate_symlink_target_in_dir};
@@ -176,7 +176,9 @@ impl std::fmt::Debug for ConfinedDir {
 impl ConfinedDir {
   #[inline]
   fn touch(&self) {
-    (!self.referenced.load(Ordering::Relaxed)).then(|| self.referenced.store(true, Ordering::Relaxed));
+    if !self.referenced.load(Ordering::Relaxed) {
+      self.referenced.store(true, Ordering::Relaxed);
+    }
   }
   #[inline]
   fn is_evicted(&self) -> bool {

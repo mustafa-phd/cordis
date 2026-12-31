@@ -94,7 +94,9 @@ pub fn sync_hmr_wasm_plugins(hmr: &WasmHmr, plugins: &WasmPluginTable) {
   let mut active_paths = HashSet::with_capacity(active.len());
   for p in active {
     active_paths.insert(std::fs::canonicalize(&p.path).unwrap_or_else(|_| p.path.clone()));
-    (hmr.source_component_id(&p.path) != Some(p.component.id())).then(|| hmr.register_with_reload_context(&p.path, p.component, (*p.manifest).clone(), Some(p.observer), p.reload_context));
+    if hmr.source_component_id(&p.path) != Some(p.component.id()) {
+      let _ = hmr.register_with_reload_context(&p.path, p.component, (*p.manifest).clone(), Some(p.observer), p.reload_context);
+    }
   }
   hmr.registered_paths().into_iter().filter(|r| !active_paths.contains(r)).for_each(|r| _ = hmr.unregister(&r));
 }
@@ -193,7 +195,9 @@ fn clear_terminal_screen() {
   let _ = std::io::Write::write_all(&mut std::io::stdout(), b"\x1b[2J\x1b[H").and_then(|_| std::io::Write::flush(&mut std::io::stdout()));
 }
 fn maybe_clear_dev_screen(clear_screen: bool, output: CliOutputOptions) {
-  (clear_screen && !output.quiet && std::io::IsTerminal::is_terminal(&std::io::stdout())).then(clear_terminal_screen);
+  if clear_screen && !output.quiet && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+    clear_terminal_screen();
+  }
 }
 fn open_dev_browser(base_url: Option<&str>, open_path: Option<&str>) {
   let Some(base) = base_url else { return println!("cordis dev: no active server or HMR URL to open") };
@@ -291,13 +295,17 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
     if !opts.strict_port && opts.hmr_port > 0 && srv.addr().port() != opts.hmr_port && !output.quiet {
       eprintln!("cordis dev: HMR port {} is in use, trying another one: {}", opts.hmr_port, srv.addr().port());
     }
-    (!output.quiet).then(|| println!("HMR server listening on http://{}", srv.addr()));
+    if !output.quiet {
+      println!("HMR server listening on http://{}", srv.addr());
+    }
     (Some(sync_ctx), Some(srv))
   } else {
     (None, None)
   };
   #[cfg(not(feature = "hmr"))]
-  (!opts.no_hmr).then(|| eprintln!("cordis dev warning: HMR is unavailable in this build (missing `hmr` feature); rebuild with `--features hmr` or `--features full-services` to enable hot reload"));
+  if !opts.no_hmr {
+    eprintln!("cordis dev warning: HMR is unavailable in this build (missing `hmr` feature); rebuild with `--features hmr` or `--features full-services` to enable hot reload");
+  }
   #[cfg(feature = "hmr")]
   let (hmr_url, hmr_fallback) = (hmr_server.as_ref().map(|srv| format!("http://{}", srv.addr())), "disabled");
   #[cfg(not(feature = "hmr"))]
@@ -312,7 +320,9 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
     if let Some(urls) = active_dev_server_urls(&rt) {
       println!("{}", format_dev_server_urls(&urls));
     }
-    shortcut_rx.is_some().then(|| println!("press h + enter to show help"));
+    if shortcut_rx.is_some() {
+      println!("press h + enter to show help");
+    }
   }
   let open_url = |rt: &NativeRuntime| active_dev_server_url(rt).or_else(|| hmr_url.clone());
   opts.open.as_deref().into_iter().for_each(|p| open_dev_browser(open_url(&rt).as_deref(), Some(p)));
@@ -360,7 +370,9 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
         if let Some(new_specs) = updated_specs {
           let res: crate::builder::BuildResult<_> = async {
             let extra = refresh_dev_trust_keys(false, kc.clone(), Arc::clone(&key_cache_bg), new_specs).await?;
-            crate::runtime::build_runtime_trust_store_async(trust_keys_bg, extra, base_dir_bg, cfg_dir_bg).await.map_err(crate::builder::bmsg)
+            crate::blocking(move || crate::runtime::build_runtime_trust_store(&trust_keys_bg, &extra, Some(&base_dir_bg), Some(&cfg_dir_bg)), |e| format!("refresh dev trust store task failed: {e}"))
+              .await
+              .map_err(crate::builder::bmsg)
           }
           .await;
           match res {
@@ -394,9 +406,9 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
             }
           }
           #[cfg(not(feature = "hmr"))]
-          (!no_hmr_bg && sum.outcomes.iter().any(|o| matches!(o, PluginBuildOutcome::Success(_)))).then(|| {
-            eprintln!("cordis dev warning: plugin(s) rebuilt, but HMR is unavailable in this build (missing `hmr` feature); restart `cordis` to apply changes or rebuild with `--features hmr`")
-          });
+          if !no_hmr_bg && sum.outcomes.iter().any(|o| matches!(o, PluginBuildOutcome::Success(_))) {
+            eprintln!("cordis dev warning: plugin(s) rebuilt, but HMR is unavailable in this build (missing `hmr` feature); restart `cordis` to apply changes or rebuild with `--features hmr`");
+          }
         }
         true
       }
@@ -414,7 +426,9 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
           Some(DevShortcut::ClearScreen) => clear_terminal_screen(),
           Some(DevShortcut::OpenBrowser) => open_dev_browser(open_url(&rt).as_deref(), opts.open.as_deref()),
           Some(DevShortcut::Rebuild) => {
-            (!output.quiet).then(|| println!("cordis dev: triggering full rebuild and HMR reload..."));
+            if !output.quiet {
+              println!("cordis dev: triggering full rebuild and HMR reload...");
+            }
             if !lock(&bg_state_main).0.is_empty() {
               if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(DevWatchEvent::RebuildAll) { overflow.store(true, Ordering::Release); }
             } else {

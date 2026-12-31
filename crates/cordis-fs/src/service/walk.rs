@@ -97,11 +97,13 @@ impl<P> WalkDriver<P> {
     };
     let entry = url.map(|url| WalkEntry { url, relative_path: rel.clone(), entry_type: EntryType::Directory, depth, stat });
     let (push_entry, ret) = if self.opts.contents_first && entry.is_some() { (entry, None) } else { (None, entry) };
-    (self.frame_dirs.push((WalkFrame { dir, canon, rel, depth: depth + 1 }, push_entry)), ret).1
+    self.frame_dirs.push((WalkFrame { dir, canon, rel, depth: depth + 1 }, push_entry));
+    ret
   }
   async fn next_entry<B: WalkBackend<Dir = P>>(&mut self, backend: &mut B) -> FsResult<Option<WalkEntry>> {
     if self.s.done || self.opts.max_entries.is_some_and(|m| self.s.yielded >= m) {
-      return Ok((self.s.done = true, None).1);
+      self.s.done = true;
+      return Ok(None);
     }
     if !self.s.inited {
       self.s.inited = true;
@@ -116,8 +118,14 @@ impl<P> WalkDriver<P> {
           let canon = canon.and_then(|u| self.visit_canon(u));
           self.stack.push(WalkTask::Enter(WalkFrame { dir: (start_dir, self.root_url.clone()), canon, rel: String::new(), depth: 1 }));
         }
-        Ok(None) => return Ok((self.s.done = true, None).1),
-        Err(e) => return Err((self.s.done = true, e).1),
+        Ok(None) => {
+          self.s.done = true;
+          return Ok(None);
+        }
+        Err(e) => {
+          self.s.done = true;
+          return Err(e);
+        }
       }
     }
     loop {
@@ -130,8 +138,14 @@ impl<P> WalkDriver<P> {
           self.stack.push(WalkTask::Enter(frame));
         }
         match self.stack.pop() {
-          None => return Ok((self.s.done = true, None).1),
-          Some(WalkTask::Leave(entry)) => return Ok((self.s.yielded += 1, Some(entry)).1),
+          None => {
+            self.s.done = true;
+            return Ok(None);
+          }
+          Some(WalkTask::Leave(entry)) => {
+            self.s.yielded += 1;
+            return Ok(Some(entry));
+          }
           Some(WalkTask::Enter(frame)) => {
             if let Some(mut entries) = backend.read_dir_with_rel(&frame.dir.0, &frame.dir.1, frame.depth, &frame.rel).await? {
               if let Some(cmp) = self.opts.sort_by.as_ref() {
@@ -186,7 +200,8 @@ impl<P> WalkDriver<P> {
             let rel_s = if rel_is_name { name.as_str() } else { self.s.rel_buf.as_str() };
             if self.allows_entry(&name, rel_s, EntryType::Symlink, depth) && can_yield {
               let stat = if self.opts.stat { backend.stat_child(parent_dir, &name, &sym_url).await? } else { None };
-              return Ok((self.s.yielded += 1, Some(WalkEntry { url: sym_url, relative_path: take_rel(name, &self.s.rel_buf), entry_type: EntryType::Symlink, depth, stat })).1);
+              self.s.yielded += 1;
+              return Ok(Some(WalkEntry { url: sym_url, relative_path: take_rel(name, &self.s.rel_buf), entry_type: EntryType::Symlink, depth, stat }));
             }
             continue;
           }
@@ -214,7 +229,8 @@ impl<P> WalkDriver<P> {
         None
       };
       if let Some(entry) = item {
-        return Ok((self.s.yielded += 1, Some(entry)).1);
+        self.s.yielded += 1;
+        return Ok(Some(entry));
       }
     }
   }

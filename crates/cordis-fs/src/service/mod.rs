@@ -176,7 +176,9 @@ pub(crate) fn join_rel_into(buf: &mut String, prefix: &str, name: &str) {
 }
 pub(super) fn strip_trailing_slash(url: &Url) -> Url {
   let mut u = url.clone();
-  is_trailing_dir(url).then(|| u.set_path(url.path().trim_end_matches('/')));
+  if is_trailing_dir(url) {
+    u.set_path(url.path().trim_end_matches('/'));
+  }
   u
 }
 pub(super) fn decoded_leaf(url: &Url, trim_slash: bool) -> String {
@@ -200,7 +202,12 @@ pub(super) fn join_child_url(dir: &Url, name: &str) -> FsResult<Url> {
     return resolve_path([name], Some(dir));
   }
   let mut out = dir.clone();
-  if b.iter().all(|&c| !needs_name_encode(c)) && out.path_segments_mut().is_ok_and(|mut s| (s.pop_if_empty().push(name), true).1) {
+  if b.iter().all(|&c| !needs_name_encode(c))
+    && out.path_segments_mut().is_ok_and(|mut s| {
+      s.pop_if_empty().push(name);
+      true
+    })
+  {
     return Ok(out);
   }
   let base_path = dir.path().trim_end_matches('/');
@@ -236,7 +243,10 @@ impl MountInner {
 }
 fn match_mount_ref<'a>(mounts: &'a UrlPrefixTrie<Mount>, url: &Url) -> Option<&'a Mount> {
   let (sc, mut best) = (url.scheme(), None);
-  mounts.walk_prefixes(sc, url.as_str(), |m| (best = Some(m), false).1);
+  mounts.walk_prefixes(sc, url.as_str(), |m| {
+    best = Some(m);
+    false
+  });
   best.or_else(|| mounts.get_scheme(sc)).or(mounts.catch_all.as_ref())
 }
 pub struct MountGuard {
@@ -349,7 +359,12 @@ fn norm_base(mut url: Url) -> FsResult<Url> {
 }
 fn decode_utf8_strip_bom(bytes: Vec<u8>) -> String {
   match String::from_utf8(bytes) {
-    Ok(mut t) => (t.starts_with('\u{FEFF}').then(|| _ = t.drain(..3)), t).1,
+    Ok(mut t) => {
+      if t.starts_with('\u{FEFF}') {
+        let _ = t.drain(..3);
+      }
+      t
+    }
     Err(e) => String::from_utf8_lossy(e.as_bytes()).trim_start_matches('\u{FEFF}').to_owned(),
   }
 }
@@ -362,7 +377,15 @@ fn conf_root(policy: Option<&FsPolicy>, url: &Url, report_url: &Url, req: FsPerm
   ensure(pol.permits(url, req), deny).map(|()| None)
 }
 fn append_resolved_suffix(mut base: Url, mut suf: Vec<String>, tr: bool) -> Url {
-  if suf.is_empty() { ((tr && is_hierarchical(&base)).then(|| ensure_trailing_slash(&mut base)), base).1 } else { (suf.reverse(), append_encoded_segments(&base, &suf, tr)).1 }
+  if suf.is_empty() {
+    if tr && is_hierarchical(&base) {
+      ensure_trailing_slash(&mut base);
+    }
+    base
+  } else {
+    suf.reverse();
+    append_encoded_segments(&base, &suf, tr)
+  }
 }
 pub(super) async fn resolve_parent_popping<Fut: Future<Output = FsResult<Url>>>(url: &Url, can_pop: impl Fn(&FsError) -> bool, mut resolve: impl FnMut(Url) -> Fut) -> FsResult<Url> {
   let (tr, mut cur, mut suf) = (is_trailing_dir(url), url.clone(), Vec::new());

@@ -98,7 +98,14 @@ impl QuotaCounter {
       .map(|_| ())
   }
   fn adjust(&self, old: u64, new: u64, url: &Url) -> FsResult<()> {
-    if new > old { self.reserve(new - old, url) } else { ((old > new).then(|| self.cur.fetch_sub(old - new, Ordering::AcqRel)), Ok(())).1 }
+    if new > old {
+      self.reserve(new - old, url)
+    } else {
+      if old > new {
+        self.cur.fetch_sub(old - new, Ordering::AcqRel);
+      }
+      Ok(())
+    }
   }
 }
 struct MemoryQuota {
@@ -117,7 +124,11 @@ impl MemoryQuota {
   }
   fn reserve_file(&self, prev: Option<&Entry>, new_len: u64, url: &Url) -> FsResult<()> {
     prev.is_none().then(|| self.entries.reserve(1, url)).transpose()?;
-    self.reserve_replace(prev, new_len, url).inspect_err(|_| _ = prev.is_none().then(|| self.entries.cur.fetch_sub(1, Ordering::AcqRel)))
+    self.reserve_replace(prev, new_len, url).inspect_err(|_| {
+      if prev.is_none() {
+        self.entries.cur.fetch_sub(1, Ordering::AcqRel);
+      }
+    })
   }
 }
 
@@ -139,7 +150,9 @@ fn join_key(parent: &str, name: &str) -> String {
   if parent.is_empty() { name.to_owned() } else { format!("{parent}/{name}") }
 }
 fn push_seg(buf: &mut String, seg: &str) {
-  (!buf.is_empty()).then(|| buf.push('/'));
+  if !buf.is_empty() {
+    buf.push('/');
+  }
   buf.push_str(seg);
 }
 type PendingBatch = (String, Vec<(String, bool, WatchEventKind)>);
@@ -191,7 +204,9 @@ struct FileNode {
 }
 impl Drop for FileNode {
   fn drop(&mut self) {
-    (self.tracked_bytes > 0).then(|| self.quota.bytes.cur.fetch_sub(self.tracked_bytes, Ordering::AcqRel));
+    if self.tracked_bytes > 0 {
+      self.quota.bytes.cur.fetch_sub(self.tracked_bytes, Ordering::AcqRel);
+    }
   }
 }
 enum EntryKind {
@@ -258,7 +273,10 @@ struct RootStore {
 impl RootStore {
   #[inline]
   fn ensure_root(&mut self, now: i64) {
-    (!self.has_root).then(|| (self.entries.entry(String::new()).or_insert_with(|| Entry::dir(now)), self.has_root = true));
+    if !self.has_root {
+      self.entries.entry(String::new()).or_insert_with(|| Entry::dir(now));
+      self.has_root = true;
+    }
   }
   fn can_fast_write(&self, key: &str) -> bool {
     self.symlink_count == 0 && (self.entries.contains_key(key) || self.entries.get(split_parent_name(key).0).is_some_and(Entry::is_dir))
@@ -276,7 +294,9 @@ impl RootStore {
     let et = entry.entry_type();
     let prev_et = self.entries.get(&key).map(Entry::entry_type);
     self.symlink_count = self.symlink_count + usize::from(et == EntryType::Symlink) - usize::from(prev_et == Some(EntryType::Symlink));
-    (prev_et != Some(et)).then(|| self.add_child(&key, et));
+    if prev_et != Some(et) {
+      self.add_child(&key, et);
+    }
     self.entries.insert(key, entry)
   }
   fn insert_dir(&mut self, quota: &MemoryQuota, key: String, now: i64, url: &Url) -> FsResult<()> {
@@ -293,11 +313,16 @@ impl RootStore {
     self.symlink_count -= usize::from(prev.entry_type() == EntryType::Symlink);
     if !key.is_empty()
       && let (parent, name) = split_parent_name(key)
-      && self.children.get_mut(parent).is_some_and(|map| (map.remove(name), map.is_empty()).1)
+      && self.children.get_mut(parent).is_some_and(|map| {
+        map.remove(name);
+        map.is_empty()
+      })
     {
       self.children.remove(parent);
     }
-    prev.is_dir().then(|| self.children.remove(key));
+    if prev.is_dir() {
+      self.children.remove(key);
+    }
     Some(prev)
   }
   fn touch_parent(&mut self, key: &str, now: i64) {
@@ -348,7 +373,12 @@ impl State {
       return Ok((String::new(), map.entries.contains_key("")));
     }
     let (mut cur, mut idx, mut queue, mut links) = (String::with_capacity(segs.iter().map(|s| s.len() + 1).sum()), 0usize, None::<VecDeque<String>>, 0usize);
-    while let Some(seg) = queue.as_mut().and_then(VecDeque::pop_front).map(Cow::Owned).or_else(|| segs.get(idx).map(|s| (idx += 1, Cow::Borrowed(s.as_str())).1)) {
+    while let Some(seg) = queue.as_mut().and_then(VecDeque::pop_front).map(Cow::Owned).or_else(|| {
+      segs.get(idx).map(|s| {
+        idx += 1;
+        Cow::Borrowed(s.as_str())
+      })
+    }) {
       let is_last = idx == segs.len() && queue.as_ref().is_none_or(VecDeque::is_empty);
       if seg.as_ref() == ".." {
         cur.truncate(cur.rfind('/').unwrap_or(0));
@@ -384,12 +414,17 @@ impl State {
 fn key_to_url_from_base(base: &Url, key: &str, trail: bool) -> Url {
   let mut out = base.clone();
   if key.is_empty() {
-    return (trail.then(|| ensure_trailing_slash(&mut out)), out).1;
+    if trail {
+      ensure_trailing_slash(&mut out);
+    }
+    return out;
   }
   let mut p = String::with_capacity(1 + key.len() + usize::from(trail));
   p.push('/');
   push_encoded_path(&mut p, key);
-  (trail && !p.ends_with('/')).then(|| p.push('/'));
+  if trail && !p.ends_with('/') {
+    p.push('/');
+  }
   out.set_path(&p);
   out
 }

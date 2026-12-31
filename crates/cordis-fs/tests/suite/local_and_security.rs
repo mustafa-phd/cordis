@@ -3,7 +3,7 @@ use crate::common::create_fifo;
 use crate::common::{TestDir, WatchHarness, assert_err, confined_local_fs, local_fs, next_matching_event, pos_lt, recv_timeout, set_mtime, wait_until, watch_hub_lock, watch_off_runtime};
 use cordis_fs::local::confine::{
   ConfineError, canonicalize_best_effort, canonicalize_confined, canonicalize_under_canon_root, has_traversal_or_abs, non_empty_parent, normalize_confined_rel_path, parent_dir_or_dot,
-  read_bounded_bytes, read_bounded_bytes_async, read_bounded_string, read_bounded_string_async, read_bounded_string_nofollow, resolve_relative_path,
+  read_bounded_bytes, read_bounded_string, read_bounded_string_async, read_bounded_string_nofollow, resolve_relative_path,
 };
 use cordis_fs::local::safe_open::{
   SafeOpenOptions, create_dir_all_leaf_nofollow, create_dir_all_nofollow, is_symlink_io_error, open_dir_leaf_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow,
@@ -210,6 +210,11 @@ async fn safe_open_and_confine_primitives() {
 
   assert_eq!(normalize_confined_rel_path(Path::new("a/./b/../c")), Some(Path::new("a/c").to_path_buf()));
   assert_eq!(normalize_confined_rel_path(Path::new("../escape")), None);
+  assert_eq!(cordis_fs::normalize_lexical_path(Path::new("")), PathBuf::from("."));
+  assert_eq!(cordis_fs::normalize_lexical_path(Path::new(".")), PathBuf::from("."));
+  assert_eq!(cordis_fs::normalize_lexical_path(Path::new("../a/./b/../c")), PathBuf::from("../a/c"));
+  assert_eq!(cordis_fs::normalize_lexical_path(Path::new("a/../../b")), PathBuf::from("../b"));
+  assert_eq!(cordis_fs::normalize_lexical_path(Path::new("/../a/./b/../c")), PathBuf::from("/a/c"));
   assert!(has_traversal_or_abs(Path::new("../x")) && has_traversal_or_abs(Path::new("/abs")) && !has_traversal_or_abs(Path::new("a/b.txt")));
 
   assert!(canonicalize_confined(dir.path(), &f, false).is_ok());
@@ -221,7 +226,6 @@ async fn safe_open_and_confine_primitives() {
   assert_eq!(read_bounded_bytes(&f, 3).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
   assert_eq!(read_bounded_string(&f, 16).unwrap(), "content");
   assert_eq!(read_bounded_string_nofollow(&f, 16).unwrap(), "content");
-  assert_eq!(read_bounded_bytes_async(&f, 16).await.unwrap(), b"content");
   assert_eq!(read_bounded_string_async(&f, 16).await.unwrap(), "content");
 
   let anchor = open_dir_nofollow(dir.path()).unwrap();

@@ -399,7 +399,10 @@ impl HubWorker {
         let Some(res) = first.take().or_else(|| match rx.try_recv() {
           Ok(HubMsg::Ev(r)) => Some(r),
           Ok(HubMsg::Overflow | HubMsg::Wake) | Err(TryRecvError::Empty) => None,
-          Err(TryRecvError::Disconnected) => (self.shutdown.store(true, Ordering::Release), None).1,
+          Err(TryRecvError::Disconnected) => {
+            self.shutdown.store(true, Ordering::Release);
+            None
+          }
         }) else {
           break;
         };

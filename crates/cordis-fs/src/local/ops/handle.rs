@@ -114,7 +114,9 @@ struct LockWaiters {
 impl Drop for LockWaiters {
   fn drop(&mut self) {
     let mut table = lock_mutex(&LOCAL_LOCK_TABLE);
-    table.get(&self.key).is_some_and(|w| w.strong_count() == 0).then(|| table.remove(&self.key));
+    if table.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+      table.remove(&self.key);
+    }
   }
 }
 static LOCAL_LOCK_TABLE: LazyLock<Mutex<FastHashMap<LockKey, Weak<LockWaiters>>>> = LazyLock::new(|| Mutex::new(FastHashMap::default()));
@@ -134,7 +136,10 @@ impl LocalFileHandle {
     #[cfg(unix)]
     let key = dev_ino_of(meta);
     #[cfg(not(unix))]
-    let key = (meta, url.as_str().to_owned()).1;
+    let key = {
+      let _ = meta;
+      url.as_str().to_owned()
+    };
     let waiters = {
       let mut table = lock_mutex(&LOCAL_LOCK_TABLE);
       table.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
@@ -162,7 +167,9 @@ impl LocalFileHandle {
   }
   fn try_lock_sync(&self, exclusive: bool) -> FsResult<()> {
     ensure(self.try_lock_raw(exclusive)?, || fserr(FsErrorCode::Busy, &self.url, "file is locked"))?;
-    (!exclusive).then(|| self.wake_waiters());
+    if !exclusive {
+      self.wake_waiters();
+    }
     Ok(())
   }
   fn lock_async(&self, exclusive: bool) -> BoxFuture<'_, FsResult<()>> {
@@ -177,8 +184,14 @@ impl LocalFileHandle {
           |slot, waker| {
             let mut st = lock_mutex(&self.waiters.state);
             match self.try_lock_raw(exclusive) {
-              Ok(false) => (st.register(slot, waker), Poll::Pending).1,
-              res => (st.unregister(slot), Poll::Ready(res.map(|_| ()))).1,
+              Ok(false) => {
+                st.register(slot, waker);
+                Poll::Pending
+              }
+              res => {
+                st.unregister(slot);
+                Poll::Ready(res.map(|_| ()))
+              }
             }
           },
           |slot| lock_mutex(&self.waiters.state).unregister(slot),
@@ -186,7 +199,12 @@ impl LocalFileHandle {
         let timer = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms));
         pin_mut!(notified, timer);
         match future::select(notified, timer).await {
-          future::Either::Left((res, _)) => return ((res.is_ok() && !exclusive).then(|| self.wake_waiters()), res).1,
+          future::Either::Left((res, _)) => {
+            if res.is_ok() && !exclusive {
+              self.wake_waiters();
+            }
+            return res;
+          }
           future::Either::Right(((), _)) => backoff_ms = (backoff_ms * 2).min(50),
         }
       }
@@ -417,7 +435,10 @@ pub(in crate::local) fn stream_from_file(sf: std::fs::File, initial: Option<Vec<
         *read_so_far = read_so_far.saturating_add(n as u64);
         ensure(*read_so_far <= max, || read_limit_err(*read_so_far, max, u))?;
       }
-      (n > 0).then(|| (rem = rem.map(|r| r.saturating_sub(n as u64)), batch.push_back(Ok(buf))));
+      if n > 0 {
+        rem = rem.map(|r| r.saturating_sub(n as u64));
+        batch.push_back(Ok(buf));
+      }
       if n < to_read {
         return Ok((batch, None));
       }
@@ -450,7 +471,9 @@ pub(in crate::local) async fn stream_write_chunks<F: Send + 'static>(
     }
     let direct = pending.is_empty() && (chunk.len() >= CHUNK || (flush_first && !wrote_first));
     if !direct {
-      pending.is_empty().then(|| pending.reserve(CHUNK.min(chunk.len().max(8192))));
+      if pending.is_empty() {
+        pending.reserve(CHUNK.min(chunk.len().max(8192)));
+      }
       pending.extend_from_slice(&chunk);
       if pending.len() < CHUNK {
         continue;
@@ -460,7 +483,10 @@ pub(in crate::local) async fn stream_write_chunks<F: Send + 'static>(
     let (batch, u) = (if direct { chunk } else { std::mem::take(&mut pending) }, Arc::clone(url));
     let (next_f, mut buf) = spawn_fs(move || write_fn(&mut file, &batch).map_err(|e| err_for(is_conf, e, &u, Op::Mut)).map(|()| (file, batch))).await?;
     file = next_f;
-    (!direct).then(|| (buf.clear(), pending = buf));
+    if !direct {
+      buf.clear();
+      pending = buf;
+    }
   }
   Ok((file, pending))
 }

@@ -120,7 +120,9 @@ pub(super) fn decode_os(s: &OsStr, u: &Url) -> FsResult<String> {
 }
 pub(super) fn path_to_url(p: &Path, dir: bool, orig: &Url) -> FsResult<Url> {
   let mut u = (if dir { Url::from_directory_path(p) } else { Url::from_file_path(p) }).map_err(|()| inv(orig, "invalid path"))?;
-  dir.then(|| ensure_trailing_slash(&mut u));
+  if dir {
+    ensure_trailing_slash(&mut u);
+  }
   Ok(u)
 }
 pub(super) fn join_rel_to_url(base_url: Option<&Url>, canon_root: &Path, rel: &Path, dir: bool, orig: &Url) -> FsResult<Url> {
@@ -288,5 +290,8 @@ pub(super) fn dev_ino_of(meta: &Metadata) -> (u64, u64) {
   #[cfg(unix)]
   return (meta.dev(), meta.ino());
   #[cfg(not(unix))]
-  return (meta, (0, 0)).1;
+  {
+    let _ = meta;
+    (0, 0)
+  }
 }

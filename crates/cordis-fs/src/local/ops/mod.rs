@@ -304,7 +304,8 @@ fn read_chunk_with(to_read: usize, f: impl FnOnce(&mut [u8]) -> FsResult<usize>)
   }
   let mut buf = vec![0u8; to_read];
   let filled = f(&mut buf)?;
-  (buf.truncate(filled), Ok(buf)).1
+  buf.truncate(filled);
+  Ok(buf)
 }
 
 fn read_limit_err(len: u64, max: u64, url: &Url) -> FsError {

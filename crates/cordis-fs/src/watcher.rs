@@ -163,7 +163,9 @@ impl Watcher {
   pub fn on_ready(self: &Arc<Self>, l: impl Fn() + Send + Sync + 'static) -> Box<dyn FnOnce() + Send> {
     let cb: ReadyListener = Arc::new(l);
     let (unsub, ready) = self.add_hook(Hook::Ready(Arc::clone(&cb)));
-    ready.then(|| cb());
+    if ready {
+      cb();
+    }
     unsub
   }
   fn add_hook(self: &Arc<Self>, hook: Hook) -> (Box<dyn FnOnce() + Send>, bool) {
@@ -175,7 +177,9 @@ impl Watcher {
       s.next_id += 1;
       let (id, affects) = (s.next_id, matches!(hook, Hook::Event(_) | Hook::Change(_)));
       s.hooks.push((id, hook));
-      affects.then(|| s.rebuild_snapshot());
+      if affects {
+        s.rebuild_snapshot();
+      }
       (id, s.ready)
     };
     let weak = Arc::downgrade(self);
@@ -210,7 +214,9 @@ impl Watcher {
       Arc::clone(&s.snapshot)
     };
     if ev.is_file() && !snap.changes.is_empty() {
-      (!snap.events.is_empty()).then(|| Self::dispatch(&snap.events, ev.clone()));
+      if !snap.events.is_empty() {
+        Self::dispatch(&snap.events, ev.clone());
+      }
       Self::dispatch(&snap.changes, ev.url);
     } else {
       Self::dispatch(&snap.events, ev);

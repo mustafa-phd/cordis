@@ -107,7 +107,12 @@ impl Fs {
     let cleanup = !opts.force && !dm.provider.capabilities().local_confinement && !dm.provider.capabilities().atomic && self.target_is_absent(dm, to, "copy").await;
     let total = Arc::new(AtomicU64::new(0));
     let cnt = Arc::clone(&total);
-    let counted: ByteStream = Box::pin(rd.stream.map(move |item| (item.as_ref().ok().map(|c| cnt.fetch_add(c.len() as u64, Ordering::Relaxed)), item).1));
+    let counted: ByteStream = Box::pin(rd.stream.map(move |item| {
+      if let Ok(ref c) = item {
+        cnt.fetch_add(c.len() as u64, Ordering::Relaxed);
+      }
+      item
+    }));
     if let Err(err) = self.write_source(to.clone(), WriteSource::Stream(counted), WriteOptions { exclusive: use_exclusive, ..Default::default() }).await {
       if !opts.force && err.code == FsErrorCode::AlreadyExists {
         return Ok(self.check_dest_not_dir(dm, to, Some(err), opts.error_on_exist).await?.unwrap_or(0));
@@ -247,7 +252,9 @@ impl Fs {
               mounts: child_mounts.clone(),
             });
           }
-          (canon.is_some() || dst_times.is_some()).then(|| stack.push(CopyTask::LeaveDir { canon, dst_times }));
+          if canon.is_some() || dst_times.is_some() {
+            stack.push(CopyTask::LeaveDir { canon, dst_times });
+          }
           stack.extend(children.into_iter().rev());
         }
         EntryType::Symlink if sm.provider.supported_ops().read_link && dm.provider.supported_ops().symlink => {

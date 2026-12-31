@@ -96,7 +96,9 @@ impl FsProvider for MemoryFs {
       let (ver, store) = (self.inner.next_ver(), st.root_mut(&dl.root, now));
       store.touch_parent(&d_key, now);
       meta.birthtime = now;
-      (!opts.preserve_timestamps).then(|| (meta.mtime, meta.atime) = (now, now));
+      if !opts.preserve_timestamps {
+        (meta.mtime, meta.atime) = (now, now);
+      }
       store.insert(d_key.clone(), Entry::file_arc(data, Arc::clone(&self.inner.quota), meta, ver));
       Ok((len, pending_one(hw, &dl.root, &d_key, false, if created { WatchEventKind::Create } else { WatchEventKind::Modify })))
     })
@@ -203,7 +205,9 @@ impl FsProvider for MemoryFs {
     self.write_op(url, |loc, st, hw| {
       check_file_target(loc.trail, loc.segs.is_empty(), has_im, &loc.url)?;
       let (now, allow_create) = (now_millis(), !has_im && (opts.create || opts.create_new));
-      allow_create.then(|| st.root_mut(&loc.root, now));
+      if allow_create {
+        st.root_mut(&loc.root, now);
+      }
       let mode = match (opts.create_new, allow_create) {
         (true, _) => NO_FOLLOW_MISS,
         (false, true) => FOLLOW_MISS,
@@ -348,7 +352,12 @@ impl FsProvider for MemoryFs {
                 let cur_segs: Vec<String> = cur.split('/').map(str::to_owned).collect();
                 let (res, ok) = st.resolve(&loc.root, &cur_segs, &loc.url, FOLLOW).map_err(|e| if e.code == FsErrorCode::NotFound { err(FsErrorCode::AlreadyExists, &loc.url) } else { e })?;
                 let t = ok.then(|| st.entry(&loc.root, &res)).flatten().ok_or_else(|| err(FsErrorCode::AlreadyExists, &loc.url))?;
-                if t.is_dir() { (cur = res, Some(EntryType::Directory)).1 } else { Some(EntryType::File) }
+                if t.is_dir() {
+                  cur = res;
+                  Some(EntryType::Directory)
+                } else {
+                  Some(EntryType::File)
+                }
               }
               other => other,
             };

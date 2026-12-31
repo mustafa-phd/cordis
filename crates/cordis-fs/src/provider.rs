@@ -391,7 +391,10 @@ mod internal {
   }
   impl WaiterQueue {
     pub(crate) fn register(&mut self, slot: &mut Option<u64>, waker: &Waker) {
-      let id = *slot.get_or_insert_with(|| (self.next_id = self.next_id.wrapping_add(1), self.next_id).1);
+      let id = *slot.get_or_insert_with(|| {
+        self.next_id = self.next_id.wrapping_add(1);
+        self.next_id
+      });
       self.waiters.insert(id, waker.clone());
     }
     pub(crate) fn unregister(&mut self, slot: &mut Option<u64>) {
@@ -424,7 +427,9 @@ mod internal {
   }
   impl<P, D: FnMut(&mut Option<u64>)> Drop for WaiterFuture<P, D> {
     fn drop(&mut self) {
-      self.id.is_some().then(|| (self.drop)(&mut self.id));
+      if self.id.is_some() {
+        (self.drop)(&mut self.id);
+      }
     }
   }
   macro_rules! fwd_file_handle {
