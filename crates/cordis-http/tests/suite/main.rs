@@ -12,6 +12,8 @@ mod common_temp_dir;
 mod common;
 
 mod core;
+#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+mod h2_conformance;
 mod insights_regression;
 #[cfg(not(target_arch = "wasm32"))]
 mod security_and_proxy;
