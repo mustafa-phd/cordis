@@ -1,6 +1,6 @@
 use super::{
   DeferFut, FALLBACK, Pend, PendItem, PendKind, PendingOutcome, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, assemble_sync_final, assemble_with_root_attrs, check_aborted, defer_runtime_len,
-  err_fallback_str, find_closing_tail_start,
+  err_fallback_str, find_closing_tail_start_with_head,
   in_order::InOrderMode,
   slot_index, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
   walk::{HeadState, OooWalk, WalkBudget, WithTmpl, initial_capacity, segs_bytes, walk_body_then_head, walk_with_sink},
@@ -366,7 +366,7 @@ impl StreamEngine {
     }
     let nonce = require_script_nonce(core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
     let open = Self::make_script_open(nonce);
-    let tail = find_closing_tail_start(&body, |idx| budget.tail_root_data(idx)).map(|idx| body.split_off(idx));
+    let tail = find_closing_tail_start_with_head(&body, budget.head_non_root_data.then_some((&shell, &head_html)), |idx| budget.tail_root_data(idx)).map(|idx| body.split_off(idx));
     let boot = core.opts.has_bootstrap().then_some(&core.opts);
     let has_slots = pending.iter().any(|(_, k)| matches!(k, PendKind::Slot(..)));
     let has_deferred = pending.iter().any(|(_, k)| matches!(k, PendKind::Deferred(..)));

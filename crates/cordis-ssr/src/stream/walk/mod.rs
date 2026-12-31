@@ -65,6 +65,7 @@ pub(super) struct WalkBudget {
   pub(super) max_suspense: Option<usize>,
   pub(super) html5: Html5Scanner,
   pub(in crate::stream) saw_raw: bool,
+  pub(in crate::stream) head_non_root_data: bool,
   pub(in crate::stream) body_root_data: Option<bool>,
   pub(in crate::stream) last_raw_end: usize,
   pub(super) err: Option<SsrError>,
@@ -74,13 +75,15 @@ impl WalkBudget {
     Self::with_scanner(base, max_bytes, max_suspense, Html5Scanner::default())
   }
   pub(super) fn with_scanner(base: usize, max_bytes: Option<usize>, max_suspense: Option<usize>, html5: Html5Scanner) -> Self {
-    let mut b = Self { base_bytes: 0, max_bytes, limit: usize::MAX, max_suspense, html5, saw_raw: false, body_root_data: None, last_raw_end: 0, err: None };
+    let mut b = Self { base_bytes: 0, max_bytes, limit: usize::MAX, max_suspense, html5, saw_raw: false, head_non_root_data: false, body_root_data: None, last_raw_end: 0, err: None };
     b.set_base_bytes(base);
     b
   }
   #[inline(always)]
   pub(in crate::stream) fn tail_root_data(&self, idx: usize) -> Option<bool> {
-    if !self.saw_raw {
+    if self.head_non_root_data {
+      None
+    } else if !self.saw_raw {
       Some(true)
     } else if self.last_raw_end <= idx {
       self.body_root_data
@@ -512,9 +515,13 @@ pub(super) fn walk_body_then_head<S>(
   on_hoisted(state, &hoisted_nodes)?;
   let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
   budget.reset_context();
+  budget.saw_raw = false;
   budget.set_base_bytes(pre_len.saturating_add(body.len()));
   walk_head(state, hoisted_nodes, &mut head_html, has_island, nonce, budget);
   budget.check_err()?;
-  (budget.saw_raw, budget.body_root_data, budget.last_raw_end) = body_tail;
+  let head_saw_raw = budget.saw_raw;
+  let head_non_root_data = !budget.html5.is_root_data();
+  (budget.saw_raw, budget.body_root_data, budget.last_raw_end) = (body_tail.0 || head_saw_raw, body_tail.1, body_tail.2);
+  budget.head_non_root_data = head_non_root_data;
   Ok((hs.shell, head_html, body, root_attrs))
 }

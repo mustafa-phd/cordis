@@ -10412,3 +10412,100 @@ assert.equal(slotD2.marker.isReplaced(), true, 'wave 4 reveals when /slow.css lo
     run_node_vm(SHEET_GATE_VM_JS, &[("CORDIS_SWAP_JS", swap_js)]);
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn hoisted_head_raw_html_non_root_data_tail_splitting_across_ooo_and_ppr() {
+  let all_cases = [("<!-- unclosed", "-->"), ("<style>body{", "</style>"), ("<script>const x=1;", "</script>")];
+  let rawtext_cases = [("<style>body{", "</style>"), ("<script>const x=1;", "</script>")];
+  let boot_opts = || RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_bootstrap_script_content("window.__boot=1;");
+
+  // 1. OOO sync, OOO pending (defer_data, no slot end comment), and PPR (no slot end comment) for comments + rawtext
+  for (head_open, body_close) in all_cases {
+    // 1a. OOO sync (no pending boundaries, bootstrap script triggers tail-splitting)
+    let sync_unclosed = drain_to_string(render_stream_with_options(doc([raw(head_open)], [h("p").text("ok")]), boot_opts())).await;
+    assert!(sync_unclosed.ends_with("</body></html><script>window.__boot=1;</script>"), "OOO sync must not split </body></html> inside unclosed head {head_open:?}: {sync_unclosed}");
+    let sync_closed = drain_to_string(render_stream_with_options(doc([raw(head_open)], [raw(body_close), h("p").text("ok")]), boot_opts())).await;
+    assert!(sync_closed.ends_with("<script>window.__boot=1;</script></body></html>"), "OOO sync must split </body></html> once head {head_open:?} is closed by {body_close:?} in body: {sync_closed}");
+
+    // 1b. OOO pending via defer_payload (emits no <!--/cordis-s-0--> marker that would close <!--)
+    let mut defer_unclosed = render_stream_with_options(doc([raw(head_open)], [defer_payload("k", async { DeferredPayload::Json("1".into()) })]), no_nonce_opts());
+    let defer_shell_unclosed = next_ok(&mut defer_unclosed).await;
+    let defer_rest_unclosed = drain_to_string(defer_unclosed).await;
+    assert!(defer_shell_unclosed.contains("</body></html><script>"), "OOO pending defer must not split </body></html> inside unclosed head {head_open:?}: {defer_shell_unclosed}");
+    assert!(!defer_rest_unclosed.ends_with("</body></html>"), "OOO pending defer unclosed tail must stay in shell for {head_open:?}: {defer_rest_unclosed}");
+
+    let mut defer_closed = render_stream_with_options(doc([raw(head_open)], [raw(body_close), defer_payload("k", async { DeferredPayload::Json("1".into()) })]), no_nonce_opts());
+    let defer_shell_closed = next_ok(&mut defer_closed).await;
+    let defer_rest_closed = drain_to_string(defer_closed).await;
+    assert!(!defer_shell_closed.contains("</body></html>"), "OOO pending defer must split </body></html> once head {head_open:?} is closed by {body_close:?}: {defer_shell_closed}");
+    assert!(defer_rest_closed.ends_with("</body></html>"), "OOO pending defer closed tail must flush at end for {head_open:?}: {defer_rest_closed}");
+
+    // 1c. OOO pending with raw <head></head> (no captured HeadShell prefix) and hoisted Html::Head
+    let mut raw_head_unclosed = render_stream_with_options(
+      fragment([raw("<!DOCTYPE html><html><head></head><body>"), Html::Head(vec![raw(head_open)]), defer_payload("k", async { DeferredPayload::Json("1".into()) }), raw("</body></html>")]),
+      no_nonce_opts(),
+    );
+    let raw_shell_unclosed = next_ok(&mut raw_head_unclosed).await;
+    assert!(raw_shell_unclosed.contains("</body></html><script>"), "OOO pending with raw <head></head> must not split </body></html> inside unclosed head {head_open:?}: {raw_shell_unclosed}");
+
+    let mut raw_head_closed = render_stream_with_options(
+      fragment([
+        raw("<!DOCTYPE html><html><head></head><body>"),
+        Html::Head(vec![raw(head_open)]),
+        raw(body_close),
+        defer_payload("k", async { DeferredPayload::Json("1".into()) }),
+        raw("</body></html>"),
+      ]),
+      no_nonce_opts(),
+    );
+    let raw_shell_closed = next_ok(&mut raw_head_closed).await;
+    let raw_rest_closed = drain_to_string(raw_head_closed).await;
+    assert!(!raw_shell_closed.contains("</body></html>"), "OOO pending with raw <head></head> must split </body></html> once head {head_open:?} is closed by {body_close:?}: {raw_shell_closed}");
+    assert!(raw_rest_closed.ends_with("</body></html>"), "OOO pending raw-head closed tail must flush at end for {head_open:?}: {raw_rest_closed}");
+
+    // 1d. PPR static prelude (no slot marker) + resume with bootstrap script
+    let ppr_static_unclosed = prerender(doc([raw(head_open)], [h("p").text("ok")])).await.expect("prerender static unclosed");
+    assert!(ppr_static_unclosed.prelude().ends_with("</body></html>"), "PPR prelude must keep </body></html> when head {head_open:?} stays unclosed: {}", ppr_static_unclosed.prelude());
+    let res_static_unclosed = drain_to_string(resume(&ppr_static_unclosed, PostponedSlots::default(), boot_opts())).await;
+    assert!(res_static_unclosed.ends_with("</body></html><script>window.__boot=1;</script>"), "PPR static resume must not split </body></html> for {head_open:?}: {res_static_unclosed}");
+
+    let ppr_static_closed = prerender(doc([raw(head_open)], [raw(body_close), h("p").text("ok")])).await.expect("prerender static closed");
+    assert!(!ppr_static_closed.prelude().ends_with("</body></html>"), "PPR prelude must split </body></html> once head {head_open:?} is closed by {body_close:?}: {}", ppr_static_closed.prelude());
+    let res_static_closed = drain_to_string(resume(&ppr_static_closed, PostponedSlots::default(), boot_opts())).await;
+    assert!(res_static_closed.ends_with("<script>window.__boot=1;</script></body></html>"), "PPR static resume must flush </body></html> after bootstrap for {head_open:?}: {res_static_closed}");
+  }
+
+  // 2. OOO pending Suspense & PPR postponed slots with rawtext <style>/<script> (not closed by <!--/cordis-s-0-->)
+  for (head_open, body_close) in rawtext_cases {
+    let mut pend_unclosed = render_stream_with_options(doc([raw(head_open)], [suspense("fb", async { h("p").text("done") })]), no_nonce_opts());
+    let shell_unclosed = next_ok(&mut pend_unclosed).await;
+    let rest_unclosed = drain_to_string(pend_unclosed).await;
+    assert!(shell_unclosed.contains("</body></html><script>"), "OOO suspense must not split </body></html> inside unclosed head {head_open:?}: {shell_unclosed}");
+    assert!(!rest_unclosed.ends_with("</body></html>"), "OOO suspense unclosed tail must stay in shell for {head_open:?}: {rest_unclosed}");
+
+    let mut pend_closed = render_stream_with_options(doc([raw(head_open)], [raw(body_close), suspense("fb", async { h("p").text("done") })]), no_nonce_opts());
+    let shell_closed = next_ok(&mut pend_closed).await;
+    let rest_closed = drain_to_string(pend_closed).await;
+    assert!(!shell_closed.contains("</body></html>"), "OOO suspense must split </body></html> once head {head_open:?} is closed by {body_close:?} in body: {shell_closed}");
+    assert!(rest_closed.ends_with("</body></html>"), "OOO suspense closed tail must flush at end for {head_open:?}: {rest_closed}");
+
+    let ppr_unclosed = prerender(doc([raw(head_open)], [postpone("slot", h("span").text("fb"))])).await.expect("prerender unclosed");
+    assert!(ppr_unclosed.prelude().ends_with("</body></html>"), "PPR postponed prelude must keep </body></html> when head {head_open:?} stays unclosed: {}", ppr_unclosed.prelude());
+    let slots = PostponedSlots::default().insert("slot", async { h("p").text("resumed") });
+    let mut res_unclosed = resume(&ppr_unclosed, slots, no_nonce_opts());
+    let res_shell_unclosed = next_ok(&mut res_unclosed).await;
+    let res_rest_unclosed = drain_to_string(res_unclosed).await;
+    assert!(res_shell_unclosed.contains("</body></html><script>"), "PPR postponed resume must not split </body></html> when head {head_open:?} stays unclosed: {res_shell_unclosed}");
+    assert!(!res_rest_unclosed.ends_with("</body></html>"), "PPR postponed unclosed tail must not flush at end for {head_open:?}: {res_rest_unclosed}");
+
+    let ppr_closed = prerender(doc([raw(head_open)], [raw(body_close), postpone("slot", h("span").text("fb"))])).await.expect("prerender closed");
+    assert!(!ppr_closed.prelude().ends_with("</body></html>"), "PPR postponed prelude must split </body></html> once head {head_open:?} is closed by {body_close:?}: {}", ppr_closed.prelude());
+    let slots = PostponedSlots::default().insert("slot", async { h("p").text("resumed") });
+    let mut res_closed = resume(&ppr_closed, slots, no_nonce_opts());
+    let res_shell_closed = next_ok(&mut res_closed).await;
+    let res_rest_closed = drain_to_string(res_closed).await;
+    assert!(!res_shell_closed.contains("</body></html>"), "PPR postponed resume shell must not contain </body></html> once head {head_open:?} is closed by {body_close:?}: {res_shell_closed}");
+    assert!(res_rest_closed.ends_with("</body></html>"), "PPR postponed closed tail must flush at end for {head_open:?}: {res_rest_closed}");
+  }
+}
