@@ -199,12 +199,12 @@ impl ExporterConfig {
     with_queue_max_bytes(queue_max_bytes: usize),
     with_backpressure(backpressure: BackpressureMode),
   );
+  pub const fn validate(&self) -> Result<(), &'static str> {
+    if matches!(self.format, OutputFormat::Json) { self.json.validate() } else { Ok(()) }
+  }
   #[inline]
   pub fn effective_level(&self, name: &str, fallback: Option<u8>) -> u8 {
     self.levels.as_ref().and_then(|f| f.effective_level(name)).or(fallback).unwrap_or(LoggerLevel::Info.as_u8())
-  }
-  pub const fn validate(&self) -> Result<(), &'static str> {
-    if matches!(self.format, OutputFormat::Json) { self.json.validate() } else { Ok(()) }
   }
 }
 pub trait Exporter: Send + Sync {
@@ -369,10 +369,7 @@ impl ConsoleExporter {
     Ok(Self { config, backend, last_error })
   }
   pub fn with_config(config: ExporterConfig) -> Self {
-    match Self::try_with_config(config) {
-      Ok(exp) => exp,
-      Err(err) => panic!("invalid exporter config: {err}"),
-    }
+    Self::try_with_config(config).unwrap_or_else(|err| panic!("invalid console exporter config: {err}"))
   }
   fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
     let is_stderr = matches!(self.config.stream, ConsoleStream::Stderr) || matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
@@ -399,10 +396,7 @@ impl WriterExporter {
     Ok(Self { config, backend, last_error })
   }
   pub fn with_config<W: std::io::Write + Send + 'static>(writer: W, config: ExporterConfig) -> Self {
-    match Self::try_with_config(writer, config) {
-      Ok(exp) => exp,
-      Err(err) => panic!("invalid exporter config: {err}"),
-    }
+    Self::try_with_config(writer, config).unwrap_or_else(|err| panic!("invalid writer exporter config: {err}"))
   }
   fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
     self.backend.send(msg, opts, self.config.backpressure, false, &self.last_error)

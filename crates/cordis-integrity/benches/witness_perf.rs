@@ -59,7 +59,7 @@ fn bench_posix_load_origin(samples: usize, iters: usize) {
   let resp = witness.handle_add_checkpoint_at(&wire, 1_700_000_000).expect("bootstrap");
   assert_eq!(resp.status_code(), 200);
   let store = witness.store();
-  let expected = Some(WitnessOriginState { tree_size: 8, merkle_root: ledger.merkle_root() });
+  let expected = Some(WitnessOriginState { tree_size: 8, merkle_root: ledger.merkle_root(), head_hash: ledger.head() });
 
   bench_samples("posix_witness_store load_origin (note-bearing ~9KB .state)", samples, iters, || {
     let state = store.load_origin(black_box(ORIGIN)).expect("load_origin");
