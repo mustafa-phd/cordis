@@ -273,7 +273,7 @@ pub mod tracing {
   }
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
   fn wall_clock_now() -> Datetime {
-    let dt = super::wit::wasi::clocks::wall_clock::now();
+    let dt = wit::wasi::clocks::wall_clock::now();
     Datetime { seconds: dt.seconds, nanoseconds: dt.nanoseconds }
   }
   #[cfg(all(not(all(target_arch = "wasm32", feature = "wasi-cloud")), feature = "std"))]
@@ -490,10 +490,10 @@ pub mod tracing {
       super::wit::wasi::{clocks::wall_clock as wit_clock, otel::tracing as wit_tr, otel::types as wit_ty},
       *,
     };
-    pub(super) fn to_wit_dt(dt: Datetime) -> wit_clock::Datetime {
+    fn to_wit_dt(dt: Datetime) -> wit_clock::Datetime {
       wit_clock::Datetime { seconds: dt.seconds, nanoseconds: dt.nanoseconds }
     }
-    pub(super) fn to_wit_kv(kv: &KeyValue) -> wit_ty::KeyValue {
+    fn to_wit_kv(kv: &KeyValue) -> wit_ty::KeyValue {
       wit_ty::KeyValue { key: kv.key.clone(), value: kv.value.clone() }
     }
     pub(super) fn to_wit_ctx(ctx: &SpanContext) -> wit_tr::SpanContext {
@@ -550,7 +550,7 @@ pub mod tracing {
   }
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
   pub fn outer_span_context() -> SpanContext {
-    wit_conv::from_wit_ctx(super::wit::wasi::otel::tracing::outer_span_context())
+    wit_conv::from_wit_ctx(wit::wasi::otel::tracing::outer_span_context())
   }
   #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
   pub fn outer_span_context() -> SpanContext {
@@ -558,13 +558,13 @@ pub mod tracing {
   }
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
   pub fn on_start(context: &SpanContext) {
-    super::wit::wasi::otel::tracing::on_start(&wit_conv::to_wit_ctx(context));
+    wit::wasi::otel::tracing::on_start(&wit_conv::to_wit_ctx(context));
   }
   #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
   pub fn on_start(_context: &SpanContext) {}
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
   pub fn on_end(span_data: &SpanData) {
-    super::wit::wasi::otel::tracing::on_end(&wit_conv::to_wit_span_data(span_data));
+    wit::wasi::otel::tracing::on_end(&wit_conv::to_wit_span_data(span_data));
   }
   #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
   pub fn on_end(_span_data: &SpanData) {}

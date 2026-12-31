@@ -307,18 +307,18 @@ fn native_stubs_rpc_clients_logger_kv_and_stream_guards() {
     assert!(err.contains("exceeds limit"), "expected limit error, got: {err}");
   }
   assert_unsupported(HttpResponseStream::open(&http::HttpStreamOpenRequest::get("https://example.test/s")));
-  let mut rs: HttpResponseStream = HttpStreamOpenResponse { stream_id: 42, status: 200, headers: http::HttpHeaders::from_pairs([("Content-Type", "text/plain")]) }.into();
+  let mut rs: HttpResponseStream = HttpStreamOpenResponse { stream_id: 42, status: 200, headers: HttpHeaders::from_pairs([("Content-Type", "text/plain")]) }.into();
   assert_eq!((rs.stream_id(), rs.status(), rs.is_success(), rs.is_client_error(), rs.is_server_error(), rs.is_closed()), (42, 200, true, false, false, false));
   assert_eq!(rs.header("content-type"), Some("text/plain"));
   assert_unsupported(rs.read(Some(1024)));
   assert_unsupported(rs.close());
   assert!(rs.is_closed() && !rs.close().unwrap());
   assert!(rs.read(Some(64)).unwrap_err().contains("already closed") && rs.read_all(1024).unwrap_err().contains("already closed"));
-  let mut rs404: HttpResponseStream = HttpStreamOpenResponse { stream_id: 43, status: 404, headers: http::HttpHeaders::new() }.into();
+  let mut rs404: HttpResponseStream = HttpStreamOpenResponse { stream_id: 43, status: 404, headers: HttpHeaders::new() }.into();
   assert!(rs404.is_client_error());
   assert_unsupported(rs404.read_all(64));
   assert!(rs404.is_closed());
-  assert!(HttpResponseStream::from(HttpStreamOpenResponse { stream_id: 44, status: 503, headers: http::HttpHeaders::new() }).is_server_error());
+  assert!(HttpResponseStream::from(HttpStreamOpenResponse { stream_id: 44, status: 503, headers: HttpHeaders::new() }).is_server_error());
   assert_eq!(RootRespStream::from_stream_id(99).stream_id(), 99);
   assert_unsupported(HttpRequestStream::open(&http::HttpStreamRequestOpenRequest::post("https://example.test/up")));
   let mut reqs = RootReqStream::from_stream_id(7);
@@ -633,7 +633,7 @@ fn server_routes_validate_http_headers_and_status_text_across_all_modes() {
     path: "/stream".into(),
     query: Vec::new(),
     params: BTreeMap::new(),
-    headers: http::HttpHeaders::from_pairs([("x-ok", "1")]),
+    headers: HttpHeaders::from_pairs([("x-ok", "1")]),
     body_stream_id: 2,
   })
   .unwrap();
@@ -682,13 +682,13 @@ fn server_routes_validate_http_headers_and_status_text_across_all_modes() {
     path: "/stream".into(),
     query: Vec::new(),
     params: BTreeMap::new(),
-    headers: http::HttpHeaders::from_pairs([("x-bad", "val\r\nEvil: 1")]),
+    headers: HttpHeaders::from_pairs([("x-bad", "val\r\nEvil: 1")]),
     body_stream_id: 2,
   })
   .unwrap();
   let ok_stream_resp = HttpStreamRouteResponse::ok(1);
   let mut bad_stream_resp = HttpStreamRouteResponse::ok(1);
-  bad_stream_resp.headers = http::HttpHeaders::from_pairs([("x-bad", "val\nEvil: 1")]);
+  bad_stream_resp.headers = HttpHeaders::from_pairs([("x-bad", "val\nEvil: 1")]);
   let mut bad_stream_status = HttpStreamRouteResponse::ok(1);
   bad_stream_status.status_text = "OK\r\nBad".into();
 

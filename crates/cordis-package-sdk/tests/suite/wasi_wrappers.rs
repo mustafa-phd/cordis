@@ -659,7 +659,7 @@ fn wasi_http_dispatch_handler_strips_body_and_trailers_on_head() {
 #[cfg(feature = "json")]
 #[test]
 fn wasi_http_and_kv_json_helpers_round_trips_and_error_paths() {
-  use cordis_package_sdk::wasi_http::{Json, Router};
+  use cordis_package_sdk::wasi_http::Json;
   use std::collections::BTreeMap;
 
   let dto = ItemDto { id: 99, label: "json-widget".into() };
@@ -682,7 +682,7 @@ fn wasi_http_and_kv_json_helpers_round_trips_and_error_paths() {
   assert_eq!((created_resp.status_code(), created_resp.header_value("content-type")), (201, Some(JSON_CONTENT_TYPE)));
   assert_eq!(created_resp.body_json::<ItemDto>().expect("decode json_value"), dto);
 
-  // 3. Json<T> and (u16, Json<T>) IntoResponse directly and through Router
+  // 3. Json<T> and (u16, Json<T>) IntoResponse directly and through HttpHandler
   let wrapped = Json(dto.clone()).into_response();
   assert_eq!((wrapped.status_code(), wrapped.header_value("content-type")), (200, Some(JSON_CONTENT_TYPE)));
   assert_eq!(wrapped.body_json::<ItemDto>().expect("decode Json<T>"), dto);
@@ -691,9 +691,14 @@ fn wasi_http_and_kv_json_helpers_round_trips_and_error_paths() {
   assert_eq!((tuple_wrapped.status_code(), tuple_wrapped.header_value("content-type")), (202, Some(JSON_CONTENT_TYPE)));
   assert_eq!(tuple_wrapped.body_json::<ItemDto>().expect("decode (u16, Json<T>)"), dto);
 
-  let mut router = Router::new();
-  router.post("/echo", |req, _| -> Result<(u16, Json<ItemDto>), HttpError> { Ok((201, Json(req.json::<ItemDto>()?))) });
-  let routed_ok = router.handle(Request::post("/echo").body_json_value(&dto).expect("req"));
+  struct JsonEchoHandler;
+  impl HttpHandler for JsonEchoHandler {
+    type Response = Result<(u16, Json<ItemDto>), HttpError>;
+    fn handle(req: Request) -> Self::Response {
+      Ok((201, Json(req.json::<ItemDto>()?)))
+    }
+  }
+  let routed_ok = dispatch_handler::<JsonEchoHandler>(Request::post("/echo").body_json_value(&dto).expect("req"));
   assert_eq!((routed_ok.status_code(), routed_ok.header_value("content-type")), (201, Some(JSON_CONTENT_TYPE)));
   assert_eq!(routed_ok.body_json::<ItemDto>().expect("routed decode"), dto);
 
@@ -706,7 +711,7 @@ fn wasi_http_and_kv_json_helpers_round_trips_and_error_paths() {
   let bad_resp_err = Response::json("{invalid").body_json::<ItemDto>().expect_err("invalid json response");
   assert!(matches!(bad_resp_err, HttpError::Json(_)));
 
-  let routed_err = router.handle(bad_req);
+  let routed_err = dispatch_handler::<JsonEchoHandler>(bad_req);
   assert_eq!((routed_err.status_code(), routed_err.body_text().unwrap()), (500, "internal HTTP request error"));
 
   // 5. Serialization failure paths (non-string map keys fail in serde_json)

@@ -4,7 +4,7 @@ use crate::runtime::{call_raw, decode_str, register_callback, unregister_callbac
 use alloc::{string::String, string::ToString, vec::Vec};
 use serde::{Serialize, de::DeserializeOwned};
 #[cold]
-pub(super) fn payload_too_large(size: usize) -> String {
+fn payload_too_large(size: usize) -> String {
   GuestError::PayloadTooLarge { size, limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES }.to_string()
 }
 #[inline]

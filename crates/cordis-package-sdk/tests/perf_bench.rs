@@ -258,7 +258,7 @@ fn cordis_package_sdk_perf_suite() {
 
   struct StreamingHeaderHandler;
   impl StreamingHttpHandler for StreamingHeaderHandler {
-    fn handle(_req: StreamingRequest, writer: ResponseWriter) -> Result<(), cordis_package_sdk::wasi_http::HttpError> {
+    fn handle(_req: StreamingRequest, writer: ResponseWriter) -> Result<(), HttpError> {
       let mut trailers = HttpHeaders::new();
       trailers.append("x-checksum", "sha256-deadbeef");
       let resp = Response::text("ok")
