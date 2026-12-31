@@ -544,6 +544,12 @@ pub(crate) mod native {
     true
   }
 
+  fn confine_root_dir(fs: &Fs, trimmed: &str) -> Result<ConfinedRoot, FsError> {
+    let pfx = format!("{trimmed}/");
+    let root = Url::parse(&pfx).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?;
+    Ok(ConfinedRoot { fs: fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))?, root })
+  }
+
   pub(crate) async fn resolve_confined_root(fs: &Fs, raw_root: &Url, cache: Option<&RootCache>) -> Result<ConfinedRoot, FsError> {
     if let Some(c) = cache {
       let candidate = cordis_core::lock::read(c).as_ref().filter(|e| e.raw_root == *raw_root).and_then(|e| e.validation.as_ref().map(|v| (e.confined.clone(), Arc::clone(v))));
@@ -563,9 +569,7 @@ pub(crate) mod native {
         return Ok(confined);
       }
     }
-    let pfx = format!("{trimmed}/");
-    let root = Url::parse(&pfx).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?;
-    let confined = ConfinedRoot { fs: fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))?, root };
+    let confined = confine_root_dir(fs, trimmed)?;
     if let Some(c) = cache {
       let validation = capture_root_validation(fs, raw_root, &confined.root).await.map(Arc::new);
       *cordis_core::lock::write(c) = Some(CachedConfinedRoot { raw_root: raw_root.clone(), confined: confined.clone(), validation });
@@ -582,10 +586,8 @@ pub(crate) mod native {
       return Ok(ConfinedRoot { fs: confined_fs, root });
     }
     let real = fs.realpath(raw_root.clone()).await?;
-    let pfx = format!("{}/", real.as_str().trim_end_matches('/'));
-    let root = Url::parse(&pfx).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?;
-    let confined_fs = fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))?;
-    if let Some(validation) = capture_root_validation(fs, raw_root, &root).await.map(Arc::new) {
+    let confined = confine_root_dir(fs, real.as_str().trim_end_matches('/'))?;
+    if let Some(validation) = capture_root_validation(fs, raw_root, &confined.root).await.map(Arc::new) {
       let mut cache = cordis_core::lock::write(&SINGLE_FILE_ROOT_CACHE);
       if !cache.entries.contains_key(raw_root) {
         if cache.entries.len() >= SINGLE_FILE_ROOT_CACHE_MAX
@@ -595,14 +597,14 @@ pub(crate) mod native {
         }
         cache.order.push_back(raw_root.clone());
       }
-      cache.entries.insert(raw_root.clone(), (root.clone(), validation));
+      cache.entries.insert(raw_root.clone(), (confined.root.clone(), validation));
     } else {
       let mut cache = cordis_core::lock::write(&SINGLE_FILE_ROOT_CACHE);
       if cache.entries.remove(raw_root).is_some() {
         cache.order.retain(|u| u != raw_root);
       }
     }
-    Ok(ConfinedRoot { fs: confined_fs, root })
+    Ok(confined)
   }
 
   pub(crate) struct RequestFileParams<'a> {
@@ -630,7 +632,7 @@ pub(crate) mod native {
     }
   }
 
-  fn check_single_path_dotfiles(path: &str, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
+  pub(crate) fn check_single_path_dotfiles(path: &str, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
     ensure!(dotfiles == DotfilesPolicy::Allow || !path.split('/').any(|s| s.len() > 1 && s.starts_with('.')), dotfile_err(dotfiles));
     Ok(())
   }
