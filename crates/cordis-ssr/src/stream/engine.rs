@@ -1,14 +1,14 @@
 use super::{
-  DeferFut, FALLBACK, Pend, PendItem, PendKind, PendingOutcome, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, assemble_sync_final, assemble_with_root_attrs, check_aborted, defer_runtime_len,
-  err_fallback_str, find_closing_tail_start_with_head,
+  DeferFut, FALLBACK, Pend, PendItem, PendKind, PendingOutcome, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, assemble_sync_final, assemble_with_root_attrs, check_aborted, err_fallback_str,
+  find_closing_tail_start_with_head,
   in_order::InOrderMode,
-  slot_index, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
+  runtime_len, slot_index, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
   walk::{HeadState, OooWalk, WalkBudget, WithTmpl, initial_capacity, segs_bytes, walk_body_then_head, walk_with_sink},
-  write_bootstrap_scripts, write_defer_runtime, write_island_runtime, write_root_attr_tpls, write_script, write_swap_rc_call, write_tpl_open,
+  write_bootstrap_scripts, write_root_attr_tpls, write_runtime_script, write_script, write_swap_rc_call, write_tpl_open,
 };
 use crate::{
   error::SsrError,
-  head::{HeadCollector, LinkHeaderSet},
+  head::HeadCollector,
   html::{Html, raw},
   response::{AbortRegistration, ErrorMode, RenderOptions, StreamingMode, TimeoutFuture, require_script_nonce, validate_identifier_prefix},
   scan::TemplateScanState,
@@ -197,7 +197,7 @@ impl OooMode {
     }
     if has_island && !std::mem::replace(&mut core.island_emitted, true) {
       let include_defer = !std::mem::replace(&mut core.defer_emitted, true);
-      write_island_runtime(out, &self.open, include_defer);
+      write_runtime_script(out, &self.open, true, include_defer);
     }
     out.reserve(self.open.len() + 40 + core.id_prefix.len());
     out.push_str(&self.open);
@@ -330,7 +330,7 @@ impl StreamEngine {
     let mut budget = WalkBudget::new(0, core.opts.max_output_bytes, core.opts.max_suspense_boundaries);
     let id_prefix = core.id_prefix.clone();
     let nonce_owned = validate_opt_nonce(core.opts.nonce.as_deref())?.map(str::to_owned);
-    let (opts_ref, link_headers, has_island, head_keys) = (&core.opts, &mut core.link_headers, &mut core.island_emitted, &mut core.head_keys);
+    let (opts_ref, emitted_links, link_headers, has_island, head_keys) = (&core.opts, &mut core.emitted_links, &mut core.link_headers, &mut core.island_emitted, &mut core.head_keys);
     let (shell, head_html, mut body, root_attrs) = walk_body_then_head(
       html,
       nonce_owned.as_deref(),
@@ -342,14 +342,7 @@ impl StreamEngine {
         },
         |pend, hoisted| {
           validate_bootstrap(opts_ref)?;
-          if opts_ref.emit_link_headers {
-            let mut set = LinkHeaderSet::default();
-            set.collect(Some(hoisted), &opts_ref.bootstrap_scripts, &opts_ref.bootstrap_modules, |hdr| {
-              if opts_ref.response.append_validated_link_header(hdr.clone()) {
-                link_headers.push(hdr);
-              }
-            });
-          }
+          StreamCore::synthesize_links_into(opts_ref, emitted_links, link_headers, Some(hoisted), true);
           head_pend_start = pend.0.len();
           Ok(())
         },
@@ -371,7 +364,7 @@ impl StreamEngine {
     let has_slots = pending.iter().any(|(_, k)| matches!(k, PendKind::Slot(..)));
     let has_deferred = pending.iter().any(|(_, k)| matches!(k, PendKind::Deferred(..)));
     let extra = (if has_slots { open.len() + SWAP_RUNTIME_BODY.len() + 9 } else { 0 })
-      + (if has_deferred && !has_island { open.len() + defer_runtime_len() + 9 } else { 0 })
+      + (if has_deferred && !has_island { open.len() + runtime_len(false, true) + 9 } else { 0 })
       + tail_scripts_extra(has_island, boot, nonce);
     let (mut init, _) = assemble_with_root_attrs(shell, head_html, body, &root_attrs, extra, core.opts.max_output_bytes)?;
     Self::append_ooo_scripts(&mut core, &mut init, &open, has_slots, has_island, has_deferred);
@@ -391,11 +384,11 @@ impl StreamEngine {
       core.swap_emitted = true;
     }
     if has_island {
-      write_island_runtime(init, open, true);
+      write_runtime_script(init, open, true, true);
       core.island_emitted = true;
       core.defer_emitted = true;
     } else if has_deferred {
-      write_defer_runtime(init, open);
+      write_runtime_script(init, open, false, true);
       core.defer_emitted = true;
     }
     core.bootstrap_emitted = core.opts.has_bootstrap();

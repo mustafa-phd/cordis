@@ -6,7 +6,7 @@ use crate::{
 };
 use memchr::memchr;
 use std::{borrow::Cow, prelude::v1::*};
-#[inline]
+#[inline(always)]
 pub(crate) fn has_ascii_prefix(s: &str, prefix: &[u8]) -> bool {
   s.as_bytes().get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix))
 }
@@ -23,6 +23,7 @@ fn url_scheme(s: &str) -> Option<&str> {
   let i = s.as_bytes().iter().position(|&c| matches!(c, b':' | b'/' | b'?' | b'#'))?;
   (s.as_bytes()[i] == b':').then_some(&s[..i])
 }
+#[inline(always)]
 pub fn is_reserved_cordis_attr(n: &str) -> bool {
   has_ascii_prefix(n, b"data-cordis")
 }
@@ -487,7 +488,7 @@ pub fn classify_attr(n: &str) -> AttrKind {
     (11, b'i') if b.eq_ignore_ascii_case(b"imagesrcset") => return AttrKind::Srcset,
     _ => {}
   }
-  if (!valid_name(n) && !valid_attr_name_non_ascii(n)) || (b.len() > 2 && b0 == b'o' && (b[1] | 0x20) == b'n') || (b.len() >= 11 && b0 == b'd' && b[..11].eq_ignore_ascii_case(b"data-cordis")) {
+  if (!valid_name(n) && !valid_attr_name_non_ascii(n)) || is_event_handler_attr(n) || is_reserved_cordis_attr(n) {
     return AttrKind::Blocked;
   }
   AttrKind::Normal
@@ -569,7 +570,7 @@ pub fn is_raw_text_tag(t: &str) -> bool {
 pub fn is_url_attr(n: &str) -> bool {
   classify_attr(n) == AttrKind::Url
 }
-#[inline]
+#[inline(always)]
 pub fn is_event_handler_attr(n: &str) -> bool {
   n.len() > 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on")
 }

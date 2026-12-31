@@ -284,6 +284,13 @@ async fn resolve_async_segments(seg_buf: SegBuf, ctx: &RenderContext) -> Result<
 pub(crate) async fn resolve_async_segments_body(seg_buf: SegBuf, ctx: &RenderContext) -> Result<(String, TemplateChunkFlags), TemplateError> {
   resolve_async_segments_inner(seg_buf, ctx, false).await
 }
+#[inline]
+fn write_flat_pending(segs: &mut [Seg], pi: usize, html: String, total: &mut usize, opts: &RenderOptions) -> Result<(), TemplateError> {
+  *total = total.saturating_add(html.len());
+  check_max_output_with_opts(*total, opts)?;
+  segs[pi] = Seg::Ready(html, TemplateChunkFlags::EMPTY);
+  Ok(())
+}
 fn assemble_flat_segs(seg_buf: SegBuf, total: usize) -> String {
   let mut out = String::with_capacity(total);
   for seg in seg_buf.segs {
@@ -319,16 +326,14 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
   if can_fast && !pending_indices.is_empty() {
     check_ready(ctx.cancel.as_ref(), opts)?;
     check_max_output_with_opts(total_static, opts)?;
-    let total = if pending_indices.len() == 1 {
+    let mut total = total_static;
+    if pending_indices.len() == 1 {
       let pi = pending_indices[0];
       let Seg::Pending(fb, src) = std::mem::replace(&mut seg_buf.segs[pi], Seg::Ready(String::new(), TemplateChunkFlags::EMPTY)) else {
         return Ok((String::new(), CleanHtmlValidator::default().finish()));
       };
       let slot_html = resolve_one_flat_pending(src, fb.as_deref().map_or("", |f| f.buf.as_str()), ctx.cancel.as_ref(), opts).await?;
-      let total = total_static.saturating_add(slot_html.len());
-      check_max_output_with_opts(total, opts)?;
-      seg_buf.segs[pi] = Seg::Ready(slot_html, TemplateChunkFlags::EMPTY);
-      total
+      write_flat_pending(&mut seg_buf.segs, pi, slot_html, &mut total, opts)?;
     } else {
       let mut futs = FuturesUnordered::new();
       for pi in pending_indices {
@@ -341,15 +346,11 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
           Ok::<(usize, String), TemplateError>((pi, html))
         });
       }
-      let mut total = total_static;
       while let Some(res) = futs.next().await {
         let (pi, html) = res?;
-        total = total.saturating_add(html.len());
-        check_max_output_with_opts(total, opts)?;
-        seg_buf.segs[pi] = Seg::Ready(html, TemplateChunkFlags::EMPTY);
+        write_flat_pending(&mut seg_buf.segs, pi, html, &mut total, opts)?;
       }
-      total
-    };
+    }
     return Ok((assemble_flat_segs(seg_buf, total), TemplateChunkFlags::EMPTY));
   }
   let slot_cancelled = Arc::new(AtomicBool::new(false));

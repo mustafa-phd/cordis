@@ -7,7 +7,7 @@ pub(super) use modes::{BufferedWalk, OooWalk, TmplSink, WalkMode, WithTmpl, hois
 use super::{REC_WALK_DEPTH, limit_err};
 use crate::{
   error::SsrError,
-  escape::{write_attr, write_escaped_text},
+  escape::write_escaped_text,
   head::{AttrCollector, HeadCollector, HeadKeySet},
   html::{Attrs, ClientDirective, Html},
   http::is_same_origin_path,
@@ -16,7 +16,7 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cordis_integrity::ascii::push_u64;
-use emit::{island_open_min_bytes, take_prefix_keeping_cap, write_island_open_prefix};
+use emit::{island_open_min_bytes, take_prefix_keeping_cap, write_budgeted_attr, write_island_open_prefix};
 use std::{borrow::Cow, prelude::v1::*};
 
 pub(super) type HeadShell = (Option<String>, Option<&'static str>);
@@ -328,15 +328,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           o.push_str(tag);
           attrs.iter().all(|(n, v)| {
             if is_style && n.len() == 14 && n.eq_ignore_ascii_case("data-cordis-sk") {
-              if v.is_empty() {
-                return true;
-              }
-              let min_end = prefix_len.saturating_add(o.len()).saturating_add(18).saturating_add(v.len());
-              if min_end > self.budget.limit && !self.budget.check_bytes(min_end) {
-                return false;
-              }
-              write_attr(o, "data-cordis-sk", v);
-              return prefix_len.saturating_add(o.len()) <= self.budget.limit || self.budget.check_bytes(prefix_len.saturating_add(o.len()));
+              return v.is_empty() || write_budgeted_attr(o, "data-cordis-sk", v, prefix_len, self.budget);
             }
             if (is_style || is_link)
               && let Some(attr_name) = match n.len() {
@@ -345,13 +337,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
                 _ => None,
               }
             {
-              let Some(p) = sanitize_precedence(v) else { return true };
-              let min_end = prefix_len.saturating_add(o.len()).saturating_add(attr_name.len() + 4).saturating_add(p.len());
-              if min_end > self.budget.limit && !self.budget.check_bytes(min_end) {
-                return false;
-              }
-              write_attr(o, attr_name, p);
-              return prefix_len.saturating_add(o.len()) <= self.budget.limit || self.budget.check_bytes(prefix_len.saturating_add(o.len()));
+              return sanitize_precedence(v).is_none_or(|p| write_budgeted_attr(o, attr_name, p, prefix_len, self.budget));
             }
             write_one_elem_attr::<true>(n, v, o, prefix_len, self.budget)
           }) && auto_nonce.is_none_or(|n| write_one_elem_attr::<true>("nonce", n, o, prefix_len, self.budget))

@@ -43,26 +43,30 @@ const ISLAND_GUARD_PREFIX_LEN: usize = {
   }
   if i < b.len() { i + 1 } else { 0 }
 };
-const fn defer_runtime_len() -> usize {
-  DEFER_RUNTIME_BODY.len() + SCRIPT_SELF_REMOVE.len()
+const fn runtime_len(island: bool, include_defer: bool) -> usize {
+  let body = match (island, include_defer) {
+    (true, true) => ISLAND_RUNTIME_BODY.len() + 1 + DEFER_RUNTIME_BODY.len(),
+    (true, false) => ISLAND_RUNTIME_BODY.len(),
+    (false, true) => DEFER_RUNTIME_BODY.len(),
+    (false, false) => 0,
+  };
+  body + SCRIPT_SELF_REMOVE.len()
 }
-const fn island_runtime_len(include_defer: bool) -> usize {
-  (if include_defer { DEFER_RUNTIME_BODY.len() + 1 } else { 0 }) + ISLAND_RUNTIME_BODY.len() + SCRIPT_SELF_REMOVE.len()
-}
-fn write_defer_runtime(out: &mut String, open: &str) {
-  out.extend([open, DEFER_RUNTIME_BODY, SCRIPT_SELF_REMOVE, "</script>"]);
-}
-fn write_island_runtime_body(out: &mut String, include_defer: bool) {
-  if include_defer {
-    let (head, tail) = ISLAND_RUNTIME_BODY.split_at(ISLAND_GUARD_PREFIX_LEN);
-    out.extend([head, "\n", DEFER_RUNTIME_BODY, tail, SCRIPT_SELF_REMOVE]);
-  } else {
-    out.extend([ISLAND_RUNTIME_BODY, SCRIPT_SELF_REMOVE]);
+fn write_runtime_body(out: &mut String, island: bool, include_defer: bool) {
+  match (island, include_defer) {
+    (true, true) => {
+      let (head, tail) = ISLAND_RUNTIME_BODY.split_at(ISLAND_GUARD_PREFIX_LEN);
+      out.extend([head, "\n", DEFER_RUNTIME_BODY, tail]);
+    }
+    (true, false) => out.push_str(ISLAND_RUNTIME_BODY),
+    (false, true) => out.push_str(DEFER_RUNTIME_BODY),
+    (false, false) => return,
   }
+  out.push_str(SCRIPT_SELF_REMOVE);
 }
-fn write_island_runtime(out: &mut String, open: &str, include_defer: bool) {
+fn write_runtime_script(out: &mut String, open: &str, island: bool, include_defer: bool) {
   out.push_str(open);
-  write_island_runtime_body(out, include_defer);
+  write_runtime_body(out, island, include_defer);
   out.push_str("</script>");
 }
 const REC_WALK_DEPTH: usize = 64;
@@ -227,16 +231,19 @@ impl StreamCore {
   fn take_slot_scanner(&mut self, id: u64) -> Option<Box<Html5Scanner>> {
     slot_index(id, self.base_id).ok().and_then(|idx| slot_take(&mut self.slot_scanners, idx))
   }
-  fn synthesize_links_with(&mut self, nodes: Option<&[Html]>) {
-    if !self.opts.emit_link_headers {
+  fn synthesize_links_into(opts: &RenderOptions, emitted_links: &mut LinkHeaderSet, link_headers: &mut Vec<String>, nodes: Option<&[Html]>, include_bootstrap: bool) {
+    if !opts.emit_link_headers {
       return;
     }
-    let (bs, bm) = if nodes.is_none() { (self.opts.bootstrap_scripts.as_slice(), self.opts.bootstrap_modules.as_slice()) } else { (&[][..], &[][..]) };
-    self.emitted_links.collect(nodes, bs, bm, |hdr| {
-      if self.opts.response.append_validated_link_header(hdr.clone()) {
-        self.link_headers.push(hdr);
+    let (bs, bm) = if include_bootstrap { (opts.bootstrap_scripts.as_slice(), opts.bootstrap_modules.as_slice()) } else { (&[][..], &[][..]) };
+    emitted_links.collect(nodes, bs, bm, |hdr| {
+      if opts.response.append_validated_link_header(hdr.clone()) {
+        link_headers.push(hdr);
       }
     });
+  }
+  fn synthesize_links_with(&mut self, nodes: Option<&[Html]>) {
+    Self::synthesize_links_into(&self.opts, &mut self.emitted_links, &mut self.link_headers, nodes, nodes.is_none());
   }
   fn synthesize_links_from_segs(&mut self, segs: &[Seg], island_preloads: &[Html]) {
     for s in segs {
@@ -283,7 +290,9 @@ impl StreamCore {
     let nonce = require_script_nonce(self.opts.nonce.as_deref(), self.opts.nonce_policy)?;
     if !self.defer_emitted && !self.island_emitted {
       self.defer_emitted = true;
-      write_script(out, nonce, &[">", DEFER_RUNTIME_BODY, SCRIPT_SELF_REMOVE, "</script>"]);
+      write_script(out, nonce, &[">"]);
+      write_runtime_body(out, false, true);
+      out.push_str("</script>");
     }
     write_script(out, nonce, &[">"]);
     match payload {
@@ -366,8 +375,8 @@ impl PreparedStream {
   }
 }
 
-fn stream_from_engine(res: Result<StreamEngine, SsrError>, opts_cbs: (&RenderOptions,)) -> HtmlStream {
-  let (on_shell_ready, on_shell_error, on_error) = (opts_cbs.0.on_shell_ready.clone(), opts_cbs.0.on_shell_error.clone(), opts_cbs.0.on_error.clone());
+fn stream_from_engine(res: Result<StreamEngine, SsrError>, opts: &RenderOptions) -> HtmlStream {
+  let (on_shell_ready, on_shell_error, on_error) = (opts.on_shell_ready.clone(), opts.on_shell_error.clone(), opts.on_error.clone());
   Box::pin(match res {
     Ok(eng) => {
       on_shell_ready.inspect(|cb| cb());
@@ -411,7 +420,7 @@ pub async fn prepare_stream(html: Html) -> Result<PreparedStream, SsrError> {
 }
 pub fn render_stream_with_options(html: Html, opts: RenderOptions) -> HtmlStream {
   let (mode, to, cbs) = (opts.streaming_mode, make_to(&opts), opts.clone());
-  stream_from_engine(StreamEngine::try_new_owned(html, opts, mode, 0, to), (&cbs,))
+  stream_from_engine(StreamEngine::try_new_owned(html, opts, mode, 0, to), &cbs)
 }
 fn notify_prepare_err(opts: &RenderOptions, e: SsrError) -> SsrError {
   opts.notify_error(&e);

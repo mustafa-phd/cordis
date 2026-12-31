@@ -96,7 +96,6 @@ pub enum BinOp {
   Div,
   Mod,
 }
-pub type Expr = ExprNode;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
 pub struct ExprId(pub u32);

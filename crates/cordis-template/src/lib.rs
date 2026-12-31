@@ -19,7 +19,7 @@ pub use error::{SourceSpan, TemplateError, VmErrorKind};
 pub use eval::VmBudget;
 pub use expr::compile_expression;
 pub use ir::{
-  BinOp, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_SOURCE_BYTES, EscapeContext, Expr, HostEntry, HostRegistry, MAX_EXEC_BUILD_DEPTH, MAX_EXPR_ARITY, MAX_EXPR_NODES, MAX_EXPR_STACK, PropSchema,
+  BinOp, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_SOURCE_BYTES, EscapeContext, HostEntry, HostRegistry, MAX_EXEC_BUILD_DEPTH, MAX_EXPR_ARITY, MAX_EXPR_NODES, MAX_EXPR_STACK, PropSchema,
   SanitizedAttrKind, TemplateImport, VmLimits,
 };
 pub use render::{

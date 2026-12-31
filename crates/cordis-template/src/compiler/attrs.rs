@@ -181,7 +181,7 @@ impl<'a> Scanner<'a, '_> {
         ops.push(IrOp::GuardedAttr { prefix, quote: q, parts, span: self.sp(rs) });
         Ok(true)
       }
-      AttrKind::Normal | AttrKind::Blocked => {
+      AttrKind::Normal => {
         if !has_braces {
           return Ok((push_raw(lit, self.i), false).1);
         }
