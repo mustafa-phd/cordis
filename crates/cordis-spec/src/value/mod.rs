@@ -1,7 +1,7 @@
 mod object;
 pub use object::ConfigObject;
 use object::wymix;
-pub(crate) use object::{I64_MIN_F64, SerdeGuard, SlotTable, f64_as_exact_i64, guarded, hash_seed, hash_str_with_seed, unique_hash_seed};
+pub(crate) use object::{EMPTY_SLOT, I64_MIN_F64, SerdeGuard, SlotTable, f64_as_exact_i64, guarded, hash_seed, hash_str_with_seed, set_slot_in, slot_table_cap, try_lookup_or_empty_slice};
 
 use crate::schema::MAX_SCHEMA_DEPTH;
 use serde::{Deserialize, Serialize};
@@ -216,7 +216,7 @@ pub(crate) fn hash_config_value_budgeted(v: &ConfigValue, depth: usize, seed: u6
     return Err(true);
   }
   *steps -= 1;
-  let hi = |i: i64| wymix(0x3002 ^ seed, i as u64);
+  let hi = |i: i64| wymix((i as u64) ^ seed, 0xe703_7ed1_a0b4_28db);
   Ok(match v {
     ConfigValue::Null => wymix(0x1001, seed),
     ConfigValue::Bool(b) => wymix(0x2000 | u64::from(*b), seed),

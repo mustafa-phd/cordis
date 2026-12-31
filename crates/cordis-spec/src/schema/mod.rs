@@ -1,5 +1,5 @@
 use crate::eval::CompiledSchema;
-pub use crate::eval::SchemaError;
+pub use crate::eval::{SchemaError, SchemaErrorCode};
 use crate::value::{ConfigValue, SerdeGuard, guarded};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

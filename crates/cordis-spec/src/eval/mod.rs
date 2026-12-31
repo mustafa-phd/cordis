@@ -3,12 +3,14 @@ mod validate;
 use crate::format::check_format;
 use crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaKind, SchemaType, StringFormat};
 use crate::value::{
-  ConfigObject, ConfigValue, I64_MIN_F64, PathSegment, SlotTable, cmp_i64_f64, deep_equal_budgeted, f64_as_exact_i64, hash_config_value_budgeted, hash_seed, hash_str_with_seed, unique_hash_seed,
+  ConfigObject, ConfigValue, EMPTY_SLOT, I64_MIN_F64, PathSegment, SlotTable, cmp_i64_f64, deep_equal_budgeted, f64_as_exact_i64, hash_config_value_budgeted, hash_seed, hash_str_with_seed,
+  set_slot_in, slot_table_cap, try_lookup_or_empty_slice,
 };
 use serde::{Deserialize, Serialize};
-use std::{cmp::Ordering, collections::HashMap, fmt};
+use std::{cell::Cell, cmp::Ordering, collections::HashMap, fmt};
 const MAX_EVAL_STEPS: usize = 16_384;
 const INDEX_THRESHOLD: usize = 8;
+const MAX_UNIQUE_SCRATCH: usize = 4_096;
 const NO_IDX: u32 = u32::MAX;
 const ADDL_OPEN: u32 = u32::MAX - 1;
 const NUM_INT: u8 = 1;
@@ -17,9 +19,60 @@ const NUM_MAX: u8 = 4;
 const NUM_EMIN: u8 = 8;
 const NUM_EMAX: u8 = 16;
 const MASK_FATAL: u8 = 64;
+thread_local! {
+  static UNIQUE_SCRATCH: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
+}
+macro_rules! error_codes {
+  ($($v:ident => $s:literal),+ $(,)?) => {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SchemaErrorCode { $($v,)+ }
+    impl SchemaErrorCode {
+      pub const fn as_str(self) -> &'static str { match self { $(Self::$v => $s,)+ } }
+    }
+    impl fmt::Display for SchemaErrorCode {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+    }
+  };
+}
+error_codes!(
+  TypeMismatch => "type_mismatch",
+  NonFiniteNumber => "non_finite_number",
+  NotInteger => "not_integer",
+  Minimum => "minimum",
+  Maximum => "maximum",
+  MultipleOf => "multiple_of",
+  MinLength => "min_length",
+  MaxLength => "max_length",
+  Format => "format",
+  StartsWith => "starts_with",
+  EndsWith => "ends_with",
+  StringContains => "string_contains",
+  ConstMismatch => "const_mismatch",
+  EnumMismatch => "enum_mismatch",
+  MinItems => "min_items",
+  MaxItems => "max_items",
+  UniqueItems => "unique_items",
+  Contains => "contains",
+  MinProperties => "min_properties",
+  MaxProperties => "max_properties",
+  MissingRequired => "missing_required",
+  UnknownField => "unknown_field",
+  DependentRequired => "dependent_required",
+  UnionNoMatch => "union_no_match",
+  OneOfAmbiguous => "one_of_ambiguous",
+  NotMatched => "not_matched",
+  InvalidSchema => "invalid_schema",
+  StepBudgetExceeded => "step_budget_exceeded",
+  MaxDepthExceeded => "max_depth_exceeded",
+  MaxNodesExceeded => "max_nodes_exceeded",
+  UnresolvedRef => "unresolved_ref",
+);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaError {
+  pub code: SchemaErrorCode,
   pub path: String,
+  pub segments: Vec<PathSegment>,
   pub message: String,
 }
 impl fmt::Display for SchemaError {
@@ -29,7 +82,7 @@ impl fmt::Display for SchemaError {
 }
 impl std::error::Error for SchemaError {}
 enum ErrBody {
-  Msg(String),
+  Msg(SchemaErrorCode, String),
   Union(&'static str, Vec<(String, String)>, usize),
   Fatal(FatalKind),
 }
@@ -40,6 +93,16 @@ enum FatalKind {
   MaxDepth,
   MaxNodes,
   UnresolvedRef(Span),
+}
+impl FatalKind {
+  const fn code(self) -> SchemaErrorCode {
+    match self {
+      Self::StepBudget => SchemaErrorCode::StepBudgetExceeded,
+      Self::MaxDepth => SchemaErrorCode::MaxDepthExceeded,
+      Self::MaxNodes => SchemaErrorCode::MaxNodesExceeded,
+      Self::UnresolvedRef(_) => SchemaErrorCode::UnresolvedRef,
+    }
+  }
 }
 enum EvalErr {
   Mismatch(Option<Box<RawError>>),
@@ -59,7 +122,7 @@ impl EvalErr {
 #[cold]
 fn push_path(path: &mut String, segs: &[PathSegment]) {
   use fmt::Write as _;
-  segs.iter().rev().for_each(|s| {
+  segs.iter().for_each(|s| {
     _ = match s {
       PathSegment::Key(k) => write!(path, ".{k}"),
       PathSegment::Index(i) => write!(path, "[{i}]"),
@@ -70,27 +133,28 @@ fn push_path(path: &mut String, segs: &[PathSegment]) {
 fn into_schema_error(schema: &CompiledSchema, raw: EvalErr) -> SchemaError {
   let mut path = String::from("$");
   match raw {
-    EvalErr::Fatal(k) => SchemaError { path, message: schema.format_fatal(k) },
-    EvalErr::Mismatch(None) => SchemaError { path, message: String::new() },
+    EvalErr::Fatal(k) => SchemaError { code: k.code(), path, segments: Vec::new(), message: schema.format_fatal(k) },
+    EvalErr::Mismatch(None) => SchemaError { code: SchemaErrorCode::TypeMismatch, path, segments: Vec::new(), message: String::new() },
     EvalErr::Mismatch(Some(raw)) => {
-      let (segs, msg) = *raw;
-      push_path(&mut path, &segs);
-      let message = match msg {
-        ErrBody::Msg(m) => m,
-        ErrBody::Fatal(k) => schema.format_fatal(k),
-        ErrBody::Union(k, r, _) if r.is_empty() => format!("no union variant matched a {k}"),
+      let (mut segments, msg) = *raw;
+      segments.reverse();
+      push_path(&mut path, &segments);
+      let (code, message) = match msg {
+        ErrBody::Msg(c, m) => (c, m),
+        ErrBody::Fatal(k) => (k.code(), schema.format_fatal(k)),
+        ErrBody::Union(k, r, _) if r.is_empty() => (SchemaErrorCode::UnionNoMatch, format!("no union variant matched a {k}")),
         ErrBody::Union(k, r, t) => {
           let body = r.into_iter().map(|(sp, m)| if sp == "$" { m } else { format!("{path}{}: {m}", &sp[1..]) }).collect::<Vec<_>>().join("; ");
-          format!("no union variant matched a {k} ({body}{})", if t > 8 { format!("; ... and {} more", t - 8) } else { String::new() })
+          (SchemaErrorCode::UnionNoMatch, format!("no union variant matched a {k} ({body}{})", if t > 8 { format!("; ... and {} more", t - 8) } else { String::new() }))
         }
       };
-      SchemaError { path, message }
+      SchemaError { code, path, segments, message }
     }
   }
 }
 #[inline(always)]
-fn err_plain<const SILENT: bool>(msg: impl FnOnce() -> String) -> EvalErr {
-  EvalErr::Mismatch((!SILENT).then(|| Box::new((Vec::new(), ErrBody::Msg(msg())))))
+fn err_plain<const SILENT: bool>(code: SchemaErrorCode, msg: impl FnOnce() -> String) -> EvalErr {
+  EvalErr::Mismatch((!SILENT).then(|| Box::new((Vec::new(), ErrBody::Msg(code, msg())))))
 }
 #[cold]
 #[inline(never)]
@@ -137,27 +201,40 @@ fn eq_span(bytes: &[u8], (s, e): Span, key: &[u8]) -> bool {
   e - s == key.len() && &bytes[s..e] == key
 }
 #[cold]
-fn float_int_err(f: f64, req_int: bool) -> Option<String> {
+fn float_int_err(f: f64, req_int: bool) -> Option<(SchemaErrorCode, String)> {
   match f {
-    f if !f.is_finite() => Some(format!("expected finite number, got {f}")),
-    f if req_int && !(I64_MIN_F64..-I64_MIN_F64).contains(&f) => Some(format!("{f} is outside 64-bit signed integer range")),
-    f if req_int && (f as i64) as f64 != f => Some(format!("expected integer, got {f}")),
+    f if !f.is_finite() => Some((SchemaErrorCode::NonFiniteNumber, format!("expected finite number, got {f}"))),
+    f if req_int && !(I64_MIN_F64..-I64_MIN_F64).contains(&f) => Some((SchemaErrorCode::NotInteger, format!("{f} is outside 64-bit signed integer range"))),
+    f if req_int && (f as i64) as f64 != f => Some((SchemaErrorCode::NotInteger, format!("expected integer, got {f}"))),
     _ => None,
   }
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn check_i64<const SILENT: bool>(val: &ConfigValue, (min, max, mult): (i64, i64, Option<i64>)) -> Result<(), EvalErr> {
-  let bnd = |v: &dyn fmt::Display, i: i64| format!("{v} {} {}", if i < min { "is below the minimum" } else { "is above the maximum" }, if i < min { min } else { max });
+  let bnd = |v: &dyn fmt::Display, i: i64| {
+    (
+      if i < min { SchemaErrorCode::Minimum } else { SchemaErrorCode::Maximum },
+      format!("{v} {} {}", if i < min { "is below the minimum" } else { "is above the maximum" }, if i < min { min } else { max }),
+    )
+  };
   let i = match *val {
     ConfigValue::Int(i) if i >= min && i <= max => i,
     ConfigValue::Float(f) if f64_as_exact_i64(f).is_some_and(|i| i >= min && i <= max) => f as i64,
-    ConfigValue::Int(i) => return Err(err_plain::<SILENT>(|| bnd(&i, i))),
-    ConfigValue::Float(f) => return Err(err_plain::<SILENT>(|| float_int_err(f, true).unwrap_or_else(|| bnd(&f, f as i64)))),
-    _ => return Err(err_plain::<SILENT>(|| format!("expected number, got {}", val.kind()))),
+    ConfigValue::Int(i) => {
+      let (c, m) = bnd(&i, i);
+      return Err(err_plain::<SILENT>(c, || m));
+    }
+    ConfigValue::Float(f) => {
+      let (c, m) = float_int_err(f, true).unwrap_or_else(|| bnd(&f, f as i64));
+      return Err(err_plain::<SILENT>(c, || m));
+    }
+    _ => return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected number, got {}", val.kind()))),
   };
-  mult
-    .filter(|&s| s <= 0 || i % s != 0)
-    .map_or(Ok(()), |s| Err(err_plain::<SILENT>(|| if s <= 0 { format!("invalid multipleOf {s}: expected positive integer") } else { format!("{i} is not a multiple of {s}") })))
+  mult.filter(|&s| s <= 0 || i % s != 0).map_or(Ok(()), |s| {
+    Err(err_plain::<SILENT>(if s <= 0 { SchemaErrorCode::InvalidSchema } else { SchemaErrorCode::MultipleOf }, || {
+      if s <= 0 { format!("invalid multipleOf {s}: expected positive integer") } else { format!("{i} is not a multiple of {s}") }
+    }))
+  })
 }
 trait EvalMode: Default {
   const RESOLVE: bool;
@@ -291,18 +368,25 @@ impl CompiledMult {
 }
 fn check_f64<const SILENT: bool>(val: &ConfigValue, (min, max, flags): (f64, f64, u8), mult: Option<CompiledMult>) -> Result<(), EvalErr> {
   let (o_min, o_max) = match *val {
-    ConfigValue::Float(f) => float_int_err(f, (flags & NUM_INT) != 0).map_or(Ok((f.partial_cmp(&min), f.partial_cmp(&max))), |m| Err(err_plain::<SILENT>(|| m)))?,
+    ConfigValue::Float(f) => float_int_err(f, (flags & NUM_INT) != 0).map_or(Ok((f.partial_cmp(&min), f.partial_cmp(&max))), |(c, m)| Err(err_plain::<SILENT>(c, || m)))?,
     ConfigValue::Int(_) if (flags & (NUM_MIN | NUM_MAX)) == 0 => (Some(Ordering::Equal), Some(Ordering::Equal)),
     ConfigValue::Int(i) if i.unsigned_abs() <= (1u64 << 53) => ((i as f64).partial_cmp(&min), (i as f64).partial_cmp(&max)),
     ConfigValue::Int(i) => (cmp_i64_f64(i, min), cmp_i64_f64(i, max)),
-    _ => return Err(err_plain::<SILENT>(|| format!("expected number, got {}", val.kind()))),
+    _ => return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected number, got {}", val.kind()))),
   };
   for (has, ord, b, bad, excl, is_min) in
     [((flags & NUM_MIN) != 0, o_min, min, Ordering::Less, (flags & NUM_EMIN) != 0, true), ((flags & NUM_MAX) != 0, o_max, max, Ordering::Greater, (flags & NUM_EMAX) != 0, false)]
   {
     if has && !ord.is_some_and(|o| o != bad && (!excl || o != Ordering::Equal)) {
+      let code = if ord.is_none() {
+        SchemaErrorCode::InvalidSchema
+      } else if is_min {
+        SchemaErrorCode::Minimum
+      } else {
+        SchemaErrorCode::Maximum
+      };
       let msg = ["is above the maximum", "must be less than", "is below the minimum", "must be greater than"][usize::from(is_min) * 2 + usize::from(excl)];
-      return Err(err_plain::<SILENT>(|| match (ord, val) {
+      return Err(err_plain::<SILENT>(code, || match (ord, val) {
         (None, _) => format!("invalid {} bound {b}", if is_min { "minimum" } else { "maximum" }),
         (_, ConfigValue::Float(f)) => format!("{f} {msg} {b}"),
         (_, ConfigValue::Int(i)) => format!("{i} {msg} {b}"),
@@ -311,44 +395,53 @@ fn check_f64<const SILENT: bool>(val: &ConfigValue, (min, max, flags): (f64, f64
     }
   }
   let Some(mult) = mult else { return Ok(()) };
-  let Some(im) = mult.int_mult else { return Err(err_plain::<SILENT>(|| format!("invalid multipleOf {}: expected positive finite number", mult.step))) };
+  let Some(im) = mult.int_mult else { return Err(err_plain::<SILENT>(SchemaErrorCode::InvalidSchema, || format!("invalid multipleOf {}: expected positive finite number", mult.step))) };
   match *val {
     ConfigValue::Int(i) if !im.matches(i) => Some(i.to_string()),
     ConfigValue::Float(f) if f.is_finite() && !mult.matches_f64(f) => Some(f.to_string()),
     _ => None,
   }
-  .map_or(Ok(()), |s| Err(err_plain::<SILENT>(|| format!("{s} is not a multiple of {}", mult.step))))
+  .map_or(Ok(()), |s| Err(err_plain::<SILENT>(SchemaErrorCode::MultipleOf, || format!("{s} is not a multiple of {}", mult.step))))
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn check_str<const SILENT: bool>(s: &str, min_len: usize, max_len: usize, format: Option<StringFormat>) -> Result<(), EvalErr> {
   let (blen, clen) = (s.len(), || if s.is_ascii() { s.len() } else { s.bytes().filter(|&b| (b as i8) >= -64).count() });
   if blen < min_len || (((min_len > 1 && blen < min_len.saturating_mul(4)) || blen > max_len) && !(min_len..=max_len).contains(&clen())) {
-    return Err(err_plain::<SILENT>(|| if blen < min_len || clen() < min_len { format!("string shorter than {min_len} chars") } else { format!("string longer than {max_len} chars") }));
+    let short = blen < min_len || clen() < min_len;
+    return Err(err_plain::<SILENT>(if short { SchemaErrorCode::MinLength } else { SchemaErrorCode::MaxLength }, || {
+      if short { format!("string shorter than {min_len} chars") } else { format!("string longer than {max_len} chars") }
+    }));
   }
-  format.filter(|&fmt| !check_format(fmt, s)).map_or(Ok(()), |fmt| Err(err_plain::<SILENT>(|| format!("string does not match format \"{}\"", fmt.as_str()))))
+  format.filter(|&fmt| !check_format(fmt, s)).map_or(Ok(()), |fmt| Err(err_plain::<SILENT>(SchemaErrorCode::Format, || format!("string does not match format \"{}\"", fmt.as_str()))))
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn check_str_affixes<const SILENT: bool>(s: &str, starts_with: Option<&str>, ends_with: Option<&str>, contains: Option<&str>) -> Result<(), EvalErr> {
   if let Some(prefix) = starts_with
     && !s.starts_with(prefix)
   {
-    return Err(err_plain::<SILENT>(|| format!("string must start with {prefix:?}")));
+    return Err(err_plain::<SILENT>(SchemaErrorCode::StartsWith, || format!("string must start with {prefix:?}")));
   }
   if let Some(suffix) = ends_with
     && !s.ends_with(suffix)
   {
-    return Err(err_plain::<SILENT>(|| format!("string must end with {suffix:?}")));
+    return Err(err_plain::<SILENT>(SchemaErrorCode::EndsWith, || format!("string must end with {suffix:?}")));
   }
   if let Some(needle) = contains
     && !s.contains(needle)
   {
-    return Err(err_plain::<SILENT>(|| format!("string must contain {needle:?}")));
+    return Err(err_plain::<SILENT>(SchemaErrorCode::StringContains, || format!("string must contain {needle:?}")));
   }
   Ok(())
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn check_len<const SILENT: bool>(len: usize, min: usize, max: usize, noun: &str) -> Result<(), EvalErr> {
-  if len < min || len > max { Err(err_plain::<SILENT>(|| if len < min { format!("fewer than {min} {noun}") } else { format!("more than {max} {noun}") })) } else { Ok(()) }
+fn check_len<const SILENT: bool>(len: usize, min: usize, max: usize, items: bool) -> Result<(), EvalErr> {
+  if len < min {
+    Err(err_plain::<SILENT>(if items { SchemaErrorCode::MinItems } else { SchemaErrorCode::MinProperties }, || format!("fewer than {min} {}", if items { "items" } else { "properties" })))
+  } else if len > max {
+    Err(err_plain::<SILENT>(if items { SchemaErrorCode::MaxItems } else { SchemaErrorCode::MaxProperties }, || format!("more than {max} {}", if items { "items" } else { "properties" })))
+  } else {
+    Ok(())
+  }
 }
 #[inline(always)]
 fn budget_err(step: bool) -> EvalErr {
@@ -370,20 +463,29 @@ fn check_unique<const SILENT: bool>(arr: &[ConfigValue], d: usize, steps: &mut u
     }
     found
   } else {
-    let (seed, mut t, mut found) = (unique_hash_seed(), SlotTable::with_capacity(arr.len()), None);
-    for (i, it) in arr.iter().enumerate() {
-      let h = hash_config_value_budgeted(it, item_d, seed, steps).map_err(budget_err)?;
-      match t.try_lookup_or_empty(h, steps, || EvalErr::Fatal(FatalKind::StepBudget), |p, s| deep_equal_budgeted(&arr[p], it, item_d, s).map_err(budget_err))? {
-        Ok(_) => {
-          found = Some(i);
-          break;
-        }
-        Err(pos) => t.set_slot(pos, h, i),
-      }
+    let (seed, cap) = (hash_seed(), slot_table_cap(arr.len()));
+    let mut scratch = UNIQUE_SCRATCH.try_with(Cell::take).unwrap_or_default();
+    if scratch.len() < cap {
+      scratch.resize(cap, EMPTY_SLOT);
     }
-    found
+    let slots = &mut scratch[..cap];
+    slots.fill(EMPTY_SLOT);
+    let res = (|| {
+      for (i, it) in arr.iter().enumerate() {
+        let h = hash_config_value_budgeted(it, item_d, seed, steps).map_err(budget_err)?;
+        match try_lookup_or_empty_slice(slots, h, steps, || EvalErr::Fatal(FatalKind::StepBudget), |p, s| deep_equal_budgeted(&arr[p], it, item_d, s).map_err(budget_err))? {
+          Ok(_) => return Ok(Some(i)),
+          Err(pos) => set_slot_in(slots, pos, h, i),
+        }
+      }
+      Ok(None)
+    })();
+    if scratch.capacity() <= MAX_UNIQUE_SCRATCH {
+      _ = UNIQUE_SCRATCH.try_with(|c| c.set(scratch));
+    }
+    res?
   };
-  dup.map_or(Ok(()), |i| Err(err_idx::<SILENT>(err_plain::<SILENT>(|| "duplicate array item".to_owned()), i)))
+  dup.map_or(Ok(()), |i| Err(err_idx::<SILENT>(err_plain::<SILENT>(SchemaErrorCode::UniqueItems, || "duplicate array item".to_owned()), i)))
 }
 fn cow_vec<'a, T: Clone>(out: &'a mut Option<Vec<T>>, prefix: &[T], cap: usize) -> &'a mut Vec<T> {
   out.get_or_insert_with(|| {
