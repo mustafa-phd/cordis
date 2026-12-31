@@ -421,7 +421,7 @@ impl InOrderMode {
     if need_island || need_bootstrap {
       let include_defer = need_island && !core.defer_emitted;
       (core.island_emitted, core.defer_emitted, core.bootstrap_emitted) = (core.island_emitted || need_island, core.defer_emitted || need_island, core.bootstrap_emitted || need_bootstrap);
-      maybe_append_tail_scripts(chunk.get_or_insert_with(String::new), need_island, include_defer, boot, core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
+      maybe_append_tail_scripts(chunk.get_or_insert_with(String::new), need_island, include_defer, boot, core.opts.nonce.as_deref(), core.opts.nonce_policy, true)?;
     }
     if let Some(ref c) = chunk {
       core.account_bytes(c.len())?;

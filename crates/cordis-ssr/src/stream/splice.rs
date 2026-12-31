@@ -47,14 +47,20 @@ pub(super) fn write_bootstrap_scripts(out: &mut String, nonce: Option<&str>, opt
     }
   }
 }
-pub(super) fn find_closing_tail_start(s: &str) -> Option<usize> {
+pub(super) fn find_closing_tail_start(s: &str, known_root_data: impl FnOnce(usize) -> Option<bool>) -> Option<usize> {
   let strip_tag = |b: &[u8], tag: &[u8]| {
     let end = b.iter().rposition(|c| !c.is_ascii_whitespace()).filter(|&e| b[e] == b'>')?;
     let i = b[..end].iter().rposition(|c| !c.is_ascii_whitespace()).map_or(0, |p| p + 1);
     let start = i.checked_sub(tag.len() + 2)?;
     (b[start..start + 2] == *b"</" && b[start + 2..i].eq_ignore_ascii_case(tag)).then_some(start)
   };
-  strip_tag(&s.as_bytes()[..strip_tag(s.as_bytes(), b"html")?], b"body")
+  let idx = strip_tag(&s.as_bytes()[..strip_tag(s.as_bytes(), b"html")?], b"body")?;
+  if let Some(ok) = known_root_data(idx) {
+    return ok.then_some(idx);
+  }
+  let mut scan = crate::scan::Html5Scanner::default();
+  scan.feed_raw(&s[..idx]);
+  scan.is_root_data().then_some(idx)
 }
 pub(super) fn write_tpl_open(o: &mut String, id_prefix: &str, user_prefix: &str, id: u64, dup_attr: Option<&str>, suffix: &str) {
   o.reserve(48 + user_prefix.len() * 2 + suffix.len());
@@ -285,7 +291,9 @@ pub(super) fn validate_bootstrap(opts: &RenderOptions) -> Result<(), SsrError> {
   }
   require_script_nonce(opts.nonce.as_deref(), opts.nonce_policy).map(|_| ())
 }
-pub(super) fn maybe_append_tail_scripts(html: &mut String, has_island: bool, include_defer: bool, bootstrap: Option<&RenderOptions>, nonce: Option<&str>, policy: NoncePolicy) -> Result<(), SsrError> {
+pub(super) fn maybe_append_tail_scripts(
+  html: &mut String, has_island: bool, include_defer: bool, bootstrap: Option<&RenderOptions>, nonce: Option<&str>, policy: NoncePolicy, verify_html5: bool,
+) -> Result<(), SsrError> {
   if !has_island && bootstrap.is_none() {
     return Ok(());
   }
@@ -293,7 +301,7 @@ pub(super) fn maybe_append_tail_scripts(html: &mut String, has_island: bool, inc
   let mut stack_tail = [0u8; 64];
   let mut stack_len = 0usize;
   let mut heap_tail = None;
-  if let Some(idx) = find_closing_tail_start(html) {
+  if let Some(idx) = find_closing_tail_start(html, |_| (!verify_html5).then_some(true)) {
     let len = html.len() - idx;
     if len <= stack_tail.len() {
       stack_tail[..len].copy_from_slice(&html.as_bytes()[idx..]);
@@ -320,11 +328,13 @@ pub(super) fn maybe_append_tail_scripts(html: &mut String, has_island: bool, inc
   }
   Ok(())
 }
-pub(super) fn assemble_sync_final(shell: HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], has_island: bool, opts: Option<&RenderOptions>) -> Result<String, SsrError> {
+pub(super) fn assemble_sync_final(
+  shell: HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], has_island: bool, opts: Option<&RenderOptions>, saw_raw: bool,
+) -> Result<String, SsrError> {
   let (nonce, policy, max_bytes) = opts.map_or((None, NoncePolicy::Disabled, Some(DEFAULT_MAX_OUTPUT_BYTES)), |o| (o.nonce.as_deref(), o.nonce_policy, o.max_output_bytes));
   let boot = opts.filter(|o| o.has_bootstrap());
   let (mut html, _) = assemble_with_root_attrs(shell, head_html, body, attrs, tail_scripts_extra(has_island, boot, nonce), max_bytes)?;
-  maybe_append_tail_scripts(&mut html, has_island, has_island, boot, nonce, policy)?;
+  maybe_append_tail_scripts(&mut html, has_island, has_island, boot, nonce, policy, saw_raw)?;
   check_max_bytes(html.len(), max_bytes)?;
   Ok(html)
 }

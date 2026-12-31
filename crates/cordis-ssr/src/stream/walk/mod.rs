@@ -64,6 +64,9 @@ pub(super) struct WalkBudget {
   pub(super) limit: usize,
   pub(super) max_suspense: Option<usize>,
   pub(super) html5: Html5Scanner,
+  pub(in crate::stream) saw_raw: bool,
+  pub(in crate::stream) body_root_data: Option<bool>,
+  pub(in crate::stream) last_raw_end: usize,
   pub(super) err: Option<SsrError>,
 }
 impl WalkBudget {
@@ -71,9 +74,19 @@ impl WalkBudget {
     Self::with_scanner(base, max_bytes, max_suspense, Html5Scanner::default())
   }
   pub(super) fn with_scanner(base: usize, max_bytes: Option<usize>, max_suspense: Option<usize>, html5: Html5Scanner) -> Self {
-    let mut b = Self { base_bytes: 0, max_bytes, limit: usize::MAX, max_suspense, html5, err: None };
+    let mut b = Self { base_bytes: 0, max_bytes, limit: usize::MAX, max_suspense, html5, saw_raw: false, body_root_data: None, last_raw_end: 0, err: None };
     b.set_base_bytes(base);
     b
+  }
+  #[inline(always)]
+  pub(in crate::stream) fn tail_root_data(&self, idx: usize) -> Option<bool> {
+    if !self.saw_raw {
+      Some(true)
+    } else if self.last_raw_end <= idx {
+      self.body_root_data
+    } else {
+      None
+    }
   }
   #[inline(always)]
   pub(in crate::stream) fn reset_context(&mut self) {
@@ -242,7 +255,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         }
       }
       Html::Text(t) if self.budget.check_bytes(self.out.len().saturating_add(t.len())) => {
-        if track_ctx && self.budget.html5.has_pending_buf() {
+        if track_ctx && self.budget.html5.needs_text_scan() {
           let start = self.out.len();
           self.tmpl.emit_ok(self.out, None, true, |o| write_escaped_text(t, o));
           self.budget.html5.feed_raw(&self.out[start..]);
@@ -257,6 +270,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           self.budget.html5.feed_raw(r);
         }
         self.tmpl.push_raw(r, self.out);
+        self.budget.last_raw_end = self.out.len();
       }
       Html::TypedChunk(c) if self.budget.check_bytes(self.out.len().saturating_add(c.0.len())) => {
         let flags = c.1;
@@ -270,6 +284,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
             self.budget.html5.feed_raw(&chunk);
           }
           self.tmpl.push_raw(&chunk, self.out);
+          self.budget.last_raw_end = self.out.len();
         }
       }
       Html::Empty | Html::Text(_) | Html::Raw(_) | Html::TypedChunk(_) => {}
@@ -355,7 +370,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           }
           return;
         }
-        if can_capture_head && self.mode.on_head_tag(tag, std::mem::take(ch), self.out, self.budget) {
+        if can_capture_head && self.mode.on_head_tag(tag, ch, self.out, self.budget) {
           return;
         }
         if track_ctx {
@@ -365,6 +380,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         let is_ctx_elem = flags.has(CTX_ELEM_MASK) && !skip_close;
         if flags.has(TagFlags::PLAINTEXT) {
           self.saw_raw = true;
+          self.budget.last_raw_end = self.out.len();
         }
         if is_tmpl || is_ctx_elem || flags.has(TagFlags::PLAINTEXT) {
           self.mode.mark_dirty_tail();
@@ -469,8 +485,13 @@ pub(super) fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplS
   for node in nodes {
     ctx.walk_node(node, REC_WALK_DEPTH);
     if ctx.budget.err.is_some() {
+      ctx.budget.saw_raw |= ctx.saw_raw;
       return;
     }
+  }
+  ctx.budget.saw_raw |= ctx.saw_raw;
+  if !T::HAS_TMPL && ctx.mode.track_rawtext() {
+    ctx.budget.body_root_data = Some(ctx.budget.html5.is_root_data());
   }
   ctx.budget.check_bytes(ctx.out.len());
 }
@@ -486,6 +507,7 @@ pub(super) fn walk_body_then_head<S>(
   let (mut body, mut hs) = (String::with_capacity(initial_capacity(&html)), HeadState::default());
   walk_body(state, html, &mut hs, &mut body, has_island, nonce, budget);
   budget.check_err()?;
+  let body_tail = (budget.saw_raw, budget.body_root_data, budget.last_raw_end);
   let (pre_len, (hoisted_nodes, root_attrs)) = (shell_bytes(&hs.shell), hs.hoisted.finish(Some(head_keys)));
   on_hoisted(state, &hoisted_nodes)?;
   let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
@@ -493,5 +515,6 @@ pub(super) fn walk_body_then_head<S>(
   budget.set_base_bytes(pre_len.saturating_add(body.len()));
   walk_head(state, hoisted_nodes, &mut head_html, has_island, nonce, budget);
   budget.check_err()?;
+  (budget.saw_raw, budget.body_root_data, budget.last_raw_end) = body_tail;
   Ok((hs.shell, head_html, body, root_attrs))
 }

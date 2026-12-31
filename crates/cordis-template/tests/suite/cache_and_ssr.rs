@@ -4956,3 +4956,108 @@ async fn concurrent_slot_and_head_invoke_ready_lifecycle_hooks_once() {
   assert_eq!((shell_calls.load(Ordering::SeqCst), all_calls.load(Ordering::SeqCst)), (1, 1), "on_shell_ready and on_all_ready must fire exactly once");
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn wave1_template_foreign_breakout_close_tag_cancellation_and_deadline() {
+  use cordis_ssr::{ErrorMode, RenderOptions};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let empty = HashMap::new();
+  let ctx = RenderContext::new().with_options(RenderOptions::new().with_nonce("req-nonce-w1"));
+
+  // 1. 4722fa15: Foreign breakout tags inside <svg><style> must still sanitize event handlers AND pop foreign_ns for subsequent <script>.
+  let breakout_xss = compile(r#"<svg><style><p onclick="alert(1)" data-ok="1"><script>ok()</script></style></svg>"#);
+  let out = cordis_template::render_to_string(&breakout_xss, &empty, &ctx).unwrap();
+  assert!(!out.contains("onclick"), "breakout <p> event handler must be stripped: {out}");
+  assert!(out.contains(r#"data-ok="1""#), "safe attr on breakout <p> must be preserved: {out}");
+  assert!(out.contains(r#"<script nonce="req-nonce-w1">ok()</script>"#), "script after breakout <p> must get CSP nonce: {out}");
+
+  let font_breakout = compile(r#"<svg><style><font color="red" onmouseover="evil()"><script>ok()</script></style></svg>"#);
+  let font_out = cordis_template::render_to_string(&font_breakout, &empty, &ctx).unwrap();
+  assert!(!font_out.contains("onmouseover"), "breakout <font color> event handler must be stripped: {font_out}");
+  assert!(font_out.contains(r#"<script nonce="req-nonce-w1">ok()</script>"#), "script after breakout <font color> must get CSP nonce: {font_out}");
+
+  // 2. 80f845ee: Malformed close tag with unclosed quote followed by real close tag must not poison eof_no_gt.
+  let malformed_close = compile(r#"<svg><style></svg a="unclosed</style></svg><script>after()</script>"#);
+  let malformed_out = cordis_template::render_to_string(&malformed_close, &empty, &ctx).unwrap();
+  assert!(malformed_out.contains(r#"<script nonce="req-nonce-w1">after()</script>"#), "real close tags after malformed unclosed-quote close tag must restore HTML mode: {malformed_out}");
+
+  // 3. a1000946: Concurrent slot cancellation drops pending sibling under Strict error mode and emits fallback under Fallback mode.
+  let tpl = compile(r#"<slot name="slow">fb-slow</slot><slot name="fail">fb-fail</slot>"#);
+  let dropped = Arc::new(AtomicUsize::new(0));
+  struct DropGuard(Arc<AtomicUsize>);
+  impl Drop for DropGuard {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+  let d_clone = Arc::clone(&dropped);
+  let strict_ctx = RenderContext::new()
+    .with_options(RenderOptions::default().with_error_mode(ErrorMode::Strict))
+    .with_async_slot("fail", || async { Err(TemplateError::Render("boom".into())) })
+    .with_async_slot("slow", move || {
+      let g = DropGuard(Arc::clone(&d_clone));
+      async move {
+        let _keep = g;
+        std::future::pending::<Result<String, TemplateError>>().await
+      }
+    });
+  let err = render_to_string_async(&tpl, &empty, &strict_ctx).await.unwrap_err();
+  assert!(err.to_string().contains("boom"), "expected strict error, got {err:?}");
+  assert_eq!(dropped.load(Ordering::SeqCst), 1, "pending sibling slot must be dropped immediately on strict error");
+
+  let fb_ctx = RenderContext::new()
+    .with_options(RenderOptions::default().with_error_mode(ErrorMode::Fallback).with_render_timeout(Some(Duration::from_millis(25))))
+    .with_async_slot("fail", || async { Err(TemplateError::Render("boom".into())) })
+    .with_async_slot("slow", std::future::pending::<Result<String, TemplateError>>);
+  let fb_out = render_to_string_async(&tpl, &empty, &fb_ctx).await.unwrap();
+  assert_eq!(fb_out, "fb-slowfb-fail", "fallback mode must render both slot fallbacks on error/timeout");
+
+  // 4. 83828b78: TemplateService shared render_timeout deadline across async slot + head phases.
+  let dl_cfg = TemplateConfig { render_options: RenderOptions::default().with_error_mode(ErrorMode::Fallback).with_render_timeout(Some(Duration::from_millis(30))), ..Default::default() };
+  let dl_ctx = cordis_core::Context::new();
+  let svc = Arc::new(TemplateService::with_config(dl_cfg));
+  svc.register_template("deadline.cordis", r#"<!doctype html><html><head></head><body><slot name="s">fb</slot></body></html>"#).unwrap();
+  svc.register_async_slot("s", std::future::pending::<Result<String, TemplateError>>);
+  let _tp = dl_ctx.provide(Arc::clone(&svc)).unwrap();
+  let scoped = dl_ctx.get_service::<TemplateService>().unwrap();
+  let started = std::time::Instant::now();
+  let permit = scoped.acquire_render_permit().await.unwrap();
+  let req = TemplateRequest { path: "deadline.cordis".into(), props: empty.clone() };
+  let dl_out = TemplateService::render_scoped_with_permit_and_cancel_with_scope(&scoped, Some(&dl_ctx), req, permit, Arc::new(AtomicBool::new(false)), || ()).await.unwrap().html;
+  assert!(dl_out.contains("fb"), "deadline timeout must produce fallback HTML: {dl_out}");
+  assert!(started.elapsed() < Duration::from_secs(2), "shared render_timeout deadline must settle promptly");
+  dl_ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn wave1_server_route_mid_flight_abort_signal_cancels_render() {
+  use crate::{inject_bytes, start_server_with_templates};
+  use cordis_ssr::{AbortController, RenderOptions};
+  use cordis_template::{TemplateConfig, mount_template_route};
+
+  let ac = AbortController::new();
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let entered_slot = Arc::clone(&entered);
+  let cfg = TemplateConfig { render_options: RenderOptions::default().with_abort_signal(ac.signal()), ..Default::default() };
+  let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+  svc.register_async_slot("hang", move || {
+    let n = Arc::clone(&entered_slot);
+    async move {
+      n.notify_one();
+      std::future::pending::<Result<String, TemplateError>>().await
+    }
+  });
+  svc.register_template("abort.cordis", r#"<!doctype html><html><head></head><body><slot name="hang">fb</slot></body></html>"#).unwrap();
+  mount_template_route(&ctx, "/abort-mid", "abort.cordis", |_| HashMap::new()).unwrap();
+
+  let req_fut = inject_bytes(&server, "/abort-mid");
+  let trigger_fut = async {
+    entered.notified().await;
+    ac.abort();
+  };
+  let ((st, _, _), ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(req_fut, trigger_fut) }).await.expect("mid-flight AbortSignal must cancel mounted template route promptly");
+  assert_ne!(st, 200, "aborted mounted route must not return 200 OK");
+  ctx.fiber().dispose().await.unwrap();
+}

@@ -70,7 +70,13 @@ impl TemplateWatcher {
     type CanonRootCell = Arc<Mutex<Option<(Option<PathBuf>, Option<PathBuf>)>>>;
     let canon_root: CanonRootCell = Arc::new(Mutex::new((!is_file).then_some((None, None))));
     if is_file {
-      let init = |cell: &CanonRootCell, root: &Path| _ = lock::lock(cell).get_or_insert((canonicalize_distinct(root), None));
+      let init = |cell: &CanonRootCell, root: &Path| {
+        if lock::lock(cell).is_some() {
+          return;
+        }
+        let fresh = canonicalize_distinct(root);
+        _ = lock::lock(cell).get_or_insert((fresh, None));
+      };
       #[cfg(not(target_arch = "wasm32"))]
       if let Ok(h) = tokio::runtime::Handle::try_current() {
         let (cell, root) = (Arc::clone(&canon_root), raw_root.clone());
@@ -84,17 +90,27 @@ impl TemplateWatcher {
     let unsub = watcher.on_event(move |ev: WatchEvent| {
       let path = url_to_normalized_path(ev.url.to_file_path(), ev.url.path());
       let (canon, prev_canon) = if is_file {
-        let mut cached = lock::lock(&canon_root);
-        let (cur, prev) = cached.get_or_insert_with(|| (canonicalize_distinct(&raw_root), None));
-        if path == raw_root
-          || cur.as_deref() == Some(path.as_path())
-          || prev.as_deref() == Some(path.as_path())
-          || (!path.starts_with(&raw_root) && cur.as_deref().is_none_or(|c| !path.starts_with(c)))
-        {
+        let snapshot = lock::lock(&canon_root).clone();
+        let needs_refresh = match &snapshot {
+          None => true,
+          Some((cur, prev)) => {
+            path == raw_root
+              || cur.as_deref() == Some(path.as_path())
+              || prev.as_deref() == Some(path.as_path())
+              || (!path.starts_with(&raw_root) && cur.as_deref().is_none_or(|c| !path.starts_with(c)))
+          }
+        };
+        if needs_refresh {
           let fresh = canonicalize_distinct(&raw_root);
-          (fresh != *cur).then(|| (*prev, *cur) = (cur.take(), fresh));
+          let mut cached = lock::lock(&canon_root);
+          let (cur, prev) = cached.get_or_insert_with(|| (fresh.clone(), None));
+          if fresh != *cur {
+            (*prev, *cur) = (cur.take(), fresh);
+          }
+          (cur.clone(), prev.clone())
+        } else {
+          snapshot.unwrap_or((None, None))
         }
-        (cur.clone(), prev.clone())
       } else {
         (None, None)
       };
@@ -121,14 +137,7 @@ impl TemplateWatcher {
           Some(if ev.kind == WatchEventKind::RemoveDir || evict_on_modify { lock::write(&cache).evict_dir_prefixes(&root_keys, true) } else { Vec::new() })
         }
         WatchEventKind::RemoveDir => lock::write(&cache).evict_dir_prefixes_if_any(&keys, false),
-        WatchEventKind::Any if is_tpl => Some(if evict_on_modify && lock::read(&cache).has_dir_prefixes(&keys, false) {
-          let mut c = lock::write(&cache);
-          let mut evicted = c.evict_paths(&keys);
-          c.has_dir_prefixes(&keys, true).then(|| evicted.extend(c.evict_dir_prefixes(&keys, false)));
-          evicted
-        } else {
-          Vec::new()
-        }),
+        WatchEventKind::Any if is_tpl => Some(if evict_on_modify && lock::read(&cache).has_dir_prefixes(&keys, false) { lock::write(&cache).evict_dir_prefixes(&keys, false) } else { Vec::new() }),
         WatchEventKind::Remove | WatchEventKind::Create | WatchEventKind::Modify if is_tpl => {
           Some(if (ev.kind == WatchEventKind::Remove || evict_on_modify) && lock::read(&cache).has_paths(&keys) { lock::write(&cache).evict_paths(&keys) } else { Vec::new() })
         }

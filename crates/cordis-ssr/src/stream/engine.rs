@@ -361,12 +361,12 @@ impl StreamEngine {
     core.nid = nid;
     if pending.is_empty() {
       core.bootstrap_emitted = core.opts.has_bootstrap();
-      let init = assemble_sync_final(shell, head_html, body, &root_attrs, has_island, Some(&core.opts))?;
+      let init = assemble_sync_final(shell, head_html, body, &root_attrs, has_island, Some(&core.opts), budget.saw_raw)?;
       return Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), ..OooMode::default() }) });
     }
     let nonce = require_script_nonce(core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
     let open = Self::make_script_open(nonce);
-    let tail = find_closing_tail_start(&body).map(|idx| body.split_off(idx));
+    let tail = find_closing_tail_start(&body, |idx| budget.tail_root_data(idx)).map(|idx| body.split_off(idx));
     let boot = core.opts.has_bootstrap().then_some(&core.opts);
     let has_slots = pending.iter().any(|(_, k)| matches!(k, PendKind::Slot(..)));
     let has_deferred = pending.iter().any(|(_, k)| matches!(k, PendKind::Deferred(..)));

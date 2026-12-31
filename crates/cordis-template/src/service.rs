@@ -534,22 +534,32 @@ impl TemplateService {
       .map_err(|_| TemplateError::Render("template render task failed".into()))?;
     }
     let opts = scope.request_opts()?;
+    let deadline = opts.render_timeout.and_then(|d| tokio::time::Instant::now().checked_add(d));
+    let rem = || deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
     let page_title = extract_page_title(&input.props, head_active);
     let props = input.props;
     let render_fut = {
       let (svc, opts_cl, cancel_cl) = (scope.clone(), opts.clone(), Arc::clone(&cancel));
       let slot_resolver = slots_active.then_some(resolver).flatten();
       async move {
-        let ((digest, seg_buf), rc) = Self::spawn_resolve_and_eval_with_scope(svc, (path, ns), opts_cl, slot_resolver, Some(cancel_cl), enter_blocking, move |tpl, rc| {
+        let eval_fut = Self::spawn_resolve_and_eval_with_scope(svc, (path, ns), opts_cl, slot_resolver, Some(Arc::clone(&cancel_cl)), enter_blocking, move |tpl, rc| {
           Ok((tpl.hash, eval_root(tpl, &props, &rc.eval_ctx()?, slots_active)?))
-        })
-        .await?;
+        });
+        let ((digest, seg_buf), mut rc) = match deadline {
+          Some(d) => tokio::time::timeout_at(d, eval_fut).await.map_err(|_| {
+            cancel_cl.store(true, std::sync::atomic::Ordering::Release);
+            TemplateError::Render("template render timed out".into())
+          })??,
+          None => eval_fut.await?,
+        };
+        rc.options.render_timeout = rem();
         let (body_html, body_flags) = resolve_async_segments_body(seg_buf, &rc).await?;
         Ok::<_, TemplateError>((digest, body_html, body_flags, rc.options))
       }
     };
     let head_fut = collect_head_nodes(&input.path, head.as_ref(), page_title, &opts, Some(&cancel));
-    let ((digest, body_html, body_flags, final_opts), nodes) = futures_util::future::try_join(render_fut, head_fut).await?;
+    let ((digest, body_html, body_flags, mut final_opts), nodes) = futures_util::future::try_join(render_fut, head_fut).await?;
+    final_opts.render_timeout = rem();
     let html = finish_html_with_head(body_html, body_flags, nodes, &final_opts, Some(&cancel)).await?;
     drop(permit);
     let link_headers = final_opts.response.header_values("link");

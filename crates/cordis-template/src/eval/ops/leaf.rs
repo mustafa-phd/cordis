@@ -17,19 +17,12 @@ pub(super) struct LeafCtx<'a, 'e> {
   pub(super) raw_attr: bool,
 }
 
-#[inline]
-pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, budget: &mut VmBudget, buf: &mut String, tag_has_nonce: &mut bool) -> Result<(), TemplateError> {
-  let LeafCtx { prog, env, hosts, raw_attr } = lctx;
+#[cold]
+#[inline(never)]
+fn exec_leaf_cold<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, budget: &mut VmBudget, buf: &mut String, tag_has_nonce: &mut bool) -> Result<(), TemplateError> {
+  let LeafCtx { prog, env, .. } = lctx;
   let slot_slice = env.slots;
-  let eff = |ctx| if FAST || !raw_attr { ctx } else { None };
   match op {
-    ExecOp::StaticHtml(span) => {
-      (!FAST).then(|| budget.charge_fuel(1, SourceSpan::default())).transpose()?;
-      if span.1 > 0 {
-        (!FAST).then(|| budget.charge_alloc(span.1 as usize, SourceSpan::default())).transpose()?;
-        buf.push_str(prog.pool_str(span));
-      }
-    }
     ExecOp::CspNonceMark(v) => {
       (!FAST).then(|| budget.charge_fuel(1, SourceSpan::default())).transpose()?;
       *tag_has_nonce = v;
@@ -48,6 +41,48 @@ pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, 
         buf.push('"');
       } else if env.require_nonce {
         return Err(TemplateError::Render("missing CSP nonce for NoncePolicy::PerRequest".into()));
+      }
+    }
+    ExecOp::GuardedAttr(idx) => {
+      let (pq_sp, quote, target, span) = prog.guarded[idx as usize];
+      if let GuardedTarget::Ref(r) = target {
+        let v = if FAST { eval_simple_ref::<1, false>(budget, r, prog, env, slot_slice, span)? } else { eval_simple_ref::<1, true>(budget, r, prog, env, slot_slice, span)? };
+        write_guarded_simple(prog.pool_str(pq_sp), quote, v, &mut HtmlOut { budget, prog, span, buf })?;
+      }
+    }
+    _ => {}
+  }
+  Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn write_add_int_fallback<const FAST: bool>(fallback_prog: u32, wctx: Option<EscapeContext>, span: u32, lctx: LeafCtx<'_, '_>, budget: &mut VmBudget, buf: &mut String) -> Result<(), TemplateError> {
+  let LeafCtx { prog, env, hosts, .. } = lctx;
+  (!FAST).then(|| budget.charge_fuel(1, SourceSpan::default())).transpose()?;
+  let val = eval_expr_prog(prog, fallback_prog, env, hosts, budget, prog.span(span), FAST)?;
+  write_fast_val(wctx, &val, &mut HtmlOut { budget, prog, span, buf })
+}
+
+#[cold]
+#[inline(never)]
+fn write_ternary_fallback(prog_idx: u32, wctx: Option<EscapeContext>, span: u32, lctx: LeafCtx<'_, '_>, budget: &mut VmBudget, buf: &mut String) -> Result<(), TemplateError> {
+  let LeafCtx { prog, env, hosts, .. } = lctx;
+  let val = eval_expr_prog(prog, prog_idx, env, hosts, budget, prog.span(span), true)?;
+  write_fast_val(wctx, &val, &mut HtmlOut { budget, prog, span, buf })
+}
+
+#[inline]
+pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, budget: &mut VmBudget, buf: &mut String, tag_has_nonce: &mut bool) -> Result<(), TemplateError> {
+  let LeafCtx { prog, env, raw_attr, .. } = lctx;
+  let slot_slice = env.slots;
+  let eff = |ctx| if FAST || !raw_attr { ctx } else { None };
+  match op {
+    ExecOp::StaticHtml(span) => {
+      (!FAST).then(|| budget.charge_fuel(1, SourceSpan::default())).transpose()?;
+      if span.1 > 0 {
+        (!FAST).then(|| budget.charge_alloc(span.1 as usize, SourceSpan::default())).transpose()?;
+        buf.push_str(prog.pool_str(span));
       }
     }
     ExecOp::WriteLocalField { slot, field, ctx, span } => {
@@ -99,9 +134,7 @@ pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, 
         (!FAST).then(|| (budget.check_depth(2, prog.span(span)), budget.charge_fuel(4, prog.span(span)))).map(|(a, b)| a.and(b)).transpose()?;
         write_i64(sum, &mut HtmlOut { budget, prog, span, buf }, wctx)?;
       } else {
-        (!FAST).then(|| budget.charge_fuel(1, SourceSpan::default())).transpose()?;
-        let val = eval_expr_prog(prog, fallback_prog, env, hosts, budget, prog.span(span), FAST)?;
-        write_fast_val(wctx, &val, &mut HtmlOut { budget, prog, span, buf })?;
+        write_add_int_fallback::<FAST>(fallback_prog, wctx, span, lctx, budget, buf)?;
       }
     }
     ExecOp::WriteLocalFieldTernary(idx) => {
@@ -122,23 +155,15 @@ pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, 
           write_raw_charged(chosen, false, &mut HtmlOut { budget, prog, span: t.span, buf })?;
         }
       } else {
-        let val = eval_expr_prog(prog, if truthy { t.then_prog } else { t.else_prog }, env, hosts, budget, prog.span(t.span), true)?;
-        write_fast_val(eff(t.ctx), &val, &mut HtmlOut { budget, prog, span: t.span, buf })?;
+        write_ternary_fallback(if truthy { t.then_prog } else { t.else_prog }, eff(t.ctx), t.span, lctx, budget, buf)?;
       }
     }
     ExecOp::WriteExpr { prog_idx, ctx, span } => {
       (!FAST).then(|| budget.charge_fuel(1, SourceSpan::default())).transpose()?;
-      let val = eval_expr_prog(prog, prog_idx, env, hosts, budget, prog.span(span), FAST)?;
+      let val = eval_expr_prog(prog, prog_idx, env, lctx.hosts, budget, prog.span(span), FAST)?;
       write_fast_val(eff(ctx), &val, &mut HtmlOut { budget, prog, span, buf })?;
     }
-    ExecOp::GuardedAttr(idx) => {
-      let (pq_sp, quote, target, span) = prog.guarded[idx as usize];
-      if let GuardedTarget::Ref(r) = target {
-        let v = if FAST { eval_simple_ref::<1, false>(budget, r, prog, env, slot_slice, span)? } else { eval_simple_ref::<1, true>(budget, r, prog, env, slot_slice, span)? };
-        write_guarded_simple(prog.pool_str(pq_sp), quote, v, &mut HtmlOut { budget, prog, span, buf })?;
-      }
-    }
-    _ => {}
+    other => exec_leaf_cold::<FAST>(other, lctx, budget, buf, tag_has_nonce)?,
   }
   Ok(())
 }

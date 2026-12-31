@@ -126,15 +126,7 @@ impl CssTokenMatcher {
       }
       return hit;
     }
-    let exp = if (len as usize) <= self.buf.len() {
-      match &self.buf[..len as usize] {
-        b"url" | b"image" | b"image-set" | b"expression" | b"-webkit-image-set" | b"src" | b"cross-fade" | b"-webkit-cross-fade" => b'(',
-        b"data" | b"vbscript" | b"behavior" | b"javascript" => b':',
-        _ => 0,
-      }
-    } else {
-      0
-    };
+    let exp = if (len as usize) <= self.buf.len() { blocked_css_trigger(&self.buf[..len as usize]) } else { 0 };
     if exp != 0 && c.is_ascii_whitespace() {
       self.wait = exp;
     }
@@ -169,25 +161,27 @@ fn prev_css_ident(b: &[u8], mut end: usize) -> &[u8] {
   &b[start..end]
 }
 #[inline(always)]
-fn is_blocked_css_func(tok: &[u8]) -> bool {
+fn blocked_css_trigger(tok: &[u8]) -> u8 {
   match tok.len() {
-    3 => tok.eq_ignore_ascii_case(b"url") || tok.eq_ignore_ascii_case(b"src"),
-    5 => tok.eq_ignore_ascii_case(b"image"),
-    9 => tok.eq_ignore_ascii_case(b"image-set"),
-    10 => tok.eq_ignore_ascii_case(b"expression") || tok.eq_ignore_ascii_case(b"cross-fade"),
-    17 => tok.eq_ignore_ascii_case(b"-webkit-image-set"),
-    18 => tok.eq_ignore_ascii_case(b"-webkit-cross-fade"),
-    _ => false,
+    3 if tok.eq_ignore_ascii_case(b"url") || tok.eq_ignore_ascii_case(b"src") => b'(',
+    4 if tok.eq_ignore_ascii_case(b"data") => b':',
+    5 if tok.eq_ignore_ascii_case(b"image") => b'(',
+    8 if tok.eq_ignore_ascii_case(b"vbscript") || tok.eq_ignore_ascii_case(b"behavior") => b':',
+    9 if tok.eq_ignore_ascii_case(b"image-set") => b'(',
+    10 if tok.eq_ignore_ascii_case(b"javascript") => b':',
+    10 if tok.eq_ignore_ascii_case(b"expression") || tok.eq_ignore_ascii_case(b"cross-fade") => b'(',
+    17 if tok.eq_ignore_ascii_case(b"-webkit-image-set") => b'(',
+    18 if tok.eq_ignore_ascii_case(b"-webkit-cross-fade") => b'(',
+    _ => 0,
   }
 }
 #[inline(always)]
+fn is_blocked_css_func(tok: &[u8]) -> bool {
+  blocked_css_trigger(tok) == b'('
+}
+#[inline(always)]
 fn is_blocked_css_colon(tok: &[u8]) -> bool {
-  match tok.len() {
-    4 => tok.eq_ignore_ascii_case(b"data"),
-    8 => tok.eq_ignore_ascii_case(b"vbscript") || tok.eq_ignore_ascii_case(b"behavior"),
-    10 => tok.eq_ignore_ascii_case(b"javascript"),
-    _ => false,
-  }
+  blocked_css_trigger(tok) == b':'
 }
 #[inline(always)]
 const fn swar_css_mask(w: u64) -> u64 {

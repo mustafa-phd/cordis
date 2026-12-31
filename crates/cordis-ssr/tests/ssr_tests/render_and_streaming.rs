@@ -9379,49 +9379,12 @@ async fn style_precedence_buckets_server_and_swap_runtime_js() {
   let swap_js = shell.split("<script>").nth(1).and_then(|s| s.split("</script>").next()).expect("extract swap_runtime.js");
 
   const STYLE_PRECEDENCE_VM_JS: &str = r#"
-const swapJs = process.env.CORDIS_SWAP_JS;
-function makeEl(tag, attrs = {}, text = '') {
-  return {
-    nodeType: 1, tagName: tag.toUpperCase(), _attrs: { ...attrs }, textContent: text,
-    parentNode: null, nextSibling: null, nextElementSibling: null, removed: false,
-    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k); },
-    getAttribute(k) { return this.hasAttribute(k) ? this._attrs[k] : null; },
-    setAttribute(k, v) { this._attrs[k] = v; },
-    remove() { this.removed = true; },
-  };
-}
-const headChildren = [];
-function relink() {
-  for (let i = 0; i < headChildren.length; i++) {
-    headChildren[i].parentNode = head;
-    headChildren[i].nextSibling = headChildren[i + 1] || null;
-    headChildren[i].nextElementSibling = headChildren[i + 1] || null;
-  }
-}
-const head = {
-  get firstElementChild() { return headChildren[0] || null; },
-  appendChild(n) { headChildren.push(n); relink(); return n; },
-  insertBefore(n, ref) {
-    if (!ref) return this.appendChild(n);
-    const idx = headChildren.indexOf(ref);
-    if (idx === -1) throw new Error('insertBefore ref not found');
-    headChildren.splice(idx, 0, n);
-    relink();
-    return n;
-  },
-};
+const { sandbox, head, headChildren, byIdMap, makeEl, makeHeadTpl: makeTpl } = createSwapVm(process.env.CORDIS_SWAP_JS);
 // Initial shell head: meta + components style + keyed href style
 head.appendChild(makeEl('meta', { charset: 'utf-8' }));
 head.appendChild(makeEl('style', { 'data-cordis-sk': 'comp1', 'data-cordis-p': 'components' }, '.c1{}'));
 head.appendChild(makeEl('style', { href: 'href-key-1' }, '.hk1{}'));
 
-function makeTpl(nodes) {
-  return {
-    content: { get firstChild() { return nodes.find((n) => !n.removed && n.parentNode !== head) || null; } },
-    removed: false,
-    remove() { this.removed = true; },
-  };
-}
 // Out-of-order chunks:
 // Chunk 0: duplicate comp1, duplicate href-key-1, new base1, new overrides1
 const dupComp = makeEl('style', { 'data-cordis-sk': 'comp1', 'data-cordis-p': 'components' }, '.c1-dup{}');
@@ -9446,20 +9409,9 @@ const dupProto = makeEl('style', { 'data-cordis-sk': 'toString', 'data-cordis-p'
 const dupBase2 = makeEl('style', { 'data-cordis-sk': 'base2', 'data-cordis-p': 'base' }, '.b2-dup{}');
 const tpl2 = makeTpl([dupProto, dupBase2]);
 
-const byIdMap = new Map([['cordis-head-0', tpl0], ['cordis-head-1', tpl1], ['cordis-head-2', tpl2]]);
-class Document {}
-Object.defineProperties(Document.prototype, {
-  head: { get() { return head; } },
-  body: { get() { return null; } },
-  documentElement: { get() { return null; } },
-  activeElement: { get() { return null; } },
-  currentScript: { get() { return null; } },
-});
-Document.prototype.getElementById = (id) => byIdMap.get(id) || null;
-Document.prototype.createElement = (tag) => makeEl(tag);
-const sandbox = { console, Object, Document, document: new Document(), setTimeout: (fn) => fn() };
-sandbox.window = sandbox;
-vm.runInNewContext(swapJs, sandbox);
+byIdMap.set('cordis-head-0', tpl0);
+byIdMap.set('cordis-head-1', tpl1);
+byIdMap.set('cordis-head-2', tpl2);
 sandbox.$cordisRC(0);
 sandbox.$cordisRC(1);
 sandbox.$cordisRC(2);
@@ -9611,45 +9563,7 @@ async fn swap_runtime_detached_style_buckets_and_precedence_normalization() {
   let swap_js = shell.split("<script>").nth(1).and_then(|s| s.split("</script>").next()).expect("extract swap_runtime.js");
 
   const DETACHED_AND_PREC_VM_JS: &str = r#"
-const swapJs = process.env.CORDIS_SWAP_JS;
-function makeEl(tag, attrs = {}, text = '') {
-  return {
-    nodeType: 1, tagName: tag.toUpperCase(), _attrs: { ...attrs }, textContent: text,
-    parentNode: null, nextSibling: null, nextElementSibling: null, removed: false,
-    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k); },
-    getAttribute(k) { return this.hasAttribute(k) ? this._attrs[k] : null; },
-    setAttribute(k, v) { this._attrs[k] = v; },
-    remove() { this.removed = true; },
-  };
-}
-const headChildren = [];
-function relink() {
-  for (let i = 0; i < headChildren.length; i++) {
-    headChildren[i].parentNode = head;
-    headChildren[i].nextSibling = headChildren[i + 1] || null;
-    headChildren[i].nextElementSibling = headChildren[i + 1] || null;
-  }
-}
-function detachFromHead(el) {
-  const idx = headChildren.indexOf(el);
-  if (idx !== -1) headChildren.splice(idx, 1);
-  el.parentNode = null;
-  el.nextSibling = null;
-  el.nextElementSibling = null;
-  relink();
-}
-const head = {
-  get firstElementChild() { return headChildren[0] || null; },
-  appendChild(n) { headChildren.push(n); relink(); return n; },
-  insertBefore(n, ref) {
-    if (!ref) return this.appendChild(n);
-    const idx = headChildren.indexOf(ref);
-    if (idx === -1) throw new Error('DOMException: NotFoundError');
-    headChildren.splice(idx, 0, n);
-    relink();
-    return n;
-  },
-};
+const { sandbox, head, headChildren, byIdMap, makeEl, makeHeadTpl, makeSlotPair, detachFromHead } = createSwapVm(process.env.CORDIS_SWAP_JS);
 // Initial head: two nodes in 'components' bucket (compHead, compTail), two in 'utilities' (util1, util2)
 const compHead = makeEl('style', { 'data-cordis-sk': 'compHead', precedence: 'components' }, '.ch{}');
 const compTail = makeEl('style', { 'data-cordis-sk': 'compTail', precedence: 'components' }, '.ct{}');
@@ -9659,29 +9573,6 @@ head.appendChild(compHead);
 head.appendChild(compTail);
 head.appendChild(util1);
 head.appendChild(util2);
-
-function makeHeadTpl(nodes) {
-  return {
-    content: { get firstChild() { return nodes.find((n) => !n.removed && n.parentNode !== head) || null; } },
-    removed: false,
-    remove() { this.removed = true; },
-  };
-}
-function makeSlotPair(id) {
-  let replaced = false;
-  const content = {
-    querySelector() { return null; },
-    firstElementChild: null,
-  };
-  const tpl = { content, removed: false, remove() { this.removed = true; } };
-  const endComment = { nodeType: 8, nodeValue: '/cordis-s-' + id, nextSibling: null, remove() { this.removed = true; } };
-  const marker = {
-    nextSibling: endComment,
-    replaceWith() { replaced = true; },
-    isReplaced() { return replaced; },
-  };
-  return { tpl, marker };
-}
 
 // Chunk 0: prime hk/bk cache
 const tpl0 = makeHeadTpl([makeEl('meta', { name: 'init', content: '1' })]);
@@ -9702,27 +9593,12 @@ const tpl3 = makeHeadTpl([
   makeEl('style', { 'data-cordis-sk': 'compNew', precedence: 'components' }, '.cn{}'),
 ]);
 
-const byIdMap = new Map([
-  ['cordis-head-0', tpl0],
-  ['cordis-head-1', tpl1],
-  ['cordis-c-1', slot1.tpl],
-  ['cordis-s-1', slot1.marker],
-  ['cordis-head-2', tpl2],
-  ['cordis-head-3', tpl3],
-]);
-class Document {}
-Object.defineProperties(Document.prototype, {
-  head: { get() { return head; } },
-  body: { get() { return null; } },
-  documentElement: { get() { return null; } },
-  activeElement: { get() { return null; } },
-  currentScript: { get() { return null; } },
-});
-Document.prototype.getElementById = (id) => byIdMap.get(id) || null;
-Document.prototype.createElement = (tag) => makeEl(tag);
-const sandbox = { console, Object, Document, document: new Document(), setTimeout: (fn) => fn() };
-sandbox.window = sandbox;
-vm.runInNewContext(swapJs, sandbox);
+byIdMap.set('cordis-head-0', tpl0);
+byIdMap.set('cordis-head-1', tpl1);
+byIdMap.set('cordis-c-1', slot1.tpl);
+byIdMap.set('cordis-s-1', slot1.marker);
+byIdMap.set('cordis-head-2', tpl2);
+byIdMap.set('cordis-head-3', tpl3);
 
 sandbox.$cordisRC(0);
 // Detach compHead while compTail stays attached
@@ -10374,5 +10250,133 @@ fn unified_html5_scanner_foreign_breakouts_nested_templates_and_nonce_validation
       let last_close = rendered.rfind("</head>").expect("closing head");
       assert!(rendered[..last_close].ends_with(tag), "expected hoisting before outer </head> for {mid}, got: {rendered}");
     }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn wave1_ssr_scanner_tail_ppr_head_ipv6_and_stylesheet_gated_swap() {
+  // 1-3. dfd1466c, 1a38de1d, 2b06f6fd: find_closing_tail_start / Html5Scanner::is_root_data must not
+  // split trailing </body></html> inside <noscript>, <plaintext>, <textarea>, <!--, unclosed attr,
+  // or a close tag with an unclosed quote after an earlier a=">" attribute.
+  for raw_doc in [
+    "<!DOCTYPE html><html><body><noscript></body></html>", "<!DOCTYPE html><html><body><plaintext></body></html>", "<!DOCTYPE html><html><body><textarea></body></html>",
+    "<!DOCTYPE html><html><body><!-- </body></html>", "<!DOCTYPE html><html><body><div title=\"</body></html>", r#"<!DOCTYPE html><html><body><div></div a=">" b="unclosed</body></html>"#,
+  ] {
+    let mut s = render_stream_with_options(fragment([raw(raw_doc), suspense("fb", async { h("p").text("done") })]), no_nonce_opts());
+    let shell = next_ok(&mut s).await;
+    assert!(shell.starts_with(raw_doc), "shell must not splice runtime inside non-data trailing </body></html> for {raw_doc}: {shell}");
+  }
+  // Closing </noscript> restores root data mode so trailing </body></html> IS split properly.
+  let closed_noscript = "<!DOCTYPE html><html><body><noscript>x</noscript></body></html>";
+  let mut ns_stream = render_stream_with_options(fragment([raw(closed_noscript), suspense("fb", async { h("p").text("done") })]), no_nonce_opts());
+  let ns_shell = next_ok(&mut ns_stream).await;
+  assert!(!ns_shell.ends_with("</body></html>"), "closed </noscript> must allow splitting trailing </body></html>: {ns_shell}");
+
+  // 4. 622ba67e: Html::Text outside data mode advances Html5Scanner (closing a quoted attr opened in Html::Raw).
+  let text_closes_attr = render_sync(fragment([raw("<div title=\""), Html::Text("\"".into()), raw("></div>"), Html::Head(vec![meta("x-after-text-q", "1")]), raw("<head></head>")]));
+  assert!(text_closes_attr.contains(r#"<meta name="x-after-text-q" content="1"></head>"#), "Html::Text closing attr quote must restore root data mode: {text_closes_attr}");
+
+  // 5. 69575098: PPR must not split the shell at a <head> tag inside a postponed fallback.
+  let ppr_doc = document("en", h("head").child(title("Shell")), h("body").child(postpone("slot-head-fb", h("head").child(h("span").text("fb")))));
+  let state = prerender(ppr_doc).await.expect("prerender");
+  assert!(state.prelude().contains("<head><title>Shell</title></head>"), "shell head must stay intact: {}", state.prelude());
+  assert!(state.prelude().contains("<head><span>fb</span></head>"), "fallback head must stay inside postponed slot: {}", state.prelude());
+
+  // 6. 1d8447e7: Empty data-cordis-sk on hoisted <style> must be populated with computed style key and deduped.
+  let empty_sk_html = render_sync(doc([style(".dup{color:red}").attr("data-cordis-sk", ""), style(".dup{color:red}")], [h("p").text("ok")]));
+  assert_eq!(empty_sk_html.matches(".dup{color:red}").count(), 1, "empty data-cordis-sk must dedup with identical style: {empty_sk_html}");
+  assert!(!empty_sk_html.contains(r#"data-cordis-sk="""#), "empty data-cordis-sk must be populated with computed key: {empty_sk_html}");
+
+  // 7. c23d3b0f: Malformed bracketed IPv6 origins must be rejected from Link preconnect headers; valid IPv6 accepted.
+  let link_opts = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_emit_link_headers(true);
+  let link_doc = doc(
+    [
+      h("link").attr("rel", "preconnect").attr("href", "https://[:::]"),
+      h("link").attr("rel", "preconnect").attr("href", "https://[1:2:3:4:5:6:7:8:9]"),
+      h("link").attr("rel", "preconnect").attr("href", "https://[::1]"),
+      h("link").attr("rel", "preconnect").attr("href", "https://[2001:db8::1]:8443"),
+    ],
+    [h("p").text("ok")],
+  );
+  let _ = render_to_string_with_options(link_doc, &link_opts).await.expect("render link doc");
+  let link_hdrs: Vec<String> = link_opts.response.headers().into_iter().filter(|(k, _)| k.eq_ignore_ascii_case("link")).map(|(_, v)| v).collect();
+  let joined_links = link_hdrs.join(", ");
+  assert!(!joined_links.contains("https://[:::]"), "https://[:::] must be rejected from Link header: {joined_links}");
+  assert!(!joined_links.contains("https://[1:2:3:4:5:6:7:8:9]"), "9-group IPv6 must be rejected: {joined_links}");
+  assert!(joined_links.contains("<https://[::1]>; rel=preconnect"), "https://[::1] must be accepted: {joined_links}");
+  assert!(joined_links.contains("<https://[2001:db8::1]:8443>; rel=preconnect"), "valid IPv6 with port must be accepted: {joined_links}");
+
+  // 8. 70f3f389: Stylesheet-gated Suspense reveal in swap_runtime.js via Node VM.
+  #[cfg(feature = "runtime")]
+  {
+    let mut stream = render_stream_with_options(doc([title("SheetGate")], [suspense("wait", async { h("p").text("done") })]), no_nonce_opts());
+    let shell = next_ok(&mut stream).await;
+    let swap_js = shell.split("<script>").nth(1).and_then(|s| s.split("</script>").next()).expect("extract swap_runtime.js");
+    const SHEET_GATE_VM_JS: &str = r#"
+const { sandbox, head, byIdMap, makeEl, makeHeadTpl, makeSlotPair, timers } = createSwapVm(process.env.CORDIS_SWAP_JS, { manualTimers: true });
+
+// Case A: Newly inserted stylesheet gates swap until 'load' fires, and clears safety timeout.
+const linkA = makeEl('link', { rel: 'stylesheet', href: '/a.css' });
+const slotA = makeSlotPair('0');
+byIdMap.set('cordis-head-0', makeHeadTpl([linkA]));
+byIdMap.set('cordis-c-0', slotA.tpl);
+byIdMap.set('cordis-s-0', slotA.marker);
+sandbox.$cordisRC(0);
+assert.equal(slotA.marker.isReplaced(), false, 'swap must wait for /a.css load');
+assert.equal(timers.size, 1, '5s safety timeout must be armed');
+linkA.fire('load');
+assert.equal(slotA.marker.isReplaced(), true, 'swap must run immediately on /a.css load');
+assert.equal(timers.size, 0, 'safety timeout must be cleared on load');
+
+// Case B: Stylesheet 'error' also unblocks swap so Suspense never stalls.
+const linkB = makeEl('link', { rel: 'stylesheet', href: '/err.css' });
+const slotB = makeSlotPair('1');
+byIdMap.set('cordis-head-1', makeHeadTpl([linkB]));
+byIdMap.set('cordis-c-1', slotB.tpl);
+byIdMap.set('cordis-s-1', slotB.marker);
+sandbox.$cordisRC(1);
+assert.equal(slotB.marker.isReplaced(), false, 'swap must wait for /err.css');
+linkB.fire('error');
+assert.equal(slotB.marker.isReplaced(), true, 'swap must proceed on /err.css error');
+
+// Case C: Already-loaded (sheet truthy), disabled, and non-matching media="print" stylesheets swap synchronously.
+const loaded = makeEl('link', { rel: 'stylesheet', href: '/loaded.css' });
+loaded.sheet = {};
+const disabled = makeEl('link', { rel: 'stylesheet', href: '/dis.css', disabled: '' });
+const printOnly = makeEl('link', { rel: 'stylesheet', href: '/print.css', media: 'print' });
+const slotC = makeSlotPair('2');
+byIdMap.set('cordis-head-2', makeHeadTpl([loaded, disabled, printOnly]));
+byIdMap.set('cordis-c-2', slotC.tpl);
+byIdMap.set('cordis-s-2', slotC.marker);
+sandbox.$cordisRC(2);
+assert.equal(slotC.marker.isReplaced(), true, 'already-loaded/disabled/print stylesheets must not delay swap');
+
+// Case D: Safety timeout fires swap if stylesheet never settles, and deduped still-pending sheet also gates wave 2.
+const linkD = makeEl('link', { rel: 'stylesheet', href: '/slow.css' });
+const slotD1 = makeSlotPair('3');
+byIdMap.set('cordis-head-3', makeHeadTpl([linkD]));
+byIdMap.set('cordis-c-3', slotD1.tpl);
+byIdMap.set('cordis-s-3', slotD1.marker);
+sandbox.$cordisRC(3);
+assert.equal(slotD1.marker.isReplaced(), false);
+const linkD2 = makeEl('link', { rel: 'stylesheet', href: '/slow.css' });
+const slotD2 = makeSlotPair('4');
+byIdMap.set('cordis-head-4', makeHeadTpl([linkD2]));
+byIdMap.set('cordis-c-4', slotD2.tpl);
+byIdMap.set('cordis-s-4', slotD2.marker);
+sandbox.$cordisRC(4);
+assert.equal(slotD2.marker.isReplaced(), false, 'deduped still-pending /slow.css must gate wave 4 too');
+assert.equal(linkD2.removed, true, 'duplicate link must be removed');
+// Fire safety timeout for wave 3 only; wave 4 still waits until /slow.css loads
+const firstTimer = [...timers.values()][0];
+assert.equal(firstTimer.ms, 5000);
+firstTimer.fn();
+assert.equal(slotD1.marker.isReplaced(), true, 'safety timeout must reveal wave 3');
+assert.equal(slotD2.marker.isReplaced(), false, 'wave 4 still waits for /slow.css');
+linkD.fire('load');
+assert.equal(slotD2.marker.isReplaced(), true, 'wave 4 reveals when /slow.css loads');
+"#;
+    run_node_vm(SHEET_GATE_VM_JS, &[("CORDIS_SWAP_JS", swap_js)]);
   }
 }
