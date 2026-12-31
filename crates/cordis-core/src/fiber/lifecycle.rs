@@ -501,10 +501,16 @@ impl Fiber {
     }
     let (f, entry) = (self.clone(), Arc::clone(entry));
     self.inner.root.runtime.spawn(Box::pin(async move {
-      if let Some(p) = entry.take_if_undisposed(true) {
-        let _done = entry.done_guard();
-        f.report_if_err(EffectEntry::run_async_parts(entry.id, p, true, None).await);
-      }
+      let p = loop {
+        if let Some(p) = entry.take_if_undisposed(true) {
+          break p;
+        }
+        if entry.wait_done_or_rollback().await {
+          return;
+        }
+      };
+      let _done = entry.done_guard();
+      f.report_if_err(EffectEntry::run_async_parts(entry.id, p, true, None).await);
     }));
   }
   pub(super) fn effect_with_entry<F: FnOnce() -> Result<Arc<EffectEntry>, CoreError>>(&self, ctx: &Context, setup: F) -> Result<Disposable, CoreError> {

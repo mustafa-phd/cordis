@@ -126,6 +126,17 @@ impl Inject {
     }
     Self { entries, required_count }
   }
+  pub fn retain(&mut self, mut predicate: impl FnMut(&str) -> bool) {
+    let mut required_count = 0usize;
+    self.entries.retain(|(k, req, _)| {
+      let keep = predicate(k.as_ref());
+      if keep {
+        required_count += usize::from(*req);
+      }
+      keep
+    });
+    self.required_count = required_count;
+  }
   pub(super) fn is_empty(&self) -> bool {
     self.entries.is_empty()
   }

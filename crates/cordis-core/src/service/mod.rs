@@ -7,7 +7,7 @@ mod registry;
 mod resolve;
 
 pub(crate) use init::ScopeStore;
-pub(crate) use registry::{BindingChain, BindingChainIds, ServiceBinding, ServiceRegistryInner, TlsCacheMeta};
+pub(crate) use registry::{BindingChain, BindingChainIds, MAX_ALIAS_HOPS, ServiceBinding, ServiceRegistryInner, TlsCacheMeta};
 
 use crate::{
   context::Context,

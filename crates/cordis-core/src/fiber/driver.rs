@@ -277,11 +277,22 @@ impl Fiber {
         }
       }
     }
-    let Some(p) = entry.take_if_undisposed(true) else {
-      return run_before(get_deadline(), entry.wait_done()).await.err().map(|d| self.timeout_err("dispose", d));
+    let mut deadline: Option<Deadline> = None;
+    let mut get_deadline = Some(get_deadline);
+    let p = loop {
+      if let Some(p) = entry.take_if_undisposed(true) {
+        break p;
+      }
+      let dl = *deadline.get_or_insert_with(|| get_deadline.take().and_then(|f| f()));
+      match run_before(dl, entry.wait_done_or_rollback()).await {
+        Ok(true) => return None,
+        Ok(false) => continue,
+        Err(d) => return Some(self.timeout_err("dispose", d)),
+      }
     };
     let _done = entry.done_guard();
-    match run_before(get_deadline(), EffectEntry::run_async_parts(entry.id, p, false, None)).await {
+    let dl = *deadline.get_or_insert_with(|| get_deadline.take().and_then(|f| f()));
+    match run_before(dl, EffectEntry::run_async_parts(entry.id, p, false, None)).await {
       Ok(r) => {
         self.report_if_err(r);
         None

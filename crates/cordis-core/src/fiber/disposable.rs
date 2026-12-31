@@ -145,12 +145,25 @@ impl EffectEntry {
   pub(super) fn done_guard(self: &Arc<Self>) -> Option<DoneOnDrop> {
     self.has_async_subtree.then(|| DoneOnDrop(Some(Arc::clone(self))))
   }
-  pub(super) async fn wait_done(&self) {
+  fn rollback_disposed(&self, done: &mut Option<DoneOnDrop>) {
+    if let Some(d) = done.as_mut() {
+      d.disarm();
+    }
+    self.disposed.store(false, Ordering::SeqCst);
+    if let Some(n) = self.done_notify.get() {
+      n.notify_waiters();
+    }
+  }
+  pub(super) async fn wait_done_or_rollback(&self) -> bool {
     if !self.has_async_subtree || self.done.load(Ordering::Acquire) {
-      return;
+      return true;
+    }
+    if !self.disposed.load(Ordering::SeqCst) {
+      return false;
     }
     let notify = self.done_notify.get_or_init(|| Box::new(Notify::new()));
-    crate::utils::wait_notify_until(notify, || self.done.load(Ordering::SeqCst)).await;
+    crate::utils::wait_notify_until(notify, || self.done.load(Ordering::SeqCst) || !self.disposed.load(Ordering::SeqCst)).await;
+    self.done.load(Ordering::SeqCst)
   }
   #[inline]
   fn with_event_hook<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {
@@ -258,10 +271,21 @@ impl EffectEntry {
       st.owner = owner;
       st.key = key;
     }
-    if let Some(d) = done.as_mut() {
-      d.disarm();
+    entry.rollback_disposed(done);
+  }
+  fn restore_root_entry(
+    root_entry: &Arc<Self>, restored_children: &mut Vec<Arc<Self>>, store: Option<Arc<ScopeStore>>, owner: Option<Weak<FiberInner>>, key: Option<Key>, done: &mut Option<DoneOnDrop>,
+  ) {
+    {
+      let mut st = lock(&root_entry.state);
+      st.children = std::mem::take(restored_children);
+      if let Some(store) = store {
+        st.disposer = Some(InternalDisposer::ScopeStore(store));
+      }
+      st.owner = owner;
+      st.key = key;
     }
-    entry.disposed.store(false, Ordering::SeqCst);
+    root_entry.rollback_disposed(done);
   }
   fn collect_steps(id: u64, EffectState { children, disposer, owner, key }: EffectState) -> Vec<EffectStep> {
     if children.is_empty() {
@@ -307,22 +331,14 @@ impl EffectEntry {
       };
     }
     let mut err = None;
+    let mut async_required = false;
     let mut restored_children = Vec::new();
     for EffectStep { id: sid, entry: step_entry, disposer, owner, key, mut done_guard } in Self::collect_steps(id, state) {
       match Self::run_sync_disposer(disposer, mode) {
         SyncDisposerResult::Ok => {
           if step_entry.is_none() && !restored_children.is_empty() {
             if let Some(root_entry) = entry {
-              {
-                let mut st = lock(&root_entry.state);
-                st.children = std::mem::take(&mut restored_children);
-                st.owner = owner;
-                st.key = key;
-              }
-              if let Some(d) = done.as_mut() {
-                d.disarm();
-              }
-              root_entry.disposed.store(false, Ordering::SeqCst);
+              Self::restore_root_entry(root_entry, &mut restored_children, None, owner, key, done);
             }
           } else if detach {
             Self::detach_step(sid, owner, key);
@@ -330,22 +346,26 @@ impl EffectEntry {
         }
         SyncDisposerResult::Err(e) => {
           err = err.or(Some(e));
-          if detach {
+          if step_entry.is_none() && !restored_children.is_empty() {
+            if let Some(root_entry) = entry {
+              Self::restore_root_entry(root_entry, &mut restored_children, None, owner, key, done);
+            }
+          } else if detach {
             Self::detach_step(sid, owner, key);
           }
         }
         SyncDisposerResult::RestoreScopeStore(store) => {
-          err = err.or(Some(CoreError::AsyncDisposalRequired));
+          async_required = true;
           if let Some(child_entry) = step_entry {
             Self::restore_scope_store_entry(&child_entry, store, owner, key, &mut done_guard);
             restored_children.push(child_entry);
           } else if let Some(root_entry) = entry {
-            Self::restore_scope_store_entry(root_entry, store, owner, key, done);
+            Self::restore_root_entry(root_entry, &mut restored_children, Some(store), owner, key, done);
           }
         }
       }
     }
-    err.map_or(Ok(()), Err)
+    if async_required { Err(CoreError::AsyncDisposalRequired) } else { err.map_or(Ok(()), Err) }
   }
   pub(super) fn is_sync_disposable(self: &Arc<Self>, child_depth: Option<Option<usize>>) -> bool {
     if !self.has_async_subtree || (self.disposed.load(Ordering::SeqCst) && self.is_done()) {
@@ -473,9 +493,13 @@ impl Disposable {
     if !self.entry.has_async_subtree {
       return self.dispose_sync();
     }
-    let Some(mut p) = self.entry.take_if_undisposed(true) else {
-      self.entry.wait_done().await;
-      return Ok(());
+    let mut p = loop {
+      if let Some(p) = self.entry.take_if_undisposed(true) {
+        break p;
+      }
+      if self.entry.wait_done_or_rollback().await {
+        return Ok(());
+      }
     };
     if p.children.is_empty()
       && matches!(p.disposer, Some(InternalDisposer::Provider { .. }))

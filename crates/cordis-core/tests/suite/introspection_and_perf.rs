@@ -449,3 +449,107 @@ async fn root_handle_container_snapshot_services_fibers_edges_postcard_and_concu
     assert!(h.await.unwrap() > 0);
   }
 }
+
+#[tokio::test]
+async fn startup_validation_healthy_and_all_defect_classes() {
+  struct ScopedDb;
+  impl_service!(ScopedDb => "val.scoped_db");
+  struct AsyncScopedDb;
+  impl_service!(AsyncScopedDb => "val.async_scoped_db");
+  struct SingletonOut;
+  impl_service!(SingletonOut => "val.singleton_out");
+
+  // 1. Healthy container with eager, lazy, transient, alias, and child-scoped consumer.
+  let root = RootHandle::new();
+  root.provide(Arc::new(TypedEagerSvc)).unwrap();
+  root.provide_lazy::<TypedLazySvc, _>(|_| Ok(Arc::new(TypedLazySvc))).unwrap();
+  root.provide_named_transient("val.transient", |_| Ok(Arc::new(1u32))).unwrap();
+  root.provide_named_alias("val.eager_alias", TypedEagerSvc::NAME).unwrap();
+  root.provide_scoped::<ScopedDb, _>(|_| Ok(Arc::new(ScopedDb))).unwrap();
+  root.provide_scoped_async::<AsyncScopedDb, _, _>(|_| async { Ok(Arc::new(AsyncScopedDb)) }).unwrap();
+
+  let child_scope = root.with_child_scope();
+  let f_scoped_ok = child_scope.use_component(Component::new(|_| Ok(EffectOutput::None)).with_static_name("scoped-consumer").require::<ScopedDb>().require_name("val.eager_alias")).unwrap();
+  f_scoped_ok.await_active().await.unwrap();
+
+  let snap = root.container_snapshot();
+  assert!(snap.fibers.iter().find(|f| f.id == f_scoped_ok.id()).unwrap().is_scoped);
+  assert!(!snap.fibers.iter().find(|f| f.id == 0).unwrap().is_scoped);
+  root.flush_and_validate(ValidationOptions::strict()).await.unwrap();
+  root.validate_strict().unwrap();
+
+  // 2. Pending fiber with missing required Inject dependency.
+  let f_pending = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_static_name("pending-svc-user").require_name("val.missing_dep")).unwrap();
+  let pending_err = root.validate_strict().unwrap_err();
+  assert!(matches!(pending_err, CoreError::ValidationFailed(ref lines) if lines.iter().any(|l| l.contains("pending-svc-user") && l.contains("val.missing_dep"))));
+  let pending_rep = root.validate(ValidationOptions::strict());
+  assert!(pending_rep.issues.iter().any(|i| matches!(i, ValidationIssue::PendingFiber { fiber_name, missing, .. } if fiber_name == "pending-svc-user" && missing == &["val.missing_dep"])));
+  assert!(
+    pending_rep
+      .issues
+      .iter()
+      .any(|i| matches!(i, ValidationIssue::MissingRequiredDependency { fiber_name, service_name, .. } if fiber_name == "pending-svc-user" && service_name == "val.missing_dep"))
+  );
+  assert!(root.validate(ValidationOptions::strict().with_pending(false)).is_ok());
+  f_pending.dispose().await.unwrap();
+
+  // 3. Failed fiber.
+  let f_failed = root.use_component(Component::new(|_| Err(CoreError::custom("boom startup"))).with_static_name("failing-comp")).unwrap();
+  root.flush().await;
+  let failed_err = root.validate_strict().unwrap_err();
+  assert!(matches!(failed_err, CoreError::ValidationFailed(ref lines) if lines.iter().any(|l| l.contains("failing-comp") && l.contains("boom startup"))));
+  assert!(root.validate(ValidationOptions::strict().with_failed(false)).is_ok());
+  f_failed.dispose().await.unwrap();
+
+  // 4. Dangling alias (missing target).
+  let d_alias = root.provide_named_alias("val.dangling", "val.nonexistent_target").unwrap();
+  let alias_rep = root.validate(ValidationOptions::strict());
+  assert!(
+    alias_rep.issues.iter().any(|i| matches!(i, ValidationIssue::DanglingAlias { alias, target, hop_limit_exceeded: false, .. } if alias == "val.dangling" && target == "val.nonexistent_target"))
+  );
+  assert!(root.validate(ValidationOptions::strict().with_dangling_aliases(false)).is_ok());
+  d_alias.dispose().await.unwrap();
+
+  // 5. Captive scoped dependencies: root-mounted direct, via alias, AsyncScoped, and singleton provider in child scope.
+  let d_scoped_alias = root.provide_named_alias("val.scoped_alias", ScopedDb::NAME).unwrap();
+  let f_root_captive =
+    root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_static_name("root-captive").require::<ScopedDb>().require_name("val.scoped_alias").require::<AsyncScopedDb>()).unwrap();
+  f_root_captive.await_active().await.unwrap();
+
+  let f_singleton_captive = child_scope
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(SingletonOut))?;
+        Ok(EffectOutput::None)
+      })
+      .with_static_name("singleton-in-scope")
+      .require::<ScopedDb>(),
+    )
+    .unwrap();
+  f_singleton_captive.await_active().await.unwrap();
+
+  let captive_rep = root.validate(ValidationOptions::strict());
+  assert!(!captive_rep.is_ok());
+  assert!(captive_rep.issues.iter().any(|i| matches!(i, ValidationIssue::CaptiveScopedDependency { fiber_name, service_name, target_service, .. } if fiber_name == "root-captive" && service_name == ScopedDb::NAME && target_service == ScopedDb::NAME)));
+  assert!(captive_rep.issues.iter().any(|i| matches!(i, ValidationIssue::CaptiveScopedDependency { fiber_name, service_name, target_service, .. } if fiber_name == "root-captive" && service_name == "val.scoped_alias" && target_service == ScopedDb::NAME)));
+  assert!(captive_rep.issues.iter().any(|i| matches!(i, ValidationIssue::CaptiveScopedDependency { fiber_name, service_name, target_service, .. } if fiber_name == "root-captive" && service_name == AsyncScopedDb::NAME && target_service == AsyncScopedDb::NAME)));
+  assert!(
+    captive_rep
+      .issues
+      .iter()
+      .any(|i| matches!(i, ValidationIssue::CaptiveScopedDependency { fiber_name, target_service, .. } if fiber_name == "singleton-in-scope" && target_service == ScopedDb::NAME))
+  );
+  assert!(!captive_rep.issues.iter().any(|i| matches!(i, ValidationIssue::CaptiveScopedDependency { fiber_name, .. } if fiber_name == "scoped-consumer")));
+  assert!(root.validate(ValidationOptions::strict().with_captive_scopes(false)).is_ok());
+  assert!(root.validate(ValidationOptions::none()).is_ok());
+
+  // 6. Serialization roundtrip for ValidationOptions and ValidationReport.
+  let encoded = postcard::to_allocvec(&captive_rep).unwrap();
+  let decoded: ValidationReport = postcard::from_bytes(&encoded).unwrap();
+  assert_eq!(decoded, captive_rep);
+
+  f_singleton_captive.dispose().await.unwrap();
+  f_root_captive.dispose().await.unwrap();
+  d_scoped_alias.dispose().await.unwrap();
+  root.flush_and_validate(ValidationOptions::strict()).await.unwrap();
+}

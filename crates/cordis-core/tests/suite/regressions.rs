@@ -1476,3 +1476,175 @@ fn wave2_inject_filter_keys_and_component_with_provide_dedup() {
   let comp = Component::new(|_| Ok(EffectOutput::None)).with_provide(["b", "a", "b", "c", "a"]);
   assert_eq!(comp.provide_deps(), &["b".to_owned(), "a".to_owned(), "c".to_owned()]);
 }
+
+#[tokio::test]
+async fn effect_entry_async_scope_store_priority_and_rollback_wakeup() {
+  let root = Context::new();
+  let async_disposed = Arc::new(AtomicUsize::new(0));
+  let ad = Arc::clone(&async_disposed);
+  let _scoped_prov = root
+    .provide_scoped::<ScopedTrackerSvc, _>(move |exec_ctx| {
+      let ad = Arc::clone(&ad);
+      exec_ctx.effect(
+        move || {
+          Ok(EffectOutput::async_fn(move || async move {
+            tokio::task::yield_now().await;
+            ad.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        None,
+      )?;
+      Ok(Arc::new(ScopedTrackerSvc))
+    })
+    .unwrap();
+
+  // Case 1: Fiber has both a failing sibling sync disposer AND an async ScopeStore child.
+  // Disposing the fiber must fall back to async disposal and run the async ScopeStore cleanup.
+  let f1 = root
+    .use_component(Component::new(|ctx| {
+      let scope = ctx.with_child_scope();
+      let _ = scope.service::<ScopedTrackerSvc>()?;
+      ctx.on_dispose(|| Err(CoreError::custom("sibling sync err")))?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  f1.await_active().await.unwrap();
+  f1.dispose().await.unwrap();
+  assert_eq!(async_disposed.load(Ordering::SeqCst), 1, "async ScopeStore must run even when sibling sync disposer errors");
+
+  // Case 2: Child scope with async disposer racing dispose_sync vs dispose().await across threads.
+  for _ in 0..40 {
+    let scope = root.with_child_scope();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let start = Arc::new(Barrier::new(3));
+
+    let s_attach = scope.clone();
+    let r_attach = Arc::clone(&ran);
+    let b_attach = Arc::clone(&start);
+    let t_attach = std::thread::spawn(move || {
+      b_attach.wait();
+      let _ = s_attach.effect(
+        move || {
+          Ok(EffectOutput::async_fn(move || async move {
+            tokio::task::yield_now().await;
+            r_attach.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        None,
+      );
+    });
+
+    let s_sync = scope.clone();
+    let b_sync = Arc::clone(&start);
+    let t_sync = std::thread::spawn(move || {
+      b_sync.wait();
+      let _ = s_sync.dispose_scope_sync();
+    });
+
+    let s_async = scope.clone();
+    start.wait();
+    s_async.dispose_scope().await.unwrap();
+    t_attach.join().unwrap();
+    t_sync.join().unwrap();
+
+    // If the async disposer was attached before disposal committed, it must have run once.
+    // Either way, calling dispose_scope again must be idempotent and never run it twice.
+    scope.dispose_scope().await.unwrap();
+    assert!(ran.load(Ordering::SeqCst) <= 1, "async scope disposer must never run more than once");
+    assert!(scope.is_scope_disposed());
+  }
+
+  // Case 3: Concurrent Disposable::dispose().await racing with sync rollback on a fiber effect.
+  let f2 = root
+    .use_component(Component::new(|ctx| {
+      let scope = ctx.with_child_scope();
+      let _ = scope.service::<ScopedTrackerSvc>()?;
+      let d_fail = ctx.on_dispose(|| Err(CoreError::custom("root sync fail")))?;
+      Ok(EffectOutput::children(vec![d_fail]))
+    }))
+    .unwrap();
+  f2.await_active().await.unwrap();
+  f2.dispose().await.unwrap();
+  assert_eq!(async_disposed.load(Ordering::SeqCst), 2, "restored async ScopeStore must be disposed when sibling/root sync disposer errors");
+}
+
+#[tokio::test]
+async fn scope_store_three_state_concurrent_sync_and_async_disposal_never_leaks() {
+  let root = Context::new();
+  for _ in 0..50 {
+    let scope = root.with_child_scope();
+    let cleaned = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&cleaned);
+    let _disp = scope
+      .effect(
+        move || {
+          Ok(EffectOutput::async_fn(move || async move {
+            tokio::task::yield_now().await;
+            c.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        None,
+      )
+      .unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let s1 = scope.clone();
+    let b1 = Arc::clone(&barrier);
+    let sync_handle = std::thread::spawn(move || {
+      b1.wait();
+      s1.dispose_scope_sync()
+    });
+
+    barrier.wait();
+    scope.dispose_scope().await.unwrap();
+    let sync_res = sync_handle.join().unwrap();
+    assert!(matches!(sync_res, Ok(()) | Err(CoreError::AsyncDisposalRequired)));
+    assert_eq!(cleaned.load(Ordering::SeqCst), 1, "async disposable in ScopeStore must run exactly once");
+  }
+}
+
+#[tokio::test]
+async fn inject_retain_preserves_order_required_count_and_metadata() {
+  struct RetainMetaSvc;
+  impl Service for RetainMetaSvc {
+    const NAME: &'static str = "retain.meta";
+    type Metadata = u32;
+  }
+
+  let mut inj = cordis_core::Inject::empty().require_meta::<RetainMetaSvc>(77).with_name("retain.req").optional_name("retain.opt").optional_name("retain.drop");
+  inj.retain(|k| k != "retain.drop");
+  assert!(inj.contains("retain.meta"));
+  assert!(inj.contains("retain.req"));
+  assert!(inj.contains("retain.opt"));
+  assert!(!inj.contains("retain.drop"));
+  assert_eq!(inj.iter().collect::<Vec<_>>(), vec![("retain.meta", true), ("retain.opt", false), ("retain.req", true)]);
+
+  // Verify metadata is preserved on retained entry when used in a real component.
+  let root = Context::new();
+  root.provide(Arc::new(RetainMetaSvc)).unwrap();
+  root.provide_named("retain.req", Arc::new(1u32)).unwrap();
+  let observed_meta = Arc::new(AtomicUsize::new(0));
+  let om = Arc::clone(&observed_meta);
+  let f1 = root
+    .use_component(
+      Component::new(move |ctx| {
+        let svc = ctx.service::<RetainMetaSvc>()?;
+        om.store(svc.resolve_intercept() as usize, Ordering::SeqCst);
+        Ok(EffectOutput::None)
+      })
+      .with_inject(inj.clone()),
+    )
+    .unwrap();
+  f1.await_active().await.unwrap();
+  assert_eq!(observed_meta.load(Ordering::SeqCst), 77, "Inject::retain must preserve service metadata");
+
+  // Retaining only optional keys updates required_count to 0 so component activates without missing providers.
+  inj.retain(|k| k == "retain.opt");
+  assert_eq!(inj.iter().collect::<Vec<_>>(), vec![("retain.opt", false)]);
+  let f2 = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_inject(inj)).unwrap();
+  f2.await_active().await.unwrap();
+  assert_eq!(f2.state(), FiberState::Active);
+}
