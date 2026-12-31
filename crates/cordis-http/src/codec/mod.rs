@@ -57,34 +57,29 @@ impl DecompressWork {
   }
 
   fn run_batch(&mut self, input: &[u8], eof: bool) -> Result<Bytes, HttpError> {
-    if !eof {
-      for (i, (dec, b)) in self.layers.iter_mut().enumerate() {
-        let inp = if i == 0 {
-          self.work_a.clear();
-          input
-        } else {
-          std::mem::swap(&mut self.work_a, &mut self.work_b);
-          self.work_a.clear();
-          self.work_b.as_slice()
-        };
-        if !inp.is_empty() {
-          dec.push_into(inp, b, &mut self.work_a, &mut self.scratch, None)?;
-        }
+    fn push_layer(idx: usize, input: &[u8], dec: &mut StreamDecoder, b: &mut Budget, work_a: &mut Vec<u8>, work_b: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<(), HttpError> {
+      let inp = if idx == 0 {
+        work_a.clear();
+        input
+      } else {
+        std::mem::swap(work_a, work_b);
+        work_a.clear();
+        work_b.as_slice()
+      };
+      if !inp.is_empty() {
+        dec.push_into(inp, b, work_a, scratch, None)?;
+      }
+      Ok(())
+    }
+    let Self { layers, work_a, work_b, scratch, .. } = self;
+    if eof {
+      for (i, (mut dec, mut b)) in std::mem::take(layers).into_iter().enumerate() {
+        push_layer(i, input, &mut dec, &mut b, work_a, work_b, scratch)?;
+        dec.finish_into(&mut b, work_a, scratch)?;
       }
     } else {
-      for (i, (mut dec, mut b)) in std::mem::take(&mut self.layers).into_iter().enumerate() {
-        let inp = if i == 0 {
-          self.work_a.clear();
-          input
-        } else {
-          std::mem::swap(&mut self.work_a, &mut self.work_b);
-          self.work_a.clear();
-          self.work_b.as_slice()
-        };
-        if !inp.is_empty() {
-          dec.push_into(inp, &mut b, &mut self.work_a, &mut self.scratch, None)?;
-        }
-        dec.finish_into(&mut b, &mut self.work_a, &mut self.scratch)?;
+      for (i, (dec, b)) in layers.iter_mut().enumerate() {
+        push_layer(i, input, dec, b, work_a, work_b, scratch)?;
       }
     }
     Ok(self.finish_slab())

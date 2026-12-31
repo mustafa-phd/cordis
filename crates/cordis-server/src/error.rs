@@ -21,6 +21,7 @@ pub fn default_status_message(status: u16) -> &'static str {
       (413, "Payload Too Large"),
       (415, "Unsupported Media Type"),
       (416, "Range Not Satisfiable"),
+      (422, "Unprocessable Entity"),
       (429, "Too Many Requests"),
       (431, "Request Header Fields Too Large"),
       (500, "Internal Server Error"),

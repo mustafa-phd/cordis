@@ -442,10 +442,10 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for SocksProxyConnector {
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
     let target = self.resolve_target(&req)?;
     let io = self.base.connect_tcp(ctx.st().clone()).await?.seal();
-    match self.scheme {
-      ProxyScheme::Socks5 | ProxyScheme::Socks5h => self.handshake_socks5(&io, target).await?,
-      ProxyScheme::Socks4 | ProxyScheme::Socks4a => self.handshake_socks4(&io, target).await?,
-      _ => return Err(typed_conn_err(io::ErrorKind::InvalidInput, HttpErrorCode::ConfigError, "non-SOCKS scheme passed to SocksProxyConnector")),
+    if matches!(self.scheme, ProxyScheme::Socks5 | ProxyScheme::Socks5h) {
+      self.handshake_socks5(&io, target).await?;
+    } else {
+      self.handshake_socks4(&io, target).await?;
     }
     Ok(io)
   }

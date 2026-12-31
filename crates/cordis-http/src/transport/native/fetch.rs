@@ -45,9 +45,7 @@ async fn race_body_cancel<T>(
 }
 
 async fn run_with_timeout_and_abort<F: Future<Output = T>, T>(fut: F, to_spec: Option<(Duration, u64)>, sig: Option<&AbortSignal>, m: &str, u: &str) -> Result<T, HttpError> {
-  let timed = async { if let Some((dur, ms)) = to_spec { timeout(dur, fut).await.map_err(|_| HttpError::timeout(m, u, ms)) } else { Ok(fut.await) } };
-  let Some(s) = sig else { return timed.await };
-  crate::select_either(timed, s.aborted_with_reason()).await.unwrap_or_else(|r| Err(HttpError::aborted(r)))
+  super::race_timeout_and_abort(fut, to_spec, sig, m, u, timeout).await
 }
 
 pub(super) async fn execute_fetch(
@@ -153,7 +151,7 @@ pub(super) async fn execute_fetch(
     let wants_close = init.keep_alive == Some(false) || init.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
     let (eff_idle_ms, eff_max_idle) = (init.pool_idle_timeout.unwrap_or_else(|| duration_to_ms(env.pool_idle_timeout)), init.pool_max_idle_per_host.unwrap_or(env.pool_max_idle_per_host));
     let force_close = has_req_trailers || (init.block_private_ips && env.pin_ttl.is_zero()) || eff_idle_ms == 0 || eff_max_idle == 0;
-    let no_ka = has_req_trailers || wants_close || force_close || (init.proxy.as_ref().is_some_and(|p| !p.is_socks()) && !is_https && !init.body.is_replayable());
+    let no_ka = wants_close || force_close || (init.proxy.as_ref().is_some_and(|p| !p.is_socks()) && !is_https && !init.body.is_replayable());
     let (idle_secs, max_idle_per_host) = if no_ka { (0, 0) } else { (eff_idle_ms.div_ceil(1000).clamp(1, u16::MAX as u64) as u16, eff_max_idle) };
     let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
     let key_tls = if init.proxy.as_ref().is_some_and(|p| !is_https && !p.is_https()) { None } else { tls_digest };

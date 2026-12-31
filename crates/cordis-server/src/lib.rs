@@ -66,6 +66,80 @@ pub(crate) fn downcast_arc<T: Send + Sync + 'static>(map: &HashMap<TypeId, Arc<d
   map.get(&TypeId::of::<T>()).and_then(|v| Arc::clone(v).downcast::<T>().ok())
 }
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum InlineBuf<T, const N: usize> {
+  Inline([T; N], usize),
+  Heap(Vec<T>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T, const N: usize> InlineBuf<T, N> {
+  #[inline]
+  pub(crate) const fn new(init: T) -> Self
+  where
+    T: Copy,
+  {
+    Self::Inline([init; N], 0)
+  }
+
+  #[inline]
+  pub(crate) const fn new_none<U>() -> InlineBuf<Option<U>, N> {
+    InlineBuf::Inline([const { None }; N], 0)
+  }
+
+  #[inline]
+  pub(crate) fn len(&self) -> usize {
+    match self {
+      Self::Inline(_, n) => *n,
+      Self::Heap(v) => v.len(),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn push(&mut self, val: T)
+  where
+    T: Default,
+  {
+    match self {
+      Self::Inline(buf, n) if *n < buf.len() => {
+        buf[*n] = val;
+        *n += 1;
+      }
+      Self::Inline(buf, n) => {
+        let mut v = Vec::with_capacity(N.saturating_mul(2).max(1));
+        v.extend(buf[..*n].iter_mut().map(std::mem::take));
+        v.push(val);
+        *self = Self::Heap(v);
+      }
+      Self::Heap(v) => v.push(val),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn truncate(&mut self, n: usize) {
+    match self {
+      Self::Inline(_, len) => *len = n.min(*len),
+      Self::Heap(v) => v.truncate(n),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn clear(&mut self) {
+    match self {
+      Self::Inline(_, len) => *len = 0,
+      Self::Heap(v) => v.clear(),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn as_slice(&self) -> &[T] {
+    match self {
+      Self::Inline(buf, n) => &buf[..*n],
+      Self::Heap(v) => v,
+    }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn fmt_stack<const N: usize>(val: impl std::fmt::Display, buf: &mut [u8; N]) -> &[u8] {
   use std::io::Write;
   let mut cur = std::io::Cursor::new(&mut buf[..]);

@@ -9,58 +9,31 @@ pub(super) type RouteMap<K, V> = HashMap<K, V, FastBuildHasher>;
 pub(super) type MatchedEntry<'a, E> = (u64, &'a E, Option<MatchedParams>);
 pub(super) const MAX_OPTIONAL_PARAMS: usize = 4;
 
-pub(super) enum CapBuf<'a> {
-  Inline([&'a str; 8], usize),
-  Heap(Vec<&'a str>),
-}
+pub(super) struct CapBuf<'a>(crate::InlineBuf<&'a str, 8>);
 impl<'a> CapBuf<'a> {
   #[inline]
   pub(super) const fn new() -> Self {
-    Self::Inline([""; 8], 0)
+    Self(crate::InlineBuf::new(""))
   }
   #[inline]
   fn len(&self) -> usize {
-    match self {
-      Self::Inline(_, n) => *n,
-      Self::Heap(v) => v.len(),
-    }
+    self.0.len()
   }
   #[inline]
   fn push(&mut self, s: &'a str) {
-    match self {
-      Self::Inline(buf, n) if *n < buf.len() => {
-        buf[*n] = s;
-        *n += 1;
-      }
-      Self::Inline(buf, n) => {
-        let mut v = Vec::with_capacity(16);
-        v.extend_from_slice(&buf[..*n]);
-        v.push(s);
-        *self = Self::Heap(v);
-      }
-      Self::Heap(v) => v.push(s),
-    }
+    self.0.push(s);
   }
   #[inline]
   fn truncate(&mut self, n: usize) {
-    match self {
-      Self::Inline(_, len) => *len = n.min(*len),
-      Self::Heap(v) => v.truncate(n),
-    }
+    self.0.truncate(n);
   }
   #[inline]
   pub(super) fn clear(&mut self) {
-    match self {
-      Self::Inline(_, len) => *len = 0,
-      Self::Heap(v) => v.clear(),
-    }
+    self.0.clear();
   }
   #[inline]
   fn as_slice(&self) -> &[&'a str] {
-    match self {
-      Self::Inline(buf, n) => &buf[..*n],
-      Self::Heap(v) => v,
-    }
+    self.0.as_slice()
   }
 }
 pub(super) const M_GET: u16 = 1 << 0;
@@ -196,6 +169,37 @@ pub(super) struct ExactPathEntry<E> {
   pub(super) bits: MaskCounts,
   pub(super) routes: Vec<CompiledRoute<E>>,
 }
+trait CapSink<'a> {
+  fn save(&self) -> usize;
+  fn push(&mut self, s: &'a str);
+  fn restore(&mut self, saved: usize);
+}
+impl<'a> CapSink<'a> for CapBuf<'a> {
+  #[inline(always)]
+  fn save(&self) -> usize {
+    self.len()
+  }
+  #[inline(always)]
+  fn push(&mut self, s: &'a str) {
+    CapBuf::push(self, s);
+  }
+  #[inline(always)]
+  fn restore(&mut self, saved: usize) {
+    self.truncate(saved);
+  }
+}
+struct NoCap;
+impl<'a> CapSink<'a> for NoCap {
+  #[inline(always)]
+  fn save(&self) -> usize {
+    0
+  }
+  #[inline(always)]
+  fn push(&mut self, _s: &'a str) {}
+  #[inline(always)]
+  fn restore(&mut self, _saved: usize) {}
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct InlineMatcher {
   prefix: Box<str>,
@@ -207,10 +211,10 @@ impl InlineMatcher {
   fn new(prefix: Box<str>, seps: Box<[Box<str>]>, suffix: Box<str>) -> Self {
     Self { min_len: prefix.len() + suffix.len() + seps.iter().map(|s| s.len()).sum::<usize>() + seps.len() + 1, prefix, seps, suffix }
   }
-  #[inline]
-  fn match_seg<'a>(&self, seg: &'a str, cap: &mut CapBuf<'a>) -> bool {
+  #[inline(always)]
+  fn match_with<'a>(&self, seg: &'a str, cap: &mut impl CapSink<'a>) -> bool {
     let Some(mut rest) = (seg.len() >= self.min_len).then(|| seg.strip_prefix(self.prefix.as_ref()).and_then(|r| r.strip_suffix(self.suffix.as_ref()))).flatten() else { return false };
-    let saved = cap.len();
+    let saved = cap.save();
     for sep in &self.seps {
       let fl = rest.as_bytes().first().map_or(0, |&b| if b < 0x80 { 1 } else { rest.chars().next().map_or(0, char::len_utf8) });
       let rel = (fl > 0)
@@ -220,34 +224,26 @@ impl InlineMatcher {
         })
         .flatten();
       let Some(rel) = rel else {
-        cap.truncate(saved);
+        cap.restore(saved);
         return false;
       };
       cap.push(&rest[..fl + rel]);
       rest = &rest[fl + rel + sep.len()..];
     }
     bail_if!(rest.is_empty(), {
-      cap.truncate(saved);
+      cap.restore(saved);
       false
     });
     cap.push(rest);
     true
   }
   #[inline]
+  fn match_seg<'a>(&self, seg: &'a str, cap: &mut CapBuf<'a>) -> bool {
+    self.match_with(seg, cap)
+  }
+  #[inline]
   fn matches_no_cap(&self, seg: &str) -> bool {
-    let Some(mut rest) = (seg.len() >= self.min_len).then(|| seg.strip_prefix(self.prefix.as_ref()).and_then(|r| r.strip_suffix(self.suffix.as_ref()))).flatten() else { return false };
-    for sep in &self.seps {
-      let fl = rest.as_bytes().first().map_or(0, |&b| if b < 0x80 { 1 } else { rest.chars().next().map_or(0, char::len_utf8) });
-      let rel = (fl > 0)
-        .then(|| match sep.as_bytes() {
-          [b] => find_byte(&rest.as_bytes()[fl..], *b),
-          _ => rest[fl..].find(sep.as_ref()),
-        })
-        .flatten();
-      let Some(rel) = rel else { return false };
-      rest = &rest[fl + rel + sep.len()..];
-    }
-    !rest.is_empty()
+    self.match_with(seg, &mut NoCap)
   }
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -419,13 +415,147 @@ impl<E: Clone> CompiledNode<E> {
     }
   }
 }
+trait RadixVisitor<'a, 's, E> {
+  const CAPTURES: bool;
+  fn enter(&mut self, node: &'s CompiledNode<E>, path: &'a str) -> bool;
+  fn child_captures(&self, child: &CompiledNode<E>) -> bool;
+  fn on_end(&mut self, node: &'s CompiledNode<E>, slice: &[&'a str]);
+  fn on_wc(&mut self, node: &'s CompiledNode<E>, slice: &[&'a str], path: &'a str);
+  fn on_non_cap_inline(&mut self, matcher: &InlineMatcher, h: &'a str, rest: &'a str, child: &'s CompiledNode<E>);
+  fn on_non_cap_param(&mut self, rest: &'a str, child: &'s CompiledNode<E>);
+}
+
+struct MatchVisitor<'b, F> {
+  mask: u16,
+  on_route: &'b mut F,
+}
+impl<'a, 's, E, F: FnMut(&'s CompiledRoute<E>, &[&'a str], Option<&'a str>)> RadixVisitor<'a, 's, E> for MatchVisitor<'_, F> {
+  const CAPTURES: bool = true;
+  #[inline(always)]
+  fn enter(&mut self, node: &'s CompiledNode<E>, _path: &'a str) -> bool {
+    (node.meta.mask & self.mask) != 0
+  }
+  #[inline(always)]
+  fn child_captures(&self, child: &CompiledNode<E>) -> bool {
+    (child.meta.mask & self.mask) != 0
+  }
+  #[inline(always)]
+  fn on_end(&mut self, node: &'s CompiledNode<E>, slice: &[&'a str]) {
+    node.ids.iter().for_each(|r| (self.on_route)(r, slice, None));
+    node.wc.iter().for_each(|r| (self.on_route)(r, slice, Some("")));
+  }
+  #[inline(always)]
+  fn on_wc(&mut self, node: &'s CompiledNode<E>, slice: &[&'a str], path: &'a str) {
+    node.wc.iter().for_each(|r| (self.on_route)(r, slice, Some(path)));
+  }
+  #[inline(always)]
+  fn on_non_cap_inline(&mut self, _matcher: &InlineMatcher, _h: &'a str, _rest: &'a str, _child: &'s CompiledNode<E>) {}
+  #[inline(always)]
+  fn on_non_cap_param(&mut self, _rest: &'a str, _child: &'s CompiledNode<E>) {}
+}
+
+struct OtherVisitor<'b>(&'b mut u16);
+impl<'a, 's, E> RadixVisitor<'a, 's, E> for OtherVisitor<'_> {
+  const CAPTURES: bool = false;
+  #[inline(always)]
+  fn enter(&mut self, node: &'s CompiledNode<E>, _path: &'a str) -> bool {
+    (node.meta.mask & !M_ALL) != 0
+  }
+  #[inline(always)]
+  fn child_captures(&self, _child: &CompiledNode<E>) -> bool {
+    false
+  }
+  #[inline(always)]
+  fn on_end(&mut self, node: &'s CompiledNode<E>, _slice: &[&'a str]) {
+    node.ids.iter().for_each(|r| *self.0 |= r.method_mask & !M_ALL);
+    node.wc.iter().for_each(|r| *self.0 |= r.method_mask & !M_ALL);
+  }
+  #[inline(always)]
+  fn on_wc(&mut self, node: &'s CompiledNode<E>, _slice: &[&'a str], _path: &'a str) {
+    node.wc.iter().for_each(|r| *self.0 |= r.method_mask & !M_ALL);
+  }
+  #[inline(always)]
+  fn on_non_cap_inline(&mut self, matcher: &InlineMatcher, h: &'a str, rest: &'a str, child: &'s CompiledNode<E>) {
+    if (child.meta.mask & !M_ALL) != 0 && matcher.matches_no_cap(h) {
+      child.visit_other_only(rest, self.0);
+    }
+  }
+  #[inline(always)]
+  fn on_non_cap_param(&mut self, rest: &'a str, child: &'s CompiledNode<E>) {
+    child.visit_other_only(rest, self.0);
+  }
+}
+
+struct LookupVisitor<'b, F> {
+  req_mask: u16,
+  other_mask: &'b mut u16,
+  has_hit: &'b mut bool,
+  on_route: &'b mut F,
+}
+impl<'a, 's, E, F: FnMut(&'s CompiledRoute<E>, &[&'a str], Option<&'a str>) -> bool> RadixVisitor<'a, 's, E> for LookupVisitor<'_, F> {
+  const CAPTURES: bool = true;
+  #[inline(always)]
+  fn enter(&mut self, node: &'s CompiledNode<E>, path: &'a str) -> bool {
+    if (node.meta.mask & self.req_mask) == 0 {
+      if !*self.has_hit {
+        node.visit_other_only(path, self.other_mask);
+      }
+      return false;
+    }
+    true
+  }
+  #[inline(always)]
+  fn child_captures(&self, child: &CompiledNode<E>) -> bool {
+    (child.meta.mask & self.req_mask) != 0
+  }
+  #[inline(always)]
+  fn on_end(&mut self, node: &'s CompiledNode<E>, slice: &[&'a str]) {
+    for r in &node.ids {
+      if (self.on_route)(r, slice, None) {
+        *self.has_hit = true;
+      } else {
+        *self.other_mask |= r.method_mask & !M_ALL;
+      }
+    }
+    for r in &node.wc {
+      if (self.on_route)(r, slice, Some("")) {
+        *self.has_hit = true;
+      } else {
+        *self.other_mask |= r.method_mask & !M_ALL;
+      }
+    }
+  }
+  #[inline(always)]
+  fn on_wc(&mut self, node: &'s CompiledNode<E>, slice: &[&'a str], path: &'a str) {
+    for r in &node.wc {
+      if (self.on_route)(r, slice, Some(path)) {
+        *self.has_hit = true;
+      } else {
+        *self.other_mask |= r.method_mask & !M_ALL;
+      }
+    }
+  }
+  #[inline(always)]
+  fn on_non_cap_inline(&mut self, matcher: &InlineMatcher, h: &'a str, rest: &'a str, child: &'s CompiledNode<E>) {
+    if !*self.has_hit && (child.meta.mask & !M_ALL) != 0 && matcher.matches_no_cap(h) {
+      child.visit_other_only(rest, self.other_mask);
+    }
+  }
+  #[inline(always)]
+  fn on_non_cap_param(&mut self, rest: &'a str, child: &'s CompiledNode<E>) {
+    if !*self.has_hit {
+      child.visit_other_only(rest, self.other_mask);
+    }
+  }
+}
+
 impl<E> CompiledNode<E> {
   #[inline]
-  pub(super) fn visit<'a, 's>(&'s self, mut path: &'a str, mask: u16, cap: &mut CapBuf<'a>, on_route: &mut impl FnMut(&'s CompiledRoute<E>, &[&'a str], Option<&'a str>)) {
-    let saved_len = cap.len();
+  fn visit_inner<'a, 's, V: RadixVisitor<'a, 's, E>>(&'s self, mut path: &'a str, cap: &mut CapBuf<'a>, v: &mut V) {
+    let saved_len = if V::CAPTURES { cap.len() } else { 0 };
     let mut node = self;
     loop {
-      if (node.meta.mask & mask) == 0 {
+      if !v.enter(node, path) {
         break;
       }
       if !node.meta.prefix.is_empty() {
@@ -433,120 +563,7 @@ impl<E> CompiledNode<E> {
         path = rest;
       }
       let Some((h, rest)) = next_seg(path) else {
-        let slice = cap.as_slice();
-        node.ids.iter().for_each(|r| on_route(r, slice, None));
-        node.wc.iter().for_each(|r| on_route(r, slice, Some("")));
-        break;
-      };
-      let (has_stat, has_inline, has_param, has_wc) = (!node.stat.is_empty(), !node.inline.is_empty(), node.param.is_some(), !node.wc.is_empty());
-      if !has_inline && !has_wc && (has_stat ^ has_param) {
-        let Some(c) = (if has_stat {
-          node.stat.get(h)
-        } else {
-          cap.push(h);
-          node.param.as_deref()
-        }) else {
-          break;
-        };
-        (node, path) = (c, rest);
-        continue;
-      }
-      if has_stat && let Some(c) = node.stat.get(h) {
-        c.visit(rest, mask, cap, on_route);
-      }
-      for (matcher, c) in node.inline.iter().filter(|(_, c)| (c.meta.mask & mask) != 0) {
-        let before = cap.len();
-        if matcher.match_seg(h, cap) {
-          c.visit(rest, mask, cap, on_route);
-          cap.truncate(before);
-        }
-      }
-      if let Some(ref c) = node.param {
-        let before = cap.len();
-        cap.push(h);
-        c.visit(rest, mask, cap, on_route);
-        cap.truncate(before);
-      }
-      if has_wc {
-        let slice = cap.as_slice();
-        node.wc.iter().for_each(|r| on_route(r, slice, Some(path)));
-      }
-      break;
-    }
-    cap.truncate(saved_len);
-  }
-  #[inline]
-  fn visit_other_only(&self, mut path: &str, other_mask: &mut u16) {
-    let mut node = self;
-    loop {
-      if (node.meta.mask & !M_ALL) == 0 {
-        break;
-      }
-      if !node.meta.prefix.is_empty() {
-        let Some(rest) = strip_prefix_seg(path, &node.meta.prefix) else { break };
-        path = rest;
-      }
-      let Some((h, rest)) = next_seg(path) else {
-        node.ids.iter().for_each(|r| *other_mask |= r.method_mask & !M_ALL);
-        node.wc.iter().for_each(|r| *other_mask |= r.method_mask & !M_ALL);
-        break;
-      };
-      let (has_stat, has_inline, has_param, has_wc) = (!node.stat.is_empty(), !node.inline.is_empty(), node.param.is_some(), !node.wc.is_empty());
-      if !has_inline && !has_wc && (has_stat ^ has_param) {
-        let Some(c) = (if has_stat { node.stat.get(h) } else { node.param.as_deref() }) else { break };
-        (node, path) = (c, rest);
-        continue;
-      }
-      if has_stat && let Some(c) = node.stat.get(h) {
-        c.visit_other_only(rest, other_mask);
-      }
-      for (matcher, c) in node.inline.iter().filter(|(_, c)| (c.meta.mask & !M_ALL) != 0) {
-        if matcher.matches_no_cap(h) {
-          c.visit_other_only(rest, other_mask);
-        }
-      }
-      if let Some(ref c) = node.param {
-        c.visit_other_only(rest, other_mask);
-      }
-      if has_wc {
-        node.wc.iter().for_each(|r| *other_mask |= r.method_mask & !M_ALL);
-      }
-      break;
-    }
-  }
-  #[inline]
-  pub(super) fn visit_lookup<'a, 's>(
-    &'s self, mut path: &'a str, req_mask: u16, cap: &mut CapBuf<'a>, other_mask: &mut u16, has_hit: &mut bool, on_route: &mut impl FnMut(&'s CompiledRoute<E>, &[&'a str], Option<&'a str>) -> bool,
-  ) {
-    let saved_len = cap.len();
-    let mut node = self;
-    loop {
-      if (node.meta.mask & req_mask) == 0 {
-        if !*has_hit {
-          node.visit_other_only(path, other_mask);
-        }
-        break;
-      }
-      if !node.meta.prefix.is_empty() {
-        let Some(rest) = strip_prefix_seg(path, &node.meta.prefix) else { break };
-        path = rest;
-      }
-      let Some((h, rest)) = next_seg(path) else {
-        let slice = cap.as_slice();
-        for r in &node.ids {
-          if on_route(r, slice, None) {
-            *has_hit = true;
-          } else {
-            *other_mask |= r.method_mask & !M_ALL;
-          }
-        }
-        for r in &node.wc {
-          if on_route(r, slice, Some("")) {
-            *has_hit = true;
-          } else {
-            *other_mask |= r.method_mask & !M_ALL;
-          }
-        }
+        v.on_end(node, if V::CAPTURES { cap.as_slice() } else { &[] });
         break;
       };
       let (has_stat, has_inline, has_param, has_wc) = (!node.stat.is_empty(), !node.inline.is_empty(), node.param.is_some(), !node.wc.is_empty());
@@ -555,7 +572,7 @@ impl<E> CompiledNode<E> {
           node.stat.get(h)
         } else {
           let c = node.param.as_deref();
-          if c.is_some_and(|n| (n.meta.mask & req_mask) != 0) {
+          if V::CAPTURES && c.is_some_and(|n| v.child_captures(n)) {
             cap.push(h);
           }
           c
@@ -566,42 +583,52 @@ impl<E> CompiledNode<E> {
         continue;
       }
       if has_stat && let Some(c) = node.stat.get(h) {
-        c.visit_lookup(rest, req_mask, cap, other_mask, has_hit, on_route);
+        c.visit_inner(rest, cap, v);
       }
       for (matcher, c) in &node.inline {
-        if (c.meta.mask & req_mask) != 0 {
+        if V::CAPTURES && v.child_captures(c) {
           let before = cap.len();
           if matcher.match_seg(h, cap) {
-            c.visit_lookup(rest, req_mask, cap, other_mask, has_hit, on_route);
+            c.visit_inner(rest, cap, v);
             cap.truncate(before);
           }
-        } else if !*has_hit && (c.meta.mask & !M_ALL) != 0 && matcher.matches_no_cap(h) {
-          c.visit_other_only(rest, other_mask);
+        } else {
+          v.on_non_cap_inline(matcher, h, rest, c);
         }
       }
       if let Some(ref c) = node.param {
-        if (c.meta.mask & req_mask) != 0 {
+        if V::CAPTURES && v.child_captures(c) {
           let before = cap.len();
           cap.push(h);
-          c.visit_lookup(rest, req_mask, cap, other_mask, has_hit, on_route);
+          c.visit_inner(rest, cap, v);
           cap.truncate(before);
-        } else if !*has_hit {
-          c.visit_other_only(rest, other_mask);
+        } else {
+          v.on_non_cap_param(rest, c);
         }
       }
       if has_wc {
-        let slice = cap.as_slice();
-        for r in &node.wc {
-          if on_route(r, slice, Some(path)) {
-            *has_hit = true;
-          } else {
-            *other_mask |= r.method_mask & !M_ALL;
-          }
-        }
+        v.on_wc(node, if V::CAPTURES { cap.as_slice() } else { &[] }, path);
       }
       break;
     }
-    cap.truncate(saved_len);
+    if V::CAPTURES {
+      cap.truncate(saved_len);
+    }
+  }
+  #[inline]
+  pub(super) fn visit<'a, 's>(&'s self, path: &'a str, mask: u16, cap: &mut CapBuf<'a>, on_route: &mut impl FnMut(&'s CompiledRoute<E>, &[&'a str], Option<&'a str>)) {
+    self.visit_inner(path, cap, &mut MatchVisitor { mask, on_route });
+  }
+  #[inline]
+  fn visit_other_only(&self, path: &str, other_mask: &mut u16) {
+    let mut cap = CapBuf::new();
+    self.visit_inner(path, &mut cap, &mut OtherVisitor(other_mask));
+  }
+  #[inline]
+  pub(super) fn visit_lookup<'a, 's>(
+    &'s self, path: &'a str, req_mask: u16, cap: &mut CapBuf<'a>, other_mask: &mut u16, has_hit: &mut bool, on_route: &mut impl FnMut(&'s CompiledRoute<E>, &[&'a str], Option<&'a str>) -> bool,
+  ) {
+    self.visit_inner(path, cap, &mut LookupVisitor { req_mask, other_mask, has_hit, on_route });
   }
 }
 pub trait UrlParam {
@@ -715,35 +742,16 @@ impl NamedRouteIndex {
   }
   pub(crate) fn url_for<I: IntoIterator<Item = P>, P: UrlParam>(&self, name: &str, params: I) -> Res<String> {
     let tmpl = self.by_name.get(name).ok_or_else(|| Self::unknown_route_err(name))?;
-    let mut inline: [Option<P>; 8] = [const { None }; 8];
-    let mut len = 0usize;
-    let mut spill = Vec::new();
+    let mut buf = crate::InlineBuf::<Option<P>, 8>::new_none();
     for p in params {
-      if spill.is_empty() && len < inline.len() {
-        inline[len] = Some(p);
-        len += 1;
-      } else {
-        if spill.is_empty() {
-          spill.reserve(12);
-          spill.extend(inline.iter_mut().take(len).filter_map(Option::take));
-        }
-        spill.push(p);
-      }
+      buf.push(Some(p));
     }
-    if spill.is_empty() {
-      render_route_template(tmpl, name, |key| {
-        inline[..len].iter().rev().find_map(|slot| {
-          let (k, v) = slot.as_ref()?.as_pair();
-          (k == key).then_some(v)
-        })
+    let slice = buf.as_slice();
+    render_route_template(tmpl, name, |key| {
+      slice.iter().rev().find_map(|slot| {
+        let (k, v) = slot.as_ref()?.as_pair();
+        (k == key).then_some(v)
       })
-    } else {
-      render_route_template(tmpl, name, |key| {
-        spill.iter().rev().find_map(|p| {
-          let (k, v) = p.as_pair();
-          (k == key).then_some(v)
-        })
-      })
-    }
+    })
   }
 }

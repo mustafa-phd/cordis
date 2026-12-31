@@ -307,7 +307,7 @@ pub(super) trait H1FramingHooks<T, B: WireBufs, E> {
   fn on_framing_error(&mut self, err: H1FramingError, tr: Option<T>, io: &mut B) -> Result<bool, E>;
 }
 
-fn scan_chunked_run<T>(phase: &mut H1Phase<T>, data: &[u8], max_head: usize) -> (usize, Option<H1FramingError>) {
+pub(super) fn scan_chunked_run<T>(phase: &mut H1Phase<T>, data: &[u8], max_head: usize) -> (usize, Option<H1FramingError>) {
   let mut pos = 0usize;
   while pos < data.len() {
     match phase {
@@ -385,6 +385,12 @@ pub(super) fn drive_h1_framing<T, B: WireBufs, E, H: H1FramingHooks<T, B, E>>(ph
       if consumed > 0 {
         continue;
       }
+      if matches!(phase, H1Phase::ChunkSize(_) | H1Phase::ChunkCrLf(_)) {
+        if !io.refill_cursor(cursor, refill_cap) {
+          return Ok(false);
+        }
+        continue;
+      }
     }
     if let H1Phase::Body { rem, .. } = phase {
       let cap = usize::try_from(*rem).unwrap_or(usize::MAX);
@@ -412,32 +418,6 @@ pub(super) fn drive_h1_framing<T, B: WireBufs, E, H: H1FramingHooks<T, B, E>>(ph
         HeadStep::NeedMore => true,
         HeadStep::Passthrough => return (io.flush_all(cursor), Ok(true)).1,
       },
-      H1Phase::ChunkSize(_) => match httparse::parse_chunk_size(cursor.as_slice()) {
-        Ok(Status::Complete((n, sz))) => {
-          io.emit_slice(&cursor.as_slice()[..n]);
-          cursor.consume(n);
-          if let Some(tr) = phase.take_chunked() {
-            *phase = if sz == 0 { H1Phase::ChunkTrailers(tr) } else { H1Phase::Body { rem: sz, chunked: Some(tr) } };
-          }
-          false
-        }
-        Ok(Status::Partial) if cursor.len() <= H::MAX_HEAD_BYTES => true,
-        _ => (err_kind = Some(H1FramingError::InvalidChunkSize), false).1,
-      },
-      H1Phase::ChunkCrLf(_) => {
-        if cursor.len() < 2 {
-          true
-        } else if &cursor.as_slice()[..2] != b"\r\n" {
-          (err_kind = Some(H1FramingError::InvalidChunkCrLf), false).1
-        } else {
-          io.emit_slice(b"\r\n");
-          cursor.consume(2);
-          if let Some(tr) = phase.take_chunked() {
-            *phase = H1Phase::ChunkSize(tr);
-          }
-          false
-        }
-      }
       H1Phase::ChunkTrailers(tr) => {
         let slice = cursor.as_slice();
         if let Some(lf) = memchr::memchr(b'\n', slice) {
@@ -458,7 +438,7 @@ pub(super) fn drive_h1_framing<T, B: WireBufs, E, H: H1FramingHooks<T, B, E>>(ph
           true
         }
       }
-      H1Phase::Body { .. } => false,
+      H1Phase::ChunkSize(_) | H1Phase::ChunkCrLf(_) | H1Phase::Body { .. } => false,
     };
     if let Some(err) = err_kind {
       let tr = phase.take_chunked();

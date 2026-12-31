@@ -19,7 +19,12 @@ pub(crate) fn trim_http_ows(s: &str) -> &str {
 }
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression")))]
 pub(crate) fn append_vary_accept_encoding(h: &mut Headers) {
-  let has = h.get_all_iter("vary").any(|v| v.split(',').any(|p| matches!(trim_http_ows(p), "*" | "Accept-Encoding" | "accept-encoding") || trim_http_ows(p).eq_ignore_ascii_case("accept-encoding")));
+  let has = h.get_all_iter("vary").any(|v| {
+    v.split(',').any(|p| {
+      let t = trim_http_ows(p);
+      t == "*" || t.eq_ignore_ascii_case("accept-encoding")
+    })
+  });
   (!has).then(|| h.append_sanitized("vary", "Accept-Encoding"));
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -27,6 +32,7 @@ pub(crate) fn append_vary_accept_encoding(h: &mut Headers) {
 pub(crate) fn sanitized_header_value(s: &str) -> Option<ntex::http::header::HeaderValue> {
   ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(s).as_bytes()).ok()
 }
+const MAX_HTTP_DATE_SECS: u64 = 253_402_300_799;
 pub fn format_http_date(s: u64) -> Option<String> {
   format_http_date_buf(s).and_then(|b| std::str::from_utf8(&b).ok().map(str::to_owned))
 }
@@ -34,32 +40,52 @@ fn mtime_to_system_time(mtime_ms: Option<i64>) -> Option<std::time::SystemTime> 
   mtime_ms.filter(|&m| m >= 0).and_then(|m| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs((m / 1000) as u64)))
 }
 
-pub(crate) fn format_http_date_buf(s: u64) -> Option<[u8; 29]> {
-  (s <= 253_402_300_799).then_some(())?;
-  thread_local! { static DATE_CACHE: std::cell::Cell<(u64, [u8; 29])> = const { std::cell::Cell::new((u64::MAX, [0u8; 29])) }; }
+struct DateCacheEntry {
+  ts: u64,
+  buf: [u8; 29],
+  #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+  hv: Option<ntex::http::header::HeaderValue>,
+}
+
+fn with_http_date_cache<R>(s: u64, f: impl FnOnce(&mut DateCacheEntry) -> R) -> Option<R> {
+  (s <= MAX_HTTP_DATE_SECS).then_some(())?;
+  thread_local! {
+    static DATE_CACHE: std::cell::RefCell<DateCacheEntry> = const {
+      std::cell::RefCell::new(DateCacheEntry {
+        ts: u64::MAX,
+        buf: [0u8; 29],
+        #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+        hv: None,
+      })
+    };
+  }
   DATE_CACHE.with(|c| {
-    let (ts, buf) = c.get();
-    bail_if!(ts == s, Some(buf));
-    let arr: [u8; 29] = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(s)).map(httpdate::fmt_http_date)?.as_bytes().try_into().ok()?;
-    c.set((s, arr));
-    Some(arr)
+    let mut g = c.borrow_mut();
+    if g.ts != s {
+      let arr: [u8; 29] = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(s)).map(httpdate::fmt_http_date)?.as_bytes().try_into().ok()?;
+      g.ts = s;
+      g.buf = arr;
+      #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+      {
+        g.hv = None;
+      }
+    }
+    Some(f(&mut g))
   })
+}
+
+pub(crate) fn format_http_date_buf(s: u64) -> Option<[u8; 29]> {
+  with_http_date_cache(s, |e| e.buf)
 }
 #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
 pub(crate) fn format_http_date_hv(s: u64) -> Option<ntex::http::header::HeaderValue> {
-  use ntex::http::header::HeaderValue;
-  (s <= 253_402_300_799).then_some(())?;
-  thread_local! { static DATE_HV_CACHE: std::cell::RefCell<(u64, HeaderValue)> = const { std::cell::RefCell::new((u64::MAX, HeaderValue::from_static(""))) }; }
-  DATE_HV_CACHE.with(|c| {
-    let mut g = c.borrow_mut();
-    if g.0 == s {
-      return Some(g.1.clone());
+  with_http_date_cache(s, |e| {
+    if e.hv.is_none() {
+      e.hv = ntex::http::header::HeaderValue::from_bytes(&e.buf).ok();
     }
-    let buf = format_http_date_buf(s)?;
-    let hv = HeaderValue::from_bytes(&buf).ok()?;
-    *g = (s, hv.clone());
-    Some(hv)
+    e.hv.clone()
   })
+  .flatten()
 }
 pub use cordis_http::decode_percent_lenient;
 macro_rules! get_hdr {

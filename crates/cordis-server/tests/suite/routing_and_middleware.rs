@@ -3668,10 +3668,18 @@ async fn ssr_csp_nonce_rejects_malformed_and_injection_values() {
   });
 
   for &(name, _) in &bad_nonces {
-    for path in [format!("/csp-buf/{name}"), format!("/csp-stream/{name}")] {
-      let r = send_get(&server, &path).await;
-      assert_eq!((r.status, r.header("content-security-policy").as_deref(), r.header("x-injected")), (200, Some("script-src 'none'; object-src 'none'; base-uri 'none'"), None), "path={path}");
-    }
+    let rb = send_get(&server, &format!("/csp-buf/{name}")).await;
+    assert_eq!(
+      (rb.status, rb.header("content-security-policy").as_deref(), rb.header("x-injected")),
+      (200, Some("script-src 'none'; object-src 'none'; base-uri 'none'"), None),
+      "path=/csp-buf/{name}"
+    );
+    let rs = send_get(&server, &format!("/csp-stream/{name}")).await;
+    assert_eq!(
+      (rs.status, rs.header("content-type").as_deref(), rs.header("x-content-type-options").as_deref(), rs.header("content-security-policy"), rs.header("x-injected"), rs.text().as_str()),
+      (500, Some("text/plain; charset=utf-8"), Some("nosniff"), None, None, "Internal Server Error"),
+      "path=/csp-stream/{name}"
+    );
   }
   let disabled = send_get(&server, "/csp-disabled").await;
   assert_eq!((disabled.status, disabled.header("content-security-policy"), disabled.header("x-injected")), (200, None, None));

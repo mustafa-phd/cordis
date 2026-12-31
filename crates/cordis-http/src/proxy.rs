@@ -118,11 +118,6 @@ impl ResolvedProxy {
     self.socks_auth.clone()
   }
 }
-impl Drop for ResolvedProxy {
-  fn drop(&mut self) {
-    <Self as Zeroize>::zeroize(self);
-  }
-}
 impl fmt::Debug for ResolvedProxy {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let has_auth = self.authorization.is_some() || self.socks_auth.is_some();

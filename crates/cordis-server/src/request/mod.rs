@@ -23,11 +23,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::AtomicBool;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 use std::sync::atomic::AtomicU8;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::{borrow::Cow, fmt::Display, str::FromStr};
 

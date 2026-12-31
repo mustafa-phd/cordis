@@ -620,7 +620,7 @@ http_test!(retry_after_clamping_overall_timeout_and_deterministic_zero_retries, 
     ("/ok", RequestConfig::default().method("BAD METHOD").retry(retry_cfg.clone()), HttpErrorCode::ConfigError, None, &[][..], None),
     (
       "/redirect-creds",
-      RequestConfig { redirect: RedirectMode::Error, ..RequestConfig::default().retry(retry_cfg.clone()) },
+      RequestConfig::default().retry(retry_cfg.clone()).redirect(RedirectMode::Error),
       HttpErrorCode::RedirectError,
       Some(1),
       &["redir_user", "redir_pass"][..],

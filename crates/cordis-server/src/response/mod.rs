@@ -2,6 +2,8 @@ mod body;
 pub(crate) mod file;
 mod into;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use body::ExactLengthStream;
 pub use body::{FinalizedBody, ResponseInfo, ResponseRef, ResponseTrailers};
 #[cfg(feature = "static-files")]
 pub use file::SendFileOptions;
@@ -508,9 +510,7 @@ impl Response {
   }
 
   pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> &Self {
-    if opts.nonce.as_deref().is_some_and(|n| !cordis_ssr::is_valid_csp_nonce(n)) {
-      opts.nonce = None;
-    } else if Self::resolve_ssr_nonce(&mut opts).is_err() {
+    if opts.nonce.as_deref().is_some_and(|n| !cordis_ssr::is_valid_csp_nonce(n)) || Self::resolve_ssr_nonce(&mut opts).is_err() {
       opts.response.seal();
       return self.finish_with(
         |d| {

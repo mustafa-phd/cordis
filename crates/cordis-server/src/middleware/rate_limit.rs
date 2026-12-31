@@ -93,13 +93,12 @@ impl<K: Eq + Hash + Clone> Shard<K> {
       self.head_exp = (h != NONE).then(|| if let Some(Slot::Occupied(e)) = self.slots.get(h as usize) { Some(e.exp) } else { None }).flatten();
     }
   }
-  fn finalize_window(&mut self, idx: u32, now: Instant, max: u64, exp: Instant, throttled: bool) -> RateLimitResult {
-    let (allowed, cnt) = (max > 0, u64::from(max > 0));
+  fn finalize_window(&mut self, idx: u32, now: Instant, max: std::num::NonZeroU64, exp: Instant, throttled: bool) -> RateLimitResult {
     self.push_list(usize::from(throttled), LINK_STATE, idx);
     let was_empty = self.lists[LIST_EXP].0 == NONE;
     self.push_list(LIST_EXP, LINK_EXP, idx);
     was_empty.then(|| self.head_exp = Some(exp));
-    RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
+    RateLimitResult { allowed: true, limit: max.get(), remaining: max.get() - 1, reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
   }
   fn push_list(&mut self, list_idx: usize, link: usize, idx: u32) {
     let tail = self.lists[list_idx].1;
@@ -143,20 +142,21 @@ impl<K: Eq + Hash + Clone> Shard<K> {
     popped
   }
   #[inline]
-  fn check<L: RateLimitLookup<K>>(&mut self, lookup: L, now: Instant, max: u64, win: Duration) -> RateLimitResult
+  fn check<L: RateLimitLookup<K>>(&mut self, lookup: L, now: Instant, max: std::num::NonZeroU64, win: Duration) -> RateLimitResult
   where
     K: Borrow<L::Key>,
   {
     self.head_exp.is_some_and(|e| now >= e).then(|| self.pop_expired(now, MAX_EXPIRED_POPS_PER_CHECK));
-    let (exp, cnt, throttled) = (now + win, u64::from(max > 0), u64::from(max > 0) >= max);
+    let (max_val, exp) = (max.get(), now + win);
+    let throttled = max_val == 1;
     if let Some(&idx) = self.map.get(lookup.as_lookup())
       && let Some(Slot::Occupied(e)) = self.slots.get_mut(idx as usize)
     {
       if now < e.exp {
-        let allowed = e.count < max;
+        let allowed = e.count < max_val;
         e.count += u64::from(allowed);
-        let res = RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(e.count), reset_secs: (e.exp - now).as_secs().max(1) };
-        if allowed && e.count == max && !e.throttled {
+        let res = RateLimitResult { allowed, limit: max_val, remaining: max_val.saturating_sub(e.count), reset_secs: (e.exp - now).as_secs().max(1) };
+        if allowed && e.count == max_val && !e.throttled {
           e.throttled = true;
           self.unlink_list(LIST_ACTIVE, LINK_STATE, idx);
           self.push_list(LIST_THROTTLED, LINK_STATE, idx);
@@ -165,12 +165,12 @@ impl<K: Eq + Hash + Clone> Shard<K> {
       }
       self.unlink_both(idx);
       if let Some(e) = self.entry_mut(idx) {
-        (e.count, e.exp, e.throttled) = (cnt, exp, throttled);
+        (e.count, e.exp, e.throttled) = (1, exp, throttled);
       }
       return self.finalize_window(idx, now, max, exp, throttled);
     }
     let key = lookup.into_owned_key();
-    let entry = Entry { count: cnt, exp, throttled, links: [(NONE, NONE); 2], key: key.clone() };
+    let entry = Entry { count: 1, exp, throttled, links: [(NONE, NONE); 2], key: key.clone() };
     let idx = if self.map.len() >= self.cap && self.pop_expired(now, 1) == 0 && (self.lists[LIST_ACTIVE].0 != NONE || self.lists[LIST_THROTTLED].0 != NONE) {
       let victim = if self.lists[LIST_ACTIVE].0 != NONE { self.lists[LIST_ACTIVE].0 } else { self.lists[LIST_THROTTLED].0 };
       self.unlink_both(victim);
@@ -239,11 +239,13 @@ impl<K: Eq + Hash + Clone> RateLimitStore<K> {
   where
     K: Borrow<L::Key>,
   {
-    bail_if!(self.max == 0, RateLimitResult { allowed: false, limit: 0, remaining: 0, reset_secs: self.window.as_secs().max(1) });
+    let Some(max) = std::num::NonZeroU64::new(self.max) else {
+      return RateLimitResult { allowed: false, limit: 0, remaining: 0, reset_secs: self.window.as_secs().max(1) };
+    };
     let mut hash = self.hasher.hash_one(key.as_lookup());
     hash = (hash ^ (hash >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
     hash ^= hash >> 33;
-    lock(&self.shards[(hash as usize) & (SHARDS - 1)]).check(key, now, self.max, self.window)
+    lock(&self.shards[(hash as usize) & (SHARDS - 1)]).check(key, now, max, self.window)
   }
   #[inline]
   pub fn check<L: RateLimitLookup<K>>(&self, key: L) -> RateLimitResult
