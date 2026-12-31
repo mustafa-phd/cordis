@@ -195,7 +195,6 @@ pub enum HttpError {
   Codec(GuestError),
   #[cfg(feature = "json")]
   Json(String),
-  UrlEncoded(String),
   Utf8(String),
   Wasi(ErrorCode),
   Transport(String),
@@ -224,7 +223,6 @@ impl HttpError {
       Self::RequestBodyTooLarge { .. } | Self::PayloadTooLarge => Response::payload_too_large("HTTP request body exceeds maximum allowed size"),
       Self::BodyTooLarge { limit, .. } if *limit > 0 => Response::bad_gateway(format!("upstream HTTP response body exceeds limit of {limit} bytes")),
       Self::BodyTooLarge { .. } => Response::bad_gateway("upstream HTTP response body exceeds maximum allowed size"),
-      Self::UrlEncoded(_) => Response::bad_request("invalid URL-encoded request data"),
       Self::Wasi(code) if code.is_timeout() => Response::gateway_timeout("upstream HTTP request timed out"),
       Self::Wasi(code) if code.is_policy_denied() => Response::forbidden("outbound HTTP request denied"),
       Self::Wasi(ErrorCode::ConfigurationError | ErrorCode::InternalError(_)) => Response::internal_error("internal HTTP request error"),
@@ -244,7 +242,6 @@ impl fmt::Display for HttpError {
       Self::Codec(e) => write!(f, "HTTP codec error: {e}"),
       #[cfg(feature = "json")]
       Self::Json(m) => write!(f, "HTTP JSON error: {m}"),
-      Self::UrlEncoded(m) => write!(f, "HTTP URL-encoded error: {m}"),
       Self::Utf8(m) => write!(f, "invalid UTF-8 in HTTP body: {m}"),
       Self::Wasi(code) => write!(f, "WASI HTTP error: {code}"),
       Self::Transport(m) => write!(f, "HTTP transport error: {m}"),

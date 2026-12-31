@@ -76,7 +76,7 @@ macro_rules! delegate_stream_handle {
 pub struct HttpResponseStream {
   handle: StreamHandle,
   status: u16,
-  headers: Vec<(String, String)>,
+  headers: HttpHeaders,
 }
 impl HttpResponseStream {
   delegate_stream_handle!();
@@ -85,7 +85,7 @@ impl HttpResponseStream {
     self.status
   }
   pub const fn from_stream_id(stream_id: u64) -> Self {
-    Self { handle: StreamHandle::new(stream_id), status: 0, headers: Vec::new() }
+    Self { handle: StreamHandle::new(stream_id), status: 0, headers: HttpHeaders::new() }
   }
   pub fn open(req: &HttpStreamOpenRequest) -> Result<Self, String> {
     stream_open(req).map(Self::from_open_response)
@@ -93,14 +93,14 @@ impl HttpResponseStream {
   pub fn from_open_response(resp: HttpStreamOpenResponse) -> Self {
     Self { handle: StreamHandle::new(resp.stream_id), status: resp.status, headers: resp.headers }
   }
-  pub fn headers(&self) -> &[(String, String)] {
+  pub fn headers(&self) -> &HttpHeaders {
     &self.headers
   }
   pub fn header(&self, name: &str) -> Option<&str> {
-    find_http_header(&self.headers, name)
+    self.headers.get(name)
   }
   pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-    http_header_values(&self.headers, name)
+    self.headers.values(name)
   }
   pub fn read(&mut self, max_bytes: Option<u32>) -> Result<HttpStreamReadResponse, String> {
     match stream_read_outcome(self.handle.ensure_open("response")?, max_bytes)? {

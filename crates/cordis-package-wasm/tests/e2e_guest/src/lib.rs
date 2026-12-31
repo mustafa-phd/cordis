@@ -147,12 +147,12 @@ impl CordisPlugin for E2eGuestPlugin {
         }
         static NEXT_DUPLEX_STREAM_ID: AtomicU64 = AtomicU64::new(1);
         let upload_id = cordis_package_sdk::rpc::server::register_inbound_streaming_route_handler("POST", "/stream-upload", "e2e_stream_upload", |req| {
-          let (sid, header) = (req.body_stream_id, |name: &str| cordis_package_sdk::services::http::find_http_header(&req.headers, name));
-          if header("x-reject") == Some("1") {
+          let sid = req.body_stream_id;
+          if req.header("x-reject") == Some("1") {
             let _ = cordis_package_sdk::rpc::server::request_body_close(sid);
             return Ok(HttpResponseEnvelope::text("unauthorized").status(401));
           }
-          if header("x-gate") == Some("1")
+          if req.header("x-gate") == Some("1")
             && let Err(err) = call_raw("stream_gate", "pause", &sid.to_le_bytes())
           {
             let _ = cordis_package_sdk::rpc::server::request_body_close(sid);
@@ -208,7 +208,7 @@ impl CordisPlugin for E2eGuestPlugin {
         let duplex_id = cordis_package_sdk::rpc::server::register_duplex_streaming_route_handler("POST", "/duplex-echo", "e2e_duplex_echo", |req| {
           let stream_id = NEXT_DUPLEX_STREAM_ID.fetch_add(1, Ordering::Relaxed);
           DUPLEX_STREAMS.with(|m| m.borrow_mut().insert(stream_id, req.body_stream_id));
-          Ok(HttpStreamRouteResponse { status: 200, status_text: String::new(), headers: Vec::new(), stream_id, initial_chunk: Vec::new(), eof: false })
+          Ok(HttpStreamRouteResponse { status: 200, status_text: String::new(), headers: cordis_package_sdk::http::HttpHeaders::new(), stream_id, initial_chunk: Vec::new(), eof: false })
         })?;
         encode(&vec![upload_id, duplex_id]).map_err(|e| e.to_string())
       }
@@ -334,7 +334,12 @@ fn exercise_all_sdk_rpc() -> Result<u32, String> {
   calls += 1;
   ensure(rpc::http::stream_close(s_open.stream_id)?, "http.stream_close mismatch")?;
   calls += 1;
-  let req_sid = rpc::http::stream_request_open(&HttpStreamRequestOpenRequest { method: "POST".into(), url: "https://api.example.test/up".into(), headers: Vec::new(), timeout_ms: Some(1_000) })?;
+  let req_sid = rpc::http::stream_request_open(&HttpStreamRequestOpenRequest {
+    method: "POST".into(),
+    url: "https://api.example.test/up".into(),
+    headers: cordis_package_sdk::http::HttpHeaders::new(),
+    timeout_ms: Some(1_000),
+  })?;
   ensure(req_sid == 202, "http.stream_request_open mismatch")?;
   calls += 1;
   let written = rpc::http::stream_write(req_sid, b"part1")?;

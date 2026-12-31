@@ -11,7 +11,7 @@ use cordis_package_sdk::__apply_trait_plugin;
 use cordis_package_sdk::prelude::*;
 use cordis_package_sdk::runtime::{dispatch_call, dispatch_event, run_disposers};
 use cordis_package_sdk::wasi_http::{
-  HttpHandler, HttpHeaders, Method, Request, Response, ResponseWriter, Router, StreamingHttpHandler, StreamingRequest, dispatch_handler, dispatch_streaming_handler, start_request_with_options,
+  HttpHandler, HttpHeaders, Method, Request, Response, ResponseWriter, StreamingHttpHandler, StreamingRequest, dispatch_handler, dispatch_streaming_handler, start_request_with_options,
 };
 
 fn bench(name: &str, iters: u32, f: impl FnMut()) -> f64 {
@@ -219,90 +219,7 @@ fn cordis_package_sdk_perf_suite() {
     }
   });
 
-  // 15. wasi_http::Request::query_param
-  let wasi_req = Request::get("/api/v1/search?sort=desc&filter=active&page=3&limit=25&cursor=tok_9981");
-  bench("wasi_http_query_param", 200_000, || {
-    let v = wasi_req.query_param(black_box("cursor")).expect("query_param");
-    black_box(v);
-  });
-
-  // 16. wasi_http::Router dispatch
-  let mut http_router = Router::new();
-  http_router
-    .get("/api/v1/users/:id/posts/{post_id}", |_req, params| Response::text(format!("{}:{}", params.get("id").unwrap_or(""), params.get("post_id").unwrap_or(""))))
-    .get("/static/*path", |_req, params| Response::text(params.get("path").unwrap_or("")));
-  bench("wasi_http_router_dispatch", 100_000, || {
-    let req = Request::get("/api/v1/users/42/posts/99?expand=true");
-    let resp = http_router.handle(black_box(req));
-    black_box(resp);
-  });
-  bench("wasi_http_router_wildcard_dispatch", 100_000, || {
-    let req = Request::get("/static/assets/js/app.min.js?v=2");
-    let resp = http_router.handle(black_box(req));
-    black_box(resp);
-  });
-
-  // 17. wasi_http::Router static route dispatch (4 vs 256 sibling routes)
-  let mut static_router_4 = Router::new();
-  for i in 0..4usize {
-    static_router_4.get(&format!("/api/v1/resource_{i:03}"), |_, _| Response::no_content());
-  }
-  let static_paths_4: Vec<String> = (0..4usize).map(|i| format!("/api/v1/resource_{i:03}")).collect();
-  let mut idx4 = 0usize;
-  bench("wasi_http_router_static_4", 200_000, || {
-    let req = Request::get(black_box(static_paths_4[idx4 & 3].as_str()));
-    idx4 = idx4.wrapping_add(1);
-    black_box(static_router_4.handle(black_box(req)));
-  });
-
-  let mut static_router_256 = Router::new();
-  for i in 0..256usize {
-    static_router_256.get(&format!("/api/v1/resource_{i:03}"), |_, _| Response::no_content());
-  }
-  let static_paths_256: Vec<String> = (0..256usize).map(|i| format!("/api/v1/resource_{i:03}")).collect();
-  let mut idx256 = 0usize;
-  bench("wasi_http_router_static_256", 200_000, || {
-    let req = Request::get(black_box(static_paths_256[idx256 & 255].as_str()));
-    idx256 = idx256.wrapping_add(1);
-    black_box(static_router_256.handle(black_box(req)));
-  });
-
-  // 18. wasi_http URL-encoded serialization & deserialization
-  #[derive(Debug, Clone, Serialize, Deserialize)]
-  struct FormPayload {
-    user_id: u64,
-    active: bool,
-    retries: i32,
-    score: f64,
-    tag: String,
-    cursor: Option<u32>,
-    skipped: Option<String>,
-  }
-  let form_payload = FormPayload { user_id: 9_876_543_210, active: true, retries: -42, score: 98.75, tag: String::from("alpha_beta"), cursor: Some(12345), skipped: None };
-  bench("wasi_http_urlencoded_ser_struct", 200_000, || {
-    let req = Request::post("/submit").body_form(black_box(&form_payload)).expect("body_form");
-    black_box(req);
-  });
-
-  let form_pairs_seq: Vec<(&str, i64)> = vec![("a", 1), ("b", -200), ("c", 300_000), ("d", 42), ("e", 9_999_999), ("f", 0)];
-  bench("wasi_http_urlencoded_ser_seq", 200_000, || {
-    let req = Request::post("/submit").body_form(black_box(&form_pairs_seq)).expect("body_form seq");
-    black_box(req);
-  });
-
-  let encoded_form_req = Request::post("/submit").body_form(&form_payload).expect("encode form");
-  bench("wasi_http_urlencoded_de_struct", 200_000, || {
-    let decoded: FormPayload = black_box(&encoded_form_req).form().expect("form decode");
-    black_box(decoded);
-  });
-
-  let query_req = Request::get("/search?user_id=9876543210&active=true&retries=-42&score=98.75&tag=alpha_beta&cursor=12345");
-  bench("wasi_http_urlencoded_de_query", 200_000, || {
-    let decoded: FormPayload = black_box(&query_req).query_as().expect("query_as decode");
-    black_box(decoded);
-  });
-
-  // 19. wasi_http header validation & dispatch hot paths
+  // 15. wasi_http header validation & dispatch hot paths
   struct MultiHeaderHandler;
   impl HttpHandler for MultiHeaderHandler {
     type Response = Response;

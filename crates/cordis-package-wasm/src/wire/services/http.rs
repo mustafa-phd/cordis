@@ -17,7 +17,7 @@ pub const MAX_HTTP_HEADER_NAME_BYTES: usize = 256;
 pub const MAX_HTTP_HEADER_VALUE_BYTES: usize = 8 * 1024;
 pub const MAX_HTTP_TOTAL_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_HTTP_METHOD_BYTES: usize = 64;
-const INLINE_HEADER_THRESHOLD: usize = 8;
+const INLINE_HEADER_THRESHOLD: usize = 32;
 #[inline]
 pub(crate) fn with_ascii_lower<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
   if !name.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -40,7 +40,7 @@ enum HttpHeadersStorage {
   Inline(Vec<(String, String)>),
   Indexed(BTreeMap<String, Vec<String>>),
 }
-/// `#![no_std]` HTTP header map that stays inline for small header sets (`<= 8`) and promotes to
+/// `#![no_std]` HTTP header map that stays inline for typical header sets (`<= 32`) and promotes to
 /// a case-insensitive `BTreeMap` index for larger sets, while serializing as a `(String, String)`
 /// sequence for full postcard wire compatibility.
 #[derive(Debug, Clone)]
@@ -87,9 +87,17 @@ impl HttpHeaders {
   pub const fn new() -> Self {
     Self { storage: HttpHeadersStorage::Inline(Vec::new()), len: 0 }
   }
-  pub fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
-    let mut out = Self::new();
-    for (k, v) in pairs {
+  pub fn with_capacity(capacity: usize) -> Self {
+    if capacity <= INLINE_HEADER_THRESHOLD {
+      Self { storage: HttpHeadersStorage::Inline(Vec::with_capacity(capacity)), len: 0 }
+    } else {
+      Self { storage: HttpHeadersStorage::Indexed(BTreeMap::new()), len: 0 }
+    }
+  }
+  pub fn from_pairs<K: Into<String>, V: Into<String>>(pairs: impl IntoIterator<Item = (K, V)>) -> Self {
+    let iter = pairs.into_iter();
+    let mut out = Self::with_capacity(iter.size_hint().0);
+    for (k, v) in iter {
       out.append(k, v);
     }
     out
@@ -110,24 +118,70 @@ impl HttpHeaders {
       return;
     }
     let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (k, v) in entries.drain(..) {
-      map.entry(if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k }).or_default().push(v);
+    for (mut k, v) in entries.drain(..) {
+      k.make_ascii_lowercase();
+      map.entry(k).or_default().push(v);
     }
     self.storage = HttpHeadersStorage::Indexed(map);
   }
   pub fn append(&mut self, name: impl Into<String>, value: impl Into<String>) {
     self.promote_if_needed();
-    let (name, value) = (name.into(), value.into());
+    let (mut name, value) = (name.into(), value.into());
     match &mut self.storage {
       HttpHeadersStorage::Inline(entries) => entries.push((name, value)),
-      HttpHeadersStorage::Indexed(map) => map.entry(if name.bytes().any(|b| b.is_ascii_uppercase()) { name.to_ascii_lowercase() } else { name }).or_default().push(value),
+      HttpHeadersStorage::Indexed(map) => {
+        name.make_ascii_lowercase();
+        map.entry(name).or_default().push(value);
+      }
     }
     self.len += 1;
   }
   pub fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
-    let name = name.into();
-    self.remove(&name);
-    self.append(name, value);
+    let (mut name, value) = (name.into(), value.into());
+    match &mut self.storage {
+      HttpHeadersStorage::Inline(entries) => {
+        if let Some(first) = entries.iter().position(|(k, _)| k.eq_ignore_ascii_case(&name)) {
+          entries[first] = (name, value);
+          let (head, tail) = entries.split_at_mut(first + 1);
+          let key_ref = head[first].0.as_str();
+          let mut write_idx = 0usize;
+          for read_idx in 0..tail.len() {
+            if !tail[read_idx].0.eq_ignore_ascii_case(key_ref) {
+              if write_idx != read_idx {
+                tail.swap(write_idx, read_idx);
+              }
+              write_idx += 1;
+            }
+          }
+          let new_len = first + 1 + write_idx;
+          if new_len < entries.len() {
+            self.len = self.len.saturating_sub(entries.len() - new_len);
+            entries.truncate(new_len);
+          }
+          return;
+        }
+        self.promote_if_needed();
+        match &mut self.storage {
+          HttpHeadersStorage::Inline(e) => e.push((name, value)),
+          HttpHeadersStorage::Indexed(map) => {
+            name.make_ascii_lowercase();
+            map.entry(name).or_default().push(value);
+          }
+        }
+        self.len += 1;
+      }
+      HttpHeadersStorage::Indexed(map) => {
+        name.make_ascii_lowercase();
+        if let Some(vals) = map.get_mut(&name) {
+          self.len = self.len.saturating_sub(vals.len()) + 1;
+          vals.clear();
+          vals.push(value);
+        } else {
+          map.insert(name, alloc::vec![value]);
+          self.len += 1;
+        }
+      }
+    }
   }
   pub fn remove(&mut self, name: &str) {
     match &mut self.storage {
@@ -229,6 +283,44 @@ impl<'a> Iterator for HttpHeadersIter<'a> {
     }
   }
 }
+pub enum HttpHeadersIntoIter {
+  Inline(alloc::vec::IntoIter<(String, String)>),
+  Indexed { outer: alloc::collections::btree_map::IntoIter<String, Vec<String>>, current_key: Option<String>, inner: alloc::vec::IntoIter<String> },
+}
+impl Iterator for HttpHeadersIntoIter {
+  type Item = (String, String);
+  fn next(&mut self) -> Option<Self::Item> {
+    match self {
+      Self::Inline(iter) => iter.next(),
+      Self::Indexed { outer, current_key, inner } => loop {
+        if let Some(v) = inner.next() {
+          let k = if inner.len() > 0 { current_key.clone()? } else { current_key.take()? };
+          return Some((k, v));
+        }
+        let (k, vals) = outer.next()?;
+        *current_key = Some(k);
+        *inner = vals.into_iter();
+      },
+    }
+  }
+}
+impl IntoIterator for HttpHeaders {
+  type Item = (String, String);
+  type IntoIter = HttpHeadersIntoIter;
+  fn into_iter(self) -> Self::IntoIter {
+    match self.storage {
+      HttpHeadersStorage::Inline(entries) => HttpHeadersIntoIter::Inline(entries.into_iter()),
+      HttpHeadersStorage::Indexed(map) => HttpHeadersIntoIter::Indexed { outer: map.into_iter(), current_key: None, inner: Vec::new().into_iter() },
+    }
+  }
+}
+impl Extend<(String, String)> for HttpHeaders {
+  fn extend<T: IntoIterator<Item = (String, String)>>(&mut self, iter: T) {
+    for (k, v) in iter {
+      self.append(k, v);
+    }
+  }
+}
 impl From<Vec<(String, String)>> for HttpHeaders {
   fn from(pairs: Vec<(String, String)>) -> Self {
     if pairs.len() <= INLINE_HEADER_THRESHOLD {
@@ -262,7 +354,27 @@ impl<'de> Deserialize<'de> for HttpHeaders {
         f.write_str("a sequence of HTTP header (name, value) pairs")
       }
       fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut headers = HttpHeaders::new();
+        if let Some(hint) = seq.size_hint()
+          && hint <= INLINE_HEADER_THRESHOLD
+        {
+          let mut entries = Vec::with_capacity(hint);
+          while let Some(pair) = seq.next_element::<(String, String)>()? {
+            if entries.len() < INLINE_HEADER_THRESHOLD {
+              entries.push(pair);
+            } else {
+              let len = entries.len();
+              let mut headers = HttpHeaders { storage: HttpHeadersStorage::Inline(entries), len };
+              headers.append(pair.0, pair.1);
+              while let Some((k, v)) = seq.next_element::<(String, String)>()? {
+                headers.append(k, v);
+              }
+              return Ok(headers);
+            }
+          }
+          let len = entries.len();
+          return Ok(HttpHeaders { storage: HttpHeadersStorage::Inline(entries), len });
+        }
+        let mut headers = HttpHeaders::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_HTTP_HEADERS));
         while let Some((k, v)) = seq.next_element::<(String, String)>()? {
           headers.append(k, v);
         }
@@ -405,11 +517,11 @@ pub fn http_header_values<'a>(headers: &'a [(String, String)], name: &'a str) ->
   headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
 }
 wire_dto! {
-  HttpRequest { method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64> };
-  HttpResponse { status: u16, headers: Vec<(String, String)>, body: Vec<u8> };
-  HttpStreamOpenResponse { stream_id: u64, status: u16, headers: Vec<(String, String)> };
+  HttpRequest { method: String, url: String, headers: HttpHeaders, body: Vec<u8>, timeout_ms: Option<u64> };
+  HttpResponse { status: u16, headers: HttpHeaders, body: Vec<u8> };
+  HttpStreamOpenResponse { stream_id: u64, status: u16, headers: HttpHeaders };
   HttpStreamReadResponse { chunk: Vec<u8>, eof: bool };
-  HttpStreamRequestOpenRequest { method: String, url: String, headers: Vec<(String, String)>, timeout_ms: Option<u64> };
+  HttpStreamRequestOpenRequest { method: String, url: String, headers: HttpHeaders, timeout_ms: Option<u64> };
   HttpStreamWriteRequest { stream_id: u64, chunk: Vec<u8> };
 }
 wire_dto! {
@@ -434,20 +546,22 @@ macro_rules! http_verb_constructors {
 macro_rules! http_request_builders {
   () => {
     http_verb_constructors!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD");
-    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self { push_http_header(&mut self.headers, name, value); self }
-pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self { set_http_header(&mut self.headers, name, value); self }
-pub fn remove_header(mut self, name: &str) -> Self { remove_http_header(&mut self.headers, name); self }
-pub fn timeout_ms(mut self, timeout_ms: u64) -> Self { self.timeout_ms = Some(timeout_ms); self }
-#[inline] pub fn validate_headers(&self) -> Result<(), &'static str> { validate_http_headers(&self.headers) }
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self { self.headers.append(name, value); self }
+    pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self { self.headers.set(name, value); self }
+    pub fn remove_header(mut self, name: &str) -> Self { self.headers.remove(name); self }
+    pub fn timeout_ms(mut self, timeout_ms: u64) -> Self { self.timeout_ms = Some(timeout_ms); self }
+    #[inline] pub fn validate_headers(&self) -> Result<(), &'static str> { self.headers.validate() }
     pub fn headers<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, headers: I) -> Self {
-      self.headers.extend(headers.into_iter().map(|(k, v)| (k.into(), v.into())));
+      for (k, v) in headers {
+        self.headers.append(k, v);
+      }
       self
     }
   };
 }
 impl HttpRequest {
   pub fn new(method: impl Into<String>, url: impl Into<String>) -> Self {
-    Self { method: method.into(), url: url.into(), headers: Vec::new(), body: Vec::new(), timeout_ms: None }
+    Self { method: method.into(), url: url.into(), headers: HttpHeaders::new(), body: Vec::new(), timeout_ms: None }
   }
   pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
     self.body = body.into();
@@ -460,8 +574,8 @@ impl HttpRequest {
   http_request_builders!();
   pub fn body_postcard<T: Serialize + ?Sized>(mut self, value: &T) -> Result<Self, GuestError> {
     self.body = crate::wire::codec::encode(value)?;
-    if !self.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
-      self.headers.push(("content-type".to_string(), POSTCARD_CONTENT_TYPE.to_string()));
+    if !self.headers.contains_key("content-type") {
+      self.headers.append("content-type", POSTCARD_CONTENT_TYPE);
     }
     Ok(self)
   }
@@ -477,17 +591,17 @@ impl HttpResponse {
     self.status >= 500 && self.status < 600
   }
   pub fn header(&self, name: &str) -> Option<&str> {
-    find_http_header(&self.headers, name)
+    self.headers.get(name)
   }
   pub fn text(&self) -> Result<&str, Utf8Error> {
     core::str::from_utf8(&self.body)
   }
   #[inline]
   pub fn validate_headers(&self) -> Result<(), &'static str> {
-    validate_http_headers(&self.headers)
+    self.headers.validate()
   }
-  pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-    http_header_values(&self.headers, name)
+  pub fn header_values<'a>(&'a self, name: &'a str) -> HttpHeaderValues<'a> {
+    self.headers.values(name)
   }
   pub fn postcard<T: DeserializeOwned>(&self) -> Result<T, GuestError> {
     crate::wire::codec::decode(&self.body)
@@ -495,7 +609,7 @@ impl HttpResponse {
 }
 impl HttpStreamRequestOpenRequest {
   pub fn new(method: impl Into<String>, url: impl Into<String>) -> Self {
-    Self { method: method.into(), url: url.into(), headers: Vec::new(), timeout_ms: None }
+    Self { method: method.into(), url: url.into(), headers: HttpHeaders::new(), timeout_ms: None }
   }
   http_request_builders!();
 }

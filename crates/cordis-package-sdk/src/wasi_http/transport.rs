@@ -96,10 +96,6 @@ pub struct ResponseWriter {
   slot: Rc<RefCell<NativeResponseSlot>>,
 }
 impl ResponseWriter {
-  pub(super) fn suppress_body(mut self) -> Self {
-    self.suppress_body = true;
-    self
-  }
   pub fn start(self, status: u16, headers: impl Into<HttpHeaders>) -> Result<OutgoingBodyWriter, HttpError> {
     let headers = headers.into();
     validate_head(status, &headers)?;
@@ -337,7 +333,7 @@ pub(super) mod imp {
       (from_wit_method(r.method()), r.path_with_query().unwrap_or_else(|| String::from("/")), r.scheme().map(from_wit_scheme), r.authority(), decode_headers(&r.headers()));
     let is_head = method == Method::Head;
     match wit_ok(r.consume(), "failed to consume incoming HTTP request body").and_then(|b| IncomingBodyStream::from_wit(true, b, "failed to open incoming HTTP body stream")) {
-      Ok(body) => run(StreamingRequest { method, path_with_query, scheme, authority, headers, body, extensions: Extensions::new() }, response_out, is_head),
+      Ok(body) => run(StreamingRequest { method, path_with_query, scheme, authority, headers, body }, response_out, is_head),
       Err(err) => write_response_out(response_out, err.to_response(), is_head),
     }
   }

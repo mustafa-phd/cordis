@@ -19,7 +19,7 @@ use crate::runtime::{
 };
 use crate::wire::services::http::is_forbidden_http_trailer;
 use cordis_core::lock::lock;
-use cordis_http::{BoxByteStream, Bytes, HttpError, HttpHeaders, RequestBody, ResponseBody, TrailersFuture, is_valid_http_field_value, ready_trailers};
+use cordis_http::{BoxByteStream, Bytes, HeaderPatch, HttpError, HttpHeaders, RequestBody, ResponseBody, TrailersFuture, ready_trailers};
 use std::{
   pin::Pin,
   sync::{Arc, Mutex},
@@ -31,6 +31,7 @@ use url::Url;
 use wasmtime::component::Resource;
 type FutureTrailersGetResult = wasmtime::Result<Option<Result<Result<Option<Resource<WasiHttpFields>>, ErrorCode>, ()>>>;
 type FutureResponseGetResult = wasmtime::Result<Option<Result<Result<Resource<WasiHttpIncomingResponse>, ErrorCode>, ()>>>;
+type DirectHeadersResult = wasmtime::Result<Result<HeaderPatch, ErrorCode>>;
 type OutgoingHeadersResult = wasmtime::Result<Result<Vec<(String, Vec<u8>)>, ErrorCode>>;
 struct ReservedBytesStream {
   bytes: Option<Bytes>,
@@ -46,7 +47,7 @@ fn validate_outgoing_header(k: &str, v: &[u8], check_syntax: bool) -> Result<(),
   if check_syntax && (validate_header_name(k).is_err() || !is_valid_header_value_within_limit(v)) {
     return Err(ErrorCode::HttpProtocolError);
   }
-  if std::str::from_utf8(v).ok().is_none_or(|s| !is_valid_http_field_value(s)) {
+  if std::str::from_utf8(v).is_err() {
     return Err(ErrorCode::HttpProtocolError);
   }
   Ok(())
@@ -108,8 +109,65 @@ fn resolve_outbound_target(
   }
   Ok(Some((handle, current_chain_depth.saturating_add(1))))
 }
-fn extract_outgoing_headers(headers: WasiHttpFields, request_reservation: &mut HostHeapReservation) -> OutgoingHeadersResult {
-  let (sanitized, mut raw_headers) = (headers.sanitized, Vec::new());
+fn extract_outgoing_headers_direct(headers: WasiHttpFields, request_reservation: &mut HostHeapReservation) -> DirectHeadersResult {
+  let sanitized = headers.sanitized;
+  let trace_ctx = crate::runtime::trace::current_trace_context().map(|c| c.child());
+  let (has_tp, has_ts) = if trace_ctx.is_some() {
+    let inner = headers.inner();
+    (inner.has("traceparent"), inner.has("tracestate"))
+  } else {
+    (true, true)
+  };
+  let mut out = HeaderPatch::default();
+  let mut push_hdr = |k: String, v: Vec<u8>| -> Result<(), ErrorCode> {
+    if !sanitized && (validate_header_name(&k).is_err() || !is_valid_header_value_within_limit(&v)) {
+      return Err(ErrorCode::HttpProtocolError);
+    }
+    let val = String::from_utf8(v).map_err(|_| ErrorCode::HttpProtocolError)?;
+    out.push_append(k, val);
+    Ok(())
+  };
+  match headers.storage.into_owned_or_arc() {
+    Ok(mut inner) => {
+      request_reservation.absorb(inner.reservation.take());
+      if let Err(e) = inner.drain_entries(&mut push_hdr) {
+        return Ok(Err(e));
+      }
+    }
+    Err(arc) => {
+      if !request_reservation.try_grow(arc.total_bytes) {
+        return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
+      }
+      if let Err(e) = arc.for_each_valid_entry(false, |k, v| {
+        if !sanitized && (validate_header_name(k).is_err() || !is_valid_header_value_within_limit(v)) {
+          return Err(ErrorCode::HttpProtocolError);
+        }
+        let val = std::str::from_utf8(v).map_err(|_| ErrorCode::HttpProtocolError)?;
+        out.push_append(k.to_owned(), val.to_owned());
+        Ok(true)
+      }) {
+        return Ok(Err(e));
+      }
+    }
+  }
+  if let Some(ctx) = trace_ctx {
+    if !has_tp {
+      out.push_append("traceparent".to_owned(), ctx.to_traceparent());
+    }
+    if !has_ts && let Some(ts) = ctx.tracestate {
+      out.push_append("tracestate".to_owned(), ts);
+    }
+  }
+  Ok(Ok(out))
+}
+fn extract_outgoing_headers_raw(headers: WasiHttpFields, request_reservation: &mut HostHeapReservation) -> OutgoingHeadersResult {
+  let sanitized = headers.sanitized;
+  let trace_ctx = crate::runtime::trace::current_trace_context().map(|c| c.child());
+  let (entry_count, has_tp, has_ts) = {
+    let inner = headers.inner();
+    if trace_ctx.is_some() { (inner.entry_count, inner.has("traceparent"), inner.has("tracestate")) } else { (inner.entry_count, true, true) }
+  };
+  let mut raw_headers = Vec::with_capacity(entry_count.saturating_add(usize::from(!has_tp) + usize::from(!has_ts)));
   let mut push_hdr = |k: String, v: Vec<u8>| -> Result<(), ErrorCode> {
     validate_outgoing_header(&k, &v, !sanitized)?;
     raw_headers.push((k, v));
@@ -131,6 +189,14 @@ fn extract_outgoing_headers(headers: WasiHttpFields, request_reservation: &mut H
       }
     }
   }
+  if let Some(ctx) = trace_ctx {
+    if !has_tp {
+      raw_headers.push(("traceparent".to_owned(), ctx.to_traceparent().into_bytes()));
+    }
+    if !has_ts && let Some(ts) = ctx.tracestate {
+      raw_headers.push(("tracestate".to_owned(), ts.into_bytes()));
+    }
+  }
   Ok(Ok(raw_headers))
 }
 struct OutboundTimeouts {
@@ -150,6 +216,7 @@ impl OutboundTimeouts {
 }
 struct OutboundDispatchTask {
   req: WasiHttpOutboundHookRequest,
+  direct_headers: Option<HeaderPatch>,
   buffered_body: Option<Vec<u8>>,
   local_target: Option<(WasmPluginHandle, u8)>,
   outbound_hook: Option<WasiHttpOutboundHook>,
@@ -265,8 +332,12 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
   };
   let http_client = t.wasi_http.resolve_isolated_client()?;
   let mut cfg = build_outbound_request_config(t.req.method, &t.policy, &t.caller_context, t.timeouts.kernel, Some(max_resp_bytes));
-  for (k, v) in t.req.headers {
-    cfg.config.headers.push_append(k, String::from_utf8(v).map_err(|_| ErrorCode::HttpProtocolError)?);
+  if let Some(direct) = t.direct_headers.take() {
+    cfg.config.headers = direct;
+  } else {
+    for (k, v) in t.req.headers {
+      cfg.config.headers.push_append(k, String::from_utf8(v).map_err(|_| ErrorCode::HttpProtocolError)?);
+    }
   }
   if let Some(stream) = t.req.body {
     cfg.body = RequestBody::stream(stream, None);
@@ -428,13 +499,17 @@ impl WasmStoreState {
     };
     let timeouts = OutboundTimeouts::from_opts(&opts, &policy, &self.caller_context);
     let mut request_reservation = req.string_reservation;
-    let mut raw_headers = match extract_outgoing_headers(req.headers, &mut request_reservation)? {
-      Ok(h) => h,
-      Err(c) => return Ok(Err(c)),
+    let (raw_headers, direct_headers) = if outbound_hook.is_none() && local_target.is_none() {
+      match extract_outgoing_headers_direct(req.headers, &mut request_reservation)? {
+        Ok(h) => (Vec::new(), Some(h)),
+        Err(c) => return Ok(Err(c)),
+      }
+    } else {
+      match extract_outgoing_headers_raw(req.headers, &mut request_reservation)? {
+        Ok(h) => (h, None),
+        Err(c) => return Ok(Err(c)),
+      }
     };
-    if let Some(trace_ctx) = crate::runtime::trace::current_trace_context() {
-      trace_ctx.child().inject_into_bytes(&mut raw_headers);
-    }
     let (mut buffered_body, mut stream_body, mut req_trailers_rx): (_, Option<BoxByteStream>, _) = (None, None, None);
     if let Some(body_channel) = req.body_channel {
       let attached = {
@@ -489,6 +564,7 @@ impl WasmStoreState {
         timeout: timeouts.overall(),
         between_bytes_timeout: timeouts.between_bytes,
       },
+      direct_headers,
       buffered_body,
       local_target,
       outbound_hook,

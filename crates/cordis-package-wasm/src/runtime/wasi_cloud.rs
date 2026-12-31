@@ -8,7 +8,7 @@ use crate::{
   wire::services::kv::{KvCasResult, KvSetEntry},
 };
 use std::{sync::Arc, time::Duration};
-use wasmtime::component::{Linker, Resource, ResourceType, WasmList, WasmStr};
+use wasmtime::component::{ComponentType, Lift, Linker, Resource, ResourceType, WasmList, WasmStr};
 use wasmtime_wasi::ResourceTable;
 wasmtime::component::bindgen!({
   path: "wit/wasi-cloud",
@@ -470,13 +470,124 @@ macro_rules! link_keyvalue_pkg {
 }
 const EMPTY_TRACE_ID: &str = "00000000000000000000000000000000";
 const EMPTY_SPAN_ID: &str = "0000000000000000";
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelKeyValue {
+  #[component(name = "key")]
+  key: WasmStr,
+  #[component(name = "value")]
+  value: WasmStr,
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelSpanContext {
+  #[component(name = "trace-id")]
+  trace_id: WasmStr,
+  #[component(name = "span-id")]
+  span_id: WasmStr,
+  #[component(name = "trace-flags")]
+  _trace_flags: wasi::otel::tracing::TraceFlags,
+  #[component(name = "is-remote")]
+  _is_remote: bool,
+  #[component(name = "trace-state")]
+  _trace_state: WasmList<(WasmStr, WasmStr)>,
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelEvent {
+  #[component(name = "name")]
+  name: WasmStr,
+  #[component(name = "time")]
+  time: wasi::clocks::wall_clock::Datetime,
+  #[component(name = "attributes")]
+  attributes: WasmList<LazyOtelKeyValue>,
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelLink {
+  #[component(name = "span-context")]
+  _span_context: LazyOtelSpanContext,
+  #[component(name = "attributes")]
+  _attributes: WasmList<LazyOtelKeyValue>,
+}
+#[derive(ComponentType, Lift)]
+#[component(variant)]
+enum LazyOtelStatus {
+  #[component(name = "unset")]
+  Unset,
+  #[component(name = "ok")]
+  Ok,
+  #[component(name = "error")]
+  Error(WasmStr),
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelInstrumentationScope {
+  #[component(name = "name")]
+  _name: WasmStr,
+  #[component(name = "version")]
+  _version: Option<WasmStr>,
+  #[component(name = "schema-url")]
+  _schema_url: Option<WasmStr>,
+  #[component(name = "attributes")]
+  _attributes: WasmList<LazyOtelKeyValue>,
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelSpanData {
+  #[component(name = "name")]
+  name: WasmStr,
+  #[component(name = "span-context")]
+  span_context: LazyOtelSpanContext,
+  #[component(name = "parent-span-id")]
+  parent_span_id: WasmStr,
+  #[component(name = "span-kind")]
+  span_kind: wasi::otel::tracing::SpanKind,
+  #[component(name = "start-time")]
+  start_time: wasi::clocks::wall_clock::Datetime,
+  #[component(name = "end-time")]
+  end_time: wasi::clocks::wall_clock::Datetime,
+  #[component(name = "attributes")]
+  attributes: WasmList<LazyOtelKeyValue>,
+  #[component(name = "events")]
+  events: WasmList<LazyOtelEvent>,
+  #[component(name = "links")]
+  _links: WasmList<LazyOtelLink>,
+  #[component(name = "status")]
+  status: LazyOtelStatus,
+  #[component(name = "instrumentation-scope")]
+  _instrumentation_scope: LazyOtelInstrumentationScope,
+  #[component(name = "dropped-attributes")]
+  _dropped_attributes: u32,
+  #[component(name = "dropped-events")]
+  _dropped_events: u32,
+  #[component(name = "dropped-links")]
+  _dropped_links: u32,
+}
 #[inline]
 fn trunc_str(s: &str, max_bytes: usize) -> String {
   s[..s.floor_char_boundary(max_bytes)].to_owned()
 }
 #[inline]
-fn is_blank_or_zero_id(id: &str) -> bool {
-  id.is_empty() || id.bytes().all(|b| b == b'0')
+fn validate_w3c_hex_id(raw: &str, expected_len: usize) -> Option<String> {
+  if raw.len() != expected_len || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) || raw.bytes().all(|b| b == b'0') {
+    return None;
+  }
+  Some(raw.to_owned())
+}
+fn lift_bounded_otel_attrs(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<LazyOtelKeyValue>, max_attrs: usize, max_str: usize) -> wasmtime::Result<Vec<(String, String)>> {
+  let count = list.len().min(max_attrs);
+  let mut out = Vec::with_capacity(count);
+  for i in 0..count {
+    let Some(item) = list.get(&mut *store, i) else {
+      break;
+    };
+    let kv = item?;
+    let k = trunc_str(&kv.key.to_str(&*store)?, max_str);
+    let v = trunc_str(&kv.value.to_str(&*store)?, max_str);
+    out.push((k, v));
+  }
+  Ok(out)
 }
 #[inline]
 fn datetime_to_unix_nanos(dt: wasi::clocks::wall_clock::Datetime) -> u64 {
@@ -504,17 +615,18 @@ fn active_otel_span_context(state: &WasmStoreState) -> wasi::otel::tracing::Span
     trace_state: ctx.tracestate_entries(state.max_span_attributes, state.max_span_string_bytes),
   }
 }
-fn build_bounded_guest_span_record(state: &WasmStoreState, data: wasi::otel::tracing::SpanData) -> WasmSpanRecord {
-  use wasi::otel::tracing::{SpanKind as K, Status as S};
-  let (max_attrs, max_events, max_str) = (state.max_span_attributes, state.max_span_events, state.max_span_string_bytes);
-  let active = current_trace_context();
-  let trace_id = if is_blank_or_zero_id(&data.span_context.trace_id) {
-    active.as_ref().map_or_else(|| trunc_str(&data.span_context.trace_id, max_str), super::trace::WasmTraceContext::trace_id_hex)
-  } else {
-    trunc_str(&data.span_context.trace_id, max_str)
+fn build_bounded_guest_span_record(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, data: LazyOtelSpanData) -> wasmtime::Result<WasmSpanRecord> {
+  use wasi::otel::tracing::SpanKind as K;
+  let (max_attrs, max_events, max_str) = {
+    let st = store.data();
+    (st.max_span_attributes, st.max_span_events, st.max_span_string_bytes)
   };
-  let span_id = trunc_str(&data.span_context.span_id, max_str);
-  let parent_span_id = if is_blank_or_zero_id(&data.parent_span_id) { active.as_ref().map(super::trace::WasmTraceContext::span_id_hex) } else { Some(trunc_str(&data.parent_span_id, max_str)) };
+  let active = current_trace_context();
+  let trace_id =
+    validate_w3c_hex_id(&data.span_context.trace_id.to_str(&*store)?, 32).or_else(|| active.as_ref().map(super::trace::WasmTraceContext::trace_id_hex)).unwrap_or_else(|| EMPTY_TRACE_ID.to_owned());
+  let span_id = validate_w3c_hex_id(&data.span_context.span_id.to_str(&*store)?, 16).unwrap_or_else(|| EMPTY_SPAN_ID.to_owned());
+  let parent_span_id = validate_w3c_hex_id(&data.parent_span_id.to_str(&*store)?, 16).or_else(|| active.as_ref().map(super::trace::WasmTraceContext::span_id_hex));
+  let name = trunc_str(&data.name.to_str(&*store)?, max_str);
   let start_ns = datetime_to_unix_nanos(data.start_time);
   let end_ns = datetime_to_unix_nanos(data.end_time);
   let duration_us = end_ns.saturating_sub(start_ns) / 1_000;
@@ -526,35 +638,23 @@ fn build_bounded_guest_span_record(state: &WasmStoreState, data: wasi::otel::tra
     K::Internal => WasmSpanKind::Internal,
   };
   let (is_error, status) = match data.status {
-    S::Unset => (false, WasmSpanStatus::Unset),
-    S::Ok => (false, WasmSpanStatus::Ok),
-    S::Error(msg) => (true, WasmSpanStatus::Error(trunc_str(&msg, max_str))),
+    LazyOtelStatus::Unset => (false, WasmSpanStatus::Unset),
+    LazyOtelStatus::Ok => (false, WasmSpanStatus::Ok),
+    LazyOtelStatus::Error(msg) => (true, WasmSpanStatus::Error(trunc_str(&msg.to_str(&*store)?, max_str))),
   };
-  let attributes = data.attributes.into_iter().take(max_attrs).map(|kv| (trunc_str(&kv.key, max_str), trunc_str(&kv.value, max_str))).collect();
-  let events = data
-    .events
-    .into_iter()
-    .take(max_events)
-    .map(|ev| WasmSpanEvent {
-      name: trunc_str(&ev.name, max_str),
-      time_unix_nanos: datetime_to_unix_nanos(ev.time),
-      attributes: ev.attributes.into_iter().take(max_attrs).map(|kv| (trunc_str(&kv.key, max_str), trunc_str(&kv.value, max_str))).collect(),
-    })
-    .collect();
-  WasmSpanRecord {
-    trace_id,
-    span_id,
-    parent_span_id,
-    name: trunc_str(&data.name, max_str),
-    duration_us,
-    is_error,
-    start_time_unix_nanos: Some(start_ns),
-    end_time_unix_nanos: Some(end_ns),
-    kind,
-    status,
-    attributes,
-    events,
+  let attributes = lift_bounded_otel_attrs(store, &data.attributes, max_attrs, max_str)?;
+  let ev_count = data.events.len().min(max_events);
+  let mut events = Vec::with_capacity(ev_count);
+  for i in 0..ev_count {
+    let Some(item) = data.events.get(&mut *store, i) else {
+      break;
+    };
+    let ev = item?;
+    let ev_name = trunc_str(&ev.name.to_str(&*store)?, max_str);
+    let ev_attrs = lift_bounded_otel_attrs(store, &ev.attributes, max_attrs, max_str)?;
+    events.push(WasmSpanEvent { name: ev_name, time_unix_nanos: datetime_to_unix_nanos(ev.time), attributes: ev_attrs });
   }
+  Ok(WasmSpanRecord { trace_id, span_id, parent_span_id, name, duration_us, is_error, start_time_unix_nanos: Some(start_ns), end_time_unix_nanos: Some(end_ns), kind, status, attributes, events })
 }
 pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
   link_config_store!(linker, "wasi:config/store@0.2.0-draft-2024-09-27", config0_2_0_draft_2024_09_27);
@@ -573,7 +673,6 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     })?;
   }
   {
-    use wasi::otel::tracing::{SpanContext, SpanData};
     let mut inst = linker.instance("wasi:otel/tracing@0.2.0-rc.2")?;
     inst.func_wrap("outer-span-context", |mut store, (): ()| {
       if charge_host_call(&mut store, "wasi:otel/tracing@0.2.0-rc.2.outer-span-context")?.is_err() {
@@ -581,11 +680,11 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       }
       Ok((active_otel_span_context(store.data()),))
     })?;
-    inst.func_wrap("on-start", |mut store, (_context,): (SpanContext,)| {
+    inst.func_wrap("on-start", |mut store, (_context,): (LazyOtelSpanContext,)| {
       let _ = charge_host_call(&mut store, "wasi:otel/tracing@0.2.0-rc.2.on-start")?;
       Ok(())
     })?;
-    inst.func_wrap("on-end", |mut store, (span_data,): (SpanData,)| {
+    inst.func_wrap("on-end", |mut store, (span_data,): (LazyOtelSpanData,)| {
       if charge_host_call(&mut store, "wasi:otel/tracing@0.2.0-rc.2.on-end")?.is_err() {
         return Ok(());
       }
@@ -593,13 +692,15 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       if !has_hook {
         return Ok(());
       }
-      let data = store.data_mut();
-      if data.guest_spans_emitted >= data.max_guest_spans_per_invocation {
-        return Ok(());
+      {
+        let data = store.data_mut();
+        if data.guest_spans_emitted >= data.max_guest_spans_per_invocation {
+          return Ok(());
+        }
+        data.guest_spans_emitted = data.guest_spans_emitted.saturating_add(1);
       }
-      data.guest_spans_emitted = data.guest_spans_emitted.saturating_add(1);
-      let record = build_bounded_guest_span_record(data, span_data);
-      if let Some(obs) = data.observer.as_ref() {
+      let record = build_bounded_guest_span_record(&mut store, span_data)?;
+      if let Some(obs) = store.data().observer.as_ref() {
         obs.record_span(&record);
       }
       Ok(())

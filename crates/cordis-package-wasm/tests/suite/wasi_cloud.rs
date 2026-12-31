@@ -1638,3 +1638,338 @@ async fn wasi_http_component_correlates_otel_child_span_with_inbound_traceparent
   }
   fiber.dispose().await.unwrap();
 }
+
+/// Builds a `cordis:plugin/guest@1.0.0` component importing `wasi:otel/tracing@0.2.0-rc.2` that
+/// constructs a multi-GiB aliased amplification payload inside 4 pages of linear memory:
+/// - 32 KiB string at 32768
+/// - 2048 aliased `key-value` / `trace-state` pairs at 65536 (each 16 bytes -> 32 KiB), each pointing to the 32 KiB string
+/// - 1024 aliased `event` entries at 131072 (each 32 bytes -> 32 KiB), each pointing to the 2048-entry kv list (~128 GiB if eagerly lifted)
+/// - 1024 aliased `link` entries at 163840 (each 36 bytes -> 36 KiB), each pointing to the 2048-entry trace-state & kv list (~256 GiB if eagerly lifted)
+///
+/// `on-call` payload: `[call_count]`
+fn build_wasi_otel_amplification_component() -> Vec<u8> {
+  let mem = mem_mod_wat(
+    4, 229_376, r#"(data (i32.const 2048) "4bf92f3577b34da6a3ce929d0e0e4736")
+       (data (i32.const 2096) "1122334455667788")
+       (data (i32.const 2128) "00f067aa0ba902b7")"#,
+  );
+  let wat = format!(
+    r#"(component
+      (import "wasi:otel/tracing@0.2.0-rc.2" (instance $tr
+        (type $dt-def (record (field "seconds" u64) (field "nanoseconds" u32)))
+        (export "datetime" (type $dt (eq $dt-def)))
+        (type $kv-def (record (field "key" string) (field "value" string)))
+        (export "key-value" (type $kv (eq $kv-def)))
+        (type $scope-def (record (field "name" string) (field "version" (option string)) (field "schema-url" (option string)) (field "attributes" (list $kv))))
+        (export "instrumentation-scope" (type $scope (eq $scope-def)))
+        (type $flags-def (flags "sampled"))
+        (export "trace-flags" (type $flags (eq $flags-def)))
+        (type $ctx-def (record (field "trace-id" string) (field "span-id" string) (field "trace-flags" $flags) (field "is-remote" bool) (field "trace-state" (list (tuple string string)))))
+        (export "span-context" (type $ctx (eq $ctx-def)))
+        (type $kind-def (enum "client" "server" "producer" "consumer" "internal"))
+        (export "span-kind" (type $kind (eq $kind-def)))
+        (type $ev-def (record (field "name" string) (field "time" $dt) (field "attributes" (list $kv))))
+        (export "event" (type $ev (eq $ev-def)))
+        (type $link-def (record (field "span-context" $ctx) (field "attributes" (list $kv))))
+        (export "link" (type $link (eq $link-def)))
+        (type $status-def (variant (case "unset") (case "ok") (case "error" string)))
+        (export "status" (type $status (eq $status-def)))
+        (type $sd-def (record
+          (field "name" string) (field "span-context" $ctx) (field "parent-span-id" string) (field "span-kind" $kind)
+          (field "start-time" $dt) (field "end-time" $dt) (field "attributes" (list $kv)) (field "events" (list $ev))
+          (field "links" (list $link)) (field "status" $status) (field "instrumentation-scope" $scope)
+          (field "dropped-attributes" u32) (field "dropped-events" u32) (field "dropped-links" u32)
+        ))
+        (export "span-data" (type $sd (eq $sd-def)))
+        (export "on-start" (func (param "context" $ctx)))
+        (export "on-end" (func (param "span-data" $sd)))
+      ))
+      (alias export $tr "on-start" (func $f-start))
+      (alias export $tr "on-end" (func $f-end))
+      {mem}
+      (core func $c-start (canon lower (func $f-start) (memory $memory) (realloc $realloc)))
+      (core func $c-end (canon lower (func $f-end) (memory $memory) (realloc $realloc)))
+      (core module $impl
+        (import "env" "memory" (memory 4))
+        (import "env" "on-start" (func $on-start (param i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "env" "on-end" (func $on-end (param i32)))
+        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "dispose"))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (local $n i32) (local $i i32) (local $off i32)
+          (local.set $n (i32.load8_u (local.get $pp)))
+          ;; 32 KiB string of 'x' at 32768
+          (memory.fill (i32.const 32768) (i32.const 120) (i32.const 32768))
+          ;; 2048 aliased kv / trace-state entries at 65536
+          (local.set $i (i32.const 0))
+          (block $kd (loop $kl
+            (br_if $kd (i32.ge_u (local.get $i) (i32.const 2048)))
+            (local.set $off (i32.add (i32.const 65536) (i32.mul (local.get $i) (i32.const 16))))
+            (i32.store (local.get $off) (i32.const 32768))
+            (i32.store (i32.add (local.get $off) (i32.const 4)) (i32.const 32768))
+            (i32.store (i32.add (local.get $off) (i32.const 8)) (i32.const 32768))
+            (i32.store (i32.add (local.get $off) (i32.const 12)) (i32.const 32768))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $kl)
+          ))
+          ;; 1024 aliased event entries at 131072
+          (local.set $i (i32.const 0))
+          (block $ed (loop $el
+            (br_if $ed (i32.ge_u (local.get $i) (i32.const 1024)))
+            (local.set $off (i32.add (i32.const 131072) (i32.mul (local.get $i) (i32.const 32))))
+            (i32.store (local.get $off) (i32.const 32768))
+            (i32.store (i32.add (local.get $off) (i32.const 4)) (i32.const 32768))
+            (i64.store (i32.add (local.get $off) (i32.const 8)) (i64.const 1700000000))
+            (i32.store (i32.add (local.get $off) (i32.const 16)) (i32.const 0))
+            (i32.store (i32.add (local.get $off) (i32.const 24)) (i32.const 65536))
+            (i32.store (i32.add (local.get $off) (i32.const 28)) (i32.const 2048))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $el)
+          ))
+          ;; 1024 aliased link entries at 163840 (each 36 bytes: span-context 28 bytes + attributes 8 bytes)
+          (local.set $i (i32.const 0))
+          (block $ld (loop $ll
+            (br_if $ld (i32.ge_u (local.get $i) (i32.const 1024)))
+            (local.set $off (i32.add (i32.const 163840) (i32.mul (local.get $i) (i32.const 36))))
+            (i32.store (local.get $off) (i32.const 2048))
+            (i32.store (i32.add (local.get $off) (i32.const 4)) (i32.const 32))
+            (i32.store (i32.add (local.get $off) (i32.const 8)) (i32.const 2096))
+            (i32.store (i32.add (local.get $off) (i32.const 12)) (i32.const 16))
+            (i32.store8 (i32.add (local.get $off) (i32.const 16)) (i32.const 1))
+            (i32.store8 (i32.add (local.get $off) (i32.const 17)) (i32.const 0))
+            (i32.store (i32.add (local.get $off) (i32.const 20)) (i32.const 65536))
+            (i32.store (i32.add (local.get $off) (i32.const 24)) (i32.const 2048))
+            (i32.store (i32.add (local.get $off) (i32.const 28)) (i32.const 65536))
+            (i32.store (i32.add (local.get $off) (i32.const 32)) (i32.const 2048))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $ll)
+          ))
+          ;; Populate span-data at 1024 (168 bytes)
+          (memory.fill (i32.const 1024) (i32.const 0) (i32.const 168))
+          ;; name = 32 KiB
+          (i32.store (i32.const 1024) (i32.const 32768))
+          (i32.store (i32.const 1028) (i32.const 32768))
+          ;; span-context with 2048 aliased trace-state entries
+          (i32.store (i32.const 1032) (i32.const 2048))
+          (i32.store (i32.const 1036) (i32.const 32))
+          (i32.store (i32.const 1040) (i32.const 2096))
+          (i32.store (i32.const 1044) (i32.const 16))
+          (i32.store8 (i32.const 1048) (i32.const 1))
+          (i32.store (i32.const 1052) (i32.const 65536))
+          (i32.store (i32.const 1056) (i32.const 2048))
+          ;; parent-span-id
+          (i32.store (i32.const 1060) (i32.const 2128))
+          (i32.store (i32.const 1064) (i32.const 16))
+          ;; attributes = 2048 aliased kv
+          (i32.store (i32.const 1104) (i32.const 65536))
+          (i32.store (i32.const 1108) (i32.const 2048))
+          ;; events = 1024 aliased events
+          (i32.store (i32.const 1112) (i32.const 131072))
+          (i32.store (i32.const 1116) (i32.const 1024))
+          ;; links = 1024 aliased links
+          (i32.store (i32.const 1120) (i32.const 163840))
+          (i32.store (i32.const 1124) (i32.const 1024))
+          ;; status = error(32 KiB)
+          (i32.store8 (i32.const 1128) (i32.const 2))
+          (i32.store (i32.const 1132) (i32.const 32768))
+          (i32.store (i32.const 1136) (i32.const 32768))
+          ;; instrumentation-scope with 32 KiB name & 2048 aliased attrs
+          (i32.store (i32.const 1140) (i32.const 32768))
+          (i32.store (i32.const 1144) (i32.const 32768))
+          (i32.store (i32.const 1168) (i32.const 65536))
+          (i32.store (i32.const 1172) (i32.const 2048))
+          ;; Call on-start and on-end $n times
+          (local.set $i (i32.const 0))
+          (block $cd (loop $cl
+            (br_if $cd (i32.ge_u (local.get $i) (local.get $n)))
+            (call $on-start (i32.const 2048) (i32.const 32) (i32.const 2096) (i32.const 16) (i32.const 1) (i32.const 0) (i32.const 65536) (i32.const 2048))
+            (call $on-end (i32.const 1024))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $cl)
+          ))
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 0))
+          (i32.store (i32.const 264) (i32.const 0))
+          (i32.const 256)
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "on-start" (func $c-start))
+        (export "on-end" (func $c-end))
+      ))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  wat::parse_str(&wat).expect("parse wasi:otel amplification WAT")
+}
+
+#[tokio::test]
+async fn wasi_otel_tracing_lazy_lifting_defeats_aliased_amplification_bomb() {
+  use crate::common::{compile_bytes, mount_compiled};
+  use cordis_core::Inject;
+  use cordis_package_wasm::{CompileOptions, WasmPluginConfig, WasmPluginObserver, WasmSpanRecord, WasmSpanStatus};
+
+  let wasm = build_wasi_otel_amplification_component();
+  let ctx = Context::new();
+
+  // 1. Without a span hook, multi-GiB aliased on-start & on-end complete instantaneously with zero lifting.
+  let loader = default_loader();
+  let compiled_a = compile_bytes(&loader, "otel-amp-nohook", wasm.clone(), CompileOptions::default()).await.unwrap();
+  let (fiber_a, handle_a, _) = mount_compiled(&ctx, &loader, compiled_a, Inject::default(), None, WasmPluginConfig::default(), Some(WasmPluginObserver::new())).await;
+  handle_a.call_service("svc", "bomb", vec![4]).await.expect("aliased amplification without hook must not OOM");
+  fiber_a.dispose().await.unwrap();
+
+  // 2. With a span hook and tight caps, only bounded entries/bytes are lifted and over-quota calls skip lifting entirely.
+  let spans: Arc<Mutex<Vec<WasmSpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
+  let spans_cb = Arc::clone(&spans);
+  let observer = WasmPluginObserver::new().with_on_span(move |span| spans_cb.lock().unwrap().push(span.clone()));
+  let limits = WasmResourceLimits { max_guest_spans_per_invocation: 1, max_span_attributes: 2, max_span_events: 1, max_span_string_bytes: 16, ..WasmResourceLimits::default() };
+  let bounded_loader = permissive_loader(limits);
+  let compiled_b = compile_bytes(&bounded_loader, "otel-amp-bounded", wasm, CompileOptions::default()).await.unwrap();
+  let (fiber_b, handle_b, _) = mount_compiled(&ctx, &bounded_loader, compiled_b, Inject::default(), None, WasmPluginConfig::default(), Some(observer)).await;
+  handle_b.call_service("svc", "bomb", vec![3]).await.expect("aliased amplification with hook must stay bounded");
+  {
+    let recorded = spans.lock().unwrap();
+    let guest_only: Vec<&WasmSpanRecord> = recorded.iter().filter(|s| s.name != "svc.bomb").collect();
+    assert_eq!(guest_only.len(), 1, "must cap at max_guest_spans_per_invocation=1");
+    let s = guest_only[0];
+    assert_eq!(s.name.len(), 16);
+    assert_eq!(s.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(s.span_id, "1122334455667788");
+    assert_eq!(s.parent_span_id.as_deref(), Some("00f067aa0ba902b7"));
+    assert_eq!(s.attributes.len(), 2);
+    assert!(s.attributes.iter().all(|(k, v)| k.len() == 16 && v.len() == 16));
+    assert_eq!(s.events.len(), 1);
+    assert_eq!(s.events[0].name.len(), 16);
+    assert_eq!(s.events[0].attributes.len(), 2);
+    assert_eq!(s.status, WasmSpanStatus::Error("x".repeat(16)));
+  }
+  fiber_b.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn wasi_otel_tracing_validates_w3c_hex_ids_and_rejects_control_chars() {
+  use crate::common::{compile_bytes, mount_compiled};
+  use cordis_core::Inject;
+  use cordis_package_wasm::{CompileOptions, WasmPluginConfig, WasmPluginObserver, WasmSpanRecord, WasmTraceContext, with_trace_context};
+
+  // Guest writes caller-supplied (trace_id, span_id, parent_span_id) from payload `[tlen, tid.., slen, sid.., plen, pid..]`
+  // into `on-end`.
+  let mem = mem_mod_wat(2, 16384, r#"(data (i32.const 2048) "id.check")"#);
+  let wat = format!(
+    r#"(component
+      (import "wasi:otel/tracing@0.2.0-rc.2" (instance $tr
+        (type $dt-def (record (field "seconds" u64) (field "nanoseconds" u32)))
+        (export "datetime" (type $dt (eq $dt-def)))
+        (type $kv-def (record (field "key" string) (field "value" string)))
+        (export "key-value" (type $kv (eq $kv-def)))
+        (type $scope-def (record (field "name" string) (field "version" (option string)) (field "schema-url" (option string)) (field "attributes" (list $kv))))
+        (export "instrumentation-scope" (type $scope (eq $scope-def)))
+        (type $flags-def (flags "sampled"))
+        (export "trace-flags" (type $flags (eq $flags-def)))
+        (type $ctx-def (record (field "trace-id" string) (field "span-id" string) (field "trace-flags" $flags) (field "is-remote" bool) (field "trace-state" (list (tuple string string)))))
+        (export "span-context" (type $ctx (eq $ctx-def)))
+        (type $kind-def (enum "client" "server" "producer" "consumer" "internal"))
+        (export "span-kind" (type $kind (eq $kind-def)))
+        (type $ev-def (record (field "name" string) (field "time" $dt) (field "attributes" (list $kv))))
+        (export "event" (type $ev (eq $ev-def)))
+        (type $link-def (record (field "span-context" $ctx) (field "attributes" (list $kv))))
+        (export "link" (type $link (eq $link-def)))
+        (type $status-def (variant (case "unset") (case "ok") (case "error" string)))
+        (export "status" (type $status (eq $status-def)))
+        (type $sd-def (record
+          (field "name" string) (field "span-context" $ctx) (field "parent-span-id" string) (field "span-kind" $kind)
+          (field "start-time" $dt) (field "end-time" $dt) (field "attributes" (list $kv)) (field "events" (list $ev))
+          (field "links" (list $link)) (field "status" $status) (field "instrumentation-scope" $scope)
+          (field "dropped-attributes" u32) (field "dropped-events" u32) (field "dropped-links" u32)
+        ))
+        (export "span-data" (type $sd (eq $sd-def)))
+        (export "on-end" (func (param "span-data" $sd)))
+      ))
+      (alias export $tr "on-end" (func $f-end))
+      {mem}
+      (core func $c-end (canon lower (func $f-end) (memory $memory) (realloc $realloc)))
+      (core module $impl
+        (import "env" "memory" (memory 2))
+        (import "env" "on-end" (func $on-end (param i32)))
+        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "dispose"))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (local $pos i32) (local $tl i32) (local $tp i32) (local $sl2 i32) (local $sp2 i32) (local $pl2 i32) (local $pp2 i32)
+          (local.set $pos (local.get $pp))
+          (local.set $tl (i32.load8_u (local.get $pos)))
+          (local.set $tp (i32.add (local.get $pos) (i32.const 1)))
+          (local.set $pos (i32.add (local.get $tp) (local.get $tl)))
+          (local.set $sl2 (i32.load8_u (local.get $pos)))
+          (local.set $sp2 (i32.add (local.get $pos) (i32.const 1)))
+          (local.set $pos (i32.add (local.get $sp2) (local.get $sl2)))
+          (local.set $pl2 (i32.load8_u (local.get $pos)))
+          (local.set $pp2 (i32.add (local.get $pos) (i32.const 1)))
+          (memory.fill (i32.const 1024) (i32.const 0) (i32.const 168))
+          (i32.store (i32.const 1024) (i32.const 2048))
+          (i32.store (i32.const 1028) (i32.const 8))
+          (i32.store (i32.const 1032) (local.get $tp))
+          (i32.store (i32.const 1036) (local.get $tl))
+          (i32.store (i32.const 1040) (local.get $sp2))
+          (i32.store (i32.const 1044) (local.get $sl2))
+          (i32.store (i32.const 1060) (local.get $pp2))
+          (i32.store (i32.const 1064) (local.get $pl2))
+          (call $on-end (i32.const 1024))
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 0))
+          (i32.store (i32.const 264) (i32.const 0))
+          (i32.const 256)
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "on-end" (func $c-end))
+      ))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse otel id validation WAT");
+  let pack = |t: &str, s: &str, p: &str| {
+    let mut out = Vec::new();
+    for part in [t, s, p] {
+      out.push(part.len() as u8);
+      out.extend_from_slice(part.as_bytes());
+    }
+    out
+  };
+
+  let ctx = Context::new();
+  let spans: Arc<Mutex<Vec<WasmSpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
+  let spans_cb = Arc::clone(&spans);
+  let observer = WasmPluginObserver::new().with_on_span(move |span| spans_cb.lock().unwrap().push(span.clone()));
+  let loader = default_loader();
+  let compiled = compile_bytes(&loader, "otel-id-check", wasm, CompileOptions::default()).await.unwrap();
+  let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), Some(observer)).await;
+
+  // Control characters / uppercase / non-hex / wrong length -> rejected and safely correlated to the auto-created host invocation span (span_id falls back to EMPTY_SPAN_ID).
+  handle.call_service("svc", "bad1", pack("4bf92f35\r\n77b34da6a3ce929d0e0e47", "1122\x0033445566778", "AABBCCDDEEFF0011")).await.unwrap();
+  {
+    let recorded = spans.lock().unwrap();
+    let host = recorded.iter().find(|s| s.name == "svc.bad1").expect("host span");
+    let s = recorded.iter().find(|s| s.name == "id.check").expect("span");
+    assert_eq!(s.trace_id, host.trace_id);
+    assert_eq!(s.span_id, "0000000000000000");
+    assert_eq!(s.parent_span_id.as_deref(), Some(host.span_id.as_str()));
+  }
+  spans.lock().unwrap().clear();
+
+  // Invalid IDs with active host trace context -> correlate trace_id and parent_span_id to active host context.
+  let host_ctx = WasmTraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap();
+  with_trace_context(host_ctx, handle.call_service("svc", "bad2", pack("not-hex!\n", "0000000000000000", "bad\tparent"))).await.unwrap();
+  {
+    let recorded = spans.lock().unwrap();
+    let s = recorded.iter().find(|s| s.name == "id.check").expect("span");
+    assert_eq!(s.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(s.span_id, "0000000000000000");
+    assert_eq!(s.parent_span_id.as_deref(), Some("00f067aa0ba902b7"));
+  }
+  fiber.dispose().await.unwrap();
+}

@@ -41,9 +41,6 @@ fn wasi_http_request_and_response_builders_headers_and_body_helpers() {
     .body_postcard(&dto)
     .expect("encode postcard request");
   assert_eq!((req.method(), req.path_with_query(), req.path(), req.query()), (&Method::Post, "/api/items?page=2&tag=rust&flag", "/api/items", Some("page=2&tag=rust&flag")));
-  for (k, exp) in [("page", Some("2")), ("tag", Some("rust")), ("flag", Some("")), ("missing", None)] {
-    assert_eq!(req.query_param(k).expect("query_param").as_deref(), exp);
-  }
   assert_eq!((req.scheme_ref(), req.authority_str()), (Some(&Scheme::Https), Some("api.cordis.test")));
   assert_eq!((req.header_value("AUTHORIZATION"), req.header_value("x-temp"), req.header_value("content-type")), (Some("Bearer updated"), None, Some(POSTCARD_CONTENT_TYPE)));
   assert_eq!(req.header_values("x-trace").collect::<Vec<_>>(), vec!["abc", "def"]);
@@ -147,66 +144,6 @@ fn wasi_http_outgoing_native_validation_and_options() {
   check_err!(HttpError::Unsupported(_) => send_with_options(&up, Some(&opts), DEFAULT_MAX_HTTP_BODY_BYTES), send_streaming_with_options(&up, Some(&opts)), start_request_with_options(&up, Some(&opts)));
 }
 #[test]
-fn wasi_http_router_params_wildcards_method_dispatch_404_and_405() {
-  use cordis_package_sdk::streaming_http_handler;
-  use cordis_package_sdk::wasi_http::{ResponseWriter, RouteParams, Router, StreamingRequest, StreamingRouter};
-  let mut router = Router::new();
-  router
-    .get("/", |_, _| Response::text("root"))
-    .get("/users/me", |_, _| Response::text("static-me"))
-    .get("/users/:id", |_, p| Response::text(format!("user:{}", p.parse::<u64>("id").unwrap_or(0))))
-    .delete("/users/{id}", |_, p| Response::text(format!("delete:{}", p.get("id").unwrap_or(""))))
-    .get("/users/:id/posts/{post_id}", |_, p| Response::text(format!("u={} p={}", p.get("id").unwrap_or(""), p.get("post_id").unwrap_or(""))))
-    .get("/files/*path", |_, p| Response::text(format!("file:{}", p.get("path").unwrap_or(""))))
-    .get("/assets/{*rest}", |_, p| Response::text(format!("asset:{}", p.get("rest").unwrap_or(""))))
-    .any("/health", |req, _| Response::text(format!("ok:{}", req.method())))
-    .get("/api/:ver/static", |_, p| Response::text(format!("ver:{}", p.get("ver").unwrap_or(""))))
-    .get("/api/*fallback", |_, p| Response::text(format!("fb:{}", p.get("fallback").unwrap_or(""))));
-  for (req, exp) in [
-    (Request::get("/"), "root"),
-    (Request::get("/users/me"), "static-me"),
-    (Request::get("/users/42?expand=true"), "user:42"),
-    (Request::delete("/users/99"), "delete:99"),
-    (Request::get("/users/7/posts/abc"), "u=7 p=abc"),
-    (Request::get("/files/a/b/c.txt"), "file:a/b/c.txt"),
-    (Request::get("/assets/js/app.min.js"), "asset:js/app.min.js"),
-    (Request::get("/api/v1/static"), "ver:v1"),
-    (Request::get("/api/v1/other/path"), "fb:v1/other/path"),
-    (Request::post("/health"), "ok:POST"),
-    (Request::get("/health"), "ok:GET"),
-  ] {
-    assert_eq!(router.handle(req).body_text().unwrap(), exp);
-  }
-  let not_allowed = router.handle(Request::post("/users/42"));
-  assert_eq!((not_allowed.status_code(), not_allowed.header_value("allow")), (405, Some("DELETE, GET, HEAD")));
-  assert_eq!(router.handle(Request::get("/does/not/exist")).status_code(), 404);
-  let empty = RouteParams::new();
-  assert!((empty.is_empty(), empty.len(), empty.get("id")) == (true, 0, None));
-  streaming_http_handler!(EchoStream, |req: StreamingRequest, res: ResponseWriter| {
-    let mut sr = StreamingRouter::new();
-    sr.get("/stream/:id", |_, p, w| w.send(Response::text(format!("id={}", p.get("id").unwrap_or("")))));
-    sr.handle(req, res)
-  });
-  let _ = core::any::type_name::<EchoStream>();
-}
-#[test]
-fn wasi_http_router_empty_segment_resolution_and_empty_wildcard_tail() {
-  use cordis_package_sdk::wasi_http::Router;
-  let empty_router = Router::new();
-  for p in ["/", ""] {
-    assert_eq!(empty_router.handle(Request::get(p)).status_code(), 404);
-  }
-  let mut router = Router::new();
-  router.get("/", |_, _| Response::text("root-get")).head("/", |_, _| Response::no_content()).get("/files/*path", |_, p| Response::text(format!("file:{}", p.get("path").unwrap_or("<missing>"))));
-  for (p, exp) in [("/", "root-get"), ("", "root-get"), ("/files", "file:"), ("/files/", "file:")] {
-    assert_eq!(router.handle(Request::get(p)).body_text().expect("utf8"), exp);
-  }
-  for (p, allow) in [("/", "GET, HEAD"), ("/files", "GET, HEAD")] {
-    let r = router.handle(Request::post(p));
-    assert_eq!((r.status_code(), r.header_value("allow")), (405, Some(allow)));
-  }
-}
-#[test]
 fn wire_encode_bounded_roundtrips_items() {
   use cordis_package_sdk::codec::{DEFAULT_MAX_WIRE_PAYLOAD_BYTES, decode, encode_bounded};
   for i in 0..16u64 {
@@ -254,37 +191,6 @@ fn wasi_http_request_constructors_parse_full_urls_and_edge_cases() {
   }
 }
 #[test]
-fn wasi_http_router_exact_over_any_per_route_params_empty_tail_wildcard_and_merged_405() {
-  use cordis_package_sdk::wasi_http::Router;
-  let mut router = Router::new();
-  router
-    .any("/x", |req, _| Response::text(format!("any:{}", req.method())))
-    .get("/x", |_, _| Response::text("exact:GET"))
-    .get("/files", |_, _| Response::text("files-index"))
-    .post("/files/*rest", |_, p| Response::text(format!("files-post:{}", p.get("rest").unwrap_or("<missing>"))))
-    .get("/users/:user_id/posts", |_, p| Response::text(format!("user_id={}", p.get("user_id").unwrap_or("<missing>"))))
-    .post("/users/:id/settings", |_, p| Response::text(format!("id={}", p.get("id").unwrap_or("<missing>"))))
-    .get("/items/me", |_, _| Response::text("item-me"))
-    .delete("/items/:item_id", |_, p| Response::text(format!("del:{}", p.get("item_id").unwrap_or(""))))
-    .post("/items/*tail", |_, p| Response::text(format!("post:{}", p.get("tail").unwrap_or(""))))
-    .route(Method::Other("PURGE".into()), "/items/:other_id", |_, _| Response::text("purge"));
-  for (req, exp) in [
-    (Request::get("/x"), "exact:GET"),
-    (Request::post("/x"), "any:POST"),
-    (Request::get("/files"), "files-index"),
-    (Request::post("/files"), "files-post:"),
-    (Request::post("/files/a/b"), "files-post:a/b"),
-    (Request::get("/users/alice/posts"), "user_id=alice"),
-    (Request::post("/users/42/settings"), "id=42"),
-  ] {
-    assert_eq!(router.handle(req).body_text().unwrap(), exp);
-  }
-  for (req, allow) in [(Request::delete("/files"), "GET, HEAD, POST"), (Request::patch("/items/me"), "DELETE, GET, HEAD, POST, PURGE")] {
-    let r = router.handle(req);
-    assert_eq!((r.status_code(), r.header_value("allow")), (405, Some(allow)));
-  }
-}
-#[test]
 fn wasi_http_forbidden_headers_shared_predicate() {
   use cordis_package_wasm::wire::services::http::is_forbidden_http_header;
   for f in
@@ -302,13 +208,13 @@ fn wasi_http_headers_inline_indexed_spill_and_postcard_compat() {
   use cordis_package_sdk::{decode, encode};
   let mut hdrs = HttpHeaders::new();
   assert!(hdrs.is_empty());
-  for i in 0..8 {
+  for i in 0..32 {
     hdrs.append(format!("X-Key-{i}"), format!("v{i}"));
   }
-  assert_eq!((hdrs.len(), hdrs.get("x-key-0"), hdrs.get("X-KEY-7"), hdrs.get("x-missing")), (8, Some("v0"), Some("v7"), None));
-  hdrs.append("X-Key-8", "v8");
-  assert_eq!(hdrs.len(), 9);
-  for i in 0..9 {
+  assert_eq!((hdrs.len(), hdrs.get("x-key-0"), hdrs.get("X-KEY-31"), hdrs.get("x-missing")), (32, Some("v0"), Some("v31"), None));
+  hdrs.append("X-Key-32", "v32");
+  assert_eq!(hdrs.len(), 33);
+  for i in 0..33 {
     assert_eq!(hdrs.get(&format!("x-key-{i}")), Some(format!("v{i}").as_str()));
   }
   hdrs.append("X-Multi", "first");
@@ -322,7 +228,7 @@ fn wasi_http_headers_inline_indexed_spill_and_postcard_compat() {
   let (encoded_hdrs, encoded_vec) = (encode(&hdrs).expect("encode HttpHeaders"), encode(&pairs).expect("encode Vec"));
   assert_eq!(encoded_hdrs, encoded_vec);
   let decoded: HttpHeaders = decode(&encoded_vec).expect("decode HttpHeaders");
-  assert_eq!((&decoded, decoded.get("x-multi"), decoded.get("x-key-8")), (&hdrs, Some("only"), Some("v8")));
+  assert_eq!((&decoded, decoded.get("x-multi"), decoded.get("x-key-32")), (&hdrs, Some("only"), Some("v32")));
 }
 #[test]
 fn wasi_http_headers_logical_equality_across_inline_and_indexed_modes() {
@@ -337,13 +243,13 @@ fn wasi_http_headers_logical_equality_across_inline_and_indexed_modes() {
   };
   let promote_and_strip = |extra: &[(&str, &str)]| {
     let mut h = HttpHeaders::new();
-    for i in 0..9 {
+    for i in 0..33 {
       h.append(format!("X-Drop-{i}"), format!("d{i}"));
     }
     for &(k, v) in extra {
       h.append(k, v);
     }
-    for i in 0..9 {
+    for i in 0..33 {
       h.remove(&format!("x-drop-{i}"));
     }
     h
@@ -370,153 +276,6 @@ fn wasi_http_headers_logical_equality_across_inline_and_indexed_modes() {
   let (mut resp_a, mut resp_b) = (Response::text("ok"), Response::text("ok"));
   (resp_a.headers, resp_b.headers) = (inline, indexed);
   assert_eq!(resp_a, resp_b);
-}
-#[test]
-fn wasi_http_router_nest_merge_middleware_fallback_and_auto_head() {
-  use cordis_package_sdk::wasi_http::Router;
-  // 1. Sub-router with scoped middleware, fallback, params, wildcards, and GET/HEAD routes
-  let mut users = Router::new();
-  users
-    .middleware(|req, p, next| {
-      if req.header_value("x-block-users").is_some() {
-        return Response::forbidden("users-blocked");
-      }
-      next(req, p).header("x-scope", "users")
-    })
-    .get("/", |_, _| Response::text("users-index").header("x-handler", "get-index"))
-    .get("/:id", |_, p| Response::text(format!("user:{}", p.get("id").unwrap_or(""))).header("x-user", p.get("id").unwrap_or("")))
-    .head("/custom", |_, _| Response::no_content().header("x-explicit-head", "yes"))
-    .get("/custom", |_, _| Response::text("custom-get-body").header("x-explicit-head", "no"))
-    .post("/:id", |_, p| Response::created(format!("created:{}", p.get("id").unwrap_or(""))))
-    .get("/files/*rest", |_, p| Response::text(format!("ufile:{}", p.get("rest").unwrap_or(""))))
-    .fallback(|req, _| Response::not_found(format!("users-404:{}", req.path())));
-
-  // 2. Merged router with its own middleware
-  let mut admin = Router::new();
-  admin.layer(|req, p, next| next(req, p).header("x-admin", "1")).get("/admin/stats", |_, _| Response::text("stats-ok"));
-
-  // 3. Nested router under a parameterized prefix
-  let mut org_items = Router::new();
-  org_items.get("/items/:item_id", |_, p| Response::text(format!("{}:{}", p.get("org").unwrap_or(""), p.get("item_id").unwrap_or(""))));
-
-  // 4. Root router with layered middleware ordering + root fallback
-  let mut app = Router::new();
-  app
-    .middleware(|req, p, next| {
-      if req.header_value("x-auth") == Some("deny") {
-        return Response::unauthorized("denied-outer");
-      }
-      let mut resp = next(req, p);
-      let prev = resp.header_value("x-order").unwrap_or("").to_owned();
-      resp = resp.set_header("x-order", if prev.is_empty() { "outer".to_owned() } else { format!("{prev}->outer") });
-      resp
-    })
-    .layer(|req, p, next| {
-      let mut resp = next(req, p);
-      let prev = resp.header_value("x-order").unwrap_or("").to_owned();
-      resp = resp.set_header("x-order", if prev.is_empty() { "inner".to_owned() } else { format!("{prev}->inner") });
-      resp
-    })
-    .nest("///api/v1/users///", users)
-    .nest("/orgs/:org/", org_items)
-    .merge(admin)
-    .get("/health", |_, _| Response::text("ok").header("x-health", "1"))
-    .post("/submit", |_, _| Response::created("submitted"))
-    .fallback(|req, _| Response::not_found(format!("root-404:{}", req.path())));
-
-  for (req, status, body, hdrs) in [
-    (Request::get("/api/v1/users"), 200u16, "users-index", &[("x-scope", Some("users")), ("x-order", Some("inner->outer"))][..]),
-    (Request::get("/api/v1/users/"), 200, "users-index", &[]),
-    (Request::get("/api/v1/users/42"), 200, "user:42", &[("x-scope", Some("users"))]),
-    (Request::get("/api/v1/users/files/a/b.txt"), 200, "ufile:a/b.txt", &[("x-scope", Some("users"))]),
-    (Request::get("/orgs/acme/items/99"), 200, "acme:99", &[("x-scope", None)]),
-    (Request::get("/admin/stats"), 200, "stats-ok", &[("x-admin", Some("1")), ("x-scope", None)]),
-    (Request::get("/health"), 200, "ok", &[("x-admin", None), ("x-scope", None)]),
-    (Request::get("/api/v1/users/42").header("x-auth", "deny"), 401, "denied-outer", &[("x-order", None)]),
-    (Request::get("/api/v1/users/42").header("x-block-users", "1"), 403, "users-blocked", &[("x-order", Some("inner->outer"))]),
-    (Request::get("/api/v1/users/unknown/path"), 404, "users-404:/api/v1/users/unknown/path", &[("x-scope", Some("users")), ("x-order", Some("inner->outer"))]),
-    (Request::get("/nowhere"), 404, "root-404:/nowhere", &[("x-scope", None), ("x-order", Some("inner->outer"))]),
-    (Request::head("/api/v1/users/77"), 200, "", &[("x-user", Some("77")), ("x-scope", Some("users")), ("x-order", Some("inner->outer"))]),
-    (Request::head("/health"), 200, "", &[("x-health", Some("1"))]),
-    (Request::head("/api/v1/users/custom"), 204, "", &[("x-explicit-head", Some("yes"))]),
-  ] {
-    let r = app.handle(req);
-    assert_eq!((r.status_code(), r.body_text().unwrap()), (status, body));
-    for &(k, v) in hdrs {
-      assert_eq!(r.header_value(k), v);
-    }
-  }
-  for (req, allow, order) in [(Request::put("/api/v1/users/42"), "GET, HEAD, POST", Some("inner->outer")), (Request::head("/submit"), "POST", Some("inner->outer"))] {
-    let r = app.handle(req);
-    assert_eq!((r.status_code(), r.header_value("allow"), r.header_value("x-order")), (405, Some(allow), order));
-  }
-}
-#[test]
-fn wasi_http_streaming_router_nest_merge_middleware_fallback_and_auto_head() {
-  use cordis_package_sdk::wasi_http::{HttpHeaders, StreamingRouter};
-  use std::sync::{Arc, Mutex};
-  let trace: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
-
-  let mut sub = StreamingRouter::new();
-  let t_sub = Arc::clone(&trace);
-  sub
-    .middleware(move |req, p, w, next| {
-      t_sub.lock().unwrap().push("sub-mw");
-      if req.header_value("x-short").is_some() {
-        return w.send(Response::forbidden("short-circuit"));
-      }
-      next(req, p, w)
-    })
-    .get("/stream/:id", |_, p, w| {
-      let mut hdrs = HttpHeaders::new();
-      hdrs.append("x-stream-id", p.get("id").unwrap_or(""));
-      let mut out = w.start(200, hdrs)?;
-      out.write_str("chunk-1:")?;
-      out.write_str(p.get("id").unwrap_or(""))?;
-      out.finish()
-    })
-    .head("/explicit", |_, _, w| w.send(Response::no_content().header("x-head", "explicit")))
-    .get("/explicit", |_, _, w| w.send(Response::text("get-body").header("x-head", "get")))
-    .fallback(|req, _, w| w.send(Response::not_found(format!("stream-sub-404:{}", req.path()))));
-
-  let mut merged = StreamingRouter::new();
-  merged.post("/echo", |mut req, _, w| {
-    let body = req.body.read_to_end(1024)?;
-    w.send(Response::ok(body).header("x-echo", "1"))
-  });
-
-  let mut app = StreamingRouter::new();
-  let t_outer = Arc::clone(&trace);
-  app
-    .layer(move |req, p, w, next| {
-      t_outer.lock().unwrap().push("outer-mw");
-      next(req, p, w)
-    })
-    .nest("/v1/", sub)
-    .merge(merged)
-    .fallback(|req, _, w| w.send(Response::not_found(format!("stream-root-404:{}", req.path()))));
-
-  for (req, status, body, hdr, check_trace) in [
-    (Request::get("/v1/stream/7"), 200u16, "chunk-1:7", Some(("x-stream-id", "7")), true),
-    (Request::head("/v1/stream/7"), 200, "", Some(("x-stream-id", "7")), true),
-    (Request::head("/v1/explicit"), 204, "", Some(("x-head", "explicit")), false),
-    (Request::get("/v1/stream/7").header("x-short", "1"), 403, "short-circuit", None, false),
-    (Request::post("/echo").body_text("hello-stream"), 200, "hello-stream", Some(("x-echo", "1")), false),
-    (Request::get("/v1/missing"), 404, "stream-sub-404:/v1/missing", None, false),
-    (Request::get("/missing"), 404, "stream-root-404:/missing", None, false),
-  ] {
-    trace.lock().unwrap().clear();
-    let r = app.handle_buffered(req).expect("buffered dispatch");
-    assert_eq!((r.status_code(), r.body_text().unwrap()), (status, body));
-    if let Some((k, v)) = hdr {
-      assert_eq!(r.header_value(k), Some(v));
-    }
-    if check_trace {
-      assert_eq!(*trace.lock().unwrap(), vec!["outer-mw", "sub-mw"]);
-    }
-  }
-  let r_405 = app.handle_buffered(Request::delete("/echo")).expect("405");
-  assert_eq!((r_405.status_code(), r_405.header_value("allow")), (405, Some("POST")));
 }
 #[test]
 fn wasi_http_error_direction_and_typed_size_errors() {
@@ -559,7 +318,6 @@ impl IntoErrorResponse for ApiError {
 #[test]
 fn wasi_http_into_error_response_status_mapping_sanitization_and_custom_errors() {
   use cordis_package_sdk::GuestError;
-  use cordis_package_sdk::wasi_http::Router;
 
   // 1. Direct IntoResponse for HttpError and Result<T, HttpError>
   let r413_limit = Err::<&str, HttpError>(HttpError::RequestBodyTooLarge { size: 32, limit: 16 }).into_response();
@@ -616,7 +374,7 @@ fn wasi_http_into_error_response_status_mapping_sanitization_and_custom_errors()
     assert!(!body.contains(forbidden), "path {path} leaked {forbidden:?}");
   }
 
-  // 3. Custom domain error enum via dispatch_handler, http_handler!, and Router
+  // 3. Custom domain error enum via dispatch_handler and http_handler!
   http_handler!(DomainErrorHandler, |req: Request| -> Result<&'static str, ApiError> {
     match req.path() {
       "/bad" => Err(ApiError::BadInput("invalid email")),
@@ -629,123 +387,11 @@ fn wasi_http_into_error_response_status_mapping_sanitization_and_custom_errors()
     (dispatch_handler::<DomainErrorHandler>(Request::get("/missing")).status_code(), dispatch_handler::<DomainErrorHandler>(Request::get("/missing")).body_text().unwrap()),
     (404, "item not found")
   );
-
-  // 4. Router handlers and middleware returning generic IntoResponse types
-  let mut router = Router::new();
-  router
-    .middleware(|req, p, next| -> Result<Response, ApiError> {
-      if req.header_value("x-bad-mw").is_some() {
-        return Err(ApiError::BadInput("mw rejected"));
-      }
-      Ok(next(req, p).header("x-mw", "ok"))
-    })
-    .get("/str", |_, _| "hello-str")
-    .post("/tuple", |_, _| (201, "created-tuple"))
-    .get("/http-err", |_, _| HttpError::PayloadTooLarge)
-    .get("/res-413", |_, _| Err::<&'static str, HttpError>(HttpError::RequestBodyTooLarge { size: 99, limit: 12 }))
-    .get("/res-502", |_, _| Err::<&'static str, HttpError>(HttpError::BodyTooLarge { size: 99, limit: 12 }))
-    .get("/res-500", |_, _| Err::<&'static str, &str>("secret-router-err"))
-    .get("/res-domain", |_, _| Err::<&'static str, ApiError>(ApiError::NotFound("no such record")))
-    .fallback(|_, _| (404, "custom-fallback"));
-
-  for (req, status, body) in [
-    (Request::get("/str"), 200u16, "hello-str"),
-    (Request::head("/str"), 200, ""),
-    (Request::post("/tuple"), 201, "created-tuple"),
-    (Request::get("/http-err"), 413, "HTTP request body exceeds maximum allowed size"),
-    (Request::get("/res-413"), 413, "HTTP request body exceeds limit of 12 bytes"),
-    (Request::get("/res-502"), 502, "upstream HTTP response body exceeds limit of 12 bytes"),
-    (Request::get("/res-500"), 500, "internal HTTP request error"),
-    (Request::get("/res-domain"), 404, "no such record"),
-    (Request::get("/str").header("x-bad-mw", "1"), 400, "mw rejected"),
-    (Request::get("/unknown"), 404, "custom-fallback"),
-  ] {
-    let resp = router.handle(req);
-    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (status, body));
-  }
-}
-
-#[test]
-fn wasi_http_router_nested_wildcards_head_allow_and_fallback_prefix_params() {
-  use cordis_package_sdk::wasi_http::{Router, StreamingRouter};
-
-  // 1. Wildcard-prefixed Router::nest with root, static, param, and fallback routes
-  let mut wild_sub = Router::new();
-  wild_sub
-    .get("/", |_, p| format!("root:{}", p.get("rest").unwrap_or("<none>")))
-    .get("/info", |_, p| format!("info:{}", p.get("rest").unwrap_or("<none>")))
-    .get("/items/:id", |_, p| format!("item:{}:{}", p.get("rest").unwrap_or("<none>"), p.get("id").unwrap_or("<none>")));
-
-  let mut wild_fb_sub = Router::new();
-  wild_fb_sub.get("/status", |_, p| format!("status:{}", p.get("tail").unwrap_or("<none>"))).fallback(|req, p| (404, format!("wild-fb:{}@{}", p.get("tail").unwrap_or("<none>"), req.path())));
-
-  // 2. Parameterized prefix with nested fallback + sibling route that must NOT receive leaked fallback params
-  let mut org_sub = Router::new();
-  org_sub
-    .get("/members/:member", |_, p| format!("org={} member={}", p.get("org").unwrap_or("<none>"), p.get("member").unwrap_or("<none>")))
-    .fallback(|req, p| (404, format!("org-fb:org={} path={}", p.get("org").unwrap_or("<none>"), req.path())));
-
-  let mut app = Router::new();
-  app
-    .nest("/prefix/*rest", wild_sub)
-    .nest("/files/*tail", wild_fb_sub)
-    .nest("/orgs/:org", org_sub)
-    .get("/:a/:b/special", |_, p| format!("sibling:a={} b={} org={}", p.get("a").unwrap_or("<none>"), p.get("b").unwrap_or("<none>"), p.get("org").unwrap_or("<none>")));
-
-  for (req, status, body) in [
-    (Request::get("/prefix"), 200u16, "root:"),
-    (Request::get("/prefix/"), 200, "root:"),
-    (Request::get("/prefix/a/b"), 200, "root:a/b"),
-    (Request::get("/prefix/info"), 200, "info:"),
-    (Request::get("/prefix/a/b/info"), 200, "info:a/b"),
-    (Request::get("/prefix/items/42"), 200, "item::42"),
-    (Request::get("/prefix/x/y/items/42"), 200, "item:x/y:42"),
-    (Request::get("/files"), 404, "wild-fb:@/files"),
-    (Request::get("/files/"), 404, "wild-fb:@/files/"),
-    (Request::get("/files/status"), 200, "status:"),
-    (Request::get("/files/dir/status"), 200, "status:dir"),
-    (Request::get("/files/a/b/missing"), 404, "wild-fb:a/b/missing@/files/a/b/missing"),
-    (Request::get("/orgs/acme/members/bob"), 200, "org=acme member=bob"),
-    (Request::get("/orgs/acme/unknown"), 404, "org-fb:org=acme path=/orgs/acme/unknown"),
-    (Request::get("/orgs/acme/special"), 200, "sibling:a=orgs b=acme org=<none>"),
-  ] {
-    let r = app.handle(req);
-    assert_eq!((r.status_code(), r.body_text().unwrap()), (status, body));
-  }
-
-  let r405 = app.handle(Request::post("/files/dir/status"));
-  assert_eq!((r405.status_code(), r405.header_value("allow")), (405, Some("GET, HEAD")));
-
-  // 3. StreamingRouter wildcard-prefixed nest + fallback + prefix params + 405 HEAD Allow
-  let mut stream_sub = StreamingRouter::new();
-  stream_sub
-    .get("/meta", |_, p, w| w.send(Response::text(format!("smeta:{}", p.get("rest").unwrap_or("<none>")))))
-    .fallback(|_, p, w| w.send(Response::not_found(format!("sfb:{}", p.get("rest").unwrap_or("<none>")))));
-
-  let mut stream_org = StreamingRouter::new();
-  stream_org.fallback(|_, p, w| w.send(Response::not_found(format!("sorg:{}", p.get("org").unwrap_or("<none>")))));
-
-  let mut stream_app = StreamingRouter::new();
-  stream_app.nest("/stream/*rest", stream_sub).nest("/sorgs/:org", stream_org);
-
-  for (req, status, body) in [
-    (Request::get("/stream"), 404u16, "sfb:"),
-    (Request::get("/stream/"), 404, "sfb:"),
-    (Request::get("/stream/meta"), 200, "smeta:"),
-    (Request::get("/stream/a/b/meta"), 200, "smeta:a/b"),
-    (Request::get("/stream/a/b/other"), 404, "sfb:a/b/other"),
-    (Request::get("/sorgs/beta/missing"), 404, "sorg:beta"),
-  ] {
-    let r = stream_app.handle_buffered(req).expect("streaming dispatch");
-    assert_eq!((r.status_code(), r.body_text().unwrap()), (status, body));
-  }
-  let s405 = stream_app.handle_buffered(Request::delete("/stream/meta")).expect("405");
-  assert_eq!((s405.status_code(), s405.header_value("allow")), (405, Some("GET, HEAD")));
 }
 
 #[test]
 fn wasi_http_incoming_and_outgoing_trailers() {
-  use cordis_package_sdk::wasi_http::{HttpHeaders, IncomingBodyStream, StreamingResponse, StreamingRouter};
+  use cordis_package_sdk::wasi_http::{HttpHeaders, IncomingBodyStream, ResponseWriter, StreamingHttpHandler, StreamingRequest, StreamingResponse, dispatch_streaming_handler};
 
   // 1. Incoming trailers: pre-EOF error, EOF resolution, and cached repeated calls
   let mut expected = HttpHeaders::new();
@@ -778,48 +424,61 @@ fn wasi_http_incoming_and_outgoing_trailers() {
   }
 
   // 4. Outgoing trailers: valid, empty, suppressed on HEAD, forbidden, and invalid CRLF
-  let mut router = StreamingRouter::new();
-  router
-    .get("/with-trailers", |_, _, w| {
-      let mut out = w.start(200, HttpHeaders::new())?;
-      out.write_str("streamed-body")?;
-      let mut trailers = HttpHeaders::new();
-      trailers.append("x-digest", "deadbeef");
-      out.finish_with_trailers(trailers)
-    })
-    .get("/empty-trailers", |_, _, w| {
-      let mut out = w.start(200, HttpHeaders::new())?;
-      out.write_str("no-trailers")?;
-      out.finish_with_trailers(HttpHeaders::new())
-    })
-    .get("/forbidden-trailer", |_, _, w| {
-      let mut out = w.start(200, HttpHeaders::new())?;
-      out.write_str("bad")?;
-      let mut trailers = HttpHeaders::new();
-      trailers.append("content-length", "3");
-      out.finish_with_trailers(trailers)
-    })
-    .get("/invalid-trailer", |_, _, w| {
-      let out = w.start(200, HttpHeaders::new())?;
-      let mut trailers = HttpHeaders::new();
-      trailers.append("x-bad\r\nname", "val");
-      out.finish_with_trailers(trailers)
-    });
+  struct TrailerHandler;
+  impl StreamingHttpHandler for TrailerHandler {
+    fn handle(req: StreamingRequest, w: ResponseWriter) -> Result<(), HttpError> {
+      match req.path() {
+        "/with-trailers" => {
+          let mut out = w.start(200, HttpHeaders::new())?;
+          out.write_str("streamed-body")?;
+          let mut trailers = HttpHeaders::new();
+          trailers.append("x-digest", "deadbeef");
+          out.finish_with_trailers(trailers)
+        }
+        "/empty-trailers" => {
+          let mut out = w.start(200, HttpHeaders::new())?;
+          out.write_str("no-trailers")?;
+          out.finish_with_trailers(HttpHeaders::new())
+        }
+        "/forbidden-trailer" => {
+          let mut out = w.start(200, HttpHeaders::new())?;
+          out.write_str("bad")?;
+          let mut trailers = HttpHeaders::new();
+          trailers.append("content-length", "3");
+          out.finish_with_trailers(trailers)
+        }
+        "/invalid-trailer" => {
+          let out = w.start(200, HttpHeaders::new())?;
+          let mut trailers = HttpHeaders::new();
+          trailers.append("x-bad\r\nname", "val");
+          out.finish_with_trailers(trailers)
+        }
+        other => {
+          let name = other.trim_start_matches("/forbidden/");
+          let mut out = w.start(200, HttpHeaders::new())?;
+          out.write_str("x")?;
+          let mut trailers = HttpHeaders::new();
+          trailers.append(name, "val");
+          out.finish_with_trailers(trailers)
+        }
+      }
+    }
+  }
 
-  let ok = router.handle_buffered(Request::get("/with-trailers")).expect("valid outgoing trailers");
+  let ok = dispatch_streaming_handler::<TrailerHandler>(Request::get("/with-trailers")).expect("valid outgoing trailers");
   assert_eq!((ok.status_code(), ok.body_text().unwrap()), (200, "streamed-body"));
   assert_eq!(ok.trailers().and_then(|t| t.get("x-digest")), Some("deadbeef"));
 
-  let empty = router.handle_buffered(Request::get("/empty-trailers")).expect("empty outgoing trailers");
+  let empty = dispatch_streaming_handler::<TrailerHandler>(Request::get("/empty-trailers")).expect("empty outgoing trailers");
   assert_eq!((empty.status_code(), empty.body_text().unwrap()), (200, "no-trailers"));
   assert!(empty.trailers().is_none());
 
-  let head = router.handle_buffered(Request::head("/with-trailers")).expect("HEAD suppresses body and trailers");
+  let head = dispatch_streaming_handler::<TrailerHandler>(Request::head("/with-trailers")).expect("HEAD suppresses body and trailers");
   assert_eq!((head.status_code(), head.body_text().unwrap()), (200, ""));
   assert!(head.trailers().is_none());
 
   for req in [Request::get("/forbidden-trailer"), Request::head("/forbidden-trailer"), Request::get("/invalid-trailer")] {
-    let err = router.handle_buffered(req).expect_err("forbidden or invalid trailer must fail");
+    let err = dispatch_streaming_handler::<TrailerHandler>(req).expect_err("forbidden or invalid trailer must fail");
     assert!(matches!(err, HttpError::InvalidHeader(_)), "unexpected error: {err:?}");
   }
 
@@ -828,23 +487,14 @@ fn wasi_http_incoming_and_outgoing_trailers() {
     "set-cookie", "authorization", "host", "transfer-encoding", "content-length", "content-type", "content-encoding", "content-range", "cache-control", "age", "date", "location", "www-authenticate",
     "cookie", "trailer", "te", "upgrade", "connection",
   ] {
-    let mut r = StreamingRouter::new();
-    let name = forbidden.to_owned();
-    r.get("/t", move |_, _, w| {
-      let mut out = w.start(200, HttpHeaders::new())?;
-      out.write_str("x")?;
-      let mut trailers = HttpHeaders::new();
-      trailers.append(name.clone(), "val");
-      out.finish_with_trailers(trailers)
-    });
-    let err = r.handle_buffered(Request::get("/t")).expect_err(&format!("forbidden trailer {forbidden} must fail"));
+    let err = dispatch_streaming_handler::<TrailerHandler>(Request::get(format!("/forbidden/{forbidden}"))).expect_err(&format!("forbidden trailer {forbidden} must fail"));
     assert!(matches!(err, HttpError::InvalidHeader(_)), "unexpected error for {forbidden}: {err:?}");
   }
 }
 
 #[test]
 fn wasi_http_response_writer_send_validates_trailers_before_committing() {
-  use cordis_package_sdk::wasi_http::{HttpHeaders, ResponseWriter, StreamingHttpHandler, StreamingRequest, StreamingRouter, dispatch_streaming_handler};
+  use cordis_package_sdk::wasi_http::{HttpHeaders, ResponseWriter, StreamingHttpHandler, StreamingRequest, dispatch_streaming_handler};
 
   fn mk_trailers(name: &str, value: &str) -> HttpHeaders {
     let mut trailers = HttpHeaders::new();
@@ -896,76 +546,11 @@ fn wasi_http_response_writer_send_validates_trailers_before_committing() {
     let err = dispatch_streaming_handler::<SendTrailersHandler>(Request::get(path)).expect_err("slot must remain uncommitted after trailer error");
     assert!(matches!(err, HttpError::Transport(ref msg) if msg.contains("without starting a response")), "path {path}: {err:?}");
   }
-
-  let mut router = StreamingRouter::new();
-  router
-    .get("/valid", |_, _, w| w.send(Response::text("router-body").header("x-route", "ok").with_trailers(mk_trailers("x-digest", "deadbeef"))))
-    .get("/empty-some", |_, _, w| {
-      let mut resp = Response::text("router-empty");
-      resp.trailers = Some(HttpHeaders::new());
-      w.send(resp)
-    })
-    .get("/forbidden", |_, _, w| w.send(Response::text("bad").with_trailers(mk_trailers("content-length", "3"))))
-    .get("/invalid", |_, _, w| w.send(Response::text("bad").with_trailers(mk_trailers("x-bad\r\nname", "val"))))
-    .get("/forbidden-swallow", |_, _, w| {
-      let err = w.send(Response::text("bad").with_trailers(mk_trailers("content-length", "3"))).expect_err("forbidden trailer must fail");
-      assert!(matches!(err, HttpError::InvalidHeader(_)), "unexpected error: {err:?}");
-      Ok(())
-    })
-    .get("/invalid-swallow", |_, _, w| {
-      let err = w.send(Response::text("bad").with_trailers(mk_trailers("x-bad\r\nname", "val"))).expect_err("invalid trailer must fail");
-      assert!(matches!(err, HttpError::InvalidHeader(_)), "unexpected error: {err:?}");
-      Ok(())
-    });
-
-  let r_get = router.handle_buffered(Request::get("/valid")).expect("GET via StreamingRouter::handle_buffered");
-  assert_eq!((r_get.status_code(), r_get.body_text().unwrap(), r_get.header_value("x-route")), (200, "router-body", Some("ok")));
-  assert_eq!(r_get.trailers().and_then(|t| t.get("x-digest")), Some("deadbeef"));
-
-  let r_head = router.handle_buffered(Request::head("/valid")).expect("HEAD fallback suppresses body and trailers in ResponseWriter::send");
-  assert_eq!((r_head.status_code(), r_head.body_text().unwrap(), r_head.header_value("x-route")), (200, "", Some("ok")));
-  assert!(r_head.trailers().is_none());
-
-  let r_empty = router.handle_buffered(Request::get("/empty-some")).expect("Some(empty) trailers via StreamingRouter");
-  assert_eq!((r_empty.status_code(), r_empty.body_text().unwrap()), (200, "router-empty"));
-  assert!(r_empty.trailers().is_none());
-
-  for req in [Request::get("/forbidden"), Request::head("/forbidden"), Request::get("/invalid"), Request::head("/invalid")] {
-    let err = router.handle_buffered(req).expect_err("invalid/forbidden trailer must fail");
-    assert!(matches!(err, HttpError::InvalidHeader(_)), "unexpected error: {err:?}");
-  }
-
-  for req in [Request::get("/forbidden-swallow"), Request::head("/forbidden-swallow"), Request::get("/invalid-swallow"), Request::head("/invalid-swallow")] {
-    let err = router.handle_buffered(req).expect_err("slot must remain uncommitted after trailer error");
-    assert!(matches!(err, HttpError::Transport(ref msg) if msg.contains("without starting a response")), "unexpected error: {err:?}");
-  }
-}
-
-#[test]
-fn wasi_http_router_head_fallback_strips_body_and_trailers() {
-  use cordis_package_sdk::wasi_http::{HttpHeaders, Router};
-
-  let mut router = Router::new();
-  router.get("/report", |_, _| {
-    let mut trailers = HttpHeaders::new();
-    trailers.append("x-digest", "sha256:999");
-    Response::text("report-body").header("x-report", "v1").with_trailers(trailers)
-  });
-
-  let get_resp = router.handle(Request::get("/report"));
-  assert_eq!((get_resp.status_code(), get_resp.body_text().unwrap()), (200, "report-body"));
-  assert_eq!((get_resp.header_value("content-type"), get_resp.header_value("x-report")), (Some(TEXT_CONTENT_TYPE), Some("v1")));
-  assert_eq!(get_resp.trailers().and_then(|t| t.get("x-digest")), Some("sha256:999"));
-
-  let head_resp = router.handle(Request::head("/report"));
-  assert_eq!((head_resp.status_code(), head_resp.body_text().unwrap()), (200, ""));
-  assert_eq!((head_resp.header_value("content-type"), head_resp.header_value("x-report")), (Some(TEXT_CONTENT_TYPE), Some("v1")));
-  assert!(head_resp.trailers().is_none());
 }
 
 #[test]
 fn wasi_http_streaming_head_suppresses_body_and_trailers_across_all_paths() {
-  use cordis_package_sdk::wasi_http::{HttpHeaders, ResponseWriter, StreamingHttpHandler, StreamingRequest, StreamingRouter, dispatch_streaming_handler};
+  use cordis_package_sdk::wasi_http::{HttpHeaders, ResponseWriter, StreamingHttpHandler, StreamingRequest, dispatch_streaming_handler};
 
   fn mk_trailers(k: &str, v: &str) -> HttpHeaders {
     let mut t = HttpHeaders::new();
@@ -1007,449 +592,6 @@ fn wasi_http_streaming_head_suppresses_body_and_trailers_across_all_paths() {
     assert!(head.trailers().is_none(), "path {path} must suppress trailers");
   }
   assert!(matches!(dispatch_streaming_handler::<DirectStreamingHandler>(Request::head("/bad-trailer")), Err(HttpError::InvalidHeader(_))));
-
-  // 2. StreamingRouter::handle_buffered across direct .head(), .any(), .fallback(), HEAD-to-GET, 405, and middleware short-circuit
-  let mut router = StreamingRouter::new();
-  router
-    .middleware(|req, p, w, next| {
-      if req.header_value("x-deny").is_some() {
-        return w.send(Response::forbidden("denied-body").header("x-mw", "blocked").with_trailers(mk_trailers("x-mw-trailer", "1")));
-      }
-      next(req, p, w)
-    })
-    .head("/direct-head", |_, _, w| {
-      let mut hdrs = HttpHeaders::new();
-      hdrs.append("content-type", TEXT_CONTENT_TYPE);
-      hdrs.append("etag", "\"direct\"");
-      hdrs.append("x-content-length", "99");
-      let mut out = w.start(200, hdrs)?;
-      out.write_str("must-not-appear")?;
-      out.finish_with_trailers(mk_trailers("x-digest", "drop-me"))
-    })
-    .head("/direct-head-send", |_, _, w| w.send(Response::text("must-not-appear").header("etag", "\"direct-send\"").with_trailers(mk_trailers("x-digest", "drop-me"))))
-    .get("/get-only", |_, _, w| w.send(Response::text("get-payload").header("etag", "\"get\"").header("x-content-length", "11").with_trailers(mk_trailers("x-digest", "sha256:get"))))
-    .any("/any-route", |req, _, w| w.send(Response::text(format!("any:{}", req.method())).header("etag", "\"any\"").with_trailers(mk_trailers("x-digest", "sha256:any"))))
-    .post("/post-only", |_, _, w| w.send(Response::created("created")))
-    .fallback(|req, _, w| w.send(Response::not_found(format!("fb:{}", req.path())).header("x-fallback", "1").with_trailers(mk_trailers("x-fb-trailer", "drop"))));
-
-  // Non-HEAD sanity checks
-  let get_any = router.handle_buffered(Request::get("/any-route")).expect("GET /any-route");
-  assert_eq!((get_any.status_code(), get_any.body_text().unwrap(), get_any.trailers().and_then(|t| t.get("x-digest"))), (200, "any:GET", Some("sha256:any")));
-  let get_fb = router.handle_buffered(Request::get("/missing")).expect("GET /missing fallback");
-  assert_eq!((get_fb.status_code(), get_fb.body_text().unwrap(), get_fb.trailers().and_then(|t| t.get("x-fb-trailer"))), (404, "fb:/missing", Some("drop")));
-
-  // All HEAD paths must produce empty body and no trailers while preserving status and explicit headers
-  for (req, status, hdr_k, hdr_v) in [
-    (Request::head("/direct-head"), 200u16, "x-content-length", "99"),
-    (Request::head("/direct-head-send"), 200, "etag", "\"direct-send\""),
-    (Request::head("/get-only"), 200, "x-content-length", "11"),
-    (Request::head("/any-route"), 200, "etag", "\"any\""),
-    (Request::head("/missing"), 404, "x-fallback", "1"),
-    (Request::head("/post-only"), 405, "allow", "POST"),
-    (Request::head("/get-only").header("x-deny", "1"), 403, "x-mw", "blocked"),
-  ] {
-    let resp = router.handle_buffered(req).expect("HEAD streaming router dispatch");
-    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (status, ""), "expected empty body for status {status}");
-    assert!(resp.trailers().is_none(), "expected no trailers for status {status}");
-    assert_eq!(resp.header_value(hdr_k), Some(hdr_v), "expected header {hdr_k}={hdr_v}");
-  }
-
-  // Default 404 (no fallback registered) also suppresses body on HEAD while keeping GET body
-  let bare = StreamingRouter::new();
-  let bare_get = bare.handle_buffered(Request::get("/nope")).expect("GET 404");
-  assert_eq!((bare_get.status_code(), bare_get.body_text().unwrap()), (404, "Not Found"));
-  let bare_head = bare.handle_buffered(Request::head("/nope")).expect("HEAD 404");
-  assert_eq!((bare_head.status_code(), bare_head.body_text().unwrap(), bare_head.header_value("content-type")), (404, "", Some(TEXT_CONTENT_TYPE)));
-  assert!(bare_head.trailers().is_none());
-}
-
-#[test]
-fn wasi_http_request_extensions_and_middleware_context() {
-  use cordis_package_sdk::wasi_http::{Extensions, Router, StreamingRouter};
-
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  struct TenantId(String);
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  struct TraceId(u64);
-
-  // 1. Standalone Extensions container operations
-  let mut ext = Extensions::new();
-  assert_eq!((ext.is_empty(), ext.len(), ext.contains::<TraceId>()), (true, 0, false));
-  assert_eq!(ext.insert(TraceId(10)), None);
-  assert_eq!(ext.insert(TraceId(20)), Some(TraceId(10)));
-  assert_eq!((ext.len(), ext.is_empty(), ext.contains::<TraceId>()), (1, false, true));
-  assert_eq!(ext.get::<TraceId>(), Some(&TraceId(20)));
-  if let Some(t) = ext.get_mut::<TraceId>() {
-    t.0 += 5;
-  }
-  assert_eq!(ext.get::<TraceId>(), Some(&TraceId(25)));
-  assert_eq!(ext.remove::<TraceId>(), Some(TraceId(25)));
-  assert!(ext.is_empty() && ext.remove::<TraceId>().is_none());
-  ext.insert(TenantId("acme".into()));
-  ext.clear();
-  assert!(ext.is_empty());
-
-  // 2. Request<B> extension ergonomics, Clone independence, PartialEq semantics, and map_body preservation
-  let mut req = Request::get("/items").with_extension(TenantId("acme".into()));
-  assert_eq!(req.insert_extension(TraceId(7)), None);
-  assert_eq!(req.extension::<TenantId>(), Some(&TenantId("acme".into())));
-  assert_eq!(req.extensions().len(), 2);
-
-  let mut cloned = req.clone();
-  assert_eq!(cloned, req);
-  if let Some(t) = cloned.extension_mut::<TraceId>() {
-    t.0 = 99;
-  }
-  assert_eq!(req.extension::<TraceId>(), Some(&TraceId(7)));
-  assert_eq!(cloned.extension::<TraceId>(), Some(&TraceId(99)));
-  // PartialEq compares HTTP request fields, ignoring type-erased extensions (matching http::Request)
-  assert_eq!(cloned, Request::get("/items"));
-  assert!(format!("{req:?}").contains("Extensions"));
-
-  let mapped = req.map_body(|b| b.len());
-  assert_eq!(mapped.body, 0);
-  assert_eq!(mapped.extension::<TenantId>(), Some(&TenantId("acme".into())));
-  assert_eq!(mapped.extension::<TraceId>(), Some(&TraceId(7)));
-
-  // 3. Middleware-to-handler typed context passing in Router
-  let mut router = Router::new();
-  router
-    .middleware(|mut req, p, next| {
-      if let Some(tenant) = req.header_value("x-tenant").map(str::to_owned) {
-        req.insert_extension(TenantId(tenant));
-      }
-      req.insert_extension(TraceId(100));
-      next(req, p)
-    })
-    .layer(|mut req, p, next| {
-      if let Some(trace) = req.extension_mut::<TraceId>() {
-        trace.0 += 1;
-      }
-      next(req, p)
-    })
-    .get("/whoami", |mut req, _| {
-      let tenant = req.remove_extension::<TenantId>().map_or_else(|| "anon".to_owned(), |t| t.0);
-      let trace = req.extension::<TraceId>().map_or(0, |t| t.0);
-      assert!(req.extension::<TenantId>().is_none());
-      Response::text(format!("{tenant}:{trace}"))
-    });
-
-  assert_eq!(router.handle(Request::get("/whoami").header("x-tenant", "cordis")).body_text().unwrap(), "cordis:101");
-  assert_eq!(router.handle(Request::get("/whoami")).body_text().unwrap(), "anon:101");
-
-  // 4. Pre-populated extensions and middleware-to-handler context passing in StreamingRouter
-  let mut srouter = StreamingRouter::new();
-  srouter
-    .middleware(|mut req, p, w, next| {
-      req.insert_extension(TraceId(555));
-      next(req, p, w)
-    })
-    .get("/stream-ctx", |req, _, w| {
-      let tenant = req.extension::<TenantId>().map_or("none", |t| t.0.as_str());
-      let trace = req.extension::<TraceId>().map_or(0, |t| t.0);
-      w.send(Response::text(format!("{tenant}:{trace}")))
-    });
-
-  let sreq = Request::get("/stream-ctx").with_extension(TenantId("edge".into()));
-  let sresp = srouter.handle_buffered(sreq).expect("streaming ctx");
-  assert_eq!((sresp.status_code(), sresp.body_text().unwrap()), (200, "edge:555"));
-}
-
-#[test]
-fn wasi_http_stateful_router_and_streaming_router() {
-  use cordis_package_sdk::wasi_http::{Router, StreamingRouter};
-  use std::sync::atomic::{AtomicUsize, Ordering};
-
-  struct AppState {
-    service: String,
-    hits: AtomicUsize,
-  }
-  struct AdminState {
-    realm: String,
-  }
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  struct ServiceTag(String);
-
-  // 1. Stateful Router::with_state with stateful + stateless routes, middleware, nesting, and fallback
-  let mut shared_sub = Router::with_state(AppState { service: "unused-parent-wins".into(), hits: AtomicUsize::new(0) });
-  shared_sub
-    .middleware_with_state(|req, p, state, next| next(req, p, state).header("x-sub-svc", state.service.as_str()))
-    .get_with_state("/items/:id", |_, p, state| {
-      let n = state.hits.fetch_add(1, Ordering::Relaxed) + 1;
-      Response::text(format!("{}:{}:{}", state.service, p.get("id").unwrap_or(""), n))
-    })
-    .fallback_with_state(|req, _, state| Response::not_found(format!("sub-404:{}:{}", state.service, req.path())));
-
-  let mut admin_sub = Router::with_state(AdminState { realm: "ops".into() });
-  admin_sub
-    .middleware_with_state(|req, p, state, next| next(req, p, state).header("x-realm", state.realm.as_str()))
-    .get_with_state("/status", |_, _, state| Response::text(format!("admin:{}", state.realm)))
-    .fallback_with_state(|req, _, state| Response::not_found(format!("admin-404:{}:{}", state.realm, req.path())));
-
-  let mut health_stateless = Router::new();
-  health_stateless.get("/ping", |_, _| Response::text("pong"));
-
-  let mut app = Router::with_state(AppState { service: "gateway".into(), hits: AtomicUsize::new(0) });
-  app.state_mut().service = "gateway-v2".into();
-  assert_eq!(app.state().service, "gateway-v2");
-
-  app
-    .middleware_with_state(|mut req, p, state, next| {
-      req.insert_extension(ServiceTag(state.service.clone()));
-      next(req, p, state).header("x-outer-svc", state.service.as_str())
-    })
-    // Stateless middleware must still forward &AppState to downstream stateful handlers
-    .layer(|req, p, next| next(req, p).header("x-stateless-mw", "1"))
-    .get("/stateless", |req, _| Response::text(req.extension::<ServiceTag>().map_or("none", |t| t.0.as_str())))
-    .post_with_state("/submit", |_, _, state| Response::created(format!("submitted:{}", state.service)))
-    .nest("/api", shared_sub)
-    .nest_with_state("/admin", admin_sub)
-    .merge_with_state(health_stateless)
-    .fallback_with_state(|req, _, state| Response::not_found(format!("root-404:{}:{}", state.service, req.path())));
-
-  for (req, status, body, hdrs) in [
-    (Request::get("/api/items/42"), 200u16, "gateway-v2:42:1", &[("x-outer-svc", "gateway-v2"), ("x-sub-svc", "gateway-v2"), ("x-stateless-mw", "1")][..]),
-    (Request::get("/api/items/43"), 200, "gateway-v2:43:2", &[("x-outer-svc", "gateway-v2")]),
-    (Request::get("/api/missing"), 404, "sub-404:gateway-v2:/api/missing", &[("x-sub-svc", "gateway-v2")]),
-    (Request::get("/admin/status"), 200, "admin:ops", &[("x-outer-svc", "gateway-v2"), ("x-realm", "ops")]),
-    (Request::get("/admin/nope"), 404, "admin-404:ops:/admin/nope", &[("x-realm", "ops")]),
-    (Request::get("/ping"), 200, "pong", &[("x-outer-svc", "gateway-v2")]),
-    (Request::get("/stateless"), 200, "gateway-v2", &[("x-stateless-mw", "1")]),
-    (Request::post("/submit"), 201, "submitted:gateway-v2", &[("x-outer-svc", "gateway-v2")]),
-    (Request::get("/nowhere"), 404, "root-404:gateway-v2:/nowhere", &[("x-outer-svc", "gateway-v2")]),
-  ] {
-    let r = app.handle(req);
-    assert_eq!((r.status_code(), r.body_text().unwrap()), (status, body));
-    for &(k, v) in hdrs {
-      assert_eq!(r.header_value(k), Some(v));
-    }
-  }
-  assert_eq!(app.state().hits.load(Ordering::Relaxed), 2);
-
-  // into_stateless converts Router<AppState> into Router<()> while preserving state in routes, middleware, and 405
-  let stateless_app: Router = app.into_stateless();
-  let r_ok = stateless_app.handle(Request::get("/api/items/99"));
-  assert_eq!((r_ok.status_code(), r_ok.body_text().unwrap(), r_ok.header_value("x-outer-svc")), (200, "gateway-v2:99:3", Some("gateway-v2")));
-  let r_405 = stateless_app.handle(Request::delete("/submit"));
-  assert_eq!((r_405.status_code(), r_405.header_value("allow"), r_405.header_value("x-outer-svc")), (405, Some("POST"), Some("gateway-v2")));
-
-  // 2. Stateful StreamingRouter::with_state with middleware, nesting, fallback, HEAD suppression, and into_stateless
-  let mut stream_admin = StreamingRouter::with_state(AdminState { realm: "stream-ops".into() });
-  stream_admin.get_with_state("/info", |_, _, w, state| w.send(Response::text(format!("s-admin:{}", state.realm))));
-
-  let mut sapp = StreamingRouter::with_state(AppState { service: "stream-gw".into(), hits: AtomicUsize::new(0) });
-  sapp
-    .middleware_with_state(|mut req, p, w, state, next| {
-      req.insert_extension(ServiceTag(state.service.clone()));
-      next(req, p, w, state)
-    })
-    .layer(|req, p, w, next| next(req, p, w))
-    .get_with_state("/count/:id", |req, p, w, state| {
-      let n = state.hits.fetch_add(1, Ordering::Relaxed) + 1;
-      let tag = req.extension::<ServiceTag>().map_or("none", |t| t.0.as_str());
-      w.send(Response::text(format!("{tag}:{}:{n}", p.get("id").unwrap_or(""))).header("x-svc", state.service.as_str()))
-    })
-    .nest_with_state("/admin", stream_admin)
-    .fallback_with_state(|req, _, w, state| w.send(Response::not_found(format!("s-404:{}:{}", state.service, req.path()))));
-
-  let s1 = sapp.handle_buffered(Request::get("/count/7")).expect("stream stateful GET");
-  assert_eq!((s1.status_code(), s1.body_text().unwrap(), s1.header_value("x-svc")), (200, "stream-gw:7:1", Some("stream-gw")));
-
-  let s_head = sapp.handle_buffered(Request::head("/count/7")).expect("stream stateful HEAD");
-  assert_eq!((s_head.status_code(), s_head.body_text().unwrap(), s_head.header_value("x-svc")), (200, "", Some("stream-gw")));
-
-  let s_admin = sapp.handle_buffered(Request::get("/admin/info")).expect("stream nested stateful GET");
-  assert_eq!((s_admin.status_code(), s_admin.body_text().unwrap()), (200, "s-admin:stream-ops"));
-
-  let s_fb = sapp.handle_buffered(Request::get("/unknown")).expect("stream stateful fallback");
-  assert_eq!((s_fb.status_code(), s_fb.body_text().unwrap()), (404, "s-404:stream-gw:/unknown"));
-
-  let stateless_stream: StreamingRouter = sapp.into_stateless();
-  let s_after = stateless_stream.handle_buffered(Request::get("/count/8")).expect("stream into_stateless");
-  assert_eq!((s_after.status_code(), s_after.body_text().unwrap()), (200, "stream-gw:8:3"));
-}
-
-#[test]
-fn wasi_http_router_large_static_route_table_and_precedence() {
-  use cordis_package_sdk::wasi_http::Router;
-
-  const FLAT_ROUTES: usize = 1_024;
-  const SUB_ROUTES: usize = 256;
-
-  let mut router = Router::new();
-  for i in 0..FLAT_ROUTES {
-    let path = format!("/api/v1/resource_{i:04}");
-    router.get(&path, move |_, _| Response::text(format!("flat:{i}")));
-  }
-  // Overwrite an existing static route and register a second HTTP method on the same static path.
-  router
-    .get("/api/v1/resource_0512", |_, _| Response::text("flat:512:updated"))
-    .post("/api/v1/resource_0512", |_, _| Response::created("flat:512:post"))
-    // Register parameter and wildcard routes alongside the large static table to verify static precedence.
-    .get("/api/v1/:fallback_id", |_, p| Response::text(format!("param:{}", p.get("fallback_id").unwrap_or(""))))
-    .get("/api/*rest", |_, p| Response::text(format!("wild:{}", p.get("rest").unwrap_or(""))));
-
-  // Nest a sub-router with many static routes and scoped middleware (exercises StaticChildren::map_handlers and merge_from).
-  let mut sub = Router::new();
-  sub.middleware(|req, p, next| next(req, p).header("x-nested", "1"));
-  for i in 0..SUB_ROUTES {
-    let path = format!("/item_{i:03}/detail");
-    sub.get(&path, move |_, _| Response::text(format!("nested:{i}")));
-  }
-  // Also merge overlapping static siblings under /api/v1 via nest.
-  let mut extra_v1 = Router::new();
-  for i in 0..64usize {
-    let path = format!("/extra_{i:02}");
-    extra_v1.get(&path, move |_, _| Response::text(format!("extra:{i}")));
-  }
-  router.nest("/catalog", sub).nest("/api/v1", extra_v1);
-
-  // Verify every flat static route resolves accurately.
-  for i in 0..FLAT_ROUTES {
-    let resp = router.handle(Request::get(format!("/api/v1/resource_{i:04}")));
-    let expected = if i == 512 { String::from("flat:512:updated") } else { format!("flat:{i}") };
-    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (200, expected.as_str()));
-  }
-
-  // Verify second method, 405 Allow header, param fallback, wildcard fallback, and 404 miss.
-  let post_512 = router.handle(Request::post("/api/v1/resource_0512"));
-  assert_eq!((post_512.status_code(), post_512.body_text().unwrap()), (201, "flat:512:post"));
-  let del_512 = router.handle(Request::delete("/api/v1/resource_0512"));
-  assert_eq!((del_512.status_code(), del_512.header_value("allow")), (405, Some("GET, HEAD, POST")));
-  assert_eq!(router.handle(Request::get("/api/v1/not_in_static_table")).body_text().unwrap(), "param:not_in_static_table");
-  assert_eq!(router.handle(Request::get("/api/v2/other/path")).body_text().unwrap(), "wild:v2/other/path");
-  assert_eq!(router.handle(Request::get("/completely/unknown")).status_code(), 404);
-
-  // Verify all nested and merged static routes resolve with their middleware intact.
-  for i in 0..SUB_ROUTES {
-    let resp = router.handle(Request::get(format!("/catalog/item_{i:03}/detail")));
-    assert_eq!((resp.status_code(), resp.body_text().unwrap(), resp.header_value("x-nested")), (200, format!("nested:{i}").as_str(), Some("1")));
-  }
-  for i in 0..64usize {
-    let resp = router.handle(Request::get(format!("/api/v1/extra_{i:02}")));
-    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (200, format!("extra:{i}").as_str()));
-  }
-}
-
-#[test]
-fn wasi_http_router_backtracking_after_heap_spill_and_owned_wildcard() {
-  use cordis_package_sdk::wasi_http::{Router, StreamingRouter};
-
-  // 1. 5+ parameter spill followed by truncate(0) and truncate(mark > 0) backtracking
-  let mut router = Router::new();
-  router
-    .get("/:a/:b/:c/:d/:e/only", |_, p| {
-      Response::text(format!("five:{},{},{},{},{}", p.get("a").unwrap_or(""), p.get("b").unwrap_or(""), p.get("c").unwrap_or(""), p.get("d").unwrap_or(""), p.get("e").unwrap_or("")))
-    })
-    .get("/*rest", |_, p| Response::text(format!("wild:{}", p.get("rest").unwrap_or("<none>"))))
-    .get("/scoped/:p1/:p2/:p3/:p4/:p5/only", |_, p| Response::text(format!("scoped5:{}", p.get("p5").unwrap_or(""))))
-    .get("/scoped/:p1/*tail", |_, p| Response::text(format!("scoped-wild:{}|{}", p.get("p1").unwrap_or("<none>"), p.get("tail").unwrap_or("<none>"))));
-
-  for (path, expected) in [
-    ("/1/2/3/4/5/only", "five:1,2,3,4,5"),
-    ("/1/2/3/4/5/other", "wild:1/2/3/4/5/other"),
-    ("/a/b/c/d/e/f/g", "wild:a/b/c/d/e/f/g"),
-    ("/scoped/s1/s2/s3/s4/s5/only", "scoped5:s5"),
-    ("/scoped/s1/s2/s3/s4/s5/other", "scoped-wild:s1|s2/s3/s4/s5/other"),
-  ] {
-    let resp = router.handle(Request::get(path));
-    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (200, expected), "path {path}");
-  }
-
-  // 2. Cow::Owned wildcard normalization ("//") backtracking at mark == 0 and mark > 0
-  let mut owned_sub = Router::new();
-  owned_sub.get("/only", |_, p| Response::text(format!("only:{}", p.get("w").unwrap_or("<none>")))).get("/", |_, p| Response::text(format!("leaf:{}", p.get("w").unwrap_or("<none>"))));
-
-  let mut scoped_owned_sub = Router::new();
-  scoped_owned_sub
-    .get("/only", |_, p| Response::text(format!("sonly:{}|{}", p.get("p1").unwrap_or("<none>"), p.get("w").unwrap_or("<none>"))))
-    .get("/", |_, p| Response::text(format!("sleaf:{}|{}", p.get("p1").unwrap_or("<none>"), p.get("w").unwrap_or("<none>"))));
-
-  let mut owned_router = Router::new();
-  owned_router.nest("/w/*w", owned_sub).nest("/p/:p1/*w", scoped_owned_sub);
-
-  for (path, expected) in [("/w/a//b/c/only", "only:a/b/c"), ("/w/a//b/c/other", "leaf:a/b/c/other"), ("/p/x1/a//b/c/only", "sonly:x1|a/b/c"), ("/p/x1/a//b/c/other", "sleaf:x1|a/b/c/other")] {
-    let resp = owned_router.handle(Request::get(path));
-    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (200, expected), "path {path}");
-  }
-
-  // 3. Same 5+ parameter and Cow::Owned wildcard backtracking on StreamingRouter
-  let mut s_owned_sub = StreamingRouter::new();
-  s_owned_sub
-    .get("/only", |_, p, w| w.send(Response::text(format!("sonly:{}", p.get("w").unwrap_or("<none>")))))
-    .get("/", |_, p, w| w.send(Response::text(format!("sleaf:{}", p.get("w").unwrap_or("<none>")))));
-
-  let mut srouter = StreamingRouter::new();
-  srouter
-    .get("/:a/:b/:c/:d/:e/only", |_, p, w| w.send(Response::text(format!("sfive:{}", p.get("e").unwrap_or("")))))
-    .get("/*rest", |_, p, w| w.send(Response::text(format!("swild:{}", p.get("rest").unwrap_or("<none>")))))
-    .nest("/sw/*w", s_owned_sub);
-
-  for (path, expected) in [("/1/2/3/4/5/other", "swild:1/2/3/4/5/other"), ("/sw/a//b/c/other", "sleaf:a/b/c/other")] {
-    let resp = srouter.handle_buffered(Request::get(path)).expect("streaming backtrack");
-    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (200, expected), "path {path}");
-  }
-}
-
-#[test]
-fn wasi_http_router_head_suppresses_body_and_trailers_across_all_response_kinds() {
-  use cordis_package_sdk::wasi_http::{HttpHeaders, Router};
-
-  fn mk_trailers(k: &str, v: &str) -> HttpHeaders {
-    let mut t = HttpHeaders::new();
-    t.append(k, v);
-    t
-  }
-
-  let mut router = Router::new();
-  router
-    .middleware(|req, p, next| {
-      if req.header_value("x-deny").is_some() {
-        return Response::forbidden("denied-body").header("x-mw", "blocked").with_trailers(mk_trailers("x-mw-trailer", "1"));
-      }
-      let mut resp = next(req, p).header("x-mw", "pass");
-      if resp.header_value("x-mw-append").is_some() {
-        resp.body.extend_from_slice(b"-mw-extra");
-        resp.trailers = Some(mk_trailers("x-mw-post-trailer", "2"));
-      }
-      resp
-    })
-    .head("/explicit-head", |_, _| Response::text("explicit-head-body").header("etag", "\"explicit\"").with_trailers(mk_trailers("x-digest", "drop")))
-    .get("/get-fallback", |_, _| Response::text("get-body").header("etag", "\"get\"").header("x-mw-append", "1").with_trailers(mk_trailers("x-digest", "sha256:get")))
-    .any("/any-route", |req, _| Response::text(format!("any:{}", req.method())).header("etag", "\"any\"").with_trailers(mk_trailers("x-digest", "sha256:any")))
-    .post("/post-only", |_, _| Response::created("created"))
-    .fallback(|req, _| Response::not_found(format!("fb:{}", req.path())).header("x-fallback", "1").with_trailers(mk_trailers("x-fb-trailer", "drop")));
-
-  // Non-HEAD sanity checks preserve bodies and trailers
-  let get_fb = router.handle(Request::get("/get-fallback"));
-  assert_eq!((get_fb.status_code(), get_fb.body_text().unwrap()), (200, "get-body-mw-extra"));
-  assert_eq!(get_fb.trailers().and_then(|t| t.get("x-mw-post-trailer")), Some("2"));
-  let get_any = router.handle(Request::get("/any-route"));
-  assert_eq!((get_any.status_code(), get_any.body_text().unwrap(), get_any.trailers().and_then(|t| t.get("x-digest"))), (200, "any:GET", Some("sha256:any")));
-  let get_missing = router.handle(Request::get("/missing"));
-  assert_eq!((get_missing.status_code(), get_missing.body_text().unwrap(), get_missing.trailers().and_then(|t| t.get("x-fb-trailer"))), (404, "fb:/missing", Some("drop")));
-
-  // Every HEAD response kind strips body and trailers while preserving status and headers
-  for (req, status, hdr_k, hdr_v) in [
-    (Request::head("/explicit-head"), 200u16, "etag", "\"explicit\""),
-    (Request::head("/get-fallback"), 200, "etag", "\"get\""),
-    (Request::head("/any-route"), 200, "etag", "\"any\""),
-    (Request::head("/missing"), 404, "x-fallback", "1"),
-    (Request::head("/post-only"), 405, "allow", "POST"),
-    (Request::head("/get-fallback").header("x-deny", "1"), 403, "x-mw", "blocked"),
-  ] {
-    let resp = router.handle(req);
-    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (status, ""), "status {status}");
-    assert!(resp.trailers().is_none(), "status {status} must strip trailers");
-    assert_eq!(resp.header_value(hdr_k), Some(hdr_v), "header {hdr_k}");
-  }
-
-  // Default 404 without custom fallback also strips body on HEAD while keeping GET body
-  let bare = Router::new();
-  assert_eq!((bare.handle(Request::get("/nope")).status_code(), bare.handle(Request::get("/nope")).body_text().unwrap()), (404, "Not Found"));
-  let bare_head = bare.handle(Request::head("/nope"));
-  assert_eq!((bare_head.status_code(), bare_head.body_text().unwrap(), bare_head.header_value("content-type")), (404, "", Some(TEXT_CONTENT_TYPE)));
-  assert!(bare_head.trailers().is_none());
 }
 
 #[test]
@@ -1478,67 +620,6 @@ fn wasi_http_error_to_response_sanitizes_internal_details() {
   let resp_limit = HttpError::BodyTooLarge { size: 8888, limit: 128 }.to_response();
   assert_eq!((resp_limit.status_code(), resp_limit.body_text().unwrap()), (502, "upstream HTTP response body exceeds limit of 128 bytes"));
   assert!(!resp_limit.body_text().unwrap().contains("8888"));
-}
-
-#[test]
-fn wasi_http_router_nested_wildcards_repeated_slashes_and_mid_path_routes() {
-  use cordis_package_sdk::wasi_http::{Router, StreamingRouter};
-
-  // 1. 5-level nested wildcard sub-routers over 100+ non-matching segments finish quickly (no exponential blowup)
-  let mut deep_router = Router::new();
-  deep_router.get("/never", |_, _| Response::text("matched"));
-  for level in 0..5 {
-    let mut parent = Router::new();
-    parent.nest(&format!("/*w{level}"), deep_router);
-    deep_router = parent;
-  }
-  let long_non_matching = format!("/{}", (0..110).map(|i| format!("s{i}")).collect::<Vec<_>>().join("/"));
-  assert_eq!(deep_router.handle(Request::get(&long_non_matching)).status_code(), 404);
-  assert_eq!(deep_router.handle(Request::get("/a/b/c/never")).body_text().unwrap(), "matched");
-
-  let mut deep_streaming = StreamingRouter::new();
-  deep_streaming.get("/never", |_, _, w| w.send(Response::text("smatched")));
-  for level in 0..5 {
-    let mut parent = StreamingRouter::new();
-    parent.nest(&format!("/*w{level}"), deep_streaming);
-    deep_streaming = parent;
-  }
-  assert_eq!(deep_streaming.handle_buffered(Request::get(&long_non_matching)).unwrap().status_code(), 404);
-  assert_eq!(deep_streaming.handle_buffered(Request::get("/a/b/c/never")).unwrap().body_text().unwrap(), "smatched");
-
-  // 2. Long repeated-slash paths against nested wildcard routers
-  let many_slashes = format!("/a{}nope", "/".repeat(4096));
-  let repeated_pairs = format!("/{}", "x//".repeat(512));
-  assert_eq!(deep_router.handle(Request::get(&many_slashes)).status_code(), 404);
-  assert_eq!(deep_router.handle(Request::get(&repeated_pairs)).status_code(), 404);
-  assert_eq!(deep_streaming.handle_buffered(Request::get(&many_slashes)).unwrap().status_code(), 404);
-
-  // 3. Mid-path wildcard routes (direct and nested) preserve trailing segments on Router and StreamingRouter
-  let mut mid_sub = Router::new();
-  mid_sub.get("/info", |_, p| Response::text(format!("nested:{}", p.get("dir").unwrap_or("<none>"))));
-  let mut mid_router = Router::new();
-  mid_router.get("/files/*dir/meta", |_, p| Response::text(format!("meta:{}", p.get("dir").unwrap_or("<none>")))).nest("/nest/*dir/sub", mid_sub);
-
-  let ok_meta = mid_router.handle(Request::get("/files/a/b/meta"));
-  assert_eq!((ok_meta.status_code(), ok_meta.body_text().unwrap()), (200, "meta:a/b"));
-  let ok_norm = mid_router.handle(Request::get("/files/a///b//c/meta"));
-  assert_eq!((ok_norm.status_code(), ok_norm.body_text().unwrap()), (200, "meta:a/b/c"));
-  assert_eq!(mid_router.handle(Request::get("/files/a/b")).status_code(), 404);
-  let ok_nested = mid_router.handle(Request::get("/nest/x/y/sub/info"));
-  assert_eq!((ok_nested.status_code(), ok_nested.body_text().unwrap()), (200, "nested:x/y"));
-  assert_eq!(mid_router.handle(Request::get("/nest/x/y")).status_code(), 404);
-
-  let mut smid_sub = StreamingRouter::new();
-  smid_sub.get("/info", |_, p, w| w.send(Response::text(format!("snested:{}", p.get("dir").unwrap_or("<none>")))));
-  let mut smid_router = StreamingRouter::new();
-  smid_router.get("/files/*dir/meta", |_, p, w| w.send(Response::text(format!("smeta:{}", p.get("dir").unwrap_or("<none>"))))).nest("/nest/*dir/sub", smid_sub);
-
-  let sok_meta = smid_router.handle_buffered(Request::get("/files/a/b/meta")).unwrap();
-  assert_eq!((sok_meta.status_code(), sok_meta.body_text().unwrap()), (200, "smeta:a/b"));
-  assert_eq!(smid_router.handle_buffered(Request::get("/files/a/b")).unwrap().status_code(), 404);
-  let sok_nested = smid_router.handle_buffered(Request::get("/nest/x/y/sub/info")).unwrap();
-  assert_eq!((sok_nested.status_code(), sok_nested.body_text().unwrap()), (200, "snested:x/y"));
-  assert_eq!(smid_router.handle_buffered(Request::get("/nest/x/y")).unwrap().status_code(), 404);
 }
 
 #[test]
@@ -1650,8 +731,7 @@ fn wasi_http_and_kv_json_helpers_round_trips_and_error_paths() {
 #[test]
 fn wasi_http_native_parity_response_validation_outbound_headers_and_dropped_writer() {
   use cordis_package_sdk::wasi_http::{
-    HttpHandler, HttpHeaders, ResponseWriter, Router, StreamingHttpHandler, StreamingRequest, StreamingRouter, dispatch_handler, dispatch_streaming_handler, start_request_with_options,
-    start_streaming_request,
+    HttpHandler, HttpHeaders, ResponseWriter, StreamingHttpHandler, StreamingRequest, dispatch_handler, dispatch_streaming_handler, start_request_with_options, start_streaming_request,
   };
 
   fn invalid_response_for(path: &str) -> Response {
@@ -1677,23 +757,12 @@ fn wasi_http_native_parity_response_validation_outbound_headers_and_dropped_writ
     }
   }
 
-  let mut router = Router::new();
-  for p in ["/status-99", "/status-600", "/bad-cl", "/bad-conn", "/bad-trailer"] {
-    router.get(p, |req, _| invalid_response_for(req.path()));
-  }
-
   for p in ["/status-99", "/status-600", "/bad-cl", "/bad-conn", "/bad-trailer"] {
     let g = dispatch_handler::<InvalidHandler>(Request::get(p));
     assert_eq!((g.status_code(), g.body_text().unwrap()), (500, "internal HTTP request error"), "dispatch_handler GET {p}");
     let h = dispatch_handler::<InvalidHandler>(Request::head(p));
     assert_eq!((h.status_code(), h.body_text().unwrap()), (500, ""), "dispatch_handler HEAD {p}");
     assert!(h.trailers().is_none());
-
-    let rg = router.handle(Request::get(p));
-    assert_eq!((rg.status_code(), rg.body_text().unwrap()), (500, "internal HTTP request error"), "Router GET {p}");
-    let rh = router.handle(Request::head(p));
-    assert_eq!((rh.status_code(), rh.body_text().unwrap()), (500, ""), "Router HEAD {p}");
-    assert!(rh.trailers().is_none());
   }
 
   // Forbidden outbound headers must fail with InvalidHeader before Unsupported on native.
@@ -1722,20 +791,6 @@ fn wasi_http_native_parity_response_validation_outbound_headers_and_dropped_writ
 
   assert!(matches!(dispatch_streaming_handler::<DropEmptyWriter>(Request::get("/empty")), Err(HttpError::Transport(_))));
   assert!(matches!(dispatch_streaming_handler::<DropPartialWriter>(Request::get("/partial")), Err(HttpError::Transport(_))));
-
-  let mut srouter = StreamingRouter::new();
-  srouter
-    .get("/empty", |_, _, w| {
-      let _body = w.start(200, HttpHeaders::new())?;
-      Ok(())
-    })
-    .get("/partial", |_, _, w| {
-      let mut body = w.start(200, HttpHeaders::new())?;
-      body.write_str("partial-chunk")?;
-      Ok(())
-    });
-  assert!(matches!(srouter.handle_buffered(Request::get("/empty")), Err(HttpError::Transport(_))));
-  assert!(matches!(srouter.handle_buffered(Request::get("/partial")), Err(HttpError::Transport(_))));
 }
 
 #[test]
@@ -1815,423 +870,6 @@ fn wasi_http_structured_error_code_predicates_display_and_sanitized_responses() 
   // Response::gateway_timeout builder
   let gt = Response::gateway_timeout("timed out");
   assert_eq!((gt.status_code(), gt.body_text().unwrap()), (504, "timed out"));
-}
-
-#[test]
-fn wasi_http_query_decoded_repeated_keys_and_query_as() {
-  use cordis_package_sdk::wasi_http::{HttpError, Request};
-  use std::borrow::Cow;
-  use std::collections::BTreeMap;
-
-  // 1. Percent-decoding, '+' spaces, UTF-8, malformed escapes, keys without '=', repeated keys, and unified decoded query_param
-  let req = Request::get("/search?q=hello+world%21&lang=%E4%B8%AD%E6%96%87&emoji=%F0%9F%A6%80&tag=rust&tag=wasm+32&tag=a%2Fb%3Dc%26d&flag&&bad=%ZZ%2%2g%&raw_utf8=%FF&expr=x=y=z");
-  assert_eq!(req.query_param("q").expect("q"), Some(Cow::Owned(String::from("hello world!"))));
-  assert_eq!(req.query_param("lang").expect("lang"), Some(Cow::Owned(String::from("中文"))));
-  assert_eq!(req.query_param("emoji").expect("emoji"), Some(Cow::Owned(String::from("🦀"))));
-  assert_eq!(req.query_param("flag").expect("flag"), Some(Cow::Borrowed("")));
-  assert_eq!(req.query_param("bad").expect("bad"), Some(Cow::Owned(String::from("%ZZ%2%2g%"))));
-  assert_eq!(req.query_param("raw_utf8").expect("raw_utf8"), Some(Cow::Owned(String::from("\u{FFFD}"))));
-  assert_eq!(req.query_param("expr").expect("expr"), Some(Cow::Borrowed("x=y=z")));
-  assert_eq!(req.query_param("missing").expect("missing"), None);
-  assert!(matches!(req.query_param("tag").expect("tag"), Some(Cow::Borrowed("rust"))));
-
-  // Percent-encoded keys decode identically across query_param, query_pairs, query_params, and query_as (prevents middleware/handler smuggling).
-  #[derive(Debug, PartialEq, Eq, Deserialize)]
-  struct RoleQuery {
-    role: String,
-  }
-  let smuggled = Request::get("/admin?r%6fle=admin&r%6fle=auditor");
-  assert_eq!(smuggled.query_param("role").expect("decoded key"), Some(Cow::Borrowed("admin")));
-  assert_eq!(smuggled.query_params("role").expect("decoded params").collect::<Vec<_>>(), vec![Cow::Borrowed("admin"), Cow::Borrowed("auditor")]);
-  assert_eq!(smuggled.query_pairs().expect("decoded pairs").collect::<Vec<_>>(), vec![(Cow::Owned("role".into()), Cow::Borrowed("admin")), (Cow::Owned("role".into()), Cow::Borrowed("auditor"))]);
-  assert_eq!(Request::get("/admin?r%6fle=admin").query_as::<RoleQuery>().expect("decoded query_as"), RoleQuery { role: "admin".into() });
-
-  let tags: Vec<String> = req.query_params("tag").expect("tags").map(Cow::into_owned).collect();
-  assert_eq!(tags, vec!["rust", "wasm 32", "a/b=c&d"]);
-  assert_eq!(req.query_params("missing").expect("missing params").count(), 0);
-
-  let pairs: Vec<(String, String)> = req.query_pairs().expect("pairs").map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-  assert_eq!(
-    pairs,
-    vec![
-      ("q".into(), "hello world!".into()),
-      ("lang".into(), "中文".into()),
-      ("emoji".into(), "🦀".into()),
-      ("tag".into(), "rust".into()),
-      ("tag".into(), "wasm 32".into()),
-      ("tag".into(), "a/b=c&d".into()),
-      ("flag".into(), "".into()),
-      ("bad".into(), "%ZZ%2%2g%".into()),
-      ("raw_utf8".into(), "\u{FFFD}".into()),
-      ("expr".into(), "x=y=z".into()),
-    ]
-  );
-
-  // 2. Empty and absent query strings
-  for path in ["/items", "/items?", "/items?&&"] {
-    let r = Request::get(path);
-    assert_eq!(r.query_pairs().expect("empty pairs").count(), 0);
-    assert_eq!(r.query_param("a").expect("empty param"), None);
-    assert_eq!(r.query_params("a").expect("empty params").count(), 0);
-  }
-
-  // 3. Typed query_as: optional/defaulted fields, numbers, bool, char, enum, newtype
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  enum SortOrder {
-    #[serde(rename = "asc")]
-    Asc,
-    #[serde(rename = "desc")]
-    Desc,
-  }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  struct TenantId(u64);
-  #[derive(Debug, Default, PartialEq, Deserialize)]
-  struct SearchQuery {
-    #[serde(default)]
-    q: String,
-    #[serde(default)]
-    page: u32,
-    offset: Option<i64>,
-    ratio: Option<f64>,
-    active: Option<bool>,
-    grade: Option<char>,
-    sort: Option<SortOrder>,
-    tenant: Option<TenantId>,
-  }
-
-  let empty_parsed: SearchQuery = Request::get("/items").query_as().expect("absent query deserializes defaults");
-  assert_eq!(empty_parsed, SearchQuery::default());
-  let blank_parsed: SearchQuery = Request::get("/items?").query_as().expect("empty query deserializes defaults");
-  assert_eq!(blank_parsed, SearchQuery::default());
-
-  let typed_req = Request::get("/items?q=hello+rust&page=3&offset=-10&ratio=2.5&active=true&grade=A&sort=desc&tenant=99&tag=a&tag=b%20c");
-  let parsed: SearchQuery = typed_req.query_as().expect("typed query_as");
-  assert_eq!(
-    parsed,
-    SearchQuery { q: "hello rust".into(), page: 3, offset: Some(-10), ratio: Some(2.5), active: Some(true), grade: Some('A'), sort: Some(SortOrder::Desc), tenant: Some(TenantId(99)) }
-  );
-  let tags: Vec<String> = typed_req.query_params("tag").expect("typed tags").map(|v| v.into_owned()).collect();
-  assert_eq!(tags, vec!["a".to_owned(), "b c".to_owned()]);
-
-  // Map (last-wins for duplicate scalar key) and Vec<(String, String)>
-  let map: BTreeMap<String, String> = Request::get("/m?k=first&k=second&x=1").query_as().expect("query map");
-  assert_eq!(map.get("k").map(String::as_str), Some("second"));
-  assert_eq!(map.get("x").map(String::as_str), Some("1"));
-  let seq_pairs: Vec<(String, String)> = Request::get("/m?k=first&k=second").query_as().expect("query pair vec");
-  assert_eq!(seq_pairs, vec![("k".into(), "first".into()), ("k".into(), "second".into())]);
-
-  // 4. Error cases for query_as
-  #[derive(Debug, PartialEq, Eq, Deserialize)]
-  struct StrictQuery {
-    page: u32,
-  }
-  #[derive(Debug, Deserialize)]
-  #[allow(dead_code)]
-  struct NestedInner {
-    x: u32,
-  }
-  #[derive(Debug, Deserialize)]
-  #[allow(dead_code)]
-  struct NestedOuter {
-    inner: NestedInner,
-  }
-  assert_eq!(Request::get("/s?page=7").query_as::<StrictQuery>().expect("valid strict query").page, 7);
-  for bad_url in ["/s", "/s?page=not-a-number", "/s?page=1&page=2"] {
-    assert!(matches!(Request::get(bad_url).query_as::<StrictQuery>(), Err(HttpError::UrlEncoded(_))), "expected error for {bad_url}");
-  }
-  assert!(matches!(Request::get("/s?active=maybe").query_as::<SearchQuery>(), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(Request::get("/s?inner=1").query_as::<NestedOuter>(), Err(HttpError::UrlEncoded(_))));
-  assert!(Request::get("/empty").query_as::<()>().is_ok());
-  assert!(matches!(Request::get("/nonempty?a=1").query_as::<()>(), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(Request::get("/scalar?a=1").query_as::<u32>(), Err(HttpError::UrlEncoded(_))));
-
-  #[derive(Debug, PartialEq, Eq, Deserialize)]
-  struct QueryWrapper(StrictQuery);
-  assert_eq!(Request::get("/w?page=11").query_as::<QueryWrapper>().expect("newtype struct query"), QueryWrapper(StrictQuery { page: 11 }));
-  assert_eq!(Request::get("/opt").query_as::<Option<StrictQuery>>().expect("empty option query"), None);
-  assert_eq!(Request::get("/opt?page=12").query_as::<Option<StrictQuery>>().expect("some option query"), Some(StrictQuery { page: 12 }));
-}
-
-#[test]
-fn wasi_http_urlencoded_ignores_repeated_unknown_keys_and_preserves_strict_errors() {
-  use cordis_package_sdk::wasi_http::{HttpError, Request};
-
-  #[derive(Debug, PartialEq, Eq, Deserialize)]
-  struct PageQuery {
-    page: u32,
-  }
-
-  #[derive(Debug, PartialEq, Eq, Deserialize)]
-  #[serde(deny_unknown_fields)]
-  struct DenyUnknownQuery {
-    page: u32,
-  }
-
-  // Single and repeated unknown keys are ignored in query_as
-  let q_single: PageQuery = Request::get("/items?page=2&utm=a").query_as().expect("single unknown query key");
-  assert_eq!(q_single, PageQuery { page: 2 });
-  let q_repeated: PageQuery = Request::get("/items?page=2&utm=a&utm=b&extra=1&extra=2&flag&flag").query_as().expect("repeated unknown query keys");
-  assert_eq!(q_repeated, PageQuery { page: 2 });
-
-  // Single and repeated unknown keys are ignored in form
-  let f_single: PageQuery = Request::post("/items").body(b"page=3&utm=a".to_vec()).form().expect("single unknown form key");
-  assert_eq!(f_single, PageQuery { page: 3 });
-  let f_repeated: PageQuery = Request::post("/items").body(b"page=3&utm=a&utm=b&extra=1&extra=2".to_vec()).form().expect("repeated unknown form keys");
-  assert_eq!(f_repeated, PageQuery { page: 3 });
-
-  // Repeated known scalar fields still fail in both query_as and form
-  assert!(matches!(Request::get("/items?page=1&page=2&utm=a&utm=b").query_as::<PageQuery>(), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(Request::post("/items").body(b"page=1&page=2&utm=a&utm=b".to_vec()).form::<PageQuery>(), Err(HttpError::UrlEncoded(_))));
-
-  // #[serde(deny_unknown_fields)] still rejects single and repeated unknown keys in query_as and form
-  assert_eq!(Request::get("/items?page=4").query_as::<DenyUnknownQuery>().expect("valid deny_unknown query"), DenyUnknownQuery { page: 4 });
-  assert_eq!(Request::post("/items").body(b"page=4".to_vec()).form::<DenyUnknownQuery>().expect("valid deny_unknown form"), DenyUnknownQuery { page: 4 });
-  for bad_url in ["/items?page=4&utm=a", "/items?page=4&utm=a&utm=b"] {
-    assert!(matches!(Request::get(bad_url).query_as::<DenyUnknownQuery>(), Err(HttpError::UrlEncoded(_))), "expected deny_unknown_fields error for {bad_url}");
-  }
-  for bad_body in [b"page=4&utm=a".as_slice(), b"page=4&utm=a&utm=b".as_slice()] {
-    assert!(matches!(Request::post("/items").body(bad_body.to_vec()).form::<DenyUnknownQuery>(), Err(HttpError::UrlEncoded(_))));
-  }
-}
-
-#[test]
-fn wasi_http_form_codecs_content_type_and_urlencoded_error_response() {
-  use cordis_package_sdk::wasi_http::{FORM_CONTENT_TYPE, HttpError, IntoErrorResponse, IntoResponse, Method, Request};
-  use std::borrow::Cow;
-
-  assert_eq!(FORM_CONTENT_TYPE, "application/x-www-form-urlencoded");
-
-  // 1. body_form_pairs & form_pairs
-  let req = Request::post("/submit").body_form_pairs([("name", "Jane Doe"), ("note", "a+b=c&d/e"), ("lang", "中文"), ("tag", "r1"), ("tag", "r2")]).expect("encode form pairs");
-  assert_eq!(req.header_value("content-type"), Some(FORM_CONTENT_TYPE));
-  assert_eq!(req.text().expect("utf8"), "name=Jane+Doe&note=a%2Bb%3Dc%26d%2Fe&lang=%E4%B8%AD%E6%96%87&tag=r1&tag=r2");
-  let decoded_pairs: Vec<(String, String)> = req.form_pairs().expect("form pairs").map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-  assert_eq!(decoded_pairs, vec![("name".into(), "Jane Doe".into()), ("note".into(), "a+b=c&d/e".into()), ("lang".into(), "中文".into()), ("tag".into(), "r1".into()), ("tag".into(), "r2".into())]);
-
-  // form_pairs on borrowed &[u8] body
-  let slice_req = Request::with_body(Method::Post, "/raw", b"k=hello+world&flag".as_slice());
-  let slice_pairs: Vec<(Cow<'_, str>, Cow<'_, str>)> = slice_req.form_pairs().expect("slice form pairs").collect();
-  assert_eq!(slice_pairs, vec![(Cow::Borrowed("k"), Cow::Owned(String::from("hello world"))), (Cow::Borrowed("flag"), Cow::Borrowed(""))]);
-
-  // Custom Content-Type preserved if set before body_form_pairs / body_form
-  let custom_pairs = Request::post("/submit").header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8").body_form_pairs([("a", "1")]).expect("custom ct form pairs");
-  assert_eq!(custom_pairs.header_value("content-type"), Some("application/x-www-form-urlencoded; charset=utf-8"));
-
-  // 2. body_form & form typed round-trip
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  enum Role {
-    #[serde(rename = "admin")]
-    Admin,
-    #[serde(rename = "member")]
-    Member,
-  }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  struct SignupForm {
-    username: String,
-    age: u32,
-    accepted: bool,
-    nickname: Option<String>,
-    bio: Option<String>,
-    role: Role,
-  }
-  let payload = SignupForm { username: "alice smith".into(), age: 28, accepted: true, nickname: None, bio: Some("rust & wasm".into()), role: Role::Admin };
-  let form_req = Request::post("/signup").body_form(&payload).expect("encode form");
-  assert_eq!(form_req.header_value("content-type"), Some(FORM_CONTENT_TYPE));
-  assert_eq!(form_req.text().expect("utf8"), "username=alice+smith&age=28&accepted=true&bio=rust+%26+wasm&role=admin");
-  assert_eq!(form_req.form::<SignupForm>().expect("decode form"), payload);
-
-  let custom_form = Request::post("/signup").header("Content-Type", "application/vnd.custom+form").body_form(&payload).expect("encode custom ct form");
-  assert_eq!(custom_form.header_value("content-type"), Some("application/vnd.custom+form"));
-
-  // Map, pair-sequence, unit, and newtype struct serialization via body_form
-  let map_payload = std::collections::BTreeMap::from([("a", "1"), ("b", "hello world")]);
-  let map_req = Request::post("/map").body_form(&map_payload).expect("encode map form");
-  assert_eq!(map_req.text().expect("utf8"), "a=1&b=hello+world");
-
-  let seq_payload = vec![("k", "v1"), ("k", "v 2")];
-  let seq_req = Request::post("/seq").body_form(&seq_payload).expect("encode seq form");
-  assert_eq!(seq_req.text().expect("utf8"), "k=v1&k=v+2");
-
-  let unit_req = Request::post("/unit").body_form(&()).expect("encode unit form");
-  assert_eq!(unit_req.text().expect("utf8"), "");
-
-  #[derive(Serialize)]
-  struct FormWrap<'a>(&'a SignupForm);
-  let wrap_req = Request::post("/wrap").body_form(&FormWrap(&payload)).expect("encode newtype form");
-  assert_eq!(wrap_req.form::<SignupForm>().expect("decode wrapped form"), payload);
-
-  // 3. body_form & form error cases
-  #[derive(Serialize)]
-  struct Inner {
-    a: u8,
-  }
-  #[derive(Serialize)]
-  struct UnsupportedNested {
-    inner: Inner,
-  }
-  assert!(matches!(Request::post("/bad").body_form(&UnsupportedNested { inner: Inner { a: 1 } }), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(Request::post("/bad").body_form(&42u32), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(Request::post("/bad").body_form(&vec!["not-a-pair"]), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(Request::post("/bad").body_form(&vec![("a", "b", "c")]), Err(HttpError::UrlEncoded(_))));
-  let invalid_form_req = Request::post("/signup").body(b"username=alice&age=abc&accepted=true&role=admin".to_vec());
-  assert!(matches!(invalid_form_req.form::<SignupForm>(), Err(HttpError::UrlEncoded(_))));
-
-  // 4. HttpError::UrlEncoded Display and 400 Bad Request sanitized response mapping
-  let err = HttpError::UrlEncoded("secret-field parse failure".into());
-  assert_eq!(err.to_string(), "HTTP URL-encoded error: secret-field parse failure");
-  let resp = err.to_response();
-  assert_eq!((resp.status_code(), resp.body_text().unwrap()), (400, "invalid URL-encoded request data"));
-  assert!(!resp.body_text().unwrap().contains("secret-field"));
-  let via_trait = HttpError::UrlEncoded("another-secret".into()).into_error_response();
-  assert_eq!((via_trait.status_code(), via_trait.body_text().unwrap()), (400, "invalid URL-encoded request data"));
-  let via_result = Err::<&str, HttpError>(HttpError::UrlEncoded("leak-check".into())).into_response();
-  assert_eq!((via_result.status_code(), via_result.body_text().unwrap()), (400, "invalid URL-encoded request data"));
-}
-
-#[test]
-fn wasi_http_urlencoded_enforces_byte_and_pair_bounds() {
-  use cordis_package_sdk::wasi_http::{HttpError, MAX_URLENCODED_BYTES, MAX_URLENCODED_PAIRS, Request};
-
-  // Oversized byte payload fails closed across query_param, query_pairs, query_params, query_as, form_pairs, form, body_form_pairs, and body_form.
-  let oversized_val = "a".repeat(MAX_URLENCODED_BYTES + 16);
-  let oversized_req = Request::get(format!("/items?k={oversized_val}"));
-  assert!(matches!(oversized_req.query_param("k"), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(oversized_req.query_pairs(), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(oversized_req.query_params("k"), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(oversized_req.query_as::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
-  let oversized_body = format!("k={oversized_val}").into_bytes();
-  let oversized_form = Request::post("/submit").body(oversized_body);
-  assert!(matches!(oversized_form.form_pairs(), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(oversized_form.form::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(Request::post("/submit").body_form_pairs([("k", oversized_val.as_str())]), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(Request::post("/submit").body_form(&[("k", oversized_val.as_str())]), Err(HttpError::UrlEncoded(_))));
-
-  // Excess pair count fails closed across query_param, query_pairs, query_params, query_as, form_pairs, form, and body_form_pairs.
-  let many_pairs: String = (0..=MAX_URLENCODED_PAIRS).map(|i| format!("k{i}=1")).collect::<Vec<_>>().join("&");
-  let many_req = Request::get(format!("/items?{many_pairs}"));
-  assert!(matches!(many_req.query_param("k0"), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(many_req.query_pairs(), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(many_req.query_params("k0"), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(many_req.query_as::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
-
-  let many_form = Request::post("/submit").body(many_pairs.into_bytes());
-  assert!(matches!(many_form.form_pairs(), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(many_form.form::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
-  let many_vec: Vec<(String, &'static str)> = (0..=MAX_URLENCODED_PAIRS).map(|i| (format!("k{i}"), "1")).collect();
-  assert!(matches!(Request::post("/submit").body_form_pairs(many_vec.iter().map(|(k, v)| (k.as_str(), *v))), Err(HttpError::UrlEncoded(_))));
-  assert!(matches!(Request::post("/submit").body_form(&many_vec), Err(HttpError::UrlEncoded(_))));
-}
-
-#[test]
-fn wasi_http_router_large_static_heap_table_nest_merge_and_into_stateless() {
-  use cordis_package_sdk::wasi_http::Router;
-
-  // Stateful router with > 8 static siblings (spills StaticChildren::Small -> StaticChildren::Map(HeapTable)),
-  // plus route_layer, middleware, and fallback, converted via into_stateless().
-  let mut stateful = Router::with_state(String::from("tenant-a"));
-  stateful
-    .middleware_with_state(|req, p, state, next| next(req, p, state).header("x-mw", state.as_str()))
-    .route_layer_with_state(|req, p, state, next| next(req, p, state).header("x-route-layer", "1"))
-    .fallback_with_state(|req, _, state| Response::not_found(format!("fb:{state}:{}", req.path())));
-  for i in 0..32usize {
-    stateful.get_with_state(&format!("/svc/ep_{i:02}"), move |_, _, state| Response::text(format!("{state}:ep_{i:02}")));
-  }
-  let mut stateless = stateful.into_stateless();
-
-  // Merge another large static router (> 8 siblings) with overlapping and distinct routes.
-  let mut merged_in = Router::new();
-  merged_in.middleware(|req, p, next| next(req, p).header("x-merged", "yes"));
-  for i in 16..48usize {
-    merged_in.get(&format!("/svc/ep_{i:02}"), move |_, _| Response::text(format!("merged:ep_{i:02}")));
-  }
-  stateless.merge(merged_in);
-
-  // Nest a third large static router under /nested.
-  let mut nested_in = Router::new();
-  nested_in.route_layer(|req, p, next| next(req, p).header("x-nested-layer", "ok"));
-  for i in 0..24usize {
-    nested_in.get(&format!("/n_{i:02}"), move |_, _| Response::text(format!("nested:n_{i:02}")));
-  }
-  stateless.nest("/nested", nested_in);
-
-  // Verify non-overwritten stateful->stateless routes keep middleware & route_layer.
-  for i in 0..16usize {
-    let resp = stateless.handle(Request::get(format!("/svc/ep_{i:02}")));
-    assert_eq!(
-      (resp.status_code(), resp.body_text().unwrap(), resp.header_value("x-mw"), resp.header_value("x-route-layer"), resp.header_value("x-merged")),
-      (200, format!("tenant-a:ep_{i:02}").as_str(), Some("tenant-a"), Some("1"), None)
-    );
-  }
-  // Verify merged routes override 16..32 and add 32..48 with both outer & merged middleware.
-  for i in 16..48usize {
-    let resp = stateless.handle(Request::get(format!("/svc/ep_{i:02}")));
-    assert_eq!(
-      (resp.status_code(), resp.body_text().unwrap(), resp.header_value("x-mw"), resp.header_value("x-route-layer"), resp.header_value("x-merged")),
-      (200, format!("merged:ep_{i:02}").as_str(), Some("tenant-a"), Some("1"), Some("yes"))
-    );
-  }
-  // Verify nested routes, HEAD-to-GET dispatch, 405 Allow, and fallback (no route_layer on fallback).
-  for i in 0..24usize {
-    let resp = stateless.handle(Request::get(format!("/nested/n_{i:02}")));
-    assert_eq!(
-      (resp.status_code(), resp.body_text().unwrap(), resp.header_value("x-nested-layer"), resp.header_value("x-mw")),
-      (200, format!("nested:n_{i:02}").as_str(), Some("ok"), Some("tenant-a"))
-    );
-  }
-  let head_resp = stateless.handle(Request::head("/svc/ep_00"));
-  assert_eq!((head_resp.status_code(), head_resp.body_bytes().is_empty(), head_resp.header_value("x-mw")), (200, true, Some("tenant-a")));
-  let mna = stateless.handle(Request::post("/svc/ep_00"));
-  assert_eq!((mna.status_code(), mna.header_value("allow")), (405, Some("GET, HEAD")));
-  let fb = stateless.handle(Request::get("/svc/missing"));
-  assert_eq!((fb.status_code(), fb.body_text().unwrap(), fb.header_value("x-mw"), fb.header_value("x-route-layer")), (404, "fb:tenant-a:/svc/missing", Some("tenant-a"), None));
-}
-
-#[test]
-fn wasi_http_urlencoded_roundtrips_tuples_tuple_structs_and_fixed_arrays() {
-  #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-  struct PairList((String, u32), (String, bool));
-
-  #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-  struct KvPair(String, u32);
-
-  #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-  struct WrappedPair((String, u32));
-
-  // Fixed-size pair arrays (including 0-length)
-  let arr = [(String::from("a"), String::from("1")), (String::from("b"), String::from("two words"))];
-  let req = Request::post("/f").body_form(&arr).unwrap();
-  assert_eq!(req.form::<[(String, String); 2]>().unwrap(), arr);
-  let empty_req = Request::post("/f").body_form(&[] as &[(String, u32); 0]).unwrap();
-  assert_eq!(empty_req.form::<[(String, u32); 0]>().unwrap(), []);
-
-  // Heterogeneous pair tuples
-  let tup = ((String::from("count"), 42u32), (String::from("active"), true));
-  let req_tup = Request::post("/f").body_form(&tup).unwrap();
-  assert_eq!(req_tup.form::<((String, u32), (String, bool))>().unwrap(), tup);
-  assert_eq!(Request::get("/q?count=42&active=true").query_as::<((String, u32), (String, bool))>().unwrap(), tup);
-
-  // Tuple structs (outer and inner) and newtype-wrapped pairs
-  let list = PairList((String::from("x"), 7), (String::from("ok"), false));
-  let req_list = Request::post("/f").body_form(&list).unwrap();
-  assert_eq!(req_list.form::<PairList>().unwrap(), list);
-
-  let kv_arr = [KvPair(String::from("k1"), 10), KvPair(String::from("k2"), 20)];
-  let req_kv = Request::post("/f").body_form(&kv_arr).unwrap();
-  assert_eq!(req_kv.form::<[KvPair; 2]>().unwrap(), kv_arr);
-
-  let wrapped_arr = [WrappedPair((String::from("w1"), 1)), WrappedPair((String::from("w2"), 2))];
-  let req_w = Request::post("/f").body_form(&wrapped_arr).unwrap();
-  assert_eq!(req_w.form::<[WrappedPair; 2]>().unwrap(), wrapped_arr);
-
-  // Arity mismatches must be rejected (both too few and too many pairs)
-  let err_few = Request::get("/q?a=1").query_as::<[(String, String); 2]>().expect_err("too few pairs must fail").to_string();
-  assert!(err_few.contains("invalid length") || err_few.contains("expected"), "unexpected too-few error: {err_few}");
-  let err_many = Request::get("/q?a=1&b=2&c=3").query_as::<[(String, String); 2]>().expect_err("too many pairs must fail").to_string();
-  assert!(err_many.contains("trailing") || err_many.contains("invalid length") || err_many.contains("expected"), "unexpected too-many error: {err_many}");
-  let err_zero = Request::get("/q?a=1").query_as::<[(String, String); 0]>().expect_err("non-empty for 0-len array must fail").to_string();
-  assert!(err_zero.contains("trailing") || err_zero.contains("invalid length") || err_zero.contains("expected"), "unexpected zero-len error: {err_zero}");
-  let err_tuple = Request::get("/q?x=1&ok=true&extra=3").query_as::<PairList>().expect_err("extra pair for PairList must fail").to_string();
-  assert!(err_tuple.contains("trailing") || err_tuple.contains("invalid length") || err_tuple.contains("expected"), "unexpected extra-pair error: {err_tuple}");
 }
 
 #[test]
