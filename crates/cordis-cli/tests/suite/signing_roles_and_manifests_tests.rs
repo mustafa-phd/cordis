@@ -931,3 +931,16 @@ fn signing_cli_binary_json_quiet_and_plain_text_output() {
   assert_eq!(vls["signer_key_id"], sl_json["signer_key_id"]);
   assert_eq!(vls["head_hash"], sl_json["head_hash"]);
 }
+
+#[cfg(feature = "json")]
+#[test]
+fn manifest_validate_json_matches_expected_wire_schema() {
+  use cordis_cli::{ManifestAction, run_manifest};
+  let dir = TestProject::new("manifest-validate-json-parity");
+  let yaml_path = dir.write_file("demo.yaml", "name: demo-plug\ninject:\n  - std:logger\n");
+  let path_str = ps(&yaml_path);
+  let out = run_manifest(&ManifestAction::Validate { path: path_str.clone(), json: true }).unwrap();
+  assert!(!out.contains('\n'), "manifest validate --json must emit compact JSON: {out:?}");
+  let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid manifest validate JSON");
+  assert_eq!(parsed, serde_json::json!({ "path": path_str, "name": "demo-plug", "valid": true }));
+}

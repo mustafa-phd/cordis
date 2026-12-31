@@ -427,3 +427,43 @@ fn run_hmr_perf_benchmarks() {
     hmr.dispose();
   }
 }
+
+#[cfg(feature = "hmr")]
+#[test]
+#[ignore]
+fn run_hmr_sse_perf_benchmark() {
+  use cordis_cli::{HmrEventEnvelope, HmrHttpControl, ReloadError, ReloadErrorPhase, ReloadEvent};
+
+  let events = [
+    HmrEventEnvelope { seq: 1, timestamp_ms: 1_700_000_000_001, event: ReloadEvent::Connected { latest_seq: 1 } },
+    HmrEventEnvelope { seq: 2, timestamp_ms: 1_700_000_000_002, event: ReloadEvent::FullReload { reason: "lagged 12".into() } },
+    HmrEventEnvelope { seq: 3, timestamp_ms: 1_700_000_000_003, event: ReloadEvent::Reloaded { path: "/app/plugins/api_handler.wasm".into(), plugin_name: "api_handler".into(), replaced_fibers: 4 } },
+    HmrEventEnvelope {
+      seq: 4,
+      timestamp_ms: 1_700_000_000_004,
+      event: ReloadEvent::Failed {
+        path: "/app/plugins/broken.wasm".into(),
+        error: ReloadError {
+          phase: ReloadErrorPhase::Compile,
+          plugin_name: "broken".into(),
+          path: "/app/plugins/broken.wasm".into(),
+          message: "failed to compile wasm component: invalid export signature".into(),
+          fiber_ids: vec![10, 11, 12],
+        },
+      },
+    },
+    HmrEventEnvelope { seq: 5, timestamp_ms: 1_700_000_000_005, event: ReloadEvent::Skipped { path: "/app/plugins/unchanged.wasm".into(), reason: "digest unchanged".into() } },
+    HmrEventEnvelope { seq: 6, timestamp_ms: 1_700_000_000_006, event: ReloadEvent::Custom { event: "template:update".into(), payload: "/views/home.cordis".into() } },
+    HmrEventEnvelope {
+      seq: 7,
+      timestamp_ms: 1_700_000_000_007,
+      event: ReloadEvent::CssUpdated { path: "/public/styles/app.css".into(), href: "/styles/app.css".into(), timestamp_ms: 1_700_000_000_007 },
+    },
+  ];
+
+  bench("hmr_encode_sse_all_variants", 100_000, || {
+    for env in &events {
+      black_box(HmrHttpControl::encode_sse(black_box(env)).unwrap());
+    }
+  });
+}

@@ -190,6 +190,20 @@ fn check_len(len: usize, max: usize) -> Result<(), IpcError> {
   ensure(len <= max, || IpcError::FrameTooLarge { len, max })
 }
 #[cfg(unix)]
+async fn bind_unix_listener_guarded_async(socket_path: PathBuf) -> Result<(UnixListener, UnixSocketCleanup), IpcError> {
+  let BoundUnixSocket { listener: std_listener, cleanup } = crate::blocking(
+    move || -> std::io::Result<BoundUnixSocket> {
+      let bound = cordis_integrity::unix_socket::bind_unix_listener(&socket_path, Some(0o600))?;
+      bound.listener.set_nonblocking(true)?;
+      Ok(bound)
+    },
+    |e| std::io::Error::other(format!("bind unix socket task failed: {e}")),
+  )
+  .await?;
+  let listener = UnixListener::from_std(std_listener)?;
+  Ok((listener, cleanup))
+}
+#[cfg(unix)]
 fn bind_unix_listener_guarded(socket_path: &Path) -> std::io::Result<(UnixListener, UnixSocketCleanup)> {
   let BoundUnixSocket { listener: std_listener, cleanup } = cordis_integrity::unix_socket::bind_unix_listener(socket_path, Some(0o600))?;
   std_listener.set_nonblocking(true)?;
@@ -368,7 +382,7 @@ impl Supervisor {
     let _ = expected_uid;
     let (mut policy, mut shared, mut restarts) = (SupervisorPolicy::new(self.config.daemon.clone()), SharedState { start_time_ms: now_epoch_ms(), entries: Default::default() }, 0usize);
     let outcome = loop {
-      let (listener, sock_cleanup) = bind_unix_listener_guarded(&sock_path)?;
+      let (listener, sock_cleanup) = bind_unix_listener_guarded_async(sock_path.clone()).await?;
       let mut cmd = Command::new(&self.launch_spec.program);
       cmd.args(&self.launch_spec.pre_args).arg(WORKER_IPC_FLAG).arg(&sock_path).stdin(Stdio::null());
       self.launch_spec.extra_env.iter().for_each(|(k, v)| if is_dangerous_env_key(k) { eprintln!("cordis warning: supervisor skipping dangerous env key `{k}`") } else { _ = cmd.env(k, v) });
@@ -388,7 +402,7 @@ impl Supervisor {
         sig = signals.recv() => { (exiting, startup_signal) = (true, Some(sig)); _ = child.start_kill(); None }
       };
       drop(listener);
-      drop(sock_cleanup);
+      _ = tokio::task::spawn_blocking(move || drop(sock_cleanup)).await;
       if let Some((mut stream, _)) = accepted {
         #[cfg(unix)]
         let peer_err = match stream.peer_cred() {

@@ -2048,3 +2048,35 @@ crate::common::mt_test!(run_dev_immediate_post_ready_and_post_reload_template_ed
   let _ = sh_tx.send(());
   assert_eq!(tmo(10, "run_dev shutdown", handle).await.unwrap().unwrap(), 0);
 });
+
+#[cfg(feature = "json")]
+#[test]
+fn format_build_summary_json_matches_expected_wire_schema() {
+  use cordis_cli::{BuildError, BuildSummary, PluginBuildOutcome, PluginBuildSuccess, format_build_summary_json};
+
+  let empty = format_build_summary_json(&BuildSummary::default()).unwrap();
+  assert!(empty.contains('\n'), "build summary JSON must be pretty-printed");
+  let parsed_empty: serde_json::Value = serde_json::from_str(&empty).unwrap();
+  assert_eq!(parsed_empty, serde_json::json!({ "ok": true, "outcomes": [] }));
+
+  let mixed = BuildSummary {
+    outcomes: vec![
+      PluginBuildOutcome::Success(PluginBuildSuccess { id: "alpha".into(), output_path: PathBuf::from("dist/alpha.wasm"), bytes: 1024, duration_ms: 55, signed: true }),
+      PluginBuildOutcome::Success(PluginBuildSuccess { id: "beta".into(), output_path: PathBuf::from("dist/beta.wasm"), bytes: 512, duration_ms: 12, signed: false }),
+      PluginBuildOutcome::Failed { id: "gamma".into(), error: BuildError::Message("compile failed: \"missing export\"".into()) },
+    ],
+  };
+  let rendered = format_build_summary_json(&mixed).unwrap();
+  let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+  assert_eq!(
+    parsed,
+    serde_json::json!({
+      "ok": false,
+      "outcomes": [
+        { "status": "success", "id": "alpha", "output_path": "dist/alpha.wasm", "bytes": 1024, "duration_ms": 55, "signed": true },
+        { "status": "success", "id": "beta", "output_path": "dist/beta.wasm", "bytes": 512, "duration_ms": 12, "signed": false },
+        { "status": "failed", "id": "gamma", "error": "compile failed: \"missing export\"" }
+      ]
+    })
+  );
+}
