@@ -1,0 +1,340 @@
+use std::path::Path;
+use std::process::Command;
+
+use cordis_cli::{
+  CliAction, KeygenOptions, KeygenRole, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions, WorkerConfig, parse_args, run_keygen, run_sign_ledger, run_sign_wasm,
+  run_verify_ledger, run_verify_wasm,
+};
+use cordis_integrity::{IntegrityLedger, KeyRoles, MlDsa65Keypair, PostcardCodec, TrustStore, blake3_hash};
+use cordis_package_wasm::{DEFAULT_SLSA_BUILD_TYPE, DEFAULT_SLSA_BUILDER_ID, wasm_provenance_sidecar_path};
+
+use crate::common::TestProject;
+
+const VALID_COMPONENT_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+
+fn ps(p: impl AsRef<Path>) -> String {
+  p.as_ref().to_string_lossy().into_owned()
+}
+fn sv(s: &[&str]) -> Vec<String> {
+  s.iter().map(|v| (*v).to_owned()).collect()
+}
+fn gen_key(dir: &TestProject, stem: &str, role: KeygenRole) -> cordis_cli::KeygenOutput {
+  run_keygen(&KeygenOptions {
+    out_secret: ps(dir.join(format!("{stem}.sk"))),
+    out_public: ps(dir.join(format!("{stem}.pk"))),
+    role,
+    out_trust_store: None,
+    encrypt: false,
+    password_stdin: false,
+    force: true,
+    json: false,
+  })
+  .unwrap()
+}
+
+#[test]
+fn cli_sign_and_verify_wasm_slsa_provenance_roundtrip_and_policy_rejection() {
+  // 1. CLI argument parsing for new SLSA provenance flags.
+  let CliAction::SignWasm(sw_args) = parse_args(
+    &sv(&["sign-wasm", "p.wasm", "--key", "k.sk", "--provenance", "--provenance-out", "p.intoto.json", "--builder-id", "https://ci.example/b1", "--build-type", "https://ci.example/t1"]),
+    WorkerConfig::default(),
+  )
+  .unwrap() else {
+    panic!("expected SignWasm")
+  };
+  assert!(sw_args.provenance);
+  assert_eq!(sw_args.provenance_out.as_deref(), Some("p.intoto.json"));
+  assert_eq!(sw_args.builder_id.as_deref(), Some("https://ci.example/b1"));
+  assert_eq!(sw_args.build_type.as_deref(), Some("https://ci.example/t1"));
+
+  let CliAction::VerifyWasm(vw_args) = parse_args(
+    &sv(&["verify-wasm", "p.wasm", "--trust-key", "k.pk", "--provenance", "p.intoto.json", "--builder-id", "https://ci.example/b1", "--build-type", "https://ci.example/t1"]),
+    WorkerConfig::default(),
+  )
+  .unwrap() else {
+    panic!("expected VerifyWasm")
+  };
+  assert_eq!(vw_args.provenance_path.as_deref(), Some("p.intoto.json"));
+  assert_eq!(vw_args.builder_id.as_deref(), Some("https://ci.example/b1"));
+  assert_eq!(vw_args.build_type.as_deref(), Some("https://ci.example/t1"));
+
+  // 2. Real ML-DSA-65 sign-wasm + verify-wasm round-trip with SLSA provenance sidecar.
+  let dir = TestProject::new("cli-slsa-provenance");
+  let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM);
+  let kg = gen_key(&dir, "wasm", KeygenRole::WasmPlugin);
+  let ts = kg.trust_store_path.as_ref().unwrap();
+
+  let builder_id = "https://ci.example.com/builders/cordis-release@v1";
+  let build_type = "https://cordis.dev/build/release@v1";
+  let signed = run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&wasm_path),
+    secret_key_path: ps(&kg.secret_key_path),
+    plugin_name: Some("plug".into()),
+    provenance: true,
+    builder_id: Some(builder_id.into()),
+    build_type: Some(build_type.into()),
+    ..Default::default()
+  })
+  .unwrap();
+  let prov_path = signed.provenance_path.as_ref().expect("provenance sidecar emitted");
+  assert_eq!(prov_path, &wasm_provenance_sidecar_path(&wasm_path));
+  assert!(prov_path.is_file());
+
+  // Auto-discovered provenance verification when policy flags are supplied.
+  let verified = run_verify_wasm(&VerifyWasmOptions {
+    wasm_path: ps(&wasm_path),
+    trust_keys: vec![ps(ts)],
+    plugin_name: Some("plug".into()),
+    builder_id: Some(builder_id.into()),
+    build_type: Some(build_type.into()),
+    ..Default::default()
+  })
+  .unwrap();
+  assert_eq!(verified.provenance_path.as_deref(), Some(prov_path.as_path()));
+  assert_eq!(verified.provenance_builder_id.as_deref(), Some(builder_id));
+  assert_eq!(verified.provenance_build_type.as_deref(), Some(build_type));
+  let rendered = verified.to_string();
+  assert!(rendered.contains("Provenance") && rendered.contains("Builder ID") && rendered.contains(builder_id), "{rendered}");
+
+  // Policy violation: wrong builder ID.
+  let err = run_verify_wasm(&VerifyWasmOptions {
+    wasm_path: ps(&wasm_path),
+    trust_keys: vec![ps(ts)],
+    plugin_name: Some("plug".into()),
+    builder_id: Some("https://ci.example.com/builders/wrong".into()),
+    ..Default::default()
+  })
+  .unwrap_err();
+  assert!(err.contains("provenance") || err.contains("builder"), "{err}");
+
+  // Policy violation: wrong build type.
+  let err = run_verify_wasm(&VerifyWasmOptions {
+    wasm_path: ps(&wasm_path),
+    trust_keys: vec![ps(ts)],
+    plugin_name: Some("plug".into()),
+    build_type: Some("https://cordis.dev/build/wrong@v9".into()),
+    ..Default::default()
+  })
+  .unwrap_err();
+  assert!(err.contains("provenance") || err.contains("buildType"), "{err}");
+
+  // Tampered provenance sidecar must fail verification (mutate first char of base64 DSSE signature).
+  let mut dsse = cordis_package_wasm::DsseEnvelope::from_json(&std::fs::read_to_string(prov_path).unwrap()).unwrap();
+  let mut sig_chars: Vec<char> = dsse.signatures[0].sig.chars().collect();
+  sig_chars[0] = if sig_chars[0] == 'A' { 'B' } else { 'A' };
+  dsse.signatures[0].sig = sig_chars.into_iter().collect();
+  let bad_prov = dir.write_file("tampered.intoto.json", dsse.to_json().unwrap());
+  let err = run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&wasm_path), trust_keys: vec![ps(ts)], plugin_name: Some("plug".into()), provenance_path: Some(ps(&bad_prov)), ..Default::default() })
+    .unwrap_err();
+  assert!(err.contains("provenance") || err.contains("signature") || err.contains("DSSE"), "{err}");
+}
+
+#[cfg(all(unix, feature = "builder"))]
+#[test]
+fn cli_build_emits_verified_slsa_provenance_sidecar() {
+  let dir = TestProject::new("cli-build-slsa");
+  let _ = dir.create_dir("src");
+  let _ = dir.create_dir("out");
+  let kg = gen_key(&dir, "build", KeygenRole::WasmPlugin);
+  let ts = kg.trust_store_path.as_ref().unwrap();
+  let fixture = dir.write_file("fixture.wasm", VALID_COMPONENT_WASM);
+  let built_wasm = dir.join("out/demo.wasm");
+  let cfg_path = dir.write_file("cordis.yml", format!("- id: demo\n  name: ./out/demo.wasm\n  source: ./src\n  build: [cp, {}, {}]\n", ps(&fixture), ps(&built_wasm)));
+  let bin = env!("CARGO_BIN_EXE_cordis");
+  let out = Command::new(bin).args(["build", "--no-env", "--sign-key", &ps(&kg.secret_key_path), "--provenance", &ps(&cfg_path)]).output().unwrap();
+  assert!(out.status.success(), "build --provenance failed:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+
+  let built_prov = wasm_provenance_sidecar_path(&built_wasm);
+  assert!(built_wasm.is_file() && built_prov.is_file(), "expected {} and {} to exist", built_wasm.display(), built_prov.display());
+
+  let verified = run_verify_wasm(&VerifyWasmOptions {
+    wasm_path: ps(&built_wasm),
+    trust_keys: vec![ps(ts)],
+    provenance_path: Some(ps(&built_prov)),
+    builder_id: Some(DEFAULT_SLSA_BUILDER_ID.into()),
+    build_type: Some(DEFAULT_SLSA_BUILD_TYPE.into()),
+    ..Default::default()
+  })
+  .unwrap();
+  assert_eq!(verified.provenance_path.as_deref(), Some(built_prov.as_path()));
+  assert_eq!(verified.provenance_builder_id.as_deref(), Some(DEFAULT_SLSA_BUILDER_ID));
+  assert_eq!(verified.provenance_build_type.as_deref(), Some(DEFAULT_SLSA_BUILD_TYPE));
+}
+
+#[test]
+fn cli_sign_and_verify_ledger_c2sp_witness_quorum_split_view_and_tiles() {
+  // 1. CLI argument parsing for C2SP witness & tile flags.
+  let CliAction::SignLedger(sl_args) = parse_args(
+    &sv(&["sign-ledger", "run.ledger", "--key", "cp.sk", "--origin", "example.com/audit", "--witness-key", "w1.sk", "--witness-name", "w1", "--witness-store", "wstore", "--tile-dir", "tiles"]),
+    WorkerConfig::default(),
+  )
+  .unwrap() else {
+    panic!("expected SignLedger")
+  };
+  assert_eq!(sl_args.origin.as_deref(), Some("example.com/audit"));
+  assert_eq!(sl_args.witness_keys, vec!["w1.sk"]);
+  assert_eq!(sl_args.witness_names, vec!["w1"]);
+  assert_eq!(sl_args.witness_store.as_deref(), Some("wstore"));
+  assert_eq!(sl_args.tile_dir.as_deref(), Some("tiles"));
+
+  let CliAction::VerifyLedger(vl_args) = parse_args(
+    &sv(&[
+      "verify-ledger", "run.ledger", "--trust-key", "cp.pk", "--origin", "example.com/audit", "--min-witnesses", "2", "--witness-trust-key", "w1.pk", "--witness-trust-key", "w2.pk",
+      "--max-witness-skew", "120", "--tile-dir", "tiles",
+    ]),
+    WorkerConfig::default(),
+  )
+  .unwrap() else {
+    panic!("expected VerifyLedger")
+  };
+  assert_eq!(vl_args.origin.as_deref(), Some("example.com/audit"));
+  assert_eq!(vl_args.min_witnesses, 2);
+  assert_eq!(vl_args.witness_trust_keys, vec!["w1.pk", "w2.pk"]);
+  assert_eq!(vl_args.max_witness_skew, Some(120));
+  assert_eq!(vl_args.tile_dir.as_deref(), Some("tiles"));
+
+  // 2. Real ML-DSA-65 ledger checkpoint + 2-of-2 C2SP witness cosignatures + PosixTileStore export.
+  let dir = TestProject::new("cli-c2sp-witness-tiles");
+  let mut ledger = IntegrityLedger::new();
+  for i in 0..5u32 {
+    ledger.append("audit.event", blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let ledger_path = dir.write_file("audit.ledger.postcard", ledger.to_postcard().unwrap());
+  let cp_kg = gen_key(&dir, "cp", KeygenRole::Checkpoint);
+  let w1_kg = gen_key(&dir, "w1", KeygenRole::Checkpoint);
+  let w2_kg = gen_key(&dir, "w2", KeygenRole::Checkpoint);
+  let witness_store = dir.join("witness-store");
+  let tile_dir = dir.join("tiles");
+  let origin = "example.com/cordis/audit-log";
+
+  let signed = run_sign_ledger(&SignLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    secret_key_path: ps(&cp_kg.secret_key_path),
+    origin: Some(origin.into()),
+    witness_keys: vec![ps(&w1_kg.secret_key_path), ps(&w2_kg.secret_key_path)],
+    witness_names: vec!["witness-alpha".into(), "witness-beta".into()],
+    witness_store: Some(ps(&witness_store)),
+    tile_dir: Some(ps(&tile_dir)),
+    ..Default::default()
+  })
+  .unwrap();
+  assert_eq!(signed.origin, origin);
+  assert_eq!(signed.witness_count, 2);
+  assert_eq!(signed.tile_dir.as_deref(), Some(tile_dir.as_path()));
+
+  // Full verification with 2-of-2 witness quorum and tile verification.
+  let verified = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some(origin.into()),
+    min_witnesses: 2,
+    witness_trust_keys: vec![ps(&w1_kg.public_key_path), ps(&w2_kg.public_key_path)],
+    max_witness_skew: Some(300),
+    tile_dir: Some(ps(&tile_dir)),
+    ..Default::default()
+  })
+  .unwrap();
+  assert_eq!(verified.verified_witnesses, 2);
+  assert!(verified.tiles_verified);
+  let v_rendered = verified.to_string();
+  assert!(v_rendered.contains("Witnesses") && v_rendered.contains("2"), "{v_rendered}");
+  assert!(v_rendered.contains("Tiles") && v_rendered.contains("verified"), "{v_rendered}");
+
+  // Insufficient quorum: only 1 trusted witness key when min_witnesses = 2.
+  let err = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some(origin.into()),
+    min_witnesses: 2,
+    witness_trust_keys: vec![ps(&w1_kg.public_key_path)],
+    ..Default::default()
+  })
+  .unwrap_err();
+  let err_low = err.to_ascii_lowercase();
+  assert!(err_low.contains("witness") || err_low.contains("quorum") || err_low.contains("verification failed"), "{err}");
+
+  // Revoked witness key in TrustStore must fail 2-of-2 quorum.
+  let mut rev_ts = TrustStore::new();
+  let w1_pk = cordis_integrity::MlDsa65PublicKey::from_postcard(&std::fs::read(&w1_kg.public_key_path).unwrap()).unwrap();
+  let w2_pk = cordis_integrity::MlDsa65PublicKey::from_postcard(&std::fs::read(&w2_kg.public_key_path).unwrap()).unwrap();
+  let w1_id = rev_ts.insert_with_roles(w1_pk, KeyRoles::WITNESS).unwrap();
+  rev_ts.insert_with_roles(w2_pk, KeyRoles::WITNESS).unwrap();
+  rev_ts.revoke(w1_id);
+  let rev_ts_path = dir.write_file("revoked-witnesses.trust.postcard", postcard::to_allocvec(&rev_ts).unwrap());
+  let err = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some(origin.into()),
+    min_witnesses: 2,
+    witness_trust_keys: vec![ps(&rev_ts_path)],
+    ..Default::default()
+  })
+  .unwrap_err();
+  let err_low = err.to_ascii_lowercase();
+  assert!(err_low.contains("witness") || err_low.contains("quorum") || err_low.contains("revoked") || err_low.contains("verification failed"), "{err}");
+
+  // Split-view conflict detection via persistent PosixWitnessStore:
+  // A conflicting ledger of the same size with different content must be rejected by the witness!
+  let mut fork_ledger = IntegrityLedger::new();
+  for i in 0..5u32 {
+    fork_ledger.append("audit.fork", blake3_hash(&(i + 100).to_le_bytes())).unwrap();
+  }
+  let fork_path = dir.write_file("fork.ledger.postcard", fork_ledger.to_postcard().unwrap());
+  let fork_err = run_sign_ledger(&SignLedgerOptions {
+    ledger_path: ps(&fork_path),
+    secret_key_path: ps(&cp_kg.secret_key_path),
+    origin: Some(origin.into()),
+    witness_keys: vec![ps(&w1_kg.secret_key_path), ps(&w2_kg.secret_key_path)],
+    witness_names: vec!["witness-alpha".into(), "witness-beta".into()],
+    witness_store: Some(ps(&witness_store)),
+    ..Default::default()
+  })
+  .unwrap_err();
+  assert!(fork_err.contains("conflict") || fork_err.contains("split-view") || fork_err.contains("inconsistent"), "expected split-view conflict error, got: {fork_err}");
+
+  // Tampered hash tile detection (partial 5-entry tile lives in the tile WAL).
+  let tile_store_ro = cordis_integrity::PosixTileStore::new(&tile_dir).unwrap();
+  let hash_tile_path = tile_store_ro.tile_wal_path(0, 0).unwrap();
+  assert!(hash_tile_path.is_file(), "expected hash tile WAL at {}", hash_tile_path.display());
+  let orig_hash_tile = std::fs::read(&hash_tile_path).unwrap();
+  let mut bad_hash_tile = orig_hash_tile.clone();
+  bad_hash_tile[0] ^= 0xFF;
+  std::fs::write(&hash_tile_path, &bad_hash_tile).unwrap();
+  let tile_err = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some(origin.into()),
+    tile_dir: Some(ps(&tile_dir)),
+    ..Default::default()
+  })
+  .unwrap_err();
+  assert!(tile_err.contains("tile") || tile_err.contains("root") || tile_err.contains("inclusion"), "expected hash tile error, got: {tile_err}");
+  if let Some(parent) = hash_tile_path.parent() {
+    std::fs::create_dir_all(parent).unwrap();
+  }
+  std::fs::write(&hash_tile_path, &orig_hash_tile).unwrap();
+
+  // Tampered data tile detection.
+  let data_tile_wal = tile_store_ro.data_tile_wal_path(0).unwrap();
+  let data_tile_path = if data_tile_wal.is_file() { data_tile_wal } else { tile_store_ro.data_tile_path(0, 5).unwrap() };
+  assert!(data_tile_path.is_file(), "expected data tile at {}", data_tile_path.display());
+  let orig_data_tile = std::fs::read(&data_tile_path).unwrap();
+  let mut bad_data_tile = orig_data_tile.clone();
+  let last = bad_data_tile.len() - 1;
+  bad_data_tile[last] ^= 0xFF;
+  std::fs::write(&data_tile_path, &bad_data_tile).unwrap();
+  let data_err = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some(origin.into()),
+    tile_dir: Some(ps(&tile_dir)),
+    ..Default::default()
+  })
+  .unwrap_err();
+  assert!(data_err.contains("data tile") || data_err.contains("mismatch") || data_err.contains("corrupt"), "expected data tile error, got: {data_err}");
+
+  // Sanity check: unrelated keypair cannot verify checkpoint.
+  let other_kp = MlDsa65Keypair::generate().unwrap();
+  let other_pk = dir.write_file("other.pk", other_kp.public_key().to_bytes());
+  assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), trust_keys: vec![ps(&other_pk)], origin: Some(origin.into()), ..Default::default() }).is_err());
+}

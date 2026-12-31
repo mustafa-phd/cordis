@@ -272,6 +272,19 @@ const PNE: OptSpec = OptSpec::vl("plugin-name", None, "name", "Expected plugin n
 const MNF: OptSpec = OptSpec::vl("manifest", None, "path", "Explicit manifest path");
 const SIGN_NB: OptSpec = OptSpec::vl("not-before", None, "ts", "Signature validity start (UNIX seconds)");
 const SIGN_EXP: OptSpec = OptSpec::vl("expires-at", None, "ts", "Signature validity expiry (UNIX seconds)");
+const PROV_FLAG: OptSpec = OptSpec::fl("provenance", None, "Emit SLSA Provenance v1.0 DSSE sidecar (.wasm.intoto.json)");
+const PROV_OUT: OptSpec = OptSpec::vl("provenance-out", None, "path", "Output path for SLSA provenance sidecar");
+const PROV_IN: OptSpec = OptSpec::vl("provenance", None, "path", "SLSA Provenance v1.0 DSSE sidecar path");
+const BUILDER_ID: OptSpec = OptSpec::vl("builder-id", None, "uri", "SLSA provenance builder ID URI");
+const BUILD_TYPE: OptSpec = OptSpec::vl("build-type", None, "uri", "SLSA provenance buildType URI");
+const LEDGER_ORIGIN: OptSpec = OptSpec::vl("origin", None, "origin", "C2SP checkpoint origin line");
+const WITNESS_KEY: OptSpec = OptSpec::ml("witness-key", None, "path", "ML-DSA-65 witness secret key file for C2SP cosigning (repeatable)");
+const WITNESS_NAME: OptSpec = OptSpec::ml("witness-name", None, "name", "C2SP witness signer name matching --witness-key (repeatable)");
+const WITNESS_STORE: OptSpec = OptSpec::vl("witness-store", None, "dir", "Directory for persistent POSIX witness state");
+const TILE_DIR: OptSpec = OptSpec::vl("tile-dir", None, "dir", "POSIX C2SP Merkle tile store directory");
+const MIN_WITNESSES: OptSpec = OptSpec::vl("min-witnesses", None, "n", "Minimum required verified C2SP witness cosignatures");
+const WITNESS_TK: OptSpec = OptSpec::ml("witness-trust-key", None, "path", "Trusted witness ML-DSA-65 pubkey, trust store, or dir (repeatable)");
+const MAX_WITNESS_SKEW: OptSpec = OptSpec::vl("max-witness-skew", None, "secs", "Maximum allowed witness timestamp skew in seconds");
 const WIT_F: OptSpec = OptSpec::fl("wit", None, "Render WIT-style interface summary");
 const CHK_LNK: OptSpec = OptSpec::fl("check-link", None, "Verify component imports against Cordis host linker");
 pub(crate) const ROOT_O: &[OptSpec] = &[
@@ -376,17 +389,45 @@ pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("add", &[], &[], "cordis add [name] [options]", "Add a WASM plugin to an existing Cordis project", ADD_O),
   cmd("run", &["start"], &[], "cordis run [config] [options]", "Start a Cordis application", RUN_O),
   cmd("dev", &[], &[], "cordis dev [config] [options]", "Build, watch, and run in dev mode", DEV_O),
-  cmd("build", &[], &[], "cordis build [config] [options]", "Build configured WASM plugins", &[BW, BR, PL, TG, WD, RL, JB, SK, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H]),
+  cmd(
+    "build",
+    &[],
+    &[],
+    "cordis build [config] [options]",
+    "Build configured WASM plugins",
+    &[BW, BR, PL, TG, WD, RL, JB, SK, PROV_FLAG, BUILDER_ID, BUILD_TYPE, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H],
+  ),
   cmd("info", &[], &[], "cordis info [config] [options]", "Show runtime and config summary", &[LL, MD, EF, NE, EP, NEP, CF, JS, GR, H]),
   cmd("check", &["validate"], &[], "cordis check [config] [options]", "Validate config & policies", &[WS, MD, EF, NE, EP, NEP, CF, JS, GR, H]),
   cmd("config", &[], &[], "cordis config [config] [options]", "Inspect resolved configuration", &[FMT, KY, OR, DF, RV, MD, EF, NE, EP, NEP, CF, H]),
   cmd("doctor", &[], &[], "cordis doctor [config] [options]", "Run env & integrity diagnostics", &[FX, DR, TG, WS, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H]),
   cmd("keygen", &[], &[], "cordis keygen [options]", "Generate ML-DSA-65 signing keypair", KEYGEN_O),
   cmd("key", &[], &["inspect", "public-key", "passwd"], "cordis key <inspect|public-key|passwd> [path] [options]", "Inspect and manage ML-DSA-65 secret keys", KEY_O),
-  cmd("sign-wasm", &[], &[], "cordis sign-wasm <wasm> (--key <sk> | --key-env [var])", "Sign a WASM component", &[KEY, KEY_ENV, PW_STDIN, OUT, PNO, MNF, SIGN_NB, SIGN_EXP, JS, H]),
-  cmd("sign-ledger", &[], &[], "cordis sign-ledger <ledger> (--key <sk> | --key-env [var])", "Sign an integrity ledger", &[KEY, KEY_ENV, PW_STDIN, OUT, JS, H]),
-  cmd("verify-ledger", &[], &[], "cordis verify-ledger <ledger> [options]", "Verify integrity ledger & checkpoint", &[VL_SIG, TK, TS, JS, H]),
-  cmd("verify-wasm", &[], &[], "cordis verify-wasm <wasm> [options]", "Verify WASM signature", &[SG, TK, TS, PNE, MNF, JS, H]),
+  cmd(
+    "sign-wasm",
+    &[],
+    &[],
+    "cordis sign-wasm <wasm> (--key <sk> | --key-env [var])",
+    "Sign a WASM component",
+    &[KEY, KEY_ENV, PW_STDIN, OUT, PNO, MNF, SIGN_NB, SIGN_EXP, PROV_FLAG, PROV_OUT, BUILDER_ID, BUILD_TYPE, JS, H],
+  ),
+  cmd(
+    "sign-ledger",
+    &[],
+    &[],
+    "cordis sign-ledger <ledger> (--key <sk> | --key-env [var])",
+    "Sign an integrity ledger",
+    &[KEY, KEY_ENV, PW_STDIN, OUT, LEDGER_ORIGIN, WITNESS_KEY, WITNESS_NAME, WITNESS_STORE, TILE_DIR, JS, H],
+  ),
+  cmd(
+    "verify-ledger",
+    &[],
+    &[],
+    "cordis verify-ledger <ledger> [options]",
+    "Verify integrity ledger & checkpoint",
+    &[VL_SIG, TK, TS, LEDGER_ORIGIN, MIN_WITNESSES, WITNESS_TK, MAX_WITNESS_SKEW, TILE_DIR, JS, H],
+  ),
+  cmd("verify-wasm", &[], &[], "cordis verify-wasm <wasm> [options]", "Verify WASM signature", &[SG, TK, TS, PNE, MNF, PROV_IN, BUILDER_ID, BUILD_TYPE, JS, H]),
   cmd("inspect", &[], &[], "cordis inspect <wasm> [options]", "Inspect a compiled WASM component", &[JS, WIT_F, MNF, CHK_LNK, H]),
   cmd("trust", &[], &["inspect", "init", "add", "revoke", "rotate", "apply"], "cordis trust <inspect|init|add|revoke|rotate|apply> <store> [options]", "Manage ML-DSA-65 trust stores", TRUST_O),
   cmd("wit", &[], &["export"], "cordis wit [export] [options]", "Export plugin WIT contract", &[OptSpec::vl("version", Some('v'), "ver", "WIT contract version"), WD, OUT, H]),

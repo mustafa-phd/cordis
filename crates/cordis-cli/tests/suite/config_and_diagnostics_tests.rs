@@ -1622,7 +1622,12 @@ fn cli_parses_ledger_flags_and_enforces_trust_store_windows_and_revocation() {
   assert_err_contains(parse_args(&sv(&["run", "--ledger-out", "  "]), WorkerConfig::default()), "empty");
   assert_eq!(
     parse_args(&sv(&["verify-ledger", "runtime.ledger.postcard", "--sig", "custom.sig", "--trust-key", "k1.pk", "--trust-key", "k2.pk"]), WorkerConfig::default()).unwrap(),
-    CliAction::VerifyLedger(VerifyLedgerOptions { ledger_path: "runtime.ledger.postcard".into(), sig_path: Some("custom.sig".into()), trust_keys: vec!["k1.pk".into(), "k2.pk".into()], json: false })
+    CliAction::VerifyLedger(VerifyLedgerOptions {
+      ledger_path: "runtime.ledger.postcard".into(),
+      sig_path: Some("custom.sig".into()),
+      trust_keys: vec!["k1.pk".into(), "k2.pk".into()],
+      ..Default::default()
+    })
   );
   assert_err_contains(parse_args(&sv(&["verify-ledger"]), WorkerConfig::default()), "ledger");
   let dir = TestProject::new("ledger-trust-windows");
@@ -1637,11 +1642,11 @@ fn cli_parses_ledger_flags_and_enforces_trust_store_windows_and_revocation() {
     std::fs::set_permissions(&sk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
   }
   dir.write_file("signer.pk", kp.public_key().to_bytes());
-  let signed = run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&ledger_path), secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, out_path: None, json: false }).unwrap();
+  let signed = run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&ledger_path), secret_key_path: ps(&sk_path), ..Default::default() }).unwrap();
   let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
   let verify_store = |name: &str, store: &TrustStore| {
     let p = dir.write_file(name, postcard::to_allocvec(store).unwrap());
-    run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), sig_path: Some(ps(&signed.signature_path)), trust_keys: vec![ps(&p)], json: false })
+    run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), sig_path: Some(ps(&signed.signature_path)), trust_keys: vec![ps(&p)], ..Default::default() })
   };
   let (mut expired, mut future, mut revoked, mut valid) = (TrustStore::new(), TrustStore::new(), TrustStore::new(), TrustStore::new());
   expired.insert_with_window(kp.public_key().clone(), Some(1), Some(now.saturating_sub(60))).unwrap();
@@ -1671,13 +1676,13 @@ crate::common::mt_test!(native_runtime_persists_unified_ledger_verify_tampering_
     assert!(kinds.contains(&k));
   }
   let ls = ps(&ledger_path);
-  let u = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: None, trust_keys: vec![], json: false }).unwrap();
+  let u = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), ..Default::default() }).unwrap();
   assert!(u.entry_count == decoded.total_count() && u.head_hash == decoded.head() && u.signature_path.is_none() && u.signer_key_id.is_none() && u.to_string().contains("Verified integrity ledger"));
   let (sk_path, pk_path) = (dir.join("audit.sk"), dir.join("audit.pk"));
   let kg = keygen(&sk_path, &pk_path, true).unwrap();
-  assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: None, trust_keys: vec![ps(&pk_path)], json: false }).unwrap_err().contains("read checkpoint"));
-  let signed = run_sign_ledger(&SignLedgerOptions { ledger_path: ls.clone(), secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, out_path: None, json: false }).unwrap();
-  let v = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: None, trust_keys: vec![ps(&pk_path)], json: false }).unwrap();
+  assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), trust_keys: vec![ps(&pk_path)], ..Default::default() }).unwrap_err().contains("read checkpoint"));
+  let signed = run_sign_ledger(&SignLedgerOptions { ledger_path: ls.clone(), secret_key_path: ps(&sk_path), ..Default::default() }).unwrap();
+  let v = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), trust_keys: vec![ps(&pk_path)], ..Default::default() }).unwrap();
   assert!(
     signed.signature_path.is_file()
       && v.entry_count == signed.entry_count
@@ -1687,24 +1692,27 @@ crate::common::mt_test!(native_runtime_persists_unified_ledger_verify_tampering_
       && v.to_string().contains("Verified integrity ledger and checkpoint")
   );
   let sig_s = ps(&signed.signature_path);
-  assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: Some(sig_s.clone()), trust_keys: vec![], json: false }).unwrap_err().contains("--trust-key"));
+  assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: Some(sig_s.clone()), ..Default::default() }).unwrap_err().contains("--trust-key"));
   let (other_sk, other_pk) = (dir.join("other.sk"), dir.join("other.pk"));
   keygen(&other_sk, &other_pk, true).unwrap();
-  assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: None, trust_keys: vec![ps(&other_pk)], json: false }).unwrap_err().contains("untrusted"));
+  assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), trust_keys: vec![ps(&other_pk)], ..Default::default() }).unwrap_err().contains("untrusted"));
   let mut bad_cp = LedgerCheckpoint::from_postcard(&std::fs::read(&signed.signature_path).unwrap()).unwrap();
   let mut sig_bytes = *bad_cp.signature.as_bytes();
   sig_bytes[0] ^= 0x01;
   bad_cp.signature = MlDsa65Signature::from_bytes(sig_bytes);
   let bad_sig_p = dir.write_file("tampered.sig", bad_cp.to_postcard().unwrap());
-  let bad_sig_err = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: Some(ps(&bad_sig_p)), trust_keys: vec![ps(&pk_path)], json: false }).unwrap_err();
+  let bad_sig_err = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: Some(ps(&bad_sig_p)), trust_keys: vec![ps(&pk_path)], ..Default::default() }).unwrap_err();
   assert!(bad_sig_err.contains("verify checkpoint failed") && bad_sig_err.contains("signature"), "unexpected checkpoint tamper error: {bad_sig_err}");
   let mut bad_ledger = raw.clone();
   let mid = bad_ledger.len() / 2;
   bad_ledger[mid] ^= 0x01;
   let bad_lp = dir.write_file("tampered.ledger.postcard", &bad_ledger);
-  assert_err_contains(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&bad_lp), sig_path: None, trust_keys: vec![], json: false }), "ledger");
-  assert_err_contains(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&bad_lp), sig_path: Some(sig_s.clone()), trust_keys: vec![ps(&pk_path)], json: false }), "ledger");
-  assert_eq!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls, sig_path: Some(sig_s), trust_keys: vec![ps(&other_pk), ps(&pk_path)], json: false }).unwrap().signer_key_id, Some(kg.key_id));
+  assert_err_contains(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&bad_lp), ..Default::default() }), "ledger");
+  assert_err_contains(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&bad_lp), sig_path: Some(sig_s.clone()), trust_keys: vec![ps(&pk_path)], ..Default::default() }), "ledger");
+  assert_eq!(
+    run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls, sig_path: Some(sig_s), trust_keys: vec![ps(&other_pk), ps(&pk_path)], ..Default::default() }).unwrap().signer_key_id,
+    Some(kg.key_id)
+  );
   let (sk_rb, pk_ex) = (dir.join("rollback.sk"), dir.write_file("existing.pk", b"already-here"));
   assert!(keygen(&sk_rb, &pk_ex, false).unwrap_err().contains("refusing to overwrite existing public key") && !sk_rb.exists());
   let raw_bytes = MlDsa65Keypair::generate().unwrap().secret_key().try_to_bytes().unwrap();
@@ -1959,19 +1967,7 @@ fn doctor_synthetic_plugin_ids_corrupt_sidecar_resign_and_dotenv_propagation() {
   dir.write_file("corrupt.wasm", VALID_COMPONENT_WASM_A);
   dir.write_file("corrupt.wasm.sig", b"not-a-valid-postcard-envelope");
   let stale_wasm = dir.write_file("stale.wasm", VALID_COMPONENT_WASM_A);
-  cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions {
-    wasm_path: ps(&stale_wasm),
-    secret_key_path: ps(&sk_path),
-    key_env: None,
-    password_stdin: false,
-    out_path: None,
-    plugin_name: Some("stale-plug".into()),
-    manifest_path: None,
-    not_before: None,
-    expires_at: None,
-    json: false,
-  })
-  .unwrap();
+  cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions { wasm_path: ps(&stale_wasm), secret_key_path: ps(&sk_path), plugin_name: Some("stale-plug".into()), ..Default::default() }).unwrap();
   wr(&stale_wasm, VALID_COMPONENT_WASM_B);
   dir.write_file("manual_corrupt.wasm", VALID_COMPONENT_WASM_A);
   dir.write_file("manual_corrupt.wasm.sig", b"corrupt-no-key");
@@ -2216,19 +2212,7 @@ fn check_and_doctor_unify_wasm_specifiers_matched_build_abs_sidecars_and_travers
   let ext_wasm = outside.write_file("ext.wasm", VALID_COMPONENT_WASM_A);
   let ext_manifest = cordis_package_wasm::WasmPluginManifest::new("ext-plugin");
   outside.write_file("ext.wasm.postcard", postcard::to_allocvec(&ext_manifest).unwrap());
-  cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions {
-    wasm_path: ps(&ext_wasm),
-    secret_key_path: ps(&sk),
-    key_env: None,
-    password_stdin: false,
-    out_path: None,
-    plugin_name: Some("ext-plugin".into()),
-    manifest_path: None,
-    not_before: None,
-    expires_at: None,
-    json: false,
-  })
-  .unwrap();
+  cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions { wasm_path: ps(&ext_wasm), secret_key_path: ps(&sk), plugin_name: Some("ext-plugin".into()), ..Default::default() }).unwrap();
   let check_abs = run_check(&CheckOptions { path: ps(&cfg_path), extra_plugins: vec![ps(&ext_wasm)], env: no_env_opts(), config_overrides: vec![], json: false, graph: None }, Some(&BTreeMap::new()));
   assert!(!check_abs.is_ok(), "unconfined absolute --wasm outside project root must fail check: {:?}", check_abs.diagnostics);
   let mut abs_opts = doc_opts(&cfg_path, vec![ps(&pk)], false, false, false);

@@ -21,6 +21,8 @@ mod runtime_and_supervisor_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod signing_roles_and_manifests_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod slsa_and_witness_tests;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod trust_and_encrypted_keys_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod wasm_runtime_and_bridges_tests;

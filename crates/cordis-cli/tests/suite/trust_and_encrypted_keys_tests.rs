@@ -397,39 +397,17 @@ fn v2_argon2id_aead_key_encryption_roundtrip_tamper_and_v1_compat() {
 
   // Sign WASM and ledger with decrypted key and verify
   let wasm_path = dir.write_file("ci.wasm", VALID_COMPONENT_WASM);
-  let sw = run_sign_wasm_with_key(
-    &SignWasmOptions {
-      wasm_path: ps(&wasm_path),
-      secret_key_path: String::new(),
-      key_env: None,
-      password_stdin: false,
-      out_path: None,
-      plugin_name: Some("ci-plug".into()),
-      manifest_path: None,
-      not_before: None,
-      expires_at: None,
-      json: false,
-    },
-    &sk_from_b64,
-  )
-  .unwrap();
+  let sw = run_sign_wasm_with_key(&SignWasmOptions { wasm_path: ps(&wasm_path), plugin_name: Some("ci-plug".into()), ..Default::default() }, &sk_from_b64).unwrap();
   assert_eq!(sw.signer_key_id, kg.key_id);
-  run_verify_wasm(&VerifyWasmOptions {
-    wasm_path: ps(&wasm_path),
-    sig_path: Some(ps(&sw.signature_path)),
-    trust_keys: vec![ps(&pk_v2)],
-    plugin_name: Some("ci-plug".into()),
-    manifest_path: None,
-    json: false,
-  })
-  .unwrap();
+  run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&wasm_path), sig_path: Some(ps(&sw.signature_path)), trust_keys: vec![ps(&pk_v2)], plugin_name: Some("ci-plug".into()), ..Default::default() })
+    .unwrap();
 
   let mut ledger = IntegrityLedger::new();
   ledger.append("release", blake3_hash(b"v1")).unwrap();
   let ledger_path = dir.write_file("ci.ledger", ledger.to_postcard().unwrap());
   let sl = run_sign_ledger_with_key(&ledger_path, &sk_from_b64, None).unwrap();
   assert_eq!(sl.signer_key_id, kg.key_id);
-  run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), sig_path: Some(ps(&sl.signature_path)), trust_keys: vec![ps(&pk_v2)], json: false }).unwrap();
+  run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), sig_path: Some(ps(&sl.signature_path)), trust_keys: vec![ps(&pk_v2)], ..Default::default() }).unwrap();
 
   // Backwards compatibility: v1 plaintext envelope still loads cleanly
   let kp_v1 = MlDsa65Keypair::generate().unwrap();
@@ -486,7 +464,7 @@ fn cli_binary_ci_signing_via_env_stdin_and_encrypted_keygen() {
     .output()
     .unwrap();
   assert!(sw_out.status.success(), "sign-wasm --key-env failed: {}", String::from_utf8_lossy(&sw_out.stderr));
-  run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&wasm_path), sig_path: None, trust_keys: vec![ps(&pk_path)], plugin_name: Some("release".into()), manifest_path: None, json: false }).unwrap();
+  run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&wasm_path), trust_keys: vec![ps(&pk_path)], plugin_name: Some("release".into()), ..Default::default() }).unwrap();
 
   // 3. Sign ledger using `--key -` (stdin) + CORDIS_KEY_PASSWORD without any key file on disk
   let mut sl_child =
@@ -494,7 +472,7 @@ fn cli_binary_ci_signing_via_env_stdin_and_encrypted_keygen() {
   sl_child.stdin.take().unwrap().write_all(&enc_bytes).unwrap();
   let sl_out = sl_child.wait_with_output().unwrap();
   assert!(sl_out.status.success(), "sign-ledger --key - failed: {}", String::from_utf8_lossy(&sl_out.stderr));
-  run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), sig_path: None, trust_keys: vec![ps(&pk_path)], json: false }).unwrap();
+  run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), trust_keys: vec![ps(&pk_path)], ..Default::default() }).unwrap();
 
   // 4. `cordis trust init` + `cordis trust inspect --json` via CLI binary
   let store_path = dir.path().join("cli.trust.postcard");
@@ -848,31 +826,9 @@ fn key_inspect_public_key_and_passwd_v1_upgrade_and_v2_rotation() {
   // Sign WASM and verify with derived public key
   let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM);
   let sk_loaded = load_secret_key(&sk_path).unwrap();
-  let sw = run_sign_wasm_with_key(
-    &SignWasmOptions {
-      wasm_path: ps(&wasm_path),
-      secret_key_path: String::new(),
-      key_env: None,
-      password_stdin: false,
-      out_path: None,
-      plugin_name: Some("plug".into()),
-      manifest_path: None,
-      not_before: None,
-      expires_at: None,
-      json: false,
-    },
-    &sk_loaded,
-  )
-  .unwrap();
-  run_verify_wasm(&VerifyWasmOptions {
-    wasm_path: ps(&wasm_path),
-    sig_path: Some(ps(&sw.signature_path)),
-    trust_keys: vec![ps(&exported_pk)],
-    plugin_name: Some("plug".into()),
-    manifest_path: None,
-    json: false,
-  })
-  .unwrap();
+  let sw = run_sign_wasm_with_key(&SignWasmOptions { wasm_path: ps(&wasm_path), plugin_name: Some("plug".into()), ..Default::default() }, &sk_loaded).unwrap();
+  run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&wasm_path), sig_path: Some(ps(&sw.signature_path)), trust_keys: vec![ps(&exported_pk)], plugin_name: Some("plug".into()), ..Default::default() })
+    .unwrap();
 
   // 4. Upgrade v1 -> v2 in place with `key passwd`
   let pw1 = b"first-passphrase-2026!";

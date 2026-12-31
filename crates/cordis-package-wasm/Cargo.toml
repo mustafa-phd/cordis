@@ -29,6 +29,8 @@ host = [
   "dep:cordis-http",
   "cordis-integrity/pqc",
   "cordis-integrity/ledger",
+  "cordis-integrity/attestation",
+  "cordis-integrity/c2sp",
   "dep:cordis-spec",
   "serde/std",
   "dep:futures-util",

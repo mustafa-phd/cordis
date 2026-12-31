@@ -843,6 +843,9 @@ fn rust_spec(id: &str, src: std::path::PathBuf, out: std::path::PathBuf, steps: 
     toolchain: PluginToolchain::Rust,
     world: cordis_cli::DEFAULT_WIT_WORLD.into(),
     sign_key_path: None,
+    emit_provenance: false,
+    builder_id: None,
+    build_type: None,
     watch: vec![],
     watch_ignore: vec![],
     ignore_dirs: vec![],
@@ -979,44 +982,12 @@ async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
     assert_eq!(rd(&victim), "keep-me");
   }
   let core_wasm = dir.write_file("core.wasm", CORE_MODULE_WASM);
-  assert_err_contains(
-    run_sign_wasm(&SignWasmOptions {
-      wasm_path: ps(&core_wasm),
-      secret_key_path: ps(&sk),
-      key_env: None,
-      password_stdin: false,
-      out_path: None,
-      plugin_name: Some("core".into()),
-      manifest_path: None,
-      not_before: None,
-      expires_at: None,
-      json: false,
-    }),
-    "component",
-  );
+  assert_err_contains(run_sign_wasm(&SignWasmOptions { wasm_path: ps(&core_wasm), secret_key_path: ps(&sk), plugin_name: Some("core".into()), ..Default::default() }), "component");
   let comp_wasm = dir.write_file("plugin.wasm", VALID_COMPONENT_WASM);
-  let signed = run_sign_wasm(&SignWasmOptions {
-    wasm_path: ps(&comp_wasm),
-    secret_key_path: ps(&sk),
-    key_env: None,
-    password_stdin: false,
-    out_path: None,
-    plugin_name: Some("demo".into()),
-    manifest_path: None,
-    not_before: None,
-    expires_at: None,
-    json: false,
-  })
-  .unwrap();
-  let verified = run_verify_wasm(&VerifyWasmOptions {
-    wasm_path: ps(&comp_wasm),
-    sig_path: Some(ps(&signed.signature_path)),
-    trust_keys: vec![ps(&pk)],
-    plugin_name: Some("demo".into()),
-    manifest_path: None,
-    json: false,
-  })
-  .unwrap();
+  let signed = run_sign_wasm(&SignWasmOptions { wasm_path: ps(&comp_wasm), secret_key_path: ps(&sk), plugin_name: Some("demo".into()), ..Default::default() }).unwrap();
+  let verified =
+    run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&comp_wasm), sig_path: Some(ps(&signed.signature_path)), trust_keys: vec![ps(&pk)], plugin_name: Some("demo".into()), ..Default::default() })
+      .unwrap();
   assert_eq!(verified.plugin_name.as_deref(), Some("demo"));
   let cfg = dir.write_config("plugins:\n  - id: demo\n    name: ./plugin.wasm\n");
   assert!(

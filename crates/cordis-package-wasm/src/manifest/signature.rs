@@ -1,7 +1,10 @@
 use super::{WasmManifestLimits, WasmPluginManifest, WasmWasiPolicy};
 use crate::error::WasmHostError;
+pub use cordis_integrity::{
+  AttestationValue, DsseEnvelope, DsseSignature, InTotoStatement, KeyRoles, MAX_DSSE_ENVELOPE_BYTES, ResourceDescriptor, SignedEnvelope, SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder,
+  SlsaProvenancePolicy, SlsaProvenanceV1, SlsaRunDetails, TrustStore,
+};
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, sidecar_path_for};
-pub use cordis_integrity::{KeyRoles, SignedEnvelope, TrustStore};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_integrity::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey};
 use cordis_spec::ConfigValue;
@@ -13,6 +16,9 @@ use std::{
 pub const WASM_SIGNATURE_ENVELOPE_VERSION: u16 = 1;
 pub const WASM_SIGNATURE_CONTEXT: &[u8] = b"cordis:wasm:plugin:v1";
 pub const WASM_SIGNATURE_SIDECAR_EXT: &str = "sig";
+pub const WASM_PROVENANCE_SIDECAR_EXT: &str = "intoto.json";
+pub const DEFAULT_SLSA_BUILD_TYPE: &str = "https://cordis.dev/slsa/wasm-plugin-build/v1";
+pub const DEFAULT_SLSA_BUILDER_ID: &str = "https://cordis.dev/builders/cordis-cli/v1";
 const SIGNING_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:sig-envelope:v1\0";
 const MANIFEST_DIGEST_DOMAIN: &[u8] = b"cordis:wasm:manifest-digest:v1\0";
 fn sig_err(e: impl std::fmt::Display) -> WasmHostError {
@@ -166,6 +172,44 @@ pub fn decode_wasm_envelope(bytes: &[u8]) -> Result<WasmSignedEnvelope, WasmHost
 pub fn wasm_signature_sidecar_path(wasm_path: &Path) -> PathBuf {
   sidecar_path_for(wasm_path, WASM_SIGNATURE_SIDECAR_EXT)
 }
+pub fn wasm_provenance_sidecar_path(wasm_path: &Path) -> PathBuf {
+  sidecar_path_for(wasm_path, WASM_PROVENANCE_SIDECAR_EXT)
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sign_wasm_slsa_provenance(
+  sk: &MlDsa65SecretKey, wasm: &[u8], subject_name: impl Into<String>, builder_id: impl Into<String>, build_type: impl Into<String>, external_parameters: BTreeMap<String, AttestationValue>,
+  resolved_dependencies: Vec<ResourceDescriptor>,
+) -> Result<DsseEnvelope, WasmHostError> {
+  let subject = ResourceDescriptor::with_blake3(subject_name, blake3_hash(wasm));
+  let provenance = SlsaProvenanceV1 {
+    build_definition: SlsaBuildDefinition { build_type: build_type.into(), external_parameters, internal_parameters: None, resolved_dependencies },
+    run_details: SlsaRunDetails { builder: SlsaBuilder { id: builder_id.into(), version: BTreeMap::new(), builder_dependencies: Vec::new() }, metadata: None, byproducts: Vec::new() },
+  };
+  let statement = InTotoStatement::slsa_v1(vec![subject], provenance);
+  DsseEnvelope::sign_statement(sk, &statement).map_err(sig_err)
+}
+fn map_provenance_err(err: IntegrityError, subject_name: Option<&str>) -> WasmHostError {
+  let plugin_name = subject_name.unwrap_or("<unknown>").to_owned();
+  match err {
+    IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
+    IntegrityError::UntrustedKey(key_id) => WasmHostError::UntrustedKey { key_id },
+    IntegrityError::UnauthorizedRole { key_id, required, actual } => WasmHostError::UnauthorizedKeyRole { key_id, required, actual },
+    IntegrityError::NotYetValid { key_id, not_before, now } => WasmHostError::SignatureNotYetValid { key_id, not_before, now },
+    IntegrityError::Expired { key_id, expires_at, now } => WasmHostError::SignatureExpired { key_id, expires_at, now },
+    IntegrityError::VerificationFailed => WasmHostError::IntegrityMismatch { plugin_name, reason: "SLSA provenance signature or subject verification failed".into() },
+    other => WasmHostError::IntegrityMismatch { plugin_name, reason: format!("SLSA provenance verification failed: {other}") },
+  }
+}
+pub fn verify_wasm_slsa_provenance(
+  store: &TrustStore, wasm: &[u8], envelope: &DsseEnvelope, subject_name: Option<&str>, policy: &SlsaProvenancePolicy,
+) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>), WasmHostError> {
+  verify_wasm_slsa_provenance_at(store, wasm, envelope, subject_name, policy, now_unix_secs()?)
+}
+pub fn verify_wasm_slsa_provenance_at(
+  store: &TrustStore, wasm: &[u8], envelope: &DsseEnvelope, subject_name: Option<&str>, policy: &SlsaProvenancePolicy, now_unix_secs: u64,
+) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>), WasmHostError> {
+  cordis_integrity::verify_slsa_provenance_v1_at(envelope, store, KeyRoles::WASM_PLUGIN, now_unix_secs, subject_name, wasm, policy).map_err(|err| map_provenance_err(err, subject_name))
+}
 fn now_unix_secs() -> Result<u64, WasmHostError> {
   cordis_integrity::current_unix_secs("verify_wasm_envelope_with_digest_at").map_err(sig_err)
 }
@@ -211,6 +255,40 @@ fn check_validity_window_at(key_id: Blake3Hash, not_before: Option<u64>, expires
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type VerifiedSigCacheKey = (Blake3Hash, Blake3Hash, Blake3Hash);
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type VerifiedProvenanceCacheKey = (Blake3Hash, Blake3Hash, u64, u64);
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn verified_provenance_cache_key(envelope: &DsseEnvelope, artifact_digest: Blake3Hash, trust_store_gen: u64, subject_name: Option<&str>) -> VerifiedProvenanceCacheKey {
+  let mut h = Blake3Hasher::new();
+  h.update(b"cordis:wasm:prov-cache:v1\0").update_len_prefixed(envelope.payload_type.as_bytes()).update_len_prefixed(envelope.payload.as_bytes());
+  for sig in &envelope.signatures {
+    h.update_len_prefixed(sig.keyid.as_bytes()).update_len_prefixed(sig.sig.as_bytes());
+  }
+  let subject_hash = match subject_name {
+    Some(name) => {
+      let digest = blake3_hash(name.as_bytes());
+      let b = digest.as_bytes();
+      u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    }
+    None => 0,
+  };
+  (h.finalize(), artifact_digest, trust_store_gen, subject_hash)
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_wasm_provenance_cached(
+  store: &TrustStore, trust_store_gen: u64, wasm: &[u8], artifact_digest: Blake3Hash, envelope: &DsseEnvelope, subject_name: Option<&str>, policy: &SlsaProvenancePolicy,
+  prov_cache: &std::sync::Mutex<cordis_core::LruCache<VerifiedProvenanceCacheKey, Blake3Hash>>,
+) -> Result<Blake3Hash, WasmHostError> {
+  let key = verified_provenance_cache_key(envelope, artifact_digest, trust_store_gen, subject_name);
+  if let Some(&cached_key_id) = cordis_core::lock::lock(prov_cache).get(&key) {
+    revalidate_cached_signer(store, cached_key_id, (None, None))?;
+    return Ok(cached_key_id);
+  }
+  let (signer_key_id, _) = verify_wasm_slsa_provenance_at(store, wasm, envelope, subject_name, policy, now_unix_secs()?)?;
+  cordis_core::lock::lock(prov_cache).insert(key, signer_key_id);
+  Ok(signer_key_id)
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sign_wasm_artifact_with_window(
   sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>, not_before: Option<u64>, expires_at: Option<u64>,

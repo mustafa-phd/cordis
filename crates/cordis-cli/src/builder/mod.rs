@@ -12,7 +12,10 @@ use cordis_fs::{
   resolve_relative_path,
 };
 use cordis_integrity::{Blake3Hash, MlDsa65PublicKey, MlDsa65SecretKey};
-use cordis_package_wasm::{encode_wasm_envelope, sign_wasm_artifact, validate_wasm_component_header, wasm_signature_sidecar_path};
+use cordis_package_wasm::{
+  AttestationValue, DEFAULT_SLSA_BUILD_TYPE, DEFAULT_SLSA_BUILDER_ID, encode_wasm_envelope, sign_wasm_artifact, sign_wasm_slsa_provenance, validate_wasm_component_header,
+  wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
+};
 use cordis_spec::value::ConfigValue;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -368,6 +371,9 @@ pub struct ResolvedPluginBuild {
   pub uses_preset_build: bool,
   pub target: String,
   pub release: bool,
+  pub emit_provenance: bool,
+  pub builder_id: Option<String>,
+  pub build_type: Option<String>,
 }
 #[derive(Debug, Clone)]
 pub struct PluginBuildSuccess {
@@ -376,6 +382,7 @@ pub struct PluginBuildSuccess {
   pub bytes: usize,
   pub duration_ms: u64,
   pub signed: bool,
+  pub provenance_path: Option<PathBuf>,
 }
 #[derive(Debug, Clone, Default)]
 pub struct BuildSummary {
@@ -613,6 +620,9 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
         uses_preset_build: preset,
         target: target.to_owned(),
         release: opts.release,
+        emit_provenance: opts.provenance,
+        builder_id: opts.builder_id.clone(),
+        build_type: opts.build_type.clone(),
       })
     })
     .collect()

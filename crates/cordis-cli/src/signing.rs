@@ -9,13 +9,21 @@ use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use cordis_fs::{SafeOpenOptions, open_file_leaf_nofollow};
-use cordis_integrity::{Blake3Hash, IntegrityLedger, KeyRoles, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65SecretKey, PostcardCodec as _, TrustStore, Zeroizing};
+use cordis_integrity::{
+  Blake3Hash, DEFAULT_LEDGER_ORIGIN, IntegrityLedger, KeyRoles, LedgerCheckpoint, LedgerLimits, ML_DSA_65_SECRET_KEY_LEN, MerkleTileStore, MlDsa65Keypair, MlDsa65SecretKey, PosixTileStore,
+  PostcardCodec as _, TrustStore, VerifyPolicy, Zeroizing, tile_inclusion_proof,
+  witness::{AddCheckpointRequest, AddCheckpointResponse, MemoryWitnessStore, PosixWitnessStore, TlogWitness, WitnessLogConfig, WitnessStateStore},
+};
 use cordis_package_wasm::{
-  WasmHostError, WasmPluginManifest, encode_wasm_envelope, find_forbidden_native_extension, is_wasm_path, sign_wasm_artifact_with_window, validate_wasm_component_header, wasm_signature_sidecar_path,
+  AttestationValue, DEFAULT_SLSA_BUILD_TYPE, DEFAULT_SLSA_BUILDER_ID, DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, SlsaProvenancePolicy, WasmHostError, WasmPluginManifest, encode_wasm_envelope,
+  find_forbidden_native_extension, is_wasm_path, manifest_canonical_digest, sign_wasm_artifact_with_window, sign_wasm_slsa_provenance, validate_wasm_component_header, verify_wasm_slsa_provenance,
+  wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const SECRET_KEY_V2_AAD_DOMAIN: &[u8] = b"cordis:cli:secret-key:v2";
 const ARGON2_DEFAULT_MEM_KIB: u32 = 19_456;
@@ -105,26 +113,35 @@ pub struct SignWasmOutput {
   pub not_before: Option<u64>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub expires_at: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub provenance_path: Option<PathBuf>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct SignLedgerOutput {
   pub ledger_path: PathBuf,
   pub signature_path: PathBuf,
+  pub origin: String,
   pub entry_count: u64,
   #[serde(serialize_with = "ser_blake3_hex")]
   pub head_hash: Blake3Hash,
   #[serde(serialize_with = "ser_blake3_hex")]
   pub signer_key_id: Blake3Hash,
+  pub witness_count: usize,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub tile_dir: Option<PathBuf>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyLedgerOutput {
   pub ledger_path: PathBuf,
   pub signature_path: Option<PathBuf>,
+  pub origin: String,
   pub entry_count: u64,
   #[serde(serialize_with = "ser_blake3_hex")]
   pub head_hash: Blake3Hash,
   #[serde(serialize_with = "ser_opt_blake3_hex")]
   pub signer_key_id: Option<Blake3Hash>,
+  pub verified_witnesses: usize,
+  pub tiles_verified: bool,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyWasmOutput {
@@ -135,6 +152,12 @@ pub struct VerifyWasmOutput {
   #[serde(serialize_with = "ser_blake3_hex")]
   pub signer_key_id: Blake3Hash,
   pub plugin_name: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub provenance_path: Option<PathBuf>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub provenance_builder_id: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub provenance_build_type: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct SecretKeyFileEnvelope {
@@ -169,6 +192,9 @@ pub struct BuildRunOptions {
   pub release: bool,
   pub jobs: Option<usize>,
   pub sign_key: Option<String>,
+  pub provenance: bool,
+  pub builder_id: Option<String>,
+  pub build_type: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllowedRustCratePolicy {
@@ -231,19 +257,27 @@ impl_kv_display!(
   ];
   SignWasmOutput, 10, |self| "Signed WASM component" => [
     ("WASM" => self.wasm_path.display()), ("Signature" => self.signature_path.display()),
+    (? "Provenance" => self.provenance_path.as_ref().map(|p| p.display())),
     ("Plugin" => self.plugin_name), ("Digest" => self.digest.to_hex()), ("Signer ID" => self.signer_key_id.to_hex()),
     (? "Not before" => self.not_before), (? "Expires at" => self.expires_at),
   ];
   SignLedgerOutput, 10, |self| "Signed integrity ledger" => [
     ("Ledger" => self.ledger_path.display()), ("Signature" => self.signature_path.display()),
-    ("Entries" => self.entry_count), ("Head Hash" => self.head_hash.to_hex()), ("Signer ID" => self.signer_key_id.to_hex()),
+    ("Origin" => self.origin), ("Entries" => self.entry_count), ("Head Hash" => self.head_hash.to_hex()), ("Signer ID" => self.signer_key_id.to_hex()),
+    (? "Witnesses" => (self.witness_count > 0).then_some(self.witness_count)),
+    (? "Tile dir" => self.tile_dir.as_ref().map(|p| p.display())),
   ];
   VerifyLedgerOutput, 10, |self| if self.signature_path.is_some() && self.signer_key_id.is_some() { "Verified integrity ledger and checkpoint" } else { "Verified integrity ledger" } => [
     ("Ledger" => self.ledger_path.display()), (? "Signature" => self.signature_path.as_ref().filter(|_| self.signer_key_id.is_some()).map(|p| p.display())),
-    ("Entries" => self.entry_count), ("Head Hash" => self.head_hash.to_hex()), (? "Signer ID" => self.signer_key_id.as_ref().filter(|_| self.signature_path.is_some()).map(Blake3Hash::to_hex)),
+    ("Origin" => self.origin), ("Entries" => self.entry_count), ("Head Hash" => self.head_hash.to_hex()), (? "Signer ID" => self.signer_key_id.as_ref().filter(|_| self.signature_path.is_some()).map(Blake3Hash::to_hex)),
+    (? "Witnesses" => (self.verified_witnesses > 0).then_some(self.verified_witnesses)),
+    (? "Tiles" => self.tiles_verified.then_some("verified")),
   ];
   VerifyWasmOutput, 10, |self| "Verified WASM signature" => [
     ("WASM" => self.wasm_path.display()), ("Signature" => self.signature_path.display()),
+    (? "Provenance" => self.provenance_path.as_ref().map(|p| p.display())),
+    (? "Builder ID" => self.provenance_builder_id.as_deref()),
+    (? "Build type" => self.provenance_build_type.as_deref()),
     ("Plugin" => self.plugin_name.as_deref().unwrap_or("<unspecified>")), ("Digest" => self.digest.to_hex()), ("Signer ID" => self.signer_key_id.to_hex()),
   ];
   KeyInspectOutput, 11, |self| "ML-DSA-65 secret key" => [
@@ -278,7 +312,7 @@ impl std::fmt::Display for PluginPolicyError {
 impl std::error::Error for PluginPolicyError {}
 impl Default for BuildRunOptions {
   fn default() -> Self {
-    Self { target: DEFAULT_WASM_BUILD_TARGET.into(), world: None, release: false, jobs: None, sign_key: None }
+    Self { target: DEFAULT_WASM_BUILD_TARGET.into(), world: None, release: false, jobs: None, sign_key: None, provenance: false, builder_id: None, build_type: None }
   }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -694,13 +728,199 @@ fn default_trust_store_path(pk_path: &Path) -> PathBuf {
   let trim = if lower.ends_with(".pk") { 3 } else { usize::from(lower.ends_with(".pub")) * 4 };
   PathBuf::from(format!("{}.trust.postcard", &raw[..raw.len() - trim]))
 }
+fn cosign_checkpoint_with_witness<S: WitnessStateStore>(
+  witness: &TlogWitness<S>, ledger: &IntegrityLedger, cp: &LedgerCheckpoint, origin: &str,
+) -> Result<cordis_integrity::WitnessCosignature, String> {
+  let old_size = witness.store().load_origin(origin).map_err(|e| format!("load witness state for `{}`: {e}", witness.signer_name()))?.map_or(0, |s| s.tree_size);
+  ensure(old_size <= ledger.total_count(), || format!("witness `{}` already recorded tree size {old_size}, which exceeds ledger size {}", witness.signer_name(), ledger.total_count()))?;
+  let proof_hashes = if old_size == 0 || old_size == ledger.total_count() {
+    Vec::new()
+  } else {
+    ledger.merkle_consistency_proof(old_size).map_err(|e| format!("build consistency proof for witness `{}`: {e}", witness.signer_name()))?.hashes
+  };
+  let req = AddCheckpointRequest::new(old_size, proof_hashes, cp.clone()).map_err(|e| format!("build add-checkpoint request: {e}"))?;
+  let req_body = req.format(origin).map_err(|e| format!("format C2SP add-checkpoint request: {e}"))?;
+  match witness.handle_add_checkpoint(&req_body).map_err(|e| format!("witness `{}` cosign failed: {e}", witness.signer_name()))? {
+    AddCheckpointResponse::Cosigned { cosignature, .. } => Ok(cosignature),
+    AddCheckpointResponse::Conflict { known_size } => Err(format!("witness `{}` rejected checkpoint with conflict (known tree size: {known_size})", witness.signer_name())),
+    AddCheckpointResponse::Forbidden { message } => Err(format!("witness `{}` rejected checkpoint (forbidden): {message}", witness.signer_name())),
+    AddCheckpointResponse::Unprocessable { message } => Err(format!("witness `{}` rejected checkpoint (inconsistent): {message}", witness.signer_name())),
+    AddCheckpointResponse::BadRequest { message } => Err(format!("witness `{}` rejected checkpoint (bad request): {message}", witness.signer_name())),
+    AddCheckpointResponse::UnknownLog { origin } => Err(format!("witness `{}` rejected unknown log origin `{origin}`", witness.signer_name())),
+  }
+}
+fn export_ledger_tiles(ledger: &IntegrityLedger, tile_dir: &Path) -> Result<(), String> {
+  ensure(ledger.evicted_count() == 0, || format!("cannot export tiles from a ledger with {} evicted entries", ledger.evicted_count()))?;
+  let tile_store = Arc::new(PosixTileStore::new(tile_dir).map_err(|e| format!("open tile store {}: {e}", tile_dir.display()))?);
+  let mut tiled = IntegrityLedger::with_tile_store(LedgerLimits::default(), tile_store);
+  let batch: Vec<(&str, Blake3Hash)> = ledger.iter().map(|e| (e.kind.as_str(), e.payload_hash)).collect();
+  if !batch.is_empty() {
+    tiled.append_batch(batch).map_err(|e| format!("export ledger tiles to {}: {e}", tile_dir.display()))?;
+  }
+  ensure(tiled.merkle_root() == ledger.merkle_root() && tiled.head() == ledger.head(), || format!("exported tile store at {} does not match ledger root/head", tile_dir.display()))
+}
+fn verify_ledger_tiles(ledger: &mut IntegrityLedger, tile_dir: &Path, cp: Option<&LedgerCheckpoint>) -> Result<(), String> {
+  let tile_store = Arc::new(PosixTileStore::new(tile_dir).map_err(|e| format!("open tile store {}: {e}", tile_dir.display()))?);
+  ledger.attach_tile_store(Arc::clone(&tile_store) as Arc<dyn MerkleTileStore>).map_err(|e| format!("verify tile store root failed: {e}"))?;
+  let total = ledger.total_count();
+  let mut checked_data_tiles = std::collections::HashSet::<u64>::new();
+  for entry in ledger.iter() {
+    let tile_idx = entry.seq >> 8;
+    if checked_data_tiles.insert(tile_idx) {
+      let tile_start = tile_idx << 8;
+      let width = (total - tile_start).min(256) as usize;
+      let tile_entries =
+        tile_store.read_data_tile(tile_idx, width).map_err(|e| format!("read data tile {tile_idx}: {e}"))?.ok_or_else(|| format!("missing data tile {tile_idx} in {}", tile_dir.display()))?;
+      ensure(tile_entries.len() == width, || format!("data tile {tile_idx} width mismatch: expected {width}, got {}", tile_entries.len()))?;
+      for (off, tile_entry) in tile_entries.iter().enumerate() {
+        let seq = tile_start + off as u64;
+        if let Some(expected) = ledger.get(seq) {
+          ensure(tile_entry == expected, || format!("data tile {tile_idx} entry mismatch at seq {seq}"))?;
+        }
+      }
+    }
+    let proof = tile_inclusion_proof(&*tile_store, total, entry.seq).map_err(|e| format!("tile inclusion proof failed at seq {}: {e}", entry.seq))?;
+    if let Some(checkpoint) = cp {
+      checkpoint.verify_inclusion(&proof, &entry.entry_hash).map_err(|e| format!("checkpoint tile inclusion verification failed at seq {}: {e}", entry.seq))?;
+    } else {
+      proof.verify_inclusion(&entry.entry_hash, &ledger.merkle_root()).map_err(|e| format!("tile inclusion verification failed at seq {}: {e}", entry.seq))?;
+    }
+  }
+  Ok(())
+}
 pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String> {
+  ensure(o.witness_names.is_empty() || o.witness_names.len() == o.witness_keys.len(), || "`--witness-name` count must match `--witness-key` count".to_owned())?;
+  ensure(o.witness_store.is_none() || !o.witness_keys.is_empty(), || "`--witness-store` requires at least one `--witness-key <path>`".to_owned())?;
   let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
   let sk = load_secret_key_with_password_stdin(&src, o.password_stdin)?;
-  run_sign_ledger_with_key(Path::new(&o.ledger_path), &sk, o.out_path.as_deref().map(Path::new))
+  let ledger_path = Path::new(&o.ledger_path);
+  let ledger = read_verified_ledger(ledger_path)?;
+  let origin = o.origin.as_deref().unwrap_or(DEFAULT_LEDGER_ORIGIN);
+  let mut cp = ledger.sign_checkpoint_for_origin(&sk, origin).map_err(|e| format!("sign checkpoint: {e}"))?;
+  let base_cp = cp.clone();
+  for (idx, wk_path) in o.witness_keys.iter().enumerate() {
+    let wsk = load_secret_key(Path::new(wk_path))?;
+    let w_name = o.witness_names.get(idx).cloned().unwrap_or_else(|| format!("witness-{}", &wsk.key_id().to_hex()[..16]));
+    let log_cfg = WitnessLogConfig::with_public_key(origin, sk.public_key()).map_err(|e| format!("configure witness log origin: {e}"))?;
+    let cosig = if let Some(ref store_dir) = o.witness_store {
+      let dir = if o.witness_keys.len() == 1 { PathBuf::from(store_dir) } else { Path::new(store_dir).join(wsk.key_id().to_hex()) };
+      let store = PosixWitnessStore::new(&dir).map_err(|e| format!("open witness store {}: {e}", dir.display()))?;
+      let witness = TlogWitness::from_logs(wsk, w_name, [log_cfg], store).map_err(|e| format!("init witness: {e}"))?;
+      cosign_checkpoint_with_witness(&witness, &ledger, &base_cp, origin)?
+    } else {
+      let witness = TlogWitness::from_logs(wsk, w_name, [log_cfg], MemoryWitnessStore::new()).map_err(|e| format!("init witness: {e}"))?;
+      cosign_checkpoint_with_witness(&witness, &ledger, &base_cp, origin)?
+    };
+    cp.add_cosignature(cosig).map_err(|e| format!("attach witness cosignature: {e}"))?;
+  }
+  let tile_dir_out = o.tile_dir.as_deref().map(PathBuf::from);
+  if let Some(ref td) = tile_dir_out {
+    export_ledger_tiles(&ledger, td)?;
+  }
+  let sp = o.out_path.as_deref().map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), PathBuf::from);
+  write_file_atomic(&sp, &cp.to_postcard().map_err(|e| e.to_string())?, "checkpoint")?;
+  let witness_count = cp.cosignatures().len();
+  Ok(SignLedgerOutput {
+    ledger_path: ledger_path.to_path_buf(),
+    signature_path: sp,
+    origin: cp.origin,
+    entry_count: cp.entry_count,
+    head_hash: cp.head_hash,
+    signer_key_id: cp.key_id,
+    witness_count,
+    tile_dir: tile_dir_out,
+  })
+}
+fn load_witness_trust_store_from_paths(paths: &[String]) -> Result<TrustStore, String> {
+  let mut store = TrustStore::new();
+  for raw in paths {
+    let p = Path::new(raw);
+    let is_raw_pk = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+      let lower = n.to_ascii_lowercase();
+      lower.ends_with(".pk") || lower.ends_with(".pub")
+    });
+    if is_raw_pk && p.is_file() {
+      let bytes = read_bounded_bytes(p, TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES).map_err(|e| format!("read witness key {}: {e}", p.display()))?;
+      let pk_opt = if bytes.len() == cordis_integrity::ML_DSA_65_PUBLIC_KEY_LEN {
+        Some(cordis_integrity::MlDsa65PublicKey::try_from_slice(&bytes).map_err(|e| format!("invalid witness public key {}: {e}", p.display()))?)
+      } else {
+        cordis_integrity::MlDsa65PublicKey::from_postcard(&bytes).ok()
+      };
+      if let Some(pk) = pk_opt {
+        if !store.is_revoked(&pk.key_id()) {
+          store.insert_with_roles(pk, KeyRoles::WITNESS).map_err(|e| format!("register witness key {}: {e}", p.display()))?;
+        }
+        continue;
+      }
+    }
+    let loaded = cordis_package_wasm::load_trust_store_from_path(p).map_err(|e| format!("load witness trust store {}: {e}", p.display()))?;
+    store.try_extend_from(loaded).map_err(|e| format!("merge witness trust store {}: {e}", p.display()))?;
+  }
+  Ok(store)
 }
 pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, String> {
-  run_verify_ledger_at(Path::new(&o.ledger_path), o.sig_path.as_deref().map(Path::new), &o.trust_keys)
+  run_verify_ledger_inner(Path::new(&o.ledger_path), o.sig_path.as_deref().map(Path::new), o)
+}
+fn run_verify_ledger_inner(ledger_path: &Path, explicit_sig_path: Option<&Path>, o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, String> {
+  let mut ledger = read_verified_ledger(ledger_path)?;
+  let (entry_count, head_hash) = (ledger.total_count(), ledger.head());
+  let origin = o.origin.as_deref().unwrap_or(DEFAULT_LEDGER_ORIGIN);
+  let verify_cp = explicit_sig_path.is_some() || !o.trust_keys.is_empty() || o.min_witnesses > 0 || !o.witness_trust_keys.is_empty();
+  if !verify_cp {
+    let tiles_verified = if let Some(ref td) = o.tile_dir {
+      verify_ledger_tiles(&mut ledger, Path::new(td), None)?;
+      true
+    } else {
+      false
+    };
+    return Ok(VerifyLedgerOutput {
+      ledger_path: ledger_path.to_path_buf(),
+      signature_path: None,
+      origin: origin.to_owned(),
+      entry_count,
+      head_hash,
+      signer_key_id: None,
+      verified_witnesses: 0,
+      tiles_verified,
+    });
+  }
+  ensure(!o.trust_keys.is_empty(), || "missing required `--trust-key <path>` to verify ledger checkpoint".to_owned())?;
+  let sp = explicit_sig_path.map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), Path::to_path_buf);
+  let cp = LedgerCheckpoint::from_postcard(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read checkpoint: {e}"))?).map_err(|e| format!("invalid checkpoint: {e}"))?;
+  let (store, now) = (load_trust_store_from_paths(&o.trust_keys, None)?, crate::trust::now_unix_secs("VerifyPolicy::at")?);
+  let witness_store = (!o.witness_trust_keys.is_empty()).then(|| load_witness_trust_store_from_paths(&o.witness_trust_keys)).transpose()?;
+  let mut policy = VerifyPolicy::with_trust_store(&store).with_origin(origin).at(now);
+  if o.min_witnesses > 0 {
+    policy = policy.with_min_witnesses(o.min_witnesses);
+  }
+  if let Some(ref ws) = witness_store {
+    policy = policy.with_witness_store(ws);
+  }
+  if let Some(skew) = o.max_witness_skew {
+    policy = policy.with_max_witness_skew_secs(skew);
+  }
+  ledger.verify_checkpoint(&cp, &policy).map_err(|e| match e {
+    cordis_integrity::IntegrityError::UntrustedKey(id) => format!("checkpoint signed by untrusted key {id}"),
+    other => format!("verify checkpoint failed: {other}"),
+  })?;
+  let verified_witnesses =
+    if o.min_witnesses > 0 || witness_store.is_some() { cp.verify_with_witness_timestamps(&policy).map_err(|e| format!("verify witness cosignatures failed: {e}"))?.len() } else { 0 };
+  let tiles_verified = if let Some(ref td) = o.tile_dir {
+    verify_ledger_tiles(&mut ledger, Path::new(td), Some(&cp))?;
+    true
+  } else {
+    false
+  };
+  Ok(VerifyLedgerOutput {
+    ledger_path: ledger_path.to_path_buf(),
+    signature_path: Some(sp),
+    origin: cp.origin,
+    entry_count,
+    head_hash,
+    signer_key_id: Some(cp.key_id),
+    verified_witnesses,
+    tiles_verified,
+  })
 }
 impl PluginBuildConfig {
   pub fn validate(&self) -> Result<(), PluginPolicyError> {
@@ -811,6 +1031,22 @@ pub fn run_sign_wasm_with_key(o: &SignWasmOptions, sk: &MlDsa65SecretKey) -> Res
   let env = sign_wasm_artifact_with_window(sk, &bytes, Some(pname.clone()), manifest.as_ref(), o.not_before, o.expires_at).map_err(|e| format!("sign failed: {e}"))?;
   let sp = o.out_path.as_deref().map_or_else(|| wasm_signature_sidecar_path(&wp), PathBuf::from);
   write_file_atomic(&sp, &encode_wasm_envelope(&env).map_err(|e| e.to_string())?, "signature")?;
+  let provenance_path = if o.provenance || o.provenance_out.is_some() {
+    let builder_id = o.builder_id.as_deref().unwrap_or(DEFAULT_SLSA_BUILDER_ID);
+    let build_type = o.build_type.as_deref().unwrap_or(DEFAULT_SLSA_BUILD_TYPE);
+    let mut external_parameters = BTreeMap::new();
+    external_parameters.insert("pluginName".into(), AttestationValue::String(pname.clone()));
+    if let Some(ref m) = manifest {
+      external_parameters.insert("manifestDigest".into(), AttestationValue::String(manifest_canonical_digest(m).to_hex()));
+    }
+    let prov_env = sign_wasm_slsa_provenance(sk, &bytes, pname.clone(), builder_id, build_type, external_parameters, Vec::new()).map_err(|e| format!("sign provenance failed: {e}"))?;
+    let prov_json = prov_env.to_json().map_err(|e| format!("encode provenance: {e}"))?;
+    let pp = o.provenance_out.as_deref().map_or_else(|| wasm_provenance_sidecar_path(&wp), PathBuf::from);
+    write_file_atomic(&pp, prov_json.as_bytes(), "provenance")?;
+    Some(pp)
+  } else {
+    None
+  };
   Ok(SignWasmOutput {
     wasm_path: wp,
     signature_path: sp,
@@ -819,6 +1055,7 @@ pub fn run_sign_wasm_with_key(o: &SignWasmOptions, sk: &MlDsa65SecretKey) -> Res
     plugin_name: pname,
     not_before: env.body.not_before,
     expires_at: env.body.expires_at,
+    provenance_path,
   })
 }
 pub fn run_sign_wasm(o: &SignWasmOptions) -> Result<SignWasmOutput, String> {
@@ -830,27 +1067,23 @@ pub fn run_sign_ledger_with_key(ledger_path: &Path, sk: &MlDsa65SecretKey, out_p
   let cp = read_verified_ledger(ledger_path)?.sign_checkpoint(sk).map_err(|e| format!("sign checkpoint: {e}"))?;
   let sp = out_path.map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), Path::to_path_buf);
   write_file_atomic(&sp, &cp.to_postcard().map_err(|e| e.to_string())?, "checkpoint")?;
-  Ok(SignLedgerOutput { ledger_path: ledger_path.to_path_buf(), signature_path: sp, entry_count: cp.entry_count, head_hash: cp.head_hash, signer_key_id: cp.key_id })
+  Ok(SignLedgerOutput {
+    ledger_path: ledger_path.to_path_buf(),
+    signature_path: sp,
+    origin: cp.origin,
+    entry_count: cp.entry_count,
+    head_hash: cp.head_hash,
+    signer_key_id: cp.key_id,
+    witness_count: 0,
+    tile_dir: None,
+  })
 }
 pub fn run_sign_ledger_at(ledger_path: &Path, secret_key_path: &Path, out_path: Option<&Path>) -> Result<SignLedgerOutput, String> {
   let sk = load_secret_key(secret_key_path)?;
   run_sign_ledger_with_key(ledger_path, &sk, out_path)
 }
 pub fn run_verify_ledger_at(ledger_path: &Path, sig_path: Option<&Path>, trust_keys: &[String]) -> Result<VerifyLedgerOutput, String> {
-  let ledger = read_verified_ledger(ledger_path)?;
-  let (entry_count, head_hash) = (ledger.total_count(), ledger.head());
-  let false = (sig_path.is_none() && trust_keys.is_empty()) else {
-    return Ok(VerifyLedgerOutput { ledger_path: ledger_path.to_path_buf(), signature_path: None, entry_count, head_hash, signer_key_id: None });
-  };
-  ensure(!trust_keys.is_empty(), || "missing required `--trust-key <path>` to verify ledger checkpoint".to_owned())?;
-  let sp = sig_path.map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), Path::to_path_buf);
-  let cp = LedgerCheckpoint::from_postcard(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read checkpoint: {e}"))?).map_err(|e| format!("invalid checkpoint: {e}"))?;
-  let (store, now) = (load_trust_store_from_paths(trust_keys, None)?, crate::trust::now_unix_secs("VerifyPolicy::at")?);
-  ledger.verify_checkpoint(&cp, &cordis_integrity::VerifyPolicy::with_trust_store(&store).at(now)).map_err(|e| match e {
-    cordis_integrity::IntegrityError::UntrustedKey(id) => format!("checkpoint signed by untrusted key {id}"),
-    other => format!("verify checkpoint failed: {other}"),
-  })?;
-  Ok(VerifyLedgerOutput { ledger_path: ledger_path.to_path_buf(), signature_path: Some(sp), entry_count, head_hash, signer_key_id: Some(cp.key_id) })
+  run_verify_ledger_inner(ledger_path, sig_path, &VerifyLedgerOptions { trust_keys: trust_keys.to_vec(), ..Default::default() })
 }
 pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String> {
   ensure(!o.trust_keys.is_empty(), || "missing required `--trust-key <path>` to verify WASM signature".to_owned())?;
@@ -873,7 +1106,35 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
   let expected_name = resolve_wasm_plugin_name_with_manifest(&wp, o.plugin_name.as_deref(), manifest.as_ref(), None);
   let mode = if o.manifest_path.is_some() { crate::wasm_host::ManifestCheckMode::Explicit } else { crate::wasm_host::ManifestCheckMode::Strict };
   crate::wasm_host::verify_wasm_bundle_envelope(&store, &wp, &bytes, &env, manifest.as_ref(), expected_name.as_deref(), mode).map_err(|e| format!("verify failed: {e}"))?;
-  Ok(VerifyWasmOutput { wasm_path: wp, signature_path: sp, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: env.body.plugin_name })
+  let (provenance_path, provenance_builder_id, provenance_build_type) = if o.provenance_path.is_some() || o.builder_id.is_some() || o.build_type.is_some() {
+    let pp = o.provenance_path.as_deref().map_or_else(|| wasm_provenance_sidecar_path(&wp), PathBuf::from);
+    let prov_bytes = read_bounded_bytes(&pp, MAX_DSSE_ENVELOPE_BYTES).map_err(|e| format!("read provenance {}: {e}", pp.display()))?;
+    let prov_json = std::str::from_utf8(&prov_bytes).map_err(|e| format!("invalid provenance UTF-8: {e}"))?;
+    let prov_env = DsseEnvelope::from_json(prov_json).map_err(|e| format!("invalid provenance envelope: {e}"))?;
+    let mut policy = SlsaProvenancePolicy::new();
+    policy = match o.builder_id.as_deref() {
+      Some(bid) => policy.allow_builder(bid),
+      None => policy.allow_any_builder(),
+    };
+    policy = match o.build_type.as_deref() {
+      Some(bt) => policy.allow_build_type(bt),
+      None => policy.allow_any_build_type(),
+    };
+    let (_, stmt) = verify_wasm_slsa_provenance(&store, &bytes, &prov_env, None, &policy).map_err(|e| format!("verify provenance failed: {e}"))?;
+    (Some(pp), Some(stmt.predicate.run_details.builder.id), Some(stmt.predicate.build_definition.build_type))
+  } else {
+    (None, None, None)
+  };
+  Ok(VerifyWasmOutput {
+    wasm_path: wp,
+    signature_path: sp,
+    digest: env.body.artifact_digest,
+    signer_key_id: env.key_id,
+    plugin_name: env.body.plugin_name,
+    provenance_path,
+    provenance_builder_id,
+    provenance_build_type,
+  })
 }
 fn secret_key_source_label(source: &SecretKeySource) -> String {
   match source {

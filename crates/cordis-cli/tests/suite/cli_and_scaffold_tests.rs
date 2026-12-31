@@ -326,7 +326,7 @@ fn subprocess_cwd_exit_codes_quiet_color_and_keygen_scaffold_flags() {
   }
   let sum = BuildSummary {
     outcomes: vec![
-      PluginBuildOutcome::Success(PluginBuildSuccess { id: "alpha".into(), output_path: PathBuf::from("dist/alpha.wasm"), bytes: 128, duration_ms: 12, signed: false }),
+      PluginBuildOutcome::Success(PluginBuildSuccess { id: "alpha".into(), output_path: PathBuf::from("dist/alpha.wasm"), bytes: 128, duration_ms: 12, signed: false, provenance_path: None }),
       PluginBuildOutcome::Failed { id: "beta".into(), error: BuildError::Message("compile failed".into()) },
     ],
   };
