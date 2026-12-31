@@ -192,3 +192,171 @@ fn shared_queue_block_mode_shutdown_wakes_all_blocked_producers() {
   assert!(err.contains("disconnected"), "unexpected post-shutdown error: {err}");
   let _ = disconnected.load(Ordering::Acquire);
 }
+
+#[test]
+fn shared_queue_lossy_skewed_producers_do_not_drop_below_capacity() {
+  const QUEUE_CAP: usize = 64;
+  const QUEUE_MAX_BYTES: usize = 1024 * 1024;
+  const IDLE_THREADS: usize = 15;
+  const BUSY_RECORDS: usize = 40;
+
+  struct Gate {
+    state: Mutex<(bool, bool)>,
+    cv: Condvar,
+  }
+  struct GatedWriter {
+    gate: Arc<Gate>,
+    out: SharedBuf,
+  }
+  impl Write for GatedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+      let mut st = self.gate.state.lock().unwrap();
+      if !st.0 {
+        st.0 = true;
+        self.gate.cv.notify_all();
+      }
+      while !st.1 {
+        st = self.gate.cv.wait(st).unwrap();
+      }
+      self.out.write(data)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+      Ok(())
+    }
+  }
+
+  let gate = Arc::new(Gate { state: Mutex::new((false, false)), cv: Condvar::new() });
+  let out = SharedBuf::default();
+  let cfg = ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Lossy).with_queue_capacity(QUEUE_CAP).with_queue_max_bytes(QUEUE_MAX_BYTES);
+  let exp = Arc::new(WriterExporter::with_config(GatedWriter { gate: Arc::clone(&gate), out: out.clone() }, cfg));
+
+  // Exceed BufWriter's 64 KiB buffer with one record so the worker deterministically pauses inside GatedWriter::write.
+  let trigger_payload = "t".repeat(65 * 1024);
+  exp.export(&make_msg(1, 1_700_000_000_001, "skew", LoggerType::Info, &trigger_payload)).expect("trigger record must succeed");
+  {
+    let mut st = gate.state.lock().unwrap();
+    while !st.0 {
+      st = gate.cv.wait(st).unwrap();
+    }
+  }
+
+  // Spread budget across 15 other threads/shards: each pulls a batch of 4 items (60 items total) and uses only 1,
+  // leaving 45 unused items stranded in those idle shards while global_avail drops to <= 3 items.
+  std::thread::scope(|s| {
+    for i in 0..IDLE_THREADS {
+      let exp = Arc::clone(&exp);
+      s.spawn(move || {
+        let sn = (i + 2) as u64;
+        exp.export(&make_msg(sn, 1_700_000_000_000 + sn, "idle", LoggerType::Info, "small")).expect("idle shard record must succeed");
+      });
+    }
+  });
+
+  // A single busy producer thread now enqueues 40 small records. Total in-flight is 1 + 15 + 40 = 56 < 64 (QUEUE_CAP),
+  // so Lossy mode must reclaim unused per-shard budget and drop zero records.
+  std::thread::scope(|s| {
+    let exp = Arc::clone(&exp);
+    s.spawn(move || {
+      for i in 0..BUSY_RECORDS {
+        let sn = (IDLE_THREADS + i + 2) as u64;
+        exp.export(&make_msg(sn, 1_700_000_000_000 + sn, "busy", LoggerType::Info, "small")).expect("busy producer must not drop below configured capacity");
+      }
+    });
+  });
+
+  {
+    let mut st = gate.state.lock().unwrap();
+    st.1 = true;
+    gate.cv.notify_all();
+  }
+  exp.flush();
+  exp.shutdown();
+
+  assert_eq!(exp.dropped_count(), 0);
+  assert_eq!(exp.last_error(), None);
+  assert_eq!(out.line_count(), 1 + IDLE_THREADS + BUSY_RECORDS);
+}
+
+#[test]
+fn shared_queue_lossy_large_record_succeeds_after_budget_fragmented_across_shards() {
+  // batch_items = 32 / 16 = 2, batch_bytes = 1088 KiB / 16 = 68 KiB.
+  const QUEUE_CAP: usize = 32;
+  const QUEUE_MAX_BYTES: usize = 1088 * 1024;
+  const IDLE_THREADS: usize = 14;
+
+  struct Gate {
+    state: Mutex<(bool, bool)>,
+    cv: Condvar,
+  }
+  struct GatedWriter {
+    gate: Arc<Gate>,
+    out: SharedBuf,
+  }
+  impl Write for GatedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+      let mut st = self.gate.state.lock().unwrap();
+      if !st.0 {
+        st.0 = true;
+        self.gate.cv.notify_all();
+      }
+      while !st.1 {
+        st = self.gate.cv.wait(st).unwrap();
+      }
+      self.out.write(data)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+      Ok(())
+    }
+  }
+
+  let gate = Arc::new(Gate { state: Mutex::new((false, false)), cv: Condvar::new() });
+  let out = SharedBuf::default();
+  let cfg = ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Lossy).with_queue_capacity(QUEUE_CAP).with_queue_max_bytes(QUEUE_MAX_BYTES);
+  let exp = Arc::new(WriterExporter::with_config(GatedWriter { gate: Arc::clone(&gate), out: out.clone() }, cfg));
+
+  // Pause the worker inside GatedWriter::write with one 65 KiB record (consumes 1 batch of 2 items / 68 KiB).
+  let trigger_payload = "p".repeat(65 * 1024);
+  exp.export(&make_msg(1, 1_700_000_000_001, "pause", LoggerType::Info, &trigger_payload)).expect("trigger record must succeed");
+  {
+    let mut st = gate.state.lock().unwrap();
+    while !st.0 {
+      st = gate.cv.wait(st).unwrap();
+    }
+  }
+
+  // 14 idle threads each pull (2 items, 68 KiB) and use only (1 item, ~30 B), stranding 14 items and ~952 KiB.
+  std::thread::scope(|s| {
+    for i in 0..IDLE_THREADS {
+      let exp = Arc::clone(&exp);
+      s.spawn(move || {
+        let sn = (i + 2) as u64;
+        exp.export(&make_msg(sn, 1_700_000_000_000 + sn, "frag", LoggerType::Info, "tiny")).expect("idle fragment record must succeed");
+      });
+    }
+  });
+
+  // Final producer thread pulls the last (2 items, 68 KiB) from global_avail, uses both items so its own shard has
+  // 0 items AND global_avail is (0, 0), then submits a 128 KiB record (> batch_bytes = 68 KiB, well within ~1 MiB free).
+  let large_payload = "L".repeat(128 * 1024);
+  std::thread::scope(|s| {
+    let exp = Arc::clone(&exp);
+    let large_payload = large_payload.as_str();
+    s.spawn(move || {
+      exp.export(&make_msg(100, 1_700_000_000_100, "large", LoggerType::Info, "warmup1")).expect("warmup 1 must succeed");
+      exp.export(&make_msg(101, 1_700_000_000_101, "large", LoggerType::Info, "warmup2")).expect("warmup 2 must succeed");
+      exp.export(&make_msg(102, 1_700_000_000_102, "large", LoggerType::Info, large_payload)).expect("valid large record within total capacity must succeed after reclaiming across shards");
+    });
+  });
+
+  {
+    let mut st = gate.state.lock().unwrap();
+    st.1 = true;
+    gate.cv.notify_all();
+  }
+  exp.flush();
+  exp.shutdown();
+
+  assert_eq!(exp.dropped_count(), 0);
+  assert_eq!(exp.last_error(), None);
+  assert_eq!(out.line_count(), 1 + IDLE_THREADS + 3);
+}

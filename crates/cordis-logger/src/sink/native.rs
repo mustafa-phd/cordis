@@ -113,8 +113,28 @@ impl SharedQueue {
     if items > 0 && bytes > 0 {
       return true;
     }
+    self.has_budget_slow(shard_idx, items, bytes)
+  }
+  #[cold]
+  fn has_budget_slow(&self, shard_idx: usize, mut items: u64, mut bytes: u64) -> bool {
     let g = self.global_avail.0.load(Ordering::Relaxed);
-    (items | (g >> ITEMS_SHIFT)) > 0 && (bytes | (g & BYTES_MASK)) > 0
+    items |= g >> ITEMS_SHIFT;
+    bytes |= g & BYTES_MASK;
+    if items > 0 && bytes > 0 {
+      return true;
+    }
+    for (j, shard) in self.shards.iter().enumerate() {
+      if j == shard_idx {
+        continue;
+      }
+      let av = shard.0.avail.load(Ordering::Relaxed);
+      items |= av >> ITEMS_SHIFT;
+      bytes |= av & BYTES_MASK;
+      if items > 0 && bytes > 0 {
+        return true;
+      }
+    }
+    false
   }
   #[inline]
   fn try_take_local(&self, shard_idx: usize, charged: u64) -> bool {
@@ -157,30 +177,23 @@ impl SharedQueue {
     }
   }
   #[inline]
-  fn try_acquire(&self, shard_idx: usize, charged: u64, allow_reclaim: bool) -> bool {
-    self.try_take_local(shard_idx, charged) || self.try_acquire_slow(shard_idx, charged, allow_reclaim)
+  fn try_acquire(&self, shard_idx: usize, charged: u64) -> bool {
+    self.try_take_local(shard_idx, charged) || self.try_acquire_slow(shard_idx, charged)
   }
   #[cold]
-  fn try_acquire_slow(&self, shard_idx: usize, charged: u64, allow_reclaim: bool) -> bool {
+  fn try_acquire_slow(&self, shard_idx: usize, charged: u64) -> bool {
     if self.pull_from_global(shard_idx, charged) && self.try_take_local(shard_idx, charged) {
       return true;
-    }
-    if !allow_reclaim {
-      return false;
     }
     self.reclaim_to_global(shard_idx);
     self.pull_from_global(shard_idx, charged) && self.try_take_local(shard_idx, charged)
   }
-  fn release_budget(&self, shard_idx: usize, items: u64, bytes: u64) {
+  fn release_budget(&self, items: u64, bytes: u64) {
     let delta = (items << ITEMS_SHIFT) | bytes;
+    self.global_avail.0.fetch_add(delta, Ordering::Release);
+    fence(Ordering::SeqCst);
     if self.waiters_full.0.load(Ordering::Relaxed) == 0 {
-      self.shards[shard_idx].0.avail.fetch_add(delta, Ordering::Release);
-      fence(Ordering::SeqCst);
-      if self.waiters_full.0.load(Ordering::Relaxed) == 0 {
-        return;
-      }
-    } else {
-      self.global_avail.0.fetch_add(delta, Ordering::Release);
+      return;
     }
     let _g = lock(&self.park);
     self.not_full.notify_all();
@@ -387,7 +400,7 @@ impl WorkerHandle {
             }
             drop(drain);
             local_bytes.clear();
-            wq.release_budget(idx, batch_items, batch_bytes);
+            wq.release_budget(batch_items, batch_bytes);
           }
           if !flushes.is_empty() {
             sink.flush(true);
@@ -431,7 +444,7 @@ impl WorkerHandle {
       if charged > self.q.max_bytes {
         return ctx.drop_lossy();
       }
-      if !self.q.try_acquire(shard_idx, charged, block || charged > self.q.batch_bytes) {
+      if !self.q.try_acquire(shard_idx, charged) {
         if ctx.is_closed(&self.q) {
           return ctx.fail(true);
         }
@@ -445,7 +458,7 @@ impl WorkerHandle {
           if ctx.is_closed(&self.q) {
             break false;
           }
-          if self.q.try_acquire(shard_idx, charged, true) {
+          if self.q.try_acquire(shard_idx, charged) {
             break true;
           }
           self.q.urgent.store(true, Ordering::Release);
@@ -462,7 +475,7 @@ impl WorkerHandle {
         let mut s = lock(&self.q.shards[shard_idx].0.state);
         if ctx.is_closed(&self.q) {
           drop(s);
-          self.q.release_budget(shard_idx, 1, charged);
+          self.q.release_budget(1, charged);
           return ctx.fail(true);
         }
         let (was_empty, s) = (s.queue.is_empty(), &mut *s);
