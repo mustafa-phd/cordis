@@ -316,7 +316,7 @@ pub(super) struct SocksProxyConnector {
 }
 
 impl SocksProxyConnector {
-  async fn resolve_target(&self, req: &Connect<ntex::url::Url>) -> Result<SocksTarget, NtexError<ConnectError>> {
+  fn resolve_target(&self, req: &Connect<ntex::url::Url>) -> Result<SocksTarget, NtexError<ConnectError>> {
     let is_socks4 = matches!(self.scheme, ProxyScheme::Socks4 | ProxyScheme::Socks4a);
     let mut addrs_iter = req.addrs().peekable();
     if addrs_iter.peek().is_some() {
@@ -440,7 +440,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for SocksProxyConnector {
   type Res = Io<Sealed>;
   type Error = NtexError<ConnectError>;
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
-    let target = self.resolve_target(&req).await?;
+    let target = self.resolve_target(&req)?;
     let io = self.base.connect_tcp(ctx.st().clone()).await?.seal();
     match self.scheme {
       ProxyScheme::Socks5 | ProxyScheme::Socks5h => self.handshake_socks5(&io, target).await?,

@@ -3,7 +3,6 @@ use crate::url::{LOWER_HOST_BYTE, TlsSlotCache, sanitize_parsed_url, sanitize_ur
 use crate::{error::ConfigValidationError, error::HttpError, security::normalize_hostname, security::normalize_hostname_cow, security::normalize_ip};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use cordis_integrity::http::{decode_percent_strict_cow, decode_percent_strict_into};
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Borrow, borrow::Cow, collections::HashMap, fmt, hash::Hash, net::IpAddr, net::Ipv4Addr, net::Ipv6Addr, sync::Arc, sync::LazyLock, sync::Mutex};
 use url::Url;
@@ -238,30 +237,88 @@ impl ResolvedProxy {
     self.authorization.as_deref().map(|a| *cordis_integrity::blake3_hash(a.as_bytes()).as_bytes())
   }
 }
+#[inline]
+const fn v4_cidr_bounds(addr: Ipv4Addr, prefix: u8) -> (u32, u32) {
+  let mask = if prefix == 0 { 0u32 } else { u32::MAX << (32 - prefix) };
+  let lo = u32::from_be_bytes(addr.octets()) & mask;
+  (lo, lo | !mask)
+}
+#[inline]
+const fn v6_cidr_bounds(addr: Ipv6Addr, prefix: u8) -> (u128, u128) {
+  let mask = if prefix == 0 { 0u128 } else { u128::MAX << (128 - prefix) };
+  let lo = u128::from_be_bytes(addr.octets()) & mask;
+  (lo, lo | !mask)
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IpRange(IpNet);
+enum CidrNet {
+  V4 { lo: u32, hi: u32, prefix: u8 },
+  V6 { lo: u128, hi: u128, prefix: u8 },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpRange(CidrNet);
 impl IpRange {
   pub fn parts(self) -> (IpAddr, u8) {
-    (self.0.network(), self.0.prefix_len())
+    match self.0 {
+      CidrNet::V4 { lo, prefix, .. } => (IpAddr::V4(Ipv4Addr::from(lo)), prefix),
+      CidrNet::V6 { lo, prefix, .. } => (IpAddr::V6(Ipv6Addr::from(lo)), prefix),
+    }
   }
   pub fn contains(self, ip: IpAddr) -> bool {
-    self.0.contains(&normalize_ip(ip))
+    match (self.0, normalize_ip(ip)) {
+      (CidrNet::V4 { lo, hi, .. }, IpAddr::V4(v4)) => {
+        let bits = u32::from(v4);
+        bits >= lo && bits <= hi
+      }
+      (CidrNet::V6 { lo, hi, .. }, IpAddr::V6(v6)) => {
+        let bits = u128::from(v6);
+        bits >= lo && bits <= hi
+      }
+      _ => false,
+    }
   }
   pub fn new(network: IpAddr, prefix: u8) -> Self {
     Self(match network {
-      IpAddr::V4(v4) => IpNet::V4(Ipv4Net::new_assert(v4, prefix.min(32)).trunc()),
-      IpAddr::V6(v6) => IpNet::V6(Ipv6Net::new_assert(v6, prefix.min(128)).trunc()),
+      IpAddr::V4(v4) => {
+        let prefix = prefix.min(32);
+        let (lo, hi) = v4_cidr_bounds(v4, prefix);
+        CidrNet::V4 { lo, hi, prefix }
+      }
+      IpAddr::V6(v6) => {
+        let prefix = prefix.min(128);
+        let (lo, hi) = v6_cidr_bounds(v6, prefix);
+        CidrNet::V6 { lo, hi, prefix }
+      }
     })
   }
   pub fn parse(cidr: &str) -> Option<Self> {
     let t = cidr.trim();
     let (ip, pfx) = t.split_once('/').map_or((t, None), |(a, b)| (a, Some(b)));
     let ip: IpAddr = ip.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(ip).parse().ok()?;
-    let net = pfx.map_or_else(|| Some(IpNet::from(ip)), |p| IpNet::new(ip, p.parse().ok()?).ok().map(|n| n.trunc()))?;
-    Some(Self(match net {
-      IpNet::V6(v6) if v6.prefix_len() >= 96 => v6.network().to_ipv4_mapped().map_or(IpNet::V6(v6), |v4| Self::new(IpAddr::V4(v4), v6.prefix_len() - 96).0),
-      other => other,
-    }))
+    let net = match ip {
+      IpAddr::V4(v4) => {
+        let prefix = match pfx {
+          Some(p) => p.parse::<u8>().ok().filter(|&n| n <= 32)?,
+          None => 32,
+        };
+        let (lo, hi) = v4_cidr_bounds(v4, prefix);
+        CidrNet::V4 { lo, hi, prefix }
+      }
+      IpAddr::V6(v6) => {
+        let prefix = match pfx {
+          Some(p) => p.parse::<u8>().ok().filter(|&n| n <= 128)?,
+          None => 128,
+        };
+        let (lo, hi) = v6_cidr_bounds(v6, prefix);
+        if prefix >= 96
+          && let Some(v4) = Ipv6Addr::from(lo).to_ipv4_mapped()
+        {
+          Self::new(IpAddr::V4(v4), prefix - 96).0
+        } else {
+          CidrNet::V6 { lo, hi, prefix }
+        }
+      }
+    };
+    Some(Self(net))
   }
 }
 fn merge_cidr_ranges<T: Copy + Ord>(mut ranges: Vec<(T, T)>, sat_add_one: fn(T) -> T) -> Vec<(T, T)> {
@@ -416,10 +473,10 @@ impl HostPatternSet {
     let (mut v4, mut v6) = (Vec::new(), Vec::new());
     for range in ranges {
       match range.0 {
-        IpNet::V4(n) if n.prefix_len() == 0 => self.any_v4 = true,
-        IpNet::V4(n) => v4.push((u32::from(n.network()), u32::from(n.broadcast()))),
-        IpNet::V6(n) if n.prefix_len() == 0 => self.any_v6 = true,
-        IpNet::V6(n) => v6.push((u128::from(n.network()), u128::from(n.broadcast()))),
+        CidrNet::V4 { prefix: 0, .. } => self.any_v4 = true,
+        CidrNet::V4 { lo, hi, .. } => v4.push((lo, hi)),
+        CidrNet::V6 { prefix: 0, .. } => self.any_v6 = true,
+        CidrNet::V6 { lo, hi, .. } => v6.push((lo, hi)),
       }
     }
     (!self.any_v4 && !v4.is_empty()).then(|| self.v4_cidrs = merge_cidr_ranges(v4, |x| x.saturating_add(1)));

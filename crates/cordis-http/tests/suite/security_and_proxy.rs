@@ -205,6 +205,98 @@ fn proxy_config_validation_env_no_proxy_and_host_normalization() {
   );
 }
 
+#[test]
+fn ip_range_cidr_edge_cases_parity() {
+  use cordis_http::{HostPatternSet, IpRange};
+
+  // IPv4 /0, /1, /31, /32 and bare IP (no prefix)
+  let any_v4 = IpRange::parse("255.255.255.255/0").unwrap();
+  assert_eq!(any_v4.parts(), (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+  assert_eq!(any_v4, IpRange::parse("0.0.0.0/0").unwrap());
+  assert!(any_v4.contains(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+  assert!(any_v4.contains(IpAddr::V4(Ipv4Addr::BROADCAST)));
+  assert!(any_v4.contains("::ffff:192.0.2.1".parse().unwrap()));
+  assert!(!any_v4.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+
+  let low_half_v4 = IpRange::parse("127.255.255.255/1").unwrap();
+  assert_eq!(low_half_v4.parts(), (IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 1));
+  assert!(low_half_v4.contains("127.255.255.255".parse().unwrap()));
+  assert!(!low_half_v4.contains("128.0.0.0".parse().unwrap()));
+
+  let slash31 = IpRange::parse("192.0.2.3/31").unwrap();
+  assert_eq!(slash31.parts(), (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 31));
+  assert!(slash31.contains("192.0.2.2".parse().unwrap()) && slash31.contains("192.0.2.3".parse().unwrap()));
+  assert!(!slash31.contains("192.0.2.1".parse().unwrap()) && !slash31.contains("192.0.2.4".parse().unwrap()));
+
+  let exact_v4 = IpRange::parse("255.255.255.255/32").unwrap();
+  assert_eq!(exact_v4.parts(), (IpAddr::V4(Ipv4Addr::BROADCAST), 32));
+  assert_eq!(exact_v4, IpRange::parse("255.255.255.255").unwrap());
+  assert!(exact_v4.contains(IpAddr::V4(Ipv4Addr::BROADCAST)));
+  assert!(!exact_v4.contains("255.255.255.254".parse().unwrap()));
+
+  // IPv6 /0, /1, /64, /96, /127, /128, bracketed form, and bare IP
+  let any_v6 = IpRange::parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/0").unwrap();
+  assert_eq!(any_v6.parts(), (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
+  assert_eq!(any_v6, IpRange::parse("::/0").unwrap());
+  assert!(any_v6.contains(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+  assert!(any_v6.contains(IpAddr::V6(Ipv6Addr::from(u128::MAX))));
+  assert!(!any_v6.contains(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+  let hi_half_v6 = IpRange::parse("8000::1/1").unwrap();
+  assert_eq!(hi_half_v6.parts(), ("8000::".parse().unwrap(), 1));
+  assert!(hi_half_v6.contains(IpAddr::V6(Ipv6Addr::from(u128::MAX))));
+  assert!(!hi_half_v6.contains("7fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap()));
+
+  let bracketed_v6 = IpRange::parse("[2001:db8:abcd:ef01::ffff]/48").unwrap();
+  assert_eq!(bracketed_v6.parts(), ("2001:db8:abcd::".parse().unwrap(), 48));
+  assert!(bracketed_v6.contains("2001:db8:abcd:ffff::1".parse().unwrap()));
+  assert!(!bracketed_v6.contains("2001:db8:abce::1".parse().unwrap()));
+
+  let slash127 = IpRange::parse("2001:db8::1/127").unwrap();
+  assert_eq!(slash127.parts(), ("2001:db8::".parse().unwrap(), 127));
+  assert!(slash127.contains("2001:db8::".parse().unwrap()) && slash127.contains("2001:db8::1".parse().unwrap()));
+  assert!(!slash127.contains("2001:db8::2".parse().unwrap()));
+
+  let exact_v6 = IpRange::parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128").unwrap();
+  assert_eq!(exact_v6.parts(), (IpAddr::V6(Ipv6Addr::from(u128::MAX)), 128));
+  assert_eq!(exact_v6, IpRange::parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff").unwrap());
+  assert!(exact_v6.contains(IpAddr::V6(Ipv6Addr::from(u128::MAX))));
+  assert!(!exact_v6.contains(IpAddr::V6(Ipv6Addr::from(u128::MAX - 1))));
+
+  // Host-bit truncation and IPv4-mapped IPv6 normalization
+  assert_eq!(IpRange::parse("192.168.1.255/24").unwrap().parts(), (IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)), 24));
+  assert_eq!(IpRange::parse("::ffff:192.168.1.255/120").unwrap().parts(), (IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)), 24));
+  assert_eq!(IpRange::parse("::ffff:10.20.30.40/96").unwrap().parts(), (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+
+  // IpRange::new clamps out-of-range prefixes and truncates host bits
+  assert_eq!(IpRange::new("10.1.2.3".parse().unwrap(), 64).parts(), ("10.1.2.3".parse().unwrap(), 32));
+  assert_eq!(IpRange::new("10.1.2.3".parse().unwrap(), 8).parts(), ("10.0.0.0".parse().unwrap(), 8));
+  assert_eq!(IpRange::new("10.1.2.3".parse().unwrap(), 0).parts(), ("0.0.0.0".parse().unwrap(), 0));
+  assert_eq!(IpRange::new("2001:db8::1".parse().unwrap(), 200).parts(), ("2001:db8::1".parse().unwrap(), 128));
+  assert_eq!(IpRange::new("2001:db8::1".parse().unwrap(), 0).parts(), ("::".parse().unwrap(), 0));
+
+  // Invalid prefixes and malformed CIDRs
+  for bad in ["10.0.0.0/33", "10.0.0.0/255", "10.0.0.0/256", "10.0.0.0/-1", "10.0.0.0/", "10.0.0.0/abc", "10.0.0.0/8/16", "::1/129", "::1/255", "::1/", "not-an-ip/24", ""] {
+    assert!(IpRange::parse(bad).is_none(), "expected None for invalid CIDR '{bad}'");
+  }
+
+  // HostPatternSet range merging including u32::MAX / u128::MAX boundary
+  let merged = HostPatternSet::from_ip_ranges([
+    IpRange::parse("192.0.2.0/25").unwrap(),
+    IpRange::parse("192.0.2.128/25").unwrap(),
+    IpRange::parse("255.255.255.255/32").unwrap(),
+    IpRange::parse("2001:db8::/127").unwrap(),
+    IpRange::parse("2001:db8::2/127").unwrap(),
+    IpRange::parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128").unwrap(),
+  ]);
+  for hit in ["192.0.2.0", "192.0.2.127", "192.0.2.128", "192.0.2.255", "255.255.255.255", "2001:db8::", "2001:db8::3", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"] {
+    assert!(merged.matches_cidr_ip(hit.parse().unwrap()), "expected hit for {hit}");
+  }
+  for miss in ["192.0.1.255", "192.0.3.0", "255.255.255.254", "2001:db8::4", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"] {
+    assert!(!merged.matches_cidr_ip(miss.parse().unwrap()), "expected miss for {miss}");
+  }
+}
+
 // Pinned direct connection pooling & isolation
 http_test!(pinned_direct_pooling_isolation_keep_alive_and_fail_closed, {
   let srv = spawn_keep_alive_server("pooled-ok").await;
@@ -2261,8 +2353,8 @@ http_test!(async_dns_resolver_http_https_proxy_port0_and_static_override_precede
   // 6. Direct HTTPS and CONNECT HTTPS proxy via custom async DnsResolver
   #[cfg(feature = "tls")]
   {
-    let tls_srv = crate::common::tls_pki::spawn_tls_keep_alive_server("tls-async-dns").await;
-    let http_tls = http.extend(HttpConfig::new().with_tls(crate::common::tls_pki::test_tls_config()));
+    let tls_srv = spawn_tls_keep_alive_server("tls-async-dns").await;
+    let http_tls = http.extend(HttpConfig::new().with_tls(test_tls_config()));
     assert_eq!(timed(get_text(&http_tls, &format!("https://localhost:{}/direct-tls", tls_srv.port())), "direct https via async dns").await, "tls-async-dns");
 
     let (connect_proxy, seen) = spawn_connect_proxy(None).await;
