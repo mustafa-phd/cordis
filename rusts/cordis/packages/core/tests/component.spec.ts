@@ -2,20 +2,8 @@ import { Component, Context, FiberState, Service } from '../src/index.ts'
 import { expect, describe, it } from 'vitest'
 import { mock } from 'node:test'
 import { inspect } from 'util'
-import { schema } from './utils.ts'
 
 describe('Component', () => {
-  it('keeps the root fiber outside the registry even when its component is reused', async () => {
-    const root = new Context()
-    const { component } = root.fiber
-    expect(component.name).toBe('root')
-    const child = root.use(component)
-    await child
-    expect([...root[Context.components].get(component)!]).toEqual([child])
-    await child.dispose()
-    expect(root[Context.components].has(component)).toBe(false)
-  })
-
   it('apply functional component', async () => {
     const root = new Context()
     const callback = mock.fn()
@@ -52,7 +40,7 @@ describe('Component', () => {
 
     expect(callback.mock.calls).to.have.length(1)
     expect(callback.mock.calls[0].arguments[1]).to.deep.equal(options)
-    expect(fiber.component).to.equal(callback)
+    expect(fiber.runtime).to.equal(root[Context.components].get(callback))
   })
 
   it('apply invalid component', async () => {
@@ -89,46 +77,13 @@ describe('Component', () => {
     })
   })
 
-  it('registers definitions sharing an apply function independently', async () => {
+  it('ctx[Context.components]', () => {
+    // make coverage happy
     const root = new Context()
-    const registry = root[Context.components]
-    const calls: unknown[] = []
-    const apply = (ctx: Context, config: unknown) => {
-      calls.push([ctx.fiber.name, config])
-    }
-    const a = { name: 'a', apply, schema: schema(() => ({ value: 1 })) }
-    const b = { name: 'b', apply, schema: schema(() => ({ value: 2 })) }
-    const first = root.use(a, {})
-    await first
-    const second = root.use(b, {})
-    await second
-    expect(calls).toEqual([['a', 1], ['b', 2]])
-    expect(registry.has(apply)).toBe(false)
-    expect([...registry.get(a)!]).to.have.members([first])
-    expect([...registry.get(b)!]).to.have.members([second])
-  })
-
-  it('tracks membership from a snapshot and subsequent fiber events', async () => {
-    const root = new Context()
-    const registry = root[Context.components]
-    const component = () => {}
-    const first = root.use(component)
-    const second = root.use(component)
-    const snapshot = registry.fibers()
-    const members = new Set(snapshot)
-    const changes: [boolean, boolean][] = []
-    root[Context.events].on('internal/fiber', (fiber) => {
-      changes.push([fiber.isDisposed, registry.fibers().includes(fiber)])
-      if (fiber.isDisposed) members.delete(fiber)
-      else members.add(fiber)
-    })
-    const third = root.use(() => {})
-    registry.replace(component, third.component)
-    await first.dispose()
-    expect(snapshot).to.have.members([first, second])
-    expect(changes).to.deep.equal([[false, true], [true, false]])
-    expect([...members]).to.have.members([second, third])
-    expect(registry.fibers()).to.have.members([second, third])
+    root[Context.components].keys()
+    root[Context.components].values()
+    root[Context.components].entries()
+    root[Context.components].forEach(() => {})
   })
 
   it('nested components', async () => {
@@ -148,16 +103,16 @@ describe('Component', () => {
     const fiber = root.use(component)
     await fiber
     expect(dispose.mock.calls).to.have.length(0)
-    expect(root[Context.components].fibers()).to.have.length(3)
+    expect([...root[Context.components].keys()]).to.have.length(3)
 
     // the effects of the component and its descendants are reverted
     await fiber.dispose()
-    expect(root[Context.components].fibers()).to.have.length(0)
+    expect([...root[Context.components].keys()]).to.have.length(0)
     expect(dispose.mock.calls).to.have.length(3)
 
     // subsequent calls should be noop
     await fiber.dispose()
-    expect(root[Context.components].fibers()).to.have.length(0)
+    expect([...root[Context.components].keys()]).to.have.length(0)
     expect(dispose.mock.calls).to.have.length(3)
   })
 

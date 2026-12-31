@@ -3,7 +3,6 @@ dist
 
 /external
 /docs/.release
-/api-catalog
 
 .pnp.*
 .yarn/*

@@ -368,7 +368,6 @@ describe('Events', () => {
 
   it('emitAsync()', async () => {
     const { root } = await setup()
-    const errors = captureErrors(root)
     await root.events.emitAsync(event)
     const callback = mock.fn()
     Context.extend(root, new Filter(true)).events.on(event, callback)
@@ -380,36 +379,38 @@ describe('Events', () => {
     await root.events.emitAsync(new Session(true), event)
     expect(callback.mock.calls).to.have.length(2)
 
-    // a failing listener must not short-circuit the others or reject emitAsync()
+    // a rejecting listener must not short-circuit the others
     let settled = false
-    const syncError = new Error('sync')
-    const asyncError = new Error('async')
-    const syncFiber = root.inject(['events'], (ctx) => {
-      ctx.events.on(event, () => {
-        throw syncError
-      })
+    const dispose = root.events.on(event, async () => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+      settled = true
+      throw new Error('async')
     })
-    const asyncFiber = root.inject(['events'], (ctx) => {
-      ctx.events.on(event, async () => {
-        await new Promise(resolve => setTimeout(resolve, 0))
-        settled = true
-        throw asyncError
-      })
+    callback.mock.mockImplementation(() => {
+      throw new Error('test')
     })
-    await Promise.all([syncFiber, asyncFiber])
-
-    await expect(root.events.emitAsync(event)).resolves.toBeUndefined()
+    const error = await root.events.emitAsync(event).catch(e => e)
+    expect(error).to.be.instanceof(AggregateError)
+    expect(error.message).to.equal('one or more listeners of event "custom-event" failed')
+    expect(error.errors.map((e: Error) => e.message)).to.have.members(['test', 'async'])
     expect(settled).to.be.true
-    expect(errors).to.deep.equal([
-      { fiber: syncFiber, error: syncError },
-      { fiber: asyncFiber, error: asyncError },
-    ])
-    await Promise.all([syncFiber.dispose(), asyncFiber.dispose()])
+    dispose()
+  })
+
+  it('emitAsync() labels symbol events', async () => {
+    const { root } = await setup()
+    const sym = Symbol('emitAsync')
+    const emitter = new EventEmitter<{ [sym](): void }>(root)
+    emitter.on(sym, () => {
+      throw new Error('test')
+    })
+    const error = await emitter.emitAsync(sym).catch(e => e)
+    expect(error).to.be.instanceof(AggregateError)
+    expect(error.message).to.equal('one or more listeners of event Symbol(emitAsync) failed')
   })
 
   it('emit()', async () => {
     const { root } = await setup()
-    const errors = captureErrors(root)
     root.events.emit(event)
     const callback = mock.fn()
     Context.extend(root, new Filter(true)).events.on(event, callback)
@@ -421,41 +422,32 @@ describe('Events', () => {
     root.events.emit(new Session(true), event)
     expect(callback.mock.calls).to.have.length(2)
 
-    const reason = new Error('test')
     callback.mock.mockImplementation(() => {
-      throw reason
+      throw new Error('test')
     })
-    expect(() => root.events.emit(event)).to.not.throw()
-    expect(errors).to.deep.equal([{ fiber: root.fiber, error: reason }])
+    expect(() => root.events.emit(event)).to.throw(AggregateError)
   })
 
-  it('emit() runs every listener and reports synchronous errors on each listener fiber', async () => {
+  it('emit() runs every listener and throws synchronous errors together', async () => {
     const { root } = await setup()
-    const errors = captureErrors(root)
     const callback = mock.fn()
-    const foo = new Error('foo')
-    const bar = new Error('bar')
-    const first = root.inject(['events'], (ctx) => {
-      ctx.events.on(event, () => {
-        throw foo
-      })
+    root.events.on(event, () => {
+      throw new Error('foo')
     })
-    const middle = root.inject(['events'], (ctx) => {
-      ctx.events.on(event, callback)
+    root.events.on(event, callback)
+    root.events.on(event, () => {
+      throw new Error('bar')
     })
-    const last = root.inject(['events'], (ctx) => {
-      ctx.events.on(event, () => {
-        throw bar
-      })
-    })
-    await Promise.all([first, middle, last])
-
-    expect(() => root.events.emit(event)).to.not.throw()
+    let error: any
+    try {
+      root.events.emit(event)
+    } catch (e) {
+      error = e
+    }
+    expect(error).to.be.instanceof(AggregateError)
+    expect(error.message).to.equal('one or more listeners of event "custom-event" failed')
+    expect(error.errors.map((e: Error) => e.message)).to.deep.equal(['foo', 'bar'])
     expect(callback.mock.calls).to.have.length(1)
-    expect(errors).to.deep.equal([
-      { fiber: first, error: foo },
-      { fiber: last, error: bar },
-    ])
   })
 
   it('emit() reports asynchronous errors of listeners', async () => {
