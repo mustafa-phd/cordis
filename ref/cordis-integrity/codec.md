@@ -14,6 +14,7 @@ src/codec/
 ```
 
 ### Internal & Cross-Module Communication
+
 - `varint.rs` is consumed by:
   - `depth.rs` (`canonical_seed::TrackSlice` checks canonical varints during Serde deserialization).
   - `ledger.rs`, `trust_store/serde_wire.rs`, `checkpoint.rs`, `tile/posix/wal.rs` (direct `WireCursor` / `write_varint_u64` framing).
@@ -27,6 +28,7 @@ src/codec/
 ## Part 2 — Dependencies, Functions, Constants, Interconnections & Line-by-Line Rationale
 
 ### 2.1 `src/codec/mod.rs` (lines 1–392)
+
 - **Limits & errors** (`17-60`):
   - `DEFAULT_MAX_POSTCARD_BYTES = 4 * 1024 * 1024` (4 MiB), `DEFAULT_MAX_POSTCARD_DEPTH = 128`.
   - `PostcardDecodeError`: `PayloadTooLarge { actual, max }`, `DepthExceeded { max }`, `TrailingBytes { count }`, `Postcard(postcard::Error)`. Uses `impl_display_error!`.
@@ -44,10 +46,11 @@ src/codec/
   - `encode_postcard`, `encode_postcard_bounded`, `encode_postcard_into_bounded`, `encode_postcard_append_bounded`, `encode_postcard_framed_into_bounded` (reserves 4-byte big-endian length prefix, serializes payload directly after it, then backfills length — zero extra copy; clears buffer on error), `with_encoded_postcard_bounded`.
 - **Bounded decoding & trait** (`297-392`):
   - `decode_postcard`, `decode_postcard_bounded`, `decode_postcard_prefix_with_limits`, `decode_postcard_borrowed_with_limits`, `decode_postcard_with_limits`.
-  - Rejects oversized input *before* invoking Serde, wraps `postcard::Deserializer` in `DepthWrap`, and rejects trailing bytes (`TrailingBytes { count }`) unless using `*_prefix_*`.
+  - Rejects oversized input _before_ invoking Serde, wraps `postcard::Deserializer` in `DepthWrap`, and rejects trailing bytes (`TrailingBytes { count }`) unless using `*_prefix_*`.
   - `PostcardCodec`: Blanket extension trait (`to_postcard`, `from_postcard`, `from_postcard_bounded`, `from_postcard_with_limits`) implemented for all `Serialize + DeserializeOwned`.
 
 ### 2.2 `src/codec/depth.rs` (lines 1–374)
+
 - **Depth tracking** (`14-66`):
   - `DepthState` (`Cell<usize>` remaining + `Cell<bool>` latched `exceeded`) and RAII `DepthGuard<'a>` (restores `remaining` on `Drop`, so sibling branches don't accumulate depth; `DepthGuard::noop()` for non-recursive paths).
 - **`DepthWrap<T, S>`** (`68-237`):
@@ -57,10 +60,11 @@ src/codec/
   - `deserialize_newtype_struct` special-cases `"Blake3Hash"` when `CanonicalState` is active to read 32 raw bytes directly from the slice without 32 per-byte Serde calls.
 - **`canonical_seed` submodule** (`239-374`):
   - `TrackSlice<'a>`: Custom `postcard::de_flavors::Flavor` wrapping `&'a [u8]` that tracks position and validates canonical LEB128 varints on every integer/length decode.
-  - `CanonicalState<'a>`: Combines `DepthState`, optional `ErrorSlot` string-length pre-check (rejecting oversized strings *before* Postcard allocates), and varint canonicality checking.
+  - `CanonicalState<'a>`: Combines `DepthState`, optional `ErrorSlot` string-length pre-check (rejecting oversized strings _before_ Postcard allocates), and varint canonicality checking.
   - `decode_postcard_canonical_seed_prefix` / `decode_postcard_canonical_seed_with_limits`: Used by `ledger`, `checkpoint`, `pqc`, and `trust_store` to enforce non-malleable binary wire encodings.
 
 ### 2.3 `src/codec/varint.rs` (lines 1–128)
+
 - **`VarintError`** (`7-16`): `Eof`, `Overflow`, `NonCanonical`.
 - **LEB128 functions** (`18-62`):
   - `read_varint_u64(input: &[u8]) -> Result<(u64, &[u8]), VarintError>`: Rejects >10 bytes, rejects 10th byte `> 0x01` (`Overflow`), and rejects any multi-byte varint whose final byte is `0x00` (`NonCanonical`, e.g., `[0x80, 0x00]`).

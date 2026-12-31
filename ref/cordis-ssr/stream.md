@@ -88,7 +88,7 @@ This document provides **Part 2** (dependencies, complete symbol inventory, work
 
 ---
 
-## 5. `crates/cordis-ssr/src/stream/splice.rs` (330 lines)
+## 5. `crates/cordis-ssr/src/stream/splice.rs` (352 lines)
 
 ### Symbols & Rationale
 
@@ -103,11 +103,11 @@ This document provides **Part 2** (dependencies, complete symbol inventory, work
 
 ## 6. Embedded Client JS Runtimes (`src/*_runtime.js`)
 
-### 6.1 `crates/cordis-ssr/src/swap_runtime.js` (207 lines)
+### 6.1 `crates/cordis-ssr/src/swap_runtime.js` (276 lines)
 
-- **Global API:** `window.$cordisRC(id)` (invoked by OOO `<script>` chunks).
-- **DOM-clobbering defense (lines 2-18):** Resolves `Document.prototype` property descriptors (`head`, `body`, `documentElement`, `currentScript`) and `Document.prototype.getElementById` / `createTreeWalker` via `.call(document)` so `<form id="head">` or `<img name="currentScript">` cannot hijack runtime DOM operations.
-- **Swap algorithm:** Finds `<template id="cordis-t-N">` and boundary comment markers `<!--cordis-s-N--> ... <!--/cordis-s-N-->` via `TreeWalker` (`NodeFilter.SHOW_COMMENT`), preserves `document.activeElement` focus if outside the replaced range, moves template content into the boundary, extracts hoisted `<cordis-head>` / `<cordis-html-attrs>` / `<cordis-body-attrs>` markers (deduplicating head elements without overwriting shell-owned keys, inserting `<style data-cordis-p="...">` into precedence-ordered buckets), announces completion to an ARIA `cordis-live` polite region, and removes the `<template>` and current `<script>`.
+- **Global API:** `window.$cordisRC(id, prefix = '')` (invoked by OOO `<script>` chunks; formatted cleanly with `oxfmt`).
+- **DOM-clobbering defense (lines 2-15):** Resolves `Document.prototype` property descriptors (`documentElement`, `head`, `body`, `activeElement`, `currentScript`) and `Document.prototype.getElementById` / `createElement` via `.call(document)` so `<form id="head">` or `<img name="currentScript">` cannot hijack runtime DOM operations.
+- **Swap algorithm:** Finds `<template id="cordis-c-N">` and `<template id="cordis-s-N">` / `<!--/cordis-s-N-->` boundary markers, waits for any pending stylesheet `<link rel="stylesheet">` loads (with a 5s fallback timeout), preserves `document.activeElement` focus if inside the replaced range, moves template content into the boundary, extracts hoisted `cordis-head-*` / `cordis-ha-*` / `cordis-ba-*` markers (deduplicating head elements including `<script src>` without overwriting shell-owned keys, inserting `<style>` / `<link>` into precedence-ordered buckets), announces completion to an ARIA `cordis-live` polite region, and self-removes the current `<script>`.
 
 ### 6.2 `crates/cordis-ssr/src/island_runtime.js` (251 lines)
 
@@ -120,7 +120,7 @@ This document provides **Part 2** (dependencies, complete symbol inventory, work
   - `only`: client-only island (SSR rendered fallback only).
 - **Lazy dynamic import & error isolation:** Validates `data-cordis-module` is same-origin root-relative (`/`) before calling `import(url)`. Decodes Base64 UTF-8 JSON props (`data-cordis-props`), catches sync throws and async rejections, dispatches bubbling `cordis:hydrate` / `cordis:hydrate-error` `CustomEvent`s, and cleans up queued elements in `disconnectedCallback` so detached nodes never hydrate.
 
-### 6.3 `crates/cordis-ssr/src/defer_runtime.js` (63 lines)
+### 6.3 `crates/cordis-ssr/src/defer_runtime.js` (65 lines)
 
 - **Global API:** `window.$cordisData` (map of `key -> Promise`), `window.$cordisD(key, val)` (resolves promise or stores already-resolved value), `window.$cordisDE(key, msg)` (rejects promise with `Error(msg)`).
 - **DOM-clobbering safe:** Uses `Object.create(null)` for internal resolver maps and `Document.prototype` `currentScript` lookup (`rm`) to self-remove executed data scripts.

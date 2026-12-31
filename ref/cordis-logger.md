@@ -1,6 +1,6 @@
 # `cordis-logger` — Line-by-Line Reference Documentation
 
-> Crate root: `crates/cordis-logger/`  
+> Crate root: `crates/cordis-logger/` (35 files, 17,915 lines total — 6,220 lines in `src/`, 11,647 lines in `tests/`, plus `Cargo.toml` and `README.md`).  
 > Safety posture: `#![forbid(unsafe_code)]` enforced in `src/lib.rs`, `tests/perf_bench.rs`, and `tests/suite/main.rs`.  
 > Submodule references:
 >
@@ -54,7 +54,8 @@ crates/cordis-logger/
         ├── decode_budgets.rs      # Postcard/JSON decode depth, byte, length, and key-budget tests
         ├── file_reopen.rs         # `FileExporter` rotation, SIGHUP/reopen, symlink rejection, pruning
         ├── instrument.rs          # Async `Instrument` / `Instrumented` future span propagation tests
-        ├── logger.rs              # Monolithic core test suite (5,967 lines)
+        ├── json_schema.rs         # Structured JSON schema, key validation & error chain serialization tests (407 lines)
+        ├── logger.rs              # Monolithic core test suite (6,477 lines)
         ├── queue_races.rs         # `SharedQueue` concurrency, backpressure, shutdown, drop-accounting tests
         ├── sampling.rs            # `LogSampler` hashing, periodicity, saturation, and clock-skew tests
         ├── service_runtime.rs     # `LoggerService` lifecycle, `cordis-core` integration, error hook tests
@@ -120,18 +121,19 @@ crates/cordis-logger/
 
 Across the entire workspace (`crates/*`), **only `crates/cordis-cli`** depends on `cordis-logger`:
 
-| Consumer File (`crates/cordis-cli/`) | Symbols Used / Purpose |
-| :--- | :--- |
-| `Cargo.toml` | Depends on `cordis-logger` (with `json` feature enabled for CLI JSON logging). |
-| `src/cli/mod.rs` | Wires `LoggerService`, `ConsoleExporter`, `FileExporter`, `LogLevelFilter`, `OutputFormat`, `RotationPolicy`, `TimestampFormat`, and `SamplingPolicy` from CLI flags/config. |
-| `src/cli/rt/helpers.rs` | Obtains `Logger` from `Context` via `LoggerService` to log runtime lifecycle messages. |
-| `src/config/mod.rs` | Parses and validates CLI log level, format, rotation, and sampling configuration against `cordis-logger` types. |
-| `src/include/mod.rs` & `src/include/spawn.rs` | Attaches `logger_component()` to the Cordis `Context` and forwards structured logs from spawned/included modules. |
-| `src/runtime/mod.rs` | Registers `LoggerService`, flushes/shuts down exporters on runtime exit, and configures error interception. |
-| `src/wasm_host/manifest.rs` | Logs WASM host manifest loading/validation diagnostics via `Logger`. |
-| `tests/suite/*.rs` (6 test files) | End-to-end CLI logging, format, and level-filter integration tests. |
+| Consumer File (`crates/cordis-cli/`)          | Symbols Used / Purpose                                                                                                                                                       |
+| :-------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Cargo.toml`                                  | Depends on `cordis-logger` (with `json` feature enabled for CLI JSON logging).                                                                                               |
+| `src/cli/mod.rs`                              | Wires `LoggerService`, `ConsoleExporter`, `FileExporter`, `LogLevelFilter`, `OutputFormat`, `RotationPolicy`, `TimestampFormat`, and `SamplingPolicy` from CLI flags/config. |
+| `src/cli/rt/helpers.rs`                       | Obtains `Logger` from `Context` via `LoggerService` to log runtime lifecycle messages.                                                                                       |
+| `src/config/mod.rs`                           | Parses and validates CLI log level, format, rotation, and sampling configuration against `cordis-logger` types.                                                              |
+| `src/include/mod.rs` & `src/include/spawn.rs` | Attaches `logger_component()` to the Cordis `Context` and forwards structured logs from spawned/included modules.                                                            |
+| `src/runtime/mod.rs`                          | Registers `LoggerService`, flushes/shuts down exporters on runtime exit, and configures error interception.                                                                  |
+| `src/wasm_host/manifest.rs`                   | Logs WASM host manifest loading/validation diagnostics via `Logger`.                                                                                                         |
+| `tests/suite/*.rs` (6 test files)             | End-to-end CLI logging, format, and level-filter integration tests.                                                                                                          |
 
 Upstream dependencies within the workspace:
+
 - `cordis-core`: `Context`, `Service`, `CallableService`, `Component`, `Error`, `Fiber` error hooks (`on_error`), `RealmId`.
 - `cordis-integrity` (`default-features = false`): `codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, DepthGuard, DepthState, DepthWrap, PostcardDecodeError, WrapState}` and `fxhash::FxBuildHasher`.
 - `cordis-fs` (non-wasm32, `default-features = false, features = ["local"]`): `local::safe_open::{CapDir, create_dir_all_nofollow_temp, open_regular_file_in_dir}`.
@@ -176,8 +178,8 @@ Defines log severity types, numeric/string level parsing, and fast hierarchical 
   - `parse(s: &str) -> Option<Self>`: case-insensitive match supporting `"off"` and `"silent"` -> `Off`, plus the 5 standard levels.
 - **`rfind_colon_prefix(s: &str) -> Option<&str>`** (lines 49–58):
   - Walks backward through `s.as_bytes()` to find the rightmost `b':'`, then skips any adjacent preceding `b':'` (handling both single `:` and Rust `::` module separators) and returns `&s[..i]`. Returns `None` if no colon exists.
-- **`PrefixMap`** (lines 61–106, `pub(crate)`):
-  - Optimized prefix table backing `LogLevelFilter::targets`.
+- **`PrefixMap`** (`pub(crate)`):
+  - Optimized prefix table backing both `LogLevelFilter::targets` and per-exporter `ExporterConfig` target overrides (unifying prefix lookup through `rfind_colon_prefix`).
   - Fields: `map: HashMap<Box<str>, u8, FxBuildHasher>`, `min_len: usize`, `max_len: usize`, `len_mask: u64`, `first_mask: u128`, `has_non_ascii: bool`.
   - `rebuild_meta()` (lines 72–87): Recomputes `min_len`, `max_len`, `len_mask` (bit `len` set for lengths `< 64`), `first_mask` (128-bit ASCII bitset of first byte of each key; for empty key `""`, sets bit for `b':'` so `":foo"` passes the fast-reject check while `"foo"` rejects), and `has_non_ascii` (if any key starts with byte `>= 128`).
   - `lookup_prefix(&self, name: &str) -> Option<u8>` (lines 89–106):
@@ -240,27 +242,9 @@ Lock-free, fixed-memory, per-key rate limiter inspired by Zap's `Sampler`, preve
 
 ## Part 3 — Exaggerated / Redundant Code Findings
 
-1. **Duplicate prefix-lookup implementation (`src/level.rs:108-110` vs `src/level.rs:49-106`)**
-   - `lookup_prefix_with_default` re-implements colon-delimited prefix walking using `std::iter::successors` + `rsplit_once(':')` over `HashMap<String, u8>`, separately from `rfind_colon_prefix` and `PrefixMap::lookup_prefix`. Furthermore, `.filter(|p| !p.is_empty())` gives it subtly different empty-key behavior than `PrefixMap` (which explicitly supports empty key `""` via `b':'` in `first_mask`).
-   - **Recommendation**: Reuse `rfind_colon_prefix` inside `lookup_prefix_with_default`, or store a `PrefixMap` directly inside `ExporterConfig` so both global and per-exporter filtering share one exact algorithm and benefit from the fast-reject bitmasks.
+All five production findings from the initial audit have been resolved on `main` (alongside structured error chain conversion, JSON key validation, fused depth checks & bindings merge, and monotonic recovery watermarks):
 
-2. **Duplicate bindings storage on `Logger` (`src/service/logger.rs:14-15, 95-106`)**
-   - `Logger` retains both `bindings: Arc<BTreeMap<String, LogValue>>` and `flat_bindings: Option<Arc<FlatBindings>>`, holding two full copies of every bound key-value pair on every `Logger::child` call. The `BTreeMap` is only exposed by `Logger::bindings(&self)`.
-   - **Recommendation**: Either derive `FlatBindings` lazily or expose a slice/iterator accessor backed by `FlatBindings` (which is already sorted by key), eliminating the duplicate `BTreeMap` allocation and cloning.
+- **Resolved**: Unified prefix lookup via `rfind_colon_prefix` / `PrefixMap` (removed `lookup_prefix_with_default`), eliminated duplicate `BTreeMap` bindings storage on `Logger` (retaining `flat_bindings`), moved `span_names` directly onto `Message`, removed `encode_hex_stack` and delegated `civil_from_days` to `cordis-integrity`, and narrowed `push_escaped_slow` `flags` parameter from `usize` to `u8`.
 
-3. **`span_names` stored inside `Bindings` instead of `Message` (`src/message/mod.rs:303, 486`)**
-   - `Bindings` carries a `pub(crate) span_names: Option<Arc<[Arc<str>]>>` field that is logically span metadata rather than key-value bindings. This forces `Bindings::PartialEq` to ignore `span_names` while `Message::PartialEq` manually compares `self.bindings.span_names == other.bindings.span_names`, and `MessageWire` reaches through `self.bindings.span_names`.
-   - **Recommendation**: Move `span_names` to a direct field on `Message` (or a small `SpanTraceMeta` sub-struct on `Message`) so `Bindings` has a single responsibility and `PartialEq` can be derived cleanly.
-
-4. **Unchecked dual const generics in `encode_hex_stack` (`src/format/mod.rs:63-73`)**
-   - `encode_hex_stack<const N: usize, const M: usize>(bytes: &[u8; N]) -> [u8; M]` requires `M == 2 * N` by convention without a compile-time `const { assert!(M == 2 * N) }`, and duplicates hex encoding already present in `cordis-integrity`.
-   - **Recommendation**: Add `const { assert!(M == 2 * N) };` or delegate to `cordis_integrity::hash` hex helpers.
-
-5. **Unnecessary `usize` widening in `push_escaped_slow` (`src/format/pretty.rs:45, 59`)**
-   - `push_escaped_slow` accepts `flags: usize`, yet its sole caller converts a `u8` via `usize::from(flags)`.
-   - **Recommendation**: Change the parameter type to `flags: u8`.
-
-6. **Monolithic & overlapping test suite (`tests/suite/logger.rs`, `tests/suite/sampling.rs`)**
-   - `tests/suite/logger.rs` is 5,967 lines long, mixing unit/integration tests for formatting, level filtering, ring buffer, TLS recycling, exporter status, and wire decoding into a single file.
-   - `tests/suite/sampling.rs` contains two overlapping test functions (`tick_ms_zero_and_extreme_timestamps_handled_gracefully` at line 101 and `tick_ms_zero_and_extreme_timestamps` at line 315).
-   - **Recommendation**: Split `tests/suite/logger.rs` by domain (formatting, dispatch/filtering, ring buffer, serialization) and merge the overlapping `sampling.rs` timestamp-edge-case tests.
+1. **Large core test file (`tests/suite/logger.rs`)**
+   - `tests/suite/logger.rs` (6,477 lines) still houses multiple test domains in one file; splitting it by subsystem remains an optional maintenance improvement.

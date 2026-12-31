@@ -1,6 +1,7 @@
 # `crates/cordis-integrity` — Attestation (`src/attestation/*`)
 
 Covers all 6 files under `src/attestation/` (gated under `#[cfg(feature = "attestation")]`):
+
 - `src/attestation/mod.rs` (421 lines)
 - `src/attestation/dsse.rs` (228 lines)
 - `src/attestation/in_toto.rs` (263 lines)
@@ -23,6 +24,7 @@ src/attestation/
 ```
 
 ### Internal Data Flow
+
 ```text
 DsseEnvelope (dsse.rs)
   ├── PAE: "DSSEv1 <type_len> <payloadType> <payload_len> <payload>"
@@ -41,6 +43,7 @@ DsseEnvelope (dsse.rs)
 ## Part 2 — Dependencies, Functions, Constants, Interconnections & Line-by-Line Rationale
 
 ### 2.1 `src/attestation/mod.rs` (lines 1–474)
+
 - **`impl_dual_format_serialize!` macro**:
   - Solves a classic Serde dual-format pitfall: JSON (`is_human_readable() == true`) omits `None` / empty `Vec` / empty `BTreeMap` fields to match official in-toto/SLSA JSON schemas, whereas Postcard (`is_human_readable() == false`) is positional and MUST serialize every field unconditionally.
 - **Bounded Serde seeds**: Reuses `crate::error` bounded seeds alongside `BoundedUniqueMapSeed` for strict duplicate-key and size-cap enforcement during deserialization.
@@ -52,6 +55,7 @@ DsseEnvelope (dsse.rs)
   - `anchor_verified_dsse_envelope`, `anchor_verified_slsa_provenance`, `anchor_verified_slsa_vsa`: Verify signature + policy first, then append `env.digest()` (which hashes only `payload_type` + decoded `payload`, making the ledger anchor invariant to signature reordering or junk signatures).
 
 ### 2.2 `src/attestation/dsse.rs` (lines 1–228)
+
 - **Constants**: `DSSE_SIGNING_CONTEXT = b"cordis:integrity:dsse:v1"`, `MAX_DSSE_ENVELOPE_BYTES = 1 MiB`, `MAX_DSSE_PAYLOAD_BYTES = 512 KiB`, `MAX_DSSE_SIGNATURES = 16`, `MAX_DSSE_PAYLOAD_TYPE_BYTES = 256`, `MAX_DSSE_KEYID_BYTES = 64`.
 - **`dsse_pae(payload_type, payload) -> Vec<u8>`**: Exact DSSE v1 Pre-Authentication Encoding (`DSSEv1 <len> <type> <len> <payload>`).
 - **`DsseEnvelope`**:
@@ -61,6 +65,7 @@ DsseEnvelope (dsse.rs)
   - `to_json` / `from_json` (enforces `MAX_DSSE_ENVELOPE_BYTES` before JSON parsing) and `decode_statement` / `decode_typed_statement`.
 
 ### 2.3 `src/attestation/in_toto.rs` (lines 1–263)
+
 - **Constants**: `IN_TOTO_PAYLOAD_TYPE = "application/vnd.in-toto+json"`, `IN_TOTO_STATEMENT_V1_TYPE = "https://in-toto.io/Statement/v1"`, `MAX_IN_TOTO_SUBJECTS = 64`, `MAX_IN_TOTO_DIGESTS_PER_SUBJECT = 16`, `MAX_IN_TOTO_DESCRIPTOR_CONTENT_BYTES = 64 KiB`, `MAX_IN_TOTO_DESCRIPTOR_URI_BYTES = 2048`, `MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS = 32`, `MAX_IN_TOTO_DESCRIPTOR_ANNOTATION_KEY_BYTES = 128`, `MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES = 16 KiB`.
 - **`ResourceDescriptor`**: `name`, `uri`, `digest: BTreeMap<String, String>`, `download_location`, `media_type`, `content` (base64), `annotations: Option<BTreeMap<String, AttestationValue>>`.
   - **Split validation**: `validate_digests()` (strict, for `subject` — requires non-empty `digest`) vs `validate_descriptor()` (for `resolvedDependencies`/`builderDependencies`/`byproducts` — requires at least one of `uri`, non-empty `digest`, or non-empty `content`).
@@ -69,6 +74,7 @@ DsseEnvelope (dsse.rs)
 - **`InTotoStatement<P>` & `InTotoPredicate`**: Validates `_type`, non-empty unique subject names, bounded counts, and `verify_subject_blake3(name: Option<&str>, bytes)` (requires explicit name when statement has multiple subjects).
 
 ### 2.4 `src/attestation/slsa.rs` (lines 1–393)
+
 - **Constants**: `SLSA_PROVENANCE_V1_PREDICATE_TYPE = "https://slsa.dev/provenance/v1"`, `MAX_SLSA_PARAMETER_ENTRIES = 64`, `MAX_SLSA_PARAMETER_KEY_BYTES = 128`, `MAX_SLSA_PARAMETERS_BYTES = 64 KiB`.
 - **RFC 3339 parser (`validate_rfc3339_timestamp`)** (`48-108`): Validates `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)` including leap-year day counts via calendar logic and offset bounds (`-23:59..=+23:59`).
 - **Types**: `SlsaProvenanceV1`, `SlsaBuildDefinition`, `SlsaRunDetails`, `SlsaBuilder`, `SlsaBuildMetadata`.
@@ -78,14 +84,16 @@ DsseEnvelope (dsse.rs)
   - `verify_slsa_provenance_v1_at`: End-to-end DSSE verify -> typed statement decode -> subject BLAKE3 check -> policy verify.
 
 ### 2.5 `src/attestation/value.rs` (lines 1–656)
+
 - **`AttestationValue`**: Lossless dual JSON/Postcard value enum (`Null`, `Bool(bool)`, `Int(i64)`, `Uint(u64)`, `Float(f64)`, `String(String)`, `Array(Vec<AttestationValue>)`, `Object(BTreeMap<String, AttestationValue>)`).
 - **Hardening**:
   - `MAX_ATTESTATION_VALUE_DEPTH = 16`.
   - Rejects non-finite floats (`NaN`, `±Inf`) on construction, JSON conversion, and Postcard/JSON deserialization.
-  - `validate_json_byte_budget(max_bytes, kind)`: Computes the exact UTF-8 JSON-encoded byte length (including escape sequences like `\u0000`, `\"`, `\\`, and decimal integer widths) *without* allocating a serialized JSON string, failing immediately if the budget is exceeded.
+  - `validate_json_byte_budget(max_bytes, kind)`: Computes the exact UTF-8 JSON-encoded byte length (including escape sequences like `\u0000`, `\"`, `\\`, and decimal integer widths) _without_ allocating a serialized JSON string, failing immediately if the budget is exceeded.
   - `try_from_json_object`: Converts `serde_json::Value::Object` into `BTreeMap<String, AttestationValue>` while enforcing depth and finiteness.
 
 ### 2.6 `src/attestation/vsa.rs` (lines 1–327)
+
 - **Constants**: `SLSA_VSA_V1_PREDICATE_TYPE = "https://slsa.dev/verification_summary/v1"`, `MAX_VSA_VERIFIED_LEVELS = 16`, `MAX_VSA_LEVEL_BYTES = 128`, `MAX_VSA_DEPENDENCY_LEVELS = 64`, `MAX_VSA_RESOURCE_URI_BYTES = 2048`.
 - **Types**: `SlsaVerificationSummaryV1` (`verifier`, `time_verified`, `resource_uri`, `policy`, `input_attestations`, `verification_result`, `verified_levels`, `dependency_levels`, `slsa_version`), `SlsaVsaVerifier`, `SlsaVsaPolicyRef`.
 - **`SlsaVsaPolicy`**: Fail-closed verifier (`allowed_verifiers`, `required_policy_uri`, `required_resource_uri`, `required_levels`, `required_dependency_levels`, `require_passed_result`, `require_verifier_version`). `verify_slsa_vsa_v1_at` runs full DSSE + subject + policy verification.

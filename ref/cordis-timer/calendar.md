@@ -8,12 +8,13 @@ The `calendar` module implements immutable, WASM-compatible `ExclusionCalendar` 
 
 ## 1. File Map & Internal Communication
 
-| File | Lines | Responsibility |
-| --- | --- | --- |
-| `src/calendar/mod.rs` | 294 | Constants (`MAX_CALENDAR_*`), `CalendarError`, `ExclusionCalendar` struct, builder methods, validation, range normalization, and bounded serde `WireCalendar`. |
-| `src/calendar/eval.rs` | 349 | Wall-clock conversion (`local_to_utc_ms`), `is_excluded_ms`, `exclusion_end_ms`, `skip_excluded_loop`, `next_allowed_ms`, `next_allowed_every_ms`, `next_allowed_cron_ms`, and `next_exclusion_start_after`. |
+| File                   | Lines | Responsibility                                                                                                                                                                                               |
+| ---------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `src/calendar/mod.rs`  | 294   | Constants (`MAX_CALENDAR_*`), `CalendarError`, `ExclusionCalendar` struct, builder methods, validation, range normalization, and bounded serde `WireCalendar`.                                               |
+| `src/calendar/eval.rs` | 349   | Wall-clock conversion (`local_to_utc_ms`), `is_excluded_ms`, `exclusion_end_ms`, `skip_excluded_loop`, `next_allowed_ms`, `next_allowed_every_ms`, `next_allowed_cron_ms`, and `next_exclusion_start_after`. |
 
 **Communication flow**:
+
 - Re-exported from `src/lib.rs:58` as `pub use calendar::{CalendarError, ExclusionCalendar, MAX_CALENDAR_CRON_RULES, MAX_CALENDAR_DAILY_WINDOWS, MAX_CALENDAR_HOLIDAYS, MAX_CALENDAR_RANGES}`.
 - Used by `src/service/types.rs:90` (`JobOptions::exclusion_calendar: Option<Arc<ExclusionCalendar>>`), validated in `src/service/scheduler/task.rs:217-219`, and evaluated across `task.rs:99-156`, `exec/mod.rs:40-141, 427-433`, `exec/repeat.rs:104-118`, and `shard/ops.rs:548-560`.
 - Depends on `crate::cron` (`CronSchedule`, `div_euclid_pos`, `dow_from_days`, `check_utc_offset`, `de_bounded_vec`, `SECS_PER_DAY`) and (when `feature = "cron-tz"`) `crate::tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, OffsetSegment}`.
@@ -23,6 +24,7 @@ The `calendar` module implements immutable, WASM-compatible `ExclusionCalendar` 
 ## 2. `crates/cordis-timer/src/calendar/mod.rs`
 
 ### Constants (`lines 12-16`)
+
 - `MAX_CALENDAR_HOLIDAYS: usize = 4096`
 - `MAX_CALENDAR_DAILY_WINDOWS: usize = 64`
 - `MAX_CALENDAR_RANGES: usize = 1024`
@@ -60,6 +62,7 @@ The `calendar` module implements immutable, WASM-compatible `ExclusionCalendar` 
 ## 3. `crates/cordis-timer/src/calendar/eval.rs`
 
 ### Imports & Helpers
+
 - **Imports**: `super::{ExclusionCalendar, MAX_CALENDAR_SKIP_ITERATIONS}`, `crate::cron::{CronSchedule, SECS_PER_DAY, div_euclid_pos, dow_from_days}`, and under `cron-tz`: `crate::tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, OffsetSegment}`.
 
 ### Core Algorithms & Line-by-Line Rationale

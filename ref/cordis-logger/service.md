@@ -1,6 +1,7 @@
 # `cordis-logger::service` — Line-by-Line Reference Documentation
 
 > Files covered:
+>
 > - `crates/cordis-logger/src/service/mod.rs` (515 lines)
 > - `crates/cordis-logger/src/service/logger.rs` (152 lines)
 > - `crates/cordis-logger/src/service/dispatch.rs` (256 lines)

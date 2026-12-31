@@ -1,6 +1,7 @@
 # `crates/cordis-integrity` — Crypto, Merkle, Checkpoint, Witness & Ledger
 
 Covers 7 core integrity modules:
+
 - `src/hash.rs` (234 lines, `hash`)
 - `src/merkle.rs` (168 lines, `hash`)
 - `src/pqc.rs` (501 lines, `pqc`)
@@ -25,6 +26,7 @@ src/
 ```
 
 ### Internal Data Flow
+
 1. `hash.rs` provides `Blake3Hash` and `Blake3Hasher` to every cryptographic module (`merkle`, `pqc`, `ledger`, `checkpoint`, `witness`, `trust_store`, `attestation`, `tile`).
 2. `pqc.rs` delegates ML-DSA-65 signing/keygen to `fips204::ml_dsa_65` and verification to `mldsa65_verify::ExpandedVerifyKey` (lazily cached inside `MlDsa65PublicKey` via `OnceLock<Box<ExpandedVerifyKey>>`).
 3. `ledger.rs` chains `LedgerEntry` hashes via `Blake3Hasher`, maintains RFC 9162 `MerkleFrontier` (`merkle.rs`), and delegates historical proof storage/queries to `tile::ledger_store::LedgerTileStore`.
@@ -36,6 +38,7 @@ src/
 ## Part 2 — Dependencies, Functions, Constants, Interconnections & Line-by-Line Rationale
 
 ### 2.1 `src/hash.rs` (lines 1–234)
+
 - **Constants & CT equality** (`10-32`): `BLAKE3_HASH_LEN = 32`, `constant_time_eq_32(&[u8; 32], &[u8; 32])` (unrolled XOR fold), `constant_time_eq_bytes(&[u8], &[u8])` (length check + XOR accumulator).
 - **`Blake3Hash`** (`34-142`):
   - `#[repr(transparent)] pub struct Blake3Hash([u8; 32])` with `ZERO` constant.
@@ -47,6 +50,7 @@ src/
 - **`StackBlake3Hasher<const N: usize>`** (`216-234`): Accumulates small inputs in a `[u8; N]` stack buffer and only spills to `Box<blake3::Hasher>` if total length exceeds `N` (avoids initializing the ~1.9 KiB `blake3::Hasher` struct on the stack for short ledger entries/checkpoints).
 
 ### 2.2 `src/merkle.rs` (lines 1–168)
+
 - **RFC 9162 domain separation** (`9-29`):
   - `MERKLE_EMPTY_ROOT = blake3_hash(&[])` (`merkle_empty_root()`).
   - `merkle_leaf_hash(entry_hash)` hashes `[0x00 || entry_hash]` (`33` bytes).
@@ -62,6 +66,7 @@ src/
   - Rejects out-of-range indices, empty-tree proofs, oversized proofs (`> 64`), and leftover/insufficient proof hashes.
 
 ### 2.3 `src/pqc.rs` (lines 1–501)
+
 - **Constants** (`14-27`): Exact FIPS 204 ML-DSA-65 (`PK=1952`, `SK=4032`, `SIG=3309`, `SEED=32`, `MAX_CTX=255`) and FIPS 203 ML-KEM-768 (`PK=1184`, `SK=2400`, `CT=1088`, `SS=32`, `SEED=32`) lengths.
 - **Macro-generated wrappers** (`29-145`):
   - `impl_pqc_public_key!`: Generates `as_bytes`, `to_bytes`, `key_id()` (BLAKE3 hash of raw PK), `Debug` (prints `key_id`, not 1952 bytes), `PartialEq`/`Eq`, `Serialize`/`Deserialize` (length-checked).
@@ -78,6 +83,7 @@ src/
   - `sign` / `sign_deterministic`, `verify_signature`, `verify_with_trust_store_for_role{_at}`, `to_postcard` / `from_postcard{_with_max_bytes}` (uses `canonical_seed` decoding to reject non-canonical varints and trailing bytes).
 
 ### 2.4 `src/mldsa65_verify.rs` (lines 1–358)
+
 - Pure `#![forbid(unsafe_code)]` implementation of **FIPS 204 Algorithm 3 / Algorithm 8** (`ML-DSA-65`, $q = 8380417$, $k = 6$, $\ell = 5$, $\gamma_1 = 2^{19}$, $\gamma_2 = (q-1)/32$, $\tau = 49$, $\beta = 196$, $\omega = 55$, $c_{\text{tilde}} = 48\text{B}$).
 - **Keccak-f[1600] with lane complementing** (`29-145`): Implements `keccak_round_lc` (lanes `1, 2, 8, 12, 17, 20` complemented so $\chi$ uses 1 NOT instead of 5), `ShakeState` supporting both SHAKE128 (rate 168B, matrix $A$ expansion) and SHAKE256 (rate 136B, $\mu$, $tr$, $c$, $w'_1$ hashing).
 - **Montgomery NTT / invNTT** (`147-246`): `ZETAS_MONT` table, Cooley-Tukey forward NTT, Gentleman-Sande inverse NTT, `mont_reduce`, `reduce32`, `use_hint` / `high_bits` (`gamma2 = 261888`).
@@ -86,6 +92,7 @@ src/
   - `verify(msg, sig, ctx) -> bool`: Unpacks $\tilde{c}$, $z$ (checks $\|z\|_\infty < \gamma_1 - \beta$), and hint $h$ (checks canonical strictly-increasing indices and zero-padding of unused slots); computes $\mu = \text{SHAKE256}(tr \| 0x00 \| |ctx| \| ctx \| msg)$, $c = \text{SampleInBall}(\tilde{c})$, $w' = \text{NTT}^{-1}(\hat{A}\hat{z} - \hat{c}\cdot \widehat{t_1 2^d})$, applies `use_hint`, packs $w'_1$, and compares $\text{SHAKE256}(\mu \| w'_1, 48) == \tilde{c}$.
 
 ### 2.5 `src/checkpoint.rs` (lines 1–585)
+
 - **Constants**: `LEDGER_CHECKPOINT_VERSION = 1`, `DEFAULT_LEDGER_ORIGIN = "cordis/integrity/ledger/v1"`, `MAX_LEDGER_ORIGIN_BYTES = 256`, `MAX_WITNESS_COSIGNATURES = 64`, `CHECKPOINT_SIGNING_CONTEXT = b"cordis:integrity:ledger-checkpoint:v1"`.
 - **`LedgerCheckpoint`** (`28-145`): `version`, `key_id`, `origin`, `entry_count`, `head_hash`, `merkle_root`, `signature`, plus private `candidate_signatures` (for C2SP multi-signature disambiguation) and `cosignatures: Vec<WitnessCosignature>`.
 - **`VerifyPolicy<'a>`** (`147-215`): Builder specifying signer (`PublicKey` or `TrustStore`), optional `origin`, verification timestamp `at(u64)`, `min_witnesses`, `witness_store`, and `max_witness_skew_secs`.
@@ -100,6 +107,7 @@ src/
 - **Postcard codec** (`547-585`): Canonical Postcard encode/decode with legacy v1 compatibility in `from_postcard` vs strict 5-field `decode_postcard`.
 
 ### 2.6 `src/witness.rs` (lines 1–317, `#[cfg(feature = "c2sp")]`)
+
 - **Wire types** (`19-121`):
   - `TEXT_PLAIN_CONTENT_TYPE`, `TLOG_SIZE_CONTENT_TYPE = "text/x.tlog.size"`.
   - `AddCheckpointRequest { old_size, proof_hashes, checkpoint }`: Parses/formats C2SP `tlog-witness` `old <N>\n<b64 proof hashes>\n\n<signed note>`, rejecting CRLF, non-canonical integers, and `> 64` proof hashes.
@@ -119,6 +127,7 @@ src/
     7. Sign & return `WitnessCosignature` -> `200`.
 
 ### 2.7 `src/ledger.rs` (lines 1–478, `#[cfg(feature = "ledger")]`)
+
 - **Limits & types** (`15-92`):
   - `DEFAULT_LEDGER_MAX_ENTRIES = 65_536`, `DEFAULT_LEDGER_MAX_BYTES = 16 MiB`, `DEFAULT_LEDGER_MAX_KIND_BYTES = 1024`.
   - `LedgerLimits` (normalizes `max_entries` to `>= 1`).

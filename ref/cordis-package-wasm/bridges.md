@@ -69,6 +69,7 @@ Adapts `cordis_timer::TimerService` (`after_in`, `every_in`, `cron_in`) to plugi
 ## 6. `src/bridges/fs/` (`mod.rs`: 578 lines, `write_stream.rs`: 279 lines)
 
 ### 6.1 `mod.rs` — Sandboxed `WasmFsScope` & FS RPC Service
+
 - **Constants** (lines 23–29): `MAX_CACHED_SUB_SCOPES = 1_024`, `DEFAULT_MAX_READ_DIR_ENTRIES = 10_000`, `DEFAULT_MAX_OPEN_FS_WRITE_STREAMS = 16`, `FS_WRITE_CHANNEL_CAPACITY = 4`, `MAX_FS_WRITE_STREAM_MULTIPLIER = 64`, `DEFAULT_FS_WRITE_STREAM_TIMEOUT_MS = 30_000`, `MAX_EXPIRED_FS_TOMBSTONES = 256`.
 - **Range & Stream Helpers** (lines 31–108): `max_range_data_bytes` (accounts for postcard varint + `eof` bool framing), `validate_read_range`, `collect_bounded_stream`, `collect_range_stream` (reads `effective_len + 1` bytes via `.slice(Some(start), probe_end)` to determine exact `eof`), `push_dir_entry_bounded`.
 - **`WasmFsScope`** (lines 188–437):
@@ -81,6 +82,7 @@ Adapts `cordis_timer::TimerService` (`after_in`, `every_in`, `cron_in`) to plugi
 - **`fs_rpc_service` / `fs_rpc_service_with_max_dir_entries`** (lines 439–577): caches canonicalized per-plugin sub-scopes (up to `MAX_CACHED_SUB_SCOPES`), enforces `fs_root` capability for non-host callers, and dispatches 11 methods: `read_file`, `read_file_range`, `write_file` (atomic), `write_stream_open`, `write_stream_chunk`, `write_stream_finish`, `write_stream_abort`, `stat`, `read_dir`, `mkdir`, `remove`, `rename`.
 
 ### 6.2 `write_stream.rs` — Streaming Atomic File Writes
+
 - `FsWriteStreamRegistry` (lines 35–64): `DeadlineBridgeTable<Arc<FsWriteStreamHandle>>` plus bounded FIFO tombstone map (`expired_errors`, cap 256) so subsequent chunk/finish calls report `"timed out"` instead of `"not found"`.
 - `handle_write_stream_open` (lines 132–203): acquires `BridgeQuotaReservation` (capped by `min(caller.max_open_http_streams(), 16)`), creates an `mpsc::channel(4)` fed into `futures_util::stream::unfold` with deadline timeout and abort-on-drop detection, spawns atomic `fs.write_file_with(..., WriteSource::Stream(byte_stream), WriteOptions { atomic: true })`, and registers fiber cleanup.
 - `handle_write_stream_chunk` (lines 205–251): enforces per-chunk `max_bytes` and cumulative `max_bytes * 64` via `send_bounded_mpsc_chunk`.
@@ -91,11 +93,14 @@ Adapts `cordis_timer::TimerService` (`after_in`, `every_in`, `cron_in`) to plugi
 ## 7. `src/bridges/net/` (`mod.rs`: 81 lines, `http.rs`: 344 lines, `server/mod.rs`: 624 lines, `server/routing.rs`: 340 lines)
 
 ### 7.1 `net/mod.rs` (81 lines)
+
 Shared streaming read helper for both outbound HTTP downloads (`net/http.rs`) and inbound HTTP server request bodies (`net/server/mod.rs`):
+
 - `compute_stream_chunk_limit` (lines 4–7): reserves `STREAM_CHUNK_ENVELOPE_OVERHEAD = 16` bytes for postcard framing.
 - `read_bounded_stream_chunk` (lines 31–76): drains leftover `pending` buffer or awaits next non-empty chunk from `Stream` under `deadline`, advancing `ByteCapTracker` and encoding via `encode_chunk`.
 
 ### 7.2 `net/http.rs` (344 lines)
+
 - **Constants** (lines 26–30): `UPLOAD_CHANNEL_CAPACITY = 4`, `DEFAULT_MAX_UPLOAD_BYTES = 64 MiB`, `DEFAULT_MAX_DOWNLOAD_BYTES = 64 MiB`, `MAX_UPLOAD_PAYLOAD_MULTIPLIER = 64`, `MAX_DOWNLOAD_PAYLOAD_MULTIPLIER = 64`.
 - `HttpStreamHandle` & `HttpStreamRegistry` (lines 31–127): manages `StreamState::{Download, Upload, Closed}` and `CancelHandle::{Download(ResponseBody), Upload(AbortHandle)}` inside a `DeadlineBridgeTable` with `BridgeQuotaReservation` and fiber cleanup.
 - `http_client_rpc_service_with_policy` / `_with_upload_limit` / `_with_limits` (lines 151–156, 176–343): dispatches 7 methods on `SERVICE_HTTP`:
@@ -104,6 +109,7 @@ Shared streaming read helper for both outbound HTTP downloads (`net/http.rs`) an
   - `stream_request_open`, `stream_write` (backed by `SharedChunkQueue`), `stream_finish` (transitions the same `stream_id` from `Upload` to `Download` state once response headers arrive, lines 299–339).
 
 ### 7.3 `net/server/mod.rs` (624 lines) & `net/server/routing.rs` (340 lines)
+
 - **`routing.rs`**:
   - `validate_plugin_route_path` (lines 169–207): enforces `MAX_ROUTE_PATH_BYTES` (4096), `MAX_ROUTE_SEGMENTS` (128), rejects whitespace/control/`\`/`?`/`#`, percent-encoded traversal (`%2e`, `%2f`, `%5c`, `%00`), `.`/`..`, and uses DP reachability (`route_can_shadow_reserved_prefix`, lines 103–156, supporting `:param`, `:param?`, `{param}`, `{param?}`, `*`, and inline dynamics via `inline_dynamic_matches_ascii_ci`) to block any route that could shadow `reserved_prefixes` (default `["/hmr"]`) or fall outside `allowed_prefixes`.
   - `WasmHttpBridge` (lines 208–242): wraps `cordis_server::Server` with optional `trust_forwarded_proto` and `mount_wasi_http_route`.
@@ -119,6 +125,7 @@ Shared streaming read helper for both outbound HTTP downloads (`net/http.rs`) an
 ## 8. `src/bridges/ssr/` (`mod.rs`: 553 lines, `rpc.rs`: 325 lines)
 
 ### 8.1 `ssr/mod.rs` (553 lines)
+
 - **Constants** (lines 19–30, 161): `MAX_GLOBAL_HEAD_HOOKS = 512`, `MAX_GLOBAL_SLOT_PROVIDERS = 512`, `MAX_GLOBAL_TEMPLATE_HELPERS = 512`, `MAX_COLLECTED_HEAD_ELEMENTS = 256`, `MAX_COLLECTED_HEAD_BYTES = 256 KiB`, `MAX_RENDERED_SLOT_BYTES = 256 KiB`, `MAX_SLOT_HTML_DEPTH = 32`, `MAX_SLOT_HTML_NODES = 1024`, `MAX_HELPER_NAME_LEN = 128`, `HELPER_CALL_TIMEOUT = 5s`, `DEFAULT_HEAD_HOOK_CONCURRENCY = 16`.
 - **Reentrancy & Blocking-Render Guards** (lines 32–84): `IN_SSR_RENDER` task-local prevents recursive SSR calls; `IN_TEMPLATE_HELPER` and `BLOCKING_RENDER_CTX` thread-locals + `BlockingRenderGuard` / `HelperReentryGuard` protect synchronous `cordis-template` host function callbacks.
 - **HTML Validation & Escaping** (lines 86–142): iterative `validate_slot_nodes`, `render_validated_slot_nodes`, `escape_text_bounded`.
@@ -128,6 +135,7 @@ Shared streaming read helper for both outbound HTTP downloads (`net/http.rs`) an
   - `render_slot_raw` / `try_render_slot` / `render_slot` (lines 501–551): resolves highest-priority provider (`Text`, `Event`, or `FragmentEvent`), returning `Result<Option<String>, SlotRenderError>` with strict XSS escaping for text and validated HTML rendering for `HtmlNode` trees.
 
 ### 8.2 `ssr/rpc.rs` (325 lines)
+
 - `register_ssr_entry` (lines 50–74): generic helper shared by head hooks, slot providers, and template helpers for reapply dedup, global/per-plugin quota checks, ID allocation, and fiber cleanup registration.
 - Template helper integration (`bridge-template`, lines 76–174): validates identifier syntax (`validate_helper_name`, `validate_helper_event_name`), checks `TEMPLATE_SERVICE_NAME` inject capability and namespace isolation (`require_template_helper_access`), and registers a postcard host function on `cordis_template::TemplateService` that bridges sync template evaluation back into async `handle.call_service_bytes` using `rt_handle.block_on` (catching panics if accidentally called from a Tokio async worker thread, lines 153–160).
 - `ssr_rpc_service` (lines 186–324): dispatches 8 methods on `SERVICE_SSR`: `register_head_hook`, `unregister_head_hook`, `register_slot_provider`, `unregister_slot_provider`, `register_template_helper`, `unregister_template_helper`, `render_fragment`, `render_template` (with permit acquisition, `CancelOnDrop`, `BlockingRenderGuard`, `render_timeout`, and redacted error messages).

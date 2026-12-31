@@ -5,8 +5,8 @@
   name: ./build/cordis_example_wasm_plugin_cpp.wasm
   source: .
   profile: standard
-  build: ["make"]
-  watch_extensions: ["cpp", "cc", "cxx", "hpp", "h", "wit"]
+  build: ['make']
+  watch_extensions: ['cpp', 'cc', 'cxx', 'hpp', 'h', 'wit']
   allowed_provides: [example]
   allowed_events: [lifecycle:disposed]
   config:

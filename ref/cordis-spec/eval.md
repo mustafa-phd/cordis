@@ -24,6 +24,7 @@ crates/cordis-spec/src/eval/
 ### `crates/cordis-spec/src/eval/mod.rs`
 
 #### Imports & Constants (1–19)
+
 - Internal: `crate::format::check_format`, `crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaKind, SchemaType, StringFormat}`, `crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, PathSegment, SlotTable, cmp_i64_f64, deep_equal_budgeted, f64_as_exact_i64, hash_config_value_budgeted, hash_seed, hash_str_with_seed, unique_hash_seed}`.
 - External/Std: `serde::{Deserialize, Serialize}`, `std::{cmp::Ordering, collections::HashMap, fmt}`.
 - Constants:
@@ -34,6 +35,7 @@ crates/cordis-spec/src/eval/
   - `MASK_FATAL = 64` (bit 6 of a `u8` kind mask, above the 6 value-kind bits `0..=5`): Marks any node that can produce a fatal error (`UnresolvedRef`, `Limit`, unguarded `Ref` cycle, or `>= MAX_SCHEMA_DEPTH` hop chain) so union kind-mask pruning never skips a fatal branch.
 
 #### Error Representation & Step Accounting (20–138)
+
 - **`pub struct SchemaError { pub path: String, pub message: String }` (20–30):** Public error type with `Display` (`"{path}: {message}"`) and `std::error::Error`.
 - **`ErrBody`, `RawError`, `FatalKind`, `EvalErr` (31–58):**
   - `const _: () = assert!(size_of::<Result<(), EvalErr>>() <= 16);` (line 48) — keeps `Result<(), EvalErr>` in two registers on the hot path by boxing `RawError` inside `EvalErr::Mismatch(Option<Box<RawError>>)`.
@@ -46,6 +48,7 @@ crates/cordis-spec/src/eval/
 - **`push_idx` (131–133) & `eq_span` (134–138):** Arena push helper and byte-slice span equality.
 
 #### Numeric, `multipleOf`, String & Uniqueness Helpers (139–394)
+
 - **`float_int_err` (139–147) & `check_i64` (148–161):** Validates `Int` or exact-integer `Float` against `(min, max, mult)`. Rejects non-finite floats, out-of-`i64`-range floats, fractional floats, and non-positive `multipleOf`.
 - **`trait EvalMode` (162–175):** Implemented for `()` (`RESOLVE = false`) and `Option<ConfigValue>` (`RESOLVE = true`).
 - **`StackBuf` (176–187) & `decimal_int_divisor(step: f64) -> Option<u64>` (188–216):**
@@ -63,6 +66,7 @@ crates/cordis-spec/src/eval/
 - **`cow_vec` (388–394):** Lazy Copy-On-Write vector materializer used during `resolve()` so unchanged objects/arrays allocate nothing.
 
 #### Compiled Arena Data Structures & Public API (395–555)
+
 - `Span = (u32, u32)`, `CompiledField = (Span, u32, u32)` (name span, schema node id, default index or `NO_IDX`), `CompiledStrSet`, `CompiledEnum`, `CompiledObject`, `DetectedTag`, `find_span` (411–414).
 - **`enum CompiledNode` (415–438):** 20 variants, asserted `size_of::<CompiledNode>() <= 16` (line 438). Specializes `Integer32(i32, i32)` (inline bounds, no side-table lookup), `String(u32, u32)` (length-only), `StringConst(Span)` (single literal), `StringEnum(u32)` (`one_of`-only), `StringRule(u32)` (general string constraints), `Object(u32, bool)` (`bool == true` for `Map`), and `Limit(bool)` (`true` = `MaxNodes`, `false` = `MaxDepth`).
 - **`pub struct CompiledSchema` (473–538):** Flat arena vectors (`nodes`, `has_defaults`, `numbers`, `mults`, `integers`, `objects`, `obj_lookups`, `bitmasks`, `fields`, `defaults`, `unions`, `union_tags`, `variants`, `str_enums`, `str_rules`, `vals`, `enums`, `tuples`, `strings`, `str_spans`, `dep_reqs`, `dep_schemas`, `conditionals`, `tuple_contains`, `node_names`).

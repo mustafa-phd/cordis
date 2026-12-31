@@ -2,14 +2,14 @@
 
 Covers:
 
-- `crates/cordis-template/src/render.rs` (445 lines)
-- `crates/cordis-template/src/server.rs` (146 lines)
+- `crates/cordis-template/src/service/render.rs` (480 lines)
+- `crates/cordis-template/src/service/server.rs` (255 lines)
 
 ---
 
 ## Part 2: Detailed File-by-File Reference
 
-### 1. `crates/cordis-template/src/render.rs`
+### 1. `crates/cordis-template/src/service/render.rs`
 
 Public synchronous, asynchronous, and streaming render entrypoints, slot resolver traits, SSR bypass/fast-path logic, and `cordis-ssr` Suspense integration.
 
@@ -17,11 +17,10 @@ Public synchronous, asynchronous, and streaming render entrypoints, slot resolve
 
 - **`SERVICE_TEMPLATE_SLOT_RESOLVER: &str = "std:template:slot-resolver"` (L25)** — `cordis-core` named service key used by `cordis-cli` (`crates/cordis-cli/src/runtime/mod.rs:389`) to bridge WASM SSR slot providers into template rendering.
 - **`SlotFuture` (L26)**: `BoxFuture<'static, Result<Option<String>, TemplateError>>`.
-- **`TemplateSlotResolver` trait (L27-36)**:
+- **`TemplateSlotResolver` trait**:
   - `has_providers(&self) -> bool`
   - `has_provider_for(&self, _slot_name: &str) -> bool` (defaults to `has_providers()`)
-  - `has_head_hooks(&self) -> Option<bool>` (L32-34, defaults to `None`) — _never called anywhere in the workspace; see Part 3_.
-  - `resolve_slot(&self, slot_name: &str, props: &[u8]) -> SlotFuture` — returns `Ok(Some(html))` when rendered, `Ok(None)` when unregistered (falls back silently without calling `on_error` even in `ErrorMode::Strict`), or `Err(e)` on provider failure.
+  - `resolve_slot(&self, slot_name: &str, props: &[u8]) -> SlotFuture` — returns `Ok(Some(html))` when rendered, `Ok(None)` when unregistered (falls back silently without calling `on_error` even in `ErrorMode::Strict`), or `Err(e)` on provider failure. (`has_head_hooks` was removed on `origin/main`.)
 - **`TemplateSlotResolverService` (L38-55)**: `#[derive(Clone)]` newtype around `Arc<dyn TemplateSlotResolver>` delegating all trait methods.
 
 #### Render Configuration: `RenderContext` (L56-135)
@@ -63,7 +62,7 @@ Public synchronous, asynchronous, and streaming render entrypoints, slot resolve
 
 ---
 
-### 2. `crates/cordis-template/src/server.rs`
+### 2. `crates/cordis-template/src/service/server.rs`
 
 Compiled only under `#[cfg(all(feature = "server", not(target_arch = "wasm32")))]`. Integrates `TemplateService` with `cordis-server::Server`.
 
@@ -88,7 +87,6 @@ Compiled only under `#[cfg(all(feature = "server", not(target_arch = "wasm32")))
 
 ---
 
-## Part 3: Exaggerated / Redundant Code Notes (`render.rs` & `server.rs`)
+## Part 3: Exaggerated / Redundant Code Notes (`service/render.rs` & `service/server.rs`)
 
-1. **Dead Public API (`src/render.rs:32-34, 49-51`)**: `TemplateSlotResolver::has_head_hooks(&self) -> Option<bool>` and `TemplateSlotResolverService::has_head_hooks(&self)` are never called anywhere in the workspace (`RenderHead::has_active_hooks()` is queried directly instead). Removing or deprecating this method would also clean up its unused implementation in `crates/cordis-cli/src/runtime/mod.rs:360`.
-2. **Duplicated Single- vs Multi-Pending Tail Logic (`src/render.rs:322-356`)**: The 1-pending fast path and the `FuturesUnordered` multi-pending path repeat the `resolve_one_flat_pending` call, `total` byte accounting, `check_max_output_with_opts`, and `Seg::Ready` writeback. The branching itself is a worthwhile optimization (avoiding `FuturesUnordered` heap allocation for 1-slot templates), but the shared 6-line writeback/accounting block could be factored into a small helper closure.
+- **Resolved:** The dead `TemplateSlotResolver::has_head_hooks` / `TemplateSlotResolverService::has_head_hooks` API has been removed across `cordis-template` and `cordis-cli`. Fallible async head collection (`maybe_collect_head` / `collect_head_nodes`) and slot-fallback error digest alignment have been integrated.

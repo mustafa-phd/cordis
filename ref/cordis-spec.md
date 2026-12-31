@@ -24,18 +24,18 @@ crates/cordis-spec/
 │   │   ├── mod.rs             # ConfigValue, PathSegment, cmp_i64_f64, deep_equal(_budgeted), hash_config_value_budgeted
 │   │   └── object.rs          # ConfigObject (COW Arc<ObjectData> + SlotTable), wyhash, SerdeGuard
 │   ├── schema/
-│   │   ├── mod.rs             # SchemaType (OnceLock<Box<CompiledSchema>>), SchemaKind, Field, StringFormat, TupleRest, ObjectAdditional
-│   │   └── builders.rs        # Fluent builders (ObjectBuilder, ArrayBuilder, TupleBuilder) & SchemaType constructors/combinators
+│   │   ├── mod.rs             # SchemaType (OnceLock<Box<CompiledSchema>>), SchemaKind, SchemaMeta, Field, StringFormat, TupleRest, ObjectAdditional (incl. Strip)
+│   │   └── builders.rs        # Fluent builders (ObjectBuilder, ArrayBuilder, TupleBuilder) & SchemaType constructors/combinators (incl. one_of_schemas)
 │   └── eval/
 │       ├── mod.rs             # CompiledSchema arena layout, SchemaError, EvalErr, CompiledMult, numeric/string/unique helpers
-│       ├── compile.rs         # SchemaType -> CompiledSchema compiler, tag detection, Tarjan SCC kind masks, default pre-eval
-│       └── validate.rs        # Eval engine: validate_leaf, eval_node, eval_object_fast/slow, eval_union, check_contains
+│       ├── compile.rs         # SchemaType -> CompiledSchema compiler, precompiled dep/tag indices, Tarjan SCC kind masks, default pre-eval
+│       └── validate.rs        # Eval engine: zero-copy resolve, validate_leaf, eval_node, eval_object_fast/slow, eval_union, check_contains
 └── tests/
-    ├── perf_bench.rs          # Ignored microbenchmark suite (uses ../../../tests/common_bench.rs)
+    ├── perf_bench.rs          # Ignored microbenchmark suite (599 lines; uses ../../../tests/common_bench.rs)
     └── suite/
-        ├── main.rs            # Integration test harness (loads ../../../../tests/common_cfg_val.rs)
-        ├── value.rs           # ConfigObject lifecycle/O(1) removal/COW, cmp_i64_f64, postcard, SerdeGuard tests
-        └── schema.rs          # 3,824-line schema validation, resolution, parity, Draft 2020-12, budget & depth tests
+        ├── main.rs            # Integration test harness (8 lines; loads ../../../../tests/common_cfg_val.rs)
+        ├── value.rs           # ConfigObject lifecycle/O(1) removal/COW, cmp_i64_f64, postcard, SerdeGuard tests (530 lines)
+        └── schema.rs          # 4,297-line schema validation, resolution, parity, Draft 2020-12, budget & depth tests
 ```
 
 ### Internal Module Communication
@@ -47,13 +47,13 @@ crates/cordis-spec/
 
 ### Cross-Crate Usages Across the Workspace
 
-| Consumer Crate | Files | Symbols Used & Role |
-| --- | --- | --- |
+| Consumer Crate                                    | Files                                                                                                                                                                                                                                                                                            | Symbols Used & Role                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `cordis-cli` (optional dep via `runtime` feature) | `src/lib.rs`, `src/config/mod.rs`, `src/include/mod.rs`, `src/builder/mod.rs`, `src/commands/mod.rs`, `src/commands/wit_schema.rs`, `src/dev/mod.rs`, `src/runtime/mod.rs`, `src/completions.rs`, `src/json_schema.rs`, `src/wasm_host/{mod,manifest,policy}.rs`, `src/yaml/{mod,patch,dump}.rs` | `ConfigValue`, `ConfigObject`, `PathSegment` for YAML parsing/dumping/patching, config resolution, diffing, completions, and WASM host config passing; `SchemaType`, `SchemaKind`, `ObjectAdditional`, `TupleRest` for JSON Schema Draft 2020-12 export (`json_schema.rs`) and WIT/WASM manifest validation (`commands/wit_schema.rs`, `wasm_host/manifest.rs`). |
-| `cordis-http` | `src/lib.rs:171-200`, `tests/suite/core.rs` | `SchemaType`, `ObjectBuilder` to construct static `config_schema() -> &'static SchemaType` for HTTP client configuration. |
-| `cordis-server` | `src/lib.rs:113-141`, `tests/suite/{fixes_and_features,unix_socket}.rs` | `SchemaType`, `ObjectBuilder`, `ConfigValue` for static server `config_schema()`. |
-| `cordis-template` | `src/service.rs:124-125`, `src/eval/expr/val.rs:6`, `tests/suite/cache_and_ssr.rs` | `SchemaType` for template service `config_schema()`; `cmp_i64_f64` for exact `i64` vs `f64` numeric comparison in template expressions without precision loss above $2^{53}$. |
-| `cordis-package-wasm` (optional dep) | `src/manifest/{mod,schema,signature}.rs`, `src/runtime/engine.rs`, `src/wire/config.rs`, `wit/wire-format.md`, `tests/perf_bench.rs`, `tests/suite/abi_manifest_and_signatures.rs` | `ConfigValue` for manifest config defaults, signature canonicalization, and host-guest encoding (`WireConfigValue` is wire-compatible with `ConfigValue`); `SchemaType`, `SchemaKind`, `ObjectBuilder` for `decl_wasm_manifest_schema()`. |
+| `cordis-http`                                     | `src/lib.rs:171-200`, `tests/suite/core.rs`                                                                                                                                                                                                                                                      | `SchemaType`, `ObjectBuilder` to construct static `config_schema() -> &'static SchemaType` for HTTP client configuration.                                                                                                                                                                                                                                        |
+| `cordis-server`                                   | `src/lib.rs:113-141`, `tests/suite/{fixes_and_features,unix_socket}.rs`                                                                                                                                                                                                                          | `SchemaType`, `ObjectBuilder`, `ConfigValue` for static server `config_schema()`.                                                                                                                                                                                                                                                                                |
+| `cordis-template`                                 | `src/service/render.rs`, `src/service/render/eval/expr/val.rs`, `tests/suite/cache_and_ssr.rs`                                                                                                                                                                                                   | `SchemaType` for template service `config_schema()`; `cmp_i64_f64` for exact `i64` vs `f64` numeric comparison in template expressions without precision loss above $2^{53}$.                                                                                                                                                                                    |
+| `cordis-package-wasm` (optional dep)              | `src/manifest/{mod,schema,signature}.rs`, `src/runtime/engine.rs`, `src/wire/config.rs`, `wit/wire-format.md`, `tests/perf_bench.rs`, `tests/suite/abi_manifest_and_signatures.rs`                                                                                                               | `ConfigValue` for manifest config defaults, signature canonicalization, and host-guest encoding (`WireConfigValue` is wire-compatible with `ConfigValue`); `SchemaType`, `SchemaKind`, `ObjectBuilder` for `decl_wasm_manifest_schema()`.                                                                                                                        |
 
 ---
 
@@ -124,22 +124,7 @@ crates/cordis-spec/
 
 ## Part 3 — Exaggerated / Redundant Code Findings (`crates/cordis-spec/`)
 
-1. **Hand-unrolled 2-field and 3-field tagged-union object fast paths with inconsistent step accounting** — `crates/cordis-spec/src/eval/validate.rs:360–405`
-   - **Observation:** `eval_union` contains hand-unrolled specialization for 2-field (`lines 360–369`) and 3-field (`lines 370–405`) tagged-union object variants. Besides duplicating key matching already done by `eval_object_fast`, the 2-field branch omits `consume_steps` altogether while the 3-field branch calls `consume_steps(steps, 3)?` and `eval_object_fast` calls `consume_steps(steps, slice.len())?`.
-   - **Recommendation:** Collapse both branches into a single call to `eval_object_fast` (or a small helper that validates `slice` against `fields` skipping the already-verified tag slot) so step accounting is uniform and ~35 lines of specialized branching are removed.
+All five findings from the initial audit have been resolved on `main`:
 
-2. **Inline scheme scan in `is_uri` duplicating `is_scheme`** — `crates/cordis-spec/src/format.rs:251–257`
-   - **Observation:** `is_uri` (`lines 251–257`) re-implements the `F_ALPHA` + `F_SCHEME` scan already encapsulated in `is_scheme` (`lines 180–182`). (`is_uri_after_scheme` already delegates path, query, and fragment validation to `is_pct_chars`.)
-   - **Recommendation:** Implement `is_uri` via `b.iter().position(|&c| c == b':').is_some_and(|col| is_scheme(&b[..col]) && is_uri_after_scheme(&b[col + 1..]))`.
-
-3. **Redundant `integer: bool` field on `SchemaKind::Number` alongside `SchemaKind::Integer`** — `crates/cordis-spec/src/schema/mod.rs:49–59`, `src/schema/builders.rs:141–143`, `src/eval/mod.rs:16, 371`, `src/eval/validate.rs:205`
-   - **Observation:** `SchemaType` provides no builder that sets `SchemaKind::Number { integer: true, .. }` (all integer schemas use `SchemaKind::Integer`), yet `NUM_INT` must be plumbed through compilation, `validate_leaf`, and `check_f64`.
-   - **Recommendation:** Keep wire compatibility if serialized schemas depend on it, or compile `Number { integer: true, .. }` without `multiple_of` into `CompiledNode::Integer` (or deprecate the field on the next wire-format revision).
-
-4. **API asymmetry between `SchemaType::one_of` and `SchemaKind::OneOf`** — `crates/cordis-spec/src/schema/builders.rs:179–181` vs `src/schema/mod.rs:127–130`
-   - **Observation:** `SchemaType::one_of` builds a string enum (`SchemaKind::String { one_of: Some(...) }`), while `SchemaKind::OneOf { variants }` (JSON Schema exclusive disjunction) has no builder method on `SchemaType`, forcing tests and callers to use `SchemaType::from(SchemaKind::OneOf { variants })`.
-   - **Recommendation:** Add `SchemaType::one_of_schemas` (or `exclusive_union`) so callers don't need raw `SchemaKind` construction.
-
-5. **Historical/overlapping tests in `crates/cordis-spec/tests/suite/schema.rs`** — `lines 1274`, `1956`, `3363–3607`
-   - **Observation:** Cache-soundness tests still carry comments referencing an older thread-local 64-slot `COMPILED_CACHE` (`CACHE_SLOTS (64)` at line 1956, `fingerprint-verified get_or_compile` at line 1274) even though caching was simplified to an inline `OnceLock<Box<CompiledSchema>>` on `SchemaType`. Additionally, `dependent_and_conditional_schema_defaults_revalidated_during_resolve` (lines 3363–3464) and `dependent_schemas_resolve_revalidates_outer_and_peer_constraints` (lines 3467–3607) test many of the same scenarios twice (strict parent rejection, typed catchall, outer field bounds, `dependent_required` trigger, peer `Not` conflict, reverse-order chain, union fallback).
-   - **Recommendation:** Consolidate the duplicate `dependent_schemas` assertions and update stale `COMPILED_CACHE` comments to reflect the inline `OnceLock` design.
+- **Resolved**: `is_uri` in `src/format.rs` now delegates to `is_scheme`; redundant `NUM_INT` and `SchemaKind::Number.integer` were removed; `SchemaType::one_of_schemas` was added alongside `SchemaMeta` and `ObjectAdditional::Strip`; stale `COMPILED_CACHE` comments in `tests/suite/schema.rs` were cleaned up; and `eval_union` uses precompiled tag/dependency indices with unified zero-copy resolution.
+- No active production bloat findings remain in `crates/cordis-spec/` (15 files, 9,146 lines).

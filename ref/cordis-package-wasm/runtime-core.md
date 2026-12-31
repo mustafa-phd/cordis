@@ -121,7 +121,7 @@ Central Wasmtime execution engine and instance lifecycle manager:
 ### `src/runtime/store/limits.rs` (240 lines)
 
 - **`HostHeapBudget`** & **`HostHeapReservation`**:
-  - Atomic byte-budget tracker bounding host-side allocations made *on behalf of* a guest (WASI HTTP headers/bodies, buffered streams, WASI stdout/stderr, pending queues).
+  - Atomic byte-budget tracker bounding host-side allocations made _on behalf of_ a guest (WASI HTTP headers/bodies, buffered streams, WASI stdout/stderr, pending queues).
   - `HostHeapReservation` is RAII: dropping a buffer or stream automatically returns its reserved bytes to the budget, preventing host OOM attacks via WASI resources.
 - **`WasmStoreLimiter`** (implements `wasmtime::ResourceLimiter`):
   - Enforces `max_memory_bytes`, `max_table_elements`, `max_instances`, `max_tables`, `max_memories`.

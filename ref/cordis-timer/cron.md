@@ -8,13 +8,14 @@ The `cron` module is a zero-dependency, WASM-compatible bitmask cron expression 
 
 ## 1. File Map & Internal Communication
 
-| File | Lines | Responsibility |
-| --- | --- | --- |
-| `src/cron/mod.rs` | 264 | Constants, bounded serde helpers (`de_bounded_string`, `de_bounded_vec`), `CronError`, `ExprText` inline/heap string, `CronMasks`, `CronFastPath`, `CronSchedule`, serde `Wire`, and calendar math primitives. |
-| `src/cron/parse.rs` | 359 | `CronSchedule::parse`, preset lookup, ASCII/Unicode field splitting, bitmask parsing (single, step, range, wrap-around, `L`/`LW`/`W`/`#`), impossible date rejection, and fast-path precomputation (`compute_uniform_period`, `uniform_recip`). |
-| `src/cron/next.rs` | 403 | `next_utc_secs_after`, `next_utc_millis_after`, DST-segmented stepping (`next_utc_secs_segmented`), `match_end_utc_secs` (for exclusion calendars), O(1) uniform/single-TOD/DOW-only fast paths, and full calendar day-mask synthesis (`day_mask_with_start`). |
+| File                | Lines | Responsibility                                                                                                                                                                                                                                                 |
+| ------------------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/cron/mod.rs`   | 264   | Constants, bounded serde helpers (`de_bounded_string`, `de_bounded_vec`), `CronError`, `ExprText` inline/heap string, `CronMasks`, `CronFastPath`, `CronSchedule`, serde `Wire`, and calendar math primitives.                                                 |
+| `src/cron/parse.rs` | 359   | `CronSchedule::parse`, preset lookup, ASCII/Unicode field splitting, bitmask parsing (single, step, range, wrap-around, `L`/`LW`/`W`/`#`), impossible date rejection, and fast-path precomputation (`compute_uniform_period`, `uniform_recip`).                |
+| `src/cron/next.rs`  | 403   | `next_utc_secs_after`, `next_utc_millis_after`, DST-segmented stepping (`next_utc_secs_segmented`), `match_end_utc_secs` (for exclusion calendars), O(1) uniform/single-TOD/DOW-only fast paths, and full calendar day-mask synthesis (`day_mask_with_start`). |
 
 **Communication flow**:
+
 - `src/lib.rs:55-58` re-exports `CronError`, `CronSchedule`, `MAX_CRON_EXPR_BYTES`, `MAX_CRON_FIELD_SEGMENTS`, `MAX_UTC_OFFSET_SECS`, `MIN_UTC_OFFSET_SECS`, and (under `cron-tz`) `MAX_TIMEZONE_BYTES` + `tz` types.
 - `crates/cordis-package-wasm/src/bridges/timer.rs` uses `CronSchedule` directly in WASM builds.
 - `src/calendar/eval.rs` calls `CronSchedule::match_end_utc_secs` and `next_utc_millis_after_cached` / `next_utc_millis_after`.
@@ -25,6 +26,7 @@ The `cron` module is a zero-dependency, WASM-compatible bitmask cron expression 
 ## 2. `crates/cordis-timer/src/cron/mod.rs`
 
 ### Constants (`lines 8-33`)
+
 - `SECS_PER_DAY = 86_400`, `MIN_UTC_OFFSET_SECS = -43_200` (-12h), `MAX_UTC_OFFSET_SECS = 50_400` (+14h).
 - `MAX_CRON_EXPR_BYTES = 1024`, `MAX_CRON_FIELD_SEGMENTS = 64`, `MAX_TIMEZONE_BYTES = 128` (`cron-tz`).
 - Bitflag constants for `CronFastPath::flags`:
@@ -38,6 +40,7 @@ The `cron` module is a zero-dependency, WASM-compatible bitmask cron expression 
 - Tables: `MAX_D: [u8; 12]` (max days per month, 29 for Feb), `CUM_DAYS: [[u16; 12]; 2]` (cumulative days before month `m` for non-leap and leap years).
 
 ### Shared Helpers (`lines 35-68, 243-264`)
+
 - `de_bounded_string::<MAX, T, D>` / `de_bounded_vec::<T, MAX, D>`: serde deserializers enforcing byte/element caps before allocating full buffers (capped initial `Vec::with_capacity(hint.min(64))`). Shared across `cron`, `tz`, `calendar`, and `define_string_error!`.
 - `check_utc_offset(off: i32) -> Result<i32, CronError>`: bounds check in `[-43_200, 50_400]`.
 - `div_euclid_pos(v, d)` (`line 244`): avoids signed Euclidean division branch on non-negative timestamps (`v >= 0` uses unsigned division).
@@ -45,6 +48,7 @@ The `cron` module is a zero-dependency, WASM-compatible bitmask cron expression 
 - `is_leap_year(y)` (`line 253`), `valid_days(dim)` (`line 257`, bitmask with bits `1..=dim` set), `days_in_month_leap(leap, m)` (`line 261`).
 
 ### Core Types (`lines 70-241`)
+
 - **`CronError`**: `define_string_error!(pub struct CronError;)`.
 - **`ExprText` (`lines 75-97`)**: Small-string optimization storing cron expressions `<= 30` bytes inline (`Inline(u8, [u8; 30])`) without heap allocation, spilling to `Heap(Box<str>)` for longer strings. Covers almost all standard 5/6-field expressions in zero heap allocations.
 - **`CronMasks` (`lines 103-111`)**:
@@ -94,6 +98,7 @@ The `cron` module is a zero-dependency, WASM-compatible bitmask cron expression 
 ## 4. `crates/cordis-timer/src/cron/next.rs`
 
 ### Helper Functions (`lines 19-74`)
+
 - `has_year` / `next_year`: bit-testing and `trailing_zeros` scan across `[u64; 3]` for `1970..=2099`.
 - `rot7(dw, first)` & `dow_days(first, valid, dw)`: rotates the 7-bit weekday mask by the month's first weekday and tiles it across 5 weeks (`r | r<<7 | r<<14 | r<<21 | r<<28`), shifted by 1 for 1-indexed days and masked by `valid`. Computes all matching weekday dates in a month in ~6 CPU instructions.
 - `next_bit(mask, from)`, `run_end_bit(mask, from, limit)` (uses `trailing_ones()` to jump over contiguous matching runs).

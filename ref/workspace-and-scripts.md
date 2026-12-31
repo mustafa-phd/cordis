@@ -8,12 +8,12 @@ Complete line-by-line reference documentation for the repository-root Rust works
 
 ### Repository Root & `scripts/` File Tree
 
-| Path | Lines | Role | Consumed / Invoked By |
-| --- | ---: | --- | --- |
-| `Cargo.toml` | 84 | Cargo workspace root: member glob, shared package metadata, workspace lints, dev/release profiles, and 41 centralized `[workspace.dependencies]` pins | Cargo (`cargo build`/`test`/`clippy`/`fmt`), all 13 `crates/*/Cargo.toml`, `.github/workflows/rust.yml`, `.github/workflows/release.yml`, `examples/scripts/verify-wasm-plugin.sh`, `package.json` |
-| `rustfmt.toml` | 11 | Workspace-wide `rustfmt` configuration (Edition 2024, 200-column max width, 2-space indent) | `cargo fmt --all`, `package.json` (`rust:fmt`, `rust:fmt:check`), `.github/workflows/rust.yml`, `lefthook.yml` |
-| `rust-toolchain.toml` | 5 | Pinned Rust toolchain (`1.100.1`), components (`rustfmt`, `clippy`), and WASM targets (`wasm32-unknown-unknown`, `wasm32-wasip2`) | `rustup` locally; parsed via `awk` in `.github/workflows/rust.yml` and `.github/workflows/build.yml` to install the exact matching toolchain in CI |
-| `scripts/rust-test-no-sleep.mjs` | 184 | Zero-dependency Node.js ESM static guardrail forbidding wall-clock `sleep()` calls in `crates/*/tests/**/*.rs` outside `#[tokio::test(start_paused = true)]` | `package.json` (`rust:test:no-sleep`), `lefthook.yml` (`pre-commit` hook `rust-test-no-sleep` on staged files), `.github/workflows/rust.yml` (`Enforce no wall-clock sleep in Rust tests`) |
+| Path                             | Lines | Role                                                                                                                                                         | Consumed / Invoked By                                                                                                                                                                              |
+| -------------------------------- | ----: | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Cargo.toml`                     |    85 | Cargo workspace root: member glob, shared package metadata, workspace lints, dev/release profiles, and 42 centralized `[workspace.dependencies]` pins        | Cargo (`cargo build`/`test`/`clippy`/`fmt`), all 13 `crates/*/Cargo.toml`, `.github/workflows/rust.yml`, `.github/workflows/release.yml`, `examples/scripts/verify-wasm-plugin.sh`, `package.json` |
+| `rustfmt.toml`                   |    11 | Workspace-wide `rustfmt` configuration (Edition 2024, 200-column max width, 2-space indent)                                                                  | `cargo fmt --all`, `package.json` (`rust:fmt`, `rust:fmt:check`), `.github/workflows/rust.yml`, `lefthook.yml`                                                                                     |
+| `rust-toolchain.toml`            |     5 | Pinned Rust toolchain (`1.100.1`), components (`rustfmt`, `clippy`), and WASM targets (`wasm32-unknown-unknown`, `wasm32-wasip2`)                            | `rustup` locally; parsed via `awk` in `.github/workflows/rust.yml` and `.github/workflows/build.yml` to install the exact matching toolchain in CI                                                 |
+| `scripts/rust-test-no-sleep.mjs` |   206 | Zero-dependency Node.js ESM static guardrail forbidding wall-clock `sleep()` calls in `crates/*/tests/**/*.rs` outside `#[tokio::test(start_paused = true)]` | `package.json` (`rust:test:no-sleep`), `lefthook.yml` (`pre-commit` hook `rust-test-no-sleep` on staged files), `.github/workflows/rust.yml` (`Enforce no wall-clock sleep in Rust tests`)         |
 
 ### Workspace Members (`members = ["crates/*"]`)
 
@@ -56,86 +56,90 @@ scripts/rust-test-no-sleep.mjs
 ### 2.1 `Cargo.toml` (Lines 1–84)
 
 #### Workspace Header & Shared Package Metadata (Lines 1–10)
+
 - **Lines 1–3 (`[workspace]`)**: `resolver = "3"` enables Rust 2024 MSRV-aware dependency resolution; `members = ["crates/*"]` discovers all 13 library/CLI crates while keeping `examples/*` and `crates/cordis-package-wasm/tests/e2e_guest` as standalone Cargo workspaces (so guest WASM builds do not pollute the host lockfile).
 - **Lines 5–10 (`[workspace.package]`)**: Pins `version = "0.1.0"`, `edition = "2024"`, `rust-version = "1.100.1"`, `license = "MIT"`, and `repository = "https://github.com/mustafa-phd/cordis"`. Inherited via `*.workspace = true` by all 13 member crates.
 
 #### Workspace Lints (Lines 12–17)
+
 - **Lines 12–14 (`[workspace.lints.rust]`)**:
   - `unsafe_code = "forbid"` — enforces memory safety across the entire host workspace (inherited by 12 of 13 crates; `cordis-package-sdk` opts out locally for `wit-bindgen` on `wasm32`).
   - `unreachable_pub = "warn"` — prevents accidental `pub` visibility on items inside private modules.
 - **Lines 16–17 (`[workspace.lints.clippy]`)**: `all = { level = "warn", priority = -1 }` enables the standard Clippy lint group at lower priority so individual crates can override specific lints if needed. CI enforces `-D warnings`.
 
 #### Profiles (Lines 19–32)
+
 - **Lines 19–26 (`[profile.dev.package.{cranelift-codegen,regalloc2,wasmtime}]`)**: Sets `opt-level = 2` on Wasmtime and its Cranelift compiler backend even in `dev` / `cargo test` builds. Without this, compiling WASM components in integration tests is ~10–20× slower.
 - **Lines 28–32 (`[profile.release]`)**:
   - `lto = "thin"` & `codegen-units = 1` — maximizes cross-crate inlining and binary size reduction without full-LTO compile times.
   - `overflow-checks = true` — retains integer overflow traps in release builds as a defense-in-depth hardening measure.
   - `panic = "unwind"` — preserves stack unwinding so Wasmtime/server fiber boundaries and tests can catch panics cleanly.
 
-#### `[workspace.dependencies]` Inventory & Exact Usage Map (Lines 34–83)
+#### `[workspace.dependencies]` Inventory & Exact Usage Map (Lines 34–84)
 
-All 41 entries are actively used by at least one member crate:
+All 42 entries are actively used by at least one member crate (`lexopt` and `strsim` were added for `cordis-cli`; `form_urlencoded` was removed):
 
-| Line | Crate | Pin & Features | Used By (Workspace Member & Section) |
-| ---: | --- | --- | --- |
-| 35 | `arc-swap` | `"1"` | `cordis-core` (deps), `cordis-fs` (non-wasm deps), `cordis-logger` (deps) |
-| 36 | `argon2` | `"0.5"`, `default-features = false`, `["alloc"]` | `cordis-cli` (non-wasm deps — v2 encrypted key KDF) |
-| 37 | `base64` | `"0.23"`, `default-features = false`, `["alloc"]` | `cordis-cli` (non-wasm deps), `cordis-http` (deps), `cordis-integrity` (deps), `cordis-ssr` (deps) |
-| 38 | `blake3` | `"1.8.9"`, `default-features = false` | `cordis-integrity` (deps) |
-| 39 | `brotli` | `"9"`, `default-features = false`, `["std"]` | `cordis-http` (non-wasm deps) |
-| 40 | `bytes` | `"1"` | `cordis-http` (deps), `cordis-server` (deps), `cordis-ssr` (deps) |
-| 41 | `cap-std` | `"3"` | `cordis-fs` (non-wasm deps), `cordis-integrity` (non-wasm deps) |
-| 42 | `chacha20poly1305` | `"0.10"`, `default-features = false`, `["alloc"]` | `cordis-cli` (non-wasm deps — XChaCha20-Poly1305 secret key encryption) |
-| 43 | `fast-glob` | `"1.1"` | `cordis-fs` (deps) |
-| 44 | `fips203` | `"0.5.0"`, `default-features = false`, `["ml-kem-768"]` | `cordis-integrity` (deps + non-wasm deps) |
-| 45 | `fips204` | `"0.5.2"`, `default-features = false`, `["ml-dsa-65"]` | `cordis-integrity` (deps + non-wasm deps) |
-| 46 | `flate2` | `"1.1"` | `cordis-http` (non-wasm deps) |
-| 47 | `form_urlencoded` | `"1.2"`, `default-features = false`, `["alloc"]` | `cordis-package-sdk` (deps) |
-| 48 | `futures-util` | `"0.3.34"`, `default-features = false`, `["std", "async-await"]` | `cordis-cli` (non-wasm deps), `cordis-core`, `cordis-fs`, `cordis-http`, `cordis-package-wasm` (non-wasm deps), `cordis-server`, `cordis-ssr`, `cordis-template` |
-| 49 | `getrandom` | `"0.4"` | `cordis-cli` (non-wasm deps), `cordis-http` (non-wasm deps), `cordis-ssr` (non-wasm/wasi deps) |
-| 50 | `httpdate` | `"1"` | `cordis-http` (deps), `cordis-server` (deps) |
-| 51 | `memchr` | `"2"` | `cordis-http` (deps), `cordis-ssr` (deps) |
-| 52 | `notify` | `"8"` | `cordis-fs` (non-wasm deps) |
-| 53 | `ntex` | `"4.13.2"`, `default-features = false` | `cordis-http` (non-wasm deps), `cordis-server` (non-wasm deps) |
-| 54 | `ntex-httparse` | `"2.5.1"` | `cordis-http` (non-wasm deps) |
-| 55 | `percent-encoding` | `"2"` | `cordis-fs` (deps), `cordis-http` (deps), `cordis-server` (deps) |
-| 56 | `postcard` | `"1.2.0"`, `default-features = false`, `["alloc"]` | `cordis-integrity`, `cordis-logger`, `cordis-package-wasm`, `cordis-ssr` (deps); `cordis-cli`, `cordis-core`, `cordis-package-sdk`, `cordis-spec`, `cordis-timer` (dev-deps) |
-| 57 | `rcgen` | `"0.14"`, `default-features = false`, `["aws_lc_rs", "pem"]` | `cordis-server` (non-wasm dev-deps) |
-| 58 | `rustix` | `"1.1"`, `default-features = false`, `["fs"]` | `cordis-fs` (unix deps), `cordis-integrity` (unix deps) |
-| 59 | `rustls` | `"0.23"`, `default-features = false`, `["aws-lc-rs", "std", "tls12"]` | `cordis-http` (non-wasm deps) |
-| 60 | `rustls-native-certs` | `"0.8"` | `cordis-http` (non-wasm deps) |
-| 61 | `saphyr-parser` | `"0.0.6"` | `cordis-cli` (non-wasm deps — YAML event parser) |
-| 62 | `serde` | `"1.0.230"`, `default-features = false`, `["alloc", "derive"]` | All 13 crates (deps) |
-| 63 | `serde_json` | `"1"`, `default-features = false`, `["alloc"]` | `cordis-cli` (non-wasm deps + dev-deps), `cordis-http`, `cordis-integrity` (deps + dev-deps), `cordis-logger` (deps + dev-deps), `cordis-package-sdk`, `cordis-server`, `cordis-ssr` (deps + dev-deps); `cordis-fs`, `cordis-package-wasm`, `cordis-template` (dev-deps) |
-| 64 | `serde_urlencoded` | `"0.7"` | `cordis-http` (deps), `cordis-server` (deps) |
-| 65 | `socket2` | `"0.6.7"`, `features = ["all"]` | `cordis-http` (non-wasm deps) |
-| 66 | `tokio` | `"1.54.2"` | `cordis-cli`, `cordis-core`, `cordis-fs`, `cordis-http`, `cordis-package-wasm`, `cordis-server`, `cordis-ssr`, `cordis-template`, `cordis-timer` (deps + dev-deps); `cordis-logger` (non-wasm dev-deps) |
-| 67 | `toml` | `"1.2"`, `default-features = false`, `["parse", "serde"]` | `cordis-cli` (non-wasm deps — Cargo.toml & Cargo.lock policy inspection) |
-| 68 | `url` | `"2.5"` | `cordis-cli` (non-wasm deps), `cordis-fs`, `cordis-http`, `cordis-package-wasm` (non-wasm deps), `cordis-server`; `cordis-template` (dev-deps) |
-| 69 | `webpki-roots` | `"1.0"` | `cordis-http` (non-wasm deps) |
-| 70–78 | `wasmtime` | `"51.0.2"`, `default-features = false`, `["cranelift", "component-model", "async", "runtime", "std", "pooling-allocator", "cache"]` | `cordis-package-wasm` (non-wasm deps) |
-| 79 | `wasmtime-wasi` | `"51.0.2"`, `default-features = false`, `["p2"]` | `cordis-package-wasm` (non-wasm deps) |
-| 80 | `wat` | `"1"` | `cordis-cli` (non-wasm dev-deps via `wat.workspace = true`), `cordis-package-wasm` (non-wasm dev-deps via `wat.workspace = true`) |
-| 81 | `wit-bindgen` | `"0.61.1"`, `default-features = false`, `["macros", "realloc"]` | `cordis-package-sdk` (wasm32 deps) |
-| 82 | `zeroize` | `"1.9"`, `default-features = false`, `["alloc", "serde"]` | `cordis-http`, `cordis-integrity`, `cordis-server` (deps) |
-| 83 | `zstd` | `"0.14.5"` | `cordis-http` (non-wasm deps) |
+|  Line | Crate                 | Pin & Features                                                                                                                      | Used By (Workspace Member & Section)                                                                                                                                                                                                                                     |
+| ----: | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+|    35 | `arc-swap`            | `"1"`                                                                                                                               | `cordis-core` (deps), `cordis-fs` (non-wasm deps), `cordis-logger` (deps)                                                                                                                                                                                                |
+|    36 | `argon2`              | `"0.5"`, `default-features = false`, `["alloc"]`                                                                                    | `cordis-cli` (non-wasm deps — v2 encrypted key KDF)                                                                                                                                                                                                                      |
+|    37 | `base64`              | `"0.23"`, `default-features = false`, `["alloc"]`                                                                                   | `cordis-cli` (non-wasm deps), `cordis-http` (deps), `cordis-integrity` (deps), `cordis-ssr` (deps)                                                                                                                                                                       |
+|    38 | `blake3`              | `"1.8.9"`, `default-features = false`                                                                                               | `cordis-integrity` (deps)                                                                                                                                                                                                                                                |
+|    39 | `brotli`              | `"9"`, `default-features = false`, `["std"]`                                                                                        | `cordis-http` (non-wasm deps)                                                                                                                                                                                                                                            |
+|    40 | `bytes`               | `"1"`                                                                                                                               | `cordis-http` (deps), `cordis-server` (deps), `cordis-ssr` (deps)                                                                                                                                                                                                        |
+|    41 | `cap-std`             | `"3"`                                                                                                                               | `cordis-fs` (non-wasm deps), `cordis-integrity` (non-wasm deps)                                                                                                                                                                                                          |
+|    42 | `chacha20poly1305`    | `"0.10"`, `default-features = false`, `["alloc"]`                                                                                   | `cordis-cli` (non-wasm deps — XChaCha20-Poly1305 secret key encryption)                                                                                                                                                                                                  |
+|    43 | `fast-glob`           | `"1.1"`                                                                                                                             | `cordis-fs` (deps)                                                                                                                                                                                                                                                       |
+|    44 | `fips203`             | `"0.5.0"`, `default-features = false`, `["ml-kem-768"]`                                                                             | `cordis-integrity` (deps + non-wasm deps)                                                                                                                                                                                                                                |
+|    45 | `fips204`             | `"0.5.2"`, `default-features = false`, `["ml-dsa-65"]`                                                                              | `cordis-integrity` (deps + non-wasm deps)                                                                                                                                                                                                                                |
+|    46 | `flate2`              | `"1.1"`                                                                                                                             | `cordis-http` (non-wasm deps)                                                                                                                                                                                                                                            |
+|    47 | `futures-util`        | `"0.3.34"`, `default-features = false`, `["std", "async-await"]`                                                                    | `cordis-cli` (non-wasm deps), `cordis-core`, `cordis-fs`, `cordis-http`, `cordis-package-wasm` (non-wasm deps), `cordis-server`, `cordis-ssr`, `cordis-template`                                                                                                         |
+|    48 | `getrandom`           | `"0.4"`                                                                                                                             | `cordis-cli` (non-wasm deps), `cordis-http` (non-wasm deps), `cordis-ssr` (non-wasm/wasi deps)                                                                                                                                                                           |
+|    49 | `httpdate`            | `"1"`                                                                                                                               | `cordis-http` (deps), `cordis-server` (deps)                                                                                                                                                                                                                             |
+|    50 | `lexopt`              | `"0.3"`                                                                                                                             | `cordis-cli` (non-wasm deps — CLI option parser)                                                                                                                                                                                                                         |
+|    51 | `memchr`              | `"2"`                                                                                                                               | `cordis-http` (deps), `cordis-ssr` (deps)                                                                                                                                                                                                                                |
+|    52 | `notify`              | `"8"`                                                                                                                               | `cordis-fs` (non-wasm deps)                                                                                                                                                                                                                                              |
+|    53 | `ntex`                | `"4.13.2"`, `default-features = false`                                                                                              | `cordis-http` (non-wasm deps), `cordis-server` (non-wasm deps)                                                                                                                                                                                                           |
+|    54 | `ntex-httparse`       | `"2.5.1"`                                                                                                                           | `cordis-http` (non-wasm deps)                                                                                                                                                                                                                                            |
+|    55 | `percent-encoding`    | `"2"`                                                                                                                               | `cordis-fs` (deps), `cordis-http` (deps), `cordis-server` (deps)                                                                                                                                                                                                         |
+|    56 | `postcard`            | `"1.2.0"`, `default-features = false`, `["alloc"]`                                                                                  | `cordis-integrity`, `cordis-logger`, `cordis-package-wasm`, `cordis-ssr` (deps); `cordis-cli`, `cordis-core`, `cordis-package-sdk`, `cordis-spec`, `cordis-timer` (dev-deps)                                                                                             |
+|    57 | `rcgen`               | `"0.14"`, `default-features = false`, `["aws_lc_rs", "pem"]`                                                                        | `cordis-server` (non-wasm dev-deps)                                                                                                                                                                                                                                      |
+|    58 | `rustix`              | `"1.1"`, `default-features = false`, `["fs"]`                                                                                       | `cordis-fs` (unix deps), `cordis-integrity` (unix deps)                                                                                                                                                                                                                  |
+|    59 | `rustls`              | `"0.23"`, `default-features = false`, `["aws-lc-rs", "std", "tls12"]`                                                               | `cordis-http` (non-wasm deps)                                                                                                                                                                                                                                            |
+|    60 | `rustls-native-certs` | `"0.8"`                                                                                                                             | `cordis-http` (non-wasm deps)                                                                                                                                                                                                                                            |
+|    61 | `saphyr-parser`       | `"0.0.6"`                                                                                                                           | `cordis-cli` (non-wasm deps — YAML event parser)                                                                                                                                                                                                                         |
+|    62 | `serde`               | `"1.0.230"`, `default-features = false`, `["alloc", "derive"]`                                                                      | All 13 crates (deps)                                                                                                                                                                                                                                                     |
+|    63 | `serde_json`          | `"1"`, `default-features = false`, `["alloc"]`                                                                                      | `cordis-cli` (non-wasm deps + dev-deps), `cordis-http`, `cordis-integrity` (deps + dev-deps), `cordis-logger` (deps + dev-deps), `cordis-package-sdk`, `cordis-server`, `cordis-ssr` (deps + dev-deps); `cordis-fs`, `cordis-package-wasm`, `cordis-template` (dev-deps) |
+|    64 | `serde_urlencoded`    | `"0.7"`                                                                                                                             | `cordis-http` (deps), `cordis-server` (deps)                                                                                                                                                                                                                             |
+|    65 | `socket2`             | `"0.6.7"`, `features = ["all"]`                                                                                                     | `cordis-http` (non-wasm deps)                                                                                                                                                                                                                                            |
+|    66 | `strsim`              | `"0.11"`                                                                                                                            | `cordis-cli` (non-wasm deps — Levenshtein command/flag suggestions)                                                                                                                                                                                                      |
+|    67 | `tokio`               | `"1.54.2"`                                                                                                                          | `cordis-cli`, `cordis-core`, `cordis-fs`, `cordis-http`, `cordis-package-wasm`, `cordis-server`, `cordis-ssr`, `cordis-template`, `cordis-timer` (deps + dev-deps); `cordis-logger` (non-wasm dev-deps)                                                                  |
+|    67 | `toml`                | `"1.2"`, `default-features = false`, `["parse", "serde"]`                                                                           | `cordis-cli` (non-wasm deps — Cargo.toml & Cargo.lock policy inspection)                                                                                                                                                                                                 |
+|    68 | `url`                 | `"2.5"`                                                                                                                             | `cordis-cli` (non-wasm deps), `cordis-fs`, `cordis-http`, `cordis-package-wasm` (non-wasm deps), `cordis-server`; `cordis-template` (dev-deps)                                                                                                                           |
+|    69 | `webpki-roots`        | `"1.0"`                                                                                                                             | `cordis-http` (non-wasm deps)                                                                                                                                                                                                                                            |
+| 70–78 | `wasmtime`            | `"51.0.2"`, `default-features = false`, `["cranelift", "component-model", "async", "runtime", "std", "pooling-allocator", "cache"]` | `cordis-package-wasm` (non-wasm deps)                                                                                                                                                                                                                                    |
+|    79 | `wasmtime-wasi`       | `"51.0.2"`, `default-features = false`, `["p2"]`                                                                                    | `cordis-package-wasm` (non-wasm deps)                                                                                                                                                                                                                                    |
+|    80 | `wat`                 | `"1"`                                                                                                                               | `cordis-cli` (non-wasm dev-deps via `wat.workspace = true`), `cordis-package-wasm` (non-wasm dev-deps via `wat.workspace = true`)                                                                                                                                        |
+|    81 | `wit-bindgen`         | `"0.61.1"`, `default-features = false`, `["macros", "realloc"]`                                                                     | `cordis-package-sdk` (wasm32 deps)                                                                                                                                                                                                                                       |
+|    82 | `zeroize`             | `"1.9"`, `default-features = false`, `["alloc", "serde"]`                                                                           | `cordis-http`, `cordis-integrity`, `cordis-server` (deps)                                                                                                                                                                                                                |
+|    83 | `zstd`                | `"0.14.5"`                                                                                                                          | `cordis-http` (non-wasm deps)                                                                                                                                                                                                                                            |
 
 ---
 
 ### 2.2 `rustfmt.toml` (Lines 1–11)
 
-| Line | Setting | Rationale |
-| ---: | --- | --- |
-| 1 | `edition = "2024"` | Matches `[workspace.package].edition` so `rustfmt` parses Rust 2024 syntax (`let`-chains, `gen`, etc.). |
-| 2 | `style_edition = "2024"` | Applies Rust 2024 formatting rules (consistent import sorting, etc.). |
-| 3 | `newline_style = "Unix"` | Enforces LF line endings across all OSes, matching `.oxfmtrc.json`. |
-| 4 | `max_width = 200` | Wide line budget to keep compact Rust expressions and match arms on single lines. |
-| 5 | `tab_spaces = 2` | Compact 2-space indentation matching the JS/TS/YAML style in `.oxfmtrc.json`. |
-| 6 | `use_small_heuristics = "Max"` | Allows single-line structs, chains, and function calls up to `max_width`. |
-| 7 | `fn_params_layout = "Compressed"` | Packs multiple function parameters per line instead of one-per-line vertical expansion. |
-| 8 | `use_field_init_shorthand = true` | Rewrites `foo: foo` to `foo` in struct literals. |
-| 9 | `use_try_shorthand = true` | Rewrites `try!(expr)` to `expr?`. |
-| 10 | `short_array_element_width_threshold = 200` | Allows array literals up to 200 chars to use compact horizontal layout. |
+| Line | Setting                                     | Rationale                                                                                               |
+| ---: | ------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+|    1 | `edition = "2024"`                          | Matches `[workspace.package].edition` so `rustfmt` parses Rust 2024 syntax (`let`-chains, `gen`, etc.). |
+|    2 | `style_edition = "2024"`                    | Applies Rust 2024 formatting rules (consistent import sorting, etc.).                                   |
+|    3 | `newline_style = "Unix"`                    | Enforces LF line endings across all OSes, matching `.oxfmtrc.json`.                                     |
+|    4 | `max_width = 200`                           | Wide line budget to keep compact Rust expressions and match arms on single lines.                       |
+|    5 | `tab_spaces = 2`                            | Compact 2-space indentation matching the JS/TS/YAML style in `.oxfmtrc.json`.                           |
+|    6 | `use_small_heuristics = "Max"`              | Allows single-line structs, chains, and function calls up to `max_width`.                               |
+|    7 | `fn_params_layout = "Compressed"`           | Packs multiple function parameters per line instead of one-per-line vertical expansion.                 |
+|    8 | `use_field_init_shorthand = true`           | Rewrites `foo: foo` to `foo` in struct literals.                                                        |
+|    9 | `use_try_shorthand = true`                  | Rewrites `try!(expr)` to `expr?`.                                                                       |
+|   10 | `short_array_element_width_threshold = 200` | Allows array literals up to 200 chars to use compact horizontal layout.                                 |
 
 ---
 
@@ -148,55 +152,42 @@ All 41 entries are actively used by at least one member crate:
 
 ---
 
-### 2.4 `scripts/rust-test-no-sleep.mjs` (Lines 1–184)
+### 2.4 `scripts/rust-test-no-sleep.mjs` (Lines 1–206)
 
-#### Imports & File Discovery (Lines 1–30)
+#### Imports & File Discovery (Lines 1–43)
+
 - **Lines 1–2**: Imports only `node:fs` and `node:path` (zero npm dependencies, runs cleanly under bare `node`).
 - **`collectRsFiles(dir, out)` (Lines 4–14)**: Recursively walks `dir`, appending normalized forward-slash paths (`split(path.sep).join('/')`) for every regular file ending in `.rs`. Returns early if `dir` does not exist.
 - **`collectDefaultTestFiles()` (Lines 16–25)**: Iterates direct subdirectories of `crates/`, calls `collectRsFiles(crates/<crate>/tests, files)` for each, deduplicates via `Set`, and returns a deterministically sorted array.
-- **CLI Argument Handling (Lines 27–29)**:
-  - Strips a leading `--` separator if passed (e.g., via `yarn rust:test:no-sleep -- file.rs`).
-  - If arguments are provided (such as `lefthook.yml`'s `{staged_files}`), filters to paths where `fs.existsSync(f)` is true; otherwise scans all default test files.
+- **`collectArgFiles(args)` (Lines 27–39)**: Uses `fs.statSync(target)` on each CLI argument; recurses with `collectRsFiles` if a directory is passed, or includes regular files directly.
+- **CLI Argument Handling (Lines 41–43)**: Strips a leading `--` separator if passed (e.g., via `yarn rust:test:no-sleep -- file.rs`) and delegates to `collectArgFiles` or `collectDefaultTestFiles`.
 
-#### Rust Source Stripper `stripRust(src)` (Lines 31–116)
+#### Rust Source Stripper `stripRust(src)` (Lines 45–138)
+
 Replaces all comments and string/char literals with spaces while preserving `\n` characters so line indices in `codeLines` match `rawLines` 1-to-1:
-- **Line comments (`//...`, Lines 38–42)**: Replaces characters up to `\n` with spaces.
-- **Nested block comments (`/* ... */`, Lines 43–60)**: Tracks `depth` to handle Rust's nested block comments (`/* /* */ */`), preserving `\n`.
-- **Raw / byte-raw / C-raw strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`, Lines 61–77)**: Checks that the prefix is not preceded by a word character (`!/\w/.test(src[i - 1])`), matches `/^(?:b|c)?r(#*)"/` on `src.slice(i, i + 16)`, and scans until the closing `"` + matching `#` count while preserving newlines.
-- **Normal / byte / C string literals (`"..."`, Lines 78–93)**: Handles backslash escapes (`\"`, `\\`, line-continuation `\\\n`) and replaces interior characters with spaces while preserving newlines.
-- **Char literals (`'a'`, `'\n'`, `'\x7f'`, `'\u{...}'`, Lines 94–110)**: Uses constant `Q = "'"` (line 31). Distinguishes escaped char literals (`'\...'`) and single-char literals (`'x'`) from Rust lifetimes (`'a`, `'static`) so lifetimes are left untouched as code tokens.
 
-#### Main Scan Loop & Scope Tracking (Lines 118–183)
-- **State per file (Lines 120–128)**: Splits `raw` and `stripRust(raw)` on `/\r?\n/`. Tracks:
-  - `braceDepth` — current `{`/`}` nesting level.
-  - `pendingPaused` / `pendingDepth` — set when `#[tokio::test(...)]` is parsed; records whether `start_paused = true` appeared and the `braceDepth` at attribute close.
-  - `pausedDepth` — active brace depth of the enclosing paused `tokio::test` function body (`-1` when outside).
-  - `attr` / `attrDepth` — accumulates multi-line `#[...]` attributes (handling nested brackets like `#[cfg_attr(..., ...)]`).
-- **Attribute & Brace State Machine (Lines 132–167)**:
-  - On closing `]` (`attrDepth === 0`, lines 140–148): if `attr` matches `/^#\[\s*(?:::)?tokio::test\b/`, sets `pendingPaused = /\bstart_paused\s*=\s*true\b/.test(attr)` and `pendingDepth = braceDepth`. If it matches `/^#\[\s*(?:core::prelude::v1::)?test\b/`, clears `pendingPaused`.
-  - On `{` (lines 156–162): if `pendingPaused && braceDepth === pendingDepth`, activates `pausedDepth = braceDepth` and `pausedOnLine = true` before incrementing `braceDepth`.
-  - On `}` (lines 163–166): decrements `braceDepth` (clamped at 0); if `braceDepth <= pausedDepth`, exits paused scope (`pausedDepth = -1`).
-- **Violation Detection (Lines 168–173)**:
-  - Matches `/(?<![\w.])sleep\s*\(/` (catches `sleep(...)`, `time::sleep(...)`, `tokio::time::sleep(...)`, `std::thread::sleep(...)`, while ignoring method calls like `foo.sleep(...)` and identifier suffixes like `nosleep(...)`), excluding function declarations (`!/\bfn\s+sleep\s*\(/`).
-  - Checks `isThreadSleep = /\bthread::sleep\s*\(/.test(line)`: OS thread sleeps are **always** forbidden even inside a paused `tokio::test` because `tokio::time::pause()` does not pause `std::thread::sleep`.
-  - Any other `sleep(` outside a paused `tokio::test` (`!pausedOnLine`) is recorded in `bad` as `${file}:${idx + 1}: ${rawLines[idx].trim()}`.
-- **Exit Behavior (Lines 177–183)**: Prints all violations to `stderr` with remediation guidance and exits with code `1` if `bad.length > 0`, otherwise exits `0`.
+- **Line comments (`//...`, Lines 52–56)**: Replaces characters up to `\n` with spaces.
+- **Nested block comments (`/* ... */`, Lines 57–74)**: Tracks `depth` to handle Rust's nested block comments (`/* /* */ */`), preserving `\n`.
+- **Raw / byte-raw / C-raw strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`, Lines 75–99)**: Checks that the prefix is not preceded by a word character (`!/\w/.test(src[i - 1])`), scans arbitrary `#` counts in a zero-alloc `while (src[k] === '#')` loop, and scans until the closing `"` + matching `#` count while preserving newlines.
+- **Normal / byte / C string literals (`"..."`, Lines 100–115)**: Handles backslash escapes (`\"`, `\\`, line-continuation `\\\n`) and replaces interior characters with spaces while preserving newlines.
+- **Char literals (`'a'`, `'\n'`, `'\''`, `'\x7f'`, `'\u{...}'`, Lines 116–131)**: Uses constant `Q = "'"` (line 45). For escaped char literals (`n === '\\'`), searches for the closing quote starting at `i + 3` (`src.indexOf(Q, i + 3)`) so `'\''` and `b'\''` are stripped cleanly while Rust lifetimes (`'a`, `'static`) remain untouched.
+
+#### Main Scan Loop & Scope Tracking (Lines 140–205)
+
+- **State per file (Lines 141–150)**: Splits `raw` and `stripRust(raw)` on `/\r?\n/`. Tracks `braceDepth`, `pendingPaused`, `pendingDepth`, `pausedDepth`, `attr`, and `attrDepth`.
+- **Attribute & Brace State Machine (Lines 154–189)**:
+  - On closing `]` (`attrDepth === 0`, lines 162–170): if `attr` matches `/^#\[\s*(?:::)?tokio::test\b/`, sets `pendingPaused = /\bstart_paused\s*=\s*true\b/.test(attr)` and `pendingDepth = braceDepth`. If it matches `/^#\[\s*(?:core::prelude::v1::)?test\b/`, clears `pendingPaused`.
+  - On `{` (lines 178–184): if `pendingPaused && braceDepth === pendingDepth`, activates `pausedDepth = braceDepth` and `pausedOnLine = true` before incrementing `braceDepth`.
+  - On `}` (lines 185–188): decrements `braceDepth` (clamped at 0); if `braceDepth <= pausedDepth`, exits paused scope (`pausedDepth = -1`).
+- **Violation Detection (Lines 190–195)**:
+  - Matches `/(?<![\w.])sleep\s*\(/` (excluding `fn sleep(`), always rejecting `thread::sleep(` and rejecting any other `sleep(` outside a paused `tokio::test` (`!pausedOnLine`).
+- **Exit Behavior (Lines 199–205)**: Prints all violations to `stderr` with remediation guidance and exits with code `1` if `bad.length > 0`, otherwise exits `0`.
 
 ---
 
 ## Part 3 — Exaggerated / Redundant Code Findings
 
-1. **`scripts/rust-test-no-sleep.mjs:29` — Missing `isFile()` guard on CLI arguments**
-   - **Finding**: `cliArgs.filter((f) => fs.existsSync(f))` accepts directories as well as files. If a caller passes a directory path (e.g., `node scripts/rust-test-no-sleep.mjs crates/cordis-cli/tests`), line 120 calls `fs.readFileSync(file, 'utf8')` and crashes with `EISDIR`.
-   - **Recommendation**: Check `fs.statSync(f)` — if a CLI arg is a directory, recurse with `collectRsFiles(f, files)`; otherwise include only regular files.
+All three `scripts/rust-test-no-sleep.mjs` findings from the initial audit have been resolved on `main`:
 
-2. **`scripts/rust-test-no-sleep.mjs:64–66` — Redundant slice + regex match and 13-hash raw-string cap**
-   - **Finding**: `src.slice(i, i + 16)` is sliced and matched twice (once in the `if` condition via `.test()` on line 64, and again on line 66 via `.match()`), and slicing 16 characters silently fails to recognize raw strings with more than 13 `#` delimiters (`br##############"`).
-   - **Recommendation**: Scan `#` characters in a simple `while` loop from `i` (after optional `b`/`c` + `r`) to support arbitrary `#` counts in a single pass with zero temporary substring allocations.
-
-3. **`scripts/rust-test-no-sleep.mjs:94–107` — Byte-char literal (`b'a'`, `b'\n'`) handling**
-   - **Finding**: While `b'a'` works accidentally because `b` is copied to `out` and `'a'` is replaced with 3 spaces, an unescaped double quote inside a byte-char literal (`b'"'`) is handled correctly, whereas `'\''` (escaped single quote) is handled by `src.indexOf(Q, i + 2)` on line 96 — which works for `'\''` because `i + 2` is the `'` itself (`end === i + 2`), leaving the actual closing `'` unconsumed and causing `stripRust` to treat the rest of the line as a char literal or unmatched quote!
-   - **Recommendation**: When `n === '\\'`, scan past `i + 2` (or handle `src[i + 2] === Q` by searching from `i + 3`) so `'\''` and `b'\''` are stripped cleanly.
-
-4. **`Cargo.toml:62–63` vs `crates/cordis-cli/Cargo.toml:90` — Asymmetric `serde_json` feature declaration**
-   - **Finding**: Root `Cargo.toml:63` pins `serde_json = { version = "1", default-features = false, features = ["alloc"] }`, and `crates/cordis-cli/Cargo.toml:61` adds `features = ["std"]` for non-wasm targets, while `crates/cordis-cli/Cargo.toml:90` re-declares `serde_json = { workspace = true }` under `[dev-dependencies]` (redundant when `json` is in default features, though needed for `--no-default-features` tests). Documenting this intent inline avoids confusion when auditing feature unification.
+- **Resolved**: Added `collectArgFiles` with `fs.statSync` directory recursion, replaced the 16-char raw-string slice/regex with a zero-alloc `while` loop supporting arbitrary `#` counts, and fixed escaped single-quote char literals (`'\''` / `b'\''`) by scanning from `i + 3`.
+- **Note on `Cargo.toml` vs `crates/cordis-cli/Cargo.toml`**: `crates/cordis-cli/Cargo.toml` intentionally lists `serde_json` in both `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]` (optional via `json`) and `[dev-dependencies]` so `--no-default-features` tests can still parse `env_expansion_parity.json`.

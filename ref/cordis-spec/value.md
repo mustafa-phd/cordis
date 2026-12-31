@@ -22,10 +22,12 @@ crates/cordis-spec/src/value/
 ### `crates/cordis-spec/src/value/mod.rs`
 
 #### Imports (1–8)
+
 - Internal: `object::{ConfigObject, wymix, I64_MIN_F64, SerdeGuard, SlotTable, f64_as_exact_i64, guarded, hash_seed, hash_str_with_seed, unique_hash_seed}`, `crate::schema::MAX_SCHEMA_DEPTH`.
 - External/Std: `serde::{Deserialize, Serialize}`, `std::cmp::Ordering`.
 
 #### Types & Core Methods (10–100)
+
 - **`impl PartialEq for ConfigValue` (10–14):** Delegates to `deep_equal(self, other)` so `Int(42) == Float(42.0)`, `Int(0) == Float(-0.0)`, `Float(NaN) == Float(NaN)`, and objects compare order-independently.
 - **`pub enum PathSegment` (15–19):** `Key(String) | Index(usize)`. Used by `ConfigValue::get_path`, `eval/mod.rs` (`RawError`, `push_path`), and `cordis-cli` (`config`, `include`, `commands` diffing).
 - **`pub enum ConfigValue` (20–29):** `Null`, `Bool(bool)`, `Int(i64)`, `Float(f64)`, `String(String)`, `Array(#[serde(with = "guarded")] Vec<ConfigValue>)`, `Object(ConfigObject)`.
@@ -46,6 +48,7 @@ crates/cordis-spec/src/value/
 - **`impl_from_cv!` macro (95–100):** Implements `From<T> for ConfigValue` for `bool`, `i64`, `f64`, `String`, `&str`, `Vec<ConfigValue>`, and `ConfigObject`.
 
 #### Exact Numeric Comparison, Deep Equality & Hashing (101–242)
+
 - **`pub fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering>` (101–108):**
   - Used by `eq_flat` (146), `eval/mod.rs:297` (`check_f64`), and `cordis-template/src/eval/expr/val.rs:6`.
   - **Rationale:** Naive `i as f64` loses precision for `|i| > 2^53`. `I64_MIN_F64` (`-2^63`) and `-I64_MIN_F64` (`+2^63`) are exact in IEEE-754 `f64`. Any finite `f` in `[-2^63, 2^63)` truncates losslessly to `f as i64`, so comparing `i` to `f as i64` and breaking ties with `0.0.partial_cmp(&(f - (f as i64) as f64))` is 100% exact across the entire `i64` + `f64` domain.
@@ -65,6 +68,7 @@ crates/cordis-spec/src/value/
 ### `crates/cordis-spec/src/value/object.rs`
 
 #### Imports & Constants (1–9)
+
 - Imports: `super::{ConfigValue, eq_loop, eq_objects}`, `crate::schema::{MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES}`, `serde::{Deserialize, Serialize}`, `std::{cell::Cell, ops::Deref, slice, sync::Arc}`.
 - Constants:
   - `OBJECT_INDEX_THRESHOLD = 8`: Objects with `<= 8` entries use linear scan (cache-friendly, zero index allocation); `> 8` entries maintain an open-addressing `SlotTable`.
@@ -74,6 +78,7 @@ crates/cordis-spec/src/value/
   - `pub(crate) const I64_MIN_F64: f64 = i64::MIN as f64;` (`-2^63`).
 
 #### Numeric & Wyhash Primitives (10–59)
+
 - **`f64_as_exact_i64(f: f64) -> Option<i64>` (10–13):** Returns `Some(f as i64)` iff `f` is finite, in `[-2^63, 2^63)`, and has zero fractional part. Note `-0.0 as i64 == 0` and `0 as f64 == -0.0`, so `-0.0` maps to `Some(0)`.
 - **`wymix(a: u64, b: u64) -> u64` (14–18):** 128-bit multiply-xorshift mixing primitive (`(lo) ^ (hi)`).
 - **`HASH_SEED` (19), `init_hash_seed` (20–26), `hash_seed` (27–31), `unique_hash_seed` (32–34):**
@@ -83,6 +88,7 @@ crates/cordis-spec/src/value/
   - Inline fast path for strings `<= 16` bytes (handles `8..=16`, `4..=7`, `1..=3`, and `0` bytes using `first_chunk`/`last_chunk` without unsafe code) and `#[cold]` 16-byte chunked fold for strings `> 16` bytes.
 
 #### `SlotTable` (60–156)
+
 - `pub(crate) struct SlotTable(pub(super) Box<[u32]>);` — compact power-of-two open-addressing linear-probing table storing `(tag << 24) | idx` per slot.
 - `with_capacity(entries)` (63–65): Sizes to `ceil(entries * 10 / 7).max(8).next_power_of_two()` (~70% max load factor).
 - `set_slot(pos, hash, idx)` (66–69): Encodes top 7 bits of `hash` (`hash >> 57`) into `SLOT_TAG_MASK` and `idx` into `SLOT_IDX_MASK`.
@@ -92,6 +98,7 @@ crates/cordis-spec/src/value/
 - `remove_slot(rem_pos, hash_at)` (121–134): Backward-shift deletion—shifts subsequent entries in the probe chain back into `hole` whenever their circular distance from `ideal` decreases, avoiding tombstones and maintaining O(1) lookup/remove under heavy churn.
 
 #### `SerdeGuard` & `guarded` Module (157–188)
+
 - `thread_local! { static SERDE_STATE: Cell<(usize, usize, usize)> }` (157): Tracks `(depth, active_schema_frames, total_schema_nodes)` per thread.
 - `SerdeGuard(bool)` (158–179): RAII guard (`false` = nesting depth counter for `ConfigValue`/`SchemaKind` containers, `true` = schema node counter for `SchemaType::deserialize`).
   - `enter(node, err)` fails closed with `MAX_SCHEMA_NODES` (4,096) or `MAX_SCHEMA_DEPTH` (128), or `"serde guard state unavailable"` if TLS is already torn down.
@@ -99,6 +106,7 @@ crates/cordis-spec/src/value/
 - `mod guarded` (180–188): Serde `#[serde(with = "guarded")]` adapter wrapping `serialize`/`deserialize` in `SerdeGuard::enter(false, ...)`.
 
 #### `ConfigObject` (189–350)
+
 - `struct ObjectData(Vec<(String, ConfigValue)>, SlotTable)` (189–190) and `pub struct ConfigObject(Option<Arc<ObjectData>>)` (195–196).
   - **Why `Option<Arc<ObjectData>>`:** Empty objects are zero-allocation (`None`, 8 bytes); clones are O(1) refcount bumps with Copy-On-Write (`Arc::make_mut` in `data_mut`, lines 233–235).
 - `new` (198–200), `with_capacity` (201–203), `as_slice` (204–207), `pos_slot` (208–216), `pos` (217–220), `get` (221–224), `contains_key` (225–228), `ptr_eq` (229–232), `data_mut` (233–235), `from_deduped` (236–244), `get_mut` (245–248).

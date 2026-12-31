@@ -1,6 +1,7 @@
 # `cordis-logger::format` — Line-by-Line Reference Documentation
 
 > Files covered:
+>
 > - `crates/cordis-logger/src/format/mod.rs` (290 lines)
 > - `crates/cordis-logger/src/format/pretty.rs` (305 lines)
 > - `crates/cordis-logger/src/format/json.rs` (215 lines, `#[cfg(feature = "json")]`)

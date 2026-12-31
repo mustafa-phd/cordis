@@ -5,8 +5,8 @@
   name: ./build/cordis_example_wasm_plugin_ts.wasm
   source: .
   profile: polyglot
-  build: ["npm", "run", "build"]
-  watch_extensions: ["ts", "mts", "cts", "wit"]
+  build: ['npm', 'run', 'build']
+  watch_extensions: ['ts', 'mts', 'cts', 'wit']
   allowed_provides: [example]
   allowed_events: [lifecycle:disposed]
   config:
