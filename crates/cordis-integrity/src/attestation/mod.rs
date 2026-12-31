@@ -337,7 +337,7 @@ fn validate_standard_base64(input: &str, max_decoded: usize, limit_kind: &'stati
   Ok(decoded_len)
 }
 
-fn verify_typed_attestation_with_payload<P: InTotoPredicate + serde::de::DeserializeOwned>(
+fn verify_typed_attestation_with_payload<P: InTotoPredicate + de::DeserializeOwned>(
   envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64, subject_name: Option<&str>, artifact_bytes: &[u8],
   verify_policy: impl FnOnce(&P) -> Result<(), IntegrityError>,
 ) -> Result<(Blake3Hash, Vec<u8>, InTotoStatement<P>), IntegrityError> {

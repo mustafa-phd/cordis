@@ -81,12 +81,7 @@ pub fn validate_http_headers(headers: &[(String, String)]) -> Result<(), &'stati
 
 #[inline]
 fn find_percent(b: &[u8]) -> Option<usize> {
-  let (chunks, rem) = b.as_chunks::<8>();
-  chunks
-    .iter()
-    .enumerate()
-    .find_map(|(ci, c)| crate::ascii::has_byte_swar(u64::from_ne_bytes(*c), b'%').then(|| c.iter().position(|&x| x == b'%').map(|j| ci * 8 + j)).flatten())
-    .or_else(|| rem.iter().position(|&c| c == b'%').map(|j| chunks.len() * 8 + j))
+  crate::ascii::find_byte_swar(b, b'%')
 }
 #[cold]
 #[inline(never)]

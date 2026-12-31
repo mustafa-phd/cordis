@@ -85,7 +85,7 @@ pub mod unix_socket;
 pub mod wire;
 #[cfg(feature = "c2sp")]
 pub mod witness;
-pub use ascii::{has_byte_swar, has_byte_swar_mask, has_zero_byte, parse_ascii_u64};
+pub use ascii::{find_byte_swar, has_byte_swar, has_byte_swar_mask, has_zero_byte, parse_ascii_u64};
 #[cfg(feature = "attestation")]
 pub use attestation::*;
 pub use codec::{
@@ -133,6 +133,16 @@ pub const fn civil_from_days(z: i64) -> (i64, u8, u8) {
   let mp = (5 * doy + 2) / 153;
   let (d, m) = ((doy - (153 * mp + 2) / 5 + 1) as u8, (if mp < 10 { mp + 3 } else { mp - 9 }) as u8);
   (yoe as i64 + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+pub const fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+  let y = y - if m <= 2 { 1 } else { 0 };
+  let era = if y >= 0 { y } else { y - 399 } / 400;
+  let yoe = (y - era * 400) as u64;
+  let m = m as u64;
+  let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as u64 - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  era * 146_097 + doe as i64 - 719_468
 }
 
 #[cfg(feature = "std")]

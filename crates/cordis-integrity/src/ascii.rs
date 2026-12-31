@@ -17,6 +17,15 @@ pub const fn has_byte_swar(w: u64, byte: u8) -> bool {
   has_byte_swar_mask(w, byte) != 0
 }
 #[inline]
+pub fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
+  let (chunks, rem) = haystack.as_chunks::<8>();
+  chunks
+    .iter()
+    .enumerate()
+    .find_map(|(ci, c)| has_byte_swar(u64::from_ne_bytes(*c), needle).then(|| c.iter().position(|&x| x == needle).map(|j| ci * 8 + j)).flatten())
+    .or_else(|| rem.iter().position(|&c| c == needle).map(|j| chunks.len() * 8 + j))
+}
+#[inline]
 pub fn parse_ascii_u64(b: &[u8]) -> Option<u64> {
   b.first().filter(|&&c| c.wrapping_sub(b'0') <= 9)?;
   b.iter().try_fold(0u64, |acc, &c| {

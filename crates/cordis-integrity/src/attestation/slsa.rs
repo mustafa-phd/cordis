@@ -45,16 +45,6 @@ fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
   Some(val)
 }
 
-const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-  let y = year - if month <= 2 { 1 } else { 0 };
-  let era = if y >= 0 { y } else { y - 399 } / 400;
-  let yoe = (y - era * 400) as u64;
-  let m = month as u64;
-  let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as u64 - 1;
-  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  era * 146_097 + doe as i64 - 719_468
-}
-
 pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<i64> {
   let b = ts.as_bytes();
   if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') || b[13] != b':' || b[16] != b':' {
@@ -105,7 +95,7 @@ pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<i64> {
     }
     _ => return None,
   };
-  let local_secs = days_from_civil(i64::from(year), month, day) * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
+  let local_secs = crate::days_from_civil(i64::from(year), month, day) * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
   Some(local_secs - offset_secs)
 }
 

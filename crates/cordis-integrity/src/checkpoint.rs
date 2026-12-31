@@ -12,6 +12,7 @@ use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof};
 use crate::pqc::ML_DSA_65_SIGNATURE_LEN;
 use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, SignedEnvelope, current_unix_secs, sign_bytes};
 use crate::trust_store::{KeyRoles, MAX_C2SP_SIGNER_NAME_BYTES, TrustStore, validate_c2sp_signer_name};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize, de};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -30,7 +31,6 @@ const C2SP_KEY_HASH_LEN: usize = 4;
 mod c2sp_wire {
   use super::*;
   use crate::pqc::ML_DSA_65_SIGNATURE_LEN;
-  use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
   pub(super) const C2SP_SIG_PREFIX: &str = "\u{2014} ";
   pub(super) const WITNESS_TIMESTAMP_LEN: usize = 8;
   pub(super) const C2SP_COSIG_PAYLOAD_LEN: usize = C2SP_KEY_HASH_LEN + WITNESS_TIMESTAMP_LEN + ML_DSA_65_SIGNATURE_LEN;
@@ -219,13 +219,8 @@ pub(crate) fn validate_c2sp_origin(origin: &str) -> Result<(), IntegrityError> {
     .ok_or_else(|| ser_err("C2SP checkpoint origin must not contain NUL, control characters, or line/paragraph separators"))
 }
 fn encode_b64_32_arr(bytes: &[u8; 32]) -> [u8; 44] {
-  const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  let (mut out, (chunks, rem)) = ([0u8; 44], bytes.as_chunks::<3>());
-  out.as_chunks_mut::<4>().0.iter_mut().zip(chunks).for_each(|(dst, &[a, b, c])| {
-    let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
-    *dst = [A[((n >> 18) & 63) as usize], A[((n >> 12) & 63) as usize], A[((n >> 6) & 63) as usize], A[(n & 63) as usize]];
-  });
-  (out[40], out[41], out[42], out[43]) = (A[(rem[0] >> 2) as usize], A[(((rem[0] & 3) << 4) | (rem[1] >> 4)) as usize], A[((rem[1] & 15) << 2) as usize], b'=');
+  let mut out = [0u8; 44];
+  let _ = BASE64_STANDARD.encode_slice(bytes, &mut out);
   out
 }
 #[derive(Serialize, Deserialize)]
