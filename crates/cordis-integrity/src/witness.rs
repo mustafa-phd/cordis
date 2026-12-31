@@ -485,15 +485,15 @@ impl<S: WitnessStateStore> TlogWitness<S> {
     if let Err(e) = verify_consistency(&req.consistency_proof(), &stored.merkle_root, &req.checkpoint.merkle_root) {
       return Ok(R::Unprocessable { message: e.to_string() });
     }
-    if req.checkpoint.entry_count == stored.tree_size && req.checkpoint.head_hash != stored.head_hash {
-      return Ok(R::Unprocessable { message: format!("checkpoint head hash {} does not match stored head hash {} at tree size {}", req.checkpoint.head_hash, stored.head_hash, stored.tree_size) });
+    let next = WitnessOriginState { tree_size: req.checkpoint.entry_count, merkle_root: req.checkpoint.merkle_root, head_hash: req.checkpoint.head_hash };
+    if let Err(e) = check_monotonic_advance(stored, next) {
+      return Ok(R::Unprocessable { message: e.to_string() });
     }
     let checkpoint_body = req.checkpoint.to_c2sp_body()?;
     let cosignature = WitnessCosignature::sign_body_with(&self.secret_key, &self.signer_name, now_unix_secs, &checkpoint_body, self.deterministic)?;
     let signature_line = cosignature.to_c2sp_signature_line()?;
     let log_signer_name = log_cfg.signer_name.as_deref().unwrap_or(&log_cfg.origin);
     let checkpoint_note = req.checkpoint.to_c2sp_note_with_body_and_cosig_line(&checkpoint_body, log_signer_name, &signature_line)?;
-    let next = WitnessOriginState { tree_size: req.checkpoint.entry_count, merkle_root: req.checkpoint.merkle_root, head_hash: req.checkpoint.head_hash };
     if let WitnessAdvanceOutcome::Conflict { current } = self.store.advance_origin_with_checkpoint(&req.checkpoint.origin, stored, next, &checkpoint_note)? {
       return Ok(R::Conflict { known_size: current.tree_size });
     }
