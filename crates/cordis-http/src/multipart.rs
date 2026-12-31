@@ -175,6 +175,7 @@ impl Part {
 
   /// Opens a file from disk asynchronously and creates a streaming multipart [`Part`].
   ///
+  /// Directories are rejected with [`std::io::ErrorKind::IsADirectory`].
   /// Regular files set an exact length so [`Form::into_body`] can compute `Content-Length`,
   /// while non-regular files (such as pipes or FIFOs) stream without a fixed length.
   /// The path basename is attached via [`Part::file_name`] so `Content-Type` is inferred automatically.
@@ -183,6 +184,9 @@ impl Part {
     let path = path.as_ref();
     let file = tokio::fs::File::open(path).await?;
     let metadata = file.metadata().await?;
+    if metadata.is_dir() {
+      return Err(std::io::Error::new(std::io::ErrorKind::IsADirectory, format!("multipart file path '{}' is a directory", path.display())));
+    }
     let stream = futures_util::stream::unfold((Some(file), vec![0u8; FILE_STREAM_CHUNK_SIZE]), |(file_opt, mut buf)| async move {
       let mut file = file_opt?;
       match file.read(&mut buf).await {
@@ -368,7 +372,7 @@ impl From<Form> for RequestBody {
 enum StreamState {
   NextPart,
   YieldChunk(StreamChunk),
-  Active(BoxChunkStream),
+  Active(BoxChunkStream, Option<u64>),
   Done,
 }
 
@@ -392,23 +396,38 @@ impl Stream for MultipartStream {
         StreamState::YieldChunk(chunk) => {
           return Poll::Ready(Some(Ok(chunk)));
         }
-        StreamState::Active(mut active) => match active.as_mut().poll_next(cx) {
+        StreamState::Active(mut active, remaining) => match active.as_mut().poll_next(cx) {
           Poll::Pending => {
-            self.state = StreamState::Active(active);
+            self.state = StreamState::Active(active, remaining);
             return Poll::Pending;
           }
           Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => {
-            self.state = StreamState::Active(active);
+            self.state = StreamState::Active(active, remaining);
           }
           Poll::Ready(Some(Ok(chunk))) => {
-            self.state = StreamState::Active(active);
+            let next_remaining = match remaining {
+              Some(rem) => match rem.checked_sub(chunk.len() as u64) {
+                Some(next) => Some(next),
+                None => {
+                  self.state = StreamState::Done;
+                  return Poll::Ready(Some(Err(HttpError::protocol_error(format!("multipart part stream exceeded declared length (chunk of {} bytes with {} bytes remaining)", chunk.len(), rem)))));
+                }
+              },
+              None => None,
+            };
+            self.state = StreamState::Active(active, next_remaining);
             return Poll::Ready(Some(Ok(chunk)));
           }
           Poll::Ready(Some(Err(err))) => {
             self.state = StreamState::Done;
             return Poll::Ready(Some(Err(err)));
           }
-          Poll::Ready(None) => {}
+          Poll::Ready(None) => {
+            if let Some(rem) = remaining.filter(|&r| r > 0) {
+              self.state = StreamState::Done;
+              return Poll::Ready(Some(Err(HttpError::protocol_error(format!("multipart part stream ended early ({rem} declared bytes remaining)")))));
+            }
+          }
         },
         StreamState::NextPart => {
           let Some((name, part)) = self.parts.next() else {
@@ -427,7 +446,7 @@ impl Stream for MultipartStream {
           match part.body {
             PartBody::Buffered(b) if b.len() <= INLINE_BUFFERED_PART_MAX => hdr.extend_from_slice(&b),
             PartBody::Buffered(b) => self.state = StreamState::YieldChunk(b),
-            PartBody::Stream(s, _) => self.state = StreamState::Active(s),
+            PartBody::Stream(s, len) => self.state = StreamState::Active(s, len),
           }
           return Poll::Ready(Some(Ok(StreamChunk::from(hdr))));
         }

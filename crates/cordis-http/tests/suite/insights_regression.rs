@@ -917,30 +917,13 @@ async fn multipart_file_helpers_disk_upload_mime_length_empty_and_errors() {
     assert_eq!(log[1].2.as_slice(), expected_empty.as_bytes());
   }
 
-  // 3. Non-regular file (directory on Unix) omits fixed Content-Length and surfaces mid-stream read error with cause
+  // 3. Directories are rejected immediately with std::io::ErrorKind::IsADirectory
   #[cfg(unix)]
   {
-    use futures_util::StreamExt;
-
-    let dir_part = Part::file(tmp.path()).await.unwrap();
-    let dir_body = RequestBody::multipart(Form::with_boundary("dir-b").unwrap().part("dir", dir_part));
-    assert_eq!(dir_body.content_length(), None);
-    if let RequestBody::NativeStream { stream, .. } = dir_body {
-      let mut s = stream.lock().unwrap().take().unwrap();
-      let mut saw_err = None;
-      while let Some(item) = s.next().await {
-        if let Err(err) = item {
-          saw_err = Some(err);
-          break;
-        }
-      }
-      let err = saw_err.expect("reading a directory mid-stream must yield HttpError");
-      assert!(err.is_network());
-      assert!(err.cause().is_some(), "mid-stream read error must attach io::Error cause");
-      assert!(std::error::Error::source(&err).is_some());
-    } else {
-      panic!("expected NativeStream for non-regular file");
-    }
+    let part_dir_err = Part::file(tmp.path()).await.unwrap_err();
+    assert_eq!(part_dir_err.kind(), std::io::ErrorKind::IsADirectory);
+    let form_dir_err = Form::with_boundary("dir-b").unwrap().file("dir", tmp.path()).await.unwrap_err();
+    assert_eq!(form_dir_err.kind(), std::io::ErrorKind::IsADirectory);
   }
 }
 
@@ -2616,4 +2599,258 @@ async fn native_fast_hash_keepalive_reuse_and_custom_dns_isolation() {
   ctx.fiber().dispose().await.unwrap();
   srv_a.abort();
   srv_b.abort();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn multipart_stream_enforces_declared_part_lengths() {
+  use bytes::Bytes;
+  use cordis_http::{Form, HttpError, Part, RequestBody};
+  use futures_util::{StreamExt, stream};
+
+  async fn drain_multipart(body: RequestBody) -> (Vec<u8>, Option<HttpError>, bool) {
+    let mut emitted = Vec::new();
+    let mut first_err = None;
+    let mut ended_after_err = true;
+    match body {
+      RequestBody::NativeStream { stream, .. } => {
+        let mut s = stream.lock().unwrap().take().unwrap();
+        while let Some(item) = s.next().await {
+          match item {
+            Ok(chunk) => emitted.extend_from_slice(&chunk),
+            Err(err) => {
+              first_err = Some(err);
+              ended_after_err = s.next().await.is_none();
+              break;
+            }
+          }
+        }
+      }
+      RequestBody::Stream { stream, .. } => {
+        let mut s = stream.lock().unwrap().take().unwrap();
+        while let Some(item) = s.next().await {
+          match item {
+            Ok(chunk) => emitted.extend_from_slice(&chunk),
+            Err(err) => {
+              first_err = Some(err);
+              ended_after_err = s.next().await.is_none();
+              break;
+            }
+          }
+        }
+      }
+      other => panic!("expected streaming RequestBody, got {other:?}"),
+    }
+    (emitted, first_err, ended_after_err)
+  }
+
+  // 1. Under-emitting stream fails with ProtocolError on early EOF
+  let under_part = Part::stream_with_length(stream::iter([Ok(Bytes::from_static(b"abcd"))]), 10);
+  let under_body = Form::with_boundary("b-under").unwrap().part("f", under_part).into_body();
+  assert!(under_body.content_length().is_some());
+  let (emitted, err, ended) = drain_multipart(under_body).await;
+  assert!(emitted.ends_with(b"abcd"));
+  let err = err.expect("under-emitting stream must fail");
+  assert!(err.is_protocol(), "expected ProtocolError, got {err:?}");
+  assert!(!err.is_retryable());
+  assert!(ended, "stream must transition to Done after ProtocolError");
+
+  // 2. Over-emitting stream fails with ProtocolError before emitting extra bytes
+  let over_part = Part::stream_with_length(stream::iter([Ok(Bytes::from_static(b"abc")), Ok(Bytes::from_static(b"defg"))]), 5);
+  let over_body = Form::with_boundary("b-over").unwrap().part("f", over_part).into_body();
+  let (emitted, err, ended) = drain_multipart(over_body).await;
+  assert!(emitted.ends_with(b"abc"), "oversized chunk must not be emitted");
+  let err = err.expect("over-emitting stream must fail");
+  assert!(err.is_protocol(), "expected ProtocolError, got {err:?}");
+  assert!(ended);
+
+  // 3. Trailing non-empty chunk after remaining reaches 0 fails before emitting extra bytes
+  let trailing_part = Part::stream_with_length(stream::iter([Ok(Bytes::from_static(b"hello")), Ok(Bytes::from_static(b"!"))]), 5);
+  let trailing_body = Form::with_boundary("b-trail").unwrap().part("f", trailing_part).into_body();
+  let (emitted, err, ended) = drain_multipart(trailing_body).await;
+  assert!(emitted.ends_with(b"hello"));
+  assert!(err.expect("trailing chunk must fail").is_protocol());
+  assert!(ended);
+
+  // 4. Exact-length stream with interleaved empty chunks succeeds
+  let exact_chunks = [Ok(Bytes::new()), Ok(Bytes::from_static(b"abc")), Ok(Bytes::new()), Ok(Bytes::from_static(b"def")), Ok(Bytes::new())];
+  let exact_body = Form::with_boundary("b-exact").unwrap().part("f", Part::stream_with_length(stream::iter(exact_chunks), 6)).into_body();
+  let declared_len = exact_body.content_length().expect("exact stream has Content-Length");
+  let (emitted, err, _) = drain_multipart(exact_body).await;
+  assert!(err.is_none(), "exact-length stream with empty chunks must succeed: {err:?}");
+  assert_eq!(emitted.len() as u64, declared_len);
+  assert_eq!(emitted, b"--b-exact\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nabcdef\r\n--b-exact--\r\n");
+
+  // 5. Zero-byte declared stream: empty succeeds, non-empty chunk fails before emitting bytes
+  let zero_ok_body = Form::with_boundary("b-z0").unwrap().part("f", Part::stream_with_length(stream::iter([Ok(Bytes::new())]), 0)).into_body();
+  let zero_ok_len = zero_ok_body.content_length().unwrap();
+  let (emitted, err, _) = drain_multipart(zero_ok_body).await;
+  assert!(err.is_none());
+  assert_eq!(emitted.len() as u64, zero_ok_len);
+
+  let zero_bad_body = Form::with_boundary("b-z1").unwrap().part("f", Part::stream_with_length(stream::iter([Ok(Bytes::from_static(b"x"))]), 0)).into_body();
+  let (emitted, err, ended) = drain_multipart(zero_bad_body).await;
+  assert!(!emitted.ends_with(b"x"));
+  assert!(err.expect("non-empty chunk on zero-length part must fail").is_protocol());
+  assert!(ended);
+
+  // 6. Unsized stream succeeds with arbitrary bytes
+  let unsized_body = Form::with_boundary("b-unsized").unwrap().part("f", Part::stream(stream::iter([Ok(Bytes::from_static(b"one")), Ok(Bytes::from_static(b"two"))]))).into_body();
+  assert_eq!(unsized_body.content_length(), None);
+  let (emitted, err, _) = drain_multipart(unsized_body).await;
+  assert!(err.is_none());
+  assert_eq!(emitted, b"--b-unsized\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nonetwo\r\n--b-unsized--\r\n");
+
+  // 7. File truncated, grown, and zero-byte file grown after Part::file
+  let tmp = crate::common::TempDir::new("multipart-bounds");
+
+  let trunc_path = tmp.path().join("trunc.bin");
+  std::fs::write(&trunc_path, b"0123456789abcdef").unwrap();
+  let trunc_part = Part::file(&trunc_path).await.unwrap();
+  std::fs::OpenOptions::new().write(true).open(&trunc_path).unwrap().set_len(4).unwrap();
+  let (_, err, ended) = drain_multipart(Form::with_boundary("b-trunc").unwrap().part("f", trunc_part).into_body()).await;
+  assert!(err.expect("truncated file must fail").is_protocol());
+  assert!(ended);
+
+  let grow_path = tmp.path().join("grow.bin");
+  std::fs::write(&grow_path, b"1234").unwrap();
+  let grow_part = Part::file(&grow_path).await.unwrap();
+  std::fs::write(&grow_path, b"123456789012").unwrap();
+  let (_, err, ended) = drain_multipart(Form::with_boundary("b-grow").unwrap().part("f", grow_part).into_body()).await;
+  assert!(err.expect("grown file must fail").is_protocol());
+  assert!(ended);
+
+  let empty_path = tmp.path().join("empty.bin");
+  std::fs::write(&empty_path, b"").unwrap();
+  let empty_ok_part = Part::file(&empty_path).await.unwrap();
+  let (_, err, _) = drain_multipart(Form::with_boundary("b-e0").unwrap().part("f", empty_ok_part).into_body()).await;
+  assert!(err.is_none(), "unchanged empty file must succeed");
+
+  let empty_grow_part = Part::file(&empty_path).await.unwrap();
+  std::fs::write(&empty_path, b"late").unwrap();
+  let (emitted, err, ended) = drain_multipart(Form::with_boundary("b-e1").unwrap().part("f", empty_grow_part).into_body()).await;
+  assert!(!emitted.ends_with(b"late"));
+  assert!(err.expect("grown empty file must fail").is_protocol());
+  assert!(ended);
+}
+
+#[tokio::test]
+async fn retry_budget_fast_hash_case_insensitivity_port_isolation_and_lru_eviction() {
+  use cordis_core::Context;
+  use cordis_http::{FetchFuture, FetchInit, Http, HttpConfig, HttpResponse, HttpTransport, RetryBudgetConfig, RetryConfig};
+  use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
+  use url::Url;
+
+  struct Counting503Transport(Arc<AtomicUsize>);
+  impl HttpTransport for Counting503Transport {
+    fn fetch(&self, _url: Url, _init: FetchInit) -> FetchFuture {
+      self.0.fetch_add(1, Ordering::SeqCst);
+      Box::pin(async { Ok(HttpResponse::new(503, "Service Unavailable", "busy")) })
+    }
+  }
+
+  let calls = Arc::new(AtomicUsize::new(0));
+  let ctx = Context::new();
+  // ttl_ms=1000, min_retries_per_sec=1, retry_ratio=0.0 => exactly 1 retry token per (host, port)
+  let budget = RetryBudgetConfig::new().ttl_ms(1_000).min_retries_per_sec(1).retry_ratio(0.0);
+  let http = Http::register_with_transport(
+    &ctx,
+    HttpConfig::new().retry(RetryConfig::new().max_retries(1).delay(0).max_delay(0).jitter(false).budget(budget)),
+    Arc::new(Counting503Transport(Arc::clone(&calls))),
+  )
+  .unwrap();
+
+  // 1. Mixed-case host shares the same retry budget bucket
+  calls.store(0, Ordering::SeqCst);
+  let r1 = http.get("http://CaseHost.Example.TEST:8080/a").send().await.unwrap();
+  assert_eq!(r1.status, 503);
+  assert_eq!(calls.load(Ordering::SeqCst), 2, "first request consumes the 1 retry token");
+
+  calls.store(0, Ordering::SeqCst);
+  let r2 = http.get("http://casehost.example.test:8080/b").send().await.unwrap();
+  assert_eq!(r2.status, 503);
+  assert_eq!(calls.load(Ordering::SeqCst), 1, "lowercase host with same port must share exhausted budget");
+
+  // 2. Same host with a different port gets its own retry budget bucket
+  calls.store(0, Ordering::SeqCst);
+  let r3 = http.get("http://CASEHOST.EXAMPLE.TEST:8081/c").send().await.unwrap();
+  assert_eq!(r3.status, 503);
+  assert_eq!(calls.load(Ordering::SeqCst), 2, "distinct port must have an independent budget");
+
+  // 3. LRU eviction across shards: evict a target host by flooding >256 distinct hosts
+  calls.store(0, Ordering::SeqCst);
+  let _ = http.get("http://evict-target.example.test:8080/").send().await.unwrap();
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+  calls.store(0, Ordering::SeqCst);
+  let _ = http.get("http://evict-target.example.test:8080/").send().await.unwrap();
+  assert_eq!(calls.load(Ordering::SeqCst), 1, "target host budget is exhausted before eviction");
+
+  for i in 0..1024usize {
+    let url = format!("http://evict-fill-{i}.example.test:8080/");
+    let _ = http.get(&url).send().await.unwrap();
+  }
+
+  calls.store(0, Ordering::SeqCst);
+  let _ = http.get("http://EVICT-TARGET.example.test:8080/").send().await.unwrap();
+  assert_eq!(calls.load(Ordering::SeqCst), 2, "evicted host must receive a fresh retry budget");
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn host_pattern_set_large_fastmap_promotion_exact_suffix_ip_and_acl() {
+  use cordis_http::{HostPatternSet, ProxyConfig};
+  use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+  use url::Url;
+
+  // Build >8 exact domains, >8 suffix domains, and >8 IPs to force PortTable::Large promotion on all 3 tables
+  let mut allow_patterns: Vec<String> = Vec::new();
+  for i in 0..12 {
+    allow_patterns.push(format!("exact-{i:02}.prod.internal"));
+    allow_patterns.push(format!("*.suffix-{i:02}.cluster.local"));
+    allow_patterns.push(format!("10.30.0.{}", i + 1));
+  }
+  allow_patterns.push("2001:db8::1".into());
+  let allow = HostPatternSet::from_acl_patterns(&allow_patterns);
+
+  // Equal HostPatternSet built in reverse order must compare equal despite different FastBuildHasher seeds
+  let mut reversed = allow_patterns.clone();
+  reversed.reverse();
+  let allow_rev = HostPatternSet::from_acl_patterns(&reversed);
+  assert_eq!(allow, allow_rev);
+
+  // Verify exact, suffix, and IP matches in PortTable::Large
+  for i in 0..12 {
+    assert!(allow.matches_host(&format!("exact-{i:02}.prod.internal")));
+    assert!(allow.matches_host(&format!("EXACT-{i:02}.PROD.INTERNAL")));
+    assert!(allow.matches_host(&format!("app.suffix-{i:02}.cluster.local")));
+    assert!(!allow.matches_host(&format!("suffix-{i:02}.cluster.local")));
+    assert!(allow.matches_ip_addr(IpAddr::V4(Ipv4Addr::new(10, 30, 0, (i + 1) as u8))));
+  }
+  assert!(allow.matches_ip_addr(IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap())));
+  assert!(allow.matches_ip_addr(IpAddr::V6("::ffff:10.30.0.12".parse::<Ipv6Addr>().unwrap())));
+  assert!(!allow.matches_host("exact-99.prod.internal"));
+  assert!(!allow.matches_host("app.suffix-99.cluster.local"));
+  assert!(!allow.matches_ip_addr(IpAddr::V4(Ipv4Addr::new(10, 30, 0, 99))));
+
+  // Server ACL allows_host with both allow and deny promoted to PortTable::Large
+  let deny_patterns: Vec<String> = (0..10).map(|i| format!("blocked-{i:02}.suffix-05.cluster.local")).chain(["exact-03.prod.internal".to_owned()]).collect();
+  let deny = HostPatternSet::from_acl_patterns(&deny_patterns);
+  assert!(HostPatternSet::allows_host(&allow, Some(&deny), "exact-04.prod.internal"));
+  assert!(!HostPatternSet::allows_host(&allow, Some(&deny), "exact-03.prod.internal"));
+  assert!(HostPatternSet::allows_host(&allow, Some(&deny), "ok.suffix-05.cluster.local"));
+  assert!(!HostPatternSet::allows_host(&allow, Some(&deny), "blocked-09.suffix-05.cluster.local"));
+
+  // ProxyConfig no_proxy promotion beyond 8 entries with port-scoped rules
+  let mut no_proxy_entries: Vec<String> = Vec::new();
+  for i in 0..10 {
+    no_proxy_entries.push(format!("svc-{i:02}.corp.local:8443"));
+    no_proxy_entries.push(format!("192.168.50.{}:9000", i + 1));
+  }
+  let proxy_cfg = ProxyConfig::http("http://proxy.corp.local:3128").with_https_proxy("http://proxy.corp.local:3128").with_no_proxy(no_proxy_entries.join(","));
+  assert!(proxy_cfg.resolve_for(&Url::parse("https://svc-09.corp.local:8443/v1").unwrap()).unwrap().is_none());
+  assert!(proxy_cfg.resolve_for(&Url::parse("https://sub.svc-09.corp.local:8443/v1").unwrap()).unwrap().is_none());
+  assert!(proxy_cfg.resolve_for(&Url::parse("https://svc-09.corp.local:9443/v1").unwrap()).unwrap().is_some());
+  assert!(proxy_cfg.resolve_for(&Url::parse("http://192.168.50.10:9000/v1").unwrap()).unwrap().is_none());
+  assert!(proxy_cfg.resolve_for(&Url::parse("http://192.168.50.10:9001/v1").unwrap()).unwrap().is_some());
 }

@@ -4,7 +4,7 @@ use crate::{error::ConfigValidationError, error::HttpError, security::normalize_
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use cordis_integrity::http::{decode_percent_strict_cow, decode_percent_strict_into};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Borrow, borrow::Cow, collections::HashMap, fmt, hash::Hash, net::IpAddr, net::Ipv4Addr, net::Ipv6Addr, sync::Arc, sync::LazyLock, sync::Mutex};
+use std::{borrow::Borrow, borrow::Cow, fmt, hash::Hash, net::IpAddr, net::Ipv4Addr, net::Ipv6Addr, sync::Arc, sync::LazyLock, sync::Mutex};
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 #[inline]
@@ -281,7 +281,7 @@ impl PortMatcher {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PortTable<K: Eq + Hash> {
   Small(Vec<(K, PortMatcher)>),
-  Large(HashMap<K, PortMatcher>),
+  Large(cordis_core::FastMap<K, PortMatcher>),
 }
 impl<K: Eq + Hash> Default for PortTable<K> {
   fn default() -> Self {
@@ -316,7 +316,8 @@ impl<K: Eq + Hash + Ord> PortTable<K> {
           let idx = list.partition_point(|(k, _)| *k < key);
           list.insert(idx, (key, new_pm()));
         } else {
-          let mut map: HashMap<K, PortMatcher> = list.drain(..).collect();
+          let mut map = cordis_core::FastMap::with_capacity_and_hasher(list.len() + 1, cordis_core::FastBuildHasher::new());
+          map.extend(list.drain(..));
           map.insert(key, new_pm());
           *self = Self::Large(map);
         }
