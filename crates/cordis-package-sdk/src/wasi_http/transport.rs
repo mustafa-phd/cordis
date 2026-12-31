@@ -92,6 +92,16 @@ pub struct OutgoingBodyWriter {
   slot: Rc<RefCell<NativeResponseSlot>>,
 }
 impl OutgoingBodyWriter {
+  pub fn write_chunk(&mut self, mut rem: &[u8]) -> Result<(), HttpError> {
+    if rem.is_empty() || self.suppress_body {
+      return Ok(());
+    }
+    while !rem.is_empty() {
+      let n = self.write_single_chunk(rem)?;
+      rem = &rem[n..];
+    }
+    self.flush_stream()
+  }
   pub fn write_str(&mut self, text: &str) -> Result<(), HttpError> {
     self.write_chunk(text.as_bytes())
   }
@@ -113,13 +123,10 @@ impl fmt::Write for OutgoingBodyWriter {
 #[cfg(feature = "std")]
 impl std::io::Write for OutgoingBodyWriter {
   fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-    if buf.is_empty() {
-      return Ok(0);
-    }
-    self.write_chunk(buf).map(|()| buf.len()).map_err(|e| std::io::Error::other(e.to_string()))
+    self.write_single_chunk(buf).map_err(|e| std::io::Error::other(e.to_string()))
   }
   fn flush(&mut self) -> std::io::Result<()> {
-    Ok(())
+    self.flush_stream().map_err(|e| std::io::Error::other(e.to_string()))
   }
 }
 pub struct ResponseWriter {
@@ -179,6 +186,7 @@ pub fn send(request: &Request) -> Result<Response, HttpError> {
 const NO_RESPONSE_ERR: &str = "streaming HTTP handler returned without starting a response";
 const TRAILERS_BEFORE_EOF_ERR: &str = "cannot read HTTP trailers before body stream reaches EOF";
 const STREAM_FINISHED_ERR: &str = "outgoing HTTP body stream already finished";
+const WASI_CHUNK_BYTES: usize = 65_536;
 pub fn wait_any(pending: &mut Vec<PendingOutgoingResponse>) -> Result<Option<(usize, OutgoingResponseResult)>, HttpError> {
   if pending.is_empty() {
     return Ok(None);
@@ -234,7 +242,6 @@ mod imp {
   use super::*;
   use crate::wasi_http::wit::wasi::http::{outgoing_handler, types};
   use crate::wasi_http::wit::wasi::io::{poll, streams::StreamError};
-  const WASI_CHUNK_BYTES: usize = 65_536;
   const AWAITED: &str = "pending outgoing HTTP response already awaited";
   macro_rules! wit_enum_conv {
     ($from_fn:ident, $to_fn:ident, $wit_ty:path, $sdk_ty:path; $($u:ident),+; other $o:ident) => {
@@ -305,27 +312,38 @@ mod imp {
       drop(self.body.take().map(types::IncomingBody::finish));
     }
   }
+  fn map_write_stream_err(e: StreamError) -> HttpError {
+    match e {
+      StreamError::Closed => transport_err("outgoing HTTP body stream closed unexpectedly"),
+      StreamError::LastOperationFailed(e) => types::http_error_code(&e).map_or_else(|| transport_err("HTTP stream operation failed"), |c| map_wit_error_code(&c)),
+    }
+  }
   impl OutgoingBodyWriter {
-    pub fn write_chunk(&mut self, mut rem: &[u8]) -> Result<(), HttpError> {
-      if rem.is_empty() || self.suppress_body {
-        return Ok(());
+    pub(super) fn write_single_chunk(&mut self, buf: &[u8]) -> Result<usize, HttpError> {
+      if buf.is_empty() {
+        return Ok(0);
+      }
+      if self.suppress_body {
+        return Ok(buf.len());
       }
       let st = self.stream.as_ref().ok_or_else(|| transport_err(STREAM_FINISHED_ERR))?;
-      let werr = |e: StreamError| match e {
-        StreamError::Closed => transport_err("outgoing HTTP body stream closed unexpectedly"),
-        StreamError::LastOperationFailed(e) => types::http_error_code(&e).map_or_else(|| transport_err("HTTP stream operation failed"), |c| map_wit_error_code(&c)),
-      };
-      while !rem.is_empty() {
-        match usize::try_from(st.check_write().map_err(werr)?).unwrap_or(usize::MAX) {
+      loop {
+        match usize::try_from(st.check_write().map_err(map_write_stream_err)?).unwrap_or(usize::MAX) {
           0 => st.subscribe().block(),
           avail => {
-            let n = avail.min(WASI_CHUNK_BYTES).min(rem.len());
-            st.write(&rem[..n]).map_err(werr)?;
-            rem = &rem[n..];
+            let n = avail.min(WASI_CHUNK_BYTES).min(buf.len());
+            st.write(&buf[..n]).map_err(map_write_stream_err)?;
+            return Ok(n);
           }
         }
       }
-      st.blocking_flush().map_err(werr)
+    }
+    pub(super) fn flush_stream(&mut self) -> Result<(), HttpError> {
+      if self.suppress_body {
+        return Ok(());
+      }
+      let st = self.stream.as_ref().ok_or_else(|| transport_err(STREAM_FINISHED_ERR))?;
+      st.blocking_flush().map_err(map_write_stream_err)
     }
     pub(super) fn finish_validated(mut self, trailers: Option<HttpHeaders>) -> Result<(), HttpError> {
       let encoded = trailers.as_ref().map(encode_headers).transpose()?;
@@ -479,14 +497,30 @@ mod imp {
   }
   const STREAM_ABORTED_ERR: &str = "outgoing HTTP body stream dropped without finishing";
   impl OutgoingBodyWriter {
-    pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), HttpError> {
-      if !chunk.is_empty() && !self.suppress_body {
-        match &mut *self.slot.borrow_mut() {
-          NativeResponseSlot::Streaming(resp) => resp.body.extend_from_slice(chunk),
-          _ => return Err(transport_err(STREAM_FINISHED_ERR)),
-        }
+    pub(super) fn write_single_chunk(&mut self, buf: &[u8]) -> Result<usize, HttpError> {
+      if buf.is_empty() {
+        return Ok(0);
       }
-      Ok(())
+      if self.suppress_body {
+        return Ok(buf.len());
+      }
+      let n = buf.len().min(WASI_CHUNK_BYTES);
+      match &mut *self.slot.borrow_mut() {
+        NativeResponseSlot::Streaming(resp) => {
+          resp.body.extend_from_slice(&buf[..n]);
+          Ok(n)
+        }
+        _ => Err(transport_err(STREAM_FINISHED_ERR)),
+      }
+    }
+    pub(super) fn flush_stream(&mut self) -> Result<(), HttpError> {
+      if self.suppress_body {
+        return Ok(());
+      }
+      match &*self.slot.borrow() {
+        NativeResponseSlot::Streaming(_) => Ok(()),
+        _ => Err(transport_err(STREAM_FINISHED_ERR)),
+      }
     }
     pub(super) fn finish_validated(self, trailers: Option<HttpHeaders>) -> Result<(), HttpError> {
       let mut slot = self.slot.borrow_mut();

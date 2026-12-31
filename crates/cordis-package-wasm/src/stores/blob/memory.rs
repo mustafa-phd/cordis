@@ -325,24 +325,53 @@ impl BlobBackend for MemoryBlobBackend {
       return Ok(());
     }
     let mut s = write(&self.state);
-    let data = {
+    let src_len = {
       let c = s.container(&src.container)?;
-      Arc::clone(&c.objects.get(&src.object).ok_or_else(|| format!("blob object \"{}/{}\" does not exist", src.container, src.object))?.data)
+      c.objects.get(&src.object).ok_or_else(|| format!("blob object \"{}/{}\" does not exist", src.container, src.object))?.data.len() as u64
     };
-    s.commit_put(&self.quotas, &dest.container, dest.object.clone(), data)?;
-    let removed_len = {
-      let c = s.container_mut(&src.container)?;
-      match c.objects.remove(&src.object) {
-        Some(prev) => {
-          let len = prev.data.len() as u64;
-          c.bytes = c.bytes.saturating_sub(len);
-          len
-        }
-        None => 0,
+    if src_len > self.quotas.max_object_bytes {
+      return Err(format!("blob object \"{}\" ({src_len} bytes) exceeds max_object_bytes ({})", dest.object, self.quotas.max_object_bytes));
+    }
+    let same_container = src.container == dest.container;
+    if !same_container {
+      let dest_c = s.container(&dest.container)?;
+      let (dest_old_len, dest_is_new) = match dest_c.objects.get(&dest.object) {
+        Some(existing) => (existing.data.len() as u64, false),
+        None => (0, true),
+      };
+      if dest_is_new && dest_c.objects.len() >= self.quotas.max_objects_per_container {
+        return Err(format!("blob container \"{}\" object quota ({}) exceeded", dest.container, self.quotas.max_objects_per_container));
       }
+      let next_dest_bytes =
+        dest_c.bytes.saturating_sub(dest_old_len).checked_add(dest_c.in_flight_bytes).and_then(|v| v.checked_add(src_len)).ok_or_else(|| "blob container byte quota overflow".to_owned())?;
+      if next_dest_bytes > self.quotas.max_container_bytes {
+        return Err(format!("blob container \"{}\" byte quota ({} bytes) exceeded", dest.container, self.quotas.max_container_bytes));
+      }
+    }
+    let Some(obj) = s.container_mut(&src.container)?.objects.remove(&src.object) else {
+      return Err(format!("blob object \"{}/{}\" does not exist", src.container, src.object));
     };
-    s.total_bytes = s.total_bytes.saturating_sub(removed_len);
-    s.total_objects = s.total_objects.saturating_sub(1);
+    if !same_container {
+      let src_c = s.container_mut(&src.container)?;
+      src_c.bytes = src_c.bytes.saturating_sub(src_len);
+    }
+    let (overwritten_len, overwrote) = {
+      let dest_c = s.container_mut(&dest.container)?;
+      let (overwritten_len, overwrote) = match dest_c.objects.insert(dest.object.clone(), obj) {
+        Some(prev) => (prev.data.len() as u64, true),
+        None => (0, false),
+      };
+      if same_container {
+        dest_c.bytes = dest_c.bytes.saturating_sub(overwritten_len);
+      } else {
+        dest_c.bytes = dest_c.bytes.saturating_sub(overwritten_len).saturating_add(src_len);
+      }
+      (overwritten_len, overwrote)
+    };
+    if overwrote {
+      s.total_bytes = s.total_bytes.saturating_sub(overwritten_len);
+      s.total_objects = s.total_objects.saturating_sub(1);
+    }
     Ok(())
   }
 }

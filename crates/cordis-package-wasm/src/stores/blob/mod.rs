@@ -107,6 +107,10 @@ pub trait BlobReadStream: Send {
   /// Exact byte length of the opened `[start, end]` range.
   fn size(&self) -> u64;
   /// Reads up to `max_bytes` from the stream. Returns `Ok(None)` at EOF.
+  ///
+  /// # Contract
+  /// - `ensures`: `Ok(Some(chunk)) => chunk.len() <= max_bytes`
+  /// - `ensures`: when `max_bytes == 0` and not at EOF, returns `Ok(Some(Vec::new()))` without advancing the stream cursor.
   fn read_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, String>;
 }
 
@@ -153,6 +157,10 @@ pub trait BlobBackend: Send + Sync + 'static {
     }
     writer.finish()
   }
+  /// Moves an object from `src` to `dest`.
+  ///
+  /// The default implementation performs a crash-safe copy-then-delete for third-party backends.
+  /// Quota-enforcing backends should override this method with net-delta quota validation and an O(1) atomic rename.
   fn move_object(&self, src: &BlobObjectId, dest: &BlobObjectId) -> Result<(), String> {
     if src == dest {
       let _ = self.object_info(&src.container, &src.object)?;
