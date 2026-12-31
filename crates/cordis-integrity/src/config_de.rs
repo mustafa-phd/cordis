@@ -245,7 +245,10 @@ impl<'de, N: ConfigNode<'de>> MapAccess<'de> for NodeMapAccess<'de, N> {
   fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
     let key = self.active_key.take();
     let node = self.next_val.take().ok_or_else(|| ConfigDecodeError::Message("missing map value".into()))?;
-    child_deserializer(node, self.options, self.depth).and_then(|de| seed.deserialize(de)).map_err(|err| key.map_or(err.clone(), |k| prefix_field_error(&k, err)))
+    child_deserializer(node, self.options, self.depth).and_then(|de| seed.deserialize(de)).map_err(|err| match key {
+      Some(k) => prefix_field_error(&k, err),
+      None => err,
+    })
   }
   fn size_hint(&self) -> Option<usize> {
     match &self.source {

@@ -249,11 +249,7 @@ fn is_uri_after_scheme(mut b: &[u8]) -> bool {
   rest.strip_prefix(b"#").is_none_or(|f| is_pct_chars(f, |c| matches!(c, b':' | b'@' | b'/' | b'?')))
 }
 fn is_uri(b: &[u8]) -> bool {
-  if b.is_empty() || (LUT[b[0] as usize] & F_ALPHA) == 0 {
-    return false;
-  }
-  let col = 1 + b[1..].iter().take_while(|&&c| (LUT[c as usize] & F_SCHEME) != 0).count();
-  b.get(col) == Some(&b':') && is_uri_after_scheme(&b[col + 1..])
+  b.iter().position(|&c| c == b':').is_some_and(|col| is_scheme(&b[..col]) && is_uri_after_scheme(&b[col + 1..]))
 }
 fn is_uri_reference(b: &[u8]) -> bool {
   if let Some(i) = b.iter().position(|&c| (LUT[c as usize] & F_URI_DELIM) != 0)

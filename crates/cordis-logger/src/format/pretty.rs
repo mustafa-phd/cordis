@@ -42,7 +42,7 @@ fn push_str(out: &mut Vec<u8>, input: &str, max_bytes: usize) -> Result<(), EncE
     check_cap(out.len(), bytes.len(), max_bytes)?;
     let flags = bytes.iter().fold(0u8, |acc, &b| acc | CHAR_CLASS[b as usize]);
     if (flags & 10) != 0 {
-      return push_escaped_slow(out, input, usize::from(flags), max_bytes);
+      return push_escaped_slow(out, input, flags, max_bytes);
     } else if (flags & 1) != 0 {
       check_cap(out.len(), bytes.len().saturating_add(2), max_bytes)?;
       out.push(b'"');
@@ -56,7 +56,7 @@ fn push_str(out: &mut Vec<u8>, input: &str, max_bytes: usize) -> Result<(), EncE
 }
 
 #[inline(never)]
-fn push_escaped_slow(out: &mut Vec<u8>, input: &str, flags: usize, max_bytes: usize) -> Result<(), EncErr> {
+fn push_escaped_slow(out: &mut Vec<u8>, input: &str, flags: u8, max_bytes: usize) -> Result<(), EncErr> {
   let bytes = input.as_bytes();
   let mut hit = 0;
   skip_clean(bytes, &mut hit);

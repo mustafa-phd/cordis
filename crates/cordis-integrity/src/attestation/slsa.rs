@@ -28,17 +28,7 @@ const EXTERNAL_PARAM_LIMITS: MapLimits = slsa_param_limits!("externalParameters"
 const INTERNAL_PARAM_LIMITS: MapLimits = slsa_param_limits!("internalParameters");
 
 fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
-  if bytes.is_empty() {
-    return None;
-  }
-  let mut val = 0u32;
-  for &b in bytes {
-    if !b.is_ascii_digit() {
-      return None;
-    }
-    val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-  }
-  Some(val)
+  u32::try_from(crate::ascii::parse_ascii_u64(bytes)?).ok()
 }
 
 pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<i64> {

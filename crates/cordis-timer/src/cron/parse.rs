@@ -49,12 +49,6 @@ const fn compute_uniform_period(second: u64, minute: u64, hour: u32) -> u32 {
 const fn uniform_recip(period: u32) -> u64 {
   match period {
     0 | 1 | 86_400 => 0,
-    60 => (u64::MAX / 60).wrapping_add(1),
-    300 => (u64::MAX / 300).wrapping_add(1),
-    600 => (u64::MAX / 600).wrapping_add(1),
-    900 => (u64::MAX / 900).wrapping_add(1),
-    1_800 => (u64::MAX / 1_800).wrapping_add(1),
-    3_600 => (u64::MAX / 3_600).wrapping_add(1),
     p => (u64::MAX / p as u64).wrapping_add(1),
   }
 }

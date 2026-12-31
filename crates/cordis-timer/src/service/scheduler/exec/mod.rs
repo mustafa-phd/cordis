@@ -29,9 +29,17 @@ pub(in crate::service) fn schedule_repeat_job<T: RepeatTask<Fut>, Fut: Future<Ou
 }
 pub(super) fn eval_oneshot_outcome(clock: &VirtualClock, ctx: &Context, state: &JobState, run_number: u64, started_at: Instant, ended_at: Instant, outcome: RunOutcome) -> bool {
   let label = if state.kind() == TimerKind::At { "timer at" } else { "timer after" };
-  let Some(err) = record_run_outcome(ctx, state, label, run_number, (started_at, ended_at), || clock.now_ms_at(ended_at), outcome) else { return false };
-  state.set_removal_reason(if err.is_none() { TimerRemovalReason::Completed } else { TimerRemovalReason::FailureStopped });
-  err.is_none()
+  match record_run_outcome(ctx, state, label, run_number, (started_at, ended_at), || clock.now_ms_at(ended_at), outcome) {
+    RecordedOutcome::Cancelled => false,
+    RecordedOutcome::Completed => {
+      state.set_removal_reason(TimerRemovalReason::Completed);
+      true
+    }
+    RecordedOutcome::Failed(_) => {
+      state.set_removal_reason(TimerRemovalReason::FailureStopped);
+      false
+    }
+  }
 }
 fn finalize_plan(state: &JobState, (now, now_ms): (Instant, i64), eff: Duration, logical: Option<Instant>, target_ms: Option<i64>, jitter_target: Option<i64>, wc_anchored: bool) -> RepeatPlan {
   let (chunk, rem) = split_sleep_chunk(now, eff.saturating_add(compute_bounded_jitter(state, now_ms, jitter_target)));
@@ -450,7 +458,20 @@ pub(super) fn prepare_after_dispatch_slot(
   (Some(OneshotDispatch { state, ctx, run_number, fire_time_ms: now_ms, is_manual_trigger, task, job_ctx }), newly_running, None)
 }
 
-type RepeatDisposition = Option<Option<(Duration, u64)>>;
+#[derive(Clone, Copy)]
+pub(in crate::service::scheduler) enum RepeatDisposition {
+  Cancelled,
+  Stop,
+  Continue,
+  Backoff(Duration, u64),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RecordedOutcome {
+  Cancelled,
+  Completed,
+  Failed(u64),
+}
 
 pub(super) fn poll_once_caught(cx: &mut std::task::Context<'_>, poll_once: &mut impl FnMut(&mut std::task::Context<'_>) -> Poll<RunOutcome>) -> Poll<RunOutcome> {
   std::panic::catch_unwind(AssertUnwindSafe(|| poll_once(cx))).unwrap_or_else(|p| Poll::Ready(RunOutcome::Panicked(p)))
@@ -553,17 +574,15 @@ async fn run_guarded_poll(
   out
 }
 
-fn record_run_outcome(
-  ctx: &Context, state: &JobState, label: &str, run_number: u64, (started_at, ended_at): (Instant, Instant), get_ts: impl FnOnce() -> i64, outcome: RunOutcome,
-) -> Option<Option<u64>> {
-  ret_if!(matches!(outcome, RunOutcome::Cancelled | RunOutcome::Interrupted), None);
+fn record_run_outcome(ctx: &Context, state: &JobState, label: &str, run_number: u64, (started_at, ended_at): (Instant, Instant), get_ts: impl FnOnce() -> i64, outcome: RunOutcome) -> RecordedOutcome {
+  ret_if!(matches!(outcome, RunOutcome::Cancelled | RunOutcome::Interrupted), RecordedOutcome::Cancelled);
   let duration = ended_at.saturating_duration_since(started_at);
   state.last_run_duration_ms.store(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX), Ordering::Release);
   let reason = match outcome {
     RunOutcome::Completed => {
       (state.consecutive_failures.load(Ordering::Relaxed) != 0).then(|| state.consecutive_failures.store(0, Ordering::Release));
       let _ = ctx.emit_with::<TimerCompletedEvent>(|| TimerCompletedPayload::new(state, get_ts(), run_number, duration));
-      return (!state.is_cancelled()).then_some(None);
+      return if state.is_cancelled() { RecordedOutcome::Cancelled } else { RecordedOutcome::Completed };
     }
     RunOutcome::Failed(err) => {
       ctx.report_error(err.clone());
@@ -579,13 +598,13 @@ fn record_run_outcome(
       ctx.report_error(CoreError::Timeout { component: state.name().map(str::to_owned), phase: label.to_owned(), timeout_ms });
       TimerFailureReason::Timeout(d)
     }
-    RunOutcome::Cancelled | RunOutcome::Interrupted => return None,
+    RunOutcome::Cancelled | RunOutcome::Interrupted => return RecordedOutcome::Cancelled,
   };
   let (ts_ms, streak) = (get_ts(), state.consecutive_failures.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
   state.error_count.fetch_add(1, Ordering::AcqRel);
   state.last_error_at_ms.store(ts_ms, Ordering::Release);
   let _ = ctx.emit_with::<TimerFailedEvent>(|| TimerFailedPayload::new(state, ts_ms, run_number, duration, streak, reason));
-  (!state.is_cancelled()).then_some(Some(streak))
+  if state.is_cancelled() { RecordedOutcome::Cancelled } else { RecordedOutcome::Failed(streak) }
 }
 
 pub(super) fn spawn_pending_oneshot(
