@@ -23,6 +23,7 @@ pub(in crate::local) use cordis_integrity::fs_confinement::CapDir;
 #[cfg(unix)]
 pub(in crate::local) use cordis_integrity::fs_confinement::CapMetadataExt;
 use cordis_integrity::fs_confinement::open_dir_step;
+#[cfg(not(target_os = "linux"))]
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher, event::ModifyKind};
 #[cfg(target_os = "linux")]
 use std::ffi::CStr;
@@ -198,7 +199,7 @@ impl ConfinedDir {
   pub(in crate::local) fn open(root: &Path, url: &Url, op: Op) -> FsResult<Self> {
     Self::open_watched(root, None, url, op)
   }
-  fn open_watched(root: &Path, hub: Option<&Arc<RootWatchHub>>, url: &Url, op: Op) -> FsResult<Self> {
+  fn open_watched(root: &Path, hub: Option<&'static RootWatchHub>, url: &Url, op: Op) -> FsResult<Self> {
     let dir = open_dir_nofollow(root).map_err(|e| err_for(true, e, url, op))?;
     let canon_root = std::fs::canonicalize(root).map_err(|e| err_for(true, e, url, op))?;
     let (dev_ino, entry_root) = (verify_dir_identity(&dir, root, &canon_root, url, op, "confinement root changed")?, to_entry(root).into_owned());
@@ -272,7 +273,7 @@ pub(in crate::local) fn get_or_open_root(cache: Option<&RootCache>, root: &Path,
       c.evict_if(root, |d| Arc::ptr_eq(d, &vd));
     }
   }
-  ConfinedDir::open_watched(root, cache.map(|c| &c.watcher), url, op)
+  ConfinedDir::open_watched(root, cache.map(|_| RootWatchHub::global()), url, op)
     .map(|vd| {
       let arc = Arc::new(vd);
       if let Some(c) = cache { c.insert(root.to_path_buf(), arc) } else { arc }

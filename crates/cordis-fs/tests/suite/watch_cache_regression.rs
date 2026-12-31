@@ -1,6 +1,6 @@
-use crate::common::{dir_url, file_url, wait_until, watch_hub_lock};
+use crate::common::{WatchHarness, dir_url, file_url, wait_until, watch_hub_lock};
 use crate::common_temp_dir::TempDir;
-use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, LocalFs};
+use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, LocalFs, WatchEventKind, WatchOptions};
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::sync::Arc;
@@ -9,6 +9,18 @@ use std::sync::Arc;
 fn count_open_fds_matching(prefix: &Path) -> usize {
   let Ok(rd) = std::fs::read_dir("/proc/self/fd") else { return 0 };
   rd.flatten().filter_map(|e| std::fs::read_link(e.path()).ok()).filter(|target| target.starts_with(prefix) || target.to_string_lossy().contains(&*prefix.to_string_lossy())).count()
+}
+
+#[cfg(target_os = "linux")]
+fn count_inotify_fds() -> usize {
+  let Ok(rd) = std::fs::read_dir("/proc/self/fd") else { return 0 };
+  rd.flatten().filter_map(|e| std::fs::read_link(e.path()).ok()).filter(|target| target.to_string_lossy() == "anon_inode:inotify").count()
+}
+
+#[cfg(target_os = "linux")]
+fn count_root_watch_threads() -> usize {
+  let Ok(rd) = std::fs::read_dir("/proc/self/task") else { return 0 };
+  rd.flatten().filter(|e| std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "cordis-fs-root")).count()
 }
 
 #[tokio::test]
@@ -373,4 +385,126 @@ async fn indexed_clock_ring_eviction_and_trie_descendant_invalidation_under_high
 
   fs.rename(dir_url(&branch), dir_url(&base.join("branch_renamed"))).await.unwrap();
   assert!(scoped_keep.read_text(&file_url(&sub_keep.join("f.txt"))).await.is_err());
+}
+
+#[tokio::test]
+async fn global_root_watch_hub_shares_single_inotify_across_200_confined_roots_and_cleans_up() {
+  let _hub_guard = watch_hub_lock().write().await;
+
+  #[cfg(target_os = "linux")]
+  let baseline_watches = crate::common::count_inotify_watches();
+  #[cfg(target_os = "linux")]
+  let baseline_fds = count_inotify_fds();
+
+  let base = TempDir::new_canonical("fs-global-root-hub-200");
+  let watch_dir = base.join("watched");
+  std::fs::create_dir_all(&watch_dir).unwrap();
+
+  let mut instances = Vec::with_capacity(200);
+  for i in 0..200usize {
+    let root = base.join(format!("group_{:02}/tenant_{i:03}", i / 20));
+    std::fs::create_dir_all(&root).unwrap();
+    let payload = format!("tenant-{i}");
+    std::fs::write(root.join("data.txt"), &payload).unwrap();
+
+    let fs = Fs::new();
+    let mount = fs.mount("file:///", Arc::new(LocalFs::confined(&root))).unwrap();
+    let data_url = file_url(&root.join("data.txt"));
+    assert_eq!(fs.read_text(&data_url).await.unwrap(), payload);
+    instances.push((fs, mount, root, data_url));
+  }
+
+  // Start LocalWatchHub watchers alongside 200 active confined LocalFs instances (no EMFILE).
+  let watch_fs = Fs::new();
+  let watch_mount = watch_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let mut harness = WatchHarness::start_exclusive(&watch_fs, &dir_url(&watch_dir), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  std::fs::write(watch_dir.join("probe.txt"), "ok").unwrap();
+  let ev = harness.expect(WatchEventKind::Create, "/probe.txt").await;
+  assert!(ev.is_file());
+
+  #[cfg(target_os = "linux")]
+  {
+    assert_eq!(count_root_watch_threads(), 1, "expected exactly 1 process-global cordis-fs-root thread for 200 confined LocalFs instances");
+    assert!(count_inotify_fds() <= 2, "expected at most 2 inotify fds (1 RootWatchHub + 1 LocalWatchHub), got {}", count_inotify_fds());
+  }
+
+  // Ancestor rename invalidation (and symlink swap on Unix).
+  let group_0 = base.join("group_00");
+  let group_0_moved = base.join("group_00_moved");
+  std::fs::rename(&group_0, &group_0_moved).unwrap();
+  #[cfg(unix)]
+  {
+    let outside = TempDir::new_canonical("fs-global-root-hub-outside");
+    std::fs::create_dir_all(outside.join("tenant_000")).unwrap();
+    std::fs::write(outside.join("tenant_000/data.txt"), "outside-secret").unwrap();
+    std::os::unix::fs::symlink(outside.path(), &group_0).unwrap();
+    let (ref fs_0, _, _, ref url_0) = instances[0];
+    wait_until("ancestor rename + symlink swap invalidates confined root", || async { fs_0.read_text(url_0).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
+    assert_eq!(fs_0.stat(url_0).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  }
+  #[cfg(not(unix))]
+  {
+    let (ref fs_0, _, _, ref url_0) = instances[0];
+    wait_until("ancestor rename invalidates confined root", || async { fs_0.read_text(url_0).await.is_err_and(|e| matches!(e.code, FsErrorCode::InterceptDenied | FsErrorCode::NotFound)) }).await;
+  }
+
+  // Ancestor delete invalidation and clean recovery after recreation.
+  let group_1 = base.join("group_01");
+  std::fs::remove_dir_all(&group_1).unwrap();
+  let (ref fs_20, _, ref root_20, ref url_20) = instances[20];
+  wait_until("ancestor delete invalidates confined root", || async { fs_20.read_text(url_20).await.is_err_and(|e| matches!(e.code, FsErrorCode::InterceptDenied | FsErrorCode::NotFound)) }).await;
+  std::fs::create_dir_all(root_20).unwrap();
+  std::fs::write(root_20.join("data.txt"), "recreated-20").unwrap();
+  wait_until("recreated ancestor recovers confined root", || async { fs_20.read_text(url_20).await.ok().as_deref() == Some("recreated-20") }).await;
+
+  // Dispose watchers and drop all 200 confined LocalFs instances; verify watches and fds do not leak.
+  harness.dispose();
+  drop(watch_mount);
+  drop(watch_fs);
+  drop(instances);
+
+  #[cfg(target_os = "linux")]
+  wait_until("confined root watches released after drop", || async { crate::common::count_inotify_watches() <= baseline_watches && count_inotify_fds() <= baseline_fds.max(1) }).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn global_root_watch_hub_zero_fd_child_helper() {
+  if std::env::var_os("CORDIS_FS_ROOT_HUB_FD_CHILD").is_none() {
+    return;
+  }
+  assert_eq!(count_root_watch_threads(), 0, "expected 0 cordis-fs-root threads initially");
+  assert_eq!(count_inotify_fds(), 0, "expected 0 inotify fds initially");
+
+  let base = TempDir::new_canonical("fs-global-root-hub-fd-child");
+  let mut instances = Vec::with_capacity(200);
+  for i in 0..200usize {
+    let root = base.join(format!("r_{i:03}"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("f.txt"), "ok").unwrap();
+    let fs = Fs::new();
+    let mount = fs.mount("file:///", Arc::new(LocalFs::confined(&root))).unwrap();
+    assert_eq!(fs.read_text(&file_url(&root.join("f.txt"))).await.unwrap(), "ok");
+    instances.push((fs, mount));
+  }
+
+  assert_eq!(count_root_watch_threads(), 1, "expected exactly 1 cordis-fs-root thread for 200 confined roots");
+  assert_eq!(count_inotify_fds(), 1, "expected exactly 1 confinement inotify fd for 200 confined roots");
+
+  // Dropping the last confined LocalFs must synchronously join the reader thread and close the inotify fd.
+  drop(instances);
+  assert_eq!(count_root_watch_threads(), 0, "cordis-fs-root thread must exit synchronously on last drop");
+  assert_eq!(count_inotify_fds(), 0, "confinement inotify fd must close synchronously on last drop");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn global_root_watch_hub_closes_inotify_fd_synchronously_on_last_drop() {
+  let exe = std::env::current_exe().expect("current_exe");
+  let output = std::process::Command::new(exe)
+    .env("CORDIS_FS_ROOT_HUB_FD_CHILD", "1")
+    .args(["--exact", "watch_cache_regression::global_root_watch_hub_zero_fd_child_helper", "--nocapture"])
+    .output()
+    .expect("spawn child test");
+  assert!(output.status.success(), "isolated fd cleanup child failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
