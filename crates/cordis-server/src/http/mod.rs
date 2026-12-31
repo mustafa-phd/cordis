@@ -12,21 +12,6 @@ pub(crate) fn scan_lut_or(bytes: &[u8], lut: &[u8; 256]) -> u8 {
   rem.iter().fold(acc, |a, &b| a | lut[b as usize])
 }
 #[inline]
-pub(crate) fn find_byte_swar(bytes: &[u8], word_hit: impl Fn(u64) -> u64, byte_hit: impl Fn(u8) -> bool) -> Option<usize> {
-  let (chunks, rem) = bytes.as_chunks::<8>();
-  for (ci, chunk) in chunks.iter().enumerate() {
-    let hit = word_hit(u64::from_ne_bytes(*chunk));
-    if hit != 0 {
-      #[cfg(target_endian = "little")]
-      let j = (hit.trailing_zeros() >> 3) as usize;
-      #[cfg(target_endian = "big")]
-      let j = (hit.leading_zeros() >> 3) as usize;
-      return Some(ci * 8 + j);
-    }
-  }
-  rem.iter().position(|&c| byte_hit(c)).map(|j| chunks.len() * 8 + j)
-}
-#[inline]
 pub(crate) fn trim_http_ows(s: &str) -> &str {
   let b = s.as_bytes();
   bail_if!(b.first().is_some_and(|&c| !matches!(c, b' ' | b'\t')) && b.last().is_some_and(|&c| !matches!(c, b' ' | b'\t')), s);

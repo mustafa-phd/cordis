@@ -27,6 +27,22 @@ impl std::io::Write for SseBufWriter<'_> {
 use cordis_integrity::ascii::{fmt_u128, has_zero_byte};
 const CR_MASK: u64 = u64::from_ne_bytes([b'\r'; 8]);
 const LF_MASK: u64 = u64::from_ne_bytes([b'\n'; 8]);
+#[inline]
+fn find_crlf_swar(bytes: &[u8]) -> Option<usize> {
+  let (chunks, rem) = bytes.as_chunks::<8>();
+  for (ci, chunk) in chunks.iter().enumerate() {
+    let w = u64::from_ne_bytes(*chunk);
+    let hit = has_zero_byte(w ^ CR_MASK) | has_zero_byte(w ^ LF_MASK);
+    if hit != 0 {
+      #[cfg(target_endian = "little")]
+      let j = (hit.trailing_zeros() >> 3) as usize;
+      #[cfg(target_endian = "big")]
+      let j = (hit.leading_zeros() >> 3) as usize;
+      return Some(ci * 8 + j);
+    }
+  }
+  rem.iter().position(|&c| c == b'\r' || c == b'\n').map(|j| chunks.len() * 8 + j)
+}
 pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SseEvent {
@@ -96,7 +112,7 @@ impl SseEvent {
     let mut rem = data.as_ref().as_bytes();
     self.buf.reserve(rem.len() + 28);
     loop {
-      let (line, next) = match super::find_byte_swar(rem, |w| has_zero_byte(w ^ CR_MASK) | has_zero_byte(w ^ LF_MASK), |c| c == b'\r' || c == b'\n') {
+      let (line, next) = match find_crlf_swar(rem) {
         Some(i) => (&rem[..i], Some(&rem[i + 1 + usize::from(rem[i] == b'\r' && rem.get(i + 1) == Some(&b'\n'))..])),
         None => (rem, None),
       };
