@@ -5,7 +5,7 @@ pub use crate::wire::config::WireConfigValue;
 pub const RESERVED_INTERNAL_SERVICE_PREFIX: &str = "__cordis_";
 pub fn is_reserved_service_name(name: &str) -> bool {
   let trimmed = name.trim();
-  matches!(trimmed, "env" | "fs" | "http" | "kv" | "logger" | "server" | "ssr" | "timer" | "variables") || trimmed.starts_with(RESERVED_INTERNAL_SERVICE_PREFIX)
+  crate::wire::services::BUILTIN_SERVICES.contains(&trimmed) || trimmed.starts_with(RESERVED_INTERNAL_SERVICE_PREFIX)
 }
 use alloc::sync::Arc;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};

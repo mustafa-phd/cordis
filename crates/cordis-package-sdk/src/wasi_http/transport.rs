@@ -41,8 +41,6 @@ pub struct IncomingBodyStream {
   data: Vec<u8>,
   offset: usize,
   eof: bool,
-  stream_open: bool,
-  body_open: bool,
   trailers: Option<HttpHeaders>,
 }
 impl IncomingBodyStream {
@@ -457,28 +455,18 @@ mod imp {
   use super::*;
   impl IncomingBodyStream {
     pub fn from_request_bytes(data: impl Into<Vec<u8>>) -> Self {
-      Self { is_request: true, data: data.into(), offset: 0, eof: false, stream_open: true, body_open: true, trailers: None }
+      Self { is_request: true, data: data.into(), offset: 0, eof: false, trailers: None }
     }
     pub fn from_response_bytes(data: impl Into<Vec<u8>>) -> Self {
-      Self { is_request: false, data: data.into(), offset: 0, eof: false, stream_open: true, body_open: true, trailers: None }
+      Self { is_request: false, data: data.into(), offset: 0, eof: false, trailers: None }
     }
     pub fn with_trailers(mut self, trailers: impl Into<HttpHeaders>) -> Self {
       self.trailers = Some(trailers.into()).filter(|t| !t.is_empty());
       self
     }
-    fn close_handles(&mut self) {
-      if self.stream_open {
-        self.stream_open = false;
-      }
-      if self.body_open {
-        debug_assert!(!self.stream_open, "child stream must be dropped before parent body");
-        self.body_open = false;
-      }
-    }
     pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> {
       if self.offset >= self.data.len() {
         self.eof = true;
-        self.close_handles();
         return Ok(None);
       }
       let n = (self.data.len() - self.offset).min(max_bytes.max(1));
@@ -490,11 +478,6 @@ mod imp {
     }
     pub fn trailers(&mut self) -> Result<Option<HttpHeaders>, HttpError> {
       if !self.eof { Err(transport_err(TRAILERS_BEFORE_EOF_ERR)) } else { Ok(self.trailers.clone()) }
-    }
-  }
-  impl Drop for IncomingBodyStream {
-    fn drop(&mut self) {
-      self.close_handles();
     }
   }
   const STREAM_ABORTED_ERR: &str = "outgoing HTTP body stream dropped without finishing";

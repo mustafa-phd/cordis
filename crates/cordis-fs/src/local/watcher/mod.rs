@@ -212,11 +212,23 @@ impl KnownDirs {
     is_new
   }
   fn remove_subtree(&mut self, prefix: &Path) -> Vec<PathBuf> {
-    let keys: Vec<PathBuf> = self.entries.range::<Path, _>((Bound::Included(prefix), Bound::Unbounded)).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, _)| k.clone()).collect();
-    keys.iter().for_each(|k| _ = self.entries.remove(k));
-    (!keys.is_empty()).then(|| self.maybe_compact());
+    let keys = remove_path_prefix(&mut self.entries, prefix);
+    if !keys.is_empty() {
+      self.maybe_compact();
+    }
     keys
   }
+}
+
+fn remove_path_prefix<V>(map: &mut BTreeMap<PathBuf, V>, prefix: &Path) -> Vec<PathBuf> {
+  if map.is_empty() {
+    return Vec::new();
+  }
+  let keys: Vec<PathBuf> = map.range::<Path, _>((Bound::Included(prefix), Bound::Unbounded)).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, _)| k.clone()).collect();
+  for k in &keys {
+    map.remove(k);
+  }
+  keys
 }
 
 #[derive(Default)]
@@ -235,12 +247,7 @@ impl CanonDirCache {
     }
   }
   fn remove_subtree(&mut self, prefix: &Path) {
-    if self.entries.is_empty() {
-      return;
-    }
-    let keys: Vec<PathBuf> = self.entries.range::<Path, _>((Bound::Included(prefix), Bound::Unbounded)).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, _)| k.clone()).collect();
-    if !keys.is_empty() {
-      keys.iter().for_each(|k| _ = self.entries.remove(k));
+    if !remove_path_prefix(&mut self.entries, prefix).is_empty() {
       self.maybe_compact();
     }
   }

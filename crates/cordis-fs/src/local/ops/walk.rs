@@ -254,6 +254,18 @@ fn open_walk_dir(parent: Option<&CapDir>, path: &Path) -> io::Result<CapDir> {
 fn open_rel_walk_dir(root_dir: &CapDir, rel: &Path) -> io::Result<CapDir> {
   reopen_rel_dir(root_dir, rel, false)
 }
+fn should_keep_file(leaf_matcher: Option<&GlobMatcher>, min_depth: usize, rel_buf: &mut String, name: &str, depth: usize, rel_prefix: &str) -> bool {
+  let Some(matcher) = leaf_matcher else { return true };
+  if depth < min_depth {
+    return false;
+  }
+  if rel_prefix.is_empty() {
+    matcher.is_match(name)
+  } else {
+    crate::service::join_rel_into(rel_buf, rel_prefix, name);
+    matcher.is_match(rel_buf)
+  }
+}
 impl LocalWalkBackend {
   fn read_dir_entries(&mut self, dir_url: &Url, is_conf: bool, depth: usize, rel_prefix: &str) -> FsResult<Option<Vec<DirEntry>>> {
     let Some(dir) = self.dir_stack.top() else { return Ok(None) };
@@ -281,25 +293,8 @@ impl LocalWalkBackend {
           }
           _ => EntryType::Other,
         };
-        if entry_type == EntryType::File
-          && let Some(ref matcher) = self.leaf_matcher
-        {
-          if depth < self.min_depth {
-            continue;
-          }
-          let matched = if rel_prefix.is_empty() {
-            matcher.is_match(name_str)
-          } else {
-            self.rel_buf.clear();
-            self.rel_buf.reserve(rel_prefix.len() + 1 + name_str.len());
-            self.rel_buf.push_str(rel_prefix);
-            self.rel_buf.push('/');
-            self.rel_buf.push_str(name_str);
-            matcher.is_match(&self.rel_buf)
-          };
-          if !matched {
-            continue;
-          }
+        if entry_type == EntryType::File && !should_keep_file(self.leaf_matcher.as_ref(), self.min_depth, &mut self.rel_buf, name_str, depth, rel_prefix) {
+          continue;
         }
         entries.push(DirEntry { name: name_str.to_owned(), entry_type });
       }
@@ -310,25 +305,8 @@ impl LocalWalkBackend {
       let ft = ent.file_type().map_err(map_e)?;
       let name = decode_os(&ent.file_name(), dir_url)?;
       let entry_type = entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink());
-      if entry_type == EntryType::File
-        && let Some(ref matcher) = self.leaf_matcher
-      {
-        if depth < self.min_depth {
-          continue;
-        }
-        let matched = if rel_prefix.is_empty() {
-          matcher.is_match(&name)
-        } else {
-          self.rel_buf.clear();
-          self.rel_buf.reserve(rel_prefix.len() + 1 + name.len());
-          self.rel_buf.push_str(rel_prefix);
-          self.rel_buf.push('/');
-          self.rel_buf.push_str(&name);
-          matcher.is_match(&self.rel_buf)
-        };
-        if !matched {
-          continue;
-        }
+      if entry_type == EntryType::File && !should_keep_file(self.leaf_matcher.as_ref(), self.min_depth, &mut self.rel_buf, &name, depth, rel_prefix) {
+        continue;
       }
       entries.push(DirEntry { name, entry_type });
     }

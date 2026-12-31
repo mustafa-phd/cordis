@@ -1,84 +1,57 @@
 use crate::error::WasmHostError;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WasmResourceProfile {
-  #[default]
-  Minimal,
-  Standard,
-  Polyglot,
-}
-impl WasmResourceProfile {
-  pub fn parse(raw: &str) -> Option<Self> {
-    let t = raw.trim();
-    if t.eq_ignore_ascii_case("minimal") {
-      Some(Self::Minimal)
-    } else if t.eq_ignore_ascii_case("standard") {
-      Some(Self::Standard)
-    } else if t.eq_ignore_ascii_case("polyglot") {
-      Some(Self::Polyglot)
-    } else {
-      None
+macro_rules! define_str_enum {
+  (
+    $(#[$meta:meta])*
+    pub enum $name:ident ($label:literal, $expected:literal) {
+      $($(#[$vmeta:meta])* $variant:ident => $str:literal,)+
     }
-  }
-  pub const fn as_str(self) -> &'static str {
-    match self {
-      Self::Minimal => "minimal",
-      Self::Standard => "standard",
-      Self::Polyglot => "polyglot",
+  ) => {
+    $(#[$meta])*
+    #[serde(rename_all = "lowercase")]
+    pub enum $name {
+      $($(#[$vmeta])* $variant,)+
     }
-  }
-}
-impl std::fmt::Display for WasmResourceProfile {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.write_str(self.as_str())
-  }
-}
-impl FromStr for WasmResourceProfile {
-  type Err = WasmHostError;
-  fn from_str(s: &str) -> Result<Self, Self::Err> {
-    Self::parse(s).ok_or_else(|| WasmHostError::InvalidManifest(format!("unknown wasm resource profile {:?} (expected one of: minimal, standard, polyglot)", s.trim())))
-  }
-}
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WasmBacktraceMode {
-  Disable,
-  #[default]
-  Environment,
-  Enable,
-}
-impl WasmBacktraceMode {
-  pub fn parse(raw: &str) -> Option<Self> {
-    let t = raw.trim();
-    if t.eq_ignore_ascii_case("disable") {
-      Some(Self::Disable)
-    } else if t.eq_ignore_ascii_case("environment") {
-      Some(Self::Environment)
-    } else if t.eq_ignore_ascii_case("enable") {
-      Some(Self::Enable)
-    } else {
-      None
+    impl $name {
+      pub fn parse(raw: &str) -> Option<Self> {
+        let t = raw.trim();
+        $(if t.eq_ignore_ascii_case($str) { return Some(Self::$variant); })+
+        None
+      }
+      pub const fn as_str(self) -> &'static str {
+        match self { $(Self::$variant => $str,)+ }
+      }
     }
-  }
-  pub const fn as_str(self) -> &'static str {
-    match self {
-      Self::Disable => "disable",
-      Self::Environment => "environment",
-      Self::Enable => "enable",
+    impl std::fmt::Display for $name {
+      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+      }
     }
+    impl FromStr for $name {
+      type Err = WasmHostError;
+      fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| WasmHostError::InvalidManifest(format!("unknown {} {:?} (expected one of: {})", $label, s.trim(), $expected)))
+      }
+    }
+  };
+}
+define_str_enum! {
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+  pub enum WasmResourceProfile ("wasm resource profile", "minimal, standard, polyglot") {
+    #[default]
+    Minimal => "minimal",
+    Standard => "standard",
+    Polyglot => "polyglot",
   }
 }
-impl std::fmt::Display for WasmBacktraceMode {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.write_str(self.as_str())
-  }
-}
-impl FromStr for WasmBacktraceMode {
-  type Err = WasmHostError;
-  fn from_str(s: &str) -> Result<Self, Self::Err> {
-    Self::parse(s).ok_or_else(|| WasmHostError::InvalidManifest(format!("unknown wasm backtrace mode {:?} (expected one of: disable, environment, enable)", s.trim())))
+define_str_enum! {
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+  pub enum WasmBacktraceMode ("wasm backtrace mode", "disable, environment, enable") {
+    Disable => "disable",
+    #[default]
+    Environment => "environment",
+    Enable => "enable",
   }
 }
 #[cfg(not(target_arch = "wasm32"))]

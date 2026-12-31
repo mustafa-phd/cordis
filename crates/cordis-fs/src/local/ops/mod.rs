@@ -4,7 +4,7 @@ use super::{
   },
   io_util::{
     Op, cap_meta, cap_to_stats, decode_os, denied, dev_ino_of, entry_type_of, err_for, inv, io_err, is_dir_err, is_escape_err, map_open_err, mismatch, ms_to_system_time, not_dir, path_to_url,
-    std_to_stats, to_entry, to_path, to_path_cow, to_version,
+    permissions_from_mode, std_to_stats, to_entry, to_path, to_path_cow, to_version,
   },
   safe_open::{SafeOpenOptions, open_dir_nofollow, walk_dirs_nofollow},
 };
@@ -343,14 +343,7 @@ pub(in crate::local) fn to_std_file_times(times: FileTimes, url: &Url) -> FsResu
   Ok(st)
 }
 fn set_std_permissions(file: &std::fs::File, mode: u32, url: &Url) -> FsResult<()> {
-  #[cfg(unix)]
-  let perms = std::fs::Permissions::from_mode(mode & 0o7777);
-  #[cfg(not(unix))]
-  let perms = {
-    let mut p = file.metadata().map_err(|e| io_err(e, url, Op::Mut))?.permissions();
-    p.set_readonly((mode & 0o222) == 0);
-    p
-  };
+  let perms = permissions_from_mode(mode, || Ok(file.metadata()?.permissions())).map_err(|e| io_err(e, url, Op::Mut))?;
   file.set_permissions(perms).map_err(|e| io_err(e, url, Op::Mut))
 }
 
