@@ -17,6 +17,7 @@ mod insights_regression;
 mod security_and_proxy;
 mod socks_and_perf;
 mod sse;
+mod tls_info;
 #[cfg(not(target_arch = "wasm32"))]
 mod trailers;
 #[cfg(not(target_arch = "wasm32"))]

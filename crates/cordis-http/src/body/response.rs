@@ -1,5 +1,5 @@
 use super::{BoxByteStream, HttpRequestMeta, HttpVersion, TrailersFuture};
-use crate::{error::HttpError, headers::HttpHeaders, url::from_postcard_bytes};
+use crate::{error::HttpError, headers::HttpHeaders, security::TlsInfo, url::from_postcard_bytes};
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::de::DeserializeOwned;
@@ -296,6 +296,7 @@ pub struct HttpResponse {
   meta: Option<HttpRequestMeta>,
   version: Option<HttpVersion>,
   remote_addr: Option<SocketAddr>,
+  tls_info: Option<Arc<TlsInfo>>,
 }
 
 macro_rules! resp_accessors {
@@ -325,6 +326,15 @@ impl HttpResponse {
     body_fwd: [content_length -> Option<u64>: content_length, stream -> BoxByteStream: into_stream, cancel -> (): cancel, take_trailers_receiver -> Option<TrailersFuture>: take_trailers_receiver];
     dec: [#[cfg(feature = "json")] json => decode_json_bytes, postcard => from_postcard_bytes]
   );
+
+  pub fn tls_info(&self) -> Option<&TlsInfo> {
+    self.tls_info.as_deref()
+  }
+
+  pub fn with_tls_info(mut self, v: TlsInfo) -> Self {
+    self.tls_info = Some(Arc::new(v));
+    self
+  }
 
   #[cfg(not(target_arch = "wasm32"))]
   pub(super) fn meta_is_head(&self) -> bool {
@@ -367,12 +377,15 @@ impl HttpResponse {
   }
 
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn from_parts(status: u16, status_text: &'static str, headers: HttpHeaders, url: String, body: ResponseBody, version: Option<HttpVersion>, remote_addr: Option<SocketAddr>) -> Self {
-    Self { status, status_text: Cow::Borrowed(status_text), headers, url, body, meta: None, version, remote_addr }
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn from_parts(
+    status: u16, status_text: &'static str, headers: HttpHeaders, url: String, body: ResponseBody, version: Option<HttpVersion>, remote_addr: Option<SocketAddr>, tls_info: Option<Arc<TlsInfo>>,
+  ) -> Self {
+    Self { status, status_text: Cow::Borrowed(status_text), headers, url, body, meta: None, version, remote_addr, tls_info }
   }
 
   fn with_body(status: u16, status_text: impl Into<Cow<'static, str>>, body: ResponseBody) -> Self {
-    Self { status, status_text: status_text.into(), headers: HttpHeaders::new(), url: String::new(), body, meta: None, version: None, remote_addr: None }
+    Self { status, status_text: status_text.into(), headers: HttpHeaders::new(), url: String::new(), body, meta: None, version: None, remote_addr: None, tls_info: None }
   }
 
   fn status_err(&self, with_resp: Option<Self>) -> HttpError {

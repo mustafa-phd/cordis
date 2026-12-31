@@ -2,6 +2,8 @@ use super::super::proxy_wire::{TlsArg, conn_err, typed_conn_err};
 use super::super::trailer_wire::{PendingReqTrailers, TrailerRegistry, TrailerWireConnector};
 use super::pool::TcpSocketOptions;
 use crate::error::HttpErrorCode;
+#[cfg(feature = "tls")]
+use crate::security::TlsInfo;
 use crate::security::{SSRF_BLOCKED_PREFIX, is_blocked_ip};
 use crate::settings::{HttpVersionPolicy, TcpKeepaliveConfig};
 use cordis_core::FastMap;
@@ -13,7 +15,11 @@ use ntex::io::{Base, Filter, FilterBuf, FilterLayer, Io, Layer, types::HttpProto
 use ntex::tls::rustls::TlsConnector;
 use ntex::{Error as NtexError, SharedCfg, service::Ctx, service::Service, time::timeout};
 #[cfg(feature = "tls")]
+use std::io::{BufRead, IoSlice, Write};
+#[cfg(feature = "tls")]
 use std::sync::Arc;
+#[cfg(feature = "tls")]
+use std::task::Poll;
 use std::{cell::RefCell, future::Future, io, net::IpAddr, net::SocketAddr, pin::Pin, rc::Rc, time::Duration};
 
 pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
@@ -302,11 +308,245 @@ impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Erro
     Ok(io)
   }
 }
+#[cfg(feature = "tls")]
+pub(super) type TlsInfoKey = (String, u16, Option<SocketAddr>);
+#[cfg(feature = "tls")]
+pub(super) type TlsInfoStore = Rc<RefCell<cordis_core::LruCache<TlsInfoKey, Arc<TlsInfo>>>>;
+#[cfg(not(feature = "tls"))]
+#[derive(Clone)]
+pub(super) struct TlsInfoStore;
+#[cfg(feature = "tls")]
+fn strip_host_port(host: &str) -> &str {
+  if let Some(rest) = host.strip_prefix('[') {
+    rest.split_once(']').map_or(host, |(ip, _)| ip)
+  } else {
+    match host.split_once(':') {
+      Some((name, port)) if !port.contains(':') => name,
+      _ => host,
+    }
+  }
+}
+#[cfg(feature = "tls")]
+pub(super) fn tls_info_key(host: &str, port: u16, addr: Option<SocketAddr>) -> TlsInfoKey {
+  (strip_host_port(host).to_ascii_lowercase(), port, addr)
+}
+#[cfg(feature = "tls")]
+#[derive(Debug)]
+struct CaptureTlsFilter {
+  session: RefCell<rustls::ClientConnection>,
+}
+#[cfg(feature = "tls")]
+impl CaptureTlsFilter {
+  fn write_pages(session: &mut rustls::ClientConnection, src: &mut ntex::util::BytePages) -> io::Result<usize> {
+    let n = if src.num_pages() <= 1 {
+      let Some(page) = src.iter().next() else {
+        return Ok(0);
+      };
+      session.writer().write(page)?
+    } else {
+      let mut bufs = [IoSlice::new(&[]); 32];
+      let mut num = 0;
+      for (buf, page) in bufs.iter_mut().zip(src.iter()) {
+        *buf = IoSlice::new(page);
+        num += 1;
+      }
+      session.writer().write_vectored(&bufs[..num])?
+    };
+    src.advance_to(n);
+    Ok(n)
+  }
+  fn write_buf(session: &mut rustls::ClientConnection, w_src: &mut ntex::util::BytePages, w_dst: &mut ntex::util::BytePages) -> io::Result<()> {
+    loop {
+      while session.wants_write() {
+        match session.write_tls(w_dst) {
+          Ok(0) => break,
+          Ok(_) => {}
+          Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
+          Err(err) => return Err(err),
+        }
+      }
+      if Self::write_pages(session, w_src)? == 0 {
+        return Ok(());
+      }
+      if session.wants_write() && w_src.is_empty() {
+        w_dst.try_get_current_from(w_src);
+      }
+    }
+  }
+  fn read_plaintext(session: &mut rustls::ClientConnection, buf: &FilterBuf<'_>, peer_closed: &mut bool) -> io::Result<()> {
+    while let Some(drained) = buf.with_read_src(|src| -> io::Result<_> {
+      let Some(src) = src else {
+        return Ok(None);
+      };
+      if !src.is_empty() {
+        session.read_tls(src)?;
+      }
+      Ok(Some(src.is_empty()))
+    })? {
+      let state = session.process_new_packets().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+      let new_b = state.plaintext_bytes_to_read();
+      if new_b > 0 {
+        buf.with_read_buffers(|_, dst| -> io::Result<()> {
+          let mut out = dst.spare_writer(new_b);
+          let mut reader = session.reader();
+          let mut remaining = new_b;
+          while remaining > 0 {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+              break;
+            }
+            let n = chunk.len().min(remaining);
+            out.extend_from_slice(&chunk[..n]);
+            reader.consume(n);
+            remaining -= n;
+          }
+          Ok(())
+        })?;
+      }
+      if state.peer_has_closed() {
+        *peer_closed = true;
+        break;
+      } else if drained {
+        break;
+      }
+    }
+    Ok(())
+  }
+}
+#[cfg(feature = "tls")]
+impl FilterLayer for CaptureTlsFilter {
+  fn query(&self, id: std::any::TypeId) -> Option<Box<dyn std::any::Any>> {
+    if id == std::any::TypeId::of::<HttpProtocol>() {
+      let proto = if self.session.try_borrow().ok().and_then(|s| s.alpn_protocol().map(|p| p == b"h2")).unwrap_or(false) { HttpProtocol::Http2 } else { HttpProtocol::Http1 };
+      return Some(Box::new(proto));
+    }
+    None
+  }
+  fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+    let mut peer_closed = false;
+    let result = {
+      let mut session = self.session.borrow_mut();
+      let mut res = Self::read_plaintext(&mut session, buf, &mut peer_closed);
+      if !session.is_handshaking() {
+        let _ = session.writer().write(&[]);
+        if session.wants_write() {
+          let flushed = buf.with_write_buffers(|_, w_dst| {
+            while session.wants_write() {
+              session.write_tls(w_dst)?;
+            }
+            Ok(())
+          });
+          if res.is_ok() {
+            res = flushed;
+          }
+        }
+        if res.is_ok() && !peer_closed && buf.io().is_read_eof() && buf.io().is_active() {
+          res = Err(io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed connection without TLS close_notify"));
+        }
+      }
+      res
+    };
+    if peer_closed {
+      buf.io().close();
+    }
+    result
+  }
+  fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+    let mut session = self.session.borrow_mut();
+    buf.with_write_buffers(|w_src, w_dst| Self::write_buf(&mut session, w_src, w_dst))
+  }
+  fn shutdown(&self, buf: &FilterBuf<'_>) -> io::Result<Poll<()>> {
+    let mut session = self.session.borrow_mut();
+    buf.with_write_buffers(|w_src, w_dst| Self::write_buf(&mut session, w_src, w_dst))?;
+    session.send_close_notify();
+    buf.with_write_buffers(|_, w_dst| -> io::Result<()> {
+      while session.wants_write() {
+        session.write_tls(w_dst)?;
+      }
+      Ok(())
+    })?;
+    if session.wants_write() {
+      return Ok(Poll::Pending);
+    }
+    let state = session.process_new_packets().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if state.peer_has_closed() || buf.io().is_read_eof() { Ok(Poll::Ready(())) } else { Ok(Poll::Pending) }
+  }
+}
+#[cfg(feature = "tls")]
+#[derive(Clone)]
+struct CaptureTlsConnector<S> {
+  inner: S,
+  config: Arc<rustls::ClientConfig>,
+  store: TlsInfoStore,
+}
+#[cfg(feature = "tls")]
+impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>>> Service<SharedCfg, Connect<ntex::url::Url>> for CaptureTlsConnector<S> {
+  type Res = Io<Layer<CaptureTlsFilter, F>>;
+  type Error = NtexError<ConnectError>;
+  async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
+    let host = strip_host_port(req.host()).to_owned();
+    let key = tls_info_key(&host, req.port(), req.addrs().next());
+    let io = ctx.call(&self.inner, req).await?;
+    let name = rustls::pki_types::ServerName::try_from(host).map_err(|e| NtexError::from(ConnectError::Io(io::Error::other(e))))?;
+    let mut session = rustls::ClientConnection::new(Arc::clone(&self.config), name).map_err(|e| NtexError::from(ConnectError::Io(io::Error::other(e))))?;
+    session.set_buffer_limit(Some(io.cfg().write_size().capacity()));
+    let io = io.add_filter(CaptureTlsFilter { session: RefCell::new(session) });
+    let mut eof = false;
+    loop {
+      if let Err(err) = io.flush(false).await {
+        if err.kind() == io::ErrorKind::UnexpectedEof && !io.filter().session.borrow().is_handshaking() {
+          break;
+        }
+        return Err(NtexError::from(ConnectError::Io(err)));
+      }
+      if !io.filter().session.borrow().is_handshaking() {
+        break;
+      }
+      if eof {
+        return Err(conn_err(io::ErrorKind::UnexpectedEof, "disconnected"));
+      }
+      match io.read_notify().await {
+        Ok(Some(())) => {}
+        Ok(None) => eof = true,
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof && !io.filter().session.borrow().is_handshaking() => break,
+        Err(err) => return Err(NtexError::from(ConnectError::Io(err))),
+      }
+    }
+    let info = Arc::new(TlsInfo::from_rustls_client(&io.filter().session.borrow()));
+    self.store.borrow_mut().insert(key, info);
+    Ok(io)
+  }
+}
+#[cfg(feature = "tls")]
+fn attach_tls_connector<F, C>(
+  b: ntex::client::ClientBuilder, base_tls: C, connect_timeout_ms: Option<u64>, http_version: HttpVersionPolicy, trailers: (TrailerRegistry, Option<PendingReqTrailers>, bool), need_h1_wire: bool,
+) -> ntex::client::ClientBuilder
+where
+  F: Filter,
+  C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static,
+{
+  let (registry, req_trailers, capture_trailers) = trailers;
+  if matches!(http_version, HttpVersionPolicy::Http2Only | HttpVersionPolicy::Http2PriorKnowledge) {
+    if req_trailers.is_none() {
+      b.tls_connector(TimeoutConnector(RequireHttp2Connector(base_tls), connect_timeout_ms))
+    } else {
+      let tls_conn = TrailerWireConnector { inner: base_tls, registry, req_trailers, capture_trailers };
+      b.tls_connector(TimeoutConnector(RequireHttp2Connector(tls_conn), connect_timeout_ms))
+    }
+  } else if !need_h1_wire {
+    b.tls_connector(TimeoutConnector(base_tls, connect_timeout_ms))
+  } else {
+    let tls_conn = TrailerWireConnector { inner: base_tls, registry, req_trailers, capture_trailers };
+    b.tls_connector(TimeoutConnector(tls_conn, connect_timeout_ms))
+  }
+}
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static>(
   conn: C, tls: &TlsArg, cfg: SharedCfg, connect_timeout_ms: Option<u64>, with_tls: bool, http_version: HttpVersionPolicy, trailers: (TrailerRegistry, Option<PendingReqTrailers>, bool),
+  tls_info_store: Option<TlsInfoStore>,
 ) -> Client {
   #[cfg(not(feature = "tls"))]
-  let _ = (tls, with_tls);
+  let _ = (tls, with_tls, tls_info_store);
   let (registry, req_trailers, capture_trailers) = trailers;
   let need_h1_wire = capture_trailers || req_trailers.is_some();
   let b = Client::builder();
@@ -325,19 +565,13 @@ pub(super) fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::u
   };
   #[cfg(feature = "tls")]
   let b = if with_tls {
-    let base_tls = TlsConnector::from(Arc::clone(tls)).connector(conn);
-    if matches!(http_version, HttpVersionPolicy::Http2Only | HttpVersionPolicy::Http2PriorKnowledge) {
-      if req_trailers.is_none() {
-        b.tls_connector(TimeoutConnector(RequireHttp2Connector(base_tls), connect_timeout_ms))
-      } else {
-        let tls_conn = TrailerWireConnector { inner: base_tls, registry, req_trailers, capture_trailers };
-        b.tls_connector(TimeoutConnector(RequireHttp2Connector(tls_conn), connect_timeout_ms))
-      }
-    } else if !need_h1_wire {
-      b.tls_connector(TimeoutConnector(base_tls, connect_timeout_ms))
+    let tls_trailers = (registry, req_trailers, capture_trailers);
+    if let Some(store) = tls_info_store {
+      let base_tls = CaptureTlsConnector { inner: conn, config: Arc::clone(tls), store };
+      attach_tls_connector(b, base_tls, connect_timeout_ms, http_version, tls_trailers, need_h1_wire)
     } else {
-      let tls_conn = TrailerWireConnector { inner: base_tls, registry, req_trailers, capture_trailers };
-      b.tls_connector(TimeoutConnector(tls_conn, connect_timeout_ms))
+      let base_tls = TlsConnector::from(Arc::clone(tls)).connector(conn);
+      attach_tls_connector(b, base_tls, connect_timeout_ms, http_version, tls_trailers, need_h1_wire)
     }
   } else {
     b

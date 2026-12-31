@@ -3,7 +3,7 @@ use super::super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnec
 use super::super::trailer_wire::{PendingReqTrailers, TrailerRegistry};
 #[cfg(unix)]
 use super::connect::UnixSocketConnector;
-use super::connect::{HappyEyeballsConnector, PreconnectMap, build_ntex_client};
+use super::connect::{HappyEyeballsConnector, PreconnectMap, TlsInfoStore, build_ntex_client};
 use crate::AsciiStr;
 use crate::proxy::ProxyScheme;
 use crate::security::{DnsCacheConfig, SharedDnsResolver, SsrfDnsCache};
@@ -18,6 +18,9 @@ use std::{
 };
 
 const AUTHORITY_TARGET_CAP: usize = 4096;
+#[cfg(feature = "tls")]
+const TLS_INFO_CACHE_CAP: usize = 256;
+pub(super) type PooledClient = (Client, Option<TlsInfoStore>);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(in crate::transport) struct TcpSocketOptions {
@@ -35,6 +38,7 @@ impl TcpSocketOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct PoolKeyBase {
   pub(super) tls_digest: Option<[u8; 32]>,
+  pub(super) capture_tls_info: bool,
   pub(super) http_version: HttpVersionPolicy,
   pub(super) no_keep_alive: bool,
   pub(super) capture_trailers: bool,
@@ -316,7 +320,7 @@ impl Deref for ActiveDns<'_> {
   }
 }
 pub(super) struct WorkerEnv {
-  pub(super) pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>,
+  pub(super) pool: Rc<RefCell<LruCache<ClientPoolKey, PooledClient>>>,
   pub(super) authority_targets: Rc<RefCell<AuthorityTargets>>,
   pub(super) preconnected: PreconnectMap,
   pub(super) next_ticket: Rc<Cell<u64>>,
@@ -359,9 +363,22 @@ impl WorkerEnv {
     (pair.0, ActiveDns::Custom(pair.1))
   }
 }
-fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>) -> Client {
-  let PoolKeyBase { http_version, no_keep_alive: no_ka, capture_trailers, idle_secs, max_idle_per_host, block_private_ips: bp, allow_loopback: lb, connect_timeout: connect_to, tcp_opts, .. } =
-    key.base;
+fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>) -> PooledClient {
+  let PoolKeyBase {
+    capture_tls_info,
+    http_version,
+    no_keep_alive: no_ka,
+    capture_trailers,
+    idle_secs,
+    max_idle_per_host,
+    block_private_ips: bp,
+    allow_loopback: lb,
+    connect_timeout: connect_to,
+    tcp_opts,
+    ..
+  } = key.base;
+  #[cfg(not(feature = "tls"))]
+  let _ = capture_tls_info;
   let lt = (bp && !no_ka && !env.pin_ttl.is_zero()).then(|| env.pin_ttl.as_secs().clamp(1, u16::MAX as u64) as u16);
   let cfg = |a, b| {
     let ka = if no_ka { 0 } else { lt.map_or(idle_secs, |l| idle_secs.min(l)) };
@@ -373,35 +390,57 @@ fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef
   };
   let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa: Option<&[SocketAddr]>| ProxyBase::new(p.host.clone(), pa.map(Arc::from), bp, ph, tls, tcp_opts);
   let trailers = (env.trailer_registry.clone(), req_trailers, capture_trailers);
+  let new_tls_store = || -> Option<TlsInfoStore> {
+    #[cfg(feature = "tls")]
+    {
+      capture_tls_info.then(|| Rc::new(RefCell::new(LruCache::with_capacity(TLS_INFO_CACHE_CAP))))
+    }
+    #[cfg(not(feature = "tls"))]
+    {
+      None
+    }
+  };
   match (key.unix_socket, key.target, &init.proxy) {
     #[cfg(unix)]
-    (Some(uds_path), _, _) => build_ntex_client(UnixSocketConnector { path: uds_path.to_owned() }, tls, cfg("cordis-http-uds-noka", "cordis-http-uds"), connect_to, true, http_version, trailers),
+    (Some(uds_path), _, _) => {
+      let store = new_tls_store();
+      (build_ntex_client(UnixSocketConnector { path: uds_path.to_owned() }, tls, cfg("cordis-http-uds-noka", "cordis-http-uds"), connect_to, true, http_version, trailers, store.clone()), store)
+    }
     (_, Some(PoolTarget { scheme, addrs: pa, .. }), Some(p)) if scheme.is_socks() => {
       let conn = SocksProxyConnector { base: pbase(p, false, pa), scheme, auth: p.socks_auth_zeroizing(), sanitized: p.sanitized_url.clone(), allow_loopback: lb };
-      build_ntex_client(conn, tls, cfg("cordis-http-proxy-socks-noka", "cordis-http-proxy-socks"), connect_to, true, http_version, trailers)
+      let store = new_tls_store();
+      (build_ntex_client(conn, tls, cfg("cordis-http-proxy-socks-noka", "cordis-http-proxy-socks"), connect_to, true, http_version, trailers, store.clone()), store)
     }
     (_, Some(PoolTarget { is_https: true, scheme, addrs: pa, .. }), Some(p)) => {
       let conn = ProxyConnectConnector { base: pbase(p, scheme.is_https(), pa), auth: p.authorization.clone(), sanitized: p.sanitized_url.clone() };
-      build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version, trailers)
+      let store = new_tls_store();
+      (build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version, trailers, store.clone()), store)
     }
     (_, Some(PoolTarget { is_https: false, scheme, addrs: pa, .. }), Some(p)) => {
-      build_ntex_client(HttpProxyConnector(pbase(p, scheme.is_https(), pa)), tls, cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"), connect_to, false, http_version, trailers)
+      (build_ntex_client(HttpProxyConnector(pbase(p, scheme.is_https(), pa)), tls, cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"), connect_to, false, http_version, trailers, None), None)
     }
-    _ => build_ntex_client(
-      HappyEyeballsConnector { block_private_ips: bp, allow_loopback: lb, preconnected: Rc::clone(&env.preconnected), tcp_opts },
-      tls,
-      if bp { cfg("cordis-http-direct-ssrf-noka", "cordis-http-direct-ssrf") } else { cfg("cordis-http-direct-noka", "cordis-http-direct") },
-      connect_to,
-      true,
-      http_version,
-      trailers,
-    ),
+    _ => {
+      let store = new_tls_store();
+      (
+        build_ntex_client(
+          HappyEyeballsConnector { block_private_ips: bp, allow_loopback: lb, preconnected: Rc::clone(&env.preconnected), tcp_opts },
+          tls,
+          if bp { cfg("cordis-http-direct-ssrf-noka", "cordis-http-direct-ssrf") } else { cfg("cordis-http-direct-noka", "cordis-http-direct") },
+          connect_to,
+          true,
+          http_version,
+          trailers,
+          store.clone(),
+        ),
+        store,
+      )
+    }
   }
 }
-pub(super) fn build_dedicated_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: PendingReqTrailers) -> Client {
+pub(super) fn build_dedicated_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: PendingReqTrailers) -> PooledClient {
   build_client_for_key(env, init, key, tls, Some(req_trailers))
 }
-pub(super) fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg) -> Client {
+pub(super) fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg) -> PooledClient {
   let mut pool = env.pool.borrow_mut();
   pool.get(&key as &dyn ClientPoolLookup).cloned().unwrap_or_else(|| {
     let client = build_client_for_key(env, init, key, tls, None);
