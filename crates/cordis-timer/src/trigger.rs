@@ -430,7 +430,7 @@ impl Trigger for CalendarIntervalTrigger {
     };
     #[cfg(feature = "cron-tz")]
     if self.preserve_hour_of_day_across_dst && !matches!(self.timezone, CronTimeZone::Utc) {
-      return self.next_fire_ms_zoned(target);
+      return self.next_fire_ms_zoned(target.max(self.anchor_ms));
     }
     ret_if!(target <= self.anchor_ms, Some(self.anchor_ms));
     let step = i64::from(self.step);
