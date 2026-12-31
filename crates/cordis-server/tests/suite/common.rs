@@ -550,6 +550,34 @@ pub(crate) async fn start_h2_server(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (
 }
 
 #[cfg(feature = "tls")]
+#[derive(Debug)]
+pub(crate) enum TlsProbeErr {
+  ConnectIo { kind: std::io::ErrorKind, msg: String },
+  SendIo { kind: std::io::ErrorKind, msg: String },
+  Unexpected(String),
+}
+
+#[cfg(feature = "tls")]
+pub(crate) async fn probe_tls_get(port: u16, path: &'static str, tls_cfg: HttpTlsConfig, alpn: Vec<Vec<u8>>, name: &'static str) -> Result<(u16, String), TlsProbeErr> {
+  run_tls_client(tls_cfg, alpn, name, move |client| async move {
+    let resp = match client.request(ntex::http::Method::GET, format!("https://localhost:{port}{path}")).send().await {
+      Ok(r) => r,
+      Err(err) => {
+        return Err(match &*err {
+          ntex::client::error::ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io))) => TlsProbeErr::ConnectIo { kind: io.kind(), msg: io.to_string() },
+          ntex::client::error::ClientError::Send(io) => TlsProbeErr::SendIo { kind: io.kind(), msg: io.to_string() },
+          other => TlsProbeErr::Unexpected(format!("{other:?}: {other}")),
+        });
+      }
+    };
+    let body = resp.body().await.map_err(|e| TlsProbeErr::Unexpected(format!("body error: {e}")))?;
+    Ok((resp.status().as_u16(), String::from_utf8_lossy(&body).into_owned()))
+  })
+  .await
+  .expect("tls client task setup")
+}
+
+#[cfg(feature = "tls")]
 pub(crate) async fn run_h2_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: Future<Output = T>, T: Send + 'static>(cert_pem: Vec<u8>, f: F) -> T {
   run_tls_client(HttpTlsConfig::new().with_custom_ca_pem(cert_pem), vec![b"h2".to_vec()], "h2-test-client", f).await.unwrap()
 }

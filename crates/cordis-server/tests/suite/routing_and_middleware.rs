@@ -46,8 +46,6 @@ use cordis_ssr::{RenderOptions, h};
 use futures_util::future::join_all;
 use futures_util::stream;
 #[cfg(feature = "tls")]
-use ntex::http::Method;
-#[cfg(feature = "tls")]
 use rcgen::ExtendedKeyUsagePurpose;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "json")]
@@ -63,7 +61,7 @@ use crate::common::{
   send_get_hdr, send_post, send_post_ct, send_raw, start_default, start_no_comp, start_server, start_with, text_route, timed, trace_on_send, trace_pre_noop, trace_wrap_hdr, typed_get, wasm_typed,
 };
 #[cfg(feature = "tls")]
-use crate::common::{generate_ca, generate_leaf, run_tls_client};
+use crate::common::{TlsProbeErr, generate_ca, generate_leaf, probe_tls_get};
 
 fn gate() -> (Arc<Notify>, Arc<Notify>) {
   (Arc::new(Notify::new()), Arc::new(Notify::new()))
@@ -2907,13 +2905,6 @@ async fn tls_config_validation_and_live_mtls_matrix() {
   let good_cli = generate_leaf(vec!["client.cordis.test".into()], "trusted-client", ExtendedKeyUsagePurpose::ClientAuth, &trusted_issuer);
   let bad_cli = generate_leaf(vec!["rogue.cordis.test".into()], "untrusted-client", ExtendedKeyUsagePurpose::ClientAuth, &rogue_issuer);
 
-  #[derive(Debug)]
-  enum TlsProbeErr {
-    ConnectIo { kind: std::io::ErrorKind, msg: String },
-    SendIo { kind: std::io::ErrorKind, msg: String },
-    Unexpected(String),
-  }
-
   let assert_mtls_rejected = |err: TlsProbeErr, expected_alerts: &[&str], label: &str| match err {
     TlsProbeErr::ConnectIo { kind, msg } | TlsProbeErr::SendIo { kind, msg } => {
       assert!(!matches!(kind, std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::TimedOut), "{label}: unrelated transport error ({kind:?}): {msg}");
@@ -2926,24 +2917,7 @@ async fn tls_config_validation_and_live_mtls_matrix() {
     TlsProbeErr::Unexpected(msg) => panic!("{label}: expected TLS handshake/certificate rejection, got unrelated error: {msg}"),
   };
 
-  let send_tls = |port: u16, tls_cfg: HttpTlsConfig, alpn: Vec<Vec<u8>>| async move {
-    run_tls_client(tls_cfg, alpn, "mtls-test-client", move |client| async move {
-      let resp = match client.request(Method::GET, format!("https://localhost:{port}/whoami")).send().await {
-        Ok(r) => r,
-        Err(err) => {
-          return Err(match &*err {
-            ntex::client::error::ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io))) => TlsProbeErr::ConnectIo { kind: io.kind(), msg: io.to_string() },
-            ntex::client::error::ClientError::Send(io) => TlsProbeErr::SendIo { kind: io.kind(), msg: io.to_string() },
-            other => TlsProbeErr::Unexpected(format!("{other:?}: {other}")),
-          });
-        }
-      };
-      let body = resp.body().await.map_err(|e| TlsProbeErr::Unexpected(format!("body error: {e}")))?;
-      Ok::<_, TlsProbeErr>((resp.status().as_u16(), String::from_utf8_lossy(&body).into_owned()))
-    })
-    .await
-    .expect("tls client task setup")
-  };
+  let send_tls = |port: u16, tls_cfg: HttpTlsConfig, alpn: Vec<Vec<u8>>| probe_tls_get(port, "/whoami", tls_cfg, alpn, "mtls-test-client");
 
   let alpn_both = || vec![b"h2".to_vec(), b"http/1.1".to_vec()];
   let alpn_h1 = || vec![b"http/1.1".to_vec()];
@@ -3033,14 +3007,8 @@ async fn tls_key_redaction_zeroize_and_version_bounds() {
   assert_internal_err(build_ntex_tls_server_config(&pq_max12), "require_pq_kex");
 
   // 4. Live TLS 1.2-only and TLS 1.3-only handshakes
-  #[derive(Debug)]
-  enum TlsVersionProbeErr {
-    ConnectIo { kind: std::io::ErrorKind, msg: String },
-    SendIo { kind: std::io::ErrorKind, msg: String },
-    Unexpected(String),
-  }
-  let assert_tls_version_rejected = |err: TlsVersionProbeErr, label: &str| match err {
-    TlsVersionProbeErr::ConnectIo { kind, msg } | TlsVersionProbeErr::SendIo { kind, msg } => {
+  let assert_tls_version_rejected = |err: TlsProbeErr, label: &str| match err {
+    TlsProbeErr::ConnectIo { kind, msg } | TlsProbeErr::SendIo { kind, msg } => {
       assert!(!matches!(kind, std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::TimedOut), "{label}: unrelated transport error ({kind:?}): {msg}");
       let lower = msg.to_ascii_lowercase();
       let is_tls_version_or_handshake = lower.contains("protocolversion")
@@ -3054,26 +3022,9 @@ async fn tls_key_redaction_zeroize_and_version_bounds() {
         "{label}: expected TLS handshake/protocol-version failure with InvalidData/Other, got kind={kind:?}, msg={msg}"
       );
     }
-    TlsVersionProbeErr::Unexpected(msg) => panic!("{label}: expected TLS handshake/protocol-version failure, got unrelated error: {msg}"),
+    TlsProbeErr::Unexpected(msg) => panic!("{label}: expected TLS handshake/protocol-version failure, got unrelated error: {msg}"),
   };
-  let send_ver = |port: u16, tls_cfg: HttpTlsConfig| async move {
-    run_tls_client(tls_cfg, vec![b"http/1.1".to_vec()], "tls-version-client", move |client| async move {
-      let resp = match client.request(Method::GET, format!("https://localhost:{port}/ver")).send().await {
-        Ok(r) => r,
-        Err(err) => {
-          return Err(match &*err {
-            ntex::client::error::ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io))) => TlsVersionProbeErr::ConnectIo { kind: io.kind(), msg: io.to_string() },
-            ntex::client::error::ClientError::Send(io) => TlsVersionProbeErr::SendIo { kind: io.kind(), msg: io.to_string() },
-            other => TlsVersionProbeErr::Unexpected(format!("{other:?}: {other}")),
-          });
-        }
-      };
-      let body = resp.body().await.map_err(|e| TlsVersionProbeErr::Unexpected(format!("body error: {e}")))?;
-      Ok::<_, TlsVersionProbeErr>((resp.status().as_u16(), String::from_utf8_lossy(&body).into_owned()))
-    })
-    .await
-    .expect("tls client task setup")
-  };
+  let send_ver = |port: u16, tls_cfg: HttpTlsConfig| probe_tls_get(port, "/ver", tls_cfg, vec![b"http/1.1".to_vec()], "tls-version-client");
   let base_cli = || HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(ca.cert_pem.clone());
 
   // Server pinned to TLS 1.3 only

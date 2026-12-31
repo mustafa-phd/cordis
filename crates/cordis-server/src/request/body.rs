@@ -118,7 +118,7 @@ impl Request {
   pub async fn stream(&self) -> Res<BoxByteStream> {
     #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
     if let Some((layers, max_ratio)) = self.resolve_content_encodings()? {
-      return cordis_http::codec::decompress_stream(self.raw_stream().await?, &layers, self.effective_body_limit(), (max_ratio > 0).then_some(max_ratio), map_decompress_err);
+      return cordis_http::codec::decompress_stream(self.raw_stream().await?, &layers, self.effective_body_limit(), (max_ratio > 0).then_some(max_ratio), |e| map_decompress_err(&e));
     }
     self.raw_stream().await
   }
@@ -128,7 +128,7 @@ impl Request {
     if let Some((layers, max_ratio)) = self.resolve_content_encodings()? {
       let raw = self.raw_body_bytes().await?;
       bail_if!(raw.is_empty(), Ok(raw));
-      return cordis_http::codec::decompress_bytes_layers(raw, layers, self.effective_body_limit(), (max_ratio > 0).then_some(max_ratio)).await.map_err(map_decompress_err);
+      return cordis_http::codec::decompress_bytes_layers(raw, layers, self.effective_body_limit(), (max_ratio > 0).then_some(max_ratio)).await.map_err(|e| map_decompress_err(&e));
     }
     self.raw_body_bytes().await
   }
@@ -165,7 +165,7 @@ impl Request {
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-fn map_decompress_err(e: cordis_http::HttpError) -> ServerError {
+fn map_decompress_err(e: &cordis_http::HttpError) -> ServerError {
   if e.message().contains("exceeded max_body_bytes") || e.message().contains("exceeded safety ratio") {
     payload_too_large()
   } else {
