@@ -493,6 +493,12 @@ impl StreamDecoder {
   pub(super) fn push_into(&mut self, input: &[u8], b: &mut Budget, out: &mut Vec<u8>, scratch: &mut Vec<u8>, inline_cap: Option<usize>) -> Result<(usize, bool), HttpError> {
     bail_if!(input.is_empty(), Ok((0, false)));
     bail_if!(inline_cap == Some(0), Ok((0, true)));
+    let reserve_out = |out: &mut Vec<u8>| {
+      let cap = input.len().saturating_mul(4).min(b.rem.unwrap_or(usize::MAX)).min(inline_cap.unwrap_or(MAX_DECOMPRESS_PREALLOC)).min(MAX_DECOMPRESS_PREALLOC);
+      if out.capacity() - out.len() < cap {
+        out.reserve(cap - (out.capacity() - out.len()));
+      }
+    };
     match self {
       Self::DeflateInit(first) => {
         if first.is_none() && input.len() == 1 {
@@ -507,24 +513,27 @@ impl StreamDecoder {
         Ok((consumed.saturating_sub(usize::from(had_first)), hit_cap))
       }
       Self::Inflate { ended: true, .. } | Self::Br { ended: true, .. } => Ok((input.len(), false)),
-      _ => {
-        let cap = input.len().saturating_mul(4).min(b.rem.unwrap_or(usize::MAX)).min(inline_cap.unwrap_or(MAX_DECOMPRESS_PREALLOC)).min(MAX_DECOMPRESS_PREALLOC);
-        if out.capacity() - out.len() < cap {
-          out.reserve(cap - (out.capacity() - out.len()));
-        }
-        match self {
-          Self::Br { state, ended } => brotli_run_chunk(state, input, b, out, scratch, false, inline_cap).map(|(c, done, hit)| {
-            *ended = done;
-            (c, hit)
-          }),
-          Self::Gz(g) => g.1.push_into(g.0.dec_mut()?, input, b, out, scratch, inline_cap),
-          Self::Zstd(p, inf, st) => zstd_run_chunk(p.dec_mut()?, input, b, (out, scratch), inf, st, inline_cap),
-          Self::Inflate { dec, ended } => inflate_into(dec.dec_mut()?, input, b, out, scratch, false, inline_cap).map(|(c, done, hit)| {
-            *ended = done;
-            (c, hit)
-          }),
-          Self::DeflateInit(_) => Ok((0, false)),
-        }
+      Self::Br { state, ended } => {
+        reserve_out(out);
+        brotli_run_chunk(state, input, b, out, scratch, false, inline_cap).map(|(c, done, hit)| {
+          *ended = done;
+          (c, hit)
+        })
+      }
+      Self::Gz(g) => {
+        reserve_out(out);
+        g.1.push_into(g.0.dec_mut()?, input, b, out, scratch, inline_cap)
+      }
+      Self::Zstd(p, inf, st) => {
+        reserve_out(out);
+        zstd_run_chunk(p.dec_mut()?, input, b, (out, scratch), inf, st, inline_cap)
+      }
+      Self::Inflate { dec, ended } => {
+        reserve_out(out);
+        inflate_into(dec.dec_mut()?, input, b, out, scratch, false, inline_cap).map(|(c, done, hit)| {
+          *ended = done;
+          (c, hit)
+        })
       }
     }
   }

@@ -39,9 +39,9 @@ fn assert_no_proxy(cfg: &ProxyConfig, bypassed: &[&str], proxied: &[&str]) {
 #[test]
 fn proxy_config_validation_env_no_proxy_and_host_normalization() {
   use cordis_http::{HostPatternSet, IpRange, ResolvedProxy, is_blocked_hostname, normalize_hostname, split_host_port};
-  assert!(!req().block_private_ips && !req().allow_loopback);
+  assert!(req().config.block_private_ips.is_none() && req().config.allow_loopback.is_none());
   let rc = req().block_private_ips(true).allow_loopback(true);
-  assert!(rc.block_private_ips && rc.allow_loopback);
+  assert_eq!((rc.config.block_private_ips, rc.config.allow_loopback), (Some(true), Some(true)));
   for (a, b) in [
     ("::ffff:10.0.0.0/80", "::/80"),
     ("10.0.0.1/8", "10.0.0.0/8"),
@@ -2014,8 +2014,8 @@ http_test!(https_only_enforces_scheme_before_connecting_and_supports_overrides, 
   assert!(HttpConfig::new().https_only(true).effective_https_only());
   assert!(!HttpConfig::new().https_only(true).merge(&HttpConfig::new().https_only(false)).effective_https_only());
   assert!(HttpConfig::new().https_only(false).merge(&HttpConfig::new().https_only(true)).effective_https_only());
-  assert!(RequestConfig::new().https_only.is_none());
-  assert_eq!(RequestConfig::new().https_only(true).try_clone().unwrap().https_only, Some(true));
+  assert!(RequestConfig::new().config.https_only.is_none());
+  assert_eq!(RequestConfig::new().https_only(true).try_clone().unwrap().config.https_only, Some(true));
 
   struct CountingTransport(Arc<AtomicUsize>);
   impl HttpTransport for CountingTransport {
@@ -2043,7 +2043,7 @@ http_test!(https_only_enforces_scheme_before_connecting_and_supports_overrides, 
   assert_eq!(calls.load(Ordering::SeqCst), 2);
   // Per-request override disabling https_only works via builder and RequestConfig field
   assert_eq!(strict.get("http://plain.example/override").https_only(false).send().await.unwrap().text().await.unwrap(), "ok:http");
-  assert_eq!(req_text(&strict, "http://plain.example/field", RequestConfig { https_only: Some(false), ..RequestConfig::default() }).await, "ok:http");
+  assert_eq!(req_text(&strict, "http://plain.example/field", RequestConfig::default().https_only(false)).await, "ok:http");
   assert_eq!(calls.load(Ordering::SeqCst), 4);
   // Relative URL against http:// base_url is also rejected before connecting
   let with_http_base = strict.extend(HttpConfig::new().base_url("http://base.example"));
@@ -2057,11 +2057,7 @@ http_test!(https_only_enforces_scheme_before_connecting_and_supports_overrides, 
   assert_eq!(get_text(&permissive, "http://plain.example/default").await, "ok:http");
   assert_eq!(calls2.load(Ordering::SeqCst), 1);
   assert_err_code_msg(&permissive.get("http://plain.example/req-strict").https_only(true).send().await.unwrap_err(), HttpErrorCode::PolicyDenied, "https_only");
-  assert_err_code_msg(
-    &permissive.request("http://plain.example/req-field", RequestConfig { https_only: Some(true), ..RequestConfig::default() }).await.unwrap_err(),
-    HttpErrorCode::PolicyDenied,
-    "https_only",
-  );
+  assert_err_code_msg(&permissive.request("http://plain.example/req-field", RequestConfig::default().https_only(true)).await.unwrap_err(), HttpErrorCode::PolicyDenied, "https_only");
   assert_eq!(calls2.load(Ordering::SeqCst), 1);
   assert_eq!(permissive.get("https://secure.example/req-strict").https_only(true).send().await.unwrap().text().await.unwrap(), "ok:https");
   assert_eq!(calls2.load(Ordering::SeqCst), 2);

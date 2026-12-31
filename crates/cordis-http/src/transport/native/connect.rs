@@ -266,7 +266,7 @@ impl FilterLayer for H2PriorKnowledgeFilter {
     (id == std::any::TypeId::of::<HttpProtocol>()).then(|| Box::new(HttpProtocol::Http2) as Box<dyn std::any::Any>)
   }
   fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
-    buf.with_read_buffers(|src, dst| src.take().filter(|b| !b.is_empty()).into_iter().for_each(|b| if dst.is_empty() { *dst = b } else { dst.extend_from_slice(&b) }));
+    buf.with_read_buffers(|src, dst| src.take().filter(|b| !b.is_empty()).into_iter().for_each(|b| crate::transport::h1_wire::move_read_bytes(b, dst)));
     Ok(())
   }
   fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {

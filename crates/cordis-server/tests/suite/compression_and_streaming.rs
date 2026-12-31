@@ -1581,6 +1581,32 @@ async fn nonce_policy_disabled_boundary_behavior() {
 
 #[cfg(feature = "ssr")]
 #[tokio::test]
+async fn set_html_stream_with_options_rejects_invalid_explicit_csp_nonce_fail_closed() {
+  let (ctx, server) = start_no_comp().await;
+  let bad_nonce = "bad; default-src *\r\nX-Injected: yes";
+  for (path, policy) in [("/invalid-nonce-disabled", NoncePolicy::Disabled), ("/invalid-nonce-per-request", NoncePolicy::PerRequest)] {
+    get_sync(&server, &ctx, path, move |_, res| {
+      let meta = ResponseMeta::new();
+      let mut opts = RenderOptions::new().with_nonce_policy(policy).with_response_meta(meta.clone());
+      opts.nonce = Some(bad_nonce.into());
+      res.set_html_stream_with_options(ssr_suspense_doc("FailClosed", "should-not-stream"), opts);
+      assert!(meta.is_sealed(), "ResponseMeta must be sealed on invalid explicit nonce ({path})");
+      Ok(())
+    });
+  }
+  for path in ["/invalid-nonce-disabled", "/invalid-nonce-per-request"] {
+    let r = send_get(&server, path).await;
+    assert_eq!(r.status(), 500, "expected 500 fail-closed for {path}");
+    r.assert_headers(&[("content-type", Some("text/plain; charset=utf-8")), ("x-content-type-options", Some("nosniff")), ("content-security-policy", None), ("x-injected", None)]);
+    let body = r.text();
+    assert_eq!(body, "Internal Server Error", "body mismatch for {path}");
+    assert!(!body.contains("should-not-stream") && !body.contains("default-src"));
+  }
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "ssr")]
+#[tokio::test]
 async fn set_prepared_stream_boundary_behavior() {
   let (ctx, server) = start_no_comp().await;
   let dis = || RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled);

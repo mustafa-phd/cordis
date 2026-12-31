@@ -828,7 +828,7 @@ http_test!(status_error_timeout_abort_and_redirect_modes, {
   // Redirect modes
   let start = server.url_for("/start");
   assert_eq!(get_text(&http, &start).await, "arrived");
-  let manual = http.request(&start, RequestConfig { redirect: RedirectMode::Manual, ..Default::default() }).await.unwrap();
+  let manual = http.request(&start, RequestConfig::default().redirect(RedirectMode::Manual)).await.unwrap();
   assert_eq!((manual.status, manual.headers.get("location")), (302, Some("/dest")));
   expect_err_code(http.get(&start).redirect(RedirectMode::Error).send().await, HttpErrorCode::RedirectError);
 });

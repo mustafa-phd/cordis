@@ -333,11 +333,6 @@ impl NtexHttpTransport {
     let method_for_err = (signal.is_some() || req_timeout.is_some()).then(|| init.method.clone());
     let url_for_err = req_timeout.map(|_| sanitize_parsed_url(&url));
     let worker_tx = workers[slot].clone();
-    async fn race_caller<F: Future<Output = T>, T>(fut: F, to_spec: Option<(Duration, u64)>, sig: Option<&AbortSignal>, m: &str, u: &str) -> Result<T, HttpError> {
-      let timed = async { if let Some((dur, ms)) = to_spec { tokio::time::timeout(dur, fut).await.map_err(|_| HttpError::timeout(m, u, ms)) } else { Ok(fut.await) } };
-      let Some(s) = sig else { return timed.await };
-      crate::select_either(timed, s.aborted_with_reason()).await.unwrap_or_else(|r| Err(HttpError::aborted(r)))
-    }
     match worker_tx.try_send(WorkerCmd::Fetch { url, init, header_replay, tls, tls_digest, reply: tx }) {
       Ok(()) => {
         if signal.is_none() && req_timeout.is_none() {
@@ -347,7 +342,7 @@ impl NtexHttpTransport {
           Box::pin(async move {
             let m = method_for_err.as_deref().unwrap_or("GET");
             let u = url_for_err.as_deref().unwrap_or("");
-            race_caller(rx, to_spec, signal.as_ref(), m, u).await?.unwrap_or_else(|_| Err(net_err(m, u, "worker dropped reply")))
+            race_timeout_and_abort(rx, to_spec, signal.as_ref(), m, u, tokio::time::timeout).await?.unwrap_or_else(|_| Err(net_err(m, u, "worker dropped reply")))
           })
         }
       }
@@ -367,13 +362,21 @@ impl NtexHttpTransport {
             let Some((dl, ms)) = headers_dl.zip(req_timeout) else { return Ok(None) };
             dl.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).map(|rem| Some((rem, ms))).ok_or_else(|| HttpError::timeout(m_owned.as_ref(), &u_owned, ms))
           };
-          race_caller(worker_tx.send(cmd), rem_to()?, signal.as_ref(), &m_owned, &u_owned).await?.map_err(|_| net_err(&m_owned, &u_owned, "worker unavailable"))?;
-          race_caller(rx, rem_to()?, signal.as_ref(), &m_owned, &u_owned).await?.unwrap_or_else(|_| Err(net_err(&m_owned, &u_owned, "worker dropped reply")))
+          race_timeout_and_abort(worker_tx.send(cmd), rem_to()?, signal.as_ref(), &m_owned, &u_owned, tokio::time::timeout).await?.map_err(|_| net_err(&m_owned, &u_owned, "worker unavailable"))?;
+          race_timeout_and_abort(rx, rem_to()?, signal.as_ref(), &m_owned, &u_owned, tokio::time::timeout).await?.unwrap_or_else(|_| Err(net_err(&m_owned, &u_owned, "worker dropped reply")))
         })
       }
       Err(mpsc::error::TrySendError::Closed(WorkerCmd::Shutdown)) => Box::pin(async move { Err(net_err("GET", "", "worker unavailable")) }),
     }
   }
+}
+
+pub(super) async fn race_timeout_and_abort<F: Future<Output = T>, T, TF: Future<Output = Result<T, E>>, E>(
+  fut: F, to_spec: Option<(Duration, u64)>, sig: Option<&AbortSignal>, m: &str, u: &str, timeout_fn: impl FnOnce(Duration, F) -> TF,
+) -> Result<T, HttpError> {
+  let timed = async { if let Some((dur, ms)) = to_spec { timeout_fn(dur, fut).await.map_err(|_| HttpError::timeout(m, u, ms)) } else { Ok(fut.await) } };
+  let Some(s) = sig else { return timed.await };
+  crate::select_either(timed, s.aborted_with_reason()).await.unwrap_or_else(|r| Err(HttpError::aborted(r)))
 }
 
 impl HttpTransport for NtexHttpTransport {

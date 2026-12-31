@@ -14,6 +14,63 @@ type BodyBytes = NativeBytes;
 #[cfg(target_arch = "wasm32")]
 type BodyBytes = Bytes;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ExactLengthStream<S, E = ServerError> {
+  stream: Option<S>,
+  rem: u64,
+  map_err: fn(ServerError) -> E,
+  overflow_err: fn() -> E,
+  trunc_err: fn() -> E,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S, E> ExactLengthStream<S, E> {
+  pub(crate) fn new(stream: S, expected_len: u64, map_err: fn(ServerError) -> E, overflow_err: fn() -> E, trunc_err: fn() -> E) -> Self {
+    Self { stream: Some(stream), rem: expected_len, map_err, overflow_err, trunc_err }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: futures_util::Stream<Item = Res<NativeBytes>> + Unpin, E> futures_util::Stream for ExactLengthStream<S, E> {
+  type Item = Result<NativeBytes, E>;
+
+  fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+    use std::task::Poll;
+    let this = self.get_mut();
+    let Some(strm) = this.stream.as_mut() else { return Poll::Ready(None) };
+    loop {
+      match std::pin::Pin::new(&mut *strm).poll_next(cx) {
+        Poll::Pending => return Poll::Pending,
+        Poll::Ready(Some(Ok(c))) if c.is_empty() => {}
+        Poll::Ready(Some(Ok(c))) => {
+          return match this.rem.checked_sub(c.len() as u64) {
+            Some(next_rem) => {
+              this.rem = next_rem;
+              if next_rem == 0 {
+                this.stream = None;
+              }
+              Poll::Ready(Some(Ok(c)))
+            }
+            None => {
+              (this.stream, this.rem) = (None, 0);
+              Poll::Ready(Some(Err((this.overflow_err)())))
+            }
+          };
+        }
+        Poll::Ready(Some(Err(e))) => {
+          (this.stream, this.rem) = (None, 0);
+          return Poll::Ready(Some(Err((this.map_err)(e))));
+        }
+        Poll::Ready(None) => {
+          this.stream = None;
+          let rem = std::mem::take(&mut this.rem);
+          return Poll::Ready((rem > 0).then(|| Err((this.trunc_err)())));
+        }
+      }
+    }
+  }
+}
+
 pub enum FinalizedBody {
   Empty,
   Head {

@@ -213,33 +213,20 @@ pub(crate) mod native {
     }
   }
 
-  pub(crate) struct SegBuf<'a> {
-    buf: [&'a str; 16],
-    len: usize,
-    spill: Vec<&'a str>,
-  }
+  pub(crate) struct SegBuf<'a>(crate::InlineBuf<&'a str, 16>);
 
   impl<'a> SegBuf<'a> {
     pub(crate) fn from_rel_path(dec: &'a str) -> Self {
-      let mut out = Self { buf: [""; 16], len: 0, spill: Vec::new() };
+      let mut out = crate::InlineBuf::new("");
       for seg in dec.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".") {
-        if out.spill.is_empty() && out.len < out.buf.len() {
-          out.buf[out.len] = seg;
-          out.len += 1;
-        } else {
-          if out.spill.is_empty() {
-            out.spill.reserve(24);
-            out.spill.extend_from_slice(&out.buf[..out.len]);
-          }
-          out.spill.push(seg);
-        }
+        out.push(seg);
       }
-      out
+      Self(out)
     }
 
     #[inline]
     pub(crate) fn as_slice(&self) -> &[&'a str] {
-      if self.spill.is_empty() { &self.buf[..self.len] } else { &self.spill }
+      self.0.as_slice()
     }
   }
 
@@ -252,7 +239,6 @@ pub(crate) mod native {
   struct StaticNativeStream {
     first: Option<NativeBytes>,
     rest: Option<cordis_fs::ByteStream>,
-    rem: u64,
   }
 
   impl Stream for StaticNativeStream {
@@ -264,34 +250,16 @@ pub(crate) mod native {
         return Poll::Ready(Some(Ok(chunk)));
       }
       let Some(strm) = this.rest.as_mut() else { return Poll::Ready(None) };
-      loop {
-        match Pin::new(&mut *strm).poll_next(cx) {
-          Poll::Pending => return Poll::Pending,
-          Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => {}
-          Poll::Ready(Some(Ok(chunk))) => {
-            return match this.rem.checked_sub(chunk.len() as u64) {
-              Some(next_rem) => {
-                this.rem = next_rem;
-                if next_rem == 0 {
-                  this.rest = None;
-                }
-                Poll::Ready(Some(Ok(NativeBytes::from(chunk))))
-              }
-              None => {
-                (this.rest, this.rem) = (None, 0);
-                Poll::Ready(Some(Err(ServerError::internal("static file grew during read"))))
-              }
-            };
-          }
-          Poll::Ready(Some(Err(e))) => {
-            (this.rest, this.rem) = (None, 0);
-            return Poll::Ready(Some(Err(ServerError::internal(e.to_string()))));
-          }
-          Poll::Ready(None) => {
-            this.rest = None;
-            let rem = std::mem::take(&mut this.rem);
-            return Poll::Ready((rem > 0).then(|| Err(ServerError::internal("static file truncated during transfer"))));
-          }
+      match Pin::new(strm).poll_next(cx) {
+        Poll::Pending => Poll::Pending,
+        Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(NativeBytes::from(chunk)))),
+        Poll::Ready(Some(Err(e))) => {
+          this.rest = None;
+          Poll::Ready(Some(Err(ServerError::internal(e.to_string()))))
+        }
+        Poll::Ready(None) => {
+          this.rest = None;
+          Poll::Ready(None)
         }
       }
     }
@@ -299,7 +267,13 @@ pub(crate) mod native {
 
   fn exact_length_stream(first: NativeBytes, rest: cordis_fs::ByteStream, expected_len: u64) -> BoxNativeByteStream {
     let rem = expected_len.saturating_sub(first.len() as u64);
-    Box::pin(StaticNativeStream { first: Some(first), rest: (rem > 0).then_some(rest), rem })
+    Box::pin(crate::response::ExactLengthStream::new(
+      StaticNativeStream { first: Some(first), rest: (rem > 0).then_some(rest) },
+      expected_len,
+      std::convert::identity,
+      || ServerError::internal("static file grew during read"),
+      || ServerError::internal("static file truncated during transfer"),
+    ))
   }
 
   pub(crate) fn decode_rel<'a>(s: &'a str) -> Option<Cow<'a, str>> {

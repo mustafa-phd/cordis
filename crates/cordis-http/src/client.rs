@@ -251,10 +251,6 @@ impl Http {
   async fn request_inner(&self, url: &str, method: Cow<'static, str>, mut req_cfg: RequestConfig) -> Result<HttpResponse, HttpError> {
     let mut body = std::mem::take(&mut req_cfg.body);
     let c = &mut req_cfg.config;
-    (req_cfg.redirect != RedirectMode::Follow).then(|| c.redirect.get_or_insert(req_cfg.redirect));
-    req_cfg.block_private_ips.then(|| c.block_private_ips.get_or_insert(true));
-    req_cfg.allow_loopback.then(|| c.allow_loopback.get_or_insert(true));
-    req_cfg.https_only.map(|v| c.https_only.get_or_insert(v));
     let has_fetch_hooks = self.ctx.has_hooks_of::<HttpFetchEvent>();
     let fast_res = match (!has_fetch_hooks).then_some(self.compiled.as_ref().ok()).flatten() {
       Some(base) if c.is_empty() => Some((None, base.headers_auto_dec.clone(), base.auto_dec, true, base.headers_auto_dec.clone(), HeaderPatch::default(), None)),
@@ -361,7 +357,8 @@ impl Http {
     #[cfg(not(target_arch = "wasm32"))]
     let deadline_meta = deadline.map(|(dl, ms)| (dl, ms, method.as_ref().to_owned(), sanitize_parsed_url(&target)));
     let run_attempts = async {
-      for attempt in 0..=max_retries {
+      let mut attempt = 0u32;
+      loop {
         check_abort(active_sig)?;
         let is_last = attempt >= max_retries;
         let attempt_body = if is_last { std::mem::take(&mut body) } else { body.try_clone_replayable().ok_or_else(|| HttpError::config_error("cannot replay non-buffered body on retry"))? };
@@ -405,8 +402,8 @@ impl Http {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = wait;
+        attempt += 1;
       }
-      Err(HttpError::config_error("request state exhausted"))
     };
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((dl, ms, err_method, err_url)) = deadline_meta {

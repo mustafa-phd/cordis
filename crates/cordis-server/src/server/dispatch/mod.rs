@@ -345,6 +345,19 @@ struct ChainPersistGuard<'a> {
   armed: bool,
 }
 
+impl<'a> ChainPersistGuard<'a> {
+  #[inline]
+  fn new(req: &'a Request, step: &'a Arc<RouteStep>) -> Self {
+    Self { req, step, armed: true }
+  }
+  #[inline]
+  fn finish(mut self, result: &Res<Option<HttpResponseData>>, res: &Response) {
+    if !(result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized()) {
+      self.armed = false;
+    }
+  }
+}
+
 impl Drop for ChainPersistGuard<'_> {
   fn drop(&mut self) {
     if self.armed {
@@ -404,13 +417,10 @@ async fn invoke_single_with_step(
 ) -> Res<Option<HttpResponseData>> {
   let dyn_step = params.map(|p| RouteStep::new(Some(p), Some(Arc::clone(&entry.desc)), entry.scoped_state.clone()));
   let step = dyn_step.as_ref().unwrap_or(&entry.static_step);
-  let mut persist = ChainPersistGuard { req, step, armed: true };
+  let persist = ChainPersistGuard::new(req, step);
   let req_for_route = req.with_prebuilt_step(step);
   let result = run_route_with_timeout_mut(state, entry, req_for_route, res, noop_next(), dl).await;
-  if !(result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized()) {
-    persist.armed = false;
-  }
-  drop(persist);
+  persist.finish(&result, res);
   result
 }
 
@@ -532,12 +542,9 @@ pub(super) fn step_route_chain(ctx: Arc<RouteChainCtx>, mut idx: usize) -> Route
     ctx.any_entered.store(true, Ordering::Release);
     let dyn_step = params.as_ref().map(|p| RouteStep::new(Some(p.clone()), Some(Arc::clone(&entry.desc)), entry.scoped_state.clone()));
     let step = dyn_step.as_ref().unwrap_or(&entry.static_step);
-    let mut persist = ChainPersistGuard { req: &ctx.req, step, armed: true };
+    let persist = ChainPersistGuard::new(&ctx.req, step);
     let result = run_route_with_timeout(&ctx.state, entry, ctx.req.with_prebuilt_step(step), &ctx.res, next, &ctx.dl).await;
-    if !(result.is_err() || matches!(result, Ok(Some(_))) || ctx.res.is_finalized()) {
-      persist.armed = false;
-    }
-    drop(persist);
+    persist.finish(&result, &ctx.res);
     result
   })
 }

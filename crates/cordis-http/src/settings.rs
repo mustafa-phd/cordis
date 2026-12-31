@@ -286,10 +286,6 @@ impl HttpConfig {
 pub struct RequestConfig {
   pub method: Option<String>,
   pub body: RequestBody,
-  pub redirect: RedirectMode,
-  pub block_private_ips: bool,
-  pub allow_loopback: bool,
-  pub https_only: Option<bool>,
   pub config: HttpConfig,
   pub params: Vec<(String, String)>,
   pub signal: Option<AbortSignal>,
@@ -297,10 +293,9 @@ pub struct RequestConfig {
   pub on_redirect: Option<RedirectHook>,
 }
 macro_rules! req_cfg_setters {
-  (cfg: [$($cf:ident: $ct:ty),*]; own: [$($of:ident: $ot:ty),*]; dual: [$($df:ident: $dt:ty),*]; body_res: [$($(#[$m:meta])* $bf:ident),*]) => {
+  (cfg: [$($cf:ident: $ct:ty),*]; own: [$($of:ident: $ot:ty),*]; body_res: [$($(#[$m:meta])* $bf:ident),*]) => {
     $(pub fn $cf(mut self, v: $ct) -> Self { self.config.$cf = Some(v); self })*
     $(pub fn $of(mut self, v: $ot) -> Self { self.$of = Some(v); self })*
-    $(pub fn $df(mut self, v: $dt) -> Self { self.$df = v; self.config.$df = Some(v); self })*
     $($(#[$m])* pub fn $bf<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> { self.body = RequestBody::$bf(v)?; Ok(self) })*
   };
 }
@@ -311,10 +306,10 @@ impl RequestConfig {
       timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, read_timeout: u64, max_redirects: usize, max_body_bytes: usize,
       auto_decompress: bool, max_decompression_ratio: usize, pool_idle_timeout: u64, pool_max_idle_per_host: usize,
       retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig, http_version: HttpVersionPolicy,
-      local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool
+      local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool,
+      redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool, https_only: bool
     ];
     own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook];
-    dual: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool];
     body_res: [#[cfg(feature = "json")] json, form]
   );
   header_patch_builders!(config.headers);
@@ -330,9 +325,6 @@ impl RequestConfig {
   }
   pub fn method(mut self, v: impl Into<String>) -> Self {
     (self.method = Some(v.into()), self).1
-  }
-  pub fn https_only(mut self, v: bool) -> Self {
-    ((self.https_only, self.config.https_only) = (Some(v), Some(v)), self).1
   }
   pub fn param(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
     (self.params.push((k.into(), v.into())), self).1
@@ -353,8 +345,7 @@ impl RequestConfig {
   pub fn try_clone(&self) -> Option<Self> {
     let (body, method, config, params, signal, pinned_addrs, on_redirect) =
       (self.body.try_clone_replayable()?, self.method.clone(), self.config.clone(), self.params.clone(), self.signal.clone(), self.pinned_addrs.clone(), self.on_redirect.clone());
-    let (redirect, block_private_ips, allow_loopback, https_only) = (self.redirect, self.block_private_ips, self.allow_loopback, self.https_only);
-    Some(Self { method, body, redirect, block_private_ips, allow_loopback, https_only, config, params, signal, pinned_addrs, on_redirect })
+    Some(Self { method, body, config, params, signal, pinned_addrs, on_redirect })
   }
   pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
     let qs = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("query encode: {e}")))?;
