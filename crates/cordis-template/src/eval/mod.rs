@@ -27,14 +27,14 @@ const FUEL_CANCEL_STRIDE: u64 = 64;
 const STR_CMP_CHUNK: usize = 64;
 static NULL_VALUE: TemplateValue = TemplateValue::Null;
 
-#[inline(always)]
-fn fmt_i64_buf(buf: &mut [u8; 21], v: i64) -> &str {
-  std::str::from_utf8(cordis_integrity::ascii::fmt_i64(v, buf)).unwrap_or("")
-}
-
-#[inline(always)]
+#[inline]
 pub(crate) fn push_i64_str(out: &mut String, v: i64) {
-  out.push_str(fmt_i64_buf(&mut [0u8; 21], v));
+  let mut buf = [0u8; 21];
+  let bytes = cordis_integrity::ascii::fmt_i64(v, &mut buf);
+  out.reserve(bytes.len());
+  for &b in bytes {
+    out.push((b & 0x7f) as char);
+  }
 }
 
 #[inline(always)]
@@ -138,6 +138,18 @@ impl VmBudget {
   #[inline]
   fn check_depth(&self, extra: usize, sp: SourceSpan) -> Result<(), TemplateError> {
     (self.depth.saturating_add(extra) <= self.limits.max_depth).then_some(()).ok_or_else(|| vm_err(VmErrorKind::DepthExceeded { limit: self.limits.max_depth }, sp))
+  }
+  #[inline(always)]
+  fn enter_depth(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
+    if self.depth >= self.limits.max_depth {
+      return Err(vm_err(VmErrorKind::DepthExceeded { limit: self.limits.max_depth }, sp));
+    }
+    self.depth += 1;
+    Ok(())
+  }
+  #[inline(always)]
+  fn exit_depth(&mut self) {
+    self.depth -= 1;
   }
   #[inline]
   fn charge_alloc(&mut self, units: usize, sp: SourceSpan) -> Result<(), TemplateError> {
@@ -357,6 +369,10 @@ impl Default for SegBuf {
 }
 
 impl SegBuf {
+  #[inline(always)]
+  pub(crate) fn empty() -> Self {
+    Self { buf: String::new(), buf_flags: TemplateChunkFlags::EMPTY, segs: Vec::new() }
+  }
   pub(crate) fn is_empty(&self) -> bool {
     self.segs.is_empty() && self.buf.is_empty()
   }
@@ -444,7 +460,7 @@ impl<'a> EvalCtx<'a> {
 pub(crate) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &EvalCtx<'_>, allow_async: bool) -> Result<SegBuf, TemplateError> {
   check_not_cancelled(ctx.cancel)?;
   let cap = tpl.estimated_size.min(ctx.limits.max_allocations).min(ctx.max_output_bytes.unwrap_or(usize::MAX));
-  let (mut seg_buf, mut budget) = (SegBuf { buf: String::with_capacity(cap), buf_flags: CleanHtmlValidator::default().finish(), segs: Vec::new() }, VmBudget::new(ctx.limits));
+  let (mut seg_buf, mut budget) = (SegBuf { buf: String::with_capacity(cap), buf_flags: tpl.chunk_flags(), segs: Vec::new() }, VmBudget::new(ctx.limits));
   ctx.cancel.into_iter().for_each(|c| budget.set_cancel_flag(Some(Arc::clone(c))));
   ctx.abort.into_iter().for_each(|a| budget.set_abort_signal(Some(a.clone())));
   let (root_plan, root_prog, root_path) = match ctx.resolved_plan.and_then(|p| p.root_prog(tpl)) {

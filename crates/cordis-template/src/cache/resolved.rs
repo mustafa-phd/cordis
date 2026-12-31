@@ -267,7 +267,7 @@ fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
 }
 #[inline]
 pub(super) fn path_shard_idx(path: &Path) -> usize {
-  let h = path.as_os_str().as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+  let h = cordis_integrity::fx_hash_bytes(path.as_os_str().as_encoded_bytes());
   ((h ^ (h >> 32)) as usize) & (RESOLVED_SHARDS - 1)
 }
 pub(super) fn map_remove_if_empty<K: Eq + std::hash::Hash + std::borrow::Borrow<Q>, Q: std::hash::Hash + Eq + ?Sized, V>(map: &mut FastMap<K, V>, key: &Q, mut pred: impl FnMut(&mut V) -> bool) {

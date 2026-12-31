@@ -8534,13 +8534,13 @@ async fn buffered_and_in_order_suppress_blocked_deferred_slots_across_rawtext_an
     }
   }
 
-  // 2. Document with ONLY blocked deferred slots stays synchronous (even with PerRequest + no nonce, because no script is emitted).
-  let make_only_blocked = || document("en", h("head").child(title("Only Blocked")), h("body").child(h("script").text("var x=1;").child(defer_num("never_emitted", 1))));
+  // 2. Document with ONLY blocked deferred slots stays synchronous (even with PerRequest + no nonce, because no runtime script is emitted).
+  let make_only_blocked = || document("en", h("head").child(title("Only Blocked")), h("body").child(h("script").attr("nonce", "explicit-nonce").text("var x=1;").child(defer_num("never_emitted", 1))));
   let sync_html = render_to_string(make_only_blocked()).await;
   let sync_per_req = render_to_string_with_options(make_only_blocked(), &RenderOptions::default()).await.expect("only-blocked PerRequest without nonce must stay sync");
   for html in [&sync_html, &sync_per_req] {
     assert!(!html.contains("$cordisD"), "blocked deferred must emit zero scripts:\n{html}");
-    assert!(html.contains("<script>var x=1;</script>"), "script body corrupted:\n{html}");
+    assert!(html.contains("<script nonce=\"explicit-nonce\">var x=1;</script>"), "script body corrupted:\n{html}");
   }
 
   // 3. Async Html::Suspense inside <script>, <textarea>, <noscript>, and raw comment resolving to Html::DeferredData in InOrder and buffered modes.
@@ -10507,5 +10507,190 @@ async fn hoisted_head_raw_html_non_root_data_tail_splitting_across_ooo_and_ppr()
     let res_rest_closed = drain_to_string(res_closed).await;
     assert!(!res_shell_closed.contains("</body></html>"), "PPR postponed resume shell must not contain </body></html> once head {head_open:?} is closed by {body_close:?}: {res_shell_closed}");
     assert!(res_rest_closed.ends_with("</body></html>"), "PPR postponed closed tail must flush at end for {head_open:?}: {res_rest_closed}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ssr_open_template_root_data_foreign_tail_in_order_deferred_and_fail_closed_nonce() {
+  use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  // 1. Open <template> makes Html5Scanner::is_root_data() false: OOO & PPR must NOT split </body></html> inside open <template>,
+  //    while balanced <template>...</template> still splits cleanly.
+  let unclosed_tmpl_ooo = || doc([title("T")], [raw("<template>"), defer_payload("k", async { DeferredPayload::Json("1".into()) })]);
+  let mut ooo_s = render_stream_with_options(unclosed_tmpl_ooo(), no_nonce_opts());
+  let ooo_shell = next_ok(&mut ooo_s).await;
+  let ooo_rest = drain_to_string(ooo_s).await;
+  assert!(ooo_shell.contains("</body></html>"), "unclosed <template> must prevent splitting </body></html> in OOO shell: {ooo_shell}");
+  assert!(!ooo_rest.ends_with("</body></html>"), "unclosed <template> tail must not be split off: {ooo_rest}");
+
+  let balanced_tmpl_ooo = || doc([title("T")], [raw("<template><i>x</i></template>"), defer_payload("k", async { DeferredPayload::Json("1".into()) })]);
+  let mut ooo_bal = render_stream_with_options(balanced_tmpl_ooo(), no_nonce_opts());
+  let ooo_bal_shell = next_ok(&mut ooo_bal).await;
+  let ooo_bal_rest = drain_to_string(ooo_bal).await;
+  assert!(!ooo_bal_shell.contains("</body></html>"), "balanced <template> must allow splitting </body></html> in OOO shell: {ooo_bal_shell}");
+  assert!(ooo_bal_rest.ends_with("</body></html>"), "balanced <template> tail must flush at end: {ooo_bal_rest}");
+
+  let ppr_open_tmpl = prerender(doc([title("P")], [raw("<template>"), postpone("s", h("span").text("fb"))])).await.expect("prerender open template");
+  assert!(ppr_open_tmpl.prelude().ends_with("</body></html>"), "PPR prelude must keep </body></html> when <template> is unclosed: {}", ppr_open_tmpl.prelude());
+  let ppr_bal_tmpl = prerender(doc([title("P")], [raw("<template><i>x</i></template>"), postpone("s", h("span").text("fb"))])).await.expect("prerender balanced template");
+  assert!(!ppr_bal_tmpl.prelude().ends_with("</body></html>"), "PPR prelude must split </body></html> when <template> is balanced: {}", ppr_bal_tmpl.prelude());
+
+  // Head-hoisted open <template> must also prevent tail splitting.
+  let ppr_head_open_tmpl = prerender(doc([raw("<template>")], [postpone("s", h("span").text("fb"))])).await.expect("prerender head open template");
+  assert!(ppr_head_open_tmpl.prelude().ends_with("</body></html>"), "PPR prelude with head open <template> must keep </body></html>: {}", ppr_head_open_tmpl.prelude());
+
+  // 2. Unclosed <svg>/<math> in shell.0 (with head_non_root_data == false) must prevent tail splitting in OOO & PPR.
+  for (foreign_open, fb_tag) in [("<svg>", "g"), ("<math>", "mi")] {
+    let mut s = render_stream_with_options(doc([title("F")], [raw(foreign_open), defer_payload("k", async { DeferredPayload::Json("1".into()) })]), no_nonce_opts());
+    let sh = next_ok(&mut s).await;
+    let rest = drain_to_string(s).await;
+    assert!(sh.contains("</body></html>"), "unclosed {foreign_open} in body must prevent OOO tail split: {sh}");
+    assert!(!rest.ends_with("</body></html>"), "unclosed {foreign_open} tail must not flush at end: {rest}");
+
+    let ppr_f = prerender(doc([title("F")], [raw(foreign_open), postpone("s", h(fb_tag).text("fb"))])).await.expect("prerender foreign");
+    assert!(ppr_f.prelude().ends_with("</body></html>"), "unclosed {foreign_open} in body must prevent PPR tail split: {}", ppr_f.prelude());
+  }
+
+  // 3. InOrderMode deferred payloads inside <template>, <svg>, and <math>:
+  //    payloads must be deferred until after the closing tag, never injected as <script> inside special elements.
+  for (tag, close_tag) in [("template", "</template>"), ("svg", "</svg>"), ("math", "</math>")] {
+    let page = document("en", h("head").child(title("InOrderDefer")), h("body").child(h(tag).child(defer_payload("d1", async { DeferredPayload::Json(r#"{"ok":true}"#.into()) }))));
+    let out = collect_stream_str(page, Some(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::InOrder))).await;
+    let close_pos = out.find(close_tag).unwrap_or_else(|| panic!("{tag}: missing {close_tag} in {out}"));
+    let script_pos = out.find("$cordisD(").unwrap_or_else(|| panic!("{tag}: missing $cordisD in {out}"));
+    assert!(script_pos > close_pos, "{tag}: deferred payload script must appear after {close_tag}, got:\n{out}");
+    let open_pos = out.find(&format!("<{tag}>")).unwrap();
+    assert!(!out[open_pos..close_pos].contains("<script"), "{tag}: must not inject <script> inside <{tag}>: {out}");
+  }
+  // Inside RCDATA <textarea>, deferred payload scripts must never be injected inside <textarea>...</textarea>.
+  let ta_page = document("en", h("head").child(title("InOrderDeferTA")), h("body").child(h("textarea").child(defer_payload("d1", async { DeferredPayload::Json(r#"{"ok":true}"#.into()) }))));
+  let ta_out = collect_stream_str(ta_page, Some(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::InOrder))).await;
+  let ta_open = ta_out.find("<textarea>").unwrap();
+  let ta_close = ta_out.find("</textarea>").unwrap();
+  assert!(!ta_out[ta_open..ta_close].contains("<script"), "textarea: must not inject <script> inside <textarea>: {ta_out}");
+
+  // 3b. InOrderMode deferred payload errors: Graceful (Fallback) emits $cordisDE + invokes on_error; Strict returns Err; Aborted returns SsrError::Aborted.
+  let err_hits = Arc::new(AtomicUsize::new(0));
+  let err_hits_cb = Arc::clone(&err_hits);
+  let err_graceful_page = document(
+    "en",
+    h("head").child(title("DeferErrGraceful")),
+    h("body").child(h("svg").child(cordis_ssr::try_defer_payload("bad", async { Err::<DeferredPayload, _>(SsrError::from("boom-defer")) }))),
+  );
+  let graceful_out = drain_html_stream(render_stream_with_options(
+    err_graceful_page,
+    RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::InOrder).with_error_mode(ErrorMode::Fallback).with_on_error(move |_| {
+      err_hits_cb.fetch_add(1, Ordering::SeqCst);
+    }),
+  ))
+  .await
+  .expect("graceful deferred error should succeed");
+  let svg_end = graceful_out.find("</svg>").expect("missing </svg>");
+  let de_pos = graceful_out.find("$cordisDE(").expect("missing $cordisDE");
+  assert!(de_pos > svg_end, "graceful $cordisDE must be deferred past </svg>: {graceful_out}");
+  assert_eq!(err_hits.load(Ordering::SeqCst), 1, "on_error must be invoked once for deferred payload error");
+
+  let err_strict_page =
+    document("en", h("head").child(title("DeferErrStrict")), h("body").child(h("svg").child(cordis_ssr::try_defer_payload("bad", async { Err::<DeferredPayload, _>(SsrError::from("strict-boom")) }))));
+  let strict_res = drain_html_stream(render_stream_with_options(
+    err_strict_page,
+    RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::InOrder).with_error_mode(ErrorMode::Strict),
+  ))
+  .await;
+  assert_eq!(strict_res, Err(SsrError::from("strict-boom")), "Strict mode must propagate deferred payload error");
+
+  let abort_ctrl = AbortController::new();
+  let abort_sig = abort_ctrl.signal();
+  abort_ctrl.abort();
+  let abort_page = document("en", h("head").child(title("DeferAbort")), h("body").child(h("svg").child(cordis_ssr::try_defer_payload("ab", async { Err::<DeferredPayload, _>(SsrError::Aborted) }))));
+  let abort_res = drain_html_stream(render_stream_with_options(
+    abort_page,
+    RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::InOrder).with_error_mode(ErrorMode::Fallback).with_abort_signal(abort_sig),
+  ))
+  .await;
+  assert_eq!(abort_res, Err(SsrError::Aborted), "Aborted deferred payload must propagate SsrError::Aborted");
+
+  // 3c. InOrderMode deferred payload buffering enforces max_output_bytes.
+  let big_json = format!("\"{}\"", "x".repeat(512));
+  let cap_page = document("en", h("head").child(title("Cap")), h("body").child(h("svg").child(defer_payload("big", async move { DeferredPayload::Json(big_json) }))));
+  let cap_res =
+    drain_html_stream(render_stream_with_options(cap_page, RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::InOrder).with_max_output_bytes(Some(256))))
+      .await;
+  assert!(matches!(cap_res, Err(SsrError::Limit(ref m)) if m.contains("max output bytes")), "buffered deferred payload must enforce max_output_bytes, got {cap_res:?}");
+
+  // 4. Fail-closed CSP nonce enforcement for NoncePolicy::PerRequest with nonce: None across all entrypoints.
+  let per_req_no_nonce = RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest);
+  for make_tree in [
+    Box::new(|| h("div").child(h("script").text("alert(1)"))) as Box<dyn Fn() -> Html>,
+    Box::new(|| h("div").child(h("style").text("body{color:red}"))),
+    Box::new(|| document("en", h("head").child(title("T")), h("body").child(Html::Head(vec![h("style").text(".h{}")])))),
+  ] {
+    assert_eq!(render_to_string_with_options(make_tree(), &per_req_no_nonce).await, Err(SsrError::Deferred("missing CSP nonce for NoncePolicy::PerRequest".into())));
+    for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+      let opts = per_req_no_nonce.clone().with_streaming_mode(mode);
+      let s_res = drain_html_stream(render_stream_with_options(make_tree(), opts.clone())).await;
+      assert_eq!(s_res, Err(SsrError::Deferred("missing CSP nonce for NoncePolicy::PerRequest".into())), "render_stream {mode:?}");
+      let p_res = match prepare_stream_with_options(make_tree(), opts).await {
+        Ok(prepared) => drain_html_stream(prepared.into_stream()).await.err(),
+        Err(e) => Some(e),
+      };
+      assert_eq!(p_res, Some(SsrError::Deferred("missing CSP nonce for NoncePolicy::PerRequest".into())), "prepare_stream {mode:?}");
+    }
+  }
+
+  // Late suspense returning un-nonced <script> under PerRequest without nonce fails closed:
+  // Strict mode propagates the error; Fallback mode suppresses the script and renders the safe error fallback.
+  let late_script = || document("en", h("head").child(title("L")), h("body").child(suspense("fb", async { h("script").text("late()") })));
+  let strict_per_req = per_req_no_nonce.clone().with_error_mode(ErrorMode::Strict);
+  assert_eq!(render_to_string_with_options(late_script(), &strict_per_req).await, Err(SsrError::Deferred("missing CSP nonce for NoncePolicy::PerRequest".into())));
+  assert_eq!(
+    drain_html_stream(render_stream_with_options(late_script(), strict_per_req.with_streaming_mode(StreamingMode::InOrder))).await,
+    Err(SsrError::Deferred("missing CSP nonce for NoncePolicy::PerRequest".into()))
+  );
+  let fallback_late = drain_html_stream(render_stream_with_options(late_script(), per_req_no_nonce.clone().with_streaming_mode(StreamingMode::InOrder))).await.expect("fallback late");
+  assert!(!fallback_late.contains("<script"), "fallback mode must not emit un-nonced <script>: {fallback_late}");
+
+  // Allowed without nonce under PerRequest: static HTML without script/style, explicit nonce attr, rawtext <textarea>, and Disabled policy.
+  assert!(render_to_string_with_options(h("div").text("safe"), &per_req_no_nonce).await.is_ok());
+  assert!(render_to_string_with_options(h("script").attr("nonce", "explicit").text("ok()"), &per_req_no_nonce).await.is_ok());
+  assert!(render_to_string_with_options(h("textarea").child(h("script").text("inert")), &per_req_no_nonce).await.is_ok());
+  assert!(render_to_string_with_options(h("script").text("ok()"), &RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).await.is_ok());
+}
+
+#[test]
+fn escape_16_to_127_byte_strings_and_csprng_reseed() {
+  use cordis_ssr::{escape_attr, escape_text, is_valid_csp_nonce, try_generate_csp_nonce};
+
+  // 16..=127 byte strings exercise the find_dirty_simd_16 tier in find_html_escape.
+  for len in [16usize, 17, 31, 32, 63, 64, 127] {
+    let clean = "a".repeat(len);
+    assert_eq!(escape_text(&clean), clean);
+    assert_eq!(escape_attr(&clean), clean);
+    for pos in [0, 15, len / 2, len - 1] {
+      let mut s = clean.clone();
+      s.replace_range(pos..pos + 1, "<");
+      let expected = format!("{}&lt;{}", &clean[..pos], &clean[pos + 1..]);
+      assert_eq!(escape_text(&s), expected, "escape_text len={len} pos={pos}");
+      assert_eq!(escape_attr(&s), expected, "escape_attr len={len} pos={pos}");
+
+      let mut sq = clean.clone();
+      sq.replace_range(pos..pos + 1, "\"");
+      assert_eq!(escape_text(&sq), sq, "escape_text ignores quotes len={len} pos={pos}");
+      assert_eq!(escape_attr(&sq), format!("{}&quot;{}", &clean[..pos], &clean[pos + 1..]), "escape_attr len={len} pos={pos}");
+    }
+  }
+
+  // Exercise BLAKE3-XOF CSPRNG across >1 MiB output (65,540 * 16B = 1,048,640B > 1 MiB reseed threshold).
+  let mut prev = String::new();
+  for i in 0..65_540usize {
+    let n = try_generate_csp_nonce().expect("nonce");
+    assert_eq!(n.len(), 22, "nonce #{i} wrong length");
+    assert!(is_valid_csp_nonce(&n), "nonce #{i} invalid");
+    assert_ne!(n, prev, "nonce #{i} repeated previous");
+    prev = n;
   }
 }

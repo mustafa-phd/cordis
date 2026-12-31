@@ -51,6 +51,9 @@ pub struct TemplateWatcher {
   owns_watcher: bool,
 }
 impl TemplateWatcher {
+  fn make_watch_options(debounce_ms: Option<u64>) -> WatchOptions {
+    WatchOptions { filter: None, debounce_ms: debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)), recursive: true }
+  }
   pub fn watch(fs: &Fs, root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>) -> FsResult<Self> {
     Self::watch_with_root(fs, root, None, cache, debounce_ms, on_inv)
   }
@@ -60,7 +63,21 @@ impl TemplateWatcher {
     Self::watch_with_options(fs, watch_root, cache, TemplateWatchOptions { root_dir, eviction: TemplateWatchEviction::Immediate, debounce_ms }, on_inv)
   }
   pub fn watch_with_options(fs: &Fs, watch_root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, options: TemplateWatchOptions, on_inv: Option<InvalidationListener>) -> FsResult<Self> {
-    let watcher = fs.watch_with(watch_root, WatchOptions { filter: None, debounce_ms: options.debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)), recursive: true })?;
+    let watcher = fs.watch_with(watch_root, Self::make_watch_options(options.debounce_ms))?;
+    Ok(Self::attach_inner(watcher, options, cache, on_inv, true))
+  }
+  pub async fn watch_async(fs: &Fs, root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>) -> FsResult<Self> {
+    Self::watch_async_with_root(fs, root, None, cache, debounce_ms, on_inv).await
+  }
+  pub async fn watch_async_with_root(
+    fs: &Fs, watch_root: impl Into<PathInput>, root_dir: Option<PathBuf>, cache: Arc<RwLock<TemplateCache>>, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>,
+  ) -> FsResult<Self> {
+    Self::watch_async_with_options(fs, watch_root, cache, TemplateWatchOptions { root_dir, eviction: TemplateWatchEviction::Immediate, debounce_ms }, on_inv).await
+  }
+  pub async fn watch_async_with_options(
+    fs: &Fs, watch_root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, options: TemplateWatchOptions, on_inv: Option<InvalidationListener>,
+  ) -> FsResult<Self> {
+    let watcher = fs.watch_async_with(watch_root, Self::make_watch_options(options.debounce_ms)).await?;
     Ok(Self::attach_inner(watcher, options, cache, on_inv, true))
   }
   pub fn attach(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self {

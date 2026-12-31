@@ -896,3 +896,48 @@ fn find_byte_swar_all_offsets_and_edge_bytes() {
     }
   }
 }
+
+#[test]
+fn fmt_i64_and_fmt_u128_boundary_values() {
+  use cordis_integrity::ascii::{fmt_i64, fmt_u64, fmt_u128};
+
+  for v in [i64::MIN, i64::MIN + 1, -1_000_000_000, -100, -99, -10, -9, -1, 0, 1, 9, 10, 99, 100, 1_000_000_000, i64::MAX - 1, i64::MAX] {
+    let mut buf = [0u8; 21];
+    assert_eq!(fmt_i64(v, &mut buf), v.to_string().as_bytes(), "fmt_i64 mismatch for {v}");
+  }
+  for v in [0u64, 9, 10, 99, 100, u64::MAX - 1, u64::MAX] {
+    let mut buf = [0u8; 20];
+    assert_eq!(fmt_u64(v, &mut buf), v.to_string().as_bytes(), "fmt_u64 mismatch for {v}");
+  }
+  for v in [0u128, 1, 99, 100, u64::MAX as u128, u64::MAX as u128 + 1, u128::MAX - 1, u128::MAX] {
+    let mut buf = [0u8; 40];
+    assert_eq!(fmt_u128(v, &mut buf), v.to_string().as_bytes(), "fmt_u128 mismatch for {v}");
+  }
+}
+
+#[cfg(feature = "hash")]
+#[test]
+fn blake3_xof_rekey_fill_rekeys_deterministically_and_domain_separates() {
+  use cordis_integrity::{BLAKE3_HASH_LEN, blake3_xof_rekey_fill};
+
+  let init = [0x42u8; BLAKE3_HASH_LEN];
+  let (mut k1, mut k2, mut k3) = (init, init, init);
+  let (mut out1, mut out2, mut out3) = ([0u8; 128], [0u8; 128], [0u8; 128]);
+
+  blake3_xof_rekey_fill(&mut k1, b"ctx-a", &mut out1);
+  blake3_xof_rekey_fill(&mut k2, b"ctx-a", &mut out2);
+  blake3_xof_rekey_fill(&mut k3, b"ctx-b", &mut out3);
+
+  assert_eq!(out1, out2, "identical key+context must produce identical output");
+  assert_eq!(k1, k2, "identical key+context must produce identical rekeyed state");
+  assert_ne!(k1, init, "key must be rotated for fast key erasure");
+  assert_ne!(out1, [0u8; 128], "output must be non-zero");
+  assert_ne!(out1, out3, "distinct context must domain-separate output");
+  assert_ne!(k1, k3, "distinct context must domain-separate rotated key");
+
+  let mut out1_next = [0u8; 128];
+  let k1_prev = k1;
+  blake3_xof_rekey_fill(&mut k1, b"ctx-a", &mut out1_next);
+  assert_ne!(out1_next, out1, "subsequent call must produce fresh stream bytes");
+  assert_ne!(k1, k1_prev, "subsequent call must rotate key again");
+}

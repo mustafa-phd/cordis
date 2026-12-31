@@ -139,6 +139,22 @@ impl Blake3Hasher {
     Blake3Hash(*self.inner.finalize().as_bytes())
   }
 }
+/// Generates pseudorandom output using BLAKE3 keyed XOF and replaces `key` with fresh key material
+/// derived from the same XOF stream (fast key erasure), zeroizing intermediate key buffers.
+pub fn blake3_xof_rekey_fill(key: &mut [u8; BLAKE3_HASH_LEN], domain: &[u8], out: &mut [u8]) {
+  use zeroize::Zeroize;
+  let mut hasher = blake3::Hasher::new_keyed(key);
+  if !domain.is_empty() {
+    hasher.update(domain);
+  }
+  let mut reader = hasher.finalize_xof();
+  let mut next_key = [0u8; BLAKE3_HASH_LEN];
+  reader.fill(&mut next_key);
+  reader.fill(out);
+  key.zeroize();
+  *key = next_key;
+  next_key.zeroize();
+}
 fn buffered_write<const N: usize>(buf: &mut [u8; N], len: &mut usize, data: &[u8], flush: impl FnOnce(&[u8], Option<&[u8]>)) {
   if data.len() <= N - *len {
     buf[*len..*len + data.len()].copy_from_slice(data);

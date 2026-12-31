@@ -4,14 +4,14 @@ use super::{
   check_max_bytes,
   engine::{BoundaryOutcome, DrainStop, resolve_boundary_outcome},
   maybe_append_tail_scripts, merge_attrs, slot_index, slot_set, slot_take, tail_scripts_extra, validate_opt_nonce,
-  walk::{BufferedWalk, HeadShell, HeadState, Seg, push_segs_front, segs_bytes, shell_bytes, take_single_html_tagged},
+  walk::{BufferedWalk, HeadShell, HeadState, Seg, deferred_entry_bytes, push_segs_front, segs_bytes, shell_bytes, take_single_html_tagged},
   write_root_attr_tpls, write_tpl_open,
 };
 use crate::{
   error::SsrError,
   head::{AttrCollector, DEFAULT_MAX_HEAD_ELEMENTS, HeadCollector},
   html::{DeferredPayload, Html},
-  response::{ErrorMode, require_script_nonce},
+  response::{ErrorMode, NoncePolicy, require_script_nonce},
   scan::{Html5Scanner, TemplateScanState},
 };
 use std::{
@@ -54,6 +54,7 @@ pub(super) struct InOrderMode {
   pending_late_attrs: [AttrCollector; 2],
   deferred_head: Vec<Html>,
   deferred_root_attrs: [AttrCollector; 2],
+  deferred_data: Vec<(Cow<'static, str>, Result<DeferredPayload, String>)>,
   unspliced_attrs: [AttrCollector; 2],
   ready: Vec<Option<ReadySlot>>,
   pub(super) buffered_bytes: usize,
@@ -84,8 +85,24 @@ impl InOrderMode {
   fn can_defer_inline_swap(&self) -> bool {
     self.flushed && self.head_tmpl.is_none() && !self.out_scan.blocks_slot_markers() && (self.out_scan.in_foreign() || self.out_scan.in_template())
   }
+  #[inline]
+  fn blocks_deferred_data(&self) -> bool {
+    self.head_tmpl.as_ref().is_some_and(|t| t.blocks_slot_markers()) || self.out_scan.blocks_slot_markers() || self.out_scan.in_foreign() || self.out_scan.in_template()
+  }
+  #[inline]
+  fn can_defer_deferred_data(&self) -> bool {
+    self.head_tmpl.is_none() && !self.out_scan.blocks_slot_markers() && (self.out_scan.in_foreign() || self.out_scan.in_template())
+  }
   fn flush_deferred_swaps(&mut self, q: &mut VecDeque<Seg>, hoist_head: bool) {
-    if !hoist_head || self.head_tmpl.is_some() || self.blocks_inline_swap() {
+    if !hoist_head || self.head_tmpl.is_some() {
+      return;
+    }
+    if !self.blocks_deferred_data() && !self.deferred_data.is_empty() {
+      for (key, res) in std::mem::take(&mut self.deferred_data).into_iter().rev() {
+        q.push_front(Seg::DeferredData(key, res));
+      }
+    }
+    if self.blocks_inline_swap() {
       return;
     }
     if !attrs_empty(&self.deferred_root_attrs) {
@@ -145,7 +162,8 @@ impl InOrderMode {
     let mut budget = core.budget_with_scanner(self.pending_bytes().saturating_add(extra_base), scanner);
     let mut bw = BufferedWalk { pend: (Vec::new(), core.nid), in_order: true, is_head, blocked_defer, hoist_island_preload, track_rawtext, ..BufferedWalk::default() };
     let nonce = validate_opt_nonce(core.opts.nonce.as_deref())?;
-    walk_sync([html], out, &mut self.has_island, nonce, &mut budget, &mut bw);
+    let require_nonce = core.opts.nonce_policy == NoncePolicy::PerRequest && nonce.is_none();
+    walk_sync([html], out, &mut self.has_island, (nonce, require_nonce), &mut budget, &mut bw);
     budget.check_err()?;
     if hoist_island_preload {
       self.shell_island_preloads.extend(bw.hs.hoisted.finish(None).0);
@@ -277,6 +295,18 @@ impl InOrderMode {
           self.hs.capture_head_tag(tag, ch, out, None, true);
         }
         Seg::HeadTag(tag, ch) => self.enqueue_walk(core, q, ch, out.len(), (false, false, None), Some(Seg::Html(format!("</{tag}>"))))?,
+        Seg::DeferredData(key, res) => {
+          self.buffered_bytes = self.buffered_bytes.saturating_sub(deferred_entry_bytes(&key, &res));
+          if self.can_defer_deferred_data() {
+            self.buffered_bytes = self.buffered_bytes.saturating_add(deferred_entry_bytes(&key, &res));
+            self.deferred_data.push((key, res));
+            continue;
+          }
+          if self.blocks_deferred_data() {
+            continue;
+          }
+          core.emit_deferred_script(&key, res.as_ref().map_err(String::as_str), out)?;
+        }
         Seg::Slot(id) => {
           let idx = slot_index(id, core.base_id)?;
           let Some(slot) = slot_take(&mut self.ready, idx) else {
@@ -316,19 +346,26 @@ impl InOrderMode {
               }
             }
             ReadySlot::Deferred(key, res) => {
-              if self.blocks_inline_swap() {
-                continue;
-              }
-              match res {
-                Ok(payload) => core.emit_deferred_script(&key, Ok(&payload), out)?,
+              let resolved = match res {
+                Ok(payload) => Ok(payload),
                 Err(SsrError::Aborted) => return Err(SsrError::Aborted),
                 Err(e) if core.opts.error_mode == ErrorMode::Strict => return Ok(DrainStop::StrictErr(id, e)),
                 Err(e) => {
                   core.opts.notify_error(&e);
-                  let msg = e.to_string();
-                  core.emit_deferred_script(&key, Err(&msg), out)?;
+                  Err(e.to_string())
                 }
+              };
+              if self.can_defer_deferred_data() {
+                let bytes = deferred_entry_bytes(&key, &resolved);
+                self.buffered_bytes = self.buffered_bytes.saturating_add(bytes);
+                self.deferred_data.push((key, resolved));
+                check_max_bytes(core.emitted_bytes.saturating_add(out.len()).saturating_add(self.pending_bytes()), core.opts.max_output_bytes)?;
+                continue;
               }
+              if self.blocks_deferred_data() {
+                continue;
+              }
+              core.emit_deferred_script(&key, resolved.as_ref().map_err(String::as_str), out)?;
             }
             ReadySlot::Html(h, clean) => {
               slot_take(&mut core.err_fbs, idx);

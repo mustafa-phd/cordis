@@ -5128,3 +5128,35 @@ async fn wave1_server_route_mid_flight_abort_signal_cancels_render() {
   assert_ne!(st, 200, "aborted mounted route must not return 200 OK");
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn template_watcher_watch_async_helpers_work_on_tokio_and_sync_errors() {
+  use crate::TempDir;
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_template::{TemplateCache, TemplateWatchOptions, TemplateWatcher};
+  use std::sync::{Arc, RwLock};
+
+  let dir = TempDir::new("tpl-watch-async");
+  let fs = Fs::new();
+  let _mount = fs.mount("file://", Arc::new(LocalFs::new())).unwrap();
+  let watch_url = url::Url::from_directory_path(dir.path()).unwrap();
+  let cache = Arc::new(RwLock::new(TemplateCache::new()));
+
+  // Sync TemplateWatcher::watch on a Tokio runtime thread must return an explicit error instead of panicking.
+  let sync_err = TemplateWatcher::watch(&fs, watch_url.clone(), Arc::clone(&cache), Some(10), None).err().expect("sync watch must error on Tokio runtime thread");
+  assert!(sync_err.to_string().contains("watch_async") || sync_err.to_string().contains("Tokio") || sync_err.to_string().contains("runtime"), "unexpected sync error: {sync_err}");
+
+  // watch_async, watch_async_with_root, and watch_async_with_options must succeed on a Tokio runtime thread.
+  let w1 = TemplateWatcher::watch_async(&fs, watch_url.clone(), Arc::clone(&cache), Some(10), None).await.expect("watch_async");
+  drop(w1);
+
+  let w2 = TemplateWatcher::watch_async_with_root(&fs, watch_url.clone(), Some(dir.path().to_path_buf()), Arc::clone(&cache), Some(10), None).await.expect("watch_async_with_root");
+  drop(w2);
+
+  let w3 =
+    TemplateWatcher::watch_async_with_options(&fs, watch_url, Arc::clone(&cache), TemplateWatchOptions { root_dir: Some(dir.path().to_path_buf()), debounce_ms: Some(10), ..Default::default() }, None)
+      .await
+      .expect("watch_async_with_options");
+  drop(w3);
+}

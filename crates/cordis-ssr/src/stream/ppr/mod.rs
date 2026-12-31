@@ -107,7 +107,7 @@ impl WalkMode for PrerenderWalk<'_> {
       let mut fb_island = false;
       let mut fb_walk = FallbackWalk::default();
       let mut fb_budget = WalkBudget::new(budget.base_bytes.saturating_add(out.len()), budget.max_bytes, budget.max_suspense);
-      walk_with_sink::<_, _, _, false>([*efb], &mut fb_html, &mut fb_island, None, &mut fb_budget, &mut fb_walk, ());
+      walk_with_sink::<_, _, _, false>([*efb], &mut fb_html, &mut fb_island, (None, false), &mut fb_budget, &mut fb_walk, ());
       if let Some(e) = fb_budget.err {
         budget.err = Some(e);
         return None;
@@ -241,7 +241,7 @@ pub async fn prerender_with_options(mut html: Html, opts: &RenderOptions) -> Res
     (
       |(slots, seen_keys, nid), html, hs, body, hi, n, b| {
         let mut pw = PrerenderWalk::new(Some(hs), slots, seen_keys, nid, false, &identifier_prefix);
-        walk_with_sink::<_, _, _, false>([html], body, hi, n, b, &mut pw, ());
+        walk_with_sink::<_, _, _, false>([html], body, hi, (n, false), b, &mut pw, ());
         (pre_offsets, body_offsets, pre_slot_end, body_slot_end) = (pw.pre_nonce_offsets, pw.nonce_offsets, pw.pre_slot_count, slots.len());
       },
       |_, hoisted| {
@@ -252,13 +252,13 @@ pub async fn prerender_with_options(mut html: Html, opts: &RenderOptions) -> Res
       },
       |(slots, seen_keys, nid), hoisted, hh, hi, n, b| {
         let mut hpw = PrerenderWalk::new(None, slots, seen_keys, nid, true, &identifier_prefix);
-        walk_with_sink::<_, _, _, false>(hoisted, hh, hi, n, b, &mut hpw, ());
+        walk_with_sink::<_, _, _, false>(hoisted, hh, hi, (n, false), b, &mut hpw, ());
         head_offsets = hpw.nonce_offsets;
       },
     ),
   )?;
   let (mut slots, _, nid) = walk_state;
-  let tail = find_closing_tail_start_with_head(&body, budget.head_non_root_data.then_some((&shell, &head_html)), |idx| budget.tail_root_data(idx)).map(|idx| body.split_off(idx));
+  let tail = find_closing_tail_start_with_head(&body, Some((&shell, &head_html)), |idx| budget.tail_root_data(idx)).map(|idx| body.split_off(idx));
   let (prelude, nonce_offsets) =
     assemble_prerender_prelude(shell, (head_html, body), &root_attrs, (pre_offsets, head_offsets, body_offsets), &mut slots, (pre_slot_end, body_slot_end), opts.max_output_bytes)?;
   check_max_bytes(prelude.len().saturating_add(tail.as_deref().map_or(0, str::len)), opts.max_output_bytes)?;

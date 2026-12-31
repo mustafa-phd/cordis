@@ -270,6 +270,7 @@ impl ExecProgram {
       summary: InlineSummary,
       est: usize,
       validator: CleanHtmlValidator,
+      seen_slot_outlets: Vec<bool>,
     }
     impl WalkState<'_> {
       #[inline]
@@ -405,7 +406,12 @@ impl ExecProgram {
               }
             }
             ExecOp::SlotOutlet(idx) => {
-              let (name, fallback) = self.prog.slots[check_table_idx(idx, self.prog.slots.len(), "slot")?];
+              let slot_idx = check_table_idx(idx, self.prog.slots.len(), "slot")?;
+              if self.prog.single_use_slots {
+                check_max(!self.seen_slot_outlets[slot_idx], || format!("single_use_slots cannot be true with duplicate SlotOutlet({idx})"))?;
+              }
+              self.seen_slot_outlets[slot_idx] = true;
+              let (name, fallback) = self.prog.slots[slot_idx];
               if let Some(n) = name {
                 self.prog.check_str_span(n)?;
               }
@@ -461,6 +467,7 @@ impl ExecProgram {
       summary: InlineSummary { has_host: has_host_call, has_loop: false, has_comp: false, op_count: self.fm_bindings.len().saturating_add(self.expr_progs.len()) },
       est: expr_lit_bytes,
       validator: CleanHtmlValidator::default(),
+      seen_slot_outlets: vec![false; self.slots.len()],
     };
     ws.walk_range(self.root_range, 0, false, true)?;
     self.verify_batch(self.root_range, self.root_batch)?;

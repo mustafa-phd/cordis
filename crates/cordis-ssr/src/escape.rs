@@ -252,8 +252,10 @@ pub(crate) fn write_escaped_attr_preserving_entities(s: &str, o: &mut String) {
 }
 #[inline(always)]
 fn find_html_escape<const ATTR: bool>(b: &[u8]) -> Option<usize> {
-  if b.len() < 32 {
+  if b.len() < 16 {
     if ATTR { find_dirty_swar_8::<HtmlAttrSpec>(b) } else { find_dirty_swar_8::<HtmlTextSpec>(b) }
+  } else if b.len() < 128 {
+    if ATTR { find_dirty_simd_16::<HtmlAttrSpec>(b) } else { find_dirty_simd_16::<HtmlTextSpec>(b) }
   } else if !ATTR {
     memchr3(b'&', b'<', b'>', b)
   } else {

@@ -2483,3 +2483,77 @@ fn derived_component_prop_meta_and_clean_html_scope_parity() {
     assert_eq!(compiled, decoded, "round-trip mismatch for scope case: {src}");
   }
 }
+
+#[test]
+fn vm_sandbox_unified_depth_duplicate_slot_outlet_eq_alloc_loop_reserve_and_sanitized_fuel() {
+  use cordis_template::VmLimits;
+
+  // 1. Unified VmBudget.depth: nested loops/conds/components share depth with eval_value_eq.
+  let nested_list = (0..4).fold(TemplateValue::Int(1), |acc, _| TemplateValue::List(vec![acc]));
+  let eq_tpl = compile(r#"{#if a}{#if b}{#if c}{#if x == y}eq{/if}{/if}{/if}{/if}"#);
+  let eq_props = props([("a", TemplateValue::Bool(true)), ("b", TemplateValue::Bool(true)), ("c", TemplateValue::Bool(true)), ("x", nested_list.clone()), ("y", nested_list.clone())]);
+  let mut tight_depth_ctx = RenderContext::new();
+  tight_depth_ctx.limits = VmLimits { max_depth: 5, ..VmLimits::default() };
+  assert!(
+    matches!(render_to_string(&eq_tpl, &eq_props, &tight_depth_ctx), Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 5 }, .. })),
+    "nested conds + eval_value_eq must share unified VmBudget.depth"
+  );
+  let mut ok_depth_ctx = RenderContext::new();
+  ok_depth_ctx.limits = VmLimits { max_depth: 16, ..VmLimits::default() };
+  assert_eq!(render_to_string(&eq_tpl, &eq_props, &ok_depth_ctx).unwrap(), "eq");
+
+  // 1b. Unified VmBudget.depth into call_postcard_host (host return decode respects live VmBudget.depth).
+  let host_ret = cordis_integrity::codec::encode_postcard(&nested_list).unwrap();
+  let host_svc = cordis_template::TemplateService::with_config(cordis_template::TemplateConfig { limits: VmLimits { max_depth: 5, ..VmLimits::default() }, ..Default::default() });
+  host_svc.try_register_postcard_host_fn("echo", 4096, move |_| Ok(host_ret.clone())).unwrap();
+  host_svc.register_template("host.cordis", r#"{#if a}{#if b}{#if c}{echo(1)}{/if}{/if}{/if}"#).unwrap();
+  assert!(
+    matches!(host_svc.render("host.cordis", &eq_props), Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 5 }, .. })),
+    "nested conds + call_postcard_host must share unified VmBudget.depth"
+  );
+
+  // 2. CompiledTemplate::from_postcard_with_limits rejects crafted bytecode with single_use_slots: true and duplicate SlotOutlet(0).
+  let dup_slot_wire =
+    wire_tpl(0, WireExecProgram { ops: vec![WireExecOp::SlotOutlet(0), WireExecOp::SlotOutlet(0)], root_range: (0, 2), slots: vec![(None, (0, 0))], single_use_slots: true, ..Default::default() });
+  let dup_err = CompiledTemplate::from_postcard_with_limits(&dup_slot_wire, &VmLimits::default()).expect_err("duplicate SlotOutlet with single_use_slots=true must fail decode");
+  assert!(matches!(dup_err, TemplateError::Codec(ref m) if m.contains("duplicate SlotOutlet")), "expected Codec duplicate SlotOutlet error, got {dup_err:?}");
+
+  // With single_use_slots: false, duplicate SlotOutlet(0) is valid.
+  let multi_slot_wire =
+    wire_tpl(0, WireExecProgram { ops: vec![WireExecOp::SlotOutlet(0), WireExecOp::SlotOutlet(0)], root_range: (0, 2), slots: vec![(None, (0, 0))], single_use_slots: false, ..Default::default() });
+  assert!(CompiledTemplate::from_postcard_with_limits(&multi_slot_wire, &VmLimits::default()).is_ok());
+
+  // 3. eval_value_eq charges budget.charge_alloc for traversal stack entries on wide/nested lists.
+  let wide_list = TemplateValue::List((0..200).map(TemplateValue::Int).collect());
+  let wide_eq_tpl = compile(r#"{#if x == y}same{/if}"#);
+  let wide_props = props([("x", wide_list.clone()), ("y", wide_list)]);
+  let mut tight_alloc_ctx = RenderContext::new();
+  tight_alloc_ctx.limits = VmLimits { max_allocations: 64, ..VmLimits::default() };
+  assert!(
+    matches!(render_to_string(&wide_eq_tpl, &wide_props, &tight_alloc_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })),
+    "eval_value_eq must enforce max_allocations on traversal stack"
+  );
+
+  // 4. run_loop_slice reserve is capped by max_loop_iterations and max_output_bytes (does not OOM on huge slices).
+  let huge_items = TemplateValue::List(vec![TemplateValue::String("row".into()); 100_000]);
+  let loop_tpl = compile(r#"{#each items as it}<p>{it}</p>{/each}"#);
+  let mut cap_ctx = RenderContext::new().with_options(cordis_ssr::RenderOptions::new().with_max_output_bytes(Some(128)));
+  cap_ctx.limits = VmLimits { max_loop_iterations: 4, max_allocations: 256, ..VmLimits::default() };
+  assert!(
+    matches!(render_to_string(&loop_tpl, &props([("items", huge_items)]), &cap_ctx), Err(TemplateError::Vm { kind: VmErrorKind::LoopLimitExceeded { limit: 4 }, .. })),
+    "huge slice with tight max_loop_iterations must fail cleanly with LoopLimitExceeded"
+  );
+
+  // 5. Short (<= 64B) and long (> 64B) sanitized URLs in straight-line batched loops enforce exact VM fuel.
+  let url_tpl = compile(r#"{#each items as it}<a href={it.url}>x</a>{/each}"#);
+  let short_items = TemplateValue::List((0..5).map(|i| TemplateValue::Map(map([("url", TemplateValue::String(format!("https://example.com/{i}")))]))).collect());
+  let long_url = format!("https://example.com/{}", "a".repeat(256));
+  let long_items = TemplateValue::List((0..5).map(|_| TemplateValue::Map(map([("url", TemplateValue::String(long_url.clone()))]))).collect());
+  let mut fuel_ctx = RenderContext::new();
+  fuel_ctx.limits = VmLimits { max_fuel: 40, ..VmLimits::default() };
+  assert!(render_to_string(&url_tpl, &props([("items", short_items)]), &fuel_ctx).is_ok(), "short URLs should fit within 40 fuel");
+  assert!(
+    matches!(render_to_string(&url_tpl, &props([("items", long_items)]), &fuel_ctx), Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { .. }, .. })),
+    "long URLs (>64B) must charge extra fuel and exhaust 40 fuel"
+  );
+}
