@@ -446,21 +446,25 @@ pub(super) async fn execute_fetch(
       Some(Some(Err(e))) => break immediate_err = Some(classify_payload_error(&e, &init.method, &sanitized_url, init.body_timeout)),
     }
   }
+  let attach_h1_trailers = |body: &ResponseBody, h1_trailers: Option<SlotState>| -> bool {
+    match h1_trailers {
+      Some(SlotState::Ready(headers)) => body.set_ready_trailers(headers),
+      Some(SlotState::Pending(rx)) => body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), sanitized_url.clone())),
+      None if is_h1_chunked => body.set_ready_trailers(None),
+      None => return false,
+    }
+    true
+  };
   if eof && immediate_err.is_none() {
     let body = match chunks.len() {
       0 => ResponseBody::empty(),
       1 => ResponseBody::from_bytes(native_to_bytes(chunks.pop().unwrap_or_default())),
       _ => ResponseBody::from_bytes(chunks.into_iter().fold(bytes::BytesMut::with_capacity(buffered_len), |mut f, c| (f.extend_from_slice(&c), f).1).freeze()),
     };
-    match h1_trailers {
-      Some(SlotState::Ready(headers)) => body.set_ready_trailers(headers),
-      Some(SlotState::Pending(rx)) => body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), sanitized_url.clone())),
-      None if is_h1_chunked => body.set_ready_trailers(None),
-      None => {
-        if let Some(h2_tr) = payload.take_trailers().filter(|m| !m.is_empty()) {
-          body.set_ready_trailers(Some(HttpHeaders::from_ntex_owned(h2_tr)));
-        }
-      }
+    if !attach_h1_trailers(&body, h1_trailers)
+      && let Some(h2_tr) = payload.take_trailers().filter(|m| !m.is_empty())
+    {
+      body.set_ready_trailers(Some(HttpHeaders::from_ntex_owned(h2_tr)));
     }
     return drop(reply.send(Ok(finish_resp(body, sanitized_url))));
   }
@@ -478,18 +482,13 @@ pub(super) async fn execute_fetch(
     }
   });
   let body = if chunks.is_empty() { ResponseBody::from_stream(rx_stream) } else { ResponseBody::from_stream(buf_stream(chunks).chain(rx_stream)) };
-  let mut h2_trailers_tx = None;
-  match h1_trailers {
-    Some(SlotState::Ready(headers)) => body.set_ready_trailers(headers),
-    Some(SlotState::Pending(rx)) => body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), sanitized_url.clone())),
-    None if is_h1_chunked => body.set_ready_trailers(None),
-    None if matches!(payload, ntex::http::Payload::H2(_)) => {
-      let (ttx, trx) = oneshot::channel();
-      body.set_trailers(rx_to_trailers_fut(trx, init.method.clone(), sanitized_url.clone()));
-      h2_trailers_tx = Some(ttx);
-    }
-    None => {}
-  }
+  let h2_trailers_tx = if !attach_h1_trailers(&body, h1_trailers) && matches!(payload, ntex::http::Payload::H2(_)) {
+    let (ttx, trx) = oneshot::channel();
+    body.set_trailers(rx_to_trailers_fut(trx, init.method.clone(), sanitized_url.clone()));
+    Some(ttx)
+  } else {
+    None
+  };
   let url_str = sanitized_url.clone();
   let out = finish_resp(body, sanitized_url);
   bail_if!(reply.send(Ok(out)).is_err());
@@ -500,13 +499,19 @@ pub(super) async fn execute_fetch(
     url: String,
     finished: bool,
   }
+  impl StreamFinishGuard {
+    fn fail_trailers(&mut self, err: &HttpError) {
+      self.finished = true;
+      if let Some(ttx) = self.h2_trailers_tx.take() {
+        let _ = ttx.send(Err(err.clone()));
+      }
+    }
+  }
   impl Drop for StreamFinishGuard {
     fn drop(&mut self) {
       if !self.finished {
         let err = net_err(&self.method, &self.url, "transport closed");
-        if let Some(ttx) = self.h2_trailers_tx.take() {
-          let _ = ttx.send(Err(err.clone()));
-        }
+        self.fail_trailers(&err);
         if let Ok(mut g) = self.terminal_err.lock()
           && g.is_none()
         {
@@ -531,10 +536,7 @@ pub(super) async fn execute_fetch(
         break;
       }
       Err(err) => {
-        finish_guard.finished = true;
-        if let Some(ttx) = finish_guard.h2_trailers_tx.take() {
-          let _ = ttx.send(Err(err.clone()));
-        }
+        finish_guard.fail_trailers(&err);
         if let Err(mpsc::error::TrySendError::Full(Err(e))) = tx.try_send(Err(err)) {
           let _ = terminal_err.lock().map(|mut g| *g = Some(e));
         }
@@ -570,18 +572,12 @@ pub(super) async fn execute_fetch(
       }
       Ok(Some(Some(Ok(_)))) => {}
       Ok(Some(Some(Err(e)))) => {
-        finish_guard.finished = true;
         let http_err = classify_payload_error(&e, &finish_guard.method, &finish_guard.url, bt);
-        if let Some(ttx) = finish_guard.h2_trailers_tx.take() {
-          let _ = ttx.send(Err(http_err.clone()));
-        }
+        finish_guard.fail_trailers(&http_err);
         return permit.send(Err(http_err));
       }
       Err(e) => {
-        finish_guard.finished = true;
-        if let Some(ttx) = finish_guard.h2_trailers_tx.take() {
-          let _ = ttx.send(Err(e.clone()));
-        }
+        finish_guard.fail_trailers(&e);
         return permit.send(Err(e));
       }
     }

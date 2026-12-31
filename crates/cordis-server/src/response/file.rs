@@ -202,6 +202,11 @@ pub(crate) mod native {
     pub(crate) fn new() -> Self {
       Self { probe_urls: Vec::new(), logical_urls: Vec::new(), meta: Vec::new() }
     }
+    pub(crate) fn single(logical: Url, pre_encs: &[(&'static str, &'static str)]) -> Self {
+      let mut batch = Self { probe_urls: Vec::with_capacity(pre_encs.len() + 1), logical_urls: Vec::with_capacity(1), meta: Vec::with_capacity(pre_encs.len() + 1) };
+      batch.push_variants(logical, pre_encs);
+      batch
+    }
     pub(crate) fn push_variants(&mut self, logical: Url, pre_encs: &[(&'static str, &'static str)]) {
       let logical_idx = self.logical_urls.len();
       for &(enc, ext) in pre_encs {
@@ -508,6 +513,26 @@ pub(crate) mod native {
     order: std::collections::VecDeque<Url>,
   }
 
+  impl SharedRootCache {
+    fn insert(&mut self, key: Url, entry: SharedRootEntry) {
+      if !self.entries.contains_key(&key) {
+        if self.entries.len() >= SINGLE_FILE_ROOT_CACHE_MAX
+          && let Some(evicted) = self.order.pop_front()
+        {
+          self.entries.remove(&evicted);
+        }
+        self.order.push_back(key.clone());
+      }
+      self.entries.insert(key, entry);
+    }
+
+    fn remove(&mut self, key: &Url) {
+      if self.entries.remove(key).is_some() {
+        self.order.retain(|u| u != key);
+      }
+    }
+  }
+
   static SINGLE_FILE_ROOT_CACHE: std::sync::LazyLock<std::sync::RwLock<SharedRootCache>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(SharedRootCache { entries: cordis_core::FastMap::default(), order: std::collections::VecDeque::new() }));
 
@@ -607,34 +632,40 @@ pub(crate) mod native {
     Ok((ConfinedRoot { fs: fs.with_intercept(intercept.clone())?, root, validation: None, skipped_validation: false }, intercept))
   }
 
+  async fn try_reuse_validated_root(
+    fs: &Fs, raw_root: &Url, v: Arc<RootValidation>, build: impl FnOnce(Option<Arc<RootValidation>>, bool) -> Result<ConfinedRoot, FsError>,
+  ) -> Result<Option<ConfinedRoot>, FsError> {
+    if !validation_permitted(fs, &v) {
+      return Ok(None);
+    }
+    if v.is_fresh(monotonic_ms()) {
+      return build(Some(v), true).map(Some);
+    }
+    if validate_cached_root(fs, raw_root, &v).await {
+      v.touch(monotonic_ms());
+      return build(None, false).map(Some);
+    }
+    Ok(None)
+  }
+
   pub(crate) async fn resolve_confined_root(fs: &Fs, raw_root: &Url, cache: Option<&RootCache>) -> Result<ConfinedRoot, FsError> {
-    if let Some(c) = cache {
-      let candidate = cordis_core::lock::read(c).as_ref().filter(|e| e.raw_root == *raw_root).and_then(|e| e.validation.as_ref().map(|v| (e.confined.clone(), Arc::clone(v))));
-      if let Some((mut confined, v)) = candidate
-        && validation_permitted(fs, &v)
-      {
-        if v.is_fresh(monotonic_ms()) {
-          confined.validation = Some(v);
-          confined.skipped_validation = true;
-          return Ok(confined);
-        }
-        if validate_cached_root(fs, raw_root, &v).await {
-          v.touch(monotonic_ms());
-          return Ok(confined);
-        }
-      }
+    let candidate = cache.and_then(|c| cordis_core::lock::read(c).as_ref().filter(|e| e.raw_root == *raw_root).and_then(|e| e.validation.as_ref().map(|v| (e.confined.clone(), Arc::clone(v)))));
+    if let Some((mut confined, v)) = candidate
+      && let Some(reused) = try_reuse_validated_root(fs, raw_root, v, |validation, skipped_validation| {
+        confined.validation = validation;
+        confined.skipped_validation = skipped_validation;
+        Ok(confined)
+      })
+      .await?
+    {
+      return Ok(reused);
     }
     let real = fs.realpath(raw_root.clone()).await?;
     let trimmed = real.as_str().trim_end_matches('/');
-    if let Some(c) = cache {
-      let reuse = cordis_core::lock::read(c).as_ref().filter(|e| e.confined.root.as_str().trim_end_matches('/') == trimmed).map(|e| e.confined.clone());
-      if let Some(confined) = reuse {
-        let validation = capture_root_validation(fs, raw_root, &confined.root).await.map(Arc::new);
-        *cordis_core::lock::write(c) = Some(CachedConfinedRoot { raw_root: raw_root.clone(), confined: confined.clone(), validation });
-        return Ok(confined);
-      }
-    }
-    let (confined, _) = confine_root_dir(fs, trimmed)?;
+    let confined = match cache.and_then(|c| cordis_core::lock::read(c).as_ref().filter(|e| e.confined.root.as_str().trim_end_matches('/') == trimmed).map(|e| e.confined.clone())) {
+      Some(reused) => reused,
+      None => confine_root_dir(fs, trimmed)?.0,
+    };
     if let Some(c) = cache {
       let validation = capture_root_validation(fs, raw_root, &confined.root).await.map(Arc::new);
       *cordis_core::lock::write(c) = Some(CachedConfinedRoot { raw_root: raw_root.clone(), confined: confined.clone(), validation });
@@ -645,34 +676,19 @@ pub(crate) mod native {
   async fn resolve_shared_confined_root(fs: &Fs, raw_root: &Url) -> Result<ConfinedRoot, FsError> {
     let cached = cordis_core::lock::read(&SINGLE_FILE_ROOT_CACHE).entries.get(raw_root).map(|e| (e.root.clone(), e.intercept.clone(), Arc::clone(&e.validation)));
     if let Some((root, intercept, v)) = cached
-      && validation_permitted(fs, &v)
+      && let Some(reused) =
+        try_reuse_validated_root(fs, raw_root, v, |validation, skipped_validation| Ok(ConfinedRoot { fs: fs.with_intercept(intercept)?, root, validation, skipped_validation })).await?
     {
-      if v.is_fresh(monotonic_ms()) {
-        return Ok(ConfinedRoot { fs: fs.with_intercept(intercept)?, root, validation: Some(v), skipped_validation: true });
-      }
-      if validate_cached_root(fs, raw_root, &v).await {
-        v.touch(monotonic_ms());
-        return Ok(ConfinedRoot { fs: fs.with_intercept(intercept)?, root, validation: None, skipped_validation: false });
-      }
+      return Ok(reused);
     }
     let real = fs.realpath(raw_root.clone()).await?;
     let (confined, intercept) = confine_root_dir(fs, real.as_str().trim_end_matches('/'))?;
-    if let Some(validation) = capture_root_validation(fs, raw_root, &confined.root).await.map(Arc::new) {
-      let mut cache = cordis_core::lock::write(&SINGLE_FILE_ROOT_CACHE);
-      if !cache.entries.contains_key(raw_root) {
-        if cache.entries.len() >= SINGLE_FILE_ROOT_CACHE_MAX
-          && let Some(evicted) = cache.order.pop_front()
-        {
-          cache.entries.remove(&evicted);
-        }
-        cache.order.push_back(raw_root.clone());
-      }
-      cache.entries.insert(raw_root.clone(), SharedRootEntry { root: confined.root.clone(), intercept, validation });
+    let validation = capture_root_validation(fs, raw_root, &confined.root).await.map(Arc::new);
+    let mut cache = cordis_core::lock::write(&SINGLE_FILE_ROOT_CACHE);
+    if let Some(validation) = validation {
+      cache.insert(raw_root.clone(), SharedRootEntry { root: confined.root.clone(), intercept, validation });
     } else {
-      let mut cache = cordis_core::lock::write(&SINGLE_FILE_ROOT_CACHE);
-      if cache.entries.remove(raw_root).is_some() {
-        cache.order.retain(|u| u != raw_root);
-      }
+      cache.remove(raw_root);
     }
     Ok(confined)
   }
@@ -838,18 +854,9 @@ pub(crate) mod native {
             Err(e) => return Err(e),
           }
         } else {
-          let mut batch = Vec::with_capacity(pre_encs.len() + 1);
-          let mut encs = Vec::with_capacity(pre_encs.len() + 1);
-          for &(enc, ext) in pre_encs {
-            if let Some(u) = build_precompressed_url(&target, ext) {
-              batch.push(u);
-              encs.push(Some(enc));
-            }
-          }
-          batch.push(target.clone());
-          encs.push(None);
-          let results = confined.resolve_and_open_batch(&batch, StatOptions::default(), inline_limit).await?;
-          for (pre, res) in encs.into_iter().zip(results) {
+          let batch = FileProbeBatch::single(target.clone(), pre_encs);
+          let results = confined.resolve_and_open_batch(&batch.probe_urls, StatOptions::default(), inline_limit).await?;
+          for ((_, pre), res) in batch.meta.into_iter().zip(results) {
             match res {
               Ok(r) if r.stats.entry_type == EntryType::File => match check_confined_canonical(&r.url, root_pfx.as_deref(), opts.dotfiles) {
                 Ok(()) => {

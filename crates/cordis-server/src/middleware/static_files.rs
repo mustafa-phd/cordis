@@ -104,8 +104,8 @@ mod native {
   use crate::http::sanitized_header_value;
   use crate::response::FinalizedBody;
   use crate::response::file::native::{
-    ConfinedRoot, FileProbeBatch, FileServePolicy, RequestFileParams, RootCache, SegBuf, apply_file_outcome, build_precompressed_url, check_single_path_dotfiles, decode_rel, dotfile_err,
-    fs_error_status, prepare_file_outcome, push_segments, request_file_params, resolve_confined_root, resolve_root_url, retry_fs_transient, validate_rel_path,
+    ConfinedRoot, FileProbeBatch, FileServePolicy, RequestFileParams, RootCache, SegBuf, apply_file_outcome, check_single_path_dotfiles, decode_rel, dotfile_err, fs_error_status,
+    prepare_file_outcome, push_segments, request_file_params, resolve_confined_root, resolve_root_url, retry_fs_transient, validate_rel_path,
   };
   use crate::server::router::prefix_from_path;
   use crate::{HttpResponseData, HttpRoute, Request, Response, RouteNext, RouteOptions, Server, ServerError};
@@ -321,47 +321,27 @@ mod native {
         other => other,
       }
     }
-    fn eval_precompressed(&self, logical: &Url, pre_cands: Vec<&'static str>, results: Vec<Result<ResolveAndOpenResult, FsError>>) -> Result<Option<ResolveOutcome>, FsError> {
-      for (enc, res) in pre_cands.into_iter().zip(results) {
-        match res {
-          Ok(pr) if pr.stats.entry_type == EntryType::File => match self.check_url_access(logical, &pr.url) {
-            Ok(()) => return Ok(Some(ResolveOutcome::File(Box::new(ResolvedFile { logical: logical.clone(), canonical: pr.url, stats: pr.stats, body: pr.body, precompressed: Some(enc) })))),
-            Err(e) if e.code == FsErrorCode::PermissionDenied => return Err(e),
-            Err(_) => {}
-          },
-          Err(e) if matches!(e.code, FsErrorCode::VersionMismatch | FsErrorCode::Busy) => return Err(e),
-          _ => {}
-        }
-      }
-      Ok(None)
-    }
     async fn resolve_phase<S: AsRef<str>>(&self, segs: &[S], ends_with_slash: bool, allow_redirect: bool, probe_index: bool, probe_extensions: bool) -> Result<ResolveOutcome, FsError> {
       let (fs, root, not_found) = (&self.confined.fs, &self.confined.root, || FsError::new(FsErrorCode::NotFound, None, "not found"));
       let t = push_segments(root, segs)?;
-      let (pre_cands, results, direct_res) = if !self.pre_encs.is_empty() && !segs.is_empty() && !ends_with_slash {
-        let mut batch = Vec::with_capacity(self.pre_encs.len() + 1);
-        let mut pre_cands = Vec::with_capacity(self.pre_encs.len());
-        for &(enc, ext) in self.pre_encs {
-          if let Some(u) = build_precompressed_url(&t, ext) {
-            batch.push(u);
-            pre_cands.push(enc);
-          }
-        }
-        batch.push(t.clone());
-        let mut results = fs.resolve_and_open_batch(&batch, StatOptions::default(), self.inline_limit).await?;
-        let direct_res = if results.len() >= batch.len() { results.swap_remove(batch.len() - 1) } else { Err(not_found()) };
-        (pre_cands, results, direct_res)
+      let (pre_batch, results, direct_res) = if !self.pre_encs.is_empty() && !segs.is_empty() && !ends_with_slash {
+        let mut batch = FileProbeBatch::single(t.clone(), self.pre_encs);
+        let total = batch.probe_urls.len();
+        let mut results = fs.resolve_and_open_batch(&batch.probe_urls, StatOptions::default(), self.inline_limit).await?;
+        let direct_res = if results.len() >= total { results.swap_remove(total - 1) } else { Err(not_found()) };
+        batch.meta.pop();
+        (batch, results, direct_res)
       } else {
         let mut results = fs.resolve_and_open_batch(std::slice::from_ref(&t), StatOptions::default(), self.inline_limit).await?;
         let direct_res = results.pop().unwrap_or_else(|| Err(not_found()));
-        (Vec::new(), results, direct_res)
+        (FileProbeBatch::new(), results, direct_res)
       };
       match direct_res {
         Ok(r) if r.stats.entry_type == EntryType::File => {
           self.check_url_access(&t, &r.url)?;
           Ok(
             self
-              .eval_precompressed(&t, pre_cands, results)?
+              .eval_probe_batch(pre_batch, results)?
               .unwrap_or_else(|| ResolveOutcome::File(Box::new(ResolvedFile { logical: t, canonical: r.url, stats: r.stats, body: r.body, precompressed: None }))),
           )
         }
@@ -375,7 +355,7 @@ mod native {
         }
         Err(e) if matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported) => Err(e),
         Err(e) if e.code == FsErrorCode::NotFound => {
-          if let Some(found) = self.eval_precompressed(&t, pre_cands, results)? {
+          if let Some(found) = self.eval_probe_batch(pre_batch, results)? {
             return Ok(found);
           }
           if probe_extensions && let Some((last, init)) = segs.split_last() {

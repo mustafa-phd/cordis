@@ -517,28 +517,21 @@ impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Erro
     Ok(io)
   }
 }
-#[cfg(feature = "tls")]
-fn attach_tls_connector<F, C>(
-  b: ntex::client::ClientBuilder, base_tls: C, connect_timeout_ms: Option<u64>, http_version: HttpVersionPolicy, trailers: (TrailerRegistry, Option<PendingReqTrailers>, bool), need_h1_wire: bool,
-) -> ntex::client::ClientBuilder
-where
-  F: Filter,
-  C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static,
-{
-  let (registry, req_trailers, capture_trailers) = trailers;
-  if matches!(http_version, HttpVersionPolicy::Http2Only | HttpVersionPolicy::Http2PriorKnowledge) {
-    if req_trailers.is_none() {
-      b.tls_connector(TimeoutConnector(RequireHttp2Connector(base_tls), connect_timeout_ms))
+macro_rules! attach_connector {
+  ($b:expr, $method:ident, $base:expr, $h2_wrap:ident, $force_h2:expr, $timeout:expr, $registry:expr, $req_trailers:expr, $capture_trailers:expr, $need_h1_wire:expr) => {{
+    let (b, base, timeout) = ($b, $base, $timeout);
+    if $force_h2 {
+      if $req_trailers.is_none() {
+        b.$method(TimeoutConnector($h2_wrap(base), timeout))
+      } else {
+        b.$method(TimeoutConnector($h2_wrap(TrailerWireConnector { inner: base, registry: $registry, req_trailers: $req_trailers, capture_trailers: $capture_trailers }), timeout))
+      }
+    } else if !$need_h1_wire {
+      b.$method(TimeoutConnector(base, timeout))
     } else {
-      let tls_conn = TrailerWireConnector { inner: base_tls, registry, req_trailers, capture_trailers };
-      b.tls_connector(TimeoutConnector(RequireHttp2Connector(tls_conn), connect_timeout_ms))
+      b.$method(TimeoutConnector(TrailerWireConnector { inner: base, registry: $registry, req_trailers: $req_trailers, capture_trailers: $capture_trailers }, timeout))
     }
-  } else if !need_h1_wire {
-    b.tls_connector(TimeoutConnector(base_tls, connect_timeout_ms))
-  } else {
-    let tls_conn = TrailerWireConnector { inner: base_tls, registry, req_trailers, capture_trailers };
-    b.tls_connector(TimeoutConnector(tls_conn, connect_timeout_ms))
-  }
+  }};
 }
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static>(
@@ -549,29 +542,27 @@ pub(super) fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::u
   let _ = (tls, with_tls, tls_info_store);
   let (registry, req_trailers, capture_trailers) = trailers;
   let need_h1_wire = capture_trailers || req_trailers.is_some();
-  let b = Client::builder();
-  let b = if http_version == HttpVersionPolicy::Http2PriorKnowledge {
-    if req_trailers.is_none() {
-      b.connector(TimeoutConnector(H2PriorKnowledgeConnector(conn.clone()), connect_timeout_ms))
-    } else {
-      let plain = TrailerWireConnector { inner: conn.clone(), registry: registry.clone(), req_trailers: req_trailers.clone(), capture_trailers };
-      b.connector(TimeoutConnector(H2PriorKnowledgeConnector(plain), connect_timeout_ms))
-    }
-  } else if !need_h1_wire {
-    b.connector(TimeoutConnector(conn.clone(), connect_timeout_ms))
-  } else {
-    let plain = TrailerWireConnector { inner: conn.clone(), registry: registry.clone(), req_trailers: req_trailers.clone(), capture_trailers };
-    b.connector(TimeoutConnector(plain, connect_timeout_ms))
-  };
+  let b = attach_connector!(
+    Client::builder(),
+    connector,
+    conn.clone(),
+    H2PriorKnowledgeConnector,
+    http_version == HttpVersionPolicy::Http2PriorKnowledge,
+    connect_timeout_ms,
+    registry.clone(),
+    req_trailers.clone(),
+    capture_trailers,
+    need_h1_wire
+  );
   #[cfg(feature = "tls")]
   let b = if with_tls {
-    let tls_trailers = (registry, req_trailers, capture_trailers);
+    let force_h2 = matches!(http_version, HttpVersionPolicy::Http2Only | HttpVersionPolicy::Http2PriorKnowledge);
     if let Some(store) = tls_info_store {
       let base_tls = CaptureTlsConnector { inner: conn, config: Arc::clone(tls), store };
-      attach_tls_connector(b, base_tls, connect_timeout_ms, http_version, tls_trailers, need_h1_wire)
+      attach_connector!(b, tls_connector, base_tls, RequireHttp2Connector, force_h2, connect_timeout_ms, registry, req_trailers, capture_trailers, need_h1_wire)
     } else {
       let base_tls = TlsConnector::from(Arc::clone(tls)).connector(conn);
-      attach_tls_connector(b, base_tls, connect_timeout_ms, http_version, tls_trailers, need_h1_wire)
+      attach_connector!(b, tls_connector, base_tls, RequireHttp2Connector, force_h2, connect_timeout_ms, registry, req_trailers, capture_trailers, need_h1_wire)
     }
   } else {
     b
