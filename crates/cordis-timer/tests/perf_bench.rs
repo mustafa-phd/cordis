@@ -914,3 +914,71 @@ fn bench_bursty_idle_transitions() {
     });
   }
 }
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-timer --test perf_bench bench_reclaim_and_prune_contention -- --ignored --nocapture --test-threads=1"]
+fn bench_reclaim_and_prune_contention() {
+  let timer = TimerService;
+
+  // 1. Cross-runtime lookup latency while another runtime continuously prunes/drains all 32 shards.
+  {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let (stop_a, barrier_a) = (Arc::clone(&stop), Arc::clone(&barrier));
+    let pruner = std::thread::spawn(move || {
+      let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+      rt.block_on(async {
+        let root = Context::new();
+        barrier_a.wait();
+        while !stop_a.load(Ordering::Acquire) {
+          let h = timer.after_in(&root, Duration::from_secs(60), async {});
+          h.cancel();
+          let _ = timer.drain(Some(Duration::from_secs(1))).await;
+        }
+        root.fiber().dispose().await.unwrap();
+      });
+    });
+
+    let rt_b = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt_b.block_on(async {
+      let root = Context::new();
+      let _anchor = timer.after_in(&root, Duration::from_secs(3600), async {});
+      barrier.wait();
+      let _ = bench_median("cross_runtime_lookup_during_prune", 9, 20_000, || {
+        black_box(timer.active_count());
+      });
+      stop.store(true, Ordering::Release);
+      _anchor.cancel();
+      let _ = timer.drain(Some(Duration::from_secs(1))).await;
+      root.fiber().dispose().await.unwrap();
+    });
+    pruner.join().unwrap();
+  }
+
+  // 2. Bulk ephemeral runtime idle-enqueue throughput (128 runtimes enqueuing into the min-heap reclaimer).
+  {
+    const RUNTIME_COUNT: usize = 128;
+    let start = Instant::now();
+    let runtimes: Vec<_> = (0..RUNTIME_COUNT)
+      .map(|_| {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let root = rt.block_on(async {
+          let root = Context::new();
+          let h = timer.after_in(&root, Duration::from_secs(60), async {});
+          h.cancel();
+          tokio::task::yield_now().await;
+          root
+        });
+        (rt, root)
+      })
+      .collect();
+    let elapsed = start.elapsed();
+    println!("{:<42} {:>10.2} ms     ({RUNTIME_COUNT} runtimes)", "reclaim_enqueue_128_idle_runtimes", elapsed.as_secs_f64() * 1_000.0);
+    for (rt, root) in runtimes {
+      rt.block_on(async {
+        let _ = timer.drain(Some(Duration::from_secs(1))).await;
+        root.fiber().dispose().await.unwrap();
+      });
+    }
+  }
+}

@@ -13,6 +13,8 @@ use crate::CronSchedule;
 use cordis_core::lock::lock;
 use cordis_core::{AbortSubscription, Context, FastMap, FiberState};
 use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::time::Duration;
@@ -58,17 +60,128 @@ static NEXT_SHARD_IDX: AtomicUsize = AtomicUsize::new(0);
 struct AlignedSeq(AtomicU64);
 static NEXT_JOB_SEQ: AlignedSeq = AlignedSeq(AtomicU64::new(1));
 static SCHEDULERS: LazyLock<Mutex<FastMap<RuntimeId, Arc<Scheduler>>>> = LazyLock::new(|| Mutex::new(FastMap::default()));
-static RECLAIMER: OnceLock<Reclaimer> = OnceLock::new();
+static RECLAIMER: LazyLock<Reclaimer> = LazyLock::new(Reclaimer::new);
 
 struct ReclaimEntry {
   deadline: std::time::Instant,
+  seq: u64,
   expected_gen: u64,
   sched: Weak<Scheduler>,
 }
 
+impl PartialEq for ReclaimEntry {
+  fn eq(&self, other: &Self) -> bool {
+    (self.deadline, self.seq) == (other.deadline, other.seq)
+  }
+}
+impl Eq for ReclaimEntry {}
+impl PartialOrd for ReclaimEntry {
+  fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    Some(self.cmp(other))
+  }
+}
+impl Ord for ReclaimEntry {
+  fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    (self.deadline, self.seq).cmp(&(other.deadline, other.seq))
+  }
+}
+
+struct ReclaimerState {
+  queue: BinaryHeap<Reverse<ReclaimEntry>>,
+  next_seq: u64,
+  worker_live: bool,
+  stop_requested: bool,
+  disable_spawn: bool,
+}
+
+impl ReclaimerState {
+  fn push(&mut self, deadline: std::time::Instant, expected_gen: u64, sched: Weak<Scheduler>) -> bool {
+    let is_earliest = self.queue.peek().is_none_or(|Reverse(top)| deadline < top.deadline);
+    let seq = self.next_seq;
+    self.next_seq = self.next_seq.wrapping_add(1);
+    self.queue.push(Reverse(ReclaimEntry { deadline, seq, expected_gen, sched }));
+    is_earliest
+  }
+}
+
 struct Reclaimer {
-  queue: Mutex<Vec<ReclaimEntry>>,
+  state: Mutex<ReclaimerState>,
   cvar: Condvar,
+}
+
+impl Reclaimer {
+  fn new() -> Self {
+    Self { state: Mutex::new(ReclaimerState { queue: BinaryHeap::new(), next_seq: 0, worker_live: false, stop_requested: false, disable_spawn: false }), cvar: Condvar::new() }
+  }
+}
+
+struct ReclaimerExitGuard(&'static Reclaimer);
+
+impl Drop for ReclaimerExitGuard {
+  fn drop(&mut self) {
+    let drained: Vec<ReclaimEntry> = {
+      let mut st = lock(&self.0.state);
+      st.worker_live = false;
+      st.stop_requested = false;
+      let drained = st.queue.drain().map(|Reverse(e)| e).collect();
+      self.0.cvar.notify_all();
+      drained
+    };
+    reclaim_entries_inline(drained);
+  }
+}
+
+fn reclaim_entries_inline(entries: Vec<ReclaimEntry>) {
+  for entry in entries {
+    if let Some(s) = entry.sched.upgrade() {
+      s.reclaim_inline_fallback(entry.expected_gen);
+    }
+  }
+}
+
+fn reclaimer_loop(reclaimer: &'static Reclaimer) {
+  let _exit = ReclaimerExitGuard(reclaimer);
+  loop {
+    let entry = {
+      let mut st = lock(&reclaimer.state);
+      loop {
+        if st.stop_requested {
+          return;
+        }
+        let Some(Reverse(top)) = st.queue.peek() else {
+          if st.queue.capacity() > SHARD_SLOTS_SHRINK_THRESHOLD {
+            st.queue.shrink_to_fit();
+          }
+          st = reclaimer.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+          continue;
+        };
+        let now = std::time::Instant::now();
+        if top.deadline <= now {
+          if let Some(Reverse(ready)) = st.queue.pop() {
+            break ready;
+          }
+          continue;
+        }
+        let wait_dur = top.deadline.saturating_duration_since(now);
+        st = reclaimer.cvar.wait_timeout(st, wait_dur).unwrap_or_else(|e| e.into_inner()).0;
+      }
+    };
+    if let Some(s) = entry.sched.upgrade()
+      && let Some(next_gen) = s.run_deferred_reclaim(entry.expected_gen)
+    {
+      let mut st = lock(&reclaimer.state);
+      if st.stop_requested {
+        drop(st);
+        s.reclaim_inline_fallback(next_gen);
+        return;
+      }
+      st.push(std::time::Instant::now() + RECLAIM_GRACE, next_gen, Arc::downgrade(&s));
+    }
+  }
+}
+
+fn spawn_reclaimer_thread(reclaimer: &'static Reclaimer) -> bool {
+  std::thread::Builder::new().name("cordis-timer-reclaim".into()).spawn(move || reclaimer_loop(reclaimer)).is_ok()
 }
 
 fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
@@ -80,39 +193,55 @@ fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 }
 
 fn enqueue_reclaim(sched: &Arc<Scheduler>, expected_gen: u64) {
-  let reclaimer = RECLAIMER.get_or_init(|| {
-    let r = Reclaimer { queue: Mutex::new(Vec::new()), cvar: Condvar::new() };
-    let _ = std::thread::Builder::new().name("cordis-timer-reclaim".into()).spawn(|| {
-      let Some(reclaimer) = RECLAIMER.get() else { return };
-      loop {
-        let entry = {
-          let mut q = lock(&reclaimer.queue);
-          loop {
-            if q.is_empty() {
-              q = reclaimer.cvar.wait(q).unwrap_or_else(|e| e.into_inner());
-              continue;
-            }
-            let now = std::time::Instant::now();
-            let (min_idx, min_dl) = q.iter().enumerate().min_by_key(|(_, e)| e.deadline).map_or((0, now), |(i, e)| (i, e.deadline));
-            if min_dl <= now {
-              break q.swap_remove(min_idx);
-            }
-            q = reclaimer.cvar.wait_timeout(q, min_dl.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner()).0;
-          }
-        };
-        if let Some(s) = entry.sched.upgrade()
-          && let Some(next_gen) = s.run_deferred_reclaim(entry.expected_gen)
-        {
-          let mut q = lock(&reclaimer.queue);
-          q.push(ReclaimEntry { deadline: std::time::Instant::now() + RECLAIM_GRACE, expected_gen: next_gen, sched: Arc::downgrade(&s) });
-        }
+  let reclaimer = &*RECLAIMER;
+  let drained = {
+    let mut st = lock(&reclaimer.state);
+    if st.worker_live && !st.stop_requested {
+      if st.push(std::time::Instant::now() + RECLAIM_GRACE, expected_gen, Arc::downgrade(sched)) {
+        reclaimer.cvar.notify_one();
       }
-    });
-    r
-  });
-  let mut q = lock(&reclaimer.queue);
-  q.push(ReclaimEntry { deadline: std::time::Instant::now() + RECLAIM_GRACE, expected_gen, sched: Arc::downgrade(sched) });
-  reclaimer.cvar.notify_one();
+      return;
+    }
+    if !st.worker_live && !st.disable_spawn && spawn_reclaimer_thread(reclaimer) {
+      st.worker_live = true;
+      st.stop_requested = false;
+      if st.push(std::time::Instant::now() + RECLAIM_GRACE, expected_gen, Arc::downgrade(sched)) {
+        reclaimer.cvar.notify_one();
+      }
+      return;
+    }
+    st.queue.drain().map(|Reverse(e)| e).collect::<Vec<_>>()
+  };
+  reclaim_entries_inline(drained);
+  sched.reclaim_inline_fallback(expected_gen);
+}
+
+#[doc(hidden)]
+pub mod __reclaim_test {
+  use super::{RECLAIMER, lock};
+
+  pub fn pending_len() -> usize {
+    lock(&RECLAIMER.state).queue.len()
+  }
+
+  pub fn is_worker_live() -> bool {
+    lock(&RECLAIMER.state).worker_live
+  }
+
+  pub fn set_spawn_disabled(disabled: bool) {
+    lock(&RECLAIMER.state).disable_spawn = disabled;
+  }
+
+  pub fn stop_worker() {
+    let mut st = lock(&RECLAIMER.state);
+    if st.worker_live {
+      st.stop_requested = true;
+      RECLAIMER.cvar.notify_all();
+      while st.worker_live {
+        st = RECLAIMER.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+      }
+    }
+  }
 }
 thread_local! {
   static THREAD_SHARD_IDX: Cell<usize> = Cell::new(NEXT_SHARD_IDX.fetch_add(1, Ordering::Relaxed) & 31);
@@ -151,7 +280,7 @@ fn split_sleep_chunk(now: Instant, delay: Duration) -> (Option<Instant>, Duratio
 pub(super) fn current_scheduler() -> Option<Arc<Scheduler>> {
   let id = RuntimeHandle::try_current().ok()?.id();
   cached_scheduler(id).or_else(|| {
-    lock(&SCHEDULERS).get(&id).cloned().inspect(|s| {
+    lock(&SCHEDULERS).get(&id).filter(|s| !s.sync.detached.load(Ordering::Acquire)).cloned().inspect(|s| {
       let _ = CACHED_SCHED.try_with(|c| *c.borrow_mut() = Some((id, Arc::downgrade(s))));
     })
   })
@@ -175,22 +304,38 @@ fn cached_scheduler(id: RuntimeId) -> Option<Arc<Scheduler>> {
     .ok()
     .flatten()
 }
+fn make_scheduler(handle: &RuntimeHandle, id: RuntimeId) -> Arc<Scheduler> {
+  let clock = Arc::new(VirtualClock::new());
+  let used_shards = Arc::new(AtomicU32::new(0));
+  let shards = std::array::from_fn(|index| {
+    Arc::new(Shard { index, runtime_id: id, clock: Arc::clone(&clock), used_shards: Arc::clone(&used_shards), sync: ShardSync::default(), inner: Mutex::new(ShardInner::new()) })
+  });
+  let s = Arc::new(Scheduler { runtime: handle.clone(), runtime_id: id, clock, used_shards, sync: SchedSync::default(), shards });
+  s.shards.iter().for_each(|sh| drop(sh.sync.scheduler.set(Arc::downgrade(&s))));
+  s
+}
 fn get_or_create_scheduler_for(handle: &RuntimeHandle) -> Arc<Scheduler> {
   let id = handle.id();
   cached_scheduler(id).unwrap_or_else(|| {
-    let sched = lock(&SCHEDULERS)
-      .entry(id)
-      .or_insert_with(|| {
-        let clock = Arc::new(VirtualClock::new());
-        let used_shards = Arc::new(AtomicU32::new(0));
-        let shards = std::array::from_fn(|index| {
-          Arc::new(Shard { index, runtime_id: id, clock: Arc::clone(&clock), used_shards: Arc::clone(&used_shards), sync: ShardSync::default(), inner: Mutex::new(ShardInner::new()) })
-        });
-        let s = Arc::new(Scheduler { runtime: handle.clone(), runtime_id: id, clock, used_shards, sync: SchedSync::default(), shards });
-        s.shards.iter().for_each(|sh| drop(sh.sync.scheduler.set(Arc::downgrade(&s))));
-        s
-      })
-      .clone();
+    let sched = {
+      let mut map = lock(&SCHEDULERS);
+      match map.entry(id) {
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+          if e.get().sync.detached.load(Ordering::Acquire) {
+            let s = make_scheduler(handle, id);
+            e.insert(Arc::clone(&s));
+            s
+          } else {
+            Arc::clone(e.get())
+          }
+        }
+        std::collections::hash_map::Entry::Vacant(e) => {
+          let s = make_scheduler(handle, id);
+          e.insert(Arc::clone(&s));
+          s
+        }
+      }
+    };
     let _ = CACHED_SCHED.try_with(|cell| *cell.borrow_mut() = Some((id, Arc::downgrade(&sched))));
     sched
   })
@@ -247,16 +392,15 @@ pub(super) fn standby_current() -> bool {
   loop {
     let s = get_or_create_scheduler_for(&handle);
     ret_if!(s.sync.draining.load(Ordering::Acquire), false);
-    s.sync.activity_gen.fetch_add(1, Ordering::AcqRel);
-    let changed = !s.sync.standby.swap(true, Ordering::AcqRel);
-    if s.sync.detached.load(Ordering::Acquire) {
-      s.sync.standby.store(false, Ordering::Release);
-      continue;
-    }
-    if s.sync.draining.load(Ordering::Acquire) {
-      s.sync.standby.store(false, Ordering::Release);
-      return false;
-    }
+    let changed = {
+      let _fm = lock(&s.sync.fiber_meta);
+      if s.sync.detached.load(Ordering::Acquire) {
+        continue;
+      }
+      ret_if!(s.sync.draining.load(Ordering::Acquire), false);
+      s.sync.activity_gen.fetch_add(1, Ordering::AcqRel);
+      !s.sync.standby.swap(true, Ordering::AcqRel)
+    };
     if changed {
       let used = s.used_shards.load(Ordering::Acquire);
       s.for_each_shard_in_mask(used, |_, shard| {
@@ -474,14 +618,17 @@ impl Scheduler {
       (false, remaining) => DrainOutcome::TimedOut { remaining },
     }
   }
-  fn detach_drained(self: &Arc<Self>) {
-    self.prune_if_idle();
-    ret_if!(self.sync.detached.load(Ordering::Acquire));
+  fn unlink_from_registry(self: &Arc<Self>) {
     let mut map = lock(&SCHEDULERS);
     if map.get(&self.runtime_id).is_some_and(|s| Arc::ptr_eq(s, self)) {
       map.remove(&self.runtime_id);
-      self.sync.detached.store(true, Ordering::Release);
     }
+  }
+  fn detach_drained(self: &Arc<Self>) {
+    self.prune_if_idle();
+    ret_if!(self.sync.detached.load(Ordering::Acquire));
+    self.sync.detached.store(true, Ordering::Release);
+    self.unlink_from_registry();
   }
   #[inline]
   pub(super) fn note_activity(&self, now: Instant) {
@@ -508,6 +655,17 @@ impl Scheduler {
       enqueue_reclaim(self, self.sync.activity_gen.load(Ordering::Acquire));
     }
   }
+  fn reclaim_inline_fallback(self: &Arc<Self>, expected_gen: u64) {
+    if self.try_prune_if_idle(expected_gen) {
+      self.sync.reclaim_scheduled.store(false, Ordering::Release);
+      return;
+    }
+    self.sync.reclaim_scheduled.store(false, Ordering::SeqCst);
+    if !self.is_busy() {
+      let current_gen = self.sync.activity_gen.load(Ordering::Acquire);
+      let _ = self.try_prune_if_idle(current_gen);
+    }
+  }
   fn run_deferred_reclaim(self: &Arc<Self>, expected_gen: u64) -> Option<u64> {
     if !self.is_busy() && self.sync.activity_gen.load(Ordering::Acquire) == expected_gen && self.try_prune_if_idle(expected_gen) {
       self.sync.reclaim_scheduled.store(false, Ordering::Release);
@@ -520,8 +678,7 @@ impl Scheduler {
     None
   }
   fn finish_detach(
-    self: &Arc<Self>, mut map: MutexGuard<'_, FastMap<RuntimeId, Arc<Scheduler>>>, mut by_name: MutexGuard<'_, FastMap<Arc<str>, u64>>,
-    mut fiber_meta: MutexGuard<'_, FastMap<FiberKey, Arc<FiberMeta>>>, mut guards: Vec<MutexGuard<'_, ShardInner>>,
+    self: &Arc<Self>, mut by_name: MutexGuard<'_, FastMap<Arc<str>, u64>>, mut fiber_meta: MutexGuard<'_, FastMap<FiberKey, Arc<FiberMeta>>>, mut guards: Vec<MutexGuard<'_, ShardInner>>,
   ) {
     let mut dropped_metas: Vec<_> = fiber_meta.drain().map(|(_, m)| m).collect();
     for inner in &mut guards {
@@ -533,41 +690,40 @@ impl Scheduler {
       dropped_metas.extend(inner.cached_fiber_meta.take().map(|(_, m)| m));
     }
     by_name.clear();
-    if map.get(&self.runtime_id).is_some_and(|s| Arc::ptr_eq(s, self)) {
-      map.remove(&self.runtime_id);
-      self.sync.detached.store(true, Ordering::Release);
-    }
-    drop((guards, fiber_meta, by_name, map, dropped_metas));
+    self.sync.detached.store(true, Ordering::Release);
+    drop((guards, fiber_meta, by_name, dropped_metas));
+    self.unlink_from_registry();
   }
-  /// Non-blocking deferred prune following strict global lock order: `SCHEDULERS` -> `Scheduler::by_name` -> `Scheduler::fiber_meta` -> `Shard::inner[0..SHARD_COUNT]`.
+  /// Non-blocking deferred prune without holding global `SCHEDULERS` across per-runtime locks.
+  /// Per-scheduler lock order: `Scheduler::by_name` -> `Scheduler::fiber_meta` -> `Shard::inner[0..SHARD_COUNT]`.
   fn try_prune_if_idle(self: &Arc<Self>, expected_gen: u64) -> bool {
     ret_if!(self.is_busy() || self.sync.activity_gen.load(Ordering::Acquire) != expected_gen, false);
-    let Some(map) = try_lock(&SCHEDULERS) else { return false };
-    ret_if!(self.is_busy() || self.sync.activity_gen.load(Ordering::Acquire) != expected_gen, false);
     let (Some(by_name), Some(fiber_meta)) = (try_lock(&self.sync.by_name), try_lock(&self.sync.fiber_meta)) else { return false };
+    ret_if!(self.is_busy() || self.sync.activity_gen.load(Ordering::Acquire) != expected_gen, false);
     let mut guards = Vec::with_capacity(SHARD_COUNT);
     for shard in &self.shards {
       let Some(inner) = try_lock(&shard.inner) else { return false };
-      ret_if!(inner.driver_gen.is_some() || inner.live_count != 0, false);
+      ret_if!(inner.detached || inner.driver_gen.is_some() || inner.live_count != 0, false);
       guards.push(inner);
     }
-    ret_if!(self.sync.active_drivers.load(Ordering::Acquire) != 0 || self.sync.activity_gen.load(Ordering::Acquire) != expected_gen, false);
-    self.finish_detach(map, by_name, fiber_meta, guards);
+    ret_if!(self.is_busy() || self.sync.activity_gen.load(Ordering::Acquire) != expected_gen, false);
+    self.finish_detach(by_name, fiber_meta, guards);
     true
   }
-  /// Strict global lock order: `SCHEDULERS` -> `Scheduler::by_name` -> `Scheduler::fiber_meta` -> `Shard::inner[0..SHARD_COUNT]`.
+  /// Blocking idle prune without holding global `SCHEDULERS` across per-runtime locks.
+  /// Per-scheduler lock order: `Scheduler::by_name` -> `Scheduler::fiber_meta` -> `Shard::inner[0..SHARD_COUNT]`.
   fn prune_if_idle(self: &Arc<Self>) {
     ret_if!(self.is_busy());
-    let map = lock(&SCHEDULERS);
+    let (by_name, fiber_meta) = (lock(&self.sync.by_name), lock(&self.sync.fiber_meta));
     ret_if!(self.is_busy());
-    let (by_name, fiber_meta, mut guards) = (lock(&self.sync.by_name), lock(&self.sync.fiber_meta), Vec::with_capacity(SHARD_COUNT));
+    let mut guards = Vec::with_capacity(SHARD_COUNT);
     for shard in &self.shards {
       let inner = lock(&shard.inner);
-      ret_if!(inner.driver_gen.is_some() || inner.live_count != 0);
+      ret_if!(inner.detached || inner.driver_gen.is_some() || inner.live_count != 0);
       guards.push(inner);
     }
-    ret_if!(self.sync.active_drivers.load(Ordering::Acquire) != 0);
-    self.finish_detach(map, by_name, fiber_meta, guards);
+    ret_if!(self.is_busy());
+    self.finish_detach(by_name, fiber_meta, guards);
   }
 }
 
