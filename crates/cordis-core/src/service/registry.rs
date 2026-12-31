@@ -119,7 +119,7 @@ impl SlotData {
   pub(super) fn defers_check(&self) -> bool {
     matches!(self, Self::Scoped(_) | Self::AsyncLazy(_) | Self::AsyncTransient(_) | Self::AsyncScoped(_))
   }
-  pub(super) fn kind(&self) -> ServiceKind {
+  fn kind(&self) -> ServiceKind {
     match self {
       Self::Eager(_) | Self::StaleEager => ServiceKind::Eager,
       Self::Lazy(_) => ServiceKind::Lazy,
@@ -131,7 +131,7 @@ impl SlotData {
       Self::Alias { .. } => ServiceKind::Alias,
     }
   }
-  pub(super) fn alias_target(&self) -> Option<ServiceTarget> {
+  fn alias_target(&self) -> Option<ServiceTarget> {
     match self {
       Self::Alias { target, target_realm, .. } => Some(ServiceTarget { name: target.as_ref().to_owned(), realm: *target_realm }),
       _ => None,
@@ -225,8 +225,8 @@ pub(super) struct SlotEntry {
 pub(super) type WeakFiberBuckets = RealmMap<FastMap<u64, WeakFiber>>;
 
 pub(super) const SVC_SHARDS: usize = 128;
-pub(super) const SVC_TLS_SETS: usize = 32;
-pub(super) const SVC_TLS_WAYS: usize = 2;
+const SVC_TLS_SETS: usize = 32;
+const SVC_TLS_WAYS: usize = 2;
 
 pub(super) const SVC_TLS_FAST_WEAK: u32 = 1 << 30;
 pub(super) const SVC_TLS_COMBINED: u32 = 1 << 29;
@@ -306,9 +306,9 @@ pub(super) struct TypedEntry {
   pub(super) binding_id: u64,
   pub(super) provider: Fiber,
   pub(super) provider_ctx: Context,
-  pub(super) leases: OnceLock<Box<dyn Any + Send + Sync>>,
-  pub(super) combined_leases: OnceLock<Box<dyn Any + Send + Sync>>,
-  pub(super) child_combined: OnceLock<Arc<ChildCombinedMap>>,
+  leases: OnceLock<Box<dyn Any + Send + Sync>>,
+  combined_leases: OnceLock<Box<dyn Any + Send + Sync>>,
+  child_combined: OnceLock<Arc<ChildCombinedMap>>,
 }
 type ServiceLeaseTable<S> = Option<Box<[OnceLock<Arc<PaddedLease<Arc<S>>>>; LEASE_SHARDS]>>;
 type CombinedLeaseTable<S> = Option<Box<[OnceLock<Arc<PaddedLease<CombinedLease<S>>>>; LEASE_SHARDS]>>;
@@ -380,9 +380,23 @@ pub(super) type OldTypedSlot = (Option<Arc<TypedShard>>, Option<Arc<TypedEntry>>
 pub(super) type RemovedTypedSlot = (Option<Arc<TypedEntry>>, Option<Arc<TypedEntry>>);
 static EMPTY_NAMED_SHARD: LazyLock<Arc<NamedShard>> = LazyLock::new(|| Arc::new(NamedShard::default()));
 static EMPTY_TYPED_SHARD: LazyLock<Arc<TypedShard>> = LazyLock::new(|| Arc::new(TypedShard::Empty));
-pub(super) type TlsCacheMeta = (u64, u64, u64, bool, Option<WeakFiber>);
+pub(crate) struct TlsCacheMeta {
+  pub(crate) adm_fiber_id: u64,
+  pub(crate) struct_ep: u64,
+  pub(crate) svc_ep: u64,
+  pub(crate) require_active: bool,
+  pub(crate) adm_ancestor: Option<WeakFiber>,
+}
 pub(super) type PreparedSlotLookup = (RealmId, TlsCacheMeta, Option<Fiber>);
-pub(super) type SlotLookup<'a> = (&'a str, u64, Option<TypeId>, Option<MakeWeakFn>, RealmId, u64, TlsCacheMeta);
+pub(super) struct SlotLookup<'a> {
+  pub(super) name: &'a str,
+  pub(super) name_hash: u64,
+  pub(super) typed: Option<TypeId>,
+  pub(super) make_weak: Option<MakeWeakFn>,
+  pub(super) realm: RealmId,
+  pub(super) isolate_id: u64,
+  pub(super) tls_meta: TlsCacheMeta,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct NamedSlotLookup<'a> {

@@ -3,7 +3,7 @@ use super::{
   init::{AsyncFactoryFn, LazyFactoryFn, LazySlot},
   registry::{
     BindingChain, HopChecks, MakeWeakFn, NamedSlotLookup, PreparedSlotLookup, SVC_SHARDS, SVC_TLS_ANCESTOR_ADM, SVC_TLS_CACHE, SVC_TLS_COMBINED, SVC_TLS_FAST_WEAK, SVC_TLS_SKIP_ADM, ServiceBinding,
-    ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsSlot, TypedEntry, empty_hop_checks, provider_visible_to, svc_tls_set,
+    ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsSlot, TlsCacheMeta, TypedEntry, empty_hop_checks, provider_visible_to, svc_tls_set,
   },
 };
 use crate::{
@@ -366,16 +366,16 @@ impl ServiceRegistryInner {
   }
   #[inline]
   fn populate_tls_cache(&self, ctx: &Context, l: &SlotLookup<'_>, tid: TypeId, shard_idx: usize, fast_weak: Option<(u64, Weak<dyn Any + Send + Sync>, bool, bool)>) {
-    if l.6.0 == u64::MAX {
+    if l.tls_meta.adm_fiber_id == u64::MAX {
       return;
     }
-    let is_ancestor = l.6.4.is_some();
-    if is_ancestor && ctx.inner.root.adm_epochs(l.1) != (l.6.1, l.6.2) {
+    let is_ancestor = l.tls_meta.adm_ancestor.is_some();
+    if is_ancestor && ctx.inner.root.adm_epochs(l.name_hash) != (l.tls_meta.struct_ep, l.tls_meta.svc_ep) {
       return;
     }
     let ctx_ptr = ctx.inner_ptr();
     _ = SVC_TLS_CACHE.try_with(|c| {
-      let set = &c.sets[svc_tls_set(self.id, l.1, ctx_ptr)];
+      let set = &c.sets[svc_tls_set(self.id, l.name_hash, ctx_ptr)];
       let way_idx = if let Some(i) = set.ways.iter().position(|w| w.ctx_ptr.get() == ctx_ptr && w.tid.get() == tid && w.reg_id.get() == self.id) {
         i
       } else if let Some(i) = set.ways.iter().position(|w| w.adm_fiber_id.get() == u64::MAX) {
@@ -387,13 +387,13 @@ impl ServiceRegistryInner {
       };
       let sl = &set.ways[way_idx];
       sl.reg_id.set(self.id);
-      sl.iso_id.set(l.5);
+      sl.iso_id.set(l.isolate_id);
       sl.tid.set(tid);
-      sl.realm.set(l.4);
-      sl.adm_fiber_id.set(l.6.0);
-      sl.adm_ep_tag.set(l.6.1 ^ l.6.2.rotate_left(32));
+      sl.realm.set(l.realm);
+      sl.adm_fiber_id.set(l.tls_meta.adm_fiber_id);
+      sl.adm_ep_tag.set(l.tls_meta.struct_ep ^ l.tls_meta.svc_ep.rotate_left(32));
       sl.ctx_ptr.set(ctx_ptr);
-      let base = (shard_idx as u32) | ((l.6.3 as u32) << 31) | if is_ancestor { SVC_TLS_ANCESTOR_ADM } else { 0 };
+      let base = (shard_idx as u32) | ((l.tls_meta.require_active as u32) << 31) | if is_ancestor { SVC_TLS_ANCESTOR_ADM } else { 0 };
       let (flags, w) = match fast_weak {
         Some((ver, w, combined, skip_adm)) => {
           sl.shard_ver.set(ver);
@@ -402,7 +402,7 @@ impl ServiceRegistryInner {
         }
         None => (base, None),
       };
-      sl.adm_ancestor.replace(l.6.4.clone());
+      sl.adm_ancestor.replace(l.tls_meta.adm_ancestor.clone());
       sl.weak.replace(w);
       sl.shard_and_flags.set(flags);
     });
@@ -449,9 +449,9 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   fn lookup_typed_and_cache(&self, ctx: &Context, si: usize, l: &SlotLookup<'_>) -> Option<Option<(AnyArc, Option<ValueCheckFn>)>> {
-    let tid = l.2?;
+    let tid = l.typed?;
     self
-      .with_typed_entry::<true, _, _>(si, tid, l.4, (), |e, ver, ()| {
+      .with_typed_entry::<true, _, _>(si, tid, l.realm, (), |e, ver, ()| {
         if !provider_visible_to(e.provider_is_root, &e.provider, ctx) {
           return Ok(None);
         }
@@ -459,8 +459,8 @@ impl ServiceRegistryInner {
         let fast_weak = (always_vis && e.check.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver)
           .then(|| {
             let shard = SVC_TLS_CACHE.try_with(super::registry::SvcTlsCache::lease_shard).unwrap_or(0);
-            let skip_adm = l.6.4.is_none() && (ctx.inner.is_root_fiber || ctx.inner.is_derived_root || ctx.ptr_eq(&e.provider_ctx));
-            l.3.and_then(|mk| mk(e, shard, ctx)).map(|(w, combined)| (ver, w, combined, skip_adm))
+            let skip_adm = l.tls_meta.adm_ancestor.is_none() && (ctx.inner.is_root_fiber || ctx.inner.is_derived_root || ctx.ptr_eq(&e.provider_ctx));
+            l.make_weak.and_then(|mk| mk(e, shard, ctx)).map(|(w, combined)| (ver, w, combined, skip_adm))
           })
           .flatten();
         self.populate_tls_cache(ctx, l, tid, si, fast_weak);
@@ -471,7 +471,7 @@ impl ServiceRegistryInner {
   #[inline]
   fn cache_slow_typed(&self, ctx: &Context, si: usize, l: &SlotLookup<'_>, typed_key: Option<TypeId>, slow_alias: Option<bool>) {
     if let Some(via_alias) = slow_alias
-      && let Some(tid) = l.2.filter(|&t| typed_key == Some(t) && (!via_alias || self.by_type[si].map.load().get(&(t, l.4)).is_some_and(|c| c.load().is_some())))
+      && let Some(tid) = l.typed.filter(|&t| typed_key == Some(t) && (!via_alias || self.by_type[si].map.load().get(&(t, l.realm)).is_some_and(|c| c.load().is_some())))
     {
       self.populate_tls_cache(ctx, l, tid, si, None);
     }
@@ -479,14 +479,18 @@ impl ServiceRegistryInner {
   #[inline(always)]
   fn prepare_slot_lookup(ctx: &Context, name: &str, name_hash: u64) -> Result<PreparedSlotLookup, CoreError> {
     if ctx.inner.is_root_fiber {
-      return Ok((if ctx.inner.isolate_id == 0 { RealmId::SHARED } else { ctx.realm_id(name) }, (0, 0, 0, false, None), None));
+      return Ok((
+        if ctx.inner.isolate_id == 0 { RealmId::SHARED } else { ctx.realm_id(name) },
+        TlsCacheMeta { adm_fiber_id: 0, struct_ep: 0, svc_ep: 0, require_active: false, adm_ancestor: None },
+        None,
+      ));
     }
     if ctx.inner.is_derived_root {
       let fiber = ctx.fiber();
       if !fiber.is_active_or_unloading() {
         return Err(CoreError::InactiveContext(name.to_owned()));
       }
-      return Ok((ctx.realm_id(name), (fiber.id(), 0, 0, true, None), Some(fiber.clone())));
+      return Ok((ctx.realm_id(name), TlsCacheMeta { adm_fiber_id: fiber.id(), struct_ep: 0, svc_ep: 0, require_active: true, adm_ancestor: None }, Some(fiber.clone())));
     }
     if ctx.fiber().state() == FiberState::Disposed {
       return Err(CoreError::InactiveContext(name.to_owned()));
@@ -516,17 +520,17 @@ impl ServiceRegistryInner {
   }
   #[inline]
   fn with_slot_and_cache<R>(&self, ctx: &Context, l: SlotLookup<'_>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>) -> Result<Option<R>, CoreError> {
-    let si = self.shard_idx(l.1, l.4);
+    let si = self.shard_idx(l.name_hash, l.realm);
     if let Some(hit) = self.lookup_typed_and_cache(ctx, si, &l) {
       return hit.map(|(val, chk)| f(&val, chk)).transpose();
     }
     self.resolve_named_slot(
       ctx,
-      NamedSlotLookup { shard_idx: si, name: l.0, realm: l.4, allow_unmaterialized_lazy: false },
+      NamedSlotLookup { shard_idx: si, name: l.name, realm: l.realm, allow_unmaterialized_lazy: false },
       |e| provider_visible_to(e.provider_is_root, &e.provider, ctx),
       |_, _, val, chk, typed_key, slow_alias| {
         self.cache_slow_typed(ctx, si, &l, typed_key, slow_alias);
-        f(val.ok_or_else(|| CoreError::NotProvided(l.0.to_owned()))?, chk)
+        f(val.ok_or_else(|| CoreError::NotProvided(l.name.to_owned()))?, chk)
       },
     )
   }
@@ -537,7 +541,8 @@ impl ServiceRegistryInner {
     let (realm, tls_meta, af) = Self::prepare_slot_lookup(ctx, name, name_hash)?;
     let miss = || CoreError::NotProvided(name.to_owned());
     let mut f = Some(f);
-    if let Some(res) = self.with_slot_and_cache(ctx, (name, name_hash, typed, make_weak, realm, ctx.inner.isolate_id, tls_meta), |val, chk| f.take().ok_or_else(miss)?(val, chk))? {
+    let lookup = SlotLookup { name, name_hash, typed, make_weak, realm, isolate_id: ctx.inner.isolate_id, tls_meta };
+    if let Some(res) = self.with_slot_and_cache(ctx, lookup, |val, chk| f.take().ok_or_else(miss)?(val, chk))? {
       return Ok(res);
     }
     let (chain, slot, checks) = Self::resolve_bound_dep(af.as_ref(), name, realm)?;
@@ -575,7 +580,8 @@ impl ServiceRegistryInner {
     &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_weak: Option<MakeWeakFn>,
   ) -> Result<Scoped<T>, CoreError> {
     let (realm, tls_meta, af_opt) = Self::prepare_slot_lookup(ctx, name, name_hash)?;
-    let (miss, l) = (|| CoreError::NotProvided(name.to_owned()), (name, name_hash, typed, make_weak, realm, ctx.inner.isolate_id, tls_meta));
+    let miss = || CoreError::NotProvided(name.to_owned());
+    let l = SlotLookup { name, name_hash, typed, make_weak, realm, isolate_id: ctx.inner.isolate_id, tls_meta };
     let si = self.shard_idx(name_hash, realm);
     let to_scoped = |val: &AnyArc, chk| Self::check_and_apply::<T, _>(ctx, name, val, chk, |v, _| Self::to_scoped::<T>(ctx, name, v))?;
     if let Some(Some((val, chk))) = self.lookup_typed_and_cache(ctx, si, &l) {

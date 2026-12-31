@@ -719,7 +719,7 @@ impl EventBus {
       },
     )
   }
-  pub(super) fn run_sync_collect<const TRACED: bool, E: EventKey<Mode = SyncMode>>(
+  fn run_sync_collect<const TRACED: bool, E: EventKey<Mode = SyncMode>>(
     &self, entries: Option<&[Arc<HookEntry>]>, scope: &Scope, payload: &E::Payload,
   ) -> (Result<Vec<E::Output>, AggregateError>, Option<TraceOutput>) {
     let (mut outputs, is_unit) = (Vec::new(), TypeId::of::<E::Output>() == TypeId::of::<()>());

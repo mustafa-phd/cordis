@@ -1,5 +1,6 @@
 use super::{
   NEXT_BINDING_ID, Service,
+  bucket::{RealmBucket, RealmBucketRegistry, SortedRealmEntry},
   registry::{BindingChain, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry},
 };
 use crate::{
@@ -12,11 +13,10 @@ use crate::{
     lock::{lock, read},
   },
 };
-use arc_swap::ArcSwap;
 use std::{
   any::{Any, type_name},
   sync::{
-    Arc, LazyLock, Mutex,
+    Arc, LazyLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
   },
 };
@@ -24,68 +24,61 @@ use std::{
 type DecoratorFn = dyn Fn(AnyArc, &Context) -> Result<AnyArc, CoreError> + Send + Sync;
 
 #[derive(Clone)]
-pub(super) struct DecoratorEntry {
+struct DecoratorEntry {
   id: u64,
   priority: i32,
   fiber_id: u64,
   ctx: Context,
   transform: Arc<DecoratorFn>,
 }
+impl SortedRealmEntry for DecoratorEntry {
+  #[inline(always)]
+  fn id(&self) -> u64 {
+    self.id
+  }
+  #[inline(always)]
+  fn priority(&self) -> i32 {
+    self.priority
+  }
+}
 
-pub(super) struct DecoratorBucket {
-  pub(super) version: u64,
-  pub(super) entries: Arc<[DecoratorEntry]>,
+struct DecoratorBucket {
+  version: u64,
+  entries: Arc<[DecoratorEntry]>,
+}
+impl RealmBucket for DecoratorBucket {
+  type Entry = DecoratorEntry;
+  #[inline(always)]
+  fn entries(&self) -> &[DecoratorEntry] {
+    &self.entries
+  }
 }
 
 static EMPTY_DECORATOR_MAP: LazyLock<Arc<RealmMap<Arc<DecoratorBucket>>>> = LazyLock::new(|| Arc::new(RealmMap::default()));
 
 pub(super) struct DecoratorRegistry {
-  write_lock: Mutex<()>,
-  buckets: ArcSwap<RealmMap<Arc<DecoratorBucket>>>,
+  inner: RealmBucketRegistry<DecoratorBucket>,
   next_version: AtomicU64,
 }
 impl Default for DecoratorRegistry {
   fn default() -> Self {
-    Self { write_lock: Mutex::new(()), buckets: ArcSwap::new(Arc::clone(&EMPTY_DECORATOR_MAP)), next_version: AtomicU64::new(1) }
+    Self { inner: RealmBucketRegistry::new(Arc::clone(&EMPTY_DECORATOR_MAP)), next_version: AtomicU64::new(1) }
   }
 }
 impl DecoratorRegistry {
+  fn build_bucket(&self, entries: Vec<DecoratorEntry>) -> Arc<DecoratorBucket> {
+    let version = self.next_version.fetch_add(1, Ordering::Relaxed);
+    Arc::new(DecoratorBucket { version, entries: Arc::from(entries) })
+  }
   fn insert(&self, name: Arc<str>, realm: RealmId, entry: DecoratorEntry) {
-    let old = {
-      let _lk = lock(&self.write_lock);
-      let mut next = (**self.buckets.load()).clone();
-      let mut list = next.get(&name, realm).map_or_else(Vec::new, |b| b.entries.to_vec());
-      let pos = list.partition_point(|e| (e.priority, e.id) <= (entry.priority, entry.id));
-      list.insert(pos, entry);
-      let version = self.next_version.fetch_add(1, Ordering::Relaxed);
-      next.insert(name, realm, Arc::new(DecoratorBucket { version, entries: Arc::from(list) }));
-      self.buckets.swap(Arc::new(next))
-    };
-    drop(old);
+    self.inner.insert_with(name, realm, entry, |list| self.build_bucket(list));
   }
   fn remove(&self, name: &str, realm: RealmId, id: u64) -> bool {
-    let (removed, old) = {
-      let _lk = lock(&self.write_lock);
-      let cur = self.buckets.load();
-      let Some(bucket) = cur.get(name, realm) else { return false };
-      let Some(pos) = bucket.entries.iter().position(|e| e.id == id) else { return false };
-      let mut next = (**cur).clone();
-      if bucket.entries.len() == 1 {
-        next.remove(name, realm);
-      } else {
-        let mut list = bucket.entries.to_vec();
-        list.remove(pos);
-        let version = self.next_version.fetch_add(1, Ordering::Relaxed);
-        next.insert(Arc::from(name), realm, Arc::new(DecoratorBucket { version, entries: Arc::from(list) }));
-      }
-      (true, self.buckets.swap(Arc::new(next)))
-    };
-    drop(old);
-    removed
+    self.inner.remove_with(name, realm, id, |list| self.build_bucket(list))
   }
   #[inline(always)]
   fn get_bucket(&self, name: &str, realm: RealmId) -> Option<Arc<DecoratorBucket>> {
-    self.buckets.load().get(name, realm).cloned()
+    self.inner.get_bucket(name, realm)
   }
   pub(super) fn inspect_info(&self, name: &str, realm: RealmId) -> Vec<ServiceDecoratorInfo> {
     self.get_bucket(name, realm).map_or_else(Vec::new, |b| b.entries.iter().map(|e| ServiceDecoratorInfo { fiber_id: e.fiber_id, priority: e.priority }).collect())
@@ -93,7 +86,7 @@ impl DecoratorRegistry {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SlotPresence {
+enum SlotPresence {
   Absent,
   Deferred,
   EagerUpdated,
@@ -108,7 +101,7 @@ fn compose_chain(name: &str, mut val: AnyArc, entries: &[DecoratorEntry]) -> Res
 
 impl ServiceRegistryInner {
   #[inline(always)]
-  pub(super) fn snapshot_decorators(&self, name: &str, realm: RealmId) -> Option<Arc<DecoratorBucket>> {
+  fn snapshot_decorators(&self, name: &str, realm: RealmId) -> Option<Arc<DecoratorBucket>> {
     self.decorators.get().and_then(|reg| reg.get_bucket(name, realm))
   }
   #[inline(always)]
@@ -195,7 +188,7 @@ impl ServiceRegistryInner {
       return Ok(out);
     }
   }
-  pub(super) fn recompose_eager_slot(&self, name: &str, realm: RealmId, invalidate_on_err: bool) -> Result<SlotPresence, (CoreError, bool)> {
+  fn recompose_eager_slot(&self, name: &str, realm: RealmId, invalidate_on_err: bool) -> Result<SlotPresence, (CoreError, bool)> {
     let si = self.shard_idx(hash_str_const(name), realm);
     loop {
       let Some(entry) = self.by_name[si].load().get(name, realm).and_then(|c| c.load_full()) else {

@@ -221,8 +221,8 @@ pub(super) struct FiberInner {
   pub(super) root: Arc<RootState>,
   pub(super) parent: Option<Context>,
   pub(super) derived_root: Option<(Weak<FiberInner>, u64)>,
-  pub(super) ancestor_ids: IdPath,
-  pub(super) options: FiberOptions,
+  ancestor_ids: IdPath,
+  options: FiberOptions,
   pub(super) derived_attached: AtomicBool,
   pub(super) has_explicit_name: AtomicBool,
   pub(super) state_bits: AtomicU8,
@@ -471,7 +471,7 @@ impl Fiber {
     Ok(Some((ctx, inject, provs)))
   }
   pub(crate) fn record_contender_key(&self, name: &Arc<str>, realm: RealmId) -> bool {
-    let mut d = crate::utils::lock::write(&self.inner.data);
+    let mut d = write(&self.inner.data);
     if d.disposed {
       return false;
     }
