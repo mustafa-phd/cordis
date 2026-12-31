@@ -10,7 +10,9 @@ use std::hint::black_box;
 use cordis_package_sdk::__apply_trait_plugin;
 use cordis_package_sdk::prelude::*;
 use cordis_package_sdk::runtime::{dispatch_call, dispatch_event, run_disposers};
-use cordis_package_sdk::wasi_http::{Method, Request, Response, Router};
+use cordis_package_sdk::wasi_http::{
+  HttpHandler, HttpHeaders, Method, Request, Response, ResponseWriter, Router, StreamingHttpHandler, StreamingRequest, dispatch_handler, dispatch_streaming_handler, start_request_with_options,
+};
 
 fn bench(name: &str, iters: u32, f: impl FnMut()) -> f64 {
   common_bench::bench_pipe_compact(name, 9, 16, 36, iters as usize, f)
@@ -263,6 +265,116 @@ fn cordis_package_sdk_perf_suite() {
     let req = Request::get(black_box(static_paths_256[idx256 & 255].as_str()));
     idx256 = idx256.wrapping_add(1);
     black_box(static_router_256.handle(black_box(req)));
+  });
+
+  // 18. wasi_http URL-encoded serialization & deserialization
+  #[derive(Debug, Clone, Serialize, Deserialize)]
+  struct FormPayload {
+    user_id: u64,
+    active: bool,
+    retries: i32,
+    score: f64,
+    tag: String,
+    cursor: Option<u32>,
+    skipped: Option<String>,
+  }
+  let form_payload = FormPayload { user_id: 9_876_543_210, active: true, retries: -42, score: 98.75, tag: String::from("alpha_beta"), cursor: Some(12345), skipped: None };
+  bench("wasi_http_urlencoded_ser_struct", 200_000, || {
+    let req = Request::post("/submit").body_form(black_box(&form_payload)).expect("body_form");
+    black_box(req);
+  });
+
+  let form_pairs_seq: Vec<(&str, i64)> = vec![("a", 1), ("b", -200), ("c", 300_000), ("d", 42), ("e", 9_999_999), ("f", 0)];
+  bench("wasi_http_urlencoded_ser_seq", 200_000, || {
+    let req = Request::post("/submit").body_form(black_box(&form_pairs_seq)).expect("body_form seq");
+    black_box(req);
+  });
+
+  let encoded_form_req = Request::post("/submit").body_form(&form_payload).expect("encode form");
+  bench("wasi_http_urlencoded_de_struct", 200_000, || {
+    let decoded: FormPayload = black_box(&encoded_form_req).form().expect("form decode");
+    black_box(decoded);
+  });
+
+  let query_req = Request::get("/search?user_id=9876543210&active=true&retries=-42&score=98.75&tag=alpha_beta&cursor=12345");
+  bench("wasi_http_urlencoded_de_query", 200_000, || {
+    let decoded: FormPayload = black_box(&query_req).query_as().expect("query_as decode");
+    black_box(decoded);
+  });
+
+  // 19. wasi_http header validation & dispatch hot paths
+  struct MultiHeaderHandler;
+  impl HttpHandler for MultiHeaderHandler {
+    type Response = Response;
+    fn handle(_req: Request) -> Self::Response {
+      Response::text("ok")
+        .header("x-request-id", "req-0123456789abcdef")
+        .header("x-trace-id", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        .header("cache-control", "public, max-age=60, stale-while-revalidate=30")
+        .header("x-region", "us-west-2")
+        .header("x-version", "2026.12")
+    }
+  }
+  bench("wasi_http_dispatch_headers_inline", 200_000, || {
+    let resp = dispatch_handler::<MultiHeaderHandler>(black_box(Request::get("/api/ping")));
+    black_box(resp);
+  });
+
+  struct IndexedHeaderHandler;
+  impl HttpHandler for IndexedHeaderHandler {
+    type Response = Response;
+    fn handle(_req: Request) -> Self::Response {
+      let mut h = HttpHeaders::new();
+      for i in 0..12u32 {
+        h.append(format!("x-hdr-{i:02}"), format!("value-{i:02}-payload"));
+      }
+      let mut trailers = HttpHeaders::new();
+      trailers.append("x-checksum", "sha256-deadbeef");
+      trailers.append("x-timing-ms", "12");
+      Response { status: 200, headers: h, body: b"ok".to_vec(), trailers: Some(trailers) }
+    }
+  }
+  bench("wasi_http_dispatch_headers_indexed_trailers", 100_000, || {
+    let resp = dispatch_handler::<IndexedHeaderHandler>(black_box(Request::get("/api/ping")));
+    black_box(resp);
+  });
+
+  struct StreamingHeaderHandler;
+  impl StreamingHttpHandler for StreamingHeaderHandler {
+    fn handle(_req: StreamingRequest, writer: ResponseWriter) -> Result<(), cordis_package_sdk::wasi_http::HttpError> {
+      let mut trailers = HttpHeaders::new();
+      trailers.append("x-checksum", "sha256-deadbeef");
+      let resp = Response::text("ok")
+        .header("x-request-id", "req-0123456789abcdef")
+        .header("x-trace-id", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        .header("cache-control", "public, max-age=60")
+        .header("x-region", "us-west-2")
+        .with_trailers(trailers);
+      writer.send(resp)
+    }
+  }
+  bench("wasi_http_streaming_send_headers_trailers", 200_000, || {
+    let resp = dispatch_streaming_handler::<StreamingHeaderHandler>(black_box(Request::get("/api/stream"))).expect("streaming");
+    black_box(resp);
+  });
+
+  let inline_hdr_req = Request::get("https://api.example.com/v1/items")
+    .header("x-request-id", "req-0123456789abcdef")
+    .header("x-trace-id", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    .header("cache-control", "public, max-age=60, stale-while-revalidate=30")
+    .header("x-region", "us-west-2")
+    .header("x-version", "2026.12")
+    .header("accept", "application/json");
+  bench("wasi_http_validate_headers_inline_6", 200_000, || {
+    let _ = black_box(start_request_with_options(black_box(&inline_hdr_req), None));
+  });
+
+  let mut indexed_hdr_req = Request::get("https://api.example.com/v1/items");
+  for i in 0..16u32 {
+    indexed_hdr_req = indexed_hdr_req.header(format!("x-custom-hdr-{i:02}"), format!("value-{i:02}-payload-data"));
+  }
+  bench("wasi_http_validate_headers_indexed_16", 200_000, || {
+    let _ = black_box(start_request_with_options(black_box(&indexed_hdr_req), None));
   });
 
   run_disposers();

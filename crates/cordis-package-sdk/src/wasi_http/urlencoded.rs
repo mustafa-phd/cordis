@@ -38,7 +38,15 @@ struct PairEncoder {
 
 impl PairEncoder {
   fn new() -> Self {
-    Self { ser: form_urlencoded::Serializer::new(String::new()), count: 0, min_bytes: 0 }
+    Self::with_capacity(0)
+  }
+
+  fn with_capacity(cap: usize) -> Self {
+    Self { ser: form_urlencoded::Serializer::new(String::with_capacity(cap)), count: 0, min_bytes: 0 }
+  }
+
+  fn with_pair_hint(pairs: usize) -> Self {
+    Self::with_capacity(pairs.min(MAX_URLENCODED_PAIRS).saturating_mul(16))
   }
 
   fn push_pair(&mut self, k: &str, v: &str) -> Result<(), HttpError> {
@@ -56,7 +64,9 @@ impl PairEncoder {
 
   fn finish(mut self) -> Result<String, HttpError> {
     let encoded = self.ser.finish();
-    validate_urlencoded_input(encoded.as_bytes())?;
+    if encoded.len() > MAX_URLENCODED_BYTES {
+      return Err(HttpError::UrlEncoded(format!("URL-encoded payload ({} bytes) exceeds maximum allowed ({MAX_URLENCODED_BYTES} bytes)", encoded.len())));
+    }
     Ok(encoded)
   }
 }
@@ -185,13 +195,47 @@ impl ser::Error for UrlEncodedError {
   }
 }
 
+type DecodedPair<'de> = (Cow<'de, str>, Cow<'de, str>);
+
+struct BoundedParse<'de> {
+  iter: Peekable<form_urlencoded::Parse<'de>>,
+  count: usize,
+  enforce_limit: bool,
+}
+
+impl<'de> BoundedParse<'de> {
+  #[inline]
+  fn new(input: &'de [u8], enforce_limit: bool) -> Self {
+    Self { iter: form_urlencoded::parse(input).peekable(), count: 0, enforce_limit }
+  }
+
+  #[inline]
+  fn next_pair(&mut self) -> Result<Option<DecodedPair<'de>>, UrlEncodedError> {
+    let Some(pair) = self.iter.next() else { return Ok(None) };
+    if self.enforce_limit {
+      self.count += 1;
+      if self.count > MAX_URLENCODED_PAIRS {
+        return Err(UrlEncodedError(format!("URL-encoded pair count exceeds maximum allowed ({MAX_URLENCODED_PAIRS})")));
+      }
+    }
+    Ok(Some(pair))
+  }
+
+  #[inline]
+  fn peek(&mut self) -> Option<&DecodedPair<'de>> {
+    self.iter.peek()
+  }
+}
+
 pub(super) fn from_urlencoded_bytes_unchecked<T: DeserializeOwned>(input: &[u8]) -> Result<T, HttpError> {
-  T::deserialize(UrlEncodedDeserializer { iter: form_urlencoded::parse(input).peekable() }).map_err(|e| HttpError::UrlEncoded(e.0))
+  T::deserialize(UrlEncodedDeserializer { iter: BoundedParse::new(input, false) }).map_err(|e| HttpError::UrlEncoded(e.0))
 }
 
 pub(super) fn from_urlencoded_bytes<T: DeserializeOwned>(input: &[u8]) -> Result<T, HttpError> {
-  validate_urlencoded_input(input)?;
-  from_urlencoded_bytes_unchecked(input)
+  if input.len() > MAX_URLENCODED_BYTES {
+    return Err(HttpError::UrlEncoded(format!("URL-encoded payload ({} bytes) exceeds maximum allowed ({MAX_URLENCODED_BYTES} bytes)", input.len())));
+  }
+  T::deserialize(UrlEncodedDeserializer { iter: BoundedParse::new(input, true) }).map_err(|e| HttpError::UrlEncoded(e.0))
 }
 
 pub(super) fn to_urlencoded_string<T: Serialize + ?Sized>(value: &T) -> Result<String, HttpError> {
@@ -199,7 +243,7 @@ pub(super) fn to_urlencoded_string<T: Serialize + ?Sized>(value: &T) -> Result<S
 }
 
 struct UrlEncodedDeserializer<'de> {
-  iter: Peekable<form_urlencoded::Parse<'de>>,
+  iter: BoundedParse<'de>,
 }
 
 impl<'de> de::Deserializer<'de> for UrlEncodedDeserializer<'de> {
@@ -259,7 +303,7 @@ impl<'de> de::Deserializer<'de> for UrlEncodedDeserializer<'de> {
 }
 
 struct UrlEncodedMapAccess<'de> {
-  iter: Peekable<form_urlencoded::Parse<'de>>,
+  iter: BoundedParse<'de>,
   cur_val: Option<Cow<'de, str>>,
 }
 
@@ -267,7 +311,7 @@ impl<'de> MapAccess<'de> for UrlEncodedMapAccess<'de> {
   type Error = UrlEncodedError;
 
   fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
-    let Some((k, v)) = self.iter.next() else { return Ok(None) };
+    let Some((k, v)) = self.iter.next_pair()? else { return Ok(None) };
     self.cur_val = Some(v);
     seed.deserialize(StrValueDeserializer::new(k)).map(Some)
   }
@@ -279,14 +323,14 @@ impl<'de> MapAccess<'de> for UrlEncodedMapAccess<'de> {
 }
 
 struct UrlEncodedSeqAccess<'de> {
-  iter: Peekable<form_urlencoded::Parse<'de>>,
+  iter: BoundedParse<'de>,
 }
 
 impl<'de> SeqAccess<'de> for UrlEncodedSeqAccess<'de> {
   type Error = UrlEncodedError;
 
   fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
-    let Some((k, v)) = self.iter.next() else { return Ok(None) };
+    let Some((k, v)) = self.iter.next_pair()? else { return Ok(None) };
     seed.deserialize(PairDeserializer(k, v)).map(Some)
   }
 }
@@ -430,26 +474,27 @@ impl ser::Serializer for UrlEncodedSerializer {
   fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &'static str, value: &T) -> Result<Self::Ok, Self::Error> {
     value.serialize(self)
   }
-  fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
-    Ok(SeqPairsSerializer { encoder: PairEncoder::new() })
+  fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+    Ok(SeqPairsSerializer { encoder: len.map_or_else(PairEncoder::new, PairEncoder::with_pair_hint), key_buf: String::new() })
   }
-  fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, Self::Error> {
-    Ok(SeqPairsSerializer { encoder: PairEncoder::new() })
+  fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+    Ok(SeqPairsSerializer { encoder: PairEncoder::with_pair_hint(len), key_buf: String::new() })
   }
-  fn serialize_tuple_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
-    Ok(SeqPairsSerializer { encoder: PairEncoder::new() })
+  fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
+    Ok(SeqPairsSerializer { encoder: PairEncoder::with_pair_hint(len), key_buf: String::new() })
   }
-  fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
-    Ok(MapStructSerializer { encoder: PairEncoder::new(), pending_key: None })
+  fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+    Ok(MapStructSerializer { encoder: len.map_or_else(PairEncoder::new, PairEncoder::with_pair_hint), pending_key: String::new(), has_key: false })
   }
-  fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeStruct, Self::Error> {
-    Ok(MapStructSerializer { encoder: PairEncoder::new(), pending_key: None })
+  fn serialize_struct(self, _name: &'static str, len: usize) -> Result<Self::SerializeStruct, Self::Error> {
+    Ok(MapStructSerializer { encoder: PairEncoder::with_pair_hint(len), pending_key: String::new(), has_key: false })
   }
 }
 
 struct MapStructSerializer {
   encoder: PairEncoder,
-  pending_key: Option<String>,
+  pending_key: String,
+  has_key: bool,
 }
 
 impl SerializeMap for MapStructSerializer {
@@ -457,19 +502,27 @@ impl SerializeMap for MapStructSerializer {
   type Error = UrlEncodedError;
 
   fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Self::Error> {
-    let Some(k) = key.serialize(PartSerializer)? else {
-      return Err(ser::Error::custom("URL-encoded map key cannot be empty/none"));
-    };
-    self.pending_key = Some(k);
+    self.pending_key.clear();
+    self.has_key = false;
+    key.serialize(ScalarSerializer {
+      emit: |k: &str| {
+        self.pending_key.push_str(k);
+        Ok(())
+      },
+      none_err: Some("URL-encoded map key cannot be empty/none"),
+    })?;
+    self.has_key = true;
     Ok(())
   }
 
   fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-    let k = self.pending_key.take().ok_or_else(|| ser::Error::custom("serialize_value called before serialize_key"))?;
-    if let Some(v) = value.serialize(PartSerializer)? {
-      self.encoder.push_pair(&k, &v).map_err(UrlEncodedError::from_http)?;
+    if !self.has_key {
+      return Err(ser::Error::custom("serialize_value called before serialize_key"));
     }
-    Ok(())
+    self.has_key = false;
+    let key = self.pending_key.as_str();
+    let encoder = &mut self.encoder;
+    value.serialize(ScalarSerializer { emit: |v: &str| encoder.push_pair(key, v).map_err(UrlEncodedError::from_http), none_err: None })
   }
 
   fn end(self) -> Result<Self::Ok, Self::Error> {
@@ -482,10 +535,8 @@ impl SerializeStruct for MapStructSerializer {
   type Error = UrlEncodedError;
 
   fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<(), Self::Error> {
-    if let Some(v) = value.serialize(PartSerializer)? {
-      self.encoder.push_pair(key, &v).map_err(UrlEncodedError::from_http)?;
-    }
-    Ok(())
+    let encoder = &mut self.encoder;
+    value.serialize(ScalarSerializer { emit: |v: &str| encoder.push_pair(key, v).map_err(UrlEncodedError::from_http), none_err: None })
   }
 
   fn end(self) -> Result<Self::Ok, Self::Error> {
@@ -495,12 +546,17 @@ impl SerializeStruct for MapStructSerializer {
 
 struct SeqPairsSerializer {
   encoder: PairEncoder,
+  key_buf: String,
 }
 
-impl_seq_tuple_ser!(SeqPairsSerializer, String, |self, value| value.serialize(PairEntrySerializer { encoder: &mut self.encoder }), |self| self.encoder.finish().map_err(UrlEncodedError::from_http));
+impl_seq_tuple_ser!(SeqPairsSerializer, String, |self, value| value.serialize(PairEntrySerializer { encoder: &mut self.encoder, key_buf: &mut self.key_buf }), |self| self
+  .encoder
+  .finish()
+  .map_err(UrlEncodedError::from_http));
 
 struct PairEntrySerializer<'a> {
   encoder: &'a mut PairEncoder,
+  key_buf: &'a mut String,
 }
 
 impl<'a> ser::Serializer for PairEntrySerializer<'a> {
@@ -534,13 +590,13 @@ impl<'a> ser::Serializer for PairEntrySerializer<'a> {
     if len.is_some_and(|n| n != 2) {
       return Err(ser::Error::custom("expected 2-element key-value pair"));
     }
-    Ok(PairTupleSerializer { encoder: self.encoder, key: None, count: 0 })
+    Ok(PairTupleSerializer { encoder: self.encoder, key_buf: self.key_buf, count: 0 })
   }
   fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
     if len != 2 {
       return Err(ser::Error::custom("expected 2-element key-value pair"));
     }
-    Ok(PairTupleSerializer { encoder: self.encoder, key: None, count: 0 })
+    Ok(PairTupleSerializer { encoder: self.encoder, key_buf: self.key_buf, count: 0 })
   }
   fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
     self.serialize_tuple(len)
@@ -549,7 +605,7 @@ impl<'a> ser::Serializer for PairEntrySerializer<'a> {
 
 struct PairTupleSerializer<'a> {
   encoder: &'a mut PairEncoder,
-  key: Option<String>,
+  key_buf: &'a mut String,
   count: u8,
 }
 
@@ -557,18 +613,21 @@ impl PairTupleSerializer<'_> {
   fn push_part<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), UrlEncodedError> {
     match self.count {
       0 => {
-        let Some(k) = value.serialize(PartSerializer)? else {
-          return Err(ser::Error::custom("URL-encoded pair key cannot be empty/none"));
-        };
-        self.key = Some(k);
+        self.key_buf.clear();
+        value.serialize(ScalarSerializer {
+          emit: |k: &str| {
+            self.key_buf.push_str(k);
+            Ok(())
+          },
+          none_err: Some("URL-encoded pair key cannot be empty/none"),
+        })?;
         self.count = 1;
         Ok(())
       }
       1 => {
-        let k = self.key.take().ok_or_else(|| ser::Error::custom("missing pair key"))?;
-        if let Some(v) = value.serialize(PartSerializer)? {
-          self.encoder.push_pair(&k, &v).map_err(UrlEncodedError::from_http)?;
-        }
+        let key = self.key_buf.as_str();
+        let encoder = &mut *self.encoder;
+        value.serialize(ScalarSerializer { emit: |v: &str| encoder.push_pair(key, v).map_err(UrlEncodedError::from_http), none_err: None })?;
         self.count = 2;
         Ok(())
       }
@@ -583,60 +642,170 @@ impl PairTupleSerializer<'_> {
 
 impl_seq_tuple_ser!(PairTupleSerializer<'_>, (), |self, value| self.push_part(value), |self| self.finish());
 
-macro_rules! serialize_part_to_string {
-  ($($ser_fn:ident($ty:ty)),+ $(,)?) => {
-    $(fn $ser_fn(self, v: $ty) -> Result<Self::Ok, Self::Error> { Ok(Some(v.to_string())) })+
-  };
+struct StackFmt<const N: usize> {
+  buf: [u8; N],
+  len: usize,
 }
 
-struct PartSerializer;
+impl<const N: usize> fmt::Write for StackFmt<N> {
+  #[inline]
+  fn write_str(&mut self, s: &str) -> fmt::Result {
+    let bytes = s.as_bytes();
+    let end = self.len + bytes.len();
+    if end > N {
+      return Err(fmt::Error);
+    }
+    self.buf[self.len..end].copy_from_slice(bytes);
+    self.len = end;
+    Ok(())
+  }
+}
 
-impl ser::Serializer for PartSerializer {
-  type Ok = Option<String>;
+#[inline]
+fn fmt_u64(mut v: u64, buf: &mut [u8; 20]) -> &str {
+  let mut i = buf.len();
+  loop {
+    i -= 1;
+    buf[i] = b'0' + (v % 10) as u8;
+    v /= 10;
+    if v == 0 {
+      break;
+    }
+  }
+  core::str::from_utf8(&buf[i..]).unwrap_or("")
+}
+
+#[inline]
+fn fmt_i64(v: i64, buf: &mut [u8; 21]) -> &str {
+  let neg = v < 0;
+  let mut mag = v.unsigned_abs();
+  let mut i = buf.len();
+  loop {
+    i -= 1;
+    buf[i] = b'0' + (mag % 10) as u8;
+    mag /= 10;
+    if mag == 0 {
+      break;
+    }
+  }
+  if neg {
+    i -= 1;
+    buf[i] = b'-';
+  }
+  core::str::from_utf8(&buf[i..]).unwrap_or("")
+}
+
+#[inline]
+fn with_display_str<T: fmt::Display, R>(val: T, f: impl FnOnce(&str) -> R) -> R {
+  let mut stack = StackFmt::<48> { buf: [0u8; 48], len: 0 };
+  if fmt::Write::write_fmt(&mut stack, format_args!("{val}")).is_ok()
+    && let Ok(s) = core::str::from_utf8(&stack.buf[..stack.len])
+  {
+    return f(s);
+  }
+  let owned = val.to_string();
+  f(&owned)
+}
+
+struct ScalarSerializer<F> {
+  emit: F,
+  none_err: Option<&'static str>,
+}
+
+impl<F: FnOnce(&str) -> Result<(), UrlEncodedError>> ser::Serializer for ScalarSerializer<F> {
+  type Ok = ();
   type Error = UrlEncodedError;
-  type SerializeSeq = Impossible<Option<String>, UrlEncodedError>;
-  type SerializeTuple = Impossible<Option<String>, UrlEncodedError>;
-  type SerializeTupleStruct = Impossible<Option<String>, UrlEncodedError>;
-  type SerializeTupleVariant = Impossible<Option<String>, UrlEncodedError>;
-  type SerializeMap = Impossible<Option<String>, UrlEncodedError>;
-  type SerializeStruct = Impossible<Option<String>, UrlEncodedError>;
-  type SerializeStructVariant = Impossible<Option<String>, UrlEncodedError>;
+  type SerializeSeq = Impossible<(), UrlEncodedError>;
+  type SerializeTuple = Impossible<(), UrlEncodedError>;
+  type SerializeTupleStruct = Impossible<(), UrlEncodedError>;
+  type SerializeTupleVariant = Impossible<(), UrlEncodedError>;
+  type SerializeMap = Impossible<(), UrlEncodedError>;
+  type SerializeStruct = Impossible<(), UrlEncodedError>;
+  type SerializeStructVariant = Impossible<(), UrlEncodedError>;
 
-  serialize_part_to_string!(
-    serialize_bool(bool),
-    serialize_i8(i8),
-    serialize_i16(i16),
-    serialize_i32(i32),
-    serialize_i64(i64),
-    serialize_i128(i128),
-    serialize_u8(u8),
-    serialize_u16(u16),
-    serialize_u32(u32),
-    serialize_u64(u64),
-    serialize_u128(u128),
-    serialize_f32(f32),
-    serialize_f64(f64),
-    serialize_char(char),
-  );
-
+  #[inline]
+  fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
+    (self.emit)(if v { "true" } else { "false" })
+  }
+  #[inline]
+  fn serialize_i8(self, v: i8) -> Result<Self::Ok, Self::Error> {
+    self.serialize_i64(i64::from(v))
+  }
+  #[inline]
+  fn serialize_i16(self, v: i16) -> Result<Self::Ok, Self::Error> {
+    self.serialize_i64(i64::from(v))
+  }
+  #[inline]
+  fn serialize_i32(self, v: i32) -> Result<Self::Ok, Self::Error> {
+    self.serialize_i64(i64::from(v))
+  }
+  #[inline]
+  fn serialize_i64(self, v: i64) -> Result<Self::Ok, Self::Error> {
+    let mut buf = [0u8; 21];
+    (self.emit)(fmt_i64(v, &mut buf))
+  }
+  fn serialize_i128(self, v: i128) -> Result<Self::Ok, Self::Error> {
+    with_display_str(v, self.emit)
+  }
+  #[inline]
+  fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
+    self.serialize_u64(u64::from(v))
+  }
+  #[inline]
+  fn serialize_u16(self, v: u16) -> Result<Self::Ok, Self::Error> {
+    self.serialize_u64(u64::from(v))
+  }
+  #[inline]
+  fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
+    self.serialize_u64(u64::from(v))
+  }
+  #[inline]
+  fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
+    let mut buf = [0u8; 20];
+    (self.emit)(fmt_u64(v, &mut buf))
+  }
+  fn serialize_u128(self, v: u128) -> Result<Self::Ok, Self::Error> {
+    with_display_str(v, self.emit)
+  }
+  fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
+    with_display_str(v, self.emit)
+  }
+  fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
+    with_display_str(v, self.emit)
+  }
+  #[inline]
+  fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
+    let mut buf = [0u8; 4];
+    (self.emit)(v.encode_utf8(&mut buf))
+  }
+  #[inline]
   fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
-    Ok(Some(String::from(v)))
+    (self.emit)(v)
   }
+  #[inline]
   fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
-    Ok(None)
+    match self.none_err {
+      Some(msg) => Err(ser::Error::custom(msg)),
+      None => Ok(()),
+    }
   }
+  #[inline]
   fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Self::Ok, Self::Error> {
     value.serialize(self)
   }
+  #[inline]
   fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
-    Ok(None)
+    self.serialize_none()
   }
+  #[inline]
   fn serialize_unit_struct(self, _name: &'static str) -> Result<Self::Ok, Self::Error> {
-    Ok(None)
+    self.serialize_none()
   }
+  #[inline]
   fn serialize_unit_variant(self, _name: &'static str, _idx: u32, variant: &'static str) -> Result<Self::Ok, Self::Error> {
-    Ok(Some(String::from(variant)))
+    (self.emit)(variant)
   }
+  #[inline]
   fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &'static str, value: &T) -> Result<Self::Ok, Self::Error> {
     value.serialize(self)
   }
