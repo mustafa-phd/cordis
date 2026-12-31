@@ -2,6 +2,7 @@ mod dump;
 mod patch;
 
 pub use dump::dump_yaml;
+pub(crate) use dump::write_yaml_str;
 #[cfg(feature = "json")]
 pub use dump::{dump_json, dump_json_array};
 pub(crate) use patch::{EntryPath, entry_by_path_mut};

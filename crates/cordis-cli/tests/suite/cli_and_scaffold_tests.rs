@@ -2134,7 +2134,7 @@ fn embedded_wit_trees_match_canonical_disk_files_and_export_and_scaffold() {
   let wit_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-package-wasm/wit");
 
   let disk_cloud = walk_wit_tree(&wit_root.join("wasi-cloud"));
-  assert_eq!(disk_cloud.len(), 11, "expected 11 canonical wasi-cloud .wit files on disk");
+  assert_eq!(disk_cloud.len(), 13, "expected 13 canonical wasi-cloud .wit files on disk");
   assert_eq!(cordis_cli::CANONICAL_WASI_CLOUD_WIT_FILES[0].0, "world.wit");
   let embedded_cloud: std::collections::BTreeMap<String, String> = cordis_cli::CANONICAL_WASI_CLOUD_WIT_FILES.iter().map(|&(rel, body)| (rel.to_owned(), body.to_owned())).collect();
   assert_eq!(embedded_cloud, disk_cloud, "CANONICAL_WASI_CLOUD_WIT_FILES drifted from disk");
@@ -2148,7 +2148,7 @@ fn embedded_wit_trees_match_canonical_disk_files_and_export_and_scaffold() {
   let dir = TestProject::new("wit-disk-parity");
   let exported_dir = dir.path().join("exported-cloud");
   let msg = run_wit_for_world("0.1.0", "wasi-cloud", Some(&ps(&exported_dir))).unwrap();
-  assert!(msg.contains("11 files"), "unexpected export status: {msg}");
+  assert!(msg.contains("13 files"), "unexpected export status: {msg}");
   assert_eq!(walk_wit_tree(&exported_dir), disk_cloud);
 
   assert_eq!(scaf_yes(dir.path(), "cloud-parity", "wasi-cloud"), 0);
@@ -2183,6 +2183,40 @@ fn polyglot_init_lang_scaffolding_and_example_manifests_validate_and_resolve() {
     }
     assert_eq!(rd(proj.join("wit/cordis-plugin.wit")), cordis_cli::CANONICAL_CORDIS_PLUGIN_WIT);
 
+    let src_text = rd(proj.join(expected_src));
+    match lang {
+      "c" => has_all(
+        &src_text,
+        &[
+          "exports_cordis_plugin_guest_apply", "exports_cordis_plugin_guest_on_event", "exports_cordis_plugin_guest_on_call", "exports_cordis_plugin_guest_dispose",
+          "cordis_plugin_host_emit(&ev, &payload, &delivered, &err)", "plugin_string_free(&err)",
+        ],
+      ),
+      "cpp" => has_all(
+        &src_text,
+        &[
+          "exports_cordis_plugin_guest_apply", "exports_cordis_plugin_guest_on_event", "exports_cordis_plugin_guest_on_call", "exports_cordis_plugin_guest_dispose",
+          "cordis_plugin_host_emit(&ev, &payload, &delivered, &err)", "plugin_string_free(&err)",
+        ],
+      ),
+      "go" => {
+        has_all(&src_text, &["guest.Exports.Apply", "guest.Exports.OnEvent", "guest.Exports.OnCall", "guest.Exports.Dispose", "cm.Result[string, cm.List[uint8], string]"]);
+        assert!(!src_text.contains("cm.Result[cm.List[uint8], cm.List[uint8], string]"));
+      }
+      "js" => {
+        has_all(&src_text, &["apply()", "onEvent(", "onCall()", "dispose()"]);
+        has_all(&rd(proj.join("package.json")), &["npx --no-install jco"]);
+      }
+      "python" => has_all(&src_text, &["def apply(", "def on_event(", "def on_call(", "def dispose("]),
+      "ts" => {
+        has_all(&src_text, &["apply(", "onEvent(", "onCall(", "dispose("]);
+        assert!(proj.join("src/wit.d.ts").is_file(), "ts scaffold must include src/wit.d.ts");
+        has_all(&rd(proj.join("src/wit.d.ts")), &["declare module 'cordis:plugin/host@1.0.0'", "export function emit(", "export function provide("]);
+        has_all(&rd(proj.join("package.json")), &["npx --no-install tsc", "npx --no-install jco"]);
+      }
+      _ => {}
+    }
+
     let cfg_path = proj.join("cordis.yml");
     let check_rep = run_check(&check_opts(&cfg_path), None);
     let non_missing: Vec<_> = check_rep.diagnostics.iter().filter(|d| d.kind != "missing_file").collect();
@@ -2196,6 +2230,9 @@ fn polyglot_init_lang_scaffolding_and_example_manifests_validate_and_resolve() {
       assert!(builds[0].build.is_empty(), "rust scaffold should use preset toolchain");
     } else {
       assert!(!builds[0].build.is_empty(), "polyglot `{lang}` scaffold should declare explicit build command");
+      if matches!(lang, "js" | "ts") {
+        assert_eq!(builds[0].build, vec!["npm", "run", "build"], "scaffolded `{lang}` must invoke local npm run build");
+      }
     }
     #[cfg(feature = "builder")]
     {
@@ -2219,6 +2256,10 @@ fn polyglot_init_lang_scaffolding_and_example_manifests_validate_and_resolve() {
     let builds = extract_plugin_builds(&doc.value).unwrap();
     assert_eq!(builds.len(), 1);
     assert!(!builds[0].build.is_empty(), "example `{lang}` must declare explicit build command");
+    if matches!(lang, "js" | "ts") {
+      assert_eq!(builds[0].build, vec!["npm", "run", "build"], "example `{lang}` must invoke local npm run build");
+      assert!(rd(ex_dir.join("package.json")).contains("npx --no-install"), "example `{lang}` package.json must use npx --no-install");
+    }
     #[cfg(feature = "builder")]
     {
       let resolved = cordis_cli::resolve_plugin_builds(&ex_dir, &builds, &cordis_cli::BuildRunOptions::default()).unwrap();
@@ -2385,5 +2426,73 @@ fn cordis_add_scaffolds_plugins_preserves_comments_and_handles_edge_cases() {
     std::os::unix::fs::symlink(&outside, plugins_dir.join("linked")).unwrap();
     assert_ne!(run_add(sym_ws.path(), AddArgs { name: Some("linked".into()), template: Some("wasm-plugin".into()), yes: true, ..Default::default() }), 0);
     assert!(!outside.join("Cargo.toml").exists());
+  }
+}
+
+#[test]
+fn cordis_add_wasi_http_server_id_collision_and_yaml_path_quoting_regressions() {
+  use cordis_cli::{AddArgs, run_add_with_args_reader};
+
+  let run_add = |cwd: &Path, args: AddArgs| -> i32 { run_add_with_args_reader(&ScaffoldOptions::default(), &args, cwd, &mut std::io::Cursor::new("")) };
+
+  // 1. `cordis add server --template wasi-http` on an empty manifest avoids duplicate `server` ID.
+  let ws1 = TestProject::new("cordis-add-server-id-empty");
+  wr(ws1.join("cordis.yml"), "[]\n");
+  assert_eq!(run_add(ws1.path(), AddArgs { name: Some("server".into()), template: Some("wasi-http".into()), yes: true, ..Default::default() }), 0);
+  let doc1 = parse_yaml(&rd(ws1.join("cordis.yml")));
+  assert!(doc1.errors.is_empty(), "YAML errors: {:?}", doc1.errors);
+  let ConfigValue::Array(items1) = doc1.value else { panic!("expected sequence") };
+  let ids1: Vec<Option<&str>> = items1.iter().map(ConfigValue::spec_id).collect();
+  assert_eq!(ids1, vec![Some("http-server"), Some("server")]);
+  assert_eq!(items1[0].spec_name(), Some("@cordisjs/server"));
+
+  // 2. When `http-server` is already taken, `cordis add server --template wasi-http` picks `http-server-2`.
+  let ws2 = TestProject::new("cordis-add-server-id-taken");
+  wr(ws2.join("cordis.yml"), "- id: http-server\n  name: ./plugins/existing.wasm\n");
+  assert_eq!(run_add(ws2.path(), AddArgs { name: Some("server".into()), template: Some("wasi-http".into()), yes: true, ..Default::default() }), 0);
+  let doc2 = parse_yaml(&rd(ws2.join("cordis.yml")));
+  assert!(doc2.errors.is_empty(), "YAML errors: {:?}", doc2.errors);
+  let ConfigValue::Array(items2) = doc2.value else { panic!("expected sequence") };
+  let ids2: Vec<Option<&str>> = items2.iter().map(ConfigValue::spec_id).collect();
+  assert_eq!(ids2, vec![Some("http-server"), Some("http-server-2"), Some("server")]);
+  assert_eq!(items2[1].spec_name(), Some("@cordisjs/server"));
+
+  // 3. `validate_template_rel_path` rejects control characters (newline, CR, tab, DEL, NUL, C1).
+  for bad in ["plugins/a\nb", "plugins/a\rb", "plugins/a\tb", "plugins/a\x7fb", "plugins/a\0b", "plugins/a\u{0085}b"] {
+    assert!(validate_template_rel_path(bad).is_err(), "expected control-char path to be rejected: {bad:?}");
+  }
+
+  // 4. `cordis add --output` with newline injection is rejected without touching cordis.yml.
+  let ws_inj = TestProject::new("cordis-add-yaml-inject");
+  wr(ws_inj.join("cordis.yml"), "[]\n");
+  assert_ne!(run_add(ws_inj.path(), AddArgs { name: Some("p".into()), template: Some("wasm-plugin".into()), output: Some("plugins/ok\n  evil: true".into()), yes: true, ..Default::default() }), 0);
+  assert_eq!(rd(ws_inj.join("cordis.yml")), "[]\n");
+
+  // 5. `cordis add --output` with spaces, `#`, `: `, quotes, and YAML literals parses back identically.
+  let ws_paths = TestProject::new("cordis-add-yaml-quoting");
+  wr(ws_paths.join("cordis.yml"), "[]\n");
+  let cases = [
+    ("p-space", "plugins/my plugin", "p_space"),
+    ("p-hash", "plugins/my # plugin", "p_hash"),
+    ("p-colon", "plugins/a: b", "p_colon"),
+    ("p-quote", "plugins/a\"b", "p_quote"),
+    ("p-bool", "true", "p_bool"),
+    ("p-null", "null", "p_null"),
+    ("p-num", "123", "p_num"),
+  ];
+  for (id, out_path, crate_name) in cases {
+    assert_eq!(
+      run_add(ws_paths.path(), AddArgs { name: Some(id.into()), template: Some("wasm-plugin".into()), output: Some(out_path.into()), yes: true, ..Default::default() }),
+      0,
+      "failed for {out_path:?}"
+    );
+    let doc = parse_yaml(&rd(ws_paths.join("cordis.yml")));
+    assert!(doc.errors.is_empty(), "YAML errors after {out_path:?}: {:?}", doc.errors);
+    let ConfigValue::Array(items) = doc.value else { panic!("expected sequence") };
+    let last = items.last().unwrap();
+    assert_eq!(last.spec_id(), Some(id));
+    let expected_name = format!("./{out_path}/target/wasm32-wasip2/release/{crate_name}.wasm");
+    assert_eq!(last.spec_name(), Some(expected_name.as_str()), "name mismatch for {out_path:?}");
+    assert_eq!(last.as_object_ref().and_then(|o| o.get("source")).and_then(ConfigValue::as_str), Some(out_path), "source mismatch for {out_path:?}");
   }
 }

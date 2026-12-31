@@ -5,10 +5,7 @@
   name: ./build/cordis_example_wasm_plugin_js.wasm
   source: .
   profile: polyglot
-  build:
-    - sh
-    - -c
-    - mkdir -p build && jco componentize src/plugin.js --wit ../wit --world-name plugin -o build/cordis_example_wasm_plugin_js.wasm
+  build: ["npm", "run", "build"]
   watch_extensions: ["js", "mjs", "cjs", "wit"]
   allowed_provides: [example]
   allowed_events: [lifecycle:disposed]

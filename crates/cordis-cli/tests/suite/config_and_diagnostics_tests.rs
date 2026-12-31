@@ -1470,6 +1470,18 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
   run_schema_file(schema_in.to_str().unwrap(), Some(file_out.to_str().unwrap())).unwrap();
   let fj: serde_json::Value = serde_json::from_str(&rd(&file_out)).unwrap();
   assert!(fj["title"] == "my-custom-plugin" && fj["additionalProperties"] == false && fj["required"] == serde_json::json!(["endpoint"]) && fj["properties"]["retries"]["maximum"] == 5);
+  let titled = custom.clone().with_meta(cordis_spec::schema::SchemaMeta { title: Some("Explicit Author Title".into()), ..Default::default() });
+  let titled_in = dir.write_file("ignored-stem.json", serde_json::to_string_pretty(&titled).unwrap());
+  let titled_out: serde_json::Value = serde_json::from_str(&run_schema_file(titled_in.to_str().unwrap(), None).unwrap()).unwrap();
+  assert_eq!(titled_out["title"], serde_json::json!("Explicit Author Title"));
+  let blank_title = custom.clone().with_meta(cordis_spec::schema::SchemaMeta { title: Some("   ".into()), ..Default::default() });
+  let blank_in = dir.write_file("fallback-stem.json", serde_json::to_string_pretty(&blank_title).unwrap());
+  let blank_out: serde_json::Value = serde_json::from_str(&run_schema_file(blank_in.to_str().unwrap(), None).unwrap()).unwrap();
+  assert_eq!(blank_out["title"], serde_json::json!("fallback-stem"));
+  let defs_titled = SchemaType::defs([("Port", SchemaType::integer_range(Some(1), Some(65535)))], titled);
+  let defs_in = dir.write_file("defs-stem.json", serde_json::to_string_pretty(&defs_titled).unwrap());
+  let defs_out: serde_json::Value = serde_json::from_str(&run_schema_file(defs_in.to_str().unwrap(), None).unwrap()).unwrap();
+  assert_eq!(defs_out["title"], serde_json::json!("Explicit Author Title"));
   let legacy_json = r#"{"String":{"min_len":2,"max_len":10,"one_of":null,"format":null}}"#;
   let legacy_schema: SchemaType = serde_json::from_str(legacy_json).unwrap();
   assert!(legacy_schema.validate(&cfg_val!("hello")).is_ok());

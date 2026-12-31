@@ -26,7 +26,7 @@ pub fn dump_yaml(value: &ConfigValue) -> String {
   out
 }
 #[inline]
-fn write_yaml_str(out: &mut String, s: &str) {
+pub(crate) fn write_yaml_str(out: &mut String, s: &str) {
   if is_plain_yaml_str(s) { out.push_str(s) } else { write_yaml_quoted(out, s) }
 }
 fn is_plain_yaml_str(s: &str) -> bool {

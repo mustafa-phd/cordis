@@ -5,10 +5,7 @@
   name: ./build/cordis_example_wasm_plugin_ts.wasm
   source: .
   profile: polyglot
-  build:
-    - sh
-    - -c
-    - tsc && mkdir -p build && jco componentize dist/plugin.js --wit ../wit --world-name plugin -o build/cordis_example_wasm_plugin_ts.wasm
+  build: ["npm", "run", "build"]
   watch_extensions: ["ts", "mts", "cts", "wit"]
   allowed_provides: [example]
   allowed_events: [lifecycle:disposed]
