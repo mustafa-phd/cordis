@@ -13,21 +13,22 @@ pub fn format_report_json<T: Serialize>(r: &T) -> Result<String, serde_json::Err
 
 #[inline]
 fn push_quoted_escaped(out: &mut String, s: &str) {
-  if !s.contains(['"', '\\']) {
+  if !s.contains(['"', '\\', '\n', '\r']) {
     out.push_str(s);
     return;
   }
   let mut lit = 0;
   for (i, &b) in s.as_bytes().iter().enumerate() {
-    if b == b'"' {
-      out.push_str(&s[lit..i]);
-      out.push_str("\\\"");
-      lit = i + 1;
-    } else if b == b'\\' {
-      out.push_str(&s[lit..i]);
-      out.push_str("\\\\");
-      lit = i + 1;
-    }
+    let esc = match b {
+      b'"' => "\\\"",
+      b'\\' => "\\\\",
+      b'\n' => "\\n",
+      b'\r' => "\\r",
+      _ => continue,
+    };
+    out.push_str(&s[lit..i]);
+    out.push_str(esc);
+    lit = i + 1;
   }
   out.push_str(&s[lit..]);
 }

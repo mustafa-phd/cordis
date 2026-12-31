@@ -4,10 +4,12 @@ mod app {
   use cordis_cli::*;
   use std::io::Write;
   use std::path::{Path, PathBuf};
+  fn eprint_red_prefix(pfx: &str, err: impl std::fmt::Display, use_color: bool) {
+    if use_color { eprintln!("\x1b[1;31m{pfx}:\x1b[0m {err}") } else { eprintln!("{pfx}: {err}") }
+  }
   fn die(cmd: &str, err: impl std::fmt::Display, use_color: bool) -> ! {
-    let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") };
-    let (pre, rst) = if use_color { ("\x1b[1;31m", "\x1b[0m") } else { ("", "") };
-    eprintln!("{pre}cordis{p} error:{rst} {err}");
+    let pfx = if cmd.is_empty() { "cordis error".to_owned() } else { format!("cordis {cmd} error") };
+    eprint_red_prefix(&pfx, err, use_color);
     std::process::exit(1)
   }
   fn fail_cli(err: CliError, use_color: bool) -> ! {
@@ -26,7 +28,7 @@ mod app {
     let pfx = if cmd.is_empty() { "cordis error".to_owned() } else { format!("cordis {cmd} error") };
     if use_color {
       let loc = path.map_or_else(String::new, |p| format!(" ({p})"));
-      eprintln!("\x1b[1;31m{pfx}{loc}:\x1b[0m {err}");
+      eprint_red_prefix(&format!("{pfx}{loc}"), err, true);
     } else {
       eprintln!("{}", format_startup_error(&pfx, err, path));
     }

@@ -88,11 +88,7 @@ impl YamlBudget {
 pub fn parse_yaml(content: &str) -> ParsedDocument {
   parse_yaml_with_limits(content, MAX_EVAL_NODES, MAX_YAML_EXPANDED_BYTES)
 }
-static WARM_OBJECT_HASH_SEED: std::sync::Once = std::sync::Once::new();
 pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize) -> ParsedDocument {
-  WARM_OBJECT_HASH_SEED.call_once(|| {
-    let _ = ConfigObject::from_entries((0..9).map(|i| (i.to_string(), ConfigValue::Null)).collect());
-  });
   let (mut errors, mut stack, mut anchors, mut root, mut root_pos) = (Vec::new(), Vec::with_capacity(8), FxHashMap::<usize, (ConfigValue, usize, usize, usize)>::default(), None, None);
   let mut budget = YamlBudget::new(max_nodes, max_bytes);
   for item in Parser::new_from_str(content) {

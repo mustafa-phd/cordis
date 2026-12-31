@@ -85,18 +85,15 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
           globals.color = ColorChoice::parse(v).map_err(|_| syn("", format_invalid_opt_value("--color", v, &["auto", "always", "never"])))?;
         }
         _ => {
-          let takes_val = inl.is_none()
-            && active_cmd_idx
-              .zip(active_opt_idx)
-              .and_then(|(ci, idx)| idx.by_long.get(name).map(|&oi| &CMD_SPECS[ci].options[usize::from(oi)]))
-              .is_some_and(|o| !matches!(o.kind, OptKind::Bool | OptKind::OptionalValue(_)));
+          let takes_val =
+            inl.is_none() && active_cmd_idx.zip(active_opt_idx).and_then(|(ci, idx)| idx.by_long.get(name).map(|&oi| &CMD_SPECS[ci].options[usize::from(oi)])).is_some_and(OptSpec::takes_value);
           pass(takes_val, &mut i);
         }
       }
       continue;
     }
     let (spec, idx, body) = (&CMD_SPECS[active_cmd_idx.unwrap_or(0)], active_opt_idx.unwrap_or_else(|| opt_index_for_idx(0)), &tok[1..]);
-    let takes = |ch| idx.get_short(ch).is_some_and(|oi| !matches!(spec.options[oi].kind, OptKind::Bool | OptKind::OptionalValue(_)));
+    let takes = |ch| idx.get_short(ch).is_some_and(|oi| spec.options[oi].takes_value());
     if !body.as_bytes().iter().any(|&b| b == b'C' || b == b'q') {
       pass(body.char_indices().find(|&(_, ch)| takes(ch)).is_some_and(|(bp, ch)| bp + ch.len_utf8() == body.len()), &mut i);
       continue;

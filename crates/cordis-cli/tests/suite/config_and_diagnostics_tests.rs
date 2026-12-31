@@ -2895,12 +2895,26 @@ fn yaml_dump_quotes_document_end_marker_and_dot_graph_escapes_backslashes() {
     assert_eq!(parsed.value, doc, "YAML round-trip mismatch for {s:?}");
   }
 
-  // 2. DOT dependency graph escapes backslashes and quotes in node IDs and edges.
-  let snap = DependencyGraphSnapshot { nodes: vec![r#"plugin\a"#.into(), r#"pkg\"name"#.into()], edges: vec![(r#"plugin\a"#.into(), r#"pkg\"name"#.into())] };
+  // 2. DOT dependency graph escapes backslashes, quotes, and newlines in node IDs and edges.
+  let snap = DependencyGraphSnapshot {
+    nodes: vec![r#"plugin\a"#.into(), r#"pkg\"name"#.into(), r#"trail\"#.into(), "line1\nline2\r\nend".into()],
+    edges: vec![(r#"plugin\a"#.into(), r#"pkg\"name"#.into()), (r#"trail\"#.into(), "line1\nline2\r\nend".into())],
+  };
   let out = format_dependency_graph(&snap, GraphFormat::Dot).unwrap();
   let ConfigOutput::Text(dot) = out else { panic!("expected Text DOT output") };
   assert!(dot.contains(r#""plugin\\a""#), "DOT node ID must escape backslash:\n{dot}");
   assert!(dot.contains(r#""pkg\\\"name""#), "DOT node ID must escape backslash and quote:\n{dot}");
+  assert!(dot.contains(r#""trail\\""#), "DOT node ID must escape trailing backslash:\n{dot}");
+  assert!(dot.contains(r#""line1\nline2\r\nend""#), "DOT node ID must escape CR/LF:\n{dot}");
+  assert!(dot.contains(r#""trail\\" -> "line1\nline2\r\nend";"#), "DOT edge must escape backslashes and CR/LF:\n{dot}");
+  // Every node/edge statement stays on a single line (no raw embedded newlines):
+  // 1 header + 4 nodes + 2 edges + 1 closing brace = 8 lines.
+  assert_eq!(dot.lines().count(), 8, "DOT output must not split statements on embedded newlines:\n{dot}");
+  assert!(!dot.contains('\r'), "DOT output must not contain raw carriage returns:\n{dot}");
+
+  let ConfigOutput::Text(mmd) = format_dependency_graph(&snap, GraphFormat::Mermaid).unwrap() else { panic!("expected Text Mermaid output") };
+  assert!(mmd.contains(r#""trail\\" --> "line1\nline2\r\nend""#), "Mermaid edge must escape backslashes and CR/LF:\n{mmd}");
+  assert!(!mmd.contains('\r'), "Mermaid output must not contain raw carriage returns:\n{mmd}");
 }
 
 #[cfg(feature = "builder")]

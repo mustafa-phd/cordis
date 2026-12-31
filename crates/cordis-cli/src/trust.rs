@@ -388,8 +388,7 @@ pub fn run_trust_rotate(o: &TrustRotateOptions) -> Result<TrustUpdateOutput, Str
   ensure(!(o.password_stdin && (matches!(old_src, SecretKeySource::Stdin) || matches!(new_src, SecretKeySource::Stdin))), || {
     "cannot read both secret key (`--root-key -` / `--new-root-key -`) and passphrase (`--password-stdin`) from stdin".to_owned()
   })?;
-  let passphrase: Option<Zeroizing<Vec<u8>>> =
-    if o.password_stdin { Some(crate::signing::read_passphrase_stdin()?) } else { std::env::var(DEFAULT_KEY_PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(|s| Zeroizing::new(s.into_bytes())) };
+  let passphrase = crate::signing::resolve_passphrase(o.password_stdin, None)?;
   let new_passphrase: Option<Zeroizing<Vec<u8>>> = std::env::var(NEW_KEY_PASSWORD_ENV).ok().filter(|s| !s.is_empty()).map(|s| Zeroizing::new(s.into_bytes()));
   let stdin_busy = o.password_stdin || matches!(old_src, SecretKeySource::Stdin) || matches!(new_src, SecretKeySource::Stdin);
   let old_sk = crate::signing::load_secret_key_interactive(&old_src, passphrase.as_deref().map(Vec::as_slice), !stdin_busy, "Enter current root key passphrase: ", DEFAULT_KEY_PASSWORD_ENV)?;

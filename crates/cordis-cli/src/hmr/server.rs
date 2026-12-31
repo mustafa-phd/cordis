@@ -184,16 +184,27 @@ impl HmrHttpControl {
   }
   #[doc(hidden)]
   pub fn encode_sse(env: &HmrEventEnvelope) -> Result<SseEvent, ServerError> {
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum SseEventBody<'a> {
-      Connected { latest_seq: u64 },
-      FullReload { reason: &'a str },
-      Reloaded { path: &'a str, plugin_name: &'a str, replaced_fibers: usize },
-      Failed { path: &'a str, error: &'a ReloadError },
-      Skipped { path: &'a str, reason: &'a str },
-      Custom { event: &'a str, payload: &'a str },
-      CssUpdated { path: &'a str, href: &'a str, timestamp_ms: u64 },
+    struct SseEventBody<'a>(&'a ReloadEvent);
+    impl Serialize for SseEventBody<'_> {
+      fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        macro_rules! obj {
+          ($($k:ident),+) => {{
+            let mut m = s.serialize_struct("E", 0 $(+ { let _ = $k; 1 })+)?;
+            $(m.serialize_field(stringify!($k), $k)?;)+
+            m.end()
+          }};
+        }
+        match self.0 {
+          ReloadEvent::Connected { latest_seq } => obj!(latest_seq),
+          ReloadEvent::FullReload { reason } => obj!(reason),
+          ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => obj!(path, plugin_name, replaced_fibers),
+          ReloadEvent::Failed { path, error } => obj!(path, error),
+          ReloadEvent::Skipped { path, reason } => obj!(path, reason),
+          ReloadEvent::Custom { event, payload } => obj!(event, payload),
+          ReloadEvent::CssUpdated { path, href, timestamp_ms } => obj!(path, href, timestamp_ms),
+        }
+      }
     }
     #[derive(Serialize)]
     struct SsePayload<'a> {
@@ -203,16 +214,8 @@ impl HmrHttpControl {
       kind: &'static str,
       event: SseEventBody<'a>,
     }
-    let event = match &env.event {
-      ReloadEvent::Connected { latest_seq } => SseEventBody::Connected { latest_seq: *latest_seq },
-      ReloadEvent::FullReload { reason } => SseEventBody::FullReload { reason },
-      ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => SseEventBody::Reloaded { path, plugin_name, replaced_fibers: *replaced_fibers },
-      ReloadEvent::Failed { path, error } => SseEventBody::Failed { path, error },
-      ReloadEvent::Skipped { path, reason } => SseEventBody::Skipped { path, reason },
-      ReloadEvent::Custom { event, payload } => SseEventBody::Custom { event, payload },
-      ReloadEvent::CssUpdated { path, href, timestamp_ms } => SseEventBody::CssUpdated { path, href, timestamp_ms: *timestamp_ms },
-    };
-    let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, kind: env.event.event_type(), event }).map_err(|e| ServerError::internal(e.to_string()))?;
+    let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, kind: env.event.event_type(), event: SseEventBody(&env.event) })
+      .map_err(|e| ServerError::internal(e.to_string()))?;
     Ok(SseEvent::new().id(env.seq.to_string())?.event(env.event.event_type())?.data(data))
   }
 }

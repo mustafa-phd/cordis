@@ -297,7 +297,7 @@ fn build_completions(shell: Shell) -> String {
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod dynamic {
-  use crate::cli::{OptKind, discover_config_path, find_command, list_external_subcommands_in_path};
+  use crate::cli::{OptSpec, SUBCMD_GLOBAL_O, discover_config_path, find_command, list_external_subcommands_in_path};
   use crate::config::{extract_plugin_builds, resolve_config_sync};
   use crate::env::{EnvLoadOptions, load_cli_env_for_config};
   use crate::yaml::{parse_yaml, validate_mode_name};
@@ -310,17 +310,15 @@ mod dynamic {
   const MAX_DYNAMIC_CONFIG_KEYS: usize = 512;
   const DEFAULT_MODES: &[&str] = &["development", "production", "staging", "test"];
   fn takes_value_for_cmd(cmd: Option<&str>, tok: &str) -> bool {
-    if matches!(tok, "-C" | "--cwd" | "--color") {
-      return true;
-    }
-    let Some(spec) = find_command(cmd.unwrap_or("")) else { return false };
+    let spec_opts = find_command(cmd.unwrap_or("")).map_or(&[][..], |s| s.options);
+    let mut opts = SUBCMD_GLOBAL_O.iter().chain(spec_opts.iter());
     if let Some(long) = tok.strip_prefix("--") {
-      return !long.contains('=') && spec.options.iter().any(|o| o.long == long && matches!(o.kind, OptKind::Value(_) | OptKind::Multi(_)));
+      return !long.contains('=') && opts.any(|o| o.long == long && OptSpec::takes_value(o));
     }
     if let Some(rest) = tok.strip_prefix('-') {
       let mut chars = rest.chars();
       if let (Some(ch), None) = (chars.next(), chars.next()) {
-        return spec.options.iter().any(|o| o.all_shorts().any(|s| s == ch) && matches!(o.kind, OptKind::Value(_) | OptKind::Multi(_)));
+        return opts.any(|o| o.all_shorts().any(|s| s == ch) && OptSpec::takes_value(o));
       }
     }
     false
