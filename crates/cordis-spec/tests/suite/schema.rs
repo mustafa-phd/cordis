@@ -4380,5 +4380,18 @@ fn dependent_schema_strip_and_default_rebuilds_seen_bitmask() {
   let in_a_only = cfg_val!({ "a" => 1 });
   let res_append = grow_len.resolve(&in_a_only).unwrap();
   assert_eq!(res_append, cfg_val!({ "a" => 1, "c" => 3, "d" => 4, "e" => 5, "f" => 6 }));
-  assert_compiled_parity(&grow_len, &[in_ab, in_a_only, res_grow]);
+  assert_compiled_parity(&grow_len, &[in_ab.clone(), in_a_only, res_grow]);
+
+  // 3. Newly inserted default placed before prev_len triggers dependent_required error when requirement is missing.
+  let longer_dep_req = SchemaType::object()
+    .optional_field("a", s_int())
+    .optional_field("b", s_int())
+    .optional_field("c", s_int())
+    .optional_field("d", s_int())
+    .optional_field("must_exist", s_int())
+    .dependent_required("c", ["must_exist"])
+    .dependent_schema("a", SchemaType::object().optional_field("a", s_int()).field_with_default("c", s_int(), cfg_val!(3)).field_with_default("d", s_int(), cfg_val!(4)).strip().build())
+    .build();
+  assert_err_path_contains(longer_dep_req.resolve(&in_ab), "$", "missing required field \"must_exist\" (required by \"c\")");
+  assert_compiled_parity(&longer_dep_req, &[in_ab]);
 }
