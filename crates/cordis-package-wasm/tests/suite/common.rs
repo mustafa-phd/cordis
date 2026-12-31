@@ -531,6 +531,46 @@ pub(crate) async fn collect_stream_body(mut body: cordis_http::BoxByteStream) ->
 pub(crate) use common_wat::{WASI_HTTP_TYPES_IMPORT_DECL, WasiHttpWatSpec, build_wasi_http_responder_wasm, compile_wasi_http_component};
 #[cfg(feature = "wasi-cloud")]
 pub(crate) use common_wat::{WasiKvWatSpec, compile_wasi_kv_component};
+#[cfg(feature = "wasi-cloud")]
+pub(crate) struct GatedKvBackend {
+  entered: (std::sync::Mutex<bool>, std::sync::Condvar),
+  release: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+#[cfg(feature = "wasi-cloud")]
+impl GatedKvBackend {
+  pub(crate) fn new() -> Self {
+    Self { entered: (std::sync::Mutex::new(false), std::sync::Condvar::new()), release: (std::sync::Mutex::new(false), std::sync::Condvar::new()) }
+  }
+  pub(crate) fn wait_entered(&self) {
+    let mut g = self.entered.0.lock().unwrap();
+    while !*g {
+      g = self.entered.1.wait(g).unwrap();
+    }
+  }
+  pub(crate) fn release_all(&self) {
+    let mut g = self.release.0.lock().unwrap();
+    *g = true;
+    self.release.1.notify_all();
+  }
+}
+#[cfg(feature = "wasi-cloud")]
+impl cordis_package_wasm::KvBackend for GatedKvBackend {
+  fn load(&self) -> Result<cordis_package_wasm::KvLoadedState, String> {
+    Ok(cordis_package_wasm::KvLoadedState::default())
+  }
+  fn apply(&self, _mutation: &cordis_package_wasm::KvMutation) -> Result<(), String> {
+    {
+      let mut g = self.entered.0.lock().unwrap();
+      *g = true;
+      self.entered.1.notify_all();
+    }
+    let mut r = self.release.0.lock().unwrap();
+    while !*r {
+      r = self.release.1.wait(r).unwrap();
+    }
+    Ok(())
+  }
+}
 /// Minimal `wasi:filesystem/types@0.2.0` + `wasi:filesystem/preopens@0.2.0` component WAT
 /// used to test selective linker rejection of raw WASI filesystem imports.
 pub(crate) const WASI_FS_MINIMAL_COMPONENT_WAT: &str = r#"(component (import "wasi:filesystem/types@0.2.0" (instance $t (export "descriptor" (type $d (sub resource))))) (alias export $t "descriptor" (type $dt)) (import "wasi:filesystem/preopens@0.2.0" (instance $p (export "descriptor" (type $da (eq $dt))) (export "get-directories" (func (result (list (tuple (own $da) string))))))))"#;

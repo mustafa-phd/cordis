@@ -1308,12 +1308,11 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   assert_eq!(rpc_call::<_, KvDeleteManyResponse>(&svc, &host, "delete_many", &KvDeleteManyRequest { store: "s".into(), keys: vec!["m1".into(), "missing".into()] }).await.unwrap().deleted, 1);
   assert!(rpc_call::<_, KvDeleteResponse>(&svc, &host, "delete", &KvDeleteRequest { store: "s".into(), key: "a".into() }).await.unwrap().deleted);
   let env_svc = env_rpc_service_with_keys(HashSet::new(), |_| None);
-  let env_keys: cordis_package_wasm::wire::services::env::EnvListResponse = cordis_package_wasm::decode_postcard(&env_svc.call_with_context(&denied, "list_keys", Vec::new()).await.unwrap()).unwrap();
+  let env_keys: cordis_package_wasm::wire::services::env::EnvListResponse = decode_postcard(&env_svc.call_with_context(&denied, "list_keys", Vec::new()).await.unwrap()).unwrap();
   assert!(env_keys.keys.is_empty(), "denied env.list_keys must return empty key list, got: {:?}", env_keys.keys);
   assert!(env_svc.call_with_context(&denied, "list_keys", vec![0x01]).await.unwrap_err().contains("trailing"));
   let var_svc = variables_rpc_service(VariablesStore::new());
-  let var_keys: cordis_package_wasm::wire::services::variables::VariableListKeysResponse =
-    cordis_package_wasm::decode_postcard(&var_svc.call_with_context(&denied, "list_keys", Vec::new()).await.unwrap()).unwrap();
+  let var_keys: cordis_package_wasm::wire::services::variables::VariableListKeysResponse = decode_postcard(&var_svc.call_with_context(&denied, "list_keys", Vec::new()).await.unwrap()).unwrap();
   assert!(var_keys.keys.is_empty(), "denied variables.list_keys must return empty key list, got: {:?}", var_keys.keys);
   assert!(var_svc.call_with_context(&denied, "list_keys", vec![0x01]).await.unwrap_err().contains("trailing"));
   let (env_allow, var_store) = (env_rpc_service_with_keys(["A".to_owned(), "".to_owned()].into_iter().collect(), |_| Some("v".to_owned())), VariablesStore::new());
@@ -1735,7 +1734,7 @@ async fn outbound_http_stream_download_cap_and_close_race() {
   let (http, policy) = (Arc::new(Http::register(&ctx, HttpConfig::default()).unwrap()), WasmHttpPolicy::default().with_allow_loopback(true).with_block_private_ips(false));
   let (svc, host) = (http_client_rpc_service_with_limits(Arc::clone(&http), policy.clone(), 1024, 1500), WasmRpcCallerContext::host());
   let opened: HttpStreamOpenResponse =
-    rpc_call(&svc, &host, "stream_open", &HttpStreamOpenRequest { url: format!("http://{addr}/small"), method: "GET".into(), headers: vec![], body: Vec::new(), timeout_ms: Some(5_000) })
+    rpc_call(&svc, &host, "stream_open", &HttpStreamOpenRequest { url: format!("http://{addr}/small"), method: "GET".into(), headers: Default::default(), body: Vec::new(), timeout_ms: Some(5_000) })
       .await
       .unwrap();
   let mut received = Vec::new();
@@ -1750,7 +1749,7 @@ async fn outbound_http_stream_download_cap_and_close_race() {
   }
   assert!(received.len() == 700 && received.iter().all(|&b| b == b's'));
   let large: HttpStreamOpenResponse =
-    rpc_call(&svc, &host, "stream_open", &HttpStreamOpenRequest { url: format!("http://{addr}/large"), method: "GET".into(), headers: vec![], body: Vec::new(), timeout_ms: Some(5_000) })
+    rpc_call(&svc, &host, "stream_open", &HttpStreamOpenRequest { url: format!("http://{addr}/large"), method: "GET".into(), headers: Default::default(), body: Vec::new(), timeout_ms: Some(5_000) })
       .await
       .unwrap();
   let mut cap_err = None;
@@ -1784,7 +1783,7 @@ async fn outbound_http_stream_download_cap_and_close_race() {
   .await;
   let svc2 = http_client_rpc_service_with_policy(http, policy);
   let open2: HttpStreamRequestOpenResponse =
-    rpc_call(&svc2, &host, "stream_request_open", &HttpStreamRequestOpenRequest { method: "POST".into(), url: format!("http://{addr2}/upload"), headers: vec![], timeout_ms: Some(5_000) })
+    rpc_call(&svc2, &host, "stream_request_open", &HttpStreamRequestOpenRequest { method: "POST".into(), url: format!("http://{addr2}/upload"), headers: Default::default(), timeout_ms: Some(5_000) })
       .await
       .unwrap();
   svc2.call_with_context(&host, "stream_write", encode_postcard(&HttpStreamWriteRequest { stream_id: open2.stream_id, chunk: b"payload".to_vec() }).unwrap()).await.unwrap();
@@ -1824,8 +1823,8 @@ async fn server_bridge_route_validation_and_pooled_streaming_affinity() {
       rpc_call::<_, RegisterRouteResponse>(&val_svc, &caller, "register_route", &RegisterRouteRequest { method: "GET".into(), path: ok.into(), event_name: "h".into() }).await.unwrap().route_id > 0
     );
   }
-  let open1 = encode_postcard(&HttpStreamRouteResponse { status: 200, status_text: "OK".into(), headers: vec![], stream_id: 1, initial_chunk: b"init1-".to_vec(), eof: false }).unwrap();
-  let open2 = encode_postcard(&HttpStreamRouteResponse { status: 200, status_text: "OK".into(), headers: vec![], stream_id: 2, initial_chunk: b"init2-".to_vec(), eof: false }).unwrap();
+  let open1 = encode_postcard(&HttpStreamRouteResponse { status: 200, status_text: "OK".into(), headers: Default::default(), stream_id: 1, initial_chunk: b"init1-".to_vec(), eof: false }).unwrap();
+  let open2 = encode_postcard(&HttpStreamRouteResponse { status: 200, status_text: "OK".into(), headers: Default::default(), stream_id: 2, initial_chunk: b"init2-".to_vec(), eof: false }).unwrap();
   let chunk1 = encode_postcard(&HttpStreamChunkResponse { chunk: b"mid1-".to_vec(), eof: false }).unwrap();
   let chunk2 = encode_postcard(&HttpStreamChunkResponse { chunk: b"mid2-".to_vec(), eof: false }).unwrap();
   let eof1 = encode_postcard(&HttpStreamChunkResponse { chunk: b"end1".to_vec(), eof: true }).unwrap();
@@ -2205,7 +2204,7 @@ async fn http_stream_open_oversized_headers_fails_without_leaking_stream_or_quot
     &svc,
     &caller,
     "stream_open",
-    &HttpStreamOpenRequest { url: format!("http://{addr}/oversized"), method: "GET".into(), headers: vec![], body: Vec::new(), timeout_ms: Some(5_000) },
+    &HttpStreamOpenRequest { url: format!("http://{addr}/oversized"), method: "GET".into(), headers: Default::default(), body: Vec::new(), timeout_ms: Some(5_000) },
   )
   .await
   .unwrap_err();
@@ -2213,7 +2212,7 @@ async fn http_stream_open_oversized_headers_fails_without_leaking_stream_or_quot
   let close_res: HttpStreamCloseResponse = rpc_call(&svc, &caller, "stream_close", &HttpStreamCloseRequest { stream_id: 1 }).await.unwrap();
   assert!(!close_res.closed, "failed stream_open must not leave stream_id 1 in HttpStreamRegistry");
   let ok_open: HttpStreamOpenResponse =
-    rpc_call(&svc, &caller, "stream_open", &HttpStreamOpenRequest { url: format!("http://{addr}/ok"), method: "GET".into(), headers: vec![], body: Vec::new(), timeout_ms: Some(5_000) })
+    rpc_call(&svc, &caller, "stream_open", &HttpStreamOpenRequest { url: format!("http://{addr}/ok"), method: "GET".into(), headers: Default::default(), body: Vec::new(), timeout_ms: Some(5_000) })
       .await
       .unwrap();
   assert_eq!(ok_open.status, 200);
@@ -2462,7 +2461,7 @@ async fn rpc_http_and_server_bridges_enforce_method_status_forbidden_and_bounded
   assert!(cl_err.contains("forbidden"), "expected forbidden content-length error, got: {cl_err}");
   let mut too_many = HttpRequest::get("http://127.0.0.1:9/");
   for i in 0..=MAX_HTTP_HEADERS {
-    too_many.headers.push((format!("x-h-{i}"), "v".to_owned()));
+    too_many.headers.append(format!("x-h-{i}"), "v");
   }
   let many_err = invoke_http(too_many).await.unwrap_err();
   assert!(many_err.contains("limit"), "expected max headers error, got: {many_err}");
@@ -2615,7 +2614,7 @@ async fn http_bridge_quota_releases_owner_entries_across_reloads() {
   for owner_id in 100u64..120u64 {
     let caller = WasmRpcCallerContext::for_plugin(owner_id, Arc::new(HashSet::new()), &limits).with_allowed_outbound_hosts(Arc::clone(&matcher));
     let raw = svc
-      .call_with_context(&caller, "request", encode_postcard(&HttpRequest { method: "GET".into(), url: url.clone(), headers: Vec::new(), body: Vec::new(), timeout_ms: Some(2_000) }).unwrap())
+      .call_with_context(&caller, "request", encode_postcard(&HttpRequest { method: "GET".into(), url: url.clone(), headers: Default::default(), body: Vec::new(), timeout_ms: Some(2_000) }).unwrap())
       .await
       .expect("buffered request must succeed");
     let resp: HttpResponse = decode_postcard(&raw).unwrap();
@@ -2625,14 +2624,14 @@ async fn http_bridge_quota_releases_owner_entries_across_reloads() {
       .call_with_context(
         &caller,
         "stream_open",
-        encode_postcard(&HttpStreamOpenRequest { method: "GET".into(), url: url.clone(), headers: Vec::new(), body: Vec::new(), timeout_ms: Some(2_000) }).unwrap(),
+        encode_postcard(&HttpStreamOpenRequest { method: "GET".into(), url: url.clone(), headers: Default::default(), body: Vec::new(), timeout_ms: Some(2_000) }).unwrap(),
       )
       .await
       .expect("stream_open must succeed after buffered quota released");
     let open_resp: HttpStreamOpenResponse = decode_postcard(&open_raw).unwrap();
     // While stream is open, a second concurrent buffered request for the same owner must hit max_open_http_streams = 1.
     let quota_err = svc
-      .call_with_context(&caller, "request", encode_postcard(&HttpRequest { method: "GET".into(), url: url.clone(), headers: Vec::new(), body: Vec::new(), timeout_ms: Some(2_000) }).unwrap())
+      .call_with_context(&caller, "request", encode_postcard(&HttpRequest { method: "GET".into(), url: url.clone(), headers: Default::default(), body: Vec::new(), timeout_ms: Some(2_000) }).unwrap())
       .await
       .expect_err("second concurrent HTTP op must hit open HTTP stream limit");
     assert!(quota_err.contains("open HTTP stream limit exceeded"), "unexpected quota error: {quota_err}");

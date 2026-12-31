@@ -48,7 +48,7 @@ fn dispose_cleanup(slot: &mut Option<cordis_core::Disposable>) {
 pub(super) struct OwnedBridgeEntry<T> {
   pub(super) owner: Option<u64>,
   pub(super) value: T,
-  pub(super) disposer: Option<cordis_core::Disposable>,
+  disposer: Option<cordis_core::Disposable>,
 }
 pub(super) struct OwnedBridgeTable<T> {
   entries: FxHashMap<u64, OwnedBridgeEntry<T>>,

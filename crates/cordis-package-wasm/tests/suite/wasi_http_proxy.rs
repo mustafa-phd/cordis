@@ -2155,7 +2155,7 @@ async fn wasi_http_sdk_concurrent_multi_response_poll_wait_any_wait_all_and_drop
   let (slow_any_n, slow_all_n) = (Arc::clone(&release_slow_any), Arc::clone(&release_slow_all));
   let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind slow tcp server");
   let slow_auth = slow_listener.local_addr().expect("slow local_addr").to_string();
-  let (slow_shutdown_tx, mut slow_shutdown_rx) = tokio::sync::watch::channel(false);
+  let (slow_shutdown_tx, mut slow_shutdown_rx) = watch::channel(false);
   let slow_task = tokio::spawn(async move {
     let mut conns = Vec::new();
     let shut_template = slow_shutdown_rx.clone();
@@ -2296,7 +2296,7 @@ async fn wasi_http_and_custom_bridge_share_policy_and_concurrency_cap() {
   let hold_origin = format!("http://{hold_auth}");
   let allowed = Arc::new(OutboundHostMatcher::compile([hold_origin.as_str()]).expect("compile allowed"));
   let caller = WasmRpcCallerContext::for_plugin(7, Arc::new(HashSet::new()), &limits).with_context(ctx.clone()).with_allowed_outbound_hosts(allowed);
-  let (hold_req, svc_clone) = (HttpRequest { method: "GET".into(), url: format!("http://{hold_auth}/hold"), headers: Vec::new(), body: Vec::new(), timeout_ms: Some(5_000) }, svc.clone());
+  let (hold_req, svc_clone) = (HttpRequest { method: "GET".into(), url: format!("http://{hold_auth}/hold"), headers: Default::default(), body: Vec::new(), timeout_ms: Some(5_000) }, svc.clone());
   let (caller_clone, req_clone) = (caller.clone(), hold_req.clone());
   let in_flight = tokio::spawn(async move { common::rpc_call::<HttpRequest, HttpResponse>(&svc_clone, &caller_clone, "request", &req_clone).await });
   tokio::time::timeout(Duration::from_secs(5), accepted.notified()).await.expect("holding server must accept first request");
@@ -2317,7 +2317,7 @@ async fn wasi_http_and_custom_bridge_share_policy_and_concurrency_cap() {
     &svc,
     &redir_caller,
     "request",
-    &HttpRequest { method: "GET".into(), url: format!("http://{redir_auth}/go"), headers: Vec::new(), body: Vec::new(), timeout_ms: Some(5_000) },
+    &HttpRequest { method: "GET".into(), url: format!("http://{redir_auth}/go"), headers: Default::default(), body: Vec::new(), timeout_ms: Some(5_000) },
   )
   .await
   .unwrap_err();

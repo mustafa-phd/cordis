@@ -931,50 +931,12 @@ fn in_memory_concurrent_cross_bucket_import_snapshot_quota_pressure_never_deadlo
 #[cfg(feature = "bridges")]
 #[tokio::test]
 async fn kv_rpc_backed_write_offloads_off_tokio_worker_and_respects_timeout() {
+  use crate::common::GatedKvBackend;
   use cordis_package_wasm::bridges::kv_rpc_service;
   use cordis_package_wasm::wire::services::kv::{KvGetRequest as GetRequest, KvGetResponse as GetResponse, KvSetRequest as SetRequest};
   use cordis_package_wasm::{WasmRpcCallerContext, encode_postcard};
-  use std::sync::{Condvar, Mutex};
 
-  struct GatedBackend {
-    entered: (Mutex<bool>, Condvar),
-    release: (Mutex<bool>, Condvar),
-  }
-  impl GatedBackend {
-    fn new() -> Self {
-      Self { entered: (Mutex::new(false), Condvar::new()), release: (Mutex::new(false), Condvar::new()) }
-    }
-    fn wait_entered(&self) {
-      let mut g = self.entered.0.lock().unwrap();
-      while !*g {
-        g = self.entered.1.wait(g).unwrap();
-      }
-    }
-    fn release_all(&self) {
-      let mut g = self.release.0.lock().unwrap();
-      *g = true;
-      self.release.1.notify_all();
-    }
-  }
-  impl KvBackend for GatedBackend {
-    fn load(&self) -> Result<KvLoadedState, String> {
-      Ok(KvLoadedState::default())
-    }
-    fn apply(&self, _mutation: &KvMutation) -> Result<(), String> {
-      {
-        let mut g = self.entered.0.lock().unwrap();
-        *g = true;
-        self.entered.1.notify_all();
-      }
-      let mut r = self.release.0.lock().unwrap();
-      while !*r {
-        r = self.release.1.wait(r).unwrap();
-      }
-      Ok(())
-    }
-  }
-
-  let backend = Arc::new(GatedBackend::new());
+  let backend = Arc::new(GatedKvBackend::new());
   let kv = KvStore::new().with_store_backend("backed", backend.clone()).expect("attach backed store");
   let svc = kv_rpc_service(kv);
   let caller = WasmRpcCallerContext::host();

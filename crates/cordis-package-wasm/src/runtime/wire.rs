@@ -42,7 +42,7 @@ struct TopicBucket {
   subscribers: FxHashMap<u64, TopicSubscriber>,
 }
 #[derive(Default)]
-pub(super) struct TopicsState {
+struct TopicsState {
   map: FxHashMap<Arc<str>, TopicBucket>,
   shared_listener: Option<ActiveListener>,
 }
@@ -52,14 +52,14 @@ pub(super) struct OwnedService {
 }
 /// O(1) binary `postcard` byte-bus connecting WASM plugins and host services on a `Context`.
 pub struct Wire {
-  pub(super) runtime_id: u64,
-  pub(super) topics: RwLock<TopicsState>,
-  pub(super) topic_count: AtomicUsize,
+  runtime_id: u64,
+  topics: RwLock<TopicsState>,
+  topic_count: AtomicUsize,
   active_listener_id: Arc<AtomicU64>,
   next_listener_id: AtomicU64,
   pub(super) services: RwLock<FxHashMap<String, OwnedService>>,
   pub(super) service_epoch: AtomicU64,
-  pub(super) anchored_on_root: AtomicBool,
+  anchored_on_root: AtomicBool,
 }
 thread_local! {
   static ACTIVE_WASM_EMIT_HOPS: Cell<Option<u8>> = const { Cell::new(None) };

@@ -336,7 +336,7 @@ impl KvStore {
     let g = read(&self.inner.backends);
     g.default_backend.as_ref().is_some_and(|d| Arc::ptr_eq(d, backend)) || g.per_store.values().any(|be| Arc::ptr_eq(be, backend))
   }
-  fn maybe_auto_compact(&self, backend: Option<&Arc<dyn KvBackend>>, _store: &str) {
+  fn maybe_auto_compact(&self, backend: Option<&Arc<dyn KvBackend>>) {
     struct AutoCompactGuard {
       inner: Arc<KvInner>,
       backend: Arc<dyn KvBackend>,
@@ -559,7 +559,7 @@ impl KvStore {
     };
     let deleted = self.inner.finish_removed(rk, rb, removed);
     if deleted {
-      self.maybe_auto_compact(backend.as_ref(), store);
+      self.maybe_auto_compact(backend.as_ref());
     }
     Ok(deleted)
   }
@@ -602,7 +602,7 @@ impl KvStore {
       let bucket = self.inner.get_or_create_bucket(store);
       let (old, _) = self.inner.put_with_backend((store, key), &bucket, value, expires_at, be.as_ref(), &mut now)?;
       drop(old);
-      self.maybe_auto_compact(backend.as_ref(), store);
+      self.maybe_auto_compact(backend.as_ref());
       return Ok(());
     }
     let mut slot = Some(value);
@@ -635,11 +635,11 @@ impl KvStore {
     drop(old);
     Ok(())
   }
-  fn finish_write<T>(&self, store: &str, backend: Option<&Arc<dyn KvBackend>>, (val, old, removed): WriteOutcome<T>, compact: bool) -> T {
+  fn finish_write<T>(&self, backend: Option<&Arc<dyn KvBackend>>, (val, old, removed): WriteOutcome<T>, compact: bool) -> T {
     drop(old);
     self.inner.finish_removed(0, 0, removed);
     if compact {
-      self.maybe_auto_compact(backend, store);
+      self.maybe_auto_compact(backend);
     }
     val
   }
@@ -666,7 +666,7 @@ impl KvStore {
     };
     drop(wguard);
     let compact = should_compact(&outcome.0);
-    Ok(self.finish_write(store, backend, outcome, compact))
+    Ok(self.finish_write(backend, outcome, compact))
   }
   pub fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
     let res = self.increment_ref(&store, &key, delta, ttl_ms);

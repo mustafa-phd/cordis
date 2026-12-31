@@ -75,10 +75,10 @@ pub(super) fn check_target_url_policy_with_local(url: &Url, caller: &WasmRpcCall
 }
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OutboundHttpTimeouts {
-  pub(super) overall_ms: u64,
-  pub(super) connect_ms: Option<u64>,
-  pub(super) first_byte_ms: Option<u64>,
-  pub(super) between_bytes_ms: Option<u64>,
+  overall_ms: u64,
+  connect_ms: Option<u64>,
+  first_byte_ms: Option<u64>,
+  between_bytes_ms: Option<u64>,
 }
 impl OutboundHttpTimeouts {
   #[cfg(feature = "bridge-http")]
