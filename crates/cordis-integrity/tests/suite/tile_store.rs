@@ -3336,3 +3336,240 @@ fn posix_commit_scratch_reuse_deferred_paths_pwrite_and_rollback_recovery() {
   assert_eq!(reopened.read_data_tile(1, 2).unwrap().unwrap(), entries[256..258]);
   assert_eq!(reopened.read_tile(1, 1, 1).unwrap().unwrap(), level1_hash);
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "worker invoked by posix_tile_store_sigkill_mid_wal_append_and_promotion_recovers_cleanly"]
+fn posix_tile_store_sigkill_writer_worker() {
+  use std::io::{self, Write as _};
+
+  let Ok(dir) = std::env::var("CORDIS_TILE_SIGKILL_DIR") else { return };
+  let prefix = std::env::var("CORDIS_TILE_SIGKILL_PREFIX").unwrap_or_default();
+  let start: u64 = std::env::var("CORDIS_TILE_SIGKILL_START").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+  let max_count: u64 = std::env::var("CORDIS_TILE_SIGKILL_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(4_096);
+
+  let limits = LedgerLimits { max_entries: 32, ..LedgerLimits::default() };
+  let store = Arc::new(PosixTileStore::with_prefix(&dir, &prefix).unwrap());
+  let mut ledger = if start == 0 {
+    IntegrityLedger::with_tile_store(limits, store)
+  } else {
+    let mut l = IntegrityLedger::with_limits(limits);
+    for i in 0..start {
+      l.append(format!("sk-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+    }
+    l.attach_tile_store(store).unwrap();
+    l
+  };
+
+  let mut stdout = io::stdout().lock();
+  for seq in start..max_count {
+    ledger.append(format!("sk-{seq}"), blake3_hash(&seq.to_le_bytes())).unwrap();
+    writeln!(stdout, "PROGRESS:{}", seq + 1).unwrap();
+    stdout.flush().unwrap();
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_tile_store_sigkill_mid_wal_append_and_promotion_recovers_cleanly() {
+  use std::io::{BufRead as _, BufReader};
+  use std::os::unix::process::ExitStatusExt as _;
+  use std::process::{Command, Stdio};
+
+  const PREFIX: &str = "sigkill/v1";
+  const FINAL_TARGET: u64 = 520;
+  let limits = LedgerLimits { max_entries: 32, ..LedgerLimits::default() };
+
+  // Precompute deterministic reference entries, leaf hashes, and Merkle roots for 0..=FINAL_TARGET.
+  let mut ref_ledger = IntegrityLedger::with_limits(limits);
+  let mut expected_entries = Vec::with_capacity(FINAL_TARGET as usize);
+  let mut expected_leaf_hashes = Vec::with_capacity(FINAL_TARGET as usize);
+  let mut expected_entry_hashes = Vec::with_capacity(FINAL_TARGET as usize);
+  let mut expected_roots = Vec::with_capacity(FINAL_TARGET as usize + 1);
+  expected_roots.push(ref_ledger.merkle_root());
+  for i in 0..FINAL_TARGET {
+    let e = ref_ledger.append(format!("sk-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().clone();
+    expected_entry_hashes.push(e.entry_hash);
+    expected_leaf_hashes.push(merkle_leaf_hash(&e.entry_hash));
+    expected_entries.push(e);
+    expected_roots.push(ref_ledger.merkle_root());
+  }
+
+  let probe_hash_count = |store: &PosixTileStore| -> u64 {
+    let mut total = 0u64;
+    for tile_idx in 0u64..16 {
+      if store.read_tile(0, tile_idx, TILE_WIDTH).unwrap().is_some() {
+        total += TILE_WIDTH as u64;
+        continue;
+      }
+      let mut lo = 0usize;
+      let mut hi = TILE_WIDTH - 1;
+      while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if store.read_tile(0, tile_idx, mid).unwrap().is_some() {
+          lo = mid;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      total += lo as u64;
+      break;
+    }
+    total
+  };
+
+  let probe_data_count = |store: &PosixTileStore| -> u64 {
+    let mut total = 0u64;
+    for tile_idx in 0u64..16 {
+      if store.read_data_tile(tile_idx, TILE_WIDTH).unwrap().is_some() {
+        total += TILE_WIDTH as u64;
+        continue;
+      }
+      let mut lo = 0usize;
+      let mut hi = TILE_WIDTH - 1;
+      while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if store.read_data_tile(tile_idx, mid).unwrap().is_some() {
+          lo = mid;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      total += lo as u64;
+      break;
+    }
+    total
+  };
+
+  let verify_recovered = |store: &PosixTileStore, min_expected: u64, label: &str| -> u64 {
+    let hash_count = probe_hash_count(store);
+    let data_count = probe_data_count(store);
+    assert!(hash_count >= min_expected, "{label}: recovered hash_count {hash_count} < reported {min_expected}");
+    assert!(data_count == hash_count || data_count == hash_count + 1, "{label}: unexpected data/hash divergence: data_count={data_count}, hash_count={hash_count}");
+
+    let check_hash = hash_count.min(FINAL_TARGET) as usize;
+    for tile_idx in 0..check_hash.div_ceil(TILE_WIDTH) {
+      let start = tile_idx * TILE_WIDTH;
+      let width = (check_hash - start).min(TILE_WIDTH);
+      let got = store.read_tile(0, tile_idx as u64, width).unwrap().unwrap();
+      assert_eq!(got, expected_leaf_hashes[start..start + width], "{label}: hash tile (0, {tile_idx}) mismatch");
+    }
+
+    let check_data = data_count.min(FINAL_TARGET) as usize;
+    for tile_idx in 0..check_data.div_ceil(TILE_WIDTH) {
+      let start = tile_idx * TILE_WIDTH;
+      let width = (check_data - start).min(TILE_WIDTH);
+      let got = store.read_data_tile(tile_idx as u64, width).unwrap().unwrap();
+      assert_eq!(got, expected_entries[start..start + width], "{label}: data tile {tile_idx} mismatch");
+    }
+
+    if hash_count <= FINAL_TARGET {
+      let root = tile_merkle_root(store, hash_count).unwrap();
+      assert_eq!(root, expected_roots[hash_count as usize], "{label}: Merkle root mismatch at {hash_count}");
+      verify_inclusion(&tile_inclusion_proof(store, hash_count, 0).unwrap(), &expected_entry_hashes[0], &root).unwrap();
+      verify_inclusion(&tile_inclusion_proof(store, hash_count, hash_count - 1).unwrap(), &expected_entry_hashes[(hash_count - 1) as usize], &root).unwrap();
+      verify_consistency(&tile_consistency_proof(store, 1, hash_count).unwrap(), &expected_roots[1], &root).unwrap();
+    }
+
+    // Immutability / anti-split-view: conflicting write at tile (0, 0) must be rejected after recovery.
+    assert!(matches!(store.write_tile(0, 0, &[blake3_hash(b"sigkill-split-view-fork")]), Err(IntegrityError::Io { .. })));
+    hash_count
+  };
+
+  let spawn_and_sigkill = |dir: &std::path::Path, start: u64, kill_after: u64| -> u64 {
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(&exe)
+      .args(["--exact", "tile_store::posix_tile_store_sigkill_writer_worker", "--ignored", "--nocapture"])
+      .env("CORDIS_TILE_SIGKILL_DIR", dir)
+      .env("CORDIS_TILE_SIGKILL_PREFIX", PREFIX)
+      .env("CORDIS_TILE_SIGKILL_START", start.to_string())
+      .env("CORDIS_TILE_SIGKILL_MAX", (kill_after + 4_096).to_string())
+      .stdin(Stdio::null())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::inherit())
+      .spawn()
+      .unwrap();
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let mut last_reported = start;
+    loop {
+      line.clear();
+      let n = reader.read_line(&mut line).unwrap();
+      assert!(n > 0, "tile SIGKILL worker exited before reaching PROGRESS:{kill_after} (last={last_reported})");
+      if let Some(rest) = line.trim().strip_prefix("PROGRESS:")
+        && let Ok(count) = rest.parse::<u64>()
+      {
+        last_reported = count;
+        if count >= kill_after {
+          break;
+        }
+      }
+    }
+
+    // Immediately deliver real SIGKILL (kill -9) while the worker is executing the next WAL append / promotion.
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(9), "expected worker to be terminated by SIGKILL (9), got {status:?}");
+    last_reported
+  };
+
+  let tmp = TempDir::new("tile-sigkill");
+
+  // Round 1: SIGKILL mid-WAL-append on active partial tile 0.
+  let reported_r1 = spawn_and_sigkill(tmp.path(), 0, 16);
+  let recovered_r1 = {
+    let reopened = PosixTileStore::with_prefix(tmp.path(), PREFIX).unwrap();
+    verify_recovered(&reopened, reported_r1, "round1-wal-append")
+  };
+
+  // Advance close to the 256-entry full-tile promotion boundary if Round 1 stopped earlier.
+  let start_r2 = if recovered_r1 < 252 {
+    let reopened = Arc::new(PosixTileStore::with_prefix(tmp.path(), PREFIX).unwrap());
+    let mut ledger = IntegrityLedger::with_limits(limits);
+    for i in 0..recovered_r1 {
+      ledger.append(format!("sk-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+    }
+    ledger.attach_tile_store(reopened).unwrap();
+    let batch: Vec<_> = (recovered_r1..252).map(|i| (format!("sk-{i}"), blake3_hash(&i.to_le_bytes()))).collect();
+    ledger.append_batch(batch).unwrap();
+    252
+  } else {
+    recovered_r1
+  };
+
+  // Round 2: SIGKILL right as the worker enters the 256th append (full-tile promotion & level-1 tile write).
+  let reported_r2 = spawn_and_sigkill(tmp.path(), start_r2, 255);
+  let recovered_r2 = {
+    let reopened = PosixTileStore::with_prefix(tmp.path(), PREFIX).unwrap();
+    verify_recovered(&reopened, reported_r2, "round2-tile-promotion")
+  };
+
+  // Continue appending on a fresh reopened store through FINAL_TARGET (520) to verify zero wedged locks/WALs.
+  if recovered_r2 < FINAL_TARGET {
+    let reopened = Arc::new(PosixTileStore::with_prefix(tmp.path(), PREFIX).unwrap());
+    let mut ledger = IntegrityLedger::with_limits(limits);
+    for i in 0..recovered_r2 {
+      ledger.append(format!("sk-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+    }
+    ledger.attach_tile_store(reopened).unwrap();
+    for i in recovered_r2..FINAL_TARGET {
+      ledger.append(format!("sk-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+    }
+    assert_eq!(ledger.merkle_root(), expected_roots[FINAL_TARGET as usize]);
+  }
+
+  let final_store = PosixTileStore::with_prefix(tmp.path(), PREFIX).unwrap();
+  assert!(final_store.tile_path(0, 0, TILE_WIDTH).unwrap().exists());
+  assert!(final_store.tile_path(0, 1, TILE_WIDTH).unwrap().exists());
+  assert!(final_store.data_tile_path(0, TILE_WIDTH).unwrap().exists());
+  assert!(final_store.data_tile_path(1, TILE_WIDTH).unwrap().exists());
+  let final_root = tile_merkle_root(&final_store, FINAL_TARGET).unwrap();
+  assert_eq!(final_root, expected_roots[FINAL_TARGET as usize]);
+  for seq in [0u64, 127, 255, 256, 511, 519] {
+    verify_inclusion(&tile_inclusion_proof(&final_store, FINAL_TARGET, seq).unwrap(), &expected_entry_hashes[seq as usize], &final_root).unwrap();
+  }
+  for old_size in [1u64, 255, 256, 512, FINAL_TARGET] {
+    verify_consistency(&tile_consistency_proof(&final_store, old_size, FINAL_TARGET).unwrap(), &expected_roots[old_size as usize], &final_root).unwrap();
+  }
+}

@@ -891,3 +891,133 @@ fn posix_witness_store_persists_checkpoint_note_across_reopen_and_upgrades_legac
     assert!(matches!(store.load_checkpoint(ORIGIN_B), Err(IntegrityError::LimitExceeded { limit, .. }) if limit == DEFAULT_MAX_POSTCARD_BYTES));
   }
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "worker invoked by posix_witness_store_sigkill_mid_add_checkpoint_recovers_without_split_view"]
+fn posix_witness_sigkill_writer_worker() {
+  use std::io::{self, Write as _};
+
+  let Ok(dir) = std::env::var("CORDIS_WITNESS_SIGKILL_DIR") else { return };
+  let steps: u64 = std::env::var("CORDIS_WITNESS_SIGKILL_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(25);
+
+  let witness_kp = kp(90);
+  let log_kp = kp(91);
+  let store = PosixWitnessStore::new(&dir).unwrap();
+  let start_size = store.load_origin(ORIGIN_A).unwrap().map_or(0, |s| s.tree_size);
+
+  let mut ledger = IntegrityLedger::new();
+  append_entries(&mut ledger, 0..start_size, "sk-wit");
+
+  // Pre-build sequential add_checkpoint requests so the loop spends maximum time inside
+  // PosixWitnessStore::advance_origin_with_checkpoint atomic write + rename.
+  let mut requests = Vec::with_capacity(steps as usize);
+  let mut prev = start_size;
+  for _ in 0..steps {
+    let next = prev + 1;
+    append_entries(&mut ledger, prev..next, "sk-wit");
+    let (_, wire) = build_request_wire(&ledger, prev, &log_kp, ORIGIN_A, ORIGIN_A);
+    requests.push((next, wire));
+    prev = next;
+  }
+
+  let cfg = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp.public_key().clone()).unwrap();
+  let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg], store).unwrap().with_deterministic_signing(true);
+
+  let mut stdout = io::stdout().lock();
+  for (target_size, wire) in requests {
+    let resp = witness.handle_add_checkpoint_at(&wire, 1_700_100_000 + target_size).unwrap();
+    assert_eq!(resp.status_code(), 200);
+    writeln!(stdout, "STEP:{target_size}").unwrap();
+    stdout.flush().unwrap();
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_witness_store_sigkill_mid_add_checkpoint_recovers_without_split_view() {
+  use std::io::{BufRead as _, BufReader};
+  use std::os::unix::process::ExitStatusExt as _;
+  use std::process::{Command, Stdio};
+
+  let tmp = TempDir::new("cordis-witness-sigkill");
+  let witness_kp = kp(90);
+  let log_kp = kp(91);
+  let mut witness_ts = TrustStore::new();
+  witness_ts.insert_with_roles(witness_kp.public_key().clone(), KeyRoles::WITNESS).unwrap();
+
+  let exe = std::env::current_exe().unwrap();
+  let mut min_known_size = 0u64;
+
+  for round in 0..3u64 {
+    let mut child = Command::new(&exe)
+      .args(["--exact", "witness::posix_witness_sigkill_writer_worker", "--ignored", "--nocapture"])
+      .env("CORDIS_WITNESS_SIGKILL_DIR", tmp.path())
+      .env("CORDIS_WITNESS_SIGKILL_STEPS", "25")
+      .stdin(Stdio::null())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::inherit())
+      .spawn()
+      .unwrap();
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let mut observed_steps = 0u64;
+    let mut last_reported = min_known_size;
+    while observed_steps < 3 {
+      line.clear();
+      let n = reader.read_line(&mut line).unwrap();
+      assert!(n > 0, "round {round}: witness SIGKILL worker exited before completing 3 steps (observed={observed_steps})");
+      if let Some(rest) = line.trim().strip_prefix("STEP:")
+        && let Ok(size) = rest.parse::<u64>()
+      {
+        last_reported = size;
+        observed_steps += 1;
+      }
+    }
+
+    // Deliver real SIGKILL (kill -9) while the worker is executing the next add_checkpoint atomic rename.
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(9), "round {round}: expected worker killed by SIGKILL (9), got {status:?}");
+
+    // Reopen fresh PosixWitnessStore and verify zero corruption, zero rollback, and zero split-view.
+    let store = PosixWitnessStore::new(tmp.path()).unwrap();
+    let state = store.load_origin(ORIGIN_A).unwrap().expect("round must have durable persisted state");
+    assert!(state.tree_size >= last_reported, "round {round}: recovered tree_size {} < last reported {last_reported}", state.tree_size);
+
+    let mut ref_ledger = IntegrityLedger::new();
+    append_entries(&mut ref_ledger, 0..state.tree_size, "sk-wit");
+    assert_eq!(state.merkle_root, ref_ledger.merkle_root(), "round {round}: persisted root mismatch at size {}", state.tree_size);
+
+    let persisted_note = store.load_checkpoint(ORIGIN_A).unwrap().expect("persisted state must include matching cosigned checkpoint note");
+    let verify_ts = 1_700_100_000 + state.tree_size;
+    let verify_policy = VerifyPolicy::with_public_key(log_kp.public_key()).with_origin(ORIGIN_A).at(verify_ts).with_min_witnesses(1).with_witness_store(&witness_ts).with_max_witness_skew_secs(5);
+    let verified_cp = LedgerCheckpoint::from_c2sp_note_verified(&persisted_note, &verify_policy).unwrap();
+    assert_eq!(verified_cp.entry_count, state.tree_size);
+    assert_eq!(verified_cp.merkle_root, state.merkle_root);
+
+    let cfg = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp.public_key().clone()).unwrap();
+    let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg], store).unwrap().with_deterministic_signing(true);
+
+    // Stale old_size=0 returns 409 Conflict with recovered known_size.
+    let (_, stale_wire) = build_request_wire(&ref_ledger, 0, &log_kp, ORIGIN_A, ORIGIN_A);
+    assert_eq!(witness.handle_add_checkpoint_at(&stale_wire, verify_ts + 1).unwrap(), AddCheckpointResponse::Conflict { known_size: state.tree_size });
+
+    // Split-view fork at recovered tree_size is rejected with 422 Unprocessable.
+    let mut fork = IntegrityLedger::new();
+    append_entries(&mut fork, 0..state.tree_size, "sk-wit-fork");
+    assert_ne!(fork.merkle_root(), state.merkle_root);
+    let (_, fork_wire) = build_request_wire(&fork, state.tree_size, &log_kp, ORIGIN_A, ORIGIN_A);
+    assert_eq!(witness.handle_add_checkpoint_at(&fork_wire, verify_ts + 2).unwrap().status_code(), 422);
+
+    // Advancing one more step succeeds cleanly (kernel released flock on SIGKILL; no stale lock or temp blocks writes).
+    let next_size = state.tree_size + 1;
+    append_entries(&mut ref_ledger, state.tree_size..next_size, "sk-wit");
+    let (_, next_wire) = build_request_wire(&ref_ledger, state.tree_size, &log_kp, ORIGIN_A, ORIGIN_A);
+    assert_eq!(witness.handle_add_checkpoint_at(&next_wire, 1_700_100_000 + next_size).unwrap().status_code(), 200);
+    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: next_size, merkle_root: ref_ledger.merkle_root() }));
+
+    min_known_size = next_size;
+  }
+}

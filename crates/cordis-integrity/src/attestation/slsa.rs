@@ -81,8 +81,11 @@ pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<i64> {
     }
     _ => return None,
   };
-  let local_secs = crate::days_from_civil(i64::from(year), month, day) * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
-  Some(local_secs - offset_secs)
+  let utc_minute_secs = crate::days_from_civil(i64::from(year), month, day) * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 - offset_secs;
+  if second == 60 && utc_minute_secs.rem_euclid(86_400) != 86_340 {
+    return None;
+  }
+  Some(utc_minute_secs + i64::from(second.min(59)))
 }
 
 pub(super) fn validate_rfc3339_timestamp(ts: &str, field: &'static str) -> Result<(), IntegrityError> {

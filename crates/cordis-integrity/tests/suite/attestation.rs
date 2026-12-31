@@ -904,18 +904,22 @@ fn slsa_provenance_v1_validates_builder_version_and_metadata_bounds_and_rfc3339(
   long_inv.run_details.metadata.as_mut().unwrap().invocation_id = Some("i".repeat(MAX_SLSA_INVOCATION_ID_BYTES + 1));
   assert!(matches!(long_inv.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA metadata.invocationId bytes", .. })));
 
-  // Valid RFC 3339 timestamps (UTC, lowercase t/z, fractional seconds, leap day, leap second, +/- offsets).
-  for valid_ts in ["2026-01-01T00:00:00Z", "2024-02-29T23:59:60.123456789+05:30", "2000-02-29t12:30:45z", "2026-12-31T00:00:00-08:00"] {
+  // Valid RFC 3339 timestamps (UTC, lowercase t/z, fractional seconds, leap day, 23:59 UTC leap seconds, +/- offsets).
+  for valid_ts in [
+    "2026-01-01T00:00:00Z", "2016-12-31T23:59:60Z", "2024-02-29T23:59:60.123456789Z", "2024-03-01T05:29:60+05:30", "2024-02-29T18:59:60-05:00", "1969-12-31T23:59:60Z", "2000-02-29t12:30:45z",
+    "2026-12-31T00:00:00-08:00",
+  ] {
     let mut s = base.clone();
     s.run_details.metadata.as_mut().unwrap().started_on = Some(valid_ts.to_owned());
     s.run_details.metadata.as_mut().unwrap().finished_on = Some(valid_ts.to_owned());
     s.validate().unwrap_or_else(|e| panic!("expected valid RFC 3339 timestamp {valid_ts:?}, got {e:?}"));
   }
 
-  // Invalid RFC 3339 timestamps rejected.
+  // Invalid RFC 3339 timestamps rejected (including :60 outside 23:59 UTC).
   for bad_ts in [
     "", "not-a-timestamp", "2025-02-29T00:00:00Z", "1900-02-29T00:00:00Z", "2026-13-01T00:00:00Z", "2026-00-01T00:00:00Z", "2026-04-31T00:00:00Z", "2026-01-01T24:00:00Z", "2026-01-01T00:60:00Z",
-    "2026-01-01T00:00:61Z", "2026-01-01T00:00:00.Z", "2026-01-01T00:00:00+24:00", "2026-01-01T00:00:00+00:60", "2026-01-01 00:00:00Z", "2026-01-01T00:00:00Zextra",
+    "2026-01-01T00:00:61Z", "2024-02-29T23:59:60.123456789+05:30", "2026-01-01T12:34:60Z", "2026-01-01T23:58:60Z", "2026-01-01T00:00:60Z", "2024-03-01T05:29:60-05:30", "1969-12-31T12:00:60Z",
+    "2026-01-01T00:00:00.Z", "2026-01-01T00:00:00+24:00", "2026-01-01T00:00:00+00:60", "2026-01-01 00:00:00Z", "2026-01-01T00:00:00Zextra",
   ] {
     let mut s1 = base.clone();
     s1.run_details.metadata.as_mut().unwrap().started_on = Some(bad_ts.to_owned());
@@ -1249,6 +1253,30 @@ fn slsa_vsa_v1_sign_verify_policy_freshness_and_ledger_anchoring() {
   let mut tz_vsa = stmt.predicate.clone();
   tz_vsa.time_verified = Some("2026-06-01T14:00:00+02:00".to_owned());
   policy.verify_at(&tz_vsa, now_secs).unwrap();
+
+  // Valid 23:59:60 UTC leap seconds (both Z and offset-adjusted across UTC date boundary) clamp to
+  // 2024-02-29T23:59:59Z (1_709_251_199) without rolling forward into 2024-03-01T00:00:00Z (1_709_251_200).
+  let leap_clamped_ts: u64 = 1_709_251_199;
+  for valid_leap_ts in ["2024-02-29T23:59:60Z", "2024-03-01T05:29:60+05:30", "2024-02-29T18:59:60-05:00"] {
+    let mut leap_vsa = stmt.predicate.clone();
+    leap_vsa.time_verified = Some(valid_leap_ts.to_owned());
+
+    let boundary_policy = SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_min_time_verified(leap_clamped_ts).with_max_age_secs(10);
+    boundary_policy.verify_at(&leap_vsa, leap_clamped_ts).unwrap();
+    boundary_policy.verify_at(&leap_vsa, leap_clamped_ts + 10).unwrap();
+    assert!(matches!(boundary_policy.verify_at(&leap_vsa, leap_clamped_ts - 1), Err(IntegrityError::PolicyViolation(_))), "expected future-dated rejection for {valid_leap_ts}");
+    assert!(matches!(boundary_policy.verify_at(&leap_vsa, leap_clamped_ts + 11), Err(IntegrityError::PolicyViolation(_))), "expected max_age rejection for {valid_leap_ts}");
+
+    let rolled_min_policy = SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_min_time_verified(leap_clamped_ts + 1);
+    assert!(matches!(rolled_min_policy.verify(&leap_vsa), Err(IntegrityError::PolicyViolation(_))), "leap second {valid_leap_ts} must not roll forward to next day");
+  }
+
+  // Non-23:59 UTC :60 timestamps are rejected in VSA timeVerified.
+  for bad_leap_ts in ["2024-02-29T23:59:60.123456789+05:30", "2026-06-01T12:00:60Z"] {
+    let mut bad_leap_vsa = stmt.predicate.clone();
+    bad_leap_vsa.time_verified = Some(bad_leap_ts.to_owned());
+    assert!(matches!(permissive_policy.verify_at(&bad_leap_vsa, now_secs), Err(IntegrityError::Serialization(_))), "expected Serialization error for timeVerified={bad_leap_ts:?}");
+  }
 
   // Unauthorized role and revoked key rejected.
   assert!(matches!(verify_slsa_vsa_v1_at(&parsed_env, &store, KeyRoles::CHECKPOINT, now_secs, None, artifact, &policy), Err(IntegrityError::UnauthorizedRole { .. })));
