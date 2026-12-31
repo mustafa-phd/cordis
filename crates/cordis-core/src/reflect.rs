@@ -115,6 +115,17 @@ impl Inject {
   pub fn iter(&self) -> impl Iterator<Item = (&str, bool)> + '_ {
     self.entries.iter().map(|(k, r, _)| (k.as_ref(), *r))
   }
+  pub fn filter_keys(&self, mut allow: impl FnMut(&str) -> bool) -> Self {
+    let mut entries = Vec::with_capacity(self.entries.len());
+    let mut required_count = 0usize;
+    for (k, req, meta) in &self.entries {
+      if allow(k.as_ref()) {
+        required_count += usize::from(*req);
+        entries.push((k.clone(), *req, meta.clone()));
+      }
+    }
+    Self { entries, required_count }
+  }
   pub(super) fn is_empty(&self) -> bool {
     self.entries.is_empty()
   }

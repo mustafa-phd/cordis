@@ -161,12 +161,7 @@ impl AsyncInitCoordinator {
           }
         }
       }));
-      let notified = signal.1.notified();
-      tokio::pin!(notified);
-      notified.as_mut().enable();
-      if !signal.0.load(Ordering::SeqCst) {
-        notified.await;
-      }
+      crate::utils::wait_notify_until(&signal.1, || signal.0.load(Ordering::SeqCst)).await;
     };
     let _in_flight_guard = DropGuard(Some(|| {
       lock(&self.state).in_flight.remove(&key);
@@ -280,7 +275,7 @@ impl<F: ?Sized> FactorySlot<F> {
     Self { factory, binding_id, name, provider_ctx }
   }
   fn scope_store<'a>(&self, ctx: &'a Context) -> Result<&'a ScopeStore, CoreError> {
-    ctx.inner.scoped_instances.as_deref().ok_or_else(|| CoreError::custom(format!("scoped service \"{}\" requires a child scope (call Context::with_child_scope)", self.name)))
+    ctx.scoped_instances().ok_or_else(|| CoreError::custom(format!("scoped service \"{}\" requires a child scope (call Context::with_child_scope)", self.name)))
   }
 }
 
@@ -423,10 +418,16 @@ impl ScopeStore {
     }
     Ok(())
   }
-  fn finish_dispose_sync(&self, inner: &ScopeStoreInner, drained: Vec<Disposable>) -> Result<(), CoreError> {
+  fn detach_owner_hook(inner: &ScopeStoreInner) {
     if let Some(hook) = lock(&inner.owner_hook).take() {
       hook.detach_from_owner();
     }
+  }
+  fn drain_disposables(inner: &ScopeStoreInner) -> Vec<Disposable> {
+    std::mem::take(&mut *lock(&inner.disposables))
+  }
+  fn finish_dispose_sync(&self, inner: &ScopeStoreInner, drained: Vec<Disposable>) -> Result<(), CoreError> {
+    Self::detach_owner_hook(inner);
     let mut first_err = None;
     for d in drained.into_iter().rev() {
       if let Err(e) = d.dispose_sync() {
@@ -480,13 +481,8 @@ impl ScopeStore {
       let Some(inner) = self.state.get() else {
         return Ok(());
       };
-      let drained = {
-        let mut list = lock(&inner.disposables);
-        std::mem::take(&mut *list)
-      };
-      if let Some(hook) = lock(&inner.owner_hook).take() {
-        hook.detach_from_owner();
-      }
+      let drained = Self::drain_disposables(inner);
+      Self::detach_owner_hook(inner);
       let mut first_err = None;
       for d in drained.into_iter().rev() {
         if let Err(e) = d.dispose().await {

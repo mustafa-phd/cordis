@@ -584,7 +584,7 @@ impl EventBus {
     let scope = &ctx.inner.scope;
     SyncDepthGuard::with_depth(
       E::NAME,
-      || match self.try_fast_snap::<E, _>(shard, nh, Some(true), |snap| Ok(D::run_fast(shard, snap, scope, arg).unwrap_or_else(|| D::run_entries(self, &snap.entries, scope, arg)))) {
+      |tls| match self.try_fast_snap_with_tls::<E, _>(tls, shard, nh, Some(true), |snap| Ok(D::run_fast(shard, snap, scope, arg).unwrap_or_else(|| D::run_entries(self, &snap.entries, scope, arg)))) {
         Ok(Some(res)) => res,
         Ok(None) => Ok(0),
         Err(()) => self.emit_sync_miss::<E, D>(shard, ctx, arg),
@@ -714,7 +714,7 @@ impl EventBus {
     let scope = &ctx.inner.scope;
     SyncDepthGuard::with_depth(
       E::NAME,
-      || match self.try_fast_snap::<E, _>(shard, nh, Some(true), |snap| {
+      |tls| match self.try_fast_snap_with_tls::<E, _>(tls, shard, nh, Some(true), |snap| {
         Ok(Self::run_fast_collect_sync::<E>(shard, snap, scope, payload).unwrap_or_else(|| self.run_sync_collect::<false, E>(Some(&snap.entries), scope, payload).0.map_err(Box::new)))
       }) {
         Ok(Some(res)) => res,

@@ -3,7 +3,7 @@ use super::{
   init::{AsyncFactoryFn, LazyFactoryFn, LazySlot},
   registry::{
     BindingChain, HopChecks, MakeWeakFn, NamedSlotLookup, PreparedSlotLookup, SVC_SHARDS, SVC_TLS_ANCESTOR_ADM, SVC_TLS_CACHE, SVC_TLS_COMBINED, SVC_TLS_FAST_WEAK, SVC_TLS_SKIP_ADM, ServiceBinding,
-    ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsSlot, TlsCacheMeta, TypedEntry, empty_hop_checks, provider_visible_to, svc_tls_set,
+    ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsCold, SvcTlsHot, TlsCacheMeta, TypedEntry, empty_hop_checks, provider_visible_to, svc_tls_set,
   },
 };
 use crate::{
@@ -36,12 +36,12 @@ enum FastOwnedHit<S: ?Sized> {
 
 impl ServiceRegistryInner {
   #[inline(always)]
-  fn ancestor_adm_alive(sl: &SvcTlsSlot) -> bool {
-    sl.adm_ancestor.borrow().as_ref().and_then(WeakFiber::upgrade).is_some_and(|f| f.is_active_or_unloading())
+  fn ancestor_adm_alive(cold: &SvcTlsCold) -> bool {
+    cold.adm_ancestor.borrow().as_ref().and_then(WeakFiber::upgrade).is_some_and(|f| f.is_active_or_unloading())
   }
   #[inline(always)]
-  fn check_tls_adm(sl: &SvcTlsSlot, sf: u32, fiber: &Fiber) -> bool {
-    if (sf & SVC_TLS_ANCESTOR_ADM) != 0 { fiber.state() != FiberState::Disposed && ((sf >> 31) == 0 || Self::ancestor_adm_alive(sl)) } else { (sf >> 31) == 0 || fiber.is_active_or_unloading() }
+  fn check_tls_adm(cold: &SvcTlsCold, sf: u32, fiber: &Fiber) -> bool {
+    if (sf & SVC_TLS_ANCESTOR_ADM) != 0 { fiber.state() != FiberState::Disposed && ((sf >> 31) == 0 || Self::ancestor_adm_alive(cold)) } else { (sf >> 31) == 0 || fiber.is_active_or_unloading() }
   }
   #[inline]
   fn check_and_apply<T: Any + Send + Sync + 'static, R>(ctx: &Context, name: &str, value: &AnyArc, check: Option<ValueCheckFn>, f: impl FnOnce(&AnyArc, &T) -> R) -> Result<R, CoreError> {
@@ -53,7 +53,7 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   fn tls_lookup<S: Service, R>(
-    &self, ctx: &Context, use_tls_for_root: bool, on_hit: impl FnOnce(&SvcTlsSlot, usize, u32, usize) -> Option<R>, on_root_uniso: impl FnOnce(usize) -> Option<R>,
+    &self, ctx: &Context, use_tls_for_root: bool, on_hit: impl FnOnce(&SvcTlsHot, &SvcTlsCold, usize, u32, usize) -> Option<R>, on_root_uniso: impl FnOnce(usize) -> Option<R>,
   ) -> Option<R> {
     let (name_hash, tid, iso_id, ctx_ptr) = (const { hash_str_const(S::NAME) }, TypeId::of::<S>(), ctx.inner.isolate_id, ctx.inner_ptr());
     if ctx.inner.is_root_fiber {
@@ -63,10 +63,12 @@ impl ServiceRegistryInner {
       let set_idx = svc_tls_set(self.id, name_hash, ctx_ptr);
       return SVC_TLS_CACHE
         .try_with(|c| {
-          for sl in &c.sets[set_idx].ways {
-            if sl.ctx_ptr.get() == ctx_ptr && sl.iso_id.get() == iso_id && sl.reg_id.get() == self.id && sl.tid.get() == tid {
-              let sf = sl.shard_and_flags.get();
-              return on_hit(sl, (sf as usize) & (SVC_SHARDS - 1), sf, c.lease_shard());
+          let (hots, colds) = (&c.hot[set_idx], &c.cold[set_idx]);
+          for i in 0..2 {
+            let (h, co) = (&hots[i], &colds[i]);
+            if h.ctx_ptr.get() == ctx_ptr && co.iso_id.get() == iso_id && co.reg_id.get() == self.id && h.tid.get() == tid {
+              let sf = h.shard_and_flags.get();
+              return on_hit(h, co, (sf as usize) & (SVC_SHARDS - 1), sf, c.lease_shard());
             }
           }
           None
@@ -79,10 +81,12 @@ impl ServiceRegistryInner {
     if ctx.inner.is_derived_root {
       return SVC_TLS_CACHE
         .try_with(|c| {
-          for sl in &c.sets[set_idx].ways {
-            if sl.ctx_ptr.get() == ctx_ptr && sl.iso_id.get() == iso_id && sl.reg_id.get() == self.id && sl.tid.get() == tid && sl.adm_fiber_id.get() == fid && fiber.is_active_or_unloading() {
-              let sf = sl.shard_and_flags.get();
-              return on_hit(sl, (sf as usize) & (SVC_SHARDS - 1), sf, c.lease_shard());
+          let (hots, colds) = (&c.hot[set_idx], &c.cold[set_idx]);
+          for i in 0..2 {
+            let (h, co) = (&hots[i], &colds[i]);
+            if h.ctx_ptr.get() == ctx_ptr && co.iso_id.get() == iso_id && co.reg_id.get() == self.id && h.tid.get() == tid && co.adm_fiber_id.get() == fid && fiber.is_active_or_unloading() {
+              let sf = h.shard_and_flags.get();
+              return on_hit(h, co, (sf as usize) & (SVC_SHARDS - 1), sf, c.lease_shard());
             }
           }
           None
@@ -94,11 +98,13 @@ impl ServiceRegistryInner {
     let ep_tag = se ^ ve.rotate_left(32);
     SVC_TLS_CACHE
       .try_with(|c| {
-        for sl in &c.sets[set_idx].ways {
-          if sl.ctx_ptr.get() == ctx_ptr && sl.iso_id.get() == iso_id && sl.reg_id.get() == self.id && sl.tid.get() == tid && sl.adm_fiber_id.get() == fid && sl.adm_ep_tag.get() == ep_tag {
-            let sf = sl.shard_and_flags.get();
-            if Self::check_tls_adm(sl, sf, fiber) {
-              return on_hit(sl, (sf as usize) & (SVC_SHARDS - 1), sf, c.lease_shard());
+        let (hots, colds) = (&c.hot[set_idx], &c.cold[set_idx]);
+        for i in 0..2 {
+          let (h, co) = (&hots[i], &colds[i]);
+          if h.ctx_ptr.get() == ctx_ptr && co.iso_id.get() == iso_id && co.reg_id.get() == self.id && h.tid.get() == tid && co.adm_fiber_id.get() == fid && co.adm_ep_tag.get() == ep_tag {
+            let sf = h.shard_and_flags.get();
+            if Self::check_tls_adm(co, sf, fiber) {
+              return on_hit(h, co, (sf as usize) & (SVC_SHARDS - 1), sf, c.lease_shard());
             }
           }
         }
@@ -109,7 +115,7 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   fn fast_typed_slot<S: Service>(&self, ctx: &Context) -> Option<(usize, RealmId)> {
-    self.tls_lookup::<S, _>(ctx, false, |sl, si, _, _| Some((si, sl.realm.get())), |si| Some((si, RealmId::SHARED)))
+    self.tls_lookup::<S, _>(ctx, false, |_, co, si, _, _| Some((si, co.realm.get())), |si| Some((si, RealmId::SHARED)))
   }
   #[cold]
   #[inline(never)]
@@ -217,47 +223,49 @@ impl ServiceRegistryInner {
     Arc::clone(v).downcast::<T>().map(|service| Scoped::from_direct(service, ctx.clone())).map_err(|_| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() })
   }
   #[inline(always)]
-  fn upgrade_slot_weak(sl: &SvcTlsSlot) -> Option<AnyArc> {
-    sl.weak.borrow().as_ref().and_then(Weak::upgrade)
+  fn upgrade_slot_weak(hot: &SvcTlsHot) -> Option<AnyArc> {
+    hot.weak.borrow().as_ref().and_then(Weak::upgrade)
   }
   #[inline(always)]
-  fn try_tls_leased_or_bucket<S: Service>(&self, sl: &SvcTlsSlot, si: usize, sf: u32, lease_shard: usize) -> FastOwnedHit<S> {
+  fn try_tls_leased_or_bucket<S: Service>(&self, hot: &SvcTlsHot, cold: &SvcTlsCold, si: usize, sf: u32, lease_shard: usize) -> FastOwnedHit<S> {
     if !S::HAS_CHECK
       && (sf & SVC_TLS_FAST_WEAK) != 0
       && (sf & SVC_TLS_COMBINED) == 0
-      && self.by_type[si].ver.load(Ordering::Acquire) == sl.shard_ver.get()
-      && let Some(Ok(lease)) = Self::upgrade_slot_weak(sl).map(Arc::downcast::<CachePadded<Arc<S>>>)
+      && self.by_type[si].ver.load(Ordering::Acquire) == hot.shard_ver.get()
+      && let Some(Ok(lease)) = Self::upgrade_slot_weak(hot).map(Arc::downcast::<CachePadded<Arc<S>>>)
     {
       return FastOwnedHit::Leased(lease);
     }
-    FastOwnedHit::Bucket(si, sl.realm.get(), lease_shard)
+    FastOwnedHit::Bucket(si, cold.realm.get(), lease_shard)
   }
   #[cold]
   #[inline(never)]
   fn try_resolve_typed_non_combined<S: Service>(&self, ctx: &Context, name_hash: u64, tid: TypeId, iso_id: u64, ctx_ptr: usize, set_idx: usize) -> Option<Scoped<S>> {
     let hit = SVC_TLS_CACHE
       .try_with(|c| {
-        for sl in &c.sets[set_idx].ways {
-          let sf = sl.shard_and_flags.get();
-          if (sf & SVC_TLS_COMBINED) != 0 || sl.ctx_ptr.get() != ctx_ptr || sl.iso_id.get() != iso_id || sl.reg_id.get() != self.id || sl.tid.get() != tid {
+        let (hots, colds) = (&c.hot[set_idx], &c.cold[set_idx]);
+        for i in 0..2 {
+          let (h, co) = (&hots[i], &colds[i]);
+          let sf = h.shard_and_flags.get();
+          if (sf & SVC_TLS_COMBINED) != 0 || h.ctx_ptr.get() != ctx_ptr || co.iso_id.get() != iso_id || co.reg_id.get() != self.id || h.tid.get() != tid {
             continue;
           }
           let si = (sf as usize) & (SVC_SHARDS - 1);
           if ctx.inner.is_root_fiber {
-            return Some(self.try_tls_leased_or_bucket::<S>(sl, si, sf, c.lease_shard()));
+            return Some(self.try_tls_leased_or_bucket::<S>(h, co, si, sf, c.lease_shard()));
           }
           let fiber = ctx.fiber();
-          if sl.adm_fiber_id.get() != fiber.id() {
+          if co.adm_fiber_id.get() != fiber.id() {
             continue;
           }
           let adm_ok = if ctx.inner.is_derived_root {
             fiber.is_active_or_unloading()
           } else {
             let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
-            sl.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && Self::check_tls_adm(sl, sf, fiber)
+            co.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && Self::check_tls_adm(co, sf, fiber)
           };
           if adm_ok {
-            return Some(self.try_tls_leased_or_bucket::<S>(sl, si, sf, c.lease_shard()));
+            return Some(self.try_tls_leased_or_bucket::<S>(h, co, si, sf, c.lease_shard()));
           }
         }
         None
@@ -271,38 +279,22 @@ impl ServiceRegistryInner {
     }
   }
   #[inline(always)]
-  fn check_fast_slot<S: Service>(&self, ctx: &Context, sl: &SvcTlsSlot, name_hash: u64, tid: TypeId, iso_id: u64, ctx_ptr: usize) -> Option<Scoped<S>> {
-    let sf = sl.shard_and_flags.get();
-    if (sf & SVC_TLS_FAST_WEAK) != 0 && sl.ctx_ptr.get() == ctx_ptr && sl.tid.get() == tid && sl.adm_fiber_id.get() != u64::MAX {
-      let is_combined = (sf & SVC_TLS_COMBINED) != 0;
-      if !is_combined {
-        let fid_ok = if ctx.inner.is_root_fiber { sl.adm_fiber_id.get() == 0 } else { sl.adm_fiber_id.get() == ctx.fiber().id() };
-        if !fid_ok || sl.iso_id.get() != iso_id || sl.reg_id.get() != self.id {
-          return None;
-        }
-      }
+  fn check_fast_slot<S: Service>(&self, ctx: &Context, hot: &SvcTlsHot, cold: &SvcTlsCold, name_hash: u64, tid: TypeId, ctx_ptr: usize) -> Option<Scoped<S>> {
+    const FAST_COMBINED: u32 = SVC_TLS_FAST_WEAK | SVC_TLS_COMBINED;
+    let sf = hot.shard_and_flags.get();
+    if (sf & FAST_COMBINED) == FAST_COMBINED && hot.ctx_ptr.get() == ctx_ptr && hot.tid.get() == tid {
       let si = (sf as usize) & (SVC_SHARDS - 1);
       let ok = if (sf & SVC_TLS_SKIP_ADM) != 0 {
-        ((sf >> 31) == 0 || ctx.fiber().is_active_or_unloading()) && self.by_type[si].ver.load(Ordering::Acquire) == sl.shard_ver.get()
+        ((sf >> 31) == 0 || ctx.fiber().is_active_or_unloading()) && self.by_type[si].ver.load(Ordering::Acquire) == hot.shard_ver.get()
       } else {
         let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
-        sl.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && Self::check_tls_adm(sl, sf, ctx.fiber()) && self.by_type[si].ver.load(Ordering::Acquire) == sl.shard_ver.get()
+        cold.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && Self::check_tls_adm(cold, sf, ctx.fiber()) && self.by_type[si].ver.load(Ordering::Acquire) == hot.shard_ver.get()
       };
-      if ok {
-        if is_combined {
-          if let Some(Ok(comb)) = Self::upgrade_slot_weak(sl).map(Arc::downcast::<CachePadded<CombinedLease<S>>>) {
-            return Some(Scoped::from_combined(comb));
-          }
-        } else if let Some(Ok(lease)) = Self::upgrade_slot_weak(sl).map(Arc::downcast::<CachePadded<Arc<S>>>) {
-          return Some(Scoped::from_leased(lease, ctx.clone()));
-        }
+      if ok && let Some(Ok(comb)) = Self::upgrade_slot_weak(hot).map(Arc::downcast::<CachePadded<CombinedLease<S>>>) {
+        return Some(Scoped::from_combined(comb));
       }
     }
     None
-  }
-  #[inline(never)]
-  fn check_fast_way1<S: Service>(&self, ctx: &Context, sl: &SvcTlsSlot, name_hash: u64, tid: TypeId, iso_id: u64, ctx_ptr: usize) -> Option<Scoped<S>> {
-    self.check_fast_slot::<S>(ctx, sl, name_hash, tid, iso_id, ctx_ptr)
   }
   #[inline(always)]
   fn try_resolve_typed_fast<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
@@ -311,11 +303,15 @@ impl ServiceRegistryInner {
     if !S::HAS_CHECK {
       let fast = SVC_TLS_CACHE
         .try_with(|c| {
-          let ways = &c.sets[set_idx].ways;
-          if let Some(hit) = self.check_fast_slot::<S>(ctx, &ways[0], name_hash, tid, iso_id, ctx_ptr) {
+          let (hots, colds) = (&c.hot[set_idx], &c.cold[set_idx]);
+          if let Some(hit) = self.check_fast_slot::<S>(ctx, &hots[0], &colds[0], name_hash, tid, ctx_ptr) {
             return Some(hit);
           }
-          self.check_fast_way1::<S>(ctx, &ways[1], name_hash, tid, iso_id, ctx_ptr)
+          if let Some(hit) = self.check_fast_slot::<S>(ctx, &hots[1], &colds[1], name_hash, tid, ctx_ptr) {
+            c.promote_way1(set_idx);
+            return Some(hit);
+          }
+          None
         })
         .ok()
         .flatten();
@@ -396,36 +392,37 @@ impl ServiceRegistryInner {
     }
     let ctx_ptr = ctx.inner_ptr();
     _ = SVC_TLS_CACHE.try_with(|c| {
-      let set = &c.sets[svc_tls_set(self.id, l.name_hash, ctx_ptr)];
-      let way_idx = if let Some(i) = set.ways.iter().position(|w| w.ctx_ptr.get() == ctx_ptr && w.tid.get() == tid && w.reg_id.get() == self.id) {
+      let set_idx = svc_tls_set(self.id, l.name_hash, ctx_ptr);
+      let (hots, colds) = (&c.hot[set_idx], &c.cold[set_idx]);
+      let way_idx = if let Some(i) = (0..2).find(|&i| hots[i].ctx_ptr.get() == ctx_ptr && hots[i].tid.get() == tid && colds[i].reg_id.get() == self.id) {
         i
-      } else if let Some(i) = set.ways.iter().position(|w| w.adm_fiber_id.get() == u64::MAX) {
+      } else if let Some(i) = (0..2).find(|&i| colds[i].adm_fiber_id.get() == u64::MAX) {
         i
       } else {
-        let i = (set.next_way.get() as usize) & 1;
-        set.next_way.set((i ^ 1) as u8);
+        let i = (c.next_way[set_idx].get() as usize) & 1;
+        c.next_way[set_idx].set((i ^ 1) as u8);
         i
       };
-      let sl = &set.ways[way_idx];
-      sl.reg_id.set(self.id);
-      sl.iso_id.set(l.isolate_id);
-      sl.tid.set(tid);
-      sl.realm.set(l.realm);
-      sl.adm_fiber_id.set(l.tls_meta.adm_fiber_id);
-      sl.adm_ep_tag.set(l.tls_meta.struct_ep ^ l.tls_meta.svc_ep.rotate_left(32));
-      sl.ctx_ptr.set(ctx_ptr);
+      let (h, co) = (&hots[way_idx], &colds[way_idx]);
+      co.reg_id.set(self.id);
+      co.iso_id.set(l.isolate_id);
+      h.tid.set(tid);
+      co.realm.set(l.realm);
+      co.adm_fiber_id.set(l.tls_meta.adm_fiber_id);
+      co.adm_ep_tag.set(l.tls_meta.struct_ep ^ l.tls_meta.svc_ep.rotate_left(32));
+      h.ctx_ptr.set(ctx_ptr);
       let base = (shard_idx as u32) | ((l.tls_meta.require_active as u32) << 31) | if is_ancestor { SVC_TLS_ANCESTOR_ADM } else { 0 };
       let (flags, w) = match fast_weak {
         Some((ver, w, combined, skip_adm)) => {
-          sl.shard_ver.set(ver);
+          h.shard_ver.set(ver);
           let extra = SVC_TLS_FAST_WEAK | if combined { SVC_TLS_COMBINED } else { 0 } | if skip_adm { SVC_TLS_SKIP_ADM } else { 0 };
           (base | extra, Some(w))
         }
         None => (base, None),
       };
-      sl.adm_ancestor.replace(l.tls_meta.adm_ancestor.clone());
-      sl.weak.replace(w);
-      sl.shard_and_flags.set(flags);
+      co.adm_ancestor.replace(l.tls_meta.adm_ancestor.clone());
+      h.weak.replace(w);
+      h.shard_and_flags.set(flags);
     });
   }
   #[inline]

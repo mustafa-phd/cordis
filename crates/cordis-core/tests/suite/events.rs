@@ -9888,7 +9888,6 @@ async fn fast_packed_async_collect_priority_pending_errors_and_panics() {
 
 #[tokio::test]
 async fn fast_packed_bail_and_collect_slow_fallbacks() {
-  use cordis_core::prelude::EventListenerObserver;
   cordis_core::event_key!(FbBailSync => "fast-packed/fb-bail-sync", SyncMode, i32, Option<i32>);
   cordis_core::event_key!(FbBailSyncWrong => "fast-packed/fb-bail-sync", SyncMode, i32, Option<String>);
   cordis_core::event_key!(FbBailAsync => "fast-packed/fb-bail-async", AsyncMode, i32, Option<i32>);
@@ -9897,13 +9896,6 @@ async fn fast_packed_bail_and_collect_slow_fallbacks() {
   cordis_core::event_key!(FbCollectSyncWrong => "fast-packed/fb-collect-sync", SyncMode, i32, String);
   cordis_core::event_key!(FbCollectAsync => "fast-packed/fb-collect-async", AsyncMode, i32, i32);
   cordis_core::event_key!(FbCollectAsyncWrong => "fast-packed/fb-collect-async", AsyncMode, i32, String);
-
-  struct CountObs(Arc<AtomicUsize>);
-  impl EventListenerObserver for CountObs {
-    fn on_enter(&self, _: &cordis_core::ListenerEvent<'_>) {
-      self.0.fetch_add(1, Ordering::SeqCst);
-    }
-  }
 
   let root = RootHandle::new();
   let ctx = root.context();
@@ -9932,7 +9924,7 @@ async fn fast_packed_bail_and_collect_slow_fallbacks() {
 
   // Observer fallback
   let obs_hits = cnt_new();
-  root.set_event_listener_observer(CountObs(Arc::clone(&obs_hits)));
+  root.set_event_listener_observer(crate::common::CountingObserver(Arc::clone(&obs_hits)));
   assert_eq!(ctx.bail::<FbBailSync, _>(&2).unwrap(), Some(3));
   assert_eq!(ctx.bail_async::<FbBailAsync, _>(Arc::new(2)).await.unwrap(), Some(4));
   assert_eq!(ctx.emit_collect::<FbCollectSync>(&2).unwrap(), vec![5]);

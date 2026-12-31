@@ -1,6 +1,6 @@
 use super::{
-  disposable::{Disposable, EffectEntry, EffectOutput, SyncMode, in_active_apply, push_active_apply, scope_active_apply},
-  state::{ApplyOutcome, CleanupParts, Fiber, FiberData, FiberState, UpdateHookEntry, release_combined_lease_backrefs},
+  disposable::{DeferredCleanup, EffectEntry, EffectOutput, SyncMode, in_active_apply, push_active_apply, scope_active_apply},
+  state::{ApplyOutcome, CleanupParts, DisposableSlot, Fiber, FiberData, FiberState, ParentDisposer, UpdateHookEntry, release_combined_lease_backrefs},
 };
 use crate::{
   component::{ComponentExecutor, ComponentRuntime},
@@ -39,13 +39,20 @@ impl Fiber {
     })
   }
   #[inline(always)]
-  pub(super) fn drain_disposables_sync(&self, disposables: &mut Chain<Arc<EffectEntry>>, mode: &mut SyncMode<'_>) {
-    while let Some(entry) = disposables.pop_back() {
-      self.report_if_err(match Arc::try_unwrap(entry) {
-        Ok(owned) if owned.disposed.load(Ordering::Relaxed) => Ok(()),
-        Ok(owned) => EffectEntry::run_sync_steps(owned.id, crate::utils::lock::into_inner(owned.state), false, mode, None, &mut None),
-        Err(shared) => shared.dispose_sync_inner(false, mode),
-      });
+  pub(super) fn drain_disposables_sync(&self, disposables: &mut Chain<DisposableSlot>, mode: &mut SyncMode<'_>) {
+    while let Some(slot) = disposables.pop_back() {
+      match slot {
+        DisposableSlot::Entry(entry) => self.report_if_err(match Arc::try_unwrap(entry) {
+          Ok(owned) if owned.disposed.load(Ordering::Relaxed) => Ok(()),
+          Ok(owned) => EffectEntry::run_sync_steps(owned.id, crate::utils::lock::into_inner(owned.state), false, mode, None, &mut None),
+          Err(shared) => shared.dispose_sync_inner(false, mode),
+        }),
+        DisposableSlot::Child(child) => match mode {
+          SyncMode::Defer(deferred) if !child.try_dispose_sync_into(false, true) => deferred.push(DeferredCleanup::Fiber(child)),
+          SyncMode::Fallback => child.dispose_sync_fallback(),
+          _ => {}
+        },
+      }
     }
   }
   fn run_sync_fallback_cleanup(&self, CleanupParts { signal, tasks_cancel, mut disposables, provisions, combined_leases }: CleanupParts, complete: bool) {
@@ -134,7 +141,7 @@ impl Fiber {
     self.handle_apply_outcome(run_gen, &rt, res).await;
   }
   fn commit_apply_result(
-    &self, run_gen: u64, rt: &ComponentRuntime, res: Result<EffectOutput, CoreError>, finish_sync: bool, mount_attach: Option<(Context, Disposable)>,
+    &self, run_gen: u64, rt: &ComponentRuntime, res: Result<EffectOutput, CoreError>, finish_sync: bool, mount_attach: Option<(Context, ParentDisposer)>,
   ) -> (ApplyOutcome, Option<bool>) {
     let detach_pd;
     let out = match res {
@@ -148,7 +155,7 @@ impl Fiber {
           {
             drop(d);
             if let Some(pd) = detach_pd {
-              pd.entry.detach_from_owner();
+              pd.detach(self);
             }
             return (Some(Ok(entry)), None);
           }
@@ -186,11 +193,11 @@ impl Fiber {
       }
     };
     if let Some(pd) = detach_pd {
-      pd.entry.detach_from_owner();
+      pd.detach(self);
     }
     out
   }
-  pub(crate) fn finish_mount(&self, fiber_ctx: Context, parent_disposer: Disposable, fast_loading: Option<(AnyArc, Arc<ComponentRuntime>)>) {
+  pub(crate) fn finish_mount(&self, fiber_ctx: Context, parent_disposer: ParentDisposer, fast_loading: Option<(AnyArc, Arc<ComponentRuntime>)>) {
     let (run_ctx, config, rt, mut mount_attach) = if let Some((config, rt)) = fast_loading {
       (fiber_ctx.clone(), config, rt, Some((fiber_ctx, parent_disposer)))
     } else {
@@ -221,7 +228,7 @@ impl Fiber {
       }
       ComponentExecutor::Async(_) => {
         if let Some(pd) = write(&self.inner.data).attach_mount(mount_attach.take()) {
-          pd.entry.detach_from_owner();
+          pd.detach(self);
         }
         let rt_c = Arc::clone(&rt);
         if self.spawn_then_drive(move |f| async move {
@@ -323,8 +330,17 @@ impl Fiber {
         break;
       }
     }
-    while let Some(entry) = disposables.pop_back() {
-      self.dispose_effect_entry(entry, &mut get_deadline).await.map(|err| timeout_err.get_or_insert(err));
+    while let Some(slot) = disposables.pop_back() {
+      match slot {
+        DisposableSlot::Entry(entry) => {
+          self.dispose_effect_entry(entry, &mut get_deadline).await.map(|err| timeout_err.get_or_insert(err));
+        }
+        DisposableSlot::Child(child) => {
+          if let Err(d) = run_before(get_deadline(), child.mark_disposed_and_cleanup()).await {
+            timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
+          }
+        }
+      }
     }
     self.detach_dependencies();
     if !provisions.is_empty() {

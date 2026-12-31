@@ -8,7 +8,7 @@ use crate::{
   service::{BindingChain, BindingChainIds, CombinedLease, Service, ServiceBinding},
   utils::{
     AbortSignal, AnyArc, CachePadded, CoreError, Deadline, EffectLabel, FastMap, IdPath, RealmMap, catch_sync,
-    chain::Chain,
+    chain::{Chain, Key},
     lock::{read, write},
     start_deadline, unit_arc,
   },
@@ -126,10 +126,39 @@ pub(super) struct DisposedCleanup {
   pub(super) dependencies: RealmMap<BindingChain>,
   pub(super) combined_leases: CombinedLeaseBackrefs,
 }
+pub(super) enum DisposableSlot {
+  Entry(Arc<EffectEntry>),
+  Child(Fiber),
+}
+
+pub(crate) enum ParentDisposer {
+  Direct(Key),
+  Entry(Disposable),
+}
+impl ParentDisposer {
+  #[inline]
+  pub(super) fn detach(&self, child: &Fiber) {
+    match self {
+      Self::Direct(key) => {
+        if let Some(parent) = &child.inner.parent {
+          Fiber::detach_direct_child(&parent.fiber().inner, child.id(), *key);
+        }
+      }
+      Self::Entry(pd) => {
+        if let Some(parent) = &child.inner.parent {
+          pd.entry.detach_from_known_owner(&parent.fiber().inner);
+        } else {
+          pd.entry.detach_from_owner();
+        }
+      }
+    }
+  }
+}
+
 pub(super) struct CleanupParts {
   pub(super) signal: Option<AbortSignal>,
   pub(super) tasks_cancel: Option<AbortSignal>,
-  pub(super) disposables: Chain<Arc<EffectEntry>>,
+  pub(super) disposables: Chain<DisposableSlot>,
   pub(super) provisions: RealmMap<Arc<ServiceBinding>>,
   pub(super) combined_leases: CombinedLeaseBackrefs,
 }
@@ -164,9 +193,9 @@ pub(super) struct FiberData {
   pub(super) config: Option<AnyArc>,
   pub(super) inject: Option<Arc<Inject>>,
   pub(super) runtime: Option<Arc<ComponentRuntime>>,
-  pub(super) parent_disposer: Option<Disposable>,
+  pub(super) parent_disposer: Option<ParentDisposer>,
   pub(super) ctx: Option<Context>,
-  pub(super) disposables: Chain<Arc<EffectEntry>>,
+  pub(super) disposables: Chain<DisposableSlot>,
   pub(super) cold: Option<Box<FiberCold>>,
 }
 impl FiberData {
@@ -193,7 +222,7 @@ impl FiberData {
     self.driver_active || self.needs_restart || self.needs_reeval || self.has_pending_update()
   }
   #[inline]
-  pub(super) fn attach_mount(&mut self, mount_attach: Option<(Context, Disposable)>) -> Option<Disposable> {
+  pub(super) fn attach_mount(&mut self, mount_attach: Option<(Context, ParentDisposer)>) -> Option<ParentDisposer> {
     let (fctx, pd) = mount_attach?;
     if self.disposed {
       Some(pd)
@@ -389,8 +418,30 @@ impl Fiber {
   pub(crate) fn attach_event_hook(&self, ctx: &Context, bus: Arc<EventBus>, entry: Arc<HookEntry>, label: EffectLabel) -> Result<Disposable, CoreError> {
     self.attach_running_disposable(ctx, InternalDisposer::EventHook { bus, entry }, label, true)
   }
-  pub(crate) fn attach_child_fiber(&self, ctx: &Context, child: Fiber) -> Result<Disposable, CoreError> {
-    self.attach_running_disposable(ctx, InternalDisposer::ChildFiber(child), EffectLabel::Borrowed("fiber"), false)
+  #[inline]
+  pub(super) fn detach_direct_child(parent: &FiberInner, child_id: u64, key: Key) {
+    if FiberState::is_disposed_bits(parent.state_bits.load(Ordering::Acquire)) {
+      return;
+    }
+    let mut d = write(&parent.data);
+    if matches!(d.disposables.get(key), Some(DisposableSlot::Child(c)) if c.id() == child_id) {
+      d.disposables.remove(key);
+    }
+  }
+  #[cold]
+  #[inline(never)]
+  fn attach_child_fiber_scoped(&self, ctx: &Context, child: Fiber) -> Result<ParentDisposer, CoreError> {
+    self.attach_running_disposable(ctx, InternalDisposer::ChildFiber(child), EffectLabel::Borrowed("fiber"), false).map(ParentDisposer::Entry)
+  }
+  #[inline]
+  pub(crate) fn attach_child_fiber(&self, ctx: &Context, child: Fiber) -> Result<ParentDisposer, CoreError> {
+    if ctx.inner.scoped_instances.is_some() {
+      return self.attach_child_fiber_scoped(ctx, child);
+    }
+    self.ensure_derived_root_attached()?;
+    let mut d = write(&self.inner.data);
+    self.ensure_running_gen_locked(&d, ctx.generation(), false)?;
+    Ok(ParentDisposer::Direct(d.disposables.push_back(DisposableSlot::Child(child))))
   }
   pub(crate) fn effect_sync_dispose<F: FnOnce() -> Result<(), CoreError> + Send + 'static>(&self, ctx: &Context, f: F) -> Result<Disposable, CoreError> {
     self.attach_running_disposable(ctx, InternalDisposer::User(DisposerFn::Sync(Box::new(f))), EffectLabel::Borrowed("dispose"), true)

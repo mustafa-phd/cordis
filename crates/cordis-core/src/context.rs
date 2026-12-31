@@ -239,17 +239,18 @@ impl Context {
       i.scope_owned_disposables = false;
     })
   }
+  #[inline]
+  pub(super) fn scoped_instances(&self) -> Option<&ScopeStore> {
+    self.inner.scoped_instances.as_deref()
+  }
   pub fn is_scope_disposed(&self) -> bool {
-    self.inner.scoped_instances.as_deref().is_some_and(ScopeStore::is_disposed)
+    self.scoped_instances().is_some_and(ScopeStore::is_disposed)
   }
   pub fn dispose_scope_sync(&self) -> Result<(), CoreError> {
-    match self.inner.scoped_instances.as_deref() {
-      Some(store) => store.dispose_sync(),
-      None => Ok(()),
-    }
+    self.scoped_instances().map_or(Ok(()), ScopeStore::dispose_sync)
   }
   pub async fn dispose_scope(&self) -> Result<(), CoreError> {
-    match self.inner.scoped_instances.as_deref() {
+    match self.scoped_instances() {
       Some(store) => store.dispose().await,
       None => Ok(()),
     }

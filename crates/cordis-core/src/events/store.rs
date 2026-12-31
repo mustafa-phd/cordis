@@ -256,10 +256,13 @@ impl TopicBuckets {
   }
   pub(super) fn remove(&mut self, priority: i32, entry: &HookEntry) -> Option<Arc<HookEntry>> {
     match self {
-      Self::One(p, e) if *p == priority && std::ptr::eq(e.as_ref(), entry) => match std::mem::take(self) {
-        Self::One(_, e) => Some(e),
-        _ => None,
-      },
+      Self::One(p, e) if *p == priority && std::ptr::eq(e.as_ref(), entry) => {
+        if let Self::One(_, e) = std::mem::take(self) {
+          Some(e)
+        } else {
+          None
+        }
+      }
       Self::OnePrio(p, c) if *p == priority => {
         let key = Key::from_raw(entry.chain_key.swap(Key::NONE_RAW, Ordering::AcqRel))?;
         let r = c.remove(key)?;
@@ -566,6 +569,7 @@ pub(super) struct EventShard {
   pub(super) snap: ArcSwap<ShardSnap>,
   pub(super) pending_inserts: CachePadded<AtomicBool>,
   state: Mutex<ShardState>,
+  tls_slots: Mutex<Vec<Weak<CachePadded<EventTlsCell>>>>,
 }
 impl EventShard {
   pub(super) fn new() -> Self {
@@ -576,6 +580,45 @@ impl EventShard {
       snap: ArcSwap::new(Arc::clone(&EMPTY_SHARD_SNAP)),
       pending_inserts: CachePadded(AtomicBool::new(false)),
       state: Mutex::new(ShardState { buckets: SingleOrMap::Empty, pending_keys: DirtyKeys::default(), has_snap: false }),
+      tls_slots: Mutex::new(Vec::new()),
+    }
+  }
+  #[cold]
+  #[inline(never)]
+  pub(super) fn register_tls_slot(&self, cell: &Arc<CachePadded<EventTlsCell>>) {
+    let w = Arc::downgrade(cell);
+    let mut slots = lock(&self.tls_slots);
+    slots.retain(|x| x.strong_count() > 0);
+    if !slots.iter().any(|x| x.ptr_eq(&w)) {
+      slots.push(w);
+    }
+  }
+  #[cold]
+  #[inline(never)]
+  pub(super) fn clear_tls_slots(&self) {
+    let cells: Vec<Arc<CachePadded<EventTlsCell>>> = {
+      let mut slots = lock(&self.tls_slots);
+      if slots.is_empty() {
+        return;
+      }
+      let mut out = Vec::with_capacity(slots.len());
+      slots.retain(|w| match w.upgrade() {
+        Some(c) => {
+          out.push(c);
+          true
+        }
+        None => false,
+      });
+      out
+    };
+    for cell in cells {
+      match cell.snap.try_lock() {
+        Ok(mut g) => {
+          *g = None;
+          cell.stale.store(false, Ordering::Relaxed);
+        }
+        Err(_) => cell.stale.store(true, Ordering::Release),
+      }
     }
   }
   fn publish_fast_snap(&self, fast: Option<Arc<FastShard>>) -> Option<Arc<FastShard>> {
