@@ -19,7 +19,7 @@ use common_bench::bench_median_auto as bench_median;
 use common_temp_dir::TempDir;
 use cordis_logger::{
   BackpressureMode, Bindings, ConsoleExporter, EncodeScratch, Exporter, ExporterConfig, FileExporter, FileExporterConfig, FormatOptions, Instrument as _, LogLevelFilter, LogValue, LoggerLevel,
-  LoggerService, LoggerType, Message, OutputFormat, RotationPolicy, Span, SpanContext, TimestampFormat, encode_record_into,
+  LoggerService, LoggerType, Message, OutputFormat, RotationPolicy, SamplingPolicy, Span, SpanContext, TimestampFormat, encode_record_into,
 };
 
 fn bench(name: &str, iters: u32, f: impl FnMut()) {
@@ -242,6 +242,13 @@ fn run_perf_benchmarks() {
   });
   named_span.in_scope(|| {
     bench("dispatch_named_span_3fields", 200_000, || {
+      base_log.info(black_box(Vec::new()));
+    });
+  });
+  let dyn_span = Span::named_with_fields("http:request", [("req_id", LogValue::from("req-0192837465")), ("tenant", LogValue::from("acme"))]);
+  dyn_span.record("status", 200i64);
+  dyn_span.in_scope(|| {
+    bench("dispatch_named_span_dynamic_fields", 200_000, || {
       base_log.info(black_box(Vec::new()));
     });
   });
@@ -580,5 +587,149 @@ fn bench_shared_queue_mt_scaling() {
         exp.shutdown();
       }
     }
+  }
+}
+
+#[test]
+#[ignore = "Sampler single- and multi-threaded hot-path benchmark; run with cargo test --release --all-features -p cordis-logger --test perf_bench bench_sampler_hot_paths -- --exact --ignored --nocapture --test-threads=1"]
+fn bench_sampler_hot_paths() {
+  struct NoopExporter(ExporterConfig);
+  impl Exporter for NoopExporter {
+    fn config(&self) -> ExporterConfig {
+      self.0.clone()
+    }
+    fn export(&self, msg: &Message) -> Result<(), String> {
+      black_box(msg.sn);
+      Ok(())
+    }
+    fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
+      black_box(msg.sn);
+      Ok(())
+    }
+  }
+
+  let make_svc = |policy: SamplingPolicy| {
+    let svc = LoggerService::with_clock(0, || 1_700_000_000_000);
+    if let Some(cid) = svc.console_exporter_id() {
+      svc.remove_exporter(cid);
+    }
+    svc.refresh_env_log_filter_from(|_| None);
+    svc.register_exporter(Arc::new(NoopExporter(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8()))));
+    svc.set_sampling_policy(Some(policy));
+    svc
+  };
+
+  // Single-threaded Sampler::allow_at hot paths (sampled-out path isolates hash_key + slot lookup/CAS).
+  let svc = make_svc(SamplingPolicy::new(60_000, 1, 0));
+  let log = svc.logger("http:router:handler");
+  let str_arg = LogValue::from("upstream request completed successfully");
+  let int_arg = LogValue::Int(42_000);
+  let obj_arg = LogValue::Object(BTreeMap::from([("method".into(), LogValue::from("POST")), ("path".into(), LogValue::from("/api/v1/orders")), ("status".into(), LogValue::Int(503))]));
+
+  // Warm initial slots so steady-state hits the drop path.
+  log.info(Vec::new());
+  log.info(vec![str_arg.clone()]);
+  log.info(vec![int_arg.clone()]);
+  log.info(vec![obj_arg.clone()]);
+
+  bench("sampler_st_empty_args_drop", 500_000, || {
+    log.info(black_box(Vec::new()));
+  });
+  bench("sampler_st_string_drop", 200_000, || {
+    log.info(black_box(vec![str_arg.clone()]));
+  });
+  bench("sampler_st_int_drop", 200_000, || {
+    log.info(black_box(vec![int_arg.clone()]));
+  });
+  bench("sampler_st_object_drop", 100_000, || {
+    log.info(black_box(vec![obj_arg.clone()]));
+  });
+
+  // Multi-key single-threaded cycling across 64 distinct keys (tests cache footprint).
+  let keys_str: Vec<LogValue> = (0..64).map(|i| LogValue::from(format!("request-key-{i:03}-payload"))).collect();
+  for k in &keys_str {
+    log.info(vec![k.clone()]);
+  }
+  let mut idx = 0usize;
+  bench("sampler_st_64keys_string_drop", 200_000, || {
+    let k = &keys_str[idx & 63];
+    idx = idx.wrapping_add(1);
+    log.info(black_box(vec![k.clone()]));
+  });
+
+  // Multi-threaded Sampler::allow_at: distinct keys per thread (false-sharing test) + shared hot key.
+  for &threads in &[1usize, 4, 8] {
+    let per_thread = 200_000usize;
+    let svc_mt = make_svc(SamplingPolicy::new(60_000, 1, 100));
+    let mut medians = Vec::with_capacity(5);
+    for _ in 0..5 {
+      let barrier = Arc::new(Barrier::new(threads));
+      let start_b = Arc::new(Barrier::new(threads + 1));
+      let end_b = Arc::new(Barrier::new(threads + 1));
+      let handles: Vec<_> = (0..threads)
+        .map(|t| {
+          let (svc, b, sb, eb) = (svc_mt.clone(), Arc::clone(&barrier), Arc::clone(&start_b), Arc::clone(&end_b));
+          std::thread::spawn(move || {
+            let log = svc.logger(format!("svc:worker:{t}"));
+            let vals: Vec<LogValue> = (0..16).map(|k| LogValue::Int(((t as i64) << 16) | (k as i64))).collect();
+            b.wait();
+            sb.wait();
+            for i in 0..per_thread {
+              log.info(black_box(vec![vals[i & 15].clone()]));
+            }
+            eb.wait();
+          })
+        })
+        .collect();
+      start_b.wait();
+      let t0 = Instant::now();
+      end_b.wait();
+      let elapsed = t0.elapsed();
+      for h in handles {
+        h.join().unwrap();
+      }
+      medians.push(elapsed.as_secs_f64());
+    }
+    medians.sort_by(f64::total_cmp);
+    let med = medians[medians.len() / 2];
+    let total_ops = (threads * per_thread) as f64;
+    println!("sampler_mt_{threads}t_distinct_int              {:>6.2} M ops/s  ({:>5.1} ns/op wall)", total_ops / med / 1e6, med * 1e9 / total_ops);
+  }
+
+  for &threads in &[4usize, 8] {
+    let per_thread = 100_000usize;
+    let svc_mt = make_svc(SamplingPolicy::new(60_000, 1, 100));
+    let mut medians = Vec::with_capacity(5);
+    for _ in 0..5 {
+      let barrier = Arc::new(Barrier::new(threads));
+      let start_b = Arc::new(Barrier::new(threads + 1));
+      let end_b = Arc::new(Barrier::new(threads + 1));
+      let handles: Vec<_> = (0..threads)
+        .map(|_| {
+          let (svc, b, sb, eb) = (svc_mt.clone(), Arc::clone(&barrier), Arc::clone(&start_b), Arc::clone(&end_b));
+          std::thread::spawn(move || {
+            let log = svc.logger("svc:hot:shared");
+            b.wait();
+            sb.wait();
+            for _ in 0..per_thread {
+              log.info(black_box(vec![LogValue::Int(7)]));
+            }
+            eb.wait();
+          })
+        })
+        .collect();
+      start_b.wait();
+      let t0 = Instant::now();
+      end_b.wait();
+      let elapsed = t0.elapsed();
+      for h in handles {
+        h.join().unwrap();
+      }
+      medians.push(elapsed.as_secs_f64());
+    }
+    medians.sort_by(f64::total_cmp);
+    let med = medians[medians.len() / 2];
+    let total_ops = (threads * per_thread) as f64;
+    println!("sampler_mt_{threads}t_shared_int                {:>6.2} M ops/s  ({:>5.1} ns/op wall)", total_ops / med / 1e6, med * 1e9 / total_ops);
   }
 }

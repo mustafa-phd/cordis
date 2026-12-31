@@ -121,27 +121,35 @@ impl Drop for SpanLifecycle {
   }
 }
 
+pub(super) struct LifecycleGuard {
+  lc: Arc<SpanLifecycle>,
+  exit_meta: Option<Arc<SpanMeta>>,
+  entered_at: Option<MonotonicTime>,
+}
+
+impl Drop for LifecycleGuard {
+  #[cold]
+  #[inline(never)]
+  fn drop(&mut self) {
+    if let Some(entered_at) = self.entered_at {
+      self.lc.busy_ns.fetch_add(entered_at.elapsed_ns(), Ordering::Relaxed);
+    }
+    if self.lc.events.contains(SpanEvents::EXIT) {
+      self.lc.emit(self.exit_meta.as_deref(), "exit", None);
+    }
+  }
+}
+
 #[cold]
 #[inline(never)]
-pub(super) fn enter_span_lifecycle(lc: &Arc<SpanLifecycle>, meta: Option<&Arc<SpanMeta>>) -> (Option<Arc<SpanLifecycle>>, Option<Arc<SpanMeta>>, Option<MonotonicTime>) {
+pub(super) fn enter_span_lifecycle(lc: &Arc<SpanLifecycle>, meta: Option<&Arc<SpanMeta>>) -> Option<Box<LifecycleGuard>> {
   if lc.events.contains(SpanEvents::ENTER) {
     lc.emit(meta.map(Arc::as_ref), "enter", None);
   }
   let need_exit = lc.events.contains(SpanEvents::EXIT);
   let need_close = lc.events.contains(SpanEvents::CLOSE);
-  let need_drop = need_exit || need_close;
-  let exit_meta = need_exit.then(|| meta.cloned()).flatten();
-  let entered_at = need_close.then(MonotonicTime::now);
-  (need_drop.then(|| Arc::clone(lc)), exit_meta, entered_at)
-}
-
-#[cold]
-#[inline(never)]
-pub(super) fn drop_span_lifecycle(lc: Arc<SpanLifecycle>, exit_meta: Option<&SpanMeta>, elapsed_ns: Option<u64>) {
-  if let Some(ns) = elapsed_ns {
-    lc.busy_ns.fetch_add(ns, Ordering::Relaxed);
+  if !(need_exit || need_close) {
+    return None;
   }
-  if lc.events.contains(SpanEvents::EXIT) {
-    lc.emit(exit_meta, "exit", None);
-  }
+  Some(Box::new(LifecycleGuard { lc: Arc::clone(lc), exit_meta: need_exit.then(|| meta.cloned()).flatten(), entered_at: need_close.then(MonotonicTime::now) }))
 }

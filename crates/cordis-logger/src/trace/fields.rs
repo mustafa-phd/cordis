@@ -98,8 +98,8 @@ struct DynamicEntries {
 }
 pub(super) struct DynamicSpanFields {
   state: Mutex<DynamicEntries>,
-  pub(super) dirty: AtomicBool,
-  pub(super) snapshot: ArcSwapOption<SpanFieldNode>,
+  dirty: AtomicBool,
+  snapshot: ArcSwapOption<SpanFieldNode>,
 }
 impl DynamicSpanFields {
   fn new() -> Box<Self> {
@@ -116,7 +116,7 @@ impl fmt::Debug for DynamicSpanFields {
 pub(crate) struct SpanMeta {
   pub(crate) name: Option<Arc<str>>,
   pub(crate) names: Arc<[Arc<str>]>,
-  pub(crate) fields: Option<SpanFieldsArc>,
+  pub(super) fields: Option<SpanFieldsArc>,
   pub(crate) tracestate: Option<Arc<TraceState>>,
   pub(super) dynamic: OnceLock<Box<DynamicSpanFields>>,
 }
@@ -127,17 +127,22 @@ impl PartialEq for SpanMeta {
 }
 impl SpanMeta {
   #[inline(always)]
-  pub(crate) fn dynamic_fields(&self) -> Option<SpanFieldsArc> {
-    let d = self.dynamic.get()?;
-    if d.dirty.load(Ordering::Acquire) {
-      return self.materialize_dynamic(d);
+  pub(crate) fn with_fields<R>(&self, f: impl FnOnce(Option<&SpanFieldsArc>) -> R) -> R {
+    if let Some(d) = self.dynamic.get() {
+      if d.dirty.load(Ordering::Acquire) {
+        let _ = self.materialize_dynamic(d);
+      }
+      let guard = d.snapshot.load();
+      if guard.is_some() {
+        return f(guard.as_ref());
+      }
     }
-    d.snapshot.load_full()
+    f(self.fields.as_ref())
   }
 
   #[cold]
   #[inline(never)]
-  pub(super) fn materialize_dynamic(&self, d: &DynamicSpanFields) -> Option<SpanFieldsArc> {
+  fn materialize_dynamic(&self, d: &DynamicSpanFields) -> Option<SpanFieldsArc> {
     let state = lock(&d.state);
     if !d.dirty.load(Ordering::Acquire) {
       return d.snapshot.load_full();
@@ -163,7 +168,7 @@ impl SpanMeta {
   }
 
   pub(super) fn current_fields_arc(&self) -> Option<SpanFieldsArc> {
-    self.dynamic_fields().or_else(|| self.fields.clone())
+    self.with_fields(|f| f.cloned())
   }
 
   pub(super) fn record_fields<K: Into<String>>(&self, fields: impl IntoIterator<Item = (K, LogValue)>) {
