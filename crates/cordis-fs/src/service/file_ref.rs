@@ -182,7 +182,9 @@ impl OpenedFile {
       *self.state_mut() = if is_close { IoState::Close(Box::pin(async move { handle.close().await })) } else { IoState::Flush(Box::pin(async move { handle.sync_data().await })) };
     };
     *self.state_mut() = IoState::Idle;
-    is_close.then(|| self.inner.take_handle());
+    if is_close {
+      let _ = self.inner.take_handle();
+    }
     Poll::Ready(res.map_err(Into::into))
   }
 }
@@ -329,7 +331,8 @@ impl OpenedFile {
     };
     *self.state_mut() = IoState::Idle;
     let (n, next_cursor) = res?;
-    (self.cursor = next_cursor, Poll::Ready(Ok(n.min(total_len)))).1
+    self.cursor = next_cursor;
+    Poll::Ready(Ok(n.min(total_len)))
   }
 }
 impl AsyncWrite for OpenedFile {

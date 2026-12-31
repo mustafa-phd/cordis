@@ -218,7 +218,9 @@ impl MemoryFs {
     for k in keys {
       if let Some(e) = store.remove(&k) {
         self.inner.quota.entries.cur.fetch_sub(1, Ordering::AcqRel);
-        hw.then(|| events.push((k, e.is_dir(), if e.is_dir() { WatchEventKind::RemoveDir } else { WatchEventKind::Remove })));
+        if hw {
+          events.push((k, e.is_dir(), if e.is_dir() { WatchEventKind::RemoveDir } else { WatchEventKind::Remove }));
+        }
       }
     }
     store.touch_parent(key, now_millis());

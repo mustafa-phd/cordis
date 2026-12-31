@@ -1348,8 +1348,8 @@ fn scaffold_templates_compile_and_pass_tests_offline() {
     .ok()
     .filter(|o| o.status.success())
     .is_some_and(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()).join("lib/rustlib/wasm32-wasip2").is_dir());
-  let wasi_cloud_tpl = manifest_dir.join("templates/wasi-cloud");
-  assert!(wasi_cloud_tpl.join("rust-toolchain.toml").is_file() && wasi_cloud_tpl.join("gitignore.tmpl").is_file());
+  let shared_tpl = manifest_dir.join("templates/shared");
+  assert!(shared_tpl.join("wasm-rust-toolchain.toml").is_file() && shared_tpl.join("gitignore.tmpl").is_file());
   for (tpl, proj_name) in [("wasm-plugin", "demo-wasm-plugin"), ("wasi-http", "demo-wasi-http"), ("wasi-cloud", "demo-wasi-cloud")] {
     assert_eq!(scaf_yes(dir.path(), proj_name, tpl), 0, "scaffolding `{tpl}` failed");
     let proj_dir = dir.path().join(proj_name);

@@ -83,6 +83,7 @@ url = { workspace = true, optional = true }
 [dev-dependencies]
 cordis-fs = { path = "../cordis-fs", features = ["memory"] }
 postcard = { workspace = true }
+# Kept as an unconditional dev-dependency for tests under `--no-default-features`.
 serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

@@ -28,8 +28,8 @@ pub use local::LocalFs;
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 pub use local::confine::{
   ConfineError, canonicalize_best_effort, canonicalize_confined, canonicalize_under_canon_root, ensure_parent, has_traversal_or_abs, non_empty_parent, normalize_confined_rel_path, parent_dir_or_dot,
-  read_bounded_bytes, read_bounded_bytes_async, read_bounded_string, read_bounded_string_async, read_bounded_string_display, read_bounded_string_in_dir, read_bounded_string_nofollow,
-  resolve_relative_path, write_file_atomic_nofollow,
+  read_bounded_bytes, read_bounded_string, read_bounded_string_async, read_bounded_string_display, read_bounded_string_in_dir, read_bounded_string_nofollow, resolve_relative_path,
+  write_file_atomic_nofollow,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 pub use local::safe_open::{
@@ -38,7 +38,9 @@ pub use local::safe_open::{
 };
 #[cfg(feature = "memory")]
 pub use memory::{MemoryFs, MemoryTree};
-pub use path::{FastBuildHasher, PathInput, assert_location, decode_percent_strict, is_hierarchical, is_scheme_only, is_temporary_file, is_url, percent_decode_segment, resolve_path};
+pub use path::{
+  FastBuildHasher, PathInput, assert_location, decode_percent_strict, is_hierarchical, is_scheme_only, is_temporary_file, is_url, normalize_lexical_path, percent_decode_segment, resolve_path,
+};
 pub use provider::{
   BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntryStream, FileHandle, FsProvider, MAX_READ_AT_LEN, OpContext, OpenedBody, RangeCapability, ReadResult, ResolveAndOpenResult,
   SupportedOps, bytes_stream, collect_stream, empty_stream,

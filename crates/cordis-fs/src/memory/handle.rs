@@ -31,10 +31,24 @@ impl MemoryFileHandle {
       let (ok, wakers) = match (exclusive, cur) {
         (true, LOCK_EXCLUSIVE) | (false, LOCK_SHARED) => (true, Vec::new()),
         (true, _) if lk.exclusive.is_some() || lk.shared > usize::from(cur == LOCK_SHARED) => (false, Vec::new()),
-        (true, _) => ((lk.shared -= usize::from(cur == LOCK_SHARED), lk.exclusive = Some(self.handle_id), self.held_lock.store(LOCK_EXCLUSIVE, Ordering::Relaxed)), (true, Vec::new())).1,
-        (false, LOCK_EXCLUSIVE) => ((lk.exclusive = None, lk.shared += 1, self.held_lock.store(LOCK_SHARED, Ordering::Relaxed)), (true, lk.waiters.take_all())).1,
+        (true, _) => {
+          lk.shared -= usize::from(cur == LOCK_SHARED);
+          lk.exclusive = Some(self.handle_id);
+          self.held_lock.store(LOCK_EXCLUSIVE, Ordering::Relaxed);
+          (true, Vec::new())
+        }
+        (false, LOCK_EXCLUSIVE) => {
+          lk.exclusive = None;
+          lk.shared += 1;
+          self.held_lock.store(LOCK_SHARED, Ordering::Relaxed);
+          (true, lk.waiters.take_all())
+        }
         (false, _) if lk.exclusive.is_some() => (false, Vec::new()),
-        (false, _) => ((lk.shared += 1, self.held_lock.store(LOCK_SHARED, Ordering::Relaxed)), (true, Vec::new())).1,
+        (false, _) => {
+          lk.shared += 1;
+          self.held_lock.store(LOCK_SHARED, Ordering::Relaxed);
+          (true, Vec::new())
+        }
       };
       if let Some((slot, waker)) = waiter {
         if ok { lk.waiters.unregister(slot) } else { lk.waiters.register(slot, waker) }
@@ -96,7 +110,9 @@ impl MemoryFileHandle {
         vec.reserve(total);
         bufs.iter().for_each(|b| vec.extend_from_slice(b.as_ref()));
       } else {
-        (end > vec.len()).then(|| vec.resize(end, 0));
+        if end > vec.len() {
+          vec.resize(end, 0);
+        }
         let mut pos = start_u64 as usize;
         for b in bufs {
           let b = b.as_ref();
@@ -104,7 +120,8 @@ impl MemoryFileHandle {
           pos += b.len();
         }
       }
-      (g.tracked_bytes = new_len, Ok((total, end_u64))).1
+      g.tracked_bytes = new_len;
+      Ok((total, end_u64))
     })
   }
   fn write_impl(&self, offset: u64, data: &[u8]) -> FsResult<(usize, u64)> {
@@ -183,6 +200,8 @@ impl FileHandle for MemoryFileHandle {
 }
 impl Drop for MemoryFileHandle {
   fn drop(&mut self) {
-    (self.held_lock.load(Ordering::Relaxed) != LOCK_NONE).then(|| self.release_lock(false));
+    if self.held_lock.load(Ordering::Relaxed) != LOCK_NONE {
+      self.release_lock(false);
+    }
   }
 }

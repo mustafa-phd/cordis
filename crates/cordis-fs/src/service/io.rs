@@ -346,7 +346,8 @@ impl Fs {
         && !native
       {
         let s = p.stat(url.clone(), true, &ctx).await.map_err(redact)?;
-        (match_version(&url, Some(&s), exp, &mount.prefix)?, Some(s)).1
+        match_version(&url, Some(&s), exp, &mount.prefix)?;
+        Some(s)
       } else {
         None
       };
@@ -428,7 +429,10 @@ impl Fs {
       ATOMIC_TEMP_ATTEMPTS,
       || {
         let next_src = match src_opt.take() {
-          Some(WriteSource::Bytes(b)) => (src_opt = Some(WriteSource::Bytes(b.clone())), Some((bytes_stream(b), true))).1,
+          Some(WriteSource::Bytes(b)) => {
+            src_opt = Some(WriteSource::Bytes(b.clone()));
+            Some((bytes_stream(b), true))
+          }
           Some(WriteSource::Stream(s)) => Some((s, false)),
           None => None,
         };

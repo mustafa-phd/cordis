@@ -22,7 +22,9 @@ mod app {
     }
   }
   fn exit_if(c: i32) {
-    (c != 0).then(|| std::process::exit(c));
+    if c != 0 {
+      std::process::exit(c);
+    }
   }
   fn die_startup(cmd: &str, err: &dyn std::fmt::Display, path: Option<&str>, use_color: bool) -> ! {
     let pfx = if cmd.is_empty() { "cordis error".to_owned() } else { format!("cordis {cmd} error") };
@@ -66,7 +68,9 @@ mod app {
   }
   fn reject_json(cmd: &str, json: bool, color_err: bool) {
     #[cfg(not(feature = "json"))]
-    json.then(|| die(cmd, format!("`cordis {cmd} --json` requires the `json` feature"), color_err));
+    if json {
+      die(cmd, format!("`cordis {cmd} --json` requires the `json` feature"), color_err);
+    }
     #[cfg(feature = "json")]
     let _ = (cmd, json, color_err);
   }
@@ -83,7 +87,10 @@ mod app {
   }
   fn load_env(path: &str, opts: &EnvLoadOptions, quiet: bool, use_color: bool) -> CliEnvResult {
     let r = load_cli_env_for_config(path, opts, None).unwrap_or_else(|e| die("", format!("failed to load .env files: {e}"), use_color));
-    ((!quiet).then(|| report_env_parse_warnings(&r.loaded.diagnostics)), r).1
+    if !quiet {
+      report_env_parse_warnings(&r.loaded.diagnostics);
+    }
+    r
   }
   fn launch_dev(cmd: &str, dev: DevOptions, env: &CliEnvResult, output: CliOutputOptions, c_err: bool) {
     exit_if(run_with_signals(cmd, c_err, |sig| run_dev(dev, DevExec { cli_env: Some(env), output, enable_tty_shortcuts: true, ..Default::default() }, sig)));
@@ -95,13 +102,63 @@ mod app {
   }
   fn colorize_report(s: String, use_color: bool) -> String {
     let true = use_color else { return s };
-    const TAGS: &[(&str, &str)] =
-      &[("[PASS]", "32"), ("[WARN]", "33"), ("[FAIL]", "1;31"), ("[FIXED]", "32"), ("[PLANNED]", "36"), ("[FAILED]", "1;31"), ("  PASS", "32"), ("  WARN", "33"), ("  FAIL", "1;31")];
-    TAGS.iter().fold(s.replacen("OK:", "\x1b[32mOK:\x1b[0m", 1), |acc, &(k, c)| {
-      let trimmed = k.trim_start();
-      let pad = &k[..k.len() - trimmed.len()];
-      acc.replace(k, &format!("{pad}\x1b[{c}m{trimmed}\x1b[0m"))
-    })
+    let bytes = s.as_bytes();
+    let (mut i, mut last, mut ok_done) = (0usize, 0usize, false);
+    let mut out = String::new();
+    while i < bytes.len() {
+      let rest = &bytes[i..];
+      let hit: Option<(usize, &str)> = match bytes[i] {
+        b'O' if !ok_done && rest.starts_with(b"OK:") => {
+          ok_done = true;
+          Some((3, "\x1b[32mOK:\x1b[0m"))
+        }
+        b'[' => {
+          if rest.starts_with(b"[PASS]") {
+            Some((6, "\x1b[32m[PASS]\x1b[0m"))
+          } else if rest.starts_with(b"[WARN]") {
+            Some((6, "\x1b[33m[WARN]\x1b[0m"))
+          } else if rest.starts_with(b"[FAIL]") {
+            Some((6, "\x1b[1;31m[FAIL]\x1b[0m"))
+          } else if rest.starts_with(b"[FIXED]") {
+            Some((7, "\x1b[32m[FIXED]\x1b[0m"))
+          } else if rest.starts_with(b"[PLANNED]") {
+            Some((9, "\x1b[36m[PLANNED]\x1b[0m"))
+          } else if rest.starts_with(b"[FAILED]") {
+            Some((8, "\x1b[1;31m[FAILED]\x1b[0m"))
+          } else {
+            None
+          }
+        }
+        b' ' => {
+          if rest.starts_with(b"  PASS") {
+            Some((6, "  \x1b[32mPASS\x1b[0m"))
+          } else if rest.starts_with(b"  WARN") {
+            Some((6, "  \x1b[33mWARN\x1b[0m"))
+          } else if rest.starts_with(b"  FAIL") {
+            Some((6, "  \x1b[1;31mFAIL\x1b[0m"))
+          } else {
+            None
+          }
+        }
+        _ => None,
+      };
+      if let Some((len, repl)) = hit {
+        if out.is_empty() {
+          out.reserve(s.len() + 64);
+        }
+        out.push_str(&s[last..i]);
+        out.push_str(repl);
+        i += len;
+        last = i;
+      } else {
+        i += 1;
+      }
+    }
+    if last == 0 {
+      return s;
+    }
+    out.push_str(&s[last..]);
+    out
   }
   fn run_with_signals<E: std::fmt::Display, F: Future<Output = Result<i32, E>>>(cmd: &str, c_err: bool, f: impl FnOnce(std::pin::Pin<Box<dyn Future<Output = ()>>>) -> F) -> i32 {
     run_async(
@@ -173,7 +230,9 @@ mod app {
         let r = run_doctor(&o, None, None);
         let (p, w, f) = r.counts();
         vdiag(out_opts, "doctor", format!("checks: {p} passed, {w} warnings, {f} failed"));
-        (!quiet || o.json || r.has_failures()).then(|| emit_report("doctor", o.json, &r, format_doctor_report, false, c_out, c_err));
+        if !quiet || o.json || r.has_failures() {
+          emit_report("doctor", o.json, &r, format_doctor_report, false, c_out, c_err);
+        }
         exit_if(i32::from(r.has_failures()));
       }
       CliAction::Keygen(o) => {
@@ -289,7 +348,9 @@ mod app {
         } else {
           r.config.apply_output_log_level(out_opts);
           let mut sp = WorkerLaunchSpec::current_exe().unwrap_or_else(|e| die("", e, c_err));
-          (!env.disabled && !r.config.watch).then(|| sp.extra_env.extend(extra_env_pairs(&env.loaded)));
+          if !env.disabled && !r.config.watch {
+            sp.extra_env.extend(extra_env_pairs(&env.loaded));
+          }
           exit_if(run_async(Supervisor::new(r.config, sp).run(), c_err).unwrap_or_else(|e| die_startup("supervisor", &e, Some(&cp), c_err)).exit_code);
         }
       }

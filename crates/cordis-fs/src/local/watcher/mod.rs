@@ -202,7 +202,9 @@ impl KnownDirs {
     } else {
       while self.entries.len() >= self.cap {
         let Some((old_seq, old_p)) = self.gq.queue.pop_front() else { break };
-        (self.entries.get(&old_p) == Some(&old_seq)).then(|| self.entries.remove(&old_p));
+        if self.entries.get(&old_p) == Some(&old_seq) {
+          self.entries.remove(&old_p);
+        }
       }
       self.entries.insert(p.clone(), seq);
       true
@@ -418,7 +420,9 @@ impl Subscriber {
           self.pending_seed.clear();
           break;
         }
-        (self.filter_ok(&p, None) && self.known_dirs.insert(p.clone()) && depth + 1 < max_depth).then(|| self.pending_seed.push_back((p, depth + 1)));
+        if self.filter_ok(&p, None) && self.known_dirs.insert(p.clone()) && depth + 1 < max_depth {
+          self.pending_seed.push_back((p, depth + 1));
+        }
       }
     }
     !self.pending_seed.is_empty()

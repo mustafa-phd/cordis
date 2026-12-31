@@ -168,7 +168,11 @@ pub(in crate::local) fn copy_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path
     w.set_permissions(sm.permissions()).map_err(map).map(|()| n)
   })();
   drop(w);
-  res.is_err().then(|| created.map(|di| unlink_if_inode(dst.0, dst.1, cache, di, dst.2)));
+  if res.is_err()
+    && let Some(di) = created
+  {
+    unlink_if_inode(dst.0, dst.1, cache, di, dst.2);
+  }
   res
 }
 

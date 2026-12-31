@@ -119,15 +119,31 @@ impl WasmHmr {
     *slot = Some((fs.clone(), Some(guard)));
     Some(fs)
   }
-  fn ensure_template_root_watched(&self, root_dir: &Path, canon_root: Option<&Path>) {
+  fn track_template_task(&self, handle: JoinHandle<()>) {
+    let mut tasks = lock(&self.inner.pending_template_tasks);
+    tasks.retain(|h| !h.is_finished());
+    tasks.push(handle);
+  }
+  async fn drain_pending_template_tasks(&self) {
+    loop {
+      let tasks = std::mem::take(&mut *lock(&self.inner.pending_template_tasks));
+      if tasks.is_empty() {
+        break;
+      }
+      for task in tasks {
+        let _ = task.await;
+      }
+    }
+  }
+  async fn ensure_template_root_watched_async(&self, root_dir: &Path, canon_root: Option<&Path>) {
     let Some(canon_dir) = canon_root.map(Cow::Borrowed).or_else(|| cordis_fs::canonicalize_best_effort(root_dir).map(Cow::Owned)) else { return };
-    if !canon_dir.is_dir() || self.is_dir_watched(&canon_dir) || tokio::runtime::Handle::try_current().is_err() {
+    if !canon_dir.is_dir() || self.is_dir_watched(&canon_dir) {
       return;
     }
     if let Some(fs) = self.ensure_watch_fs()
       && let Ok(url) = Url::from_directory_path(canon_dir.as_ref())
     {
-      let _ = self.watch_dir(&fs, url);
+      let _ = self.watch_dir_async(&fs, url).await;
     }
   }
   fn schedule_seed_known_paths(&self, ckey: usize, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, dir: PathBuf, already_canon: bool) {
@@ -141,7 +157,7 @@ impl WasmHmr {
       }
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-      drop(handle.spawn_blocking(task));
+      self.track_template_task(handle.spawn_blocking(task));
     } else {
       task();
     }
@@ -150,24 +166,17 @@ impl WasmHmr {
     &self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>, service: Option<Arc<cordis_template::TemplateService>>, root_dir: Option<PathBuf>, initial_paths: Vec<PathBuf>,
   ) {
     let ckey = Arc::as_ptr(cache) as usize;
-    let canon_root: Option<Arc<Path>> = root_dir.as_deref().and_then(|r| std::fs::canonicalize(r).ok()).map(Arc::from);
     let norm_root_dir: Option<Arc<Path>> = root_dir.as_deref().map(|r| Arc::from(Self::normalize_watch_path_cow(r).as_ref()));
     let root_arc: Option<Arc<Path>> = root_dir.map(Arc::from);
-    let seed_target: Option<(PathBuf, bool)> = if !initial_paths.is_empty() {
-      None
-    } else if let Some(r) = canon_root.as_deref() {
-      Some((r.to_path_buf(), true))
-    } else {
-      root_arc.as_deref().map(|r| (r.to_path_buf(), false))
-    };
+    let needs_seed = initial_paths.is_empty();
     let seeded: HashSet<PathBuf> = initial_paths.into_iter().collect();
-    let (needs_attach, root_updated, effective_root, effective_canon) = {
+    let (needs_attach, root_updated, effective_root) = {
       let mut map = lock(&self.inner.template_caches);
       match map.get_mut(&ckey) {
         Some(e) => {
           let root_updated = e.root_dir.is_none() && root_arc.is_some();
           if root_updated {
-            (e.norm_root_dir, e.canon_root) = (norm_root_dir, canon_root);
+            (e.norm_root_dir, e.canon_root) = (norm_root_dir, None);
           }
           (e.root_dir, e.service) = (e.root_dir.take().or(root_arc), e.service.take().or(service));
           if !seeded.is_empty() {
@@ -175,20 +184,54 @@ impl WasmHmr {
           }
           let z = e.registry_refs == 0 || root_updated;
           e.registry_refs = e.registry_refs.saturating_add(1);
-          (z, root_updated, e.root_dir.clone(), e.canon_root.clone())
+          (z, root_updated, e.root_dir.clone())
         }
         None => {
-          let (r, c) = (root_arc.clone(), canon_root.clone());
-          map.insert(ckey, TrackedTemplateCache::new(Arc::clone(cache), service, root_arc, norm_root_dir, canon_root, seeded, 1));
-          (true, false, r, c)
+          let r = root_arc.clone();
+          map.insert(ckey, TrackedTemplateCache::new(Arc::clone(cache), service, root_arc, norm_root_dir, None, seeded, 1));
+          (true, false, r)
         }
       }
     };
-    if let Some((dir, already_canon)) = seed_target {
-      self.schedule_seed_known_paths(ckey, Arc::clone(cache), dir, already_canon);
-    }
     if let Some(ref root) = effective_root {
-      self.ensure_template_root_watched(root, effective_canon.as_deref());
+      let weak = Arc::downgrade(&self.inner);
+      let cache = Arc::clone(cache);
+      let root = Arc::clone(root);
+      let compute_root = move || {
+        let canon = std::fs::canonicalize(root.as_ref()).ok().map(Arc::<Path>::from);
+        let seeded = if needs_seed { Self::seed_known_paths_in_dir(&cache, canon.as_deref().unwrap_or(root.as_ref()), canon.is_some()) } else { HashSet::new() };
+        (root, canon, seeded)
+      };
+      let apply_root = move |inner: &Inner, root: &Path, canon: &Option<Arc<Path>>, seeded: HashSet<PathBuf>| -> bool {
+        let mut map = lock(&inner.template_caches);
+        if let Some(e) = map.get_mut(&ckey) {
+          if canon.is_some() && e.root_dir.as_deref() == Some(root) {
+            e.canon_root = canon.clone();
+          }
+          if !seeded.is_empty() {
+            Arc::make_mut(&mut e.known_paths).extend(seeded);
+          }
+          true
+        } else {
+          false
+        }
+      };
+      if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let blocking = handle.spawn_blocking(compute_root);
+        let jh = handle.spawn(async move {
+          let Ok((root, canon, seeded)) = blocking.await else { return };
+          let Some(inner) = weak.upgrade() else { return };
+          if apply_root(&inner, root.as_ref(), &canon, seeded) {
+            WasmHmr { inner }.ensure_template_root_watched_async(root.as_ref(), canon.as_deref()).await;
+          }
+        });
+        self.track_template_task(jh);
+      } else {
+        let (root, canon, seeded) = compute_root();
+        if let Some(inner) = weak.upgrade() {
+          let _ = apply_root(&inner, root.as_ref(), &canon, seeded);
+        }
+      }
     }
     let true = needs_attach else { return };
     let existing: HashSet<usize> = lock(&self.inner.template_caches).get(&ckey).map_or_default(|e| e.watchers.keys().copied().collect());
@@ -368,6 +411,7 @@ impl WasmHmr {
     }
   }
   pub async fn reload_template_paths(&self, events: &[(PathBuf, cordis_fs::WatchEventKind)]) -> (bool, Vec<ReloadError>) {
+    self.drain_pending_template_tasks().await;
     let roots: Vec<(Arc<Path>, Arc<Path>)> = lock(&self.inner.watches).iter().map(|e| (Arc::clone(&e.raw_root), Arc::clone(&e.norm_canon_root))).collect();
     let caches = self.snapshot_template_caches();
     let false = (caches.is_empty() || events.is_empty()) else { return (false, Vec::new()) };
@@ -462,6 +506,7 @@ impl WasmHmr {
     outcome
   }
   pub async fn rescan_all_template_caches(&self) -> Vec<ReloadError> {
+    self.drain_pending_template_tasks().await;
     let roots: Vec<(Arc<Path>, bool)> = lock(&self.inner.watches).iter().map(|e| (Arc::clone(&e.norm_canon_root), e.canon_root.is_some())).collect();
     let caches = self.snapshot_template_caches();
     let false = caches.is_empty() else { return Vec::new() };
@@ -578,10 +623,14 @@ impl WasmHmr {
   }
   #[cfg(feature = "builder")]
   pub(crate) async fn wait_covering_watchers_ready(&self, canon_dir: &Path) -> Vec<Arc<Watcher>> {
+    #[cfg(feature = "template")]
+    self.drain_pending_template_tasks().await;
     let covering: Vec<Arc<Watcher>> = lock(&self.inner.watches).iter().filter(|e| e.canon_root.as_deref().is_some_and(|r| canon_dir.starts_with(r))).map(|e| Arc::clone(&e.watcher)).collect();
     self.wait_ready_and_prune(covering).await
   }
   pub async fn wait_watchers_ready(&self) -> Vec<Arc<Watcher>> {
+    #[cfg(feature = "template")]
+    self.drain_pending_template_tasks().await;
     let watchers: Vec<Arc<Watcher>> = lock(&self.inner.watches).iter().map(|e| Arc::clone(&e.watcher)).collect();
     self.wait_ready_and_prune(watchers).await
   }

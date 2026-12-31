@@ -5,7 +5,7 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use std::{
   collections::hash_map::RandomState,
   hash::{BuildHasher, Hasher},
-  path::{Path, PathBuf},
+  path::{Component, Path, PathBuf},
   sync::{
     LazyLock,
     atomic::{AtomicU64, Ordering},
@@ -208,7 +208,9 @@ pub fn decode_percent_strict(input: &str) -> Option<String> {
 fn write_segments<'a>(names: impl IntoIterator<Item = &'a str>, base: &Url, out: &mut String) -> bool {
   let (mut count, mut last_was_dotdot) = (0usize, false);
   for n in names.into_iter().filter(|&n| !n.is_empty() && n != ".") {
-    (count > 0).then(|| out.push('/'));
+    if count > 0 {
+      out.push('/');
+    }
     let b = n.as_bytes();
     if base.scheme() == "file" && is_windows_drive_pipe(b) && (count == 0 || last_was_dotdot) && base.join(&format!("{out}{n}")).is_ok_and(|u| u.path().as_bytes() == [b'/', b[0], b':']) {
       out.push(b[0] as char);
@@ -291,7 +293,9 @@ pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<
           }
           let mut last = "";
           let has_segs = write_segments(p.split(['/', '\\']).inspect(|seg| last = seg), &dir, &mut reference);
-          (has_segs && matches!(last, "" | "." | "..")).then(|| reference.push('/'));
+          if has_segs && matches!(last, "" | "." | "..") {
+            reference.push('/');
+          }
         }
         PathInput::Segments(ns) => {
           reference.reserve(2 + ns.iter().map(|s| s.len() + 1).sum::<usize>());
@@ -367,4 +371,22 @@ pub fn assert_location(url: &Url) -> FsResult<()> {
 pub fn is_temporary_file(name: &str) -> bool {
   let b = name.as_bytes();
   b.len() == 24 && b[..8].eq_ignore_ascii_case(b".cordis-") && b[20..].eq_ignore_ascii_case(b".tmp") && b[8..20].iter().all(u8::is_ascii_hexdigit)
+}
+
+pub fn normalize_lexical_path(path: &Path) -> PathBuf {
+  let mut out = PathBuf::new();
+  for c in path.components() {
+    match c {
+      Component::CurDir => {}
+      Component::ParentDir => {
+        if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+          out.pop();
+        } else if !out.has_root() {
+          out.push(c);
+        }
+      }
+      _ => out.push(c),
+    }
+  }
+  if out.as_os_str().is_empty() { PathBuf::from(".") } else { out }
 }

@@ -82,7 +82,9 @@ impl CompiledWatchFilter {
         } else {
           std::borrow::Cow::Borrowed(s)
         };
-        (!base.is_empty()).then(|| base.push('/'));
+        if !base.is_empty() {
+          base.push('/');
+        }
         base.push_str(&lit);
         base_len += 1;
       }

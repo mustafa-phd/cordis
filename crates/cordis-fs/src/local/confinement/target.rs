@@ -162,7 +162,12 @@ impl Target {
     if !self.confined {
       let Some(ref orig) = self.ambient_path else { return Ok(false) };
       let resolved = to_entry_owned(to_path(&resolve_realpath_sync(orig, trailing, None, None, url, deep_missing)?)?.0);
-      return if resolved == *orig { Ok(false) } else { (*self = Self::open_ambient(&resolved, url, Op::Other, false)?, Ok(true)).1 };
+      return if resolved == *orig {
+        Ok(false)
+      } else {
+        *self = Self::open_ambient(&resolved, url, Op::Other, false)?;
+        Ok(true)
+      };
     }
     let CapHandle::Cached(ref vd) = self.handle else { return Ok(false) };
     let resolved = if self.is_root {
@@ -280,7 +285,10 @@ pub(in crate::local) fn resolve_rel_in_dir(
     } else {
       match base.symlink_metadata(seg_path) {
         Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return (cur_rel.push(seg_os), Ok((cur_rel, dir_flag, None, cur_dir))).1,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+          cur_rel.push(seg_os);
+          return Ok((cur_rel, dir_flag, None, cur_dir));
+        }
         Err(e) => return Err(me(e)),
       }
     };

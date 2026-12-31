@@ -21,7 +21,10 @@ pub enum ConfineError {
 
 pub fn normalize_confined_rel_path(path: &Path) -> Option<PathBuf> {
   path.components().try_fold(PathBuf::new(), |mut norm, c| match c {
-    Component::Normal(s) => (norm.push(s), Some(norm)).1,
+    Component::Normal(s) => {
+      norm.push(s);
+      Some(norm)
+    }
     Component::CurDir => Some(norm),
     Component::ParentDir => norm.pop().then_some(norm),
     Component::RootDir | Component::Prefix(_) => None,
@@ -113,17 +116,9 @@ pub fn read_bounded_string_nofollow(path: &Path, max_bytes: usize) -> io::Result
   read_bounded_str(open_file_nofollow(path, SafeOpenOptions::read_only())?, path, max_bytes)
 }
 
-async fn spawn_bounded<T: Send + 'static>(path: &Path, max_bytes: usize, f: fn(&Path, usize) -> io::Result<T>) -> io::Result<T> {
-  let p = path.to_path_buf();
-  tokio::task::spawn_blocking(move || f(&p, max_bytes)).await.map_err(io::Error::other)?
-}
-
-pub async fn read_bounded_bytes_async(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-  spawn_bounded(path, max_bytes, read_bounded_bytes).await
-}
-
 pub async fn read_bounded_string_async(path: &Path, max_bytes: usize) -> io::Result<String> {
-  spawn_bounded(path, max_bytes, read_bounded_string).await
+  let p = path.to_path_buf();
+  tokio::task::spawn_blocking(move || read_bounded_string(&p, max_bytes)).await.map_err(io::Error::other)?
 }
 
 fn inv_io(msg: impl Into<String>) -> io::Error {
@@ -218,7 +213,10 @@ pub fn create_dir_all_leaf_nofollow(path: &Path, mode: Option<u32>) -> io::Resul
   let (mut cur, mut missing) = (norm.as_path(), Vec::new());
   let dir = loop {
     match cur.components().next_back() {
-      Some(Component::Normal(name)) => (missing.push(name), cur = cur.parent().unwrap_or_else(|| Path::new(""))).0,
+      Some(Component::Normal(name)) => {
+        missing.push(name);
+        cur = cur.parent().unwrap_or_else(|| Path::new(""));
+      }
       Some(Component::CurDir) => cur = cur.parent().unwrap_or_else(|| Path::new("")),
       Some(Component::ParentDir) => return Err(inv_io(format!("parent traversal ('..') disallowed: {}", path.display()))),
       None | Some(Component::RootDir | Component::Prefix(_)) => break open(cur)?,

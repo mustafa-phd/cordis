@@ -19,6 +19,8 @@ impl WasmHmr {
         template_registry_unsubs: Mutex::new(HashMap::new()),
         #[cfg(feature = "template")]
         watch_fs: Mutex::new(None),
+        #[cfg(feature = "template")]
+        pending_template_tasks: Mutex::new(Vec::new()),
         debounce: Mutex::new(None),
       }),
     }
@@ -104,8 +106,14 @@ impl WasmHmr {
     self.with_entry(path.as_ref(), |e| Arc::clone(&e.manifest))
   }
   fn with_entry<R>(&self, p: &Path, f: impl FnOnce(&Entry) -> R) -> Option<R> {
-    let map = lock(&self.inner.plugins);
-    map.get(p).or_else(|| map.get(&Self::canon(p))).map(f)
+    if let Some(entry) = lock(&self.inner.plugins).get(p) {
+      return Some(f(entry));
+    }
+    let c = Self::canon(p);
+    if c == p {
+      return None;
+    }
+    lock(&self.inner.plugins).get(&c).map(f)
   }
   async fn find_async(&self, p: &Path) -> Option<(PathBuf, Entry)> {
     if let Some((k, v)) = lock(&self.inner.plugins).get_key_value(p) {
@@ -174,21 +182,15 @@ impl WasmHmr {
       let Ok(p) = url.to_file_path() else { return };
       let fname = p.file_name().and_then(|n| n.to_str());
       let ch = if let Some(stem) = fname.and_then(|f| f.strip_suffix(".sig").or_else(|| f.strip_suffix(".SIG"))).filter(|s| is_wasm_path(s)) {
-        Change::WasmSig(Self::canon(&p.with_file_name(stem)))
+        Change::WasmSig(p.with_file_name(stem))
       } else if let Some(wasm_name) = fname.and_then(Self::sidecar_manifest_wasm_name) {
-        Change::WasmManifest(Self::canon(&p.with_file_name(wasm_name)))
+        Change::WasmManifest(p.with_file_name(wasm_name))
       } else {
         let ps = p.to_string_lossy();
-        if !is_css_path(&ps) && !is_wasm_path(&ps) {
-          return;
-        }
-        let c = Self::canon(&p);
-        let cs = c.to_string_lossy();
-        if is_css_path(&cs) {
-          let rel = closure_root.as_deref().and_then(|r| c.strip_prefix(r).ok()).unwrap_or_else(|| c.file_name().map_or(c.as_path(), Path::new));
-          Change::Css(c.clone(), format!("/{}", rel.to_string_lossy().replace('\\', "/")))
-        } else if is_wasm_path(&cs) {
-          Change::Wasm(c)
+        if is_css_path(&ps) {
+          Change::Css(p, closure_root.clone())
+        } else if is_wasm_path(&ps) {
+          Change::Wasm(p)
         } else {
           return;
         }
@@ -400,14 +402,37 @@ impl WasmHmr {
           let _ = h.rescan_all_template_caches().await;
           h.publish_event(ReloadEvent::FullReload { reason: "watch queue overflow".into() });
         } else {
+          let mut css_events: Vec<(PathBuf, Option<Arc<Path>>)> = Vec::new();
           #[cfg(feature = "template")]
           let mut template_events: Vec<(PathBuf, cordis_fs::WatchEventKind)> = Vec::new();
           for ch in batch.items {
             match ch {
               Change::Wasm(p) | Change::WasmSig(p) | Change::WasmManifest(p) => _ = h.publish_event(h.reload_one(&p, true).await),
-              Change::Css(p, href) => _ = h.publish_event(ReloadEvent::CssUpdated { path: p.to_string_lossy().into_owned(), href, timestamp_ms: now_epoch_ms() }),
+              Change::Css(p, root) => css_events.push((p, root)),
               #[cfg(feature = "template")]
               Change::Template(p, kind) => template_events.push((p, kind)),
+            }
+          }
+          if !css_events.is_empty() {
+            let resolved = tokio::task::spawn_blocking(move || {
+              let mut seen = HashSet::with_capacity(css_events.len());
+              let mut out = Vec::with_capacity(css_events.len());
+              for (p, root) in css_events {
+                let c = Self::canon(&p);
+                let cs = c.to_string_lossy();
+                if !is_css_path(&cs) || !seen.insert(c.clone()) {
+                  continue;
+                }
+                let rel = root.as_deref().and_then(|r| c.strip_prefix(r).ok()).unwrap_or_else(|| c.file_name().map_or(c.as_path(), Path::new));
+                let href = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+                out.push((cs.into_owned(), href));
+              }
+              out
+            })
+            .await
+            .unwrap_or_default();
+            for (path, href) in resolved {
+              h.publish_event(ReloadEvent::CssUpdated { path, href, timestamp_ms: now_epoch_ms() });
             }
           }
           #[cfg(feature = "template")]

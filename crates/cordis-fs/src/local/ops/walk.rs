@@ -274,7 +274,9 @@ impl LocalWalkBackend {
     {
       use rustix::fs::{FileType, RawDir};
       use std::os::fd::AsFd as _;
-      self.dir_buf.is_empty().then(|| self.dir_buf.resize(32 * 1024, std::mem::MaybeUninit::uninit()));
+      if self.dir_buf.is_empty() {
+        self.dir_buf.resize(32 * 1024, std::mem::MaybeUninit::uninit());
+      }
       let mut rd = RawDir::new(dir.as_fd(), self.dir_buf.as_mut_slice());
       while let Some(raw) = rd.next() {
         let ent = raw.map_err(|e| map_e(io::Error::from(e)))?;
@@ -317,7 +319,9 @@ impl LocalWalkBackend {
     if !matches!(dir, LocalWalkDir::Root) {
       let target_len = depth.saturating_sub(1);
       self.dir_stack.truncate(target_len);
-      self.follow_symlinks.then(|| self.path_stack.truncate(target_len));
+      if self.follow_symlinks {
+        self.path_stack.truncate(target_len);
+      }
       let open_res = match dir {
         LocalWalkDir::Child(leaf) => {
           if let Err(e) = self.dir_stack.reopen_top(&self.root) {
@@ -384,7 +388,9 @@ impl WalkBackend for LocalWalkBackend {
         (opened, canon, entry)
       };
       let dev = same_fs.then(|| opened.dir_metadata().ok().and_then(|m| cap_to_stats(&m).dev)).flatten();
-      follow_symlinks.then(|| self.path_stack.push(root_rel.clone()));
+      if follow_symlinks {
+        self.path_stack.push(root_rel.clone());
+      }
       self.dir_stack.push_root(opened, root_rel);
       Ok(Some((LocalWalkDir::Root, dev, canon)))
     })())

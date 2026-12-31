@@ -1522,10 +1522,11 @@ crate::common::mt_test!(dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly, async 
   let (chg_tx, mut chg_rx) = tokio::sync::mpsc::channel::<()>(8);
   let out_name = out_wasm.file_name().unwrap().to_string_lossy().into_owned();
   let out_watcher = watch_fs
-    .watch_with(
+    .watch_async_with(
       out_url,
       cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&out_name)))), recursive: true },
     )
+    .await
     .unwrap();
   let out_unsub = out_watcher.on_change(move |_| {
     let _ = chg_tx.try_send(());
@@ -2623,6 +2624,7 @@ async fn template_hmr_dir_replacement_refreshes_modified_and_evicts_deleted_temp
   let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_secs(60), ..Default::default() });
   let watcher = hmr.watch_dir_async(&fs, Url::from_directory_path(&tpl_root).unwrap()).await.unwrap();
   hmr.bind_template_registry(&reg);
+  let _ = hmr.wait_watchers_ready().await;
 
   // Replace directory contents and trigger CreateDir, Any, and RemoveDir recovery events.
   for (kind, version, expect_drop) in [(cordis_fs::WatchEventKind::CreateDir, "v2", true), (cordis_fs::WatchEventKind::Any, "v3", false), (cordis_fs::WatchEventKind::RemoveDir, "v4", false)] {
@@ -2802,11 +2804,8 @@ crate::common::mt_test!(hmr_dynamically_registered_external_template_root_starts
   svc.register_template("page.cordis", "<p>ext-v1</p>").unwrap();
   let _reg_id = registry.register_with_root(Arc::clone(&svc), Some(ext_dir.path().to_path_buf()));
 
-  let watchers = hmr.active_watchers();
+  let watchers = hmr.wait_watchers_ready().await;
   assert!(watchers.len() >= 2, "expected WasmHmr to start a dedicated watcher for external template root, got {}", watchers.len());
-  for w in &watchers {
-    wait_watcher_ready(w).await;
-  }
 
   let mut rx = hmr.subscribe();
   wr(&page, "<p>ext-v2</p>");
@@ -2952,6 +2951,8 @@ async fn watch_dir_async_failure_leaves_no_stale_state_and_allows_retry() {
   let svc2 = Arc::new(TemplateService::with_config(TemplateConfig::default()));
   let _reg_id = registry.register_with_root(Arc::clone(&svc2), Some(dir.path().to_path_buf()));
 
+  let ready = hmr2.wait_watchers_ready().await;
+  assert_eq!(ready.len(), 1, "ensure_template_root_watched must not be blocked by failed watch_dir_async");
   assert_eq!(hmr2.active_watchers().len(), 1, "ensure_template_root_watched must not be blocked by failed watch_dir_async");
   assert_eq!(provider2.calls.load(Ordering::SeqCst), 1, "failed watch_dir_async must not persist failing watch_fs");
   hmr2.dispose();
@@ -3243,3 +3244,169 @@ crate::common::mt_test!(hmr_template_watcher_recovers_symlinked_and_later_create
 
   hmr.dispose();
 });
+
+#[cfg(feature = "hmr")]
+#[test]
+fn hmr_reload_response_postcard_wire_roundtrip_all_variants() {
+  let resp = HmrReloadResponse {
+    results: vec![
+      ReloadEvent::Connected { latest_seq: 42 },
+      ReloadEvent::FullReload { reason: "config changed".into() },
+      ReloadEvent::Reloaded { path: "/app/a.wasm".into(), plugin_name: "alpha".into(), replaced_fibers: 2 },
+      ReloadEvent::Failed {
+        path: "/app/b.wasm".into(),
+        error: ReloadError { phase: ReloadErrorPhase::SettleRollback, plugin_name: "beta".into(), path: "/app/b.wasm".into(), message: "boom".into(), fiber_ids: vec![7, 9] },
+      },
+      ReloadEvent::Skipped { path: "/app/c.wasm".into(), reason: "unchanged".into() },
+      ReloadEvent::Custom { event: "tpl:reload".into(), payload: "/index.cordis".into() },
+      ReloadEvent::CssUpdated { path: "/app/main.css".into(), href: "/main.css".into(), timestamp_ms: 9999 },
+    ],
+  };
+  let bytes = encode_postcard(&resp).expect("encode HmrReloadResponse");
+  // First byte is Vec length varint (7), second byte is first variant discriminant (0 = Connected).
+  assert_eq!(bytes[0], 7);
+  assert_eq!(bytes[1], 0);
+  let decoded: HmrReloadResponse = decode_postcard(&bytes).expect("decode HmrReloadResponse");
+  assert_eq!(decoded, resp);
+  assert_eq!(encode_postcard(&decoded).expect("re-encode"), bytes);
+}
+
+#[cfg(all(unix, feature = "hmr"))]
+crate::common::mt_test!(hmr_with_entry_non_canonical_and_symlink_reloads, async {
+  let dir = TestProject::new("hmr-canon-offload");
+  let real_dir = dir.create_dir("real");
+  let watch_dir = dir.create_dir("watched");
+
+  // 1. with_entry non-canonical lookups (symlink + dot segment + missing path).
+  let real_wasm = real_dir.join("alpha.wasm");
+  let man_v1 = WasmPluginManifest::new("alpha");
+  write_wasm_atomic(&real_wasm, &v_bytes("1.0.0", 1, b"init"));
+  let link_wasm = watch_dir.join("alpha.wasm");
+  symlink(&real_wasm, &link_wasm).unwrap();
+
+  let (ctx, loader, (fs, _m)) = (Context::new(), test_loader(), dir.local_fs());
+  let obs = WasmPluginObserver::new();
+  let comp = load_comp(&loader, &real_wasm, &man_v1, Some(obs.clone())).await;
+  mount_comp(&ctx, comp.clone()).await;
+
+  let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(25), ..Default::default() });
+  let canon_key = hmr.register(&real_wasm, comp, man_v1.clone(), Some(obs)).unwrap();
+
+  let dot_wasm = real_dir.join(".").join("alpha.wasm");
+  for lookup in [&canon_key, &link_wasm, &dot_wasm] {
+    assert!(hmr.get_component(lookup).is_some(), "get_component failed for {}", lookup.display());
+    assert_eq!(hmr.component_generation(lookup), Some(1), "generation failed for {}", lookup.display());
+    assert_eq!(hmr.manifest(lookup).as_deref(), Some(&man_v1), "manifest failed for {}", lookup.display());
+    assert!(hmr.latest_observer(lookup).is_some(), "observer failed for {}", lookup.display());
+  }
+  assert!(hmr.get_component(real_dir.join("missing.wasm")).is_none());
+
+  // 2. Watch watched/ dir containing symlinked .wasm, .wasm.sig, manifest .postcard, and .css files.
+  let mut rx = hmr.subscribe();
+  let _w = hmr.watch_dir_async(&fs, Url::from_directory_path(&watch_dir).unwrap()).await.unwrap();
+
+  // 2a. Symlinked .wasm update triggers Reloaded.
+  write_wasm_atomic(&real_wasm, &v_bytes("1.0.1", 2, b"init"));
+  let tmp_link = watch_dir.join("alpha.wasm.new");
+  symlink(&real_wasm, &tmp_link).unwrap();
+  std::fs::rename(&tmp_link, &link_wasm).unwrap();
+  let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Reloaded { .. })).await;
+  assert!(matches!(ev, ReloadEvent::Reloaded { ref plugin_name, replaced_fibers: 1, .. } if plugin_name == "alpha"), "got: {ev:?}");
+  assert_eq!(hmr.component_generation(&link_wasm), Some(2));
+
+  // 2b. Symlinked manifest .postcard update triggers reload (manifest name changes to alpha-v2).
+  let real_manifest = real_dir.join("alpha.wasm.postcard");
+  let man_v2 = WasmPluginManifest::new("alpha-v2");
+  wr(&real_manifest, encode_postcard(&man_v2).unwrap());
+  let link_manifest = watch_dir.join("alpha.wasm.postcard");
+  symlink(&real_manifest, &link_manifest).unwrap();
+  let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Reloaded { plugin_name, .. } if plugin_name == "alpha-v2")).await;
+  assert!(matches!(ev, ReloadEvent::Reloaded { ref plugin_name, .. } if plugin_name == "alpha-v2"), "got: {ev:?}");
+
+  // 2c. Symlinked .wasm.sig update triggers reload attempt (strict loader verifies signature).
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let strict = strict_wasm_loader(&[kp.public_key()]);
+  let signed_real = real_dir.join("signed.wasm");
+  let signed_man = WasmPluginManifest::new("signed");
+  let _ = write_signed_wasm(&kp, &signed_real, &v_bytes("1.0.0", 1, b"init"), Some("signed"));
+  let signed_comp = load_comp(&strict, &signed_real, &signed_man, None).await;
+  mount_comp(&ctx, signed_comp.clone()).await;
+  let strict_hmr = WasmHmr::new(ctx.clone(), strict, HmrConfig { debounce: Duration::from_millis(25), ..Default::default() });
+  strict_hmr.register(&signed_real, signed_comp, signed_man, None).unwrap();
+  let mut strict_rx = strict_hmr.subscribe();
+  let _sw = strict_hmr.watch_dir_async(&fs, Url::from_directory_path(&watch_dir).unwrap()).await.unwrap();
+  let link_signed_wasm = watch_dir.join("signed.wasm");
+  symlink(&signed_real, &link_signed_wasm).unwrap();
+  let _ = next_hmr_event(&mut strict_rx, |e| matches!(e, ReloadEvent::Skipped { .. } | ReloadEvent::Reloaded { .. })).await;
+  // Re-sign v2 and expose updated .wasm.sig via symlink in watched/.
+  let _ = write_signed_wasm(&kp, &signed_real, &v_bytes("2.0.0", 2, b"init"), Some("signed"));
+  let real_sig = real_dir.join("signed.wasm.sig");
+  let link_sig = watch_dir.join("signed.wasm.sig");
+  symlink(&real_sig, &link_sig).unwrap();
+  let sig_ev = next_hmr_event(&mut strict_rx, |e| matches!(e, ReloadEvent::Reloaded { .. })).await;
+  assert!(matches!(sig_ev, ReloadEvent::Reloaded { ref plugin_name, .. } if plugin_name == "signed"), "got: {sig_ev:?}");
+  strict_hmr.dispose();
+
+  // 2d. Symlinked .css -> non-CSS is dropped, and symlinked .css -> real .css emits CssUpdated with canonical path.
+  let non_css = real_dir.join("note.txt");
+  wr(&non_css, "plain text");
+  let bad_css_link = watch_dir.join("fake.css");
+  symlink(&non_css, &bad_css_link).unwrap();
+
+  let real_css = watch_dir.join("theme.css");
+  wr(&real_css, "body { color: red; }");
+  let alias_css = watch_dir.join("theme-alias.css");
+  symlink(&real_css, &alias_css).unwrap();
+  let canon_css = std::fs::canonicalize(&real_css).unwrap().to_string_lossy().into_owned();
+
+  let css_ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::CssUpdated { .. })).await;
+  assert!(
+    matches!(css_ev, ReloadEvent::CssUpdated { ref path, ref href, .. } if path == &canon_css && href == "/theme.css"),
+    "expected canonical theme.css update (and fake.css dropped), got: {css_ev:?}"
+  );
+
+  // Ensure no CssUpdated event was emitted for note.txt / fake.css.
+  let stray = tokio::time::timeout(Duration::from_millis(120), async {
+    while let Ok(env) = rx.recv().await {
+      if let ReloadEvent::CssUpdated { path, .. } = env.event
+        && (path.ends_with("note.txt") || path.ends_with("fake.css"))
+      {
+        return Some(path);
+      }
+    }
+    None
+  })
+  .await
+  .unwrap_or(None);
+  assert!(stray.is_none(), "symlinked .css pointing to non-CSS must be dropped, got: {stray:?}");
+
+  hmr.dispose();
+});
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+#[test]
+fn hmr_template_cache_registration_sync_fallback_without_tokio_runtime() {
+  let dir = TestProject::new("hmr-tpl-sync-fallback");
+  let tpl_root = dir.create_dir("tpls");
+  wr(tpl_root.join("index.cordis"), "<p>sync-v1</p>");
+
+  let (ctx, loader) = (Context::new(), test_loader());
+  let hmr = WasmHmr::new(ctx, loader, HmrConfig::default());
+  let reg = TemplateServiceRegistry::new();
+  hmr.bind_template_registry(&reg);
+
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  svc.register_template("index.cordis", "<p>sync-v1</p>").unwrap();
+  let _id = reg.register_with_root(Arc::clone(&svc), Some(tpl_root.clone()));
+
+  // Without an active Tokio runtime, sync fallback completes without panicking and without spawning watchers.
+  assert!(hmr.active_watchers().is_empty());
+
+  // Entering a runtime afterwards and rescanning picks up disk edits via the tracked cache.
+  wr(tpl_root.join("index.cordis"), "<p>sync-v2</p>");
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  let errs = rt.block_on(hmr.rescan_all_template_caches());
+  assert!(errs.is_empty(), "unexpected rescan errors: {errs:?}");
+  assert_eq!(tpl_html(&svc, "index.cordis"), "<p>sync-v2</p>");
+  hmr.dispose();
+}
