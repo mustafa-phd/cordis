@@ -253,13 +253,13 @@ pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8], mode: u32, label: &
   drop(gf);
   if !force {
     match guard.commit(leaf, true) {
-      Ok(()) => return sync_dir(guard.parent()).map_err(|e| format!("sync parent dir for {label}: {e}")),
+      Ok(()) => {}
       Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(format!("refusing to overwrite existing {label} {} without --force", path.display())),
-      Err(e) if e.kind() != ErrorKind::Unsupported => return Err(format!("replace {label}: {e}")),
-      Err(_) => {}
+      Err(e) => return Err(format!("replace {label}: {e}")),
     }
+  } else {
+    check_target(guard.parent())?;
+    guard.commit(leaf, false).map_err(|e| format!("replace {label}: {e}"))?;
   }
-  check_target(guard.parent())?;
-  guard.commit(leaf, false).map_err(|e| format!("replace {label}: {e}"))?;
   sync_dir(guard.parent()).map_err(|e| format!("sync parent dir for {label}: {e}"))
 }
