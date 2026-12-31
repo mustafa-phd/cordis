@@ -262,10 +262,12 @@ impl Exporter for NoopExporter {
   fn config(&self) -> ExporterConfig {
     self.0.clone()
   }
-  fn export(&self, _: &Message) -> Result<(), String> {
+  fn export(&self, msg: &Message) -> Result<(), String> {
+    std::hint::black_box(msg.sn);
     Ok(())
   }
-  fn export_shared(&self, _: &Arc<Message>) -> Result<(), String> {
+  fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
+    std::hint::black_box(msg.sn);
     Ok(())
   }
 }
@@ -338,5 +340,13 @@ pub(crate) fn base_wire_map() -> RawMessageWireMap {
     line: None,
     thread_id: None,
     thread_name: None,
+  }
+}
+
+pub(crate) fn value_depth(v: &LogValue) -> usize {
+  match v {
+    LogValue::Array(items) => 1 + items.iter().map(value_depth).max().unwrap_or(0),
+    LogValue::Object(map) => 1 + map.values().map(value_depth).max().unwrap_or(0),
+    _ => 0,
   }
 }

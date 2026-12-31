@@ -64,8 +64,8 @@ const fn max_non_off(a: u8, b: u8) -> u8 {
   }
 }
 
-pub(super) const CAPTURE_THREAD_ID: u8 = 1 << 0;
-pub(super) const CAPTURE_THREAD_NAME: u8 = 1 << 1;
+const CAPTURE_THREAD_ID: u8 = 1 << 0;
+const CAPTURE_THREAD_NAME: u8 = 1 << 1;
 
 pub(super) fn compute_capture_thread(exporters: &[Entry]) -> u8 {
   exporters.iter().fold(0u8, |mask, e| mask | if e.config.thread_ids { CAPTURE_THREAD_ID } else { 0 } | if e.config.thread_names { CAPTURE_THREAD_NAME } else { 0 })

@@ -47,7 +47,7 @@ fn rfind_colon_prefix(nb: &[u8], mut p: usize) -> Option<usize> {
   None
 }
 #[derive(Debug, Clone)]
-pub(crate) struct PrefixMap {
+struct PrefixMap {
   entries: HashMap<Box<str>, u8, FxBuildHasher>,
   min_len: usize,
   max_len: usize,
@@ -81,7 +81,7 @@ impl PrefixMap {
     }
   }
   #[inline]
-  pub(crate) fn lookup_prefix(&self, name: &str) -> Option<u8> {
+  fn lookup_prefix(&self, name: &str) -> Option<u8> {
     let (nb, nlen) = (name.as_bytes(), name.len());
     if nlen < self.min_len || (nlen > 0 && !if nb[0] < 128 { (self.first_mask & (1u128 << nb[0])) != 0 } else { self.has_non_ascii }) {
       return None;

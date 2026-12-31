@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(not(target_arch = "wasm32"))]
 
+#[allow(dead_code)]
+#[path = "suite/common.rs"]
+mod common;
 #[path = "../../../tests/common_bench.rs"]
 mod common_bench;
 #[path = "../../../tests/common_temp_dir.rs"]
@@ -15,6 +18,7 @@ use std::sync::{Arc, Barrier};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
+use common::NoopExporter;
 use common_bench::bench_median_auto as bench_median;
 use common_temp_dir::TempDir;
 use cordis_logger::{
@@ -24,21 +28,6 @@ use cordis_logger::{
 
 fn bench(name: &str, iters: u32, f: impl FnMut()) {
   let _ = bench_median(name, 7, iters, f);
-}
-
-struct NoopExporter(ExporterConfig);
-impl Exporter for NoopExporter {
-  fn config(&self) -> ExporterConfig {
-    self.0.clone()
-  }
-  fn export(&self, msg: &Message) -> Result<(), String> {
-    black_box(msg.sn);
-    Ok(())
-  }
-  fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
-    black_box(msg.sn);
-    Ok(())
-  }
 }
 
 fn ascii_msg() -> Arc<Message> {
