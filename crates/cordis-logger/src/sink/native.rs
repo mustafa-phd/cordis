@@ -199,20 +199,27 @@ impl SharedQueue {
     self.not_full.notify_all();
   }
 }
-struct SendCtx<'a>(BackpressureMode, &'a AtomicU64, &'a Arc<ErrorSlot>, u8, Option<&'a AtomicU8>, bool);
+struct SendCtx<'a> {
+  mode: BackpressureMode,
+  dropped: &'a AtomicU64,
+  last_error: &'a Arc<ErrorSlot>,
+  err_base: u8,
+  state: Option<&'a AtomicU8>,
+  is_shared: bool,
+}
 impl SendCtx<'_> {
   fn is_closed(&self, q: &SharedQueue) -> bool {
-    q.closed.load(Ordering::Acquire) || self.4.is_some_and(|c| (c.load(Ordering::Acquire) & STATE_CLOSED) != 0)
+    q.closed.load(Ordering::Acquire) || self.state.is_some_and(|c| (c.load(Ordering::Acquire) & STATE_CLOSED) != 0)
   }
   #[cold]
   fn fail(&self, disc: bool) -> Result<(), String> {
-    let idx = usize::from(self.3) + usize::from(disc);
-    self.2.bump_odd((idx + 1) as u8);
+    let idx = usize::from(self.err_base) + usize::from(disc);
+    self.last_error.bump_odd((idx + 1) as u8);
     Err(STATIC_ERRS[idx].to_owned())
   }
   #[cold]
   fn drop_lossy(&self) -> Result<(), String> {
-    self.1.fetch_add(1, Ordering::Relaxed);
+    self.dropped.fetch_add(1, Ordering::Relaxed);
     self.fail(false)
   }
 }
@@ -435,12 +442,12 @@ impl WorkerHandle {
       return ctx.fail(true);
     }
     let shard_idx = producer_shard_idx();
-    if ctx.0 == BackpressureMode::Lossy && !self.q.has_budget(shard_idx) {
+    if ctx.mode == BackpressureMode::Lossy && !self.q.has_budget(shard_idx) {
       return ctx.drop_lossy();
     }
     with_encoded_record(opts, msg, |bytes| {
-      let (err_gen, len, ts) = ((ctx.2.state.0.load(Ordering::Relaxed) >> 32) as u32, bytes.len(), msg.ts);
-      let (charged, block) = ((len as u64).min(BYTES_MASK), ctx.0 == BackpressureMode::Block);
+      let (err_gen, len, ts) = ((ctx.last_error.state.0.load(Ordering::Relaxed) >> 32) as u32, bytes.len(), msg.ts);
+      let (charged, block) = ((len as u64).min(BYTES_MASK), ctx.mode == BackpressureMode::Block);
       if charged > self.q.max_bytes {
         return ctx.drop_lossy();
       }
@@ -489,10 +496,10 @@ impl WorkerHandle {
         } else {
           Payload::Owned(Box::from(bytes))
         };
-        let tag = Arc::as_ptr(ctx.2) as usize;
-        let slot = (ctx.5 && (was_empty || s.last_tag != tag)).then(|| {
+        let tag = Arc::as_ptr(ctx.last_error) as usize;
+        let slot = (ctx.is_shared && (was_empty || s.last_tag != tag)).then(|| {
           s.last_tag = tag;
-          Arc::clone(ctx.2)
+          Arc::clone(ctx.last_error)
         });
         s.queue.push(QueuedRecord { payload, ts, is_stderr, err_gen, slot });
         s.queued_bytes = s.queued_bytes.saturating_add(charged);
@@ -507,7 +514,7 @@ impl WorkerHandle {
       }
       Ok(())
     })
-    .inspect_err(|err| ctx.2.set_err(err.clone()))?
+    .inspect_err(|err| ctx.last_error.set_err(err.clone()))?
   }
   fn sync(&self, close: bool) {
     let rx = {
@@ -583,7 +590,7 @@ impl ConsoleBackend {
   pub(super) fn send(&self, msg: &Arc<Message>, opts: FormatOptions, mode: BackpressureMode, is_stderr: bool, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
     let (res, ctx) = match self {
       Self::Shared { state, dropped } => {
-        let ctx = SendCtx(mode, &dropped.0, last_error, 0, Some(state), true);
+        let ctx = SendCtx { mode, dropped: &dropped.0, last_error, err_base: 0, state: Some(state), is_shared: true };
         let st = state.load(Ordering::Acquire);
         if (st & STATE_CLOSED) != 0 || (st != STATE_WROTE && (state.fetch_or(STATE_WROTE, Ordering::AcqRel) & STATE_CLOSED) != 0) {
           return ctx.fail(true);
@@ -591,7 +598,7 @@ impl ConsoleBackend {
         (&*STDIO_WORKER, ctx)
       }
       Self::Lazy(w) => {
-        let ctx = SendCtx(mode, &w.dropped, last_error, w.err_base, None, false);
+        let ctx = SendCtx { mode, dropped: &w.dropped, last_error, err_base: w.err_base, state: None, is_shared: false };
         let res = w.worker.get_or_init(|| {
           let (name, cap, max_bytes, sink) = lock(&w.init).take().ok_or_else(|| STATIC_ERRS[usize::from(w.err_base) + 1].to_owned())?;
           WorkerHandle::spawn(name, cap, max_bytes, sink)
@@ -602,7 +609,7 @@ impl ConsoleBackend {
     res
       .as_ref()
       .map_err(|err| {
-        ctx.2.set_err(err.clone());
+        ctx.last_error.set_err(err.clone());
         err.clone()
       })?
       .enqueue(msg, opts, is_stderr, &ctx)
