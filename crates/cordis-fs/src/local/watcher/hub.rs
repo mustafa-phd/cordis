@@ -342,8 +342,12 @@ impl HubWorker {
           break;
         }
       }
-      let mut first = if self.os_watches.has_pending_unwatch() || !self.seeding_ids.is_empty() {
-        if self.os_watches.has_pending_unwatch() {
+      let mut stepped_watch = false;
+      let mut first = if self.os_watches.has_pending_watch() || self.os_watches.has_pending_unwatch() || !self.seeding_ids.is_empty() {
+        if self.os_watches.has_pending_watch() {
+          self.os_watches.step_watch(WATCH_SLICE_DIRS);
+          stepped_watch = true;
+        } else if self.os_watches.has_pending_unwatch() {
           self.os_watches.step_unwatch(PRUNE_SLICE_DIRS);
         } else {
           self.step_seeding();
@@ -373,6 +377,7 @@ impl HubWorker {
       self.drain_control();
       let batch_now = Instant::now();
       self.batch_gen = self.batch_gen.wrapping_add(1);
+      self.os_watches.reset_watch_budget(if stepped_watch { 0 } else { WATCH_SLICE_DIRS });
       for _ in 0..256 {
         let Some(res) = first.take().or_else(|| match rx.try_recv() {
           Ok(HubMsg::Ev(r)) => Some(r),
@@ -386,6 +391,7 @@ impl HubWorker {
         }
         self.handle(res, batch_now);
       }
+      self.os_watches.flush_wd_map();
       if !self.shutdown.load(Ordering::Acquire) {
         self.flush_due(Instant::now());
       }

@@ -1062,3 +1062,93 @@ async fn unconfined_policy_watcher_caches_dirs_and_preserves_symlink_and_rename_
   #[cfg(target_os = "linux")]
   wait_for_watcher_threads(0).await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_pending_watch_slices_cover_burst_nested_dirs_and_create_delete_races() {
+  let _test_guard = watch_hub_lock().write().await;
+  wait_for_watcher_threads(0).await;
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-hub-pending-watch-burst");
+  dir.create_dir("root");
+  let root_url = dir_url(&dir, "root/");
+  let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true }).await;
+  let baseline_wd = count_inotify_watches();
+
+  // 1. Create a nested burst of 80 directories (> WATCH_SLICE_DIRS) so multiple watch slices execute.
+  for a in 0..4usize {
+    for b in 0..4usize {
+      for c in 0..5usize {
+        dir.create_dir(format!("root/burst/a{a}/b{b}/c{c}"));
+      }
+    }
+  }
+  crate::common::wait_until("burst nested inotify watches", || async { count_inotify_watches() >= baseline_wd + 80 }).await;
+
+  dir.write_file("root/burst/a0/b0/c0/first.txt", "1");
+  dir.write_file("root/burst/a3/b3/c4/last.txt", "2");
+  wh.expect(WatchEventKind::Create, "/root/burst/a0/b0/c0/first.txt").await;
+  wh.expect(WatchEventKind::Create, "/root/burst/a3/b3/c4/last.txt").await;
+
+  // 2. Rapid create-then-delete race while pending_watch is draining.
+  for i in 0..64usize {
+    dir.create_dir(format!("root/ephemeral/d{i:02}/leaf"));
+  }
+  std::fs::remove_dir_all(dir.join("root/ephemeral")).unwrap();
+  dir.create_dir("root/survivor");
+  wh.expect(WatchEventKind::CreateDir, "/root/survivor/").await;
+  dir.create_dir("root/survivor/deep");
+  wh.expect(WatchEventKind::CreateDir, "/root/survivor/deep/").await;
+  dir.write_file("root/survivor/deep/ok.txt", "alive");
+  wh.expect(WatchEventKind::Create, "/root/survivor/deep/ok.txt").await;
+
+  wh.dispose();
+  wait_for_watcher_threads(0).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_pending_watch_slices_rewatch_renamed_subtrees_and_shutdown_cleanly() {
+  let _test_guard = watch_hub_lock().write().await;
+  wait_for_watcher_threads(0).await;
+  let initial_wd = count_inotify_watches();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-hub-pending-watch-rename");
+  dir.create_dir("root");
+  dir.create_dir("staging/moved_in");
+  for a in 0..4usize {
+    for b in 0..8usize {
+      dir.create_dir(format!("staging/moved_in/a{a}/b{b}"));
+    }
+  }
+  let root_url = dir_url(&dir, "root/");
+  let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true }).await;
+  let base_wd = count_inotify_watches();
+
+  // 1. Move a 37-dir subtree into watched root (MOVED_TO) and verify deep watch coverage across slices.
+  std::fs::rename(dir.join("staging/moved_in"), dir.join("root/moved_in")).unwrap();
+  crate::common::wait_until("moved_in subtree watched", || async { count_inotify_watches() >= base_wd + 36 }).await;
+  dir.write_file("root/moved_in/a3/b7/inside.txt", "in");
+  wh.expect(WatchEventKind::Create, "/root/moved_in/a3/b7/inside.txt").await;
+
+  // 2. Rename the subtree internally (MOVED_FROM + MOVED_TO) and verify re-watching at destination.
+  std::fs::rename(dir.join("root/moved_in"), dir.join("root/renamed_dst")).unwrap();
+  crate::common::wait_until("renamed_dst subtree watched", || async { count_inotify_watches() >= base_wd + 36 }).await;
+  dir.write_file("root/renamed_dst/a0/b0/after_rename.txt", "ok");
+  wh.expect(WatchEventKind::Create, "/root/renamed_dst/a0/b0/after_rename.txt").await;
+
+  // 3. Inject a large 120-dir subtree and immediately dispose the watcher while pending_watch is draining.
+  dir.create_dir("staging/shutdown_tree");
+  for i in 0..120usize {
+    dir.create_dir(format!("staging/shutdown_tree/s{i:03}"));
+  }
+  std::fs::rename(dir.join("staging/shutdown_tree"), dir.join("root/shutdown_tree")).unwrap();
+  wh.dispose();
+
+  wait_for_watcher_threads(0).await;
+  assert_eq!(count_inotify_watches(), initial_wd, "hub shutdown with pending watch slices leaked inotify watches");
+}

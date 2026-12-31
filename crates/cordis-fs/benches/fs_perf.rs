@@ -552,3 +552,243 @@ fn bench_watch_hub_prune_and_unconfined_policy() {
 
   let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-fs --bench fs_perf bench_linux_inotify_reader_burst_10k -- --ignored --nocapture --test-threads=1"]
+fn bench_linux_inotify_reader_burst_10k() {
+  use cordis_fs::{WatchEventKind, WatchFilter, WatchOptions};
+  use std::io::Write;
+  use std::time::Duration;
+  use tokio::sync::{mpsc, oneshot};
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+  let base = PathBuf::from(format!("/tmp/cordis-fs-burst10k-bench-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&base);
+  let watch_dir = base.join("watched");
+  let mut files = Vec::with_capacity(8);
+  for s in 0..8 {
+    let dir = watch_dir.join(format!("s{s}"));
+    std::fs::create_dir_all(&dir).expect("mkdir sub");
+    let p = dir.join("hot.txt");
+    std::fs::write(&p, b"0").expect("init hot file");
+    files.push(std::fs::OpenOptions::new().write(true).open(&p).expect("open hot file"));
+  }
+  let sentinel = watch_dir.join("s0/sentinel.txt");
+  std::fs::write(&sentinel, b"0").expect("init sentinel");
+  let mut sentinel_file = std::fs::OpenOptions::new().write(true).open(&sentinel).expect("open sentinel");
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).expect("mount");
+  let root_url = Url::from_directory_path(&watch_dir).unwrap();
+
+  let w = fs.watch_with(&root_url, WatchOptions { debounce_ms: Some(0), filter: Some(WatchFilter::Patterns(vec!["s0/sentinel.txt".into()])), recursive: true }).expect("watch");
+  rt.block_on(async {
+    if !w.is_ready() {
+      let (tx, rx) = oneshot::channel();
+      let tx = std::sync::Mutex::new(Some(tx));
+      let _u = w.on_ready(move || {
+        if let Some(t) = tx.lock().unwrap().take() {
+          let _ = t.send(());
+        }
+      });
+      if !w.is_ready() {
+        tokio::time::timeout(Duration::from_secs(10), rx).await.expect("ready timeout").unwrap();
+      }
+    }
+  });
+
+  // Separate directory tree for concurrent watch-table updates (exercises reader vs watch-table contention).
+  let churn_dir = base.join("churn");
+  std::fs::create_dir_all(&churn_dir).expect("mkdir churn");
+  let churn_url = Url::from_directory_path(&churn_dir).unwrap();
+  let churn_w = fs.watch_with(&churn_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).expect("churn watch");
+  rt.block_on(async {
+    if !churn_w.is_ready() {
+      let (tx, rx) = oneshot::channel();
+      let tx = std::sync::Mutex::new(Some(tx));
+      let _u = churn_w.on_ready(move || {
+        if let Some(t) = tx.lock().unwrap().take() {
+          let _ = t.send(());
+        }
+      });
+      if !churn_w.is_ready() {
+        tokio::time::timeout(Duration::from_secs(10), rx).await.expect("churn ready timeout").unwrap();
+      }
+    }
+  });
+  let churn_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let churn_stop_bg = Arc::clone(&churn_stop);
+  let churn_dir_bg = churn_dir.clone();
+  let churn_thread = std::thread::spawn(move || {
+    let mut seq = 0usize;
+    while !churn_stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+      let d = churn_dir_bg.join(format!("c_{}", seq % 32));
+      let _ = std::fs::create_dir(&d);
+      let _ = std::fs::remove_dir(&d);
+      seq = seq.wrapping_add(1);
+    }
+  });
+
+  let (tx, mut rx) = mpsc::unbounded_channel();
+  let _unsub = w.on_event(move |ev| {
+    if ev.kind == WatchEventKind::Modify && ev.url.as_str().ends_with("/sentinel.txt") {
+      let _ = tx.send(true);
+    } else if ev.kind == WatchEventKind::Any {
+      let _ = tx.send(false);
+    }
+  });
+
+  let mut samples_ms = Vec::with_capacity(9);
+  let mut overflows = 0usize;
+  for iter in 0..10usize {
+    let t0 = Instant::now();
+    // 10 chunks of 1,000 IN_MODIFY writes + 1 sentinel sync = 10,000+ kernel events read and dispatched in FIFO order.
+    for _chunk in 0..10usize {
+      for i in 0..1_000usize {
+        files[i % 8].write_all(b"x").expect("write burst");
+      }
+      sentinel_file.write_all(b"s").expect("write sentinel");
+      rt.block_on(async {
+        loop {
+          let is_sentinel = tokio::time::timeout(Duration::from_secs(15), rx.recv()).await.expect("burst timeout").expect("burst closed");
+          if is_sentinel {
+            break;
+          }
+          overflows += 1;
+        }
+      });
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if iter > 0 {
+      samples_ms.push(elapsed_ms);
+    }
+  }
+  churn_stop.store(true, std::sync::atomic::Ordering::Release);
+  churn_thread.join().expect("churn join");
+  churn_w.dispose();
+  w.dispose();
+  samples_ms.sort_by(f64::total_cmp);
+  let median_ms = samples_ms[samples_ms.len() / 2];
+  let min_ms = samples_ms[0];
+  let ev_per_sec = 10_000.0 / (median_ms / 1000.0);
+  println!("linux_reader_burst_10k_ms: median={median_ms:.3} min={min_ms:.3} events_per_sec={ev_per_sec:.0} overflows={overflows}");
+
+  let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-fs --bench fs_perf bench_linux_sibling_latency_under_500_dir_subtree -- --ignored --nocapture --test-threads=1"]
+fn bench_linux_sibling_latency_under_500_dir_subtree() {
+  use cordis_fs::{WatchEventKind, WatchOptions};
+  use std::time::Duration;
+  use tokio::sync::{mpsc, oneshot};
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+  let base = PathBuf::from(format!("/tmp/cordis-fs-siblat-bench-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&base);
+  let tree_dir = base.join("tree");
+  let sibling_dir = base.join("sibling");
+  let staging_dir = base.join("staging");
+  std::fs::create_dir_all(&tree_dir).expect("mkdir tree");
+  std::fs::create_dir_all(&sibling_dir).expect("mkdir sibling");
+  std::fs::create_dir_all(&staging_dir).expect("mkdir staging");
+
+  // Pre-build 6 nested 505-dir subtrees (5 x 10 x 9 + 55) in staging to inject cleanly without cleanup noise.
+  for iter in 0..6usize {
+    let sub_root = staging_dir.join(format!("run_{iter}"));
+    std::fs::create_dir_all(&sub_root).expect("mkdir sub_root");
+    for a in 0..5 {
+      let da = sub_root.join(format!("a{a}"));
+      std::fs::create_dir(&da).expect("mkdir da");
+      for b in 0..10 {
+        let db = da.join(format!("b{b}"));
+        std::fs::create_dir(&db).expect("mkdir db");
+        for c in 0..9 {
+          std::fs::create_dir(db.join(format!("c{c}"))).expect("mkdir dc");
+        }
+      }
+    }
+  }
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).expect("mount");
+  let tree_url = Url::from_directory_path(&tree_dir).unwrap();
+  let sibling_url = Url::from_directory_path(&sibling_dir).unwrap();
+
+  let start_ready = |url: &Url, recursive: bool| {
+    let w = fs.watch_with(url, WatchOptions { debounce_ms: Some(0), filter: None, recursive }).expect("watch");
+    rt.block_on(async {
+      if !w.is_ready() {
+        let (tx, rx) = oneshot::channel();
+        let tx = std::sync::Mutex::new(Some(tx));
+        let _u = w.on_ready(move || {
+          if let Some(t) = tx.lock().unwrap().take() {
+            let _ = t.send(());
+          }
+        });
+        if !w.is_ready() {
+          tokio::time::timeout(Duration::from_secs(10), rx).await.expect("ready timeout").unwrap();
+        }
+      }
+    });
+    w
+  };
+
+  let tree_w = start_ready(&tree_url, true);
+  let sib_w = start_ready(&sibling_url, false);
+
+  let overflows = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let ov_tree = Arc::clone(&overflows);
+  let _ut = tree_w.on_event(move |ev| {
+    if ev.kind == WatchEventKind::Any {
+      ov_tree.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+  });
+  let (sib_tx, mut sib_rx) = mpsc::unbounded_channel();
+  let ov_sib = Arc::clone(&overflows);
+  let _us = sib_w.on_event(move |ev| {
+    if ev.kind == WatchEventKind::Any {
+      ov_sib.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else if ev.kind == WatchEventKind::Create && ev.is_file() {
+      let _ = sib_tx.send(ev.url);
+    }
+  });
+
+  let mut all_lat_us = Vec::new();
+  for iter in 0..6usize {
+    // Inject a 505-directory nested subtree into the recursive watch and immediately probe the sibling watcher.
+    std::fs::rename(staging_dir.join(format!("run_{iter}")), tree_dir.join(format!("run_{iter}"))).expect("rename subtree");
+    for probe_idx in 0..40usize {
+      let name = format!("p_{iter}_{probe_idx:04}.txt");
+      let probe_path = sibling_dir.join(&name);
+      let t0 = Instant::now();
+      std::fs::write(&probe_path, b"p").expect("write probe");
+      rt.block_on(async {
+        loop {
+          let url = tokio::time::timeout(Duration::from_secs(10), sib_rx.recv()).await.expect("probe timeout").expect("probe closed");
+          if url.as_str().ends_with(&name) {
+            break;
+          }
+        }
+      });
+      let lat_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+      if iter > 0 {
+        all_lat_us.push(lat_us);
+      }
+    }
+  }
+
+  all_lat_us.sort_by(f64::total_cmp);
+  let n = all_lat_us.len();
+  let median_us = all_lat_us[n / 2];
+  let p99_us = all_lat_us[(n * 99) / 100];
+  let max_us = all_lat_us[n - 1];
+  let ov = overflows.load(std::sync::atomic::Ordering::Relaxed);
+  println!("linux_sibling_latency_500dir_us: samples={n} median={median_us:.1} p99={p99_us:.1} max={max_us:.1} overflows={ov}");
+
+  sib_w.dispose();
+  tree_w.dispose();
+  let _ = std::fs::remove_dir_all(&base);
+}
