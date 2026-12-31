@@ -277,7 +277,7 @@ pub(super) async fn execute_fetch(
     if init.proxy.is_none()
       && let Some(addrs) = resolved_pinned.as_ref().filter(|v| v.len() > 1)
     {
-      let warm = (!no_ka).then(|| env.authority_targets.borrow().warm_addr(auth_key, addrs)).flatten();
+      let warm = (!no_ka).then(|| env.authority_targets.borrow().warm_addr(&auth_key, addrs)).flatten();
       if let Some(warm_addr) = warm {
         let mut reordered = Vec::with_capacity(addrs.len());
         reordered.push(warm_addr);
@@ -320,11 +320,11 @@ pub(super) async fn execute_fetch(
     for idx in 0..addr_count {
       let (attempt_to, addr, is_last) = (remaining_to()?, resolved_pinned.as_ref().map(|v| v[idx]), idx + 1 == addr_count);
       winning_addr = addr;
-      let isolation = if no_ka { None } else { env.authority_targets.borrow_mut().resolve(auth_key, addr, ka_lifetime) };
+      let isolation = if no_ka { None } else { env.authority_targets.borrow_mut().resolve(&auth_key, addr, ka_lifetime) };
       let pool_key = shared_pool_key.with_isolation(isolation);
       let (client, tls_store) = match &pending_req_trailers {
-        Some(slot) => build_dedicated_client(&env, &init, pool_key, &tls, Rc::clone(slot)),
-        None => get_or_build_client(&env, &init, pool_key, &tls),
+        Some(slot) => build_dedicated_client(&env, &init, &pool_key, &tls, Rc::clone(slot)),
+        None => get_or_build_client(&env, &init, &pool_key, &tls),
       };
       winning_tls_store = tls_store;
       let take_body = |b: &mut RequestBody, clone: bool| if clone { b.try_clone_replayable().unwrap_or_else(|| std::mem::take(b)) } else { std::mem::take(b) };

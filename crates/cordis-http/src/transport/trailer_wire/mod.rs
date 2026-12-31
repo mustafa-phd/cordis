@@ -234,7 +234,7 @@ impl H1HeadScanState {
             *mpos = 5;
           }
         }
-        HeadScanPhase::RequestLineRest { prev_cr } => {
+        HeadScanPhase::RequestLineRest { prev_cr } | HeadScanPhase::HeaderSkipValue { prev_cr } => {
           let rem = &slice[pos..];
           if let Some(lf) = memchr::memchr(b'\n', rem) {
             let valid_cr = if lf == 0 { *prev_cr } else { rem[lf - 1] == b'\r' };
@@ -329,20 +329,6 @@ impl H1HeadScanState {
           } else {
             val_buf[*val_len as usize] = b;
             *val_len += 1;
-          }
-        }
-        HeadScanPhase::HeaderSkipValue { prev_cr } => {
-          let rem = &slice[pos..];
-          if let Some(lf) = memchr::memchr(b'\n', rem) {
-            let valid_cr = if lf == 0 { *prev_cr } else { rem[lf - 1] == b'\r' };
-            if !valid_cr {
-              return Err(());
-            }
-            pos += lf + 1;
-            self.phase = HeadScanPhase::HeaderName { name_buf: [0; 18], name_len: 0, prev_cr: false };
-          } else {
-            *prev_cr = rem.last() == Some(&b'\r');
-            pos = slice.len();
           }
         }
         HeadScanPhase::BodyFixed { rem } => {

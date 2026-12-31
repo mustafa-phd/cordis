@@ -252,23 +252,23 @@ impl AuthorityTargets {
       }
     }
   }
-  pub(super) fn warm_addr(&self, key: AuthorityKeyRef<'_>, candidates: &[SocketAddr]) -> Option<SocketAddr> {
+  pub(super) fn warm_addr(&self, key: &AuthorityKeyRef<'_>, candidates: &[SocketAddr]) -> Option<SocketAddr> {
     let now = Instant::now();
     self
       .index
-      .get(&key as &dyn AuthorityLookup)
+      .get(key as &dyn AuthorityLookup)
       .and_then(|&idx| {
         let s = &self.slots[idx as usize];
         (s.exp > now).then_some(s.addr).flatten()
       })
       .filter(|a| candidates.contains(a))
   }
-  pub(super) fn resolve(&mut self, key: AuthorityKeyRef<'_>, addr: Option<SocketAddr>, lifetime: Duration) -> PoolIsolation {
+  pub(super) fn resolve(&mut self, key: &AuthorityKeyRef<'_>, addr: Option<SocketAddr>, lifetime: Duration) -> PoolIsolation {
     self.resolve_at(key, addr, lifetime, Instant::now())
   }
-  fn resolve_at(&mut self, key: AuthorityKeyRef<'_>, addr: Option<SocketAddr>, lifetime: Duration, now: Instant) -> PoolIsolation {
+  fn resolve_at(&mut self, key: &AuthorityKeyRef<'_>, addr: Option<SocketAddr>, lifetime: Duration, now: Instant) -> PoolIsolation {
     let new_exp = now + lifetime;
-    if let Some(&slot_idx) = self.index.get(&key as &dyn AuthorityLookup) {
+    if let Some(&slot_idx) = self.index.get(key as &dyn AuthorityLookup) {
       let slot = &mut self.slots[slot_idx as usize];
       bail_if!(slot.addr != addr && slot.exp > now, Some(addr));
       let (old_exp, pos) = (slot.exp, slot.heap_pos as usize);
@@ -294,7 +294,7 @@ impl AuthorityTargets {
       }
       bail_if!(self.slots.len() >= self.cap, Some(addr));
     }
-    let shared = SharedAuthorityKey(Arc::new(key.to_owned()));
+    let shared = SharedAuthorityKey(Arc::new((*key).to_owned()));
     let slot_idx = self.slots.len() as u32;
     let heap_pos = self.heap.len();
     self.slots.push(AuthoritySlot { key: shared.clone(), addr, exp: new_exp, heap_pos: heap_pos as u32 });
@@ -363,7 +363,7 @@ impl WorkerEnv {
     (pair.0, ActiveDns::Custom(pair.1))
   }
 }
-fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>) -> PooledClient {
+fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>) -> PooledClient {
   let PoolKeyBase {
     capture_tls_info,
     http_version,
@@ -437,13 +437,13 @@ fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef
     }
   }
 }
-pub(super) fn build_dedicated_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: PendingReqTrailers) -> PooledClient {
+pub(super) fn build_dedicated_client(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: PendingReqTrailers) -> PooledClient {
   build_client_for_key(env, init, key, tls, Some(req_trailers))
 }
-pub(super) fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg) -> PooledClient {
+pub(super) fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg) -> PooledClient {
   let mut pool = env.pool.borrow_mut();
-  pool.get(&key as &dyn ClientPoolLookup).cloned().unwrap_or_else(|| {
+  pool.get(key as &dyn ClientPoolLookup).cloned().unwrap_or_else(|| {
     let client = build_client_for_key(env, init, key, tls, None);
-    (pool.insert(key.to_owned(), client.clone()), client).1
+    (pool.insert((*key).to_owned(), client.clone()), client).1
   })
 }
