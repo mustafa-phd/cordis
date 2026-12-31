@@ -281,17 +281,31 @@ impl Default for BuildRunOptions {
 pub enum PluginToolchain {
   Auto,
   Rust,
+  C,
+  Cpp,
+  Go,
+  Js,
+  Ts,
+  Python,
 }
 impl PluginToolchain {
   pub fn parse(raw: &str) -> Result<Self, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
       "auto" => Ok(Self::Auto),
       "rust" | "rs" | "cargo" => Ok(Self::Rust),
-      o => Err(format!("unsupported plugin toolchain \"{o}\" (built-in presets: auto, rust; for other languages, configure an explicit `build: [...]` command in cordis.yml)")),
+      "c" => Ok(Self::C),
+      "cpp" | "c++" | "cxx" => Ok(Self::Cpp),
+      "go" | "golang" | "tinygo" => Ok(Self::Go),
+      "js" | "javascript" => Ok(Self::Js),
+      "ts" | "typescript" => Ok(Self::Ts),
+      "python" | "py" => Ok(Self::Python),
+      o => {
+        Err(format!("unsupported plugin toolchain \"{o}\" (built-in presets: auto, rust, c, cpp, go, js, ts, python; for other languages, configure an explicit `build: [...]` command in cordis.yml)"))
+      }
     }
   }
   pub const fn as_str(self) -> &'static str {
-    [("auto"), ("rust")][self as usize]
+    ["auto", "rust", "c", "cpp", "go", "js", "ts", "python"][self as usize]
   }
 }
 impl KeygenRole {

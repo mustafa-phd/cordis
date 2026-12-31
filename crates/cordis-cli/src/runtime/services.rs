@@ -104,6 +104,13 @@ pub(super) fn resolve_kv_store_path(kv_store: Option<&str>, base_dir: &Path, cfg
     None => Some(cfg_dir.join(".cordis").join("kv.postcard")),
   }
 }
+pub(super) fn resolve_blob_store_path(blob_store: Option<&str>, base_dir: &Path) -> Option<PathBuf> {
+  match blob_store.map(str::trim).filter(|s| !s.is_empty()) {
+    Some(raw) if raw.eq_ignore_ascii_case("memory") => None,
+    Some(raw) => Some(resolve_relative_path(base_dir, raw)),
+    None => None,
+  }
+}
 pub(super) fn reg_sync<F: Fn(Context, Arc<ConfigValue>) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(map: &ComponentMap, name: &'static str, f: F) {
   map.register(name, CoreComponent::with_config::<ConfigValue, _>(f).with_name(name));
 }

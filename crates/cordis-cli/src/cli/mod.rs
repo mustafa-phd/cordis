@@ -241,6 +241,7 @@ const HS: OptSpec = OptSpec::new("host", None, OptKind::OptionalValue("host"), "
 const LS: OptSpec = OptSpec::vl("listen", None, "addr", "Override server bind host:port");
 const VAR: OptSpec = OptSpec::ml("variable", None, "spec", "Set WASI Cloud variable (KEY=VALUE, KEY=@FILE, @FILE.json, @FILE.toml)");
 const KV: OptSpec = OptSpec::vl("kv-store", None, "path", "WASI Cloud KV store snapshot path");
+const BLOB: OptSpec = OptSpec::vl("blob-store", None, "path", "WASI Cloud blob store directory path (or `memory`)");
 const DIR: OptSpec = OptSpec::ml("dir", None, "spec", "Preopen host dir for WASI (HOST_DIR[::GUEST_DIR[:ro|:rw]])");
 const DM: OptSpec = OptSpec::fl("daemon", None, "Enable daemon supervision");
 const RW: OptSpec = OptSpec::fl("watch", Some('w'), "Watch for hot reload");
@@ -280,7 +281,7 @@ pub(crate) const ROOT_O: &[OptSpec] = &[
 ];
 const SCAF_O: &[OptSpec] = &[
   OptSpec::vl("template", Some('t'), "tpl", "Project template").vals(&["rust-app", "wasm-plugin", "wasi-http", "wasi-cloud"]).aliases(&["wasi-http-plugin", "wasi-cloud-plugin"]),
-  OptSpec::vl("lang", None, "lang", "Plugin language for --template wasm-plugin (default: rust)").vals(&["rust", "c", "cpp", "go", "js", "python", "ts"]),
+  OptSpec::vl("lang", None, "lang", "Plugin language (default: rust)").vals(&["rust", "c", "cpp", "go", "js", "python", "ts"]),
   OptSpec::fl("yes", Some('y'), "Accept defaults"),
   OptSpec::fl("force", Some('f'), "Overwrite non-empty dir"),
   OptSpec::fl("ignore-existing", None, "Keep existing files in non-empty dir"),
@@ -290,6 +291,7 @@ const SCAF_O: &[OptSpec] = &[
 ];
 const ADD_O: &[OptSpec] = &[
   OptSpec::vl("template", Some('t'), "tpl", "Plugin template").vals(&["wasm-plugin", "wasi-http", "wasi-cloud"]).aliases(&["wasi-http-plugin", "wasi-cloud-plugin"]),
+  OptSpec::vl("lang", None, "lang", "Plugin language (default: rust)").vals(&["rust", "c", "cpp", "go", "js", "python", "ts"]),
   OptSpec::vl("output", Some('o'), "dir", "Output plugin directory (default: plugins/<name>)"),
   OptSpec::vl("file", Some('f'), "path", "Target cordis.yml manifest path"),
   OptSpec::fl("yes", Some('y'), "Accept defaults"),
@@ -297,8 +299,8 @@ const ADD_O: &[OptSpec] = &[
   OptSpec::fl("dry-run", None, "Preview without writing"),
   H,
 ];
-const RUN_O: &[OptSpec] = &[DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H];
-const DEV_O: &[OptSpec] = &[DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H];
+const RUN_O: &[OptSpec] = &[DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, BLOB, TK, TS, UW, LH, H];
+const DEV_O: &[OptSpec] = &[DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, BLOB, TK, TS, UW, LH, H];
 const KEYGEN_O: &[OptSpec] = &[
   OptSpec::vl("out-secret", Some('s'), "path", "Secret key output"),
   OptSpec::vl("out-public", Some('p'), "path", "Public key output"),

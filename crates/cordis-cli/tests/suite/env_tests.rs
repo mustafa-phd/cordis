@@ -1033,7 +1033,25 @@ async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
 async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_created() {
   let dir = TestProject::new("sec");
   assert_eq!((PluginToolchain::parse("auto").unwrap(), PluginToolchain::parse("rust").unwrap()), (PluginToolchain::Auto, PluginToolchain::Rust));
-  for unknown in ["js", "javascript", "ts", "typescript", "c", "cpp", "go", "python", "node", "deno", "bun", "ruby"] {
+  for (raw, expected) in [
+    ("rust", PluginToolchain::Rust),
+    ("rs", PluginToolchain::Rust),
+    ("c", PluginToolchain::C),
+    ("cpp", PluginToolchain::Cpp),
+    ("c++", PluginToolchain::Cpp),
+    ("cxx", PluginToolchain::Cpp),
+    ("go", PluginToolchain::Go),
+    ("golang", PluginToolchain::Go),
+    ("js", PluginToolchain::Js),
+    ("javascript", PluginToolchain::Js),
+    ("ts", PluginToolchain::Ts),
+    ("typescript", PluginToolchain::Ts),
+    ("python", PluginToolchain::Python),
+    ("py", PluginToolchain::Python),
+  ] {
+    assert_eq!(PluginToolchain::parse(raw).unwrap(), expected, "expected {raw} -> {expected}");
+  }
+  for unknown in ["node", "deno", "bun", "ruby", "cobol"] {
     let err = PluginToolchain::parse(unknown).unwrap_err();
     assert!(err.to_string().contains(unknown) || err.to_string().contains("unsupported") || err.to_string().contains("unknown"), "unexpected toolchain parse error for {unknown}: {err}");
   }
@@ -1044,7 +1062,7 @@ async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_create
   dir.write_file("ts-plugin/package.json", "{}");
   dir.write_file("ts-plugin/tsconfig.json", "{}");
   dir.write_file("ts-plugin/src/index.ts", "export default {};\n");
-  assert_eq!(cordis_cli::detect_plugin_toolchain(&ts_dir), None);
+  assert_eq!(cordis_cli::detect_plugin_toolchain(&ts_dir), Some(PluginToolchain::Ts));
   let nested_out = dir.path().join("missing/nested/out/p.wasm");
   let build_err =
     build_single_plugin_with_signing_and_env(&rust_spec("rust-dir-test", rust_dir, nested_out.clone(), vec![vec!["cargo".into(), "--version".into()]]), None, None).await.unwrap_err().to_string();
@@ -1055,9 +1073,11 @@ async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_create
 #[test]
 fn validate_polyglot_plugin_source_rejects_removed_js_compilers_and_path_separators() {
   let dir = TestProject::new("sec");
-  assert!(is_allowed_preset_compiler("cargo"));
-  for disallowed in ["tinygo", "wit-bindgen-go", "componentize-py", "wit-bindgen", "clang", "clang++", "jco", "tsc", "esbuild", "node", "node_modules/.bin/jco", "sh"] {
-    assert!(!is_allowed_preset_compiler(disallowed));
+  for allowed in ["cargo", "clang", "clang++", "wit-bindgen", "tinygo", "wit-bindgen-go", "jco", "tsc", "componentize-py"] {
+    assert!(is_allowed_preset_compiler(allowed), "expected {allowed} to be allowed");
+  }
+  for disallowed in ["esbuild", "node", "npm", "npx", "make", "node_modules/.bin/jco", "sh", "bash", "cmd"] {
+    assert!(!is_allowed_preset_compiler(disallowed), "expected {disallowed} to be rejected");
   }
   let spec = rust_spec("untrusted-rust", dir.path().to_path_buf(), dir.path().join("dist/plugin.wasm"), vec![]);
   for bad in [vec!["esbuild".into()], vec!["node".into()], vec!["./componentize-py".into()], vec!["/usr/bin/componentize-py".into()], vec!["sh".into(), "-c".into(), "true".into()], vec![]] {

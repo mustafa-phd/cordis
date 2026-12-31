@@ -2330,3 +2330,124 @@ crate::common::mt_test!(run_dev_prepares_encrypted_signing_key_before_tty_shortc
   .to_string();
   assert!(err.contains("is encrypted") && err.contains("CORDIS_KEY_PASSWORD"), "expected encrypted key error from prepare_builds_async, got: {err}");
 });
+
+#[test]
+fn polyglot_toolchains_detect_presets_watch_rules_and_doctor_checks() {
+  use cordis_cli::{CheckStatus, DoctorOptions, detect_plugin_toolchain, is_allowed_preset_compiler, matches_source_watch_path_with_filters, preset_build_steps, preset_required_binaries, run_doctor};
+
+  // 1. Deterministic marker precedence in `detect_plugin_toolchain`.
+  let dir = TestProject::new("polyglot-detect");
+  assert_eq!(detect_plugin_toolchain(&dir.create_dir("empty")), None);
+  dir.write_file("c-only/src/plugin.c", "");
+  assert_eq!(detect_plugin_toolchain(&dir.join("c-only")), Some(PluginToolchain::C));
+  dir.write_file("mk-only/Makefile", "");
+  assert_eq!(detect_plugin_toolchain(&dir.join("mk-only")), Some(PluginToolchain::C));
+  dir.write_file("cpp-c/src/plugin.cpp", "");
+  dir.write_file("cpp-c/src/plugin.c", "");
+  assert_eq!(detect_plugin_toolchain(&dir.join("cpp-c")), Some(PluginToolchain::Cpp));
+  dir.write_file("js-only/package.json", "{}");
+  assert_eq!(detect_plugin_toolchain(&dir.join("js-only")), Some(PluginToolchain::Js));
+  dir.write_file("ts-js/package.json", "{}");
+  dir.write_file("ts-js/tsconfig.json", "{}");
+  assert_eq!(detect_plugin_toolchain(&dir.join("ts-js")), Some(PluginToolchain::Ts));
+  dir.write_file("py-toml/pyproject.toml", "");
+  assert_eq!(detect_plugin_toolchain(&dir.join("py-toml")), Some(PluginToolchain::Python));
+  dir.write_file("py-app/app.py", "");
+  assert_eq!(detect_plugin_toolchain(&dir.join("py-app")), Some(PluginToolchain::Python));
+  dir.write_file("go-py/go.mod", "");
+  dir.write_file("go-py/app.py", "");
+  assert_eq!(detect_plugin_toolchain(&dir.join("go-py")), Some(PluginToolchain::Go));
+  dir.write_file("rs-all/Cargo.toml", "");
+  dir.write_file("rs-all/go.mod", "");
+  assert_eq!(detect_plugin_toolchain(&dir.join("rs-all")), Some(PluginToolchain::Rust));
+
+  // 2. Preset build steps and required binaries for all 7 toolchains (no shell invocations).
+  for (tc, expected_bins) in [
+    (PluginToolchain::Rust, vec!["cargo"]),
+    (PluginToolchain::C, vec!["wit-bindgen", "clang"]),
+    (PluginToolchain::Cpp, vec!["wit-bindgen", "clang", "clang++"]),
+    (PluginToolchain::Go, vec!["wit-bindgen-go", "tinygo"]),
+    (PluginToolchain::Js, vec!["jco"]),
+    (PluginToolchain::Ts, vec!["tsc", "jco"]),
+    (PluginToolchain::Python, vec!["componentize-py"]),
+  ] {
+    let steps = preset_build_steps(tc, "wasm32-wasip2", true);
+    assert!(!steps.is_empty(), "expected preset steps for {tc}");
+    for step in &steps {
+      let prog = step.first().expect("non-empty step");
+      assert!(is_allowed_preset_compiler(prog), "step binary `{prog}` for {tc} must be allowed");
+      assert!(!matches!(prog.as_str(), "sh" | "bash" | "cmd" | "make"), "preset for {tc} must not invoke shell/make");
+    }
+    let req = preset_required_binaries(tc);
+    assert_eq!(req, expected_bins, "unexpected required binaries for {tc}");
+  }
+
+  // 3. Per-language watch rules.
+  let no_ign = std::collections::HashSet::new();
+  assert!(matches_source_watch_path_with_filters("src/plugin.c", PluginToolchain::C, &[], &no_ign, None));
+  assert!(!matches_source_watch_path_with_filters("main.go", PluginToolchain::C, &[], &no_ign, None));
+  assert!(matches_source_watch_path_with_filters("src/plugin.cpp", PluginToolchain::Cpp, &[], &no_ign, None));
+  assert!(!matches_source_watch_path_with_filters("src/plugin.cpp", PluginToolchain::C, &[], &no_ign, None));
+  assert!(matches_source_watch_path_with_filters("main.go", PluginToolchain::Go, &[], &no_ign, None));
+  assert!(!matches_source_watch_path_with_filters("app.py", PluginToolchain::Go, &[], &no_ign, None));
+  assert!(matches_source_watch_path_with_filters("src/plugin.js", PluginToolchain::Js, &[], &no_ign, None));
+  assert!(!matches_source_watch_path_with_filters("src/plugin.ts", PluginToolchain::Js, &[], &no_ign, None));
+  assert!(matches_source_watch_path_with_filters("src/plugin.ts", PluginToolchain::Ts, &[], &no_ign, None));
+  assert!(matches_source_watch_path_with_filters("tsconfig.json", PluginToolchain::Ts, &[], &no_ign, None));
+  assert!(matches_source_watch_path_with_filters("app.py", PluginToolchain::Python, &[], &no_ign, None));
+  assert!(!matches_source_watch_path_with_filters("src/lib.rs", PluginToolchain::Python, &[], &no_ign, None));
+
+  // 4. `cordis doctor` reports Fail with missing binary names for each polyglot toolchain when PATH is empty.
+  let empty_env = BTreeMap::from([("PATH".into(), String::new())]);
+  for (tc_name, expected_missing) in [
+    ("c", &["wit-bindgen", "clang"][..]),
+    ("cpp", &["wit-bindgen", "clang", "clang++"]),
+    ("go", &["wit-bindgen-go", "tinygo"]),
+    ("js", &["jco"]),
+    ("ts", &["tsc", "jco"]),
+    ("python", &["componentize-py"]),
+  ] {
+    let ws = dir.create_dir(&format!("doc-miss-{tc_name}"));
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    let cfg = ws.join("cordis.yml");
+    wr(&cfg, format!("- id: p-{tc_name}\n  name: ./build/p.wasm\n  source: .\n  toolchain: {tc_name}\n"));
+    let rep = run_doctor(&DoctorOptions { path: ps(&cfg), env: no_env_opts(), ..Default::default() }, Some(&empty_env), None);
+    let tc_check = rep.checks.iter().find(|c| c.name == format!("toolchain:p-{tc_name}")).expect("toolchain check");
+    assert_eq!(tc_check.status, CheckStatus::Fail, "expected Fail for missing {tc_name} compilers: {tc_check:?}");
+    for bin in expected_missing {
+      assert!(tc_check.message.contains(bin), "expected missing binary `{bin}` in doctor message: {}", tc_check.message);
+    }
+  }
+
+  // 5. `cordis doctor` resolves WASI_SDK_PATH/bin/clang for C toolchain when present.
+  let sdk_ws = dir.create_dir("doc-wasi-sdk");
+  let fake_bin = sdk_ws.join("bin");
+  let fake_sdk_bin = sdk_ws.join("wasi-sdk/bin");
+  std::fs::create_dir_all(&fake_bin).unwrap();
+  std::fs::create_dir_all(&fake_sdk_bin).unwrap();
+  wr(fake_bin.join("wit-bindgen"), "#!/bin/sh\n");
+  wr(fake_sdk_bin.join("clang"), "#!/bin/sh\n");
+  let sdk_cfg = sdk_ws.join("cordis.yml");
+  wr(&sdk_cfg, "- id: p-c-sdk\n  name: ./build/p.wasm\n  source: .\n  toolchain: c\n");
+  let sdk_env = BTreeMap::from([("PATH".into(), ps(&fake_bin)), ("WASI_SDK_PATH".into(), ps(sdk_ws.join("wasi-sdk")))]);
+  let sdk_rep = run_doctor(&DoctorOptions { path: ps(&sdk_cfg), env: no_env_opts(), ..Default::default() }, Some(&sdk_env), None);
+  let sdk_check = sdk_rep.checks.iter().find(|c| c.name == "toolchain:p-c-sdk").expect("c sdk check");
+  assert_eq!(sdk_check.status, CheckStatus::Pass, "expected Pass with WASI_SDK_PATH clang + wit-bindgen: {sdk_check:?}");
+
+  // 6. `cordis doctor` warns (never blind Pass) on custom `sh`/`bash`/`make` wrappers.
+  let wrap_ws = dir.create_dir("doc-shell-wrap");
+  let wrap_bin = wrap_ws.join("bin");
+  std::fs::create_dir_all(&wrap_bin).unwrap();
+  wr(wrap_bin.join("sh"), "#!/bin/sh\n");
+  wr(wrap_bin.join("make"), "#!/bin/sh\n");
+  wr(wrap_ws.join("go.mod"), "module demo\n");
+  let wrap_cfg = wrap_ws.join("cordis.yml");
+  wr(&wrap_cfg, "- id: sh-plug\n  name: ./build/a.wasm\n  source: .\n  build: [sh, -c, \"tinygo build\"]\n- id: mk-plug\n  name: ./build/b.wasm\n  source: .\n  build: [make]\n");
+  let wrap_env = BTreeMap::from([("PATH".into(), ps(&wrap_bin))]);
+  let wrap_rep = run_doctor(&DoctorOptions { path: ps(&wrap_cfg), env: no_env_opts(), ..Default::default() }, Some(&wrap_env), None);
+  for id in ["sh-plug", "mk-plug"] {
+    let chk = wrap_rep.checks.iter().find(|c| c.name == format!("toolchain:{id}")).expect("wrapper check");
+    assert_eq!(chk.status, CheckStatus::Warn, "expected Warn (not Pass) for wrapper {id}: {chk:?}");
+    assert!(chk.fix_hint.as_deref().is_some_and(|h| h.contains("toolchain: go")), "expected migration hint for {id}: {chk:?}");
+  }
+}

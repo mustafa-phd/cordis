@@ -33,23 +33,100 @@ async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max
 }
 pub fn resolve_plugin_toolchain(cfg: Option<PluginToolchain>, dir: &Path) -> BuildResult<PluginToolchain> {
   match cfg {
-    Some(PluginToolchain::Auto) | None => detect_plugin_toolchain(dir)
-      .ok_or_else(|| bmsg(format!("unable to auto-detect plugin toolchain in `{}`; specify `toolchain: rust` or configure an explicit `build: [...]` command in cordis.yml", dir.display()))),
+    Some(PluginToolchain::Auto) | None => detect_plugin_toolchain(dir).ok_or_else(|| {
+      bmsg(format!(
+        "unable to auto-detect plugin toolchain in `{}`; specify `toolchain: rust` (or `c`, `cpp`, `go`, `js`, `ts`, `python`) or configure an explicit `build: [...]` command in cordis.yml",
+        dir.display()
+      ))
+    }),
     Some(tc) => Ok(tc),
   }
 }
-pub fn preset_build_steps(tc: PluginToolchain, target: &str, release: bool) -> Vec<Vec<String>> {
+fn wit_world_for_codegen(world: &str) -> &str {
+  match world {
+    "wasi-http" => "proxy",
+    "wasi-cloud" => "wasi-cloud",
+    _ => "plugin",
+  }
+}
+fn preset_build_steps_for_spec(tc: PluginToolchain, target: &str, release: bool, world: &str, output: &str) -> Vec<Vec<String>> {
+  let wit_world = wit_world_for_codegen(world);
+  let wit_stem = wit_world.replace('-', "_");
+  let opt_flag = if release { "-O2" } else { "-O0" };
   match tc {
     PluginToolchain::Auto | PluginToolchain::Rust => {
       let mut step = vec!["cargo".into(), "build".into(), "--frozen".into(), "--offline".into(), "--target".into(), target.into()];
       release.then(|| step.push("--release".into()));
       vec![step]
     }
+    PluginToolchain::C => vec![
+      vec!["wit-bindgen".into(), "c".into(), "wit".into(), "--world".into(), wit_world.into(), "--out-dir".into(), "gen".into()],
+      vec![
+        "clang".into(),
+        format!("--target={target}"),
+        opt_flag.into(),
+        "-mexec-model=reactor".into(),
+        "-Igen".into(),
+        "src/plugin.c".into(),
+        format!("gen/{wit_stem}.c"),
+        format!("gen/{wit_stem}_component_type.o"),
+        "-o".into(),
+        output.into(),
+      ],
+    ],
+    PluginToolchain::Cpp => vec![
+      vec!["wit-bindgen".into(), "c".into(), "wit".into(), "--world".into(), wit_world.into(), "--out-dir".into(), "gen".into()],
+      vec!["clang".into(), format!("--target={target}"), opt_flag.into(), "-c".into(), "-Igen".into(), format!("gen/{wit_stem}.c"), "-o".into(), "gen/plugin_wit.o".into()],
+      vec![
+        "clang++".into(),
+        format!("--target={target}"),
+        "-std=c++20".into(),
+        opt_flag.into(),
+        "-fno-exceptions".into(),
+        "-mexec-model=reactor".into(),
+        "-Igen".into(),
+        "src/plugin.cpp".into(),
+        "gen/plugin_wit.o".into(),
+        format!("gen/{wit_stem}_component_type.o"),
+        "-o".into(),
+        output.into(),
+      ],
+    ],
+    PluginToolchain::Go => {
+      let tinygo_target = target.strip_prefix("wasm32-").unwrap_or(target);
+      vec![
+        vec!["wit-bindgen-go".into(), "generate".into(), "--world".into(), wit_world.into(), "--out".into(), "internal/gen".into(), "wit".into()],
+        vec![
+          "tinygo".into(),
+          "build".into(),
+          format!("-target={tinygo_target}"),
+          "--wit-package".into(),
+          "wit".into(),
+          "--wit-world".into(),
+          wit_world.into(),
+          if release { "-opt=2".into() } else { "-opt=1".into() },
+          "-o".into(),
+          output.into(),
+          ".".into(),
+        ],
+      ]
+    }
+    PluginToolchain::Js => vec![vec!["jco".into(), "componentize".into(), "src/plugin.js".into(), "--wit".into(), "wit".into(), "--world-name".into(), wit_world.into(), "-o".into(), output.into()]],
+    PluginToolchain::Ts => {
+      vec![vec!["tsc".into()], vec!["jco".into(), "componentize".into(), "dist/plugin.js".into(), "--wit".into(), "wit".into(), "--world-name".into(), wit_world.into(), "-o".into(), output.into()]]
+    }
+    PluginToolchain::Python => vec![
+      vec!["componentize-py".into(), "-d".into(), "wit".into(), "-w".into(), wit_world.into(), "bindings".into(), ".".into()],
+      vec!["componentize-py".into(), "-d".into(), "wit".into(), "-w".into(), wit_world.into(), "componentize".into(), "app".into(), "-o".into(), output.into()],
+    ],
   }
+}
+pub fn preset_build_steps(tc: PluginToolchain, target: &str, release: bool) -> Vec<Vec<String>> {
+  preset_build_steps_for_spec(tc, target, release, DEFAULT_WIT_WORLD, "build/plugin.wasm")
 }
 pub fn preset_required_binaries(tc: PluginToolchain) -> Vec<String> {
   let mut bins = Vec::new();
-  preset_build_steps(tc, "wasm32-wasip2", false).into_iter().filter_map(|s| s.into_iter().next()).for_each(|p| _ = (!bins.contains(&p)).then(|| bins.push(p)));
+  preset_build_steps(tc, DEFAULT_WASM_BUILD_TARGET, false).into_iter().filter_map(|s| s.into_iter().next()).for_each(|p| _ = (!bins.contains(&p)).then(|| bins.push(p)));
   bins
 }
 pub async fn build_single_plugin_with_signing_and_env(
@@ -322,7 +399,23 @@ impl BuildSummary {
   }
 }
 pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
-  dir.join("Cargo.toml").is_file().then_some(PluginToolchain::Rust)
+  if dir.join("Cargo.toml").is_file() {
+    Some(PluginToolchain::Rust)
+  } else if dir.join("go.mod").is_file() {
+    Some(PluginToolchain::Go)
+  } else if dir.join("pyproject.toml").is_file() || dir.join("app.py").is_file() {
+    Some(PluginToolchain::Python)
+  } else if dir.join("tsconfig.json").is_file() {
+    Some(PluginToolchain::Ts)
+  } else if dir.join("package.json").is_file() {
+    Some(PluginToolchain::Js)
+  } else if ["src/plugin.cpp", "src/plugin.cc", "src/plugin.cxx", "plugin.cpp"].iter().any(|p| dir.join(p).is_file()) {
+    Some(PluginToolchain::Cpp)
+  } else if ["src/plugin.c", "plugin.c", "Makefile"].iter().any(|p| dir.join(p).is_file()) {
+    Some(PluginToolchain::C)
+  } else {
+    None
+  }
 }
 pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> BuildResult<()> {
   validate_rust_plugin_source_with_policy(dir, id, &[])
@@ -331,7 +424,7 @@ pub fn validate_rust_plugin_source_with_policy(dir: &Path, id: &str, allowed_cra
   validate_rust_plugin_source_with_artifact(dir, id, allowed_crates).map(|_| ())
 }
 pub fn is_allowed_preset_compiler(program: &str) -> bool {
-  matches!(program, "cargo")
+  matches!(program, "cargo" | "clang" | "clang++" | "wit-bindgen" | "tinygo" | "wit-bindgen-go" | "jco" | "tsc" | "componentize-py")
 }
 pub fn atomic_write_wasm(dest: &Path, bytes: &[u8]) -> BuildResult<()> {
   validate_wasm_component_header(Some(dest), bytes).map_err(|e| bctx("invalid WASM component", e))?;
@@ -379,6 +472,22 @@ pub fn matches_source_watch_path_with_globs(
   match tc {
     PluginToolchain::Rust => {
       name.is_some_and(|n| matches!(n, "Cargo.toml" | "Cargo.lock" | "build.rs")) || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "rs" | "toml" | "wit")) || has_extra_ext()
+    }
+    PluginToolchain::C => name.is_some_and(|n| matches!(n, "Makefile" | "CMakeLists.txt")) || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "c" | "h" | "wit")) || has_extra_ext(),
+    PluginToolchain::Cpp => {
+      name.is_some_and(|n| matches!(n, "Makefile" | "CMakeLists.txt"))
+        || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "cpp" | "cc" | "cxx" | "c" | "hpp" | "hh" | "h" | "wit"))
+        || has_extra_ext()
+    }
+    PluginToolchain::Go => name.is_some_and(|n| matches!(n, "go.mod" | "go.sum")) || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "go" | "wit")) || has_extra_ext(),
+    PluginToolchain::Js => name.is_some_and(|n| n == "package.json") || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "js" | "mjs" | "cjs" | "jsx" | "wit")) || has_extra_ext(),
+    PluginToolchain::Ts => {
+      name.is_some_and(|n| matches!(n, "package.json" | "tsconfig.json"))
+        || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "wit"))
+        || has_extra_ext()
+    }
+    PluginToolchain::Python => {
+      name.is_some_and(|n| matches!(n, "pyproject.toml" | "requirements.txt")) || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "py" | "wit")) || has_extra_ext()
     }
     PluginToolchain::Auto => {
       name.is_some_and(|n| {
@@ -466,7 +575,9 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
       let world = validate_wit_world(c.world.as_deref().or(opts.world.as_deref()).unwrap_or(DEFAULT_WIT_WORLD)).map_err(bmsg)?.to_owned();
       let (tc, steps, def_cargo, preset) = if c.build.is_empty() {
         let tc = resolve_plugin_toolchain(c.toolchain, &source_dir)?;
-        let mut st = preset_build_steps(tc, target, opts.release);
+        let canon_src = canonicalize_best_effort(&source_dir).unwrap_or_else(|| source_dir.clone());
+        let output_arg = output_path.strip_prefix(&canon_src).map_or_else(|_| output_path.to_string_lossy().into_owned(), |p| p.to_string_lossy().replace('\\', "/"));
+        let mut st = preset_build_steps_for_spec(tc, target, opts.release, &world, &output_arg);
         if matches!(tc, PluginToolchain::Auto | PluginToolchain::Rust) && !has_cargo_lock_for_dir(&source_dir) {
           for step in &mut st {
             step.retain(|a| a != "--frozen" && a != "--offline");
