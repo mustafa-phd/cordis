@@ -135,8 +135,16 @@ mod native {
     options_success_status: u16,
   }
   impl CompiledCors {
-    fn new(cfg: CorsConfig, predicate: Option<OriginPredicate>) -> Self {
+    fn new(cfg: CorsConfig, predicate: Option<OriginPredicate>) -> Result<Self, crate::ServerError> {
       let to_hv = crate::http::sanitized_header_value;
+      let allowed_headers_val = match cfg.allowed_headers {
+        Some(ref list) => {
+          let joined = list.join(", ");
+          let hv = joined.bytes().all(|b| (0x20..=0x7e).contains(&b)).then(|| to_hv(&joined)).flatten().ok_or_else(|| crate::ServerError::internal("invalid CORS allowed_headers"))?;
+          Some(hv)
+        }
+        None => None,
+      };
       let varies = predicate.is_some() || !matches!(cfg.origin, OriginPolicy::Any);
       let origin = match predicate {
         Some(pred) => CompiledOrigin::Predicate(pred),
@@ -160,17 +168,17 @@ mod native {
           }
         },
       };
-      Self {
+      Ok(Self {
         origin,
         varies,
         methods_val: to_hv(&cfg.methods.join(", ")),
-        allowed_headers_val: cfg.allowed_headers.as_ref().and_then(|a| to_hv(&a.join(", "))),
+        allowed_headers_val,
         exposed_headers_val: (!cfg.exposed_headers.is_empty()).then(|| cfg.exposed_headers.join(", ")).and_then(|s| to_hv(&s)),
         credentials: cfg.credentials,
         max_age_val: cfg.max_age.and_then(|m| to_hv(&m.to_string())),
         preflight_continue: cfg.preflight_continue,
         options_success_status: cfg.options_success_status,
-      }
+      })
     }
     #[inline]
     fn match_origin_hv(&self, origin: &str, req: &crate::Request) -> Option<HeaderValue> {
@@ -249,12 +257,12 @@ mod native {
   }
   pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
     ensure!(!(cfg.credentials && matches!(cfg.origin, OriginPolicy::Any)), crate::ServerError::internal("CORS credentials cannot be combined with wildcard origin '*'"));
-    register_compiled(ctx, CompiledCors::new(cfg, None))
+    register_compiled(ctx, CompiledCors::new(cfg, None)?)
   }
   pub fn register_with_origin<F: Fn(&str, &crate::Request) -> bool + Send + Sync + 'static>(
     ctx: &cordis_core::Context, cfg: CorsConfig, predicate: F,
   ) -> Result<cordis_core::Disposable, crate::ServerError> {
-    register_compiled(ctx, CompiledCors::new(cfg, Some(Box::new(predicate))))
+    register_compiled(ctx, CompiledCors::new(cfg, Some(Box::new(predicate)))?)
   }
 }
 #[cfg(not(target_arch = "wasm32"))]

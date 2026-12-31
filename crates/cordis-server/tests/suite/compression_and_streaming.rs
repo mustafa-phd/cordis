@@ -3398,3 +3398,49 @@ async fn sse_keepalive_emits_native_stream_without_copying() {
   assert_eq!(tick1.as_ptr(), tick2.as_ptr(), "SSE keepalive clones must share the exact same heap buffer without copying");
   dispose(&ctx).await;
 }
+
+#[tokio::test]
+async fn exact_length_stream_polls_inner_stream_to_eof() {
+  let (ctx, srv) = in_mem(ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() });
+  get_sync(&srv, &ctx, "/overflow-stream", |_, res| {
+    res.set_header("content-length", "5").stream(Box::pin(stream::iter([Ok(Bytes::from_static(b"hello")), Ok(Bytes::from_static(b"!"))])));
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/overflow-native", |_, res| {
+    let s: BoxNativeByteStream = Box::pin(stream::iter([Ok(NativeBytes::from_static(b"hello")), Ok(NativeBytes::new()), Ok(NativeBytes::from_static(b"!"))]));
+    res.set_header("content-length", "5").native_stream(s);
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/trailing-err-stream", |_, res| {
+    res.set_header("content-length", "5").stream(Box::pin(stream::iter([Ok(Bytes::from_static(b"hello")), Err(ServerError::internal("trailing-boom"))])));
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/trailing-err-native", |_, res| {
+    let s: BoxNativeByteStream = Box::pin(stream::iter([Ok(NativeBytes::from_static(b"hello")), Err(ServerError::internal("trailing-native-boom"))]));
+    res.set_header("content-length", "5").native_stream(s);
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/trailing-empty-stream", |_, res| {
+    res.set_header("content-length", "5").stream(Box::pin(stream::iter([Ok(Bytes::from_static(b"hello")), Ok(Bytes::new()), Ok(Bytes::new())])));
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/trailing-empty-native", |_, res| {
+    let s: BoxNativeByteStream = Box::pin(stream::iter([Ok(NativeBytes::from_static(b"hello")), Ok(NativeBytes::new()), Ok(NativeBytes::new())]));
+    res.set_header("content-length", "5").native_stream(s);
+    Ok(())
+  });
+
+  for path in ["/overflow-stream", "/overflow-native"] {
+    let err = inject_raw(&srv, "GET", path, &[]).await.body.into_bytes().await.unwrap_err();
+    assert!(err.to_string().contains("exceeded content-length"), "{path}: unexpected err: {err}");
+  }
+  for (path, expected_msg) in [("/trailing-err-stream", "trailing-boom"), ("/trailing-err-native", "trailing-native-boom")] {
+    let err = inject_raw(&srv, "GET", path, &[]).await.body.into_bytes().await.unwrap_err();
+    assert!(err.to_string().contains(expected_msg), "{path}: unexpected err: {err}");
+  }
+  for path in ["/trailing-empty-stream", "/trailing-empty-native"] {
+    let body = inject_raw(&srv, "GET", path, &[]).await.body.into_bytes().await.unwrap();
+    assert_eq!(body.as_ref(), b"hello", "{path}");
+  }
+  dispose(&ctx).await;
+}

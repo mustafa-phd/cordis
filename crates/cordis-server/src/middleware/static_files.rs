@@ -190,7 +190,7 @@ mod native {
       Ok(Some(outcome)) => outcome,
       Ok(None) => {
         let base = raw_path.trim_start_matches('/');
-        let loc = req.url().split_once('?').map_or_else(|| format!("/{base}/"), |(_, q)| format!("/{base}/?{q}"));
+        let loc = req.url().split_once('?').filter(|(_, q)| !q.is_empty()).map_or_else(|| format!("/{base}/"), |(_, q)| format!("/{base}/?{q}"));
         res.finish_with(
           |d| {
             d.set_status(301);
