@@ -86,32 +86,8 @@ impl From<CliSyntaxError> for CliError {
 fn syn(cmd: &str, msg: impl Into<String>) -> CliError {
   CliError::Syntax(CliSyntaxError { command: cmd.into(), message: msg.into() })
 }
-const fn cmd_index(name: &str) -> Option<usize> {
-  match name.as_bytes() {
-    b"" => Some(0),
-    b"help" | b"h" => Some(1),
-    b"init" => Some(2),
-    b"new" | b"create" => Some(3),
-    b"run" | b"start" => Some(4),
-    b"dev" => Some(5),
-    b"build" => Some(6),
-    b"info" => Some(7),
-    b"check" | b"validate" => Some(8),
-    b"config" => Some(9),
-    b"doctor" => Some(10),
-    b"keygen" => Some(11),
-    b"key" => Some(12),
-    b"sign-wasm" => Some(13),
-    b"sign-ledger" => Some(14),
-    b"verify-ledger" => Some(15),
-    b"verify-wasm" => Some(16),
-    b"trust" => Some(17),
-    b"wit" => Some(18),
-    b"schema" => Some(19),
-    b"manifest" => Some(20),
-    b"completions" | b"completion" => Some(21),
-    _ => None,
-  }
+fn cmd_index(name: &str) -> Option<usize> {
+  CMD_SPECS.iter().position(|s| s.name == name || s.aliases.contains(&name))
 }
 pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
   cmd_index(name).map(|i| &CMD_SPECS[i])
@@ -201,6 +177,9 @@ pub enum ColorChoice {
 }
 impl_cli_enum!(ColorChoice, "invalid color mode", [(Auto, "auto", ["auto"]), (Always, "always", ["always"]), (Never, "never", ["never"])]);
 impl OptSpec {
+  pub(crate) const fn takes_value(&self) -> bool {
+    matches!(self.kind, OptKind::Value(_) | OptKind::Multi(_))
+  }
   pub(crate) fn all_shorts(&self) -> impl Iterator<Item = char> + '_ {
     self.short.into_iter().chain(self.short_aliases.iter().copied())
   }

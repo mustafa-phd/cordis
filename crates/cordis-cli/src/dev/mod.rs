@@ -88,7 +88,7 @@ pub(crate) struct WatchReloadSpec {
   config_overrides: Vec<(String, String)>,
   plugins: Vec<String>,
 }
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder", feature = "hmr"))]
+#[cfg(feature = "hmr")]
 pub fn sync_hmr_wasm_plugins(hmr: &WasmHmr, plugins: &WasmPluginTable) {
   let active = plugins.all();
   let mut active_paths = HashSet::with_capacity(active.len());
@@ -98,7 +98,7 @@ pub fn sync_hmr_wasm_plugins(hmr: &WasmHmr, plugins: &WasmPluginTable) {
   }
   hmr.registered_paths().into_iter().filter(|r| !active_paths.contains(r)).for_each(|r| _ = hmr.unregister(&r));
 }
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder", feature = "hmr"))]
+#[cfg(feature = "hmr")]
 pub fn format_hmr_reload_event(event: &ReloadEvent) -> Option<(bool, String)> {
   match event {
     ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => Some((false, format!("HMR reloaded {plugin_name} ({path}, {replaced_fibers} fiber(s))"))),
@@ -159,8 +159,7 @@ async fn refresh_dev_trust_keys(
   allow_unsigned_wasm: bool, key: Option<Arc<cordis_integrity::MlDsa65SecretKey>>, key_cache: Arc<SignKeyCache>, specs: Vec<ResolvedPluginBuild>,
 ) -> crate::builder::BuildResult<Vec<cordis_integrity::MlDsa65PublicKey>> {
   let false = allow_unsigned_wasm else { return Ok(Vec::new()) };
-  crate::blocking(move || crate::builder::collect_build_trust_keys_with_cache(key.as_deref(), &specs, Some(&key_cache)), |e| crate::builder::bctx("load plugin signing public keys task failed", e))
-    .await
+  crate::builder::collect_build_trust_keys_async(key, specs, key_cache).await
 }
 pub fn browser_open_command(url: &str) -> (&'static str, Vec<String>) {
   #[cfg(target_os = "macos")]
@@ -274,19 +273,15 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
     Err(e) => return (flush_logger_async(svc).await, Err(crate::builder::bmsg(e))).1,
   };
   #[cfg(feature = "hmr")]
-  let (hmr, hmr_server) = if !opts.no_hmr {
+  let (hmr_sync, hmr_server) = if !opts.no_hmr {
     let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: win, max_wait: win.saturating_mul(4), ..Default::default() });
     #[cfg(feature = "template")]
     {
       hmr.record_watch_fs(&fs);
       hmr.bind_template_registry(rt.template_services());
     }
-    let hmr_dirs = collect_hmr_extra_dirs(
-      &cfg_dir,
-      #[cfg(feature = "template")]
-      rt.template_services(),
-    );
-    sync_hmr_wasm_plugins_async(&hmr, rt.include(), &fs, &hmr_dirs).await;
+    let sync_ctx = HmrSyncCtx::new(hmr.clone(), &rt, fs.clone(), cfg_dir.clone());
+    sync_ctx.sync().await;
     let srv = match HmrHttpControl::try_new(hmr.clone()).map_err(crate::builder::bmsg) {
       Ok(ctrl) => HmrServerHandle::start_with_port_fallback(opts.hmr_port, opts.strict_port, ctrl).await.map_err(crate::builder::bmsg),
       Err(e) => Err(e),
@@ -296,7 +291,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
       eprintln!("cordis dev: HMR port {} is in use, trying another one: {}", opts.hmr_port, srv.addr().port());
     }
     (!output.quiet).then(|| println!("HMR server listening on http://{}", srv.addr()));
-    (Some(hmr), Some(srv))
+    (Some(sync_ctx), Some(srv))
   } else {
     (None, None)
   };
@@ -326,27 +321,16 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
   let (wasm_loader_bg, trust_keys_bg, allow_unsigned_bg) = (rt.wasm_loader().clone(), opts.config.trust_keys.clone(), opts.config.allow_unsigned_wasm);
   let (base_dir_bg, cfg_dir_bg) = (base_dir, cfg_dir);
   #[cfg(feature = "hmr")]
-  let reload_sync_task = hmr.as_ref().map(|hmr_ref| {
-    let (hmr_sub, include_sub, fs_sub, cfg_dir_sub, mut reload_rx) = (hmr_ref.clone(), rt.include().clone(), fs.clone(), cfg_dir_bg.clone(), rt.include().subscribe_reload());
-    #[cfg(feature = "template")]
-    let tpl_sub = rt.template_services().clone();
+  let reload_sync_task = hmr_sync.as_ref().map(|sync_ref| {
+    let (sync_sub, mut reload_rx) = (sync_ref.clone(), rt.include().subscribe_reload());
     tokio::spawn(async move {
       while reload_rx.changed().await.is_ok() {
-        _ = include_sub.settle().await;
-        let extra = collect_hmr_extra_dirs(
-          &cfg_dir_sub, #[cfg(feature = "template")]
-          &tpl_sub,
-        );
-        sync_hmr_wasm_plugins_async(&hmr_sub, &include_sub, &fs_sub, &extra).await;
+        sync_sub.settle_and_sync().await;
       }
     })
   });
   #[cfg(feature = "hmr")]
-  let (hmr_bg, include_bg) = (hmr.clone(), rt.include().clone());
-  #[cfg(all(feature = "hmr", feature = "template"))]
-  let tpl_bg = rt.template_services().clone();
-  #[cfg(feature = "hmr")]
-  let cfg_dir_main = cfg_dir_bg.clone();
+  let hmr_sync_bg = hmr_sync.clone();
   #[cfg(not(feature = "hmr"))]
   let no_hmr_bg = opts.no_hmr;
   let (clear_screen_bg, fs_bg, tx_bg, ov_bg) = (opts.clear_screen, fs.clone(), tx.clone(), Arc::clone(&overflow));
@@ -357,9 +341,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
         (Arc::clone(&bg_state), Arc::clone(&reload_spec), kc.clone(), Arc::clone(&key_cache_bg), live_env.clone(), fs_bg.clone(), tx_bg.clone(), Arc::clone(&ov_bg));
       let (wasm_loader_bg, trust_keys_bg, base_dir_bg, cfg_dir_bg) = (wasm_loader_bg.clone(), trust_keys_bg.clone(), base_dir_bg.clone(), cfg_dir_bg.clone());
       #[cfg(feature = "hmr")]
-      let (hmr_bg, include_bg) = (hmr_bg.clone(), include_bg.clone());
-      #[cfg(all(feature = "hmr", feature = "template"))]
-      let tpl_bg = tpl_bg.clone();
+      let hmr_sync_bg = hmr_sync_bg.clone();
       async move {
         let cur_specs = lock(&bg_state).0.clone();
         let mut reloaded = reload_watch_batch(&reload_spec, &batch, &cur_specs, (&fs_bg, fs_debounce_ms, &tx_bg, &ov_bg), "cordis dev").await;
@@ -376,12 +358,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
         if let Some(new_specs) = updated_specs {
           let res: crate::builder::BuildResult<_> = async {
             let extra = refresh_dev_trust_keys(false, kc.clone(), Arc::clone(&key_cache_bg), new_specs).await?;
-            let (tk, bd, cd) = (trust_keys_bg.clone(), base_dir_bg.clone(), cfg_dir_bg.clone());
-            crate::blocking(
-              move || crate::runtime::build_runtime_trust_store(&tk, &extra, Some(&bd), Some(&cd)).map_err(crate::builder::bmsg),
-              |e| crate::builder::bctx("refresh dev trust store task failed", e),
-            )
-            .await
+            crate::runtime::build_runtime_trust_store_async(trust_keys_bg, extra, base_dir_bg, cfg_dir_bg).await.map_err(crate::builder::bmsg)
           }
           .await;
           match res {
@@ -393,7 +370,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
           let build_env = reloaded_env_map.unwrap_or_else(|| if has_runtime_env_watch { live_env.snapshot() } else { Arc::clone(&lock(&bg_state).2) });
           let sum = rebuild_dev_plugins(&dirty, jobs, kc, Some(&key_cache_bg), build_env.as_ref(), clear_screen_bg, output).await;
           #[cfg(feature = "hmr")]
-          if let Some(ref hmr_bg) = hmr_bg {
+          if let Some(ref sync_bg) = hmr_sync_bg {
             let mut rebuilt = Vec::new();
             for (o, sp) in sum.outcomes.iter().zip(dirty.iter()) {
               match o {
@@ -402,7 +379,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
                   let out_path = sp.output_path.clone();
                   let path =
                     tokio::task::spawn_blocking(move || std::fs::canonicalize(&out_path)).await.ok().and_then(Result::ok).unwrap_or_else(|| sp.output_path.clone()).to_string_lossy().into_owned();
-                  let ev = hmr_bg.publish_event(ReloadEvent::Failed {
+                  let ev = sync_bg.hmr.publish_event(ReloadEvent::Failed {
                     path: path.clone(),
                     error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: id.clone(), path, message: error.to_string(), fiber_ids: vec![] },
                   });
@@ -411,11 +388,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
               }
             }
             if !rebuilt.is_empty() {
-              let extra = collect_hmr_extra_dirs(
-                &cfg_dir_bg, #[cfg(feature = "template")]
-                &tpl_bg,
-              );
-              sync_and_reload_hmr(hmr_bg, &include_bg, &fs_bg, &extra, &rebuilt, output).await;
+              sync_bg.sync_and_reload(&rebuilt, output).await;
             }
           }
           #[cfg(not(feature = "hmr"))]
@@ -444,15 +417,10 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
               if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(DevWatchEvent::RebuildAll) { overflow.store(true, Ordering::Release); }
             } else {
               #[cfg(feature = "hmr")]
-              if let Some(ref hmr) = hmr {
+              if let Some(ref sync) = hmr_sync {
                 let paths: Vec<_> = rt.include().wasm_plugins().all().into_iter().map(|p| p.path.to_string_lossy().into_owned()).collect();
                 if !paths.is_empty() {
-                  let extra = collect_hmr_extra_dirs(
-                    &cfg_dir_main,
-                    #[cfg(feature = "template")]
-                    rt.template_services(),
-                  );
-                  sync_and_reload_hmr(hmr, rt.include(), &fs, &extra, &paths, output).await;
+                  sync.sync_and_reload(&paths, output).await;
                 }
               }
             }
@@ -475,7 +443,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
     if let Some(srv) = hmr_server {
       srv.shutdown().await;
     }
-    hmr.into_iter().for_each(|h| h.dispose());
+    hmr_sync.into_iter().for_each(|s| s.hmr.dispose());
   }
   _ = (rt.shutdown().await, flush_logger_async(svc).await);
   Ok(0)
@@ -485,7 +453,7 @@ mod watch;
 #[cfg(feature = "server")]
 pub use watch::resolve_dev_server_urls_from_tree;
 pub(crate) use watch::run_build_watch_loop;
-use watch::{active_dev_server_url, active_dev_server_urls, plugin_build_eq, rebuild_dev_plugins, reload_watch_batch, spawn_tty_shortcut_reader, start_watch_context};
 #[cfg(feature = "hmr")]
-use watch::{collect_hmr_extra_dirs, log_hmr_reload_events, sync_and_reload_hmr, sync_hmr_wasm_plugins_async};
+use watch::{HmrSyncCtx, log_hmr_reload_events};
+use watch::{active_dev_server_url, active_dev_server_urls, plugin_build_eq, rebuild_dev_plugins, reload_watch_batch, spawn_tty_shortcut_reader, start_watch_context};
 pub use watch::{reload_dev_specs_with_env_on_watch_batch, resolve_dev_server_urls_with_lan_ips};

@@ -683,7 +683,7 @@ mod exec;
 mod validate;
 use exec::build_single_plugin_with_timeout;
 pub use exec::{collect_build_trust_keys, collect_build_trust_keys_for_options};
-pub(crate) use exec::{collect_build_trust_keys_with_cache, prepare_filtered_builds_async, select_plugin_ids};
+pub(crate) use exec::{collect_build_trust_keys_async, collect_build_trust_keys_with_cache, prepare_filtered_builds_async, resolve_filtered_specs_sync};
 #[cfg(feature = "json")]
 #[doc(hidden)]
 pub use exec::{format_build_summary_json, format_build_summary_json_compact};

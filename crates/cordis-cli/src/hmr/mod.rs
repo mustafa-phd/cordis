@@ -4,7 +4,7 @@ use crate::runtime::{TemplateServiceEvent, TemplateServiceRegistry};
 use crate::runtime::{WatchDebouncer, run_debounced_channel_loop};
 use crate::wasm_host::{WasmDeclReloadContext, resolve_wasm_manifest_from_preread};
 use crate::{
-  DEFAULT_CHANNEL_CAPACITY, DEFAULT_MAX_PENDING, HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, JS_CONTENT_TYPE, MAX_HMR_RELOAD_PATH_LEN, MAX_HMR_RELOAD_PATHS,
+  DEFAULT_CHANNEL_CAPACITY, DEFAULT_WATCH_MAX_PENDING, HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, JS_CONTENT_TYPE, MAX_HMR_RELOAD_PATH_LEN, MAX_HMR_RELOAD_PATHS,
   MAX_HMR_SSE_SUBSCRIBERS, MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, POSTCARD_CONTENT_TYPE, decode_postcard, ensure, now_epoch_ms,
 };
 use cordis_core::{Component as CoreComponent, Context, FiberSnapshot, lock::lock};
@@ -70,7 +70,7 @@ pub struct HmrReloadResponse {
 }
 impl Default for HmrConfig {
   fn default() -> Self {
-    Self { debounce: DEFAULT_DEBOUNCE, max_wait: DEFAULT_MAX_WAIT, max_pending: DEFAULT_MAX_PENDING, channel_capacity: DEFAULT_CHANNEL_CAPACITY }
+    Self { debounce: DEFAULT_DEBOUNCE, max_wait: DEFAULT_MAX_WAIT, max_pending: DEFAULT_WATCH_MAX_PENDING, channel_capacity: DEFAULT_CHANNEL_CAPACITY }
   }
 }
 #[derive(Debug)]

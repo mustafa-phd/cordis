@@ -11,7 +11,7 @@ use crate::signing::write_file_atomic;
 use crate::wasm_host::builtin_config_schema;
 use crate::wasm_host::load_wasm_manifest_file;
 use crate::{
-  CANONICAL_WASI_CLOUD_WIT_FILES, CANONICAL_WASI_CLOUD_WORLD_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, CANONICAL_WASI_HTTP_WIT_FILES, CORDIS_PLUGIN_WIT_V1_0_0, SUPPORTED_WIT_WORLDS, encode_postcard,
+  CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_CLOUD_WIT_FILES, CANONICAL_WASI_CLOUD_WORLD_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, CANONICAL_WASI_HTTP_WIT_FILES, SUPPORTED_WIT_WORLDS, encode_postcard,
 };
 use cordis_fs::parent_dir_or_dot as base_dir;
 #[cfg(feature = "json")]
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 pub fn resolve_wit_contract(version: &str) -> Result<(&'static str, &'static str), String> {
   let t = version.trim();
   match t.strip_prefix(['v', 'V']).unwrap_or(t) {
-    "1.0.0" | "1.0" => Ok(("1.0.0", CORDIS_PLUGIN_WIT_V1_0_0)),
+    "1.0.0" | "1.0" => Ok(("1.0.0", CANONICAL_CORDIS_PLUGIN_WIT)),
     o => Err(format!("unsupported WIT version {o:?} (supported: 1.0.0)")),
   }
 }

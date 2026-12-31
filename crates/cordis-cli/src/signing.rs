@@ -448,10 +448,10 @@ fn read_passphrase_from_reader(reader: impl std::io::Read) -> Result<Zeroizing<V
   ensure(!buf.is_empty(), || "key passphrase cannot be empty".to_owned())?;
   Ok(buf)
 }
-pub(crate) fn read_passphrase_stdin() -> Result<Zeroizing<Vec<u8>>, String> {
+fn read_passphrase_stdin() -> Result<Zeroizing<Vec<u8>>, String> {
   read_passphrase_from_reader(std::io::stdin().lock())
 }
-fn resolve_passphrase(password_stdin: bool, explicit: Option<&[u8]>) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+pub(crate) fn resolve_passphrase(password_stdin: bool, explicit: Option<&[u8]>) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
   if let Some(pw) = explicit {
     ensure(!pw.is_empty(), || "secret key passphrase cannot be empty".to_owned())?;
     return Ok(Some(Zeroizing::new(pw.to_vec())));
@@ -537,24 +537,25 @@ fn inspect_secret_key_bytes(buf: &[u8], source: &str, passphrase: Option<&[u8]>,
   with_base64_fallback(buf, try_base64, |b| decode_secret_key_bytes_with_meta(b, source, passphrase, false).map(|(_, meta)| meta))
 }
 fn read_secret_key_source_bytes(source: &SecretKeySource) -> Result<(Zeroizing<Vec<u8>>, String, bool), String> {
+  let label = secret_key_source_label(source);
   match source {
     SecretKeySource::File(p) => {
       let mut buf = Zeroizing::new(Vec::new());
-      open_secret_key_checked(p)?.take((MAX_KEY_FILE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read secret key {}: {e}", p.display()))?;
-      ensure(buf.len() <= MAX_KEY_FILE_BYTES, || format!("secret key {} exceeds maximum allowed size ({MAX_KEY_FILE_BYTES} bytes)", p.display()))?;
-      Ok((buf, p.display().to_string(), false))
+      open_secret_key_checked(p)?.take((MAX_KEY_FILE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read secret key {label}: {e}"))?;
+      ensure(buf.len() <= MAX_KEY_FILE_BYTES, || format!("secret key {label} exceeds maximum allowed size ({MAX_KEY_FILE_BYTES} bytes)"))?;
+      Ok((buf, label, false))
     }
     SecretKeySource::Env(var) => {
       let raw = Zeroizing::new(std::env::var(var).map_err(|_| format!("signing key environment variable `{var}` is not set"))?);
       ensure(!raw.trim().is_empty(), || format!("signing key environment variable `{var}` is empty"))?;
       let bytes = decode_base64_secret_key(&raw).unwrap_or_else(|| Zeroizing::new(raw.as_bytes().to_vec()));
-      Ok((bytes, format!("env:{var}"), false))
+      Ok((bytes, label, false))
     }
     SecretKeySource::Stdin => {
       let mut buf = Zeroizing::new(Vec::new());
       std::io::stdin().lock().take((MAX_KEY_FILE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read secret key from stdin: {e}"))?;
       ensure(!buf.is_empty(), || "stdin did not provide a secret key".to_owned())?;
-      Ok((buf, "stdin".to_owned(), true))
+      Ok((buf, label, true))
     }
   }
 }

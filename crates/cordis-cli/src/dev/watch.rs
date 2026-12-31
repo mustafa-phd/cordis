@@ -1,19 +1,47 @@
 use super::*;
 
 #[cfg(feature = "hmr")]
-pub(super) fn collect_hmr_extra_dirs(cfg_dir: &Path, #[cfg(feature = "template")] tpl_services: &crate::runtime::TemplateServiceRegistry) -> Vec<PathBuf> {
+#[derive(Clone)]
+pub(super) struct HmrSyncCtx {
+  pub(super) hmr: WasmHmr,
+  include: Include,
+  fs: Fs,
+  cfg_dir: PathBuf,
   #[cfg(feature = "template")]
-  {
-    std::iter::once(cfg_dir.to_path_buf()).chain(tpl_services.root_dirs()).collect()
-  }
-  #[cfg(not(feature = "template"))]
-  {
-    vec![cfg_dir.to_path_buf()]
-  }
+  tpl_services: crate::runtime::TemplateServiceRegistry,
 }
 #[cfg(feature = "hmr")]
-pub(super) async fn sync_and_reload_hmr(hmr: &WasmHmr, include: &Include, fs: &Fs, extra_dirs: &[PathBuf], paths: &[String], output: CliOutputOptions) {
-  _ = (sync_hmr_wasm_plugins_async(hmr, include, fs, extra_dirs).await, log_hmr_reload_events(&hmr.reload_paths(paths).await, output));
+impl HmrSyncCtx {
+  pub(super) fn new(hmr: WasmHmr, rt: &NativeRuntime, fs: Fs, cfg_dir: PathBuf) -> Self {
+    Self {
+      hmr,
+      include: rt.include().clone(),
+      fs,
+      cfg_dir,
+      #[cfg(feature = "template")]
+      tpl_services: rt.template_services().clone(),
+    }
+  }
+  fn extra_dirs(&self) -> Vec<PathBuf> {
+    #[cfg(feature = "template")]
+    {
+      std::iter::once(self.cfg_dir.clone()).chain(self.tpl_services.root_dirs()).collect()
+    }
+    #[cfg(not(feature = "template"))]
+    {
+      vec![self.cfg_dir.clone()]
+    }
+  }
+  pub(super) async fn sync(&self) {
+    sync_hmr_wasm_plugins_async(&self.hmr, &self.include, &self.fs, &self.extra_dirs()).await;
+  }
+  pub(super) async fn sync_and_reload(&self, paths: &[String], output: CliOutputOptions) {
+    _ = (self.sync().await, log_hmr_reload_events(&self.hmr.reload_paths(paths).await, output));
+  }
+  pub(super) async fn settle_and_sync(&self) {
+    _ = self.include.settle().await;
+    self.sync().await;
+  }
 }
 #[cfg(feature = "hmr")]
 pub(super) fn log_hmr_reload_events(events: &[ReloadEvent], output: CliOutputOptions) {
@@ -355,11 +383,7 @@ pub async fn reload_dev_specs_with_env_on_watch_batch(
     crate::blocking(
       move || {
         let env_res = load_cli_env_for_config(&cp, &eo, Some(&pe)).map_err(|e| crate::builder::bctx("failed to load .env files", e))?;
-        let mut specs = crate::builder::resolve_specs_sync(&cp, &bo, &env_res, eo.env_prefix.as_deref(), &ov)?;
-        if !pl.is_empty() {
-          let selected = crate::builder::select_plugin_ids(&specs, &pl, &cp)?;
-          specs.retain(|s| selected.contains(s.id.as_str()));
-        }
+        let specs = crate::builder::resolve_filtered_specs_sync(&cp, &bo, &env_res, eo.env_prefix.as_deref(), &ov, &pl, None)?;
         Ok((specs, env_res))
       },
       |e| crate::builder::bctx("reload dev specs task failed", e),

@@ -654,6 +654,10 @@ pub fn build_runtime_trust_store(trust_keys: &[String], extra_keys: &[MlDsa65Pub
     })
     .transpose()
 }
+#[cfg(feature = "builder")]
+pub(crate) async fn build_runtime_trust_store_async(trust_keys: Vec<String>, extra_keys: Vec<MlDsa65PublicKey>, primary_base: PathBuf, fallback_base: PathBuf) -> Result<Option<TrustStore>, String> {
+  crate::blocking(move || build_runtime_trust_store(&trust_keys, &extra_keys, Some(&primary_base), Some(&fallback_base)), |e| format!("refresh dev trust store task failed: {e}")).await
+}
 type WatchHandle = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
 pub(crate) struct EnvWatchGuard(Vec<WatchHandle>);
 #[derive(Default)]

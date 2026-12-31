@@ -24,9 +24,23 @@ const collectDefaultTestFiles = () => {
   return [...new Set(files)].sort()
 }
 
+const collectArgFiles = (args) => {
+  const out = []
+  for (const target of args) {
+    if (!fs.existsSync(target)) continue
+    const st = fs.statSync(target)
+    if (st.isDirectory()) {
+      collectRsFiles(target, out)
+    } else if (st.isFile()) {
+      out.push(target.split(path.sep).join('/'))
+    }
+  }
+  return [...new Set(out)].sort()
+}
+
 const rawArgs = process.argv.slice(2)
 const cliArgs = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs
-const files = cliArgs.length ? cliArgs.filter((f) => fs.existsSync(f)) : collectDefaultTestFiles()
+const files = cliArgs.length ? collectArgFiles(cliArgs) : collectDefaultTestFiles()
 
 const Q = "'"
 const stripRust = (src) => {
@@ -58,23 +72,31 @@ const stripRust = (src) => {
           i++
         }
       }
-    } else if (
-      (c === 'r' || c === 'b' || c === 'c') &&
-      (i === 0 || !/\w/.test(src[i - 1])) &&
-      /^(?:b|c)?r(#*)"/.test(src.slice(i, i + 16))
-    ) {
-      const m = src.slice(i, i + 16).match(/^(?:b|c)?r(#*)"/)
-      const end = '"' + m[1]
-      out += ' '.repeat(m[0].length)
-      i += m[0].length
-      while (i < src.length && !src.startsWith(end, i)) {
-        out += src[i] === '\n' ? '\n' : ' '
-        i++
+    } else if ((c === 'r' || c === 'b' || c === 'c') && (i === 0 || !/\w/.test(src[i - 1]))) {
+      let k = c === 'r' ? i + 1 : src[i + 1] === 'r' ? i + 2 : -1
+      if (k !== -1) {
+        let hashes = 0
+        while (src[k] === '#') {
+          hashes++
+          k++
+        }
+        if (src[k] === '"') {
+          const end = '"' + '#'.repeat(hashes)
+          out += ' '.repeat(k - i + 1)
+          i = k + 1
+          while (i < src.length && !src.startsWith(end, i)) {
+            out += src[i] === '\n' ? '\n' : ' '
+            i++
+          }
+          if (i < src.length) {
+            out += ' '.repeat(end.length)
+            i += end.length
+          }
+          continue
+        }
       }
-      if (i < src.length) {
-        out += ' '.repeat(end.length)
-        i += end.length
-      }
+      out += c
+      i++
     } else if (c === '"') {
       out += ' '
       i++
@@ -93,7 +115,7 @@ const stripRust = (src) => {
       }
     } else if (c === Q) {
       if (n === '\\') {
-        const end = src.indexOf(Q, i + 2)
+        const end = src.indexOf(Q, i + 3)
         const nl = src.indexOf('\n', i)
         if (end !== -1 && (nl === -1 || end < nl)) {
           out += ' '.repeat(end - i + 1)
