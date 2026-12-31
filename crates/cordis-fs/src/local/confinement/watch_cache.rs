@@ -1,5 +1,15 @@
 use super::*;
 use crate::local::path_trie::PathTrie;
+#[cfg(target_os = "linux")]
+use rustix::{
+  event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
+  fd::OwnedFd,
+  fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags},
+  io::Errno,
+};
+use std::sync::LazyLock;
+#[cfg(target_os = "linux")]
+use std::{mem::MaybeUninit, os::unix::ffi::OsStrExt, thread::JoinHandle};
 
 const ROOT_CACHE_MAX: usize = 256;
 const RING_NONE: usize = usize::MAX;
@@ -21,9 +31,11 @@ pub(super) fn mark_watch_detached(state: &AtomicU64) {
 pub(super) fn mark_watch_evicted(state: &AtomicU64) {
   let _ = state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| Some((s.wrapping_add(WATCH_GEN_STEP) & !WATCH_ACTIVE) | WATCH_DIRTY | WATCH_DETACHED | WATCH_EVICTED));
 }
+#[cfg(not(target_os = "linux"))]
 fn is_detaching_event(kind: EventKind) -> bool {
   matches!(kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_) | ModifyKind::Any) | EventKind::Any | EventKind::Other)
 }
+#[cfg(not(target_os = "linux"))]
 fn is_invalidating_event(kind: EventKind) -> bool {
   matches!(kind, EventKind::Create(_)) || is_detaching_event(kind)
 }
@@ -74,6 +86,7 @@ impl WatchRegistry {
     self.live_watches.clear();
     self.live_trie.clear();
   }
+  #[cfg(not(target_os = "linux"))]
   fn mark_all(&mut self) {
     mark_weak_map(&mut self.all, mark_watch_dirty);
   }
@@ -144,14 +157,190 @@ impl WatchRegistry {
   }
 }
 
+#[cfg(target_os = "linux")]
+const LINUX_ROOT_WATCH_FLAGS: WatchFlags =
+  WatchFlags::CREATE.union(WatchFlags::DELETE).union(WatchFlags::DELETE_SELF).union(WatchFlags::MOVE_SELF).union(WatchFlags::MOVED_FROM).union(WatchFlags::MOVED_TO).union(WatchFlags::DONT_FOLLOW);
+
+#[cfg(target_os = "linux")]
+const LINUX_DETACH_FLAGS: ReadFlags = ReadFlags::DELETE.union(ReadFlags::DELETE_SELF).union(ReadFlags::MOVE_SELF).union(ReadFlags::MOVED_FROM).union(ReadFlags::MOVED_TO).union(ReadFlags::UNMOUNT);
+
+#[cfg(target_os = "linux")]
+fn run_linux_root_reader(fd: &OwnedFd, wake_fd: &OwnedFd, wd_to_path: &RwLock<FastHashMap<i32, PathBuf>>, registry: &Mutex<WatchRegistry>, shutdown: &AtomicBool) {
+  let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
+  'outer: while !shutdown.load(Ordering::Acquire) {
+    let mut reader = inotify::Reader::new(fd, &mut buf);
+    loop {
+      if shutdown.load(Ordering::Acquire) {
+        break 'outer;
+      }
+      let ev = match reader.next() {
+        Ok(ev) => ev,
+        Err(Errno::INTR) => continue,
+        Err(Errno::AGAIN) => break,
+        Err(_) => {
+          let mut reg = lock(registry);
+          if !shutdown.load(Ordering::Acquire) {
+            reg.detach_all();
+          }
+          break 'outer;
+        }
+      };
+      if shutdown.load(Ordering::Acquire) {
+        break 'outer;
+      }
+      let flags = ev.events();
+      if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
+        let mut reg = lock(registry);
+        if !shutdown.load(Ordering::Acquire) {
+          reg.detach_all();
+        }
+        continue;
+      }
+      if flags.contains(ReadFlags::IGNORED) {
+        continue;
+      }
+      let is_detach = flags.intersects(LINUX_DETACH_FLAGS);
+      let is_create = flags.contains(ReadFlags::CREATE);
+      if !is_detach && !is_create {
+        continue;
+      }
+      let path = {
+        let map = read(wd_to_path);
+        let Some(base) = map.get(&ev.wd()) else { continue };
+        match ev.file_name() {
+          Some(name) => {
+            let name_bytes = name.to_bytes();
+            let mut pb = PathBuf::with_capacity(base.as_os_str().len() + 1 + name_bytes.len());
+            pb.push(base);
+            pb.push(OsStr::from_bytes(name_bytes));
+            pb
+          }
+          None => base.clone(),
+        }
+      };
+      let mut reg = lock(registry);
+      if shutdown.load(Ordering::Acquire) {
+        break 'outer;
+      }
+      if is_detach {
+        let mut desc = Vec::new();
+        reg.live_trie.visit_subtree(&path, false, |cand| desc.push(cand.clone()));
+        reg.detach_paths(std::slice::from_ref(&path));
+        if !desc.is_empty() {
+          reg.detach_paths(&desc);
+        }
+      } else {
+        reg.mark_paths(std::slice::from_ref(&path));
+      }
+    }
+    if shutdown.load(Ordering::Acquire) {
+      break;
+    }
+    loop {
+      let mut fds = [PollFd::new(fd, PollFlags::IN), PollFd::new(wake_fd, PollFlags::IN)];
+      match poll(&mut fds, None) {
+        Ok(_) => {
+          if fds[1].revents().contains(PollFlags::IN) || shutdown.load(Ordering::Acquire) {
+            break 'outer;
+          }
+          break;
+        }
+        Err(Errno::INTR) => {
+          if shutdown.load(Ordering::Acquire) {
+            break 'outer;
+          }
+        }
+        Err(_) => {
+          let mut reg = lock(registry);
+          if !shutdown.load(Ordering::Acquire) {
+            reg.detach_all();
+          }
+          break 'outer;
+        }
+      }
+    }
+  }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxRootWatcher {
+  fd: Arc<OwnedFd>,
+  wake_fd: Arc<OwnedFd>,
+  wd_to_path: Arc<RwLock<FastHashMap<i32, PathBuf>>>,
+  path_to_wd: FastHashMap<PathBuf, i32>,
+  shutdown: Arc<AtomicBool>,
+  reader: Option<JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxRootWatcher {
+  fn start(registry: Arc<Mutex<WatchRegistry>>) -> Option<Self> {
+    let fd = Arc::new(inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?);
+    let wake_fd = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).ok()?);
+    let wd_to_path = Arc::new(RwLock::new(FastHashMap::default()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (r_fd, r_wake, r_map, r_sh) = (Arc::clone(&fd), Arc::clone(&wake_fd), Arc::clone(&wd_to_path), Arc::clone(&shutdown));
+    let reader = std::thread::Builder::new().name("cordis-fs-root".into()).spawn(move || run_linux_root_reader(&r_fd, &r_wake, &r_map, &registry, &r_sh)).ok()?;
+    Some(Self { fd, wake_fd, wd_to_path, path_to_wd: FastHashMap::default(), shutdown, reader: Some(reader) })
+  }
+
+  fn watch_path(&mut self, path: &Path) -> Result<(), Errno> {
+    self.unwatch_path(path);
+    let wd = inotify::add_watch(&*self.fd, path, LINUX_ROOT_WATCH_FLAGS)?;
+    self.path_to_wd.insert(path.to_path_buf(), wd);
+    write(&self.wd_to_path).insert(wd, path.to_path_buf());
+    Ok(())
+  }
+
+  fn unwatch_path(&mut self, path: &Path) {
+    if let Some(wd) = self.path_to_wd.remove(path) {
+      let mut map = write(&self.wd_to_path);
+      if map.get(&wd).is_some_and(|cur| cur == path) {
+        map.remove(&wd);
+        let _ = inotify::remove_watch(&*self.fd, wd);
+      }
+    }
+  }
+
+  fn signal_shutdown(&self) {
+    self.shutdown.store(true, Ordering::Release);
+    let _ = rustix::io::write(&*self.wake_fd, &1u64.to_ne_bytes());
+  }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxRootWatcher {
+  fn drop(&mut self) {
+    self.signal_shutdown();
+    if let Some(handle) = self.reader.take()
+      && handle.thread().id() != std::thread::current().id()
+    {
+      let _ = handle.join();
+    }
+    self.path_to_wd.clear();
+    write(&self.wd_to_path).clear();
+  }
+}
+
+#[cfg(target_os = "linux")]
+type PlatformRootWatcher = LinuxRootWatcher;
+#[cfg(not(target_os = "linux"))]
+type PlatformRootWatcher = RecommendedWatcher;
+
+static ROOT_WATCH_HUB: LazyLock<RootWatchHub> = LazyLock::new(RootWatchHub::new);
+
 pub(super) struct RootWatchHub {
-  watcher: Mutex<Option<RecommendedWatcher>>,
+  watcher: Mutex<Option<PlatformRootWatcher>>,
   registry: Arc<Mutex<WatchRegistry>>,
 }
 impl RootWatchHub {
+  pub(super) fn global() -> &'static Self {
+    &ROOT_WATCH_HUB
+  }
   fn new() -> Self {
     Self { watcher: Mutex::new(None), registry: Arc::new(Mutex::new(WatchRegistry::default())) }
   }
+  #[cfg(not(target_os = "linux"))]
   fn handle_event(registry: &Mutex<WatchRegistry>, res: notify::Result<Event>) {
     match res {
       Err(_) => lock(registry).detach_all(),
@@ -172,13 +361,16 @@ impl RootWatchHub {
       Ok(_) => {}
     }
   }
-  pub(super) fn register(self: &Arc<Self>, paths: Vec<PathBuf>, state: &Arc<AtomicU64>) -> Option<RootWatchGuard> {
+  pub(super) fn register(&self, paths: Vec<PathBuf>, state: &Arc<AtomicU64>) -> Option<RootWatchGuard> {
     if paths.is_empty() {
       return None;
     }
     let mut watcher_slot = lock(&self.watcher);
     if watcher_slot.is_none() {
       let reg = Arc::clone(&self.registry);
+      #[cfg(target_os = "linux")]
+      let nw = LinuxRootWatcher::start(reg)?;
+      #[cfg(not(target_os = "linux"))]
       let nw = RecommendedWatcher::new(move |res| Self::handle_event(&reg, res), Config::default().with_follow_symlinks(false)).ok()?;
       *watcher_slot = Some(nw);
     }
@@ -187,8 +379,14 @@ impl RootWatchHub {
     let mut failed = false;
     if let Some(nw) = watcher_slot.as_mut() {
       for p in &to_watch {
-        let _ = nw.unwatch(p);
-        if nw.watch(p, RecursiveMode::NonRecursive).is_ok() {
+        #[cfg(target_os = "linux")]
+        let ok = nw.watch_path(p).is_ok();
+        #[cfg(not(target_os = "linux"))]
+        let ok = {
+          let _ = nw.unwatch(p);
+          nw.watch(p, RecursiveMode::NonRecursive).is_ok()
+        };
+        if ok {
           added.push(p.clone());
         } else {
           failed = true;
@@ -197,12 +395,23 @@ impl RootWatchHub {
       }
       if failed {
         for p in &added {
+          #[cfg(target_os = "linux")]
+          nw.unwatch_path(p);
+          #[cfg(not(target_os = "linux"))]
           let _ = nw.unwatch(p);
         }
       }
     }
     if failed {
-      let dropped = lock(&self.registry).os_refs.is_empty().then(|| watcher_slot.take()).flatten();
+      let dropped = if lock(&self.registry).os_refs.is_empty() {
+        #[cfg(target_os = "linux")]
+        if let Some(nw) = watcher_slot.as_ref() {
+          nw.signal_shutdown();
+        }
+        watcher_slot.take()
+      } else {
+        None
+      };
       drop(watcher_slot);
       drop(dropped);
       return None;
@@ -215,30 +424,40 @@ impl RootWatchHub {
       reg.add_refs(&paths, state)
     };
     drop(watcher_slot);
-    Some(RootWatchGuard { hub: Arc::clone(self), id, paths })
+    Some(RootWatchGuard { id, paths })
   }
   fn unregister(&self, id: u64, paths: &[PathBuf]) {
     let mut watcher_slot = lock(&self.watcher);
     let (to_unwatch, should_drop) = lock(&self.registry).remove_refs(id, paths);
-    if let Some(nw) = watcher_slot.as_mut() {
+    if !should_drop && let Some(nw) = watcher_slot.as_mut() {
       for p in &to_unwatch {
+        #[cfg(target_os = "linux")]
+        nw.unwatch_path(p);
+        #[cfg(not(target_os = "linux"))]
         let _ = nw.unwatch(p);
       }
     }
-    let dropped = should_drop.then(|| watcher_slot.take()).flatten();
+    let dropped = if should_drop {
+      #[cfg(target_os = "linux")]
+      if let Some(nw) = watcher_slot.as_ref() {
+        nw.signal_shutdown();
+      }
+      watcher_slot.take()
+    } else {
+      None
+    };
     drop(watcher_slot);
     drop(dropped);
   }
 }
 
 pub(super) struct RootWatchGuard {
-  hub: Arc<RootWatchHub>,
   id: u64,
   paths: Vec<PathBuf>,
 }
 impl Drop for RootWatchGuard {
   fn drop(&mut self) {
-    self.hub.unregister(self.id, &self.paths);
+    RootWatchHub::global().unregister(self.id, &self.paths);
   }
 }
 
@@ -352,7 +571,6 @@ pub(in crate::local) struct RootCache {
   inner: RwLock<RootCacheInner>,
   count: AtomicUsize,
   pinned: Option<(Arc<Path>, ArcSwapOption<ConfinedDir>)>,
-  pub(super) watcher: Arc<RootWatchHub>,
 }
 impl RootCache {
   pub(in crate::local) fn new() -> Self {
@@ -362,7 +580,7 @@ impl RootCache {
     Self::with_pinned(Some(root))
   }
   fn with_pinned(pinned: Option<Arc<Path>>) -> Self {
-    Self { inner: RwLock::new(RootCacheInner::new()), count: AtomicUsize::new(0), pinned: pinned.map(|p| (p, ArcSwapOption::empty())), watcher: Arc::new(RootWatchHub::new()) }
+    Self { inner: RwLock::new(RootCacheInner::new()), count: AtomicUsize::new(0), pinned: pinned.map(|p| (p, ArcSwapOption::empty())) }
   }
   pub(in crate::local) fn len(&self) -> usize {
     read(&self.inner).map.len()
