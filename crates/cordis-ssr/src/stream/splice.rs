@@ -48,6 +48,9 @@ pub(super) fn write_bootstrap_scripts(out: &mut String, nonce: Option<&str>, opt
   }
 }
 pub(super) fn find_closing_tail_start(s: &str, known_root_data: impl FnOnce(usize) -> Option<bool>) -> Option<usize> {
+  find_closing_tail_start_with_head(s, None, known_root_data)
+}
+pub(super) fn find_closing_tail_start_with_head(s: &str, head_prefix: Option<(&HeadShell, &str)>, known_root_data: impl FnOnce(usize) -> Option<bool>) -> Option<usize> {
   let strip_tag = |b: &[u8], tag: &[u8]| {
     let end = b.iter().rposition(|c| !c.is_ascii_whitespace()).filter(|&e| b[e] == b'>')?;
     let i = b[..end].iter().rposition(|c| !c.is_ascii_whitespace()).map_or(0, |p| p + 1);
@@ -59,7 +62,25 @@ pub(super) fn find_closing_tail_start(s: &str, known_root_data: impl FnOnce(usiz
     return ok.then_some(idx);
   }
   let mut scan = crate::scan::Html5Scanner::default();
-  scan.feed_raw(&s[..idx]);
+  match head_prefix {
+    Some(((Some(pre), close_tag), head_html)) => {
+      scan.feed_raw(pre);
+      scan.feed_raw(head_html);
+      if let Some(tag) = close_tag {
+        scan.feed_raw("</");
+        scan.feed_raw(tag);
+        scan.feed_raw(">");
+      }
+      scan.feed_raw(&s[..idx]);
+    }
+    Some(((None, _), head_html)) if !head_html.is_empty() => {
+      let head_pos = find_doc_markers(&s[..idx], true, false, false).0.unwrap_or(0);
+      scan.feed_raw(&s[..head_pos]);
+      scan.feed_raw(head_html);
+      scan.feed_raw(&s[head_pos..idx]);
+    }
+    _ => scan.feed_raw(&s[..idx]),
+  }
   scan.is_root_data().then_some(idx)
 }
 pub(super) fn write_tpl_open(o: &mut String, id_prefix: &str, user_prefix: &str, id: u64, dup_attr: Option<&str>, suffix: &str) {

@@ -7,7 +7,7 @@ use super::{
   blocking::resolve_blocking_slice_inner,
   check_aborted, check_max_bytes,
   engine::{EngineMode, StreamEngine},
-  find_closing_tail_start,
+  find_closing_tail_start_with_head,
   in_order::InOrderMode,
   limit_err, make_to, notify_prepare_err, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
   walk::{
@@ -258,7 +258,7 @@ pub async fn prerender_with_options(mut html: Html, opts: &RenderOptions) -> Res
     ),
   )?;
   let (mut slots, _, nid) = walk_state;
-  let tail = find_closing_tail_start(&body, |idx| budget.tail_root_data(idx)).map(|idx| body.split_off(idx));
+  let tail = find_closing_tail_start_with_head(&body, budget.head_non_root_data.then_some((&shell, &head_html)), |idx| budget.tail_root_data(idx)).map(|idx| body.split_off(idx));
   let (prelude, nonce_offsets) =
     assemble_prerender_prelude(shell, (head_html, body), &root_attrs, (pre_offsets, head_offsets, body_offsets), &mut slots, (pre_slot_end, body_slot_end), opts.max_output_bytes)?;
   check_max_bytes(prelude.len().saturating_add(tail.as_deref().map_or(0, str::len)), opts.max_output_bytes)?;
