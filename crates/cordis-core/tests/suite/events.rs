@@ -9595,3 +9595,369 @@ fn sync_emit_rotating_topics_and_unrelated_wildcard_stay_correct() {
   assert_eq!(total.load(Ordering::Relaxed), 80);
   assert_eq!(wild_hits.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn fast_packed_bail_sync_short_circuit_error_panic_scope_and_disposal() {
+  cordis_core::event_key!(FastBailEv => "fast-packed/bail-sync", SyncMode, i32, Option<i32>);
+
+  // Single listener fast path (FastSlice::One)
+  let root = Context::new();
+  let _d0 = root.on_default::<FastBailEv, _>(|v| Ok((*v > 0).then_some(*v * 2))).unwrap();
+  assert_eq!(root.bail::<FastBailEv, _>(&0).unwrap(), None);
+  assert_eq!(root.bail::<FastBailEv, _>(&5).unwrap(), Some(10));
+
+  // Two listeners + mid-dispatch disposal (FastSlice::Two)
+  let root2 = Context::new();
+  let second_slot: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+  let slot_c = Arc::clone(&second_slot);
+  let calls = cnt_new();
+  let c1 = Arc::clone(&calls);
+  let _da = root2
+    .on::<FastBailEv, _>(
+      move |_| {
+        if let Some(d) = slot_c.lock().unwrap().take() {
+          d.dispose_sync().unwrap();
+        }
+        Ok(None)
+      },
+      opt_p(1),
+    )
+    .unwrap();
+  let db = root2
+    .on::<FastBailEv, _>(
+      move |v| {
+        c1.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(*v))
+      },
+      opt_p(2),
+    )
+    .unwrap();
+  *second_slot.lock().unwrap() = Some(db);
+  assert_eq!(root2.bail::<FastBailEv, _>(&7).unwrap(), None);
+  assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+  // Many listeners: short-circuit, error stop, panic stop
+  let root3 = Context::new();
+  let log = log_new::<&'static str>();
+  let (l1, l2, l3) = (Arc::clone(&log), Arc::clone(&log), Arc::clone(&log));
+  let _d1 = root3
+    .on::<FastBailEv, _>(
+      move |v| {
+        l1.lock().unwrap().push("p1");
+        if *v == -1 {
+          return Err(CoreError::custom("bail-err"));
+        }
+        if *v == -2 {
+          panic!("bail-panic");
+        }
+        Ok(None)
+      },
+      opt_p(1),
+    )
+    .unwrap();
+  let _d2 = root3
+    .on::<FastBailEv, _>(
+      move |v| {
+        l2.lock().unwrap().push("p2");
+        Ok((*v > 10).then_some(*v + 1))
+      },
+      opt_p(2),
+    )
+    .unwrap();
+  let _d3 = root3
+    .on::<FastBailEv, _>(
+      move |_| {
+        l3.lock().unwrap().push("p3");
+        Ok(Some(999))
+      },
+      opt_p(3),
+    )
+    .unwrap();
+  assert_eq!(root3.bail::<FastBailEv, _>(&20).unwrap(), Some(21));
+  assert_eq!(log_take(&log), vec!["p1", "p2"]);
+  let err = root3.bail::<FastBailEv, _>(&-1).unwrap_err();
+  assert!(err.to_string().contains("bail-err"));
+  assert_eq!(log_take(&log), vec!["p1"]);
+  let perr = root3.bail::<FastBailEv, _>(&-2).unwrap_err();
+  assert!(perr.to_string().contains("bail-panic"));
+  assert_eq!(log_take(&log), vec!["p1"]);
+
+  // Scope isolation
+  let root4 = Context::new();
+  let child_a = root4.with_child_scope();
+  let child_b = root4.with_child_scope();
+  let _da = child_a.on::<FastBailEv, _>(|_| Ok(Some(1)), opt_p(1)).unwrap();
+  let _db = child_b.on::<FastBailEv, _>(|_| Ok(Some(2)), opt_p(2)).unwrap();
+  let _dg = root4.on::<FastBailEv, _>(|_| Ok(Some(3)), EventOptions::priority(3).with_global(true)).unwrap();
+  assert_eq!(child_a.bail::<FastBailEv, _>(&0).unwrap(), Some(1));
+  assert_eq!(child_b.bail::<FastBailEv, _>(&0).unwrap(), Some(2));
+  assert_eq!(root4.bail::<FastBailEv, _>(&0).unwrap(), Some(3));
+}
+
+#[tokio::test]
+async fn fast_packed_bail_async_short_circuit_pending_error_panic_scope_and_disposal() {
+  cordis_core::event_key!(FastBailAsyncEv => "fast-packed/bail-async", AsyncMode, i32, Option<i32>);
+
+  let root = Context::new();
+  let log = log_new::<&'static str>();
+  let (l1, l2, l3) = (Arc::clone(&log), Arc::clone(&log), Arc::clone(&log));
+  let _d1 = root
+    .on_async::<FastBailAsyncEv, _, _>(
+      move |v| {
+        let l = Arc::clone(&l1);
+        async move {
+          tokio::task::yield_now().await;
+          l.lock().unwrap().push("a1");
+          if *v == -1 {
+            return Err(CoreError::custom("async-bail-err"));
+          }
+          if *v == -2 {
+            panic!("async-bail-panic");
+          }
+          Ok(None)
+        }
+      },
+      opt_p(1),
+    )
+    .unwrap();
+  let _d2 = root
+    .on_async::<FastBailAsyncEv, _, _>(
+      move |v| {
+        let l = Arc::clone(&l2);
+        async move {
+          tokio::task::yield_now().await;
+          l.lock().unwrap().push("a2");
+          Ok((*v > 0).then_some(*v + 10))
+        }
+      },
+      opt_p(2),
+    )
+    .unwrap();
+  let _d3 = root
+    .on_async::<FastBailAsyncEv, _, _>(
+      move |_| {
+        let l = Arc::clone(&l3);
+        async move {
+          l.lock().unwrap().push("a3");
+          Ok(Some(999))
+        }
+      },
+      opt_p(3),
+    )
+    .unwrap();
+
+  assert_eq!(root.bail_async::<FastBailAsyncEv, _>(Arc::new(5)).await.unwrap(), Some(15));
+  assert_eq!(log_take(&log), vec!["a1", "a2"]);
+  let err = root.bail_async::<FastBailAsyncEv, _>(Arc::new(-1)).await.unwrap_err();
+  assert!(err.to_string().contains("async-bail-err"));
+  assert_eq!(log_take(&log), vec!["a1"]);
+  let perr = root.bail_async::<FastBailAsyncEv, _>(Arc::new(-2)).await.unwrap_err();
+  assert!(perr.to_string().contains("async-bail-panic"));
+  assert_eq!(log_take(&log), vec!["a1"]);
+
+  // Scope isolation + mid-dispatch disposal
+  let root2 = Context::new();
+  let child = root2.with_child_scope();
+  let other = root2.with_child_scope();
+  let disp_slot: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+  let slot_c = Arc::clone(&disp_slot);
+  let _d_other = other.on_async::<FastBailAsyncEv, _, _>(|_| std::future::ready(Ok(Some(100))), opt_p(0)).unwrap();
+  let _d_first = child
+    .on_async::<FastBailAsyncEv, _, _>(
+      move |_| {
+        let s = Arc::clone(&slot_c);
+        async move {
+          if let Some(d) = s.lock().unwrap().take() {
+            d.dispose_sync().unwrap();
+          }
+          Ok(None)
+        }
+      },
+      opt_p(1),
+    )
+    .unwrap();
+  let d_victim = child.on_async::<FastBailAsyncEv, _, _>(|_| std::future::ready(Ok(Some(200))), opt_p(2)).unwrap();
+  *disp_slot.lock().unwrap() = Some(d_victim);
+  let _d_tail = child.on_async::<FastBailAsyncEv, _, _>(|_| std::future::ready(Ok(Some(300))), opt_p(3)).unwrap();
+  assert_eq!(child.bail_async::<FastBailAsyncEv, _>(Arc::new(1)).await.unwrap(), Some(300));
+}
+
+#[test]
+fn fast_packed_emit_collect_priority_errors_panics_and_unit() {
+  cordis_core::event_key!(FastCollectEv => "fast-packed/collect-sync", SyncMode, i32, i32);
+  cordis_core::event_key!(FastCollectUnitEv => "fast-packed/collect-unit", SyncMode, i32, ());
+
+  let root = Context::new();
+  let _d3 = root.on::<FastCollectEv, _>(|v| Ok(*v + 3), opt_p(30)).unwrap();
+  let _d1 = root.on::<FastCollectEv, _>(|v| Ok(*v + 1), opt_p(10)).unwrap();
+  let _d2 = root.on::<FastCollectEv, _>(|v| Ok(*v + 2), opt_p(20)).unwrap();
+  assert_eq!(root.emit_collect::<FastCollectEv>(&10).unwrap(), vec![11, 12, 13]);
+
+  // Unit output emit_collect stays on fast path without packing output_fast
+  let _du1 = root.on_default::<FastCollectUnitEv, _>(|_| Ok(())).unwrap();
+  let _du2 = root.on_default::<FastCollectUnitEv, _>(|_| Ok(())).unwrap();
+  assert_eq!(root.emit_collect::<FastCollectUnitEv>(&1).unwrap().len(), 2);
+
+  // Error + panic aggregation across remaining listeners
+  let root2 = Context::new();
+  let tail_ran = cnt_new();
+  let tr = Arc::clone(&tail_ran);
+  let _e1 = root2.on::<FastCollectEv, _>(|_| panic!("collect-panic-1"), opt_p(1)).unwrap();
+  let _e2 = root2.on::<FastCollectEv, _>(|_| Err(CoreError::custom("collect-err-2")), opt_p(2)).unwrap();
+  let _e3 = root2.on::<FastCollectEv, _>(|_| panic!("collect-panic-3"), opt_p(3)).unwrap();
+  let _e4 = root2
+    .on::<FastCollectEv, _>(
+      move |v| {
+        tr.fetch_add(1, Ordering::SeqCst);
+        Ok(*v + 4)
+      },
+      opt_p(4),
+    )
+    .unwrap();
+  let agg = root2.emit_collect::<FastCollectEv>(&5).unwrap_err();
+  assert_eq!(tail_ran.load(Ordering::SeqCst), 1);
+  assert_eq!(agg.errors.len(), 3);
+  assert!(agg.errors[0].contains("collect-panic-1"));
+  assert!(agg.errors[1].contains("collect-err-2"));
+  assert!(agg.errors[2].contains("collect-panic-3"));
+}
+
+#[tokio::test]
+async fn fast_packed_async_collect_priority_pending_errors_and_panics() {
+  cordis_core::event_key!(FastCollectAsyncEv => "fast-packed/collect-async", AsyncMode, i32, i32);
+
+  let root = Context::new();
+  let _d3 = root
+    .on_async::<FastCollectAsyncEv, _, _>(
+      |v| async move {
+        tokio::task::yield_now().await;
+        Ok(*v + 30)
+      },
+      opt_p(30),
+    )
+    .unwrap();
+  let _d1 = root
+    .on_async::<FastCollectAsyncEv, _, _>(
+      |v| async move {
+        tokio::task::yield_now().await;
+        Ok(*v + 10)
+      },
+      opt_p(10),
+    )
+    .unwrap();
+  let _d2 = root.on_async::<FastCollectAsyncEv, _, _>(|v| std::future::ready(Ok(*v + 20)), opt_p(20)).unwrap();
+
+  assert_eq!(root.serial_collect::<FastCollectAsyncEv>(Arc::new(1)).await.unwrap(), vec![11, 21, 31]);
+  assert_eq!(root.parallel_collect::<FastCollectAsyncEv>(Arc::new(2), 2).await.unwrap(), vec![12, 22, 32]);
+
+  // Aggregate errors and panics across remaining listeners
+  let root2 = Context::new();
+  let tail_ran = cnt_new();
+  let tr = Arc::clone(&tail_ran);
+  let _e1 = root2
+    .on_async::<FastCollectAsyncEv, _, _>(
+      |_| async {
+        tokio::task::yield_now().await;
+        panic!("async-collect-panic");
+      },
+      opt_p(1),
+    )
+    .unwrap();
+  let _e2 = root2.on_async::<FastCollectAsyncEv, _, _>(|_| std::future::ready(Err(CoreError::custom("async-collect-err"))), opt_p(2)).unwrap();
+  let _e3 = root2
+    .on_async::<FastCollectAsyncEv, _, _>(
+      move |v| {
+        let t = Arc::clone(&tr);
+        async move {
+          t.fetch_add(1, Ordering::SeqCst);
+          Ok(*v)
+        }
+      },
+      opt_p(3),
+    )
+    .unwrap();
+  let agg_s = root2.serial_collect::<FastCollectAsyncEv>(Arc::new(7)).await.unwrap_err();
+  assert_eq!(agg_s.errors.len(), 2);
+  let agg_p = root2.parallel_collect::<FastCollectAsyncEv>(Arc::new(7), 2).await.unwrap_err();
+  assert_eq!(agg_p.errors.len(), 2);
+  assert_eq!(tail_ran.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn fast_packed_bail_and_collect_slow_fallbacks() {
+  use cordis_core::prelude::EventListenerObserver;
+  cordis_core::event_key!(FbBailSync => "fast-packed/fb-bail-sync", SyncMode, i32, Option<i32>);
+  cordis_core::event_key!(FbBailSyncWrong => "fast-packed/fb-bail-sync", SyncMode, i32, Option<String>);
+  cordis_core::event_key!(FbBailAsync => "fast-packed/fb-bail-async", AsyncMode, i32, Option<i32>);
+  cordis_core::event_key!(FbBailAsyncWrong => "fast-packed/fb-bail-async", AsyncMode, i32, Option<String>);
+  cordis_core::event_key!(FbCollectSync => "fast-packed/fb-collect-sync", SyncMode, i32, i32);
+  cordis_core::event_key!(FbCollectSyncWrong => "fast-packed/fb-collect-sync", SyncMode, i32, String);
+  cordis_core::event_key!(FbCollectAsync => "fast-packed/fb-collect-async", AsyncMode, i32, i32);
+  cordis_core::event_key!(FbCollectAsyncWrong => "fast-packed/fb-collect-async", AsyncMode, i32, String);
+
+  struct CountObs(Arc<AtomicUsize>);
+  impl EventListenerObserver for CountObs {
+    fn on_enter(&self, _: &cordis_core::ListenerEvent<'_>) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  let root = RootHandle::new();
+  let ctx = root.context();
+  let _d1 = ctx.on_default::<FbBailSync, _>(|v| Ok(Some(*v + 1))).unwrap();
+  let _d2 = ctx.on_async_default::<FbBailAsync, _, _>(|v| std::future::ready(Ok(Some(*v + 2)))).unwrap();
+  let _d3 = ctx.on_default::<FbCollectSync, _>(|v| Ok(*v + 3)).unwrap();
+  let _d4 = ctx.on_async_default::<FbCollectAsync, _, _>(|v| std::future::ready(Ok(*v + 4))).unwrap();
+
+  // Warm fast paths first
+  assert_eq!(ctx.bail::<FbBailSync, _>(&1).unwrap(), Some(2));
+  assert_eq!(ctx.bail_async::<FbBailAsync, _>(Arc::new(1)).await.unwrap(), Some(3));
+  assert_eq!(ctx.emit_collect::<FbCollectSync>(&1).unwrap(), vec![4]);
+  assert_eq!(ctx.parallel_collect::<FbCollectAsync>(Arc::new(1), 2).await.unwrap(), vec![5]);
+
+  // Mismatched output types fall back and return mismatch error
+  assert!(ctx.bail::<FbBailSyncWrong, _>(&1).is_err());
+  assert!(ctx.bail_async::<FbBailAsyncWrong, _>(Arc::new(1)).await.is_err());
+  assert!(ctx.emit_collect::<FbCollectSyncWrong>(&1).is_err());
+  assert!(ctx.parallel_collect::<FbCollectAsyncWrong>(Arc::new(1), 2).await.is_err());
+
+  // Observer fallback
+  let obs_hits = cnt_new();
+  root.set_event_listener_observer(CountObs(Arc::clone(&obs_hits)));
+  assert_eq!(ctx.bail::<FbBailSync, _>(&2).unwrap(), Some(3));
+  assert_eq!(ctx.bail_async::<FbBailAsync, _>(Arc::new(2)).await.unwrap(), Some(4));
+  assert_eq!(ctx.emit_collect::<FbCollectSync>(&2).unwrap(), vec![5]);
+  assert_eq!(ctx.parallel_collect::<FbCollectAsync>(Arc::new(2), 2).await.unwrap(), vec![6]);
+  assert_eq!(obs_hits.load(Ordering::SeqCst), 4);
+  root.clear_event_listener_observer();
+
+  // Tracing fallback
+  let session = root.trace_events();
+  assert_eq!(ctx.bail::<FbBailSync, _>(&3).unwrap(), Some(4));
+  assert_eq!(ctx.bail_async::<FbBailAsync, _>(Arc::new(3)).await.unwrap(), Some(5));
+  assert_eq!(ctx.emit_collect::<FbCollectSync>(&3).unwrap(), vec![6]);
+  assert_eq!(ctx.serial_collect::<FbCollectAsync>(Arc::new(3)).await.unwrap(), vec![7]);
+  let rep = session.finish();
+  assert_eq!(rep.dispatches.len(), 4);
+
+  // Wildcard fallback for collect
+  let wild_hits = cnt_new();
+  let wh1 = Arc::clone(&wild_hits);
+  let _ws = ctx
+    .on_pattern_default("fast-packed/*", move |_| {
+      wh1.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  assert_eq!(ctx.emit_collect::<FbCollectSync>(&4).unwrap(), vec![7]);
+  assert_eq!(wild_hits.load(Ordering::SeqCst), 1);
+
+  // Capped (once / max_calls) fallback
+  let _once_sync = ctx.once::<FbBailSync, _>(|_| Ok(Some(99)), opt_p(-10)).unwrap();
+  assert_eq!(ctx.bail::<FbBailSync, _>(&1).unwrap(), Some(99));
+  assert_eq!(ctx.bail::<FbBailSync, _>(&1).unwrap(), Some(2));
+  let _max2 = ctx.on::<FbCollectSync, _>(|_| Ok(100), EventOptions::priority(-10).with_max_calls(2)).unwrap();
+  assert_eq!(ctx.emit_collect::<FbCollectSync>(&1).unwrap(), vec![100, 4]);
+  assert_eq!(ctx.emit_collect::<FbCollectSync>(&1).unwrap(), vec![100, 4]);
+  assert_eq!(ctx.emit_collect::<FbCollectSync>(&1).unwrap(), vec![4]);
+}

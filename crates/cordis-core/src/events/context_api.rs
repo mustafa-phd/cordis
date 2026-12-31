@@ -103,7 +103,7 @@ impl Context {
   impl_ctx_fwd!(async:
     bail_async_traced[E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: Arc<E::Payload>) -> (Result<Option<R>, CoreError>, DispatchReport) => |s| { let (r, rep) = s.bail_async_inner::<true, E, R>(payload).await; (r, s.finish_traced_report(E::NAME, rep)) };
     emit_async_traced[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>) -> DispatchReport => |s| s.emit_async_parallel_traced::<E>(payload, 1).await;
-    bail_async[E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: Arc<E::Payload>) -> Result<Option<R>, CoreError> => |s| dispatch_traced!(&s.inner.root.events, &s.inner.scope, s.fiber().ancestor_ids(), |T| s.bail_async_inner::<T, E, R>(payload).await);
+    bail_async[E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: Arc<E::Payload>) -> Result<Option<R>, CoreError> => |s| s.bail_async_fast::<E, R>(payload).await;
     emit_mut_async_with[E: EventKey<Mode = MutAsyncMode>](make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, CoreError> => |s| if s.has_lazy::<E>(true) { s.emit_mut_async::<E>(make_payload()).await.map(Some) } else { Ok(None) };
     emit_async_with[E: EventKey<Mode = AsyncMode>](make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> => |s| if s.has_lazy::<E>(false) { s.emit_async::<E>(Arc::new(make_payload())).await } else { Ok(()) };
     emit_async_parallel_with[E: EventKey<Mode = AsyncMode>](make_payload: impl FnOnce() -> E::Payload, concurrency: usize) -> Result<(), AggregateError> => |s| if s.has_lazy::<E>(false) { s.emit_async_parallel::<E>(Arc::new(make_payload()), concurrency).await } else { Ok(()) };
@@ -182,16 +182,9 @@ impl Context {
   pub fn emit<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<(), AggregateError> {
     self.inner.root.events.emit_sync::<E>(self, payload).map(|_| ()).map_err(|e| *e)
   }
+  #[inline(always)]
   pub fn emit_collect<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<Vec<E::Output>, AggregateError> {
-    let (bus, scope) = (&self.inner.root.events, &self.inner.scope);
-    let Some(_depth) = SyncDepthGuard::enter() else {
-      if bus.trace_active.load(Ordering::Acquire) {
-        bus.record_trace(scope, self.fiber().ancestor_ids(), self.depth_limit_trace(E::NAME, EventListenerKind::Sync));
-      }
-      return Err(AggregateError::new(E::NAME, vec![SyncDepthGuard::depth_err(E::NAME)]));
-    };
-    let entries = bus.load_sync_entries::<E>();
-    dispatch_traced!(bus, scope, self.fiber().ancestor_ids(), |T| bus.run_sync_collect::<T, E>(entries.as_deref(), scope, payload))
+    self.inner.root.events.emit_collect_sync::<E>(self, payload).map_err(|e| *e)
   }
   #[inline(always)]
   pub fn serial_collect<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> impl Future<Output = Result<Vec<E::Output>, AggregateError>> + Send + '_ {

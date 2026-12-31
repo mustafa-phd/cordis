@@ -139,13 +139,18 @@ impl HookEntry {
   }
 }
 
-pub(super) fn pack_fast_slice<T: Clone + Send + Sync + 'static>(entries: &[Arc<HookEntry>]) -> Option<AnyBox> {
-  let get = |h: &Arc<HookEntry>| if let HookHandler::Typed { typed, .. } = &h.handler { typed.downcast_ref::<T>().cloned() } else { None };
+fn pack_slice_with<T: Clone + Send + Sync + 'static>(entries: &[Arc<HookEntry>], get: impl Fn(&Arc<HookEntry>) -> Option<T>) -> Option<AnyBox> {
   match entries {
     [h] => get(h).map(|f| Box::new(FastSlice::One(f)) as AnyBox),
     [h0, h1] => get(h0).zip(get(h1)).map(|(f0, f1)| Box::new(FastSlice::Two([f0, f1])) as AnyBox),
     _ => entries.iter().map(get).collect::<Option<Arc<[_]>>>().map(|b| Box::new(FastSlice::Many(b)) as AnyBox),
   }
+}
+pub(super) fn pack_fast_slice<T: Clone + Send + Sync + 'static>(entries: &[Arc<HookEntry>]) -> Option<AnyBox> {
+  pack_slice_with(entries, |h| if let HookHandler::Typed { typed, .. } = &h.handler { typed.downcast_ref::<T>().cloned() } else { None })
+}
+fn pack_fast_bail<T: Clone + Send + Sync + 'static>(entries: &[Arc<HookEntry>], expected: EventListenerKind) -> Option<AnyBox> {
+  pack_slice_with(entries, |h| h.handler.downcast::<T>(expected, true).cloned())
 }
 pub(super) fn mismatch_err<E: EventKey>(h: &HookEntry, expected: EventListenerKind, role: &str) -> CoreError {
   let a = h.handler.kind();
@@ -386,6 +391,7 @@ pub(super) struct HookSnapCold {
   pub(super) clean_ep: [AtomicU64; 2],
   wild_cache: ArcSwapOption<WildSnapCache>,
   sync_leases: OnceLock<AnyBox>,
+  output_fast: OnceLock<Option<AnyBox>>,
 }
 
 pub(super) struct HookSnap {
@@ -405,6 +411,11 @@ impl HookSnap {
   impl_ctx_fwd!(priv:
     load_wild_merged(name: &str, wildcards: &WildcardRegistry, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> => |s| s.with_wild_merged(name, wildcards, sync_only, |m| m.cloned());
   );
+  #[inline(always)]
+  pub(super) fn output_fast<T: Clone + Send + Sync + 'static>(&self, expected: EventListenerKind) -> Option<&FastSlice<T>> {
+    self.fast.as_ref()?;
+    self.cold.output_fast.get_or_init(|| pack_fast_bail::<T>(&self.entries, expected)).as_ref()?.downcast_ref::<FastSlice<T>>()
+  }
   pub(super) fn sync_lease_weak<P: Send + Sync + 'static>(&self, shard: usize) -> Option<Weak<dyn Any + Send + Sync>> {
     let fast = self.fast.as_ref()?.downcast_ref::<FastSync<P>>()?;
     let table = self.cold.sync_leases.get_or_init(|| Box::new(SnapLeaseTable::<TypedFastSync<P>>::new()) as AnyBox).downcast_ref::<SnapLeaseTable<TypedFastSync<P>>>()?;
@@ -476,7 +487,7 @@ fn build_hook_snap(topic: &'static str, by_prio: &TopicBuckets, shard_dispose_ep
       _ => None,
     })
     .flatten();
-  let cold = Box::new(HookSnapCold { scopes, clean_ep: [AtomicU64::new(0), AtomicU64::new(0)], wild_cache: ArcSwapOption::empty(), sync_leases: OnceLock::new() });
+  let cold = Box::new(HookSnapCold { scopes, clean_ep: [AtomicU64::new(0), AtomicU64::new(0)], wild_cache: ArcSwapOption::empty(), sync_leases: OnceLock::new(), output_fast: OnceLock::new() });
   HookSnap { topic, dispose_epoch: ep | if all_unscoped { UNSCOPED_BIT } else { 0 }, fast, entries: v, cold }
 }
 

@@ -634,6 +634,91 @@ impl EventBus {
     drop(guard);
     (finish_agg(E::NAME, control, errors), acc.finish())
   }
+  #[inline(always)]
+  fn run_fast_collect_sync<E: EventKey<Mode = SyncMode>>(shard: &EventShard, snap: &HookSnap, scope: &Scope, mut payload: &E::Payload) -> Option<Result<Vec<E::Output>, Box<AggregateError>>> {
+    if TypeId::of::<E::Output>() == TypeId::of::<()>() {
+      return <SyncModeDispatch as SyncDispatch<E>>::run_fast(shard, snap, scope, &mut payload)
+        .map(|res| res.map(|n| (0..n).filter_map(|_| (Box::new(()) as Box<dyn Any>).downcast::<E::Output>().ok().map(|b| *b)).collect()));
+    }
+    let fast = snap.output_fast::<TypedSync<E::Payload, E::Output>>(EventListenerKind::Sync)?;
+    let (snap_ep, is_err_rep) = (snap.dispose_epoch(), TypeId::of::<E::Payload>() == TypeId::of::<FiberErrorReport>());
+    if !is_err_rep
+      && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch
+      && let FastSlice::One(f) = fast
+    {
+      return Some(match std::panic::catch_unwind(AssertUnwindSafe(|| f(payload))) {
+        Ok(Ok(v)) => Ok(vec![v]),
+        Ok(Err(e)) => Err(Self::make_agg_err(E::NAME, vec![e.to_string()])),
+        Err(p) => Err(Self::make_agg_err(E::NAME, vec![CoreError::from_panic(p, E::NAME).to_string()])),
+      });
+    }
+    let (all_unscoped, target_scope, slice) = (snap.all_unscoped(), scope.0.as_slice(), fast.as_slice());
+    let len = if all_unscoped { if is_err_rep { slice.len().min(snap.entries.len()) } else { slice.len() } } else { slice.len().min(snap.cold.scopes.len()) };
+    let (mut outputs, mut next_i, mut errs): (Vec<E::Output>, usize, Option<Box<ErrList>>) = (Vec::with_capacity(len), 0, None);
+    while next_i < len {
+      let start = next_i;
+      let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut progress = Progress { out: &mut next_i, next: start };
+        for (off, f) in slice[start..len].iter().enumerate() {
+          let idx = start.wrapping_add(off);
+          progress.next = idx.wrapping_add(1);
+          if (!all_unscoped && !scope_tag_matches(snap.cold.scopes[idx], target_scope))
+            || (is_err_rep && !snap.entries[idx].allows_payload(payload))
+            || (shard.dispose_epoch.load(Ordering::Relaxed) != snap_ep && !Self::check_entry_alive_cold(&snap.entries, idx))
+          {
+            continue;
+          }
+          match f(payload) {
+            Ok(v) => outputs.push(v),
+            Err(e) => Self::push_err(&mut errs, e),
+          }
+        }
+      }));
+      if let Err(p) = res {
+        Self::push_err(&mut errs, CoreError::from_panic(p, E::NAME));
+      }
+    }
+    Some(errs.map_or(Ok(outputs), |e| Err(Self::make_agg_err(E::NAME, *e))))
+  }
+  #[cold]
+  #[inline(never)]
+  fn emit_collect_sync_miss<E: EventKey<Mode = SyncMode>>(&self, shard: &EventShard, ctx: &Context, payload: &E::Payload) -> Result<Vec<E::Output>, Box<AggregateError>> {
+    let scope = &ctx.inner.scope;
+    if self.is_traced() {
+      let entries = self.load_sync_entries::<E>();
+      return self.finish_traced_opt(scope, ctx.fiber().ancestor_ids(), self.run_sync_collect::<true, E>(entries.as_deref(), scope, payload)).map_err(Box::new);
+    }
+    if self.wildcards.counts[0].load(Ordering::Acquire) == 0 {
+      return match shard.load_topic_snap(E::NAME) {
+        Some(snap) => Self::run_fast_collect_sync::<E>(shard, &snap, scope, payload).unwrap_or_else(|| self.run_sync_collect::<false, E>(Some(&snap.entries), scope, payload).0.map_err(Box::new)),
+        None => Ok(Vec::new()),
+      };
+    }
+    let entries = self.load_sync_entries::<E>();
+    self.run_sync_collect::<false, E>(entries.as_deref(), scope, payload).0.map_err(Box::new)
+  }
+  #[inline(always)]
+  pub(super) fn emit_collect_sync<E: EventKey<Mode = SyncMode>>(&self, ctx: &Context, payload: &E::Payload) -> Result<Vec<E::Output>, Box<AggregateError>> {
+    let nh = const { hash_str_const(E::NAME) };
+    let shard_idx = Self::shard_idx(nh);
+    let shard = &self.shards[shard_idx];
+    let scope = &ctx.inner.scope;
+    SyncDepthGuard::with_depth(
+      E::NAME,
+      |tls| match self.try_fast_snap_tls::<E, _>(tls, shard_idx, nh, Some(true), |snap| {
+        Ok(Self::run_fast_collect_sync::<E>(shard, snap, scope, payload).unwrap_or_else(|| self.run_sync_collect::<false, E>(Some(&snap.entries), scope, payload).0.map_err(Box::new)))
+      }) {
+        Ok(Some(res)) => res,
+        Ok(None) => Ok(Vec::new()),
+        Err(()) => self.emit_collect_sync_miss::<E>(shard, ctx, payload),
+      },
+      || {
+        if self.trace_active.load(Ordering::Acquire) {
+          self.record_trace(scope, ctx.fiber().ancestor_ids(), ctx.depth_limit_trace(E::NAME, EventListenerKind::Sync));
+        }
+      },
+    )
+  }
   pub(super) fn run_sync_collect<const TRACED: bool, E: EventKey<Mode = SyncMode>>(
     &self, entries: Option<&[Arc<HookEntry>]>, scope: &Scope, payload: &E::Payload,
   ) -> (Result<Vec<E::Output>, AggregateError>, Option<TraceOutput>) {
