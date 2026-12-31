@@ -1731,3 +1731,334 @@ fn wal_snapshot_trailing_bytes_and_streaming_kv_snapshot_import_limits() {
   assert!(err.contains("corrupt KV WAL") && err.contains("snapshot"), "expected corrupt snapshot error, got: {err}");
   assert!(std::fs::metadata(&wal_path).unwrap().len() > valid_len, "corrupt checksum-valid frame is rejected rather than silently truncated");
 }
+
+#[cfg(unix)]
+const WAL_SIGKILL_MODE_ENV: &str = "CORDIS_WAL_SIGKILL_CHILD_MODE";
+#[cfg(unix)]
+const WAL_SIGKILL_PATH_ENV: &str = "CORDIS_WAL_SIGKILL_WAL_PATH";
+
+#[cfg(unix)]
+#[test]
+fn wal_sigkill_child_worker() {
+  let Ok(mode) = std::env::var(WAL_SIGKILL_MODE_ENV) else {
+    return;
+  };
+  let wal_path = std::env::var(WAL_SIGKILL_PATH_ENV).expect("WAL path env var");
+  let mut stdout = std::io::stdout().lock();
+
+  match mode.as_str() {
+    "append" => {
+      let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("child open WAL").with_compact_threshold_ops(u64::MAX).with_compact_threshold_bytes(u64::MAX));
+      let kv = KvStore::new().with_backend(wal).expect("child attach WAL");
+      for i in 0..10_000usize {
+        let payload_len = 64 + ((i * 137) % 4096);
+        let mut val = vec![((i % 251) as u8).wrapping_add(1); payload_len];
+        val[0] = (i & 0xFF) as u8;
+        val[payload_len - 1] = ((i >> 8) & 0xFF) as u8;
+        kv.set("app".to_owned(), format!("k{i:05}"), val, None).expect("child set");
+        let _ = writeln!(stdout, "ACK {i}");
+        let _ = stdout.flush();
+      }
+    }
+    "compact" => {
+      let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("child open WAL").with_compact_threshold_ops(u64::MAX).with_compact_threshold_bytes(u64::MAX));
+      let kv = KvStore::new().with_backend(wal).expect("child attach WAL");
+      for round in 0..1_000usize {
+        for slot in 0..24usize {
+          let val = format!("round-{round:04}-slot-{slot:02}-{}", "v".repeat(512)).into_bytes();
+          kv.set("app".to_owned(), format!("slot_{slot:02}"), val, None).expect("child round set");
+        }
+        kv.compact().expect("child compact");
+        let _ = writeln!(stdout, "ROUND {round}");
+        let _ = stdout.flush();
+      }
+    }
+    other => panic!("unknown WAL SIGKILL child mode: {other}"),
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn wal_sigkill_mid_append_recovers_all_acknowledged_writes_and_repairs_tail() {
+  use std::io::{BufRead, BufReader};
+  use std::process::{Command, Stdio};
+
+  let exe = std::env::current_exe().expect("current_exe");
+  let tmp = TempDir::new("kv-wal-sigkill-append");
+
+  for attempt in 0..4usize {
+    let wal_path = tmp.path().join(format!("append_{attempt}.wal"));
+    let target_ack = 25 + attempt * 15;
+    let mut child = Command::new(&exe)
+      .arg("--exact")
+      .arg("kv_wal::wal_sigkill_child_worker")
+      .arg("--nocapture")
+      .env(WAL_SIGKILL_MODE_ENV, "append")
+      .env(WAL_SIGKILL_PATH_ENV, &wal_path)
+      .stdout(Stdio::piped())
+      .stderr(Stdio::inherit())
+      .spawn()
+      .expect("spawn append child");
+
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut line = String::new();
+    let mut last_acked: Option<usize> = None;
+    loop {
+      line.clear();
+      let n = reader.read_line(&mut line).expect("read child stdout");
+      if n == 0 {
+        break;
+      }
+      if let Some(rest) = line.trim().strip_prefix("ACK ")
+        && let Ok(idx) = rest.parse::<usize>()
+      {
+        last_acked = Some(idx);
+        if idx >= target_ack {
+          child.kill().expect("SIGKILL append child");
+          break;
+        }
+      }
+    }
+    let status = child.wait().expect("wait append child");
+    assert!(!status.success(), "attempt {attempt}: child must have been terminated by SIGKILL");
+    let acked = last_acked.expect("child must acknowledge writes before SIGKILL");
+    assert!(acked >= target_ack, "attempt {attempt}: expected >= {target_ack} acks, got {acked}");
+
+    // Also verify recovery handles a truncated trailing WAL frame gracefully on the final attempt.
+    if attempt == 3 {
+      let mut f = OpenOptions::new().append(true).open(&wal_path).expect("open for trailing truncation");
+      f.write_all(&[1u8, 80, 0, 0, 0, 0xCA, 0xFE, 0xBA, 0xBE]).expect("append partial frame");
+      f.flush().expect("flush partial frame");
+    }
+
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen after SIGKILL"));
+    let kv = KvStore::new().with_backend(wal).expect("replay after SIGKILL must succeed without corruption");
+    for i in 0..=acked {
+      let key = format!("k{i:05}");
+      let payload_len = 64 + ((i * 137) % 4096);
+      let mut expected = vec![((i % 251) as u8).wrapping_add(1); payload_len];
+      expected[0] = (i & 0xFF) as u8;
+      expected[payload_len - 1] = ((i >> 8) & 0xFF) as u8;
+      let got = kv.get("app", &key).unwrap_or_else(|| panic!("attempt {attempt}: acknowledged key {key} missing after SIGKILL"));
+      assert_eq!(got, expected, "attempt {attempt}: value corruption for acknowledged key {key}");
+    }
+    // Subsequent writes and compaction after recovery must succeed cleanly.
+    kv.set("app".to_owned(), "post_recovery".to_owned(), b"healthy".to_vec(), None).expect("post-recovery set");
+    kv.compact().expect("post-recovery compact");
+    drop(kv);
+
+    let kv2 = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen post-recovery"))).expect("replay post-recovery");
+    assert_eq!(kv2.get("app", "post_recovery").as_deref(), Some(&b"healthy"[..]));
+    assert!(kv2.get("app", &format!("k{acked:05}")).is_some());
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn wal_sigkill_mid_compaction_preserves_atomic_committed_state() {
+  use std::io::{BufRead, BufReader};
+  use std::process::{Command, Stdio};
+
+  let exe = std::env::current_exe().expect("current_exe");
+  let tmp = TempDir::new("kv-wal-sigkill-compact");
+
+  for attempt in 0..3usize {
+    let wal_path = tmp.path().join(format!("compact_{attempt}.wal"));
+    let target_round = 3 + attempt;
+    let mut child = Command::new(&exe)
+      .arg("--exact")
+      .arg("kv_wal::wal_sigkill_child_worker")
+      .arg("--nocapture")
+      .env(WAL_SIGKILL_MODE_ENV, "compact")
+      .env(WAL_SIGKILL_PATH_ENV, &wal_path)
+      .stdout(Stdio::piped())
+      .stderr(Stdio::inherit())
+      .spawn()
+      .expect("spawn compact child");
+
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut line = String::new();
+    let mut last_round: Option<usize> = None;
+    loop {
+      line.clear();
+      let n = reader.read_line(&mut line).expect("read child stdout");
+      if n == 0 {
+        break;
+      }
+      if let Some(rest) = line.trim().strip_prefix("ROUND ")
+        && let Ok(r) = rest.parse::<usize>()
+      {
+        last_round = Some(r);
+        if r >= target_round {
+          child.kill().expect("SIGKILL compact child");
+          break;
+        }
+      }
+    }
+    let status = child.wait().expect("wait compact child");
+    assert!(!status.success(), "attempt {attempt}: compact child must have been terminated by SIGKILL");
+    let committed_round = last_round.expect("child must complete at least one compaction round before SIGKILL");
+    assert!(committed_round >= target_round);
+
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen compacted WAL after SIGKILL"));
+    let kv = KvStore::new().with_backend(wal).expect("replay compacted WAL after SIGKILL must succeed");
+    for slot in 0..24usize {
+      let key = format!("slot_{slot:02}");
+      let val = kv.get("app", &key).unwrap_or_else(|| panic!("attempt {attempt}: slot {key} missing after compaction SIGKILL"));
+      let text = std::str::from_utf8(&val).unwrap_or_else(|e| panic!("attempt {attempt}: corrupt UTF-8 for {key}: {e}"));
+      let round_str = text.strip_prefix("round-").and_then(|s| s.get(..4)).unwrap_or_else(|| panic!("attempt {attempt}: malformed value for {key}: {text:?}"));
+      let seen_round: usize = round_str.parse().unwrap_or_else(|e| panic!("attempt {attempt}: bad round number in {key}: {e}"));
+      assert!(seen_round >= committed_round, "attempt {attempt}: {key} regressed to round {seen_round} < committed {committed_round}");
+      let expected = format!("round-{seen_round:04}-slot-{slot:02}-{}", "v".repeat(512));
+      assert_eq!(text, expected, "attempt {attempt}: torn value for {key}");
+    }
+
+    kv.set("app".to_owned(), "after_compact_kill".to_owned(), b"ok".to_vec(), None).expect("write after compact SIGKILL");
+    kv.compact().expect("compact after compact SIGKILL");
+    drop(kv);
+    let kv2 = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen 2"))).expect("replay 2");
+    assert_eq!(kv2.get("app", "after_compact_kill").as_deref(), Some(&b"ok"[..]));
+  }
+}
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+  fn next_u64(&mut self) -> u64 {
+    self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = self.0;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+  }
+  fn gen_range(&mut self, upper: usize) -> usize {
+    (self.next_u64() as usize) % upper
+  }
+  fn gen_bytes(&mut self, max_len: usize) -> Vec<u8> {
+    let len = self.gen_range(max_len + 1);
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+      out.push((self.next_u64() & 0xFF) as u8);
+    }
+    out
+  }
+}
+
+#[test]
+fn wal_seeded_splitmix64_differential_against_btreemap_model() {
+  use std::collections::BTreeMap;
+
+  const STORES: [&str; 3] = ["s0", "s1", "s2"];
+  const KEYS: [&str; 12] = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "prefix/a", "prefix/b"];
+  const SEEDS: [u64; 6] = [0x0123_4567_89AB_CDEF, 0xCAFE_BABE_DEAD_BEEF, 0x1111_2222_3333_4444, 0x9999_8888_7777_6666, 0x0000_0000_0000_002A, 0xFFFF_FFFF_0000_0001];
+
+  let tmp = TempDir::new("kv-wal-diff-splitmix64");
+
+  for &seed in &SEEDS {
+    let mut rng = SplitMix64(seed);
+    let wal_path = tmp.path().join(format!("diff_{seed:016x}.wal"));
+    let open_kv = || {
+      let wal = Arc::new(PostcardWalBackend::open(&wal_path).unwrap_or_else(|e| panic!("seed={seed:#018x}: open WAL failed: {e}")).with_compact_threshold_ops(10_000));
+      KvStore::new().with_backend(wal).unwrap_or_else(|e| panic!("seed={seed:#018x}: replay WAL failed: {e}"))
+    };
+
+    let mut kv = open_kv();
+    let mut model: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+    for s in STORES {
+      model.insert(s.to_owned(), BTreeMap::new());
+    }
+
+    for step in 0..220usize {
+      let store = STORES[rng.gen_range(STORES.len())];
+      let op = rng.gen_range(100);
+      match op {
+        0..=34 => {
+          let key = KEYS[rng.gen_range(KEYS.len())];
+          let val = rng.gen_bytes(128);
+          kv.set(store.to_owned(), key.to_owned(), val.clone(), None).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step}: set failed: {e}"));
+          model.get_mut(store).unwrap().insert(key.to_owned(), val);
+        }
+        35..=52 => {
+          let key = KEYS[rng.gen_range(KEYS.len())];
+          let deleted = kv.try_delete(store, key).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step}: try_delete failed: {e}"));
+          let expected = model.get_mut(store).unwrap().remove(key).is_some();
+          assert_eq!(deleted, expected, "seed={seed:#018x} step={step}: delete mismatch for ({store}, {key})");
+        }
+        53..=67 => {
+          let count = 1 + rng.gen_range(5);
+          let mut entries = Vec::with_capacity(count);
+          for _ in 0..count {
+            let key = KEYS[rng.gen_range(KEYS.len())];
+            let val = rng.gen_bytes(64);
+            entries.push(KvSetEntry { key: key.to_owned(), value: val.clone(), ttl_ms: None });
+            model.get_mut(store).unwrap().insert(key.to_owned(), val);
+          }
+          kv.set_many(store.to_owned(), entries, None).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step}: set_many failed: {e}"));
+        }
+        68..=79 => {
+          let count = 1 + rng.gen_range(4);
+          let mut keys = Vec::with_capacity(count);
+          let mut expected_deleted = 0u32;
+          for _ in 0..count {
+            let key = KEYS[rng.gen_range(KEYS.len())];
+            keys.push(key.to_owned());
+            if model.get_mut(store).unwrap().remove(key).is_some() {
+              expected_deleted += 1;
+            }
+          }
+          let deleted = kv.delete_many(store, &keys).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step}: delete_many failed: {e}"));
+          assert_eq!(deleted, expected_deleted, "seed={seed:#018x} step={step}: delete_many count mismatch");
+        }
+        80..=87 => {
+          let key = KEYS[rng.gen_range(KEYS.len())];
+          let cur = kv.get_versioned(store, key).map(|v| v.version);
+          let use_stale = rng.gen_range(3) == 0;
+          let expected_ver = if use_stale { cur.map(|v| v.wrapping_add(1)).or(Some(999)) } else { cur };
+          let val = rng.gen_bytes(48);
+          let res = kv.compare_and_swap(store.to_owned(), key.to_owned(), expected_ver, val.clone(), None).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step}: cas failed: {e}"));
+          if use_stale {
+            assert!(matches!(res, KvCasResult::Conflict { .. }), "seed={seed:#018x} step={step}: expected CAS conflict, got {res:?}");
+          } else {
+            assert!(matches!(res, KvCasResult::Swapped { .. }), "seed={seed:#018x} step={step}: expected CAS swap, got {res:?}");
+            model.get_mut(store).unwrap().insert(key.to_owned(), val);
+          }
+        }
+        88..=93 => {
+          kv.compact().unwrap_or_else(|e| panic!("seed={seed:#018x} step={step}: compact failed: {e}"));
+        }
+        _ => {
+          drop(kv);
+          kv = open_kv();
+        }
+      }
+
+      // Check full state equivalence on every compaction/reopen and every 10th step.
+      if op >= 88 || step % 10 == 0 {
+        for s in STORES {
+          let expected_map = &model[s];
+          let expected_keys: Vec<String> = expected_map.keys().cloned().collect();
+          let actual_keys = kv.list_keys(s, None);
+          assert_eq!(actual_keys, expected_keys, "seed={seed:#018x} step={step}: list_keys mismatch in store {s}");
+          for k in KEYS {
+            let expected_val = expected_map.get(k).cloned();
+            let actual_val = kv.get(s, k);
+            assert_eq!(actual_val, expected_val, "seed={seed:#018x} step={step}: get mismatch for ({s}, {k})");
+            assert_eq!(kv.exists(s, k), expected_val.is_some(), "seed={seed:#018x} step={step}: exists mismatch for ({s}, {k})");
+          }
+        }
+      }
+    }
+
+    // Final reopen verification for each seed.
+    drop(kv);
+    let reopened = open_kv();
+    for s in STORES {
+      let expected_map = &model[s];
+      let expected_keys: Vec<String> = expected_map.keys().cloned().collect();
+      assert_eq!(reopened.list_keys(s, None), expected_keys, "seed={seed:#018x} final reopen: list_keys mismatch in store {s}");
+      for (k, v) in expected_map {
+        assert_eq!(reopened.get(s, k).as_deref(), Some(v.as_slice()), "seed={seed:#018x} final reopen: value mismatch for ({s}, {k})");
+      }
+    }
+  }
+}

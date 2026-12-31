@@ -795,3 +795,161 @@ fn flat_wire_arena_bounds_untrusted_lengths_and_decodes_large_valid_configs() {
   let expected_map: BTreeMap<String, (i64, bool)> = decode_wire_config(&large_obj).unwrap();
   assert_eq!(apply_and_capture::<BTreeMap<String, (i64, bool)>>(&encode(&large_obj).unwrap()).unwrap(), expected_map);
 }
+#[cfg(all(feature = "runtime", feature = "std"))]
+#[test]
+fn flat_arena_seeded_splitmix64_differential_against_wire_config_value() {
+  struct SplitMix64(u64);
+  impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+      self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+      let mut z = self.0;
+      z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+      z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+      z ^ (z >> 31)
+    }
+    fn gen_range(&mut self, upper: usize) -> usize {
+      (self.next_u64() as usize) % upper
+    }
+    fn gen_string(&mut self, max_len: usize) -> String {
+      const ALPHABET: &[char] = &['a', 'b', 'c', '0', '9', '_', '-', '/', ' ', 'é', '中', '🦀'];
+      let len = self.gen_range(max_len + 1);
+      let mut s = String::with_capacity(len);
+      for _ in 0..len {
+        s.push(ALPHABET[self.gen_range(ALPHABET.len())]);
+      }
+      s
+    }
+    fn gen_wire_value(&mut self, depth: usize, max_depth: usize) -> WireConfigValue {
+      let kind = if depth >= max_depth { self.gen_range(5) } else { self.gen_range(7) };
+      match kind {
+        0 => WireConfigValue::Null,
+        1 => WireConfigValue::Bool(self.next_u64() & 1 == 0),
+        2 => match self.gen_range(5) {
+          0 => WireConfigValue::Int(0),
+          1 => WireConfigValue::Int(-1),
+          2 => WireConfigValue::Int(i64::MIN),
+          3 => WireConfigValue::Int(i64::MAX),
+          _ => WireConfigValue::Int(self.next_u64() as i64),
+        },
+        3 => match self.gen_range(6) {
+          0 => WireConfigValue::Float(0.0),
+          1 => WireConfigValue::Float(-0.0),
+          2 => WireConfigValue::Float(1.5),
+          3 => WireConfigValue::Float(-42.25),
+          4 => WireConfigValue::Float(1e-12),
+          _ => WireConfigValue::Float(((self.next_u64() & 0xFFFF) as f64) / 16.0 - 2048.0),
+        },
+        4 => WireConfigValue::String(self.gen_string(24)),
+        5 => {
+          // Span empty, inline (<=16), heap (17..=24), and >MAX_PREALLOC_CAP (68) at shallow depths.
+          let len = if depth == 0 && self.gen_range(8) == 0 {
+            68
+          } else if depth <= 1 && self.gen_range(4) == 0 {
+            17 + self.gen_range(8)
+          } else {
+            self.gen_range(6)
+          };
+          WireConfigValue::Array((0..len).map(|_| self.gen_wire_value(depth + 1, max_depth)).collect())
+        }
+        _ => {
+          let len = if depth == 0 && self.gen_range(8) == 0 {
+            68
+          } else if depth <= 1 && self.gen_range(4) == 0 {
+            17 + self.gen_range(8)
+          } else {
+            self.gen_range(6)
+          };
+          let mut entries = Vec::with_capacity(len);
+          for idx in 0..len {
+            let key = if self.gen_range(5) == 0 {
+              // Exercise duplicate or empty keys.
+              if self.gen_range(2) == 0 { String::new() } else { format!("dup_{}", idx % 3) }
+            } else {
+              format!("k_{idx}_{}", self.gen_string(6))
+            };
+            entries.push((key, self.gen_wire_value(depth + 1, max_depth)));
+          }
+          WireConfigValue::Object(entries)
+        }
+      }
+    }
+  }
+
+  #[derive(Debug, PartialEq, Deserialize)]
+  #[serde(untagged)]
+  enum DiffVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    List(Vec<DiffVal>),
+    Map(BTreeMap<String, DiffVal>),
+  }
+
+  #[derive(Debug, PartialEq, Deserialize)]
+  struct NestedLookupCfg {
+    #[serde(default)]
+    target: Option<DiffVal>,
+    #[serde(default)]
+    nested: Option<InnerLookup>,
+  }
+
+  #[derive(Debug, PartialEq, Deserialize)]
+  struct InnerLookup {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    tags: Vec<String>,
+  }
+
+  const SEEDS: [u64; 8] =
+    [0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF, 0xA5A5_5A5A_F0F0_0F0F, 0x0000_0000_0000_0007, 0xFFFF_FFFF_FFFF_FFFF, 0x1357_9BDF_2468_ACE0, 0x4242_4242_1337_1337, 0x8000_0000_0000_0001];
+
+  for &seed in &SEEDS {
+    let mut rng = SplitMix64(seed);
+    for step in 0..64usize {
+      let max_depth = 1 + rng.gen_range(5);
+      let val = rng.gen_wire_value(0, max_depth);
+      let bytes = encode(&val).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step}: encode failed: {e}"));
+
+      // 1. Full tree round-trip parity between WireConfigValue and FlatArena.
+      let ref_res = decode_wire_config::<DiffVal>(&val);
+      let flat_res = apply_and_capture::<DiffVal>(&bytes);
+      match (ref_res, flat_res) {
+        (Ok(expected), Ok(actual)) => {
+          assert_eq!(actual, expected, "seed={seed:#018x} step={step}: FlatArena DiffVal mismatch");
+        }
+        (Err(_), Err(_)) => {}
+        (r, f) => panic!("seed={seed:#018x} step={step}: Ok/Err mismatch: ref={r:?}, flat={f:?}"),
+      }
+
+      // 2. Nested struct lookup parity (with extra sibling keys ignored and partial fields defaulted).
+      let id_val = (rng.next_u64() as i64) % 10_000;
+      let tags: Vec<WireConfigValue> = (0..rng.gen_range(5)).map(|_| WireConfigValue::String(rng.gen_string(8))).collect();
+      let wrapped = WireConfigValue::Object(vec![
+        ("extra_before".into(), val.clone()),
+        ("target".into(), val),
+        (
+          "nested".into(),
+          WireConfigValue::Object(vec![
+            ("id".into(), WireConfigValue::Int(id_val)),
+            ("tags".into(), WireConfigValue::Array(tags)),
+            ("ignored_inner".into(), WireConfigValue::Array(vec![WireConfigValue::Null, WireConfigValue::Bool(true)])),
+          ]),
+        ),
+        ("extra_after".into(), WireConfigValue::String(rng.gen_string(12))),
+      ]);
+      let wrapped_bytes = encode(&wrapped).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step}: encode wrapped failed: {e}"));
+      let ref_lookup = decode_wire_config::<NestedLookupCfg>(&wrapped);
+      let flat_lookup = apply_and_capture::<NestedLookupCfg>(&wrapped_bytes);
+      match (ref_lookup, flat_lookup) {
+        (Ok(expected), Ok(actual)) => {
+          assert_eq!(actual, expected, "seed={seed:#018x} step={step}: FlatArena nested lookup mismatch");
+        }
+        (Err(_), Err(_)) => {}
+        (r, f) => panic!("seed={seed:#018x} step={step}: nested lookup Ok/Err mismatch: ref={r:?}, flat={f:?}"),
+      }
+    }
+  }
+}
