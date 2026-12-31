@@ -1540,7 +1540,7 @@ async fn single_file_disallowed_precompressed_sibling_falls_back_to_uncompressed
 }
 
 #[cfg(all(unix, feature = "static-files"))]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn static_files_atomic_symlink_root_swap_serves_new_release() {
   use cordis_core::Context;
   use cordis_fs::{Fs, LocalFs};
@@ -1549,6 +1549,7 @@ async fn static_files_atomic_symlink_root_swap_serves_new_release() {
     static_files::{self, StaticConfig},
   };
   use std::sync::Arc;
+  use std::time::Duration;
 
   let tmp = TempDir::new("static-atomic-swap");
   let v1 = tmp.path().join("v1");
@@ -1571,10 +1572,14 @@ async fn static_files_atomic_symlink_root_swap_serves_new_release() {
   let r1 = srv.inject(Request::get("/app.txt")).await;
   assert_eq!((r1.status, r1.into_text().await.unwrap().as_str()), (200, "release-v1"));
 
-  // Atomic symlink swap: current -> v2
+  // Atomic symlink swap: current -> v2; inside TTL stays confined to v1, after TTL serves v2
   std::os::unix::fs::symlink(&v2, &next_link).unwrap();
   std::fs::rename(&next_link, &current).unwrap();
 
+  let r_ttl = srv.inject(Request::get("/app.txt")).await;
+  assert_eq!((r_ttl.status, r_ttl.into_text().await.unwrap().as_str()), (200, "release-v1"));
+
+  tokio::time::advance(Duration::from_millis(500)).await;
   let r2 = srv.inject(Request::get("/app.txt")).await;
   assert_eq!((r2.status, r2.into_text().await.unwrap().as_str()), (200, "release-v2"));
   dispose(&ctx).await;

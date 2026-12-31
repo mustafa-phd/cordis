@@ -8,6 +8,8 @@ use bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
 use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
+use std::borrow::Cow;
+use std::net::IpAddr;
 use std::ops::{Deref, DerefMut};
 use std::{fmt, future::Future, sync::Arc};
 pub trait FromRef<T> {
@@ -42,9 +44,36 @@ macro_rules! def_wrappers {
       impl<T> Deref for $ty<T> { type Target = T; #[inline] fn deref(&self) -> &T { &self.0 } }
     )*
   };
+  (str: $($(#[$m:meta])* $ty:ident($inner:ty)),* $(,)?) => {
+    $(
+      $(#[$m])*
+      #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+      pub struct $ty(pub $inner);
+      impl $ty { #[inline] pub fn as_str(&self) -> &str { &self.0 } }
+      impl Deref for $ty { type Target = str; #[inline] fn deref(&self) -> &str { &self.0 } }
+      impl AsRef<str> for $ty { #[inline] fn as_ref(&self) -> &str { &self.0 } }
+      impl fmt::Display for $ty { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.0) } }
+    )*
+  };
+  (meta: $($(#[$m:meta])* $ty:ident($inner:ty)),* $(,)?) => {
+    $(
+      $(#[$m])*
+      #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+      pub struct $ty(pub $inner);
+      impl Deref for $ty { type Target = $inner; #[inline] fn deref(&self) -> &$inner { &self.0 } }
+      impl AsRef<$inner> for $ty { #[inline] fn as_ref(&self) -> &$inner { &self.0 } }
+    )*
+  };
 }
 def_wrappers!(val: Path, Query, Form);
 def_wrappers!(arc: State, Extension);
+def_wrappers!(str: Method(Cow<'static, str>), Uri(String), Host(String), #[derive(Copy)] Scheme(&'static str));
+def_wrappers!(meta: RawQuery(Option<String>), #[derive(Copy)] ClientIp(IpAddr));
+impl fmt::Display for ClientIp {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Display::fmt(&self.0, f)
+  }
+}
 #[derive(Clone)]
 pub struct MatchedPath(Arc<RouteDescriptor>);
 impl MatchedPath {
@@ -95,6 +124,12 @@ impl_extract! {
   impl[T: Send + Sync + 'static] State<T> => |req| req.state::<T>().map(Self).ok_or_else(|| ServerError::internal(format!("missing application state: {}", std::any::type_name::<T>())));
   impl[T: Send + Sync + 'static] Extension<T> => |req| req.ext::<T>().map(Self).ok_or_else(|| ServerError::internal(format!("missing request extension: {}", std::any::type_name::<T>())));
   impl[] Headers => |req| Ok(req.headers().clone());
+  impl[] Method => |req| Ok(Self(req.method_cow()));
+  impl[] Uri => |req| Ok(Self(req.url().to_owned()));
+  impl[] RawQuery => |req| Ok(Self(req.raw_query().map(str::to_owned)));
+  impl[] Host => |req| req.host().map(|h| Self(h.to_owned())).ok_or_else(|| ServerError::bad_request("missing host header").with_code("MISSING_HOST"));
+  impl[] Scheme => |req| Ok(Self(req.scheme()));
+  impl[] ClientIp => |req| req.client_ip().map(Self).ok_or_else(|| ServerError::bad_request("missing client IP").with_code("MISSING_CLIENT_IP"));
   impl[] MatchedPath => |req| req.matched_route_descriptor().map(Self).ok_or_else(|| ServerError::internal("missing matched route path"));
   impl[] CookieJar => |req| Ok(CookieJar::from_cookies(req.cookies().clone()));
   impl[] SignedCookieJar => |req| {

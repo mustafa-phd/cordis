@@ -1181,3 +1181,111 @@ async fn single_route_fallthrough_does_not_pollute_matched_route_or_params() {
   run_case(false).await;
   run_case(true).await;
 }
+
+#[tokio::test]
+async fn metadata_from_request_parts_extractors_with_bodies_and_trust_proxy() {
+  use cordis_server::{ClientIp, Host, Method, RawQuery, Scheme, Uri};
+  use std::borrow::Cow;
+  use std::net::{IpAddr, Ipv4Addr};
+
+  // 1. Request::raw_query edge cases
+  assert_eq!(Request::get("/no-query").raw_query(), None);
+  assert_eq!(Request::get("/empty-query?").raw_query(), Some(""));
+  assert_eq!(Request::get("/with-query?sig=a%2Bb&ts=123").raw_query(), Some("sig=a%2Bb&ts=123"));
+
+  // 2. Ergonomic traits (Deref, AsRef, Debug, Clone, PartialEq, Display) and zero-alloc standard Method
+  let m = Method::from_request_parts(&Request::post("/x")).await.unwrap();
+  assert!(matches!(m.0, Cow::Borrowed("POST")));
+  assert_eq!(&*m, "POST");
+  assert_eq!(m.as_ref(), "POST");
+  assert_eq!(m.to_string(), "POST");
+  assert_eq!(m.clone(), m);
+  assert!(format!("{m:?}").contains("POST"));
+
+  let s = Scheme::from_request_parts(&Request::get("/x").with_tls(true)).await.unwrap();
+  assert_eq!(&*s, "https");
+  assert_eq!(s.as_ref(), "https");
+  assert_eq!(s.to_string(), "https");
+
+  let u = Uri::from_request_parts(&Request::get("/a/b?c=1")).await.unwrap();
+  assert_eq!(&*u, "/a/b?c=1");
+  assert_eq!(u.as_ref(), "/a/b?c=1");
+  assert_eq!(u.to_string(), "/a/b?c=1");
+
+  let rq_none = RawQuery::from_request_parts(&Request::get("/a/b")).await.unwrap();
+  assert_eq!(rq_none.as_deref(), None);
+  let rq_some = RawQuery::from_request_parts(&Request::get("/a/b?x=1&y=2")).await.unwrap();
+  assert_eq!(rq_some.as_deref(), Some("x=1&y=2"));
+
+  // 3. Typed handlers combining metadata extractors with Postcard, Json, Form, String, and Bytes
+  #[cfg(feature = "forwarded")]
+  let cfg = ServerConfig::default().with_trust_proxy(cordis_server::forwarded::TrustProxyConfig::Ranges(vec!["10.0.0.0/8".into()]));
+  #[cfg(not(feature = "forwarded"))]
+  let cfg = ServerConfig::default();
+  let (ctx, srv) = in_mem(cfg);
+
+  srv
+    .handle(&ctx, "POST", "/webhook", |method: Method, uri: Uri, RawQuery(rq): RawQuery, host: Host, scheme: Scheme, ip: ClientIp, Postcard(item): Postcard<ItemPayload>| async move {
+      format!("{method}|{uri}|{rq:?}|{host}|{scheme}|{ip}|{}:{}", item.name, item.count)
+    })
+    .unwrap();
+  srv.handle(&ctx, "POST", "/bytes-meta", |host: Host, opt_ip: Option<ClientIp>, body: Bytes| async move { format!("host={host};ip={:?};len={}", opt_ip.map(|c| c.0), body.len()) }).unwrap();
+  srv.handle(&ctx, "POST", "/form-meta", |method: Method, RawQuery(rq): RawQuery, Form(item): Form<ItemPayload>| async move { format!("{method}|{rq:?}|{}:{}", item.name, item.count) }).unwrap();
+  srv
+    .handle(&ctx, "POST", "/text-meta", |opt_host: Option<Host>, res_ip: Result<ClientIp, ServerError>, body: String| async move {
+      format!("host={:?};ip_ok={};body={body}", opt_host.map(|h| h.0), res_ip.is_ok())
+    })
+    .unwrap();
+  srv.handle(&ctx, "GET", "/req-host", |host: Host| async move { host.0 }).unwrap();
+  srv.handle(&ctx, "GET", "/req-ip", |ip: ClientIp| async move { ip.to_string() }).unwrap();
+  #[cfg(feature = "json")]
+  srv
+    .handle(&ctx, "POST", "/json-meta", |method: Method, scheme: Scheme, host: Host, Json(item): Json<ItemPayload>| async move { format!("{method}|{scheme}|{host}|{}:{}", item.name, item.count) })
+    .unwrap();
+
+  let proxy_peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+  let direct_peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
+
+  // Direct peer request with Postcard body
+  let pc = encode_postcard(&ItemPayload { name: "evt".into(), count: 3 }).unwrap();
+  let r_direct = srv
+    .inject(Request::post("/webhook?sig=abc&v=1").with_remote_ip(direct_peer).with_header("host", "api.example.com:8080").with_header("content-type", POSTCARD_CONTENT_TYPE).with_body(pc.clone()))
+    .await;
+  assert_eq!(r_direct.status, 200);
+  assert_eq!(r_direct.into_text().await.unwrap(), "POST|/webhook?sig=abc&v=1|Some(\"sig=abc&v=1\")|api.example.com:8080|http|203.0.113.5|evt:3");
+
+  // Trust-proxy resolution for ClientIp, Host, and Scheme
+  #[cfg(feature = "forwarded")]
+  {
+    let r_proxy = srv
+      .inject(
+        Request::post("/webhook")
+          .with_remote_ip(proxy_peer)
+          .with_header("host", "internal.local")
+          .with_header("x-forwarded-for", "198.51.100.42")
+          .with_header("x-forwarded-proto", "https")
+          .with_header("x-forwarded-host", "tenant.example.com:8443")
+          .with_header("content-type", POSTCARD_CONTENT_TYPE)
+          .with_body(pc),
+      )
+      .await;
+    assert_eq!(r_proxy.status, 200);
+    assert_eq!(r_proxy.into_text().await.unwrap(), "POST|/webhook|None|tenant.example.com:8443|https|198.51.100.42|evt:3");
+  }
+  let _ = proxy_peer;
+
+  // Bytes, Form, String, optional/Result metadata, and missing Host/ClientIp 400 errors
+  check_inject(&srv, Request::post("/bytes-meta").with_header("host", "b.example").with_body(b"12345".to_vec()), 200, "host=b.example;ip=None;len=5").await;
+  check_inject(&srv, Request::post("/form-meta?raw=1").with_header("content-type", "application/x-www-form-urlencoded").with_body(b"name=k&count=2".to_vec()), 200, "POST|Some(\"raw=1\")|k:2").await;
+  check_inject(&srv, Request::post("/text-meta").with_text("hi"), 200, "host=None;ip_ok=false;body=hi").await;
+  assert_eq!(srv.inject(Request::get("/req-host")).await.status, 400);
+  assert_eq!(srv.inject(Request::get("/req-ip")).await.status, 400);
+  #[cfg(feature = "json")]
+  {
+    let r_json = srv.inject(Request::post("/json-meta").with_tls(true).with_header("host", "j.example").with_json(&ItemPayload { name: "j".into(), count: 7 }).unwrap()).await;
+    assert_eq!(r_json.status, 200);
+    assert_eq!(r_json.into_text().await.unwrap(), "POST|https|j.example|j:7");
+  }
+
+  dispose(&ctx).await;
+}
