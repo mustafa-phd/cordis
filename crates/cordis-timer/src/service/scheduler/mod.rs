@@ -487,7 +487,7 @@ fn drop_evicted<I: AsRef<[EvictedJob]> + IntoIterator<Item = EvictedJob>>(sched:
 pub(super) struct SchedSync {
   pub(super) idle_notify: CachePadded<Notify>,
   pub(super) drain_notify: CachePadded<Notify>,
-  pub(super) running_count: CachePadded<AtomicUsize>,
+  pub(super) idle_waiters: CachePadded<AtomicUsize>,
   pub(super) active_drivers: CachePadded<AtomicUsize>,
   pub(super) activity_gen: CachePadded<AtomicU64>,
   pub(super) reclaim_scheduled: AtomicBool,
@@ -561,13 +561,20 @@ impl Scheduler {
     let _enter = (!RuntimeHandle::try_current().is_ok_and(|h| h.id() == self.runtime_id)).then(|| self.runtime.enter());
     Instant::now()
   }
-  #[inline]
-  fn dec_running(&self) {
-    (self.sync.running_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| self.sync.idle_notify.notify_waiters());
+  pub(super) fn running_count(&self) -> usize {
+    let mut sum = 0usize;
+    self.for_each_shard_in_mask(self.used_shards.load(Ordering::SeqCst), |_, shard| sum += shard.sync.running_count.load(Ordering::SeqCst));
+    sum
   }
-  fn clear_running(&self, state: &JobState) -> u8 {
+  #[inline]
+  pub(in crate::service) fn dec_running(&self, shard: &Shard) {
+    if shard.sync.running_count.fetch_sub(1, Ordering::SeqCst) == 1 && self.sync.idle_waiters.load(Ordering::SeqCst) != 0 && self.running_count() == 0 {
+      self.sync.idle_notify.notify_waiters();
+    }
+  }
+  fn clear_running(&self, state: &JobState, shard: &Shard) -> u8 {
     let prev = state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel);
-    (prev & FLAG_RUNNING != 0).then(|| self.dec_running());
+    (prev & FLAG_RUNNING != 0).then(|| self.dec_running(shard));
     prev
   }
   pub(super) fn for_each_shard_in_mask(&self, mut mask: u32, mut f: impl FnMut(usize, &Arc<Shard>)) {
@@ -587,7 +594,7 @@ impl Scheduler {
   fn cancel_running_job(self: &Arc<Self>, state: &JobState, job_id: u64) {
     let shard = self.shard_for_id(job_id);
     let (_, evicted) = state.mark_terminal(FLAG_CANCELLED | FLAG_FINISHED, Some(shard));
-    self.clear_running(state);
+    self.clear_running(state, shard);
     (!evicted).then(|| shard.remove_job_fast(job_id, true));
   }
   pub(super) fn cancel_by_name(self: &Arc<Self>, name: &str) -> bool {
@@ -690,7 +697,16 @@ impl Scheduler {
     true
   }
   pub(super) async fn wait_idle_inner(&self, timeout: Option<Duration>) -> bool {
-    let wait_fut = wait_until(&self.sync.idle_notify, || self.sync.running_count.load(Ordering::Acquire) == 0);
+    ret_if!(self.running_count() == 0, true);
+    struct IdleWaiterGuard<'a>(&'a AtomicUsize);
+    impl Drop for IdleWaiterGuard<'_> {
+      fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+      }
+    }
+    self.sync.idle_waiters.fetch_add(1, Ordering::SeqCst);
+    let _guard = IdleWaiterGuard(&self.sync.idle_waiters);
+    let wait_fut = wait_until(&self.sync.idle_notify, || self.running_count() == 0);
     if let Some(dur) = timeout {
       tokio::time::timeout(dur, wait_fut).await.is_ok()
     } else {
@@ -729,7 +745,7 @@ impl Scheduler {
       });
     }
     drop_evicted(Some(self), None, all_evicted);
-    match (self.wait_idle_inner(timeout).await, self.sync.running_count.load(Ordering::Acquire)) {
+    match (self.wait_idle_inner(timeout).await, self.running_count()) {
       (true, _) | (false, 0) => {
         self.detach_drained();
         DrainOutcome::Idle

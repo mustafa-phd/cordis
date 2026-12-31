@@ -340,7 +340,7 @@ impl JobState {
   pub(super) fn finish_oneshot(&self, completed_normally: bool, shard: &Shard, sched: &Scheduler) -> bool {
     let prev = self.transition_flags(if completed_normally { FLAG_FINISHED } else { FLAG_FINISHED | FLAG_CANCELLED }, FLAG_RUNNING | FLAG_COUNTED);
     self.uncount_if_needed(prev, Some(shard));
-    (prev & FLAG_RUNNING != 0 && sched.sync.running_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| sched.sync.idle_notify.notify_waiters());
+    (prev & FLAG_RUNNING != 0).then(|| sched.dec_running(shard));
     (!completed_normally && prev & FLAG_CANCELLED == 0).then(|| self.wake_cancel_waiters(prev));
     prev & FLAG_EVICTED != 0
   }
