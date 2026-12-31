@@ -28,7 +28,8 @@ pub(crate) fn check_plugin_build_toolchains(
     }
     let Ok(tc) = resolve_plugin_toolchain(build.toolchain, &src).map_err(|e| checks.push(dcheck(&name, Fail, e.to_string()))) else { continue };
     let req = preset_required_binaries(tc);
-    let missing: Vec<&str> = req.iter().filter(|p| find_toolchain_executable(p, &src, penv).is_none()).map(String::as_str).collect();
+    let env_get = |k: &str| penv.get(k).map(std::ffi::OsString::from);
+    let missing: Vec<&str> = req.iter().filter(|p| resolve_preset_executable(p, &src, &env_get).is_none()).map(String::as_str).collect();
     if !missing.is_empty() {
       let m = missing.join(", ");
       checks.push(dcheck_with_fix(
@@ -88,32 +89,56 @@ fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &
     Err((true, format!("missing Rust target `{target}` in sysroot `{sysroot}`; run `rustup target add {target}`")))
   }
 }
-fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>) -> Option<PathBuf> {
+fn executable_candidates<'a>(dir: &'a Path, prog: &'a str, prefer_cmd: bool) -> impl Iterator<Item = PathBuf> + 'a {
+  let suffixes: &[&str] = if cfg!(windows) { if prefer_cmd { &[".cmd", ".exe", ""] } else { &[".exe", ".cmd", ""] } } else { &[""] };
+  suffixes.iter().map(move |ext| if ext.is_empty() || prog.ends_with(ext) { dir.join(prog) } else { dir.join(format!("{prog}{ext}")) })
+}
+fn non_empty_env_path(env_get: &impl Fn(&str) -> Option<std::ffi::OsString>, key: &str) -> Option<PathBuf> {
+  let raw = env_get(key)?;
+  match raw.to_str() {
+    Some(s) => (!s.trim().is_empty()).then(|| PathBuf::from(s.trim())),
+    None => (!raw.is_empty()).then(|| PathBuf::from(raw)),
+  }
+}
+fn find_executable_with_env(prog: &str, source_dir: &Path, env_get: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
   let with_exe = |p: PathBuf| -> Option<PathBuf> {
-    let false = p.is_file() else { return Some(p) };
-    let ext = std::env::consts::EXE_SUFFIX;
-    (!ext.is_empty() && !prog.ends_with(ext)).then(|| PathBuf::from(format!("{}{ext}", p.display()))).filter(|q| q.is_file())
+    if cfg!(windows)
+      && let (Some(parent), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str()))
+    {
+      return executable_candidates(parent, name, false).find(|q| q.is_file());
+    }
+    p.is_file().then_some(p)
   };
   let false = prog.contains(['/', '\\']) else { return with_exe(resolve_relative_path(source_dir, prog)) };
-  penv.get("PATH").filter(|s| !s.is_empty()).and_then(|pv| std::env::split_paths(pv).find_map(|d| with_exe(d.join(prog))))
+  env_get("PATH").filter(|s| !s.is_empty()).and_then(|pv| std::env::split_paths(&pv).find_map(|d| with_exe(d.join(prog))))
 }
-fn find_toolchain_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>) -> Option<PathBuf> {
+fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>) -> Option<PathBuf> {
+  find_executable_with_env(prog, source_dir, &|k| penv.get(k).map(std::ffi::OsString::from))
+}
+pub(super) fn resolve_preset_executable(prog: &str, source_dir: &Path, env_get: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
   if matches!(prog, "clang" | "clang++")
-    && let Some(sdk) = penv.get("WASI_SDK_PATH").map(|s| s.trim()).filter(|s| !s.is_empty())
+    && let Some(sdk) = non_empty_env_path(env_get, "WASI_SDK_PATH")
+    && let Some(cand) = executable_candidates(&sdk.join("bin"), prog, false).find(|c| c.is_file())
   {
-    let cand = Path::new(sdk).join("bin").join(prog);
-    if cand.is_file() {
+    return Some(cand);
+  }
+  if matches!(prog, "jco" | "tsc")
+    && let Ok(canon_src) = std::fs::canonicalize(source_dir)
+  {
+    let bin_dir = canon_src.join("node_modules").join(".bin");
+    if let Some(cand) = executable_candidates(&bin_dir, prog, true).find_map(|c| canonicalize_under_canon_root(&canon_src, &c, false).ok().filter(|p| p.is_file())) {
       return Some(cand);
     }
-    let ext = std::env::consts::EXE_SUFFIX;
-    if !ext.is_empty() {
-      let cand_exe = PathBuf::from(format!("{}{ext}", cand.display()));
-      if cand_exe.is_file() {
-        return Some(cand_exe);
-      }
+  }
+  if prog == "componentize-py"
+    && let Some(venv) = non_empty_env_path(env_get, "VIRTUAL_ENV")
+  {
+    let subdirs: &[&str] = if cfg!(windows) { &["Scripts", "bin"] } else { &["bin"] };
+    if let Some(cand) = subdirs.iter().find_map(|sub| executable_candidates(&venv.join(sub), prog, false).find(|c| c.is_file())) {
+      return Some(cand);
     }
   }
-  find_executable(prog, source_dir, penv)
+  find_executable_with_env(prog, source_dir, env_get)
 }
 pub(super) const PRESET_BUILD_HOST_ENV_ALLOWLIST: &[&str] = &[
   "PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TERM", "SYSTEMROOT", "WINDIR", "RUSTUP_HOME", "CARGO_TARGET_DIR", "WASI_SDK_PATH", "GOPATH", "GOMODCACHE", "GOCACHE",

@@ -30,11 +30,7 @@ async fn build_single_plugin_inner(
         .iter()
         .filter_map(|s| {
           s.split_first().map(|(p, a)| {
-            let resolved = if prep_spec.uses_preset_build && matches!(p.as_str(), "clang" | "clang++") {
-              std::env::var_os("WASI_SDK_PATH").filter(|v| !v.is_empty()).map(|sdk| PathBuf::from(sdk).join("bin").join(p)).filter(|cand| cand.is_file()).unwrap_or_else(|| PathBuf::from(p))
-            } else {
-              PathBuf::from(p)
-            };
+            let resolved = if prep_spec.uses_preset_build { resolve_preset_executable(p, &prep_spec.source_dir, &|k| std::env::var_os(k)).unwrap_or_else(|| PathBuf::from(p)) } else { PathBuf::from(p) };
             (resolved, p.clone(), a.to_vec())
           })
         })

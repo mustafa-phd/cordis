@@ -2603,6 +2603,19 @@ fn polyglot_init_and_add_lang_across_all_worlds_and_languages() {
       );
       let proj = dir.path().join(&proj_name);
       assert!(proj.join(expected_src).is_file(), "missing {expected_src} for {tpl}/{lang}");
+      if lang == "ts" {
+        let wit_dts = proj.join("src/wit.d.ts");
+        assert!(wit_dts.is_file(), "missing src/wit.d.ts for {tpl}/ts");
+        let dts_text = rd(&wit_dts);
+        match tpl {
+          "wasm-plugin" => has_all(&dts_text, &["declare module 'cordis:plugin/host@1.0.0'", "export function emit(", "export function provide("]),
+          "wasi-http" => {
+            has_all(&dts_text, &["declare module 'wasi:http/types@0.2.0'", "export class Fields", "export class OutgoingBody", "export class OutgoingResponse", "export class ResponseOutparam"])
+          }
+          "wasi-cloud" => has_all(&dts_text, &["declare module 'wasi:logging/logging@0.1.0-draft'", "export type Level", "export function log("]),
+          _ => {}
+        }
+      }
       let wit_files = walk_wit_tree(&proj.join("wit"));
       assert_eq!(wit_files.len(), expected_wit_count, "unexpected WIT count for {tpl}/{lang}");
 
@@ -2648,6 +2661,9 @@ fn polyglot_init_and_add_lang_across_all_worlds_and_languages() {
       );
       let added_dir = ws.join(format!("plugins/{plug_name}"));
       assert!(added_dir.join(expected_src).is_file(), "cordis add missing {expected_src} for {tpl}/{lang}");
+      if lang == "ts" {
+        assert!(added_dir.join("src/wit.d.ts").is_file(), "cordis add missing src/wit.d.ts for {tpl}/ts");
+      }
       assert_eq!(walk_wit_tree(&added_dir.join("wit")).len(), expected_wit_count);
       let updated_cfg = rd(ws.join("cordis.yml"));
       assert!(updated_cfg.contains(&format!("toolchain: {lang}")), "cordis add missing toolchain: {lang}:\n{updated_cfg}");

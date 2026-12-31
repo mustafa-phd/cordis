@@ -770,5 +770,5 @@ pub(crate) use exec::{collect_build_trust_keys_async, collect_build_trust_keys_w
 #[cfg(feature = "json")]
 #[doc(hidden)]
 pub use exec::{format_build_summary_json, format_build_summary_json_compact};
-use validate::{CARGO_METADATA_TIMEOUT, MAX_CARGO_METADATA_BYTES, PRESET_BUILD_HOST_ENV_ALLOWLIST, validate_rust_plugin_source_with_artifact};
+use validate::{CARGO_METADATA_TIMEOUT, MAX_CARGO_METADATA_BYTES, PRESET_BUILD_HOST_ENV_ALLOWLIST, resolve_preset_executable, validate_rust_plugin_source_with_artifact};
 pub(crate) use validate::{check_plugin_build_toolchains, install_rust_wasm_target};
