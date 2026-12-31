@@ -10,7 +10,7 @@ mod sink;
 mod trace;
 
 pub use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError};
-pub use format::{DEFAULT_MAX_ENCODED_BYTES, EncodeScratch, FormatOptions, OutputFormat, TimestampFormat, encode_record, encode_record_into};
+pub use format::{DEFAULT_MAX_ENCODED_BYTES, EncodeScratch, FormatOptions, JsonFormatOptions, JsonLevelFormat, OutputFormat, TimestampFormat, encode_record, encode_record_into};
 pub use level::{LogLevelFilter, LoggerLevel, LoggerType};
 pub use message::{
   Bindings, BindingsIter, LogValue, MAX_LOG_ARGS, MAX_LOG_ARRAY_LEN, MAX_LOG_BINDINGS, MAX_LOG_FILE_BYTES, MAX_LOG_KEY_BYTES, MAX_LOG_OBJECT_ENTRIES, MAX_LOG_STRING_BYTES, MAX_LOG_TOTAL_BYTES,

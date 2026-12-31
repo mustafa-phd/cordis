@@ -5,10 +5,13 @@ use cordis_integrity::encode_hex_lower_stack;
 use serde::Serialize;
 use serde::ser::{Error as _, SerializeMap as _};
 
-use super::{EncErr, EncodeScratch, FormatOptions, TimestampFormat, check_msg_depth, enc_err_msg, hex4, match_utf8_control, utf8_width};
+use super::{EncErr, EncodeScratch, FormatOptions, JsonFormatOptions, JsonLevelFormat, TimestampFormat, check_msg_depth, enc_err_msg, hex4, match_utf8_control, utf8_width};
 use crate::level::LoggerType;
 use crate::message::{Bindings, LogValue, Message};
 use crate::trace::TraceState;
+
+const LEVEL_LOWER: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
+const LEVEL_UPPER: [&str; 5] = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
 
 struct BoundedVecWriter<'a> {
   buf: &'a mut Vec<u8>,
@@ -102,14 +105,22 @@ impl Serialize for JsonLogValue<'_> {
   }
 }
 
-fn ser_json_args<S: serde::Serializer>(args: &&[LogValue], ser: S) -> Result<S::Ok, S::Error> {
-  ser.collect_seq(args.iter().map(JsonLogValue))
+struct JsonArgs<'a>(&'a [LogValue]);
+impl Serialize for JsonArgs<'_> {
+  #[inline]
+  fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+    ser.collect_seq(self.0.iter().map(JsonLogValue))
+  }
 }
 
-fn ser_json_bindings<S: serde::Serializer>(bindings: &&Bindings, ser: S) -> Result<S::Ok, S::Error> {
-  let mut map = ser.serialize_map(None)?;
-  bindings.try_for_each_entry(|k, v| map.serialize_entry(k, &JsonLogValue(v)))?;
-  map.end()
+struct JsonBindings<'a>(&'a Bindings);
+impl Serialize for JsonBindings<'_> {
+  #[inline]
+  fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+    let mut map = ser.serialize_map(None)?;
+    self.0.try_for_each_entry(|k, v| map.serialize_entry(k, &JsonLogValue(v)))?;
+    map.end()
+  }
 }
 
 #[derive(Serialize)]
@@ -119,41 +130,120 @@ enum JsonTs<'a> {
   Ascii(&'a str),
 }
 
-#[derive(Serialize)]
 struct JsonEnvelope<'a> {
+  json: JsonFormatOptions,
   sn: u64,
-  #[serde(skip_serializing_if = "Option::is_none")]
   ts: Option<JsonTs<'a>>,
   name: &'a str,
-  #[serde(rename = "type")]
   kind: LoggerType,
   level: u8,
-  #[serde(serialize_with = "ser_json_args")]
   args: &'a [LogValue],
-  #[serde(serialize_with = "ser_json_bindings")]
   bindings: &'a Bindings,
-  #[serde(skip_serializing_if = "Option::is_none")]
   span_name: Option<&'a str>,
-  #[serde(skip_serializing_if = "Option::is_none")]
   spans: Option<&'a [Arc<str>]>,
-  #[serde(skip_serializing_if = "Option::is_none")]
   trace_id: Option<&'a str>,
-  #[serde(skip_serializing_if = "Option::is_none")]
   span_id: Option<&'a str>,
-  #[serde(skip_serializing_if = "Option::is_none")]
   parent_span_id: Option<&'a str>,
-  #[serde(skip_serializing_if = "Option::is_none")]
   trace_flags: Option<u8>,
-  #[serde(skip_serializing_if = "Option::is_none")]
   tracestate: Option<&'a str>,
-  #[serde(rename = "code.file.path", skip_serializing_if = "Option::is_none")]
   code_file_path: Option<&'a str>,
-  #[serde(rename = "code.line.number", skip_serializing_if = "Option::is_none")]
   code_line_number: Option<u32>,
-  #[serde(rename = "thread.id", skip_serializing_if = "Option::is_none")]
   thread_id: Option<u64>,
-  #[serde(rename = "thread.name", skip_serializing_if = "Option::is_none")]
   thread_name: Option<&'a str>,
+}
+
+impl JsonEnvelope<'_> {
+  #[inline]
+  fn is_active_envelope_key(&self, key: &str) -> bool {
+    let o = &self.json;
+    (!o.sn_key.is_empty() && key == o.sn_key)
+      || (self.ts.is_some() && !o.timestamp_key.is_empty() && key == o.timestamp_key)
+      || (!o.name_key.is_empty() && key == o.name_key)
+      || (!o.type_key.is_empty() && key == o.type_key)
+      || (!o.level_key.is_empty() && key == o.level_key)
+      || (!o.args_key.is_empty() && key == o.args_key)
+      || (self.span_name.is_some() && key == "span_name")
+      || (self.spans.is_some() && key == "spans")
+      || (self.trace_id.is_some() && key == "trace_id")
+      || (self.span_id.is_some() && key == "span_id")
+      || (self.parent_span_id.is_some() && key == "parent_span_id")
+      || (self.trace_flags.is_some() && key == "trace_flags")
+      || (self.tracestate.is_some() && key == "tracestate")
+      || (self.code_file_path.is_some() && key == "code.file.path")
+      || (self.code_line_number.is_some() && key == "code.line.number")
+      || (self.thread_id.is_some() && key == "thread.id")
+      || (self.thread_name.is_some() && key == "thread.name")
+  }
+}
+
+impl Serialize for JsonEnvelope<'_> {
+  fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+    let mut map = ser.serialize_map(None)?;
+    let o = &self.json;
+    if !o.sn_key.is_empty() {
+      map.serialize_entry(o.sn_key, &self.sn)?;
+    }
+    if let Some(ts) = &self.ts
+      && !o.timestamp_key.is_empty()
+    {
+      map.serialize_entry(o.timestamp_key, ts)?;
+    }
+    if !o.name_key.is_empty() {
+      map.serialize_entry(o.name_key, self.name)?;
+    }
+    if !o.type_key.is_empty() {
+      map.serialize_entry(o.type_key, &self.kind)?;
+    }
+    if !o.level_key.is_empty() {
+      match o.level_format {
+        JsonLevelFormat::Numeric => map.serialize_entry(o.level_key, &self.level)?,
+        JsonLevelFormat::Lowercase => map.serialize_entry(o.level_key, LEVEL_LOWER[self.kind as usize])?,
+        JsonLevelFormat::Uppercase => map.serialize_entry(o.level_key, LEVEL_UPPER[self.kind as usize])?,
+      }
+    }
+    if !o.args_key.is_empty() {
+      map.serialize_entry(o.args_key, &JsonArgs(self.args))?;
+    }
+    match o.bindings_key {
+      Some(key) if !key.is_empty() => map.serialize_entry(key, &JsonBindings(self.bindings))?,
+      Some(_) => {}
+      None => self.bindings.try_for_each_entry(|k, v| if self.is_active_envelope_key(k) { Ok(()) } else { map.serialize_entry(k, &JsonLogValue(v)) })?,
+    }
+    if let Some(v) = self.span_name {
+      map.serialize_entry("span_name", v)?;
+    }
+    if let Some(v) = self.spans {
+      map.serialize_entry("spans", v)?;
+    }
+    if let Some(v) = self.trace_id {
+      map.serialize_entry("trace_id", v)?;
+    }
+    if let Some(v) = self.span_id {
+      map.serialize_entry("span_id", v)?;
+    }
+    if let Some(v) = self.parent_span_id {
+      map.serialize_entry("parent_span_id", v)?;
+    }
+    if let Some(v) = self.trace_flags {
+      map.serialize_entry("trace_flags", &v)?;
+    }
+    if let Some(v) = self.tracestate {
+      map.serialize_entry("tracestate", v)?;
+    }
+    if let Some(v) = self.code_file_path {
+      map.serialize_entry("code.file.path", v)?;
+    }
+    if let Some(v) = self.code_line_number {
+      map.serialize_entry("code.line.number", &v)?;
+    }
+    if let Some(v) = self.thread_id {
+      map.serialize_entry("thread.id", &v)?;
+    }
+    if let Some(v) = self.thread_name {
+      map.serialize_entry("thread.name", v)?;
+    }
+    map.end()
+  }
 }
 
 pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
@@ -191,6 +281,7 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
   let thread_id = opts.thread_ids.then(|| msg.thread_id()).flatten();
   let thread_name = opts.thread_names.then(|| msg.thread_name()).flatten();
   let env = JsonEnvelope {
+    json: opts.json,
     sn: msg.sn,
     ts,
     name: &msg.name,

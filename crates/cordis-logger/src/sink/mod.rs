@@ -8,7 +8,7 @@ use std::sync::{
 
 #[cfg(target_arch = "wasm32")]
 use crate::format::{EncodeScratch, encode_record_into};
-use crate::format::{FormatOptions, OutputFormat, TimestampFormat};
+use crate::format::{FormatOptions, JsonFormatOptions, OutputFormat, TimestampFormat};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::format::{format_ymd, with_encoded_record};
 use crate::level::{LogLevelFilter, LoggerLevel, LoggerType};
@@ -94,6 +94,7 @@ pub struct ExporterConfig {
   pub line_number: bool,
   pub thread_ids: bool,
   pub thread_names: bool,
+  pub json: JsonFormatOptions,
   pub stream: ConsoleStream,
   pub queue_capacity: usize,
   pub queue_max_bytes: usize,
@@ -112,6 +113,7 @@ impl Default for ExporterConfig {
       line_number: false,
       thread_ids: false,
       thread_names: false,
+      json: JsonFormatOptions::CORDIS,
       stream: ConsoleStream::Split,
       queue_capacity: DEFAULT_QUEUE_CAPACITY,
       queue_max_bytes: DEFAULT_QUEUE_MAX_BYTES,
@@ -191,6 +193,7 @@ impl ExporterConfig {
     with_line_number(line_number: bool),
     with_thread_ids(thread_ids: bool),
     with_thread_names(thread_names: bool),
+    with_json_options(json: JsonFormatOptions),
     with_stream(stream: ConsoleStream),
     with_queue_capacity(queue_capacity: usize),
     with_queue_max_bytes(queue_max_bytes: usize),

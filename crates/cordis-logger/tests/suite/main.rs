@@ -10,6 +10,8 @@ mod decode_budgets;
 #[cfg(not(target_arch = "wasm32"))]
 mod file_reopen;
 mod instrument;
+#[cfg(feature = "json")]
+mod json_schema;
 mod logger;
 #[cfg(not(target_arch = "wasm32"))]
 mod queue_races;

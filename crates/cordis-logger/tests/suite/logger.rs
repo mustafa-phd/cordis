@@ -1444,7 +1444,8 @@ fn public_format_api_custom_exporter_and_float_guards() {
       file: false,
       line_number: false,
       thread_ids: false,
-      thread_names: false
+      thread_names: false,
+      json: cordis_logger::JsonFormatOptions::CORDIS,
     }
   );
   let cfg = ExporterConfig::new().with_format(OutputFormat::Pretty).with_timestamps(true).with_ansi(true);
@@ -1459,7 +1460,8 @@ fn public_format_api_custom_exporter_and_float_guards() {
       file: false,
       line_number: false,
       thread_ids: false,
-      thread_names: false
+      thread_names: false,
+      json: cordis_logger::JsonFormatOptions::CORDIS,
     }
   );
   assert_ne!(FormatOptions::from_config(&cfg), default_opts);
