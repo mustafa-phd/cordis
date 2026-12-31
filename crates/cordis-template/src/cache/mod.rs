@@ -18,13 +18,13 @@ use crate::{
   error::TemplateError,
   ir::{CompiledTemplate, ComponentLibrary, PropSchema, compute_template_hash},
 };
-use cordis_core::lock;
+use cordis_core::{FastBuildHasher, FastMap, FastSet, lock};
 use cordis_integrity::{Blake3Hash, IntegrityLedger};
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 use std::{
-  collections::{HashMap, HashSet, VecDeque},
+  collections::{HashSet, VecDeque},
   path::{Path, PathBuf},
   sync::{
     Arc, RwLock,
@@ -58,7 +58,7 @@ pub struct CacheUpdateOutcome {
 
 struct Artifact {
   tpl: Arc<CompiledTemplate>,
-  ids: HashSet<TemplateId>,
+  ids: FastSet<TemplateId>,
 }
 
 struct Entry {
@@ -66,16 +66,16 @@ struct Entry {
   hash: Option<Blake3Hash>,
   order_seq: u64,
   referenced: AtomicBool,
-  deps: HashSet<TemplateId>,
-  rdeps: HashSet<TemplateId>,
+  deps: FastSet<TemplateId>,
+  rdeps: FastSet<TemplateId>,
 }
 
 type ResolvedNode = (TemplateId, Arc<Path>, Arc<CompiledTemplate>);
 
 pub struct TemplateCache {
-  artifacts: HashMap<Blake3Hash, Artifact>,
-  entries: HashMap<TemplateId, Entry>,
-  path_to_id: HashMap<Arc<Path>, TemplateId>,
+  artifacts: FastMap<Blake3Hash, Artifact>,
+  entries: FastMap<TemplateId, Entry>,
+  path_to_id: FastMap<Arc<Path>, TemplateId>,
   #[cfg(not(target_arch = "wasm32"))]
   entry_dirs: OnceLock<DirIndex<TemplateId>>,
   evict_order: VecDeque<(u64, TemplateId)>,
@@ -244,7 +244,7 @@ impl TemplateCache {
       dirs.insert(&path, &id);
     }
     let seq = if bounded { self.next_order_seq() } else { 0 };
-    self.entries.insert(id, Entry { path, hash: None, order_seq: seq, referenced: AtomicBool::new(false), deps: HashSet::new(), rdeps: HashSet::new() });
+    self.entries.insert(id, Entry { path, hash: None, order_seq: seq, referenced: AtomicBool::new(false), deps: FastSet::default(), rdeps: FastSet::default() });
     if bounded {
       self.unbound_order.push_back((seq, id));
       self.compact_unbound_order();
@@ -264,7 +264,7 @@ impl TemplateCache {
       self.invalidate_resolved_patched(&self.reverse_dependents_many([parent]), &[]);
     }
   }
-  fn set_dependencies_inner(&mut self, parent: TemplateId, mut deps: HashSet<TemplateId>) {
+  fn set_dependencies_inner(&mut self, parent: TemplateId, mut deps: FastSet<TemplateId>) {
     let Some(old_deps) = self.entries.get_mut(&parent).map(|e| std::mem::take(&mut e.deps)) else {
       return;
     };
@@ -284,7 +284,7 @@ impl TemplateCache {
   }
   pub fn set_dependencies(&mut self, parent: TemplateId, deps: HashSet<TemplateId>) {
     if self.entries.contains_key(&parent) {
-      self.set_dependencies_inner(parent, deps);
+      self.set_dependencies_inner(parent, deps.into_iter().collect());
       self.invalidate_resolved_patched(&self.reverse_dependents_many([parent]), &[]);
     }
   }
@@ -305,12 +305,12 @@ impl TemplateCache {
         a.ids.is_empty()
       })
     });
-    self.artifacts.entry(hash).or_insert_with(|| Artifact { tpl: Arc::clone(tpl), ids: HashSet::new() }).ids.insert(id);
+    self.artifacts.entry(hash).or_insert_with(|| Artifact { tpl: Arc::clone(tpl), ids: FastSet::default() }).ids.insert(id);
     if self.waiting_deps.by_parent.len > 0 || !self.waiting_deps.overflowed_parents.is_empty() {
       self.waiting_deps.remove_parent(id);
     }
     if !tpl.imports.is_empty() {
-      let (mut deps, mut dep_paths) = (HashSet::with_capacity(tpl.imports.len()), Vec::new());
+      let (mut deps, mut dep_paths) = (FastSet::with_capacity_and_hasher(tpl.imports.len(), FastBuildHasher::default()), Vec::new());
       for imp in &tpl.imports {
         let Some(dep_path) = resolve_rel_path(path, &imp.path) else { continue };
         let did = self.path_to_id.get(dep_path.as_path()).copied().unwrap_or_else(|| self.intern_path_inner(dep_path.clone(), true));
@@ -322,7 +322,7 @@ impl TemplateCache {
       dep_paths.into_iter().filter(|(d, pb)| !self.entries.contains_key(d) && !self.path_to_id.contains_key(pb.as_path())).for_each(|(_, pb)| self.waiting_deps.add(id, &Arc::from(pb), wait_cap));
       self.set_dependencies_inner(id, deps);
     } else if has_deps {
-      self.set_dependencies_inner(id, HashSet::new());
+      self.set_dependencies_inner(id, FastSet::default());
     }
     if self.waiting_deps.by_parent.len > 0 {
       (self.waiting_deps.take_for_path(path)).into_iter().for_each(|pid| _ = (pid != id && self.entries.get(&pid).is_some_and(|e| e.hash.is_some())).then(|| self.add_dep_edge(pid, id)));
@@ -402,7 +402,7 @@ impl TemplateCache {
     self.resolved.all.store(next);
   }
   fn reverse_dependents_many(&self, roots: impl IntoIterator<Item = TemplateId>) -> Vec<TemplateId> {
-    let (mut out, mut seen, mut head) = (Vec::with_capacity(4), None::<HashSet<TemplateId>>, 0usize);
+    let (mut out, mut seen, mut head) = (Vec::with_capacity(4), None::<FastSet<TemplateId>>, 0usize);
     roots.into_iter().for_each(|r| push_inline_unique(r, &mut out, &mut seen));
     while head < out.len() {
       let cur = out[head];
@@ -454,13 +454,15 @@ impl TemplateCache {
     if let Some((_, ref rpath, ref rtpl)) = root
       && rtpl.imports.is_empty()
     {
-      let scoped = Arc::new(ScopedComponents::from_parts(Some(Arc::clone(rpath)), Some(rtpl.hash), HashMap::new(), HashMap::new(), HashMap::new()));
+      let scoped = Arc::new(ScopedComponents::from_parts(Some(Arc::clone(rpath)), Some(rtpl.hash), FastMap::default(), FastMap::default(), FastMap::default()));
       return Ok((ResolvedGraph::new(Arc::clone(&EMPTY_COMPONENTS), scoped), rtpl.summary_flags().0));
     }
-    let (has_root, mut has_host, mut seen, mut queue) = (root.is_some(), root.as_ref().is_some_and(|(_, _, t)| t.summary_flags().0), HashSet::new(), VecDeque::new());
+    let (has_root, mut has_host, mut seen, mut queue) = (root.is_some(), root.as_ref().is_some_and(|(_, _, t)| t.summary_flags().0), FastSet::default(), VecDeque::new());
     let cap = root.as_ref().map_or(self.entries.len(), |(_, _, t)| t.imports.len() + 1);
-    let (mut by_path, mut hash_to_path) = (HashMap::with_capacity(if has_root { 1 } else { cap }), HashMap::with_capacity(cap));
-    let (mut flat, mut flat_paths) = if has_root { (ComponentLibrary::new(), HashMap::new()) } else { (ComponentLibrary::with_capacity(cap), HashMap::with_capacity(cap)) };
+    let (mut by_path, mut hash_to_path) =
+      (FastMap::with_capacity_and_hasher(if has_root { 1 } else { cap }, FastBuildHasher::default()), FastMap::with_capacity_and_hasher(cap, FastBuildHasher::default()));
+    let (mut flat, mut flat_paths) =
+      if has_root { (ComponentLibrary::new(), FastMap::default()) } else { (ComponentLibrary::with_capacity(cap), FastMap::with_capacity_and_hasher(cap, FastBuildHasher::default())) };
     let (skip_id, root_path, root_hash, mut next_item) = if let Some((rid, rpath, rtpl)) = root {
       record_hash_path(&mut hash_to_path, rtpl.hash, &rpath);
       (Some(rid), Some(Arc::clone(&rpath)), Some(rtpl.hash), Some((rpath, rtpl)))
@@ -474,7 +476,7 @@ impl TemplateCache {
       (None, None, None, None)
     };
     while let Some((cur_path, cur_tpl)) = next_item.take().or_else(|| queue.pop_front()) {
-      let mut local = HashMap::with_capacity(cur_tpl.imports.len());
+      let mut local = FastMap::with_capacity_and_hasher(cur_tpl.imports.len(), FastBuildHasher::default());
       for imp in &cur_tpl.imports {
         let Some((dep_id, dep_path, dep_tpl)) = resolve_import_path(&cur_path, &imp.path, namespace)?.and_then(|p| self.lookup_node(&p)) else {
           continue;

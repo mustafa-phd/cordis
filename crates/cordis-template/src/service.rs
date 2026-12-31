@@ -300,11 +300,13 @@ impl TemplateService {
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub async fn acquire_render_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, TemplateError> {
-    if self.cfg.render_permit_timeout.is_zero() {
-      self.try_acquire_render_permit()
-    } else {
-      tokio::time::timeout(self.cfg.render_permit_timeout, Arc::clone(&self.render_permits.0).acquire_owned()).await.ok().and_then(Result::ok).ok_or(TemplateError::Overloaded)
+    if let Ok(permit) = self.try_acquire_render_permit() {
+      return Ok(permit);
     }
+    if self.cfg.render_permit_timeout.is_zero() {
+      return Err(TemplateError::Overloaded);
+    }
+    tokio::time::timeout(self.cfg.render_permit_timeout, Arc::clone(&self.render_permits.0).acquire_owned()).await.ok().and_then(Result::ok).ok_or(TemplateError::Overloaded)
   }
   pub fn cache(&self) -> Arc<RwLock<TemplateCache>> {
     Arc::clone(&self.cache)

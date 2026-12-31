@@ -5,23 +5,23 @@ use super::{
   path::{normalize_path_cow, resolve_rel_path},
   resolved::{DirIndex, FifoMap, map_remove_if_empty},
 };
+use cordis_core::{FastMap, FastSet};
 use cordis_integrity::Blake3Hash;
 use std::{
-  collections::{HashMap, HashSet},
   path::Path,
   sync::{Arc, atomic::Ordering as AtomicOrdering},
 };
 
 #[derive(Default)]
 pub(super) struct WaitingDeps {
-  pub(super) by_path: HashMap<Arc<Path>, HashSet<TemplateId>>,
+  pub(super) by_path: FastMap<Arc<Path>, FastSet<TemplateId>>,
   pub(super) by_parent: FifoMap<TemplateId, Arc<Path>, ()>,
-  pub(super) overflowed_parents: HashSet<TemplateId>,
+  pub(super) overflowed_parents: FastSet<TemplateId>,
   pub(super) dirs: DirIndex<Arc<Path>>,
 }
 
 impl WaitingDeps {
-  fn unlink_parent(by_path: &mut HashMap<Arc<Path>, HashSet<TemplateId>>, dirs: &mut DirIndex<Arc<Path>>, parent: TemplateId, dep_path: &Arc<Path>) {
+  fn unlink_parent(by_path: &mut FastMap<Arc<Path>, FastSet<TemplateId>>, dirs: &mut DirIndex<Arc<Path>>, parent: TemplateId, dep_path: &Arc<Path>) {
     if by_path.get_mut(dep_path).is_some_and(|s| s.remove(&parent) && s.is_empty()) {
       by_path.remove(dep_path);
       dirs.remove(dep_path, dep_path);
@@ -52,7 +52,7 @@ impl WaitingDeps {
   }
   pub(super) fn remove_parent(&mut self, parent: TemplateId) {
     self.overflowed_parents.remove(&parent);
-    self.by_parent.remove_k1(&parent).into_iter().flat_map(HashMap::into_keys).for_each(|p| {
+    self.by_parent.remove_k1(&parent).into_iter().flat_map(FastMap::into_keys).for_each(|p| {
       Self::unlink_parent(&mut self.by_path, &mut self.dirs, parent, &p);
     });
   }
@@ -74,7 +74,7 @@ impl TemplateCache {
       for parent in rdeps {
         self.entries.get_mut(&parent).is_some_and(|p| (p.deps.remove(&tid), p.hash.is_some()).1).then(|| self.waiting_deps.add(parent, &dep_path, wait_cap));
       }
-      self.set_dependencies_inner(tid, HashSet::new());
+      self.set_dependencies_inner(tid, FastSet::default());
       self.remove_if_orphan(tid);
     }
     self.compact_unbound_order();
@@ -109,7 +109,7 @@ impl TemplateCache {
       }
       let path = Arc::clone(&entry.path);
       skips = 0;
-      (self.detach_and_release(tid, None, true).is_some()).then(|| _ = (self.set_dependencies_inner(tid, HashSet::new()), detached.push(tid), detached_paths.push(path)));
+      (self.detach_and_release(tid, None, true).is_some()).then(|| _ = (self.set_dependencies_inner(tid, FastSet::default()), detached.push(tid), detached_paths.push(path)));
     }
     self.compact_evict_order();
     if !detached.is_empty() {
@@ -133,7 +133,7 @@ impl TemplateCache {
     (
       self.compact_evict_order(),
       self.invalidate_resolved_patched(&affected, &old_hashes),
-      targets.iter().for_each(|&id| self.set_dependencies_inner(id, HashSet::new())),
+      targets.iter().for_each(|&id| self.set_dependencies_inner(id, FastSet::default())),
       self.finish_unbound_many(targets),
       affected,
     )
@@ -218,8 +218,8 @@ impl TemplateCache {
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn evict_dir_prefixes_if_any(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Option<Vec<TemplateId>> {
-    let (mut targets, mut seen_targets) = (Vec::new(), None::<HashSet<TemplateId>>);
-    let (mut waiting, mut seen_waiting) = (Vec::new(), None::<HashSet<TemplateId>>);
+    let (mut targets, mut seen_targets) = (Vec::new(), None::<FastSet<TemplateId>>);
+    let (mut waiting, mut seen_waiting) = (Vec::new(), None::<FastSet<TemplateId>>);
     let mut match_all = false;
     let has_overflow = !self.waiting_deps.overflowed_parents.is_empty();
     let mut norm_prefixes = if has_overflow { Vec::with_capacity(prefixes.len()) } else { Vec::new() };

@@ -1,13 +1,13 @@
 use crate::error::TemplateError;
+use cordis_core::FastMap;
 use cordis_integrity::Blake3Hash;
 use std::{
   borrow::Cow,
-  collections::HashMap,
   path::{Component as PathComp, Path, PathBuf},
   sync::Arc,
 };
 
-pub(super) fn record_hash_path(map: &mut HashMap<Blake3Hash, Option<Arc<Path>>>, hash: Blake3Hash, path: &Arc<Path>) {
+pub(super) fn record_hash_path(map: &mut FastMap<Blake3Hash, Option<Arc<Path>>>, hash: Blake3Hash, path: &Arc<Path>) {
   map.entry(hash).and_modify(|s| *s = s.take().filter(|p| p.as_ref() == path.as_ref())).or_insert_with(|| Some(Arc::clone(path)));
 }
 
