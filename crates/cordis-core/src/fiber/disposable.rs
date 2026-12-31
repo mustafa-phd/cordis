@@ -141,13 +141,16 @@ impl EffectEntry {
       _ => None,
     }
   }
+  fn detach_from_inner(id: u64, owner: &FiberInner, key: Key) {
+    if FiberState::is_disposed_bits(owner.state_bits.load(Ordering::Acquire)) {
+      return;
+    }
+    let mut d = write(&owner.data);
+    d.disposables.get(key).is_some_and(|e| e.id == id).then(|| d.disposables.remove(key));
+  }
   fn detach_step(id: u64, owner: Option<Weak<FiberInner>>, key: Option<Key>) {
     if let Some((i, k)) = owner.and_then(|w| w.upgrade()).zip(key) {
-      if FiberState::is_disposed_bits(i.state_bits.load(Ordering::Acquire)) {
-        return;
-      }
-      let mut d = write(&i.data);
-      d.disposables.get(k).is_some_and(|e| e.id == id).then(|| d.disposables.remove(k));
+      Self::detach_from_inner(id, &i, k);
     }
   }
   pub(super) fn detach_from_owner(&self) {
@@ -164,11 +167,7 @@ impl EffectEntry {
       st.3.take()
     };
     if let Some(k) = k {
-      if FiberState::is_disposed_bits(owner.state_bits.load(Ordering::Acquire)) {
-        return;
-      }
-      let mut d = write(&owner.data);
-      d.disposables.get(k).is_some_and(|e| e.id == self.id).then(|| d.disposables.remove(k));
+      Self::detach_from_inner(self.id, owner, k);
     }
   }
   pub(super) fn mk(has_async_subtree: bool, children: Vec<Arc<Self>>, disposer: Option<InternalDisposer>, label: Option<EffectLabel>, owner: Option<Weak<FiberInner>>, key: Option<Key>) -> Arc<Self> {
@@ -326,6 +325,23 @@ impl EffectEntry {
   }
 }
 
+async fn spawn_tracked_dispose<F: Future<Output = Result<(), CoreError>> + Send + 'static>(owner_fiber: Option<&Fiber>, fut: F) -> Result<(), CoreError> {
+  if let Ok(handle) = tokio::runtime::Handle::try_current() {
+    let rt = owner_fiber.map(|f| {
+      f.inner.root.runtime.active.fetch_add(1, Ordering::AcqRel);
+      Arc::clone(&f.inner.root.runtime)
+    });
+    let (tx, rx) = oneshot::channel();
+    handle.spawn(async move {
+      let _rt_guard = rt.map(|t| DropGuard(Some(move || t.exit_work())));
+      _ = tx.send(fut.await);
+    });
+    rx.await.unwrap_or(Ok(()))
+  } else {
+    Box::pin(fut).await
+  }
+}
+
 #[derive(Clone)]
 pub struct Disposable {
   pub(crate) entry: Arc<EffectEntry>,
@@ -373,7 +389,7 @@ impl Disposable {
       }
       let owner_fiber = p.2.as_ref().and_then(Weak::upgrade).map(|inner| Fiber { inner });
       let fallback_detach = inline_detach.is_none().then(|| (self.entry.id, p.2.take(), p.3.take()));
-      let wait_fut = async move {
+      return spawn_tracked_dispose(owner_fiber.as_ref(), async move {
         let _done = done;
         let _wake = DropGuard(Some(|| svcs.wake_contenders(&binding.name, binding.realm)));
         binding.wait_dependents_empty().await;
@@ -381,46 +397,17 @@ impl Disposable {
           EffectEntry::detach_step(id, owner, key);
         }
         Ok(())
-      };
-      if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let rt = owner_fiber.as_ref().map(|f| {
-          f.inner.root.runtime.active.fetch_add(1, Ordering::AcqRel);
-          Arc::clone(&f.inner.root.runtime)
-        });
-        let (tx, rx) = oneshot::channel();
-        handle.spawn(async move {
-          let _rt_guard = rt.map(|t| DropGuard(Some(move || t.exit_work())));
-          _ = tx.send(wait_fut.await);
-        });
-        return rx.await.unwrap_or(Ok(()));
-      }
-      return wait_fut.await;
+      })
+      .await;
     }
     let owner_fiber = p.2.as_ref().and_then(Weak::upgrade).map(|inner| Fiber { inner });
     let entry = Arc::clone(&self.entry);
-    let run_cleanup = {
-      let entry = Arc::clone(&entry);
-      let owner_fiber = owner_fiber.clone();
-      async move {
-        let _done = entry.done_guard();
-        EffectEntry::run_async_parts(entry.id, p, true, Some(owner_fiber)).await
-      }
-    };
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-      let rt = owner_fiber.as_ref().map(|f| {
-        f.inner.root.runtime.active.fetch_add(1, Ordering::AcqRel);
-        Arc::clone(&f.inner.root.runtime)
-      });
-      let (tx, rx) = oneshot::channel();
-      handle.spawn(async move {
-        let _rt_guard = rt.map(|t| DropGuard(Some(move || t.exit_work())));
-        let res = run_cleanup.await;
-        _ = tx.send(res);
-      });
-      rx.await.unwrap_or(Ok(()))
-    } else {
-      Box::pin(run_cleanup).await
-    }
+    let owner_for_cleanup = owner_fiber.clone();
+    spawn_tracked_dispose(owner_fiber.as_ref(), async move {
+      let _done = entry.done_guard();
+      EffectEntry::run_async_parts(entry.id, p, true, Some(owner_for_cleanup)).await
+    })
+    .await
   }
 }
 

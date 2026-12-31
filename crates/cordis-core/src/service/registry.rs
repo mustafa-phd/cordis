@@ -4,7 +4,7 @@ use super::{
   typed_check,
 };
 use crate::{
-  context::{Context, LEASE_SHARDS, PaddedLease},
+  context::{Context, LEASE_SHARDS},
   fiber::{ChildCombinedMap, ChildCombinedTable, Disposable, Fiber, WeakFiber},
   inspect::{ServiceInfo, ServiceKind, ServiceTarget},
   reflect::RealmId,
@@ -16,6 +16,7 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use std::{
   any::{Any, TypeId},
+  borrow::Cow,
   cell::{Cell, RefCell},
   future::Future,
   sync::{
@@ -310,40 +311,35 @@ pub(super) struct TypedEntry {
   combined_leases: OnceLock<Box<dyn Any + Send + Sync>>,
   child_combined: OnceLock<Arc<ChildCombinedMap>>,
 }
-type ServiceLeaseTable<S> = Option<Box<[OnceLock<Arc<PaddedLease<Arc<S>>>>; LEASE_SHARDS]>>;
-type CombinedLeaseTable<S> = Option<Box<[OnceLock<Arc<PaddedLease<CombinedLease<S>>>>; LEASE_SHARDS]>>;
+type LeaseTable<T> = Option<Box<[OnceLock<Arc<CachePadded<T>>>; LEASE_SHARDS]>>;
 impl TypedEntry {
   #[allow(clippy::too_many_arguments)]
   pub(super) fn new(tid: TypeId, realm: RealmId, provider_is_root: bool, value: AnyArc, check: Option<ValueCheckFn>, binding_id: u64, provider: Fiber, provider_ctx: Context) -> Self {
     Self { tid, realm, provider_is_root, value, check, binding_id, provider, provider_ctx, leases: OnceLock::new(), combined_leases: OnceLock::new(), child_combined: OnceLock::new() }
   }
   #[inline]
-  pub(super) fn lease_for<S: Service>(&self, shard: usize) -> Option<&Arc<PaddedLease<Arc<S>>>> {
-    let table = self.leases.get_or_init(|| {
-      let boxed: ServiceLeaseTable<S> = self.value.is::<S>().then(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+  fn get_or_init_lease<'a, S: Service, T: Send + Sync + 'static>(
+    cell: &'a OnceLock<Box<dyn Any + Send + Sync>>, value: &AnyArc, shard: usize, build: impl FnOnce(Arc<S>) -> T,
+  ) -> Option<&'a Arc<CachePadded<T>>> {
+    let table = cell.get_or_init(|| {
+      let boxed: LeaseTable<T> = value.is::<S>().then(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
       Box::new(boxed) as Box<dyn Any + Send + Sync>
     });
-    let arr = table.downcast_ref::<ServiceLeaseTable<S>>()?.as_deref()?;
+    let arr = table.downcast_ref::<LeaseTable<T>>()?.as_deref()?;
     let slot = &arr[shard];
     if let Some(a) = slot.get() {
       return Some(a);
     }
-    let svc = Arc::clone(&self.value).downcast::<S>().ok()?;
-    Some(slot.get_or_init(|| Arc::new(PaddedLease(svc))))
+    let svc = Arc::clone(value).downcast::<S>().ok()?;
+    Some(slot.get_or_init(|| Arc::new(CachePadded(build(svc)))))
   }
   #[inline]
-  fn combined_lease_for<S: Service>(&self, shard: usize) -> Option<&Arc<PaddedLease<CombinedLease<S>>>> {
-    let table = self.combined_leases.get_or_init(|| {
-      let boxed: CombinedLeaseTable<S> = self.value.is::<S>().then(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
-      Box::new(boxed) as Box<dyn Any + Send + Sync>
-    });
-    let arr = table.downcast_ref::<CombinedLeaseTable<S>>()?.as_deref()?;
-    let slot = &arr[shard];
-    if let Some(a) = slot.get() {
-      return Some(a);
-    }
-    let svc = Arc::clone(&self.value).downcast::<S>().ok()?;
-    Some(slot.get_or_init(|| Arc::new(PaddedLease(CombinedLease { service: svc, use_site: self.provider_ctx.clone() }))))
+  pub(super) fn lease_for<S: Service>(&self, shard: usize) -> Option<&Arc<CachePadded<Arc<S>>>> {
+    Self::get_or_init_lease::<S, Arc<S>>(&self.leases, &self.value, shard, |svc| svc)
+  }
+  #[inline]
+  fn combined_lease_for<S: Service>(&self, shard: usize) -> Option<&Arc<CachePadded<CombinedLease<S>>>> {
+    Self::get_or_init_lease::<S, CombinedLease<S>>(&self.combined_leases, &self.value, shard, |service| CombinedLease { service, use_site: self.provider_ctx.clone() })
   }
   pub(super) fn weak_lease_for<S: Service>(&self, shard: usize, ctx: &Context) -> Option<(Weak<dyn Any + Send + Sync>, bool)> {
     if ctx.ptr_eq(&self.provider_ctx) {
@@ -358,7 +354,7 @@ impl TypedEntry {
           Some(existing) => existing,
           None => {
             let svc = Arc::clone(&self.value).downcast::<S>().ok()?;
-            slot.get_or_init(|| Arc::new(PaddedLease(CombinedLease { service: svc, use_site: ctx.clone() })))
+            slot.get_or_init(|| Arc::new(CachePadded(CombinedLease { service: svc, use_site: ctx.clone() })))
           }
         };
         return Some((Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>)), true));
@@ -767,14 +763,14 @@ impl ServiceRegistryInner {
     out
   }
   pub(crate) fn resolve_provider_fiber_id(&self, name: &str, realm: RealmId) -> Option<u64> {
-    let (mut cur_name, mut cur_hash, mut cur_realm) = (Arc::<str>::from(name), hash_str_const(name), realm);
+    let (mut cur_name, mut cur_hash, mut cur_realm) = (Cow::Borrowed(name), hash_str_const(name), realm);
     for _ in 0..=MAX_ALIAS_HOPS {
-      let entry = self.by_name[self.shard_idx(cur_hash, cur_realm)].load().get(&cur_name, cur_realm).and_then(|c| c.load_full())?;
+      let entry = self.by_name[self.shard_idx(cur_hash, cur_realm)].load().get(cur_name.as_ref(), cur_realm).and_then(|c| c.load_full())?;
       if !entry.provider.is_ready() {
         return None;
       }
       match &entry.data {
-        SlotData::Alias { target, target_hash, target_realm } => (cur_name, cur_hash, cur_realm) = (Arc::clone(target), *target_hash, *target_realm),
+        SlotData::Alias { target, target_hash, target_realm } => (cur_name, cur_hash, cur_realm) = (Cow::Owned(target.as_ref().to_owned()), *target_hash, *target_realm),
         _ => return Some(entry.provider.id()),
       }
     }

@@ -72,8 +72,6 @@ impl AbortCleanup {
     if let Some(timer) = self.timer {
       timer.cancel();
     }
-    drop(self.subs);
-    drop(self.sources);
   }
 }
 
@@ -84,15 +82,14 @@ struct AbortInner {
   cleanup: Mutex<AbortCleanup>,
 }
 impl AbortInner {
+  fn with_state(aborted: bool, initial: Option<Option<String>>) -> Arc<Self> {
+    Arc::new(Self { aborted: AtomicBool::new(aborted), tx: watch::channel(initial).0, listeners: Mutex::new(FastMap::default()), cleanup: Mutex::new(AbortCleanup::default()) })
+  }
   fn new(aborted: bool) -> Arc<Self> {
-    if aborted {
-      Self::new_aborted(None)
-    } else {
-      Arc::new(Self { aborted: AtomicBool::new(false), tx: watch::channel(None).0, listeners: Mutex::new(FastMap::default()), cleanup: Mutex::new(AbortCleanup::default()) })
-    }
+    Self::with_state(aborted, aborted.then_some(None))
   }
   fn new_aborted(reason: Option<String>) -> Arc<Self> {
-    Arc::new(Self { aborted: AtomicBool::new(true), tx: watch::channel(Some(reason)).0, listeners: Mutex::new(FastMap::default()), cleanup: Mutex::new(AbortCleanup::default()) })
+    Self::with_state(true, Some(reason))
   }
 }
 impl Drop for AbortInner {

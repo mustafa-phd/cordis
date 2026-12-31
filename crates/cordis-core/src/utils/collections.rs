@@ -268,11 +268,15 @@ impl<K: Eq + Hash, V, M: MapStore<K, V>> SingleOrMap<K, V, M> {
       Self::Map(m) => m.map_ref().get(key),
     }
   }
-  fn insert_promoted(&mut self, key: K, val: V) -> Option<V> {
+  fn promote_single_to_map(&mut self) -> FastMap<K, V> {
     let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
     if let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) {
       m.insert(k0, v0);
     }
+    m
+  }
+  fn insert_promoted(&mut self, key: K, val: V) -> Option<V> {
+    let mut m = self.promote_single_to_map();
     let prev = m.insert(key, val);
     *self = Self::Map(M::from_map(m));
     prev
@@ -321,10 +325,7 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
       }
       Self::Single(k, v) if *k == key => f(v),
       Self::Single(..) => {
-        let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
-        if let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) {
-          m.insert(k0, v0);
-        }
+        let mut m = self.promote_single_to_map();
         let r = f(m.entry(key).or_default());
         *self = Self::Map(m);
         r

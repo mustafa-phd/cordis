@@ -212,10 +212,7 @@ impl ServiceRegistryInner {
         }
         Continue(())
       } else {
-        let mut out_inters: [Option<Arc<ServiceBinding>>; MAX_ALIAS_HOPS] = [const { None }; MAX_ALIAS_HOPS];
-        for (dst, src) in out_inters.iter_mut().zip(inters.iter_mut()).take(inter_len as usize) {
-          *dst = src.take();
-        }
+        let out_inters = std::mem::replace(&mut inters, [const { None }; MAX_ALIAS_HOPS]);
         Break(Ok((BindingChain { terminal: Arc::clone(&e.binding), intermediates: out_inters, inter_len }, e.data.clone(), checks)))
       }
     }) {

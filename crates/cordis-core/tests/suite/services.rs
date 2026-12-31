@@ -26,9 +26,7 @@ impl CallableService for Calc {
   }
 }
 
-fn noop_comp() -> Component {
-  Component::new(|_| Ok(EffectOutput::None))
-}
+use crate::common::{DropCounter, noop_comp};
 
 #[tokio::test]
 async fn provide_lookup_scoped_callable_and_intercept_resolution() {
@@ -428,12 +426,6 @@ async fn concurrent_admission_seqlock_stress_and_alternating_two_service_promoti
   Ok(())
 }
 
-struct DropCounter(Arc<AtomicUsize>);
-impl Drop for DropCounter {
-  fn drop(&mut self) {
-    self.0.fetch_add(1, Ordering::SeqCst);
-  }
-}
 struct CyclicSvc {
   _ctx: Context,
   _drop: DropCounter,

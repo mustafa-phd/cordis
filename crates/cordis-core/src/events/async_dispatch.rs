@@ -13,7 +13,7 @@ use futures_util::{
   stream::{FuturesUnordered, StreamExt},
 };
 use std::{
-  any::{Any, TypeId},
+  any::TypeId,
   future::Future,
   sync::{
     Arc,
@@ -84,13 +84,20 @@ struct AsyncFastCtx<'a> {
 }
 
 #[inline(always)]
-fn unit_output<O: 'static>() -> Option<O> {
-  (Box::new(()) as Box<dyn Any>).downcast::<O>().ok().map(|b| *b)
+fn finish_err_list(name: &'static str, errs: Option<Box<ErrList>>) -> Result<(), AggregateError> {
+  errs.map_or(Ok(()), |e| Err(*EventBus::make_agg_err(name, *e)))
 }
 
 #[inline(always)]
-fn finish_err_list(name: &'static str, errs: Option<Box<ErrList>>) -> Result<(), AggregateError> {
-  errs.map_or(Ok(()), |e| Err(*EventBus::make_agg_err(name, *e)))
+fn drain_futs_while<Fut: Future>(cx: &mut TaskContext<'_>, fu: &mut FuturesUnordered<Fut>, mut should_drain: impl FnMut(usize) -> bool, mut on_item: impl FnMut(Fut::Output)) -> bool {
+  while !fu.is_empty() && should_drain(fu.len()) {
+    match fu.poll_next_unpin(cx) {
+      Poll::Ready(Some(item)) => on_item(item),
+      Poll::Ready(None) => break,
+      Poll::Pending => return false,
+    }
+  }
+  true
 }
 
 #[inline(always)]
@@ -388,17 +395,21 @@ impl EventBus {
     let mut fresh: Vec<ParFut> = Vec::new();
     let mut i = start_idx;
     while i < len {
-      while futs.as_ref().map_or(0, FuturesUnordered::len) + fresh.len() >= limit {
-        if let Some(fu) = futs.as_mut()
-          && !fu.is_empty()
-        {
-          match fu.poll_next_unpin(cx) {
-            Poll::Ready(Some(Some(e))) => Self::push_err(&mut errors, e),
-            Poll::Ready(Some(None)) => {}
-            Poll::Ready(None) => {}
-            Poll::Pending => return Err(Box::new(ParPending { snap: Arc::clone(snap), next_idx: i, limit, payload, futs: flush_fresh(futs, fresh), errors })),
-          }
-        } else {
+      let fresh_len = fresh.len();
+      if futs.as_ref().map_or(0, FuturesUnordered::len) + fresh_len >= limit {
+        let drained = futs.as_mut().is_some_and(|fu| {
+          drain_futs_while(
+            cx,
+            fu,
+            |cur_len| cur_len + fresh_len >= limit,
+            |res| {
+              if let Some(e) = res {
+                Self::push_err(&mut errors, e);
+              }
+            },
+          ) && fu.len() + fresh_len < limit
+        });
+        if !drained {
           return Err(Box::new(ParPending { snap: Arc::clone(snap), next_idx: i, limit, payload, futs: flush_fresh(futs, fresh), errors }));
         }
       }
@@ -413,15 +424,19 @@ impl EventBus {
       }
       i += 1;
     }
-    if let Some(mut fu) = futs {
-      while !fu.is_empty() {
-        match fu.poll_next_unpin(cx) {
-          Poll::Ready(Some(Some(e))) => Self::push_err(&mut errors, e),
-          Poll::Ready(Some(None)) => {}
-          Poll::Ready(None) => break,
-          Poll::Pending => return Err(Box::new(ParPending { snap: Arc::clone(snap), next_idx: len, limit, payload: None, futs: flush_fresh(Some(fu), fresh), errors })),
-        }
-      }
+    if let Some(mut fu) = futs
+      && !drain_futs_while(
+        cx,
+        &mut fu,
+        |_| true,
+        |res| {
+          if let Some(e) = res {
+            Self::push_err(&mut errors, e);
+          }
+        },
+      )
+    {
+      return Err(Box::new(ParPending { snap: Arc::clone(snap), next_idx: len, limit, payload: None, futs: flush_fresh(Some(fu), fresh), errors }));
     }
     if !fresh.is_empty() {
       return Err(Box::new(ParPending { snap: Arc::clone(snap), next_idx: len, limit, payload: None, futs: flush_fresh(None, fresh), errors }));
@@ -472,17 +487,20 @@ impl EventBus {
     };
     let mut i = start_idx;
     while i < len {
-      while futs.as_ref().map_or(0, FuturesUnordered::len) + fresh.len() >= limit {
-        if let Some(fu) = futs.as_mut()
-          && !fu.is_empty()
-        {
-          match fu.poll_next_unpin(cx) {
-            Poll::Ready(Some((slot, Ok(v)))) => outputs[slot] = Some(v),
-            Poll::Ready(Some((_, Err(e)))) => Self::push_err(&mut errors, e),
-            Poll::Ready(None) => {}
-            Poll::Pending => return Err(Box::new(CollectPending { snap: Arc::clone(snap), next_idx: i, limit, payload, outputs, futs: flush_fresh(futs, fresh), errors })),
-          }
-        } else {
+      let fresh_len = fresh.len();
+      if futs.as_ref().map_or(0, FuturesUnordered::len) + fresh_len >= limit {
+        let drained = futs.as_mut().is_some_and(|fu| {
+          drain_futs_while(
+            cx,
+            fu,
+            |cur_len| cur_len + fresh_len >= limit,
+            |(slot, res)| match res {
+              Ok(v) => outputs[slot] = Some(v),
+              Err(e) => Self::push_err(&mut errors, e),
+            },
+          ) && fu.len() + fresh_len < limit
+        });
+        if !drained {
           return Err(Box::new(CollectPending { snap: Arc::clone(snap), next_idx: i, limit, payload, outputs, futs: flush_fresh(futs, fresh), errors }));
         }
       }
@@ -515,15 +533,18 @@ impl EventBus {
       }
       i += 1;
     }
-    if let Some(mut fu) = futs {
-      while !fu.is_empty() {
-        match fu.poll_next_unpin(cx) {
-          Poll::Ready(Some((slot, Ok(v)))) => outputs[slot] = Some(v),
-          Poll::Ready(Some((_, Err(e)))) => Self::push_err(&mut errors, e),
-          Poll::Ready(None) => break,
-          Poll::Pending => return Err(Box::new(CollectPending { snap: Arc::clone(snap), next_idx: len, limit, payload: None, outputs, futs: flush_fresh(Some(fu), fresh), errors })),
-        }
-      }
+    if let Some(mut fu) = futs
+      && !drain_futs_while(
+        cx,
+        &mut fu,
+        |_| true,
+        |(slot, res)| match res {
+          Ok(v) => outputs[slot] = Some(v),
+          Err(e) => Self::push_err(&mut errors, e),
+        },
+      )
+    {
+      return Err(Box::new(CollectPending { snap: Arc::clone(snap), next_idx: len, limit, payload: None, outputs, futs: flush_fresh(Some(fu), fresh), errors }));
     }
     if !fresh.is_empty() {
       return Err(Box::new(CollectPending { snap: Arc::clone(snap), next_idx: len, limit, payload: None, outputs, futs: flush_fresh(None, fresh), errors }));
