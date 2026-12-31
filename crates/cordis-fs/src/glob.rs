@@ -84,7 +84,7 @@ impl GlobPattern {
     Some(Self { fg, pre, lit_prefix_len, lit_suffix_start, trail })
   }
   #[inline]
-  pub(super) fn is_match(&self, p: &str) -> bool {
+  fn is_match(&self, p: &str) -> bool {
     if self.lit_prefix_len > 0 && !p.starts_with(&self.fg[..self.lit_prefix_len]) {
       return false;
     }

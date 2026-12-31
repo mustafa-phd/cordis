@@ -10,7 +10,7 @@ struct PrefixBucket {
   subs: crate::watcher::WatchBucket<WatchSub>,
 }
 impl PrefixBucket {
-  pub(super) fn new(prefix: Arc<str>) -> Self {
+  fn new(prefix: Arc<str>) -> Self {
     Self { prefix, subs: crate::watcher::WatchBucket::default() }
   }
 }

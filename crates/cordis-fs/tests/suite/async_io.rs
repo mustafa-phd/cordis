@@ -8,7 +8,7 @@ use futures_util::{
   io::{AsyncBufReadExt, BufReader, BufWriter, copy},
 };
 use std::io::{ErrorKind, SeekFrom};
-#[cfg(feature = "memory")]
+#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
 use std::sync::Arc;
 
 #[cfg(any(feature = "memory", feature = "local"))]
@@ -1393,12 +1393,12 @@ async fn local_fs_async_ops_offload_and_do_not_stall_single_threaded_runtime() {
   }
 
   // 2. Concurrent sibling task on the same single-threaded Tokio runtime makes progress while LocalFs ops run.
-  let unconfined = std::sync::Arc::new(LocalFs::new());
-  let confined = std::sync::Arc::new(LocalFs::confined(dir.path()));
-  let stop = std::sync::Arc::new(AtomicBool::new(false));
-  let ticks = std::sync::Arc::new(AtomicUsize::new(0));
-  let stop_bg = std::sync::Arc::clone(&stop);
-  let ticks_bg = std::sync::Arc::clone(&ticks);
+  let unconfined = Arc::new(LocalFs::new());
+  let confined = Arc::new(LocalFs::confined(dir.path()));
+  let stop = Arc::new(AtomicBool::new(false));
+  let ticks = Arc::new(AtomicUsize::new(0));
+  let stop_bg = Arc::clone(&stop);
+  let ticks_bg = Arc::clone(&ticks);
   let ticker = tokio::spawn(async move {
     while !stop_bg.load(Ordering::Acquire) {
       ticks_bg.fetch_add(1, Ordering::AcqRel);
@@ -1408,7 +1408,7 @@ async fn local_fs_async_ops_offload_and_do_not_stall_single_threaded_runtime() {
 
   let mut ops = Vec::new();
   for i in 0..8usize {
-    let fs_ref = if i % 2 == 0 { std::sync::Arc::clone(&confined) } else { std::sync::Arc::clone(&unconfined) };
+    let fs_ref = if i % 2 == 0 { Arc::clone(&confined) } else { Arc::clone(&unconfined) };
     let u = url_a.clone();
     let b = batch.clone();
     ops.push(tokio::spawn(async move {

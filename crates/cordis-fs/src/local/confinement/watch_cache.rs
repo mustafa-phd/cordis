@@ -114,11 +114,11 @@ impl WatchRegistry {
 }
 
 pub(super) struct RootWatchHub {
-  pub(super) watcher: Mutex<Option<RecommendedWatcher>>,
+  watcher: Mutex<Option<RecommendedWatcher>>,
   registry: Arc<Mutex<WatchRegistry>>,
 }
 impl RootWatchHub {
-  pub(in crate::local) fn new() -> Self {
+  fn new() -> Self {
     Self { watcher: Mutex::new(None), registry: Arc::new(Mutex::new(WatchRegistry::default())) }
   }
   fn handle_event(registry: &Mutex<WatchRegistry>, res: notify::Result<Event>) {
@@ -198,7 +198,7 @@ impl RootWatchHub {
 }
 
 pub(super) struct RootWatchGuard {
-  pub(super) hub: Arc<RootWatchHub>,
+  hub: Arc<RootWatchHub>,
   paths: Vec<PathBuf>,
   state: Arc<AtomicU64>,
 }

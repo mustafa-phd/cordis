@@ -1,8 +1,64 @@
 use crate::common::{WatchHarness, temp_url as dir_url, wait_ready, watch_hub_lock};
 use crate::common_temp_dir::TempDir;
-use cordis_fs::{Fs, LocalFs, WatchEventKind, WatchFilter, WatchOptions, Watcher};
+use cordis_fs::{Fs, LocalFs, MountGuard, WatchEventKind, WatchFilter, WatchOptions, Watcher};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
+
+struct HubWorkerPauser {
+  resume_tx: std::sync::mpsc::SyncSender<()>,
+  harness: WatchHarness,
+  _mount: MountGuard,
+  _fs: Fs,
+  _dir: TempDir,
+}
+
+impl HubWorkerPauser {
+  async fn start(prefix: &str) -> Self {
+    let dir = TempDir::new_canonical(prefix);
+    let fs = Fs::new();
+    let mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    let (paused_tx, paused_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let paused_tx = std::sync::Mutex::new(Some(paused_tx));
+    let resume_rx = std::sync::Mutex::new(Some(resume_rx));
+
+    let harness = WatchHarness::start_exclusive(
+      &fs,
+      &dir_url(&dir, ""),
+      WatchOptions {
+        debounce_ms: Some(5),
+        filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+          if rel.ends_with("pause.txt")
+            && let Some(tx) = paused_tx.lock().unwrap().take()
+          {
+            let _ = tx.send(());
+            if let Some(rx) = resume_rx.lock().unwrap().take() {
+              let _ = rx.recv();
+            }
+          }
+          true
+        }))),
+        recursive: false,
+      },
+    )
+    .await;
+
+    dir.write_file("pause.txt", "1");
+    tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("pauser did not trigger").unwrap();
+    Self { resume_tx, harness, _mount: mount, _fs: fs, _dir: dir }
+  }
+
+  fn resume(&self) {
+    let _ = self.resume_tx.send(());
+  }
+
+  fn dispose(self) {
+    self.harness.dispose();
+    drop(self._mount);
+    drop(self._fs);
+    drop(self._dir);
+  }
+}
 
 #[cfg(target_os = "linux")]
 fn count_watcher_threads() -> usize {
@@ -299,41 +355,11 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
 
   // 4. Immediate watcher quota release in LocalFs when asynchronous watch registration fails.
   {
-    let pause_dir = TempDir::new_canonical("fs-hub-quota-pauser");
     let victim_dir = TempDir::new_canonical("fs-hub-quota-victim");
     let ok_dir = TempDir::new_canonical("fs-hub-quota-ok");
 
-    let fs_pauser = Fs::new();
-    let _mp = fs_pauser.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-    let (paused_tx, paused_rx) = oneshot::channel();
-    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let paused_tx = std::sync::Mutex::new(Some(paused_tx));
-    let resume_rx = std::sync::Mutex::new(Some(resume_rx));
-
-    let pauser = WatchHarness::start_exclusive(
-      &fs_pauser,
-      &dir_url(&pause_dir, ""),
-      WatchOptions {
-        debounce_ms: Some(5),
-        filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
-          if rel.ends_with("pause.txt")
-            && let Some(tx) = paused_tx.lock().unwrap().take()
-          {
-            let _ = tx.send(());
-            if let Some(rx) = resume_rx.lock().unwrap().take() {
-              let _ = rx.recv();
-            }
-          }
-          true
-        }))),
-        recursive: false,
-      },
-    )
-    .await;
-
     // Pause HubWorker so victim_dir can be deleted before async add_os_watch runs.
-    pause_dir.write_file("pause.txt", "1");
-    tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("pauser did not trigger").unwrap();
+    let pauser = HubWorkerPauser::start("fs-hub-quota-pauser").await;
 
     let capped = LocalFs::new().with_max_watchers(1);
     let w_fail = Arc::new(Watcher::new(dir_url(&victim_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
@@ -352,7 +378,7 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
 
     // Delete victim_dir while HubWorker is paused, then resume so async add_os_watch fails.
     std::fs::remove_dir_all(victim_dir.path()).unwrap();
-    let _ = resume_tx.send(());
+    pauser.resume();
 
     let async_err = tokio::time::timeout(Duration::from_secs(5), err_rx).await.expect("timed out waiting for async watch error").unwrap();
     assert!(matches!(async_err.code, FsErrorCode::NotFound | FsErrorCode::Unknown), "unexpected async error: {async_err:?}");
@@ -752,40 +778,9 @@ async fn async_watch_error_callback_can_immediately_reacquire_quota_slot() {
   let _test_guard = watch_hub_lock().write().await;
   use cordis_fs::{FsErrorCode, FsProvider};
 
-  let pause_dir = TempDir::new_canonical("fs-hub-quota-cb-pauser");
   let victim_dir = TempDir::new_canonical("fs-hub-quota-cb-victim");
   let ok_dir = TempDir::new_canonical("fs-hub-quota-cb-ok");
-
-  let fs_pauser = Fs::new();
-  let _mp = fs_pauser.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-  let (paused_tx, paused_rx) = oneshot::channel();
-  let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
-  let paused_tx = std::sync::Mutex::new(Some(paused_tx));
-  let resume_rx = std::sync::Mutex::new(Some(resume_rx));
-
-  let pauser = WatchHarness::start_exclusive(
-    &fs_pauser,
-    &dir_url(&pause_dir, ""),
-    WatchOptions {
-      debounce_ms: Some(5),
-      filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
-        if rel.ends_with("pause.txt")
-          && let Some(tx) = paused_tx.lock().unwrap().take()
-        {
-          let _ = tx.send(());
-          if let Some(rx) = resume_rx.lock().unwrap().take() {
-            let _ = rx.recv();
-          }
-        }
-        true
-      }))),
-      recursive: false,
-    },
-  )
-  .await;
-
-  pause_dir.write_file("pause.txt", "1");
-  tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("pauser did not trigger").unwrap();
+  let pauser = HubWorkerPauser::start("fs-hub-quota-cb-pauser").await;
 
   let capped = LocalFs::new().with_max_watchers(1);
   let w_fail = Arc::new(Watcher::new(dir_url(&victim_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
@@ -807,7 +802,7 @@ async fn async_watch_error_callback_can_immediately_reacquire_quota_slot() {
 
   // Delete victim_dir while HubWorker is paused, then resume so async os_watches.add fails.
   std::fs::remove_dir_all(victim_dir.path()).unwrap();
-  let _ = resume_tx.send(());
+  pauser.resume();
 
   let (async_err, reacquire) = tokio::time::timeout(Duration::from_secs(5), res_rx).await.expect("timed out waiting for async watch error callback").unwrap();
   assert!(matches!(async_err.code, FsErrorCode::NotFound | FsErrorCode::Unknown), "unexpected async error: {async_err:?}");
