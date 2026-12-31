@@ -1,5 +1,5 @@
 //! Integration tests for metered WASI 0.2 sockets with deny-by-default manifest policy.
-use crate::common::{self, compile_bytes, default_loader, permissive_loader};
+use crate::common::{self, GUEST_LIFTS_AND_EXPORT_WAT, compile_bytes, default_loader, mem_mod_wat, permissive_loader};
 use cordis_core::{Context, Inject};
 use cordis_package_wasm::{
   CompileOptions, WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmTrustPolicy, WasmWasiClampLimits, WasmWasiPolicy, encode_postcard,
@@ -235,7 +235,9 @@ async fn wasi_metering_deducts_host_call_fuel_and_bounds_random_bytes() {
   fiber.dispose().await.unwrap();
 
   // 2. wasi:random/random.get-random-bytes and wasi:random/insecure.get-insecure-random-bytes reject len > max_payload_bytes.
-  let rand_wat = r#"
+  let mem_mod = mem_mod_wat(2, 4096, "");
+  let rand_wat = format!(
+    r#"
     (component
       (import "wasi:random/random@0.2.0" (instance $r
         (export "get-random-bytes" (func (param "len" u64) (result (list u8))))
@@ -243,22 +245,11 @@ async fn wasi_metering_deducts_host_call_fuel_and_bounds_random_bytes() {
       (import "wasi:random/insecure@0.2.0" (instance $ir
         (export "get-insecure-random-bytes" (func (param "len" u64) (result (list u8))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 2)
-        (global $bump (mut i32) (i32.const 4096))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32)
-          (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $r "get-random-bytes" (func $r_fn))
       (alias export $ir "get-insecure-random-bytes" (func $ir_fn))
-      (core func $f_rand (canon lower (func $r_fn) (memory $mem) (realloc $realloc)))
-      (core func $f_insec (canon lower (func $ir_fn) (memory $mem) (realloc $realloc)))
+      (core func $f_rand (canon lower (func $r_fn) (memory $memory) (realloc $realloc)))
+      (core func $f_insec (canon lower (func $ir_fn) (memory $memory) (realloc $realloc)))
       (core module $m
         (import "env" "memory" (memory 2))
         (import "r" "get-random-bytes" (func $get_rand (param i64 i32)))
@@ -272,25 +263,16 @@ async fn wasi_metering_deducts_host_call_fuel_and_bounds_random_bytes() {
           (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "r" (instance (export "get-random-bytes" (func $f_rand))))
         (with "ir" (instance (export "get-insecure-random-bytes" (func $f_insec))))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
-  "#;
-  let rand_wasm = wat::parse_str(rand_wat).expect("parse rand_wat");
+  "#
+  );
+  let rand_wasm = wat::parse_str(&rand_wat).expect("parse rand_wat");
   let rand_limits = WasmResourceLimits { max_payload_bytes: 256, ..Default::default() };
   let rand_loader = WasmPluginLoader::new(rand_limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
   let rand_compiled = compile_bytes(&rand_loader, "rand-cap", rand_wasm, CompileOptions::default()).await.unwrap();
@@ -307,7 +289,9 @@ async fn wasi_metering_deducts_host_call_fuel_and_bounds_random_bytes() {
 async fn wasi_sockets_per_invocation_cleanup_reclaims_leaked_sockets() {
   // Component creates 3 TCP sockets per invocation and never drops them.
   // With max_wasi_resources = 10 and 6 pooled invocations (18 total sockets), per-invocation cleanup must reclaim them.
-  let leak_wat = r#"
+  let mem_mod = mem_mod_wat(1, 4096, "");
+  let leak_wat = format!(
+    r#"
     (component
       (type $af_ty (enum "ipv4" "ipv6"))
       (type $ec_ty (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
@@ -324,15 +308,9 @@ async fn wasi_sockets_per_invocation_cleanup_reclaims_leaked_sockets() {
       (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
         (export "create-tcp-socket" (func (param "address-family" $ip_af) (result (result (own $tcp_sock) (error $err_code)))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 1)
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096))
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $tc "create-tcp-socket" (func $create_fn))
-      (core func $f_create (canon lower (func $create_fn) (memory $mem)))
+      (core func $f_create (canon lower (func $create_fn) (memory $memory)))
       (core module $m
         (import "env" "memory" (memory 1))
         (import "tc" "create-tcp-socket" (func $create_tcp (param i32 i32)))
@@ -345,24 +323,15 @@ async fn wasi_sockets_per_invocation_cleanup_reclaims_leaked_sockets() {
           (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "tc" (instance (export "create-tcp-socket" (func $f_create))))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
-  "#;
-  let leak_wasm = wat::parse_str(leak_wat).expect("parse leak_wat");
+  "#
+  );
+  let leak_wasm = wat::parse_str(&leak_wat).expect("parse leak_wat");
   let limits = WasmResourceLimits { wasi_allow_tcp: true, max_wasi_resources: 10, max_concurrent_instances: Some(1), ..Default::default() };
   let wasi_policy = WasmWasiPolicy::new().with_tcp(true);
   let loader = permissive_loader(limits).with_wasi_policy(wasi_policy.clone());
@@ -386,7 +355,9 @@ async fn wasi_sockets_per_invocation_cleanup_reclaims_active_child_handles() {
   //    That's 12 handles per invocation (with multiple parent->child edges). With max_wasi_resources = 20
   //    and max_concurrent_instances = 1, running 6 pooled invocations (72 handles total) must reclaim
   //    every child and parent cleanly without HasChildren errors or ResourceTable exhaustion.
-  let leak_children_wat = r#"
+  let mem_mod = mem_mod_wat(1, 4096, r#"(data (i32.const 512) "localhost")"#);
+  let leak_children_wat = format!(
+    r#"
     (component
       (import "wasi:io/poll@0.2.0" (instance $poll
         (export "pollable" (type $pollable (sub resource)))
@@ -460,14 +431,7 @@ async fn wasi_sockets_per_invocation_cleanup_reclaims_active_child_handles() {
         (export "resolve-addresses" (func (param "network" (borrow $dns_net)) (param "name" string) (result (result (own $ras) (error $dns_ec)))))
         (export "[method]resolve-address-stream.subscribe" (func (param "self" (borrow $ras)) (result (own $dns_poll))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 1)
-        (data (i32.const 512) "localhost")
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096))
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $inet "instance-network" (func $inet_fn))
       (alias export $tc "create-tcp-socket" (func $tc_fn))
       (alias export $tcp "[method]tcp-socket.subscribe" (func $tcp_sub_fn))
@@ -481,16 +445,16 @@ async fn wasi_sockets_per_invocation_cleanup_reclaims_active_child_handles() {
       (alias export $dns "resolve-addresses" (func $dns_res_fn))
       (alias export $dns "[method]resolve-address-stream.subscribe" (func $dns_sub_fn))
       (core func $f_inet (canon lower (func $inet_fn)))
-      (core func $f_tc (canon lower (func $tc_fn) (memory $mem)))
+      (core func $f_tc (canon lower (func $tc_fn) (memory $memory)))
       (core func $f_tcp_sub (canon lower (func $tcp_sub_fn)))
-      (core func $f_uc (canon lower (func $uc_fn) (memory $mem)))
-      (core func $f_udp_sb (canon lower (func $udp_sb_fn) (memory $mem)))
-      (core func $f_udp_fb (canon lower (func $udp_fb_fn) (memory $mem)))
-      (core func $f_udp_stream (canon lower (func $udp_stream_fn) (memory $mem)))
+      (core func $f_uc (canon lower (func $uc_fn) (memory $memory)))
+      (core func $f_udp_sb (canon lower (func $udp_sb_fn) (memory $memory)))
+      (core func $f_udp_fb (canon lower (func $udp_fb_fn) (memory $memory)))
+      (core func $f_udp_stream (canon lower (func $udp_stream_fn) (memory $memory)))
       (core func $f_udp_sub (canon lower (func $udp_sub_fn)))
       (core func $f_in_dg_sub (canon lower (func $in_dg_sub_fn)))
       (core func $f_out_dg_sub (canon lower (func $out_dg_sub_fn)))
-      (core func $f_dns_res (canon lower (func $dns_res_fn) (memory $mem)))
+      (core func $f_dns_res (canon lower (func $dns_res_fn) (memory $memory)))
       (core func $f_dns_sub (canon lower (func $dns_sub_fn)))
       (core module $m
         (import "env" "memory" (memory 1))
@@ -536,8 +500,8 @@ async fn wasi_sockets_per_invocation_cleanup_reclaims_active_child_handles() {
           (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "s" (instance
           (export "inet" (func $f_inet))
           (export "tc" (func $f_tc))
@@ -553,20 +517,11 @@ async fn wasi_sockets_per_invocation_cleanup_reclaims_active_child_handles() {
           (export "dns_sub" (func $f_dns_sub))
         ))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
-  "#;
-  let leak_wasm = wat::parse_str(leak_children_wat).expect("parse leak_children_wat");
+  "#
+  );
+  let leak_wasm = wat::parse_str(&leak_children_wat).expect("parse leak_children_wat");
   let limits = WasmResourceLimits { wasi_allow_tcp: true, wasi_allow_udp: true, wasi_allow_ip_name_lookup: true, max_wasi_resources: 20, max_concurrent_instances: Some(1), ..Default::default() };
   let wasi_policy =
     WasmWasiPolicy::new().with_tcp(true).with_udp(true).with_ip_name_lookup(true).with_allow_loopback(true).with_allowed_socket_addr("127.0.0.1:9999").with_allowed_dns_host("localhost");
@@ -674,7 +629,9 @@ async fn wasi_borrowed_wrappers_enforce_budgets_and_caps_before_allocation() {
   use tokio::net::UdpSocket;
 
   // 1. Poll count cap, blocking-write-and-flush cap, and DNS hostname length/policy checks on borrowed slices.
-  let poll_stream_dns_wat = r#"
+  let mem_mod = mem_mod_wat(2, 65536, r#"(data (i32.const 512) "evil.example")"#);
+  let poll_stream_dns_wat = format!(
+    r#"
     (component
       (import "wasi:io/poll@0.2.0" (instance $poll
         (export "pollable" (type (sub resource)))
@@ -720,30 +677,19 @@ async fn wasi_borrowed_wrappers_enforce_budgets_and_caps_before_allocation() {
         (alias outer 0 2 (type $res_stream))
         (export "resolve-addresses" (func (param "network" (borrow $dnw)) (param "name" string) (result (result (own $res_stream) (error $derr)))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 2)
-        (global $bump (mut i32) (i32.const 65536))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-        (data (i32.const 512) "evil.example")
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $poll "poll" (func $poll_fn))
       (alias export $clk "subscribe-duration" (func $sub_dur_fn))
       (alias export $stdout "get-stdout" (func $stdout_fn))
       (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $bwf_fn))
       (alias export $inet "instance-network" (func $inet_fn))
       (alias export $dns "resolve-addresses" (func $dns_res_fn))
-      (core func $f_poll (canon lower (func $poll_fn) (memory $mem) (realloc $realloc)))
+      (core func $f_poll (canon lower (func $poll_fn) (memory $memory) (realloc $realloc)))
       (core func $f_sub_dur (canon lower (func $sub_dur_fn)))
       (core func $f_stdout (canon lower (func $stdout_fn)))
-      (core func $f_bwf (canon lower (func $bwf_fn) (memory $mem)))
+      (core func $f_bwf (canon lower (func $bwf_fn) (memory $memory)))
       (core func $f_inet (canon lower (func $inet_fn)))
-      (core func $f_dns_res (canon lower (func $dns_res_fn) (memory $mem)))
+      (core func $f_dns_res (canon lower (func $dns_res_fn) (memory $memory)))
       (core module $m
         (import "env" "memory" (memory 2))
         (import "w" "poll" (func $poll (param i32 i32 i32)))
@@ -798,8 +744,8 @@ async fn wasi_borrowed_wrappers_enforce_budgets_and_caps_before_allocation() {
           (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "w" (instance
           (export "poll" (func $f_poll))
           (export "sub_dur" (func $f_sub_dur))
@@ -809,20 +755,11 @@ async fn wasi_borrowed_wrappers_enforce_budgets_and_caps_before_allocation() {
           (export "dns_res" (func $f_dns_res))
         ))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
-  "#;
-  let wasm = wat::parse_str(poll_stream_dns_wat).expect("parse poll_stream_dns_wat");
+  "#
+  );
+  let wasm = wat::parse_str(&poll_stream_dns_wat).expect("parse poll_stream_dns_wat");
   let limits = WasmResourceLimits { wasi_allow_ip_name_lookup: true, max_wasi_resources: 16, ..Default::default() };
   let policy = WasmWasiPolicy::new().with_ip_name_lookup(true).with_allowed_dns_host("localhost");
   let loader = permissive_loader(limits).with_wasi_policy(policy.clone());
@@ -855,6 +792,7 @@ async fn wasi_borrowed_wrappers_enforce_budgets_and_caps_before_allocation() {
   let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
   let peer_port = peer.local_addr().unwrap().port();
   let peer_addr = peer.local_addr().unwrap().to_string();
+  let mem_mod = mem_mod_wat(2, 65536, "");
   let udp_alias_wat = format!(
     r#"
     (component
@@ -901,17 +839,7 @@ async fn wasi_borrowed_wrappers_enforce_budgets_and_caps_before_allocation() {
         (alias outer 1 $net_err (type $ucerr))
         (export "create-udp-socket" (func (param "address-family" $uaf) (result (result (own $us) (error $ucerr)))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 2)
-        (global $bump (mut i32) (i32.const 65536))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $inet "instance-network" (func $inet_fn))
       (alias export $uc "create-udp-socket" (func $uc_fn))
       (alias export $udp "[method]udp-socket.start-bind" (func $sb_fn))
@@ -920,12 +848,12 @@ async fn wasi_borrowed_wrappers_enforce_budgets_and_caps_before_allocation() {
       (alias export $udp "[method]outgoing-datagram-stream.check-send" (func $cs_fn))
       (alias export $udp "[method]outgoing-datagram-stream.send" (func $send_fn))
       (core func $f_inet (canon lower (func $inet_fn)))
-      (core func $f_uc (canon lower (func $uc_fn) (memory $mem)))
-      (core func $f_sb (canon lower (func $sb_fn) (memory $mem)))
-      (core func $f_fb (canon lower (func $fb_fn) (memory $mem)))
-      (core func $f_st (canon lower (func $st_fn) (memory $mem)))
-      (core func $f_cs (canon lower (func $cs_fn) (memory $mem)))
-      (core func $f_send (canon lower (func $send_fn) (memory $mem)))
+      (core func $f_uc (canon lower (func $uc_fn) (memory $memory)))
+      (core func $f_sb (canon lower (func $sb_fn) (memory $memory)))
+      (core func $f_fb (canon lower (func $fb_fn) (memory $memory)))
+      (core func $f_st (canon lower (func $st_fn) (memory $memory)))
+      (core func $f_cs (canon lower (func $cs_fn) (memory $memory)))
+      (core func $f_send (canon lower (func $send_fn) (memory $memory)))
       (core module $m
         (import "env" "memory" (memory 2))
         (import "s" "inet" (func $inet (result i32)))
@@ -973,8 +901,8 @@ async fn wasi_borrowed_wrappers_enforce_budgets_and_caps_before_allocation() {
           (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "s" (instance
           (export "inet" (func $f_inet))
           (export "uc" (func $f_uc))
@@ -985,17 +913,7 @@ async fn wasi_borrowed_wrappers_enforce_budgets_and_caps_before_allocation() {
           (export "send" (func $f_send))
         ))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
   "#
   );
@@ -1021,7 +939,9 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
 
   // 1. Default deny-all WasmWasiPolicy: leak stdin, stdout, stderr, subscribe-duration, subscribe-instant,
   //    stream.subscribe, and instance-network across > max_wasi_resources pooled invocations without ResourceTableError::Full.
-  let default_leak_wat = r#"
+  let mem_mod = mem_mod_wat(1, 4096, "");
+  let default_leak_wat = format!(
+    r#"
     (component
       (import "wasi:io/poll@0.2.0" (instance $poll
         (export "pollable" (type (sub resource)))
@@ -1060,17 +980,7 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
         (alias outer 1 $network (type $nw))
         (export "instance-network" (func (result (own $nw))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 1)
-        (global $bump (mut i32) (i32.const 4096))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $stdin "get-stdin" (func $stdin_fn))
       (alias export $stdout "get-stdout" (func $stdout_fn))
       (alias export $stderr "get-stderr" (func $stderr_fn))
@@ -1107,7 +1017,7 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
           (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m
+      (core instance $impl_inst (instantiate $m
         (with "w" (instance
           (export "stdin" (func $f_stdin))
           (export "stdout" (func $f_stdout))
@@ -1118,20 +1028,11 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
           (export "inet" (func $f_inet))
         ))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
-  "#;
-  let default_leak_wasm = wat::parse_str(default_leak_wat).expect("parse default_leak_wat");
+  "#
+  );
+  let default_leak_wasm = wat::parse_str(&default_leak_wat).expect("parse default_leak_wat");
   let deny_all_limits = WasmResourceLimits { max_wasi_resources: 16, max_concurrent_instances: Some(1), ..Default::default() };
   let deny_all_loader = permissive_loader(deny_all_limits);
   let compiled = compile_bytes(&deny_all_loader, "default-leak", default_leak_wasm, CompileOptions::default()).await.unwrap();
@@ -1142,7 +1043,9 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
   f1.dispose().await.unwrap();
 
   // 2. apply() leaking WASI handles beyond max_wasi_resources / 2 fails initialization with high-water mark error.
-  let apply_leak_wat = r#"
+  let mem_mod = mem_mod_wat(1, 4096, "");
+  let apply_leak_wat = format!(
+    r#"
     (component
       (import "wasi:io/streams@0.2.0" (instance $streams
         (export "output-stream" (type (sub resource)))
@@ -1152,17 +1055,7 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
         (alias outer 1 $out_stream (type $os))
         (export "get-stdout" (func (result (own $os))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 1)
-        (global $bump (mut i32) (i32.const 4096))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $stdout "get-stdout" (func $stdout_fn))
       (core func $f_stdout (canon lower (func $stdout_fn)))
       (core module $m
@@ -1179,21 +1072,12 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
         (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m (with "w" (instance (export "stdout" (func $f_stdout))))))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      (core instance $impl_inst (instantiate $m (with "w" (instance (export "stdout" (func $f_stdout))))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
-  "#;
-  let apply_leak_wasm = wat::parse_str(apply_leak_wat).expect("parse apply_leak_wat");
+  "#
+  );
+  let apply_leak_wasm = wat::parse_str(&apply_leak_wat).expect("parse apply_leak_wat");
   let apply_loader = permissive_loader(WasmResourceLimits { max_wasi_resources: 16, ..Default::default() });
   let apply_compiled = compile_bytes(&apply_loader, "apply-leak", apply_leak_wasm, CompileOptions::default()).await.unwrap();
   let apply_comp = apply_loader.into_component(apply_compiled, cordis_package_wasm::ComponentOptions::default()).unwrap();
@@ -1204,7 +1088,9 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
   }
 
   // 3. Compliant plugin caching instance-network and get-stdout across pooled invocations continues to succeed.
-  let cached_wat = r#"
+  let mem_mod = mem_mod_wat(1, 4096, r#"(data (i32.const 512) "ok")"#);
+  let cached_wat = format!(
+    r#"
     (component
       (import "wasi:io/error@0.2.0" (instance $io_err
         (export "error" (type (sub resource)))
@@ -1230,23 +1116,12 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
         (alias outer 1 $network (type $nw))
         (export "instance-network" (func (result (own $nw))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 1)
-        (global $bump (mut i32) (i32.const 4096))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-        (data (i32.const 512) "ok")
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $stdout "get-stdout" (func $stdout_fn))
       (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $bwf_fn))
       (alias export $inet "instance-network" (func $inet_fn))
       (core func $f_stdout (canon lower (func $stdout_fn)))
-      (core func $f_bwf (canon lower (func $bwf_fn) (memory $mem)))
+      (core func $f_bwf (canon lower (func $bwf_fn) (memory $memory)))
       (core func $f_inet (canon lower (func $inet_fn)))
       (core module $m
         (import "env" "memory" (memory 1))
@@ -1273,24 +1148,15 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
           (i32.store8 (i32.const 280) (global.get $calls))
           (i32.const 256))
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "w" (instance (export "stdout" (func $f_stdout)) (export "bwf" (func $f_bwf)) (export "inet" (func $f_inet))))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
-  "#;
-  let cached_wasm = wat::parse_str(cached_wat).expect("parse cached_wat");
+  "#
+  );
+  let cached_wasm = wat::parse_str(&cached_wat).expect("parse cached_wat");
   let cached_loader = permissive_loader(WasmResourceLimits { max_wasi_resources: 16, max_concurrent_instances: Some(1), ..Default::default() });
   let cached_compiled = compile_bytes(&cached_loader, "cached-handles", cached_wasm, CompileOptions::default()).await.unwrap();
   let (fc, hc, _) = common::mount_compiled(&ctx, &cached_loader, cached_compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
@@ -1304,7 +1170,9 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
   // 4. Preopened directory leaking open-at, read-directory, read-via-stream, write-via-stream across pooled invocations.
   let tmp = common::TempDir::new("wasi-fs-leak");
   tmp.write_file("f.txt", b"hi");
-  let fs_leak_wat = r#"
+  let mem_mod = mem_mod_wat(2, 65536, r#"(data (i32.const 512) "f.txt")"#);
+  let fs_leak_wat = format!(
+    r#"
     (component
       (import "wasi:io/streams@0.2.0" (instance $streams
         (export "input-stream" (type (sub resource)))
@@ -1336,30 +1204,19 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
         (alias outer 1 $desc (type $pd))
         (export "get-directories" (func (result (list (tuple (own $pd) string)))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 2)
-        (global $bump (mut i32) (i32.const 65536))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-        (data (i32.const 512) "f.txt")
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $pre "get-directories" (func $get_dirs_fn))
       (alias export $fs "[method]descriptor.open-at" (func $open_at_fn))
       (alias export $fs "[method]descriptor.read-directory" (func $read_dir_fn))
       (alias export $fs "[method]descriptor.read-via-stream" (func $rvs_fn))
       (alias export $fs "[method]descriptor.write-via-stream" (func $wvs_fn))
       (alias export $fs "[method]descriptor.write" (func $write_fn))
-      (core func $f_get_dirs (canon lower (func $get_dirs_fn) (memory $mem) (realloc $realloc)))
-      (core func $f_open_at (canon lower (func $open_at_fn) (memory $mem)))
-      (core func $f_read_dir (canon lower (func $read_dir_fn) (memory $mem)))
-      (core func $f_rvs (canon lower (func $rvs_fn) (memory $mem)))
-      (core func $f_wvs (canon lower (func $wvs_fn) (memory $mem)))
-      (core func $f_write (canon lower (func $write_fn) (memory $mem)))
+      (core func $f_get_dirs (canon lower (func $get_dirs_fn) (memory $memory) (realloc $realloc)))
+      (core func $f_open_at (canon lower (func $open_at_fn) (memory $memory)))
+      (core func $f_read_dir (canon lower (func $read_dir_fn) (memory $memory)))
+      (core func $f_rvs (canon lower (func $rvs_fn) (memory $memory)))
+      (core func $f_wvs (canon lower (func $wvs_fn) (memory $memory)))
+      (core func $f_write (canon lower (func $write_fn) (memory $memory)))
       (core module $m
         (import "env" "memory" (memory 2))
         (import "f" "get_dirs" (func $get_dirs (param i32)))
@@ -1404,8 +1261,8 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
           (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "f" (instance
           (export "get_dirs" (func $f_get_dirs))
           (export "open_at" (func $f_open_at))
@@ -1415,20 +1272,11 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
           (export "write" (func $f_write))
         ))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
-  "#;
-  let fs_wasm = wat::parse_str(fs_leak_wat).expect("parse fs_leak_wat");
+  "#
+  );
+  let fs_wasm = wat::parse_str(&fs_leak_wat).expect("parse fs_leak_wat");
   let fs_limits = WasmResourceLimits { max_wasi_resources: 16, max_payload_bytes: 2048, max_concurrent_instances: Some(1), ..Default::default() };
   let fs_policy = WasmWasiPolicy::new().with_preopened_dir(cordis_package_wasm::WasmWasiPreopenDir::read_write(tmp.path().to_string_lossy().into_owned(), "/data"));
   let fs_loader = permissive_loader(fs_limits).with_wasi_policy(fs_policy.clone());
@@ -1462,6 +1310,7 @@ async fn wasi_sockets_outbound_tcp_ephemeral_bind_works_without_bind_allowlist()
   // 'l': IPv4 start-bind(127.0.0.1:0) -> Err(AccessDenied=1)
   // 's': IPv4 start-bind(0.0.0.0:0) + finish-bind + start-listen -> Err(AccessDenied=1)
   // 'n': IPv4 start-bind(0.0.0.0:0) -> Err(AccessDenied=1) (used when allowed_socket_addrs is empty)
+  let mem_mod = mem_mod_wat(1, 4096, "");
   let tcp_ephemeral_wat = format!(
     r#"
     (component
@@ -1519,17 +1368,7 @@ async fn wasi_sockets_outbound_tcp_ephemeral_bind_works_without_bind_allowlist()
         (alias outer 1 $net_err (type $tcerr))
         (export "create-tcp-socket" (func (param "address-family" $taf) (result (result (own $tcs) (error $tcerr)))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 1)
-        (global $bump (mut i32) (i32.const 4096))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $poll "[method]pollable.block" (func $pblock_fn))
       (alias export $inet "instance-network" (func $inet_fn))
       (alias export $tc "create-tcp-socket" (func $tc_fn))
@@ -1541,12 +1380,12 @@ async fn wasi_sockets_outbound_tcp_ephemeral_bind_works_without_bind_allowlist()
       (alias export $tcp "[method]tcp-socket.subscribe" (func $sub_fn))
       (core func $f_pblock (canon lower (func $pblock_fn)))
       (core func $f_inet (canon lower (func $inet_fn)))
-      (core func $f_tc (canon lower (func $tc_fn) (memory $mem)))
-      (core func $f_sb (canon lower (func $sb_fn) (memory $mem)))
-      (core func $f_fb (canon lower (func $fb_fn) (memory $mem)))
-      (core func $f_sc (canon lower (func $sc_fn) (memory $mem)))
-      (core func $f_fc (canon lower (func $fc_fn) (memory $mem)))
-      (core func $f_sl (canon lower (func $sl_fn) (memory $mem)))
+      (core func $f_tc (canon lower (func $tc_fn) (memory $memory)))
+      (core func $f_sb (canon lower (func $sb_fn) (memory $memory)))
+      (core func $f_fb (canon lower (func $fb_fn) (memory $memory)))
+      (core func $f_sc (canon lower (func $sc_fn) (memory $memory)))
+      (core func $f_fc (canon lower (func $fc_fn) (memory $memory)))
+      (core func $f_sl (canon lower (func $sl_fn) (memory $memory)))
       (core func $f_sub (canon lower (func $sub_fn)))
       (core module $m
         (import "env" "memory" (memory 1))
@@ -1624,8 +1463,8 @@ async fn wasi_sockets_outbound_tcp_ephemeral_bind_works_without_bind_allowlist()
           (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "s" (instance
           (export "pblock" (func $f_pblock))
           (export "inet" (func $f_inet))
@@ -1638,17 +1477,7 @@ async fn wasi_sockets_outbound_tcp_ephemeral_bind_works_without_bind_allowlist()
           (export "sub" (func $f_sub))
         ))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
   "#
   );
@@ -1699,6 +1528,7 @@ async fn wasi_sockets_wildcard_tcp_and_udp_binds_and_listens_succeed_when_allowl
   // '6': bind [::]:0 -> local-address (non-zero port) -> start-listen + finish-listen -> succeeds
   // 'e': bind 0.0.0.0:{explicit_v4_port} -> start-listen + finish-listen -> succeeds
   // 'd': bind 0.0.0.0:54322 (not allowlisted) -> Err(AccessDenied=1)
+  let mem_mod = mem_mod_wat(1, 4096, "");
   let wildcard_tcp_wat = format!(
     r#"
     (component
@@ -1748,17 +1578,7 @@ async fn wasi_sockets_wildcard_tcp_and_udp_binds_and_listens_succeed_when_allowl
         (alias outer 1 $net_err (type $tcerr))
         (export "create-tcp-socket" (func (param "address-family" $taf) (result (result (own $tcs) (error $tcerr)))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 1)
-        (global $bump (mut i32) (i32.const 4096))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $poll "[method]pollable.block" (func $pblock_fn))
       (alias export $inet "instance-network" (func $inet_fn))
       (alias export $tc "create-tcp-socket" (func $tc_fn))
@@ -1770,12 +1590,12 @@ async fn wasi_sockets_wildcard_tcp_and_udp_binds_and_listens_succeed_when_allowl
       (alias export $tcp "[method]tcp-socket.subscribe" (func $sub_fn))
       (core func $f_pblock (canon lower (func $pblock_fn)))
       (core func $f_inet (canon lower (func $inet_fn)))
-      (core func $f_tc (canon lower (func $tc_fn) (memory $mem)))
-      (core func $f_sb (canon lower (func $sb_fn) (memory $mem)))
-      (core func $f_fb (canon lower (func $fb_fn) (memory $mem)))
-      (core func $f_sl (canon lower (func $sl_fn) (memory $mem)))
-      (core func $f_fl (canon lower (func $fl_fn) (memory $mem)))
-      (core func $f_la (canon lower (func $la_fn) (memory $mem)))
+      (core func $f_tc (canon lower (func $tc_fn) (memory $memory)))
+      (core func $f_sb (canon lower (func $sb_fn) (memory $memory)))
+      (core func $f_fb (canon lower (func $fb_fn) (memory $memory)))
+      (core func $f_sl (canon lower (func $sl_fn) (memory $memory)))
+      (core func $f_fl (canon lower (func $fl_fn) (memory $memory)))
+      (core func $f_la (canon lower (func $la_fn) (memory $memory)))
       (core func $f_sub (canon lower (func $sub_fn)))
       (core module $m
         (import "env" "memory" (memory 1))
@@ -1857,8 +1677,8 @@ async fn wasi_sockets_wildcard_tcp_and_udp_binds_and_listens_succeed_when_allowl
           (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "s" (instance
           (export "pblock" (func $f_pblock))
           (export "inet" (func $f_inet))
@@ -1871,17 +1691,7 @@ async fn wasi_sockets_wildcard_tcp_and_udp_binds_and_listens_succeed_when_allowl
           (export "sub" (func $f_sub))
         ))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
   "#
   );
@@ -1949,7 +1759,9 @@ async fn wasi_sockets_wildcard_tcp_and_udp_binds_and_listens_succeed_when_allowl
 async fn wasi_sockets_outbound_rejects_unspecified_ips_even_when_allowlisted() {
   // WAT component testing outbound TcpConnect, connected UdpStream (UdpSend+UdpReceive),
   // and unconnected UdpSend to 0.0.0.0:8080 and [::]:8080 -> all must return AccessDenied (1).
-  let outbound_unspec_wat = r#"
+  let mem_mod = mem_mod_wat(1, 16384, "");
+  let outbound_unspec_wat = format!(
+    r#"
     (component
       (import "wasi:io/poll@0.2.0" (instance $poll
         (export "pollable" (type $p_self (sub resource)))
@@ -2015,17 +1827,7 @@ async fn wasi_sockets_outbound_rejects_unspecified_ips_even_when_allowlisted() {
         (alias outer 1 $net_err (type $ucerr))
         (export "create-udp-socket" (func (param "address-family" $uaf) (result (result (own $ucs) (error $ucerr)))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 1)
-        (global $bump (mut i32) (i32.const 16384))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $poll "[method]pollable.block" (func $pblock_fn))
       (alias export $inet "instance-network" (func $inet_fn))
       (alias export $tc "create-tcp-socket" (func $tc_fn))
@@ -2039,15 +1841,15 @@ async fn wasi_sockets_outbound_rejects_unspecified_ips_even_when_allowlisted() {
       (alias export $udp "[method]outgoing-datagram-stream.send" (func $usend_fn))
       (core func $f_pblock (canon lower (func $pblock_fn)))
       (core func $f_inet (canon lower (func $inet_fn)))
-      (core func $f_tc (canon lower (func $tc_fn) (memory $mem)))
-      (core func $f_tsc (canon lower (func $tsc_fn) (memory $mem)))
-      (core func $f_uc (canon lower (func $uc_fn) (memory $mem)))
-      (core func $f_usb (canon lower (func $usb_fn) (memory $mem)))
-      (core func $f_ufb (canon lower (func $ufb_fn) (memory $mem)))
-      (core func $f_ust (canon lower (func $ust_fn) (memory $mem)))
+      (core func $f_tc (canon lower (func $tc_fn) (memory $memory)))
+      (core func $f_tsc (canon lower (func $tsc_fn) (memory $memory)))
+      (core func $f_uc (canon lower (func $uc_fn) (memory $memory)))
+      (core func $f_usb (canon lower (func $usb_fn) (memory $memory)))
+      (core func $f_ufb (canon lower (func $ufb_fn) (memory $memory)))
+      (core func $f_ust (canon lower (func $ust_fn) (memory $memory)))
       (core func $f_usub (canon lower (func $usub_fn)))
-      (core func $f_ucs (canon lower (func $ucs_fn) (memory $mem)))
-      (core func $f_usend (canon lower (func $usend_fn) (memory $mem)))
+      (core func $f_ucs (canon lower (func $ucs_fn) (memory $memory)))
+      (core func $f_usend (canon lower (func $usend_fn) (memory $memory)))
       (core module $m
         (import "env" "memory" (memory 1))
         (import "s" "pblock" (func $pblock (param i32)))
@@ -2124,8 +1926,8 @@ async fn wasi_sockets_outbound_rejects_unspecified_ips_even_when_allowlisted() {
           (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "s" (instance
           (export "pblock" (func $f_pblock))
           (export "inet" (func $f_inet))
@@ -2140,20 +1942,11 @@ async fn wasi_sockets_outbound_rejects_unspecified_ips_even_when_allowlisted() {
           (export "usend" (func $f_usend))
         ))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
-  "#;
-  let wasm = wat::parse_str(outbound_unspec_wat).expect("parse outbound_unspec_wat");
+  "#
+  );
+  let wasm = wat::parse_str(&outbound_unspec_wat).expect("parse outbound_unspec_wat");
   let limits = WasmResourceLimits { wasi_allow_tcp: true, wasi_allow_udp: true, ..Default::default() };
   let policy = WasmWasiPolicy::new().with_tcp(true).with_udp(true).with_allow_loopback(true).with_block_private_ips(false).with_allowed_socket_addrs(["0.0.0.0:8080", "[::]:8080"]);
   let loader = permissive_loader(limits).with_wasi_policy(policy.clone());
@@ -2211,7 +2004,9 @@ async fn wasi_transient_descriptor_reclamation_preserves_preopens_and_high_count
   let dir = common::TempDir::new("wasi-desc-reclaim");
   std::fs::write(dir.path().join("hello.txt"), b"hello").expect("write hello.txt");
 
-  let desc_wat = r#"
+  let mem_mod = mem_mod_wat(1, 4096, r#"(data (i32.const 1024) "hello.txt")"#);
+  let desc_wat = format!(
+    r#"
     (component
       (import "wasi:filesystem/types@0.2.0" (instance $fs
         (type $oflags_def (flags "create" "directory" "exclusive" "truncate"))
@@ -2242,22 +2037,11 @@ async fn wasi_transient_descriptor_reclamation_preserves_preopens_and_high_count
         (alias outer 1 $desc (type $pd))
         (export "get-directories" (func (result (list (tuple (own $pd) string)))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 1)
-        (data (i32.const 1024) "hello.txt")
-        (global $bump (mut i32) (i32.const 4096))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $preopens "get-directories" (func $get_dirs_fn))
       (alias export $fs "[method]descriptor.open-at" (func $open_at_fn))
-      (core func $f_get_dirs (canon lower (func $get_dirs_fn) (memory $mem) (realloc $realloc)))
-      (core func $f_open_at (canon lower (func $open_at_fn) (memory $mem)))
+      (core func $f_get_dirs (canon lower (func $get_dirs_fn) (memory $memory) (realloc $realloc)))
+      (core func $f_open_at (canon lower (func $open_at_fn) (memory $memory)))
       (core func $f_desc_drop (canon resource.drop $desc))
       (core module $m
         (import "w" "memory" (memory 1))
@@ -2297,28 +2081,19 @@ async fn wasi_transient_descriptor_reclamation_preserves_preopens_and_high_count
           (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m
+      (core instance $impl_inst (instantiate $m
         (with "w" (instance
-          (export "memory" (memory $mem))
+          (export "memory" (memory $memory))
           (export "get-dirs" (func $f_get_dirs))
           (export "open-at" (func $f_open_at))
           (export "desc-drop" (func $f_desc_drop))
         ))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
-  "#;
-  let wasm = wat::parse_str(desc_wat).expect("parse desc_wat");
+  "#
+  );
+  let wasm = wat::parse_str(&desc_wat).expect("parse desc_wat");
   let policy = WasmWasiPolicy::new().with_preopened_dir(cordis_package_wasm::WasmWasiPreopenDir::read_only(dir.path().to_string_lossy().into_owned(), "/work"));
   let limits = WasmResourceLimits { max_wasi_resources: 16, max_concurrent_instances: Some(1), ..Default::default() };
   let loader = permissive_loader(limits).with_wasi_policy(policy.clone());
@@ -2343,6 +2118,7 @@ async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
   let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
   let recv_addr = receiver.local_addr().unwrap();
   drop(receiver);
+  let mem_mod = mem_mod_wat(4, 65536, "");
   let udp_recv_wat = format!(
     r#"(component
       (import "wasi:sockets/network@0.2.0" (instance $net
@@ -2387,19 +2163,7 @@ async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
         (alias outer 1 $net_err (type $ucerr))
         (export "create-udp-socket" (func (param "address-family" $uaf) (result (result (own $us) (error $ucerr)))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 4)
-        (global $bump (mut i32) (i32.const 65536))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local $mask i32)
-          (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
-          (local.set $p (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $inet "instance-network" (func $inet_fn))
       (alias export $uc "create-udp-socket" (func $uc_fn))
       (alias export $udp "[method]udp-socket.start-bind" (func $sb_fn))
@@ -2407,11 +2171,11 @@ async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
       (alias export $udp "[method]udp-socket.stream" (func $st_fn))
       (alias export $udp "[method]incoming-datagram-stream.receive" (func $recv_fn))
       (core func $f_inet (canon lower (func $inet_fn)))
-      (core func $f_uc (canon lower (func $uc_fn) (memory $mem)))
-      (core func $f_sb (canon lower (func $sb_fn) (memory $mem)))
-      (core func $f_fb (canon lower (func $fb_fn) (memory $mem)))
-      (core func $f_st (canon lower (func $st_fn) (memory $mem)))
-      (core func $f_recv (canon lower (func $recv_fn) (memory $mem) (realloc $realloc)))
+      (core func $f_uc (canon lower (func $uc_fn) (memory $memory)))
+      (core func $f_sb (canon lower (func $sb_fn) (memory $memory)))
+      (core func $f_fb (canon lower (func $fb_fn) (memory $memory)))
+      (core func $f_st (canon lower (func $st_fn) (memory $memory)))
+      (core func $f_recv (canon lower (func $recv_fn) (memory $memory) (realloc $realloc)))
       (core module $m
         (import "env" "memory" (memory 4))
         (import "s" "inet" (func $inet (result i32)))
@@ -2442,8 +2206,8 @@ async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
           (i32.store (i32.const 264) (i32.const 4))
           (i32.const 256))
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "s" (instance
           (export "inet" (func $f_inet))
           (export "uc" (func $f_uc))
@@ -2453,17 +2217,7 @@ async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
           (export "recv" (func $f_recv))
         ))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )"#,
     port = recv_addr.port(),
   );
@@ -2492,6 +2246,7 @@ async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
     None
   };
   if let Some(probe_host) = dns_probe_host {
+    let mem_mod = mem_mod_wat(2, 65536, "");
     let dns_skip_wat = format!(
       r#"(component
     (import "wasi:io/poll@0.2.0" (instance $poll
@@ -2523,25 +2278,15 @@ async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
       (export "[method]resolve-address-stream.resolve-next-address" (func (param "self" (borrow $ras)) (result (result (option $dip) (error $derr)))))
       (export "[method]resolve-address-stream.subscribe" (func (param "self" (borrow $ras)) (result (own $dpoll))))
     ))
-    (core module $mem_mod
-      (memory (export "memory") 2)
-      (global $bump (mut i32) (i32.const 65536))
-      (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-        (local $p i32) (local.set $p (global.get $bump))
-        (global.set $bump (i32.add (local.get $p) (local.get 3)))
-        (local.get $p))
-    )
-    (core instance $mem_inst (instantiate $mem_mod))
-    (alias core export $mem_inst "memory" (core memory $mem))
-    (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+    {mem_mod}
     (alias export $inet "instance-network" (func $inet_fn))
     (alias export $dns "resolve-addresses" (func $res_fn))
     (alias export $dns "[method]resolve-address-stream.resolve-next-address" (func $next_fn))
     (alias export $dns "[method]resolve-address-stream.subscribe" (func $sub_fn))
     (alias export $poll "[method]pollable.block" (func $blk_fn))
     (core func $f_inet (canon lower (func $inet_fn)))
-    (core func $f_res (canon lower (func $res_fn) (memory $mem)))
-    (core func $f_next (canon lower (func $next_fn) (memory $mem)))
+    (core func $f_res (canon lower (func $res_fn) (memory $memory)))
+    (core func $f_next (canon lower (func $next_fn) (memory $memory)))
     (core func $f_sub (canon lower (func $sub_fn)))
     (core func $f_blk (canon lower (func $blk_fn)))
     (core module $m
@@ -2567,8 +2312,8 @@ async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
         (i32.const 0))
       (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
     )
-    (core instance $i (instantiate $m
-      (with "env" (instance (export "memory" (memory $mem))))
+    (core instance $impl_inst (instantiate $m
+      (with "env" (instance (export "memory" (memory $memory))))
       (with "d" (instance
         (export "inet" (func $f_inet))
         (export "res" (func $f_res))
@@ -2577,17 +2322,7 @@ async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
         (export "blk" (func $f_blk))
       ))
     ))
-    (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-    (func $dispose (canon lift (core func $i "dispose")))
-    (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-    (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-    (instance $guest
-      (export "apply" (func $apply))
-      (export "dispose" (func $dispose))
-      (export "on-event" (func $on_event))
-      (export "on-call" (func $on_call))
-    )
-    (export "cordis:plugin/guest@1.0.0" (instance $guest))
+    {GUEST_LIFTS_AND_EXPORT_WAT}
   )"#,
       host = probe_host,
       host_len = probe_host.len(),
@@ -2735,7 +2470,10 @@ async fn wasi_sockets_runtime_enforces_cidr_port_range_wildcard_port_and_wildcar
   uf.dispose().await.unwrap();
 
   // 3. Wildcard DNS policy (*.example.test): subdomain passes policy check (returns Ok stream), while apex (example.test) and unrelated host return AccessDenied (=1).
-  let dns_wat = r#"
+  let mem_mod =
+    mem_mod_wat(2, 65536, r#"(data (i32.const 512) "api.example.test") (data (i32.const 544) "a.b.example.test") (data (i32.const 576) "example.test") (data (i32.const 608) "evil.other.test")"#);
+  let dns_wat = format!(
+    r#"
     (component
       (import "wasi:sockets/network@0.2.0" (instance $net
         (export "network" (type (sub resource)))
@@ -2754,25 +2492,11 @@ async fn wasi_sockets_runtime_enforces_cidr_port_range_wildcard_port_and_wildcar
         (export "resolve-address-stream" (type $ras (sub resource)))
         (export "resolve-addresses" (func (param "network" (borrow $dnw)) (param "name" string) (result (result (own $ras) (error $derr)))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 2)
-        (global $bump (mut i32) (i32.const 65536))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-        (data (i32.const 512) "api.example.test")
-        (data (i32.const 544) "a.b.example.test")
-        (data (i32.const 576) "example.test")
-        (data (i32.const 608) "evil.other.test")
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $inet "instance-network" (func $inet_fn))
       (alias export $dns "resolve-addresses" (func $res_fn))
       (core func $f_inet (canon lower (func $inet_fn)))
-      (core func $f_res (canon lower (func $res_fn) (memory $mem)))
+      (core func $f_res (canon lower (func $res_fn) (memory $memory)))
       (core module $m
         (import "env" "memory" (memory 2))
         (import "d" "inet" (func $inet (result i32)))
@@ -2799,19 +2523,15 @@ async fn wasi_sockets_runtime_enforces_cidr_port_range_wildcard_port_and_wildcar
           (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "d" (instance (export "inet" (func $f_inet)) (export "res" (func $f_res))))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest (export "apply" (func $apply)) (export "dispose" (func $dispose)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)))
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
-  "#;
-  let dns_wasm = wat::parse_str(dns_wat).expect("parse wildcard dns WAT");
+  "#
+  );
+  let dns_wasm = wat::parse_str(&dns_wat).expect("parse wildcard dns WAT");
   let dns_policy = WasmWasiPolicy::new().with_ip_name_lookup(true).with_allowed_dns_host("*.example.test");
   let dns_loader = permissive_loader(limits).with_wasi_policy(dns_policy.clone());
   let dns_manifest = WasmPluginManifest::new("dns-wildcard").with_wasi(dns_policy);
@@ -2832,7 +2552,9 @@ async fn wasi_sockets_tcp_accept_enforces_bind_and_peer_ip_policy() {
   //   waits for a connection, calls tcp-socket.accept, reads 4 bytes ("ping"), writes 4 bytes ("pong").
   // - topic 'w': binds 0.0.0.0:0, listens, notifies host of bound port via cordis host RPC,
   //   waits for a loopback connection, calls tcp-socket.accept and asserts Err(AccessDenied = 1).
-  let tcp_accept_wat = r#"
+  let mem_mod = mem_mod_wat(2, 8192, r#"(data (i32.const 512) "tcp_notify") (data (i32.const 544) "ready") (data (i32.const 576) "pong")"#);
+  let tcp_accept_wat = format!(
+    r#"
     (component
       (import "cordis:plugin/host@1.0.0" (instance $host
         (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
@@ -2901,20 +2623,7 @@ async fn wasi_sockets_tcp_accept_enforces_bind_and_peer_ip_policy() {
         (alias outer 1 $net_err (type $tcerr))
         (export "create-tcp-socket" (func (param "address-family" $taf) (result (result (own $tcs) (error $tcerr)))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 2)
-        (global $bump (mut i32) (i32.const 8192))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-        (data (i32.const 512) "tcp_notify")
-        (data (i32.const 544) "ready")
-        (data (i32.const 576) "pong")
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $host "call" (func $hc_fn))
       (alias export $poll "[method]pollable.block" (func $pblock_fn))
       (alias export $streams "[method]input-stream.blocking-read" (func $read_fn))
@@ -2928,18 +2637,18 @@ async fn wasi_sockets_tcp_accept_enforces_bind_and_peer_ip_policy() {
       (alias export $tcp "[method]tcp-socket.accept" (func $acc_fn))
       (alias export $tcp "[method]tcp-socket.local-address" (func $la_fn))
       (alias export $tcp "[method]tcp-socket.subscribe" (func $sub_fn))
-      (core func $f_hc (canon lower (func $hc_fn) (memory $mem) (realloc $realloc)))
+      (core func $f_hc (canon lower (func $hc_fn) (memory $memory) (realloc $realloc)))
       (core func $f_pblock (canon lower (func $pblock_fn)))
-      (core func $f_read (canon lower (func $read_fn) (memory $mem) (realloc $realloc)))
-      (core func $f_write (canon lower (func $write_fn) (memory $mem) (realloc $realloc)))
+      (core func $f_read (canon lower (func $read_fn) (memory $memory) (realloc $realloc)))
+      (core func $f_write (canon lower (func $write_fn) (memory $memory) (realloc $realloc)))
       (core func $f_inet (canon lower (func $inet_fn)))
-      (core func $f_tc (canon lower (func $tc_fn) (memory $mem)))
-      (core func $f_sb (canon lower (func $sb_fn) (memory $mem)))
-      (core func $f_fb (canon lower (func $fb_fn) (memory $mem)))
-      (core func $f_sl (canon lower (func $sl_fn) (memory $mem)))
-      (core func $f_fl (canon lower (func $fl_fn) (memory $mem)))
-      (core func $f_acc (canon lower (func $acc_fn) (memory $mem)))
-      (core func $f_la (canon lower (func $la_fn) (memory $mem)))
+      (core func $f_tc (canon lower (func $tc_fn) (memory $memory)))
+      (core func $f_sb (canon lower (func $sb_fn) (memory $memory)))
+      (core func $f_fb (canon lower (func $fb_fn) (memory $memory)))
+      (core func $f_sl (canon lower (func $sl_fn) (memory $memory)))
+      (core func $f_fl (canon lower (func $fl_fn) (memory $memory)))
+      (core func $f_acc (canon lower (func $acc_fn) (memory $memory)))
+      (core func $f_la (canon lower (func $la_fn) (memory $memory)))
       (core func $f_sub (canon lower (func $sub_fn)))
       (core module $m
         (import "env" "memory" (memory 2))
@@ -3036,8 +2745,8 @@ async fn wasi_sockets_tcp_accept_enforces_bind_and_peer_ip_policy() {
           (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "h" (instance (export "hc" (func $f_hc))))
         (with "s" (instance
           (export "pblock" (func $f_pblock))
@@ -3054,15 +2763,11 @@ async fn wasi_sockets_tcp_accept_enforces_bind_and_peer_ip_policy() {
           (export "sub" (func $f_sub))
         ))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest (export "apply" (func $apply)) (export "dispose" (func $dispose)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)))
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
-  "#;
-  let accept_wasm = wat::parse_str(tcp_accept_wat).expect("parse tcp_accept_wat");
+  "#
+  );
+  let accept_wasm = wat::parse_str(&tcp_accept_wat).expect("parse tcp_accept_wat");
 
   // Case 1: Concrete 127.0.0.1:0 bind + listen + accept with allow_loopback = true exchanges payload bytes.
   let ctx1 = Context::new();
@@ -3145,7 +2850,9 @@ async fn wasi_socket_and_dns_ssrf_policy_blocks_transition_reserved_and_gates_pr
   //   - method "dns": payload = UTF-8 IP/host string
   //                   calls resolve-addresses + poll + resolve-next-address,
   //                   returns [0, has_ip] on Ok, [1, err_code] on resolve-addresses Err, [2, err_code] on resolve-next-address Err.
-  let probe_wat = r#"
+  let mem_mod = mem_mod_wat(2, 8192, "");
+  let probe_wat = format!(
+    r#"
     (component
       (import "wasi:io/poll@0.2.0" (instance $poll
         (export "pollable" (type $p (sub resource)))
@@ -3213,17 +2920,7 @@ async fn wasi_socket_and_dns_ssrf_policy_blocks_transition_reserved_and_gates_pr
         (export "[method]resolve-address-stream.resolve-next-address" (func (param "self" (borrow $ras)) (result (result (option $dip) (error $derr)))))
         (export "[method]resolve-address-stream.subscribe" (func (param "self" (borrow $ras)) (result (own $dp))))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 2)
-        (global $bump (mut i32) (i32.const 8192))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $poll "[method]pollable.block" (func $pblock_fn))
       (alias export $inet "instance-network" (func $inet_fn))
       (alias export $tc "create-tcp-socket" (func $tc_fn))
@@ -3235,12 +2932,12 @@ async fn wasi_socket_and_dns_ssrf_policy_blocks_transition_reserved_and_gates_pr
       (alias export $dns "[method]resolve-address-stream.subscribe" (func $sub_fn))
       (core func $f_pblock (canon lower (func $pblock_fn)))
       (core func $f_inet (canon lower (func $inet_fn)))
-      (core func $f_tc (canon lower (func $tc_fn) (memory $mem)))
-      (core func $f_tsc (canon lower (func $tsc_fn) (memory $mem)))
-      (core func $f_tfc (canon lower (func $tfc_fn) (memory $mem)))
+      (core func $f_tc (canon lower (func $tc_fn) (memory $memory)))
+      (core func $f_tsc (canon lower (func $tsc_fn) (memory $memory)))
+      (core func $f_tfc (canon lower (func $tfc_fn) (memory $memory)))
       (core func $f_tsub (canon lower (func $tsub_fn)))
-      (core func $f_res (canon lower (func $res_fn) (memory $mem)))
-      (core func $f_next (canon lower (func $next_fn) (memory $mem)))
+      (core func $f_res (canon lower (func $res_fn) (memory $memory)))
+      (core func $f_next (canon lower (func $next_fn) (memory $memory)))
       (core func $f_sub (canon lower (func $sub_fn)))
       (core module $m
         (import "env" "memory" (memory 2))
@@ -3345,8 +3042,8 @@ async fn wasi_socket_and_dns_ssrf_policy_blocks_transition_reserved_and_gates_pr
           (i32.const 256)
         )
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "s" (instance
           (export "pblock" (func $f_pblock))
           (export "inet" (func $f_inet))
@@ -3359,15 +3056,11 @@ async fn wasi_socket_and_dns_ssrf_policy_blocks_transition_reserved_and_gates_pr
           (export "sub" (func $f_sub))
         ))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest (export "apply" (func $apply)) (export "dispose" (func $dispose)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)))
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
-  "#;
-  let probe_wasm = wat::parse_str(probe_wat).expect("parse ssrf probe_wat");
+  "#
+  );
+  let probe_wasm = wat::parse_str(&probe_wat).expect("parse ssrf probe_wat");
 
   let encode_ip = |ip: IpAddr, port: u16| -> Vec<u8> {
     match ip {

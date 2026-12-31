@@ -2372,22 +2372,14 @@ async fn wasi_fuel_reconciliation_prevents_combined_overrun_and_reports_exact_me
   // 'a' = WASM loop (~40k fuel) THEN wasi:clocks/monotonic-clock.now (60k WASI fuel)
   // 'b' = wasi:clocks/monotonic-clock.now (60k WASI fuel) THEN WASM loop (~40k fuel)
   // 'c' = wasi:clocks/monotonic-clock.now + tiny loop (within 100k budget)
-  let wat = r#"
+  let mem_mod = mem_mod_wat(1, 4096, "");
+  let wat = format!(
+    r#"
     (component
       (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clk
         (export "now" (func (result u64)))
       ))
-      (core module $mem_mod
-        (memory (export "memory") 1)
-        (global $bump (mut i32) (i32.const 4096))
-        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-          (local $p i32) (local.set $p (global.get $bump))
-          (global.set $bump (i32.add (local.get $p) (local.get 3)))
-          (local.get $p))
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      {mem_mod}
       (alias export $clk "now" (func $now_fn))
       (core func $f_now (canon lower (func $now_fn)))
       (core module $m
@@ -2413,24 +2405,15 @@ async fn wasi_fuel_reconciliation_prevents_combined_overrun_and_reports_exact_me
           (i32.const 0))
         (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
       )
-      (core instance $i (instantiate $m
-        (with "env" (instance (export "memory" (memory $mem))))
+      (core instance $impl_inst (instantiate $m
+        (with "env" (instance (export "memory" (memory $memory))))
         (with "c" (instance (export "now" (func $f_now))))
       ))
-      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-      (func $dispose (canon lift (core func $i "dispose")))
-      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-      (instance $guest
-        (export "apply" (func $apply))
-        (export "dispose" (func $dispose))
-        (export "on-event" (func $on_event))
-        (export "on-call" (func $on_call))
-      )
-      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
     )
-  "#;
-  let wasm = wat::parse_str(wat).expect("parse wasi fuel wat");
+  "#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse wasi fuel wat");
 
   // 1. Both WASM-then-WASI ('a') and WASI-then-WASM ('b') must trap with OutOfFuel at 100_000.
   for mode in ["a", "b"] {
@@ -2475,28 +2458,18 @@ async fn wire_rehomes_shared_listener_across_distinct_live_subscribers() {
     let (p2, l2) = add(t2);
     let (ps, ls) = add(svc);
     let (pm, lm) = add("rec");
+    let mem_mod = mem_mod_wat(1, 4096, &data);
     let wat = format!(
       r#"(component
         (import "cordis:plugin/host@1.0.0" (instance $host
           (export "subscribe" (func (param "topic" string) (result (result (error string)))))
           (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
         ))
-        (core module $mem_mod
-          (memory (export "memory") 1)
-          (global $bump (mut i32) (i32.const 4096))
-          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-            (local $p i32) (local.set $p (global.get $bump))
-            (global.set $bump (i32.add (local.get $p) (local.get 3)))
-            (local.get $p))
-          {data}
-        )
-        (core instance $mem_inst (instantiate $mem_mod))
-        (alias core export $mem_inst "memory" (core memory $mem))
-        (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+        {mem_mod}
         (alias export $host "subscribe" (func $sub_fn))
         (alias export $host "call" (func $call_fn))
-        (core func $c_sub (canon lower (func $sub_fn) (memory $mem) (realloc $realloc)))
-        (core func $c_call (canon lower (func $call_fn) (memory $mem) (realloc $realloc)))
+        (core func $c_sub (canon lower (func $sub_fn) (memory $memory) (realloc $realloc)))
+        (core func $c_call (canon lower (func $call_fn) (memory $memory) (realloc $realloc)))
         (core module $m
           (import "env" "memory" (memory 1))
           (import "env" "sub" (func $sub (param i32 i32 i32)))
@@ -2512,13 +2485,8 @@ async fn wire_rehomes_shared_listener_across_distinct_live_subscribers() {
           (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
             (i32.store (i32.const 0) (i32.const 0)) (i32.store (i32.const 4) (i32.const 0)) (i32.store (i32.const 8) (i32.const 0)) (i32.const 0))
         )
-        (core instance $i (instantiate $m (with "env" (instance (export "memory" (memory $mem)) (export "sub" (func $c_sub)) (export "call" (func $c_call))))))
-        (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-        (func $dispose (canon lift (core func $i "dispose")))
-        (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-        (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-        (instance $guest (export "apply" (func $apply)) (export "dispose" (func $dispose)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)))
-        (export "cordis:plugin/guest@1.0.0" (instance $guest))
+        (core instance $impl_inst (instantiate $m (with "env" (instance (export "memory" (memory $memory)) (export "sub" (func $c_sub)) (export "call" (func $c_call))))))
+        {GUEST_LIFTS_AND_EXPORT_WAT}
       )"#
     );
     wat::parse_str(&wat).expect("parse two-topic sub wat")

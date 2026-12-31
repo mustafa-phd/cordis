@@ -94,7 +94,7 @@ impl WasmPluginLoader {
     if names.iter().all(|n| allowed.contains(n)) {
       return inject;
     }
-    let required: std::collections::HashSet<String> = match cordis_core::Context::new().inject(inject, |_| Ok(cordis_core::EffectOutput::None)).map(|f| f.snapshot()) {
+    let required: std::collections::HashSet<String> = match cordis_core::Context::new().inject(inject, |_| Ok(EffectOutput::None)).map(|f| f.snapshot()) {
       Ok(cordis_core::FiberSnapshot::Pending { missing }) => missing.into_iter().collect(),
       _ => std::collections::HashSet::new(),
     };

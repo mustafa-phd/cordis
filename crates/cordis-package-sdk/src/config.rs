@@ -91,14 +91,13 @@ mod flat_wire {
           let end = start.checked_add(count)?;
           if end <= INLINE_CAP {
             *len = end;
-            Some(start)
           } else {
             let mut v = Vec::with_capacity(end);
             v.extend_from_slice(&buf[..start]);
             v.resize(end, default);
             *self = Self::Heap(v);
-            Some(start)
           }
+          Some(start)
         }
         Self::Heap(v) => {
           let start = v.len();
@@ -117,14 +116,13 @@ mod flat_wire {
           if end <= INLINE_CAP {
             buf[start..end].copy_from_slice(slice);
             *len = end;
-            Some(start)
           } else {
             let mut v = Vec::with_capacity(end);
             v.extend_from_slice(&buf[..start]);
             v.extend_from_slice(slice);
             *self = Self::Heap(v);
-            Some(start)
           }
+          Some(start)
         }
         Self::Heap(v) => {
           let start = v.len();

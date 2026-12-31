@@ -308,7 +308,7 @@ async fn handle_wasi_http_server_request_inner(
   apply_response_head_bytes(res, resp.status, resp.headers)?;
   let map_body = |b: cordis_http::BoxByteStream| -> BoxByteStream { Box::pin(b.map(|item| item.map_err(|e| ServerError::internal(e.to_string())))) };
   match trailers_rx.try_recv() {
-    Ok(Ok(None)) | Ok(Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+    Ok(Ok(None) | Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
       res.stream(map_body(resp.body));
     }
     Ok(Ok(Some(entries))) => {

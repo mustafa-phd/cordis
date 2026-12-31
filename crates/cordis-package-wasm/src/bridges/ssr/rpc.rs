@@ -4,12 +4,13 @@ use super::{HeadHookEntry, SlotRawBody, SsrBridge, SsrInner, SsrState, StoredSlo
 use crate::WasmRpcService;
 use crate::bridges::{BridgeCleanupTarget, OwnedBridgeEntry, OwnedBridgeTable, encode_rpc_bounded, register_bridge_cleanup, remove_owned_entry};
 #[cfg(feature = "bridge-template")]
-use crate::wire::services::ssr::{RegisterTemplateHelperRequest, RegisterTemplateHelperResponse, RenderTemplateResponse, UnregisterTemplateHelperResponse};
+use crate::wire::services::ssr::{RegisterTemplateHelperResponse, RenderTemplateResponse, UnregisterTemplateHelperResponse};
 use crate::wire::services::{
   SERVICE_SSR,
   ssr::{
-    FragmentBody as SsrFragmentBody, HtmlNode as SsrHtmlNode, RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest,
-    RenderFragmentResponse, RenderTemplateRequest, SlotProviderSource, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
+    FragmentBody as SsrFragmentBody, HtmlNode as SsrHtmlNode, RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse,
+    RegisterTemplateHelperRequest, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, SlotProviderSource, UnregisterHeadHookRequest, UnregisterHeadHookResponse,
+    UnregisterSlotProviderRequest, UnregisterSlotProviderResponse, UnregisterTemplateHelperRequest,
   },
 };
 use cordis_core::lock::lock;
@@ -142,10 +143,10 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
         let inherited_stack = crate::runtime::current_active_plugin_stack().or(tl_stack);
         let run_direct = || {
           rt_handle.block_on(async {
-            tokio::time::timeout(
+            Box::pin(tokio::time::timeout(
               HELPER_CALL_TIMEOUT,
               crate::runtime::with_inherited_plugin_stack(inherited_stack, super::IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, &ev_call, req_bytes))),
-            )
+            ))
             .await
           })
         };
@@ -245,13 +246,13 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             removed: remove_owned_entry(&bridge.state, req.slot_id, &caller, |g| &g.slot_providers, move |g, id| SsrInner::remove_slot_provider(g, &state, id), |_| {}),
           })
         },
-        "register_template_helper" (req: crate::wire::services::ssr::RegisterTemplateHelperRequest) => {
+        "register_template_helper" (req: RegisterTemplateHelperRequest) => {
           #[cfg(feature = "bridge-template")]
           { register_template_helper_entry(&bridge, &caller, max_bytes, req) }
           #[cfg(not(feature = "bridge-template"))]
           { let _ = req; Err("template helpers are not enabled in this build".into()) }
         },
-        "unregister_template_helper" (req: crate::wire::services::ssr::UnregisterTemplateHelperRequest) => {
+        "unregister_template_helper" (req: UnregisterTemplateHelperRequest) => {
           #[cfg(feature = "bridge-template")]
           {
             let _ = require_template_helper_access(&caller)?;

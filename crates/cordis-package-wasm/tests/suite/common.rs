@@ -226,32 +226,45 @@ static HAS_WASM32_WASIP2: LazyLock<bool> = LazyLock::new(|| {
   }
   false
 });
-static E2E_WASM_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
+static E2E_WASM_PATH: LazyLock<Result<PathBuf, String>> = LazyLock::new(|| {
   let guest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("e2e_guest");
-  let target_dir = guest_dir.join("target");
-  let status = Command::new("cargo")
+  let target_dir = std::env::var_os("CARGO_TARGET_TMPDIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("cordis-e2e-guest-target");
+  let output = Command::new("cargo")
     .args(["build", "--locked", "--release", "--manifest-path"])
     .arg(guest_dir.join("Cargo.toml"))
     .args(["--target", "wasm32-wasip2", "--target-dir"])
     .arg(&target_dir)
     .env("CARGO_INCREMENTAL", "0")
-    .status()
-    .expect("spawn cargo build for e2e_guest");
-  assert!(status.success(), "failed to build e2e_guest for wasm32-wasip2: {status}");
+    .output()
+    .map_err(|e| format!("failed to spawn cargo build for e2e_guest: {e}"))?;
+  if !output.status.success() {
+    return Err(format!(
+      "failed to build e2e_guest for wasm32-wasip2 ({}):\nstdout:\n{}\nstderr:\n{}",
+      output.status,
+      String::from_utf8_lossy(&output.stdout),
+      String::from_utf8_lossy(&output.stderr)
+    ));
+  }
   let wasm_path = target_dir.join("wasm32-wasip2").join("release").join("cordis_wasm_e2e_guest.wasm");
-  assert!(wasm_path.exists(), "expected compiled e2e_guest wasm at {}", wasm_path.display());
-  wasm_path
+  if !wasm_path.exists() {
+    return Err(format!("expected compiled e2e_guest wasm at {}", wasm_path.display()));
+  }
+  Ok(wasm_path)
 });
-static E2E_WASM_BYTES: LazyLock<Vec<u8>> = LazyLock::new(|| std::fs::read(compiled_e2e_guest_wasm()).expect("read compiled e2e_guest wasm"));
+static E2E_WASM_BYTES: LazyLock<Result<Vec<u8>, String>> = LazyLock::new(|| {
+  let path = E2E_WASM_PATH.as_ref().map_err(Clone::clone)?;
+  std::fs::read(path).map_err(|e| format!("failed to read compiled e2e_guest wasm at {}: {e}", path.display()))
+});
 pub(crate) fn has_wasm32_wasip2_target() -> bool {
   *HAS_WASM32_WASIP2
 }
 pub(crate) fn compiled_e2e_guest_wasm() -> PathBuf {
   assert!(has_wasm32_wasip2_target(), "Rust target `wasm32-wasip2` is required to run cordis-package-wasm E2E guest tests. Install it with: `rustup target add wasm32-wasip2`");
-  E2E_WASM_PATH.clone()
+  E2E_WASM_PATH.as_ref().unwrap_or_else(|e| panic!("{e}")).clone()
 }
 pub(crate) fn e2e_guest_wasm_bytes() -> &'static [u8] {
-  &E2E_WASM_BYTES
+  assert!(has_wasm32_wasip2_target(), "Rust target `wasm32-wasip2` is required to run cordis-package-wasm E2E guest tests. Install it with: `rustup target add wasm32-wasip2`");
+  E2E_WASM_BYTES.as_ref().unwrap_or_else(|e| panic!("{e}")).as_slice()
 }
 #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
 pub(crate) async fn spawn_tcp_server<F, Fut>(max_conns: usize, mut handler: F) -> (String, tokio::task::JoinHandle<()>)

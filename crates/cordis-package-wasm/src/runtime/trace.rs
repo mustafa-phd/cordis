@@ -84,36 +84,6 @@ fn non_zero_slice<const N: usize>(raw: &[u8]) -> [u8; N] {
   out
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-  match b {
-    b'0'..=b'9' => Some(b - b'0'),
-    b'a'..=b'f' => Some(b - b'a' + 10),
-    _ => None,
-  }
-}
-
-fn decode_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
-  let bytes = s.as_bytes();
-  if bytes.len() != N * 2 {
-    return None;
-  }
-  let mut out = [0u8; N];
-  for (i, &[hi, lo]) in bytes.as_chunks::<2>().0.iter().enumerate() {
-    out[i] = (hex_nibble(hi)? << 4) | hex_nibble(lo)?;
-  }
-  Some(out)
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut out = String::with_capacity(bytes.len() * 2);
-  for &b in bytes {
-    out.push(HEX[(b >> 4) as usize] as char);
-    out.push(HEX[(b & 0x0f) as usize] as char);
-  }
-  out
-}
-
 fn sanitize_tracestate(raw: &str) -> Option<String> {
   let trimmed = raw.trim();
   if trimmed.is_empty() || trimmed.len() > MAX_TRACESTATE_BYTES || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -129,18 +99,7 @@ impl WasmTraceContext {
   }
 
   pub fn parse_traceparent(raw: &str) -> Option<Self> {
-    let mut parts = raw.trim().split('-');
-    let (ver, tid, pid, flags) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some() || ver.len() != 2 || ver == "ff" {
-      return None;
-    }
-    let _ = decode_hex::<1>(ver)?;
-    let trace_id = decode_hex::<16>(tid)?;
-    let span_id = decode_hex::<8>(pid)?;
-    let trace_flags = decode_hex::<1>(flags)?[0];
-    if trace_id.iter().all(|&b| b == 0) || span_id.iter().all(|&b| b == 0) {
-      return None;
-    }
+    let (trace_id, span_id, trace_flags) = cordis_integrity::parse_traceparent(raw)?;
     Some(Self { trace_id, span_id, parent_span_id: None, trace_flags, tracestate: None })
   }
 
@@ -150,19 +109,19 @@ impl WasmTraceContext {
   }
 
   pub fn trace_id_hex(&self) -> String {
-    encode_hex(&self.trace_id)
+    cordis_integrity::encode_hex_lower(&self.trace_id)
   }
 
   pub fn span_id_hex(&self) -> String {
-    encode_hex(&self.span_id)
+    cordis_integrity::encode_hex_lower(&self.span_id)
   }
 
   pub fn parent_span_id_hex(&self) -> Option<String> {
-    self.parent_span_id.as_ref().map(|id| encode_hex(id))
+    self.parent_span_id.as_ref().map(|id| cordis_integrity::encode_hex_lower(id))
   }
 
   pub fn to_traceparent(&self) -> String {
-    format!("00-{}-{}-{:02x}", self.trace_id_hex(), self.span_id_hex(), self.trace_flags)
+    cordis_integrity::format_traceparent(&self.trace_id, &self.span_id, self.trace_flags).unwrap_or_else(|| format!("00-{}-{}-{:02x}", self.trace_id_hex(), self.span_id_hex(), self.trace_flags))
   }
 
   pub fn to_span_record(&self, name: impl Into<String>, duration_us: u64, is_error: bool) -> WasmSpanRecord {
@@ -229,27 +188,24 @@ impl WasmTraceContext {
     }
   }
 
-  pub fn inject_into_bytes(&self, headers: &mut Vec<(String, Vec<u8>)>) {
+  fn inject_headers<V>(&self, headers: &mut Vec<(String, V)>, convert: fn(String) -> V) {
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("traceparent")) {
-      headers.push(("traceparent".to_owned(), self.to_traceparent().into_bytes()));
+      headers.push(("traceparent".to_owned(), convert(self.to_traceparent())));
     }
     if let Some(ref ts) = self.tracestate
       && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("tracestate"))
     {
-      headers.push(("tracestate".to_owned(), ts.as_bytes().to_vec()));
+      headers.push(("tracestate".to_owned(), convert(ts.clone())));
     }
+  }
+
+  pub fn inject_into_bytes(&self, headers: &mut Vec<(String, Vec<u8>)>) {
+    self.inject_headers(headers, String::into_bytes);
   }
 
   #[cfg(feature = "bridge-http")]
   pub fn inject_into_strings(&self, headers: &mut Vec<(String, String)>) {
-    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("traceparent")) {
-      headers.push(("traceparent".to_owned(), self.to_traceparent()));
-    }
-    if let Some(ref ts) = self.tracestate
-      && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("tracestate"))
-    {
-      headers.push(("tracestate".to_owned(), ts.clone()));
-    }
+    self.inject_headers(headers, std::convert::identity);
   }
 }
 

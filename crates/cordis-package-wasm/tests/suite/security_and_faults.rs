@@ -755,7 +755,8 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
   std::fs::create_dir_all(&dir_fake).unwrap();
   let loader = default_loader().with_module_root(&dir);
   compile_file(&loader, real_wasm.clone(), CompileOptions::default()).await.unwrap();
-  assert!(matches!(compile_file(&loader, dir_fake, CompileOptions::default()).await, Err(WasmHostError::Io { .. } | WasmHostError::CapabilityDenied(_))));
+  let dir_fake_err = compile_file(&loader, dir_fake, CompileOptions::default()).await.err().unwrap();
+  assert!(matches!(dir_fake_err, WasmHostError::Io { ref source, .. } if source.kind() != std::io::ErrorKind::NotFound) || matches!(dir_fake_err, WasmHostError::CapabilityDenied(_)));
   let (oversized_len, over_pk) = (TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES + 1, dir.join("oversized.pk"));
   std::fs::write(&over_pk, vec![0x55u8; oversized_len]).unwrap();
   assert!(
@@ -775,7 +776,7 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
   std::fs::write(&small, b"hello-bounded").unwrap();
   assert_eq!(read_regular_file_bounded_io(&small, 64).unwrap(), b"hello-bounded");
   assert!(matches!(read_regular_file_bounded_io(&small, 4), Err(WasmHostError::FileTooLarge { actual_bytes: 13, max_bytes: 4, .. })));
-  assert!(matches!(read_regular_file_bounded_io(&dir, 64), Err(WasmHostError::Io { .. })));
+  assert!(matches!(read_regular_file_bounded_io(&dir, 64), Err(WasmHostError::Io { ref source, .. }) if source.kind() != std::io::ErrorKind::NotFound));
   #[cfg(unix)]
   {
     let sym_wasm = dir.join("symlink.wasm");
@@ -783,7 +784,7 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
     assert!(matches!(compile_file(&loader, sym_wasm, CompileOptions::default()).await, Err(WasmHostError::CapabilityDenied(_))));
     let sym_small = dir.join("small.link");
     symlink(&small, &sym_small).unwrap();
-    assert!(matches!(read_regular_file_bounded_io(&sym_small, 64), Err(WasmHostError::Io { .. })));
+    assert!(matches!(read_regular_file_bounded_io(&sym_small, 64), Err(WasmHostError::Io { ref source, .. }) if source.kind() != std::io::ErrorKind::NotFound));
     let base = TempDir::new("sec-sym-tree");
     let real_parent = base.join("real-parent");
     let real_root = real_parent.join("workspace");
@@ -810,7 +811,8 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
     symlink(&other_sig, wasm_signature_sidecar_path(&siglink_wasm)).unwrap();
     assert!(matches!(compile_file(&conf, sym_root.join("plugins/siglink.wasm"), CompileOptions::default()).await.err().unwrap(), WasmHostError::CapabilityDenied(_)));
     let unconf_signed = trusted_loader(&kp);
-    assert!(matches!(compile_file(&unconf_signed, siglink_wasm, CompileOptions::default()).await, Err(WasmHostError::Io { .. } | WasmHostError::CapabilityDenied(_))));
+    let siglink_err = compile_file(&unconf_signed, siglink_wasm, CompileOptions::default()).await.err().unwrap();
+    assert!(matches!(siglink_err, WasmHostError::Io { ref source, .. } if source.kind() != std::io::ErrorKind::NotFound) || matches!(siglink_err, WasmHostError::CapabilityDenied(_)));
     let sym_sub = real_root.join("sym-plugins");
     symlink(&real_sub, &sym_sub).unwrap();
     assert!(matches!(compile_file(&conf, sym_root.join("sym-plugins/good.wasm"), CompileOptions::default()).await.err().unwrap(), WasmHostError::CapabilityDenied(_)));
@@ -819,10 +821,11 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
     std::fs::write(&sidecar_path, encode_postcard(&WasmPluginManifest::new("sidecar-plugin")).unwrap()).unwrap();
     let (via_sym, via_dotdot) = (sym_root.join("plugins/good.wasm"), sym_root.join("plugins").join("..").join("plugins/good.wasm"));
     compile_file(&unconf, via_sym.clone(), CompileOptions::default()).await.unwrap();
-    assert!(matches!(compile_file(&unconf, via_dotdot.clone(), CompileOptions::default()).await, Err(WasmHostError::Io { .. })));
+    assert!(matches!(compile_file(&unconf, via_dotdot.clone(), CompileOptions::default()).await, Err(WasmHostError::Io { ref source, .. }) if source.kind() != std::io::ErrorKind::NotFound));
     assert_eq!(load_wasm_sidecar_manifest(&via_sym).unwrap().unwrap().1.name, "sidecar-plugin");
     assert!(matches!(load_wasm_sidecar_manifest(&via_dotdot), Err(WasmHostError::InvalidManifest(_))));
-    assert!(matches!(compile_file(&unconf, in_link, CompileOptions::default()).await, Err(WasmHostError::Io { .. } | WasmHostError::CapabilityDenied(_))));
+    let in_link_err = compile_file(&unconf, in_link, CompileOptions::default()).await.err().unwrap();
+    assert!(matches!(in_link_err, WasmHostError::Io { ref source, .. } if source.kind() != std::io::ErrorKind::NotFound) || matches!(in_link_err, WasmHostError::CapabilityDenied(_)));
     let sym_sc_wasm = real_sub.join("sym-sc.wasm");
     std::fs::write(&sym_sc_wasm, &wasm).unwrap();
     symlink(&sidecar_path, real_sub.join("sym-sc.wasm.postcard")).unwrap();
@@ -834,14 +837,24 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
     std::fs::write(keys_dir.join("k1.trust.postcard"), &key_bytes).unwrap();
     assert!(cordis_package_wasm::load_trust_store_from_path(&single_key).unwrap().get(&kp.public_key().key_id()).is_some());
     assert!(cordis_package_wasm::load_trust_store_from_path(&keys_dir).unwrap().get(&kp.public_key().key_id()).is_some());
-    assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&sym_parent.join("trusted.trust.postcard")), Err(IntegrityError::Io { .. })));
-    assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&sym_parent.join("keys")), Err(IntegrityError::Io { .. })));
+    let assert_symlink_or_dir_rejection = |res: Result<TrustStore, IntegrityError>| match res {
+      Err(IntegrityError::Io { message, .. }) => {
+        let lower = message.to_ascii_lowercase();
+        assert!(
+          !lower.contains("no such file") && !lower.contains("not found") && (lower.contains("symlink") || lower.contains("regular file") || lower.contains("directory") || lower.contains("loop")),
+          "expected symlink/directory rejection message, got: {message}"
+        );
+      }
+      other => panic!("expected IntegrityError::Io symlink/directory rejection, got: {other:?}"),
+    };
+    assert_symlink_or_dir_rejection(cordis_package_wasm::load_trust_store_from_path(&sym_parent.join("trusted.trust.postcard")));
+    assert_symlink_or_dir_rejection(cordis_package_wasm::load_trust_store_from_path(&sym_parent.join("keys")));
     let sym_keys = base.join("sym-keys");
     symlink(&keys_dir, &sym_keys).unwrap();
-    assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&sym_keys), Err(IntegrityError::Io { .. })));
-    assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&std::path::PathBuf::from(format!("{}/", sym_keys.display()))), Err(IntegrityError::Io { .. })));
+    assert_symlink_or_dir_rejection(cordis_package_wasm::load_trust_store_from_path(&sym_keys));
+    assert_symlink_or_dir_rejection(cordis_package_wasm::load_trust_store_from_path(&std::path::PathBuf::from(format!("{}/", sym_keys.display()))));
     symlink(&single_key, keys_dir.join("evil.trust.postcard")).unwrap();
-    assert!(matches!(cordis_package_wasm::load_trust_store_from_path(&keys_dir), Err(IntegrityError::Io { .. })));
+    assert_symlink_or_dir_rejection(cordis_package_wasm::load_trust_store_from_path(&keys_dir));
   }
   for empty in ["", "   ", "\t\n"] {
     assert!(matches!(validate_fs_root(empty), Err(WasmHostError::InvalidManifest(_))));
@@ -2536,7 +2549,7 @@ async fn loader_mode_and_manifest_mode_enforce_allowed_inject_ceiling_and_per_pl
   assert_failed_contains(f_m.settle().await, &["capability denied", "denied_svc"]);
 
   // 4. PerPlugin ceiling policy enforces allowed_inject per plugin in both Loader and Manifest modes.
-  let ceilings = std::collections::HashMap::from([("trusted-a".to_owned(), WasmCapabilitySet::default().with_allowed_inject(["allowed_svc"]))]);
+  let ceilings = HashMap::from([("trusted-a".to_owned(), WasmCapabilitySet::default().with_allowed_inject(["allowed_svc"]))]);
   let per_plugin_l = default_loader().with_capability_ceiling(WasmCapabilityCeilingPolicy::PerPlugin { default: WasmCapabilitySet::default(), ceilings: Arc::new(ceilings) });
 
   // Loader mode: trusted-a allowed, other-b denied.

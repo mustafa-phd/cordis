@@ -309,7 +309,7 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
   }
   match (env.body.manifest_digest, expected.manifest_digest) {
     (Some(expected_md), Some(actual_md)) if expected_md == actual_md => {}
-    (Some(_), Some(_)) | (None, Some(_)) => {
+    (Some(_) | None, Some(_)) => {
       return Err(WasmHostError::IntegrityMismatch {
         plugin_name: expected.name.or(expected.manifest_name).unwrap_or("<unknown>").to_owned(),
         reason: "signature envelope manifest_digest does not match canonical manifest".into(),
@@ -408,7 +408,6 @@ pub fn load_trust_store_from_path(path: &Path) -> Result<TrustStore, IntegrityEr
     PathTarget::File(file) => {
       read_bounded_trust_file(file, || path.to_path_buf(), TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, &mut scratch)?;
       merge_trust_bytes(&mut store, path.file_name().and_then(|n| n.to_str()), &scratch)?;
-      Ok(store)
     }
     PathTarget::Dir(dir) => {
       let mut names = Vec::new();
@@ -438,7 +437,7 @@ pub fn load_trust_store_from_path(path: &Path) -> Result<TrustStore, IntegrityEr
         read_bounded_trust_file(file, || path.join(&name), TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, &mut scratch)?;
         merge_trust_bytes(&mut store, name.to_str(), &scratch)?;
       }
-      Ok(store)
     }
   }
+  Ok(store)
 }

@@ -1302,10 +1302,13 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   assert_eq!(rpc_call::<_, KvDeleteManyResponse>(&svc, &host, "delete_many", &KvDeleteManyRequest { store: "s".into(), keys: vec!["m1".into(), "missing".into()] }).await.unwrap().deleted, 1);
   assert!(rpc_call::<_, KvDeleteResponse>(&svc, &host, "delete", &KvDeleteRequest { store: "s".into(), key: "a".into() }).await.unwrap().deleted);
   let env_svc = env_rpc_service_with_keys(HashSet::new(), |_| None);
-  assert!(env_svc.call_with_context(&denied, "list_keys", Vec::new()).await.is_ok());
+  let env_keys: cordis_package_wasm::wire::services::env::EnvListResponse = cordis_package_wasm::decode_postcard(&env_svc.call_with_context(&denied, "list_keys", Vec::new()).await.unwrap()).unwrap();
+  assert!(env_keys.keys.is_empty(), "denied env.list_keys must return empty key list, got: {:?}", env_keys.keys);
   assert!(env_svc.call_with_context(&denied, "list_keys", vec![0x01]).await.unwrap_err().contains("trailing"));
   let var_svc = variables_rpc_service(VariablesStore::new());
-  assert!(var_svc.call_with_context(&denied, "list_keys", Vec::new()).await.is_ok());
+  let var_keys: cordis_package_wasm::wire::services::variables::VariableListKeysResponse =
+    cordis_package_wasm::decode_postcard(&var_svc.call_with_context(&denied, "list_keys", Vec::new()).await.unwrap()).unwrap();
+  assert!(var_keys.keys.is_empty(), "denied variables.list_keys must return empty key list, got: {:?}", var_keys.keys);
   assert!(var_svc.call_with_context(&denied, "list_keys", vec![0x01]).await.unwrap_err().contains("trailing"));
   let (env_allow, var_store) = (env_rpc_service_with_keys(["A".to_owned(), "".to_owned()].into_iter().collect(), |_| Some("v".to_owned())), VariablesStore::new());
   var_store.set("A", "v");
