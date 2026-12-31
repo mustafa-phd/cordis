@@ -82,7 +82,8 @@ fn run_linux_inotify_reader(
   fd: &OwnedFd, wake_fd: &OwnedFd, wd_to_path: &RwLock<WdMap>, tx: &mpsc::SyncSender<HubMsg>, overflow_flag: &AtomicBool, overflow_state: &Mutex<OverflowState>, shutdown: &AtomicBool,
 ) {
   let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
-  let mut pending_renames: VecDeque<(u32, PathBuf)> = VecDeque::new();
+  let mut pending_renames: VecDeque<(u32, PathBuf, bool)> = VecDeque::new();
+  let mut paired_dirs_in_batch: Vec<PathBuf> = Vec::new();
   'outer: while !shutdown.load(Ordering::Acquire) {
     let mut reader = inotify::Reader::new(fd, &mut buf);
     loop {
@@ -92,7 +93,16 @@ fn run_linux_inotify_reader(
       let ev = match reader.next() {
         Ok(ev) => ev,
         Err(Errno::INTR) => continue,
-        Err(Errno::AGAIN) => break,
+        Err(Errno::AGAIN) => {
+          paired_dirs_in_batch.clear();
+          for (_, from_path, emitted) in &mut pending_renames {
+            if !*emitted {
+              *emitted = true;
+              send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Ok(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(from_path.clone())));
+            }
+          }
+          break;
+        }
         Err(e) => {
           if !shutdown.load(Ordering::Acquire) {
             send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Err(errno_to_notify(e, None)));
@@ -134,25 +144,32 @@ fn run_linux_inotify_reader(
       if rem.contains(ReadFlags::MOVED_FROM) {
         rem.remove(ReadFlags::MOVED_FROM | ReadFlags::MOVED_TO);
         let cookie = ev.cookie();
-        if cookie != 0
-          && let Some(p) = take_path(true)
-        {
-          if let Some(pos) = pending_renames.iter().position(|(c, _)| *c == cookie) {
-            pending_renames.remove(pos);
-          } else if pending_renames.len() >= MAX_PENDING_RENAMES {
-            pending_renames.pop_front();
+        if cookie != 0 {
+          if let Some(p) = take_path(!rem.is_empty()) {
+            let evicted = if let Some(pos) = pending_renames.iter().position(|(c, _, _)| *c == cookie) {
+              pending_renames.remove(pos)
+            } else if pending_renames.len() >= MAX_PENDING_RENAMES {
+              pending_renames.pop_front()
+            } else {
+              None
+            };
+            if let Some((_, old_p, false)) = evicted {
+              emit(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(old_p));
+            }
+            pending_renames.push_back((cookie, p, false));
           }
-          pending_renames.push_back((cookie, p));
-        }
-        if let Some(p) = take_path(!rem.is_empty()) {
+        } else if let Some(p) = take_path(!rem.is_empty()) {
           emit(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(p));
         }
       } else if rem.contains(ReadFlags::MOVED_TO) {
         rem.remove(ReadFlags::MOVED_TO);
         let cookie = ev.cookie();
-        let paired = (cookie != 0).then(|| pending_renames.iter().position(|(c, _)| *c == cookie).and_then(|pos| pending_renames.remove(pos))).flatten();
-        if let Some((_, from_path)) = paired {
+        let paired = (cookie != 0).then(|| pending_renames.iter().position(|(c, _, _)| *c == cookie).and_then(|pos| pending_renames.remove(pos))).flatten();
+        if let Some((_, from_path, _)) = paired {
           if let Some(p) = take_path(!rem.is_empty()) {
+            if is_dir {
+              paired_dirs_in_batch.push(from_path.clone());
+            }
             emit(Event::new(EventKind::Modify(MK::Name(RM::Both))).add_path(from_path).add_path(p));
           }
         } else if let Some(p) = take_path(!rem.is_empty()) {
@@ -161,8 +178,10 @@ fn run_linux_inotify_reader(
       }
       if rem.contains(ReadFlags::MOVE_SELF) {
         rem.remove(ReadFlags::MOVE_SELF);
-        if let Some(p) = take_path(!rem.is_empty()) {
-          emit(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(p));
+        if let Some(p) = take_path(!rem.is_empty())
+          && !paired_dirs_in_batch.iter().any(|d| d == &p)
+        {
+          emit(Event::new(EventKind::Remove(RK::Folder)).add_path(p));
         }
       }
       if rem.contains(ReadFlags::CREATE) {

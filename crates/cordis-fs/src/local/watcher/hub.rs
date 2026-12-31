@@ -182,13 +182,13 @@ impl HubWorker {
   }
 
   fn emit_any_global(&mut self) {
-    self.broadcast_all(|w| w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any }));
+    self.broadcast_all(|w| w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any, from_url: None }));
   }
 
   fn emit_any_paths<'a>(&mut self, items: impl IntoIterator<Item = (&'a Path, usize)>) {
     let (mut seen, mut dead) = (FastHashSet::default(), Vec::new());
     for (p, depth) in items {
-      self.visit_matching_path(p, depth, &mut seen, &mut dead, |w| w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any }));
+      self.visit_matching_path(p, depth, &mut seen, &mut dead, |w| w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any, from_url: None }));
     }
     self.prune_dead(dead);
   }
@@ -266,7 +266,7 @@ impl HubWorker {
       let msg = format!("inotify watch limit reached while watching {}", p.display());
       self.visit_matching_path(p, 0, &mut seen, &mut dead, |w| {
         w.emit_error(fserr(FsErrorCode::Busy, w.url(), msg.clone()));
-        w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
+        w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any, from_url: None });
       });
     }
     self.prune_dead(dead);
@@ -305,36 +305,73 @@ impl HubWorker {
         self.canon_dirs.remove_subtree(p);
       }
     }
-    let both_dst = matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both))).then(|| ev.paths.get(1).cloned()).flatten();
-    let ctx = DispatchCtx { kind: ev.kind, both_dst: both_dst.as_deref(), batch_gen: self.batch_gen, now, shutdown: &self.shutdown };
+    let ctx = DispatchCtx { kind: ev.kind, batch_gen: self.batch_gen, now, shutdown: &self.shutdown };
     let (mut dead, mut new_dues, mut new_seeds) = (Vec::new(), Vec::new(), Vec::new());
-    for (idx, p) in ev.paths.iter().enumerate() {
-      let mut cur: Option<&Path> = Some(p.as_path());
-      let mut depth = 0usize;
-      while let Some(anc) = cur {
-        if let Some(bucket) = self.by_root.get_mut(anc) {
-          let slices: [&mut [Subscriber]; 2] = if depth <= 1 { [&mut bucket.direct, &mut bucket.recursive] } else { [&mut [], &mut bucket.recursive] };
-          for slice in slices {
-            for sub in slice {
-              if self.shutdown.load(Ordering::Acquire) {
-                return;
-              }
-              match sub.handle_path(p, idx, &ctx, &mut self.canon_dirs) {
-                Ok((due, needs_seed)) => {
-                  if let Some(d) = due {
-                    new_dues.push((d, sub.id));
-                  }
-                  if needs_seed {
-                    new_seeds.push(sub.id);
-                  }
+    if matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)))
+      && let [src, dst, ..] = ev.paths.as_slice()
+    {
+      let mut seen = FastHashSet::default();
+      for p in [src.as_path(), dst.as_path()] {
+        let mut cur: Option<&Path> = Some(p);
+        let mut depth = 0usize;
+        while let Some(anc) = cur {
+          if let Some(bucket) = self.by_root.get_mut(anc) {
+            let slices: [&mut [Subscriber]; 2] = if depth <= 1 { [&mut bucket.direct, &mut bucket.recursive] } else { [&mut [], &mut bucket.recursive] };
+            for slice in slices {
+              for sub in slice {
+                if self.shutdown.load(Ordering::Acquire) {
+                  return;
                 }
-                Err(()) => dead.push(sub.id),
+                if !seen.insert(sub.id) {
+                  continue;
+                }
+                match sub.handle_rename(src, dst, &ctx, &mut self.canon_dirs) {
+                  Ok((due, needs_seed)) => {
+                    if let Some(d) = due {
+                      new_dues.push((d, sub.id));
+                    }
+                    if needs_seed {
+                      new_seeds.push(sub.id);
+                    }
+                  }
+                  Err(()) => dead.push(sub.id),
+                }
               }
             }
           }
+          cur = anc.parent();
+          depth += 1;
         }
-        cur = anc.parent();
-        depth += 1;
+      }
+    } else {
+      for p in &ev.paths {
+        let mut cur: Option<&Path> = Some(p.as_path());
+        let mut depth = 0usize;
+        while let Some(anc) = cur {
+          if let Some(bucket) = self.by_root.get_mut(anc) {
+            let slices: [&mut [Subscriber]; 2] = if depth <= 1 { [&mut bucket.direct, &mut bucket.recursive] } else { [&mut [], &mut bucket.recursive] };
+            for slice in slices {
+              for sub in slice {
+                if self.shutdown.load(Ordering::Acquire) {
+                  return;
+                }
+                match sub.handle_path(p, &ctx, &mut self.canon_dirs) {
+                  Ok((due, needs_seed)) => {
+                    if let Some(d) = due {
+                      new_dues.push((d, sub.id));
+                    }
+                    if needs_seed {
+                      new_seeds.push(sub.id);
+                    }
+                  }
+                  Err(()) => dead.push(sub.id),
+                }
+              }
+            }
+          }
+          cur = anc.parent();
+          depth += 1;
+        }
       }
     }
     for (due, id) in new_dues {

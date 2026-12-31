@@ -35,7 +35,7 @@ impl WasmHmr {
     }
   }
   fn is_dir_recovery_kind(kind: cordis_fs::WatchEventKind) -> bool {
-    matches!(kind, cordis_fs::WatchEventKind::CreateDir | cordis_fs::WatchEventKind::RemoveDir | cordis_fs::WatchEventKind::Any)
+    matches!(kind, cordis_fs::WatchEventKind::CreateDir | cordis_fs::WatchEventKind::RemoveDir | cordis_fs::WatchEventKind::RenameDir | cordis_fs::WatchEventKind::Any)
   }
   fn strip_template_root<'a>(cp: &'a Path, root_dir: Option<&Path>, watcher_roots: &[(Arc<Path>, Arc<Path>)]) -> Option<&'a Path> {
     root_dir.map_or_else(|| watcher_roots.iter().find_map(|(_, c)| cp.strip_prefix(c.as_ref()).ok()), |cr| cp.strip_prefix(cr).ok())

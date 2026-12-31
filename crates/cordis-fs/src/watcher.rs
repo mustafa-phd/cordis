@@ -25,13 +25,15 @@ pub enum WatchEventKind {
   Create,
   Modify,
   Remove,
+  Rename,
   Any,
   CreateDir,
   RemoveDir,
+  RenameDir,
 }
 impl WatchEventKind {
   pub const fn is_dir(self) -> bool {
-    matches!(self, Self::CreateDir | Self::RemoveDir)
+    matches!(self, Self::CreateDir | Self::RemoveDir | Self::RenameDir)
   }
   pub const fn is_file(self) -> bool {
     !self.is_dir()
@@ -41,6 +43,8 @@ impl WatchEventKind {
 pub struct WatchEvent {
   pub url: Url,
   pub kind: WatchEventKind,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub from_url: Option<Url>,
 }
 impl WatchEvent {
   pub const fn is_dir(&self) -> bool {
@@ -202,7 +206,8 @@ impl Watcher {
     }
   }
   pub fn emit_event(&self, ev: WatchEvent) {
-    if (ev.url.as_str() != self.url.as_str() && is_temporary_file(ev.url.path().rsplit('/').next().unwrap_or(""))) || self.policy.as_ref().is_some_and(|p| !p.permits(&ev.url, FsPermissionSet::WATCH))
+    if (ev.url.as_str() != self.url.as_str() && is_temporary_file(ev.url.path().rsplit('/').next().unwrap_or("")))
+      || self.policy.as_ref().is_some_and(|p| !p.permits(&ev.url, FsPermissionSet::WATCH) || ev.from_url.as_ref().is_some_and(|from| !p.permits(from, FsPermissionSet::WATCH)))
     {
       return;
     }

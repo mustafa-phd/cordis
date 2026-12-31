@@ -116,14 +116,18 @@ impl TemplateWatcher {
     let unsub = watcher.on_event(move |ev: WatchEvent| {
       let path = url_to_normalized_path(ev.url.to_file_path(), ev.url.path());
       let is_tpl = is_template_path(&path);
-      if !is_tpl && matches!(ev.kind, WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Remove) {
+      let from_path = ev.from_url.as_ref().map(|u| url_to_normalized_path(u.to_file_path(), u.path()));
+      let from_is_tpl = from_path.as_deref().is_some_and(is_template_path);
+      if (!is_tpl && matches!(ev.kind, WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Remove)) || (ev.kind == WatchEventKind::Rename && !is_tpl && !from_is_tpl) {
         return;
       }
       let (canon, prev_canon) = if is_file {
         let (cur, prev, needs_refresh, is_miss_refresh) = {
           let state = lock::read(&canon_root);
-          let is_root_or_ancestor = (!path.as_os_str().is_empty() && raw_root.starts_with(&path)) || state.cur.as_deref() == Some(path.as_path()) || state.prev.as_deref() == Some(path.as_path());
-          let in_known_root = path.starts_with(&raw_root) || state.cur.as_deref().is_some_and(|c| path.starts_with(c));
+          let is_root_anc = |p: &Path| (!p.as_os_str().is_empty() && raw_root.starts_with(p)) || state.cur.as_deref() == Some(p) || state.prev.as_deref() == Some(p);
+          let is_root_or_ancestor = is_root_anc(&path) || from_path.as_deref().is_some_and(is_root_anc);
+          let in_known = |p: &Path| p.starts_with(&raw_root) || state.cur.as_deref().is_some_and(|c| p.starts_with(c));
+          let in_known_root = in_known(&path) && from_path.as_deref().is_none_or(in_known);
           let is_miss_refresh =
             state.initialized && !is_root_or_ancestor && !in_known_root && state.cur.is_some() && state.last_miss_refresh.is_none_or(|last| last.elapsed() >= CANON_MISS_REFRESH_COOLDOWN);
           let needs_refresh = !state.initialized || is_root_or_ancestor || is_miss_refresh;
@@ -150,19 +154,27 @@ impl TemplateWatcher {
         (None, None)
       };
       let (canon_ref, prev_ref) = (canon.as_deref(), prev_canon.as_deref().filter(|p| Some(*p) != canon.as_deref()));
-      let is_root = path == raw_root || canon_ref == Some(path.as_path()) || prev_ref == Some(path.as_path());
-      let rel_path = canon_ref
-        .and_then(|c| path.strip_prefix(c).ok())
-        .or_else(|| path.strip_prefix(&raw_root).ok())
-        .or_else(|| prev_ref.and_then(|p| path.strip_prefix(p).ok()))
-        .map(normalize_path)
-        .filter(|p| !p.as_os_str().is_empty());
-      if root_confined && !is_root && rel_path.is_none() {
+      let resolve_keys = |p: &Path| {
+        let is_root = p == raw_root || canon_ref == Some(p) || prev_ref == Some(p);
+        let rel_path = canon_ref
+          .and_then(|c| p.strip_prefix(c).ok())
+          .or_else(|| p.strip_prefix(&raw_root).ok())
+          .or_else(|| prev_ref.and_then(|pr| p.strip_prefix(pr).ok()))
+          .map(normalize_path)
+          .filter(|rp| !rp.as_os_str().is_empty());
+        let alt_raw = rel_path.as_deref().filter(|_| !p.starts_with(&raw_root)).map(|rp| normalize_path(&raw_root.join(rp)));
+        let alt_canon = canon_ref.zip(rel_path.as_deref()).filter(|(c, _)| !p.starts_with(c)).map(|(c, rp)| normalize_path(&c.join(rp)));
+        (is_root, rel_path, alt_raw, alt_canon)
+      };
+      let (is_root, rel_path, alt_raw, alt_canon) = resolve_keys(&path);
+      let dst_in_root = !root_confined || is_root || rel_path.is_some();
+      let from_resolved = from_path.as_deref().map(resolve_keys);
+      let from_in_root = from_resolved.as_ref().is_some_and(|(fr, rel, _, _)| !root_confined || *fr || rel.is_some());
+      if !dst_in_root && !from_in_root {
         return;
       }
-      let alt_raw = rel_path.as_deref().filter(|_| !path.starts_with(&raw_root)).map(|rp| normalize_path(&raw_root.join(rp)));
-      let alt_canon = canon_ref.zip(rel_path.as_deref()).filter(|(c, _)| !path.starts_with(c)).map(|(c, rp)| normalize_path(&c.join(rp)));
       let (keys, root_keys) = ([Some(path.as_path()), alt_raw.as_deref(), alt_canon.as_deref(), rel_path.as_deref()], [Some(raw_root.as_path()), canon_ref, prev_ref]);
+      let from_keys = from_path.as_deref().zip(from_resolved.as_ref()).map(|(fp, (_, rel, ar, ac))| [Some(fp), ar.as_deref(), ac.as_deref(), rel.as_deref()]);
       let inv = match ev.kind {
         WatchEventKind::RemoveDir | WatchEventKind::Any | WatchEventKind::CreateDir if is_root => {
           if ev.kind == WatchEventKind::RemoveDir || evict_on_modify {
@@ -172,6 +184,49 @@ impl TemplateWatcher {
           }
         }
         WatchEventKind::RemoveDir => TemplateCache::apply_watch_evict(&cache, WatchEvict::Dir { prefixes: &keys, include_relative: false, check_first: false, non_empty: false }),
+        WatchEventKind::RenameDir => {
+          let mut evicted = Vec::new();
+          if from_in_root && let Some(ref fkeys) = from_keys {
+            let from_is_root = from_resolved.as_ref().is_some_and(|(fr, _, _, _)| *fr);
+            let evict = if from_is_root {
+              WatchEvict::Dir { prefixes: &root_keys, include_relative: true, check_first: false, non_empty: false }
+            } else {
+              WatchEvict::Dir { prefixes: fkeys, include_relative: false, check_first: false, non_empty: false }
+            };
+            if let Some(ids) = TemplateCache::apply_watch_evict(&cache, evict) {
+              evicted.extend(ids);
+            }
+          }
+          if dst_in_root && evict_on_modify {
+            let evict = if is_root {
+              WatchEvict::Dir { prefixes: &root_keys, include_relative: true, check_first: false, non_empty: false }
+            } else {
+              WatchEvict::Dir { prefixes: &keys, include_relative: false, check_first: true, non_empty: false }
+            };
+            if let Some(ids) = TemplateCache::apply_watch_evict(&cache, evict) {
+              evicted.extend(ids);
+            }
+          }
+          Some(evicted)
+        }
+        WatchEventKind::Rename => {
+          let mut evicted = Vec::new();
+          if from_in_root
+            && from_is_tpl
+            && let Some(ref fkeys) = from_keys
+            && let Some(ids) = TemplateCache::apply_watch_evict(&cache, WatchEvict::Paths(fkeys))
+          {
+            evicted.extend(ids);
+          }
+          if dst_in_root
+            && is_tpl
+            && evict_on_modify
+            && let Some(ids) = TemplateCache::apply_watch_evict(&cache, WatchEvict::Paths(&keys))
+          {
+            evicted.extend(ids);
+          }
+          Some(evicted)
+        }
         WatchEventKind::Any if is_tpl => Some(if evict_on_modify {
           TemplateCache::apply_watch_evict(&cache, WatchEvict::Dir { prefixes: &keys, include_relative: false, check_first: true, non_empty: false }).unwrap_or_default()
         } else {
@@ -193,7 +248,8 @@ impl TemplateWatcher {
         }
         _ => None,
       };
-      inv.zip(on_inv.as_ref()).into_iter().for_each(|(invalidated, l)| l(TemplateWatchInvalidation { path: path.clone(), kind: ev.kind, invalidated }));
+      let inv_path = if (!dst_in_root && from_in_root) || (ev.kind == WatchEventKind::Rename && !is_tpl && from_is_tpl) { from_path.unwrap_or(path) } else { path };
+      inv.zip(on_inv.as_ref()).into_iter().for_each(|(invalidated, l)| l(TemplateWatchInvalidation { path: inv_path.clone(), kind: ev.kind, invalidated }));
     });
     Self { watcher, unsub: Mutex::new(Some(unsub)), owns_watcher }
   }

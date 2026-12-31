@@ -128,8 +128,10 @@ pub fn merge_event_kind(prev: WatchEventKind, next: WatchEventKind) -> WatchEven
   match (prev, next) {
     (_, K::Remove) => K::Remove,
     (_, K::RemoveDir) => K::RemoveDir,
+    (_, K::RenameDir) => K::RenameDir,
+    (_, K::Rename) => K::Rename,
     (_, K::CreateDir) => K::CreateDir,
-    (K::Remove | K::RemoveDir | K::CreateDir, K::Modify | K::Any) => prev,
+    (K::Remove | K::RemoveDir | K::CreateDir | K::Rename | K::RenameDir, K::Modify | K::Any) => prev,
     (_, K::Create) | (K::Create, K::Modify | K::Any) => K::Create,
     (K::Any, o) => o,
     (_, K::Modify | K::Any) => K::Modify,
@@ -146,8 +148,10 @@ fn notify_err_code(kind: &notify::ErrorKind) -> FsErrorCode {
 fn notify_err(err: notify::Error, url: &Url) -> FsError {
   fserr(notify_err_code(&err.kind), url, err.to_string()).with_cause(err)
 }
-fn emit_one(w: &Watcher, p: &Path, kind: WatchEventKind) {
-  let _ = path_url(p, kind.is_dir()).or_else(|_| Url::from_file_path(p)).map(|url| w.emit_event(WatchEvent { url, kind }));
+fn emit_one(w: &Watcher, p: &Path, kind: WatchEventKind, from: Option<&Path>) {
+  let is_dir = kind.is_dir();
+  let from_url = from.and_then(|fp| path_url(fp, is_dir).or_else(|_| Url::from_file_path(fp)).ok());
+  let _ = path_url(p, is_dir).or_else(|_| Url::from_file_path(p)).map(|url| w.emit_event(WatchEvent { url, kind, from_url }));
 }
 fn stat_path(conf: Option<&ConfinedRoot>, path: &Path, url: &Url) -> (Option<(bool, bool, bool)>, bool) {
   let meta = conf.map_or_else(|| std::fs::symlink_metadata(path).ok().map(|m| (m.is_file(), m.is_dir(), m.file_type().is_symlink())), |cs| cs.symlink_meta(path, url));
@@ -288,26 +292,33 @@ impl CanonDirCache {
 
 #[derive(Default)]
 struct DebounceQueue {
-  pending: FastHashMap<PathBuf, (WatchEventKind, u64)>,
+  pending: FastHashMap<PathBuf, (WatchEventKind, Option<PathBuf>, u64)>,
   gq: GenQueue<(Instant, PathBuf, u64)>,
 }
 impl DebounceQueue {
-  fn push(&mut self, w: &Watcher, path: PathBuf, kind: WatchEventKind, now: Instant, debounce: Duration) {
+  fn push(&mut self, w: &Watcher, path: PathBuf, kind: WatchEventKind, from: Option<PathBuf>, now: Instant, debounce: Duration) {
+    if let Some(ref src) = from
+      && self.pending.get(src).is_some_and(|&(k, _, _)| matches!(k, WatchEventKind::Remove | WatchEventKind::RemoveDir))
+    {
+      self.pending.remove(src);
+    }
     if debounce.is_zero() || (self.pending.len() >= MAX_DEBOUNCE_PENDING && !self.pending.contains_key(&path)) {
-      return emit_one(w, &path, kind);
+      return emit_one(w, &path, kind, from.as_deref());
     }
     let seq = self.gq.next_seq();
-    if let Some((pk, pg)) = self.pending.get_mut(&path) {
-      (*pk, *pg) = (merge_event_kind(*pk, kind), seq);
+    if let Some((pk, pfrom, pg)) = self.pending.get_mut(&path) {
+      let merged = merge_event_kind(*pk, kind);
+      *pfrom = if matches!(merged, WatchEventKind::Rename | WatchEventKind::RenameDir) { from.or_else(|| pfrom.take()) } else { None };
+      (*pk, *pg) = (merged, seq);
     } else {
-      self.pending.insert(path.clone(), (kind, seq));
+      self.pending.insert(path.clone(), (kind, from, seq));
     }
     self.gq.queue.push_back((now + debounce, path, seq));
-    self.gq.maybe_compact(self.pending.len(), |(_, p, s)| self.pending.get(p).is_some_and(|&(_, cur)| cur == *s));
+    self.gq.maybe_compact(self.pending.len(), |(_, p, s)| self.pending.get(p).is_some_and(|&(_, _, cur)| cur == *s));
   }
   fn next_due(&mut self) -> Option<Instant> {
     while let Some(&(d, ref p, seq)) = self.gq.queue.front() {
-      if self.pending.get(p).is_some_and(|&(_, cur)| cur == seq) {
+      if self.pending.get(p).is_some_and(|&(_, _, cur)| cur == seq) {
         return Some(d);
       }
       self.gq.queue.pop_front();
@@ -317,10 +328,10 @@ impl DebounceQueue {
   fn flush_due(&mut self, w: &Watcher, now: Instant) {
     while self.gq.queue.front().is_some_and(|(due, _, _)| *due <= now) {
       let Some((_, p, seq)) = self.gq.queue.pop_front() else { break };
-      if self.pending.get(&p).is_some_and(|&(_, cur)| cur == seq)
-        && let Some((k, _)) = self.pending.remove(&p)
+      if self.pending.get(&p).is_some_and(|&(_, _, cur)| cur == seq)
+        && let Some((k, from, _)) = self.pending.remove(&p)
       {
-        emit_one(w, &p, k);
+        emit_one(w, &p, k, from.as_deref());
       }
     }
   }
@@ -355,7 +366,6 @@ impl Drop for Subscriber {
 }
 struct DispatchCtx<'a> {
   kind: EventKind,
-  both_dst: Option<&'a Path>,
   batch_gen: u64,
   now: Instant,
   shutdown: &'a AtomicBool,
@@ -427,37 +437,128 @@ impl Subscriber {
     }
     !self.pending_seed.is_empty()
   }
-  fn handle_path(&mut self, p: &Path, idx: usize, ctx: &DispatchCtx<'_>, canon_dirs: &mut CanonDirCache) -> Result<(Option<Instant>, bool), ()> {
-    let Some(w) = self.alive() else { return Err(()) };
-    if if self.is_file {
-      p.parent() != Some(self.root.as_path()) || self.target_file.as_deref() != p.file_name()
+  fn path_in_scope(&self, p: &Path) -> bool {
+    if self.is_file {
+      p.parent() == Some(self.root.as_path()) && self.target_file.as_deref() == p.file_name()
     } else {
-      p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file)
-        || !p.starts_with(&self.root)
-        || (!self.recursive && p != self.root && p.parent() != Some(self.root.as_path()))
-        || !self.filter_ok(p, None)
-    } {
-      return Ok((None, false));
+      !p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file)
+        && p.starts_with(&self.root)
+        && (self.recursive || p == self.root || p.parent() == Some(self.root.as_path()))
+        && self.filter_ok(p, None)
     }
+  }
+  fn refresh_conf(&mut self, w: &Watcher, batch_gen: u64) -> bool {
     if let Some(cs) = self.conf.as_mut() {
-      if self.last_refresh_gen != ctx.batch_gen {
-        self.last_refresh_gen = ctx.batch_gen;
+      if self.last_refresh_gen != batch_gen {
+        self.last_refresh_gen = batch_gen;
         self.last_refresh_ok = cs.refresh(w.url()).is_ok();
       }
-      if !self.last_refresh_ok {
-        return Ok((None, false));
+      return self.last_refresh_ok;
+    }
+    true
+  }
+  fn schedule_due(&mut self) -> Option<Instant> {
+    let d = self.deb.next_due()?;
+    if self.scheduled_due.is_none_or(|cur| d < cur) {
+      self.scheduled_due = Some(d);
+      Some(d)
+    } else {
+      None
+    }
+  }
+  fn handle_rename(&mut self, src: &Path, dst: &Path, ctx: &DispatchCtx<'_>, canon_dirs: &mut CanonDirCache) -> Result<(Option<Instant>, bool), ()> {
+    let Some(w) = self.alive() else { return Err(()) };
+    let (src_in_scope, dst_in_scope) = (self.path_in_scope(src), self.path_in_scope(dst));
+    if !src_in_scope && !dst_in_scope {
+      return Ok((None, false));
+    }
+    if !self.refresh_conf(&w, ctx.batch_gen) {
+      return Ok((None, false));
+    }
+    let (dst_meta, dst_is_dir) = if dst_in_scope || (!self.is_file && !self.known_dirs.entries.contains_key(src)) { stat_path(self.conf.as_ref(), dst, w.url()) } else { (None, false) };
+    let was_dir = (!self.is_file && src == self.root) || self.known_dirs.entries.contains_key(src) || dst_is_dir || self.deb.pending.get(src).is_some_and(|&(k, _, _)| k == WatchEventKind::RemoveDir);
+    let is_dir = dst_is_dir || was_dir;
+    let pol = w.policy().map(Arc::as_ref);
+    let src_cp = if src_in_scope {
+      match &self.conf {
+        Some(cs) => cs.resolve_path_buf(src, w.url(), true).ok(),
+        None => pol.is_some().then(|| canon_dirs.resolve_unconfined(src, is_dir, false)),
       }
+    } else {
+      None
+    };
+    let src_perm_ok = pol.is_none_or(|po| path_url(src_cp.as_deref().unwrap_or(src), is_dir).is_ok_and(|u| po.permits(&u, FsPermissionSet::WATCH)));
+    let src_allowed = src_in_scope && (self.conf.is_none() || src_cp.is_some()) && src_perm_ok && self.filter_ok(src, Some(is_dir));
+
+    let dst_non_regular = dst_meta.is_some_and(|(f, d, s)| !f && !d && !s);
+    let dst_cp = if dst_in_scope && !dst_non_regular {
+      match &self.conf {
+        Some(cs) => cs.resolve_path_buf(dst, w.url(), true).ok(),
+        None => pol.is_some().then(|| canon_dirs.resolve_unconfined(dst, dst_is_dir, dst_meta.is_some_and(|(_, _, s)| s))),
+      }
+    } else {
+      None
+    };
+    let dst_perm_ok = pol.is_none_or(|po| path_url(dst_cp.as_deref().unwrap_or(dst), is_dir).is_ok_and(|u| po.permits(&u, FsPermissionSet::WATCH)));
+    let dst_allowed = dst_in_scope && !dst_non_regular && (self.conf.is_none() || dst_cp.is_some()) && dst_perm_ok && self.filter_ok(dst, Some(is_dir));
+
+    let mut needs_seed = false;
+    if !self.is_file {
+      if is_dir {
+        let removed = if src_in_scope { self.known_dirs.remove_subtree(src) } else { Vec::new() };
+        if dst_in_scope && dst_is_dir && (self.conf.is_none() || dst_cp.is_some()) && dst_perm_ok {
+          let is_new = self.known_dirs.insert(dst.to_path_buf());
+          if self.recursive {
+            for old in removed {
+              if let Some(np) = old.strip_prefix(src).ok().filter(|r| !r.as_os_str().is_empty()).map(|rel| dst.join(rel)).filter(|np| self.filter_ok(np, None)) {
+                self.known_dirs.insert(np);
+              }
+            }
+            if is_new && self.seed_dir(&w, dst, ctx.shutdown) {
+              needs_seed = true;
+            }
+          }
+        }
+      } else {
+        if src_in_scope {
+          let _ = self.known_dirs.remove_subtree(src);
+        }
+        if dst_in_scope && dst_meta.is_some() {
+          let _ = self.known_dirs.remove_subtree(dst);
+        }
+      }
+    }
+
+    match (src_allowed, dst_allowed) {
+      (true, true) => {
+        let kind = if is_dir { WatchEventKind::RenameDir } else { WatchEventKind::Rename };
+        self.deb.push(&w, dst.to_path_buf(), kind, Some(src.to_path_buf()), ctx.now, self.debounce);
+      }
+      (true, false) => {
+        let kind = if is_dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove };
+        self.deb.push(&w, src.to_path_buf(), kind, None, ctx.now, self.debounce);
+      }
+      (false, true) => {
+        if let Some(k) = classify_event_kind(&ctx.kind, dst_meta.is_some(), dst_is_dir, was_dir) {
+          self.deb.push(&w, dst.to_path_buf(), k, None, ctx.now, self.debounce);
+        }
+      }
+      (false, false) => {}
+    }
+    Ok((self.schedule_due(), needs_seed))
+  }
+  fn handle_path(&mut self, p: &Path, ctx: &DispatchCtx<'_>, canon_dirs: &mut CanonDirCache) -> Result<(Option<Instant>, bool), ()> {
+    let Some(w) = self.alive() else { return Err(()) };
+    if !self.path_in_scope(p) || !self.refresh_conf(&w, ctx.batch_gen) {
+      return Ok((None, false));
     }
     let (meta, is_dir) = stat_path(self.conf.as_ref(), p, w.url());
     if meta.is_some_and(|(f, d, s)| !f && !d && !s) {
       return Ok((None, false));
     }
     let pol = w.policy().map(Arc::as_ref);
-    let is_both_src = idx == 0 && matches!(ctx.kind, EventKind::Modify(MK::Name(RM::Both)));
-    let both_dst_is_dir = is_both_src && ctx.both_dst.is_some_and(|dst| stat_path(self.conf.as_ref(), dst, w.url()).1);
-    let kind = if is_both_src { EventKind::Modify(MK::Name(RM::From)) } else { ctx.kind };
-    let was_dir = (!self.is_file && p == self.root) || self.known_dirs.entries.contains_key(p) || both_dst_is_dir || self.deb.pending.get(p).is_some_and(|&(k, _)| k == WatchEventKind::RemoveDir);
-    let classified = classify_event_kind(&kind, meta.is_some(), is_dir, was_dir);
+    let was_dir = (!self.is_file && p == self.root) || self.known_dirs.entries.contains_key(p) || self.deb.pending.get(p).is_some_and(|&(k, _, _)| k == WatchEventKind::RemoveDir);
+    let classified = classify_event_kind(&ctx.kind, meta.is_some(), is_dir, was_dir);
     let cp = match &self.conf {
       Some(cs) => cs.resolve_path_buf(p, w.url(), true).ok(),
       None => pol.is_some().then(|| canon_dirs.resolve_unconfined(p, is_dir, meta.is_some_and(|(_, _, s)| s))),
@@ -468,43 +569,19 @@ impl Subscriber {
     }
     let mut needs_seed = false;
     if !self.is_file {
-      match (is_both_src && both_dst_is_dir, is_dir) {
-        (true, _) => {
-          let removed = self.known_dirs.remove_subtree(p);
-          if let Some(dst) = ctx.both_dst.filter(|d| d.starts_with(&self.root) && (self.recursive || d.parent() == Some(self.root.as_path())) && self.filter_ok(d, None)) {
-            let is_new = self.known_dirs.insert(dst.to_path_buf());
-            if self.recursive {
-              for old in removed {
-                if let Some(np) = old.strip_prefix(p).ok().filter(|r| !r.as_os_str().is_empty()).map(|rel| dst.join(rel)).filter(|np| self.filter_ok(np, None)) {
-                  self.known_dirs.insert(np);
-                }
-              }
-              if is_new && self.seed_dir(&w, dst, ctx.shutdown) {
-                needs_seed = true;
-              }
-            }
-          }
+      if is_dir {
+        if self.known_dirs.insert(p.to_path_buf()) && self.recursive && self.seed_dir(&w, p, ctx.shutdown) {
+          needs_seed = true;
         }
-        (false, true) => {
-          if self.known_dirs.insert(p.to_path_buf()) && self.recursive && self.seed_dir(&w, p, ctx.shutdown) {
-            needs_seed = true;
-          }
-        }
-        (false, false) if classified == Some(WatchEventKind::RemoveDir) || meta.is_some() => _ = self.known_dirs.remove_subtree(p),
-        _ => {}
+      } else if classified == Some(WatchEventKind::RemoveDir) || meta.is_some() {
+        let _ = self.known_dirs.remove_subtree(p);
       }
     }
-    let mut next_due = None;
     if let Some(k) = classified.filter(|k| self.filter_ok(p, Some(is_dir || k.is_dir()))) {
-      self.deb.push(&w, p.to_path_buf(), k, ctx.now, self.debounce);
-      if let Some(d) = self.deb.next_due()
-        && self.scheduled_due.is_none_or(|cur| d < cur)
-      {
-        self.scheduled_due = Some(d);
-        next_due = Some(d);
-      }
+      self.deb.push(&w, p.to_path_buf(), k, None, ctx.now, self.debounce);
+      return Ok((self.schedule_due(), needs_seed));
     }
-    Ok((next_due, needs_seed))
+    Ok((None, needs_seed))
   }
 }
 
