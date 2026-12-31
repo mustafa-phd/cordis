@@ -2358,3 +2358,42 @@ fn fallback_csp_nonce_flag_tracks_start_tag_across_unquoted_quotes_and_control_f
   assert_eq!(render_to_string(&dbl_decoded, &props([("a", TemplateValue::Bool(false)), ("b", TemplateValue::Bool(false))]), &per_req_ctx).unwrap(), out_none);
   assert_eq!(render_to_string(&dbl_decoded, &props([("a", TemplateValue::Bool(true)), ("b", TemplateValue::Bool(false))]), &per_req_ctx).unwrap(), out_branch);
 }
+
+#[tokio::test]
+async fn quoted_close_tag_payloads_cannot_bypass_sanitization_or_csp_nonce() {
+  let nonce_opts = cordis_ssr::RenderOptions::default().with_nonce("csp-test-nonce");
+  let ctx = RenderContext::new().with_options(nonce_opts.clone());
+  let empty = HashMap::new();
+
+  // 1. Raw-text </script> with quoted `><!--` must not hide trailing HTML from event-handler stripping,
+  //    URL sanitization, or CSP nonce injection.
+  let raw_payload = concat!(r#"<script>1</script a="><!--">"#, r#"<img onerror=alert(1) src="javascript:alert(1)">"#, r#"<a href="javascript:alert(1)">x</a>"#, r#"<script>x()</script>"#,);
+  let raw_out = render_all_modes(&compile(raw_payload), &empty, &ctx).await;
+  assert!(!raw_out.contains("onerror"), "event handler bypassed sanitization: {raw_out}");
+  assert!(!raw_out.contains("javascript:"), "javascript: URL bypassed sanitization: {raw_out}");
+  assert!(raw_out.contains(r#"src="about:blank""#), "img src must be sanitized: {raw_out}");
+  assert!(raw_out.contains(r#"href="about:blank""#), "anchor href must be sanitized: {raw_out}");
+  assert_eq!(raw_out.matches(r#"nonce="csp-test-nonce""#).count(), 2, "both script tags must receive CSP nonce: {raw_out}");
+
+  // 2. Slotted HTML and slotted raw-text close tags with quoted `><!--` must not bypass sanitization or CSP nonce.
+  let slot_ctx = ctx_with_components([("Box", "<header><slot name=\"head\" /></header><main><slot /></main>")]).with_options(nonce_opts);
+  let slotted_html_payload = concat!(r#"<Box><div slot="head">hi</div a="><!--">"#, r#"<img onerror=alert(1)><a href="javascript:alert(1)">x</a><script>x()</script></Box>"#,);
+  let slotted_html_out = render_all_modes(&compile(slotted_html_payload), &empty, &slot_ctx).await;
+  assert!(!slotted_html_out.contains("onerror"), "slotted html payload bypassed event stripping: {slotted_html_out}");
+  assert!(!slotted_html_out.contains("javascript:"), "slotted html payload bypassed URL sanitization: {slotted_html_out}");
+  assert!(slotted_html_out.contains(r#"href="about:blank""#), "slotted html anchor href must be sanitized: {slotted_html_out}");
+  assert!(slotted_html_out.contains(r#"<script nonce="csp-test-nonce">x()</script>"#), "slotted html trailing script must receive CSP nonce: {slotted_html_out}");
+
+  let slotted_raw_payload = concat!(r#"<Box><script slot="head">1</script a="><!--">"#, r#"<img onerror=alert(1)><a href="javascript:alert(1)">x</a><script>x()</script></Box>"#,);
+  let slotted_raw_out = render_all_modes(&compile(slotted_raw_payload), &empty, &slot_ctx).await;
+  assert!(!slotted_raw_out.contains("onerror"), "slotted raw payload bypassed event stripping: {slotted_raw_out}");
+  assert!(!slotted_raw_out.contains("javascript:"), "slotted raw payload bypassed URL sanitization: {slotted_raw_out}");
+  assert!(slotted_raw_out.contains(r#"href="about:blank""#), "slotted raw anchor href must be sanitized: {slotted_raw_out}");
+  assert_eq!(slotted_raw_out.matches(r#"nonce="csp-test-nonce""#).count(), 2, "both slotted and trailing scripts must receive CSP nonce: {slotted_raw_out}");
+
+  // 3. Unclosed quoted close tags must fail to compile.
+  assert_parse_errs(&[
+    r#"<script>1</script a=">unclosed"#, "unclosed", r#"<style>a{}</style a='>unclosed"#, "unclosed", r#"<Card>hi</Card a=">unclosed"#, "missing `</Card>`",
+    r#"<Box><div slot="head">hi</div a=">unclosed</Box>"#, "missing `</div>`",
+  ]);
+}
