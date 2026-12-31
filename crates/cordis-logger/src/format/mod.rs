@@ -128,6 +128,21 @@ pub enum JsonLevelFormat {
   Uppercase,
 }
 
+const fn str_eq(a: &str, b: &str) -> bool {
+  let (ab, bb) = (a.as_bytes(), b.as_bytes());
+  if ab.len() != bb.len() {
+    return false;
+  }
+  let mut i = 0;
+  while i < ab.len() {
+    if ab[i] != bb[i] {
+      return false;
+    }
+    i += 1;
+  }
+  true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct JsonFormatOptions {
   pub sn_key: &'static str,
@@ -145,6 +160,15 @@ impl Default for JsonFormatOptions {
   }
 }
 impl JsonFormatOptions {
+  pub const RESERVED_METADATA_KEYS: [&'static str; 11] =
+    ["span_name", "spans", "trace_id", "span_id", "parent_span_id", "trace_flags", "tracestate", "code.file.path", "code.line.number", "thread.id", "thread.name"];
+  const RESERVED_METADATA_ERRORS: [&'static str; 11] = [
+    "JSON format key collides with reserved metadata key `span_name`", "JSON format key collides with reserved metadata key `spans`", "JSON format key collides with reserved metadata key `trace_id`",
+    "JSON format key collides with reserved metadata key `span_id`", "JSON format key collides with reserved metadata key `parent_span_id`",
+    "JSON format key collides with reserved metadata key `trace_flags`", "JSON format key collides with reserved metadata key `tracestate`",
+    "JSON format key collides with reserved metadata key `code.file.path`", "JSON format key collides with reserved metadata key `code.line.number`",
+    "JSON format key collides with reserved metadata key `thread.id`", "JSON format key collides with reserved metadata key `thread.name`",
+  ];
   pub const CORDIS: Self =
     Self { sn_key: "sn", timestamp_key: "ts", name_key: "name", type_key: "type", level_key: "level", args_key: "args", bindings_key: Some("bindings"), level_format: JsonLevelFormat::Numeric };
   pub const GCP: Self =
@@ -181,7 +205,39 @@ impl JsonFormatOptions {
     self.level_format = level_format;
     self
   }
+  pub const fn validate(&self) -> Result<(), &'static str> {
+    let bindings = match self.bindings_key {
+      Some(key) => key,
+      None => "",
+    };
+    let keys = [self.sn_key, self.timestamp_key, self.name_key, self.type_key, self.level_key, self.args_key, bindings];
+    let mut i = 0;
+    while i < keys.len() {
+      let key = keys[i];
+      if !key.is_empty() {
+        let mut r = 0;
+        while r < Self::RESERVED_METADATA_KEYS.len() {
+          if str_eq(key, Self::RESERVED_METADATA_KEYS[r]) {
+            return Err(Self::RESERVED_METADATA_ERRORS[r]);
+          }
+          r += 1;
+        }
+        let mut j = i + 1;
+        while j < keys.len() {
+          if !keys[j].is_empty() && str_eq(key, keys[j]) {
+            return Err("duplicate configured JSON format key");
+          }
+          j += 1;
+        }
+      }
+      i += 1;
+    }
+    Ok(())
+  }
 }
+
+const _: () = assert!(JsonFormatOptions::CORDIS.validate().is_ok());
+const _: () = assert!(JsonFormatOptions::GCP.validate().is_ok());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatOptions {
