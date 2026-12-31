@@ -3817,6 +3817,7 @@ fn c2sp_vkey_roundtrip_validation_and_trust_store_helpers() {
   assert!(matches!(store.export_c2sp_vkey(&unknown_id, C2spKeyType::Checkpoint), Err(IntegrityError::UntrustedKey(id)) if id == unknown_id));
 }
 
+#[cfg(all(feature = "ledger", feature = "pqc"))]
 #[test]
 fn trust_store_bound_signer_name_enforced_across_checkpoint_verification_paths() {
   let k_a = kp(194);
