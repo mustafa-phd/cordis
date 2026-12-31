@@ -144,7 +144,7 @@ fn witness_bootstrap_extensions_idempotent_recosign_and_end_to_end_verification(
     assert_eq!(verified.cosignatures().len(), 1);
     assert_eq!(verified.cosignatures()[0], *cosignature);
 
-    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: target_size, merkle_root: ledger.merkle_root() }));
+    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: target_size, merkle_root: ledger.merkle_root(), head_hash: ledger.head() }));
     prev_size = target_size;
   }
 
@@ -157,7 +157,7 @@ fn witness_bootstrap_extensions_idempotent_recosign_and_end_to_end_verification(
   };
   assert_eq!(cosignature.timestamp, 1_700_000_040);
   cosignature.verify(witness_kp.public_key(), &cp25).unwrap();
-  assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 25, merkle_root: ledger.merkle_root() }));
+  assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 25, merkle_root: ledger.merkle_root(), head_hash: ledger.head() }));
 
   // 4. Backward compatibility of stateless cosign APIs
   let stateless = WitnessCosignature::sign(witness_kp.secret_key(), WITNESS_NAME, 1_700_000_050, &cp0).unwrap();
@@ -179,7 +179,7 @@ fn witness_conflict_split_view_rollback_and_strict_status_order() {
   append_entries(&mut ledger, 0..6, "main");
   let (_, wire_init) = build_request_wire(&ledger, 0, &log_kp, ORIGIN_A, ORIGIN_A);
   assert_eq!(witness.handle_add_checkpoint_at(&wire_init, 100).unwrap().status_code(), 200);
-  let state_at_6 = WitnessOriginState { tree_size: 6, merkle_root: ledger.merkle_root() };
+  let state_at_6 = WitnessOriginState { tree_size: 6, merkle_root: ledger.merkle_root(), head_hash: ledger.head() };
 
   // 409 Conflict on stale old_size (0 instead of 6)
   append_entries(&mut ledger, 6..10, "main");
@@ -277,7 +277,7 @@ fn witness_concurrent_cas_race_returns_409_with_latest_known_size() {
   append_entries(&mut ledger, 0..4, "race");
   let (_, wire4) = build_request_wire(&ledger, 0, &log_kp, ORIGIN_A, ORIGIN_A);
   append_entries(&mut ledger, 4..9, "race");
-  let raced_state = WitnessOriginState { tree_size: 9, merkle_root: ledger.merkle_root() };
+  let raced_state = WitnessOriginState { tree_size: 9, merkle_root: ledger.merkle_root(), head_hash: ledger.head() };
 
   let store = Arc::new(RacingStore { inner: MemoryWitnessStore::new(), inject_race: AtomicBool::new(true), raced_state });
   let cfg = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp.public_key().clone()).unwrap();
@@ -320,6 +320,7 @@ fn posix_witness_store_persists_across_reopen_leaves_no_temps_and_rejects_symlin
   append_entries(&mut ledger, 0..5, "posix");
   let (_, wire5) = build_request_wire(&ledger, 0, &log_kp, ORIGIN_A, ORIGIN_A);
   let root5 = ledger.merkle_root();
+  let head5 = ledger.head();
 
   // First session: bootstrap 0 -> 5 and drop store + witness
   {
@@ -339,7 +340,7 @@ fn posix_witness_store_persists_across_reopen_leaves_no_temps_and_rejects_symlin
   // Second session: reopen PosixWitnessStore, verify persisted state, stale 409, and valid extension 5 -> 11
   {
     let store = PosixWitnessStore::new(tmp.path()).unwrap();
-    assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 5, merkle_root: root5 }));
+    assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 5, merkle_root: root5, head_hash: head5 }));
     let cfg = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp.public_key().clone()).unwrap();
     let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg], store).unwrap().with_deterministic_signing(true);
 
@@ -351,7 +352,7 @@ fn posix_witness_store_persists_across_reopen_leaves_no_temps_and_rejects_symlin
     let (_, wire11) = build_request_wire(&ledger, 5, &log_kp, ORIGIN_A, ORIGIN_A);
     let resp11 = witness.handle_add_checkpoint_at(&wire11, 502).unwrap();
     assert_eq!(resp11.status_code(), 200);
-    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 11, merkle_root: ledger.merkle_root() }));
+    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 11, merkle_root: ledger.merkle_root(), head_hash: ledger.head() }));
   }
 
   // Symlink rejection on Unix: place a symlink at ORIGIN_B's state path
@@ -366,7 +367,7 @@ fn posix_witness_store_persists_across_reopen_leaves_no_temps_and_rejects_symlin
     symlink(&target, &link_path).unwrap();
 
     assert!(matches!(store.load_origin(ORIGIN_B), Err(IntegrityError::Io { .. })));
-    let next = WitnessOriginState { tree_size: 1, merkle_root: blake3_hash(b"root1") };
+    let next = WitnessOriginState { tree_size: 1, merkle_root: blake3_hash(b"root1"), head_hash: blake3_hash(b"head1") };
     assert!(matches!(store.advance_origin(ORIGIN_B, WitnessOriginState::empty(), next), Err(IntegrityError::Io { .. })));
     assert_eq!(fs::read(&target).unwrap(), b"do-not-touch");
   }
@@ -398,7 +399,7 @@ fn posix_witness_store_handles_concurrent_contention_atomically() {
   let outcomes: Vec<AddCheckpointResponse> = handles.into_iter().map(|h| h.join().unwrap()).collect();
   assert_eq!(outcomes.iter().filter(|r| r.status_code() == 200).count(), 1);
   assert_eq!(outcomes.iter().filter(|r| **r == AddCheckpointResponse::Conflict { known_size: 7 }).count(), 3);
-  assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 7, merkle_root: ledger.merkle_root() }));
+  assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 7, merkle_root: ledger.merkle_root(), head_hash: ledger.head() }));
 }
 
 #[test]
@@ -603,7 +604,7 @@ fn posix_witness_store_rejects_symlinked_root_parent_dir_and_lock_file() {
   let store = PosixWitnessStore::new(&real_root).unwrap();
   let lock_path = real_root.join(format!("{}.lock", blake3_hash(ORIGIN_B.as_bytes()).to_hex()));
   symlink(&outside_file, &lock_path).unwrap();
-  let next = WitnessOriginState { tree_size: 1, merkle_root: blake3_hash(b"root1") };
+  let next = WitnessOriginState { tree_size: 1, merkle_root: blake3_hash(b"root1"), head_hash: blake3_hash(b"head1") };
   assert!(matches!(store.advance_origin(ORIGIN_B, WitnessOriginState::empty(), next), Err(IntegrityError::Io { .. })));
   assert_eq!(fs::read(&outside_file).unwrap(), b"untouched-lock-target");
 }
@@ -832,7 +833,7 @@ fn posix_witness_store_persists_checkpoint_note_across_reopen_and_upgrades_legac
 
   let mut ledger = IntegrityLedger::new();
   append_entries(&mut ledger, 0..4, "legacy");
-  let legacy_state = WitnessOriginState { tree_size: 4, merkle_root: ledger.merkle_root() };
+  let legacy_state = WitnessOriginState { tree_size: 4, merkle_root: ledger.merkle_root(), head_hash: ledger.head() };
 
   // 1. Write a legacy 256-byte WitnessOriginState file directly (no trailing checkpoint note).
   {
@@ -864,7 +865,7 @@ fn posix_witness_store_persists_checkpoint_note_across_reopen_and_upgrades_legac
   // 3. Reopen PosixWitnessStore and verify exact persisted cosigned checkpoint note.
   {
     let store = PosixWitnessStore::new(tmp.path()).unwrap();
-    assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 9, merkle_root: ledger.merkle_root() }));
+    assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 9, merkle_root: ledger.merkle_root(), head_hash: ledger.head() }));
     let cfg = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp.public_key().clone()).unwrap();
     let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg], store).unwrap().with_deterministic_signing(true);
     let hash_a = blake3_hash(ORIGIN_A.as_bytes()).to_hex();
@@ -1072,7 +1073,7 @@ fn posix_witness_store_sigkill_mid_add_checkpoint_recovers_without_split_view() 
       append_entries(&mut ref_ledger, state.tree_size..next_size, prefix);
       let (_, next_wire) = build_request_wire(&ref_ledger, state.tree_size, log_kp, origin, origin);
       assert_eq!(witness.handle_add_checkpoint_at(&next_wire, 1_700_100_000 + next_size).unwrap().status_code(), 200);
-      assert_eq!(witness.store().load_origin(origin).unwrap(), Some(WitnessOriginState { tree_size: next_size, merkle_root: ref_ledger.merkle_root() }));
+      assert_eq!(witness.store().load_origin(origin).unwrap(), Some(WitnessOriginState { tree_size: next_size, merkle_root: ref_ledger.merkle_root(), head_hash: ref_ledger.head() }));
 
       next_known[idx] = next_size;
     }
@@ -1095,25 +1096,30 @@ fn posix_witness_store_sigkill_mid_add_checkpoint_recovers_without_split_view() 
 fn witness_stores_reject_same_size_equivocation_and_non_empty_zero_root() {
   fn assert_store_invariants<S: WitnessStateStore>(store: &S) {
     let empty = WitnessOriginState::empty();
-    let bogus_zero = WitnessOriginState { tree_size: 0, merkle_root: blake3_hash(b"non-empty-zero-root") };
-    let state_5a = WitnessOriginState { tree_size: 5, merkle_root: blake3_hash(b"root-5a") };
-    let state_5b = WitnessOriginState { tree_size: 5, merkle_root: blake3_hash(b"root-5b") };
-    let state_4 = WitnessOriginState { tree_size: 4, merkle_root: blake3_hash(b"root-4") };
+    let bogus_zero = WitnessOriginState { tree_size: 0, merkle_root: blake3_hash(b"non-empty-zero-root"), head_hash: Blake3Hash::ZERO };
+    let bogus_zero_head = WitnessOriginState { tree_size: 0, merkle_root: empty.merkle_root, head_hash: blake3_hash(b"non-zero-empty-head") };
+    let state_5a = WitnessOriginState { tree_size: 5, merkle_root: blake3_hash(b"root-5a"), head_hash: blake3_hash(b"head-5a") };
+    let state_5b = WitnessOriginState { tree_size: 5, merkle_root: blake3_hash(b"root-5b"), head_hash: blake3_hash(b"head-5a") };
+    let state_5a_bad_head = WitnessOriginState { tree_size: 5, merkle_root: state_5a.merkle_root, head_hash: blake3_hash(b"head-5-equivocation") };
+    let state_4 = WitnessOriginState { tree_size: 4, merkle_root: blake3_hash(b"root-4"), head_hash: blake3_hash(b"head-4") };
 
     // 1. advance_origin
     assert!(matches!(store.advance_origin(ORIGIN_A, empty, bogus_zero), Err(IntegrityError::DigestMismatch { .. })));
+    assert!(matches!(store.advance_origin(ORIGIN_A, empty, bogus_zero_head), Err(IntegrityError::DigestMismatch { .. })));
     assert_eq!(store.load_origin(ORIGIN_A).unwrap(), None);
 
     assert_eq!(store.advance_origin(ORIGIN_A, empty, empty).unwrap(), WitnessAdvanceOutcome::Advanced);
     assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(empty));
 
     assert!(matches!(store.advance_origin(ORIGIN_A, empty, bogus_zero), Err(IntegrityError::DigestMismatch { .. })));
+    assert!(matches!(store.advance_origin(ORIGIN_A, empty, bogus_zero_head), Err(IntegrityError::DigestMismatch { .. })));
     assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(empty));
 
     assert_eq!(store.advance_origin(ORIGIN_A, empty, state_5a).unwrap(), WitnessAdvanceOutcome::Advanced);
     assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(state_5a));
 
     assert!(matches!(store.advance_origin(ORIGIN_A, state_5a, state_5b), Err(IntegrityError::DigestMismatch { .. })));
+    assert!(matches!(store.advance_origin(ORIGIN_A, state_5a, state_5a_bad_head), Err(IntegrityError::DigestMismatch { .. })));
     assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(state_5a));
 
     assert_eq!(store.advance_origin(ORIGIN_A, state_5a, state_5a).unwrap(), WitnessAdvanceOutcome::Advanced);
@@ -1124,6 +1130,7 @@ fn witness_stores_reject_same_size_equivocation_and_non_empty_zero_root() {
 
     // 2. advance_origin_with_checkpoint
     assert!(matches!(store.advance_origin_with_checkpoint(ORIGIN_B, empty, bogus_zero, "note-bad"), Err(IntegrityError::DigestMismatch { .. })));
+    assert!(matches!(store.advance_origin_with_checkpoint(ORIGIN_B, empty, bogus_zero_head, "note-bad-head"), Err(IntegrityError::DigestMismatch { .. })));
     assert_eq!(store.load_origin(ORIGIN_B).unwrap(), None);
     assert_eq!(store.load_checkpoint(ORIGIN_B).unwrap(), None);
 
@@ -1136,6 +1143,7 @@ fn witness_stores_reject_same_size_equivocation_and_non_empty_zero_root() {
     assert_eq!(store.load_checkpoint(ORIGIN_B).unwrap().as_deref(), Some("note-5a"));
 
     assert!(matches!(store.advance_origin_with_checkpoint(ORIGIN_B, state_5a, state_5b, "note-5b"), Err(IntegrityError::DigestMismatch { .. })));
+    assert!(matches!(store.advance_origin_with_checkpoint(ORIGIN_B, state_5a, state_5a_bad_head, "note-5a-bad-head"), Err(IntegrityError::DigestMismatch { .. })));
     assert_eq!(store.load_origin(ORIGIN_B).unwrap(), Some(state_5a));
     assert_eq!(store.load_checkpoint(ORIGIN_B).unwrap().as_deref(), Some("note-5a"));
 
@@ -1282,17 +1290,17 @@ fn tlog_witness_stored_note_is_byte_identical_and_posix_prefix_handles_legacy_ma
   let expected_note_b = manual_b.to_c2sp_note(custom_signer).unwrap();
   assert_eq!(store.load_checkpoint(ORIGIN_B).unwrap().as_deref(), Some(expected_note_b.as_str()));
 
-  // 2. Prefix decode handles note-bearing files, legacy max-varint (u64::MAX, 42-byte) files, and conflicts
-  assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 6, merkle_root: ledger_a.merkle_root() }));
+  // 2. Prefix decode handles note-bearing files, legacy max-varint (u64::MAX, 74-byte) files, and conflicts
+  assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 6, merkle_root: ledger_a.merkle_root(), head_hash: ledger_a.head() }));
   assert_eq!(
-    store.advance_origin(ORIGIN_A, WitnessOriginState::empty(), WitnessOriginState { tree_size: 7, merkle_root: blake3_hash(b"r7") }).unwrap(),
-    WitnessAdvanceOutcome::Conflict { current: WitnessOriginState { tree_size: 6, merkle_root: ledger_a.merkle_root() } }
+    store.advance_origin(ORIGIN_A, WitnessOriginState::empty(), WitnessOriginState { tree_size: 7, merkle_root: blake3_hash(b"r7"), head_hash: blake3_hash(b"h7") }).unwrap(),
+    WitnessAdvanceOutcome::Conflict { current: WitnessOriginState { tree_size: 6, merkle_root: ledger_a.merkle_root(), head_hash: ledger_a.head() } }
   );
 
   let max_origin = "cordis.example/log/max-varint";
-  let max_state = WitnessOriginState { tree_size: u64::MAX, merkle_root: blake3_hash(b"max-root") };
-  let legacy_max_bytes = encode_postcard_bounded(&max_state, 64).unwrap();
-  assert_eq!(legacy_max_bytes.len(), 42);
+  let max_state = WitnessOriginState { tree_size: u64::MAX, merkle_root: blake3_hash(b"max-root"), head_hash: blake3_hash(b"max-head") };
+  let legacy_max_bytes = encode_postcard_bounded(&max_state, 128).unwrap();
+  assert_eq!(legacy_max_bytes.len(), 74);
   fs::write(store.origin_path(max_origin), &legacy_max_bytes).unwrap();
   assert_eq!(store.load_origin(max_origin).unwrap(), Some(max_state));
   assert_eq!(store.load_checkpoint(max_origin).unwrap(), None);
@@ -1332,7 +1340,7 @@ fn tlog_witness_shared_trust_store_enforces_bound_signer_names_and_preserves_sta
   append_entries(&mut ledger_a, 0..4, "bound-a");
   let (_, wire_a_ok) = build_request_wire(&ledger_a, 0, &log_kp_a, ORIGIN_A, ORIGIN_A);
   assert_eq!(witness.handle_add_checkpoint_at(&wire_a_ok, 1_700_030_000).unwrap().status_code(), 200);
-  let expected_state_a = WitnessOriginState { tree_size: 4, merkle_root: ledger_a.merkle_root() };
+  let expected_state_a = WitnessOriginState { tree_size: 4, merkle_root: ledger_a.merkle_root(), head_hash: ledger_a.head() };
   let expected_note_a = store.load_checkpoint(ORIGIN_A).unwrap();
   assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(expected_state_a));
 
@@ -1361,5 +1369,71 @@ fn tlog_witness_shared_trust_store_enforces_bound_signer_names_and_preserves_sta
 
   let (_, wire_c_ok) = build_request_wire(&ledger_c, 0, &log_kp_custom, origin_c, custom_signer);
   assert_eq!(witness.handle_add_checkpoint_at(&wire_c_ok, 1_700_030_040).unwrap().status_code(), 200);
-  assert_eq!(store.load_origin(origin_c).unwrap(), Some(WitnessOriginState { tree_size: 2, merkle_root: ledger_c.merkle_root() }));
+  assert_eq!(store.load_origin(origin_c).unwrap(), Some(WitnessOriginState { tree_size: 2, merkle_root: ledger_c.merkle_root(), head_hash: ledger_c.head() }));
+}
+
+#[test]
+fn witness_rejects_same_size_head_hash_equivocation_and_preserves_stored_note() {
+  fn resign_with_head(mut cp: LedgerCheckpoint, head_hash: Blake3Hash, log_kp: &MlDsa65Keypair) -> LedgerCheckpoint {
+    cp.head_hash = head_hash;
+    let digest = LedgerCheckpoint::signing_payload_with_merkle_root(cp.version, &cp.origin, cp.entry_count, &cp.head_hash, &cp.merkle_root, &cp.key_id);
+    cp.signature = log_kp.secret_key().sign_deterministic(digest.as_bytes(), b"cordis:integrity:ledger-checkpoint:v1").unwrap();
+    cp
+  }
+
+  fn run_scenario<S: WitnessStateStore>(store: S) {
+    let witness_kp = kp(106);
+    let log_kp = kp(107);
+    let cfg = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp.public_key().clone()).unwrap();
+    let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg], store).unwrap().with_deterministic_signing(true);
+
+    // 1. Empty checkpoint (entry_count == 0) with non-zero head_hash is rejected with 422 before cosigning.
+    let mut ledger = IntegrityLedger::new();
+    let cp0 = ledger.sign_checkpoint_for_origin_deterministic(log_kp.secret_key(), ORIGIN_A).unwrap();
+    let bogus_cp0 = resign_with_head(cp0, blake3_hash(b"bogus-empty-head"), &log_kp);
+    let bogus_wire0 = AddCheckpointRequest::new(0, Vec::new(), bogus_cp0).unwrap().format(ORIGIN_A).unwrap();
+    let resp0 = witness.handle_add_checkpoint_at(&bogus_wire0, 1_700_040_000).unwrap();
+    assert!(matches!(resp0, AddCheckpointResponse::Unprocessable { .. }), "expected Unprocessable, got {resp0:?}");
+    assert_eq!(resp0.status_code(), 422);
+    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), None);
+    assert_eq!(witness.store().load_checkpoint(ORIGIN_A).unwrap(), None);
+
+    // 2. Valid bootstrap 0 -> 5 succeeds and records tree_size, merkle_root, and head_hash.
+    append_entries(&mut ledger, 0..5, "head-eq");
+    let (cp5, wire5) = build_request_wire(&ledger, 0, &log_kp, ORIGIN_A, ORIGIN_A);
+    let resp5 = witness.handle_add_checkpoint_at(&wire5, 1_700_040_010).unwrap();
+    assert_eq!(resp5.status_code(), 200);
+    let expected_state5 = WitnessOriginState { tree_size: 5, merkle_root: ledger.merkle_root(), head_hash: ledger.head() };
+    let original_note5 = witness.store().load_checkpoint(ORIGIN_A).unwrap().expect("stored note at size 5");
+    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(expected_state5));
+
+    // 3. Same-size (5 -> 5), same-merkle_root, different-head_hash checkpoint is rejected with 422 and preserves stored note.
+    let equivocating_head = blake3_hash(b"equivocating-head-at-5");
+    assert_ne!(equivocating_head, ledger.head());
+    let equivocating_cp5 = resign_with_head(cp5, equivocating_head, &log_kp);
+    let equivocating_wire5 = AddCheckpointRequest::new(5, Vec::new(), equivocating_cp5).unwrap().format(ORIGIN_A).unwrap();
+    let resp_equiv = witness.handle_add_checkpoint_at(&equivocating_wire5, 1_700_040_020).unwrap();
+    assert!(matches!(resp_equiv, AddCheckpointResponse::Unprocessable { .. }), "expected Unprocessable, got {resp_equiv:?}");
+    assert_eq!(resp_equiv.status_code(), 422);
+    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(expected_state5));
+    assert_eq!(witness.store().load_checkpoint(ORIGIN_A).unwrap().as_deref(), Some(original_note5.as_str()));
+
+    // 4. Identical same-size retry (5 -> 5) still succeeds and refreshes the cosignature.
+    let (_, retry_wire5) = build_request_wire(&ledger, 5, &log_kp, ORIGIN_A, ORIGIN_A);
+    let resp_retry = witness.handle_add_checkpoint_at(&retry_wire5, 1_700_040_030).unwrap();
+    assert_eq!(resp_retry.status_code(), 200);
+    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(expected_state5));
+
+    // 5. Larger tree size (5 -> 9) succeeds and updates head_hash.
+    append_entries(&mut ledger, 5..9, "head-eq");
+    let (_, wire9) = build_request_wire(&ledger, 5, &log_kp, ORIGIN_A, ORIGIN_A);
+    let resp9 = witness.handle_add_checkpoint_at(&wire9, 1_700_040_040).unwrap();
+    assert_eq!(resp9.status_code(), 200);
+    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 9, merkle_root: ledger.merkle_root(), head_hash: ledger.head() }));
+  }
+
+  run_scenario(MemoryWitnessStore::new());
+
+  let tmp = TempDir::new("cordis-witness-head-equivocation");
+  run_scenario(PosixWitnessStore::new(tmp.path()).unwrap());
 }
