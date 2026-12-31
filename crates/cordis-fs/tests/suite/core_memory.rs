@@ -3409,3 +3409,96 @@ async fn atomic_rename_busy_retry_dedups_repoll_wakers_and_cancels_on_drop() {
     assert_eq!(fs.read_text("memory:///after_cancel.txt").await.unwrap(), "ok");
   }
 }
+
+#[cfg(feature = "memory")]
+#[test]
+fn atomic_rename_busy_retry_outside_tokio_runtime_does_not_panic_or_spawn_backoff_thread() {
+  use cordis_fs::{BoxFuture, Capabilities, FsProvider, FsResult, OpContext, Stats, SupportedOps};
+  use std::future::Future;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::task::{Context, Poll, Wake, Waker};
+
+  assert!(tokio::runtime::Handle::try_current().is_err(), "test must run outside any Tokio runtime");
+
+  struct BusyTwiceProvider {
+    inner: MemoryFs,
+    remaining_busy: Arc<AtomicUsize>,
+    rename_calls: Arc<AtomicUsize>,
+  }
+  impl FsProvider for BusyTwiceProvider {
+    fn capabilities(&self) -> Capabilities {
+      Capabilities { atomic: false, ..self.inner.capabilities() }
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      self.inner.supported_ops()
+    }
+    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+      self.inner.stat(url, follow, ctx)
+    }
+    fn write(&self, url: Url, body: cordis_fs::ByteStream, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<cordis_fs::WriteResult>> {
+      self.inner.write(url, body, opts, ctx)
+    }
+    fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+      self.inner.read_bytes(url, ctx)
+    }
+    fn rename(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      self.rename_calls.fetch_add(1, Ordering::AcqRel);
+      if self.remaining_busy.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
+        return Box::pin(async move { Err(cordis_fs::FsError::new(FsErrorCode::Busy, Some(dest), "transient busy")) });
+      }
+      self.inner.rename(src, dest, ctx)
+    }
+    fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      self.inner.remove(url, recursive, ctx)
+    }
+    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<cordis_fs::RealpathResult>> {
+      self.inner.realpath(url, ctx)
+    }
+  }
+
+  struct CountingWaker(AtomicUsize);
+  impl Wake for CountingWaker {
+    fn wake(self: Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+  }
+
+  let remaining_busy = Arc::new(AtomicUsize::new(2));
+  let rename_calls = Arc::new(AtomicUsize::new(0));
+  let prov = Arc::new(BusyTwiceProvider { inner: MemoryFs::new(), remaining_busy: Arc::clone(&remaining_busy), rename_calls: Arc::clone(&rename_calls) });
+  let fs = Fs::new();
+  let _mount = fs.mount("memory:///", prov).unwrap();
+
+  let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+  let waker = Waker::from(Arc::clone(&counter));
+  let mut cx = Context::from_waker(&waker);
+
+  let mut write_fut = Box::pin(fs.write_file_with("memory:///outside_rt.txt", "no-tokio-ok", WriteOptions { atomic: true, ..Default::default() }));
+  let write_res = loop {
+    if let Poll::Ready(res) = write_fut.as_mut().poll(&mut cx) {
+      break res;
+    }
+  };
+  write_res.unwrap();
+  assert_eq!(rename_calls.load(Ordering::Acquire), 3);
+
+  let mut read_fut = Box::pin(fs.read_text("memory:///outside_rt.txt"));
+  let text = loop {
+    if let Poll::Ready(res) = read_fut.as_mut().poll(&mut cx) {
+      break res.unwrap();
+    }
+  };
+  assert_eq!(text, "no-tokio-ok");
+  drop(waker);
+  assert_eq!(Arc::strong_count(&counter), 1, "no waker references may be retained after completion");
+
+  #[cfg(target_os = "linux")]
+  {
+    let has_backoff_thread =
+      std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).any(|name| name.trim() == "cordis-fs-backoff");
+    assert!(!has_backoff_thread, "native cordis-fs must not spawn a permanent cordis-fs-backoff OS thread");
+  }
+}

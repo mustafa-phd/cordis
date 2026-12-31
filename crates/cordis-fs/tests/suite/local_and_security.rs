@@ -4902,3 +4902,151 @@ async fn exclusive_atomic_writes_concurrent_symlink_refusal_and_no_temp_leaks() 
     assert_no_temp_files(&sub);
   }
 }
+
+#[cfg(unix)]
+#[test]
+fn sigkill_atomic_overwrite_child_helper() {
+  use std::io::Write as _;
+
+  let Ok(mode) = std::env::var("CORDIS_FS_SIGKILL_MODE") else {
+    return;
+  };
+  let target = PathBuf::from(std::env::var_os("CORDIS_FS_SIGKILL_TARGET").expect("CORDIS_FS_SIGKILL_TARGET"));
+  let payload_len: usize = std::env::var("CORDIS_FS_SIGKILL_LEN").expect("CORDIS_FS_SIGKILL_LEN").parse().expect("valid payload length");
+
+  let mut stdout = std::io::stdout().lock();
+  writeln!(stdout, "CORDIS_FS_SIGKILL_READY").expect("write ready marker");
+  stdout.flush().expect("flush ready marker");
+  drop(stdout);
+
+  match mode.as_str() {
+    "nofollow" => {
+      let mut iter = 0usize;
+      loop {
+        let tag = b'1' + (iter % 9) as u8;
+        let payload = vec![tag; payload_len];
+        cordis_fs::write_file_atomic_nofollow(&target, &payload, 0o600, "sigkill-test", true).expect("write_file_atomic_nofollow");
+        iter = iter.wrapping_add(1);
+      }
+    }
+    "local_fs" => {
+      let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("child tokio runtime");
+      let provider = LocalFs::new();
+      let target_url = Url::from_file_path(&target).expect("target file url");
+      let opts = WriteOptions { atomic: true, sync: true, ..Default::default() };
+      let ctx = OpContext::unconfined();
+      let mut iter = 0usize;
+      loop {
+        let tag = b'1' + (iter % 9) as u8;
+        let payload = vec![tag; payload_len];
+        rt.block_on(provider.write_bytes(target_url.clone(), payload, opts.clone(), &ctx)).expect("LocalFs::write_bytes");
+        iter = iter.wrapping_add(1);
+      }
+    }
+    other => panic!("unexpected CORDIS_FS_SIGKILL_MODE: {other}"),
+  }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigkill_mid_write_preserves_atomicity_and_allows_orphan_temp_cleanup() {
+  use std::io::{BufRead as _, BufReader};
+  use std::os::unix::process::ExitStatusExt as _;
+  use std::process::{Command, Stdio};
+  use std::time::Instant;
+
+  const PAYLOAD_LEN: usize = 2 * 1024 * 1024;
+  const ROUNDS_PER_MODE: usize = 4;
+
+  let root = TestDir::new("sigkill-atomic");
+  let exe = std::env::current_exe().expect("current_exe");
+
+  for mode in ["nofollow", "local_fs"] {
+    let sub = root.join(mode);
+    std::fs::create_dir_all(&sub).unwrap();
+    let target = sub.join("target.bin");
+    std::fs::write(&target, vec![b'0'; PAYLOAD_LEN]).unwrap();
+
+    let mut observed_in_flight_temp = 0usize;
+    for round in 0..ROUNDS_PER_MODE {
+      let mut child = Command::new(&exe)
+        .args(["--exact", "local_and_security::sigkill_atomic_overwrite_child_helper", "--nocapture"])
+        .env("CORDIS_FS_SIGKILL_MODE", mode)
+        .env("CORDIS_FS_SIGKILL_TARGET", &target)
+        .env("CORDIS_FS_SIGKILL_LEN", PAYLOAD_LEN.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn sigkill helper ({mode} round {round}): {e}"));
+
+      let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
+      let mut line = String::new();
+      let mut ready = false;
+      loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read helper stdout");
+        if n == 0 {
+          break;
+        }
+        if line.contains("CORDIS_FS_SIGKILL_READY") {
+          ready = true;
+          break;
+        }
+      }
+      assert!(ready, "sigkill helper ({mode} round {round}) exited before signaling ready");
+
+      // Poll directory until an in-flight temporary file is visible, then deliver real SIGKILL.
+      let deadline = Instant::now() + Duration::from_secs(5);
+      while Instant::now() < deadline {
+        let has_temp = std::fs::read_dir(&sub).unwrap().flatten().any(|e| e.file_name().to_str().is_some_and(is_temporary_file));
+        if has_temp {
+          observed_in_flight_temp += 1;
+          break;
+        }
+        std::thread::yield_now();
+      }
+
+      child.kill().expect("send SIGKILL to child");
+      let status = child.wait().expect("reap SIGKILL child");
+      assert_eq!(status.signal(), Some(9), "expected child to terminate via SIGKILL (9) in {mode} round {round}, got {status:?}");
+
+      // Verify strict old-or-new atomicity: target must be exact PAYLOAD_LEN and uniform fill byte.
+      let data = std::fs::read(&target).unwrap_or_else(|e| panic!("read target after SIGKILL ({mode} round {round}): {e}"));
+      assert_eq!(data.len(), PAYLOAD_LEN, "torn/truncated target length after SIGKILL ({mode} round {round})");
+      let fill = data[0];
+      assert!(fill.is_ascii_digit(), "unexpected payload tag byte {fill:#x} after SIGKILL ({mode} round {round})");
+      assert!(data.iter().all(|&b| b == fill), "torn/mixed payload bytes after SIGKILL ({mode} round {round})");
+
+      // Any extra entries left by SIGKILL must be recognized temp files and cleanly removable.
+      let mut orphans = Vec::new();
+      for entry in std::fs::read_dir(&sub).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "target.bin" {
+          continue;
+        }
+        assert!(is_temporary_file(&name), "unexpected non-temp sibling {name:?} left after SIGKILL ({mode} round {round})");
+        orphans.push(entry.path());
+      }
+      for orphan in orphans {
+        std::fs::remove_file(&orphan).unwrap_or_else(|e| panic!("remove orphan temp {}: {e}", orphan.display()));
+      }
+    }
+
+    assert!(observed_in_flight_temp > 0, "expected to catch at least one in-flight temp file during {mode} SIGKILL rounds");
+
+    // Verify post-crash recovery: a follow-up atomic overwrite succeeds cleanly with zero temp leaks.
+    let recovered = b"post-crash-recovered";
+    match mode {
+      "nofollow" => cordis_fs::write_file_atomic_nofollow(&target, recovered, 0o600, "sigkill-recover", true).unwrap(),
+      "local_fs" => {
+        let provider = LocalFs::new();
+        let target_url = Url::from_file_path(&target).unwrap();
+        provider.write_bytes(target_url, recovered.to_vec(), WriteOptions { atomic: true, sync: true, ..Default::default() }, &OpContext::unconfined()).await.unwrap();
+      }
+      _ => unreachable!(),
+    }
+    assert_eq!(std::fs::read(&target).unwrap(), recovered);
+    let remaining_temps: Vec<_> = std::fs::read_dir(&sub).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| is_temporary_file(n)).collect();
+    assert!(remaining_temps.is_empty(), "orphan temp files remained after {mode} recovery: {remaining_temps:?}");
+  }
+}
