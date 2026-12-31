@@ -38,7 +38,12 @@ impl ExecProgram {
       let mut seen = HashSet::with_capacity(prog.slots.len());
       prog.slots.iter().all(|s| seen.insert(s.0.map_or(DEFAULT_SLOT, |n| prog.pool_str(n))))
     };
-    let summary = (meta.has_host_call, !prog.loops.is_empty(), !prog.components.is_empty(), meta.op_count.saturating_add(prog.fm_bindings.len()).saturating_add(prog.expr_progs.len()));
+    let summary = InlineSummary {
+      has_host: meta.has_host_call,
+      has_loop: !prog.loops.is_empty(),
+      has_comp: !prog.components.is_empty(),
+      op_count: meta.op_count.saturating_add(prog.fm_bindings.len()).saturating_add(prog.expr_progs.len()),
+    };
     Ok((prog, summary, meta.est.max(64), meta.validator.finish()))
   }
   fn intern_prop(&mut self, name: &str, prop_idx: &mut Option<HashMap<String, u32>>) -> Result<u32, TemplateError> {

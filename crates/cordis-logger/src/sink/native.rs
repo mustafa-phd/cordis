@@ -225,15 +225,15 @@ impl Sink {
   }
   fn coalesce_budget(&self, ts: u64, len: usize) -> (u64, u64, u64) {
     let Self::File(fs) = self else { return (0, u64::MAX, u64::MAX) };
-    let (_, b0, b1, crossed) = fs.bucket_for(ts);
+    let w = fs.bucket_for(ts);
     let max_b = fs.policy.1;
     let head = if max_b == u64::MAX {
       u64::MAX
     } else {
       let (cur, first) = (fs.size, len as u64);
-      max_b.saturating_sub(if crossed || (cur > 0 && cur.saturating_add(first) > max_b) { first } else { cur.saturating_add(first) })
+      max_b.saturating_sub(if w.should_rotate || (cur > 0 && cur.saturating_add(first) > max_b) { first } else { cur.saturating_add(first) })
     };
-    (b0, b1, head)
+    (w.start_ms, w.end_ms, head)
   }
   fn write(&mut self, ts: u64, stderr: bool, buf: &[u8], err_gen: u32, slot: Option<Arc<ErrorSlot>>) {
     match self {

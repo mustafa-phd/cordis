@@ -245,7 +245,8 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
       let mut deb = dev_watch_debouncer(win, specs.len());
       while !failed.is_empty() {
         let Some(batch) = (tokio::select! { () = &mut shutdown => None, b = next_debounced_batch(&mut rx, &overflow, &mut deb) => b }) else { return Ok(1) };
-        let mut reloaded = reload_watch_batch(&reload_spec, &batch, &specs, (&fs, fs_debounce_ms, &tx, &overflow), "cordis dev").await;
+        let sink = WatchEventSink { fs: &fs, debounce_ms: fs_debounce_ms, tx: &tx, overflowed: &overflow };
+        let mut reloaded = reload_watch_batch(&reload_spec, &batch, &specs, sink, "cordis dev").await;
         let env_changed = reloaded.env.take().is_some_and(|env| {
           let changed = env.loaded.env != current_env.loaded.env;
           current_env = env;
@@ -344,7 +345,8 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
       let hmr_sync_bg = hmr_sync_bg.clone();
       async move {
         let cur_specs = lock(&bg_state).0.clone();
-        let mut reloaded = reload_watch_batch(&reload_spec, &batch, &cur_specs, (&fs_bg, fs_debounce_ms, &tx_bg, &ov_bg), "cordis dev").await;
+        let sink = WatchEventSink { fs: &fs_bg, debounce_ms: fs_debounce_ms, tx: &tx_bg, overflowed: &ov_bg };
+        let mut reloaded = reload_watch_batch(&reload_spec, &batch, &cur_specs, sink, "cordis dev").await;
         let reloaded_env_map = reloaded.env.take().map(|env| Arc::new(env.loaded.env.as_map().clone()));
         let (dirty, updated_specs) = {
           let mut guard = lock(&bg_state);
@@ -455,5 +457,5 @@ pub use watch::resolve_dev_server_urls_from_tree;
 pub(crate) use watch::run_build_watch_loop;
 #[cfg(feature = "hmr")]
 use watch::{HmrSyncCtx, log_hmr_reload_events};
-use watch::{active_dev_server_url, active_dev_server_urls, plugin_build_eq, rebuild_dev_plugins, reload_watch_batch, spawn_tty_shortcut_reader, start_watch_context};
+use watch::{WatchEventSink, active_dev_server_url, active_dev_server_urls, plugin_build_eq, rebuild_dev_plugins, reload_watch_batch, spawn_tty_shortcut_reader, start_watch_context};
 pub use watch::{reload_dev_specs_with_env_on_watch_batch, resolve_dev_server_urls_with_lan_ips};

@@ -154,7 +154,7 @@ fn is_sensitive_query_key(key: &str) -> bool {
       | b"x-goog-credential"
   )
 }
-pub(crate) fn has_sensitive_query(query: &str) -> bool {
+fn has_sensitive_query(query: &str) -> bool {
   query.split('&').any(|pair| pair.split_once('=').is_some_and(|(k, v)| !v.is_empty() && is_sensitive_query_key(k)))
 }
 pub(crate) fn url_requires_sanitization(url: &Url) -> bool {

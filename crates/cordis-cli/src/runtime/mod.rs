@@ -389,12 +389,12 @@ pub(crate) fn collect_template_paths_in_dir(canon_root: &Path, anchor: &cordis_f
   let (mut stack, mut out) = (vec![(PathBuf::new(), root_dir)], Vec::new());
   while let Some((rel_dir, dir)) = stack.pop().filter(|_| out.len() < max_artifacts) {
     let Ok(rd) = dir.entries() else { continue };
-    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
+    let mut entries: Vec<_> = rd.filter_map(Result::ok).map(|e| (e.file_name(), e)).collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, entry) in entries {
       let true = out.len() < max_artifacts else { break };
       let Some(ft) = entry.file_type().ok().filter(|ft| !ft.is_symlink()) else { continue };
-      let (name, rel) = (entry.file_name(), rel_dir.join(entry.file_name()));
+      let rel = rel_dir.join(&name);
       let full = canon_root.join(&rel);
       if ft.is_dir() && !name.to_str().is_some_and(is_default_ignored_watch_dir) {
         cordis_fs::open_dir_nofollow(&full).into_iter().for_each(|sub| stack.push((rel.clone(), sub)));

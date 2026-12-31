@@ -36,7 +36,7 @@ full-services = ["runtime", "server", "http", "timer", "ssr", "template", "hmr"]
 server = ["runtime", "dep:cordis-server", "cordis-package-wasm/bridge-server", "cordis-package-wasm/wasi-http", "cordis-template?/server"]
 http = ["runtime", "dep:cordis-http", "cordis-package-wasm/bridge-http", "cordis-package-wasm/wasi-http"]
 timer = ["runtime", "dep:cordis-timer", "cordis-package-wasm/bridge-timer"]
-ssr = ["runtime", "dep:cordis-ssr", "cordis-package-wasm/bridge-ssr"]
+ssr = ["runtime", "dep:cordis-ssr", "cordis-ssr/runtime", "cordis-package-wasm/bridge-ssr"]
 template = ["runtime", "dep:cordis-template", "ssr", "cordis-package-wasm/bridge-template"]
 hmr = ["runtime", "dep:cordis-server", "cordis-package-wasm/bridge-server", "dep:serde_json"]
 
@@ -59,7 +59,7 @@ cordis-logger = { path = "../cordis-logger", optional = true }
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false, optional = true }
 cordis-server = { path = "../cordis-server", optional = true }
 cordis-spec = { path = "../cordis-spec", optional = true }
-cordis-ssr = { path = "../cordis-ssr", optional = true }
+cordis-ssr = { path = "../cordis-ssr", default-features = false, optional = true }
 cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
 futures-util = { workspace = true, optional = true }

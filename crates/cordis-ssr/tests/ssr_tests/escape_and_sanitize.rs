@@ -349,7 +349,7 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_decls() {
       pos += 1;
     }
     let Some(a) = scan_html_attr_with(src, pos, src.len(), |_, _| Ok(Some(1))).unwrap() else { break };
-    attrs.push((a.name, a.val.map(|(_, _, vs, ve)| &src[vs..ve])));
+    attrs.push((a.name, a.val.map(|v| &src[v.content_start..v.content_end])));
     pos = a.next;
   }
   assert_eq!(attrs, vec![("class", Some("a b")), ("disabled", None), ("data-id", Some("42")), ("is:global", None)]);
@@ -1249,15 +1249,15 @@ fn brace_aware_scanner_and_dom_id_helpers() {
 
   let s = "a={1 + 2} b=\"x\" c";
   let a = scan_html_attr_with(s, 0, s.len(), |sl, q| if q { Ok(Some(1)) } else { find_closing_brace(&sl[1..]).map(|r| Some(2 + r)).ok_or(()) }).unwrap().unwrap();
-  assert_eq!((a.name, a.val, a.next), ("a", Some((2, None, 2, 9)), 9));
+  assert_eq!((a.name, a.val, a.next), ("a", Some(HtmlAttrVal { raw_start: 2, quote: None, content_start: 2, content_end: 9 }), 9));
   let b = scan_html_attr_with(s, 10, s.len(), |_, _| Ok(Some(1))).unwrap().unwrap();
-  assert_eq!((b.name, b.val, b.next), ("b", Some((12, Some('"'), 13, 14)), 15));
+  assert_eq!((b.name, b.val, b.next), ("b", Some(HtmlAttrVal { raw_start: 12, quote: Some('"'), content_start: 13, content_end: 14 }), 15));
   let c = scan_html_attr_with(s, 16, s.len(), |_, _| Ok(Some(1))).unwrap().unwrap();
   assert_eq!((c.name, c.val, c.next), ("c", None, 17));
   for (input, ok_cb, expected) in [
     ("a=", true, Err(AttrScanError::MissingValue(2))),
-    ("a=x\"y", true, Ok(Some(HtmlAttr { name: "a", after_name: 1, val: Some((2, None, 2, 5)), next: 5 }))),
-    ("a=x'y b=1", true, Ok(Some(HtmlAttr { name: "a", after_name: 1, val: Some((2, None, 2, 5)), next: 5 }))),
+    ("a=x\"y", true, Ok(Some(HtmlAttr { name: "a", after_name: 1, val: Some(HtmlAttrVal { raw_start: 2, quote: None, content_start: 2, content_end: 5 }), next: 5 }))),
+    ("a=x'y b=1", true, Ok(Some(HtmlAttr { name: "a", after_name: 1, val: Some(HtmlAttrVal { raw_start: 2, quote: None, content_start: 2, content_end: 5 }), next: 5 }))),
     ("a=\"unclosed", true, Err(AttrScanError::UnclosedQuote(2))),
     ("a={bad", false, Err(AttrScanError::UnbalancedBrace(2))),
   ] {
@@ -1531,8 +1531,11 @@ fn simd_tag_open_scanner_differential_and_error_offsets() {
 
   let attr_src = "href=https://a.com/x?k=v&c=1}/>rest";
   let a = scan_html_attr_with(attr_src, 0, attr_src.len(), |_, _| Ok(None)).unwrap().unwrap();
-  assert_eq!((a.name, a.val), ("href", Some((5, None, 5, 29))));
-  assert_eq!(scan_html_attr_with("a=x\"y>", 0, 6, |_, _| Ok(None)), Ok(Some(HtmlAttr { name: "a", after_name: 1, val: Some((2, None, 2, 5)), next: 5 })));
+  assert_eq!((a.name, a.val), ("href", Some(HtmlAttrVal { raw_start: 5, quote: None, content_start: 5, content_end: 29 })));
+  assert_eq!(
+    scan_html_attr_with("a=x\"y>", 0, 6, |_, _| Ok(None)),
+    Ok(Some(HtmlAttr { name: "a", after_name: 1, val: Some(HtmlAttrVal { raw_start: 2, quote: None, content_start: 2, content_end: 5 }), next: 5 }))
+  );
   assert_eq!(scan_html_attr_with("a=x{bad>", 0, 8, |_, _| Err(())), Err(AttrScanError::UnbalancedBrace(3)));
 
   for pad_len in 0..8 {

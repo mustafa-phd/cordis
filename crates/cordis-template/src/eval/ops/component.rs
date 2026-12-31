@@ -115,8 +115,8 @@ impl<'a> Eval<'_, 'a> {
   pub(super) fn exec_component_call(&mut self, idx: u32, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let EvalFrame { prog, scope, plan_node, .. } = frame;
     let comp = &prog.components[idx as usize];
-    if let Some((tpl, cprog, path, cnode, pm, sm)) = self.ctx.resolved_plan.zip(plan_node).and_then(|(p, n)| p.call(n, idx)) {
-      return self.dispatch_component_call(frame, comp, ChildTarget(tpl, cprog, path, Some(cnode)), pm, sm, out);
+    if let Some(call) = self.ctx.resolved_plan.zip(plan_node).and_then(|(p, n)| p.call(n, idx)) {
+      return self.dispatch_component_call(frame, comp, ChildTarget(call.template, call.program, call.path, Some(call.child_idx)), call.prop_map, call.slot_map, out);
     } else if self.ctx.resolved_plan.is_some() && plan_node.is_some() {
       return Err(TemplateError::Render(format!("component `<{}>` is not registered", prog.pool_str(comp.name))));
     }
@@ -215,18 +215,18 @@ impl<'a> Eval<'_, 'a> {
         for (dst, (_, v)) in vals.iter_mut().zip(props) {
           *dst = self.resolve_fast_prop_arg(frame.prog, v, frame.env, slot_slice)?;
         }
-        return self.eval_child(target, Props::Mapped(&MappedProps(frame.prog, props, &vals[..props.len()], prop_map, None)), slot_scope, out);
+        return self.eval_child(target, Props::Mapped(&MappedProps { program: frame.prog, entries: props, values: &vals[..props.len()], prop_map, sorted_order: None }), slot_scope, out);
       }
       if props.len() <= 8 {
         let mut vals = [const { Cow::Borrowed(&NULL_VALUE) }; 8];
         for (dst, (_, v)) in vals.iter_mut().zip(props) {
           *dst = self.resolve_fast_prop_arg(frame.prog, v, frame.env, slot_slice)?;
         }
-        return self.eval_child(target, Props::Mapped(&MappedProps(frame.prog, props, &vals[..props.len()], prop_map, None)), slot_scope, out);
+        return self.eval_child(target, Props::Mapped(&MappedProps { program: frame.prog, entries: props, values: &vals[..props.len()], prop_map, sorted_order: None }), slot_scope, out);
       }
       self.budget.charge_alloc(props.len().saturating_mul(size_of::<Cow<'_, TemplateValue>>()), SourceSpan::default())?;
       let vals = props.iter().map(|(_, v)| self.resolve_fast_prop_arg(frame.prog, v, frame.env, slot_slice)).collect::<Result<Vec<_>, _>>()?;
-      return self.eval_child(target, Props::Mapped(&MappedProps(frame.prog, props, &vals, prop_map, comp.prop_order.as_deref())), slot_scope, out);
+      return self.eval_child(target, Props::Mapped(&MappedProps { program: frame.prog, entries: props, values: &vals, prop_map, sorted_order: comp.prop_order.as_deref() }), slot_scope, out);
     }
     self.budget.charge_alloc(props.len().saturating_mul(size_of::<(&str, Cow<'_, TemplateValue>)>()), SourceSpan::default())?;
     let mut pairs: Vec<(&str, Cow<'_, TemplateValue>)> = Vec::with_capacity(props.len());

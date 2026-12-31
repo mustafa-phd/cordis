@@ -234,26 +234,26 @@ fn box_decorator<T: Any + Send + Sync + 'static, F: Fn(Arc<T>, &Context) -> Resu
 }
 
 impl Context {
-  fn decorate_inner(&self, name: Arc<str>, priority: i32, transform: Arc<DecoratorFn>) -> Result<Disposable, CoreError> {
+  fn decorate_inner(&self, name: &Arc<str>, priority: i32, transform: Arc<DecoratorFn>) -> Result<Disposable, CoreError> {
     let fiber = self.fiber();
     fiber.assert_running_generation(self.generation())?;
-    let realm = self.realm_id(&name);
+    let realm = self.realm_id(name);
     let id = NEXT_BINDING_ID.fetch_add(1, Ordering::Relaxed);
     let entry = DecoratorEntry { id, priority, fiber_id: fiber.id(), ctx: self.clone(), transform };
     let reg = Arc::clone(&self.inner.root.services);
-    reg.decorator_registry().insert(Arc::clone(&name), realm, entry);
-    let presence = match reg.recompose_eager_slot(&name, realm, false) {
+    reg.decorator_registry().insert(Arc::clone(name), realm, entry);
+    let presence = match reg.recompose_eager_slot(name, realm, false) {
       Ok(p) => p,
       Err((err, _)) => {
-        reg.decorator_registry().remove(&name, realm, id);
-        if matches!(reg.recompose_eager_slot(&name, realm, true), Err((_, true))) {
-          reg.notify_service_change(self, &name, realm);
+        reg.decorator_registry().remove(name, realm, id);
+        if matches!(reg.recompose_eager_slot(name, realm, true), Err((_, true))) {
+          reg.notify_service_change(self, name, realm);
         }
         return Err(err);
       }
     };
     let removed = Arc::new(AtomicBool::new(false));
-    let (r_cb, n_cb, rm_cb, ctx_cb) = (Arc::clone(&reg), Arc::clone(&name), Arc::clone(&removed), self.clone());
+    let (r_cb, n_cb, rm_cb, ctx_cb) = (Arc::clone(&reg), Arc::clone(name), Arc::clone(&removed), self.clone());
     let disp = self
       .on_dispose(move || {
         if !rm_cb.swap(true, Ordering::AcqRel) && r_cb.decorator_registry().remove(&n_cb, realm, id) {
@@ -271,12 +271,12 @@ impl Context {
         Ok(())
       })
       .inspect_err(|_| {
-        if !removed.swap(true, Ordering::AcqRel) && reg.decorator_registry().remove(&name, realm, id) && matches!(reg.recompose_eager_slot(&name, realm, true), Err((_, true))) {
-          reg.notify_service_change(self, &name, realm);
+        if !removed.swap(true, Ordering::AcqRel) && reg.decorator_registry().remove(name, realm, id) && matches!(reg.recompose_eager_slot(name, realm, true), Err((_, true))) {
+          reg.notify_service_change(self, name, realm);
         }
       })?;
     if presence != SlotPresence::Absent {
-      reg.notify_service_change(self, &name, realm);
+      reg.notify_service_change(self, name, realm);
     }
     Ok(disp)
   }
@@ -285,7 +285,7 @@ impl Context {
   }
   pub fn decorate_priority<S: Service, F: Fn(Arc<S>, &Context) -> Result<Arc<S>, CoreError> + Send + Sync + 'static>(&self, priority: i32, decorator: F) -> Result<Disposable, CoreError> {
     let name: Arc<str> = Arc::from(S::NAME);
-    self.decorate_inner(Arc::clone(&name), priority, box_decorator(name, decorator))
+    self.decorate_inner(&name, priority, box_decorator(Arc::clone(&name), decorator))
   }
   pub fn decorate_named<T: Any + Send + Sync + 'static, F: Fn(Arc<T>, &Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(
     &self, name: impl Into<String>, decorator: F,
@@ -296,6 +296,6 @@ impl Context {
     &self, name: impl Into<String>, priority: i32, decorator: F,
   ) -> Result<Disposable, CoreError> {
     let name: Arc<str> = Arc::from(name.into());
-    self.decorate_inner(Arc::clone(&name), priority, box_decorator(name, decorator))
+    self.decorate_inner(&name, priority, box_decorator(Arc::clone(&name), decorator))
   }
 }

@@ -4,7 +4,13 @@ use std::collections::HashSet;
 use std::io::{ErrorKind, Seek as _, SeekFrom, Write as _};
 
 type PreparedHashTile<'a> = IncomingTile<'a, (u8, u64), Blake3Hash>;
-type CoalescedHashAppend<'a> = (u8, u64, &'a [Blake3Hash], Option<usize>, Option<Blake3Hash>);
+struct CoalescedHashAppend<'a> {
+  level: u8,
+  index: u64,
+  hashes: &'a [Blake3Hash],
+  prior_width: Option<usize>,
+  prefix_digest: Option<Blake3Hash>,
+}
 
 impl PosixTileStore {
   fn check_full_prefix<V: PartialEq>(&self, full_rel: &Path, incoming: &[V], codec: &TileCodec<V>) -> Result<bool, IntegrityError> {
@@ -244,21 +250,21 @@ impl PosixTileStore {
     let mut seen = InlineMap::<(u8, u64), usize, 16>::new();
     for &t in batch {
       if let Some(&pos) = seen.get(&(t.level, t.index)) {
-        check_tile_prefix_compatible(t.level, t.index, out[pos].2, t.hashes)?;
-        if t.hashes.len() > out[pos].2.len() {
-          out[pos].2 = t.hashes;
+        check_tile_prefix_compatible(t.level, t.index, out[pos].hashes, t.hashes)?;
+        if t.hashes.len() > out[pos].hashes.len() {
+          out[pos].hashes = t.hashes;
         }
-        out[pos].3 = None;
-        out[pos].4 = None;
+        out[pos].prior_width = None;
+        out[pos].prefix_digest = None;
       } else {
         seen.insert((t.level, t.index), out.len());
-        out.push((t.level, t.index, t.hashes, Some(t.prior_width), t.prefix_digest));
+        out.push(CoalescedHashAppend { level: t.level, index: t.index, hashes: t.hashes, prior_width: Some(t.prior_width), prefix_digest: t.prefix_digest });
       }
     }
-    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| (a.2.len() == TILE_WIDTH).cmp(&(b.2.len() == TILE_WIDTH))));
+    out.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| (a.hashes.len() == TILE_WIDTH).cmp(&(b.hashes.len() == TILE_WIDTH))));
     out
       .into_iter()
-      .map(|(level, index, items, prior_width, prefix_digest)| {
+      .map(|CoalescedHashAppend { level, index, hashes: items, prior_width, prefix_digest }| {
         let full_rel = self.tile_rel_path(level, index, TILE_WIDTH)?;
         let pdir = partial_rel_dir_for(full_rel.clone());
         let wal_rel = wal_rel_for_pdir(&pdir);

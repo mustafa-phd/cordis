@@ -15,11 +15,12 @@ arc-swap.workspace = true
 cordis-core = { path = "../cordis-core" }
 cordis-integrity = { path = "../cordis-integrity", features = ["ledger"] }
 cordis-spec = { path = "../cordis-spec" }
-cordis-ssr = { path = "../cordis-ssr" }
+cordis-ssr = { path = "../cordis-ssr", default-features = false, features = ["runtime"] }
 futures-util = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+cordis-ssr = { path = "../cordis-ssr", default-features = false, features = ["json"] }
 serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

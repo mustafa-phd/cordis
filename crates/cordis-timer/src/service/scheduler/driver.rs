@@ -312,13 +312,14 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Box<Re
           resched_gen,
           is_manual_trigger,
           was_cron_backoff,
-          init: CancelOtherInit::Chained { scheduled_ms: fire_times.0, prev_ms: fire_times.2, next_ms: fire_times.3, prev },
+          init: CancelOtherInit::Chained { scheduled_ms: fire_times.scheduled_ms, prev_ms: fire_times.prev_ms, next_ms: fire_times.next_ms, prev },
         },
       );
       return;
     }
     RepeatDispatchMode::Serial { task_fn, due_deadline, cron_target, resched_gen, was_cron_backoff, deferred_spec } => {
-      fire_times.3 = deferred_spec.and_then(|spec| spec.next_fire_ms(&state, if is_manual_trigger { fire_times.1 } else { cron_target.unwrap_or(fire_times.0).max(fire_times.1) }));
+      fire_times.next_ms =
+        deferred_spec.and_then(|spec| spec.next_fire_ms(&state, if is_manual_trigger { fire_times.fire_ms } else { cron_target.unwrap_or(fire_times.scheduled_ms).max(fire_times.fire_ms) }));
       (task_fn, InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff })
     }
     RepeatDispatchMode::AllowAll { task_fn, was_cron_backoff } => (task_fn, InlineRepeatKind::AllowAll { was_cron_backoff }),

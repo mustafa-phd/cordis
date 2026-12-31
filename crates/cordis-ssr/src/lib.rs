@@ -67,8 +67,8 @@ pub use value::{DEFAULT_MAX_JSON_DEPTH, TemplateValue};
 pub mod __internal {
   pub use crate::escape::{find_attr_escape, find_byte, find_byte2, find_byte3, find_text_escape, first_mask_offset, has_zero_byte, swar_attr_mask, swar_text_mask};
   pub use crate::scan::{
-    AttrScanError, CleanHtmlScanState, CleanHtmlValidator, CloseTagScan, ForeignNsTracker, HtmlAttr, TagOpenError, decode_entities, decode_entities_strict, decode_named_entity, find_closing_brace,
-    find_head_close, find_raw_tag_close, html_tag_name_len, scan_clean_html_chunk, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status, scan_html_attr_with,
-    scan_markup_decl, scan_markup_decl_in, scan_tag_open_with, scan_unquoted_bytes,
+    AttrScanError, CleanHtmlScanState, CleanHtmlValidator, CloseTagScan, ForeignNsTracker, HtmlAttr, HtmlAttrVal, TagOpenError, decode_entities, decode_entities_strict, decode_named_entity,
+    find_closing_brace, find_head_close, find_raw_tag_close, html_tag_name_len, scan_clean_html_chunk, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status,
+    scan_html_attr_with, scan_markup_decl, scan_markup_decl_in, scan_tag_open_with, scan_unquoted_bytes,
   };
 }

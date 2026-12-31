@@ -454,9 +454,9 @@ impl TemplateCache {
       && rtpl.imports.is_empty()
     {
       let scoped = Arc::new(ScopedComponents::from_parts(Some(Arc::clone(rpath)), Some(rtpl.hash), FastMap::default(), FastMap::default(), FastMap::default()));
-      return Ok((ResolvedGraph::new(Arc::clone(&EMPTY_COMPONENTS), scoped), rtpl.summary_flags().0));
+      return Ok((ResolvedGraph::new(Arc::clone(&EMPTY_COMPONENTS), scoped), rtpl.summary_flags().has_host));
     }
-    let (has_root, mut has_host, mut seen, mut queue) = (root.is_some(), root.as_ref().is_some_and(|(_, _, t)| t.summary_flags().0), FastSet::default(), VecDeque::new());
+    let (has_root, mut has_host, mut seen, mut queue) = (root.is_some(), root.as_ref().is_some_and(|(_, _, t)| t.summary_flags().has_host), FastSet::default(), VecDeque::new());
     let cap = root.as_ref().map_or(self.entries.len(), |(_, _, t)| t.imports.len() + 1);
     let (mut by_path, mut hash_to_path) =
       (FastMap::with_capacity_and_hasher(if has_root { 1 } else { cap }, FastBuildHasher::default()), FastMap::with_capacity_and_hasher(cap, FastBuildHasher::default()));
@@ -480,7 +480,7 @@ impl TemplateCache {
         let Some((dep_id, dep_path, dep_tpl)) = resolve_import_path(&cur_path, &imp.path, namespace)?.and_then(|p| self.lookup_node(&p)) else {
           continue;
         };
-        has_host |= skip_id.is_some() && dep_tpl.summary_flags().0;
+        has_host |= skip_id.is_some() && dep_tpl.summary_flags().has_host;
         let imp_name: Arc<str> = Arc::from(imp.name.as_str());
         skip_id.is_none().then(|| (flat.insert(imp.name.clone(), Arc::clone(&dep_tpl)), flat_paths.insert(Arc::clone(&imp_name), (dep_tpl.hash, Arc::clone(&dep_path)))));
         local.insert(imp_name, (Arc::clone(&dep_path), Arc::clone(&dep_tpl)));

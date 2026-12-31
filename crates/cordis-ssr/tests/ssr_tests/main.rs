@@ -735,3 +735,28 @@ pub(crate) fn run_node_vm(js: &str, envs: &[(&str, &str)]) {
 pub(crate) fn run_node_vm_modules(js: &str, envs: &[(&str, &str)]) {
   run_node_vm_with_args(&["--experimental-vm-modules"], js, envs, "node VM modules test");
 }
+
+#[cfg(not(feature = "json"))]
+#[test]
+fn json_feature_disabled_omits_template_value_to_json_string() {
+  trait JsonSymbolAbsentProbe {
+    fn to_json_string(&self) -> &'static str;
+  }
+  impl JsonSymbolAbsentProbe for cordis_ssr::TemplateValue {
+    fn to_json_string(&self) -> &'static str {
+      "absent"
+    }
+  }
+  let val = cordis_ssr::TemplateValue::Int(1);
+  // Inherent methods shadow trait methods; this compiles and returns "absent" only when
+  // `TemplateValue::to_json_string` is omitted under `--no-default-features` / default features.
+  let probe: &'static str = val.to_json_string();
+  assert_eq!(probe, "absent");
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn json_feature_enabled_exposes_template_value_to_json_string() {
+  let json: String = cordis_ssr::TemplateValue::Int(1).to_json_string();
+  assert_eq!(json, "1");
+}

@@ -65,16 +65,16 @@ macro_rules! field_getters {
 }
 
 impl JobContext {
-  pub(super) fn new(s: &JobState, run_number: u64, (scheduled_ms, fire_ms, prev_ms, next_ms): (i64, i64, Option<i64>, Option<i64>), manual: bool, deadline: Option<Instant>) -> Self {
+  pub(super) fn new(s: &JobState, run_number: u64, fire_times: super::scheduler::RepeatFireTimes, manual: bool, deadline: Option<Instant>) -> Self {
     Self(Arc::new(JobContextInner {
       job_id: s.id,
       name: s.name_arc(),
       group: s.group_arc(),
       run_number,
-      scheduled_fire_time_ms: scheduled_ms,
-      fire_time_ms: fire_ms,
-      previous_fire_time_ms: prev_ms,
-      next_fire_time_ms: next_ms,
+      scheduled_fire_time_ms: fire_times.scheduled_ms,
+      fire_time_ms: fire_times.fire_ms,
+      previous_fire_time_ms: fire_times.prev_ms,
+      next_fire_time_ms: fire_times.next_ms,
       consecutive_failures: s.consecutive_failures.load(Ordering::Acquire),
       is_manual_trigger: manual,
       deadline,

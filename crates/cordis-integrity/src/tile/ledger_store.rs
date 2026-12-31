@@ -20,15 +20,22 @@ impl CachedTile {
   }
 }
 pub(crate) type ProofTileCache = [Option<CachedTile>; TILE_LEVEL_COUNT];
-fn tile_coords(tree_size: u64, lo: u64, height: u32) -> Option<(u8, u64, usize, usize, usize)> {
+struct TileCoords {
+  level: u8,
+  tile_idx: u64,
+  offset: usize,
+  count: usize,
+  width: usize,
+}
+fn tile_coords(tree_size: u64, lo: u64, height: u32) -> Option<TileCoords> {
   let (level, count, shift) = ((height / 8) as u8, 1usize << (height % 8), 8 * (height / 8));
   let (global_idx, level_total) = (lo >> shift, tree_size >> shift);
-  let (tile_idx, off, tile_start) = (global_idx >> 8, (global_idx & 0xFF) as usize, global_idx & !0xFF);
+  let (tile_idx, offset, tile_start) = (global_idx >> 8, (global_idx & 0xFF) as usize, global_idx & !0xFF);
   let width = (level <= MAX_TILE_LEVEL && tile_start < level_total).then(|| (level_total - tile_start).min(TILE_WIDTH as u64) as usize)?;
-  (off + count <= width).then_some((level, tile_idx, off, count, width))
+  (offset + count <= width).then_some(TileCoords { level, tile_idx, offset, count, width })
 }
 fn tile_complete_subtree_hash<S: MerkleTileStore + ?Sized>(store: &S, tree_size: u64, lo: u64, height: u32, cache: &mut ProofTileCache) -> Result<Option<Blake3Hash>, IntegrityError> {
-  let Some((level, tile_idx, off, count, width)) = tile_coords(tree_size, lo, height) else { return Ok(None) };
+  let Some(TileCoords { level, tile_idx, offset: off, count, width }) = tile_coords(tree_size, lo, height) else { return Ok(None) };
   let rem_h = height % 8;
   let slot = &mut cache[usize::from(level)];
   if let Some(cached) = slot.as_mut().filter(|c| c.index == tile_idx && c.hashes.len() >= off + count) {
@@ -426,7 +433,7 @@ impl LedgerTileStore {
     self.append_leaf(entry, *leaf_hash)
   }
   pub(crate) fn read_verified_entry(&self, tree_size: u64, seq: u64) -> Result<Option<LedgerEntry>, IntegrityError> {
-    let Some((_, tile_idx, off, _, width)) = tile_coords(tree_size, seq, 0) else { return Ok(None) };
+    let Some(TileCoords { tile_idx, offset: off, width, .. }) = tile_coords(tree_size, seq, 0) else { return Ok(None) };
     let (entry, expected_leaf) = match &self.0 {
       LedgerTileStoreInner::HashIndex(_) => return Ok(None),
       LedgerTileStoreInner::Memory(levels) => {
@@ -459,7 +466,7 @@ impl LedgerTileStore {
     Ok(Some(entry))
   }
   pub(crate) fn has_leaf(&self, tree_size: u64, seq: u64, cache: &mut ProofTileCache) -> Result<bool, IntegrityError> {
-    let Some((_, tile_idx, _, _, width)) = tile_coords(tree_size, seq, 0) else { return Ok(false) };
+    let Some(TileCoords { tile_idx, width, .. }) = tile_coords(tree_size, seq, 0) else { return Ok(false) };
     match &self.0 {
       LedgerTileStoreInner::HashIndex(_) => Ok(false),
       LedgerTileStoreInner::Memory(levels) => Ok(levels.read_slice(0, tile_idx, width).is_some()),
@@ -467,7 +474,7 @@ impl LedgerTileStore {
     }
   }
   fn complete_subtree_hash(&self, tree_size: u64, lo: u64, height: u32, cache: &mut ProofTileCache) -> Result<Option<Blake3Hash>, IntegrityError> {
-    let Some((level, tile_idx, off, count, width)) = tile_coords(tree_size, lo, height) else { return Ok(None) };
+    let Some(TileCoords { level, tile_idx, offset: off, count, width }) = tile_coords(tree_size, lo, height) else { return Ok(None) };
     match &self.0 {
       LedgerTileStoreInner::HashIndex(index) => Ok(index.complete_subtree_hash(level, tile_idx, off, height % 8, width)),
       LedgerTileStoreInner::Memory(levels) => Ok(levels.complete_subtree_hash(level, tile_idx, off, height % 8, width)),

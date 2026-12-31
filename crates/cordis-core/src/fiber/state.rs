@@ -126,7 +126,13 @@ pub(super) struct DisposedCleanup {
   pub(super) dependencies: RealmMap<BindingChain>,
   pub(super) combined_leases: CombinedLeaseBackrefs,
 }
-pub(super) type CleanupParts = (Option<AbortSignal>, Option<AbortSignal>, Chain<Arc<EffectEntry>>, RealmMap<Arc<ServiceBinding>>, CombinedLeaseBackrefs);
+pub(super) struct CleanupParts {
+  pub(super) signal: Option<AbortSignal>,
+  pub(super) tasks_cancel: Option<AbortSignal>,
+  pub(super) disposables: Chain<Arc<EffectEntry>>,
+  pub(super) provisions: RealmMap<Arc<ServiceBinding>>,
+  pub(super) combined_leases: CombinedLeaseBackrefs,
+}
 
 #[derive(Default)]
 pub(super) struct FiberCold {
@@ -197,11 +203,11 @@ impl FiberData {
     }
   }
   pub(super) fn take_cleanup_parts(&mut self) -> CleanupParts {
-    let (sig, tc, prov, leases) = match self.cold.as_deref_mut() {
+    let (signal, tasks_cancel, provisions, combined_leases) = match self.cold.as_deref_mut() {
       Some(c) => (c.signal.take(), c.tasks_cancel.take(), std::mem::take(&mut c.provisions), std::mem::take(&mut c.combined_leases)),
       None => (None, None, RealmMap::default(), Vec::new()),
     };
-    (sig, tc, std::mem::take(&mut self.disposables), prov, leases)
+    CleanupParts { signal, tasks_cancel, disposables: std::mem::take(&mut self.disposables), provisions, combined_leases }
   }
   fn provision_keys(&self) -> Vec<(String, RealmId)> {
     self.cold.as_deref().map_or_else(Vec::new, |c| c.provisions.values().map(|p| (p.name.as_ref().to_owned(), p.realm)).collect())

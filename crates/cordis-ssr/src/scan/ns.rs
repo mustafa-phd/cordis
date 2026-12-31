@@ -63,7 +63,7 @@ impl NsStack {
     self.len == 0 && self.overflow == 0
   }
   #[inline]
-  pub(super) fn foreign_base(&self) -> u8 {
+  fn foreign_base(&self) -> u8 {
     self.stack[..self.len as usize].iter().rposition(|&f| f > 3).map_or(0, |i| (i + 1) as u8)
   }
   fn pop_foreign(&mut self) {
@@ -316,7 +316,7 @@ impl<S: Stack<(u8, usize)>, R: Stack<(u8, u8, usize)>> NsScope<S, R> {
     self.foreign_tmpl.prune(|top| top > cur);
     self.foreign_raw.prune(|(_, l, o)| (l, o) > cur);
   }
-  pub(super) fn push_foreign_tag<const TRACK_FOREIGN_RAW: bool>(&mut self, tag: &[u8]) {
+  fn push_foreign_tag<const TRACK_FOREIGN_RAW: bool>(&mut self, tag: &[u8]) {
     let cur = (self.ns.len, self.ns.overflow);
     if tag.eq_ignore_ascii_case(b"template") {
       self.foreign_tmpl.push(cur);

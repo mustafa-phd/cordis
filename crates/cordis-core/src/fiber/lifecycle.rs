@@ -179,7 +179,7 @@ impl Fiber {
   }
   pub(super) fn attach_disposable_locked(&self, d: &mut FiberData, gen_id: u64, entry: &Arc<EffectEntry>) -> bool {
     if d.is_running() && (self.inner.is_root || d.generation == gen_id) {
-      lock(&entry.state).3 = Some(d.disposables.push_back(Arc::clone(entry)));
+      lock(&entry.state).key = Some(d.disposables.push_back(Arc::clone(entry)));
       true
     } else {
       false

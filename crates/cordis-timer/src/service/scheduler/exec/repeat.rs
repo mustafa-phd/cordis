@@ -48,7 +48,13 @@ pub(in crate::service::scheduler) enum DispatchItem {
   After(OneshotDispatch),
   Repeat(Box<RepeatDispatch>),
 }
-pub(in crate::service::scheduler) type RepeatFireTimes = (i64, i64, Option<i64>, Option<i64>);
+#[derive(Clone, Copy)]
+pub(in crate::service) struct RepeatFireTimes {
+  pub(in crate::service) scheduled_ms: i64,
+  pub(in crate::service) fire_ms: i64,
+  pub(in crate::service) prev_ms: Option<i64>,
+  pub(in crate::service) next_ms: Option<i64>,
+}
 pub(in crate::service::scheduler) struct RepeatDispatch {
   pub(in crate::service::scheduler) state: Arc<JobState>,
   pub(in crate::service::scheduler) ctx: Context,
@@ -200,7 +206,11 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
       (mode, 1, state.next_run_ms())
     }
   };
-  (Some(RepeatDispatch { state, ctx, label, run_number, fire_times: (scheduled_ms, now_ms, prev_fire_ms, next_fire_ms), is_manual_trigger, mode }), newly_running, None)
+  (
+    Some(RepeatDispatch { state, ctx, label, run_number, fire_times: RepeatFireTimes { scheduled_ms, fire_ms: now_ms, prev_ms: prev_fire_ms, next_ms: next_fire_ms }, is_manual_trigger, mode }),
+    newly_running,
+    None,
+  )
 }
 
 type FinishRepeatMode = Result<(Option<Instant>, Option<i64>), u64>;
@@ -396,7 +406,7 @@ pub(in crate::service::scheduler) fn invoke_repeat_fn(
   let timeout_at = state.opts().and_then(|o| o.run_timeout).and_then(|d| start.checked_add(d).map(|dl| (d, dl)));
   let job_ctx = task_fn.0.then(|| JobContext::new(state, run_number, fire_times, is_manual_trigger, timeout_at.map(|(_, dl)| dl)));
   job_ctx.as_ref().filter(|_| sched.sync.draining.load(Ordering::Acquire)).inspect(|jctx| jctx.cancel());
-  let res = match start_and_invoke(ctx, state, run_number, fire_times.1, is_manual_trigger, || (task_fn.1)(job_ctx.clone())) {
+  let res = match start_and_invoke(ctx, state, run_number, fire_times.fire_ms, is_manual_trigger, || (task_fn.1)(job_ctx.clone())) {
     None => Ok(RunOutcome::Cancelled),
     Some(Err(payload)) => Ok(RunOutcome::Panicked(payload)),
     Some(Ok(fut)) => Err(fut),
@@ -446,8 +456,15 @@ pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Schedul
         task_opt.map(|mut task_fn| {
           let started_at = Instant::now();
           let (fms, start_gen) = (guard.sched.clock.now_ms_at(started_at), guard.state.interrupt_gen());
-          let (timeout_at, job_ctx, fut_or_out) =
-            invoke_repeat_fn(&guard.sched, &task_ctx, &guard.state, &mut task_fn, (run.run_number, run.is_manual_trigger), (scheduled_ms, fms, prev_ms, next_ms), started_at);
+          let (timeout_at, job_ctx, fut_or_out) = invoke_repeat_fn(
+            &guard.sched,
+            &task_ctx,
+            &guard.state,
+            &mut task_fn,
+            (run.run_number, run.is_manual_trigger),
+            RepeatFireTimes { scheduled_ms, fire_ms: fms, prev_ms, next_ms },
+            started_at,
+          );
           drop(return_repeat_task_locked(&mut lock(&shard.inner), guard.state.id, task_fn));
           ResolvedCancelOther { started_at, timeout_at, job_ctx, fut_or_out, start_gen }
         })

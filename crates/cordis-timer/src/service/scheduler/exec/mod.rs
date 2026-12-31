@@ -11,6 +11,7 @@ use crate::service::types::{
 };
 use cordis_core::lock::lock;
 use cordis_core::{AbortSignal, BoxFuture, Context, CoreError, FastMap};
+pub(in crate::service) use repeat::RepeatFireTimes;
 pub(super) use repeat::*;
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
@@ -329,7 +330,7 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
       Ok(done) => done,
     };
     if needs_prune {
-      sched_opt.as_ref().cloned().or_else(|| shard.sched()).inspect(|s| s.schedule_reclaim_if_idle());
+      sched_opt.as_ref().cloned().or_else(|| shard.sched()).inspect(Scheduler::schedule_reclaim_if_idle);
     } else {
       shard.maybe_wake(sched_opt.as_ref(), driver_gen, should_notify)
     }
@@ -453,8 +454,15 @@ pub(super) fn prepare_after_dispatch_slot(
   let newly_running = job.state.flags.fetch_or(FLAG_RUNNING, Ordering::AcqRel) & FLAG_RUNNING == 0;
   let ((run_number, prev_ms), state, ctx) = (job.state.record_run(now_ms), Arc::clone(&job.state), job.ctx.clone());
   is_manual_trigger.then(|| inner.heap_remove_slot(slot));
-  let job_ctx = matches!(task, AfterTask::WithContext(_))
-    .then(|| JobContext::new(&state, run_number, (scheduled_ms, now_ms, prev_ms, None), is_manual_trigger, state.opts().and_then(|o| o.run_timeout).and_then(|d| now.checked_add(d))));
+  let job_ctx = matches!(task, AfterTask::WithContext(_)).then(|| {
+    JobContext::new(
+      &state,
+      run_number,
+      RepeatFireTimes { scheduled_ms, fire_ms: now_ms, prev_ms, next_ms: None },
+      is_manual_trigger,
+      state.opts().and_then(|o| o.run_timeout).and_then(|d| now.checked_add(d)),
+    )
+  });
   (Some(OneshotDispatch { state, ctx, run_number, fire_time_ms: now_ms, is_manual_trigger, task, job_ctx }), newly_running, None)
 }
 

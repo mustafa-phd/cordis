@@ -235,7 +235,7 @@ impl ExecProgram {
         check_max(self.visited_ops <= self.prog.ops.len(), || format!("op graph visits {} ops exceeding table length {}", self.visited_ops, self.prog.ops.len()))?;
         for &op in &self.prog.ops[r] {
           if !matches!(op, ExecOp::BatchRun(_)) {
-            self.summary.3 = self.summary.3.saturating_add(1);
+            self.summary.op_count = self.summary.op_count.saturating_add(1);
           }
           match op {
             ExecOp::StaticHtml(sp) => {
@@ -311,7 +311,7 @@ impl ExecProgram {
               self.validator.restore(saved);
             }
             ExecOp::Loop(idx) => {
-              self.summary.1 = true;
+              self.summary.has_loop = true;
               let lp = self.prog.loops[check_table_idx(idx, self.prog.loops.len(), "loop")?];
               self.prog.check_expr(lp.iterable_prog)?;
               self.prog.check_span(lp.span)?;
@@ -375,9 +375,9 @@ impl ExecProgram {
               self.validator.restore(saved);
             }
             ExecOp::ComponentCall(idx) => {
-              self.summary.2 = true;
+              self.summary.has_comp = true;
               let comp = &self.prog.components[check_table_idx(idx, self.prog.components.len(), "component")?];
-              self.summary.3 = self.summary.3.saturating_add(comp.props.len());
+              self.summary.op_count = self.summary.op_count.saturating_add(comp.props.len());
               for &(k, ref arg) in &comp.props {
                 self.prog.check_str_span(k)?;
                 match arg {
@@ -424,7 +424,7 @@ impl ExecProgram {
       fm_slots,
       max_depth: depth_limit,
       visited_ops: 0,
-      summary: (has_host_call, false, false, self.fm_bindings.len().saturating_add(self.expr_progs.len())),
+      summary: InlineSummary { has_host: has_host_call, has_loop: false, has_comp: false, op_count: self.fm_bindings.len().saturating_add(self.expr_progs.len()) },
       est: expr_lit_bytes,
       validator: CleanHtmlValidator::default(),
     };

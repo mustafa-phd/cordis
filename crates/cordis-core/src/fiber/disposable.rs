@@ -78,14 +78,26 @@ pub(super) enum InternalDisposer {
   ScopeStore(Arc<ScopeStore>),
 }
 
-type EffectState = (Vec<Arc<EffectEntry>>, Option<InternalDisposer>, Option<Weak<FiberInner>>, Option<Key>);
+#[derive(Default)]
+pub(super) struct EffectState {
+  children: Vec<Arc<EffectEntry>>,
+  disposer: Option<InternalDisposer>,
+  owner: Option<Weak<FiberInner>>,
+  pub(super) key: Option<Key>,
+}
 pub(super) struct DoneOnDrop(Arc<EffectEntry>);
 impl Drop for DoneOnDrop {
   fn drop(&mut self) {
     self.0.mark_done();
   }
 }
-type EffectStep = (u64, Option<InternalDisposer>, Option<Weak<FiberInner>>, Option<Key>, Option<DoneOnDrop>);
+struct EffectStep {
+  id: u64,
+  disposer: Option<InternalDisposer>,
+  owner: Option<Weak<FiberInner>>,
+  key: Option<Key>,
+  done_guard: Option<DoneOnDrop>,
+}
 pub(crate) struct EffectEntry {
   pub(super) id: u64,
   pub(super) label: Option<EffectLabel>,
@@ -136,7 +148,7 @@ impl EffectEntry {
     if self.disposed.load(Ordering::Acquire) {
       return None;
     }
-    match &lock(&self.state).1 {
+    match &lock(&self.state).disposer {
       Some(InternalDisposer::EventHook { bus, entry }) => Some(f(bus, entry)),
       _ => None,
     }
@@ -156,15 +168,15 @@ impl EffectEntry {
   pub(super) fn detach_from_owner(&self) {
     let (o, k) = {
       let mut st = lock(&self.state);
-      (st.2.take(), st.3.take())
+      (st.owner.take(), st.key.take())
     };
     Self::detach_step(self.id, o, k);
   }
   pub(super) fn detach_from_known_owner(&self, owner: &FiberInner) {
     let k = {
       let mut st = lock(&self.state);
-      st.2 = None;
-      st.3.take()
+      st.owner = None;
+      st.key.take()
     };
     if let Some(k) = k {
       Self::detach_from_inner(self.id, owner, k);
@@ -178,7 +190,7 @@ impl EffectEntry {
       disposed: AtomicBool::new(false),
       done: AtomicBool::new(!has_async_subtree),
       done_notify: OnceLock::new(),
-      state: Mutex::new((children, disposer, owner, key)),
+      state: Mutex::new(EffectState { children, disposer, owner, key }),
     })
   }
   pub(super) fn from_output(output: EffectOutput, label: Option<EffectLabel>, owner: Option<Weak<FiberInner>>) -> Arc<Self> {
@@ -209,19 +221,20 @@ impl EffectEntry {
       _ => Ok(()),
     }
   }
-  fn collect_steps(id: u64, (ch, d, o, k): EffectState) -> Vec<EffectStep> {
-    if ch.is_empty() {
-      return vec![(id, d, o, k, None)];
+  fn collect_steps(id: u64, EffectState { children, disposer, owner, key }: EffectState) -> Vec<EffectStep> {
+    if children.is_empty() {
+      return vec![EffectStep { id, disposer, owner, key, done_guard: None }];
     }
-    let (mut stack, mut steps): (Vec<Result<Arc<EffectEntry>, EffectStep>>, _) = (std::iter::once(Err((id, d, o, k, None))).chain(ch.into_iter().map(Ok)).collect(), Vec::new());
+    let (mut stack, mut steps): (Vec<Result<Arc<EffectEntry>, EffectStep>>, _) =
+      (std::iter::once(Err(EffectStep { id, disposer, owner, key, done_guard: None })).chain(children.into_iter().map(Ok)).collect(), Vec::new());
     while let Some(frame) = stack.pop() {
       match frame {
         Err(step) => steps.push(step),
         Ok(node) if !node.disposed.swap(true, Ordering::SeqCst) => {
-          let (c, d, o, k) = std::mem::take(&mut *lock(&node.state));
+          let EffectState { children, disposer, owner, key } = std::mem::take(&mut *lock(&node.state));
           let child_done = node.done_guard();
-          stack.push(Err((node.id, d, o, k, child_done)));
-          stack.extend(c.into_iter().map(Ok));
+          stack.push(Err(EffectStep { id: node.id, disposer, owner, key, done_guard: child_done }));
+          stack.extend(children.into_iter().map(Ok));
         }
         Ok(_) => {}
       }
@@ -229,15 +242,15 @@ impl EffectEntry {
     steps
   }
   pub(super) fn run_sync_steps(id: u64, state: EffectState, detach: bool, mode: &mut SyncMode<'_>) -> Result<(), CoreError> {
-    if state.0.is_empty() {
-      let res = Self::run_sync_disposer(state.1, mode);
+    if state.children.is_empty() {
+      let res = Self::run_sync_disposer(state.disposer, mode);
       if detach {
-        Self::detach_step(id, state.2, state.3);
+        Self::detach_step(id, state.owner, state.key);
       }
       return res;
     }
     let mut err = None;
-    for (sid, disposer, owner, key, _child_done) in Self::collect_steps(id, state) {
+    for EffectStep { id: sid, disposer, owner, key, done_guard: _child_done } in Self::collect_steps(id, state) {
       err = err.or_else(|| Self::run_sync_disposer(disposer, mode).err());
       if detach {
         Self::detach_step(sid, owner, key);
@@ -258,16 +271,16 @@ impl EffectEntry {
         return false;
       }
       let cs = lock(&c.state);
-      let ok = match (&cs.1, child_depth) {
+      let ok = match (&cs.disposer, child_depth) {
         (Some(InternalDisposer::User(DisposerFn::Sync(_)) | InternalDisposer::EventHook { .. }) | None, _) => true,
         (Some(InternalDisposer::ScopeStore(store)), _) => store.is_sync_disposable(),
-        (Some(InternalDisposer::ChildFiber(child)), Some(depth)) => !depth.is_some_and(|d| d > 64) && cs.0.is_empty() && depth.is_none_or(|d| child.can_dispose_sync_tree(d + 1)),
+        (Some(InternalDisposer::ChildFiber(child)), Some(depth)) => !depth.is_some_and(|d| d > 64) && cs.children.is_empty() && depth.is_none_or(|d| child.can_dispose_sync_tree(d + 1)),
         _ => false,
       };
-      if !ok || (child_depth.is_some() && !cs.0.is_empty()) {
+      if !ok || (child_depth.is_some() && !cs.children.is_empty()) {
         return false;
       }
-      stack.extend(cs.0.iter().cloned());
+      stack.extend(cs.children.iter().cloned());
     }
     true
   }
@@ -296,7 +309,7 @@ impl EffectEntry {
   pub(super) async fn run_async_parts(id: u64, state: EffectState, detach: bool, user_timeout_owner: Option<Option<Fiber>>) -> Result<(), CoreError> {
     let mut err = None;
     let mut user_deadline: Option<Deadline> = None;
-    for (sid, disposer, owner, key, _child_done) in Self::collect_steps(id, state) {
+    for EffectStep { id: sid, disposer, owner, key, done_guard: _child_done } in Self::collect_steps(id, state) {
       let res = match disposer {
         Some(InternalDisposer::User(DisposerFn::Async(f))) => match &user_timeout_owner {
           Some(owner_opt) => {
@@ -371,24 +384,24 @@ impl Disposable {
       self.entry.wait_done().await;
       return Ok(());
     };
-    if p.0.is_empty()
-      && matches!(p.1, Some(InternalDisposer::Provider { .. }))
-      && let Some(InternalDisposer::Provider { svcs, binding }) = p.1.take()
+    if p.children.is_empty()
+      && matches!(p.disposer, Some(InternalDisposer::Provider { .. }))
+      && let Some(InternalDisposer::Provider { svcs, binding }) = p.disposer.take()
     {
       let done = self.entry.done_guard();
-      let inline_detach = p.2.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&binding.ctx.fiber().inner))).then(|| p.3.map(|k| (k, self.entry.id))).flatten();
+      let inline_detach = p.owner.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&binding.ctx.fiber().inner))).then(|| p.key.map(|k| (k, self.entry.id))).flatten();
       let (removed, had_deps) = svcs.unregister_binding_with_detach(&binding, binding.ctx.fiber().is_ready(), inline_detach);
       if !removed || !had_deps {
         if removed {
           svcs.wake_contenders(&binding.name, binding.realm);
         }
         if inline_detach.is_none() {
-          EffectEntry::detach_step(self.entry.id, p.2.take(), p.3.take());
+          EffectEntry::detach_step(self.entry.id, p.owner.take(), p.key.take());
         }
         return Ok(());
       }
-      let owner_fiber = p.2.as_ref().and_then(Weak::upgrade).map(|inner| Fiber { inner });
-      let fallback_detach = inline_detach.is_none().then(|| (self.entry.id, p.2.take(), p.3.take()));
+      let owner_fiber = p.owner.as_ref().and_then(Weak::upgrade).map(|inner| Fiber { inner });
+      let fallback_detach = inline_detach.is_none().then(|| (self.entry.id, p.owner.take(), p.key.take()));
       return spawn_tracked_dispose(owner_fiber.as_ref(), async move {
         let _done = done;
         let _wake = DropGuard(Some(|| svcs.wake_contenders(&binding.name, binding.realm)));
@@ -400,7 +413,7 @@ impl Disposable {
       })
       .await;
     }
-    let owner_fiber = p.2.as_ref().and_then(Weak::upgrade).map(|inner| Fiber { inner });
+    let owner_fiber = p.owner.as_ref().and_then(Weak::upgrade).map(|inner| Fiber { inner });
     let entry = Arc::clone(&self.entry);
     let owner_for_cleanup = owner_fiber.clone();
     spawn_tracked_dispose(owner_fiber.as_ref(), async move {

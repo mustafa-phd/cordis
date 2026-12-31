@@ -63,8 +63,7 @@ impl WasmHmr {
     let (raw_root, canonical_root) = lock(&self.inner.watches)
       .iter()
       .find(|e| Arc::as_ptr(&e.watcher) as usize == wptr)
-      .map(|e| (Arc::clone(&e.raw_root), Arc::clone(&e.norm_canon_root)))
-      .unwrap_or_else(|| Self::watcher_roots(watcher, None));
+      .map_or_else(|| Self::watcher_roots(watcher, None), |e| (Arc::clone(&e.raw_root), Arc::clone(&e.norm_canon_root)));
     Arc::new(move |inv| {
       let norm_path = Self::normalize_watch_path_cow(&inv.path);
       let rel = norm_path.strip_prefix(canonical_root.as_ref()).or_else(|_| norm_path.strip_prefix(raw_root.as_ref())).unwrap_or(norm_path.as_ref());
@@ -241,8 +240,7 @@ impl WasmHmr {
     let (watcher_canon, already_canon) = lock(&self.inner.watches)
       .iter()
       .find(|e| Arc::as_ptr(&e.watcher) as usize == wkey)
-      .map(|e| (Arc::clone(&e.norm_canon_root), e.canon_root.is_some()))
-      .unwrap_or_else(|| (Self::watcher_roots(&watcher, None).1, false));
+      .map_or_else(|| (Self::watcher_roots(&watcher, None).1, false), |e| (Arc::clone(&e.norm_canon_root), e.canon_root.is_some()));
     let root_dir = {
       let mut map = lock(&self.inner.template_caches);
       let entry = map.entry(ckey).or_insert_with(|| TrackedTemplateCache::new(Arc::clone(&cache), service.take(), None, None, None, HashSet::new(), 0));
