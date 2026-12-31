@@ -58,7 +58,7 @@ pub(in crate::stream) fn alloc_slot_id(nid: &mut u64, budget: &mut WalkBudget) -
   Some(id)
 }
 pub(in crate::stream) fn emit_slot_marker<T: TmplSink>(tmpl: &mut T, out: &mut String, prefix: &str, id: u64) {
-  let suffix = if tmpl.state().is_some_and(|s| s.in_foreign()) { "\"/>" } else { "\"></template>" };
+  let suffix = if tmpl.state().is_some_and(|s| crate::scan::Html5State::from(&**s).in_foreign) { "\"/>" } else { "\"></template>" };
   tmpl.emit_ok(out, None, false, |o| write_tpl_open(o, "cordis-s-", prefix, id, Some("data-cordis-s"), suffix));
 }
 pub(super) fn push_pend(v: &mut Vec<PendItem>, nid: &mut u64, err_fb: Option<Box<Html>>, content: SuspFut, budget: &mut WalkBudget) -> Option<u64> {
@@ -106,19 +106,19 @@ pub(super) fn write_island_open_prefix(n: &str, d: Option<&ClientDirective>, mod
 pub(in crate::stream) fn initial_capacity(html: &Html) -> usize {
   match html {
     Html::Text(s) | Html::Raw(s) => s.len(),
-    Html::TypedChunk(c) => c.0.len(),
+    Html::TypedChunk(c) => c.as_str().len(),
     Html::Fragment(v) => {
       let sum = v
         .iter()
         .take(16)
         .map(|x| match x {
           Html::Raw(s) | Html::Text(s) => s.len(),
-          Html::TypedChunk(c) => c.0.len(),
+          Html::TypedChunk(c) => c.as_str().len(),
           _ => 0,
         })
         .fold(0usize, usize::saturating_add);
       sum.saturating_add(
-        if matches!(v.first(), Some(Html::Raw(r)) if has_ascii_prefix(r, b"<!doctype html>")) || matches!(v.first(), Some(Html::TypedChunk(c)) if has_ascii_prefix(&c.0, b"<!doctype html>")) {
+        if matches!(v.first(), Some(Html::Raw(r)) if has_ascii_prefix(r, b"<!doctype html>")) || matches!(v.first(), Some(Html::TypedChunk(c)) if has_ascii_prefix(c.as_str(), b"<!doctype html>")) {
           4096
         } else {
           0

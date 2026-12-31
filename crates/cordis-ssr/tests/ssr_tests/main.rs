@@ -5,6 +5,8 @@ use cordis_ssr::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, H
 #[cfg(feature = "runtime")]
 mod escape_and_sanitize;
 #[cfg(feature = "runtime")]
+mod html5_mxss_corpus;
+#[cfg(feature = "runtime")]
 mod render_and_streaming;
 
 #[cfg(feature = "runtime")]

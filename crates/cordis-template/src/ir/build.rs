@@ -88,7 +88,12 @@ impl ExecProgram {
     match (val, ctx) {
       (TemplateValue::Null, _) => {}
       (TemplateValue::Bool(b), _) => tmp.push_str(if *b { "true" } else { "false" }),
-      (TemplateValue::Int(n), _) => crate::eval::push_i64_str(&mut tmp, *n),
+      (TemplateValue::Int(n), _) => {
+        let mut buf = [0u8; 21];
+        for &b in cordis_integrity::ascii::fmt_i64(*n, &mut buf) {
+          tmp.push((b & 0x7f) as char);
+        }
+      }
       (TemplateValue::String(s), None) => tmp.push_str(s),
       (TemplateValue::String(s), Some(EscapeContext::Text)) => cordis_ssr::write_escaped_text(s, &mut tmp),
       (TemplateValue::String(s), Some(EscapeContext::AttrQuoted | EscapeContext::AttrUnquoted)) => cordis_ssr::write_escaped_attr(s, &mut tmp),
@@ -280,7 +285,7 @@ impl ExecProgram {
     }
   }
   pub(super) fn straight_line_op_cost(&self, op: &ExecOp) -> Option<(u32, u32, u16)> {
-    let san = |ctx: Option<EscapeContext>| u32::from(ctx.and_then(SanitizedAttrKind::from_escape_context).is_some());
+    let san = |ctx: Option<EscapeContext>| u32::from(ctx.and_then(|c| SanitizedAttrKind::try_from(c).ok()).is_some());
     match *op {
       ExecOp::StaticHtml(span) => Some((1, span.1, 0)),
       ExecOp::CspNonceAttr | ExecOp::CspNonceAttrIfMissing | ExecOp::CspNonceMark(_) => Some((1, 0, 0)),

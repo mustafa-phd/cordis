@@ -6,7 +6,7 @@ use crate::{
   head::HeadCollector,
   html::{Attrs, Html, TemplateChunkFlags},
   sanitize::TagFlags,
-  scan::{Html5Scanner, TemplateScanState},
+  scan::{Html5Scanner, Html5State, TemplateScanState},
   stream::{DeferFut, Pend, SuspFut},
 };
 use std::{borrow::Cow, prelude::v1::*};
@@ -63,23 +63,23 @@ impl TmplSink for WithTmpl<'_> {
   }
   #[inline(always)]
   fn suppresses_nonce(&self) -> bool {
-    self.0.suppresses_nonce()
+    Html5State::from(&**self.0).suppresses_nonce
   }
   #[inline(always)]
   fn blocks_slot_markers(&self) -> bool {
-    self.0.blocks_slot_markers()
+    Html5State::from(&**self.0).blocks_slot_markers
   }
   #[inline(always)]
   fn in_template(&self) -> bool {
-    self.0.in_template()
+    Html5State::from(&**self.0).in_template
   }
   #[inline(always)]
   fn push_raw(&mut self, r: &str, out: &mut String) {
-    self.0.push_raw(r, out);
+    self.0.push(Some((Cow::Borrowed(r), TemplateChunkFlags::EMPTY)), out);
   }
   #[inline(always)]
   fn push_typed_chunk(&mut self, s: Cow<'static, str>, flags: TemplateChunkFlags, out: &mut String) {
-    self.0.push_typed_chunk(s, flags, out);
+    self.0.push(Some((s, flags)), out);
   }
   #[inline(always)]
   fn emit(&mut self, out: &mut String, elem: Option<(&str, TagFlags, bool)>, plain_text: bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool {
@@ -176,17 +176,17 @@ impl BufferedWalk {
   fn seed_html5_from_prefix(&mut self, out: &str, budget: &mut WalkBudget) {
     self.track_rawtext = true;
     if let Some(pre) = self.hs.shell.0.as_deref() {
-      budget.html5.feed_raw(pre);
+      budget.html5.apply(crate::scan::Html5Op::FeedRaw(pre));
     }
     for seg in &self.segs {
       match seg {
-        Seg::Html(h) => budget.html5.feed_raw(h),
-        Seg::CleanHtml(h) if !budget.html5.is_root_data() => budget.html5.feed_raw(h),
+        Seg::Html(h) => budget.html5.apply(crate::scan::Html5Op::FeedRaw(h)),
+        Seg::CleanHtml(h) if !Html5State::from(&budget.html5).is_root_data => budget.html5.apply(crate::scan::Html5Op::FeedRaw(h)),
         _ => {}
       }
     }
-    if self.dirty_tail || !budget.html5.is_root_data() {
-      budget.html5.feed_raw(out);
+    if self.dirty_tail || !Html5State::from(&budget.html5).is_root_data {
+      budget.html5.apply(crate::scan::Html5Op::FeedRaw(out));
     }
   }
   fn push_seg_clean(&mut self, out: &mut String, seg: Seg, budget: &mut WalkBudget) {
@@ -260,7 +260,7 @@ impl WalkMode for BufferedWalk {
     if blocked {
       self.blocked_slots.push(id);
     }
-    if !budget.html5.is_root_data() {
+    if !Html5State::from(&budget.html5).is_root_data {
       self.slot_scanners.push((id, Box::new(budget.html5.clone())));
     }
     self.push_seg_clean(out, Seg::Slot(id), budget);

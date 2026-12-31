@@ -12,7 +12,7 @@ pub(super) use self::{
 use super::{EvalEnv, HostLookup, InlineSlots, NULL_VALUE, Props, SlotVal, VmBudget};
 use crate::{
   error::{SourceSpan, TemplateError, VmErrorKind},
-  ir::{ExecProgram, ExprInstr, ExprProgView, HostEntry, MAX_EXPR_STACK, PropSchema, SimpleRef},
+  ir::{ExecProgram, ExprInstr, HostEntry, MAX_EXPR_STACK, PropSchema, SimpleRef},
 };
 use cordis_ssr::TemplateValue;
 use std::{borrow::Cow, collections::BTreeMap};
@@ -43,7 +43,7 @@ pub(super) fn run_frontmatter<'a>(
 ) -> Result<InlineSlots<Option<Cow<'a, TemplateValue>>, 4>, TemplateError> {
   let mut slots = InlineSlots::new_with(fm_slots as usize, size_of::<Option<Cow<'a, TemplateValue>>>(), || None, budget, SourceSpan::default())?;
   let env = EvalEnv { props, prop_schema, slots: &[], nonce, require_nonce };
-  for &(slot, prog_idx, sp_idx) in &prog.fm_bindings {
+  for &(slot, prog_idx, sp_idx) in prog.view().fm_bindings {
     let sp = prog.span(sp_idx);
     budget.charge_fuel(1, sp)?;
     let val = eval_expr_prog_inner(prog, prog_idx, (&env, ExprSlots::Frontmatter(slots.as_slice())), hosts, budget, sp, false)?.into_cow_cloned(budget, sp)?;
@@ -83,7 +83,7 @@ where
           budget.check_depth(1, sp)?;
           budget.charge_fuel(1, sp)?;
         }
-        tv_field(pv, prog.prop_name(prop_id), prog, span)
+        tv_field(pv, prog.pool_str(prog.view().prop_names[prop_id as usize]), prog, span)
       }
       (Some(v), false) => Ok(SlotVal::Ref(v)),
       (None, _) => Ok(SlotVal::Empty),
@@ -142,7 +142,7 @@ fn eval_expr_prog_inner<'a, 'e>(
 where
   'a: 'e,
 {
-  let ExprProgView { instrs, static_fuel, max_depth, max_stack } = prog.expr_prog(prog_idx);
+  let (instrs, static_fuel, max_depth, max_stack) = prog.expr_prog(prog_idx);
   if !precharged {
     budget.check_depth(max_depth as usize, sp)?;
     budget.charge_fuel(u64::from(static_fuel), sp)?;
@@ -169,7 +169,7 @@ where
       ExprInstr::PushBool(b) => stack_push(stack, &mut top, FastVal::Bool(b), sp)?,
       ExprInstr::PushNull => stack_push(stack, &mut top, FastVal::Null, sp)?,
       ExprInstr::PushStr(s) => stack_push(stack, &mut top, FastVal::Str(prog.pool_str(s)), sp)?,
-      ExprInstr::PushConst(idx) => stack_push(stack, &mut top, FastVal::from_borrowed(prog.const_val(idx)), sp)?,
+      ExprInstr::PushConst(idx) => stack_push(stack, &mut top, FastVal::from_borrowed(&prog.view().consts[idx as usize]), sp)?,
       ExprInstr::LoadLocal(slot) => stack_push(stack, &mut top, slots.get(slot).to_fast(), sp)?,
       ExprInstr::LoadLocalField(slot, fspan) => {
         let v = match slots.get(slot) {
@@ -202,7 +202,7 @@ where
       }
       ExprInstr::LoadPropField(prop_id, check_props_key) => {
         let v = match env.get_prop_field(prop_id, prog, check_props_key) {
-          (Some(pv), true) => ((budget.check_depth(1, sp)?, budget.charge_fuel(1, sp)?), fast_field(FastVal::from_borrowed(pv), prog.prop_name(prop_id), sp)?).1,
+          (Some(pv), true) => ((budget.check_depth(1, sp)?, budget.charge_fuel(1, sp)?), fast_field(FastVal::from_borrowed(pv), prog.pool_str(prog.view().prop_names[prop_id as usize]), sp)?).1,
           (Some(v), false) => FastVal::from_borrowed(v),
           (None, _) => FastVal::Null,
         };
@@ -300,7 +300,7 @@ where
           .map_err(host_err),
           HostEntry::Postcard { func, max_payload_bytes } => {
             let owned = if n == 0 { Vec::new() } else { (budget.charge_alloc(n, sp)?, drain_owned(args_slice, budget, sp)?).1 };
-            call_postcard_host(func, &owned, *max_payload_bytes, budget, sp)
+            call_postcard_host(func.as_ref(), &owned, *max_payload_bytes, budget, sp)
           }
         }?;
         budget.check_cancelled(sp)?;

@@ -90,7 +90,15 @@ fn write_sanitized_other(s: &str, kind: SanitizedAttrKind, precharged: usize, ou
     SanitizedAttrKind::Srcset => s.len().saturating_mul("about:blank".len()),
     SanitizedAttrKind::Style => s.len().saturating_mul(6),
   };
-  write_optimistic_charged(max_out, precharged, out, |buf| kind.write_escaped(s, buf), |out| write_sanitized_slow(s, kind, precharged, out))
+  write_optimistic_charged(
+    max_out,
+    precharged,
+    out,
+    |buf| {
+      let _ = kind.visit(s, &mut |seg| (cordis_ssr::write_escaped_attr(seg, buf), Ok::<(), std::convert::Infallible>(())).1);
+    },
+    |out| write_sanitized_slow(s, kind, precharged, out),
+  )
 }
 
 #[inline]
@@ -115,7 +123,7 @@ pub(super) fn write_str_ctx<const FAST: bool>(s: &str, out: &mut HtmlOut<'_>, ct
     Some(EscapeContext::Text) => write_escaped_fast::<false, false>(s, precharged, out),
     Some(EscapeContext::AttrQuoted) => write_escaped_fast::<true, false>(s, precharged, out),
     Some(EscapeContext::AttrUnquoted) => write_escaped_fast::<true, true>(s, precharged, out),
-    Some(c) => SanitizedAttrKind::from_escape_context(c).map_or(Ok(()), |k| write_sanitized_charged::<FAST>(s, k, precharged, out)),
+    Some(c) => SanitizedAttrKind::try_from(c).ok().map_or(Ok(()), |k| write_sanitized_charged::<FAST>(s, k, precharged, out)),
     None if !s.is_empty() => {
       if s.len() > precharged {
         out.budget.charge_alloc(s.len() - precharged, out.prog.span(out.span))?;

@@ -53,7 +53,7 @@ fn exec_leaf_cold<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, budget: &
       }
     }
     ExecOp::GuardedAttr(idx) => {
-      let GuardedExec { prefix_quote: pq_sp, quote, target, span } = prog.guarded[idx as usize];
+      let GuardedExec { prefix_quote: pq_sp, quote, target, span } = prog.view().guarded[idx as usize];
       if let GuardedTarget::Ref(r) = target {
         let v = if FAST { eval_simple_ref::<1, false>(budget, r, prog, env, slot_slice, span)? } else { eval_simple_ref::<1, true>(budget, r, prog, env, slot_slice, span)? };
         write_guarded_simple(prog.pool_str(pq_sp), quote, v, &mut HtmlOut { budget, prog, span, buf })?;
@@ -147,7 +147,7 @@ pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, 
       }
     }
     ExecOp::WriteLocalFieldTernary(idx) => {
-      let t = prog.ternaries[idx as usize];
+      let t = prog.view().ternaries[idx as usize];
       if !FAST {
         let sp = prog.span(t.span);
         budget.check_depth(2, sp)?;

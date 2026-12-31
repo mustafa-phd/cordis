@@ -8,7 +8,7 @@ use super::{
 use crate::{
   cache::ScopeMap,
   error::{SourceSpan, TemplateError},
-  ir::{CompiledTemplate, ComponentExec, DEFAULT_SLOT, ExecOp, ExecProgram, FastPropArg},
+  ir::{CompiledTemplate, ComponentExec, ExecOp, ExecProgram, FastPropArg},
 };
 use cordis_ssr::TemplateValue;
 use std::{borrow::Cow, cell::RefCell, collections::HashMap, path::Path, sync::Arc};
@@ -79,8 +79,8 @@ impl<'a> Eval<'_, 'a> {
   }
   #[inline(never)]
   pub(super) fn exec_slot_fallback(&mut self, idx: u32, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
-    let (name, fallback) = frame.prog.slots[idx as usize];
-    let key = name.map_or(DEFAULT_SLOT, |n| frame.prog.pool_str(n));
+    let (name, fallback) = frame.prog.view().slots[idx as usize];
+    let key = name.map_or("default", |n| frame.prog.pool_str(n));
     let pending = if let Some(p) = self.ctx.async_slots.and_then(|m| m.get(key)) {
       Some(PendingSource::AsyncSlot(Arc::clone(p)))
     } else if let Some(s) = name.map(|n| frame.prog.pool_str(n))
@@ -93,7 +93,7 @@ impl<'a> Eval<'_, 'a> {
     if let Some(src) = pending {
       let fb = if fallback.0 >= fallback.1 || !self.allow_async || self.depth >= self.ctx.max_component_depth {
         None
-      } else if let [ExecOp::StaticHtml(sp)] = frame.prog.ops_slice(fallback) {
+      } else if let [ExecOp::StaticHtml(sp)] = &frame.prog.view().ops[fallback.0 as usize..fallback.1 as usize] {
         self.budget.charge_fuel(1, SourceSpan::default())?;
         (sp.1 > 0)
           .then(|| {
@@ -107,16 +107,17 @@ impl<'a> Eval<'_, 'a> {
       out.push_pending(self.budget, self.allow_async, fb, src)?;
     } else if fallback.0 < fallback.1 {
       self.depth += 1;
-      let r = self.with_op_depth(SourceSpan::default(), |e| e.exec_ops(frame.prog.ops_slice(fallback), frame, out));
+      let r = self.with_op_depth(SourceSpan::default(), |e| e.exec_ops(&frame.prog.view().ops[fallback.0 as usize..fallback.1 as usize], frame, out));
       (self.depth -= 1, r?).1
     }
     Ok(())
   }
   pub(super) fn exec_component_call(&mut self, idx: u32, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let EvalFrame { prog, scope, plan_node, .. } = frame;
-    let comp = &prog.components[idx as usize];
+    let comp = &prog.view().components[idx as usize];
     if let Some(call) = self.ctx.resolved_plan.zip(plan_node).and_then(|(p, n)| p.call(n, idx)) {
-      return self.dispatch_component_call(frame, comp, ChildTarget(call.template, call.program, call.path, Some(call.child_idx)), call.prop_map, call.slot_map, out);
+      let ((template, program, path, child_idx), (prop_map, slot_map)) = call.into_parts();
+      return self.dispatch_component_call(frame, comp, ChildTarget(template, program, path, Some(child_idx)), prop_map, slot_map, out);
     } else if self.ctx.resolved_plan.is_some() && plan_node.is_some() {
       return Err(TemplateError::Render(format!("component `<{}>` is not registered", prog.pool_str(comp.name))));
     }
@@ -142,7 +143,7 @@ impl<'a> Eval<'_, 'a> {
     if comp.slots.is_empty() {
       return self.dispatch_component_props(frame, comp, target, prop_map, None, out);
     }
-    if target.1.single_use_slots {
+    if target.1.view().single_use_slots {
       return self.dispatch_component_props(frame, comp, target, prop_map, Some(&SlotScope { prog: frame.prog, slots: &comp.slots, states: &[], slot_map, parent: frame }), out);
     }
     self.dispatch_component_buffered_slots(frame, comp, target, prop_map, slot_map, out)
@@ -171,7 +172,13 @@ impl<'a> Eval<'_, 'a> {
   fn resolve_component_miss(&mut self, miss: CompMiss<'_>, pbuf: &mut [u8; 8], sbuf: &mut [u8; 8]) -> Result<(ChildTarget<'a>, u8, u8), TemplateError> {
     let CompMiss { prog, idx, cache_slot, scope, allow_flat, comp } = miss;
     let name = prog.pool_str(comp.name);
-    let resolve_flat = || self.ctx.components.get(name).map(|dt| (self.ctx.scoped_components.and_then(|s| s.resolve_fallback(name, &dt.hash).map(Arc::as_ref)), dt.as_ref()));
+    let resolve_flat = || {
+      if let Some(sc) = self.ctx.scoped_components {
+        sc.resolve_in_scope(self.ctx.components, None, true, name).map(|(p, t)| (p.map(Arc::as_ref), t.as_ref()))
+      } else {
+        self.ctx.components.get(name).map(|dt| (None, dt.as_ref()))
+      }
+    };
     let (child_path, child) = if allow_flat && self.ctx.components_overridden {
       resolve_flat()
     } else if let Some(sc) = self.ctx.scoped_components {
@@ -180,7 +187,7 @@ impl<'a> Eval<'_, 'a> {
       allow_flat.then(resolve_flat).flatten()
     }
     .ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
-    let cprog = child.exec_program();
+    let cprog = child.exec_meta().0.as_ref();
     let (plen, slen) = prog.fill_call_maps(comp, cprog, pbuf, sbuf);
     let (prog_ptr, scope_map_ptr) = (std::ptr::from_ref(prog), scope.1.map_or(std::ptr::null(), std::ptr::from_ref));
     self.comp_cache.get_or_insert_with(|| Box::new([None; COMP_CACHE_SIZE]))[cache_slot] =

@@ -71,6 +71,47 @@ fn calendar_interval_trigger_days_weeks_months_years_clamping_and_leap_years() {
 }
 
 #[test]
+fn calendar_interval_trigger_day_and_week_wide_spans_and_overflow_bounds() {
+  // 1. i64::MIN anchor to target 0 (diff > i64::MAX) for Day and Week.
+  let day_min = CalendarIntervalTrigger::days(i64::MIN, 1);
+  assert_eq!(day_min.next_fire_ms(&TriggerContext::initial(0)), Some(60_424_192));
+  assert_eq!(day_min.next_fire_ms(&TriggerContext::initial(i64::MIN)), Some(i64::MIN));
+  assert_eq!(day_min.next_fire_ms(&TriggerContext { last_scheduled_ms: Some(0), ..TriggerContext::initial(0) }), Some(60_424_192));
+
+  let week_min = CalendarIntervalTrigger::weeks(i64::MIN, 1);
+  assert_eq!(week_min.next_fire_ms(&TriggerContext::initial(0)), Some(319_624_192));
+  assert_eq!(week_min.next_fire_ms(&TriggerContext::initial(i64::MIN)), Some(i64::MIN));
+
+  // 2. Negative anchor with diff <= i64::MAX where k * period_ms > i64::MAX, yet anchor + k * period_ms <= i64::MAX.
+  let day_neg = CalendarIntervalTrigger::days(-1_000_000_000, 1);
+  assert_eq!(day_neg.next_fire_ms(&TriggerContext::initial(i64::MAX - 1_000_000_000)), Some(9_223_372_035_915_200_000));
+
+  let week_neg = CalendarIntervalTrigger::weeks(-1_000_000_000, 1);
+  assert_eq!(week_neg.next_fire_ms(&TriggerContext::initial(i64::MAX - 1_000_000_000)), Some(9_223_372_036_174_400_000));
+
+  // 3. diff > i64::MAX with positive target far above 0.
+  assert_eq!(day_min.next_fire_ms(&TriggerContext::initial(1_000_000_000)), Some(1_010_824_192));
+  assert_eq!(week_min.next_fire_ms(&TriggerContext::initial(1_000_000_000)), Some(1_529_224_192));
+
+  // 4. step == 0 clamps to 1 and handles wide spans identically.
+  let day_zero_step = CalendarIntervalTrigger::days(i64::MIN, 0);
+  assert_eq!(day_zero_step.step(), 1);
+  assert_eq!(day_zero_step.next_fire_ms(&TriggerContext::initial(0)), Some(60_424_192));
+
+  let week_zero_step = CalendarIntervalTrigger::weeks(i64::MIN, 0);
+  assert_eq!(week_zero_step.step(), 1);
+  assert_eq!(week_zero_step.next_fire_ms(&TriggerContext::initial(0)), Some(319_624_192));
+
+  // 5. True i64::MAX overflow returns None for Day and Week (and last_scheduled_ms == i64::MAX).
+  assert_eq!(day_neg.next_fire_ms(&TriggerContext::initial(i64::MAX)), None);
+  assert_eq!(week_neg.next_fire_ms(&TriggerContext::initial(i64::MAX)), None);
+  assert_eq!(CalendarIntervalTrigger::days(i64::MAX - 10, 1).next_fire_ms(&TriggerContext::initial(i64::MAX)), None);
+  assert_eq!(CalendarIntervalTrigger::weeks(i64::MAX - 10, 1).next_fire_ms(&TriggerContext::initial(i64::MAX)), None);
+  assert_eq!(day_min.next_fire_ms(&TriggerContext { last_scheduled_ms: Some(i64::MAX), ..TriggerContext::initial(0) }), None);
+  assert_eq!(week_min.next_fire_ms(&TriggerContext { last_scheduled_ms: Some(i64::MAX), ..TriggerContext::initial(0) }), None);
+}
+
+#[test]
 fn exclusion_calendar_next_allowed_trigger_skips_and_bounds() {
   // 2026-01-03 is Saturday, 2026-01-04 is Sunday, 2026-01-05 is Monday.
   let cal = ExclusionCalendar::new().exclude_weekends().exclude_date(2026, 1, 5).unwrap();

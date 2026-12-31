@@ -493,28 +493,45 @@ pub fn classify_attr(n: &str) -> AttrKind {
   }
   AttrKind::Normal
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub(crate) enum TagFlag {
+  Valid = 1 << 0,
+  Void = 1 << 1,
+  RawtextOrRcdata = 1 << 2,
+  SpecialTmpl = 1 << 3,
+  Head = 1 << 4,
+  Plaintext = 1 << 5,
+  Html = 1 << 6,
+  Body = 1 << 7,
+  ScriptOrStyle = 1 << 8,
+  Template = 1 << 9,
+  Noscript = 1 << 10,
+}
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TagFlags(u16);
-impl TagFlags {
-  pub(crate) const VALID: u16 = 1 << 0;
-  pub(crate) const VOID: u16 = 1 << 1;
-  pub(crate) const RAWTEXT_OR_RCDATA: u16 = 1 << 2;
-  pub(crate) const SPECIAL_TMPL: u16 = 1 << 3;
-  pub(crate) const HEAD: u16 = 1 << 4;
-  pub(crate) const PLAINTEXT: u16 = 1 << 5;
-  pub(crate) const HTML: u16 = 1 << 6;
-  pub(crate) const BODY: u16 = 1 << 7;
-  pub(crate) const SCRIPT_OR_STYLE: u16 = 1 << 8;
-  pub(crate) const TEMPLATE: u16 = 1 << 9;
-  pub(crate) const NOSCRIPT: u16 = 1 << 10;
-  const VALID_ONLY: Self = Self(Self::VALID);
+impl From<&str> for TagFlags {
   #[inline]
-  pub(crate) fn classify(tag: &str) -> Self {
+  fn from(tag: &str) -> Self {
     classify_tag(tag)
   }
-  #[inline]
-  pub(crate) const fn has(self, mask: u16) -> bool {
-    (self.0 & mask) != 0
+}
+impl TagFlags {
+  const VALID: u16 = TagFlag::Valid as u16;
+  const VOID: u16 = TagFlag::Void as u16;
+  const RAWTEXT_OR_RCDATA: u16 = TagFlag::RawtextOrRcdata as u16;
+  const SPECIAL_TMPL: u16 = TagFlag::SpecialTmpl as u16;
+  const HEAD: u16 = TagFlag::Head as u16;
+  const PLAINTEXT: u16 = TagFlag::Plaintext as u16;
+  const HTML: u16 = TagFlag::Html as u16;
+  const BODY: u16 = TagFlag::Body as u16;
+  const SCRIPT_OR_STYLE: u16 = TagFlag::ScriptOrStyle as u16;
+  const TEMPLATE: u16 = TagFlag::Template as u16;
+  const NOSCRIPT: u16 = TagFlag::Noscript as u16;
+  const VALID_ONLY: Self = Self(Self::VALID);
+  #[inline(always)]
+  pub(crate) const fn has(self, flag: TagFlag) -> bool {
+    (self.0 & (flag as u16)) != 0
   }
 }
 #[inline]
@@ -560,11 +577,11 @@ fn is_safe_url_scheme(s: &str) -> bool {
 }
 #[inline]
 pub fn is_void_tag(t: &str) -> bool {
-  classify_tag(t).has(TagFlags::VOID)
+  classify_tag(t).has(TagFlag::Void)
 }
 #[inline]
 pub fn is_raw_text_tag(t: &str) -> bool {
-  classify_tag(t).has(TagFlags::RAWTEXT_OR_RCDATA) && !t.eq_ignore_ascii_case("iframe")
+  classify_tag(t).has(TagFlag::RawtextOrRcdata) && !t.eq_ignore_ascii_case("iframe")
 }
 #[inline]
 pub fn is_url_attr(n: &str) -> bool {

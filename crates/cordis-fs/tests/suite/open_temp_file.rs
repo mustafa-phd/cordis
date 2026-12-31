@@ -213,11 +213,30 @@ async fn local_open_temp_file_io_invisibility_and_temp_dir() {
   exercise_opened_temp_file(file).await;
   assert!(fs.readdir(&base).await.unwrap().is_empty());
 
-  // Mode variant
-  let mod_file = fs.open_temp_file_with_mode(&base, 0o600).await.unwrap();
-  #[cfg(unix)]
-  assert_eq!(mod_file.stat().await.unwrap().mode.map(|m| m & 0o777), Some(0o600));
-  mod_file.close().await.unwrap();
+  // Mode variants (including group/world write bits that umask would otherwise strip)
+  #[cfg(all(unix, feature = "memory"))]
+  let mem_fs = {
+    let mfs = Fs::new();
+    let _mg = mfs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
+    mfs.mkdir_all("memory:///scratch").await.unwrap();
+    (mfs, _mg)
+  };
+  for mode in [0o600, 0o660, 0o666] {
+    let mod_file = fs.open_temp_file_with_mode(&base, mode).await.unwrap();
+    #[cfg(unix)]
+    {
+      let local_mode = mod_file.stat().await.unwrap().mode.map(|m| m & 0o777);
+      assert_eq!(local_mode, Some(mode));
+      #[cfg(feature = "memory")]
+      {
+        let mem_file = mem_fs.0.open_temp_file_with_mode("memory:///scratch", mode).await.unwrap();
+        let mem_mode = mem_file.stat().await.unwrap().mode.map(|m| m & 0o777);
+        assert_eq!(local_mode, mem_mode);
+        mem_file.close().await.unwrap();
+      }
+    }
+    mod_file.close().await.unwrap();
+  }
 
   // TempDir::open_temp_file
   let td = fs.temp_dir(file_url(&tmp.path().join("td-"))).await.unwrap();

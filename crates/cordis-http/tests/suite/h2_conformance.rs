@@ -1,0 +1,409 @@
+use std::io::{self, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use cordis_http::{HttpConfig, HttpErrorCode, HttpVersion, pq_crypto_provider};
+use futures_util::StreamExt;
+use rustls::ServerConfig;
+use tokio::sync::oneshot;
+
+use crate::common::tls_pki::{TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, pem_certs, pem_key, spawn_tls_raw_server, test_tls_config};
+use crate::common::{TestServer, h2_encode_literal_headers, single_worker_http, timed, tls_cache_read_guard};
+
+const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+const FRAME_DATA: u8 = 0x00;
+const FRAME_HEADERS: u8 = 0x01;
+const FRAME_RST_STREAM: u8 = 0x03;
+const FRAME_SETTINGS: u8 = 0x04;
+const FRAME_PING: u8 = 0x06;
+const FRAME_GOAWAY: u8 = 0x07;
+const FRAME_CONTINUATION: u8 = 0x09;
+
+const FLAG_END_STREAM: u8 = 0x01;
+const FLAG_ACK: u8 = 0x01;
+const FLAG_END_HEADERS: u8 = 0x04;
+
+fn build_h2_tls_server_config() -> Arc<ServerConfig> {
+  let mut cfg = ServerConfig::builder_with_provider(pq_crypto_provider(false))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(pem_certs(TEST_SERVER_CERT_PEM), pem_key(TEST_SERVER_KEY_PEM))
+    .unwrap();
+  cfg.alpn_protocols = vec![b"h2".to_vec()];
+  Arc::new(cfg)
+}
+
+fn write_h2_frame_sync(stream: &mut impl Write, ftype: u8, flags: u8, stream_id: u32, payload: &[u8]) -> io::Result<()> {
+  let len = payload.len();
+  let hdr = [
+    ((len >> 16) & 0xFF) as u8,
+    ((len >> 8) & 0xFF) as u8,
+    (len & 0xFF) as u8,
+    ftype,
+    flags,
+    ((stream_id >> 24) & 0x7F) as u8,
+    ((stream_id >> 16) & 0xFF) as u8,
+    ((stream_id >> 8) & 0xFF) as u8,
+    (stream_id & 0xFF) as u8,
+  ];
+  stream.write_all(&hdr)?;
+  if !payload.is_empty() {
+    stream.write_all(payload)?;
+  }
+  stream.flush()
+}
+
+fn read_h2_frame_sync(stream: &mut impl Read) -> io::Result<(u8, u8, u32, Vec<u8>)> {
+  let mut hdr = [0u8; 9];
+  stream.read_exact(&mut hdr)?;
+  let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+  let ftype = hdr[3];
+  let flags = hdr[4];
+  let stream_id = u32::from_be_bytes([hdr[5] & 0x7F, hdr[6], hdr[7], hdr[8]]);
+  let mut payload = vec![0u8; len];
+  if len > 0 {
+    stream.read_exact(&mut payload)?;
+  }
+  Ok((ftype, flags, stream_id, payload))
+}
+
+/// Performs the HTTP/2 server-side handshake over TLS, ACKs client SETTINGS, and returns the first
+/// request stream ID once its HEADERS block is complete.
+fn accept_h2_stream_sync(stream: &mut (impl Read + Write)) -> io::Result<u32> {
+  let mut preface = [0u8; 24];
+  stream.read_exact(&mut preface)?;
+  if &preface != H2_PREFACE {
+    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP/2 connection preface"));
+  }
+  // Send empty server SETTINGS.
+  write_h2_frame_sync(stream, FRAME_SETTINGS, 0x00, 0, &[])?;
+
+  loop {
+    let (ftype, flags, sid, payload) = read_h2_frame_sync(stream)?;
+    match ftype {
+      FRAME_SETTINGS if (flags & FLAG_ACK) == 0 => {
+        write_h2_frame_sync(stream, FRAME_SETTINGS, FLAG_ACK, 0, &[])?;
+      }
+      FRAME_PING if (flags & FLAG_ACK) == 0 && payload.len() == 8 => {
+        write_h2_frame_sync(stream, FRAME_PING, FLAG_ACK, 0, &payload)?;
+      }
+      FRAME_HEADERS => {
+        let mut end_headers = (flags & FLAG_END_HEADERS) != 0;
+        while !end_headers {
+          let (cf_type, cf_flags, _, _) = read_h2_frame_sync(stream)?;
+          if cf_type != FRAME_CONTINUATION {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "expected CONTINUATION"));
+          }
+          end_headers = (cf_flags & FLAG_END_HEADERS) != 0;
+        }
+        return Ok(sid);
+      }
+      _ => {}
+    }
+  }
+}
+
+fn drain_until_close(stream: &mut impl Read) {
+  let mut buf = [0u8; 256];
+  while let Ok(n) = stream.read(&mut buf) {
+    if n == 0 {
+      break;
+    }
+  }
+}
+
+async fn spawn_h2_peer<F>(handler: F) -> TestServer
+where
+  F: Fn(&mut rustls::Stream<'_, rustls::ServerConnection, &std::net::TcpStream>, u32) + Send + Sync + 'static,
+{
+  let handler = Arc::new(handler);
+  spawn_tls_raw_server(build_h2_tls_server_config(), move |stream| {
+    let Ok(sid) = accept_h2_stream_sync(stream) else {
+      return;
+    };
+    handler(stream, sid);
+  })
+  .await
+}
+
+const H2_ERR_NO_ERROR: u32 = 0x0;
+const H2_ERR_PROTOCOL_ERROR: u32 = 0x1;
+
+fn assert_h2_protocol_rejection(err: &cordis_http::HttpError, label: &str) {
+  let is_protocol = err.code() == Some(HttpErrorCode::ProtocolError);
+  let is_ntex_stream_eof_err = err.code() == Some(HttpErrorCode::NetworkError) && err.message().contains("Unexpected h2 message");
+  assert!(is_protocol || is_ntex_stream_eof_err, "{label}: expected HTTP/2 protocol error rejection, got: {err:?}");
+}
+
+/// Reads client frames until it observes a `RST_STREAM` or `GOAWAY` error frame (or EOF).
+fn read_client_h2_error_code(stream: &mut impl Read, expected_sid: u32) -> Option<(u8, u32)> {
+  while let Ok((ftype, _, sid, payload)) = read_h2_frame_sync(stream) {
+    if ftype == FRAME_RST_STREAM && sid == expected_sid && payload.len() >= 4 {
+      return Some((ftype, u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])));
+    }
+    if ftype == FRAME_GOAWAY && payload.len() >= 8 {
+      return Some((ftype, u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]])));
+    }
+  }
+  None
+}
+
+fn h2_client() -> (cordis_core::Context, cordis_http::Http) {
+  single_worker_http(HttpConfig::default().with_tls(test_tls_config()).http2_only())
+}
+
+#[tokio::test]
+async fn rfc9113_h2_client_rejects_uppercase_forbidden_and_malformed_status_headers() {
+  let _guard = tls_cache_read_guard().await;
+
+  // 0. Baseline valid TLS h2 response proves the raw mock peer works cleanly.
+  let ok_srv = spawn_h2_peer(|stream, sid| {
+    let block = h2_encode_literal_headers(&[(":status", "200"), ("content-type", "text/plain")]);
+    if write_h2_frame_sync(stream, FRAME_HEADERS, FLAG_END_HEADERS, sid, &block).is_ok() {
+      let _ = write_h2_frame_sync(stream, FRAME_DATA, FLAG_END_STREAM, sid, b"h2-conformance-ok");
+      drain_until_close(stream);
+    }
+  })
+  .await;
+  let (_ctx, http) = h2_client();
+  let ok_resp = timed(http.get(format!("https://127.0.0.1:{}/ok", ok_srv.port())).send(), "baseline h2 get").await.expect("baseline TLS h2 request must succeed");
+  assert_eq!((ok_resp.status, ok_resp.version()), (200, Some(HttpVersion::Http2)));
+  assert_eq!(ok_resp.text().await.expect("baseline body"), "h2-conformance-ok");
+
+  // 1. Uppercase header names (RFC 9113 §8.2.1).
+  let uppercase_cases: &[(&str, &[(&str, &str)])] =
+    &[("uppercase custom header", &[(":status", "200"), ("X-Upper", "1")]), ("all-caps header name", &[(":status", "200"), ("CONTENT-TYPE", "text/plain")])];
+  for (label, headers) in uppercase_cases {
+    let block = h2_encode_literal_headers(headers);
+    let (wire_tx, wire_rx) = oneshot::channel::<Option<(u8, u32)>>();
+    let wire_tx = Arc::new(std::sync::Mutex::new(Some(wire_tx)));
+    let srv = spawn_h2_peer(move |stream, sid| {
+      let _ = write_h2_frame_sync(stream, FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, sid, &block);
+      let obs = read_client_h2_error_code(stream, sid);
+      if let Some(tx) = wire_tx.lock().unwrap().take() {
+        let _ = tx.send(obs);
+      }
+    })
+    .await;
+    let (_ctx, client) = h2_client();
+    let err = timed(client.get(format!("https://127.0.0.1:{}/upper", srv.port())).send(), label).await.expect_err(&format!("{label} must be rejected"));
+    assert_h2_protocol_rejection(&err, label);
+    let wire = timed(wire_rx, "wire error frame").await.expect("wire channel");
+    assert!(matches!(wire, Some((FRAME_RST_STREAM | FRAME_GOAWAY, H2_ERR_PROTOCOL_ERROR))), "{label}: expected RST_STREAM/GOAWAY PROTOCOL_ERROR on wire, got: {wire:?}");
+  }
+
+  // 2. Forbidden connection-specific headers (RFC 9113 §8.2.2).
+  let forbidden_cases: &[(&str, &str, &str)] = &[
+    ("connection", "connection", "keep-alive"),
+    ("keep-alive", "keep-alive", "timeout=5"),
+    ("proxy-connection", "proxy-connection", "keep-alive"),
+    ("transfer-encoding", "transfer-encoding", "chunked"),
+    ("upgrade", "upgrade", "websocket"),
+  ];
+  for (label, name, value) in forbidden_cases {
+    let block = h2_encode_literal_headers(&[(":status", "200"), (name, value)]);
+    let (wire_tx, wire_rx) = oneshot::channel::<Option<(u8, u32)>>();
+    let wire_tx = Arc::new(std::sync::Mutex::new(Some(wire_tx)));
+    let srv = spawn_h2_peer(move |stream, sid| {
+      let _ = write_h2_frame_sync(stream, FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, sid, &block);
+      let obs = read_client_h2_error_code(stream, sid);
+      if let Some(tx) = wire_tx.lock().unwrap().take() {
+        let _ = tx.send(obs);
+      }
+    })
+    .await;
+    let (_ctx, client) = h2_client();
+    let err = timed(client.get(format!("https://127.0.0.1:{}/forbidden", srv.port())).send(), label).await.expect_err(&format!("forbidden header {label} must be rejected"));
+    assert_h2_protocol_rejection(&err, label);
+    let wire = timed(wire_rx, "wire error frame").await.expect("wire channel");
+    assert!(matches!(wire, Some((FRAME_RST_STREAM | FRAME_GOAWAY, H2_ERR_PROTOCOL_ERROR))), "forbidden header {label}: expected RST_STREAM/GOAWAY PROTOCOL_ERROR on wire, got: {wire:?}");
+  }
+
+  // 3. Missing, duplicate, and misordered :status pseudo-headers (RFC 9113 §8.3 / §8.3.2).
+  let pseudo_cases: &[(&str, &[(&str, &str)])] = &[
+    ("missing :status", &[("content-type", "text/plain")]),
+    ("duplicate :status (same)", &[(":status", "200"), (":status", "200")]),
+    ("duplicate :status (different)", &[(":status", "200"), (":status", "404")]),
+    ("misordered :status after regular header", &[("x-regular", "1"), (":status", "200")]),
+  ];
+  for (label, headers) in pseudo_cases {
+    let block = h2_encode_literal_headers(headers);
+    let (wire_tx, wire_rx) = oneshot::channel::<Option<(u8, u32)>>();
+    let wire_tx = Arc::new(std::sync::Mutex::new(Some(wire_tx)));
+    let srv = spawn_h2_peer(move |stream, sid| {
+      let _ = write_h2_frame_sync(stream, FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, sid, &block);
+      let obs = read_client_h2_error_code(stream, sid);
+      if let Some(tx) = wire_tx.lock().unwrap().take() {
+        let _ = tx.send(obs);
+      }
+    })
+    .await;
+    let err = {
+      let (_ctx, client) = h2_client();
+      timed(client.get(format!("https://127.0.0.1:{}/pseudo", srv.port())).send(), label).await.expect_err(&format!("{label} must be rejected"))
+    };
+    assert_h2_protocol_rejection(&err, label);
+    let wire = timed(wire_rx, "wire error frame").await.expect("wire channel");
+    assert!(
+      wire.is_none() || matches!(wire, Some((FRAME_RST_STREAM | FRAME_GOAWAY, H2_ERR_PROTOCOL_ERROR))),
+      "{label}: expected RST_STREAM/GOAWAY PROTOCOL_ERROR or clean close on wire, got: {wire:?}"
+    );
+  }
+}
+
+#[tokio::test]
+async fn rfc9113_h2_client_rejects_excessive_continuation_and_oversized_header_block() {
+  let _guard = tls_cache_read_guard().await;
+
+  // 1. Oversized HPACK header block spread across HEADERS + CONTINUATION frames.
+  let frames_sent_oversized = Arc::new(AtomicUsize::new(0));
+  let sent_ref = Arc::clone(&frames_sent_oversized);
+  let oversized_srv = spawn_h2_peer(move |stream, sid| {
+    let head = h2_encode_literal_headers(&[(":status", "200")]);
+    if write_h2_frame_sync(stream, FRAME_HEADERS, 0x00, sid, &head).is_err() {
+      return;
+    }
+    let val = "a".repeat(2048);
+    let single_hdr = h2_encode_literal_headers(&[("x-oversized", &val)]);
+    // Cap at 128 CONTINUATION frames (~256 KiB total) so even an unbounded test peer stays bounded.
+    for idx in 0..128usize {
+      let flags = if idx == 127 { FLAG_END_HEADERS } else { 0x00 };
+      if write_h2_frame_sync(stream, FRAME_CONTINUATION, flags, sid, &single_hdr).is_err() {
+        break;
+      }
+      sent_ref.fetch_add(1, Ordering::Relaxed);
+    }
+    drain_until_close(stream);
+  })
+  .await;
+
+  let (_ctx1, client1) = h2_client();
+  let err_oversized =
+    timed(client1.get(format!("https://127.0.0.1:{}/oversized-headers", oversized_srv.port())).send(), "oversized header block").await.expect_err("oversized HPACK header block must be rejected");
+  assert!(
+    matches!(err_oversized.code(), Some(HttpErrorCode::HeaderSectionTooLarge | HttpErrorCode::ProtocolError)),
+    "expected HeaderSectionTooLarge or ProtocolError for oversized header block, got: {err_oversized:?}"
+  );
+
+  // 2. Excessive CONTINUATION frames (many small frames without END_HEADERS).
+  let cont_srv = spawn_h2_peer(move |stream, sid| {
+    let head = h2_encode_literal_headers(&[(":status", "200")]);
+    if write_h2_frame_sync(stream, FRAME_HEADERS, 0x00, sid, &head).is_err() {
+      return;
+    }
+    let small_hdr = h2_encode_literal_headers(&[("x-cont", "v")]);
+    for idx in 0..2048usize {
+      let flags = if idx == 2047 { FLAG_END_HEADERS } else { 0x00 };
+      if write_h2_frame_sync(stream, FRAME_CONTINUATION, flags, sid, &small_hdr).is_err() {
+        break;
+      }
+    }
+    drain_until_close(stream);
+  })
+  .await;
+
+  let (_ctx2, client2) = h2_client();
+  let err_cont = timed(client2.get(format!("https://127.0.0.1:{}/excessive-continuation", cont_srv.port())).send(), "excessive CONTINUATION frames")
+    .await
+    .expect_err("excessive CONTINUATION frames must be rejected");
+  assert!(
+    matches!(err_cont.code(), Some(HttpErrorCode::HeaderSectionTooLarge | HttpErrorCode::ProtocolError)),
+    "expected HeaderSectionTooLarge or ProtocolError for excessive CONTINUATION frames, got: {err_cont:?}"
+  );
+}
+
+#[tokio::test]
+async fn rfc9113_h2_client_handles_graceful_goaway_and_drains_connection() {
+  let _guard = tls_cache_read_guard().await;
+
+  let conn_seq = Arc::new(AtomicUsize::new(0));
+  let reused_drained = Arc::new(AtomicBool::new(false));
+  let (chunk1_seen_tx, chunk1_seen_rx) = oneshot::channel::<()>();
+  let chunk1_seen_rx = Arc::new(std::sync::Mutex::new(Some(chunk1_seen_rx)));
+
+  let conn_seq_s = Arc::clone(&conn_seq);
+  let reused_s = Arc::clone(&reused_drained);
+  let rx_s = Arc::clone(&chunk1_seen_rx);
+
+  let srv = spawn_tls_raw_server(build_h2_tls_server_config(), move |stream| {
+    let conn_idx = conn_seq_s.fetch_add(1, Ordering::SeqCst);
+    let Ok(sid) = accept_h2_stream_sync(stream) else {
+      return;
+    };
+
+    if conn_idx == 0 {
+      // Connection 1: start response for active stream 1, pause until client reads chunk 1,
+      // then send graceful GOAWAY (NO_ERROR, last_stream_id = sid) before finishing stream 1.
+      let head = h2_encode_literal_headers(&[(":status", "200"), ("content-type", "text/plain")]);
+      if write_h2_frame_sync(stream, FRAME_HEADERS, FLAG_END_HEADERS, sid, &head).is_err() {
+        return;
+      }
+      if write_h2_frame_sync(stream, FRAME_DATA, 0x00, sid, b"part1-").is_err() {
+        return;
+      }
+
+      if let Some(rx) = rx_s.lock().unwrap().take() {
+        let _ = rx.blocking_recv();
+      }
+
+      // Send GOAWAY with last_stream_id = sid and error_code = 0 (NO_ERROR).
+      let mut goaway = [0u8; 8];
+      goaway[0..4].copy_from_slice(&(sid & 0x7FFF_FFFF).to_be_bytes());
+      goaway[4..8].copy_from_slice(&H2_ERR_NO_ERROR.to_be_bytes());
+      if write_h2_frame_sync(stream, FRAME_GOAWAY, 0x00, 0, &goaway).is_err() {
+        return;
+      }
+
+      // Finish the in-flight stream cleanly after GOAWAY.
+      if write_h2_frame_sync(stream, FRAME_DATA, FLAG_END_STREAM, sid, b"part2").is_err() {
+        return;
+      }
+
+      // Keep reading until EOF to confirm the client never opens another stream on this drained connection.
+      while let Ok((ftype, _, next_sid, _)) = read_h2_frame_sync(stream) {
+        if ftype == FRAME_HEADERS && next_sid > sid {
+          reused_s.store(true, Ordering::SeqCst);
+          let _ = write_h2_frame_sync(stream, FRAME_RST_STREAM, 0x00, next_sid, &7u32.to_be_bytes());
+          break;
+        }
+      }
+    } else {
+      // Connection 2: fresh connection established for subsequent request after GOAWAY.
+      let head = h2_encode_literal_headers(&[(":status", "200"), ("content-type", "text/plain")]);
+      if write_h2_frame_sync(stream, FRAME_HEADERS, FLAG_END_HEADERS, sid, &head).is_ok() {
+        let _ = write_h2_frame_sync(stream, FRAME_DATA, FLAG_END_STREAM, sid, b"fresh-conn-ok");
+        drain_until_close(stream);
+      }
+    }
+  })
+  .await;
+
+  let (_ctx, http) = h2_client();
+  let url1 = format!("https://127.0.0.1:{}/in-flight", srv.port());
+  let resp1 = timed(http.get(&url1).send(), "in-flight h2 response headers").await.expect("in-flight stream headers must succeed");
+  assert_eq!((resp1.status, resp1.version()), (200, Some(HttpVersion::Http2)));
+
+  let mut body_stream = resp1.stream();
+  let first_chunk = timed(body_stream.next(), "first DATA chunk").await.expect("expected first chunk").expect("first chunk ok");
+  assert_eq!(first_chunk.as_ref(), b"part1-");
+
+  // Signal server to send GOAWAY(NO_ERROR) followed by the rest of stream 1.
+  let _ = chunk1_seen_tx.send(());
+
+  let mut collected = first_chunk.to_vec();
+  while let Some(chunk) = timed(body_stream.next(), "remaining DATA chunks after GOAWAY").await {
+    collected.extend_from_slice(&chunk.expect("in-flight stream must complete cleanly after graceful GOAWAY"));
+  }
+  assert_eq!(collected, b"part1-part2");
+
+  // Subsequent request must establish a fresh connection and not reuse the drained connection.
+  let url2 = format!("https://127.0.0.1:{}/after-goaway", srv.port());
+  let resp2 = timed(http.get(&url2).send(), "post-GOAWAY request").await.expect("post-GOAWAY request must succeed on a fresh connection");
+  assert_eq!((resp2.status, resp2.version()), (200, Some(HttpVersion::Http2)));
+  assert_eq!(resp2.text().await.expect("post-GOAWAY body"), "fresh-conn-ok");
+
+  assert!(!reused_drained.load(Ordering::SeqCst), "client must not reuse a connection that sent GOAWAY");
+  assert_eq!(conn_seq.load(Ordering::SeqCst), 2, "client must open a fresh TLS/h2 connection after GOAWAY");
+}

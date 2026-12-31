@@ -259,7 +259,6 @@ impl OsWatchTrie {
     self.0.find_deepest_ancestor(path, |(p, rec)| (*rec).then(|| p.clone()))
   }
 
-  #[cfg(not(target_os = "linux"))]
   fn maximal_descendants(&self, root: &Path, out: &mut Vec<(PathBuf, bool)>) {
     self.0.visit_maximal_descendants(root, |(p, rec)| {
       out.push((p.clone(), *rec));
@@ -676,6 +675,11 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
+  fn is_not_found_notify_err(err: &notify::Error) -> bool {
+    matches!(err.kind, notify::ErrorKind::PathNotFound) || matches!(&err.kind, notify::ErrorKind::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound)
+  }
+
+  #[cfg(target_os = "linux")]
   fn restore_linux_watch_if_stale(&mut self, root: &Path, want_rec: bool) -> notify::Result<()> {
     let mut probe_wd = None;
     if let Some(&old_wd) = self.os_dirs.get(root) {
@@ -686,7 +690,23 @@ impl OsWatchTable {
       self.forget_linux_subtree(root);
       probe_wd = Some(wd);
     }
-    let res = if want_rec { self.watch_tree_linux(root).inspect(|()| self.pending_watch.retain(|p| !p.starts_with(root))) } else { self.watch_single_linux(root) };
+    let res = if want_rec {
+      self.watch_tree_linux(root).inspect(|()| self.pending_watch.retain(|p| !p.starts_with(root)))
+    } else {
+      self.watch_single_linux(root).and_then(|()| {
+        let mut descendants = Vec::new();
+        self.trie.maximal_descendants(root, &mut descendants);
+        for (desc, desc_rec) in descendants {
+          let desc_res = if desc_rec { self.watch_tree_linux(&desc).inspect(|()| self.pending_watch.retain(|p| !p.starts_with(&desc))) } else { self.watch_single_linux(&desc) };
+          match desc_res {
+            Ok(()) => {}
+            Err(err) if Self::is_not_found_notify_err(&err) => {}
+            Err(err) => return Err(err),
+          }
+        }
+        Ok(())
+      })
+    };
     if let Some(wd) = probe_wd
       && !read(&self.wd_to_path).contains_key(&wd)
     {
@@ -697,7 +717,8 @@ impl OsWatchTable {
 
   pub(super) fn add(&mut self, root: &Path, recursive: bool) -> notify::Result<()> {
     let covered = self.trie.has_recursive_ancestor(root);
-    if let Some((needs_upgrade, _want_rec)) = self.watches.get(root).map(|rc| (recursive && rc.recursive == 0, recursive || rc.recursive > 0)) {
+    let effective_rec = recursive || covered;
+    if let Some((needs_upgrade, _want_rec)) = self.watches.get(root).map(|rc| (recursive && rc.recursive == 0, effective_rec || rc.recursive > 0)) {
       if needs_upgrade {
         #[cfg(target_os = "linux")]
         {
@@ -727,7 +748,7 @@ impl OsWatchTable {
     #[cfg(target_os = "linux")]
     {
       if self.os_dirs.contains_key(root) {
-        self.restore_linux_watch_if_stale(root, recursive)?;
+        self.restore_linux_watch_if_stale(root, effective_rec)?;
       }
       if recursive {
         self.ensure_linux_tree_watch(root, covered)?;

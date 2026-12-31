@@ -5,21 +5,29 @@ use cordis_ssr::{
   TemplateValue,
 };
 use std::collections::HashMap;
-pub(crate) struct ScopeTable<'a>(HashMap<&'a str, u32>);
+fn advance_span(base: SourceSpan, src: &str, off: usize) -> SourceSpan {
+  let (bytes, mut nl, mut last, mut pos) = (&src.as_bytes()[..off.min(src.len())], 0usize, None, 0usize);
+  while let Some(rel) = find_byte(b'\n', &bytes[pos..]) {
+    (nl, last, pos) = (nl + 1, Some(pos + rel), pos + rel + 1);
+  }
+  let (line, column) = last.map_or((base.line, base.column + bytes.len()), |i| (base.line + nl, bytes.len() - i));
+  SourceSpan::new(line, column, base.offset + bytes.len())
+}
+pub(super) struct ScopeTable<'a>(HashMap<&'a str, u32>);
 impl<'a> ScopeTable<'a> {
-  pub(crate) fn new() -> Self {
+  pub(super) fn new() -> Self {
     Self(HashMap::new())
   }
-  pub(crate) fn get(&self, name: &str) -> Option<u32> {
+  pub(super) fn get(&self, name: &str) -> Option<u32> {
     self.0.get(name).copied()
   }
   fn get_or_insert_frontmatter(&mut self, name: &'a str, next_slot: &mut u32) -> u32 {
     *self.0.entry(name).or_insert_with(|| (*next_slot, *next_slot += 1).0)
   }
-  pub(crate) fn push_scoped(&mut self, name: &'a str, slot: u32) -> (&'a str, Option<u32>) {
+  pub(super) fn push_scoped(&mut self, name: &'a str, slot: u32) -> (&'a str, Option<u32>) {
     (name, self.0.insert(name, slot))
   }
-  pub(crate) fn pop_scoped(&mut self, (name, prev): (&'a str, Option<u32>)) {
+  pub(super) fn pop_scoped(&mut self, (name, prev): (&'a str, Option<u32>)) {
     if let Some(old) = prev {
       self.0.insert(name, old);
     } else {
@@ -27,7 +35,7 @@ impl<'a> ScopeTable<'a> {
     }
   }
 }
-pub(crate) fn compile_expr_into<F: Fn(&str) -> Option<u32>>(src: &str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, lookup_slot: &F) -> Result<ExprId, TemplateError> {
+pub(super) fn compile_expr_into<F: Fn(&str) -> Option<u32>>(src: &str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, lookup_slot: &F) -> Result<ExprId, TemplateError> {
   let max_depth = limits.max_depth.min(MAX_EXEC_BUILD_DEPTH);
   (max_depth > 0).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::DepthExceeded { limit: 0 }, base))?;
   let mut p = ExprParser { s: src, i: 0, base, depth: 1, max_depth, arena, lookup_slot };
@@ -41,11 +49,11 @@ pub fn compile_expression(src: &str, base: SourceSpan, limits: &VmLimits) -> Res
   let mut arena = Vec::new();
   compile_expr_into(src, base, limits, &mut arena, &|_| None).map(|root| (arena, root))
 }
-pub(crate) fn trim_with_lead(s: &str) -> (&str, usize) {
+pub(super) fn trim_with_lead(s: &str) -> (&str, usize) {
   let lead = s.len() - s.trim_start().len();
   (s[lead..].trim_end(), lead)
 }
-pub(crate) fn compile_frontmatter_into<'a>(
+pub(super) fn compile_frontmatter_into<'a>(
   src: &'a str, base: SourceSpan, limits: &VmLimits, arena: &mut Vec<ExprNode>, scopes: &mut ScopeTable<'a>, next_slot: &mut u32,
 ) -> Result<Frontmatter, TemplateError> {
   let (mut imports, mut bindings, mut off, mut line_num) = (Vec::new(), Vec::new(), base.offset, base.line);
@@ -118,7 +126,7 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
     (peak <= MAX_EXPR_STACK).then_some(peak as u16).ok_or_else(|| TemplateError::parse(format!("expression stack depth {peak} exceeds maximum of {MAX_EXPR_STACK}"), self.span()))
   }
   fn span(&self) -> SourceSpan {
-    self.base.advance(self.s, self.i)
+    advance_span(self.base, self.s, self.i)
   }
   fn ws(&mut self) {
     let bytes = self.s.as_bytes();
@@ -239,7 +247,7 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
   fn parse_primary(&mut self) -> Result<(ExprId, u16), TemplateError> {
     self.ws();
     let (start, bytes, s, base) = (self.i, self.s.as_bytes(), self.s, self.base);
-    let sp0 = || base.advance(s, start);
+    let sp0 = || advance_span(base, s, start);
     let b = *bytes.get(start).ok_or_else(|| TemplateError::parse("unexpected end of expression", sp0()))?;
     match b {
       b'(' => {
@@ -291,7 +299,7 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
   }
   fn parse_string(&mut self) -> Result<String, TemplateError> {
     let (start, s, base) = (self.i, self.s, self.base);
-    let (bytes, sp0) = (s.as_bytes(), || base.advance(s, start));
+    let (bytes, sp0) = (s.as_bytes(), || advance_span(base, s, start));
     let q = bytes.get(start).copied().filter(|&c| matches!(c, b'"' | b'\'')).ok_or_else(|| TemplateError::parse("expected quoted string", sp0()))?;
     let mut cur = start + 1;
     let mut rel = find_byte2(q, b'\\', &bytes[cur..]).ok_or_else(|| TemplateError::parse("unterminated string literal", sp0()))?;

@@ -9,10 +9,10 @@ pub use ppr::{PostponedSlot, PostponedSlots, PostponedState, PprKey, PprKeyRing,
 
 use crate::{
   error::SsrError,
-  escape::{escape_attr, write_js_escaped_string},
-  head::{AttrCollector, HeadCollector, HeadKeySet, LinkHeaderSet},
+  escape::write_js_escaped_string,
+  head::{AttrCollectorMap, HeadCollector, HeadKeySet, LinkHeaderSet},
   html::{DeferredPayload, Html},
-  response::{AbortRegistration, AbortSignal, ErrorRedaction, NoncePolicy, RenderOptions, ResponseMeta, TimeoutFuture, is_safe_late_meta_redirect, require_script_nonce},
+  response::{AbortRegistration, AbortSignal, ErrorRedaction, NoncePolicy, RenderOptions, ResponseMeta, TimeoutFuture, is_valid_csp_nonce},
   scan::Html5Scanner,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -126,23 +126,7 @@ pub(super) struct DeferredErrPayload {
   pub(super) digest: Option<String>,
 }
 fn err_fallback_str(opts: &RenderOptions, e: &SsrError, digest: Option<&str>) -> Cow<'static, str> {
-  if let Some(f) = opts.error_fallback_with_digest.as_ref() {
-    return Cow::Owned(f(e, digest));
-  }
-  if let Some(f) = opts.error_fallback.as_ref() {
-    return Cow::Owned(f(e));
-  }
-  match digest {
-    Some(d) => {
-      let escaped = escape_attr(d);
-      let mut out = String::with_capacity(FALLBACK.len() + 28 + escaped.len());
-      out.push_str("<section role=\"alert\" data-cordis-error-digest=\"");
-      out.push_str(&escaped);
-      out.push_str("\"><p>This section is temporarily unavailable.</p></section>");
-      Cow::Owned(out)
-    }
-    None => Cow::Borrowed(FALLBACK),
-  }
+  opts.fallback_html_for_error(e, digest)
 }
 fn slot_index(id: u64, base_id: u64) -> Result<usize, SsrError> {
   id.checked_sub(base_id).and_then(|d| usize::try_from(d).ok()).ok_or_else(|| SsrError::Codec("slot index out of range".into()))
@@ -155,6 +139,15 @@ fn slot_set<T>(v: &mut Vec<Option<T>>, idx: usize, val: T) {
 }
 fn slot_take<T>(v: &mut [Option<T>], idx: usize) -> Option<T> {
   v.get_mut(idx).and_then(Option::take)
+}
+pub(in crate::stream) type AttrCollector = AttrCollectorMap<'static>;
+pub(in crate::stream) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> Result<Option<&str>, SsrError> {
+  match (nonce, policy) {
+    (Some(n), _) if is_valid_csp_nonce(n) => Ok(Some(n)),
+    (Some(_), _) => Err(SsrError::from("invalid CSP nonce")),
+    (None, NoncePolicy::PerRequest) => Err(SsrError::from("missing CSP nonce for NoncePolicy::PerRequest")),
+    (None, NoncePolicy::Disabled) => Ok(None),
+  }
 }
 fn attrs_empty(a: &[AttrCollector; 2]) -> bool {
   a[0].entries.is_empty() && a[1].entries.is_empty()
@@ -209,7 +202,7 @@ impl StreamCore {
   fn take_late_meta_nodes(&self) -> Vec<Html> {
     let (redir, not_found) = self.opts.response.take_late_signals();
     let mut nodes = Vec::new();
-    if let Some(loc) = redir.filter(|loc| is_safe_late_meta_redirect(loc)) {
+    if let Some(loc) = redir {
       nodes.push(Html::Element("meta", vec![(Cow::Borrowed("http-equiv"), Cow::Borrowed("refresh")), (Cow::Borrowed("content"), Cow::Owned(format!("0;url={loc}")))], Vec::new()));
     }
     if not_found {
@@ -255,7 +248,7 @@ impl StreamCore {
       return;
     }
     let (bs, bm) = if include_bootstrap { (opts.bootstrap_scripts.as_slice(), opts.bootstrap_modules.as_slice()) } else { (&[][..], &[][..]) };
-    emitted_links.collect(nodes, bs, bm, |hdr| {
+    emitted_links.collect(nodes, bs, bm, &[], |hdr| {
       if opts.response.append_validated_link_header(hdr.clone()) {
         link_headers.push(hdr);
       }
