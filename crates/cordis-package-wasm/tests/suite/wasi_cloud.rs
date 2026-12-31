@@ -1455,15 +1455,21 @@ async fn wasi_otel_tracing_correlates_child_spans_enforces_limits_and_short_circ
   let sid = std::str::from_utf8(&out[2 + tid_len..2 + tid_len + sid_len]).unwrap();
   let (flags, is_remote, ts_count) = (out[2 + tid_len + sid_len], out[3 + tid_len + sid_len], out[4 + tid_len + sid_len]);
   assert_eq!(tid, "4bf92f3577b34da6a3ce929d0e0e4736");
-  assert_eq!(sid, "00f067aa0ba902b7");
+  assert_ne!(sid, "00f067aa0ba902b7", "guest invocation derives child span from active trace context");
+  assert_eq!(sid.len(), 16);
   assert_eq!((flags, is_remote, ts_count), (1, 1, 2));
 
   {
     let recorded = spans.lock().unwrap();
+    // Host invocation span is derived as a child of host_ctx and reported via with_on_span.
+    let host_span = recorded.iter().find(|s| s.name == "svc.op").expect("expected host invocation span");
+    assert_eq!(host_span.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(host_span.span_id, sid);
+    assert_eq!(host_span.parent_span_id.as_deref(), Some("00f067aa0ba902b7"));
     let guest_span = recorded.iter().find(|s| s.name == "guest.work").expect("expected guest child span");
     assert_eq!(guest_span.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
     assert_eq!(guest_span.span_id, "1122334455667788");
-    assert_eq!(guest_span.parent_span_id.as_deref(), Some("00f067aa0ba902b7"));
+    assert_eq!(guest_span.parent_span_id.as_deref(), Some(host_span.span_id.as_str()));
     assert_eq!(guest_span.kind, WasmSpanKind::Client);
     assert_eq!(guest_span.duration_us, 2_500);
     assert_eq!(guest_span.start_time_unix_nanos, Some(1_700_000_000_000_100_000));
@@ -1474,10 +1480,6 @@ async fn wasi_otel_tracing_correlates_child_spans_enforces_limits_and_short_circ
     assert_eq!(guest_span.events.len(), 1);
     assert_eq!(guest_span.events[0].name, "cache.miss");
     assert_eq!(guest_span.events[0].attributes, vec![("hit".to_owned(), "false".to_owned())]);
-    // Host invocation span is also reported via with_on_span for cordis:plugin/guest.
-    let host_span = recorded.iter().find(|s| s.name == "svc.op").expect("expected host invocation span");
-    assert_eq!(host_span.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
-    assert_eq!(host_span.span_id, "00f067aa0ba902b7");
   }
   fiber.dispose().await.unwrap();
 
@@ -1961,15 +1963,248 @@ async fn wasi_otel_tracing_validates_w3c_hex_ids_and_rejects_control_chars() {
   }
   spans.lock().unwrap().clear();
 
-  // Invalid IDs with active host trace context -> correlate trace_id and parent_span_id to active host context.
+  // Invalid IDs with active host trace context -> correlate trace_id and parent_span_id to derived host child span.
   let host_ctx = WasmTraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap();
   with_trace_context(host_ctx, handle.call_service("svc", "bad2", pack("not-hex!\n", "0000000000000000", "bad\tparent"))).await.unwrap();
   {
     let recorded = spans.lock().unwrap();
+    let host = recorded.iter().find(|s| s.name == "svc.bad2").expect("host span");
+    assert_eq!(host.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(host.parent_span_id.as_deref(), Some("00f067aa0ba902b7"));
+    assert_ne!(host.span_id, "00f067aa0ba902b7");
     let s = recorded.iter().find(|s| s.name == "id.check").expect("span");
     assert_eq!(s.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
     assert_eq!(s.span_id, "0000000000000000");
-    assert_eq!(s.parent_span_id.as_deref(), Some("00f067aa0ba902b7"));
+    assert_eq!(s.parent_span_id.as_deref(), Some(host.span_id.as_str()));
   }
   fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn wasi_otel_tracing_nested_plugin_hierarchy_and_hookless_propagation() {
+  use crate::common::{compile_bytes, e2e_guest_wasm_bytes, mount_compiled};
+  use cordis_core::Inject;
+  use cordis_package_wasm::{CompileOptions, WasmPluginConfig, WasmPluginObserver, WasmRpcService, WasmSpanRecord, current_trace_context, decode_postcard, encode_postcard};
+  use serde::Serialize;
+
+  #[derive(Serialize)]
+  struct E2eCfg<'a> {
+    service_name: &'a str,
+    subscribe_topic: &'a str,
+    greeting: &'a str,
+  }
+  #[derive(Serialize)]
+  struct ProxyCall<'a> {
+    service: &'a str,
+    method: &'a str,
+    payload: Vec<u8>,
+  }
+
+  let wasm = e2e_guest_wasm_bytes().to_vec();
+  let ctx = Context::new();
+  let loader = default_loader().with_allowed_provides(["inner", "outer", "hookless-observer", "no-observer"]).with_allowed_inject(["inner", "trace_probe"]);
+  let spans: Arc<Mutex<Vec<WasmSpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
+  let spans_outer = Arc::clone(&spans);
+  let spans_inner = Arc::clone(&spans);
+
+  // 1. Nested plugin calls: outer plugin -> proxy_call -> inner plugin -> emit_otel_span.
+  let compiled_inner = compile_bytes(&loader, "nested-inner", wasm.clone(), CompileOptions::default()).await.unwrap();
+  let inner_obs = WasmPluginObserver::new().with_on_span(move |s| spans_inner.lock().unwrap().push(s.clone()));
+  let (fiber_inner, handle_inner, _) = mount_compiled(
+    &ctx,
+    &loader,
+    compiled_inner,
+    Inject::default(),
+    None,
+    WasmPluginConfig::from_value(&E2eCfg { service_name: "inner", subscribe_topic: "", greeting: "in" }).unwrap(),
+    Some(inner_obs),
+  )
+  .await;
+
+  let compiled_outer = compile_bytes(&loader, "nested-outer", wasm.clone(), CompileOptions::default()).await.unwrap();
+  let outer_obs = WasmPluginObserver::new().with_on_span(move |s| spans_outer.lock().unwrap().push(s.clone()));
+  let (fiber_outer, handle_outer, _) = mount_compiled(
+    &ctx,
+    &loader,
+    compiled_outer,
+    Inject::from_names(["inner"]),
+    None,
+    WasmPluginConfig::from_value(&E2eCfg { service_name: "outer", subscribe_topic: "", greeting: "out" }).unwrap(),
+    Some(outer_obs),
+  )
+  .await;
+
+  let inner_payload = encode_postcard(&("inner.guest.span", "aabbccddeeff0011")).unwrap();
+  let proxy_req = encode_postcard(&ProxyCall { service: "inner", method: "emit_otel_span", payload: inner_payload }).unwrap();
+  let reply = handle_outer.call_service("outer", "proxy_call", proxy_req).await.unwrap();
+  let (inner_outer_tid, inner_outer_sid, inner_outer_valid): (String, String, bool) = decode_postcard(&reply).unwrap();
+  assert!(inner_outer_valid, "inner guest must see a valid outer_span_context");
+
+  {
+    let recorded = spans.lock().unwrap();
+    let outer_span = recorded.iter().find(|s| s.name == "outer.proxy_call").expect("outer host span");
+    let inner_span = recorded.iter().find(|s| s.name == "inner.emit_otel_span").expect("inner host span");
+    let guest_span = recorded.iter().find(|s| s.name == "inner.guest.span").expect("inner guest child span");
+    assert_eq!(inner_span.trace_id, outer_span.trace_id, "nested call must preserve trace_id");
+    assert_ne!(inner_span.span_id, outer_span.span_id, "nested call must mint a distinct child span_id");
+    assert_eq!(inner_span.parent_span_id.as_deref(), Some(outer_span.span_id.as_str()), "inner host span parent must be outer host span");
+    assert_eq!(inner_outer_tid, outer_span.trace_id);
+    assert_eq!(inner_outer_sid, inner_span.span_id);
+    assert_eq!(guest_span.trace_id, outer_span.trace_id);
+    assert_eq!(guest_span.parent_span_id.as_deref(), Some(inner_span.span_id.as_str()));
+  }
+  let _ = handle_inner.is_alive().await;
+  fiber_outer.dispose().await.unwrap();
+  fiber_inner.dispose().await.unwrap();
+
+  // 2. Hookless calls (both observer without span hook and observer: None) still scope a valid non-zero WasmTraceContext
+  //    visible to `outer-span-context` and outbound host RPC / traceparent propagation.
+  let seen_rpc_trace: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+  let seen_cb = Arc::clone(&seen_rpc_trace);
+  ctx
+    .provide_named(
+      "trace_probe",
+      Arc::new(WasmRpcService::new("trace_probe", move |_method, _payload| {
+        let seen_cb = Arc::clone(&seen_cb);
+        Box::pin(async move {
+          let active = current_trace_context().expect("outbound host call must see scoped trace context without span hook");
+          seen_cb.lock().unwrap().push(active.to_traceparent());
+          Ok(active.trace_id_hex().into_bytes())
+        })
+      })),
+    )
+    .unwrap();
+
+  for (label, observer) in [("hookless-observer", Some(WasmPluginObserver::new())), ("no-observer", None)] {
+    let compiled = compile_bytes(&loader, label, wasm.clone(), CompileOptions::default()).await.unwrap();
+    let (fiber, handle, _) = mount_compiled(
+      &ctx,
+      &loader,
+      compiled,
+      Inject::from_names(["trace_probe"]),
+      None,
+      WasmPluginConfig::from_value(&E2eCfg { service_name: label, subscribe_topic: "", greeting: "hi" }).unwrap(),
+      observer,
+    )
+    .await;
+
+    let payload = encode_postcard(&("hookless.span", "1234567890abcdef")).unwrap();
+    let out = handle.call_service(label, "emit_otel_span", payload).await.unwrap();
+    let (tid, sid, valid): (String, String, bool) = decode_postcard(&out).unwrap();
+    assert!(valid, "{label}: outer-span-context must be valid even without a span hook");
+    assert_eq!(tid.len(), 32);
+    assert_eq!(sid.len(), 16);
+    assert!(tid.bytes().any(|b| b != b'0'));
+    assert!(sid.bytes().any(|b| b != b'0'));
+
+    let proxy = encode_postcard(&ProxyCall { service: "trace_probe", method: "ping", payload: Vec::new() }).unwrap();
+    let trace_bytes = handle.call_service(label, "proxy_call", proxy).await.unwrap();
+    assert_eq!(trace_bytes.len(), 32);
+    fiber.dispose().await.unwrap();
+  }
+  assert_eq!(seen_rpc_trace.lock().unwrap().len(), 2, "both hookless modes must propagate traceparent to outbound host calls");
+}
+
+#[tokio::test]
+async fn wasi_otel_tracing_sdk_e2e_wall_clock_timestamps_json_attrs_and_small_string_cap() {
+  use crate::common::{compile_bytes, e2e_guest_wasm_bytes, mount_compiled};
+  use cordis_core::Inject;
+  use cordis_package_wasm::{CompileOptions, WasmPluginConfig, WasmPluginManifest, WasmPluginObserver, WasmSpanKind, WasmSpanRecord, WasmSpanStatus, WasmWasiPolicy, encode_postcard};
+  use serde::Serialize;
+
+  #[derive(Serialize)]
+  struct E2eCfg<'a> {
+    service_name: &'a str,
+    subscribe_topic: &'a str,
+    greeting: &'a str,
+  }
+
+  let wasm = e2e_guest_wasm_bytes().to_vec();
+  let ctx = Context::new();
+
+  // 1. With wall clock allowed: real non-zero Unix timestamps, non-negative duration, and normalized JSON attributes.
+  let spans: Arc<Mutex<Vec<WasmSpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
+  let spans_cb = Arc::clone(&spans);
+  let observer = WasmPluginObserver::new().with_on_span(move |s| spans_cb.lock().unwrap().push(s.clone()));
+  let clock_policy = WasmWasiPolicy::default().with_wall_clock(true);
+  let clock_limits = WasmResourceLimits { wasi_allow_wall_clock: true, ..WasmResourceLimits::default() };
+  let clock_loader = permissive_loader(clock_limits).with_wasi_policy(clock_policy.clone()).with_allowed_provides(["otel"]);
+  let compiled = compile_bytes(&clock_loader, "e2e-otel-clock", wasm.clone(), CompileOptions::default()).await.unwrap();
+  let manifest = WasmPluginManifest::new("e2e-otel-clock").with_allowed_provides(["otel"]).with_wasi(clock_policy);
+  let (fiber, handle, _) = mount_compiled(
+    &ctx,
+    &clock_loader,
+    compiled,
+    Inject::default(),
+    Some(manifest),
+    WasmPluginConfig::from_value(&E2eCfg { service_name: "otel", subscribe_topic: "", greeting: "ok" }).unwrap(),
+    Some(observer),
+  )
+  .await;
+
+  let payload = encode_postcard(&("sdk.db.query", "fedcba9876543210")).unwrap();
+  handle.call_service("otel", "emit_otel_span", payload).await.unwrap();
+  {
+    let recorded = spans.lock().unwrap();
+    let host_span = recorded.iter().find(|s| s.name == "otel.emit_otel_span").expect("host span");
+    let guest_span = recorded.iter().find(|s| s.name == "sdk.db.query").expect("SDK guest span");
+    let start_ns = guest_span.start_time_unix_nanos.expect("real non-zero start_time_unix_nanos");
+    let end_ns = guest_span.end_time_unix_nanos.expect("real non-zero end_time_unix_nanos");
+    assert!(start_ns > 1_577_836_800_000_000_000, "start_time must be a real Unix timestamp (> 2020), got {start_ns}");
+    assert!(end_ns >= start_ns, "end_time ({end_ns}) must be >= start_time ({start_ns})");
+    assert_eq!(guest_span.duration_us, (end_ns - start_ns) / 1_000);
+    assert_eq!(guest_span.trace_id, host_span.trace_id);
+    assert_eq!(guest_span.span_id, "fedcba9876543210");
+    assert_eq!(guest_span.parent_span_id.as_deref(), Some(host_span.span_id.as_str()));
+    assert_eq!(guest_span.kind, WasmSpanKind::Client);
+    assert_eq!(guest_span.status, WasmSpanStatus::Ok);
+    assert_eq!(
+      guest_span.attributes,
+      vec![
+        ("db.system".to_owned(), "sqlite".to_owned()),
+        ("msg".to_owned(), "hello \"world\"\nline2".to_owned()),
+        ("cache.hit".to_owned(), "true".to_owned()),
+        ("rows".to_owned(), "7".to_owned()),
+        ("tags".to_owned(), "[\"a\",\"b\"]".to_owned()),
+      ]
+    );
+  }
+  fiber.dispose().await.unwrap();
+
+  // 2. With wall clock denied (default) and small max_span_string_bytes (< 16):
+  //    - zero timestamps map cleanly to None with duration_us == 0
+  //    - valid 32-char trace_id and 16-char span_id / parent_span_id are NOT truncated.
+  let small_spans: Arc<Mutex<Vec<WasmSpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
+  let small_cb = Arc::clone(&small_spans);
+  let small_obs = WasmPluginObserver::new().with_on_span(move |s| small_cb.lock().unwrap().push(s.clone()));
+  let small_limits = WasmResourceLimits { max_span_string_bytes: 8, ..WasmResourceLimits::default() };
+  let small_loader = permissive_loader(small_limits).with_allowed_provides(["small"]);
+  let compiled_s = compile_bytes(&small_loader, "e2e-otel-small", wasm, CompileOptions::default()).await.unwrap();
+  let (fiber_s, handle_s, _) = mount_compiled(
+    &ctx,
+    &small_loader,
+    compiled_s,
+    Inject::default(),
+    None,
+    WasmPluginConfig::from_value(&E2eCfg { service_name: "small", subscribe_topic: "", greeting: "ok" }).unwrap(),
+    Some(small_obs),
+  )
+  .await;
+
+  let payload_s = encode_postcard(&("very.long.span.name", "0123456789abcdef")).unwrap();
+  handle_s.call_service("small", "emit_otel_span", payload_s).await.unwrap();
+  {
+    let recorded = small_spans.lock().unwrap();
+    let host_span = recorded.iter().find(|s| s.name == "small.emit_otel_span").expect("host span");
+    let guest_span = recorded.iter().find(|s| s.name == "very.lon").expect("truncated guest span name");
+    assert_eq!(guest_span.start_time_unix_nanos, None, "denied wall clock zero timestamp must map to None");
+    assert_eq!(guest_span.end_time_unix_nanos, None, "denied wall clock zero timestamp must map to None");
+    assert_eq!(guest_span.duration_us, 0);
+    assert_eq!(guest_span.trace_id.len(), 32, "valid 32-char trace_id must not be truncated under small max_span_string_bytes");
+    assert_eq!(guest_span.trace_id, host_span.trace_id);
+    assert_eq!(guest_span.span_id, "0123456789abcdef", "valid 16-char span_id must not be truncated under small max_span_string_bytes");
+    assert_eq!(guest_span.parent_span_id.as_deref(), Some(host_span.span_id.as_str()));
+    assert!(guest_span.attributes.iter().all(|(k, v)| k.len() <= 8 && v.len() <= 8));
+  }
+  fiber_s.dispose().await.unwrap();
 }

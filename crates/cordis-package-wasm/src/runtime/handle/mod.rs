@@ -396,23 +396,14 @@ impl WasmPluginHandle {
     L: Fn() -> Cow<'a, str>,
     F: AsyncFnOnce(&mut LivePluginInstance) -> Result<Result<T, String>, wasmtime::Error>,
   {
-    let Some(obs) = self.host.factory.spec.observer.as_ref().filter(|o| o.has_span_hook()) else {
-      return self.run_call(stage, label, hops, f).await;
-    };
-    let started = Instant::now();
-    let (trace_ctx, res) = match crate::runtime::trace::current_trace_context() {
-      Some(existing) => {
-        let res = self.run_call(stage, &label, hops, f).await;
-        (existing, res)
-      }
-      None => {
-        let root = crate::runtime::trace::WasmTraceContext::new_root();
-        let res = crate::runtime::trace::with_trace_context(root.clone(), self.run_call(stage, &label, hops, f)).await;
-        (root, res)
-      }
-    };
-    let dur = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    obs.record_span(&trace_ctx.to_span_record(label().as_ref(), dur, res.is_err()));
+    let trace_ctx = crate::runtime::trace::current_trace_context().map_or_else(crate::runtime::trace::WasmTraceContext::new_root, |existing| existing.child());
+    let obs = self.host.factory.spec.observer.as_ref().filter(|o| o.has_span_hook());
+    let started = obs.map(|_| Instant::now());
+    let res = crate::runtime::trace::with_trace_context(trace_ctx.clone(), self.run_call(stage, &label, hops, f)).await;
+    if let (Some(obs), Some(started)) = (obs, started) {
+      let dur = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+      obs.record_span(&trace_ctx.to_span_record(label().as_ref(), dur, res.is_err()));
+    }
     res
   }
   pub(super) async fn call_event_with_hops(&self, topic: &str, payload: &[u8], hops: u8) -> Result<(), WasmHostError> {

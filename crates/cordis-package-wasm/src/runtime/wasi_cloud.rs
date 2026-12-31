@@ -575,6 +575,95 @@ fn validate_w3c_hex_id(raw: &str, expected_len: usize) -> Option<String> {
   }
   Some(raw.to_owned())
 }
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+  if bytes.len() < 4 {
+    return None;
+  }
+  let mut val = 0u16;
+  for &b in &bytes[..4] {
+    let digit = match b {
+      b'0'..=b'9' => b - b'0',
+      b'a'..=b'f' => b - b'a' + 10,
+      b'A'..=b'F' => b - b'A' + 10,
+      _ => return None,
+    };
+    val = (val << 4) | u16::from(digit);
+  }
+  Some(val)
+}
+fn decode_json_string_bounded(raw: &str, max_bytes: usize) -> Option<String> {
+  let bytes = raw.as_bytes();
+  if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+    return None;
+  }
+  let inner = &bytes[1..bytes.len() - 1];
+  let mut out = String::with_capacity(inner.len().min(max_bytes));
+  let mut i = 0;
+  let validate_full = inner.len() <= max_bytes.saturating_mul(6);
+  while i < inner.len() {
+    let b = inner[i];
+    if b == b'"' || b < 0x20 {
+      return None;
+    }
+    if b == b'\\' {
+      i += 1;
+      if i >= inner.len() {
+        return None;
+      }
+      let ch = match inner[i] {
+        b'"' => '"',
+        b'\\' => '\\',
+        b'/' => '/',
+        b'b' => '\x08',
+        b'f' => '\x0c',
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' => '\t',
+        b'u' => {
+          let code = parse_hex4(inner.get(i + 1..)?)?;
+          i += 4;
+          if (0xD800..=0xDBFF).contains(&code) {
+            if inner.get(i + 1..i + 3) != Some(b"\\u") {
+              return None;
+            }
+            let low = parse_hex4(inner.get(i + 3..)?)?;
+            if !(0xDC00..=0xDFFF).contains(&low) {
+              return None;
+            }
+            i += 6;
+            let combined = 0x10000 + ((u32::from(code - 0xD800) << 10) | u32::from(low - 0xDC00));
+            char::from_u32(combined)?
+          } else {
+            char::from_u32(u32::from(code))?
+          }
+        }
+        _ => return None,
+      };
+      i += 1;
+      if out.len().saturating_add(ch.len_utf8()) <= max_bytes {
+        out.push(ch);
+      } else if !validate_full {
+        return Some(out);
+      }
+    } else {
+      let rest = &raw[1 + i..raw.len() - 1];
+      let ch = rest.chars().next()?;
+      i += ch.len_utf8();
+      if out.len().saturating_add(ch.len_utf8()) <= max_bytes {
+        out.push(ch);
+      } else if !validate_full {
+        return Some(out);
+      }
+    }
+  }
+  Some(out)
+}
+fn normalize_otel_attr_value(raw: &str, max_bytes: usize) -> String {
+  if max_bytes == 0 {
+    return String::new();
+  }
+  decode_json_string_bounded(raw, max_bytes).unwrap_or_else(|| trunc_str(raw, max_bytes))
+}
 fn lift_bounded_otel_attrs(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<LazyOtelKeyValue>, max_attrs: usize, max_str: usize) -> wasmtime::Result<Vec<(String, String)>> {
   let count = list.len().min(max_attrs);
   let mut out = Vec::with_capacity(count);
@@ -584,7 +673,7 @@ fn lift_bounded_otel_attrs(store: &mut wasmtime::StoreContextMut<'_, WasmStoreSt
     };
     let kv = item?;
     let k = trunc_str(&kv.key.to_str(&*store)?, max_str);
-    let v = trunc_str(&kv.value.to_str(&*store)?, max_str);
+    let v = normalize_otel_attr_value(&kv.value.to_str(&*store)?, max_str);
     out.push((k, v));
   }
   Ok(out)
@@ -629,7 +718,12 @@ fn build_bounded_guest_span_record(store: &mut wasmtime::StoreContextMut<'_, Was
   let name = trunc_str(&data.name.to_str(&*store)?, max_str);
   let start_ns = datetime_to_unix_nanos(data.start_time);
   let end_ns = datetime_to_unix_nanos(data.end_time);
-  let duration_us = end_ns.saturating_sub(start_ns) / 1_000;
+  let start_time_unix_nanos = (start_ns > 0).then_some(start_ns);
+  let end_time_unix_nanos = (end_ns > 0).then_some(end_ns);
+  let duration_us = match (start_time_unix_nanos, end_time_unix_nanos) {
+    (Some(s), Some(e)) => e.saturating_sub(s) / 1_000,
+    _ => 0,
+  };
   let kind = match data.span_kind {
     K::Client => WasmSpanKind::Client,
     K::Server => WasmSpanKind::Server,
@@ -654,7 +748,7 @@ fn build_bounded_guest_span_record(store: &mut wasmtime::StoreContextMut<'_, Was
     let ev_attrs = lift_bounded_otel_attrs(store, &ev.attributes, max_attrs, max_str)?;
     events.push(WasmSpanEvent { name: ev_name, time_unix_nanos: datetime_to_unix_nanos(ev.time), attributes: ev_attrs });
   }
-  Ok(WasmSpanRecord { trace_id, span_id, parent_span_id, name, duration_us, is_error, start_time_unix_nanos: Some(start_ns), end_time_unix_nanos: Some(end_ns), kind, status, attributes, events })
+  Ok(WasmSpanRecord { trace_id, span_id, parent_span_id, name, duration_us, is_error, start_time_unix_nanos, end_time_unix_nanos, kind, status, attributes, events })
 }
 pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
   link_config_store!(linker, "wasi:config/store@0.2.0-draft-2024-09-27", config0_2_0_draft_2024_09_27);

@@ -989,9 +989,33 @@ fn wasi_cloud_tracing_wrappers_builders_and_guard_lifecycle() {
   assert!(!empty.is_valid());
   let zero_ctx = SpanContext { trace_id: "00000000000000000000000000000000".into(), span_id: "0000000000000000".into(), ..SpanContext::default() };
   assert!(!zero_ctx.is_valid());
+  // Strict W3C hex validation rejects wrong length, uppercase hex, non-hex, and control chars.
+  for (tid, sid) in [
+    ("abc", "1122334455667788"),
+    ("4bf92f3577b34da6a3ce929d0e0e4736", "short"),
+    ("4BF92F3577B34DA6A3CE929D0E0E4736", "1122334455667788"),
+    ("4bf92f3577b34da6a3ce929d0e0e4736", "112233445566778G"),
+    ("4bf92f3577b34da6a3ce929d0e0e47\n6", "1122334455667788"),
+    ("00000000000000000000000000000000", "1122334455667788"),
+    ("4bf92f3577b34da6a3ce929d0e0e4736", "0000000000000000"),
+  ] {
+    let invalid = SpanContext { trace_id: tid.into(), span_id: sid.into(), ..SpanContext::default() };
+    assert!(!invalid.is_valid(), "expected invalid SpanContext for ({tid:?}, {sid:?})");
+  }
   let valid_ctx =
     SpanContext { trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(), span_id: "1122334455667788".into(), sampled: true, is_remote: false, trace_state: vec![("vendor".into(), "abc".into())] };
   assert!(valid_ctx.is_valid());
+
+  // KeyValue JSON encoding per wasi:otel/types@0.2.0-rc.2.
+  assert_eq!(KeyValue::new("s", "user:42").value, "\"user:42\"");
+  assert_eq!(KeyValue::new("esc", "a\"b\\c\n\r\t\x08\x0c\x01").value, "\"a\\\"b\\\\c\\n\\r\\t\\b\\f\\u0001\"");
+  assert_eq!(KeyValue::bool("ok", true).value, "true");
+  assert_eq!(KeyValue::bool("ok", false).value, "false");
+  assert_eq!(KeyValue::i64("n", -42).value, "-42");
+  assert_eq!(KeyValue::f64("f", 1.5).value, "1.5");
+  assert_eq!(KeyValue::f64("nan", f64::NAN).value, "null");
+  assert_eq!(KeyValue::f64("inf", f64::INFINITY).value, "null");
+  assert_eq!(KeyValue::from_json("raw", "[1,2]").value, "[1,2]");
 
   for (kind, expected) in [(SpanKind::Client, "client"), (SpanKind::Server, "server"), (SpanKind::Producer, "producer"), (SpanKind::Consumer, "consumer"), (SpanKind::Internal, "internal")] {
     assert_eq!(kind.as_str(), expected);
@@ -1004,14 +1028,15 @@ fn wasi_cloud_tracing_wrappers_builders_and_guard_lifecycle() {
     .with_start_time(Datetime::new(10, 0))
     .with_end_time(Datetime::new(10, 5_000))
     .with_attribute("cache.key", "user:42")
-    .with_event(SpanEvent::new("miss", Datetime::new(10, 2_000)).with_attribute("tier", "l1"))
+    .with_attribute_kv(KeyValue::bool("cache.hit", false))
+    .with_event(SpanEvent::new("miss", Datetime::new(10, 2_000)).with_attribute("tier", "l1").with_attribute_kv(KeyValue::i64("attempt", 2)))
     .with_status(SpanStatus::Ok)
     .with_scope(InstrumentationScope::new("demo-plugin"));
   assert_eq!(data.name, "cache.lookup");
   assert_eq!(data.parent_span_id, "00f067aa0ba902b7");
-  assert_eq!(data.attributes, vec![KeyValue::new("cache.key", "user:42")]);
+  assert_eq!(data.attributes, vec![KeyValue::from_json("cache.key", "\"user:42\""), KeyValue::from_json("cache.hit", "false")]);
   assert_eq!(data.events.len(), 1);
-  assert_eq!(data.events[0].attributes, vec![KeyValue::new("tier", "l1")]);
+  assert_eq!(data.events[0].attributes, vec![KeyValue::from_json("tier", "\"l1\""), KeyValue::from_json("attempt", "2")]);
   assert_eq!(data.instrumentation_scope.name, "demo-plugin");
 
   // Native no-op paths must not panic.
@@ -1021,20 +1046,31 @@ fn wasi_cloud_tracing_wrappers_builders_and_guard_lifecycle() {
   let child = child_span("child.op", "abcdef0123456789");
   assert_eq!(child.name, "child.op");
   assert_eq!(child.span_context.span_id, "abcdef0123456789");
+  #[cfg(feature = "std")]
+  assert!(child.start_time.to_unix_nanos() > 0, "child_span should capture non-zero wall-clock start_time");
 
   let mut guard = start_child_span("guarded.op", "fedcba9876543210");
+  #[cfg(feature = "std")]
+  assert!(guard.data().start_time.to_unix_nanos() > 0, "SpanGuard should capture non-zero wall-clock start_time");
   guard
     .set_kind(SpanKind::Server)
     .set_start_time(Datetime::new(1, 0))
     .set_end_time(Datetime::new(1, 1_000))
     .set_attribute("k", "v")
+    .set_attribute_kv(KeyValue::i64("retries", 3))
     .add_event(SpanEvent::new("ev", Datetime::new(1, 500)))
     .set_status(SpanStatus::Error("err".into()));
   assert_eq!(guard.data().name, "guarded.op");
   assert_eq!(guard.data().span_kind, SpanKind::Server);
+  assert_eq!(guard.data().start_time, Datetime::new(1, 0));
+  assert_eq!(guard.data().end_time, Datetime::new(1, 1_000));
   guard.end();
 
-  // Drop path also ends cleanly without panicking.
+  // SpanGuard::start fills start_time when unset, and Drop ends cleanly without panicking.
+  let auto_guard = SpanGuard::start(SpanData::new("auto.ts", valid_ctx));
+  #[cfg(feature = "std")]
+  assert!(auto_guard.data().start_time.to_unix_nanos() > 0);
+  drop(auto_guard);
   let _drop_guard = SpanGuard::start(data);
 }
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]

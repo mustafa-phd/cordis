@@ -282,6 +282,23 @@ impl CordisPlugin for E2eGuestPlugin {
         }
         Ok(Vec::new())
       }
+      "emit_otel_span" => {
+        use cordis_package_sdk::wasi_cloud::tracing::{KeyValue, SpanKind, SpanStatus, outer_span_context, start_child_span};
+        let (span_name, span_id): (String, String) = decode(payload).map_err(|e| e.to_string())?;
+        let outer = outer_span_context();
+        let mut guard = start_child_span(span_name, span_id);
+        guard
+          .set_kind(SpanKind::Client)
+          .set_attribute("db.system", "sqlite")
+          .set_attribute("msg", "hello \"world\"\nline2")
+          .set_attribute_kv(KeyValue::bool("cache.hit", true))
+          .set_attribute_kv(KeyValue::i64("rows", 7))
+          .set_attribute_kv(KeyValue::from_json("tags", "[\"a\",\"b\"]"))
+          .set_status(SpanStatus::Ok);
+        guard.end();
+        let valid = outer.is_valid();
+        encode(&(outer.trace_id, outer.span_id, valid)).map_err(|e| e.to_string())
+      }
       other => Err(format!("unknown method: {other}")),
     })?;
     on_dispose(|| {
