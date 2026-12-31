@@ -188,6 +188,9 @@ impl SchemaType {
   pub fn union(variants: impl Into<Vec<SchemaType>>) -> Self {
     Self::new(SchemaKind::Union { variants: variants.into() })
   }
+  pub fn one_of_schemas(variants: impl Into<Vec<SchemaType>>) -> Self {
+    Self::new(SchemaKind::OneOf { variants: variants.into() })
+  }
   pub fn all_of(variants: impl Into<Vec<SchemaType>>) -> Self {
     Self::new(SchemaKind::AllOf { variants: variants.into() })
   }

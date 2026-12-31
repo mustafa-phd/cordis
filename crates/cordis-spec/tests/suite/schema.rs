@@ -1271,7 +1271,7 @@ fn cache_soundness_union_mutation_box_reuse_and_complex_default_parity() {
   assert_eq!(u.resolve(&v7).unwrap().get("retries"), Some(&cfg_val!(9)));
   assert_compiled_parity(&u, std::slice::from_ref(&v7));
 
-  // Mutate matched variant to open object — must fall back to fingerprint-verified get_or_compile
+  // Mutate matched variant to open object — kind_mut() invalidates the inline OnceLock cache
   if let SchemaKind::Union { variants } = u.kind_mut() {
     variants[7] =
       SchemaType::object().required_field("kind", SchemaType::one_of(["k07"])).required_field("val", s_int()).field_with_default("retries", s_ir(Some(0), Some(10)), cfg_val!(5)).lenient().build();
@@ -1953,7 +1953,7 @@ fn fast_path_enforces_max_schema_nodes_on_matching_branches_for_validate_and_res
 
 #[test]
 fn compiled_cache_exact_structural_equality_and_slot_churn() {
-  // 1. Cycle > CACHE_SLOTS (64) distinct schemas through direct-indexed COMPILED_CACHE (guaranteeing slot collisions)
+  // 1. Validate and resolve >64 distinct schemas, each with its own inline OnceLock cache
   let schemas: Vec<SchemaType> =
     (0..128_i64).map(|i| SchemaType::array(SchemaType::object().required_field("id", s_ir(Some(i), Some(i))).field_with_default("tag", s_str(), cfg_val!(format!("t{i}"))).build()).build()).collect();
   for round in 0..3 {
@@ -3361,110 +3361,6 @@ fn precompiled_multiple_of_boundaries_and_parity() {
 
 #[test]
 fn dependent_and_conditional_schema_defaults_revalidated_during_resolve() {
-  // 1. Strict parent object rejects unknown field injected by dependent_schema default
-  let strict_dep = SchemaType::object().optional_field("a", s_int()).dependent_schema("a", SchemaType::object().lenient().field_with_default("b", s_int(), cfg_val!(42)).build()).build();
-  let in_a = cfg_val!({ "a" => 1 });
-  assert_err_contains(strict_dep.resolve(&in_a), "unknown field \"b\"");
-  assert_compiled_parity(&strict_dep, &[in_a.clone(), cfg_val!({})]);
-
-  // 2. Typed additionalProperties rejects wrong-typed dependent_schema default and accepts valid-typed one
-  let typed_addl_bad =
-    SchemaType::object().optional_field("a", s_int()).catchall(s_str()).dependent_schema("a", SchemaType::object().lenient().field_with_default("extra", s_int(), cfg_val!(99)).build()).build();
-  assert_err_path_contains(typed_addl_bad.resolve(&in_a), "$.extra", "expected string, got number");
-  assert_compiled_parity(&typed_addl_bad, std::slice::from_ref(&in_a));
-
-  let typed_addl_ok =
-    SchemaType::object().optional_field("a", s_int()).catchall(s_str()).dependent_schema("a", SchemaType::object().lenient().field_with_default("extra", s_str(), cfg_val!("ok")).build()).build();
-  let res_typed = typed_addl_ok.resolve(&in_a).unwrap();
-  assert_eq!(res_typed, cfg_val!({ "a" => 1, "extra" => "ok" }));
-  assert!(typed_addl_ok.validate(&res_typed).is_ok());
-  assert_compiled_parity(&typed_addl_ok, &[in_a.clone(), res_typed]);
-
-  // 3. Parent declared field constraint rejects out-of-range dependent_schema default
-  let parent_field_conflict = SchemaType::object()
-    .optional_field("a", s_int())
-    .optional_field("b", s_ir(Some(10), None))
-    .dependent_schema("a", SchemaType::object().lenient().field_with_default("b", s_int(), cfg_val!(3)).build())
-    .build();
-  assert_err_path_contains(parent_field_conflict.resolve(&in_a), "$.b", "3 is below the minimum 10");
-  let ok_override = cfg_val!({ "a" => 1, "b" => 20 });
-  assert_eq!(parent_field_conflict.resolve(&ok_override).unwrap(), ok_override);
-  assert_compiled_parity(&parent_field_conflict, &[in_a.clone(), ok_override]);
-
-  // 4. Parent dependent_required triggered by dependent_schema default
-  let dep_req_triggered =
-    SchemaType::object().lenient().dependent_required("b", ["c"]).dependent_schema("a", SchemaType::object().lenient().field_with_default("b", s_int(), cfg_val!(1)).build()).build();
-  assert_err_contains(dep_req_triggered.resolve(&in_a), "missing required field \"c\" (required by \"b\")");
-  let with_c = cfg_val!({ "a" => 1, "c" => 2 });
-  let res_c = dep_req_triggered.resolve(&with_c).unwrap();
-  assert_eq!(res_c, cfg_val!({ "a" => 1, "c" => 2, "b" => 1 }));
-  assert!(dep_req_triggered.validate(&res_c).is_ok());
-  assert_compiled_parity(&dep_req_triggered, &[in_a.clone(), with_c, res_c]);
-
-  // 5. Conflicting dependent_schemas: later trigger injects default violating earlier dependent_schema
-  let conflicting_deps = SchemaType::object()
-    .lenient()
-    .dependent_schemas([
-      ("a", SchemaType::not(SchemaType::object().lenient().required_field("x", SchemaType::literal(cfg_val!(42))).build())),
-      ("b", SchemaType::object().lenient().field_with_default("x", s_int(), cfg_val!(42)).build()),
-    ])
-    .build();
-  let in_ab = cfg_val!({ "a" => 1, "b" => 1 });
-  assert_err_contains(conflicting_deps.resolve(&in_ab), "value matched negated schema");
-  let in_ab_ok = cfg_val!({ "a" => 1, "b" => 1, "x" => 7 });
-  let res_ab = conflicting_deps.resolve(&in_ab_ok).unwrap();
-  assert!(conflicting_deps.validate(&res_ab).is_ok());
-  assert_compiled_parity(&conflicting_deps, &[in_ab, in_ab_ok]);
-
-  // 6. Chained dependent_schemas in reverse key order: valid fixed-point resolution & invalid rejection
-  let chained_ok = SchemaType::object()
-    .lenient()
-    .dependent_schemas([
-      ("a", SchemaType::object().lenient().field_with_default("c", s_int(), cfg_val!(30)).build()),
-      ("b", SchemaType::object().lenient().field_with_default("a", s_int(), cfg_val!(10)).build()),
-    ])
-    .build();
-  let in_b = cfg_val!({ "b" => 20 });
-  let res_chain = chained_ok.resolve(&in_b).unwrap();
-  assert_eq!(res_chain, cfg_val!({ "b" => 20, "a" => 10, "c" => 30 }));
-  assert!(chained_ok.validate(&res_chain).is_ok());
-  assert_compiled_parity(&chained_ok, &[in_b.clone(), res_chain]);
-
-  let chained_bad = SchemaType::object()
-    .lenient()
-    .dependent_schemas([("a", SchemaType::object().lenient().required_field("c", s_int()).build()), ("b", SchemaType::object().lenient().field_with_default("a", s_int(), cfg_val!(10)).build())])
-    .build();
-  assert_err_contains(chained_bad.resolve(&in_b), "missing required field \"c\"");
-  assert_compiled_parity(&chained_bad, std::slice::from_ref(&in_b));
-
-  // 7. Dependent schema default inside a Union rejects invalid variant and falls through to valid variant
-  let union_dep = SchemaType::union([strict_dep.clone(), SchemaType::object().required_field("a", s_int()).build()]);
-  let res_u = union_dep.resolve(&in_a).unwrap();
-  assert_eq!(res_u, in_a);
-  assert!(union_dep.validate(&res_u).is_ok());
-  assert_compiled_parity(&union_dep, &[in_a]);
-
-  // 8. Conditional (if/then/else): else default flips `if` to true -> must satisfy `then`
-  let cond_flip_bad = SchemaType::conditional(
-    SchemaType::object().lenient().required_field("mode", SchemaType::literal("tls")).build(),
-    Some(SchemaType::object().lenient().required_field("cert", s_str()).build()),
-    Some(SchemaType::object().lenient().field_with_default("mode", s_str(), cfg_val!("tls")).build()),
-  );
-  assert_err_contains(cond_flip_bad.resolve(&cfg_val!({})), "missing required field \"cert\"");
-  let cond_flip_ok = SchemaType::conditional(
-    SchemaType::object().lenient().required_field("mode", SchemaType::literal("tls")).build(),
-    Some(SchemaType::object().lenient().required_field("mode", SchemaType::literal("tls")).build()),
-    Some(SchemaType::object().lenient().field_with_default("mode", s_str(), cfg_val!("tls")).build()),
-  );
-  let res_cond = cond_flip_ok.resolve(&cfg_val!({})).unwrap();
-  assert_eq!(res_cond, cfg_val!({ "mode" => "tls" }));
-  assert!(cond_flip_ok.validate(&res_cond).is_ok());
-  assert_compiled_parity(&cond_flip_bad, &[cfg_val!({})]);
-  assert_compiled_parity(&cond_flip_ok, &[cfg_val!({}), res_cond]);
-}
-
-#[test]
-fn dependent_schemas_resolve_revalidates_outer_and_peer_constraints() {
   // 1. Outer field constraints (bounds, type, format) on fields injected by dependent_schemas
   let bad_bounds = SchemaType::object()
     .optional_field("a", s_int())
@@ -3472,7 +3368,9 @@ fn dependent_schemas_resolve_revalidates_outer_and_peer_constraints() {
     .dependent_schema("a", SchemaType::object().lenient().field_with_default("b", s_int(), cfg_val!(3)).build())
     .build();
   assert_err_path_contains(bad_bounds.resolve(&cfg_val!({ "a" => 1 })), "$.b", "3 is below the minimum 10");
-  assert_compiled_parity(&bad_bounds, &[cfg_val!({}), cfg_val!({ "a" => 1 }), cfg_val!({ "a" => 1, "b" => 12 })]);
+  let ok_override = cfg_val!({ "a" => 1, "b" => 20 });
+  assert_eq!(bad_bounds.resolve(&ok_override).unwrap(), ok_override);
+  assert_compiled_parity(&bad_bounds, &[cfg_val!({}), cfg_val!({ "a" => 1 }), ok_override]);
 
   let bad_fmt = SchemaType::object()
     .optional_field("a", s_int())
@@ -3552,12 +3450,14 @@ fn dependent_schemas_resolve_revalidates_outer_and_peer_constraints() {
   let peer_not = SchemaType::object()
     .lenient()
     .dependent_schemas([
-      ("a", SchemaType::not(SchemaType::object().lenient().required_field("x", s_int()).build())),
-      ("b", SchemaType::object().lenient().field_with_default("x", s_int(), cfg_val!(3)).build()),
+      ("a", SchemaType::not(SchemaType::object().lenient().required_field("x", SchemaType::literal(cfg_val!(42))).build())),
+      ("b", SchemaType::object().lenient().field_with_default("x", s_int(), cfg_val!(42)).build()),
     ])
     .build();
   assert_err_path_contains(peer_not.resolve(&cfg_val!({ "a" => 1, "b" => 1 })), "$", "value matched negated schema");
-  assert_compiled_parity(&peer_not, &[cfg_val!({ "a" => 1, "b" => 1 }), cfg_val!({ "a" => 1 })]);
+  let res_not_ok = peer_not.resolve(&cfg_val!({ "a" => 1, "b" => 1, "x" => 7 })).unwrap();
+  assert!(peer_not.validate(&res_not_ok).is_ok());
+  assert_compiled_parity(&peer_not, &[cfg_val!({ "a" => 1, "b" => 1 }), cfg_val!({ "a" => 1 }), res_not_ok]);
 
   // Reverse alphabetical chain: "c" injects "b" -> triggers "b" which injects "a" -> triggers "a" which injects "z"
   let chain_ok = SchemaType::object()
@@ -3596,14 +3496,39 @@ fn dependent_schemas_resolve_revalidates_outer_and_peer_constraints() {
   assert_compiled_parity(&long_chain, &[cfg_val!({ "k200" => 200 })]);
 
   // 5. Union probing respects dependent_schemas revalidation failure and falls through to valid variant
-  let u = SchemaType::union([
-    strict_outer.clone(),
+  let u_plain = SchemaType::union([strict_outer.clone(), SchemaType::object().required_field("a", s_int()).build()]);
+  let in_a = cfg_val!({ "a" => 1 });
+  let res_u_plain = u_plain.resolve(&in_a).unwrap();
+  assert_eq!(res_u_plain, in_a);
+  assert!(u_plain.validate(&res_u_plain).is_ok());
+  assert_compiled_parity(&u_plain, std::slice::from_ref(&in_a));
+
+  let u_dep = SchemaType::union([
+    strict_outer,
     SchemaType::object().optional_field("a", s_int()).lenient().dependent_schema("a", SchemaType::object().lenient().field_with_default("extra", s_int(), cfg_val!(9)).build()).build(),
   ]);
-  let res_u = u.resolve(&cfg_val!({ "a" => 1 })).unwrap();
-  assert_eq!(res_u, cfg_val!({ "a" => 1, "extra" => 9 }));
-  assert!(u.validate(&res_u).is_ok());
-  assert_compiled_parity(&u, &[cfg_val!({ "a" => 1 }), res_u]);
+  let res_u_dep = u_dep.resolve(&in_a).unwrap();
+  assert_eq!(res_u_dep, cfg_val!({ "a" => 1, "extra" => 9 }));
+  assert!(u_dep.validate(&res_u_dep).is_ok());
+  assert_compiled_parity(&u_dep, &[in_a, res_u_dep]);
+
+  // 6. Conditional (if/then/else): else default flips `if` to true -> must satisfy `then`
+  let cond_flip_bad = SchemaType::conditional(
+    SchemaType::object().lenient().required_field("mode", SchemaType::literal("tls")).build(),
+    Some(SchemaType::object().lenient().required_field("cert", s_str()).build()),
+    Some(SchemaType::object().lenient().field_with_default("mode", s_str(), cfg_val!("tls")).build()),
+  );
+  assert_err_contains(cond_flip_bad.resolve(&cfg_val!({})), "missing required field \"cert\"");
+  let cond_flip_ok = SchemaType::conditional(
+    SchemaType::object().lenient().required_field("mode", SchemaType::literal("tls")).build(),
+    Some(SchemaType::object().lenient().required_field("mode", SchemaType::literal("tls")).build()),
+    Some(SchemaType::object().lenient().field_with_default("mode", s_str(), cfg_val!("tls")).build()),
+  );
+  let res_cond = cond_flip_ok.resolve(&cfg_val!({})).unwrap();
+  assert_eq!(res_cond, cfg_val!({ "mode" => "tls" }));
+  assert!(cond_flip_ok.validate(&res_cond).is_ok());
+  assert_compiled_parity(&cond_flip_bad, &[cfg_val!({})]);
+  assert_compiled_parity(&cond_flip_ok, &[cfg_val!({}), res_cond]);
 }
 
 #[test]
@@ -4090,4 +4015,23 @@ fn tagged_union_two_field_step_accounting() {
   let err3 = arr3.validate(&over3).unwrap_err();
   assert_eq!(err3.code, SchemaErrorCode::StepBudgetExceeded);
   assert_compiled_parity(&arr3, &[ok3, over3]);
+}
+
+#[test]
+fn one_of_schemas_builder() {
+  let overlapping = SchemaType::one_of_schemas([s_ir(Some(0), Some(10)), s_ir(Some(5), Some(15))]);
+  assert_eq!(overlapping, SchemaType::from(SchemaKind::OneOf { variants: vec![s_ir(Some(0), Some(10)), s_ir(Some(5), Some(15))] }));
+  assert_eq!(overlapping.name(), "oneOf");
+  check_cases(&overlapping, &[cfg_val!(2), cfg_val!(12)], &[(cfg_val!(7), "more than one"), (cfg_val!(-1), "no union variant matched"), (cfg_val!("x"), "no union variant matched")]);
+  assert_eq!(overlapping.validate(&cfg_val!(7)).unwrap_err().code, SchemaErrorCode::OneOfAmbiguous);
+  assert_compiled_parity(&overlapping, &[cfg_val!(-1), cfg_val!(2), cfg_val!(7), cfg_val!(12), cfg_val!(20), cfg_val!("x")]);
+
+  let tagged = SchemaType::one_of_schemas(vec![
+    SchemaType::object().required_field("kind", SchemaType::one_of(["a"])).field_with_default("v", s_int(), cfg_val!(1)).build(),
+    SchemaType::object().required_field("kind", SchemaType::one_of(["b"])).required_field("s", s_str()).build(),
+  ]);
+  assert_eq!(tagged.resolve(&cfg_val!({ "kind" => "a" })).unwrap(), cfg_val!({ "kind" => "a", "v" => 1 }));
+  assert!(tagged.validate(&cfg_val!({ "kind" => "b", "s" => "ok" })).is_ok());
+  assert_err_contains(tagged.validate(&cfg_val!({ "kind" => "c" })), "no union variant matched");
+  assert_compiled_parity(&tagged, &[cfg_val!({ "kind" => "a" }), cfg_val!({ "kind" => "b", "s" => "ok" }), cfg_val!({ "kind" => "c" })]);
 }
