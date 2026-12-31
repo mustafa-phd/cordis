@@ -81,6 +81,8 @@ struct LazyRequestData {
   query: OnceLock<Vec<(String, String)>>,
   query_index: OnceLock<HashMap<String, usize>>,
   remote_addr: OnceLock<String>,
+  #[cfg(feature = "forwarded")]
+  forwarded_host: OnceLock<String>,
   cookies: OnceLock<HashMap<String, String>>,
   extensions: RwLock<Option<AppStateMap>>,
 }
@@ -275,6 +277,11 @@ impl Request {
   }
 
   #[inline]
+  pub(crate) fn method_cow(&self) -> Cow<'static, str> {
+    self.inner.method.clone()
+  }
+
+  #[inline]
   pub fn url(&self) -> &str {
     &self.inner.url
   }
@@ -284,9 +291,13 @@ impl Request {
     &self.inner.url[..self.inner.path_len]
   }
 
+  #[inline]
+  pub fn raw_query(&self) -> Option<&str> {
+    (self.inner.path_len < self.inner.url.len()).then(|| &self.inner.url[self.inner.path_len + 1..])
+  }
+
   pub fn query_as<T: DeserializeOwned>(&self) -> Res<T> {
-    serde_urlencoded::from_str(if self.inner.path_len == self.inner.url.len() { "" } else { &self.inner.url[self.inner.path_len + 1..] })
-      .map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_QUERY"))
+    serde_urlencoded::from_str(self.raw_query().unwrap_or("")).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_QUERY"))
   }
 
   pub fn remote_addr(&self) -> Option<&str> {
@@ -311,6 +322,7 @@ impl Request {
     if m.needs_xff() {
       let _ = inner.trust_proxy.set(Arc::new(m));
     }
+    Self::reset_lazy(inner, |l| l.forwarded_host = OnceLock::new());
     self
   }
 
@@ -339,7 +351,7 @@ impl Request {
     Vec::new()
   }
 
-  pub fn scheme(&self) -> &str {
+  pub fn scheme(&self) -> &'static str {
     #[cfg(feature = "forwarded")]
     if let Some((peer, matcher)) = self.trusted_proxy_peer() {
       let xff_hops = matcher.trusted_hops_from_headers(peer, &self.inner.headers);
@@ -369,10 +381,13 @@ impl Request {
     if let Some((peer, matcher)) = self.trusted_proxy_peer() {
       let xff_hops = matcher.trusted_hops_from_headers(peer, &self.inner.headers);
       let fwd_host = crate::middleware::forwarded::extract_header_hop(&self.inner.headers, "x-forwarded-host", xff_hops).or_else(|| {
+        if let Some(cached) = self.inner.lazy.get().and_then(|l| l.forwarded_host.get()) {
+          return Some(cached.as_str());
+        }
         let fwd_hops = matcher.trusted_hops_from_forwarded(peer, &self.inner.headers);
-        match crate::middleware::forwarded::extract_forwarded_param_headers(&self.inner.headers, "host", fwd_hops) {
-          Some(Cow::Borrowed(h)) => Some(h),
-          _ => None,
+        match crate::middleware::forwarded::extract_forwarded_param_headers(&self.inner.headers, "host", fwd_hops)? {
+          Cow::Borrowed(h) => Some(h),
+          Cow::Owned(h) => cordis_http::is_valid_http_host(&h).then(|| self.lazy().forwarded_host.get_or_init(|| h).as_str()),
         }
       });
       if let Some(h) = fwd_host
@@ -482,11 +497,8 @@ impl Request {
   }
 
   pub fn query(&self) -> &[(String, String)] {
-    if self.inner.path_len == self.inner.url.len() {
-      &[]
-    } else {
-      self.lazy().query.get_or_init(|| url::form_urlencoded::parse(&self.inner.url.as_bytes()[self.inner.path_len + 1..]).into_owned().collect())
-    }
+    let Some(raw) = self.raw_query() else { return &[] };
+    self.lazy().query.get_or_init(|| url::form_urlencoded::parse(raw.as_bytes()).into_owned().collect())
   }
 
   pub fn cookies(&self) -> &HashMap<String, String> {
@@ -518,6 +530,10 @@ impl Request {
     if k.eq_ignore_ascii_case("cookie") {
       Self::reset_lazy(inner, |l| l.cookies = OnceLock::new());
     }
+    #[cfg(feature = "forwarded")]
+    if k.eq_ignore_ascii_case("forwarded") {
+      Self::reset_lazy(inner, |l| l.forwarded_host = OnceLock::new());
+    }
   }
 
   #[inline]
@@ -534,10 +550,17 @@ impl Request {
   }
 
   pub fn with_headers(mut self, headers: Headers) -> Self {
-    let (has_cookie, inner) = (headers.has("cookie"), Arc::make_mut(&mut self.inner));
+    let has_cookie = headers.has("cookie");
+    #[cfg(feature = "forwarded")]
+    let has_forwarded = headers.has("forwarded");
+    let inner = Arc::make_mut(&mut self.inner);
     inner.headers.extend_from(&headers);
     if has_cookie {
       Self::reset_lazy(inner, |l| l.cookies = OnceLock::new());
+    }
+    #[cfg(feature = "forwarded")]
+    if has_forwarded {
+      Self::reset_lazy(inner, |l| l.forwarded_host = OnceLock::new());
     }
     self
   }
@@ -545,7 +568,13 @@ impl Request {
   pub fn with_remote_ip(mut self, ip: std::net::IpAddr) -> Self {
     let inner = Arc::make_mut(&mut self.inner);
     inner.remote_ip = Some(ip);
-    Self::reset_lazy(inner, |l| l.remote_addr = OnceLock::new());
+    Self::reset_lazy(inner, |l| {
+      l.remote_addr = OnceLock::new();
+      #[cfg(feature = "forwarded")]
+      {
+        l.forwarded_host = OnceLock::new();
+      }
+    });
     self
   }
 
@@ -622,11 +651,11 @@ impl Request {
 
   #[inline]
   pub fn query_param(&self, key: &str) -> Option<&str> {
-    (self.inner.path_len != self.inner.url.len()).then_some(())?;
+    let raw = self.raw_query()?;
     if self.inner.lazy.get().and_then(|l| l.query.get()).is_none() {
       let has_enc = |s: &str| s.as_bytes().iter().any(|&b| b == b'%' || b == b'+');
       let mut saw_enc = false;
-      for part in self.inner.url[self.inner.path_len + 1..].split('&').filter(|p| !p.is_empty()) {
+      for part in raw.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = part.split_once('=').unwrap_or((part, ""));
         if has_enc(k) || (k == key && has_enc(v)) {
           saw_enc = true;

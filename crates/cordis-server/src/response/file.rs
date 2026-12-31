@@ -188,6 +188,7 @@ pub(crate) mod native {
   use std::borrow::Cow;
   use std::pin::Pin;
   use std::sync::Arc;
+  use std::sync::atomic::{AtomicU64, Ordering};
   use std::task::{Context, Poll};
   use url::Url;
 
@@ -425,6 +426,15 @@ pub(crate) mod native {
   }
 
   const SINGLE_FILE_ROOT_CACHE_MAX: usize = 64;
+  const ROOT_VALIDATION_TTL_MS: u64 = 500;
+
+  fn monotonic_ms() -> u64 {
+    static EPOCH: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+    const BIAS: u64 = 1 << 62;
+    let epoch = *EPOCH;
+    let now = tokio::time::Instant::now().into_std();
+    if now >= epoch { BIAS.saturating_add(now.duration_since(epoch).as_millis() as u64) } else { BIAS.saturating_sub(epoch.duration_since(now).as_millis() as u64).max(1) }
+  }
 
   struct PathEntryCheck {
     entry_type: EntryType,
@@ -437,12 +447,45 @@ pub(crate) mod native {
     urls: Box<[Url]>,
     checks: Box<[PathEntryCheck]>,
     target_id: Option<(u64, u64)>,
+    validated_at: AtomicU64,
+  }
+
+  impl RootValidation {
+    #[inline]
+    fn is_fresh(&self, now_ms: u64) -> bool {
+      let ts = self.validated_at.load(Ordering::Acquire);
+      ts != 0 && now_ms.saturating_sub(ts) < ROOT_VALIDATION_TTL_MS
+    }
+
+    #[inline]
+    fn touch(&self, now_ms: u64) {
+      self.validated_at.store(now_ms, Ordering::Release);
+    }
+
+    #[inline]
+    fn invalidate(&self) {
+      self.validated_at.store(0, Ordering::Release);
+    }
   }
 
   #[derive(Clone)]
   pub(crate) struct ConfinedRoot {
     pub(crate) root: Url,
     pub(crate) fs: Fs,
+    validation: Option<Arc<RootValidation>>,
+    skipped_validation: bool,
+  }
+
+  impl ConfinedRoot {
+    pub(crate) fn invalidate_if_skipped(&self) -> bool {
+      if self.skipped_validation
+        && let Some(ref v) = self.validation
+      {
+        v.invalidate();
+        return true;
+      }
+      false
+    }
   }
 
   #[derive(Clone)]
@@ -454,8 +497,14 @@ pub(crate) mod native {
 
   pub(crate) type RootCache = std::sync::RwLock<Option<CachedConfinedRoot>>;
 
+  struct SharedRootEntry {
+    root: Url,
+    intercept: FsIntercept,
+    validation: Arc<RootValidation>,
+  }
+
   struct SharedRootCache {
-    entries: cordis_core::FastMap<Url, (Url, Arc<RootValidation>)>,
+    entries: cordis_core::FastMap<Url, SharedRootEntry>,
     order: std::collections::VecDeque<Url>,
   }
 
@@ -522,7 +571,12 @@ pub(crate) mod native {
     } else {
       None
     };
-    Some(RootValidation { urls: urls.into_boxed_slice(), checks: checks.into_boxed_slice(), target_id })
+    Some(RootValidation { urls: urls.into_boxed_slice(), checks: checks.into_boxed_slice(), target_id, validated_at: AtomicU64::new(monotonic_ms()) })
+  }
+
+  #[inline]
+  fn validation_permitted(fs: &Fs, v: &RootValidation) -> bool {
+    fs.policy().is_none_or(|p| v.urls.iter().all(|u| p.permits(u, FsPermissionSet::READ)))
   }
 
   async fn validate_cached_root(fs: &Fs, raw_root: &Url, v: &RootValidation) -> bool {
@@ -546,19 +600,28 @@ pub(crate) mod native {
     true
   }
 
-  fn confine_root_dir(fs: &Fs, trimmed: &str) -> Result<ConfinedRoot, FsError> {
+  fn confine_root_dir(fs: &Fs, trimmed: &str) -> Result<(ConfinedRoot, FsIntercept), FsError> {
     let pfx = format!("{trimmed}/");
     let root = Url::parse(&pfx).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?;
-    Ok(ConfinedRoot { fs: fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))?, root })
+    let intercept = FsIntercept::allow(pfx, FsPermissionSet::READ);
+    Ok((ConfinedRoot { fs: fs.with_intercept(intercept.clone())?, root, validation: None, skipped_validation: false }, intercept))
   }
 
   pub(crate) async fn resolve_confined_root(fs: &Fs, raw_root: &Url, cache: Option<&RootCache>) -> Result<ConfinedRoot, FsError> {
     if let Some(c) = cache {
       let candidate = cordis_core::lock::read(c).as_ref().filter(|e| e.raw_root == *raw_root).and_then(|e| e.validation.as_ref().map(|v| (e.confined.clone(), Arc::clone(v))));
-      if let Some((confined, v)) = candidate
-        && validate_cached_root(fs, raw_root, &v).await
+      if let Some((mut confined, v)) = candidate
+        && validation_permitted(fs, &v)
       {
-        return Ok(confined);
+        if v.is_fresh(monotonic_ms()) {
+          confined.validation = Some(v);
+          confined.skipped_validation = true;
+          return Ok(confined);
+        }
+        if validate_cached_root(fs, raw_root, &v).await {
+          v.touch(monotonic_ms());
+          return Ok(confined);
+        }
       }
     }
     let real = fs.realpath(raw_root.clone()).await?;
@@ -571,7 +634,7 @@ pub(crate) mod native {
         return Ok(confined);
       }
     }
-    let confined = confine_root_dir(fs, trimmed)?;
+    let (confined, _) = confine_root_dir(fs, trimmed)?;
     if let Some(c) = cache {
       let validation = capture_root_validation(fs, raw_root, &confined.root).await.map(Arc::new);
       *cordis_core::lock::write(c) = Some(CachedConfinedRoot { raw_root: raw_root.clone(), confined: confined.clone(), validation });
@@ -580,15 +643,20 @@ pub(crate) mod native {
   }
 
   async fn resolve_shared_confined_root(fs: &Fs, raw_root: &Url) -> Result<ConfinedRoot, FsError> {
-    let cached = cordis_core::lock::read(&SINGLE_FILE_ROOT_CACHE).entries.get(raw_root).map(|(root, v)| (root.clone(), Arc::clone(v)));
-    if let Some((root, validation)) = cached
-      && validate_cached_root(fs, raw_root, &validation).await
+    let cached = cordis_core::lock::read(&SINGLE_FILE_ROOT_CACHE).entries.get(raw_root).map(|e| (e.root.clone(), e.intercept.clone(), Arc::clone(&e.validation)));
+    if let Some((root, intercept, v)) = cached
+      && validation_permitted(fs, &v)
     {
-      let confined_fs = fs.with_intercept(FsIntercept::allow(root.as_str(), FsPermissionSet::READ))?;
-      return Ok(ConfinedRoot { fs: confined_fs, root });
+      if v.is_fresh(monotonic_ms()) {
+        return Ok(ConfinedRoot { fs: fs.with_intercept(intercept)?, root, validation: Some(v), skipped_validation: true });
+      }
+      if validate_cached_root(fs, raw_root, &v).await {
+        v.touch(monotonic_ms());
+        return Ok(ConfinedRoot { fs: fs.with_intercept(intercept)?, root, validation: None, skipped_validation: false });
+      }
     }
     let real = fs.realpath(raw_root.clone()).await?;
-    let confined = confine_root_dir(fs, real.as_str().trim_end_matches('/'))?;
+    let (confined, intercept) = confine_root_dir(fs, real.as_str().trim_end_matches('/'))?;
     if let Some(validation) = capture_root_validation(fs, raw_root, &confined.root).await.map(Arc::new) {
       let mut cache = cordis_core::lock::write(&SINGLE_FILE_ROOT_CACHE);
       if !cache.entries.contains_key(raw_root) {
@@ -599,7 +667,7 @@ pub(crate) mod native {
         }
         cache.order.push_back(raw_root.clone());
       }
-      cache.entries.insert(raw_root.clone(), (confined.root.clone(), validation));
+      cache.entries.insert(raw_root.clone(), SharedRootEntry { root: confined.root.clone(), intercept, validation });
     } else {
       let mut cache = cordis_core::lock::write(&SINGLE_FILE_ROOT_CACHE);
       if cache.entries.remove(raw_root).is_some() {
@@ -639,7 +707,7 @@ pub(crate) mod native {
     Ok(())
   }
 
-  async fn resolve_target_fs_and_url(fs: &Fs, path: &str, opts: &SendFileOptions) -> Result<(Fs, Url, Option<String>), FsError> {
+  async fn resolve_target_fs_and_url(fs: &Fs, path: &str, opts: &SendFileOptions) -> Result<(Fs, Url, Option<String>, Option<ConfinedRoot>), FsError> {
     if let Some(ref root_str) = opts.root {
       let dec = validate_rel_path(path)?;
       let seg_buf = SegBuf::from_rel_path(&dec);
@@ -650,7 +718,7 @@ pub(crate) mod native {
       let confined = resolve_shared_confined_root(fs, &raw_root).await?;
       let target = push_segments(&confined.root, segs)?;
       let pfx = confined.root.as_str().to_owned();
-      Ok((confined.fs, target, Some(pfx)))
+      Ok((confined.fs.clone(), target, Some(pfx), Some(confined)))
     } else {
       ensure!(!path.contains('\0'), FsError::new(FsErrorCode::InvalidPath, None, "invalid NUL byte in path"));
       let url = if path.contains("://") {
@@ -663,7 +731,7 @@ pub(crate) mod native {
       };
       let dec_path = decode_rel(url.path()).ok_or_else(|| FsError::new(FsErrorCode::InvalidPath, None, "invalid percent-encoding"))?;
       check_single_path_dotfiles(&dec_path, opts.dotfiles)?;
-      Ok((fs.clone(), url, None))
+      Ok((fs.clone(), url, None, None))
     }
   }
 
@@ -750,60 +818,76 @@ pub(crate) mod native {
   }
 
   async fn prepare_single_file(req: Option<&Request>, fs: &Fs, path: &str, opts: &SendFileOptions) -> Res<FileResponseOutcome> {
-    let (confined, target, root_pfx) = resolve_target_fs_and_url(fs, path, opts).await.map_err(fs_err_to_server_error)?;
+    let (mut confined, mut target, mut root_pfx, mut confined_root) = resolve_target_fs_and_url(fs, path, opts).await.map_err(fs_err_to_server_error)?;
     let RequestFileParams { req_hdrs, is_head, pre_buf, pre_len, inline_limit } = request_file_params(req, opts.precompressed);
     let pre_encs = &pre_buf[..pre_len];
     let policy = FileServePolicy { etag: opts.etag, last_modified: opts.last_modified, accept_ranges: opts.accept_ranges, content_type: opts.content_type.as_deref() };
 
-    retry_fs_transient(|| async {
-      let mut chosen = None;
-      let mut primary_err = None;
-      if pre_encs.is_empty() {
-        let mut results = confined.resolve_and_open_batch(std::slice::from_ref(&target), StatOptions::default(), inline_limit).await?;
-        match results.pop().unwrap_or_else(|| Err(FsError::new(FsErrorCode::NotFound, None, "not found"))) {
-          Ok(r) if r.stats.entry_type == EntryType::File => {
-            check_confined_canonical(&r.url, root_pfx.as_deref(), opts.dotfiles)?;
-            chosen = Some((r.url, r.stats, r.body, None));
+    loop {
+      let res = retry_fs_transient(|| async {
+        let mut chosen = None;
+        let mut primary_err = None;
+        if pre_encs.is_empty() {
+          let mut results = confined.resolve_and_open_batch(std::slice::from_ref(&target), StatOptions::default(), inline_limit).await?;
+          match results.pop().unwrap_or_else(|| Err(FsError::new(FsErrorCode::NotFound, None, "not found"))) {
+            Ok(r) if r.stats.entry_type == EntryType::File => {
+              check_confined_canonical(&r.url, root_pfx.as_deref(), opts.dotfiles)?;
+              chosen = Some((r.url, r.stats, r.body, None));
+            }
+            Ok(_) => primary_err = Some(FsError::new(FsErrorCode::NotFound, None, "not a file")),
+            Err(e) => return Err(e),
           }
-          Ok(_) => primary_err = Some(FsError::new(FsErrorCode::NotFound, None, "not a file")),
-          Err(e) => return Err(e),
-        }
-      } else {
-        let mut batch = Vec::with_capacity(pre_encs.len() + 1);
-        let mut encs = Vec::with_capacity(pre_encs.len() + 1);
-        for &(enc, ext) in pre_encs {
-          if let Some(u) = build_precompressed_url(&target, ext) {
-            batch.push(u);
-            encs.push(Some(enc));
+        } else {
+          let mut batch = Vec::with_capacity(pre_encs.len() + 1);
+          let mut encs = Vec::with_capacity(pre_encs.len() + 1);
+          for &(enc, ext) in pre_encs {
+            if let Some(u) = build_precompressed_url(&target, ext) {
+              batch.push(u);
+              encs.push(Some(enc));
+            }
+          }
+          batch.push(target.clone());
+          encs.push(None);
+          let results = confined.resolve_and_open_batch(&batch, StatOptions::default(), inline_limit).await?;
+          for (pre, res) in encs.into_iter().zip(results) {
+            match res {
+              Ok(r) if r.stats.entry_type == EntryType::File => match check_confined_canonical(&r.url, root_pfx.as_deref(), opts.dotfiles) {
+                Ok(()) => {
+                  chosen = Some((r.url, r.stats, r.body, pre));
+                  break;
+                }
+                Err(e) if pre.is_none() => return Err(e),
+                Err(_) => {}
+              },
+              Ok(_) if pre.is_none() => primary_err = Some(FsError::new(FsErrorCode::NotFound, None, "not a file")),
+              Err(e) if matches!(e.code, FsErrorCode::VersionMismatch | FsErrorCode::Busy) => return Err(e),
+              Err(e) if pre.is_none() => primary_err = Some(e),
+              _ => {}
+            }
           }
         }
-        batch.push(target.clone());
-        encs.push(None);
-        let results = confined.resolve_and_open_batch(&batch, StatOptions::default(), inline_limit).await?;
-        for (pre, res) in encs.into_iter().zip(results) {
-          match res {
-            Ok(r) if r.stats.entry_type == EntryType::File => match check_confined_canonical(&r.url, root_pfx.as_deref(), opts.dotfiles) {
-              Ok(()) => {
-                chosen = Some((r.url, r.stats, r.body, pre));
-                break;
-              }
-              Err(e) if pre.is_none() => return Err(e),
-              Err(_) => {}
-            },
-            Ok(_) if pre.is_none() => primary_err = Some(FsError::new(FsErrorCode::NotFound, None, "not a file")),
-            Err(e) if matches!(e.code, FsErrorCode::VersionMismatch | FsErrorCode::Busy) => return Err(e),
-            Err(e) if pre.is_none() => primary_err = Some(e),
-            _ => {}
+        let Some((canonical, s, body, pre)) = chosen else {
+          return Err(primary_err.unwrap_or_else(|| FsError::new(FsErrorCode::NotFound, None, "not found")));
+        };
+        prepare_file_outcome(&confined, req_hdrs, is_head, &policy, target.clone(), canonical, s, body, pre).await
+      })
+      .await;
+      match res {
+        Ok(outcome) => return Ok(outcome),
+        Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::InterceptDenied | FsErrorCode::VersionMismatch) && confined_root.as_ref().is_some_and(ConfinedRoot::invalidate_if_skipped) => {
+          let (next_fs, next_target, next_pfx, next_root) = resolve_target_fs_and_url(fs, path, opts).await.map_err(fs_err_to_server_error)?;
+          if next_pfx != root_pfx {
+            confined = next_fs;
+            target = next_target;
+            root_pfx = next_pfx;
+            confined_root = next_root;
+            continue;
           }
+          return Err(fs_err_to_server_error(e));
         }
+        Err(e) => return Err(fs_err_to_server_error(e)),
       }
-      let Some((canonical, s, body, pre)) = chosen else {
-        return Err(primary_err.unwrap_or_else(|| FsError::new(FsErrorCode::NotFound, None, "not found")));
-      };
-      prepare_file_outcome(&confined, req_hdrs, is_head, &policy, target.clone(), canonical, s, body, pre).await
-    })
-    .await
-    .map_err(fs_err_to_server_error)
+    }
   }
 
   pub(crate) fn apply_file_outcome(

@@ -495,9 +495,10 @@ impl cordis_fs::FsProvider for CountingLocalFs {
 }
 
 #[cfg(all(unix, feature = "static-files"))]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn static_files_and_rooted_single_file_hit_root_cache_without_redundant_realpath() {
   use cordis_server::static_files::{self, StaticConfig};
+  use std::time::Duration;
 
   let tmp = TempDir::new("root-cache-warm-hits");
   let v1 = tmp.path().join("v1");
@@ -595,9 +596,10 @@ async fn static_files_and_rooted_single_file_hit_root_cache_without_redundant_re
   let n_esc = inject_get_raw(&srv_single, "/named/escape.txt").await;
   assert_eq!(n_esc.status, 403);
 
-  // Atomic symlink root swap: current -> v2 invalidates cache and serves v2
+  // Atomic symlink root swap: current -> v2 stays confined to v1 within TTL, then invalidates cache and serves v2
   std::os::unix::fs::symlink(&v2, &next_link).unwrap();
   std::fs::rename(&next_link, &current).unwrap();
+  tokio::time::advance(Duration::from_millis(500)).await;
   let s_v2 = inject_get_raw(&srv_single, "/send/hello.txt").await;
   assert_eq!((s_v2.status, read_body_bytes(s_v2.body).await), (200, b"v2-body".to_vec()));
   assert_eq!(single_realpaths.load(Ordering::Relaxed), 2, "symlink swap must trigger a single re-resolve");
@@ -605,8 +607,9 @@ async fn static_files_and_rooted_single_file_hit_root_cache_without_redundant_re
   assert_eq!((n_v2.status, read_body_bytes(n_v2.body).await), (200, b"v2-body".to_vec()));
   assert_eq!(single_realpaths.load(Ordering::Relaxed), 2, "warm requests after swap must hit cache again");
 
-  // Deleting the root fails closed
+  // Deleting the root fails closed after TTL revalidation
   std::fs::remove_file(&current).unwrap();
+  tokio::time::advance(Duration::from_millis(500)).await;
   let s_gone = inject_get_raw(&srv_single, "/send/hello.txt").await;
   assert_eq!(s_gone.status, 404);
 
@@ -618,9 +621,10 @@ async fn static_files_and_rooted_single_file_hit_root_cache_without_redundant_re
 }
 
 #[cfg(all(unix, feature = "static-files"))]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn root_cache_invalidates_on_ancestor_dir_rename_symlink_retarget_and_canonical_ancestor_replacement() {
   use cordis_server::static_files::{self, StaticConfig};
+  use std::time::Duration;
 
   // 1. Ancestor directory rename replaced by symlink (same leaf inode) + ancestor symlink retarget
   let tmp = TempDir::new("root-cache-ancestor-validation");
@@ -707,9 +711,10 @@ async fn root_cache_invalidates_on_ancestor_dir_rename_symlink_retarget_and_cano
   assert_eq!((s_warm.status, read_body_bytes(s_warm.body).await), (200, b"v1-ancestor".to_vec()));
   assert_eq!((static_realpaths.load(Ordering::Relaxed), single_realpaths.load(Ordering::Relaxed)), (2, 2));
 
-  // Atomic retarget of ancestor symlink to alt_ancestor
+  // Atomic retarget of ancestor symlink to alt_ancestor (detected on TTL expiry)
   std::os::unix::fs::symlink(&alt_ancestor, &next_link).unwrap();
   std::fs::rename(&next_link, &ancestor).unwrap();
+  tokio::time::advance(Duration::from_millis(500)).await;
 
   let r_retarget = inject_get_raw(&srv_static, "/hello.txt").await;
   assert_eq!((r_retarget.status, read_body_bytes(r_retarget.body).await), (200, b"v2-ancestor".to_vec()));
@@ -794,9 +799,10 @@ async fn root_cache_invalidates_on_ancestor_dir_rename_symlink_retarget_and_cano
   assert_eq!((cf_moved_warm.status, read_body_bytes(cf_moved_warm.body).await), (200, b"canon-a".to_vec()));
   assert_eq!((canon_static_rp.load(Ordering::Relaxed), canon_single_rp.load(Ordering::Relaxed)), (2, 2));
 
-  // Atomic retarget of canonical ancestor symlink real-a -> real-b
+  // Atomic retarget of canonical ancestor symlink real-a -> real-b (detected on TTL expiry)
   std::os::unix::fs::symlink(&real_b, &real_a_next).unwrap();
   std::fs::rename(&real_a_next, &real_a).unwrap();
+  tokio::time::advance(Duration::from_millis(500)).await;
 
   let c_b = inject_get_raw(&srv_cs, "/hello.txt").await;
   assert_eq!((c_b.status, read_body_bytes(c_b.body).await), (200, b"canon-b".to_vec()));
@@ -825,6 +831,140 @@ async fn root_cache_invalidates_on_ancestor_dir_rename_symlink_retarget_and_cano
   let opened2 = NamedFile::open_with_options(&fs_restricted, "hello.txt", SendFileOptions::new().with_root(alt_root_str)).await.unwrap();
   assert_eq!(opened2.content_length(), Some(b"v2-ancestor".len() as u64));
   assert_eq!(restricted_rp.load(Ordering::Relaxed), 2, "unvalidatable ancestor must fail closed through realpath on every request");
+}
+
+#[cfg(all(unix, feature = "static-files"))]
+#[tokio::test(start_paused = true)]
+async fn ttl_root_cache_skips_ancestor_lstat_revalidates_on_error_and_ttl_expiry() {
+  use cordis_server::static_files::{self, StaticConfig};
+  use std::time::Duration;
+
+  struct StatCountingLocalFs {
+    inner: LocalFs,
+    stat_batch_calls: Arc<AtomicUsize>,
+    realpath_calls: Arc<AtomicUsize>,
+  }
+  impl cordis_fs::FsProvider for StatCountingLocalFs {
+    fn capabilities(&self) -> cordis_fs::Capabilities {
+      self.inner.capabilities()
+    }
+    fn supported_ops(&self) -> cordis_fs::SupportedOps {
+      self.inner.supported_ops()
+    }
+    fn realpath(&self, url: url::Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::RealpathResult>> {
+      self.realpath_calls.fetch_add(1, Ordering::Relaxed);
+      self.inner.realpath(url, ctx)
+    }
+    fn stat(&self, url: url::Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::Stats>> {
+      self.inner.stat(url, follow, ctx)
+    }
+    fn read(&self, url: url::Url, opts: cordis_fs::ReadOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ReadResult>> {
+      self.inner.read(url, opts, ctx)
+    }
+    fn resolve_and_stat(&self, url: url::Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ResolveAndStatResult>> {
+      self.inner.resolve_and_stat(url, follow, ctx)
+    }
+    fn resolve_and_stat_batch(
+      &self, urls: &[url::Url], opts: cordis_fs::StatOptions, ctx: &cordis_fs::OpContext,
+    ) -> cordis_fs::BoxFuture<'_, Vec<cordis_fs::FsResult<cordis_fs::ResolveAndStatResult>>> {
+      self.stat_batch_calls.fetch_add(1, Ordering::Relaxed);
+      self.inner.resolve_and_stat_batch(urls, opts, ctx)
+    }
+    fn resolve_and_open_batch(
+      &self, urls: &[url::Url], opts: cordis_fs::StatOptions, inline_limit: usize, ctx: &cordis_fs::OpContext,
+    ) -> cordis_fs::BoxFuture<'_, Vec<cordis_fs::FsResult<cordis_fs::ResolveAndOpenResult>>> {
+      self.inner.resolve_and_open_batch(urls, opts, inline_limit, ctx)
+    }
+  }
+
+  let tmp = TempDir::new("ttl-root-lstat-skip");
+  let v1 = tmp.path().join("v1");
+  let v2 = tmp.path().join("v2");
+  let outside = tmp.path().join("outside");
+  let current = tmp.path().join("current");
+  let next_link = tmp.path().join("current.next");
+  std::fs::create_dir_all(&v1).unwrap();
+  std::fs::create_dir_all(&v2).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+  std::fs::write(v1.join("a.txt"), b"v1-a").unwrap();
+  std::fs::write(v2.join("a.txt"), b"v2-a").unwrap();
+  std::fs::write(v2.join("only-v2.txt"), b"v2-only").unwrap();
+  std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+  std::os::unix::fs::symlink(outside.join("secret.txt"), v1.join("escape.txt")).unwrap();
+  std::os::unix::fs::symlink(&v1, &current).unwrap();
+  let cur_str = current.to_string_lossy().into_owned();
+
+  // 1. Static files middleware: warm hits skip ancestor lstat batch inside TTL
+  let stat_batches = Arc::new(AtomicUsize::new(0));
+  let realpaths = Arc::new(AtomicUsize::new(0));
+  let (ctx_st, srv_st) = in_mem(no_comp_cfg());
+  let fs_st = Fs::new();
+  let _m1 = fs_st.mount("file:///", Arc::new(StatCountingLocalFs { inner: LocalFs::new(), stat_batch_calls: Arc::clone(&stat_batches), realpath_calls: Arc::clone(&realpaths) })).unwrap();
+  ctx_st.provide(Arc::new(fs_st)).unwrap();
+  static_files::register(&ctx_st, StaticConfig { root: cur_str.clone(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+  let r0 = inject_get_raw(&srv_st, "/a.txt").await;
+  assert_eq!((r0.status, read_body_bytes(r0.body).await), (200, b"v1-a".to_vec()));
+  assert_eq!((realpaths.load(Ordering::Relaxed), stat_batches.load(Ordering::Relaxed)), (1, 1));
+
+  for _ in 0..8 {
+    let r = inject_get_raw(&srv_st, "/a.txt").await;
+    assert_eq!((r.status, read_body_bytes(r.body).await), (200, b"v1-a".to_vec()));
+  }
+  assert_eq!((realpaths.load(Ordering::Relaxed), stat_batches.load(Ordering::Relaxed)), (1, 1), "warm static hits within TTL must run zero ancestor lstat batches");
+
+  // Symlink escape inside root is still rejected with 403 on every open
+  let esc = inject_get_raw(&srv_st, "/escape.txt").await;
+  assert_eq!(esc.status, 403);
+
+  // Swap root current -> v2; requesting a file only in v2 triggers NotFound -> immediate revalidation -> serves v2-only
+  std::os::unix::fs::symlink(&v2, &next_link).unwrap();
+  std::fs::rename(&next_link, &current).unwrap();
+  let r_v2_only = inject_get_raw(&srv_st, "/only-v2.txt").await;
+  assert_eq!((r_v2_only.status, read_body_bytes(r_v2_only.body).await), (200, b"v2-only".to_vec()));
+  assert_eq!(realpaths.load(Ordering::Relaxed), 2, "NotFound after skipped check must force immediate root revalidation");
+
+  // 2. Shared rooted send_file: warm hits skip ancestor lstat batch inside TTL, revalidates on TTL expiry
+  std::os::unix::fs::symlink(&v1, &next_link).unwrap();
+  std::fs::rename(&next_link, &current).unwrap();
+  let sf_batches = Arc::new(AtomicUsize::new(0));
+  let sf_realpaths = Arc::new(AtomicUsize::new(0));
+  let (ctx_sf, srv_sf) = in_mem(no_comp_cfg());
+  let fs_sf = Fs::new();
+  let _m2 = fs_sf.mount("file:///", Arc::new(StatCountingLocalFs { inner: LocalFs::new(), stat_batch_calls: Arc::clone(&sf_batches), realpath_calls: Arc::clone(&sf_realpaths) })).unwrap();
+  let fs_send = fs_sf.clone();
+  let root_send = cur_str;
+  srv_sf
+    .on(&ctx_sf, "GET", "/send/*path", move |req, res| {
+      let fs_send = fs_send.clone();
+      let root_send = root_send.clone();
+      async move {
+        let rel = req.param("path").unwrap_or("").to_owned();
+        res.send_file(&req, &fs_send, &rel, &SendFileOptions::new().with_root(root_send)).await?;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let s0 = inject_get_raw(&srv_sf, "/send/a.txt").await;
+  assert_eq!((s0.status, read_body_bytes(s0.body).await), (200, b"v1-a".to_vec()));
+  let base_batches = sf_batches.load(Ordering::Relaxed);
+  let base_rp = sf_realpaths.load(Ordering::Relaxed);
+  for _ in 0..8 {
+    let s = inject_get_raw(&srv_sf, "/send/a.txt").await;
+    assert_eq!((s.status, read_body_bytes(s.body).await), (200, b"v1-a".to_vec()));
+  }
+  assert_eq!((sf_realpaths.load(Ordering::Relaxed), sf_batches.load(Ordering::Relaxed)), (base_rp, base_batches), "warm send_file hits within TTL must run zero ancestor lstat batches");
+  assert_eq!(inject_get_raw(&srv_sf, "/send/escape.txt").await.status, 403);
+
+  // Swap current -> v2; inside TTL serves old confined root, after TTL expiry detects swap
+  std::os::unix::fs::symlink(&v2, &next_link).unwrap();
+  std::fs::rename(&next_link, &current).unwrap();
+  let s_ttl = inject_get_raw(&srv_sf, "/send/a.txt").await;
+  assert_eq!((s_ttl.status, read_body_bytes(s_ttl.body).await), (200, b"v1-a".to_vec()));
+  tokio::time::advance(Duration::from_millis(500)).await;
+  let s_after = inject_get_raw(&srv_sf, "/send/a.txt").await;
+  assert_eq!((s_after.status, read_body_bytes(s_after.body).await), (200, b"v2-a".to_vec()));
 }
 
 #[cfg(feature = "forwarded")]
@@ -1094,15 +1234,54 @@ fn rfc7239_forwarded_quote_aware_commas_semicolons_escapes_and_unclosed_quotes()
   assert_eq!(escaped_quote.scheme(), "https");
   assert_eq!(escaped_quote.host(), Some("secure.example"));
 
-  // 3. Escaped backslash immediately before closing quote (\\") closes the quoted-string cleanly
+  // 3. Escaped backslash immediately before closing quote (\\") closes the quoted-string cleanly,
+  // and escaped Forwarded host values (with port / IPv6) are unescaped, validated, and cached in LazyRequestData
   let escaped_backslash = Request::get("/inspect")
     .with_remote_ip(proxy_peer)
     .with_trust_proxy(tp_ranges.clone())
     .with_header("host", "fallback.local")
-    .with_header("forwarded", "by=\"proxy\\\\\";for=198.51.100.42;proto=\"http\\s\";host=\"edge.example\"");
+    .with_header("forwarded", "by=\"proxy\\\\\";for=198.51.100.42;proto=\"http\\s\";host=\"edge\\.example:8443\"");
   assert_eq!(escaped_backslash.client_ip(), Some(client_ip));
   assert_eq!(escaped_backslash.scheme(), "https");
-  assert_eq!(escaped_backslash.host(), Some("edge.example"));
+  assert_eq!(escaped_backslash.host(), Some("edge.example:8443"));
+  assert_eq!(escaped_backslash.host(), Some("edge.example:8443"));
+  assert_eq!(escaped_backslash.hostname(), Some("edge.example"));
+
+  // Escaped IPv6 literal host with port
+  let escaped_v6 = Request::get("/inspect")
+    .with_remote_ip(proxy_peer)
+    .with_trust_proxy(tp_ranges.clone())
+    .with_header("host", "fallback.local")
+    .with_header("forwarded", "for=198.51.100.42;proto=https;host=\"\\[2001:db8::9\\]:443\"");
+  assert_eq!(escaped_v6.host(), Some("[2001:db8::9]:443"));
+  assert_eq!(escaped_v6.hostname(), Some("[2001:db8::9]"));
+
+  // Invalid escaped Forwarded hosts fail is_valid_http_host without caching and fall back to raw Host
+  for bad_host in ["\"bad\\ host\"", "\"evil.example\\/path\"", "\"bad\\:port\""] {
+    let req = Request::get("/inspect")
+      .with_remote_ip(proxy_peer)
+      .with_trust_proxy(tp_ranges.clone())
+      .with_header("host", "fallback.local")
+      .with_header("forwarded", format!("for=198.51.100.42;host={bad_host}"));
+    assert_eq!(req.host(), Some("fallback.local"), "bad_host={bad_host}");
+    assert_eq!(req.hostname(), Some("fallback.local"), "bad_host={bad_host}");
+  }
+
+  // Cache invalidation on with_header, with_headers, with_remote_ip, with_trust_proxy, and clone isolation
+  let mut_base = escaped_backslash.clone();
+  assert_eq!(mut_base.host(), Some("edge.example:8443"));
+  let updated_hdr = mut_base.clone().with_header("forwarded", "for=198.51.100.42;host=\"next\\.example:9443\"");
+  assert_eq!(updated_hdr.host(), Some("next.example:9443"));
+  assert_eq!(updated_hdr.hostname(), Some("next.example"));
+  let mut extra_hdrs = cordis_server::Headers::new();
+  extra_hdrs.set("forwarded", "for=198.51.100.42;host=\"batch\\.example:7443\"");
+  let updated_hdrs = mut_base.clone().with_headers(extra_hdrs);
+  assert_eq!(updated_hdrs.host(), Some("batch.example:7443"));
+  let untrusted_ip = mut_base.clone().with_remote_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+  assert_eq!(untrusted_ip.host(), Some("fallback.local"));
+  let disabled_tp = mut_base.clone().with_trust_proxy(TrustProxyConfig::None);
+  assert_eq!(disabled_tp.host(), Some("fallback.local"));
+  assert_eq!(escaped_backslash.host(), Some("edge.example:8443"));
 
   // 4. Multi-hop chain where the earlier hop has quoted commas/semicolons
   let multi_quoted = Request::get("/inspect")

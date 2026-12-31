@@ -148,7 +148,7 @@ pub(crate) fn fmt_stack<const N: usize>(val: impl std::fmt::Display, buf: &mut [
   &buf[..n]
 }
 pub use events::*;
-pub use extract::{Extension, Form, FromRef, FromRequest, FromRequestParts, MatchedPath, Path, Query, State};
+pub use extract::{ClientIp, Extension, Form, FromRef, FromRequest, FromRequestParts, Host, MatchedPath, Method, Path, Query, RawQuery, Scheme, State, Uri};
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub use http::compression;
 pub use http::cookie::{self, CookieJar, CookieKey, CookieKeyRing, SignedCookieJar, VerifiedCookie};

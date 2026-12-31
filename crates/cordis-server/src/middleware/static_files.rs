@@ -201,32 +201,42 @@ mod native {
     if let Err(e) = check_segments_access(segs, &st.excludes, st.has_excludes, st.cfg.dotfiles) {
       return if e.code == FsErrorCode::PermissionDenied { empty(403) } else { reject(404, next).await };
     }
-    let Ok(confined) = resolve_confined_root(&st.fs, &st.root, Some(&st.root_cache)).await else { return empty(500) };
+    let Ok(mut confined) = resolve_confined_root(&st.fs, &st.root, Some(&st.root_cache)).await else { return empty(500) };
     let RequestFileParams { req_hdrs, is_head, pre_buf, pre_len, inline_limit } = request_file_params(Some(&req), st.cfg.precompressed);
-    let rctx = ResolveCtx { st, confined: &confined, pre_encs: &pre_buf[..pre_len], inline_limit };
     let policy = FileServePolicy { etag: st.cfg.etag, last_modified: st.cfg.last_modified, accept_ranges: st.cfg.accept_ranges, content_type: None };
-    let outcome = match retry_fs_transient(|| async {
-      match rctx.resolve(segs, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/')).await? {
-        ResolveOutcome::RedirectDir => Ok(None),
-        ResolveOutcome::File(f) => prepare_file_outcome(&confined.fs, req_hdrs, is_head, &policy, f.logical, f.canonical, f.stats, f.body, f.precompressed).await.map(Some),
+    let outcome = loop {
+      let rctx = ResolveCtx { st, confined: &confined, pre_encs: &pre_buf[..pre_len], inline_limit };
+      match retry_fs_transient(|| async {
+        match rctx.resolve(segs, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/')).await? {
+          ResolveOutcome::RedirectDir => Ok(None),
+          ResolveOutcome::File(f) => prepare_file_outcome(&confined.fs, req_hdrs, is_head, &policy, f.logical, f.canonical, f.stats, f.body, f.precompressed).await.map(Some),
+        }
+      })
+      .await
+      {
+        Ok(Some(outcome)) => break outcome,
+        Ok(None) => {
+          let base = raw_path.trim_start_matches('/');
+          let loc = req.url().split_once('?').filter(|(_, q)| !q.is_empty()).map_or_else(|| format!("/{base}/"), |(_, q)| format!("/{base}/?{q}"));
+          res.finish_with(
+            |d| {
+              d.set_status(301);
+              d.headers.set_sanitized("location", &loc);
+            },
+            FinalizedBody::Empty,
+          );
+          return Ok(None);
+        }
+        Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::InterceptDenied | FsErrorCode::VersionMismatch) && confined.invalidate_if_skipped() => {
+          let Ok(revalidated) = resolve_confined_root(&st.fs, &st.root, Some(&st.root_cache)).await else { return empty(500) };
+          if revalidated.root != confined.root {
+            confined = revalidated;
+            continue;
+          }
+          return map_fs_error(e.code, st.cfg.fallthrough, next).await;
+        }
+        Err(e) => return map_fs_error(e.code, st.cfg.fallthrough, next).await,
       }
-    })
-    .await
-    {
-      Ok(Some(outcome)) => outcome,
-      Ok(None) => {
-        let base = raw_path.trim_start_matches('/');
-        let loc = req.url().split_once('?').filter(|(_, q)| !q.is_empty()).map_or_else(|| format!("/{base}/"), |(_, q)| format!("/{base}/?{q}"));
-        res.finish_with(
-          |d| {
-            d.set_status(301);
-            d.headers.set_sanitized("location", &loc);
-          },
-          FinalizedBody::Empty,
-        );
-        return Ok(None);
-      }
-      Err(e) => return map_fs_error(e.code, st.cfg.fallthrough, next).await,
     };
     apply_file_outcome(outcome, &res, st.cfg.accept_ranges, st.cfg.precompressed, st.cache_control_hv.as_ref(), None, &st.custom_headers);
     Ok(None)
