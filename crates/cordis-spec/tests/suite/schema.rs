@@ -4035,3 +4035,94 @@ fn one_of_schemas_builder() {
   assert_err_contains(tagged.validate(&cfg_val!({ "kind" => "c" })), "no union variant matched");
   assert_compiled_parity(&tagged, &[cfg_val!({ "kind" => "a" }), cfg_val!({ "kind" => "b", "s" => "ok" }), cfg_val!({ "kind" => "c" })]);
 }
+
+#[test]
+fn schema_meta_builders_transforms_and_postcard_roundtrip() {
+  use cordis_spec::SchemaMeta;
+
+  // 1. Primitive constructors remain const fn with zero meta allocated.
+  static CONST_BOOL: SchemaType = SchemaType::boolean();
+  static CONST_STR: SchemaType = SchemaType::string();
+  static CONST_INT: SchemaType = SchemaType::integer();
+  assert!(CONST_BOOL.meta().is_none() && CONST_STR.meta().is_none() && CONST_INT.meta().is_none());
+
+  // 2. Chainable metadata builders on SchemaType.
+  let annotated = SchemaType::string()
+    .min_len(1)
+    .title("Username")
+    .describe("Primary account handle")
+    .with_default_annotation(cfg_val!("guest"))
+    .with_example(cfg_val!("alice"))
+    .with_examples([cfg_val!("bob"), cfg_val!("charlie")])
+    .deprecated()
+    .read_only()
+    .write_only();
+  let meta = annotated.meta().expect("meta must be attached");
+  assert_eq!(meta.title.as_deref(), Some("Username"));
+  assert_eq!(meta.description.as_deref(), Some("Primary account handle"));
+  assert_eq!(meta.default, Some(cfg_val!("guest")));
+  assert_eq!(meta.examples, Some(vec![cfg_val!("alice"), cfg_val!("bob"), cfg_val!("charlie")]));
+  assert_eq!(meta.deprecated, Some(true));
+  assert_eq!(meta.read_only, Some(true));
+  assert_eq!(meta.write_only, Some(true));
+
+  // Empty SchemaMeta normalizes to None and compares equal to unannotated schema.
+  assert_eq!(SchemaType::boolean().with_meta(SchemaMeta::default()), SchemaType::boolean());
+  assert!(SchemaType::boolean().with_meta(SchemaMeta::default()).meta().is_none());
+
+  // Clone, PartialEq, Debug preserve and distinguish meta.
+  let cloned = annotated.clone();
+  assert_eq!(cloned, annotated);
+  assert_ne!(annotated, SchemaType::string().min_len(1));
+  let dbg = format!("{annotated:?}");
+  assert!(dbg.contains("SchemaType") && dbg.contains("Username"), "Debug must include meta: {dbg}");
+
+  // 3. ObjectBuilder convenience helpers populate last field's SchemaMeta while keeping Field::default/description intact.
+  let obj = SchemaType::object()
+    .required_field("secret", SchemaType::string())
+    .with_title("API Secret")
+    .with_description("Field-level description")
+    .with_example(cfg_val!("sk_live_123"))
+    .write_only()
+    .field_with_default("legacy_flag", SchemaType::boolean(), cfg_val!(false))
+    .deprecated()
+    .read_only()
+    .build()
+    .title("Root Config")
+    .describe("Top-level object");
+  assert_eq!(obj.meta().and_then(|m| m.title.as_deref()), Some("Root Config"));
+  if let SchemaKind::Object { fields, .. } = obj.kind() {
+    let sec = &fields["secret"];
+    assert_eq!(sec.description.as_deref(), Some("Field-level description"));
+    assert_eq!(sec.schema.meta().and_then(|m| m.title.as_deref()), Some("API Secret"));
+    assert_eq!(sec.schema.meta().and_then(|m| m.write_only), Some(true));
+    assert_eq!(sec.schema.meta().and_then(|m| m.examples.as_ref()), Some(&vec![cfg_val!("sk_live_123")]));
+    let leg = &fields["legacy_flag"];
+    assert_eq!(leg.default, Some(cfg_val!(false)));
+    assert_eq!(leg.schema.meta().and_then(|m| m.deprecated), Some(true));
+    assert_eq!(leg.schema.meta().and_then(|m| m.read_only), Some(true));
+  } else {
+    panic!("expected Object");
+  }
+
+  // 4. Structural transforms preserve meta.
+  assert_eq!(obj.clone().with_def("id", SchemaType::string().title("ID")).meta(), obj.meta());
+  assert_eq!(obj.clone().extend([("extra", Field::new(SchemaType::integer(), false))]).meta(), obj.meta());
+  assert_eq!(obj.clone().merge(SchemaType::object().optional_field("other", SchemaType::boolean()).build()).meta(), obj.meta());
+  assert_eq!(obj.clone().pick(["secret"]).meta(), obj.meta());
+  assert_eq!(obj.clone().omit(["legacy_flag"]).meta(), obj.meta());
+  assert_eq!(obj.clone().partial().meta(), obj.meta());
+  assert_eq!(obj.clone().required().meta(), obj.meta());
+
+  // 5. Validation & resolve parity are unaffected by SchemaMeta (SchemaMeta::default does not alter resolve).
+  let s_with_meta_def = SchemaType::object().optional_field("x", SchemaType::integer().with_default_annotation(cfg_val!(42))).build();
+  assert_eq!(s_with_meta_def.resolve(&cfg_val!({})).unwrap(), cfg_val!({}));
+  assert_compiled_parity(&obj, &[cfg_val!({ "secret" => "abc" }), cfg_val!({})]);
+
+  // 6. Postcard roundtrip preserves both annotated and unannotated schemas and enforces MAX_SCHEMA_DEPTH.
+  assert_postcard_rt(&annotated);
+  assert_postcard_rt(&obj);
+  assert_postcard_rt(&SchemaType::boolean());
+  let deep_meta = (0..=MAX_SCHEMA_DEPTH).fold(SchemaType::boolean().title("leaf"), |acc, i| SchemaType::array(acc).build().title(format!("level-{i}")));
+  assert_eq!(postcard::to_allocvec(&deep_meta), Err(postcard::Error::SerdeSerCustom));
+}

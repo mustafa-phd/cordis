@@ -1,6 +1,7 @@
-use super::{Field, ObjectAdditional, SchemaKind, SchemaType, StringFormat, TupleRest};
+use super::{Field, ObjectAdditional, SchemaKind, SchemaMeta, SchemaType, StringFormat, TupleRest};
 use crate::value::ConfigValue;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::OnceLock;
 
 fn merge_dep_reqs(map: &mut BTreeMap<String, Vec<String>>, trigger: String, reqs: impl IntoIterator<Item = String>) {
   let deps = map.entry(trigger).or_default();
@@ -82,6 +83,27 @@ impl ObjectBuilder {
   }
   pub fn with_description(self, description: impl Into<String>) -> Self {
     self.mod_last(|f| f.description = Some(description.into()))
+  }
+  pub fn with_title(self, title: impl Into<String>) -> Self {
+    self.mod_last(|f| f.schema.meta_mut().title = Some(title.into()))
+  }
+  pub fn with_example(self, example: ConfigValue) -> Self {
+    self.mod_last(|f| f.schema.meta_mut().examples.get_or_insert_with(Vec::new).push(example))
+  }
+  pub fn with_examples(self, examples: impl IntoIterator<Item = impl Into<ConfigValue>>) -> Self {
+    self.mod_last(|f| f.schema.meta_mut().examples.get_or_insert_with(Vec::new).extend(examples.into_iter().map(Into::into)))
+  }
+  pub fn deprecated(self) -> Self {
+    self.mod_last(|f| f.schema.meta_mut().deprecated = Some(true))
+  }
+  pub fn read_only(self) -> Self {
+    self.mod_last(|f| f.schema.meta_mut().read_only = Some(true))
+  }
+  pub fn write_only(self) -> Self {
+    self.mod_last(|f| f.schema.meta_mut().write_only = Some(true))
+  }
+  pub fn with_meta(self, meta: SchemaMeta) -> Self {
+    self.mod_last(|f| f.schema.meta = (!meta.is_empty()).then(|| Box::new(meta)))
   }
   builder_setters! {
     strict() => additional = ObjectAdditional::Closed;
@@ -219,10 +241,53 @@ impl SchemaType {
   pub fn required(self) -> Self {
     self.set_required(true)
   }
+  fn meta_mut(&mut self) -> &mut SchemaMeta {
+    self.meta.get_or_insert_with(|| Box::new(SchemaMeta::default()))
+  }
+  pub fn title(mut self, title: impl Into<String>) -> Self {
+    self.meta_mut().title = Some(title.into());
+    self
+  }
+  pub fn describe(mut self, description: impl Into<String>) -> Self {
+    self.meta_mut().description = Some(description.into());
+    self
+  }
+  pub fn with_default_annotation(mut self, default: ConfigValue) -> Self {
+    self.meta_mut().default = Some(default);
+    self
+  }
+  pub fn with_example(mut self, example: ConfigValue) -> Self {
+    self.meta_mut().examples.get_or_insert_with(Vec::new).push(example);
+    self
+  }
+  pub fn with_examples(mut self, examples: impl IntoIterator<Item = impl Into<ConfigValue>>) -> Self {
+    self.meta_mut().examples.get_or_insert_with(Vec::new).extend(examples.into_iter().map(Into::into));
+    self
+  }
+  pub fn deprecated(mut self) -> Self {
+    self.meta_mut().deprecated = Some(true);
+    self
+  }
+  pub fn read_only(mut self) -> Self {
+    self.meta_mut().read_only = Some(true);
+    self
+  }
+  pub fn write_only(mut self) -> Self {
+    self.meta_mut().write_only = Some(true);
+    self
+  }
+  pub fn with_meta(mut self, meta: SchemaMeta) -> Self {
+    self.meta = (!meta.is_empty()).then(|| Box::new(meta));
+    self
+  }
   pub fn with_defs(self, defs: impl IntoIterator<Item = (impl Into<String>, SchemaType)>) -> Self {
-    match self.into_kind() {
-      SchemaKind::Defs { defs: mut e, root } => (e.extend(defs.into_iter().map(|(k, v)| (k.into(), v))), Self::new(SchemaKind::Defs { defs: e, root })).1,
-      s => Self::defs(defs, Self::new(s)),
+    let Self { kind, meta, .. } = self;
+    match kind {
+      SchemaKind::Defs { defs: mut e, root } => {
+        e.extend(defs.into_iter().map(|(k, v)| (k.into(), v)));
+        Self { kind: SchemaKind::Defs { defs: e, root }, meta, compiled: OnceLock::new() }
+      }
+      kind => Self { kind: SchemaKind::Defs { defs: defs.into_iter().map(|(k, v)| (k.into(), v)).collect(), root: Box::new(Self::new(kind)) }, meta, compiled: OnceLock::new() },
     }
   }
   schema_mutators! {

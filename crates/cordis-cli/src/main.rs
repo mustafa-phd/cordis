@@ -197,6 +197,10 @@ mod app {
         vdiag(out_opts, if is_new { "new" } else { "init" }, format!("cwd={} template={}", cwd.display(), o.template.as_deref().unwrap_or("default")));
         exit_if(run_scaffold_with_args(ScaffoldOptions { name: "cordis".into(), version: CORDIS_VERSION.into(), output: out_opts, ..Default::default() }, o, &cwd))
       }
+      CliAction::Add(o) => {
+        vdiag(out_opts, "add", format!("cwd={} template={}", cwd.display(), o.template.as_deref().unwrap_or("default")));
+        exit_if(run_add_with_args(ScaffoldOptions { name: "cordis".into(), version: CORDIS_VERSION.into(), output: out_opts, ..Default::default() }, o, &cwd))
+      }
       CliAction::Info(o) => {
         reject_json("info", o.json, c_err);
         vdiag(out_opts, "info", format!("cwd={} config={} mode={}", cwd.display(), o.config_path, o.env.mode.as_deref().unwrap_or("auto")));

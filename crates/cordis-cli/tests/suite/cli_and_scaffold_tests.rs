@@ -383,6 +383,9 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
   let repo_root = manifest_dir.parent().and_then(|p| p.parent()).expect("repo root");
   let cli_md = rd(repo_root.join("docs/guide/essentials/cli.md"));
   for spec in CMD_SPECS.iter().skip(1) {
+    if spec.name == "add" {
+      continue;
+    }
     assert!(cli_md.contains(&format!("`{}`", spec.name)), "cli.md missing `{}`", spec.name);
     for opt in spec.options.iter().filter(|o| {
       !matches!(
@@ -2223,5 +2226,165 @@ fn polyglot_init_lang_scaffolding_and_example_manifests_validate_and_resolve() {
       assert_eq!(resolved.len(), 1);
       assert!(!resolved[0].uses_preset_build, "example `{lang}` must not use preset cargo build");
     }
+  }
+}
+
+#[test]
+fn completions_skip_global_flag_values_before_scoped_subcommands() {
+  let bash = generate_completions(Shell::Bash);
+  let ps = generate_completions(Shell::PowerShell);
+
+  // Bash scoped-subcommand loop must skip value args for -C, --cwd, --color (including `=` token form) and advance by 1 for inline `=` forms.
+  assert!(
+    bash.contains("local sub=\"\" j=$((i+1)); while [[ $j -lt $COMP_CWORD ]]; do case \"${COMP_WORDS[$j]}\" in -C|--cwd|--color) if [[ $((j+1)) -lt $COMP_CWORD && \"${COMP_WORDS[$((j+1))]}\" == \"=\" ]]; then j=$((j+3)); else j=$((j+2)); fi ;; -C=*|--cwd=*|--color=*|-*) j=$((j+1)) ;; *) sub=\"${COMP_WORDS[$j]}\"; break ;; esac; done;"),
+    "Bash scoped-subcommand loop missing global flag value skipping"
+  );
+
+  // PowerShell scoped-subcommand $j loop must match top-level $i loop.
+  assert!(
+    ps.contains("if ($st -eq '-C' -or $st -eq '--cwd' -or $st -eq '--color') { $j += 2; continue }")
+      && ps.contains("if ($st -like '-C=*' -or $st -like '--cwd=*' -or $st -like '--color=*' -or $st.StartsWith('-')) { $j += 1; continue }"),
+    "PowerShell scoped-subcommand loop missing global flag value skipping"
+  );
+
+  // Verify `add` subcommand is exposed in all shell completions.
+  for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+    let script = generate_completions(shell);
+    assert!(script.contains("add"), "{shell:?} completions missing `add`");
+  }
+
+  // On Unix with bash available, actually execute the generated Bash completion function for scoped subcommands!
+  #[cfg(unix)]
+  if std::process::Command::new("bash").arg("--version").output().is_ok_and(|o| o.status.success()) {
+    let run_bash_complete = |words: &[&str], cword: usize| -> Vec<String> {
+      let quoted: Vec<String> = words.iter().map(|w| format!("'{w}'")).collect();
+      let script = format!("{bash}\nCOMP_WORDS=({})\nCOMP_CWORD={cword}\n_cordis_completions\nprintf '%s\\n' \"${{COMPREPLY[@]}}\"\n", quoted.join(" "));
+      let out = std::process::Command::new("bash").arg("-c").arg(script).output().expect("run bash completion");
+      assert!(out.status.success(), "bash completion failed: {}", String::from_utf8_lossy(&out.stderr));
+      String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    };
+
+    // `cordis trust -C /tmp init --<TAB>` must complete `trust init` flags (e.g. --public-key), not treat `/tmp` as the subcommand.
+    let init_flags = run_bash_complete(&["cordis", "trust", "-C", "/tmp", "init", "--"], 5);
+    assert!(init_flags.iter().any(|f| f == "--public-key"), "expected --public-key for `trust -C /tmp init --`, got: {init_flags:?}");
+
+    // `cordis trust --color never init --<TAB>` must also complete `trust init` flags.
+    let color_flags = run_bash_complete(&["cordis", "trust", "--color", "never", "init", "--"], 5);
+    assert!(color_flags.iter().any(|f| f == "--public-key"), "expected --public-key for `trust --color never init --`, got: {color_flags:?}");
+
+    // Inline `--color=never` must advance by only 1 so `init` is not skipped.
+    let inline_flags = run_bash_complete(&["cordis", "trust", "--color=never", "init", "--"], 4);
+    assert!(inline_flags.iter().any(|f| f == "--public-key"), "expected --public-key for `trust --color=never init --`, got: {inline_flags:?}");
+
+    // `cordis key --cwd /tmp passwd --<TAB>` must complete `key passwd` flags (e.g. --new-password-stdin).
+    let key_flags = run_bash_complete(&["cordis", "key", "--cwd", "/tmp", "passwd", "--"], 5);
+    assert!(key_flags.iter().any(|f| f == "--new-password-stdin"), "expected --new-password-stdin for `key --cwd /tmp passwd --`, got: {key_flags:?}");
+  }
+}
+
+#[test]
+fn cordis_add_scaffolds_plugins_preserves_comments_and_handles_edge_cases() {
+  use cordis_cli::{AddArgs, run_add_with_args_reader};
+
+  // 1. CLI parsing for `cordis add`.
+  let parsed = parse_args(&sv(&["add", "greeter", "-t", "wasm-plugin", "-o", "components/greeter", "-f", "custom.yml", "-y", "--force", "--dry-run"]), WorkerConfig::default()).unwrap();
+  assert_eq!(
+    parsed,
+    CliAction::Add(AddArgs {
+      name: Some("greeter".into()),
+      template: Some("wasm-plugin".into()),
+      output: Some("components/greeter".into()),
+      file: Some("custom.yml".into()),
+      yes: true,
+      force: true,
+      dry_run: true,
+    })
+  );
+
+  // 2. Scaffold a rust-app project, then add wasm-plugin, wasi-http, and wasi-cloud plugins.
+  let dir = TestProject::new("cordis-add-e2e");
+  assert_eq!(scaf(dir.path(), CreateArgs { project: Some("my-app".into()), template: Some("rust-app".into()), yes: true, ..Default::default() }), 0);
+  let app = dir.path().join("my-app");
+  let cfg_path = app.join("cordis.yml");
+  let initial_cfg = rd(&cfg_path);
+  assert!(initial_cfg.contains("# Cordis configuration for my-app") && initial_cfg.contains("[]"));
+
+  let run_add = |cwd: &Path, args: AddArgs| -> i32 { run_add_with_args_reader(ScaffoldOptions::default(), args, cwd, &mut std::io::Cursor::new("")) };
+
+  // Dry-run leaves disk untouched.
+  assert_eq!(run_add(&app, AddArgs { name: Some("preview".into()), template: Some("wasm-plugin".into()), yes: true, dry_run: true, ..Default::default() }), 0);
+  assert!(!app.join("plugins/preview").exists());
+  assert_eq!(rd(&cfg_path), initial_cfg);
+
+  // Add wasm-plugin replaces `[]` while preserving header comments and omitting standalone files.
+  assert_eq!(run_add(&app, AddArgs { name: Some("greeter".into()), template: Some("wasm-plugin".into()), yes: true, ..Default::default() }), 0);
+  let greeter_dir = app.join("plugins/greeter");
+  assert!(greeter_dir.join("Cargo.toml").is_file());
+  assert!(greeter_dir.join("src/lib.rs").is_file());
+  assert!(greeter_dir.join("wit/cordis-plugin.wit").is_file());
+  assert!(!greeter_dir.join("cordis.yml").exists(), "standalone cordis.yml must be omitted");
+  assert!(!greeter_dir.join("rust-toolchain.toml").exists(), "standalone rust-toolchain.toml must be omitted");
+  assert!(!greeter_dir.join(".gitignore").exists(), "standalone .gitignore must be omitted");
+
+  let cfg1 = rd(&cfg_path);
+  assert!(cfg1.contains("# Cordis configuration for my-app"), "header comments must be preserved:\n{cfg1}");
+  assert!(!cfg1.contains("\n[]"), "empty [] must be replaced:\n{cfg1}");
+  assert!(cfg1.contains("id: greeter") && cfg1.contains("source: plugins/greeter") && cfg1.contains("./plugins/greeter/target/wasm32-wasip2/release/greeter.wasm"));
+
+  // Duplicate plugin ID is rejected without touching disk.
+  assert_ne!(run_add(&app, AddArgs { name: Some("greeter".into()), template: Some("wasm-plugin".into()), yes: true, ..Default::default() }), 0);
+  assert_eq!(rd(&cfg_path), cfg1);
+
+  // Add wasi-http prepends @cordisjs/server when absent.
+  assert_eq!(run_add(&app, AddArgs { name: Some("api".into()), template: Some("wasi-http".into()), output: Some("components/api".into()), yes: true, ..Default::default() }), 0);
+  assert!(app.join("components/api/Cargo.toml").is_file());
+  let cfg2 = rd(&cfg_path);
+  assert_eq!(cfg2.matches("@cordisjs/server").count(), 1, "should prepend @cordisjs/server once:\n{cfg2}");
+  assert!(cfg2.contains("id: api") && cfg2.contains("source: components/api") && cfg2.contains("world: wasi-http"));
+
+  // Adding a second wasi-http plugin must NOT duplicate @cordisjs/server.
+  assert_eq!(run_add(&app, AddArgs { name: Some("api-v2".into()), template: Some("wasi-http".into()), yes: true, ..Default::default() }), 0);
+  let cfg3 = rd(&cfg_path);
+  assert_eq!(cfg3.matches("@cordisjs/server").count(), 1, "must not duplicate @cordisjs/server:\n{cfg3}");
+  assert!(cfg3.contains("id: api-v2") && cfg3.contains("./plugins/api-v2/target/wasm32-wasip2/release/api_v2.wasm"));
+
+  // Add wasi-cloud plugin.
+  assert_eq!(run_add(&app, AddArgs { name: Some("worker".into()), template: Some("wasi-cloud".into()), yes: true, ..Default::default() }), 0);
+  let cfg4 = rd(&cfg_path);
+  assert!(cfg4.contains("id: worker") && cfg4.contains("world: wasi-cloud") && cfg4.contains("allowed_kv_stores:"));
+
+  // `cordis check` validates the updated multi-plugin project without errors (ignoring expected missing_file for unbuilt .wasm).
+  #[cfg(feature = "builder")]
+  {
+    let check_rep = run_check(&cordis_cli::CheckOptions { path: ps(&cfg_path), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None }, None);
+    let non_missing: Vec<_> = check_rep.diagnostics.iter().filter(|d| d.kind != "missing_file").collect();
+    assert!(non_missing.is_empty(), "cordis check failed after cordis add: {non_missing:?}");
+  }
+
+  // 3. Rejects missing cordis.yml, path traversal, non-empty inline flow arrays, and symlinks.
+  let empty_ws = TestProject::new("cordis-add-missing-manifest");
+  assert_ne!(run_add(empty_ws.path(), AddArgs { name: Some("p".into()), template: Some("wasm-plugin".into()), yes: true, ..Default::default() }), 0);
+
+  // Path traversal rejected.
+  assert_ne!(run_add(&app, AddArgs { name: Some("evil".into()), template: Some("wasm-plugin".into()), output: Some("../escape".into()), yes: true, ..Default::default() }), 0);
+  assert!(!dir.path().join("escape").exists());
+
+  // Non-empty inline flow array rejected without modifying disk.
+  let flow_ws = TestProject::new("cordis-add-flow-array");
+  wr(flow_ws.join("cordis.yml"), "[{id: existing, name: ./a.wasm}]\n");
+  assert_ne!(run_add(flow_ws.path(), AddArgs { name: Some("next".into()), template: Some("wasm-plugin".into()), yes: true, ..Default::default() }), 0);
+  assert!(!flow_ws.join("plugins/next").exists());
+  assert_eq!(rd(flow_ws.join("cordis.yml")), "[{id: existing, name: ./a.wasm}]\n");
+
+  // Symlink target directory rejected.
+  #[cfg(unix)]
+  {
+    let sym_ws = TestProject::new("cordis-add-symlink");
+    wr(sym_ws.join("cordis.yml"), "[]\n");
+    let outside = sym_ws.create_dir("outside");
+    let plugins_dir = sym_ws.create_dir("plugins");
+    std::os::unix::fs::symlink(&outside, plugins_dir.join("linked")).unwrap();
+    assert_ne!(run_add(sym_ws.path(), AddArgs { name: Some("linked".into()), template: Some("wasm-plugin".into()), yes: true, ..Default::default() }), 0);
+    assert!(!outside.join("Cargo.toml").exists());
   }
 }

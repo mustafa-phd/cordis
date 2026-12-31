@@ -876,7 +876,7 @@ fn resolve_key_passwd_target(o: &KeyPasswdOptions, src: &SecretKeySource) -> Res
   match (o.out_path.as_deref(), src) {
     (Some(out), SecretKeySource::File(p)) => {
       let out_p = PathBuf::from(out);
-      let in_place = out_p == *p;
+      let in_place = out_p == *p || std::fs::canonicalize(&out_p).ok().zip(std::fs::canonicalize(p).ok()).is_some_and(|(a, b)| a == b);
       Ok((out_p, in_place))
     }
     (Some(out), _) => Ok((PathBuf::from(out), false)),

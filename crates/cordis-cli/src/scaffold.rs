@@ -23,6 +23,16 @@ pub struct CreateArgs {
   pub yes: bool,
   pub project: Option<String>,
 }
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddArgs {
+  pub name: Option<String>,
+  pub template: Option<String>,
+  pub output: Option<String>,
+  pub file: Option<String>,
+  pub yes: bool,
+  pub force: bool,
+  pub dry_run: bool,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScaffoldOptions {
   pub name: String,
@@ -315,6 +325,290 @@ pub enum TargetState {
   EmptyDir,
   NonEmptyDir,
   File,
+}
+pub fn run_add_with_args(o: ScaffoldOptions, a: AddArgs, cwd: &Path) -> i32 {
+  run_add_with_args_reader(o, a, cwd, &mut std::io::stdin().lock())
+}
+#[doc(hidden)]
+pub fn run_add_with_args_reader<R: BufRead>(o: ScaffoldOptions, a: AddArgs, cwd: &Path, r: &mut R) -> i32 {
+  let c = o.output.color.should_color_stderr();
+  add_run_inner(&o, &a, cwd, r).err().map_or(0, |e| (eprintln!("{} {e}", if c { "\x1b[1;31merror\x1b[0m" } else { "error" }), 1).1)
+}
+const ADD_PLUGIN_TEMPLATES: &[BuiltinTemplate] = &[BuiltinTemplate::WasmPlugin, BuiltinTemplate::WasiHttp, BuiltinTemplate::WasiCloud];
+const ADD_OMITTED_FILES: &[&str] = &["cordis.yml", "rust-toolchain.toml", ".gitignore"];
+fn strip_yaml_line_comment(line: &str) -> &str {
+  let bytes = line.as_bytes();
+  let (mut i, mut in_single, mut in_double) = (0, false, false);
+  while i < bytes.len() {
+    let b = bytes[i];
+    if in_single {
+      if b == b'\'' {
+        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+          i += 2;
+          continue;
+        }
+        in_single = false;
+      }
+    } else if in_double {
+      if b == b'\\' {
+        i += 2;
+        continue;
+      }
+      if b == b'"' {
+        in_double = false;
+      }
+    } else {
+      match b {
+        b'\'' => in_single = true,
+        b'"' => in_double = true,
+        b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => return &line[..i],
+        _ => {}
+      }
+    }
+    i += 1;
+  }
+  line
+}
+fn find_first_yaml_content_byte(raw: &str) -> Option<(usize, u8)> {
+  let mut offset = 0usize;
+  for line in raw.split_inclusive('\n') {
+    let code = strip_yaml_line_comment(line.trim_end_matches(['\r', '\n']));
+    let trimmed = code.trim();
+    if !trimmed.is_empty() && trimmed != "---" {
+      let lead = code.len() - code.trim_start().len();
+      return Some((offset + lead, code.as_bytes()[lead]));
+    }
+    offset += line.len();
+  }
+  None
+}
+fn find_empty_flow_seq_span(raw: &str) -> Option<(usize, usize)> {
+  let (open_idx, first) = find_first_yaml_content_byte(raw)?;
+  if first != b'[' {
+    return None;
+  }
+  let mut offset = open_idx + 1;
+  let rest = &raw[offset..];
+  for line in rest.split_inclusive('\n') {
+    let code = strip_yaml_line_comment(line.trim_end_matches(['\r', '\n']));
+    for (j, b) in code.bytes().enumerate() {
+      if b.is_ascii_whitespace() {
+        continue;
+      }
+      return (b == b']').then_some((open_idx, offset + j + 1));
+    }
+    offset += line.len();
+  }
+  None
+}
+fn render_add_yaml_snippet(tpl: BuiltinTemplate, cargo: &str, crate_name: &str, rel_dir: &str, items: &[cordis_spec::value::ConfigValue]) -> String {
+  let mut out = String::with_capacity(256);
+  if tpl == BuiltinTemplate::WasiHttp && !items.iter().any(|it| it.spec_name() == Some("@cordisjs/server")) {
+    let server_id = if items.iter().any(|it| it.spec_id() == Some("server")) { "http-server" } else { "server" };
+    out.push_str(&format!("- id: {server_id}\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 5140\n\n"));
+  }
+  match tpl {
+    BuiltinTemplate::WasmPlugin => {
+      out.push_str(&format!(
+        "- id: {cargo}\n  name: ./{rel_dir}/target/wasm32-wasip2/release/{crate_name}.wasm\n  source: {rel_dir}\n  toolchain: rust\n  profile: standard\n  allowed_provides: [{cargo}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n"
+      ));
+    }
+    BuiltinTemplate::WasiHttp => {
+      out.push_str(&format!(
+        "- id: {cargo}\n  name: ./{rel_dir}/target/wasm32-wasip2/release/{crate_name}.wasm\n  source: {rel_dir}\n  toolchain: rust\n  world: wasi-http\n  profile: standard\n  routes:\n    - method: GET\n      path: /\n    - method: GET\n      path: /health\n"
+      ));
+    }
+    BuiltinTemplate::WasiCloud => {
+      out.push_str(&format!(
+        "- id: {cargo}\n  name: ./{rel_dir}/target/wasm32-wasip2/release/{crate_name}.wasm\n  source: {rel_dir}\n  toolchain: rust\n  world: wasi-cloud\n  profile: standard\n  allowed_provides: [{cargo}]\n  allowed_kv_stores:\n    - default\n  allowed_variables:\n    - greeting\n"
+      ));
+    }
+    BuiltinTemplate::RustApp => {}
+  }
+  out
+}
+fn merge_plugin_yaml(existing: &str, items: &[cordis_spec::value::ConfigValue], snippet: &str) -> Result<String, String> {
+  let updated = if items.is_empty() {
+    if let Some((start, end)) = find_empty_flow_seq_span(existing) {
+      let before = &existing[..start];
+      let after = &existing[end..];
+      let mut out = String::with_capacity(existing.len() + snippet.len() + 2);
+      out.push_str(before);
+      if !before.is_empty() && !before.ends_with('\n') {
+        out.push('\n');
+      }
+      out.push_str(snippet.trim_end_matches('\n'));
+      if after.is_empty() {
+        out.push('\n');
+      } else {
+        out.push_str(after);
+      }
+      out
+    } else {
+      let mut out = existing.to_owned();
+      if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+      }
+      out.push_str(snippet);
+      out
+    }
+  } else {
+    if find_first_yaml_content_byte(existing).is_some_and(|(_, b)| b == b'[') {
+      return Err("cannot append to a non-empty inline flow array in cordis.yml; convert it to block sequence syntax (`- ...`) first".to_owned());
+    }
+    let mut out = existing.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+      out.push('\n');
+    }
+    if !out.ends_with("\n\n") {
+      out.push('\n');
+    }
+    out.push_str(snippet);
+    out
+  };
+  let reparsed = crate::yaml::parse_yaml(&updated);
+  if let Some(err) = reparsed.errors.first() {
+    return Err(format!("updated cordis.yml failed YAML validation: {err}"));
+  }
+  ensure(matches!(reparsed.value, cordis_spec::value::ConfigValue::Array(_)), || "updated cordis.yml is not a top-level YAML sequence".to_owned())?;
+  Ok(updated)
+}
+fn pick_add_tpl<R: BufRead>(a: &AddArgs, r: &mut R) -> ScaffoldRes<BuiltinTemplate> {
+  let raw = a.template.as_deref().unwrap_or("").trim();
+  if !raw.is_empty() {
+    let tpl = BuiltinTemplate::from_name(raw).ok_or_else(|| format_unknown_template_error(raw))?;
+    ensure(tpl != BuiltinTemplate::RustApp, || "template \"rust-app\" is for standalone projects; use one of: wasm-plugin, wasi-http, wasi-cloud".to_owned())?;
+    return Ok(tpl);
+  }
+  if a.yes {
+    return Ok(BuiltinTemplate::WasmPlugin);
+  }
+  println!("Select a plugin template:");
+  ADD_PLUGIN_TEMPLATES.iter().enumerate().for_each(|(i, &t)| println!("  {}) {:<18} - {}", i + 1, t.name(), t.description()));
+  let (eof, msg) = ("pass --template <wasm-plugin|wasi-http|wasi-cloud> or --yes", "Template [1-3 or name] (wasm-plugin): ");
+  loop {
+    let ans = scaffold_prompt(msg, eof, r)?;
+    let t = ans.trim();
+    if t.is_empty() {
+      return Ok(BuiltinTemplate::WasmPlugin);
+    }
+    if let Some(tpl) = ADD_PLUGIN_TEMPLATES.get(t.parse::<usize>().unwrap_or(0).wrapping_sub(1)).copied().or_else(|| BuiltinTemplate::from_name(t).filter(|&x| x != BuiltinTemplate::RustApp)) {
+      return Ok(tpl);
+    }
+    eprintln!("Invalid template selection.");
+  }
+}
+fn add_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &AddArgs, cwd: &Path, r: &mut R) -> ScaffoldRes {
+  use TargetState::*;
+  let (quiet, c_out) = (o.output.quiet, o.output.color.should_color_stdout());
+  let say = |msg: &str| _ = (!quiet).then(|| println!("{msg}"));
+  let manifest_path = if let Some(f) = a.file.as_deref() {
+    cordis_fs::resolve_relative_path(cwd, f)
+  } else {
+    let discovered = PathBuf::from(crate::cli::discover_config_path(cwd));
+    if discovered.is_absolute() { discovered } else { cwd.join(&discovered) }
+  };
+  match cordis_integrity::fs_confinement::open_path_nofollow(&manifest_path) {
+    Ok(cordis_integrity::fs_confinement::PathTarget::File(_)) => {}
+    Ok(cordis_integrity::fs_confinement::PathTarget::Dir(_)) => return Err(format!("manifest path \"{}\" is a directory", manifest_path.display()).into()),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+      return Err(format!("manifest not found at \"{}\"; run `cordis new` or `cordis init` first, or pass --file <path>", manifest_path.display()).into());
+    }
+    Err(e) if cordis_integrity::fs_confinement::is_eloop(&e) || (e.kind() == std::io::ErrorKind::InvalidInput && e.to_string().contains("symlink")) => {
+      return Err(format!("refusing symlink manifest \"{}\"", manifest_path.display()).into());
+    }
+    Err(e) => return Err(e.into()),
+  }
+  let manifest_raw = cordis_fs::read_bounded_string(&manifest_path, crate::MAX_CONFIG_FILE_BYTES)?;
+  let parsed = crate::yaml::parse_yaml(&manifest_raw);
+  if let Some(err) = parsed.errors.first() {
+    return Err(format!("failed to parse {}: {err}", manifest_path.display()).into());
+  }
+  let cordis_spec::value::ConfigValue::Array(items) = parsed.value else {
+    return Err(format!("{} must contain a top-level YAML sequence", manifest_path.display()).into());
+  };
+  let raw_name = match a.name.as_deref() {
+    Some(p) => p.to_owned(),
+    None if a.yes => "my-plugin".to_owned(),
+    None => Some(scaffold_prompt("Plugin name (my-plugin): ", "pass name or --yes", r)?.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "my-plugin".to_owned()),
+  };
+  ensure(!(raw_name.is_empty() || raw_name.bytes().any(|b| b == 0)), || "invalid plugin name")?;
+  let cargo = to_valid_cargo_name(&raw_name);
+  let crate_name = cargo.replace('-', "_");
+  let tpl = pick_add_tpl(a, r)?;
+  if items.iter().any(|it| it.spec_id() == Some(cargo.as_str())) {
+    return Err(format!("plugin id \"{cargo}\" already exists in {}", manifest_path.display()).into());
+  }
+  let manifest_dir = cordis_fs::parent_dir_or_dot(&manifest_path).to_path_buf();
+  let rel_path = match a.output.as_deref() {
+    Some(out) => validate_template_rel_path(out)?,
+    None => validate_template_rel_path(&format!("plugins/{cargo}"))?,
+  };
+  let rel_dir = rel_path.to_string_lossy().replace('\\', "/");
+  let target_dir = manifest_dir.join(&rel_path);
+  let snippet = render_add_yaml_snippet(tpl, &cargo, &crate_name, &rel_dir, &items);
+  let updated_yaml = merge_plugin_yaml(&manifest_raw, &items, &snippet)?;
+  let st = match cordis_integrity::fs_confinement::open_path_nofollow(&target_dir) {
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => NotFound,
+    Err(e) if cordis_integrity::fs_confinement::is_eloop(&e) || (e.kind() == std::io::ErrorKind::InvalidInput && e.to_string().contains("symlink")) => {
+      return Err("refusing symlink target".into());
+    }
+    Err(e) => return Err(e.into()),
+    Ok(cordis_integrity::fs_confinement::PathTarget::Dir(dir)) => {
+      if dir.entries()?.any(|e| !e.is_ok_and(|e| e.file_name().eq_ignore_ascii_case(".git"))) {
+        NonEmptyDir
+      } else {
+        EmptyDir
+      }
+    }
+    Ok(cordis_integrity::fs_confinement::PathTarget::File(_)) => File,
+  };
+  match st {
+    File if !a.force && !a.dry_run => return Err(format!("target \"{rel_dir}\" is a file; pass --force to replace").into()),
+    NonEmptyDir if !a.force && !a.dry_run => return Err(format!("target directory \"{rel_dir}\" is not empty; pass --force to overwrite").into()),
+    NonEmptyDir if a.force => ensure_safe_overwrite_target(&target_dir, &manifest_dir, &rel_dir)?,
+    _ => {}
+  }
+  let tpl_files: Vec<TemplateFile> = tpl.files().iter().copied().filter(|f| !ADD_OMITTED_FILES.contains(&f.path)).collect();
+  if a.dry_run {
+    println!("  Dry run (no files will be modified)\n  Manifest: {}\n  Template: {} (built-in offline)\n  Planned files:", manifest_path.display(), tpl.name());
+    tpl_files.iter().try_for_each(|f| validate_template_rel_path(f.path).map(|_| println!("    - {rel_dir}/{}", f.path)))?;
+    println!("  Planned cordis.yml entry:\n{snippet}");
+    return Ok(());
+  }
+  let mut created_ancestors: Vec<PathBuf> = Vec::new();
+  if matches!(st, NotFound) {
+    let mut cur = target_dir.clone();
+    while cur != manifest_dir && !cur.exists() {
+      created_ancestors.push(cur.clone());
+      let Some(p) = cur.parent() else { break };
+      cur = p.to_path_buf();
+    }
+  }
+  prepare_dir(&target_dir, &manifest_dir, &rel_dir, &st, false)?;
+  say(&format!("  Scaffolding {} plugin \"{cargo}\" in {rel_dir} ...", tpl.name()));
+  if let Err(e) = write_resolved_template_files(&target_dir, &cargo, &tpl_files, false) {
+    for dir in &created_ancestors {
+      let _ = std::fs::remove_dir(dir);
+    }
+    return Err(e.into());
+  }
+  if let Err(e) = crate::signing::write_file_atomic(&manifest_path, updated_yaml.as_bytes(), "cordis.yml") {
+    if matches!(st, NotFound) {
+      let _ = std::fs::remove_dir_all(&target_dir);
+      for dir in created_ancestors.iter().skip(1) {
+        let _ = std::fs::remove_dir(dir);
+      }
+    } else if matches!(st, EmptyDir) {
+      for f in &tpl_files {
+        let _ = std::fs::remove_file(target_dir.join(f.path));
+      }
+    }
+    return Err(format!("failed to update {} (rolled back scaffolded plugin): {e}", manifest_path.display()).into());
+  }
+  let done_label = if c_out { "\x1b[32mDone.\x1b[0m" } else { "Done." };
+  say(&format!("  {done_label} Added plugin \"{cargo}\" to {}\n", manifest_path.display()));
+  Ok(())
 }
 pub fn run_scaffold_with_args(o: ScaffoldOptions, a: CreateArgs, cwd: &Path) -> i32 {
   run_scaffold_with_args_reader(o, a, cwd, &mut std::io::stdin().lock())

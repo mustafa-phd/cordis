@@ -3081,6 +3081,7 @@ crate::common::mt_test!(wait_watchers_ready_awaits_local_fs_template_watchers_an
   let hmr2 = WasmHmr::with_defaults(Context::new(), test_loader());
   let url = Url::from_directory_path(&root_dir).unwrap();
 
+  #[allow(deprecated)]
   let failed = hmr2.watch_dir(&fs, url.clone()).expect("sync watch_dir registers watcher before readiness");
   assert_eq!(hmr2.active_watchers().len(), 1);
   let ready2 = hmr2.wait_watchers_ready().await;
@@ -3409,4 +3410,85 @@ fn hmr_template_cache_registration_sync_fallback_without_tokio_runtime() {
   assert!(errs.is_empty(), "unexpected rescan errors: {errs:?}");
   assert_eq!(tpl_html(&svc, "index.cordis"), "<p>sync-v2</p>");
   hmr.dispose();
+}
+
+#[cfg(feature = "hmr")]
+#[test]
+fn hmr_watch_dir_outside_tokio_returns_invalid_error_and_local_fs_watch_dir_async_delivers_events() {
+  use cordis_fs::{Fs, LocalFs, MemoryFs};
+  use url::Url;
+
+  // 1. Calling deprecated sync watch_dir outside a Tokio runtime returns Err(HmrError::Invalid) instead of panicking.
+  let fs_mem = Fs::new();
+  let _m = fs_mem.mount("mem:", Arc::new(MemoryFs::new())).unwrap();
+  let hmr_sync = WasmHmr::with_defaults(Context::new(), test_loader());
+  #[allow(deprecated)]
+  let Err(err) = hmr_sync.watch_dir(&fs_mem, "mem:///root") else {
+    panic!("watch_dir outside Tokio must return Err");
+  };
+  assert!(matches!(err, HmrError::Invalid(_)), "expected HmrError::Invalid outside Tokio, got: {err:?}");
+  hmr_sync.dispose();
+
+  // 2. Real LocalFs with watch_dir_async registers and delivers CSS change events inside Tokio.
+  let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+  rt.block_on(async {
+    let dir = TestProject::new("hmr-localfs-watch-async");
+    let css_dir = dir.create_dir("styles");
+    let css_file = css_dir.join("app.css");
+    wr(&css_file, "body { color: red; }");
+
+    let fs = Fs::new();
+    let _mount = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+    let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_millis(20), max_wait: Duration::from_millis(80), ..HmrConfig::default() });
+    let mut rx = hmr.subscribe();
+    let url = Url::from_directory_path(&css_dir).unwrap();
+    let watcher = hmr.watch_dir_async(&fs, url).await.expect("watch_dir_async on LocalFs must succeed");
+    assert!(watcher.is_ready(), "watcher returned by watch_dir_async must be ready");
+
+    wr(&css_file, "body { color: blue; }");
+    let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::CssUpdated { .. })).await;
+    assert!(matches!(ev, ReloadEvent::CssUpdated { ref href, .. } if href == "/app.css"), "expected CssUpdated for /app.css, got: {ev:?}");
+    hmr.dispose();
+  });
+}
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+#[tokio::test]
+async fn hmr_concurrent_template_task_drain_and_dispose_while_draining() {
+  let dir = TestProject::new("hmr-concurrent-tpl-drain");
+  let tpl_root = dir.create_dir("tpls");
+  let tpl_path = tpl_root.join("page.cordis");
+  wr(&tpl_path, "<p>v1</p>");
+
+  let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_millis(20), max_wait: Duration::from_millis(80), ..HmrConfig::default() });
+  let reg = TemplateServiceRegistry::new();
+  hmr.bind_template_registry(&reg);
+
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  svc.register_template("page.cordis", "<p>v1</p>").unwrap();
+  let _id = reg.register_with_root(Arc::clone(&svc), Some(tpl_root.clone()));
+
+  // Update disk immediately and fire concurrent drainers (wait_watchers_ready, reload_template_paths, rescan_all_template_caches).
+  wr(&tpl_path, "<p>v2</p>");
+  let evs = vec![(tpl_path.clone(), cordis_fs::WatchEventKind::Modify)];
+  let (ready, (_touched, reload_errs), rescan_errs) = tokio::join!(hmr.wait_watchers_ready(), hmr.reload_template_paths(&evs), hmr.rescan_all_template_caches());
+  assert!(!ready.is_empty(), "all concurrent callers must observe ready watcher after drain");
+  assert!(reload_errs.is_empty(), "unexpected reload_template_paths errors: {reload_errs:?}");
+  assert!(rescan_errs.is_empty(), "unexpected rescan_all_template_caches errors: {rescan_errs:?}");
+  assert_eq!(tpl_html(&svc, "page.cordis"), "<p>v2</p>");
+  hmr.dispose();
+
+  // Dispose while drain is in flight must abort pending template tasks and release waiting drainers cleanly (never hang).
+  let hmr2 = WasmHmr::new(Context::new(), test_loader(), HmrConfig::default());
+  let reg2 = TemplateServiceRegistry::new();
+  hmr2.bind_template_registry(&reg2);
+  let svc2 = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  svc2.register_template("page.cordis", "<p>v2</p>").unwrap();
+  let _id2 = reg2.register_with_root(Arc::clone(&svc2), Some(tpl_root.clone()));
+
+  let hmr2_drain = hmr2.clone();
+  let drain_fut = tokio::spawn(async move { hmr2_drain.wait_watchers_ready().await });
+  hmr2.dispose();
+  let drained = tokio::time::timeout(Duration::from_secs(5), drain_fut).await.expect("drain must not hang after dispose").expect("drain task must not panic");
+  assert!(drained.iter().all(|w| w.is_closed()) || drained.is_empty());
 }

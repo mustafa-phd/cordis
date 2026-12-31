@@ -415,6 +415,7 @@ pub enum CliAction {
   Output(String),
   Init(CreateArgs),
   New(CreateArgs),
+  Add(AddArgs),
   Run(RunOptions),
   Dev(Box<DevOptions>),
   Build(BuildOptions),
@@ -525,6 +526,15 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       let o = CreateArgs { project, template: p.sopt("template"), lang: p.sopt("lang"), yes: p.fl("yes"), forced, ignore_existing, git: p.fl("git"), dry_run: p.fl("dry-run") };
       Ok(if c == "init" { CliAction::Init(o) } else { CliAction::New(o) })
     }
+    "add" => Ok(CliAction::Add(AddArgs {
+      name: p.pos.first().copied().map(str::to_owned),
+      template: p.sopt("template"),
+      output: p.sopt("output"),
+      file: p.sopt("file"),
+      yes: p.fl("yes"),
+      force: p.fl("force"),
+      dry_run: p.fl("dry-run"),
+    })),
     "run" => {
       let env = p.env(c)?;
       let mut config = apply_worker(c, &p, base)?;
