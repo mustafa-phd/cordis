@@ -1306,3 +1306,93 @@ fn wasi_cloud_blobstore_streaming_reader_writer_and_io_traits() {
   bulk_writer.finish().unwrap();
   assert_eq!(*bulk_sink.borrow(), payload_256k);
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn wasi_http_and_blobstore_io_write_single_chunk_contract() {
+  use cordis_package_sdk::wasi_cloud::blobstore::{BlobError, IncomingValueStream, OutgoingValueWriter};
+  use cordis_package_sdk::wasi_http::{HttpError, HttpHeaders, IncomingBodyStream, Method, Request, ResponseWriter, StreamingHttpHandler, StreamingRequest, dispatch_streaming_handler};
+  use std::io::{BufWriter, Write as _};
+
+  // 1. OutgoingBodyWriter: single-chunk Write::write (capped at 64 KiB), write_all, BufWriter, io::copy, empty slice.
+  struct SingleChunkHttpHandler;
+  impl StreamingHttpHandler for SingleChunkHttpHandler {
+    fn handle(_request: StreamingRequest, response: ResponseWriter) -> Result<(), HttpError> {
+      let mut writer = response.start(200, HttpHeaders::new())?;
+      assert_eq!(writer.write(&[]).unwrap(), 0);
+
+      let big = vec![b'A'; 150_000];
+      let first = writer.write(&big).unwrap();
+      assert_eq!(first, 65_536, "OutgoingBodyWriter::write must write at most one 64 KiB chunk");
+      writer.write_all(&big[first..]).unwrap();
+      writer.flush().unwrap();
+
+      {
+        let mut buffered = BufWriter::with_capacity(4096, &mut writer);
+        buffered.write_all(b":buf:").unwrap();
+        buffered.flush().unwrap();
+      }
+
+      let copy_payload = vec![b'B'; 70_000];
+      let mut reader = IncomingBodyStream::from_response_bytes(copy_payload);
+      let copied = std::io::copy(&mut reader, &mut writer).unwrap();
+      assert_eq!(copied, 70_000);
+      writer.flush().unwrap();
+      writer.finish()
+    }
+  }
+
+  let resp = dispatch_streaming_handler::<SingleChunkHttpHandler>(Request::get("/single-chunk")).unwrap();
+  assert_eq!(resp.status_code(), 200);
+  assert_eq!(resp.body.len(), 150_000 + 5 + 70_000);
+  assert!(resp.body[..150_000].iter().all(|&b| b == b'A'));
+  assert_eq!(&resp.body[150_000..150_005], b":buf:");
+  assert!(resp.body[150_005..].iter().all(|&b| b == b'B'));
+
+  // 2. OutgoingBodyWriter on HEAD request (suppress_body == true): write returns Ok(buf.len()), body remains empty.
+  struct HeadWriteHandler;
+  impl StreamingHttpHandler for HeadWriteHandler {
+    fn handle(_request: StreamingRequest, response: ResponseWriter) -> Result<(), HttpError> {
+      let mut writer = response.start(200, HttpHeaders::new())?;
+      assert_eq!(writer.write(&[]).unwrap(), 0);
+      assert_eq!(writer.write(b"ignored").unwrap(), 7);
+      writer.write_all(&vec![b'H'; 150_000]).unwrap();
+      writer.flush().unwrap();
+      writer.finish()
+    }
+  }
+
+  let head_req = Request { method: Method::Head, ..Request::get("/head") };
+  let head_resp = dispatch_streaming_handler::<HeadWriteHandler>(head_req).unwrap();
+  assert_eq!(head_resp.status_code(), 200);
+  assert!(head_resp.body.is_empty(), "HEAD response body must remain suppressed");
+
+  // 3. OutgoingValueWriter: single-chunk Write::write (capped at 64 KiB), write_all, BufWriter, io::copy, closed writer.
+  let (mut writer, sink) = OutgoingValueWriter::in_memory();
+  assert_eq!(writer.write(&[]).unwrap(), 0);
+  let big = vec![b'V'; 150_000];
+  let first = writer.write(&big).unwrap();
+  assert_eq!(first, 65_536, "OutgoingValueWriter::write must write at most one 64 KiB chunk");
+  writer.write_all(&big[first..]).unwrap();
+  {
+    let mut buffered = BufWriter::with_capacity(4096, &mut writer);
+    buffered.write_all(b":blob:").unwrap();
+    buffered.flush().unwrap();
+  }
+  let mut src = IncomingValueStream::from_bytes(vec![b'C'; 70_000]);
+  let copied = std::io::copy(&mut src, &mut writer).unwrap();
+  assert_eq!(copied, 70_000);
+  writer.flush().unwrap();
+  writer.finish().unwrap();
+  let bytes = sink.borrow();
+  assert_eq!(bytes.len(), 150_000 + 6 + 70_000);
+  assert!(bytes[..150_000].iter().all(|&b| b == b'V'));
+  assert_eq!(&bytes[150_000..150_006], b":blob:");
+  assert!(bytes[150_006..].iter().all(|&b| b == b'C'));
+
+  let mut closed = OutgoingValueWriter::closed();
+  assert_eq!(closed.write(&[]).unwrap(), 0);
+  assert!(closed.write(b"nope").is_err());
+  assert!(closed.flush().is_err());
+  assert!(matches!(closed.write_chunk(&[]), Err(BlobError::Stream(_))));
+}

@@ -1634,3 +1634,562 @@ async fn wasi_blobstore_fs_concurrent_clear_delete_and_move_object_edge_cases() 
   assert_eq!(store.total_objects(), 32);
   assert_eq!(store.total_bytes(), 32 * 512);
 }
+
+#[tokio::test]
+async fn wasi_blobstore_zero_length_read_and_postcondition_enforcement() {
+  // Compiled WASI component that calls input-stream.read(0), input-stream.blocking-read(0),
+  // then blocking-read(16) to verify cursor preservation and zero host panic.
+  let mem = mem_mod_wat(8, 32768, "");
+  let wat = format!(
+    r#"(component
+      (import "wasi:io/error@0.2.0" (instance $io-err (export "error" (type $err (sub resource)))))
+      (alias export $io-err "error" (type $io-err-ty))
+      (import "wasi:io/streams@0.2.0" (instance $io-streams
+        (alias outer 1 $io-err-ty (type $e-outer))
+        (export "error" (type $e (eq $e-outer)))
+        (type $se-def (variant (case "last-operation-failed" (own $e)) (case "closed")))
+        (export "stream-error" (type $se (eq $se-def)))
+        (export "input-stream" (type $in (sub resource)))
+        (export "[method]input-stream.read" (func (param "self" (borrow $in)) (param "len" u64) (result (result (list u8) (error $se)))))
+        (export "[method]input-stream.blocking-read" (func (param "self" (borrow $in)) (param "len" u64) (result (result (list u8) (error $se)))))
+      ))
+      (alias export $io-streams "input-stream" (type $in-ty))
+      (import "wasi:blobstore/types@0.2.0-draft" (instance $bs-types
+        (alias outer 1 $in-ty (type $in-outer))
+        (export "input-stream" (type $in-s (eq $in-outer)))
+        (export "incoming-value" (type $iv (sub resource)))
+        (export "[static]incoming-value.incoming-value-consume-async" (func (param "this" (own $iv)) (result (result (own $in-s) (error string)))))
+      ))
+      (alias export $bs-types "incoming-value" (type $iv-ty))
+      (import "wasi:blobstore/container@0.2.0-draft" (instance $bs-cont
+        (alias outer 1 $iv-ty (type $iv-o))
+        (export "incoming-value" (type $iv (eq $iv-o)))
+        (export "container" (type $c (sub resource)))
+        (export "[method]container.get-data" (func (param "self" (borrow $c)) (param "name" string) (param "start" u64) (param "end" u64) (result (result (own $iv) (error string)))))
+      ))
+      (alias export $bs-cont "container" (type $c-ty))
+      (import "wasi:blobstore/blobstore@0.2.0-draft" (instance $bs
+        (alias outer 1 $c-ty (type $c-o))
+        (export "container" (type $c (eq $c-o)))
+        (export "get-container" (func (param "name" string) (result (result (own $c) (error string)))))
+      ))
+      (alias export $io-streams "[method]input-stream.read" (func $f-in-read))
+      (alias export $io-streams "[method]input-stream.blocking-read" (func $f-in-bread))
+      (alias export $bs-types "[static]incoming-value.incoming-value-consume-async" (func $f-iv-async))
+      (alias export $bs-cont "[method]container.get-data" (func $f-c-get))
+      (alias export $bs "get-container" (func $f-get))
+      {mem}
+      (core func $c-in-read (canon lower (func $f-in-read) (memory $memory) (realloc $realloc)))
+      (core func $c-in-bread (canon lower (func $f-in-bread) (memory $memory) (realloc $realloc)))
+      (core func $c-in-drop (canon resource.drop $in-ty))
+      (core func $c-io-edrop (canon resource.drop $io-err-ty))
+      (core func $c-iv-async (canon lower (func $f-iv-async) (memory $memory) (realloc $realloc)))
+      (core func $c-c-get (canon lower (func $f-c-get) (memory $memory) (realloc $realloc)))
+      (core func $c-c-drop (canon resource.drop $c-ty))
+      (core func $c-get (canon lower (func $f-get) (memory $memory) (realloc $realloc)))
+      (core module $impl
+        (import "env" "memory" (memory 8))
+        (import "env" "in-read" (func $in-read (param i32 i64 i32)))
+        (import "env" "in-bread" (func $in-bread (param i32 i64 i32)))
+        (import "env" "in-drop" (func $in-drop (param i32)))
+        (import "env" "io-edrop" (func $io-edrop (param i32)))
+        (import "env" "iv-async" (func $iv-async (param i32 i32)))
+        (import "env" "c-get" (func $c-get (param i32 i32 i32 i64 i64 i32)))
+        (import "env" "c-drop" (func $c-drop (param i32)))
+        (import "env" "get" (func $get (param i32 i32 i32)))
+        (data (i32.const 1024) "box")
+        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "dispose"))
+        ;; Input: object name bytes.
+        ;; Output: [r0_tag, r0_len, br0_tag, br0_len_or_err, r1_tag, r1_len, r1_err_kind, post_r0_tag, ...r1_bytes]
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $ap i32) (param $al i32) (result i32)
+          (local $c i32) (local $iv i32) (local $is i32) (local $r1_ptr i32) (local $r1_len i32) (local $i i32)
+          (call $get (i32.const 1024) (i32.const 3) (i32.const 512))
+          (local.set $c (i32.load (i32.const 516)))
+          (call $c-get (local.get $c) (local.get $ap) (local.get $al) (i64.const 0) (i64.const 100) (i32.const 512))
+          (local.set $iv (i32.load (i32.const 516)))
+          (call $iv-async (local.get $iv) (i32.const 512))
+          (local.set $is (i32.load (i32.const 516)))
+          (call $c-drop (local.get $c))
+          ;; 1) read(0)
+          (call $in-read (local.get $is) (i64.const 0) (i32.const 512))
+          (i32.store8 (i32.const 2048) (i32.load8_u (i32.const 512)))
+          (i32.store8 (i32.const 2049) (i32.load (i32.const 520)))
+          ;; 2) blocking-read(0)
+          (call $in-bread (local.get $is) (i64.const 0) (i32.const 512))
+          (i32.store8 (i32.const 2050) (i32.load8_u (i32.const 512)))
+          (if (i32.eqz (i32.load8_u (i32.const 512))) (then
+            (i32.store8 (i32.const 2051) (i32.load (i32.const 520)))
+          ) (else
+            (i32.store8 (i32.const 2051) (i32.load8_u (i32.const 516)))
+            (if (i32.eqz (i32.load8_u (i32.const 516))) (then (call $io-edrop (i32.load (i32.const 520)))))
+          ))
+          ;; 3) blocking-read(4)
+          (call $in-bread (local.get $is) (i64.const 4) (i32.const 512))
+          (i32.store8 (i32.const 2052) (i32.load8_u (i32.const 512)))
+          (if (i32.eqz (i32.load8_u (i32.const 512))) (then
+            (local.set $r1_ptr (i32.load (i32.const 516)))
+            (local.set $r1_len (i32.load (i32.const 520)))
+            (i32.store8 (i32.const 2053) (local.get $r1_len))
+            (i32.store8 (i32.const 2054) (i32.const 255))
+            (local.set $i (i32.const 0))
+            (block $cp_done (loop $cp
+              (br_if $cp_done (i32.ge_u (local.get $i) (local.get $r1_len)))
+              (i32.store8 (i32.add (i32.const 2056) (local.get $i)) (i32.load8_u (i32.add (local.get $r1_ptr) (local.get $i))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $cp)
+            ))
+          ) (else
+            (local.set $r1_len (i32.const 0))
+            (i32.store8 (i32.const 2053) (i32.const 0))
+            ;; stream-error discriminant: 0 = last-operation-failed, 1 = closed
+            (i32.store8 (i32.const 2054) (i32.load8_u (i32.const 516)))
+            (if (i32.eqz (i32.load8_u (i32.const 516))) (then (call $io-edrop (i32.load (i32.const 520)))))
+          ))
+          ;; Drain remaining bytes until closed, then verify read(0) returns closed (tag=1).
+          (block $drain_done (loop $drain
+            (call $in-bread (local.get $is) (i64.const 16) (i32.const 512))
+            (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then
+              (if (i32.eqz (i32.load8_u (i32.const 516))) (then (call $io-edrop (i32.load (i32.const 520)))))
+              (br $drain_done)
+            ))
+            (br $drain)
+          ))
+          (call $in-read (local.get $is) (i64.const 0) (i32.const 512))
+          (i32.store8 (i32.const 2055) (i32.load8_u (i32.const 512)))
+          (call $in-drop (local.get $is))
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 2048))
+          (i32.store (i32.const 264) (i32.add (i32.const 8) (local.get $r1_len)))
+          (i32.const 256)
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "in-read" (func $c-in-read)) (export "in-bread" (func $c-in-bread))
+        (export "in-drop" (func $c-in-drop)) (export "io-edrop" (func $c-io-edrop))
+        (export "iv-async" (func $c-iv-async)) (export "c-get" (func $c-c-get))
+        (export "c-drop" (func $c-c-drop)) (export "get" (func $c-get))
+      ))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse zero-read component");
+
+  // 1. Both MemoryBlobBackend and FsBlobBackend: non-empty and empty blobs
+  let dir = TempDir::new("cordis-blob-zero-wasi");
+  for (label, store) in [("memory", BlobStore::new()), ("fs", BlobStore::with_fs(dir.path()).unwrap())] {
+    store.create_container("box").unwrap();
+    let mut w1 = store.begin_write("box", "hello").unwrap();
+    w1.write_chunk(b"hello").unwrap();
+    w1.finish().unwrap();
+    let w2 = store.begin_write("box", "empty").unwrap();
+    w2.finish().unwrap();
+
+    let loader = default_loader().with_blob_store(store).with_allowed_blob_containers(["box"]);
+    let (_ctx, _fiber, handle) = load_blob_handle(&loader, &format!("blob-zero-{label}"), wasm.clone()).await.unwrap();
+
+    let out = handle.call_service("s", "go", b"hello".to_vec()).await.unwrap();
+    assert_eq!(out[0], 0, "{label}: read(0) on open stream must succeed");
+    assert_eq!(out[1], 0, "{label}: read(0) must return 0 bytes");
+    assert_eq!(out[2], 0, "{label}: blocking-read(0) on open stream must succeed");
+    assert_eq!(out[3], 0, "{label}: blocking-read(0) must return 0 bytes");
+    assert_eq!(out[4], 0, "{label}: subsequent blocking-read(4) must succeed");
+    assert_eq!(&out[8..], b"hell", "{label}: cursor must not advance on zero-length reads");
+    assert_eq!(out[7], 1, "{label}: read(0) after EOF must return Closed");
+
+    let empty_out = handle.call_service("s", "go", b"empty".to_vec()).await.unwrap();
+    assert_eq!(empty_out[0], 0, "{label}: read(0) on fresh empty blob must not panic");
+    assert_eq!(empty_out[1], 0);
+    assert_eq!(empty_out[4], 1, "{label}: blocking-read(4) on empty blob must return Closed");
+    assert_eq!(empty_out[6], 1, "{label}: stream-error discriminant must be Closed (1)");
+    assert_eq!(empty_out[7], 1, "{label}: read(0) on closed empty blob must return Closed");
+  }
+
+  // 2. Custom backend violating `chunk.len() <= max_bytes` must fail closed (LastOperationFailed)
+  // in both inline (is_blocking = false) and offloaded (is_blocking = true) modes.
+  struct OverReturningStream;
+  impl BlobReadStream for OverReturningStream {
+    fn size(&self) -> u64 {
+      1024
+    }
+    fn read_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+      Ok(Some(vec![0xAA; max_bytes.saturating_add(8)]))
+    }
+  }
+  struct OverReturningBackend {
+    blocking: bool,
+  }
+  impl BlobBackend for OverReturningBackend {
+    fn is_blocking(&self) -> bool {
+      self.blocking
+    }
+    fn create_container(&self, _: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn get_container_info(&self, name: &str) -> Result<BlobContainerMetadata, String> {
+      Ok(BlobContainerMetadata { name: name.to_owned(), created_at: 0 })
+    }
+    fn delete_container(&self, _: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn container_exists(&self, _: &str) -> Result<bool, String> {
+      Ok(true)
+    }
+    fn list_objects(&self, _: &str) -> Result<Vec<String>, String> {
+      Ok(Vec::new())
+    }
+    fn has_object(&self, _: &str, _: &str) -> Result<bool, String> {
+      Ok(true)
+    }
+    fn object_info(&self, container: &str, object: &str) -> Result<BlobObjectMetadata, String> {
+      Ok(BlobObjectMetadata { name: object.to_owned(), container: container.to_owned(), created_at: 0, size: 1024 })
+    }
+    fn open_read(&self, _: &str, _: &str, _: u64, _: u64) -> Result<Box<dyn BlobReadStream>, String> {
+      Ok(Box::new(OverReturningStream))
+    }
+    fn begin_write(&self, _: &str, _: &str) -> Result<Box<dyn BlobWriteStream>, String> {
+      Err("unsupported".to_owned())
+    }
+    fn delete_object(&self, _: &str, _: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn clear(&self, _: &str) -> Result<(), String> {
+      Ok(())
+    }
+  }
+
+  for (label, blocking) in [("inline", false), ("blocking", true)] {
+    let store = BlobStore::with_backend(OverReturningBackend { blocking });
+    let loader = default_loader().with_blob_store(store).with_allowed_blob_containers(["box"]);
+    let (_ctx, _fiber, handle) = load_blob_handle(&loader, &format!("blob-over-{label}"), wasm.clone()).await.unwrap();
+    let out = handle.call_service("s", "go", b"bad".to_vec()).await.unwrap();
+    if blocking {
+      // Offloaded ready() pre-fetches during blocking-read(0) and fails closed immediately.
+      assert_eq!(out[2], 1, "{label}: oversized read_chunk must fail closed on blocking-read(0)");
+      assert_eq!(out[3], 0, "{label}: stream-error must be LastOperationFailed (0), got {}", out[3]);
+    } else {
+      assert_eq!(out[4], 1, "{label}: oversized read_chunk must fail closed on blocking-read(4)");
+      assert_eq!(out[6], 0, "{label}: stream-error must be LastOperationFailed (0), got {}", out[6]);
+    }
+  }
+}
+
+#[tokio::test]
+async fn wasi_blobstore_fs_delete_container_failed_quota_consistency() {
+  let quotas = BlobQuotaConfig::default().with_max_object_bytes(100).with_max_container_bytes(100).with_max_total_bytes(150).with_max_objects_per_container(1).with_max_total_objects(2);
+  let dir = TempDir::new("cordis-blob-del-quota");
+  let backend = FsBlobBackend::open_with_quotas(dir.path(), quotas).unwrap();
+  backend.create_container("keep").unwrap();
+  let mut wk = backend.begin_write("keep", "k.bin").unwrap();
+  wk.write_chunk(&[b'k'; 50]).unwrap();
+  wk.finish().unwrap();
+  assert_eq!((backend.total_bytes(), backend.total_objects()), (50, 1));
+
+  // 1. Subdirectory failure (ENOTEMPTY): quota must not leak; container can be recreated and filled to 100%.
+  backend.create_container("sub").unwrap();
+  let mut w1 = backend.begin_write("sub", "a.bin").unwrap();
+  w1.write_chunk(&[b'a'; 100]).unwrap();
+  w1.finish().unwrap();
+  std::fs::create_dir(dir.path().join("sub").join("nested")).unwrap();
+  assert!(backend.delete_container("sub").is_err(), "subdirectory must fail delete_container");
+  assert!(!backend.container_exists("sub").unwrap());
+  assert_eq!((backend.total_bytes(), backend.total_objects()), (50, 1));
+  backend.create_container("sub").unwrap();
+  let mut w2 = backend.begin_write("sub", "fresh.bin").unwrap();
+  w2.write_chunk(&[b'f'; 100]).unwrap();
+  w2.finish().unwrap();
+  assert_eq!((backend.total_bytes(), backend.total_objects()), (150, 2));
+  backend.delete_container("sub").unwrap();
+  assert_eq!((backend.total_bytes(), backend.total_objects()), (50, 1));
+
+  // 2. Symlink mid-loop failure: quota must not leak; container can be recreated and filled to 100%.
+  #[cfg(unix)]
+  {
+    let outside = TempDir::new("cordis-blob-del-sym-out");
+    let target = outside.path().join("outside.txt");
+    std::fs::write(&target, b"secret").unwrap();
+    backend.create_container("sym").unwrap();
+    let mut ws = backend.begin_write("sym", "s.bin").unwrap();
+    ws.write_chunk(&[b's'; 100]).unwrap();
+    ws.finish().unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join("sym").join("link.txt")).unwrap();
+    let err = backend.delete_container("sym").unwrap_err();
+    assert!(err.contains("symlink"), "expected symlink error, got: {err}");
+    assert!(!backend.container_exists("sym").unwrap());
+    assert_eq!((backend.total_bytes(), backend.total_objects()), (50, 1));
+    backend.create_container("sym").unwrap();
+    let mut ws2 = backend.begin_write("sym", "after.bin").unwrap();
+    ws2.write_chunk(&[b's'; 100]).unwrap();
+    ws2.finish().unwrap();
+    assert_eq!((backend.total_bytes(), backend.total_objects()), (150, 2));
+    backend.delete_container("sym").unwrap();
+    assert_eq!((backend.total_bytes(), backend.total_objects()), (50, 1));
+  }
+
+  // 3. Stale TEMP_PREFIX file during failed delete_container must not corrupt/underflow quota.
+  backend.create_container("tmpc").unwrap();
+  let mut wt = backend.begin_write("tmpc", "tracked.bin").unwrap();
+  wt.write_chunk(&[b't'; 100]).unwrap();
+  wt.finish().unwrap();
+  std::fs::write(dir.path().join("tmpc").join(".cordis-blob-tmp-stale"), [b'z'; 200]).unwrap();
+  std::fs::create_dir(dir.path().join("tmpc").join("blocker")).unwrap();
+  let reopened = FsBlobBackend::open_with_quotas(dir.path(), quotas).unwrap();
+  assert_eq!((reopened.total_bytes(), reopened.total_objects()), (150, 2));
+  assert!(reopened.delete_container("tmpc").is_err(), "blocker subdir must fail delete_container");
+  assert_eq!((reopened.total_bytes(), reopened.total_objects()), (50, 1));
+  reopened.create_container("tmpc").unwrap();
+  let mut wt2 = reopened.begin_write("tmpc", "new.bin").unwrap();
+  wt2.write_chunk(&[b'n'; 100]).unwrap();
+  wt2.finish().unwrap();
+  assert_eq!((reopened.total_bytes(), reopened.total_objects()), (150, 2));
+}
+
+#[tokio::test]
+async fn wasi_blobstore_move_object_net_delta_quotas_memory_and_fs() {
+  use cordis_package_wasm::BlobObjectId;
+
+  let oid = |c: &str, o: &str| BlobObjectId { container: c.to_owned(), object: o.to_owned() };
+  let full_quotas = BlobQuotaConfig::default().with_max_object_bytes(64).with_max_container_bytes(64).with_max_total_bytes(64).with_max_objects_per_container(1).with_max_total_objects(1);
+  let cross_quotas = BlobQuotaConfig::default().with_max_object_bytes(64).with_max_container_bytes(64).with_max_total_bytes(128).with_max_objects_per_container(2).with_max_total_objects(2);
+  let tight_obj_quotas = BlobQuotaConfig::default().with_max_object_bytes(64).with_max_container_bytes(128).with_max_total_bytes(256).with_max_objects_per_container(1).with_max_total_objects(4);
+
+  let dir_full = TempDir::new("cordis-blob-mv-full");
+  let dir_cross = TempDir::new("cordis-blob-mv-cross");
+  let dir_tight = TempDir::new("cordis-blob-mv-tight");
+
+  // 1. Same-container rename & self-move at 100% object and byte quota on both Memory and Fs
+  for (label, store) in [("memory", BlobStore::with_memory_quotas(full_quotas)), ("fs", BlobStore::with_fs_quotas(dir_full.path(), full_quotas).unwrap())] {
+    store.create_container("c").unwrap();
+    let mut w = store.begin_write("c", "old.bin").unwrap();
+    w.write_chunk(&[7u8; 64]).unwrap();
+    w.finish().unwrap();
+
+    // Rename at 100% object + byte quota must succeed
+    store.move_object(&oid("c", "old.bin"), &oid("c", "new.bin")).unwrap();
+    assert!(!store.has_object("c", "old.bin").unwrap(), "{label}");
+    assert_eq!(store.object_info("c", "new.bin").unwrap().size, 64, "{label}");
+
+    // Self-move at 100% quota must succeed; self-move on missing object must fail
+    store.move_object(&oid("c", "new.bin"), &oid("c", "new.bin")).unwrap();
+    assert!(store.move_object(&oid("c", "missing"), &oid("c", "missing")).is_err(), "{label}");
+  }
+
+  // 2. Cross-container move at 100% total quota + overwrite net-delta accounting on both Memory and Fs
+  for (label, mem_or_fs) in [("memory", BlobStore::with_memory_quotas(cross_quotas)), ("fs", BlobStore::with_fs_quotas(dir_cross.path(), cross_quotas).unwrap())] {
+    mem_or_fs.create_container("a").unwrap();
+    mem_or_fs.create_container("b").unwrap();
+    for (c, o, data) in [("a", "x", &[1u8; 64][..]), ("b", "y", &[2u8; 40][..])] {
+      let mut w = mem_or_fs.begin_write(c, o).unwrap();
+      w.write_chunk(data).unwrap();
+      w.finish().unwrap();
+    }
+    // Cross-container overwrite (64B overwrites 40B in b): fits in max_container_bytes=64 and frees 40B + 1 slot!
+    mem_or_fs.move_object(&oid("a", "x"), &oid("b", "y")).unwrap();
+    assert!(!mem_or_fs.has_object("a", "x").unwrap(), "{label}");
+    assert_eq!(mem_or_fs.object_info("b", "y").unwrap().size, 64, "{label}");
+    // Now a is empty, b has 64B (1 obj), so we can write a 64B object into a (total = 128B, 2 objs)
+    let mut w = mem_or_fs.begin_write("a", "z").unwrap();
+    w.write_chunk(&[3u8; 64]).unwrap();
+    w.finish().unwrap();
+    // Moving a/z -> b/new_obj must fail destination container byte quota (64 + 64 > 64) and leave a/z intact
+    let err = mem_or_fs.move_object(&oid("a", "z"), &oid("b", "new_obj")).unwrap_err();
+    assert!(err.contains("byte quota"), "{label}: expected byte quota error, got: {err}");
+    assert!(mem_or_fs.has_object("a", "z").unwrap(), "{label}: source must remain intact");
+    assert!(!mem_or_fs.has_object("b", "new_obj").unwrap(), "{label}: dest must not exist");
+  }
+
+  // 3. Destination container max_objects_per_container rejection on both Memory and Fs
+  let mem_tight = MemoryBlobBackend::with_quotas(tight_obj_quotas);
+  let fs_tight = FsBlobBackend::open_with_quotas(dir_tight.path(), tight_obj_quotas).unwrap();
+  for (label, store) in [("memory", BlobStore::with_backend(mem_tight.clone())), ("fs", BlobStore::with_backend(fs_tight))] {
+    store.create_container("src").unwrap();
+    store.create_container("dst").unwrap();
+    let mut w1 = store.begin_write("src", "s").unwrap();
+    w1.write_chunk(b"1234").unwrap();
+    w1.finish().unwrap();
+    let mut w2 = store.begin_write("dst", "d").unwrap();
+    w2.write_chunk(b"5678").unwrap();
+    w2.finish().unwrap();
+    let err = store.move_object(&oid("src", "s"), &oid("dst", "d2")).unwrap_err();
+    assert!(err.contains("object quota"), "{label}: expected object quota error, got: {err}");
+    assert!(store.has_object("src", "s").unwrap(), "{label}");
+    assert!(!store.has_object("dst", "d2").unwrap(), "{label}");
+  }
+  assert_eq!((mem_tight.total_bytes(), mem_tight.total_objects()), (8, 2));
+
+  // 4. Symlink rejection on FsBlobBackend::move_object (source and destination)
+  #[cfg(unix)]
+  {
+    let dir_sym = TempDir::new("cordis-blob-mv-sym");
+    let outside = TempDir::new("cordis-blob-mv-sym-out");
+    let target = outside.path().join("escape.txt");
+    std::fs::write(&target, b"secret").unwrap();
+    let fs_sym = FsBlobBackend::open(dir_sym.path()).unwrap();
+    fs_sym.create_container("c").unwrap();
+    let mut w = fs_sym.begin_write("c", "legit.bin").unwrap();
+    w.write_chunk(b"legit").unwrap();
+    w.finish().unwrap();
+    std::os::unix::fs::symlink(&target, dir_sym.path().join("c").join("sym_src")).unwrap();
+    std::os::unix::fs::symlink(&target, dir_sym.path().join("c").join("sym_dst")).unwrap();
+    let err_src = fs_sym.move_object(&oid("c", "sym_src"), &oid("c", "out")).unwrap_err();
+    assert!(err_src.contains("symlink"), "expected symlink error on src, got: {err_src}");
+    let err_dst = fs_sym.move_object(&oid("c", "legit.bin"), &oid("c", "sym_dst")).unwrap_err();
+    assert!(err_dst.contains("symlink"), "expected symlink error on dst, got: {err_dst}");
+    assert!(fs_sym.has_object("c", "legit.bin").unwrap());
+    assert_eq!((fs_sym.total_bytes(), fs_sym.total_objects()), (5, 1));
+  }
+}
+
+#[tokio::test]
+async fn wasi_blobstore_delete_objects_batch_heap_cap_and_size_metering() {
+  // Component exposing two operations:
+  // - method == "del": calls container.delete-objects with N empty strings (N = u32 LE in arg)
+  // - method == "size": calls get-data + incoming-value.size N times (N = u32 LE in arg)
+  let mem = mem_mod_wat(8, 65536, "");
+  let wat = format!(
+    r#"(component
+      (import "wasi:blobstore/types@0.2.0-draft" (instance $bs-types
+        (export "incoming-value" (type $iv (sub resource)))
+        (export "[method]incoming-value.size" (func (param "self" (borrow $iv)) (result u64)))
+      ))
+      (alias export $bs-types "incoming-value" (type $iv-ty))
+      (import "wasi:blobstore/container@0.2.0-draft" (instance $bs-cont
+        (alias outer 1 $iv-ty (type $iv-o))
+        (export "incoming-value" (type $iv (eq $iv-o)))
+        (export "container" (type $c (sub resource)))
+        (export "[method]container.get-data" (func (param "self" (borrow $c)) (param "name" string) (param "start" u64) (param "end" u64) (result (result (own $iv) (error string)))))
+        (export "[method]container.delete-objects" (func (param "self" (borrow $c)) (param "names" (list string)) (result (result (error string)))))
+      ))
+      (alias export $bs-cont "container" (type $c-ty))
+      (import "wasi:blobstore/blobstore@0.2.0-draft" (instance $bs
+        (alias outer 1 $c-ty (type $c-o))
+        (export "container" (type $c (eq $c-o)))
+        (export "get-container" (func (param "name" string) (result (result (own $c) (error string)))))
+      ))
+      (alias export $bs-types "[method]incoming-value.size" (func $f-iv-size))
+      (alias export $bs-cont "[method]container.get-data" (func $f-c-get))
+      (alias export $bs-cont "[method]container.delete-objects" (func $f-c-dels))
+      (alias export $bs "get-container" (func $f-get))
+      {mem}
+      (core func $c-iv-size (canon lower (func $f-iv-size)))
+      (core func $c-iv-drop (canon resource.drop $iv-ty))
+      (core func $c-c-get (canon lower (func $f-c-get) (memory $memory) (realloc $realloc)))
+      (core func $c-c-dels (canon lower (func $f-c-dels) (memory $memory) (realloc $realloc)))
+      (core func $c-c-drop (canon resource.drop $c-ty))
+      (core func $c-get (canon lower (func $f-get) (memory $memory) (realloc $realloc)))
+      (core module $impl
+        (import "env" "memory" (memory 8))
+        (import "env" "iv-size" (func $iv-size (param i32) (result i64)))
+        (import "env" "iv-drop" (func $iv-drop (param i32)))
+        (import "env" "c-get" (func $c-get (param i32 i32 i32 i64 i64 i32)))
+        (import "env" "c-dels" (func $c-dels (param i32 i32 i32 i32)))
+        (import "env" "c-drop" (func $c-drop (param i32)))
+        (import "env" "get" (func $get (param i32 i32 i32)))
+        (data (i32.const 1024) "box")
+        (data (i32.const 1040) "obj")
+        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "dispose"))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $ap i32) (param $al i32) (result i32)
+          (local $c i32) (local $iv i32) (local $n i32) (local $i i32) (local $eptr i32) (local $elen i32)
+          (local.set $n (i32.load (local.get $ap)))
+          (call $get (i32.const 1024) (i32.const 3) (i32.const 512))
+          (local.set $c (i32.load (i32.const 516)))
+          (if (i32.eq (i32.load8_u (local.get $mp)) (i32.const 100)) (then
+            ;; "del": build list of N empty strings (8 bytes each: ptr=1024, len=0) at offset 8192
+            (local.set $i (i32.const 0))
+            (block $b_done (loop $b_lp
+              (br_if $b_done (i32.ge_u (local.get $i) (local.get $n)))
+              (i32.store (i32.add (i32.const 8192) (i32.mul (local.get $i) (i32.const 8))) (i32.const 1024))
+              (i32.store (i32.add (i32.const 8196) (i32.mul (local.get $i) (i32.const 8))) (i32.const 0))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $b_lp)
+            ))
+            (call $c-dels (local.get $c) (i32.const 8192) (local.get $n) (i32.const 512))
+            (call $c-drop (local.get $c))
+            (if (i32.eqz (i32.load8_u (i32.const 512))) (then
+              (i32.store8 (i32.const 2048) (i32.const 0))
+              (i32.store (i32.const 256) (i32.const 0))
+              (i32.store (i32.const 260) (i32.const 2048))
+              (i32.store (i32.const 264) (i32.const 1))
+              (return (i32.const 256))
+            ))
+            (local.set $eptr (i32.load (i32.const 516)))
+            (local.set $elen (i32.load (i32.const 520)))
+            (i32.store8 (i32.const 2048) (i32.const 1))
+            (local.set $i (i32.const 0))
+            (block $e_done (loop $e_lp
+              (br_if $e_done (i32.ge_u (local.get $i) (local.get $elen)))
+              (i32.store8 (i32.add (i32.const 2049) (local.get $i)) (i32.load8_u (i32.add (local.get $eptr) (local.get $i))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $e_lp)
+            ))
+            (i32.store (i32.const 256) (i32.const 0))
+            (i32.store (i32.const 260) (i32.const 2048))
+            (i32.store (i32.const 264) (i32.add (i32.const 1) (local.get $elen)))
+            (return (i32.const 256))
+          ))
+          ;; "size": open incoming-value and call incoming-value.size N times
+          (call $c-get (local.get $c) (i32.const 1040) (i32.const 3) (i64.const 0) (i64.const 10) (i32.const 512))
+          (local.set $iv (i32.load (i32.const 516)))
+          (local.set $i (i32.const 0))
+          (block $s_done (loop $s_lp
+            (br_if $s_done (i32.ge_u (local.get $i) (local.get $n)))
+            (drop (call $iv-size (local.get $iv)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $s_lp)
+          ))
+          (call $iv-drop (local.get $iv))
+          (call $c-drop (local.get $c))
+          (i32.store8 (i32.const 2048) (i32.const 0))
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 2048))
+          (i32.store (i32.const 264) (i32.const 1))
+          (i32.const 256)
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "iv-size" (func $c-iv-size)) (export "iv-drop" (func $c-iv-drop))
+        (export "c-get" (func $c-c-get)) (export "c-dels" (func $c-c-dels))
+        (export "c-drop" (func $c-c-drop)) (export "get" (func $c-get))
+      ))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse batch-heap-size component");
+  let store = BlobStore::new();
+  store.create_container("box").unwrap();
+  let mut w = store.begin_write("box", "obj").unwrap();
+  w.write_chunk(b"hello").unwrap();
+  w.finish().unwrap();
+
+  // 1. Empty list succeeds; > max_batch_items empty strings is rejected before lifting
+  let loader = default_loader().with_blob_store(store.clone()).with_allowed_blob_containers(["box"]);
+  let (_ctx, _fiber, handle) = load_blob_handle(&loader, "blob-batch-cap", wasm.clone()).await.unwrap();
+  assert_eq!(handle.call_service("s", "del", 0u32.to_le_bytes().to_vec()).await.unwrap(), vec![0]);
+  let over_batch = handle.call_service("s", "del", 1025u32.to_le_bytes().to_vec()).await.unwrap();
+  assert_eq!(over_batch[0], 1, "exceeding max_batch_items must return error");
+  let msg = String::from_utf8_lossy(&over_batch[1..]);
+  assert!(msg.contains("batch size"), "expected batch size error, got: {msg}");
+
+  // 2. HostHeapBudget exhaustion in delete-objects returns error and releases reservation cleanly
+  let tight_heap = WasmResourceLimits { max_wasi_http_host_bytes: 512, ..WasmResourceLimits::default() };
+  let heap_loader = permissive_loader(tight_heap).with_blob_store(store.clone()).with_allowed_blob_containers(["box"]);
+  let (_ctx2, _fiber2, heap_handle) = load_blob_handle(&heap_loader, "blob-heap-del", wasm.clone()).await.unwrap();
+  let over_heap = heap_handle.call_service("s", "del", 64u32.to_le_bytes().to_vec()).await.unwrap();
+  assert_eq!(over_heap[0], 1, "exceeding HostHeapBudget in delete-objects must return error");
+  let heap_msg = String::from_utf8_lossy(&over_heap[1..]);
+  assert!(heap_msg.contains("host heap budget"), "expected host heap budget error, got: {heap_msg}");
+  // Subsequent empty-list call still succeeds (no leaked reservation)
+  assert_eq!(heap_handle.call_service("s", "del", 0u32.to_le_bytes().to_vec()).await.unwrap(), vec![0]);
+
+  // 3. incoming-value.size must trap when max_host_calls is exhausted
+  let call_limits = WasmResourceLimits { max_host_calls: Some(5), ..WasmResourceLimits::default() };
+  let call_loader = permissive_loader(call_limits).with_blob_store(store).with_allowed_blob_containers(["box"]);
+  let (_ctx3, _fiber3, call_handle) = load_blob_handle(&call_loader, "blob-size-trap", wasm).await.unwrap();
+  let trap_res = call_handle.call_service("s", "size", 20u32.to_le_bytes().to_vec()).await;
+  assert!(trap_res.is_err(), "incoming-value.size must trap when max_host_calls is exhausted");
+}

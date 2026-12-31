@@ -591,8 +591,13 @@ impl BlobBackend for FsBlobBackend {
       }
       if meta.is_file() {
         let len = meta.len();
+        let tracked = fname.to_str().is_some();
         match cdir.remove_file(&fname) {
-          Ok(()) => lock(&self.quota_state).record_delete(container, len),
+          Ok(()) => {
+            if tracked {
+              lock(&self.quota_state).record_delete(container, len);
+            }
+          }
           Err(e) if e.kind() == ErrorKind::NotFound => continue,
           Err(e) => return Err(format!("failed to delete blob object during clear: {e}")),
         }

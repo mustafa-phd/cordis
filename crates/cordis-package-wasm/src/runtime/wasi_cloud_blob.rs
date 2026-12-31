@@ -1,7 +1,7 @@
 use super::{
   store::{HostHeapBudget, HostHeapReservation, WasmStoreState, charge_host_call},
   stream_core::ByteCapTracker,
-  wasi_cloud::{WasiCloudResourceGuard, blobstore_wit},
+  wasi_cloud::{WasiCloudResourceGuard, blobstore_wit, max_batch_items},
 };
 use crate::stores::{BLOB_STREAM_CHUNK_BYTES, BlobObjectId, BlobReadStream, BlobStore, BlobWriteStream};
 use cordis_core::lock::lock;
@@ -153,6 +153,7 @@ impl Drop for BlobInputStream {
 }
 
 impl InputStream for BlobInputStream {
+  // ensures: Ok(b) => b.len() <= size
   fn read(&mut self, size: usize) -> StreamResult<Bytes> {
     if let Some(err) = self.error.take() {
       self.eof = true;
@@ -174,6 +175,11 @@ impl InputStream for BlobInputStream {
         let want = size.min(self.max_chunk_bytes);
         match reader.read_chunk(want) {
           Ok(Some(chunk)) => {
+            if chunk.len() > want {
+              self.eof = true;
+              self.state = BlobReadState::Done;
+              return Err(StreamError::LastOperationFailed(wasmtime::Error::msg(format!("blob read stream returned {} bytes, exceeding requested limit ({want} bytes)", chunk.len()))));
+            }
             let _ = self.cap.try_advance(chunk.len());
             Ok(Bytes::from(chunk))
           }
@@ -232,9 +238,16 @@ impl Pollable for BlobInputStream {
       if let BlobReadState::Reading(ref mut handle) = self.state {
         match handle.await {
           Ok((reader, Ok(Some(chunk)))) => {
-            let _ = self.cap.try_advance(chunk.len());
-            self.pending = Bytes::from(chunk);
-            self.state = BlobReadState::Idle(reader);
+            if chunk.len() > self.max_chunk_bytes {
+              self.eof = true;
+              self.error = Some(format!("blob read stream returned {} bytes, exceeding requested limit ({} bytes)", chunk.len(), self.max_chunk_bytes));
+              self.state = BlobReadState::Done;
+              self.store.spawn_blocking_drop(reader);
+            } else {
+              let _ = self.cap.try_advance(chunk.len());
+              self.pending = Bytes::from(chunk);
+              self.state = BlobReadState::Idle(reader);
+            }
           }
           Ok((_, Ok(None))) => {
             self.eof = true;
@@ -767,7 +780,9 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       }
     })?;
     inst.func_wrap("[method]incoming-value.size", |mut store, (this,): (Resource<WasiBlobIncomingValue>,)| {
-      let _ = charge_host_call(&mut store, "wasi:blobstore/types@0.2.0-draft.incoming-value.size")?;
+      if let Err(err) = charge_host_call(&mut store, "wasi:blobstore/types@0.2.0-draft.incoming-value.size")? {
+        return Err(wasmtime::Error::msg(err));
+      }
       Ok((store.data().wasi_table.get(&this)?.size,))
     })?;
   }
@@ -840,9 +855,21 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     })?;
     inst.func_wrap_async("[method]container.delete-objects", |mut store, (this, objs): (Resource<WasiBlobContainer>, WasmList<WasmStr>)| {
       charge_blob_async!(store, "wasi:blobstore/container@0.2.0-draft.container.delete-objects");
+      let max_batch = max_batch_items(store.data());
+      if objs.len() > max_batch {
+        ready_ret!(Ok((Err(format!("delete-objects batch size ({}) exceeds maximum allowed ({max_batch} items)", objs.len())),)));
+      }
       let max = store.data().caller_context.max_payload_bytes();
       let mut cap = ByteCapTracker::new(Some(max));
-      let mut names = Vec::with_capacity(objs.len().min(1024));
+      let mut heap_reservation = store.data().host_heap_budget.empty_reservation();
+      let count = objs.len();
+      if count > 0 {
+        let vec_bytes = count.saturating_mul(std::mem::size_of::<String>());
+        if !heap_reservation.try_grow(vec_bytes) {
+          ready_ret!(Ok((Err(HOST_HEAP_BUDGET_ERR.to_owned()),)));
+        }
+      }
+      let mut names = Vec::with_capacity(count);
       for i in 0..objs.len() {
         let Some(item) = objs.get(&mut store, i) else {
           break;
@@ -852,10 +879,16 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
         if let Err(m) = cap.try_advance(s.len()) {
           ready_ret!(Ok((Err(format!("delete-objects payload exceeds maximum allowed ({m} bytes)")),)));
         }
+        if !heap_reservation.try_grow(s.len()) {
+          ready_ret!(Ok((Err(HOST_HEAP_BUDGET_ERR.to_owned()),)));
+        }
         names.push(s);
       }
       let (cname, bs) = try_blob_async!(try_trap_async!(resolve_container_handle(store.data(), &this)));
-      Box::new(async move { Ok((bs.run_blocking(move |s| s.delete_objects(&cname, &names)).await,)) })
+      Box::new(async move {
+        let _heap_reservation = heap_reservation;
+        Ok((bs.run_blocking(move |s| s.delete_objects(&cname, &names)).await,))
+      })
     })?;
     inst.func_wrap_async("[method]container.has-object", |mut store, (this, obj): (Resource<WasiBlobContainer>, WasmStr)| {
       charge_blob_async!(store, "wasi:blobstore/container@0.2.0-draft.container.has-object");

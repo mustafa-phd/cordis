@@ -160,7 +160,7 @@ fn push_cas_resource(state: &mut WasmStoreState, store_name: String, key: String
 fn resolve_kv_bucket(state: &WasmStoreState, bucket: &Resource<WasiKvBucket>) -> wasmtime::Result<Result<(String, KvStore), KvErr>> {
   Ok(resolve_kv_bucket_ref(state, bucket)?.map(|(s, kv)| (s.to_owned(), kv.clone())))
 }
-fn max_batch_items(state: &WasmStoreState) -> usize {
+pub(super) fn max_batch_items(state: &WasmStoreState) -> usize {
   state.kv_store.as_ref().map_or(crate::stores::DEFAULT_MAX_BATCH_ITEMS, KvStore::max_batch_items)
 }
 fn lift_bounded_kv_str(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, s: &WasmStr, kind: &str) -> wasmtime::Result<Result<String, KvErr>> {
