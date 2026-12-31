@@ -302,10 +302,10 @@ impl WasmStoreState {
   pub(super) fn plugin_name(&self) -> &str {
     self.caller_context.plugin_name().unwrap_or("")
   }
-  pub(super) fn set_active_event_hops(&mut self, h: u8) {
+  pub(super) fn set_active_event_hops(&self, h: u8) {
     self.caller_context.set_active_event_hops(h)
   }
-  pub(super) fn set_reapply(&mut self, reapply: bool) {
+  pub(super) fn set_reapply(&self, reapply: bool) {
     self.caller_context.set_reapply(reapply)
   }
   pub(super) fn reset_host_call_budget(&mut self, fuel_budget: Option<u64>) {
@@ -346,10 +346,10 @@ impl WasmStoreState {
   pub fn inject(&self) -> &Inject {
     &self.inject
   }
-  pub(super) fn flush_stdio(&mut self) {
+  pub(super) fn flush_stdio(&self) {
     let _ = self.flush_stdio_inner(false);
   }
-  pub(super) fn flush_stdio_and_take_stderr_excerpt(&mut self) -> Option<String> {
+  pub(super) fn flush_stdio_and_take_stderr_excerpt(&self) -> Option<String> {
     self.flush_stdio_inner(true)
   }
   #[inline]
@@ -391,7 +391,7 @@ impl WasmStoreState {
   fn lookup_cached_service(&self, service: &str) -> Option<&Arc<WasmRpcService>> {
     self.service_cache.get(service)
   }
-  fn host_subscribe_validated(&mut self, topic: String) -> Result<(), String> {
+  fn host_subscribe_validated(&self, topic: String) -> Result<(), String> {
     let tx = self.event_delivery.ensure_started()?;
     self.resources.subscribe(self.slot_id, &self.root_ctx, topic, tx, self.observer.clone())
   }
@@ -458,7 +458,7 @@ impl WasmStoreState {
       start = next;
     }
   }
-  pub(super) fn take_stdio_and_emit(&mut self) -> (Vec<u8>, Vec<u8>) {
+  pub(super) fn take_stdio_and_emit(&self) -> (Vec<u8>, Vec<u8>) {
     if !self.stdio_enabled || (!self.stdout_stream.is_non_empty() && !self.stderr_stream.is_non_empty()) {
       return (Vec::new(), Vec::new());
     }
@@ -471,7 +471,7 @@ impl WasmStoreState {
     (out, err)
   }
   #[inline]
-  fn flush_stdio_inner(&mut self, take_excerpt: bool) -> Option<String> {
+  fn flush_stdio_inner(&self, take_excerpt: bool) -> Option<String> {
     let (_, err) = self.take_stdio_and_emit();
     (take_excerpt && !err.is_empty() && self.max_stdio_buffer_bytes > 0)
       .then(|| {
@@ -545,7 +545,7 @@ impl WasmStoreState {
     };
     wire.publish_slice(&self.root_ctx, topic, payload, next_hops).inspect_err(|err| self.warn_sink(err))
   }
-  fn host_provide_validated(&mut self, service: String) -> Result<(), String> {
+  fn host_provide_validated(&self, service: String) -> Result<(), String> {
     let Some(handle_slot) = self.caller_context.plugin_handle().cloned() else {
       return Err("cannot provide a service outside a running plugin fiber".into());
     };
@@ -561,19 +561,27 @@ impl WasmStoreState {
     }));
     self.resources.provide(&self.ctx, service, rpc)
   }
-  async fn host_call_future(&mut self, fut: futures_util::future::BoxFuture<'static, Result<Vec<u8>, String>>, service: &str, method: &str) -> Result<Vec<u8>, String> {
+  fn host_call_future(
+    &self, fut: futures_util::future::BoxFuture<'static, Result<Vec<u8>, String>>, service: String, method: String,
+  ) -> impl Future<Output = Result<Vec<u8>, String>> + Send + 'static {
     clear_active_reentrant_call();
     let fiber_id = self.resources.fiber_id();
+    let max_call_duration = self.caller_context.limits.max_call_duration;
+    let max_payload_bytes = self.max_payload_bytes;
     let in_active_call = active_plugin_fiber_depth(fiber_id) > 0;
-    let call_fut = async { if in_active_call { fut.await } else { with_active_plugin_fiber(fiber_id, fut).await } };
-    let response = match self.caller_context.limits.max_call_duration {
-      Some(dur) => tokio::time::timeout(if in_active_call { dur.saturating_add(Duration::from_millis(10)) } else { dur }, call_fut)
-        .await
-        .map_err(|_| format!("rpc call \"{service}.{method}\" timed out after {}ms", dur.as_millis()))??,
-      None => call_fut.await?,
-    };
-    self.check_payload_size(response.len())?;
-    Ok(response)
+    async move {
+      let call_fut = async { if in_active_call { fut.await } else { with_active_plugin_fiber(fiber_id, fut).await } };
+      let response = match max_call_duration {
+        Some(dur) => tokio::time::timeout(if in_active_call { dur.saturating_add(Duration::from_millis(10)) } else { dur }, call_fut)
+          .await
+          .map_err(|_| format!("rpc call \"{service}.{method}\" timed out after {}ms", dur.as_millis()))??,
+        None => call_fut.await?,
+      };
+      if response.len() > max_payload_bytes {
+        return Err(format!("payload size {} exceeds maximum allowed {max_payload_bytes} bytes", response.len()));
+      }
+      Ok(response)
+    }
   }
 }
 #[inline]
@@ -712,7 +720,8 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
         WasmRpcOutput::Future(fut) => fut,
       }
     };
-    Box::new(async move { Ok((store.data_mut().host_call_future(fut, &service_owned, &method_owned).await,)) })
+    let call_fut = store.data().host_call_future(fut, service_owned, method_owned);
+    Box::new(async move { Ok((call_fut.await,)) })
   })?;
   Ok(())
 }

@@ -222,7 +222,7 @@ impl WasiHttpTaskTracker {
   pub(super) fn untrack_resource(&mut self, rep: u32) {
     self.remove_rep_from_maps(rep);
   }
-  fn abort_all(&mut self) {
+  fn abort_all(&self) {
     if let Some((slab, active)) = &self.task_slab
       && active.load(Ordering::Acquire) > 0
     {

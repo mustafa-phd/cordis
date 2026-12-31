@@ -336,11 +336,17 @@ fn scheme_from_str(s: &str) -> Scheme {
 }
 pub(in super::super) type BufferedIncomingRequestHandles = (Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>);
 pub(in super::super) type IncomingRequestHandles = (Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>, StreamingOutparamSlot);
-type IncomingRequestMeta<'a> = (&'a str, Option<String>, Option<&'a str>, Option<String>, Vec<(String, Vec<u8>)>);
+struct IncomingRequestMeta<'a> {
+  method: &'a str,
+  path_with_query: Option<String>,
+  scheme: Option<&'a str>,
+  authority: Option<String>,
+  headers: Vec<(String, Vec<u8>)>,
+}
 fn push_incoming_common(
   state: &mut WasmStoreState, streaming: bool, meta: IncomingRequestMeta<'_>, body: WasiHttpIncomingBody, target: ResponseOutparamTarget,
 ) -> Result<BufferedIncomingRequestHandles, wasmtime::Error> {
-  let (method, path_with_query, scheme, authority, headers) = meta;
+  let IncomingRequestMeta { method, path_with_query, scheme, authority, headers } = meta;
   (state.wasi_http_tasks.streaming_response, state.wasi_http_tasks.buffered_response, state.wasi_http_tasks.chain_depth) = (streaming, None, current_http_chain_depth());
   let budget = state.wasi_http_tasks.budget().clone();
   let incoming = WasiHttpIncomingRequest {
@@ -357,7 +363,7 @@ pub(in super::super) fn push_incoming_request_and_outparam(state: &mut WasmStore
   push_incoming_common(
     state,
     false,
-    (&req.method, req.path_with_query, req.scheme.as_deref(), req.authority, req.headers),
+    IncomingRequestMeta { method: &req.method, path_with_query: req.path_with_query, scheme: req.scheme.as_deref(), authority: req.authority, headers: req.headers },
     WasiHttpIncomingBody { source: Some(IncomingBodySource::Buffered(Bytes::from(req.body))), trailers: None },
     ResponseOutparamTarget::Buffered,
   )
@@ -378,8 +384,13 @@ pub(in super::super) fn push_streaming_incoming_request_and_outparam(
     trailers: req.trailers.map(IncomingTrailers::Receiver),
   };
   let slot = StreamingOutparamSlot::new();
-  let (inc, out) =
-    push_incoming_common(state, true, (&req.method, req.path_with_query, req.scheme.as_deref(), req.authority, req.headers), body, ResponseOutparamTarget::Streaming(slot.clone_handle()))?;
+  let (inc, out) = push_incoming_common(
+    state,
+    true,
+    IncomingRequestMeta { method: &req.method, path_with_query: req.path_with_query, scheme: req.scheme.as_deref(), authority: req.authority, headers: req.headers },
+    body,
+    ResponseOutparamTarget::Streaming(slot.clone_handle()),
+  )?;
   Ok((inc, out, slot))
 }
 impl WasmStoreState {

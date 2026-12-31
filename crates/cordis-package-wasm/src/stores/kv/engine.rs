@@ -302,9 +302,8 @@ impl KvInner {
     Ok((is_new_key, old_bytes, new_bytes))
   }
   pub(super) fn put_into_bucket_in_mem(&self, (store, key): (&str, &str), bucket: &mut StoreBucket, value: Vec<u8>, expires_at: Option<Instant>) -> PutBucketResult {
-    let new_bytes = match key.len().checked_add(value.len()) {
-      Some(b) => b,
-      None => return Err(Err("kv entry byte size overflow".to_owned())),
+    let Some(new_bytes) = key.len().checked_add(value.len()) else {
+      return Err(Err("kv entry byte size overflow".to_owned()));
     };
     if let Some(existing) = bucket.entries.get_mut(key) {
       let old_bytes = key.len().saturating_add(existing.value.len());

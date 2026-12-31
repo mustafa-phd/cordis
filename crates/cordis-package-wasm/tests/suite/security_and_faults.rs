@@ -3,6 +3,7 @@ use crate::common::{
   self, GUEST_LIFTS_AND_EXPORT_WAT, PluginSpec, TempDir, build_plugin, cfg_val, compile_bytes, compile_file, compile_plugin, default_loader, escape_wat_bytes, mem_mod_wat, mount_active, mount_settle,
   opts_envelope, opts_manifest, permissive_loader, sign_bytes, trusted_loader, with_inline_sig, write_sidecar_sig,
 };
+use crate::common_wat::{WAT_CLI_STDERR, WAT_CLI_STDOUT, WAT_IO_ERROR, WAT_STREAMS_OUT_BWF};
 use cordis_core::{Context, ErrorEvent, EventKey, EventOptions, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_integrity::{IntegrityError, ML_DSA_65_SEED_LEN, MlDsa65Keypair, MlDsa65Signature, TrustStore, blake3_hash};
 use cordis_package_sdk::services::ssr::{DEFAULT_MAX_JSON_DEPTH, TemplateValue};
@@ -113,7 +114,7 @@ impl TestLogSink {
 fn build_wasi_stdio_component((mem_pages, bump_start): (usize, usize), data_segments: &str, extra_funcs: &str, apply: &str, on_event: &str, on_call: &str, dispose: &str) -> Vec<u8> {
   let mem_mod = mem_mod_wat(mem_pages, bump_start, "");
   let wat = format!(
-    r#"(component (import "wasi:io/error@0.2.0" (instance $io_err (export "error" (type $error (sub resource))))) (alias export $io_err "error" (type $error_t)) (import "wasi:io/streams@0.2.0" (instance $streams (export "error" (type $err_alias (eq $error_t))) (type $stream_error (variant (case "last-operation-failed" (own $err_alias)) (case "closed"))) (export "stream-error" (type $stream_error_t (eq $stream_error))) (export "output-stream" (type $output_stream (sub resource))) (export "[method]output-stream.blocking-write-and-flush" (func (param "self" (borrow $output_stream)) (param "contents" (list u8)) (result (result (error $stream_error_t))))) )) (alias export $streams "output-stream" (type $out_stream_t)) (import "wasi:cli/stdout@0.2.0" (instance $cli_stdout (export "output-stream" (type $stdout_stream (eq $out_stream_t))) (export "get-stdout" (func (result (own $stdout_stream)))))) (import "wasi:cli/stderr@0.2.0" (instance $cli_stderr (export "output-stream" (type $stderr_stream (eq $out_stream_t))) (export "get-stderr" (func (result (own $stderr_stream)))))) {mem_mod} (alias export $cli_stdout "get-stdout" (func $get_stdout)) (alias export $cli_stderr "get-stderr" (func $get_stderr)) (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $blocking_write)) (core func $core_get_stdout (canon lower (func $get_stdout))) (core func $core_get_stderr (canon lower (func $get_stderr))) (core func $core_blocking_write (canon lower (func $blocking_write) (memory $memory) (realloc $realloc))) (core module $impl_mod (import "env" "memory" (memory {mem_pages})) (import "env" "get_stdout" (func $get_stdout (result i32))) (import "env" "get_stderr" (func $get_stderr (result i32))) (import "env" "blocking_write" (func $blocking_write (param i32 i32 i32 i32))) {data_segments} {extra_funcs} (func (export "apply") (param $cfg_ptr i32) (param $cfg_len i32) (result i32) {apply} (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32) {on_event} (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-call") (param i32 i32 i32 i32) (param $payload_ptr i32) (param $payload_len i32) (result i32) {on_call}) (func (export "dispose") {dispose})) (core instance $impl_inst (instantiate $impl_mod (with "env" (instance (export "memory" (memory $memory)) (export "get_stdout" (func $core_get_stdout)) (export "get_stderr" (func $core_get_stderr)) (export "blocking_write" (func $core_blocking_write)))))) {GUEST_LIFTS_AND_EXPORT_WAT})"#
+    r#"(component {WAT_IO_ERROR} {WAT_STREAMS_OUT_BWF} {WAT_CLI_STDOUT} {WAT_CLI_STDERR} {mem_mod} (alias export $stdout "get-stdout" (func $get_stdout)) (alias export $stderr "get-stderr" (func $get_stderr)) (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $blocking_write)) (core func $core_get_stdout (canon lower (func $get_stdout))) (core func $core_get_stderr (canon lower (func $get_stderr))) (core func $core_blocking_write (canon lower (func $blocking_write) (memory $memory) (realloc $realloc))) (core module $impl_mod (import "env" "memory" (memory {mem_pages})) (import "env" "get_stdout" (func $get_stdout (result i32))) (import "env" "get_stderr" (func $get_stderr (result i32))) (import "env" "blocking_write" (func $blocking_write (param i32 i32 i32 i32))) {data_segments} {extra_funcs} (func (export "apply") (param $cfg_ptr i32) (param $cfg_len i32) (result i32) {apply} (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32) {on_event} (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-call") (param i32 i32 i32 i32) (param $payload_ptr i32) (param $payload_len i32) (result i32) {on_call}) (func (export "dispose") {dispose})) (core instance $impl_inst (instantiate $impl_mod (with "env" (instance (export "memory" (memory $memory)) (export "get_stdout" (func $core_get_stdout)) (export "get_stderr" (func $core_get_stderr)) (export "blocking_write" (func $core_blocking_write)))))) {GUEST_LIFTS_AND_EXPORT_WAT})"#
   );
   wat::parse_str(&wat).expect("valid WASI stdio WAT component")
 }
@@ -1682,10 +1683,9 @@ async fn wasi_stream_and_file_read_clamping_and_blocking_write_zeroes_trap() {
   let mem_mod = mem_mod_wat(4, 65536, "");
   let wat = format!(
     r#"(component
-      (import "wasi:io/error@0.2.0" (instance $io_err (export "error" (type $err (sub resource)))))
-      (alias export $io_err "error" (type $err_t))
+      {WAT_IO_ERROR}
       (import "wasi:io/streams@0.2.0" (instance $streams
-        (export "error" (type $se_err (eq $err_t)))
+        (export "error" (type $se_err (eq $error)))
         (type $se_def (variant (case "last-operation-failed" (own $se_err)) (case "closed")))
         (export "stream-error" (type $stream_err (eq $se_def)))
         (export "input-stream" (type $in_s (sub resource)))
@@ -1695,11 +1695,8 @@ async fn wasi_stream_and_file_read_clamping_and_blocking_write_zeroes_trap() {
         (export "[method]output-stream.blocking-write-zeroes-and-flush" (func (param "self" (borrow $out_s)) (param "len" u64) (result (result (error $stream_err)))))
       ))
       (alias export $streams "input-stream" (type $in_s_t))
-      (alias export $streams "output-stream" (type $out_s_t))
-      (import "wasi:cli/stdout@0.2.0" (instance $stdout
-        (export "output-stream" (type $so (eq $out_s_t)))
-        (export "get-stdout" (func (result (own $so))))
-      ))
+      (alias export $streams "output-stream" (type $out_stream))
+      {WAT_CLI_STDOUT}
       (import "wasi:filesystem/types@0.2.0" (instance $fs_types
         (export "input-stream" (type $fi (eq $in_s_t)))
         (export "descriptor" (type $desc (sub resource)))

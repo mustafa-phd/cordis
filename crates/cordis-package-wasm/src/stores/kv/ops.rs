@@ -412,7 +412,12 @@ impl KvStore {
       return Err(format!("unsupported kv snapshot version {version} (expected {KV_SNAPSHOT_VERSION})"));
     }
     let max_possible_entries = rest.len() / 3;
-    type RawSnapshotEntry<'a> = (&'a str, &'a [u8], Option<u64>, Option<Instant>);
+    struct RawSnapshotEntry<'a> {
+      key: &'a str,
+      val: &'a [u8],
+      ttl_ms: Option<u64>,
+      expires_at: Option<Instant>,
+    }
     enum StagedEntries<'a> {
       Canonical(Vec<StagedSnapshotEntry<'a>>),
       NonCanonical(Vec<RawSnapshotEntry<'a>>),
@@ -473,7 +478,7 @@ impl KvStore {
           if ttl_ms == Some(0) || prev_key.is_some_and(|p| p >= key) {
             ctx.all_canonical = false;
             if let StagedEntries::Canonical(v) = out {
-              out = StagedEntries::NonCanonical(v.into_iter().map(|(k, b, e)| (k, b, None, e)).collect());
+              out = StagedEntries::NonCanonical(v.into_iter().map(|(k, b, e)| RawSnapshotEntry { key: k, val: b, ttl_ms: None, expires_at: e }).collect());
             }
           }
           prev_key = Some(key);
@@ -490,12 +495,9 @@ impl KvStore {
           };
           match &mut out {
             StagedEntries::Canonical(v) => {
-              let entry_bytes = match key.len().checked_add(val.len()) {
-                Some(b) => b,
-                None => {
-                  ctx.err_slot = Some("kv entry byte size overflow".to_owned());
-                  return Err(DeError::custom("kv entry byte size overflow"));
-                }
+              let Some(entry_bytes) = key.len().checked_add(val.len()) else {
+                ctx.err_slot = Some("kv entry byte size overflow".to_owned());
+                return Err(DeError::custom("kv entry byte size overflow"));
               };
               let next_store_bytes = store_bytes.saturating_add(entry_bytes);
               let next_total_keys = ctx.running_total_keys.saturating_add(1);
@@ -504,8 +506,8 @@ impl KvStore {
                 // Transition to NonCanonical so later duplicate or zero-TTL entries in this or
                 // subsequent store blocks can deduplicate/cancel before exact quota enforcement.
                 ctx.all_canonical = false;
-                let mut nc: Vec<RawSnapshotEntry<'de>> = v.drain(..).map(|(k, b, e)| (k, b, None, e)).collect();
-                nc.push((key, val, ttl_ms, exp));
+                let mut nc: Vec<RawSnapshotEntry<'de>> = v.drain(..).map(|(k, b, e)| RawSnapshotEntry { key: k, val: b, ttl_ms: None, expires_at: e }).collect();
+                nc.push(RawSnapshotEntry { key, val, ttl_ms, expires_at: exp });
                 out = StagedEntries::NonCanonical(nc);
               } else {
                 store_bytes = next_store_bytes;
@@ -520,7 +522,7 @@ impl KvStore {
                 ctx.err_slot = Some(format!("kv global key limit exceeded (max {} total keys)", ctx.max_total_keys));
                 return Err(DeError::custom("kv snapshot entries exceed hard decode bound"));
               }
-              v.push((key, val, ttl_ms, exp));
+              v.push(RawSnapshotEntry { key, val, ttl_ms, expires_at: exp });
             }
           }
         }
@@ -627,7 +629,7 @@ impl KvStore {
           .into_iter()
           .map(|(n, raw)| match raw {
             StagedEntries::Canonical(v) => (n, v),
-            StagedEntries::NonCanonical(v) => (n, v.into_iter().map(|(k, b, _, e)| (k, b, e)).collect()),
+            StagedEntries::NonCanonical(v) => (n, v.into_iter().map(|e| (e.key, e.val, e.expires_at)).collect()),
           })
           .collect(),
       )
@@ -646,12 +648,12 @@ impl KvStore {
             }
           }
           StagedEntries::NonCanonical(v) => {
-            for (k, b, ttl, exp) in v {
-              if ttl == Some(0) {
-                bm.remove(k);
+            for entry in v {
+              if entry.ttl_ms == Some(0) {
+                bm.remove(entry.key);
                 continue;
               }
-              bm.insert(k, (b, exp));
+              bm.insert(entry.key, (entry.val, entry.expires_at));
             }
           }
         }

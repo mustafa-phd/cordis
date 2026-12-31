@@ -868,7 +868,7 @@ fn lift_bounded_otel_data_points(
 fn lift_bounded_list<T: ComponentType + Lift + 'static>(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<T>, limit: usize) -> wasmtime::Result<Vec<T>> {
   lift_bounded_map(store, list, limit, |_, item| Ok(item))
 }
-fn lift_bounded_otel_metrics(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, rm: LazyOtelResourceMetrics, remaining_budget: usize) -> wasmtime::Result<Vec<WasmOtelMetricRecord>> {
+fn lift_bounded_otel_metrics(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, rm: &LazyOtelResourceMetrics, remaining_budget: usize) -> wasmtime::Result<Vec<WasmOtelMetricRecord>> {
   let (max_attrs, max_pts, max_str) = {
     let st = store.data();
     (st.max_span_attributes, st.max_metric_data_points, st.max_span_string_bytes)
@@ -1015,7 +1015,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       if remaining == 0 {
         return Ok((Ok(()),));
       }
-      let records = lift_bounded_otel_metrics(&mut store, rm, remaining)?;
+      let records = lift_bounded_otel_metrics(&mut store, &rm, remaining)?;
       let added = u32::try_from(records.len()).unwrap_or(u32::MAX);
       store.data_mut().guest_metrics_emitted = store.data().guest_metrics_emitted.saturating_add(added);
       if let Some(obs) = store.data().observer.as_ref() {

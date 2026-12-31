@@ -1,10 +1,10 @@
 use super::{
-  ACTIVE_HTTP_CHAIN_DEPTH, ErrorCode, HOST_HEAP_BUDGET_ERR, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, Method, Scheme, WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY, WasiHttpHostState,
-  WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest, WasiHttpStreamingIncomingRequest, WasiHttpTrailersReceiver,
+  ACTIVE_HTTP_CHAIN_DEPTH, ErrorCode, HOST_HEAP_BUDGET_ERR, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, Method, ReservedHeaderEntries, Scheme, WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY,
+  WasiHttpHostState, WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest, WasiHttpStreamingIncomingRequest, WasiHttpTrailersReceiver,
   body::{BodyChannel, BodyChannelKind, BudgetedChunk, StreamingBodyInner, body_channel_stream, body_size_err_msg, body_size_error},
   fields::{WasiHttpFields, is_valid_header_value_within_limit, sanitize_inbound_http_headers_trailers, sanitize_inbound_trailers, validate_header_name},
   lift::{map_http_error, map_policy_error},
-  linker::{CollectedResponseHeaders, collect_response_headers},
+  linker::collect_response_headers,
   parse_local_service_host,
   resources::{
     IncomingBodySource, IncomingResponseData, IncomingTrailers, OneShotFuture, ReadyTrailers, WasiHttpFutureIncomingResponse, WasiHttpFutureTrailers, WasiHttpIncomingBody, WasiHttpIncomingResponse,
@@ -220,7 +220,7 @@ struct OutboundDispatchTask {
 }
 async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<IncomingResponseData, ErrorCode> {
   let max_resp_bytes = t.req.max_response_bytes;
-  let make_resp = |status, hdrs: Result<CollectedResponseHeaders, ErrorCode>, stream, cancel_body: Option<ResponseBody>, trailers| match hdrs {
+  let make_resp = |status, hdrs: Result<ReservedHeaderEntries, ErrorCode>, stream, cancel_body: Option<ResponseBody>, trailers| match hdrs {
     Ok((headers, headers_reservation)) => Ok(IncomingResponseData {
       status,
       headers,

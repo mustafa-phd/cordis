@@ -1,5 +1,5 @@
 use super::{
-  ErrorCode, HOST_HEAP_BUDGET_ERR, HeaderError, MAX_HTTP_HEADER_NAME_BYTES, MAX_HTTP_HEADER_VALUE_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES,
+  ErrorCode, HOST_HEAP_BUDGET_ERR, HeaderError, MAX_HTTP_HEADER_NAME_BYTES, MAX_HTTP_HEADER_VALUE_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, ReservedHeaderEntries,
   fields::{FieldsInner, WasiHttpFields, is_valid_authority, is_valid_path_with_query, validate_header_name, validate_header_value},
   lift::{BorrowedErrorCode, BorrowedMethod, BorrowedScheme, WasiHttpStreamError, format_borrowed_error_code},
   resources::{
@@ -8,7 +8,7 @@ use super::{
   },
   wasi,
 };
-use crate::runtime::store::{HostHeapBudget, HostHeapReservation, WasmStoreState, charge_host_call};
+use crate::runtime::store::{HostHeapBudget, WasmStoreState, charge_host_call};
 use wasmtime::component::{Linker, Resource, ResourceType, WasmList, WasmStr};
 
 macro_rules! wasi_http_resources {
@@ -135,9 +135,7 @@ impl WasiHttpProxy {
   }
 }
 
-pub(super) type CollectedResponseHeaders = (Vec<(String, Vec<u8>)>, HostHeapReservation);
-
-pub(super) fn collect_response_headers<'a>(iter: impl IntoIterator<Item = (&'a str, &'a [u8])>, budget: &HostHeapBudget) -> Result<CollectedResponseHeaders, ErrorCode> {
+pub(super) fn collect_response_headers<'a>(iter: impl IntoIterator<Item = (&'a str, &'a [u8])>, budget: &HostHeapBudget) -> Result<ReservedHeaderEntries, ErrorCode> {
   let mut headers_reservation = budget.empty_reservation();
   let mut headers = Vec::new();
   let mut total_header_bytes = 0usize;
@@ -262,7 +260,7 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
     inst.func_wrap("[method]fields.get", |mut store, (self_, name): (Resource<WasiHttpFields>, WasmStr)| {
       charge_http(&mut store, "wasi:http/types.[method]fields.get")?;
       let name_str = name.to_str(&store)?;
-      if name_str.len() > crate::wire::services::http::MAX_HTTP_HEADER_NAME_BYTES {
+      if name_str.len() > MAX_HTTP_HEADER_NAME_BYTES {
         return Ok((Vec::new(),));
       }
       Ok((store.data().wasi_table.get(&self_)?.inner().get(&name_str),))
@@ -270,7 +268,7 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
     inst.func_wrap("[method]fields.has", |mut store, (self_, name): (Resource<WasiHttpFields>, WasmStr)| {
       charge_http(&mut store, "wasi:http/types.[method]fields.has")?;
       let name_str = name.to_str(&store)?;
-      if name_str.len() > crate::wire::services::http::MAX_HTTP_HEADER_NAME_BYTES {
+      if name_str.len() > MAX_HTTP_HEADER_NAME_BYTES {
         return Ok((false,));
       }
       Ok((store.data().wasi_table.get(&self_)?.inner().has(&name_str),))

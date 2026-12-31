@@ -93,7 +93,7 @@ impl WasmPluginLoader {
     if inject.iter().all(|(name, _)| allowed.contains(name)) {
       return inject;
     }
-    inject.iter().filter(|(name, _)| allowed.contains(*name)).fold(Inject::empty(), |out, (name, req)| if req { out.with_name(name) } else { out.optional_name(name) })
+    inject.filter_keys(|name| allowed.contains(name))
   }
   fn build_component(component_name: String, inject: Inject, spec: Arc<ComponentSpec>) -> Component {
     Component::from_executor(Arc::new(move |ctx, raw_config| {
