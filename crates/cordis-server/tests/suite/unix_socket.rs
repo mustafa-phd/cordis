@@ -236,15 +236,36 @@ async fn unix_socket_staging_cleans_up_on_success_stale_takeover_and_failures() 
   assert!(sub_dir.is_dir());
   assert_no_staging_dirs(dir.path());
 
-  // 4. Staged socket path exceeding OS sun_path limit returns a clear error and cleans up staging dir.
+  // 4. Socket path exceeding the 108-byte ambient sun_path limit:
+  // Linux/Android bind/probe via /proc/self/fd/<fd> so long paths succeed; other Unix targets reject with sun_path.
   let deep = dir.join("a".repeat(40)).join("b".repeat(40)).join("c".repeat(40));
   std::fs::create_dir_all(&deep).unwrap();
   let long_sock = deep.join("s.sock");
+  let long_sock_str = long_sock.to_str().unwrap();
   let ctx_long = Context::new();
-  let err = Server::start(&ctx_long, ServerConfig::default().with_unix_socket(long_sock.to_str().unwrap())).await;
-  assert_internal_err(err, "sun_path");
-  assert!(!long_sock.exists());
-  assert_no_staging_dirs(&deep);
+  #[cfg(any(target_os = "linux", target_os = "android"))]
+  {
+    let server = Server::start(&ctx_long, ServerConfig::default().with_unix_socket(long_sock_str)).await.expect("start server on long unix socket path via /proc/self/fd");
+    assert!(long_sock.exists());
+    assert_no_staging_dirs(&deep);
+
+    let ctx_dup = Context::new();
+    let err = Server::start(&ctx_dup, ServerConfig::default().with_unix_socket(long_sock_str)).await;
+    assert_internal_err(err, "already in use");
+    assert_no_staging_dirs(&deep);
+
+    server.close().await;
+    assert!(!long_sock.exists());
+    assert_no_staging_dirs(&deep);
+    dispose(&ctx_long).await;
+  }
+  #[cfg(not(any(target_os = "linux", target_os = "android")))]
+  {
+    let err = Server::start(&ctx_long, ServerConfig::default().with_unix_socket(long_sock_str)).await;
+    assert_internal_err(err, "sun_path");
+    assert!(!long_sock.exists());
+    assert_no_staging_dirs(&deep);
+  }
 }
 
 #[cfg(unix)]
