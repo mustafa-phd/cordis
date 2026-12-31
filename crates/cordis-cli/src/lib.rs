@@ -44,9 +44,11 @@ pub const CANONICAL_WASI_HTTP_WIT_FILES: &[(&str, &str)] = &[
 pub const CANONICAL_WASI_CLOUD_WORLD_WIT: &str = include_str!("../../cordis-package-wasm/wit/wasi-cloud/world.wit");
 pub const CANONICAL_WASI_CLOUD_WIT_FILES: &[(&str, &str)] = &[
   ("world.wit", CANONICAL_WASI_CLOUD_WORLD_WIT),
+  ("deps/blobstore-draft/blobstore.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/blobstore-draft/blobstore.wit")),
   ("deps/clocks/clocks.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/clocks/clocks.wit")),
   ("deps/config-draft/store.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/config-draft/store.wit")),
   ("deps/config-rc1/store.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/config-rc1/store.wit")),
+  ("deps/io/io.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/io/io.wit")),
   ("deps/keyvalue-draft/keyvalue.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/keyvalue-draft/keyvalue.wit")),
   ("deps/keyvalue-draft2/keyvalue.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/keyvalue-draft2/keyvalue.wit")),
   ("deps/logging-draft/logging.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/logging-draft/logging.wit")),
