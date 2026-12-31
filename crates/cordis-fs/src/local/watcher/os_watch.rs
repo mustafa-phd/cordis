@@ -64,13 +64,16 @@ const LINUX_EMIT_FLAGS: ReadFlags = ReadFlags::MOVED_FROM
   .union(ReadFlags::ATTRIB);
 
 #[cfg(target_os = "linux")]
+const MAX_PENDING_RENAMES: usize = 64;
+
+#[cfg(target_os = "linux")]
 fn run_linux_inotify_reader(
   fd: Arc<OwnedFd>, wd_to_path: Arc<ArcSwap<WdMap>>, tx: mpsc::SyncSender<HubMsg>, overflow_flag: Arc<AtomicBool>, overflow_state: Arc<Mutex<OverflowState>>, shutdown: Arc<AtomicBool>,
 ) {
   let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
   let mut reader = inotify::Reader::new(&*fd, &mut buf);
   let mut wd_cache = Cache::new(wd_to_path);
-  let mut pending_rename: Option<(u32, PathBuf)> = None;
+  let mut pending_renames: VecDeque<(u32, PathBuf)> = VecDeque::new();
   while !shutdown.load(Ordering::Acquire) {
     let ev = match reader.next() {
       Ok(ev) => ev,
@@ -116,22 +119,30 @@ fn run_linux_inotify_reader(
     let mut take_path = |more: bool| if more { path.as_ref().cloned() } else { path.take() };
     if rem.contains(ReadFlags::MOVED_FROM) {
       rem.remove(ReadFlags::MOVED_FROM | ReadFlags::MOVED_TO);
-      if let Some(p) = take_path(true) {
-        pending_rename = Some((ev.cookie(), p));
+      let cookie = ev.cookie();
+      if cookie != 0
+        && let Some(p) = take_path(true)
+      {
+        if let Some(pos) = pending_renames.iter().position(|(c, _)| *c == cookie) {
+          pending_renames.remove(pos);
+        } else if pending_renames.len() >= MAX_PENDING_RENAMES {
+          pending_renames.pop_front();
+        }
+        pending_renames.push_back((cookie, p));
       }
       if let Some(p) = take_path(!rem.is_empty()) {
         emit(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(p));
       }
     } else if rem.contains(ReadFlags::MOVED_TO) {
       rem.remove(ReadFlags::MOVED_TO);
-      let paired = pending_rename.as_ref().is_some_and(|(c, _)| *c == ev.cookie()).then(|| pending_rename.take()).flatten();
-      if let Some(p) = take_path(paired.is_some() || !rem.is_empty()) {
+      let cookie = ev.cookie();
+      let paired = (cookie != 0).then(|| pending_renames.iter().position(|(c, _)| *c == cookie).and_then(|pos| pending_renames.remove(pos))).flatten();
+      if let Some((_, from_path)) = paired {
+        if let Some(p) = take_path(!rem.is_empty()) {
+          emit(Event::new(EventKind::Modify(MK::Name(RM::Both))).add_path(from_path).add_path(p));
+        }
+      } else if let Some(p) = take_path(!rem.is_empty()) {
         emit(Event::new(EventKind::Modify(MK::Name(RM::To))).add_path(p));
-      }
-      if let Some((_, from_path)) = paired
-        && let Some(p) = take_path(!rem.is_empty())
-      {
-        emit(Event::new(EventKind::Modify(MK::Name(RM::Both))).add_path(from_path).add_path(p));
       }
     }
     if rem.contains(ReadFlags::MOVE_SELF) {
@@ -500,12 +511,10 @@ impl OsWatchTable {
       let mut changed = false;
       for _ in 0..budget {
         let Some((p, wd)) = self.pending_unwatch.pop_front() else { break };
-        if !self.os_dirs.contains_key(&p) {
+        if !self.os_dirs.contains_key(&p) && self.wd_map.get(&wd).is_some_and(|cur| cur.as_ref() == p.as_path()) {
           let _ = inotify::remove_watch(&*self.fd, wd);
-          if self.wd_map.get(&wd).is_some_and(|cur| cur.as_ref() == p.as_path()) {
-            self.wd_map.remove(&wd);
-            changed = true;
-          }
+          self.wd_map.remove(&wd);
+          changed = true;
         }
       }
       if changed {
@@ -614,8 +623,8 @@ impl OsWatchTable {
     }
     for (p, wd) in keys {
       self.os_dirs.remove(&p);
-      let _ = inotify::remove_watch(&*self.fd, wd);
       if self.wd_map.get(&wd).is_some_and(|cur| cur.as_ref() == p.as_path()) {
+        let _ = inotify::remove_watch(&*self.fd, wd);
         self.wd_map.remove(&wd);
         self.wd_dirty = true;
       }
@@ -745,12 +754,12 @@ impl OsWatchTable {
         }
         #[cfg(target_os = "linux")]
         {
-          if let Some(wd) = self.os_dirs.remove(root) {
+          if let Some(wd) = self.os_dirs.remove(root)
+            && self.wd_map.get(&wd).is_some_and(|cur| cur.as_ref() == root)
+          {
             let _ = inotify::remove_watch(&*self.fd, wd);
-            if self.wd_map.get(&wd).is_some_and(|cur| cur.as_ref() == root) {
-              self.wd_map.remove(&wd);
-              self.publish_wd_map();
-            }
+            self.wd_map.remove(&wd);
+            self.publish_wd_map();
           }
           if recursive {
             self.queue_prune_linux(root);
