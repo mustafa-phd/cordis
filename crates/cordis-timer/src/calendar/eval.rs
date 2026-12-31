@@ -230,30 +230,13 @@ impl ExclusionCalendar {
   /// Computes the next non-excluded fire timestamp from a custom [`crate::Trigger`] (and `<= end_at_ms`)
   /// using bounded skip-jumping and a strict monotonic progress check.
   pub fn next_allowed_trigger_ms(&self, trigger: &CustomTrigger, mut ctx: TriggerContext, min_exclusive_ms: Option<i64>, end_at_ms: Option<i64>) -> Option<i64> {
-    let mut cand = trigger.safe_next_fire_ms(&ctx)?;
-    if let Some(min_ex) = min_exclusive_ms
-      && cand <= min_ex
-    {
-      return None;
-    }
-    let mut seg_cache = new_seg_cache();
-    for _ in 0..=MAX_CALENDAR_SKIP_ITERATIONS {
-      ret_if!(end_at_ms.is_some_and(|e| cand > e), None);
-      match self.exclusion_end_ms_cached(cand, &mut seg_cache) {
-        None => return Some(cand),
-        Some(i64::MAX) => return None,
-        Some(excl_end) if excl_end > cand => {
-          ret_if!(end_at_ms.is_some_and(|e| excl_end > e), None);
-          ctx.last_scheduled_ms = Some(excl_end.saturating_sub(1));
-          ctx.now_ms = ctx.now_ms.max(excl_end);
-          let next = trigger.safe_next_fire_ms(&ctx)?;
-          ret_if!(next <= cand, None);
-          cand = next;
-        }
-        Some(_) => return None,
-      }
-    }
-    None
+    let first = trigger.safe_next_fire_ms(&ctx)?;
+    ret_if!(min_exclusive_ms.is_some_and(|min_ex| first <= min_ex), None);
+    self.skip_excluded_loop(end_at_ms, first, |cand, excl_end| {
+      ctx.last_scheduled_ms = Some(excl_end.saturating_sub(1));
+      ctx.now_ms = ctx.now_ms.max(excl_end);
+      trigger.safe_next_fire_ms(&ctx).filter(|&next| next > cand)
+    })
   }
 
   #[inline]

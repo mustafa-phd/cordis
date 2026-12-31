@@ -98,11 +98,28 @@ pub(in crate::stream) trait WalkMode {
   fn id_prefix(&self) -> &str {
     ""
   }
-  fn on_head<T: TmplSink>(&mut self, v: Vec<Html>, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) -> Option<Vec<Html>> {
-    hoist_or_flatten_head(None, v)
+  fn head_state_mut(&mut self) -> Option<&mut HeadState> {
+    None
   }
-  fn on_root_attrs<T: TmplSink>(&mut self, _is_body: bool, _attrs: Attrs, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {}
-  fn on_island_preload<T: TmplSink>(&mut self, _preload: Html, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {}
+  fn hoist_island_preload(&self) -> bool {
+    false
+  }
+  fn on_head<T: TmplSink>(&mut self, v: Vec<Html>, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) -> Option<Vec<Html>> {
+    hoist_or_flatten_head(self.head_state_mut(), v)
+  }
+  fn on_root_attrs<T: TmplSink>(&mut self, is_body: bool, attrs: Attrs, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {
+    if let Some(hs) = self.head_state_mut() {
+      hs.hoisted.extend([if is_body { Html::BodyAttrs(attrs) } else { Html::HtmlAttrs(attrs) }]);
+    }
+  }
+  fn on_island_preload<T: TmplSink>(&mut self, preload: Html, _out: &mut String, tmpl: &T, budget: &mut WalkBudget, _scanning: bool) {
+    if self.hoist_island_preload()
+      && !is_walk_blocked(tmpl, budget)
+      && let Some(hs) = self.head_state_mut()
+    {
+      hs.hoisted.extend([preload]);
+    }
+  }
   fn seed_raw_context(&mut self, _out: &str, _budget: &mut WalkBudget) {}
   fn mark_dirty_tail(&mut self) {}
   fn on_head_tag(&mut self, _tag: &'static str, _ch: &mut Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> bool {
@@ -138,21 +155,6 @@ pub(in crate::stream) fn hoist_or_flatten_head(head: Option<&mut HeadState>, v: 
 #[inline(always)]
 pub(in crate::stream) fn is_walk_blocked<T: TmplSink>(tmpl: &T, budget: &WalkBudget) -> bool {
   if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() }
-}
-#[inline]
-pub(in crate::stream) fn push_root_attrs_to_head(head: Option<&mut HeadState>, is_body: bool, attrs: Attrs) {
-  if let Some(hs) = head {
-    hs.hoisted.extend([if is_body { Html::BodyAttrs(attrs) } else { Html::HtmlAttrs(attrs) }]);
-  }
-}
-#[inline]
-pub(in crate::stream) fn push_island_preload_to_head<T: TmplSink>(head: Option<&mut HeadState>, hoist: bool, preload: Html, tmpl: &T, budget: &WalkBudget) {
-  if hoist
-    && !is_walk_blocked(tmpl, budget)
-    && let Some(hs) = head
-  {
-    hs.hoisted.extend([preload]);
-  }
 }
 
 #[derive(Default)]
@@ -295,14 +297,11 @@ impl WalkMode for OooWalk<'_, '_, '_> {
   fn id_prefix(&self) -> &str {
     self.id_prefix
   }
-  fn on_head<T: TmplSink>(&mut self, v: Vec<Html>, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) -> Option<Vec<Html>> {
-    hoist_or_flatten_head(self.head.as_deref_mut(), v)
+  fn head_state_mut(&mut self) -> Option<&mut HeadState> {
+    self.head.as_deref_mut()
   }
-  fn on_root_attrs<T: TmplSink>(&mut self, is_body: bool, attrs: Attrs, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {
-    push_root_attrs_to_head(self.head.as_deref_mut(), is_body, attrs);
-  }
-  fn on_island_preload<T: TmplSink>(&mut self, preload: Html, _out: &mut String, tmpl: &T, budget: &mut WalkBudget, _scanning: bool) {
-    push_island_preload_to_head(self.head.as_deref_mut(), self.hoist_island_preload, preload, tmpl, budget);
+  fn hoist_island_preload(&self) -> bool {
+    self.hoist_island_preload
   }
   fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
     if let Some(hs) = self.head.as_deref_mut() {

@@ -371,25 +371,13 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
       (ev, dt, true)
     }
     InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff } => {
-      let out = finish_repeat_locked(
-        sched,
-        shard,
-        &mut lock(&shard.inner),
-        &state,
-        Some(task_fn),
-        &FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen, was_cron_backoff, disposition, mode: Ok((due_deadline, cron_target)) },
-      );
+      let ctx = FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen, was_cron_backoff, disposition, mode: Ok((due_deadline, cron_target)) };
+      let out = finish_repeat_locked(sched, shard, &mut lock(&shard.inner), &state, Some(task_fn), &ctx);
       (out.evicted, out.dropped_task, false)
     }
     InlineRepeatKind::CancelOther { run_gen, resched_gen, was_cron_backoff } => {
-      let out = finish_repeat_locked(
-        sched,
-        shard,
-        &mut lock(&shard.inner),
-        &state,
-        Some(task_fn),
-        &FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen, was_cron_backoff, disposition, mode: Err(run_gen) },
-      );
+      let ctx = FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen, was_cron_backoff, disposition, mode: Err(run_gen) };
+      let out = finish_repeat_locked(sched, shard, &mut lock(&shard.inner), &state, Some(task_fn), &ctx);
       (out.evicted, out.dropped_task, true)
     }
   };

@@ -421,21 +421,12 @@ fn get_or_create_scheduler_for(handle: &RuntimeHandle) -> Arc<Scheduler> {
   cached_scheduler(id).unwrap_or_else(|| {
     let sched = {
       let mut map = lock(&SCHEDULERS);
-      match map.entry(id) {
-        std::collections::hash_map::Entry::Occupied(mut e) => {
-          if e.get().sync.detached.load(Ordering::Acquire) {
-            let s = make_scheduler(handle, id);
-            e.insert(Arc::clone(&s));
-            s
-          } else {
-            Arc::clone(e.get())
-          }
-        }
-        std::collections::hash_map::Entry::Vacant(e) => {
-          let s = make_scheduler(handle, id);
-          e.insert(Arc::clone(&s));
-          s
-        }
+      if let Some(s) = map.get(&id).filter(|s| !s.sync.detached.load(Ordering::Acquire)) {
+        Arc::clone(s)
+      } else {
+        let s = make_scheduler(handle, id);
+        map.insert(id, Arc::clone(&s));
+        s
       }
     };
     let _ = CACHED_SCHED.try_with(|cell| *cell.borrow_mut() = Some((id, Arc::downgrade(&sched))));
@@ -819,25 +810,17 @@ impl Scheduler {
   /// Idle prune without holding global `SCHEDULERS` across per-runtime locks.
   /// Per-scheduler lock order: `Scheduler::by_name[0..SHARD_COUNT]` -> `Scheduler::fiber_meta[0..SHARD_COUNT]` -> `Shard::inner[0..SHARD_COUNT]`.
   fn prune_if_idle_impl(self: &Arc<Self>, expected_gen: Option<u64>, try_only: bool) -> bool {
+    fn acquire<T>(m: &Mutex<T>, try_only: bool) -> Option<std::sync::MutexGuard<'_, T>> {
+      if try_only { try_lock(m) } else { Some(lock(m)) }
+    }
     let stale = || self.is_busy() || expected_gen.is_some_and(|g| self.sync.activity_gen.load(Ordering::Acquire) != g);
     ret_if!(stale(), false);
-    let mut by_names = Vec::with_capacity(SHARD_COUNT);
-    for bn in &self.sync.by_name {
-      let Some(g) = (if try_only { try_lock(bn) } else { Some(lock(bn)) }) else { return false };
-      by_names.push(g);
-    }
-    let mut fiber_metas = Vec::with_capacity(SHARD_COUNT);
-    for fm in &self.sync.fiber_meta {
-      let Some(g) = (if try_only { try_lock(fm) } else { Some(lock(fm)) }) else { return false };
-      fiber_metas.push(g);
-    }
+    let Some(mut by_names) = self.sync.by_name.iter().map(|m| acquire(m, try_only)).collect::<Option<Vec<_>>>() else { return false };
+    let Some(mut fiber_metas) = self.sync.fiber_meta.iter().map(|m| acquire(m, try_only)).collect::<Option<Vec<_>>>() else { return false };
     ret_if!(stale(), false);
-    let mut guards = Vec::with_capacity(SHARD_COUNT);
-    for shard in &self.shards {
-      let Some(inner) = (if try_only { try_lock(&shard.inner) } else { Some(lock(&shard.inner)) }) else { return false };
-      ret_if!(inner.detached || inner.driver_gen.is_some() || inner.live_count != 0, false);
-      guards.push(inner);
-    }
+    let Some(mut guards) = self.shards.iter().map(|s| acquire(&s.inner, try_only).filter(|i| !i.detached && i.driver_gen.is_none() && i.live_count == 0)).collect::<Option<Vec<_>>>() else {
+      return false;
+    };
     ret_if!(stale(), false);
     let mut dropped_metas = Vec::new();
     for fm in &mut fiber_metas {

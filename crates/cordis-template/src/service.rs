@@ -500,12 +500,6 @@ impl TemplateService {
     .map_err(|_| TemplateError::Render("template render task failed".into()))?
   }
   #[cfg(not(target_arch = "wasm32"))]
-  async fn render_async_buffered<G>(
-    scope: &Scoped<Self>, target: BufferedTarget<'_>, hooks: AsyncHooks, deadline: RenderDeadline<'_>, enter_blocking: impl FnOnce() -> G + Send + 'static,
-  ) -> Result<(Blake3Hash, String, RenderOptions), TemplateError> {
-    Self::drive_async_buffered(scope, target, hooks, deadline, enter_blocking).await
-  }
-  #[cfg(not(target_arch = "wasm32"))]
   async fn drive_async_buffered<G>(
     scope: &Scoped<Self>, target: BufferedTarget<'_>, hooks: AsyncHooks, dl: RenderDeadline<'_>, enter_blocking: impl FnOnce() -> G + Send + 'static,
   ) -> Result<(Blake3Hash, String, RenderOptions), TemplateError> {

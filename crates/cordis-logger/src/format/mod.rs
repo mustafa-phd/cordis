@@ -128,19 +128,14 @@ pub enum JsonLevelFormat {
   Uppercase,
 }
 
-const RESERVED_JSON_KEY_ERRS: [(&str, &str); 11] = [
-  ("span_name", "json format key collides with reserved metadata key `span_name`"),
-  ("spans", "json format key collides with reserved metadata key `spans`"),
-  ("trace_id", "json format key collides with reserved metadata key `trace_id`"),
-  ("span_id", "json format key collides with reserved metadata key `span_id`"),
-  ("parent_span_id", "json format key collides with reserved metadata key `parent_span_id`"),
-  ("trace_flags", "json format key collides with reserved metadata key `trace_flags`"),
-  ("tracestate", "json format key collides with reserved metadata key `tracestate`"),
-  ("code.file.path", "json format key collides with reserved metadata key `code.file.path`"),
-  ("code.line.number", "json format key collides with reserved metadata key `code.line.number`"),
-  ("thread.id", "json format key collides with reserved metadata key `thread.id`"),
-  ("thread.name", "json format key collides with reserved metadata key `thread.name`"),
-];
+macro_rules! reserved_json_keys {
+  ($($k:literal),* $(,)?) => {
+    [$(($k, concat!("json format key collides with reserved metadata key `", $k, "`"))),*]
+  };
+}
+
+const RESERVED_JSON_KEY_ERRS: [(&str, &str); 11] =
+  reserved_json_keys!("span_name", "spans", "trace_id", "span_id", "parent_span_id", "trace_flags", "tracestate", "code.file.path", "code.line.number", "thread.id", "thread.name",);
 
 const fn const_str_eq(a: &str, b: &str) -> bool {
   let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -157,31 +152,27 @@ const fn const_str_eq(a: &str, b: &str) -> bool {
   true
 }
 
+macro_rules! dup_key_table {
+  ($($a:literal),+ $(,)?) => { dup_key_table!(@rows [$($a),+] [$($a),+]) };
+  (@rows [$($a:literal),+] $b:tt) => { [$(dup_key_table!(@row $a $b)),+] };
+  (@row $a:literal [$($b:literal),+]) => { [$(concat!("duplicate json format key: `", $a, "` and `", $b, "`")),+] };
+}
+
+const DUP_JSON_KEY_ERRS: [[&str; 7]; 7] = dup_key_table!("sn_key", "timestamp_key", "name_key", "type_key", "level_key", "args_key", "bindings_key");
+
 const fn dup_json_key_err(i: usize, j: usize) -> &'static str {
-  match (i, j) {
-    (0, 1) => "duplicate json format key: `sn_key` and `timestamp_key`",
-    (0, 2) => "duplicate json format key: `sn_key` and `name_key`",
-    (0, 3) => "duplicate json format key: `sn_key` and `type_key`",
-    (0, 4) => "duplicate json format key: `sn_key` and `level_key`",
-    (0, 5) => "duplicate json format key: `sn_key` and `args_key`",
-    (0, 6) => "duplicate json format key: `sn_key` and `bindings_key`",
-    (1, 2) => "duplicate json format key: `timestamp_key` and `name_key`",
-    (1, 3) => "duplicate json format key: `timestamp_key` and `type_key`",
-    (1, 4) => "duplicate json format key: `timestamp_key` and `level_key`",
-    (1, 5) => "duplicate json format key: `timestamp_key` and `args_key`",
-    (1, 6) => "duplicate json format key: `timestamp_key` and `bindings_key`",
-    (2, 3) => "duplicate json format key: `name_key` and `type_key`",
-    (2, 4) => "duplicate json format key: `name_key` and `level_key`",
-    (2, 5) => "duplicate json format key: `name_key` and `args_key`",
-    (2, 6) => "duplicate json format key: `name_key` and `bindings_key`",
-    (3, 4) => "duplicate json format key: `type_key` and `level_key`",
-    (3, 5) => "duplicate json format key: `type_key` and `args_key`",
-    (3, 6) => "duplicate json format key: `type_key` and `bindings_key`",
-    (4, 5) => "duplicate json format key: `level_key` and `args_key`",
-    (4, 6) => "duplicate json format key: `level_key` and `bindings_key`",
-    (5, 6) => "duplicate json format key: `args_key` and `bindings_key`",
-    _ => "duplicate json format key",
-  }
+  if i < j && j < 7 { DUP_JSON_KEY_ERRS[i][j] } else { "duplicate json format key" }
+}
+
+macro_rules! const_setters {
+  ($($fn_name:ident ($field:ident : $ty:ty)),* $(,)?) => {
+    $(
+      pub const fn $fn_name(mut self, $field: $ty) -> Self {
+        self.$field = $field;
+        self
+      }
+    )*
+  };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -205,38 +196,16 @@ impl JsonFormatOptions {
     Self { sn_key: "sn", timestamp_key: "ts", name_key: "name", type_key: "type", level_key: "level", args_key: "args", bindings_key: Some("bindings"), level_format: JsonLevelFormat::Numeric };
   pub const GCP: Self =
     Self { sn_key: "sn", timestamp_key: "timestamp", name_key: "name", type_key: "", level_key: "severity", args_key: "message", bindings_key: None, level_format: JsonLevelFormat::Uppercase };
-  pub const fn with_sn_key(mut self, key: &'static str) -> Self {
-    self.sn_key = key;
-    self
-  }
-  pub const fn with_timestamp_key(mut self, key: &'static str) -> Self {
-    self.timestamp_key = key;
-    self
-  }
-  pub const fn with_name_key(mut self, key: &'static str) -> Self {
-    self.name_key = key;
-    self
-  }
-  pub const fn with_type_key(mut self, key: &'static str) -> Self {
-    self.type_key = key;
-    self
-  }
-  pub const fn with_level_key(mut self, key: &'static str) -> Self {
-    self.level_key = key;
-    self
-  }
-  pub const fn with_args_key(mut self, key: &'static str) -> Self {
-    self.args_key = key;
-    self
-  }
-  pub const fn with_bindings_key(mut self, key: Option<&'static str>) -> Self {
-    self.bindings_key = key;
-    self
-  }
-  pub const fn with_level_format(mut self, level_format: JsonLevelFormat) -> Self {
-    self.level_format = level_format;
-    self
-  }
+  const_setters!(
+    with_sn_key(sn_key: &'static str),
+    with_timestamp_key(timestamp_key: &'static str),
+    with_name_key(name_key: &'static str),
+    with_type_key(type_key: &'static str),
+    with_level_key(level_key: &'static str),
+    with_args_key(args_key: &'static str),
+    with_bindings_key(bindings_key: Option<&'static str>),
+    with_level_format(level_format: JsonLevelFormat),
+  );
   pub const fn validate(&self) -> Result<(), &'static str> {
     let keys = [
       self.sn_key,
@@ -324,26 +293,7 @@ impl FormatOptions {
       json: cfg.json,
     }
   }
-  pub const fn with_file(mut self, file: bool) -> Self {
-    self.file = file;
-    self
-  }
-  pub const fn with_line_number(mut self, line_number: bool) -> Self {
-    self.line_number = line_number;
-    self
-  }
-  pub const fn with_thread_ids(mut self, thread_ids: bool) -> Self {
-    self.thread_ids = thread_ids;
-    self
-  }
-  pub const fn with_thread_names(mut self, thread_names: bool) -> Self {
-    self.thread_names = thread_names;
-    self
-  }
-  pub const fn with_json_options(mut self, json: JsonFormatOptions) -> Self {
-    self.json = json;
-    self
-  }
+  const_setters!(with_file(file: bool), with_line_number(line_number: bool), with_thread_ids(thread_ids: bool), with_thread_names(thread_names: bool), with_json_options(json: JsonFormatOptions),);
 }
 
 pub struct EncodeScratch {

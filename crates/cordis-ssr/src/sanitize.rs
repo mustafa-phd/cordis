@@ -248,37 +248,31 @@ fn check_css_special(b: &[u8], pos: usize) -> CssFastStep {
 pub fn is_safe_css(css: &str) -> bool {
   let b = css.as_bytes();
   let mut i = 0usize;
-  'fast: while i < b.len() {
-    let (chunks, rem) = b[i..].as_chunks::<8>();
-    for chunk in chunks {
-      let mut m = swar_css_mask(u64::from_le_bytes(*chunk));
-      while m != 0 {
-        let pos = i + first_mask_offset(m);
-        m &= m - 1;
-        match check_css_special(b, pos) {
-          CssFastStep::Continue => {}
-          CssFastStep::Jump(next) => {
-            i = next;
-            continue 'fast;
-          }
-          CssFastStep::Reject => return false,
-          CssFastStep::Fallback => return is_safe_css_slow(b),
-        }
-      }
-      i += 8;
-    }
-    for j in 0..rem.len() {
-      match check_css_special(b, i + j) {
+  macro_rules! step_css {
+    ($pos:expr, $lbl:lifetime) => {
+      match check_css_special(b, $pos) {
         CssFastStep::Continue => {}
-        CssFastStep::Jump(next) => {
-          i = next;
-          continue 'fast;
-        }
         CssFastStep::Reject => return false,
         CssFastStep::Fallback => return is_safe_css_slow(b),
+        CssFastStep::Jump(next) => {
+          i = next;
+          continue $lbl;
+        }
       }
+    };
+  }
+  'fast: while i + 8 <= b.len() {
+    let mut m = swar_css_mask(u64::from_ne_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]));
+    while m != 0 {
+      let off = first_mask_offset(m);
+      step_css!(i + off, 'fast);
+      m &= !(0x80u64 << (off * 8));
     }
-    return true;
+    i += 8;
+  }
+  'tail: while i < b.len() {
+    step_css!(i, 'tail);
+    i += 1;
   }
   true
 }
