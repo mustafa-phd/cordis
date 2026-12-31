@@ -28,7 +28,7 @@ impl KvStore {
       }
       Arc::clone(bucket)
     };
-    let (rk, rb) = {
+    let (rk, rb, res) = {
       let wguard = if self.inner.has_backends.load(Ordering::Acquire) {
         match bucket.write_mu.try_lock() {
           Ok(guard) => Some(guard),
@@ -40,20 +40,20 @@ impl KvStore {
       };
       let can_purge = !self.inner.has_backends.load(Ordering::Acquire) || wguard.is_some();
       let mut g = write(&bucket.data);
-      let purged = if can_purge && !g.expiry_heap.is_empty() {
+      let (rk, rb) = if can_purge && !g.expiry_heap.is_empty() {
         let cur = *now.get_or_insert_with(|| self.inner.now());
         g.purge_expired(cur)
       } else {
         (0, 0)
       };
-      let _ = g.ensure_sorted_keys();
       drop(wguard);
-      purged
+      let _ = g.ensure_sorted_keys();
+      let sorted = g.sorted_keys.as_deref().unwrap_or(&[]);
+      let res = self.scan_sorted_keys(&g, sorted, &mut now, query);
+      (rk, rb, res)
     };
     self.inner.apply_purged(rk, rb);
-    let g = read(&bucket.data);
-    let sorted = g.sorted_keys.as_deref().unwrap_or(&[]);
-    self.scan_sorted_keys(&g, sorted, &mut now, query)
+    res
   }
   fn scan_sorted_keys(&self, g: &StoreBucket, sorted: &[Arc<str>], now: &mut Option<Instant>, query: KeyScanQuery<'_>) -> Result<KvListKeysPageResponse, String> {
     let KeyScanQuery { prefix, cursor, limit, max_bytes, paginated } = query;

@@ -666,3 +666,93 @@ async fn timer_fixed_delay_repeating_and_named_interval_lifecycle() {
     decode_postcard(&timer_rpc.call_with_context(&host, "cancel_named", encode_postcard(&NamedTimerRequest { name: "heartbeat".into() }).unwrap()).await.unwrap()).unwrap();
   assert!(cancel_named.cancelled);
 }
+
+#[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
+#[test]
+fn kv_list_keys_and_page_never_miss_anchor_under_concurrent_writes() {
+  use cordis_package_wasm::KvStore;
+  use std::sync::Barrier;
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use std::time::Duration;
+
+  let kv = KvStore::new();
+  let store = "concurrent_scan";
+  kv.set(store.into(), "00_anchor".into(), b"keep".to_vec(), None).unwrap();
+  kv.set(store.into(), "zz_anchor".into(), b"keep".to_vec(), None).unwrap();
+  for i in 0..32u32 {
+    kv.set(store.into(), format!("k:{i:04}"), b"init".to_vec(), None).unwrap();
+  }
+
+  let writers = 2usize;
+  let readers = 2usize;
+  let start = Arc::new(Barrier::new(writers + readers));
+  let done = Arc::new(AtomicBool::new(false));
+  let mut handles = Vec::with_capacity(writers + readers);
+
+  for w in 0..writers {
+    let (kv, start, done) = (kv.clone(), Arc::clone(&start), Arc::clone(&done));
+    handles.push(std::thread::spawn(move || {
+      start.wait();
+      let mut iter = 0u32;
+      while !done.load(Ordering::Relaxed) {
+        let key = format!("k:{w}:{:04}", iter % 64);
+        kv.set(store.into(), key.clone(), b"v".to_vec(), None).unwrap();
+        let _ = kv.delete(store, &key);
+        iter = iter.wrapping_add(1);
+      }
+    }));
+  }
+
+  for _ in 0..readers {
+    let (kv, start) = (kv.clone(), Arc::clone(&start));
+    handles.push(std::thread::spawn(move || {
+      start.wait();
+      for i in 0..400u32 {
+        let keys = kv.list_keys(store, None);
+        assert!(keys.iter().any(|k| k == "00_anchor"), "list_keys missed 00_anchor on iter {i}: {keys:?}");
+        assert!(keys.iter().any(|k| k == "zz_anchor"), "list_keys missed zz_anchor on iter {i}: {keys:?}");
+
+        let bounded = kv.list_keys_bounded(store, None, 64 * 1024).unwrap();
+        assert!(bounded.iter().any(|k| k == "00_anchor"), "list_keys_bounded missed 00_anchor on iter {i}: {bounded:?}");
+        assert!(bounded.iter().any(|k| k == "zz_anchor"), "list_keys_bounded missed zz_anchor on iter {i}: {bounded:?}");
+
+        let single_page = kv.list_keys_page(store, None, None, None, 64 * 1024).unwrap();
+        assert!(single_page.keys.iter().any(|k| k == "00_anchor"), "list_keys_page missed 00_anchor on iter {i}: {:?}", single_page.keys);
+        assert!(single_page.keys.iter().any(|k| k == "zz_anchor"), "list_keys_page missed zz_anchor on iter {i}: {:?}", single_page.keys);
+
+        let mut paged_keys = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+          let page = kv.list_keys_page(store, None, cursor.as_deref(), Some(8), 64 * 1024).unwrap();
+          paged_keys.extend(page.keys);
+          cursor = page.next_cursor;
+          if cursor.is_none() {
+            break;
+          }
+        }
+        assert!(paged_keys.iter().any(|k| k == "00_anchor"), "paginated list_keys_page missed 00_anchor on iter {i}: {paged_keys:?}");
+        assert!(paged_keys.iter().any(|k| k == "zz_anchor"), "paginated list_keys_page missed zz_anchor on iter {i}: {paged_keys:?}");
+      }
+    }));
+  }
+
+  for handle in handles.drain(writers..) {
+    handle.join().unwrap();
+  }
+  done.store(true, Ordering::Release);
+  for handle in handles {
+    handle.join().unwrap();
+  }
+
+  // Verify apply_purged still runs when scan_sorted_keys returns Err after purging expired keys.
+  let purge_kv = KvStore::new();
+  let live_key = "live_key_exceeding_ten_bytes";
+  purge_kv.set("purge_err".into(), "exp".into(), b"12345".to_vec(), Some(10)).unwrap();
+  purge_kv.set("purge_err".into(), live_key.into(), b"ok".to_vec(), None).unwrap();
+  purge_kv.advance_clock(Duration::from_millis(50));
+  let err = purge_kv.list_keys_bounded("purge_err", None, 10).expect_err("bounded scan must fail on tight max_bytes");
+  assert!(err.contains("exceeds maximum allowed"), "unexpected error: {err}");
+  assert_eq!(purge_kv.expiry_heap_len(), 0);
+  assert_eq!(purge_kv.total_keys(), 1);
+  assert_eq!(purge_kv.total_bytes(), live_key.len() + 2);
+}
