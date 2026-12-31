@@ -278,6 +278,22 @@ fn content_disposition_rfc6266_rfc5987_and_injection_rejection() {
   let non_ascii_only = ContentDisposition::attachment_filename("日本語").expect("non-ascii only");
   assert!(non_ascii_only.to_header_value().starts_with("attachment; filename=\"download\"; filename*=UTF-8''"));
 
+  // Non-ASCII filenames with path separators must sanitize '/' and '\' to '_' in both filename= and filename*=
+  let leading_slash_unicode = ContentDisposition::attachment_filename("/日本語").expect("leading slash unicode");
+  let val = leading_slash_unicode.to_header_value();
+  assert!(val.contains("filename*=UTF-8''_%E6%97%A5%E6%9C%AC%E8%AA%9E"), "got {val}");
+  assert!(!val.contains("%2F") && !val.contains("%5C"), "path separator leaked in {val}");
+
+  let leading_backslash_unicode = ContentDisposition::attachment_filename("\\日本語").expect("leading backslash unicode");
+  let val = leading_backslash_unicode.to_header_value();
+  assert!(val.contains("filename*=UTF-8''_%E6%97%A5%E6%9C%AC%E8%AA%9E"), "got {val}");
+  assert!(!val.contains("%2F") && !val.contains("%5C"), "path separator leaked in {val}");
+
+  let traversal_unicode = ContentDisposition::attachment_filename("../dir/résumé\\file 1.pdf").expect("traversal unicode");
+  let val = traversal_unicode.to_header_value();
+  assert_eq!(val, "attachment; filename=\".._dir_r_sum__file 1.pdf\"; filename*=UTF-8''.._dir_r%C3%A9sum%C3%A9_file%201.pdf");
+  assert!(!val.contains("%2F") && !val.contains("%5C"), "path separator leaked in {val}");
+
   // Control characters, CRLF, NUL, DEL, and empty filenames must be rejected
   for bad in ["", "bad\r\nX-Injected: 1", "bad\nfile", "bad\0file", "bad\x7ffile"] {
     match ContentDisposition::attachment_filename(bad) {
@@ -1043,6 +1059,79 @@ async fn rtl_forwarded_headers_resist_leftmost_spoofing_and_handle_rfc7239() {
   assert_eq!(untrusted.client_ip(), Some(untrusted_peer));
   assert_eq!(untrusted.scheme(), "http");
   assert_eq!(untrusted.host(), Some("real.example"));
+}
+
+#[cfg(feature = "forwarded")]
+#[test]
+fn rfc7239_forwarded_quote_aware_commas_semicolons_escapes_and_unclosed_quotes() {
+  use cordis_server::forwarded::TrustProxyConfig;
+  use std::net::{IpAddr, Ipv4Addr};
+
+  let proxy_peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+  let client_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+  let tp_hops1 = TrustProxyConfig::Hops(1);
+  let tp_ranges = TrustProxyConfig::Ranges(vec!["10.0.0.0/8".into()]);
+
+  // 1. Quoted commas, quoted semicolons, and embedded key=value pairs inside quoted-string must not split hops or params
+  for tp in [tp_hops1.clone(), tp_ranges.clone()] {
+    let req = Request::get("/inspect")
+      .with_remote_ip(proxy_peer)
+      .with_trust_proxy(tp.clone())
+      .with_header("host", "fallback.local")
+      .with_header("forwarded", "by=\"edge,1;for=1.2.3.4;proto=http;host=evil.example\";for=\"198.51.100.42\";proto=https;host=\"app.example:8443\"");
+    assert_eq!(req.client_ip(), Some(client_ip), "tp={tp:?}");
+    assert_eq!(req.scheme(), "https", "tp={tp:?}");
+    assert_eq!(req.host(), Some("app.example:8443"), "tp={tp:?}");
+  }
+
+  // 2. Escaped quotes (\") inside a quoted-string do not terminate the quoted-string prematurely
+  let escaped_quote = Request::get("/inspect")
+    .with_remote_ip(proxy_peer)
+    .with_trust_proxy(tp_ranges.clone())
+    .with_header("host", "fallback.local")
+    .with_header("forwarded", "note=\"a\\\"b,for=9.9.9.9;proto=http\";for=198.51.100.42;proto=https;host=\"secure.example\"");
+  assert_eq!(escaped_quote.client_ip(), Some(client_ip));
+  assert_eq!(escaped_quote.scheme(), "https");
+  assert_eq!(escaped_quote.host(), Some("secure.example"));
+
+  // 3. Escaped backslash immediately before closing quote (\\") closes the quoted-string cleanly
+  let escaped_backslash = Request::get("/inspect")
+    .with_remote_ip(proxy_peer)
+    .with_trust_proxy(tp_ranges.clone())
+    .with_header("host", "fallback.local")
+    .with_header("forwarded", "by=\"proxy\\\\\";for=198.51.100.42;proto=\"http\\s\";host=\"edge.example\"");
+  assert_eq!(escaped_backslash.client_ip(), Some(client_ip));
+  assert_eq!(escaped_backslash.scheme(), "https");
+  assert_eq!(escaped_backslash.host(), Some("edge.example"));
+
+  // 4. Multi-hop chain where the earlier hop has quoted commas/semicolons
+  let multi_quoted = Request::get("/inspect")
+    .with_remote_ip(proxy_peer)
+    .with_trust_proxy(tp_ranges.clone())
+    .with_header("host", "fallback.local")
+    .with_header("forwarded", "for=198.51.100.42;note=\"x,y;for=5.5.5.5\";proto=https;host=\"public.example\", by=\"gw,2\";for=10.0.0.2;proto=http;host=\"internal.local\"");
+  assert_eq!(multi_quoted.client_ip(), Some(client_ip));
+  assert_eq!(multi_quoted.ips(), vec![client_ip, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))]);
+  assert_eq!(multi_quoted.scheme(), "https");
+  assert_eq!(multi_quoted.host(), Some("public.example"));
+
+  // 5. Unclosed quotes fail closed without panicking and stop right-to-left traversal
+  for malformed in ["for=\"198.51.100.42;proto=https;host=evil.example", "for=198.51.100.42;by=\"unclosed", "for=198.51.100.42, for=\"unclosed"] {
+    let req = Request::get("/inspect").with_remote_ip(proxy_peer).with_trust_proxy(tp_ranges.clone()).with_header("host", "fallback.local").with_header("forwarded", malformed);
+    assert_eq!(req.client_ip(), Some(proxy_peer), "malformed={malformed:?}");
+    assert_eq!(req.scheme(), "http", "malformed={malformed:?}");
+    assert_eq!(req.host(), Some("fallback.local"), "malformed={malformed:?}");
+  }
+
+  // Trailing characters after a closing quote reject that parameter value cleanly
+  let trailing = Request::get("/inspect")
+    .with_remote_ip(proxy_peer)
+    .with_trust_proxy(tp_ranges)
+    .with_header("host", "fallback.local")
+    .with_header("forwarded", "for=\"198.51.100.42\"trailing;host=\"evil.example\"trailing;proto=\"https\"trailing");
+  assert_eq!(trailing.client_ip(), Some(proxy_peer));
+  assert_eq!(trailing.scheme(), "http");
+  assert_eq!(trailing.host(), Some("fallback.local"));
 }
 
 #[cfg(all(feature = "forwarded", feature = "rate-limit"))]

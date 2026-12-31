@@ -127,6 +127,51 @@ fn server_config_schema_matches_serde_and_rejects_invalid_and_phantom_fields() {
       assert!(err.to_string().contains(expected_msg));
     }
   }
+
+  #[cfg(feature = "forwarded")]
+  {
+    for (label, val) in [
+      ("snake none", ConfigValue::String("none".into())),
+      ("pascal None", ConfigValue::String("None".into())),
+      ("snake all", cfg_obj(vec![("all", ConfigValue::Bool(true))])),
+      ("pascal All", cfg_obj(vec![("All", ConfigValue::Bool(false))])),
+      ("snake hops", cfg_obj(vec![("hops", ConfigValue::Int(2))])),
+      ("pascal Hops", cfg_obj(vec![("Hops", ConfigValue::Int(0))])),
+      ("snake ranges", cfg_obj(vec![("ranges", ConfigValue::Array(vec![ConfigValue::String("loopback".into()), ConfigValue::String("10.0.0.0/8".into())]))])),
+      ("pascal Ranges", cfg_obj(vec![("Ranges", ConfigValue::Array(vec![ConfigValue::String("uniquelocal".into())]))])),
+    ] {
+      let cv = cfg_obj(vec![("trust_proxy", val)]);
+      assert!(schema.validate(&cv).is_ok(), "trust_proxy valid case {label}");
+    }
+    for (label, val) in [
+      ("unknown string", ConfigValue::String("all".into())),
+      ("negative hops", cfg_obj(vec![("hops", ConfigValue::Int(-1))])),
+      ("extra key in hops", cfg_obj(vec![("hops", ConfigValue::Int(1)), ("extra", ConfigValue::Bool(true))])),
+      ("non-string range", cfg_obj(vec![("ranges", ConfigValue::Array(vec![ConfigValue::Int(123)]))])),
+      ("non-bool all", cfg_obj(vec![("all", ConfigValue::String("true".into()))])),
+    ] {
+      let cv = cfg_obj(vec![("trust_proxy", val)]);
+      assert!(schema.validate(&cv).is_err(), "trust_proxy invalid case {label}");
+    }
+    #[cfg(feature = "json")]
+    {
+      use cordis_server::forwarded::TrustProxyConfig;
+      crate::common_cfg_val::define_json_helpers!();
+      for tp in [TrustProxyConfig::None, TrustProxyConfig::All(true), TrustProxyConfig::All(false), TrustProxyConfig::Hops(3), TrustProxyConfig::Ranges(vec!["loopback".into()])] {
+        let cfg = ServerConfig { trust_proxy: tp.clone(), ..ServerConfig::default() };
+        let cv = json_to_cv(&serde_json::to_value(&cfg).unwrap());
+        assert!(schema.validate(&cv).is_ok(), "serde trust_proxy {tp:?}");
+        assert_eq!(serde_json::from_value::<ServerConfig>(cv_to_json(&cv)).unwrap().trust_proxy, tp);
+      }
+    }
+  }
+  #[cfg(not(feature = "forwarded"))]
+  {
+    let err = schema.validate(&cfg_obj(vec![("trust_proxy", ConfigValue::String("none".into()))])).expect_err("trust_proxy must be rejected when forwarded feature is disabled");
+    let rendered = err.to_string();
+    assert!(err.path.contains("trust_proxy") || rendered.contains("trust_proxy"), "{rendered:?}");
+    assert!(rendered.to_ascii_lowercase().contains("unknown"), "{rendered:?}");
+  }
 }
 
 #[test]

@@ -92,7 +92,9 @@ impl ContentDisposition {
     if !is_ascii {
       out.push_str("; filename*=UTF-8''");
       for &b in name.as_bytes() {
-        if is_rfc5987_attr_char(b) {
+        if matches!(b, b'/' | b'\\') {
+          out.push('_');
+        } else if is_rfc5987_attr_char(b) {
           out.push(b as char);
         } else {
           out.push('%');
