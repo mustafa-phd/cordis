@@ -3,6 +3,61 @@ macro_rules! ready_ret {
     return Box::new(std::future::ready($val))
   };
 }
+#[cfg(feature = "wasi-cloud")]
+macro_rules! try_trap_async {
+  ($e:expr) => {
+    match $e {
+      Ok(v) => v,
+      Err(err) => ready_ret!(Err(err.into())),
+    }
+  };
+}
+#[cfg(feature = "wasi-cloud")]
+macro_rules! try_res_async {
+  ($e:expr) => {
+    match $e {
+      Ok(v) => v,
+      Err(err) => ready_ret!(Ok((Err(err.into()),))),
+    }
+  };
+}
+#[cfg(feature = "wasi-cloud")]
+macro_rules! try_res_sync {
+  ($e:expr) => {
+    match $e {
+      Ok(v) => v,
+      Err(err) => return Ok((Err(err.into()),)),
+    }
+  };
+}
+#[cfg(feature = "wasi-cloud")]
+macro_rules! charge_trap {
+  ($store:expr, $metric:expr) => {
+    if let Err(err) = charge_host_call(&mut $store, $metric)? {
+      return Err(wasmtime::Error::msg(err));
+    }
+  };
+}
+#[cfg(feature = "wasi-cloud")]
+macro_rules! charge_sync {
+  ($store:expr, $metric:expr $(, $map:expr)?) => {
+    if let Err(err) = charge_host_call(&mut $store, $metric)? {
+      return Ok((Err(charge_sync!(@map err $(, $map)?)),));
+    }
+  };
+  (@map $err:expr) => { $err };
+  (@map $err:expr, $map:expr) => { ($map)($err) };
+}
+#[cfg(feature = "wasi-cloud")]
+macro_rules! charge_async {
+  ($store:expr, $metric:expr $(, $map:expr)?) => {
+    match charge_host_call(&mut $store, $metric) {
+      Ok(Ok(())) => {}
+      Ok(Err(err)) => ready_ret!(Ok((Err(charge_sync!(@map err $(, $map)?)),))),
+      Err(trap) => ready_ret!(Err(trap)),
+    }
+  };
+}
 mod capability;
 mod engine;
 mod handle;

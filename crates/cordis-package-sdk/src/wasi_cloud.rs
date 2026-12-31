@@ -17,21 +17,36 @@ macro_rules! impl_err {
   };
 }
 macro_rules! impl_wasi_methods {
-  ($ty:ty; $($fn:ident($($sig:tt)*) -> $ret:ty { $wasm:expr $(; native: $native:expr)? })*) => {
+  ($ty:ty; $($fn:ident($($sig:tt)*) $(-> $ret:ty)? { $wasm:expr $(; native: $native:expr)? })*) => {
     #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-    impl $ty { $(pub fn $fn($($sig)*) -> $ret { $wasm })* }
+    impl $ty { $(pub fn $fn($($sig)*) $(-> $ret)? { $wasm })* }
     #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-    impl $ty { $(#[allow(unused_variables)] pub fn $fn($($sig)*) -> $ret { impl_wasi_methods!(@nat $($native)?) })* }
+    impl $ty { $(#[allow(unused_variables)] pub fn $fn($($sig)*) $(-> $ret)? { impl_wasi_methods!(@nat $($native)?) })* }
   };
   (@nat) => { Err(unsup()) };
   (@nat $native:expr) => { $native };
 }
+macro_rules! impl_wasi_fns {
+  ($($fn:ident($($sig:tt)*) $(-> $ret:ty)? { $wasm:expr $(; native: $native:expr)? })*) => { $(
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    pub fn $fn($($sig)*) $(-> $ret)? { $wasm }
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    #[allow(unused_variables)]
+    pub fn $fn($($sig)*) $(-> $ret)? { impl_wasi_methods!(@nat $($native)?) }
+  )* };
+}
 macro_rules! impl_named_debug {
-  ($($ty:ty => $name:literal, $field:ident;)*) => {
+  ($($ty:ty => $name:literal $(, $field:ident)?;)*) => {
     $(impl fmt::Debug for $ty {
-      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct($name).field(stringify!($field), &self.$field).finish() }
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct($name);
+        $(s.field(stringify!($field), &self.$field);)?
+        impl_named_debug!(@finish s $(, $field)?)
+      }
     })*
   };
+  (@finish $s:ident) => { $s.finish_non_exhaustive() };
+  (@finish $s:ident, $field:ident) => { $s.finish() };
 }
 /// WASI key-value (`wasi:keyvalue/{store,atomics,batch}@0.2.0-draft2`) wrapper.
 pub mod kv {
@@ -205,15 +220,10 @@ pub mod config {
   fn unsup() -> ConfigError {
     ConfigError::Other(String::from("wasi:config requires wasm32 with the `wasi-cloud` feature"))
   }
-  macro_rules! cfg_fns {
-    ($($fn:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => { $(
-      #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-      pub fn $fn($($arg: $ty),*) -> Result<$ret, ConfigError> { wit_cfg::$fn($($arg),*).map_err(map_err) }
-      #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-      pub fn $fn($(_: $ty),*) -> Result<$ret, ConfigError> { Err(unsup()) }
-    )* };
+  impl_wasi_fns! {
+    get(key: &str) -> Result<Option<String>, ConfigError> { wit_cfg::get(key).map_err(map_err) }
+    get_all() -> Result<Vec<(String, String)>, ConfigError> { wit_cfg::get_all().map_err(map_err) }
   }
-  cfg_fns! { get(key: &str) -> Option<String>; get_all() -> Vec<(String, String)>; }
   pub fn get_or(key: &str, default: &str) -> Result<String, ConfigError> {
     Ok(get(key)?.unwrap_or_else(|| String::from(default)))
   }
@@ -549,26 +559,11 @@ pub mod tracing {
       }
     }
   }
-  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  pub fn outer_span_context() -> SpanContext {
-    wit_conv::from_wit_ctx(wit::wasi::otel::tracing::outer_span_context())
+  impl_wasi_fns! {
+    outer_span_context() -> SpanContext { wit_conv::from_wit_ctx(wit::wasi::otel::tracing::outer_span_context()); native: SpanContext::default() }
+    on_start(context: &SpanContext) { wit::wasi::otel::tracing::on_start(&wit_conv::to_wit_ctx(context)); native: () }
+    on_end(span_data: &SpanData) { wit::wasi::otel::tracing::on_end(&wit_conv::to_wit_span_data(span_data)); native: () }
   }
-  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-  pub fn outer_span_context() -> SpanContext {
-    SpanContext::default()
-  }
-  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  pub fn on_start(context: &SpanContext) {
-    wit::wasi::otel::tracing::on_start(&wit_conv::to_wit_ctx(context));
-  }
-  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-  pub fn on_start(_context: &SpanContext) {}
-  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  pub fn on_end(span_data: &SpanData) {
-    wit::wasi::otel::tracing::on_end(&wit_conv::to_wit_span_data(span_data));
-  }
-  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-  pub fn on_end(_span_data: &SpanData) {}
   /// Creates a child [`SpanData`] correlated with the active host [`outer_span_context`].
   pub fn child_span(name: impl Into<String>, span_id: impl Into<String>) -> SpanData {
     let outer = outer_span_context();
@@ -791,13 +786,8 @@ pub mod metrics {
       }
     }
   }
-  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  pub fn export(rm: &ResourceMetrics) -> Result<(), String> {
-    super::wit::wasi::otel::metrics::export(&wit_conv::to_wit_rm(rm))
-  }
-  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-  pub fn export(_rm: &ResourceMetrics) -> Result<(), String> {
-    Ok(())
+  impl_wasi_fns! {
+    export(rm: &ResourceMetrics) -> Result<(), String> { super::wit::wasi::otel::metrics::export(&wit_conv::to_wit_rm(rm)); native: Ok(()) }
   }
 }
 
@@ -839,24 +829,25 @@ pub mod logs {
       self
     }
   }
-  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  pub fn on_emit(record: &OtelLogRecord) {
-    use super::{otel_wit, wit::wasi::otel::logs as wit_l};
-    let wit_rec = wit_l::LogRecord {
-      timestamp: record.timestamp.map(otel_wit::to_dt),
-      observed_timestamp: record.observed_timestamp.map(otel_wit::to_dt),
-      severity_text: record.severity_text.clone(),
-      severity_number: record.severity_number,
-      body: record.body.clone(),
-      attributes: record.attributes.as_ref().map(|a| a.iter().map(otel_wit::to_kv).collect()),
-      event_name: record.event_name.clone(),
-      resource: record.resource.as_ref().map(otel_wit::to_resource),
-      instrumentation_scope: record.instrumentation_scope.as_ref().map(otel_wit::to_scope),
-    };
-    wit_l::on_emit(&wit_rec);
+  impl_wasi_fns! {
+    on_emit(record: &OtelLogRecord) {
+      {
+        use super::{otel_wit, wit::wasi::otel::logs as wit_l};
+        let wit_rec = wit_l::LogRecord {
+          timestamp: record.timestamp.map(otel_wit::to_dt),
+          observed_timestamp: record.observed_timestamp.map(otel_wit::to_dt),
+          severity_text: record.severity_text.clone(),
+          severity_number: record.severity_number,
+          body: record.body.clone(),
+          attributes: record.attributes.as_ref().map(|a| a.iter().map(otel_wit::to_kv).collect()),
+          event_name: record.event_name.clone(),
+          resource: record.resource.as_ref().map(otel_wit::to_resource),
+          instrumentation_scope: record.instrumentation_scope.as_ref().map(otel_wit::to_scope),
+        };
+        wit_l::on_emit(&wit_rec);
+      }; native: ()
+    }
   }
-  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-  pub fn on_emit(_record: &OtelLogRecord) {}
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
@@ -974,24 +965,13 @@ pub mod blobstore {
     closed: bool,
   }
 
-  impl_named_debug! { Container => "Container", name; IncomingValue => "IncomingValue", size; IncomingValueStream => "IncomingValueStream", size; }
-
-  impl fmt::Debug for ObjectNameStream {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.debug_struct("ObjectNameStream").finish_non_exhaustive()
-    }
-  }
-
-  impl fmt::Debug for OutgoingValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.debug_struct("OutgoingValue").finish_non_exhaustive()
-    }
-  }
-
-  impl fmt::Debug for OutgoingValueWriter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.debug_struct("OutgoingValueWriter").finish_non_exhaustive()
-    }
+  impl_named_debug! {
+    Container => "Container", name;
+    IncomingValue => "IncomingValue", size;
+    IncomingValueStream => "IncomingValueStream", size;
+    ObjectNameStream => "ObjectNameStream";
+    OutgoingValue => "OutgoingValue";
+    OutgoingValueWriter => "OutgoingValueWriter";
   }
 
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
@@ -1197,6 +1177,13 @@ pub mod blobstore {
       Self { sink: None, closed: true }
     }
     #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    fn handle_stream_err(&mut self, err: wit_streams::StreamError) -> BlobError {
+      if matches!(err, wit_streams::StreamError::Closed) {
+        self.stream = None;
+      }
+      map_stream_err(err)
+    }
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
     fn write_single_chunk(&mut self, buf: &[u8]) -> Result<usize, BlobError> {
       if self.stream.is_none() {
         return Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR)));
@@ -1210,12 +1197,7 @@ pub mod blobstore {
         };
         let avail = match stream.check_write() {
           Ok(n) => usize::try_from(n).unwrap_or(usize::MAX),
-          Err(err) => {
-            if matches!(err, wit_streams::StreamError::Closed) {
-              self.stream = None;
-            }
-            return Err(map_stream_err(err));
-          }
+          Err(err) => return Err(self.handle_stream_err(err)),
         };
         if avail == 0 {
           stream.subscribe().block();
@@ -1223,10 +1205,7 @@ pub mod blobstore {
         }
         let n = avail.min(WASI_BLOB_CHUNK_BYTES).min(buf.len());
         if let Err(err) = stream.write(&buf[..n]) {
-          if matches!(err, wit_streams::StreamError::Closed) {
-            self.stream = None;
-          }
-          return Err(map_stream_err(err));
+          return Err(self.handle_stream_err(err));
         }
         return Ok(n);
       }
@@ -1253,42 +1232,35 @@ pub mod blobstore {
       }
       self.flush()
     }
-    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-    pub fn flush(&mut self) -> Result<(), BlobError> {
-      let Some(stream) = self.stream.as_ref() else {
-        return Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR)));
-      };
-      if let Err(err) = stream.blocking_flush() {
-        if matches!(err, wit_streams::StreamError::Closed) {
-          self.stream = None;
+  }
+
+  impl_wasi_methods! { OutgoingValueWriter;
+    flush(&mut self) -> Result<(), BlobError> {
+      {
+        let Some(stream) = self.stream.as_ref() else {
+          return Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR)));
+        };
+        if let Err(err) = stream.blocking_flush() {
+          return Err(self.handle_stream_err(err));
         }
-        return Err(map_stream_err(err));
-      }
-      Ok(())
+        Ok(())
+      }; native: if self.closed || self.sink.is_none() { Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR))) } else { Ok(()) }
     }
-    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-    pub fn flush(&mut self) -> Result<(), BlobError> {
-      if self.closed || self.sink.is_none() {
-        return Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR)));
+    finish(mut self) -> Result<(), BlobError> {
+      {
+        drop(self.stream.take());
+        match self.value.take() {
+          Some(handle) => wit_ty::OutgoingValue::finish(handle).map_err(BlobError::Store),
+          None => Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR))),
+        }
+      }; native: {
+        if self.closed || self.sink.is_none() {
+          return Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR)));
+        }
+        self.closed = true;
+        self.sink = None;
+        Ok(())
       }
-      Ok(())
-    }
-    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-    pub fn finish(mut self) -> Result<(), BlobError> {
-      drop(self.stream.take());
-      match self.value.take() {
-        Some(handle) => wit_ty::OutgoingValue::finish(handle).map_err(BlobError::Store),
-        None => Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR))),
-      }
-    }
-    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-    pub fn finish(mut self) -> Result<(), BlobError> {
-      if self.closed || self.sink.is_none() {
-        return Err(BlobError::Stream(String::from(OUTGOING_STREAM_CLOSED_ERR)));
-      }
-      self.closed = true;
-      self.sink = None;
-      Ok(())
     }
   }
 
@@ -1320,56 +1292,17 @@ pub mod blobstore {
   }
 
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  pub fn create_container(name: &str) -> Result<Container, BlobError> {
-    Container::create(name)
+  fn to_wit_id(id: &ObjectId) -> wit_ty::ObjectId {
+    wit_ty::ObjectId { container: id.container.clone(), object: id.object.clone() }
   }
-  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-  pub fn create_container(_name: &str) -> Result<Container, BlobError> {
-    Err(unsup())
-  }
-  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  pub fn get_container(name: &str) -> Result<Container, BlobError> {
-    Container::get(name)
-  }
-  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-  pub fn get_container(_name: &str) -> Result<Container, BlobError> {
-    Err(unsup())
-  }
-  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  pub fn delete_container(name: &str) -> Result<(), BlobError> {
-    wit_bs::delete_container(name).map_err(BlobError::Store)
-  }
-  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-  pub fn delete_container(_name: &str) -> Result<(), BlobError> {
-    Err(unsup())
-  }
-  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  pub fn container_exists(name: &str) -> Result<bool, BlobError> {
-    wit_bs::container_exists(name).map_err(BlobError::Store)
-  }
-  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-  pub fn container_exists(_name: &str) -> Result<bool, BlobError> {
-    Err(unsup())
-  }
-  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  pub fn copy_object(src: &ObjectId, dest: &ObjectId) -> Result<(), BlobError> {
-    let s = wit_ty::ObjectId { container: src.container.clone(), object: src.object.clone() };
-    let d = wit_ty::ObjectId { container: dest.container.clone(), object: dest.object.clone() };
-    wit_bs::copy_object(&s, &d).map_err(BlobError::Store)
-  }
-  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-  pub fn copy_object(_src: &ObjectId, _dest: &ObjectId) -> Result<(), BlobError> {
-    Err(unsup())
-  }
-  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  pub fn move_object(src: &ObjectId, dest: &ObjectId) -> Result<(), BlobError> {
-    let s = wit_ty::ObjectId { container: src.container.clone(), object: src.object.clone() };
-    let d = wit_ty::ObjectId { container: dest.container.clone(), object: dest.object.clone() };
-    wit_bs::move_object(&s, &d).map_err(BlobError::Store)
-  }
-  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-  pub fn move_object(_src: &ObjectId, _dest: &ObjectId) -> Result<(), BlobError> {
-    Err(unsup())
+
+  impl_wasi_fns! {
+    create_container(name: &str) -> Result<Container, BlobError> { Container::create(name) }
+    get_container(name: &str) -> Result<Container, BlobError> { Container::get(name) }
+    delete_container(name: &str) -> Result<(), BlobError> { wit_bs::delete_container(name).map_err(BlobError::Store) }
+    container_exists(name: &str) -> Result<bool, BlobError> { wit_bs::container_exists(name).map_err(BlobError::Store) }
+    copy_object(src: &ObjectId, dest: &ObjectId) -> Result<(), BlobError> { wit_bs::copy_object(&to_wit_id(src), &to_wit_id(dest)).map_err(BlobError::Store) }
+    move_object(src: &ObjectId, dest: &ObjectId) -> Result<(), BlobError> { wit_bs::move_object(&to_wit_id(src), &to_wit_id(dest)).map_err(BlobError::Store) }
   }
 }
 /// WASI messaging (`wasi:messaging/{types,producer,request-reply}@0.2.0-draft`) wrapper.
@@ -1465,78 +1398,18 @@ pub mod messaging {
     }
   }
 
-  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  impl Message {
-    pub fn new(data: &[u8]) -> Self {
-      Self { handle: wit_ty::Message::new(data) }
-    }
-    pub fn topic(&self) -> Option<String> {
-      self.handle.topic()
-    }
-    pub fn content_type(&self) -> Option<String> {
-      self.handle.content_type()
-    }
-    pub fn set_content_type(&mut self, content_type: &str) {
-      self.handle.set_content_type(content_type);
-    }
-    pub fn metadata(&self) -> Option<Vec<(String, String)>> {
-      self.handle.metadata()
-    }
-    pub fn set_metadata(&mut self, meta: &[(String, String)]) {
-      self.handle.set_metadata(meta);
-    }
-    pub fn add_metadata(&mut self, key: &str, value: &str) {
-      self.handle.add_metadata(key, value);
-    }
-    pub fn remove_metadata(&mut self, key: &str) {
-      self.handle.remove_metadata(key);
-    }
-    pub fn data(&self) -> Vec<u8> {
-      self.handle.data()
-    }
-    pub fn set_data(&mut self, data: &[u8]) {
-      self.handle.set_data(data);
-    }
-    pub fn reply(self, message: Message) -> Result<(), MessagingError> {
-      wit_rr::reply(self.handle, message.handle).map_err(map_err)
-    }
-  }
-
-  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-  impl Message {
-    pub fn new(data: &[u8]) -> Self {
-      Self { topic: None, content_type: None, metadata: Vec::new(), data: data.to_vec() }
-    }
-    pub fn topic(&self) -> Option<String> {
-      self.topic.clone()
-    }
-    pub fn content_type(&self) -> Option<String> {
-      self.content_type.clone()
-    }
-    pub fn set_content_type(&mut self, content_type: &str) {
-      self.content_type = Some(String::from(content_type));
-    }
-    pub fn metadata(&self) -> Option<Vec<(String, String)>> {
-      (!self.metadata.is_empty()).then(|| self.metadata.clone())
-    }
-    pub fn set_metadata(&mut self, meta: &[(String, String)]) {
-      self.metadata = meta.to_vec();
-    }
-    pub fn add_metadata(&mut self, key: &str, value: &str) {
-      self.metadata.push((String::from(key), String::from(value)));
-    }
-    pub fn remove_metadata(&mut self, key: &str) {
-      self.metadata.retain(|(k, _)| k != key);
-    }
-    pub fn data(&self) -> Vec<u8> {
-      self.data.clone()
-    }
-    pub fn set_data(&mut self, data: &[u8]) {
-      self.data = data.to_vec();
-    }
-    pub fn reply(self, _message: Message) -> Result<(), MessagingError> {
-      Err(unsup())
-    }
+  impl_wasi_methods! { Message;
+    new(data: &[u8]) -> Self { Self { handle: wit_ty::Message::new(data) }; native: Self { topic: None, content_type: None, metadata: Vec::new(), data: data.to_vec() } }
+    topic(&self) -> Option<String> { self.handle.topic(); native: self.topic.clone() }
+    content_type(&self) -> Option<String> { self.handle.content_type(); native: self.content_type.clone() }
+    set_content_type(&mut self, content_type: &str) { self.handle.set_content_type(content_type); native: self.content_type = Some(String::from(content_type)) }
+    metadata(&self) -> Option<Vec<(String, String)>> { self.handle.metadata(); native: (!self.metadata.is_empty()).then(|| self.metadata.clone()) }
+    set_metadata(&mut self, meta: &[(String, String)]) { self.handle.set_metadata(meta); native: self.metadata = meta.to_vec() }
+    add_metadata(&mut self, key: &str, value: &str) { self.handle.add_metadata(key, value); native: self.metadata.push((String::from(key), String::from(value))) }
+    remove_metadata(&mut self, key: &str) { self.handle.remove_metadata(key); native: self.metadata.retain(|(k, _)| k != key) }
+    data(&self) -> Vec<u8> { self.handle.data(); native: self.data.clone() }
+    set_data(&mut self, data: &[u8]) { self.handle.set_data(data); native: self.data = data.to_vec() }
+    reply(self, message: Message) -> Result<(), MessagingError> { wit_rr::reply(self.handle, message.handle).map_err(map_err) }
   }
 
   impl Message {

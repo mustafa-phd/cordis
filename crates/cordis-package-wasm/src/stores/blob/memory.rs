@@ -1,4 +1,7 @@
-use super::{BlobBackend, BlobContainerMetadata, BlobObjectId, BlobObjectMetadata, BlobQuotaConfig, BlobReadStream, BlobWriteStream, now_unix_secs, resolve_inclusive_range};
+use super::{
+  BlobBackend, BlobContainerMetadata, BlobObjectId, BlobObjectMetadata, BlobQuotaConfig, BlobReadStream, BlobWriteStream, QuotaTotals, check_in_flight_quotas, check_move_dest_quotas,
+  check_object_size, check_put_quotas, now_unix_secs, resolve_inclusive_range,
+};
 use cordis_core::lock::{read, write};
 use cordis_integrity::fxhash::FxHashMap;
 use std::sync::{Arc, RwLock};
@@ -24,7 +27,16 @@ struct MemoryState {
   in_flight_streams: usize,
 }
 
+impl MemoryContainer {
+  fn totals(&self) -> QuotaTotals {
+    QuotaTotals { bytes: self.bytes, in_flight_bytes: self.in_flight_bytes, objects: self.objects.len() }
+  }
+}
+
 impl MemoryState {
+  fn totals(&self) -> QuotaTotals {
+    QuotaTotals { bytes: self.total_bytes, in_flight_bytes: self.total_in_flight_bytes, objects: self.total_objects }
+  }
   fn container(&self, name: &str) -> Result<&MemoryContainer, String> {
     self.containers.get(name).ok_or_else(|| format!("blob container \"{name}\" does not exist"))
   }
@@ -32,48 +44,14 @@ impl MemoryState {
     self.containers.get_mut(name).ok_or_else(|| format!("blob container \"{name}\" does not exist"))
   }
   fn check_put_quotas(&self, quotas: &BlobQuotaConfig, container: &str, object: &str, new_len: u64) -> Result<(), String> {
-    if new_len > quotas.max_object_bytes {
-      return Err(format!("blob object \"{object}\" ({new_len} bytes) exceeds max_object_bytes ({})", quotas.max_object_bytes));
-    }
     let c = self.container(container)?;
-    let (old_len, is_new) = match c.objects.get(object) {
-      Some(existing) => (existing.data.len() as u64, false),
-      None => (0, true),
-    };
-    if is_new {
-      if c.objects.len() >= quotas.max_objects_per_container {
-        return Err(format!("blob container \"{container}\" object quota ({}) exceeded", quotas.max_objects_per_container));
-      }
-      if self.total_objects >= quotas.max_total_objects {
-        return Err(format!("blob store total object quota ({}) exceeded", quotas.max_total_objects));
-      }
-    }
-    let next_c_bytes = c.bytes.saturating_sub(old_len).checked_add(c.in_flight_bytes).and_then(|v| v.checked_add(new_len)).ok_or_else(|| "blob container byte quota overflow".to_owned())?;
-    if next_c_bytes > quotas.max_container_bytes {
-      return Err(format!("blob container \"{container}\" byte quota ({} bytes) exceeded", quotas.max_container_bytes));
-    }
-    let next_total_bytes =
-      self.total_bytes.saturating_sub(old_len).checked_add(self.total_in_flight_bytes).and_then(|v| v.checked_add(new_len)).ok_or_else(|| "blob store total byte quota overflow".to_owned())?;
-    if next_total_bytes > quotas.max_total_bytes {
-      return Err(format!("blob store total byte quota ({} bytes) exceeded", quotas.max_total_bytes));
-    }
-    Ok(())
+    let existing = c.objects.get(object).map(|existing| existing.data.len() as u64);
+    check_put_quotas(quotas, container, object, c.totals(), self.totals(), existing, new_len)
   }
   fn reserve_in_flight(&mut self, quotas: &BlobQuotaConfig, container: &str, object: &str, next_len: u64, delta: u64) -> Result<(), String> {
-    if next_len > quotas.max_object_bytes {
-      return Err(format!("blob object \"{object}\" ({next_len} bytes) exceeds max_object_bytes ({})", quotas.max_object_bytes));
-    }
     let c = self.container(container)?;
-    let old_len = c.objects.get(object).map_or(0, |existing| existing.data.len() as u64);
-    let next_c_bytes = c.bytes.saturating_sub(old_len).checked_add(c.in_flight_bytes).and_then(|v| v.checked_add(delta)).ok_or_else(|| "blob container byte quota overflow".to_owned())?;
-    if next_c_bytes > quotas.max_container_bytes {
-      return Err(format!("blob container \"{container}\" byte quota ({} bytes) exceeded", quotas.max_container_bytes));
-    }
-    let next_total_bytes =
-      self.total_bytes.saturating_sub(old_len).checked_add(self.total_in_flight_bytes).and_then(|v| v.checked_add(delta)).ok_or_else(|| "blob store total byte quota overflow".to_owned())?;
-    if next_total_bytes > quotas.max_total_bytes {
-      return Err(format!("blob store total byte quota ({} bytes) exceeded", quotas.max_total_bytes));
-    }
+    let existing = c.objects.get(object).map(|existing| existing.data.len() as u64);
+    check_in_flight_quotas(quotas, container, object, c.totals(), self.totals(), existing, next_len, delta)?;
     if let Some(c) = self.containers.get_mut(container) {
       c.in_flight_bytes = c.in_flight_bytes.saturating_add(delta);
     }
@@ -329,24 +307,12 @@ impl BlobBackend for MemoryBlobBackend {
       let c = s.container(&src.container)?;
       c.objects.get(&src.object).ok_or_else(|| format!("blob object \"{}/{}\" does not exist", src.container, src.object))?.data.len() as u64
     };
-    if src_len > self.quotas.max_object_bytes {
-      return Err(format!("blob object \"{}\" ({src_len} bytes) exceeds max_object_bytes ({})", dest.object, self.quotas.max_object_bytes));
-    }
+    check_object_size(&self.quotas, &dest.object, src_len)?;
     let same_container = src.container == dest.container;
     if !same_container {
       let dest_c = s.container(&dest.container)?;
-      let (dest_old_len, dest_is_new) = match dest_c.objects.get(&dest.object) {
-        Some(existing) => (existing.data.len() as u64, false),
-        None => (0, true),
-      };
-      if dest_is_new && dest_c.objects.len() >= self.quotas.max_objects_per_container {
-        return Err(format!("blob container \"{}\" object quota ({}) exceeded", dest.container, self.quotas.max_objects_per_container));
-      }
-      let next_dest_bytes =
-        dest_c.bytes.saturating_sub(dest_old_len).checked_add(dest_c.in_flight_bytes).and_then(|v| v.checked_add(src_len)).ok_or_else(|| "blob container byte quota overflow".to_owned())?;
-      if next_dest_bytes > self.quotas.max_container_bytes {
-        return Err(format!("blob container \"{}\" byte quota ({} bytes) exceeded", dest.container, self.quotas.max_container_bytes));
-      }
+      let dest_existing = dest_c.objects.get(&dest.object).map(|existing| existing.data.len() as u64);
+      check_move_dest_quotas(&self.quotas, &dest.container, dest_c.totals(), dest_existing, src_len)?;
     }
     let Some(obj) = s.container_mut(&src.container)?.objects.remove(&src.object) else {
       return Err(format!("blob object \"{}/{}\" does not exist", src.container, src.object));

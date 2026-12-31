@@ -209,6 +209,80 @@ pub(crate) fn resolve_inclusive_range(size: u64, start: u64, end: u64) -> Result
   Ok((start, eff_end - start + 1))
 }
 
+pub(super) struct QuotaTotals {
+  pub(super) bytes: u64,
+  pub(super) in_flight_bytes: u64,
+  pub(super) objects: usize,
+}
+
+pub(super) fn check_object_size(quotas: &BlobQuotaConfig, object: &str, len: u64) -> Result<(), String> {
+  if len > quotas.max_object_bytes {
+    return Err(format!("blob object \"{object}\" ({len} bytes) exceeds max_object_bytes ({})", quotas.max_object_bytes));
+  }
+  Ok(())
+}
+
+fn check_byte_limit(bytes: u64, in_flight: u64, old_len: u64, add: u64, max: u64, overflow_msg: &str, exceeded_msg: impl FnOnce() -> String) -> Result<(), String> {
+  let next = bytes.saturating_sub(old_len).checked_add(in_flight).and_then(|v| v.checked_add(add)).ok_or_else(|| overflow_msg.to_owned())?;
+  if next > max { Err(exceeded_msg()) } else { Ok(()) }
+}
+
+pub(super) fn check_put_quotas(quotas: &BlobQuotaConfig, container: &str, object: &str, c: QuotaTotals, total: QuotaTotals, existing_len: Option<u64>, new_len: u64) -> Result<(), String> {
+  check_object_size(quotas, object, new_len)?;
+  let old_len = match existing_len {
+    Some(len) => len,
+    None => {
+      if c.objects >= quotas.max_objects_per_container {
+        return Err(format!("blob container \"{container}\" object quota ({}) exceeded", quotas.max_objects_per_container));
+      }
+      if total.objects >= quotas.max_total_objects {
+        return Err(format!("blob store total object quota ({}) exceeded", quotas.max_total_objects));
+      }
+      0
+    }
+  };
+  check_byte_limit(c.bytes, c.in_flight_bytes, old_len, new_len, quotas.max_container_bytes, "blob container byte quota overflow", || {
+    format!("blob container \"{container}\" byte quota ({} bytes) exceeded", quotas.max_container_bytes)
+  })?;
+  check_byte_limit(total.bytes, total.in_flight_bytes, old_len, new_len, quotas.max_total_bytes, "blob store total byte quota overflow", || {
+    format!("blob store total byte quota ({} bytes) exceeded", quotas.max_total_bytes)
+  })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_in_flight_quotas(
+  quotas: &BlobQuotaConfig, container: &str, object: &str, c: QuotaTotals, total: QuotaTotals, existing_len: Option<u64>, next_len: u64, delta: u64,
+) -> Result<(), String> {
+  check_object_size(quotas, object, next_len)?;
+  let old_len = existing_len.unwrap_or(0);
+  check_byte_limit(c.bytes, c.in_flight_bytes, old_len, delta, quotas.max_container_bytes, "blob container byte quota overflow", || {
+    format!("blob container \"{container}\" byte quota ({} bytes) exceeded", quotas.max_container_bytes)
+  })?;
+  check_byte_limit(total.bytes, total.in_flight_bytes, old_len, delta, quotas.max_total_bytes, "blob store total byte quota overflow", || {
+    format!("blob store total byte quota ({} bytes) exceeded", quotas.max_total_bytes)
+  })
+}
+
+pub(super) fn check_move_dest_quotas(quotas: &BlobQuotaConfig, dest_container: &str, dest: QuotaTotals, dest_existing: Option<u64>, src_len: u64) -> Result<(), String> {
+  let old_len = match dest_existing {
+    Some(len) => len,
+    None => {
+      if dest.objects >= quotas.max_objects_per_container {
+        return Err(format!("blob container \"{dest_container}\" object quota ({}) exceeded", quotas.max_objects_per_container));
+      }
+      0
+    }
+  };
+  check_byte_limit(dest.bytes, dest.in_flight_bytes, old_len, src_len, quotas.max_container_bytes, "blob container byte quota overflow", || {
+    format!("blob container \"{dest_container}\" byte quota ({} bytes) exceeded", quotas.max_container_bytes)
+  })
+}
+
+fn validate_object_pair(container: &str, object: &str) -> Result<(), String> {
+  validate_blob_name("container", container)?;
+  validate_blob_name("object", object)
+}
+
 #[inline]
 pub(crate) fn now_unix_secs() -> u64 {
   SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -302,31 +376,26 @@ impl BlobStore {
     self.backend.list_objects(container)
   }
   pub fn has_object(&self, container: &str, object: &str) -> Result<bool, String> {
-    validate_blob_name("container", container)?;
-    validate_blob_name("object", object)?;
+    validate_object_pair(container, object)?;
     self.backend.has_object(container, object)
   }
   pub fn object_info(&self, container: &str, object: &str) -> Result<BlobObjectMetadata, String> {
-    validate_blob_name("container", container)?;
-    validate_blob_name("object", object)?;
+    validate_object_pair(container, object)?;
     self.backend.object_info(container, object)
   }
   pub fn open_read(&self, container: &str, object: &str, start: u64, end: u64) -> Result<Box<dyn BlobReadStream>, String> {
-    validate_blob_name("container", container)?;
-    validate_blob_name("object", object)?;
+    validate_object_pair(container, object)?;
     if start > end {
       return Err(format!("invalid byte range: start ({start}) > end ({end})"));
     }
     self.backend.open_read(container, object, start, end)
   }
   pub fn begin_write(&self, container: &str, object: &str) -> Result<Box<dyn BlobWriteStream>, String> {
-    validate_blob_name("container", container)?;
-    validate_blob_name("object", object)?;
+    validate_object_pair(container, object)?;
     self.backend.begin_write(container, object)
   }
   pub fn delete_object(&self, container: &str, object: &str) -> Result<(), String> {
-    validate_blob_name("container", container)?;
-    validate_blob_name("object", object)?;
+    validate_object_pair(container, object)?;
     self.backend.delete_object(container, object)
   }
   pub fn delete_objects(&self, container: &str, objects: &[String]) -> Result<(), String> {
@@ -341,17 +410,13 @@ impl BlobStore {
     self.backend.clear(container)
   }
   pub fn copy_object(&self, src: &BlobObjectId, dest: &BlobObjectId) -> Result<(), String> {
-    validate_blob_name("container", &src.container)?;
-    validate_blob_name("object", &src.object)?;
-    validate_blob_name("container", &dest.container)?;
-    validate_blob_name("object", &dest.object)?;
+    validate_object_pair(&src.container, &src.object)?;
+    validate_object_pair(&dest.container, &dest.object)?;
     self.backend.copy_object(src, dest)
   }
   pub fn move_object(&self, src: &BlobObjectId, dest: &BlobObjectId) -> Result<(), String> {
-    validate_blob_name("container", &src.container)?;
-    validate_blob_name("object", &src.object)?;
-    validate_blob_name("container", &dest.container)?;
-    validate_blob_name("object", &dest.object)?;
+    validate_object_pair(&src.container, &src.object)?;
+    validate_object_pair(&dest.container, &dest.object)?;
     self.backend.move_object(src, dest)
   }
 }

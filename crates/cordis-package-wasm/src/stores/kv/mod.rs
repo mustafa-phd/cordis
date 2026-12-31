@@ -203,7 +203,7 @@ enum GlobalReserveErr {
 }
 type PutBucketResult = Result<Option<KvEntry>, Result<(GlobalReserveErr, Vec<u8>), String>>;
 type WriteOutcome<T> = (T, Option<KvEntry>, Option<(usize, KvEntry)>);
-type StagedSnapshotEntry<'a> = (&'a str, &'a [u8], Option<Instant>);
+type StagedSnapshotEntries<'a> = FxHashMap<&'a str, (&'a [u8], Option<Instant>)>;
 struct PreparedPut {
   is_new_key: bool,
   old_bytes: usize,

@@ -1,6 +1,6 @@
 use super::{
   store::{HostHeapReservation, WasmStoreState, charge_host_call},
-  wasi_cloud::messaging_wit,
+  wasi_cloud::{check_payload_len as check_cloud_payload_len, drop_cloud_resource, lift_bounded_bytes as lift_cloud_bytes, lift_bounded_str as lift_cloud_str, messaging_wit, push_cloud_resource},
 };
 use crate::stores::{BrokerMessage, BrokerRequestOptions, DEFAULT_MAX_MESSAGING_EXPECTED_REPLIES, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, MessagingBroker, MessagingError, validate_messaging_topic};
 use tokio::sync::mpsc;
@@ -48,8 +48,7 @@ pub(super) fn format_wit_messaging_err(err: WitMsgErr) -> String {
 }
 
 fn check_payload_len(state: &WasmStoreState, kind: &str, len: usize) -> Result<(), WitMsgErr> {
-  let max = state.caller_context.max_payload_bytes();
-  if len > max { Err(WitMsgErr::InvalidData(format!("{kind} ({len} bytes) exceeds maximum allowed ({max} bytes)"))) } else { Ok(()) }
+  check_cloud_payload_len(state, kind, len).map_err(WitMsgErr::InvalidData)
 }
 
 fn check_message_bounds(state: &WasmStoreState, msg: &BrokerMessage) -> Result<(), WitMsgErr> {
@@ -60,32 +59,21 @@ fn check_message_bounds(state: &WasmStoreState, msg: &BrokerMessage) -> Result<(
 }
 
 fn lift_bounded_str(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, s: &WasmStr, kind: &str) -> wasmtime::Result<Result<String, WitMsgErr>> {
-  let borrowed = s.to_str(store)?;
-  if let Err(err) = check_payload_len(store.data(), kind, borrowed.len()) {
-    return Ok(Err(err));
-  }
-  Ok(Ok(borrowed.into_owned()))
+  Ok(lift_cloud_str(store, s, kind)?.map_err(WitMsgErr::InvalidData))
 }
 
 fn lift_bounded_bytes(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, b: &WasmList<u8>, kind: &str) -> Result<Vec<u8>, WitMsgErr> {
-  let slice = b.as_le_slice(store);
-  check_payload_len(store.data(), kind, slice.len())?;
-  Ok(slice.to_vec())
+  lift_cloud_bytes(store, b, kind).map_err(WitMsgErr::InvalidData)
 }
 
 fn push_message(state: &mut WasmStoreState, message: BrokerMessage, reply_tx: Option<mpsc::Sender<BrokerMessage>>) -> Result<Resource<WasiMessagingMessage>, WitMsgErr> {
   check_message_bounds(state, &message)?;
   let bytes = message.encoded_byte_len();
-  let Some(reservation) = state.host_heap_budget.try_reserve(bytes) else {
-    return Err(WitMsgErr::Other(HOST_HEAP_BUDGET_ERR.to_owned()));
-  };
-  state.wasi_cloud_resources.push(&mut state.wasi_table, WasiMessagingMessage { message, reply_tx, reservation }).map_err(|err| WitMsgErr::Other(format!("WASI resource table limit exceeded: {err}")))
+  push_cloud_resource(state, bytes, HOST_HEAP_BUDGET_ERR, |reservation| WasiMessagingMessage { message, reply_tx, reservation }).map_err(WitMsgErr::Other)
 }
 
 fn take_message(state: &mut WasmStoreState, res: Resource<WasiMessagingMessage>) -> wasmtime::Result<WasiMessagingMessage> {
-  let msg = state.wasi_table.delete(res)?;
-  state.wasi_cloud_resources.dec();
-  Ok(msg)
+  Ok(state.wasi_cloud_resources.take_owned(&mut state.wasi_table, res)?)
 }
 
 fn resolve_connected_client(state: &WasmStoreState, client: &Resource<WasiMessagingClient>) -> wasmtime::Result<Result<(String, MessagingBroker), WitMsgErr>> {
@@ -108,32 +96,40 @@ fn trap_msg_err(err: WitMsgErr) -> wasmtime::Error {
   wasmtime::Error::msg(format_wit_messaging_err(err))
 }
 
-macro_rules! charge_msg_async {
-  ($store:expr, $metric:literal) => {
-    match charge_host_call(&mut $store, $metric) {
-      Ok(Ok(())) => {}
-      Ok(Err(err)) => ready_ret!(Ok((Err(WitMsgErr::Other(err)),))),
-      Err(err) => ready_ret!(Err(err)),
-    }
-  };
+fn resize_message_reservation(entry: &mut WasiMessagingMessage, max: usize, next_total: usize) -> wasmtime::Result<()> {
+  if next_total > max {
+    return Err(wasmtime::Error::msg(format!("messaging message ({next_total} bytes) exceeds maximum allowed ({max} bytes)")));
+  }
+  if !entry.reservation.try_resize(next_total) {
+    return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
+  }
+  Ok(())
 }
 
-macro_rules! try_trap_async {
-  ($e:expr) => {
-    match $e {
-      Ok(v) => v,
-      Err(err) => ready_ret!(Err(err)),
-    }
-  };
-}
+type PreparedOutbound = (String, MessagingBroker, String, BrokerMessage, HostHeapReservation);
 
-macro_rules! try_msg_async {
-  ($e:expr) => {
-    match $e {
-      Ok(v) => v,
-      Err(err) => ready_ret!(Ok((Err(err),))),
-    }
+fn prepare_outbound_message(
+  store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, client: &Resource<WasiMessagingClient>, topic: &WasmStr, message: Resource<WasiMessagingMessage>, metric: &'static str,
+) -> wasmtime::Result<Result<PreparedOutbound, WitMsgErr>> {
+  let taken = take_message(store.data_mut(), message)?;
+  if let Err(err) = charge_host_call(store, metric)? {
+    return Ok(Err(WitMsgErr::Other(err)));
+  }
+  let topic_str = match lift_bounded_str(store, topic, "messaging topic")? {
+    Ok(t) => t,
+    Err(err) => return Ok(Err(err)),
   };
+  if let Err(err) = validate_and_check_topic(store.data(), &topic_str) {
+    return Ok(Err(err));
+  }
+  if let Err(err) = check_message_bounds(store.data(), &taken.message) {
+    return Ok(Err(err));
+  }
+  let (conn_id, broker) = match resolve_connected_client(store.data(), client)? {
+    Ok(pair) => pair,
+    Err(err) => return Ok(Err(err)),
+  };
+  Ok(Ok((conn_id, broker, topic_str, taken.message, taken.reservation)))
 }
 
 pub(super) fn push_incoming_message(state: &mut WasmStoreState, message: BrokerMessage) -> wasmtime::Result<(Resource<WasiMessagingMessage>, mpsc::Receiver<BrokerMessage>)> {
@@ -186,17 +182,11 @@ impl WasiMessagingHandler {
 pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
   {
     let mut inst = linker.instance("wasi:messaging/types@0.2.0-draft")?;
-    inst.resource("client", ResourceType::host::<WasiMessagingClient>(), |mut store, rep| {
-      let d = store.data_mut();
-      d.wasi_cloud_resources.drop_rep::<WasiMessagingClient>(&mut d.wasi_table, rep)
-    })?;
-    inst.resource("message", ResourceType::host::<WasiMessagingMessage>(), |mut store, rep| {
-      let d = store.data_mut();
-      d.wasi_cloud_resources.drop_rep::<WasiMessagingMessage>(&mut d.wasi_table, rep)
-    })?;
+    inst.resource("client", ResourceType::host::<WasiMessagingClient>(), drop_cloud_resource::<WasiMessagingClient>)?;
+    inst.resource("message", ResourceType::host::<WasiMessagingMessage>(), drop_cloud_resource::<WasiMessagingMessage>)?;
     inst.func_wrap_async("[static]client.connect", |mut store, (name,): (WasmStr,)| {
-      charge_msg_async!(store, "wasi:messaging/types@0.2.0-draft.client.connect");
-      let broker_name = try_msg_async!(try_trap_async!(lift_bounded_str(&store, &name, "messaging broker name")));
+      charge_async!(store, "wasi:messaging/types@0.2.0-draft.client.connect", WitMsgErr::Other);
+      let broker_name = try_res_async!(try_trap_async!(lift_bounded_str(&store, &name, "messaging broker name")));
       let Some(broker) = store.data().messaging_broker.clone() else {
         ready_ret!(Ok((Err(WitMsgErr::Connection(NO_BROKER_ERR.to_owned())),)));
       };
@@ -205,28 +195,23 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
           Ok(id) => id,
           Err(err) => return Ok((Err(map_messaging_err(err)),)),
         };
-        let d = store.data_mut();
-        let Some(reservation) = d.host_heap_budget.try_reserve(conn_id.len()) else {
-          let _ = broker.disconnect(&conn_id).await;
-          return Ok((Err(WitMsgErr::Other(HOST_HEAP_BUDGET_ERR.to_owned())),));
-        };
-        let res = d.wasi_cloud_resources.push(&mut d.wasi_table, WasiMessagingClient { connection_id: conn_id.clone(), disconnected: false, _reservation: reservation });
+        let res = push_cloud_resource(store.data_mut(), conn_id.len(), HOST_HEAP_BUDGET_ERR, |_reservation| WasiMessagingClient { connection_id: conn_id.clone(), disconnected: false, _reservation });
         match res {
           Ok(handle) => Ok((Ok(handle),)),
           Err(err) => {
             let _ = broker.disconnect(&conn_id).await;
-            Ok((Err(WitMsgErr::Other(format!("WASI resource table limit exceeded: {err}"))),))
+            Ok((Err(WitMsgErr::Other(err)),))
           }
         }
       })
     })?;
     inst.func_wrap_async("[method]client.disconnect", |mut store, (this,): (Resource<WasiMessagingClient>,)| {
-      charge_msg_async!(store, "wasi:messaging/types@0.2.0-draft.client.disconnect");
+      charge_async!(store, "wasi:messaging/types@0.2.0-draft.client.disconnect", WitMsgErr::Other);
       let (conn_id, broker) = {
         let Some(broker) = store.data().messaging_broker.clone() else {
           ready_ret!(Ok((Err(WitMsgErr::Connection(NO_BROKER_ERR.to_owned())),)));
         };
-        let entry = try_trap_async!(store.data_mut().wasi_table.get_mut(&this).map_err(wasmtime::Error::from));
+        let entry = try_trap_async!(store.data_mut().wasi_table.get_mut(&this));
         if entry.disconnected {
           ready_ret!(Ok((Err(WitMsgErr::Connection("messaging client is already disconnected".to_owned())),)));
         }
@@ -236,54 +221,37 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       Box::new(async move { Ok((broker.disconnect(&conn_id).await.map_err(map_messaging_err),)) })
     })?;
     inst.func_wrap("[constructor]message", |mut store, (data,): (WasmList<u8>,)| {
-      if let Err(err) = charge_host_call(&mut store, "wasi:messaging/types@0.2.0-draft.message.new")? {
-        return Err(wasmtime::Error::msg(err));
-      }
+      charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.new");
       let bytes = lift_bounded_bytes(&store, &data, "messaging payload").map_err(trap_msg_err)?;
       let handle = push_message(store.data_mut(), BrokerMessage::new(bytes), None).map_err(trap_msg_err)?;
       Ok((handle,))
     })?;
     inst.func_wrap("[method]message.topic", |mut store, (this,): (Resource<WasiMessagingMessage>,)| {
-      if let Err(err) = charge_host_call(&mut store, "wasi:messaging/types@0.2.0-draft.message.topic")? {
-        return Err(wasmtime::Error::msg(err));
-      }
+      charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.topic");
       Ok((store.data().wasi_table.get(&this)?.message.topic.clone(),))
     })?;
     inst.func_wrap("[method]message.content-type", |mut store, (this,): (Resource<WasiMessagingMessage>,)| {
-      if let Err(err) = charge_host_call(&mut store, "wasi:messaging/types@0.2.0-draft.message.content-type")? {
-        return Err(wasmtime::Error::msg(err));
-      }
+      charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.content-type");
       Ok((store.data().wasi_table.get(&this)?.message.content_type.clone(),))
     })?;
     inst.func_wrap("[method]message.set-content-type", |mut store, (this, ct): (Resource<WasiMessagingMessage>, WasmStr)| {
-      if let Err(err) = charge_host_call(&mut store, "wasi:messaging/types@0.2.0-draft.message.set-content-type")? {
-        return Err(wasmtime::Error::msg(err));
-      }
+      charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.set-content-type");
       let ct = lift_bounded_str(&store, &ct, "messaging content-type")?.map_err(trap_msg_err)?;
       let max = store.data().caller_context.max_payload_bytes();
       let entry = store.data_mut().wasi_table.get_mut(&this)?;
       let old_len = entry.message.content_type.as_ref().map_or(0, String::len);
       let next_total = entry.message.encoded_byte_len().saturating_sub(old_len).saturating_add(ct.len());
-      if next_total > max {
-        return Err(wasmtime::Error::msg(format!("messaging message ({next_total} bytes) exceeds maximum allowed ({max} bytes)")));
-      }
-      if !entry.reservation.try_resize(next_total) {
-        return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
-      }
+      resize_message_reservation(entry, max, next_total)?;
       entry.message.content_type = Some(ct);
       Ok(())
     })?;
     inst.func_wrap("[method]message.metadata", |mut store, (this,): (Resource<WasiMessagingMessage>,)| {
-      if let Err(err) = charge_host_call(&mut store, "wasi:messaging/types@0.2.0-draft.message.metadata")? {
-        return Err(wasmtime::Error::msg(err));
-      }
+      charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.metadata");
       let meta = &store.data().wasi_table.get(&this)?.message.metadata;
       Ok(((!meta.is_empty()).then(|| meta.clone()),))
     })?;
     inst.func_wrap("[method]message.set-metadata", |mut store, (this, meta): (Resource<WasiMessagingMessage>, WasmList<(WasmStr, WasmStr)>)| {
-      if let Err(err) = charge_host_call(&mut store, "wasi:messaging/types@0.2.0-draft.message.set-metadata")? {
-        return Err(wasmtime::Error::msg(err));
-      }
+      charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.set-metadata");
       if meta.len() > DEFAULT_MAX_MESSAGING_METADATA_ENTRIES {
         return Err(wasmtime::Error::msg(format!("messaging metadata entries ({}) exceed maximum allowed ({DEFAULT_MAX_MESSAGING_METADATA_ENTRIES})", meta.len())));
       }
@@ -295,8 +263,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
           break;
         };
         let (k, v) = item?;
-        let ks = k.to_str(&store)?.into_owned();
-        let vs = v.to_str(&store)?.into_owned();
+        let (ks, vs) = (k.to_str(&store)?.into_owned(), v.to_str(&store)?.into_owned());
         meta_bytes = meta_bytes.saturating_add(ks.len()).saturating_add(vs.len());
         if meta_bytes > max {
           return Err(wasmtime::Error::msg(format!("messaging metadata ({meta_bytes} bytes) exceeds maximum allowed ({max} bytes)")));
@@ -305,20 +272,12 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       }
       let entry = store.data_mut().wasi_table.get_mut(&this)?;
       let base = entry.message.data.len().saturating_add(entry.message.topic.as_ref().map_or(0, String::len)).saturating_add(entry.message.content_type.as_ref().map_or(0, String::len));
-      let next_total = base.saturating_add(meta_bytes);
-      if next_total > max {
-        return Err(wasmtime::Error::msg(format!("messaging message ({next_total} bytes) exceeds maximum allowed ({max} bytes)")));
-      }
-      if !entry.reservation.try_resize(next_total) {
-        return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
-      }
+      resize_message_reservation(entry, max, base.saturating_add(meta_bytes))?;
       entry.message.metadata = entries;
       Ok(())
     })?;
     inst.func_wrap("[method]message.add-metadata", |mut store, (this, key, val): (Resource<WasiMessagingMessage>, WasmStr, WasmStr)| {
-      if let Err(err) = charge_host_call(&mut store, "wasi:messaging/types@0.2.0-draft.message.add-metadata")? {
-        return Err(wasmtime::Error::msg(err));
-      }
+      charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.add-metadata");
       let k = lift_bounded_str(&store, &key, "messaging metadata key")?.map_err(trap_msg_err)?;
       let v = lift_bounded_str(&store, &val, "messaging metadata value")?.map_err(trap_msg_err)?;
       let max = store.data().caller_context.max_payload_bytes();
@@ -327,19 +286,12 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
         return Err(wasmtime::Error::msg(format!("messaging metadata entries exceed maximum allowed ({DEFAULT_MAX_MESSAGING_METADATA_ENTRIES})")));
       }
       let next_total = entry.message.encoded_byte_len().saturating_add(k.len()).saturating_add(v.len());
-      if next_total > max {
-        return Err(wasmtime::Error::msg(format!("messaging message ({next_total} bytes) exceeds maximum allowed ({max} bytes)")));
-      }
-      if !entry.reservation.try_resize(next_total) {
-        return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
-      }
+      resize_message_reservation(entry, max, next_total)?;
       entry.message.metadata.push((k, v));
       Ok(())
     })?;
     inst.func_wrap("[method]message.remove-metadata", |mut store, (this, key): (Resource<WasiMessagingMessage>, WasmStr)| {
-      if let Err(err) = charge_host_call(&mut store, "wasi:messaging/types@0.2.0-draft.message.remove-metadata")? {
-        return Err(wasmtime::Error::msg(err));
-      }
+      charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.remove-metadata");
       let key_str = key.to_str(&store)?.into_owned();
       let entry = store.data_mut().wasi_table.get_mut(&this)?;
       entry.message.metadata.retain(|(k, _)| k != &key_str);
@@ -348,27 +300,18 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       Ok(())
     })?;
     inst.func_wrap("[method]message.data", |mut store, (this,): (Resource<WasiMessagingMessage>,)| {
-      if let Err(err) = charge_host_call(&mut store, "wasi:messaging/types@0.2.0-draft.message.data")? {
-        return Err(wasmtime::Error::msg(err));
-      }
+      charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.data");
       let data = store.data().wasi_table.get(&this)?.message.data.clone();
       check_payload_len(store.data(), "messaging payload", data.len()).map_err(trap_msg_err)?;
       Ok((data,))
     })?;
     inst.func_wrap("[method]message.set-data", |mut store, (this, data): (Resource<WasiMessagingMessage>, WasmList<u8>)| {
-      if let Err(err) = charge_host_call(&mut store, "wasi:messaging/types@0.2.0-draft.message.set-data")? {
-        return Err(wasmtime::Error::msg(err));
-      }
+      charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.set-data");
       let bytes = lift_bounded_bytes(&store, &data, "messaging payload").map_err(trap_msg_err)?;
       let max = store.data().caller_context.max_payload_bytes();
       let entry = store.data_mut().wasi_table.get_mut(&this)?;
       let next_total = entry.message.encoded_byte_len().saturating_sub(entry.message.data.len()).saturating_add(bytes.len());
-      if next_total > max {
-        return Err(wasmtime::Error::msg(format!("messaging message ({next_total} bytes) exceeds maximum allowed ({max} bytes)")));
-      }
-      if !entry.reservation.try_resize(next_total) {
-        return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
-      }
+      resize_message_reservation(entry, max, next_total)?;
       entry.message.data = bytes;
       Ok(())
     })?;
@@ -376,13 +319,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
   {
     let mut inst = linker.instance("wasi:messaging/producer@0.2.0-draft")?;
     inst.func_wrap_async("send", |mut store, (client, topic, message): (Resource<WasiMessagingClient>, WasmStr, Resource<WasiMessagingMessage>)| {
-      let taken = try_trap_async!(take_message(store.data_mut(), message));
-      charge_msg_async!(store, "wasi:messaging/producer@0.2.0-draft.send");
-      let topic_str = try_msg_async!(try_trap_async!(lift_bounded_str(&store, &topic, "messaging topic")));
-      try_msg_async!(validate_and_check_topic(store.data(), &topic_str));
-      try_msg_async!(check_message_bounds(store.data(), &taken.message));
-      let (conn_id, broker) = try_msg_async!(try_trap_async!(resolve_connected_client(store.data(), &client)));
-      let WasiMessagingMessage { message: msg, reservation, .. } = taken;
+      let (conn_id, broker, topic_str, msg, reservation) = try_res_async!(try_trap_async!(prepare_outbound_message(&mut store, &client, &topic, message, "wasi:messaging/producer@0.2.0-draft.send",)));
       Box::new(async move {
         let _reservation = reservation;
         Ok((broker.publish(&conn_id, topic_str, msg).await.map_err(map_messaging_err),))
@@ -392,14 +329,9 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
   {
     let mut inst = linker.instance("wasi:messaging/request-reply@0.2.0-draft")?;
     inst.func_wrap_async("request", |mut store, (client, topic, message, options): (Resource<WasiMessagingClient>, WasmStr, Resource<WasiMessagingMessage>, Option<WitReqOpts>)| {
-      let taken = try_trap_async!(take_message(store.data_mut(), message));
-      charge_msg_async!(store, "wasi:messaging/request-reply@0.2.0-draft.request");
-      let topic_str = try_msg_async!(try_trap_async!(lift_bounded_str(&store, &topic, "messaging topic")));
-      try_msg_async!(validate_and_check_topic(store.data(), &topic_str));
-      try_msg_async!(check_message_bounds(store.data(), &taken.message));
-      let (conn_id, broker) = try_msg_async!(try_trap_async!(resolve_connected_client(store.data(), &client)));
+      let (conn_id, broker, topic_str, msg, reservation) =
+        try_res_async!(try_trap_async!(prepare_outbound_message(&mut store, &client, &topic, message, "wasi:messaging/request-reply@0.2.0-draft.request",)));
       let opts = options.map(|o| BrokerRequestOptions { expected_replies: o.expected_replies, timeout_ms: o.timeout_ms });
-      let WasiMessagingMessage { message: msg, reservation, .. } = taken;
       Box::new(async move {
         let replies = {
           let _reservation = reservation;
@@ -426,8 +358,8 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     inst.func_wrap_async("reply", |mut store, (reply_to, reply_msg): (Resource<WasiMessagingMessage>, Resource<WasiMessagingMessage>)| {
       let taken_to = try_trap_async!(take_message(store.data_mut(), reply_to));
       let taken_reply = try_trap_async!(take_message(store.data_mut(), reply_msg));
-      charge_msg_async!(store, "wasi:messaging/request-reply@0.2.0-draft.reply");
-      try_msg_async!(check_message_bounds(store.data(), &taken_reply.message));
+      charge_async!(store, "wasi:messaging/request-reply@0.2.0-draft.reply", WitMsgErr::Other);
+      try_res_async!(check_message_bounds(store.data(), &taken_reply.message));
       let Some(tx) = taken_to.reply_tx else {
         ready_ret!(Ok((Err(WitMsgErr::InvalidData("message has no reply channel".to_owned())),)));
       };

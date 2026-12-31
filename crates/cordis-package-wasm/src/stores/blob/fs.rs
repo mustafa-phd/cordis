@@ -1,4 +1,7 @@
-use super::{BlobBackend, BlobContainerMetadata, BlobObjectId, BlobObjectMetadata, BlobQuotaConfig, BlobReadStream, BlobWriteStream, resolve_inclusive_range};
+use super::{
+  BlobBackend, BlobContainerMetadata, BlobObjectId, BlobObjectMetadata, BlobQuotaConfig, BlobReadStream, BlobWriteStream, QuotaTotals, check_in_flight_quotas, check_move_dest_quotas,
+  check_object_size, check_put_quotas, resolve_inclusive_range,
+};
 use crate::safe_open::{CapDir, SafeOpenOptions, create_dir_all_nofollow, is_symlink_io_error, open_file_nofollow_in_dir};
 use cordis_core::lock::lock;
 use cordis_integrity::fxhash::FxHashMap;
@@ -30,50 +33,24 @@ struct FsQuotaState {
   in_flight_streams: usize,
 }
 
+impl FsContainerStats {
+  fn totals(&self) -> QuotaTotals {
+    QuotaTotals { bytes: self.bytes, in_flight_bytes: self.in_flight_bytes, objects: self.objects }
+  }
+}
+
 impl FsQuotaState {
+  fn totals(&self) -> QuotaTotals {
+    QuotaTotals { bytes: self.total_bytes, in_flight_bytes: self.total_in_flight_bytes, objects: self.total_objects }
+  }
+  fn container(&self, name: &str) -> Result<&FsContainerStats, String> {
+    self.containers.get(name).ok_or_else(|| format!("blob container \"{name}\" does not exist"))
+  }
   fn check_put(&self, quotas: &BlobQuotaConfig, container: &str, object: &str, existing_len: Option<u64>, new_len: u64) -> Result<(), String> {
-    if new_len > quotas.max_object_bytes {
-      return Err(format!("blob object \"{object}\" ({new_len} bytes) exceeds max_object_bytes ({})", quotas.max_object_bytes));
-    }
-    let stats = self.containers.get(container).ok_or_else(|| format!("blob container \"{container}\" does not exist"))?;
-    let (old_len, is_new) = match existing_len {
-      Some(len) => (len, false),
-      None => (0, true),
-    };
-    if is_new {
-      if stats.objects >= quotas.max_objects_per_container {
-        return Err(format!("blob container \"{container}\" object quota ({}) exceeded", quotas.max_objects_per_container));
-      }
-      if self.total_objects >= quotas.max_total_objects {
-        return Err(format!("blob store total object quota ({}) exceeded", quotas.max_total_objects));
-      }
-    }
-    let next_c_bytes = stats.bytes.saturating_sub(old_len).checked_add(stats.in_flight_bytes).and_then(|v| v.checked_add(new_len)).ok_or_else(|| "blob container byte quota overflow".to_owned())?;
-    if next_c_bytes > quotas.max_container_bytes {
-      return Err(format!("blob container \"{container}\" byte quota ({} bytes) exceeded", quotas.max_container_bytes));
-    }
-    let next_total_bytes =
-      self.total_bytes.saturating_sub(old_len).checked_add(self.total_in_flight_bytes).and_then(|v| v.checked_add(new_len)).ok_or_else(|| "blob store total byte quota overflow".to_owned())?;
-    if next_total_bytes > quotas.max_total_bytes {
-      return Err(format!("blob store total byte quota ({} bytes) exceeded", quotas.max_total_bytes));
-    }
-    Ok(())
+    check_put_quotas(quotas, container, object, self.container(container)?.totals(), self.totals(), existing_len, new_len)
   }
   fn reserve_in_flight(&mut self, quotas: &BlobQuotaConfig, container: &str, object: &str, existing_len: Option<u64>, next_written: u64, delta: u64) -> Result<(), String> {
-    if next_written > quotas.max_object_bytes {
-      return Err(format!("blob object \"{object}\" ({next_written} bytes) exceeds max_object_bytes ({})", quotas.max_object_bytes));
-    }
-    let stats = self.containers.get(container).ok_or_else(|| format!("blob container \"{container}\" does not exist"))?;
-    let old_len = existing_len.unwrap_or(0);
-    let next_c_bytes = stats.bytes.saturating_sub(old_len).checked_add(stats.in_flight_bytes).and_then(|v| v.checked_add(delta)).ok_or_else(|| "blob container byte quota overflow".to_owned())?;
-    if next_c_bytes > quotas.max_container_bytes {
-      return Err(format!("blob container \"{container}\" byte quota ({} bytes) exceeded", quotas.max_container_bytes));
-    }
-    let next_total_bytes =
-      self.total_bytes.saturating_sub(old_len).checked_add(self.total_in_flight_bytes).and_then(|v| v.checked_add(delta)).ok_or_else(|| "blob store total byte quota overflow".to_owned())?;
-    if next_total_bytes > quotas.max_total_bytes {
-      return Err(format!("blob store total byte quota ({} bytes) exceeded", quotas.max_total_bytes));
-    }
+    check_in_flight_quotas(quotas, container, object, self.container(container)?.totals(), self.totals(), existing_len, next_written, delta)?;
     if let Some(stats) = self.containers.get_mut(container) {
       stats.in_flight_bytes = stats.in_flight_bytes.saturating_add(delta);
     }
@@ -90,26 +67,18 @@ impl FsQuotaState {
     self.release_in_flight_bytes(container, bytes);
     self.in_flight_streams = self.in_flight_streams.saturating_sub(1);
   }
-  fn check_move(&self, quotas: &BlobQuotaConfig, src_container: &str, dest_container: &str, dest_object: &str, dest_existing: Option<u64>, src_len: u64) -> Result<(), String> {
-    if src_len > quotas.max_object_bytes {
-      return Err(format!("blob object \"{dest_object}\" ({src_len} bytes) exceeds max_object_bytes ({})", quotas.max_object_bytes));
+  fn remove_container(&mut self, name: &str) {
+    if let Some(removed) = self.containers.remove(name) {
+      self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+      self.total_objects = self.total_objects.saturating_sub(removed.objects);
     }
+  }
+  fn check_move(&self, quotas: &BlobQuotaConfig, src_container: &str, dest_container: &str, dest_object: &str, dest_existing: Option<u64>, src_len: u64) -> Result<(), String> {
+    check_object_size(quotas, dest_object, src_len)?;
     if src_container == dest_container {
       return Ok(());
     }
-    let stats = self.containers.get(dest_container).ok_or_else(|| format!("blob container \"{dest_container}\" does not exist"))?;
-    let (old_len, is_new) = match dest_existing {
-      Some(len) => (len, false),
-      None => (0, true),
-    };
-    if is_new && stats.objects >= quotas.max_objects_per_container {
-      return Err(format!("blob container \"{dest_container}\" object quota ({}) exceeded", quotas.max_objects_per_container));
-    }
-    let next_c_bytes = stats.bytes.saturating_sub(old_len).checked_add(stats.in_flight_bytes).and_then(|v| v.checked_add(src_len)).ok_or_else(|| "blob container byte quota overflow".to_owned())?;
-    if next_c_bytes > quotas.max_container_bytes {
-      return Err(format!("blob container \"{dest_container}\" byte quota ({} bytes) exceeded", quotas.max_container_bytes));
-    }
-    Ok(())
+    check_move_dest_quotas(quotas, dest_container, self.container(dest_container)?.totals(), dest_existing, src_len)
   }
   fn record_put(&mut self, container: &str, existing_len: Option<u64>, new_len: u64) {
     let stats = self.containers.entry(container.to_owned()).or_default();
@@ -145,10 +114,10 @@ fn std_timestamp_secs(meta: &std::fs::Metadata) -> u64 {
   meta.created().or_else(|_| meta.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
 }
 
-fn open_container_dir(root: &CapDir, container: &str) -> Result<CapDir, String> {
+fn stat_container_dir_opt(root: &CapDir, container: &str) -> Result<Option<u64>, String> {
   let meta = match root.symlink_metadata(container) {
     Ok(m) => m,
-    Err(e) if e.kind() == ErrorKind::NotFound => return Err(format!("blob container \"{container}\" does not exist")),
+    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
     Err(e) => return Err(format!("failed to stat blob container \"{container}\": {e}")),
   };
   if meta.file_type().is_symlink() {
@@ -157,7 +126,33 @@ fn open_container_dir(root: &CapDir, container: &str) -> Result<CapDir, String> 
   if !meta.is_dir() {
     return Err(format!("blob container \"{container}\" is not a directory"));
   }
+  let created_at = meta.created().or_else(|_| meta.modified()).ok().and_then(|t| t.into_std().duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+  Ok(Some(created_at))
+}
+
+fn open_container_dir(root: &CapDir, container: &str) -> Result<CapDir, String> {
+  let _ = stat_container_dir_opt(root, container)?.ok_or_else(|| format!("blob container \"{container}\" does not exist"))?;
   root.open_dir(container).map_err(|e| format!("failed to open blob container \"{container}\": {e}"))
+}
+
+fn open_regular_object(root: &CapDir, container: &str, object: &str) -> Result<(std::fs::File, std::fs::Metadata), String> {
+  reject_temp_name(container)?;
+  reject_temp_name(object)?;
+  let cdir = open_container_dir(root, container)?;
+  let file = open_file_nofollow_in_dir(&cdir, Path::new(object), SafeOpenOptions::read_only()).map_err(|e| {
+    if is_symlink_io_error(&e, &cdir, Path::new(object)) {
+      format!("blob object \"{container}/{object}\" rejected: symlink confinement violation")
+    } else if e.kind() == ErrorKind::NotFound {
+      format!("blob object \"{container}/{object}\" does not exist")
+    } else {
+      format!("failed to open blob object \"{container}/{object}\": {e}")
+    }
+  })?;
+  let meta = file.metadata().map_err(|e| format!("failed to stat blob object \"{container}/{object}\": {e}"))?;
+  if !meta.is_file() {
+    return Err(format!("blob object \"{container}/{object}\" is not a regular file"));
+  }
+  Ok((file, meta))
 }
 
 fn stat_regular_object_opt(dir: &CapDir, container: &str, object: &str) -> Result<Option<u64>, String> {
@@ -361,58 +356,26 @@ impl BlobBackend for FsBlobBackend {
   }
   fn get_container_info(&self, name: &str) -> Result<BlobContainerMetadata, String> {
     reject_temp_name(name)?;
-    let meta = match self.root.symlink_metadata(name) {
-      Ok(m) => m,
-      Err(e) if e.kind() == ErrorKind::NotFound => return Err(format!("blob container \"{name}\" does not exist")),
-      Err(e) => return Err(format!("failed to stat blob container \"{name}\": {e}")),
-    };
-    if meta.file_type().is_symlink() {
-      return Err(format!("blob container \"{name}\" rejected: symlink confinement violation"));
-    }
-    if !meta.is_dir() {
-      return Err(format!("blob container \"{name}\" is not a directory"));
-    }
-    let created_at = meta.created().or_else(|_| meta.modified()).ok().and_then(|t| t.into_std().duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let created_at = stat_container_dir_opt(&self.root, name)?.ok_or_else(|| format!("blob container \"{name}\" does not exist"))?;
     Ok(BlobContainerMetadata { name: name.to_owned(), created_at })
   }
   fn delete_container(&self, name: &str) -> Result<(), String> {
     reject_temp_name(name)?;
-    let meta = match self.root.symlink_metadata(name) {
-      Ok(m) => m,
-      Err(e) if e.kind() == ErrorKind::NotFound => {
-        let mut qs = lock(&self.quota_state);
-        if let Some(removed) = qs.containers.remove(name) {
-          qs.total_bytes = qs.total_bytes.saturating_sub(removed.bytes);
-          qs.total_objects = qs.total_objects.saturating_sub(removed.objects);
-        }
-        return Ok(());
-      }
-      Err(e) => return Err(format!("failed to stat blob container \"{name}\": {e}")),
-    };
-    if meta.file_type().is_symlink() {
-      return Err(format!("blob container \"{name}\" rejected: symlink confinement violation"));
-    }
-    if !meta.is_dir() {
-      return Err(format!("blob container \"{name}\" is not a directory"));
+    if stat_container_dir_opt(&self.root, name)?.is_none() {
+      lock(&self.quota_state).remove_container(name);
+      return Ok(());
     }
     let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
     let tombstone = format!("{TEMP_PREFIX}del-{}-{seq}", std::process::id());
     {
       let mut qs = lock(&self.quota_state);
       match self.root.rename(name, &self.root, &tombstone) {
-        Ok(()) => {}
+        Ok(()) => qs.remove_container(name),
         Err(e) if e.kind() == ErrorKind::NotFound => {
-          if let Some(removed) = qs.containers.remove(name) {
-            qs.total_bytes = qs.total_bytes.saturating_sub(removed.bytes);
-            qs.total_objects = qs.total_objects.saturating_sub(removed.objects);
-          }
+          qs.remove_container(name);
           return Ok(());
         }
         Err(e) => return Err(format!("failed to remove blob container \"{name}\": {e}")),
-      }
-      if let Some(removed) = qs.containers.remove(name) {
-        qs.total_bytes = qs.total_bytes.saturating_sub(removed.bytes);
-        qs.total_objects = qs.total_objects.saturating_sub(removed.objects);
       }
     }
     let cdir = self.root.open_dir(&tombstone).map_err(|e| format!("failed to open blob container \"{name}\": {e}"))?;
@@ -479,41 +442,11 @@ impl BlobBackend for FsBlobBackend {
     Ok(stat_regular_object_opt(&cdir, container, object)?.is_some())
   }
   fn object_info(&self, container: &str, object: &str) -> Result<BlobObjectMetadata, String> {
-    reject_temp_name(container)?;
-    reject_temp_name(object)?;
-    let cdir = open_container_dir(&self.root, container)?;
-    let file = open_file_nofollow_in_dir(&cdir, Path::new(object), SafeOpenOptions::read_only()).map_err(|e| {
-      if is_symlink_io_error(&e, &cdir, Path::new(object)) {
-        format!("blob object \"{container}/{object}\" rejected: symlink confinement violation")
-      } else if e.kind() == ErrorKind::NotFound {
-        format!("blob object \"{container}/{object}\" does not exist")
-      } else {
-        format!("failed to open blob object \"{container}/{object}\": {e}")
-      }
-    })?;
-    let meta = file.metadata().map_err(|e| format!("failed to stat blob object \"{container}/{object}\": {e}"))?;
-    if !meta.is_file() {
-      return Err(format!("blob object \"{container}/{object}\" is not a regular file"));
-    }
+    let (_file, meta) = open_regular_object(&self.root, container, object)?;
     Ok(BlobObjectMetadata { name: object.to_owned(), container: container.to_owned(), created_at: std_timestamp_secs(&meta), size: meta.len() })
   }
   fn open_read(&self, container: &str, object: &str, start: u64, end: u64) -> Result<Box<dyn BlobReadStream>, String> {
-    reject_temp_name(container)?;
-    reject_temp_name(object)?;
-    let cdir = open_container_dir(&self.root, container)?;
-    let mut file = open_file_nofollow_in_dir(&cdir, Path::new(object), SafeOpenOptions::read_only()).map_err(|e| {
-      if is_symlink_io_error(&e, &cdir, Path::new(object)) {
-        format!("blob object \"{container}/{object}\" rejected: symlink confinement violation")
-      } else if e.kind() == ErrorKind::NotFound {
-        format!("blob object \"{container}/{object}\" does not exist")
-      } else {
-        format!("failed to open blob object \"{container}/{object}\": {e}")
-      }
-    })?;
-    let meta = file.metadata().map_err(|e| format!("failed to stat blob object \"{container}/{object}\": {e}"))?;
-    if !meta.is_file() {
-      return Err(format!("blob object \"{container}/{object}\" is not a regular file"));
-    }
+    let (mut file, meta) = open_regular_object(&self.root, container, object)?;
     let (off, len) = resolve_inclusive_range(meta.len(), start, end)?;
     if off > 0 {
       file.seek(SeekFrom::Start(off)).map_err(|e| format!("failed to seek blob object \"{container}/{object}\": {e}"))?;

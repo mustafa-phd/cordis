@@ -231,32 +231,6 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
       let inner = FieldsInner::from_reserved_validated_lower(pairs, reservation);
       Ok((Ok(store.data_mut().push_http(WasiHttpFields::from_sanitized_owned(inner))?),))
     })?;
-    enum LowerName {
-      Stack { buf: [u8; 128], len: usize },
-      Heap(String),
-    }
-    impl LowerName {
-      #[inline]
-      fn from_str_lower(s: &str) -> Self {
-        let bytes = s.as_bytes();
-        if bytes.len() <= 128 {
-          let mut buf = [0u8; 128];
-          for (dst, &b) in buf.iter_mut().zip(bytes) {
-            *dst = b.to_ascii_lowercase();
-          }
-          Self::Stack { buf, len: bytes.len() }
-        } else {
-          Self::Heap(s.to_ascii_lowercase())
-        }
-      }
-      #[inline]
-      fn as_str(&self) -> &str {
-        match self {
-          Self::Stack { buf, len } => core::str::from_utf8(&buf[..*len]).expect("validated ASCII header name"),
-          Self::Heap(s) => s.as_str(),
-        }
-      }
-    }
     inst.func_wrap("[method]fields.get", |mut store, (self_, name): (Resource<WasiHttpFields>, WasmStr)| {
       charge_http(&mut store, "wasi:http/types.[method]fields.get")?;
       let name_str = name.to_str(&store)?;
@@ -276,7 +250,7 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
     inst.func_wrap("[method]fields.delete", |mut store, (self_, name): (Resource<WasiHttpFields>, WasmStr)| {
       charge_http(&mut store, "wasi:http/types.[method]fields.delete")?;
       let k_str = name.to_str(&store)?;
-      let k_res = validate_header_name(&k_str).map(|()| LowerName::from_str_lower(&k_str));
+      let k_res = validate_header_name(&k_str).map(|()| k_str.to_ascii_lowercase());
       drop(k_str);
       Ok((store.data_mut().mutate_fields(&self_, |g| {
         let lower = match k_res {
@@ -291,7 +265,7 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
       charge_http(&mut store, "wasi:http/types.[method]fields.append")?;
       let v_res = validate_header_value(value.as_le_slice(&store));
       let k_str = name.to_str(&store)?;
-      let k_res = validate_header_name(&k_str).map(|()| LowerName::from_str_lower(&k_str));
+      let k_res = validate_header_name(&k_str).map(|()| k_str.to_ascii_lowercase());
       drop(k_str);
       let v_owned = (matches!(v_res, Ok(Ok(()))) && k_res.is_ok()).then(|| value.as_le_slice(&store).to_vec());
       Ok((store.data_mut().mutate_fields(&self_, |g| {
@@ -311,7 +285,7 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
       let count = value.len();
       FieldsInner::check_header_limits(count, 0)?;
       let k_str = name.to_str(&store)?;
-      let k_res = validate_header_name(&k_str).map(|()| LowerName::from_str_lower(&k_str));
+      let k_res = validate_header_name(&k_str).map(|()| k_str.to_ascii_lowercase());
       drop(k_str);
       let mut added_bytes = 0usize;
       let mut values_owned = Vec::new();
