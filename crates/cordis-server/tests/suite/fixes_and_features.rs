@@ -1913,3 +1913,51 @@ async fn cors_strictly_validates_origins_methods_and_exposed_headers_fail_closed
   assert_eq!((st2, h2.get("access-control-allow-origin")), (200, None));
   dispose(&ctx_ok).await;
 }
+
+#[cfg(feature = "cors")]
+#[tokio::test]
+async fn cors_rejects_wildcard_and_malformed_origins_in_exact_and_list() {
+  let (ctx, _srv) = in_mem(no_comp_cfg());
+
+  // Wildcard and whitespace-padded wildcard in Exact and List (including mixed lists)
+  for wildcard in ["*", " * ", "\t*\n"] {
+    // With credentials: true -> existing wildcard credentials error
+    assert_internal_err(
+      cors::register(&ctx, CorsConfig { origin: OriginPolicy::Exact(wildcard.into()), credentials: true, ..CorsConfig::default() }),
+      "CORS credentials cannot be combined with wildcard origin '*'",
+    );
+    assert_internal_err(
+      cors::register(&ctx, CorsConfig { origin: OriginPolicy::List(vec![wildcard.into()]), credentials: true, ..CorsConfig::default() }),
+      "CORS credentials cannot be combined with wildcard origin '*'",
+    );
+    assert_internal_err(
+      cors::register(&ctx, CorsConfig { origin: OriginPolicy::List(vec!["https://good.example".into(), wildcard.into()]), credentials: true, ..CorsConfig::default() }),
+      "CORS credentials cannot be combined with wildcard origin '*'",
+    );
+
+    // With credentials: false -> invalid CORS origin error
+    assert_internal_err(cors::register(&ctx, CorsConfig { origin: OriginPolicy::Exact(wildcard.into()), credentials: false, ..CorsConfig::default() }), "invalid CORS origin");
+    assert_internal_err(cors::register(&ctx, CorsConfig { origin: OriginPolicy::List(vec![wildcard.into()]), credentials: false, ..CorsConfig::default() }), "invalid CORS origin");
+    assert_internal_err(
+      cors::register(&ctx, CorsConfig { origin: OriginPolicy::List(vec!["https://good.example".into(), wildcard.into()]), credentials: false, ..CorsConfig::default() }),
+      "invalid CORS origin",
+    );
+  }
+
+  // Malformed origins: paths, trailing slash, queries, fragments, userinfo, "null", non-http(s)
+  let malformed = [
+    "null", "https://a.example/", "https://a.example/path", "https://a.example?q=1", "https://a.example#frag", "https://user:pass@a.example", "https://user@a.example", "ftp://a.example", "a.example",
+    " https://a.example", "https://a.example ",
+  ];
+  for bad in malformed {
+    for credentials in [false, true] {
+      assert_internal_err(cors::register(&ctx, CorsConfig { origin: OriginPolicy::Exact(bad.into()), credentials, ..CorsConfig::default() }), "invalid CORS origin");
+      assert_internal_err(cors::register(&ctx, CorsConfig { origin: OriginPolicy::List(vec![bad.into()]), credentials, ..CorsConfig::default() }), "invalid CORS origin");
+      assert_internal_err(
+        cors::register(&ctx, CorsConfig { origin: OriginPolicy::List(vec!["https://good.example".into(), bad.into()]), credentials, ..CorsConfig::default() }),
+        "invalid CORS origin",
+      );
+    }
+  }
+  dispose(&ctx).await;
+}
