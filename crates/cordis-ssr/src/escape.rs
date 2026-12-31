@@ -26,8 +26,9 @@ pub const fn swar_attr_mask(w: u64) -> u64 {
 }
 /// SWAR helper: returns the byte lane offset (`0..8`) of the lowest set lane in a non-zero `mask`.
 ///
-/// Callers must construct `mask` from words loaded with [`u64::from_le_bytes`] so lane `0`
-/// always corresponds to byte `0` on both little-endian and big-endian targets.
+/// Callers must build `mask` from words loaded with [`u64::from_le_bytes`] (not
+/// [`u64::from_ne_bytes`]) so that lane `0` always corresponds to byte `0` on both little-endian
+/// and big-endian targets.
 #[inline(always)]
 pub const fn first_mask_offset(mask: u64) -> usize {
   (mask.trailing_zeros() >> 3) as usize
