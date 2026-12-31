@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::common::{ms, spawn_child_ctx, wait_notified};
+use crate::common::{clock_now_ms, ms, spawn_child_ctx, wait_notified};
 use crate::common_async;
 use cordis_core::{Context, CoreError, EventOptions};
 use cordis_timer::{
@@ -674,13 +674,6 @@ async fn defer_eviction_while_allow_all_and_cancel_other_runs_active() {
     Ok(())
   });
 
-  let clock_now_ms = || {
-    let probe = timer.after_in(&root, ms(1_000), async {});
-    let ts = probe.next_run().expect("probe next_run") - 1_000;
-    probe.cancel();
-    ts
-  };
-
   for (label, policy) in [("allow-all", OverlapPolicy::AllowAll), ("cancel-other", OverlapPolicy::CancelOther)] {
     // 1. Resume running job past end_at_ms: must stay active and keep unique name until run finishes
     {
@@ -688,7 +681,7 @@ async fn defer_eviction_while_allow_all_and_cancel_other_runs_active() {
       let started = Arc::new(Notify::new());
       let gate = Arc::new(Notify::new());
       let (st, gt) = (Arc::clone(&started), Arc::clone(&gate));
-      let end_at = clock_now_ms() + 120;
+      let end_at = clock_now_ms(&root, &timer) + 120;
       let h = timer
         .schedule_in(&root, TimerSchedule::Every(ms(50)), JobOptions::new().with_name(&name).with_overlap(policy).with_end_at_ms(end_at), move || {
           let (st, gt) = (Arc::clone(&st), Arc::clone(&gt));
@@ -726,7 +719,7 @@ async fn defer_eviction_while_allow_all_and_cancel_other_runs_active() {
       let started = Arc::new(Notify::new());
       let gate = Arc::new(Notify::new());
       let (st, gt) = (Arc::clone(&started), Arc::clone(&gate));
-      let end_at = clock_now_ms() + 120;
+      let end_at = clock_now_ms(&root, &timer) + 120;
       let h = timer
         .schedule_in(&root, TimerSchedule::Every(ms(50)), JobOptions::new().with_name(&name).with_overlap(policy).with_end_at_ms(end_at), move || {
           let (st, gt) = (Arc::clone(&st), Arc::clone(&gt));

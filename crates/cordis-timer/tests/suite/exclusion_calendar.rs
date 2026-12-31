@@ -1,3 +1,5 @@
+#[cfg(feature = "cron-tz")]
+use crate::common::day_of_year_from_epoch_days;
 use crate::common::utc_ms;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::common::{clock_now_ms, yield_n};
@@ -833,18 +835,7 @@ async fn jitter_clamped_before_dst_fall_back_repeated_window() {
   let s1_ms = s1_sec * 1_000;
   let s1_days = s1_sec.div_euclid(86_400);
   let s1_sod = s1_sec.rem_euclid(86_400) as i32;
-  // Derive civil year from s1_days (Howard Hinnant's algorithm) to get 0-based day-of-year.
-  let z = s1_days + 719_468;
-  let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
-  let doe = (z - era * 146_097) as u64;
-  let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-  let y = yoe as i64 + era * 400;
-  let doy_mar = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  let mp = (5 * doy_mar + 2) / 153;
-  let month = if mp < 10 { mp + 3 } else { mp - 9 };
-  let year = y + i64::from(month <= 2);
-  let year_start = utc_ms(year, 1, 1, 0, 0, 0) / 86_400_000;
-  let doy = (s1_days - year_start) as u16;
+  let doy = day_of_year_from_epoch_days(s1_days);
 
   let rule = DstRule::new(0, 3600, DstTransition::Julian0 { day: (doy + 180) % 365, time_secs: 0 }, DstTransition::Julian0 { day: doy, time_secs: s1_sod + 3600 }).unwrap();
   let tz = CronTimeZone::dst(rule);
@@ -988,17 +979,7 @@ fn exclusion_calendar_near_i64_min_no_overflow() {
     let s1_sec: i64 = -9_223_372_036_828_800; // day -106_751_991_167 at 00:00:00 UTC
     let s1_ms = s1_sec * 1_000;
     let s1_days = s1_sec.div_euclid(86_400);
-    let z = s1_days + 719_468;
-    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy_mar = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy_mar + 2) / 153;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(month <= 2);
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let doy = if month <= 2 { (doy_mar - 306) as u16 } else { (doy_mar + 59 + u64::from(leap)) as u16 };
+    let doy = day_of_year_from_epoch_days(s1_days);
 
     // Fall-back from UTC (0) to UTC-1 (-3600) at s1_sec: post_local_ms = s1_ms - 3_600_000 < -9_223_372_036_828_800_000 (23:00 local).
     let fold_rule = DstRule::new(-3600, 0, DstTransition::Julian0 { day: (doy + 180) % 365, time_secs: 0 }, DstTransition::Julian0 { day: doy, time_secs: 0 }).unwrap();
