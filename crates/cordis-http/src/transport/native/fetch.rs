@@ -146,10 +146,12 @@ pub(super) async fn execute_fetch(
     let (idle_secs, max_idle_per_host) = if no_ka { (0, 0) } else { (eff_idle_ms.div_ceil(1000).clamp(1, u16::MAX as u64) as u16, eff_max_idle) };
     let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
     let key_tls = if init.proxy.as_ref().is_some_and(|p| !is_https && !p.is_https()) { None } else { tls_digest };
+    let capture_trailers = init.capture_trailers.unwrap_or(true);
     let base = PoolKeyBase {
       tls_digest: key_tls,
       http_version: init.http_version,
       no_keep_alive: no_ka,
+      capture_trailers,
       idle_secs,
       max_idle_per_host,
       block_private_ips: init.block_private_ips,
@@ -391,7 +393,7 @@ pub(super) async fn execute_fetch(
     let has_te = resp_headers.contains_ntex(&TRANSFER_ENCODING);
     let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !has_te);
     let raw_trailer_id = resp_headers.remove(INTERNAL_TRAILER_ID_HEADER);
-    let is_h1_chunked = http_version == Some(HttpVersion::Http11) && has_te && !is_empty;
+    let is_h1_chunked = capture_trailers && http_version == Some(HttpVersion::Http11) && has_te && !is_empty;
     let h1_trailers: Option<SlotState> = is_h1_chunked.then(|| raw_trailer_id.and_then(|vals| vals.first().and_then(|s| parse_trailer_id(s))).and_then(|id| env.trailer_registry.take(id))).flatten();
     let sanitized_url = sanitize_parsed_url_owned(url);
     let payload = resp.take_payload();

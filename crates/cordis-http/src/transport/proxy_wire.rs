@@ -1,5 +1,5 @@
 use super::h1_wire::{
-  CursorBuf, FramingError, H1FramingError, H1FramingHooks, H1Phase, HeadParseError, HeadStep, WriteBufs, drive_h1_framing, move_read_bytes, parse_h1_request_head, parse_h1_response_head,
+  CursorBuf, FramingError, H1FramingError, H1FramingHooks, H1Phase, HeadParseError, HeadStep, WriteBufs, drive_h1_framing, has_bare_lf, move_read_bytes, parse_h1_request_head, parse_h1_response_head,
 };
 use super::native::{HAPPY_EYEBALLS_DELAY, TcpSocketOptions, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
 use crate::{error::HttpErrorCode, headers::is_valid_http_field_value, proxy::ProxyScheme, security::SSRF_BLOCKED_PREFIX, security::is_blocked_ip};
@@ -61,10 +61,6 @@ fn framing_err_to_io(err: FramingError) -> io::Error {
     FramingError::UnsupportedTransferEncoding => inv("unsupported Transfer-Encoding"),
     FramingError::ConflictingTransferEncoding => inv("conflicting Transfer-Encoding"),
   }
-}
-fn check_no_bare_lf(bytes: &[u8], msg: &'static str) -> io::Result<()> {
-  ensure!(!memchr::memchr_iter(b'\n', bytes).any(|i| i == 0 || bytes[i - 1] != b'\r'), inv(msg));
-  Ok(())
 }
 struct ProxyWriteHooks<'a> {
   origin: &'a str,
@@ -130,12 +126,12 @@ impl Decoder for ConnectCodec {
   fn decode(&self, src: &mut NtexBytesMut) -> Result<Option<Self::Item>, Self::Error> {
     let scan = &src[..src.len().min(MAX_HEAD_BYTES)];
     let head_end = memchr::memchr_iter(b'\n', scan).find_map(|i| (i >= 3 && &scan[i - 3..=i] == b"\r\n\r\n").then_some(i - 3));
-    check_no_bare_lf(head_end.map_or(scan, |end| &scan[..end]), "bare LF in proxy CONNECT response")?;
+    ensure!(!has_bare_lf(head_end.map_or(scan, |end| &scan[..end])), inv("bare LF in proxy CONNECT response"));
     let Some(end) = head_end else {
       return if src.len() > MAX_HEAD_BYTES { Err(wire_io_err(io::ErrorKind::InvalidData, HttpErrorCode::HeaderSectionTooLarge, "proxy CONNECT response header too large")) } else { Ok(None) };
     };
     let head_bytes = &scan[..end + 4];
-    let parsed = match parse_h1_response_head(head_bytes, MAX_HEAD_BYTES, true, false) {
+    let parsed = match parse_h1_response_head(head_bytes, MAX_HEAD_BYTES, true, false, None) {
       Ok(ntex_httparse::Status::Complete(resp)) => resp,
       Err(HeadParseError::Framing(fe)) => return Err(framing_err_to_io(fe)),
       _ => return Err(inv("malformed proxy CONNECT response")),

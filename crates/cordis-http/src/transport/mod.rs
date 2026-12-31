@@ -45,6 +45,7 @@ pub struct FetchInit {
   pub local_address: Option<IpAddr>,
   pub tcp_nodelay: Option<bool>,
   pub tcp_keepalive: Option<TcpKeepaliveConfig>,
+  pub capture_trailers: Option<bool>,
   pub dns_resolver: Option<SharedDnsResolver>,
 }
 pub type FetchFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;

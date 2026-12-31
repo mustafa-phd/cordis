@@ -510,6 +510,24 @@ fn perf_bench_h1_wire() {
     black_box(body);
   });
 
+  let ctx_no_tr = Context::new();
+  let t_no_tr = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let http_no_tr = Http::register_with_transport(&ctx_no_tr, HttpConfig::new().capture_trailers(false), t_no_tr).unwrap();
+  rt.block_on(async {
+    assert_eq!(http_no_tr.get(&tiny_url).send().await.unwrap().bytes().await.unwrap().len(), TINY_CHUNKS);
+    assert_eq!(http_no_tr.get(&fixed_url).send().await.unwrap().bytes().await.unwrap().len(), 64 * 1024);
+  });
+  bench("h1_wire_64kib_1byte_chunks_bypass", 10, || {
+    let body = rt.block_on(async { http_no_tr.get(&tiny_url).send().await.unwrap().bytes().await.unwrap() });
+    assert_eq!(body.len(), TINY_CHUNKS);
+    black_box(body);
+  });
+  bench("h1_wire_64kib_fixed_keepalive_bypass", 500, || {
+    let body = rt.block_on(async { http_no_tr.get(&fixed_url).send().await.unwrap().bytes().await.unwrap() });
+    assert_eq!(body.len(), 64 * 1024);
+    black_box(body);
+  });
+
   let ctx_p = Context::new();
   let p_transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
   let http_p = Http::register_with_transport(&ctx_p, HttpConfig::new().proxy(ProxyConfig::http(format!("http://127.0.0.1:{proxy_port}"))), p_transport).unwrap();

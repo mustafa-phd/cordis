@@ -302,21 +302,24 @@ impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Erro
   }
 }
 pub(super) fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static>(
-  conn: C, tls: &TlsArg, cfg: SharedCfg, connect_timeout_ms: Option<u64>, with_tls: bool, http_version: HttpVersionPolicy, trailers: (TrailerRegistry, Option<PendingReqTrailers>),
+  conn: C, tls: &TlsArg, cfg: SharedCfg, connect_timeout_ms: Option<u64>, with_tls: bool, http_version: HttpVersionPolicy, trailers: (TrailerRegistry, Option<PendingReqTrailers>, bool),
 ) -> Client {
   #[cfg(not(feature = "tls"))]
   let _ = (tls, with_tls);
-  let (registry, req_trailers) = trailers;
+  let (registry, req_trailers, capture_trailers) = trailers;
+  let need_h1_wire = capture_trailers || req_trailers.is_some();
   let b = Client::builder();
   let b = if http_version == HttpVersionPolicy::Http2PriorKnowledge {
     if req_trailers.is_none() {
       b.connector(TimeoutConnector(H2PriorKnowledgeConnector(conn.clone()), connect_timeout_ms))
     } else {
-      let plain = TrailerWireConnector { inner: conn.clone(), registry: registry.clone(), req_trailers: req_trailers.clone() };
+      let plain = TrailerWireConnector { inner: conn.clone(), registry: registry.clone(), req_trailers: req_trailers.clone(), capture_trailers };
       b.connector(TimeoutConnector(H2PriorKnowledgeConnector(plain), connect_timeout_ms))
     }
+  } else if !need_h1_wire {
+    b.connector(TimeoutConnector(conn.clone(), connect_timeout_ms))
   } else {
-    let plain = TrailerWireConnector { inner: conn.clone(), registry: registry.clone(), req_trailers: req_trailers.clone() };
+    let plain = TrailerWireConnector { inner: conn.clone(), registry: registry.clone(), req_trailers: req_trailers.clone(), capture_trailers };
     b.connector(TimeoutConnector(plain, connect_timeout_ms))
   };
   #[cfg(feature = "tls")]
@@ -326,11 +329,13 @@ pub(super) fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::u
       if req_trailers.is_none() {
         b.tls_connector(TimeoutConnector(RequireHttp2Connector(base_tls), connect_timeout_ms))
       } else {
-        let tls_conn = TrailerWireConnector { inner: base_tls, registry, req_trailers };
+        let tls_conn = TrailerWireConnector { inner: base_tls, registry, req_trailers, capture_trailers };
         b.tls_connector(TimeoutConnector(RequireHttp2Connector(tls_conn), connect_timeout_ms))
       }
+    } else if !need_h1_wire {
+      b.tls_connector(TimeoutConnector(base_tls, connect_timeout_ms))
     } else {
-      let tls_conn = TrailerWireConnector { inner: base_tls, registry, req_trailers };
+      let tls_conn = TrailerWireConnector { inner: base_tls, registry, req_trailers, capture_trailers };
       b.tls_connector(TimeoutConnector(tls_conn, connect_timeout_ms))
     }
   } else {
