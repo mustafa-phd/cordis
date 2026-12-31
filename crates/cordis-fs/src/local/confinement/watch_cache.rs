@@ -166,7 +166,7 @@ const LINUX_ROOT_WATCH_FLAGS: WatchFlags =
 const LINUX_DETACH_FLAGS: ReadFlags = ReadFlags::DELETE.union(ReadFlags::DELETE_SELF).union(ReadFlags::MOVE_SELF).union(ReadFlags::MOVED_FROM).union(ReadFlags::MOVED_TO).union(ReadFlags::UNMOUNT);
 
 #[cfg(target_os = "linux")]
-fn run_linux_root_reader(fd: &OwnedFd, wake_fd: &OwnedFd, wd_to_path: &RwLock<FastHashMap<i32, PathBuf>>, registry: &Mutex<WatchRegistry>, shutdown: &AtomicBool) {
+fn run_linux_root_reader(fd: &OwnedFd, wake_fd: &OwnedFd, wd_to_path: &RwLock<FastHashMap<i32, Vec<PathBuf>>>, registry: &Mutex<WatchRegistry>, shutdown: &AtomicBool) {
   let detach_all = || {
     let mut reg = lock(registry);
     if !shutdown.load(Ordering::Acquire) {
@@ -195,10 +195,10 @@ fn run_linux_root_reader(fd: &OwnedFd, wake_fd: &OwnedFd, wd_to_path: &RwLock<Fa
     if !is_detach && !is_create {
       return ControlFlow::Continue(());
     }
-    let path = {
+    let paths: Vec<PathBuf> = {
       let map = read(wd_to_path);
-      let Some(base) = map.get(&ev.wd()) else { return ControlFlow::Continue(()) };
-      assemble_event_path(base, ev.file_name())
+      let Some(bases) = map.get(&ev.wd()) else { return ControlFlow::Continue(()) };
+      bases.iter().map(|base| assemble_event_path(base, ev.file_name())).collect()
     };
     let mut reg = lock(registry);
     if shutdown.load(Ordering::Acquire) {
@@ -206,13 +206,15 @@ fn run_linux_root_reader(fd: &OwnedFd, wake_fd: &OwnedFd, wd_to_path: &RwLock<Fa
     }
     if is_detach {
       let mut desc = Vec::new();
-      reg.live_trie.visit_subtree(&path, false, |cand| desc.push(cand.clone()));
-      reg.detach_paths(std::slice::from_ref(&path));
+      for path in &paths {
+        reg.live_trie.visit_subtree(path, false, |cand| desc.push(cand.clone()));
+      }
+      reg.detach_paths(&paths);
       if !desc.is_empty() {
         reg.detach_paths(&desc);
       }
     } else {
-      reg.mark_paths(std::slice::from_ref(&path));
+      reg.mark_paths(&paths);
     }
     ControlFlow::Continue(())
   });
@@ -221,7 +223,7 @@ fn run_linux_root_reader(fd: &OwnedFd, wake_fd: &OwnedFd, wd_to_path: &RwLock<Fa
 #[cfg(target_os = "linux")]
 struct LinuxRootWatcher {
   thread: InotifyThread,
-  wd_to_path: Arc<RwLock<FastHashMap<i32, PathBuf>>>,
+  wd_to_path: Arc<RwLock<FastHashMap<i32, Vec<PathBuf>>>>,
   path_to_wd: FastHashMap<PathBuf, i32>,
 }
 
@@ -240,17 +242,27 @@ impl LinuxRootWatcher {
   fn watch_path(&mut self, path: &Path) -> Result<(), Errno> {
     self.unwatch_path(path);
     let wd = inotify::add_watch(&*self.thread.fd, path, LINUX_ROOT_WATCH_FLAGS)?;
-    self.path_to_wd.insert(path.to_path_buf(), wd);
-    write(&self.wd_to_path).insert(wd, path.to_path_buf());
+    let path_buf = path.to_path_buf();
+    self.path_to_wd.insert(path_buf.clone(), wd);
+    let mut map = write(&self.wd_to_path);
+    let paths = map.entry(wd).or_default();
+    if !paths.iter().any(|p| p == &path_buf) {
+      paths.push(path_buf);
+    }
     Ok(())
   }
 
   fn unwatch_path(&mut self, path: &Path) {
     if let Some(wd) = self.path_to_wd.remove(path) {
       let mut map = write(&self.wd_to_path);
-      if map.get(&wd).is_some_and(|cur| cur == path) {
-        map.remove(&wd);
-        let _ = inotify::remove_watch(&*self.thread.fd, wd);
+      if let Some(paths) = map.get_mut(&wd) {
+        if let Some(pos) = paths.iter().position(|p| p == path) {
+          paths.swap_remove(pos);
+        }
+        if paths.is_empty() {
+          map.remove(&wd);
+          let _ = inotify::remove_watch(&*self.thread.fd, wd);
+        }
       }
     }
   }

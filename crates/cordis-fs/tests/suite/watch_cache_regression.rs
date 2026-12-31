@@ -510,3 +510,60 @@ fn global_root_watch_hub_closes_inotify_fd_synchronously_on_last_drop() {
   assert!(output.status.success(), "isolated fd cleanup child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
   assert!(stdout.contains("1 passed"), "isolated fd cleanup child did not execute target test (expected '1 passed'):\nstdout:\n{stdout}\nstderr:\n{stderr}");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_root_watcher_tracks_multiple_aliased_paths_per_wd() {
+  let _hub_guard = watch_hub_lock().read().await;
+  use std::os::unix::fs::symlink;
+
+  let base = TempDir::new_canonical("fs-linux-multipath-wd");
+  let outside = TempDir::new_canonical("fs-linux-multipath-outside");
+  std::fs::write(outside.join("data.txt"), "outside-secret").unwrap();
+
+  // Case 1: Two confined roots share the same inode/wd via an aliased CurDir path;
+  // dropping the second alias must not remove the shared kernel wd for the surviving root.
+  let root = base.join("root");
+  std::fs::create_dir_all(&root).unwrap();
+  std::fs::write(root.join("data.txt"), "inside-ok").unwrap();
+  let root_alias = base.join(".").join("root");
+
+  let fs_surviving = Fs::new();
+  let _mount_surviving = fs_surviving.mount("file:///", Arc::new(LocalFs::confined(&root))).unwrap();
+  let fs_alias = Fs::new();
+  let mount_alias = fs_alias.mount("file:///", Arc::new(LocalFs::confined(&root_alias))).unwrap();
+
+  let data_url = file_url(&root.join("data.txt"));
+  assert_eq!(fs_surviving.read_text(&data_url).await.unwrap(), "inside-ok");
+  assert_eq!(fs_alias.read_text(&data_url).await.unwrap(), "inside-ok");
+
+  // Drop the alias root; surviving root's kernel watch must stay alive.
+  drop(mount_alias);
+  drop(fs_alias);
+
+  // Swap the directory with a symlink to `outside` and verify surviving root invalidates.
+  std::fs::rename(&root, base.join("root_moved")).unwrap();
+  symlink(outside.path(), &root).unwrap();
+  wait_until("surviving root invalidates after alias drop", || async { fs_surviving.read_text(&data_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
+  assert_eq!(fs_surviving.stat(&data_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+  // Case 2: While both aliased roots are live, an event on the shared wd fans out to both.
+  let root2 = base.join("root2");
+  std::fs::create_dir_all(&root2).unwrap();
+  std::fs::write(root2.join("data.txt"), "inside-2").unwrap();
+  let root2_alias = base.join(".").join("root2");
+
+  let fs_a = Fs::new();
+  let _mount_a = fs_a.mount("file:///", Arc::new(LocalFs::confined(&root2))).unwrap();
+  let fs_b = Fs::new();
+  let _mount_b = fs_b.mount("file:///", Arc::new(LocalFs::confined(&root2_alias))).unwrap();
+
+  let data2_url = file_url(&root2.join("data.txt"));
+  assert_eq!(fs_a.read_text(&data2_url).await.unwrap(), "inside-2");
+  assert_eq!(fs_b.read_text(&data2_url).await.unwrap(), "inside-2");
+
+  std::fs::rename(&root2, base.join("root2_moved")).unwrap();
+  symlink(outside.path(), &root2).unwrap();
+  wait_until("alias A invalidates on shared wd event", || async { fs_a.read_text(&data2_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
+  wait_until("alias B invalidates on shared wd event", || async { fs_b.read_text(&data2_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
+}

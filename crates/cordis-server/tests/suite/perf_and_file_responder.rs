@@ -1415,3 +1415,125 @@ async fn rate_limit_client_ip_extractor_matches_request_client_ip_for_rfc7239_fo
   let req_b = Request::get("/rl").with_remote_ip(proxy_peer).with_header("forwarded", "for=198.51.100.20;proto=https");
   assert_eq!(server.inject(req_b).await.status, 200);
 }
+
+#[cfg(all(unix, feature = "static-files"))]
+#[tokio::test(start_paused = true)]
+async fn single_file_root_cache_isolates_distinct_fs_instances_and_remounts() {
+  use cordis_fs::MemoryFs;
+
+  let tmp = TempDir::new("single-file-root-cache-identity");
+  let target_a = tmp.path().join("target_a");
+  let link = tmp.path().join("link");
+  std::fs::create_dir_all(&target_a).unwrap();
+  std::fs::write(target_a.join("hello.txt"), b"from-local-target-a").unwrap();
+  std::os::unix::fs::symlink(&target_a, &link).unwrap();
+
+  let link_str = link.to_string_lossy().into_owned();
+  let link_url = url::Url::from_directory_path(&link).unwrap();
+
+  // 1. Two distinct Fs instances serving the exact same root URL within the 500 ms TTL
+  //    must never share SINGLE_FILE_ROOT_CACHE entries.
+  let fs_local = Fs::new();
+  let _m_local = fs_local.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let fs_mem = Fs::new();
+  let _m_mem = fs_mem.mount("file:///", Arc::new(MemoryFs::new())).unwrap();
+  fs_mem.mkdir_all(&link_url).await.unwrap();
+  fs_mem.write_file(link_url.join("hello.txt").unwrap(), "from-memory-fs").await.unwrap();
+
+  assert_ne!(fs_local.cache_identity().0, fs_mem.cache_identity().0, "distinct Fs instances must have distinct instance_ids");
+
+  let (ctx, srv) = in_mem(no_comp_cfg());
+  let fs_l = fs_local.clone();
+  let root_l = link_str.clone();
+  let _r_l = srv
+    .on(&ctx, "GET", "/local/*path", move |req, res| {
+      let fs_l = fs_l.clone();
+      let root_l = root_l.clone();
+      async move {
+        let rel = req.param("path").unwrap_or("").to_owned();
+        res.send_file(&req, &fs_l, &rel, &SendFileOptions::new().with_root(root_l)).await?;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let fs_m = fs_mem.clone();
+  let root_m = link_str.clone();
+  let _r_m = srv
+    .on(&ctx, "GET", "/mem/*path", move |req, res| {
+      let fs_m = fs_m.clone();
+      let root_m = root_m.clone();
+      async move {
+        let rel = req.param("path").unwrap_or("").to_owned();
+        res.send_file(&req, &fs_m, &rel, &SendFileOptions::new().with_root(root_m)).await?;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let fs_m_nf = fs_mem.clone();
+  let root_m_nf = link_str.clone();
+  let _r_m_nf = typed_get(&srv, &ctx, "/mem-named/*path", move |req: Request| {
+    let fs_m_nf = fs_m_nf.clone();
+    let root_m_nf = root_m_nf.clone();
+    async move {
+      let rel = req.param("path").unwrap_or("").to_owned();
+      NamedFile::open_for_request(&req, &fs_m_nf, &rel, SendFileOptions::new().with_root(root_m_nf)).await
+    }
+  });
+
+  // Warm SINGLE_FILE_ROOT_CACHE with fs_local (resolves `link` -> `target_a`).
+  let r_local = inject_get_raw(&srv, "/local/hello.txt").await;
+  assert_eq!((r_local.status, read_body_bytes(r_local.body).await), (200, b"from-local-target-a".to_vec()));
+
+  // Immediately query fs_mem for the same root URL within the 500 ms TTL (no clock advance).
+  // Must resolve against fs_mem and serve "from-memory-fs", not reuse fs_local's `target_a`.
+  let r_mem = inject_get_raw(&srv, "/mem/hello.txt").await;
+  assert_eq!((r_mem.status, read_body_bytes(r_mem.body).await), (200, b"from-memory-fs".to_vec()));
+  let r_nf_mem = inject_get_raw(&srv, "/mem-named/hello.txt").await;
+  assert_eq!((r_nf_mem.status, read_body_bytes(r_nf_mem.body).await), (200, b"from-memory-fs".to_vec()));
+
+  // 2. Remounting a single Fs instance bumps mount_generation and immediately invalidates
+  //    cached single-file roots within the 500 ms TTL.
+  let fs_remount = Fs::new();
+  let id_initial = fs_remount.cache_identity();
+  let mount_v1 = fs_remount.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let id_v1 = fs_remount.cache_identity();
+  assert_eq!(id_v1.0, id_initial.0);
+  assert!(id_v1.1 > id_initial.1, "mount() must increment mount_generation");
+
+  // Cloned handle shares identical cache_identity().
+  assert_eq!(fs_remount.clone().cache_identity(), id_v1);
+
+  let (ctx_rm, srv_rm) = in_mem(no_comp_cfg());
+  let fs_rm_h = fs_remount.clone();
+  let root_rm = link_str.clone();
+  let _r_rm = srv_rm
+    .on(&ctx_rm, "GET", "/rm/*path", move |req, res| {
+      let fs_rm_h = fs_rm_h.clone();
+      let root_rm = root_rm.clone();
+      async move {
+        let rel = req.param("path").unwrap_or("").to_owned();
+        res.send_file(&req, &fs_rm_h, &rel, &SendFileOptions::new().with_root(root_rm)).await?;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let r_v1 = inject_get_raw(&srv_rm, "/rm/hello.txt").await;
+  assert_eq!((r_v1.status, read_body_bytes(r_v1.body).await), (200, b"from-local-target-a".to_vec()));
+
+  // Unmount LocalFs and mount MemoryFs at the same prefix within the 500 ms TTL.
+  drop(mount_v1);
+  let id_unmounted = fs_remount.cache_identity();
+  assert!(id_unmounted.1 > id_v1.1, "unmounting must increment mount_generation");
+
+  let _mount_v2 = fs_remount.mount("file:///", Arc::new(MemoryFs::new())).unwrap();
+  let id_v2 = fs_remount.cache_identity();
+  assert!(id_v2.1 > id_unmounted.1, "remounting must increment mount_generation");
+  fs_remount.mkdir_all(&link_url).await.unwrap();
+  fs_remount.write_file(link_url.join("hello.txt").unwrap(), "from-remounted-memory").await.unwrap();
+
+  let r_v2 = inject_get_raw(&srv_rm, "/rm/hello.txt").await;
+  assert_eq!((r_v2.status, read_body_bytes(r_v2.body).await), (200, b"from-remounted-memory".to_vec()));
+}

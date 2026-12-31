@@ -508,13 +508,15 @@ pub(crate) mod native {
     validation: Arc<RootValidation>,
   }
 
+  type SharedRootKey = (u64, u64, Url);
+
   struct SharedRootCache {
-    entries: cordis_core::FastMap<Url, SharedRootEntry>,
-    order: std::collections::VecDeque<Url>,
+    entries: cordis_core::FastMap<SharedRootKey, SharedRootEntry>,
+    order: std::collections::VecDeque<SharedRootKey>,
   }
 
   impl SharedRootCache {
-    fn insert(&mut self, key: Url, entry: SharedRootEntry) {
+    fn insert(&mut self, key: SharedRootKey, entry: SharedRootEntry) {
       if !self.entries.contains_key(&key) {
         if self.entries.len() >= SINGLE_FILE_ROOT_CACHE_MAX
           && let Some(evicted) = self.order.pop_front()
@@ -526,7 +528,7 @@ pub(crate) mod native {
       self.entries.insert(key, entry);
     }
 
-    fn remove(&mut self, key: &Url) {
+    fn remove(&mut self, key: &SharedRootKey) {
       if self.entries.remove(key).is_some() {
         self.order.retain(|u| u != key);
       }
@@ -674,7 +676,9 @@ pub(crate) mod native {
   }
 
   async fn resolve_shared_confined_root(fs: &Fs, raw_root: &Url) -> Result<ConfinedRoot, FsError> {
-    let cached = cordis_core::lock::read(&SINGLE_FILE_ROOT_CACHE).entries.get(raw_root).map(|e| (e.root.clone(), e.intercept.clone(), Arc::clone(&e.validation)));
+    let (fs_id, mount_gen) = fs.cache_identity();
+    let key = (fs_id, mount_gen, raw_root.clone());
+    let cached = cordis_core::lock::read(&SINGLE_FILE_ROOT_CACHE).entries.get(&key).map(|e| (e.root.clone(), e.intercept.clone(), Arc::clone(&e.validation)));
     if let Some((root, intercept, v)) = cached
       && let Some(reused) =
         try_reuse_validated_root(fs, raw_root, v, |validation, skipped_validation| Ok(ConfinedRoot { fs: fs.with_intercept(intercept)?, root, validation, skipped_validation })).await?
@@ -685,10 +689,12 @@ pub(crate) mod native {
     let (confined, intercept) = confine_root_dir(fs, real.as_str().trim_end_matches('/'))?;
     let validation = capture_root_validation(fs, raw_root, &confined.root).await.map(Arc::new);
     let mut cache = cordis_core::lock::write(&SINGLE_FILE_ROOT_CACHE);
-    if let Some(validation) = validation {
-      cache.insert(raw_root.clone(), SharedRootEntry { root: confined.root.clone(), intercept, validation });
-    } else {
-      cache.remove(raw_root);
+    if fs.cache_identity() == (fs_id, mount_gen) {
+      if let Some(validation) = validation {
+        cache.insert(key, SharedRootEntry { root: confined.root.clone(), intercept, validation });
+      } else {
+        cache.remove(&key);
+      }
     }
     Ok(confined)
   }
