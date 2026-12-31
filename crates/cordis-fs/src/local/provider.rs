@@ -30,30 +30,6 @@ use std::{
 };
 use url::Url;
 
-const INLINE_READ_MAX: u64 = 64 * 1024;
-const INLINE_BATCH_MAX: usize = 16;
-
-thread_local! {
-  static INLINE_COOP_COUNT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-}
-
-#[inline]
-fn inline_fut<'a, T: Send + 'a>(val: T) -> BoxFuture<'a, T> {
-  let should_yield = INLINE_COOP_COUNT.with(|c| {
-    let next = c.get().wrapping_add(1);
-    c.set(next);
-    (next & 3) == 0
-  });
-  if should_yield {
-    Box::pin(async move {
-      tokio::task::yield_now().await;
-      val
-    })
-  } else {
-    Box::pin(std::future::ready(val))
-  }
-}
-
 struct WatcherSlotGuard {
   slot: Option<Arc<WatcherQuotaSlot>>,
 }
@@ -158,18 +134,12 @@ impl LocalFs {
     })
   }
   fn run_batch<T: Send + 'static>(
-    &self, urls: &[Url], opts: StatOptions, ctx: &OpContext, inline_ok: bool,
-    f: impl Fn(&Url, Option<(&Path, Result<&ConfinedRoot, &FsError>)>, bool, &mut Option<(PathBuf, CapDir)>) -> FsResult<T> + Send + 'static,
+    &self, urls: &[Url], opts: StatOptions, ctx: &OpContext, f: impl Fn(&Url, Option<(&Path, Result<&ConfinedRoot, &FsError>)>, bool, &mut Option<(PathBuf, CapDir)>) -> FsResult<T> + Send + 'static,
   ) -> BoxFuture<'_, Vec<FsResult<T>>> {
     if urls.is_empty() {
       return Box::pin(std::future::ready(Vec::new()));
     }
-    let ctx = self.effective_ctx(ctx);
-    let follow = opts.follow;
-    if inline_ok && urls.len() <= INLINE_BATCH_MAX {
-      return inline_fut(eval_batch(urls, &ctx, &self.roots, follow, &f));
-    }
-    let (urls, roots, len) = (urls.to_vec(), Arc::clone(&self.roots), urls.len());
+    let (ctx, follow, urls, roots, len) = (self.effective_ctx(ctx), opts.follow, urls.to_vec(), Arc::clone(&self.roots), urls.len());
     Box::pin(async move { spawn_fs(move || Ok(eval_batch(&urls, &ctx, &roots, follow, &f))).await.unwrap_or_else(|e| (0..len).map(|_| Err(e.clone())).collect()) })
   }
 }
@@ -257,51 +227,25 @@ impl FsProvider for LocalFs {
   }
   fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
     let max_read_bytes = self.max_read_bytes;
-    let ctx = self.effective_ctx(ctx);
-    let opened = (|| {
-      let (p, t) = to_path_cow(&url)?;
-      assert_file(t, &url)?;
-      open_local(&to_entry(&p), ctx.primary_root(), Some(&self.roots), &url, Op::Read, SafeOpenOptions::read_only(), None)
-    })();
-    let (mut sf, meta) = match opened {
-      Ok(pair) => pair,
-      Err(e) => return ready_fut(Err(e)),
-    };
-    let size_hint = meta.len();
-    if let Err(e) = check_read_limit(size_hint, max_read_bytes, &url) {
-      return ready_fut(Err(e));
-    }
-    if size_hint <= INLINE_READ_MAX {
-      return inline_fut(read_to_eof_std(&mut sf, size_hint, max_read_bytes, &url));
-    }
-    Box::pin(async move { spawn_fs(move || read_to_eof_std(&mut sf, size_hint, max_read_bytes, &url)).await })
+    self.run(url, ctx, true, move |e, _, ctx, r, u| {
+      let (mut sf, meta) = open_local(&e, ctx.primary_root(), Some(&r), &u, Op::Read, SafeOpenOptions::read_only(), None)?;
+      read_to_eof_std(&mut sf, meta.len(), max_read_bytes, &u)
+    })
   }
   fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
-    let (ctx, max_read_bytes) = (self.effective_ctx(ctx), self.max_read_bytes);
+    let max_read_bytes = self.max_read_bytes;
     let (start, end, im) = (opts.start.unwrap_or(0).max(0) as u64, opts.end.map(|e| e.max(0) as u64), opts.if_match);
-    let opened = (|| {
-      let (p, t) = to_path_cow(&url)?;
-      assert_file(t, &url)?;
-      open_local(&to_entry(&p), ctx.primary_root(), Some(&self.roots), &url, Op::Read, SafeOpenOptions::read_only(), im.as_deref())
-    })();
-    let (sf, meta) = match opened {
-      Ok(pair) => pair,
-      Err(e) => return ready_fut(Err(e)),
-    };
-    let (ver, rem) = (Some(to_version(&meta)), end.map(|e| e.saturating_sub(start)));
-    if rem == Some(0) {
-      return ready_fut(Ok(ReadResult { stream: crate::bytes_stream(Vec::new()), version: ver }));
-    }
-    let avail = meta.len().saturating_sub(start);
-    let effective = rem.map_or(avail, |r| r.min(avail));
-    if let Err(e) = check_read_limit(effective, max_read_bytes, &url) {
-      return ready_fut(Err(e));
-    }
-    let meta_len = meta.len();
-    if effective <= INLINE_READ_MAX {
-      return inline_fut(read_initial_chunk(sf, meta_len, start, rem, max_read_bytes, ver, url));
-    }
-    Box::pin(async move { spawn_fs(move || read_initial_chunk(sf, meta_len, start, rem, max_read_bytes, ver, url)).await })
+    self.run(url, ctx, true, move |e, _, ctx, r, u| {
+      let (sf, meta) = open_local(&e, ctx.primary_root(), Some(&r), &u, Op::Read, SafeOpenOptions::read_only(), im.as_deref())?;
+      let (ver, rem) = (Some(to_version(&meta)), end.map(|e| e.saturating_sub(start)));
+      if rem == Some(0) {
+        return Ok(ReadResult { stream: crate::bytes_stream(Vec::new()), version: ver });
+      }
+      let meta_len = meta.len();
+      let avail = meta_len.saturating_sub(start);
+      check_read_limit(rem.map_or(avail, |r| r.min(avail)), max_read_bytes, &u)?;
+      read_initial_chunk(sf, meta_len, start, rem, max_read_bytes, ver, u)
+    })
   }
   fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
     if let Err(e) = validate_write_opts(&opts, &url) {
@@ -431,11 +375,7 @@ impl FsProvider for LocalFs {
     })())
   }
   fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
-    let ctx = self.effective_ctx(ctx);
-    inline_fut((|| {
-      let (p, t) = to_path_cow(&url)?;
-      stat_sync(&to_entry(&p), ctx.primary_root(), Some(&self.roots), follow, t, &url)
-    })())
+    self.run(url, ctx, false, move |e, t, ctx, r, u| stat_sync(&e, ctx.primary_root(), Some(&r), follow, t, &u))
   }
   fn statfs(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<StatFs>> {
     self.run(url, ctx, false, |e, t, ctx, r, u| statfs_sync(&e, ctx.primary_root(), Some(&r), t, &u))
@@ -480,9 +420,10 @@ impl FsProvider for LocalFs {
     self.run(url, ctx, false, |p, t, ctx, r, u| resolve_realpath_sync(&p, t, ctx.primary_root(), Some(&r), &u, false).map(|url| RealpathResult { url }))
   }
   fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
-    let ctx = self.effective_ctx(ctx);
-    let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&self.roots), &url, Op::Other, false)));
-    inline_fut(resolve_with_root(&url, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, None, None, None).map(|r| ResolveAndStatResult { url: r.url, stats: r.stats }))
+    self.spawn_with(ctx, move |ctx, r| {
+      let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&r), &url, Op::Other, false)));
+      resolve_with_root(&url, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, None, None, None).map(|r| ResolveAndStatResult { url: r.url, stats: r.stats })
+    })
   }
   fn open(&self, url: Url, opts: OpenOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
     if let Err(e) = validate_open_opts(&opts, &url) {
@@ -510,12 +451,11 @@ impl FsProvider for LocalFs {
     })
   }
   fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
-    self.run_batch(urls, opts, ctx, true, |u, opened, follow, bp| resolve_with_root(u, opened, follow, None, None, Some(bp)).map(|r| ResolveAndStatResult { url: r.url, stats: r.stats }))
+    self.run_batch(urls, opts, ctx, |u, opened, follow, bp| resolve_with_root(u, opened, follow, None, None, Some(bp)).map(|r| ResolveAndStatResult { url: r.url, stats: r.stats }))
   }
   fn resolve_and_open_batch(&self, urls: &[Url], opts: StatOptions, inline_limit: usize, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndOpenResult>>> {
     let max_read_bytes = self.max_read_bytes;
-    let inline_ok = (inline_limit as u64) <= INLINE_READ_MAX;
-    self.run_batch(urls, opts, ctx, inline_ok, move |u, opened, follow, bp| resolve_with_root(u, opened, follow, Some(inline_limit), max_read_bytes, Some(bp)))
+    self.run_batch(urls, opts, ctx, move |u, opened, follow, bp| resolve_with_root(u, opened, follow, Some(inline_limit), max_read_bytes, Some(bp)))
   }
   fn walk(
     &self, root: Url, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>, ctx: &OpContext,

@@ -1348,3 +1348,86 @@ async fn opened_file_poll_write_vectored_pending_cancel_and_buffer_change() {
     assert_eq!(f.stream_position().await.unwrap(), 2);
   }
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+#[tokio::test(flavor = "current_thread")]
+async fn local_fs_async_ops_offload_and_do_not_stall_single_threaded_runtime() {
+  use cordis_fs::{FsProvider, LocalFs, OpContext, OpenedBody, ReadOptions, StatOptions, collect_stream};
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  let dir = crate::common::TestDir::new("local-nonblocking-rt");
+  let payload = b"hello non-blocking local fs";
+  let url_a = dir.url("a.txt");
+  let url_b = dir.url("b.txt");
+  let batch = [url_a.clone(), url_b.clone()];
+  let ctx = OpContext::unconfined();
+
+  // 1. Cold confined LocalFs: constructing any of the 6 async futures must not perform
+  //    eager inline filesystem opens, metadata syscalls, reads, or RootCache/watcher setup
+  //    on the calling async worker thread. Creating the files only AFTER constructing the
+  //    futures proves no blocking I/O ran inline during the method calls.
+  let confined = LocalFs::confined(dir.path());
+  let fut_stat = confined.stat(url_a.clone(), true, &ctx);
+  let fut_read_bytes = confined.read_bytes(url_a.clone(), &ctx);
+  let fut_read = confined.read(url_a.clone(), ReadOptions::default(), &ctx);
+  let fut_resolve_stat = confined.resolve_and_stat(url_a.clone(), true, &ctx);
+  let fut_stat_batch = confined.resolve_and_stat_batch(&batch, StatOptions::default(), &ctx);
+  let fut_open_batch = confined.resolve_and_open_batch(&batch, StatOptions::default(), 64 * 1024, &ctx);
+
+  dir.write("a.txt", payload);
+  dir.write("b.txt", payload);
+
+  assert_eq!(fut_stat.await.unwrap().size, payload.len() as u64);
+  assert_eq!(fut_read_bytes.await.unwrap(), payload);
+  let rd = fut_read.await.unwrap();
+  assert_eq!(collect_stream(rd.stream).await.unwrap(), payload);
+  assert_eq!(fut_resolve_stat.await.unwrap().stats.size, payload.len() as u64);
+  let stat_res = fut_stat_batch.await;
+  assert_eq!(stat_res.len(), 2);
+  assert_eq!(stat_res[0].as_ref().unwrap().stats.size, payload.len() as u64);
+  let open_res = fut_open_batch.await;
+  assert_eq!(open_res.len(), 2);
+  match &open_res[0].as_ref().unwrap().body {
+    OpenedBody::Inline(bytes) => assert_eq!(bytes.as_slice(), payload),
+    _ => panic!("expected inline body"),
+  }
+
+  // 2. Concurrent sibling task on the same single-threaded Tokio runtime makes progress while LocalFs ops run.
+  let unconfined = std::sync::Arc::new(LocalFs::new());
+  let confined = std::sync::Arc::new(LocalFs::confined(dir.path()));
+  let stop = std::sync::Arc::new(AtomicBool::new(false));
+  let ticks = std::sync::Arc::new(AtomicUsize::new(0));
+  let stop_bg = std::sync::Arc::clone(&stop);
+  let ticks_bg = std::sync::Arc::clone(&ticks);
+  let ticker = tokio::spawn(async move {
+    while !stop_bg.load(Ordering::Acquire) {
+      ticks_bg.fetch_add(1, Ordering::AcqRel);
+      tokio::task::yield_now().await;
+    }
+  });
+
+  let mut ops = Vec::new();
+  for i in 0..8usize {
+    let fs_ref = if i % 2 == 0 { std::sync::Arc::clone(&confined) } else { std::sync::Arc::clone(&unconfined) };
+    let u = url_a.clone();
+    let b = batch.clone();
+    ops.push(tokio::spawn(async move {
+      let c = OpContext::unconfined();
+      for _ in 0..4 {
+        assert_eq!(fs_ref.stat(u.clone(), true, &c).await.unwrap().size, payload.len() as u64);
+        assert_eq!(fs_ref.read_bytes(u.clone(), &c).await.unwrap(), payload);
+        let rd = fs_ref.read(u.clone(), ReadOptions::default(), &c).await.unwrap();
+        assert_eq!(collect_stream(rd.stream).await.unwrap(), payload);
+        assert_eq!(fs_ref.resolve_and_stat(u.clone(), true, &c).await.unwrap().stats.size, payload.len() as u64);
+        assert_eq!(fs_ref.resolve_and_stat_batch(&b, StatOptions::default(), &c).await.len(), 2);
+        assert_eq!(fs_ref.resolve_and_open_batch(&b, StatOptions::default(), 64 * 1024, &c).await.len(), 2);
+      }
+    }));
+  }
+  for h in ops {
+    h.await.unwrap();
+  }
+  stop.store(true, Ordering::Release);
+  ticker.await.unwrap();
+  assert!(ticks.load(Ordering::Acquire) > 0, "sibling async task was stalled on single-threaded Tokio runtime");
+}
