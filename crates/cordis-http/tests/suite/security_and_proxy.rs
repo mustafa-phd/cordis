@@ -1467,6 +1467,8 @@ http_test!(proxy_and_direct_strict_framing_floods_and_header_validation, {
       ("/no-col", b"HTTP/1.1 200 OK\r\nBadHeader\r\nContent-Length: 2\r\n\r\nok"),
       ("/obs-sp", b"HTTP/1.1 200 OK\r\nX-T: a\r\n fold\r\nContent-Length: 2\r\n\r\nok"),
       ("/obs-tb", b"HTTP/1.1 200 OK\r\nX-T: a\r\n\tfold\r\nContent-Length: 2\r\n\r\nok"),
+      ("/bare-cr-st", b"HTTP/1.1 200 O\rK\r\nContent-Length: 2\r\n\r\nok"),
+      ("/bare-cr-hv", b"HTTP/1.1 200 OK\r\nX-T: a\rb\r\nContent-Length: 2\r\n\r\nok"),
       ("/ok-2", b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nreused-ok"),
     ],
     b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nclean-ok",
@@ -1489,7 +1491,7 @@ http_test!(proxy_and_direct_strict_framing_floods_and_header_validation, {
     assert!(srv.accepted_conns() > c);
   }
   for (h, base) in [(&hd, srv.url()), (&hp, "http://example.test".into())] {
-    for p in ["/no-col", "/obs-sp", "/obs-tb", "/te-cl", "/c-dup"] {
+    for p in ["/no-col", "/obs-sp", "/obs-tb", "/bare-cr-st", "/bare-cr-hv", "/te-cl", "/c-dup"] {
       expect_err_code(h.get(format!("{base}{p}")).send().await, HttpErrorCode::ProtocolError);
       let c = srv.accepted_conns();
       assert_eq!(get_text(h, &format!("{base}/clean")).await, "clean-ok");

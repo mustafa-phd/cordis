@@ -88,68 +88,80 @@ fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &
     Err((true, format!("missing Rust target `{target}` in sysroot `{sysroot}`; run `rustup target add {target}`")))
   }
 }
-fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>) -> Option<PathBuf> {
-  let with_exe = |p: PathBuf| -> Option<PathBuf> {
-    let false = p.is_file() else { return Some(p) };
-    let ext = std::env::consts::EXE_SUFFIX;
-    (!ext.is_empty() && !prog.ends_with(ext)).then(|| PathBuf::from(format!("{}{ext}", p.display()))).filter(|q| q.is_file())
-  };
-  let false = prog.contains(['/', '\\']) else { return with_exe(resolve_relative_path(source_dir, prog)) };
-  penv.get("PATH").filter(|s| !s.is_empty()).and_then(|pv| std::env::split_paths(pv).find_map(|d| with_exe(d.join(prog))))
+#[cfg(windows)]
+pub(super) const NODE_BIN_SUFFIXES: &[&str] = &[".cmd", ".exe", ""];
+#[cfg(not(windows))]
+pub(super) const NODE_BIN_SUFFIXES: &[&str] = &[""];
+
+pub(super) fn append_bin_suffix<'a>(prog: &'a str, suffix: &str) -> std::borrow::Cow<'a, str> {
+  if suffix.is_empty() || prog.ends_with(suffix) { std::borrow::Cow::Borrowed(prog) } else { std::borrow::Cow::Owned(format!("{prog}{suffix}")) }
 }
-fn resolve_bin_in_dir(dir: &Path, prog: &str, check_cmd: bool) -> Option<PathBuf> {
-  if cfg!(windows) {
-    let suffixes: &[&str] = if check_cmd { &[".cmd", ".exe", ""] } else { &[".exe", ""] };
-    suffixes.iter().find_map(|ext| {
-      let cand = if ext.is_empty() || prog.ends_with(ext) { dir.join(prog) } else { dir.join(format!("{prog}{ext}")) };
-      cand.is_file().then_some(cand)
-    })
+fn with_exe_suffix(path: PathBuf, prog: &str) -> Option<PathBuf> {
+  let false = path.is_file() else { return Some(path) };
+  let ext = std::env::consts::EXE_SUFFIX;
+  (!ext.is_empty() && !prog.ends_with(ext)).then(|| PathBuf::from(format!("{}{ext}", path.display()))).filter(|q| q.is_file())
+}
+
+fn non_empty_env_path(env_var: &impl Fn(&str) -> Option<std::ffi::OsString>, key: &str) -> Option<PathBuf> {
+  let raw = env_var(key)?;
+  if let Some(s) = raw.to_str() {
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
   } else {
-    let cand = dir.join(prog);
-    cand.is_file().then_some(cand)
+    (!raw.is_empty()).then(|| PathBuf::from(raw))
   }
 }
-fn resolve_local_node_bin(source_dir: &Path, prog: &str) -> Option<PathBuf> {
+
+fn find_local_node_bin(prog: &str, source_dir: &Path) -> Option<PathBuf> {
   let canon_src = std::fs::canonicalize(source_dir).ok()?;
-  let cand = resolve_bin_in_dir(&canon_src.join("node_modules").join(".bin"), prog, true)?;
-  canonicalize_under_canon_root(&canon_src, &cand, false).ok().filter(|p| p.is_file())
+  let bin_dir = source_dir.join("node_modules").join(".bin");
+  for suffix in NODE_BIN_SUFFIXES {
+    let name = append_bin_suffix(prog, suffix);
+    let cand = bin_dir.join(name.as_ref());
+    if let Ok(resolved) = canonicalize_under_canon_root(&canon_src, &cand, false)
+      && resolved.is_file()
+    {
+      return Some(resolved);
+    }
+  }
+  None
 }
-pub(super) fn resolve_preset_executable(prog: &str, source_dir: &Path, env_get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-  let non_empty_env_dir = |key: &str| {
-    env_get(key).and_then(|v| match v.to_str() {
-      Some(s) => {
-        let t = s.trim();
-        (!t.is_empty()).then(|| PathBuf::from(t))
-      }
-      None => (!v.is_empty()).then(|| PathBuf::from(v)),
-    })
-  };
-  match prog {
-    "jco" | "tsc" => {
-      if let Some(local) = resolve_local_node_bin(source_dir, prog) {
-        return Some(local);
-      }
-    }
-    "componentize-py" => {
-      if let Some(venv) = non_empty_env_dir("VIRTUAL_ENV") {
-        let subdirs: &[&str] = if cfg!(windows) { &["Scripts", "bin"] } else { &["bin"] };
-        if let Some(found) = subdirs.iter().find_map(|sub| resolve_bin_in_dir(&venv.join(sub), prog, true)) {
-          return Some(found);
-        }
-      }
-    }
-    "clang" | "clang++" => {
-      if let Some(sdk) = non_empty_env_dir("WASI_SDK_PATH")
-        && let Some(found) = resolve_bin_in_dir(&sdk.join("bin"), prog, false)
-      {
+
+fn find_in_path_env(prog: &str, env_var: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+  env_var("PATH").filter(|s| !s.is_empty()).and_then(|pv| std::env::split_paths(&pv).find_map(|d| with_exe_suffix(d.join(prog), prog)))
+}
+
+fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>) -> Option<PathBuf> {
+  let false = prog.contains(['/', '\\']) else { return with_exe_suffix(resolve_relative_path(source_dir, prog), prog) };
+  find_in_path_env(prog, &|k| penv.get(k).map(std::ffi::OsString::from))
+}
+
+pub(super) fn resolve_preset_executable(prog: &str, source_dir: &Path, env_var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+  if matches!(prog, "jco" | "tsc")
+    && let Some(local) = find_local_node_bin(prog, source_dir)
+  {
+    return Some(local);
+  }
+  if prog == "componentize-py"
+    && let Some(venv) = non_empty_env_path(&env_var, "VIRTUAL_ENV")
+  {
+    #[cfg(windows)]
+    let bin_dirs: &[&str] = &["Scripts", "bin"];
+    #[cfg(not(windows))]
+    let bin_dirs: &[&str] = &["bin"];
+    for sub in bin_dirs {
+      if let Some(found) = with_exe_suffix(venv.join(sub).join(prog), prog) {
         return Some(found);
       }
     }
-    _ => {}
   }
-  let path_val = env_get("PATH")?;
-  let check_cmd = matches!(prog, "jco" | "tsc" | "componentize-py");
-  (!path_val.is_empty()).then(|| std::env::split_paths(&path_val).find_map(|d| resolve_bin_in_dir(&d, prog, check_cmd))).flatten()
+  if matches!(prog, "clang" | "clang++")
+    && let Some(sdk) = non_empty_env_path(&env_var, "WASI_SDK_PATH")
+    && let Some(found) = with_exe_suffix(sdk.join("bin").join(prog), prog)
+  {
+    return Some(found);
+  }
+  find_in_path_env(prog, &env_var)
 }
 pub(super) const PRESET_BUILD_HOST_ENV_ALLOWLIST: &[&str] = &[
   "PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TERM", "SYSTEMROOT", "WINDIR", "RUSTUP_HOME", "CARGO_TARGET_DIR", "WASI_SDK_PATH", "GOPATH", "GOMODCACHE", "GOCACHE",

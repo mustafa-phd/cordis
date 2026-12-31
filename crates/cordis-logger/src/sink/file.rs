@@ -272,6 +272,7 @@ impl FileExporter {
     if limit == Some(0) || config.max_files == Some(0) || cap == 0 || max_bytes == 0 {
       return Err(invalid("rotation size, max_files, queue_capacity, and queue_max_bytes must be greater than 0"));
     }
+    config.exporter.validate().map_err(invalid)?;
     let path = &config.path;
     let file_name = (!path.as_os_str().is_empty() && !has_trailing_separator(path)).then(|| path.file_name()?.to_str()).flatten().ok_or_else(|| invalid("invalid log file name"))?.to_owned();
     let dir = create_dir_all_nofollow(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")), true)?;

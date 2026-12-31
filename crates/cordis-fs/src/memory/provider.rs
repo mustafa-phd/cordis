@@ -177,24 +177,17 @@ impl FsProvider for MemoryFs {
       keys.reverse();
       let detached: Vec<_> =
         keys.into_iter().filter_map(|old_k| Some((old_k.clone(), if old_k == s_key { d_key.clone() } else { format!("{d_key}{}", &old_k[s_key.len()..]) }, store.remove(&old_k)?))).collect();
-      let (mut removes, mut creates) = if hw { (Vec::with_capacity(detached.len() * 2), Vec::with_capacity(detached.len())) } else { (Vec::new(), Vec::new()) };
+      let mut events = Vec::with_capacity(if hw { detached.len() } else { 0 });
       for (old_k, new_k, entry) in detached.into_iter().rev() {
         if hw {
           let is_d = entry.is_dir();
-          removes.push((old_k, is_d, if is_d { WatchEventKind::RemoveDir } else { WatchEventKind::Remove }));
-          let k = match (is_d, d_ok && !src_dir) {
-            (true, _) => WatchEventKind::CreateDir,
-            (_, true) => WatchEventKind::Modify,
-            _ => WatchEventKind::Create,
-          };
-          creates.push((new_k.clone(), is_d, k));
+          events.push(PendingEvent::rename(old_k, new_k.clone(), is_d, d_ok && !src_dir));
         }
         store.insert(new_k, entry);
       }
-      removes.extend(creates);
       store.touch_parent(&s_key, now);
       store.touch_parent(&d_key, now);
-      Ok(((), hw.then_some((sl.root, removes))))
+      Ok(((), (hw && !events.is_empty()).then_some((sl.root, events))))
     })
   }
   fn open(&self, url: Url, opts: OpenOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
@@ -396,7 +389,7 @@ impl FsProvider for MemoryFs {
               None => {
                 st.root_mut(&loc.root, now).insert_dir_with_mode(&self.inner.quota, cur.clone(), now, mode, &loc.url)?;
                 if hw {
-                  events.push((cur.clone(), true, WatchEventKind::CreateDir));
+                  events.push(PendingEvent::simple(cur.clone(), true, WatchEventKind::CreateDir));
                 }
               }
             }

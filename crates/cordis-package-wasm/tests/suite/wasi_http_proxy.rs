@@ -1577,33 +1577,7 @@ async fn wasi_http_finish_before_stream_drop_and_per_chunk_cap_and_trailers() {
   f_tr.dispose().await.expect("dispose trailers");
 }
 fn build_sdk_http_component(crate_name: &str, lib_rs: &str) -> Vec<u8> {
-  use std::path::Path;
-  use std::process::Command;
-  assert!(common::has_wasm32_wasip2_target(), "wasm32-wasip2 target is required");
-  let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates dir");
-  let sdk_src_dir = crates_dir.join("cordis-package-sdk");
-  let dir = TempDir::new(crate_name);
-  let target_dir = dir.path().join("target");
-  let src_dir = dir.path().join("src");
-  std::fs::create_dir_all(&src_dir).expect("mkdir src");
-  let cargo_toml = format!(
-    "[workspace]\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\ncordis-package-sdk = {{ path = {:?}, features = [\"wasi-http\"] }}\n",
-    sdk_src_dir
-  );
-  std::fs::write(dir.path().join("Cargo.toml"), cargo_toml).expect("write Cargo.toml");
-  std::fs::write(src_dir.join("lib.rs"), lib_rs).expect("write lib.rs");
-  let status = Command::new("cargo")
-    .env("CARGO_INCREMENTAL", "0")
-    .arg("build")
-    .arg("--manifest-path")
-    .arg(dir.path().join("Cargo.toml"))
-    .args(["--target", "wasm32-wasip2", "--target-dir"])
-    .arg(&target_dir)
-    .status()
-    .expect("spawn cargo build for sdk wasm32-wasip2 guest");
-  assert!(status.success(), "cargo build failed for {crate_name}: {status}");
-  let wasm_name = format!("{}.wasm", crate_name.replace('-', "_"));
-  std::fs::read(target_dir.join("wasm32-wasip2").join("debug").join(wasm_name)).expect("read compiled wasm32-wasip2 component")
+  common::build_sdk_wasm32_wasip2_component(crate_name, &["wasi-http"], lib_rs)
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wasi_http_sdk_wasm32_wasip2_export_macros_and_large_outgoing_body() {

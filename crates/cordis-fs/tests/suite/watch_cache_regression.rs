@@ -468,11 +468,10 @@ async fn global_root_watch_hub_shares_single_inotify_across_200_confined_roots_a
 }
 
 #[cfg(target_os = "linux")]
+#[ignore = "invoked by global_root_watch_hub_closes_inotify_fd_synchronously_on_last_drop"]
 #[tokio::test]
 async fn global_root_watch_hub_zero_fd_child_helper() {
-  if std::env::var_os("CORDIS_FS_ROOT_HUB_FD_CHILD").is_none() {
-    return;
-  }
+  assert!(std::env::var_os("CORDIS_FS_ROOT_HUB_FD_CHILD").is_some(), "global_root_watch_hub_zero_fd_child_helper requires CORDIS_FS_ROOT_HUB_FD_CHILD=1");
   assert_eq!(count_root_watch_threads(), 0, "expected 0 cordis-fs-root threads initially");
   assert_eq!(count_inotify_fds(), 0, "expected 0 inotify fds initially");
 
@@ -503,8 +502,11 @@ fn global_root_watch_hub_closes_inotify_fd_synchronously_on_last_drop() {
   let exe = std::env::current_exe().expect("current_exe");
   let output = std::process::Command::new(exe)
     .env("CORDIS_FS_ROOT_HUB_FD_CHILD", "1")
-    .args(["--exact", "watch_cache_regression::global_root_watch_hub_zero_fd_child_helper", "--nocapture"])
+    .args(["--exact", "watch_cache_regression::global_root_watch_hub_zero_fd_child_helper", "--ignored", "--nocapture"])
     .output()
     .expect("spawn child test");
-  assert!(output.status.success(), "isolated fd cleanup child failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+  let stdout = String::from_utf8_lossy(&output.stdout);
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  assert!(output.status.success(), "isolated fd cleanup child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+  assert!(stdout.contains("1 passed"), "isolated fd cleanup child did not execute target test (expected '1 passed'):\nstdout:\n{stdout}\nstderr:\n{stderr}");
 }
