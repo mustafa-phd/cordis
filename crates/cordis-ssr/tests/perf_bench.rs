@@ -805,6 +805,75 @@ fn perf_bench_cordis_ssr_escape_swar() {
 
 #[test]
 #[ignore]
+fn perf_bench_cordis_ssr_escape_16_127() {
+  use cordis_ssr::{find_attr_escape, find_text_escape};
+
+  let text_clean_64 = "Server-side rendered HTML content without any special characters";
+  let text_clean_112 = "Server-side rendered HTML content without any special characters in this hundred and twelve byte clean benchmark";
+  let text_dirty_24_early = "A & B clean text padding";
+  let text_dirty_64_early = "A & B server-side rendered HTML content without special trailing";
+  let text_dirty_64_late = "Server-side rendered HTML content without special chars until <&";
+  let text_dirty_112_early = "A < B server-side rendered HTML content without any special characters in this hundred and twelve byte benchmark";
+  let text_dirty_112_mid = "Server-side rendered HTML content with a single & right in the middle of this hundred and twelve byte benchmark!";
+  let attr_clean_112 = "https://cdn.example.com/assets/v2/bundles/app.min.abcdef0123456789/chunks/dashboard-overview-panel.production.js";
+  let attr_dirty_64_early = "x=\"1\" https://cdn.example.com/assets/v2/bundles/app.min.01234.js";
+  let attr_dirty_112_early = "x=\"1\" https://cdn.example.com/assets/v2/bundles/app.min.abcdef0123456789/chunks/dashboard-overview-panel.prod.js";
+  let attr_dirty_112_late = "https://cdn.example.com/assets/v2/bundles/app.min.abcdef0123456789/chunks/dashboard-overview-panel.prod.js?a=1&b";
+
+  let mut buf = String::with_capacity(256);
+
+  bench("find_text_clean_64", 2_000_000, || {
+    black_box(find_text_escape(black_box(text_clean_64.as_bytes())));
+  });
+  bench("find_text_clean_112", 2_000_000, || {
+    black_box(find_text_escape(black_box(text_clean_112.as_bytes())));
+  });
+  bench("find_text_dirty_24_early", 2_000_000, || {
+    black_box(find_text_escape(black_box(text_dirty_24_early.as_bytes())));
+  });
+  bench("find_text_dirty_64_early", 2_000_000, || {
+    black_box(find_text_escape(black_box(text_dirty_64_early.as_bytes())));
+  });
+  bench("find_text_dirty_64_late", 2_000_000, || {
+    black_box(find_text_escape(black_box(text_dirty_64_late.as_bytes())));
+  });
+  bench("find_text_dirty_112_early", 2_000_000, || {
+    black_box(find_text_escape(black_box(text_dirty_112_early.as_bytes())));
+  });
+  bench("find_text_dirty_112_mid", 2_000_000, || {
+    black_box(find_text_escape(black_box(text_dirty_112_mid.as_bytes())));
+  });
+  bench("find_attr_clean_112", 2_000_000, || {
+    black_box(find_attr_escape(black_box(attr_clean_112.as_bytes())));
+  });
+  bench("find_attr_dirty_64_early", 2_000_000, || {
+    black_box(find_attr_escape(black_box(attr_dirty_64_early.as_bytes())));
+  });
+  bench("find_attr_dirty_112_early", 2_000_000, || {
+    black_box(find_attr_escape(black_box(attr_dirty_112_early.as_bytes())));
+  });
+  bench("find_attr_dirty_112_late", 2_000_000, || {
+    black_box(find_attr_escape(black_box(attr_dirty_112_late.as_bytes())));
+  });
+  bench("write_text_dirty_64_early", 1_000_000, || {
+    buf.clear();
+    write_escaped_text(black_box(text_dirty_64_early), &mut buf);
+    black_box(buf.len());
+  });
+  bench("write_text_dirty_112_early", 1_000_000, || {
+    buf.clear();
+    write_escaped_text(black_box(text_dirty_112_early), &mut buf);
+    black_box(buf.len());
+  });
+  bench("write_attr_dirty_112_early", 1_000_000, || {
+    buf.clear();
+    write_escaped_attr(black_box(attr_dirty_112_early), &mut buf);
+    black_box(buf.len());
+  });
+}
+
+#[test]
+#[ignore]
 fn perf_bench_cordis_ssr_hot_paths() {
   use cordis_ssr::{CleanHtmlScanState, DeferredPayload, defer_payload, is_safe_css, scan_clean_html_chunk};
 

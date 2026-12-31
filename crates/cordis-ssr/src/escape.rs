@@ -68,17 +68,108 @@ fn push_esc_html_byte<const ATTR: bool>(c: u8, o: &mut String) {
   }
 }
 #[inline(always)]
-fn find_html_swar<const ATTR: bool>(b: &[u8]) -> Option<usize> {
+const fn swar_js_mask(w: u64) -> u64 {
+  has_zero_byte(w & 0xE0E0_E0E0_E0E0_E0E0)
+    | has_zero_byte((w & 0xFBFB_FBFB_FBFB_FBFB) ^ 0x2222_2222_2222_2222)
+    | has_zero_byte((w & 0xFDFD_FDFD_FDFD_FDFD) ^ 0x3C3C_3C3C_3C3C_3C3C)
+    | has_zero_byte(w ^ 0x5C5C_5C5C_5C5C_5C5C)
+    | has_zero_byte(w ^ 0xE2E2_E2E2_E2E2_E2E2)
+}
+trait EscapeSpec {
+  fn is_dirty(c: u8) -> bool;
+  fn swar_mask(w: u64) -> u64;
+}
+struct HtmlTextSpec;
+impl EscapeSpec for HtmlTextSpec {
+  #[inline(always)]
+  fn is_dirty(c: u8) -> bool {
+    ((c & 0xFD) == 0x3C) | (c == b'&')
+  }
+  #[inline(always)]
+  fn swar_mask(w: u64) -> u64 {
+    swar_text_mask(w)
+  }
+}
+struct HtmlAttrSpec;
+impl EscapeSpec for HtmlAttrSpec {
+  #[inline(always)]
+  fn is_dirty(c: u8) -> bool {
+    ((c & 0xFE) == 0x26) | ((c & 0xFD) == 0x3C) | (c == b'"')
+  }
+  #[inline(always)]
+  fn swar_mask(w: u64) -> u64 {
+    swar_attr_mask(w)
+  }
+}
+struct JsStringSpec;
+impl EscapeSpec for JsStringSpec {
+  #[inline(always)]
+  fn is_dirty(c: u8) -> bool {
+    ((c & 0xE0) == 0) | ((c & 0xFB) == 0x22) | ((c & 0xFD) == 0x3C) | (c == b'\\') | (c == 0xE2)
+  }
+  #[inline(always)]
+  fn swar_mask(w: u64) -> u64 {
+    swar_js_mask(w)
+  }
+}
+#[inline(always)]
+fn simd_dirty_16<S: EscapeSpec>(chunk: &[u8; 16]) -> bool {
+  let mut m = [0u8; 16];
+  for i in 0..16 {
+    m[i] = u8::from(S::is_dirty(chunk[i]));
+  }
+  m != [0u8; 16]
+}
+#[inline(always)]
+fn find_in_dirty_chunk_16<S: EscapeSpec>(chunk: &[u8; 16]) -> usize {
+  let lo = u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
+  let m_lo = S::swar_mask(lo);
+  if m_lo != 0 {
+    return first_mask_offset(m_lo);
+  }
+  let hi = u64::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15]]);
+  8 + first_mask_offset(S::swar_mask(hi))
+}
+#[inline(always)]
+fn find_dirty_simd_16<S: EscapeSpec>(b: &[u8]) -> Option<usize> {
+  let (chunks, rem) = b.as_chunks::<16>();
+  let mut off = 0usize;
+  for chunk in chunks {
+    if simd_dirty_16::<S>(chunk) {
+      return Some(off + find_in_dirty_chunk_16::<S>(chunk));
+    }
+    off += 16;
+  }
+  if !rem.is_empty()
+    && let Some(tail) = b.last_chunk::<16>()
+    && simd_dirty_16::<S>(tail)
+  {
+    return Some((b.len() - 16) + find_in_dirty_chunk_16::<S>(tail));
+  }
+  None
+}
+#[inline(always)]
+fn find_dirty_swar_8<S: EscapeSpec>(b: &[u8]) -> Option<usize> {
   let (chunks, rem) = b.as_chunks::<8>();
   let mut off = 0usize;
   for chunk in chunks {
-    let m = swar_html_mask::<ATTR>(u64::from_le_bytes(*chunk));
+    let m = S::swar_mask(u64::from_le_bytes(*chunk));
     if m != 0 {
       return Some(off + first_mask_offset(m));
     }
     off += 8;
   }
-  rem.iter().position(|&c| is_esc_byte::<ATTR>(c)).map(|j| off + j)
+  if !rem.is_empty() {
+    if let Some(tail) = b.last_chunk::<8>() {
+      let m = S::swar_mask(u64::from_le_bytes(*tail));
+      if m != 0 {
+        return Some((b.len() - 8) + first_mask_offset(m));
+      }
+      return None;
+    }
+    return rem.iter().position(|&c| S::is_dirty(c)).map(|j| off + j);
+  }
+  None
 }
 #[inline(always)]
 fn push_clean_seg(s: &str, b: &[u8], last: usize, pos: usize, o: &mut String) {
@@ -172,39 +263,89 @@ pub(crate) fn write_escaped_attr_preserving_entities(s: &str, o: &mut String) {
   o.push_str(&s[last..]);
 }
 #[inline(always)]
-fn simd_acc_16<const ATTR: bool>(chunk: &[u8; 16], acc: &mut [u8; 16]) {
-  for i in 0..16 {
-    let c = chunk[i];
-    acc[i] |= if ATTR { u8::from(((c & 0xFE) == 0x26) | ((c & 0xFD) == 0x3C) | (c == b'"')) } else { u8::from(((c & 0xFD) == 0x3C) | (c == b'&')) };
-  }
-}
-#[inline(always)]
-fn find_html_escape_simd<const ATTR: bool>(b: &[u8]) -> Option<usize> {
-  let (chunks, rem) = b.as_chunks::<16>();
-  let mut acc = [0u8; 16];
-  for chunk in chunks {
-    simd_acc_16::<ATTR>(chunk, &mut acc);
-  }
-  if !rem.is_empty()
-    && let Some(tail) = b.last_chunk::<16>()
-  {
-    simd_acc_16::<ATTR>(tail, &mut acc);
-  }
-  (acc != [0u8; 16]).then(|| find_html_swar::<ATTR>(b)).flatten()
-}
-#[inline(always)]
 fn find_html_escape<const ATTR: bool>(b: &[u8]) -> Option<usize> {
-  if !ATTR && b.len() >= 128 {
+  if b.len() < 32 {
+    if ATTR { find_dirty_swar_8::<HtmlAttrSpec>(b) } else { find_dirty_swar_8::<HtmlTextSpec>(b) }
+  } else if !ATTR {
     memchr3(b'&', b'<', b'>', b)
-  } else if b.len() < 16 {
-    find_html_swar::<ATTR>(b)
-  } else if b.len() < 128 {
-    find_html_escape_simd::<ATTR>(b)
   } else {
     match memchr3(b'&', b'<', b'>', b) {
       None => memchr2(b'"', b'\'', b),
       Some(p1) => Some(memchr2(b'"', b'\'', &b[..p1]).unwrap_or(p1)),
     }
+  }
+}
+const HEX: &[u8; 16] = b"0123456789abcdef";
+#[inline(always)]
+fn push_js_esc(s: &str, b: &[u8], pos: usize, last: &mut usize, out: &mut String) {
+  let c = b[pos];
+  let (rep, step) = match c {
+    b'"' => ("\\\"", 1),
+    b'\\' => ("\\\\", 1),
+    b'\n' => ("\\n", 1),
+    b'\r' => ("\\r", 1),
+    b'\t' => ("\\t", 1),
+    b'<' => ("\\u003c", 1),
+    b'>' => ("\\u003e", 1),
+    b'&' => ("\\u0026", 1),
+    0xE2 if is_ls_or_ps(b, pos) => (if b[pos + 2] == 0xA8 { "\\u2028" } else { "\\u2029" }, 3),
+    0x00..=0x1F => {
+      if *last < pos {
+        out.push_str(&s[*last..pos]);
+      }
+      out.push_str("\\u00");
+      out.push(HEX[(c >> 4) as usize] as char);
+      out.push(HEX[(c & 0x0f) as usize] as char);
+      *last = pos + 1;
+      return;
+    }
+    _ => return,
+  };
+  push_clean_seg(s, b, *last, pos, out);
+  out.push_str(rep);
+  *last = pos + step;
+}
+#[inline(never)]
+fn write_js_escaped_from(s: &str, first: usize, out: &mut String) {
+  let b = s.as_bytes();
+  let extra = (b.len() - first) / 4 + 16;
+  out.reserve(b.len().saturating_add(extra).saturating_add(2));
+  out.push('"');
+  let mut last = 0usize;
+  push_js_esc(s, b, first, &mut last, out);
+  let mut base = (first + 1).max(last);
+  let (chunks8, rem8) = b[base..].as_chunks::<8>();
+  for chunk in chunks8 {
+    let mut m = swar_js_mask(u64::from_le_bytes(*chunk));
+    while m != 0 {
+      let pos = base + first_mask_offset(m);
+      m &= m - 1;
+      push_js_esc(s, b, pos, &mut last, out);
+    }
+    base += 8;
+  }
+  for (j, &c) in rem8.iter().enumerate() {
+    if JsStringSpec::is_dirty(c) {
+      push_js_esc(s, b, base + j, &mut last, out);
+    }
+  }
+  if last < b.len() {
+    out.push_str(&s[last..]);
+  }
+  out.push('"');
+}
+/// Writes `s` as a double-quoted, script-safe JS string literal using the unified SIMD/SWAR scanner.
+#[inline]
+pub(crate) fn write_js_escaped_string(s: &str, out: &mut String) {
+  let b = s.as_bytes();
+  let first = if b.len() < 16 { find_dirty_swar_8::<JsStringSpec>(b) } else { find_dirty_simd_16::<JsStringSpec>(b) };
+  if let Some(first) = first {
+    write_js_escaped_from(s, first, out);
+  } else {
+    out.reserve(s.len().saturating_add(2));
+    out.push('"');
+    out.push_str(s);
+    out.push('"');
   }
 }
 /// SIMD/SWAR hybrid search for the first HTML text byte requiring escaping (`&`, `<`, `>`).

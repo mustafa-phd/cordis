@@ -2319,3 +2319,50 @@ async fn write_js_escaped_string_swar_simd_offsets_and_utf8_boundaries() {
     }
   }
 }
+
+#[test]
+fn html_escape_16_to_127_dirty_and_clean_all_lengths_and_positions() {
+  for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 47, 48, 63, 64, 65, 95, 96, 111, 112, 126, 127, 128, 129, 140] {
+    let clean = "a".repeat(len);
+    assert_eq!(find_text_escape(clean.as_bytes()), None, "clean text len={len}");
+    assert_eq!(find_attr_escape(clean.as_bytes()), None, "clean attr len={len}");
+    assert!(matches!(escape_text(&clean), Cow::Borrowed(s) if s == clean));
+    assert!(matches!(escape_attr(&clean), Cow::Borrowed(s) if s == clean));
+    if len == 0 {
+      continue;
+    }
+    let mut positions = vec![0, len / 2, len - 1];
+    for p in [7, 8, 15, 16, 31, 32, 63, 64, 111, 126] {
+      if p < len {
+        positions.push(p);
+      }
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    for pos in positions {
+      for (ch, esc) in [('&', "&amp;"), ('<', "&lt;"), ('>', "&gt;")] {
+        let mut s = "x".repeat(len);
+        s.replace_range(pos..=pos, &ch.to_string());
+        assert_eq!(find_text_escape(s.as_bytes()), Some(pos), "text len={len} pos={pos} ch={ch}");
+        assert_eq!(find_attr_escape(s.as_bytes()), Some(pos), "attr len={len} pos={pos} ch={ch}");
+        let expected = format!("{}{esc}{}", "x".repeat(pos), "x".repeat(len - pos - 1));
+        assert_eq!(escape_text(&s).as_ref(), expected);
+        assert_eq!(escape_attr(&s).as_ref(), expected);
+      }
+      for (ch, esc) in [('"', "&quot;"), ('\'', "&#39;")] {
+        let mut s = "x".repeat(len);
+        s.replace_range(pos..=pos, &ch.to_string());
+        assert_eq!(find_text_escape(s.as_bytes()), None, "quote must be clean in text len={len} pos={pos}");
+        assert_eq!(find_attr_escape(s.as_bytes()), Some(pos), "quote must be dirty in attr len={len} pos={pos}");
+        let expected = format!("{}{esc}{}", "x".repeat(pos), "x".repeat(len - pos - 1));
+        assert_eq!(escape_attr(&s).as_ref(), expected);
+      }
+    }
+    if len >= 20 {
+      let multi = format!("{}<\"'&>{}", "a".repeat(len - 20), "b".repeat(15));
+      let mut out = String::new();
+      write_escaped_attr(&multi, &mut out);
+      assert_eq!(out, format!("{}&lt;&quot;&#39;&amp;&gt;{}", "a".repeat(len - 20), "b".repeat(15)));
+    }
+  }
+}

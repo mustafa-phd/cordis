@@ -146,3 +146,245 @@ impl NsStack {
     }
   }
 }
+
+const FOREIGN_RAW_CAP: usize = 16;
+
+#[inline(always)]
+pub(super) fn foreign_raw_kind(tag: &[u8]) -> u8 {
+  if tag.eq_ignore_ascii_case(b"script") {
+    1
+  } else if tag.eq_ignore_ascii_case(b"style") {
+    2
+  } else {
+    0
+  }
+}
+
+pub(super) trait Stack<T: Copy>: Default + Clone {
+  fn push(&mut self, v: T);
+  fn pop(&mut self) -> Option<T>;
+  fn slice(&self) -> &[T];
+  fn overflow(&self) -> usize;
+  fn dec_overflow(&mut self) -> bool;
+  fn truncate_len(&mut self, n: usize);
+  fn clear(&mut self);
+  #[inline(always)]
+  fn has(&self) -> bool {
+    !self.slice().is_empty() || self.overflow() > 0
+  }
+  #[inline(always)]
+  fn total_len(&self) -> usize {
+    self.slice().len().saturating_add(self.overflow())
+  }
+  #[inline]
+  fn prune(&mut self, mut pred: impl FnMut(T) -> bool) {
+    let mut n = self.slice().len();
+    while n > 0 && pred(self.slice()[n - 1]) {
+      n -= 1;
+    }
+    self.truncate_len(n);
+  }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FixedStack<T: Copy> {
+  items: [T; FOREIGN_RAW_CAP],
+  len: u8,
+  overflow: usize,
+}
+impl<T: Copy + Default> Default for FixedStack<T> {
+  fn default() -> Self {
+    Self { items: [T::default(); FOREIGN_RAW_CAP], len: 0, overflow: 0 }
+  }
+}
+impl<T: Copy + Default> Stack<T> for FixedStack<T> {
+  fn push(&mut self, v: T) {
+    if self.overflow == 0 && (self.len as usize) < FOREIGN_RAW_CAP {
+      self.items[self.len as usize] = v;
+      self.len += 1;
+    } else {
+      self.overflow = self.overflow.saturating_add(1);
+    }
+  }
+  fn pop(&mut self) -> Option<T> {
+    if self.overflow > 0 {
+      self.overflow -= 1;
+      None
+    } else if self.len > 0 {
+      self.len -= 1;
+      Some(self.items[self.len as usize])
+    } else {
+      None
+    }
+  }
+  #[inline(always)]
+  fn slice(&self) -> &[T] {
+    &self.items[..self.len as usize]
+  }
+  #[inline(always)]
+  fn overflow(&self) -> usize {
+    self.overflow
+  }
+  #[inline(always)]
+  fn dec_overflow(&mut self) -> bool {
+    if self.overflow > 0 {
+      self.overflow -= 1;
+      true
+    } else {
+      false
+    }
+  }
+  #[inline(always)]
+  fn truncate_len(&mut self, n: usize) {
+    self.len = n as u8;
+    if n < FOREIGN_RAW_CAP {
+      self.overflow = 0;
+    }
+  }
+  #[inline(always)]
+  fn clear(&mut self) {
+    (self.len, self.overflow) = (0, 0);
+  }
+}
+
+impl<T: Copy> Stack<T> for Vec<T> {
+  fn push(&mut self, v: T) {
+    Vec::push(self, v);
+  }
+  fn pop(&mut self) -> Option<T> {
+    Vec::pop(self)
+  }
+  #[inline(always)]
+  fn slice(&self) -> &[T] {
+    self.as_slice()
+  }
+  #[inline(always)]
+  fn overflow(&self) -> usize {
+    0
+  }
+  #[inline(always)]
+  fn dec_overflow(&mut self) -> bool {
+    false
+  }
+  #[inline(always)]
+  fn truncate_len(&mut self, n: usize) {
+    self.truncate(n);
+  }
+  #[inline(always)]
+  fn clear(&mut self) {
+    Vec::clear(self);
+  }
+}
+
+pub(super) type FixedNsScope = NsScope<FixedStack<(u8, usize)>, FixedStack<(u8, u8, usize)>>;
+pub(super) type VecNsScope = NsScope<Vec<(u8, usize)>, Vec<(u8, u8, usize)>>;
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct NsScope<S, R> {
+  pub(super) ns: NsStack,
+  pub(super) tmpl_ns: S,
+  pub(super) foreign_tmpl: S,
+  pub(super) foreign_raw: R,
+}
+impl<S: Stack<(u8, usize)>, R: Stack<(u8, u8, usize)>> NsScope<S, R> {
+  #[inline(always)]
+  pub(super) fn in_foreign(&self) -> bool {
+    self.ns.in_foreign()
+  }
+  #[inline(always)]
+  pub(super) fn suppresses_foreign_raw(&self) -> bool {
+    self.ns.in_foreign() && self.foreign_raw.has()
+  }
+  #[inline(always)]
+  pub(super) fn is_root(&self) -> bool {
+    self.ns.is_root() && !self.tmpl_ns.has()
+  }
+  #[inline(always)]
+  pub(super) fn in_template(&self) -> bool {
+    self.tmpl_ns.has() || self.foreign_tmpl.has()
+  }
+  #[inline(always)]
+  pub(super) fn reset(&mut self) {
+    self.ns.reset();
+    self.tmpl_ns.clear();
+    self.foreign_tmpl.clear();
+    self.foreign_raw.clear();
+  }
+  #[inline]
+  pub(super) fn prune_foreign(&mut self) {
+    let cur = (self.ns.len, self.ns.overflow);
+    self.foreign_tmpl.prune(|top| top > cur);
+    self.foreign_raw.prune(|(_, l, o)| (l, o) > cur);
+  }
+  pub(super) fn push_foreign_tag<const TRACK_FOREIGN_RAW: bool>(&mut self, tag: &[u8]) {
+    let cur = (self.ns.len, self.ns.overflow);
+    if tag.eq_ignore_ascii_case(b"template") {
+      self.foreign_tmpl.push(cur);
+    } else if TRACK_FOREIGN_RAW {
+      let kind = foreign_raw_kind(tag);
+      if kind != 0 {
+        self.foreign_raw.push((kind, cur.0, cur.1));
+      }
+    }
+  }
+  pub(super) fn apply_foreign_open<const TRACK_FOREIGN_RAW: bool>(&mut self, tag: &[u8], pending: TagPending, self_closing: bool, attr_hit: bool) -> bool {
+    let is_breakout = pending == TagPending::BreakoutForeign || (pending == TagPending::ForeignFont && attr_hit);
+    self.ns.apply_ns_pending(pending, self_closing, attr_hit);
+    self.prune_foreign();
+    if is_breakout {
+      return true;
+    }
+    if !self_closing && self.ns.in_foreign() {
+      self.push_foreign_tag::<TRACK_FOREIGN_RAW>(tag);
+    }
+    false
+  }
+  pub(super) fn apply_close_tag(&mut self, tag: &[u8]) -> bool {
+    if self.suppresses_foreign_raw() {
+      let kind = foreign_raw_kind(tag);
+      if kind != 0 {
+        if self.foreign_raw.dec_overflow() {
+          self.prune_foreign();
+          return true;
+        }
+        let base = self.ns.foreign_base();
+        if let Some(idx) = self.foreign_raw.slice().iter().rposition(|&(k, l, _)| k == kind && l > base) {
+          let (_, saved_l, saved_o) = self.foreign_raw.slice()[idx];
+          self.foreign_raw.truncate_len(idx);
+          (self.ns.len, self.ns.overflow) = (self.ns.len.min(saved_l), self.ns.overflow.min(saved_o));
+          self.prune_foreign();
+          return true;
+        }
+      }
+    }
+    if tag.eq_ignore_ascii_case(b"template") {
+      if self.ns.in_foreign() {
+        let base = self.ns.foreign_base();
+        if self.foreign_tmpl.dec_overflow() {
+          return true;
+        }
+        if self.foreign_tmpl.slice().last().is_some_and(|&(l, _)| l > base) {
+          self.foreign_tmpl.truncate_len(self.foreign_tmpl.slice().len() - 1);
+          return true;
+        }
+      }
+      if let Some((len, ov)) = self.tmpl_ns.pop() {
+        (self.ns.len, self.ns.overflow) = (self.ns.len.min(len), self.ns.overflow.min(ov));
+        self.prune_foreign();
+      }
+      return true;
+    }
+    let pending = self.ns.hit(false, tag);
+    if pending != TagPending::None {
+      self.ns.apply_ns_pending(pending, false, false);
+      self.prune_foreign();
+      return true;
+    }
+    false
+  }
+  pub(super) fn open_template_count(&self) -> usize {
+    let base = self.ns.foreign_base();
+    let active_foreign_tmpl = if self.ns.in_foreign() { self.foreign_tmpl.slice().iter().filter(|&&(l, _)| l > base).count().saturating_add(self.foreign_tmpl.overflow()) } else { 0 };
+    self.tmpl_ns.total_len() + active_foreign_tmpl
+  }
+}

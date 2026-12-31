@@ -9,6 +9,7 @@ pub use ppr::{PostponedSlot, PostponedSlots, PostponedState, PprKey, PprKeyRing,
 
 use crate::{
   error::SsrError,
+  escape::write_js_escaped_string,
   head::{AttrCollector, HeadCollector, HeadKeySet, LinkHeaderSet},
   html::{DeferredPayload, Html},
   response::{AbortRegistration, AbortSignal, NoncePolicy, RenderOptions, ResponseMeta, TimeoutFuture, require_script_nonce},
@@ -24,7 +25,7 @@ use futures_util::{
 };
 use splice::{
   SpliceTrack, apply_doc_splices, assemble_sync_final, assemble_with_root_attrs, assemble_with_root_attrs_tracked, find_closing_tail_start, maybe_append_tail_scripts, merge_attrs, tail_scripts_extra,
-  validate_bootstrap, write_bootstrap_scripts, write_js_escaped_string, write_root_attr_tpls, write_script, write_swap_rc_call, write_tpl_open,
+  validate_bootstrap, write_bootstrap_scripts, write_root_attr_tpls, write_script, write_swap_rc_call, write_tpl_open,
 };
 use std::{borrow::Cow, pin::Pin, prelude::v1::*, time::Duration};
 use walk::{Seg, WalkBudget};
@@ -33,6 +34,37 @@ pub const FALLBACK: &str = "<section role=\"alert\"><p>This section is temporari
 const SWAP_RUNTIME_BODY: &str = include_str!("../swap_runtime.js");
 const ISLAND_RUNTIME_BODY: &str = include_str!("../island_runtime.js");
 const DEFER_RUNTIME_BODY: &str = include_str!("../defer_runtime.js");
+const SCRIPT_SELF_REMOVE: &str = ";(function(){const dp=typeof Document==='function'&&Document.prototype,d=dp&&Object.getOwnPropertyDescriptor(dp,'currentScript'),cs=d&&d.get?d.get.call(document):document.currentScript;if(cs)cs.remove()})()";
+const ISLAND_GUARD_PREFIX_LEN: usize = {
+  let b = ISLAND_RUNTIME_BODY.as_bytes();
+  let mut i = 0;
+  while i < b.len() && b[i] != b'{' {
+    i += 1;
+  }
+  if i < b.len() { i + 1 } else { 0 }
+};
+const fn defer_runtime_len() -> usize {
+  DEFER_RUNTIME_BODY.len() + SCRIPT_SELF_REMOVE.len()
+}
+const fn island_runtime_len(include_defer: bool) -> usize {
+  (if include_defer { DEFER_RUNTIME_BODY.len() + 1 } else { 0 }) + ISLAND_RUNTIME_BODY.len() + SCRIPT_SELF_REMOVE.len()
+}
+fn write_defer_runtime(out: &mut String, open: &str) {
+  out.extend([open, DEFER_RUNTIME_BODY, SCRIPT_SELF_REMOVE, "</script>"]);
+}
+fn write_island_runtime_body(out: &mut String, include_defer: bool) {
+  if include_defer {
+    let (head, tail) = ISLAND_RUNTIME_BODY.split_at(ISLAND_GUARD_PREFIX_LEN);
+    out.extend([head, "\n", DEFER_RUNTIME_BODY, tail, SCRIPT_SELF_REMOVE]);
+  } else {
+    out.extend([ISLAND_RUNTIME_BODY, SCRIPT_SELF_REMOVE]);
+  }
+}
+fn write_island_runtime(out: &mut String, open: &str, include_defer: bool) {
+  out.push_str(open);
+  write_island_runtime_body(out, include_defer);
+  out.push_str("</script>");
+}
 const REC_WALK_DEPTH: usize = 64;
 const MAX_BLOCKING_DEPTH: usize = 128;
 
@@ -242,7 +274,7 @@ impl StreamCore {
     let nonce = require_script_nonce(self.opts.nonce.as_deref(), self.opts.nonce_policy)?;
     if !self.defer_emitted && !self.island_emitted {
       self.defer_emitted = true;
-      write_script(out, nonce, &[">", DEFER_RUNTIME_BODY, "</script>"]);
+      write_script(out, nonce, &[">", DEFER_RUNTIME_BODY, SCRIPT_SELF_REMOVE, "</script>"]);
     }
     write_script(out, nonce, &[">"]);
     match payload {

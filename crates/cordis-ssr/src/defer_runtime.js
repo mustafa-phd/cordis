@@ -59,6 +59,5 @@ if (!window.$cordisData) {
       p[k] = { p: pr, r, j }
       return pr
     }
-    rm()
   })()
 }

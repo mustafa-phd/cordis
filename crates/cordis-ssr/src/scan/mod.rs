@@ -10,7 +10,7 @@ pub use entities::{decode_entities, decode_entities_strict, decode_named_entity}
 pub use html5::{CleanHtmlScanState, CleanHtmlValidator, scan_clean_html_chunk};
 pub(crate) use html5::{Html5Scanner, TemplateScanState};
 use memchr::{memchr, memchr2, memchr3};
-use ns::{NsStack, TagMatch, TagPending};
+use ns::{FixedNsScope, Stack, TagMatch, TagPending, VecNsScope, foreign_raw_kind};
 use std::prelude::v1::*;
 const B_WS: u8 = 1 << 0;
 const B_BOUNDARY: u8 = 1 << 1;
@@ -110,188 +110,49 @@ pub fn scan_markup_decl(src: &str) -> Option<usize> {
   scan_markup_decl_in(src, true)
 }
 
-const FOREIGN_RAW_CAP: usize = 16;
-
 /// Lightweight, allocation-free HTML5 foreign-namespace tracker for `<svg>` and `<math>` content.
-#[derive(Clone, Copy)]
-pub struct ForeignNsTracker {
-  ns: NsStack,
-  foreign_raw: [(u8, u8, usize); FOREIGN_RAW_CAP],
-  foreign_raw_len: u8,
-  foreign_raw_overflow: usize,
-  tmpl_ns: [(u8, usize); FOREIGN_RAW_CAP],
-  tmpl_ns_len: u8,
-  tmpl_ns_overflow: usize,
-  foreign_tmpl: [(u8, usize); FOREIGN_RAW_CAP],
-  foreign_tmpl_len: u8,
-  foreign_tmpl_overflow: usize,
-}
-impl Default for ForeignNsTracker {
-  fn default() -> Self {
-    Self {
-      ns: NsStack::default(),
-      foreign_raw: [(0, 0, 0); FOREIGN_RAW_CAP],
-      foreign_raw_len: 0,
-      foreign_raw_overflow: 0,
-      tmpl_ns: [(0, 0); FOREIGN_RAW_CAP],
-      tmpl_ns_len: 0,
-      tmpl_ns_overflow: 0,
-      foreign_tmpl: [(0, 0); FOREIGN_RAW_CAP],
-      foreign_tmpl_len: 0,
-      foreign_tmpl_overflow: 0,
-    }
-  }
-}
+#[derive(Clone, Copy, Default)]
+pub struct ForeignNsTracker(FixedNsScope);
 impl ForeignNsTracker {
   #[inline(always)]
   pub fn in_foreign(&self) -> bool {
-    self.ns.in_foreign()
+    self.0.in_foreign()
   }
   #[inline(always)]
   pub fn suppresses_nonce(&self) -> bool {
-    self.ns.in_foreign() && (self.foreign_raw_len > 0 || self.foreign_raw_overflow > 0)
+    self.0.suppresses_foreign_raw()
   }
   #[inline(always)]
   pub fn is_root(&self) -> bool {
-    self.ns.is_root() && self.tmpl_ns_len == 0 && self.tmpl_ns_overflow == 0
+    self.0.is_root()
   }
   #[inline(always)]
   pub fn reset(&mut self) {
-    self.ns.reset();
-    (self.foreign_raw_len, self.foreign_raw_overflow) = (0, 0);
-    (self.tmpl_ns_len, self.tmpl_ns_overflow) = (0, 0);
-    (self.foreign_tmpl_len, self.foreign_tmpl_overflow) = (0, 0);
-  }
-  #[inline]
-  fn prune_foreign(&mut self) {
-    let cur = (self.ns.len, self.ns.overflow);
-    while self.foreign_tmpl_len > 0 && self.foreign_tmpl[(self.foreign_tmpl_len - 1) as usize] > cur {
-      self.foreign_tmpl_len -= 1;
-    }
-    if (self.foreign_tmpl_len as usize) < FOREIGN_RAW_CAP {
-      self.foreign_tmpl_overflow = 0;
-    }
-    while self.foreign_raw_len > 0 && {
-      let (_, l, o) = self.foreign_raw[(self.foreign_raw_len - 1) as usize];
-      (l, o) > cur
-    } {
-      self.foreign_raw_len -= 1;
-    }
-    if (self.foreign_raw_len as usize) < FOREIGN_RAW_CAP {
-      self.foreign_raw_overflow = 0;
-    }
-  }
-  fn push_foreign_tag(&mut self, tag: &[u8]) {
-    if tag.eq_ignore_ascii_case(b"template") {
-      if self.foreign_tmpl_overflow == 0 && (self.foreign_tmpl_len as usize) < FOREIGN_RAW_CAP {
-        self.foreign_tmpl[self.foreign_tmpl_len as usize] = (self.ns.len, self.ns.overflow);
-        self.foreign_tmpl_len += 1;
-      } else {
-        self.foreign_tmpl_overflow = self.foreign_tmpl_overflow.saturating_add(1);
-      }
-      return;
-    }
-    let kind = if tag.eq_ignore_ascii_case(b"script") {
-      1u8
-    } else if tag.eq_ignore_ascii_case(b"style") {
-      2u8
-    } else {
-      return;
-    };
-    if self.foreign_raw_overflow == 0 && (self.foreign_raw_len as usize) < FOREIGN_RAW_CAP {
-      self.foreign_raw[self.foreign_raw_len as usize] = (kind, self.ns.len, self.ns.overflow);
-      self.foreign_raw_len += 1;
-    } else {
-      self.foreign_raw_overflow = self.foreign_raw_overflow.saturating_add(1);
-    }
+    self.0.reset();
   }
   /// Advances foreign namespace state on an HTML/foreign start tag. Returns `true` if a breakout occurred.
   pub fn on_open(&mut self, tag: &str, attrs: &str, self_closing: bool) -> bool {
     let tb = tag.as_bytes();
-    if self.ns.in_foreign() {
-      let pending = self.ns.hit(true, tb);
+    if self.0.in_foreign() {
+      let pending = self.0.ns.hit(true, tb);
       let attr_hit = match_foreign_attrs(pending, attrs);
-      let is_breakout = pending == TagPending::BreakoutForeign || (pending == TagPending::ForeignFont && attr_hit);
-      self.ns.apply_ns_pending(pending, self_closing, attr_hit);
-      self.prune_foreign();
-      if is_breakout {
-        return true;
-      }
-      if !self_closing && self.ns.in_foreign() {
-        self.push_foreign_tag(tb);
-      }
-      return false;
+      return self.0.apply_foreign_open::<true>(tb, pending, self_closing, attr_hit);
     }
     if tb.eq_ignore_ascii_case(b"template") {
-      if self.tmpl_ns_overflow == 0 && (self.tmpl_ns_len as usize) < FOREIGN_RAW_CAP {
-        self.tmpl_ns[self.tmpl_ns_len as usize] = (self.ns.len, self.ns.overflow);
-        self.tmpl_ns_len += 1;
-      } else {
-        self.tmpl_ns_overflow = self.tmpl_ns_overflow.saturating_add(1);
-      }
+      self.0.tmpl_ns.push((self.0.ns.len, self.0.ns.overflow));
       return false;
     }
     if !self_closing {
-      let pending = self.ns.hit(true, tb);
+      let pending = self.0.ns.hit(true, tb);
       if matches!(pending, TagPending::OpenNs(_)) {
-        self.ns.apply_ns_pending(pending, false, false);
+        self.0.ns.apply_ns_pending(pending, false, false);
       }
     }
     false
   }
   /// Advances foreign namespace state on an HTML/foreign close tag.
   pub fn on_close(&mut self, tag: &str) {
-    let tb = tag.as_bytes();
-    if self.suppresses_nonce() {
-      let kind = if tb.eq_ignore_ascii_case(b"script") {
-        1u8
-      } else if tb.eq_ignore_ascii_case(b"style") {
-        2u8
-      } else {
-        0u8
-      };
-      if kind != 0 {
-        if self.foreign_raw_overflow > 0 {
-          self.foreign_raw_overflow -= 1;
-          return;
-        }
-        let base = self.ns.foreign_base();
-        if let Some(idx) = self.foreign_raw[..self.foreign_raw_len as usize].iter().rposition(|&(k, l, _)| k == kind && l > base) {
-          let (_, saved_l, saved_o) = self.foreign_raw[idx];
-          self.foreign_raw_len = idx as u8;
-          (self.ns.len, self.ns.overflow) = (self.ns.len.min(saved_l), self.ns.overflow.min(saved_o));
-          self.prune_foreign();
-          return;
-        }
-      }
-    }
-    if tb.eq_ignore_ascii_case(b"template") {
-      if self.ns.in_foreign() {
-        if self.foreign_tmpl_overflow > 0 {
-          self.foreign_tmpl_overflow -= 1;
-          return;
-        }
-        let base = self.ns.foreign_base();
-        if self.foreign_tmpl_len > 0 && self.foreign_tmpl[(self.foreign_tmpl_len - 1) as usize].0 > base {
-          self.foreign_tmpl_len -= 1;
-          return;
-        }
-      }
-      if self.tmpl_ns_overflow > 0 {
-        self.tmpl_ns_overflow -= 1;
-      } else if self.tmpl_ns_len > 0 {
-        self.tmpl_ns_len -= 1;
-        let (len, ov) = self.tmpl_ns[self.tmpl_ns_len as usize];
-        (self.ns.len, self.ns.overflow) = (self.ns.len.min(len), self.ns.overflow.min(ov));
-        self.prune_foreign();
-      }
-      return;
-    }
-    let pending = self.ns.hit(false, tb);
-    if pending != TagPending::None {
-      self.ns.apply_ns_pending(pending, false, false);
-      self.prune_foreign();
-    }
+    let _ = self.0.apply_close_tag(tag.as_bytes());
   }
 }
 pub fn find_head_close(s: &str) -> Option<usize> {
@@ -615,88 +476,6 @@ fn match_foreign_attrs(pending: TagPending, attrs: &str) -> bool {
     _ => false,
   }
 }
-fn scan_html_data<const SKIP_TEMPLATE: bool, const VISIT_FOREIGN_AND_NOSCRIPT: bool, T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize, usize, bool) -> Option<T>) -> Option<T> {
-  let (b, mut i, mut ctx) = (src.as_bytes(), 0usize, Html5Scanner::default());
-  while let Some(rel) = memchr(b'<', &b[i..]) {
-    let pos = i + rel;
-    let is_open = match b.get(pos + 1).copied() {
-      Some(b'/') if b.get(pos + 2).is_some_and(u8::is_ascii_alphabetic) => false,
-      Some(b'/') => {
-        i = pos + 3 + memchr(b'>', &b[pos + 2..])?;
-        continue;
-      }
-      Some(b'!' | b'?') => {
-        i = pos + scan_markup_decl_in(&src[pos..], ctx.in_foreign())?;
-        continue;
-      }
-      Some(c) if c.is_ascii_alphabetic() => true,
-      _ => {
-        i = pos + 1;
-        continue;
-      }
-    };
-    let name_start = pos + 1 + usize::from(!is_open);
-    let attr_start = name_start + html_tag_name_len(&src[name_start..]);
-    let tag = &src[name_start..attr_start];
-    if !is_open {
-      let after = match scan_tag_open_with(&src[attr_start..], None) {
-        Ok((_, rest, _)) => src.len() - rest.len(),
-        Err(TagOpenError::UnclosedQuote(_)) => attr_start + memchr(b'>', &b[attr_start..])? + 1,
-        Err(_) => return None,
-      };
-      if !ctx.apply_close_tag::<false>(tag.as_bytes())
-        && ctx.foreign_raw.is_empty()
-        && !ctx.in_foreign()
-        && (!SKIP_TEMPLATE || ctx.tmpl_ns.is_empty())
-        && let Some(hit) = on_tag(false, tag, pos, attr_start, after - 1, false)
-      {
-        return Some(hit);
-      }
-      i = after;
-      continue;
-    }
-    let (attrs, rest, sc) = scan_tag_open_with(&src[attr_start..], None).ok()?;
-    let after = src.len() - rest.len();
-    if ctx.in_foreign() {
-      let pending = ctx.ns.hit(true, tag.as_bytes());
-      let attr_hit = match_foreign_attrs(pending, attrs);
-      let was_foreign_raw = !ctx.foreign_raw.is_empty();
-      let broke_out = ctx.apply_foreign_open::<VISIT_FOREIGN_AND_NOSCRIPT>(tag.as_bytes(), pending, sc, attr_hit);
-      if !broke_out {
-        if VISIT_FOREIGN_AND_NOSCRIPT
-          && !was_foreign_raw
-          && (!SKIP_TEMPLATE || ctx.tmpl_ns.is_empty())
-          && let Some(hit) = on_tag(true, tag, pos, attr_start, attr_start + attrs.len(), sc)
-        {
-          return Some(hit);
-        }
-        i = after;
-        continue;
-      }
-    }
-    let pending = ctx.ns.hit(true, tag.as_bytes());
-    if matches!(pending, TagPending::OpenNs(2 | 3)) && !sc {
-      ctx.ns.apply_ns_pending(pending, false, false);
-      i = after;
-      continue;
-    }
-    if (!SKIP_TEMPLATE || ctx.tmpl_ns.is_empty())
-      && let Some(hit) = on_tag(true, tag, pos, attr_start, attr_start + attrs.len(), sc)
-    {
-      return Some(hit);
-    }
-    i = after;
-    match pending {
-      TagPending::OpenRaw("plaintext") => return None,
-      TagPending::OpenRaw("noscript") if VISIT_FOREIGN_AND_NOSCRIPT => {}
-      TagPending::OpenRaw(_) => i += find_raw_tag_close(&src[after..], tag)?.1,
-      TagPending::OpenTemplate => ctx.tmpl_ns.push((ctx.ns.len, ctx.ns.overflow)),
-      TagPending::OpenNs(_) => ctx.ns.apply_ns_pending(pending, sc, false),
-      _ => {}
-    }
-  }
-  None
-}
 fn find_doctype_end(s: &str) -> usize {
   let (b, mut i) = (s.as_bytes(), if s.starts_with('\u{feff}') { 3 } else { 0 });
   loop {
@@ -716,7 +495,7 @@ type Span = (usize, usize);
 fn find_doc_markers_inner(s: &str, want_head: bool, want_html: bool, want_body: bool, fallback_doctype: bool) -> (Option<usize>, Option<Span>, Option<Span>) {
   let (mut head_close, mut html_span, mut body_span) = (None, None, None);
   if want_head || want_html || want_body {
-    let _ = scan_html_data::<true, false, _>(s, |is_open, tag, pos, attr_start, attr_end, _| {
+    let _ = Html5Scanner::scan_tags::<true, false, _>(s, |is_open, tag, pos, attr_start, attr_end, _| {
       let flags = TagFlags::classify(tag);
       if is_open && flags.has(TagFlags::BODY) {
         body_span = body_span.or_else(|| want_body.then_some((attr_start, attr_end)));
@@ -744,7 +523,7 @@ pub(crate) fn validate_script_style_nonce_offsets(src: &str, offsets: &[usize]) 
     prev = off;
   }
   let mut idx = 0usize;
-  let _ = scan_html_data::<false, true, _>(src, |is_open, tag, _pos, attr_start, attr_end, sc| {
+  let _ = Html5Scanner::scan_tags::<false, true, _>(src, |is_open, tag, _pos, attr_start, attr_end, sc| {
     if !is_open || sc {
       return None;
     }

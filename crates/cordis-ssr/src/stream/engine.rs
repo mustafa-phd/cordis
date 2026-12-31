@@ -1,10 +1,10 @@
 use super::{
-  DEFER_RUNTIME_BODY, DeferFut, FALLBACK, ISLAND_RUNTIME_BODY, Pend, PendItem, PendKind, PendingOutcome, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, assemble_sync_final, assemble_with_root_attrs,
-  check_aborted, err_fallback_str, find_closing_tail_start,
+  DeferFut, FALLBACK, Pend, PendItem, PendKind, PendingOutcome, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, assemble_sync_final, assemble_with_root_attrs, check_aborted, defer_runtime_len,
+  err_fallback_str, find_closing_tail_start,
   in_order::InOrderMode,
   slot_index, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
   walk::{HeadState, OooWalk, WalkBudget, WithTmpl, initial_capacity, segs_bytes, walk_body_then_head, walk_with_sink},
-  write_bootstrap_scripts, write_root_attr_tpls, write_script, write_swap_rc_call, write_tpl_open,
+  write_bootstrap_scripts, write_defer_runtime, write_island_runtime, write_root_attr_tpls, write_script, write_swap_rc_call, write_tpl_open,
 };
 use crate::{
   error::SsrError,
@@ -178,7 +178,8 @@ impl OooMode {
       return;
     }
     if has_island && !std::mem::replace(&mut core.island_emitted, true) {
-      out.extend([self.open.as_str(), ISLAND_RUNTIME_BODY, "</script>"]);
+      let include_defer = !std::mem::replace(&mut core.defer_emitted, true);
+      write_island_runtime(out, &self.open, include_defer);
     }
     out.reserve(self.open.len() + 40 + core.id_prefix.len());
     out.push_str(&self.open);
@@ -346,7 +347,7 @@ impl StreamEngine {
     let has_slots = pending.iter().any(|(_, k)| matches!(k, PendKind::Slot(..)));
     let has_deferred = pending.iter().any(|(_, k)| matches!(k, PendKind::Deferred(..)));
     let extra = (if has_slots { open.len() + SWAP_RUNTIME_BODY.len() + 9 } else { 0 })
-      + (if has_deferred && !has_island { open.len() + DEFER_RUNTIME_BODY.len() + 9 } else { 0 })
+      + (if has_deferred && !has_island { open.len() + defer_runtime_len() + 9 } else { 0 })
       + tail_scripts_extra(has_island, boot, nonce);
     let (mut init, _) = assemble_with_root_attrs(shell, head_html, body, &root_attrs, extra, core.opts.max_output_bytes)?;
     Self::append_ooo_scripts(&mut core, &mut init, &open, has_slots, has_island, has_deferred);
@@ -363,11 +364,11 @@ impl StreamEngine {
       core.swap_emitted = true;
     }
     if has_island {
-      init.extend([open, ISLAND_RUNTIME_BODY, "</script>"]);
+      write_island_runtime(init, open, true);
       core.island_emitted = true;
       core.defer_emitted = true;
     } else if has_deferred {
-      init.extend([open, DEFER_RUNTIME_BODY, "</script>"]);
+      write_defer_runtime(init, open);
       core.defer_emitted = true;
     }
     core.bootstrap_emitted = core.opts.has_bootstrap();
