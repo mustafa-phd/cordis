@@ -88,20 +88,25 @@ impl InOrderMode {
     self.flushed && self.head_tmpl.is_none() && !st.blocks_slot_markers && (st.in_foreign || st.in_template)
   }
   #[inline]
-  fn blocks_deferred_data(&self) -> bool {
-    let st = Html5State::from(&self.out_scan);
-    self.head_tmpl.as_ref().is_some_and(|t| Html5State::from(&**t).blocks_slot_markers) || st.blocks_slot_markers || st.in_foreign || st.in_template
+  fn blocks_deferred_data(&self, hoist_head: bool) -> bool {
+    self.head_tmpl.as_ref().is_some_and(|t| Html5State::from(&**t).blocks_slot_markers)
+      || (hoist_head && {
+        let st = Html5State::from(&self.out_scan);
+        st.blocks_slot_markers || st.in_foreign || st.in_template
+      })
   }
   #[inline]
-  fn can_defer_deferred_data(&self) -> bool {
-    let st = Html5State::from(&self.out_scan);
-    self.head_tmpl.is_none() && !st.blocks_slot_markers && (st.in_foreign || st.in_template)
+  fn can_defer_deferred_data(&self, hoist_head: bool) -> bool {
+    hoist_head && self.head_tmpl.is_none() && {
+      let st = Html5State::from(&self.out_scan);
+      !st.blocks_slot_markers && (st.in_foreign || st.in_template)
+    }
   }
   fn flush_deferred_swaps(&mut self, q: &mut VecDeque<Seg>, hoist_head: bool) {
     if !hoist_head || self.head_tmpl.is_some() {
       return;
     }
-    if !self.blocks_deferred_data() && !self.deferred_data.is_empty() {
+    if !self.blocks_deferred_data(hoist_head) && !self.deferred_data.is_empty() {
       for (key, res) in std::mem::take(&mut self.deferred_data).into_iter().rev() {
         q.push_front(Seg::DeferredData(key, res));
       }
@@ -302,12 +307,12 @@ impl InOrderMode {
         Seg::HeadTag(tag, ch) => self.enqueue_walk(core, q, ch, out.len(), (false, false, None), Some(Seg::Html(format!("</{tag}>"))))?,
         Seg::DeferredData(key, res) => {
           self.buffered_bytes = self.buffered_bytes.saturating_sub(deferred_entry_bytes(&key, &res));
-          if self.can_defer_deferred_data() {
+          if self.can_defer_deferred_data(hoist_head) {
             self.buffered_bytes = self.buffered_bytes.saturating_add(deferred_entry_bytes(&key, &res));
             self.deferred_data.push((key, res));
             continue;
           }
-          if self.blocks_deferred_data() {
+          if self.blocks_deferred_data(hoist_head) {
             continue;
           }
           core.emit_deferred_script(&key, res.as_ref(), out)?;
@@ -357,14 +362,14 @@ impl InOrderMode {
                 Err(e) if core.opts.error_mode == ErrorMode::Strict => return Ok(DrainStop::StrictErr(id, e)),
                 Err(e) => Err(core.resolve_deferred_error(&e)),
               };
-              if self.can_defer_deferred_data() {
+              if self.can_defer_deferred_data(hoist_head) {
                 let bytes = deferred_entry_bytes(&key, &resolved);
                 self.buffered_bytes = self.buffered_bytes.saturating_add(bytes);
                 self.deferred_data.push((key, resolved));
                 check_max_bytes(core.emitted_bytes.saturating_add(out.len()).saturating_add(self.pending_bytes()), core.opts.max_output_bytes)?;
                 continue;
               }
-              if self.blocks_deferred_data() {
+              if self.blocks_deferred_data(hoist_head) {
                 continue;
               }
               core.emit_deferred_script(&key, resolved.as_ref(), out)?;

@@ -36,17 +36,9 @@ const SWAP_RUNTIME_BODY: &str = include_str!("../swap_runtime.js");
 const ISLAND_RUNTIME_BODY: &str = include_str!("../island_runtime.js");
 const DEFER_RUNTIME_BODY: &str = include_str!("../defer_runtime.js");
 const SCRIPT_SELF_REMOVE: &str = ";(function(){const dp=typeof Document==='function'&&Document.prototype,d=dp&&Object.getOwnPropertyDescriptor(dp,'currentScript'),cs=d&&d.get?d.get.call(document):document.currentScript;if(cs)cs.remove()})()";
-const ISLAND_GUARD_PREFIX_LEN: usize = {
-  let b = ISLAND_RUNTIME_BODY.as_bytes();
-  let mut i = 0;
-  while i < b.len() && b[i] != b'{' {
-    i += 1;
-  }
-  if i < b.len() { i + 1 } else { 0 }
-};
 const fn runtime_len(island: bool, include_defer: bool) -> usize {
   match (island, include_defer) {
-    (true, true) => ISLAND_RUNTIME_BODY.len() + 1 + DEFER_RUNTIME_BODY.len(),
+    (true, true) => DEFER_RUNTIME_BODY.len() + 1 + ISLAND_RUNTIME_BODY.len(),
     (true, false) => ISLAND_RUNTIME_BODY.len() + SCRIPT_SELF_REMOVE.len(),
     (false, true) => DEFER_RUNTIME_BODY.len(),
     (false, false) => 0,
@@ -54,10 +46,7 @@ const fn runtime_len(island: bool, include_defer: bool) -> usize {
 }
 fn write_runtime_body(out: &mut String, island: bool, include_defer: bool) {
   match (island, include_defer) {
-    (true, true) => {
-      let (head, tail) = ISLAND_RUNTIME_BODY.split_at(ISLAND_GUARD_PREFIX_LEN);
-      out.extend([head, "\n", DEFER_RUNTIME_BODY, tail]);
-    }
+    (true, true) => out.extend([DEFER_RUNTIME_BODY, "\n", ISLAND_RUNTIME_BODY]),
     (true, false) => out.extend([ISLAND_RUNTIME_BODY, SCRIPT_SELF_REMOVE]),
     (false, true) => out.push_str(DEFER_RUNTIME_BODY),
     (false, false) => {}

@@ -38,8 +38,8 @@ pub use head::{DEFAULT_MAX_HEAD_ELEMENTS, MAX_HEAD_COLLECT_DEPTH, PageInfo, Rend
 #[cfg(feature = "runtime")]
 pub use html::{
   ClientDirective, DeferredPayload, Html, IntoHtml, Island, TemplateChunkFlags, VerifiedHtmlChunk, blocking, body_attrs, charset, defer_bytes, defer_payload, defer_postcard, document, fragment, h,
-  head, html_attrs, island, meta, postpone, postpone_with_fallback, preconnect, prefetch_dns, preinit_style, preload, preload_module, raw, style, suspense, title, try_blocking,
-  try_blocking_with_fallback, try_defer_bytes, try_defer_payload, try_defer_postcard, try_suspense, try_suspense_with_fallback, typed_chunk, verified_chunk,
+  head, html_attrs, island, meta, postpone, postpone_with_fallback, preconnect, prefetch_dns, preinit_module, preinit_script, preinit_style, preload, preload_module, raw, style, suspense, title,
+  try_blocking, try_blocking_with_fallback, try_defer_bytes, try_defer_payload, try_defer_postcard, try_suspense, try_suspense_with_fallback, typed_chunk, verified_chunk,
 };
 #[cfg(all(feature = "runtime", feature = "json"))]
 pub use html::{defer_json, try_defer_json};
@@ -48,7 +48,7 @@ pub use http::{format_link_header, is_html_limited_bot, is_valid_http_field_valu
 pub use response::{
   AbortController, AbortSignal, DEFAULT_BOUNDARY_TIMEOUT, DEFAULT_MAX_HEADER_NAME_BYTES, DEFAULT_MAX_HEADER_VALUE_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_RESPONSE_HEADER_BYTES,
   DEFAULT_MAX_RESPONSE_HEADERS, DEFAULT_MAX_SUSPENSE_BOUNDARIES, DEFAULT_RENDER_TIMEOUT, DebugFn, ErrorMode, ErrorRedaction, NoncePolicy, RenderOptions, ResponseMeta, SsrHeaderSink, StreamingMode,
-  is_valid_csp_nonce, try_generate_csp_nonce,
+  compute_error_digest, is_valid_csp_nonce, try_generate_csp_nonce,
 };
 #[cfg(feature = "runtime")]
 pub use sanitize::{

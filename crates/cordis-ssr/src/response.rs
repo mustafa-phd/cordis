@@ -602,7 +602,8 @@ pub(crate) fn validate_identifier_prefix(prefix: Option<&str>) -> Result<&str, S
     Some(_) => Err(SsrError::from("invalid identifier_prefix")),
   }
 }
-fn compute_error_digest(err: &SsrError) -> String {
+/// Computes the deterministic 16-hex BLAKE3 correlation digest sent to clients under [`ErrorRedaction::Redact`].
+pub fn compute_error_digest(err: &SsrError) -> String {
   const DOMAIN: &str = "cordis-ssr:error-digest:v1\0";
   let mut input = String::with_capacity(DOMAIN.len() + 64);
   input.push_str(DOMAIN);
@@ -767,12 +768,19 @@ impl RenderOptions {
     with_nonce_generator: nonce_generator: impl Fn() -> Result<String, SsrError> + Send + Sync + 'static,
     with_error_fallback: error_fallback: impl Fn(&SsrError) -> String + Send + Sync + 'static,
     with_error_fallback_with_digest: error_fallback_with_digest: impl Fn(&SsrError, Option<&str>) -> String + Send + Sync + 'static,
-    with_on_error: on_error: impl Fn(&SsrError) + Send + Sync + 'static,
     with_on_error_digest: on_error_digest: impl Fn(&SsrError) -> Option<String> + Send + Sync + 'static,
     with_on_shell_ready: on_shell_ready: impl Fn() + Send + Sync + 'static,
     with_on_shell_error: on_shell_error: impl Fn(&SsrError) + Send + Sync + 'static,
     with_on_all_ready: on_all_ready: impl Fn() + Send + Sync + 'static,
   );
+  /// Registers an error observer invoked for SSR boundary and deferred errors.
+  ///
+  /// Under [`ErrorRedaction::Redact`], call [`compute_error_digest`] on the error to log the exact
+  /// 16-hex digest emitted to clients, or use [`Self::with_on_error_digest`] to supply a custom digest.
+  pub fn with_on_error(mut self, v: impl Fn(&SsrError) + Send + Sync + 'static) -> Self {
+    self.on_error = Some(DebugFn(Arc::new(v)));
+    self
+  }
   opt_builders!(notify
     notify_error: on_error(err: &SsrError),
     notify_shell_ready: on_shell_ready(),

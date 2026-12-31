@@ -25,6 +25,8 @@ pub(crate) enum HeadKey {
   Style(Cow<'static, str>),
   Preconnect(Box<(Option<Cow<'static, str>>, Cow<'static, str>)>),
   DnsPrefetch(Cow<'static, str>),
+  Script(Cow<'static, str>),
+  ModuleScript(Cow<'static, str>),
 }
 impl HeadKey {
   fn is_normalized(&self) -> bool {
@@ -32,7 +34,7 @@ impl HeadKey {
     match self {
       Self::MetaName(s) | Self::MetaProp(s) | Self::MetaHttpEquiv(s) => is_lower(s),
       Self::Preload(p) | Self::Preconnect(p) => p.0.as_deref().is_none_or(is_lower),
-      Self::Style(k) => !k.is_empty(),
+      Self::Style(k) | Self::Script(k) | Self::ModuleScript(k) => !k.is_empty(),
       Self::Title | Self::Charset | Self::Canonical | Self::Stylesheet(_) | Self::ModulePreload(_) | Self::DnsPrefetch(_) => true,
     }
   }
@@ -59,6 +61,23 @@ fn extract_link_attrs<'a>(attrs: &'a [(Cow<'static, str>, Cow<'static, str>)]) -
     }
   }
   LinkAttrs { rel, href, as_val, crossorigin }
+}
+struct ScriptAttrs<'a> {
+  src: LinkAttr<'a>,
+  is_module: bool,
+  crossorigin: LinkAttr<'a>,
+}
+fn extract_script_attrs<'a>(attrs: &'a [(Cow<'static, str>, Cow<'static, str>)]) -> ScriptAttrs<'a> {
+  let (mut src, mut ty, mut crossorigin) = (None, None, None);
+  for (k, v) in attrs {
+    match k.len() {
+      3 if src.is_none() && k.eq_ignore_ascii_case("src") => src = Some(v),
+      4 if ty.is_none() && k.eq_ignore_ascii_case("type") => ty = Some(v),
+      11 if crossorigin.is_none() && k.eq_ignore_ascii_case("crossorigin") => crossorigin = Some(v),
+      _ => {}
+    }
+  }
+  ScriptAttrs { src, is_module: ty.is_some_and(|t| t.trim().eq_ignore_ascii_case("module")), crossorigin }
 }
 fn style_content_hash(children: &[Html]) -> Option<String> {
   if let [Html::Raw(s) | Html::Text(s)] = children {
@@ -173,6 +192,11 @@ fn head_key(node: &Html) -> Option<HeadKey> {
         _ => None,
       }
     }
+    6 if tag.eq_ignore_ascii_case("script") => {
+      let ScriptAttrs { src, is_module, .. } = extract_script_attrs(attrs);
+      let src = src.filter(|s| !s.is_empty())?;
+      Some(if is_module { HeadKey::ModuleScript(src.clone()) } else { HeadKey::Script(src.clone()) })
+    }
     _ => None,
   }
 }
@@ -237,6 +261,14 @@ impl LinkHeaderSet {
             let LinkAttrs { rel, href, as_val, crossorigin: co } = extract_link_attrs(attrs);
             if let (Some(href), Some(rel)) = (href, rel)
               && let Some(hdr) = format_link_header(href.as_ref(), rel.as_ref(), as_val.map(AsRef::as_ref), co.map(AsRef::as_ref))
+            {
+              push(hdr);
+            }
+          }
+          Html::Element(tag, attrs, _) if tag.len() == 6 && tag.eq_ignore_ascii_case("script") => {
+            let ScriptAttrs { src, is_module, crossorigin: co } = extract_script_attrs(attrs);
+            if let Some(src) = src.filter(|s| !s.is_empty())
+              && let Some(hdr) = format_link_header(src.as_ref(), if is_module { "modulepreload" } else { "preload" }, (!is_module).then_some("script"), co.map(AsRef::as_ref))
             {
               push(hdr);
             }

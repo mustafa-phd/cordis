@@ -188,6 +188,7 @@ impl Stream for TemplateStream {
     }
   }
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct EvalSegments(SegBuf);
 pub(super) fn eval_entry_to_chunk(
   entry: &ResolvedEntry, (hosts, scoped_hosts): (&HostRegistry, Option<&HostRegistry>), props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>,
@@ -212,6 +213,7 @@ pub(super) fn eval_entry_to_chunk(
   };
   eval_to_chunk(&entry.tpl, props, &ctx, opts)
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn eval_ctx_segments(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, rc: &RenderContext, allow_async: bool) -> Result<EvalSegments, TemplateError> {
   eval_root(tpl, props, &rc.eval_ctx()?, allow_async).map(EvalSegments)
 }
@@ -314,10 +316,7 @@ async fn resolve_async_segments(seg_buf: SegBuf, ctx: &RenderContext) -> Result<
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn resolve_async_segments_body(seg_buf: EvalSegments, ctx: &RenderContext) -> Result<(String, TemplateChunkFlags), TemplateError> {
-  resolve_async_segments_body_inner(seg_buf.0, ctx).await
-}
-async fn resolve_async_segments_body_inner(seg_buf: SegBuf, ctx: &RenderContext) -> Result<(String, TemplateChunkFlags), TemplateError> {
-  resolve_async_segments_inner(seg_buf, ctx, false).await
+  resolve_async_segments_inner(seg_buf.0, ctx, false).await
 }
 #[inline]
 fn write_flat_pending(segs: &mut [Seg], pi: usize, html: String, total: &mut usize, opts: &RenderOptions) -> Result<(), TemplateError> {

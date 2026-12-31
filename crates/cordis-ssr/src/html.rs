@@ -228,6 +228,26 @@ pub fn preload_module(href: impl Into<Cow<'static, str>>) -> Html {
 pub fn preinit_style(href: impl Into<Cow<'static, str>>, precedence: Option<&'static str>) -> Html {
   head_link("stylesheet", href.into(), &[precedence.map(|p| ("precedence", Cow::Borrowed(p)))])
 }
+#[inline]
+fn head_script(src: Cow<'static, str>, is_module: bool, crossorigin: Option<&'static str>) -> Html {
+  let mut attrs = Vec::with_capacity(2 + usize::from(crossorigin.is_some()));
+  attrs.push(if is_module { (Cow::Borrowed("type"), Cow::Borrowed("module")) } else { (Cow::Borrowed("async"), Cow::Borrowed("")) });
+  attrs.push((Cow::Borrowed("src"), src));
+  if let Some(co) = crossorigin {
+    attrs.push((Cow::Borrowed("crossorigin"), Cow::Borrowed(co)));
+  }
+  Html::Head(vec![Html::Element("script", attrs, Vec::new())])
+}
+/// Emits a hoisted `<script async src="...">` resource hint wrapped in [`Html::Head`].
+#[inline]
+pub fn preinit_script(src: impl Into<Cow<'static, str>>, crossorigin: Option<&'static str>) -> Html {
+  head_script(src.into(), false, crossorigin)
+}
+/// Emits a hoisted `<script type="module" src="...">` resource hint wrapped in [`Html::Head`].
+#[inline]
+pub fn preinit_module(src: impl Into<Cow<'static, str>>, crossorigin: Option<&'static str>) -> Html {
+  head_script(src.into(), true, crossorigin)
+}
 macro_rules! boundary_helpers {
   ($plain:ident, $try_fn:ident, $with_fb:ident, $( $pre:ident : $pre_ty:ty, )? |$efb:ident, $fut:ident| $build:expr) => {
     pub fn $plain($($pre: $pre_ty,)? c: impl Future<Output = Html> + Send + 'static) -> Html {

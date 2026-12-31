@@ -255,7 +255,7 @@ fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
     let (prog, summary, _) = t.exec_meta();
     let ptr = std::ptr::from_ref(t);
     *st = (st.0.saturating_add(summary.op_count), st.1.saturating_add(t.estimated_size));
-    if act.len() > DEFAULT_MAX_COMPONENT_DEPTH || act.contains(&ptr) || summary.has_host || summary.has_loop || st.1 > 16 * 1024 || st.0 > 256 {
+    if act.len() > DEFAULT_MAX_COMPONENT_DEPTH || act.contains(&ptr) || summary.has_host || st.1 > 16 * 1024 || st.0 > 256 {
       return false;
     }
     seen.insert(ptr);
@@ -275,14 +275,14 @@ fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
       return true;
     }
     let s = c.exec_meta().1;
-    !s.has_host && !s.has_loop
+    !s.has_host
   };
   visit(g, g.scoped.root.as_deref(), tpl, &mut act, &mut seen, &mut st)
     && g.components.values().all(|c| ok_u(c.as_ref(), &mut seen))
     && g.scoped.by_path.values().flat_map(|m| m.values().map(|(_, c)| c)).all(|c| ok_u(c, &mut seen))
 }
 #[inline]
-pub(super) fn path_shard_idx(path: &Path) -> usize {
+pub(crate) fn path_shard_idx(path: &Path) -> usize {
   let h = cordis_integrity::fx_hash_bytes(path.as_os_str().as_encoded_bytes());
   ((h ^ (h >> 32)) as usize) & (RESOLVED_SHARDS - 1)
 }
@@ -430,14 +430,8 @@ impl ResolvedCache {
     }
   }
   #[inline]
-  pub(super) fn get_in_shard(&self, norm_path: &Path, shard_idx: usize, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
+  pub(crate) fn get_in_shard(&self, norm_path: &Path, shard_idx: usize, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
     namespace.is_none().then(|| self.with_shard_last_hit(norm_path, shard_idx, Arc::clone)).flatten().or_else(|| self.get_shard_at(norm_path, shard_idx, namespace))
-  }
-  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  #[inline]
-  pub(crate) fn get(&self, path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
-    let norm = super::path::normalize_path_cow(path);
-    self.get_in_shard(&norm, path_shard_idx(&norm), namespace)
   }
   pub(super) fn insert_if_version(&self, shard_idx: usize, norm_path: Arc<Path>, namespace: Option<&Path>, entry: Arc<ResolvedEntry>, expected_ver: u64) {
     let slot = &self.shards[shard_idx];
