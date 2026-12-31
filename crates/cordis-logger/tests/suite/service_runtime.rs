@@ -293,3 +293,75 @@ fn default_service_and_component_disable_ring_buffer_and_respect_overrides() {
   let comp_svc = ctx.service::<LoggerService>().expect("logger service provided");
   assert_eq!(comp_svc.buffer_capacity(), 0);
 }
+
+#[test]
+fn exporter_error_suppression_and_single_export_recovery_cycle() {
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  struct FlakyExporter {
+    fail: AtomicBool,
+    ok_count: AtomicUsize,
+  }
+  impl Exporter for FlakyExporter {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())
+    }
+    fn export(&self, _msg: &Message) -> Result<(), String> {
+      if self.fail.load(Ordering::Acquire) {
+        Err("sink-down".into())
+      } else {
+        self.ok_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      }
+    }
+  }
+
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+  let flaky = Arc::new(FlakyExporter { fail: AtomicBool::new(false), ok_count: AtomicUsize::new(0) });
+  let obs = RecordingExporter::with_level(LoggerLevel::Trace);
+  svc.register_exporter(flaky.clone());
+  svc.register_exporter(obs.clone());
+
+  let error_reports = || obs.snapshot().iter().filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error).count();
+  let log = svc.logger("app:flaky");
+
+  // 1. Error-free burst emits zero error reports.
+  for i in 0..100u64 {
+    log.info(vec![LogValue::Uint(i)]);
+  }
+  assert_eq!(flaky.ok_count.load(Ordering::Relaxed), 100);
+  assert_eq!(error_reports(), 0);
+
+  // 2. Consecutive failures emit exactly one report (remaining 9 suppressed).
+  flaky.fail.store(true, Ordering::Release);
+  for i in 0..10u64 {
+    log.info(vec![LogValue::Uint(i)]);
+  }
+  assert_eq!(error_reports(), 1);
+
+  // 3. A single recovery export updates recovery state so the next failure reports normally.
+  flaky.fail.store(false, Ordering::Release);
+  log.info(vec!["single-recovery".into()]);
+  assert_eq!(flaky.ok_count.load(Ordering::Relaxed), 101);
+  assert_eq!(error_reports(), 1);
+
+  flaky.fail.store(true, Ordering::Release);
+  for i in 0..5u64 {
+    log.info(vec![LogValue::Uint(i)]);
+  }
+  assert_eq!(error_reports(), 2);
+
+  // 4. Multi-export post-recovery steady state followed by another failure reports again.
+  flaky.fail.store(false, Ordering::Release);
+  for i in 0..50u64 {
+    log.info(vec![LogValue::Uint(i)]);
+  }
+  assert_eq!(flaky.ok_count.load(Ordering::Relaxed), 151);
+
+  flaky.fail.store(true, Ordering::Release);
+  for i in 0..3u64 {
+    log.info(vec![LogValue::Uint(i)]);
+  }
+  assert_eq!(error_reports(), 3);
+}

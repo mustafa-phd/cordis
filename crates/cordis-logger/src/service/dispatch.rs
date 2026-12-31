@@ -203,26 +203,36 @@ pub(super) fn recycle_message(#[allow(unused_mut)] mut msg: Arc<Message>) {
 #[derive(Default)]
 pub(super) struct ExporterStatus {
   ok_shards: [CachePadded<AtomicU64>; OK_SHARDS],
-  reported_err: CachePadded<AtomicU64>,
+  err_state: CachePadded<(AtomicU64, AtomicU64)>,
 }
 impl ExporterStatus {
   #[inline(always)]
   pub(super) fn record_ok(&self, shard_idx: usize, sn: u64) {
-    let shard = &self.ok_shards[shard_idx].0;
-    if shard.load(Ordering::Relaxed) < sn {
+    let (reported_err_atom, recovery_ok_atom) = &self.err_state.0;
+    let reported_err = reported_err_atom.load(Ordering::Relaxed);
+    if reported_err == 0 {
+      let shard = &self.ok_shards[shard_idx].0;
+      if shard.load(Ordering::Relaxed) < sn {
+        shard.store(sn, Ordering::Release);
+      }
+      return;
+    }
+    if sn <= reported_err {
+      return;
+    }
+    if recovery_ok_atom.load(Ordering::Relaxed) <= reported_err {
       #[cfg(not(target_arch = "wasm32"))]
-      shard.fetch_max(sn, Ordering::Release);
+      recovery_ok_atom.fetch_max(sn, Ordering::Release);
       #[cfg(target_arch = "wasm32")]
-      shard.store(sn, Ordering::Release);
+      recovery_ok_atom.store(sn, Ordering::Release);
     }
   }
   #[cold]
   pub(super) fn should_report_err(&self, sn: u64) -> bool {
-    self
-      .reported_err
-      .0
+    let (reported_err_atom, recovery_ok_atom) = &self.err_state.0;
+    reported_err_atom
       .try_update(Ordering::AcqRel, Ordering::Acquire, |r| {
-        let ok = self.ok_shards.iter().fold(0u64, |acc, s| acc.max(s.0.load(Ordering::Acquire)));
+        let ok = self.ok_shards.iter().fold(recovery_ok_atom.load(Ordering::Acquire), |acc, s| acc.max(s.0.load(Ordering::Acquire)));
         (r == 0 || (r < ok && ok < sn)).then_some(sn)
       })
       .is_ok()

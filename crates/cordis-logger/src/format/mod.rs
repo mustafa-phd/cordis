@@ -60,20 +60,6 @@ pub(super) fn hex4(c: u16) -> [u8; 4] {
 }
 
 #[inline(always)]
-pub(super) fn encode_hex_stack<const N: usize, const M: usize>(src: &[u8; N]) -> [u8; M] {
-  const { assert!(M == 2 * N) };
-  let mut out = [0u8; M];
-  let mut i = 0;
-  while i < N {
-    let b = src[i];
-    out[i * 2] = HEX_LOWER[(b >> 4) as usize];
-    out[i * 2 + 1] = HEX_LOWER[(b & 0x0F) as usize];
-    i += 1;
-  }
-  out
-}
-
-#[inline(always)]
 pub(super) fn utf8_width(b: u8) -> usize {
   if b < 0x80 { 1 } else { 1 + usize::from(b >= 0xC0) + usize::from(b >= 0xE0) + usize::from(b >= 0xF0) }
 }

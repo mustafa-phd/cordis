@@ -1,10 +1,11 @@
 use std::io::{self, Write as _};
 use std::sync::Arc;
 
+use cordis_integrity::encode_hex_lower_stack;
 use serde::Serialize;
 use serde::ser::{Error as _, SerializeMap as _};
 
-use super::{EncErr, EncodeScratch, FormatOptions, TimestampFormat, check_msg_depth, enc_err_msg, encode_hex_stack, hex4, match_utf8_control, utf8_width};
+use super::{EncErr, EncodeScratch, FormatOptions, TimestampFormat, check_msg_depth, enc_err_msg, hex4, match_utf8_control, utf8_width};
 use crate::level::LoggerType;
 use crate::message::{Bindings, LogValue, Message};
 use crate::trace::TraceState;
@@ -170,11 +171,11 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
   let (tid_buf, sid_buf, pid_buf);
   let (span_name, spans, trace_id, span_id, parent_span_id, trace_flags, tracestate) = match msg.valid_span_context() {
     Some(ctx) => {
-      tid_buf = encode_hex_stack::<16, 32>(&ctx.trace_id());
-      sid_buf = encode_hex_stack::<8, 16>(&ctx.span_id());
+      tid_buf = encode_hex_lower_stack::<16, 32>(&ctx.trace_id());
+      sid_buf = encode_hex_lower_stack::<8, 16>(&ctx.span_id());
       let parent_span_id = match ctx.parent_span_id() {
         Some(pid) => {
-          pid_buf = encode_hex_stack::<8, 16>(&pid);
+          pid_buf = encode_hex_lower_stack::<8, 16>(&pid);
           std::str::from_utf8(&pid_buf).ok()
         }
         None => None,

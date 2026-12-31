@@ -1,7 +1,8 @@
 use cordis_integrity::ascii::{fmt_i64, push_u64_bytes};
 use cordis_integrity::codec::DEFAULT_MAX_POSTCARD_DEPTH;
+use cordis_integrity::encode_hex_lower_stack;
 
-use super::{EncErr, EncodeScratch, FormatOptions, TimestampFormat, check_cap, enc_err_msg, encode_hex_stack, hex4, is_control_cp, match_utf8_control, utf8_width};
+use super::{EncErr, EncodeScratch, FormatOptions, TimestampFormat, check_cap, enc_err_msg, hex4, is_control_cp, match_utf8_control, utf8_width};
 use crate::message::{LogValue, Message};
 
 const CHAR_CLASS: [u8; 256] = {
@@ -248,14 +249,14 @@ fn write_text_body(out: &mut Vec<u8>, msg: &Message, opts: FormatOptions, max_by
         out.extend_from_slice(b" span_name=");
         push_str(out, sn, max_bytes)?;
       }
-      let tid = encode_hex_stack::<16, 32>(&ctx.trace_id());
-      let sid = encode_hex_stack::<8, 16>(&ctx.span_id());
+      let tid = encode_hex_lower_stack::<16, 32>(&ctx.trace_id());
+      let sid = encode_hex_lower_stack::<8, 16>(&ctx.span_id());
       out.extend_from_slice(b" trace_id=");
       out.extend_from_slice(&tid);
       out.extend_from_slice(b" span_id=");
       out.extend_from_slice(&sid);
       if let Some(pid) = ctx.parent_span_id() {
-        let phex = encode_hex_stack::<8, 16>(&pid);
+        let phex = encode_hex_lower_stack::<8, 16>(&pid);
         out.extend_from_slice(b" parent_span_id=");
         out.extend_from_slice(&phex);
       }
