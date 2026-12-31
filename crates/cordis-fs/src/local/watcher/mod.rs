@@ -32,6 +32,7 @@ const MAX_KNOWN_DIRS: usize = 16_384;
 const MAX_CANON_CACHE: usize = 4_096;
 const MAX_SEED_DEPTH: usize = 32;
 const SEED_SLICE_DIRS: usize = 32;
+const WATCH_SLICE_DIRS: usize = 16;
 const PRUNE_SLICE_DIRS: usize = 256;
 const HUB_CHANNEL_CAPACITY: usize = 4_096;
 const MAX_OVERFLOW_PATHS: usize = 4_096;
