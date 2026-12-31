@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use common_bench::bench_median_auto as bench_median;
 use cordis_core::Context;
-use cordis_timer::{CronSchedule, JobOptions, TimerSchedule, TimerService};
 #[cfg(feature = "cron-tz")]
-use cordis_timer::{CronTimeZone, ExclusionCalendar};
+use cordis_timer::{CalendarIntervalTrigger, CronTimeZone, ExclusionCalendar, Trigger, TriggerContext};
+use cordis_timer::{CronSchedule, JobOptions, TimerSchedule, TimerService};
 use tokio::sync::Notify;
 
 fn bench(name: &str, iters: u32, f: impl FnMut()) {
@@ -981,4 +981,66 @@ fn bench_reclaim_and_prune_contention() {
       });
     }
   }
+}
+
+#[cfg(feature = "cron-tz")]
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-timer --features cron-tz --test perf_bench bench_calendar_interval_trigger_zoned -- --ignored --nocapture --test-threads=1"]
+fn bench_calendar_interval_trigger_zoned() {
+  let ny = CronTimeZone::parse("America/New_York").unwrap();
+  let berlin = CronTimeZone::parse("Europe/Berlin").unwrap();
+  let sydney = CronTimeZone::parse("Australia/Sydney").unwrap();
+
+  // Anchors in 2024-01-15 14:00:00 UTC (winter in NY/Berlin, summer in Sydney).
+  let anchor_ms = 1_705_327_200_000i64;
+  // Same-segment target: 2024-02-15 14:00:00 UTC.
+  let ctx_same = TriggerContext::initial(1_708_005_600_000i64);
+  // Cross-segment target: 2024-07-15 14:00:00 UTC (opposite DST season from anchor).
+  let ctx_cross = TriggerContext::initial(1_721_052_000_000i64);
+
+  let day_ny = CalendarIntervalTrigger::days(anchor_ms, 1).with_timezone(ny.clone()).unwrap();
+  let day_be = CalendarIntervalTrigger::days(anchor_ms, 1).with_timezone(berlin.clone()).unwrap();
+  let day_sy = CalendarIntervalTrigger::days(anchor_ms, 1).with_timezone(sydney.clone()).unwrap();
+
+  let week_ny = CalendarIntervalTrigger::weeks(anchor_ms, 2).with_timezone(ny.clone()).unwrap();
+  let week_be = CalendarIntervalTrigger::weeks(anchor_ms, 2).with_timezone(berlin.clone()).unwrap();
+  let week_sy = CalendarIntervalTrigger::weeks(anchor_ms, 2).with_timezone(sydney.clone()).unwrap();
+
+  let month_ny = CalendarIntervalTrigger::months(anchor_ms, 1).with_timezone(ny.clone()).unwrap();
+  let month_be = CalendarIntervalTrigger::months(anchor_ms, 1).with_timezone(berlin.clone()).unwrap();
+  let month_sy = CalendarIntervalTrigger::months(anchor_ms, 1).with_timezone(sydney.clone()).unwrap();
+
+  let year_ny = CalendarIntervalTrigger::years(anchor_ms, 1).with_timezone(ny).unwrap();
+  let year_be = CalendarIntervalTrigger::years(anchor_ms, 1).with_timezone(berlin).unwrap();
+  let year_sy = CalendarIntervalTrigger::years(anchor_ms, 1).with_timezone(sydney).unwrap();
+
+  bench("cal_trigger_day_tzif_same_seg_3", 200_000, || {
+    black_box(day_ny.next_fire_ms(black_box(&ctx_same)));
+    black_box(day_be.next_fire_ms(black_box(&ctx_same)));
+    black_box(day_sy.next_fire_ms(black_box(&ctx_same)));
+  });
+
+  bench("cal_trigger_day_tzif_cross_seg_3", 200_000, || {
+    black_box(day_ny.next_fire_ms(black_box(&ctx_cross)));
+    black_box(day_be.next_fire_ms(black_box(&ctx_cross)));
+    black_box(day_sy.next_fire_ms(black_box(&ctx_cross)));
+  });
+
+  bench("cal_trigger_week_tzif_cross_seg_3", 200_000, || {
+    black_box(week_ny.next_fire_ms(black_box(&ctx_cross)));
+    black_box(week_be.next_fire_ms(black_box(&ctx_cross)));
+    black_box(week_sy.next_fire_ms(black_box(&ctx_cross)));
+  });
+
+  bench("cal_trigger_month_tzif_cross_seg_3", 200_000, || {
+    black_box(month_ny.next_fire_ms(black_box(&ctx_cross)));
+    black_box(month_be.next_fire_ms(black_box(&ctx_cross)));
+    black_box(month_sy.next_fire_ms(black_box(&ctx_cross)));
+  });
+
+  bench("cal_trigger_year_tzif_cross_seg_3", 200_000, || {
+    black_box(year_ny.next_fire_ms(black_box(&ctx_cross)));
+    black_box(year_be.next_fire_ms(black_box(&ctx_cross)));
+    black_box(year_sy.next_fire_ms(black_box(&ctx_cross)));
+  });
 }
