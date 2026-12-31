@@ -2283,6 +2283,62 @@ fn is_safe_css_swar_fast_path_comment_memchr_and_attack_vectors() {
   }
 }
 
+#[test]
+fn is_safe_css_swar_le_lane_offsets_and_first_mask_offset() {
+  // Verify first_mask_offset maps little-endian byte lanes 0..8 strictly from lowest index.
+  for lane in 0..8usize {
+    let mut nul_buf = *b"aaaaaaaa";
+    nul_buf[lane] = 0;
+    assert_eq!(first_mask_offset(has_zero_byte(u64::from_le_bytes(nul_buf))), lane);
+
+    let mut text_buf = *b"aaaaaaaa";
+    text_buf[lane] = b'<';
+    assert_eq!(first_mask_offset(swar_text_mask(u64::from_le_bytes(text_buf))), lane);
+
+    let mut attr_buf = *b"aaaaaaaa";
+    attr_buf[lane] = b'"';
+    assert_eq!(first_mask_offset(swar_attr_mask(u64::from_le_bytes(attr_buf))), lane);
+
+    // When multiple lanes are set, first_mask_offset must always return the lowest index.
+    for hi in (lane + 1)..8 {
+      let mut multi = *b"aaaaaaaa";
+      multi[lane] = 0;
+      multi[hi] = 0;
+      let mut m = has_zero_byte(u64::from_le_bytes(multi));
+      assert_eq!(first_mask_offset(m), lane);
+      m &= !(0x80u64 << (lane * 8));
+      assert_eq!(first_mask_offset(m), hi);
+      m &= !(0x80u64 << (hi * 8));
+      assert_eq!(m, 0);
+    }
+  }
+
+  // Test dangerous CSS tokens at every byte offset 0..8 inside 8-byte SWAR chunks.
+  for off in 0..8usize {
+    let pad = " ".repeat(off);
+    let tail = "        ";
+    for attack in ["url(x)", "expression(1)", "@import 'a'", "\"unclosed", "'unclosed", "a\"b\nc\"", r"\75rl(x)", "/* unclosed", "u/**/rl(x)", "\0"] {
+      let css = format!("{pad}{attack}{tail}");
+      assert!(!is_safe_css(&css), "must reject offset={off} CSS: {css:?}");
+    }
+
+    // Multiple special bytes within one 8-byte chunk must be visited from lowest to highest lane:
+    // benign `/` or `-` before a dangerous construct, and a skippable comment jump before a dangerous token.
+    assert!(!is_safe_css(&format!("{pad}1/2;url(x){tail}")), "must reject / + url( at offset={off}");
+    assert!(!is_safe_css(&format!("{pad}a-b;url(x){tail}")), "must reject - + url( at offset={off}");
+    assert!(!is_safe_css(&format!("{pad}/*a*/url(x){tail}")), "must reject comment jump + url( at offset={off}");
+    assert!(!is_safe_css(&format!("{pad}/*a*/\"bad{tail}")), "must reject comment jump + unclosed quote at offset={off}");
+    assert!(is_safe_css(&format!("{pad}/*a*/color:red;{tail}")), "must allow comment jump + safe CSS at offset={off}");
+  }
+
+  // Scalar tail loop (< 8 bytes) continues to reject dangerous tokens and accept safe ones.
+  for short_bad in ["url(x)", "@import", "\"a", "'a", "/*a", "a\0b", r"\75rl("] {
+    assert!(short_bad.len() < 8);
+    assert!(!is_safe_css(short_bad), "short tail must reject {short_bad:?}");
+  }
+  assert!(is_safe_css("a:1;"));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn write_js_escaped_string_swar_simd_offsets_and_utf8_boundaries() {
