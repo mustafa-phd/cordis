@@ -905,38 +905,74 @@ mod tz_tests {
   fn calendar_interval_trigger_fold_anchor_policies() {
     let cases = [
       // America/New_York fall-back: 2025-11-02 01:30:00.250 occurs at 05:30:00.250 UTC (EDT) and 06:30:00.250 UTC (EST).
-      ("America/New_York", utc_ms(2025, 11, 2, 5, 30, 0) + 250, utc_ms(2025, 11, 2, 6, 30, 0) + 250, utc_ms(2025, 11, 2, 6, 0, 0), utc_ms(2025, 11, 3, 6, 30, 0) + 250),
+      (
+        "America/New_York",
+        utc_ms(2025, 11, 2, 5, 30, 0) + 250,
+        utc_ms(2025, 11, 2, 6, 30, 0) + 250,
+        utc_ms(2025, 11, 2, 6, 0, 0),
+        [
+          (CalendarIntervalUnit::Day, utc_ms(2025, 11, 3, 6, 30, 0) + 250),
+          (CalendarIntervalUnit::Week, utc_ms(2025, 11, 9, 6, 30, 0) + 250),
+          (CalendarIntervalUnit::Month, utc_ms(2025, 12, 2, 6, 30, 0) + 250),
+          (CalendarIntervalUnit::Year, utc_ms(2026, 11, 2, 6, 30, 0) + 250),
+        ],
+      ),
       // Europe/Berlin fall-back: 2025-10-26 02:30:00 occurs at 00:30:00 UTC (CEST) and 01:30:00 UTC (CET).
-      ("Europe/Berlin", utc_ms(2025, 10, 26, 0, 30, 0), utc_ms(2025, 10, 26, 1, 30, 0), utc_ms(2025, 10, 26, 1, 0, 0), utc_ms(2025, 10, 27, 1, 30, 0)),
+      (
+        "Europe/Berlin",
+        utc_ms(2025, 10, 26, 0, 30, 0),
+        utc_ms(2025, 10, 26, 1, 30, 0),
+        utc_ms(2025, 10, 26, 1, 0, 0),
+        [
+          (CalendarIntervalUnit::Day, utc_ms(2025, 10, 27, 1, 30, 0)),
+          (CalendarIntervalUnit::Week, utc_ms(2025, 11, 2, 1, 30, 0)),
+          (CalendarIntervalUnit::Month, utc_ms(2025, 11, 26, 1, 30, 0)),
+          (CalendarIntervalUnit::Year, utc_ms(2026, 10, 26, 1, 30, 0)),
+        ],
+      ),
     ];
 
-    for (tz_name, t1, t2, t_mid, t_next) in cases {
-      for anchor in [t1, t2] {
-        let first = CalendarIntervalTrigger::days(anchor, 1).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::First));
-        let second = CalendarIntervalTrigger::days(anchor, 1).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Second));
-        let both = CalendarIntervalTrigger::days(anchor, 1).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+    let assert_runs = |trigger: &CalendarIntervalTrigger, now_ms: i64, expected: &[i64]| {
+      let runs = collect_runs(trigger, now_ms, expected.len());
+      assert_eq!(runs, expected);
+      assert!(runs.iter().all(|&ts| ts >= trigger.anchor_ms() && ts >= now_ms));
+      assert!(runs.windows(2).all(|w| w[0] < w[1]));
+    };
 
-        // Before the fold: k = 0 resolves through DstFoldPolicy.
-        assert_eq!(collect_runs(&first, t1 - 1_000, 2), vec![t1, t_next]);
-        assert_eq!(collect_runs(&second, t1 - 1_000, 2), vec![t2, t_next]);
-        assert_eq!(collect_runs(&both, t1 - 1_000, 3), vec![t1, t2, t_next]);
+    for (tz_name, t1, t2, t_mid, unit_nexts) in cases {
+      for (unit, t_next) in unit_nexts {
+        // First-fold anchor (t1): k = 0 resolves through DstFoldPolicy and never fires before t1.
+        let first_t1 = CalendarIntervalTrigger::new(t1, 1, unit).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::First));
+        let second_t1 = CalendarIntervalTrigger::new(t1, 1, unit).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Second));
+        let both_t1 = CalendarIntervalTrigger::new(t1, 1, unit).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
 
-        // At t1 (exact first occurrence):
-        assert_eq!(collect_runs(&first, t1, 2), vec![t1, t_next]);
-        assert_eq!(collect_runs(&second, t1, 2), vec![t2, t_next]);
-        assert_eq!(collect_runs(&both, t1, 3), vec![t1, t2, t_next]);
-
-        // Between fold occurrences (just after t1, and midway between t1 and t2):
-        for between in [t1 + 1, t_mid, t2] {
-          assert_eq!(collect_runs(&first, between, 1), vec![t_next]);
-          assert_eq!(collect_runs(&second, between, 2), vec![t2, t_next]);
-          assert_eq!(collect_runs(&both, between, 2), vec![t2, t_next]);
+        for before_or_at_t1 in [i64::MIN, t1 - 1_000, t1] {
+          assert_runs(&first_t1, before_or_at_t1, &[t1, t_next]);
+          assert_runs(&second_t1, before_or_at_t1, &[t2, t_next]);
+          assert_runs(&both_t1, before_or_at_t1, &[t1, t2, t_next]);
         }
+        for between in [t1 + 1, t_mid, t2] {
+          assert_runs(&first_t1, between, &[t_next]);
+          assert_runs(&second_t1, between, &[t2, t_next]);
+          assert_runs(&both_t1, between, &[t2, t_next]);
+        }
+        assert_runs(&first_t1, t2 + 1, &[t_next]);
+        assert_runs(&second_t1, t2 + 1, &[t_next]);
+        assert_runs(&both_t1, t2 + 1, &[t_next]);
 
-        // After t2: advances directly to next day.
-        assert_eq!(collect_runs(&first, t2 + 1, 1), vec![t_next]);
-        assert_eq!(collect_runs(&second, t2 + 1, 1), vec![t_next]);
-        assert_eq!(collect_runs(&both, t2 + 1, 1), vec![t_next]);
+        // Second-fold anchor (t2): clamping target.max(anchor_ms) ensures First and Both never fire at t1 (< t2).
+        let first_t2 = CalendarIntervalTrigger::new(t2, 1, unit).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::First));
+        let second_t2 = CalendarIntervalTrigger::new(t2, 1, unit).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Second));
+        let both_t2 = CalendarIntervalTrigger::new(t2, 1, unit).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+
+        for before_or_at_t2 in [i64::MIN, t1 - 1_000, t1, t1 + 1, t_mid, t2] {
+          assert_runs(&first_t2, before_or_at_t2, &[t_next]);
+          assert_runs(&second_t2, before_or_at_t2, &[t2, t_next]);
+          assert_runs(&both_t2, before_or_at_t2, &[t2, t_next]);
+        }
+        assert_runs(&first_t2, t2 + 1, &[t_next]);
+        assert_runs(&second_t2, t2 + 1, &[t_next]);
+        assert_runs(&both_t2, t2 + 1, &[t_next]);
       }
     }
   }
