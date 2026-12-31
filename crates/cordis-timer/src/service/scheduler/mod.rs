@@ -9,7 +9,7 @@ pub(super) use task::{AfterTask, CtxTask, IntoRunOutcome, JobBody, RepeatBody, R
 
 use super::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobExtra, JobState, TimerHandle, VirtualClock, wait_until};
 use super::types::{DrainOutcome, OverlapPolicy, ScheduleError, TimerRemovalReason, emit_removed};
-use crate::CronSchedule;
+use crate::{CronSchedule, CustomTrigger};
 use cordis_core::lock::lock;
 use cordis_core::{AbortSubscription, CachePadded, Context, FastMap, FiberState};
 use std::cell::{Cell, RefCell};
@@ -920,4 +920,16 @@ pub(super) fn apply_cron_options(mut cron: CronSchedule, extra: Option<&JobExtra
 #[cfg(not(feature = "cron-tz"))]
 pub(super) fn apply_cron_options(cron: CronSchedule, _extra: Option<&JobExtra>) -> Result<CronSchedule, ScheduleError> {
   Ok(cron)
+}
+
+#[cfg(feature = "cron-tz")]
+pub(super) fn apply_custom_options(trigger: CustomTrigger, extra: Option<&JobExtra>) -> Result<CustomTrigger, ScheduleError> {
+  let Some(ex) = extra else { return Ok(trigger) };
+  ret_if!(ex.options.timezone.is_none() && ex.options.dst_policy.is_none(), Ok(trigger));
+  trigger.apply_timezone_options(ex.options.timezone.as_ref(), ex.options.dst_policy).map_err(|_| ScheduleError::InvalidTimezone)
+}
+
+#[cfg(not(feature = "cron-tz"))]
+pub(super) fn apply_custom_options(trigger: CustomTrigger, _extra: Option<&JobExtra>) -> Result<CustomTrigger, ScheduleError> {
+  Ok(trigger)
 }

@@ -18,7 +18,7 @@ use cordis_core::{AbortSignal, AbortSubscription, BoxFuture, Context, CoreError,
 use handle::NONE_TS;
 use scheduler::{
   AfterTask, CtxTask, DrainedStep, GroupMutation, IntoRunOutcome, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MIN_INTERVAL, RepeatSpec, RepeatTask, RunOutcome, Scheduler, Shard, ZeroArgTask,
-  apply_cron_options, collect_active_list_into, current_scheduler, fiber_key_of, is_context_live, schedule_after_job, schedule_repeat_job, standby_current, validate_options,
+  apply_cron_options, apply_custom_options, collect_active_list_into, current_scheduler, fiber_key_of, is_context_live, schedule_after_job, schedule_repeat_job, standby_current, validate_options,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -265,7 +265,7 @@ impl TimerService {
         schedule_repeat_job(ctx, RepeatSpec::FixedDelay(delay.max(MIN_INTERVAL)), extra, task)
       }
       TimerSchedule::Cron(cron) => schedule_repeat_job(ctx, RepeatSpec::Cron(Arc::new(apply_cron_options(cron, extra.as_deref())?), NONE_TS), extra, task),
-      TimerSchedule::Custom(trigger) => schedule_repeat_job(ctx, RepeatSpec::Custom(trigger, NONE_TS), extra, task),
+      TimerSchedule::Custom(trigger) => schedule_repeat_job(ctx, RepeatSpec::Custom(apply_custom_options(trigger, extra.as_deref())?, NONE_TS), extra, task),
     }
   }
   fn schedule_zero<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(

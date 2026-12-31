@@ -721,3 +721,262 @@ mod native {
     root.fiber().dispose().await.unwrap();
   }
 }
+
+#[cfg(feature = "cron-tz")]
+mod tz_tests {
+  use super::*;
+  use cordis_timer::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy};
+
+  fn collect_runs(trigger: &CalendarIntervalTrigger, start_ms: i64, count: usize) -> Vec<i64> {
+    let mut out = Vec::with_capacity(count);
+    let mut ctx = TriggerContext::initial(start_ms);
+    for _ in 0..count {
+      let next = trigger.next_fire_ms(&ctx).expect("expected next fire timestamp");
+      out.push(next);
+      ctx.last_scheduled_ms = Some(next);
+      ctx.now_ms = next;
+      ctx.runs += 1;
+    }
+    out
+  }
+
+  #[test]
+  fn calendar_interval_trigger_tz_builders_getters_and_validation() {
+    let anchor = utc_ms(2025, 3, 8, 14, 0, 0);
+    let default_trig = CalendarIntervalTrigger::days(anchor, 1);
+    assert_eq!(default_trig.timezone(), &CronTimeZone::Utc);
+    assert_eq!(default_trig.dst_policy(), DstPolicy::default());
+    assert!(default_trig.is_preserve_hour_of_day_across_dst());
+
+    let ny = CronTimeZone::parse("America/New_York").unwrap();
+    let policy = DstPolicy::new(DstGapPolicy::Skip, DstFoldPolicy::Both);
+    let configured = CalendarIntervalTrigger::weeks(anchor, 2).in_timezone("America/New_York").unwrap().with_dst_policy(policy).preserve_hour_of_day_across_dst(false);
+    assert_eq!(configured.timezone(), &ny);
+    assert_eq!(configured.dst_policy(), policy);
+    assert!(!configured.is_preserve_hour_of_day_across_dst());
+
+    let via_with = CalendarIntervalTrigger::days(anchor, 1).with_timezone(ny.clone()).unwrap();
+    assert_eq!(via_with.timezone(), &ny);
+
+    assert!(CalendarIntervalTrigger::days(anchor, 1).in_timezone("Not/A_Real_Zone").is_err());
+    assert!(CalendarIntervalTrigger::days(anchor, 1).with_timezone(CronTimeZone::FixedOffset(999_999)).is_err());
+
+    // CustomTrigger::apply_timezone_options binds onto CalendarIntervalTrigger and rejects invalid zones.
+    let custom: CustomTrigger = CalendarIntervalTrigger::days(anchor, 1).into();
+    let bound = custom.apply_timezone_options(Some(&ny), Some(policy)).unwrap();
+    assert_ne!(bound, custom);
+    assert!(custom.apply_timezone_options(Some(&CronTimeZone::FixedOffset(999_999)), None).is_err());
+
+    // Non-timezone CustomTrigger ignores valid overrides and keeps pointer identity, while still rejecting invalid zones.
+    let plain = CustomTrigger::from_fn(|ctx| Some(ctx.now_ms + 10));
+    assert_eq!(plain.apply_timezone_options(Some(&ny), Some(policy)).unwrap(), plain);
+    assert!(plain.apply_timezone_options(Some(&CronTimeZone::FixedOffset(999_999)), None).is_err());
+  }
+
+  #[test]
+  fn calendar_interval_trigger_day_week_month_year_dst_new_york() {
+    // America/New_York 2025: spring-forward 2025-03-09 02:00 EST -> 03:00 EDT; fall-back 2025-11-02 02:00 EDT -> 01:00 EST.
+    // Day across spring-forward (09:00 local).
+    let day_spring = CalendarIntervalTrigger::days(utc_ms(2025, 3, 8, 14, 0, 0), 1).in_timezone("America/New_York").unwrap();
+    assert_eq!(collect_runs(&day_spring, utc_ms(2025, 3, 8, 0, 0, 0), 3), vec![utc_ms(2025, 3, 8, 14, 0, 0), utc_ms(2025, 3, 9, 13, 0, 0), utc_ms(2025, 3, 10, 13, 0, 0)]);
+
+    // Day across fall-back (09:00 local).
+    let day_fall = CalendarIntervalTrigger::days(utc_ms(2025, 11, 1, 13, 0, 0), 1).in_timezone("America/New_York").unwrap();
+    assert_eq!(collect_runs(&day_fall, utc_ms(2025, 11, 1, 0, 0, 0), 3), vec![utc_ms(2025, 11, 1, 13, 0, 0), utc_ms(2025, 11, 2, 14, 0, 0), utc_ms(2025, 11, 3, 14, 0, 0)]);
+
+    // Bi-weekly across spring-forward and fall-back (09:00 local).
+    let week_spring = CalendarIntervalTrigger::weeks(utc_ms(2025, 2, 26, 14, 0, 0), 2).in_timezone("America/New_York").unwrap();
+    assert_eq!(collect_runs(&week_spring, utc_ms(2025, 2, 26, 0, 0, 0), 3), vec![utc_ms(2025, 2, 26, 14, 0, 0), utc_ms(2025, 3, 12, 13, 0, 0), utc_ms(2025, 3, 26, 13, 0, 0)]);
+
+    let week_fall = CalendarIntervalTrigger::weeks(utc_ms(2025, 10, 22, 13, 0, 0), 2).in_timezone("America/New_York").unwrap();
+    assert_eq!(collect_runs(&week_fall, utc_ms(2025, 10, 22, 0, 0, 0), 3), vec![utc_ms(2025, 10, 22, 13, 0, 0), utc_ms(2025, 11, 5, 14, 0, 0), utc_ms(2025, 11, 19, 14, 0, 0)]);
+
+    // Month with local-civil month-end clamping across DST when local date differs from UTC date:
+    // 2025-01-31 22:00 EST (2025-02-01 03:00 UTC) -> 2025-02-28 22:00 EST (2025-03-01 03:00 UTC)
+    // -> 2025-03-31 22:00 EDT (2025-04-01 02:00 UTC) -> 2025-04-30 22:00 EDT (2025-05-01 02:00 UTC).
+    let month_clamp = CalendarIntervalTrigger::months(utc_ms(2025, 2, 1, 3, 0, 0), 1).in_timezone("America/New_York").unwrap();
+    assert_eq!(collect_runs(&month_clamp, utc_ms(2025, 2, 1, 0, 0, 0), 4), vec![utc_ms(2025, 2, 1, 3, 0, 0), utc_ms(2025, 3, 1, 3, 0, 0), utc_ms(2025, 4, 1, 2, 0, 0), utc_ms(2025, 5, 1, 2, 0, 0)]);
+
+    // Month crossing fall-back: 2025-10-31 09:00 EDT (13:00 UTC) -> 2025-11-30 09:00 EST (14:00 UTC).
+    let month_fall = CalendarIntervalTrigger::months(utc_ms(2025, 10, 31, 13, 0, 0), 1).in_timezone("America/New_York").unwrap();
+    assert_eq!(collect_runs(&month_fall, utc_ms(2025, 10, 31, 0, 0, 0), 2), vec![utc_ms(2025, 10, 31, 13, 0, 0), utc_ms(2025, 11, 30, 14, 0, 0)]);
+
+    // Year crossing DST boundary shifts (Mar 9 is EST in 2024, EDT in 2025/2026, EST in 2027) and Nov 2 (EDT in 2024/2027, EST in 2025/2026).
+    let year_spring = CalendarIntervalTrigger::years(utc_ms(2024, 3, 9, 14, 0, 0), 1).in_timezone("America/New_York").unwrap();
+    assert_eq!(
+      collect_runs(&year_spring, utc_ms(2024, 3, 9, 0, 0, 0), 4),
+      vec![utc_ms(2024, 3, 9, 14, 0, 0), utc_ms(2025, 3, 9, 13, 0, 0), utc_ms(2026, 3, 9, 13, 0, 0), utc_ms(2027, 3, 9, 14, 0, 0)]
+    );
+
+    let year_fall = CalendarIntervalTrigger::years(utc_ms(2024, 11, 2, 13, 0, 0), 1).in_timezone("America/New_York").unwrap();
+    assert_eq!(
+      collect_runs(&year_fall, utc_ms(2024, 11, 2, 0, 0, 0), 4),
+      vec![utc_ms(2024, 11, 2, 13, 0, 0), utc_ms(2025, 11, 2, 14, 0, 0), utc_ms(2026, 11, 2, 14, 0, 0), utc_ms(2027, 11, 2, 13, 0, 0)]
+    );
+  }
+
+  #[test]
+  fn calendar_interval_trigger_day_week_month_year_dst_berlin() {
+    // Europe/Berlin 2025: spring-forward 2025-03-30 02:00 CET (+1) -> 03:00 CEST (+2); fall-back 2025-10-26 03:00 CEST -> 02:00 CET.
+    let day_spring = CalendarIntervalTrigger::days(utc_ms(2025, 3, 29, 8, 0, 0), 1).in_timezone("Europe/Berlin").unwrap();
+    assert_eq!(collect_runs(&day_spring, utc_ms(2025, 3, 29, 0, 0, 0), 3), vec![utc_ms(2025, 3, 29, 8, 0, 0), utc_ms(2025, 3, 30, 7, 0, 0), utc_ms(2025, 3, 31, 7, 0, 0)]);
+
+    let day_fall = CalendarIntervalTrigger::days(utc_ms(2025, 10, 25, 7, 0, 0), 1).in_timezone("Europe/Berlin").unwrap();
+    assert_eq!(collect_runs(&day_fall, utc_ms(2025, 10, 25, 0, 0, 0), 3), vec![utc_ms(2025, 10, 25, 7, 0, 0), utc_ms(2025, 10, 26, 8, 0, 0), utc_ms(2025, 10, 27, 8, 0, 0)]);
+
+    let week_spring = CalendarIntervalTrigger::weeks(utc_ms(2025, 3, 19, 8, 0, 0), 2).in_timezone("Europe/Berlin").unwrap();
+    assert_eq!(collect_runs(&week_spring, utc_ms(2025, 3, 19, 0, 0, 0), 2), vec![utc_ms(2025, 3, 19, 8, 0, 0), utc_ms(2025, 4, 2, 7, 0, 0)]);
+
+    let week_fall = CalendarIntervalTrigger::weeks(utc_ms(2025, 10, 15, 7, 0, 0), 2).in_timezone("Europe/Berlin").unwrap();
+    assert_eq!(collect_runs(&week_fall, utc_ms(2025, 10, 15, 0, 0, 0), 2), vec![utc_ms(2025, 10, 15, 7, 0, 0), utc_ms(2025, 10, 29, 8, 0, 0)]);
+
+    let month_both = CalendarIntervalTrigger::months(utc_ms(2025, 3, 15, 8, 0, 0), 1).in_timezone("Europe/Berlin").unwrap();
+    let m_runs = collect_runs(&month_both, utc_ms(2025, 3, 15, 0, 0, 0), 9);
+    assert_eq!(m_runs[0], utc_ms(2025, 3, 15, 8, 0, 0)); // Mar 15 09:00 CET
+    assert_eq!(m_runs[1], utc_ms(2025, 4, 15, 7, 0, 0)); // Apr 15 09:00 CEST
+    assert_eq!(m_runs[7], utc_ms(2025, 10, 15, 7, 0, 0)); // Oct 15 09:00 CEST
+    assert_eq!(m_runs[8], utc_ms(2025, 11, 15, 8, 0, 0)); // Nov 15 09:00 CET
+
+    // Year crossing EU DST boundary (Mar 30 is CET in 2024, CEST in 2025/2026/2027; Oct 26 is CEST in 2024, CET in 2025/2026, CEST in 2027).
+    let year_eu = CalendarIntervalTrigger::years(utc_ms(2024, 3, 30, 8, 0, 0), 1).in_timezone("Europe/Berlin").unwrap();
+    assert_eq!(collect_runs(&year_eu, utc_ms(2024, 3, 30, 0, 0, 0), 4), vec![utc_ms(2024, 3, 30, 8, 0, 0), utc_ms(2025, 3, 30, 7, 0, 0), utc_ms(2026, 3, 30, 7, 0, 0), utc_ms(2027, 3, 30, 7, 0, 0)]);
+
+    let year_eu_fall = CalendarIntervalTrigger::years(utc_ms(2024, 10, 26, 7, 0, 0), 1).in_timezone("Europe/Berlin").unwrap();
+    assert_eq!(
+      collect_runs(&year_eu_fall, utc_ms(2024, 10, 26, 0, 0, 0), 4),
+      vec![utc_ms(2024, 10, 26, 7, 0, 0), utc_ms(2025, 10, 26, 8, 0, 0), utc_ms(2026, 10, 26, 8, 0, 0), utc_ms(2027, 10, 26, 7, 0, 0)]
+    );
+  }
+
+  #[test]
+  fn calendar_interval_trigger_dst_gap_and_fold_policies() {
+    // 1. America/New_York spring-forward gap: 02:30 on 2025-03-09 does not exist.
+    let ny_gap_anchor = utc_ms(2025, 3, 8, 7, 30, 0) + 500; // 2025-03-08 02:30:00.500 EST
+    let ny_shift = CalendarIntervalTrigger::days(ny_gap_anchor, 1).in_timezone("America/New_York").unwrap().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::ShiftForward));
+    assert_eq!(
+      collect_runs(&ny_shift, ny_gap_anchor - 1_000, 3),
+      vec![
+        ny_gap_anchor,
+        utc_ms(2025, 3, 9, 7, 0, 0),         // 03:00:00.000 EDT (transition instant)
+        utc_ms(2025, 3, 10, 6, 30, 0) + 500  // 02:30:00.500 EDT
+      ]
+    );
+
+    let ny_skip = CalendarIntervalTrigger::days(ny_gap_anchor, 1).in_timezone("America/New_York").unwrap().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::Skip));
+    assert_eq!(
+      collect_runs(&ny_skip, ny_gap_anchor - 1_000, 3),
+      vec![
+        ny_gap_anchor,
+        utc_ms(2025, 3, 10, 6, 30, 0) + 500, // 2025-03-09 skipped
+        utc_ms(2025, 3, 11, 6, 30, 0) + 500
+      ]
+    );
+
+    // 2. Europe/Berlin spring-forward gap: 02:30 on 2025-03-30 does not exist.
+    let ber_gap_anchor = utc_ms(2025, 3, 29, 1, 30, 0); // 02:30 CET
+    let ber_shift = CalendarIntervalTrigger::days(ber_gap_anchor, 1).in_timezone("Europe/Berlin").unwrap().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::ShiftForward));
+    assert_eq!(collect_runs(&ber_shift, ber_gap_anchor - 1_000, 3), vec![ber_gap_anchor, utc_ms(2025, 3, 30, 1, 0, 0), utc_ms(2025, 3, 31, 0, 30, 0)]);
+
+    let ber_skip = CalendarIntervalTrigger::days(ber_gap_anchor, 1).in_timezone("Europe/Berlin").unwrap().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::Skip));
+    assert_eq!(collect_runs(&ber_skip, ber_gap_anchor - 1_000, 2), vec![ber_gap_anchor, utc_ms(2025, 3, 31, 0, 30, 0)]);
+
+    // 3. America/New_York fall-back fold: 01:30 on 2025-11-02 occurs twice (05:30 UTC EDT and 06:30 UTC EST).
+    let ny_fold_anchor = utc_ms(2025, 11, 1, 5, 30, 0) + 250; // 2025-11-01 01:30:00.250 EDT
+    let ny_first = CalendarIntervalTrigger::days(ny_fold_anchor, 1).in_timezone("America/New_York").unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::First));
+    assert_eq!(collect_runs(&ny_first, ny_fold_anchor - 1_000, 3), vec![ny_fold_anchor, utc_ms(2025, 11, 2, 5, 30, 0) + 250, utc_ms(2025, 11, 3, 6, 30, 0) + 250]);
+
+    let ny_second = CalendarIntervalTrigger::days(ny_fold_anchor, 1).in_timezone("America/New_York").unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Second));
+    assert_eq!(collect_runs(&ny_second, ny_fold_anchor - 1_000, 3), vec![ny_fold_anchor, utc_ms(2025, 11, 2, 6, 30, 0) + 250, utc_ms(2025, 11, 3, 6, 30, 0) + 250]);
+
+    let ny_both = CalendarIntervalTrigger::days(ny_fold_anchor, 1).in_timezone("America/New_York").unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+    assert_eq!(collect_runs(&ny_both, ny_fold_anchor - 1_000, 4), vec![ny_fold_anchor, utc_ms(2025, 11, 2, 5, 30, 0) + 250, utc_ms(2025, 11, 2, 6, 30, 0) + 250, utc_ms(2025, 11, 3, 6, 30, 0) + 250]);
+
+    // 4. Europe/Berlin fall-back fold: 02:30 on 2025-10-26 occurs twice (00:30 UTC CEST and 01:30 UTC CET).
+    let ber_fold_anchor = utc_ms(2025, 10, 25, 0, 30, 0);
+    let ber_first = CalendarIntervalTrigger::days(ber_fold_anchor, 1).in_timezone("Europe/Berlin").unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::First));
+    let ber_second = CalendarIntervalTrigger::days(ber_fold_anchor, 1).in_timezone("Europe/Berlin").unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Second));
+    let ber_both = CalendarIntervalTrigger::days(ber_fold_anchor, 1).in_timezone("Europe/Berlin").unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+    assert_eq!(collect_runs(&ber_first, ber_fold_anchor - 1_000, 3), vec![ber_fold_anchor, utc_ms(2025, 10, 26, 0, 30, 0), utc_ms(2025, 10, 27, 1, 30, 0)]);
+    assert_eq!(collect_runs(&ber_second, ber_fold_anchor - 1_000, 3), vec![ber_fold_anchor, utc_ms(2025, 10, 26, 1, 30, 0), utc_ms(2025, 10, 27, 1, 30, 0)]);
+    assert_eq!(collect_runs(&ber_both, ber_fold_anchor - 1_000, 4), vec![ber_fold_anchor, utc_ms(2025, 10, 26, 0, 30, 0), utc_ms(2025, 10, 26, 1, 30, 0), utc_ms(2025, 10, 27, 1, 30, 0)]);
+  }
+
+  #[test]
+  fn calendar_interval_trigger_preserve_hour_false_and_utc_parity() {
+    let anchors = [
+      (CalendarIntervalUnit::Day, utc_ms(2025, 3, 8, 14, 0, 0), 1u32),
+      (CalendarIntervalUnit::Week, utc_ms(2025, 2, 26, 14, 0, 0), 2u32),
+      (CalendarIntervalUnit::Month, utc_ms(2025, 1, 31, 14, 0, 0), 1u32),
+      (CalendarIntervalUnit::Year, utc_ms(2024, 3, 9, 14, 0, 0), 1u32),
+    ];
+    for (unit, anchor, step) in anchors {
+      let utc_trig = CalendarIntervalTrigger::new(anchor, step, unit);
+      let explicit_utc = CalendarIntervalTrigger::new(anchor, step, unit).with_timezone(CronTimeZone::Utc).unwrap();
+      let no_preserve = CalendarIntervalTrigger::new(anchor, step, unit).in_timezone("America/New_York").unwrap().preserve_hour_of_day_across_dst(false);
+      let expected = collect_runs(&utc_trig, anchor - 1_000, 6);
+      assert_eq!(collect_runs(&explicit_utc, anchor - 1_000, 6), expected);
+      assert_eq!(collect_runs(&no_preserve, anchor - 1_000, 6), expected);
+    }
+  }
+}
+
+#[cfg(all(feature = "cron-tz", not(target_arch = "wasm32")))]
+mod tz_native {
+  use super::*;
+  use crate::common::ms;
+  use cordis_core::Context;
+  use cordis_timer::{CronTimeZone, DrainOutcome, DstFoldPolicy, DstGapPolicy, DstPolicy, JobOptions, ScheduleError, TimerSchedule, TimerService};
+  use std::time::Duration;
+
+  #[tokio::test(start_paused = true)]
+  async fn schedule_in_and_reschedule_propagate_timezone_and_dst_policy_to_calendar_trigger() {
+    let (root, timer) = (Context::new(), TimerService);
+    let ny = CronTimeZone::parse("America/New_York").unwrap();
+
+    // 2030 America/New_York spring-forward: Sunday 2030-03-10 02:00 EST -> 03:00 EDT (07:00 UTC).
+    // Anchor at 2030-03-09 02:30 EST (07:30 UTC) with DstGapPolicy::Skip via JobOptions.
+    let gap_anchor = utc_ms(2030, 3, 9, 7, 30, 0);
+    let trigger: CustomTrigger = CalendarIntervalTrigger::days(gap_anchor, 1).into();
+    let handle = timer
+      .schedule_in(&root, TimerSchedule::Custom(trigger), JobOptions::new().with_timezone(ny.clone()).with_dst_policy(DstPolicy::new(DstGapPolicy::Skip, DstFoldPolicy::Both)), || async {})
+      .unwrap();
+
+    // JobOptions::timezone + DstGapPolicy::Skip propagated: 2030-03-10 is skipped, next is 2030-03-11 02:30 EDT (06:30 UTC).
+    assert_eq!(handle.next_runs(3), vec![utc_ms(2030, 3, 9, 7, 30, 0), utc_ms(2030, 3, 11, 6, 30, 0), utc_ms(2030, 3, 12, 6, 30, 0)]);
+
+    // Reschedule onto a fall-back fold anchor (2030-11-03 01:30 occurs twice: 05:30 UTC EDT and 06:30 UTC EST).
+    // JobOptions::timezone + DstFoldPolicy::Both must propagate through Shard::reschedule_slot_locked.
+    let fold_anchor = utc_ms(2030, 11, 2, 5, 30, 0);
+    handle.reschedule(TimerSchedule::Custom(CalendarIntervalTrigger::days(fold_anchor, 1).into())).unwrap();
+    assert_eq!(handle.next_runs(4), vec![utc_ms(2030, 11, 2, 5, 30, 0), utc_ms(2030, 11, 3, 5, 30, 0), utc_ms(2030, 11, 3, 6, 30, 0), utc_ms(2030, 11, 4, 6, 30, 0)]);
+
+    // Invalid timezone in JobOptions is rejected on schedule_in with ScheduleError::InvalidTimezone.
+    let invalid_tz = CronTimeZone::FixedOffset(999_999);
+    let err = timer.schedule_in(&root, TimerSchedule::Custom(CalendarIntervalTrigger::days(gap_anchor, 1).into()), JobOptions::new().with_timezone(invalid_tz), || async {}).unwrap_err();
+    assert_eq!(err, ScheduleError::InvalidTimezone);
+
+    // Trigger rejecting a timezone option during reschedule returns ScheduleError::InvalidTimezone without disturbing the active job.
+    #[derive(Debug)]
+    struct RejectTzTrigger;
+    impl Trigger for RejectTzTrigger {
+      fn next_fire_ms(&self, ctx: &TriggerContext) -> Option<i64> {
+        Some(ctx.now_ms + 1_000)
+      }
+      fn apply_timezone_options(&self, timezone: Option<&CronTimeZone>, _dst_policy: Option<DstPolicy>) -> Result<Option<CustomTrigger>, cordis_timer::CronError> {
+        if timezone.is_some() {
+          return Err(CronTimeZone::parse("Invalid/Zone").unwrap_err());
+        }
+        Ok(None)
+      }
+    }
+    let every_handle = timer.schedule_in(&root, TimerSchedule::Every(ms(1_000)), JobOptions::new().with_timezone(ny), || async {}).unwrap();
+    let resched_err = every_handle.reschedule(TimerSchedule::Custom(CustomTrigger::new(RejectTzTrigger))).unwrap_err();
+    assert_eq!(resched_err, ScheduleError::InvalidTimezone);
+    assert!(every_handle.is_active());
+
+    handle.cancel();
+    every_handle.cancel();
+    assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+    root.fiber().dispose().await.unwrap();
+  }
+}

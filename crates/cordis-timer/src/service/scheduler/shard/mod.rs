@@ -2,7 +2,7 @@ mod ops;
 use super::driver::driver_loop;
 use super::{
   DriverDropGuard, EvictedJob, FiberKey, FiberMeta, JobBody, MIN_INTERVAL, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, REC_FLAG_WC_ANCHORED, RepeatPlan, RepeatSpec, Scheduler, apply_cron_options,
-  drop_evicted, is_context_live,
+  apply_custom_options, drop_evicted, is_context_live,
 };
 use crate::service::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_PAUSED, FLAG_RUNNING, FLAG_STOPPED, JobState, NONE_TS, VirtualClock};
 use crate::service::types::{OverlapPolicy, ScheduleError, TimerKind, TimerSchedule};
@@ -377,7 +377,7 @@ impl Shard {
         (NextSchedule::Cursor(now_ms), None)
       }
       (JobBody::Repeat(rb), TimerSchedule::Custom(trigger)) => {
-        rb.spec = RepeatSpec::Custom(trigger, NONE_TS);
+        rb.spec = RepeatSpec::Custom(apply_custom_options(trigger, job.state.extra.as_deref())?, NONE_TS);
         rb.resched_gen = rb.resched_gen.wrapping_add(1);
         job.state.kind.store(TimerKind::Custom as u8, Ordering::Release);
         job.state.last_scheduled_ms.store(NONE_TS, Ordering::Release);
