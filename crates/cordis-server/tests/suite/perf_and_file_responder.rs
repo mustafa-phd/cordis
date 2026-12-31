@@ -600,3 +600,213 @@ async fn static_files_and_rooted_single_file_hit_root_cache_without_redundant_re
   let err = NamedFile::open_with_options(&fs_limited, "hello.txt", SendFileOptions::new().with_root(v1.to_string_lossy().into_owned())).await;
   assert!(err.is_err(), "distinct Fs with max_read_bytes must not bypass its provider via shared cache");
 }
+
+#[cfg(all(unix, feature = "static-files"))]
+#[tokio::test]
+async fn root_cache_invalidates_on_ancestor_dir_rename_symlink_retarget_and_canonical_ancestor_replacement() {
+  use cordis_server::static_files::{self, StaticConfig};
+
+  // 1. Ancestor directory rename replaced by symlink (same leaf inode) + ancestor symlink retarget
+  let tmp = TempDir::new("root-cache-ancestor-validation");
+  let ancestor = tmp.path().join("base dir");
+  let ancestor_moved = tmp.path().join("base dir moved");
+  let alt_ancestor = tmp.path().join("alt dir");
+  let next_link = tmp.path().join("base dir.next");
+  let leaf = ancestor.join("sub");
+  let alt_leaf = alt_ancestor.join("sub");
+  std::fs::create_dir_all(&leaf).unwrap();
+  std::fs::create_dir_all(&alt_leaf).unwrap();
+  std::fs::write(leaf.join("hello.txt"), b"v1-ancestor").unwrap();
+  std::fs::write(alt_leaf.join("hello.txt"), b"v2-ancestor").unwrap();
+  let root_str = leaf.to_string_lossy().into_owned();
+
+  let static_realpaths = Arc::new(AtomicUsize::new(0));
+  let (ctx_static, srv_static) = in_mem(no_comp_cfg());
+  let fs_static = Fs::new();
+  let _m1 = fs_static.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&static_realpaths) })).unwrap();
+  ctx_static.provide(Arc::new(fs_static)).unwrap();
+  static_files::register(&ctx_static, StaticConfig { root: root_str.clone(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+  let single_realpaths = Arc::new(AtomicUsize::new(0));
+  let (ctx_single, srv_single) = in_mem(no_comp_cfg());
+  let fs_single = Fs::new();
+  let _m2 = fs_single.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&single_realpaths) })).unwrap();
+  let fs_send = fs_single.clone();
+  let root_send = root_str.clone();
+  let _r_send = srv_single
+    .on(&ctx_single, "GET", "/send/*path", move |req, res| {
+      let fs_send = fs_send.clone();
+      let root_send = root_send.clone();
+      async move {
+        let rel = req.param("path").unwrap_or("").to_owned();
+        res.send_file(&req, &fs_send, &rel, &SendFileOptions::new().with_root(root_send)).await?;
+        Ok(())
+      }
+    })
+    .unwrap();
+  let fs_named = fs_single.clone();
+  let root_named = root_str.clone();
+  let _r_named = typed_get(&srv_single, &ctx_single, "/named/*path", move |req: Request| {
+    let fs_named = fs_named.clone();
+    let root_named = root_named.clone();
+    async move {
+      let rel = req.param("path").unwrap_or("").to_owned();
+      NamedFile::open_for_request(&req, &fs_named, &rel, SendFileOptions::new().with_root(root_named)).await
+    }
+  });
+
+  // Cold + warm hits suppress redundant realpath calls (including percent-encoded space in ancestor)
+  let r0 = inject_get_raw(&srv_static, "/hello.txt").await;
+  assert_eq!((r0.status, read_body_bytes(r0.body).await), (200, b"v1-ancestor".to_vec()));
+  let s0 = inject_get_raw(&srv_single, "/send/hello.txt").await;
+  assert_eq!((s0.status, read_body_bytes(s0.body).await), (200, b"v1-ancestor".to_vec()));
+  assert_eq!((static_realpaths.load(Ordering::Relaxed), single_realpaths.load(Ordering::Relaxed)), (1, 1));
+
+  for _ in 0..3 {
+    let r = inject_get_raw(&srv_static, "/hello.txt").await;
+    assert_eq!((r.status, read_body_bytes(r.body).await), (200, b"v1-ancestor".to_vec()));
+    let s = inject_get_raw(&srv_single, "/send/hello.txt").await;
+    assert_eq!((s.status, read_body_bytes(s.body).await), (200, b"v1-ancestor".to_vec()));
+    let n = inject_get_raw(&srv_single, "/named/hello.txt").await;
+    assert_eq!((n.status, read_body_bytes(n.body).await), (200, b"v1-ancestor".to_vec()));
+  }
+  assert_eq!((static_realpaths.load(Ordering::Relaxed), single_realpaths.load(Ordering::Relaxed)), (1, 1));
+
+  // Rename ancestor directory and replace with symlink pointing to moved dir (leaf inode unchanged!)
+  std::fs::rename(&ancestor, &ancestor_moved).unwrap();
+  std::os::unix::fs::symlink(&ancestor_moved, &ancestor).unwrap();
+
+  let r_moved = inject_get_raw(&srv_static, "/hello.txt").await;
+  assert_eq!((r_moved.status, read_body_bytes(r_moved.body).await), (200, b"v1-ancestor".to_vec()));
+  let s_moved = inject_get_raw(&srv_single, "/send/hello.txt").await;
+  assert_eq!((s_moved.status, read_body_bytes(s_moved.body).await), (200, b"v1-ancestor".to_vec()));
+  let n_moved = inject_get_raw(&srv_single, "/named/hello.txt").await;
+  assert_eq!((n_moved.status, read_body_bytes(n_moved.body).await), (200, b"v1-ancestor".to_vec()));
+  assert_eq!((static_realpaths.load(Ordering::Relaxed), single_realpaths.load(Ordering::Relaxed)), (2, 2));
+
+  // Warm requests after ancestor rename hit cache again without realpath
+  let r_warm = inject_get_raw(&srv_static, "/hello.txt").await;
+  assert_eq!((r_warm.status, read_body_bytes(r_warm.body).await), (200, b"v1-ancestor".to_vec()));
+  let s_warm = inject_get_raw(&srv_single, "/send/hello.txt").await;
+  assert_eq!((s_warm.status, read_body_bytes(s_warm.body).await), (200, b"v1-ancestor".to_vec()));
+  assert_eq!((static_realpaths.load(Ordering::Relaxed), single_realpaths.load(Ordering::Relaxed)), (2, 2));
+
+  // Atomic retarget of ancestor symlink to alt_ancestor
+  std::os::unix::fs::symlink(&alt_ancestor, &next_link).unwrap();
+  std::fs::rename(&next_link, &ancestor).unwrap();
+
+  let r_retarget = inject_get_raw(&srv_static, "/hello.txt").await;
+  assert_eq!((r_retarget.status, read_body_bytes(r_retarget.body).await), (200, b"v2-ancestor".to_vec()));
+  let s_retarget = inject_get_raw(&srv_single, "/send/hello.txt").await;
+  assert_eq!((s_retarget.status, read_body_bytes(s_retarget.body).await), (200, b"v2-ancestor".to_vec()));
+  let n_retarget = inject_get_raw(&srv_single, "/named/hello.txt").await;
+  assert_eq!((n_retarget.status, read_body_bytes(n_retarget.body).await), (200, b"v2-ancestor".to_vec()));
+  assert_eq!((static_realpaths.load(Ordering::Relaxed), single_realpaths.load(Ordering::Relaxed)), (3, 3));
+
+  // Warm hits after symlink retarget stay at 3
+  let r_warm2 = inject_get_raw(&srv_static, "/hello.txt").await;
+  assert_eq!((r_warm2.status, read_body_bytes(r_warm2.body).await), (200, b"v2-ancestor".to_vec()));
+  let s_warm2 = inject_get_raw(&srv_single, "/send/hello.txt").await;
+  assert_eq!((s_warm2.status, read_body_bytes(s_warm2.body).await), (200, b"v2-ancestor".to_vec()));
+  assert_eq!((static_realpaths.load(Ordering::Relaxed), single_realpaths.load(Ordering::Relaxed)), (3, 3));
+
+  // 2. Canonical ancestor replacement (raw symlink and leaf inode stay unchanged)
+  let real_a = tmp.path().join("real-a");
+  let real_a_moved = tmp.path().join("real-a-moved");
+  let real_b = tmp.path().join("real-b");
+  let canon_link = tmp.path().join("canon-link");
+  let real_a_next = tmp.path().join("real-a.next");
+  std::fs::create_dir_all(real_a.join("sub")).unwrap();
+  std::fs::create_dir_all(real_b.join("sub")).unwrap();
+  std::fs::write(real_a.join("sub/hello.txt"), b"canon-a").unwrap();
+  std::fs::write(real_b.join("sub/hello.txt"), b"canon-b").unwrap();
+  std::os::unix::fs::symlink(&real_a, &canon_link).unwrap();
+  let canon_root_str = canon_link.join("sub").to_string_lossy().into_owned();
+
+  let canon_static_rp = Arc::new(AtomicUsize::new(0));
+  let (ctx_cs, srv_cs) = in_mem(no_comp_cfg());
+  let fs_cs = Fs::new();
+  let _mc1 = fs_cs.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&canon_static_rp) })).unwrap();
+  ctx_cs.provide(Arc::new(fs_cs)).unwrap();
+  static_files::register(&ctx_cs, StaticConfig { root: canon_root_str.clone(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+  let canon_single_rp = Arc::new(AtomicUsize::new(0));
+  let (ctx_cf, srv_cf) = in_mem(no_comp_cfg());
+  let fs_cf = Fs::new();
+  let _mc2 = fs_cf.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&canon_single_rp) })).unwrap();
+  let fs_cf_send = fs_cf.clone();
+  let canon_root_send = canon_root_str.clone();
+  let _rc = srv_cf
+    .on(&ctx_cf, "GET", "/send/*path", move |req, res| {
+      let fs_cf_send = fs_cf_send.clone();
+      let canon_root_send = canon_root_send.clone();
+      async move {
+        let rel = req.param("path").unwrap_or("").to_owned();
+        res.send_file(&req, &fs_cf_send, &rel, &SendFileOptions::new().with_root(canon_root_send)).await?;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  // Cold + warm
+  let c0 = inject_get_raw(&srv_cs, "/hello.txt").await;
+  assert_eq!((c0.status, read_body_bytes(c0.body).await), (200, b"canon-a".to_vec()));
+  let cf0 = inject_get_raw(&srv_cf, "/send/hello.txt").await;
+  assert_eq!((cf0.status, read_body_bytes(cf0.body).await), (200, b"canon-a".to_vec()));
+  assert_eq!((canon_static_rp.load(Ordering::Relaxed), canon_single_rp.load(Ordering::Relaxed)), (1, 1));
+
+  let c_warm = inject_get_raw(&srv_cs, "/hello.txt").await;
+  assert_eq!((c_warm.status, read_body_bytes(c_warm.body).await), (200, b"canon-a".to_vec()));
+  let cf_warm = inject_get_raw(&srv_cf, "/send/hello.txt").await;
+  assert_eq!((cf_warm.status, read_body_bytes(cf_warm.body).await), (200, b"canon-a".to_vec()));
+  assert_eq!((canon_static_rp.load(Ordering::Relaxed), canon_single_rp.load(Ordering::Relaxed)), (1, 1));
+
+  // Rename canonical ancestor real-a -> real-a-moved and replace with symlink real-a -> real-a-moved
+  std::fs::rename(&real_a, &real_a_moved).unwrap();
+  std::os::unix::fs::symlink(&real_a_moved, &real_a).unwrap();
+
+  let c_moved = inject_get_raw(&srv_cs, "/hello.txt").await;
+  assert_eq!((c_moved.status, read_body_bytes(c_moved.body).await), (200, b"canon-a".to_vec()));
+  let cf_moved = inject_get_raw(&srv_cf, "/send/hello.txt").await;
+  assert_eq!((cf_moved.status, read_body_bytes(cf_moved.body).await), (200, b"canon-a".to_vec()));
+  assert_eq!((canon_static_rp.load(Ordering::Relaxed), canon_single_rp.load(Ordering::Relaxed)), (2, 2));
+
+  // Warm hit after canonical ancestor replacement
+  let c_moved_warm = inject_get_raw(&srv_cs, "/hello.txt").await;
+  assert_eq!((c_moved_warm.status, read_body_bytes(c_moved_warm.body).await), (200, b"canon-a".to_vec()));
+  let cf_moved_warm = inject_get_raw(&srv_cf, "/send/hello.txt").await;
+  assert_eq!((cf_moved_warm.status, read_body_bytes(cf_moved_warm.body).await), (200, b"canon-a".to_vec()));
+  assert_eq!((canon_static_rp.load(Ordering::Relaxed), canon_single_rp.load(Ordering::Relaxed)), (2, 2));
+
+  // Atomic retarget of canonical ancestor symlink real-a -> real-b
+  std::os::unix::fs::symlink(&real_b, &real_a_next).unwrap();
+  std::fs::rename(&real_a_next, &real_a).unwrap();
+
+  let c_b = inject_get_raw(&srv_cs, "/hello.txt").await;
+  assert_eq!((c_b.status, read_body_bytes(c_b.body).await), (200, b"canon-b".to_vec()));
+  let cf_b = inject_get_raw(&srv_cf, "/send/hello.txt").await;
+  assert_eq!((cf_b.status, read_body_bytes(cf_b.body).await), (200, b"canon-b".to_vec()));
+  assert_eq!((canon_static_rp.load(Ordering::Relaxed), canon_single_rp.load(Ordering::Relaxed)), (3, 3));
+
+  let c_b_warm = inject_get_raw(&srv_cs, "/hello.txt").await;
+  assert_eq!((c_b_warm.status, read_body_bytes(c_b_warm.body).await), (200, b"canon-b".to_vec()));
+  let cf_b_warm = inject_get_raw(&srv_cf, "/send/hello.txt").await;
+  assert_eq!((cf_b_warm.status, read_body_bytes(cf_b_warm.body).await), (200, b"canon-b".to_vec()));
+  assert_eq!((canon_static_rp.load(Ordering::Relaxed), canon_single_rp.load(Ordering::Relaxed)), (3, 3));
+
+  // 3. Fail-closed eviction when ancestor lstat is denied by FsIntercept
+  let restricted_root = url::Url::from_directory_path(&alt_leaf).unwrap();
+  let restricted_rp = Arc::new(AtomicUsize::new(0));
+  let fs_restricted_base = Fs::new();
+  let _mr = fs_restricted_base.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&restricted_rp) })).unwrap();
+  let fs_restricted = fs_restricted_base.with_intercept(cordis_fs::FsIntercept::allow(restricted_root.as_str(), cordis_fs::FsPermissionSet::READ)).unwrap();
+  let alt_root_str = alt_leaf.to_string_lossy().into_owned();
+  // First populate SINGLE_FILE_ROOT_CACHE for alt_leaf via unrestricted fs_single
+  let _ = NamedFile::open_with_options(&fs_single, "hello.txt", SendFileOptions::new().with_root(alt_root_str.clone())).await.unwrap();
+  // Request via restricted fs fails ancestor lstat -> evicts stale entry & falls back to realpath
+  let opened1 = NamedFile::open_with_options(&fs_restricted, "hello.txt", SendFileOptions::new().with_root(alt_root_str.clone())).await.unwrap();
+  assert_eq!(opened1.content_length(), Some(b"v2-ancestor".len() as u64));
+  let opened2 = NamedFile::open_with_options(&fs_restricted, "hello.txt", SendFileOptions::new().with_root(alt_root_str)).await.unwrap();
+  assert_eq!(opened2.content_length(), Some(b"v2-ancestor".len() as u64));
+  assert_eq!(restricted_rp.load(Ordering::Relaxed), 2, "unvalidatable ancestor must fail closed through realpath on every request");
+}

@@ -185,6 +185,7 @@ pub(crate) mod native {
   use ntex::http::header::{self, HeaderName, HeaderValue};
   use std::borrow::Cow;
   use std::pin::Pin;
+  use std::sync::Arc;
   use std::task::{Context, Poll};
   use url::Url;
 
@@ -442,13 +443,16 @@ pub(crate) mod native {
 
   const SINGLE_FILE_ROOT_CACHE_MAX: usize = 64;
 
-  #[derive(Clone, PartialEq, Eq)]
-  struct RootValidation {
-    raw_entry: Url,
+  struct PathEntryCheck {
+    url: Url,
     entry_type: EntryType,
     dev: u64,
     ino: u64,
     symlink_mtime: Option<i64>,
+  }
+
+  struct RootValidation {
+    checks: Box<[PathEntryCheck]>,
     target_id: Option<(u64, u64)>,
   }
 
@@ -462,34 +466,67 @@ pub(crate) mod native {
   pub(crate) struct CachedConfinedRoot {
     raw_root: Url,
     confined: ConfinedRoot,
-    validation: Option<RootValidation>,
+    validation: Option<Arc<RootValidation>>,
   }
 
   pub(crate) type RootCache = std::sync::RwLock<Option<CachedConfinedRoot>>;
 
   struct SharedRootCache {
-    entries: cordis_core::FastMap<Url, (Url, RootValidation)>,
+    entries: cordis_core::FastMap<Url, (Url, Arc<RootValidation>)>,
     order: std::collections::VecDeque<Url>,
   }
 
   static SINGLE_FILE_ROOT_CACHE: std::sync::LazyLock<std::sync::RwLock<SharedRootCache>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(SharedRootCache { entries: cordis_core::FastMap::default(), order: std::collections::VecDeque::new() }));
 
-  fn lstat_entry_url(raw_root: &Url) -> Url {
-    let mut u = raw_root.clone();
-    if u.path().len() > 1 && u.path().ends_with('/') {
-      let trimmed = u.path().trim_end_matches('/').to_owned();
-      u.set_path(&trimmed);
+  fn is_windows_drive_root(path: &str) -> bool {
+    let b = path.as_bytes();
+    (b.len() == 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':') || (b.len() == 5 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2..].eq_ignore_ascii_case(b"%3a"))
+  }
+
+  fn push_prefix_urls(url: &Url, out: &mut Vec<Url>) {
+    let path = url.path().trim_end_matches('/');
+    if path.is_empty() {
+      return;
     }
-    u
+    let bytes = path.as_bytes();
+    let mut i = usize::from(bytes[0] == b'/');
+    while i < bytes.len() {
+      let seg_end = bytes[i..].iter().position(|&b| b == b'/').map_or(bytes.len(), |off| i + off);
+      if seg_end > i {
+        let prefix = &path[..seg_end];
+        if !is_windows_drive_root(prefix) {
+          let mut u = url.clone();
+          u.set_path(prefix);
+          if !out.contains(&u) {
+            out.push(u);
+          }
+        }
+      }
+      i = seg_end.saturating_add(1);
+    }
   }
 
   async fn capture_root_validation(fs: &Fs, raw_root: &Url, canonical_root: &Url) -> Option<RootValidation> {
-    let raw_entry = lstat_entry_url(raw_root);
-    let ls = fs.lstat(&raw_entry).await.ok()?;
-    let (dev, ino) = (ls.dev?, ls.ino?);
-    let is_symlink = ls.entry_type == EntryType::Symlink;
-    let target_id = if is_symlink || raw_root.as_str() != canonical_root.as_str() {
+    let mut urls = Vec::new();
+    push_prefix_urls(raw_root, &mut urls);
+    let differs = raw_root.as_str().trim_end_matches('/') != canonical_root.as_str().trim_end_matches('/');
+    if differs {
+      push_prefix_urls(canonical_root, &mut urls);
+    }
+    if urls.is_empty() {
+      return None;
+    }
+    let mut checks = Vec::with_capacity(urls.len());
+    let mut has_symlink = false;
+    for url in urls {
+      let ls = fs.lstat(&url).await.ok()?;
+      let (dev, ino) = (ls.dev?, ls.ino?);
+      let is_symlink = ls.entry_type == EntryType::Symlink;
+      has_symlink |= is_symlink;
+      checks.push(PathEntryCheck { url, entry_type: ls.entry_type, dev, ino, symlink_mtime: is_symlink.then_some(ls.mtime_ms) });
+    }
+    let target_id = if has_symlink || differs {
       let st = fs.stat(raw_root).await.ok()?;
       if st.entry_type != EntryType::Directory {
         return None;
@@ -498,13 +535,15 @@ pub(crate) mod native {
     } else {
       None
     };
-    Some(RootValidation { raw_entry, entry_type: ls.entry_type, dev, ino, symlink_mtime: is_symlink.then_some(ls.mtime_ms), target_id })
+    Some(RootValidation { checks: checks.into_boxed_slice(), target_id })
   }
 
   async fn validate_cached_root(fs: &Fs, raw_root: &Url, v: &RootValidation) -> bool {
-    let Ok(ls) = fs.lstat(&v.raw_entry).await else { return false };
-    if ls.entry_type != v.entry_type || ls.dev != Some(v.dev) || ls.ino != Some(v.ino) || v.symlink_mtime.is_some_and(|m| ls.mtime_ms != m) {
-      return false;
+    for check in &v.checks {
+      let Ok(ls) = fs.lstat(&check.url).await else { return false };
+      if ls.entry_type != check.entry_type || ls.dev != Some(check.dev) || ls.ino != Some(check.ino) || check.symlink_mtime.is_some_and(|m| ls.mtime_ms != m) {
+        return false;
+      }
     }
     if let Some((tdev, tino)) = v.target_id {
       let Ok(st) = fs.stat(raw_root).await else { return false };
@@ -517,12 +556,11 @@ pub(crate) mod native {
 
   pub(crate) async fn resolve_confined_root(fs: &Fs, raw_root: &Url, cache: Option<&RootCache>) -> Result<ConfinedRoot, FsError> {
     if let Some(c) = cache {
-      let candidate = cordis_core::lock::read(c).as_ref().filter(|e| e.raw_root == *raw_root && e.validation.is_some()).cloned();
-      if let Some(entry) = candidate
-        && let Some(ref v) = entry.validation
-        && validate_cached_root(fs, raw_root, v).await
+      let candidate = cordis_core::lock::read(c).as_ref().filter(|e| e.raw_root == *raw_root).and_then(|e| e.validation.as_ref().map(|v| (e.confined.clone(), Arc::clone(v))));
+      if let Some((confined, v)) = candidate
+        && validate_cached_root(fs, raw_root, &v).await
       {
-        return Ok(entry.confined);
+        return Ok(confined);
       }
     }
     let real = fs.realpath(raw_root.clone()).await?;
@@ -530,7 +568,7 @@ pub(crate) mod native {
     if let Some(c) = cache {
       let reuse = cordis_core::lock::read(c).as_ref().filter(|e| e.confined.root.as_str().trim_end_matches('/') == trimmed).map(|e| e.confined.clone());
       if let Some(confined) = reuse {
-        let validation = capture_root_validation(fs, raw_root, &confined.root).await;
+        let validation = capture_root_validation(fs, raw_root, &confined.root).await.map(Arc::new);
         *cordis_core::lock::write(c) = Some(CachedConfinedRoot { raw_root: raw_root.clone(), confined: confined.clone(), validation });
         return Ok(confined);
       }
@@ -539,14 +577,14 @@ pub(crate) mod native {
     let root = Url::parse(&pfx).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?;
     let confined = ConfinedRoot { fs: fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))?, root };
     if let Some(c) = cache {
-      let validation = capture_root_validation(fs, raw_root, &confined.root).await;
+      let validation = capture_root_validation(fs, raw_root, &confined.root).await.map(Arc::new);
       *cordis_core::lock::write(c) = Some(CachedConfinedRoot { raw_root: raw_root.clone(), confined: confined.clone(), validation });
     }
     Ok(confined)
   }
 
   async fn resolve_shared_confined_root(fs: &Fs, raw_root: &Url) -> Result<ConfinedRoot, FsError> {
-    let cached = cordis_core::lock::read(&SINGLE_FILE_ROOT_CACHE).entries.get(raw_root).cloned();
+    let cached = cordis_core::lock::read(&SINGLE_FILE_ROOT_CACHE).entries.get(raw_root).map(|(root, v)| (root.clone(), Arc::clone(v)));
     if let Some((root, validation)) = cached
       && validate_cached_root(fs, raw_root, &validation).await
     {
@@ -557,7 +595,7 @@ pub(crate) mod native {
     let pfx = format!("{}/", real.as_str().trim_end_matches('/'));
     let root = Url::parse(&pfx).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?;
     let confined_fs = fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))?;
-    if let Some(validation) = capture_root_validation(fs, raw_root, &root).await {
+    if let Some(validation) = capture_root_validation(fs, raw_root, &root).await.map(Arc::new) {
       let mut cache = cordis_core::lock::write(&SINGLE_FILE_ROOT_CACHE);
       if !cache.entries.contains_key(raw_root) {
         if cache.entries.len() >= SINGLE_FILE_ROOT_CACHE_MAX
@@ -568,6 +606,11 @@ pub(crate) mod native {
         cache.order.push_back(raw_root.clone());
       }
       cache.entries.insert(raw_root.clone(), (root.clone(), validation));
+    } else {
+      let mut cache = cordis_core::lock::write(&SINGLE_FILE_ROOT_CACHE);
+      if cache.entries.remove(raw_root).is_some() {
+        cache.order.retain(|u| u != raw_root);
+      }
     }
     Ok(ConfinedRoot { fs: confined_fs, root })
   }
