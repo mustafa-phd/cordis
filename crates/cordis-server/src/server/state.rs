@@ -97,6 +97,25 @@ thread_local! {
   static DISPATCH_CACHE: std::cell::RefCell<(u64, u64, std::sync::Weak<DispatchSnapshot>)> = const { std::cell::RefCell::new((0, 0, std::sync::Weak::new())) };
 }
 
+#[repr(align(64))]
+#[derive(Default)]
+pub(super) struct CachePadded<T>(T);
+
+impl<T> CachePadded<T> {
+  #[inline]
+  pub(super) const fn new(v: T) -> Self {
+    Self(v)
+  }
+}
+
+impl<T> std::ops::Deref for CachePadded<T> {
+  type Target = T;
+  #[inline]
+  fn deref(&self) -> &T {
+    &self.0
+  }
+}
+
 #[derive(Default)]
 pub(super) struct ServerFlags {
   pub(super) closing: AtomicBool,
@@ -114,7 +133,6 @@ pub(super) struct ServerIds {
   pub(super) route: AtomicU64,
   pub(super) fallback: AtomicU64,
   pub(super) hook: AtomicU64,
-  pub(super) req: AtomicU64,
   pub(super) dispatch_ver: AtomicU64,
 }
 
@@ -130,14 +148,33 @@ pub(super) struct ServerState {
   pub(super) bound_unix_socket: Option<String>,
   #[cfg(unix)]
   pub(super) bound_unix_socket_id: Option<(u64, u64)>,
-  pub(super) active: AtomicUsize,
-  pub(super) drain: Notify,
   pub(super) flags: ServerFlags,
   pub(super) ids: ServerIds,
+  pub(super) drain: Notify,
   pub(super) dispatch_pub: RwLock<Arc<DispatchSnapshot>>,
   pub(super) dispatch_write: Mutex<DispatchMutable>,
   pub(super) runtime: Mutex<Option<NtexRuntime>>,
+  pub(super) active: CachePadded<AtomicUsize>,
+  pub(super) req_id: CachePadded<AtomicU64>,
 }
+
+const _: () = {
+  assert!(align_of::<CachePadded<AtomicUsize>>() == 64);
+  assert!(align_of::<CachePadded<AtomicU64>>() == 64);
+  assert!(size_of::<CachePadded<AtomicUsize>>() == 64);
+  assert!(size_of::<CachePadded<AtomicU64>>() == 64);
+  let active_line = std::mem::offset_of!(ServerState, active) / 64;
+  let req_line = std::mem::offset_of!(ServerState, req_id) / 64;
+  let flags_start = std::mem::offset_of!(ServerState, flags) / 64;
+  let flags_end = (std::mem::offset_of!(ServerState, flags) + size_of::<ServerFlags>() - 1) / 64;
+  let ids_start = std::mem::offset_of!(ServerState, ids) / 64;
+  let ids_end = (std::mem::offset_of!(ServerState, ids) + size_of::<ServerIds>() - 1) / 64;
+  assert!(active_line != req_line);
+  assert!(active_line != flags_start && active_line != flags_end);
+  assert!(active_line != ids_start && active_line != ids_end);
+  assert!(req_line != flags_start && req_line != flags_end);
+  assert!(req_line != ids_start && req_line != ids_end);
+};
 
 impl ServerState {
   pub(super) fn sync_hook_flags(&self, m: &DispatchMutable, next: &mut DispatchSnapshot) {

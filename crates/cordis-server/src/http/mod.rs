@@ -15,8 +15,13 @@ pub(crate) fn scan_lut_or(bytes: &[u8], lut: &[u8; 256]) -> u8 {
 pub(crate) fn find_byte_swar(bytes: &[u8], word_hit: impl Fn(u64) -> u64, byte_hit: impl Fn(u8) -> bool) -> Option<usize> {
   let (chunks, rem) = bytes.as_chunks::<8>();
   for (ci, chunk) in chunks.iter().enumerate() {
-    if word_hit(u64::from_ne_bytes(*chunk)) != 0 {
-      return chunk.iter().position(|&c| byte_hit(c)).map(|j| ci * 8 + j);
+    let hit = word_hit(u64::from_ne_bytes(*chunk));
+    if hit != 0 {
+      #[cfg(target_endian = "little")]
+      let j = (hit.trailing_zeros() >> 3) as usize;
+      #[cfg(target_endian = "big")]
+      let j = (hit.leading_zeros() >> 3) as usize;
+      return Some(ci * 8 + j);
     }
   }
   rem.iter().position(|&c| byte_hit(c)).map(|j| chunks.len() * 8 + j)

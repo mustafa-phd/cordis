@@ -85,8 +85,7 @@ pub(super) async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapsh
   res.reset_for_error();
   let mut timed_out = deadline_expired(deadline);
   if !timed_out && state.flags.has_error_hooks.load(Ordering::Acquire) {
-    let scoped = if !snap.error_hooks.items.is_empty() { snap.error_hooks.index.match_longest_first(req.path()) } else { Vec::new() };
-    for h in scoped.iter().filter_map(|id| snap.error_hooks.items.get(id)).chain(snap.global_hooks.on_error.iter()) {
+    for h in snap.error_hooks.index.match_longest_first(req.path()).filter_map(|id| snap.error_hooks.items.get(&id)).chain(snap.global_hooks.on_error.iter()) {
       if deadline_expired(deadline) {
         timed_out = true;
         break;

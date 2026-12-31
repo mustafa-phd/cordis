@@ -9,13 +9,13 @@ pub(super) type MatchedEntry<'a, E> = (u64, &'a E, Option<MatchedParams>);
 pub(super) const MAX_OPTIONAL_PARAMS: usize = 4;
 
 pub(super) enum CapBuf<'a> {
-  Inline([&'a str; 4], usize),
+  Inline([&'a str; 8], usize),
   Heap(Vec<&'a str>),
 }
 impl<'a> CapBuf<'a> {
   #[inline]
   pub(super) const fn new() -> Self {
-    Self::Inline([""; 4], 0)
+    Self::Inline([""; 8], 0)
   }
   #[inline]
   pub(super) fn len(&self) -> usize {
@@ -32,7 +32,7 @@ impl<'a> CapBuf<'a> {
         *n += 1;
       }
       Self::Inline(buf, n) => {
-        let mut v = Vec::with_capacity(12);
+        let mut v = Vec::with_capacity(16);
         v.extend_from_slice(&buf[..*n]);
         v.push(s);
         *self = Self::Heap(v);
@@ -93,10 +93,15 @@ pub(super) fn trim_path_slashes(path: &str) -> &str {
   }
 }
 #[inline]
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+  let mask = u64::from_ne_bytes([needle; 8]);
+  http::find_byte_swar(bytes, |w| cordis_integrity::ascii::has_zero_byte(w ^ mask), |b| b == needle)
+}
+#[inline]
 fn next_seg(s: &str) -> Option<(&str, &str)> {
   let rest = if s.as_bytes().first() == Some(&b'/') { &s[skip_slashes(s, 1)..] } else { s };
   (!rest.is_empty()).then(|| {
-    rest.as_bytes().iter().position(|&c| c == b'/').map_or((rest, ""), |i| {
+    find_byte(rest.as_bytes(), b'/').map_or((rest, ""), |i| {
       let tail = &rest[i + 1..];
       (&rest[..i], if tail.as_bytes().first() == Some(&b'/') { &tail[skip_slashes(tail, 1)..] } else { tail })
     })
@@ -214,7 +219,7 @@ impl InlineMatcher {
       let fl = rest.as_bytes().first().map_or(0, |&b| if b < 0x80 { 1 } else { rest.chars().next().map_or(0, char::len_utf8) });
       let rel = (fl > 0)
         .then(|| match sep.as_bytes() {
-          [b] => rest.as_bytes()[fl..].iter().position(|&c| c == *b),
+          [b] => find_byte(&rest.as_bytes()[fl..], *b),
           _ => rest[fl..].find(sep.as_ref()),
         })
         .flatten();
@@ -239,7 +244,7 @@ impl InlineMatcher {
       let fl = rest.as_bytes().first().map_or(0, |&b| if b < 0x80 { 1 } else { rest.chars().next().map_or(0, char::len_utf8) });
       let rel = (fl > 0)
         .then(|| match sep.as_bytes() {
-          [b] => rest.as_bytes()[fl..].iter().position(|&c| c == *b),
+          [b] => find_byte(&rest.as_bytes()[fl..], *b),
           _ => rest[fl..].find(sep.as_ref()),
         })
         .flatten();

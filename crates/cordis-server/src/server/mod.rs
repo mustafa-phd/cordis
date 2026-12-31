@@ -236,13 +236,14 @@ impl Server {
       bound_unix_socket,
       #[cfg(unix)]
       bound_unix_socket_id,
-      active: AtomicUsize::new(0),
-      drain: Notify::new(),
       flags: ServerFlags::default(),
       ids: ServerIds::default(),
+      drain: Notify::new(),
       dispatch_pub: RwLock::new(Arc::new(DispatchSnapshot::default())),
       dispatch_write: Mutex::new(DispatchMutable::default()),
       runtime: Mutex::new(None),
+      active: state::CachePadded::new(AtomicUsize::new(0)),
+      req_id: state::CachePadded::new(std::sync::atomic::AtomicU64::new(0)),
     });
     Self { state }
   }
