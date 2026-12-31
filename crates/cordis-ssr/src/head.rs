@@ -37,7 +37,7 @@ impl HeadKey {
     }
   }
 }
-fn cow_lower(c: Cow<'static, str>) -> Cow<'static, str> {
+fn cow_lower<'a>(c: Cow<'a, str>) -> Cow<'a, str> {
   if c.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(c.to_ascii_lowercase()) } else { c }
 }
 type LinkAttr<'a> = Option<&'a Cow<'static, str>>;
@@ -236,11 +236,12 @@ impl LinkHeaderSet {
   }
 }
 #[derive(Default)]
-pub(crate) struct AttrCollector {
-  pub(crate) entries: Attrs,
-  index: Option<Box<InlineMap<Cow<'static, str>, usize>>>,
+pub(crate) struct AttrCollectorMap<'a> {
+  pub(crate) entries: Vec<(Cow<'a, str>, Cow<'a, str>)>,
+  index: Option<Box<InlineMap<Cow<'a, str>, usize>>>,
 }
-impl AttrCollector {
+pub(crate) type AttrCollector = AttrCollectorMap<'static>;
+impl<'a> AttrCollectorMap<'a> {
   #[inline]
   pub(crate) fn find_index(&self, name: &str) -> Option<usize> {
     let map = self.index.as_deref()?;
@@ -253,21 +254,24 @@ impl AttrCollector {
     }
     map.get(name.to_ascii_lowercase().as_str()).copied()
   }
-  pub(crate) fn extend_capped(&mut self, attrs: impl IntoIterator<Item = (Cow<'static, str>, Cow<'static, str>)>, max_len: usize) {
-    for (k, v) in attrs {
-      let key = cow_lower(k);
-      if let Some(&idx) = self.index.as_deref().and_then(|m| m.get(&key)) {
-        if key.as_ref() != "class" {
-          self.entries[idx].1 = v;
-        } else if !v.is_empty() {
-          let cur = &mut self.entries[idx].1;
-          if cur.is_empty() { *cur = v } else { cur.to_mut().extend([" ", &*v]) }
-        }
-      } else if self.entries.len() < max_len {
-        let idx = self.entries.len();
-        self.index.get_or_insert_with(Default::default).insert_if_absent(key.clone(), idx);
-        self.entries.push((key, v));
+  pub(crate) fn push_capped(&mut self, key: Cow<'a, str>, val: Cow<'a, str>, max_len: usize) {
+    let key = cow_lower(key);
+    if let Some(&idx) = self.index.as_deref().and_then(|m| m.get(&key)) {
+      if key.as_ref() != "class" {
+        self.entries[idx].1 = val;
+      } else if !val.is_empty() {
+        let cur = &mut self.entries[idx].1;
+        if cur.is_empty() { *cur = val } else { cur.to_mut().extend([" ", &*val]) }
       }
+    } else if self.entries.len() < max_len {
+      let idx = self.entries.len();
+      self.index.get_or_insert_with(Default::default).insert_if_absent(key.clone(), idx);
+      self.entries.push((key, val));
+    }
+  }
+  pub(crate) fn extend_capped(&mut self, attrs: impl IntoIterator<Item = (Cow<'a, str>, Cow<'a, str>)>, max_len: usize) {
+    for (k, v) in attrs {
+      self.push_capped(k, v, max_len);
     }
   }
 }

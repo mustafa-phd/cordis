@@ -1,6 +1,6 @@
 use super::{
   BlockBatch, DEFAULT_SLOT, ExecOp, ExecProgram, ExprInstr, FastPropArg, GuardedTarget, InlineSummary, MAX_EXPR_ARITY, MAX_EXPR_INSTRS, MAX_EXPR_NODES, MAX_EXPR_STACK, OpRange, SimpleRef, StrSpan,
-  check_max, depth_err,
+  check_max, compute_component_prop_meta, depth_err,
 };
 use crate::error::TemplateError;
 use cordis_ssr::{
@@ -43,6 +43,57 @@ pub(super) fn check_guarded_attr_clean(validator: &mut CleanHtmlValidator, pq_st
   validator.restore(saved);
 }
 #[inline]
+pub(super) fn with_clean_branch_scope<C, T>(
+  ctx: &mut C, val: fn(&mut C) -> &mut CleanHtmlValidator, f: impl FnOnce(&mut C, CleanHtmlScanState) -> Result<T, TemplateError>,
+) -> Result<T, TemplateError> {
+  let saved = val(ctx).snapshot();
+  let res = f(ctx, saved);
+  val(ctx).restore(saved);
+  res
+}
+#[inline]
+pub(super) fn with_clean_branch<C, T>(
+  ctx: &mut C, val: fn(&mut C) -> &mut CleanHtmlValidator, saved: CleanHtmlScanState, track_html: bool, f: impl FnOnce(&mut C) -> Result<T, TemplateError>,
+) -> Result<T, TemplateError> {
+  val(ctx).restore(saved);
+  let res = f(ctx)?;
+  let v = val(ctx);
+  if track_html && v.snapshot() != saved {
+    v.mark_dirty();
+  }
+  v.restore(saved);
+  Ok(res)
+}
+#[inline]
+pub(super) fn with_clean_root_scope<C, T>(ctx: &mut C, val: fn(&mut C) -> &mut CleanHtmlValidator, track_html: bool, f: impl FnOnce(&mut C) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
+  let v = val(ctx);
+  let saved = v.snapshot();
+  if track_html && !v.is_root_data() {
+    v.mark_dirty();
+  }
+  let res = f(ctx);
+  val(ctx).restore(saved);
+  res
+}
+#[inline]
+pub(super) fn with_clean_isolated_block<C, T>(
+  ctx: &mut C, val: fn(&mut C) -> &mut CleanHtmlValidator, track_html: bool, f: impl FnOnce(&mut C) -> Result<T, TemplateError>,
+) -> Result<T, TemplateError> {
+  val(ctx).restore(CleanHtmlScanState::default());
+  let res = f(ctx)?;
+  let v = val(ctx);
+  if track_html && !v.is_root_data() {
+    v.mark_dirty();
+  }
+  Ok(res)
+}
+#[inline]
+fn check_pool_span(pool: &str, (off, len): StrSpan) -> Result<(), TemplateError> {
+  let start = off as usize;
+  let end = start.checked_add(len as usize).ok_or_else(|| TemplateError::Codec("string pool span overflow".into()))?;
+  check_max(end <= pool.len() && pool.is_char_boundary(start) && pool.is_char_boundary(end), || format!("string pool span ({off}, {len}) out of bounds (len {})", pool.len()))
+}
+#[inline]
 fn check_table_idx(idx: u32, len: usize, label: &'static str) -> Result<usize, TemplateError> {
   let i = idx as usize;
   check_max(i < len, || format!("{label} index {idx} out of bounds (len {len})"))?;
@@ -50,10 +101,8 @@ fn check_table_idx(idx: u32, len: usize, label: &'static str) -> Result<usize, T
 }
 
 impl ExecProgram {
-  fn check_str_span(&self, (off, len): StrSpan) -> Result<(), TemplateError> {
-    let start = off as usize;
-    let end = start.checked_add(len as usize).ok_or_else(|| TemplateError::Codec("string pool span overflow".into()))?;
-    check_max(end <= self.pool.len() && self.pool.is_char_boundary(start) && self.pool.is_char_boundary(end), || format!("string pool span ({off}, {len}) out of bounds (len {})", self.pool.len()))
+  fn check_str_span(&self, span: StrSpan) -> Result<(), TemplateError> {
+    check_pool_span(&self.pool, span)
   }
   fn check_op_range(table_len: usize, (start, end): OpRange, label: &'static str) -> Result<std::ops::Range<usize>, TemplateError> {
     let (s, e) = (start as usize, end as usize);
@@ -103,7 +152,7 @@ impl ExecProgram {
       SimpleRef::PropField(pid, _) => self.check_prop(pid),
     }
   }
-  pub(super) fn validate_decoded(&self, fm_slots: u32, depth_limit: usize) -> Result<(InlineSummary, usize, TemplateChunkFlags), TemplateError> {
+  pub(super) fn validate_decoded(&mut self, fm_slots: u32, depth_limit: usize) -> Result<(InlineSummary, usize, TemplateChunkFlags), TemplateError> {
     check_max(self.expr_instrs.len() <= MAX_EXPR_INSTRS, || format!("compiled expression bytecode length {} exceeds maximum of {MAX_EXPR_INSTRS}", self.expr_instrs.len()))?;
     check_max(self.expr_progs.len() <= MAX_EXPR_NODES, || format!("expression program count {} exceeds maximum of {MAX_EXPR_NODES}", self.expr_progs.len()))?;
     check_max(fm_slots as usize <= self.fm_bindings.len(), || format!("frontmatter slot count {fm_slots} exceeds binding count {}", self.fm_bindings.len()))?;
@@ -111,10 +160,14 @@ impl ExecProgram {
     let max_allowed_slots = (fm_slots as u64).saturating_add((depth_limit as u64).saturating_add(1).saturating_mul(2)).min(u32::MAX as u64) as u32;
     check_max(self.max_slots <= max_allowed_slots, || format!("max_slots {} exceeds maximum {max_allowed_slots}", self.max_slots))?;
     for &sp in &self.prop_names {
-      self.check_str_span(sp)?;
+      check_pool_span(&self.pool, sp)?;
     }
-    for comp in &self.components {
-      self.check_str_span(comp.name)?;
+    for comp in &mut self.components {
+      check_pool_span(&self.pool, comp.name)?;
+      for &(k, _) in &comp.props {
+        check_pool_span(&self.pool, k)?;
+      }
+      (comp.has_dup_props, comp.has_props_key, comp.prop_order) = compute_component_prop_meta(&self.pool, &comp.props);
     }
     let (mut has_host_call, mut expr_lit_bytes, mut min_credit) = (false, 0usize, Vec::<u64>::new());
     for &ep in &self.expr_progs {
@@ -293,22 +346,18 @@ impl ExecProgram {
             ExecOp::Cond(idx) => {
               let (branches, else_range, default_span) = &self.prog.conds[check_table_idx(idx, self.prog.conds.len(), "cond")?];
               self.prog.check_span(*default_span)?;
-              let saved = self.validator.snapshot();
-              for &(cprog, sp, brange) in branches {
-                self.prog.check_expr(cprog)?;
-                self.prog.check_span(sp)?;
-                self.validator.restore(saved);
-                self.walk_range(brange, depth + 1, false, track_html)?;
-                if track_html && self.validator.snapshot() != saved {
-                  self.validator.mark_dirty();
-                }
-              }
-              self.validator.restore(saved);
-              self.walk_range(*else_range, depth + 1, false, track_html)?;
-              if track_html && self.validator.snapshot() != saved {
-                self.validator.mark_dirty();
-              }
-              self.validator.restore(saved);
+              with_clean_branch_scope(
+                self,
+                |ws| &mut ws.validator,
+                |ws, saved| {
+                  for &(cprog, sp, brange) in branches {
+                    ws.prog.check_expr(cprog)?;
+                    ws.prog.check_span(sp)?;
+                    with_clean_branch(ws, |w| &mut w.validator, saved, track_html, |w| w.walk_range(brange, depth + 1, false, track_html))?;
+                  }
+                  with_clean_branch(ws, |w| &mut w.validator, saved, track_html, |w| w.walk_range(*else_range, depth + 1, false, track_html))
+                },
+              )?;
             }
             ExecOp::Loop(idx) => {
               self.summary.has_loop = true;
@@ -320,18 +369,15 @@ impl ExecProgram {
               if let Some(is) = lp.index_slot {
                 check_max(is < max_slot && is < self.prog.max_slots, || format!("loop index_slot {is} out of bounds (max {max_slot})"))?;
               }
-              let saved = self.validator.snapshot();
-              self.walk_range(lp.body, depth + 1, false, track_html)?;
-              if track_html && self.validator.snapshot() != saved {
-                self.validator.mark_dirty();
-              }
-              self.prog.verify_batch(lp.body, lp.batch)?;
-              self.validator.restore(saved);
-              self.walk_range(lp.else_range, depth + 1, false, track_html)?;
-              if track_html && self.validator.snapshot() != saved {
-                self.validator.mark_dirty();
-              }
-              self.validator.restore(saved);
+              with_clean_branch_scope(
+                self,
+                |ws| &mut ws.validator,
+                |ws, saved| {
+                  with_clean_branch(ws, |w| &mut w.validator, saved, track_html, |w| w.walk_range(lp.body, depth + 1, false, track_html))?;
+                  ws.prog.verify_batch(lp.body, lp.batch)?;
+                  with_clean_branch(ws, |w| &mut w.validator, saved, track_html, |w| w.walk_range(lp.else_range, depth + 1, false, track_html))
+                },
+              )?;
             }
             ExecOp::SanitizedAttr(idx) => {
               let (_, parts, span) = self.prog.sanitized[check_table_idx(idx, self.prog.sanitized.len(), "sanitized")?];
@@ -363,23 +409,18 @@ impl ExecProgram {
               if let Some(n) = name {
                 self.prog.check_str_span(n)?;
               }
-              let saved = self.validator.snapshot();
-              if track_html && !self.validator.is_root_data() {
-                self.validator.mark_dirty();
-              }
-              self.validator.restore(CleanHtmlScanState::default());
-              self.walk_range(fallback, depth + 1, false, track_html)?;
-              if track_html && !self.validator.is_root_data() {
-                self.validator.mark_dirty();
-              }
-              self.validator.restore(saved);
+              with_clean_root_scope(
+                self,
+                |ws| &mut ws.validator,
+                track_html,
+                |ws| with_clean_isolated_block(ws, |w| &mut w.validator, track_html, |w| w.walk_range(fallback, depth + 1, false, track_html)),
+              )?;
             }
             ExecOp::ComponentCall(idx) => {
               self.summary.has_comp = true;
               let comp = &self.prog.components[check_table_idx(idx, self.prog.components.len(), "component")?];
               self.summary.op_count = self.summary.op_count.saturating_add(comp.props.len());
-              for &(k, ref arg) in &comp.props {
-                self.prog.check_str_span(k)?;
+              for (_, arg) in &comp.props {
                 match arg {
                   FastPropArg::Static(TemplateValue::String(st)) => self.est = self.est.saturating_add(st.len()),
                   FastPropArg::Static(_) => {}
@@ -393,26 +434,19 @@ impl ExecProgram {
                   }
                 }
               }
-              if let Some(order) = &comp.prop_order {
-                check_max(order.len() == comp.props.len(), || format!("component prop_order len {} does not match props len {}", order.len(), comp.props.len()))?;
-                for &i in order {
-                  check_max((i as usize) < comp.props.len(), || format!("component prop_order index {i} out of bounds (len {})", comp.props.len()))?;
-                }
-              }
-              let saved = self.validator.snapshot();
-              if track_html && !self.validator.is_root_data() {
-                self.validator.mark_dirty();
-              }
-              for &(sname, srange, sbatch) in &comp.slots {
-                self.prog.check_str_span(sname)?;
-                self.validator.restore(CleanHtmlScanState::default());
-                self.walk_range(srange, depth + 1, false, track_html)?;
-                if track_html && !self.validator.is_root_data() {
-                  self.validator.mark_dirty();
-                }
-                self.prog.verify_batch(srange, sbatch)?;
-              }
-              self.validator.restore(saved);
+              with_clean_root_scope(
+                self,
+                |ws| &mut ws.validator,
+                track_html,
+                |ws| {
+                  for &(sname, srange, sbatch) in &comp.slots {
+                    ws.prog.check_str_span(sname)?;
+                    with_clean_isolated_block(ws, |w| &mut w.validator, track_html, |w| w.walk_range(srange, depth + 1, false, track_html))?;
+                    ws.prog.verify_batch(srange, sbatch)?;
+                  }
+                  Ok(())
+                },
+              )?;
             }
           }
         }

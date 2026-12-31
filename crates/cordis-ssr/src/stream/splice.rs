@@ -6,7 +6,7 @@ use super::{
 use crate::{
   error::SsrError,
   escape::{escape_attr, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content},
-  head::{AttrCollector, DEFAULT_MAX_HEAD_ELEMENTS},
+  head::{AttrCollector, AttrCollectorMap, DEFAULT_MAX_HEAD_ELEMENTS},
   http::{is_same_origin_path, is_valid_http_field_value},
   response::{DEFAULT_MAX_OUTPUT_BYTES, NoncePolicy, RenderOptions, require_script_nonce},
   sanitize::{AttrKind, classify_attr},
@@ -89,24 +89,15 @@ pub(super) fn merge_attrs(dst: &mut [AttrCollector; 2], src: [AttrCollector; 2])
     }
   }
 }
+const MAX_RAW_ROOT_ATTR_SCAN: usize = DEFAULT_MAX_HEAD_ELEMENTS * 4;
 fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes: usize, max_output_bytes: Option<usize>) -> Result<String, SsrError> {
-  let mut raw_entries: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::new();
+  let (mut raw_entries, mut scanned) = (AttrCollectorMap::default(), 0usize);
   for_each_html_attr(raw_span, |n, v| {
-    let key: Cow<'_, str> = if n.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(n.to_ascii_lowercase()) } else { Cow::Borrowed(n) };
-    let val = v.unwrap_or("");
-    if let Some((_, cur)) = raw_entries.iter_mut().find(|(k, _)| k.as_ref() == key.as_ref()) {
-      if key.as_ref() != "class" {
-        *cur = Cow::Borrowed(val);
-      } else if !val.is_empty() {
-        if cur.is_empty() {
-          *cur = Cow::Borrowed(val);
-        } else {
-          cur.to_mut().extend([" ", val]);
-        }
-      }
-    } else {
-      raw_entries.push((key, Cow::Borrowed(val)));
+    scanned += 1;
+    if scanned > MAX_RAW_ROOT_ATTR_SCAN {
+      return true;
     }
+    raw_entries.push_capped(Cow::Borrowed(n), Cow::Borrowed(v.unwrap_or("")), DEFAULT_MAX_HEAD_ELEMENTS);
     false
   });
   let (hs, mut budget) = (&hoisted.entries, WalkBudget::new(base_bytes, max_output_bytes, None));
@@ -126,7 +117,7 @@ fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes
     out.push('"');
     b.check_bytes(out.len());
   };
-  for (rn, rv) in &raw_entries {
+  for (rn, rv) in &raw_entries.entries {
     let kind = classify_attr(rn);
     if kind == AttrKind::Blocked {
       continue;

@@ -9,11 +9,11 @@ use cordis_ssr::{TemplateChunkFlags, TemplateValue};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
-  collections::{BTreeMap, HashMap},
+  collections::{BTreeMap, HashMap, HashSet},
   sync::Arc,
 };
 pub(crate) const DEFAULT_SLOT: &str = "default";
-const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v5\0";
+const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v6\0";
 pub(crate) const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
 pub const MAX_EXEC_BUILD_DEPTH: usize = 64;
@@ -277,10 +277,32 @@ pub(crate) enum FastPropArg {
 pub(crate) struct ComponentExec {
   pub name: StrSpan,
   pub props: Vec<(StrSpan, FastPropArg)>,
+  #[serde(skip)]
   pub prop_order: Option<Box<[u32]>>,
   pub slots: Vec<(StrSpan, OpRange, BlockBatch)>,
+  #[serde(skip)]
   pub has_dup_props: bool,
+  #[serde(skip)]
   pub has_props_key: bool,
+}
+pub(super) fn compute_component_prop_meta(pool: &str, props: &[(StrSpan, FastPropArg)]) -> (bool, bool, Option<Box<[u32]>>) {
+  let key_at = |i: usize| {
+    let (off, len) = props[i].0;
+    &pool[off as usize..off as usize + len as usize]
+  };
+  let (mut has_dup_props, mut has_props_key) = (false, false);
+  let mut seen: Option<HashSet<&str>> = (props.len() > 8).then(|| HashSet::with_capacity(props.len()));
+  for i in 0..props.len() {
+    let k = key_at(i);
+    has_props_key |= k == "props";
+    has_dup_props |= seen.as_mut().map_or_else(|| (0..i).any(|j| key_at(j) == k), |set| !set.insert(k));
+  }
+  let prop_order = (!has_dup_props && props.len() > 8).then(|| {
+    let mut order: Vec<u32> = (0..props.len() as u32).collect();
+    order.sort_unstable_by(|&a, &b| key_at(a as usize).cmp(key_at(b as usize)));
+    order.into_boxed_slice()
+  });
+  (has_dup_props, has_props_key, prop_order)
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExprProg {
@@ -460,11 +482,19 @@ impl CompiledTemplate {
     Self::from_postcard_with_limits(b, &VmLimits::default())
   }
   pub fn from_postcard_with_limits(b: &[u8], limits: &VmLimits) -> Result<Self, TemplateError> {
-    let mut tpl: Self = decode_postcard_with_limits(b, DEFAULT_MAX_POSTCARD_BYTES, limits.max_depth.saturating_add(8).min(DEFAULT_MAX_POSTCARD_DEPTH))
+    #[derive(Deserialize)]
+    struct CompiledTemplateWire {
+      hash: Blake3Hash,
+      prop_schema: PropSchema,
+      imports: Vec<TemplateImport>,
+      fm_slots: u32,
+      _estimated_size: usize,
+      exec: ExecProgram,
+    }
+    let mut wire: CompiledTemplateWire = decode_postcard_with_limits(b, DEFAULT_MAX_POSTCARD_BYTES, limits.max_depth.saturating_add(8).min(DEFAULT_MAX_POSTCARD_DEPTH))
       .map_err(|e| if matches!(e, PostcardDecodeError::DepthExceeded { .. }) { depth_err(limits.max_depth) } else { TemplateError::from(e) })?;
-    let (summary, estimated_size, chunk_flags) = tpl.exec.validate_decoded(tpl.fm_slots, limits.max_depth)?;
-    (tpl.estimated_size, tpl.inline_summary, tpl.chunk_flags) = (estimated_size, summary, chunk_flags);
-    Ok(tpl)
+    let (inline_summary, estimated_size, chunk_flags) = wire.exec.validate_decoded(wire.fm_slots, limits.max_depth)?;
+    Ok(Self { hash: wire.hash, prop_schema: wire.prop_schema, imports: wire.imports, fm_slots: wire.fm_slots, estimated_size, exec: Arc::new(wire.exec), inline_summary, chunk_flags })
   }
 }
 pub(crate) fn compute_template_hash(source: &str, props: &PropSchema) -> Blake3Hash {
