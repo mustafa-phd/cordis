@@ -751,3 +751,190 @@ fn perf_bench_tls_and_retry_contention() {
   let rb_kops = (rb_total / rb_el.as_secs_f64()) / 1e3;
   println!("  retry_budget_8t_multi_host: {:>7.2} ns/op ({:>6.2} kops/s aggregate)", rb_el.as_nanos() as f64 / rb_total, rb_kops);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "release performance benchmark harness"]
+fn perf_bench_chunked_and_custom_dns() {
+  use cordis_http::{DnsResolveFuture, DnsResolver, NtexHttpTransport, NtexTransportConfig};
+  use std::net::SocketAddr;
+  use std::sync::Barrier;
+  use std::thread;
+  use std::time::Instant;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
+  println!("=== cordis-http Chunked HTTP/1.1 & Multi-Worker Custom DNS Benchmarks ===");
+  let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+
+  let json_payload = r#"{"status":"ok","items":[1,2,3,4,5],"service":"cordis-http-bench"}"#;
+  let single_no_tr: Arc<Vec<u8>> =
+    Arc::new(format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{json_payload}\r\n0\r\n\r\n", json_payload.len()).into_bytes());
+  let single_with_tr: Arc<Vec<u8>> =
+    Arc::new(format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{json_payload}\r\n0\r\nX-Trailer: ok\r\n\r\n", json_payload.len()).into_bytes());
+  let multi_part1: Arc<Vec<u8>> =
+    Arc::new(format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{json_payload}\r\n", json_payload.len()).into_bytes());
+  let multi_part2: Arc<Vec<u8>> = Arc::new(b"4\r\ndone\r\n0\r\nX-Stream-Trailer: ok\r\n\r\n".to_vec());
+  let fixed_ok: Arc<Vec<u8>> = Arc::new(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec());
+
+  let (p_no_tr, p_with_tr, p_multi, p_fixed) = rt.block_on(async {
+    let spawn_single = |resp: Arc<Vec<u8>>| async move {
+      let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let port = l.local_addr().unwrap().port();
+      tokio::spawn(async move {
+        while let Ok((mut sock, _)) = l.accept().await {
+          let _ = sock.set_nodelay(true);
+          let resp = Arc::clone(&resp);
+          tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = sock.read(&mut buf).await {
+              if n == 0 || sock.write_all(&resp).await.is_err() {
+                break;
+              }
+            }
+          });
+        }
+      });
+      port
+    };
+    let p1 = spawn_single(Arc::clone(&single_no_tr)).await;
+    let p2 = spawn_single(Arc::clone(&single_with_tr)).await;
+    let p4 = spawn_single(Arc::clone(&fixed_ok)).await;
+
+    let l3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p3 = l3.local_addr().unwrap().port();
+    let mp1 = Arc::clone(&multi_part1);
+    let mp2 = Arc::clone(&multi_part2);
+    tokio::spawn(async move {
+      while let Ok((mut sock, _)) = l3.accept().await {
+        let _ = sock.set_nodelay(true);
+        let mp1 = Arc::clone(&mp1);
+        let mp2 = Arc::clone(&mp2);
+        tokio::spawn(async move {
+          let mut buf = [0u8; 4096];
+          while let Ok(n) = sock.read(&mut buf).await {
+            if n == 0 || sock.write_all(&mp1).await.is_err() || sock.flush().await.is_err() {
+              break;
+            }
+            tokio::task::yield_now().await;
+            if sock.write_all(&mp2).await.is_err() || sock.flush().await.is_err() {
+              break;
+            }
+          }
+        });
+      }
+    });
+    (p1, p2, p3, p4)
+  });
+
+  let ctx = Context::new();
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).tcp_nodelay(true)).unwrap());
+  let http = Http::register_with_transport(&ctx, HttpConfig::default(), transport).unwrap();
+
+  let url_no_tr = format!("http://127.0.0.1:{p_no_tr}/no-tr");
+  let url_with_tr = format!("http://127.0.0.1:{p_with_tr}/with-tr");
+  let url_multi = format!("http://127.0.0.1:{p_multi}/multi");
+
+  // Warm up keep-alive connections
+  rt.block_on(async {
+    for _ in 0..20 {
+      assert_eq!(http.get(&url_no_tr).send().await.unwrap().bytes().await.unwrap().len(), json_payload.len());
+      let r = http.get(&url_with_tr).send().await.unwrap();
+      let tr = r.take_trailers_receiver().unwrap();
+      assert_eq!(r.bytes().await.unwrap().len(), json_payload.len());
+      assert_eq!(tr.await.unwrap().unwrap().get("x-trailer"), Some("ok"));
+      let r2 = http.get(&url_multi).send().await.unwrap();
+      let tr2 = r2.take_trailers_receiver().unwrap();
+      assert_eq!(r2.bytes().await.unwrap().len(), json_payload.len() + 4);
+      assert_eq!(tr2.await.unwrap().unwrap().get("x-stream-trailer"), Some("ok"));
+    }
+  });
+
+  let run_latency_bench = |name: &str, iters: usize, f: &dyn Fn()| {
+    let mut samples = Vec::with_capacity(iters);
+    let t_all = Instant::now();
+    for _ in 0..iters {
+      let t0 = Instant::now();
+      f();
+      samples.push(t0.elapsed().as_nanos() as u64);
+    }
+    let total = t_all.elapsed();
+    samples.sort_unstable();
+    let p50 = samples[iters / 2];
+    let p99 = samples[(iters * 99) / 100];
+    let rps = (iters as f64) / total.as_secs_f64();
+    println!("  {name:<40} p50={:>6.1}us  p99={:>6.1}us  {:>8.1} req/s", p50 as f64 / 1e3, p99 as f64 / 1e3, rps);
+  };
+
+  run_latency_bench("h1_chunked_single_read_no_trailers", 3_000, &|| {
+    let b = rt.block_on(async { http.get(&url_no_tr).send().await.unwrap().bytes().await.unwrap() });
+    black_box(b);
+  });
+  run_latency_bench("h1_chunked_single_read_with_trailers", 3_000, &|| {
+    let b = rt.block_on(async {
+      let r = http.get(&url_with_tr).send().await.unwrap();
+      let tr = r.take_trailers_receiver().unwrap();
+      let b = r.bytes().await.unwrap();
+      black_box(tr.await.unwrap());
+      b
+    });
+    black_box(b);
+  });
+  run_latency_bench("h1_chunked_multi_read_stream", 1_500, &|| {
+    let b = rt.block_on(async {
+      let r = http.get(&url_multi).send().await.unwrap();
+      let tr = r.take_trailers_receiver().unwrap();
+      let b = r.bytes().await.unwrap();
+      black_box(tr.await.unwrap());
+      b
+    });
+    black_box(b);
+  });
+
+  // 4. Multi-worker concurrent custom DNS resolver benchmark (4 workers, 8 client tasks)
+  struct LocalBenchResolver;
+  impl DnsResolver for LocalBenchResolver {
+    fn resolve(&self, _host: &str, port: u16) -> DnsResolveFuture {
+      Box::pin(async move { Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]) })
+    }
+  }
+  let resolver: Arc<dyn DnsResolver> = Arc::new(LocalBenchResolver);
+  let ctx_dns = Context::new();
+  let t_dns = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(4).tcp_nodelay(true)).unwrap());
+  let http_dns = Http::register_with_transport(&ctx_dns, HttpConfig::new().dns_resolver(Arc::clone(&resolver)), t_dns).unwrap();
+
+  let threads = 8usize;
+  let per_thread = 1_000usize;
+  // Warm up DNS cache & connections for all hostnames
+  rt.block_on(async {
+    for tid in 0..threads {
+      for h in 0..4 {
+        let u = format!("http://host-{tid}-{h}.bench.test:{p_fixed}/ok");
+        assert_eq!(http_dns.get(&u).send().await.unwrap().bytes().await.unwrap().as_ref(), b"ok");
+      }
+    }
+  });
+
+  let barrier = Arc::new(Barrier::new(threads));
+  let t_start = Instant::now();
+  thread::scope(|s| {
+    for tid in 0..threads {
+      let b = Arc::clone(&barrier);
+      let client = http_dns.clone();
+      let urls: Vec<String> = (0..4).map(|h| format!("http://host-{tid}-{h}.bench.test:{p_fixed}/ok")).collect();
+      s.spawn(move || {
+        let local_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        b.wait();
+        local_rt.block_on(async {
+          for i in 0..per_thread {
+            let body = client.get(&urls[i & 3]).send().await.unwrap().bytes().await.unwrap();
+            black_box(body);
+          }
+        });
+      });
+    }
+  });
+  let el = t_start.elapsed();
+  let total_reqs = (threads * per_thread) as f64;
+  println!("  custom_dns_4workers_8t_multi_host        {:>7.2} us/op  {:>8.1} req/s aggregate", (el.as_secs_f64() * 1e6) / total_reqs, total_reqs / el.as_secs_f64());
+}

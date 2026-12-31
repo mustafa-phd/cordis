@@ -192,6 +192,7 @@ impl NtexHttpTransport {
             let (preconnected, next_ticket) = (Rc::new(RefCell::new(HashMap::new())), Rc::new(Cell::new(0u64)));
             let race_io_cfg = SharedCfg::new("cordis-http-race").add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build();
             let trailer_registry = TrailerRegistry::with_counter(pending_trailers);
+            let local_custom_dns_caches = Rc::new(RefCell::new(LruCache::with_capacity(CUSTOM_DNS_CACHE_CAPACITY)));
             let env = WorkerEnv {
               pool,
               authority_targets,
@@ -199,6 +200,7 @@ impl NtexHttpTransport {
               next_ticket,
               race_io_cfg,
               dns,
+              local_custom_dns_caches,
               custom_dns_caches,
               next_custom_dns_id,
               pin_ttl,
@@ -245,6 +247,7 @@ impl NtexHttpTransport {
             env.pool.borrow_mut().drain_all();
             *env.authority_targets.borrow_mut() = AuthorityTargets::default();
             env.preconnected.borrow_mut().clear();
+            env.local_custom_dns_caches.borrow_mut().clear();
           });
         })
         .map_err(|e| {

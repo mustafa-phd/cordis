@@ -16,7 +16,7 @@ use ntex::{
 };
 use std::{
   cell::RefCell,
-  collections::{HashMap, VecDeque},
+  collections::VecDeque,
   convert::Infallible,
   io,
   rc::Rc,
@@ -29,18 +29,68 @@ pub(super) type TrailersTx = oneshot::Sender<Result<Option<HttpHeaders>, HttpErr
 pub(super) type PendingReqTrailers = Rc<RefCell<Option<HttpHeaders>>>;
 const MAX_HEADER_SLOTS: usize = 1024;
 
+pub(super) enum SlotState {
+  Ready(Option<HttpHeaders>),
+  Pending(TrailersRx),
+}
+
+enum SlabSlot {
+  Vacant { generation: u32, next_free: Option<u32> },
+  Occupied { generation: u32, state: SlotState },
+}
+
+#[inline]
+fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+  *v0 = v0.wrapping_add(*v1);
+  *v1 = v1.rotate_left(13) ^ *v0;
+  *v0 = v0.rotate_left(32);
+  *v2 = v2.wrapping_add(*v3);
+  *v3 = v3.rotate_left(16) ^ *v2;
+  *v0 = v0.wrapping_add(*v3);
+  *v3 = v3.rotate_left(21) ^ *v0;
+  *v2 = v2.wrapping_add(*v1);
+  *v1 = v1.rotate_left(17) ^ *v2;
+  *v2 = v2.rotate_left(32);
+}
+
+#[inline]
+fn siphash24_u64(k0: u64, k1: u64, msg: u64) -> u64 {
+  let (mut v0, mut v1, mut v2, mut v3) = (k0 ^ 0x736f_6d65_7073_6575, k1 ^ 0x646f_7261_6e64_6f6d, k0 ^ 0x6c79_6765_6e65_7261, k1 ^ 0x7465_6462_7974_6573);
+  v3 ^= msg;
+  sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+  sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+  v0 ^= msg;
+  let b: u64 = 8u64 << 56;
+  v3 ^= b;
+  sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+  sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+  v0 ^= b;
+  v2 ^= 0xff;
+  for _ in 0..4 {
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+  }
+  v0 ^ v1 ^ v2 ^ v3
+}
+
+#[inline]
+fn next_generation(generation: u32) -> u32 {
+  let g = generation.wrapping_add(1);
+  if g == 0 { 1 } else { g }
+}
+
 struct TrailerRegistryInner {
-  pending: HashMap<u128, TrailersRx>,
+  slots: Vec<SlabSlot>,
+  free_head: Option<u32>,
+  occupied: usize,
   counter: Option<Arc<AtomicUsize>>,
-  seed: Option<[u8; 32]>,
-  seq: u64,
+  seed: Option<(u64, u64)>,
 }
 impl Drop for TrailerRegistryInner {
   fn drop(&mut self) {
     if let Some(c) = &self.counter
-      && !self.pending.is_empty()
+      && self.occupied > 0
     {
-      c.fetch_sub(self.pending.len(), Ordering::Relaxed);
+      c.fetch_sub(self.occupied, Ordering::Relaxed);
     }
   }
 }
@@ -49,37 +99,66 @@ impl Drop for TrailerRegistryInner {
 pub(super) struct TrailerRegistry(Rc<RefCell<TrailerRegistryInner>>);
 impl TrailerRegistry {
   pub(super) fn with_counter(counter: Arc<AtomicUsize>) -> Self {
-    let mut seed = [0u8; 32];
-    let seed = getrandom::fill(&mut seed).ok().map(|()| seed);
-    Self(Rc::new(RefCell::new(TrailerRegistryInner { pending: HashMap::new(), counter: Some(counter), seed, seq: 0 })))
+    let mut seed = [0u8; 16];
+    let seed = getrandom::fill(&mut seed).ok().map(|()| {
+      (u64::from_le_bytes([seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6], seed[7]]), u64::from_le_bytes([seed[8], seed[9], seed[10], seed[11], seed[12], seed[13], seed[14], seed[15]]))
+    });
+    Self(Rc::new(RefCell::new(TrailerRegistryInner { slots: Vec::new(), free_head: None, occupied: 0, counter: Some(counter), seed })))
+  }
+  fn insert_slot(&self, state: SlotState) -> Option<u128> {
+    let mut inner = self.0.borrow_mut();
+    let (k0, k1) = inner.seed?;
+    let (idx, generation) = if let Some(free_idx) = inner.free_head {
+      let i = free_idx as usize;
+      let (generation, next_free) = match inner.slots[i] {
+        SlabSlot::Vacant { generation, next_free } => (generation, next_free),
+        SlabSlot::Occupied { .. } => return None,
+      };
+      inner.free_head = next_free;
+      inner.slots[i] = SlabSlot::Occupied { generation, state };
+      (free_idx, generation)
+    } else {
+      let idx = u32::try_from(inner.slots.len()).ok()?;
+      let generation = 1u32;
+      inner.slots.push(SlabSlot::Occupied { generation, state });
+      (idx, generation)
+    };
+    inner.occupied += 1;
+    inner.counter.as_ref().inspect(|c| _ = c.fetch_add(1, Ordering::Relaxed));
+    let meta = (u64::from(generation) << 32) | u64::from(idx);
+    let tag = siphash24_u64(k0, k1, meta);
+    Some((u128::from(tag) << 64) | u128::from(meta))
   }
   pub(super) fn register(&self) -> Option<(u128, TrailersTx)> {
-    let mut inner = self.0.borrow_mut();
-    let seed = inner.seed?;
-    let mut input = [0u8; 40];
-    input[..32].copy_from_slice(&seed);
-    let id = loop {
-      inner.seq = inner.seq.wrapping_add(1);
-      input[32..].copy_from_slice(&inner.seq.to_le_bytes());
-      let hash = cordis_integrity::blake3_hash(&input);
-      let b = hash.as_bytes();
-      let c = u128::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
-      if c != 0 && !inner.pending.contains_key(&c) {
-        break c;
-      }
-    };
     let (tx, rx) = oneshot::channel();
-    inner.pending.insert(id, rx);
-    inner.counter.as_ref().inspect(|c| _ = c.fetch_add(1, Ordering::Relaxed));
+    let id = self.insert_slot(SlotState::Pending(rx))?;
     Some((id, tx))
   }
-  pub(super) fn take(&self, id: u128) -> Option<TrailersRx> {
+  pub(super) fn register_ready(&self, trailers: Option<HttpHeaders>) -> Option<u128> {
+    self.insert_slot(SlotState::Ready(trailers))
+  }
+  pub(super) fn take(&self, id: u128) -> Option<SlotState> {
     let mut inner = self.0.borrow_mut();
-    let rx = inner.pending.remove(&id);
-    if rx.is_some() {
-      inner.counter.as_ref().inspect(|c| _ = c.fetch_sub(1, Ordering::Relaxed));
+    let (k0, k1) = inner.seed?;
+    let meta = id as u64;
+    if (id >> 64) as u64 != siphash24_u64(k0, k1, meta) {
+      return None;
     }
-    rx
+    let idx = (meta as u32) as usize;
+    let generation = (meta >> 32) as u32;
+    let next_free = inner.free_head;
+    let slot = inner.slots.get_mut(idx)?;
+    if !matches!(slot, SlabSlot::Occupied { generation: sg, .. } if *sg == generation) {
+      return None;
+    }
+    let old = std::mem::replace(slot, SlabSlot::Vacant { generation: next_generation(generation), next_free });
+    inner.free_head = Some(idx as u32);
+    inner.occupied -= 1;
+    inner.counter.as_ref().inspect(|c| _ = c.fetch_sub(1, Ordering::Relaxed));
+    match old {
+      SlabSlot::Occupied { state, .. } => Some(state),
+      SlabSlot::Vacant { .. } => None,
+    }
   }
   pub(super) fn remove(&self, id: u128) {
     let _ = self.take(id);
@@ -199,6 +278,72 @@ fn scan_h1_response_head_light(buf: &[u8]) -> LightHead<LightRespHead> {
   let lines = if head_end > first_crlf + 2 { &buf[first_crlf + 2..head_end] } else { &[] };
   let Ok((content_length, chunked, has_spoof_header)) = scan_framing_lines(lines, true) else { return LightHead::Invalid };
   LightHead::Complete(LightRespHead { head_len: head_end + 4, is_http11, status, content_length, chunked, has_spoof_header })
+}
+
+enum SingleReadChunked {
+  IncompleteOrInvalid,
+  CompleteNoTrailers(usize),
+  CompleteWithTrailers { consumed: usize, headers: HttpHeaders },
+}
+
+fn scan_single_read_chunked(data: &[u8]) -> SingleReadChunked {
+  let mut pos = 0usize;
+  loop {
+    match ntex_httparse::parse_chunk_size(&data[pos..]) {
+      Ok(ntex_httparse::Status::Complete((n, sz))) => {
+        pos += n;
+        if sz == 0 {
+          break;
+        }
+        let Ok(sz_usize) = usize::try_from(sz) else {
+          return SingleReadChunked::IncompleteOrInvalid;
+        };
+        let Some(end) = pos.checked_add(sz_usize).and_then(|e| e.checked_add(2)) else {
+          return SingleReadChunked::IncompleteOrInvalid;
+        };
+        if end > data.len() || &data[end - 2..end] != b"\r\n" {
+          return SingleReadChunked::IncompleteOrInvalid;
+        }
+        pos = end;
+      }
+      _ => return SingleReadChunked::IncompleteOrInvalid,
+    }
+  }
+  if data.len().saturating_sub(pos) >= 2 && &data[pos..pos + 2] == b"\r\n" {
+    return SingleReadChunked::CompleteNoTrailers(pos + 2);
+  }
+  let mut headers = HttpHeaders::new();
+  let (mut count, mut bytes) = (0usize, 0usize);
+  loop {
+    let slice = &data[pos..];
+    let Some(lf) = memchr::memchr(b'\n', slice) else {
+      return SingleReadChunked::IncompleteOrInvalid;
+    };
+    if lf == 0 || slice[lf - 1] != b'\r' {
+      return SingleReadChunked::IncompleteOrInvalid;
+    }
+    if lf == 1 {
+      pos += 2;
+      return if headers.is_empty() { SingleReadChunked::CompleteNoTrailers(pos) } else { SingleReadChunked::CompleteWithTrailers { consumed: pos, headers } };
+    }
+    let line_len = lf + 1;
+    bytes = bytes.saturating_add(line_len);
+    if bytes > MAX_TRAILER_SECTION_BYTES {
+      return SingleReadChunked::IncompleteOrInvalid;
+    }
+    let content = &slice[..lf - 1];
+    if count < MAX_TRAILER_HEADERS
+      && let Some(colon) = memchr::memchr(b':', content)
+      && let (Ok(name), Ok(val)) = (std::str::from_utf8(&content[..colon]), std::str::from_utf8(&content[colon + 1..]))
+    {
+      let val = val.trim_matches([' ', '\t']);
+      if is_valid_http_token(name) && is_valid_http_field_value(val) {
+        headers.append_str(name, val);
+        count += 1;
+      }
+    }
+    pos += line_len;
+  }
 }
 
 struct ChunkedReadTrailers {
@@ -575,6 +720,54 @@ impl FilterLayer for TrailerWireFilter {
             }
             let no_body = inner.head_queue.pop_front().unwrap_or(false) || p.status == 204 || p.status == 304;
             if p.is_http11 && p.chunked && !no_body {
+              match scan_single_read_chunked(&src[n..]) {
+                SingleReadChunked::CompleteNoTrailers(body_len) if !p.has_spoof_header => {
+                  inner.read.clear_pending_trailer(&self.registry);
+                  let total = n + body_len;
+                  if src.len() == total {
+                    return move_read_bytes(src, dst);
+                  }
+                  dst.extend_from_slice(&src.split_to(total));
+                  continue;
+                }
+                SingleReadChunked::CompleteNoTrailers(body_len) => {
+                  if let Some(id) = self.registry.register_ready(None) {
+                    if let Some(prev) = inner.read.pending_trailer_id.replace(id) {
+                      self.registry.remove(prev);
+                    }
+                    write_head_with_trailer_id(dst, &src[..n], id, true);
+                    let _ = src.split_to(n);
+                    if src.len() == body_len {
+                      dst.extend_from_slice(&src);
+                      return;
+                    }
+                    dst.extend_from_slice(&src.split_to(body_len));
+                    continue;
+                  }
+                  move_read_bytes(src, dst);
+                  inner.fallback_to_passthrough(&self.registry, self.req_trailers.is_some());
+                  return;
+                }
+                SingleReadChunked::CompleteWithTrailers { consumed: body_len, headers } => {
+                  if let Some(id) = self.registry.register_ready(Some(headers)) {
+                    if let Some(prev) = inner.read.pending_trailer_id.replace(id) {
+                      self.registry.remove(prev);
+                    }
+                    write_head_with_trailer_id(dst, &src[..n], id, p.has_spoof_header);
+                    let _ = src.split_to(n);
+                    if src.len() == body_len {
+                      dst.extend_from_slice(&src);
+                      return;
+                    }
+                    dst.extend_from_slice(&src.split_to(body_len));
+                    continue;
+                  }
+                  move_read_bytes(src, dst);
+                  inner.fallback_to_passthrough(&self.registry, self.req_trailers.is_some());
+                  return;
+                }
+                SingleReadChunked::IncompleteOrInvalid => {}
+              }
               if let Some((id, tx)) = self.registry.register() {
                 if let Some(prev) = inner.read.pending_trailer_id.replace(id) {
                   self.registry.remove(prev);

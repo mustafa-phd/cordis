@@ -4100,3 +4100,66 @@ http_test!(tcp_socket_options_pool_isolation, {
   );
   assert!(total_pre() > after_local, "different tcp_keepalive must not reuse preconnected/pooled socket");
 });
+
+#[cfg(not(target_arch = "wasm32"))]
+http_test!(worker_local_l1_custom_dns_sharing_aba_reuse_and_eviction, {
+  use cordis_http::{DnsResolveFuture, DnsResolver};
+
+  struct CountingHostResolver {
+    addr: SocketAddr,
+    calls: Arc<AtomicUsize>,
+  }
+  impl DnsResolver for CountingHostResolver {
+    fn resolve(&self, _host: &str, _port: u16) -> DnsResolveFuture {
+      self.calls.fetch_add(1, Ordering::Relaxed);
+      let addr = self.addr;
+      Box::pin(async move { Ok(vec![addr]) })
+    }
+  }
+
+  let srv_a = RouteServer::new().ok("/id", b"srv-a").spawn().await;
+  let srv_b = RouteServer::new().ok("/id", b"srv-b").spawn().await;
+
+  // 1. Multi-worker custom DNS sharing: 4 workers share one SsrfDnsCache via L2 while hitting L1 on steady state.
+  let calls = Arc::new(AtomicUsize::new(0));
+  let shared_resolver: Arc<dyn DnsResolver> = Arc::new(CountingHostResolver { addr: srv_a.addr(), calls: Arc::clone(&calls) });
+  let (ctx, http) = http_with_ntex(HttpConfig::new().dns_resolver(Arc::clone(&shared_resolver)), NtexTransportConfig::new().workers(4));
+
+  // Send requests to the same hostname across multiple ports/paths and distinct hostnames; each distinct host resolves once.
+  for _ in 0..8 {
+    assert_eq!(timed(http.get("http://shared-host.l1.test/id").send(), "shared host").await.unwrap().text().await.unwrap(), "srv-a");
+  }
+  assert_eq!(calls.load(Ordering::Relaxed), 1, "shared custom DnsResolver must share SsrfDnsCache across workers");
+
+  // Two distinct hostnames hashing across workers also resolve once each.
+  for i in 0..12 {
+    let url = format!("http://worker-spread-{i}.l1.test/id");
+    assert_eq!(timed(http.get(&url).send(), "spread first").await.unwrap().text().await.unwrap(), "srv-a");
+    assert_eq!(timed(http.get(&url).send(), "spread second").await.unwrap().text().await.unwrap(), "srv-a");
+  }
+  assert_eq!(calls.load(Ordering::Relaxed), 1 + 12, "repeated hits on worker-local L1 must not trigger extra upstream resolves");
+
+  // 2. Resolver rotation / ABA pointer reuse safety: dropping a resolver and creating a new one at potentially reused address.
+  for round in 0..16usize {
+    let target = if round % 2 == 0 { (srv_a.addr(), "srv-a") } else { (srv_b.addr(), "srv-b") };
+    let r: Arc<dyn DnsResolver> = Arc::new(CountingHostResolver { addr: target.0, calls: Arc::new(AtomicUsize::new(0)) });
+    let body = timed(http.get("http://aba-host.l1.test/id").dns_resolver(r).send(), "aba round").await.unwrap().text().await.unwrap();
+    assert_eq!(body, target.1, "new resolver must never reuse stale L1/L2 cache entry on round {round}");
+  }
+
+  // 3. Clean L1 eviction when more than 64 (CUSTOM_DNS_CACHE_CAPACITY) distinct resolvers are active.
+  let mut resolvers: Vec<Arc<dyn DnsResolver>> = Vec::with_capacity(72);
+  for i in 0..72usize {
+    let addr = if i % 2 == 0 { srv_a.addr() } else { srv_b.addr() };
+    let expected = if i % 2 == 0 { "srv-a" } else { "srv-b" };
+    let r: Arc<dyn DnsResolver> = Arc::new(CountingHostResolver { addr, calls: Arc::new(AtomicUsize::new(0)) });
+    let body = timed(http.get("http://evict-host.l1.test/id").dns_resolver(Arc::clone(&r)).send(), "evict fill").await.unwrap().text().await.unwrap();
+    assert_eq!(body, expected);
+    resolvers.push(r);
+  }
+  // Re-probe the first resolver after L1 eviction (>64 capacity); it must still resolve cleanly.
+  let body0 = timed(http.get("http://evict-host.l1.test/id").dns_resolver(Arc::clone(&resolvers[0])).send(), "evict reprobe").await.unwrap().text().await.unwrap();
+  assert_eq!(body0, "srv-a");
+
+  ctx.fiber().dispose().await.unwrap();
+});

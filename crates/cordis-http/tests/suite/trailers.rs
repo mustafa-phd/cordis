@@ -914,3 +914,138 @@ async fn h2_streaming_request_trailers_and_h1_passthrough_sync() {
   }
   h1_srv.await.unwrap();
 }
+
+#[tokio::test]
+async fn single_read_chunked_fast_path_inline_trailers_spoof_and_slab_reuse() {
+  use cordis_http::{NtexHttpTransport, NtexTransportConfig};
+  use tokio::sync::Notify;
+
+  // 1. Keep-alive server serving:
+  //    - /empty-tr: single-read chunked body with zero trailers
+  //    - /inline-tr: single-read chunked body with non-empty trailers
+  //    - /spoof-empty: single-read chunked body with zero trailers AND spoofed internal header
+  //    - /large-empty: >64 KiB single-read chunked body with zero trailers
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind single-read server");
+  let port = listener.local_addr().unwrap().port();
+  let accepts = Arc::new(AtomicUsize::new(0));
+  let accepts_s = Arc::clone(&accepts);
+  let large_body = vec![b'L'; 80 * 1024];
+  let large_wire = Arc::new({
+    let mut w = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n", large_body.len()).into_bytes();
+    w.extend_from_slice(&large_body);
+    w.extend_from_slice(b"\r\n0\r\n\r\n");
+    w
+  });
+  let large_wire_s = Arc::clone(&large_wire);
+  let srv = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else { break };
+      accepts_s.fetch_add(1, Ordering::Relaxed);
+      let lw = Arc::clone(&large_wire_s);
+      tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = sock.read(&mut buf).await {
+          if n == 0 {
+            break;
+          }
+          let req = String::from_utf8_lossy(&buf[..n]);
+          let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+          let res = if path.starts_with("/empty-tr/") {
+            sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n").await
+          } else if path.starts_with("/inline-tr/") {
+            let idx = path.rsplit('/').next().unwrap_or("0");
+            let wire = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\ninline\r\n0\r\nX-Inline-Idx: {idx}\r\n\r\n");
+            sock.write_all(wire.as_bytes()).await
+          } else if path.starts_with("/spoof-empty/") {
+            sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Cordis-Internal-Trailer-Id: 00000000000000000000000000000001\r\n\r\n5\r\nspoof\r\n0\r\n\r\n").await
+          } else if path == "/large-empty" {
+            sock.write_all(&lw).await
+          } else {
+            break;
+          };
+          if res.is_err() {
+            break;
+          }
+        }
+      });
+    }
+  });
+
+  // Concurrent victim streaming server to verify spoofed single-read chunked response cannot steal victim trailers.
+  let victim_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind victim");
+  let victim_port = victim_listener.local_addr().unwrap().port();
+  let victim_ready = Arc::new(Notify::new());
+  let victim_release = Arc::new(Notify::new());
+  let vr = Arc::clone(&victim_ready);
+  let vrel = Arc::clone(&victim_release);
+  let victim_srv = tokio::spawn(async move {
+    let (mut sock, _) = victim_listener.accept().await.expect("accept victim");
+    let _ = read_h1_request_with_trailers(&mut sock).await;
+    sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nvictim\r\n").await.unwrap();
+    sock.flush().await.unwrap();
+    vr.notify_one();
+    vrel.notified().await;
+    sock.write_all(b"0\r\nX-Victim-Tag: safe\r\n\r\n").await.unwrap();
+  });
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let (_ctx, http) = crate::common::http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
+
+  // Start concurrent victim on the same single worker.
+  let victim_resp = http.get(format!("http://127.0.0.1:{victim_port}/victim")).send().await.expect("victim head");
+  victim_ready.notified().await;
+  let victim_tr_fut = victim_resp.take_trailers_receiver().expect("victim trailers receiver");
+
+  // 1a. Single-read empty-trailer fast path: both with and without take_trailers_receiver().
+  for i in 0..8usize {
+    let resp = http.get(format!("http://127.0.0.1:{port}/empty-tr/{i}")).send().await.expect("empty-tr");
+    assert!(resp.headers.get("x-cordis-internal-trailer-id").is_none());
+    if i % 2 == 0 {
+      let tr_fut = resp.take_trailers_receiver().expect("clean chunked response exposes trailers receiver");
+      assert_eq!(resp.text().await.unwrap(), "hello");
+      assert!(tr_fut.await.expect("empty trailers ok").is_none());
+    } else {
+      assert_eq!(resp.text().await.unwrap(), "hello");
+    }
+  }
+
+  // 1b. Single-read non-empty inline trailers + repeated slab slot reuse.
+  for i in 0..32usize {
+    let resp = http.get(format!("http://127.0.0.1:{port}/inline-tr/{i}")).send().await.expect("inline-tr");
+    assert!(resp.headers.get("x-cordis-internal-trailer-id").is_none());
+    if i % 4 == 3 {
+      // Drop without reading trailers to verify slab reclamation.
+      assert_eq!(resp.text().await.unwrap(), "inline");
+    } else {
+      let tr_fut = resp.take_trailers_receiver().expect("inline trailers receiver");
+      assert_eq!(resp.text().await.unwrap(), "inline");
+      let tr = tr_fut.await.expect("inline trailers ok").expect("inline trailers some");
+      assert_eq!(tr.get("x-inline-idx"), Some(i.to_string().as_str()));
+    }
+  }
+
+  // 1c. Spoofed internal header on single-read empty-trailer chunked response.
+  let spoof_resp = http.get(format!("http://127.0.0.1:{port}/spoof-empty/1")).send().await.expect("spoof-empty");
+  assert!(spoof_resp.headers.get("x-cordis-internal-trailer-id").is_none(), "spoofed header must be stripped");
+  let spoof_tr = spoof_resp.take_trailers_receiver().expect("spoof chunked exposes trailers receiver");
+  assert_eq!(spoof_resp.text().await.unwrap(), "spoof");
+  assert!(spoof_tr.await.expect("spoof trailers ok").is_none(), "spoofed single-read chunked response must not steal victim trailers");
+
+  // 1d. Large (>64 KiB) single-read empty-trailer chunked response.
+  let large_resp = http.get(format!("http://127.0.0.1:{port}/large-empty")).send().await.expect("large-empty");
+  let large_tr = large_resp.take_trailers_receiver().expect("large chunked exposes trailers receiver");
+  assert_eq!(large_resp.bytes().await.unwrap().len(), 80 * 1024);
+  assert!(large_tr.await.expect("large trailers ok").is_none());
+
+  assert_eq!(accepts.load(Ordering::Relaxed), 1, "all keep-alive single-read chunked requests should reuse one connection");
+
+  // Release victim and confirm intact trailers and zero leaked slab slots.
+  victim_release.notify_one();
+  assert_eq!(victim_resp.text().await.unwrap(), "victim");
+  let victim_tr = victim_tr_fut.await.expect("victim trailers ok").expect("victim trailers some");
+  assert_eq!(victim_tr.get("x-victim-tag"), Some("safe"));
+  assert_eq!(transport.pending_trailers_len(), 0, "all slab slots must be reclaimed");
+
+  victim_srv.await.unwrap();
+  srv.abort();
+}

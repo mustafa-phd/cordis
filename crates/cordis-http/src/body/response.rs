@@ -25,9 +25,16 @@ enum BodyInner {
   ReadyStream(BoxByteStream),
 }
 
+pub(crate) enum TrailersSlot {
+  None,
+  #[cfg(not(target_arch = "wasm32"))]
+  Ready(Option<HttpHeaders>),
+  Pending(TrailersFuture),
+}
+
 struct ResponseBodyInner {
   slot: Option<BodyInner>,
-  trailers: Option<Box<TrailersFuture>>,
+  trailers: TrailersSlot,
 }
 
 struct ResponseBodyState {
@@ -109,12 +116,36 @@ impl ResponseBody {
 
   pub fn set_trailers(&self, trailers: TrailersFuture) {
     if let Ok(mut g) = self.state.inner.lock() {
-      g.trailers = Some(Box::new(trailers));
+      g.trailers = TrailersSlot::Pending(trailers);
+    }
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn set_ready_trailers(&self, trailers: Option<HttpHeaders>) {
+    if let Ok(mut g) = self.state.inner.lock() {
+      g.trailers = TrailersSlot::Ready(trailers);
+    }
+  }
+
+  #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+  pub(crate) fn take_trailers_slot(&self) -> TrailersSlot {
+    self.state.inner.lock().ok().map_or(TrailersSlot::None, |mut g| std::mem::replace(&mut g.trailers, TrailersSlot::None))
+  }
+
+  #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+  pub(crate) fn set_trailers_slot(&self, slot: TrailersSlot) {
+    if let Ok(mut g) = self.state.inner.lock() {
+      g.trailers = slot;
     }
   }
 
   pub fn take_trailers_receiver(&self) -> Option<TrailersFuture> {
-    self.state.inner.lock().ok().and_then(|mut g| g.trailers.take().map(|b| *b))
+    self.state.inner.lock().ok().and_then(|mut g| match std::mem::replace(&mut g.trailers, TrailersSlot::None) {
+      TrailersSlot::None => None,
+      #[cfg(not(target_arch = "wasm32"))]
+      TrailersSlot::Ready(headers) => Some(super::ready_trailers(headers)),
+      TrailersSlot::Pending(fut) => Some(fut),
+    })
   }
 
   pub fn cancel(&self) {
@@ -137,7 +168,7 @@ impl ResponseBody {
   fn wrap(inner: BodyInner) -> Self {
     #[cfg(not(target_arch = "wasm32"))]
     let is_streaming = matches!(inner, BodyInner::Stream(_) | BodyInner::ReadyStream(_));
-    let state = Arc::new(ResponseBodyState { inner: Mutex::new(ResponseBodyInner { slot: Some(inner), trailers: None }), cancelled: AtomicBool::new(false) });
+    let state = Arc::new(ResponseBodyState { inner: Mutex::new(ResponseBodyInner { slot: Some(inner), trailers: TrailersSlot::None }), cancelled: AtomicBool::new(false) });
     #[cfg(not(target_arch = "wasm32"))]
     return Self { state, max_body_bytes: None, max_body_is_default: false, declared_len: None, is_streaming };
     #[cfg(target_arch = "wasm32")]
