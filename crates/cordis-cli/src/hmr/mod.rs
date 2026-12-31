@@ -126,8 +126,15 @@ impl ReloadEvent {
   }
 }
 #[cfg(feature = "template")]
-type TemplateCacheSnapshot =
-  (usize, Arc<std::sync::RwLock<cordis_template::TemplateCache>>, Option<Arc<cordis_template::TemplateService>>, Option<Arc<Path>>, Option<Arc<Path>>, Option<Arc<Path>>, Arc<HashSet<PathBuf>>);
+struct TemplateCacheSnapshot {
+  key: usize,
+  cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,
+  service: Option<Arc<cordis_template::TemplateService>>,
+  root_dir: Option<Arc<Path>>,
+  norm_root_dir: Option<Arc<Path>>,
+  canon_root: Option<Arc<Path>>,
+  known_paths: Arc<HashSet<PathBuf>>,
+}
 #[cfg(feature = "template")]
 struct TrackedTemplateCache {
   cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,

@@ -46,7 +46,7 @@ fn scaf(cwd: &Path, args: CreateArgs) -> i32 {
 }
 fn scaf_rdr(cwd: &Path, args: CreateArgs, input: &[u8]) -> (i32, u64) {
   let mut cur = Cursor::new(input.to_vec());
-  (run_scaffold_with_args_reader(ScaffoldOptions::default(), args, cwd, &mut cur), cur.position())
+  (run_scaffold_with_args_reader(&ScaffoldOptions::default(), &args, cwd, &mut cur), cur.position())
 }
 fn scaf_yes(cwd: &Path, project: &str, tpl: &str) -> i32 {
   scaf_rdr(cwd, CreateArgs { project: Some(project.into()), template: Some(tpl.into()), yes: true, ..Default::default() }, b"").0
@@ -1412,8 +1412,8 @@ fn rust_app_scaffold_disables_postcard_default_features_and_cli_formats_errors_a
   let mut rdr = Cursor::new(Vec::<u8>::new());
   assert_eq!(
     run_scaffold_with_args_reader(
-      ScaffoldOptions::default(),
-      CreateArgs { project: Some("app-demo".into()), template: Some("rust-app".into()), yes: true, ..Default::default() },
+      &ScaffoldOptions::default(),
+      &CreateArgs { project: Some("app-demo".into()), template: Some("rust-app".into()), yes: true, ..Default::default() },
       dir.path(),
       &mut rdr
     ),
@@ -2309,7 +2309,7 @@ fn cordis_add_scaffolds_plugins_preserves_comments_and_handles_edge_cases() {
   let initial_cfg = rd(&cfg_path);
   assert!(initial_cfg.contains("# Cordis configuration for my-app") && initial_cfg.contains("[]"));
 
-  let run_add = |cwd: &Path, args: AddArgs| -> i32 { run_add_with_args_reader(ScaffoldOptions::default(), args, cwd, &mut std::io::Cursor::new("")) };
+  let run_add = |cwd: &Path, args: AddArgs| -> i32 { run_add_with_args_reader(&ScaffoldOptions::default(), &args, cwd, &mut std::io::Cursor::new("")) };
 
   // Dry-run leaves disk untouched.
   assert_eq!(run_add(&app, AddArgs { name: Some("preview".into()), template: Some("wasm-plugin".into()), yes: true, dry_run: true, ..Default::default() }), 0);

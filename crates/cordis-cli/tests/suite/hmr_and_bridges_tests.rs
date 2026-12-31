@@ -2870,34 +2870,28 @@ async fn template_hmr_rescan_and_dir_recovery_preserve_canonical_absolute_keys_w
 }
 
 #[cfg(all(feature = "hmr", feature = "template"))]
-struct FailOnceWatchFs {
-  calls: std::sync::atomic::AtomicUsize,
-  watchers: std::sync::Mutex<Vec<Arc<cordis_fs::Watcher>>>,
-  error_message: &'static str,
+struct FailOnceWatchFixture {
+  provider: Arc<dyn FsProvider>,
+  calls: Arc<std::sync::atomic::AtomicUsize>,
+  watchers: Arc<std::sync::Mutex<Vec<Arc<cordis_fs::Watcher>>>>,
 }
 
 #[cfg(all(feature = "hmr", feature = "template"))]
-impl FailOnceWatchFs {
-  fn new(error_message: &'static str) -> Arc<Self> {
-    Arc::new(Self { calls: std::sync::atomic::AtomicUsize::new(0), watchers: std::sync::Mutex::new(Vec::new()), error_message })
-  }
-}
-
-#[cfg(all(feature = "hmr", feature = "template"))]
-impl FsProvider for FailOnceWatchFs {
-  fn supported_ops(&self) -> cordis_fs::SupportedOps {
-    cordis_fs::SupportedOps { watch: true, ..Default::default() }
-  }
-  fn watch(&self, w: Arc<cordis_fs::Watcher>) -> cordis_fs::FsResult<cordis_fs::WatchDisposer> {
-    let n = self.calls.fetch_add(1, Ordering::SeqCst);
-    self.watchers.lock().unwrap().push(Arc::clone(&w));
+fn fail_once_watch_fs(error_message: &'static str) -> FailOnceWatchFixture {
+  let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let watchers = Arc::new(std::sync::Mutex::new(Vec::new()));
+  let (calls_c, watchers_c) = (Arc::clone(&calls), Arc::clone(&watchers));
+  let provider: Arc<dyn FsProvider> = Arc::new(crate::common::HookFsProvider::watch_only(move |w| {
+    let n = calls_c.fetch_add(1, Ordering::SeqCst);
+    watchers_c.lock().unwrap().push(Arc::clone(w));
     if n == 0 {
-      w.emit_error(cordis_fs::FsError::new(cordis_fs::FsErrorCode::Unknown, Some(w.url().clone()), self.error_message));
+      w.emit_error(cordis_fs::FsError::new(cordis_fs::FsErrorCode::Unknown, Some(w.url().clone()), error_message));
     } else {
       w.emit_ready();
     }
     Ok(Box::new(|| {}))
-  }
+  }));
+  FailOnceWatchFixture { provider, calls, watchers }
 }
 
 #[cfg(all(feature = "hmr", feature = "template"))]
@@ -2908,9 +2902,9 @@ async fn watch_dir_async_failure_leaves_no_stale_state_and_allows_retry() {
 
   // 1. Failed watch_dir_async leaves active_watchers empty, disposes the failed watcher,
   //    attaches zero template watchers, and allows a direct retry on the same directory.
-  let provider = FailOnceWatchFs::new("simulated startup failure");
+  let FailOnceWatchFixture { provider, watchers, .. } = fail_once_watch_fs("simulated startup failure");
   let fs = Fs::new();
-  let _mount = fs.mount("file:", Arc::clone(&provider) as Arc<dyn FsProvider>).unwrap();
+  let _mount = fs.mount("file:", provider).unwrap();
 
   let ctx = Context::new();
   let tpl_svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
@@ -2924,7 +2918,7 @@ async fn watch_dir_async_failure_leaves_no_stale_state_and_allows_retry() {
   assert!(matches!(err, HmrError::Fs(_)), "expected HmrError::Fs, got {err:?}");
   assert!(hmr.active_watchers().is_empty(), "failed watch_dir_async must not register stale watcher");
   {
-    let ws = provider.watchers.lock().unwrap();
+    let ws = watchers.lock().unwrap();
     assert_eq!(ws.len(), 1);
     assert!(ws[0].is_closed(), "failed watcher must be disposed");
   }
@@ -2937,9 +2931,9 @@ async fn watch_dir_async_failure_leaves_no_stale_state_and_allows_retry() {
 
   // 2. Failed watch_dir_async keeps is_dir_watched false and leaves watch_fs unset so
   //    ensure_template_root_watched falls back to LocalFs without reusing the failed provider.
-  let provider2 = FailOnceWatchFs::new("simulated startup failure");
+  let FailOnceWatchFixture { provider: provider2, calls: calls2, .. } = fail_once_watch_fs("simulated startup failure");
   let fs2 = Fs::new();
-  let _mount2 = fs2.mount("file:", Arc::clone(&provider2) as Arc<dyn FsProvider>).unwrap();
+  let _mount2 = fs2.mount("file:", provider2).unwrap();
   let hmr2 = WasmHmr::with_defaults(Context::new(), test_loader());
 
   let Err(watch_err) = hmr2.watch_dir_async(&fs2, url.clone()).await else { panic!("expected simulated startup failure") };
@@ -2954,7 +2948,7 @@ async fn watch_dir_async_failure_leaves_no_stale_state_and_allows_retry() {
   let ready = hmr2.wait_watchers_ready().await;
   assert_eq!(ready.len(), 1, "ensure_template_root_watched must not be blocked by failed watch_dir_async");
   assert_eq!(hmr2.active_watchers().len(), 1, "ensure_template_root_watched must not be blocked by failed watch_dir_async");
-  assert_eq!(provider2.calls.load(Ordering::SeqCst), 1, "failed watch_dir_async must not persist failing watch_fs");
+  assert_eq!(calls2.load(Ordering::SeqCst), 1, "failed watch_dir_async must not persist failing watch_fs");
   hmr2.dispose();
 
   // 3. Failed watch_dir_async on a parent dir does not block retrying on a subdirectory
@@ -2962,9 +2956,9 @@ async fn watch_dir_async_failure_leaves_no_stale_state_and_allows_retry() {
   let sub_dir = dir.create_dir("sub");
   let css_path = sub_dir.join("retry.css");
   wr(&css_path, "body { color: black; }");
-  let provider3 = FailOnceWatchFs::new("simulated startup failure");
+  let FailOnceWatchFixture { provider: provider3, .. } = fail_once_watch_fs("simulated startup failure");
   let fail_fs = Fs::new();
-  let _fail_mount = fail_fs.mount("file:", Arc::clone(&provider3) as Arc<dyn FsProvider>).unwrap();
+  let _fail_mount = fail_fs.mount("file:", provider3).unwrap();
   let hmr3 = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
 
   assert!(matches!(hmr3.watch_dir_async(&fail_fs, url).await, Err(HmrError::Fs(_))));
@@ -2982,39 +2976,31 @@ async fn watch_dir_async_failure_leaves_no_stale_state_and_allows_retry() {
 #[cfg(feature = "hmr")]
 #[tokio::test]
 async fn watch_dir_async_cancellation_disposes_pending_watcher() {
-  use cordis_fs::{FsResult, SupportedOps, WatchDisposer, Watcher};
+  use cordis_fs::Watcher;
   use std::future::Future;
   use std::sync::Mutex as StdMutex;
   use std::sync::atomic::{AtomicBool, Ordering};
   use std::task::Poll;
 
-  struct PendingWatchFs {
-    watch_called: AtomicBool,
-    watcher: StdMutex<Option<Arc<Watcher>>>,
-  }
-  impl FsProvider for PendingWatchFs {
-    fn supported_ops(&self) -> SupportedOps {
-      SupportedOps { watch: true, ..Default::default() }
-    }
-    fn watch(&self, w: Arc<Watcher>) -> FsResult<WatchDisposer> {
-      *self.watcher.lock().unwrap() = Some(w);
-      self.watch_called.store(true, Ordering::Release);
-      Ok(Box::new(|| {}))
-    }
-  }
-
   let dir = TestProject::new("hmr-watch-async-cancel");
   let url = Url::from_directory_path(dir.path()).unwrap();
-  let provider = Arc::new(PendingWatchFs { watch_called: AtomicBool::new(false), watcher: StdMutex::new(None) });
+  let watch_called = Arc::new(AtomicBool::new(false));
+  let watcher = Arc::new(StdMutex::new(None::<Arc<Watcher>>));
+  let (called_c, watcher_c) = (Arc::clone(&watch_called), Arc::clone(&watcher));
+  let provider: Arc<dyn FsProvider> = Arc::new(crate::common::HookFsProvider::watch_only(move |w| {
+    *watcher_c.lock().unwrap() = Some(Arc::clone(w));
+    called_c.store(true, Ordering::Release);
+    Ok(Box::new(|| {}))
+  }));
   let fs = Fs::new();
-  let _mount = fs.mount("file:", Arc::clone(&provider) as Arc<dyn FsProvider>).unwrap();
+  let _mount = fs.mount("file:", provider).unwrap();
 
   let hmr = WasmHmr::with_defaults(Context::new(), test_loader());
   {
     let watch_fut = hmr.watch_dir_async(&fs, url);
     tokio::pin!(watch_fut);
     std::future::poll_fn(|cx| {
-      let called_before_poll = provider.watch_called.load(Ordering::Acquire);
+      let called_before_poll = watch_called.load(Ordering::Acquire);
       match watch_fut.as_mut().poll(cx) {
         Poll::Ready(_) => panic!("watch_dir_async should stay pending until ready"),
         Poll::Pending if called_before_poll => Poll::Ready(()),
@@ -3025,7 +3011,7 @@ async fn watch_dir_async_cancellation_disposes_pending_watcher() {
     // Dropping `watch_fut` here cancels it while awaiting `wait_ready()`.
   }
 
-  let pending = provider.watcher.lock().unwrap().clone().expect("provider watch should have been invoked");
+  let pending = watcher.lock().unwrap().clone().expect("provider watch should have been invoked");
   assert!(pending.is_closed(), "dropping watch_dir_async future must dispose the pending watcher");
   #[cfg(feature = "template")]
   assert!(hmr.active_watchers().is_empty(), "cancelled watch_dir_async must not leave stale watcher state");
@@ -3075,9 +3061,9 @@ crate::common::mt_test!(wait_watchers_ready_awaits_local_fs_template_watchers_an
   hmr.dispose();
 
   // 2. Failed synchronous watcher is pruned and disposed by wait_watchers_ready so retry succeeds.
-  let provider = FailOnceWatchFs::new("simulated sync watch failure");
+  let FailOnceWatchFixture { provider, .. } = fail_once_watch_fs("simulated sync watch failure");
   let fs = Fs::new();
-  let _mount = fs.mount("file:", Arc::clone(&provider) as Arc<dyn FsProvider>).unwrap();
+  let _mount = fs.mount("file:", provider).unwrap();
   let hmr2 = WasmHmr::with_defaults(Context::new(), test_loader());
   let url = Url::from_directory_path(&root_dir).unwrap();
 

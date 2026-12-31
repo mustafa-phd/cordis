@@ -151,6 +151,10 @@ fn ensure_url_trailing_slash(url: &mut url::Url) {
     url.set_path(&format!("{}/", url.path()));
   }
 }
+#[cfg(all(any(feature = "builder", feature = "hmr"), not(target_arch = "wasm32")))]
+pub(crate) fn canonical_key_path(p: &std::path::Path) -> std::path::PathBuf {
+  cordis_fs::canonicalize_best_effort(p).unwrap_or_else(|| p.to_path_buf())
+}
 #[cfg(all(any(feature = "runtime", feature = "builder", feature = "hmr"), not(target_arch = "wasm32")))]
 async fn blocking<T: Send + 'static, E: Send + 'static>(f: impl FnOnce() -> Result<T, E> + Send + 'static, on_join: impl FnOnce(tokio::task::JoinError) -> E) -> Result<T, E> {
   tokio::task::spawn_blocking(f).await.map_err(on_join)?

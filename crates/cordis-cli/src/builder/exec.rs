@@ -149,7 +149,7 @@ pub fn format_build_summary_json(sum: &BuildSummary) -> BuildResult<String> {
 pub fn format_build_summary_json_compact(sum: &BuildSummary) -> BuildResult<String> {
   format_build_summary_json_impl(sum, false)
 }
-pub(crate) fn select_plugin_ids<'a>(specs: &[ResolvedPluginBuild], plugins: &'a [String], config_path: &str) -> BuildResult<HashSet<&'a str>> {
+fn select_plugin_ids<'a>(specs: &[ResolvedPluginBuild], plugins: &'a [String], config_path: &str) -> BuildResult<HashSet<&'a str>> {
   let available: HashSet<&str> = specs.iter().map(|s| s.id.as_str()).collect();
   let mut selected = HashSet::with_capacity(plugins.len());
   for raw in plugins {
@@ -220,7 +220,7 @@ pub async fn collect_build_trust_keys_for_options(opts: &BuildOptions, env: &Cli
   let (specs, key, cache) = prepare_filtered_builds_async(&opts.path, &opts.build, env, opts.env.env_prefix.as_deref(), &opts.config_overrides, &opts.plugins, None).await?;
   collect_build_trust_keys_async(key, specs, Arc::new(cache)).await
 }
-pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &HashSet<&str>, cfg: &WorkerConfig) -> BuildResult<()> {
+fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &HashSet<&str>, cfg: &WorkerConfig) -> BuildResult<()> {
   let unselected: Vec<_> = specs.iter().filter(|s| !selected.contains(s.id.as_str()) && s.output_path.is_file()).collect();
   let false = unselected.is_empty() else { return Ok(()) };
   let base_dir = cfg.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);

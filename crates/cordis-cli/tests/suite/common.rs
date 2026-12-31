@@ -694,4 +694,92 @@ pub(crate) async fn wait_dir_change_until(dir: &Path, timeout: std::time::Durati
   ok
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+type ReadHook = Box<dyn Fn(&url::Url, Option<&[u8]>) + Send + Sync>;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+type WatchHook = Box<dyn Fn(&Arc<cordis_fs::Watcher>, Option<&cordis_fs::LocalFs>) -> cordis_fs::FsResult<cordis_fs::WatchDisposer> + Send + Sync>;
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) struct HookFsProvider {
+  inner: Option<cordis_fs::LocalFs>,
+  on_read: Option<ReadHook>,
+  on_watch: Option<WatchHook>,
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+impl HookFsProvider {
+  pub(crate) fn local() -> Self {
+    Self { inner: Some(cordis_fs::LocalFs::new()), on_read: None, on_watch: None }
+  }
+  #[cfg(feature = "hmr")]
+  pub(crate) fn watch_only(f: impl Fn(&Arc<cordis_fs::Watcher>) -> cordis_fs::FsResult<cordis_fs::WatchDisposer> + Send + Sync + 'static) -> Self {
+    Self { inner: None, on_read: None, on_watch: Some(Box::new(move |w, _| f(w))) }
+  }
+  pub(crate) fn with_on_read(mut self, f: impl Fn(&url::Url, Option<&[u8]>) + Send + Sync + 'static) -> Self {
+    self.on_read = Some(Box::new(f));
+    self
+  }
+  pub(crate) fn with_on_watch(mut self, f: impl Fn(&Arc<cordis_fs::Watcher>, &cordis_fs::LocalFs) -> cordis_fs::FsResult<cordis_fs::WatchDisposer> + Send + Sync + 'static) -> Self {
+    self.on_watch = Some(Box::new(move |w, inner| match inner {
+      Some(local) => f(w, local),
+      None => Err(cordis_fs::FsError::new(cordis_fs::FsErrorCode::NotSupported, Some(w.url().clone()), "watch requires local provider")),
+    }));
+    self
+  }
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+impl cordis_fs::FsProvider for HookFsProvider {
+  fn capabilities(&self) -> cordis_fs::Capabilities {
+    self.inner.as_ref().map_or_else(Default::default, cordis_fs::FsProvider::capabilities)
+  }
+  fn supported_ops(&self) -> cordis_fs::SupportedOps {
+    self.inner.as_ref().map_or_else(|| cordis_fs::SupportedOps { watch: self.on_watch.is_some(), ..Default::default() }, cordis_fs::FsProvider::supported_ops)
+  }
+  fn read(&self, url: url::Url, opts: cordis_fs::ReadOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ReadResult>> {
+    if let Some(hook) = &self.on_read {
+      hook(&url, None);
+    }
+    match &self.inner {
+      Some(inner) => inner.read(url, opts, ctx),
+      None => Box::pin(std::future::ready(Err(cordis_fs::FsError::new(cordis_fs::FsErrorCode::NotSupported, Some(url), "read unsupported")))),
+    }
+  }
+  fn read_bytes(&self, url: url::Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<Vec<u8>>> {
+    let Some(inner) = &self.inner else {
+      return Box::pin(std::future::ready(Err(cordis_fs::FsError::new(cordis_fs::FsErrorCode::NotSupported, Some(url), "read_bytes unsupported"))));
+    };
+    let Some(hook) = &self.on_read else {
+      return inner.read_bytes(url, ctx);
+    };
+    let fut = inner.read_bytes(url.clone(), ctx);
+    Box::pin(async move {
+      let bytes = fut.await?;
+      hook(&url, Some(&bytes));
+      Ok(bytes)
+    })
+  }
+  fn stat(&self, url: url::Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::Stats>> {
+    match &self.inner {
+      Some(inner) => inner.stat(url, follow, ctx),
+      None => Box::pin(std::future::ready(Err(cordis_fs::FsError::new(cordis_fs::FsErrorCode::NotSupported, Some(url), "stat unsupported")))),
+    }
+  }
+  fn realpath(&self, url: url::Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::RealpathResult>> {
+    match &self.inner {
+      Some(inner) => inner.realpath(url, ctx),
+      None => Box::pin(std::future::ready(Err(cordis_fs::FsError::new(cordis_fs::FsErrorCode::NotSupported, Some(url), "realpath unsupported")))),
+    }
+  }
+  fn watch(&self, watcher: Arc<cordis_fs::Watcher>) -> cordis_fs::FsResult<cordis_fs::WatchDisposer> {
+    if let Some(hook) = &self.on_watch {
+      return hook(&watcher, self.inner.as_ref());
+    }
+    match &self.inner {
+      Some(inner) => inner.watch(watcher),
+      None => Err(cordis_fs::FsError::new(cordis_fs::FsErrorCode::NotSupported, Some(watcher.url().clone()), "watch unsupported")),
+    }
+  }
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) use wasm_helpers::*;
