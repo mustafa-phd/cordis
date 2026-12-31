@@ -274,25 +274,30 @@ where
       ExprInstr::Call(nspan, argc) => {
         let (name, n) = (prog.pool_str(nspan), argc as usize);
         let (entry, args_slice) = (hosts.get(name).ok_or_else(|| vm_err(VmErrorKind::UnknownHostFunction(name.to_owned()), sp))?, stack_pop_slice(stack, &mut top, n, sp)?);
+        let host_err = |m| vm_err(VmErrorKind::HostCallFailed(m), sp);
         let out = match entry {
-          HostEntry::Slice(func) if n == 0 => func(&[]).map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp)),
-          HostEntry::Slice(func) if n == 1 => {
-            func(std::slice::from_ref(std::mem::replace(&mut args_slice[0], FastVal::Null).into_cow_budgeted(budget, sp)?.as_ref())).map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp))
+          HostEntry::Slice(func) => match n {
+            0 => func(&[]),
+            1 => func(std::slice::from_ref(std::mem::replace(&mut args_slice[0], FastVal::Null).into_cow_budgeted(budget, sp)?.as_ref())),
+            _ => (budget.charge_alloc(n, sp)?, func(&drain_owned(args_slice, budget, sp)?)).1,
           }
-          HostEntry::Slice(func) => (budget.charge_alloc(n, sp)?, func(&drain_owned(args_slice, budget, sp)?).map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp))).1,
-          HostEntry::Ref(func) if n == 0 => func(&[]).map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp)),
-          HostEntry::Ref(func) if n <= 8 => {
-            let mut vals = [const { Cow::Borrowed(&NULL_VALUE) }; 8];
-            for (dst, item) in vals.iter_mut().zip(args_slice) {
-              *dst = std::mem::replace(item, FastVal::Null).into_cow_budgeted(budget, sp)?;
+          .map_err(host_err),
+          HostEntry::Ref(func) => match n {
+            0 => func(&[]),
+            1..=8 => {
+              let mut vals = [const { Cow::Borrowed(&NULL_VALUE) }; 8];
+              for (dst, item) in vals.iter_mut().zip(args_slice) {
+                *dst = std::mem::replace(item, FastVal::Null).into_cow_budgeted(budget, sp)?;
+              }
+              let refs: [&TemplateValue; 8] = std::array::from_fn(|i| vals[i].as_ref());
+              func(&refs[..n])
             }
-            let refs: [&TemplateValue; 8] = std::array::from_fn(|i| vals[i].as_ref());
-            func(&refs[..n]).map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp))
+            _ => {
+              let vals = (budget.charge_alloc(n, sp)?, args_slice.iter_mut().map(|item| std::mem::replace(item, FastVal::Null).into_cow_budgeted(budget, sp)).collect::<Result<Vec<_>, _>>()?).1;
+              func(&vals.iter().map(Cow::as_ref).collect::<Vec<_>>())
+            }
           }
-          HostEntry::Ref(func) => {
-            let vals = (budget.charge_alloc(n, sp)?, args_slice.iter_mut().map(|item| std::mem::replace(item, FastVal::Null).into_cow_budgeted(budget, sp)).collect::<Result<Vec<_>, _>>()?).1;
-            func(&vals.iter().map(Cow::as_ref).collect::<Vec<_>>()).map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp))
-          }
+          .map_err(host_err),
           HostEntry::Postcard { func, max_payload_bytes } => {
             let owned = if n == 0 { Vec::new() } else { (budget.charge_alloc(n, sp)?, drain_owned(args_slice, budget, sp)?).1 };
             call_postcard_host(func, &owned, *max_payload_bytes, budget, sp)

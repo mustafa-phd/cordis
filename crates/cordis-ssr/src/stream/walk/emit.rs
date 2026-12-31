@@ -132,6 +132,15 @@ pub(super) fn island_open_min_bytes(island: &Island, mod_url: Option<&str>) -> u
     .saturating_add(mod_url.map_or(0, |u| 19usize.saturating_add(u.len())))
 }
 #[inline(always)]
+pub(super) fn write_budgeted_attr(out: &mut String, name: &str, val: &str, prefix_len: usize, budget: &mut WalkBudget) -> bool {
+  let min_end = prefix_len.saturating_add(out.len()).saturating_add(name.len()).saturating_add(val.len()).saturating_add(4);
+  if min_end > budget.limit && !budget.check_bytes(min_end) {
+    return false;
+  }
+  write_attr(out, name, val);
+  prefix_len.saturating_add(out.len()) <= budget.limit || budget.check_bytes(prefix_len.saturating_add(out.len()))
+}
+#[inline(always)]
 pub(in crate::stream) fn write_one_elem_attr<const RESERVED: bool>(n: &str, v: &str, out: &mut String, prefix_len: usize, budget: &mut WalkBudget) -> bool {
   let val = match classify_attr(n) {
     AttrKind::Blocked => return true,
@@ -165,10 +174,5 @@ pub(in crate::stream) fn write_one_elem_attr<const RESERVED: bool>(n: &str, v: &
       return ok && budget.check_bytes(prefix_len.saturating_add(out.len()));
     }
   };
-  let min_end = prefix_len.saturating_add(out.len()).saturating_add(n.len()).saturating_add(val.len()).saturating_add(4);
-  if min_end > budget.limit && !budget.check_bytes(min_end) {
-    return false;
-  }
-  write_attr(out, n, val);
-  prefix_len.saturating_add(out.len()) <= budget.limit || budget.check_bytes(prefix_len.saturating_add(out.len()))
+  write_budgeted_attr(out, n, val, prefix_len, budget)
 }

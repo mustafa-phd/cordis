@@ -322,33 +322,27 @@ fn split_prelude_with_spans(state: &PostponedState, nonce: Option<&str>, max_byt
 
   let mut segs = Vec::with_capacity(state.ordered_spans.len() * 2 + 2);
   let mut cur = 0usize;
-  if let Some(n) = active_nonce {
-    let mut nonce_idx = 0usize;
-    for &(start, end, id) in &state.ordered_spans {
-      if start > cur {
-        segs.push(Seg::Html(splice_slice_nonces(&state.prelude, cur, start, &state.nonce_offsets, &mut nonce_idx, Some(n), 0)));
-      }
+  let mut nonce_idx = 0usize;
+  let push_html = |segs: &mut Vec<Seg>, from: usize, to: usize, nonce_idx: &mut usize| {
+    if to > from {
+      let html = match active_nonce {
+        Some(n) => splice_slice_nonces(&state.prelude, from, to, &state.nonce_offsets, nonce_idx, Some(n), 0),
+        None => state.prelude[from..to].to_owned(),
+      };
+      segs.push(Seg::Html(html));
+    }
+  };
+  for &(start, end, id) in &state.ordered_spans {
+    push_html(&mut segs, cur, start, &mut nonce_idx);
+    if active_nonce.is_some() {
       while nonce_idx < state.nonce_offsets.len() && state.nonce_offsets[nonce_idx] < end {
         nonce_idx += 1;
       }
-      segs.push(Seg::Slot(id));
-      cur = end;
     }
-    if cur < state.prelude.len() {
-      segs.push(Seg::Html(splice_slice_nonces(&state.prelude, cur, state.prelude.len(), &state.nonce_offsets, &mut nonce_idx, Some(n), 0)));
-    }
-  } else {
-    for &(start, end, id) in &state.ordered_spans {
-      if start > cur {
-        segs.push(Seg::Html(state.prelude[cur..start].to_owned()));
-      }
-      segs.push(Seg::Slot(id));
-      cur = end;
-    }
-    if cur < state.prelude.len() {
-      segs.push(Seg::Html(state.prelude[cur..].to_owned()));
-    }
+    segs.push(Seg::Slot(id));
+    cur = end;
   }
+  push_html(&mut segs, cur, state.prelude.len(), &mut nonce_idx);
   if let Some(t) = state.tail.as_deref().filter(|t| !t.is_empty()) {
     segs.push(Seg::Html(t.to_owned()));
   }
@@ -444,7 +438,7 @@ impl StreamEngine {
 
 pub fn resume(state: &PostponedState, slots: PostponedSlots, opts: RenderOptions) -> HtmlStream {
   let (to, cbs) = (make_to(&opts), opts.clone());
-  stream_from_engine(StreamEngine::try_from_postponed(state, slots, opts, to), (&cbs,))
+  stream_from_engine(StreamEngine::try_from_postponed(state, slots, opts, to), &cbs)
 }
 
 pub fn prepare_resume(state: &PostponedState, slots: PostponedSlots, opts: RenderOptions) -> Result<PreparedStream, SsrError> {

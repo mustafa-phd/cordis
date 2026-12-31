@@ -1,7 +1,7 @@
 use super::{
-  check_max_bytes, island_runtime_len,
+  check_max_bytes, runtime_len,
   walk::{HeadShell, WalkBudget, write_one_elem_attr},
-  write_island_runtime_body,
+  write_runtime_body,
 };
 use crate::{
   error::SsrError,
@@ -33,7 +33,7 @@ pub(super) fn tail_scripts_extra(has_island: bool, bootstrap: Option<&RenderOpti
       + o.bootstrap_scripts.iter().map(|s| s.len() + nl + 30).sum::<usize>()
       + o.bootstrap_modules.iter().map(|s| s.len() + nl + 44).sum::<usize>()
   });
-  usize::from(has_island) * (island_runtime_len(true) + 17 + nl) + boot
+  usize::from(has_island) * (runtime_len(true, true) + 17 + nl) + boot
 }
 pub(super) fn write_bootstrap_scripts(out: &mut String, nonce: Option<&str>, opts: &RenderOptions) {
   if let Some(code) = non_empty_str(opts.bootstrap_script_content.as_deref()) {
@@ -325,7 +325,7 @@ pub(super) fn maybe_append_tail_scripts(
   }
   if has_island {
     write_script(html, nonce, &[">"]);
-    write_island_runtime_body(html, include_defer);
+    write_runtime_body(html, true, include_defer);
     html.push_str("</script>");
   }
   if let Some(o) = bootstrap {
