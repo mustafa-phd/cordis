@@ -1710,6 +1710,39 @@ async fn isolated_provide_releases_base_realm_reservation_on_commit() {
 }
 
 #[tokio::test]
+async fn sync_isolated_provide_releases_base_realm_reservation_on_commit() {
+  let root = Context::new();
+  let iso_realm = RealmId::new();
+  let iso_fiber = root
+    .use_component(
+      Component::new(move |ctx| {
+        let iso = ctx.isolate::<RegSvc>(Some(iso_realm));
+        iso.provide(Arc::new(RegSvc { val: 11, dropped: None }))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("IsoProvider")
+      .with_provide([RegSvc::NAME]),
+    )
+    .unwrap();
+  iso_fiber.await_active().await.unwrap();
+
+  let base_fiber = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(RegSvc { val: 22, dropped: None }))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("BaseProvider")
+      .with_provide([RegSvc::NAME]),
+    )
+    .unwrap();
+  base_fiber.await_active().await.unwrap();
+
+  assert_eq!(root.service::<RegSvc>().unwrap().val, 22);
+  assert_eq!(root.isolate::<RegSvc>(Some(iso_realm)).service::<RegSvc>().unwrap().val, 11);
+}
+
+#[tokio::test]
 async fn replace_runtime_releases_pending_service_reservations() {
   struct ReplaceReservedSvc(u64);
   cordis_core::impl_service!(ReplaceReservedSvc => "reg.replace.reserved");
