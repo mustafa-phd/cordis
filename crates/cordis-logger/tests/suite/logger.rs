@@ -28,7 +28,7 @@ use cordis_logger::{
 use crate::common::has_worker_thread;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::common::{CountingExporter, NoopExporter, PtrObserver, block_cfg, read_lines};
-use crate::common::{RecordingExporter, base_wire_map, make_msg, msg_full, rec, service_clean};
+use crate::common::{RecordingExporter, base_wire_map, make_msg, msg_full, rec, service_clean, value_depth};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::common_temp_dir::TempDir;
 
@@ -4359,14 +4359,6 @@ fn named_spans_format_pretty_json_postcard_and_sanitization() {
 
 #[test]
 fn named_spans_enforce_bounds_and_share_parent_chain_without_cloning() {
-  fn value_depth(v: &LogValue) -> usize {
-    match v {
-      LogValue::Array(items) => 1 + items.iter().map(value_depth).max().unwrap_or(0),
-      LogValue::Object(map) => 1 + map.values().map(value_depth).max().unwrap_or(0),
-      _ => 0,
-    }
-  }
-
   // 1. UTF-8-safe span name capping across all named constructors.
   let long_utf8_name = format!("{}日", "a".repeat(MAX_SPAN_NAME_BYTES - 1));
   assert!(long_utf8_name.len() > MAX_SPAN_NAME_BYTES);
@@ -4842,13 +4834,6 @@ fn float_formatting_edge_cases_without_serde_json() {
 
 #[test]
 fn ingress_clamping_bounds_spans_child_bindings_overlays_and_args() {
-  fn value_depth(v: &LogValue) -> usize {
-    match v {
-      LogValue::Array(items) => 1 + items.iter().map(value_depth).max().unwrap_or(0),
-      LogValue::Object(map) => 1 + map.values().map(value_depth).max().unwrap_or(0),
-      _ => 0,
-    }
-  }
   fn sum_str_bytes(v: &LogValue) -> usize {
     match v {
       LogValue::String(s) => s.len(),
