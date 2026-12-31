@@ -215,10 +215,10 @@ describe('fiber-scoped provision', () => {
     expect(() => registry.replace(old, invalid)).toThrow(TypeError)
     const owner = root.use(old)
     await owner
+    const runtime = owner.runtime
     expect(() => registry.replace(old, invalid)).toThrow(TypeError)
     expect(() => owner.setInject(['foo'])).toThrow(TypeError)
-    expect(owner.component).toBe(old)
-    expect(registry.get(old)?.has(owner)).toBe(true)
+    expect(registry.get(old)).toBe(runtime)
     expect(registry.has(invalid)).toBe(false)
     expect(owner.inject).toEqual({})
     expect(owner.state).toBe(FiberState.ACTIVE)
@@ -235,8 +235,7 @@ describe('fiber-scoped provision', () => {
     expect(() => root.use(invalid)).toThrow(TypeError)
     expect(() => registry.replace(old, invalid)).toThrow(TypeError)
     expect(registry.has(invalid)).toBe(false)
-    expect(owner.component).toBe(old)
-    expect(registry.get(old)?.has(owner)).toBe(true)
+    expect(registry.get(old)).toBe(owner.runtime)
     expect(owner.provide).toEqual(['foo'])
     expect(() => owner.setInject(['fiber'])).toThrow(TypeError)
     expect(owner.inject).toEqual({})
