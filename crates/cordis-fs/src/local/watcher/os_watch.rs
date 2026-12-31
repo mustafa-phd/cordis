@@ -466,7 +466,7 @@ impl OsWatchTable {
             continue;
           }
           let child = entry.path();
-          if !self.watches.get(&child).is_some_and(|rc| rc.recursive > 0) {
+          if !self.watches.get(&child).is_some_and(|rc| rc.recursive > 0) || !self.os_dirs.contains_key(&child) {
             self.pending_watch.push_back(child);
           }
         }
@@ -670,14 +670,23 @@ impl OsWatchTable {
     let _ = ev;
   }
 
+  #[cfg(target_os = "linux")]
+  fn ensure_linux_tree_watch(&mut self, root: &Path, covered: bool) -> notify::Result<()> {
+    if !covered || !self.os_dirs.contains_key(root) || self.pending_watch.iter().any(|p| root.starts_with(p) || p.starts_with(root)) {
+      self.watch_tree_linux(root)?;
+      self.pending_watch.retain(|p| !p.starts_with(root));
+    }
+    Ok(())
+  }
+
   pub(super) fn add(&mut self, root: &Path, recursive: bool) -> notify::Result<()> {
     let covered = self.trie.has_recursive_ancestor(root);
     if let Some(needs_upgrade) = self.watches.get(root).map(|rc| recursive && rc.recursive == 0) {
       if needs_upgrade {
+        #[cfg(target_os = "linux")]
+        self.ensure_linux_tree_watch(root, covered)?;
+        #[cfg(not(target_os = "linux"))]
         if !covered {
-          #[cfg(target_os = "linux")]
-          self.watch_tree_linux(root)?;
-          #[cfg(not(target_os = "linux"))]
           self.nw.watch(root, RecursiveMode::Recursive)?;
         }
         self.trie.set_recursive(root, true);
@@ -692,14 +701,10 @@ impl OsWatchTable {
       return Ok(());
     }
     #[cfg(target_os = "linux")]
-    {
-      if recursive {
-        if !covered {
-          self.watch_tree_linux(root)?;
-        }
-      } else {
-        self.watch_single_linux(root)?;
-      }
+    if recursive {
+      self.ensure_linux_tree_watch(root, covered)?;
+    } else {
+      self.watch_single_linux(root)?;
     }
     #[cfg(not(target_os = "linux"))]
     if !covered {
