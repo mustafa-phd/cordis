@@ -266,15 +266,80 @@ pub mod tracing {
     pub const fn to_unix_nanos(self) -> u64 {
       self.seconds.saturating_mul(1_000_000_000).saturating_add(self.nanoseconds as u64)
     }
+    /// Reads the current wall-clock timestamp (`wasi:clocks/wall-clock@0.2.0::now` on `wasm32`).
+    pub fn now() -> Self {
+      wall_clock_now()
+    }
+  }
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  fn wall_clock_now() -> Datetime {
+    let dt = super::wit::wasi::clocks::wall_clock::now();
+    Datetime { seconds: dt.seconds, nanoseconds: dt.nanoseconds }
+  }
+  #[cfg(all(not(all(target_arch = "wasm32", feature = "wasi-cloud")), feature = "std"))]
+  fn wall_clock_now() -> Datetime {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or_else(|_| Datetime::default(), |d| Datetime::new(d.as_secs(), d.subsec_nanos()))
+  }
+  #[cfg(all(not(all(target_arch = "wasm32", feature = "wasi-cloud")), not(feature = "std")))]
+  fn wall_clock_now() -> Datetime {
+    Datetime::default()
+  }
+  fn encode_json_string(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(s.len().saturating_add(2));
+    out.push('"');
+    for ch in s.chars() {
+      match ch {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\x08' => out.push_str("\\b"),
+        '\x0c' => out.push_str("\\f"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        c if (c as u32) < 0x20 => {
+          let b = c as u8;
+          out.push_str("\\u00");
+          out.push(HEX[(b >> 4) as usize] as char);
+          out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        c => out.push(c),
+      }
+    }
+    out.push('"');
+    out
   }
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub struct KeyValue {
     pub key: String,
+    /// Value serialized as a JSON string per `wasi:otel/types@0.2.0-rc.2`.
     pub value: String,
   }
   impl KeyValue {
-    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
-      Self { key: key.into(), value: value.into() }
+    /// Creates a string attribute with `value` JSON-encoded per `wasi:otel/types@0.2.0-rc.2`.
+    pub fn new(key: impl Into<String>, value: impl AsRef<str>) -> Self {
+      Self { key: key.into(), value: encode_json_string(value.as_ref()) }
+    }
+    /// Creates an attribute from a pre-encoded JSON value string.
+    pub fn from_json(key: impl Into<String>, raw_json: impl Into<String>) -> Self {
+      Self { key: key.into(), value: raw_json.into() }
+    }
+    /// Creates a JSON boolean attribute.
+    pub fn bool(key: impl Into<String>, value: bool) -> Self {
+      Self { key: key.into(), value: String::from(if value { "true" } else { "false" }) }
+    }
+    /// Creates a JSON integer attribute.
+    pub fn i64(key: impl Into<String>, value: i64) -> Self {
+      Self { key: key.into(), value: value.to_string() }
+    }
+    /// Creates a JSON number attribute (non-finite floats encode as `"null"`).
+    pub fn f64(key: impl Into<String>, value: f64) -> Self {
+      Self { key: key.into(), value: if value.is_finite() { value.to_string() } else { String::from("null") } }
+    }
+    /// Serializes any `Serialize` value as a JSON attribute string.
+    #[cfg(feature = "json")]
+    pub fn typed<T: Serialize + ?Sized>(key: impl Into<String>, value: &T) -> Result<Self, serde_json::Error> {
+      Ok(Self { key: key.into(), value: serde_json::to_string(value)? })
     }
   }
   #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -297,9 +362,12 @@ pub mod tracing {
     pub is_remote: bool,
     pub trace_state: Vec<(String, String)>,
   }
+  fn is_valid_w3c_hex_id(raw: &str, expected_len: usize) -> bool {
+    raw.len() == expected_len && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && raw.bytes().any(|b| b != b'0')
+  }
   impl SpanContext {
     pub fn is_valid(&self) -> bool {
-      !self.trace_id.is_empty() && !self.span_id.is_empty() && self.trace_id.bytes().any(|b| b != b'0') && self.span_id.bytes().any(|b| b != b'0')
+      is_valid_w3c_hex_id(&self.trace_id, 32) && is_valid_w3c_hex_id(&self.span_id, 16)
     }
   }
   #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -344,8 +412,12 @@ pub mod tracing {
     pub fn new(name: impl Into<String>, time: Datetime) -> Self {
       Self { name: name.into(), time, attributes: Vec::new() }
     }
-    pub fn with_attribute(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+    pub fn with_attribute(mut self, key: impl Into<String>, value: impl AsRef<str>) -> Self {
       self.attributes.push(KeyValue::new(key, value));
+      self
+    }
+    pub fn with_attribute_kv(mut self, kv: KeyValue) -> Self {
+      self.attributes.push(kv);
       self
     }
   }
@@ -391,8 +463,12 @@ pub mod tracing {
       self.end_time = end_time;
       self
     }
-    pub fn with_attribute(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+    pub fn with_attribute(mut self, key: impl Into<String>, value: impl AsRef<str>) -> Self {
       self.attributes.push(KeyValue::new(key, value));
+      self
+    }
+    pub fn with_attribute_kv(mut self, kv: KeyValue) -> Self {
+      self.attributes.push(kv);
       self
     }
     pub fn with_event(mut self, event: SpanEvent) -> Self {
@@ -496,24 +572,33 @@ pub mod tracing {
   pub fn child_span(name: impl Into<String>, span_id: impl Into<String>) -> SpanData {
     let outer = outer_span_context();
     let ctx = SpanContext { trace_id: outer.trace_id, span_id: span_id.into(), sampled: outer.sampled, is_remote: false, trace_state: outer.trace_state };
-    SpanData::new(name, ctx).with_parent_span_id(outer.span_id)
+    SpanData::new(name, ctx).with_parent_span_id(outer.span_id).with_start_time(wall_clock_now())
   }
   /// RAII guard that emits [`on_start`] on creation and [`on_end`] when dropped or ended.
   #[derive(Debug)]
   pub struct SpanGuard {
     data: SpanData,
+    end_time_overridden: bool,
     ended: bool,
   }
   impl SpanGuard {
-    pub fn start(data: SpanData) -> Self {
+    pub fn start(mut data: SpanData) -> Self {
+      if data.start_time == Datetime::default() {
+        data.start_time = wall_clock_now();
+      }
+      let end_time_overridden = data.end_time != Datetime::default();
       on_start(&data.span_context);
-      Self { data, ended: false }
+      Self { data, end_time_overridden, ended: false }
     }
     pub fn data(&self) -> &SpanData {
       &self.data
     }
-    pub fn set_attribute(&mut self, key: impl Into<String>, value: impl Into<String>) -> &mut Self {
+    pub fn set_attribute(&mut self, key: impl Into<String>, value: impl AsRef<str>) -> &mut Self {
       self.data.attributes.push(KeyValue::new(key, value));
+      self
+    }
+    pub fn set_attribute_kv(&mut self, kv: KeyValue) -> &mut Self {
+      self.data.attributes.push(kv);
       self
     }
     pub fn add_event(&mut self, event: SpanEvent) -> &mut Self {
@@ -534,21 +619,26 @@ pub mod tracing {
     }
     pub fn set_end_time(&mut self, end_time: Datetime) -> &mut Self {
       self.data.end_time = end_time;
+      self.end_time_overridden = true;
       self
     }
-    pub fn end(mut self) {
+    fn finish(&mut self) {
       if !self.ended {
         self.ended = true;
+        if !self.end_time_overridden {
+          let now = wall_clock_now();
+          self.data.end_time = if now.to_unix_nanos() < self.data.start_time.to_unix_nanos() { self.data.start_time } else { now };
+        }
         on_end(&self.data);
       }
+    }
+    pub fn end(mut self) {
+      self.finish();
     }
   }
   impl Drop for SpanGuard {
     fn drop(&mut self) {
-      if !self.ended {
-        self.ended = true;
-        on_end(&self.data);
-      }
+      self.finish();
     }
   }
   pub fn start_child_span(name: impl Into<String>, span_id: impl Into<String>) -> SpanGuard {
