@@ -759,3 +759,158 @@ fn bench_serial_repeat_dispatch() {
     }
   }
 }
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-timer --test perf_bench bench_bursty_idle_transitions -- --ignored --nocapture --test-threads=1"]
+fn bench_bursty_idle_transitions() {
+  let timer = TimerService;
+
+  // 1. Single-thread zero-to-one-to-zero schedule+cancel cycles reaching true idle (no sentinel timer).
+  {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+      let root = Context::new();
+      const CYCLES: usize = 2_000;
+      const WARMUP: usize = 100;
+      for _ in 0..WARMUP {
+        let h = timer.after_in(&root, Duration::from_secs(60), async {});
+        black_box(h.id());
+        h.cancel();
+        tokio::task::yield_now().await;
+      }
+      let mut latencies_ns = Vec::with_capacity(CYCLES);
+      let wall_start = Instant::now();
+      for _ in 0..CYCLES {
+        let t0 = Instant::now();
+        let h = timer.after_in(&root, Duration::from_secs(60), async {});
+        black_box(h.id());
+        h.cancel();
+        tokio::task::yield_now().await;
+        latencies_ns.push(t0.elapsed().as_nanos() as u64);
+      }
+      let total = wall_start.elapsed();
+      latencies_ns.sort_unstable();
+      let p50 = latencies_ns[CYCLES / 2];
+      let p99 = latencies_ns[(CYCLES * 99) / 100];
+      let ops_s = CYCLES as f64 / total.as_secs_f64();
+      println!("{:<42} {:>10.0} ops/s  (p50={p50} ns, p99={p99} ns, N={CYCLES})", "bursty_idle_1T_zero_to_one_cancel", ops_s);
+      root.fiber().dispose().await.unwrap();
+    });
+  }
+
+  // 2. Multi-thread (4w) concurrent zero-to-one-to-zero cycles across threads (no sentinel timer).
+  {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    rt.block_on(async {
+      let root = Context::new();
+      const TASKS: usize = 4;
+      const CYCLES_PER_TASK: usize = 1_000;
+      let barrier = Arc::new(tokio::sync::Barrier::new(TASKS));
+      let mut joins = Vec::with_capacity(TASKS);
+      let wall_start = Instant::now();
+      for _ in 0..TASKS {
+        let root = root.clone();
+        let barrier = Arc::clone(&barrier);
+        joins.push(tokio::spawn(async move {
+          barrier.wait().await;
+          let mut lats = Vec::with_capacity(CYCLES_PER_TASK);
+          for _ in 0..CYCLES_PER_TASK {
+            let t0 = Instant::now();
+            let h = timer.after_in(&root, Duration::from_secs(60), async {});
+            black_box(h.id());
+            h.cancel();
+            tokio::task::yield_now().await;
+            lats.push(t0.elapsed().as_nanos() as u64);
+          }
+          lats
+        }));
+      }
+      let mut all_lats = Vec::with_capacity(TASKS * CYCLES_PER_TASK);
+      for j in joins {
+        all_lats.extend(j.await.unwrap());
+      }
+      let total = wall_start.elapsed();
+      all_lats.sort_unstable();
+      let n = all_lats.len();
+      let p50 = all_lats[n / 2];
+      let p99 = all_lats[(n * 99) / 100];
+      let ops_s = n as f64 / total.as_secs_f64();
+      println!("{:<42} {:>10.0} ops/s  (p50={p50} ns, p99={p99} ns, N={n})", "bursty_idle_4T_zero_to_one_cancel", ops_s);
+      root.fiber().dispose().await.unwrap();
+    });
+  }
+
+  // 3. Single-thread bursty zero-to-one completion cycles (fire Duration::ZERO to idle).
+  {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+      let root = Context::new();
+      const CYCLES: usize = 2_000;
+      let mut latencies_ns = Vec::with_capacity(CYCLES);
+      let wall_start = Instant::now();
+      for _ in 0..CYCLES {
+        let done = Arc::new(Notify::new());
+        let d = Arc::clone(&done);
+        let t0 = Instant::now();
+        let _h = timer.after_in(&root, Duration::ZERO, async move {
+          d.notify_one();
+        });
+        done.notified().await;
+        tokio::task::yield_now().await;
+        latencies_ns.push(t0.elapsed().as_nanos() as u64);
+      }
+      let total = wall_start.elapsed();
+      latencies_ns.sort_unstable();
+      let p50 = latencies_ns[CYCLES / 2];
+      let p99 = latencies_ns[(CYCLES * 99) / 100];
+      let ops_s = CYCLES as f64 / total.as_secs_f64();
+      println!("{:<42} {:>10.0} ops/s  (p50={p50} ns, p99={p99} ns, N={CYCLES})", "bursty_idle_1T_zero_to_one_fire", ops_s);
+      root.fiber().dispose().await.unwrap();
+    });
+  }
+
+  // 4. Multi-thread (4w) bursty zero-to-one completion cycles (fire Duration::ZERO to idle).
+  {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    rt.block_on(async {
+      let root = Context::new();
+      const TASKS: usize = 4;
+      const CYCLES_PER_TASK: usize = 1_000;
+      let barrier = Arc::new(tokio::sync::Barrier::new(TASKS));
+      let mut joins = Vec::with_capacity(TASKS);
+      let wall_start = Instant::now();
+      for _ in 0..TASKS {
+        let root = root.clone();
+        let barrier = Arc::clone(&barrier);
+        joins.push(tokio::spawn(async move {
+          barrier.wait().await;
+          let mut lats = Vec::with_capacity(CYCLES_PER_TASK);
+          for _ in 0..CYCLES_PER_TASK {
+            let done = Arc::new(Notify::new());
+            let d = Arc::clone(&done);
+            let t0 = Instant::now();
+            let _h = timer.after_in(&root, Duration::ZERO, async move {
+              d.notify_one();
+            });
+            done.notified().await;
+            tokio::task::yield_now().await;
+            lats.push(t0.elapsed().as_nanos() as u64);
+          }
+          lats
+        }));
+      }
+      let mut all_lats = Vec::with_capacity(TASKS * CYCLES_PER_TASK);
+      for j in joins {
+        all_lats.extend(j.await.unwrap());
+      }
+      let total = wall_start.elapsed();
+      all_lats.sort_unstable();
+      let n = all_lats.len();
+      let p50 = all_lats[n / 2];
+      let p99 = all_lats[(n * 99) / 100];
+      let ops_s = n as f64 / total.as_secs_f64();
+      println!("{:<42} {:>10.0} ops/s  (p50={p50} ns, p99={p99} ns, N={n})", "bursty_idle_4T_zero_to_one_fire", ops_s);
+      root.fiber().dispose().await.unwrap();
+    });
+  }
+}

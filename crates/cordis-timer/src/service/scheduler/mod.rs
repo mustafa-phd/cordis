@@ -14,7 +14,7 @@ use cordis_core::lock::lock;
 use cordis_core::{AbortSubscription, Context, FastMap, FiberState};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::time::Duration;
 use tokio::{
   runtime::{Handle as RuntimeHandle, Id as RuntimeId},
@@ -52,11 +52,68 @@ const SHARD_MASK_U64: u64 = 31;
 const SEQ_SHIFT: u32 = 29;
 const PENDING_EVICT_WAKE_THRESHOLD: usize = 256;
 const SHARD_SLOTS_SHRINK_THRESHOLD: usize = 64;
+const RECLAIM_GRACE: Duration = Duration::from_millis(500);
 static NEXT_SHARD_IDX: AtomicUsize = AtomicUsize::new(0);
 #[repr(align(64))]
 struct AlignedSeq(AtomicU64);
 static NEXT_JOB_SEQ: AlignedSeq = AlignedSeq(AtomicU64::new(1));
 static SCHEDULERS: LazyLock<Mutex<FastMap<RuntimeId, Arc<Scheduler>>>> = LazyLock::new(|| Mutex::new(FastMap::default()));
+static RECLAIMER: OnceLock<Reclaimer> = OnceLock::new();
+
+struct ReclaimEntry {
+  deadline: std::time::Instant,
+  expected_gen: u64,
+  sched: Weak<Scheduler>,
+}
+
+struct Reclaimer {
+  queue: Mutex<Vec<ReclaimEntry>>,
+  cvar: Condvar,
+}
+
+fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+  match m.try_lock() {
+    Ok(g) => Some(g),
+    Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+    Err(TryLockError::WouldBlock) => None,
+  }
+}
+
+fn enqueue_reclaim(sched: &Arc<Scheduler>, expected_gen: u64) {
+  let reclaimer = RECLAIMER.get_or_init(|| {
+    let r = Reclaimer { queue: Mutex::new(Vec::new()), cvar: Condvar::new() };
+    let _ = std::thread::Builder::new().name("cordis-timer-reclaim".into()).spawn(|| {
+      let Some(reclaimer) = RECLAIMER.get() else { return };
+      loop {
+        let entry = {
+          let mut q = lock(&reclaimer.queue);
+          loop {
+            if q.is_empty() {
+              q = reclaimer.cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+              continue;
+            }
+            let now = std::time::Instant::now();
+            let (min_idx, min_dl) = q.iter().enumerate().min_by_key(|(_, e)| e.deadline).map_or((0, now), |(i, e)| (i, e.deadline));
+            if min_dl <= now {
+              break q.swap_remove(min_idx);
+            }
+            q = reclaimer.cvar.wait_timeout(q, min_dl.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner()).0;
+          }
+        };
+        if let Some(s) = entry.sched.upgrade()
+          && let Some(next_gen) = s.run_deferred_reclaim(entry.expected_gen)
+        {
+          let mut q = lock(&reclaimer.queue);
+          q.push(ReclaimEntry { deadline: std::time::Instant::now() + RECLAIM_GRACE, expected_gen: next_gen, sched: Arc::downgrade(&s) });
+        }
+      }
+    });
+    r
+  });
+  let mut q = lock(&reclaimer.queue);
+  q.push(ReclaimEntry { deadline: std::time::Instant::now() + RECLAIM_GRACE, expected_gen, sched: Arc::downgrade(sched) });
+  reclaimer.cvar.notify_one();
+}
 thread_local! {
   static THREAD_SHARD_IDX: Cell<usize> = Cell::new(NEXT_SHARD_IDX.fetch_add(1, Ordering::Relaxed) & 31);
   static CACHED_SCHED: RefCell<Option<(RuntimeId, Weak<Scheduler>)>> = const { RefCell::new(None) };
@@ -175,6 +232,9 @@ pub(super) struct SchedSync {
   pub(super) drain_notify: Notify,
   pub(super) running_count: AtomicUsize,
   pub(super) active_drivers: AtomicUsize,
+  pub(super) activity_gen: AtomicU64,
+  pub(super) reclaim_scheduled: AtomicBool,
+  pub(super) idle_clock_stale: AtomicBool,
   pub(super) draining: AtomicBool,
   pub(super) detached: AtomicBool,
   pub(super) standby: AtomicBool,
@@ -187,6 +247,7 @@ pub(super) fn standby_current() -> bool {
   loop {
     let s = get_or_create_scheduler_for(&handle);
     ret_if!(s.sync.draining.load(Ordering::Acquire), false);
+    s.sync.activity_gen.fetch_add(1, Ordering::AcqRel);
     let changed = !s.sync.standby.swap(true, Ordering::AcqRel);
     if s.sync.detached.load(Ordering::Acquire) {
       s.sync.standby.store(false, Ordering::Release);
@@ -273,7 +334,7 @@ impl Scheduler {
       let (changed, ev, was_top) = inner.cancel_slot(id, shard);
       (changed, ev, None, changed && (was_top || !inner.needs_driver()) && inner.take_notify_token())
     });
-    (shard.sync.live_count.load(Ordering::Acquire) == 0).then(|| self.prune_if_idle());
+    (shard.sync.live_count.load(Ordering::Acquire) == 0).then(|| self.schedule_reclaim_if_idle());
     changed
   }
   fn cancel_fiber(self: &Arc<Self>, fiber_key: FiberKey) {
@@ -295,7 +356,7 @@ impl Scheduler {
       drop(drop_metas);
     });
     drop(meta);
-    self.prune_if_idle();
+    self.schedule_reclaim_if_idle();
   }
   pub(super) fn cancel_group(self: &Arc<Self>, group: &str) -> usize {
     let (mut total, mut all_evicted) = (0usize, Vec::new());
@@ -310,7 +371,7 @@ impl Scheduler {
     });
     all_evicted.iter().for_each(|(r, _)| r.state.set_removal_reason(TimerRemovalReason::Cancelled));
     drop_evicted(Some(self), None, all_evicted);
-    self.prune_if_idle();
+    self.schedule_reclaim_if_idle();
     total
   }
   pub(super) fn interrupt_group(&self, group: &str) -> usize {
@@ -362,7 +423,7 @@ impl Scheduler {
       };
       shard.maybe_wake(Some(self), dg, notify);
     });
-    self.prune_if_idle();
+    self.schedule_reclaim_if_idle();
     true
   }
   pub(super) async fn wait_idle_inner(&self, timeout: Option<Duration>) -> bool {
@@ -422,24 +483,46 @@ impl Scheduler {
       self.sync.detached.store(true, Ordering::Release);
     }
   }
-  /// Strict global lock order: `SCHEDULERS` -> `Scheduler::by_name` -> `Scheduler::fiber_meta` -> `Shard::inner[0..SHARD_COUNT]`.
-  fn prune_if_idle(self: &Arc<Self>) {
-    let is_busy = || {
-      self.sync.detached.load(Ordering::Acquire)
-        || (self.sync.standby.load(Ordering::Acquire) && !self.sync.draining.load(Ordering::Acquire))
-        || self.sync.active_drivers.load(Ordering::Acquire) != 0
-        || self.sum_shards(|s| s.sync.live_count.load(Ordering::Acquire)) != 0
-    };
-    ret_if!(is_busy());
-    let mut map = lock(&SCHEDULERS);
-    ret_if!(is_busy());
-    let (mut by_name, mut fiber_meta, mut guards) = (lock(&self.sync.by_name), lock(&self.sync.fiber_meta), Vec::with_capacity(SHARD_COUNT));
-    for shard in &self.shards {
-      let inner = lock(&shard.inner);
-      ret_if!(inner.driver_gen.is_some() || inner.live_count != 0);
-      guards.push(inner);
+  #[inline]
+  pub(super) fn note_activity(&self, now: Instant) {
+    self.sync.activity_gen.fetch_add(1, Ordering::AcqRel);
+    if self.sync.idle_clock_stale.load(Ordering::Relaxed) && self.sync.idle_clock_stale.swap(false, Ordering::AcqRel) {
+      self.clock.rebase_if_skewed(now);
     }
-    ret_if!(self.sync.active_drivers.load(Ordering::Acquire) != 0);
+  }
+  #[inline]
+  fn is_busy(&self) -> bool {
+    self.sync.detached.load(Ordering::Acquire)
+      || (self.sync.standby.load(Ordering::Acquire) && !self.sync.draining.load(Ordering::Acquire))
+      || self.sync.active_drivers.load(Ordering::Acquire) != 0
+      || self.sum_shards(|s| s.sync.live_count.load(Ordering::Acquire)) != 0
+  }
+  pub(super) fn schedule_reclaim_if_idle(self: &Arc<Self>) {
+    ret_if!(self.is_busy());
+    if self.sync.draining.load(Ordering::Acquire) {
+      self.prune_if_idle();
+      return;
+    }
+    self.sync.idle_clock_stale.store(true, Ordering::Release);
+    if self.sync.reclaim_scheduled.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+      enqueue_reclaim(self, self.sync.activity_gen.load(Ordering::Acquire));
+    }
+  }
+  fn run_deferred_reclaim(self: &Arc<Self>, expected_gen: u64) -> Option<u64> {
+    if !self.is_busy() && self.sync.activity_gen.load(Ordering::Acquire) == expected_gen && self.try_prune_if_idle(expected_gen) {
+      self.sync.reclaim_scheduled.store(false, Ordering::Release);
+      return None;
+    }
+    self.sync.reclaim_scheduled.store(false, Ordering::SeqCst);
+    if !self.is_busy() && self.sync.reclaim_scheduled.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+      return Some(self.sync.activity_gen.load(Ordering::Acquire));
+    }
+    None
+  }
+  fn finish_detach(
+    self: &Arc<Self>, mut map: MutexGuard<'_, FastMap<RuntimeId, Arc<Scheduler>>>, mut by_name: MutexGuard<'_, FastMap<Arc<str>, u64>>,
+    mut fiber_meta: MutexGuard<'_, FastMap<FiberKey, Arc<FiberMeta>>>, mut guards: Vec<MutexGuard<'_, ShardInner>>,
+  ) {
     let mut dropped_metas: Vec<_> = fiber_meta.drain().map(|(_, m)| m).collect();
     for inner in &mut guards {
       inner.heap_keys.clear();
@@ -455,6 +538,36 @@ impl Scheduler {
       self.sync.detached.store(true, Ordering::Release);
     }
     drop((guards, fiber_meta, by_name, map, dropped_metas));
+  }
+  /// Non-blocking deferred prune following strict global lock order: `SCHEDULERS` -> `Scheduler::by_name` -> `Scheduler::fiber_meta` -> `Shard::inner[0..SHARD_COUNT]`.
+  fn try_prune_if_idle(self: &Arc<Self>, expected_gen: u64) -> bool {
+    ret_if!(self.is_busy() || self.sync.activity_gen.load(Ordering::Acquire) != expected_gen, false);
+    let Some(map) = try_lock(&SCHEDULERS) else { return false };
+    ret_if!(self.is_busy() || self.sync.activity_gen.load(Ordering::Acquire) != expected_gen, false);
+    let (Some(by_name), Some(fiber_meta)) = (try_lock(&self.sync.by_name), try_lock(&self.sync.fiber_meta)) else { return false };
+    let mut guards = Vec::with_capacity(SHARD_COUNT);
+    for shard in &self.shards {
+      let Some(inner) = try_lock(&shard.inner) else { return false };
+      ret_if!(inner.driver_gen.is_some() || inner.live_count != 0, false);
+      guards.push(inner);
+    }
+    ret_if!(self.sync.active_drivers.load(Ordering::Acquire) != 0 || self.sync.activity_gen.load(Ordering::Acquire) != expected_gen, false);
+    self.finish_detach(map, by_name, fiber_meta, guards);
+    true
+  }
+  /// Strict global lock order: `SCHEDULERS` -> `Scheduler::by_name` -> `Scheduler::fiber_meta` -> `Shard::inner[0..SHARD_COUNT]`.
+  fn prune_if_idle(self: &Arc<Self>) {
+    ret_if!(self.is_busy());
+    let map = lock(&SCHEDULERS);
+    ret_if!(self.is_busy());
+    let (by_name, fiber_meta, mut guards) = (lock(&self.sync.by_name), lock(&self.sync.fiber_meta), Vec::with_capacity(SHARD_COUNT));
+    for shard in &self.shards {
+      let inner = lock(&shard.inner);
+      ret_if!(inner.driver_gen.is_some() || inner.live_count != 0);
+      guards.push(inner);
+    }
+    ret_if!(self.sync.active_drivers.load(Ordering::Acquire) != 0);
+    self.finish_detach(map, by_name, fiber_meta, guards);
   }
 }
 
@@ -480,7 +593,7 @@ impl Drop for DriverDropGuard {
     ret_if!(self.disarmed);
     let shard = &self.sched.shards[self.shard_idx];
     Self::release_locked(&self.sched, shard, &mut lock(&shard.inner), self.driver_gen);
-    self.sched.prune_if_idle();
+    self.sched.schedule_reclaim_if_idle();
   }
 }
 

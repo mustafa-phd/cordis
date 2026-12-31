@@ -198,6 +198,7 @@ impl Shard {
     if let Some(dg) = driver_gen {
       if let Some(s) = sched_opt.cloned().or_else(|| self.sched()) {
         s.sync.active_drivers.fetch_add(1, Ordering::AcqRel);
+        s.sync.activity_gen.fetch_add(1, Ordering::AcqRel);
         let guard = DriverDropGuard { sched: Arc::clone(&s), shard_idx: self.index, driver_gen: dg, disarmed: false };
         drop(s.runtime.spawn(driver_loop(guard)));
       }
@@ -224,7 +225,7 @@ impl Shard {
       };
       ((true, dg.is_none() && inner.live_count == 0 && inner.driver_gen.is_none()), ev, dg, n)
     });
-    empty.then(|| self.sched().inspect(|s| s.prune_if_idle()));
+    empty.then(|| self.sched().inspect(|s| s.schedule_reclaim_if_idle()));
     resumed
   }
   pub(in crate::service) fn reschedule_job(self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, job_id: u64, schedule: TimerSchedule, require_active: bool) -> Result<bool, ScheduleError> {
@@ -236,7 +237,7 @@ impl Shard {
       },
       None => ((if require_active { Ok(false) } else { Err(ScheduleError::UnsupportedReschedule) }, false), None, None, false),
     });
-    empty.then(|| sched_opt.cloned().or_else(|| self.sched()).inspect(|s| s.prune_if_idle()));
+    empty.then(|| sched_opt.cloned().or_else(|| self.sched()).inspect(|s| s.schedule_reclaim_if_idle()));
     res
   }
   pub(in crate::service) fn remove_job_fast(self: &Arc<Self>, job_id: u64, notify_driver: bool) {
@@ -244,7 +245,7 @@ impl Shard {
       let (ev, was_top) = inner.get_by_id(job_id).map(|(s, _)| s).and_then(|s| inner.evict_slot(s, shard, true)).map_or((None, false), |(ev, top)| (Some(ev), top));
       (inner.live_count == 0 && inner.driver_gen.is_none(), ev, None, notify_driver && (was_top || !inner.needs_driver()) && inner.take_notify_token())
     });
-    empty.then(|| self.sched().inspect(|s| s.prune_if_idle()));
+    empty.then(|| self.sched().inspect(|s| s.schedule_reclaim_if_idle()));
   }
   pub(in crate::service) fn run_drained<R>(self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, f: impl FnOnce(&Arc<Self>, &mut ShardInner) -> (R, Option<EvictedJob>, Option<u64>, bool)) -> R {
     let pending_ids = self.take_pending_evictions();

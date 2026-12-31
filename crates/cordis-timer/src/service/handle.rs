@@ -110,6 +110,7 @@ pub(super) struct VirtualClock {
   pub(super) origin_epoch_ms: i64,
   pub(super) drift_ms: AtomicI64,
   pub(super) last_sync_tokio_ms: AtomicU64,
+  skew_secs: AtomicU64,
 }
 
 impl VirtualClock {
@@ -120,6 +121,19 @@ impl VirtualClock {
       origin_epoch_ms: cordis_core::now_epoch_ms() as i64,
       drift_ms: AtomicI64::new(0),
       last_sync_tokio_ms: AtomicU64::new(0),
+      skew_secs: AtomicU64::new(0),
+    }
+  }
+  #[inline]
+  pub(super) fn rebase_if_skewed(&self, now: Instant) {
+    let tokio_s = now.saturating_duration_since(self.origin_tokio).as_secs();
+    let prev = self.skew_secs.load(Ordering::Relaxed);
+    if tokio_s >= prev.saturating_add(5) {
+      let new_skew = tokio_s.saturating_sub(self.origin_std.elapsed().as_secs());
+      if new_skew > prev {
+        self.skew_secs.fetch_max(new_skew, Ordering::Release);
+        self.last_sync_tokio_ms.store(0, Ordering::Relaxed);
+      }
     }
   }
   #[inline]
@@ -127,7 +141,8 @@ impl VirtualClock {
     self.now_ms_impl(now, false).0
   }
   pub(super) fn now_ms_impl(&self, now: Instant, force: bool) -> (i64, i64) {
-    let d = now.saturating_duration_since(self.origin_tokio);
+    let skew_s = self.skew_secs.load(Ordering::Acquire);
+    let d = now.saturating_duration_since(self.origin_tokio).saturating_sub(Duration::from_secs(skew_s));
     let tokio_ms = d.as_secs().saturating_mul(1_000).saturating_add(u64::from(d.subsec_nanos().div_ceil(1_000_000)));
     let prev = self.drift_ms.load(Ordering::Acquire);
     let drift = if force || {
