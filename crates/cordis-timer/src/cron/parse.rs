@@ -1,6 +1,6 @@
 use super::{
-  ALL_24_MASK, ALL_60_MASK, ALL_DAYS_WILD, ALL_MONTHS_MASK, CronError, CronSchedule, DOM_LW, DOM_WILD, DOW_WILD, ExprText, FLAG_ALL_WILD, FLAG_DOM_SIMPLE, FLAG_DOW_ONLY, FLAG_EVERY_SEC,
-  FLAG_SINGLE_TOD, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_D, YEAR_MAX, YEAR_MIN, valid_days,
+  ALL_24_MASK, ALL_60_MASK, ALL_DAYS_WILD, ALL_MONTHS_MASK, CronError, CronFastPath, CronMasks, CronSchedule, DOM_LW, DOM_WILD, DOW_WILD, ExprText, FLAG_ALL_WILD, FLAG_DOM_SIMPLE, FLAG_DOW_ONLY,
+  FLAG_EVERY_SEC, FLAG_SINGLE_TOD, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_D, YEAR_MAX, YEAR_MIN, valid_days,
 };
 #[cfg(feature = "cron-tz")]
 use super::{CronTimeZone, DstPolicy};
@@ -11,7 +11,22 @@ const F_DOW: u8 = 5;
 const F_YEAR: u8 = 6;
 const FIELD_NAMES: [&str; 7] = ["second", "minute", "hour", "day-of-month", "month", "day-of-week", "year"];
 
-type PresetSpec = (u64, u64, u32, [u32; 3], u16, [u8; 2], u8);
+struct PresetSpec {
+  masks: CronMasks,
+  flags: u8,
+}
+
+impl PresetSpec {
+  const fn new(second: u64, minute: u64, hour: u32, dom: [u32; 3], month: u16, dow: [u8; 2], flags: u8) -> Self {
+    Self { masks: CronMasks { second, minute, hour, dom, month, dow, dow_nth: 0 }, flags }
+  }
+}
+
+struct ParsedCron {
+  masks: CronMasks,
+  year: [u64; 3],
+  flags: u8,
+}
 
 const fn compute_uniform_period(second: u64, minute: u64, hour: u32) -> u32 {
   let (mask, span, mul): (u64, u32, u32) = if hour == ALL_24_MASK && minute == ALL_60_MASK {
@@ -46,13 +61,13 @@ const fn uniform_recip(period: u32) -> u64 {
 
 fn lookup_preset(p: &str) -> Option<PresetSpec> {
   let (name, vals) = match (p.as_bytes().first()?.to_ascii_lowercase(), p.len()) {
-    (b'y', 6) => ("yearly", (1, 1, 1, [2, 0, 0], 2, [0, 0], DOW_WILD)),
-    (b'a', 8) => ("annually", (1, 1, 1, [2, 0, 0], 2, [0, 0], DOW_WILD)),
-    (b'm', 7) => ("monthly", (1, 1, 1, [2, 0, 0], ALL_MONTHS_MASK, [0, 0], DOW_WILD)),
-    (b'w', 6) => ("weekly", (1, 1, 1, [0; 3], ALL_MONTHS_MASK, [1, 0], DOM_WILD)),
-    (b'd', 5) => ("daily", (1, 1, 1, [0; 3], ALL_MONTHS_MASK, [0, 0], ALL_DAYS_WILD)),
-    (b'm', 8) => ("midnight", (1, 1, 1, [0; 3], ALL_MONTHS_MASK, [0, 0], ALL_DAYS_WILD)),
-    (b'h', 6) => ("hourly", (1, 1, ALL_24_MASK, [0; 3], ALL_MONTHS_MASK, [0, 0], ALL_DAYS_WILD)),
+    (b'y', 6) => ("yearly", PresetSpec::new(1, 1, 1, [2, 0, 0], 2, [0, 0], DOW_WILD)),
+    (b'a', 8) => ("annually", PresetSpec::new(1, 1, 1, [2, 0, 0], 2, [0, 0], DOW_WILD)),
+    (b'm', 7) => ("monthly", PresetSpec::new(1, 1, 1, [2, 0, 0], ALL_MONTHS_MASK, [0, 0], DOW_WILD)),
+    (b'w', 6) => ("weekly", PresetSpec::new(1, 1, 1, [0; 3], ALL_MONTHS_MASK, [1, 0], DOM_WILD)),
+    (b'd', 5) => ("daily", PresetSpec::new(1, 1, 1, [0; 3], ALL_MONTHS_MASK, [0, 0], ALL_DAYS_WILD)),
+    (b'm', 8) => ("midnight", PresetSpec::new(1, 1, 1, [0; 3], ALL_MONTHS_MASK, [0, 0], ALL_DAYS_WILD)),
+    (b'h', 6) => ("hourly", PresetSpec::new(1, 1, ALL_24_MASK, [0; 3], ALL_MONTHS_MASK, [0, 0], ALL_DAYS_WILD)),
     _ => return None,
   };
   name.eq_ignore_ascii_case(p).then_some(vals)
@@ -103,9 +118,9 @@ impl CronSchedule {
     ensure!(expr.len() <= MAX_CRON_EXPR_BYTES, CronError(format!("cron expression length {} exceeds maximum of {MAX_CRON_EXPR_BYTES} bytes", expr.len())));
     let trimmed = expr.trim();
     ensure!(!trimmed.is_empty(), CronError("cron expression is empty".into()));
-    let (second, minute, hour, dom, month, dow, dow_nth, year, mut flags) = if let Some(p) = trimmed.strip_prefix('@') {
-      let (s, m, h, dm, mo, dw, fl) = lookup_preset(p).ok_or_else(|| CronError(format!("unknown cron preset: {trimmed}")))?;
-      (s, m, h, dm, mo, dw, 0u64, [0u64; 3], fl)
+    let ParsedCron { masks, year, mut flags } = if let Some(p) = trimmed.strip_prefix('@') {
+      let preset = lookup_preset(p).ok_or_else(|| CronError(format!("unknown cron preset: {trimmed}")))?;
+      ParsedCron { masks: preset.masks, year: [0u64; 3], flags: preset.flags }
     } else {
       let (five, [s, m, h, d, mo, dw], yr) = split_cron_fields(trimmed)?;
       let (second, minute, hour, month) = (if five { 1 } else { parse_mask(s, 0, 0, 59)? }, parse_mask(m, 1, 0, 59)?, parse_mask(h, 2, 0, 23)? as u32, parse_mask(mo, F_MON, 1, 12)? as u16);
@@ -117,27 +132,27 @@ impl CronSchedule {
           || MAX_D.iter().enumerate().any(|(i, &md)| (month & (1 << (i + 1))) != 0 && (flags & DOM_LW != 0 || ((dom[0] | dom[2]) & valid_days(md)) != 0 || (dom[1] & ((1u32 << md) - 1)) != 0)),
         CronError("cron month and day-of-month combination can never occur".into())
       );
-      (second, minute, hour, dom, month, dow, dow_nth, year, flags)
+      ParsedCron { masks: CronMasks { second, minute, hour, dom, month, dow, dow_nth }, year, flags }
     };
     let year_wild = year == [0; 3];
-    let mut uniform_period = compute_uniform_period(second, minute, hour);
-    if year_wild && month == ALL_MONTHS_MASK && (flags & ALL_DAYS_WILD) == ALL_DAYS_WILD {
+    let mut uniform_period = compute_uniform_period(masks.second, masks.minute, masks.hour);
+    if year_wild && masks.month == ALL_MONTHS_MASK && (flags & ALL_DAYS_WILD) == ALL_DAYS_WILD {
       flags |= FLAG_ALL_WILD;
-      if second == ALL_60_MASK && minute == ALL_60_MASK && hour == ALL_24_MASK {
+      if masks.second == ALL_60_MASK && masks.minute == ALL_60_MASK && masks.hour == ALL_24_MASK {
         (flags, uniform_period) = (flags | FLAG_EVERY_SEC, 1);
       }
-    } else if year_wild && month == ALL_MONTHS_MASK && (flags & DOM_WILD) != 0 && (flags & DOW_WILD) == 0 && dow_nth == 0 && dow[1] == 0 && (dow[0] & 0x7F) != 0 {
+    } else if year_wild && masks.month == ALL_MONTHS_MASK && (flags & DOM_WILD) != 0 && (flags & DOW_WILD) == 0 && masks.dow_nth == 0 && masks.dow[1] == 0 && (masks.dow[0] & 0x7F) != 0 {
       flags |= FLAG_DOW_ONLY;
     }
-    flags |= (u8::from((flags & DOM_WILD) == 0 && (flags & DOW_WILD) != 0 && (flags & DOM_LW) == 0 && dom[1] == 0 && dom[2] == 0) * FLAG_DOM_SIMPLE)
-      | (u8::from(second.count_ones() == 1 && minute.count_ones() == 1 && hour.count_ones() == 1) * FLAG_SINGLE_TOD);
-    let (first_sec, first_min, first_hour) = (second.trailing_zeros() as u8, minute.trailing_zeros() as u8, hour.trailing_zeros() as u8);
+    flags |= (u8::from((flags & DOM_WILD) == 0 && (flags & DOW_WILD) != 0 && (flags & DOM_LW) == 0 && masks.dom[1] == 0 && masks.dom[2] == 0) * FLAG_DOM_SIMPLE)
+      | (u8::from(masks.second.count_ones() == 1 && masks.minute.count_ones() == 1 && masks.hour.count_ones() == 1) * FLAG_SINGLE_TOD);
+    let (first_sec, first_min, first_hour) = (masks.second.trailing_zeros() as u8, masks.minute.trailing_zeros() as u8, masks.hour.trailing_zeros() as u8);
     let first_ms = u32::from(first_min) * 60 + u32::from(first_sec);
-    let recip = uniform_recip(uniform_period);
+    let uniform_recip = uniform_recip(uniform_period);
     Ok(Self {
-      m: (second, minute, hour, dom, month, dow, dow_nth),
+      m: masks,
       year,
-      f: (recip, u32::from(first_hour) * 3600 + first_ms, first_ms, uniform_period, flags, first_sec),
+      f: CronFastPath { uniform_recip, first_sod: u32::from(first_hour) * 3600 + first_ms, first_ms, uniform_period, flags, first_sec },
       #[cfg(not(feature = "cron-tz"))]
       utc_offset_secs: 0,
       #[cfg(feature = "cron-tz")]

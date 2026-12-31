@@ -173,17 +173,17 @@ pub(super) struct JobExtra {
   pub(super) allow_all_active: AtomicUsize,
 }
 
-pub(super) struct ActiveCancelInner {
-  pub(super) preempted: AtomicBool,
-  pub(super) finished: AtomicBool,
-  pub(super) preempt_notify: Notify,
-  pub(super) finish_notify: Notify,
+struct ActiveCancelInner {
+  preempted: AtomicBool,
+  finished: AtomicBool,
+  preempt_notify: Notify,
+  finish_notify: Notify,
 }
 
 #[derive(Clone)]
 pub(super) struct ActiveCancelHandle {
   pub(super) run_gen: u64,
-  pub(super) inner: Arc<ActiveCancelInner>,
+  inner: Arc<ActiveCancelInner>,
 }
 
 impl ActiveCancelHandle {

@@ -1,5 +1,5 @@
 use super::exec::{
-  CancelOtherRun, DispatchItem, FinishRepeatCtx, OneshotDispatch, PendingRepeatRun, RepeatDispatch, RepeatDispatchMode, apply_allow_all_disposition_locked, eval_oneshot_outcome,
+  CancelOtherInit, CancelOtherRun, DispatchItem, FinishRepeatCtx, OneshotDispatch, PendingRepeatRun, RepeatDispatch, RepeatDispatchMode, apply_allow_all_disposition_locked, eval_oneshot_outcome,
   eval_repeat_disposition, finish_cooperative_cancel, finish_repeat_locked, invoke_repeat_fn, poll_once_caught, post_allow_all_release_locked, prepare_after_dispatch_slot,
   prepare_repeat_dispatch_slot, return_repeat_task_locked, spawn_cancel_other_task, spawn_pending_oneshot, spawn_pending_repeat, start_and_invoke,
 };
@@ -151,7 +151,7 @@ fn collect_dispatch_batch(
 
 #[inline]
 async fn execute_oneshot_inline(sched: &Arc<Scheduler>, shard: &Shard, dispatch: OneshotDispatch, started_at: &mut Option<Instant>, pending_ids: &mut Vec<u64>, inline_has_named: &mut bool) {
-  let (state, ctx, run_number, fire_time_ms, is_manual_trigger, task, job_ctx) = dispatch;
+  let OneshotDispatch { state, ctx, run_number, fire_time_ms, is_manual_trigger, task, job_ctx } = dispatch;
   let (mut fut_opt, start, start_gen) = (None, *started_at.get_or_insert_with(Instant::now), state.interrupt_gen());
   let invoked = start_and_invoke(&ctx, &state, run_number, fire_time_ms, is_manual_trigger, || match task {
     AfterTask::Unit(fut) => (None, None, Ok(fut)),
@@ -258,7 +258,20 @@ fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pending: P
   };
   drop(dt);
   if stored {
-    spawn_cancel_other_task(sched, CancelOtherRun { state, ctx, label, run_number, handle, resched_gen, is_manual_trigger, was_cron_backoff, init: Ok((start, timeout_at, job_ctx, fut, start_gen)) });
+    spawn_cancel_other_task(
+      sched,
+      CancelOtherRun {
+        state,
+        ctx,
+        label,
+        run_number,
+        handle,
+        resched_gen,
+        is_manual_trigger,
+        was_cron_backoff,
+        init: CancelOtherInit::Started { started_at: start, timeout_at, job_ctx, fut, start_gen },
+      },
+    );
   } else if let Some(jctx) = job_ctx {
     jctx.cancel();
     sched.sync.active_drivers.fetch_add(1, Ordering::AcqRel);
@@ -285,21 +298,31 @@ fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pending: P
 
 #[inline]
 async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Box<RepeatDispatch>, started_at: &mut Option<Instant>) {
-  let (state, ctx, label, run_number, mut fire_times, is_manual_trigger, mode) = *rd;
+  let RepeatDispatch { state, ctx, label, run_number, mut fire_times, is_manual_trigger, mode } = *rd;
   let (mut task_fn, kind) = match mode {
-    RepeatDispatchMode::CancelOtherChained(prev, handle, resched_gen, was_cron_backoff) => {
+    RepeatDispatchMode::CancelOtherChained { prev, handle, resched_gen, was_cron_backoff } => {
       spawn_cancel_other_task(
         sched,
-        CancelOtherRun { state, ctx, label, run_number, handle, resched_gen, is_manual_trigger, was_cron_backoff, init: Err((fire_times.0, fire_times.2, fire_times.3, prev)) },
+        CancelOtherRun {
+          state,
+          ctx,
+          label,
+          run_number,
+          handle,
+          resched_gen,
+          is_manual_trigger,
+          was_cron_backoff,
+          init: CancelOtherInit::Chained { scheduled_ms: fire_times.0, prev_ms: fire_times.2, next_ms: fire_times.3, prev },
+        },
       );
       return;
     }
-    RepeatDispatchMode::Serial(tf, due_deadline, cron_target, resched_gen, was_cron_backoff, deferred_spec) => {
+    RepeatDispatchMode::Serial { task_fn, due_deadline, cron_target, resched_gen, was_cron_backoff, deferred_spec } => {
       fire_times.3 = deferred_spec.and_then(|spec| spec.next_fire_ms(&state, if is_manual_trigger { fire_times.1 } else { cron_target.unwrap_or(fire_times.0).max(fire_times.1) }));
-      (tf, InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff })
+      (task_fn, InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff })
     }
-    RepeatDispatchMode::AllowAll(tf, was_cron_backoff) => (tf, InlineRepeatKind::AllowAll { was_cron_backoff }),
-    RepeatDispatchMode::CancelOtherFresh(tf, run_gen, resched_gen, was_cron_backoff) => (tf, InlineRepeatKind::CancelOther { run_gen, resched_gen, was_cron_backoff }),
+    RepeatDispatchMode::AllowAll { task_fn, was_cron_backoff } => (task_fn, InlineRepeatKind::AllowAll { was_cron_backoff }),
+    RepeatDispatchMode::CancelOtherFresh { task_fn, run_gen, resched_gen, was_cron_backoff } => (task_fn, InlineRepeatKind::CancelOther { run_gen, resched_gen, was_cron_backoff }),
   };
   let (start, start_gen) = (*started_at.get_or_insert_with(Instant::now), state.interrupt_gen());
   let (timeout_at, job_ctx, inv) = invoke_repeat_fn(sched, &ctx, &state, &mut task_fn, (run_number, is_manual_trigger), fire_times, start);

@@ -124,7 +124,7 @@ impl Slot {
 #[derive(Default)]
 pub(in crate::service) struct ShardInner {
   pub(in crate::service) slots: Vec<Slot>,
-  pub(in crate::service) free_head: u32,
+  free_head: u32,
   pub(in crate::service) active_head: u32,
   pub(super) live_count: usize,
   seq_next: u64,
@@ -152,8 +152,8 @@ pub(in crate::service) struct ShardSync {
   pub(in crate::service) active_count: AtomicUsize,
   pub(in crate::service) live_count: AtomicUsize,
   pub(in crate::service) group_count: AtomicUsize,
-  pub(in crate::service) draining: AtomicBool,
-  pub(in crate::service) driver_active: AtomicBool,
+  pub(super) draining: AtomicBool,
+  pub(super) driver_active: AtomicBool,
   pub(in crate::service) has_pending_evictions: AtomicBool,
   pub(super) pending_evictions: Mutex<Vec<u64>>,
 }

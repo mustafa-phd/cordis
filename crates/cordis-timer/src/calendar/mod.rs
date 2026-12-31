@@ -1,7 +1,8 @@
 //! Compact, zero-dependency, WASM-compatible exclusion calendars for `cordis-timer`.
 mod eval;
 
-use crate::cron::{CUM_DAYS, CronSchedule, SECS_PER_DAY, check_utc_offset, days_from_year_start_checked, days_in_month_leap, de_bounded_vec, is_leap_year};
+use crate::cron::{CronSchedule, SECS_PER_DAY, check_utc_offset, days_in_month_leap, de_bounded_vec, is_leap_year};
+use crate::days_from_civil;
 #[cfg(feature = "cron-tz")]
 use crate::tz::CronTimeZone;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -105,12 +106,6 @@ fn push_daily_window(dst: &mut Vec<(u32, u32)>, start_sec: u32, end_sec: u32) ->
   Ok(())
 }
 
-fn days_from_civil(year: i64, month: u8, day: u8) -> Option<i64> {
-  let leap = is_leap_year(year);
-  ret_if!(!(1..=12).contains(&month) || day == 0 || day > days_in_month_leap(leap, month), None);
-  days_from_year_start_checked(year)?.checked_add(i64::from(CUM_DAYS[usize::from(leap)][usize::from(month - 1)]) + i64::from(day - 1))
-}
-
 fn normalize_ranges<T: Ord + Copy>(items: &mut Vec<(T, T)>) {
   items.sort_unstable_by_key(|&(s, e)| (s, e));
   let mut write = 0usize;
@@ -185,8 +180,9 @@ impl ExclusionCalendar {
 
   /// Excludes a Gregorian calendar date (`year`, `month` in `1..=12`, `day` in `1..=31`).
   pub fn exclude_date(self, year: i32, month: u8, day: u8) -> Result<Self, CalendarError> {
-    let epoch_day = days_from_civil(i64::from(year), month, day).ok_or_else(|| CalendarError(format!("invalid calendar date {year:04}-{month:02}-{day:02}")))?;
-    self.exclude_epoch_day(epoch_day)
+    let y = i64::from(year);
+    ensure!((1..=12).contains(&month) && day >= 1 && day <= days_in_month_leap(is_leap_year(y), month), CalendarError(format!("invalid calendar date {year:04}-{month:02}-{day:02}")));
+    self.exclude_epoch_day(days_from_civil(y, u32::from(month), u32::from(day)))
   }
 
   /// Excludes a daily second-of-day blackout window `[start_sec, end_sec)`.
