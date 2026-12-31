@@ -88,9 +88,9 @@ impl<T: ?Sized> Clone for ScopedService<T> {
   }
 }
 
-pub(super) struct CombinedLease<T: ?Sized> {
-  pub(super) service: Arc<T>,
-  pub(super) use_site: Context,
+pub(crate) struct CombinedLease<T: ?Sized> {
+  pub(crate) service: Arc<T>,
+  pub(crate) use_site: Context,
 }
 
 enum ScopedRepr<T: ?Sized> {

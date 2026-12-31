@@ -1,6 +1,6 @@
 use super::{
   disposable::{Disposable, DisposerFn, EffectEntry, EffectOutput, InternalDisposer, SyncMode, UpdateHookFn, in_active_apply},
-  state::{DisposedCleanup, Fiber, FiberData, FiberSnapshot, FiberState},
+  state::{DisposedCleanup, Fiber, FiberData, FiberSnapshot, FiberState, release_combined_lease_backrefs},
 };
 use crate::{
   component::ComponentRuntime,
@@ -336,7 +336,8 @@ impl Fiber {
   }
   #[inline]
   fn finish_disposed_cleanup(&self, cleanup: DisposedCleanup) {
-    let DisposedCleanup { base_ctx, declared_provisions, runtime_id, old_inject, pending_update, has_provider_entry, contender_keys, withheld_contender_keys, dependencies } = cleanup;
+    let DisposedCleanup { base_ctx, declared_provisions, runtime_id, old_inject, pending_update, has_provider_entry, contender_keys, withheld_contender_keys, dependencies, combined_leases } = cleanup;
+    release_combined_lease_backrefs(combined_leases);
     if old_inject.is_some() || has_provider_entry {
       self.inner.root.bump_adm_structural();
     }
@@ -488,15 +489,15 @@ impl Fiber {
     (d.live, d.needs_reeval, d.needs_restart, d.observed) = (false, false, false, d.requested);
     clear_driver.then(|| d.driver_active = false);
     let has_provider_entry = std::mem::take(&mut d.has_provider_entry);
-    let (pending_update, contender_keys, withheld_contender_keys, dependencies) = match d.cold.as_deref_mut() {
+    let (pending_update, contender_keys, withheld_contender_keys, dependencies, combined_leases) = match d.cold.as_deref_mut() {
       Some(c) => {
         c.optional_ids.clear();
         if !self.inner.is_root {
           c.failure = None;
         }
-        (c.pending_update.take(), std::mem::take(&mut c.contender_keys), std::mem::take(&mut c.withheld_contender_keys), std::mem::take(&mut c.dependencies))
+        (c.pending_update.take(), std::mem::take(&mut c.contender_keys), std::mem::take(&mut c.withheld_contender_keys), std::mem::take(&mut c.dependencies), std::mem::take(&mut c.combined_leases))
       }
-      None => (None, Vec::new(), Vec::new(), RealmMap::default()),
+      None => (None, Vec::new(), Vec::new(), RealmMap::default(), Vec::new()),
     };
     self.set_state_locked(d, FiberState::Disposed);
     let (base_ctx, declared_provisions, runtime_id, old_inject) = if self.inner.is_root {
@@ -508,7 +509,7 @@ impl Fiber {
       let rt_id = d.runtime.take().and_then(|r| r.remove_fiber(self.id()).then_some(r.id));
       (base, decl, rt_id, old_inj)
     };
-    DisposedCleanup { base_ctx, declared_provisions, runtime_id, old_inject, pending_update, has_provider_entry, contender_keys, withheld_contender_keys, dependencies }
+    DisposedCleanup { base_ctx, declared_provisions, runtime_id, old_inject, pending_update, has_provider_entry, contender_keys, withheld_contender_keys, dependencies, combined_leases }
   }
   pub(super) fn take_inline_driver(&self) -> Option<BoxFuture<'_, ()>> {
     let bits = self.inner.state_bits.load(Ordering::Acquire);
