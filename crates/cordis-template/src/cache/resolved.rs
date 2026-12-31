@@ -23,8 +23,20 @@ type ScopedByPath = FastMap<Arc<Path>, ScopeMap>;
 type FlatPaths = FastMap<Arc<str>, (Blake3Hash, Arc<Path>)>;
 type HashPathTable = FastMap<Blake3Hash, Option<Arc<Path>>>;
 type PlanCallEntry = (u32, Option<Box<[u8]>>, Option<Box<[u8]>>);
-type PlanNode = (Arc<CompiledTemplate>, Arc<ExecProgram>, Option<Arc<Path>>, Vec<Option<PlanCallEntry>>);
-type ResolvedPlanCall<'a> = (&'a CompiledTemplate, &'a ExecProgram, Option<&'a Path>, u32, Option<&'a [u8]>, Option<&'a [u8]>);
+struct PlanNode {
+  template: Arc<CompiledTemplate>,
+  program: Arc<ExecProgram>,
+  path: Option<Arc<Path>>,
+  calls: Vec<Option<PlanCallEntry>>,
+}
+pub(crate) struct ResolvedPlanCall<'a> {
+  pub(crate) template: &'a CompiledTemplate,
+  pub(crate) program: &'a ExecProgram,
+  pub(crate) path: Option<&'a Path>,
+  pub(crate) child_idx: u32,
+  pub(crate) prop_map: Option<&'a [u8]>,
+  pub(crate) slot_map: Option<&'a [u8]>,
+}
 #[derive(Default)]
 pub(crate) struct ResolvedPlan {
   nodes: Vec<PlanNode>,
@@ -32,26 +44,26 @@ pub(crate) struct ResolvedPlan {
 impl ResolvedPlan {
   #[inline]
   pub(crate) fn root_prog(&self, tpl: &CompiledTemplate) -> Option<(&ExecProgram, Option<&Path>)> {
-    self.nodes.first().filter(|n| std::ptr::eq(Arc::as_ptr(&n.0), tpl)).map(|n| (n.1.as_ref(), n.2.as_deref()))
+    self.nodes.first().filter(|n| std::ptr::eq(Arc::as_ptr(&n.template), tpl)).map(|n| (n.program.as_ref(), n.path.as_deref()))
   }
   #[inline]
   pub(crate) fn call(&self, node_idx: u32, call_idx: u32) -> Option<ResolvedPlanCall<'_>> {
-    let (child_idx, pm, sm) = self.nodes[node_idx as usize].3.get(call_idx as usize)?.as_ref()?;
+    let (child_idx, pm, sm) = self.nodes[node_idx as usize].calls.get(call_idx as usize)?.as_ref()?;
     let c = &self.nodes[*child_idx as usize];
-    Some((c.0.as_ref(), c.1.as_ref(), c.2.as_deref(), *child_idx, pm.as_deref(), sm.as_deref()))
+    Some(ResolvedPlanCall { template: c.template.as_ref(), program: c.program.as_ref(), path: c.path.as_deref(), child_idx: *child_idx, prop_map: pm.as_deref(), slot_map: sm.as_deref() })
   }
   fn build(tpl: &Arc<CompiledTemplate>, root_path: Option<&Arc<Path>>, graph: &ResolvedGraph) -> Option<Arc<Self>> {
-    let mut nodes = vec![(Arc::clone(tpl), tpl.summary_flags().2.then(|| tpl.exec_program_arc())?, root_path.cloned(), Vec::new())];
+    let mut nodes = vec![PlanNode { template: Arc::clone(tpl), program: tpl.summary_flags().has_comp.then(|| tpl.exec_program_arc())?, path: root_path.cloned(), calls: Vec::new() }];
     let mut node_index: FastMap<(*const CompiledTemplate, Option<Arc<Path>>), u32> = FastMap::default();
     node_index.insert((Arc::as_ptr(tpl), root_path.cloned()), 0);
     for cur in 0.. {
-      let Some((cur_tpl, cur_prog, cur_path)) = nodes.get(cur).map(|n| (Arc::clone(&n.0), Arc::clone(&n.1), n.2.clone())) else { break };
-      if !cur_tpl.summary_flags().2 || cur_prog.components.is_empty() {
+      let Some((cur_tpl, cur_prog, cur_path)) = nodes.get(cur).map(|n| (Arc::clone(&n.template), Arc::clone(&n.program), n.path.clone())) else { break };
+      if !cur_tpl.summary_flags().has_comp || cur_prog.components.is_empty() {
         continue;
       }
       let (prog, allow_flat) = (cur_prog.as_ref(), !(cur_path.is_some() && root_path.map(Arc::as_ref) != cur_path.as_deref()));
       let scope_map = (!cur_tpl.imports.is_empty()).then(|| cur_path.as_deref().and_then(|p| graph.scoped.scope_map(p))).flatten();
-      nodes[cur].3 = prog
+      nodes[cur].calls = prog
         .components
         .iter()
         .map(|comp| {
@@ -61,7 +73,7 @@ impl ResolvedPlan {
           let (plen, slen) = prog.fill_call_maps(comp, &cprog, &mut pm, &mut sm);
           let idx = *node_index.entry((Arc::as_ptr(&ct), cp.clone())).or_insert_with(|| {
             let i = nodes.len() as u32;
-            nodes.push((ct, cprog, cp, Vec::new()));
+            nodes.push(PlanNode { template: ct, program: cprog, path: cp, calls: Vec::new() });
             i
           });
           Some((idx, (plen > 0).then(|| pm.into_boxed_slice()), (slen > 0).then(|| sm.into_boxed_slice())))
@@ -201,8 +213,10 @@ impl ResolvedEntry {
     if let Some(plan) = self.plan.get() {
       return plan.as_ref();
     }
-    let (_, has_loop, has_comp, _) = self.tpl.summary_flags();
-    (has_comp && (has_loop || self.warm.swap(true, AtomicOrdering::Relaxed))).then(|| self.plan.get_or_init(|| ResolvedPlan::build(&self.tpl, Some(&self.root_path), &self.graph)).as_ref()).flatten()
+    let summary = self.tpl.summary_flags();
+    (summary.has_comp && (summary.has_loop || self.warm.swap(true, AtomicOrdering::Relaxed)))
+      .then(|| self.plan.get_or_init(|| ResolvedPlan::build(&self.tpl, Some(&self.root_path), &self.graph)).as_ref())
+      .flatten()
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub(crate) fn is_inline_safe(&self) -> bool {
@@ -222,15 +236,15 @@ fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
   fn visit<'a>(
     g: &'a ResolvedGraph, p: Option<&'a Path>, t: &'a CompiledTemplate, act: &mut Vec<*const CompiledTemplate>, seen: &mut FastSet<*const CompiledTemplate>, st: &mut (usize, usize),
   ) -> bool {
-    let (ptr, (has_host, has_loop, has_comp, op_count)) = (std::ptr::from_ref(t), t.summary_flags());
-    *st = (st.0.saturating_add(op_count), st.1.saturating_add(t.estimated_size));
-    if act.len() > DEFAULT_MAX_COMPONENT_DEPTH || act.contains(&ptr) || has_host || has_loop || st.1 > 16 * 1024 || st.0 > 256 {
+    let (ptr, summary) = (std::ptr::from_ref(t), t.summary_flags());
+    *st = (st.0.saturating_add(summary.op_count), st.1.saturating_add(t.estimated_size));
+    if act.len() > DEFAULT_MAX_COMPONENT_DEPTH || act.contains(&ptr) || summary.has_host || summary.has_loop || st.1 > 16 * 1024 || st.0 > 256 {
       return false;
     }
     seen.insert(ptr);
     act.push(ptr);
     let prog = t.exec_program();
-    let ok = !has_comp
+    let ok = !summary.has_comp
       || prog.components.iter().all(|comp| {
         let name = prog.pool_str(comp.name);
         g.scoped
@@ -240,7 +254,13 @@ fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
     (act.pop(), ok).1
   }
   let (mut act, mut seen, mut st) = (Vec::new(), FastSet::default(), (0, 0));
-  let ok_u = |c: &CompiledTemplate, seen: &mut FastSet<*const CompiledTemplate>| !seen.insert(std::ptr::from_ref(c)) || matches!(c.summary_flags(), (false, false, _, _));
+  let ok_u = |c: &CompiledTemplate, seen: &mut FastSet<*const CompiledTemplate>| {
+    if !seen.insert(std::ptr::from_ref(c)) {
+      return true;
+    }
+    let s = c.summary_flags();
+    !s.has_host && !s.has_loop
+  };
   visit(g, g.scoped.root.as_deref(), tpl, &mut act, &mut seen, &mut st)
     && g.components.values().all(|c| ok_u(c.as_ref(), &mut seen))
     && g.scoped.by_path.values().flat_map(|m| m.values().map(|(_, c)| c)).all(|c| ok_u(c, &mut seen))

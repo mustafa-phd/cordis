@@ -231,7 +231,13 @@ impl<T, const N: usize> InlineSlots<T, N> {
   }
 }
 
-struct MappedProps<'a>(&'a ExecProgram, &'a [((u32, u32), FastPropArg)], &'a [Cow<'a, TemplateValue>], Option<&'a [u8]>, Option<&'a [u32]>);
+struct MappedProps<'a> {
+  program: &'a ExecProgram,
+  entries: &'a [((u32, u32), FastPropArg)],
+  values: &'a [Cow<'a, TemplateValue>],
+  prop_map: Option<&'a [u8]>,
+  sorted_order: Option<&'a [u32]>,
+}
 
 #[derive(Clone, Copy)]
 enum Props<'a> {
@@ -252,10 +258,10 @@ impl<'a> Props<'a> {
       Self::Slice(s, Some(idx)) => idx.get(name).and_then(|&i| s.get(i)).map(|(_, v)| v.as_ref()),
       Self::Slice(s, None) => s.iter().find(|&&(k, _)| k.len() == name.len() && k == name).map(|(_, v)| v.as_ref()),
       Self::Mapped(mp) => {
-        if let Some(order) = mp.4 {
-          order.binary_search_by(|&i| mp.0.pool_str(mp.1[i as usize].0).cmp(name)).ok().and_then(|pos| mp.2.get(order[pos] as usize).map(Cow::as_ref))
+        if let Some(order) = mp.sorted_order {
+          order.binary_search_by(|&i| mp.program.pool_str(mp.entries[i as usize].0).cmp(name)).ok().and_then(|pos| mp.values.get(order[pos] as usize).map(Cow::as_ref))
         } else {
-          mp.1.iter().enumerate().find(|(_, (ks, _))| ks.1 as usize == name.len() && mp.0.pool_str(*ks) == name).and_then(|(i, _)| mp.2.get(i).map(Cow::as_ref))
+          mp.entries.iter().enumerate().find(|(_, (ks, _))| ks.1 as usize == name.len() && mp.program.pool_str(*ks) == name).and_then(|(i, _)| mp.values.get(i).map(Cow::as_ref))
         }
       }
     }
@@ -266,7 +272,7 @@ impl<'a> Props<'a> {
       Self::Root(m) => m.iter().any(|(k, v)| f(k, v)),
       Self::Single(k, v) => f(k, v),
       Self::Slice(s, _) => s.iter().any(|(k, v)| f(k, v.as_ref())),
-      Self::Mapped(mp) => mp.1.iter().zip(mp.2).any(|(&(ks, _), v)| f(mp.0.pool_str(ks), v.as_ref())),
+      Self::Mapped(mp) => mp.entries.iter().zip(mp.values).any(|(&(ks, _), v)| f(mp.program.pool_str(ks), v.as_ref())),
     };
     if !stop && let Some(s) = schema {
       let _ = s.iter().filter_map(|(k, v)| v.as_ref().map(|d| (k, d))).any(|(k, d)| self.get(k).is_none() && f(k, d));
@@ -289,7 +295,7 @@ impl<'a, 'e> EvalEnv<'a, 'e> {
   }
   #[inline]
   fn get_prop_field(&self, prop_id: u32, prog: &ExecProgram, check_props_key: bool) -> (Option<&'a TemplateValue>, bool) {
-    let mapped = |mp: &MappedProps<'a>| mp.3.map(|m| m.get(prop_id as usize).copied().filter(|&s| s != u8::MAX).and_then(|s| mp.2.get(s as usize).map(Cow::as_ref)));
+    let mapped = |mp: &MappedProps<'a>| mp.prop_map.map(|m| m.get(prop_id as usize).copied().filter(|&s| s != u8::MAX).and_then(|s| mp.values.get(s as usize).map(Cow::as_ref)));
     if check_props_key {
       match (self.props, self.prop_schema) {
         (Props::Empty, None) => return (None, false),

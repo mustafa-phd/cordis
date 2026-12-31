@@ -284,28 +284,38 @@ mod native {
     let extractor = ClientIpKeyExtractor::new(&cfg.trust_proxy);
     register_with(ctx, cfg, extractor, |_| false)
   }
+  struct RateLimitState<E: KeyExtractor, S> {
+    store: RateLimitStore<Option<E::Key>>,
+    extractor: E,
+    skip: S,
+    config: RateLimitConfig,
+    limit_header: HeaderValue,
+    limit_text: String,
+  }
   pub fn register_with<E: KeyExtractor, S: Fn(&crate::Request) -> bool + Send + Sync + 'static>(
     ctx: &cordis_core::Context, cfg: RateLimitConfig, extractor: E, skip: S,
   ) -> Result<cordis_core::Disposable, crate::ServerError> {
-    let limit_str = cfg.max.to_string();
-    let limit_val = HeaderValue::from_bytes(limit_str.as_bytes()).unwrap_or_else(|_| HeaderValue::from_static("0"));
-    let st = Arc::new((RateLimitStore::<Option<E::Key>>::new(&cfg), extractor, skip, cfg, limit_val, limit_str));
+    let limit_text = cfg.max.to_string();
+    let limit_header = HeaderValue::from_bytes(limit_text.as_bytes()).unwrap_or_else(|_| HeaderValue::from_static("0"));
+    let st = Arc::new(RateLimitState { store: RateLimitStore::<Option<E::Key>>::new(&cfg), extractor, skip, config: cfg, limit_header, limit_text });
     on_request!(ctx, move |p, next| {
-      bail_if!((st.2)(&p.req), next());
-      let r = st.0.check(st.1.extract(&p.req));
+      bail_if!((st.skip)(&p.req), next());
+      let r = st.store.check(st.extractor.extract(&p.req));
       if r.allowed {
-        st.3.add_headers.then(|| {
+        st.config.add_headers.then(|| {
           let (rem_val, rst_val) = (u64_header_value(r.remaining), u64_header_value(r.reset_secs));
           p.res.with_headers(|h| {
-            h.set_ntex_header(HeaderName::from_static("x-ratelimit-limit"), st.4.clone());
+            h.set_ntex_header(HeaderName::from_static("x-ratelimit-limit"), st.limit_header.clone());
             h.set_ntex_header(HeaderName::from_static("x-ratelimit-remaining"), rem_val);
             h.set_ntex_header(HeaderName::from_static("x-ratelimit-reset"), rst_val);
           });
         });
         return next();
       }
-      let mut err = crate::HttpError::new(429, Some(st.3.error_message.clone())).with_code("RATE_LIMITED");
-      st.3.add_headers.then(|| err.headers.extend([("x-ratelimit-limit".into(), st.5.clone()), ("x-ratelimit-remaining".into(), "0".into()), ("retry-after".into(), r.reset_secs.to_string())]));
+      let mut err = crate::HttpError::new(429, Some(st.config.error_message.clone())).with_code("RATE_LIMITED");
+      st.config
+        .add_headers
+        .then(|| err.headers.extend([("x-ratelimit-limit".into(), st.limit_text.clone()), ("x-ratelimit-remaining".into(), "0".into()), ("retry-after".into(), r.reset_secs.to_string())]));
       Box::pin(std::future::ready(Ok(Err(err.into()))))
     })
     .map_err(Into::into)

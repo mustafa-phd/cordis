@@ -245,7 +245,8 @@ where
   let mut deb = dev_watch_debouncer(win, specs.len());
   tokio::pin!(shutdown);
   while let Some(batch) = tokio::select! { () = &mut shutdown => None, b = next_debounced_batch(&mut wctx.rx, &wctx.overflow, &mut deb) => b } {
-    let mut reloaded = reload_watch_batch(&spec, &batch, specs, (&wctx.fs, wctx.fs_debounce_ms, &wctx.tx, &wctx.overflow), "cordis build --watch").await;
+    let sink = WatchEventSink { fs: &wctx.fs, debounce_ms: wctx.fs_debounce_ms, tx: &wctx.tx, overflowed: &wctx.overflow };
+    let mut reloaded = reload_watch_batch(&spec, &batch, specs, sink, "cordis build --watch").await;
     if let Some(env) = reloaded.env.take() {
       *current_env = env;
     }
@@ -256,10 +257,17 @@ where
   }
   Ok(())
 }
+#[derive(Clone, Copy)]
+pub(super) struct WatchEventSink<'a> {
+  pub(super) fs: &'a Fs,
+  pub(super) debounce_ms: u64,
+  pub(super) tx: &'a mpsc::Sender<DevWatchEvent>,
+  pub(super) overflowed: &'a Arc<AtomicBool>,
+}
 pub(super) async fn reload_watch_batch(
-  reload_spec: &WatchReloadSpec, batch: &WatchBatch<DevWatchEvent>, current_specs: &[ResolvedPluginBuild], sink: (&Fs, u64, &mpsc::Sender<DevWatchEvent>, &Arc<AtomicBool>), log_prefix: &'static str,
+  reload_spec: &WatchReloadSpec, batch: &WatchBatch<DevWatchEvent>, current_specs: &[ResolvedPluginBuild], sink: WatchEventSink<'_>, log_prefix: &'static str,
 ) -> WatchBatchReload {
-  let overflowed = batch.overflowed || sink.3.swap(false, Ordering::AcqRel);
+  let overflowed = batch.overflowed || sink.overflowed.swap(false, Ordering::AcqRel);
   let (env, updated) = match reload_spec.reload_on_batch((&batch.items, overflowed), current_specs, sink, log_prefix).await {
     Some((env, updated)) => (Some(env), updated),
     None => (None, None),
@@ -319,8 +327,7 @@ impl WatchReloadSpec {
     Self { config_path, build, env, base_process_env, config_overrides, plugins }
   }
   async fn reload_on_batch(
-    &self, (batch_items, overflowed): (&[DevWatchEvent], bool), current_specs: &[ResolvedPluginBuild], (fs, fs_debounce_ms, tx, ov): (&Fs, u64, &mpsc::Sender<DevWatchEvent>, &Arc<AtomicBool>),
-    log_prefix: &'static str,
+    &self, (batch_items, overflowed): (&[DevWatchEvent], bool), current_specs: &[ResolvedPluginBuild], sink: WatchEventSink<'_>, log_prefix: &'static str,
   ) -> Option<ReloadedWatchSpecs> {
     let input = DevSpecReloadInput {
       config_path: &self.config_path,
@@ -334,7 +341,7 @@ impl WatchReloadSpec {
       Ok((new_specs, env)) => {
         let (changed_any, changed) = diff_plugin_specs(current_specs, &new_specs);
         let true = changed_any else { return Some((env, None)) };
-        match spawn_plugin_watchers(fs, &new_specs, fs_debounce_ms, tx, ov).await {
+        match spawn_plugin_watchers(sink.fs, &new_specs, sink.debounce_ms, sink.tx, sink.overflowed).await {
           Ok(new_ws) => Some((env, Some((new_specs, new_ws, changed)))),
           Err(e) => (eprintln!("{log_prefix}: failed to update plugin watchers after config reload: {e}"), Some((env, None))).1,
         }

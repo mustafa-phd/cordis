@@ -269,9 +269,15 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
       let (base_ctx, mut realms) = (ctx.clone(), HashMap::new());
       let iso = apply_decl_isolates(&base_ctx, &init, &mut realms, &env.global_realms)?;
       let inner = start_inner(&iso, &init, &env).await?;
-      let state = Arc::new(Mutex::new((init, realms, inner, false)));
+      struct SpecControllerState {
+        config: ConfigValue,
+        realms: HashMap<String, cordis_core::RealmId>,
+        inner: Option<Fiber>,
+        aborted: bool,
+      }
+      let state = Arc::new(Mutex::new(SpecControllerState { config: init, realms, inner, aborted: false }));
       let (ctrl_signal, abort_st) = (ctx.fiber().signal(), Arc::clone(&state));
-      ctrl_signal.on_abort(move || lock(&abort_st).3 = true);
+      ctrl_signal.on_abort(move || lock(&abort_st).aborted = true);
       let (u_st, u_env, u_ctx, u_sig) = (Arc::clone(&state), env, base_ctx, ctrl_signal);
       let _sub = ctx.fiber().on_update(move |next_cfg, _| {
         let (u_st, u_env, u_ctx, u_sig) = (Arc::clone(&u_st), u_env.clone(), u_ctx.clone(), u_sig.clone());
@@ -279,17 +285,17 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
           let next = Arc::unwrap_or_clone(next_cfg.downcast::<ConfigValue>().map_err(|_| crate::wasm_host::cerr("spec update config type mismatch"))?);
           let (old, iso) = {
             let mut st = lock(&u_st);
-            let false = (st.3 || u_sig.is_aborted() || st.0 == next) else { return Ok(()) };
-            let iso = apply_decl_isolates(&u_ctx, &next, &mut st.1, &u_env.global_realms)?;
-            st.0 = next.clone();
-            (st.2.take(), iso)
+            let false = (st.aborted || u_sig.is_aborted() || st.config == next) else { return Ok(()) };
+            let iso = apply_decl_isolates(&u_ctx, &next, &mut st.realms, &u_env.global_realms)?;
+            st.config = next.clone();
+            (st.inner.take(), iso)
           };
           dispose_opt(old).await;
-          let false = (lock(&u_st).3 || u_sig.is_aborted()) else { return Ok(()) };
+          let false = (lock(&u_st).aborted || u_sig.is_aborted()) else { return Ok(()) };
           let started = start_inner(&iso, &next, &u_env).await?;
           let dispose = {
             let mut st = lock(&u_st);
-            if st.3 || u_sig.is_aborted() { started } else { std::mem::replace(&mut st.2, started) }
+            if st.aborted || u_sig.is_aborted() { started } else { std::mem::replace(&mut st.inner, started) }
           };
           dispose_opt(dispose).await;
           Ok(())
@@ -299,7 +305,7 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
         Box::pin(async move {
           let prev = {
             let mut st = lock(&state);
-            (st.3 = true, st.2.take()).1
+            (st.aborted = true, st.inner.take()).1
           };
           dispose_opt(prev).await;
           Ok(())

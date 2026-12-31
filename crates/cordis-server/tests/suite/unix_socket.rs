@@ -131,7 +131,7 @@ async fn unix_socket_stale_recovery_active_rejection_and_non_socket_protection()
   let missing = dir.join("no-such-parent").join("srv.sock");
   let ctx_missing = Context::new();
   let err = Server::start(&ctx_missing, ServerConfig::default().with_unix_socket(missing.to_str().unwrap()).with_unix_socket_mode(0o600)).await;
-  assert_internal_err(err, "staging directory");
+  assert_internal_err(err, "parent directory");
   assert!(!missing.parent().unwrap().exists());
 }
 

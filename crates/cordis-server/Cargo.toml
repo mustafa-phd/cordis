@@ -14,10 +14,10 @@ static-files = ["dep:cordis-fs"]
 cors = []
 acl = []
 rate-limit = ["forwarded"]
-ssr = ["dep:cordis-ssr"]
+ssr = ["dep:cordis-ssr", "cordis-ssr/runtime"]
 tls = ["ntex/rustls", "cordis-http/tls"]
 compression = ["cordis-http/compression"]
-json = ["dep:serde_json"]
+json = ["dep:serde_json", "cordis-ssr?/json"]
 
 [dependencies]
 bytes = { workspace = true }
@@ -25,7 +25,7 @@ cordis-core = { path = "../cordis-core" }
 cordis-http = { path = "../cordis-http", default-features = false }
 cordis-integrity = { path = "../cordis-integrity", default-features = false, features = ["hash"] }
 cordis-spec = { path = "../cordis-spec" }
-cordis-ssr = { path = "../cordis-ssr", optional = true }
+cordis-ssr = { path = "../cordis-ssr", default-features = false, optional = true }
 futures-util = { workspace = true }
 httpdate = { workspace = true }
 percent-encoding = { workspace = true }

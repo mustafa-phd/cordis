@@ -168,7 +168,7 @@ impl SpanMeta {
   }
 
   pub(super) fn current_fields_arc(&self) -> Option<SpanFieldsArc> {
-    self.with_fields(|f| f.cloned())
+    self.with_fields(|f| f.map(Arc::clone))
   }
 
   pub(super) fn fork(&self, tracestate: Option<Arc<TraceState>>) -> Arc<Self> {

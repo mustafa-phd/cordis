@@ -5,7 +5,7 @@ use crate::{
   ir::{DEFAULT_SLOT, EscapeContext, IrOp, PropArg},
 };
 use cordis_ssr::{
-  __internal::{TagOpenError, find_closing_brace, scan_close_tag, scan_close_tag_exact, scan_html_attr_with, scan_tag_open_with},
+  __internal::{HtmlAttrVal, TagOpenError, find_closing_brace, scan_close_tag, scan_close_tag_exact, scan_html_attr_with, scan_tag_open_with},
   TemplateValue,
 };
 use std::collections::BTreeMap;
@@ -102,14 +102,14 @@ fn scan_component_attr<'a>(header: &'a str, mut p: usize, base_off: usize, sp: i
   };
   let val = match attr.val {
     None => ComponentAttrVal::Bool,
-    Some((val_start, None, rs, re)) if bytes[val_start] == b'{' => {
+    Some(HtmlAttrVal { raw_start: val_start, quote: None, content_start: rs, content_end: re }) if bytes[val_start] == b'{' => {
       if re > rs + 1 && bytes[re - 1] == b'}' && find_closing_brace(&header[rs + 1..re]) == Some(re - rs - 2) {
         ComponentAttrVal::Expr { src: &header[rs + 1..re - 1], offset: base_off + rs + 1 }
       } else {
         return Err(TemplateError::parse("unquoted `{expr}` component attribute cannot contain trailing characters; quote the value or use a single `{expr}`", sp(base_off + val_start)));
       }
     }
-    Some((_, _, rs, re)) => ComponentAttrVal::Str(&header[rs..re]),
+    Some(HtmlAttrVal { content_start: rs, content_end: re, .. }) => ComponentAttrVal::Str(&header[rs..re]),
   };
   Ok(Some((attr.name, val, attr.next)))
 }

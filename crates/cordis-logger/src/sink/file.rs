@@ -57,6 +57,20 @@ impl FileExporterConfig {
   }
   builder_setters!(with_exporter_config(exporter: ExporterConfig), with_rotation(rotation: RotationPolicy), with_max_files(max_files: Option<usize>));
 }
+#[derive(Clone, Copy)]
+struct LastArchive {
+  bucket: u64,
+  stamp_buf: [u8; 16],
+  stamp_len: usize,
+  seq: u64,
+}
+#[derive(Clone, Copy)]
+pub(super) struct BucketWindow {
+  pub(super) bucket: u64,
+  pub(super) start_ms: u64,
+  pub(super) end_ms: u64,
+  pub(super) should_rotate: bool,
+}
 pub(super) struct FileState {
   dir: CapDir,
   file_name: String,
@@ -66,7 +80,7 @@ pub(super) struct FileState {
   write_buf: Vec<u8>,
   pub(super) size: u64,
   bucket: Option<u64>,
-  last_archive: Option<(u64, [u8; 16], usize, u64)>,
+  last_archive: Option<LastArchive>,
   archives: Option<VecDeque<CachedArchive>>,
   pub(super) last_error: Arc<ErrorSlot>,
 }
@@ -74,21 +88,21 @@ impl FileState {
   const fn cadence_secs(&self) -> u64 {
     if self.policy.0 == 0 { 86_400 } else { self.policy.0 / 1_000 }
   }
-  pub(super) fn bucket_for(&self, ts: u64) -> (u64, u64, u64, bool) {
+  pub(super) fn bucket_for(&self, ts: u64) -> BucketWindow {
     let bms = self.policy.0;
     if bms == 0 {
-      return (0, 0, u64::MAX, false);
+      return BucketWindow { bucket: 0, start_ms: 0, end_ms: u64::MAX, should_rotate: false };
     }
     if let Some(c) = self.bucket {
       let b0 = c.saturating_mul(bms);
       let b1 = b0.saturating_add(bms);
       if ts >= b0 && ts < b1 {
-        return (c, b0, b1.saturating_sub(1), false);
+        return BucketWindow { bucket: c, start_ms: b0, end_ms: b1.saturating_sub(1), should_rotate: false };
       }
     }
     let b = ts / bms;
     let b0 = b.saturating_mul(bms);
-    (b, b0, b0.saturating_add(bms).saturating_sub(1), self.bucket.is_some_and(|c| b > c && self.size > 0))
+    BucketWindow { bucket: b, start_ms: b0, end_ms: b0.saturating_add(bms).saturating_sub(1), should_rotate: self.bucket.is_some_and(|c| b > c && self.size > 0) }
   }
   fn open_in_dir(&mut self, override_bucket: Option<u64>) -> io::Result<()> {
     let file = open_regular_file_in_dir(&self.dir, OsStr::new(&self.file_name), true)?;
@@ -126,7 +140,7 @@ impl FileState {
       Ok(_) => {}
     }
     let (sb, sl, mut seq) = match self.last_archive {
-      Some((b, sb, sl, s)) if b == archive_bucket => (sb, sl, s.checked_add(1).ok_or_else(|| invalid("archive sequence overflow"))?),
+      Some(LastArchive { bucket, stamp_buf, stamp_len, seq }) if bucket == archive_bucket => (stamp_buf, stamp_len, seq.checked_add(1).ok_or_else(|| invalid("archive sequence overflow"))?),
       _ => {
         let (days, hour, min, len) = match self.cadence_secs() {
           3_600 => (archive_bucket / 24, (archive_bucket % 24) as usize, 0, 13),
@@ -158,7 +172,7 @@ impl FileState {
             let _ = self.dir.remove_file(&cand);
             return Err(e);
           }
-          self.last_archive = Some((archive_bucket, sb, sl, seq));
+          self.last_archive = Some(LastArchive { bucket: archive_bucket, stamp_buf: sb, stamp_len: sl, seq });
           return Ok(Some((OsString::from(cand), sb, seq)));
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -166,7 +180,7 @@ impl FileState {
         Err(e) if e.kind() == io::ErrorKind::Unsupported => match self.dir.symlink_metadata(&cand) {
           Err(me) if me.kind() == io::ErrorKind::NotFound => {
             self.dir.rename(&self.file_name, &self.dir, &cand)?;
-            self.last_archive = Some((archive_bucket, sb, sl, seq));
+            self.last_archive = Some(LastArchive { bucket: archive_bucket, stamp_buf: sb, stamp_len: sl, seq });
             return Ok(Some((OsString::from(cand), sb, seq)));
           }
           Ok(_) => {}
@@ -212,7 +226,7 @@ impl FileState {
   pub(super) fn write_batch(&mut self, ts: u64, bytes: &[u8]) -> io::Result<()> {
     let (rec_len, (bms, max_b)) = (bytes.len() as u64, self.policy);
     let over_size = max_b != u64::MAX && self.size > 0 && self.size.saturating_add(rec_len) > max_b;
-    let (b, _, _, crossed) = self.bucket_for(ts);
+    let BucketWindow { bucket: b, should_rotate: crossed, .. } = self.bucket_for(ts);
     let b = if bms == 0 { if over_size { ts / (self.cadence_secs() * 1_000) } else { 0 } } else { b };
     if bms > 0 && !crossed && self.bucket.is_none_or(|cur| b > cur) {
       self.bucket = Some(b);

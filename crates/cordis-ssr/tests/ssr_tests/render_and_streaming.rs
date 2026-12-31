@@ -10198,7 +10198,7 @@ console.log(JSON.stringify(summary));
   );
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 #[tokio::test]
 async fn unified_defer_and_island_runtime_single_source_of_truth_and_dedup() {
   let opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=");

@@ -5,7 +5,7 @@ use crate::{
   ir::{EscapeContext, ExprId, IrOp, SanitizedAttrKind},
 };
 use cordis_ssr::{
-  __internal::{AttrScanError, HtmlAttr, decode_entities, decode_entities_strict, find_byte2, find_closing_brace, scan_html_attr_with},
+  __internal::{AttrScanError, HtmlAttr, HtmlAttrVal, decode_entities, decode_entities_strict, find_byte2, find_closing_brace, scan_html_attr_with},
   AttrKind, classify_attr, is_blocked_fragment_id, write_escaped_attr,
 };
 use std::borrow::Cow;
@@ -100,7 +100,7 @@ impl<'a> Scanner<'a, '_> {
       }
       if let Some(slot_target) = slot_out.as_deref_mut()
         && attr.name.eq_ignore_ascii_case("slot")
-        && let Some((_, _, rs, re)) = attr.val
+        && let Some(HtmlAttrVal { content_start: rs, content_end: re, .. }) = attr.val
         && !self.src[rs..re].is_empty()
         && find_byte2(b'{', b'}', &bytes[rs..re]).is_none()
       {
@@ -140,19 +140,19 @@ impl<'a> Scanner<'a, '_> {
     Ok(if let [IrOp::TextExpr { expr, span, .. }] = parts.as_slice() { AttrDyn::Single(*expr, *span) } else { AttrDyn::Parts(parts) })
   }
   fn emit_html_attr(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, ws_start: usize, need_space: bool, attr: &HtmlAttr<'_>) -> Result<bool, TemplateError> {
-    let (src, has_braces) = (self.src, attr.val.is_some_and(|(_, _, rs, re)| find_byte2(b'{', b'}', &self.src.as_bytes()[rs..re]).is_some()));
+    let (src, has_braces) = (self.src, attr.val.is_some_and(|v| find_byte2(b'{', b'}', &self.src.as_bytes()[v.content_start..v.content_end]).is_some()));
     let push_raw = |out: &mut String, end: usize| {
       out.extend(need_space.then_some(' '));
       out.push_str(&src[ws_start..end]);
     };
     let kind = classify_attr(attr.name);
     if kind == AttrKind::Blocked {
-      if has_braces && let Some((_, _, rs, re)) = attr.val {
+      if has_braces && let Some(HtmlAttrVal { content_start: rs, content_end: re, .. }) = attr.val {
         let _ = self.scan_sub_range(rs, re, EscapeContext::AttrQuoted)?;
       }
       return Ok(true);
     }
-    let Some((val_start, quoted, rs, re)) = attr.val else {
+    let Some(HtmlAttrVal { raw_start: val_start, quote: quoted, content_start: rs, content_end: re }) = attr.val else {
       (kind != AttrKind::DomId).then(|| push_raw(lit, self.i));
       return Ok(kind == AttrKind::DomId);
     };

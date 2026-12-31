@@ -24,7 +24,13 @@ const MAX_EXPR_INSTRS: usize = MAX_EXPR_NODES * 4;
 type StrSpan = (u32, u32);
 type OpRange = (u32, u32);
 type WriteCtx = Option<EscapeContext>;
-type InlineSummary = (bool, bool, bool, usize);
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct InlineSummary {
+  pub(crate) has_host: bool,
+  pub(crate) has_loop: bool,
+  pub(crate) has_comp: bool,
+  pub(crate) op_count: usize,
+}
 #[inline(always)]
 fn check_max(cond: bool, msg: impl FnOnce() -> String) -> Result<(), TemplateError> {
   if cond { Ok(()) } else { Err(TemplateError::Codec(msg())) }

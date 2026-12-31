@@ -224,7 +224,7 @@ impl MemoryFs {
     store.touch_parent(key, now_millis());
     Ok((hw && !events.is_empty()).then_some((root.to_owned(), events)))
   }
-  pub(super) fn remove_sync_inner(&self, url: Url, recursive: bool, _ctx: &OpContext) -> FsResult<()> {
+  pub(super) fn remove_sync_inner(&self, url: Url, recursive: bool) -> FsResult<()> {
     let fast = self.try_fast_write(&url, |store, root, key, trail, hw| {
       store.entries.contains_key(key).then(|| self.remove_in_store(store, (root, key), (trail, recursive, hw), &url)).transpose().map(|p| (p.is_some().then_some(()), p.flatten()))
     })?;

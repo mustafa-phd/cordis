@@ -257,7 +257,13 @@ impl StreamingMode {
     if user_agent.is_some_and(is_html_limited_bot) { Self::InOrder } else { Self::OutOfOrder }
   }
 }
-type HeaderEntry = (u64, bool, String, String);
+#[derive(Clone)]
+struct HeaderEntry {
+  seq: u64,
+  replace: bool,
+  name: String,
+  value: String,
+}
 type HeaderBucket = (usize, Vec<HeaderEntry>);
 #[derive(Clone)]
 struct ResponseMetaState {
@@ -294,7 +300,7 @@ impl ResponseMetaState {
     if let Some(map) = self.headers.as_deref() {
       map.values().for_each(|(_, es)| flat.extend(es));
     }
-    flat.sort_unstable_by_key(|e| e.0);
+    flat.sort_unstable_by_key(|e| e.seq);
     flat
   }
   fn try_set_header(&mut self, name: String, value: String, replace: bool) -> bool {
@@ -306,7 +312,7 @@ impl ResponseMetaState {
     if nc > self.max_headers || nb > self.max_header_bytes {
       return false;
     }
-    let entry = (self.next_seq, replace, name, value);
+    let entry = HeaderEntry { seq: self.next_seq, replace, name, value };
     self.next_seq = self.next_seq.wrapping_add(1);
     let map = self.headers.get_or_insert_with(Default::default);
     if let Some((bts, es)) = map.get_mut(low_key) {
@@ -327,7 +333,7 @@ impl ResponseMetaState {
 impl PartialEq for ResponseMetaState {
   fn eq(&self, o: &Self) -> bool {
     (self.status, self.sealed, self.max_headers, self.max_header_bytes, self.count, self.bytes) == (o.status, o.sealed, o.max_headers, o.max_header_bytes, o.count, o.bytes)
-      && self.sorted_entries().into_iter().zip(o.sorted_entries()).all(|(&(_, r1, ref k1, ref v1), &(_, r2, ref k2, ref v2))| (r1, k1, v1) == (r2, k2, v2))
+      && self.sorted_entries().into_iter().zip(o.sorted_entries()).all(|(a, b)| (a.replace, &a.name, &a.value) == (b.replace, &b.name, &b.value))
   }
 }
 impl Eq for ResponseMetaState {}
@@ -398,11 +404,11 @@ impl ResponseMeta {
       set_status(status);
     }
     if g.count > 0 {
-      for &(_, replace, ref k, ref v) in g.sorted_entries() {
-        if replace {
-          set_header(k, v);
+      for entry in g.sorted_entries() {
+        if entry.replace {
+          set_header(&entry.name, &entry.value);
         } else {
-          append_header(k, v);
+          append_header(&entry.name, &entry.value);
         }
       }
     }
@@ -418,12 +424,12 @@ impl ResponseMeta {
     lock(&self.0.state).status
   }
   pub fn headers(&self) -> Vec<(String, String)> {
-    lock(&self.0.state).sorted_entries().into_iter().map(|(_, _, k, v)| (k.clone(), v.clone())).collect()
+    lock(&self.0.state).sorted_entries().into_iter().map(|e| (e.name.clone(), e.value.clone())).collect()
   }
   pub fn header_values(&self, name: &str) -> Vec<String> {
     let mut low_buf = [0u8; DEFAULT_MAX_HEADER_NAME_BYTES];
     let Some(low_key) = ascii_lower_stack(name, &mut low_buf) else { return Vec::new() };
-    lock(&self.0.state).headers.as_deref().and_then(|m| m.get(low_key)).map_or_else(Vec::new, |(_, es)| es.iter().map(|(_, _, _, v)| v.clone()).collect())
+    lock(&self.0.state).headers.as_deref().and_then(|m| m.get(low_key)).map_or_else(Vec::new, |(_, es)| es.iter().map(|e| e.value.clone()).collect())
   }
   fn try_mutate(&self, f: impl FnOnce(&mut ResponseMetaState) -> bool) -> bool {
     let mut g = lock(&self.0.state);
@@ -458,7 +464,7 @@ impl ResponseMeta {
     }
   }
   pub fn apply_headers(&self, mut set: impl FnMut(&str, &str), mut append: impl FnMut(&str, &str)) {
-    let ops: Vec<_> = lock(&self.0.state).sorted_entries().into_iter().map(|&(_, r, ref k, ref v)| (r, k.clone(), v.clone())).collect();
+    let ops: Vec<_> = lock(&self.0.state).sorted_entries().into_iter().map(|e| (e.replace, e.name.clone(), e.value.clone())).collect();
     ops.iter().for_each(|(r, k, v)| if *r { set(k, v) } else { append(k, v) });
   }
 }

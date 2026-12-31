@@ -193,7 +193,7 @@ impl BufferedWalk {
     let clean = !std::mem::take(&mut self.dirty_tail);
     push_seg(&mut self.segs, out, seg, budget, clean);
   }
-  fn is_blocked<T: TmplSink>(&mut self, _out: &str, tmpl: &T, budget: &mut WalkBudget, scanning: bool) -> bool {
+  fn is_blocked<T: TmplSink>(&self, tmpl: &T, budget: &WalkBudget, scanning: bool) -> bool {
     self.blocked_defer || if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { (scanning || self.track_rawtext) && budget.in_rawtext() }
   }
 }
@@ -221,7 +221,7 @@ impl WalkMode for BufferedWalk {
       return None;
     }
     if self.in_order {
-      if !self.is_blocked(out, tmpl, budget, scanning) {
+      if !self.is_blocked(tmpl, budget, scanning) {
         self.push_seg_clean(out, Seg::Head(v), budget);
       }
       return None;
@@ -231,12 +231,12 @@ impl WalkMode for BufferedWalk {
   fn on_root_attrs<T: TmplSink>(&mut self, is_body: bool, attrs: Attrs, out: &mut String, tmpl: &T, budget: &mut WalkBudget, scanning: bool) {
     if !self.in_order && self.hoist_head {
       self.hs.hoisted.extend([if is_body { Html::BodyAttrs(attrs) } else { Html::HtmlAttrs(attrs) }]);
-    } else if self.in_order && (self.is_head || !self.is_blocked(out, tmpl, budget, scanning)) {
+    } else if self.in_order && (self.is_head || !self.is_blocked(tmpl, budget, scanning)) {
       self.push_seg_clean(out, Seg::RootAttrs(is_body, attrs), budget);
     }
   }
-  fn on_island_preload<T: TmplSink>(&mut self, preload: Html, out: &mut String, tmpl: &T, budget: &mut WalkBudget, scanning: bool) {
-    if (self.hoist_head || self.hoist_island_preload) && !self.is_blocked(out, tmpl, budget, scanning) {
+  fn on_island_preload<T: TmplSink>(&mut self, preload: Html, _out: &mut String, tmpl: &T, budget: &mut WalkBudget, scanning: bool) {
+    if (self.hoist_head || self.hoist_island_preload) && !self.is_blocked(tmpl, budget, scanning) {
       self.hs.hoisted.extend([preload]);
     }
   }
@@ -254,7 +254,7 @@ impl WalkMode for BufferedWalk {
   fn on_async<T: TmplSink>(
     &mut self, (_fb_node, err_fb): (Option<Html>, Option<Box<Html>>), content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget, scanning: bool,
   ) -> Option<(Option<Html>, Option<u64>)> {
-    let blocked = self.is_blocked(out, tmpl, budget, scanning);
+    let blocked = self.is_blocked(tmpl, budget, scanning);
     self.in_order = true;
     let id = push_pend(&mut self.pend.0, &mut self.pend.1, err_fb, content, budget)?;
     if blocked {
@@ -267,7 +267,7 @@ impl WalkMode for BufferedWalk {
     None
   }
   fn on_deferred<T: TmplSink>(&mut self, key: Cow<'static, str>, fut: DeferFut, out: &mut String, tmpl: &T, budget: &mut WalkBudget, scanning: bool) {
-    if self.is_blocked(out, tmpl, budget, scanning) {
+    if self.is_blocked(tmpl, budget, scanning) {
       return;
     }
     self.in_order = true;

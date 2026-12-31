@@ -565,7 +565,7 @@ pub(crate) fn for_each_html_attr<'a>(s: &'a str, mut f: impl FnMut(&'a str, Opti
       break;
     }
     match scan_html_attr_with(s, pos, b.len(), |_, _| Ok(Some(1))) {
-      Ok(Some(a)) if f(a.name, a.val.map(|(_, _, vs, ve)| &s[vs..ve])) => return true,
+      Ok(Some(a)) if f(a.name, a.val.map(|v| &s[v.content_start..v.content_end])) => return true,
       Ok(Some(a)) => pos = a.next,
       Ok(None) => pos += 1,
       Err(_) => break,
@@ -574,10 +574,17 @@ pub(crate) fn for_each_html_attr<'a>(s: &'a str, mut f: impl FnMut(&'a str, Opti
   false
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtmlAttrVal {
+  pub raw_start: usize,
+  pub quote: Option<char>,
+  pub content_start: usize,
+  pub content_end: usize,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HtmlAttr<'a> {
   pub name: &'a str,
   pub after_name: usize,
-  pub val: Option<(usize, Option<char>, usize, usize)>,
+  pub val: Option<HtmlAttrVal>,
   pub next: usize,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -606,7 +613,7 @@ pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_br
     while let Some(off) = memchr2(qb, b'{', &slice[cur..]) {
       cur += off;
       if slice[cur] == qb {
-        return Ok(Some(HtmlAttr { name, after_name, val: Some((val_start, Some(qb as char), val_start + 1, cur)), next: cur + 1 }));
+        return Ok(Some(HtmlAttr { name, after_name, val: Some(HtmlAttrVal { raw_start: val_start, quote: Some(qb as char), content_start: val_start + 1, content_end: cur }), next: cur + 1 }));
       }
       cur += on_brace(&src[cur..end], true).map_err(|()| AttrScanError::UnbalancedBrace(cur))?.ok_or(AttrScanError::UnclosedQuote(val_start))?;
     }
@@ -631,5 +638,5 @@ pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_br
   if val_start == cur {
     return Err(AttrScanError::MissingValue(val_start));
   }
-  Ok(Some(HtmlAttr { name, after_name, val: Some((val_start, None, val_start, cur)), next: cur }))
+  Ok(Some(HtmlAttr { name, after_name, val: Some(HtmlAttrVal { raw_start: val_start, quote: None, content_start: val_start, content_end: cur }), next: cur }))
 }

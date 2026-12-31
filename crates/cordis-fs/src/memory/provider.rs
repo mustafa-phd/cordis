@@ -254,11 +254,11 @@ impl FsProvider for MemoryFs {
       Ok((Box::new(h) as Box<dyn FileHandle>, pending))
     })
   }
-  fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-    ready_fut(self.remove_sync_inner(url, recursive, ctx))
+  fn remove(&self, url: Url, recursive: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+    ready_fut(self.remove_sync_inner(url, recursive))
   }
-  fn remove_sync(&self, url: &Url, recursive: bool, ctx: &OpContext) -> Option<FsResult<()>> {
-    Some(self.remove_sync_inner(url.clone(), recursive, ctx))
+  fn remove_sync(&self, url: &Url, recursive: bool, _ctx: &OpContext) -> Option<FsResult<()>> {
+    Some(self.remove_sync_inner(url.clone(), recursive))
   }
   fn stat(&self, url: Url, follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
     ready_fut(self.read_lookup(url, follow, false, false, Some(virtual_root_stats), |_, _, entry, trail, u| check_trail_dir(trail, entry.is_dir(), u).map(|()| entry.stats())))

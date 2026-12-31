@@ -48,7 +48,7 @@ impl Fiber {
       });
     }
   }
-  fn run_sync_fallback_cleanup(&self, (signal, tasks_cancel, mut disposables, provisions, combined_leases): CleanupParts, complete: bool) {
+  fn run_sync_fallback_cleanup(&self, CleanupParts { signal, tasks_cancel, mut disposables, provisions, combined_leases }: CleanupParts, complete: bool) {
     release_combined_lease_backrefs(combined_leases);
     if !provisions.is_empty() {
       self.detach_provisions_from_providers(&provisions);
@@ -283,7 +283,7 @@ impl Fiber {
       if !self.inner.is_root {
         self.set_state_locked(&mut d, FiberState::Unloading);
       }
-      let (signal, tasks_cancel, disposables, provisions, combined_leases) = d.take_cleanup_parts();
+      let CleanupParts { signal, tasks_cancel, disposables, provisions, combined_leases } = d.take_cleanup_parts();
       let fast_deps = (signal.is_none() && tasks_cancel.is_none() && disposables.is_empty() && provisions.is_empty() && self.inner.active_tasks.load(Ordering::Acquire) == 0).then(|| {
         d.live = false;
         d.cold.as_deref_mut().map_or_else(RealmMap::default, |c| {

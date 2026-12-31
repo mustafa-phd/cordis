@@ -3,7 +3,7 @@ mod exec;
 mod shard;
 mod task;
 
-pub(super) use exec::{schedule_after_job, schedule_repeat_job};
+pub(super) use exec::{RepeatFireTimes, schedule_after_job, schedule_repeat_job};
 pub(super) use shard::{JobRecord, Shard, ShardInner, ShardSync, Slot};
 pub(super) use task::{AfterTask, CtxTask, IntoRunOutcome, JobBody, RepeatBody, RepeatSpec, RepeatTask, RepeatTaskFn, RunOutcome, ZeroArgTask, validate_options};
 
@@ -228,7 +228,7 @@ fn reclaimer_loop(reclaimer: &'static Reclaimer) {
           if st.queue.capacity() > SHARD_SLOTS_SHRINK_THRESHOLD {
             st.queue.shrink_to_fit();
           }
-          st = reclaimer.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+          st = reclaimer.cvar.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
           continue;
         };
         let now = st.now();
@@ -240,11 +240,11 @@ fn reclaimer_loop(reclaimer: &'static Reclaimer) {
         }
         #[cfg(feature = "reclaim-test-hooks")]
         if st.virtual_now.is_some() {
-          st = reclaimer.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+          st = reclaimer.cvar.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
           continue;
         }
         let wait_dur = top.deadline.saturating_duration_since(now);
-        st = reclaimer.cvar.wait_timeout(st, wait_dur).unwrap_or_else(|e| e.into_inner()).0;
+        st = reclaimer.cvar.wait_timeout(st, wait_dur).unwrap_or_else(std::sync::PoisonError::into_inner).0;
       }
     };
     if let Some(s) = entry.sched.upgrade()

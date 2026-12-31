@@ -20,7 +20,15 @@ use std::{
   sync::{Arc, Weak, atomic::Ordering},
 };
 
-type AsyncSlotTarget = (Arc<ServiceBinding>, Option<BindingChain>, SlotData, HopChecks, Option<ValueCheckFn>, Option<TypeId>, Option<bool>);
+struct AsyncSlotTarget {
+  binding: Arc<ServiceBinding>,
+  chain: Option<BindingChain>,
+  data: SlotData,
+  checks: HopChecks,
+  value_check: Option<ValueCheckFn>,
+  typed_key: Option<TypeId>,
+  slow_alias: Option<bool>,
+}
 enum FastOwnedHit<S: ?Sized> {
   Leased(Arc<CachePadded<Arc<S>>>),
   Bucket(usize, RealmId, usize),
@@ -532,9 +540,9 @@ impl ServiceRegistryInner {
     Ok((chain, slot, checks))
   }
   #[inline]
-  fn with_slot_and_cache<R>(&self, ctx: &Context, l: SlotLookup<'_>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>) -> Result<Option<R>, CoreError> {
+  fn with_slot_and_cache<R>(&self, ctx: &Context, l: &SlotLookup<'_>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>) -> Result<Option<R>, CoreError> {
     let si = self.shard_idx(l.name_hash, l.realm);
-    if let Some(hit) = self.lookup_typed_and_cache(ctx, si, &l) {
+    if let Some(hit) = self.lookup_typed_and_cache(ctx, si, l) {
       return hit.map(|(val, chk)| f(&val, chk)).transpose();
     }
     self.resolve_named_slot(
@@ -542,7 +550,7 @@ impl ServiceRegistryInner {
       NamedSlotLookup { shard_idx: si, name: l.name, realm: l.realm, allow_unmaterialized_lazy: false },
       |e| provider_visible_to(e.provider_is_root, &e.provider, ctx),
       |_, _, val, chk, typed_key, slow_alias| {
-        self.cache_slow_typed(ctx, si, &l, typed_key, slow_alias);
+        self.cache_slow_typed(ctx, si, l, typed_key, slow_alias);
         f(val.ok_or_else(|| CoreError::NotProvided(l.name.to_owned()))?, chk)
       },
     )
@@ -566,7 +574,7 @@ impl ServiceRegistryInner {
     let miss = || CoreError::NotProvided(name.to_owned());
     let mut f = Some(f);
     let lookup = SlotLookup { name, name_hash, typed, make_weak, realm, isolate_id: ctx.inner.isolate_id, tls_meta };
-    if let Some(res) = self.with_slot_and_cache(ctx, lookup, |val, chk| f.take().ok_or_else(miss)?(val, chk))? {
+    if let Some(res) = self.with_slot_and_cache(ctx, &lookup, |val, chk| f.take().ok_or_else(miss)?(val, chk))? {
       return Ok(res);
     }
     let (chain, slot, checks) = Self::resolve_bound_dep(af.as_ref(), name, realm)?;
@@ -585,11 +593,11 @@ impl ServiceRegistryInner {
       SlotData::Alias { target, target_hash, target_realm } => Ok(
         self
           .resolve_alias_or_err(ctx, &binding, check, (&target, target_hash, target_realm), |e| provider_visible_to(e.provider_is_root, &e.provider, ctx))?
-          .map(|(chain, td, checks)| (Arc::clone(chain.terminal()), Some(chain), td, checks, None, typed_key, Some(true))),
+          .map(|(chain, data, checks)| AsyncSlotTarget { binding: Arc::clone(chain.terminal()), chain: Some(chain), data, checks, value_check: None, typed_key, slow_alias: Some(true) }),
       ),
       other => {
         let slow_alias = matches!(other, SlotData::Lazy(_) | SlotData::AsyncLazy(_) | SlotData::StaleEager).then_some(false);
-        Ok(Some((binding, None, other, empty_hop_checks(), check, typed_key, slow_alias)))
+        Ok(Some(AsyncSlotTarget { binding, chain: None, data: other, checks: empty_hop_checks(), value_check: check, typed_key, slow_alias }))
       }
     }
   }
@@ -603,7 +611,7 @@ impl ServiceRegistryInner {
     if let Some(Some((val, chk))) = self.lookup_typed_and_cache(ctx, si, &l) {
       return to_scoped(&val, chk);
     }
-    if let Some((bound, chain, data, checks, chk, typed_key, slow_alias)) = self.load_async_slot_target(ctx, si, name, realm)? {
+    if let Some(AsyncSlotTarget { binding: bound, chain, data, checks, value_check: chk, typed_key, slow_alias }) = self.load_async_slot_target(ctx, si, name, realm)? {
       let raw = match (self.materialize_data_async(ctx, &bound, data).await?, &chain) {
         (Some(v), Some(ch)) => Some(self.apply_alias_decorators(ch, v)?),
         (other, _) => other,

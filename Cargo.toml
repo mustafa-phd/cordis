@@ -44,7 +44,6 @@ fast-glob = "1.1"
 fips203 = { version = "0.5.0", default-features = false, features = ["ml-kem-768"] }
 fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-65"] }
 flate2 = "1.1"
-form_urlencoded = { version = "1.2", default-features = false, features = ["alloc"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 getrandom = "0.4"
 httpdate = "1"
