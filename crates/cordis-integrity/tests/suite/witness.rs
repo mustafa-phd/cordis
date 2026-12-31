@@ -1096,22 +1096,22 @@ fn posix_witness_store_sigkill_mid_add_checkpoint_recovers_without_split_view() 
 fn witness_stores_reject_same_size_equivocation_and_non_empty_zero_root() {
   fn assert_store_invariants<S: WitnessStateStore>(store: &S) {
     let empty = WitnessOriginState::empty();
-    let bogus_zero_root = WitnessOriginState { tree_size: 0, merkle_root: blake3_hash(b"non-empty-zero-root"), head_hash: Blake3Hash::ZERO };
-    let bogus_zero_head = WitnessOriginState { tree_size: 0, merkle_root: empty.merkle_root, head_hash: blake3_hash(b"non-empty-zero-head") };
+    let bogus_zero = WitnessOriginState { tree_size: 0, merkle_root: blake3_hash(b"non-empty-zero-root"), head_hash: Blake3Hash::ZERO };
+    let bogus_zero_head = WitnessOriginState { tree_size: 0, merkle_root: empty.merkle_root, head_hash: blake3_hash(b"non-zero-empty-head") };
     let state_5a = WitnessOriginState { tree_size: 5, merkle_root: blake3_hash(b"root-5a"), head_hash: blake3_hash(b"head-5a") };
     let state_5b = WitnessOriginState { tree_size: 5, merkle_root: blake3_hash(b"root-5b"), head_hash: blake3_hash(b"head-5a") };
-    let state_5a_bad_head = WitnessOriginState { tree_size: 5, merkle_root: state_5a.merkle_root, head_hash: blake3_hash(b"head-5b") };
+    let state_5a_bad_head = WitnessOriginState { tree_size: 5, merkle_root: state_5a.merkle_root, head_hash: blake3_hash(b"head-5-equivocation") };
     let state_4 = WitnessOriginState { tree_size: 4, merkle_root: blake3_hash(b"root-4"), head_hash: blake3_hash(b"head-4") };
 
     // 1. advance_origin
-    assert!(matches!(store.advance_origin(ORIGIN_A, empty, bogus_zero_root), Err(IntegrityError::DigestMismatch { .. })));
+    assert!(matches!(store.advance_origin(ORIGIN_A, empty, bogus_zero), Err(IntegrityError::DigestMismatch { .. })));
     assert!(matches!(store.advance_origin(ORIGIN_A, empty, bogus_zero_head), Err(IntegrityError::DigestMismatch { .. })));
     assert_eq!(store.load_origin(ORIGIN_A).unwrap(), None);
 
     assert_eq!(store.advance_origin(ORIGIN_A, empty, empty).unwrap(), WitnessAdvanceOutcome::Advanced);
     assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(empty));
 
-    assert!(matches!(store.advance_origin(ORIGIN_A, empty, bogus_zero_root), Err(IntegrityError::DigestMismatch { .. })));
+    assert!(matches!(store.advance_origin(ORIGIN_A, empty, bogus_zero), Err(IntegrityError::DigestMismatch { .. })));
     assert!(matches!(store.advance_origin(ORIGIN_A, empty, bogus_zero_head), Err(IntegrityError::DigestMismatch { .. })));
     assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(empty));
 
@@ -1129,8 +1129,8 @@ fn witness_stores_reject_same_size_equivocation_and_non_empty_zero_root() {
     assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(state_5a));
 
     // 2. advance_origin_with_checkpoint
-    assert!(matches!(store.advance_origin_with_checkpoint(ORIGIN_B, empty, bogus_zero_root, "note-bad"), Err(IntegrityError::DigestMismatch { .. })));
-    assert!(matches!(store.advance_origin_with_checkpoint(ORIGIN_B, empty, bogus_zero_head, "note-bad"), Err(IntegrityError::DigestMismatch { .. })));
+    assert!(matches!(store.advance_origin_with_checkpoint(ORIGIN_B, empty, bogus_zero, "note-bad"), Err(IntegrityError::DigestMismatch { .. })));
+    assert!(matches!(store.advance_origin_with_checkpoint(ORIGIN_B, empty, bogus_zero_head, "note-bad-head"), Err(IntegrityError::DigestMismatch { .. })));
     assert_eq!(store.load_origin(ORIGIN_B).unwrap(), None);
     assert_eq!(store.load_checkpoint(ORIGIN_B).unwrap(), None);
 
@@ -1373,13 +1373,12 @@ fn tlog_witness_shared_trust_store_enforces_bound_signer_names_and_preserves_sta
 }
 
 #[test]
-fn tlog_witness_rejects_same_size_head_hash_equivocation_and_nonzero_empty_head() {
-  fn resign_with_head(cp: &LedgerCheckpoint, log_kp: &MlDsa65Keypair, head_hash: Blake3Hash) -> LedgerCheckpoint {
-    let mut forged = cp.clone();
-    forged.head_hash = head_hash;
-    let digest = LedgerCheckpoint::signing_payload_with_merkle_root(forged.version, &forged.origin, forged.entry_count, &forged.head_hash, &forged.merkle_root, &forged.key_id);
-    forged.signature = log_kp.secret_key().sign_deterministic(digest.as_bytes(), b"cordis:integrity:ledger-checkpoint:v1").unwrap();
-    forged
+fn witness_rejects_same_size_head_hash_equivocation_and_preserves_stored_note() {
+  fn resign_with_head(mut cp: LedgerCheckpoint, head_hash: Blake3Hash, log_kp: &MlDsa65Keypair) -> LedgerCheckpoint {
+    cp.head_hash = head_hash;
+    let digest = LedgerCheckpoint::signing_payload_with_merkle_root(cp.version, &cp.origin, cp.entry_count, &cp.head_hash, &cp.merkle_root, &cp.key_id);
+    cp.signature = log_kp.secret_key().sign_deterministic(digest.as_bytes(), b"cordis:integrity:ledger-checkpoint:v1").unwrap();
+    cp
   }
 
   fn run_scenario<S: WitnessStateStore>(store: S) {
@@ -1388,49 +1387,53 @@ fn tlog_witness_rejects_same_size_head_hash_equivocation_and_nonzero_empty_head(
     let cfg = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp.public_key().clone()).unwrap();
     let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg], store).unwrap().with_deterministic_signing(true);
 
-    // 1. Empty checkpoint (entry_count == 0) with non-zero head_hash is rejected before cosigning
+    // 1. Empty checkpoint (entry_count == 0) with non-zero head_hash is rejected with 422 before cosigning.
     let mut ledger = IntegrityLedger::new();
-    let empty_cp = ledger.sign_checkpoint_for_origin_deterministic(log_kp.secret_key(), ORIGIN_A).unwrap();
-    let bad_empty_cp = resign_with_head(&empty_cp, &log_kp, blake3_hash(b"non-zero-empty-head"));
-    let bad_empty_wire = AddCheckpointRequest::new(0, Vec::new(), bad_empty_cp).unwrap().format(ORIGIN_A).unwrap();
-    let empty_resp = witness.handle_add_checkpoint_at(&bad_empty_wire, 1_700_040_000).unwrap();
-    assert!(matches!(empty_resp, AddCheckpointResponse::Unprocessable { .. }), "expected Unprocessable, got {empty_resp:?}");
-    assert_eq!(empty_resp.status_code(), 422);
+    let cp0 = ledger.sign_checkpoint_for_origin_deterministic(log_kp.secret_key(), ORIGIN_A).unwrap();
+    let bogus_cp0 = resign_with_head(cp0, blake3_hash(b"bogus-empty-head"), &log_kp);
+    let bogus_wire0 = AddCheckpointRequest::new(0, Vec::new(), bogus_cp0).unwrap().format(ORIGIN_A).unwrap();
+    let resp0 = witness.handle_add_checkpoint_at(&bogus_wire0, 1_700_040_000).unwrap();
+    assert!(matches!(resp0, AddCheckpointResponse::Unprocessable { .. }), "expected Unprocessable, got {resp0:?}");
+    assert_eq!(resp0.status_code(), 422);
     assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), None);
     assert_eq!(witness.store().load_checkpoint(ORIGIN_A).unwrap(), None);
 
-    // 2. Bootstrap to size 5
+    // 2. Valid bootstrap 0 -> 5 succeeds and records tree_size, merkle_root, and head_hash.
     append_entries(&mut ledger, 0..5, "head-eq");
     let (cp5, wire5) = build_request_wire(&ledger, 0, &log_kp, ORIGIN_A, ORIGIN_A);
-    assert_eq!(witness.handle_add_checkpoint_at(&wire5, 1_700_040_010).unwrap().status_code(), 200);
-    let state5 = WitnessOriginState { tree_size: 5, merkle_root: ledger.merkle_root(), head_hash: ledger.head() };
-    let note5 = witness.store().load_checkpoint(ORIGIN_A).unwrap().expect("stored note at size 5");
-    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(state5));
+    let resp5 = witness.handle_add_checkpoint_at(&wire5, 1_700_040_010).unwrap();
+    assert_eq!(resp5.status_code(), 200);
+    let expected_state5 = WitnessOriginState { tree_size: 5, merkle_root: ledger.merkle_root(), head_hash: ledger.head() };
+    let original_note5 = witness.store().load_checkpoint(ORIGIN_A).unwrap().expect("stored note at size 5");
+    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(expected_state5));
 
-    // 3. Same-size, same-root checkpoint with different head_hash is rejected with 422 and preserves stored note
-    let equiv_cp5 = resign_with_head(&cp5, &log_kp, blake3_hash(b"equivocating-head-hash"));
-    let equiv_wire5 = AddCheckpointRequest::new(5, Vec::new(), equiv_cp5).unwrap().format(ORIGIN_A).unwrap();
-    let equiv_resp = witness.handle_add_checkpoint_at(&equiv_wire5, 1_700_040_020).unwrap();
-    assert!(matches!(equiv_resp, AddCheckpointResponse::Unprocessable { .. }), "expected Unprocessable, got {equiv_resp:?}");
-    assert_eq!(equiv_resp.status_code(), 422);
-    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(state5));
-    assert_eq!(witness.store().load_checkpoint(ORIGIN_A).unwrap().as_deref(), Some(note5.as_str()));
+    // 3. Same-size (5 -> 5), same-merkle_root, different-head_hash checkpoint is rejected with 422 and preserves stored note.
+    let equivocating_head = blake3_hash(b"equivocating-head-at-5");
+    assert_ne!(equivocating_head, ledger.head());
+    let equivocating_cp5 = resign_with_head(cp5, equivocating_head, &log_kp);
+    let equivocating_wire5 = AddCheckpointRequest::new(5, Vec::new(), equivocating_cp5).unwrap().format(ORIGIN_A).unwrap();
+    let resp_equiv = witness.handle_add_checkpoint_at(&equivocating_wire5, 1_700_040_020).unwrap();
+    assert!(matches!(resp_equiv, AddCheckpointResponse::Unprocessable { .. }), "expected Unprocessable, got {resp_equiv:?}");
+    assert_eq!(resp_equiv.status_code(), 422);
+    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(expected_state5));
+    assert_eq!(witness.store().load_checkpoint(ORIGIN_A).unwrap().as_deref(), Some(original_note5.as_str()));
 
-    // 4. Identical same-size retry still succeeds and refreshes cosignature timestamp
-    let (_, wire5_retry) = build_request_wire(&ledger, 5, &log_kp, ORIGIN_A, ORIGIN_A);
-    let retry_resp = witness.handle_add_checkpoint_at(&wire5_retry, 1_700_040_030).unwrap();
-    assert_eq!(retry_resp.status_code(), 200);
-    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(state5));
+    // 4. Identical same-size retry (5 -> 5) still succeeds and refreshes the cosignature.
+    let (_, retry_wire5) = build_request_wire(&ledger, 5, &log_kp, ORIGIN_A, ORIGIN_A);
+    let resp_retry = witness.handle_add_checkpoint_at(&retry_wire5, 1_700_040_030).unwrap();
+    assert_eq!(resp_retry.status_code(), 200);
+    assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(expected_state5));
 
-    // 5. Larger tree size updates head_hash cleanly
+    // 5. Larger tree size (5 -> 9) succeeds and updates head_hash.
     append_entries(&mut ledger, 5..9, "head-eq");
     let (_, wire9) = build_request_wire(&ledger, 5, &log_kp, ORIGIN_A, ORIGIN_A);
-    assert_eq!(witness.handle_add_checkpoint_at(&wire9, 1_700_040_040).unwrap().status_code(), 200);
+    let resp9 = witness.handle_add_checkpoint_at(&wire9, 1_700_040_040).unwrap();
+    assert_eq!(resp9.status_code(), 200);
     assert_eq!(witness.store().load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 9, merkle_root: ledger.merkle_root(), head_hash: ledger.head() }));
   }
 
   run_scenario(MemoryWitnessStore::new());
 
-  let tmp = TempDir::new("cordis-witness-head-hash-equiv");
+  let tmp = TempDir::new("cordis-witness-head-equivocation");
   run_scenario(PosixWitnessStore::new(tmp.path()).unwrap());
 }
