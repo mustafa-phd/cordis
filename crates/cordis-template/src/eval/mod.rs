@@ -28,7 +28,7 @@ const STR_CMP_CHUNK: usize = 64;
 static NULL_VALUE: TemplateValue = TemplateValue::Null;
 
 #[inline(always)]
-pub(super) fn fmt_i64_buf(buf: &mut [u8; 21], v: i64) -> &str {
+fn fmt_i64_buf(buf: &mut [u8; 21], v: i64) -> &str {
   std::str::from_utf8(cordis_integrity::ascii::fmt_i64(v, buf)).unwrap_or("")
 }
 
@@ -68,12 +68,12 @@ pub(crate) fn check_max_output_with_opts(len: usize, opts: &RenderOptions) -> Re
 
 #[derive(Debug, Clone)]
 pub struct VmBudget {
-  pub(super) limits: VmLimits,
-  pub(super) fuel_remaining: u64,
+  limits: VmLimits,
+  fuel_remaining: u64,
   cancel_floor: u64,
   loop_iterations: usize,
-  pub(super) alloc_remaining: usize,
-  pub(super) depth: usize,
+  alloc_remaining: usize,
+  depth: usize,
   cancel: Option<Arc<AtomicBool>>,
   abort: Option<AbortSignal>,
 }
@@ -107,7 +107,7 @@ impl VmBudget {
   }
   #[cold]
   #[inline(never)]
-  pub(super) fn alloc_exceeded(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
+  fn alloc_exceeded(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
     (self.alloc_remaining = 0, Err(vm_err(VmErrorKind::AllocationLimitExceeded { limit: self.limits.max_allocations }, sp))).1
   }
   #[inline(always)]
@@ -131,16 +131,16 @@ impl VmBudget {
     (self.loop_iterations <= self.limits.max_loop_iterations).then_some(()).ok_or_else(|| vm_err(VmErrorKind::LoopLimitExceeded { limit: self.limits.max_loop_iterations }, sp))
   }
   #[inline]
-  pub(super) fn check_cancelled(&self, sp: SourceSpan) -> Result<(), TemplateError> {
+  fn check_cancelled(&self, sp: SourceSpan) -> Result<(), TemplateError> {
     let cancelled = self.cancel.as_deref().is_some_and(|f| f.load(AtomicOrdering::Relaxed)) || self.abort.as_ref().is_some_and(AbortSignal::is_aborted);
     (!cancelled).then_some(()).ok_or_else(|| vm_err(VmErrorKind::Cancelled, sp))
   }
   #[inline]
-  pub(super) fn check_depth(&self, extra: usize, sp: SourceSpan) -> Result<(), TemplateError> {
+  fn check_depth(&self, extra: usize, sp: SourceSpan) -> Result<(), TemplateError> {
     (self.depth.saturating_add(extra) <= self.limits.max_depth).then_some(()).ok_or_else(|| vm_err(VmErrorKind::DepthExceeded { limit: self.limits.max_depth }, sp))
   }
   #[inline]
-  pub(super) fn charge_alloc(&mut self, units: usize, sp: SourceSpan) -> Result<(), TemplateError> {
+  fn charge_alloc(&mut self, units: usize, sp: SourceSpan) -> Result<(), TemplateError> {
     match self.alloc_remaining.checked_sub(units) {
       Some(rem) => {
         let _: () = self.alloc_remaining = rem;
@@ -150,10 +150,10 @@ impl VmBudget {
     }
   }
   #[inline(always)]
-  pub(super) fn charge_str_fuel_lazy(&mut self, len: usize, sp: impl FnOnce() -> SourceSpan) -> Result<(), TemplateError> {
+  fn charge_str_fuel_lazy(&mut self, len: usize, sp: impl FnOnce() -> SourceSpan) -> Result<(), TemplateError> {
     self.charge_fuel_lazy(len.div_ceil(STR_CMP_CHUNK) as u64, sp)
   }
-  pub(super) fn charge_loop_batch(&mut self, max_count: usize, fuel: u64, alloc: usize, max_depth: usize, sp: SourceSpan) -> Result<usize, TemplateError> {
+  fn charge_loop_batch(&mut self, max_count: usize, fuel: u64, alloc: usize, max_depth: usize, sp: SourceSpan) -> Result<usize, TemplateError> {
     let avail = self.limits.max_loop_iterations.saturating_sub(self.loop_iterations);
     if max_count == 0 || avail == 0 || self.depth.saturating_add(max_depth) > self.limits.max_depth || self.cancel_floor == u64::MAX {
       return Ok(0);
@@ -172,7 +172,7 @@ impl VmBudget {
     Ok(k)
   }
   #[inline(always)]
-  pub(super) fn try_commit_batch(&mut self, fuel: u64, alloc: usize, max_depth: usize) -> bool {
+  fn try_commit_batch(&mut self, fuel: u64, alloc: usize, max_depth: usize) -> bool {
     let ok =
       self.cancel_floor != u64::MAX && self.depth.saturating_add(max_depth) <= self.limits.max_depth && self.fuel_remaining.saturating_sub(self.cancel_floor) >= fuel && self.alloc_remaining >= alloc;
     ok.then(|| (self.fuel_remaining, self.alloc_remaining) = (self.fuel_remaining - fuel, self.alloc_remaining - alloc)).is_some()
@@ -180,7 +180,7 @@ impl VmBudget {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) enum SlotVal<'a> {
+enum SlotVal<'a> {
   #[default]
   Empty,
   Ref(&'a TemplateValue),
@@ -198,7 +198,7 @@ impl<'a> SlotVal<'a> {
   }
 }
 
-pub(super) enum InlineSlots<T, const N: usize> {
+enum InlineSlots<T, const N: usize> {
   Empty,
   Inline([T; N], usize),
   Heap(Vec<T>),
@@ -206,7 +206,7 @@ pub(super) enum InlineSlots<T, const N: usize> {
 
 impl<T, const N: usize> InlineSlots<T, N> {
   #[inline]
-  pub(super) fn new_with(len: usize, elem_bytes: usize, init: impl Fn() -> T, budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
+  fn new_with(len: usize, elem_bytes: usize, init: impl Fn() -> T, budget: &mut VmBudget, sp: SourceSpan) -> Result<Self, TemplateError> {
     match len {
       0 => Ok(Self::Empty),
       l if l <= N => Ok(Self::Inline(std::array::from_fn(|_| init()), l)),
@@ -214,7 +214,7 @@ impl<T, const N: usize> InlineSlots<T, N> {
     }
   }
   #[inline]
-  pub(super) fn as_slice(&self) -> &[T] {
+  fn as_slice(&self) -> &[T] {
     match self {
       Self::Empty => &[],
       Self::Inline(s, l) => &s[..*l],
@@ -222,7 +222,7 @@ impl<T, const N: usize> InlineSlots<T, N> {
     }
   }
   #[inline]
-  pub(super) fn as_mut_slice(&mut self) -> &mut [T] {
+  fn as_mut_slice(&mut self) -> &mut [T] {
     match self {
       Self::Empty => &mut [],
       Self::Inline(s, l) => &mut s[..*l],
@@ -231,16 +231,10 @@ impl<T, const N: usize> InlineSlots<T, N> {
   }
 }
 
-pub(super) struct MappedProps<'a>(
-  pub(super) &'a ExecProgram,
-  pub(super) &'a [((u32, u32), FastPropArg)],
-  pub(super) &'a [Cow<'a, TemplateValue>],
-  pub(super) Option<&'a [u8]>,
-  pub(super) Option<&'a [u32]>,
-);
+struct MappedProps<'a>(&'a ExecProgram, &'a [((u32, u32), FastPropArg)], &'a [Cow<'a, TemplateValue>], Option<&'a [u8]>, Option<&'a [u32]>);
 
 #[derive(Clone, Copy)]
-pub(super) enum Props<'a> {
+enum Props<'a> {
   Empty,
   Root(&'a HashMap<String, TemplateValue>),
   Single(&'a str, &'a TemplateValue),
@@ -250,7 +244,7 @@ pub(super) enum Props<'a> {
 
 impl<'a> Props<'a> {
   #[inline]
-  pub(super) fn get(&self, name: &str) -> Option<&'a TemplateValue> {
+  fn get(&self, name: &str) -> Option<&'a TemplateValue> {
     match self {
       Self::Empty => None,
       Self::Root(m) => m.get(name),
@@ -266,7 +260,7 @@ impl<'a> Props<'a> {
       }
     }
   }
-  pub(super) fn for_each_merged(&self, schema: Option<&'a PropSchema>, mut f: impl FnMut(&'a str, &'a TemplateValue) -> bool) {
+  fn for_each_merged(&self, schema: Option<&'a PropSchema>, mut f: impl FnMut(&'a str, &'a TemplateValue) -> bool) {
     let stop = match self {
       Self::Empty => false,
       Self::Root(m) => m.iter().any(|(k, v)| f(k, v)),
@@ -280,21 +274,21 @@ impl<'a> Props<'a> {
   }
 }
 
-pub(super) struct EvalEnv<'a, 'e> {
-  pub(super) props: Props<'a>,
-  pub(super) prop_schema: Option<&'a PropSchema>,
-  pub(super) slots: &'e [SlotVal<'e>],
-  pub(super) nonce: Option<&'a str>,
-  pub(super) require_nonce: bool,
+struct EvalEnv<'a, 'e> {
+  props: Props<'a>,
+  prop_schema: Option<&'a PropSchema>,
+  slots: &'e [SlotVal<'e>],
+  nonce: Option<&'a str>,
+  require_nonce: bool,
 }
 
 impl<'a, 'e> EvalEnv<'a, 'e> {
   #[inline]
-  pub(super) fn get_prop(&self, name: &str) -> Option<&'a TemplateValue> {
+  fn get_prop(&self, name: &str) -> Option<&'a TemplateValue> {
     self.props.get(name).or_else(|| self.prop_schema.and_then(|s| s.get(name)?.as_ref()))
   }
   #[inline]
-  pub(super) fn get_prop_field(&self, prop_id: u32, prog: &ExecProgram, check_props_key: bool) -> (Option<&'a TemplateValue>, bool) {
+  fn get_prop_field(&self, prop_id: u32, prog: &ExecProgram, check_props_key: bool) -> (Option<&'a TemplateValue>, bool) {
     let mapped = |mp: &MappedProps<'a>| mp.3.map(|m| m.get(prop_id as usize).copied().filter(|&s| s != u8::MAX).and_then(|s| mp.2.get(s as usize).map(Cow::as_ref)));
     if check_props_key {
       match (self.props, self.prop_schema) {
@@ -335,7 +329,7 @@ impl Seg {
   pub(crate) fn as_str(&self) -> Option<&str> {
     if let Self::Ready(s, _) = self { Some(s) } else { None }
   }
-  pub(super) fn approx_len(&self) -> usize {
+  fn approx_len(&self) -> usize {
     match self {
       Self::Ready(t, _) => t.len(),
       Self::Pending(fb, _) => 1usize.saturating_add(fb.as_deref().map_or(0, SegBuf::approx_len)),
@@ -360,7 +354,7 @@ impl SegBuf {
   pub(crate) fn is_empty(&self) -> bool {
     self.segs.is_empty() && self.buf.is_empty()
   }
-  pub(super) fn approx_len(&self) -> usize {
+  fn approx_len(&self) -> usize {
     self.segs.iter().fold(self.buf.len(), |a, s| a.saturating_add(s.approx_len()))
   }
   pub(crate) fn push_loading_text(&self, out: &mut String) -> TemplateChunkFlags {
@@ -376,12 +370,12 @@ impl SegBuf {
     out.push_str(&self.buf);
     flags
   }
-  pub(super) fn push_pending(&mut self, budget: &mut VmBudget, allow_async: bool, fb: Option<Arc<Self>>, source: PendingSource) -> Result<(), TemplateError> {
+  fn push_pending(&mut self, budget: &mut VmBudget, allow_async: bool, fb: Option<Arc<Self>>, source: PendingSource) -> Result<(), TemplateError> {
     allow_async.then_some(()).ok_or_else(|| TemplateError::Render("template contains async slots; use render_to_string_async or render_stream".into()))?;
     budget.charge_alloc(1usize.saturating_add(fb.as_deref().map_or(0, Self::approx_len)), SourceSpan::default())?;
     ((!self.buf.is_empty()).then(|| self.segs.push(Seg::Ready(std::mem::take(&mut self.buf), self.buf_flags))), self.segs.push(Seg::Pending(fb, source)), Ok(())).2
   }
-  pub(super) fn append_from(&mut self, src: &Self, budget: &mut VmBudget, allow_async: bool) -> Result<(), TemplateError> {
+  fn append_from(&mut self, src: &Self, budget: &mut VmBudget, allow_async: bool) -> Result<(), TemplateError> {
     self.buf_flags = self.buf_flags.intersect(src.buf_flags);
     for seg in &src.segs {
       match seg {
@@ -399,18 +393,18 @@ impl SegBuf {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct HostLookup<'a> {
-  pub global: &'a HostRegistry,
-  pub scoped: Option<&'a HostRegistry>,
+struct HostLookup<'a> {
+  global: &'a HostRegistry,
+  scoped: Option<&'a HostRegistry>,
 }
 
 impl<'a> HostLookup<'a> {
   #[inline(always)]
-  pub(super) fn contains_key(self, name: &str) -> bool {
+  fn contains_key(self, name: &str) -> bool {
     self.scoped.is_some_and(|s| s.contains_key(name)) || self.global.contains_key(name)
   }
   #[inline(always)]
-  pub(super) fn get(self, name: &str) -> Option<&'a HostEntry> {
+  fn get(self, name: &str) -> Option<&'a HostEntry> {
     self.scoped.and_then(|s| s.get(name)).or_else(|| self.global.get(name))
   }
 }
@@ -436,7 +430,7 @@ pub(crate) struct EvalCtx<'a> {
 
 impl<'a> EvalCtx<'a> {
   #[inline(always)]
-  pub(super) fn host_lookup(&self) -> HostLookup<'a> {
+  fn host_lookup(&self) -> HostLookup<'a> {
     HostLookup { global: self.hosts, scoped: self.scoped_hosts }
   }
 }

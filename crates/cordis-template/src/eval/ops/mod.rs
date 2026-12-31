@@ -18,33 +18,33 @@ use crate::{
 use cordis_ssr::{TemplateChunkFlags, TemplateValue};
 use std::{cell::RefCell, path::Path};
 
-pub(super) enum SlotState {
+enum SlotState {
   Unrendered,
   Empty,
   Buffered(Box<SegBuf>),
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct FrameScope<'a>(pub(super) Option<&'a Path>, pub(super) Option<&'a ScopeMap>);
+struct FrameScope<'a>(Option<&'a Path>, Option<&'a ScopeMap>);
 
 #[derive(Clone, Copy)]
-pub(super) struct EvalFrame<'a> {
-  pub(super) prog: &'a ExecProgram,
-  pub(super) chunk_flags: TemplateChunkFlags,
-  pub(super) scope: FrameScope<'a>,
-  pub(super) plan_node: Option<u32>,
-  pub(super) env: &'a EvalEnv<'a, 'a>,
-  pub(super) slots: Option<&'a SlotScope<'a>>,
+struct EvalFrame<'a> {
+  prog: &'a ExecProgram,
+  chunk_flags: TemplateChunkFlags,
+  scope: FrameScope<'a>,
+  plan_node: Option<u32>,
+  env: &'a EvalEnv<'a, 'a>,
+  slots: Option<&'a SlotScope<'a>>,
 }
 
-pub(super) type ComponentSlot = ((u32, u32), (u32, u32), BlockBatch);
+type ComponentSlot = ((u32, u32), (u32, u32), BlockBatch);
 
 pub(super) struct SlotScope<'a> {
-  pub(super) prog: &'a ExecProgram,
-  pub(super) slots: &'a [ComponentSlot],
-  pub(super) states: &'a [RefCell<SlotState>],
-  pub(super) slot_map: Option<&'a [u8]>,
-  pub(super) parent: EvalFrame<'a>,
+  prog: &'a ExecProgram,
+  slots: &'a [ComponentSlot],
+  states: &'a [RefCell<SlotState>],
+  slot_map: Option<&'a [u8]>,
+  parent: EvalFrame<'a>,
 }
 
 impl<'a> SlotScope<'a> {
@@ -71,15 +71,15 @@ pub(super) struct TplCall<'a> {
 }
 
 pub(super) struct Eval<'b, 'a> {
-  pub(super) budget: &'b mut VmBudget,
-  pub(super) ctx: &'b EvalCtx<'a>,
-  pub(super) root_path: Option<&'a Path>,
-  pub(super) depth: usize,
-  pub(super) op_depth: usize,
-  pub(super) allow_async: bool,
-  pub(super) raw_attr_mode: bool,
-  pub(super) tag_has_nonce: bool,
-  pub(super) scratch: SegBuf,
+  budget: &'b mut VmBudget,
+  ctx: &'b EvalCtx<'a>,
+  root_path: Option<&'a Path>,
+  depth: usize,
+  op_depth: usize,
+  allow_async: bool,
+  raw_attr_mode: bool,
+  tag_has_nonce: bool,
+  scratch: SegBuf,
   comp_cache: Option<Box<[Option<CachedCall<'a>>; COMP_CACHE_SIZE]>>,
 }
 
@@ -88,7 +88,7 @@ impl<'b, 'a> Eval<'b, 'a> {
     Self { budget, ctx, root_path, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false, tag_has_nonce: false, scratch: SegBuf::default(), comp_cache: None }
   }
   #[inline(always)]
-  pub(super) fn with_op_depth<T>(&mut self, sp: SourceSpan, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
+  fn with_op_depth<T>(&mut self, sp: SourceSpan, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
     if self.op_depth >= self.ctx.limits.max_depth {
       return Err(vm_err(VmErrorKind::DepthExceeded { limit: self.ctx.limits.max_depth }, sp));
     }
@@ -97,14 +97,14 @@ impl<'b, 'a> Eval<'b, 'a> {
     (self.op_depth -= 1, r).1
   }
   #[inline]
-  pub(super) fn exec_maybe_batched(&mut self, range: (u32, u32), extra_fuel: u64, batch: BlockBatch, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
+  fn exec_maybe_batched(&mut self, range: (u32, u32), extra_fuel: u64, batch: BlockBatch, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     if batch.straight_line && !self.raw_attr_mode && self.budget.try_commit_batch(extra_fuel + u64::from(batch.static_fuel), batch.static_bytes as usize, usize::from(batch.max_depth)) {
       return exec_straight_line(frame.prog.ops_slice(range), frame.prog, frame.env, self.ctx.host_lookup(), self.budget, &mut out.buf, &mut self.tag_has_nonce);
     }
     (extra_fuel > 0).then(|| self.budget.charge_fuel(extra_fuel, SourceSpan::default())).transpose()?;
     self.exec_ops(frame.prog.ops_slice(range), frame, out)
   }
-  pub(super) fn eval_buffered(&mut self, range: (u32, u32), frame: EvalFrame<'_>, sp: SourceSpan, raw_attr: bool, allow_async: bool, bump_depth: bool) -> Result<SegBuf, TemplateError> {
+  fn eval_buffered(&mut self, range: (u32, u32), frame: EvalFrame<'_>, sp: SourceSpan, raw_attr: bool, allow_async: bool, bump_depth: bool) -> Result<SegBuf, TemplateError> {
     let mut tmp = std::mem::take(&mut self.scratch);
     tmp.buf.clear();
     tmp.buf_flags = frame.chunk_flags;
@@ -124,7 +124,7 @@ impl<'b, 'a> Eval<'b, 'a> {
     res
   }
   #[inline(always)]
-  pub(super) fn eval_child(&mut self, t: ChildTarget<'_>, props: Props<'_>, slots: Option<&SlotScope<'_>>, out: &mut SegBuf) -> Result<(), TemplateError> {
+  fn eval_child(&mut self, t: ChildTarget<'_>, props: Props<'_>, slots: Option<&SlotScope<'_>>, out: &mut SegBuf) -> Result<(), TemplateError> {
     self.depth += 1;
     let res = self.eval_tpl(TplCall { target: t, props, slots }, out);
     self.depth -= 1;
@@ -179,15 +179,15 @@ impl<'b, 'a> Eval<'b, 'a> {
     self.exec_maybe_batched(prog.root_range, 0, prog.root_batch, EvalFrame { prog, chunk_flags, scope, plan_node, env: &env, slots: call.slots }, out)
   }
   fn run_loop_slice<'s>(&mut self, lp_idx: u32, sp: SourceSpan, slice: &'s [TemplateValue], frame: EvalFrame<'s>, out: &mut SegBuf) -> Result<(), TemplateError> {
-    let (_, item_slot, index_slot, _, body, _, est_body_bytes, batch) = frame.prog.loops[lp_idx as usize];
-    if est_body_bytes > 0 {
-      out.buf.reserve(slice.len().saturating_mul(est_body_bytes as usize).min(self.budget.alloc_remaining));
+    let lp = frame.prog.loops[lp_idx as usize];
+    if lp.est_body_bytes > 0 {
+      out.buf.reserve(slice.len().saturating_mul(lp.est_body_bytes as usize).min(self.budget.alloc_remaining));
     }
     let mut table = InlineSlots::<SlotVal<'s>, 16>::new_with(frame.env.slots.len(), size_of::<SlotVal<'_>>(), SlotVal::default, self.budget, sp)?;
     let slot_buf: &mut [SlotVal<'s>] = table.as_mut_slice();
     slot_buf.copy_from_slice(frame.env.slots);
     let (item_idx, idx_slot, can_batch, body_ops) =
-      (item_slot as usize, index_slot.map(|s| s as usize).filter(|&s| s < slot_buf.len()), batch.straight_line && !self.raw_attr_mode, frame.prog.ops_slice(body));
+      (lp.item_slot as usize, lp.index_slot.map(|s| s as usize).filter(|&s| s < slot_buf.len()), lp.batch.straight_line && !self.raw_attr_mode, frame.prog.ops_slice(lp.body));
     let has_item = item_idx < slot_buf.len();
     self.with_op_depth(sp, |e| {
       let bind_iter = |slot_buf: &mut [SlotVal<'s>], idx: usize, elem: &'s TemplateValue| {
@@ -201,7 +201,7 @@ impl<'b, 'a> Eval<'b, 'a> {
       let mut i = 0;
       while i < slice.len() {
         if can_batch {
-          let chunk = e.budget.charge_loop_batch(slice.len() - i, u64::from(batch.static_fuel), batch.static_bytes as usize, usize::from(batch.max_depth), sp)?;
+          let chunk = e.budget.charge_loop_batch(slice.len() - i, u64::from(lp.batch.static_fuel), lp.batch.static_bytes as usize, usize::from(lp.batch.max_depth), sp)?;
           if chunk > 0 {
             let (prog, hosts, buf) = (frame.prog, e.ctx.host_lookup(), &mut out.buf);
             for elem in &slice[i..i + chunk] {
@@ -222,7 +222,7 @@ impl<'b, 'a> Eval<'b, 'a> {
       Ok(())
     })
   }
-  pub(super) fn exec_ops(&mut self, ops: &[ExecOp], frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
+  fn exec_ops(&mut self, ops: &[ExecOp], frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let EvalFrame { prog, env, slots, .. } = frame;
     let hosts = self.ctx.host_lookup();
     for &op in ops {
@@ -268,16 +268,17 @@ impl<'b, 'a> Eval<'b, 'a> {
           self.with_op_depth(target.0, |e| e.exec_ops(prog.ops_slice(target.1), frame, out))?;
         }
         ExecOp::Loop(idx) => {
-          let (iter_prog, _, _, span, _, else_range, _, _) = (self.budget.charge_fuel(1, SourceSpan::default())?, prog.loops[idx as usize]).1;
-          let sp = prog.span(span);
-          let val = eval_expr_prog(prog, iter_prog, env, hosts, self.budget, sp, false)?;
+          self.budget.charge_fuel(1, SourceSpan::default())?;
+          let lp = prog.loops[idx as usize];
+          let sp = prog.span(lp.span);
+          let val = eval_expr_prog(prog, lp.iterable_prog, env, hosts, self.budget, sp, false)?;
           let slice: &[TemplateValue] = match &val {
             FastVal::Borrowed(TemplateValue::List(xs)) | FastVal::Local(TemplateValue::List(xs)) => xs,
             FastVal::Owned(b) if let TemplateValue::List(xs) = b.as_ref() => xs,
             FastVal::Null => &[],
             o => return Err(vm_err(VmErrorKind::TypeMismatch(format!("cannot iterate over {}", o.type_name())), sp)),
           };
-          if slice.is_empty() { self.with_op_depth(sp, |e| e.exec_ops(prog.ops_slice(else_range), frame, out))? } else { self.run_loop_slice(idx, sp, slice, frame, out)? }
+          if slice.is_empty() { self.with_op_depth(sp, |e| e.exec_ops(prog.ops_slice(lp.else_range), frame, out))? } else { self.run_loop_slice(idx, sp, slice, frame, out)? }
         }
         ExecOp::SlotOutlet(idx) => {
           if let Some(slot_scope) = slots

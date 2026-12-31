@@ -105,25 +105,25 @@ pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, 
       }
     }
     ExecOp::WriteLocalFieldTernary(idx) => {
-      let (slot, field_sp, then_prog, else_prog, then_str, else_str, has_pre, ctx, span) = prog.ternaries[idx as usize];
+      let t = prog.ternaries[idx as usize];
       if !FAST {
-        let sp = prog.span(span);
+        let sp = prog.span(t.span);
         budget.check_depth(2, sp)?;
         budget.charge_fuel(5, sp)?;
       }
-      let truthy = match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
-        SlotVal::Ref(TemplateValue::Map(m)) => m.get(prog.pool_str(field_sp)).is_some_and(TemplateValue::is_truthy),
+      let truthy = match slot_slice.get(t.slot as usize).copied().unwrap_or(SlotVal::Empty) {
+        SlotVal::Ref(TemplateValue::Map(m)) => m.get(prog.pool_str(t.field)).is_some_and(TemplateValue::is_truthy),
         SlotVal::Empty | SlotVal::Ref(TemplateValue::Null) => false,
-        other => slot_field_truthy_slow(other, field_sp, prog, span)?,
+        other => slot_field_truthy_slow(other, t.field, prog, t.span)?,
       };
-      if has_pre && (FAST || !raw_attr) {
-        let chosen = prog.pool_str(if truthy { then_str } else { else_str });
+      if t.has_pre && (FAST || !raw_attr) {
+        let chosen = prog.pool_str(if truthy { t.then_str } else { t.else_str });
         if !chosen.is_empty() {
-          write_raw_charged(chosen, false, &mut HtmlOut { budget, prog, span, buf })?;
+          write_raw_charged(chosen, false, &mut HtmlOut { budget, prog, span: t.span, buf })?;
         }
       } else {
-        let val = eval_expr_prog(prog, if truthy { then_prog } else { else_prog }, env, hosts, budget, prog.span(span), true)?;
-        write_fast_val(eff(ctx), &val, &mut HtmlOut { budget, prog, span, buf })?;
+        let val = eval_expr_prog(prog, if truthy { t.then_prog } else { t.else_prog }, env, hosts, budget, prog.span(t.span), true)?;
+        write_fast_val(eff(t.ctx), &val, &mut HtmlOut { budget, prog, span: t.span, buf })?;
       }
     }
     ExecOp::WriteExpr { prog_idx, ctx, span } => {
