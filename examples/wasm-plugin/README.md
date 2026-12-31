@@ -51,3 +51,17 @@ For quick local runs with an unsigned `.wasm` artifact (for example after a manu
 cordis doctor --allow-unsigned-wasm
 cordis run --allow-unsigned-wasm
 ```
+
+## Verify
+
+Run end-to-end component-model, ML-DSA-65 signing, and host execution verification for the Rust plugin (skips cleanly if `wasm32-wasip2` or `wasm-tools` is not installed; pass `--strict` to fail instead):
+
+```bash
+./verify.sh
+```
+
+To verify all seven language examples (`rust`, `c`, `cpp`, `go`, `js`, `python`, `ts`) sequentially from the repository root:
+
+```bash
+examples/scripts/verify-wasm-plugin.sh all
+```
