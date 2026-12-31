@@ -84,9 +84,33 @@ fn visit_watch_prefixes(key: &str, mut f: impl FnMut(&str, &str, bool)) {
   f("", key, is_nested);
 }
 
-fn sub_allows_path(sub: &WatchSub, w: &Watcher, rel: &str, key: &str, is_dir: bool, url: &Url) -> bool {
-  (rel.is_empty() || (!is_temporary_file(key.rsplit('/').next().unwrap_or(key)) && sub.filter.as_ref().is_none_or(|f| f.matches(rel, is_dir))))
-    && w.policy().is_none_or(|p| p.permits(url, FsPermissionSet::WATCH))
+fn key_rel<'a>(prefix: &str, key: &'a str, recursive: bool) -> Option<&'a str> {
+  if prefix == key {
+    return Some("");
+  }
+  let rel = if prefix.is_empty() { key } else { key.strip_prefix(prefix)?.strip_prefix('/')? };
+  (recursive || !rel.contains('/')).then_some(rel)
+}
+
+fn side_allowed(w: &Watcher, filter: Option<&CompiledWatchFilter>, base_url: &Url, key: &str, rel: &str, is_dir: bool, url_cache: &mut Option<Url>) -> bool {
+  let filter_ok = rel.is_empty() || (!crate::is_temporary_file(split_parent_name(key).1) && filter.is_none_or(|f| f.matches(rel, is_dir)));
+  if !filter_ok {
+    return false;
+  }
+  w.policy().is_none_or(|p| {
+    let url = url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, key, is_dir));
+    p.permits(url, crate::FsPermissionSet::WATCH)
+  })
+}
+
+fn rename_fallback_dst_kind(is_dir: bool, replaced: bool) -> WatchEventKind {
+  if is_dir {
+    WatchEventKind::CreateDir
+  } else if replaced {
+    WatchEventKind::Modify
+  } else {
+    WatchEventKind::Create
+  }
 }
 
 #[derive(Default)]
@@ -136,17 +160,17 @@ impl WatchHub {
     let (mut notes, mut dead) = (Vec::new(), Vec::new());
     if let Some(re) = read(&self.registry).roots.get(root.as_str()) {
       let base_url = &re.base_url;
-      for (key, is_dir, kind, from_key, overwritten) in &events {
-        let mut dst_url_cache = None;
-        let Some(src_key) = from_key.as_deref() else {
-          visit_watch_prefixes(key, |pre, rel, is_nested| {
+      for ev in &events {
+        let Some(src_key) = ev.from_key.as_deref() else {
+          let mut url_cache = None;
+          visit_watch_prefixes(&ev.key, |pre, rel, is_nested| {
             if let Some(bucket) = re.by_prefix.get(pre) {
               let iter = bucket.subs.recursive.iter().chain(if is_nested { &[][..] } else { &bucket.subs.direct[..] });
               for sub in iter {
                 match sub.weak.upgrade().filter(|w| !w.is_closed()) {
                   None => dead.push(sub.id),
-                  Some(w) if rel.is_empty() || sub.filter.as_ref().is_none_or(|f| f.matches(rel, kind.is_dir())) => {
-                    notes.push((w, WatchEvent { url: dst_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, key, *is_dir)).clone(), kind: *kind, from_url: None }));
+                  Some(w) if rel.is_empty() || sub.filter.as_ref().is_none_or(|f| f.matches(rel, ev.kind.is_dir())) => {
+                    notes.push((w, WatchEvent { url: url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, &ev.key, ev.is_dir)).clone(), kind: ev.kind, from_url: None }));
                   }
                   Some(_) => {}
                 }
@@ -155,58 +179,62 @@ impl WatchHub {
           });
           continue;
         };
-        let (mut src_url_cache, mut src_allowed) = (None, FastHashMap::<u64, Arc<Watcher>>::default());
-        visit_watch_prefixes(src_key, |pre, rel, is_nested| {
-          if let Some(bucket) = re.by_prefix.get(pre) {
-            let iter = bucket.subs.recursive.iter().chain(if is_nested { &[][..] } else { &bucket.subs.direct[..] });
-            for sub in iter {
-              match sub.weak.upgrade().filter(|w| !w.is_closed()) {
-                None => dead.push(sub.id),
-                Some(w) => {
-                  let src_url = src_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, src_key, *is_dir));
-                  if sub_allows_path(sub, &w, rel, src_key, *is_dir, src_url) {
-                    src_allowed.insert(sub.id, w);
-                  }
+        let (dst_key, is_dir) = (ev.key.as_str(), ev.is_dir);
+        let (mut src_url_cache, mut dst_url_cache) = (None, None);
+        let src_fallback = if is_dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove };
+        let dst_fallback = rename_fallback_dst_kind(is_dir, ev.replaced);
+
+        visit_watch_prefixes(src_key, |pre, src_rel, src_nested| {
+          let Some(bucket) = re.by_prefix.get(pre) else { return };
+          let groups = [(&bucket.subs.recursive[..], true), (if src_nested { &[][..] } else { &bucket.subs.direct[..] }, false)];
+          for (subs, is_rec) in groups {
+            let dst_rel = key_rel(pre, dst_key, is_rec);
+            for sub in subs {
+              let Some(w) = sub.weak.upgrade().filter(|w| !w.is_closed()) else {
+                dead.push(sub.id);
+                continue;
+              };
+              let src_ok = side_allowed(&w, sub.filter.as_ref(), base_url, src_key, src_rel, is_dir, &mut src_url_cache);
+              let dst_ok = dst_rel.is_some_and(|rel| side_allowed(&w, sub.filter.as_ref(), base_url, dst_key, rel, is_dir, &mut dst_url_cache));
+              match (src_ok, dst_ok) {
+                (true, true) => {
+                  let src_url = src_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, src_key, is_dir)).clone();
+                  let dst_url = dst_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, dst_key, is_dir)).clone();
+                  notes.push((w, WatchEvent { url: dst_url, kind: ev.kind, from_url: Some(src_url) }));
                 }
+                (true, false) => {
+                  let src_url = src_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, src_key, is_dir)).clone();
+                  notes.push((w, WatchEvent { url: src_url, kind: src_fallback, from_url: None }));
+                }
+                (false, true) => {
+                  let dst_url = dst_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, dst_key, is_dir)).clone();
+                  notes.push((w, WatchEvent { url: dst_url, kind: dst_fallback, from_url: None }));
+                }
+                (false, false) => {}
               }
             }
           }
         });
-        let dst_only_kind = if *is_dir {
-          WatchEventKind::CreateDir
-        } else if *overwritten {
-          WatchEventKind::Modify
-        } else {
-          WatchEventKind::Create
-        };
-        visit_watch_prefixes(key, |pre, rel, is_nested| {
-          if let Some(bucket) = re.by_prefix.get(pre) {
-            let iter = bucket.subs.recursive.iter().chain(if is_nested { &[][..] } else { &bucket.subs.direct[..] });
-            for sub in iter {
-              match sub.weak.upgrade().filter(|w| !w.is_closed()) {
-                None => dead.push(sub.id),
-                Some(w) => {
-                  let dst_url = dst_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, key, *is_dir));
-                  if sub_allows_path(sub, &w, rel, key, *is_dir, dst_url) {
-                    if src_allowed.remove(&sub.id).is_some() {
-                      let src_url = src_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, src_key, *is_dir)).clone();
-                      notes.push((w, WatchEvent { url: dst_url.clone(), kind: *kind, from_url: Some(src_url) }));
-                    } else {
-                      notes.push((w, WatchEvent { url: dst_url.clone(), kind: dst_only_kind, from_url: None }));
-                    }
-                  }
-                }
+
+        visit_watch_prefixes(dst_key, |pre, dst_rel, dst_nested| {
+          let Some(bucket) = re.by_prefix.get(pre) else { return };
+          let groups = [(&bucket.subs.recursive[..], true), (if dst_nested { &[][..] } else { &bucket.subs.direct[..] }, false)];
+          for (subs, is_rec) in groups {
+            if key_rel(pre, src_key, is_rec).is_some() {
+              continue;
+            }
+            for sub in subs {
+              let Some(w) = sub.weak.upgrade().filter(|w| !w.is_closed()) else {
+                dead.push(sub.id);
+                continue;
+              };
+              if side_allowed(&w, sub.filter.as_ref(), base_url, dst_key, dst_rel, is_dir, &mut dst_url_cache) {
+                let dst_url = dst_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, dst_key, is_dir)).clone();
+                notes.push((w, WatchEvent { url: dst_url, kind: dst_fallback, from_url: None }));
               }
             }
           }
         });
-        if !src_allowed.is_empty() {
-          let src_url = src_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, src_key, *is_dir));
-          let src_only_kind = if *is_dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove };
-          for (_, w) in src_allowed {
-            notes.push((w, WatchEvent { url: src_url.clone(), kind: src_only_kind, from_url: None }));
-          }
-        }
       }
     }
     if !dead.is_empty() {

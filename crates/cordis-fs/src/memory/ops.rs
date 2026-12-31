@@ -219,7 +219,7 @@ impl MemoryFs {
       if let Some(e) = store.remove(&k) {
         self.inner.quota.entries.cur.fetch_sub(1, Ordering::AcqRel);
         if hw {
-          events.push((k, e.is_dir(), if e.is_dir() { WatchEventKind::RemoveDir } else { WatchEventKind::Remove }, None, false));
+          events.push(PendingEvent::simple(k, e.is_dir(), if e.is_dir() { WatchEventKind::RemoveDir } else { WatchEventKind::Remove }));
         }
       }
     }
