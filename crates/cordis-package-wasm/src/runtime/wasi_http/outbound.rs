@@ -109,74 +109,22 @@ fn resolve_outbound_target(
   }
   Ok(Some((handle, current_chain_depth.saturating_add(1))))
 }
-fn extract_outgoing_headers_direct(headers: WasiHttpFields, request_reservation: &mut HostHeapReservation) -> DirectHeadersResult {
-  let sanitized = headers.sanitized;
-  let trace_ctx = crate::runtime::trace::current_trace_context().map(|c| c.child());
-  let (has_tp, has_ts) = if trace_ctx.is_some() {
-    let inner = headers.inner();
-    (inner.has("traceparent"), inner.has("tracestate"))
-  } else {
-    (true, true)
-  };
-  let mut out = HeaderPatch::default();
-  let mut push_hdr = |k: String, v: Vec<u8>| -> Result<(), ErrorCode> {
-    if !sanitized && (validate_header_name(&k).is_err() || !is_valid_header_value_within_limit(&v)) {
-      return Err(ErrorCode::HttpProtocolError);
-    }
-    let val = String::from_utf8(v).map_err(|_| ErrorCode::HttpProtocolError)?;
-    out.push_append(k, val);
-    Ok(())
-  };
-  match headers.storage.into_owned_or_arc() {
-    Ok(mut inner) => {
-      request_reservation.absorb(inner.reservation.take());
-      if let Err(e) = inner.drain_entries(&mut push_hdr) {
-        return Ok(Err(e));
-      }
-    }
-    Err(arc) => {
-      if !request_reservation.try_grow(arc.total_bytes) {
-        return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
-      }
-      if let Err(e) = arc.for_each_valid_entry(false, |k, v| {
-        if !sanitized && (validate_header_name(k).is_err() || !is_valid_header_value_within_limit(v)) {
-          return Err(ErrorCode::HttpProtocolError);
-        }
-        let val = std::str::from_utf8(v).map_err(|_| ErrorCode::HttpProtocolError)?;
-        out.push_append(k.to_owned(), val.to_owned());
-        Ok(true)
-      }) {
-        return Ok(Err(e));
-      }
-    }
-  }
-  if let Some(ctx) = trace_ctx {
-    if !has_tp {
-      out.push_append("traceparent".to_owned(), ctx.to_traceparent());
-    }
-    if !has_ts && let Some(ts) = ctx.tracestate {
-      out.push_append("tracestate".to_owned(), ts);
-    }
-  }
-  Ok(Ok(out))
-}
-fn extract_outgoing_headers_raw(headers: WasiHttpFields, request_reservation: &mut HostHeapReservation) -> OutgoingHeadersResult {
+fn extract_outgoing_headers_common<T>(
+  headers: WasiHttpFields, request_reservation: &mut HostHeapReservation, init: impl FnOnce(usize, bool, bool) -> T,
+  mut push_owned: impl FnMut(&mut T, String, Vec<u8>, bool) -> Result<(), ErrorCode>, mut push_borrowed: impl FnMut(&mut T, &str, &[u8], bool) -> Result<(), ErrorCode>,
+  mut push_trace: impl FnMut(&mut T, &'static str, String),
+) -> wasmtime::Result<Result<T, ErrorCode>> {
   let sanitized = headers.sanitized;
   let trace_ctx = crate::runtime::trace::current_trace_context().map(|c| c.child());
   let (entry_count, has_tp, has_ts) = {
     let inner = headers.inner();
     if trace_ctx.is_some() { (inner.entry_count, inner.has("traceparent"), inner.has("tracestate")) } else { (inner.entry_count, true, true) }
   };
-  let mut raw_headers = Vec::with_capacity(entry_count.saturating_add(usize::from(!has_tp) + usize::from(!has_ts)));
-  let mut push_hdr = |k: String, v: Vec<u8>| -> Result<(), ErrorCode> {
-    validate_outgoing_header(&k, &v, !sanitized)?;
-    raw_headers.push((k, v));
-    Ok(())
-  };
+  let mut out = init(entry_count, has_tp, has_ts);
   match headers.storage.into_owned_or_arc() {
     Ok(mut inner) => {
       request_reservation.absorb(inner.reservation.take());
-      if let Err(e) = inner.drain_entries(&mut push_hdr) {
+      if let Err(e) = inner.drain_entries(&mut |k, v| push_owned(&mut out, k, v, sanitized)) {
         return Ok(Err(e));
       }
     }
@@ -184,20 +132,60 @@ fn extract_outgoing_headers_raw(headers: WasiHttpFields, request_reservation: &m
       if !request_reservation.try_grow(arc.total_bytes) {
         return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
       }
-      if let Err(e) = arc.for_each_valid_entry(false, |k, v| push_hdr(k.to_owned(), v.to_vec()).map(|()| true)) {
+      if let Err(e) = arc.for_each_valid_entry(false, |k, v| push_borrowed(&mut out, k, v, sanitized).map(|()| true)) {
         return Ok(Err(e));
       }
     }
   }
-  if let Some(ctx) = trace_ctx {
-    if !has_tp {
-      raw_headers.push(("traceparent".to_owned(), ctx.to_traceparent().into_bytes()));
-    }
+  if !has_tp && let Some(ctx) = trace_ctx {
+    push_trace(&mut out, "traceparent", ctx.to_traceparent());
     if !has_ts && let Some(ts) = ctx.tracestate {
-      raw_headers.push(("tracestate".to_owned(), ts.into_bytes()));
+      push_trace(&mut out, "tracestate", ts);
     }
   }
-  Ok(Ok(raw_headers))
+  Ok(Ok(out))
+}
+fn extract_outgoing_headers_direct(headers: WasiHttpFields, request_reservation: &mut HostHeapReservation) -> DirectHeadersResult {
+  extract_outgoing_headers_common(
+    headers,
+    request_reservation,
+    |_, _, _| HeaderPatch::default(),
+    |out, k, v, sanitized| {
+      if !sanitized && (validate_header_name(&k).is_err() || !is_valid_header_value_within_limit(&v)) {
+        return Err(ErrorCode::HttpProtocolError);
+      }
+      let val = String::from_utf8(v).map_err(|_| ErrorCode::HttpProtocolError)?;
+      out.push_append(k, val);
+      Ok(())
+    },
+    |out, k, v, sanitized| {
+      if !sanitized && (validate_header_name(k).is_err() || !is_valid_header_value_within_limit(v)) {
+        return Err(ErrorCode::HttpProtocolError);
+      }
+      let val = std::str::from_utf8(v).map_err(|_| ErrorCode::HttpProtocolError)?;
+      out.push_append(k.to_owned(), val.to_owned());
+      Ok(())
+    },
+    |out, k, v| out.push_append(k.to_owned(), v),
+  )
+}
+fn extract_outgoing_headers_raw(headers: WasiHttpFields, request_reservation: &mut HostHeapReservation) -> OutgoingHeadersResult {
+  extract_outgoing_headers_common(
+    headers,
+    request_reservation,
+    |entry_count, has_tp, has_ts| Vec::with_capacity(entry_count.saturating_add(if !has_tp { 1 + usize::from(!has_ts) } else { 0 })),
+    |out, k, v, sanitized| {
+      validate_outgoing_header(&k, &v, !sanitized)?;
+      out.push((k, v));
+      Ok(())
+    },
+    |out, k, v, sanitized| {
+      validate_outgoing_header(k, v, !sanitized)?;
+      out.push((k.to_owned(), v.to_vec()));
+      Ok(())
+    },
+    |out, k, v| out.push((k.to_owned(), v.into_bytes())),
+  )
 }
 struct OutboundTimeouts {
   kernel: OutboundHttpTimeouts,

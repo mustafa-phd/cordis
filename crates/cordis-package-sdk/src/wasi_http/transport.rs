@@ -58,6 +58,25 @@ impl IncomingBodyStream {
     Ok(out)
   }
 }
+#[cfg(feature = "std")]
+impl std::io::Read for IncomingBodyStream {
+  fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    if buf.is_empty() {
+      return Ok(0);
+    }
+    loop {
+      match self.next_chunk(buf.len()).map_err(|e| std::io::Error::other(e.to_string()))? {
+        Some(chunk) if chunk.is_empty() => continue,
+        Some(chunk) => {
+          let n = chunk.len().min(buf.len());
+          buf[..n].copy_from_slice(&chunk[..n]);
+          return Ok(n);
+        }
+        None => return Ok(0),
+      }
+    }
+  }
+}
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
 enum NativeResponseSlot {
   Unstarted,
@@ -86,6 +105,23 @@ impl OutgoingBodyWriter {
     validate_headers(&trailers, true)?;
     let trailers = (!self.suppress_body && !trailers.is_empty()).then_some(trailers);
     self.finish_validated(trailers)
+  }
+}
+impl core::fmt::Write for OutgoingBodyWriter {
+  fn write_str(&mut self, s: &str) -> core::fmt::Result {
+    self.write_chunk(s.as_bytes()).map_err(|_| core::fmt::Error)
+  }
+}
+#[cfg(feature = "std")]
+impl std::io::Write for OutgoingBodyWriter {
+  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    if buf.is_empty() {
+      return Ok(0);
+    }
+    self.write_chunk(buf).map(|()| buf.len()).map_err(|e| std::io::Error::other(e.to_string()))
+  }
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
   }
 }
 pub struct ResponseWriter {

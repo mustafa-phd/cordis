@@ -586,3 +586,83 @@ async fn fs_bridge_write_url_and_untrimmed_root_regressions() {
   let bad_err = rpc.call_with_context(&bad_untrimmed, "stat", encode_postcard(&StatRequest { path: "x".into() }).unwrap()).await.unwrap_err();
   assert!(bad_err.contains("traversal") || bad_err.contains("escapes"), "expected traversal error, got: {bad_err}");
 }
+
+#[cfg(feature = "bridge-timer")]
+#[tokio::test]
+async fn timer_fixed_delay_repeating_and_named_interval_lifecycle() {
+  use cordis_package_wasm::bridges::timer::timer_rpc_service;
+  use cordis_package_wasm::wire::services::timer::{
+    CancelTimerRequest, CancelTimerResponse, ConflictPolicy, GetTimerResponse, NamedTimerKind, NamedTimerRequest, PauseTimerResponse, ResumeTimerResponse, ScheduleNamedTimerRequest,
+    ScheduleTimerRequest, ScheduleTimerResponse, TimerIdRequest, TriggerTimerResponse, WireTimerKind,
+  };
+  use cordis_package_wasm::{WasmEvent, WasmRpcCallerContext, decode_postcard, encode_postcard};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::time::Duration;
+  use tokio::sync::Notify;
+
+  let ctx = Context::new();
+  let fired = Arc::new(AtomicUsize::new(0));
+  let notify = Arc::new(Notify::new());
+  let (fired_cb, notify_cb) = (Arc::clone(&fired), Arc::clone(&notify));
+  let _disposer = ctx.on_default::<WasmEvent, _>(move |ev| {
+    if ev.event_name == "tick:fixed-delay" || ev.event_name == "tick:named-interval" {
+      fired_cb.fetch_add(1, Ordering::SeqCst);
+      notify_cb.notify_one();
+    }
+    Ok(())
+  });
+
+  let timer_rpc = timer_rpc_service(ctx.clone());
+  let host = WasmRpcCallerContext::host();
+
+  // 1. Anonymous repeating timer (fixed-delay interval via repeat: true).
+  let sched_bytes = timer_rpc
+    .call_with_context(&host, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 20, event_name: "tick:fixed-delay".into(), payload: b"p".to_vec(), repeat: true }).unwrap())
+    .await
+    .unwrap();
+  let sched: ScheduleTimerResponse = decode_postcard(&sched_bytes).unwrap();
+  let get_bytes = timer_rpc.call_with_context(&host, "get", encode_postcard(&TimerIdRequest { timer_id: sched.timer_id }).unwrap()).await.unwrap();
+  let info = decode_postcard::<GetTimerResponse>(&get_bytes).unwrap().info.expect("timer info");
+  assert_eq!(info.kind, WireTimerKind::Every);
+
+  tokio::time::timeout(Duration::from_secs(2), notify.notified()).await.expect("repeating timer must fire");
+  assert!(fired.load(Ordering::SeqCst) >= 1);
+
+  let paused: PauseTimerResponse = decode_postcard(&timer_rpc.call_with_context(&host, "pause", encode_postcard(&TimerIdRequest { timer_id: sched.timer_id }).unwrap()).await.unwrap()).unwrap();
+  assert!(paused.paused);
+  let resumed: ResumeTimerResponse = decode_postcard(&timer_rpc.call_with_context(&host, "resume", encode_postcard(&TimerIdRequest { timer_id: sched.timer_id }).unwrap()).await.unwrap()).unwrap();
+  assert!(resumed.resumed);
+  let cancelled: CancelTimerResponse =
+    decode_postcard(&timer_rpc.call_with_context(&host, "cancel", encode_postcard(&CancelTimerRequest { timer_id: sched.timer_id }).unwrap()).await.unwrap()).unwrap();
+  assert!(cancelled.cancelled);
+
+  // 2. Named interval timer with on-demand trigger and cancel_named.
+  let named_bytes = timer_rpc
+    .call_with_context(
+      &host,
+      "schedule_named",
+      encode_postcard(&ScheduleNamedTimerRequest {
+        name: "heartbeat".into(),
+        kind: NamedTimerKind::Interval { delay_ms: 60_000 },
+        event_name: "tick:named-interval".into(),
+        payload: b"hb".to_vec(),
+        policy: ConflictPolicy::Replace,
+      })
+      .unwrap(),
+    )
+    .await
+    .unwrap();
+  let named_id = decode_postcard::<ScheduleTimerResponse>(&named_bytes).unwrap().timer_id;
+  assert!(named_id > 0);
+  let before = fired.load(Ordering::SeqCst);
+  let trig: TriggerTimerResponse =
+    decode_postcard(&timer_rpc.call_with_context(&host, "trigger_named", encode_postcard(&NamedTimerRequest { name: "heartbeat".into() }).unwrap()).await.unwrap()).unwrap();
+  assert!(trig.triggered);
+  if fired.load(Ordering::SeqCst) == before {
+    tokio::time::timeout(Duration::from_secs(2), notify.notified()).await.expect("triggered named interval must emit event");
+  }
+  assert!(fired.load(Ordering::SeqCst) > before);
+  let cancel_named: CancelTimerResponse =
+    decode_postcard(&timer_rpc.call_with_context(&host, "cancel_named", encode_postcard(&NamedTimerRequest { name: "heartbeat".into() }).unwrap()).await.unwrap()).unwrap();
+  assert!(cancel_named.cancelled);
+}

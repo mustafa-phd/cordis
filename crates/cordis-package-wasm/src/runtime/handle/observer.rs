@@ -21,6 +21,8 @@ pub struct WasmPluginHandleSlot {
   pub(in crate::runtime) inner: Arc<RwLock<Option<WasmPluginHandle>>>,
 }
 type WasmPluginSpanHook = Arc<dyn Fn(&crate::runtime::trace::WasmSpanRecord) + Send + Sync>;
+type WasmPluginMetricHook = Arc<dyn Fn(&crate::runtime::trace::WasmOtelMetricRecord) + Send + Sync>;
+type WasmPluginLogHook = Arc<dyn Fn(&crate::runtime::trace::WasmOtelLogRecord) + Send + Sync>;
 #[derive(Default)]
 struct ObserverInner {
   // Type-erased `WasmPluginHandle` to break auto-trait (`Send`/`Sync`) recursion
@@ -36,9 +38,13 @@ struct ObserverInner {
   has_drop_hook: AtomicBool,
   has_error_hook: AtomicBool,
   has_span_hook: AtomicBool,
+  has_metric_hook: AtomicBool,
+  has_log_hook: AtomicBool,
   on_event_dropped: Mutex<Option<WasmEventDropHook>>,
   on_error: Mutex<Option<WasmPluginErrorHook>>,
   on_span: Mutex<Option<WasmPluginSpanHook>>,
+  on_metric: Mutex<Option<WasmPluginMetricHook>>,
+  on_log: Mutex<Option<WasmPluginLogHook>>,
 }
 #[derive(Clone, Default)]
 pub struct WasmPluginObserver {
@@ -144,6 +150,26 @@ impl WasmPluginObserver {
       h(span);
     }
   }
+  pub(in crate::runtime) fn has_metric_hook(&self) -> bool {
+    self.inner.has_metric_hook.load(Ordering::Acquire)
+  }
+  pub(in crate::runtime) fn record_metric(&self, metric: &crate::runtime::trace::WasmOtelMetricRecord) {
+    if self.has_metric_hook()
+      && let Some(h) = lock(&self.inner.on_metric).clone()
+    {
+      h(metric);
+    }
+  }
+  pub(in crate::runtime) fn has_log_hook(&self) -> bool {
+    self.inner.has_log_hook.load(Ordering::Acquire)
+  }
+  pub(in crate::runtime) fn record_log(&self, record: &crate::runtime::trace::WasmOtelLogRecord) {
+    if self.has_log_hook()
+      && let Some(h) = lock(&self.inner.on_log).clone()
+    {
+      h(record);
+    }
+  }
   pub fn with_on_error<F: Fn(&WasmHostError) + Send + Sync + 'static>(self, h: F) -> Self {
     *lock(&self.inner.on_error) = Some(Arc::new(h));
     self.inner.has_error_hook.store(true, Ordering::Release);
@@ -152,6 +178,16 @@ impl WasmPluginObserver {
   pub fn with_on_span<F: Fn(&crate::runtime::trace::WasmSpanRecord) + Send + Sync + 'static>(self, h: F) -> Self {
     *lock(&self.inner.on_span) = Some(Arc::new(h));
     self.inner.has_span_hook.store(true, Ordering::Release);
+    self
+  }
+  pub fn with_on_metric<F: Fn(&crate::runtime::trace::WasmOtelMetricRecord) + Send + Sync + 'static>(self, h: F) -> Self {
+    *lock(&self.inner.on_metric) = Some(Arc::new(h));
+    self.inner.has_metric_hook.store(true, Ordering::Release);
+    self
+  }
+  pub fn with_on_log<F: Fn(&crate::runtime::trace::WasmOtelLogRecord) + Send + Sync + 'static>(self, h: F) -> Self {
+    *lock(&self.inner.on_log) = Some(Arc::new(h));
+    self.inner.has_log_hook.store(true, Ordering::Release);
     self
   }
 }

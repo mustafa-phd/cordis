@@ -1580,3 +1580,72 @@ fn wal_rejects_mutation_frame_with_trailing_bytes_despite_valid_checksum() {
   assert_eq!(kv2.get("app", "poisoned"), None);
   assert_eq!(kv2.get("app", "after").as_deref(), Some(&b"clean"[..]));
 }
+
+#[test]
+fn wal_snapshot_trailing_bytes_and_streaming_kv_snapshot_import_limits() {
+  use std::fs::OpenOptions;
+  use std::io::Write;
+
+  // 1. Streaming KvStore::import_snapshot rejects trailing bytes, quota overflows, and bogus length prefixes.
+  let src = KvStore::new();
+  src.set("s1".into(), "k1".into(), b"val1".to_vec(), None).unwrap();
+  src.set("s1".into(), "k2".into(), b"val2".to_vec(), None).unwrap();
+  src.set("s2".into(), "k3".into(), b"val3".to_vec(), None).unwrap();
+  let snap = src.export_snapshot().unwrap();
+
+  let mut trailing = snap.clone();
+  trailing.push(0x42);
+  let err_trailing = KvStore::new().import_snapshot(&trailing).unwrap_err();
+  assert!(err_trailing.contains("trailing"), "expected trailing bytes error, got: {err_trailing}");
+
+  let tight_total_keys = KvStore::new().with_max_total_keys(2);
+  let err_total_keys = tight_total_keys.import_snapshot(&snap).unwrap_err();
+  assert!(err_total_keys.contains("key") || err_total_keys.contains("limit"), "expected total key limit error, got: {err_total_keys}");
+
+  let tight_keys = KvStore::new().with_max_keys_per_store(1);
+  let err_keys = tight_keys.import_snapshot(&snap).unwrap_err();
+  assert!(err_keys.contains("key limit") || err_keys.contains("max"), "expected key limit error, got: {err_keys}");
+
+  let tight_bytes = KvStore::new().with_max_total_bytes(4);
+  let err_bytes = tight_bytes.import_snapshot(&snap).unwrap_err();
+  assert!(err_bytes.contains("byte") || err_bytes.contains("limit"), "expected byte limit error, got: {err_bytes}");
+
+  // Inflated postcard varint count (version 1, 1 store, name "a", 1_000_000 entries claimed in 5 bytes).
+  let bogus = vec![1u8, 1, 1, b'a', 0xC0, 0x84, 0x3D];
+  let err_bogus = KvStore::new().import_snapshot(&bogus).unwrap_err();
+  assert!(err_bogus.contains("exceeds") || err_bogus.contains("decode"), "expected bounded rejection, got: {err_bogus}");
+
+  // 2. WAL FRAME_SNAPSHOT (type 2) with trailing bytes after a valid postcard payload must be rejected and truncated.
+  let tmp = TempDir::new("wal-snap-trailing");
+  let wal_path = tmp.path().join("kv.wal");
+  {
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("open WAL"));
+    let kv = KvStore::new().with_backend(wal).expect("init WAL");
+    kv.set("app".into(), "keep".into(), b"good".to_vec(), None).unwrap();
+  }
+  let valid_len = std::fs::metadata(&wal_path).unwrap().len();
+
+  {
+    // Frame type 2 = FRAME_SNAPSHOT; valid empty snapshot (Vec<(_, Vec<_>)> = [0x00]) + 1 trailing byte [0xFF].
+    let frame_type = 2u8;
+    let payload = vec![0x00u8, 0xFFu8];
+    let len_le = (payload.len() as u32).to_le_bytes();
+    let mut hasher = cordis_integrity::Blake3Hasher::new();
+    hasher.update(&[frame_type]);
+    hasher.update(&len_le);
+    hasher.update(&payload);
+    let checksum = *hasher.finalize().as_bytes();
+
+    let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+    f.write_all(&[frame_type]).unwrap();
+    f.write_all(&len_le).unwrap();
+    f.write_all(&checksum).unwrap();
+    f.write_all(&payload).unwrap();
+    f.flush().unwrap();
+  }
+
+  let wal_reopen = Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen WAL"));
+  let err = KvStore::new().with_backend(wal_reopen).err().expect("WAL snapshot frame with trailing bytes must be rejected");
+  assert!(err.contains("corrupt KV WAL") && err.contains("snapshot"), "expected corrupt snapshot error, got: {err}");
+  assert!(std::fs::metadata(&wal_path).unwrap().len() > valid_len, "corrupt checksum-valid frame is rejected rather than silently truncated");
+}

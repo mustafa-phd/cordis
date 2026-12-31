@@ -458,10 +458,7 @@ async fn wasi_http_response_size_cap_streaming_wakeup_cancel_safe_poll_and_concu
 }
 #[tokio::test]
 async fn wasi_http_proxy_reuse_preserves_cached_wasi_stdout_and_preopened_dir() {
-  let extra_imports = format!(
-    r#"(import "wasi:cli/stdout@0.2.0" (instance $cli-stdout (alias outer 1 $output-stream (type $os-outer)) (export "output-stream" (type $os (eq $os-outer))) (export "get-stdout" (func (result (own $os)))) )){}"#,
-    common::wasi_fs_imports_wat(false)
-  );
+  let extra_imports = format!("{}{}", super::common_wat::WAT_HTTP_CLI_STDOUT, common::wasi_fs_imports_wat(false));
   let wasm = compile_wasi_http_component(
     "cached wasi handles proxy",
     WasiHttpWatSpec {
@@ -1329,7 +1326,7 @@ async fn wasi_http_streaming_eof_reuses_pool_flushes_stdio_and_records_telemetry
   let wasm = compile_wasi_http_component(
     "stream-eof-reuse",
     WasiHttpWatSpec {
-      extra_imports: r#"(import "wasi:cli/stdout@0.2.0" (instance $cli-stdout (alias outer 1 $output-stream (type $os-outer)) (export "output-stream" (type $os (eq $os-outer))) (export "get-stdout" (func (result (own $os)))) ))"#,
+      extra_imports: super::common_wat::WAT_HTTP_CLI_STDOUT,
       extra_aliases: r#"(alias export $cli-stdout "get-stdout" (func $get-stdout))"#,
       extra_lowers: r#"(core func $c-get-stdout (canon lower (func $get-stdout)))"#,
       extra_core_imports: r#"(import "env" "get-stdout" (func $get-stdout (result i32)))"#,
@@ -1464,7 +1461,7 @@ async fn wasi_http_streaming_failure_propagates_real_error_and_stderr_instead_of
   let trap_wasm = compile_wasi_http_component(
     "stream-trap-stderr",
     WasiHttpWatSpec {
-      extra_imports: r#"(import "wasi:cli/stderr@0.2.0" (instance $cli-stderr (alias outer 1 $output-stream (type $os-outer)) (export "output-stream" (type $os (eq $os-outer))) (export "get-stderr" (func (result (own $os)))) ))"#,
+      extra_imports: super::common_wat::WAT_HTTP_CLI_STDERR,
       extra_aliases: r#"(alias export $cli-stderr "get-stderr" (func $get-stderr))"#,
       extra_lowers: r#"(core func $c-get-stderr (canon lower (func $get-stderr)))"#,
       extra_core_imports: r#"(import "env" "get-stderr" (func $get-stderr (result i32)))"#,
@@ -4637,4 +4634,187 @@ async fn wasi_http_external_streaming_unpolled_trailers_drops_upstream_connectio
   tokio::time::timeout(Duration::from_secs(2), closed.notified()).await.expect("upstream connection must close immediately when unpolled external TrailersFuture is dropped");
   server_task.await.expect("server done");
   fiber.dispose().await.expect("dispose");
+}
+
+#[tokio::test]
+async fn wasi_http_streaming_error_spans_and_outbound_traceparent_and_non_utf8_headers() {
+  use cordis_core::Inject;
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginObserver, WasmSpanRecord, WasmTraceContext, with_trace_context};
+  use std::sync::{Arc, Mutex};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
+  let ctx = Context::new();
+
+  // 1. Streaming WASI HTTP guest trap must record an error span (is_error == true), NEVER a success span.
+  let trap_wasm = compile_wasi_http_component("stream-trap-span", WasiHttpWatSpec { body: "(unreachable)", ..Default::default() });
+  let spans: Arc<Mutex<Vec<WasmSpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
+  let spans_cb = Arc::clone(&spans);
+  let obs = WasmPluginObserver::new().with_on_span(move |s| spans_cb.lock().unwrap().push(s.clone()));
+  let loader = permissive_loader(WasmResourceLimits::default());
+  let compiled = compile_bytes(&loader, "stream-trap-span", trap_wasm, CompileOptions::default()).await.unwrap();
+  let (f_trap, h_trap, _) = common::mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), Some(obs.clone())).await;
+  let err = h_trap.handle_wasi_http_request_streaming(wasi_empty_streaming_get("/trap", 1024)).await.err().expect("trap must fail");
+  assert!(err.to_string().contains("trap") || err.to_string().contains("unreachable"), "unexpected error: {err}");
+  {
+    let recorded = spans.lock().unwrap();
+    assert_eq!(recorded.len(), 1, "expected exactly one span for failed streaming request, got: {recorded:?}");
+    assert!(recorded[0].is_error, "failed streaming request must emit error span (is_error=true)");
+  }
+  assert_eq!(obs.snapshot().error_count, 1);
+  f_trap.dispose().await.unwrap();
+
+  // 2. Streaming WASI HTTP timeout must record an error span (is_error == true) and account for fuel with on_timeout=true.
+  let spin_wasm = compile_wasi_http_component(
+    "stream-timeout-span",
+    WasiHttpWatSpec { pages: 1, body: "(loop $l (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (i32.const 1))) (br $l))", ..Default::default() },
+  );
+  let to_spans: Arc<Mutex<Vec<WasmSpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
+  let to_spans_cb = Arc::clone(&to_spans);
+  let to_obs = WasmPluginObserver::new().with_on_span(move |s| to_spans_cb.lock().unwrap().push(s.clone()));
+  let to_loader = permissive_loader(WasmResourceLimits {
+    initial_fuel: Some(10_000_000_000),
+    max_call_duration: Some(Duration::from_millis(50)),
+    epoch_tick_interval: Some(Duration::from_millis(5)),
+    epoch_deadline: Some(100),
+    ..Default::default()
+  });
+  let compiled_to = compile_bytes(&to_loader, "stream-timeout-span", spin_wasm, CompileOptions::default()).await.unwrap();
+  let (f_to, h_to, _) = common::mount_compiled(&ctx, &to_loader, compiled_to, Inject::default(), None, WasmPluginConfig::default(), Some(to_obs.clone())).await;
+  let to_err = h_to.handle_wasi_http_request_streaming(wasi_empty_streaming_get("/spin", 1024)).await.err().expect("spin must time out");
+  assert!(to_err.to_string().contains("timed out") || to_err.to_string().contains("timeout"), "unexpected timeout err: {to_err}");
+  {
+    let recorded = to_spans.lock().unwrap();
+    assert_eq!(recorded.len(), 1, "expected 1 error span on streaming timeout, got: {recorded:?}");
+    assert!(recorded[0].is_error, "streaming timeout must emit error span");
+  }
+  assert_eq!(to_obs.snapshot().error_count, 1, "streaming timeout must record error");
+  let to_snap = to_obs.snapshot();
+  assert!(to_snap.total_fuel_consumed > 0, "streaming timeout must account for consumed fuel, err={to_err:?}, snap={to_snap:?}");
+  f_to.dispose().await.unwrap();
+
+  // 3. Outgoing WASI HTTP traceparent/tracestate propagation & non-UTF-8 header value rejection.
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+  let authority = listener.local_addr().unwrap().to_string();
+  let captured_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+  let captured_cb = Arc::clone(&captured_reqs);
+  let srv = tokio::spawn(async move {
+    for _ in 0..2 {
+      let (mut sock, _) = listener.accept().await.expect("accept");
+      let mut buf = vec![0u8; 4096];
+      let n = sock.read(&mut buf).await.unwrap_or(0);
+      captured_cb.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+    }
+  });
+
+  let guest_tp = "00-11111111111111111111111111111111-2222222222222222-01";
+  let data = format!(
+    r#"(data (i32.const 1024) "{authority}")
+       (data (i32.const 1100) "/")
+       (data (i32.const 1120) "traceparent")
+       (data (i32.const 1140) "{guest_tp}")
+       (data (i32.const 1220) "x-bin")
+       (data (i32.const 1240) "\ff\fe")
+       (data (i32.const 1260) "ok")
+       (data (i32.const 1270) "err")"#
+  );
+  let build_outbound_guest = |label: &str, hdr_wat: &str| {
+    let body = format!(
+      r#"(local $hdrs i32) (local $oreq i32) (local $fut i32) (local $resp i32) (local $obody i32) (local $ostream i32) (local $pptr i32) (local $tag i32)
+         (local.set $hdrs (call $fields-new))
+         {hdr_wat}
+         (local.set $oreq (call $out-req-new (local.get $hdrs)))
+         (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+         (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len})))
+         (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1100) (i32.const 1)))
+         (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2104))
+         (local.set $tag (i32.load8_u (i32.const 2104)))
+         (local.set $resp (call $resp-new (call $fields-new)))
+         (if (i32.eqz (local.get $tag))
+           (then
+             (local.set $fut (i32.load (i32.const 2112)))
+             (local.set $pptr (call $fut-sub (local.get $fut)))
+             (call $poll-block (local.get $pptr))
+             (call $poll-drop (local.get $pptr))
+             (drop (call $resp-set-status (local.get $resp) (i32.const 200))))
+           (else
+             (drop (call $resp-set-status (local.get $resp) (i32.const 400)))))
+         (call $resp-body (local.get $resp) (i32.const 2200))
+         (local.set $obody (i32.load (i32.const 2204)))
+         (call $body-write (local.get $obody) (i32.const 2200))
+         (local.set $ostream (i32.load (i32.const 2204)))
+         (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+         (if (i32.eqz (local.get $tag))
+           (then (call $stream-write (local.get $ostream) (i32.const 1260) (i32.const 2) (i32.const 2304)))
+           (else (call $stream-write (local.get $ostream) (i32.const 1270) (i32.const 3) (i32.const 2304))))
+         (call $stream-drop (local.get $ostream))
+         (call $body-finish (local.get $obody) (i32.const 0) (i32.const 0) (i32.const 2304))"#,
+      auth_len = authority.len()
+    );
+    compile_wasi_http_component(
+      label,
+      WasiHttpWatSpec {
+        pages: 2,
+        bump_start: 8192,
+        outgoing_handler: true,
+        data: &data,
+        imports: &[
+          "fields-new", "fields-append", "out-req-new", "out-req-set-scheme", "out-req-set-authority", "out-req-set-path", "oh-handle", "fut-sub", "poll-block", "poll-drop", "resp-new",
+          "resp-set-status", "resp-body", "body-write", "body-finish", "outparam-set", "stream-write", "stream-drop",
+        ],
+        body: &body,
+        ..Default::default()
+      },
+    )
+  };
+  let out_loader = outbound_loader(WasmResourceLimits::default(), [format!("http://{authority}")]);
+  let mut host_tc = WasmTraceContext::parse_traceparent("00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01").unwrap();
+  host_tc.tracestate = Some("vendor=host-state".to_owned());
+
+  // 3a. Guest sets traceparent -> host MUST NOT inject host tracestate.
+  let (f_c, h_c) = mount_loaded(
+    &ctx,
+    &out_loader,
+    "outbound-custom-tp",
+    build_outbound_guest("outbound-custom-tp", "(call $fields-append (local.get $hdrs) (i32.const 1120) (i32.const 11) (i32.const 1140) (i32.const 55) (i32.const 2048))"),
+  )
+  .await
+  .expect("mount custom-tp");
+  let mut req_custom = wasi_get_request("localhost", "/custom-tp");
+  req_custom.headers.push(("traceparent".into(), host_tc.to_traceparent().into_bytes()));
+  req_custom.headers.push(("tracestate".into(), b"vendor=host-state".to_vec()));
+  let r_custom = with_trace_context(host_tc.clone(), h_c.handle_wasi_http_request(req_custom)).await.unwrap();
+  assert_eq!((r_custom.status, r_custom.body.as_slice()), (200, b"ok".as_slice()));
+  f_c.dispose().await.unwrap();
+
+  // 3b. Guest omits traceparent -> host injects both traceparent and tracestate.
+  let (f_d, h_d) = mount_loaded(&ctx, &out_loader, "outbound-default-tp", build_outbound_guest("outbound-default-tp", "")).await.expect("mount default-tp");
+  let mut req_default = wasi_get_request("localhost", "/default-tp");
+  req_default.headers.push(("traceparent".into(), host_tc.to_traceparent().into_bytes()));
+  req_default.headers.push(("tracestate".into(), b"vendor=host-state".to_vec()));
+  let r_default = with_trace_context(host_tc.clone(), h_d.handle_wasi_http_request(req_default)).await.unwrap();
+  assert_eq!((r_default.status, r_default.body.as_slice()), (200, b"ok".as_slice()));
+  f_d.dispose().await.unwrap();
+
+  // 3c. Guest sets non-UTF-8 header value -> outgoing-handler rejects with error (guest maps to 400 "err").
+  let (f_n, h_n) = mount_loaded(
+    &ctx,
+    &out_loader,
+    "outbound-non-utf8",
+    build_outbound_guest("outbound-non-utf8", "(call $fields-append (local.get $hdrs) (i32.const 1220) (i32.const 5) (i32.const 1240) (i32.const 2) (i32.const 2048))"),
+  )
+  .await
+  .expect("mount non-utf8");
+  let r_bad = h_n.handle_wasi_http_request(wasi_get_request("localhost", "/non-utf8")).await.unwrap();
+  assert_eq!((r_bad.status, r_bad.body.as_slice()), (400, b"err".as_slice()));
+  f_n.dispose().await.unwrap();
+
+  srv.await.expect("server done");
+  let reqs = captured_reqs.lock().unwrap();
+  assert_eq!(reqs.len(), 2);
+  assert!(reqs[0].contains(&format!("traceparent: {guest_tp}")), "guest traceparent must be forwarded: {}", reqs[0]);
+  assert!(!reqs[0].contains("vendor=host-state"), "host tracestate must NOT be injected when guest sets traceparent: {}", reqs[0]);
+  assert!(reqs[1].contains("traceparent: 00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-"), "host traceparent must be injected when guest omits it: {}", reqs[1]);
+  assert!(reqs[1].contains("tracestate: vendor=host-state"), "host tracestate must be injected when guest omits traceparent: {}", reqs[1]);
 }

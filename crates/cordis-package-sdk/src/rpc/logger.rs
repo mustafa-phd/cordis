@@ -53,26 +53,17 @@ impl Logger {
   }
   pub fn log_with_fields<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(&self, level: LogLevel, message: impl AsRef<str>, fields: I) -> Result<(), String> {
     let iter = fields.into_iter();
-    let exact = match iter.size_hint() {
-      (lo, Some(hi)) if lo == hi => {
-        let total = self.fields.len().checked_add(lo).ok_or_else(|| payload_too_large(usize::MAX))?;
-        if total >= DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2 {
-          return Err(payload_too_large(total.saturating_mul(2)));
-        }
-        Some(lo)
-      }
-      _ => None,
-    };
-    let max_extra = exact.unwrap_or_else(|| (DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2).saturating_sub(self.fields.len()));
-    let mut extra = Vec::with_capacity(exact.unwrap_or(0).min(16));
+    let max_extra = (DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2).saturating_sub(self.fields.len());
+    let lo = iter.size_hint().0;
+    if lo > max_extra {
+      return Err(payload_too_large(DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1));
+    }
+    let mut extra = Vec::with_capacity(lo.min(16));
     for item in iter {
       if extra.len() >= max_extra {
-        return Err(if exact.is_some() { String::from("fields iterator exceeded size_hint") } else { payload_too_large(DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1) });
+        return Err(payload_too_large(DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1));
       }
       extra.push(item);
-    }
-    if exact.is_some_and(|n| extra.len() != n) {
-      return Err(String::from("fields iterator shorter than size_hint"));
     }
     let mut all: Vec<(&str, &str)> = Vec::with_capacity(self.fields.len() + extra.len());
     all.extend(self.fields.iter().map(|(k, v)| (k.as_str(), v.as_str())));

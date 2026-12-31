@@ -75,6 +75,10 @@ pub struct WasmStoreState {
   #[cfg(feature = "wasi-cloud")]
   pub(super) guest_spans_emitted: u32,
   #[cfg(feature = "wasi-cloud")]
+  pub(super) guest_metrics_emitted: u32,
+  #[cfg(feature = "wasi-cloud")]
+  pub(super) guest_logs_emitted: u32,
+  #[cfg(feature = "wasi-cloud")]
   pub(super) max_guest_spans_per_invocation: u32,
   #[cfg(feature = "wasi-cloud")]
   pub(super) max_span_attributes: usize,
@@ -243,6 +247,10 @@ impl WasmStoreState {
       #[cfg(feature = "wasi-cloud")]
       guest_spans_emitted: 0,
       #[cfg(feature = "wasi-cloud")]
+      guest_metrics_emitted: 0,
+      #[cfg(feature = "wasi-cloud")]
+      guest_logs_emitted: 0,
+      #[cfg(feature = "wasi-cloud")]
       max_guest_spans_per_invocation: limits.max_guest_spans_per_invocation,
       #[cfg(feature = "wasi-cloud")]
       max_span_attributes: limits.max_span_attributes,
@@ -295,6 +303,8 @@ impl WasmStoreState {
     #[cfg(feature = "wasi-cloud")]
     {
       self.guest_spans_emitted = 0;
+      self.guest_metrics_emitted = 0;
+      self.guest_logs_emitted = 0;
     }
   }
   #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
@@ -628,6 +638,10 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
       store.data().warn_sink(&err);
       return Ok((Err(err),));
     }
+    if let Err(err) = store.data().check_payload_size(payload.len()) {
+      store.data().warn_sink(&err);
+      return Ok((Err(err),));
+    }
     let _ = store.data_mut().cached_wire_ref();
     let (topic_str, payload_slice, state) = (topic.to_str(&store)?, payload.as_le_slice(&store), store.data());
     let next_hops = match state.validate_host_emit(&topic_str, payload_slice.len()) {
@@ -641,6 +655,9 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
       Ok(Ok(())) => {}
       Ok(Err(err)) => ready_ret!(Ok((Err(err),))),
       Err(err) => ready_ret!(Err(err)),
+    }
+    if let Err(err) = store.data().check_payload_size(payload.len()) {
+      ready_ret!(Ok((Err(err),)));
     }
     let cacheable = store.data_mut().sync_service_cache_epoch();
     let pending = {

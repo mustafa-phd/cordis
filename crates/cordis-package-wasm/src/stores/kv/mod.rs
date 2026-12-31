@@ -9,7 +9,6 @@ use cordis_integrity::{fxhash::FxHashMap, postcard_varint_len};
 use std::{
   cmp::Reverse,
   collections::{BTreeSet, BinaryHeap},
-  ops::Bound,
   sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   sync::{Arc, Mutex, RwLock},
   time::{Duration, Instant},
@@ -53,7 +52,7 @@ struct KvEntry {
 #[derive(Default)]
 struct StoreBucket {
   entries: FxHashMap<Arc<str>, KvEntry>,
-  sorted_keys: BTreeSet<Arc<str>>,
+  sorted_keys: Option<Vec<Arc<str>>>,
   bytes: usize,
   live_ttl_entries: usize,
   expiry_heap: BinaryHeap<Reverse<(Instant, u64, Arc<str>)>>,
@@ -159,13 +158,18 @@ struct KvBackends {
   default_backend: Option<Arc<dyn KvBackend>>,
   per_store: FxHashMap<String, Arc<dyn KvBackend>>,
 }
+#[repr(align(64))]
+#[derive(Default)]
+struct KvHotCounters {
+  total_keys: AtomicUsize,
+  total_bytes: AtomicUsize,
+}
 struct KvInner {
+  hot: KvHotCounters,
   stores: RwLock<StoreDir>,
   backends: RwLock<KvBackends>,
   has_backends: AtomicBool,
   auto_compacting: AtomicBool,
-  total_keys: AtomicUsize,
-  total_bytes: AtomicUsize,
   max_keys_per_store: AtomicUsize,
   max_total_keys: AtomicUsize,
   max_bytes_per_store: AtomicUsize,
@@ -176,12 +180,11 @@ struct KvInner {
 impl Default for KvInner {
   fn default() -> Self {
     Self {
+      hot: KvHotCounters::default(),
       stores: RwLock::new(StoreDir::default()),
       backends: RwLock::new(KvBackends::default()),
       has_backends: AtomicBool::new(false),
       auto_compacting: AtomicBool::new(false),
-      total_keys: AtomicUsize::new(0),
-      total_bytes: AtomicUsize::new(0),
       max_keys_per_store: AtomicUsize::new(DEFAULT_MAX_KEYS_PER_STORE),
       max_total_keys: AtomicUsize::new(DEFAULT_MAX_TOTAL_KEYS),
       max_bytes_per_store: AtomicUsize::new(DEFAULT_MAX_BYTES_PER_STORE),
@@ -421,20 +424,30 @@ impl KvStore {
         continue;
       }
       let cur = *now.get_or_insert_with(|| self.inner.now());
-      for key in &g.sorted_keys {
-        let Some(entry) = g.entries.get(key) else {
-          continue;
-        };
+      let mut push_loaded = |key: &str, entry: &KvEntry| {
         if entry.expires_at.is_some_and(|exp| exp <= cur) {
-          continue;
+          return;
         }
         entries.push(KvLoadedEntry {
           store: name.clone(),
-          key: key.to_string(),
+          key: key.to_owned(),
           value: entry.value.to_vec(),
           expires_at_unix_ms: self.inner.expires_at_to_unix_ms(cur, entry.expires_at),
           version: entry.version,
         });
+      };
+      if let Some(ref sorted) = g.sorted_keys {
+        for key in sorted {
+          if let Some(entry) = g.entries.get(key) {
+            push_loaded(key.as_ref(), entry);
+          }
+        }
+      } else {
+        let mut live: Vec<(&str, &KvEntry)> = g.entries.iter().map(|(k, v)| (k.as_ref(), v)).collect();
+        live.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (key, entry) in live {
+          push_loaded(key, entry);
+        }
       }
     }
     KvLoadedState { entries, store_versions }
@@ -480,14 +493,14 @@ impl KvStore {
   }
   pub fn total_keys(&self) -> usize {
     self.inner.purge_all_expired(self.inner.now());
-    self.inner.total_keys.load(Ordering::Acquire)
+    self.inner.hot.total_keys.load(Ordering::Acquire)
   }
   pub fn is_empty(&self) -> bool {
     self.total_keys() == 0
   }
   pub fn total_bytes(&self) -> usize {
     self.inner.purge_all_expired(self.inner.now());
-    self.inner.total_bytes.load(Ordering::Acquire)
+    self.inner.hot.total_bytes.load(Ordering::Acquire)
   }
   pub fn store_bytes(&self, store: &str) -> usize {
     let Some(bucket) = self.inner.get_bucket(store) else {
@@ -532,10 +545,10 @@ impl KvStore {
   }
   pub fn try_delete(&self, store: &str, key: &str) -> Result<bool, String> {
     let backend = self.inner.backend_for(store);
-    let Some(bucket) = self.inner.get_bucket(store) else {
-      return Ok(false);
-    };
     let (rk, rb, removed) = if let Some(ref be) = backend {
+      let Some(bucket) = self.inner.get_bucket(store) else {
+        return Ok(false);
+      };
       let _wguard = lock(&bucket.write_mu);
       let (rk, rb, exists) = {
         let mut g = write(&bucket.data);
@@ -552,6 +565,10 @@ impl KvStore {
       let removed = write(&bucket.data).remove_entry(key, true);
       (0, 0, removed)
     } else {
+      let dir = read(&self.inner.stores);
+      let Some(bucket) = dir.get(store) else {
+        return Ok(false);
+      };
       let mut g = write(&bucket.data);
       let (rk, rb) = if !g.expiry_heap.is_empty() { g.purge_expired(self.inner.now()) } else { (0, 0) };
       let removed = g.remove_entry(key, true);

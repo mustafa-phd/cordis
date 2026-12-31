@@ -45,22 +45,24 @@ macro_rules! kv_write_arm {
     dispatch_kv_write($store, &store_name, $max_bytes, move |$s| $body)
   }};
 }
+macro_rules! kv_read_arm {
+  ($caller:expr, $payload:expr, $max_bytes:expr, $req:ident: $ty:ty, [$($field:ident),+], $body:expr) => {
+    WasmRpcOutput::Ready((|| {
+      let $req: $ty = decode_rpc_borrowed($payload, $max_bytes)?;
+      check_canonical_str_frame($payload.len(), &[$($req.$field),+])?;
+      KvStore::check_caller_store($caller, $req.store).map_err(KvOpError::into_message)?;
+      $body
+    })())
+  };
+}
 pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
   WasmRpcService::new_dynamic_with_context(SERVICE_KV, move |caller, method, payload| {
     let max_bytes = caller.max_payload_bytes();
     match method {
-      "get" => WasmRpcOutput::Ready((|| {
-        let req: KvGetRequestRef<'_> = decode_rpc_borrowed(payload, max_bytes)?;
-        check_canonical_str_frame(payload.len(), &[req.store, req.key])?;
-        KvStore::check_caller_store(caller, req.store).map_err(KvOpError::into_message)?;
-        store.with_value(req.store, req.key, |v| encode_rpc_bounded(&KvGetResponseRef { value: BorrowedOptBytes(v) }, max_bytes))
-      })()),
-      "exists" => WasmRpcOutput::Ready((|| {
-        let req: KvExistsRequestRef<'_> = decode_rpc_borrowed(payload, max_bytes)?;
-        check_canonical_str_frame(payload.len(), &[req.store, req.key])?;
-        KvStore::check_caller_store(caller, req.store).map_err(KvOpError::into_message)?;
-        encode_rpc_bounded(&KvExistsResponse { exists: store.exists(req.store, req.key) }, max_bytes)
-      })()),
+      "get" => {
+        kv_read_arm!(caller, payload, max_bytes, req: KvGetRequestRef<'_>, [store, key], store.with_value(req.store, req.key, |v| encode_rpc_bounded(&KvGetResponseRef { value: BorrowedOptBytes(v) }, max_bytes)))
+      }
+      "exists" => kv_read_arm!(caller, payload, max_bytes, req: KvExistsRequestRef<'_>, [store, key], encode_rpc_bounded(&KvExistsResponse { exists: store.exists(req.store, req.key) }, max_bytes)),
       "delete" => {
         let req: KvDeleteRequestRef<'_> = try_ready!(decode_rpc_borrowed(payload, max_bytes));
         try_ready!(check_canonical_str_frame(payload.len(), &[req.store, req.key]));
@@ -72,25 +74,16 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
           dispatch_kv_write(&store, req.store, max_bytes, move |s| Ok(KvDeleteResponse { deleted: s.try_delete(&store_owned, &key_owned)? }))
         }
       }
-      "get_versioned" => WasmRpcOutput::Ready((|| {
-        let req: KvGetVersionedRequestRef<'_> = decode_rpc_borrowed(payload, max_bytes)?;
-        check_canonical_str_frame(payload.len(), &[req.store, req.key])?;
-        KvStore::check_caller_store(caller, req.store).map_err(KvOpError::into_message)?;
+      "get_versioned" => kv_read_arm!(caller, payload, max_bytes, req: KvGetVersionedRequestRef<'_>, [store, key], {
         let entry = store.get_versioned_shared(req.store, req.key);
         encode_rpc_bounded(&KvGetVersionedResponseRef { entry: entry.as_ref().map(|(v, ver)| KvVersionedValueRef { value: BorrowedBytes(v.as_ref()), version: *ver }) }, max_bytes)
-      })()),
-      "list_keys" => WasmRpcOutput::Ready((|| {
-        let req: KvListKeysRequestRef<'_> = decode_rpc_borrowed(payload, max_bytes)?;
-        check_canonical_str_frame(payload.len(), &[req.store])?;
-        KvStore::check_caller_store(caller, req.store).map_err(KvOpError::into_message)?;
-        encode_rpc_bounded(&KvListKeysResponse { keys: store.list_keys_bounded(req.store, None, max_bytes)? }, max_bytes)
-      })()),
-      "list_keys_prefix" => WasmRpcOutput::Ready((|| {
-        let req: KvListKeysPrefixRequestRef<'_> = decode_rpc_borrowed(payload, max_bytes)?;
-        check_canonical_str_frame(payload.len(), &[req.store, req.prefix])?;
-        KvStore::check_caller_store(caller, req.store).map_err(KvOpError::into_message)?;
-        encode_rpc_bounded(&KvListKeysResponse { keys: store.list_keys_bounded(req.store, Some(req.prefix), max_bytes)? }, max_bytes)
-      })()),
+      }),
+      "list_keys" => {
+        kv_read_arm!(caller, payload, max_bytes, req: KvListKeysRequestRef<'_>, [store], encode_rpc_bounded(&KvListKeysResponse { keys: store.list_keys_bounded(req.store, None, max_bytes)? }, max_bytes))
+      }
+      "list_keys_prefix" => {
+        kv_read_arm!(caller, payload, max_bytes, req: KvListKeysPrefixRequestRef<'_>, [store, prefix], encode_rpc_bounded(&KvListKeysResponse { keys: store.list_keys_bounded(req.store, Some(req.prefix), max_bytes)? }, max_bytes))
+      }
       "list_keys_page" => WasmRpcOutput::Ready((|| {
         let req: KvListKeysPageRequest = decode_rpc_bounded(payload, max_bytes)?;
         let resp = store.validated_list_keys_page(caller, &req.store, req.prefix.as_deref(), req.cursor.as_deref(), req.limit).map_err(KvOpError::into_message)?;

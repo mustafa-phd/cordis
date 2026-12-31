@@ -16,6 +16,9 @@ mod common;
 #[path = "../../../tests/common_cfg_val.rs"]
 pub(crate) mod common_cfg_val;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+#[path = "common_wat.rs"]
+pub(crate) mod common_wat;
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/insights_regression.rs"]
 mod insights_regression;
 #[cfg(all(feature = "host", feature = "wasi-cloud", not(target_arch = "wasm32")))]

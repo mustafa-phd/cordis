@@ -529,9 +529,13 @@ fn round3_logger_log_with_fields_size_hint_guards() {
     }
   }
   let logger = Logger::new("test.target").with_field("env", "test");
+  // Imprecise size_hint iterators within bounds succeed cleanly (reaching native host stub error).
+  for (hint, actual) in [((3, Some(3)), 1), ((1, Some(1)), 3), ((0, Some(5)), 2), ((0, None), 2)] {
+    let err = logger.info_with("msg", DishonestIter { hint, yielded: 0, actual }).unwrap_err();
+    assert_eq!(err, UNSUPPORTED_HOST_MSG, "expected valid imprecise iterator to reach host call, got: {err}");
+  }
+  // Impossible lower bounds and actual counts exceeding max_extra are rejected.
   for (hint, actual, needle) in [
-    ((3, Some(3)), 1, "shorter than size_hint"),
-    ((1, Some(1)), 3, "exceeded size_hint"),
     ((DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2, Some(DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2)), 0, "exceeds limit"),
     ((usize::MAX, Some(usize::MAX)), 0, "exceeds limit"),
     ((0, None), DEFAULT_MAX_WIRE_PAYLOAD_BYTES / 2 + 5, "exceeds limit"),
@@ -799,12 +803,51 @@ fn logger_log_with_fields_over_128_bytes_consumes_all_extra_fields_and_preserves
   assert_eq!(err, UNSUPPORTED_HOST_MSG);
   assert_eq!(yielded_before.load(Ordering::SeqCst), 4, "all 4 extra fields must be serialized after >128B message");
 
-  // Case 3: dishonest size_hint guards still trigger on >128-byte payloads (shorter & longer).
+  // Case 3: valid iterators with imprecise size_hint (filter-like, underestimate, overestimate) succeed in a single pass.
+  let short_yielded = Arc::new(AtomicUsize::new(0));
   let short_items: Vec<_> = (0..3).map(|i| ("k", format!("payload-{i}-{}", "y".repeat(48)))).collect();
-  let short_err = logger.info_with("short", CountingIter { items: short_items, idx: 0, hint: (5, Some(5)), yielded: Arc::new(AtomicUsize::new(0)) }).unwrap_err();
-  assert!(short_err.contains("shorter than size_hint"), "unexpected error: {short_err}");
+  let short_err = logger.info_with("short", CountingIter { items: short_items, idx: 0, hint: (5, Some(5)), yielded: Arc::clone(&short_yielded) }).unwrap_err();
+  assert_eq!(short_err, UNSUPPORTED_HOST_MSG);
+  assert_eq!(short_yielded.load(Ordering::SeqCst), 3);
 
+  let long_yielded = Arc::new(AtomicUsize::new(0));
   let long_items: Vec<_> = (0..5).map(|i| ("k", format!("payload-{i}-{}", "z".repeat(48)))).collect();
-  let long_err = logger.info_with("short", CountingIter { items: long_items, idx: 0, hint: (3, Some(3)), yielded: Arc::new(AtomicUsize::new(0)) }).unwrap_err();
-  assert!(long_err.contains("exceeded size_hint"), "unexpected error: {long_err}");
+  let long_err = logger.info_with("short", CountingIter { items: long_items, idx: 0, hint: (3, Some(3)), yielded: Arc::clone(&long_yielded) }).unwrap_err();
+  assert_eq!(long_err, UNSUPPORTED_HOST_MSG);
+  assert_eq!(long_yielded.load(Ordering::SeqCst), 5);
+
+  let filter_yielded = Arc::new(AtomicUsize::new(0));
+  let filter_items: Vec<_> = (0..4).map(|i| ("f", format!("v-{i}"))).collect();
+  let filter_err = logger.info_with("short", CountingIter { items: filter_items, idx: 0, hint: (0, None), yielded: Arc::clone(&filter_yielded) }).unwrap_err();
+  assert_eq!(filter_err, UNSUPPORTED_HOST_MSG);
+  assert_eq!(filter_yielded.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn rpc_http_streaming_body_io_and_fmt_traits() {
+  use cordis_package_sdk::rpc::http::{HttpRequestStream, HttpResponseStream};
+  use core::fmt::Write as _;
+
+  // HttpRequestStream implements core::fmt::Write and (under std) std::io::Write.
+  let mut req = HttpRequestStream::from_stream_id(7);
+  // Empty write is a no-op returning Ok(0) even on native without a WASM host.
+  #[cfg(feature = "std")]
+  {
+    assert_eq!(std::io::Write::write(&mut req, &[]).unwrap(), 0);
+    std::io::Write::flush(&mut req).unwrap();
+    let err = std::io::Write::write(&mut req, b"abc").unwrap_err();
+    assert!(err.to_string().contains("host"), "unexpected write error: {err}");
+  }
+  assert!(write!(req, "").is_ok());
+  assert!(write!(req, "hello").is_err());
+
+  // HttpResponseStream implements std::io::Read (empty buf or closed stream -> Ok(0)).
+  #[cfg(feature = "std")]
+  {
+    let mut resp = HttpResponseStream::from_stream_id(9);
+    assert_eq!(std::io::Read::read(&mut resp, &mut []).unwrap(), 0);
+    let mut buf = [0u8; 8];
+    let err = std::io::Read::read(&mut resp, &mut buf).unwrap_err();
+    assert!(err.to_string().contains("host"), "unexpected read error: {err}");
+  }
 }
