@@ -2,8 +2,8 @@ use super::{
   CombinedLease, Scoped, Service, ValueCheckFn,
   init::{AsyncFactoryFn, LazyFactoryFn, LazySlot},
   registry::{
-    BindingChain, HopChecks, MakeWeakFn, NamedSlotLookup, PreparedSlotLookup, SVC_SHARDS, SVC_TLS_ANCESTOR_ADM, SVC_TLS_CACHE, SVC_TLS_COMBINED, SVC_TLS_FAST_WEAK, SVC_TLS_SKIP_ADM, ServiceBinding,
-    ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsCold, SvcTlsHot, TlsCacheMeta, TypedEntry, empty_hop_checks, provider_visible_to, svc_tls_set,
+    BindingChain, HopChecks, MakeWeakFn, NamedSlotLookup, PreparedSlotLookup, SVC_SHARDS, SVC_TLS_ANCESTOR_ADM, SVC_TLS_CACHE, SVC_TLS_COMBINED, SVC_TLS_FAST_WEAK, SVC_TLS_SETS, SVC_TLS_SKIP_ADM,
+    ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsCold, SvcTlsHot, TlsCacheMeta, TypedEntry, empty_hop_checks, provider_visible_to, svc_tls_set,
   },
 };
 use crate::{
@@ -29,13 +29,10 @@ struct AsyncSlotTarget {
   typed_key: Option<TypeId>,
   slow_alias: Option<bool>,
 }
-enum FastOwnedHit<S: ?Sized> {
-  Leased(Arc<CachePadded<Arc<S>>>),
-  Bucket(usize, RealmId, usize),
-}
 
 impl ServiceRegistryInner {
-  #[inline(always)]
+  #[cold]
+  #[inline(never)]
   fn ancestor_adm_alive(cold: &SvcTlsCold) -> bool {
     cold.adm_ancestor.borrow().as_ref().and_then(WeakFiber::upgrade).is_some_and(|f| f.is_active_or_unloading())
   }
@@ -226,18 +223,6 @@ impl ServiceRegistryInner {
   fn upgrade_slot_weak(hot: &SvcTlsHot) -> Option<AnyArc> {
     hot.weak.borrow().as_ref().and_then(Weak::upgrade)
   }
-  #[inline(always)]
-  fn try_tls_leased_or_bucket<S: Service>(&self, hot: &SvcTlsHot, cold: &SvcTlsCold, si: usize, sf: u32, lease_shard: usize) -> FastOwnedHit<S> {
-    if !S::HAS_CHECK
-      && (sf & SVC_TLS_FAST_WEAK) != 0
-      && (sf & SVC_TLS_COMBINED) == 0
-      && self.by_type[si].ver.load(Ordering::Acquire) == hot.shard_ver.get()
-      && let Some(Ok(lease)) = Self::upgrade_slot_weak(hot).map(Arc::downcast::<CachePadded<Arc<S>>>)
-    {
-      return FastOwnedHit::Leased(lease);
-    }
-    FastOwnedHit::Bucket(si, cold.realm.get(), lease_shard)
-  }
   #[cold]
   #[inline(never)]
   fn try_resolve_typed_non_combined<S: Service>(&self, ctx: &Context, name_hash: u64, tid: TypeId, iso_id: u64, ctx_ptr: usize, set_idx: usize) -> Option<Scoped<S>> {
@@ -247,12 +232,12 @@ impl ServiceRegistryInner {
         for i in 0..2 {
           let (h, co) = (&hots[i], &colds[i]);
           let sf = h.shard_and_flags.get();
-          if (sf & SVC_TLS_COMBINED) != 0 || h.ctx_ptr.get() != ctx_ptr || co.iso_id.get() != iso_id || co.reg_id.get() != self.id || h.tid.get() != tid {
+          if (sf & SVC_TLS_FAST_WEAK) != 0 || h.ctx_ptr.get() != ctx_ptr || co.iso_id.get() != iso_id || co.reg_id.get() != self.id || h.tid.get() != tid {
             continue;
           }
           let si = (sf as usize) & (SVC_SHARDS - 1);
           if ctx.inner.is_root_fiber {
-            return Some(self.try_tls_leased_or_bucket::<S>(h, co, si, sf, c.lease_shard()));
+            return Some((si, co.realm.get(), c.lease_shard()));
           }
           let fiber = ctx.fiber();
           if co.adm_fiber_id.get() != fiber.id() {
@@ -265,36 +250,36 @@ impl ServiceRegistryInner {
             co.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && Self::check_tls_adm(co, sf, fiber)
           };
           if adm_ok {
-            return Some(self.try_tls_leased_or_bucket::<S>(h, co, si, sf, c.lease_shard()));
+            return Some((si, co.realm.get(), c.lease_shard()));
           }
         }
         None
       })
       .ok()
       .flatten();
-    match hit {
-      Some(FastOwnedHit::Leased(lease)) => Some(Scoped::from_leased(lease, ctx.clone())),
-      Some(FastOwnedHit::Bucket(si, realm, lease_shard)) => self.lookup_typed_bucket_leased::<S>(ctx, si, realm, lease_shard).map(|lease| Scoped::from_leased(lease, ctx.clone())),
-      _ => None,
-    }
+    hit.and_then(|(si, realm, lease_shard)| self.lookup_typed_bucket_leased::<S>(ctx, si, realm, lease_shard).map(|lease| Scoped::from_leased(lease, ctx.clone())))
   }
   #[inline(always)]
-  fn check_fast_slot<S: Service>(&self, ctx: &Context, hot: &SvcTlsHot, cold: &SvcTlsCold, name_hash: u64, tid: TypeId, ctx_ptr: usize) -> Option<Scoped<S>> {
-    const FAST_COMBINED: u32 = SVC_TLS_FAST_WEAK | SVC_TLS_COMBINED;
+  fn check_fast_slot(&self, ctx: &Context, hot: &SvcTlsHot, cold: &SvcTlsCold, name_hash: u64, tid: TypeId, ctx_ptr: usize) -> Option<(AnyArc, bool)> {
     let sf = hot.shard_and_flags.get();
-    if (sf & FAST_COMBINED) == FAST_COMBINED && hot.ctx_ptr.get() == ctx_ptr && hot.tid.get() == tid {
-      let si = (sf as usize) & (SVC_SHARDS - 1);
-      let ok = if (sf & SVC_TLS_SKIP_ADM) != 0 {
-        ((sf >> 31) == 0 || ctx.fiber().is_active_or_unloading()) && self.by_type[si].ver.load(Ordering::Acquire) == hot.shard_ver.get()
-      } else {
-        let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
-        cold.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && Self::check_tls_adm(cold, sf, ctx.fiber()) && self.by_type[si].ver.load(Ordering::Acquire) == hot.shard_ver.get()
-      };
-      if ok && let Some(Ok(comb)) = Self::upgrade_slot_weak(hot).map(Arc::downcast::<CachePadded<CombinedLease<S>>>) {
-        return Some(Scoped::from_combined(comb));
-      }
+    if (sf & SVC_TLS_FAST_WEAK) == 0 || hot.ctx_ptr.get() != ctx_ptr || hot.tid.get() != tid {
+      return None;
     }
-    None
+    let combined = (sf & SVC_TLS_COMBINED) != 0;
+    if !combined && (cold.reg_id.get() != self.id || cold.iso_id.get() != ctx.inner.isolate_id || cold.adm_fiber_id.get() != if ctx.inner.is_root_fiber { 0 } else { ctx.fiber().id() }) {
+      return None;
+    }
+    let si = (sf as usize) & (SVC_SHARDS - 1);
+    let ok = if (sf & SVC_TLS_SKIP_ADM) != 0 {
+      (sf >> 31) == 0 || ctx.fiber().is_active_or_unloading()
+    } else {
+      let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
+      cold.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && Self::check_tls_adm(cold, sf, ctx.fiber())
+    };
+    if !ok || self.by_type[si].ver.load(Ordering::Acquire) != hot.shard_ver.get() {
+      return None;
+    }
+    Self::upgrade_slot_weak(hot).map(|arc| (arc, combined))
   }
   #[inline(always)]
   fn try_resolve_typed_fast<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
@@ -303,20 +288,29 @@ impl ServiceRegistryInner {
     if !S::HAS_CHECK {
       let fast = SVC_TLS_CACHE
         .try_with(|c| {
-          let (hots, colds) = (&c.hot[set_idx], &c.cold[set_idx]);
-          if let Some(hit) = self.check_fast_slot::<S>(ctx, &hots[0], &colds[0], name_hash, tid, ctx_ptr) {
-            return Some(hit);
-          }
-          if let Some(hit) = self.check_fast_slot::<S>(ctx, &hots[1], &colds[1], name_hash, tid, ctx_ptr) {
-            c.promote_way1(set_idx);
-            return Some(hit);
+          let si = set_idx & (SVC_TLS_SETS - 1);
+          let (hots, colds) = (&c.hot[si], &c.cold[si]);
+          for i in 0..2 {
+            if let Some(hit) = self.check_fast_slot(ctx, &hots[i], &colds[i], name_hash, tid, ctx_ptr) {
+              if i == 1 {
+                c.promote_way1(si);
+              }
+              return Some(hit);
+            }
           }
           None
         })
         .ok()
         .flatten();
-      if fast.is_some() {
-        return fast;
+      if let Some((arc, combined)) = fast {
+        let scoped = if combined {
+          arc.downcast::<CachePadded<CombinedLease<S>>>().ok().map(Scoped::from_combined)
+        } else {
+          arc.downcast::<CachePadded<Arc<S>>>().ok().map(|lease| Scoped::from_leased(lease, ctx.clone()))
+        };
+        if scoped.is_some() {
+          return scoped;
+        }
       }
     }
     self.try_resolve_typed_non_combined::<S>(ctx, name_hash, tid, iso_id, ctx_ptr, set_idx)

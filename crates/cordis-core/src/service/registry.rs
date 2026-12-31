@@ -229,7 +229,7 @@ pub(super) struct SlotEntry {
 pub(super) type WeakFiberBuckets = RealmMap<FastMap<u64, WeakFiber>>;
 
 pub(super) const SVC_SHARDS: usize = 128;
-const SVC_TLS_SETS: usize = 16;
+pub(super) const SVC_TLS_SETS: usize = 16;
 const SVC_TLS_WAYS: usize = 2;
 
 pub(super) const SVC_TLS_FAST_WEAK: u32 = 1 << 30;
@@ -277,7 +277,8 @@ impl SvcTlsCache {
       cold: [const { [const { SvcTlsCold::empty() }; SVC_TLS_WAYS] }; SVC_TLS_SETS],
     }
   }
-  #[inline]
+  #[cold]
+  #[inline(never)]
   pub(super) fn promote_way1(&self, set_idx: usize) {
     let [h0, h1] = &self.hot[set_idx];
     h0.ctx_ptr.swap(&h1.ctx_ptr);
@@ -359,53 +360,48 @@ impl TypedEntry {
     if ctx.ptr_eq(&self.provider_ctx) {
       return self.combined_lease_for::<S>(shard).map(|a| (Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>)), true));
     }
-    let ctx_ptr = ctx.inner_ptr();
-    if let Some(map) = self.child_combined.get() {
-      let guard = read(map);
-      if let Some(arr) = guard.get(&ctx_ptr).and_then(|t| t.downcast_ref::<ChildCombinedTable<S>>()) {
-        let slot = &arr[shard];
-        let a = match slot.get() {
-          Some(existing) => existing,
-          None => {
-            let svc = Arc::clone(&self.value).downcast::<S>().ok()?;
-            slot.get_or_init(|| Arc::new(CachePadded(CombinedLease { service: svc, use_site: ctx.clone() })))
-          }
-        };
-        return Some((Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>)), true));
-      }
-    }
-    if !ctx.inner.is_root_fiber {
-      let map = self.child_combined.get_or_init(|| Arc::new(RwLock::new(FastMap::default())));
-      if let Ok(svc) = Arc::clone(&self.value).downcast::<S>() {
-        let arr: ChildCombinedTable<S> = Box::new(std::array::from_fn(|_| OnceLock::new()));
-        let first = arr[shard].get_or_init(|| Arc::new(CachePadded(CombinedLease { service: Arc::clone(&svc), use_site: ctx.clone() })));
-        let new_weak = Arc::downgrade(&(Arc::clone(first) as Arc<dyn Any + Send + Sync>));
-        let mut new_table: Option<Box<dyn Any + Send + Sync>> = Some(Box::new(arr));
-        let weak = ctx.fiber().attach_child_lease(ctx, || {
-          let mut mg = write(map);
-          if let Some(existing) = mg.get(&ctx_ptr).and_then(|t| t.downcast_ref::<ChildCombinedTable<S>>()) {
-            let a = existing[shard].get_or_init(|| Arc::new(CachePadded(CombinedLease { service: svc, use_site: ctx.clone() })));
-            (Some(Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>))), None)
-          } else if let Some(table) = new_table.take() {
-            mg.insert(ctx_ptr, table);
-            drop(mg);
-            let weak_map = Arc::downgrade(map);
-            let alive: Weak<dyn Any + Send + Sync> = weak_map.clone();
-            let cleanup: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
-              if let Some(m) = weak_map.upgrade() {
-                let removed = write(&m).remove(&ctx_ptr);
-                drop(removed);
-              }
-            });
-            (Some(new_weak), Some((alive, cleanup)))
-          } else {
-            (None, None)
-          }
-        });
-        drop(new_table);
-        if let Some(w) = weak.flatten() {
-          return Some((w, true));
+    if !ctx.inner.is_root_fiber && !ctx.inner.is_derived_root {
+      let ctx_ptr = ctx.inner_ptr();
+      if let Some(map) = self.child_combined.get() {
+        let guard = read(map);
+        if let Some(arr) = guard.get(&ctx_ptr).and_then(|t| t.downcast_ref::<ChildCombinedTable<S>>()) {
+          let slot = &arr[shard];
+          let a = match slot.get() {
+            Some(existing) => existing,
+            None => {
+              let svc = Arc::clone(&self.value).downcast::<S>().ok()?;
+              slot.get_or_init(|| Arc::new(CachePadded(CombinedLease { service: svc, use_site: ctx.clone() })))
+            }
+          };
+          return Some((Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>)), true));
         }
+      }
+      let weak = ctx.fiber().attach_child_lease(ctx, || {
+        let Ok(svc) = Arc::clone(&self.value).downcast::<S>() else { return (None, None) };
+        let map = self.child_combined.get_or_init(|| Arc::new(RwLock::new(FastMap::default())));
+        let mut mg = write(map);
+        if let Some(existing) = mg.get(&ctx_ptr).and_then(|t| t.downcast_ref::<ChildCombinedTable<S>>()) {
+          let a = existing[shard].get_or_init(|| Arc::new(CachePadded(CombinedLease { service: svc, use_site: ctx.clone() })));
+          (Some(Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>))), None)
+        } else {
+          let arr: ChildCombinedTable<S> = Box::new(std::array::from_fn(|_| OnceLock::new()));
+          let first = arr[shard].get_or_init(|| Arc::new(CachePadded(CombinedLease { service: svc, use_site: ctx.clone() })));
+          let new_weak = Arc::downgrade(&(Arc::clone(first) as Arc<dyn Any + Send + Sync>));
+          mg.insert(ctx_ptr, Box::new(arr));
+          drop(mg);
+          let weak_map = Arc::downgrade(map);
+          let alive: Weak<dyn Any + Send + Sync> = weak_map.clone();
+          let cleanup: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+            if let Some(m) = weak_map.upgrade() {
+              let removed = write(&m).remove(&ctx_ptr);
+              drop(removed);
+            }
+          });
+          (Some(new_weak), Some((alive, cleanup)))
+        }
+      });
+      if let Some(w) = weak.flatten() {
+        return Some((w, true));
       }
     }
     self.lease_for::<S>(shard).map(|a| (Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>)), false))

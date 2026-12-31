@@ -87,27 +87,21 @@ pub(super) struct CombinedLease<T: ?Sized> {
   pub(super) use_site: Context,
 }
 
-enum ScopedSplit<T: ?Sized> {
+enum ScopedRepr<T: ?Sized> {
+  Combined(Arc<CachePadded<CombinedLease<T>>>),
   Leased(Arc<CachePadded<Arc<T>>>, Context),
   Direct(Arc<T>, Context),
 }
 
-enum ScopedRepr<T: ?Sized> {
-  Combined(Arc<CachePadded<CombinedLease<T>>>),
-  Split(Box<ScopedSplit<T>>),
-}
-
 pub struct Scoped<T: ?Sized>(ScopedRepr<T>);
-const _: () = assert!(size_of::<Scoped<()>>() == 2 * size_of::<usize>());
+const _: () = assert!(size_of::<Scoped<()>>() == 3 * size_of::<usize>());
 impl<T: ?Sized> Clone for Scoped<T> {
   #[inline]
   fn clone(&self) -> Self {
     Self(match &self.0 {
       ScopedRepr::Combined(c) => ScopedRepr::Combined(Arc::clone(c)),
-      ScopedRepr::Split(s) => ScopedRepr::Split(Box::new(match s.as_ref() {
-        ScopedSplit::Leased(l, ctx) => ScopedSplit::Leased(Arc::clone(l), ctx.clone()),
-        ScopedSplit::Direct(a, ctx) => ScopedSplit::Direct(Arc::clone(a), ctx.clone()),
-      })),
+      ScopedRepr::Leased(l, ctx) => ScopedRepr::Leased(Arc::clone(l), ctx.clone()),
+      ScopedRepr::Direct(a, ctx) => ScopedRepr::Direct(Arc::clone(a), ctx.clone()),
     })
   }
 }
@@ -137,11 +131,11 @@ impl<T: ?Sized> fmt::Debug for Scoped<T> {
 impl<T: ?Sized> Scoped<T> {
   #[inline(always)]
   pub(super) fn from_direct(service: Arc<T>, use_site: Context) -> Self {
-    Self(ScopedRepr::Split(Box::new(ScopedSplit::Direct(service, use_site))))
+    Self(ScopedRepr::Direct(service, use_site))
   }
   #[inline(always)]
   pub(super) fn from_leased(service: Arc<CachePadded<Arc<T>>>, use_site: Context) -> Self {
-    Self(ScopedRepr::Split(Box::new(ScopedSplit::Leased(service, use_site))))
+    Self(ScopedRepr::Leased(service, use_site))
   }
   #[inline(always)]
   pub(super) fn from_combined(combined: Arc<CachePadded<CombinedLease<T>>>) -> Self {
@@ -151,28 +145,22 @@ impl<T: ?Sized> Scoped<T> {
   fn use_site(&self) -> &Context {
     match &self.0 {
       ScopedRepr::Combined(c) => &c.0.use_site,
-      ScopedRepr::Split(s) => match s.as_ref() {
-        ScopedSplit::Leased(_, ctx) | ScopedSplit::Direct(_, ctx) => ctx,
-      },
+      ScopedRepr::Leased(_, ctx) | ScopedRepr::Direct(_, ctx) => ctx,
     }
   }
   pub fn into_inner(self) -> Arc<T> {
     match self.0 {
       ScopedRepr::Combined(c) => Arc::clone(&c.0.service),
-      ScopedRepr::Split(s) => match *s {
-        ScopedSplit::Leased(l, _) => Arc::clone(&l.0),
-        ScopedSplit::Direct(a, _) => a,
-      },
+      ScopedRepr::Leased(l, _) => Arc::clone(&l.0),
+      ScopedRepr::Direct(a, _) => a,
     }
   }
   #[inline(always)]
   pub fn inner(&self) -> &Arc<T> {
     match &self.0 {
       ScopedRepr::Combined(c) => &c.0.service,
-      ScopedRepr::Split(s) => match s.as_ref() {
-        ScopedSplit::Leased(l, _) => &l.0,
-        ScopedSplit::Direct(a, _) => a,
-      },
+      ScopedRepr::Leased(l, _) => &l.0,
+      ScopedRepr::Direct(a, _) => a,
     }
   }
   pub fn caller(&self) -> &Context {

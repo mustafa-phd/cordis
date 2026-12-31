@@ -1954,3 +1954,254 @@ async fn multi_service_factory_deferred_check_and_cycle_detection() {
     .unwrap();
   assert!(matches!(root.multi_services_async::<CycleAsync>().await, Err(CoreError::CircularDependency { .. })));
 }
+
+#[tokio::test]
+async fn unboxed_scoped_derived_contexts_lookup_admission_invalidation_and_zero_pinning() {
+  #[derive(Clone, Default, Debug, PartialEq, Eq)]
+  struct Tag(u32);
+  struct UnboxedSvc(u32);
+  impl Service for UnboxedSvc {
+    const NAME: &'static str = "ci/unboxed-scoped-svc";
+    type Metadata = Tag;
+  }
+
+  let root = Context::new();
+  let prov_disp = root.provide(Arc::new(UnboxedSvc(10))).unwrap();
+
+  // Verify Scoped API parity across Combined (provider), Leased (derived), and Direct (extend).
+  let combined = root.service::<UnboxedSvc>().unwrap();
+  assert_eq!(combined.0, 10);
+  assert_eq!(combined.inner().0, 10);
+  assert_eq!(combined.clone().into_inner().0, 10);
+  assert_eq!(combined.caller().runtime_id(), root.runtime_id());
+  let direct = combined.extend(Arc::new(UnboxedSvc(99)));
+  assert_eq!(direct.0, 99);
+  assert_eq!(direct.inner().0, 99);
+  assert_eq!(direct.clone().into_inner().0, 99);
+
+  // Derived-root contexts (isolate, intercept, extend_with, with_child_scope):
+  // verify repeated TLS fast-path lookups, intercept resolution, and immediate drop (zero pinning).
+  let root_drops = Arc::new(AtomicUsize::new(0));
+  {
+    let iso_other = root.isolate_named("ci/unrelated-iso", Some(cordis_core::RealmId::new())).extend_with("probe", LeaseDropProbe(Arc::clone(&root_drops)));
+    let intercepted = root.intercept::<UnboxedSvc>(Tag(42)).extend_with("probe", LeaseDropProbe(Arc::clone(&root_drops)));
+    let extended = root.extend_with("probe", LeaseDropProbe(Arc::clone(&root_drops)));
+    let scoped = root.with_child_scope().extend_with("probe", LeaseDropProbe(Arc::clone(&root_drops)));
+
+    for _ in 0..8 {
+      let s_iso = iso_other.service::<UnboxedSvc>().unwrap();
+      assert_eq!(s_iso.0, 10);
+      assert_eq!(s_iso.clone().into_inner().0, 10);
+
+      let s_int = intercepted.service::<UnboxedSvc>().unwrap();
+      assert_eq!(s_int.0, 10);
+      assert_eq!(s_int.resolve_intercept(), Tag(42));
+      assert_eq!(s_int.clone().resolve_intercept(), Tag(42));
+
+      let s_ext = extended.service::<UnboxedSvc>().unwrap();
+      assert_eq!(s_ext.0, 10);
+      assert_eq!(s_ext.caller().fiber().id(), extended.fiber().id());
+
+      let s_scp = scoped.service::<UnboxedSvc>().unwrap();
+      assert_eq!(s_scp.0, 10);
+      assert_eq!(s_scp.inner().0, 10);
+    }
+  }
+  assert_eq!(root_drops.load(Ordering::SeqCst), 4, "derived-root contexts must drop immediately without pinning");
+
+  // Derived child-fiber contexts: verify lookup, zero pinning, and admission invalidation on fiber disposal.
+  let child_fiber = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("UnboxedChild").with_inject([UnboxedSvc::NAME])).unwrap();
+  child_fiber.await_active().await.unwrap();
+  let child_ctx = root.fiber_context(&child_fiber).unwrap();
+
+  let child_drops = Arc::new(AtomicUsize::new(0));
+  {
+    let c_iso = child_ctx.isolate_named("ci/child-unrelated-iso", Some(cordis_core::RealmId::new())).extend_with("probe", LeaseDropProbe(Arc::clone(&child_drops)));
+    let c_int = child_ctx.intercept::<UnboxedSvc>(Tag(77)).extend_with("probe", LeaseDropProbe(Arc::clone(&child_drops)));
+    let c_ext = child_ctx.extend_with("probe", LeaseDropProbe(Arc::clone(&child_drops)));
+    let c_scp = child_ctx.with_child_scope().extend_with("probe", LeaseDropProbe(Arc::clone(&child_drops)));
+
+    for _ in 0..8 {
+      assert_eq!(c_iso.service::<UnboxedSvc>().unwrap().0, 10);
+      let s_int = c_int.service::<UnboxedSvc>().unwrap();
+      assert_eq!(s_int.0, 10);
+      assert_eq!(s_int.resolve_intercept(), Tag(77));
+      assert_eq!(c_ext.service::<UnboxedSvc>().unwrap().0, 10);
+      assert_eq!(c_scp.service::<UnboxedSvc>().unwrap().0, 10);
+    }
+  }
+  assert_eq!(child_drops.load(Ordering::SeqCst), 4, "derived child contexts must drop immediately without pinning");
+
+  // Warm TLS cache on derived child contexts, then dispose child fiber and verify admission invalidation.
+  let c_iso_inv = child_ctx.isolate_named("ci/inv-iso", Some(cordis_core::RealmId::new()));
+  let c_int_inv = child_ctx.intercept::<UnboxedSvc>(Tag(5));
+  assert_eq!(c_iso_inv.service::<UnboxedSvc>().unwrap().0, 10);
+  assert_eq!(c_int_inv.service::<UnboxedSvc>().unwrap().0, 10);
+  child_fiber.dispose().await.unwrap();
+  assert!(matches!(c_iso_inv.service::<UnboxedSvc>(), Err(CoreError::InactiveContext(_))));
+  assert!(matches!(c_int_inv.service::<UnboxedSvc>(), Err(CoreError::InactiveContext(_))));
+
+  // Shard-version invalidation on derived-root context when service is replaced or unregistered.
+  let iso_watch = root.isolate_named("ci/watch-iso", Some(cordis_core::RealmId::new()));
+  assert_eq!(iso_watch.service::<UnboxedSvc>().unwrap().0, 10);
+  root.set_service(Arc::new(UnboxedSvc(20))).unwrap();
+  assert_eq!(iso_watch.service::<UnboxedSvc>().unwrap().0, 20);
+  prov_disp.dispose().await.unwrap();
+  assert!(matches!(iso_watch.service::<UnboxedSvc>(), Err(CoreError::NotProvided(_))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_store_sync_rollback_persists_first_error_across_async_fallback() {
+  struct AsyncUpgrader;
+  impl Service for AsyncUpgrader {
+    const NAME: &'static str = "ci/ss-err-async-upgrader";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let async_runs = Arc::new(AtomicUsize::new(0));
+  let ar = Arc::clone(&async_runs);
+  let _p_up = root
+    .provide_scoped::<AsyncUpgrader, _>(move |exec_ctx| {
+      let ar_c = Arc::clone(&ar);
+      exec_ctx.effect(
+        move || {
+          Ok(EffectOutput::async_fn(move || async move {
+            tokio::task::yield_now().await;
+            ar_c.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        None,
+      )?;
+      Ok(Arc::new(AsyncUpgrader))
+    })
+    .unwrap();
+
+  // Case 1: Sync rollback with a failing sync disposer preserves the error on async fallback.
+  {
+    struct TriggerErr;
+    impl Service for TriggerErr {
+      const NAME: &'static str = "ci/ss-err-trigger-err";
+      type Metadata = ();
+    }
+    let _p_trig = root
+      .provide_scoped::<TriggerErr, _>(|exec_ctx| {
+        // Registered first -> runs SECOND in LIFO order: triggers rollback.
+        exec_ctx.on_dispose(|| Err(CoreError::AsyncDisposalRequired))?;
+        // Registered second -> runs FIRST in LIFO order: records sync error.
+        exec_ctx.on_dispose(|| Err(CoreError::custom("scope-sync-rollback-err")))?;
+        Ok(Arc::new(TriggerErr))
+      })
+      .unwrap();
+
+    let outer = root.with_child_scope();
+    let _ = outer.service::<TriggerErr>().unwrap();
+    assert!(matches!(outer.dispose_scope_sync(), Err(CoreError::AsyncDisposalRequired)));
+    // Scope rolled back to SCOPE_OPEN; attach a real async disposable and verify async fallback runs it and returns the persisted sync error.
+    let _ = outer.service::<AsyncUpgrader>().unwrap();
+    let err = outer.dispose_scope().await.expect_err("async fallback must return persisted sync error");
+    assert!(err.to_string().contains("scope-sync-rollback-err"), "unexpected error: {err}");
+    assert_eq!(async_runs.load(Ordering::SeqCst), 1);
+  }
+
+  // Case 2: Sync rollback with a panicking sync disposer preserves the panic error on async fallback.
+  {
+    struct TriggerPanic;
+    impl Service for TriggerPanic {
+      const NAME: &'static str = "ci/ss-err-trigger-panic";
+      type Metadata = ();
+    }
+    let _p_trig = root
+      .provide_scoped::<TriggerPanic, _>(|exec_ctx| {
+        exec_ctx.on_dispose(|| Err(CoreError::AsyncDisposalRequired))?;
+        exec_ctx.on_dispose(|| panic!("scope-sync-rollback-panic"))?;
+        Ok(Arc::new(TriggerPanic))
+      })
+      .unwrap();
+
+    let outer = root.with_child_scope();
+    let _ = outer.service::<TriggerPanic>().unwrap();
+    assert!(matches!(outer.dispose_scope_sync(), Err(CoreError::AsyncDisposalRequired)));
+    let _ = outer.service::<AsyncUpgrader>().unwrap();
+    let err = outer.dispose_scope().await.expect_err("async fallback must return persisted panic error");
+    assert!(matches!(err, CoreError::Panic { .. }), "expected Panic error, got: {err:?}");
+    assert!(err.to_string().contains("scope-sync-rollback-panic"), "unexpected error: {err}");
+    assert_eq!(async_runs.load(Ordering::SeqCst), 2);
+  }
+
+  // Case 3: Repeated sync rollbacks preserve the earliest sync error ahead of later sync/async errors.
+  {
+    struct TriggerFirst;
+    impl Service for TriggerFirst {
+      const NAME: &'static str = "ci/ss-err-trigger-first";
+      type Metadata = ();
+    }
+    struct TriggerSecond;
+    impl Service for TriggerSecond {
+      const NAME: &'static str = "ci/ss-err-trigger-second";
+      type Metadata = ();
+    }
+    let _p1 = root
+      .provide_scoped::<TriggerFirst, _>(|exec_ctx| {
+        exec_ctx.on_dispose(|| Err(CoreError::AsyncDisposalRequired))?;
+        exec_ctx.on_dispose(|| Err(CoreError::custom("earliest-rollback-err")))?;
+        Ok(Arc::new(TriggerFirst))
+      })
+      .unwrap();
+    let _p2 = root
+      .provide_scoped::<TriggerSecond, _>(|exec_ctx| {
+        exec_ctx.on_dispose(|| Err(CoreError::AsyncDisposalRequired))?;
+        exec_ctx.on_dispose(|| Err(CoreError::custom("second-rollback-err")))?;
+        Ok(Arc::new(TriggerSecond))
+      })
+      .unwrap();
+
+    let outer = root.with_child_scope();
+    let _ = outer.service::<TriggerFirst>().unwrap();
+    // First sync attempt rolls back with "earliest-rollback-err" persisted.
+    assert!(matches!(outer.dispose_scope_sync(), Err(CoreError::AsyncDisposalRequired)));
+    // Attach a second failing + rolling-back service and trigger a second rollback.
+    let _ = outer.service::<TriggerSecond>().unwrap();
+    assert!(matches!(outer.dispose_scope_sync(), Err(CoreError::AsyncDisposalRequired)));
+    let _ = outer.service::<AsyncUpgrader>().unwrap();
+    let err = outer.dispose_scope().await.expect_err("async fallback must return earliest error");
+    assert!(err.to_string().contains("earliest-rollback-err"), "expected earliest error, got: {err}");
+    assert_eq!(async_runs.load(Ordering::SeqCst), 3);
+  }
+
+  // Case 4: Concurrent dispose_scope() waiting on a rolling-back dispose_scope_sync() observes
+  // both restored pending disposables and the persisted sync error.
+  {
+    struct TriggerConcurrent;
+    impl Service for TriggerConcurrent {
+      const NAME: &'static str = "ci/ss-err-trigger-concurrent";
+      type Metadata = ();
+    }
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let entered_c = Arc::clone(&entered);
+
+    let _p_trig = root
+      .provide_scoped::<TriggerConcurrent, _>(move |exec_ctx| {
+        exec_ctx.on_dispose(|| Err(CoreError::AsyncDisposalRequired))?;
+        let bar = Arc::clone(&entered_c);
+        exec_ctx.on_dispose(move || {
+          bar.wait();
+          Err(CoreError::custom("concurrent-sync-rollback-err"))
+        })?;
+        Ok(Arc::new(TriggerConcurrent))
+      })
+      .unwrap();
+
+    let outer = root.with_child_scope();
+    let _ = outer.service::<TriggerConcurrent>().unwrap();
+    let outer_sync = outer.clone();
+    let t = std::thread::spawn(move || outer_sync.dispose_scope_sync());
+    entered.wait();
+    let async_res = outer.dispose_scope().await;
+    let sync_res = t.join().unwrap();
+    assert!(matches!(sync_res, Err(CoreError::AsyncDisposalRequired)));
+    let err = async_res.expect_err("concurrent async dispose must see persisted sync error");
+    assert!(err.to_string().contains("concurrent-sync-rollback-err"), "unexpected error: {err}");
+  }
+}
