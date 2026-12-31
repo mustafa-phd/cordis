@@ -102,10 +102,6 @@ src/trace/
 
 ## Part 3 — Exaggerated / Redundant Code Findings
 
-1. **Duplicate RAII TLS boolean guard (`src/trace/lifecycle.rs:100-105`)**
-   - `struct Reset` for `IN_SPAN_EVENT` duplicates `struct Guard` for `IN_ERROR_LOG` in `src/service/mod.rs:314-319`.
-   - **Recommendation**: Share a single `pub(crate) struct BoolTlsGuard`.
-
-2. **Heap-boxing every `Instrumented<F>` (`src/trace/mod.rs:265-285`)**
+1. **Heap-boxing every `Instrumented<F>` (`src/trace/mod.rs:287-305`)**
    - `Instrumented<F>` wraps `F` in `Pin<Box<F>>` purely to make `Instrumented<F>: Unpin` without `pin-project-lite` or `unsafe` pin projection (due to `#![forbid(unsafe_code)]`). While intentional given `#![forbid(unsafe_code)]`, it incurs one heap allocation per `.instrument()` call even for already-`Unpin` futures.
    - **Recommendation**: Document this trade-off explicitly in `Instrument::instrument` doc comments, or provide an allocation-free `InstrumentedUnpin<F: Unpin>` fast path for `Unpin` futures.

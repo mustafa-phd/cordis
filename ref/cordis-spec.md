@@ -77,7 +77,7 @@ crates/cordis-spec/
 - **Lines 3–6:** Declares private `eval` and `format` modules and public `schema` and `value` modules.
 - **Lines 8–10:** Re-exports the complete public surface at crate root so downstream crates can import either `cordis_spec::SchemaType` or `cordis_spec::schema::SchemaType`.
 
-### `crates/cordis-spec/src/format.rs` (Lines 1–306)
+### `crates/cordis-spec/src/format.rs` (Lines 1–288)
 
 - **Imports (1–2):** `crate::schema::StringFormat`, `std::net::{Ipv4Addr, Ipv6Addr}`.
 - **Bitflag constants (4–12):**
@@ -124,26 +124,22 @@ crates/cordis-spec/
 
 ## Part 3 — Exaggerated / Redundant Code Findings (`crates/cordis-spec/`)
 
-1. **Hand-unrolled 2-field and 3-field tagged-union object fast paths with inconsistent step accounting** — `crates/cordis-spec/src/eval/validate.rs:335–385`
-   - **Observation:** `eval_union` contains 44 lines of hand-unrolled specialization for 2-field (`lines 342–351`) and 3-field (`lines 352–383`) tagged-union object variants. Besides duplicating key matching already done by `eval_object_fast`, the 2-field branch omits `consume_steps` altogether while the 3-field branch calls `consume_steps(steps, 3)?` (line 373) and `eval_object_fast` calls `consume_steps(steps, slice.len())?` (line 64).
+1. **Hand-unrolled 2-field and 3-field tagged-union object fast paths with inconsistent step accounting** — `crates/cordis-spec/src/eval/validate.rs:360–405`
+   - **Observation:** `eval_union` contains hand-unrolled specialization for 2-field (`lines 360–369`) and 3-field (`lines 370–405`) tagged-union object variants. Besides duplicating key matching already done by `eval_object_fast`, the 2-field branch omits `consume_steps` altogether while the 3-field branch calls `consume_steps(steps, 3)?` and `eval_object_fast` calls `consume_steps(steps, slice.len())?`.
    - **Recommendation:** Collapse both branches into a single call to `eval_object_fast` (or a small helper that validates `slice` against `fields` skipping the already-verified tag slot) so step accounting is uniform and ~35 lines of specialized branching are removed.
 
-2. **Duplicated percent-encoding loops in `is_uri_after_scheme` and duplicated scheme scan in `is_uri`** — `crates/cordis-spec/src/format.rs:240–275`
-   - **Observation:** `is_uri_after_scheme` manually repeats the `is_pct_chars` loop body twice—once for path bytes (lines 240–250) and once for query bytes (lines 251–263)—before calling `is_pct_chars` for the fragment (line 265). Likewise, `is_uri` (lines 269–275) re-implements `is_scheme` (lines 183–185) inline.
-   - **Recommendation:** Split `b` at `?`/`#` and delegate path and query to `is_pct_chars`, and implement `is_uri` via `b.iter().position(|&c| c == b':').is_some_and(|col| is_scheme(&b[..col]) && is_uri_after_scheme(&b[col + 1..]))`.
+2. **Inline scheme scan in `is_uri` duplicating `is_scheme`** — `crates/cordis-spec/src/format.rs:251–257`
+   - **Observation:** `is_uri` (`lines 251–257`) re-implements the `F_ALPHA` + `F_SCHEME` scan already encapsulated in `is_scheme` (`lines 180–182`). (`is_uri_after_scheme` already delegates path, query, and fragment validation to `is_pct_chars`.)
+   - **Recommendation:** Implement `is_uri` via `b.iter().position(|&c| c == b':').is_some_and(|col| is_scheme(&b[..col]) && is_uri_after_scheme(&b[col + 1..]))`.
 
-3. **Redundant `integer: bool` field on `SchemaKind::Number` alongside `SchemaKind::Integer`** — `crates/cordis-spec/src/schema/mod.rs:49–59`, `src/schema/builders.rs:138–140`, `src/eval/mod.rs:14,294`, `src/eval/compile.rs:316`, `src/eval/validate.rs:187`
+3. **Redundant `integer: bool` field on `SchemaKind::Number` alongside `SchemaKind::Integer`** — `crates/cordis-spec/src/schema/mod.rs:49–59`, `src/schema/builders.rs:141–143`, `src/eval/mod.rs:16, 371`, `src/eval/validate.rs:205`
    - **Observation:** `SchemaType` provides no builder that sets `SchemaKind::Number { integer: true, .. }` (all integer schemas use `SchemaKind::Integer`), yet `NUM_INT` must be plumbed through compilation, `validate_leaf`, and `check_f64`.
    - **Recommendation:** Keep wire compatibility if serialized schemas depend on it, or compile `Number { integer: true, .. }` without `multiple_of` into `CompiledNode::Integer` (or deprecate the field on the next wire-format revision).
 
-4. **Duplicated `Conditional` predicate evaluation block** — `crates/cordis-spec/src/eval/validate.rs:536–555`
-   - **Observation:** The 5-line `match self.eval_val::<true>(if_n, ...)` branch selector is written identically twice (initial evaluation at lines 536–540 and post-default re-evaluation at lines 551–555).
-   - **Recommendation:** Factor into a tiny local closure `let pick = |target, steps: &mut usize| -> Result<u32, EvalErr> { ... };`.
-
-5. **API asymmetry between `SchemaType::one_of` and `SchemaKind::OneOf`** — `crates/cordis-spec/src/schema/builders.rs:179–181` vs `src/schema/mod.rs:127–130`
+4. **API asymmetry between `SchemaType::one_of` and `SchemaKind::OneOf`** — `crates/cordis-spec/src/schema/builders.rs:179–181` vs `src/schema/mod.rs:127–130`
    - **Observation:** `SchemaType::one_of` builds a string enum (`SchemaKind::String { one_of: Some(...) }`), while `SchemaKind::OneOf { variants }` (JSON Schema exclusive disjunction) has no builder method on `SchemaType`, forcing tests and callers to use `SchemaType::from(SchemaKind::OneOf { variants })`.
    - **Recommendation:** Add `SchemaType::one_of_schemas` (or `exclusive_union`) so callers don't need raw `SchemaKind` construction.
 
-6. **Historical/overlapping tests in `crates/cordis-spec/tests/suite/schema.rs`** — `lines 1236–1362`, `1649–1746`, `1955–1981`, `3363–3607`
-   - **Observation:** Three cache-soundness tests still carry comments referencing an older thread-local 64-slot `COMPILED_CACHE` (`CACHE_SLOTS (64)` at line 1956, `fingerprint-verified get_or_compile` at line 1274) even though caching was simplified to an inline `OnceLock<Box<CompiledSchema>>` on `SchemaType`. Additionally, `dependent_and_conditional_schema_defaults_revalidated_during_resolve` (lines 3363–3464) and `dependent_schemas_resolve_revalidates_outer_and_peer_constraints` (lines 3467–3607) test many of the same scenarios twice (strict parent rejection, typed catchall, outer field bounds, `dependent_required` trigger, peer `Not` conflict, reverse-order chain, union fallback).
+5. **Historical/overlapping tests in `crates/cordis-spec/tests/suite/schema.rs`** — `lines 1274`, `1956`, `3363–3607`
+   - **Observation:** Cache-soundness tests still carry comments referencing an older thread-local 64-slot `COMPILED_CACHE` (`CACHE_SLOTS (64)` at line 1956, `fingerprint-verified get_or_compile` at line 1274) even though caching was simplified to an inline `OnceLock<Box<CompiledSchema>>` on `SchemaType`. Additionally, `dependent_and_conditional_schema_defaults_revalidated_during_resolve` (lines 3363–3464) and `dependent_schemas_resolve_revalidates_outer_and_peer_constraints` (lines 3467–3607) test many of the same scenarios twice (strict parent rejection, typed catchall, outer field bounds, `dependent_required` trigger, peer `Not` conflict, reverse-order chain, union fallback).
    - **Recommendation:** Consolidate the duplicate `dependent_schemas` assertions and update stale `COMPILED_CACHE` comments to reflect the inline `OnceLock` design.

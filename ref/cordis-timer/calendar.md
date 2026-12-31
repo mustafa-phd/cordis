@@ -108,13 +108,4 @@ The `calendar` module implements immutable, WASM-compatible `ExclusionCalendar` 
 
 ## 4. Exaggerated / Redundant Code Findings (`src/calendar/`)
 
-1. **Pervasive `#[cfg(feature = "cron-tz")]` call-site duplication (`src/calendar/eval.rs:80-86, 99-106, 151-156, 171-178, 211-221, 231-238, 261-268, 275-278, 289-292, 304-307`)**:
-   - Almost every internal helper (`local_to_utc_ms`, `exclusion_end_ms_cached`, `next_daily_window_utc_ms`, `skip_excluded_loop`) has a `#[cfg(feature = "cron-tz")]` parameter `seg_cache: &mut Option<OffsetSegment>` that is omitted when `not(feature = "cron-tz")`, causing ~10 duplicated `#[cfg]` call-site blocks across the file.
-   - **Recommendation**: Define a private type alias:
-     ```rust
-     #[cfg(feature = "cron-tz")]
-     type SegCache = Option<OffsetSegment>;
-     #[cfg(not(feature = "cron-tz"))]
-     type SegCache = ();
-     ```
-     Passing `&mut SegCache` uniformly eliminates all ~45 lines of `#[cfg]` branching at call sites with zero runtime cost (ZST under `not(feature = "cron-tz")`).
+No open redundant or exaggerated code findings remain in `src/calendar/` on current `main` (`SegCache` is already defined as `Option<OffsetSegment>` under `cron-tz` and a zero-sized `struct SegCache;` when `cron-tz` is disabled at `src/calendar/eval.rs:7-10`).

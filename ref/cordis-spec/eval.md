@@ -130,6 +130,5 @@ crates/cordis-spec/src/eval/
 
 ## Part 3 — Exaggerated / Redundant Code Findings
 
-1. **Hand-unrolled 2-field & 3-field tagged-union fast paths** — `crates/cordis-spec/src/eval/validate.rs:335–385`: Duplicates `eval_object_fast` and omits `consume_steps` in the 2-field branch (unlike line 373 in the 3-field branch). Consolidating into `eval_object_fast` removes ~35 lines and unifies step accounting.
-2. **Duplicated `Conditional` predicate evaluation** — `crates/cordis-spec/src/eval/validate.rs:536–540` and `551–555`: Identical 5-line `match self.eval_val::<true>(if_n, ...)` block repeated twice.
-3. **`NUM_INT` plumbing** — `crates/cordis-spec/src/eval/mod.rs:14, 294`, `compile.rs:316`, `validate.rs:187`: Exists solely for `SchemaKind::Number { integer: true, .. }`, which duplicates `SchemaKind::Integer`.
+1. **Hand-unrolled 2-field & 3-field tagged-union fast paths** — `crates/cordis-spec/src/eval/validate.rs:360–405`: Duplicates `eval_object_fast` and omits `consume_steps` in the 2-field branch (unlike the 3-field branch). Consolidating into `eval_object_fast` removes ~35 lines and unifies step accounting.
+2. **`NUM_INT` plumbing** — `crates/cordis-spec/src/eval/mod.rs:16, 371`, `validate.rs:205`: Exists solely for `SchemaKind::Number { integer: true, .. }`, which duplicates `SchemaKind::Integer`.

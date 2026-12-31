@@ -15,13 +15,13 @@
   - `rpc::kv` (`KvStore`, atomic `compare_and_swap`, batch `get_many`/`set_many`/`delete_many`, `postcard` helpers), `rpc::logger` (`Logger`), and `rpc::http` (`HttpRequestStream`, `HttpResponseStream`)
   - `rpc::ssr` (feature-gated behind `ssr`: head hooks, slot providers, fragment/template rendering, and template helpers)
 - **WASI HTTP (`wasi_http`, `feature = "wasi-http"`)**:
-  - Inbound handlers: `HttpHandler`, `StreamingHttpHandler`, `export_http_handler!`, `http_handler!`, `export_streaming_http_handler!`, `streaming_http_handler!`, `IncomingBodyStream`, and `OutgoingBodyWriter` (implementing `std::io::{Read, Write}` and `core::fmt::Write`).
-  - Outbound client: `send`, `send_with_options`, `send_streaming`, and `send_streaming_with_options` with `Request`, `RequestOptions`, `Response`, and `StreamingResponse`.
+  - Inbound handlers: `HttpHandler`, `StreamingHttpHandler`, `export_http_handler!`, `http_handler!`, `export_streaming_http_handler!`, `streaming_http_handler!`, `ResponseWriter`, `IncomingBodyStream`, and `OutgoingBodyWriter` (implementing `std::io::{Read, Write}` and `core::fmt::Write`).
+  - Outbound client: `send`, `send_with_options`, `send_streaming`, `send_streaming_with_options`, and concurrent fan-in (`start_request`, `PendingOutgoingResponse`, `poll_ready`, `wait_any`, `wait_all`) with `Request`, `RequestOptions`, `Response`, and `StreamingResponse`.
 - **WASI Cloud (`wasi_cloud`, `feature = "wasi-cloud"`)**:
   - `wasi_cloud::kv`: `Store` (`open`, `open_default`, `get`/`set`/`delete`/`exists`/`list_keys`, `increment`, `get_many`/`set_many`/`delete_many`, `postcard`/JSON helpers) and optimistic-concurrency `Cas` (`Store::cas`, `current`, `swap`).
   - `wasi_cloud::config`: runtime config lookup (`get`, `get_all`, `get_or`, `get_required`).
   - `wasi_cloud::logging`: structured WASI logging (`Level`, `log`, `trace`/`debug`/`info`/`warn`/`error`/`critical`, `LogRecord`).
-  - `wasi_cloud::tracing`: WASI OpenTelemetry tracing (`outer_span_context`, `on_start`, `on_end`, `SpanContext`, `SpanData`, `SpanKind`, `SpanEvent`, `SpanStatus`).
+  - `wasi_cloud::tracing`: WASI OpenTelemetry tracing (`outer_span_context`, `on_start`, `on_end`, `SpanGuard`, `SpanContext`, `SpanData`, `SpanKind`, `SpanEvent`, `SpanStatus`).
   - `wasi_cloud::metrics` & `wasi_cloud::logs`: WASI OpenTelemetry metrics export (`export`, `ResourceMetrics`, `Metric`, `MetricData`) and structured log emission (`on_emit`, `OtelLogRecord`).
 
 ## Feature Gates

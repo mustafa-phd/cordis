@@ -120,11 +120,3 @@ src/service/
 1. **Duplicate bindings stored in `Logger` (`src/service/logger.rs:14-15, 95-106`)**
    - `Logger` keeps both `bindings: Arc<BTreeMap<String, LogValue>>` and `flat_bindings: Option<Arc<FlatBindings>>` with identical key-value contents. Every `child()` / `with_fields()` allocates and clones both structures.
    - **Recommendation**: Store only `Option<Arc<FlatBindings>>` (already sorted by key) and return an iterator or slice from `Logger::bindings()`, or build the `BTreeMap` on demand if strictly needed.
-
-2. **Duplicate TLS shard-index allocator (`src/service/mod.rs:164-181`)**
-   - `LOCAL_SHARD` / `local_shard_idx()` duplicates the exact pattern in `src/sink/native.rs:24-36` (`PRODUCER_SHARD` / `producer_shard_idx()`).
-   - **Recommendation**: Consolidate into one shared `pub(crate)` thread-index helper.
-
-3. **Duplicate RAII TLS boolean guard (`src/service/mod.rs:314-319`)**
-   - `struct Guard` for `IN_ERROR_LOG` is identical to `struct Reset` for `IN_SPAN_EVENT` in `src/trace/lifecycle.rs:100-105`.
-   - **Recommendation**: Extract a single `pub(crate) struct BoolTlsGuard`.

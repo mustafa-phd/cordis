@@ -151,6 +151,3 @@ The `cron` module is a zero-dependency, WASM-compatible bitmask cron expression 
        }
      }
      ```
-2. **Duplicated timezone dispatch in `next_utc_secs_after` vs `next_utc_secs_after_cached` (`src/cron/next.rs:192-220`)**:
-   - Under `#[cfg(feature = "cron-tz")]`, both methods have the exact same 4-arm `match &self.timezone` body, differing only in `None` vs `Some(seg_cache)`.
-   - **Recommendation**: Have `next_utc_secs_after` delegate to a single `next_utc_secs_after_impl(&self, after_unix_secs: i64, seg_cache: Option<&mut Option<OffsetSegment>>)` helper.

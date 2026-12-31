@@ -149,7 +149,7 @@ Central Wasmtime execution engine and instance lifecycle manager:
     - `invoke_wasi_http(req)` (feature `wasi-http`): executes `wasi:http/incoming-handler.handle`.
     - `run_wasi_command(input)` (WASI CLI command mode): instantiates with custom `WasiCommandInput` (args/env/stdin) and runs `wasi:cli/run.run`.
     - `dispose()`: closes the pool, drains idle instances, runs `guest.dispose()`, and marks the handle disposed.
-  - **Audit note (Part 3)**: line 672 (`Some(Ok(Ok(()))) => return Ok(())`) is unreachable dead code because `if let Some(Ok(Ok(()))) = outcome` already returned on lines 646–655.
+  - **Audit note (Part 3)**: line 689 (`Some(Ok(Ok(()))) => return Ok(())`) is unreachable dead code because `if let Some(Ok(Ok(()))) = outcome` already returned on lines 662–672.
 
 ### `src/runtime/handle/observer.rs` (157 lines)
 

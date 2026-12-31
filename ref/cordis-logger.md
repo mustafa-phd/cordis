@@ -54,7 +54,7 @@ crates/cordis-logger/
         ├── decode_budgets.rs      # Postcard/JSON decode depth, byte, length, and key-budget tests
         ├── file_reopen.rs         # `FileExporter` rotation, SIGHUP/reopen, symlink rejection, pruning
         ├── instrument.rs          # Async `Instrument` / `Instrumented` future span propagation tests
-        ├── logger.rs              # Monolithic core test suite (6,017 lines)
+        ├── logger.rs              # Monolithic core test suite (5,967 lines)
         ├── queue_races.rs         # `SharedQueue` concurrency, backpressure, shutdown, drop-accounting tests
         ├── sampling.rs            # `LogSampler` hashing, periodicity, saturation, and clock-skew tests
         ├── service_runtime.rs     # `LoggerService` lifecycle, `cordis-core` integration, error hook tests
@@ -248,27 +248,19 @@ Lock-free, fixed-memory, per-key rate limiter inspired by Zap's `Sampler`, preve
    - `Logger` retains both `bindings: Arc<BTreeMap<String, LogValue>>` and `flat_bindings: Option<Arc<FlatBindings>>`, holding two full copies of every bound key-value pair on every `Logger::child` call. The `BTreeMap` is only exposed by `Logger::bindings(&self)`.
    - **Recommendation**: Either derive `FlatBindings` lazily or expose a slice/iterator accessor backed by `FlatBindings` (which is already sorted by key), eliminating the duplicate `BTreeMap` allocation and cloning.
 
-3. **`span_names` stored inside `Bindings` instead of `Message` (`src/message/mod.rs:302, 477`)**
+3. **`span_names` stored inside `Bindings` instead of `Message` (`src/message/mod.rs:303, 486`)**
    - `Bindings` carries a `pub(crate) span_names: Option<Arc<[Arc<str>]>>` field that is logically span metadata rather than key-value bindings. This forces `Bindings::PartialEq` to ignore `span_names` while `Message::PartialEq` manually compares `self.bindings.span_names == other.bindings.span_names`, and `MessageWire` reaches through `self.bindings.span_names`.
    - **Recommendation**: Move `span_names` to a direct field on `Message` (or a small `SpanTraceMeta` sub-struct on `Message`) so `Bindings` has a single responsibility and `PartialEq` can be derived cleanly.
 
-4. **Duplicated TLS shard-index allocator (`src/sink/native.rs:24-36` vs `src/service/mod.rs:164-181`)**
-   - Both `sink/native.rs` (`PRODUCER_SHARD` / `producer_shard_idx`) and `service/mod.rs` (`LOCAL_SHARD` / `local_shard_idx`) implement the exact same `AtomicUsize::fetch_add(1, Relaxed)` + `thread_local!` lazy shard-index assignment.
-   - **Recommendation**: Extract a small `pub(crate)` helper (e.g., `crate::util::thread_shard_index`) or share one TLS thread ID modulo the respective shard count.
-
-5. **Duplicated RAII TLS boolean re-entrancy guard (`src/service/mod.rs:314-319` vs `src/trace/lifecycle.rs:100-105`)**
-   - `IN_ERROR_LOG` (`struct Guard`) and `IN_SPAN_EVENT` (`struct Reset`) define identical private Drop-guard structs to reset a `LocalKey<Cell<bool>>` on scope exit/panic.
-   - **Recommendation**: Replace both with a shared 8-line `pub(crate) struct BoolTlsGuard(&'static LocalKey<Cell<bool>>)`.
-
-6. **Unchecked dual const generics in `encode_hex_stack` (`src/format/mod.rs:63-73`)**
+4. **Unchecked dual const generics in `encode_hex_stack` (`src/format/mod.rs:63-73`)**
    - `encode_hex_stack<const N: usize, const M: usize>(bytes: &[u8; N]) -> [u8; M]` requires `M == 2 * N` by convention without a compile-time `const { assert!(M == 2 * N) }`, and duplicates hex encoding already present in `cordis-integrity`.
    - **Recommendation**: Add `const { assert!(M == 2 * N) };` or delegate to `cordis_integrity::hash` hex helpers.
 
-7. **Unnecessary `usize` widening in `push_escaped_slow` (`src/format/pretty.rs:45, 59`)**
+5. **Unnecessary `usize` widening in `push_escaped_slow` (`src/format/pretty.rs:45, 59`)**
    - `push_escaped_slow` accepts `flags: usize`, yet its sole caller converts a `u8` via `usize::from(flags)`.
    - **Recommendation**: Change the parameter type to `flags: u8`.
 
-8. **Monolithic & duplicated test suite (`tests/suite/logger.rs`, `tests/suite/sampling.rs`)**
-   - `tests/suite/logger.rs` is 6,017 lines long and re-defines helper exporters (`ZeroRetainExporter`, `PtrObs`, `CountExp`, `MaliciousWire`, `make_nested_arr`) that overlap with `tests/suite/common.rs`, `decode_budgets.rs`, and `service_runtime.rs`.
-   - `tests/suite/sampling.rs` contains two nearly identical test functions (`tick_ms_zero_and_extreme_timestamps_handled_gracefully` and `tick_ms_zero_and_extreme_timestamps`) and two identical `CountingExporter` definitions.
-   - **Recommendation**: Split `tests/suite/logger.rs` by domain (formatting, dispatch/filtering, ring buffer, serialization), consolidate shared test doubles in `tests/suite/common.rs`, and deduplicate the redundant `sampling.rs` test/helper.
+6. **Monolithic & overlapping test suite (`tests/suite/logger.rs`, `tests/suite/sampling.rs`)**
+   - `tests/suite/logger.rs` is 5,967 lines long, mixing unit/integration tests for formatting, level filtering, ring buffer, TLS recycling, exporter status, and wire decoding into a single file.
+   - `tests/suite/sampling.rs` contains two overlapping test functions (`tick_ms_zero_and_extreme_timestamps_handled_gracefully` at line 101 and `tick_ms_zero_and_extreme_timestamps` at line 315).
+   - **Recommendation**: Split `tests/suite/logger.rs` by domain (formatting, dispatch/filtering, ring buffer, serialization) and merge the overlapping `sampling.rs` timestamp-edge-case tests.

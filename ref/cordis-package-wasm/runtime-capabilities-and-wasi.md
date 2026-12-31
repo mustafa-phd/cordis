@@ -100,7 +100,7 @@ Implements WASI Cloud interfaces via `wasmtime::component::bindgen!` over `wit/w
 - `wasi:config/store@0.2.0-draft-2024-09-27` and `@0.2.0-rc.1`
 - `wasi:keyvalue/{store,atomics,batch}@0.2.0-draft` and `@0.2.0-draft2`
 - `wasi:logging/logging@0.1.0-draft`
-- `wasi:otel/tracing@0.2.0-rc.2`
+- `wasi:otel/{tracing,metrics,logs}@0.2.0-rc.2`
 
 ### Resources & Accounting
 - `WasiKvBucket` (lines 26–29) and `WasiKvCas` (lines 31–37): hold `HostHeapReservation` so leaked KV/CAS handles count against `HostHeapBudget`.
@@ -163,7 +163,7 @@ Full custom WASI HTTP `0.2.12` implementation (both `incoming-handler` and `outg
 ### 6.6 `outbound.rs` (594 lines)
 - Outbound header/trailer validators & converters (`validate_outgoing_header`, `validate_passthrough_headers`, `validate_and_convert_outgoing_trailers`, `map_request_trailers`, lines 46–97).
 - `resolve_outbound_target` (lines 98–111): checks `check_target_url_policy_with_local`, resolves `.cordis.internal` handles, and enforces `max_chain_depth` (`ErrorCode::LoopDetected`).
-- `extract_outgoing_headers_direct` (lines 112–162) & `extract_outgoing_headers_raw` (lines 163–201): drain/copy `WasiHttpFields` with reservation transfer and automatic child W3C `traceparent`/`tracestate` injection.
+- `extract_outgoing_headers_common<T>` (lines 112–147) shared by `extract_outgoing_headers_direct` (lines 148–171) & `extract_outgoing_headers_raw` (lines 172–195): drains/copies `WasiHttpFields` with reservation transfer and automatic child W3C `traceparent`/`tracestate` injection.
 - `execute_outbound_request` (lines 233–361): 3-stage async dispatch pipeline:
   1. **Outbound hook** (lines 258–285): runs `WasiHttpOutboundHook` with `overall()` timeout; handles `Handled` directly or re-validates method/headers/URL/local-target on `Passthrough`.
   2. **Local `.cordis.internal` service** (lines 286–321): invokes `target_handle.handle_wasi_http_request_streaming` under `with_inherited_plugin_stack` and `ACTIVE_HTTP_CHAIN_DEPTH.scope(next_depth, ...)`, mapping reentrancy to `LoopDetected` and body overflow to `HttpRequestBodySize`.

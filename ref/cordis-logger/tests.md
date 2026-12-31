@@ -86,10 +86,10 @@ Comprehensive legacy + regression test suite covering:
 
 ## Part 3 — Exaggerated / Redundant Code Findings
 
-1. **Monolithic 6,017-line test file (`tests/suite/logger.rs`)**
-   - `tests/suite/logger.rs` mixes unit/integration tests for formatting, level filtering, ring buffer, TLS recycling, exporter status, and wire decoding into a single 6,017-line file, re-declaring local test doubles (`ZeroRetainExporter`, `PtrObs`, `CountExp`, `MaliciousWire`, `make_nested_arr`) that duplicate `common.rs`, `decode_budgets.rs`, and `service_runtime.rs`.
-   - **Recommendation**: Split `tests/suite/logger.rs` into domain-focused modules (`level_filter.rs`, `formatting.rs`, `ring_buffer.rs`, `dispatch_pool.rs`) and hoist shared test doubles into `tests/suite/common.rs`.
+1. **Monolithic 5,967-line test file (`tests/suite/logger.rs`)**
+   - `tests/suite/logger.rs` mixes unit/integration tests for formatting, level filtering, ring buffer, TLS recycling, exporter status, and wire decoding into a single 5,967-line file.
+   - **Recommendation**: Split `tests/suite/logger.rs` into domain-focused modules (`level_filter.rs`, `formatting.rs`, `ring_buffer.rs`, `dispatch_pool.rs`).
 
-2. **Duplicate test & helper in `tests/suite/sampling.rs`**
-   - Contains two nearly identical test functions (`tick_ms_zero_and_extreme_timestamps_handled_gracefully` and `tick_ms_zero_and_extreme_timestamps`) and two identical local `CountingExporter` structs.
-   - **Recommendation**: Merge the two overlapping timestamp-edge-case tests into one parameterized test and reuse a single `CountingExporter` from `common.rs`.
+2. **Overlapping tests in `tests/suite/sampling.rs`**
+   - Contains two overlapping test functions (`tick_ms_zero_and_extreme_timestamps_handled_gracefully` at line 101 and `tick_ms_zero_and_extreme_timestamps` at line 315).
+   - **Recommendation**: Merge the two overlapping timestamp-edge-case tests into one parameterized test.

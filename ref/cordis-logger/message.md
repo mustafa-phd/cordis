@@ -99,10 +99,10 @@ Hardened deserialization protecting against zip-bomb / deeply nested / oversized
 
 ## Part 3 — Exaggerated / Redundant Code Findings
 
-1. **`span_names` embedded in `Bindings` (`src/message/mod.rs:302, 477`)**
+1. **`span_names` embedded in `Bindings` (`src/message/mod.rs:303, 486`)**
    - Storing `span_names: Option<Arc<[Arc<str>]>>` inside `Bindings` couples span-stack identity to key-value bindings, forcing a custom `PartialEq` on `Message` to remember `self.bindings.span_names == other.bindings.span_names` and leaking `bindings.span_names` into `MessageWire` and `format/*`.
    - **Recommendation**: Move `span_names` onto `Message` directly.
 
-2. **Manual `PartialEq` boilerplate on `Message` (`src/message/mod.rs:468-485`)**
+2. **Manual `PartialEq` boilerplate on `Message` (`src/message/mod.rs:475-492`)**
    - Exists solely because `span_names` lives inside `Bindings` and is skipped by `Bindings::eq`.
    - **Recommendation**: Once `span_names` is moved to `Message`, replace the manual `impl PartialEq for Message` with `#[derive(PartialEq)]`.

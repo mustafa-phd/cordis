@@ -1,6 +1,6 @@
 # `cordis-package-sdk` — Line-by-Line Reference & Bloat Audit
 
-This reference documents `crates/cordis-package-sdk/`, the `#![no_std]` + `alloc` WebAssembly Component Model guest SDK for writing sandboxed Cordis plugins targeting `cordis:plugin@1.0.0`, `wasi:http/proxy@0.2.0`, and WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`, `wasi:otel/tracing`).
+This reference documents `crates/cordis-package-sdk/`, the `#![no_std]` + `alloc` WebAssembly Component Model guest SDK for writing sandboxed Cordis plugins targeting `cordis:plugin@1.0.0`, `wasi:http/proxy@0.2.0`, and WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`, `wasi:otel/{tracing,metrics,logs}`).
 
 ## Detailed Reference Index
 
@@ -34,7 +34,7 @@ crates/cordis-package-sdk/
 │   │   ├── mod.rs                  # wit_bindgen wasi:http@0.2.0 proxy, Method/Scheme, Request/Response, IntoResponse, HttpHandler, export macros
 │   │   ├── error.rs                # 39-variant ErrorCode, HttpError, sanitized to_response(), IntoErrorResponse
 │   │   └── transport.rs            # IncomingBodyStream, OutgoingBodyWriter, ResponseWriter, PendingOutgoingResponse, poll_ready/wait_any/wait_all
-│   └── wasi_cloud.rs               # wit_bindgen wasi-cloud-sdk; kv, config, logging, tracing (OTel SpanGuard)
+│   └── wasi_cloud.rs               # wit_bindgen wasi-cloud-sdk; kv, config, logging, tracing (OTel SpanGuard), metrics, logs
 └── tests/
     ├── perf_bench.rs               # 19-case #[ignore] performance benchmark suite
     └── suite/
@@ -55,7 +55,7 @@ crates/cordis-package-sdk/
    - **Host -> Guest**: `wasi:http/incoming-handler::handle(IncomingRequest, ResponseOutparam)` wired by `export_http_handler!` / `http_handler!` (buffered `HttpHandler`) or `export_streaming_http_handler!` / `streaming_http_handler!` (`StreamingHttpHandler`).
    - **Guest -> Host**: `wasi:http/outgoing-handler::handle(OutgoingRequest, Option<RequestOptions>)` + `wasi:io/poll::poll` for concurrent outbound fan-in (`start_request`, `poll_ready`, `wait_any`, `wait_all`).
 3. **WASI Cloud (`src/wasi_cloud.rs`)**:
-   - Guest -> Host imports for `wasi:keyvalue/{store,atomics,batch}@0.2.0-draft2`, `wasi:config/store@0.2.0-rc.1`, `wasi:logging/logging@0.1.0-draft`, `wasi:otel/tracing@0.2.0-rc.2`, and `wasi:clocks/wall-clock@0.2.0`.
+   - Guest -> Host imports for `wasi:keyvalue/{store,atomics,batch}@0.2.0-draft2`, `wasi:config/store@0.2.0-rc.1`, `wasi:logging/logging@0.1.0-draft`, `wasi:otel/{tracing,metrics,logs}@0.2.0-rc.2`, and `wasi:clocks/wall-clock@0.2.0`.
 
 ---
 
@@ -81,18 +81,14 @@ crates/cordis-package-sdk/
 
 ## Part 3 — Exaggerated / Redundant Code Findings
 
-1. **Stale & Incomplete `README.md` API Surface** — `crates/cordis-package-sdk/README.md:18-19`
-   - **Finding**: Line 18 documents `Router` and `StreamingRouter` under `wasi-http`, neither of which exists in `src/wasi_http/`. Line 19 omits `wasi_cloud::tracing` (`wasi:otel/tracing@0.2.0-rc.2`), which occupies 396 lines of `src/wasi_cloud.rs:252-647`.
-   - **Recommendation**: Update `README.md` to list the actual `wasi_http` exports (`HttpHandler`, `StreamingHttpHandler`, `ResponseWriter`, `PendingOutgoingResponse`, `wait_any`/`wait_all`, etc.) and add `wasi:otel/tracing` to the `wasi-cloud` row.
-
-2. **Duplicated Inline-vs-Heap Collection Loop in `flat_wire`** — `crates/cordis-package-sdk/src/config.rs:250-264` & `322-338`
+1. **Duplicated Inline-vs-Heap Collection Loop in `flat_wire`** — `crates/cordis-package-sdk/src/config.rs:250-264` & `322-338`
    - **Finding**: `ArraySeed::visit_seq` and `ObjectSeed::visit_seq` repeat the exact same `if len <= INLINE_CAP { reserve_slots + indexed set loop } else { Vec::with_capacity(len.min(MAX_PREALLOC_CAP)) + push loop + extend_from_slice }` boilerplate.
    - **Recommendation**: Add a generic `SmallBuf::try_fill<E>(&mut self, len: usize, default: T, mut next: impl FnMut() -> Result<T, E>) -> Result<Option<usize>, E>` helper and call it from both visitors.
 
-3. **Redundant One-Line Forwarding Wrapper in `wasi_http/transport.rs`** — `crates/cordis-package-sdk/src/wasi_http/transport.rs:232-234`
+2. **Redundant One-Line Forwarding Wrapper in `wasi_http/transport.rs`** — `crates/cordis-package-sdk/src/wasi_http/transport.rs:268-270`
    - **Finding**: `fn map_error_code(code: &types::ErrorCode) -> HttpError { map_wit_error_code(code) }` adds an unnecessary indirection around `map_wit_error_code`, which is already in scope via `super::*` (`src/wasi_http/mod.rs:11`).
    - **Recommendation**: Delete `map_error_code` and call `map_wit_error_code` directly at the 5 call sites in `transport.rs`.
 
-4. **Dead Native Handle-Tracking Fields & Tautological `debug_assert!` in `IncomingBodyStream`** — `crates/cordis-package-sdk/src/wasi_http/transport.rs:44-45, 433-441, 459-463`
+3. **Dead Native Handle-Tracking Fields & Tautological `debug_assert!` in `IncomingBodyStream`** — `crates/cordis-package-sdk/src/wasi_http/transport.rs:44-45, 469-477, 495-499`
    - **Finding**: On non-`wasm32` targets, `IncomingBodyStream` stores `stream_open: bool` and `body_open: bool`, which are never read anywhere except in `close_handles()`, where `debug_assert!(!self.stream_open, ...)` is immediately preceded by `if self.stream_open { self.stream_open = false; }` (making the assertion tautologically true).
    - **Recommendation**: Remove `stream_open`, `body_open`, `close_handles()`, and the native `Drop` impl for `IncomingBodyStream`.
