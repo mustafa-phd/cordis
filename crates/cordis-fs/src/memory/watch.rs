@@ -84,6 +84,20 @@ fn visit_watch_prefixes(key: &str, mut f: impl FnMut(&str, &str, bool)) {
   f("", key, is_nested);
 }
 
+fn key_rel<'a>(prefix: &str, key: &'a str, recursive: bool) -> Option<&'a str> {
+  if prefix == key {
+    Some("")
+  } else if prefix.is_empty() {
+    (recursive || !key.contains('/')).then_some(key)
+  } else {
+    key.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')).filter(|rel| recursive || !rel.contains('/'))
+  }
+}
+
+fn rename_side_ok(key: &str, rel: &str, is_dir: bool, sub: &WatchSub, w: &Watcher, url: &Url) -> bool {
+  (rel.is_empty() || (!is_temporary_file(split_parent_name(key).1) && sub.filter.as_ref().is_none_or(|f| f.matches(rel, is_dir)))) && w.policy().is_none_or(|p| p.permits(url, FsPermissionSet::WATCH))
+}
+
 #[derive(Default)]
 pub(super) struct WatchHub {
   active: AtomicUsize,
@@ -131,18 +145,78 @@ impl WatchHub {
     let (mut notes, mut dead) = (Vec::new(), Vec::new());
     if let Some(re) = read(&self.registry).roots.get(root.as_str()) {
       let base_url = &re.base_url;
-      for (key, is_dir, kind) in &events {
-        let mut url_cache = None;
-        visit_watch_prefixes(key, |pre, rel, is_nested| {
-          if let Some(bucket) = re.by_prefix.get(pre) {
-            let iter = bucket.subs.recursive.iter().chain(if is_nested { &[][..] } else { &bucket.subs.direct[..] });
-            for sub in iter {
-              match sub.weak.upgrade().filter(|w| !w.is_closed()) {
-                None => dead.push(sub.id),
-                Some(w) if rel.is_empty() || sub.filter.as_ref().is_none_or(|f| f.matches(rel, kind.is_dir())) => {
-                  notes.push((w, WatchEvent { url: url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, key, *is_dir)).clone(), kind: *kind, from_url: None }));
+      for ev in &events {
+        let Some(src_key) = ev.from_key.as_deref() else {
+          let mut url_cache = None;
+          visit_watch_prefixes(&ev.key, |pre, rel, is_nested| {
+            if let Some(bucket) = re.by_prefix.get(pre) {
+              let iter = bucket.subs.recursive.iter().chain(if is_nested { &[][..] } else { &bucket.subs.direct[..] });
+              for sub in iter {
+                match sub.weak.upgrade().filter(|w| !w.is_closed()) {
+                  None => dead.push(sub.id),
+                  Some(w) if rel.is_empty() || sub.filter.as_ref().is_none_or(|f| f.matches(rel, ev.kind.is_dir())) => {
+                    notes.push((w, WatchEvent { url: url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, &ev.key, ev.is_dir)).clone(), kind: ev.kind, from_url: None }));
+                  }
+                  Some(_) => {}
                 }
-                Some(_) => {}
+              }
+            }
+          });
+          continue;
+        };
+        let (mut src_url_cache, mut dst_url_cache) = (None, None);
+        let dst_kind = if ev.is_dir {
+          WatchEventKind::CreateDir
+        } else if ev.overwrote {
+          WatchEventKind::Modify
+        } else {
+          WatchEventKind::Create
+        };
+        let src_kind = if ev.is_dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove };
+        visit_watch_prefixes(src_key, |pre, src_rel, is_nested| {
+          let Some(bucket) = re.by_prefix.get(pre) else { return };
+          for (recursive, subs) in [(true, bucket.subs.recursive.as_slice()), (false, if is_nested { &[] } else { bucket.subs.direct.as_slice() })] {
+            let dst_rel = key_rel(pre, &ev.key, recursive);
+            for sub in subs {
+              let Some(w) = sub.weak.upgrade().filter(|w| !w.is_closed()) else {
+                dead.push(sub.id);
+                continue;
+              };
+              let src_url = src_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, src_key, ev.is_dir));
+              let src_ok = rename_side_ok(src_key, src_rel, ev.is_dir, sub, &w, src_url);
+              let dst_ok = dst_rel.is_some_and(|dr| {
+                let dst_url = dst_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, &ev.key, ev.is_dir));
+                rename_side_ok(&ev.key, dr, ev.is_dir, sub, &w, dst_url)
+              });
+              match (src_ok, dst_ok) {
+                (true, true) => {
+                  let dst_url = dst_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, &ev.key, ev.is_dir)).clone();
+                  notes.push((w, WatchEvent { url: dst_url, kind: ev.kind, from_url: Some(src_url.clone()) }));
+                }
+                (true, false) => notes.push((w, WatchEvent { url: src_url.clone(), kind: src_kind, from_url: None })),
+                (false, true) => {
+                  let dst_url = dst_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, &ev.key, ev.is_dir)).clone();
+                  notes.push((w, WatchEvent { url: dst_url, kind: dst_kind, from_url: None }));
+                }
+                (false, false) => {}
+              }
+            }
+          }
+        });
+        visit_watch_prefixes(&ev.key, |pre, dst_rel, is_nested| {
+          let Some(bucket) = re.by_prefix.get(pre) else { return };
+          for (recursive, subs) in [(true, bucket.subs.recursive.as_slice()), (false, if is_nested { &[] } else { bucket.subs.direct.as_slice() })] {
+            if key_rel(pre, src_key, recursive).is_some() {
+              continue;
+            }
+            for sub in subs {
+              let Some(w) = sub.weak.upgrade().filter(|w| !w.is_closed()) else {
+                dead.push(sub.id);
+                continue;
+              };
+              let dst_url = dst_url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, &ev.key, ev.is_dir));
+              if rename_side_ok(&ev.key, dst_rel, ev.is_dir, sub, &w, dst_url) {
+                notes.push((w, WatchEvent { url: dst_url.clone(), kind: dst_kind, from_url: None }));
               }
             }
           }

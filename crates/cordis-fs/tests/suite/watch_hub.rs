@@ -1280,3 +1280,155 @@ async fn paired_rename_events_cover_files_dirs_cross_root_temp_saves_and_policy_
   #[cfg(target_os = "linux")]
   wait_for_watcher_threads(0).await;
 }
+
+#[tokio::test]
+async fn memory_fs_paired_rename_events_and_boundary_fallbacks() {
+  use cordis_fs::{FsIntercept, FsPermissionSet, MemoryFs, WatchEvent};
+
+  let fs = Fs::new();
+  let _mount = fs.mount("memory:///", Arc::new(MemoryFs::new())).unwrap();
+
+  let collect = |w: &Arc<Watcher>| {
+    let evs = Arc::new(std::sync::Mutex::new(Vec::<WatchEvent>::new()));
+    let evs_cb = Arc::clone(&evs);
+    let _unsub = w.on_event(move |ev| evs_cb.lock().unwrap().push(ev));
+    (evs, _unsub)
+  };
+  let take = |evs: &Arc<std::sync::Mutex<Vec<WatchEvent>>>| std::mem::take(&mut *evs.lock().unwrap());
+
+  // 1. In-scope file & directory renames: recursive vs non-recursive, no duplicates, ChangeListener semantics.
+  fs.mkdir_all("memory:///root/sub_a").await.unwrap();
+  fs.write_file("memory:///root/a.txt", "v1").await.unwrap();
+  fs.write_file("memory:///root/sub_a/nested.txt", "v2").await.unwrap();
+
+  let w_rec = fs.watch_with("memory:///root/", WatchOptions { debounce_ms: None, filter: None, recursive: true }).unwrap();
+  let w_non = fs.watch_with("memory:///root/", WatchOptions { debounce_ms: None, filter: None, recursive: false }).unwrap();
+  let (rec_evs, _u1) = collect(&w_rec);
+  let (non_evs, _u2) = collect(&w_non);
+  let changes = Arc::new(std::sync::Mutex::new(Vec::new()));
+  let changes_cb = Arc::clone(&changes);
+  let _u_ch = w_rec.on_change(move |u| changes_cb.lock().unwrap().push(u));
+
+  // File rename within root: both watchers receive exactly one paired Rename event.
+  fs.rename("memory:///root/a.txt", "memory:///root/b.txt").await.unwrap();
+  for (label, evs) in [("recursive", take(&rec_evs)), ("non-recursive", take(&non_evs))] {
+    assert_eq!(evs.len(), 1, "{label}: expected single paired Rename event, got {evs:?}");
+    assert_eq!(evs[0].kind, WatchEventKind::Rename);
+    assert_eq!(evs[0].url.as_str(), "memory:///root/b.txt");
+    assert_eq!(evs[0].from_url.as_ref().map(|u| u.as_str()), Some("memory:///root/a.txt"));
+  }
+  assert_eq!(changes.lock().unwrap().len(), 1, "file Rename should fire ChangeListener once");
+  changes.lock().unwrap().clear();
+
+  // Directory rename with nested child: recursive gets RenameDir + nested Rename; non-recursive gets RenameDir only.
+  fs.rename("memory:///root/sub_a", "memory:///root/sub_b").await.unwrap();
+  let rec_dir_evs = take(&rec_evs);
+  assert_eq!(rec_dir_evs.len(), 2, "recursive watcher should get dir + child rename: {rec_dir_evs:?}");
+  assert_eq!(rec_dir_evs[0].kind, WatchEventKind::RenameDir);
+  assert_eq!(rec_dir_evs[0].url.as_str(), "memory:///root/sub_b/");
+  assert_eq!(rec_dir_evs[0].from_url.as_ref().map(|u| u.as_str()), Some("memory:///root/sub_a/"));
+  assert_eq!(rec_dir_evs[1].kind, WatchEventKind::Rename);
+  assert_eq!(rec_dir_evs[1].url.as_str(), "memory:///root/sub_b/nested.txt");
+  assert_eq!(rec_dir_evs[1].from_url.as_ref().map(|u| u.as_str()), Some("memory:///root/sub_a/nested.txt"));
+
+  let non_dir_evs = take(&non_evs);
+  assert_eq!(non_dir_evs.len(), 1, "non-recursive watcher must ignore nested child rename: {non_dir_evs:?}");
+  assert_eq!(non_dir_evs[0].kind, WatchEventKind::RenameDir);
+  assert_eq!(non_dir_evs[0].url.as_str(), "memory:///root/sub_b/");
+  assert_eq!(non_dir_evs[0].from_url.as_ref().map(|u| u.as_str()), Some("memory:///root/sub_a/"));
+  // ChangeListener fires for nested file Rename, not for RenameDir.
+  assert_eq!(changes.lock().unwrap().iter().map(|u| u.as_str()).collect::<Vec<_>>(), vec!["memory:///root/sub_b/nested.txt"]);
+
+  w_rec.dispose();
+  w_non.dispose();
+
+  // 2. Cross-watch-root moves: Remove/RemoveDir on source watcher, Create/CreateDir/Modify on target watcher.
+  fs.mkdir_all("memory:///src_root/moving_dir").await.unwrap();
+  fs.mkdir_all("memory:///dst_root").await.unwrap();
+  fs.write_file("memory:///src_root/new_file.txt", "a").await.unwrap();
+  fs.write_file("memory:///src_root/overwrite.txt", "new").await.unwrap();
+  fs.write_file("memory:///dst_root/existing.txt", "old").await.unwrap();
+
+  let w_src = fs.watch_with("memory:///src_root/", WatchOptions::default()).unwrap();
+  let w_dst = fs.watch_with("memory:///dst_root/", WatchOptions::default()).unwrap();
+  let (src_evs, _u3) = collect(&w_src);
+  let (dst_evs, _u4) = collect(&w_dst);
+
+  fs.rename("memory:///src_root/new_file.txt", "memory:///dst_root/arrived.txt").await.unwrap();
+  let se = take(&src_evs);
+  let de = take(&dst_evs);
+  assert_eq!(se.len(), 1);
+  assert_eq!((se[0].kind, se[0].url.as_str(), &se[0].from_url), (WatchEventKind::Remove, "memory:///src_root/new_file.txt", &None));
+  assert_eq!(de.len(), 1);
+  assert_eq!((de[0].kind, de[0].url.as_str(), &de[0].from_url), (WatchEventKind::Create, "memory:///dst_root/arrived.txt", &None));
+
+  // Moving an out-of-scope file onto an existing target file classifies target arrival as Modify.
+  fs.rename("memory:///src_root/overwrite.txt", "memory:///dst_root/existing.txt").await.unwrap();
+  let se = take(&src_evs);
+  let de = take(&dst_evs);
+  assert_eq!(se.len(), 1);
+  assert_eq!((se[0].kind, se[0].url.as_str(), &se[0].from_url), (WatchEventKind::Remove, "memory:///src_root/overwrite.txt", &None));
+  assert_eq!(de.len(), 1);
+  assert_eq!((de[0].kind, de[0].url.as_str(), &de[0].from_url), (WatchEventKind::Modify, "memory:///dst_root/existing.txt", &None));
+
+  // Moving a directory across watch roots emits RemoveDir on source and CreateDir on target.
+  fs.rename("memory:///src_root/moving_dir", "memory:///dst_root/arrived_dir").await.unwrap();
+  let se = take(&src_evs);
+  let de = take(&dst_evs);
+  assert_eq!(se.len(), 1);
+  assert_eq!((se[0].kind, se[0].url.as_str(), &se[0].from_url), (WatchEventKind::RemoveDir, "memory:///src_root/moving_dir/", &None));
+  assert_eq!(de.len(), 1);
+  assert_eq!((de[0].kind, de[0].url.as_str(), &de[0].from_url), (WatchEventKind::CreateDir, "memory:///dst_root/arrived_dir/", &None));
+
+  w_src.dispose();
+  w_dst.dispose();
+
+  // 3. Filter boundary transitions and temporary-file atomic saves.
+  fs.mkdir_all("memory:///flt").await.unwrap();
+  fs.write_file("memory:///flt/hidden.bak", "1").await.unwrap();
+  fs.write_file("memory:///flt/.cordis-0123456789ab.tmp", "draft").await.unwrap();
+  fs.write_file("memory:///flt/saved.txt", "old").await.unwrap();
+
+  let w_flt = fs.watch_with("memory:///flt/", WatchOptions { debounce_ms: None, filter: Some(WatchFilter::Patterns(vec!["*.txt".into()])), recursive: true }).unwrap();
+  let (flt_evs, _u5) = collect(&w_flt);
+
+  // Filtered-out -> allowed emits Create with from_url: None.
+  fs.rename("memory:///flt/hidden.bak", "memory:///flt/shown.txt").await.unwrap();
+  let fe = take(&flt_evs);
+  assert_eq!(fe.len(), 1);
+  assert_eq!((fe[0].kind, fe[0].url.as_str(), &fe[0].from_url), (WatchEventKind::Create, "memory:///flt/shown.txt", &None));
+
+  // Allowed -> allowed emits paired Rename.
+  fs.rename("memory:///flt/shown.txt", "memory:///flt/renamed.txt").await.unwrap();
+  let fe = take(&flt_evs);
+  assert_eq!(fe.len(), 1);
+  assert_eq!(fe[0].kind, WatchEventKind::Rename);
+  assert_eq!(fe[0].url.as_str(), "memory:///flt/renamed.txt");
+  assert_eq!(fe[0].from_url.as_ref().map(|u| u.as_str()), Some("memory:///flt/shown.txt"));
+
+  // Allowed -> filtered-out emits Remove with from_url: None.
+  fs.rename("memory:///flt/renamed.txt", "memory:///flt/archived.bak").await.unwrap();
+  let fe = take(&flt_evs);
+  assert_eq!(fe.len(), 1);
+  assert_eq!((fe[0].kind, fe[0].url.as_str(), &fe[0].from_url), (WatchEventKind::Remove, "memory:///flt/renamed.txt", &None));
+
+  // Temporary-file atomic save onto existing file emits Modify with from_url: None.
+  fs.rename("memory:///flt/.cordis-0123456789ab.tmp", "memory:///flt/saved.txt").await.unwrap();
+  let fe = take(&flt_evs);
+  assert_eq!(fe.len(), 1);
+  assert_eq!((fe[0].kind, fe[0].url.as_str(), &fe[0].from_url), (WatchEventKind::Modify, "memory:///flt/saved.txt", &None));
+  w_flt.dispose();
+
+  // 4. Policy confinement fallback: moving from disallowed source into allowed target emits Create with from_url: None.
+  fs.mkdir_all("memory:///pol/secret").await.unwrap();
+  fs.mkdir_all("memory:///pol/allowed").await.unwrap();
+  fs.write_file("memory:///pol/secret/private.txt", "secret").await.unwrap();
+  let conf_fs = fs.with_intercept(FsIntercept::allow("memory:///pol/allowed/", FsPermissionSet::WATCH)).unwrap();
+  let w_pol = conf_fs.watch_with("memory:///pol/allowed/", WatchOptions::default()).unwrap();
+  let (pol_evs, _u6) = collect(&w_pol);
+  fs.rename("memory:///pol/secret/private.txt", "memory:///pol/allowed/imported.txt").await.unwrap();
+  let pe = take(&pol_evs);
+  assert_eq!(pe.len(), 1);
+  assert_eq!((pe[0].kind, pe[0].url.as_str(), &pe[0].from_url), (WatchEventKind::Create, "memory:///pol/allowed/imported.txt", &None));
+  w_pol.dispose();
+}
