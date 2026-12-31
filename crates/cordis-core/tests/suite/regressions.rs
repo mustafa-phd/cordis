@@ -1644,3 +1644,149 @@ async fn inject_retain_preserves_order_required_count_and_metadata() {
   f2.await_active().await.unwrap();
   assert_eq!(f2.state(), FiberState::Active);
 }
+
+#[tokio::test]
+async fn isolated_provide_releases_base_realm_reservation_on_commit() {
+  // 1. Sync component declares RegSvc but provides it in an isolated realm;
+  //    base realm reservation must be released on commit so another fiber can register RegSvc.
+  {
+    let root = Context::new();
+    let iso_realm = RealmId::new();
+    let iso_fiber = root
+      .use_component(
+        Component::new(move |ctx| {
+          let iso = ctx.isolate::<RegSvc>(Some(iso_realm));
+          iso.provide(Arc::new(RegSvc { val: 11, dropped: None }))?;
+          Ok(EffectOutput::None)
+        })
+        .with_name("IsoProvider")
+        .with_provide([RegSvc::NAME]),
+      )
+      .unwrap();
+    iso_fiber.await_active().await.unwrap();
+
+    let base_fiber = root
+      .use_component(
+        Component::new(|ctx| {
+          ctx.provide(Arc::new(RegSvc { val: 22, dropped: None }))?;
+          Ok(EffectOutput::None)
+        })
+        .with_name("BaseProvider")
+        .with_provide([RegSvc::NAME]),
+      )
+      .unwrap();
+    base_fiber.await_active().await.unwrap();
+
+    assert_eq!(root.service::<RegSvc>().unwrap().val, 22);
+    assert_eq!(root.isolate::<RegSvc>(Some(iso_realm)).service::<RegSvc>().unwrap().val, 11);
+  }
+
+  // 2. Async component holding a base-realm reservation provides in an isolated realm;
+  //    a contending base-realm provider must be woken and activate on commit.
+  {
+    let root = Context::new();
+    let iso_realm = RealmId::new();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let entered_tx = Arc::clone(&entered);
+    let release_rx = Arc::clone(&release);
+    let iso_fiber = root
+      .use_component(
+        Component::new_async(move |ctx| {
+          let entered_tx = Arc::clone(&entered_tx);
+          let release_rx = Arc::clone(&release_rx);
+          async move {
+            entered_tx.notify_one();
+            release_rx.notified().await;
+            let iso = ctx.isolate::<RegSvc>(Some(iso_realm));
+            iso.provide(Arc::new(RegSvc { val: 33, dropped: None }))?;
+            Ok(EffectOutput::None)
+          }
+        })
+        .with_name("AsyncIsoProvider")
+        .with_provide([RegSvc::NAME]),
+      )
+      .unwrap();
+
+    entered.notified().await;
+
+    let contender = root
+      .use_component(
+        Component::new(|ctx| {
+          ctx.provide(Arc::new(RegSvc { val: 44, dropped: None }))?;
+          Ok(EffectOutput::None)
+        })
+        .with_name("BaseContender")
+        .with_provide([RegSvc::NAME]),
+      )
+      .unwrap();
+
+    assert!(matches!(root.provide(Arc::new(RegSvc { val: 1, dropped: None })), Err(CoreError::AlreadyRegistered { .. })), "base realm slot must be reserved while async provider is loading");
+
+    release.notify_one();
+    iso_fiber.await_active().await.unwrap();
+    contender.await_active().await.unwrap();
+
+    assert_eq!(root.service::<RegSvc>().unwrap().val, 44);
+    assert_eq!(root.isolate::<RegSvc>(Some(iso_realm)).service::<RegSvc>().unwrap().val, 33);
+  }
+}
+
+#[tokio::test]
+async fn replace_runtime_releases_pending_reservations_during_activation() {
+  let root = Context::new();
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let gate = Arc::new(tokio::sync::Notify::new());
+
+  let entered_tx = Arc::clone(&entered);
+  let gate_rx = Arc::clone(&gate);
+  let old_comp = Component::new_async(move |_ctx| {
+    let entered_tx = Arc::clone(&entered_tx);
+    let gate_rx = Arc::clone(&gate_rx);
+    async move {
+      entered_tx.notify_one();
+      gate_rx.notified().await;
+      Ok(EffectOutput::None)
+    }
+  })
+  .with_name("OldProvider")
+  .with_provide([RegSvc::NAME]);
+
+  let f1 = root.use_component(old_comp.clone()).unwrap();
+  entered.notified().await;
+
+  let contender = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(RegSvc { val: 99, dropped: None }))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("Claimant")
+      .with_provide([RegSvc::NAME]),
+    )
+    .unwrap();
+
+  assert!(matches!(root.provide(Arc::new(RegSvc { val: 1, dropped: None })), Err(CoreError::AlreadyRegistered { .. })), "slot must be reserved before replace_runtime");
+
+  let replaced_ran = Arc::new(AtomicBool::new(false));
+  let rr = Arc::clone(&replaced_ran);
+  let new_comp = Component::new(move |_| {
+    rr.store(true, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("NewNoProvider");
+
+  let updated = root.try_replace(&old_comp, new_comp).unwrap();
+  assert_eq!(updated.len(), 1);
+
+  // Contender must be woken and able to claim the released slot immediately,
+  // even before the old activation future unwinds.
+  contender.await_active().await.unwrap();
+  assert_eq!(root.service::<RegSvc>().unwrap().val, 99);
+
+  gate.notify_one();
+  f1.await_active().await.unwrap();
+  assert!(replaced_ran.load(Ordering::SeqCst));
+  assert_eq!(root.service::<RegSvc>().unwrap().val, 99);
+}

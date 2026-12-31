@@ -821,7 +821,7 @@ impl Fiber {
   #[inline]
   pub(crate) fn replace_runtime(&self, runtime: &Arc<ComponentRuntime>, inject: Arc<Inject>) {
     let (base, new_inject) = (self.ctx(), Arc::clone(&inject));
-    let (old_rt, old_inject, stale_contenders) = {
+    let (old_rt, old_inject, stale_contenders, stale_reserved) = {
       let mut d = write(&self.inner.data);
       if d.disposed {
         drop(d);
@@ -830,11 +830,17 @@ impl Fiber {
       }
       d.has_provider_entry |= !runtime.provide.is_empty();
       self.inner.has_explicit_name.store(runtime.name.is_some(), Ordering::Release);
-      let stale = d.cold.as_deref_mut().map_or_else(Vec::new, |c| std::mem::take(&mut c.contender_keys));
-      (d.runtime.replace(Arc::clone(runtime)), std::mem::replace(&mut d.inject, (!inject.is_empty()).then_some(inject)), stale)
+      let (stale_contenders, stale_reserved) = match d.cold.as_deref_mut() {
+        Some(c) => (std::mem::take(&mut c.contender_keys), std::mem::take(&mut c.reserved_provisions)),
+        None => (Vec::new(), Vec::new()),
+      };
+      (d.runtime.replace(Arc::clone(runtime)), std::mem::replace(&mut d.inject, (!inject.is_empty()).then_some(inject)), stale_contenders, stale_reserved)
     };
     if !stale_contenders.is_empty() {
       self.inner.root.services.remove_contender(self.id(), &stale_contenders);
+    }
+    if !stale_reserved.is_empty() {
+      _ = self.inner.root.services.release_reservations(&stale_reserved, true);
     }
     self.inner.root.bump_adm_structural();
     if !self.inner.is_root {
