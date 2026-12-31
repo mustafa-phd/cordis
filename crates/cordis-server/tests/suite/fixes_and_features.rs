@@ -143,15 +143,18 @@ fn server_config_schema_matches_serde_and_rejects_invalid_and_phantom_fields() {
       let cv = cfg_obj(vec![("trust_proxy", val)]);
       assert!(schema.validate(&cv).is_ok(), "trust_proxy valid case {label}");
     }
-    for (label, val) in [
-      ("unknown string", ConfigValue::String("all".into())),
-      ("negative hops", cfg_obj(vec![("hops", ConfigValue::Int(-1))])),
-      ("extra key in hops", cfg_obj(vec![("hops", ConfigValue::Int(1)), ("extra", ConfigValue::Bool(true))])),
-      ("non-string range", cfg_obj(vec![("ranges", ConfigValue::Array(vec![ConfigValue::Int(123)]))])),
-      ("non-bool all", cfg_obj(vec![("all", ConfigValue::String("true".into()))])),
+    for (label, val, expected_reason) in [
+      ("unknown string", ConfigValue::String("all".into()), "one of"),
+      ("negative hops", cfg_obj(vec![("hops", ConfigValue::Int(-1))]), "minimum"),
+      ("extra key in hops", cfg_obj(vec![("hops", ConfigValue::Int(1)), ("extra", ConfigValue::Bool(true))]), "unknown field \"extra\""),
+      ("non-string range", cfg_obj(vec![("ranges", ConfigValue::Array(vec![ConfigValue::Int(123)]))]), "expected string"),
+      ("non-bool all", cfg_obj(vec![("all", ConfigValue::String("true".into()))]), "expected boolean"),
     ] {
       let cv = cfg_obj(vec![("trust_proxy", val)]);
-      assert!(schema.validate(&cv).is_err(), "trust_proxy invalid case {label}");
+      let err = schema.validate(&cv).expect_err(&format!("trust_proxy invalid case {label}"));
+      let rendered = err.to_string();
+      assert!(err.path.contains("trust_proxy") || rendered.contains("trust_proxy"), "case {label}: expected trust_proxy path, got {rendered:?}");
+      assert!(rendered.contains(expected_reason), "case {label}: expected reason {expected_reason:?}, got {rendered:?}");
     }
     #[cfg(feature = "json")]
     {
@@ -177,6 +180,12 @@ fn server_config_schema_matches_serde_and_rejects_invalid_and_phantom_fields() {
 #[test]
 fn server_middleware_config_schemas_match_serde_and_feature_gates() {
   let schema = config_schema();
+  let assert_schema_err = |cv: &ConfigValue, expected_path: &str, expected_reason: &str| {
+    let err = schema.validate(cv).expect_err(&format!("expected schema validation error at {expected_path} ({expected_reason})"));
+    let rendered = err.to_string();
+    assert!(err.path.contains(expected_path) || rendered.contains(expected_path), "expected path containing {expected_path:?}, got path={:?} rendered={rendered:?}", err.path);
+    assert!(rendered.contains(expected_reason), "expected reason containing {expected_reason:?}, got {rendered:?}");
+  };
 
   // Tracing is always active regardless of feature flags.
   let valid_tracing = cfg_obj(vec![(
@@ -185,8 +194,8 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
   )]);
   assert!(schema.validate(&valid_tracing).is_ok());
   assert!(schema.validate(&cfg_obj(vec![("tracing", ConfigValue::Null)])).is_ok());
-  assert!(schema.validate(&cfg_obj(vec![("tracing", cfg_obj(vec![("min_level", ConfigValue::String("trace".into()))]))])).is_err());
-  assert!(schema.validate(&cfg_obj(vec![("tracing", cfg_obj(vec![("unknown_field", ConfigValue::Bool(true))]))])).is_err());
+  assert_schema_err(&cfg_obj(vec![("tracing", cfg_obj(vec![("min_level", ConfigValue::String("trace".into()))]))]), "tracing", "value must be one of");
+  assert_schema_err(&cfg_obj(vec![("tracing", cfg_obj(vec![("unknown_field", ConfigValue::Bool(true))]))]), "tracing", "unknown field \"unknown_field\"");
 
   #[cfg(feature = "json")]
   {
@@ -211,7 +220,7 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
     assert!(schema.validate(&valid_acl).is_ok());
     assert!(schema.validate(&cfg_obj(vec![("acl", cfg_obj(vec![("allowed_hosts", ConfigValue::String("any".into()))]))])).is_ok());
     assert!(schema.validate(&cfg_obj(vec![("acl", ConfigValue::Null)])).is_ok());
-    assert!(schema.validate(&cfg_obj(vec![("acl", cfg_obj(vec![("unknown_acl", ConfigValue::Bool(true))]))])).is_err());
+    assert_schema_err(&cfg_obj(vec![("acl", cfg_obj(vec![("unknown_acl", ConfigValue::Bool(true))]))]), "acl", "unknown field \"unknown_acl\"");
     #[cfg(feature = "json")]
     {
       crate::common_cfg_val::define_json_helpers!();
@@ -224,7 +233,7 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
   }
   #[cfg(not(feature = "acl"))]
   {
-    assert!(schema.validate(&cfg_obj(vec![("acl", cfg_obj(vec![]))])).is_err());
+    assert_schema_err(&cfg_obj(vec![("acl", cfg_obj(vec![]))]), "acl", "unknown field \"acl\"");
   }
 
   #[cfg(feature = "cors")]
@@ -244,9 +253,9 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
     )]);
     assert!(schema.validate(&valid_cors).is_ok());
     assert!(schema.validate(&cfg_obj(vec![("cors", ConfigValue::Null)])).is_ok());
-    assert!(schema.validate(&cfg_obj(vec![("cors", cfg_obj(vec![("options_success_status", ConfigValue::Int(99))]))])).is_err());
-    assert!(schema.validate(&cfg_obj(vec![("cors", cfg_obj(vec![("options_success_status", ConfigValue::Int(600))]))])).is_err());
-    assert!(schema.validate(&cfg_obj(vec![("cors", cfg_obj(vec![("unknown_cors", ConfigValue::Bool(true))]))])).is_err());
+    assert_schema_err(&cfg_obj(vec![("cors", cfg_obj(vec![("options_success_status", ConfigValue::Int(99))]))]), "cors", "below the minimum");
+    assert_schema_err(&cfg_obj(vec![("cors", cfg_obj(vec![("options_success_status", ConfigValue::Int(600))]))]), "cors", "above the maximum");
+    assert_schema_err(&cfg_obj(vec![("cors", cfg_obj(vec![("unknown_cors", ConfigValue::Bool(true))]))]), "cors", "unknown field \"unknown_cors\"");
     #[cfg(feature = "json")]
     {
       crate::common_cfg_val::define_json_helpers!();
@@ -268,7 +277,7 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
   }
   #[cfg(not(feature = "cors"))]
   {
-    assert!(schema.validate(&cfg_obj(vec![("cors", cfg_obj(vec![]))])).is_err());
+    assert_schema_err(&cfg_obj(vec![("cors", cfg_obj(vec![]))]), "cors", "unknown field \"cors\"");
   }
 
   #[cfg(feature = "rate-limit")]
@@ -286,8 +295,8 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
     )]);
     assert!(schema.validate(&valid_rl).is_ok());
     assert!(schema.validate(&cfg_obj(vec![("rate_limit", ConfigValue::Null)])).is_ok());
-    assert!(schema.validate(&cfg_obj(vec![("rate_limit", cfg_obj(vec![("max", ConfigValue::Int(-1))]))])).is_err());
-    assert!(schema.validate(&cfg_obj(vec![("rate_limit", cfg_obj(vec![("unknown_rl", ConfigValue::Bool(true))]))])).is_err());
+    assert_schema_err(&cfg_obj(vec![("rate_limit", cfg_obj(vec![("max", ConfigValue::Int(-1))]))]), "rate_limit", "below the minimum");
+    assert_schema_err(&cfg_obj(vec![("rate_limit", cfg_obj(vec![("unknown_rl", ConfigValue::Bool(true))]))]), "rate_limit", "unknown field \"unknown_rl\"");
     #[cfg(feature = "json")]
     {
       use cordis_server::forwarded::TrustProxyConfig;
@@ -302,7 +311,7 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
   }
   #[cfg(not(feature = "rate-limit"))]
   {
-    assert!(schema.validate(&cfg_obj(vec![("rate_limit", cfg_obj(vec![]))])).is_err());
+    assert_schema_err(&cfg_obj(vec![("rate_limit", cfg_obj(vec![]))]), "rate_limit", "unknown field \"rate_limit\"");
   }
 
   #[cfg(feature = "static-files")]
@@ -319,8 +328,12 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
     assert!(schema.validate(&cfg_obj(vec![("static_files", item.clone())])).is_ok());
     assert!(schema.validate(&cfg_obj(vec![("static_files", ConfigValue::Array(vec![item]))])).is_ok());
     assert!(schema.validate(&cfg_obj(vec![("static_files", ConfigValue::Null)])).is_ok());
-    assert!(schema.validate(&cfg_obj(vec![("static_files", cfg_obj(vec![("root", ConfigValue::String(String::new()))]))])).is_err());
-    assert!(schema.validate(&cfg_obj(vec![("static_files", cfg_obj(vec![("root", ConfigValue::String("./public".into())), ("unknown_sf", ConfigValue::Bool(true))]))])).is_err());
+    assert_schema_err(&cfg_obj(vec![("static_files", cfg_obj(vec![("root", ConfigValue::String(String::new()))]))]), "static_files", "root");
+    assert_schema_err(
+      &cfg_obj(vec![("static_files", cfg_obj(vec![("root", ConfigValue::String("./public".into())), ("unknown_sf", ConfigValue::Bool(true))]))]),
+      "static_files",
+      "unknown field \"unknown_sf\"",
+    );
     #[cfg(feature = "json")]
     {
       use cordis_server::static_files::{DotfilesPolicy, StaticConfig};
@@ -345,7 +358,7 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
   }
   #[cfg(not(feature = "static-files"))]
   {
-    assert!(schema.validate(&cfg_obj(vec![("static_files", cfg_obj(vec![("root", ConfigValue::String("./public".into()))]))])).is_err());
+    assert_schema_err(&cfg_obj(vec![("static_files", cfg_obj(vec![("root", ConfigValue::String("./public".into()))]))]), "static_files", "unknown field \"static_files\"");
   }
 }
 

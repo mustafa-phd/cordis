@@ -758,19 +758,23 @@ mod tz_tests {
     let via_with = CalendarIntervalTrigger::days(anchor, 1).with_timezone(ny.clone()).unwrap();
     assert_eq!(via_with.timezone(), &ny);
 
-    assert!(CalendarIntervalTrigger::days(anchor, 1).in_timezone("Not/A_Real_Zone").is_err());
-    assert!(CalendarIntervalTrigger::days(anchor, 1).with_timezone(CronTimeZone::FixedOffset(999_999)).is_err());
+    let err = CalendarIntervalTrigger::days(anchor, 1).in_timezone("Not/A_Real_Zone").unwrap_err();
+    assert!(err.to_string().contains("unknown timezone 'Not/A_Real_Zone'"), "unexpected error: {err}");
+    let err = CalendarIntervalTrigger::days(anchor, 1).with_timezone(CronTimeZone::FixedOffset(999_999)).unwrap_err();
+    assert!(err.to_string().contains("UTC offset 999999s out of range"), "unexpected error: {err}");
 
     // CustomTrigger::apply_timezone_options binds onto CalendarIntervalTrigger and rejects invalid zones.
     let custom: CustomTrigger = CalendarIntervalTrigger::days(anchor, 1).into();
     let bound = custom.apply_timezone_options(Some(&ny), Some(policy)).unwrap();
     assert_ne!(bound, custom);
-    assert!(custom.apply_timezone_options(Some(&CronTimeZone::FixedOffset(999_999)), None).is_err());
+    let err = custom.apply_timezone_options(Some(&CronTimeZone::FixedOffset(999_999)), None).unwrap_err();
+    assert!(err.to_string().contains("UTC offset 999999s out of range"), "unexpected error: {err}");
 
     // Non-timezone CustomTrigger ignores valid overrides and keeps pointer identity, while still rejecting invalid zones.
     let plain = CustomTrigger::from_fn(|ctx| Some(ctx.now_ms + 10));
     assert_eq!(plain.apply_timezone_options(Some(&ny), Some(policy)).unwrap(), plain);
-    assert!(plain.apply_timezone_options(Some(&CronTimeZone::FixedOffset(999_999)), None).is_err());
+    let err = plain.apply_timezone_options(Some(&CronTimeZone::FixedOffset(999_999)), None).unwrap_err();
+    assert!(err.to_string().contains("UTC offset 999999s out of range"), "unexpected error: {err}");
   }
 
   #[test]
@@ -1054,6 +1058,97 @@ mod tz_tests {
       let expected = collect_runs(&utc_trig, anchor - 1_000, 6);
       assert_eq!(collect_runs(&explicit_utc, anchor - 1_000, 6), expected);
       assert_eq!(collect_runs(&no_preserve, anchor - 1_000, 6), expected);
+    }
+  }
+
+  #[test]
+  fn calendar_interval_trigger_zoned_dst_mid_fold_now_ms() {
+    // Anchor strictly before the DST fall-back day so the fold occurs at k = 1,
+    // then query with now_ms landing inside the ambiguous fold window.
+    let cases = [
+      (
+        "America/New_York",
+        utc_ms(2025, 11, 1, 5, 30, 0) + 250, // 2025-11-01 01:30:00.250 EDT (k = 0)
+        utc_ms(2025, 11, 2, 5, 30, 0) + 250, // t1: 2025-11-02 01:30:00.250 EDT (k = 1, 1st fold)
+        utc_ms(2025, 11, 2, 6, 0, 0),        // t_mid: between t1 and t2
+        utc_ms(2025, 11, 2, 6, 30, 0) + 250, // t2: 2025-11-02 01:30:00.250 EST (k = 1, 2nd fold)
+        utc_ms(2025, 11, 3, 6, 30, 0) + 250, // next: 2025-11-03 01:30:00.250 EST (k = 2)
+      ),
+      (
+        "Europe/Berlin",
+        utc_ms(2025, 10, 25, 0, 30, 0), // 2025-10-25 02:30:00 CEST (k = 0)
+        utc_ms(2025, 10, 26, 0, 30, 0), // t1: 2025-10-26 02:30:00 CEST (k = 1, 1st fold)
+        utc_ms(2025, 10, 26, 1, 0, 0),  // t_mid: between t1 and t2
+        utc_ms(2025, 10, 26, 1, 30, 0), // t2: 2025-10-26 02:30:00 CET (k = 1, 2nd fold)
+        utc_ms(2025, 10, 27, 1, 30, 0), // next: 2025-10-27 02:30:00 CET (k = 2)
+      ),
+    ];
+
+    for (tz_name, anchor, t1, t_mid, t2, t_next) in cases {
+      let first = CalendarIntervalTrigger::days(anchor, 1).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::First));
+      let second = CalendarIntervalTrigger::days(anchor, 1).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Second));
+      let both = CalendarIntervalTrigger::days(anchor, 1).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+
+      // At t1: First and Both fire at t1; Second waits for t2.
+      assert_eq!(collect_runs(&first, t1, 2), vec![t1, t_next]);
+      assert_eq!(collect_runs(&second, t1, 2), vec![t2, t_next]);
+      assert_eq!(collect_runs(&both, t1, 3), vec![t1, t2, t_next]);
+
+      // Mid-fold (t1 + 1, t_mid, t2): First has already passed so jumps to t_next; Second and Both fire at t2 then t_next.
+      for mid in [t1 + 1, t_mid, t2] {
+        assert_eq!(collect_runs(&first, mid, 1), vec![t_next], "{tz_name} First at {mid}");
+        assert_eq!(collect_runs(&second, mid, 2), vec![t2, t_next], "{tz_name} Second at {mid}");
+        assert_eq!(collect_runs(&both, mid, 2), vec![t2, t_next], "{tz_name} Both at {mid}");
+      }
+
+      // Just past t2: all policies advance to t_next.
+      assert_eq!(first.next_fire_ms(&TriggerContext::initial(t2 + 1)), Some(t_next));
+      assert_eq!(second.next_fire_ms(&TriggerContext::initial(t2 + 1)), Some(t_next));
+      assert_eq!(both.next_fire_ms(&TriggerContext::initial(t2 + 1)), Some(t_next));
+    }
+  }
+
+  #[test]
+  fn calendar_interval_trigger_fixed_offset_all_units() {
+    // FixedOffset(-05:00): local date differs from UTC date when local time is 22:00 (03:00 UTC next day).
+    // Unlike America/New_York, FixedOffset never shifts for DST.
+    let minus_five = CronTimeZone::fixed_offset(-5 * 3600).unwrap();
+    let day = CalendarIntervalTrigger::days(utc_ms(2025, 3, 8, 14, 0, 0), 1).with_timezone(minus_five.clone()).unwrap();
+    assert_eq!(collect_runs(&day, utc_ms(2025, 3, 8, 0, 0, 0), 3), vec![utc_ms(2025, 3, 8, 14, 0, 0), utc_ms(2025, 3, 9, 14, 0, 0), utc_ms(2025, 3, 10, 14, 0, 0)]);
+
+    let week = CalendarIntervalTrigger::weeks(utc_ms(2025, 3, 8, 14, 0, 0), 1).with_timezone(minus_five.clone()).unwrap();
+    assert_eq!(collect_runs(&week, utc_ms(2025, 3, 8, 0, 0, 0), 3), vec![utc_ms(2025, 3, 8, 14, 0, 0), utc_ms(2025, 3, 15, 14, 0, 0), utc_ms(2025, 3, 22, 14, 0, 0)]);
+
+    // Month-end clamping in local civil calendar at UTC-05:00:
+    // 2025-01-31 22:00 (-05:00) = 2025-02-01 03:00 UTC -> 2025-02-28 22:00 = 2025-03-01 03:00 UTC
+    // -> 2025-03-31 22:00 = 2025-04-01 03:00 UTC -> 2025-04-30 22:00 = 2025-05-01 03:00 UTC.
+    let month = CalendarIntervalTrigger::months(utc_ms(2025, 2, 1, 3, 0, 0), 1).with_timezone(minus_five.clone()).unwrap();
+    assert_eq!(collect_runs(&month, utc_ms(2025, 2, 1, 0, 0, 0), 4), vec![utc_ms(2025, 2, 1, 3, 0, 0), utc_ms(2025, 3, 1, 3, 0, 0), utc_ms(2025, 4, 1, 3, 0, 0), utc_ms(2025, 5, 1, 3, 0, 0)]);
+
+    // Positive half-hour offset (UTC+05:30): 2024-02-29 01:00 (+05:30) = 2024-02-28 19:30 UTC
+    // -> 2025-02-28 01:00 (+05:30) = 2025-02-27 19:30 UTC -> 2028-02-29 01:00 (+05:30) = 2028-02-28 19:30 UTC.
+    let plus_530 = CronTimeZone::fixed_offset(5 * 3600 + 30 * 60).unwrap();
+    let year = CalendarIntervalTrigger::years(utc_ms(2024, 2, 28, 19, 30, 0), 1).with_timezone(plus_530).unwrap();
+    let y_runs = collect_runs(&year, utc_ms(2024, 2, 28, 0, 0, 0), 5);
+    assert_eq!(y_runs, vec![utc_ms(2024, 2, 28, 19, 30, 0), utc_ms(2025, 2, 27, 19, 30, 0), utc_ms(2026, 2, 27, 19, 30, 0), utc_ms(2027, 2, 27, 19, 30, 0), utc_ms(2028, 2, 28, 19, 30, 0),]);
+  }
+
+  #[test]
+  fn calendar_interval_trigger_i64_max_overflow_returns_none() {
+    let anchor = utc_ms(2025, 1, 1, 0, 0, 0);
+    let zones = [CronTimeZone::Utc, CronTimeZone::parse("America/New_York").unwrap(), CronTimeZone::fixed_offset(5 * 3600).unwrap()];
+    let units = [CalendarIntervalUnit::Day, CalendarIntervalUnit::Week, CalendarIntervalUnit::Month, CalendarIntervalUnit::Year];
+
+    for tz in &zones {
+      for unit in units {
+        let trig = CalendarIntervalTrigger::new(anchor, 1, unit).with_timezone(tz.clone()).unwrap();
+        assert_eq!(trig.next_fire_ms(&TriggerContext::initial(i64::MAX)), None, "now_ms=i64::MAX {tz:?} {unit:?}");
+        let after_max = TriggerContext { now_ms: i64::MAX, last_scheduled_ms: Some(i64::MAX), last_actual_ms: None, last_completion_ms: None, runs: 1, consecutive_failures: 0 };
+        assert_eq!(trig.next_fire_ms(&after_max), None, "last_scheduled_ms=i64::MAX {tz:?} {unit:?}");
+
+        let near_max = CalendarIntervalTrigger::new(i64::MAX - 1_000, 1, unit).with_timezone(tz.clone()).unwrap();
+        assert_eq!(near_max.next_fire_ms(&TriggerContext::initial(i64::MAX)), None, "near_max {tz:?} {unit:?}");
+      }
     }
   }
 }

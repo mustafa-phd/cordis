@@ -2362,6 +2362,10 @@ fn cordis_add_scaffolds_plugins_preserves_comments_and_handles_edge_cases() {
   assert!(initial_cfg.contains("# Cordis configuration for my-app") && initial_cfg.contains("[]"));
 
   let run_add = |cwd: &Path, args: AddArgs| -> i32 { run_add_with_args_reader(&ScaffoldOptions::default(), &args, cwd, &mut std::io::Cursor::new("")) };
+  let run_add_cli = |cwd: &Path, args: &[&str]| -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_cordis")).current_dir(cwd).arg("add").args(args).output().expect("spawn cordis add");
+    (out.status.code().unwrap_or(1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+  };
 
   // Dry-run leaves disk untouched.
   assert_eq!(run_add(&app, AddArgs { name: Some("preview".into()), template: Some("wasm-plugin".into()), yes: true, dry_run: true, ..Default::default() }), 0);
@@ -2383,8 +2387,10 @@ fn cordis_add_scaffolds_plugins_preserves_comments_and_handles_edge_cases() {
   assert!(!cfg1.contains("\n[]"), "empty [] must be replaced:\n{cfg1}");
   assert!(cfg1.contains("id: greeter") && cfg1.contains("source: plugins/greeter") && cfg1.contains("./plugins/greeter/target/wasm32-wasip2/release/greeter.wasm"));
 
-  // Duplicate plugin ID is rejected without touching disk.
-  assert_ne!(run_add(&app, AddArgs { name: Some("greeter".into()), template: Some("wasm-plugin".into()), yes: true, ..Default::default() }), 0);
+  // Duplicate plugin ID is rejected with exact stderr reason without touching disk.
+  let (dup_code, _, dup_err) = run_add_cli(&app, &["greeter", "--template", "wasm-plugin", "--yes"]);
+  assert_eq!(dup_code, 1);
+  assert!(dup_err.contains("plugin id \"greeter\" already exists"), "expected duplicate id stderr, got: {dup_err}");
   assert_eq!(rd(&cfg_path), cfg1);
 
   // Add wasi-http prepends @cordisjs/server when absent.
@@ -2405,6 +2411,35 @@ fn cordis_add_scaffolds_plugins_preserves_comments_and_handles_edge_cases() {
   let cfg4 = rd(&cfg_path);
   assert!(cfg4.contains("id: worker") && cfg4.contains("world: wasi-cloud") && cfg4.contains("allowed_kv_stores:"));
 
+  // `cordis add --force` overwrites non-empty target directory and replaces existing regular file target.
+  let forced_dir = app.join("plugins/forced-dir");
+  std::fs::create_dir_all(&forced_dir).unwrap();
+  wr(forced_dir.join("stale.txt"), "old-content");
+  let (ne_code, _, ne_err) = run_add_cli(&app, &["forced-dir", "--template", "wasm-plugin", "--yes"]);
+  assert_eq!(ne_code, 1);
+  assert!(ne_err.contains("target directory \"plugins/forced-dir\" is not empty; pass --force to overwrite"), "expected non-empty dir stderr, got: {ne_err}");
+  assert_eq!(rd(forced_dir.join("stale.txt")), "old-content");
+  assert_eq!(rd(&cfg_path), cfg4);
+
+  let (fd_code, _, fd_err) = run_add_cli(&app, &["forced-dir", "--template", "wasm-plugin", "--yes", "--force"]);
+  assert_eq!(fd_code, 0, "expected --force dir overwrite to succeed, stderr: {fd_err}");
+  assert!(!forced_dir.join("stale.txt").exists(), "stale file should be removed on --force overwrite");
+  assert!(forced_dir.join("Cargo.toml").is_file());
+  assert!(rd(&cfg_path).contains("id: forced-dir"));
+
+  let forced_file = app.join("plugins/forced-file");
+  wr(&forced_file, "i-am-a-file");
+  let (file_code, _, file_err) = run_add_cli(&app, &["forced-file", "--template", "wasm-plugin", "--yes"]);
+  assert_eq!(file_code, 1);
+  assert!(file_err.contains("target \"plugins/forced-file\" is a file; pass --force to replace"), "expected file target stderr, got: {file_err}");
+  assert_eq!(rd(&forced_file), "i-am-a-file");
+
+  let (ff_code, _, ff_err) = run_add_cli(&app, &["forced-file", "--template", "wasm-plugin", "--yes", "--force"]);
+  assert_eq!(ff_code, 0, "expected --force file replace to succeed, stderr: {ff_err}");
+  assert!(forced_file.is_dir());
+  assert!(forced_file.join("Cargo.toml").is_file());
+  assert!(rd(&cfg_path).contains("id: forced-file"));
+
   // `cordis check` validates the updated multi-plugin project without errors (ignoring expected missing_file for unbuilt .wasm).
   #[cfg(feature = "builder")]
   {
@@ -2413,18 +2448,24 @@ fn cordis_add_scaffolds_plugins_preserves_comments_and_handles_edge_cases() {
     assert!(non_missing.is_empty(), "cordis check failed after cordis add: {non_missing:?}");
   }
 
-  // 3. Rejects missing cordis.yml, path traversal, non-empty inline flow arrays, and symlinks.
+  // 3. Rejects missing cordis.yml, path traversal, non-empty inline flow arrays, and symlinks with exact stderr reasons.
   let empty_ws = TestProject::new("cordis-add-missing-manifest");
-  assert_ne!(run_add(empty_ws.path(), AddArgs { name: Some("p".into()), template: Some("wasm-plugin".into()), yes: true, ..Default::default() }), 0);
+  let (mm_code, _, mm_err) = run_add_cli(empty_ws.path(), &["p", "--template", "wasm-plugin", "--yes"]);
+  assert_eq!(mm_code, 1);
+  assert!(mm_err.contains("manifest not found"), "expected missing manifest stderr, got: {mm_err}");
 
   // Path traversal rejected.
-  assert_ne!(run_add(&app, AddArgs { name: Some("evil".into()), template: Some("wasm-plugin".into()), output: Some("../escape".into()), yes: true, ..Default::default() }), 0);
+  let (pt_code, _, pt_err) = run_add_cli(&app, &["evil", "--template", "wasm-plugin", "--output", "../escape", "--yes"]);
+  assert_eq!(pt_code, 1);
+  assert!(pt_err.contains("unsafe template path \"../escape\""), "expected path traversal stderr, got: {pt_err}");
   assert!(!dir.path().join("escape").exists());
 
   // Non-empty inline flow array rejected without modifying disk.
   let flow_ws = TestProject::new("cordis-add-flow-array");
   wr(flow_ws.join("cordis.yml"), "[{id: existing, name: ./a.wasm}]\n");
-  assert_ne!(run_add(flow_ws.path(), AddArgs { name: Some("next".into()), template: Some("wasm-plugin".into()), yes: true, ..Default::default() }), 0);
+  let (fl_code, _, fl_err) = run_add_cli(flow_ws.path(), &["next", "--template", "wasm-plugin", "--yes"]);
+  assert_eq!(fl_code, 1);
+  assert!(fl_err.contains("cannot append to a non-empty inline flow array"), "expected inline flow array stderr, got: {fl_err}");
   assert!(!flow_ws.join("plugins/next").exists());
   assert_eq!(rd(flow_ws.join("cordis.yml")), "[{id: existing, name: ./a.wasm}]\n");
 
@@ -2436,7 +2477,9 @@ fn cordis_add_scaffolds_plugins_preserves_comments_and_handles_edge_cases() {
     let outside = sym_ws.create_dir("outside");
     let plugins_dir = sym_ws.create_dir("plugins");
     std::os::unix::fs::symlink(&outside, plugins_dir.join("linked")).unwrap();
-    assert_ne!(run_add(sym_ws.path(), AddArgs { name: Some("linked".into()), template: Some("wasm-plugin".into()), yes: true, ..Default::default() }), 0);
+    let (sy_code, _, sy_err) = run_add_cli(sym_ws.path(), &["linked", "--template", "wasm-plugin", "--yes"]);
+    assert_eq!(sy_code, 1);
+    assert!(sy_err.contains("refusing symlink target"), "expected symlink target stderr, got: {sy_err}");
     assert!(!outside.join("Cargo.toml").exists());
   }
 }
