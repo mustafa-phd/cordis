@@ -116,6 +116,71 @@ pub enum TimestampFormat {
   EpochMs,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u8)]
+pub enum JsonLevelFormat {
+  #[default]
+  Numeric,
+  Lowercase,
+  Uppercase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JsonFormatOptions {
+  pub sn_key: &'static str,
+  pub timestamp_key: &'static str,
+  pub name_key: &'static str,
+  pub type_key: &'static str,
+  pub level_key: &'static str,
+  pub args_key: &'static str,
+  pub bindings_key: Option<&'static str>,
+  pub level_format: JsonLevelFormat,
+}
+impl Default for JsonFormatOptions {
+  fn default() -> Self {
+    Self::CORDIS
+  }
+}
+impl JsonFormatOptions {
+  pub const CORDIS: Self =
+    Self { sn_key: "sn", timestamp_key: "ts", name_key: "name", type_key: "type", level_key: "level", args_key: "args", bindings_key: Some("bindings"), level_format: JsonLevelFormat::Numeric };
+  pub const GCP: Self =
+    Self { sn_key: "sn", timestamp_key: "timestamp", name_key: "name", type_key: "", level_key: "severity", args_key: "message", bindings_key: None, level_format: JsonLevelFormat::Uppercase };
+  pub const fn with_sn_key(mut self, key: &'static str) -> Self {
+    self.sn_key = key;
+    self
+  }
+  pub const fn with_timestamp_key(mut self, key: &'static str) -> Self {
+    self.timestamp_key = key;
+    self
+  }
+  pub const fn with_name_key(mut self, key: &'static str) -> Self {
+    self.name_key = key;
+    self
+  }
+  pub const fn with_type_key(mut self, key: &'static str) -> Self {
+    self.type_key = key;
+    self
+  }
+  pub const fn with_level_key(mut self, key: &'static str) -> Self {
+    self.level_key = key;
+    self
+  }
+  pub const fn with_args_key(mut self, key: &'static str) -> Self {
+    self.args_key = key;
+    self
+  }
+  pub const fn with_bindings_key(mut self, key: Option<&'static str>) -> Self {
+    self.bindings_key = key;
+    self
+  }
+  pub const fn with_level_format(mut self, level_format: JsonLevelFormat) -> Self {
+    self.level_format = level_format;
+    self
+  }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatOptions {
   pub format: OutputFormat,
@@ -127,6 +192,7 @@ pub struct FormatOptions {
   pub line_number: bool,
   pub thread_ids: bool,
   pub thread_names: bool,
+  pub json: JsonFormatOptions,
 }
 impl Default for FormatOptions {
   fn default() -> Self {
@@ -140,6 +206,7 @@ impl Default for FormatOptions {
       line_number: false,
       thread_ids: false,
       thread_names: false,
+      json: JsonFormatOptions::CORDIS,
     }
   }
 }
@@ -155,6 +222,7 @@ impl FormatOptions {
       line_number: cfg.line_number,
       thread_ids: cfg.thread_ids,
       thread_names: cfg.thread_names,
+      json: cfg.json,
     }
   }
   pub const fn with_file(mut self, file: bool) -> Self {
@@ -171,6 +239,10 @@ impl FormatOptions {
   }
   pub const fn with_thread_names(mut self, thread_names: bool) -> Self {
     self.thread_names = thread_names;
+    self
+  }
+  pub const fn with_json_options(mut self, json: JsonFormatOptions) -> Self {
+    self.json = json;
     self
   }
 }

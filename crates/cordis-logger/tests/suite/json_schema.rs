@@ -1,0 +1,248 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use cordis_logger::{
+  Bindings, DEFAULT_MAX_POSTCARD_DEPTH, EncodeScratch, Exporter, ExporterConfig, FormatOptions, JsonFormatOptions, JsonLevelFormat, LogValue, LoggerLevel, LoggerType, Message, OutputFormat,
+  TRACE_FLAG_SAMPLED, TimestampFormat, TraceState, WriterExporter, encode_record, encode_record_into,
+};
+use serde_json::{Value, json};
+
+use crate::common::{PINNED_EPOCH_MS, SharedBuf, msg_full};
+
+fn encode_json(opts: FormatOptions, msg: &Message) -> Value {
+  let bytes = encode_record(opts, msg).expect("encode_record should succeed");
+  assert!(bytes.ends_with(b"\n"), "JSON record must end with newline");
+  serde_json::from_slice(&bytes).expect("encoded record should be valid JSON")
+}
+
+fn json_opts(json: JsonFormatOptions) -> FormatOptions {
+  FormatOptions { format: OutputFormat::Json, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ..FormatOptions::default() }.with_json_options(json)
+}
+
+#[test]
+fn cordis_default_preset_matches_legacy_schema_and_is_const_copy() {
+  const DEFAULT_JSON: JsonFormatOptions = JsonFormatOptions::CORDIS;
+  const CUSTOM_CONST: JsonFormatOptions = JsonFormatOptions::CORDIS.with_level_key("sev").with_level_format(JsonLevelFormat::Lowercase);
+  const OPTS_CONST: FormatOptions = FormatOptions::from_config(&ExporterConfig {
+    levels: None,
+    format: OutputFormat::Json,
+    timestamps: true,
+    timestamp_format: TimestampFormat::Iso8601,
+    ansi: false,
+    span_list: true,
+    file: false,
+    line_number: false,
+    thread_ids: false,
+    thread_names: false,
+    json: DEFAULT_JSON,
+    stream: cordis_logger::ConsoleStream::Split,
+    queue_capacity: cordis_logger::DEFAULT_QUEUE_CAPACITY,
+    queue_max_bytes: cordis_logger::DEFAULT_QUEUE_MAX_BYTES,
+    backpressure: cordis_logger::BackpressureMode::Lossy,
+  })
+  .with_json_options(CUSTOM_CONST);
+
+  let copy_a = OPTS_CONST;
+  let copy_b = copy_a;
+  assert_eq!(copy_a, copy_b);
+  assert_eq!(JsonFormatOptions::default(), JsonFormatOptions::CORDIS);
+  assert_eq!(FormatOptions::default().json, JsonFormatOptions::CORDIS);
+  assert_eq!(ExporterConfig::default().json, JsonFormatOptions::CORDIS);
+
+  let bindings = Bindings::from_iter([("req_id", LogValue::from(42))]);
+  let msg = msg_full(7, PINNED_EPOCH_MS, "svc:api", LoggerType::Info, vec![LogValue::from("ready")], bindings);
+
+  let raw = String::from_utf8(encode_record(json_opts(JsonFormatOptions::CORDIS), &msg).unwrap()).unwrap();
+  assert_eq!(raw, "{\"sn\":7,\"ts\":\"2023-11-14T22:13:20.000Z\",\"name\":\"svc:api\",\"type\":\"info\",\"level\":2,\"args\":[\"ready\"],\"bindings\":{\"req_id\":42}}\n");
+}
+
+#[test]
+fn custom_key_remapping_and_exporter_config_propagation() {
+  let schema = JsonFormatOptions::CORDIS
+    .with_sn_key("seq")
+    .with_timestamp_key("time")
+    .with_name_key("logger")
+    .with_type_key("kind")
+    .with_level_key("lvl")
+    .with_args_key("msg")
+    .with_bindings_key(Some("fields"))
+    .with_level_format(JsonLevelFormat::Lowercase);
+
+  let cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_timestamps(true).with_timestamp_format(TimestampFormat::EpochMs).with_json_options(schema);
+  assert_eq!(FormatOptions::from_config(&cfg).json, schema);
+
+  let buf = SharedBuf::default();
+  let exp = WriterExporter::with_config(buf.clone(), cfg);
+
+  let bindings = Bindings::from_iter([("user", LogValue::from("alice"))]);
+  let msg = msg_full(9, PINNED_EPOCH_MS, "auth", LoggerType::Warn, vec![LogValue::from("token expired")], bindings);
+  exp.export(&msg).unwrap();
+  exp.flush();
+
+  let parsed: Value = serde_json::from_str(buf.text().trim()).unwrap();
+  assert_eq!(
+    parsed,
+    json!({
+      "seq": 9,
+      "time": PINNED_EPOCH_MS,
+      "logger": "auth",
+      "kind": "warn",
+      "lvl": "warn",
+      "msg": ["token expired"],
+      "fields": {"user": "alice"},
+    })
+  );
+}
+
+#[test]
+fn empty_keys_omit_core_fields_and_bindings() {
+  let schema = JsonFormatOptions::CORDIS.with_sn_key("").with_timestamp_key("").with_name_key("").with_type_key("").with_level_key("level").with_args_key("msg").with_bindings_key(Some(""));
+
+  let bindings = Bindings::from_iter([("hidden", LogValue::from(true))]);
+  let msg = msg_full(1, PINNED_EPOCH_MS, "svc", LoggerType::Error, vec![LogValue::from("boom")], bindings);
+
+  let parsed = encode_json(json_opts(schema), &msg);
+  assert_eq!(parsed, json!({"level": LoggerLevel::Error.as_u8(), "msg": ["boom"]}));
+}
+
+#[test]
+fn string_severity_formatting_covers_all_logger_types() {
+  let cases = [
+    (LoggerType::Error, LoggerLevel::Error.as_u8(), "error", "ERROR"),
+    (LoggerType::Warn, LoggerLevel::Warn.as_u8(), "warn", "WARN"),
+    (LoggerType::Info, LoggerLevel::Info.as_u8(), "info", "INFO"),
+    (LoggerType::Debug, LoggerLevel::Debug.as_u8(), "debug", "DEBUG"),
+    (LoggerType::Trace, LoggerLevel::Trace.as_u8(), "trace", "TRACE"),
+  ];
+
+  for (kind, num, lower, upper) in cases {
+    let msg = msg_full(1, PINNED_EPOCH_MS, "svc", kind, vec![LogValue::from("x")], Bindings::default());
+    let j_num = encode_json(json_opts(JsonFormatOptions::CORDIS.with_level_format(JsonLevelFormat::Numeric)), &msg);
+    let j_low = encode_json(json_opts(JsonFormatOptions::CORDIS.with_level_format(JsonLevelFormat::Lowercase)), &msg);
+    let j_up = encode_json(json_opts(JsonFormatOptions::CORDIS.with_level_format(JsonLevelFormat::Uppercase)), &msg);
+
+    assert_eq!(j_num["level"], json!(num));
+    assert_eq!(j_low["level"], json!(lower));
+    assert_eq!(j_up["level"], json!(upper));
+  }
+}
+
+#[test]
+fn gcp_preset_formats_severity_message_timestamp_and_flattens_bindings() {
+  let bindings = Bindings::from_iter([("http_status", LogValue::from(200)), ("latency_ms", LogValue::from(12.5)), ("type", LogValue::from("http_request"))]);
+  let msg = msg_full(3, PINNED_EPOCH_MS, "gateway", LoggerType::Info, vec![LogValue::from("handled")], bindings);
+
+  let parsed = encode_json(json_opts(JsonFormatOptions::GCP), &msg);
+  assert_eq!(
+    parsed,
+    json!({
+      "sn": 3,
+      "timestamp": "2023-11-14T22:13:20.000Z",
+      "name": "gateway",
+      "severity": "INFO",
+      "message": ["handled"],
+      "http_status": 200,
+      "latency_ms": 12.5,
+      "type": "http_request",
+    })
+  );
+  assert!(parsed.get("bindings").is_none());
+}
+
+#[test]
+fn flattened_bindings_protect_active_envelope_keys_from_spoofing() {
+  let bindings = Bindings::from_iter([
+    // Attempt to spoof active core keys under GCP preset.
+    ("sn", LogValue::from(999_999)),
+    ("timestamp", LogValue::from("1999-01-01T00:00:00.000Z")),
+    ("name", LogValue::from("spoofed-logger")),
+    ("severity", LogValue::from("DEBUG")),
+    ("message", LogValue::from("spoofed-msg")),
+    // Attempt to spoof active contextual keys (trace/span, source location, thread).
+    ("span_name", LogValue::from("fake-span")),
+    ("spans", LogValue::from("fake-spans")),
+    ("trace_id", LogValue::from("00000000000000000000000000000000")),
+    ("span_id", LogValue::from("0000000000000000")),
+    ("parent_span_id", LogValue::from("0000000000000000")),
+    ("trace_flags", LogValue::from(0)),
+    ("tracestate", LogValue::from("evil=1")),
+    ("code.file.path", LogValue::from("/etc/passwd")),
+    ("code.line.number", LogValue::from(1)),
+    ("thread.id", LogValue::from(1)),
+    ("thread.name", LogValue::from("fake-thread")),
+    // Safe user binding must still be emitted.
+    ("tenant", LogValue::from("acme")),
+  ]);
+
+  let mut msg = msg_full(12, PINNED_EPOCH_MS, "real-logger", LoggerType::Error, vec![LogValue::from("real-msg")], bindings);
+  msg.trace_id = Some([0x11; 16]);
+  msg.span_id = Some([0x22; 8]);
+  msg.parent_span_id = Some([0x33; 8]);
+  msg.trace_flags = TRACE_FLAG_SAMPLED;
+  msg.span_name = Some(Arc::from("real-span"));
+  msg.span_names = Some(Arc::from([Arc::from("root"), Arc::from("real-span")]));
+  msg.tracestate = TraceState::parse("vendor=ok").map(Arc::new);
+  msg.file = Some(Cow::Borrowed("src/app.rs"));
+  msg.line = Some(88);
+  msg.thread_id = Some(404);
+  msg.thread_name = Some(Arc::from("worker-1"));
+
+  let opts = json_opts(JsonFormatOptions::GCP).with_file(true).with_line_number(true).with_thread_ids(true).with_thread_names(true);
+  let raw = String::from_utf8(encode_record(opts, &msg).unwrap()).unwrap();
+  // Ensure no duplicate keys were emitted in the raw JSON stream.
+  assert_eq!(raw.matches("\"severity\":").count(), 1);
+  assert_eq!(raw.matches("\"trace_id\":").count(), 1);
+  assert_eq!(raw.matches("\"code.file.path\":").count(), 1);
+  assert_eq!(raw.matches("\"thread.name\":").count(), 1);
+
+  let parsed: Value = serde_json::from_str(raw.trim()).unwrap();
+  assert_eq!(parsed["sn"], json!(12));
+  assert_eq!(parsed["timestamp"], json!("2023-11-14T22:13:20.000Z"));
+  assert_eq!(parsed["name"], json!("real-logger"));
+  assert_eq!(parsed["severity"], json!("ERROR"));
+  assert_eq!(parsed["message"], json!(["real-msg"]));
+  assert_eq!(parsed["span_name"], json!("real-span"));
+  assert_eq!(parsed["spans"], json!(["root", "real-span"]));
+  assert_eq!(parsed["trace_id"], json!("11111111111111111111111111111111"));
+  assert_eq!(parsed["span_id"], json!("2222222222222222"));
+  assert_eq!(parsed["parent_span_id"], json!("3333333333333333"));
+  assert_eq!(parsed["trace_flags"], json!(TRACE_FLAG_SAMPLED));
+  assert_eq!(parsed["tracestate"], json!("vendor=ok"));
+  assert_eq!(parsed["code.file.path"], json!("src/app.rs"));
+  assert_eq!(parsed["code.line.number"], json!(88));
+  assert_eq!(parsed["thread.id"], json!(404));
+  assert_eq!(parsed["thread.name"], json!("worker-1"));
+  assert_eq!(parsed["tenant"], json!("acme"));
+}
+
+#[test]
+fn flattened_schema_preserves_safe_escaping_float_guards_depth_and_max_bytes() {
+  // 1. SafeJsonFormatter escaping for control/BiDi chars in flattened keys & values.
+  let bindings = Bindings::from_iter([("note", LogValue::from("safe\u{202E}rtl\x7fend"))]);
+  let msg = msg_full(1, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![LogValue::from("ok")], bindings);
+  let raw = String::from_utf8(encode_record(json_opts(JsonFormatOptions::GCP), &msg).unwrap()).unwrap();
+  assert!(!raw.contains('\u{202E}') && raw.contains("\\u202e") && raw.contains("\\u007f"));
+
+  // 2. Non-finite float rejection in flattened binding.
+  let nan_bindings = Bindings::from_iter([("bad_float", LogValue::Float(f64::NAN))]);
+  let nan_msg = msg_full(2, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![], nan_bindings);
+  let err = encode_record(json_opts(JsonFormatOptions::GCP), &nan_msg).unwrap_err();
+  assert!(err.contains("non-finite float"), "unexpected error: {err}");
+
+  // 3. Nesting depth guard in flattened binding.
+  let mut deep = LogValue::from("leaf");
+  for _ in 0..=DEFAULT_MAX_POSTCARD_DEPTH {
+    deep = LogValue::Array(vec![deep]);
+  }
+  let deep_msg = msg_full(3, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![], Bindings::from_iter([("deep", deep)]));
+  let depth_err = encode_record(json_opts(JsonFormatOptions::GCP), &deep_msg).unwrap_err();
+  assert!(depth_err.contains("nesting depth"), "unexpected error: {depth_err}");
+
+  // 4. BoundedVecWriter max_bytes overflow clears scratch buffer and reports MaxBytes.
+  let big_bindings = Bindings::from_iter([("payload", LogValue::from("x".repeat(256)))]);
+  let big_msg = msg_full(4, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![LogValue::from("hello")], big_bindings);
+  let mut scratch = EncodeScratch::with_max_bytes(64, 64);
+  let overflow_err = encode_record_into(json_opts(JsonFormatOptions::GCP), &big_msg, &mut scratch).unwrap_err();
+  assert!(overflow_err.contains("exceeds maximum of 64 bytes"), "unexpected error: {overflow_err}");
+  assert!(scratch.as_bytes().is_empty(), "scratch buffer must be cleared on overflow");
+}
