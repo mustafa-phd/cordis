@@ -30,10 +30,10 @@ fn is_owned_by_caller(caller: &WasmRpcCallerContext, owner: Option<u64>) -> bool
 fn try_commit_timeout_phase(timeout_phase: Option<&Arc<AtomicU8>>) -> bool {
   timeout_phase.is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok())
 }
-const fn map_timer_kind(kind: TimerKind) -> WireTimerKind {
+pub const fn map_timer_kind(kind: TimerKind) -> WireTimerKind {
   match kind {
     TimerKind::After | TimerKind::At => WireTimerKind::After,
-    TimerKind::Every | TimerKind::FixedDelay | TimerKind::Custom => WireTimerKind::Every,
+    TimerKind::Every | TimerKind::FixedDelay => WireTimerKind::Every,
     TimerKind::Cron => WireTimerKind::Cron,
     TimerKind::Custom => WireTimerKind::Custom,
   }

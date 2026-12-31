@@ -667,6 +667,27 @@ async fn timer_fixed_delay_repeating_and_named_interval_lifecycle() {
   assert!(cancel_named.cancelled);
 }
 
+#[cfg(feature = "bridge-timer")]
+#[test]
+fn timer_map_timer_kind_covers_custom_and_wire_roundtrip() {
+  use cordis_package_wasm::bridges::timer::map_timer_kind;
+  use cordis_package_wasm::wire::services::timer::WireTimerKind;
+  use cordis_package_wasm::{decode_postcard, encode_postcard};
+  use cordis_timer::TimerKind;
+
+  assert_eq!(map_timer_kind(TimerKind::After), WireTimerKind::After);
+  assert_eq!(map_timer_kind(TimerKind::At), WireTimerKind::After);
+  assert_eq!(map_timer_kind(TimerKind::Every), WireTimerKind::Every);
+  assert_eq!(map_timer_kind(TimerKind::FixedDelay), WireTimerKind::Every);
+  assert_eq!(map_timer_kind(TimerKind::Cron), WireTimerKind::Cron);
+  assert_eq!(map_timer_kind(TimerKind::Custom), WireTimerKind::Custom);
+
+  let encoded = encode_postcard(&WireTimerKind::Custom).unwrap();
+  assert_eq!(encoded, vec![3]);
+  let decoded: WireTimerKind = decode_postcard(&encoded).unwrap();
+  assert_eq!(decoded, WireTimerKind::Custom);
+}
+
 #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
 #[test]
 fn kv_list_keys_and_page_never_miss_anchor_under_concurrent_writes() {
