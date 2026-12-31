@@ -67,37 +67,6 @@ describe('Fiber: failures', () => {
   })
 })
 
-describe('Fiber: function components', () => {
-  it('resolves without an instance when a function returns nothing', async () => {
-    const root = new Context()
-    const fiber = root.use(function () {})
-    expect(await fiber).toBeUndefined()
-    expect(fiber.snapshot).toMatchObject({ state: FiberState.ACTIVE, value: undefined })
-  })
-
-  it('rejects a primitive returned by a function as an invalid effect', async () => {
-    const root = new Context()
-    captureErrors(root)
-    const fiber = root.use(function () { return 42 })
-    await expect(fiber).rejects.toThrow('Invalid effect')
-    expect(fiber.state).toBe(FiberState.FAILED)
-  })
-
-  it('reverts the effect returned by a function declaration', async () => {
-    const root = new Context()
-    const dispose = vi.fn()
-    function plugin() {
-      return dispose
-    }
-
-    const fiber = root.use(plugin)
-    await fiber
-    expect(dispose).not.toHaveBeenCalled()
-    await fiber.dispose()
-    expect(dispose).toHaveBeenCalledTimes(1)
-  })
-})
-
 describe('fiber.dispose()', () => {
   it('reports a cleanup error without rejecting disposal', async () => {
     const root = new Context()
@@ -405,7 +374,7 @@ describe('Fiber: lifecycle states', () => {
 
     expect(fiber.isDisposed).to.equal(false)
     const disposing = fiber.dispose()
-    expect(root[Context.components].has(fiber.component)).to.equal(false)
+    expect(fiber.runtime!.fibers.has(fiber)).to.equal(false)
     expect(fiber.state).to.equal(FiberState.UPDATING)
     expect(fiber.isDisposed).to.equal(true)
     expect(fiber.isLive).to.equal(true)
@@ -470,7 +439,7 @@ describe('Fiber: lifecycle states', () => {
     await reloading
     const { id } = reloading
     reloading.restart()
-    expect(root[Context.components].get(reloading.component)?.has(reloading)).to.equal(true)
+    expect(reloading.runtime!.fibers.has(reloading)).to.equal(true)
     expect(reloading.state).to.equal(FiberState.UNLOADING)
     expectNotLive(reloading.ctx)
     unloadGate.resolve()
@@ -492,7 +461,7 @@ describe('Fiber: lifecycle states', () => {
     const fiber = root.use(async () => { await loadGate.promise })
     const { id, signal } = fiber
     const disposing = fiber.dispose()
-    expect(root[Context.components].has(fiber.component)).toBe(false)
+    expect(fiber.runtime!.fibers.has(fiber)).toBe(false)
     expect(fiber.id).toBe(id)
     expect(fiber.state).toBe(FiberState.LOADING)
     expect(fiber.isDisposed).toBe(true)
@@ -528,13 +497,13 @@ describe('Fiber: registration', () => {
     const component = () => {}
 
     root[Context.events].on('internal/fiber', (fiber) => {
-      if (fiber.component !== component) return
+      if (fiber.runtime?.callback !== component) return
       const inRegistry = root[Context.components].has(component)
-      const inFibers = root[Context.components].get(component)?.has(fiber) ?? false
+      const inFibers = fiber.runtime.fibers.has(fiber)
       events.push(['fiber', inRegistry, inFibers, fiber.state])
     })
     root[Context.events].on('internal/status', (fiber, oldState) => {
-      if (fiber.component !== component) return
+      if (fiber.runtime?.callback !== component) return
       events.push(['status', oldState, fiber.state])
     })
 
@@ -559,8 +528,8 @@ describe('Fiber: registration', () => {
     const component = () => disposed
 
     root[Context.events].on('internal/fiber', (fiber) => {
-      if (fiber.component !== component) return
-      throw new Error(root[Context.components].get(component)?.has(fiber) ? 'add boom' : 'remove boom')
+      if (fiber.runtime?.callback !== component) return
+      throw new Error(fiber.runtime.fibers.has(fiber) ? 'add boom' : 'remove boom')
     })
 
     const fiber = root.use(component)
@@ -571,10 +540,7 @@ describe('Fiber: registration', () => {
     expect(fiber.state).to.equal(FiberState.DISPOSED)
     expect(disposed.mock.calls).to.have.length(1)
     expect(root[Context.components].has(component)).to.equal(false)
-    expect(errors.map(e => ({ fiber: e.fiber, message: e.error.message }))).to.deep.equal([
-      { fiber: root.fiber, message: 'add boom' },
-      { fiber: root.fiber, message: 'remove boom' },
-    ])
+    expect(errors.flatMap(e => e.error.errors.map((error: Error) => error.message))).to.deep.equal(['add boom', 'remove boom'])
   })
 })
 

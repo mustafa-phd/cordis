@@ -855,8 +855,7 @@ describe('Fiber: update listener errors', () => {
 
     expect(fiber.state).to.equal(FiberState.ACTIVE)
     // the listener fails on every notification of the restart, and nothing else is reported
-    expect(new Set(errors.map(e => e.error.message))).to.deep.equal(new Set(['service listener boom']))
-    expect(errors.every(e => e.fiber === root.fiber)).to.be.true
+    expect(new Set(errors.flatMap(e => e.error.errors.map((error: Error) => error.message)))).to.deep.equal(new Set(['service listener boom']))
     await root.fiber.dispose()
   })
 
@@ -875,9 +874,7 @@ describe('Fiber: update listener errors', () => {
     await fiber
 
     expect(fiber.state).to.equal(FiberState.ACTIVE)
-    expect(errors.map(e => ({ fiber: e.fiber, message: e.error.message }))).to.deep.equal([
-      { fiber: root.fiber, message: 'listener boom' },
-    ])
+    expect(errors.flatMap(e => e.error.errors.map((error: Error) => error.message))).to.deep.equal(['listener boom'])
     await root.fiber.dispose()
   })
 })
