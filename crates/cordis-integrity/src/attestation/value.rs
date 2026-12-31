@@ -295,6 +295,23 @@ impl<'de> DeserializeSeed<'de> for AttestationStrSeed<'_> {
 }
 
 #[derive(Clone, Copy)]
+struct SeqElementSeed<'a> {
+  inner: AttestationValueSeed<'a>,
+  charge_comma: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for SeqElementSeed<'_> {
+  type Value = AttestationValue;
+
+  fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    if self.charge_comma {
+      charge_budget(self.inner.budget, 1, self.inner.limits)?;
+    }
+    self.inner.deserialize(d)
+  }
+}
+
+#[derive(Clone, Copy)]
 struct AttestationSeqSeed<'a> {
   limits: &'a MapLimits,
   budget: &'a Cell<usize>,
@@ -319,12 +336,7 @@ impl<'de> Visitor<'de> for AttestationSeqSeed<'_> {
     }
     let mut out = Vec::with_capacity(seq.size_hint().map_or(0, |h| h.min(rem).min(64)));
     let elem_seed = AttestationValueSeed { limits: self.limits, budget: self.budget, depth: self.child_depth };
-    while let Some(item) = {
-      if !out.is_empty() {
-        charge_budget(self.budget, 1, self.limits)?;
-      }
-      seq.next_element_seed(elem_seed)?
-    } {
+    while let Some(item) = seq.next_element_seed(SeqElementSeed { inner: elem_seed, charge_comma: !out.is_empty() })? {
       out.push(item);
     }
     Ok(out)

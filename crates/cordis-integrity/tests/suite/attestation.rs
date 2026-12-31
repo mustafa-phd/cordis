@@ -1659,3 +1659,122 @@ fn attestation_streaming_bounds_reject_oversized_inputs_without_unbounded_alloca
   write_varint_u64(&mut pc_stmt, huge_len);
   assert!(decode_postcard::<InTotoStatement<AttestationValue>>(&pc_stmt).is_err());
 }
+
+#[test]
+fn attestation_array_byte_budget_matches_validation_at_exact_boundary() {
+  use cordis_integrity::{InTotoPredicate, MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES, decode_postcard, encode_postcard};
+
+  fn build_exact_map(target_bytes: usize, mut map: BTreeMap<String, AttestationValue>, pad_key: &str) -> BTreeMap<String, AttestationValue> {
+    let base_len = serde_json::to_string(&map).unwrap().len();
+    assert!(target_bytes >= base_len, "base map ({base_len} bytes) already exceeds target {target_bytes}");
+    let pad = "x".repeat(target_bytes - base_len);
+    match map.get_mut(pad_key).unwrap() {
+      AttestationValue::Array(items) => match items.last_mut().unwrap() {
+        AttestationValue::String(s) => s.push_str(&pad),
+        other => panic!("expected trailing String in array for {pad_key}, got {other:?}"),
+      },
+      AttestationValue::String(s) => s.push_str(&pad),
+      other => panic!("unexpected value for {pad_key}: {other:?}"),
+    }
+    assert_eq!(serde_json::to_string(&map).unwrap().len(), target_bytes);
+    map
+  }
+
+  fn boundary_maps(target_bytes: usize) -> Vec<BTreeMap<String, AttestationValue>> {
+    vec![
+      // Single-element array.
+      build_exact_map(target_bytes, BTreeMap::from([("a".to_owned(), AttestationValue::Array(vec![AttestationValue::String(String::new())]))]), "a"),
+      // Multi-element array.
+      build_exact_map(target_bytes, BTreeMap::from([("a".to_owned(), AttestationValue::Array(vec![AttestationValue::from("b"), AttestationValue::String(String::new())]))]), "a"),
+      // Multiple and nested non-empty arrays in the same map.
+      build_exact_map(
+        target_bytes,
+        BTreeMap::from([
+          ("a".to_owned(), AttestationValue::Array(vec![AttestationValue::Uint(1)])),
+          ("b".to_owned(), AttestationValue::Array(vec![AttestationValue::Array(vec![AttestationValue::Uint(2)]), AttestationValue::Array(vec![AttestationValue::Uint(3)])])),
+          ("c".to_owned(), AttestationValue::Array(vec![AttestationValue::String(String::new())])),
+        ]),
+        "c",
+      ),
+      // Empty array alongside a padded string.
+      build_exact_map(target_bytes, BTreeMap::from([("a".to_owned(), AttestationValue::Array(Vec::new())), ("b".to_owned(), AttestationValue::String(String::new()))]), "b"),
+    ]
+  }
+
+  // 1. SLSA externalParameters and internalParameters at exact MAX_SLSA_PARAMETERS_BYTES.
+  let base_prov = sample_slsa_statement(b"slsa-array-budget-boundary").predicate;
+  for map in boundary_maps(MAX_SLSA_PARAMETERS_BYTES) {
+    let mut ext_prov = base_prov.clone();
+    ext_prov.build_definition.external_parameters = map.clone();
+    ext_prov.build_definition.internal_parameters = None;
+    ext_prov.validate().unwrap();
+    let json = serde_json::to_string(&ext_prov).unwrap();
+    assert_eq!(serde_json::from_str::<SlsaProvenanceV1>(&json).unwrap(), ext_prov);
+    let pc = encode_postcard(&ext_prov).unwrap();
+    assert_eq!(decode_postcard::<SlsaProvenanceV1>(&pc).unwrap(), ext_prov);
+
+    let mut int_prov = base_prov.clone();
+    int_prov.build_definition.external_parameters = BTreeMap::new();
+    int_prov.build_definition.internal_parameters = Some(map);
+    int_prov.validate().unwrap();
+    let json = serde_json::to_string(&int_prov).unwrap();
+    assert_eq!(serde_json::from_str::<SlsaProvenanceV1>(&json).unwrap(), int_prov);
+    let pc = encode_postcard(&int_prov).unwrap();
+    assert_eq!(decode_postcard::<SlsaProvenanceV1>(&pc).unwrap(), int_prov);
+  }
+
+  // SLSA parameters 1 byte over MAX_SLSA_PARAMETERS_BYTES must still be rejected.
+  for over_map in boundary_maps(MAX_SLSA_PARAMETERS_BYTES + 1) {
+    let mut ext_prov = base_prov.clone();
+    ext_prov.build_definition.external_parameters = over_map.clone();
+    ext_prov.build_definition.internal_parameters = None;
+    assert!(matches!(ext_prov.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA externalParameters bytes", .. })));
+    let json = serde_json::to_string(&ext_prov).unwrap();
+    assert!(serde_json::from_str::<SlsaProvenanceV1>(&json).is_err());
+    let pc = encode_postcard(&ext_prov).unwrap();
+    assert!(decode_postcard::<SlsaProvenanceV1>(&pc).is_err());
+
+    let mut int_prov = base_prov.clone();
+    int_prov.build_definition.external_parameters = BTreeMap::new();
+    int_prov.build_definition.internal_parameters = Some(over_map);
+    assert!(matches!(int_prov.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA internalParameters bytes", .. })));
+    let json = serde_json::to_string(&int_prov).unwrap();
+    assert!(serde_json::from_str::<SlsaProvenanceV1>(&json).is_err());
+    let pc = encode_postcard(&int_prov).unwrap();
+    assert!(decode_postcard::<SlsaProvenanceV1>(&pc).is_err());
+  }
+
+  // 2. in-toto ResourceDescriptor::annotations at exact MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES.
+  for map in boundary_maps(MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES) {
+    let rd = ResourceDescriptor { uri: Some("https://example.com/artifact".to_owned()), annotations: Some(map), ..ResourceDescriptor::default() };
+    rd.validate_descriptor().unwrap();
+    let json = serde_json::to_string(&rd).unwrap();
+    assert_eq!(serde_json::from_str::<ResourceDescriptor>(&json).unwrap(), rd);
+    let pc = encode_postcard(&rd).unwrap();
+    assert_eq!(decode_postcard::<ResourceDescriptor>(&pc).unwrap(), rd);
+  }
+
+  // in-toto annotations 1 byte over MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES must still be rejected.
+  for over_map in boundary_maps(MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES + 1) {
+    let rd = ResourceDescriptor { uri: Some("https://example.com/artifact".to_owned()), annotations: Some(over_map), ..ResourceDescriptor::default() };
+    assert!(matches!(rd.validate_descriptor(), Err(IntegrityError::LimitExceeded { kind: "in-toto descriptor annotations bytes", .. })));
+    let json = serde_json::to_string(&rd).unwrap();
+    assert!(serde_json::from_str::<ResourceDescriptor>(&json).is_err());
+    let pc = encode_postcard(&rd).unwrap();
+    assert!(decode_postcard::<ResourceDescriptor>(&pc).is_err());
+  }
+
+  // 3. Standalone AttestationValue::Array at exact MAX_SLSA_PARAMETERS_BYTES and +1 byte over.
+  // JSON `["x..."]` has 4 bytes of framing (`[`, `"`, `"`, `]`).
+  let exact_arr = AttestationValue::Array(vec![AttestationValue::String("x".repeat(MAX_SLSA_PARAMETERS_BYTES - 4))]);
+  let exact_arr_json = serde_json::to_string(&exact_arr).unwrap();
+  assert_eq!(exact_arr_json.len(), MAX_SLSA_PARAMETERS_BYTES);
+  assert_eq!(serde_json::from_str::<AttestationValue>(&exact_arr_json).unwrap(), exact_arr);
+  assert_eq!(decode_postcard::<AttestationValue>(&encode_postcard(&exact_arr).unwrap()).unwrap(), exact_arr);
+
+  let over_arr = AttestationValue::Array(vec![AttestationValue::String("x".repeat(MAX_SLSA_PARAMETERS_BYTES - 3))]);
+  let over_arr_json = serde_json::to_string(&over_arr).unwrap();
+  assert_eq!(over_arr_json.len(), MAX_SLSA_PARAMETERS_BYTES + 1);
+  assert!(serde_json::from_str::<AttestationValue>(&over_arr_json).is_err());
+  assert!(decode_postcard::<AttestationValue>(&encode_postcard(&over_arr).unwrap()).is_err());
+}
