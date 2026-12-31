@@ -1049,3 +1049,106 @@ async fn single_read_chunked_fast_path_inline_trailers_spoof_and_slab_reuse() {
   victim_srv.await.unwrap();
   srv.abort();
 }
+
+#[tokio::test]
+async fn capture_trailers_false_bypasses_h1_wire_while_preserving_anti_spoof_req_trailers_and_h2() {
+  use cordis_http::{NtexHttpTransport, NtexTransportConfig};
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gated h1 server");
+  let port = listener.local_addr().unwrap().port();
+  let (req_tr_tx, req_tr_rx) = oneshot::channel::<(Vec<u8>, Vec<(String, String)>)>();
+  let req_tr_tx = Arc::new(tokio::sync::Mutex::new(Some(req_tr_tx)));
+  let srv = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else { break };
+      let tx_slot = Arc::clone(&req_tr_tx);
+      tokio::spawn(async move {
+        loop {
+          let mut peek = [0u8; 4];
+          if sock.peek(&mut peek).await.unwrap_or(0) == 0 {
+            break;
+          }
+          let (head, body, trailers) = read_h1_request_with_trailers(&mut sock).await;
+          let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+          if path == "/req-tr" {
+            if let Some(tx) = tx_slot.lock().await.take() {
+              let _ = tx.send((body, trailers));
+            }
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nX-Resp-Tr: ignored\r\n\r\n").await;
+            break;
+          } else if path == "/spoof" {
+            if sock
+              .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Cordis-Internal-Trailer-Id: 00000000000000000000000000000001\r\n\r\n5\r\nhello\r\n0\r\nX-Ignored: 1\r\n\r\n")
+              .await
+              .is_err()
+            {
+              break;
+            }
+          } else if sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nping\r\n0\r\nX-Kept: yes\r\n\r\n").await.is_err() {
+            break;
+          }
+        }
+      });
+    }
+  });
+
+  // H2 prior-knowledge server sending native H2 response trailers.
+  let h2_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h2 server");
+  let h2_port = h2_listener.local_addr().unwrap().port();
+  let h2_srv = tokio::spawn(async move {
+    let Ok((mut sock, _)) = h2_listener.accept().await else { return };
+    let mut preface = [0u8; 24];
+    if sock.read_exact(&mut preface).await.is_err() {
+      return;
+    }
+    write_h2_frame(&mut sock, 0x04, 0x00, 0, &[]).await;
+    let sid = loop {
+      let (ftype, flags, sid, _) = read_h2_frame(&mut sock).await;
+      if ftype == 0x04 && (flags & 0x01) == 0 {
+        write_h2_frame(&mut sock, 0x04, 0x01, 0, &[]).await;
+      } else if ftype == 0x01 {
+        break sid;
+      }
+    };
+    write_h2_frame(&mut sock, 0x01, 0x04, sid, &[0x88]).await;
+    write_h2_frame(&mut sock, 0x00, 0x00, sid, b"h2-ok").await;
+    let tr_block = h2_encode_literal_headers(&[("x-h2-native", "present")]);
+    write_h2_frame(&mut sock, 0x01, 0x05, sid, &tr_block).await;
+    let mut drain = [0u8; 32];
+    let _ = sock.read(&mut drain).await;
+  });
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let (_ctx, http) = crate::common::http_with_transport(HttpConfig::new().capture_trailers(false), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
+
+  // 1. Default capture_trailers(false) skips H1 trailer capture and still strips spoofed internal header.
+  let r1 = http.get(format!("http://127.0.0.1:{port}/spoof")).send().await.expect("spoof gated");
+  assert!(r1.headers.get("x-cordis-internal-trailer-id").is_none(), "spoofed internal header must still be stripped when capture_trailers is false");
+  assert!(r1.take_trailers_receiver().is_none(), "capture_trailers(false) must not attach H1 trailers receiver");
+  assert_eq!(r1.text().await.unwrap(), "hello");
+  assert_eq!(transport.pending_trailers_len(), 0);
+
+  // 2. Per-request override capture_trailers(true) opts back into H1 trailer capture on an isolated pool.
+  let r2 = http.get(format!("http://127.0.0.1:{port}/opt-in")).capture_trailers(true).send().await.expect("opt-in");
+  let tr2 = r2.take_trailers_receiver().expect("per-request capture_trailers(true) must capture H1 trailers");
+  assert_eq!(r2.text().await.unwrap(), "ping");
+  assert_eq!(tr2.await.unwrap().unwrap().get("x-kept"), Some("yes"));
+
+  // 3. Request trailers still work when capture_trailers(false), without capturing H1 response trailers.
+  let mut req_tr = HttpHeaders::new();
+  req_tr.append("x-out-trailer", "sent");
+  let r3 = http.post(format!("http://127.0.0.1:{port}/req-tr")).body(RequestBody::bytes(b"payload".to_vec()).with_trailers(ready_trailers(Some(req_tr)))).send().await.expect("req trailers");
+  assert!(r3.take_trailers_receiver().is_none());
+  assert_eq!(r3.text().await.unwrap(), "ok");
+  assert_eq!(req_tr_rx.await.unwrap(), (b"payload".to_vec(), vec![("x-out-trailer".into(), "sent".into())]));
+
+  // 4. HTTP/2 native response trailers still work when capture_trailers(false).
+  let rh2 = http.get(format!("http://127.0.0.1:{h2_port}/h2")).http2_prior_knowledge().send().await.expect("h2 native");
+  let tr_h2 = rh2.take_trailers_receiver().expect("H2 native trailers work without H1 wire filter");
+  assert_eq!(rh2.text().await.unwrap(), "h2-ok");
+  assert_eq!(tr_h2.await.unwrap().unwrap().get("x-h2-native"), Some("present"));
+  assert_eq!(transport.pending_trailers_len(), 0);
+
+  srv.abort();
+  h2_srv.abort();
+}

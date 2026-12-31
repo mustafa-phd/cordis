@@ -36,6 +36,7 @@ pub(super) struct PoolKeyBase {
   pub(super) tls_digest: Option<[u8; 32]>,
   pub(super) http_version: HttpVersionPolicy,
   pub(super) no_keep_alive: bool,
+  pub(super) capture_trailers: bool,
   pub(super) idle_secs: u16,
   pub(super) max_idle_per_host: usize,
   pub(super) block_private_ips: bool,
@@ -305,7 +306,8 @@ impl WorkerEnv {
   }
 }
 fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>) -> Client {
-  let PoolKeyBase { http_version, no_keep_alive: no_ka, idle_secs, max_idle_per_host, block_private_ips: bp, allow_loopback: lb, connect_timeout: connect_to, tcp_opts, .. } = key.base;
+  let PoolKeyBase { http_version, no_keep_alive: no_ka, capture_trailers, idle_secs, max_idle_per_host, block_private_ips: bp, allow_loopback: lb, connect_timeout: connect_to, tcp_opts, .. } =
+    key.base;
   let lt = (bp && !no_ka && !env.pin_ttl.is_zero()).then(|| env.pin_ttl.as_secs().clamp(1, u16::MAX as u64) as u16);
   let cfg = |a, b| {
     let ka = if no_ka { 0 } else { lt.map_or(idle_secs, |l| idle_secs.min(l)) };
@@ -316,7 +318,7 @@ fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef
     SharedCfg::new(if no_ka { a } else { b }).add(c).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build()
   };
   let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa: Option<&[SocketAddr]>| ProxyBase::new(p.host.clone(), pa.map(Arc::from), bp, ph, tls, tcp_opts);
-  let trailers = (env.trailer_registry.clone(), req_trailers);
+  let trailers = (env.trailer_registry.clone(), req_trailers, capture_trailers);
   match (key.unix_socket, key.target, &init.proxy) {
     #[cfg(unix)]
     (Some(uds_path), _, _) => build_ntex_client(UnixSocketConnector { path: uds_path.to_owned() }, tls, cfg("cordis-http-uds-noka", "cordis-http-uds"), connect_to, true, http_version, trailers),

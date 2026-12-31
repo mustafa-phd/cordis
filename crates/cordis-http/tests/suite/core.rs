@@ -1880,6 +1880,7 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
       local_address: None,
       tcp_nodelay: None,
       tcp_keepalive: None,
+      capture_trailers: None,
       dns_resolver: None,
     }
   );

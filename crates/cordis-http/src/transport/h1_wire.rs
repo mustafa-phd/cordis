@@ -85,21 +85,30 @@ pub(super) enum HeadParseError {
   Framing(FramingError),
 }
 
+#[inline]
+pub(super) fn has_bare_lf(bytes: &[u8]) -> bool {
+  memchr::memchr_iter(b'\n', bytes).any(|i| i == 0 || bytes[i - 1] != b'\r')
+}
+
 pub(super) struct ParsedRequestHead {
   pub(super) head_len: usize,
+  pub(super) is_head: bool,
   pub(super) framing: H1Framing,
 }
 
 pub(super) struct ParsedResponseHead<'a> {
   pub(super) head_len: usize,
+  pub(super) is_http11: bool,
   pub(super) code: u16,
   pub(super) reason: &'a [u8],
+  pub(super) framing: H1Framing,
+  pub(super) has_detected_header: bool,
 }
 
-fn scan_headers_framing(buf: &[u8], start: usize, max_headers: usize, forbid_body: bool, check_te: bool) -> Result<Status<(usize, H1Framing)>, HeadParseError> {
+fn scan_headers_framing(buf: &[u8], start: usize, max_headers: usize, forbid_body: bool, check_te: bool, detect_header: Option<&[u8]>) -> Result<Status<(usize, H1Framing, bool)>, HeadParseError> {
   let mut batch = [MaybeUninit::<httparse::Header>::uninit(); HEADER_BATCH_SIZE];
   let (mut pos, mut count) = (start, 0usize);
-  let (mut content_length, mut chunked) = (None::<u64>, false);
+  let (mut content_length, mut chunked, mut has_detected) = (None::<u64>, false, false);
   loop {
     let slice = &buf[pos..];
     let parsed = httparse::parse_headers(slice, &mut batch).map_err(|_| HeadParseError::Syntax)?;
@@ -120,36 +129,52 @@ fn scan_headers_framing(buf: &[u8], start: usize, max_headers: usize, forbid_bod
           ensure!(content_length.is_none(), HeadParseError::Framing(FramingError::ConflictingTransferEncoding));
           chunked = true;
         }
+      } else if let Some(needle) = detect_header
+        && !has_detected
+        && name.eq_ignore_ascii_case(needle)
+      {
+        has_detected = true;
       }
     }
     pos += parsed.consumed;
     match parsed.status {
-      HeadersStatus::Complete => return Ok(Status::Complete((pos, H1Framing { content_length, chunked }))),
+      HeadersStatus::Complete => return Ok(Status::Complete((pos, H1Framing { content_length, chunked }, has_detected))),
       HeadersStatus::Partial => return Ok(Status::Partial),
       HeadersStatus::Full => {}
     }
   }
 }
 
+#[inline]
 pub(super) fn parse_h1_request_head(buf: &[u8], max_headers: usize) -> Result<Status<ParsedRequestHead>, HeadParseError> {
   let mut req = httparse::Request::default();
   let Status::Complete(start) = req.parse(buf).map_err(|_| HeadParseError::Syntax)? else {
     return Ok(Status::Partial);
   };
-  match scan_headers_framing(buf, start, max_headers, false, true)? {
-    Status::Complete((head_len, framing)) => Ok(Status::Complete(ParsedRequestHead { head_len, framing })),
+  let is_head = buf[req.method.start..req.method.end].eq_ignore_ascii_case(b"HEAD");
+  match scan_headers_framing(buf, start, max_headers, false, true, None)? {
+    Status::Complete((head_len, framing, _)) => {
+      ensure!(head_len >= 4 && &buf[head_len - 4..head_len] == b"\r\n\r\n" && !has_bare_lf(&buf[..head_len - 4]), HeadParseError::Syntax);
+      Ok(Status::Complete(ParsedRequestHead { head_len, is_head, framing }))
+    }
     Status::Partial => Ok(Status::Partial),
   }
 }
 
-pub(super) fn parse_h1_response_head<'a>(buf: &'a [u8], max_headers: usize, forbid_body_on_2xx: bool, check_te: bool) -> Result<Status<ParsedResponseHead<'a>>, HeadParseError> {
+#[inline]
+pub(super) fn parse_h1_response_head<'a>(
+  buf: &'a [u8], max_headers: usize, forbid_body_on_2xx: bool, check_te: bool, detect_header: Option<&[u8]>,
+) -> Result<Status<ParsedResponseHead<'a>>, HeadParseError> {
   let mut resp = httparse::Response::default();
   let Status::Complete(start) = resp.parse(buf).map_err(|_| HeadParseError::Syntax)? else {
     return Ok(Status::Partial);
   };
   let forbid_body = forbid_body_on_2xx && (200..=299).contains(&resp.code);
-  match scan_headers_framing(buf, start, max_headers, forbid_body, check_te)? {
-    Status::Complete((head_len, _)) => Ok(Status::Complete(ParsedResponseHead { head_len, code: resp.code, reason: &buf[resp.reason.start..resp.reason.end] })),
+  match scan_headers_framing(buf, start, max_headers, forbid_body, check_te, detect_header)? {
+    Status::Complete((head_len, framing, has_detected_header)) => {
+      ensure!(head_len >= 4 && &buf[head_len - 4..head_len] == b"\r\n\r\n" && !has_bare_lf(&buf[..head_len - 4]), HeadParseError::Syntax);
+      Ok(Status::Complete(ParsedResponseHead { head_len, is_http11: resp.version == 1, code: resp.code, reason: &buf[resp.reason.start..resp.reason.end], framing, has_detected_header }))
+    }
     Status::Partial => Ok(Status::Partial),
   }
 }

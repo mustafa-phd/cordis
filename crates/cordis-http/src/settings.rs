@@ -133,6 +133,8 @@ pub struct HttpConfig {
   pub tcp_nodelay: Option<bool>,
   #[serde(default)]
   pub tcp_keepalive: Option<TcpKeepaliveConfig>,
+  #[serde(default)]
+  pub capture_trailers: Option<bool>,
   #[serde(skip)]
   pub dns_resolver: Option<SharedDnsResolver>,
 }
@@ -156,7 +158,7 @@ macro_rules! for_copy_cfg_fields {
   ($m:ident) => {
     $m!(
       timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, pool_idle_timeout,
-      pool_max_idle_per_host, block_private_ips, allow_loopback, https_only, http_version, local_address, tcp_nodelay, tcp_keepalive
+      pool_max_idle_per_host, block_private_ips, allow_loopback, https_only, http_version, local_address, tcp_nodelay, tcp_keepalive, capture_trailers
     )
   };
 }
@@ -174,14 +176,15 @@ impl HttpConfig {
     max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize,
     keep_alive: bool, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, tls: HttpTlsConfig,
     proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy,
-    local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig,
+    local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool,
   );
   header_patch_builders!(headers);
   effective_getters!(
     def: [
       effective_keep_alive => keep_alive: bool = true, effective_pool_max_idle_per_host => pool_max_idle_per_host: usize = DEFAULT_POOL_MAX_IDLE_PER_HOST,
       effective_auto_decompress => auto_decompress: bool = true, effective_https_only => https_only: bool = false,
-      effective_http_version => http_version: HttpVersionPolicy = HttpVersionPolicy::Auto
+      effective_http_version => http_version: HttpVersionPolicy = HttpVersionPolicy::Auto,
+      effective_capture_trailers => capture_trailers: bool = true
     ];
     nz: [effective_max_body_bytes => max_body_bytes = DEFAULT_MAX_BODY_BYTES, effective_max_decompression_ratio => max_decompression_ratio = DEFAULT_MAX_DECOMPRESSION_RATIO];
     alias: [with_tls => tls: HttpTlsConfig, with_proxy => proxy: ProxyConfig]
@@ -281,7 +284,7 @@ impl RequestConfig {
       timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize,
       auto_decompress: bool, max_decompression_ratio: usize, pool_idle_timeout: u64, pool_max_idle_per_host: usize,
       retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig, http_version: HttpVersionPolicy,
-      local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig
+      local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool
     ];
     own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook];
     dual: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool];
