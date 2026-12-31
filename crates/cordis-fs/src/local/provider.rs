@@ -479,6 +479,6 @@ impl FsProvider for LocalFs {
   ) -> Option<BoxStream<'static, FsResult<WalkEntry>>> {
     let ctx = self.effective_ctx(ctx);
     let state = LocalWalkState::new(root.clone(), ctx.primary_root().map(PathBuf::from), Arc::clone(&self.roots), opts, exclude, matcher, policy);
-    Some(batched_stream(state, VecDeque::new(), root, walk_next_batch))
+    Some(batched_stream(state, VecDeque::new(), root, |s, _| Ok(walk_next_batch(s))))
   }
 }

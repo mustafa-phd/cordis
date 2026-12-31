@@ -337,13 +337,13 @@ impl RootCacheInner {
     Some(slot.dir)
   }
 
-  fn replace_slot(&mut self, idx: usize, new_dir: Arc<ConfinedDir>) -> Arc<ConfinedDir> {
+  fn replace_slot(&mut self, idx: usize, new_dir: &Arc<ConfinedDir>) -> Arc<ConfinedDir> {
     let old_dir = {
       let slot = self.slots[idx].as_mut().expect("slot is live");
-      std::mem::replace(&mut slot.dir, Arc::clone(&new_dir))
+      std::mem::replace(&mut slot.dir, Arc::clone(new_dir))
     };
     self.unindex_dir_paths(idx, &old_dir);
-    self.index_dir_paths(idx, &new_dir);
+    self.index_dir_paths(idx, new_dir);
     old_dir
   }
 }
@@ -421,7 +421,7 @@ impl RootCache {
               detach.push(dir);
               Arc::clone(existing_dir)
             } else {
-              let prev = inner.replace_slot(idx, Arc::clone(&dir));
+              let prev = inner.replace_slot(idx, &dir);
               if !Arc::ptr_eq(&prev, &dir) {
                 detach.push(prev);
               }

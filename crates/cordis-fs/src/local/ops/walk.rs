@@ -458,7 +458,7 @@ impl LocalWalkState {
     Self { driver, backend }
   }
 }
-pub(in crate::local) fn walk_next_batch(mut state: LocalWalkState, _url: &Url) -> FsResult<(VecDeque<FsResult<WalkEntry>>, Option<LocalWalkState>)> {
+pub(in crate::local) fn walk_next_batch(mut state: LocalWalkState) -> (VecDeque<FsResult<WalkEntry>>, Option<LocalWalkState>) {
   let mut batch = VecDeque::with_capacity(WALK_BATCH.min(1024));
   while batch.len() < WALK_BATCH && !state.driver.is_done() {
     match state.driver.next_entry_sync(&mut state.backend).transpose() {
@@ -466,11 +466,11 @@ pub(in crate::local) fn walk_next_batch(mut state: LocalWalkState, _url: &Url) -
       Some(Err(err)) => {
         batch.push_back(Err(err));
         if state.driver.is_done() {
-          return Ok((batch, None));
+          return (batch, None);
         }
       }
-      None => return Ok((batch, None)),
+      None => return (batch, None),
     }
   }
-  Ok((batch, (!state.driver.is_done()).then_some(state)))
+  (batch, (!state.driver.is_done()).then_some(state))
 }

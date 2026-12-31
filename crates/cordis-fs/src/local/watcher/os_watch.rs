@@ -79,13 +79,12 @@ const MAX_PENDING_RENAMES: usize = 64;
 
 #[cfg(target_os = "linux")]
 fn run_linux_inotify_reader(
-  fd: Arc<OwnedFd>, wake_fd: Arc<OwnedFd>, wd_to_path: Arc<RwLock<WdMap>>, tx: mpsc::SyncSender<HubMsg>, overflow_flag: Arc<AtomicBool>, overflow_state: Arc<Mutex<OverflowState>>,
-  shutdown: Arc<AtomicBool>,
+  fd: &OwnedFd, wake_fd: &OwnedFd, wd_to_path: &RwLock<WdMap>, tx: &mpsc::SyncSender<HubMsg>, overflow_flag: &AtomicBool, overflow_state: &Mutex<OverflowState>, shutdown: &AtomicBool,
 ) {
   let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
   let mut pending_renames: VecDeque<(u32, PathBuf)> = VecDeque::new();
   'outer: while !shutdown.load(Ordering::Acquire) {
-    let mut reader = inotify::Reader::new(&*fd, &mut buf);
+    let mut reader = inotify::Reader::new(fd, &mut buf);
     loop {
       if shutdown.load(Ordering::Acquire) {
         break 'outer;
@@ -96,7 +95,7 @@ fn run_linux_inotify_reader(
         Err(Errno::AGAIN) => break,
         Err(e) => {
           if !shutdown.load(Ordering::Acquire) {
-            send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, Err(errno_to_notify(e, None)));
+            send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Err(errno_to_notify(e, None)));
           }
           break 'outer;
         }
@@ -106,7 +105,7 @@ fn run_linux_inotify_reader(
       }
       let flags = ev.events();
       if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
-        send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
+        send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
         continue;
       }
       if flags.contains(ReadFlags::IGNORED) {
@@ -117,7 +116,7 @@ fn run_linux_inotify_reader(
         continue;
       }
       let mut path = {
-        let Some(base) = read(&wd_to_path).get(&ev.wd()).cloned() else { continue };
+        let Some(base) = read(wd_to_path).get(&ev.wd()).cloned() else { continue };
         Some(match ev.file_name() {
           Some(name) => {
             let name_bytes = name.to_bytes();
@@ -130,7 +129,7 @@ fn run_linux_inotify_reader(
         })
       };
       let is_dir = flags.contains(ReadFlags::ISDIR);
-      let emit = |event: Event| send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, Ok(event));
+      let emit = |event: Event| send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Ok(event));
       let mut take_path = |more: bool| if more { path.as_ref().cloned() } else { path.take() };
       if rem.contains(ReadFlags::MOVED_FROM) {
         rem.remove(ReadFlags::MOVED_FROM | ReadFlags::MOVED_TO);
@@ -201,7 +200,7 @@ fn run_linux_inotify_reader(
       break;
     }
     loop {
-      let mut fds = [PollFd::new(&*fd, PollFlags::IN), PollFd::new(&*wake_fd, PollFlags::IN)];
+      let mut fds = [PollFd::new(fd, PollFlags::IN), PollFd::new(wake_fd, PollFlags::IN)];
       match poll(&mut fds, None) {
         Ok(_) => {
           if fds[1].revents().contains(PollFlags::IN) || shutdown.load(Ordering::Acquire) {
@@ -216,7 +215,7 @@ fn run_linux_inotify_reader(
         }
         Err(e) => {
           if !shutdown.load(Ordering::Acquire) {
-            send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, Err(errno_to_notify(e, None)));
+            send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Err(errno_to_notify(e, None)));
           }
           break 'outer;
         }
@@ -318,7 +317,10 @@ impl OsWatchTable {
       let wake_fd = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).map_err(|e| errno_to_notify(e, None))?);
       let wd_to_path = Arc::new(RwLock::new(FastHashMap::default()));
       let (r_fd, r_wake, r_map, r_sh) = (Arc::clone(&fd), Arc::clone(&wake_fd), Arc::clone(&wd_to_path), Arc::clone(&shutdown));
-      std::thread::Builder::new().name("cordis-fs-inotify".into()).spawn(move || run_linux_inotify_reader(r_fd, r_wake, r_map, tx, overflow_flag, overflow_state, r_sh)).map_err(notify::Error::io)?;
+      std::thread::Builder::new()
+        .name("cordis-fs-inotify".into())
+        .spawn(move || run_linux_inotify_reader(&r_fd, &r_wake, &r_map, &tx, &overflow_flag, &overflow_state, &r_sh))
+        .map_err(notify::Error::io)?;
       Ok(Self {
         fd,
         wake_fd,
@@ -374,18 +376,18 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
-  fn register_watch_linux(&mut self, path: PathBuf) -> Result<(i32, Option<Arc<Path>>), Errno> {
-    let wd = self.add_watch_linux(&path, self.os_dirs.get(&path).copied())?;
-    let old_wd = self.os_dirs.insert(path.clone(), wd);
+  fn register_watch_linux(&mut self, path: &Path) -> Result<(i32, Option<Arc<Path>>), Errno> {
+    let wd = self.add_watch_linux(path, self.os_dirs.get(path).copied())?;
+    let old_wd = self.os_dirs.insert(path.to_path_buf(), wd);
     let mut map = write(&self.wd_to_path);
     if let Some(prev_wd) = old_wd
       && prev_wd != wd
-      && map.get(&prev_wd).is_some_and(|cur| cur.as_ref() == path.as_path())
+      && map.get(&prev_wd).is_some_and(|cur| cur.as_ref() == path)
     {
       map.remove(&prev_wd);
       let _ = inotify::remove_watch(&*self.fd, prev_wd);
     }
-    let prev_path = map.insert(wd, Arc::from(path.as_path()));
+    let prev_path = map.insert(wd, Arc::from(path));
     Ok((wd, prev_path))
   }
 
@@ -419,7 +421,7 @@ impl OsWatchTable {
           continue;
         }
         if !self.os_dirs.contains_key(&dir) {
-          match self.register_watch_linux(dir.clone()) {
+          match self.register_watch_linux(&dir) {
             Ok(_) => {}
             Err(Errno::NOSPC) => {
               let drop_prefix = self.trie.recursive_root_for(&dir).unwrap_or_else(|| dir.clone());
@@ -506,7 +508,7 @@ impl OsWatchTable {
     if self.os_dirs.contains_key(path) {
       return Ok(());
     }
-    self.register_watch_linux(path.to_path_buf()).map(|_| ()).map_err(|e| errno_to_notify(e, Some(path)))
+    self.register_watch_linux(path).map(|_| ()).map_err(|e| errno_to_notify(e, Some(path)))
   }
 
   #[cfg(target_os = "linux")]
@@ -530,9 +532,8 @@ impl OsWatchTable {
       if e.kind() == std::io::ErrorKind::NotFound { notify::Error::new(notify::ErrorKind::PathNotFound).add_path(root.to_path_buf()) } else { notify::Error::io(e).add_path(root.to_path_buf()) }
     })?;
     if !self.os_dirs.contains_key(root) {
-      let pb = root.to_path_buf();
-      let (wd, prev) = self.register_watch_linux(pb.clone()).map_err(|e| errno_to_notify(e, Some(root)))?;
-      added.push((pb, wd, prev));
+      let (wd, prev) = self.register_watch_linux(root).map_err(|e| errno_to_notify(e, Some(root)))?;
+      added.push((root.to_path_buf(), wd, prev));
     }
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     let mut seeded: Vec<bool> = Vec::new();
@@ -546,7 +547,7 @@ impl OsWatchTable {
         let child = dir.join(entry.file_name());
         let was_watched = self.os_dirs.contains_key(&child);
         if !was_watched {
-          match self.register_watch_linux(child.clone()) {
+          match self.register_watch_linux(&child) {
             Ok((wd, prev)) => added.push((child.clone(), wd, prev)),
             Err(Errno::NOSPC) => {
               self.rollback_linux_added(added);
@@ -568,7 +569,7 @@ impl OsWatchTable {
             seeded[idx] = true;
             let p = self.pending_watch[idx].clone();
             if !self.os_dirs.contains_key(&p) {
-              match self.register_watch_linux(p.clone()) {
+              match self.register_watch_linux(&p) {
                 Ok((wd, prev)) => added.push((p.clone(), wd, prev)),
                 Err(Errno::NOSPC) => {
                   self.rollback_linux_added(added);
