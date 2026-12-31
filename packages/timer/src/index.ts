@@ -1,7 +1,7 @@
-import { Context, Service } from 'cordis'
+import { Service } from 'cordis'
 
 declare module 'cordis' {
-  interface Context extends Pick<TimerService, 'interval' | 'timeout' | 'throttle' | 'debounce' | 'setTimeout' | 'setInterval'> {
+  interface Services {
     /**
      * Scoped timer service providing timeout, interval, throttle and debounce helpers.
      * @rename std.timer
@@ -18,15 +18,11 @@ export type Scheduled<F extends (...args: any[]) => any> =
  * Service managing context-scoped timers that automatically clear when the calling fiber is disposed.
  * @instance timer
  */
-export class TimerService extends Service {
-  /** Component constructor of the `std:timer` service. */
-  constructor(ctx: Context) {
-    super(ctx, 'std:timer')
-    ctx[Context.services].mixin('std:timer', ['timeout', 'interval', 'throttle', 'debounce', 'setTimeout', 'setInterval'])
-  }
-
+export class TimerService extends Service.define({
+  provide: 'std:timer',
+}) {
   /**
-   * @deprecated use `ctx.timeout()` instead
+   * @deprecated use `ctx.std.timer.timeout()` instead
    * @hidden
    */
   setTimeout(callback: () => void, delay: number) {
@@ -34,7 +30,7 @@ export class TimerService extends Service {
   }
 
   /**
-   * @deprecated use `ctx.interval()` instead
+   * @deprecated use `ctx.std.timer.interval()` instead
    * @hidden
    */
   setInterval(callback: () => void, delay: number) {
@@ -55,7 +51,7 @@ export class TimerService extends Service {
           callback()
         }, delay)
         return () => clearTimeout(timer)
-      }, 'ctx.timeout()')
+      }, 'ctx.std.timer.timeout()')
       return dispose
     } else {
       const { promise, resolve, reject } = Promise.withResolvers<void>()
@@ -65,7 +61,7 @@ export class TimerService extends Service {
           clearTimeout(timer)
           reject(new Error('Context has been disposed'))
         }
-      }, 'ctx.timeout()')
+      }, 'ctx.std.timer.timeout()')
       return promise.finally(dispose)
     }
   }
@@ -81,7 +77,7 @@ export class TimerService extends Service {
       return this.ctx.effect(() => {
         const timer = setInterval(callback, delay)
         return () => clearInterval(timer)
-      }, 'ctx.interval()')
+      }, 'ctx.std.timer.interval()')
     } else {
       let done: { kind: 'return'; value: any } | { kind: 'throw'; reason: any } | undefined
       const nextTasks: PromiseWithResolvers<IteratorResult<void>>[] = []
@@ -95,7 +91,7 @@ export class TimerService extends Service {
           done = { kind: 'throw', reason: new Error('Context has been disposed') }
           for (const task of nextTasks.splice(0)) task.reject(done.reason)
         }
-      }, 'ctx.interval()')
+      }, 'ctx.std.timer.interval()')
       return {
         next: () => {
           if (!done) {
@@ -155,7 +151,7 @@ export class TimerService extends Service {
       lastCall = performance.now()
       callback(...args)
     }
-    return this._schedule('ctx.throttle()', (args) => {
+    return this._schedule('ctx.std.timer.throttle()', (args) => {
       const now = performance.now()
       const remaining = delay - now + lastCall
       if (remaining <= 0) {
@@ -171,7 +167,7 @@ export class TimerService extends Service {
    * @expandType Scheduled
    */
   debounce<F extends (...args: any[]) => any>(callback: F, delay: number): Scheduled<F> {
-    return this._schedule('ctx.debounce()', (args) => {
+    return this._schedule('ctx.std.timer.debounce()', (args) => {
       return setTimeout(callback, delay, ...args)
     })
   }

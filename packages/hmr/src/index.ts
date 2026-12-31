@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import z from 'schemastery'
 
 declare module 'cordis' {
-  interface Context {
+  interface Services {
     /**
      * Hot module replacement service for reloading modified component modules in place.
      * @rename std.hmr
@@ -67,6 +67,12 @@ interface StaleComponent {
   component: Component
   /** the closure of the component in the old module graph */
   modules: Set<string>
+}
+
+class ComponentError extends Error {
+  constructor(path: string, cause: unknown) {
+    super(`failed to resolve component at ${path}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause })
+  }
 }
 
 /** A change found in stage 1 that cannot be applied in place, reported in `skipped`. */
@@ -152,18 +158,31 @@ function canonical(path: string) {
   }
 }
 
-/** Service that watches module files and reconciles changed Cordis components in place through transactional module-cache updates. */
-class Hmr extends Service {
-  /** Services required by `Hmr`. */
-  static inject = ['std:fs']
+const schema: z<{ watch?: Partial<Hmr.WatchConfig> }, Hmr.Config> = z.object({
+  watch: z.object({
+    enabled: z.boolean().default(false).description('Reload on file changes. Requires the `std:fs` service.'),
+    files: z.array(String).role('table').default([
+      '.',
+      '!**/node_modules',
+      '!**/.*',
+    ]).description('Files to watch, in glob patterns relative to `ctx.std.fs.baseUrl`, as `filter` of `ctx.std.fs.watch()`.'),
+    debounce: z.natural().role('ms').default(100).description('Debounce changes before reloading, in milliseconds.'),
+  }).description('Watch'),
+})
 
+/** Service that watches module files and reconciles changed Cordis components in place through transactional module-cache updates. */
+class Hmr extends Service.define({
+  provide: 'std:hmr',
+  inject: ['std:fs'],
+  schema,
+}) {
   /** The local path of `ctx.std.fs.baseUrl`. `watch.files` and logged paths are relative to it. */
-  baseDir: string
+  baseDir!: string
 
   /** Node's internal ESM loader. */
-  private _loader: ModuleLoader
+  private _loader!: ModuleLoader
   /** Node's module caches. */
-  private _modules: ModuleCaches
+  private _modules!: ModuleCaches
 
   /**
    * The dependency tree of the main entry point. A change to any of these
@@ -178,32 +197,12 @@ class Hmr extends Service {
   private _current?: symbol
   private _storage = new AsyncLocalStorage<symbol>()
 
-  constructor(
-    ctx: Context,
-    /** Configuration options for the HMR service. */
-    protected config: Hmr.Config,
-  ) {
-    super(ctx, 'std:hmr')
-    const loader = ModuleLoader.fromInternal()
-    if (!loader) {
-      throw new Error('loader internals are unavailable, pass --expose-internals or install node-addon-require-builtin')
-    }
-    this._loader = loader
-    this._modules = new ModuleCaches(loader)
-    ctx.effect(() => activate())
-
-    // Node.js has a working directory, so `baseUrl` is set
-    this.baseDir = fileURLToPath(ctx.std.fs.baseUrl!)
-
-    this._watch(ctx)
-  }
-
   /**
    * Reconcile the changes collected over each debounce window. Skipped
    * changes are reported, since restarting is up to the host. The files that
    * concern an aborted unit are retried with the next batch.
    */
-  private _watch(ctx: Context) {
+  private _watch() {
     const { enabled, files, debounce } = this.config.watch
     if (!enabled || !files.length) return
     this.ctx.get('std:logger')?.info('watching %o in %s', files, this.baseDir)
@@ -211,7 +210,7 @@ class Hmr extends Service {
     const stashed = new Set<string>()
     const retained = new Set<string>()
     let timer: NodeJS.Timeout | undefined
-    ctx.effect(() => () => clearTimeout(timer))
+    this.ctx.effect(() => () => clearTimeout(timer))
 
     // Batches are flushed one after another, including the handling of their
     // results, so that a batch takes the changes retained by the one before.
@@ -243,7 +242,7 @@ class Hmr extends Service {
       }
     }
 
-    ctx.std.fs.watch(pathToFileURL(this.baseDir), { filter: files }).on('change', (url) => {
+    this.ctx.std.fs.watch(pathToFileURL(this.baseDir), { filter: files }).on('change', (url) => {
       const filename = fileURLToPath(url)
       this.ctx.get('std:logger')?.debug('change detected at %C', relative(this.baseDir, filename))
       // module URLs are real paths, while the watcher reports the spelling it was given
@@ -254,6 +253,19 @@ class Hmr extends Service {
   }
 
   async* [Service.init]() {
+    const loader = ModuleLoader.fromInternal()
+    if (!loader) {
+      throw new Error('loader internals are unavailable, pass --expose-internals or install node-addon-require-builtin')
+    }
+    this._loader = loader
+    this._modules = new ModuleCaches(loader)
+    this.ctx.effect(() => activate())
+
+    // Node.js has a working directory, so `baseUrl` is set
+    this.baseDir = fileURLToPath(this.ctx.std.fs.baseUrl!)
+
+    this._watch()
+
     // Collect host modules: framework modules reachable from the main entry.
     // process.argv[1] is undefined in REPL, node -e, and some packed binaries.
     // It may be a link, such as a bin shim, while module URLs are real paths.
@@ -569,11 +581,11 @@ class Hmr extends Service {
 
     // A component may be exported by several modules, e.g. an entry module that
     // re-exports its implementation. All of them are imported again together.
-    const exporters = new Map<Component.Runtime, Map<string, Component>>()
+    const exporters = new Map<ReadonlySet<Fiber>, Map<string, Component>>()
     for (const [url, component] of this._discover(declined)) {
-      const runtime = this.ctx[Context.components].get(component)!
-      let exported = exporters.get(runtime)
-      if (!exported) exporters.set(runtime, exported = new Map())
+      const registered = this.ctx[Context.components].get(component)!
+      let exported = exporters.get(registered)
+      if (!exported) exporters.set(registered, exported = new Map())
       exported.set(url, component)
     }
 
@@ -648,9 +660,10 @@ class Hmr extends Service {
           if (url !== stale.url) others.push(await load(url))
         }
         const exports = await load(stale.url)
-        if (!this.ctx[Context.components].resolve(exports)) {
-          throw new Error(`invalid component at ${this._relative(stale.url)}, `
-            + `expect function or object with an "apply" method, received ${typeof exports}`)
+        try {
+          Component.resolve(exports)
+        } catch (cause) {
+          throw new ComponentError(this._relative(stale.url), cause)
         }
         if (others.some(other => other !== exports)) {
           throw new SkipError(Hmr.SkipReason.AmbiguousExport)
@@ -660,7 +673,11 @@ class Hmr extends Service {
         if (error instanceof SkipError) {
           attempt.skip = error.reason
         } else {
-          handleError(this.ctx, error)
+          if (error instanceof ComponentError) {
+            this.ctx.get('std:logger')?.warn(error.message)
+          } else {
+            handleError(this.ctx, error)
+          }
           attempt.failed = true
           attempt.error = error
         }
@@ -758,7 +775,7 @@ class Hmr extends Service {
     // keeps its parent and config, so the next change to the file retries it.
     await Promise.all(fibers.map(fiber => fiber.settle()))
     // a fiber below another restarted fiber may have been disposed by it
-    result.settled = fibers.filter(fiber => fiber.runtime!.fibers.has(fiber))
+    result.settled = fibers.filter(fiber => !fiber.isDisposed)
 
     return result
   }
@@ -778,19 +795,6 @@ namespace Hmr {
     /** File-watching options. */
     watch: WatchConfig
   }
-
-  /** Configuration schema for `Hmr`. */
-  export const Config: z<Config> = z.object({
-    watch: z.object({
-      enabled: z.boolean().default(false).description('Reload on file changes. Requires the `std:fs` service.'),
-      files: z.array(String).role('table').default([
-        '.',
-        '!**/node_modules',
-        '!**/.*',
-      ]).description('Files to watch, in glob patterns relative to `ctx.std.fs.baseUrl`, as `filter` of `ctx.std.fs.watch()`.'),
-      debounce: z.natural().role('ms').default(100).description('Debounce changes before reloading, in milliseconds.'),
-    }).description('Watch'),
-  })
 
   /**
    * The running state is brought in line with the changes, as far as they can

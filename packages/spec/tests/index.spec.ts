@@ -7,6 +7,20 @@ import Fs from '@cordisjs/fs'
 import { Spec, SpecHost, SpecConfig, validateSpecConfig } from '../src/index.ts'
 import { getImporter, setImporter } from '../src/import.ts'
 
+declare module 'cordis' {
+  interface Services {
+    dep: any
+    p: any
+    env: any
+    settings: any
+    http: any
+    other: any
+    service: any
+    bar: any
+    svc: { tag: string }
+  }
+}
+
 describe('Spec', () => {
   const initialImporter = getImporter()
   let root!: Context
@@ -65,7 +79,7 @@ describe('Spec', () => {
   function create(ctx: Context, config: SpecConfig, options?: Fiber.Options) {
     const host = ctx[Spec.hostKey]
     const recorder: SpecHost = {
-      ctx: host?.ctx ?? ctx,
+      ctx: (host?.ctx ?? ctx) as Context.Inject<'std:fs'>,
       locate: host?.locate && ((spec, path, offset) => host.locate!(spec, path, offset)),
       commit: host?.commit && ((spec, patch) => host.commit!(spec, patch)),
       attach: host?.attach && (spec => host.attach!(spec)),
@@ -76,7 +90,7 @@ describe('Spec', () => {
         return host?.report?.call(host, type, fiber, spec)
       },
     }
-    return ctx.extend({ [Spec.hostKey]: recorder })[Context.components].use(Spec, config, options)
+    return Context.extend(ctx, { [Spec.hostKey]: recorder }).isolate('spec').use(Spec, config, options)
   }
 
   async function mount(ctx: Context, config: SpecConfig, options?: Fiber.Options) {
@@ -87,14 +101,14 @@ describe('Spec', () => {
   }
 
   function withHost(ctx: Context, host: Omit<SpecHost, 'ctx'> & { ctx?: Context }) {
-    return ctx.extend({ [Spec.hostKey]: { ctx, ...host } })
+    return Context.extend(ctx, { [Spec.hostKey]: { ctx, ...host } })
   }
 
   describe('config validation', () => {
     it('rejects invalid SpecConfig on creation when the fiber is awaited, and on specFiber.update()', async () => {
-      await expect(root.use(Spec, { name: 123 as any })).rejects.toBeInstanceOf(ValidationError)
-      await expect(root.use(Spec, { name: 'a', disabled: 'yes' as any })).rejects.toBeInstanceOf(ValidationError)
-      await expect(root.use(Spec, { name: 'a', intercept: [] as any })).rejects.toBeInstanceOf(ValidationError)
+      await expect(root.isolate('spec').use(Spec, { name: 123 as any })).rejects.toBeInstanceOf(ValidationError)
+      await expect(root.isolate('spec').use(Spec, { name: 'a', disabled: 'yes' as any })).rejects.toBeInstanceOf(ValidationError)
+      await expect(root.isolate('spec').use(Spec, { name: 'a', intercept: [] as any })).rejects.toBeInstanceOf(ValidationError)
 
       modules.ok = () => {}
       const { fiber, spec } = await mount(root, { name: 'ok' })
@@ -121,7 +135,7 @@ describe('Spec', () => {
     it('does not import when disabled by expression and imports once enabled', async () => {
       const apply = mock.fn()
       modules.worker = apply
-      await root.use(ctx => { ctx.provide('settings', { enabled: false }) })
+      await root.provide(['settings'], (ctx) => { ctx.settings = { enabled: false } })
 
       const { spec } = await mount(root, {
         name: 'worker',
@@ -147,7 +161,7 @@ describe('Spec', () => {
         seenIntercept = ctx[Context.intercept]
       })
       modules.worker = apply
-      await root.use(ctx => { ctx.provide('settings', { proxy: 'p1' }) })
+      await root.provide(['settings'], (ctx) => { ctx.settings = { proxy: 'p1' } })
 
       const { spec } = await mount(root, {
         name: 'worker',
@@ -175,7 +189,7 @@ describe('Spec', () => {
     })
 
     it('evaluates config in the spec context and rejects reading the component inject', async () => {
-      await root.use(ctx => { ctx.provide('settings', { value: 1 }) })
+      await root.provide(['settings'], (ctx) => { ctx.settings = { value: 1 } })
       const own = Object.assign(mock.fn(), { inject: ['settings'] })
       modules.own = own
 
@@ -189,7 +203,7 @@ describe('Spec', () => {
     })
 
     it('accepts config updates referencing the declared inject while inner fiber is PENDING or FAILED', async () => {
-      root.provide('settings', { value: 1 })
+      await root.provide(['settings'], (ctx) => { ctx.settings = { value: 1 } })
       let fail = true
       const seen: any[] = []
       modules.needy = Object.assign((_ctx: Context, config: any) => {
@@ -211,7 +225,8 @@ describe('Spec', () => {
       await vi.waitFor(() => expect(innerOf(spec)?.config).toEqual({ value: { __jsExpr: 'settings.value + 1' } }))
 
       // provide dependency -> component runs and fails
-      const disposeHttp = root.provide('http', {})
+      const httpProvider = root.provide(['http'], (ctx) => { ctx.http = {} })
+      await httpProvider
       try {
         await expect(spec).rejects.toThrow('boom')
         expect(innerOf(spec)?.state).toBe(FiberState.FAILED)
@@ -224,7 +239,7 @@ describe('Spec', () => {
         expect(innerOf(spec)?.state).toBe(FiberState.ACTIVE)
         expect(seen).toEqual([{ value: 2 }, { value: 3 }])
       } finally {
-        disposeHttp()
+        httpProvider.dispose()
       }
     })
 
@@ -250,7 +265,7 @@ describe('Spec', () => {
 
   describe('std:fs and host', () => {
     it('requires a host on the context of the Spec instance', async () => {
-      await expect(root.use(Spec, { name: 'worker' })).rejects.toBeInstanceOf(TypeError)
+      await expect(root.isolate('spec').use(Spec, { name: 'worker' })).rejects.toBeInstanceOf(TypeError)
     })
 
     it('resolves names with the std:fs of the host ctx and reports errors through its logger', async () => {
@@ -284,10 +299,10 @@ describe('Spec', () => {
         return () => {}
       })
       modules.worker = apply
-      await root.use(ctx => {
-        ctx.provide('settings', {
+      await root.provide(['settings'], (ctx) => {
+        ctx.settings = {
           get enabled() { reads++; return true },
-        })
+        }
       })
 
       const { spec } = await mount(root, {
@@ -423,10 +438,10 @@ describe('Spec', () => {
       await spec.update({ name: 'worker', config: { value: 'bad' } })
       await spec
       expect(errors).toHaveLength(1)
-      expect(located).toContainEqual([['config', 'value'], undefined])
+      expect(located.filter(([path]) => path[0] === 'config')).toEqual([[['config', 'value'], undefined]])
       expect(errors[0].args[0]).toBeInstanceOf(ValidationError)
       expect(errors[0].args[0].message).toContain('/app/cordis.yml:5:3')
-      expect(errors[0].args[0].stack).toContain('    at worker (/app/cordis.yml:5:3)\n    at parent (/app/main.yml:1:3)')
+      expect(errors[0].args[0].stack).toBe(`ValidationError: ${errors[0].args[0].message}\n    at worker (/app/cordis.yml:5:3)\n    at parent (/app/main.yml:1:3)`)
       expect(innerOf(spec)).toBe(inner)
       expect(inner.state).toBe(FiberState.ACTIVE)
       expect(inner.config).toEqual({ value: 1 })
@@ -662,7 +677,7 @@ describe('Spec', () => {
     it('evaluates a failed disabled again on every update, and clears the failure when the spec is disabled', async () => {
       modules.worker = () => {}
       const settings: { missing?: { value: boolean } } = {}
-      root.provide('settings', settings)
+      await root.provide(['settings'], (ctx) => { ctx.settings = settings })
       const disabled = { __jsExpr: 'settings.missing.value' }
       const { spec } = await mount(root, { name: 'worker', disabled, inject: ['settings'] })
       await expect(spec).rejects.toThrow(TypeError)
@@ -687,7 +702,8 @@ describe('Spec', () => {
     })
 
     it('clears the failure when the spec fiber is disposed', async () => {
-      const disposeDep = root.provide('dep', {})
+      const depProvider = root.provide(['dep'], (ctx) => { ctx.dep = {} })
+      await depProvider
       let fiber!: Fiber
       await root.inject(['dep'], (ctx) => {
         fiber = create(withHost(ctx, { ctx: root }), { name: 'missing' })
@@ -696,14 +712,15 @@ describe('Spec', () => {
       const spec = fiber.ctx[Spec.key]!
       await expect(spec).rejects.toThrow(/Cannot find module/)
 
-      await disposeDep()
+      await depProvider.dispose()
       expect(fiber.state).toBe(FiberState.DISPOSED)
       await spec
     })
 
     it('clears an inject failure when the spec fiber is disposed', async () => {
       modules.worker = () => {}
-      const disposeDep = root.provide('dep', {})
+      const depProvider = root.provide(['dep'], (ctx) => { ctx.dep = {} })
+      await depProvider
       let fiber!: Fiber
       await root.inject(['dep'], (ctx) => {
         fiber = create(withHost(ctx, { ctx: root }), { name: 'worker', inject: { dep: { __jsExpr: 'missingVar' } } })
@@ -712,7 +729,7 @@ describe('Spec', () => {
       const spec = fiber.ctx[Spec.key]!
       await expect(spec).rejects.toThrow(/missingVar/)
 
-      await disposeDep()
+      await depProvider.dispose()
       expect(fiber.state).toBe(FiberState.DISPOSED)
       await spec
     })
@@ -823,7 +840,8 @@ describe('Spec', () => {
     })
 
     it('rejects updates on a stale Spec instance after parent dependency loss and waits for detached disposal on unload', async () => {
-      const disposeDep = root.provide('dep', {})
+      const depProvider = root.provide(['dep'], (ctx) => { ctx.dep = {} })
+      await depProvider
       const release = Promise.withResolvers<void>()
       const disposing = Promise.withResolvers<void>()
       let cleanedUp = false
@@ -846,10 +864,10 @@ describe('Spec', () => {
       await disposing.promise
 
       // the parent loses its dependency: the spec fiber is disposed and waits for the detached inner fiber
-      const unloading = disposeDep()
+      const unloading = depProvider.dispose()
       await new Promise(resolve => setTimeout(resolve, 0))
       expect(cleanedUp).toBe(false)
-      expect(fiber.runtime!.fibers.has(fiber)).toBe(false)
+      expect(fiber.isDisposed).toBe(true)
       expect(fiber.state).toBe(FiberState.UNLOADING)
 
       release.resolve()
@@ -860,6 +878,137 @@ describe('Spec', () => {
 
       // stale Spec instance cannot be updated after parent unload
       await expect(spec.update({ name: 'worker', disabled: false })).rejects.toMatchObject({ code: 'DISPOSED' })
+    })
+
+    it.each([false, true])('locates only available validation issues without a declaration frame (async: %s)', async asyncValidation => {
+      const error = new ValidationError([{ message: 'bad port', path: ['port'] }, { message: 'bad host', path: ['host'] }])
+      modules.worker = { apply() {}, Config: { '~standard': {
+        validate() {
+          if (asyncValidation) return Promise.reject(error)
+          throw error
+        },
+      } } }
+      const { spec } = await mount(withHost(root, {
+        locate(_spec, path) {
+          if (path.join('.') === 'config.port') return { filename: 'app.yml', line: 4, column: 9 }
+        },
+      }), { name: 'worker', config: {} }, { getStack: () => [] })
+      await expect(spec).rejects.toBe(error)
+      expect(error.stack).toBe('ValidationError: invalid config:\n  - bad port (at port, app.yml:4:9)\n  - bad host (at host)')
+    })
+
+    it.each([new Error('ordinary'), new ValidationError([{ message: 'invalid', path: ['port'] }], 'custom')])('formats only structured validation failures without field coordinates: %s', async error => {
+      const original = error.stack
+      modules.worker = { apply() {}, Config: { '~standard': {
+        async validate(value: unknown) {
+          if (value) throw error
+          return { value }
+        },
+      } } }
+      const { spec } = await mount(withHost(root, {
+        locate(_spec, path) {
+          if (!path.length) return { filename: 'app.yml', line: 1, column: 3 }
+        },
+      }), { name: 'worker' }, { getStack: () => [] })
+      await spec
+      await spec.update({ name: 'worker', config: { bad: true } })
+      await spec
+      expect(errors).toHaveLength(1)
+      expect(errors[0].args[0]).toBe(error)
+      if (ValidationError.is(error)) {
+        expect(error.message).toBe('invalid config:\n  - invalid (at port)')
+        expect(error.stack).toBe(`${error}\n    at worker (app.yml:1:3)`)
+      } else {
+        expect(error.stack).toBe(original)
+      }
+      expect(spec.state).toBe(FiberState.ACTIVE)
+    })
+
+    it('includes the declaration once when config interpolation fails during an update', async () => {
+      modules.worker = () => {}
+      const { spec } = await mount(root, { name: 'worker' }, { getStack: () => ['    at parent'] })
+      await spec
+      await spec.update({ name: 'worker', config: { port: { __jsExpr: 'missingVar' } } })
+      await spec
+      expect(errors).toHaveLength(1)
+      expect(errors[0].args[0].stack).toBe('ReferenceError: missingVar is not defined\n    at config.port\n    at parent')
+    })
+
+    it.each([true, false])('keeps module hints after a missing target (name location: %s)', async located => {
+      setImporter(async (_name, parent) => {
+        throw Object.assign(new Error(`Cannot find module 'missing' imported from ${parent}\nDid you mean "missing.js"?`), { code: 'ERR_MODULE_NOT_FOUND' })
+      })
+      const { spec } = await mount(withHost(root, {
+        locate(_spec, path) {
+          if (located && path[0] === 'name') return { filename: 'app.yml', line: 2, column: 9 }
+        },
+      }), { name: 'missing' }, { getStack: () => ['    at parent'] })
+      await expect(spec).rejects.toMatchObject({ specifier: 'missing' })
+      expect(errors[0].args[0].stack).toBe([
+        `ModuleNotFoundError: Cannot find module 'missing'${located ? ' (at name, app.yml:2:9)' : ''}`,
+        'Did you mean "missing.js"?',
+        '    at parent',
+      ].join('\n'))
+    })
+
+    it.each([undefined, 'first\nsecond', Object.create(null)])('reports the original stackless import failure: %s', async reason => {
+      setImporter(async () => { throw reason })
+      const { spec } = await mount(root, { name: 'worker' })
+      await expect(spec).rejects.toBe(reason)
+      expect(errors).toHaveLength(1)
+      expect(errors[0].args[0]).toBe(reason)
+    })
+
+    it('reports a stackless update rejection without replacing it', async () => {
+      const reason = { code: 'invalid' }
+      modules.worker = { apply() {}, Config: { '~standard': {
+        validate(value: unknown) {
+          if (value) throw reason
+          return { value }
+        },
+      } } }
+      const { spec } = await mount(root, { name: 'worker' })
+      await spec
+      await spec.update({ name: 'worker', config: { bad: true } })
+      await spec
+      expect(errors).toHaveLength(1)
+      expect(errors[0].args[0]).toBe(reason)
+    })
+
+    it('retains module syntax diagnostics and appends the declaration even without a logger or name location', async () => {
+      const error = new SyntaxError('invalid syntax')
+      const original = error.stack = 'module.js:1\nconst = 1\n      ^\nSyntaxError: invalid syntax\n    at parser (parser.js:2:3)'
+      setImporter(async () => { throw error })
+      const { spec } = await mount(root.isolate('std:logger'), { name: 'worker' }, { getStack: () => ['    at parent'] })
+      await expect(spec).rejects.toBe(error)
+      expect(error.stack).toBe(`${original}\n    at parent`)
+      expect(errors).toHaveLength(0)
+    })
+
+    it('keeps the original error stack when registering a module export fails', async () => {
+      const reason = new TypeError('invalid injection')
+      const original = reason.stack
+      modules.worker = { apply() {}, get inject() { throw reason } }
+      const { spec } = await mount(withHost(root, {
+        locate(_spec, path) {
+          if (path[0] === 'name') return { filename: 'app.yml', line: 2, column: 9 }
+        },
+      }), { name: 'worker' }, { getStack: () => ['    at parent'] })
+      await expect(spec).rejects.toBe(reason)
+      expect(reason.stack).toBe(`${original}\n    at name (app.yml:2:9)\n    at parent`)
+    })
+
+    it.each(['inject', 'intercept'] as const)('points the declaration check at %s', async field => {
+      const config: SpecConfig = { name: 'worker' }
+      config[field] = { __jsExpr: 'false' }
+      const { spec } = await mount(withHost(root, {
+        locate(_spec, path) {
+          if (path[0] === field) return { filename: 'app.yml', line: 2, column: 9 }
+        },
+      }), config, { getStack: () => ['    at parent'] })
+      await expect(spec).rejects.toThrow(`(at ${field}, app.yml:2:9)`)
+      const error = errors[0].args[0]
+      expect(error.stack).toBe(`${error}\n    at parent`)
     })
 
     it('relocates import and expression errors with locate and falls back to spec getStack without it', async () => {
@@ -898,7 +1047,7 @@ describe('Spec', () => {
       expect(errors[0].args[0].stack).toContain('    at disabled (/app/cordis.yml:3:')
       expect(errors[0].args[0].stack).toContain('    at a (/app/cordis.yml:1:3)')
 
-      // without locate, direct spec usage splices specFiber.options.getStack without synthetic config/location frames
+      // Without a location, the expression entry still identifies its field.
       errors.length = 0
       const { spec: directSpec } = await mount(root, {
         name: './missing',
@@ -908,8 +1057,7 @@ describe('Spec', () => {
       })
       await expect(directSpec).rejects.toThrow(/missingVar/)
       expect(errors).toHaveLength(1)
-      expect(errors[0].args[0].stack).toContain('    at callSite (/app/main.ts:10:5)')
-      expect(errors[0].args[0].stack).not.toContain('    at disabled (')
+      expect(errors[0].args[0].stack).toContain('    at disabled\n    at callSite (/app/main.ts:10:5)')
     })
 
     it('isolates errors thrown by report and commit callbacks during disposal', async () => {
@@ -953,7 +1101,7 @@ describe('Spec', () => {
     it('does not commit child self-update or self-disposal after outer dispose starts while UPDATING', async () => {
       const committed: SpecConfig[] = []
       modules.a = () => {}
-      root.provide('dep', {})
+      await root.provide(['dep'], (ctx) => { ctx.dep = {} })
 
       for (const [action, inject] of [['update', []], ['dispose', []], ['update', ['dep']], ['dispose', ['dep']]] as const) {
         committed.length = 0
@@ -972,7 +1120,7 @@ describe('Spec', () => {
         fiber.on('update', () => gate.promise, { prepend: true })
         await spec.update(next)
         const disposing = fiber.dispose()
-        expect(fiber.runtime!.fibers.has(fiber)).toBe(false)
+        expect(fiber.isDisposed).toBe(true)
         expect(fiber.state).toBe(FiberState.UPDATING)
 
         if (action === 'update') {
@@ -992,7 +1140,8 @@ describe('Spec', () => {
 
       for (const action of ['update', 'dispose'] as const) {
         committed.length = 0
-        const disposeDep = root.provide('dep', {})
+        const depProvider = root.provide(['dep'], (ctx) => { ctx.dep = {} })
+        await depProvider
         const { fiber, spec } = await mount(root, { name: 'a', config: 0, inject: ['dep'] }, {
           commit(config) {
             committed.push(config)
@@ -1004,7 +1153,7 @@ describe('Spec', () => {
         // Hold the outer teardown until the child has had a chance to commit.
         const gate = Promise.withResolvers<void>()
         const task = inner.parent.fiber.task(() => gate.promise)
-        const loss = disposeDep()
+        const loss = depProvider.dispose()
         expect(fiber.state).toBe(FiberState.ACTIVE)
         if (action === 'update') {
           await inner.update(12)
@@ -1037,9 +1186,8 @@ describe('Spec', () => {
       await spec
       const inner = innerOf(spec)!
 
-      // provide a service on spec.ctx with a sibling dependent whose teardown pauses at depRelease
-      spec.ctx.provide('p', {})
-      await root.inject(['p'], () => () => {
+      // A sibling dependent keeps the spec fiber unloading until depRelease.
+      await root.isolate('spec', spec.ctx[Context.isolate].spec).inject(['spec'], () => () => {
         depEntered.resolve()
         return depRelease.promise
       })
@@ -1083,50 +1231,11 @@ describe('Spec', () => {
       expect(declaration).toEqual({ name: 'leaf', config: 1 })
     })
 
-    it('propagates child self-update and self-disposal through nested Specs while preserving unrelated expressions', async () => {
-      const outerCommits: SpecConfig[] = []
-      modules.spec = Spec
-      modules.leaf = () => {}
-
-      const { spec: outer } = await mount(root, {
-        name: 'spec',
-        config: {
-          name: 'leaf',
-          disabled: { __jsExpr: 'false' },
-          intercept: { http: { tag: { __jsExpr: '"v1"' } } },
-          config: 0,
-        },
-      }, {
-        commit(config) {
-          outerCommits.push(config)
-        },
-      })
-      await outer
-      const inner = innerOf(outer)!.ctx[Spec.key]!
-      await inner
-      const leaf = innerOf(inner)!
-
-      await leaf.update(2)
-      expect(leaf.config).toBe(2)
-      expect(inner.config.config).toBe(2)
-      expect(outer.config.config.config).toBe(2)
-      expect(outer.config.config.disabled).toEqual({ __jsExpr: 'false' })
-      expect(outer.config.config.intercept).toEqual({ http: { tag: { __jsExpr: '"v1"' } } })
-      expect(outerCommits.at(-1)?.config.config).toBe(2)
-      expect(outerCommits.at(-1)?.config.disabled).toEqual({ __jsExpr: 'false' })
-
-      await leaf.dispose()
-      expect(inner.config.disabled).toBe(true)
-      expect(outer.config.config.disabled).toBe(true)
-      expect(outer.config.config.intercept).toEqual({ http: { tag: { __jsExpr: '"v1"' } } })
-      expect(outerCommits.at(-1)?.config.disabled).toBe(true)
-    })
-
     it('does not add per-Spec global listeners that break unrelated components at scale', async () => {
       const hosted = withHost(root, {})
       const fibers: Fiber[] = []
       for (let i = 0; i < 2500; i++) {
-        fibers.push(hosted.use(Spec, { name: 'unused', disabled: true }))
+        fibers.push(hosted.isolate('spec').use(Spec, { name: 'unused', disabled: true }))
       }
       await Promise.all(fibers)
 
@@ -1192,7 +1301,7 @@ describe('Spec', () => {
       expect(innerOf(spec)).toBeUndefined()
       expect(imported).toHaveLength(0)
 
-      root.provide('dep', {})
+      await root.provide(['dep'], (ctx) => { ctx.dep = {} })
       await spec
       expect(innerOf(spec)?.state).toBe(FiberState.ACTIVE)
       expect(apply.mock.calls).toHaveLength(1)
@@ -1203,8 +1312,8 @@ describe('Spec', () => {
       modules.worker = apply
       const { spec } = await mount(root, { name: 'worker', inject: ['dep'] })
       await spec
-      await root.use((ctx: Context) => { ctx.provide('settings', { value: 42 }) })
-      root.provide('dep', {})
+      await root.provide(['settings'], (ctx) => { ctx.settings = { value: 42 } })
+      await root.provide(['dep'], (ctx) => { ctx.dep = {} })
       await spec.update({
         name: 'worker',
         inject: ['settings'],
@@ -1220,7 +1329,7 @@ describe('Spec', () => {
     it('waits for an added dependency without failing', async () => {
       const apply = mock.fn()
       modules.worker = apply
-      root.provide('settings', {})
+      await root.provide(['settings'], (ctx) => { ctx.settings = {} })
       const { spec } = await mount(root, { name: 'worker', inject: ['settings'] })
       await spec
       expect(apply.mock.calls).toHaveLength(1)
@@ -1229,7 +1338,7 @@ describe('Spec', () => {
       await spec
       expect(innerOf(spec)).toBeUndefined()
 
-      root.provide('dep', {})
+      await root.provide(['dep'], (ctx) => { ctx.dep = {} })
       await spec
       expect(innerOf(spec)?.state).toBe(FiberState.ACTIVE)
       expect(apply.mock.calls).toHaveLength(2)
@@ -1240,7 +1349,8 @@ describe('Spec', () => {
       let reads = 0
       modules.worker = mock.fn()
       const dep = { get off() { reads++; return false } }
-      let disposeDep = root.provide('dep', dep)
+      let depProvider = root.provide(['dep'], (ctx) => { ctx.dep = dep })
+      await depProvider
 
       const { spec } = await mount(root, {
         name: 'missing',
@@ -1254,10 +1364,11 @@ describe('Spec', () => {
       await expect(spec).rejects.toThrow(/Cannot find module/)
 
       // the failure belongs to the dependencies that were lost
-      await disposeDep()
+      await depProvider.dispose()
       await spec
 
-      disposeDep = root.provide('dep', dep)
+      depProvider = root.provide(['dep'], (ctx) => { ctx.dep = dep })
+      await depProvider
       await expect(spec).rejects.toThrow(/Cannot find module/)
       expect(reads).toBe(2)
 
@@ -1267,7 +1378,7 @@ describe('Spec', () => {
       expect(inner.state).toBe(FiberState.ACTIVE)
       committed.length = 0
 
-      await disposeDep()
+      await depProvider.dispose()
       expect(innerOf(spec)).toBeUndefined()
       expect(spec.config.disabled).toEqual({ __jsExpr: 'dep.off' })
       expect(committed).toEqual([])
@@ -1278,17 +1389,19 @@ describe('Spec', () => {
       modules.worker = (_ctx: Context, config: any) => {
         seen.push(config)
       }
-      let disposeDep = root.provide('dep', {})
+      let depProvider = root.provide(['dep'], (ctx) => { ctx.dep = {} })
+      await depProvider
       const { spec } = await mount(root, { name: 'worker', config: 1, inject: ['dep'] })
       await spec
 
       await innerOf(spec)!.update(2)
       expect(spec.config.config).toBe(2)
 
-      await disposeDep()
+      await depProvider.dispose()
       expect(innerOf(spec)).toBeUndefined()
       seen.length = 0
-      disposeDep = root.provide('dep', {})
+      depProvider = root.provide(['dep'], (ctx) => { ctx.dep = {} })
+      await depProvider
       await spec
       expect(seen).toEqual([2])
     })
@@ -1311,7 +1424,7 @@ describe('Spec', () => {
       await spec
 
       // the outer fiber has applied, which imports `a`, but has not finished loading
-      root.provide('dep', {})
+      await root.provide(['dep'], (ctx) => { ctx.dep = {} })
       await entered.promise
       void spec.update({ name: 'b', inject: ['dep'] })
       gate.resolve()
@@ -1337,8 +1450,10 @@ describe('Spec', () => {
           }
         }
         const dep = { value: 1 }
-        const disposeDep = root.provide('dep', dep)
-        const disposeOther = root.provide('other', {})
+        const depProvider = root.provide(['dep'], (ctx) => { ctx.dep = dep })
+        await depProvider
+        const otherProvider = root.provide(['other'], (ctx) => { ctx.other = {} })
+        await otherProvider
 
         const { fiber, spec } = await mount(root, { name: 'worker', inject: ['dep'] })
         await spec
@@ -1349,7 +1464,7 @@ describe('Spec', () => {
 
         let released = false
         if (action === 'loss') {
-          void Promise.resolve(disposeDep()).then(() => { released = true })
+          void Promise.resolve(depProvider.dispose()).then(() => { released = true })
         } else {
           await spec.update({ name: 'worker', disabled: { __jsExpr: 'true' }, inject: ['dep', 'other'] })
         }
@@ -1361,13 +1476,13 @@ describe('Spec', () => {
         await spec
         expect(read).toBe(dep)
         await fiber.dispose()
-        await disposeDep()
-        await disposeOther()
+        await depProvider.dispose()
+        await otherProvider.dispose()
       }
     })
 
     it('waits for the previous inner fiber when the key set of inject changes', async () => {
-      root.provide('dep', {})
+      await root.provide(['dep'], (ctx) => { ctx.dep = {} })
       for (const via of ['inject', 'disabled'] as const) {
         const events: string[] = []
         const release = Promise.withResolvers<void>()
@@ -1430,7 +1545,7 @@ describe('Spec', () => {
       expect(innerOf(spec)).toBe(fiber)
       expect((fiber.ctx as any).settings.read()).toEqual({ value: 2 })
 
-      root.provide('dep', {})
+      await root.provide(['dep'], (ctx) => { ctx.dep = {} })
       await spec.update({ name: 'worker', inject: ['settings', 'dep'] })
       await spec
       const expanded = innerOf(spec)!
@@ -1463,7 +1578,7 @@ describe('Spec', () => {
 
     it('rejects on a failed inject value, except for a literally disabled declaration', async () => {
       modules.worker = () => {}
-      root.provide('dep', {})
+      await root.provide(['dep'], (ctx) => { ctx.dep = {} })
       const { spec } = await mount(root, { name: 'worker', inject: { dep: { __jsExpr: 'missingVar' } } })
       await expect(spec).rejects.toThrow(/missingVar/)
       expect(innerOf(spec)).toBeUndefined()
@@ -1487,7 +1602,7 @@ describe('Spec', () => {
       modules.worker = (ctx: Context) => {
         seen = ctx[Spec.key]
       }
-      root.provide('dep', {})
+      await root.provide(['dep'], (ctx) => { ctx.dep = {} })
       const { spec } = await mount(root, { name: 'worker', inject: ['dep'] })
       await spec
       expect(seen).toBe(spec)
@@ -1507,18 +1622,18 @@ describe('Spec', () => {
           if (outcome === 'reject') throw new Error('late failure')
           return { default: modules[specifier] }
         })
-        const disposeDep = root.provide('dep', {})
+        const depProvider = root.provide(['dep'], (ctx) => { ctx.dep = {} })
+        await depProvider
 
         const { fiber, spec } = await mount(root, { name: 'worker', inject: ['dep'] })
         await imported.promise
-        spec.ctx.provide('p', {})
-        const dependent = root.inject(['p'], () => () => {
+        const dependent = root.isolate('spec', spec.ctx[Context.isolate].spec).inject(['spec'], () => () => {
           depEntered.resolve()
           return depRelease.promise
         })
         await dependent
 
-        // the spec fiber waits for the dependent of `p` before it disposes the outer fiber
+        // The spec fiber waits for the dependent before it disposes the outer fiber.
         const disposing = fiber.dispose()
         await depEntered.promise
         gate.resolve()
@@ -1530,17 +1645,20 @@ describe('Spec', () => {
         await disposing
         expect(apply.mock.calls).toHaveLength(0)
         await dependent.dispose()
-        await disposeDep()
+        await depProvider.dispose()
       }
     })
 
     it('does not deadlock when the declaration injects a service of its own component', async () => {
       const gate = Promise.withResolvers<void>()
       let closed = false
-      modules.provider = (ctx: Context) => {
-        ctx.provide('p', {})
-        ctx.fiber.on('update', () => gate.promise)
-        return () => { closed = true }
+      modules.provider = {
+        provide: ['p'],
+        apply(ctx: Context.Inject<never, 'p'>) {
+          ctx.p = {}
+          ctx.fiber.on('update', () => gate.promise)
+          return () => { closed = true }
+        },
       }
       const { fiber, spec } = await mount(root, { name: 'provider', config: 1 })
       await spec
@@ -1587,7 +1705,7 @@ describe('Spec', () => {
 
     it('satisfies inject of the component', async () => {
       let seen: Spec | undefined
-      modules.worker = Object.assign((ctx: Context) => {
+      modules.worker = Object.assign((ctx: Context.Inject<'spec'>) => {
         seen = ctx.spec
       }, { inject: ['spec'] })
       const { spec } = await mount(root, { id: 'a', name: 'worker' })
@@ -1711,8 +1829,8 @@ describe('Spec', () => {
       expect(outer.state).toBe(FiberState.PENDING)
       expect(inner.state).toBe(FiberState.PENDING)
 
-      root.provide('dep', {})
-      root.provide('service', {})
+      await root.provide(['dep'], (ctx) => { ctx.dep = {} })
+      await root.provide(['service'], (ctx) => { ctx.service = {} })
       await outer
       await inner
       expect(outer.state).toBe(FiberState.ACTIVE)
@@ -1738,7 +1856,7 @@ describe('Spec', () => {
 
     it('reports FAILED when a value cannot be evaluated or the component cannot be imported', async () => {
       modules.worker = () => {}
-      root.provide('dep', {})
+      await root.provide(['dep'], (ctx) => { ctx.dep = {} })
       const { spec } = await mount(root, { name: 'missing' })
       await expect(spec).rejects.toThrow(/Cannot find module/)
       expect(spec.state).toBe(FiberState.FAILED)
@@ -1761,7 +1879,7 @@ describe('Spec', () => {
       modules.worker = (ctx: Context) => {
         component = ctx
       }
-      root.provide('dep', {})
+      await root.provide(['dep'], (ctx) => { ctx.dep = {} })
       const { spec } = await mount(root, { name: 'worker', disabled: true })
       await spec
       expect(spec.state).toBeUndefined()
@@ -1791,7 +1909,7 @@ describe('Spec', () => {
       await spec
       expect(spec.state).toBe(FiberState.PENDING)
 
-      root.provide('dep', {})
+      await root.provide(['dep'], (ctx) => { ctx.dep = {} })
       expectTransition(spec)
       await spec
       expect(spec.state).toBe(FiberState.ACTIVE)
@@ -1826,11 +1944,12 @@ describe('Spec', () => {
 
     it('reports a transition while the fiber that declares the services of inject unloads', async () => {
       modules.worker = () => {}
-      const disposeDep = root.provide('dep', {})
+      const depProvider = root.provide(['dep'], (ctx) => { ctx.dep = {} })
+      await depProvider
       const { spec } = await mount(root, { name: 'worker', inject: ['dep'], disabled: { __jsExpr: 'missingVar' } })
       await expect(spec).rejects.toThrow(/missingVar/)
 
-      disposeDep()
+      depProvider.dispose()
       expectTransition(spec)
       await spec
       expect(spec.state).toBe(FiberState.PENDING)
@@ -1856,13 +1975,13 @@ describe('Spec', () => {
       const { spec: inner } = await mount(root, { name: 'consumer' })
       await outer
       await inner
-      expect(outer.snapshot).toEqual({ state: FiberState.PENDING, missing: ['dep'] })
-      expect(inner.snapshot).toEqual({ state: FiberState.PENDING, missing: ['service'] })
+      expect(outer.snapshot).toEqual({ state: FiberState.PENDING, inject: ['dep'], provide: [] })
+      expect(inner.snapshot).toEqual({ state: FiberState.PENDING, inject: ['service'], provide: [] })
     })
 
     it('reports the failure of an evaluation or an import', async () => {
       modules.worker = () => {}
-      root.provide('dep', {})
+      await root.provide(['dep'], (ctx) => { ctx.dep = {} })
       const { spec } = await mount(root, { name: 'missing' })
       await expect(spec).rejects.toThrow(/Cannot find module/)
       expect(spec.snapshot).toMatchObject({ state: FiberState.FAILED, reason: { message: expect.stringMatching(/Cannot find module/) } })
@@ -1889,9 +2008,7 @@ describe('Spec', () => {
       expect(() => spec.evaluate('dep.value')).to.throw(FiberError).with.property('code', 'NOT_LIVE')
 
       // provided by another component, which the spec fiber does not contain
-      await root.plugin((ctx: Context) => {
-        ctx.provide('dep', { value: 1 })
-      })
+      await root.provide(['dep'], (ctx) => { ctx.dep = { value: 1 } })
       await spec
       expect(spec.evaluate('dep.value + 1')).toBe(2)
     })

@@ -2,6 +2,7 @@ import { Context, Service } from 'cordis'
 import type {} from '@cordisjs/logger'
 import { Awaitable } from 'cosmokit'
 import { pathToFileURL } from 'node:url'
+import z from 'schemastery'
 import {
   CopyOptions, DirEntry, EntryType, MkdirOptions, ReadlinkResult, RealpathResult,
   RemoveOptions, StatOptions, Stats, WriteOptions, WriteResult,
@@ -22,7 +23,7 @@ export type { Path } from './path.ts'
 export * from './watcher.ts'
 
 declare module 'cordis' {
-  interface Context {
+  interface Services {
     /**
      * File system service routing operations by location prefix.
      * @rename std.fs
@@ -51,6 +52,10 @@ function normalizePrefix(prefix: string | URL) {
   if (prefix === '') return ''
   if (typeof prefix === 'string' && /^[a-zA-Z][a-zA-Z\d+.-]*:$/.test(prefix)) {
     return prefix.toLowerCase()
+  }
+  // The URL parser replaces unpaired surrogates with U+FFFD, which can name another prefix.
+  if (typeof prefix === 'string' && !prefix.isWellFormed()) {
+    throw new FsError('InvalidPath', undefined, `expected a well-formed string, got ${JSON.stringify(prefix)}`)
   }
   const url = new URL(prefix)
   assertLocation(url)
@@ -255,23 +260,34 @@ async function primed(stream: ReadableStream<Uint8Array>) {
   }, { highWaterMark: 0 })
 }
 
+const schema: z<Fs.Config> = z.object({
+  baseUrl: z.string().description('The directory against which relative paths are resolved.'),
+})
+
+const interceptSchema: z<Fs.Intercept> = z.object({
+  baseUrl: z.string().description('The directory against which relative paths are resolved.'),
+})
+
 /**
  * The file system service, which forwards each operation to the provider
  * mounted at its location.
  */
-export class Fs extends Service<Fs.Intercept> {
+export class Fs extends Service.define({
+  provide: 'std:fs',
+  schema,
+  interceptSchema,
+}) {
   private _mounts = new Map<string, Mount>()
   /** the connection that serves each watch, if any */
   private _watchers = new Map<Watcher, Connection | undefined>()
-  private config: Fs.Config
+  private _baseUrl?: string
 
-  constructor(ctx: Context, config: Fs.Config = {}) {
-    super(ctx, 'std:fs')
+  ;[Service.init]() {
     // the working directory is the default, and the base URL of a path
-    const { baseUrl } = config
+    const { baseUrl } = this.config
     const cwd = baseUrl === undefined || !isUrl(baseUrl) ? getWorkingDirectory() : undefined
     const value = baseUrl ?? cwd?.href
-    this.config = { ...config, baseUrl: value === undefined ? undefined : toBaseUrl(value, cwd) }
+    this._baseUrl = value === undefined ? undefined : toBaseUrl(value, cwd)
   }
 
   /**
@@ -287,7 +303,7 @@ export class Fs extends Service<Fs.Intercept> {
   }
 
   [Service.mergeIntercept](...values: Fs.Intercept[]): Fs.Intercept {
-    let baseUrl = this.config.baseUrl
+    let baseUrl = this._baseUrl
     for (const value of values) {
       if (value?.baseUrl === undefined) continue
       baseUrl = toBaseUrl(value.baseUrl, baseUrl === undefined ? undefined : new URL(baseUrl))
@@ -706,17 +722,26 @@ export class Fs extends Service<Fs.Intercept> {
   /**
    * Create a symbolic link at `path` that stores `target` as given. A relative
    * target is relative to the directory of the link. An existing entry at
-   * `path` fails with `AlreadyExists`.
+   * `path` fails with `AlreadyExists`, and a `target` containing an unpaired
+   * surrogate fails with `InvalidPath`.
    */
   async symlink(target: string, path: Path): Promise<void> {
     if (typeof target !== 'string') {
       throw new TypeError(`expected the target of a link as a string, got ${typeof target}`)
     }
     const url = this.resolve(path)
+    // Storage that encodes link targets as UTF-8 replaces unpaired surrogates with U+FFFD, which can point to another entry.
+    if (!target.isWellFormed()) {
+      throw new FsError('InvalidPath', url, `expected a well-formed string as the target of a link, got ${JSON.stringify(target)}`)
+    }
     return this._provider(url, 'symlink').symlink(target, url)
   }
 
-  /** Return the target of a symbolic link as stored. An entry of another type fails with `NotALink`. */
+  /**
+   * Return the target of a symbolic link as stored, as a well-formed string.
+   * An entry of another type fails with `NotALink`, and a target that cannot
+   * be represented as a well-formed string fails with `InvalidPath`.
+   */
   async readlink(path: Path): Promise<string> {
     const url = this.resolve(path)
     const { target } = await this._provider(url, 'readlink').readlink(url)
@@ -962,7 +987,11 @@ export interface FsProvider {
   copy?(src: URL, dest: URL, options: Required<Pick<WriteOptions, 'exclusive' | 'atomic'>>): Promise<void>
   /** Create a symbolic link at `url` that stores `target` as given. */
   symlink?(target: string, url: URL): Promise<void>
-  /** Return the target of a symbolic link as stored, and fail with `NotALink` on another entry. */
+  /**
+   * Return the target of a symbolic link as stored, as a well-formed string.
+   * Fail with `NotALink` on another entry, and with `InvalidPath` if the
+   * stored target cannot be represented as a well-formed string.
+   */
   readlink?(url: URL): Promise<ReadlinkResult>
   /**
    * Return the location that `url` designates with every symbolic link
@@ -1025,7 +1054,7 @@ export abstract class BaseFs {
 
   constructor(
     /** Context in which this provider is registered. */
-    protected ctx: Context,
+    protected ctx: Context.Inject<'std:fs'>,
     config: BaseFs.Config,
   ) {
     ctx.std.fs.mount(config.mount, this)

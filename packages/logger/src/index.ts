@@ -2,7 +2,7 @@ import { Context, Fiber, Service, symbols } from 'cordis'
 import { hyphenate } from 'cosmokit'
 
 declare module 'cordis' {
-  interface Context {
+  interface Services {
     /**
      * Logging service, callable to create a named `Logger`.
      * @rename std.logger
@@ -71,6 +71,15 @@ function stringify(value: any) {
     ancestors.push(value)
     return value
   })
+}
+
+// A revoked proxy throws on `instanceof`. Let the object formatter handle it.
+function isError(value: any): value is Error {
+  try {
+    return value instanceof Error
+  } catch {
+    return false
+  }
 }
 
 // Format a value without throwing. A failed formatter falls back to `String(value)` only if
@@ -186,10 +195,22 @@ export class Logger {
    */
   static format(exporter: Exporter, message: Message): string {
     const args = message.args.slice()
-    if (args[0] instanceof Error) {
-      args[0] = args[0].stack || args[0].message
+    const first = args[0]
+    if (isError(first)) {
+      let text: string | undefined
+      try {
+        const value = first.stack
+        if (value) text = String(value)
+      } catch {}
+      if (!text) {
+        try {
+          const value = first.message
+          if (value) text = String(value)
+        } catch {}
+      }
+      if (text) args[0] = text
       args.unshift('%s')
-    } else if (typeof args[0] !== 'string') {
+    } else if (typeof first !== 'string') {
       args.unshift('%o')
     }
 
@@ -332,7 +353,9 @@ export interface LoggerService extends Record<LoggerType, LoggerMethod> {
  * - Logs the errors that the component registry reports for the fibers in its isolation realm.
  * @instance logger
  */
-export class LoggerService extends Service<LoggerService.Intercept> {
+export class LoggerService extends Service.define({
+  provide: 'std:logger',
+})<LoggerService.Intercept> {
   private bufferSize = 1000
   private buffer: Message[] = []
 
@@ -344,10 +367,7 @@ export class LoggerService extends Service<LoggerService.Intercept> {
   _states = new WeakMap<Exporter, { success: number; reported?: number }>()
   private exporters = new Map<number, Exporter>()
 
-  /** Component constructor of the `std:logger` service. */
-  constructor(ctx: Context) {
-    super(ctx, 'std:logger')
-
+  ;[Service.init]() {
     this.exporter({
       colors: 3,
       export: (message) => {
@@ -362,8 +382,8 @@ export class LoggerService extends Service<LoggerService.Intercept> {
       },
     })
 
-    ctx[Context.components].on('error', (fiber, error) => {
-      if (fiber.ctx[Context.isolate]['std:logger'] !== ctx[Context.isolate]['std:logger']) return
+    this.ctx[Context.events].on('error', (fiber, error) => {
+      if (fiber.ctx[Context.isolate]['std:logger'] !== this.ctx[Context.isolate]['std:logger']) return
       fiber.ctx.get('std:logger')?.error(error)
     })
   }
