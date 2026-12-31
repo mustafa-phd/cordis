@@ -2643,6 +2643,67 @@ fn yaml_dump_quotes_literal_merge_key_and_parser_restricts_merge_keys() {
   assert_eq!(literal.get("<<"), Some(&cfg_val!("hello")));
 }
 
+#[test]
+fn yaml_dump_emits_explicit_block_keys_above_1024_bytes_and_round_trips() {
+  // 1. 1024-byte plain key stays implicit (byte-for-byte unchanged) and round-trips.
+  let key_1024 = "a".repeat(1024);
+  let mut obj_1024 = cordis_spec::ConfigObject::new();
+  obj_1024.insert(key_1024.clone(), cfg_val!("ok"));
+  let doc_1024 = ConfigValue::Object(obj_1024);
+  let dumped_1024 = dump_yaml(&doc_1024);
+  assert_eq!(dumped_1024, format!("{key_1024}: ok"));
+  let parsed_1024 = parse_yaml(&dumped_1024);
+  assert!(parsed_1024.errors.is_empty(), "1024-byte key parse errors: {:?}", parsed_1024.errors);
+  assert_eq!(parsed_1024.value, doc_1024);
+
+  // 2. 1025-byte plain key uses explicit `? <key>` syntax and round-trips.
+  let key_1025 = "b".repeat(1025);
+  let mut obj_1025 = cordis_spec::ConfigObject::new();
+  obj_1025.insert(key_1025.clone(), cfg_val!(42));
+  let doc_1025 = ConfigValue::Object(obj_1025);
+  let dumped_1025 = dump_yaml(&doc_1025);
+  assert_eq!(dumped_1025, format!("? {key_1025}\n: 42"));
+  let parsed_1025 = parse_yaml(&dumped_1025);
+  assert!(parsed_1025.errors.is_empty(), "1025-byte key parse errors: {:?}", parsed_1025.errors);
+  assert_eq!(parsed_1025.value, doc_1025);
+
+  // 3. 600-quote escaped key (1202 rendered bytes) triggers explicit syntax and round-trips.
+  let key_quotes = "\"".repeat(600);
+  let mut obj_quotes = cordis_spec::ConfigObject::new();
+  obj_quotes.insert(key_quotes, cfg_val!(true));
+  let doc_quotes = ConfigValue::Object(obj_quotes);
+  let dumped_quotes = dump_yaml(&doc_quotes);
+  assert!(dumped_quotes.starts_with("? \""), "expected explicit quoted key:\n{dumped_quotes}");
+  let parsed_quotes = parse_yaml(&dumped_quotes);
+  assert!(parsed_quotes.errors.is_empty(), "600-quote key parse errors: {:?}", parsed_quotes.errors);
+  assert_eq!(parsed_quotes.value, doc_quotes);
+
+  // 4. 1025-byte key in a sequence-item object aligns `:` under `?` and preserves sibling keys.
+  let mut seq_item = cordis_spec::ConfigObject::new();
+  seq_item.insert(key_1025.clone(), cfg_val!("first"));
+  seq_item.insert("short".to_owned(), cfg_val!(2));
+  let mut seq_item_second = cordis_spec::ConfigObject::new();
+  seq_item_second.insert("head".to_owned(), cfg_val!(1));
+  seq_item_second.insert(key_1025.clone(), cfg_val!({ "nested_in_seq": [1, 2] }));
+  let doc_seq = ConfigValue::Array(vec![ConfigValue::Object(seq_item), ConfigValue::Object(seq_item_second)]);
+  let dumped_seq = dump_yaml(&doc_seq);
+  assert!(dumped_seq.starts_with(&format!("- ? {key_1025}\n  : first\n  short: 2")), "unexpected sequence-item layout:\n{dumped_seq}");
+  let parsed_seq = parse_yaml(&dumped_seq);
+  assert!(parsed_seq.errors.is_empty(), "sequence-item long key parse errors: {:?}", parsed_seq.errors);
+  assert_eq!(parsed_seq.value, doc_seq);
+
+  // 5. 1025-byte key with nested container values (object and array) round-trips losslessly.
+  let mut obj_nested = cordis_spec::ConfigObject::new();
+  obj_nested.insert(key_1025.clone(), cfg_val!({ "inner": "val", "nums": [10, 20] }));
+  obj_nested.insert("c".repeat(1025), cfg_val!([{"k": "v"}, 3]));
+  let doc_nested = ConfigValue::Object(obj_nested);
+  let dumped_nested = dump_yaml(&doc_nested);
+  assert!(dumped_nested.contains(&format!("? {key_1025}\n:\n  inner: val")), "unexpected nested container layout:\n{dumped_nested}");
+  let parsed_nested = parse_yaml(&dumped_nested);
+  assert!(parsed_nested.errors.is_empty(), "nested container long key parse errors: {:?}", parsed_nested.errors);
+  assert_eq!(parsed_nested.value, doc_nested);
+}
+
 #[cfg(feature = "json")]
 #[test]
 fn run_config_diff_key_reports_not_found_when_missing_in_both_modes() {
