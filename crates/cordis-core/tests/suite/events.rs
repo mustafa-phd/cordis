@@ -7590,30 +7590,7 @@ async fn wave30_wildcard_merge_cache_boundary_emit_async_and_emit_mut() {
 
 #[tokio::test]
 async fn drive_fast_fut_polls_pending_listeners_once_per_wake() {
-  use std::{
-    future::Future,
-    pin::Pin,
-    task::{Context as TaskContext, Poll},
-  };
-
-  struct YieldOnce<T> {
-    polls: Arc<AtomicUsize>,
-    yielded: bool,
-    val: Option<T>,
-  }
-  impl<T: Unpin> Future for YieldOnce<T> {
-    type Output = T;
-    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<T> {
-      self.polls.fetch_add(1, Ordering::SeqCst);
-      if !self.yielded {
-        self.yielded = true;
-        cx.waker().wake_by_ref();
-        Poll::Pending
-      } else {
-        Poll::Ready(self.val.take().unwrap())
-      }
-    }
-  }
+  use crate::common::YieldOnce;
 
   cordis_core::event_key!(SinglePollMutEv => "w34/single-poll-mut", MutAsyncMode, Vec<&'static str>);
   cordis_core::event_key!(SinglePollAsyncEv => "w34/single-poll-async", AsyncMode, u32);
@@ -7625,7 +7602,7 @@ async fn drive_fast_fut_polls_pending_listeners_once_per_wake() {
     .on_mut_async::<SinglePollMutEv, _, _>(
       move |mut v, ctrl| {
         v.push("l1");
-        YieldOnce { polls: Arc::clone(&c1), yielded: false, val: Some(Ok((v, ctrl))) }
+        YieldOnce::new(Arc::clone(&c1), move |_| Ok((v, ctrl)))
       },
       opt_p(1),
     )
@@ -7634,7 +7611,7 @@ async fn drive_fast_fut_polls_pending_listeners_once_per_wake() {
     .on_mut_async::<SinglePollMutEv, _, _>(
       move |mut v, ctrl| {
         v.push("l2");
-        YieldOnce { polls: Arc::clone(&c2), yielded: false, val: Some(Ok((v, ctrl))) }
+        YieldOnce::new(Arc::clone(&c2), move |_| Ok((v, ctrl)))
       },
       opt_p(2),
     )
@@ -7648,8 +7625,8 @@ async fn drive_fast_fut_polls_pending_listeners_once_per_wake() {
 
   let (a1, a2) = (cnt_new(), cnt_new());
   let (ac1, ac2) = (Arc::clone(&a1), Arc::clone(&a2));
-  let _da1 = root.on_async::<SinglePollAsyncEv, _, _>(move |_| YieldOnce { polls: Arc::clone(&ac1), yielded: false, val: Some(Ok(())) }, opt_p(1)).unwrap();
-  let _da2 = root.on_async::<SinglePollAsyncEv, _, _>(move |_| YieldOnce { polls: Arc::clone(&ac2), yielded: false, val: Some(Ok(())) }, opt_p(2)).unwrap();
+  let _da1 = root.on_async::<SinglePollAsyncEv, _, _>(move |_| YieldOnce::new(Arc::clone(&ac1), |_| Ok(())), opt_p(1)).unwrap();
+  let _da2 = root.on_async::<SinglePollAsyncEv, _, _>(move |_| YieldOnce::new(Arc::clone(&ac2), |_| Ok(())), opt_p(2)).unwrap();
 
   root.emit_async::<SinglePollAsyncEv>(Arc::new(7)).await.unwrap();
   assert_eq!(a1.load(Ordering::SeqCst), 2, "async listener 1 must be polled exactly twice");

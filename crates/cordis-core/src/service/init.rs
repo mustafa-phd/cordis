@@ -434,7 +434,7 @@ impl ScopeStore {
   fn drain_disposables(inner: &ScopeStoreInner) -> Vec<Disposable> {
     std::mem::take(&mut *lock(&inner.disposables))
   }
-  fn finish_dispose_sync(&self, inner: &ScopeStoreInner, drained: Vec<Disposable>) -> Result<(), CoreError> {
+  fn finish_dispose_sync(inner: &ScopeStoreInner, drained: Vec<Disposable>) -> Result<(), CoreError> {
     Self::detach_owner_hook(inner);
     let mut first_err = None;
     for d in drained.into_iter().rev() {
@@ -474,7 +474,7 @@ impl ScopeStore {
         }
         std::mem::take(&mut *list)
       };
-      return self.finish_dispose_sync(inner, drained);
+      return Self::finish_dispose_sync(inner, drained);
     };
     let drained = {
       let mut list = lock(&inner.disposables);
@@ -492,7 +492,7 @@ impl ScopeStore {
         Err(_) => return Err(CoreError::AsyncDisposalRequired),
       }
     };
-    self.finish_dispose_sync(inner, drained)
+    Self::finish_dispose_sync(inner, drained)
   }
   pub(crate) fn dispose(&self) -> BoxFuture<'_, Result<(), CoreError>> {
     Box::pin(async move {

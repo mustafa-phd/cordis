@@ -591,23 +591,7 @@ async fn eventbus_tls_does_not_alias_sync_and_async_wildcard_epochs() {
 
 #[tokio::test]
 async fn parallel_async_and_collect_fast_paths_do_not_double_poll_pending_futures() {
-  struct YieldOnce {
-    polls: Arc<AtomicUsize>,
-    yielded: bool,
-  }
-  impl std::future::Future for YieldOnce {
-    type Output = Result<usize, CoreError>;
-    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
-      let n = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
-      if !self.yielded {
-        self.yielded = true;
-        cx.waker().wake_by_ref();
-        std::task::Poll::Pending
-      } else {
-        std::task::Poll::Ready(Ok(n))
-      }
-    }
-  }
+  use crate::common::YieldOnce;
 
   struct ParUnitEv;
   impl EventKey for ParUnitEv {
@@ -635,7 +619,7 @@ async fn parallel_async_and_collect_fast_paths_do_not_double_poll_pending_future
         .on_async_default::<ParUnitEv, _, _>(move |_| {
           let p = Arc::clone(&p);
           async move {
-            let _ = YieldOnce { polls: p, yielded: false }.await?;
+            let _ = YieldOnce::new(p, Ok::<_, CoreError>).await?;
             Ok(())
           }
         })
@@ -653,7 +637,7 @@ async fn parallel_async_and_collect_fast_paths_do_not_double_poll_pending_future
   for _ in 0..4 {
     let polls = Arc::new(AtomicUsize::new(0));
     let p = Arc::clone(&polls);
-    collect_disps.push(root.on_async_default::<ParCollectEv, _, _>(move |_| YieldOnce { polls: Arc::clone(&p), yielded: false }).unwrap());
+    collect_disps.push(root.on_async_default::<ParCollectEv, _, _>(move |_| YieldOnce::new(Arc::clone(&p), Ok)).unwrap());
     collect_polls.push(polls);
   }
   let outs = root.parallel_collect::<ParCollectEv>(Arc::new(()), 2).await.unwrap();

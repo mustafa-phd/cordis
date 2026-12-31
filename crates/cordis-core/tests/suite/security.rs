@@ -1355,13 +1355,8 @@ async fn wave39a_traced_dispatch_reports_filter_by_caller_ancestry_on_context_an
 
 #[tokio::test]
 async fn wave43a_derived_root_context_isolation_and_fiber_error_report_hardening() {
-  use cordis_core::{RealmId, Service};
-
-  struct IsoSvc;
-  impl Service for IsoSvc {
-    const NAME: &'static str = "w43a.sec.iso_svc";
-    type Metadata = ();
-  }
+  use crate::common::IsoSvc;
+  use cordis_core::RealmId;
 
   cordis_core::event_key!(IsoEv => "wave43a.sec.iso", u32);
 
@@ -1575,13 +1570,9 @@ async fn non_admin_root_fiber_hook_entry_cannot_observe_fiber_error_reports() {
 
 #[tokio::test]
 async fn caller_fiber_introspection_isolation_across_derived_and_child_contexts() {
+  use crate::common::IsoSvc;
   use cordis_core::RealmId;
 
-  struct IsoSvc;
-  impl Service for IsoSvc {
-    const NAME: &'static str = "sec.inspect_iso_svc";
-    type Metadata = ();
-  }
   struct InspectEv;
   impl EventKey for InspectEv {
     const NAME: &'static str = "sec/inspect-isolation";
