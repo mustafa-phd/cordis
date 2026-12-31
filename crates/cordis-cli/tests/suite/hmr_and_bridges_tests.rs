@@ -3772,3 +3772,65 @@ crate::common::mt_test!(wasm_head_hook_error_reaches_strict_ssr_render_head, asy
   fiber.dispose().await.unwrap();
   rt.shutdown().await;
 });
+
+#[cfg(feature = "hmr")]
+crate::common::mt_test!(hmr_loads_verifies_and_watches_slsa_provenance_sidecars, async {
+  use cordis_package_wasm::{DEFAULT_SLSA_BUILD_TYPE, DEFAULT_SLSA_BUILDER_ID, SlsaProvenancePolicy, sign_wasm_slsa_provenance, wasm_provenance_sidecar_path};
+
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let policy = SlsaProvenancePolicy::new().allow_builder(DEFAULT_SLSA_BUILDER_ID).allow_builder("https://ci.example.com/builders/alt@v1").allow_build_type(DEFAULT_SLSA_BUILD_TYPE);
+  let loader = strict_wasm_loader(&[kp.public_key()]).with_provenance_policy(policy);
+
+  let dir = TestProject::new("hmr-slsa-prov");
+  let wasm_path = dir.path().join("prov.wasm");
+  let prov_path = wasm_provenance_sidecar_path(&wasm_path);
+  let (w1, w2) = (v_bytes("v1", 1, b"e1"), v_bytes("v2", 2, b"e2"));
+
+  write_signed_wasm(&kp, &wasm_path, &w1, Some("prov"));
+  let dsse1 = sign_wasm_slsa_provenance(kp.secret_key(), &w1, "prov", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
+  wr(&prov_path, dsse1.to_json().unwrap());
+
+  let ctx = Context::new();
+  let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
+  let man = WasmPluginManifest::new("prov");
+  let obs = WasmPluginObserver::new();
+  let comp = load_comp(&loader, &wasm_path, &man, Some(obs.clone())).await;
+  hmr.register(&wasm_path, comp.clone(), man, Some(obs)).unwrap();
+  mount_comp(&ctx, comp).await;
+  let gen1 = hmr.component_generation(&wasm_path).unwrap();
+  assert_eq!(gen1, 1);
+
+  // 1. Manual reload succeeds when .wasm, .wasm.sig, and .wasm.intoto.json are updated together.
+  write_signed_wasm(&kp, &wasm_path, &w2, Some("prov"));
+  let dsse2 = sign_wasm_slsa_provenance(kp.secret_key(), &w2, "prov", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
+  wr(&prov_path, dsse2.to_json().unwrap());
+  let ev_ok = hmr.reload_path(&wasm_path).await;
+  assert!(matches!(ev_ok, ReloadEvent::Reloaded { ref plugin_name, replaced_fibers: 1, .. } if plugin_name == "prov"), "expected Reloaded, got {ev_ok:?}");
+  let gen2 = hmr.component_generation(&wasm_path).unwrap();
+  assert_eq!(gen2, 2);
+  assert_eq!(hmr.latest_observer(&wasm_path).unwrap().latest_handle().unwrap().call_service_typed::<(), PluginVersion>("meta", "version", &()).await.unwrap().build, 2);
+
+  // 2. Missing .wasm.intoto.json fails reload and keeps previous generation.
+  std::fs::remove_file(&prov_path).unwrap();
+  let ev_missing = hmr.reload_path(&wasm_path).await;
+  assert!(matches!(ev_missing, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, .. }, .. }), "expected Compile failure for missing provenance, got {ev_missing:?}");
+  assert_eq!(hmr.component_generation(&wasm_path).unwrap(), gen2);
+
+  // 3. Tampered .wasm.intoto.json (disallowed builder) fails reload and keeps previous generation.
+  let bad_dsse = sign_wasm_slsa_provenance(kp.secret_key(), &w2, "prov", "https://untrusted.builder.example/v9", DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
+  wr(&prov_path, bad_dsse.to_json().unwrap());
+  let ev_bad = hmr.reload_path(&wasm_path).await;
+  assert!(matches!(ev_bad, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, .. }, .. }), "expected Compile failure for disallowed builder, got {ev_bad:?}");
+  assert_eq!(hmr.component_generation(&wasm_path).unwrap(), gen2);
+
+  // 4. Watcher detects .wasm.intoto.json-only update and triggers a reload even when .wasm is unchanged.
+  let mut rx = hmr.subscribe();
+  let (_fs, _watcher) = watch_ready(&hmr, dir.path()).await;
+  let alt_dsse = sign_wasm_slsa_provenance(kp.secret_key(), &w2, "prov", "https://ci.example.com/builders/alt@v1", DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
+  wr(&prov_path, alt_dsse.to_json().unwrap());
+  let ev_watch = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. })).await;
+  assert!(matches!(ev_watch, ReloadEvent::Reloaded { ref plugin_name, replaced_fibers: 1, .. } if plugin_name == "prov"), "expected watcher Reloaded on .wasm.intoto.json edit, got {ev_watch:?}");
+  assert_eq!(hmr.component_generation(&wasm_path).unwrap(), 3);
+
+  hmr.dispose();
+});

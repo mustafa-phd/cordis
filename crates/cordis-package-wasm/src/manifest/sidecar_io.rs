@@ -144,6 +144,13 @@ impl<'a> WasmIoAnchor<'a> {
     ConfinedWasmBundle { wasm_path: s.wasm_path, wasm_bytes, sig_path: s.sig_path, sig_bytes: s.sig_bytes, manifest_path: s.manifest_path, manifest_bytes: s.manifest_bytes }
   }
 }
+/// Reads optional `.wasm.intoto.json` provenance sidecar bytes for `wasm_path` under a single
+/// `CapDir` anchor when `base_dir` is provided (or leaf-nofollow when unconfined).
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+pub fn read_confined_wasm_provenance(wasm_path: &Path, base_dir: Option<&Path>, max_bytes: usize) -> Result<Option<(PathBuf, Vec<u8>)>, WasmHostError> {
+  let io = WasmIoAnchor::open(wasm_path, base_dir, "provenance", "wasm base directory")?;
+  io.read_optional_file(&crate::signature::wasm_provenance_sidecar_path(io.target_path()), max_bytes, "provenance")
+}
 /// Reads optional `.wasm.sig` and sidecar manifest bytes for `wasm_path` under a single `CapDir`
 /// anchor when `base_dir` is provided (or leaf-nofollow when unconfined), without opening or
 /// reading the `.wasm` artifact itself.

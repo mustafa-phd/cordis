@@ -186,3 +186,52 @@ async fn slsa_provenance_cached_plugin_revalidates_on_into_component() {
   let art_err = revoked_art_loader.into_component(compiled, ComponentOptions::default()).err().expect("revoked artifact signer must fail");
   assert!(art_err.to_string().to_ascii_lowercase().contains("revoked"), "expected artifact revocation error, got: {art_err}");
 }
+
+#[tokio::test]
+async fn slsa_provenance_loader_binds_subject_name_and_accepts_multi_subject() {
+  use cordis_integrity::{DsseEnvelope, InTotoStatement, ResourceDescriptor, SlsaBuildDefinition, SlsaBuilder, SlsaProvenanceV1, SlsaRunDetails, blake3_hash};
+
+  let wasm = build_static_plugin_wasm(b"slsa-subject-binding", b"ev");
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let mut trust = TrustStore::new();
+  let key_id = trust.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let policy = SlsaProvenancePolicy::new().allow_builder(DEFAULT_SLSA_BUILDER_ID).allow_build_type(DEFAULT_SLSA_BUILD_TYPE);
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_trust_store(trust).with_trust_policy(WasmTrustPolicy::Strict).with_provenance_policy(policy);
+  let sig_env = sign_wasm_artifact(kp.secret_key(), &wasm, Some("plug".into()), None).unwrap();
+
+  // 1. Single-subject provenance with matching digest but wrong subject name must be rejected.
+  let wrong_name_dsse = sign_wasm_slsa_provenance(kp.secret_key(), &wasm, "other-plugin", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
+  let before = loader.ledger_snapshot().total_count();
+  let err = loader
+    .compile(WasmSource::bytes("plug", wasm.clone()), CompileOptions::default().with_envelope(sig_env.clone()).with_provenance(wrong_name_dsse))
+    .await
+    .err()
+    .expect("mismatched single-subject provenance name must be rejected");
+  assert!(err.to_string().contains("subject") || err.to_string().contains("provenance") || err.to_string().contains("SLSA"), "unexpected error: {err}");
+  assert!(loader.ledger_snapshot().total_count() > before);
+
+  // 2. Multi-subject in-toto statement containing the verified plugin name succeeds.
+  let provenance = SlsaProvenanceV1 {
+    build_definition: SlsaBuildDefinition { build_type: DEFAULT_SLSA_BUILD_TYPE.into(), external_parameters: BTreeMap::new(), internal_parameters: None, resolved_dependencies: Vec::new() },
+    run_details: SlsaRunDetails { builder: SlsaBuilder { id: DEFAULT_SLSA_BUILDER_ID.into(), version: BTreeMap::new(), builder_dependencies: Vec::new() }, metadata: None, byproducts: Vec::new() },
+  };
+  let multi_stmt =
+    InTotoStatement::slsa_v1(vec![ResourceDescriptor::with_blake3("sibling-plugin", blake3_hash(b"other-bytes")), ResourceDescriptor::with_blake3("plug", blake3_hash(&wasm))], provenance);
+  let multi_dsse = DsseEnvelope::sign_statement(kp.secret_key(), &multi_stmt).unwrap();
+  let compiled = loader
+    .compile(WasmSource::bytes("plug", wasm.clone()), CompileOptions::default().with_envelope(sig_env).with_provenance(multi_dsse.clone()))
+    .await
+    .unwrap()
+    .expect("multi-subject provenance matching verified plugin name must succeed");
+  assert_eq!(compiled.signer_key_id(), Some(key_id));
+
+  // 3. Same multi-subject statement rejected when loaded under an unattested plugin name.
+  let other_sig = sign_wasm_artifact(kp.secret_key(), &wasm, Some("unlisted-plugin".into()), None).unwrap();
+  let err = loader
+    .compile(WasmSource::bytes("unlisted-plugin", wasm), CompileOptions::default().with_envelope(other_sig).with_provenance(multi_dsse))
+    .await
+    .err()
+    .expect("multi-subject provenance must reject unattested plugin name");
+  assert!(err.to_string().contains("subject") || err.to_string().contains("provenance") || err.to_string().contains("SLSA"), "unexpected error: {err}");
+}

@@ -6,7 +6,7 @@ pub use cordis_integrity::{
 };
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, sidecar_path_for};
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_integrity::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey};
+use cordis_integrity::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey, PostcardCodec};
 use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -475,26 +475,30 @@ fn read_bounded_trust_file(file: std::fs::File, err_path: impl Fn() -> PathBuf, 
   })
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn merge_trust_bytes(store: &mut TrustStore, name: Option<&str>, bytes: &[u8]) -> Result<(), IntegrityError> {
-  if name.is_some_and(|n| has_ext_ci(n, &[".pk", ".pub"])) && bytes.len() == ML_DSA_65_PUBLIC_KEY_LEN {
-    let pk = MlDsa65PublicKey::try_from_slice(bytes)?;
-    if !store.is_revoked(&pk.key_id()) {
-      store.insert(pk)?;
+fn merge_trust_bytes(store: &mut TrustStore, name: Option<&str>, bytes: &[u8], roles: KeyRoles) -> Result<(), IntegrityError> {
+  if name.is_some_and(|n| has_ext_ci(n, &[".pk", ".pub"])) {
+    let pk_opt = if bytes.len() == ML_DSA_65_PUBLIC_KEY_LEN { Some(MlDsa65PublicKey::try_from_slice(bytes)?) } else { MlDsa65PublicKey::from_postcard(bytes).ok() };
+    if let Some(pk) = pk_opt {
+      if !store.is_revoked(&pk.key_id()) {
+        store.insert_with_roles(pk, roles)?;
+      }
+      return Ok(());
     }
-    return Ok(());
   }
   store.try_extend_from(TrustStore::from_postcard(bytes)?)
 }
 /// Loads a [`TrustStore`] from a single regular file or a directory of `.pk` / `.pub` /
-/// `.trust.postcard` files with strict symlink/non-regular-file rejection and size/count bounds.
+/// `.trust.postcard` files with strict symlink/non-regular-file rejection and size/count bounds,
+/// assigning `roles` to raw/postcard `.pk`/`.pub` public keys while preserving roles and
+/// revocations embedded in `.trust.postcard` files.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn load_trust_store_from_path(path: &Path) -> Result<TrustStore, IntegrityError> {
+pub fn load_trust_store_from_path_with_roles(path: &Path, roles: KeyRoles) -> Result<TrustStore, IntegrityError> {
   use cordis_fs::local::safe_open::{PathTarget, open_path_nofollow, open_regular_file_in_dir};
   let (mut scratch, mut store) = (Vec::new(), TrustStore::new());
   match open_path_nofollow(path).map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { IntegrityError::Serialization(e.to_string()) } else { trust_path_io_err(path, e) })? {
     PathTarget::File(file) => {
       read_bounded_trust_file(file, || path.to_path_buf(), TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, &mut scratch)?;
-      merge_trust_bytes(&mut store, path.file_name().and_then(|n| n.to_str()), &scratch)?;
+      merge_trust_bytes(&mut store, path.file_name().and_then(|n| n.to_str()), &scratch, roles)?;
     }
     PathTarget::Dir(dir) => {
       let mut names = Vec::new();
@@ -522,9 +526,15 @@ pub fn load_trust_store_from_path(path: &Path) -> Result<TrustStore, IntegrityEr
       for name in names {
         let file = open_regular_file_in_dir(&dir, &name, false).map_err(|e| trust_path_io_err(&path.join(&name), e))?;
         read_bounded_trust_file(file, || path.join(&name), TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, &mut scratch)?;
-        merge_trust_bytes(&mut store, name.to_str(), &scratch)?;
+        merge_trust_bytes(&mut store, name.to_str(), &scratch, roles)?;
       }
     }
   }
   Ok(store)
+}
+/// Loads a [`TrustStore`] from a single regular file or a directory of `.pk` / `.pub` /
+/// `.trust.postcard` files with strict symlink/non-regular-file rejection and size/count bounds.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_trust_store_from_path(path: &Path) -> Result<TrustStore, IntegrityError> {
+  load_trust_store_from_path_with_roles(path, KeyRoles::OPERATIONAL)
 }

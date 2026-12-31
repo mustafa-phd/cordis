@@ -54,10 +54,11 @@ impl WasmHmr {
     let limits = crate::wasm_host::validate_manifest_policy(l, &manifest).map_err(HmrError::WasmHost)?;
     let existing_key = lock(&self.inner.plugins).get_key_value(p).map(|(k, _)| k.clone());
     let key = existing_key.unwrap_or_else(|| crate::canonical_key_path(p));
-    let (digest, sig_digest, manifest_digest) = (
+    let (digest, sig_digest, manifest_digest, prov_digest) = (
       Self::hash_bounded_file(&key, limits.max_wasm_module_bytes).unwrap_or(Blake3Hash::ZERO),
       Self::hash_bounded_file(&wasm_signature_sidecar_path(&key), MAX_SIGNATURE_FILE_BYTES),
       cordis_package_wasm::find_wasm_sidecar_manifest(&key).and_then(|p| Self::hash_bounded_file(&p, MAX_MANIFEST_FILE_BYTES)),
+      l.provenance_policy().and_then(|_| Self::hash_bounded_file(&wasm_provenance_sidecar_path(&key), MAX_DSSE_ENVELOPE_BYTES)),
     );
     let canon_sidecar_base = reload_context.as_ref().and_then(|rc| rc.base_dir.as_deref()).or_else(|| non_empty_parent(&key)).and_then(|b| std::fs::canonicalize(b).ok()).map(Arc::<Path>::from);
     let entry = Entry {
@@ -70,6 +71,7 @@ impl WasmHmr {
       digest,
       sig_digest,
       manifest_digest,
+      prov_digest,
       canon_sidecar_base,
       reload_context,
     };
@@ -152,6 +154,11 @@ impl WasmHmr {
       }
     }
   }
+  fn strip_provenance_suffix(s: &str) -> Option<&str> {
+    let ext = b".intoto.json";
+    let b = s.as_bytes();
+    (b.len() > ext.len() && b[b.len() - ext.len()..].eq_ignore_ascii_case(ext)).then(|| &s[..b.len() - ext.len()])
+  }
   fn watch_dir_options(&self) -> WatchOptions {
     let filter = WatchFilter::Predicate(Arc::new(|rel: &str, is_dir: bool| {
       let norm: std::borrow::Cow<'_, str> = if rel.contains('\\') { std::borrow::Cow::Owned(rel.replace('\\', "/")) } else { std::borrow::Cow::Borrowed(rel) };
@@ -167,6 +174,7 @@ impl WasmHmr {
           || is_css_path(t)
           || is_wasm_path(t)
           || t.strip_suffix(".sig").or_else(|| t.strip_suffix(".SIG")).is_some_and(is_wasm_path)
+          || Self::strip_provenance_suffix(t).is_some_and(is_wasm_path)
           || t.rsplit('/').next().and_then(Self::sidecar_manifest_wasm_name).is_some())
     }));
     let d_ms = u64::try_from(self.inner.config.debounce.as_millis()).unwrap_or(u64::MAX);
@@ -186,6 +194,8 @@ impl WasmHmr {
       let fname = p.file_name().and_then(|n| n.to_str());
       let ch = if let Some(stem) = fname.and_then(|f| f.strip_suffix(".sig").or_else(|| f.strip_suffix(".SIG"))).filter(|s| is_wasm_path(s)) {
         Change::WasmSig(p.with_file_name(stem))
+      } else if let Some(stem) = fname.and_then(Self::strip_provenance_suffix).filter(|s| is_wasm_path(s)) {
+        Change::WasmProvenance(p.with_file_name(stem))
       } else if let Some(wasm_name) = fname.and_then(Self::sidecar_manifest_wasm_name) {
         Change::WasmManifest(p.with_file_name(wasm_name))
       } else {
@@ -307,11 +317,11 @@ impl WasmHmr {
       let (target, canon_base) =
         match Self::resolve_reload_target(&prep_key, prep_loader.module_root(), prep_rc.as_ref().and_then(|rc| rc.base_dir.as_deref()), sidecar_base, prev_canon_base.as_deref()) {
           Ok(v) => v,
-          Err(err) => return (None, None, Err(err.to_string())),
+          Err(err) => return (None, None, None, Err(err.to_string())),
         };
       let sidecars = match cordis_package_wasm::manifest::sidecar_io::read_confined_wasm_sidecars(&target, canon_base.as_deref(), MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES) {
         Ok(s) => s,
-        Err(err) => return (None, None, Err(err.to_string())),
+        Err(err) => return (None, None, None, Err(err.to_string())),
       };
       let resolve_effective = |sig_path: Option<&Path>, sig_bytes: Option<&[u8]>, manifest_path: Option<&Path>, manifest_bytes: Option<&[u8]>| -> Result<_, String> {
         let (cur_sig, cur_man) = (sig_bytes.map(blake3_hash), manifest_bytes.map(blake3_hash));
@@ -341,47 +351,67 @@ impl WasmHmr {
       let (cur_sig, cur_man, effective, detached_env, max_bytes) =
         match resolve_effective(sidecars.sig_path.as_deref(), sidecars.sig_bytes.as_deref(), sidecars.manifest_path.as_deref(), sidecars.manifest_bytes.as_deref()) {
           Ok(v) => v,
-          Err(err) => return (sidecars.sig_bytes.as_deref().map(blake3_hash), sidecars.manifest_bytes.as_deref().map(blake3_hash), Err(err)),
+          Err(err) => return (sidecars.sig_bytes.as_deref().map(blake3_hash), sidecars.manifest_bytes.as_deref().map(blake3_hash), None, Err(err)),
         };
       let bundle = match cordis_package_wasm::read_confined_wasm_bundle(&target, canon_base.as_deref(), max_bytes, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES) {
         Ok(b) => b,
-        Err(err) => return (cur_sig, cur_man, Err(err.to_string())),
+        Err(err) => return (cur_sig, cur_man, None, Err(err.to_string())),
+      };
+      let (cur_prov, prov_env) = if prep_loader.provenance_policy().is_some() {
+        match cordis_package_wasm::manifest::sidecar_io::read_confined_wasm_provenance(&target, canon_base.as_deref(), MAX_DSSE_ENVELOPE_BYTES) {
+          Ok(Some((p, bytes))) => {
+            let h = blake3_hash(&bytes);
+            let json = match std::str::from_utf8(&bytes) {
+              Ok(j) => j,
+              Err(e) => return (cur_sig, cur_man, Some(h), Err(format!("invalid provenance UTF-8 {}: {e}", p.display()))),
+            };
+            match DsseEnvelope::from_json(json) {
+              Ok(env) => (Some(h), Some(env)),
+              Err(e) => return (cur_sig, cur_man, Some(h), Err(format!("invalid provenance envelope {}: {e}", p.display()))),
+            }
+          }
+          Ok(None) => (None, None),
+          Err(err) => return (cur_sig, cur_man, Some(Blake3Hash::ZERO), Err(err.to_string())),
+        }
+      } else {
+        (None, None)
       };
       if bundle.sig_bytes == sidecars.sig_bytes && bundle.manifest_bytes == sidecars.manifest_bytes {
-        (cur_sig, cur_man, Ok((effective, bundle.wasm_bytes, detached_env)))
+        (cur_sig, cur_man, cur_prov, Ok((effective, bundle.wasm_bytes, detached_env, prov_env)))
       } else {
         match resolve_effective(bundle.sig_path.as_deref(), bundle.sig_bytes.as_deref(), bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref()) {
           Ok((cur_sig, cur_man, effective, detached_env, max_bytes)) => {
             let res = ensure(bundle.wasm_bytes.len() <= max_bytes, || WasmHostError::FileTooLarge { path: prep_key.clone(), actual_bytes: bundle.wasm_bytes.len() as u64, max_bytes }.to_string())
-              .map(|()| (effective, bundle.wasm_bytes, detached_env));
-            (cur_sig, cur_man, res)
+              .map(|()| (effective, bundle.wasm_bytes, detached_env, prov_env));
+            (cur_sig, cur_man, cur_prov, res)
           }
-          Err(err) => (bundle.sig_bytes.as_deref().map(blake3_hash), bundle.manifest_bytes.as_deref().map(blake3_hash), Err(err)),
+          Err(err) => (bundle.sig_bytes.as_deref().map(blake3_hash), bundle.manifest_bytes.as_deref().map(blake3_hash), cur_prov, Err(err)),
         }
       }
     })
     .await;
-    let (cur_sig_digest, cur_manifest_digest, prep_inner) = match prep_res {
+    let (cur_sig_digest, cur_manifest_digest, cur_prov_digest, prep_inner) = match prep_res {
       Ok(v) => v,
       Err(e) => return compile_err(&fallback_name, format!("reload preparation task failed: {e}")),
     };
-    let (sig_unchanged, manifest_unchanged) = (cur_sig_digest == e.sig_digest, cur_manifest_digest == e.manifest_digest);
+    let (sig_unchanged, manifest_unchanged, prov_unchanged) = (cur_sig_digest == e.sig_digest, cur_manifest_digest == e.manifest_digest, cur_prov_digest == e.prov_digest);
     let invalidate_digests = || {
-      if (!sig_unchanged || !manifest_unchanged)
+      if (!sig_unchanged || !manifest_unchanged || !prov_unchanged)
         && let Some(slot) = lock(&self.inner.plugins).get_mut(&key)
       {
         (!sig_unchanged).then(|| slot.sig_digest = Some(Blake3Hash::ZERO));
         (!manifest_unchanged).then(|| slot.manifest_digest = Some(Blake3Hash::ZERO));
+        (!prov_unchanged).then(|| slot.prov_digest = Some(Blake3Hash::ZERO));
       }
     };
-    let (effective_manifest, preread_wasm, detached_envelope) = match prep_inner {
+    let (effective_manifest, preread_wasm, detached_envelope, provenance) = match prep_inner {
       Ok(v) => v,
       Err(msg) => return (invalidate_digests(), compile_err(&fallback_name, msg)).1,
     };
     let name = Some(effective_manifest.name.trim()).filter(|n| !n.is_empty()).map_or(fallback_name, str::to_owned);
-    let skip = (skip_unchanged && sig_unchanged && manifest_unchanged && e.digest != Blake3Hash::ZERO).then_some(e.digest);
+    let skip = (skip_unchanged && sig_unchanged && manifest_unchanged && prov_unchanged && e.digest != Blake3Hash::ZERO).then_some(e.digest);
     let source = WasmSource::bytes(name.clone(), preread_wasm);
-    let comp = match loader.compile(source, CompileOptions { envelope: detached_envelope, provenance: None, manifest: Some((*effective_manifest).clone()), skip_if_digest: skip }).await {
+    let comp = match loader.compile(source, CompileOptions { envelope: detached_envelope, provenance, manifest: Some((*effective_manifest).clone()), skip_if_digest: skip }).await {
       Ok(Some(c)) => c,
       Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
       Err(er) => return (invalidate_digests(), compile_err(&name, er.to_string())).1,
@@ -412,8 +442,8 @@ impl WasmHmr {
       return mk_err(&name, ReloadErrorPhase::SettleRollback, msgs.join("; "), ids);
     }
     _ = lock(&self.inner.plugins).get_mut(&key).map(|slot| {
-      (slot.component, slot.generation, slot.manifest, slot.observer, slot.digest, slot.sig_digest, slot.manifest_digest) =
-        (new_comp, slot.generation + 1, effective_manifest, obs, digest, cur_sig_digest, cur_manifest_digest);
+      (slot.component, slot.generation, slot.manifest, slot.observer, slot.digest, slot.sig_digest, slot.manifest_digest, slot.prov_digest) =
+        (new_comp, slot.generation + 1, effective_manifest, obs, digest, cur_sig_digest, cur_manifest_digest, cur_prov_digest);
     });
     ReloadEvent::Reloaded { path: pstr, plugin_name: name, replaced_fibers: fibers.len() }
   }
@@ -440,7 +470,7 @@ impl WasmHmr {
           let mut template_events: Vec<(PathBuf, cordis_fs::WatchEventKind)> = Vec::new();
           for ch in batch.items {
             match ch {
-              Change::Wasm(p) | Change::WasmSig(p) | Change::WasmManifest(p) => _ = h.publish_event(h.reload_one(&p, true).await),
+              Change::Wasm(p) | Change::WasmSig(p) | Change::WasmManifest(p) | Change::WasmProvenance(p) => _ = h.publish_event(h.reload_one(&p, true).await),
               Change::Css(p, root) => css_events.push((p, root)),
               #[cfg(feature = "template")]
               Change::Template(p, kind) => template_events.push((p, kind)),

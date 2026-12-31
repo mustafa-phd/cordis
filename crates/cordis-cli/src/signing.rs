@@ -844,25 +844,7 @@ fn load_witness_trust_store_from_paths(paths: &[String]) -> Result<TrustStore, S
   let mut store = TrustStore::new();
   for raw in paths {
     let p = Path::new(raw);
-    let is_raw_pk = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-      let lower = n.to_ascii_lowercase();
-      lower.ends_with(".pk") || lower.ends_with(".pub")
-    });
-    if is_raw_pk && p.is_file() {
-      let bytes = read_bounded_bytes(p, TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES).map_err(|e| format!("read witness key {}: {e}", p.display()))?;
-      let pk_opt = if bytes.len() == cordis_integrity::ML_DSA_65_PUBLIC_KEY_LEN {
-        Some(cordis_integrity::MlDsa65PublicKey::try_from_slice(&bytes).map_err(|e| format!("invalid witness public key {}: {e}", p.display()))?)
-      } else {
-        cordis_integrity::MlDsa65PublicKey::from_postcard(&bytes).ok()
-      };
-      if let Some(pk) = pk_opt {
-        if !store.is_revoked(&pk.key_id()) {
-          store.insert_with_roles(pk, KeyRoles::WITNESS).map_err(|e| format!("register witness key {}: {e}", p.display()))?;
-        }
-        continue;
-      }
-    }
-    let loaded = cordis_package_wasm::load_trust_store_from_path(p).map_err(|e| format!("load witness trust store {}: {e}", p.display()))?;
+    let loaded = cordis_package_wasm::load_trust_store_from_path_with_roles(p, KeyRoles::WITNESS).map_err(|e| format!("load witness trust store {}: {e}", p.display()))?;
     store.try_extend_from(loaded).map_err(|e| format!("merge witness trust store {}: {e}", p.display()))?;
   }
   Ok(store)
@@ -908,12 +890,16 @@ fn run_verify_ledger_inner(ledger_path: &Path, explicit_sig_path: Option<&Path>,
   if let Some(skew) = o.max_witness_skew {
     policy = policy.with_max_witness_skew_secs(skew);
   }
-  ledger.verify_checkpoint(&cp, &policy).map_err(|e| match e {
+  let map_cp_err = |e| match e {
     cordis_integrity::IntegrityError::UntrustedKey(id) => format!("checkpoint signed by untrusted key {id}"),
     other => format!("verify checkpoint failed: {other}"),
-  })?;
-  let verified_witnesses =
-    if o.min_witnesses > 0 || witness_store.is_some() { cp.verify_with_witness_timestamps(&policy).map_err(|e| format!("verify witness cosignatures failed: {e}"))?.len() } else { 0 };
+  };
+  let verified_witnesses = if o.min_witnesses > 0 || witness_store.is_some() {
+    ledger.verify_checkpoint_with_witness_timestamps(&cp, &policy).map_err(map_cp_err)?.len()
+  } else {
+    ledger.verify_checkpoint(&cp, &policy).map_err(map_cp_err)?;
+    0
+  };
   let tiles_verified = if let Some(ref td) = o.tile_dir {
     verify_ledger_tiles(&mut ledger, Path::new(td), Some(&cp))?;
     true
@@ -1129,7 +1115,8 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
       Some(bt) => policy.allow_build_type(bt),
       None => policy.allow_any_build_type(),
     };
-    let (_, stmt) = verify_wasm_slsa_provenance(&store, &bytes, &prov_env, None, &policy).map_err(|e| format!("verify provenance failed: {e}"))?;
+    let subject_name = expected_name.as_deref().or(env.body.plugin_name.as_deref());
+    let (_, stmt) = verify_wasm_slsa_provenance(&store, &bytes, &prov_env, subject_name, &policy).map_err(|e| format!("verify provenance failed: {e}"))?;
     (Some(pp), Some(stmt.predicate.run_details.builder.id), Some(stmt.predicate.build_definition.build_type))
   } else {
     (None, None, None)
