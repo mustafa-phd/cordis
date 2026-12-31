@@ -312,7 +312,7 @@ impl LoggerService {
       crate::with_reentrancy_guard(&IN_ERROR_LOG, || {
         let msg = vec![LogValue::from(report.error.to_string())];
         let ic = report.resolve_intercept(&svc);
-        svc.make_logger(ic.name.filter(|s| !s.is_empty()).unwrap_or_else(|| hyphenate(&report.fiber_name())), ic.level).error(msg);
+        svc.make_logger(ic.name.filter(|s| !s.is_empty()).unwrap_or_else(|| hyphenate(&report.fiber_name())), ic.level).error_err(msg, &report.error);
       });
       Ok(())
     })

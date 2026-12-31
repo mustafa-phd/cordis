@@ -6103,3 +6103,228 @@ fn pooled_message_reflects_same_thread_logger_name_mutation() {
   .join()
   .unwrap();
 }
+
+#[test]
+fn log_value_from_error_handles_single_chain_cycles_and_depth_bounds() {
+  #[derive(Debug)]
+  struct ChainError {
+    msg: String,
+    source: Option<Box<ChainError>>,
+  }
+  impl std::fmt::Display for ChainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str(&self.msg)
+    }
+  }
+  impl std::error::Error for ChainError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+      self.source.as_deref().map(|e| e as &(dyn std::error::Error + 'static))
+    }
+  }
+
+  // 1. Single error without source.
+  let single = ChainError { msg: "disk full".into(), source: None };
+  let single_val = LogValue::from_error(&single);
+  let single_obj = single_val.as_object().expect("error must convert to object");
+  assert_eq!(single_obj.get("message"), Some(&LogValue::from("disk full")));
+  assert_eq!(single_obj.get("causes"), None);
+  assert_eq!(single_obj.get("causes_truncated"), None);
+
+  // 2. Multi-level Error::source() chain.
+  let chain = ChainError {
+    msg: "request failed".into(),
+    source: Some(Box::new(ChainError { msg: "db query failed".into(), source: Some(Box::new(ChainError { msg: "connection reset".into(), source: None })) })),
+  };
+  let chain_val = LogValue::from_error(&chain);
+  let chain_obj = chain_val.as_object().unwrap();
+  assert_eq!(chain_obj.get("message"), Some(&LogValue::from("request failed")));
+  assert_eq!(chain_obj.get("causes").and_then(LogValue::as_array), Some(&[LogValue::from("db query failed"), LogValue::from("connection reset")][..]));
+  assert_eq!(chain_obj.get("causes_truncated"), None);
+
+  // 3. Self-cyclic error (zero unsafe).
+  #[derive(Debug)]
+  struct SelfCycleError;
+  impl std::fmt::Display for SelfCycleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str("self-cycle")
+    }
+  }
+  impl std::error::Error for SelfCycleError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+      Some(self)
+    }
+  }
+  let self_val = LogValue::from_error(&SelfCycleError);
+  let self_obj = self_val.as_object().unwrap();
+  assert_eq!(self_obj.get("message"), Some(&LogValue::from("self-cycle")));
+  assert_eq!(self_obj.get("causes"), None);
+  assert_eq!(self_obj.get("causes_truncated"), Some(&LogValue::Bool(true)));
+
+  // 4. Mutual 2-node cyclic error chain (A -> B -> A, zero unsafe).
+  #[derive(Debug)]
+  struct CycleA(#[allow(dead_code)] u8);
+  #[derive(Debug)]
+  struct CycleB(#[allow(dead_code)] u8);
+  static CYCLE_A: CycleA = CycleA(1);
+  static CYCLE_B: CycleB = CycleB(2);
+  impl std::fmt::Display for CycleA {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str("cycle-a")
+    }
+  }
+  impl std::fmt::Display for CycleB {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str("cycle-b")
+    }
+  }
+  impl std::error::Error for CycleA {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+      Some(&CYCLE_B)
+    }
+  }
+  impl std::error::Error for CycleB {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+      Some(&CYCLE_A)
+    }
+  }
+  let cycle_val = LogValue::from_error(&CYCLE_A);
+  let cycle_obj = cycle_val.as_object().unwrap();
+  assert_eq!(cycle_obj.get("message"), Some(&LogValue::from("cycle-a")));
+  assert_eq!(cycle_obj.get("causes").and_then(LogValue::as_array), Some(&[LogValue::from("cycle-b")][..]));
+  assert_eq!(cycle_obj.get("causes_truncated"), Some(&LogValue::Bool(true)));
+
+  // 5. Exact MAX_LOG_ARRAY_LEN causes is not truncated.
+  let build_chain = |cause_count: usize| {
+    let mut cur = ChainError { msg: format!("cause-{cause_count}"), source: None };
+    for i in (1..cause_count).rev() {
+      cur = ChainError { msg: format!("cause-{i}"), source: Some(Box::new(cur)) };
+    }
+    ChainError { msg: "root-err".into(), source: Some(Box::new(cur)) }
+  };
+  let exact = build_chain(MAX_LOG_ARRAY_LEN);
+  let exact_val = LogValue::from_error(&exact);
+  let exact_obj = exact_val.as_object().unwrap();
+  assert_eq!(exact_obj.get("message"), Some(&LogValue::from("root-err")));
+  let exact_causes = exact_obj.get("causes").and_then(LogValue::as_array).unwrap();
+  assert_eq!(exact_causes.len(), MAX_LOG_ARRAY_LEN);
+  assert_eq!(exact_causes.first().and_then(LogValue::as_str), Some("cause-1"));
+  assert_eq!(exact_causes.last().and_then(LogValue::as_str), Some(format!("cause-{MAX_LOG_ARRAY_LEN}").as_str()));
+  assert_eq!(exact_obj.get("causes_truncated"), None);
+
+  // 6. Over-depth chain (> MAX_LOG_ARRAY_LEN) truncates and sets causes_truncated=true.
+  let deep = build_chain(MAX_LOG_ARRAY_LEN + 5);
+  let deep_val = LogValue::from_error(&deep);
+  let deep_obj = deep_val.as_object().unwrap();
+  let deep_causes = deep_obj.get("causes").and_then(LogValue::as_array).unwrap();
+  assert_eq!(deep_causes.len(), MAX_LOG_ARRAY_LEN);
+  assert_eq!(deep_obj.get("causes_truncated"), Some(&LogValue::Bool(true)));
+}
+
+#[test]
+fn logger_error_helpers_gate_disabled_levels_and_round_trip_wire_formats() {
+  use std::sync::atomic::AtomicUsize;
+
+  #[derive(Debug)]
+  struct CountingError {
+    msg: String,
+    fmt_calls: Arc<AtomicUsize>,
+    source_calls: Arc<AtomicUsize>,
+    inner: Option<Box<CountingError>>,
+  }
+  impl CountingError {
+    fn new(msg: impl Into<String>, inner: Option<CountingError>) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+      let fmt_calls = Arc::new(AtomicUsize::new(0));
+      let source_calls = Arc::new(AtomicUsize::new(0));
+      (Self { msg: msg.into(), fmt_calls: Arc::clone(&fmt_calls), source_calls: Arc::clone(&source_calls), inner: inner.map(Box::new) }, fmt_calls, source_calls)
+    }
+  }
+  impl std::fmt::Display for CountingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      self.fmt_calls.fetch_add(1, Ordering::Relaxed);
+      f.write_str(&self.msg)
+    }
+  }
+  impl std::error::Error for CountingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+      self.source_calls.fetch_add(1, Ordering::Relaxed);
+      self.inner.as_deref().map(|e| e as &(dyn std::error::Error + 'static))
+    }
+  }
+
+  // 1. Disabled-level gating: global ceiling (maybe_enabled), per-target filter (check_enabled_with_gate), and logger Off override.
+  let svc = service_clean();
+  let cap = rec(LoggerLevel::Error);
+  svc.register_exporter(cap.clone());
+  let (inner_err, inner_fmt, inner_src) = CountingError::new("inner-io", None);
+  let (err, fmt_calls, src_calls) = CountingError::new("outer-op", Some(inner_err));
+
+  let log = svc.logger("svc:gated");
+  log.warn_err(vec!["should-skip-warn".into()], &err);
+  assert_eq!(fmt_calls.load(Ordering::Relaxed), 0, "warn_err must not format error when warn is below ceiling");
+  assert_eq!(src_calls.load(Ordering::Relaxed), 0, "warn_err must not walk source() when warn is below ceiling");
+  assert_eq!(inner_fmt.load(Ordering::Relaxed), 0);
+  assert_eq!(inner_src.load(Ordering::Relaxed), 0);
+
+  let svc_target = service_clean();
+  let target_cap = Arc::new(RecordingExporter::new(ExporterConfig::new()));
+  svc_target.register_exporter(target_cap.clone());
+  svc_target.set_level_filter(Some(LogLevelFilter::parse("off,other=trace").unwrap()));
+  svc_target.logger("svc:gated").log_error(LoggerType::Error, LoggerLevel::Error.as_u8(), vec!["should-skip-target".into()], &err);
+  assert_eq!(fmt_calls.load(Ordering::Relaxed), 0, "log_error must not format error when target is disabled");
+  assert_eq!(src_calls.load(Ordering::Relaxed), 0, "log_error must not walk source() when target is disabled");
+  assert!(target_cap.snapshot().is_empty());
+
+  let svc_fb = service_clean();
+  let fb_cap = Arc::new(RecordingExporter::new(ExporterConfig::new()));
+  svc_fb.register_exporter(fb_cap.clone());
+  let mut silent = svc_fb.logger("svc:silent");
+  silent.level = Some(LoggerLevel::Off.as_u8());
+  silent.error_err(vec!["should-skip-off".into()], &err);
+  assert_eq!(fmt_calls.load(Ordering::Relaxed), 0, "error_err must not format error when logger override is Off");
+  assert_eq!(src_calls.load(Ordering::Relaxed), 0, "error_err must not walk source() when logger override is Off");
+  assert!(cap.snapshot().is_empty() && fb_cap.snapshot().is_empty());
+
+  // 2. Enabled error_err and warn_err populate structured error binding, preserve args & child bindings, and track caller location.
+  let svc_ok = service_clean();
+  let ok_cap = rec(LoggerLevel::Trace);
+  svc_ok.register_exporter(ok_cap.clone());
+  let child = svc_ok.logger("svc:api").child([("req", LogValue::Uint(7))]);
+  child.error_err(vec!["request failed".into()], &err);
+  child.warn_err(vec!["retrying".into()], &err);
+
+  assert_eq!(fmt_calls.load(Ordering::Relaxed), 2);
+  assert_eq!(src_calls.load(Ordering::Relaxed), 2);
+  assert_eq!(inner_fmt.load(Ordering::Relaxed), 2);
+
+  let snap = ok_cap.snapshot();
+  assert_eq!(snap.len(), 2);
+  assert_eq!((snap[0].kind, snap[0].level), (LoggerType::Error, LoggerLevel::Error.as_u8()));
+  assert_eq!((snap[1].kind, snap[1].level), (LoggerType::Warn, LoggerLevel::Warn.as_u8()));
+  assert_eq!(snap[0].args, vec![LogValue::from("request failed")]);
+  assert_eq!(snap[1].args, vec![LogValue::from("retrying")]);
+  assert!(snap[0].file.is_some() && snap[0].line.is_some());
+  assert!(snap[1].file.is_some() && snap[1].line.is_some());
+  assert_eq!(snap[0].bindings.get("req"), Some(&LogValue::Uint(7)));
+  let err_obj = snap[0].bindings.get("error").and_then(LogValue::as_object).expect("error binding must be an object");
+  assert_eq!(err_obj.get("message"), Some(&LogValue::from("outer-op")));
+  assert_eq!(err_obj.get("causes").and_then(LogValue::as_array), Some(&[LogValue::from("inner-io")][..]));
+
+  // 3. Postcard round-trip and JSON encoding of structured error binding.
+  let encoded = snap[0].to_postcard().unwrap();
+  assert_eq!(Message::from_postcard(&encoded).unwrap(), *snap[0]);
+
+  #[cfg(feature = "json")]
+  {
+    let parsed = enc_json(FormatOptions { format: OutputFormat::Json, ..FormatOptions::default() }, &snap[0]);
+    assert_eq!(parsed["args"], serde_json::json!(["request failed"]));
+    assert_eq!(parsed["bindings"]["req"], serde_json::json!(7));
+    assert_eq!(parsed["bindings"]["error"], serde_json::json!({"message": "outer-op", "causes": ["inner-io"]}));
+  }
+
+  // 4. Oversized error string is clamped by clamp_log_value when logged.
+  let (big_err, _, _) = CountingError::new("E".repeat(MAX_LOG_STRING_BYTES + 1024), None);
+  child.error_err(vec!["oversized".into()], &big_err);
+  let last = ok_cap.snapshot().pop().unwrap();
+  let clamped_msg = last.bindings.get("error").and_then(LogValue::as_object).and_then(|o| o.get("message")).and_then(LogValue::as_str).unwrap();
+  assert_eq!(clamped_msg.len(), MAX_LOG_STRING_BYTES);
+}

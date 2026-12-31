@@ -35,6 +35,34 @@ impl LogValue {
   pub fn as_object(&self) -> Option<&BTreeMap<String, LogValue>> {
     if let Self::Object(x) = self { Some(x) } else { None }
   }
+
+  pub fn from_error(err: &dyn std::error::Error) -> Self {
+    let mut map = BTreeMap::new();
+    map.insert("message".to_owned(), Self::String(err.to_string()));
+    let mut cur = err.source();
+    if cur.is_some() {
+      let mut visited = vec![std::ptr::from_ref(err).cast::<()>()];
+      let mut causes = Vec::new();
+      let mut truncated = false;
+      while let Some(source) = cur {
+        let ptr = std::ptr::from_ref(source).cast::<()>();
+        if visited.contains(&ptr) || causes.len() >= MAX_LOG_ARRAY_LEN {
+          truncated = true;
+          break;
+        }
+        visited.push(ptr);
+        causes.push(Self::String(source.to_string()));
+        cur = source.source();
+      }
+      if !causes.is_empty() {
+        map.insert("causes".to_owned(), Self::Array(causes));
+      }
+      if truncated {
+        map.insert("causes_truncated".to_owned(), Self::Bool(true));
+      }
+    }
+    Self::Object(map)
+  }
   fn fmt_bounded(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
     match self {
       Self::String(s) => f.write_str(s),
