@@ -173,7 +173,11 @@ fn remove_local_sync(e: &Path, t: bool, ctx: &OpContext, r: &RootCache, u: &Url,
 
 fn guard_sync_watch(url: &Url, op: &str) -> FsResult<()> {
   if !super::in_watch_blocking_offload() && tokio::runtime::Handle::try_current().is_ok() {
-    return Err(fserr(FsErrorCode::NotSupported, url, format!("cannot call synchronous LocalFs::{op}() on a Tokio runtime thread; use Fs::watch_async()")));
+    return Err(fserr(
+      FsErrorCode::NotSupported,
+      url,
+      format!("cannot call synchronous LocalFs::{op}() inside a Tokio runtime context; use Fs::watch_async() / Fs::watch_async_with() or call from a non-Tokio thread"),
+    ));
   }
   Ok(())
 }

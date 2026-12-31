@@ -51,37 +51,68 @@ mod std_backoff {
     collections::BinaryHeap,
     future::Future,
     pin::Pin,
-    sync::{Condvar, Mutex, OnceLock},
+    sync::{Condvar, Mutex, MutexGuard, OnceLock},
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
   };
 
-  struct TimerEntry {
-    deadline: Instant,
-    id: u64,
-    waker: Waker,
-  }
-  impl PartialEq for TimerEntry {
-    fn eq(&self, other: &Self) -> bool {
-      self.deadline == other.deadline && self.id == other.id
-    }
-  }
-  impl Eq for TimerEntry {}
-  impl PartialOrd for TimerEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-      Some(self.cmp(other))
-    }
-  }
-  impl Ord for TimerEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-      self.deadline.cmp(&other.deadline).then_with(|| self.id.cmp(&other.id))
-    }
+  struct Slot {
+    generation: u64,
+    waker: Option<Waker>,
   }
 
   #[derive(Default)]
   struct TimerState {
-    next_id: u64,
-    heap: BinaryHeap<Reverse<TimerEntry>>,
+    worker_running: bool,
+    next_gen: u64,
+    slots: Vec<Slot>,
+    free: Vec<usize>,
+    heap: BinaryHeap<Reverse<(Instant, u64, usize)>>,
+  }
+  impl TimerState {
+    fn insert(&mut self, waker: Waker) -> (usize, u64) {
+      self.next_gen = self.next_gen.wrapping_add(1);
+      let generation = self.next_gen;
+      if let Some(idx) = self.free.pop() {
+        self.slots[idx] = Slot { generation, waker: Some(waker) };
+        (idx, generation)
+      } else {
+        let idx = self.slots.len();
+        self.slots.push(Slot { generation, waker: Some(waker) });
+        (idx, generation)
+      }
+    }
+    fn is_live(&self, idx: usize, generation: u64) -> bool {
+      self.slots.get(idx).is_some_and(|s| s.generation == generation && s.waker.is_some())
+    }
+    fn update_waker(&mut self, idx: usize, generation: u64, waker: &Waker) -> Result<Option<Waker>, ()> {
+      let Some(slot) = self.slots.get_mut(idx) else { return Err(()) };
+      if slot.generation != generation {
+        return Err(());
+      }
+      let Some(existing) = slot.waker.as_mut() else { return Err(()) };
+      if existing.will_wake(waker) { Ok(None) } else { Ok(Some(std::mem::replace(existing, waker.clone()))) }
+    }
+    fn take(&mut self, idx: usize, generation: u64) -> Option<Waker> {
+      let slot = self.slots.get_mut(idx)?;
+      if slot.generation != generation {
+        return None;
+      }
+      let waker = slot.waker.take()?;
+      self.free.push(idx);
+      Some(waker)
+    }
+    fn drain_all_wakers(&mut self) -> Vec<Waker> {
+      self.heap.clear();
+      let mut ready = Vec::new();
+      for (idx, slot) in self.slots.iter_mut().enumerate() {
+        if let Some(w) = slot.waker.take() {
+          self.free.push(idx);
+          ready.push(w);
+        }
+      }
+      ready
+    }
   }
 
   struct TimerWheel {
@@ -89,71 +120,131 @@ mod std_backoff {
     cv: Condvar,
   }
 
+  fn lock_state(wheel: &TimerWheel) -> MutexGuard<'_, TimerState> {
+    wheel.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+
   fn timer_wheel() -> &'static TimerWheel {
     static WHEEL: OnceLock<TimerWheel> = OnceLock::new();
-    WHEEL.get_or_init(|| {
-      let wheel = TimerWheel { state: Mutex::new(TimerState::default()), cv: Condvar::new() };
-      let _ = std::thread::Builder::new().name("cordis-fs-backoff".into()).spawn(|| {
-        let wheel = timer_wheel();
-        let mut guard = wheel.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-          let now = Instant::now();
-          let mut ready = Vec::new();
-          while let Some(Reverse(top)) = guard.heap.peek() {
-            if top.deadline <= now {
-              if let Some(Reverse(entry)) = guard.heap.pop() {
-                ready.push(entry.waker);
-              }
-            } else {
-              break;
-            }
-          }
-          if !ready.is_empty() {
-            drop(guard);
-            for w in ready {
-              w.wake();
-            }
-            guard = wheel.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            continue;
-          }
-          if let Some(Reverse(top)) = guard.heap.peek() {
-            let wait = top.deadline.saturating_duration_since(now);
-            let (g, _) = wheel.cv.wait_timeout(guard, wait).unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard = g;
-          } else {
-            guard = wheel.cv.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
-          }
+    WHEEL.get_or_init(|| TimerWheel { state: Mutex::new(TimerState::default()), cv: Condvar::new() })
+  }
+
+  fn ensure_worker(wheel: &'static TimerWheel, st: &mut TimerState) -> bool {
+    if st.worker_running {
+      return true;
+    }
+    if std::thread::Builder::new().name("cordis-fs-backoff".into()).spawn(move || run_worker(wheel)).is_ok() {
+      st.worker_running = true;
+      true
+    } else {
+      false
+    }
+  }
+
+  fn run_worker(wheel: &'static TimerWheel) {
+    struct WorkerGuard(&'static TimerWheel);
+    impl Drop for WorkerGuard {
+      fn drop(&mut self) {
+        let ready = {
+          let mut g = lock_state(self.0);
+          g.worker_running = false;
+          g.drain_all_wakers()
+        };
+        for w in ready {
+          w.wake();
         }
-      });
-      wheel
-    })
+      }
+    }
+    let _guard = WorkerGuard(wheel);
+    let mut guard = lock_state(wheel);
+    loop {
+      let now = Instant::now();
+      let mut ready = Vec::new();
+      while let Some(&Reverse((deadline, generation, idx))) = guard.heap.peek() {
+        if deadline <= now {
+          let _ = guard.heap.pop();
+          if let Some(w) = guard.take(idx, generation) {
+            ready.push(w);
+          }
+        } else {
+          break;
+        }
+      }
+      if !ready.is_empty() {
+        drop(guard);
+        for w in ready {
+          w.wake();
+        }
+        guard = lock_state(wheel);
+        continue;
+      }
+      while let Some(&Reverse((_, generation, idx))) = guard.heap.peek() {
+        if !guard.is_live(idx, generation) {
+          let _ = guard.heap.pop();
+        } else {
+          break;
+        }
+      }
+      if let Some(&Reverse((deadline, _, _))) = guard.heap.peek() {
+        let wait = deadline.saturating_duration_since(now);
+        let (g, _) = wheel.cv.wait_timeout(guard, wait).unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = g;
+      } else {
+        guard = wheel.cv.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+      }
+    }
   }
 
   pub(super) struct SleepFuture {
     deadline: Instant,
-    registered: bool,
+    slot: Option<(usize, u64)>,
   }
   impl SleepFuture {
     pub(super) fn new(dur: Duration) -> Self {
-      Self { deadline: Instant::now() + dur, registered: false }
+      Self { deadline: Instant::now() + dur, slot: None }
+    }
+  }
+  impl Drop for SleepFuture {
+    fn drop(&mut self) {
+      if let Some((idx, generation)) = self.slot.take() {
+        let waker = lock_state(timer_wheel()).take(idx, generation);
+        drop(waker);
+      }
     }
   }
   impl Future for SleepFuture {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
       if Instant::now() >= self.deadline {
+        self.slot = None;
         return Poll::Ready(());
       }
       let wheel = timer_wheel();
-      let mut st = wheel.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-      st.next_id = st.next_id.wrapping_add(1);
-      let id = st.next_id;
-      let is_earlier = st.heap.peek().is_none_or(|Reverse(top)| self.deadline < top.deadline);
-      st.heap.push(Reverse(TimerEntry { deadline: self.deadline, id, waker: cx.waker().clone() }));
-      if is_earlier || !self.registered {
+      let mut st = lock_state(wheel);
+      if !ensure_worker(wheel, &mut st) {
+        let old = self.slot.take().and_then(|(idx, generation)| st.take(idx, generation));
+        drop(st);
+        drop(old);
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if !rem.is_zero() {
+          std::thread::sleep(rem);
+        }
+        return Poll::Ready(());
+      }
+      if let Some((idx, generation)) = self.slot
+        && let Ok(old) = st.update_waker(idx, generation, cx.waker())
+      {
+        drop(st);
+        drop(old);
+        return Poll::Pending;
+      }
+      let (idx, generation) = st.insert(cx.waker().clone());
+      let is_earlier = st.heap.peek().is_none_or(|Reverse((d, _, _))| self.deadline < *d);
+      st.heap.push(Reverse((self.deadline, generation, idx)));
+      if is_earlier {
         wheel.cv.notify_one();
       }
-      self.registered = true;
+      self.slot = Some((idx, generation));
       Poll::Pending
     }
   }
