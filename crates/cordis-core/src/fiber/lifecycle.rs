@@ -830,11 +830,8 @@ impl Fiber {
       }
       d.has_provider_entry |= !runtime.provide.is_empty();
       self.inner.has_explicit_name.store(runtime.name.is_some(), Ordering::Release);
-      let (stale_contenders, stale_reserved) = match d.cold.as_deref_mut() {
-        Some(c) => (std::mem::take(&mut c.contender_keys), std::mem::take(&mut c.reserved_provisions)),
-        None => (Vec::new(), Vec::new()),
-      };
-      (d.runtime.replace(Arc::clone(runtime)), std::mem::replace(&mut d.inject, (!inject.is_empty()).then_some(inject)), stale_contenders, stale_reserved)
+      let (stale, stale_reserved) = d.cold.as_deref_mut().map_or_else(|| (Vec::new(), Vec::new()), |c| (std::mem::take(&mut c.contender_keys), std::mem::take(&mut c.reserved_provisions)));
+      (d.runtime.replace(Arc::clone(runtime)), std::mem::replace(&mut d.inject, (!inject.is_empty()).then_some(inject)), stale, stale_reserved)
     };
     if !stale_contenders.is_empty() {
       self.inner.root.services.remove_contender(self.id(), &stale_contenders);

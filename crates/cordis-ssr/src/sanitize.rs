@@ -262,7 +262,7 @@ pub fn is_safe_css(css: &str) -> bool {
     };
   }
   'fast: while i + 8 <= b.len() {
-    let mut m = swar_css_mask(u64::from_ne_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]));
+    let mut m = swar_css_mask(u64::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]));
     while m != 0 {
       let off = first_mask_offset(m);
       step_css!(i + off, 'fast);

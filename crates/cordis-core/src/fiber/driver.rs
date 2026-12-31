@@ -189,7 +189,8 @@ impl Fiber {
               return (Some(Err((CoreError::custom(format!("component `{}` did not provide declared service(s): {}", self.name(), missing.join(", "))), true))), None);
             }
           }
-          let (mut withheld, mut reserved) = (Vec::new(), Vec::new());
+          let mut withheld = Vec::new();
+          let mut reserved = Vec::new();
           let active = !d.disposed && !d.needs_restart && {
             d.contender_retry = false;
             if let Some(c) = d.cold.as_deref_mut() {
