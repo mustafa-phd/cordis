@@ -12,7 +12,7 @@ pub(super) use self::{
 use super::{EvalEnv, HostLookup, InlineSlots, NULL_VALUE, Props, SlotVal, VmBudget};
 use crate::{
   error::{SourceSpan, TemplateError, VmErrorKind},
-  ir::{ExecProgram, ExprInstr, HostEntry, MAX_EXPR_STACK, PropSchema, SimpleRef},
+  ir::{ExecProgram, ExprInstr, ExprProgView, HostEntry, MAX_EXPR_STACK, PropSchema, SimpleRef},
 };
 use cordis_ssr::TemplateValue;
 use std::{borrow::Cow, collections::BTreeMap};
@@ -142,7 +142,7 @@ fn eval_expr_prog_inner<'a, 'e>(
 where
   'a: 'e,
 {
-  let (instrs, static_fuel, max_depth, max_stack) = prog.expr_prog(prog_idx);
+  let ExprProgView { instrs, static_fuel, max_depth, max_stack } = prog.expr_prog(prog_idx);
   if !precharged {
     budget.check_depth(max_depth as usize, sp)?;
     budget.charge_fuel(u64::from(static_fuel), sp)?;

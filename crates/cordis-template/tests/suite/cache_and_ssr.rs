@@ -10,8 +10,8 @@ use cordis_template::{
 };
 
 use crate::{
-  assert_cache_err, assert_cancelled, assert_parse_err, call_path, collect_stream, compile, insert_templates, no_nonce_opts, props, register_templates, scoped_service, start_template_service,
-  start_template_service_with_config,
+  assert_cache_err, assert_cancelled, assert_parse_err, call_path, collect_stream, compile, fnv_shard, insert_templates, no_nonce_opts, props, register_templates, scoped_service,
+  start_template_service, start_template_service_with_config,
 };
 
 #[test]
@@ -2983,11 +2983,6 @@ fn watcher_ancestor_dir_index_boundaries_strict_cordis_dirs_relative_root_and_cl
 
 #[test]
 fn resolved_cache_sharded_versions_preserve_cross_shard_inserts_under_concurrent_invalidations() {
-  fn fnv_shard(path: &str) -> usize {
-    let h = path.as_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
-    ((h ^ (h >> 32)) as usize) & 63
-  }
-
   let svc = Arc::new(TemplateService::with_config(TemplateConfig { max_artifacts: 1024, render_options: no_nonce_opts(), ..Default::default() }));
   let churn_path = "churn/target.cordis";
   let churn_shard = fnv_shard(churn_path);

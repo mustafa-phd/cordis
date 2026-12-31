@@ -335,7 +335,20 @@ pub(crate) struct LoopExec {
   pub batch: BlockBatch,
 }
 type SanitizedExec = (SanitizedAttrKind, OpRange, u32);
-type GuardedExec = (StrSpan, char, GuardedTarget, u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GuardedExec {
+  pub prefix_quote: StrSpan,
+  pub quote: char,
+  pub target: GuardedTarget,
+  pub span: u32,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct ExprProgView<'a> {
+  pub instrs: &'a [ExprInstr],
+  pub static_fuel: u32,
+  pub max_depth: u16,
+  pub max_stack: u16,
+}
 type SlotExec = (Option<StrSpan>, OpRange);
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ExecProgram {
@@ -382,9 +395,9 @@ impl ExecProgram {
     &self.ops[start as usize..end as usize]
   }
   #[inline]
-  pub(crate) fn expr_prog(&self, idx: u32) -> (&[ExprInstr], u32, u16, u16) {
+  pub(crate) fn expr_prog(&self, idx: u32) -> ExprProgView<'_> {
     let ep = self.expr_progs[idx as usize];
-    (&self.expr_instrs[ep.range.0 as usize..ep.range.1 as usize], ep.static_fuel, ep.max_depth, ep.max_stack)
+    ExprProgView { instrs: &self.expr_instrs[ep.range.0 as usize..ep.range.1 as usize], static_fuel: ep.static_fuel, max_depth: ep.max_depth, max_stack: ep.max_stack }
   }
   pub(crate) fn fill_call_maps(&self, comp: &ComponentExec, callee: &Self, pbuf: &mut [u8], sbuf: &mut [u8]) -> (u8, u8) {
     fn fill_map<'a, S, T>(src: &'a [S], dst: &'a [T], out: &mut [u8], src_key: impl Fn(&'a S) -> &'a str, dst_key: impl Fn(&'a T) -> &'a str) -> u8 {

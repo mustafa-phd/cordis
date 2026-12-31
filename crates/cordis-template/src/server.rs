@@ -3,7 +3,7 @@ use crate::{
   eval::check_ready,
   ir::CompiledTemplate,
   render::{RenderContext, TemplateSlotResolverService, TemplateStream, map_ssr_err, render_to_ssr_html_inner},
-  service::{AsyncBufferedParams, TemplateService, collect_head_nodes, extract_page_title, resolve_scoped_entry},
+  service::{AsyncBufferedParams, ResolvedAsyncHooks, TemplateService, collect_head_nodes, extract_page_title, resolve_scoped_entry},
 };
 use cordis_core::{Context as CordisContext, Scoped};
 use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, RouteOptions, RoutePath, Server, ServerError};
@@ -78,7 +78,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
       let result: Result<(), ServerError> = async {
         let permit = t.acquire_render_permit().await.map_err(|err| HttpError::new(503, Some("Service Unavailable")).with_code(err.redacted_message()).with_header("retry-after", "1"))?;
         let props = f(&req);
-        let (head, resolver, slots_active, head_active) = t.resolve_async_hooks(Some(&req_ctx));
+        let ResolvedAsyncHooks { head, slot_resolver: resolver, slots_active, head_active } = t.resolve_async_hooks(Some(&req_ctx));
         if !stream
           && !slots_active
           && !head_active

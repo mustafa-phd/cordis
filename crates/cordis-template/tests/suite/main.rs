@@ -97,6 +97,10 @@ pub fn call_path(svc: &cordis_core::Scoped<TemplateService>, path: &str) -> Resu
 pub fn no_nonce_opts() -> cordis_ssr::RenderOptions {
   cordis_ssr::RenderOptions::new().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled)
 }
+pub fn fnv_shard(path: &str) -> usize {
+  let h = path.as_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+  ((h ^ (h >> 32)) as usize) & 63
+}
 pub async fn start_template_service_with_config(cfg: cordis_template::TemplateConfig) -> (cordis_core::Context, cordis_core::Scoped<TemplateService>) {
   let app = cordis_core::Context::new();
   app.use_component(cordis_template::template_component_with_config(cfg)).unwrap().await_active().await.unwrap();

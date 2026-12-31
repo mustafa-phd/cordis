@@ -5,7 +5,7 @@ use super::super::{
 };
 use crate::{
   error::{SourceSpan, TemplateError},
-  ir::{EscapeContext, ExecOp, ExecProgram, GuardedTarget, SimpleRef},
+  ir::{EscapeContext, ExecOp, ExecProgram, GuardedExec, GuardedTarget, SimpleRef},
 };
 use cordis_ssr::TemplateValue;
 
@@ -53,7 +53,7 @@ fn exec_leaf_cold<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, budget: &
       }
     }
     ExecOp::GuardedAttr(idx) => {
-      let (pq_sp, quote, target, span) = prog.guarded[idx as usize];
+      let GuardedExec { prefix_quote: pq_sp, quote, target, span } = prog.guarded[idx as usize];
       if let GuardedTarget::Ref(r) = target {
         let v = if FAST { eval_simple_ref::<1, false>(budget, r, prog, env, slot_slice, span)? } else { eval_simple_ref::<1, true>(budget, r, prog, env, slot_slice, span)? };
         write_guarded_simple(prog.pool_str(pq_sp), quote, v, &mut HtmlOut { budget, prog, span, buf })?;

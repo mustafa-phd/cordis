@@ -1,6 +1,6 @@
 use super::{
-  BinOp, BlockBatch, ComponentExec, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, ExprId, ExprInstr, ExprNode, ExprProg, FastPropArg, Frontmatter, GuardedTarget, InlineSummary, IrOp, LoopExec,
-  MAX_EXEC_BUILD_DEPTH, MAX_EXPR_INSTRS, MAX_EXPR_NODES, MAX_EXPR_STACK, OpRange, PropArg, SanitizedAttrKind, SimpleRef, StrSpan, TernaryFieldExec, WriteCtx, check_max, checked_u32,
+  BinOp, BlockBatch, ComponentExec, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, ExprId, ExprInstr, ExprNode, ExprProg, FastPropArg, Frontmatter, GuardedExec, GuardedTarget, InlineSummary, IrOp,
+  LoopExec, MAX_EXEC_BUILD_DEPTH, MAX_EXPR_INSTRS, MAX_EXPR_NODES, MAX_EXPR_STACK, OpRange, PropArg, SanitizedAttrKind, SimpleRef, StrSpan, TernaryFieldExec, WriteCtx, check_max, checked_u32,
   compute_component_prop_meta, depth_err, push_table,
   validate::{check_guarded_attr_clean, check_ternary_pre_clean, with_clean_branch, with_clean_branch_scope, with_clean_isolated_block, with_clean_root_scope},
 };
@@ -295,7 +295,7 @@ impl ExecProgram {
         let ep = self.expr_progs[prog_idx as usize];
         Some((ep.static_fuel.saturating_add(1).saturating_add(san(ctx)), 0, ep.max_depth))
       }
-      ExecOp::GuardedAttr(idx) if let GuardedTarget::Ref(r) = self.guarded[idx as usize].2 => Some((r.fuel_and_depth().0, 0, r.fuel_and_depth().1)),
+      ExecOp::GuardedAttr(idx) if let GuardedTarget::Ref(r) = self.guarded[idx as usize].target => Some((r.fuel_and_depth().0, 0, r.fuel_and_depth().1)),
       _ => None,
     }
   }
@@ -387,7 +387,7 @@ impl ExecProgram {
           } else {
             (batch.straight_line = false, (GuardedTarget::Parts(self.emit_block(exprs, parts, depth + 1, prop_idx, meta, false)?.0), self.push_span(*span)?)).1
           };
-          ExecOp::GuardedAttr(push_table(&mut self.guarded, (pq, *quote, target, sp), "guarded attr")?)
+          ExecOp::GuardedAttr(push_table(&mut self.guarded, GuardedExec { prefix_quote: pq, quote: *quote, target, span: sp }, "guarded attr")?)
         }
         IrOp::Conditional { branches, else_ops } => {
           batch.straight_line = false;

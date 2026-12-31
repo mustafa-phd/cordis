@@ -13,7 +13,7 @@ use super::{
 use crate::{
   cache::ScopeMap,
   error::{SourceSpan, TemplateError, VmErrorKind},
-  ir::{BlockBatch, CompiledTemplate, DEFAULT_SLOT, ExecOp, ExecProgram, GuardedTarget, PropSchema},
+  ir::{BlockBatch, CompiledTemplate, DEFAULT_SLOT, ExecOp, ExecProgram, GuardedExec, GuardedTarget, PropSchema},
 };
 use cordis_ssr::{TemplateChunkFlags, TemplateValue};
 use std::{cell::RefCell, path::Path};
@@ -230,7 +230,7 @@ impl<'b, 'a> Eval<'b, 'a> {
     let hosts = self.ctx.host_lookup();
     for &op in ops {
       match op {
-        ExecOp::GuardedAttr(idx) if let (pq_sp, quote, GuardedTarget::Parts(parts), span) = prog.guarded[idx as usize] => {
+        ExecOp::GuardedAttr(idx) if let GuardedExec { prefix_quote: pq_sp, quote, target: GuardedTarget::Parts(parts), span } = prog.guarded[idx as usize] => {
           self.budget.charge_fuel(1, SourceSpan::default())?;
           let pq = prog.pool_str(pq_sp);
           self.with_buffered_str(parts, frame, out, prog.span(span), |e, combined, dst| {

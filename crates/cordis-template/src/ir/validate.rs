@@ -1,6 +1,6 @@
 use super::{
-  BlockBatch, DEFAULT_SLOT, ExecOp, ExecProgram, ExprInstr, FastPropArg, GuardedTarget, InlineSummary, MAX_EXPR_ARITY, MAX_EXPR_INSTRS, MAX_EXPR_NODES, MAX_EXPR_STACK, OpRange, SimpleRef, StrSpan,
-  check_max, compute_component_prop_meta, depth_err,
+  BlockBatch, DEFAULT_SLOT, ExecOp, ExecProgram, ExprInstr, FastPropArg, GuardedExec, GuardedTarget, InlineSummary, MAX_EXPR_ARITY, MAX_EXPR_INSTRS, MAX_EXPR_NODES, MAX_EXPR_STACK, OpRange,
+  SimpleRef, StrSpan, check_max, compute_component_prop_meta, depth_err,
 };
 use crate::error::TemplateError;
 use cordis_ssr::{
@@ -390,7 +390,7 @@ impl ExecProgram {
               self.walk_range(parts, depth + 1, false, false)?;
             }
             ExecOp::GuardedAttr(idx) => {
-              let (pq, quote, target, span) = self.prog.guarded[check_table_idx(idx, self.prog.guarded.len(), "guarded")?];
+              let GuardedExec { prefix_quote: pq, quote, target, span } = self.prog.guarded[check_table_idx(idx, self.prog.guarded.len(), "guarded")?];
               check_max(matches!(quote, '"' | '\''), || format!("guarded attr quote {quote:?} must be '\"' or '\\''"))?;
               self.prog.check_str_span(pq)?;
               let pq_str = self.prog.pool_str(pq);
