@@ -212,16 +212,23 @@ fn check_validity_window_at(key_id: Blake3Hash, not_before: Option<u64>, expires
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type VerifiedSigCacheKey = (Blake3Hash, Blake3Hash, Blake3Hash);
 #[cfg(not(target_arch = "wasm32"))]
-pub fn sign_wasm_artifact(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>) -> Result<WasmSignedEnvelope, WasmHostError> {
+pub fn sign_wasm_artifact_with_window(
+  sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>, not_before: Option<u64>, expires_at: Option<u64>,
+) -> Result<WasmSignedEnvelope, WasmHostError> {
+  validate_validity_window(not_before, expires_at)?;
   SignedEnvelope::sign_with(
     sk,
     WASM_SIGNATURE_ENVELOPE_VERSION,
-    WasmArtifactSignatureBody { artifact_digest: blake3_hash(wasm), plugin_name, manifest_digest: manifest.map(manifest_canonical_digest), not_before: None, expires_at: None },
+    WasmArtifactSignatureBody { artifact_digest: blake3_hash(wasm), plugin_name, manifest_digest: manifest.map(manifest_canonical_digest), not_before, expires_at },
     wasm_envelope_signing_payload,
     WASM_SIGNATURE_CONTEXT,
     false,
   )
   .map_err(sig_err)
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sign_wasm_artifact(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>) -> Result<WasmSignedEnvelope, WasmHostError> {
+  sign_wasm_artifact_with_window(sk, wasm, plugin_name, manifest, None, None)
 }
 pub fn verify_wasm_envelope_with_digest(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,

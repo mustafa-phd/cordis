@@ -1967,6 +1967,8 @@ fn doctor_synthetic_plugin_ids_corrupt_sidecar_resign_and_dotenv_propagation() {
     out_path: None,
     plugin_name: Some("stale-plug".into()),
     manifest_path: None,
+    not_before: None,
+    expires_at: None,
     json: false,
   })
   .unwrap();
@@ -2222,6 +2224,8 @@ fn check_and_doctor_unify_wasm_specifiers_matched_build_abs_sidecars_and_travers
     out_path: None,
     plugin_name: Some("ext-plugin".into()),
     manifest_path: None,
+    not_before: None,
+    expires_at: None,
     json: false,
   })
   .unwrap();

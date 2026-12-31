@@ -2150,7 +2150,7 @@ fn embedded_wit_trees_match_canonical_disk_files_and_export_and_scaffold() {
   let wit_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-package-wasm/wit");
 
   let disk_cloud = walk_wit_tree(&wit_root.join("wasi-cloud"));
-  assert_eq!(disk_cloud.len(), 13, "expected 13 canonical wasi-cloud .wit files on disk");
+  assert_eq!(disk_cloud.len(), 17, "expected 17 canonical wasi-cloud .wit files on disk");
   assert_eq!(cordis_cli::CANONICAL_WASI_CLOUD_WIT_FILES[0].0, "world.wit");
   let embedded_cloud: std::collections::BTreeMap<String, String> = cordis_cli::CANONICAL_WASI_CLOUD_WIT_FILES.iter().map(|&(rel, body)| (rel.to_owned(), body.to_owned())).collect();
   assert_eq!(embedded_cloud, disk_cloud, "CANONICAL_WASI_CLOUD_WIT_FILES drifted from disk");
@@ -2164,7 +2164,7 @@ fn embedded_wit_trees_match_canonical_disk_files_and_export_and_scaffold() {
   let dir = TestProject::new("wit-disk-parity");
   let exported_dir = dir.path().join("exported-cloud");
   let msg = run_wit_for_world("0.1.0", "wasi-cloud", Some(&ps(&exported_dir))).unwrap();
-  assert!(msg.contains("13 files"), "unexpected export status: {msg}");
+  assert!(msg.contains("17 files"), "unexpected export status: {msg}");
   assert_eq!(walk_wit_tree(&exported_dir), disk_cloud);
 
   assert_eq!(scaf_yes(dir.path(), "cloud-parity", "wasi-cloud"), 0);
@@ -2594,7 +2594,7 @@ fn polyglot_init_and_add_lang_across_all_worlds_and_languages() {
     ("python", "app.py", "polyglot"),
     ("ts", "src/plugin.ts", "polyglot"),
   ] {
-    for (tpl, expected_wit_count) in [("wasm-plugin", 1usize), ("wasi-http", 3), ("wasi-cloud", 13)] {
+    for (tpl, expected_wit_count) in [("wasm-plugin", 1usize), ("wasi-http", 3), ("wasi-cloud", 17)] {
       let proj_name = format!("init-{tpl}-{lang}");
       assert_eq!(
         scaf(dir.path(), CreateArgs { project: Some(proj_name.clone()), template: Some(tpl.into()), lang: Some(lang.into()), yes: true, ..Default::default() }),

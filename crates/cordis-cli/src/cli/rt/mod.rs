@@ -244,7 +244,17 @@ pub struct SignWasmOptions {
   pub out_path: Option<String>,
   pub plugin_name: Option<String>,
   pub manifest_path: Option<String>,
+  pub not_before: Option<u64>,
+  pub expires_at: Option<u64>,
   pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectOptions {
+  pub wasm_path: String,
+  pub json: bool,
+  pub wit: bool,
+  pub manifest_path: Option<String>,
+  pub check_link: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignLedgerOptions {
@@ -435,6 +445,7 @@ pub enum CliAction {
   SignLedger(SignLedgerOptions),
   VerifyLedger(VerifyLedgerOptions),
   VerifyWasm(VerifyWasmOptions),
+  Inspect(InspectOptions),
   Trust(TrustAction),
   Wit { version: String, world: String, out_path: Option<String> },
   Schema { service: Option<String>, schema_path: Option<String>, out_path: Option<String> },
@@ -648,6 +659,11 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       let (secret_key_path, key_env) = req_signing_key()?;
       let password_stdin = p.fl("password-stdin");
       ensure(!(secret_key_path == "-" && password_stdin), || syn(c, "cannot use `--key -` and `--password-stdin` together"))?;
+      let parse_u64 = |flag: &str| p.opt(flag).map(|raw| raw.trim().parse::<u64>().map_err(|_| syn(c, format!("invalid timestamp `{raw}` for `--{flag}`")))).transpose();
+      let (not_before, expires_at) = (parse_u64("not-before")?, parse_u64("expires-at")?);
+      if let (Some(nb), Some(exp)) = (not_before, expires_at) {
+        ensure(nb <= exp, || syn(c, format!("invalid validity window: `--not-before` ({nb}) cannot exceed `--expires-at` ({exp})")))?;
+      }
       Ok(CliAction::SignWasm(SignWasmOptions {
         wasm_path,
         secret_key_path,
@@ -656,8 +672,14 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         out_path: p.sopt("out"),
         plugin_name: p.sopt("plugin-name"),
         manifest_path: p.sopt("manifest"),
+        not_before,
+        expires_at,
         json: p.fl("json"),
       }))
+    }
+    "inspect" => {
+      let wasm_path = p.req(c, 0, "missing required <wasm> path")?;
+      Ok(CliAction::Inspect(InspectOptions { wasm_path, json: p.fl("json"), wit: p.fl("wit"), manifest_path: p.sopt("manifest"), check_link: p.fl("check-link") }))
     }
     "sign-ledger" => {
       let ledger_path = p.req(c, 0, "missing required <ledger> path")?;

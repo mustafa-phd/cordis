@@ -2700,6 +2700,8 @@ async fn signed_wasm_sig_boot_preserves_capabilities_and_profile_with_blank_mani
     out_path: None,
     plugin_name: Some("policy-plug".into()),
     manifest_path: Some(policy_sidecar_path.to_string_lossy().into()),
+    not_before: None,
+    expires_at: None,
     json: false,
   })
   .unwrap();

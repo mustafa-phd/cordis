@@ -988,6 +988,8 @@ async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
       out_path: None,
       plugin_name: Some("core".into()),
       manifest_path: None,
+      not_before: None,
+      expires_at: None,
       json: false,
     }),
     "component",
@@ -1001,6 +1003,8 @@ async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
     out_path: None,
     plugin_name: Some("demo".into()),
     manifest_path: None,
+    not_before: None,
+    expires_at: None,
     json: false,
   })
   .unwrap();

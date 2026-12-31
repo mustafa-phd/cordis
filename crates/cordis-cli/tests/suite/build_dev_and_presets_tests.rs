@@ -171,6 +171,8 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
         out_path: out.map(ps),
         plugin_name: Some("plug".into()),
         manifest_path: None,
+        not_before: None,
+        expires_at: None,
         json: false,
       })
     };

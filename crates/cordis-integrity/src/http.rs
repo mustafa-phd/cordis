@@ -69,9 +69,6 @@ pub fn is_valid_http_field_value_bytes(bytes: &[u8]) -> bool {
 pub fn is_valid_http_field_value(value: &str) -> bool {
   is_valid_http_field_value_bytes(value.as_bytes())
 }
-pub fn is_valid_http_header_value(s: &str) -> bool {
-  is_valid_http_field_value(s)
-}
 pub fn validate_http_headers(headers: &[(String, String)]) -> Result<(), &'static str> {
   headers.iter().try_for_each(|(n, v)| {
     is_valid_http_token(n).then_some(()).ok_or("invalid HTTP header name")?;

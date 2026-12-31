@@ -34,6 +34,8 @@ fn sign_w(wasm: &Path, sk: &Path, out: Option<&Path>, name: Option<&str>, man: O
     out_path: out.map(ps),
     plugin_name: name.map(str::to_owned),
     manifest_path: man.map(ps),
+    not_before: None,
+    expires_at: None,
     json: false,
   })
 }
@@ -943,4 +945,148 @@ fn manifest_validate_json_matches_expected_wire_schema() {
   assert!(!out.contains('\n'), "manifest validate --json must emit compact JSON: {out:?}");
   let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid manifest validate JSON");
   assert_eq!(parsed, serde_json::json!({ "path": path_str, "name": "demo-plug", "valid": true }));
+}
+
+#[test]
+fn sign_wasm_validity_window_cli_parsing_signing_verification_and_completions() {
+  use cordis_cli::{Shell, generate_completions};
+  use cordis_package_wasm::{WasmHostError, decode_wasm_envelope, verify_wasm_envelope_with_digest_at};
+
+  let CliAction::SignWasm(o) = parse_args(&sv(&["sign-wasm", "p.wasm", "--key", "k.sk", "--not-before", "1000", "--expires-at", "2000"]), WorkerConfig::default()).unwrap() else {
+    panic!("expected SignWasm")
+  };
+  assert_eq!((o.not_before, o.expires_at), (Some(1000), Some(2000)));
+  assert_err_contains(parse_args(&sv(&["sign-wasm", "p.wasm", "--key", "k.sk", "--not-before", "abc"]), WorkerConfig::default()), "invalid timestamp");
+  assert_err_contains(parse_args(&sv(&["sign-wasm", "p.wasm", "--key", "k.sk", "--expires-at", "-1"]), WorkerConfig::default()), "invalid timestamp");
+  assert_err_contains(parse_args(&sv(&["sign-wasm", "p.wasm", "--key", "k.sk", "--not-before", "3000", "--expires-at", "2000"]), WorkerConfig::default()), "invalid validity window");
+
+  let dir = TestProject::new("sign-wasm-window");
+  let wasm_bytes = build_static_plugin_wasm(b"win-cli", b"ok");
+  let wasm_path = dir.write_file("win.wasm", &wasm_bytes);
+  let kg = gen_key(&dir, "win", KeygenRole::WasmPlugin, None, true).unwrap();
+  let inv_sig = dir.path().join("inv.wasm.sig");
+  let inv_err = run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&wasm_path),
+    secret_key_path: ps(&kg.secret_key_path),
+    key_env: None,
+    password_stdin: false,
+    out_path: Some(ps(&inv_sig)),
+    plugin_name: Some("win-cli".into()),
+    manifest_path: None,
+    not_before: Some(2_500),
+    expires_at: Some(2_000),
+    json: false,
+  })
+  .unwrap_err();
+  assert!(inv_err.contains("invalid validity window"), "{inv_err}");
+  assert!(!inv_sig.exists(), "inverted window must not write any signature file");
+
+  let sig_path = dir.path().join("win.wasm.sig");
+  let out = run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&wasm_path),
+    secret_key_path: ps(&kg.secret_key_path),
+    key_env: None,
+    password_stdin: false,
+    out_path: Some(ps(&sig_path)),
+    plugin_name: Some("win-cli".into()),
+    manifest_path: None,
+    not_before: Some(1_000),
+    expires_at: Some(2_000),
+    json: false,
+  })
+  .unwrap();
+  assert_eq!((out.not_before, out.expires_at), (Some(1_000), Some(2_000)));
+  let rendered = out.to_string();
+  assert!(rendered.contains("Not before: 1000") && rendered.contains("Expires at: 2000"), "{rendered}");
+  #[cfg(feature = "json")]
+  {
+    let j: serde_json::Value = serde_json::from_str(&cordis_cli::format_report_json(&out).unwrap()).unwrap();
+    assert_eq!(j["not_before"], 1000);
+    assert_eq!(j["expires_at"], 2000);
+  }
+
+  let env = decode_wasm_envelope(&std::fs::read(&sig_path).unwrap()).unwrap();
+  assert_eq!((env.body.not_before, env.body.expires_at), (Some(1_000), Some(2_000)));
+  let store = cordis_package_wasm::load_trust_store_from_path(kg.trust_store_path.as_ref().unwrap()).unwrap();
+  let digest = blake3_hash(&wasm_bytes);
+  verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("win-cli"), None, 1_500).unwrap();
+  assert!(matches!(verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("win-cli"), None, 999), Err(WasmHostError::SignatureNotYetValid { not_before: 1_000, now: 999, .. })));
+  assert!(matches!(verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("win-cli"), None, 2_001), Err(WasmHostError::SignatureExpired { expires_at: 2_000, now: 2_001, .. })));
+
+  for sh in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+    let script = generate_completions(sh);
+    let (nb, exp) = if sh == Shell::Fish { ("-l not-before", "-l expires-at") } else { ("--not-before", "--expires-at") };
+    assert!(script.contains(nb) && script.contains(exp), "completions for {sh:?} must include {nb} and {exp}");
+  }
+}
+
+#[test]
+fn cli_inspect_wasm_component_text_wit_json_manifest_diff_link_check_and_completions() {
+  use cordis_cli::{InspectOptions, Shell, format_inspect_text, format_inspect_wit, generate_completions, run_inspect, run_inspect_output};
+  use cordis_package_wasm::DetectedWasmWorld;
+
+  let CliAction::Inspect(o) = parse_args(&sv(&["inspect", "plug.wasm", "--json", "--wit", "--manifest", "m.yaml", "--check-link"]), WorkerConfig::default()).unwrap() else {
+    panic!("expected Inspect")
+  };
+  assert_eq!(o, InspectOptions { wasm_path: "plug.wasm".into(), json: true, wit: true, manifest_path: Some("m.yaml".into()), check_link: true });
+  assert_err_contains(parse_args(&sv(&["inspect"]), WorkerConfig::default()), "missing required <wasm> path");
+
+  let dir = TestProject::new("cli-inspect");
+  let plugin_bytes = build_static_plugin_wasm(b"inspect-plug", b"ok");
+  let plugin_path = dir.write_file("plug.wasm", &plugin_bytes);
+  let res = run_inspect(&InspectOptions { wasm_path: ps(&plugin_path), json: false, wit: false, manifest_path: None, check_link: true }).unwrap();
+  assert_eq!(res.inspection.world, DetectedWasmWorld::CordisPlugin);
+  assert_eq!(res.inspection.digest, blake3_hash(&plugin_bytes));
+  assert_eq!(res.inspection.link_check.as_ref().map(|l| l.ok), Some(true));
+  let text = format_inspect_text(&res);
+  assert!(text.contains("cordis:plugin@1.0.0") && text.contains("cordis:plugin/guest@1.0.0") && text.contains("[PASS] compatible with Cordis host linker"), "{text}");
+  let wit = format_inspect_wit(&res);
+  assert!(wit.contains("world inspected {") && wit.contains("export cordis:plugin/guest@1.0.0;"), "{wit}");
+
+  let cap_wasm = wat::parse_str(
+    r#"(component
+      (import "wasi:keyvalue/store@0.2.0-draft2" (instance))
+      (import "wasi:cli/environment@0.2.0" (instance))
+      (instance $r)
+      (export "wasi:cli/run@0.2.0" (instance $r))
+    )"#,
+  )
+  .unwrap();
+  let cap_path = dir.write_file("cap.wasm", &cap_wasm);
+  let man_path = dir.write_file("cap.manifest.yaml", "name: cap-plug\nallowed_kv_stores:\n  - default\nallowed_outbound_hosts:\n  - api.example.com\n");
+  let cap_res = run_inspect(&InspectOptions { wasm_path: ps(&cap_path), json: false, wit: false, manifest_path: Some(ps(&man_path)), check_link: false }).unwrap();
+  let diff = cap_res.manifest_diff.as_ref().expect("manifest diff present");
+  assert_eq!(diff.missing_capabilities, vec!["allowed_env"]);
+  assert_eq!(diff.unused_capabilities, vec!["allowed_outbound_hosts"]);
+
+  #[cfg(feature = "json")]
+  {
+    let out = run_inspect_output(&InspectOptions { wasm_path: ps(&cap_path), json: true, wit: false, manifest_path: Some(ps(&man_path)), check_link: false }).unwrap().into_text();
+    let j: serde_json::Value = serde_json::from_str(&out).expect("valid inspect JSON");
+    assert_eq!(j["world"], "wasi-cli-command");
+    assert_eq!(j["digest"], blake3_hash(&cap_wasm).to_hex());
+    assert_eq!(j["manifest_diff"]["missing_capabilities"], serde_json::json!(["allowed_env"]));
+    assert_eq!(j["manifest_diff"]["unused_capabilities"], serde_json::json!(["allowed_outbound_hosts"]));
+  }
+  #[cfg(not(feature = "json"))]
+  {
+    let err = run_inspect_output(&InspectOptions { wasm_path: ps(&cap_path), json: true, wit: false, manifest_path: None, check_link: false }).unwrap_err();
+    assert!(err.contains("`json` feature"), "{err}");
+  }
+
+  let bad_link_wasm = wat::parse_str(r#"(component (import "cordis:missing/iface@9.9.9" (func)))"#).unwrap();
+  let bad_link_path = dir.write_file("bad_link.wasm", &bad_link_wasm);
+  let bad_res = run_inspect(&InspectOptions { wasm_path: ps(&bad_link_path), json: false, wit: false, manifest_path: None, check_link: true }).unwrap();
+  assert_eq!(bad_res.inspection.link_check.as_ref().map(|l| l.ok), Some(false));
+  assert!(bad_res.inspection.link_check.as_ref().and_then(|l| l.error.as_deref()).is_some_and(|e| e.contains("cordis:missing/iface@9.9.9")));
+
+  let core_path = dir.write_file("core.wasm", b"\0asm\x01\x00\x00\x00");
+  assert_err_contains(run_inspect(&InspectOptions { wasm_path: ps(&core_path), json: false, wit: false, manifest_path: None, check_link: false }), "Component Model");
+  assert_err_contains(run_inspect(&InspectOptions { wasm_path: ps(&man_path), json: false, wit: false, manifest_path: None, check_link: false }), "WebAssembly magic header");
+
+  for sh in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+    let script = generate_completions(sh);
+    let flag = if sh == Shell::Fish { "-l check-link" } else { "--check-link" };
+    assert!(script.contains("inspect") && script.contains(flag), "completions for {sh:?} must include inspect and {flag}");
+  }
 }

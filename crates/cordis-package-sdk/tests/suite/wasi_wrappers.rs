@@ -1210,8 +1210,13 @@ fn wasi_cloud_logging_log_fmt_and_wasi_log_macro_no_std_compat() {
 
 #[test]
 fn wasi_cloud_blobstore_streaming_reader_writer_and_io_traits() {
-  use cordis_package_sdk::wasi_cloud::blobstore::{BlobError, Container, IncomingValueStream, OutgoingValue, OutgoingValueWriter};
+  use cordis_package_sdk::wasi_cloud::blobstore::{BlobError, Container, IncomingValueStream, ObjectNameStream, OutgoingValue, OutgoingValueWriter};
   use core::fmt::Write as _;
+
+  fn assert_debug<T: core::fmt::Debug>() {}
+  assert_debug::<ObjectNameStream>();
+  assert_debug::<OutgoingValue>();
+  assert_debug::<OutgoingValueWriter>();
 
   // Native container/outgoing constructors remain unsupported outside wasm32 + wasi-cloud.
   assert!(matches!(Container::create("bucket"), Err(BlobError::Store(ref m)) if m.contains("wasm32")));

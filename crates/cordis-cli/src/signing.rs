@@ -11,7 +11,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use cordis_fs::{SafeOpenOptions, open_file_leaf_nofollow};
 use cordis_integrity::{Blake3Hash, IntegrityLedger, KeyRoles, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65SecretKey, PostcardCodec as _, TrustStore, Zeroizing};
 use cordis_package_wasm::{
-  WasmHostError, WasmPluginManifest, encode_wasm_envelope, find_forbidden_native_extension, is_wasm_path, sign_wasm_artifact, validate_wasm_component_header, wasm_signature_sidecar_path,
+  WasmHostError, WasmPluginManifest, encode_wasm_envelope, find_forbidden_native_extension, is_wasm_path, sign_wasm_artifact_with_window, validate_wasm_component_header, wasm_signature_sidecar_path,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
@@ -101,6 +101,10 @@ pub struct SignWasmOutput {
   #[serde(serialize_with = "ser_blake3_hex")]
   pub signer_key_id: Blake3Hash,
   pub plugin_name: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub not_before: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub expires_at: Option<u64>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct SignLedgerOutput {
@@ -228,6 +232,7 @@ impl_kv_display!(
   SignWasmOutput, 10, |self| "Signed WASM component" => [
     ("WASM" => self.wasm_path.display()), ("Signature" => self.signature_path.display()),
     ("Plugin" => self.plugin_name), ("Digest" => self.digest.to_hex()), ("Signer ID" => self.signer_key_id.to_hex()),
+    (? "Not before" => self.not_before), (? "Expires at" => self.expires_at),
   ];
   SignLedgerOutput, 10, |self| "Signed integrity ledger" => [
     ("Ledger" => self.ledger_path.display()), ("Signature" => self.signature_path.display()),
@@ -589,32 +594,43 @@ pub fn resolve_secret_key_source(key_path: Option<&str>, key_env: Option<&str>) 
     (None, None) => Err("missing required secret key (pass `--key <path>`, `--key -`, or `--key-env [VAR]`)".to_owned()),
   }
 }
-pub fn load_secret_key_from_source(source: &SecretKeySource, passphrase: Option<&[u8]>) -> Result<MlDsa65SecretKey, String> {
+fn load_secret_key_from_source_with_label(source: &SecretKeySource, passphrase: Option<&[u8]>) -> Result<(MlDsa65SecretKey, String), String> {
   let (bytes, label, try_b64) = read_secret_key_source_bytes(source)?;
-  with_base64_fallback(&bytes, try_b64, |b| decode_secret_key_bytes_inner(b, &label, passphrase))
+  let sk = with_base64_fallback(&bytes, try_b64, |b| decode_secret_key_bytes_inner(b, &label, passphrase))?;
+  Ok((sk, label))
 }
-pub(crate) fn load_secret_key_interactive(source: &SecretKeySource, passphrase: Option<&[u8]>, allow_tty_prompt: bool, prompt: &str, env_hint: &str) -> Result<MlDsa65SecretKey, String> {
+pub fn load_secret_key_from_source(source: &SecretKeySource, passphrase: Option<&[u8]>) -> Result<MlDsa65SecretKey, String> {
+  load_secret_key_from_source_with_label(source, passphrase).map(|(sk, _)| sk)
+}
+fn load_secret_key_interactive_with_label(source: &SecretKeySource, passphrase: Option<&[u8]>, allow_tty_prompt: bool, prompt: &str, env_hint: &str) -> Result<(MlDsa65SecretKey, String), String> {
   let (bytes, label, try_b64) = read_secret_key_source_bytes(source)?;
   let decode = |pw: Option<&[u8]>| with_base64_fallback(&bytes, try_b64, |b| decode_secret_key_bytes_inner(b, &label, pw));
-  match decode(passphrase) {
-    Ok(sk) => Ok(sk),
+  let sk = match decode(passphrase) {
+    Ok(sk) => sk,
     Err(err) if passphrase.is_none() && err.contains("is encrypted") => {
       if allow_tty_prompt && !matches!(source, SecretKeySource::Stdin) && is_interactive_tty() {
         let tty_pw = prompt_passphrase_tty_line(prompt)?;
-        decode(Some(tty_pw.as_slice()))
+        decode(Some(tty_pw.as_slice()))?
       } else if env_hint != DEFAULT_KEY_PASSWORD_ENV {
-        Err(format!("secret key {label} is encrypted; provide passphrase via {env_hint}"))
+        return Err(format!("secret key {label} is encrypted; provide passphrase via {env_hint}"));
       } else {
-        Err(err)
+        return Err(err);
       }
     }
-    Err(err) => Err(err),
-  }
+    Err(err) => return Err(err),
+  };
+  Ok((sk, label))
 }
-pub fn load_secret_key_with_password_stdin(source: &SecretKeySource, password_stdin: bool) -> Result<MlDsa65SecretKey, String> {
+pub(crate) fn load_secret_key_interactive(source: &SecretKeySource, passphrase: Option<&[u8]>, allow_tty_prompt: bool, prompt: &str, env_hint: &str) -> Result<MlDsa65SecretKey, String> {
+  load_secret_key_interactive_with_label(source, passphrase, allow_tty_prompt, prompt, env_hint).map(|(sk, _)| sk)
+}
+fn load_secret_key_with_password_stdin_with_label(source: &SecretKeySource, password_stdin: bool) -> Result<(MlDsa65SecretKey, String), String> {
   ensure(!(matches!(source, SecretKeySource::Stdin) && password_stdin), || "cannot read both secret key (`--key -`) and passphrase (`--password-stdin`) from stdin".to_owned())?;
   let pw = resolve_passphrase(password_stdin, None)?;
-  load_secret_key_interactive(source, pw.as_deref().map(Vec::as_slice), !password_stdin, "Enter key passphrase: ", DEFAULT_KEY_PASSWORD_ENV)
+  load_secret_key_interactive_with_label(source, pw.as_deref().map(Vec::as_slice), !password_stdin, "Enter key passphrase: ", DEFAULT_KEY_PASSWORD_ENV)
+}
+pub fn load_secret_key_with_password_stdin(source: &SecretKeySource, password_stdin: bool) -> Result<MlDsa65SecretKey, String> {
+  load_secret_key_with_password_stdin_with_label(source, password_stdin).map(|(sk, _)| sk)
 }
 pub fn load_secret_key(p: &Path) -> Result<MlDsa65SecretKey, String> {
   load_secret_key_with_password_stdin(&SecretKeySource::File(p.to_path_buf()), false)
@@ -785,14 +801,25 @@ pub fn run_keygen_with_passphrase(o: &KeygenOptions, passphrase: Option<&[u8]>) 
   Ok(KeygenOutput { secret_key_path: sk_p, public_key_path: pk_p, trust_store_path: ts_p, role: o.role, key_id: kp.public_key().key_id(), encrypted: encrypt })
 }
 pub fn run_sign_wasm_with_key(o: &SignWasmOptions, sk: &MlDsa65SecretKey) -> Result<SignWasmOutput, String> {
+  if let (Some(nb), Some(exp)) = (o.not_before, o.expires_at) {
+    ensure(nb <= exp, || format!("invalid validity window: `--not-before` ({nb}) cannot exceed `--expires-at` ({exp})"))?;
+  }
   let wp = PathBuf::from(&o.wasm_path);
   let bytes = read_valid_wasm(&wp)?;
   let manifest = load_sign_or_verify_manifest(&wp, o.manifest_path.as_deref())?;
   let pname = resolve_wasm_plugin_name_with_manifest(&wp, o.plugin_name.as_deref(), manifest.as_ref(), None).ok_or_else(|| "unable to determine plugin name (pass --plugin-name)".to_string())?;
-  let env = sign_wasm_artifact(sk, &bytes, Some(pname.clone()), manifest.as_ref()).map_err(|e| format!("sign failed: {e}"))?;
+  let env = sign_wasm_artifact_with_window(sk, &bytes, Some(pname.clone()), manifest.as_ref(), o.not_before, o.expires_at).map_err(|e| format!("sign failed: {e}"))?;
   let sp = o.out_path.as_deref().map_or_else(|| wasm_signature_sidecar_path(&wp), PathBuf::from);
   write_file_atomic(&sp, &encode_wasm_envelope(&env).map_err(|e| e.to_string())?, "signature")?;
-  Ok(SignWasmOutput { wasm_path: wp, signature_path: sp, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: pname })
+  Ok(SignWasmOutput {
+    wasm_path: wp,
+    signature_path: sp,
+    digest: env.body.artifact_digest,
+    signer_key_id: env.key_id,
+    plugin_name: pname,
+    not_before: env.body.not_before,
+    expires_at: env.body.expires_at,
+  })
 }
 pub fn run_sign_wasm(o: &SignWasmOptions) -> Result<SignWasmOutput, String> {
   let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
@@ -878,13 +905,13 @@ fn export_public_key_output(source: String, sk: &MlDsa65SecretKey, out_path: Opt
 }
 pub fn run_key_public_key_with_passphrase(o: &KeyPublicKeyOptions, passphrase: Option<&[u8]>) -> Result<KeyPublicKeyOutput, String> {
   let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
-  let sk = load_secret_key_from_source(&src, passphrase)?;
-  export_public_key_output(secret_key_source_label(&src), &sk, o.out_path.as_deref(), o.force)
+  let (sk, label) = load_secret_key_from_source_with_label(&src, passphrase)?;
+  export_public_key_output(label, &sk, o.out_path.as_deref(), o.force)
 }
 pub fn run_key_public_key(o: &KeyPublicKeyOptions) -> Result<KeyPublicKeyOutput, String> {
   let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
-  let sk = load_secret_key_with_password_stdin(&src, o.password_stdin)?;
-  export_public_key_output(secret_key_source_label(&src), &sk, o.out_path.as_deref(), o.force)
+  let (sk, label) = load_secret_key_with_password_stdin_with_label(&src, o.password_stdin)?;
+  export_public_key_output(label, &sk, o.out_path.as_deref(), o.force)
 }
 fn resolve_key_passwd_target(o: &KeyPasswdOptions, src: &SecretKeySource) -> Result<(PathBuf, bool), String> {
   match (o.out_path.as_deref(), src) {

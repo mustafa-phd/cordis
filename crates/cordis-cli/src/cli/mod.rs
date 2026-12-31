@@ -270,6 +270,10 @@ const SG: OptSpec = OptSpec::vl("sig", None, "path", "Detached signature path");
 const PNO: OptSpec = OptSpec::vl("plugin-name", None, "name", "Plugin name override");
 const PNE: OptSpec = OptSpec::vl("plugin-name", None, "name", "Expected plugin name");
 const MNF: OptSpec = OptSpec::vl("manifest", None, "path", "Explicit manifest path");
+const SIGN_NB: OptSpec = OptSpec::vl("not-before", None, "ts", "Signature validity start (UNIX seconds)");
+const SIGN_EXP: OptSpec = OptSpec::vl("expires-at", None, "ts", "Signature validity expiry (UNIX seconds)");
+const WIT_F: OptSpec = OptSpec::fl("wit", None, "Render WIT-style interface summary");
+const CHK_LNK: OptSpec = OptSpec::fl("check-link", None, "Verify component imports against Cordis host linker");
 pub(crate) const ROOT_O: &[OptSpec] = &[
   OptSpec { short_aliases: &['V'], ..OptSpec::fl("version", Some('v'), "Show version") },
   OptSpec::vl("cwd", Some('C'), "dir", "Change working directory"),
@@ -379,10 +383,11 @@ pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("doctor", &[], &[], "cordis doctor [config] [options]", "Run env & integrity diagnostics", &[FX, DR, TG, WS, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H]),
   cmd("keygen", &[], &[], "cordis keygen [options]", "Generate ML-DSA-65 signing keypair", KEYGEN_O),
   cmd("key", &[], &["inspect", "public-key", "passwd"], "cordis key <inspect|public-key|passwd> [path] [options]", "Inspect and manage ML-DSA-65 secret keys", KEY_O),
-  cmd("sign-wasm", &[], &[], "cordis sign-wasm <wasm> (--key <sk> | --key-env [var])", "Sign a WASM component", &[KEY, KEY_ENV, PW_STDIN, OUT, PNO, MNF, JS, H]),
+  cmd("sign-wasm", &[], &[], "cordis sign-wasm <wasm> (--key <sk> | --key-env [var])", "Sign a WASM component", &[KEY, KEY_ENV, PW_STDIN, OUT, PNO, MNF, SIGN_NB, SIGN_EXP, JS, H]),
   cmd("sign-ledger", &[], &[], "cordis sign-ledger <ledger> (--key <sk> | --key-env [var])", "Sign an integrity ledger", &[KEY, KEY_ENV, PW_STDIN, OUT, JS, H]),
   cmd("verify-ledger", &[], &[], "cordis verify-ledger <ledger> [options]", "Verify integrity ledger & checkpoint", &[VL_SIG, TK, TS, JS, H]),
   cmd("verify-wasm", &[], &[], "cordis verify-wasm <wasm> [options]", "Verify WASM signature", &[SG, TK, TS, PNE, MNF, JS, H]),
+  cmd("inspect", &[], &[], "cordis inspect <wasm> [options]", "Inspect a compiled WASM component", &[JS, WIT_F, MNF, CHK_LNK, H]),
   cmd("trust", &[], &["inspect", "init", "add", "revoke", "rotate", "apply"], "cordis trust <inspect|init|add|revoke|rotate|apply> <store> [options]", "Manage ML-DSA-65 trust stores", TRUST_O),
   cmd("wit", &[], &["export"], "cordis wit [export] [options]", "Export plugin WIT contract", &[OptSpec::vl("version", Some('v'), "ver", "WIT contract version"), WD, OUT, H]),
   cmd("schema", &[], &[], "cordis schema [options]", "Export config JSON Schema", SCHEMA_O),
