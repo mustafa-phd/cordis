@@ -107,14 +107,14 @@ impl CompiledSchema {
           self.eval_val::<SILENT>(dep.sub_node, target, child_depth, steps)?;
           clean += 1;
         } else if let Some(next) = self.eval_node::<SILENT, Option<ConfigValue>>(dep.sub_node, target, child_depth, steps)? {
-          let prev_len = cur_obj.len();
           if let Some(next_obj) = next.as_object_ref() {
-            let scan = if next_obj.len() >= prev_len {
-              &next_obj.as_slice()[prev_len..]
+            let (prev, next_slice) = (cur_obj.as_slice(), next_obj.as_slice());
+            let scan = if next_slice.len() >= prev.len() && prev.iter().zip(next_slice).all(|((pk, _), (nk, _))| pk == nk) {
+              &next_slice[prev.len()..]
             } else {
               seen.fill(0);
               need_full_reval = true;
-              next_obj.as_slice()
+              next_slice
             };
             for (k, _) in scan {
               if let Some(fi) = find_span(lookup, bytes, fields, |cf| cf.0, k) {
