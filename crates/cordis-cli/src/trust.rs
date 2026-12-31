@@ -260,6 +260,9 @@ pub fn run_trust_inspect(o: &TrustInspectOptions) -> Result<TrustInspectOutput, 
 }
 
 pub fn run_trust_init(o: &TrustInitOptions) -> Result<TrustInitOutput, String> {
+  if o.public_key_path.is_none() && (o.role.is_some() || o.not_before.is_some() || o.key_expires_at.is_some() || o.signer_name.is_some()) {
+    return Err("`trust init` requires `--public-key <path>` when specifying key metadata (`--role`, `--not-before`, `--key-expires-at`, or `--signer-name`)".to_owned());
+  }
   let store_path = PathBuf::from(&o.store_path);
   let mut store = TrustStore::new();
   let added_key_id = if let Some(pk_path) = o.public_key_path.as_deref() {

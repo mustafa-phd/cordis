@@ -2991,3 +2991,122 @@ fn run_command_bounded_sync_handles_duration_max_without_overflow() {
   assert!(status.success());
   assert_eq!(String::from_utf8_lossy(&stdout).trim(), "ok");
 }
+
+#[cfg(feature = "json")]
+#[test]
+fn schema_meta_serde_json_and_json_schema_draft_2020_12_emission() {
+  use cordis_spec::schema::{SchemaMeta, SchemaType};
+
+  // 1. Legacy bare SchemaKind JSON inputs deserialize cleanly alongside annotated SchemaType JSON.
+  let legacy_bool: SchemaType = serde_json::from_str(r#""Boolean""#).expect("legacy unit variant");
+  assert_eq!(legacy_bool, SchemaType::boolean());
+  let legacy_ref: SchemaType = serde_json::from_str(r#"{"Ref":"my_def"}"#).expect("legacy newtype variant");
+  assert_eq!(legacy_ref, SchemaType::ref_def("my_def"));
+  let legacy_str: SchemaType = serde_json::from_str(r#"{"String":{"min_len":2,"max_len":10,"one_of":null}}"#).expect("legacy struct variant");
+  assert_eq!(legacy_str, SchemaType::string().min_len(2).max_len(10));
+
+  // Unannotated SchemaType serializes as bare SchemaKind for backward compatibility.
+  assert_eq!(serde_json::to_string(&SchemaType::boolean()).unwrap(), r#""Boolean""#);
+
+  // Annotated SchemaType roundtrips through serde_json with all 7 metadata fields.
+  let item = SchemaType::string()
+    .title("Tag")
+    .describe("Single tag value")
+    .with_default_annotation(ConfigValue::String("default-tag".into()))
+    .with_examples(["alpha", "beta"])
+    .deprecated()
+    .read_only()
+    .write_only();
+  let json_str = serde_json::to_string(&item).unwrap();
+  let decoded: SchemaType = serde_json::from_str(&json_str).unwrap();
+  assert_eq!(decoded, item);
+
+  // Empty meta wrapper normalizes to None.
+  let empty_meta: SchemaType = serde_json::from_str(r#"{"kind":"Boolean","meta":{}}"#).unwrap();
+  assert_eq!(empty_meta, SchemaType::boolean());
+  assert!(empty_meta.meta().is_none());
+
+  // 2. to_json_schema emits all 7 keywords on root, $defs, unions, arrays, tuples, maps, and object properties.
+  let schema = SchemaType::object()
+    .required_field(
+      "token",
+      SchemaType::string()
+        .title("Auth Token")
+        .describe("Schema-level token description")
+        .with_default_annotation(ConfigValue::String("schema-default".into()))
+        .with_example(ConfigValue::String("tok_123".into()))
+        .write_only(),
+    )
+    .with_description("Field-level override description")
+    .with_default(ConfigValue::String("field-default".into()))
+    .optional_field("tags", SchemaType::array(item.clone()).build().title("Tag List"))
+    .optional_field("pair", SchemaType::tuple([SchemaType::integer().title("X"), SchemaType::integer().title("Y")]).build().describe("2D point"))
+    .optional_field("labels", SchemaType::map(SchemaType::string().describe("Label value")).title("Labels"))
+    .optional_field("choice", SchemaType::union([SchemaType::string().title("As String"), SchemaType::integer().title("As Int")]).describe("Union field"))
+    .optional_field("ref_item", SchemaType::ref_def("Shared"))
+    .build()
+    .title("Schema Root Title")
+    .describe("Schema Root Desc")
+    .with_examples([ConfigValue::object(vec![("token".into(), "tok".into())])])
+    .deprecated()
+    .read_only()
+    .with_def("Shared", SchemaType::boolean().title("Shared Flag").describe("Reusable flag").deprecated());
+
+  // Without explicit root overrides, root SchemaMeta title & description are emitted.
+  let js = cordis_cli::to_json_schema(&schema, None, None);
+  assert_eq!(js.get("title").and_then(ConfigValue::as_str), Some("Schema Root Title"));
+  assert_eq!(js.get("description").and_then(ConfigValue::as_str), Some("Schema Root Desc"));
+  assert_eq!(js.get("deprecated").and_then(ConfigValue::as_bool), Some(true));
+  assert_eq!(js.get("readOnly").and_then(ConfigValue::as_bool), Some(true));
+  assert!(js.get("examples").and_then(ConfigValue::as_array).is_some_and(|a| a.len() == 1));
+
+  // Explicit to_json_schema root overrides take precedence without duplicate keys.
+  let js_override = cordis_cli::to_json_schema(&schema, Some("Override Title"), Some("Override Desc"));
+  assert_eq!(js_override.get("title").and_then(ConfigValue::as_str), Some("Override Title"));
+  assert_eq!(js_override.get("description").and_then(ConfigValue::as_str), Some("Override Desc"));
+  let root_entries = js_override.as_object().unwrap();
+  assert_eq!(root_entries.iter().filter(|(k, _)| k == "title").count(), 1);
+  assert_eq!(root_entries.iter().filter(|(k, _)| k == "description").count(), 1);
+
+  // Field overrides take precedence over SchemaMeta on property without duplicate keys.
+  let props = js.get("properties").unwrap();
+  let token = props.get("token").unwrap();
+  assert_eq!(token.get("title").and_then(ConfigValue::as_str), Some("Auth Token"));
+  assert_eq!(token.get("description").and_then(ConfigValue::as_str), Some("Field-level override description"));
+  assert_eq!(token.get("default").and_then(ConfigValue::as_str), Some("field-default"));
+  assert_eq!(token.get("writeOnly").and_then(ConfigValue::as_bool), Some(true));
+  assert_eq!(token.as_object().unwrap().iter().filter(|(k, _)| k == "description").count(), 1);
+  assert_eq!(token.as_object().unwrap().iter().filter(|(k, _)| k == "default").count(), 1);
+
+  // Array items, tuple elements, map values, union variants, and $defs all carry metadata.
+  let tag_items = props.get("tags").unwrap().get("items").unwrap();
+  assert_eq!(tag_items.get("title").and_then(ConfigValue::as_str), Some("Tag"));
+  assert_eq!(tag_items.get("deprecated").and_then(ConfigValue::as_bool), Some(true));
+  assert_eq!(tag_items.get("readOnly").and_then(ConfigValue::as_bool), Some(true));
+  assert_eq!(tag_items.get("writeOnly").and_then(ConfigValue::as_bool), Some(true));
+  assert_eq!(tag_items.get("default").and_then(ConfigValue::as_str), Some("default-tag"));
+  assert_eq!(tag_items.get("examples").and_then(ConfigValue::as_array).map(<[_]>::len), Some(2));
+
+  let prefix = props.get("pair").unwrap().get("prefixItems").and_then(ConfigValue::as_array).unwrap();
+  assert_eq!(prefix[0].get("title").and_then(ConfigValue::as_str), Some("X"));
+  assert_eq!(prefix[1].get("title").and_then(ConfigValue::as_str), Some("Y"));
+
+  let map_val = props.get("labels").unwrap().get("additionalProperties").unwrap();
+  assert_eq!(map_val.get("description").and_then(ConfigValue::as_str), Some("Label value"));
+
+  let any_of = props.get("choice").unwrap().get("anyOf").and_then(ConfigValue::as_array).unwrap();
+  assert_eq!(any_of[0].get("title").and_then(ConfigValue::as_str), Some("As String"));
+  assert_eq!(any_of[1].get("title").and_then(ConfigValue::as_str), Some("As Int"));
+
+  let shared_def = js.get("$defs").unwrap().get("Shared").unwrap();
+  assert_eq!(shared_def.get("title").and_then(ConfigValue::as_str), Some("Shared Flag"));
+  assert_eq!(shared_def.get("description").and_then(ConfigValue::as_str), Some("Reusable flag"));
+  assert_eq!(shared_def.get("deprecated").and_then(ConfigValue::as_bool), Some(true));
+
+  // Verify with_meta explicit false values also emit properly.
+  let explicit_false = SchemaType::boolean().with_meta(SchemaMeta { deprecated: Some(false), read_only: Some(false), write_only: Some(false), ..Default::default() });
+  let js_false = cordis_cli::to_json_schema(&explicit_false, None, None);
+  assert_eq!(js_false.get("deprecated").and_then(ConfigValue::as_bool), Some(false));
+  assert_eq!(js_false.get("readOnly").and_then(ConfigValue::as_bool), Some(false));
+  assert_eq!(js_false.get("writeOnly").and_then(ConfigValue::as_bool), Some(false));
+}

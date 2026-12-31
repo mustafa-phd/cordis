@@ -20,7 +20,9 @@ impl WasmHmr {
         #[cfg(feature = "template")]
         watch_fs: Mutex::new(None),
         #[cfg(feature = "template")]
-        pending_template_tasks: Mutex::new(Vec::new()),
+        pending_template_tasks: Mutex::new((false, Vec::new())),
+        #[cfg(feature = "template")]
+        active_template_tasks: Arc::new(tokio::sync::watch::channel(0usize).0),
         debounce: Mutex::new(None),
       }),
     }
@@ -135,17 +137,18 @@ impl WasmHmr {
     ensure(ok && payload.len() <= 64 * 1024, || HmrError::Invalid(format!("invalid custom event: {event:?}")))?;
     Ok(self.publish_event(ReloadEvent::Custom { event, payload }))
   }
-  pub(super) fn ensure_debounce_sender(&self) -> (mpsc::Sender<Change>, Arc<AtomicBool>) {
+  pub(super) fn ensure_debounce_sender(&self) -> Result<(mpsc::Sender<Change>, Arc<AtomicBool>), HmrError> {
     let mut slot = lock(&self.inner.debounce);
     match slot.as_ref() {
-      Some((tx, ov, t)) if !t.is_finished() && !tx.is_closed() => (tx.clone(), Arc::clone(ov)),
+      Some((tx, ov, t)) if !t.is_finished() && !tx.is_closed() => Ok((tx.clone(), Arc::clone(ov))),
       _ => {
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| HmrError::Invalid("WasmHmr watcher requires an active Tokio runtime; call watch_dir_async inside a Tokio runtime".into()))?;
         let cap = self.inner.config.channel_capacity.max(1);
         let (tx, rx) = mpsc::channel(cap);
         let ov = Arc::new(AtomicBool::new(false));
-        let t = tokio::spawn(Self::debounce_loop(Arc::downgrade(&self.inner), rx, Arc::clone(&ov), self.inner.config.clone()));
+        let t = handle.spawn(Self::debounce_loop(Arc::downgrade(&self.inner), rx, Arc::clone(&ov), self.inner.config.clone()));
         *slot = Some((tx.clone(), Arc::clone(&ov), t));
-        (tx, ov)
+        Ok((tx, ov))
       }
     }
   }
@@ -169,8 +172,8 @@ impl WasmHmr {
     let d_ms = u64::try_from(self.inner.config.debounce.as_millis()).unwrap_or(u64::MAX);
     WatchOptions { filter: Some(filter), debounce_ms: Some((d_ms / 4).clamp(10, 40).min(d_ms.max(1))), recursive: true }
   }
-  fn finish_watch_dir(&self, watcher: Arc<Watcher>, root: Option<PathBuf>) -> Arc<Watcher> {
-    let (tx, overflow) = self.ensure_debounce_sender();
+  fn finish_watch_dir(&self, watcher: Arc<Watcher>, root: Option<PathBuf>) -> Result<Arc<Watcher>, HmrError> {
+    let (tx, overflow) = self.ensure_debounce_sender()?;
     let weak = Arc::downgrade(&self.inner);
     let root: Option<Arc<Path>> = root.map(Arc::from);
     let closure_root = root.clone();
@@ -216,7 +219,7 @@ impl WasmHmr {
       let caches: Vec<_> = lock(&self.inner.template_caches).iter().filter(|(_, e)| !e.watchers.contains_key(&wkey)).map(|(&k, e)| (k, e.root_dir.clone(), Arc::clone(&e.cache))).collect();
       self.attach_template_watchers(caches.into_iter().map(|(k, r, c)| (k, Arc::clone(&watcher), r, c)));
     }
-    watcher
+    Ok(watcher)
   }
   fn resolve_file_root(fs: &Fs, input: &PathInput) -> Option<PathBuf> {
     fs.resolve(input.clone()).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok())
@@ -224,12 +227,21 @@ impl WasmHmr {
   /// Starts watching `dir` synchronously; OS watch registration completes asynchronously in the
   /// background, so callers that emit live file writes must await `watcher.wait_ready().await` or
   /// prefer [`Self::watch_dir_async`].
+  #[deprecated(note = "use `WasmHmr::watch_dir_async`; synchronous `watch_dir` is unsupported on `LocalFs` inside a Tokio runtime")]
   pub fn watch_dir(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
+    let _ = self.ensure_debounce_sender()?;
     #[cfg(feature = "template")]
     self.record_watch_fs(fs);
     let input = dir.into();
     let root = Self::resolve_file_root(fs, &input).map(|p| Self::canon(&p));
-    Ok(self.finish_watch_dir(fs.watch_with(input, self.watch_dir_options()).map_err(HmrError::Fs)?, root))
+    let watcher = fs.watch_with(input, self.watch_dir_options()).map_err(HmrError::Fs)?;
+    match self.finish_watch_dir(Arc::clone(&watcher), root) {
+      Ok(w) => Ok(w),
+      Err(e) => {
+        watcher.dispose();
+        Err(e)
+      }
+    }
   }
   pub async fn watch_dir_async(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
     struct PendingWatcherGuard {
@@ -249,7 +261,7 @@ impl WasmHmr {
     pending.watcher.wait_ready().await.map_err(HmrError::Fs)?;
     #[cfg(feature = "template")]
     self.record_watch_fs(fs);
-    let watcher = self.finish_watch_dir(Arc::clone(&pending.watcher), root);
+    let watcher = self.finish_watch_dir(Arc::clone(&pending.watcher), root)?;
     pending.disarmed = true;
     Ok(watcher)
   }

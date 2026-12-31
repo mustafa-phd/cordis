@@ -3,6 +3,22 @@ use super::*;
 use std::borrow::Cow;
 
 #[cfg(feature = "template")]
+struct TemplateTaskGuard(Arc<tokio::sync::watch::Sender<usize>>);
+#[cfg(feature = "template")]
+impl TemplateTaskGuard {
+  fn acquire(tx: &Arc<tokio::sync::watch::Sender<usize>>) -> Self {
+    tx.send_modify(|n| *n = n.saturating_add(1));
+    Self(Arc::clone(tx))
+  }
+}
+#[cfg(feature = "template")]
+impl Drop for TemplateTaskGuard {
+  fn drop(&mut self) {
+    self.0.send_modify(|n| *n = n.saturating_sub(1));
+  }
+}
+
+#[cfg(feature = "template")]
 impl WasmHmr {
   pub(super) fn watcher_roots(watcher: &Watcher, cached_canon: Option<&Path>) -> (Arc<Path>, Arc<Path>) {
     let fp = watcher.url().to_file_path();
@@ -58,7 +74,7 @@ impl WasmHmr {
     stale.iter().for_each(cordis_template::TemplateWatcher::dispose);
   }
   fn template_invalidation_listener(&self, watcher: &Watcher) -> cordis_template::InvalidationListener {
-    let (tx, overflow) = self.ensure_debounce_sender();
+    let Ok((tx, overflow)) = self.ensure_debounce_sender() else { return Arc::new(|_| {}) };
     let wptr = std::ptr::from_ref(watcher) as usize;
     let (raw_root, canonical_root) = lock(&self.inner.watches)
       .iter()
@@ -119,29 +135,25 @@ impl WasmHmr {
     *slot = Some((fs.clone(), Some(guard)));
     Some(fs)
   }
-  fn track_template_task(&self, handle: JoinHandle<()>) {
+  fn track_template_task(&self, handle: tokio::task::AbortHandle) {
     let mut tasks = lock(&self.inner.pending_template_tasks);
-    tasks.retain(|h| !h.is_finished());
-    tasks.push(handle);
+    if tasks.0 {
+      handle.abort();
+      return;
+    }
+    tasks.1.retain(|h| !h.is_finished());
+    tasks.1.push(handle);
   }
   async fn drain_pending_template_tasks(&self) {
-    loop {
-      let tasks = std::mem::take(&mut *lock(&self.inner.pending_template_tasks));
-      if tasks.is_empty() {
-        break;
-      }
-      for task in tasks {
-        let _ = task.await;
-      }
-    }
+    let mut rx = self.inner.active_template_tasks.subscribe();
+    let _ = rx.wait_for(|&n| n == 0).await;
   }
-  async fn ensure_template_root_watched_async(&self, root_dir: &Path, canon_root: Option<&Path>) {
-    let Some(canon_dir) = canon_root.map(Cow::Borrowed).or_else(|| cordis_fs::canonicalize_best_effort(root_dir).map(Cow::Owned)) else { return };
-    if !canon_dir.is_dir() || self.is_dir_watched(&canon_dir) {
+  async fn ensure_template_root_watched_async(&self, canon_dir: &Path) {
+    if lock(&self.inner.pending_template_tasks).0 || self.is_dir_watched(canon_dir) {
       return;
     }
     if let Some(fs) = self.ensure_watch_fs()
-      && let Ok(url) = Url::from_directory_path(canon_dir.as_ref())
+      && let Ok(url) = Url::from_directory_path(canon_dir)
     {
       let _ = self.watch_dir_async(&fs, url).await;
     }
@@ -157,7 +169,15 @@ impl WasmHmr {
       }
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-      self.track_template_task(handle.spawn_blocking(task));
+      if lock(&self.inner.pending_template_tasks).0 {
+        return;
+      }
+      let guard = TemplateTaskGuard::acquire(&self.inner.active_template_tasks);
+      let jh = handle.spawn_blocking(move || {
+        let _guard = guard;
+        task();
+      });
+      self.track_template_task(jh.abort_handle());
     } else {
       task();
     }
@@ -199,8 +219,9 @@ impl WasmHmr {
       let root = Arc::clone(root);
       let compute_root = move || {
         let canon = std::fs::canonicalize(root.as_ref()).ok().map(Arc::<Path>::from);
+        let watch_dir = canon.as_deref().map(Path::to_path_buf).or_else(|| cordis_fs::canonicalize_best_effort(root.as_ref())).filter(|p| p.is_dir());
         let seeded = if needs_seed { Self::seed_known_paths_in_dir(&cache, canon.as_deref().unwrap_or(root.as_ref()), canon.is_some()) } else { HashSet::new() };
-        (root, canon, seeded)
+        (root, canon, watch_dir, seeded)
       };
       let apply_root = move |inner: &Inner, root: &Path, canon: &Option<Arc<Path>>, seeded: HashSet<PathBuf>| -> bool {
         let mut map = lock(&inner.template_caches);
@@ -217,17 +238,26 @@ impl WasmHmr {
         }
       };
       if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let blocking = handle.spawn_blocking(compute_root);
-        let jh = handle.spawn(async move {
-          let Ok((root, canon, seeded)) = blocking.await else { return };
-          let Some(inner) = weak.upgrade() else { return };
-          if apply_root(&inner, root.as_ref(), &canon, seeded) {
-            WasmHmr { inner }.ensure_template_root_watched_async(root.as_ref(), canon.as_deref()).await;
-          }
-        });
-        self.track_template_task(jh);
+        if !lock(&self.inner.pending_template_tasks).0 {
+          let guard = TemplateTaskGuard::acquire(&self.inner.active_template_tasks);
+          let blocking = handle.spawn_blocking(compute_root);
+          let jh = handle.spawn(async move {
+            let _guard = guard;
+            let Ok((root, canon, watch_dir, seeded)) = blocking.await else { return };
+            let Some(inner) = weak.upgrade() else { return };
+            if lock(&inner.pending_template_tasks).0 {
+              return;
+            }
+            if apply_root(&inner, root.as_ref(), &canon, seeded)
+              && let Some(dir) = watch_dir
+            {
+              WasmHmr { inner }.ensure_template_root_watched_async(&dir).await;
+            }
+          });
+          self.track_template_task(jh.abort_handle());
+        }
       } else {
-        let (root, canon, seeded) = compute_root();
+        let (root, canon, _watch_dir, seeded) = compute_root();
         if let Some(inner) = weak.upgrade() {
           let _ = apply_root(&inner, root.as_ref(), &canon, seeded);
         }

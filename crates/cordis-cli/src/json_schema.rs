@@ -1,10 +1,64 @@
 use std::collections::{HashMap, HashSet};
 
-use cordis_spec::schema::{ObjectAdditional, SchemaKind, SchemaType, TupleRest};
+use cordis_spec::schema::{ObjectAdditional, SchemaKind, SchemaMeta, SchemaType, TupleRest};
 use cordis_spec::value::{ConfigObject, ConfigValue};
 
 const MAX_SCHEMA_DEPTH: usize = 128;
 const MAX_SCHEMA_NODES: usize = 4_096;
+
+const META_TITLE: u8 = 1 << 0;
+const META_DESC: u8 = 1 << 1;
+const META_DEFAULT: u8 = 1 << 2;
+const META_EXAMPLES: u8 = 1 << 3;
+const META_DEPRECATED: u8 = 1 << 4;
+const META_READ_ONLY: u8 = 1 << 5;
+const META_WRITE_ONLY: u8 = 1 << 6;
+
+fn push_meta(out: &mut Vec<(String, ConfigValue)>, meta: &SchemaMeta, skip: &mut u8) {
+  use ConfigValue as V;
+  if (*skip & META_TITLE) == 0
+    && let Some(t) = &meta.title
+  {
+    out.push(("title".into(), V::String(t.clone())));
+    *skip |= META_TITLE;
+  }
+  if (*skip & META_DESC) == 0
+    && let Some(d) = &meta.description
+  {
+    out.push(("description".into(), V::String(d.clone())));
+    *skip |= META_DESC;
+  }
+  if (*skip & META_DEFAULT) == 0
+    && let Some(d) = &meta.default
+  {
+    out.push(("default".into(), d.clone()));
+    *skip |= META_DEFAULT;
+  }
+  if (*skip & META_EXAMPLES) == 0
+    && let Some(ex) = &meta.examples
+  {
+    out.push(("examples".into(), V::Array(ex.clone())));
+    *skip |= META_EXAMPLES;
+  }
+  if (*skip & META_DEPRECATED) == 0
+    && let Some(dep) = meta.deprecated
+  {
+    out.push(("deprecated".into(), V::Bool(dep)));
+    *skip |= META_DEPRECATED;
+  }
+  if (*skip & META_READ_ONLY) == 0
+    && let Some(ro) = meta.read_only
+  {
+    out.push(("readOnly".into(), V::Bool(ro)));
+    *skip |= META_READ_ONLY;
+  }
+  if (*skip & META_WRITE_ONLY) == 0
+    && let Some(wo) = meta.write_only
+  {
+    out.push(("writeOnly".into(), V::Bool(wo)));
+    *skip |= META_WRITE_ONLY;
+  }
+}
 
 type DefsState<'a> = (Vec<(String, ConfigValue)>, HashSet<String>, HashMap<&'a str, String>);
 
@@ -32,7 +86,8 @@ pub fn to_json_schema(schema: &SchemaType, title: Option<&str>, description: Opt
   let mut em = JsonSchemaEmitter(MAX_SCHEMA_NODES.saturating_sub(1), None);
   let mut out = vec![("$schema".into(), ConfigValue::String("https://json-schema.org/draft/2020-12/schema".into()))];
   push_opts(&mut out, [("title", title.map(|s| ConfigValue::String(s.into()))), ("description", description.map(|s| ConfigValue::String(s.into())))]);
-  write_json_schema(schema, 0, &mut em, &mut out);
+  let skip = if title.is_some() { META_TITLE } else { 0 } | if description.is_some() { META_DESC } else { 0 };
+  write_json_schema(schema, 0, &mut em, &mut out, skip);
   push_opts(&mut out, [("$defs", em.1.filter(|(r, _, _)| !r.is_empty()).map(|(r, _, _)| ConfigValue::Object(obj(r))))]);
   ConfigValue::Object(obj(out))
 }
@@ -43,7 +98,7 @@ fn build_node<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSchemaEmitt
     return V::Object(ConfigObject::new());
   }
   em.0 -= 1;
-  let extra_cap = usize::from(desc.is_some()) + usize::from(default.is_some());
+  let extra_cap = usize::from(desc.is_some()) + usize::from(default.is_some()) + usize::from(schema.meta().is_some()) * 2;
   let base = if matches!(
     schema.kind(),
     SchemaKind::Boolean | SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None, .. } | SchemaKind::Union { .. } | SchemaKind::Ref(_) | SchemaKind::Not { .. }
@@ -53,7 +108,8 @@ fn build_node<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSchemaEmitt
     4
   };
   let mut out = Vec::with_capacity(base + extra_cap);
-  write_json_schema(schema, depth, em, &mut out);
+  let skip = if desc.is_some() { META_DESC } else { 0 } | if default.is_some() { META_DEFAULT } else { 0 };
+  write_json_schema(schema, depth, em, &mut out, skip);
   _ = desc.map(|d| out.push(("description".into(), V::String(d.clone()))));
   _ = default.map(|d| out.push(("default".into(), d.clone())));
   V::Object(obj(out))
@@ -75,11 +131,14 @@ fn rest_opt(r: &TupleRest) -> Option<Option<&SchemaType>> {
   }
 }
 
-fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSchemaEmitter<'a>, out: &mut Vec<(String, ConfigValue)>) {
+fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSchemaEmitter<'a>, out: &mut Vec<(String, ConfigValue)>, mut skip_meta: u8) {
   use ConfigValue as V;
   const NK: [&str; 5] = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"];
   let il = |n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX));
   let extra = |o: Option<Option<&'a SchemaType>>, em: &mut JsonSchemaEmitter<'a>| o.map(|s| s.map_or(V::Bool(false), |s| em.node(s, depth + 1)));
+  if let Some(meta) = schema.meta() {
+    push_meta(out, meta, &mut skip_meta);
+  }
   let ty = match schema.kind() {
     SchemaKind::Union { .. }
     | SchemaKind::OneOf { .. }
@@ -179,7 +238,7 @@ fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSche
         }
         bound.into_iter().for_each(|(k, ds)| _ = (em.0 > 0).then(|| (em.node(ds, depth + 1), k)).map(|(v, k)| _ = em.1.as_mut().map(|(e, _, _)| e.push((k, v)))));
       }
-      write_json_schema(root, depth + 1, em, out);
+      write_json_schema(root, depth + 1, em, out, skip_meta);
       _ = em.1.as_mut().map(|(_, _, sc)| undo.into_iter().rev().for_each(|(k, p)| _ = if let Some(p) = p { sc.insert(k, p) } else { sc.remove(k) }));
     }
     SchemaKind::Not { inner } => out.push(("not".into(), em.node(inner, depth + 1))),

@@ -1,4 +1,4 @@
-use crate::common::{TestProject, VALID_COMPONENT_WASM, assert_err_contains, ps, sv};
+use crate::common::{TestProject, VALID_COMPONENT_WASM, assert_err_contains, ps, sv, wr};
 use cordis_cli::{
   CliAction, DEFAULT_SIGNING_KEY_ENV, EncryptedSecretKeyFileEnvelope, KeyAction, KeyInspectOptions, KeyPasswdOptions, KeyPublicKeyOptions, KeygenOptions, KeygenRole, NEW_KEY_PASSWORD_ENV,
   SECRET_KEY_FILE_VERSION, SECRET_KEY_FILE_VERSION_V2, SecretKeyFileEnvelope, SecretKeySource, Shell, SignWasmOptions, TrustAction, TrustAddOptions, TrustApplyOptions, TrustInitOptions,
@@ -1091,4 +1091,83 @@ async fn build_with_trust_keys_reuses_cache_and_plugin_filter_skips_unselected_e
     cordis_cli::run_build_with_trust_keys(&opts, cordis_cli::BuildExec::default(), std::future::pending()).await.expect("filtered build must succeed without decrypting unselected key");
   assert_eq!(code, 0);
   assert_eq!(trust_keys.len(), 1, "expected 1 trust key from selected plugin");
+}
+
+#[test]
+fn trust_init_rejects_key_metadata_flags_without_public_key() {
+  let dir = TestProject::new("trust-init-meta-without-pk");
+  let store_path = dir.join("trust-store.postcard");
+
+  // Each key metadata flag without --public-key must fail before writing any file (even with --force or invalid --role).
+  let cases = [
+    TrustInitOptions { store_path: ps(&store_path), public_key_path: None, role: Some("root".into()), not_before: None, key_expires_at: None, signer_name: None, force: false, json: false },
+    TrustInitOptions { store_path: ps(&store_path), public_key_path: None, role: Some("bogus".into()), not_before: None, key_expires_at: None, signer_name: None, force: true, json: false },
+    TrustInitOptions { store_path: ps(&store_path), public_key_path: None, role: None, not_before: Some(1_700_000_000), key_expires_at: None, signer_name: None, force: true, json: false },
+    TrustInitOptions { store_path: ps(&store_path), public_key_path: None, role: None, not_before: None, key_expires_at: Some(1_800_000_000), signer_name: None, force: false, json: false },
+    TrustInitOptions { store_path: ps(&store_path), public_key_path: None, role: None, not_before: None, key_expires_at: None, signer_name: Some("example.com/key".into()), force: true, json: false },
+  ];
+  for opts in &cases {
+    assert_err_contains(run_trust_init(opts), "--public-key");
+    assert!(!store_path.exists(), "invalid trust init must not create store file");
+  }
+
+  // Bare trust init without --public-key or metadata flags still creates an empty trust store.
+  let ok = run_trust_init(&TrustInitOptions { store_path: ps(&store_path), public_key_path: None, role: None, not_before: None, key_expires_at: None, signer_name: None, force: false, json: false })
+    .expect("bare trust init must succeed");
+  assert_eq!(ok.active_keys, 0);
+  assert!(ok.added_key_id.is_none());
+  assert!(store_path.is_file());
+}
+
+#[test]
+fn key_passwd_detects_canonical_in_place_targets_without_force() {
+  let dir = TestProject::new("key-passwd-canonical-inplace");
+  let sub = dir.create_dir("keys");
+  let sk_path = sub.join("cordis.sk");
+  let pk_path = sub.join("cordis.pk");
+  let kg =
+    run_keygen(&KeygenOptions { out_secret: ps(&sk_path), out_public: ps(&pk_path), role: KeygenRole::Root, out_trust_store: None, encrypt: false, password_stdin: false, force: false, json: false })
+      .unwrap();
+
+  // 1. Equivalent path via `keys/./cordis.sk` vs `keys/cordis.sk` succeeds without --force and reports in_place = true.
+  let dotted = sub.join(".").join("cordis.sk");
+  let pw1 = b"canonical-pass-1!";
+  let res1 = run_key_passwd_with_passphrases(
+    &KeyPasswdOptions { secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, new_password_stdin: false, out_path: Some(ps(&dotted)), force: false, json: false },
+    None,
+    pw1,
+  )
+  .expect("equivalent dotted path must be detected as in-place");
+  assert!(res1.in_place && res1.key_id == kg.key_id);
+
+  // 2. Symlinked parent directory vs canonical path (`link_keys/cordis.sk` != `keys/cordis.sk`) exercises canonicalize fallback.
+  #[cfg(unix)]
+  {
+    let link_dir = dir.path().join("link_keys");
+    std::os::unix::fs::symlink(&sub, &link_dir).unwrap();
+    let linked_sk = link_dir.join("cordis.sk");
+    let canon_abs = std::fs::canonicalize(&sk_path).unwrap();
+    assert_ne!(linked_sk, canon_abs);
+    let pw2 = b"canonical-pass-2!";
+    let res2 = run_key_passwd_with_passphrases(
+      &KeyPasswdOptions { secret_key_path: ps(&linked_sk), key_env: None, password_stdin: false, new_password_stdin: false, out_path: Some(ps(&canon_abs)), force: false, json: false },
+      Some(pw1),
+      pw2,
+    )
+    .expect("symlinked parent vs canonical path must be detected as in-place");
+    assert!(res2.in_place && res2.key_id == kg.key_id);
+  }
+
+  // 3. Distinct existing target file still refuses overwrite without --force.
+  let other = sub.join("other.sk");
+  wr(&other, "existing");
+  let current_pw: &[u8] = if cfg!(unix) { b"canonical-pass-2!" } else { pw1 };
+  assert_err_contains(
+    run_key_passwd_with_passphrases(
+      &KeyPasswdOptions { secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, new_password_stdin: false, out_path: Some(ps(&other)), force: false, json: false },
+      Some(current_pw),
+      b"canonical-pass-3!",
+    ),
+    "refusing to overwrite",
+  );
 }

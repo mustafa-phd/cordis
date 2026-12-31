@@ -1,6 +1,6 @@
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use crate::{
-  BuildRunOptions, CreateArgs, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_ENV_PREFIX, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, DEFAULT_WASI_CLOUD_WIT_VERSION,
+  AddArgs, BuildRunOptions, CreateArgs, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_ENV_PREFIX, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, DEFAULT_WASI_CLOUD_WIT_VERSION,
   DEFAULT_WASI_HTTP_WIT_VERSION, DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_VERSION, DEFAULT_WIT_WORLD, EnvLoadOptions, WorkerConfig, resolve_wit_contract_for_world, validate_log_rotate_spec,
   validate_wasm_plugin_path, validate_wit_world,
 };
@@ -291,6 +291,15 @@ const SCAF_O: &[OptSpec] = &[
   OptSpec::fl("dry-run", None, "Preview without writing"),
   H,
 ];
+const ADD_O: &[OptSpec] = &[
+  OptSpec::vl("template", Some('t'), "tpl", "Plugin template").vals(&["wasm-plugin", "wasi-http", "wasi-cloud"]).aliases(&["wasi-http-plugin", "wasi-cloud-plugin"]),
+  OptSpec::vl("output", Some('o'), "dir", "Output plugin directory (default: plugins/<name>)"),
+  OptSpec::vl("file", Some('f'), "path", "Target cordis.yml manifest path"),
+  OptSpec::fl("yes", Some('y'), "Accept defaults"),
+  OptSpec::fl("force", None, "Overwrite existing plugin directory"),
+  OptSpec::fl("dry-run", None, "Preview without writing"),
+  H,
+];
 const RUN_O: &[OptSpec] = &[DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H];
 const DEV_O: &[OptSpec] = &[DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H];
 const KEYGEN_O: &[OptSpec] = &[
@@ -361,6 +370,7 @@ pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("help", &["h"], &[], "cordis help [command]", "Display command help", &[H]),
   cmd("init", &[], &[], "cordis init [dir] [options]", "Initialize a Cordis project", SCAF_O),
   cmd("new", &["create"], &[], "cordis new [name] [options]", "Create a new Cordis project", SCAF_O),
+  cmd("add", &[], &[], "cordis add [name] [options]", "Add a WASM plugin to an existing Cordis project", ADD_O),
   cmd("run", &["start"], &[], "cordis run [config] [options]", "Start a Cordis application", RUN_O),
   cmd("dev", &[], &[], "cordis dev [config] [options]", "Build, watch, and run in dev mode", DEV_O),
   cmd("build", &[], &[], "cordis build [config] [options]", "Build configured WASM plugins", &[BW, BR, PL, TG, WD, RL, JB, SK, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H]),

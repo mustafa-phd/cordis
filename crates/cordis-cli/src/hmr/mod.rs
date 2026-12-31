@@ -167,7 +167,11 @@ impl Inner {
   fn dispose(&self) {
     #[cfg(feature = "template")]
     {
-      let pending = std::mem::take(&mut *lock(&self.pending_template_tasks));
+      let pending = {
+        let mut guard = lock(&self.pending_template_tasks);
+        guard.0 = true;
+        std::mem::take(&mut guard.1)
+      };
       pending.into_iter().for_each(|t| t.abort());
       let unsubs = std::mem::take(&mut *lock(&self.template_registry_unsubs));
       unsubs.into_values().for_each(|u| u());
@@ -228,7 +232,9 @@ struct Inner {
   #[cfg(feature = "template")]
   watch_fs: Mutex<Option<(Fs, Option<cordis_fs::MountGuard>)>>,
   #[cfg(feature = "template")]
-  pending_template_tasks: Mutex<Vec<JoinHandle<()>>>,
+  pending_template_tasks: Mutex<(bool, Vec<tokio::task::AbortHandle>)>,
+  #[cfg(feature = "template")]
+  active_template_tasks: Arc<tokio::sync::watch::Sender<usize>>,
   debounce: Mutex<Option<DebounceTask>>,
 }
 #[derive(Clone)]
