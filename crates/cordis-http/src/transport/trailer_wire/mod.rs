@@ -1,7 +1,8 @@
 mod framing;
 
 use super::h1_wire::{
-  CursorBuf, H1FramingError, H1FramingHooks, H1Phase, HeadStep, ReadBufs, WireBufs, WriteBufs, drive_h1_framing, move_read_bytes, parse_h1_request_head, parse_h1_response_head, scan_chunked_run,
+  CursorBuf, H1FramingError, H1FramingHooks, H1Phase, HeadStep, ReadBufs, WireBufs, WriteBufs, drive_h1_framing, move_read_bytes, parse_content_length, parse_h1_request_head, parse_h1_response_head,
+  scan_chunked_run,
 };
 use framing::{H2_PREFACE, MAX_HEAD_BYTES, MAX_TRAILER_HEADERS, MAX_TRAILER_SECTION_BYTES, encode_h2_trailers_block, write_h1_trailers, write_h2_trailer_frames, write_head_with_trailer_id};
 pub(super) use framing::{INTERNAL_TRAILER_ID_HEADER, parse_trailer_id};
@@ -141,10 +142,364 @@ impl TrailerRegistry {
   }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanHeaderKind {
+  ContentLength,
+  TransferEncoding,
+}
+
+#[derive(Debug)]
+enum HeadScanPhase {
+  RequestLineMethod { pos: u8, matches_head: bool },
+  RequestLineRest { prev_cr: bool },
+  HeaderName { name_buf: [u8; 18], name_len: u8, prev_cr: bool },
+  HeaderValue { kind: ScanHeaderKind, val_buf: [u8; 24], val_len: u8, trailing_ows: bool, prev_cr: bool },
+  HeaderSkipValue { prev_cr: bool },
+  BodyFixed { rem: u64 },
+  ChunkSize { size: u64, has_digit: bool, in_ext: bool, saw_bws: bool, prev_cr: bool },
+  ChunkData { rem: u64 },
+  ChunkDataCrLf { seen_cr: bool },
+  ChunkTrailers { at_line_start: bool, prev_cr: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadScanOutcome {
+  Continue,
+  FallbackWriteOnly,
+  FallbackAll,
+}
+
+#[derive(Debug)]
+struct H1HeadScanState {
+  phase: HeadScanPhase,
+  method_is_head: Option<bool>,
+  head_pushed: bool,
+  content_length: Option<u64>,
+  chunked: bool,
+}
+
+impl H1HeadScanState {
+  fn new() -> Self {
+    Self { phase: HeadScanPhase::RequestLineMethod { pos: 0, matches_head: true }, method_is_head: None, head_pushed: false, content_length: None, chunked: false }
+  }
+
+  fn reset_for_next_request(&mut self) {
+    self.phase = HeadScanPhase::RequestLineMethod { pos: 0, matches_head: true };
+    self.method_is_head = None;
+    self.head_pushed = false;
+    self.content_length = None;
+    self.chunked = false;
+  }
+
+  fn finish_header_value(&mut self, kind: ScanHeaderKind, val: &[u8]) -> Result<(), ()> {
+    match kind {
+      ScanHeaderKind::ContentLength => {
+        let n = parse_content_length(val).ok_or(())?;
+        if self.content_length.replace(n).is_some() || self.chunked {
+          return Err(());
+        }
+      }
+      ScanHeaderKind::TransferEncoding => {
+        if !val.is_ascii() || self.chunked || !val.eq_ignore_ascii_case(b"chunked") || self.content_length.is_some() {
+          return Err(());
+        }
+        self.chunked = true;
+      }
+    }
+    Ok(())
+  }
+
+  fn feed_slice(&mut self, slice: &[u8], pending_req_is_head: &mut VecDeque<bool>) -> Result<(), ()> {
+    let mut pos = 0usize;
+    while pos < slice.len() {
+      match &mut self.phase {
+        HeadScanPhase::RequestLineMethod { pos: mpos, matches_head } => {
+          let b = slice[pos];
+          pos += 1;
+          if b == b' ' {
+            if *mpos == 0 {
+              return Err(());
+            }
+            self.method_is_head = Some(*matches_head && *mpos == 4);
+            self.phase = HeadScanPhase::RequestLineRest { prev_cr: false };
+          } else if b == b'\r' || b == b'\n' {
+            return Err(());
+          } else if *mpos < 4 {
+            if !b.eq_ignore_ascii_case(&b"HEAD"[*mpos as usize]) {
+              *matches_head = false;
+            }
+            *mpos += 1;
+          } else {
+            *matches_head = false;
+            *mpos = 5;
+          }
+        }
+        HeadScanPhase::RequestLineRest { prev_cr } => {
+          let rem = &slice[pos..];
+          if let Some(lf) = memchr::memchr(b'\n', rem) {
+            let valid_cr = if lf == 0 { *prev_cr } else { rem[lf - 1] == b'\r' };
+            if !valid_cr {
+              return Err(());
+            }
+            pos += lf + 1;
+            self.phase = HeadScanPhase::HeaderName { name_buf: [0; 18], name_len: 0, prev_cr: false };
+          } else {
+            *prev_cr = rem.last() == Some(&b'\r');
+            pos = slice.len();
+          }
+        }
+        HeadScanPhase::HeaderName { name_buf, name_len, prev_cr } => {
+          if *name_len == 18 {
+            let rem = &slice[pos..];
+            if let Some(found) = memchr::memchr2(b':', b'\n', rem) {
+              if rem[found] == b'\n' {
+                return Err(());
+              }
+              pos += found + 1;
+              self.phase = HeadScanPhase::HeaderSkipValue { prev_cr: false };
+            } else {
+              pos = slice.len();
+            }
+            continue;
+          }
+          let b = slice[pos];
+          pos += 1;
+          if *name_len == 0 {
+            if *prev_cr {
+              if b != b'\n' {
+                return Err(());
+              }
+              pending_req_is_head.push_back(self.method_is_head.unwrap_or(false));
+              self.head_pushed = true;
+              if self.chunked {
+                self.phase = HeadScanPhase::ChunkSize { size: 0, has_digit: false, in_ext: false, saw_bws: false, prev_cr: false };
+              } else if let Some(rem) = self.content_length.filter(|&c| c > 0) {
+                self.phase = HeadScanPhase::BodyFixed { rem };
+              } else {
+                self.reset_for_next_request();
+              }
+              continue;
+            }
+            if b == b'\r' {
+              *prev_cr = true;
+              continue;
+            }
+            if b == b'\n' {
+              return Err(());
+            }
+          }
+          if b == b':' {
+            let name = &name_buf[..*name_len as usize];
+            if name.eq_ignore_ascii_case(b"content-length") {
+              self.phase = HeadScanPhase::HeaderValue { kind: ScanHeaderKind::ContentLength, val_buf: [0; 24], val_len: 0, trailing_ows: false, prev_cr: false };
+            } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+              self.phase = HeadScanPhase::HeaderValue { kind: ScanHeaderKind::TransferEncoding, val_buf: [0; 24], val_len: 0, trailing_ows: false, prev_cr: false };
+            } else {
+              self.phase = HeadScanPhase::HeaderSkipValue { prev_cr: false };
+            }
+          } else if b == b'\r' || b == b'\n' {
+            return Err(());
+          } else {
+            name_buf[*name_len as usize] = b;
+            *name_len += 1;
+          }
+        }
+        HeadScanPhase::HeaderValue { kind, val_buf, val_len, trailing_ows, prev_cr } => {
+          let b = slice[pos];
+          pos += 1;
+          if *prev_cr {
+            if b != b'\n' {
+              return Err(());
+            }
+            let k = *kind;
+            let len = *val_len as usize;
+            let val_copy = *val_buf;
+            self.finish_header_value(k, &val_copy[..len])?;
+            self.phase = HeadScanPhase::HeaderName { name_buf: [0; 18], name_len: 0, prev_cr: false };
+          } else if b == b'\r' {
+            *prev_cr = true;
+          } else if b == b'\n' {
+            return Err(());
+          } else if matches!(b, b' ' | b'\t') {
+            if *val_len > 0 {
+              *trailing_ows = true;
+            }
+          } else if *trailing_ows || (*val_len as usize) >= val_buf.len() {
+            return Err(());
+          } else {
+            val_buf[*val_len as usize] = b;
+            *val_len += 1;
+          }
+        }
+        HeadScanPhase::HeaderSkipValue { prev_cr } => {
+          let rem = &slice[pos..];
+          if let Some(lf) = memchr::memchr(b'\n', rem) {
+            let valid_cr = if lf == 0 { *prev_cr } else { rem[lf - 1] == b'\r' };
+            if !valid_cr {
+              return Err(());
+            }
+            pos += lf + 1;
+            self.phase = HeadScanPhase::HeaderName { name_buf: [0; 18], name_len: 0, prev_cr: false };
+          } else {
+            *prev_cr = rem.last() == Some(&b'\r');
+            pos = slice.len();
+          }
+        }
+        HeadScanPhase::BodyFixed { rem } => {
+          let take = usize::try_from(*rem).unwrap_or(usize::MAX).min(slice.len() - pos);
+          pos += take;
+          *rem -= take as u64;
+          if *rem == 0 {
+            self.reset_for_next_request();
+          }
+        }
+        HeadScanPhase::ChunkSize { size, has_digit, in_ext, saw_bws, prev_cr } => {
+          if *in_ext {
+            let rem = &slice[pos..];
+            if let Some(lf) = memchr::memchr(b'\n', rem) {
+              let valid_cr = if lf == 0 { *prev_cr } else { rem[lf - 1] == b'\r' };
+              if !valid_cr || !*has_digit {
+                return Err(());
+              }
+              pos += lf + 1;
+              let sz = *size;
+              self.phase = if sz == 0 { HeadScanPhase::ChunkTrailers { at_line_start: true, prev_cr: false } } else { HeadScanPhase::ChunkData { rem: sz } };
+            } else {
+              *prev_cr = rem.last() == Some(&b'\r');
+              pos = slice.len();
+            }
+            continue;
+          }
+          let b = slice[pos];
+          pos += 1;
+          if *prev_cr {
+            if b != b'\n' || !*has_digit {
+              return Err(());
+            }
+            let sz = *size;
+            self.phase = if sz == 0 { HeadScanPhase::ChunkTrailers { at_line_start: true, prev_cr: false } } else { HeadScanPhase::ChunkData { rem: sz } };
+          } else if b == b'\r' {
+            *prev_cr = true;
+          } else if b == b'\n' {
+            return Err(());
+          } else if b == b';' {
+            if !*has_digit {
+              return Err(());
+            }
+            *in_ext = true;
+          } else if matches!(b, b' ' | b'\t') {
+            if !*has_digit {
+              return Err(());
+            }
+            *saw_bws = true;
+          } else if *saw_bws {
+            return Err(());
+          } else {
+            let digit = match b {
+              b'0'..=b'9' => u64::from(b - b'0'),
+              b'a'..=b'f' => u64::from(b - b'a' + 10),
+              b'A'..=b'F' => u64::from(b - b'A' + 10),
+              _ => return Err(()),
+            };
+            *size = size.checked_mul(16).and_then(|v| v.checked_add(digit)).ok_or(())?;
+            *has_digit = true;
+          }
+        }
+        HeadScanPhase::ChunkData { rem } => {
+          let take = usize::try_from(*rem).unwrap_or(usize::MAX).min(slice.len() - pos);
+          pos += take;
+          *rem -= take as u64;
+          if *rem == 0 {
+            self.phase = HeadScanPhase::ChunkDataCrLf { seen_cr: false };
+          }
+        }
+        HeadScanPhase::ChunkDataCrLf { seen_cr } => {
+          let b = slice[pos];
+          pos += 1;
+          if !*seen_cr {
+            if b != b'\r' {
+              return Err(());
+            }
+            *seen_cr = true;
+          } else if b != b'\n' {
+            return Err(());
+          } else {
+            self.phase = HeadScanPhase::ChunkSize { size: 0, has_digit: false, in_ext: false, saw_bws: false, prev_cr: false };
+          }
+        }
+        HeadScanPhase::ChunkTrailers { at_line_start, prev_cr } => {
+          if *at_line_start {
+            let b = slice[pos];
+            pos += 1;
+            if *prev_cr {
+              if b != b'\n' {
+                return Err(());
+              }
+              self.reset_for_next_request();
+            } else if b == b'\r' {
+              *prev_cr = true;
+            } else if b == b'\n' {
+              return Err(());
+            } else {
+              *at_line_start = false;
+            }
+          } else {
+            let rem = &slice[pos..];
+            if let Some(lf) = memchr::memchr(b'\n', rem) {
+              let valid_cr = if lf == 0 { *prev_cr } else { rem[lf - 1] == b'\r' };
+              if !valid_cr {
+                return Err(());
+              }
+              pos += lf + 1;
+              *at_line_start = true;
+              *prev_cr = false;
+            } else {
+              *prev_cr = rem.last() == Some(&b'\r');
+              pos = slice.len();
+            }
+          }
+        }
+      }
+    }
+    Ok(())
+  }
+
+  fn feed_pages(&mut self, pages: &ntex::util::BytePages, pending_req_is_head: &mut VecDeque<bool>) -> HeadScanOutcome {
+    for slice in pages.iter() {
+      if self.feed_slice(slice, pending_req_is_head).is_err() {
+        return if self.method_is_head == Some(false) {
+          if !self.head_pushed {
+            pending_req_is_head.push_back(false);
+            self.head_pushed = true;
+          }
+          HeadScanOutcome::FallbackWriteOnly
+        } else {
+          HeadScanOutcome::FallbackAll
+        };
+      }
+    }
+    HeadScanOutcome::Continue
+  }
+}
+
+#[inline]
+fn is_non_head_request_line_prefix(buf: &[u8]) -> bool {
+  for (idx, &b) in buf.iter().enumerate() {
+    if b == b' ' {
+      return idx > 0 && !buf[..idx].eq_ignore_ascii_case(b"HEAD");
+    }
+    if b == b'\r' || b == b'\n' {
+      return false;
+    }
+  }
+  false
+}
+
 #[derive(Debug)]
 enum WriteState {
   Detect(Vec<u8>),
-  H1 { phase: H1Phase, buf: CursorBuf },
+  H1HeadScan(H1HeadScanState),
+  H1 { phase: H1Phase, buf: CursorBuf, current_req_is_head: Option<bool> },
   H2Frames { hdr: [u8; 9], hdr_len: usize, payload_rem: usize, end_stream_trailers: Option<(u32, Vec<u8>)> },
   Passthrough(CursorBuf),
 }
@@ -230,6 +585,14 @@ struct FilterInner {
   pending_req_is_head: VecDeque<bool>,
 }
 impl FilterInner {
+  fn fallback_write_to_passthrough(&mut self) {
+    let leftover = match std::mem::replace(&mut self.write, WriteState::Passthrough(CursorBuf::new())) {
+      WriteState::H1 { buf, .. } | WriteState::Passthrough(buf) => buf,
+      WriteState::Detect(det) => CursorBuf::from_vec(det),
+      WriteState::H1HeadScan(_) | WriteState::H2Frames { .. } => CursorBuf::new(),
+    };
+    self.write = WriteState::Passthrough(leftover);
+  }
   fn fallback_to_passthrough(&mut self, registry: &TrailerRegistry, keep_write_for_req_trailers: bool) {
     self.pending_req_is_head.clear();
     if let ReadMode::Framing(phase) = &mut self.read.mode
@@ -241,12 +604,7 @@ impl FilterInner {
     self.read.clear_pending_trailer(registry);
     self.read.mode = ReadMode::Passthrough;
     if !keep_write_for_req_trailers {
-      let leftover = match std::mem::replace(&mut self.write, WriteState::Passthrough(CursorBuf::new())) {
-        WriteState::H1 { buf, .. } | WriteState::Passthrough(buf) => buf,
-        WriteState::Detect(det) => CursorBuf::from_vec(det),
-        WriteState::H2Frames { .. } => CursorBuf::new(),
-      };
-      self.write = WriteState::Passthrough(leftover);
+      self.fallback_write_to_passthrough();
     }
   }
 }
@@ -277,7 +635,7 @@ impl TrailerWireFilter {
     let write = if req_trailers.is_some() {
       WriteState::Detect(Vec::new())
     } else if capture_trailers && !is_h2 {
-      WriteState::H1 { phase: H1Phase::Head, buf: CursorBuf::new() }
+      WriteState::H1HeadScan(H1HeadScanState::new())
     } else {
       WriteState::Passthrough(CursorBuf::new())
     };
@@ -286,7 +644,13 @@ impl TrailerWireFilter {
   }
 }
 
-struct H1WriteHooks<'a>(&'a mut VecDeque<bool>, Option<&'a PendingReqTrailers>, bool);
+struct H1WriteHooks<'a> {
+  pending_req_is_head: &'a mut VecDeque<bool>,
+  req_trailers: Option<&'a PendingReqTrailers>,
+  track_head: bool,
+  current_req_is_head: &'a mut Option<bool>,
+  keep_read_framing: bool,
+}
 impl H1FramingHooks<(), WriteBufs<'_>, Infallible> for H1WriteHooks<'_> {
   const MAX_HEAD_BYTES: usize = MAX_HEAD_BYTES;
   const MAX_TRAILER_BYTES: usize = MAX_TRAILER_SECTION_BYTES;
@@ -294,28 +658,50 @@ impl H1FramingHooks<(), WriteBufs<'_>, Infallible> for H1WriteHooks<'_> {
   fn on_head(&mut self, buf: &[u8], io: &mut WriteBufs<'_>) -> Result<HeadStep<()>, Infallible> {
     Ok(match parse_h1_request_head(buf, MAX_HEADER_SLOTS) {
       Ok(Status::Complete(p)) if p.head_len <= MAX_HEAD_BYTES => {
-        if self.2 {
-          self.0.push_back(p.is_head);
+        if self.track_head {
+          self.pending_req_is_head.push_back(p.is_head);
         }
         io.emit_slice(&buf[..p.head_len]);
         let next = match (p.framing.chunked, p.framing.content_length.filter(|&c| c > 0)) {
-          (true, _) => H1Phase::ChunkSize(()),
-          (false, Some(rem)) => H1Phase::Body { rem, chunked: None },
-          (false, None) => H1Phase::Head,
+          (true, _) => {
+            *self.current_req_is_head = Some(p.is_head);
+            H1Phase::ChunkSize(())
+          }
+          (false, Some(rem)) => {
+            *self.current_req_is_head = Some(p.is_head);
+            H1Phase::Body { rem, chunked: None }
+          }
+          (false, None) => {
+            *self.current_req_is_head = None;
+            H1Phase::Head
+          }
         };
         HeadStep::Advance { consumed: p.head_len, next }
       }
       Ok(Status::Partial) if buf.len() <= MAX_HEAD_BYTES => HeadStep::NeedMore,
-      _ => HeadStep::Passthrough,
+      _ => {
+        if is_non_head_request_line_prefix(buf) {
+          if self.track_head {
+            self.pending_req_is_head.push_back(false);
+          }
+          self.keep_read_framing = true;
+        }
+        *self.current_req_is_head = None;
+        HeadStep::Passthrough
+      }
     })
   }
   fn on_trailers_end(&mut self, _tr: (), io: &mut WriteBufs<'_>) {
-    if let Some(trailers) = self.1.and_then(|t| t.borrow_mut().take()).filter(|t| !t.is_empty()) {
+    *self.current_req_is_head = None;
+    if let Some(trailers) = self.req_trailers.and_then(|t| t.borrow_mut().take()).filter(|t| !t.is_empty()) {
       write_h1_trailers(io.1, &trailers);
     }
     io.1.extend_from_slice(b"\r\n");
   }
   fn on_framing_error(&mut self, _err: H1FramingError, _tr: Option<()>, _io: &mut WriteBufs<'_>) -> Result<bool, Infallible> {
+    if self.current_req_is_head.take() == Some(false) {
+      self.keep_read_framing = true;
+    }
     Ok(true)
   }
 }
@@ -435,7 +821,7 @@ impl FilterLayer for TrailerWireFilter {
               break;
             }
             if det.is_empty() && src.iter().next().is_some_and(|f| !f.is_empty() && !H2_PREFACE.starts_with(&f[..f.len().min(H2_PREFACE.len())])) {
-              inner.write = WriteState::H1 { phase: H1Phase::Head, buf: CursorBuf::new() };
+              inner.write = WriteState::H1 { phase: H1Phase::Head, buf: CursorBuf::new(), current_req_is_head: None };
               continue;
             }
             let take = src.len().min(H2_PREFACE.len().saturating_sub(det.len()));
@@ -443,7 +829,7 @@ impl FilterLayer for TrailerWireFilter {
               src.split_to(take).iter().for_each(|s| det.extend_from_slice(s));
             }
             if !H2_PREFACE.starts_with(det) {
-              inner.write = WriteState::H1 { phase: H1Phase::Head, buf: CursorBuf::from_vec(std::mem::take(det)) };
+              inner.write = WriteState::H1 { phase: H1Phase::Head, buf: CursorBuf::from_vec(std::mem::take(det)), current_req_is_head: None };
               continue;
             }
             if det.len() == H2_PREFACE.len() {
@@ -508,11 +894,35 @@ impl FilterLayer for TrailerWireFilter {
             dst.extend_from_slice(hdr);
             *payload_rem = len;
           }
-          WriteState::H1 { phase, buf: wbuf } => {
+          WriteState::H1HeadScan(scan) => {
+            if matches!(inner.read.mode, ReadMode::Passthrough) {
+              if !src.is_empty() {
+                src.move_to(dst);
+              }
+              inner.write = WriteState::Passthrough(CursorBuf::new());
+              break;
+            }
+            if !src.is_empty() {
+              let outcome = scan.feed_pages(src, &mut inner.pending_req_is_head);
+              src.move_to(dst);
+              match outcome {
+                HeadScanOutcome::Continue => {}
+                HeadScanOutcome::FallbackWriteOnly => inner.fallback_write_to_passthrough(),
+                HeadScanOutcome::FallbackAll => inner.fallback_to_passthrough(&self.registry, false),
+              }
+            }
+            break;
+          }
+          WriteState::H1 { phase, buf: wbuf, current_req_is_head } => {
             let track_head = !matches!(inner.read.mode, ReadMode::Passthrough);
-            let Ok(switched) = drive_h1_framing(phase, wbuf, &mut WriteBufs(src, dst), &mut H1WriteHooks(&mut inner.pending_req_is_head, self.req_trailers.as_ref(), track_head));
+            let mut hooks = H1WriteHooks { pending_req_is_head: &mut inner.pending_req_is_head, req_trailers: self.req_trailers.as_ref(), track_head, current_req_is_head, keep_read_framing: false };
+            let Ok(switched) = drive_h1_framing(phase, wbuf, &mut WriteBufs(src, dst), &mut hooks);
             if switched {
-              inner.fallback_to_passthrough(&self.registry, false);
+              if hooks.keep_read_framing {
+                inner.fallback_write_to_passthrough();
+              } else {
+                inner.fallback_to_passthrough(&self.registry, false);
+              }
             }
             break;
           }
