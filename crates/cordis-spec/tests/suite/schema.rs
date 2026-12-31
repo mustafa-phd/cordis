@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use cordis_spec::schema::{Field, ObjectAdditional, SchemaError, SchemaKind, SchemaType, StringFormat};
-use cordis_spec::value::ConfigValue;
+use cordis_spec::schema::{Field, ObjectAdditional, SchemaError, SchemaErrorCode, SchemaKind, SchemaType, StringFormat};
+use cordis_spec::value::{ConfigValue, PathSegment};
 
 const MAX_SCHEMA_DEPTH: usize = 128;
 const MAX_SCHEMA_NODES: usize = 4_096;
@@ -3821,4 +3821,242 @@ fn uri_and_uri_reference_rfc3986_structural_validation() {
 
   assert_compiled_parity(&uri, &uri_samples);
   assert_compiled_parity(&uri_ref, &ref_samples);
+}
+
+#[test]
+fn structured_error_codes_and_path_segments() {
+  let nested_schema = SchemaType::object()
+    .required_field(
+      "items",
+      SchemaType::array(
+        SchemaType::object()
+          .required_field("port", s_ir(Some(1), Some(65535)))
+          .required_field("name", SchemaType::string().min_len(2).max_len(8).starts_with("a").ends_with("z").contains("m"))
+          .optional_field("when", SchemaType::string_format(StringFormat::Date))
+          .build(),
+      )
+      .min_items(1)
+      .max_items(3)
+      .unique_items(true)
+      .build(),
+    )
+    .dependent_required("items", ["owner"])
+    .optional_field("owner", s_str())
+    .build();
+
+  let bad_port = cfg_val!({ "owner" => "ops", "items" => [{ "port" => 0, "name" => "amz" }] });
+  let err = nested_schema.validate(&bad_port).unwrap_err();
+  assert_eq!(err.code, SchemaErrorCode::Minimum);
+  assert_eq!(err.code.as_str(), "minimum");
+  assert_eq!(err.code.to_string(), "minimum");
+  assert_eq!(err.path, "$.items[0].port");
+  assert_eq!(err.segments, vec![PathSegment::Key("items".into()), PathSegment::Index(0), PathSegment::Key("port".into())]);
+  assert_eq!(bad_port.get_path(&err.segments), Some(&cfg_val!(0)));
+  assert_eq!(err.to_string(), format!("{}: {}", err.path, err.message));
+  let rt: SchemaError = postcard::from_bytes(&postcard::to_allocvec(&err).unwrap()).unwrap();
+  assert_eq!(rt, err);
+
+  let cases: Vec<(SchemaType, ConfigValue, SchemaErrorCode, Vec<PathSegment>)> = vec![
+    (SchemaType::boolean(), cfg_val!(1), SchemaErrorCode::TypeMismatch, vec![]),
+    (SchemaType::number(), cfg_val!(f64::NAN), SchemaErrorCode::NonFiniteNumber, vec![]),
+    (s_int(), cfg_val!(1.5), SchemaErrorCode::NotInteger, vec![]),
+    (s_ir(Some(10), Some(20)), cfg_val!(5), SchemaErrorCode::Minimum, vec![]),
+    (s_ir(Some(10), Some(20)), cfg_val!(25), SchemaErrorCode::Maximum, vec![]),
+    (s_int().multiple_of_i64(5), cfg_val!(7), SchemaErrorCode::MultipleOf, vec![]),
+    (s_int().multiple_of_i64(0), cfg_val!(7), SchemaErrorCode::InvalidSchema, vec![]),
+    (SchemaType::string().min_len(3), cfg_val!("ab"), SchemaErrorCode::MinLength, vec![]),
+    (SchemaType::string().max_len(3), cfg_val!("abcd"), SchemaErrorCode::MaxLength, vec![]),
+    (SchemaType::string_format(StringFormat::Email), cfg_val!("nope"), SchemaErrorCode::Format, vec![]),
+    (SchemaType::string().starts_with("pre_"), cfg_val!("abc"), SchemaErrorCode::StartsWith, vec![]),
+    (SchemaType::string().ends_with("_suf"), cfg_val!("abc"), SchemaErrorCode::EndsWith, vec![]),
+    (SchemaType::string().contains("mid"), cfg_val!("abc"), SchemaErrorCode::StringContains, vec![]),
+    (SchemaType::literal("exact"), cfg_val!("other"), SchemaErrorCode::ConstMismatch, vec![]),
+    (SchemaType::one_of(["a", "b"]), cfg_val!("c"), SchemaErrorCode::EnumMismatch, vec![]),
+    (SchemaType::enum_values([cfg_val!(1), cfg_val!(2)]), cfg_val!(3), SchemaErrorCode::EnumMismatch, vec![]),
+    (SchemaType::array(s_int()).min_items(2).build(), cfg_val!([1]), SchemaErrorCode::MinItems, vec![]),
+    (SchemaType::array(s_int()).max_items(1).build(), cfg_val!([1, 2]), SchemaErrorCode::MaxItems, vec![]),
+    (SchemaType::array(s_int()).unique_items(true).build(), cfg_val!([1, 2, 1]), SchemaErrorCode::UniqueItems, vec![PathSegment::Index(2)]),
+    (SchemaType::array(s_int()).contains(SchemaType::literal(9)).build(), cfg_val!([1, 2]), SchemaErrorCode::Contains, vec![]),
+    (SchemaType::object().lenient().min_properties(2).build(), cfg_val!({ "a" => 1 }), SchemaErrorCode::MinProperties, vec![]),
+    (SchemaType::object().lenient().max_properties(1).build(), cfg_val!({ "a" => 1, "b" => 2 }), SchemaErrorCode::MaxProperties, vec![]),
+    (SchemaType::object().required_field("req", s_int()).build(), cfg_val!({}), SchemaErrorCode::MissingRequired, vec![]),
+    (SchemaType::object().optional_field("a", s_int()).build(), cfg_val!({ "extra" => 1 }), SchemaErrorCode::UnknownField, vec![]),
+    (SchemaType::object().optional_field("a", s_int()).optional_field("b", s_int()).dependent_required("a", ["b"]).build(), cfg_val!({ "a" => 1 }), SchemaErrorCode::DependentRequired, vec![]),
+    (SchemaType::union([s_int(), SchemaType::boolean()]), cfg_val!("x"), SchemaErrorCode::UnionNoMatch, vec![]),
+    (SchemaType::from(SchemaKind::OneOf { variants: vec![s_int(), s_ir(Some(0), Some(10))] }), cfg_val!(5), SchemaErrorCode::OneOfAmbiguous, vec![]),
+    (SchemaType::not(s_int()), cfg_val!(5), SchemaErrorCode::NotMatched, vec![]),
+    (SchemaType::ref_def("missing"), cfg_val!(1), SchemaErrorCode::UnresolvedRef, vec![]),
+  ];
+
+  for (schema, val, expected_code, expected_segs) in cases {
+    let e1 = schema.validate(&val).unwrap_err();
+    let e2 = schema.compile().validate(&val).unwrap_err();
+    assert_eq!(e1, e2, "compiled parity mismatch for {expected_code:?}");
+    assert_eq!(e1.code, expected_code, "wrong code for {e1}");
+    assert_eq!(e1.segments, expected_segs, "wrong segments for {e1}");
+  }
+
+  let (deep_s, deep_v) = wrap_obj(s_int(), cfg_val!(1), MAX_SCHEMA_DEPTH + 2);
+  assert_eq!(deep_s.validate(&deep_v).unwrap_err().code, SchemaErrorCode::MaxDepthExceeded);
+
+  let mut huge = SchemaType::object();
+  for i in 0..=MAX_SCHEMA_NODES {
+    huge = huge.optional_field(&format!("f{i:04}"), s_int());
+  }
+  assert_eq!(huge.build().validate(&cfg_val!({})).unwrap_err().code, SchemaErrorCode::MaxNodesExceeded);
+}
+
+#[test]
+fn rfc3339_leap_second_validation_for_date_time_and_time() {
+  let dt = SchemaType::string_format(StringFormat::DateTime);
+  let tm = SchemaType::string_format(StringFormat::Time);
+
+  let valid_times =
+    ["23:59:60Z", "23:59:60z", "23:59:60.5Z", "23:59:60.123456+00:00", "23:59:60-00:00", "15:59:60-08:00", "18:29:60-05:30", "00:59:60+01:00", "01:29:60+01:30", "23:59:59Z", "12:34:59+02:00"];
+  let invalid_times = [
+    "12:00:60Z", "23:58:60Z", "22:59:60Z", "00:00:60Z", "00:59:60Z", "23:59:60+01:00", "23:59:60-01:00", "23:59:60+00:01", "23:59:60-00:01", "15:59:60-07:00", "00:59:60+02:00", "23:59:61Z",
+    "23:59:60.Z",
+  ];
+
+  let mut dt_cases = Vec::new();
+  let mut tm_cases = Vec::new();
+
+  for t in valid_times {
+    let tv = cfg_val!(t);
+    let dtv = cfg_val!(format!("2024-06-30T{t}"));
+    assert!(tm.validate(&tv).is_ok(), "expected valid time: {t}");
+    assert!(dt.validate(&dtv).is_ok(), "expected valid date-time: 2024-06-30T{t}");
+    tm_cases.push(tv);
+    dt_cases.push(dtv);
+  }
+  for t in invalid_times {
+    let tv = cfg_val!(t);
+    let dtv = cfg_val!(format!("2024-06-30T{t}"));
+    let te = tm.validate(&tv).unwrap_err();
+    let dte = dt.validate(&dtv).unwrap_err();
+    assert_eq!(te.code, SchemaErrorCode::Format, "expected format error for time: {t}");
+    assert_eq!(dte.code, SchemaErrorCode::Format, "expected format error for date-time: 2024-06-30T{t}");
+    tm_cases.push(tv);
+    dt_cases.push(dtv);
+  }
+
+  assert_compiled_parity(&tm, &tm_cases);
+  assert_compiled_parity(&dt, &dt_cases);
+}
+
+#[test]
+fn bitmask_256_property_spill_boundaries() {
+  for n in [255usize, 256, 257, 321] {
+    let mut b = SchemaType::object();
+    let mut full_entries = Vec::with_capacity(n);
+    for i in 0..n {
+      let k = format!("f{i:03}");
+      if i == n - 1 {
+        b = b.field_with_default(&k, s_int(), cfg_val!(999_i64));
+      } else {
+        b = b.required_field(&k, s_int());
+      }
+      full_entries.push((k, cfg_val!(i as i64)));
+    }
+    let schema = b.build();
+    let compiled = schema.compile();
+
+    // 1. In-order full object (hits eval_object_fast)
+    let full = ConfigValue::object(full_entries.clone());
+    assert!(compiled.validate(&full).is_ok());
+    assert_eq!(compiled.resolve(&full).unwrap(), full);
+
+    // 2. Prefix resume right at the end (swapping last two keys crosses word 3 -> word 4 at n=257)
+    let mut tail_swap = full_entries.clone();
+    tail_swap.swap(n - 2, n - 1);
+    let v_swap = ConfigValue::object(tail_swap);
+    assert!(compiled.validate(&v_swap).is_ok());
+
+    // 3. Default injection at the last field (index 254, 255, 256, 320)
+    let mut missing_last = full_entries.clone();
+    missing_last.pop();
+    let v_def = ConfigValue::object(missing_last);
+    assert!(compiled.validate(&v_def).is_ok());
+    let resolved = compiled.resolve(&v_def).unwrap();
+    assert_eq!(resolved.get(&format!("f{:03}", n - 1)), Some(&cfg_val!(999_i64)));
+
+    // 4. Missing required field at n - 2 (index 253, 254, 255, 319)
+    let mut missing_req = full_entries.clone();
+    missing_req.remove(n - 2);
+    let v_miss = ConfigValue::object(missing_req);
+    let err = compiled.validate(&v_miss).unwrap_err();
+    assert_eq!(err.code, SchemaErrorCode::MissingRequired);
+    assert!(err.message.contains(&format!("f{:03}", n - 2)));
+
+    // 5. Type error at the last field preserves exact PathSegment
+    let mut bad_last = full_entries.clone();
+    bad_last[n - 1].1 = cfg_val!("bad");
+    let v_bad = ConfigValue::object(bad_last);
+    let bad_err = compiled.validate(&v_bad).unwrap_err();
+    assert_eq!(bad_err.code, SchemaErrorCode::TypeMismatch);
+    assert_eq!(bad_err.segments, vec![PathSegment::Key(format!("f{:03}", n - 1))]);
+
+    assert_compiled_parity(&schema, &[full, v_swap, v_def, v_miss, v_bad]);
+  }
+
+  // Cross-word dependent_required between bit 255 (word 3) and bit 256 (word 4)
+  let mut dep_b = SchemaType::object();
+  let mut dep_entries = Vec::with_capacity(257);
+  for i in 0..257usize {
+    let k = format!("f{i:03}");
+    dep_b = dep_b.optional_field(&k, s_int());
+    dep_entries.push((k, cfg_val!(i as i64)));
+  }
+  let dep_s = dep_b.dependent_required("f255", ["f256"]).build();
+  let ok_v = ConfigValue::object(dep_entries.clone());
+  dep_entries.pop();
+  let missing_dep_v = ConfigValue::object(dep_entries);
+  assert!(dep_s.validate(&ok_v).is_ok());
+  let dep_err = dep_s.validate(&missing_dep_v).unwrap_err();
+  assert_eq!(dep_err.code, SchemaErrorCode::DependentRequired);
+  assert!(dep_err.message.contains("f256"));
+  assert_compiled_parity(&dep_s, &[ok_v, missing_dep_v]);
+}
+
+#[test]
+fn step_budget_enforcement_and_unique_scratch_recovery() {
+  // 1. Array just above MAX_EVAL_STEPS (16,384)
+  let arr_s = SchemaType::array(s_int()).build();
+  let over_arr = ConfigValue::Array(vec![cfg_val!(1); 16_385]);
+  let err = arr_s.validate(&over_arr).unwrap_err();
+  assert_eq!(err.code, SchemaErrorCode::StepBudgetExceeded);
+  assert_compiled_parity(&arr_s, &[over_arr]);
+
+  // 2. Map above MAX_EVAL_STEPS
+  let map_s = SchemaType::map(s_int());
+  let over_map = ConfigValue::object((0..16_385).map(|i| (format!("k{i:05}"), cfg_val!(i as i64))).collect::<Vec<_>>());
+  let map_err = map_s.validate(&over_map).unwrap_err();
+  assert_eq!(map_err.code, SchemaErrorCode::StepBudgetExceeded);
+  assert_compiled_parity(&map_s, &[over_map]);
+
+  // 3. unique_items > 8 elements (scratch table path) + budget exhaustion + recovery
+  let uniq_s = SchemaType::array(s_int()).unique_items(true).build();
+  let uniq_c = uniq_s.compile();
+  let ok_64 = ConfigValue::Array((0..64_i64).map(ConfigValue::Int).collect());
+  assert!(uniq_c.validate(&ok_64).is_ok());
+
+  let mut dup_64: Vec<ConfigValue> = (0..64_i64).map(ConfigValue::Int).collect();
+  dup_64[63] = ConfigValue::Int(17);
+  let dup_err = uniq_c.validate(&ConfigValue::Array(dup_64)).unwrap_err();
+  assert_eq!(dup_err.code, SchemaErrorCode::UniqueItems);
+  assert_eq!(dup_err.segments, vec![PathSegment::Index(63)]);
+
+  // Exhaust step budget inside check_unique (> 8 elements)
+  let over_uniq = ConfigValue::Array((0..9_000_i64).map(ConfigValue::Int).collect());
+  let uniq_budget_err = uniq_c.validate(&over_uniq).unwrap_err();
+  assert_eq!(uniq_budget_err.code, SchemaErrorCode::StepBudgetExceeded);
+
+  // Subsequent calls reuse the thread-local scratch table cleanly
+  let ok_256 = ConfigValue::Array((0..256_i64).map(ConfigValue::Int).collect());
+  assert!(uniq_c.validate(&ok_256).is_ok());
+  let mut dup_256: Vec<ConfigValue> = (0..256_i64).map(ConfigValue::Int).collect();
+  dup_256[200] = ConfigValue::Int(0);
+  let dup_256_err = uniq_c.validate(&ConfigValue::Array(dup_256)).unwrap_err();
+  assert_eq!(dup_256_err.code, SchemaErrorCode::UniqueItems);
+  assert_eq!(dup_256_err.segments, vec![PathSegment::Index(200)]);
 }

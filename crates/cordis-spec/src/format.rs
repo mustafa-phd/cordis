@@ -103,15 +103,42 @@ fn is_date_prefix(b: &[u8]) -> bool {
   [0, 31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31].get(usize::from(m)).is_some_and(|&max_d| d >= 1 && d <= max_d)
 }
 fn is_time(b: &[u8]) -> bool {
-  let hms = b.len() >= 9 && b[2] == b':' && b[5] == b':' && dec2(b, 0).is_some_and(|h| h <= 23) && dec2(b, 3).is_some_and(|m| m <= 59) && dec2(b, 6).is_some_and(|s| s <= 60);
-  let i = if !hms || b[8] != b'.' { 8 } else { 9 + b[9..].iter().take_while(|c| c.is_ascii_digit()).count() };
-  hms
-    && i != 9
-    && match b.get(i..) {
-      Some([b'Z' | b'z']) => true,
-      Some(tz @ [b'+' | b'-', _, _, b':', _, _]) => dec2(tz, 1).is_some_and(|x| x <= 23) && dec2(tz, 4).is_some_and(|x| x <= 59),
-      _ => false,
+  let (true, Some(h), Some(m), Some(s)) = (b.len() >= 9 && b[2] == b':' && b[5] == b':', dec2(b, 0), dec2(b, 3), dec2(b, 6)) else { return false };
+  if h > 23 || m > 59 || s > 60 {
+    return false;
+  }
+  let i = if b[8] != b'.' { 8 } else { 9 + b[9..].iter().take_while(|c| c.is_ascii_digit()).count() };
+  if i == 9 {
+    return false;
+  }
+  let utc_min = match b.get(i..) {
+    Some([b'Z' | b'z']) => u16::from(h) * 60 + u16::from(m),
+    Some(tz @ [sign @ (b'+' | b'-'), _, _, b':', _, _]) => {
+      let (Some(oh), Some(om)) = (dec2(tz, 1), dec2(tz, 4)) else { return false };
+      if oh > 23 || om > 59 {
+        return false;
+      }
+      let (loc, off) = (u16::from(h) * 60 + u16::from(m), u16::from(oh) * 60 + u16::from(om));
+      if *sign == b'+' { (loc + 1440 - off) % 1440 } else { (loc + off) % 1440 }
     }
+    _ => return false,
+  };
+  s < 60 || utc_min == 23 * 60 + 59
+}
+fn scan_dur_part(b: &[u8], units: &[u8]) -> bool {
+  let (mut i, mut ui) = (0, 0);
+  while i < b.len() {
+    let digits = b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+      return false;
+    }
+    i += digits;
+    let Some(&unit) = b.get(i) else { return false };
+    let Some(pos) = units[ui..].iter().position(|&u| u == unit) else { return false };
+    ui += pos + 1;
+    i += 1;
+  }
+  i > 0
 }
 fn is_duration(b: &[u8]) -> bool {
   let Some((&b'P', rest)) = b.split_first() else { return false };
@@ -121,40 +148,10 @@ fn is_duration(b: &[u8]) -> bool {
   if let Some((&b'W', digits)) = rest.split_last() {
     return !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
   }
-  let mut i = 0;
-  let mut date_idx = 0;
-  let mut has_date = false;
-  while i < rest.len() && rest[i] != b'T' {
-    let digits = rest[i..].iter().take_while(|c| c.is_ascii_digit()).count();
-    if digits == 0 {
-      return false;
-    }
-    i += digits;
-    let Some(&unit) = rest.get(i) else { return false };
-    let Some(pos) = b"YMD"[date_idx..].iter().position(|&u| u == unit) else { return false };
-    date_idx += pos + 1;
-    has_date = true;
-    i += 1;
+  match rest.iter().position(|&c| c == b'T') {
+    Some(t) => (t == 0 || scan_dur_part(&rest[..t], b"YMD")) && scan_dur_part(&rest[t + 1..], b"HMS"),
+    None => scan_dur_part(rest, b"YMD"),
   }
-  if i < rest.len() {
-    i += 1;
-    let mut time_idx = 0;
-    let mut has_time = false;
-    while i < rest.len() {
-      let digits = rest[i..].iter().take_while(|c| c.is_ascii_digit()).count();
-      if digits == 0 {
-        return false;
-      }
-      i += digits;
-      let Some(&unit) = rest.get(i) else { return false };
-      let Some(pos) = b"HMS"[time_idx..].iter().position(|&u| u == unit) else { return false };
-      time_idx += pos + 1;
-      has_time = true;
-      i += 1;
-    }
-    return has_time;
-  }
-  has_date
 }
 fn is_json_pointer(b: &[u8]) -> bool {
   let Some((&first, mut rest)) = b.split_first() else { return true };
@@ -237,34 +234,19 @@ fn is_uri_after_scheme(mut b: &[u8]) -> bool {
     }
     b = &rest[end..];
   }
-  let mut i = 0;
-  while i < b.len() && !matches!(b[i], b'?' | b'#') {
-    let c = b[i];
-    if (LUT[c as usize] & F_URI_REG) != 0 || matches!(c, b':' | b'@' | b'/') {
-      i += 1;
-    } else if is_pct_encoded(b, i) {
-      i += 3;
-    } else {
+  let path_end = b.iter().position(|&c| matches!(c, b'?' | b'#')).unwrap_or(b.len());
+  if !is_pct_chars(&b[..path_end], |c| matches!(c, b':' | b'@' | b'/')) {
+    return false;
+  }
+  let mut rest = &b[path_end..];
+  if let Some(q) = rest.strip_prefix(b"?") {
+    let q_end = q.iter().position(|&c| c == b'#').unwrap_or(q.len());
+    if !is_pct_chars(&q[..q_end], |c| matches!(c, b':' | b'@' | b'/' | b'?')) {
       return false;
     }
+    rest = &q[q_end..];
   }
-  if b.get(i) == Some(&b'?') {
-    i += 1;
-    while i < b.len() && b[i] != b'#' {
-      let c = b[i];
-      if (LUT[c as usize] & F_URI_REG) != 0 || matches!(c, b':' | b'@' | b'/' | b'?') {
-        i += 1;
-      } else if is_pct_encoded(b, i) {
-        i += 3;
-      } else {
-        return false;
-      }
-    }
-  }
-  if b.get(i) == Some(&b'#') {
-    return is_pct_chars(&b[i + 1..], |c| matches!(c, b':' | b'@' | b'/' | b'?'));
-  }
-  true
+  rest.strip_prefix(b"#").is_none_or(|f| is_pct_chars(f, |c| matches!(c, b':' | b'@' | b'/' | b'?')))
 }
 fn is_uri(b: &[u8]) -> bool {
   if b.is_empty() || (LUT[b[0] as usize] & F_ALPHA) == 0 {

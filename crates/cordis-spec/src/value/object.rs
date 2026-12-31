@@ -3,7 +3,7 @@ use crate::schema::{MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES};
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, ops::Deref, slice, sync::Arc};
 const OBJECT_INDEX_THRESHOLD: usize = 8;
-const EMPTY_SLOT: u32 = u32::MAX;
+pub(crate) const EMPTY_SLOT: u32 = u32::MAX;
 const SLOT_IDX_MASK: u32 = 0x00FF_FFFF;
 const SLOT_TAG_MASK: u32 = 0x7F00_0000;
 pub(crate) const I64_MIN_F64: f64 = i64::MIN as f64;
@@ -28,9 +28,6 @@ fn init_hash_seed() -> u64 {
 pub(crate) fn hash_seed() -> u64 {
   let s = HASH_SEED.load(std::sync::atomic::Ordering::Relaxed);
   if s != 0 { s } else { init_hash_seed() }
-}
-pub(crate) fn unique_hash_seed() -> u64 {
-  std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), hash_seed()) | 1
 }
 #[cold]
 #[inline(never)]
@@ -57,15 +54,57 @@ pub(crate) fn hash_str_with_seed(s: &str, seed: u64) -> u64 {
   };
   wymix(a ^ 0xe703_7ed1_a0b4_28db, c ^ seed ^ 0x8ebc_6af0_9c88_c6e3 ^ (len as u64))
 }
+#[inline(always)]
+pub(crate) fn slot_table_cap(entries: usize) -> usize {
+  entries.saturating_mul(10).div_ceil(7).max(8).next_power_of_two()
+}
+#[inline(always)]
+pub(crate) fn set_slot_in(slots: &mut [u32], pos: usize, hash: u64, idx: usize) {
+  slots[pos] = (((hash >> 57) as u32) << 24) | (idx as u32 & SLOT_IDX_MASK);
+}
+#[inline(always)]
+fn probe_slice<S, E>(
+  slots: &[u32], hash: u64, state: &mut S, mut on_step: impl FnMut(&mut S) -> Result<(), E>, mut eq: impl FnMut(usize, &mut S) -> Result<bool, E>,
+) -> Result<Result<(usize, usize), usize>, E> {
+  let (tag, Some(mask)) = (((hash >> 57) as u32) << 24, slots.len().checked_sub(1)) else { return Ok(Err(0)) };
+  let mut pos = (hash as usize) & mask;
+  loop {
+    on_step(state)?;
+    match slots[pos] {
+      EMPTY_SLOT => return Ok(Err(pos)),
+      s if (s & SLOT_TAG_MASK) == tag && eq((s & SLOT_IDX_MASK) as usize, state)? => return Ok(Ok((pos, (s & SLOT_IDX_MASK) as usize))),
+      _ => pos = (pos + 1) & mask,
+    }
+  }
+}
+#[inline(always)]
+pub(crate) fn try_lookup_or_empty_slice<E>(
+  slots: &[u32], hash: u64, steps: &mut usize, mut step_err: impl FnMut() -> E, eq: impl FnMut(usize, &mut usize) -> Result<bool, E>,
+) -> Result<Result<usize, usize>, E> {
+  probe_slice(
+    slots,
+    hash,
+    steps,
+    |s| {
+      if *s == 0 {
+        return Err(step_err());
+      }
+      *s -= 1;
+      Ok(())
+    },
+    eq,
+  )
+  .map(|r| r.map(|(_, i)| i))
+}
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SlotTable(pub(super) Box<[u32]>);
 impl SlotTable {
   pub(crate) fn with_capacity(entries: usize) -> Self {
-    Self(vec![EMPTY_SLOT; entries.saturating_mul(10).div_ceil(7).max(8).next_power_of_two()].into_boxed_slice())
+    Self(vec![EMPTY_SLOT; slot_table_cap(entries)].into_boxed_slice())
   }
   #[inline(always)]
   pub(crate) fn set_slot(&mut self, pos: usize, hash: u64, idx: usize) {
-    self.0[pos] = (((hash >> 57) as u32) << 24) | (idx as u32 & SLOT_IDX_MASK);
+    set_slot_in(&mut self.0, pos, hash, idx);
   }
   #[inline(always)]
   pub(crate) fn get_hashed(&self, hash: u64, eq: impl FnMut(usize) -> bool) -> Option<usize> {
@@ -85,21 +124,8 @@ impl SlotTable {
     t
   }
   #[inline(always)]
-  fn probe<S, E>(&self, hash: u64, state: &mut S, mut on_step: impl FnMut(&mut S) -> Result<(), E>, mut eq: impl FnMut(usize, &mut S) -> Result<bool, E>) -> Result<Result<(usize, usize), usize>, E> {
-    let (slots, tag, Some(mask)) = (&*self.0, ((hash >> 57) as u32) << 24, self.0.len().checked_sub(1)) else { return Ok(Err(0)) };
-    let mut pos = (hash as usize) & mask;
-    loop {
-      on_step(state)?;
-      match slots[pos] {
-        EMPTY_SLOT => return Ok(Err(pos)),
-        s if (s & SLOT_TAG_MASK) == tag && eq((s & SLOT_IDX_MASK) as usize, state)? => return Ok(Ok((pos, (s & SLOT_IDX_MASK) as usize))),
-        _ => pos = (pos + 1) & mask,
-      }
-    }
-  }
-  #[inline(always)]
   fn probe_infallible(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Result<(usize, usize), usize> {
-    let Ok(res) = self.probe::<(), std::convert::Infallible>(hash, &mut (), |_| Ok(()), |i, ()| Ok(eq(i)));
+    let Ok(res) = probe_slice::<(), std::convert::Infallible>(&self.0, hash, &mut (), |_| Ok(()), |i, ()| Ok(eq(i)));
     res
   }
   #[inline(always)]
@@ -137,21 +163,8 @@ impl SlotTable {
     self.probe_infallible(hash, eq).map(|(_, i)| i)
   }
   #[inline(always)]
-  pub(crate) fn try_lookup_or_empty<E>(&self, hash: u64, steps: &mut usize, mut step_err: impl FnMut() -> E, eq: impl FnMut(usize, &mut usize) -> Result<bool, E>) -> Result<Result<usize, usize>, E> {
-    self
-      .probe(
-        hash,
-        steps,
-        |s| {
-          if *s == 0 {
-            return Err(step_err());
-          }
-          *s -= 1;
-          Ok(())
-        },
-        eq,
-      )
-      .map(|r| r.map(|(_, i)| i))
+  pub(crate) fn try_lookup_or_empty<E>(&self, hash: u64, steps: &mut usize, step_err: impl FnMut() -> E, eq: impl FnMut(usize, &mut usize) -> Result<bool, E>) -> Result<Result<usize, usize>, E> {
+    try_lookup_or_empty_slice(&self.0, hash, steps, step_err, eq)
   }
 }
 thread_local! { static SERDE_STATE: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) }; }
@@ -232,6 +245,27 @@ impl ConfigObject {
   }
   fn data_mut(&mut self) -> &mut ObjectData {
     Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(ObjectData(Vec::with_capacity(4), SlotTable::default()))))
+  }
+  #[inline(always)]
+  pub(crate) fn clone_index_for(&self, entries: &[(String, ConfigValue)], old_len: usize) -> Option<SlotTable> {
+    let d = self.0.as_deref()?;
+    let cap = d.1.0.len();
+    if cap == 0 || entries.len() * 10 > cap * 7 {
+      return None;
+    }
+    let mut idx = d.1.clone();
+    if entries.len() > old_len {
+      let (seed, mask) = (hash_seed(), cap - 1);
+      for (i, (k, _)) in entries.iter().enumerate().skip(old_len) {
+        let h = hash_str_with_seed(k, seed);
+        let mut pos = (h as usize) & mask;
+        while idx.0[pos] != EMPTY_SLOT {
+          pos = (pos + 1) & mask;
+        }
+        idx.set_slot(pos, h, i);
+      }
+    }
+    Some(idx)
   }
   #[inline(always)]
   pub(crate) fn from_deduped(entries: Vec<(String, ConfigValue)>, index: Option<SlotTable>) -> Self {

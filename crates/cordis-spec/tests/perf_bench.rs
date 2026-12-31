@@ -508,3 +508,50 @@ fn run_format_and_object_benchmarks() {
     b!(ok format!("obj_{n}_out_of_order").as_str(), iters, c.validate(black_box(&out_of_order)));
   }
 }
+
+#[test]
+#[ignore]
+fn run_unique_items_benchmarks() {
+  macro_rules! b {
+    (ok $name:expr, $n:expr, $e:expr) => {
+      bench($name, $n, || {
+        black_box($e).unwrap();
+      });
+    };
+  }
+
+  for (n, iters) in [(16, 200_000), (64, 50_000), (256, 10_000)] {
+    let int_c = SchemaType::array(SchemaType::integer()).unique_items(true).build().compile();
+    let int_v = ConfigValue::Array((0..n as i64).map(ConfigValue::Int).collect());
+    b!(ok format!("unique_items_int_{n}").as_str(), iters, int_c.validate(black_box(&int_v)));
+
+    let str_c = SchemaType::array(SchemaType::string()).unique_items(true).build().compile();
+    let str_v = ConfigValue::Array((0..n).map(|i| ConfigValue::String(format!("item_{i:04}"))).collect());
+    b!(ok format!("unique_items_str_{n}").as_str(), iters, str_c.validate(black_box(&str_v)));
+  }
+
+  let def16_c = make_obj_schema(16, true).compile();
+  let def16_full = def16_c.resolve(&make_obj_val(16, true)).unwrap();
+  b!(ok "compiled_resolve_obj_16_full_present", 100_000, def16_c.resolve(black_box(&def16_full)));
+
+  let nested_parent_s = SchemaType::object()
+    .required_field("child", SchemaType::object().required_field("a", SchemaType::integer()).field_with_default("b", SchemaType::integer(), ConfigValue::Int(2)).build())
+    .required_field("k01", SchemaType::integer())
+    .required_field("k02", SchemaType::integer())
+    .required_field("k03", SchemaType::integer())
+    .required_field("k04", SchemaType::integer())
+    .required_field("k05", SchemaType::integer())
+    .required_field("k06", SchemaType::integer())
+    .required_field("k07", SchemaType::integer())
+    .required_field("k08", SchemaType::integer())
+    .required_field("k09", SchemaType::integer())
+    .required_field("k10", SchemaType::integer())
+    .required_field("k11", SchemaType::integer())
+    .required_field("k12", SchemaType::integer())
+    .build()
+    .compile();
+  let mut nested_entries: Vec<(String, ConfigValue)> = (1..=12).map(|i| (format!("k{i:02}"), ConfigValue::Int(i))).collect();
+  nested_entries.insert(0, ("child".into(), ConfigValue::object(vec![("a".into(), ConfigValue::Int(1))])));
+  let nested_parent_v = ConfigValue::object(nested_entries);
+  b!(ok "compiled_resolve_nested_child_13", 50_000, nested_parent_s.resolve(black_box(&nested_parent_v)));
+}
