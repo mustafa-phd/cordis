@@ -82,6 +82,7 @@ impl Fiber {
         return self.sync_bits(&d);
       }
       (d.disposed, d.needs_restart, d.needs_reeval, d.driver_active, d.parent_disposer) = (true, false, false, true, None);
+      d.epoch += 1;
       (d.requested += 1, self.set_state_locked(&mut d, FiberState::Unloading), d.take_cleanup_parts()).2
     };
     self.run_sync_fallback_cleanup(parts, true);
@@ -97,7 +98,7 @@ impl Fiber {
     }
   }
   #[inline]
-  fn begin_apply_run(&self, d: &mut FiberData) -> (Context, AnyArc, Option<Arc<ComponentRuntime>>) {
+  fn begin_apply_run(&self, d: &mut FiberData) -> (Context, AnyArc, Option<Arc<ComponentRuntime>>, u64) {
     (d.generation, d.live) = (d.generation + 1, true);
     if let Some(c) = d.cold.as_deref_mut() {
       (c.signal, c.failure) = (None, None);
@@ -111,21 +112,21 @@ impl Fiber {
       },
       None => d.ctx.insert(self.make_ctx(d.generation)).clone(),
     };
-    (self.set_state_locked(d, FiberState::Loading), (run_ctx, d.config.clone().unwrap_or_else(unit_arc), d.runtime.clone())).1
+    (self.set_state_locked(d, FiberState::Loading), (run_ctx, d.config.clone().unwrap_or_else(unit_arc), d.runtime.clone(), d.epoch)).1
   }
-  async fn handle_apply_outcome(&self, run_gen: u64, rt: &ComponentRuntime, res: Result<EffectOutput, CoreError>) {
-    match self.commit_apply_result(run_gen, rt, res, false, None).0 {
+  async fn handle_apply_outcome(&self, run_gen: u64, run_epoch: u64, rt: &ComponentRuntime, res: Result<EffectOutput, CoreError>) {
+    match self.commit_apply_result(run_gen, run_epoch, rt, res, false, None).0 {
       Some(Ok(entry)) => self.dispose_effect_entry(entry, || self.deadline(false)).await.into_iter().for_each(|e| self.ctx().report_error(e)),
       Some(Err((err, cleanup))) => {
         if cleanup {
           _ = self.cleanup_effects_and_deps(false).await;
         }
-        self.record_failure(err);
+        self.record_failure(err, Some(run_epoch));
       }
       None => {}
     }
   }
-  async fn execute_committed_apply(&self, run_ctx: Context, config: AnyArc, runtime: Option<Arc<ComponentRuntime>>) {
+  async fn execute_committed_apply(&self, run_ctx: Context, config: AnyArc, runtime: Option<Arc<ComponentRuntime>>, run_epoch: u64) {
     let Some(rt) = runtime else {
       let notify = self.set_state_locked(&mut write(&self.inner.data), FiberState::Active);
       return self.notify_provisions_if(notify);
@@ -140,10 +141,10 @@ impl Fiber {
         scope_active_apply(self, run_before(self.deadline(true), catch_async_res("component apply", || exec(run_ctx.clone(), config)))).await.unwrap_or_else(|d| Err(self.timeout_err("apply", d)))
       }
     };
-    self.handle_apply_outcome(run_gen, &rt, res).await;
+    self.handle_apply_outcome(run_gen, run_epoch, &rt, res).await;
   }
   fn commit_apply_result(
-    &self, run_gen: u64, rt: &ComponentRuntime, res: Result<EffectOutput, CoreError>, finish_sync: bool, mount_attach: Option<(Context, ParentDisposer)>,
+    &self, run_gen: u64, run_epoch: u64, rt: &ComponentRuntime, res: Result<EffectOutput, CoreError>, finish_sync: bool, mount_attach: Option<(Context, ParentDisposer)>,
   ) -> (ApplyOutcome, Option<bool>) {
     let detach_pd;
     let out = match res {
@@ -161,7 +162,7 @@ impl Fiber {
             }
             return (Some(Ok(entry)), None);
           }
-          if !rt.provide.is_empty() && !d.disposed {
+          if !rt.provide.is_empty() && !d.disposed && !Self::is_superseded_locked(&d, run_epoch) {
             let missing: Vec<_> = rt.provide.iter().filter(|p| !d.cold.as_deref().is_some_and(|c| c.provisions.values().any(|b| b.key_info().0.as_ref() == p.as_str()))).cloned().collect();
             if !missing.is_empty() {
               drop(d);
@@ -200,8 +201,8 @@ impl Fiber {
     out
   }
   pub(super) fn finish_mount(&self, fiber_ctx: Context, parent_disposer: ParentDisposer, fast_loading: Option<(AnyArc, Arc<ComponentRuntime>)>) {
-    let (run_ctx, config, rt, mut mount_attach) = if let Some((config, rt)) = fast_loading {
-      (fiber_ctx.clone(), config, rt, Some((fiber_ctx, parent_disposer)))
+    let (run_ctx, config, rt, mut mount_attach, run_epoch) = if let Some((config, rt)) = fast_loading {
+      (fiber_ctx.clone(), config, rt, Some((fiber_ctx, parent_disposer)), 0)
     } else {
       let fast_setup = {
         let mut d = write(&self.inner.data);
@@ -212,15 +213,15 @@ impl Fiber {
         (d.inject.is_none() && !d.driver_active && d.runtime.is_some())
           .then(|| {
             d.driver_active = true;
-            let (run_ctx, config, rt) = self.begin_apply_run(&mut d);
-            rt.map(|rt| (run_ctx, config, rt))
+            let (run_ctx, config, rt, epoch) = self.begin_apply_run(&mut d);
+            rt.map(|rt| (run_ctx, config, rt, epoch))
           })
           .flatten()
       };
-      let Some((run_ctx, config, rt)) = fast_setup else {
+      let Some((run_ctx, config, rt, run_epoch)) = fast_setup else {
         return self.poke_and_notify(|d| !d.disposed && (d.needs_reeval = true, true).1);
       };
-      (run_ctx, config, rt, None)
+      (run_ctx, config, rt, None, run_epoch)
     };
     let run_gen = run_ctx.generation();
     let res = match &rt.executor {
@@ -234,14 +235,14 @@ impl Fiber {
         }
         let rt_c = Arc::clone(&rt);
         if self.spawn_then_drive(move |f| async move {
-          f.execute_committed_apply(run_ctx, config, Some(rt_c)).await;
+          f.execute_committed_apply(run_ctx, config, Some(rt_c), run_epoch).await;
         }) {
           return;
         }
         Err(CoreError::custom("async component apply requires an active Tokio runtime"))
       }
     };
-    let finish = match self.commit_apply_result(run_gen, &rt, res, true, mount_attach) {
+    let finish = match self.commit_apply_result(run_gen, run_epoch, &rt, res, true, mount_attach) {
       (None, finish) => finish,
       (Some(Ok(entry)), _) => {
         let e = Arc::clone(&entry);
@@ -254,12 +255,12 @@ impl Fiber {
       (Some(Err((err, cleanup))), _) => {
         if cleanup {
           let ec = err.clone();
-          if self.spawn_then_drive(move |f| async move { (_ = f.cleanup_effects_and_deps(false).await, f.record_failure(ec)).0 }) {
+          if self.spawn_then_drive(move |f| async move { (_ = f.cleanup_effects_and_deps(false).await, f.record_failure(ec, Some(run_epoch))).0 }) {
             return;
           }
           self.run_sync_fallback_locked(false);
         }
-        self.record_failure(err);
+        self.record_failure(err, Some(run_epoch));
         self.finish_sync_driver_locked(&mut write(&self.inner.data))
       }
     };
@@ -389,6 +390,7 @@ impl Fiber {
       if d.state == FiberState::Disposed || (std::mem::replace(&mut d.disposed, true) && d.driver_active) {
         return false;
       }
+      d.epoch += 1;
       self.sync_bits(d);
       signal = d.cold.as_deref_mut().and_then(|c| c.signal.take());
       true
@@ -462,7 +464,7 @@ impl Fiber {
     };
     match (self.cleanup_effects_and_deps(was_ready).await, disposed || read(&self.inner.data).disposed) {
       (res, true) => (self.report_if_err(res), self.complete_disposed(false)).0,
-      (Err(e), false) if was_restart => self.record_failure(e),
+      (Err(e), false) if was_restart => self.record_failure(e, None),
       (Err(e), false) => (self.ctx().report_error(e), self.set_pending_reeval(false)).0,
       (Ok(()), false) => self.set_pending_reeval(was_restart),
     }
@@ -493,7 +495,7 @@ impl Fiber {
     };
     let inject = match resolved_inj {
       Err(None) => return,
-      Err(Some((c, cfg, rt))) => return self.execute_committed_apply(c, cfg, rt).await,
+      Err(Some((c, cfg, rt, epoch))) => return self.execute_committed_apply(c, cfg, rt, epoch).await,
       Ok(inj) => inj,
     };
     let base = self.ctx();
@@ -530,7 +532,7 @@ impl Fiber {
         })
       };
       return match committed {
-        Some((c, cfg, rt)) => self.execute_committed_apply(c, cfg, rt).await,
+        Some((c, cfg, rt, epoch)) => self.execute_committed_apply(c, cfg, rt, epoch).await,
         None => res.into_iter().for_each(|(_, _, c)| c.remove_dependent(self.id())),
       };
     }
@@ -541,7 +543,7 @@ impl Fiber {
     };
     if changed {
       match self.unload_cleanup().await {
-        Err(e) => self.record_failure(e),
+        Err(e) => self.record_failure(e, None),
         Ok(()) => self.set_pending_reeval(true),
       }
     } else {
@@ -557,12 +559,13 @@ impl Fiber {
     }
   }
   async fn run_update(&self, to_commit: AnyArc) -> Result<(), CoreError> {
-    let hooks: Vec<Arc<UpdateHookEntry>> = {
+    let (hooks, run_epoch) = {
       let d = read(&self.inner.data);
       if d.disposed {
         return Err(CoreError::Disposed);
       }
-      if d.state == FiberState::Active { d.cold.as_deref().map_or_else(Vec::new, |c| c.update_hooks.iter().map(|(_, e)| Arc::clone(e)).collect()) } else { Vec::new() }
+      let hooks = if d.state == FiberState::Active { d.cold.as_deref().map_or_else(Vec::new, |c| c.update_hooks.iter().map(|(_, e)| Arc::clone(e)).collect()) } else { Vec::new() };
+      (hooks, d.epoch)
     };
     let restart = |f: Fiber, cfg: AnyArc| async move {
       {
@@ -613,16 +616,27 @@ impl Fiber {
       }
       (0, Err(err)) => {
         if self.inner.is_root {
-          {
+          let cancelled = {
             let mut d = write(&self.inner.data);
             (d.state == FiberState::Updating).then(|| self.set_state_locked(&mut d, FiberState::Active));
+            Self::is_aborted_cancellation_locked(&d, run_epoch, err)
+          };
+          if !cancelled {
+            self.ctx().report_error(err.clone());
           }
-          self.ctx().report_error(err.clone());
-        } else if read(&self.inner.data).disposed {
-          self.ctx().report_error(err.clone());
         } else {
-          self.report_if_err(self.unload_cleanup().await);
-          self.record_failure(err.clone());
+          let (disposed, cancelled) = {
+            let d = read(&self.inner.data);
+            (d.disposed, Self::is_aborted_cancellation_locked(&d, run_epoch, err))
+          };
+          if disposed {
+            if !cancelled {
+              self.ctx().report_error(err.clone());
+            }
+          } else {
+            self.report_if_err(self.unload_cleanup().await);
+            self.record_failure(err.clone(), Some(run_epoch));
+          }
         }
       }
       (1, Err(err)) => self.ctx().report_error(err.clone()),

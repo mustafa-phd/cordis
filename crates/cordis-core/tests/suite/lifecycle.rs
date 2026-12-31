@@ -1813,3 +1813,387 @@ async fn start_deadline_overflow_apply_and_dispose_timeout_duration_max() {
   tokio::time::timeout(Duration::from_secs(5), root.flush()).await.expect("root.flush() must not hang after Duration::MAX dispose");
   assert_eq!(disposed.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn try_replace_and_use_component_with_modified_clone_of_mounted_component_avoids_split_brain() {
+  let root = Context::new();
+  let (runs_a, runs_b) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (ra, rb) = (Arc::clone(&runs_a), Arc::clone(&runs_b));
+
+  let comp_a = Component::new(move |_| {
+    ra.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("a");
+  let comp_b = Component::new(move |_| {
+    rb.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("b_v1");
+
+  assert_eq!(comp_b.id(), comp_b.clone().id());
+  let comp_b_v2 = comp_b.clone().with_name("b_v2").require::<SvcA>();
+  assert_ne!(comp_b_v2.id(), comp_b.id());
+  assert_ne!(comp_b.clone().with_static_name("b_s").id(), comp_b.id());
+  assert_ne!(comp_b.clone().with_inject(Inject::empty().require::<SvcA>()).id(), comp_b.id());
+  assert_ne!(comp_b.clone().with_provide(["svc_a"]).id(), comp_b.id());
+  assert_ne!(comp_b.clone().provide_service::<SvcA>().id(), comp_b.id());
+  assert_ne!(comp_b.clone().optional::<SvcA>().id(), comp_b.id());
+  assert_ne!(comp_b.clone().require_name("svc_a").id(), comp_b.id());
+  assert_ne!(comp_b.clone().optional_name("svc_a").id(), comp_b.id());
+
+  let fiber_a = root.use_component(comp_a.clone()).unwrap();
+  let fiber_b = root.use_component(comp_b.clone()).unwrap();
+  fiber_a.await_active().await.unwrap();
+  fiber_b.await_active().await.unwrap();
+  assert_eq!((runs_a.load(Ordering::SeqCst), runs_b.load(Ordering::SeqCst)), (1, 1));
+
+  let replaced = root.try_replace(&comp_a, comp_b_v2).unwrap();
+  assert_eq!(replaced.len(), 1);
+  root.flush().await;
+
+  assert_eq!(fiber_a.name(), "b_v2");
+  assert!(matches!(fiber_a.snapshot(), FiberSnapshot::Pending { ref missing } if missing == &vec!["svc_a".to_owned()]));
+  assert_eq!((fiber_b.name().as_str(), fiber_b.state(), runs_b.load(Ordering::SeqCst)), ("b_v1", FiberState::Active, 1));
+
+  let _prov_a = root.provide(Arc::new(SvcA)).unwrap();
+  fiber_a.await_active().await.unwrap();
+  assert_eq!((fiber_a.name().as_str(), fiber_a.state(), runs_b.load(Ordering::SeqCst)), ("b_v2", FiberState::Active, 2));
+  assert_eq!((fiber_b.name().as_str(), fiber_b.state()), ("b_v1", FiberState::Active));
+
+  let fiber_b_v3 = root.use_component(comp_b.clone().with_name("b_v3").require::<SvcB>()).unwrap();
+  root.flush().await;
+  assert_eq!(fiber_b_v3.name(), "b_v3");
+  assert!(matches!(fiber_b_v3.snapshot(), FiberSnapshot::Pending { ref missing } if missing == &vec!["svc_b".to_owned()]));
+  assert_eq!((fiber_b.name().as_str(), fiber_b.state()), ("b_v1", FiberState::Active));
+
+  for f in [fiber_a, fiber_b, fiber_b_v3] {
+    f.dispose().await.unwrap();
+  }
+  root.flush().await;
+}
+
+#[tokio::test]
+async fn try_replace_modified_clone_cycle_detection_and_unmodified_clone_reuse() {
+  let root = Context::new();
+  let comp_a = noop_comp().with_name("a").require::<SvcB>().provide_service::<SvcA>();
+  let comp_b = noop_comp().with_name("b").require::<SvcA>();
+
+  let fa = root.use_component(comp_a).unwrap();
+  let fb = root.use_component(comp_b.clone()).unwrap();
+  root.flush().await;
+
+  let cyclic = comp_b.clone().with_name("b_cyclic").provide_service::<SvcB>();
+  assert!(matches!(root.try_replace(&comp_b, cyclic), Err(CoreError::CircularDependency { cycle, .. }) if cycle.len() == 3));
+  assert_eq!(fb.name(), "b");
+
+  let runs_y = Arc::new(AtomicUsize::new(0));
+  let ry = Arc::clone(&runs_y);
+  let comp_x = noop_comp().with_name("x");
+  let comp_y = Component::new(move |_| {
+    ry.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("y");
+  let fx = root.use_component(comp_x.clone()).unwrap();
+  let fy = root.use_component(comp_y.clone()).unwrap();
+  fx.await_active().await.unwrap();
+  fy.await_active().await.unwrap();
+  assert_eq!(runs_y.load(Ordering::SeqCst), 1);
+
+  let replaced = root.try_replace(&comp_x, comp_y.clone()).unwrap();
+  assert_eq!(replaced.len(), 1);
+  fx.await_active().await.unwrap();
+  assert_eq!((fx.name().as_str(), fy.name().as_str(), runs_y.load(Ordering::SeqCst)), ("y", "y", 2));
+
+  for f in [fa, fb, fx, fy] {
+    f.dispose().await.unwrap();
+  }
+  root.flush().await;
+}
+
+#[tokio::test]
+async fn restart_during_async_apply_aborts_signal_synchronously_and_reloads_cleanly() {
+  let (root, errors) = (Context::new(), Arc::new(Mutex::new(Vec::<String>::new())));
+  let errs = Arc::clone(&errors);
+  let _d_err = root
+    .on_error(move |rep| {
+      errs.lock().unwrap().push(rep.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  let ((enter_tx, enter_rx), (release_tx, release_rx)) = (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
+  let (enter_tx, release_rx) = (Arc::new(Mutex::new(Some(enter_tx))), Arc::new(Mutex::new(Some(release_rx))));
+  let (runs, cleaned) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (et, rr, r, cl) = (Arc::clone(&enter_tx), Arc::clone(&release_rx), Arc::clone(&runs), Arc::clone(&cleaned));
+
+  let comp = Component::new_async(move |ctx| {
+    let (et, rr, r, cl) = (Arc::clone(&et), Arc::clone(&rr), Arc::clone(&r), Arc::clone(&cl));
+    async move {
+      let attempt = r.fetch_add(1, Ordering::SeqCst);
+      if attempt == 0 {
+        let sig = ctx.fiber().signal();
+        let _eff = ctx.on_dispose(move || {
+          cl.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        })?;
+        if let Some(tx) = et.lock().unwrap().take() {
+          let _ = tx.send(());
+        }
+        sig.aborted().await;
+        let rx = rr.lock().unwrap().take();
+        if let Some(rx) = rx {
+          let _ = rx.await;
+        }
+        return Err(CoreError::Aborted);
+      }
+      Ok(EffectOutput::None)
+    }
+  })
+  .with_name("restart-async-apply");
+
+  let fiber = root.use_component(comp).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), enter_rx).await.expect("apply must enter").unwrap();
+  let sig_before = fiber.signal();
+  assert!(!sig_before.is_aborted());
+
+  fiber.restart().unwrap();
+  assert!(sig_before.is_aborted(), "restart() must abort active signal synchronously");
+  assert!(fiber.signal().is_aborted(), "Fiber::signal() must return an already-aborted signal while restart is pending");
+
+  release_tx.send(()).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), fiber.await_active()).await.expect("reloaded fiber must become active").unwrap();
+  assert_eq!((fiber.state(), runs.load(Ordering::SeqCst), cleaned.load(Ordering::SeqCst)), (FiberState::Active, 2, 1));
+  assert!(errors.lock().unwrap().is_empty(), "cooperative abort must not report errors: {:?}", *errors.lock().unwrap());
+
+  fiber.dispose().await.unwrap();
+  root.flush().await;
+}
+
+#[tokio::test]
+async fn try_replace_during_async_apply_aborts_signal_synchronously_and_loads_replacement() {
+  let (root, errors) = (Context::new(), Arc::new(Mutex::new(Vec::<String>::new())));
+  let errs = Arc::clone(&errors);
+  let _d_err = root
+    .on_error(move |rep| {
+      errs.lock().unwrap().push(rep.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  let (enter_tx, enter_rx) = tokio::sync::oneshot::channel::<()>();
+  let enter_tx = Arc::new(Mutex::new(Some(enter_tx)));
+  let (cleaned, v2_runs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (et, cl, r2) = (Arc::clone(&enter_tx), Arc::clone(&cleaned), Arc::clone(&v2_runs));
+
+  let comp_v1 = Component::new_async(move |ctx| {
+    let (et, cl) = (Arc::clone(&et), Arc::clone(&cl));
+    async move {
+      let sig = ctx.fiber().signal();
+      let _eff = ctx.on_dispose(move || {
+        cl.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })?;
+      if let Some(tx) = et.lock().unwrap().take() {
+        let _ = tx.send(());
+      }
+      sig.aborted().await;
+      Err(CoreError::Aborted)
+    }
+  })
+  .with_name("replace-v1");
+
+  let comp_v2 = Component::new(move |_| {
+    r2.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("replace-v2");
+
+  let fiber = root.use_component(comp_v1.clone()).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), enter_rx).await.expect("v1 apply must enter").unwrap();
+  let sig_before = fiber.signal();
+  assert!(!sig_before.is_aborted());
+
+  let replaced = root.try_replace(&comp_v1, comp_v2).unwrap();
+  assert_eq!(replaced.len(), 1);
+  assert!(sig_before.is_aborted(), "try_replace must abort active signal synchronously");
+
+  tokio::time::timeout(Duration::from_secs(5), fiber.await_active()).await.expect("replaced fiber must become active").unwrap();
+  assert_eq!((fiber.name().as_str(), fiber.state(), cleaned.load(Ordering::SeqCst), v2_runs.load(Ordering::SeqCst)), ("replace-v2", FiberState::Active, 1, 1));
+  assert!(errors.lock().unwrap().is_empty(), "hot-replace abort must not report errors: {:?}", *errors.lock().unwrap());
+
+  fiber.dispose().await.unwrap();
+  root.flush().await;
+}
+
+#[tokio::test]
+async fn restart_during_async_update_aborts_signal_synchronously_and_reloads_cleanly() {
+  let (root, errors) = (Context::new(), Arc::new(Mutex::new(Vec::<String>::new())));
+  let errs = Arc::clone(&errors);
+  let _d_err = root
+    .on_error(move |rep| {
+      errs.lock().unwrap().push(rep.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  let (enter_tx, enter_rx) = tokio::sync::oneshot::channel::<()>();
+  let enter_tx = Arc::new(Mutex::new(Some(enter_tx)));
+  let (runs, cleaned) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (et, r, cl) = (Arc::clone(&enter_tx), Arc::clone(&runs), Arc::clone(&cleaned));
+
+  let comp = Component::with_config::<u32, _>(move |ctx, _| {
+    let attempt = r.fetch_add(1, Ordering::SeqCst);
+    if attempt == 0 {
+      let (et, cl) = (Arc::clone(&et), Arc::clone(&cl));
+      let _eff = ctx.on_dispose(move || {
+        cl.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })?;
+      let fiber_c = ctx.fiber().clone();
+      let _hook = ctx.fiber().on_update(move |_, _next| {
+        let (et, f) = (Arc::clone(&et), fiber_c.clone());
+        Box::pin(async move {
+          let sig = f.signal();
+          if let Some(tx) = et.lock().unwrap().take() {
+            let _ = tx.send(());
+          }
+          sig.aborted().await;
+          Err(CoreError::Aborted)
+        })
+      })?;
+    }
+    Ok(EffectOutput::None)
+  })
+  .with_name("restart-async-update");
+
+  let fiber = root.use_component_with(comp, Arc::new(1_u32), FiberOptions::default()).unwrap();
+  fiber.await_active().await.unwrap();
+
+  let upd = tokio::spawn(fiber.update(Arc::new(2_u32)));
+  tokio::time::timeout(Duration::from_secs(5), enter_rx).await.expect("on_update must enter").unwrap();
+  let sig_before = fiber.signal();
+  assert!(!sig_before.is_aborted());
+
+  fiber.restart().unwrap();
+  assert!(sig_before.is_aborted(), "restart() during update must abort signal synchronously");
+
+  let upd_res = tokio::time::timeout(Duration::from_secs(5), upd).await.expect("update must settle").unwrap();
+  assert!(matches!(upd_res, Err(CoreError::Aborted)));
+  tokio::time::timeout(Duration::from_secs(5), fiber.await_active()).await.expect("fiber must reload to Active").unwrap();
+  assert_eq!((fiber.state(), runs.load(Ordering::SeqCst), cleaned.load(Ordering::SeqCst)), (FiberState::Active, 2, 1));
+  assert!(errors.lock().unwrap().is_empty(), "update abort must not report errors: {:?}", *errors.lock().unwrap());
+
+  fiber.dispose().await.unwrap();
+  root.flush().await;
+}
+
+#[tokio::test]
+async fn superseded_non_cancellation_error_reports_without_blocking_reload_and_current_epoch_aborted_fails() {
+  let (root, errors) = (Context::new(), Arc::new(Mutex::new(Vec::<String>::new())));
+  let errs = Arc::clone(&errors);
+  let _d_err = root
+    .on_error(move |rep| {
+      errs.lock().unwrap().push(rep.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  // 1. Superseded apply returning non-cancellation error reports error and still reloads to Active.
+  let ((enter_tx, enter_rx), (release_tx, release_rx)) = (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
+  let (enter_tx, release_rx) = (Arc::new(Mutex::new(Some(enter_tx))), Arc::new(Mutex::new(Some(release_rx))));
+  let (runs, cleaned) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (et, rr, r, cl) = (Arc::clone(&enter_tx), Arc::clone(&release_rx), Arc::clone(&runs), Arc::clone(&cleaned));
+
+  let apply_fiber = root
+    .use_component(
+      Component::new_async(move |ctx| {
+        let (et, rr, r, cl) = (Arc::clone(&et), Arc::clone(&rr), Arc::clone(&r), Arc::clone(&cl));
+        async move {
+          let attempt = r.fetch_add(1, Ordering::SeqCst);
+          if attempt == 0 {
+            let _eff = ctx.on_dispose(move || {
+              cl.fetch_add(1, Ordering::SeqCst);
+              Ok(())
+            })?;
+            if let Some(tx) = et.lock().unwrap().take() {
+              let _ = tx.send(());
+            }
+            let rx = rr.lock().unwrap().take();
+            if let Some(rx) = rx {
+              let _ = rx.await;
+            }
+            return Err(CoreError::custom("superseded apply boom"));
+          }
+          Ok(EffectOutput::None)
+        }
+      })
+      .with_name("superseded-apply-err"),
+    )
+    .unwrap();
+
+  tokio::time::timeout(Duration::from_secs(5), enter_rx).await.expect("apply must enter").unwrap();
+  apply_fiber.restart().unwrap();
+  release_tx.send(()).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), apply_fiber.await_active()).await.expect("apply_fiber must reload to Active").unwrap();
+  assert_eq!((apply_fiber.state(), runs.load(Ordering::SeqCst), cleaned.load(Ordering::SeqCst)), (FiberState::Active, 2, 1));
+  assert!(errors.lock().unwrap().iter().any(|e| e.contains("superseded apply boom")));
+
+  // 2. Superseded update returning non-cancellation error reports error and still reloads to Active.
+  let ((u_enter_tx, u_enter_rx), (u_rel_tx, u_rel_rx)) = (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
+  let (u_enter_tx, u_rel_rx) = (Arc::new(Mutex::new(Some(u_enter_tx))), Arc::new(Mutex::new(Some(u_rel_rx))));
+  let u_runs = Arc::new(AtomicUsize::new(0));
+  let (uet, urr, ur) = (Arc::clone(&u_enter_tx), Arc::clone(&u_rel_rx), Arc::clone(&u_runs));
+
+  let upd_fiber = root
+    .use_component_with(
+      Component::with_config::<u32, _>(move |ctx, _| {
+        if ur.fetch_add(1, Ordering::SeqCst) == 0 {
+          let (uet, urr) = (Arc::clone(&uet), Arc::clone(&urr));
+          let _hook = ctx.fiber().on_update(move |_, _next| {
+            let (uet, urr) = (Arc::clone(&uet), Arc::clone(&urr));
+            Box::pin(async move {
+              if let Some(tx) = uet.lock().unwrap().take() {
+                let _ = tx.send(());
+              }
+              let rx = urr.lock().unwrap().take();
+              if let Some(rx) = rx {
+                let _ = rx.await;
+              }
+              Err(CoreError::custom("superseded update boom"))
+            })
+          })?;
+        }
+        Ok(EffectOutput::None)
+      })
+      .with_name("superseded-update-err"),
+      Arc::new(1_u32),
+      FiberOptions::default(),
+    )
+    .unwrap();
+  upd_fiber.await_active().await.unwrap();
+
+  let upd = tokio::spawn(upd_fiber.update(Arc::new(2_u32)));
+  tokio::time::timeout(Duration::from_secs(5), u_enter_rx).await.expect("update hook must enter").unwrap();
+  upd_fiber.restart().unwrap();
+  u_rel_tx.send(()).unwrap();
+  let upd_res = tokio::time::timeout(Duration::from_secs(5), upd).await.expect("update must settle").unwrap();
+  assert!(matches!(upd_res, Err(CoreError::Custom(ref m)) if m.contains("superseded update boom")));
+  tokio::time::timeout(Duration::from_secs(5), upd_fiber.await_active()).await.expect("upd_fiber must reload to Active").unwrap();
+  assert_eq!((upd_fiber.state(), u_runs.load(Ordering::SeqCst)), (FiberState::Active, 2));
+  assert!(errors.lock().unwrap().iter().any(|e| e.contains("superseded update boom")));
+
+  // 3. Current-epoch hook returning CoreError::Aborted without an aborted signal still records Failed and reports error.
+  let err_count_before = errors.lock().unwrap().len();
+  let aborted_fiber = root.use_component(Component::new_async(|_| async { Err(CoreError::Aborted) }).with_name("unaborted-aborted-err")).unwrap();
+  let snap = tokio::time::timeout(Duration::from_secs(5), aborted_fiber.settle()).await.expect("aborted_fiber must settle");
+  assert!(matches!(snap, FiberSnapshot::Failed { .. }), "expected Failed snapshot, got: {snap:?}");
+  assert_eq!(aborted_fiber.state(), FiberState::Failed);
+  assert_eq!(errors.lock().unwrap().len(), err_count_before + 1);
+
+  for f in [apply_fiber, upd_fiber, aborted_fiber] {
+    f.dispose().await.unwrap();
+  }
+  root.flush().await;
+}
