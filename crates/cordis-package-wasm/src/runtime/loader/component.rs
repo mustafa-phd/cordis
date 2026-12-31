@@ -2,6 +2,8 @@ use super::*;
 impl WasmPluginLoader {
   pub(super) fn build_component_from_compiled(&self, mut compiled: CompiledWasmPlugin, options: ComponentOptions, precomputed_manifest_digest: Option<Blake3Hash>) -> Result<Component, WasmHostError> {
     let (trust_store, current_gen) = self.load_trust_store();
+    let prov_plugin_name = options.manifest.as_ref().map(|m| m.name.trim()).filter(|s| !s.is_empty());
+    self.revalidate_compiled_provenance(&compiled, &trust_store, prov_plugin_name)?;
     let (inject, limits, wasi_policy, fs_root, capabilities, capability_source, manifest_schema) = if let Some(mut m) = options.manifest {
       let (digest, trimmed_m_name) = (compiled.digest(), m.name.trim());
       let plugin_name = if !trimmed_m_name.is_empty() { trimmed_m_name.to_owned() } else { compiled.name().to_owned() };

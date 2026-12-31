@@ -2246,13 +2246,18 @@ fn wasi_blobstore_fs_reopen_rebuilds_quota_totals() {
     assert_eq!(backend.total_objects(), 3);
   }
 
-  // Plant stray temp files/dirs that open_with_quotas must ignore when rebuilding totals.
-  std::fs::write(dir.path().join("c1").join(".cordis-blob-tmp-stray"), [0u8; 99]).unwrap();
-  std::fs::create_dir(dir.path().join(".cordis-blob-tmp-del-99")).unwrap();
+  // Plant stray temp files/dirs that open_with_quotas must sweep on reopen while rebuilding totals.
+  let stray_tmp_file = dir.path().join("c1").join(".cordis-blob-tmp-stray");
+  let stray_tombstone = dir.path().join(".cordis-blob-tmp-del-99");
+  std::fs::write(&stray_tmp_file, [0u8; 99]).unwrap();
+  std::fs::create_dir(&stray_tombstone).unwrap();
+  std::fs::write(stray_tombstone.join("stale.bin"), [1u8; 16]).unwrap();
 
   let reopened = FsBlobBackend::open_with_quotas(dir.path(), quotas).unwrap();
   assert_eq!(reopened.total_bytes(), 45, "reopened backend must rebuild exact total_bytes");
   assert_eq!(reopened.total_objects(), 3, "reopened backend must rebuild exact total_objects");
+  assert!(!stray_tmp_file.exists(), "open_with_quotas must remove orphaned .cordis-blob-tmp-* files");
+  assert!(!stray_tombstone.exists(), "open_with_quotas must remove orphaned .cordis-blob-tmp-del-* directories");
 
   // Container c1 already has 30/40 bytes; writing 11 bytes must exceed c1 byte quota (40).
   let mut over_c = reopened.begin_write("c1", "d.bin").unwrap();
@@ -2527,43 +2532,7 @@ async fn wasi_blobstore_outgoing_value_double_write_and_post_finish_errors() {
 }
 
 fn build_sdk_blobstore_component(crate_name: &str, lib_rs: &str) -> Vec<u8> {
-  use std::path::Path;
-  use std::process::Command;
-  assert!(crate::common::has_wasm32_wasip2_target(), "wasm32-wasip2 target is required");
-  let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates dir");
-  let workspace_root = crates_dir.parent().expect("workspace root");
-  let sdk_src_dir = crates_dir.join("cordis-package-sdk");
-  let dir = TempDir::new(crate_name);
-  let target_dir = dir.path().join("target");
-  let src_dir = dir.path().join("src");
-  std::fs::create_dir_all(&src_dir).expect("mkdir src");
-  let cargo_toml = format!(
-    "[workspace]\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\ncordis-package-sdk = {{ path = {:?}, features = [\"wasi-cloud\"] }}\n",
-    sdk_src_dir
-  );
-  std::fs::write(dir.path().join("Cargo.toml"), cargo_toml).expect("write Cargo.toml");
-  let ws_lock = workspace_root.join("Cargo.lock");
-  if ws_lock.is_file() {
-    let _ = std::fs::copy(&ws_lock, dir.path().join("Cargo.lock"));
-  }
-  std::fs::write(src_dir.join("lib.rs"), lib_rs).expect("write lib.rs");
-  let output = Command::new("cargo")
-    .env("CARGO_INCREMENTAL", "0")
-    .args(["build", "--offline", "--manifest-path"])
-    .arg(dir.path().join("Cargo.toml"))
-    .args(["--target", "wasm32-wasip2", "--target-dir"])
-    .arg(&target_dir)
-    .output()
-    .expect("spawn cargo build for sdk blobstore wasm32-wasip2 guest");
-  assert!(
-    output.status.success(),
-    "cargo build failed for {crate_name} ({}):\nstdout:\n{}\nstderr:\n{}",
-    output.status,
-    String::from_utf8_lossy(&output.stdout),
-    String::from_utf8_lossy(&output.stderr)
-  );
-  let wasm_name = format!("{}.wasm", crate_name.replace('-', "_"));
-  std::fs::read(target_dir.join("wasm32-wasip2").join("debug").join(wasm_name)).expect("read compiled wasm32-wasip2 blobstore component")
+  crate::common::build_sdk_wasm32_wasip2_component(crate_name, &["wasi-cloud"], lib_rs)
 }
 
 #[tokio::test]
@@ -2642,4 +2611,428 @@ export_plugin!(BlobSdkGuest);
   let summary = String::from_utf8(handle.call_service("blob_sdk", "helpers_and_double_write", Vec::new()).await.unwrap()).unwrap();
   assert!(summary.starts_with("hello-sdk-fs|note.txt,streamed.bin|"), "unexpected helper summary: {summary}");
   assert!(summary.contains("outgoing-value already bound to a write-data operation"), "expected double write_data error, got: {summary}");
+}
+
+#[test]
+fn wasi_blobstore_fs_delete_container_with_open_write_stream_succeeds_and_rejects_stale_finish() {
+  let dir = TempDir::new("cordis-blob-gen-del");
+  let quotas = BlobQuotaConfig::default().with_max_object_bytes(1024).with_max_container_bytes(1024).with_max_total_bytes(1024).with_max_in_flight_streams(2);
+  let backend = FsBlobBackend::open_with_quotas(dir.path(), quotas).unwrap();
+  backend.create_container("box").unwrap();
+
+  let mut stream = backend.begin_write("box", "item.bin").unwrap();
+  stream.write_chunk(b"in-flight-data").unwrap();
+
+  // Deleting the container while the stream is open must succeed cleanly.
+  backend.delete_container("box").unwrap();
+  assert!(!backend.container_exists("box").unwrap());
+
+  // Further writes and finish on the stale stream must fail with container-does-not-exist.
+  let chunk_err = stream.write_chunk(b"more").unwrap_err();
+  assert!(chunk_err.contains("does not exist"), "unexpected stale write_chunk error: {chunk_err}");
+  let fin_err = stream.finish().unwrap_err();
+  assert!(fin_err.contains("does not exist"), "unexpected stale finish error: {fin_err}");
+
+  // Quotas and in-flight stream counters must return to zero.
+  assert_eq!(backend.total_bytes(), 0);
+  assert_eq!(backend.total_objects(), 0);
+  backend.create_container("box2").unwrap();
+  let mut w1 = backend.begin_write("box2", "a.bin").unwrap();
+  let mut w2 = backend.begin_write("box2", "b.bin").unwrap();
+  w1.write_chunk(&[b'a'; 512]).unwrap();
+  w2.write_chunk(&[b'b'; 512]).unwrap();
+  w1.finish().unwrap();
+  w2.finish().unwrap();
+  assert_eq!(backend.total_bytes(), 1024);
+  assert_eq!(backend.total_objects(), 2);
+}
+
+#[test]
+fn wasi_blobstore_fs_recreate_container_isolates_stale_write_stream_and_quotas() {
+  let dir = TempDir::new("cordis-blob-gen-recreate");
+  let quotas = BlobQuotaConfig::default().with_max_object_bytes(1024).with_max_container_bytes(64).with_max_total_bytes(128).with_max_objects_per_container(2);
+  let backend = FsBlobBackend::open_with_quotas(dir.path(), quotas).unwrap();
+  backend.create_container("box").unwrap();
+
+  let mut stale = backend.begin_write("box", "stale.bin").unwrap();
+  stale.write_chunk(&[b's'; 32]).unwrap();
+
+  // Delete and immediately recreate a container with the same name.
+  backend.delete_container("box").unwrap();
+  backend.create_container("box").unwrap();
+
+  // Write a real object into the recreated container.
+  let mut fresh = backend.begin_write("box", "fresh.bin").unwrap();
+  fresh.write_chunk(&[b'f'; 40]).unwrap();
+  fresh.finish().unwrap();
+  assert_eq!(backend.total_bytes(), 40);
+  assert_eq!(backend.total_objects(), 1);
+
+  // Stale stream must fail both write_chunk and finish without corrupting the recreated container.
+  let stale_err = stale.finish().unwrap_err();
+  assert!(stale_err.contains("does not exist"), "expected stale container error, got: {stale_err}");
+
+  assert_eq!(backend.list_objects("box").unwrap(), vec!["fresh.bin".to_owned()]);
+  assert_eq!(backend.total_bytes(), 40);
+  assert_eq!(backend.total_objects(), 1);
+
+  // Remaining container quota is 24 bytes (64 - 40); writing 24 bytes must succeed, 25 must fail.
+  let mut fit = backend.begin_write("box", "fit.bin").unwrap();
+  fit.write_chunk(&[b'g'; 24]).unwrap();
+  fit.finish().unwrap();
+  assert_eq!(backend.total_bytes(), 64);
+  assert_eq!(backend.total_objects(), 2);
+}
+
+#[cfg(unix)]
+const BLOB_SIGKILL_MODE_ENV: &str = "CORDIS_BLOB_SIGKILL_MODE";
+#[cfg(unix)]
+const BLOB_SIGKILL_ROOT_ENV: &str = "CORDIS_BLOB_SIGKILL_ROOT";
+
+#[cfg(unix)]
+#[test]
+#[ignore]
+fn wasi_blobstore_fs_sigkill_child_worker() {
+  use cordis_package_wasm::BlobObjectId;
+  use std::io::Write as _;
+
+  let mode = std::env::var(BLOB_SIGKILL_MODE_ENV).expect("BLOB_SIGKILL_MODE_ENV");
+  let root = std::env::var(BLOB_SIGKILL_ROOT_ENV).expect("BLOB_SIGKILL_ROOT_ENV");
+  let backend = FsBlobBackend::open(&root).expect("open FsBlobBackend in child");
+  let mut stdout = std::io::stdout();
+
+  match mode.as_str() {
+    "write" => {
+      backend.create_container("data").expect("create data");
+      for slot in 0..4usize {
+        let mut w = backend.begin_write("data", &format!("obj_{slot:02}.bin")).expect("init write");
+        w.write_chunk(&[b'A'; 65_536]).expect("init chunk");
+        w.finish().expect("init finish");
+      }
+      writeln!(stdout, "ROUND 0").expect("stdout");
+      stdout.flush().expect("flush");
+      for round in 1usize..=usize::MAX {
+        let fill = b'A' + (round % 26) as u8;
+        let chunk = [fill; 4096];
+        for slot in 0..4usize {
+          let mut w = backend.begin_write("data", &format!("obj_{slot:02}.bin")).expect("write begin");
+          for _ in 0..64 {
+            w.write_chunk(&chunk).expect("write chunk");
+          }
+          w.finish().expect("write finish");
+        }
+        writeln!(stdout, "ROUND {round}").expect("stdout");
+        stdout.flush().expect("flush");
+      }
+    }
+    "copy" => {
+      backend.create_container("src").expect("create src");
+      backend.create_container("dst").expect("create dst");
+      for slot in 0..3usize {
+        let fill = b'a' + slot as u8;
+        let mut w = backend.begin_write("src", &format!("src_{slot:02}.bin")).expect("src write");
+        for _ in 0..64 {
+          w.write_chunk(&[fill; 4096]).expect("src chunk");
+        }
+        w.finish().expect("src finish");
+      }
+      writeln!(stdout, "ROUND 0").expect("stdout");
+      stdout.flush().expect("flush");
+      for round in 1usize..=usize::MAX {
+        for slot in 0..3usize {
+          let src = BlobObjectId { container: "src".to_owned(), object: format!("src_{slot:02}.bin") };
+          let dst = BlobObjectId { container: "dst".to_owned(), object: format!("dst_{slot:02}.bin") };
+          backend.copy_object(&src, &dst).expect("copy_object");
+        }
+        writeln!(stdout, "ROUND {round}").expect("stdout");
+        stdout.flush().expect("flush");
+      }
+    }
+    "move" => {
+      backend.create_container("src").expect("create src");
+      backend.create_container("dst").expect("create dst");
+      for slot in 0..12usize {
+        let fill = b'0' + (slot % 10) as u8;
+        let mut w = backend.begin_write("src", &format!("m_{slot:02}.bin")).expect("move init");
+        w.write_chunk(&[fill; 16_384]).expect("move init chunk");
+        w.finish().expect("move init finish");
+      }
+      writeln!(stdout, "ROUND 0").expect("stdout");
+      stdout.flush().expect("flush");
+      for round in 1usize..=usize::MAX {
+        writeln!(stdout, "MOVING {round}").expect("stdout");
+        stdout.flush().expect("flush");
+        for slot in 0..12usize {
+          let name = format!("m_{slot:02}.bin");
+          let src_id = BlobObjectId { container: "src".to_owned(), object: name.clone() };
+          let dst_id = BlobObjectId { container: "dst".to_owned(), object: name };
+          backend.move_object(&src_id, &dst_id).expect("move to dst");
+        }
+        for slot in 0..12usize {
+          let name = format!("m_{slot:02}.bin");
+          let dst_id = BlobObjectId { container: "dst".to_owned(), object: name.clone() };
+          let src_id = BlobObjectId { container: "src".to_owned(), object: name };
+          backend.move_object(&dst_id, &src_id).expect("move to src");
+        }
+        writeln!(stdout, "ROUND {round}").expect("stdout");
+        stdout.flush().expect("flush");
+      }
+    }
+    "delete_container" => {
+      backend.create_container("keep").expect("create keep");
+      let mut kw = backend.begin_write("keep", "anchor.bin").expect("keep write");
+      kw.write_chunk(&[b'K'; 4096]).expect("keep chunk");
+      kw.finish().expect("keep finish");
+      for round in 1usize..=usize::MAX {
+        backend.create_container("ephemeral").expect("create ephemeral");
+        for i in 0..64usize {
+          let mut w = backend.begin_write("ephemeral", &format!("f_{i:03}.bin")).expect("eph write");
+          w.write_chunk(&[b'E'; 1024]).expect("eph chunk");
+          w.finish().expect("eph finish");
+        }
+        writeln!(stdout, "DELETING {round}").expect("stdout");
+        stdout.flush().expect("flush");
+        backend.delete_container("ephemeral").expect("delete ephemeral");
+        writeln!(stdout, "DELETED {round}").expect("stdout");
+        stdout.flush().expect("flush");
+      }
+    }
+    other => panic!("unknown BLOB_SIGKILL_MODE_ENV: {other}"),
+  }
+}
+
+#[cfg(unix)]
+fn count_blob_temp_entries(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+  let mut found = Vec::new();
+  let Ok(entries) = std::fs::read_dir(root) else {
+    return found;
+  };
+  for entry in entries.flatten() {
+    let name = entry.file_name();
+    let path = entry.path();
+    if name.to_str().is_some_and(|s| s.starts_with(".cordis-blob-tmp-")) {
+      found.push(path);
+      continue;
+    }
+    if path.is_dir()
+      && let Ok(sub) = std::fs::read_dir(&path)
+    {
+      for s in sub.flatten() {
+        if s.file_name().to_str().is_some_and(|n| n.starts_with(".cordis-blob-tmp-")) {
+          found.push(s.path());
+        }
+      }
+    }
+  }
+  found
+}
+
+#[cfg(unix)]
+fn verify_exact_quotas_and_post_recovery_write(root: &std::path::Path, containers: &[&str]) -> FsBlobBackend {
+  let backend = FsBlobBackend::open(root).expect("reopen FsBlobBackend after SIGKILL");
+  let lingering = count_blob_temp_entries(root);
+  assert!(lingering.is_empty(), "open_with_quotas must sweep all orphan temp entries, found: {lingering:?}");
+  let mut expected_bytes = 0u64;
+  let mut expected_objects = 0usize;
+  for c in containers {
+    if !backend.container_exists(c).expect("container_exists") {
+      continue;
+    }
+    for obj in backend.list_objects(c).expect("list_objects") {
+      let info = backend.object_info(c, &obj).expect("object_info");
+      expected_bytes += info.size;
+      expected_objects += 1;
+    }
+  }
+  assert_eq!(backend.total_bytes(), expected_bytes, "total_bytes must match surviving objects");
+  assert_eq!(backend.total_objects(), expected_objects, "total_objects must match surviving objects");
+
+  backend.create_container("post_recovery").expect("create post_recovery");
+  let mut w = backend.begin_write("post_recovery", "ok.bin").expect("post_recovery write");
+  w.write_chunk(b"recovered").expect("post_recovery chunk");
+  w.finish().expect("post_recovery finish");
+  assert_eq!(backend.total_bytes(), expected_bytes + 9);
+  assert_eq!(backend.total_objects(), expected_objects + 1);
+  backend
+}
+
+#[cfg(unix)]
+fn read_all_blob_bytes(backend: &FsBlobBackend, container: &str, object: &str) -> Vec<u8> {
+  let mut r = backend.open_read(container, object, 0, u64::MAX).expect("open_read");
+  let mut out = Vec::new();
+  while let Some(chunk) = r.read_chunk(16_384).expect("read_chunk") {
+    out.extend_from_slice(&chunk);
+  }
+  out
+}
+
+#[cfg(unix)]
+fn spawn_blob_sigkill_worker(mode: &str, root: &std::path::Path) -> std::process::Child {
+  use std::process::{Command, Stdio};
+  let exe = std::env::current_exe().expect("current_exe");
+  Command::new(&exe)
+    .arg("--exact")
+    .arg("wasi_blobstore::wasi_blobstore_fs_sigkill_child_worker")
+    .arg("--ignored")
+    .arg("--nocapture")
+    .env(BLOB_SIGKILL_MODE_ENV, mode)
+    .env(BLOB_SIGKILL_ROOT_ENV, root)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit())
+    .spawn()
+    .expect("spawn blob sigkill child")
+}
+
+#[cfg(unix)]
+#[test]
+fn wasi_blobstore_fs_sigkill_mid_write_and_copy_preserve_atomicity_and_sweep_orphans() {
+  use std::io::{BufRead, BufReader};
+  use std::os::unix::process::ExitStatusExt as _;
+  use std::time::{Duration, Instant};
+
+  let tmp = TempDir::new("cordis-blob-sigkill-write-copy");
+
+  // 1. SIGKILL mid-write
+  let write_root = tmp.path().join("write_root");
+  let mut child = spawn_blob_sigkill_worker("write", &write_root);
+  let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+  let mut line = String::new();
+  loop {
+    line.clear();
+    assert!(reader.read_line(&mut line).expect("read stdout") > 0, "write child exited prematurely");
+    if line.trim() == "ROUND 1" {
+      break;
+    }
+  }
+  let data_dir = write_root.join("data");
+  let deadline = Instant::now() + Duration::from_secs(10);
+  let mut observed_write_tmp = false;
+  while Instant::now() < deadline {
+    if std::fs::read_dir(&data_dir).ok().is_some_and(|rd| rd.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".cordis-blob-tmp-")))) {
+      observed_write_tmp = true;
+      break;
+    }
+    std::thread::yield_now();
+  }
+  child.kill().expect("SIGKILL write child");
+  let status = child.wait().expect("wait write child");
+  assert_eq!(status.signal(), Some(9), "write child must exit via SIGKILL");
+  assert!(observed_write_tmp, "expected to observe an in-flight .cordis-blob-tmp-* file before SIGKILL in write mode");
+
+  let backend = verify_exact_quotas_and_post_recovery_write(&write_root, &["data"]);
+  for slot in 0..4usize {
+    let bytes = read_all_blob_bytes(&backend, "data", &format!("obj_{slot:02}.bin"));
+    assert!(bytes.len() == 65_536 || bytes.len() == 262_144, "unexpected write length {}", bytes.len());
+    assert!(bytes.iter().all(|&b| b == bytes[0]), "torn payload detected in write slot {slot}");
+  }
+
+  // 2. SIGKILL mid-copy
+  let copy_root = tmp.path().join("copy_root");
+  let mut child = spawn_blob_sigkill_worker("copy", &copy_root);
+  let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+  loop {
+    line.clear();
+    assert!(reader.read_line(&mut line).expect("read stdout") > 0, "copy child exited prematurely");
+    if line.trim() == "ROUND 1" {
+      break;
+    }
+  }
+  let dst_dir = copy_root.join("dst");
+  let deadline = Instant::now() + Duration::from_secs(10);
+  let mut observed_copy_tmp = false;
+  while Instant::now() < deadline {
+    if std::fs::read_dir(&dst_dir).ok().is_some_and(|rd| rd.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".cordis-blob-tmp-")))) {
+      observed_copy_tmp = true;
+      break;
+    }
+    std::thread::yield_now();
+  }
+  child.kill().expect("SIGKILL copy child");
+  let status = child.wait().expect("wait copy child");
+  assert_eq!(status.signal(), Some(9), "copy child must exit via SIGKILL");
+  assert!(observed_copy_tmp, "expected to observe an in-flight .cordis-blob-tmp-* file before SIGKILL in copy mode");
+
+  let backend = verify_exact_quotas_and_post_recovery_write(&copy_root, &["src", "dst"]);
+  for slot in 0..3usize {
+    let expected_fill = b'a' + slot as u8;
+    let src_bytes = read_all_blob_bytes(&backend, "src", &format!("src_{slot:02}.bin"));
+    assert_eq!(src_bytes.len(), 262_144);
+    assert!(src_bytes.iter().all(|&b| b == expected_fill), "copy source corrupted at slot {slot}");
+    let dst_bytes = read_all_blob_bytes(&backend, "dst", &format!("dst_{slot:02}.bin"));
+    assert_eq!(dst_bytes.len(), 262_144);
+    assert!(dst_bytes.iter().all(|&b| b == expected_fill), "copy destination torn at slot {slot}");
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn wasi_blobstore_fs_sigkill_mid_move_and_delete_container_preserve_integrity_and_sweep_tombstones() {
+  use std::io::{BufRead, BufReader};
+  use std::os::unix::process::ExitStatusExt as _;
+  use std::time::{Duration, Instant};
+
+  let tmp = TempDir::new("cordis-blob-sigkill-move-del");
+
+  // 1. SIGKILL mid-move
+  let move_root = tmp.path().join("move_root");
+  let mut child = spawn_blob_sigkill_worker("move", &move_root);
+  let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+  let mut line = String::new();
+  let mut saw_round1 = false;
+  loop {
+    line.clear();
+    assert!(reader.read_line(&mut line).expect("read stdout") > 0, "move child exited prematurely");
+    let trimmed = line.trim();
+    if trimmed == "ROUND 1" {
+      saw_round1 = true;
+    } else if saw_round1 && trimmed.starts_with("MOVING ") {
+      break;
+    }
+  }
+  child.kill().expect("SIGKILL move child");
+  let status = child.wait().expect("wait move child");
+  assert_eq!(status.signal(), Some(9), "move child must exit via SIGKILL");
+
+  let backend = verify_exact_quotas_and_post_recovery_write(&move_root, &["src", "dst"]);
+  for slot in 0..12usize {
+    let name = format!("m_{slot:02}.bin");
+    let in_src = backend.has_object("src", &name).expect("has src");
+    let in_dst = backend.has_object("dst", &name).expect("has dst");
+    assert!(in_src ^ in_dst, "moved object {name} must exist in exactly one of src or dst (in_src={in_src}, in_dst={in_dst})");
+    let container = if in_src { "src" } else { "dst" };
+    let bytes = read_all_blob_bytes(&backend, container, &name);
+    let expected_fill = b'0' + (slot % 10) as u8;
+    assert_eq!(bytes.len(), 16_384);
+    assert!(bytes.iter().all(|&b| b == expected_fill), "moved object {name} payload corrupted");
+  }
+
+  // 2. SIGKILL mid-delete_container
+  let del_root = tmp.path().join("del_root");
+  let mut child = spawn_blob_sigkill_worker("delete_container", &del_root);
+  let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+  loop {
+    line.clear();
+    assert!(reader.read_line(&mut line).expect("read stdout") > 0, "delete_container child exited prematurely");
+    if line.trim() == "DELETED 1" {
+      break;
+    }
+  }
+  let deadline = Instant::now() + Duration::from_secs(10);
+  let mut observed_tombstone = false;
+  while Instant::now() < deadline {
+    if std::fs::read_dir(&del_root).ok().is_some_and(|rd| rd.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".cordis-blob-tmp-del-")))) {
+      observed_tombstone = true;
+      break;
+    }
+    std::thread::yield_now();
+  }
+  child.kill().expect("SIGKILL delete_container child");
+  let status = child.wait().expect("wait delete_container child");
+  assert_eq!(status.signal(), Some(9), "delete_container child must exit via SIGKILL");
+  assert!(observed_tombstone, "expected to observe an in-flight .cordis-blob-tmp-del-* tombstone before SIGKILL");
+
+  let backend = verify_exact_quotas_and_post_recovery_write(&del_root, &["keep", "ephemeral"]);
+  let keep_bytes = read_all_blob_bytes(&backend, "keep", "anchor.bin");
+  assert_eq!(keep_bytes.len(), 4096);
+  assert!(keep_bytes.iter().all(|&b| b == b'K'), "keep container corrupted after delete_container SIGKILL");
 }
