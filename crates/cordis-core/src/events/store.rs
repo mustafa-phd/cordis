@@ -430,9 +430,6 @@ impl HookSnap {
   }
   #[inline(always)]
   fn with_wild_cache<R>(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool, f: impl FnOnce(Option<&WildSnapCache>) -> R) -> R {
-    if !wildcards.has_any_for(sync_only) {
-      return f(None);
-    }
     let (mode, ep) = (usize::from(!sync_only), wildcards.epoch_for(sync_only));
     if self.cold.clean_ep[mode].load(Ordering::Acquire) == ep {
       return f(None);
