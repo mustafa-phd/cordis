@@ -6,7 +6,7 @@ use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_wi
 use crate::error::{ErrorSlot, IntegrityError, bounded_seq_seed, bounded_str_seed, check_bounded_str, check_digest, check_limit, de_bounded_str, map_encode_bounded_err, ser_err, slot_check};
 use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash_postcard};
 use crate::merkle::{MAX_MERKLE_PROOF_LEN, MerkleConsistencyProof, MerkleFrontier, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_leaf_hash, merkle_node_hash};
-use crate::tile::{LedgerTileStore, MerkleTileStore, ProofTileCache, build_consistency_subproof_with, build_inclusion_path_with, tile_merkle_root};
+use crate::tile::{HashTileIndex, LedgerTileStore, MerkleTileStore, ProofTileCache, build_consistency_subproof_with, build_inclusion_path_with, tile_merkle_root};
 #[cfg(feature = "c2sp")]
 pub use crate::witness::*;
 use serde::{Deserialize, Serialize, de};
@@ -84,11 +84,12 @@ struct LedgerEntriesSeed<'a> {
   evicted_count: u64,
   anchor_prev_hash: Blake3Hash,
   frontier: MerkleFrontier,
+  hash_index: HashTileIndex,
   verify: bool,
   err: Option<&'a ErrorSlot>,
 }
 impl<'de> de::Visitor<'de> for LedgerEntriesSeed<'_> {
-  type Value = (VecDeque<LedgerEntry>, MerkleFrontier);
+  type Value = (VecDeque<LedgerEntry>, MerkleFrontier, HashTileIndex);
   fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "a sequence of at most {} ledger entries", self.limits.max_entries)
   }
@@ -119,19 +120,23 @@ impl<'de> de::Visitor<'de> for LedgerEntriesSeed<'_> {
         slot_check(self.err, check_entry((index, expected_seq, prev), entry.seq, entry.prev_hash, entry.payload_hash, &entry.kind, entry.entry_hash))?;
         prev = entry.entry_hash;
       }
-      if self.evicted_count.checked_add((index + 1) as u64).is_some() {
-        self.frontier.push_leaf_hash(merkle_leaf_hash(&entry.entry_hash));
+      if self.evicted_count.checked_add((index + 1) as u64).is_some()
+        && let Some(entry_seq) = self.evicted_count.checked_add(index as u64)
+      {
+        let leaf_hash = merkle_leaf_hash(&entry.entry_hash);
+        self.frontier.push_leaf_hash(leaf_hash);
+        self.hash_index.push_leaf_hash(entry_seq, leaf_hash);
       }
       entries.push_back(entry);
     }
     if self.verify {
       slot_check(self.err, check_anchor(self.evicted_count, self.anchor_prev_hash, entries.len()))?;
     }
-    Ok((entries, self.frontier))
+    Ok((entries, self.frontier, self.hash_index))
   }
 }
 impl<'de> de::DeserializeSeed<'de> for LedgerEntriesSeed<'_> {
-  type Value = (VecDeque<LedgerEntry>, MerkleFrontier);
+  type Value = (VecDeque<LedgerEntry>, MerkleFrontier, HashTileIndex);
   fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
     d.deserialize_seq(self)
   }
@@ -158,9 +163,9 @@ impl_seq_seed!(
     let evicted_peaks = seq.next_element_seed(peaks_seed)?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
     let evicted_frontier = slot_check(s.err, MerkleFrontier::from_parts(evicted_count, evicted_peaks))?;
     let limits = LedgerLimits { max_entries: s.limits.max_entries.max(1), ..s.limits };
-    let entries_seed = LedgerEntriesSeed { limits, evicted_count, anchor_prev_hash, frontier: evicted_frontier.clone(), verify: s.verify, err: s.err };
-    let (entries, frontier) = seq.next_element_seed(entries_seed)?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
-    Ok(IntegrityLedger { entries, limits, evicted_count, anchor_prev_hash, frontier, evicted_frontier, tiles: LedgerTileStore::default(), verified: AtomicBool::new(s.verify) })
+    let entries_seed = LedgerEntriesSeed { limits, evicted_count, anchor_prev_hash, frontier: evicted_frontier.clone(), hash_index: HashTileIndex::with_evicted_count(evicted_count), verify: s.verify, err: s.err };
+    let (entries, frontier, hash_index) = seq.next_element_seed(entries_seed)?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
+    Ok(IntegrityLedger { entries, limits, evicted_count, anchor_prev_hash, frontier, evicted_frontier, tiles: LedgerTileStore::hash_index(hash_index), verified: AtomicBool::new(s.verify) })
   }
 );
 pub struct IntegrityLedger {
@@ -380,6 +385,9 @@ impl IntegrityLedger {
       self.entries.push_back(entry);
       self.frontier.push_leaf_hash(leaf_hash);
     }
+    if evict_count > 0 {
+      self.tiles.prune_before(self.evicted_count);
+    }
     Ok(count)
   }
   fn try_push_entry(&mut self, kind: String, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
@@ -395,6 +403,7 @@ impl IntegrityLedger {
       (self.evicted_frontier.len() == self.evicted_count).then(|| self.evicted_frontier.push(&evicted.entry_hash));
       self.evicted_count += 1;
       self.anchor_prev_hash = evicted.entry_hash;
+      self.tiles.prune_before(self.evicted_count);
     }
     let idx = self.entries.len();
     self.entries.push_back(entry);
@@ -449,8 +458,8 @@ impl IntegrityLedger {
     let tree_size = self.total_count();
     (seq < tree_size).then_some(()).ok_or(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: tree_size, actual: seq })?;
     let evicted_err = || IntegrityError::SequenceMismatch { index: 0, expected: seq, actual: self.evicted_count };
-    (self.evicted_frontier.len() == self.evicted_count && (seq >= self.evicted_count || self.tiles.has_leaf(tree_size, seq)?)).then_some(()).ok_or_else(evicted_err)?;
     let (mut hashes, mut cache): (Vec<Blake3Hash>, ProofTileCache) = (Vec::new(), Default::default());
+    (self.evicted_frontier.len() == self.evicted_count && (seq >= self.evicted_count || self.tiles.has_leaf(tree_size, seq, &mut cache)?)).then_some(()).ok_or_else(evicted_err)?;
     build_inclusion_path_with(seq, 0, tree_size, &mut hashes, &mut |lo, hi| self.subtree_hash(lo, hi, &mut cache))?.ok_or_else(evicted_err)?;
     Ok(MerkleInclusionProof { leaf_index: seq, tree_size, hashes })
   }

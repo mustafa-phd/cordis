@@ -87,16 +87,16 @@ impl PosixTileStore {
     let disk_gen = opened.as_deref().and_then(read_lock_gen_opt);
     Ok(DiskGenRead { disk_gen, new_reader: opened, unlinked: false })
   }
-  fn read_active_tile<K: Eq + Hash, V>(
+  fn read_active_tile<K: Eq + Hash, V: Clone>(
     &self, width: usize, select: impl Fn(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K, pdir_fn: impl FnOnce() -> Result<PathBuf, IntegrityError>,
-  ) -> Result<Option<ActiveSlice<V>>, IntegrityError> {
+  ) -> Result<Option<Vec<V>>, IntegrityError> {
     if width >= TILE_WIDTH {
       return Ok(None);
     }
-    let (items, wal_file, wal_len, local_gen, lock_reader) = {
+    let (wal_file, wal_len, local_gen, lock_reader) = {
       let index = self.active.read().unwrap_or_else(PoisonError::into_inner);
       let Some(t) = select(&index).get(key).filter(|t| t.items.len() >= width) else { return Ok(None) };
-      (Arc::clone(&t.items), t.wal_file.clone(), t.wal_len, index.local_gen, index.lock_reader.clone())
+      (t.wal_file.clone(), t.wal_len, index.local_gen, index.lock_reader.clone())
     };
     let DiskGenRead { disk_gen, new_reader, unlinked } = self.read_disk_gen_cached(lock_reader.as_deref())?;
     if unlinked || disk_gen != Some(local_gen) {
@@ -122,18 +122,21 @@ impl PosixTileStore {
       }
     }
     if let Some(ref f) = wal_file {
-      return Ok(wal_file_matches_len(f, wal_len).then_some((items, width)));
-    }
-    let pdir = pdir_fn()?;
-    let disk_wal_len = self.root.with_dir(&pdir, false, |d| Ok(d.symlink_metadata(Path::new(WAL_FILE_NAME)).ok().filter(cap_std::fs::Metadata::is_file).map(|m| m.len())))?.flatten();
-    if disk_wal_len != Some(wal_len) {
-      return Ok(None);
+      if !wal_file_matches_len(f, wal_len) {
+        return Ok(None);
+      }
+    } else {
+      let pdir = pdir_fn()?;
+      let disk_wal_len = self.root.with_dir(&pdir, false, |d| Ok(d.symlink_metadata(Path::new(WAL_FILE_NAME)).ok().filter(cap_std::fs::Metadata::is_file).map(|m| m.len())))?.flatten();
+      if disk_wal_len != Some(wal_len) {
+        return Ok(None);
+      }
     }
     let index = self.active.read().unwrap_or_else(PoisonError::into_inner);
     if index.local_gen != local_gen {
       return Ok(None);
     }
-    Ok(select(&index).get(key).filter(|t| t.wal_len == wal_len && t.items.len() >= width).map(|t| (Arc::clone(&t.items), width)))
+    Ok(select(&index).get(key).filter(|t| t.wal_len == wal_len && t.items.len() >= width).map(|t| t.items[..width].to_vec()))
   }
   fn read_tile_file_with<V>(&self, rel: &Path, expected: usize, truncate_to: usize, codec: &TileCodec<V>) -> Result<Option<Vec<V>>, IntegrityError> {
     let Some(bytes) = self.root.read_file(rel, (codec.max_tile_bytes)(expected), codec.limit_kind)? else { return Ok(None) };
@@ -146,8 +149,8 @@ impl PosixTileStore {
   fn read_tile_or_active<K: Eq + Hash, V: Clone + DeserializeOwned>(
     &self, width: usize, select: impl Fn(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K, full_rel_fn: impl Fn() -> Result<PathBuf, IntegrityError>, codec: &TileCodec<V>,
   ) -> Result<Option<Vec<V>>, IntegrityError> {
-    if let Some((cached, len)) = self.read_active_tile(width, select, key, || full_rel_fn().map(partial_rel_dir_for))? {
-      return Ok(Some(cached[..len].to_vec()));
+    if let Some(items) = self.read_active_tile(width, select, key, || full_rel_fn().map(partial_rel_dir_for))? {
+      return Ok(Some(items));
     }
     let full_rel = full_rel_fn()?;
     let pdir = partial_rel_dir_for(full_rel.clone());
@@ -192,7 +195,7 @@ impl MerkleTileStore for PosixTileStore {
       .into_iter()
       .map(|(index, entries, _)| {
         let pre_encoded_full = (entries.len() == TILE_WIDTH).then(|| encode_data_tile(entries).map(Cow::Owned)).transpose()?;
-        self.prepare_data_tile(index, entries, pre_encoded_full, None, None)
+        self.prepare_data_tile(index, entries, pre_encoded_full, None, None, None)
       })
       .collect::<Result<Vec<_>, _>>()?;
     self.commit_tiles(incoming_data, incoming_hashes)
@@ -210,7 +213,7 @@ impl MerkleTileStore for PosixTileStore {
           check_data_tile_limits(d.entries)?;
           (d.entries.len() == TILE_WIDTH).then(|| encode_data_tile(d.entries).map(Cow::Owned)).transpose()?
         };
-        self.prepare_data_tile(d.index, d.entries, pre_encoded_full, Some(d.prior_width), d.prefix_digest)
+        self.prepare_data_tile(d.index, d.entries, pre_encoded_full, d.encoded_tile.and(d.encoded_entry), Some(d.prior_width), d.prefix_digest)
       })
       .transpose()?
       .into_iter()

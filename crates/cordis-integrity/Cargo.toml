@@ -50,5 +50,11 @@ harness = false
 test = false
 required-features = ["pqc"]
 
+[[bench]]
+name = "merkle_and_wal_perf"
+harness = false
+test = false
+required-features = ["ledger"]
+
 [lints]
 workspace = true

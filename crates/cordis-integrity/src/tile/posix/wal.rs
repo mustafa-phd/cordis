@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::codec::{encode_postcard_append_bounded, varint_u64_len, write_varint_u64};
 use crate::hash::blake3_hash;
 use crate::posix::PosixRoot;
 use serde::Serialize;
@@ -29,15 +30,32 @@ struct WalRecordRef<'a, T> {
   items: &'a [T],
 }
 
+fn finish_wal_frame(mut frame: Vec<u8>) -> Vec<u8> {
+  let payload = &frame[WAL_HEADER_LEN..];
+  let len_bytes = (payload.len() as u32).to_le_bytes();
+  let cksum = blake3_hash(payload);
+  frame[..4].copy_from_slice(&len_bytes);
+  frame[4..WAL_HEADER_LEN].copy_from_slice(&cksum.as_bytes()[..4]);
+  frame
+}
+
 pub(super) fn encode_wal_frame<T: Serialize>(start_width: u16, items: &[T], max_payload: usize, kind: &'static str) -> Result<Vec<u8>, IntegrityError> {
   let rec = WalRecordRef { start_width, items };
-  let payload = encode_postcard_bounded(&rec, max_payload).map_err(|err| map_encode_bounded_err(&rec, err, kind))?;
-  let cksum = blake3_hash(&payload);
-  let mut frame = Vec::with_capacity(WAL_HEADER_LEN + payload.len());
-  frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-  frame.extend_from_slice(&cksum.as_bytes()[..4]);
-  frame.extend_from_slice(&payload);
-  Ok(frame)
+  let mut frame = Vec::with_capacity(WAL_HEADER_LEN + 256usize.min(max_payload));
+  frame.extend_from_slice(&[0u8; WAL_HEADER_LEN]);
+  encode_postcard_append_bounded(&rec, &mut frame, max_payload).map_err(|err| map_encode_bounded_err(&rec, err, kind))?;
+  Ok(finish_wal_frame(frame))
+}
+
+pub(super) fn encode_single_wal_frame(start_width: u16, encoded_entry: &[u8], max_payload: usize, kind: &'static str) -> Result<Vec<u8>, IntegrityError> {
+  let payload_len = varint_u64_len(u64::from(start_width)) + 1 + encoded_entry.len();
+  check_limit(payload_len, max_payload, kind)?;
+  let mut frame = Vec::with_capacity(WAL_HEADER_LEN + payload_len);
+  frame.extend_from_slice(&[0u8; WAL_HEADER_LEN]);
+  write_varint_u64(&mut frame, u64::from(start_width));
+  frame.push(1);
+  frame.extend_from_slice(encoded_entry);
+  Ok(finish_wal_frame(frame))
 }
 
 pub(super) fn replay_wal<T: DeserializeOwned>(bytes: &[u8], max_rec_bytes: usize, mut validate: impl FnMut(&[T]) -> bool) -> (Vec<T>, usize) {
@@ -116,8 +134,6 @@ pub(super) fn write_lock_gen(root: &PosixRoot, lock_rel: &Path, lock_file: &mut 
   lock_file.seek(SeekFrom::Start(0)).and_then(|_| lock_file.write_all(&generation.to_le_bytes())).map_err(|e| root.rel_err(lock_rel, &e))
 }
 
-pub(super) type ActiveSlice<V> = (Arc<[V]>, usize);
-
 pub(super) struct DiskGenRead {
   pub(super) disk_gen: Option<u64>,
   pub(super) new_reader: Option<Arc<File>>,
@@ -125,7 +141,7 @@ pub(super) struct DiskGenRead {
 }
 
 pub(super) struct ActiveTile<V> {
-  pub(super) items: Arc<[V]>,
+  pub(super) items: Vec<V>,
   pub(super) wal_file: Option<Arc<File>>,
   pub(super) wal_len: u64,
   pub(super) prefix_digest: Blake3Hash,
@@ -145,6 +161,7 @@ pub(super) struct IncomingTile<'a, K, V> {
   pub(super) pdir: PathBuf,
   pub(super) wal_rel: PathBuf,
   pub(super) pre_encoded_full: Option<Cow<'a, [u8]>>,
+  pub(super) pre_encoded_entry: Option<&'a [u8]>,
   pub(super) prior_width: Option<usize>,
   pub(super) prefix_digest: Option<Blake3Hash>,
 }
@@ -247,20 +264,23 @@ pub(super) fn wal_rel_for_pdir(pdir: &Path) -> PathBuf {
   pdir.join(WAL_FILE_NAME)
 }
 
-fn apply_done_wal<K: Eq + Hash, V: Clone>(map: &mut FxHashMap<K, ActiveTile<V>>, done: DoneWal<K, V>, codec: &TileCodec<V>) {
+fn apply_done_wal<K: Eq + Hash, V>(map: &mut FxHashMap<K, ActiveTile<V>>, done: DoneWal<K, V>, codec: &TileCodec<V>) {
   if let Some(active) = map.get_mut(&done.key) {
     active.prefix_digest = (codec.fold_prefix_digest)(active.prefix_digest, &done.delta_items);
-    let mut next = Vec::with_capacity(active.items.len() + done.delta_items.len());
-    next.extend_from_slice(&active.items);
-    next.extend(done.delta_items);
-    active.items = Arc::from(next);
+    active.items.extend(done.delta_items);
     active.wal_file = done.wal_file;
     active.wal_len = done.wal_len;
   } else {
-    let mut items = done.base_items.unwrap_or_default();
+    let mut items = match done.base_items {
+      Some(mut base) => {
+        base.reserve(TILE_WIDTH.saturating_sub(base.len()));
+        base
+      }
+      None => Vec::with_capacity(TILE_WIDTH),
+    };
     items.extend(done.delta_items);
     let prefix_digest = (codec.fold_prefix_digest)(Blake3Hash::ZERO, &items);
-    map.insert(done.key, ActiveTile { items: Arc::from(items), wal_file: done.wal_file, wal_len: done.wal_len, prefix_digest });
+    map.insert(done.key, ActiveTile { items, wal_file: done.wal_file, wal_len: done.wal_len, prefix_digest });
   }
 }
 

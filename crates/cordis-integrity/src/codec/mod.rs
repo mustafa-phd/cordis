@@ -126,6 +126,19 @@ pub fn encode_postcard_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut 
   res
 }
 
+#[cfg(all(feature = "ledger", not(target_arch = "wasm32")))]
+pub(crate) fn encode_postcard_append_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, max_payload: usize) -> Result<(), PostcardDecodeError> {
+  let base_len = buf.len();
+  let limit = base_len.saturating_add(max_payload);
+  let mut overflow = None;
+  let res = postcard::serialize_with_flavor(value, BoundedVecFlavor { buf, limit, overflow_size: &mut overflow })
+    .map_err(|err| map_bounded_ser_err(err, overflow.map(|n| n.saturating_sub(base_len)), max_payload));
+  if res.is_err() {
+    buf.truncate(base_len);
+  }
+  res
+}
+
 /// Encodes `value` directly after a 4-byte big-endian payload length prefix in `buf`,
 /// writing the frame in a single pass with zero buffer shifting.
 #[inline]
