@@ -6,7 +6,7 @@ use std::sync::{
 
 #[cfg(feature = "json")]
 use cordis_logger::TimestampFormat;
-use cordis_logger::{BackpressureMode, Exporter, ExporterConfig, LogValue, LoggerLevel, LoggerService, Message, OutputFormat, WriterExporter};
+use cordis_logger::{BackpressureMode, ConsoleExporter, Exporter, ExporterConfig, JsonFormatOptions, LogValue, LoggerLevel, LoggerService, Message, OutputFormat, WriterExporter};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::common::{GatedWriter, WriteGate};
@@ -183,4 +183,34 @@ fn writer_exporter_lossy_backpressure_and_concurrent_writes() {
   assert_eq!(mt_exp.dropped_count(), 0);
   assert_eq!(mt_buf.text().lines().count(), threads * per_thread);
   mt_exp.shutdown();
+}
+
+#[test]
+fn writer_and_console_try_with_config_validate_json_options() {
+  let dup = JsonFormatOptions::CORDIS.with_level_key("type");
+  let reserved = JsonFormatOptions::CORDIS.with_bindings_key(Some("code.file.path"));
+
+  for invalid in [dup, reserved] {
+    let expected = invalid.validate().unwrap_err();
+    let bad_json_cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(invalid);
+
+    assert_eq!(WriterExporter::try_with_config(SharedBuf::default(), bad_json_cfg.clone()).err(), Some(expected));
+    assert_eq!(ConsoleExporter::try_with_config(bad_json_cfg.clone()).err(), Some(expected));
+    assert!(std::panic::catch_unwind(|| WriterExporter::with_config(SharedBuf::default(), bad_json_cfg.clone())).is_err());
+    assert!(std::panic::catch_unwind(|| ConsoleExporter::with_config(bad_json_cfg)).is_err());
+
+    // Non-JSON formats must still construct cleanly even with invalid JsonFormatOptions.
+    for fmt in [OutputFormat::Pretty, OutputFormat::Postcard] {
+      let ok_cfg = ExporterConfig::new().with_format(fmt).with_json_options(invalid);
+      let w = WriterExporter::try_with_config(SharedBuf::default(), ok_cfg.clone()).expect("non-JSON WriterExporter should succeed");
+      w.shutdown();
+      let c = ConsoleExporter::try_with_config(ok_cfg).expect("non-JSON ConsoleExporter should succeed");
+      c.shutdown();
+    }
+  }
+
+  let valid_buf = SharedBuf::default();
+  let valid_writer =
+    WriterExporter::try_with_config(valid_buf, ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::GCP)).expect("valid JSON WriterExporter should succeed");
+  valid_writer.shutdown();
 }
