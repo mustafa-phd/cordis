@@ -43,9 +43,6 @@ impl<B: AsRef<[u8]>, S: futures_util::Stream<Item = Res<B>> + Unpin> futures_uti
           return match this.rem.checked_sub(c.as_ref().len() as u64) {
             Some(next_rem) => {
               this.rem = next_rem;
-              if next_rem == 0 {
-                this.stream = None;
-              }
               Poll::Ready(Some(Ok(c)))
             }
             None => {

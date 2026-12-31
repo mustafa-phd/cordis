@@ -5477,3 +5477,64 @@ fn acl_matcher_o1_many_same_length_hosts_and_edge_cases() {
   assert!(!mixed.allows_host("other.example.com"));
   assert!(!mixed.allows_host(""));
 }
+
+#[cfg(feature = "cors")]
+#[tokio::test]
+async fn cors_rejects_invalid_allowed_headers_and_preserves_empty_allowlist() {
+  let (ctx, _srv) = in_mem(no_comp_cfg());
+  for bad in ["X-Bad\r\nX-Injected: 1", "X-Bad\nVal", "X-Bad\rVal", "X-Bad\0Val", "X-Bad\tVal", "X-Bad\x7fVal", "X-Bad\u{00e9}"] {
+    let cfg = CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), allowed_headers: Some(vec!["Authorization".into(), bad.into()]), ..CorsConfig::default() };
+    assert_internal_err(cors::register(&ctx, cfg.clone()), "allowed_headers");
+    assert_internal_err(cors::register_with_origin(&ctx, cfg, |_, _| true), "allowed_headers");
+  }
+  dispose(&ctx).await;
+
+  // Explicit empty allowlist Some(vec![]) must not reflect Access-Control-Request-Headers
+  let (ctx_empty, srv_empty) = in_mem(no_comp_cfg());
+  cors::register(&ctx_empty, CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), allowed_headers: Some(vec![]), ..CorsConfig::default() }).unwrap();
+  ok_route(&srv_empty, &ctx_empty, "/api");
+  let (st, h, _) =
+    inject_req(&srv_empty, "OPTIONS", "/api", &[("origin", "https://app.example"), ("access-control-request-method", "POST"), ("access-control-request-headers", "x-client-secret")], b"").await;
+  assert_eq!((st, h.get("access-control-allow-headers")), (204, Some("")));
+  assert!(!h.get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("access-control-request-headers")));
+  dispose(&ctx_empty).await;
+
+  // None still reflects valid Access-Control-Request-Headers
+  let (ctx_none, srv_none) = in_mem(no_comp_cfg());
+  cors::register(&ctx_none, CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), allowed_headers: None, ..CorsConfig::default() }).unwrap();
+  ok_route(&srv_none, &ctx_none, "/api");
+  let (st, h, _) =
+    inject_req(&srv_none, "OPTIONS", "/api", &[("origin", "https://app.example"), ("access-control-request-method", "POST"), ("access-control-request-headers", "x-client-header")], b"").await;
+  assert_eq!((st, h.get("access-control-allow-headers")), (204, Some("x-client-header")));
+  assert!(h.get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("access-control-request-headers")));
+  dispose(&ctx_none).await;
+
+  // Valid Some(...) enforces explicit allowlist
+  let (ctx_ok, srv_ok) = in_mem(no_comp_cfg());
+  cors::register(
+    &ctx_ok,
+    CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), allowed_headers: Some(vec!["Authorization".into(), "Content-Type".into()]), ..CorsConfig::default() },
+  )
+  .unwrap();
+  ok_route(&srv_ok, &ctx_ok, "/api");
+  let (st, h, _) =
+    inject_req(&srv_ok, "OPTIONS", "/api", &[("origin", "https://app.example"), ("access-control-request-method", "POST"), ("access-control-request-headers", "x-client-header")], b"").await;
+  assert_eq!((st, h.get("access-control-allow-headers")), (204, Some("Authorization, Content-Type")));
+  assert!(!h.get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("access-control-request-headers")));
+  dispose(&ctx_ok).await;
+}
+
+#[cfg(feature = "static-files")]
+#[tokio::test]
+async fn static_directory_redirect_omits_empty_query_string() {
+  use crate::common::{TempDir, mount_static_no_comp, write_files};
+  let dir = TempDir::new("static-dir-redirect-query");
+  write_files(dir.path(), &[("sub/index.html", b"<h1>sub</h1>")]);
+  let (ctx, server, _mount) = mount_static_no_comp(dir.path(), Arc::new(cordis_fs::LocalFs::new()), |_| {}).await;
+
+  for (req_url, expected_loc) in [("/sub?", "/sub/"), ("/sub", "/sub/"), ("/sub?a=1&b=2", "/sub/?a=1&b=2"), ("/sub?a=1?2", "/sub/?a=1?2")] {
+    let r = send_get(&server, req_url).await;
+    assert_eq!((r.status, r.header("location").as_deref()), (301, Some(expected_loc)), "req_url={req_url}");
+  }
+  dispose(&ctx).await;
+}
