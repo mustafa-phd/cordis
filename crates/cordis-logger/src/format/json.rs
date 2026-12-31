@@ -215,39 +215,24 @@ impl Serialize for JsonEnvelope<'_> {
         .bindings
         .try_for_each_entry(|k, v| if self.is_active_envelope_key(k) { check_val_depth(v).map_err(|e| S::Error::custom(enc_err_msg(e, 0))) } else { map.serialize_entry(k, &JsonLogValue(v, 0)) })?,
     }
-    if let Some(v) = self.span_name {
-      map.serialize_entry("span_name", v)?;
+    #[inline(always)]
+    fn ser_opt<M: serde::ser::SerializeMap, V: Serialize>(map: &mut M, key: &str, val: Option<V>) -> Result<(), M::Error> {
+      if let Some(v) = val {
+        map.serialize_entry(key, &v)?;
+      }
+      Ok(())
     }
-    if let Some(v) = self.spans {
-      map.serialize_entry("spans", v)?;
-    }
-    if let Some(v) = self.trace_id {
-      map.serialize_entry("trace_id", v)?;
-    }
-    if let Some(v) = self.span_id {
-      map.serialize_entry("span_id", v)?;
-    }
-    if let Some(v) = self.parent_span_id {
-      map.serialize_entry("parent_span_id", v)?;
-    }
-    if let Some(v) = self.trace_flags {
-      map.serialize_entry("trace_flags", &v)?;
-    }
-    if let Some(v) = self.tracestate {
-      map.serialize_entry("tracestate", v)?;
-    }
-    if let Some(v) = self.code_file_path {
-      map.serialize_entry("code.file.path", v)?;
-    }
-    if let Some(v) = self.code_line_number {
-      map.serialize_entry("code.line.number", &v)?;
-    }
-    if let Some(v) = self.thread_id {
-      map.serialize_entry("thread.id", &v)?;
-    }
-    if let Some(v) = self.thread_name {
-      map.serialize_entry("thread.name", v)?;
-    }
+    ser_opt(&mut map, "span_name", self.span_name)?;
+    ser_opt(&mut map, "spans", self.spans)?;
+    ser_opt(&mut map, "trace_id", self.trace_id)?;
+    ser_opt(&mut map, "span_id", self.span_id)?;
+    ser_opt(&mut map, "parent_span_id", self.parent_span_id)?;
+    ser_opt(&mut map, "trace_flags", self.trace_flags)?;
+    ser_opt(&mut map, "tracestate", self.tracestate)?;
+    ser_opt(&mut map, "code.file.path", self.code_file_path)?;
+    ser_opt(&mut map, "code.line.number", self.code_line_number)?;
+    ser_opt(&mut map, "thread.id", self.thread_id)?;
+    ser_opt(&mut map, "thread.name", self.thread_name)?;
     map.end()
   }
 }

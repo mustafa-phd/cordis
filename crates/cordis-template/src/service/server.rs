@@ -67,25 +67,50 @@ async fn maybe_collect_head(
 ) -> Result<Vec<Html>, ServerError> {
   run_ssr_until(deadline, opts.error_mode, abort, collect_head_nodes(req.path(), head, page_title, opts, None)).await
 }
-struct AbortOnDrop(AbortController, bool, Option<tokio::task::JoinHandle<()>>);
-impl Drop for AbortOnDrop {
-  fn drop(&mut self) {
-    if let Some(h) = self.2.take() {
-      h.abort();
+#[derive(Clone)]
+enum CancelAction {
+  Abort(AbortController),
+  Flag(Arc<AtomicBool>),
+}
+impl CancelAction {
+  fn trigger(&self) {
+    match self {
+      Self::Abort(c) => c.abort(),
+      Self::Flag(f) => f.store(true, Ordering::Release),
     }
-    self.1.then(|| self.0.abort());
   }
 }
-struct CancelOnDrop(Arc<AtomicBool>, bool, Option<tokio::task::JoinHandle<()>>);
+struct CancelOnDrop {
+  action: CancelAction,
+  armed: bool,
+  bridge: Option<tokio::task::JoinHandle<()>>,
+}
+impl CancelOnDrop {
+  fn new(action: CancelAction, caller_abort: Option<AbortSignal>) -> Self {
+    let bridge = caller_abort.map(|sig| {
+      let action = action.clone();
+      tokio::spawn(async move {
+        sig.cancelled().await;
+        action.trigger();
+      })
+    });
+    Self { action, armed: true, bridge }
+  }
+  fn disarm(&mut self) {
+    self.armed = false;
+  }
+}
 impl Drop for CancelOnDrop {
   fn drop(&mut self) {
-    if let Some(h) = self.2.take() {
+    if let Some(h) = self.bridge.take() {
       h.abort();
     }
-    self.1.then(|| self.0.store(true, Ordering::Release));
+    if self.armed {
+      self.action.trigger();
+    }
   }
 }
-struct GuardedTemplateStream(TemplateStream, AbortOnDrop);
+struct GuardedTemplateStream(TemplateStream, CancelOnDrop);
 impl Stream for GuardedTemplateStream {
   type Item = Result<NativeBytes, ServerError>;
   fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -93,7 +118,7 @@ impl Stream for GuardedTemplateStream {
     Pin::new(&mut this.0).poll_next(cx).map(|opt| match opt {
       Some(Ok(chunk)) => Some(Ok(NativeBytes::from(chunk.into_bytes()))),
       Some(Err(err)) => Some(Err(ServerError::internal(err.redacted_message()))),
-      None => (this.1.1 = false, None).1,
+      None => (this.1.disarm(), None).1,
     })
   }
 }
@@ -131,14 +156,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
             check_render_ready(None, Some(&t.cfg.render_options)).map_err(map_tpl_err)?;
           }
           let cancel = Arc::new(AtomicBool::new(false));
-          let abort_bridge = t.cfg.render_options.abort_signal.clone().map(|sig| {
-            let cancel_sig = Arc::clone(&cancel);
-            tokio::spawn(async move {
-              sig.cancelled().await;
-              cancel_sig.store(true, Ordering::Release);
-            })
-          });
-          let mut guard = CancelOnDrop(Arc::clone(&cancel), true, abort_bridge);
+          let mut guard = CancelOnDrop::new(CancelAction::Flag(Arc::clone(&cancel)), t.cfg.render_options.abort_signal.clone());
           let deadline = t.render_timeout().and_then(|d| Instant::now().checked_add(d));
           let (svc, res_bg, cancel_bg) = (t.clone(), Arc::clone(&resolved), Arc::clone(&cancel));
           let task = async move {
@@ -152,7 +170,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
             }
             None => task.await.map_err(map_tpl_err)?,
           };
-          guard.1 = false;
+          guard.disarm();
           drop(permit);
           finish_html_response(&res, resp.html, resp.nonce.as_deref(), t.cfg.render_options.nonce_policy, &resp.link_headers);
           return Ok(());
@@ -166,14 +184,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           opts.abort_signal = Some(abort.signal());
           check_render_ready(None, Some(&opts)).map_err(map_tpl_err)?;
         }
-        let abort_bridge = caller_abort.map(|sig| {
-          let abort_cl = abort.clone();
-          tokio::spawn(async move {
-            sig.cancelled().await;
-            abort_cl.abort();
-          })
-        });
-        let mut guard = AbortOnDrop(abort.clone(), true, abort_bridge);
+        let mut guard = CancelOnDrop::new(CancelAction::Abort(abort.clone()), caller_abort);
         (opts.abort_signal, opts.render_timeout) = (Some(abort.signal()), rem());
         if stream {
           let AsyncHooks { head, slot_resolver: resolver, slots_active, head_active } = hooks;
@@ -222,7 +233,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           }
           res.native_stream(Box::pin(GuardedTemplateStream(TemplateStream::new(prepared.into_stream(), None, Some(slot_cancelled)).with_permit(permit), guard)));
         } else {
-          let (_digest, html, final_opts) = TemplateService::render_async_buffered(
+          let (_digest, html, final_opts) = TemplateService::drive_async_buffered(
             &t,
             BufferedTarget { resolved: (resolved.0.clone(), resolved.2.clone()), head_path: req.path(), props, opts },
             hooks,
@@ -232,7 +243,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           .await
           .map_err(map_tpl_err)?;
           drop(permit);
-          guard.1 = false;
+          guard.disarm();
           res.set_html_with_options(html, &final_opts);
         }
         Ok(())

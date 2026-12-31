@@ -253,21 +253,20 @@ pub(in crate::service::scheduler) fn finish_repeat_locked(
     (JobBody::After(..), Ok(_)) => false,
   };
   let draining = shard.sync.draining.load(Ordering::Acquire);
-  let disp = match ctx.disposition {
+  let evict_mask = match ctx.disposition {
     _ if draining || check_cancelled_or_disposed(&job.state, &job.ctx) => {
       draining.then(|| job.state.set_removal_reason(TimerRemovalReason::Drained));
-      let mask = if !draining && job.state.is_cancelled() { FLAG_CANCELLED | FLAG_FINISHED } else { FLAG_FINISHED };
-      return FinishRepeatOutcome { driver_gen: None, should_notify: inner.idle_notify(), evicted: inner.terminal_evict_slot(slot, shard, mask), dropped_task };
+      Some(if !draining && job.state.is_cancelled() { FLAG_CANCELLED | FLAG_FINISHED } else { FLAG_FINISHED })
     }
-    RepeatDisposition::Cancelled => {
-      return FinishRepeatOutcome { driver_gen: None, should_notify: inner.idle_notify(), evicted: inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED), dropped_task };
-    }
-    RepeatDisposition::Stop => return FinishRepeatOutcome { driver_gen: None, should_notify: inner.idle_notify(), evicted: inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), dropped_task },
-    _ if job.state.has_flag(FLAG_STOPPED) || should_stop_repeat(&job.state, shard, Some(ctx.now_ms), false) => {
-      return FinishRepeatOutcome { driver_gen: None, should_notify: inner.idle_notify(), evicted: inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), dropped_task };
-    }
-    d => d,
+    RepeatDisposition::Cancelled => Some(FLAG_CANCELLED | FLAG_FINISHED),
+    RepeatDisposition::Stop => Some(FLAG_FINISHED),
+    _ if job.state.has_flag(FLAG_STOPPED) || should_stop_repeat(&job.state, shard, Some(ctx.now_ms), false) => Some(FLAG_FINISHED),
+    _ => None,
   };
+  if let Some(mask) = evict_mask {
+    return FinishRepeatOutcome { driver_gen: None, should_notify: inner.idle_notify(), evicted: inner.terminal_evict_slot(slot, shard, mask), dropped_task };
+  }
+  let disp = ctx.disposition;
   let (has_pending_trigger, is_paused, on_heap) = (job.pending_triggers > 0, job.state.is_paused(), job.heap_index != NONE_SLOT);
   let times = (ctx.now, ctx.now_ms);
   let (mut driver_gen, mut should_notify, evicted) = match (disp, ctx.mode) {

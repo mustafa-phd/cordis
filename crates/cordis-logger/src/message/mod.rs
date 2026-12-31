@@ -533,22 +533,9 @@ pub(crate) enum PreparedBindings<'a> {
 impl Serialize for PreparedBindings<'_> {
   #[inline]
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeMap as _;
     match self {
-      Self::Single(entries) => {
-        let mut map = serializer.serialize_map(Some(entries.len()))?;
-        for (k, v) in *entries {
-          map.serialize_entry(k.as_str(), v)?;
-        }
-        map.end()
-      }
-      Self::Merged(entries) => {
-        let mut map = serializer.serialize_map(Some(entries.len()))?;
-        for &(k, v) in entries {
-          map.serialize_entry(k, v)?;
-        }
-        map.end()
-      }
+      Self::Single(entries) => serializer.collect_map(entries.iter().map(|(k, v)| (k.as_str(), v))),
+      Self::Merged(entries) => serializer.collect_map(entries.iter().copied()),
     }
   }
 }

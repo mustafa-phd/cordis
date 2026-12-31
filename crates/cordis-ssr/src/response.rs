@@ -6,7 +6,7 @@ use crate::{
 };
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use cordis_integrity::{InlineMap, blake3_hash, encode_hex_lower_stack};
+use cordis_integrity::{InlineMap, blake3_hash, encode_hex_lower};
 use serde::Deserialize;
 use std::{
   borrow::Cow,
@@ -608,13 +608,7 @@ pub fn compute_error_digest(err: &SsrError) -> String {
   let mut input = String::with_capacity(DOMAIN.len() + 64);
   input.push_str(DOMAIN);
   let _ = fmt::Write::write_fmt(&mut input, format_args!("{err}"));
-  let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *blake3_hash(input.as_bytes()).as_bytes();
-  let hex = encode_hex_lower_stack::<8, 16>(&[b0, b1, b2, b3, b4, b5, b6, b7]);
-  let mut out = String::with_capacity(16);
-  for b in hex {
-    out.push(b as char);
-  }
-  out
+  encode_hex_lower(&blake3_hash(input.as_bytes()).as_bytes()[..8])
 }
 fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> Result<Option<&str>, SsrError> {
   match (nonce, policy) {
@@ -835,20 +829,7 @@ impl RenderOptions {
     self.response.apply_and_seal(sink);
     if !sink.has_header("content-security-policy") {
       if let Some(nonce) = self.nonce.as_deref().filter(|n| is_valid_csp_nonce(n)) {
-        const PRE: &[u8] = b"script-src 'nonce-";
-        const SUF: &[u8] = b"' 'strict-dynamic'; object-src 'none'; base-uri 'none'";
-        let total = PRE.len() + nonce.len() + SUF.len();
-        let mut stack = [0u8; 160];
-        if total <= stack.len() {
-          stack[..PRE.len()].copy_from_slice(PRE);
-          stack[PRE.len()..PRE.len() + nonce.len()].copy_from_slice(nonce.as_bytes());
-          stack[PRE.len() + nonce.len()..total].copy_from_slice(SUF);
-          if let Ok(csp) = core::str::from_utf8(&stack[..total]) {
-            sink.set_header("content-security-policy", csp);
-          }
-        } else {
-          sink.set_header("content-security-policy", &format!("script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'"));
-        }
+        sink.set_header("content-security-policy", &format!("script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'"));
       } else if self.nonce_policy == NoncePolicy::PerRequest {
         sink.set_header("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'");
       }

@@ -175,37 +175,27 @@ impl TemplateWatcher {
       }
       let (keys, root_keys) = ([Some(path.as_path()), alt_raw.as_deref(), alt_canon.as_deref(), rel_path.as_deref()], [Some(raw_root.as_path()), canon_ref, prev_ref]);
       let from_keys = from_path.as_deref().zip(from_resolved.as_ref()).map(|(fp, (_, rel, ar, ac))| [Some(fp), ar.as_deref(), ac.as_deref(), rel.as_deref()]);
+      let evict_dir =
+        |prefixes: &[Option<&Path>], include_relative, check_first, non_empty| TemplateCache::apply_watch_evict(&cache, WatchEvict::Dir { prefixes, include_relative, check_first, non_empty });
+      let evict_root = || evict_dir(&root_keys, true, false, false);
+      let evict_paths = |p: &[Option<&Path>]| TemplateCache::apply_watch_evict(&cache, WatchEvict::Paths(p));
       let inv = match ev.kind {
         WatchEventKind::RemoveDir | WatchEventKind::Any | WatchEventKind::CreateDir if is_root => {
           if ev.kind == WatchEventKind::RemoveDir || evict_on_modify {
-            TemplateCache::apply_watch_evict(&cache, WatchEvict::Dir { prefixes: &root_keys, include_relative: true, check_first: false, non_empty: false })
+            evict_root()
           } else {
             Some(Vec::new())
           }
         }
-        WatchEventKind::RemoveDir => TemplateCache::apply_watch_evict(&cache, WatchEvict::Dir { prefixes: &keys, include_relative: false, check_first: false, non_empty: false }),
+        WatchEventKind::RemoveDir => evict_dir(&keys, false, false, false),
         WatchEventKind::RenameDir => {
           let mut evicted = Vec::new();
           if from_in_root && let Some(ref fkeys) = from_keys {
             let from_is_root = from_resolved.as_ref().is_some_and(|(fr, _, _, _)| *fr);
-            let evict = if from_is_root {
-              WatchEvict::Dir { prefixes: &root_keys, include_relative: true, check_first: false, non_empty: false }
-            } else {
-              WatchEvict::Dir { prefixes: fkeys, include_relative: false, check_first: false, non_empty: false }
-            };
-            if let Some(ids) = TemplateCache::apply_watch_evict(&cache, evict) {
-              evicted.extend(ids);
-            }
+            evicted.extend(if from_is_root { evict_root() } else { evict_dir(fkeys, false, false, false) }.into_iter().flatten());
           }
           if dst_in_root && evict_on_modify {
-            let evict = if is_root {
-              WatchEvict::Dir { prefixes: &root_keys, include_relative: true, check_first: false, non_empty: false }
-            } else {
-              WatchEvict::Dir { prefixes: &keys, include_relative: false, check_first: true, non_empty: false }
-            };
-            if let Some(ids) = TemplateCache::apply_watch_evict(&cache, evict) {
-              evicted.extend(ids);
-            }
+            evicted.extend(if is_root { evict_root() } else { evict_dir(&keys, false, true, false) }.into_iter().flatten());
           }
           Some(evicted)
         }
@@ -214,34 +204,25 @@ impl TemplateWatcher {
           if from_in_root
             && from_is_tpl
             && let Some(ref fkeys) = from_keys
-            && let Some(ids) = TemplateCache::apply_watch_evict(&cache, WatchEvict::Paths(fkeys))
           {
-            evicted.extend(ids);
+            evicted.extend(evict_paths(fkeys).into_iter().flatten());
           }
-          if dst_in_root
-            && is_tpl
-            && evict_on_modify
-            && let Some(ids) = TemplateCache::apply_watch_evict(&cache, WatchEvict::Paths(&keys))
-          {
-            evicted.extend(ids);
+          if dst_in_root && is_tpl && evict_on_modify {
+            evicted.extend(evict_paths(&keys).into_iter().flatten());
           }
           Some(evicted)
         }
-        WatchEventKind::Any if is_tpl => Some(if evict_on_modify {
-          TemplateCache::apply_watch_evict(&cache, WatchEvict::Dir { prefixes: &keys, include_relative: false, check_first: true, non_empty: false }).unwrap_or_default()
-        } else {
-          Vec::new()
-        }),
+        WatchEventKind::Any if is_tpl => Some(if evict_on_modify { evict_dir(&keys, false, true, false).unwrap_or_default() } else { Vec::new() }),
         WatchEventKind::Remove | WatchEventKind::Create | WatchEventKind::Modify if is_tpl => {
           if ev.kind == WatchEventKind::Remove || evict_on_modify {
-            TemplateCache::apply_watch_evict(&cache, WatchEvict::Paths(&keys))
+            evict_paths(&keys)
           } else {
             Some(Vec::new())
           }
         }
         WatchEventKind::CreateDir | WatchEventKind::Any => {
           if evict_on_modify {
-            TemplateCache::apply_watch_evict(&cache, WatchEvict::Dir { prefixes: &keys, include_relative: false, check_first: true, non_empty: ev.kind == WatchEventKind::Any })
+            evict_dir(&keys, false, true, ev.kind == WatchEventKind::Any)
           } else {
             Some(Vec::new())
           }

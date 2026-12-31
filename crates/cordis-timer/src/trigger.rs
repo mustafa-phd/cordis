@@ -300,26 +300,43 @@ impl CalendarIntervalTrigger {
     Some(ZonedAnchorCache { local_anchor_ms, anchor_tod_ms, anchor_civil, anchor_segment })
   }
 
-  #[cfg(feature = "cron-tz")]
-  fn local_ms_for_k(&self, k: i64, anchor: ZonedAnchorCache) -> Option<i128> {
+  fn step_ms(&self, k: i64, anchor_ms: i128, tod_ms: i128, civil: impl FnOnce() -> (i64, u8, u8)) -> Option<i128> {
     ret_if!(k < 0, None);
     let step = i64::from(self.step);
     match self.unit {
-      CalendarIntervalUnit::Day => Some(anchor.local_anchor_ms + i128::from(k) * i128::from(step) * i128::from(MS_PER_DAY)),
-      CalendarIntervalUnit::Week => Some(anchor.local_anchor_ms + i128::from(k) * i128::from(step) * 7 * i128::from(MS_PER_DAY)),
-      CalendarIntervalUnit::Month => {
-        let (ay, am, ad) = anchor.anchor_civil;
-        let total_months = (i64::from(am) - 1).checked_add(k.checked_mul(step)?)?;
-        let ty = ay.checked_add(total_months.div_euclid(12))?;
-        let tm = (total_months.rem_euclid(12) + 1) as u8;
-        let td = ad.min(days_in_month_leap(is_leap_year(ty), tm));
-        Some(i128::from(days_from_civil(ty, u32::from(tm), u32::from(td))) * i128::from(MS_PER_DAY) + anchor.anchor_tod_ms)
+      CalendarIntervalUnit::Day | CalendarIntervalUnit::Week => {
+        let mult = if matches!(self.unit, CalendarIntervalUnit::Week) { 7 } else { 1 };
+        Some(anchor_ms + i128::from(k) * i128::from(step) * mult * i128::from(MS_PER_DAY))
       }
-      CalendarIntervalUnit::Year => {
-        let (ay, am, ad) = anchor.anchor_civil;
-        let ty = ay.checked_add(k.checked_mul(step)?)?;
-        let td = ad.min(days_in_month_leap(is_leap_year(ty), am));
-        Some(i128::from(days_from_civil(ty, u32::from(am), u32::from(td))) * i128::from(MS_PER_DAY) + anchor.anchor_tod_ms)
+      CalendarIntervalUnit::Month | CalendarIntervalUnit::Year => {
+        let (ay, am, ad) = civil();
+        let (ty, tm) = if matches!(self.unit, CalendarIntervalUnit::Month) {
+          let total_months = (i64::from(am) - 1).checked_add(k.checked_mul(step)?)?;
+          (ay.checked_add(total_months.div_euclid(12))?, (total_months.rem_euclid(12) + 1) as u8)
+        } else {
+          (ay.checked_add(k.checked_mul(step)?)?, am)
+        };
+        let td = ad.min(days_in_month_leap(is_leap_year(ty), tm));
+        Some(i128::from(days_from_civil(ty, u32::from(tm), u32::from(td))) * i128::from(MS_PER_DAY) + tod_ms)
+      }
+    }
+  }
+
+  fn estimate_k(&self, anchor_ms: i128, anchor_civil: impl FnOnce() -> (i64, u8, u8), target_ms: i128) -> Option<i64> {
+    let step = i64::from(self.step);
+    match self.unit {
+      CalendarIntervalUnit::Day | CalendarIntervalUnit::Week => {
+        let mult = if matches!(self.unit, CalendarIntervalUnit::Week) { 7i128 } else { 1i128 };
+        let period_ms = i128::from(step) * mult * i128::from(MS_PER_DAY);
+        let diff = target_ms - anchor_ms;
+        if diff <= 0 { Some(0) } else { i64::try_from((diff - 1) / period_ms + 1).ok() }
+      }
+      CalendarIntervalUnit::Month | CalendarIntervalUnit::Year => {
+        let target_day = i64::try_from(target_ms.div_euclid(i128::from(MS_PER_DAY))).ok()?;
+        let (ty, tm, _) = civil_from_days(target_day);
+        let (ay, am, _) = anchor_civil();
+        let diff = if matches!(self.unit, CalendarIntervalUnit::Month) { ty.checked_sub(ay)?.checked_mul(12)?.checked_add(i64::from(tm) - i64::from(am))?.max(0) } else { ty.checked_sub(ay)?.max(0) };
+        Some(diff / step)
       }
     }
   }
@@ -331,28 +348,7 @@ impl CalendarIntervalTrigger {
     let target_utc_secs = target.div_euclid(1_000);
     let target_off = self.timezone.segment_at_utc_cached(target_utc_secs, &mut seg_cache).map_or_else(|| self.timezone.offset_at_utc(target_utc_secs), |seg| seg.offset_secs);
     let target_local_ms = i128::from(target) + i128::from(target_off) * 1_000;
-    let step = i64::from(self.step);
-
-    let mut k = match self.unit {
-      CalendarIntervalUnit::Day | CalendarIntervalUnit::Week => {
-        let mult = if matches!(self.unit, CalendarIntervalUnit::Week) { 7i128 } else { 1i128 };
-        let period_ms = i128::from(step) * mult * i128::from(MS_PER_DAY);
-        let diff = target_local_ms - anchor.local_anchor_ms;
-        if diff <= 0 { 0 } else { i64::try_from((diff - 1) / period_ms + 1).ok()? }
-      }
-      CalendarIntervalUnit::Month => {
-        let target_day = i64::try_from(target_local_ms.div_euclid(i128::from(MS_PER_DAY))).ok()?;
-        let (ty, tm, _) = civil_from_days(target_day);
-        let (ay, am, _) = anchor.anchor_civil;
-        let months_diff = ty.checked_sub(ay)?.checked_mul(12)?.checked_add(i64::from(tm) - i64::from(am))?.max(0);
-        months_diff / step
-      }
-      CalendarIntervalUnit::Year => {
-        let target_day = i64::try_from(target_local_ms.div_euclid(i128::from(MS_PER_DAY))).ok()?;
-        let (ty, _, _) = civil_from_days(target_day);
-        ty.checked_sub(anchor.anchor_civil.0)?.max(0) / step
-      }
-    };
+    let mut k = self.estimate_k(anchor.local_anchor_ms, || anchor.anchor_civil, target_local_ms)?;
 
     let first_at_or_after = |res: LocalResolution| -> Option<i64> {
       match res {
@@ -371,7 +367,7 @@ impl CalendarIntervalTrigger {
     };
 
     let mut resolve_k = |idx: i64| -> Option<LocalResolution> {
-      let local_ms = self.local_ms_for_k(idx, anchor)?;
+      let local_ms = self.step_ms(idx, anchor.local_anchor_ms, anchor.anchor_tod_ms, || anchor.anchor_civil)?;
       self.timezone.resolve_local_ms_cached(local_ms, self.dst_policy, &mut seg_cache)
     };
 
@@ -389,30 +385,9 @@ impl CalendarIntervalTrigger {
   }
 
   fn occurrence(&self, k: i64) -> Option<i64> {
-    ret_if!(k < 0, None);
-    let step = i64::from(self.step);
-    match self.unit {
-      CalendarIntervalUnit::Day => i64::try_from(i128::from(self.anchor_ms) + i128::from(k) * i128::from(step) * i128::from(MS_PER_DAY)).ok(),
-      CalendarIntervalUnit::Week => i64::try_from(i128::from(self.anchor_ms) + i128::from(k) * i128::from(step) * 7 * i128::from(MS_PER_DAY)).ok(),
-      CalendarIntervalUnit::Month => {
-        let anchor_day = self.anchor_ms.div_euclid(MS_PER_DAY);
-        let tod_ms = self.anchor_ms.rem_euclid(MS_PER_DAY);
-        let (ay, am, ad) = civil_from_days(anchor_day);
-        let total_months = (i64::from(am) - 1).checked_add(k.checked_mul(step)?)?;
-        let ty = ay.checked_add(total_months.div_euclid(12))?;
-        let tm = (total_months.rem_euclid(12) + 1) as u8;
-        let td = ad.min(days_in_month_leap(is_leap_year(ty), tm));
-        days_from_civil(ty, u32::from(tm), u32::from(td)).checked_mul(MS_PER_DAY)?.checked_add(tod_ms)
-      }
-      CalendarIntervalUnit::Year => {
-        let anchor_day = self.anchor_ms.div_euclid(MS_PER_DAY);
-        let tod_ms = self.anchor_ms.rem_euclid(MS_PER_DAY);
-        let (ay, am, ad) = civil_from_days(anchor_day);
-        let ty = ay.checked_add(k.checked_mul(step)?)?;
-        let td = ad.min(days_in_month_leap(is_leap_year(ty), am));
-        days_from_civil(ty, u32::from(am), u32::from(td)).checked_mul(MS_PER_DAY)?.checked_add(tod_ms)
-      }
-    }
+    let tod_ms = i128::from(self.anchor_ms.rem_euclid(MS_PER_DAY));
+    let ms = self.step_ms(k, i128::from(self.anchor_ms), tod_ms, || civil_from_days(self.anchor_ms.div_euclid(MS_PER_DAY)))?;
+    i64::try_from(ms).ok()
   }
 }
 
@@ -433,41 +408,16 @@ impl Trigger for CalendarIntervalTrigger {
       return self.next_fire_ms_zoned(target.max(self.anchor_ms));
     }
     ret_if!(target <= self.anchor_ms, Some(self.anchor_ms));
-    let step = i64::from(self.step);
-    match self.unit {
-      CalendarIntervalUnit::Day | CalendarIntervalUnit::Week => {
-        let mult = if matches!(self.unit, CalendarIntervalUnit::Week) { 7 } else { 1 };
-        let period_ms = i128::from(step) * mult * i128::from(MS_PER_DAY);
-        let diff = i128::from(target) - i128::from(self.anchor_ms);
-        let k = (diff - 1) / period_ms + 1;
-        self.occurrence(i64::try_from(k).ok()?)
+    let mut k = self.estimate_k(i128::from(self.anchor_ms), || civil_from_days(self.anchor_ms.div_euclid(MS_PER_DAY)), i128::from(target))?;
+    if matches!(self.unit, CalendarIntervalUnit::Month | CalendarIntervalUnit::Year) {
+      while k > 0 && self.occurrence(k - 1).is_some_and(|ts| ts >= target) {
+        k -= 1;
       }
-      CalendarIntervalUnit::Month => {
-        let (ay, am, _) = civil_from_days(self.anchor_ms.div_euclid(MS_PER_DAY));
-        let (ty, tm, _) = civil_from_days(target.div_euclid(MS_PER_DAY));
-        let months_diff = ty.checked_sub(ay)?.checked_mul(12)?.checked_add(i64::from(tm) - i64::from(am))?.max(0);
-        let mut k = months_diff / step;
-        while k > 0 && self.occurrence(k - 1).is_some_and(|ts| ts >= target) {
-          k -= 1;
-        }
-        while self.occurrence(k)? < target {
-          k = k.checked_add(1)?;
-        }
-        self.occurrence(k)
-      }
-      CalendarIntervalUnit::Year => {
-        let (ay, _, _) = civil_from_days(self.anchor_ms.div_euclid(MS_PER_DAY));
-        let (ty, _, _) = civil_from_days(target.div_euclid(MS_PER_DAY));
-        let mut k = ty.checked_sub(ay)?.max(0) / step;
-        while k > 0 && self.occurrence(k - 1).is_some_and(|ts| ts >= target) {
-          k -= 1;
-        }
-        while self.occurrence(k)? < target {
-          k = k.checked_add(1)?;
-        }
-        self.occurrence(k)
+      while self.occurrence(k)? < target {
+        k = k.checked_add(1)?;
       }
     }
+    self.occurrence(k)
   }
 
   #[cfg(feature = "cron-tz")]

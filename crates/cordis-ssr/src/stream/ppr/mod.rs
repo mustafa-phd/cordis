@@ -10,15 +10,12 @@ use super::{
   find_closing_tail_start_with_head,
   in_order::InOrderMode,
   limit_err, make_to, notify_prepare_err, require_script_nonce, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
-  walk::{
-    HeadShell, HeadState, Seg, TmplSink, WalkBudget, WalkMode, alloc_slot_id, emit_slot_marker, hoist_or_flatten_head, push_island_preload_to_head, push_root_attrs_to_head, segs_bytes,
-    walk_body_then_head, walk_with_sink,
-  },
+  walk::{HeadShell, HeadState, Seg, TmplSink, WalkBudget, WalkMode, alloc_slot_id, emit_slot_marker, segs_bytes, walk_body_then_head, walk_with_sink},
 };
 use crate::{
   error::SsrError,
   head::{HeadKeySet, LinkHeaderSet},
-  html::{Attrs, Html, raw},
+  html::{Html, raw},
   response::{NoncePolicy, RenderOptions, StreamingMode, validate_identifier_prefix},
 };
 use std::{
@@ -69,14 +66,11 @@ impl WalkMode for PrerenderWalk<'_> {
   fn id_prefix(&self) -> &str {
     self.id_prefix
   }
-  fn on_head<T: TmplSink>(&mut self, v: Vec<Html>, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) -> Option<Vec<Html>> {
-    hoist_or_flatten_head(self.head.as_deref_mut(), v)
+  fn head_state_mut(&mut self) -> Option<&mut HeadState> {
+    self.head.as_deref_mut()
   }
-  fn on_root_attrs<T: TmplSink>(&mut self, is_body: bool, attrs: Attrs, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {
-    push_root_attrs_to_head(self.head.as_deref_mut(), is_body, attrs);
-  }
-  fn on_island_preload<T: TmplSink>(&mut self, preload: Html, _out: &mut String, tmpl: &T, budget: &mut WalkBudget, _scanning: bool) {
-    push_island_preload_to_head(self.head.as_deref_mut(), true, preload, tmpl, budget);
+  fn hoist_island_preload(&self) -> bool {
+    true
   }
   fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
     if self.slot_depth == 0
