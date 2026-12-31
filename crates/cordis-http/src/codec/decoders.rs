@@ -470,13 +470,18 @@ impl StreamDecoder {
     Ok(())
   }
 
-  fn init_deflate(first: Option<u8>, input: &[u8], b: &mut Budget, out: &mut Vec<u8>, scratch: &mut Vec<u8>, finish: bool, inline_cap: Option<usize>) -> Result<(Self, usize, bool), HttpError> {
-    let owned = first.map(|byte| [&[byte][..], input].concat());
-    let data = owned.as_deref().unwrap_or(input);
-    let cap = data.len().saturating_mul(4).min(b.rem.unwrap_or(usize::MAX)).min(inline_cap.unwrap_or(MAX_DECOMPRESS_PREALLOC)).min(MAX_DECOMPRESS_PREALLOC);
+  #[inline]
+  fn reserve_out(out: &mut Vec<u8>, input_len: usize, b: &Budget, inline_cap: Option<usize>) {
+    let cap = input_len.saturating_mul(4).min(b.rem.unwrap_or(usize::MAX)).min(inline_cap.unwrap_or(MAX_DECOMPRESS_PREALLOC)).min(MAX_DECOMPRESS_PREALLOC);
     if out.capacity() - out.len() < cap {
       out.reserve(cap - (out.capacity() - out.len()));
     }
+  }
+
+  fn init_deflate(first: Option<u8>, input: &[u8], b: &mut Budget, out: &mut Vec<u8>, scratch: &mut Vec<u8>, finish: bool, inline_cap: Option<usize>) -> Result<(Self, usize, bool), HttpError> {
+    let owned = first.map(|byte| [&[byte][..], input].concat());
+    let data = owned.as_deref().unwrap_or(input);
+    Self::reserve_out(out, data.len(), b, inline_cap);
     let start_len = out.len();
     let mut dec = PooledCodec::acquire(&INFLATE_STREAM_POOL, |d| (d.reset(false), true).1, || Ok(flate2::Decompress::new(false)))?;
     let (consumed, ended, hit_cap) = try_zlib_or_raw(data, b, false, |zlib, bud| {
@@ -493,12 +498,6 @@ impl StreamDecoder {
   pub(super) fn push_into(&mut self, input: &[u8], b: &mut Budget, out: &mut Vec<u8>, scratch: &mut Vec<u8>, inline_cap: Option<usize>) -> Result<(usize, bool), HttpError> {
     bail_if!(input.is_empty(), Ok((0, false)));
     bail_if!(inline_cap == Some(0), Ok((0, true)));
-    let reserve_out = |out: &mut Vec<u8>| {
-      let cap = input.len().saturating_mul(4).min(b.rem.unwrap_or(usize::MAX)).min(inline_cap.unwrap_or(MAX_DECOMPRESS_PREALLOC)).min(MAX_DECOMPRESS_PREALLOC);
-      if out.capacity() - out.len() < cap {
-        out.reserve(cap - (out.capacity() - out.len()));
-      }
-    };
     match self {
       Self::DeflateInit(first) => {
         if first.is_none() && input.len() == 1 {
@@ -514,22 +513,22 @@ impl StreamDecoder {
       }
       Self::Inflate { ended: true, .. } | Self::Br { ended: true, .. } => Ok((input.len(), false)),
       Self::Br { state, ended } => {
-        reserve_out(out);
+        Self::reserve_out(out, input.len(), b, inline_cap);
         brotli_run_chunk(state, input, b, out, scratch, false, inline_cap).map(|(c, done, hit)| {
           *ended = done;
           (c, hit)
         })
       }
       Self::Gz(g) => {
-        reserve_out(out);
+        Self::reserve_out(out, input.len(), b, inline_cap);
         g.1.push_into(g.0.dec_mut()?, input, b, out, scratch, inline_cap)
       }
       Self::Zstd(p, inf, st) => {
-        reserve_out(out);
+        Self::reserve_out(out, input.len(), b, inline_cap);
         zstd_run_chunk(p.dec_mut()?, input, b, (out, scratch), inf, st, inline_cap)
       }
       Self::Inflate { dec, ended } => {
-        reserve_out(out);
+        Self::reserve_out(out, input.len(), b, inline_cap);
         inflate_into(dec.dec_mut()?, input, b, out, scratch, false, inline_cap).map(|(c, done, hit)| {
           *ended = done;
           (c, hit)

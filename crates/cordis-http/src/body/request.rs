@@ -1,13 +1,21 @@
 use super::{BoxByteStream, TrailersFuture};
 #[cfg(not(target_arch = "wasm32"))]
-use super::{BoxNativeByteStream, native_to_bytes};
+use super::{BoxNativeByteStream, bytes_to_native, native_to_bytes};
 use crate::{error::HttpError, headers::HttpHeaders, url::to_postcard_bytes};
 use bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
 use futures_util::stream::StreamExt;
 use futures_util::stream::{self, Stream};
 use serde::Serialize;
-use std::{borrow::Cow, fmt, future::Future, sync::Arc, sync::Mutex};
+use std::{borrow::Cow, fmt, future::Future, pin::Pin, sync::Arc, sync::Mutex};
+
+fn lock_take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
+  slot.lock().ok().and_then(|mut g| g.take())
+}
+
+fn single_chunk_stream<B: AsRef<[u8]> + Send + 'static>(data: B) -> Pin<Box<dyn Stream<Item = Result<B, HttpError>> + Send>> {
+  if data.as_ref().is_empty() { Box::pin(stream::empty()) } else { Box::pin(stream::once(std::future::ready(Ok(data)))) }
+}
 
 #[derive(Clone, Default)]
 pub enum RequestBody {
@@ -94,19 +102,22 @@ impl RequestBody {
     Self::Stream { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type: content_type.map(Cow::Owned), content_length: None, trailers: Some(Arc::new(Mutex::new(Some(Box::pin(trailers))))) }
   }
 
+  fn trailers_slot(&self) -> Option<&Arc<Mutex<Option<TrailersFuture>>>> {
+    match self {
+      Self::Stream { trailers, .. } => trailers.as_ref(),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeStream { trailers, .. } => trailers.as_ref(),
+      _ => None,
+    }
+  }
+
   pub fn with_trailers<F: Future<Output = Result<Option<HttpHeaders>, HttpError>> + Send + 'static>(self, trailers: F) -> Self {
     let slot = Some(Arc::new(Mutex::new(Some(Box::pin(trailers) as TrailersFuture))));
     match self {
       Self::Empty => Self::Stream { stream: Arc::new(Mutex::new(Some(Box::pin(stream::empty())))), content_type: None, content_length: None, trailers: slot },
-      Self::Bytes { data, content_type } => {
-        let s: BoxByteStream = if data.is_empty() { Box::pin(stream::empty()) } else { Box::pin(stream::once(std::future::ready(Ok(data)))) };
-        Self::Stream { stream: Arc::new(Mutex::new(Some(s))), content_type, content_length: None, trailers: slot }
-      }
+      Self::Bytes { data, content_type } => Self::Stream { stream: Arc::new(Mutex::new(Some(single_chunk_stream(data)))), content_type, content_length: None, trailers: slot },
       #[cfg(not(target_arch = "wasm32"))]
-      Self::NativeBytes { data, content_type } => {
-        let s: BoxNativeByteStream = if data.is_empty() { Box::pin(stream::empty()) } else { Box::pin(stream::once(std::future::ready(Ok(data)))) };
-        Self::NativeStream { stream: Arc::new(Mutex::new(Some(s))), content_type, content_length: None, trailers: slot }
-      }
+      Self::NativeBytes { data, content_type } => Self::NativeStream { stream: Arc::new(Mutex::new(Some(single_chunk_stream(data)))), content_type, content_length: None, trailers: slot },
       Self::Stream { stream, content_type, .. } => Self::Stream { stream, content_type, content_length: None, trailers: slot },
       #[cfg(not(target_arch = "wasm32"))]
       Self::NativeStream { stream, content_type, .. } => Self::NativeStream { stream, content_type, content_length: None, trailers: slot },
@@ -114,28 +125,18 @@ impl RequestBody {
   }
 
   pub fn has_trailers(&self) -> bool {
-    match self {
-      Self::Stream { trailers, .. } => trailers.is_some(),
-      #[cfg(not(target_arch = "wasm32"))]
-      Self::NativeStream { trailers, .. } => trailers.is_some(),
-      _ => false,
-    }
+    self.trailers_slot().is_some()
   }
 
   pub fn take_trailers(&self) -> Option<TrailersFuture> {
-    match self {
-      Self::Stream { trailers: Some(t), .. } => t.lock().ok().and_then(|mut g| g.take()),
-      #[cfg(not(target_arch = "wasm32"))]
-      Self::NativeStream { trailers: Some(t), .. } => t.lock().ok().and_then(|mut g| g.take()),
-      _ => None,
-    }
+    self.trailers_slot().and_then(|t| lock_take(t))
   }
 
   pub fn take_stream(&self) -> Option<BoxByteStream> {
     match self {
-      Self::Stream { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()),
+      Self::Stream { stream, .. } => lock_take(stream),
       #[cfg(not(target_arch = "wasm32"))]
-      Self::NativeStream { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()).map(|s| Box::pin(s.map(|r| r.map(native_to_bytes))) as BoxByteStream),
+      Self::NativeStream { stream, .. } => lock_take(stream).map(|s| Box::pin(s.map(|r| r.map(native_to_bytes))) as BoxByteStream),
       _ => None,
     }
   }
@@ -143,7 +144,16 @@ impl RequestBody {
   #[cfg(not(target_arch = "wasm32"))]
   pub fn take_native_stream(&self) -> Option<BoxNativeByteStream> {
     match self {
-      Self::NativeStream { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()),
+      Self::NativeStream { stream, .. } => lock_take(stream),
+      _ => None,
+    }
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn take_as_native_stream(&self) -> Option<BoxNativeByteStream> {
+    match self {
+      Self::Stream { stream, .. } => lock_take(stream).map(|s| Box::pin(s.map(|r| r.map(bytes_to_native))) as BoxNativeByteStream),
+      Self::NativeStream { stream, .. } => lock_take(stream),
       _ => None,
     }
   }

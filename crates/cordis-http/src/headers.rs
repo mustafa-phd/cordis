@@ -558,6 +558,28 @@ impl HeaderPatch {
   }
 }
 
+pub(crate) const CROSS_ORIGIN_STRIP_HEADERS: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "host"];
+pub(crate) const BODY_STRIP_HEADERS: [&str; 3] = ["content-length", "content-type", "transfer-encoding"];
+
+impl HttpHeaders {
+  pub(crate) fn strip_cross_origin_headers(&mut self) {
+    CROSS_ORIGIN_STRIP_HEADERS.into_iter().for_each(|k| self.remove_discard(k));
+  }
+  pub(crate) fn strip_body_headers(&mut self) {
+    BODY_STRIP_HEADERS.into_iter().for_each(|k| self.remove_discard(k));
+  }
+  pub(crate) fn apply_default_body_headers(&mut self, default_ct: Option<&str>, content_len: Option<u64>) {
+    if let Some(ct) = default_ct {
+      self.set_if_absent("content-type", ct);
+    }
+    if let Some(len) = content_len
+      && !self.contains("transfer-encoding")
+    {
+      self.set_if_absent("content-length", &len.to_string());
+    }
+  }
+}
+
 #[derive(Clone)]
 pub(crate) struct HeaderReplay {
   pub(crate) base: HttpHeaders,
@@ -579,19 +601,12 @@ impl HeaderReplay {
     if let Some(eff) = self.auto_ae {
       h.apply_auto_accept_encoding(eff);
     }
-    if let Some(ct) = &self.default_ct {
-      h.set_if_absent("content-type", ct);
-    }
-    if let Some(len) = self.content_len
-      && !h.contains("transfer-encoding")
-    {
-      h.set_if_absent("content-length", &len.to_string());
-    }
+    h.apply_default_body_headers(self.default_ct.as_deref(), self.content_len);
     if self.removed_cross_origin {
-      ["authorization", "proxy-authorization", "cookie", "host"].into_iter().for_each(|k| h.remove_discard(k));
+      h.strip_cross_origin_headers();
     }
     if self.removed_body_headers {
-      ["content-length", "content-type", "transfer-encoding"].into_iter().for_each(|k| h.remove_discard(k));
+      h.strip_body_headers();
     } else if self.removed_content_length {
       h.remove_discard("content-length");
     }

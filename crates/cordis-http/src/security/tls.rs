@@ -107,6 +107,15 @@ impl ClientIdentity {
   pub fn from_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
     Self::Der { cert_chain_der: c, private_key_der: SecretBytes::new(k) }
   }
+  pub(crate) fn validate_non_empty(&self) -> Result<(), &'static str> {
+    let empty = match self {
+      Self::Pem { cert_chain_pem: c, private_key_pem: k } => c.is_empty() || k.is_empty(),
+      Self::PemBundle(b) => b.is_empty(),
+      Self::Der { cert_chain_der: c, private_key_der: k } => c.is_empty() || c.iter().any(Vec::is_empty) || k.is_empty(),
+    };
+    ensure!(!empty, "client identity buffers must not be empty");
+    Ok(())
+  }
 }
 #[derive(Debug, Default)]
 struct DigestCache(std::sync::OnceLock<[u8; 32]>);
@@ -370,14 +379,14 @@ mod native {
     let b = ClientConfig::builder_with_provider(pq_crypto_provider(tls.require_pq_kex)).with_protocol_versions(versions).map_err(|e| ce("TLS protocol error", &e))?.with_root_certificates(roots);
     let mut cfg = match &tls.client_identity {
       Some(id) => {
+        id.validate_non_empty().map_err(HttpError::config_error)?;
         let (c, k) = match id {
           ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => (parse_pem_certs(c)?, parse_pem_private_key(k.as_slice())?),
           ClientIdentity::PemBundle(p) => (parse_pem_certs(p.as_slice())?, parse_pem_private_key(p.as_slice())?),
-          ClientIdentity::Der { cert_chain_der: cs, private_key_der: k } if !cs.is_empty() => {
+          ClientIdentity::Der { cert_chain_der: cs, private_key_der: k } => {
             let key = PrivateKeyDer::try_from(k.as_slice()).map_err(|e| HttpError::config_error(format!("invalid client key DER: {e}")))?.clone_key();
             (cs.iter().cloned().map(CertificateDer::from).collect(), key)
           }
-          ClientIdentity::Der { .. } => return Err(HttpError::config_error("client identity DER cert chain is empty")),
         };
         b.with_client_auth_cert(c, k).map_err(|e| ce("invalid client identity", &e))?
       }

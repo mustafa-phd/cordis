@@ -318,27 +318,23 @@ impl Http {
     let base_compiled = owned_compiled.as_deref().map_or_else(|| self.compiled.as_deref().map_err(|e| cfg_err(e.clone())), Ok)?;
     let target = resolve_url_with_base(url, base_compiled.parsed_base_url.as_ref(), &req_cfg.params)?;
     check_abort(req_cfg.signal.as_ref())?;
-    if let Some(ct) = body.default_content_type()
-      && !base_headers.contains("content-type")
-    {
-      if let Some(r) = &mut header_replay {
-        r.default_ct = Some(ct.to_owned());
-      }
-      if let Some(cached) = shared_base_headers.then(|| base_compiled.headers_with_default_ct(ct)).flatten() {
-        base_headers = cached;
-      } else {
-        base_headers.set_str("content-type", ct);
-      }
+    let default_ct = body.default_content_type().filter(|_| !base_headers.contains("content-type"));
+    let content_len = body.as_bytes().is_none().then(|| body.content_length()).flatten().filter(|_| !base_headers.contains("transfer-encoding"));
+    if let Some(r) = &mut header_replay {
+      r.default_ct = default_ct.map(str::to_owned);
+      r.content_len = content_len;
     }
-    if body.as_bytes().is_none()
-      && !base_headers.contains("transfer-encoding")
-      && let Some(l) = body.content_length()
-    {
-      if let Some(r) = &mut header_replay {
-        r.content_len = Some(l);
-      }
-      base_headers.set_if_absent("content-length", &l.to_string());
-    }
+    let remaining_ct = match default_ct {
+      Some(ct) if shared_base_headers => match base_compiled.headers_with_default_ct(ct) {
+        Some(cached) => {
+          base_headers = cached;
+          None
+        }
+        None => Some(ct),
+      },
+      other => other,
+    };
+    base_headers.apply_default_body_headers(remaining_ct, content_len);
     let hop_ctx = HopCtx { base: base_compiled, ov: ov_cfg.as_ref(), on_redirect: req_cfg.on_redirect.as_ref(), auto_dec };
     let max_retries = base_compiled.retry_policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
     let (active_sig, mut pinned_addrs) = (req_cfg.signal.as_ref(), req_cfg.pinned_addrs.take());
@@ -491,7 +487,7 @@ async fn resolve_redirect_hop(
   ensure!(!(origin_changed && init.unix_socket.is_some()), (resp.cancel(), rerr("cross-origin redirect from unix_socket is blocked".into())).1);
   if origin_changed {
     init.pinned_addrs = None;
-    ["authorization", "proxy-authorization", "cookie", "host"].into_iter().for_each(|h| init.headers.remove_discard(h));
+    init.headers.strip_cross_origin_headers();
     if let Some(r) = header_replay.as_deref_mut() {
       r.removed_cross_origin = true;
     }
@@ -511,7 +507,7 @@ async fn resolve_redirect_hop(
   if strip_body {
     downgrade.then(|| init.method = "GET".into());
     init.body = RequestBody::Empty;
-    ["content-length", "content-type", "transfer-encoding"].into_iter().for_each(|h| init.headers.remove_discard(h));
+    init.headers.strip_body_headers();
     if let Some(r) = header_replay {
       r.removed_body_headers = true;
     }

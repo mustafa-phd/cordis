@@ -184,8 +184,7 @@ pub(super) async fn execute_fetch(
       enum PreparedBody {
         Empty,
         Bytes(ntex::util::Bytes),
-        Stream(crate::body::BoxByteStream, Option<TrailersFuture>),
-        NativeStream(crate::body::BoxNativeByteStream, Option<TrailersFuture>),
+        Stream(crate::body::BoxNativeByteStream, Option<TrailersFuture>),
       }
       let consumed_err = || {
         ClientError::Error(Rc::new(HttpError::new(
@@ -202,13 +201,9 @@ pub(super) async fn execute_fetch(
         RequestBody::Empty => Ok(PreparedBody::Empty),
         RequestBody::Bytes { data, .. } => Ok(PreparedBody::Bytes(bytes_to_native(data))),
         RequestBody::NativeBytes { data, .. } => Ok(PreparedBody::Bytes(data)),
-        RequestBody::Stream { .. } => {
+        RequestBody::Stream { .. } | RequestBody::NativeStream { .. } => {
           let tr = body.take_trailers();
-          body.take_stream().map(|s| PreparedBody::Stream(s, tr)).ok_or_else(consumed_err)
-        }
-        RequestBody::NativeStream { .. } => {
-          let tr = body.take_trailers();
-          body.take_native_stream().map(|s| PreparedBody::NativeStream(s, tr)).ok_or_else(consumed_err)
+          body.take_as_native_stream().map(|s| PreparedBody::Stream(s, tr)).ok_or_else(consumed_err)
         }
       };
       let req_tr_slot = pending_req_trailers.clone();
@@ -250,10 +245,8 @@ pub(super) async fn execute_fetch(
         match prepared? {
           PreparedBody::Empty => req.send().await,
           PreparedBody::Bytes(data) => req.send_body(data).await,
-          PreparedBody::Stream(stream, None) => req.send_stream(stream.map(|r| r.map(bytes_to_native).map_err(io::Error::other))).await,
-          PreparedBody::Stream(stream, Some(tr)) => req.send_stream(with_trailers(Box::pin(stream.map(|r| r.map(bytes_to_native).map_err(io::Error::other))), tr, req_tr_slot)).await,
-          PreparedBody::NativeStream(stream, None) => req.send_stream(stream.map(|r| r.map_err(io::Error::other))).await,
-          PreparedBody::NativeStream(stream, Some(tr)) => req.send_stream(with_trailers(Box::pin(stream.map(|r| r.map_err(io::Error::other))), tr, req_tr_slot)).await,
+          PreparedBody::Stream(stream, None) => req.send_stream(stream.map(|r| r.map_err(io::Error::other))).await,
+          PreparedBody::Stream(stream, Some(tr)) => req.send_stream(with_trailers(Box::pin(stream.map(|r| r.map_err(io::Error::other))), tr, req_tr_slot)).await,
         }
       }
     };
