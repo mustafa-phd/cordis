@@ -149,6 +149,9 @@ impl TempDir {
   pub async fn temp_file_with(&self, builder: &TempFileBuilder) -> FsResult<TempFile> {
     self.0.fs.temp_file_with(&self.0.url, builder).await
   }
+  pub async fn open_temp_file(&self) -> FsResult<OpenedFile> {
+    self.0.fs.open_temp_file(&self.0.url).await
+  }
   /// Disarms automatic cleanup and returns the directory URL.
   pub fn keep(self) -> Url {
     self.0.keep()

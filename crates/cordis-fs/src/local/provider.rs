@@ -4,8 +4,8 @@ use super::{
   io_util::{Op, assert_file, denied, err_for, io_err, is_escape_err, not_dir, to_entry, to_entry_owned, to_path, to_path_cow, to_version},
   ops::{
     LocalFileHandle, LocalWalkState, READDIR_BATCH, batched_stream, check_read_limit, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, max_probe_for, mkdir_sync, open_for_write,
-    open_local, read_chunk_std, read_dir_batch, read_link_sync, read_to_eof_std, rename_sync, resolve_with_root, spawn_fs, stat_sync, statfs_sync, stream_from_file, stream_write_chunks, symlink_sync,
-    sync_parent_dir_sync, to_std_file_times, unlink_if_inode, walk_next_batch,
+    open_local, open_temp_file_sync, read_chunk_std, read_dir_batch, read_link_sync, read_to_eof_std, rename_sync, resolve_with_root, spawn_fs, stat_sync, statfs_sync, stream_from_file,
+    stream_write_chunks, symlink_sync, sync_parent_dir_sync, to_std_file_times, unlink_if_inode, walk_next_batch,
   },
   safe_open::{CapDir, SafeOpenOptions},
   watcher::{WatcherQuotaSlot, watch_path_with_root},
@@ -458,6 +458,10 @@ impl FsProvider for LocalFs {
       (!no_im && opts.truncate).then(|| file.set_len(0)).transpose().map_err(|er| io_err(er, &url, Op::Mut))?;
       Ok(Box::new(LocalFileHandle::new(file, &meta, url, opts.read, opts.write || opts.append, opts.append, max_read_bytes)) as Box<dyn FileHandle>)
     })
+  }
+  fn open_temp_file(&self, dir: Url, mode: Option<u32>, ctx: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
+    let max_read_bytes = self.max_read_bytes;
+    self.run(dir, ctx, false, move |e, _, ctx, r, u| open_temp_file_sync(&e, ctx.primary_root(), Some(&r), mode, u, max_read_bytes))
   }
   fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
     self.run_batch(urls, opts, ctx, |u, opened, follow, bp| resolve_with_root(u, opened, follow, None, None, Some(bp)).map(|r| ResolveAndStatResult { url: r.url, stats: r.stats }))

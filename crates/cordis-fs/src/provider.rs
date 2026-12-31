@@ -131,6 +131,7 @@ pub struct SupportedOps {
   pub truncate: bool,
   pub set_times: bool,
   pub open: bool,
+  pub open_temp_file: bool,
   pub statfs: bool,
 }
 impl SupportedOps {
@@ -152,6 +153,7 @@ impl SupportedOps {
     truncate: true,
     set_times: true,
     open: true,
+    open_temp_file: true,
     statfs: true,
   };
 }
@@ -288,6 +290,7 @@ pub trait FsProvider: Send + Sync {
     fn truncate(&self, url: Url, _len: u64, _ctx: &OpContext) -> () => url;
     fn set_times(&self, url: Url, _times: FileTimes, _ctx: &OpContext) -> () => url;
     fn open(&self, url: Url, _o: OpenOptions, _ctx: &OpContext) -> Box<dyn FileHandle> => url;
+    fn open_temp_file(&self, dir: Url, _mode: Option<u32>, _ctx: &OpContext) -> Box<dyn FileHandle> => dir;
     fn statfs(&self, url: Url, _ctx: &OpContext) -> StatFs => url;
   }
   fn remove_sync(&self, _url: &Url, _recursive: bool, _ctx: &OpContext) -> Option<FsResult<()>> {
