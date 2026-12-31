@@ -2871,38 +2871,45 @@ async fn template_hmr_rescan_and_dir_recovery_preserve_canonical_absolute_keys_w
 }
 
 #[cfg(all(feature = "hmr", feature = "template"))]
+struct FailOnceWatchFs {
+  calls: std::sync::atomic::AtomicUsize,
+  watchers: std::sync::Mutex<Vec<Arc<cordis_fs::Watcher>>>,
+  error_message: &'static str,
+}
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+impl FailOnceWatchFs {
+  fn new(error_message: &'static str) -> Arc<Self> {
+    Arc::new(Self { calls: std::sync::atomic::AtomicUsize::new(0), watchers: std::sync::Mutex::new(Vec::new()), error_message })
+  }
+}
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+impl FsProvider for FailOnceWatchFs {
+  fn supported_ops(&self) -> cordis_fs::SupportedOps {
+    cordis_fs::SupportedOps { watch: true, ..Default::default() }
+  }
+  fn watch(&self, w: Arc<cordis_fs::Watcher>) -> cordis_fs::FsResult<cordis_fs::WatchDisposer> {
+    let n = self.calls.fetch_add(1, Ordering::SeqCst);
+    self.watchers.lock().unwrap().push(Arc::clone(&w));
+    if n == 0 {
+      w.emit_error(cordis_fs::FsError::new(cordis_fs::FsErrorCode::Unknown, Some(w.url().clone()), self.error_message));
+    } else {
+      w.emit_ready();
+    }
+    Ok(Box::new(|| {}))
+  }
+}
+
+#[cfg(all(feature = "hmr", feature = "template"))]
 #[tokio::test]
 async fn watch_dir_async_failure_leaves_no_stale_state_and_allows_retry() {
-  use cordis_fs::{FsError, FsErrorCode, FsResult, SupportedOps, WatchDisposer, Watcher};
-  use std::sync::Mutex as StdMutex;
-  use std::sync::atomic::{AtomicUsize, Ordering};
-
-  struct FailOnceWatchFs {
-    calls: AtomicUsize,
-    watchers: StdMutex<Vec<Arc<Watcher>>>,
-  }
-  impl FsProvider for FailOnceWatchFs {
-    fn supported_ops(&self) -> SupportedOps {
-      SupportedOps { watch: true, ..Default::default() }
-    }
-    fn watch(&self, w: Arc<Watcher>) -> FsResult<WatchDisposer> {
-      let n = self.calls.fetch_add(1, Ordering::SeqCst);
-      self.watchers.lock().unwrap().push(Arc::clone(&w));
-      if n == 0 {
-        w.emit_error(FsError::new(FsErrorCode::Unknown, Some(w.url().clone()), "simulated startup failure"));
-      } else {
-        w.emit_ready();
-      }
-      Ok(Box::new(|| {}))
-    }
-  }
-
   let dir = TestProject::new("hmr-watch-async-fail-retry");
   let url = Url::from_directory_path(dir.path()).unwrap();
 
   // 1. Failed watch_dir_async leaves active_watchers empty, disposes the failed watcher,
   //    attaches zero template watchers, and allows a direct retry on the same directory.
-  let provider = Arc::new(FailOnceWatchFs { calls: AtomicUsize::new(0), watchers: StdMutex::new(Vec::new()) });
+  let provider = FailOnceWatchFs::new("simulated startup failure");
   let fs = Fs::new();
   let _mount = fs.mount("file:", Arc::clone(&provider) as Arc<dyn FsProvider>).unwrap();
 
@@ -2931,7 +2938,7 @@ async fn watch_dir_async_failure_leaves_no_stale_state_and_allows_retry() {
 
   // 2. Failed watch_dir_async keeps is_dir_watched false and leaves watch_fs unset so
   //    ensure_template_root_watched falls back to LocalFs without reusing the failed provider.
-  let provider2 = Arc::new(FailOnceWatchFs { calls: AtomicUsize::new(0), watchers: StdMutex::new(Vec::new()) });
+  let provider2 = FailOnceWatchFs::new("simulated startup failure");
   let fs2 = Fs::new();
   let _mount2 = fs2.mount("file:", Arc::clone(&provider2) as Arc<dyn FsProvider>).unwrap();
   let hmr2 = WasmHmr::with_defaults(Context::new(), test_loader());
@@ -2953,7 +2960,7 @@ async fn watch_dir_async_failure_leaves_no_stale_state_and_allows_retry() {
   let sub_dir = dir.create_dir("sub");
   let css_path = sub_dir.join("retry.css");
   wr(&css_path, "body { color: black; }");
-  let provider3 = Arc::new(FailOnceWatchFs { calls: AtomicUsize::new(0), watchers: StdMutex::new(Vec::new()) });
+  let provider3 = FailOnceWatchFs::new("simulated startup failure");
   let fail_fs = Fs::new();
   let _fail_mount = fail_fs.mount("file:", Arc::clone(&provider3) as Arc<dyn FsProvider>).unwrap();
   let hmr3 = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
@@ -3025,10 +3032,6 @@ async fn watch_dir_async_cancellation_disposes_pending_watcher() {
 
 #[cfg(all(feature = "hmr", feature = "template"))]
 crate::common::mt_test!(wait_watchers_ready_awaits_local_fs_template_watchers_and_prunes_failed_registrations, async {
-  use cordis_fs::{FsError, FsErrorCode, FsResult, SupportedOps, WatchDisposer, Watcher};
-  use std::sync::Mutex as StdMutex;
-  use std::sync::atomic::{AtomicUsize, Ordering};
-
   // 1. Real LocalFs: bind_template_registry starts a synchronous watcher for a pre-registered root;
   //    wait_watchers_ready awaits OS readiness so an immediate write reloads both the root and
   //    a child fiber's isolated TemplateService attached to the already-watched root.
@@ -3070,27 +3073,7 @@ crate::common::mt_test!(wait_watchers_ready_awaits_local_fs_template_watchers_an
   hmr.dispose();
 
   // 2. Failed synchronous watcher is pruned and disposed by wait_watchers_ready so retry succeeds.
-  struct FailOnceWatchFs {
-    calls: AtomicUsize,
-    watchers: StdMutex<Vec<Arc<Watcher>>>,
-  }
-  impl FsProvider for FailOnceWatchFs {
-    fn supported_ops(&self) -> SupportedOps {
-      SupportedOps { watch: true, ..Default::default() }
-    }
-    fn watch(&self, w: Arc<Watcher>) -> FsResult<WatchDisposer> {
-      let n = self.calls.fetch_add(1, Ordering::SeqCst);
-      self.watchers.lock().unwrap().push(Arc::clone(&w));
-      if n == 0 {
-        w.emit_error(FsError::new(FsErrorCode::Unknown, Some(w.url().clone()), "simulated sync watch failure"));
-      } else {
-        w.emit_ready();
-      }
-      Ok(Box::new(|| {}))
-    }
-  }
-
-  let provider = Arc::new(FailOnceWatchFs { calls: AtomicUsize::new(0), watchers: StdMutex::new(Vec::new()) });
+  let provider = FailOnceWatchFs::new("simulated sync watch failure");
   let fs = Fs::new();
   let _mount = fs.mount("file:", Arc::clone(&provider) as Arc<dyn FsProvider>).unwrap();
   let hmr2 = WasmHmr::with_defaults(Context::new(), test_loader());

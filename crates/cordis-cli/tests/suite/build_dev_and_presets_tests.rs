@@ -1805,8 +1805,21 @@ async fn rust_build_hardening_enforces_full_graph_policy_pinned_allowlist_and_ro
 }
 
 #[cfg(all(unix, feature = "hmr", feature = "template", feature = "server"))]
-crate::common::mt_test!(run_dev_resolves_hmr_cfg_dir_against_base_url_and_watches_template_roots_on_start_and_reload, async {
-  let dir = TestProject::new("dev-hmr-base-url-tpl-roots").with_file("config/views/index.cordis", "<p>v1</p>").with_file("config/views2/about.cordis", "<p>about-v1</p>");
+async fn poll_http_contains(port: u16, path: &str, expected: &str) -> bool {
+  tokio::time::timeout(Duration::from_secs(10), async {
+    loop {
+      if crate::common::send_raw_http_get(port, path).await.contains(expected) {
+        return true;
+      }
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .unwrap_or(false)
+}
+
+#[cfg(all(unix, feature = "hmr", feature = "template", feature = "server"))]
+async fn spawn_hmr_template_dev(dir: &TestProject) -> (u16, PathBuf, String, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<Result<i32, cordis_cli::BuildError>>) {
   let make_cfg_v1 = |port: u16| {
     format!(
       "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: {port}\n- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: views\n    routes:\n      - path: /\n        template: index.cordis\n"
@@ -1830,33 +1843,26 @@ crate::common::mt_test!(run_dev_resolves_hmr_cfg_dir_against_base_url_and_watche
     10,
   )
   .await;
-  let (cfg_path, cfg_v1) = (dir.join("config/cordis.yaml"), make_cfg_v1(port));
+  (port, dir.join("config/cordis.yaml"), make_cfg_v1(port), sh_tx, handle)
+}
 
-  let poll_http = |path: &'static str, expected: &'static str| async move {
-    tokio::time::timeout(Duration::from_secs(10), async {
-      loop {
-        if crate::common::send_raw_http_get(port, path).await.contains(expected) {
-          return true;
-        }
-        tokio::task::yield_now().await;
-      }
-    })
-    .await
-    .unwrap_or(false)
-  };
+#[cfg(all(unix, feature = "hmr", feature = "template", feature = "server"))]
+crate::common::mt_test!(run_dev_resolves_hmr_cfg_dir_against_base_url_and_watches_template_roots_on_start_and_reload, async {
+  let dir = TestProject::new("dev-hmr-base-url-tpl-roots").with_file("config/views/index.cordis", "<p>v1</p>").with_file("config/views2/about.cordis", "<p>about-v1</p>");
+  let (port, cfg_path, cfg_v1, sh_tx, handle) = spawn_hmr_template_dev(&dir).await;
 
-  assert!(poll_http("/", "<p>v1</p>").await, "initial template route must serve v1");
+  assert!(poll_http_contains(port, "/", "<p>v1</p>").await, "initial template route must serve v1");
   wr(dir.join("config/views/index.cordis"), "<p>v2</p>");
-  assert!(poll_http("/", "<p>v2</p>").await, "editing preloaded template root must trigger HMR reload");
+  assert!(poll_http_contains(port, "/", "<p>v2</p>").await, "editing preloaded template root must trigger HMR reload");
 
   let cfg_v2 = format!(
     "{cfg_v1}- id: tpl2\n  name: \"@cordisjs/template\"\n  isolate:\n    \"std:template\": views2\n  config:\n    dir: views2\n    routes:\n      - path: /about\n        template: about.cordis\n"
   );
   wr(&cfg_path, &cfg_v2);
-  assert!(poll_http("/about", "<p>about-v1</p>").await, "reloaded config must mount newly added template root");
+  assert!(poll_http_contains(port, "/about", "<p>about-v1</p>").await, "reloaded config must mount newly added template root");
 
   wr(dir.join("config/views2/about.cordis"), "<p>about-v2</p>");
-  assert!(poll_http("/about", "<p>about-v2</p>").await, "editing template root added after config reload must trigger HMR reload");
+  assert!(poll_http_contains(port, "/about", "<p>about-v2</p>").await, "editing template root added after config reload must trigger HMR reload");
 
   let _ = sh_tx.send(());
   assert_eq!(tmo(10, "run_dev shutdown", handle).await.unwrap().unwrap(), 0);
@@ -1993,57 +1999,21 @@ fn validate_rust_plugin_source_standalone_helper_crate_sdk_dep_is_deterministic(
 #[cfg(all(unix, feature = "hmr", feature = "template", feature = "server"))]
 crate::common::mt_test!(run_dev_immediate_post_ready_and_post_reload_template_edits_reload_without_delay, async {
   let dir = TestProject::new("dev-hmr-ready-immediate-edit").with_file("config/views/index.cordis", "<p>startup-v1</p>").with_file("config/views2/child.cordis", "<p>child-v1</p>");
-  let make_cfg_v1 = |port: u16| {
-    format!(
-      "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: {port}\n- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: views\n    routes:\n      - path: /\n        template: index.cordis\n"
-    )
-  };
-  let (port, sh_tx, handle) = crate::common::spawn_dev_with_port_retry(
-    |port| {
-      dir.write_file("config/cordis.yaml", make_cfg_v1(port));
-      DevOptions {
-        config: WorkerConfig { path: "config/cordis.yaml".into(), base_url: Some(ps(dir.path())), allow_unsigned_wasm: true, watch: true, env: no_env_opts(), ..Default::default() },
-        debounce_ms: 40,
-        no_hmr: false,
-        hmr_port: 0,
-        strict_port: true,
-        env: no_env_opts(),
-        ..Default::default()
-      }
-    },
-    None,
-    true,
-    10,
-  )
-  .await;
-  let (cfg_path, cfg_v1) = (dir.join("config/cordis.yaml"), make_cfg_v1(port));
-
-  let poll_http = |path: &'static str, expected: &'static str| async move {
-    tokio::time::timeout(Duration::from_secs(10), async {
-      loop {
-        if crate::common::send_raw_http_get(port, path).await.contains(expected) {
-          return true;
-        }
-        tokio::task::yield_now().await;
-      }
-    })
-    .await
-    .unwrap_or(false)
-  };
+  let (port, cfg_path, cfg_v1, sh_tx, handle) = spawn_hmr_template_dev(&dir).await;
 
   // Write immediately after the ready signal without any prior request or delay.
   wr(dir.join("config/views/index.cordis"), "<p>startup-v2</p>");
-  assert!(poll_http("/", "<p>startup-v2</p>").await, "immediate post-ready template edit must trigger HMR reload");
+  assert!(poll_http_contains(port, "/", "<p>startup-v2</p>").await, "immediate post-ready template edit must trigger HMR reload");
 
   // Reload config to attach a second isolated template root, then immediately edit it once mounted.
   let cfg_v2 = format!(
     "{cfg_v1}- id: tpl2\n  name: \"@cordisjs/template\"\n  isolate:\n    \"std:template\": views2\n  config:\n    dir: views2\n    routes:\n      - path: /child\n        template: child.cordis\n"
   );
   wr(&cfg_path, &cfg_v2);
-  assert!(poll_http("/child", "<p>child-v1</p>").await, "reloaded config must mount isolated child template root");
+  assert!(poll_http_contains(port, "/child", "<p>child-v1</p>").await, "reloaded config must mount isolated child template root");
 
   wr(dir.join("config/views2/child.cordis"), "<p>child-v2</p>");
-  assert!(poll_http("/child", "<p>child-v2</p>").await, "immediate post-reload template edit must trigger HMR reload");
+  assert!(poll_http_contains(port, "/child", "<p>child-v2</p>").await, "immediate post-reload template edit must trigger HMR reload");
 
   let _ = sh_tx.send(());
   assert_eq!(tmo(10, "run_dev shutdown", handle).await.unwrap().unwrap(), 0);

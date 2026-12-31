@@ -215,7 +215,15 @@ pub(super) fn collect_confined_env_watch_targets(
   }
   (watched, by_dir)
 }
-type EnvWatchCtx = (String, EnvLoadOptions, Arc<BTreeMap<String, String>>, Include, LiveEnvMap, EnvReloadRegistry, Logger);
+pub(super) struct EnvWatchCtx {
+  pub(super) cfg_path: String,
+  pub(super) env_opts: EnvLoadOptions,
+  pub(super) process_env: Arc<BTreeMap<String, String>>,
+  pub(super) include: Include,
+  pub(super) live_env: LiveEnvMap,
+  pub(super) env_reload: EnvReloadRegistry,
+  pub(super) logger: Logger,
+}
 pub(super) fn spawn_env_watcher_task(rx: mpsc::Receiver<()>, w: EnvWatchCtx) -> JoinHandle<()> {
   let w = Arc::new(w);
   tokio::spawn(async move {
@@ -223,22 +231,22 @@ pub(super) fn spawn_env_watcher_task(rx: mpsc::Receiver<()>, w: EnvWatchCtx) -> 
     run_debounced_channel_loop(rx, Arc::new(AtomicBool::new(false)), deb, move |_| {
       let w = Arc::clone(&w);
       async move {
-        let (cfg_str, env_opts, penv) = (w.0.clone(), w.1.clone(), Arc::clone(&w.2));
+        let (cfg_str, env_opts, penv) = (w.cfg_path.clone(), w.env_opts.clone(), Arc::clone(&w.process_env));
         match tokio::task::spawn_blocking(move || load_cli_env_for_config(&cfg_str, &env_opts, Some(&penv))).await {
           Ok(Ok(res)) => {
             let next_map = Arc::new(res.loaded.env.as_map().clone());
             let ienv: HashMap<String, String> = next_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            let prev_map = std::mem::replace(&mut *cordis_core::lock::write(&w.4), next_map);
-            match w.3.refresh_with_env(Arc::new(ienv)).await {
-              Ok(()) => w.5.reload_all().await,
+            let prev_map = std::mem::replace(&mut *cordis_core::lock::write(&w.live_env), next_map);
+            match w.include.refresh_with_env(Arc::new(ienv)).await {
+              Ok(()) => w.env_reload.reload_all().await,
               Err(err) => {
-                *cordis_core::lock::write(&w.4) = prev_map;
-                w.6.error(vec![format!("failed to refresh config after .env reload: {err}").into()]);
+                *cordis_core::lock::write(&w.live_env) = prev_map;
+                w.logger.error(vec![format!("failed to refresh config after .env reload: {err}").into()]);
               }
             }
           }
-          Ok(Err(err)) => w.6.error(vec![format!("failed to reload .env files: {err}").into()]),
-          Err(err) => w.6.error(vec![format!("failed to reload .env files: task failed: {err}").into()]),
+          Ok(Err(err)) => w.logger.error(vec![format!("failed to reload .env files: {err}").into()]),
+          Err(err) => w.logger.error(vec![format!("failed to reload .env files: task failed: {err}").into()]),
         }
         true
       }

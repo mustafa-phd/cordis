@@ -90,24 +90,10 @@ fn push_indent(out: &mut String, mut n: usize) {
 }
 #[inline]
 fn push_i64(out: &mut String, n: i64) {
-  let mut buf = [0u8; 20];
-  let mut v = n.unsigned_abs();
-  let mut idx = buf.len();
-  loop {
-    idx -= 1;
-    buf[idx] = b'0' + (v % 10) as u8;
-    v /= 10;
-    if v == 0 {
-      break;
-    }
-  }
   if n < 0 {
-    idx -= 1;
-    buf[idx] = b'-';
+    out.push('-');
   }
-  if let Ok(s) = std::str::from_utf8(&buf[idx..]) {
-    out.push_str(s);
-  }
+  cordis_integrity::ascii::push_u64(out, n.unsigned_abs());
 }
 fn write_yaml_inline(out: &mut String, v: &ConfigValue) {
   match v {

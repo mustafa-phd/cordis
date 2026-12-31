@@ -172,7 +172,20 @@ impl NativeRuntime {
     let include = Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs, icfg, components, loader.clone(), preloaded, (wasm_manifests, verified_boot)).await.map_err(StartupError::boot)?;
     include.settle().await.map_err(StartupError::boot)?;
     include.clear_verified_boot_cache();
-    let env_watch_task = env_watch_rx.map(|rx| spawn_env_watcher_task(rx, (cfg_str, config.env.clone(), penv, include.clone(), Arc::clone(&bridges.live_env), env_reload.clone(), logger.clone())));
+    let env_watch_task = env_watch_rx.map(|rx| {
+      spawn_env_watcher_task(
+        rx,
+        EnvWatchCtx {
+          cfg_path: cfg_str,
+          env_opts: config.env.clone(),
+          process_env: penv,
+          include: include.clone(),
+          live_env: Arc::clone(&bridges.live_env),
+          env_reload: env_reload.clone(),
+          logger: logger.clone(),
+        },
+      )
+    });
     let ledger_out = config.ledger_out.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|raw| resolve_relative_path(&base_dir, raw));
     Ok(Self {
       ctx,
