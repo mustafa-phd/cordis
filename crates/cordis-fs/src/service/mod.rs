@@ -46,7 +46,26 @@ async fn retry_backoff(attempt: usize) {
   tokio::time::sleep(std::time::Duration::from_millis(busy_retry_backoff_ms(attempt))).await;
 }
 #[cfg(not(all(not(target_arch = "wasm32"), feature = "local")))]
-async fn retry_backoff(_attempt: usize) {}
+async fn retry_backoff(_attempt: usize) {
+  let mut yielded = false;
+  std::future::poll_fn(|cx| {
+    if yielded {
+      std::task::Poll::Ready(())
+    } else {
+      yielded = true;
+      cx.waker().wake_by_ref();
+      std::task::Poll::Pending
+    }
+  })
+  .await;
+}
+pub(crate) fn join_rel_into(buf: &mut String, prefix: &str, name: &str) {
+  buf.clear();
+  buf.reserve(prefix.len() + 1 + name.len());
+  buf.push_str(prefix);
+  buf.push('/');
+  buf.push_str(name);
+}
 pub(super) fn strip_trailing_slash(url: &Url) -> Url {
   let mut u = url.clone();
   is_trailing_dir(url).then(|| u.set_path(url.path().trim_end_matches('/')));

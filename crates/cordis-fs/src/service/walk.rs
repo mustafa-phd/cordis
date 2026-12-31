@@ -148,11 +148,7 @@ impl<P> WalkDriver<P> {
       let Some(f) = self.cur.as_ref() else { continue };
       let (is_dir, is_sym, depth, rel_is_name) = (raw_type == EntryType::Directory, raw_type == EntryType::Symlink && self.opts.follow_symlinks, f.depth, f.rel.is_empty());
       if !rel_is_name {
-        self.s.rel_buf.clear();
-        self.s.rel_buf.reserve(f.rel.len() + 1 + name.len());
-        self.s.rel_buf.push_str(&f.rel);
-        self.s.rel_buf.push('/');
-        self.s.rel_buf.push_str(&name);
+        super::join_rel_into(&mut self.s.rel_buf, &f.rel, &name);
       }
       let rel_str = if rel_is_name { name.as_str() } else { &self.s.rel_buf };
       if self.is_excluded(rel_str, is_dir) || (!is_sym && !self.allows_entry(&name, rel_str, raw_type, depth)) {

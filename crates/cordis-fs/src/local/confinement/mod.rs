@@ -3,7 +3,10 @@ mod target;
 mod watch_cache;
 
 use super::{
-  io_util::{Op, cap_meta, cap_to_stats, decode_os, denied, err_for, has_trailing_sep, inv, io_err, is_escape_err, join_rel_to_url, not_dir, path_to_url, to_entry, to_entry_owned, to_path},
+  io_util::{
+    Op, cap_meta, cap_permissions_from_mode, cap_to_stats, decode_os, denied, err_for, has_trailing_sep, inv, io_err, is_escape_err, join_rel_to_url, not_dir, path_to_url, to_entry, to_entry_owned,
+    to_path,
+  },
   ops::{ensure_dir_stats, walk_missing_ancestors},
 };
 use crate::{
@@ -11,10 +14,7 @@ use crate::{
   error::{ensure, fserr},
 };
 use arc_swap::ArcSwapOption;
-use cap_std::{
-  ambient_authority,
-  fs::{Metadata as CapMetadata, Permissions as CapPermissions},
-};
+use cap_std::{ambient_authority, fs::Metadata as CapMetadata};
 use cordis_core::{
   FastMap as FastHashMap, FastSet as FastHashSet,
   lock::{lock, read, write},
@@ -27,7 +27,7 @@ use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watche
 #[cfg(target_os = "linux")]
 use std::ffi::CStr;
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::{
   borrow::Cow,
   cell::RefCell,

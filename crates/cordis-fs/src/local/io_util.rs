@@ -157,6 +157,32 @@ pub(super) fn entry_type_of(f: bool, d: bool, s: bool) -> EntryType {
     _ => EntryType::Other,
   }
 }
+pub(super) fn permissions_from_mode(mode: u32, current: impl FnOnce() -> io::Result<std::fs::Permissions>) -> io::Result<std::fs::Permissions> {
+  #[cfg(unix)]
+  {
+    let _ = current;
+    Ok(std::os::unix::fs::PermissionsExt::from_mode(mode & 0o7777))
+  }
+  #[cfg(not(unix))]
+  {
+    let mut perms = current()?;
+    perms.set_readonly((mode & 0o222) == 0);
+    Ok(perms)
+  }
+}
+pub(super) fn cap_permissions_from_mode(mode: u32, current: impl FnOnce() -> io::Result<cap_std::fs::Permissions>) -> io::Result<cap_std::fs::Permissions> {
+  #[cfg(unix)]
+  {
+    let _ = current;
+    Ok(cap_std::fs::Permissions::from_std(std::os::unix::fs::PermissionsExt::from_mode(mode & 0o7777)))
+  }
+  #[cfg(not(unix))]
+  {
+    let mut perms = current()?;
+    perms.set_readonly((mode & 0o222) == 0);
+    Ok(perms)
+  }
+}
 fn version_str_nanos(len: u64, mt: u128, di: Option<(u64, u64)>) -> String {
   match di {
     Some((d, i)) => format!("{d:x}:{i:x}:{len:x}:{mt:x}"),

@@ -51,7 +51,6 @@ fn errno_to_notify(e: Errno, path: Option<&Path>) -> notify::Error {
   }
 }
 
-#[cfg(target_os = "linux")]
 fn send_hub_ev(tx: &mpsc::SyncSender<HubMsg>, overflow_flag: &AtomicBool, overflow_state: &Mutex<OverflowState>, shutdown: &AtomicBool, res: notify::Result<Event>) {
   if !shutdown.load(Ordering::Acquire)
     && let Err(TrySendError::Full(HubMsg::Ev(dropped))) = tx.try_send(HubMsg::Ev(res))
@@ -425,18 +424,7 @@ impl OsWatchTable {
     }
     #[cfg(not(target_os = "linux"))]
     {
-      let nw = RecommendedWatcher::new(
-        move |res| {
-          if !shutdown.load(Ordering::Acquire)
-            && let Err(TrySendError::Full(HubMsg::Ev(dropped))) = tx.try_send(HubMsg::Ev(res))
-          {
-            lock(&overflow_state).record(dropped);
-            overflow_flag.store(true, Ordering::Release);
-            let _ = tx.try_send(HubMsg::Overflow);
-          }
-        },
-        Config::default().with_follow_symlinks(false),
-      )?;
+      let nw = RecommendedWatcher::new(move |res| send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, res), Config::default().with_follow_symlinks(false))?;
       Ok(Self { nw, watches: FastHashMap::default(), trie: PathTrie::new() })
     }
   }

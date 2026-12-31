@@ -8,6 +8,7 @@ pub const SERVICE_SERVER: &str = "server";
 pub const SERVICE_SSR: &str = "ssr";
 pub const SERVICE_KV: &str = "kv";
 pub const SERVICE_VARIABLES: &str = "variables";
+pub const BUILTIN_SERVICES: &[&str] = &[SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES];
 pub mod http;
 pub mod server;
 #[cfg(feature = "ssr")]

@@ -191,14 +191,7 @@ impl Target {
     Ok(cap_to_stats(&cap_meta(&self.handle, if self.is_root { Path::new("") } else { &self.rel }, follow)?))
   }
   pub(in crate::local) fn set_permissions(&self, mode: u32) -> io::Result<()> {
-    #[cfg(unix)]
-    let perms = CapPermissions::from_std(std::fs::Permissions::from_mode(mode & 0o7777));
-    #[cfg(not(unix))]
-    let perms = {
-      let mut p = self.handle.metadata(&self.rel)?.permissions();
-      p.set_readonly((mode & 0o222) == 0);
-      p
-    };
+    let perms = cap_permissions_from_mode(mode, || Ok(self.handle.metadata(&self.rel)?.permissions()))?;
     self.handle.set_permissions(&self.rel, perms)
   }
   pub(in crate::local) fn remove(&self, is_dir: bool, recursive: bool) -> io::Result<()> {

@@ -19,6 +19,23 @@ macro_rules! logger_methods {
     }
   )* };
 }
+struct ChainedFields<'a, K, V> {
+  base: &'a [(String, String)],
+  extra: &'a [(K, V)],
+}
+impl<K: AsRef<str>, V: AsRef<str>> Serialize for ChainedFields<'_, K, V> {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(self.base.len() + self.extra.len()))?;
+    for (k, v) in self.base {
+      seq.serialize_element(&(k.as_str(), v.as_str()))?;
+    }
+    for (k, v) in self.extra {
+      seq.serialize_element(&(k.as_ref(), v.as_ref()))?;
+    }
+    seq.end()
+  }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Logger {
   target: String,
@@ -65,10 +82,7 @@ impl Logger {
       }
       extra.push(item);
     }
-    let mut all: Vec<(&str, &str)> = Vec::with_capacity(self.fields.len() + extra.len());
-    all.extend(self.fields.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    all.extend(extra.iter().map(|(k, v)| (k.as_ref(), v.as_ref())));
-    let entry = LogEntryRef { level, target: &self.target, message: message.as_ref(), fields: all.as_slice() };
+    let entry = LogEntryRef { level, target: &self.target, message: message.as_ref(), fields: ChainedFields { base: &self.fields, extra: &extra } };
     rpc_raw(SERVICE_LOGGER, "log", &entry).map(|_| ())
   }
   logger_methods! { error / error_with => Error; warn / warn_with => Warn; info / info_with => Info; debug / debug_with => Debug; trace / trace_with => Trace; }
