@@ -2643,3 +2643,65 @@ export_plugin!(BlobSdkGuest);
   assert!(summary.starts_with("hello-sdk-fs|note.txt,streamed.bin|"), "unexpected helper summary: {summary}");
   assert!(summary.contains("outgoing-value already bound to a write-data operation"), "expected double write_data error, got: {summary}");
 }
+
+#[test]
+fn fs_blob_delete_and_recreate_with_open_write_stream_preserves_quotas() {
+  let dir = TempDir::new("cordis-blob-fs-gen-race");
+  let quotas =
+    BlobQuotaConfig { max_containers: 4, max_objects_per_container: 8, max_total_objects: 8, max_object_bytes: 128, max_container_bytes: 128, max_total_bytes: 128, max_in_flight_streams: 2 };
+  let backend = FsBlobBackend::open_with_quotas(dir.path(), quotas).expect("open fs blob backend");
+
+  // 1. Delete container while a write stream is open -> delete succeeds, stale write/finish fail, quotas return to 0.
+  backend.create_container("ephemeral").expect("create ephemeral");
+  let mut stale = backend.begin_write("ephemeral", "obj1").expect("begin_write");
+  stale.write_chunk(b"hello-world").expect("write_chunk");
+  backend.delete_container("ephemeral").expect("delete_container with open stream must succeed");
+  let chunk_err = stale.write_chunk(b"more").expect_err("write_chunk after container delete must fail");
+  assert!(chunk_err.contains("does not exist"), "unexpected write_chunk error: {chunk_err}");
+  let fin_err = stale.finish().expect_err("finish after container delete must fail");
+  assert!(fin_err.contains("does not exist"), "unexpected finish error: {fin_err}");
+  assert_eq!(backend.total_bytes(), 0);
+  assert_eq!(backend.total_objects(), 0);
+
+  // Verify in-flight byte and stream quotas were fully released by writing a full max_total_bytes object.
+  backend.create_container("fresh").expect("create fresh");
+  let mut full = backend.begin_write("fresh", "full.bin").expect("begin full write");
+  full.write_chunk(&[b'x'; 128]).expect("write full quota");
+  full.finish().expect("finish full write");
+  assert_eq!(backend.total_bytes(), 128);
+  assert_eq!(backend.total_objects(), 1);
+  backend.delete_container("fresh").expect("delete fresh");
+  assert_eq!(backend.total_bytes(), 0);
+  assert_eq!(backend.total_objects(), 0);
+
+  // 2. Delete and recreate container with the same name while a stale write stream is open.
+  backend.create_container("reused").expect("create reused");
+  let mut stale2 = backend.begin_write("reused", "stale.txt").expect("begin stale2");
+  stale2.write_chunk(b"stale-payload").expect("write stale2");
+  backend.delete_container("reused").expect("delete reused");
+  backend.create_container("reused").expect("recreate reused");
+
+  let mut live = backend.begin_write("reused", "fresh.txt").expect("begin live");
+  live.write_chunk(b"ok").expect("write live");
+  live.finish().expect("finish live");
+
+  let stale2_err = stale2.finish().expect_err("stale finish must fail against recreated container");
+  assert!(stale2_err.contains("does not exist"), "unexpected stale2 finish error: {stale2_err}");
+  assert_eq!(backend.list_objects("reused").expect("list reused"), vec!["fresh.txt".to_owned()]);
+  assert!(!backend.has_object("reused", "stale.txt").expect("has stale"));
+  assert_eq!(backend.total_objects(), 1);
+  assert_eq!(backend.total_bytes(), 2);
+
+  // 3. Dropping a stale stream after delete+recreate must not corrupt the recreated container's in-flight bytes.
+  let mut stale3 = backend.begin_write("reused", "drop.txt").expect("begin stale3");
+  stale3.write_chunk(b"1234567890").expect("write stale3");
+  backend.delete_container("reused").expect("delete reused 2");
+  backend.create_container("reused").expect("recreate reused 2");
+  let mut live2 = backend.begin_write("reused", "live2.txt").expect("begin live2");
+  live2.write_chunk(&[b'y'; 100]).expect("write live2");
+  drop(stale3);
+  live2.write_chunk(&[b'z'; 28]).expect("write remaining 28 bytes up to 128");
+  live2.finish().expect("finish live2");
+  assert_eq!(backend.total_bytes(), 128);
+  assert_eq!(backend.total_objects(), 1);
+}

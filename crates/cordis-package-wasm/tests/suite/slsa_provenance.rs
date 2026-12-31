@@ -119,3 +119,63 @@ async fn slsa_provenance_loader_enforcement_caching_revocation_and_ledger_events
   let rev_err = revoked_loader.compile(WasmSource::bytes("plug", wasm), CompileOptions::default().with_envelope(sig_env).with_provenance(dsse)).await.err().expect("expected revocation error");
   assert!(rev_err.to_string().to_ascii_lowercase().contains("revoked"), "expected revocation error, got: {rev_err}");
 }
+
+#[tokio::test]
+async fn slsa_provenance_cached_plugin_revalidation_on_into_component() {
+  use cordis_package_wasm::ComponentOptions;
+
+  let wasm = build_static_plugin_wasm(b"slsa-cached", b"ev");
+  let artifact_kp = MlDsa65Keypair::generate().unwrap();
+  let prov_kp = MlDsa65Keypair::generate().unwrap();
+  let mut trust = TrustStore::new();
+  let _artifact_key_id = trust.insert_with_roles(artifact_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  let prov_key_id = trust.insert_with_roles(prov_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let policy = SlsaProvenancePolicy::new().allow_builder(DEFAULT_SLSA_BUILDER_ID).allow_build_type(DEFAULT_SLSA_BUILD_TYPE);
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_trust_store(trust.clone()).with_trust_policy(WasmTrustPolicy::Strict).with_provenance_policy(policy.clone());
+
+  let sig_env = sign_wasm_artifact(artifact_kp.secret_key(), &wasm, Some("plug".into()), None).unwrap();
+  let dsse = sign_wasm_slsa_provenance(prov_kp.secret_key(), &wasm, "plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
+
+  let compiled = loader.compile(WasmSource::bytes("plug", wasm.clone()), CompileOptions::default().with_envelope(sig_env.clone()).with_provenance(dsse)).await.unwrap().expect("compiled");
+
+  // 1. Valid cached reuse under matching policy succeeds.
+  loader.into_component(compiled.clone(), ComponentOptions::default()).expect("valid cached reuse must succeed");
+
+  // 2. Revoking only the provenance signer rejects cached instantiation and records wasm.rejected.
+  let mut revoked_prov = trust.clone();
+  revoked_prov.revoke(prov_key_id);
+  loader.replace_trust_store(revoked_prov);
+  let before_rev = loader.ledger_snapshot().total_count();
+  let rev_err = loader.into_component(compiled.clone(), ComponentOptions::default()).err().expect("revoked provenance signer must fail");
+  assert!(rev_err.to_string().to_ascii_lowercase().contains("revoked"), "expected revocation error, got: {rev_err}");
+  assert!(loader.ledger_snapshot().total_count() > before_rev);
+  assert!(loader.ledger_snapshot().iter().any(|e| e.kind == "wasm.rejected"));
+
+  // 3. Expiring only the provenance signer rejects cached instantiation and records wasm.rejected.
+  let mut expired_prov = TrustStore::new();
+  expired_prov.insert_with_roles(artifact_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  expired_prov.insert_with_window_and_roles(prov_kp.public_key().clone(), Some(1), Some(2), KeyRoles::WASM_PLUGIN).unwrap();
+  loader.replace_trust_store(expired_prov);
+  let before_exp = loader.ledger_snapshot().total_count();
+  let exp_err = loader.into_component(compiled.clone(), ComponentOptions::default()).err().expect("expired provenance signer must fail");
+  assert!(exp_err.to_string().to_ascii_lowercase().contains("expired"), "expected expiration error, got: {exp_err}");
+  assert!(loader.ledger_snapshot().total_count() > before_exp);
+
+  // 4. Stricter provenance policy on another loader rejects cached plugin compiled under a different policy.
+  let stricter_policy = SlsaProvenancePolicy::new().allow_builder("https://stricter.builder.example/v2").allow_build_type(DEFAULT_SLSA_BUILD_TYPE);
+  let stricter_loader =
+    WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_trust_store(trust.clone()).with_trust_policy(WasmTrustPolicy::Strict).with_provenance_policy(stricter_policy);
+  let pol_err = stricter_loader.into_component(compiled, ComponentOptions::default()).err().expect("stricter policy must reject cached plugin");
+  assert!(pol_err.to_string().contains("policy"), "expected policy mismatch error, got: {pol_err}");
+  assert!(stricter_loader.ledger_snapshot().iter().any(|e| e.kind == "wasm.rejected"));
+
+  // 5. Plugin compiled on a loader without provenance policy must fail on a loader with provenance policy.
+  let no_prov_loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_trust_store(trust.clone()).with_trust_policy(WasmTrustPolicy::Strict);
+  let unverified_prov = no_prov_loader.compile(WasmSource::bytes("plug", wasm), CompileOptions::default().with_envelope(sig_env)).await.unwrap().expect("compiled without provenance");
+  loader.replace_trust_store(trust);
+  let before_missing = loader.ledger_snapshot().total_count();
+  let missing_err = loader.into_component(unverified_prov, ComponentOptions::default()).err().expect("missing provenance metadata must fail");
+  assert!(missing_err.to_string().contains("provenance"), "expected missing provenance error, got: {missing_err}");
+  assert!(loader.ledger_snapshot().total_count() > before_missing);
+}
