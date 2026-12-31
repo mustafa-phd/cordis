@@ -105,9 +105,9 @@ impl OutgoingBodyWriter {
     self.finish_validated(trailers)
   }
 }
-impl core::fmt::Write for OutgoingBodyWriter {
-  fn write_str(&mut self, s: &str) -> core::fmt::Result {
-    self.write_chunk(s.as_bytes()).map_err(|_| core::fmt::Error)
+impl fmt::Write for OutgoingBodyWriter {
+  fn write_str(&mut self, s: &str) -> fmt::Result {
+    self.write_chunk(s.as_bytes()).map_err(|_| fmt::Error)
   }
 }
 #[cfg(feature = "std")]

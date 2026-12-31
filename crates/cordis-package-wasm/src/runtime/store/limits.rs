@@ -172,7 +172,7 @@ impl HostHeapBudget {
   pub(in crate::runtime) fn try_reserve(&self, bytes: usize) -> Option<HostHeapReservation> {
     self.try_reserve_raw(bytes).then(|| HostHeapReservation { budget: self.clone(), bytes })
   }
-  #[cfg(feature = "wasi-http")]
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   pub(in crate::runtime) fn empty_reservation(&self) -> HostHeapReservation {
     HostHeapReservation { budget: self.clone(), bytes: 0 }
   }
@@ -205,7 +205,7 @@ impl HostHeapReservation {
       self.budget.release_raw(actual);
     }
   }
-  #[cfg(feature = "wasi-http")]
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   pub(in crate::runtime) fn try_grow(&mut self, add: usize) -> bool {
     if add == 0 {
       return true;

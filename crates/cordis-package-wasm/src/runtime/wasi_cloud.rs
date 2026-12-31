@@ -17,13 +17,19 @@ wasmtime::component::bindgen!({
   path: "wit/wasi-cloud",
   world: "wasi-cloud",
   with: {
+    "wasi:io": wasmtime_wasi::p2::bindings::io,
     "wasi:keyvalue/store@0.2.0-draft.bucket": WasiKvBucket,
     "wasi:keyvalue/atomics@0.2.0-draft.cas": WasiKvCas,
     "wasi:keyvalue/store@0.2.0-draft2.bucket": WasiKvBucket,
-    "wasi:keyvalue/atomics@0.2.0-draft2.cas": WasiKvCas
+    "wasi:keyvalue/atomics@0.2.0-draft2.cas": WasiKvCas,
+    "wasi:blobstore/types@0.2.0-draft.incoming-value": super::wasi_cloud_blob::WasiBlobIncomingValue,
+    "wasi:blobstore/types@0.2.0-draft.outgoing-value": super::wasi_cloud_blob::WasiBlobOutgoingValue,
+    "wasi:blobstore/container@0.2.0-draft.container": super::wasi_cloud_blob::WasiBlobContainer,
+    "wasi:blobstore/container@0.2.0-draft.stream-object-names": super::wasi_cloud_blob::WasiBlobObjectNameStream,
   },
-  imports: { default: trappable },
+  imports: { default: async | trappable },
 });
+pub(super) use self::wasi::blobstore as blobstore_wit;
 // Required to be `pub` by `wasmtime::component::bindgen!` `with:` re-exports.
 #[allow(unreachable_pub)]
 pub struct WasiKvBucket {
@@ -48,15 +54,15 @@ impl WasiCloudResourceTracker {
     self.live_handles
   }
   #[inline]
-  fn dec(&mut self) {
+  pub(super) fn dec(&mut self) {
     self.live_handles = self.live_handles.saturating_sub(1)
   }
-  fn push<T: 'static + Send>(&mut self, table: &mut ResourceTable, val: T) -> Result<Resource<T>, wasmtime_wasi::ResourceTableError> {
+  pub(super) fn push<T: 'static + Send>(&mut self, table: &mut ResourceTable, val: T) -> Result<Resource<T>, wasmtime_wasi::ResourceTableError> {
     let res = table.push(val)?;
     self.live_handles = self.live_handles.saturating_add(1);
     Ok(res)
   }
-  fn drop_rep<T: 'static + Send>(&mut self, table: &mut ResourceTable, rep: u32) -> wasmtime::Result<()> {
+  pub(super) fn drop_rep<T: 'static + Send>(&mut self, table: &mut ResourceTable, rep: u32) -> wasmtime::Result<()> {
     let _ = table.delete(Resource::<T>::new_own(rep))?;
     self.dec();
     Ok(())
@@ -1040,5 +1046,6 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       )
     })?;
   }
+  super::wasi_cloud_blob::add_to_linker(linker)?;
   Ok(())
 }

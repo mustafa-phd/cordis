@@ -73,6 +73,8 @@ pub struct WasmStoreState {
   #[cfg(feature = "wasi-cloud")]
   pub(super) variables_store: Option<crate::stores::VariablesStore>,
   #[cfg(feature = "wasi-cloud")]
+  pub(super) blob_store: Option<crate::stores::BlobStore>,
+  #[cfg(feature = "wasi-cloud")]
   pub(super) guest_spans_emitted: u32,
   #[cfg(feature = "wasi-cloud")]
   pub(super) guest_metrics_emitted: u32,
@@ -250,6 +252,8 @@ impl WasmStoreState {
       kv_store: spec.kv_store.clone(),
       #[cfg(feature = "wasi-cloud")]
       variables_store: spec.variables_store.clone(),
+      #[cfg(feature = "wasi-cloud")]
+      blob_store: spec.blob_store.clone(),
       #[cfg(feature = "wasi-cloud")]
       guest_spans_emitted: 0,
       #[cfg(feature = "wasi-cloud")]

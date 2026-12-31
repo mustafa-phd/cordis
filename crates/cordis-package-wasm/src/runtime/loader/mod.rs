@@ -122,6 +122,8 @@ pub struct WasmPluginLoader {
   kv_store: Option<crate::stores::KvStore>,
   #[cfg(feature = "wasi-cloud")]
   variables_store: Option<crate::stores::VariablesStore>,
+  #[cfg(feature = "wasi-cloud")]
+  blob_store: Option<crate::stores::BlobStore>,
   wasi_policy_error: Option<String>,
   fs_root: Option<Arc<str>>,
   log_sink: Option<WasmLogSink>,
@@ -248,6 +250,8 @@ impl WasmPluginLoader {
       kv_store: None,
       #[cfg(feature = "wasi-cloud")]
       variables_store: None,
+      #[cfg(feature = "wasi-cloud")]
+      blob_store: None,
       wasi_policy_error: None,
       fs_root: None,
       log_sink,
@@ -327,6 +331,8 @@ impl WasmPluginLoader {
     with_kv_store(store: crate::stores::KvStore) => kv_store = Some(store);
     #[cfg(feature = "wasi-cloud")]
     with_variables_store(store: crate::stores::VariablesStore) => variables_store = Some(store);
+    #[cfg(feature = "wasi-cloud")]
+    with_blob_store(store: crate::stores::BlobStore) => blob_store = Some(store);
     with_trust_policy(p: WasmTrustPolicy) => trust_policy = p;
     with_capabilities(c: WasmCapabilitySet) => capability_ceiling = WasmCapabilityCeilingPolicy::Allowlist(c);
     with_per_plugin_capabilities(c: impl Into<Arc<HashMap<String, WasmCapabilitySet>>>) => capability_ceiling = WasmCapabilityCeilingPolicy::per_plugin(c);
@@ -343,6 +349,7 @@ impl WasmPluginLoader {
     log_sink(&self) -> Option<&WasmLogSink> => self.log_sink.as_ref();
     #[cfg(feature = "wasi-cloud")] kv_store(&self) -> Option<&crate::stores::KvStore> => self.kv_store.as_ref();
     #[cfg(feature = "wasi-cloud")] variables_store(&self) -> Option<&crate::stores::VariablesStore> => self.variables_store.as_ref();
+    #[cfg(feature = "wasi-cloud")] blob_store(&self) -> Option<&crate::stores::BlobStore> => self.blob_store.as_ref();
     wasi_policy(&self) -> &WasmWasiPolicy => &self.wasi_policy.policy;
     module_root(&self) -> Option<&Path> => self.module_root.as_deref();
     capabilities(&self) -> &WasmCapabilitySet => self.capability_ceiling.as_allowlist();
@@ -378,7 +385,7 @@ macro_rules! loader_cap_builders {
     }
   };
 }
-loader_cap_builders!(with_allowed_inject, with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides);
+loader_cap_builders!(with_allowed_inject, with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides, with_allowed_blob_containers);
 impl WasmPluginLoader {
   fn verify_manifest_signature_with_store(
     &self, trust_store: &TrustStore, m: &WasmPluginManifest, digest: Blake3Hash, env: &WasmSignedEnvelope, manifest_digest: Blake3Hash,

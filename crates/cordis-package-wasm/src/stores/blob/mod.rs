@@ -1,0 +1,307 @@
+mod fs;
+mod memory;
+
+pub use fs::FsBlobBackend;
+pub use memory::MemoryBlobBackend;
+
+use std::{
+  path::Path,
+  sync::Arc,
+  time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Semaphore;
+
+pub const DEFAULT_MAX_BLOB_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_BLOB_CONTAINER_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_BLOB_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_MAX_BLOB_OBJECTS_PER_CONTAINER: usize = 10_000;
+pub const DEFAULT_MAX_BLOB_TOTAL_OBJECTS: usize = 100_000;
+pub const DEFAULT_MAX_BLOB_CONTAINERS: usize = 1_024;
+pub const DEFAULT_MAX_BLOB_NAME_BYTES: usize = 256;
+pub(crate) const BLOB_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const DEFAULT_MAX_CONCURRENT_BLOCKING_OPS: usize = 32;
+
+/// Quota limits enforced by built-in `BlobBackend` implementations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobQuotaConfig {
+  pub max_object_bytes: u64,
+  pub max_container_bytes: u64,
+  pub max_total_bytes: u64,
+  pub max_objects_per_container: usize,
+  pub max_total_objects: usize,
+  pub max_containers: usize,
+}
+
+impl Default for BlobQuotaConfig {
+  fn default() -> Self {
+    Self {
+      max_object_bytes: DEFAULT_MAX_BLOB_OBJECT_BYTES,
+      max_container_bytes: DEFAULT_MAX_BLOB_CONTAINER_BYTES,
+      max_total_bytes: DEFAULT_MAX_BLOB_TOTAL_BYTES,
+      max_objects_per_container: DEFAULT_MAX_BLOB_OBJECTS_PER_CONTAINER,
+      max_total_objects: DEFAULT_MAX_BLOB_TOTAL_OBJECTS,
+      max_containers: DEFAULT_MAX_BLOB_CONTAINERS,
+    }
+  }
+}
+
+impl BlobQuotaConfig {
+  pub const fn with_max_object_bytes(mut self, max: u64) -> Self {
+    self.max_object_bytes = max;
+    self
+  }
+  pub const fn with_max_container_bytes(mut self, max: u64) -> Self {
+    self.max_container_bytes = max;
+    self
+  }
+  pub const fn with_max_total_bytes(mut self, max: u64) -> Self {
+    self.max_total_bytes = max;
+    self
+  }
+  pub const fn with_max_objects_per_container(mut self, max: usize) -> Self {
+    self.max_objects_per_container = max;
+    self
+  }
+  pub const fn with_max_total_objects(mut self, max: usize) -> Self {
+    self.max_total_objects = max;
+    self
+  }
+  pub const fn with_max_containers(mut self, max: usize) -> Self {
+    self.max_containers = max;
+    self
+  }
+}
+
+/// Container metadata returned by `wasi:blobstore/container.info`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobContainerMetadata {
+  pub name: String,
+  pub created_at: u64,
+}
+
+/// Object metadata returned by `wasi:blobstore/container.object-info`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobObjectMetadata {
+  pub name: String,
+  pub container: String,
+  pub created_at: u64,
+  pub size: u64,
+}
+
+/// Fully qualified `(container, object)` identifier for copy/move operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobObjectId {
+  pub container: String,
+  pub object: String,
+}
+
+/// Streaming read handle returned by [`BlobBackend::open_read`].
+pub trait BlobReadStream: Send {
+  /// Exact byte length of the opened `[start, end]` range.
+  fn size(&self) -> u64;
+  /// Reads up to `max_bytes` from the stream. Returns `Ok(None)` at EOF.
+  fn read_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, String>;
+}
+
+/// Streaming write handle returned by [`BlobBackend::begin_write`].
+/// Dropping without calling [`BlobWriteStream::finish`] must abort cleanly and leave no partial object.
+pub trait BlobWriteStream: Send {
+  fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String>;
+  fn finish(self: Box<Self>) -> Result<(), String>;
+}
+
+/// Pluggable object storage backend for [`BlobStore`] and `wasi:blobstore@0.2.0-draft`.
+pub trait BlobBackend: Send + Sync + 'static {
+  fn create_container(&self, name: &str) -> Result<(), String>;
+  fn get_container_info(&self, name: &str) -> Result<BlobContainerMetadata, String>;
+  fn delete_container(&self, name: &str) -> Result<(), String>;
+  fn container_exists(&self, name: &str) -> Result<bool, String>;
+  fn list_objects(&self, container: &str) -> Result<Vec<String>, String>;
+  fn has_object(&self, container: &str, object: &str) -> Result<bool, String>;
+  fn object_info(&self, container: &str, object: &str) -> Result<BlobObjectMetadata, String>;
+  fn open_read(&self, container: &str, object: &str, start: u64, end: u64) -> Result<Box<dyn BlobReadStream>, String>;
+  fn begin_write(&self, container: &str, object: &str) -> Result<Box<dyn BlobWriteStream>, String>;
+  fn delete_object(&self, container: &str, object: &str) -> Result<(), String>;
+  fn delete_objects(&self, container: &str, objects: &[String]) -> Result<(), String> {
+    for obj in objects {
+      self.delete_object(container, obj)?;
+    }
+    Ok(())
+  }
+  fn clear(&self, container: &str) -> Result<(), String>;
+  fn copy_object(&self, src: &BlobObjectId, dest: &BlobObjectId) -> Result<(), String> {
+    let meta = self.object_info(&src.container, &src.object)?;
+    let mut reader = self.open_read(&src.container, &src.object, 0, meta.size.saturating_sub(1))?;
+    let mut writer = self.begin_write(&dest.container, &dest.object)?;
+    while let Some(chunk) = reader.read_chunk(BLOB_STREAM_CHUNK_BYTES)? {
+      writer.write_chunk(&chunk)?;
+    }
+    writer.finish()
+  }
+  fn move_object(&self, src: &BlobObjectId, dest: &BlobObjectId) -> Result<(), String> {
+    if src == dest {
+      let _ = self.object_info(&src.container, &src.object)?;
+      return Ok(());
+    }
+    self.copy_object(src, dest)?;
+    self.delete_object(&src.container, &src.object)
+  }
+}
+
+/// Strictly validates a container or object name before calling any backend.
+/// Rejects empty names, names exceeding `DEFAULT_MAX_BLOB_NAME_BYTES`, NUL bytes,
+/// path separators (`/` and `\`), and `.` or `..` traversal segments.
+pub fn validate_blob_name(kind: &str, name: &str) -> Result<(), String> {
+  if name.is_empty() {
+    return Err(format!("invalid blob {kind} name: cannot be empty"));
+  }
+  if name.len() > DEFAULT_MAX_BLOB_NAME_BYTES {
+    return Err(format!("invalid blob {kind} name: length {} exceeds maximum ({DEFAULT_MAX_BLOB_NAME_BYTES} bytes)", name.len()));
+  }
+  if name == "." || name == ".." || name.contains("..") {
+    return Err(format!("invalid blob {kind} name {name:?}: path traversal segment is forbidden"));
+  }
+  if name.bytes().any(|b| b == 0 || b == b'/' || b == b'\\') {
+    return Err(format!("invalid blob {kind} name {name:?}: contains forbidden path separator or NUL byte"));
+  }
+  Ok(())
+}
+
+/// Resolves an inclusive `[start, end]` byte range against an object of `size` bytes.
+/// Returns `(start, len)` for the slice.
+pub(crate) fn resolve_inclusive_range(size: u64, start: u64, end: u64) -> Result<(u64, u64), String> {
+  if start > end {
+    return Err(format!("invalid byte range: start ({start}) > end ({end})"));
+  }
+  if size == 0 {
+    if start == 0 {
+      return Ok((0, 0));
+    }
+    return Err(format!("byte range start ({start}) exceeds empty object size"));
+  }
+  if start >= size {
+    return Err(format!("byte range start ({start}) exceeds object size ({size})"));
+  }
+  let eff_end = end.min(size - 1);
+  Ok((start, eff_end - start + 1))
+}
+
+#[inline]
+pub(crate) fn now_unix_secs() -> u64 {
+  SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Pluggable host blob store shared across WASM plugin instances.
+#[derive(Clone)]
+pub struct BlobStore {
+  backend: Arc<dyn BlobBackend>,
+  blocking_sem: Arc<Semaphore>,
+}
+
+impl Default for BlobStore {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl BlobStore {
+  /// Creates an in-memory `BlobStore` with default quotas.
+  pub fn new() -> Self {
+    Self::with_backend(MemoryBlobBackend::new())
+  }
+  /// Creates an in-memory `BlobStore` with custom quotas.
+  pub fn with_memory_quotas(quotas: BlobQuotaConfig) -> Self {
+    Self::with_backend(MemoryBlobBackend::with_quotas(quotas))
+  }
+  /// Creates a `cordis-fs`-confined filesystem `BlobStore` rooted at `root`.
+  pub fn with_fs(root: impl AsRef<Path>) -> Result<Self, String> {
+    Ok(Self::with_backend(FsBlobBackend::open(root)?))
+  }
+  /// Creates a `cordis-fs`-confined filesystem `BlobStore` rooted at `root` with custom quotas.
+  pub fn with_fs_quotas(root: impl AsRef<Path>, quotas: BlobQuotaConfig) -> Result<Self, String> {
+    Ok(Self::with_backend(FsBlobBackend::open_with_quotas(root, quotas)?))
+  }
+  /// Wraps a custom [`BlobBackend`] implementation.
+  pub fn with_backend(backend: impl BlobBackend) -> Self {
+    Self { backend: Arc::new(backend), blocking_sem: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_BLOCKING_OPS)) }
+  }
+  /// Runs a blocking backend operation on Tokio's blocking pool with bounded concurrency.
+  pub(crate) async fn run_blocking<T: Send + 'static>(&self, op: impl FnOnce(Self) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let _permit = self.blocking_sem.acquire().await.map_err(|_| "blobstore blocking executor closed".to_owned())?;
+    let this = self.clone();
+    tokio::task::spawn_blocking(move || op(this)).await.map_err(|e| format!("blobstore task failed: {e}"))?
+  }
+  pub fn create_container(&self, name: &str) -> Result<(), String> {
+    validate_blob_name("container", name)?;
+    self.backend.create_container(name)
+  }
+  pub fn get_container_info(&self, name: &str) -> Result<BlobContainerMetadata, String> {
+    validate_blob_name("container", name)?;
+    self.backend.get_container_info(name)
+  }
+  pub fn delete_container(&self, name: &str) -> Result<(), String> {
+    validate_blob_name("container", name)?;
+    self.backend.delete_container(name)
+  }
+  pub fn container_exists(&self, name: &str) -> Result<bool, String> {
+    validate_blob_name("container", name)?;
+    self.backend.container_exists(name)
+  }
+  pub fn list_objects(&self, container: &str) -> Result<Vec<String>, String> {
+    validate_blob_name("container", container)?;
+    self.backend.list_objects(container)
+  }
+  pub fn has_object(&self, container: &str, object: &str) -> Result<bool, String> {
+    validate_blob_name("container", container)?;
+    validate_blob_name("object", object)?;
+    self.backend.has_object(container, object)
+  }
+  pub fn object_info(&self, container: &str, object: &str) -> Result<BlobObjectMetadata, String> {
+    validate_blob_name("container", container)?;
+    validate_blob_name("object", object)?;
+    self.backend.object_info(container, object)
+  }
+  pub fn open_read(&self, container: &str, object: &str, start: u64, end: u64) -> Result<Box<dyn BlobReadStream>, String> {
+    validate_blob_name("container", container)?;
+    validate_blob_name("object", object)?;
+    if start > end {
+      return Err(format!("invalid byte range: start ({start}) > end ({end})"));
+    }
+    self.backend.open_read(container, object, start, end)
+  }
+  pub fn begin_write(&self, container: &str, object: &str) -> Result<Box<dyn BlobWriteStream>, String> {
+    validate_blob_name("container", container)?;
+    validate_blob_name("object", object)?;
+    self.backend.begin_write(container, object)
+  }
+  pub fn delete_object(&self, container: &str, object: &str) -> Result<(), String> {
+    validate_blob_name("container", container)?;
+    validate_blob_name("object", object)?;
+    self.backend.delete_object(container, object)
+  }
+  pub fn delete_objects(&self, container: &str, objects: &[String]) -> Result<(), String> {
+    validate_blob_name("container", container)?;
+    for obj in objects {
+      validate_blob_name("object", obj)?;
+    }
+    self.backend.delete_objects(container, objects)
+  }
+  pub fn clear(&self, container: &str) -> Result<(), String> {
+    validate_blob_name("container", container)?;
+    self.backend.clear(container)
+  }
+  pub fn copy_object(&self, src: &BlobObjectId, dest: &BlobObjectId) -> Result<(), String> {
+    validate_blob_name("container", &src.container)?;
+    validate_blob_name("object", &src.object)?;
+    validate_blob_name("container", &dest.container)?;
+    validate_blob_name("object", &dest.object)?;
+    self.backend.copy_object(src, dest)
+  }
+  pub fn move_object(&self, src: &BlobObjectId, dest: &BlobObjectId) -> Result<(), String> {
+    validate_blob_name("container", &src.container)?;
+    validate_blob_name("object", &src.object)?;
+    validate_blob_name("container", &dest.container)?;
+    validate_blob_name("object", &dest.object)?;
+    self.backend.move_object(src, dest)
+  }
+}

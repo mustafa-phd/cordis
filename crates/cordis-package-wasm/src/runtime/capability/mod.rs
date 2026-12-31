@@ -27,7 +27,7 @@ pub fn format_capability_denial_with_source(plugin: Option<&str>, kind: &str, ta
   let hint = match source {
     CapabilitySource::Manifest => format!("add to manifest `{field}`"),
     CapabilitySource::Loader => match field {
-      "allowed_inject" | "allowed_events" | "allowed_outbound_hosts" | "allowed_env" | "allowed_kv_stores" | "allowed_variables" | "allowed_provides" => {
+      "allowed_inject" | "allowed_events" | "allowed_outbound_hosts" | "allowed_env" | "allowed_kv_stores" | "allowed_variables" | "allowed_provides" | "allowed_blob_containers" => {
         format!("grant via `WasmPluginLoader::with_{field}`")
       }
       "fs_root" => "configure via `WasmPluginLoader::with_fs_root`".into(),
@@ -53,6 +53,7 @@ pub struct WasmCapabilitySet {
   pub(super) allowed_kv_stores: CapStringSet,
   pub(super) allowed_variables: CapStringSet,
   pub(super) allowed_provides: CapStringSet,
+  pub(super) allowed_blob_containers: CapStringSet,
 }
 
 impl CapStringSet {
@@ -118,7 +119,9 @@ impl WasmCapabilitySet {
   }
   pub fn is_empty(&self) -> bool {
     self.allowed_outbound_hosts.is_empty()
-      && [&self.allowed_inject, &self.allowed_events, &self.allowed_env, &self.allowed_kv_stores, &self.allowed_variables, &self.allowed_provides].iter().all(|s| s.is_empty())
+      && [&self.allowed_inject, &self.allowed_events, &self.allowed_env, &self.allowed_kv_stores, &self.allowed_variables, &self.allowed_provides, &self.allowed_blob_containers]
+        .iter()
+        .all(|s| s.is_empty())
   }
   pub fn clamp_to_policy(&self, policy: &WasmCapabilityCeilingPolicy, trust_verified: bool) -> Self {
     self.clamp_to_policy_for_plugin(policy, "", trust_verified)
@@ -135,6 +138,7 @@ impl WasmCapabilitySet {
       allowed_kv_stores: f(&self.allowed_kv_stores, &other.allowed_kv_stores),
       allowed_variables: f(&self.allowed_variables, &other.allowed_variables),
       allowed_provides: f(&self.allowed_provides, &other.allowed_provides),
+      allowed_blob_containers: f(&self.allowed_blob_containers, &other.allowed_blob_containers),
     }
   }
   pub fn from_manifest(m: &WasmPluginManifest) -> Result<Self, WasmHostError> {
@@ -146,6 +150,7 @@ impl WasmCapabilitySet {
       allowed_kv_stores: CapStringSet::from_hash_set(m.allowed_kv_stores.clone()),
       allowed_variables: CapStringSet::from_hash_set(m.allowed_variables.clone()),
       allowed_provides: CapStringSet::from_hash_set(m.allowed_provides.clone()),
+      allowed_blob_containers: CapStringSet::from_hash_set(m.allowed_blob_containers.clone()),
     })
   }
   pub fn clamp_to(&self, ceiling: &Self) -> Self {
@@ -170,6 +175,7 @@ impl WasmCapabilitySet {
     with_allowed_kv_stores, allowed_kv_stores => allowed_kv_stores;
     with_allowed_variables, allowed_variables => allowed_variables;
     with_allowed_provides, allowed_provides => allowed_provides;
+    with_allowed_blob_containers, allowed_blob_containers => allowed_blob_containers;
   }
   pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, hosts: I) -> Result<Self, WasmHostError> {
     let pats: Vec<S> = hosts.into_iter().collect();

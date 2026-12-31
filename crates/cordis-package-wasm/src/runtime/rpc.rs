@@ -316,6 +316,9 @@ impl WasmRpcCallerContext {
   pub fn check_kv_store(&self, s: &str) -> Result<(), String> {
     self.check_set("kv store", s, "allowed_kv_stores", |c| &c.allowed_kv_stores)
   }
+  pub fn check_blob_container(&self, container: &str) -> Result<(), String> {
+    self.check_set("blob container", container, "allowed_blob_containers", |c| &c.allowed_blob_containers)
+  }
   #[inline]
   pub fn is_variable_allowed(&self, k: &str) -> bool {
     self.capabilities.as_deref().is_none_or(|c| c.allowed_variables.contains(k))
@@ -370,7 +373,7 @@ macro_rules! caller_cap_setters {
     }
   };
 }
-caller_cap_setters! { with_allowed_inject => allowed_inject; with_allowed_env => allowed_env; with_allowed_kv_stores => allowed_kv_stores; with_allowed_variables => allowed_variables; }
+caller_cap_setters! { with_allowed_inject => allowed_inject; with_allowed_env => allowed_env; with_allowed_kv_stores => allowed_kv_stores; with_allowed_variables => allowed_variables; with_allowed_blob_containers => allowed_blob_containers; }
 macro_rules! caller_limit_getters {
   ($($field:ident: $ty:ty),+ $(,)?) => {
     impl WasmRpcCallerContext { $(pub fn $field(&self) -> $ty { self.limits.$field })+ }

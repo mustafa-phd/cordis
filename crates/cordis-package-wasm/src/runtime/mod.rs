@@ -11,11 +11,13 @@ pub(crate) mod http_policy;
 mod loader;
 mod rpc;
 mod store;
-#[cfg(any(feature = "wasi-http", feature = "bridges"))]
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud", feature = "bridges"))]
 pub(crate) mod stream_core;
 pub(crate) mod trace;
 #[cfg(feature = "wasi-cloud")]
 mod wasi_cloud;
+#[cfg(feature = "wasi-cloud")]
+mod wasi_cloud_blob;
 #[cfg(feature = "wasi-http")]
 mod wasi_http;
 mod wasi_meter;
