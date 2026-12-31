@@ -1240,9 +1240,9 @@ fn mono_50_listener_sync_dispatch_zst_and_stateful_ordering_dispose_and_panic() 
 }
 
 #[test]
-fn wave2_scoped_repr_is_16_bytes() {
-  assert_eq!(std::mem::size_of::<cordis_core::Scoped<()>>(), 16);
-  assert_eq!(std::mem::size_of::<cordis_core::Scoped<u64>>(), 16);
+fn wave2_scoped_repr_is_24_bytes_inline() {
+  assert_eq!(std::mem::size_of::<cordis_core::Scoped<()>>(), 3 * std::mem::size_of::<usize>());
+  assert_eq!(std::mem::size_of::<cordis_core::Scoped<u64>>(), 3 * std::mem::size_of::<usize>());
 }
 
 #[tokio::test]

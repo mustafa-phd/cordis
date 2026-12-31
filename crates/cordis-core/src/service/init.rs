@@ -359,9 +359,15 @@ impl FactorySlot<AsyncFactoryFn> {
 }
 
 #[derive(Default)]
+struct ScopeDisposables {
+  items: Vec<Disposable>,
+  pending_err: Option<CoreError>,
+}
+
+#[derive(Default)]
 struct ScopeStoreInner {
   instances: RwLock<FastMap<u64, AnyArc>>,
-  disposables: Mutex<Vec<Disposable>>,
+  disposables: Mutex<ScopeDisposables>,
   owner_hook: Mutex<Option<Disposable>>,
   checking_done: Notify,
 }
@@ -402,7 +408,7 @@ impl ScopeStore {
       SCOPE_CHECKING => return false,
       _ => {}
     }
-    self.state.get().is_none_or(|inner| lock(&inner.disposables).iter().all(Disposable::is_sync_disposable))
+    self.state.get().is_none_or(|inner| lock(&inner.disposables).items.iter().all(Disposable::is_sync_disposable))
   }
   pub(super) fn attach_disposable_inner(self: &Arc<Self>, disp: Disposable, attach_owner: bool) -> Result<(), CoreError> {
     if !self.is_open() {
@@ -411,17 +417,17 @@ impl ScopeStore {
     let inner = self.inner();
     let disp_id = disp.id();
     {
-      let mut list = lock(&inner.disposables);
+      let mut state = lock(&inner.disposables);
       if self.disposed.load(Ordering::SeqCst) != SCOPE_OPEN {
         return Err(CoreError::Disposed);
       }
-      list.push(disp);
+      state.items.push(disp);
     }
     if attach_owner && lock(&inner.owner_hook).is_none() && !self.is_disposed_inner() {
       let Some(hook) = self.owner_fiber.upgrade().and_then(|owner| owner.attach_scope_store(Arc::clone(self)).ok()) else {
-        let mut list = lock(&inner.disposables);
-        if let Some(pos) = list.iter().rposition(|d| d.id() == disp_id) {
-          list.remove(pos);
+        let mut state = lock(&inner.disposables);
+        if let Some(pos) = state.items.iter().rposition(|d| d.id() == disp_id) {
+          state.items.remove(pos);
         }
         return Err(CoreError::Disposed);
       };
@@ -440,11 +446,11 @@ impl ScopeStore {
       hook.detach_from_owner();
     }
   }
-  fn drain_disposables(inner: &ScopeStoreInner) -> Vec<Disposable> {
-    std::mem::take(&mut *lock(&inner.disposables))
+  fn drain_disposables(inner: &ScopeStoreInner) -> (Vec<Disposable>, Option<CoreError>) {
+    let mut state = lock(&inner.disposables);
+    (std::mem::take(&mut state.items), state.pending_err.take())
   }
-  fn finish_dispose_sync(&self, inner: &ScopeStoreInner, drained: Vec<Disposable>) -> Result<(), CoreError> {
-    let mut first_err = None;
+  fn finish_dispose_sync(&self, inner: &ScopeStoreInner, drained: Vec<Disposable>, mut first_err: Option<CoreError>) -> Result<(), CoreError> {
     let mut pending = Vec::new();
     for d in drained.into_iter().rev() {
       match d.dispose_sync() {
@@ -456,9 +462,12 @@ impl ScopeStore {
     if !pending.is_empty() {
       pending.reverse();
       {
-        let mut list = lock(&inner.disposables);
-        pending.append(&mut *list);
-        *list = pending;
+        let mut state = lock(&inner.disposables);
+        pending.append(&mut state.items);
+        state.items = pending;
+        if let Some(err) = first_err {
+          state.pending_err.get_or_insert(err);
+        }
       }
       self.finish_checking(SCOPE_OPEN);
       return Err(CoreError::AsyncDisposalRequired);
@@ -485,34 +494,34 @@ impl ScopeStore {
         self.finish_checking(SCOPE_DISPOSED);
         return Ok(());
       };
-      let drained = {
-        let mut list = lock(&inner.disposables);
-        if list.iter().any(|d| !d.is_sync_disposable()) {
-          drop(list);
+      let (drained, prior_err) = {
+        let mut state = lock(&inner.disposables);
+        if state.items.iter().any(|d| !d.is_sync_disposable()) {
+          drop(state);
           self.finish_checking(SCOPE_OPEN);
           return Err(CoreError::AsyncDisposalRequired);
         }
-        std::mem::take(&mut *list)
+        (std::mem::take(&mut state.items), state.pending_err.take())
       };
-      return self.finish_dispose_sync(inner, drained);
+      return self.finish_dispose_sync(inner, drained, prior_err);
     };
-    let drained = {
-      let mut list = lock(&inner.disposables);
+    let (drained, prior_err) = {
+      let mut state = lock(&inner.disposables);
       match self.disposed.load(Ordering::SeqCst) {
         SCOPE_DISPOSED => return Ok(()),
         SCOPE_CHECKING => return Err(CoreError::AsyncDisposalRequired),
         _ => {}
       }
-      if list.iter().any(|d| !d.is_sync_disposable()) {
+      if state.items.iter().any(|d| !d.is_sync_disposable()) {
         return Err(CoreError::AsyncDisposalRequired);
       }
       match self.disposed.compare_exchange(SCOPE_OPEN, SCOPE_CHECKING, Ordering::SeqCst, Ordering::SeqCst) {
-        Ok(_) => std::mem::take(&mut *list),
+        Ok(_) => (std::mem::take(&mut state.items), state.pending_err.take()),
         Err(SCOPE_DISPOSED) => return Ok(()),
         Err(_) => return Err(CoreError::AsyncDisposalRequired),
       }
     };
-    self.finish_dispose_sync(inner, drained)
+    self.finish_dispose_sync(inner, drained, prior_err)
   }
   pub(super) fn dispose_inner(&self) -> BoxFuture<'_, Result<(), CoreError>> {
     Box::pin(async move {
@@ -532,9 +541,8 @@ impl ScopeStore {
       let Some(inner) = self.state.get() else {
         return Ok(());
       };
-      let drained = Self::drain_disposables(inner);
+      let (drained, mut first_err) = Self::drain_disposables(inner);
       Self::detach_owner_hook(inner);
-      let mut first_err = None;
       for d in drained.into_iter().rev() {
         if let Err(e) = d.dispose().await {
           first_err = first_err.or(Some(e));
