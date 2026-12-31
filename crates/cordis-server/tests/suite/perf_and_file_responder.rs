@@ -925,3 +925,179 @@ async fn wave1_single_file_root_cache_eviction_above_64_roots() {
     assert_eq!(nf.content_length(), Some(format!("payload-{i}").len() as u64));
   }
 }
+
+#[cfg(feature = "forwarded")]
+#[tokio::test]
+async fn rtl_forwarded_headers_resist_leftmost_spoofing_and_handle_rfc7239() {
+  use cordis_server::forwarded::TrustProxyConfig;
+  use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+  let proxy_peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+  let client_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+  let untrusted_peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+
+  // 1. Spoofed leftmost X-Forwarded-Proto & X-Forwarded-Host behind appending single proxy
+  for tp in [TrustProxyConfig::Hops(1), TrustProxyConfig::Ranges(vec!["10.0.0.0/8".into()])] {
+    let req = Request::get("/inspect")
+      .with_remote_ip(proxy_peer)
+      .with_trust_proxy(tp.clone())
+      .with_header("host", "fallback.local")
+      .with_header("x-forwarded-for", "1.2.3.4, 198.51.100.9")
+      .with_header("x-forwarded-proto", "https, http")
+      .with_header("x-forwarded-host", "evil.example, app.example");
+    assert_eq!(req.client_ip(), Some(client_ip), "tp={tp:?}");
+    assert_eq!(req.scheme(), "http", "tp={tp:?} must ignore spoofed leftmost proto");
+    assert!(!req.is_secure(), "tp={tp:?}");
+    assert_eq!(req.host(), Some("app.example"), "tp={tp:?} must ignore spoofed leftmost host");
+  }
+
+  // All(true) without XFF still trusts only 1 hop (direct peer) for proto/host
+  let all_no_xff = Request::get("/inspect")
+    .with_remote_ip(proxy_peer)
+    .with_trust_proxy(TrustProxyConfig::All(true))
+    .with_header("host", "fallback.local")
+    .with_header("x-forwarded-proto", "https, http")
+    .with_header("x-forwarded-host", "evil.example, app.example");
+  assert_eq!(all_no_xff.scheme(), "http");
+  assert_eq!(all_no_xff.host(), Some("app.example"));
+
+  // Invalid or empty trusted rightmost X-Forwarded-Host/Proto must fall back rather than leak spoofed leftmost
+  let bad_trusted = Request::get("/inspect")
+    .with_remote_ip(proxy_peer)
+    .with_trust_proxy(TrustProxyConfig::Hops(1))
+    .with_header("host", "fallback.local")
+    .with_header("x-forwarded-proto", "https, ")
+    .with_header("x-forwarded-host", "evil.example, bad host!!");
+  assert_eq!(bad_trusted.scheme(), "http");
+  assert_eq!(bad_trusted.host(), Some("fallback.local"));
+
+  // 2. Multiple header lines walked right-to-left (last line to first)
+  let multi_line = Request::get("/inspect")
+    .with_remote_ip(proxy_peer)
+    .with_trust_proxy(TrustProxyConfig::Hops(1))
+    .with_header("host", "fallback.local")
+    .with_append_header("x-forwarded-for", "1.2.3.4")
+    .with_append_header("x-forwarded-for", "198.51.100.9")
+    .with_append_header("x-forwarded-proto", "https")
+    .with_append_header("x-forwarded-proto", "http")
+    .with_append_header("x-forwarded-host", "evil.example")
+    .with_append_header("x-forwarded-host", "app.example");
+  assert_eq!(multi_line.client_ip(), Some(client_ip));
+  assert_eq!(multi_line.scheme(), "http");
+  assert_eq!(multi_line.host(), Some("app.example"));
+
+  // Multiple RFC 7239 Forwarded lines
+  let multi_fwd = Request::get("/inspect")
+    .with_remote_ip(proxy_peer)
+    .with_trust_proxy(TrustProxyConfig::Ranges(vec!["10.0.0.0/8".into()]))
+    .with_header("host", "fallback.local")
+    .with_append_header("forwarded", "for=1.2.3.4;proto=https;host=evil.example")
+    .with_append_header("forwarded", "for=198.51.100.9;proto=http;host=app.example");
+  assert_eq!(multi_fwd.client_ip(), Some(client_ip));
+  assert_eq!(multi_fwd.scheme(), "http");
+  assert_eq!(multi_fwd.host(), Some("app.example"));
+
+  // 3. Multi-hop trusted proxy chains (Edge 10.0.0.2 -> Internal 10.0.0.1)
+  for tp in [TrustProxyConfig::Hops(2), TrustProxyConfig::Ranges(vec!["10.0.0.0/8".into()])] {
+    let two_hop = Request::get("/inspect")
+      .with_remote_ip(proxy_peer)
+      .with_trust_proxy(tp.clone())
+      .with_header("host", "internal.local")
+      .with_header("x-forwarded-for", "1.2.3.4, 198.51.100.9, 10.0.0.2")
+      .with_header("x-forwarded-proto", "http, https, http")
+      .with_header("x-forwarded-host", "evil.example, app.example, internal.local");
+    assert_eq!(two_hop.client_ip(), Some(client_ip), "tp={tp:?}");
+    assert_eq!(two_hop.ips(), vec![client_ip, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))], "tp={tp:?}");
+    assert_eq!(two_hop.scheme(), "https", "tp={tp:?} must pick edge proxy proto");
+    assert_eq!(two_hop.host(), Some("app.example"), "tp={tp:?} must pick edge proxy host");
+  }
+
+  // 4. RFC 7239 Forwarded with missing or invalid leftmost for=
+  for tp in [TrustProxyConfig::Hops(1), TrustProxyConfig::Hops(2), TrustProxyConfig::Ranges(vec!["10.0.0.0/8".into()]), TrustProxyConfig::All(true)] {
+    let missing_for = Request::get("/inspect")
+      .with_remote_ip(proxy_peer)
+      .with_trust_proxy(tp.clone())
+      .with_header("host", "fallback.local")
+      .with_header("forwarded", "proto=https, for=198.51.100.9;proto=http;host=app.example");
+    assert_eq!(missing_for.client_ip(), Some(client_ip), "tp={tp:?}");
+    assert_eq!(missing_for.scheme(), "http", "tp={tp:?}");
+    assert_eq!(missing_for.host(), Some("app.example"), "tp={tp:?}");
+  }
+
+  // RFC 7239 multi-hop with obfuscated leftmost for= stops right-to-left at invalid token
+  let obf_fwd = Request::get("/inspect")
+    .with_remote_ip(proxy_peer)
+    .with_trust_proxy(TrustProxyConfig::Ranges(vec!["10.0.0.0/8".into()]))
+    .with_header("host", "fallback.local")
+    .with_header("forwarded", "for=_hidden;proto=http;host=evil.example, for=\"[2001:db8::9]:443\";proto=https;host=\"edge.example:443\", for=10.0.0.2;proto=http;host=internal.local");
+  assert_eq!(obf_fwd.client_ip(), Some(IpAddr::V6("2001:db8::9".parse::<Ipv6Addr>().unwrap())));
+  assert_eq!(obf_fwd.scheme(), "https");
+  assert_eq!(obf_fwd.host(), Some("edge.example:443"));
+
+  // 5. Untrusted peer ignores all forwarded headers
+  let untrusted = Request::get("/inspect")
+    .with_remote_ip(untrusted_peer)
+    .with_trust_proxy(TrustProxyConfig::Ranges(vec!["10.0.0.0/8".into()]))
+    .with_header("host", "real.example")
+    .with_header("forwarded", "for=198.51.100.9;proto=https;host=evil.example");
+  assert_eq!(untrusted.client_ip(), Some(untrusted_peer));
+  assert_eq!(untrusted.scheme(), "http");
+  assert_eq!(untrusted.host(), Some("real.example"));
+}
+
+#[cfg(all(feature = "forwarded", feature = "rate-limit"))]
+#[tokio::test]
+async fn rate_limit_client_ip_extractor_matches_request_client_ip_for_rfc7239_forwarded() {
+  use cordis_core::Context;
+  use cordis_server::forwarded::TrustProxyConfig;
+  use cordis_server::middleware::rate_limit::{self, ClientIpKeyExtractor, KeyExtractor, RateLimitConfig};
+  use cordis_server::{RouteOptionValue, RouteOptions, Server, ServerConfig};
+  use std::net::{IpAddr, Ipv4Addr};
+
+  // Verify additive RouteOptionValue From impls
+  let opts = RouteOptions::new().with_meta("enabled", true).with_meta("retries", 3_i64).with_meta("tag", String::from("rl"));
+  assert_eq!(opts.metadata.get("enabled"), Some(&RouteOptionValue::Bool(true)));
+  assert_eq!(opts.metadata.get("retries"), Some(&RouteOptionValue::Int(3)));
+  assert_eq!(opts.metadata.get("tag"), Some(&RouteOptionValue::String("rl".into())));
+
+  let proxy_peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+  let untrusted_peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+  let tp = TrustProxyConfig::Ranges(vec!["10.0.0.0/8".into()]);
+  let extractor = ClientIpKeyExtractor::new(&tp);
+
+  // Parity checks between ClientIpKeyExtractor::extract and Request::client_ip
+  let cases = [
+    Request::get("/rl").with_remote_ip(proxy_peer).with_trust_proxy(tp.clone()).with_header("forwarded", "proto=https, for=198.51.100.9;proto=http;host=app.example"),
+    Request::get("/rl")
+      .with_remote_ip(proxy_peer)
+      .with_trust_proxy(tp.clone())
+      .with_append_header("forwarded", "for=1.2.3.4;proto=https")
+      .with_append_header("forwarded", "for=\"[2001:db8::9]:443\", for=10.0.0.2"),
+    Request::get("/rl").with_remote_ip(untrusted_peer).with_trust_proxy(tp.clone()).with_header("forwarded", "for=198.51.100.9"),
+    Request::get("/rl").with_remote_ip("::ffff:203.0.113.7".parse().unwrap()).with_trust_proxy(TrustProxyConfig::None).with_header("forwarded", "for=198.51.100.9"),
+  ];
+  for (i, req) in cases.iter().enumerate() {
+    let ext = if i == 3 { ClientIpKeyExtractor::new(&TrustProxyConfig::None) } else { extractor.clone() };
+    assert_eq!(ext.extract(req), req.client_ip(), "case {i}: extractor must match Request::client_ip");
+  }
+
+  // End-to-end rate_limit::register with RFC 7239 Forwarded-only requests behind trusted proxy
+  let ctx = Context::new();
+  let server = Server::new_in_memory(&ctx, ServerConfig::default().with_trust_proxy(tp.clone())).unwrap();
+  let _rl = rate_limit::register(&ctx, RateLimitConfig { max: 2, window_ms: 60_000, trust_proxy: tp, ..RateLimitConfig::default() }).unwrap();
+  let _r = get_sync(&server, &ctx, "/rl", |_req, res| {
+    res.text("ok");
+    Ok(())
+  });
+
+  // Client A: spoofed leftmost for= changes each request, but rightmost trusted for=198.51.100.10 is rate-limited
+  for (attempt, spoof) in ["proto=https", "for=1.1.1.1", "for=2.2.2.2"].into_iter().enumerate() {
+    let req = Request::get("/rl").with_remote_ip(proxy_peer).with_header("forwarded", format!("{spoof}, for=198.51.100.10;proto=http"));
+    let resp = server.inject(req).await;
+    assert_eq!(resp.status, if attempt < 2 { 200 } else { 429 }, "attempt {attempt} for client A");
+  }
+
+  // Client B behind the same proxy peer still gets its own quota (not throttled by proxy peer IP)
+  let req_b = Request::get("/rl").with_remote_ip(proxy_peer).with_header("forwarded", "for=198.51.100.20;proto=https");
+  assert_eq!(server.inject(req_b).await.status, 200);
+}

@@ -15,24 +15,21 @@ type BodyBytes = NativeBytes;
 type BodyBytes = Bytes;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct ExactLengthStream<S, E = ServerError> {
+pub(crate) struct ExactLengthStream<S> {
   stream: Option<S>,
   rem: u64,
-  map_err: fn(ServerError) -> E,
-  overflow_err: fn() -> E,
-  trunc_err: fn() -> E,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl<S, E> ExactLengthStream<S, E> {
-  pub(crate) fn new(stream: S, expected_len: u64, map_err: fn(ServerError) -> E, overflow_err: fn() -> E, trunc_err: fn() -> E) -> Self {
-    Self { stream: Some(stream), rem: expected_len, map_err, overflow_err, trunc_err }
+impl<S> ExactLengthStream<S> {
+  pub(crate) fn new(stream: S, expected_len: u64) -> Self {
+    Self { stream: Some(stream), rem: expected_len }
   }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl<S: futures_util::Stream<Item = Res<NativeBytes>> + Unpin, E> futures_util::Stream for ExactLengthStream<S, E> {
-  type Item = Result<NativeBytes, E>;
+impl<B: AsRef<[u8]>, S: futures_util::Stream<Item = Res<B>> + Unpin> futures_util::Stream for ExactLengthStream<S> {
+  type Item = Res<B>;
 
   fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
     use std::task::Poll;
@@ -41,9 +38,9 @@ impl<S: futures_util::Stream<Item = Res<NativeBytes>> + Unpin, E> futures_util::
     loop {
       match std::pin::Pin::new(&mut *strm).poll_next(cx) {
         Poll::Pending => return Poll::Pending,
-        Poll::Ready(Some(Ok(c))) if c.is_empty() => {}
+        Poll::Ready(Some(Ok(c))) if c.as_ref().is_empty() => {}
         Poll::Ready(Some(Ok(c))) => {
-          return match this.rem.checked_sub(c.len() as u64) {
+          return match this.rem.checked_sub(c.as_ref().len() as u64) {
             Some(next_rem) => {
               this.rem = next_rem;
               if next_rem == 0 {
@@ -53,18 +50,18 @@ impl<S: futures_util::Stream<Item = Res<NativeBytes>> + Unpin, E> futures_util::
             }
             None => {
               (this.stream, this.rem) = (None, 0);
-              Poll::Ready(Some(Err((this.overflow_err)())))
+              Poll::Ready(Some(Err(ServerError::internal("response stream exceeded content-length"))))
             }
           };
         }
         Poll::Ready(Some(Err(e))) => {
           (this.stream, this.rem) = (None, 0);
-          return Poll::Ready(Some(Err((this.map_err)(e))));
+          return Poll::Ready(Some(Err(e)));
         }
         Poll::Ready(None) => {
           this.stream = None;
           let rem = std::mem::take(&mut this.rem);
-          return Poll::Ready((rem > 0).then(|| Err((this.trunc_err)())));
+          return Poll::Ready((rem > 0).then(|| Err(ServerError::internal("response stream truncated"))));
         }
       }
     }

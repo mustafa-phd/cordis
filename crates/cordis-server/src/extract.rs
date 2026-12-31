@@ -2,11 +2,7 @@
 use crate::response::Json;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::response::{HttpResponseData, IntoResponse, Response};
-use crate::{
-  Headers, Request, Res, ServerError,
-  protocol::{RouteDescriptor, RoutePatternDescriptor},
-  response::Postcard,
-};
+use crate::{Headers, Request, Res, ServerError, protocol::RouteDescriptor, response::Postcard};
 use bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
 use futures_util::future::BoxFuture;
@@ -53,8 +49,7 @@ pub struct MatchedPath(Arc<RouteDescriptor>);
 impl MatchedPath {
   #[inline]
   pub fn as_str(&self) -> &str {
-    let RoutePatternDescriptor::Pattern { full_pattern, .. } = &self.0.pattern;
-    full_pattern.as_str()
+    self.0.pattern.full_pattern()
   }
 }
 impl Deref for MatchedPath {

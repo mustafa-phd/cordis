@@ -264,7 +264,12 @@ pub enum RouteOptionValue {
   Int(i64),
   String(String),
 }
-impl_from!(&str => RouteOptionValue : |s| Self::String(s.to_owned()));
+impl_from!(
+  bool => RouteOptionValue : |b| Self::Bool(b);
+  i64 => RouteOptionValue : |n| Self::Int(n);
+  String => RouteOptionValue : |s| Self::String(s);
+  &str => RouteOptionValue : |s| Self::String(s.to_owned());
+);
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RouteOptions {
   pub body_limit: Option<BodyLimit>,
@@ -303,6 +308,13 @@ pub struct ServerIntercept {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoutePatternDescriptor {
   Pattern { prefix: String, pattern: String, full_pattern: String },
+}
+impl RoutePatternDescriptor {
+  #[inline]
+  pub fn full_pattern(&self) -> &str {
+    let Self::Pattern { full_pattern, .. } = self;
+    full_pattern.as_str()
+  }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RouteKind {

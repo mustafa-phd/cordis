@@ -179,7 +179,7 @@ pub(crate) mod native {
   use crate::http::{append_vary_accept_encoding, format_http_date_hv, if_range_matches, is_fresh, sanitized_header_value};
   use crate::middleware::static_files::{DotfilesPolicy, mime_type_for_path, parse_single_byte_range};
   use crate::response::{FinalizedBody, IntoResponse, Response};
-  use crate::{BoxNativeByteStream, Headers, HttpError, NativeBytes, Request, Res, ServerError};
+  use crate::{Headers, HttpError, NativeBytes, Request, Res, ServerError};
   use cordis_fs::{EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, OpenedBody, StatOptions, Stats};
   use futures_util::{Stream, StreamExt};
   use ntex::http::header::{self, HeaderName, HeaderValue};
@@ -263,17 +263,6 @@ pub(crate) mod native {
         }
       }
     }
-  }
-
-  fn exact_length_stream(first: NativeBytes, rest: cordis_fs::ByteStream, expected_len: u64) -> BoxNativeByteStream {
-    let rem = expected_len.saturating_sub(first.len() as u64);
-    Box::pin(crate::response::ExactLengthStream::new(
-      StaticNativeStream { first: Some(first), rest: (rem > 0).then_some(rest) },
-      expected_len,
-      std::convert::identity,
-      || ServerError::internal("static file grew during read"),
-      || ServerError::internal("static file truncated during transfer"),
-    ))
   }
 
   pub(crate) fn decode_rel<'a>(s: &'a str) -> Option<Cow<'a, str>> {
@@ -390,7 +379,7 @@ pub(crate) mod native {
     match opened {
       OpenedStatic::Empty => FinalizedBody::Empty,
       OpenedStatic::Inline(b) => FinalizedBody::from_native_bytes(b),
-      OpenedStatic::Stream(first, rest) => FinalizedBody::NativeStream { stream: exact_length_stream(first, rest, expected_len), content_length: Some(expected_len) },
+      OpenedStatic::Stream(first, rest) => FinalizedBody::NativeStream { stream: Box::pin(StaticNativeStream { first: Some(first), rest: Some(rest) }), content_length: Some(expected_len) },
     }
   }
 

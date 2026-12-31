@@ -65,13 +65,13 @@ pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Res<NativeBytes>> + Sen
 pub(crate) fn downcast_arc<T: Send + Sync + 'static>(map: &HashMap<TypeId, Arc<dyn Any + Send + Sync>>) -> Option<Arc<T>> {
   map.get(&TypeId::of::<T>()).and_then(|v| Arc::clone(v).downcast::<T>().ok())
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) enum InlineBuf<T, const N: usize> {
   Inline([T; N], usize),
   Heap(Vec<T>),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl<T, const N: usize> InlineBuf<T, N> {
   #[inline]
   pub(crate) const fn new(init: T) -> Self

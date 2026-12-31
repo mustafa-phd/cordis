@@ -273,7 +273,7 @@ mod native {
   impl KeyExtractor for ClientIpKeyExtractor {
     type Key = IpAddr;
     fn extract(&self, req: &crate::Request) -> Option<IpAddr> {
-      req.remote_ip().map(|ip| if self.trust_proxy.needs_xff() { self.trust_proxy.resolve_client_ip(ip, req.headers().get_joined("x-forwarded-for").as_deref()) } else { ip })
+      req.remote_ip().map(|ip| self.trust_proxy.resolve_client_ip_from_headers(ip, req.headers()))
     }
   }
   #[inline]
