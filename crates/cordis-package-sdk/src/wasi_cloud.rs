@@ -1,4 +1,4 @@
-//! Ergonomic WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`) guest wrappers.
+//! Ergonomic WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`, `wasi:blobstore`) guest wrappers.
 use alloc::{string::String, string::ToString, vec::Vec};
 use cordis_package_wasm::wire::codec::{GuestError, decode, encode};
 use core::fmt;
@@ -883,5 +883,237 @@ mod otel_wit {
   }
   pub(super) fn to_scope(s: &InstrumentationScope) -> wit_ty::InstrumentationScope {
     wit_ty::InstrumentationScope { name: s.name.clone(), version: s.version.clone(), schema_url: s.schema_url.clone(), attributes: s.attributes.iter().map(to_kv).collect() }
+  }
+}
+
+/// WASI blobstore (`wasi:blobstore/{types,container,blobstore}@0.2.0-draft`) wrapper.
+pub mod blobstore {
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  use super::wit::wasi::{
+    blobstore::{blobstore as wit_bs, container as wit_cont, types as wit_ty},
+    io::streams as wit_streams,
+  };
+  use super::*;
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub enum BlobError {
+    Store(String),
+    Stream(String),
+    Utf8(String),
+  }
+  impl_err!(BlobError, |s, f| match s {
+    Self::Store(msg) => f.write_str(msg),
+    Self::Stream(msg) => write!(f, "blobstore stream error: {msg}"),
+    Self::Utf8(msg) => write!(f, "blobstore UTF-8 error: {msg}"),
+  });
+
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  fn unsup() -> BlobError {
+    BlobError::Store(String::from("wasi:blobstore requires wasm32 with the `wasi-cloud` feature"))
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct ContainerMetadata {
+    pub name: String,
+    pub created_at: u64,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct ObjectMetadata {
+    pub name: String,
+    pub container: String,
+    pub created_at: u64,
+    pub size: u64,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct ObjectId {
+    pub container: String,
+    pub object: String,
+  }
+  impl ObjectId {
+    pub fn new(container: impl Into<String>, object: impl Into<String>) -> Self {
+      Self { container: container.into(), object: object.into() }
+    }
+  }
+
+  pub struct Container {
+    name: String,
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    handle: wit_cont::Container,
+  }
+
+  pub struct ObjectNameStream {
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    handle: wit_cont::StreamObjectNames,
+  }
+
+  pub struct IncomingValue {
+    size: u64,
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    handle: wit_ty::IncomingValue,
+  }
+
+  pub struct OutgoingValue {
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    handle: wit_ty::OutgoingValue,
+  }
+
+  impl_named_debug! { Container => "Container", name; IncomingValue => "IncomingValue", size; }
+
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  fn map_stream_err(err: wit_streams::StreamError) -> BlobError {
+    match err {
+      wit_streams::StreamError::Closed => BlobError::Stream(String::from("stream closed")),
+      wit_streams::StreamError::LastOperationFailed(e) => BlobError::Stream(e.to_debug_string()),
+    }
+  }
+
+  impl_wasi_methods! { Container;
+    create(name: impl Into<String>) -> Result<Self, BlobError> { { let name = name.into(); wit_bs::create_container(&name).map(|handle| Self { name, handle }).map_err(BlobError::Store) } }
+    get(name: impl Into<String>) -> Result<Self, BlobError> { { let name = name.into(); wit_bs::get_container(&name).map(|handle| Self { name, handle }).map_err(BlobError::Store) } }
+    name(&self) -> Result<String, BlobError> { self.handle.name().map_err(BlobError::Store) }
+    info(&self) -> Result<ContainerMetadata, BlobError> { self.handle.info().map(|m| ContainerMetadata { name: m.name, created_at: m.created_at }).map_err(BlobError::Store) }
+    get_data(&self, name: &str, start: u64, end: u64) -> Result<IncomingValue, BlobError> {
+      self.handle.get_data(name, start, end).map(|handle| IncomingValue { size: handle.size(), handle }).map_err(BlobError::Store)
+    }
+    write_data(&self, name: &str, data: &OutgoingValue) -> Result<(), BlobError> { self.handle.write_data(name, &data.handle).map_err(BlobError::Store) }
+    list_objects(&self) -> Result<ObjectNameStream, BlobError> { self.handle.list_objects().map(|handle| ObjectNameStream { handle }).map_err(BlobError::Store) }
+    delete_object(&self, name: &str) -> Result<(), BlobError> { self.handle.delete_object(name).map_err(BlobError::Store) }
+    delete_objects(&self, names: &[impl AsRef<str>]) -> Result<(), BlobError> {
+      {
+        let owned: Vec<String> = names.iter().map(|n| String::from(n.as_ref())).collect();
+        self.handle.delete_objects(&owned).map_err(BlobError::Store)
+      }
+    }
+    has_object(&self, name: &str) -> Result<bool, BlobError> { self.handle.has_object(name).map_err(BlobError::Store) }
+    object_info(&self, name: &str) -> Result<ObjectMetadata, BlobError> {
+      self.handle.object_info(name).map(|m| ObjectMetadata { name: m.name, container: m.container, created_at: m.created_at, size: m.size }).map_err(BlobError::Store)
+    }
+    clear(&self) -> Result<(), BlobError> { self.handle.clear().map_err(BlobError::Store) }
+  }
+
+  impl Container {
+    pub fn container_name(&self) -> &str {
+      &self.name
+    }
+    pub fn get_bytes(&self, name: &str) -> Result<Vec<u8>, BlobError> {
+      self.get_data(name, 0, u64::MAX)?.read_all()
+    }
+    pub fn get_string(&self, name: &str) -> Result<String, BlobError> {
+      String::from_utf8(self.get_bytes(name)?).map_err(|e| BlobError::Utf8(e.to_string()))
+    }
+    pub fn put_bytes(&self, name: &str, data: &[u8]) -> Result<(), BlobError> {
+      let out = OutgoingValue::new()?;
+      self.write_data(name, &out)?;
+      out.write_all_and_finish(data)
+    }
+    pub fn list_all_objects(&self) -> Result<Vec<String>, BlobError> {
+      let stream = self.list_objects()?;
+      let mut all = Vec::new();
+      loop {
+        let (batch, end) = stream.read(1024)?;
+        all.extend(batch);
+        if end {
+          return Ok(all);
+        }
+      }
+    }
+  }
+
+  impl_wasi_methods! { ObjectNameStream;
+    read(&self, len: u64) -> Result<(Vec<String>, bool), BlobError> { self.handle.read_stream_object_names(len).map_err(BlobError::Store) }
+    skip(&self, num: u64) -> Result<(u64, bool), BlobError> { self.handle.skip_stream_object_names(num).map_err(BlobError::Store) }
+  }
+
+  impl_wasi_methods! { IncomingValue;
+    consume_sync(self) -> Result<Vec<u8>, BlobError> { wit_ty::IncomingValue::incoming_value_consume_sync(self.handle).map_err(BlobError::Store) }
+    read_all(self) -> Result<Vec<u8>, BlobError> {
+      {
+        let stream = wit_ty::IncomingValue::incoming_value_consume_async(self.handle).map_err(BlobError::Store)?;
+        let mut out = Vec::new();
+        loop {
+          match stream.blocking_read(64 * 1024) {
+            Ok(chunk) if !chunk.is_empty() => out.extend_from_slice(&chunk),
+            Ok(_) => {}
+            Err(wit_streams::StreamError::Closed) => return Ok(out),
+            Err(err) => return Err(map_stream_err(err)),
+          }
+        }
+      }
+    }
+  }
+  impl IncomingValue {
+    pub fn size(&self) -> u64 {
+      self.size
+    }
+  }
+
+  impl_wasi_methods! { OutgoingValue;
+    new() -> Result<Self, BlobError> { Ok(Self { handle: wit_ty::OutgoingValue::new_outgoing_value() }) }
+    finish(self) -> Result<(), BlobError> { wit_ty::OutgoingValue::finish(self.handle).map_err(BlobError::Store) }
+    write_all_and_finish(self, data: &[u8]) -> Result<(), BlobError> {
+      {
+        let stream = self.handle.outgoing_value_write_body().map_err(|()| BlobError::Stream(String::from("failed to open outgoing-value body stream")))?;
+        for chunk in data.chunks(4096) {
+          stream.blocking_write_and_flush(chunk).map_err(map_stream_err)?;
+        }
+        drop(stream);
+        wit_ty::OutgoingValue::finish(self.handle).map_err(BlobError::Store)
+      }
+    }
+  }
+
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  pub fn create_container(name: &str) -> Result<Container, BlobError> {
+    Container::create(name)
+  }
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  pub fn create_container(_name: &str) -> Result<Container, BlobError> {
+    Err(unsup())
+  }
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  pub fn get_container(name: &str) -> Result<Container, BlobError> {
+    Container::get(name)
+  }
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  pub fn get_container(_name: &str) -> Result<Container, BlobError> {
+    Err(unsup())
+  }
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  pub fn delete_container(name: &str) -> Result<(), BlobError> {
+    wit_bs::delete_container(name).map_err(BlobError::Store)
+  }
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  pub fn delete_container(_name: &str) -> Result<(), BlobError> {
+    Err(unsup())
+  }
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  pub fn container_exists(name: &str) -> Result<bool, BlobError> {
+    wit_bs::container_exists(name).map_err(BlobError::Store)
+  }
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  pub fn container_exists(_name: &str) -> Result<bool, BlobError> {
+    Err(unsup())
+  }
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  pub fn copy_object(src: &ObjectId, dest: &ObjectId) -> Result<(), BlobError> {
+    let s = wit_ty::ObjectId { container: src.container.clone(), object: src.object.clone() };
+    let d = wit_ty::ObjectId { container: dest.container.clone(), object: dest.object.clone() };
+    wit_bs::copy_object(&s, &d).map_err(BlobError::Store)
+  }
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  pub fn copy_object(_src: &ObjectId, _dest: &ObjectId) -> Result<(), BlobError> {
+    Err(unsup())
+  }
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  pub fn move_object(src: &ObjectId, dest: &ObjectId) -> Result<(), BlobError> {
+    let s = wit_ty::ObjectId { container: src.container.clone(), object: src.object.clone() };
+    let d = wit_ty::ObjectId { container: dest.container.clone(), object: dest.object.clone() };
+    wit_bs::move_object(&s, &d).map_err(BlobError::Store)
+  }
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  pub fn move_object(_src: &ObjectId, _dest: &ObjectId) -> Result<(), BlobError> {
+    Err(unsup())
   }
 }

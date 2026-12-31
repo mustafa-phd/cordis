@@ -16,6 +16,10 @@ world wasi-cloud {
     import wasi:otel/tracing@0.2.0-rc.2;
     import wasi:otel/metrics@0.2.0-rc.2;
     import wasi:otel/logs@0.2.0-rc.2;
+
+    import wasi:blobstore/types@0.2.0-draft;
+    import wasi:blobstore/container@0.2.0-draft;
+    import wasi:blobstore/blobstore@0.2.0-draft;
 }
 
 world wasi-cloud-sdk {
@@ -30,4 +34,8 @@ world wasi-cloud-sdk {
     import wasi:otel/tracing@0.2.0-rc.2;
     import wasi:otel/metrics@0.2.0-rc.2;
     import wasi:otel/logs@0.2.0-rc.2;
+
+    import wasi:blobstore/types@0.2.0-draft;
+    import wasi:blobstore/container@0.2.0-draft;
+    import wasi:blobstore/blobstore@0.2.0-draft;
 }

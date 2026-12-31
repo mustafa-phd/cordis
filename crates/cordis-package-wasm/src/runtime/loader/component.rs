@@ -76,6 +76,8 @@ impl WasmPluginLoader {
       kv_store: self.kv_store.clone(),
       #[cfg(feature = "wasi-cloud")]
       variables_store: self.variables_store.clone(),
+      #[cfg(feature = "wasi-cloud")]
+      blob_store: self.blob_store.clone(),
       fs_root,
       log_sink: self.log_sink.clone(),
       capabilities: Arc::new(capabilities),

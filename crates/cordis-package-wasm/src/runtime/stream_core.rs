@@ -11,7 +11,7 @@ use std::{
   sync::{Arc, Mutex},
 };
 
-#[cfg(any(feature = "wasi-http", feature = "bridge-http", feature = "bridge-server"))]
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud", feature = "bridge-http", feature = "bridge-server"))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ByteCapTracker {
   bytes: usize,
@@ -20,7 +20,7 @@ pub(crate) struct ByteCapTracker {
   overflowed: bool,
 }
 
-#[cfg(any(feature = "wasi-http", feature = "bridge-http", feature = "bridge-server"))]
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud", feature = "bridge-http", feature = "bridge-server"))]
 impl ByteCapTracker {
   #[inline]
   pub(crate) const fn new(max_bytes: Option<usize>) -> Self {
@@ -61,7 +61,7 @@ impl ByteCapTracker {
   pub(super) fn mark_overflowed(&mut self) {
     self.overflowed = true;
   }
-  #[cfg(any(feature = "bridge-http", feature = "bridge-server"))]
+  #[cfg(any(feature = "wasi-cloud", feature = "bridge-http", feature = "bridge-server"))]
   #[inline]
   pub(crate) fn try_advance(&mut self, add: usize) -> Result<usize, usize> {
     match self.check_advance(add) {
