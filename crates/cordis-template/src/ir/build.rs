@@ -1,7 +1,7 @@
 use super::{
   BinOp, BlockBatch, ComponentExec, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, ExprId, ExprInstr, ExprNode, ExprProg, FastPropArg, Frontmatter, GuardedTarget, InlineSummary, IrOp, LoopExec,
-  MAX_EXEC_BUILD_DEPTH, MAX_EXPR_INSTRS, MAX_EXPR_NODES, MAX_EXPR_STACK, OpRange, PropArg, SimpleRef, StrSpan, TernaryFieldExec, WriteCtx, check_max, checked_u32, compute_component_prop_meta,
-  depth_err, push_table,
+  MAX_EXEC_BUILD_DEPTH, MAX_EXPR_INSTRS, MAX_EXPR_NODES, MAX_EXPR_STACK, OpRange, PropArg, SanitizedAttrKind, SimpleRef, StrSpan, TernaryFieldExec, WriteCtx, check_max, checked_u32,
+  compute_component_prop_meta, depth_err, push_table,
   validate::{check_guarded_attr_clean, check_ternary_pre_clean, with_clean_branch, with_clean_branch_scope, with_clean_isolated_block, with_clean_root_scope},
 };
 use crate::error::{SourceSpan, TemplateError};
@@ -280,16 +280,20 @@ impl ExecProgram {
     }
   }
   pub(super) fn straight_line_op_cost(&self, op: &ExecOp) -> Option<(u32, u32, u16)> {
+    let san = |ctx: Option<EscapeContext>| u32::from(ctx.and_then(SanitizedAttrKind::from_escape_context).is_some());
     match *op {
       ExecOp::StaticHtml(span) => Some((1, span.1, 0)),
       ExecOp::CspNonceAttr | ExecOp::CspNonceAttrIfMissing | ExecOp::CspNonceMark(_) => Some((1, 0, 0)),
-      ExecOp::WriteLocalField { .. } => Some((3, 0, 2)),
-      ExecOp::WriteRef { target, .. } => Some((target.fuel_and_depth().0, 0, target.fuel_and_depth().1)),
-      ExecOp::WriteLocalAddInt { .. } => Some((4, 0, 2)),
-      ExecOp::WriteLocalFieldTernary(_) => Some((5, 0, 2)),
-      ExecOp::WriteExpr { prog_idx, .. } => {
+      ExecOp::WriteLocalField { ctx, .. } => Some((3 + san(ctx), 0, 2)),
+      ExecOp::WriteRef { target, ctx, .. } => Some((target.fuel_and_depth().0.saturating_add(san(ctx)), 0, target.fuel_and_depth().1)),
+      ExecOp::WriteLocalAddInt { ctx, .. } => Some((4 + san(ctx), 0, 2)),
+      ExecOp::WriteLocalFieldTernary(idx) => {
+        let t = self.ternaries[idx as usize];
+        Some((5 + if t.has_pre { 0 } else { san(t.ctx) }, 0, 2))
+      }
+      ExecOp::WriteExpr { prog_idx, ctx, .. } => {
         let ep = self.expr_progs[prog_idx as usize];
-        Some((ep.static_fuel.saturating_add(1), 0, ep.max_depth))
+        Some((ep.static_fuel.saturating_add(1).saturating_add(san(ctx)), 0, ep.max_depth))
       }
       ExecOp::GuardedAttr(idx) if let GuardedTarget::Ref(r) = self.guarded[idx as usize].2 => Some((r.fuel_and_depth().0, 0, r.fuel_and_depth().1)),
       _ => None,

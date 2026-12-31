@@ -480,22 +480,68 @@ pub enum NoncePolicy {
 }
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
-  const POOL_BYTES: usize = 2048;
+  const POOL_BYTES: usize = 4096;
+  const RESEED_LIMIT: usize = 1024 * 1024;
   struct NoncePool {
+    key: [u8; cordis_integrity::BLAKE3_HASH_LEN],
     buf: [u8; POOL_BYTES],
     pos: usize,
+    bytes_since_reseed: usize,
+    pid: u32,
+    seeded: bool,
+  }
+  #[inline(always)]
+  fn current_pid() -> u32 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      std::process::id()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      0
+    }
+  }
+  #[cold]
+  #[inline(never)]
+  fn refill_pool(pool: &mut NoncePool) -> Result<(), SsrError> {
+    let pid = current_pid();
+    if !pool.seeded || pool.pid != pid || pool.bytes_since_reseed >= RESEED_LIMIT {
+      let mut seed = [0u8; cordis_integrity::BLAKE3_HASH_LEN];
+      getrandom::fill(&mut seed).map_err(|e| SsrError::from(format!("OS CSPRNG failed: {e}")))?;
+      if pool.seeded {
+        for (k, &s) in pool.key.iter_mut().zip(&seed) {
+          *k ^= s;
+        }
+      } else {
+        pool.key = seed;
+      }
+      seed.fill(0);
+      pool.pid = pid;
+      pool.seeded = true;
+      pool.bytes_since_reseed = 0;
+    }
+    cordis_integrity::blake3_xof_rekey_fill(&mut pool.key, &pid.to_le_bytes(), &mut pool.buf);
+    pool.pos = 0;
+    pool.bytes_since_reseed = pool.bytes_since_reseed.saturating_add(POOL_BYTES);
+    Ok(())
   }
   thread_local! {
     static POOL: std::cell::RefCell<NoncePool> = const {
-      std::cell::RefCell::new(NoncePool { buf: [0u8; POOL_BYTES], pos: POOL_BYTES })
+      std::cell::RefCell::new(NoncePool {
+        key: [0u8; cordis_integrity::BLAKE3_HASH_LEN],
+        buf: [0u8; POOL_BYTES],
+        pos: POOL_BYTES,
+        bytes_since_reseed: 0,
+        pid: 0,
+        seeded: false,
+      })
     };
   }
   let mut buf = [0u8; 16];
   POOL.with(|cell| -> Result<(), SsrError> {
     let mut pool = cell.borrow_mut();
     if pool.pos + 16 > POOL_BYTES {
-      getrandom::fill(&mut pool.buf).map_err(|e| SsrError::from(format!("OS CSPRNG failed: {e}")))?;
-      pool.pos = 0;
+      refill_pool(&mut pool)?;
     }
     let pos = pool.pos;
     buf.copy_from_slice(&pool.buf[pos..pos + 16]);

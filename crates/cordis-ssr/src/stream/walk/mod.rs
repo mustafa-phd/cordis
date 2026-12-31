@@ -1,7 +1,7 @@
 mod emit;
 mod modes;
 
-pub(super) use emit::{alloc_slot_id, emit_slot_marker, initial_capacity, push_segs_front, segs_bytes, shell_bytes, take_single_html_tagged, write_one_elem_attr};
+pub(super) use emit::{alloc_slot_id, deferred_entry_bytes, emit_slot_marker, initial_capacity, push_segs_front, segs_bytes, shell_bytes, take_single_html_tagged, write_one_elem_attr};
 pub(super) use modes::{BufferedWalk, OooWalk, TmplSink, WalkMode, WithTmpl, hoist_or_flatten_head, push_island_preload_to_head, push_root_attrs_to_head};
 
 use super::{REC_WALK_DEPTH, limit_err};
@@ -9,7 +9,7 @@ use crate::{
   error::SsrError,
   escape::write_escaped_text,
   head::{AttrCollector, HeadCollector, HeadKeySet},
-  html::{Attrs, ClientDirective, Html},
+  html::{Attrs, ClientDirective, DeferredPayload, Html},
   http::is_same_origin_path,
   sanitize::{TagFlags, sanitize_precedence},
   scan::Html5Scanner,
@@ -55,6 +55,7 @@ pub(super) enum Seg {
   HeadTag(&'static str, Vec<Html>),
   RootAttrs(bool, Attrs),
   Slot(u64),
+  DeferredData(Cow<'static, str>, Result<DeferredPayload, String>),
   CloseHeadTemplate(u64),
 }
 
@@ -141,6 +142,7 @@ struct WalkCtx<'a, M, T, const WITH_OPTS: bool> {
   tmpl: T,
   has_island: &'a mut bool,
   nonce: Option<&'a str>,
+  require_nonce: bool,
   budget: &'a mut WalkBudget,
   stack: Vec<Frame>,
   tmpl_depth: usize,
@@ -245,7 +247,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
     if !self.budget.check_bytes(self.out.len()) {
       return;
     }
-    let track_ctx = !T::HAS_TMPL && ((WITH_OPTS && self.nonce.is_some()) || M::TRACK_NONCES || self.mode.track_rawtext() || !self.budget.html5.is_root_data());
+    let track_ctx = !T::HAS_TMPL && ((WITH_OPTS && (self.nonce.is_some() || self.require_nonce)) || M::TRACK_NONCES || self.mode.track_rawtext() || !self.budget.html5.is_root_data());
     match &mut node {
       Html::HtmlAttrs(a) => {
         if !self.blocks_head_hoist(track_ctx) {
@@ -313,6 +315,10 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         let nonce_ctx = WITH_OPTS || M::TRACK_NONCES;
         let suppresses_nonce = if T::HAS_TMPL { self.tmpl.suppresses_nonce() } else { self.budget.suppresses_nonce() };
         let needs_nonce = nonce_ctx && !suppresses_nonce && flags.has(TagFlags::SCRIPT_OR_STYLE) && (attrs.is_empty() || !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")));
+        if WITH_OPTS && needs_nonce && self.nonce.is_none() && self.require_nonce {
+          self.budget.err.get_or_insert_with(|| SsrError::from("missing CSP nonce for NoncePolicy::PerRequest"));
+          return;
+        }
         let auto_nonce = if WITH_OPTS && needs_nonce { self.nonce } else { None };
         let record_nonce = M::TRACK_NONCES && needs_nonce;
         let is_style = flags.has(TagFlags::SCRIPT_OR_STYLE) && tag.eq_ignore_ascii_case("style");
@@ -468,9 +474,9 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
 }
 
 pub(super) fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplSink, const WITH_OPTS: bool>(
-  nodes: I, out: &mut String, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget, mode: &mut M, tmpl: T,
+  nodes: I, out: &mut String, has_island: &mut bool, (nonce, require_nonce): (Option<&str>, bool), budget: &mut WalkBudget, mode: &mut M, tmpl: T,
 ) {
-  let mut ctx = WalkCtx::<M, T, WITH_OPTS> { out, mode, tmpl, has_island, nonce, budget, stack: Vec::new(), tmpl_depth: 0, ctx_elem_depth: 0, saw_raw: false };
+  let mut ctx = WalkCtx::<M, T, WITH_OPTS> { out, mode, tmpl, has_island, nonce, require_nonce, budget, stack: Vec::new(), tmpl_depth: 0, ctx_elem_depth: 0, saw_raw: false };
   for node in nodes {
     ctx.walk_node(node, REC_WALK_DEPTH);
     if ctx.budget.err.is_some() {

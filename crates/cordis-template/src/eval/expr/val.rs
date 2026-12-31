@@ -363,9 +363,11 @@ fn eval_str_cmp(a: &str, b: &str, budget: &mut VmBudget, sp: SourceSpan) -> Resu
 }
 
 fn eval_value_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan) -> Result<bool, TemplateError> {
+  const ENTRY_BYTES: usize = size_of::<(&TemplateValue, &TemplateValue, usize)>();
   let mut stack = vec![(left, right, budget.depth)];
   while let Some((l, r, depth)) = stack.pop() {
-    let charge = |n: usize, b: &mut VmBudget| b.check_depth(depth.saturating_sub(b.depth) + 1, sp).and_then(|()| b.charge_fuel(n as u64, sp));
+    let charge =
+      |n: usize, b: &mut VmBudget| b.check_depth(depth.saturating_sub(b.depth) + 1, sp).and_then(|()| b.charge_fuel(n as u64, sp)).and_then(|()| b.charge_alloc(n.saturating_mul(ENTRY_BYTES), sp));
     match (l, r) {
       (TemplateValue::List(a), TemplateValue::List(b)) if a.len() != b.len() => return Ok(false),
       (TemplateValue::Map(a), TemplateValue::Map(b)) if a.len() != b.len() => return Ok(false),

@@ -1,7 +1,6 @@
 use super::{
-  SlotVal, VmBudget,
+  STR_CMP_CHUNK, SlotVal, VmBudget,
   expr::{FastVal, FmtVal, fast_field, format_compound_value},
-  fmt_i64_buf,
 };
 use crate::{
   error::TemplateError,
@@ -94,25 +93,29 @@ fn write_sanitized_other(s: &str, kind: SanitizedAttrKind, precharged: usize, ou
   write_optimistic_charged(max_out, precharged, out, |buf| kind.write_escaped(s, buf), |out| write_sanitized_slow(s, kind, precharged, out))
 }
 
-#[inline(always)]
-pub(super) fn write_sanitized_charged(s: &str, kind: SanitizedAttrKind, precharged: usize, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
+#[inline]
+pub(super) fn write_sanitized_charged<const FAST: bool>(s: &str, kind: SanitizedAttrKind, precharged: usize, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
   if s.is_empty() {
     return Ok(());
   }
-  out.budget.charge_str_fuel_lazy(s.len(), || out.prog.span(out.span))?;
+  if !FAST {
+    out.budget.charge_str_fuel_lazy(s.len(), || out.prog.span(out.span))?;
+  } else if s.len() > STR_CMP_CHUNK {
+    out.budget.charge_str_fuel_lazy(s.len() - STR_CMP_CHUNK, || out.prog.span(out.span))?;
+  }
   if kind == SanitizedAttrKind::Url && (s.starts_with("https://") || s.starts_with("http://")) && !s.as_bytes().last().is_some_and(u8::is_ascii_whitespace) {
     return write_escaped_fast::<true, false>(s, precharged, out);
   }
   write_sanitized_other(s, kind, precharged, out)
 }
 
-#[inline(always)]
-pub(super) fn write_str_ctx(s: &str, out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>, precharged: usize) -> Result<(), TemplateError> {
+#[inline]
+pub(super) fn write_str_ctx<const FAST: bool>(s: &str, out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>, precharged: usize) -> Result<(), TemplateError> {
   match ctx {
     Some(EscapeContext::Text) => write_escaped_fast::<false, false>(s, precharged, out),
     Some(EscapeContext::AttrQuoted) => write_escaped_fast::<true, false>(s, precharged, out),
     Some(EscapeContext::AttrUnquoted) => write_escaped_fast::<true, true>(s, precharged, out),
-    Some(c) => SanitizedAttrKind::from_escape_context(c).map_or(Ok(()), |k| write_sanitized_charged(s, k, precharged, out)),
+    Some(c) => SanitizedAttrKind::from_escape_context(c).map_or(Ok(()), |k| write_sanitized_charged::<FAST>(s, k, precharged, out)),
     None if !s.is_empty() => {
       if s.len() > precharged {
         out.budget.charge_alloc(s.len() - precharged, out.prog.span(out.span))?;
@@ -123,7 +126,7 @@ pub(super) fn write_str_ctx(s: &str, out: &mut HtmlOut<'_>, ctx: Option<EscapeCo
   }
 }
 
-#[inline(always)]
+#[inline]
 pub(super) fn write_raw_charged(s: &str, quote: bool, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
   let need = s.len() + usize::from(quote) * 2;
   if need > out.budget.alloc_remaining {
@@ -140,14 +143,32 @@ pub(super) fn write_raw_charged(s: &str, quote: bool, out: &mut HtmlOut<'_>) -> 
   Ok(())
 }
 
-#[inline(always)]
+#[inline]
 pub(super) fn write_null(out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>) -> Result<(), TemplateError> {
   if ctx == Some(EscapeContext::AttrUnquoted) { write_raw_charged("\"\"", false, out) } else { Ok(()) }
 }
 
-#[inline(always)]
+#[inline]
 pub(super) fn write_i64(n: i64, out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>) -> Result<(), TemplateError> {
-  write_raw_charged(fmt_i64_buf(&mut [0u8; 21], n), ctx == Some(EscapeContext::AttrUnquoted), out)
+  let mut buf = [0u8; 21];
+  let bytes = cordis_integrity::ascii::fmt_i64(n, &mut buf);
+  let quote = ctx == Some(EscapeContext::AttrUnquoted);
+  let need = bytes.len() + usize::from(quote) * 2;
+  if need > out.budget.alloc_remaining {
+    return out.budget.alloc_exceeded(out.prog.span(out.span));
+  }
+  out.budget.alloc_remaining -= need;
+  out.buf.reserve(need);
+  if quote {
+    out.buf.push('"');
+  }
+  for &b in bytes {
+    out.buf.push((b & 0x7f) as char);
+  }
+  if quote {
+    out.buf.push('"');
+  }
+  Ok(())
 }
 
 #[inline]
@@ -173,7 +194,7 @@ pub(super) fn write_guarded_str(pq: &str, quote: char, s: &str, precharged: usiz
 
 #[cold]
 #[inline(never)]
-fn write_val_slow(w: Option<EscapeContext>, v: &TemplateValue, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
+fn write_val_slow<const FAST: bool>(w: Option<EscapeContext>, v: &TemplateValue, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
   let (s, pre) = if matches!(v, TemplateValue::Float(_)) {
     (format!("{v}"), 0)
   } else {
@@ -181,34 +202,34 @@ fn write_val_slow(w: Option<EscapeContext>, v: &TemplateValue, out: &mut HtmlOut
     let l = s.len();
     (s, l)
   };
-  write_str_ctx(&s, out, w, pre)
-}
-
-#[inline(always)]
-pub(super) fn write_val(w: Option<EscapeContext>, v: &TemplateValue, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
-  write_fast_val(w, &FastVal::from_local(v), out)
+  write_str_ctx::<FAST>(&s, out, w, pre)
 }
 
 #[inline]
-pub(super) fn write_fast_val(w: Option<EscapeContext>, v: &FastVal<'_, '_>, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
+pub(super) fn write_val<const FAST: bool>(w: Option<EscapeContext>, v: &TemplateValue, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
+  write_fast_val::<FAST>(w, &FastVal::from_local(v), out)
+}
+
+#[inline]
+pub(super) fn write_fast_val<const FAST: bool>(w: Option<EscapeContext>, v: &FastVal<'_, '_>, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
   match v.fmt_kind() {
     FmtVal::Null => write_null(out, w),
     FmtVal::Scalar(s) => write_raw_charged(s, w == Some(EscapeContext::AttrUnquoted), out),
     FmtVal::Int(n) => write_i64(n, out, w),
-    FmtVal::Float(f) => write_val_slow(w, &TemplateValue::Float(f), out),
-    FmtVal::Str(s) => write_str_ctx(s, out, w, 0),
-    FmtVal::Compound(other) => write_val_slow(w, other, out),
+    FmtVal::Float(f) => write_val_slow::<FAST>(w, &TemplateValue::Float(f), out),
+    FmtVal::Str(s) => write_str_ctx::<FAST>(s, out, w, 0),
+    FmtVal::Compound(other) => write_val_slow::<FAST>(w, other, out),
   }
 }
 
 #[inline]
 pub(super) fn write_guarded_simple(pq: &str, quote: char, v: SlotVal<'_>, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
   let (sp, mut num) = (out.prog.span(out.span), [0u8; 21]);
-  let scalar = match v.to_fast().fmt_kind() {
+  let bytes: &[u8] = match v.to_fast().fmt_kind() {
     FmtVal::Null => return Ok(()),
     FmtVal::Str(s) => return write_guarded_str(pq, quote, s, 0, out),
-    FmtVal::Scalar(s) => s,
-    FmtVal::Int(n) => fmt_i64_buf(&mut num, n),
+    FmtVal::Scalar(s) => s.as_bytes(),
+    FmtVal::Int(n) => cordis_integrity::ascii::fmt_i64(n, &mut num),
     FmtVal::Float(f) => return write_guarded_str(pq, quote, &format!("{f}"), 0, out),
     FmtVal::Compound(tv) => {
       let s = format_compound_value(tv, out.budget, sp)?;
@@ -216,14 +237,21 @@ pub(super) fn write_guarded_simple(pq: &str, quote: char, v: SlotVal<'_>, out: &
     }
   };
   out.budget.charge_fuel(1, sp)?;
-  out.budget.charge_alloc(pq.len().saturating_add(scalar.len()).saturating_add(quote.len_utf8()), sp)?;
-  (out.buf.push_str(pq), out.buf.push_str(scalar), out.buf.push(quote), Ok(())).3
+  let need = pq.len().saturating_add(bytes.len()).saturating_add(quote.len_utf8());
+  out.budget.charge_alloc(need, sp)?;
+  out.buf.reserve(need);
+  out.buf.push_str(pq);
+  for &b in bytes {
+    out.buf.push((b & 0x7f) as char);
+  }
+  out.buf.push(quote);
+  Ok(())
 }
 
 #[cold]
 #[inline(never)]
-pub(super) fn write_slot_field_slow(sv: SlotVal<'_>, field: (u32, u32), ctx: Option<EscapeContext>, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
-  write_fast_val(ctx, &fast_field(sv.to_fast(), out.prog.pool_str(field), out.prog.span(out.span))?, out)
+pub(super) fn write_slot_field_slow<const FAST: bool>(sv: SlotVal<'_>, field: (u32, u32), ctx: Option<EscapeContext>, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
+  write_fast_val::<FAST>(ctx, &fast_field(sv.to_fast(), out.prog.pool_str(field), out.prog.span(out.span))?, out)
 }
 
 #[cold]

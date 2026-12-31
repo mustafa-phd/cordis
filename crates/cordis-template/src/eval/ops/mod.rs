@@ -3,7 +3,7 @@ mod leaf;
 
 use self::{
   component::{COMP_CACHE_SIZE, CachedCall},
-  leaf::{LeafCtx, exec_leaf_op, exec_straight_line},
+  leaf::{LeafCtx, StraightLine, exec_leaf_op, exec_straight_line},
 };
 use super::{
   EvalCtx, EvalEnv, InlineSlots, Props, SegBuf, SlotVal, VmBudget,
@@ -75,7 +75,6 @@ pub(super) struct Eval<'b, 'a> {
   ctx: &'b EvalCtx<'a>,
   root_path: Option<&'a Path>,
   depth: usize,
-  op_depth: usize,
   allow_async: bool,
   raw_attr_mode: bool,
   tag_has_nonce: bool,
@@ -85,21 +84,20 @@ pub(super) struct Eval<'b, 'a> {
 
 impl<'b, 'a> Eval<'b, 'a> {
   pub(super) fn new(budget: &'b mut VmBudget, ctx: &'b EvalCtx<'a>, root_path: Option<&'a Path>, allow_async: bool) -> Self {
-    Self { budget, ctx, root_path, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false, tag_has_nonce: false, scratch: SegBuf::default(), comp_cache: None }
+    Self { budget, ctx, root_path, depth: 0, allow_async, raw_attr_mode: false, tag_has_nonce: false, scratch: SegBuf::empty(), comp_cache: None }
   }
   #[inline(always)]
   fn with_op_depth<T>(&mut self, sp: SourceSpan, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
-    if self.op_depth >= self.ctx.limits.max_depth {
-      return Err(vm_err(VmErrorKind::DepthExceeded { limit: self.ctx.limits.max_depth }, sp));
-    }
-    self.op_depth += 1;
+    self.budget.enter_depth(sp)?;
     let r = f(self);
-    (self.op_depth -= 1, r).1
+    self.budget.exit_depth();
+    r
   }
   #[inline]
   fn exec_maybe_batched(&mut self, range: (u32, u32), extra_fuel: u64, batch: BlockBatch, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     if batch.straight_line && !self.raw_attr_mode && self.budget.try_commit_batch(extra_fuel + u64::from(batch.static_fuel), batch.static_bytes as usize, usize::from(batch.max_depth)) {
-      return exec_straight_line(frame.prog.ops_slice(range), frame.prog, frame.env, self.ctx.host_lookup(), self.budget, &mut out.buf, &mut self.tag_has_nonce);
+      let mut st = StraightLine { prog: frame.prog, env: frame.env, hosts: self.ctx.host_lookup(), budget: self.budget, buf: &mut out.buf, tag_has_nonce: &mut self.tag_has_nonce };
+      return exec_straight_line(frame.prog.ops_slice(range), &mut st);
     }
     (extra_fuel > 0).then(|| self.budget.charge_fuel(extra_fuel, SourceSpan::default())).transpose()?;
     self.exec_ops(frame.prog.ops_slice(range), frame, out)
@@ -125,9 +123,14 @@ impl<'b, 'a> Eval<'b, 'a> {
   }
   #[inline(always)]
   fn eval_child(&mut self, t: ChildTarget<'_>, props: Props<'_>, slots: Option<&SlotScope<'_>>, out: &mut SegBuf) -> Result<(), TemplateError> {
+    if self.depth >= self.ctx.max_component_depth {
+      return Err(TemplateError::Render(format!("maximum component nesting depth ({}) exceeded", self.ctx.max_component_depth)));
+    }
+    self.budget.enter_depth(SourceSpan::default())?;
     self.depth += 1;
     let res = self.eval_tpl(TplCall { target: t, props, slots }, out);
     self.depth -= 1;
+    self.budget.exit_depth();
     res
   }
   #[inline(always)]
@@ -146,15 +149,9 @@ impl<'b, 'a> Eval<'b, 'a> {
       && !self.raw_attr_mode
       && self.budget.try_commit_batch(1 + u64::from(prog.root_batch.static_fuel), prog.root_batch.static_bytes as usize, usize::from(prog.root_batch.max_depth))
     {
-      return exec_straight_line(
-        prog.ops_slice(prog.root_range),
-        prog,
-        &EvalEnv { props: call.props, prop_schema, slots: &[], nonce: self.ctx.nonce, require_nonce: self.ctx.require_nonce },
-        self.ctx.host_lookup(),
-        self.budget,
-        &mut out.buf,
-        &mut self.tag_has_nonce,
-      );
+      let env = EvalEnv { props: call.props, prop_schema, slots: &[], nonce: self.ctx.nonce, require_nonce: self.ctx.require_nonce };
+      let mut st = StraightLine { prog, env: &env, hosts: self.ctx.host_lookup(), budget: self.budget, buf: &mut out.buf, tag_has_nonce: &mut self.tag_has_nonce };
+      return exec_straight_line(prog.ops_slice(prog.root_range), &mut st);
     }
     self.budget.charge_fuel(1, SourceSpan::default())?;
     let scope = FrameScope(cur_path, (plan_node.is_none() && !tpl.imports.is_empty()).then(|| self.ctx.scoped_components.zip(cur_path).and_then(|(sc, p)| sc.scope_map(p))).flatten());
@@ -181,7 +178,12 @@ impl<'b, 'a> Eval<'b, 'a> {
   fn run_loop_slice<'s>(&mut self, lp_idx: u32, sp: SourceSpan, slice: &'s [TemplateValue], frame: EvalFrame<'s>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let lp = frame.prog.loops[lp_idx as usize];
     if lp.est_body_bytes > 0 {
-      out.buf.reserve(slice.len().saturating_mul(lp.est_body_bytes as usize).min(self.budget.alloc_remaining));
+      let rem_iters = self.budget.limits.max_loop_iterations.saturating_sub(self.budget.loop_iterations);
+      let rem_out = self.ctx.max_output_bytes.map_or(usize::MAX, |m| m.saturating_sub(out.buf.len()));
+      let reserve = slice.len().min(rem_iters).saturating_mul(lp.est_body_bytes as usize).min(self.budget.alloc_remaining).min(rem_out);
+      if reserve > 0 {
+        out.buf.reserve(reserve);
+      }
     }
     let mut table = InlineSlots::<SlotVal<'s>, 16>::new_with(frame.env.slots.len(), size_of::<SlotVal<'_>>(), SlotVal::default, self.budget, sp)?;
     let slot_buf: &mut [SlotVal<'s>] = table.as_mut_slice();
@@ -207,7 +209,8 @@ impl<'b, 'a> Eval<'b, 'a> {
             for elem in &slice[i..i + chunk] {
               bind_iter(slot_buf, i, elem);
               let iter_env = EvalEnv { props: frame.env.props, prop_schema: frame.env.prop_schema, slots: slot_buf, nonce: frame.env.nonce, require_nonce: frame.env.require_nonce };
-              exec_straight_line(body_ops, prog, &iter_env, hosts, e.budget, buf, &mut e.tag_has_nonce)?;
+              let mut st = StraightLine { prog, env: &iter_env, hosts, budget: e.budget, buf, tag_has_nonce: &mut e.tag_has_nonce };
+              exec_straight_line(body_ops, &mut st)?;
               i += 1;
             }
             continue;
@@ -251,7 +254,7 @@ impl<'b, 'a> Eval<'b, 'a> {
         ExecOp::SanitizedAttr(idx) => {
           let (kind, parts, span) = (self.budget.charge_fuel(1, SourceSpan::default())?, prog.sanitized[idx as usize]).1;
           self.with_buffered_str(parts, frame, out, prog.span(span), |e, combined, dst| {
-            write_sanitized_charged(combined, kind, combined.len(), &mut HtmlOut { budget: e.budget, prog, span, buf: &mut dst.buf })
+            write_sanitized_charged::<false>(combined, kind, combined.len(), &mut HtmlOut { budget: e.budget, prog, span, buf: &mut dst.buf })
           })?;
         }
         ExecOp::Cond(idx) => {
@@ -288,10 +291,14 @@ impl<'b, 'a> Eval<'b, 'a> {
               let (seg_idx, before) = (out.segs.len(), out.buf.len());
               if slot_info.2.straight_line
                 && !self.raw_attr_mode
-                && self.op_depth < self.ctx.limits.max_depth
-                && self.budget.try_commit_batch(1 + u64::from(slot_info.2.static_fuel), slot_info.2.static_bytes as usize, usize::from(slot_info.2.max_depth))
+                && self.budget.depth < self.ctx.limits.max_depth
+                && self.budget.try_commit_batch(1 + u64::from(slot_info.2.static_fuel), slot_info.2.static_bytes as usize, usize::from(slot_info.2.max_depth).saturating_add(1))
               {
-                exec_straight_line(slot_scope.parent.prog.ops_slice(slot_info.1), slot_scope.parent.prog, slot_scope.parent.env, hosts, self.budget, &mut out.buf, &mut self.tag_has_nonce)?;
+                self.budget.depth += 1;
+                let mut st = StraightLine { prog: slot_scope.parent.prog, env: slot_scope.parent.env, hosts, budget: self.budget, buf: &mut out.buf, tag_has_nonce: &mut self.tag_has_nonce };
+                let res = exec_straight_line(slot_scope.parent.prog.ops_slice(slot_info.1), &mut st);
+                self.budget.exit_depth();
+                res?;
               } else {
                 self.budget.charge_fuel(1, SourceSpan::default())?;
                 self.with_op_depth(SourceSpan::default(), |e| e.exec_maybe_batched(slot_info.1, 0, slot_info.2, slot_scope.parent, out))?;

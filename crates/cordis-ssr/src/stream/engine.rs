@@ -10,7 +10,7 @@ use crate::{
   error::SsrError,
   head::HeadCollector,
   html::{Html, raw},
-  response::{AbortRegistration, ErrorMode, RenderOptions, StreamingMode, TimeoutFuture, require_script_nonce, validate_identifier_prefix},
+  response::{AbortRegistration, ErrorMode, NoncePolicy, RenderOptions, StreamingMode, TimeoutFuture, require_script_nonce, validate_identifier_prefix},
   scan::TemplateScanState,
 };
 use futures_util::stream::{FuturesUnordered, Stream};
@@ -121,6 +121,7 @@ struct TemplateWriteCtx<'a> {
   out: &'a mut String,
   has_island: &'a mut bool,
   nonce: Option<&'a str>,
+  require_nonce: bool,
   id_prefix: &'a str,
   budget: &'a mut WalkBudget,
 }
@@ -136,11 +137,19 @@ pub(super) struct OooMode {
 }
 impl OooMode {
   fn write_template<I: IntoIterator<Item = Html>>(&mut self, write_open: impl FnOnce(&mut String), nodes: I, ctx: TemplateWriteCtx<'_>, head: Option<&mut HeadState>, p: Option<&mut Pend>) {
-    let TemplateWriteCtx { out, has_island, nonce, id_prefix, budget } = ctx;
+    let TemplateWriteCtx { out, has_island, nonce, require_nonce, id_prefix, budget } = ctx;
     let state = self.tmpl_state.get_or_insert_with(Box::default);
     write_open(out);
     self.tmpl_scratch.clear();
-    walk_with_sink::<_, _, _, true>(nodes, out, has_island, nonce, budget, &mut OooWalk { head, pend: p, id_prefix, hoist_island_preload: false }, WithTmpl(state, &mut self.tmpl_scratch));
+    walk_with_sink::<_, _, _, true>(
+      nodes,
+      out,
+      has_island,
+      (nonce, require_nonce),
+      budget,
+      &mut OooWalk { head, pend: p, id_prefix, hoist_island_preload: false },
+      WithTmpl(state, &mut self.tmpl_scratch),
+    );
     if self.tmpl_scratch.capacity() > 8192 {
       self.tmpl_scratch = String::new();
     }
@@ -156,10 +165,11 @@ impl OooMode {
     let (pend_start, mut hs, mut has_island) = (p.as_deref().map_or(0, |(v, _)| v.len()), HeadState::default(), init_has_island);
     let prefix = core.id_prefix.as_str();
     let nonce = core.opts.nonce.as_deref();
+    let require_nonce = core.opts.nonce_policy == NoncePolicy::PerRequest && nonce.is_none();
     self.write_template(
       |o| write_tpl_open(o, "cordis-c-", prefix, id, Some("data-cordis-c"), "\">"),
       [body],
-      TemplateWriteCtx { out, has_island: &mut has_island, nonce, id_prefix: prefix, budget },
+      TemplateWriteCtx { out, has_island: &mut has_island, nonce, require_nonce, id_prefix: prefix, budget },
       Some(&mut hs),
       p.as_deref_mut(),
     );
@@ -177,10 +187,11 @@ impl OooMode {
     if !nodes.is_empty() {
       let head_pend_start = p.as_deref().map_or(0, |(v, _)| v.len());
       let (prefix, nonce) = (core.id_prefix.as_str(), core.opts.nonce.as_deref());
+      let require_nonce = core.opts.nonce_policy == NoncePolicy::PerRequest && nonce.is_none();
       self.write_template(
         |o| write_tpl_open(o, "cordis-head-", prefix, id, None, "\">"),
         nodes,
-        TemplateWriteCtx { out, has_island: &mut has_island, nonce, id_prefix: prefix, budget },
+        TemplateWriteCtx { out, has_island: &mut has_island, nonce, require_nonce, id_prefix: prefix, budget },
         None,
         p.as_deref_mut(),
       );
@@ -250,10 +261,11 @@ impl OooMode {
           let (nodes, _) = hc.finish(Some(&mut core.head_keys));
           if !nodes.is_empty() {
             let (prefix, nonce, mut has_island) = (core.id_prefix.as_str(), core.opts.nonce.as_deref(), false);
+            let require_nonce = core.opts.nonce_policy == NoncePolicy::PerRequest && nonce.is_none();
             self.write_template(
               |o| write_tpl_open(o, "cordis-head-", prefix, id, None, "\">"),
               nodes,
-              TemplateWriteCtx { out: &mut chunk, has_island: &mut has_island, nonce, id_prefix: prefix, budget: &mut budget },
+              TemplateWriteCtx { out: &mut chunk, has_island: &mut has_island, nonce, require_nonce, id_prefix: prefix, budget: &mut budget },
               None,
               None,
             );
@@ -330,6 +342,7 @@ impl StreamEngine {
     let mut budget = WalkBudget::new(0, core.opts.max_output_bytes, core.opts.max_suspense_boundaries);
     let id_prefix = core.id_prefix.clone();
     let nonce_owned = validate_opt_nonce(core.opts.nonce.as_deref())?.map(str::to_owned);
+    let require_nonce = core.opts.nonce_policy == NoncePolicy::PerRequest && nonce_owned.is_none();
     let (opts_ref, emitted_links, link_headers, has_island, head_keys) = (&core.opts, &mut core.emitted_links, &mut core.link_headers, &mut core.island_emitted, &mut core.head_keys);
     let (shell, head_html, mut body, root_attrs) = walk_body_then_head(
       html,
@@ -338,7 +351,7 @@ impl StreamEngine {
       &mut pend,
       (
         |pend, html, hs, body, hi, n, b| {
-          walk_with_sink::<_, _, _, true>([html], body, hi, n, b, &mut OooWalk { head: Some(hs), pend: Some(pend), id_prefix: &id_prefix, hoist_island_preload: true }, ())
+          walk_with_sink::<_, _, _, true>([html], body, hi, (n, require_nonce), b, &mut OooWalk { head: Some(hs), pend: Some(pend), id_prefix: &id_prefix, hoist_island_preload: true }, ())
         },
         |pend, hoisted| {
           validate_bootstrap(opts_ref)?;
@@ -346,7 +359,9 @@ impl StreamEngine {
           head_pend_start = pend.0.len();
           Ok(())
         },
-        |pend, hoisted, hh, hi, n, b| walk_with_sink::<_, _, _, true>(hoisted, hh, hi, n, b, &mut OooWalk { head: None, pend: Some(pend), id_prefix: &id_prefix, hoist_island_preload: false }, ()),
+        |pend, hoisted, hh, hi, n, b| {
+          walk_with_sink::<_, _, _, true>(hoisted, hh, hi, (n, require_nonce), b, &mut OooWalk { head: None, pend: Some(pend), id_prefix: &id_prefix, hoist_island_preload: false }, ())
+        },
       ),
     )?;
     core.mark_head_slots(&pend.0[head_pend_start..]);
@@ -359,7 +374,7 @@ impl StreamEngine {
     }
     let nonce = require_script_nonce(core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
     let open = Self::make_script_open(nonce);
-    let tail = find_closing_tail_start_with_head(&body, budget.head_non_root_data.then_some((&shell, &head_html)), |idx| budget.tail_root_data(idx)).map(|idx| body.split_off(idx));
+    let tail = find_closing_tail_start_with_head(&body, Some((&shell, &head_html)), |idx| budget.tail_root_data(idx)).map(|idx| body.split_off(idx));
     let boot = core.opts.has_bootstrap().then_some(&core.opts);
     let has_slots = pending.iter().any(|(_, k)| matches!(k, PendKind::Slot(..)));
     let has_deferred = pending.iter().any(|(_, k)| matches!(k, PendKind::Deferred(..)));

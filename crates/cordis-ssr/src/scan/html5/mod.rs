@@ -105,7 +105,7 @@ impl Html5Scanner {
   }
   #[inline(always)]
   pub(crate) fn is_root_data(&self) -> bool {
-    self.buf_len == 0 && self.mode == ScanMode::Data && self.raw_tag.is_none() && self.raw_elem_depth == 0 && self.noscript_depth == 0 && !self.escaped_plaintext && self.scope.ns.is_root()
+    self.buf_len == 0 && self.mode == ScanMode::Data && self.raw_tag.is_none() && self.raw_elem_depth == 0 && self.noscript_depth == 0 && !self.escaped_plaintext && self.scope.is_root()
   }
   #[inline(always)]
   pub(crate) fn needs_text_scan(&self) -> bool {

@@ -11,8 +11,22 @@ use std::{borrow::Cow, collections::VecDeque, prelude::v1::*};
 pub(in crate::stream) fn shell_bytes(s: &HeadShell) -> usize {
   s.0.as_ref().map_or(0, String::len).saturating_add(s.1.map_or(0, |t| t.len() + 3))
 }
+pub(in crate::stream) fn deferred_entry_bytes(key: &str, payload: &Result<crate::html::DeferredPayload, String>) -> usize {
+  key.len().saturating_add(match payload {
+    Ok(crate::html::DeferredPayload::Json(j)) => j.len(),
+    Ok(crate::html::DeferredPayload::Bytes(b)) => b.len(),
+    Err(msg) => msg.len(),
+  })
+}
 pub(in crate::stream) fn segs_bytes(segs: &[Seg]) -> usize {
-  segs.iter().map(|s| if let Seg::Html(h) | Seg::CleanHtml(h) = s { h.len() } else { 0 }).fold(0usize, usize::saturating_add)
+  segs
+    .iter()
+    .map(|s| match s {
+      Seg::Html(h) | Seg::CleanHtml(h) => h.len(),
+      Seg::DeferredData(k, p) => deferred_entry_bytes(k, p),
+      _ => 0,
+    })
+    .fold(0usize, usize::saturating_add)
 }
 pub(super) fn take_prefix_keeping_cap(out: &mut String) -> String {
   if out.capacity() >= 512 && out.len().saturating_mul(4) <= out.capacity() {
