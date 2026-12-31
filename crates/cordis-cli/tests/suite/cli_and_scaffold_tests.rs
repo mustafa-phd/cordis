@@ -1351,6 +1351,7 @@ fn scaffold_templates_compile_and_pass_tests_offline() {
     .ok()
     .filter(|o| o.status.success())
     .is_some_and(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()).join("lib/rustlib/wasm32-wasip2").is_dir());
+  assert!(has_wasip2, "wasm32-wasip2 target must be installed (`rustup target add wasm32-wasip2`) to verify scaffolded wasm templates");
   let shared_tpl = manifest_dir.join("templates/shared");
   assert!(shared_tpl.join("wasm-rust-toolchain.toml").is_file() && shared_tpl.join("gitignore.tmpl").is_file());
   for (tpl, proj_name) in [("wasm-plugin", "demo-wasm-plugin"), ("wasi-http", "demo-wasi-http"), ("wasi-cloud", "demo-wasi-cloud")] {
@@ -1364,10 +1365,8 @@ fn scaffold_templates_compile_and_pass_tests_offline() {
     cmd.args(["test", "--offline"]).current_dir(&proj_dir).env("CARGO_TARGET_DIR", &shared_target_dir);
     let test_out = cmd.output().unwrap();
     assert!(test_out.status.success(), "scaffolded `{tpl}` failed:\n{}\n{}", String::from_utf8_lossy(&test_out.stdout), String::from_utf8_lossy(&test_out.stderr));
-    if has_wasip2 {
-      let wasm_out = Command::new("cargo").args(["check", "--offline", "--target", "wasm32-wasip2"]).current_dir(&proj_dir).env("CARGO_TARGET_DIR", &shared_target_dir).output().unwrap();
-      assert!(wasm_out.status.success(), "scaffolded `{tpl}` failed wasm check:\n{}\n{}", String::from_utf8_lossy(&wasm_out.stdout), String::from_utf8_lossy(&wasm_out.stderr));
-    }
+    let wasm_out = Command::new("cargo").args(["check", "--offline", "--target", "wasm32-wasip2"]).current_dir(&proj_dir).env("CARGO_TARGET_DIR", &shared_target_dir).output().unwrap();
+    assert!(wasm_out.status.success(), "scaffolded `{tpl}` failed wasm check:\n{}\n{}", String::from_utf8_lossy(&wasm_out.stdout), String::from_utf8_lossy(&wasm_out.stderr));
   }
   assert_eq!(scaf_yes(dir.path(), "demo-rust-app", "rust-app"), 0, "scaffolding `rust-app` failed");
   let rust_app_dir = dir.path().join("demo-rust-app");

@@ -1318,6 +1318,34 @@ fn run_command_bounded_sync_enforces_timeout_and_output_cap() {
   assert!(cordis_cli::run_command_bounded_sync(&mut tmo, "sh-timeout", Duration::from_millis(40), 1024).unwrap_err().to_string().contains("timed out"));
 }
 #[cfg(unix)]
+#[test]
+fn run_command_bounded_sync_times_out_promptly_when_grandchild_inherits_pipes() {
+  // Both when the direct child stays alive and when it exits immediately while a long-lived
+  // grandchild keeps stdout/stderr open, run_command_bounded_sync must time out promptly without hanging.
+  for script in ["sleep 5 & exec sleep 5", "sleep 5 &"] {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script]);
+    let t0 = std::time::Instant::now();
+    let err = cordis_cli::run_command_bounded_sync(&mut cmd, "sh-grandchild", Duration::from_millis(80), 1024).unwrap_err().to_string();
+    assert!(err.contains("timed out"), "expected timeout for `{script}`, got: {err}");
+    assert!(t0.elapsed() < Duration::from_secs(2), "`{script}` hung instead of timing out promptly: {:?}", t0.elapsed());
+  }
+  // Safe inside both current_thread and multi_thread Tokio runtimes as well.
+  for rt in [tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(), tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()] {
+    rt.block_on(async {
+      let mut ok_cmd = Command::new("/bin/sh");
+      ok_cmd.args(["-c", "printf 'ok'"]);
+      let (st, out, _) = cordis_cli::run_command_bounded_sync(&mut ok_cmd, "sh-ok", Duration::from_secs(5), 64).unwrap();
+      assert!(st.success() && out == b"ok");
+      let mut gc_cmd = Command::new("/bin/sh");
+      gc_cmd.args(["-c", "sleep 5 &"]);
+      let t0 = std::time::Instant::now();
+      let err = cordis_cli::run_command_bounded_sync(&mut gc_cmd, "sh-rt-gc", Duration::from_millis(80), 1024).unwrap_err().to_string();
+      assert!(err.contains("timed out") && t0.elapsed() < Duration::from_secs(2), "unexpected runtime result: {err} ({:?})", t0.elapsed());
+    });
+  }
+}
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn doctor_fix_inside_current_thread_tokio_runtime_reuses_single_runtime() {
   let dir = TestProject::new("doctor-fix-ct-rt").with_wasm("fixture.wasm", &build_static_plugin_wasm(&[], &[]));
