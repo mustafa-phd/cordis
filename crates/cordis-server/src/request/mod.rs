@@ -448,8 +448,7 @@ impl Request {
   }
 
   fn build(method: Cow<'static, str>, url: String, headers: Headers, body: IncomingBody, lim: BodyLimit, remote_ip: Option<std::net::IpAddr>) -> Self {
-    const QMARK: u64 = u64::from_ne_bytes([b'?'; 8]);
-    let path_len = http::find_byte_swar(url.as_bytes(), |w| cordis_integrity::ascii::has_zero_byte(w ^ QMARK), |b| b == b'?').unwrap_or(url.len());
+    let path_len = cordis_integrity::find_byte_swar(url.as_bytes(), b'?').unwrap_or(url.len());
     Self {
       inner: Arc::new(Self::new_inner(method, url, path_len, headers, body, encode_body_limit(lim), remote_ip)),
       #[cfg(not(target_arch = "wasm32"))]

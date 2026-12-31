@@ -1,6 +1,7 @@
 use crate::request::{MatchedParams, ParamSchema, RoutePath};
 use crate::{Res, ServerError, http};
 use cordis_core::FastBuildHasher;
+use cordis_integrity::find_byte_swar as find_byte;
 use std::collections::HashMap;
 use std::{borrow::Cow, sync::Arc};
 
@@ -18,14 +19,14 @@ impl<'a> CapBuf<'a> {
     Self::Inline([""; 8], 0)
   }
   #[inline]
-  pub(super) fn len(&self) -> usize {
+  fn len(&self) -> usize {
     match self {
       Self::Inline(_, n) => *n,
       Self::Heap(v) => v.len(),
     }
   }
   #[inline]
-  pub(super) fn push(&mut self, s: &'a str) {
+  fn push(&mut self, s: &'a str) {
     match self {
       Self::Inline(buf, n) if *n < buf.len() => {
         buf[*n] = s;
@@ -41,7 +42,7 @@ impl<'a> CapBuf<'a> {
     }
   }
   #[inline]
-  pub(super) fn truncate(&mut self, n: usize) {
+  fn truncate(&mut self, n: usize) {
     match self {
       Self::Inline(_, len) => *len = n.min(*len),
       Self::Heap(v) => v.truncate(n),
@@ -55,7 +56,7 @@ impl<'a> CapBuf<'a> {
     }
   }
   #[inline]
-  pub(super) fn as_slice(&self) -> &[&'a str] {
+  fn as_slice(&self) -> &[&'a str] {
     match self {
       Self::Inline(buf, n) => &buf[..*n],
       Self::Heap(v) => v,
@@ -91,11 +92,6 @@ pub(super) fn trim_path_slashes(path: &str) -> &str {
   } else {
     path.trim().trim_matches('/')
   }
-}
-#[inline]
-fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
-  let mask = u64::from_ne_bytes([needle; 8]);
-  http::find_byte_swar(bytes, |w| cordis_integrity::ascii::has_zero_byte(w ^ mask), |b| b == needle)
 }
 #[inline]
 fn next_seg(s: &str) -> Option<(&str, &str)> {
