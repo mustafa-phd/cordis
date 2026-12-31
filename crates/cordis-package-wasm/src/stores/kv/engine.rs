@@ -12,7 +12,7 @@ impl StoreBucket {
   }
   pub(super) fn remove_entry(&mut self, key: &str, compact_heap: bool) -> Option<(usize, KvEntry)> {
     let removed = self.entries.remove(key)?;
-    self.sorted_keys.remove(key);
+    self.sorted_keys = None;
     let entry_bytes = key.len().saturating_add(removed.value.len());
     self.bytes = self.bytes.saturating_sub(entry_bytes);
     if removed.expires_at.is_some() {
@@ -22,6 +22,15 @@ impl StoreBucket {
       }
     }
     Some((entry_bytes, removed))
+  }
+  #[inline]
+  pub(super) fn ensure_sorted_keys(&mut self) -> &[Arc<str>] {
+    if self.sorted_keys.is_none() {
+      let mut keys: Vec<Arc<str>> = self.entries.keys().cloned().collect();
+      keys.sort_unstable();
+      self.sorted_keys = Some(keys);
+    }
+    self.sorted_keys.as_deref().unwrap_or(&[])
   }
   fn insert_entry(&mut self, key: &str, value: Arc<[u8]>, expires_at: Option<Instant>, compact_heap: bool) -> (u64, Option<KvEntry>, bool) {
     self.insert_entry_with_version(key, value, expires_at, None, compact_heap)
@@ -35,44 +44,36 @@ impl StoreBucket {
       self.next_version
     };
     let new_bytes = key.len().saturating_add(value.len());
-    if expires_at.is_none()
-      && let Some(existing) = self.entries.get_mut(key)
-    {
+    if let Some(existing) = self.entries.get_mut(key) {
       let old_bytes = key.len().saturating_add(existing.value.len());
-      let (old_had_ttl, displaced) = (existing.expires_at.is_some(), std::mem::replace(existing, KvEntry { value, expires_at: None, version }));
+      let (old_had_ttl, displaced) = (existing.expires_at.is_some(), std::mem::replace(existing, KvEntry { value, expires_at, version }));
       self.bytes = self.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
       if old_had_ttl {
         self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
-        if compact_heap {
-          self.maybe_compact_expiry_heap();
-        }
       }
-      return (version, Some(displaced), old_had_ttl);
+      if let Some(exp) = expires_at {
+        self.live_ttl_entries = self.live_ttl_entries.saturating_add(1);
+        self.expiry_heap.push(Reverse((exp, version, Arc::from(key))));
+      }
+      let touched_ttl = old_had_ttl || expires_at.is_some();
+      if compact_heap && touched_ttl {
+        self.maybe_compact_expiry_heap();
+      }
+      return (version, Some(displaced), touched_ttl);
     }
-    let (shared_key, old_had_ttl) = if let Some((k, e)) = self.entries.get_key_value(key) {
-      (Arc::clone(k), e.expires_at.is_some())
-    } else {
-      let shared_key: Arc<str> = Arc::from(key);
-      self.sorted_keys.insert(Arc::clone(&shared_key));
-      (shared_key, false)
-    };
+    let shared_key: Arc<str> = Arc::from(key);
+    self.sorted_keys = None;
     if let Some(exp) = expires_at {
       self.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));
-    }
-    let displaced = self.entries.insert(shared_key, KvEntry { value, expires_at, version });
-    let old_bytes = displaced.as_ref().map_or(0, |e| key.len().saturating_add(e.value.len()));
-    self.bytes = self.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
-    if old_had_ttl {
-      self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
-    }
-    if expires_at.is_some() {
       self.live_ttl_entries = self.live_ttl_entries.saturating_add(1);
     }
-    let touched_ttl = old_had_ttl || expires_at.is_some();
+    self.entries.insert(shared_key, KvEntry { value, expires_at, version });
+    self.bytes = self.bytes.saturating_add(new_bytes);
+    let touched_ttl = expires_at.is_some();
     if compact_heap && touched_ttl {
       self.maybe_compact_expiry_heap();
     }
-    (version, displaced, touched_ttl)
+    (version, None, touched_ttl)
   }
   pub(super) fn apply_batch_entries<K: AsRef<str>, V: Into<Arc<[u8]>>>(&mut self, ops: impl IntoIterator<Item = (K, Option<(V, Option<Instant>)>)>, displaced: &mut Vec<KvEntry>) -> usize {
     let (mut applied, mut touched_ttl) = (0usize, false);
@@ -158,12 +159,12 @@ impl KvInner {
   }
   pub(super) fn rollback_global(&self, add_keys: usize, old_bytes: usize, new_bytes: usize) {
     if add_keys > 0 {
-      self.total_keys.fetch_sub(add_keys, Ordering::AcqRel);
+      self.hot.total_keys.fetch_sub(add_keys, Ordering::AcqRel);
     }
     if new_bytes > old_bytes {
-      self.total_bytes.fetch_sub(new_bytes - old_bytes, Ordering::AcqRel);
+      self.hot.total_bytes.fetch_sub(new_bytes - old_bytes, Ordering::AcqRel);
     } else if old_bytes > new_bytes {
-      self.total_bytes.fetch_add(old_bytes - new_bytes, Ordering::AcqRel);
+      self.hot.total_bytes.fetch_add(old_bytes - new_bytes, Ordering::AcqRel);
     }
   }
   pub(super) fn purge_bucket_lazy(&self, g: &mut StoreBucket, now: &mut Option<Instant>) {
@@ -175,10 +176,10 @@ impl KvInner {
   }
   pub(super) fn apply_purged(&self, removed_keys: usize, removed_bytes: usize) {
     if removed_keys > 0 {
-      self.total_keys.fetch_sub(removed_keys, Ordering::AcqRel);
+      self.hot.total_keys.fetch_sub(removed_keys, Ordering::AcqRel);
     }
     if removed_bytes > 0 {
-      self.total_bytes.fetch_sub(removed_bytes, Ordering::AcqRel);
+      self.hot.total_bytes.fetch_sub(removed_bytes, Ordering::AcqRel);
     }
   }
   pub(super) fn finish_removed(&self, rk: usize, rb: usize, removed: Option<(usize, KvEntry)>) -> bool {
@@ -266,17 +267,17 @@ impl KvInner {
     }
     let (max_keys, max_bytes) = (self.max_total_keys.load(Ordering::Acquire), self.max_total_bytes.load(Ordering::Acquire));
     if add_keys > 0 {
-      Self::cas_add_bounded(&self.total_keys, add_keys, max_keys).map_err(|e| if e.is_some() { GlobalReserveErr::KeysLimit(max_keys) } else { GlobalReserveErr::KeysOverflow })?;
+      Self::cas_add_bounded(&self.hot.total_keys, add_keys, max_keys).map_err(|e| if e.is_some() { GlobalReserveErr::KeysLimit(max_keys) } else { GlobalReserveErr::KeysOverflow })?;
     }
     if new_bytes > old_bytes {
-      if let Err(e) = Self::cas_add_bounded(&self.total_bytes, new_bytes - old_bytes, max_bytes) {
+      if let Err(e) = Self::cas_add_bounded(&self.hot.total_bytes, new_bytes - old_bytes, max_bytes) {
         if add_keys > 0 {
-          self.total_keys.fetch_sub(add_keys, Ordering::AcqRel);
+          self.hot.total_keys.fetch_sub(add_keys, Ordering::AcqRel);
         }
         return Err(e.map_or(GlobalReserveErr::BytesOverflow, |next_total| GlobalReserveErr::BytesLimit { next_total, max: max_bytes }));
       }
     } else if old_bytes > new_bytes {
-      self.total_bytes.fetch_sub(old_bytes - new_bytes, Ordering::AcqRel);
+      self.hot.total_bytes.fetch_sub(old_bytes - new_bytes, Ordering::AcqRel);
     }
     Ok(())
   }
@@ -301,11 +302,58 @@ impl KvInner {
     Ok((is_new_key, old_bytes, new_bytes))
   }
   pub(super) fn put_into_bucket_in_mem(&self, (store, key): (&str, &str), bucket: &mut StoreBucket, value: Vec<u8>, expires_at: Option<Instant>) -> PutBucketResult {
-    if let Err(err) = self.reserve_single_put(store, key, bucket, value.len()) {
-      return Err(err.map(|ge| (ge, value)));
+    let new_bytes = match key.len().checked_add(value.len()) {
+      Some(b) => b,
+      None => return Err(Err("kv entry byte size overflow".to_owned())),
+    };
+    if let Some(existing) = bucket.entries.get_mut(key) {
+      let old_bytes = key.len().saturating_add(existing.value.len());
+      let mb = self.max_bytes_per_store.load(Ordering::Acquire);
+      let nb = match bucket.bytes.saturating_sub(old_bytes).checked_add(new_bytes) {
+        Some(n) if n <= mb => n,
+        Some(n) => return Err(Err(format!("kv store {store:?} byte limit exceeded ({n} > {mb} bytes)"))),
+        None => return Err(Err("kv store byte size overflow".to_owned())),
+      };
+      if let Err(ge) = self.try_reserve_global(0, old_bytes, new_bytes) {
+        return Err(Ok((ge, value)));
+      }
+      bucket.next_version = bucket.next_version.wrapping_add(1);
+      let version = bucket.next_version;
+      let old_had_ttl = existing.expires_at.is_some();
+      let displaced = std::mem::replace(existing, KvEntry { value: Arc::from(value), expires_at, version });
+      bucket.bytes = nb;
+      if old_had_ttl {
+        bucket.live_ttl_entries = bucket.live_ttl_entries.saturating_sub(1);
+      }
+      if let Some(exp) = expires_at {
+        bucket.live_ttl_entries = bucket.live_ttl_entries.saturating_add(1);
+        bucket.expiry_heap.push(Reverse((exp, version, Arc::from(key))));
+      }
+      if old_had_ttl || expires_at.is_some() {
+        bucket.maybe_compact_expiry_heap();
+      }
+      return Ok(Some(displaced));
     }
-    let (_, displaced, _) = bucket.insert_entry(key, Arc::from(value), expires_at, true);
-    Ok(displaced)
+    if let Err(err) = self.check_store_quota(store, bucket, 0, 1, 0, new_bytes) {
+      return Err(Err(err));
+    }
+    if let Err(ge) = self.try_reserve_global(1, 0, new_bytes) {
+      return Err(Ok((ge, value)));
+    }
+    bucket.next_version = bucket.next_version.wrapping_add(1);
+    let version = bucket.next_version;
+    let shared_key: Arc<str> = Arc::from(key);
+    bucket.sorted_keys = None;
+    if let Some(exp) = expires_at {
+      bucket.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));
+      bucket.live_ttl_entries = bucket.live_ttl_entries.saturating_add(1);
+    }
+    bucket.entries.insert(shared_key, KvEntry { value: Arc::from(value), expires_at, version });
+    bucket.bytes = bucket.bytes.saturating_add(new_bytes);
+    if expires_at.is_some() {
+      bucket.maybe_compact_expiry_heap();
+    }
+    Ok(None)
   }
   pub(super) fn prepare_put_mutation(
     &self, store: &str, key: &str, g: &StoreBucket, value: Vec<u8>, cur: Instant, expires_at: Option<Instant>,
@@ -386,7 +434,7 @@ impl KvInner {
   }
   pub(super) fn finish_batch_removed_keys(&self, delta: &BatchQuotaDelta) {
     if delta.removed_keys > delta.added_keys {
-      self.total_keys.fetch_sub(delta.removed_keys - delta.added_keys, Ordering::AcqRel);
+      self.hot.total_keys.fetch_sub(delta.removed_keys - delta.added_keys, Ordering::AcqRel);
     }
   }
   pub(super) fn retry_in_bucket_lazy<T>(

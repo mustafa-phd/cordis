@@ -1,6 +1,9 @@
 use super::{
   store::{HostHeapReservation, WasmStoreState, charge_host_call},
-  trace::{WasmSpanEvent, WasmSpanKind, WasmSpanRecord, WasmSpanStatus, current_trace_context},
+  trace::{
+    WasmOtelHistogramDataPoint, WasmOtelLogRecord, WasmOtelMetricData, WasmOtelMetricDataPoint, WasmOtelMetricRecord, WasmOtelMetricValue, WasmSpanEvent, WasmSpanKind, WasmSpanRecord, WasmSpanStatus,
+    current_trace_context,
+  },
 };
 use crate::{
   abi::WasmLogLevel,
@@ -272,9 +275,10 @@ fn lift_bounded_kv_set_many(store: &mut wasmtime::StoreContextMut<'_, WasmStoreS
       break;
     };
     let (k_wasm, v_wasm) = item?;
-    let (k, v) = (k_wasm.to_str(&*store)?, v_wasm.as_le_slice(&*store));
-    try_kv!(check_kv_len(store.data(), "kv key", k.len()));
+    let v = v_wasm.as_le_slice(&*store);
     try_kv!(check_kv_len(store.data(), "kv value", v.len()));
+    let k = k_wasm.to_str(&*store)?;
+    try_kv!(check_kv_len(store.data(), "kv key", k.len()));
     try_kv!(add_bounded_pair_payload(&mut total, k.len(), v.len(), max, "kv set-many payload").map_err(KvErr::Other));
     out.push(KvSetEntry { key: k.into_owned(), value: v.to_vec(), ttl_ms: None });
   }
@@ -370,6 +374,7 @@ macro_rules! link_keyvalue_pkg {
       inst.func_wrap_async("[method]bucket.set", |mut store, (b, key, val): (Resource<WasiKvBucket>, WasmStr, WasmList<u8>)| {
         Box::new(async move {
           charge_kv!(store, "store", "bucket.set");
+          try_lift!(check_kv_len(store.data(), "kv value", val.len()));
           let k = try_lift!(lift_bounded_kv_str(&store, &key, "kv key")?);
           let v = try_lift!(lift_bounded_kv_bytes(&store, &val, "kv value"));
           kv_async_write!(store, b, "store", "bucket.set", |s, kv| kv.set(s, k, v, None))
@@ -522,15 +527,155 @@ enum LazyOtelStatus {
 }
 #[derive(ComponentType, Lift)]
 #[component(record)]
+struct LazyOtelResource {
+  #[component(name = "attributes")]
+  _attributes: WasmList<LazyOtelKeyValue>,
+  #[component(name = "schema-url")]
+  _schema_url: Option<WasmStr>,
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
 struct LazyOtelInstrumentationScope {
   #[component(name = "name")]
-  _name: WasmStr,
+  name: WasmStr,
   #[component(name = "version")]
   _version: Option<WasmStr>,
   #[component(name = "schema-url")]
   _schema_url: Option<WasmStr>,
   #[component(name = "attributes")]
   _attributes: WasmList<LazyOtelKeyValue>,
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelLogRecord {
+  #[component(name = "timestamp")]
+  timestamp: Option<wasi::clocks::wall_clock::Datetime>,
+  #[component(name = "observed-timestamp")]
+  observed_timestamp: Option<wasi::clocks::wall_clock::Datetime>,
+  #[component(name = "severity-text")]
+  severity_text: Option<WasmStr>,
+  #[component(name = "severity-number")]
+  severity_number: Option<u8>,
+  #[component(name = "body")]
+  body: Option<WasmStr>,
+  #[component(name = "attributes")]
+  attributes: Option<WasmList<LazyOtelKeyValue>>,
+  #[component(name = "event-name")]
+  event_name: Option<WasmStr>,
+  #[component(name = "resource")]
+  _resource: Option<LazyOtelResource>,
+  #[component(name = "instrumentation-scope")]
+  _instrumentation_scope: Option<LazyOtelInstrumentationScope>,
+}
+#[derive(ComponentType, Lift)]
+#[component(variant)]
+enum LazyOtelDataValue {
+  #[component(name = "f64")]
+  F64(f64),
+  #[component(name = "s64")]
+  S64(i64),
+  #[component(name = "u64")]
+  U64(u64),
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelDataPoint {
+  #[component(name = "attributes")]
+  attributes: WasmList<LazyOtelKeyValue>,
+  #[component(name = "value")]
+  value: LazyOtelDataValue,
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelHistogramDataPoint {
+  #[component(name = "attributes")]
+  attributes: WasmList<LazyOtelKeyValue>,
+  #[component(name = "count")]
+  count: u64,
+  #[component(name = "bounds")]
+  bounds: WasmList<f64>,
+  #[component(name = "bucket-counts")]
+  bucket_counts: WasmList<u64>,
+  #[component(name = "min")]
+  min: Option<f64>,
+  #[component(name = "max")]
+  max: Option<f64>,
+  #[component(name = "sum")]
+  sum: f64,
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelGauge {
+  #[component(name = "data-points")]
+  data_points: WasmList<LazyOtelDataPoint>,
+  #[component(name = "start-time")]
+  _start_time: Option<wasi::clocks::wall_clock::Datetime>,
+  #[component(name = "time")]
+  time: wasi::clocks::wall_clock::Datetime,
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelSum {
+  #[component(name = "data-points")]
+  data_points: WasmList<LazyOtelDataPoint>,
+  #[component(name = "start-time")]
+  _start_time: wasi::clocks::wall_clock::Datetime,
+  #[component(name = "time")]
+  time: wasi::clocks::wall_clock::Datetime,
+  #[component(name = "temporality")]
+  _temporality: wasi::otel::metrics::Temporality,
+  #[component(name = "is-monotonic")]
+  is_monotonic: bool,
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelHistogram {
+  #[component(name = "data-points")]
+  data_points: WasmList<LazyOtelHistogramDataPoint>,
+  #[component(name = "start-time")]
+  _start_time: wasi::clocks::wall_clock::Datetime,
+  #[component(name = "time")]
+  time: wasi::clocks::wall_clock::Datetime,
+  #[component(name = "temporality")]
+  _temporality: wasi::otel::metrics::Temporality,
+}
+#[derive(ComponentType, Lift)]
+#[component(variant)]
+enum LazyOtelMetricData {
+  #[component(name = "gauge")]
+  Gauge(LazyOtelGauge),
+  #[component(name = "sum")]
+  Sum(LazyOtelSum),
+  #[component(name = "histogram")]
+  Histogram(LazyOtelHistogram),
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelMetric {
+  #[component(name = "name")]
+  name: WasmStr,
+  #[component(name = "description")]
+  description: WasmStr,
+  #[component(name = "unit")]
+  unit: WasmStr,
+  #[component(name = "data")]
+  data: LazyOtelMetricData,
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelScopeMetrics {
+  #[component(name = "scope")]
+  scope: LazyOtelInstrumentationScope,
+  #[component(name = "metrics")]
+  metrics: WasmList<LazyOtelMetric>,
+}
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LazyOtelResourceMetrics {
+  #[component(name = "resource")]
+  _resource: LazyOtelResource,
+  #[component(name = "scope-metrics")]
+  scope_metrics: WasmList<LazyOtelScopeMetrics>,
 }
 #[derive(ComponentType, Lift)]
 #[component(record)]
@@ -713,10 +858,16 @@ fn build_bounded_guest_span_record(store: &mut wasmtime::StoreContextMut<'_, Was
     (st.max_span_attributes, st.max_span_events, st.max_span_string_bytes)
   };
   let active = current_trace_context();
-  let trace_id =
-    validate_w3c_hex_id(&data.span_context.trace_id.to_str(&*store)?, 32).or_else(|| active.as_ref().map(super::trace::WasmTraceContext::trace_id_hex)).unwrap_or_else(|| EMPTY_TRACE_ID.to_owned());
+  let guest_trace_id = validate_w3c_hex_id(&data.span_context.trace_id.to_str(&*store)?, 32);
+  let active_trace_id = active.as_ref().map(super::trace::WasmTraceContext::trace_id_hex);
+  let same_trace = match (&guest_trace_id, &active_trace_id) {
+    (None, Some(_)) => true,
+    (Some(g), Some(a)) => g == a,
+    _ => false,
+  };
+  let trace_id = guest_trace_id.or(active_trace_id).unwrap_or_else(|| EMPTY_TRACE_ID.to_owned());
   let span_id = validate_w3c_hex_id(&data.span_context.span_id.to_str(&*store)?, 16).unwrap_or_else(|| EMPTY_SPAN_ID.to_owned());
-  let parent_span_id = validate_w3c_hex_id(&data.parent_span_id.to_str(&*store)?, 16).or_else(|| active.as_ref().map(super::trace::WasmTraceContext::span_id_hex));
+  let parent_span_id = validate_w3c_hex_id(&data.parent_span_id.to_str(&*store)?, 16).or_else(|| same_trace.then(|| active.as_ref().map(super::trace::WasmTraceContext::span_id_hex)).flatten());
   let name = trunc_str(&data.name.to_str(&*store)?, max_str);
   let start_ns = datetime_to_unix_nanos(data.start_time);
   let end_ns = datetime_to_unix_nanos(data.end_time);
@@ -751,6 +902,110 @@ fn build_bounded_guest_span_record(store: &mut wasmtime::StoreContextMut<'_, Was
     events.push(WasmSpanEvent { name: ev_name, time_unix_nanos: datetime_to_unix_nanos(ev.time), attributes: ev_attrs });
   }
   Ok(WasmSpanRecord { trace_id, span_id, parent_span_id, name, duration_us, is_error, start_time_unix_nanos, end_time_unix_nanos, kind, status, attributes, events })
+}
+fn lift_bounded_otel_data_points(
+  store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<LazyOtelDataPoint>, max_pts: usize, max_attrs: usize, max_str: usize,
+) -> wasmtime::Result<Vec<WasmOtelMetricDataPoint>> {
+  let count = list.len().min(max_pts);
+  let mut out = Vec::with_capacity(count);
+  for i in 0..count {
+    let Some(item) = list.get(&mut *store, i) else {
+      break;
+    };
+    let dp = item?;
+    let value = match dp.value {
+      LazyOtelDataValue::F64(v) => WasmOtelMetricValue::F64(v),
+      LazyOtelDataValue::S64(v) => WasmOtelMetricValue::I64(v),
+      LazyOtelDataValue::U64(v) => WasmOtelMetricValue::U64(v),
+    };
+    let attributes = lift_bounded_otel_attrs(store, &dp.attributes, max_attrs, max_str)?;
+    out.push(WasmOtelMetricDataPoint { value, attributes });
+  }
+  Ok(out)
+}
+fn lift_bounded_list<T: ComponentType + Lift + 'static>(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<T>, limit: usize) -> wasmtime::Result<Vec<T>> {
+  let cap = list.len().min(limit);
+  let mut out = Vec::with_capacity(cap);
+  for i in 0..cap {
+    let Some(item) = list.get(&mut *store, i) else {
+      break;
+    };
+    out.push(item?);
+  }
+  Ok(out)
+}
+fn lift_bounded_otel_metrics(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, rm: LazyOtelResourceMetrics, remaining_budget: usize) -> wasmtime::Result<Vec<WasmOtelMetricRecord>> {
+  let (max_attrs, max_pts, max_str) = {
+    let st = store.data();
+    (st.max_span_attributes, st.max_span_events, st.max_span_string_bytes)
+  };
+  let mut out = Vec::new();
+  let scope_count = rm.scope_metrics.len().min(remaining_budget);
+  for si in 0..scope_count {
+    if out.len() >= remaining_budget {
+      break;
+    }
+    let Some(s_item) = rm.scope_metrics.get(&mut *store, si) else {
+      break;
+    };
+    let sm = s_item?;
+    let scope_name = trunc_str(&sm.scope.name.to_str(&*store)?, max_str);
+    let m_count = sm.metrics.len().min(remaining_budget.saturating_sub(out.len()));
+    for mi in 0..m_count {
+      let Some(m_item) = sm.metrics.get(&mut *store, mi) else {
+        break;
+      };
+      let m = m_item?;
+      let name = trunc_str(&m.name.to_str(&*store)?, max_str);
+      let description = trunc_str(&m.description.to_str(&*store)?, max_str);
+      let unit = trunc_str(&m.unit.to_str(&*store)?, max_str);
+      let (time_unix_nanos, data) = match m.data {
+        LazyOtelMetricData::Gauge(g) => (datetime_to_unix_nanos(g.time), WasmOtelMetricData::Gauge(lift_bounded_otel_data_points(store, &g.data_points, max_pts, max_attrs, max_str)?)),
+        LazyOtelMetricData::Sum(s) => {
+          (datetime_to_unix_nanos(s.time), WasmOtelMetricData::Sum { is_monotonic: s.is_monotonic, data_points: lift_bounded_otel_data_points(store, &s.data_points, max_pts, max_attrs, max_str)? })
+        }
+        LazyOtelMetricData::Histogram(h) => {
+          let h_count = h.data_points.len().min(max_pts);
+          let mut pts = Vec::with_capacity(h_count);
+          for hi in 0..h_count {
+            let Some(h_item) = h.data_points.get(&mut *store, hi) else {
+              break;
+            };
+            let hp = h_item?;
+            let bounds = lift_bounded_list(store, &hp.bounds, max_pts)?;
+            let bucket_counts = lift_bounded_list(store, &hp.bucket_counts, max_pts.saturating_add(1))?;
+            let attributes = lift_bounded_otel_attrs(store, &hp.attributes, max_attrs, max_str)?;
+            pts.push(WasmOtelHistogramDataPoint { count: hp.count, sum: hp.sum, min: hp.min, max: hp.max, bounds, bucket_counts, attributes });
+          }
+          (datetime_to_unix_nanos(h.time), WasmOtelMetricData::Histogram(pts))
+        }
+      };
+      out.push(WasmOtelMetricRecord { name, description, unit, scope_name: scope_name.clone(), time_unix_nanos, data });
+    }
+  }
+  Ok(out)
+}
+fn build_bounded_guest_log_record(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, data: LazyOtelLogRecord) -> wasmtime::Result<WasmOtelLogRecord> {
+  let (max_attrs, max_str) = {
+    let st = store.data();
+    (st.max_span_attributes, st.max_span_string_bytes)
+  };
+  let severity_text = data.severity_text.map(|s| Ok::<_, wasmtime::Error>(trunc_str(&s.to_str(&*store)?, max_str))).transpose()?;
+  let body = data.body.map(|s| Ok::<_, wasmtime::Error>(normalize_otel_attr_value(&s.to_str(&*store)?, max_str))).transpose()?;
+  let event_name = data.event_name.map(|s| Ok::<_, wasmtime::Error>(trunc_str(&s.to_str(&*store)?, max_str))).transpose()?;
+  let attributes = match data.attributes {
+    Some(ref list) => lift_bounded_otel_attrs(store, list, max_attrs, max_str)?,
+    None => Vec::new(),
+  };
+  Ok(WasmOtelLogRecord {
+    timestamp_unix_nanos: data.timestamp.map(datetime_to_unix_nanos),
+    observed_timestamp_unix_nanos: data.observed_timestamp.map(datetime_to_unix_nanos),
+    severity_text,
+    severity_number: data.severity_number,
+    body,
+    event_name,
+    attributes,
+  })
 }
 pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
   link_config_store!(linker, "wasi:config/store@0.2.0-draft-2024-09-27", config0_2_0_draft_2024_09_27);
@@ -798,6 +1053,58 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       let record = build_bounded_guest_span_record(&mut store, span_data)?;
       if let Some(obs) = store.data().observer.as_ref() {
         obs.record_span(&record);
+      }
+      Ok(())
+    })?;
+  }
+  {
+    let mut inst = linker.instance("wasi:otel/metrics@0.2.0-rc.2")?;
+    inst.func_wrap("export", |mut store, (rm,): (LazyOtelResourceMetrics,)| {
+      if let Err(err) = charge_host_call(&mut store, "wasi:otel/metrics@0.2.0-rc.2.export")? {
+        return Ok((Err(err),));
+      }
+      let has_hook = store.data().observer.as_ref().is_some_and(super::handle::WasmPluginObserver::has_metric_hook);
+      if !has_hook {
+        return Ok((Ok(()),));
+      }
+      let remaining = {
+        let data = store.data();
+        data.max_guest_spans_per_invocation.saturating_sub(data.guest_metrics_emitted) as usize
+      };
+      if remaining == 0 {
+        return Ok((Ok(()),));
+      }
+      let records = lift_bounded_otel_metrics(&mut store, rm, remaining)?;
+      let added = u32::try_from(records.len()).unwrap_or(u32::MAX);
+      store.data_mut().guest_metrics_emitted = store.data().guest_metrics_emitted.saturating_add(added);
+      if let Some(obs) = store.data().observer.as_ref() {
+        for rec in &records {
+          obs.record_metric(rec);
+        }
+      }
+      Ok((Ok(()),))
+    })?;
+  }
+  {
+    let mut inst = linker.instance("wasi:otel/logs@0.2.0-rc.2")?;
+    inst.func_wrap("on-emit", |mut store, (log_data,): (LazyOtelLogRecord,)| {
+      if charge_host_call(&mut store, "wasi:otel/logs@0.2.0-rc.2.on-emit")?.is_err() {
+        return Ok(());
+      }
+      let has_hook = store.data().observer.as_ref().is_some_and(super::handle::WasmPluginObserver::has_log_hook);
+      if !has_hook {
+        return Ok(());
+      }
+      {
+        let data = store.data_mut();
+        if data.guest_logs_emitted >= data.max_guest_spans_per_invocation {
+          return Ok(());
+        }
+        data.guest_logs_emitted = data.guest_logs_emitted.saturating_add(1);
+      }
+      let record = build_bounded_guest_log_record(&mut store, log_data)?;
+      if let Some(obs) = store.data().observer.as_ref() {
+        obs.record_log(&record);
       }
       Ok(())
     })?;

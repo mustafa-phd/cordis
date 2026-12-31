@@ -211,8 +211,12 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
           break;
         };
         let (k, v) = item?;
+        let v_slice = v.as_le_slice(&store);
+        if let Err(e) = validate_header_value(v_slice)? {
+          return Ok((Err(e),));
+        }
         let k_str = k.to_str(&store)?;
-        if let Err(e) = inner.append_borrowed(&k_str, v.as_le_slice(&store))? {
+        if let Err(e) = inner.append_borrowed(&k_str, v_slice)? {
           return Ok((Err(e),));
         }
       }
@@ -264,11 +268,19 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
     }
     inst.func_wrap("[method]fields.get", |mut store, (self_, name): (Resource<WasiHttpFields>, WasmStr)| {
       charge_http(&mut store, "wasi:http/types.[method]fields.get")?;
-      Ok((store.data().wasi_table.get(&self_)?.inner().get(&name.to_str(&store)?),))
+      let name_str = name.to_str(&store)?;
+      if name_str.len() > crate::wire::services::http::MAX_HTTP_HEADER_NAME_BYTES {
+        return Ok((Vec::new(),));
+      }
+      Ok((store.data().wasi_table.get(&self_)?.inner().get(&name_str),))
     })?;
     inst.func_wrap("[method]fields.has", |mut store, (self_, name): (Resource<WasiHttpFields>, WasmStr)| {
       charge_http(&mut store, "wasi:http/types.[method]fields.has")?;
-      Ok((store.data().wasi_table.get(&self_)?.inner().has(&name.to_str(&store)?),))
+      let name_str = name.to_str(&store)?;
+      if name_str.len() > crate::wire::services::http::MAX_HTTP_HEADER_NAME_BYTES {
+        return Ok((false,));
+      }
+      Ok((store.data().wasi_table.get(&self_)?.inner().has(&name_str),))
     })?;
     inst.func_wrap("[method]fields.delete", |mut store, (self_, name): (Resource<WasiHttpFields>, WasmStr)| {
       charge_http(&mut store, "wasi:http/types.[method]fields.delete")?;
@@ -283,6 +295,15 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
     })?;
     inst.func_wrap("[method]fields.append", |mut store, (self_, name, value): (Resource<WasiHttpFields>, WasmStr, WasmList<u8>)| {
       charge_http(&mut store, "wasi:http/types.[method]fields.append")?;
+      {
+        let f = store.data().wasi_table.get(&self_)?;
+        if !f.mutable || !matches!(f.storage, FieldsStorage::Owned(_)) {
+          return Ok((Err(HeaderError::Immutable),));
+        }
+        if let Err(e) = validate_header_value(value.as_le_slice(&store))? {
+          return Ok((Err(e),));
+        }
+      }
       let k_lower = match check_mutable_field_name(&store, &self_, &name)? {
         Ok(k) => k,
         Err(e) => return Ok((Err(e),)),

@@ -391,7 +391,10 @@ impl WasmPluginLoader {
     let Some(ref env) = m.signature else {
       return false;
     };
-    let Ok(digest) = m.expected_blake3.as_deref().map_or(Ok(env.body.artifact_digest), parse_blake3_hex) else {
+    let Some(expected_hex) = m.expected_blake3.as_deref() else {
+      return false;
+    };
+    let Ok(digest) = parse_blake3_hex(expected_hex) else {
       return false;
     };
     let (store, _) = self.load_trust_store();

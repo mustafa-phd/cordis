@@ -1,5 +1,6 @@
 //! Integration tests for metered WASI 0.2 sockets with deny-by-default manifest policy.
 use crate::common::{self, GUEST_LIFTS_AND_EXPORT_WAT, compile_bytes, default_loader, mem_mod_wat, permissive_loader};
+use crate::common_wat::{WAT_CLI_STDERR, WAT_CLI_STDIN, WAT_CLI_STDOUT, WAT_IO_ERROR, WAT_IO_POLL, WAT_STREAMS_OUT_BWF};
 use cordis_core::{Context, Inject};
 use cordis_package_wasm::{
   CompileOptions, WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmTrustPolicy, WasmWasiClampLimits, WasmWasiPolicy, encode_postcard,
@@ -725,22 +726,9 @@ async fn wasi_borrowed_wrappers_enforce_budgets_and_caps_before_allocation() {
         (alias outer 1 $pollable (type $cp))
         (export "subscribe-duration" (func (param "when" u64) (result (own $cp))))
       ))
-      (import "wasi:io/error@0.2.0" (instance $io_err
-        (export "error" (type (sub resource)))
-      ))
-      (alias export $io_err "error" (type $error))
-      (import "wasi:io/streams@0.2.0" (instance $streams
-        (alias outer 1 $error (type $se))
-        (type $serr_def (variant (case "last-operation-failed" (own $se)) (case "closed")))
-        (export "stream-error" (type $serr (eq $serr_def)))
-        (export "output-stream" (type $os_self (sub resource)))
-        (export "[method]output-stream.blocking-write-and-flush" (func (param "self" (borrow $os_self)) (param "contents" (list u8)) (result (result (error $serr)))))
-      ))
-      (alias export $streams "output-stream" (type $out_stream))
-      (import "wasi:cli/stdout@0.2.0" (instance $stdout
-        (alias outer 1 $out_stream (type $os))
-        (export "get-stdout" (func (result (own $os))))
-      ))
+      {WAT_IO_ERROR}
+      {WAT_STREAMS_OUT_BWF}
+      {WAT_CLI_STDOUT}
       {WAT_SOCKETS_NETWORK}{WAT_SOCKETS_INSTANCE_NETWORK}
       {dns_imports}
       {mem_mod}
@@ -968,10 +956,7 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
   let default_leak_wat = format!(
     r#"
     (component
-      (import "wasi:io/poll@0.2.0" (instance $poll
-        (export "pollable" (type (sub resource)))
-      ))
-      (alias export $poll "pollable" (type $pollable))
+      {WAT_IO_POLL}
       (import "wasi:io/streams@0.2.0" (instance $streams
         (alias outer 1 $pollable (type $sp))
         (export "input-stream" (type (sub resource)))
@@ -985,18 +970,9 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
         (export "subscribe-duration" (func (param "when" u64) (result (own $cp))))
         (export "subscribe-instant" (func (param "when" u64) (result (own $cp))))
       ))
-      (import "wasi:cli/stdin@0.2.0" (instance $stdin
-        (alias outer 1 $in_stream (type $is))
-        (export "get-stdin" (func (result (own $is))))
-      ))
-      (import "wasi:cli/stdout@0.2.0" (instance $stdout
-        (alias outer 1 $out_stream (type $os))
-        (export "get-stdout" (func (result (own $os))))
-      ))
-      (import "wasi:cli/stderr@0.2.0" (instance $stderr
-        (alias outer 1 $out_stream (type $es))
-        (export "get-stderr" (func (result (own $es))))
-      )){WAT_SOCKETS_NETWORK_MINIMAL}{WAT_SOCKETS_INSTANCE_NETWORK}
+      {WAT_CLI_STDIN}
+      {WAT_CLI_STDOUT}
+      {WAT_CLI_STDERR}{WAT_SOCKETS_NETWORK_MINIMAL}{WAT_SOCKETS_INSTANCE_NETWORK}
       {mem_mod}
       (alias export $stdin "get-stdin" (func $stdin_fn))
       (alias export $stdout "get-stdout" (func $stdout_fn))
@@ -1068,10 +1044,7 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
         (export "output-stream" (type (sub resource)))
       ))
       (alias export $streams "output-stream" (type $out_stream))
-      (import "wasi:cli/stdout@0.2.0" (instance $stdout
-        (alias outer 1 $out_stream (type $os))
-        (export "get-stdout" (func (result (own $os))))
-      ))
+      {WAT_CLI_STDOUT}
       {mem_mod}
       (alias export $stdout "get-stdout" (func $stdout_fn))
       (core func $f_stdout (canon lower (func $stdout_fn)))
@@ -1109,22 +1082,9 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
   let cached_wat = format!(
     r#"
     (component
-      (import "wasi:io/error@0.2.0" (instance $io_err
-        (export "error" (type (sub resource)))
-      ))
-      (alias export $io_err "error" (type $error))
-      (import "wasi:io/streams@0.2.0" (instance $streams
-        (alias outer 1 $error (type $se))
-        (type $serr_def (variant (case "last-operation-failed" (own $se)) (case "closed")))
-        (export "stream-error" (type $serr (eq $serr_def)))
-        (export "output-stream" (type $os_self (sub resource)))
-        (export "[method]output-stream.blocking-write-and-flush" (func (param "self" (borrow $os_self)) (param "contents" (list u8)) (result (result (error $serr)))))
-      ))
-      (alias export $streams "output-stream" (type $out_stream))
-      (import "wasi:cli/stdout@0.2.0" (instance $stdout
-        (alias outer 1 $out_stream (type $os))
-        (export "get-stdout" (func (result (own $os))))
-      )){WAT_SOCKETS_NETWORK_MINIMAL}{WAT_SOCKETS_INSTANCE_NETWORK}
+      {WAT_IO_ERROR}
+      {WAT_STREAMS_OUT_BWF}
+      {WAT_CLI_STDOUT}{WAT_SOCKETS_NETWORK_MINIMAL}{WAT_SOCKETS_INSTANCE_NETWORK}
       {mem_mod}
       (alias export $stdout "get-stdout" (func $stdout_fn))
       (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $bwf_fn))

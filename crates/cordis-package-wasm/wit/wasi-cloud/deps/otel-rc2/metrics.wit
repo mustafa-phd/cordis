@@ -1,0 +1,94 @@
+package wasi:otel@0.2.0-rc.2;
+
+interface metrics {
+    use wasi:clocks/wall-clock@0.2.0.{datetime};
+    use types.{instrumentation-scope, key-value, %resource};
+
+    /// Exports a batch of resource metrics.
+    %export: func(rm: resource-metrics) -> result<_, error>;
+
+    /// Error message returned on export failure.
+    type error = string;
+
+    /// Metrics associated with a telemetry resource.
+    record resource-metrics {
+        %resource: %resource,
+        scope-metrics: list<scope-metrics>,
+    }
+
+    /// Metrics grouped by instrumentation scope.
+    record scope-metrics {
+        scope: instrumentation-scope,
+        metrics: list<metric>,
+    }
+
+    /// A single metric series and its data points.
+    record metric {
+        name: string,
+        description: string,
+        unit: string,
+        data: metric-data,
+    }
+
+    /// Aggregation data carried by a metric.
+    variant metric-data {
+        gauge(gauge),
+        sum(sum),
+        histogram(histogram),
+    }
+
+    /// Aggregation temporality.
+    enum temporality {
+        cumulative,
+        delta,
+        low-memory,
+    }
+
+    /// Scalar numeric value of a metric data point.
+    variant data-value {
+        %f64(f64),
+        %s64(s64),
+        %u64(u64),
+    }
+
+    /// Instantaneous gauge measurement.
+    record gauge {
+        data-points: list<data-point>,
+        start-time: option<datetime>,
+        time: datetime,
+    }
+
+    /// Cumulative or delta sum measurement.
+    record sum {
+        data-points: list<data-point>,
+        start-time: datetime,
+        time: datetime,
+        temporality: temporality,
+        is-monotonic: bool,
+    }
+
+    /// Distribution histogram measurement.
+    record histogram {
+        data-points: list<histogram-data-point>,
+        start-time: datetime,
+        time: datetime,
+        temporality: temporality,
+    }
+
+    /// A single scalar metric data point.
+    record data-point {
+        attributes: list<key-value>,
+        value: data-value,
+    }
+
+    /// A single histogram bucketed data point.
+    record histogram-data-point {
+        attributes: list<key-value>,
+        count: u64,
+        bounds: list<f64>,
+        bucket-counts: list<u64>,
+        min: option<f64>,
+        max: option<f64>,
+        sum: f64,
+    }
+}

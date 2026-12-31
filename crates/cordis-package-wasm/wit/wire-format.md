@@ -133,12 +133,10 @@ Path-confined virtual filesystem (subject to per-plugin `fs_root` capability; si
 | `remove`              | `RemoveRequest { path: String, recursive: bool, force: bool }`    | `()` (0 bytes)                                                                                                                                                                                |
 | `rename`              | `RenameRequest { from: String, to: String }`                      | `()` (0 bytes)                                                                                                                                                                                |
 
-Supporting types and watch events (`guest.on-event`):
+Supporting types:
 
 - `EntryType` (enum): `0 = File`, `1 = Directory`, `2 = Symlink`, `3 = Other`
 - `DirEntry`: `{ name: String, entry_type: EntryType }`
-- `WatchEventKind` (enum): `0 = Create`, `1 = Modify`, `2 = Remove`, `3 = Any`, `4 = CreateDir`, `5 = RemoveDir`
-- `WatchEvent`: `{ path: String, kind: WatchEventKind }`
 
 ### 3.5 `logger` (`SERVICE_LOGGER = "logger"`)
 

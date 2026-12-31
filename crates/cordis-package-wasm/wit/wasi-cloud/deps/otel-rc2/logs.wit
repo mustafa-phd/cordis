@@ -1,0 +1,22 @@
+package wasi:otel@0.2.0-rc.2;
+
+interface logs {
+    use wasi:clocks/wall-clock@0.2.0.{datetime};
+    use types.{instrumentation-scope, key-value, %resource};
+
+    /// Called when a log record is emitted.
+    on-emit: func(data: log-record);
+
+    /// A structured OpenTelemetry log record.
+    record log-record {
+        timestamp: option<datetime>,
+        observed-timestamp: option<datetime>,
+        severity-text: option<string>,
+        severity-number: option<u8>,
+        body: option<string>,
+        attributes: option<list<key-value>>,
+        event-name: option<string>,
+        %resource: option<%resource>,
+        instrumentation-scope: option<instrumentation-scope>,
+    }
+}

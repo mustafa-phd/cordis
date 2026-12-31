@@ -1,4 +1,5 @@
 use super::common::{self, compile_bytes, permissive_loader};
+use super::common_wat::{WAT_CLI_RUN_EXPORT, WAT_CLI_STDERR, WAT_CLI_STDIN, WAT_CLI_STDOUT, WAT_IO_ERROR, WAT_STREAMS_OUT_BWF};
 use cordis_core::{Context, Inject};
 use cordis_package_wasm::{CompileOptions, WasmComponentWorld, WasmPluginConfig, WasmPluginManifest, WasmResourceLimits, WasmTrapKind, WasmWasiPolicy};
 
@@ -14,9 +15,7 @@ fn cli_command_wat(imports_wat: &str, body_wat: &str, data_wat: &str) -> Vec<u8>
         )
       )
       (core instance $i (instantiate $m))
-      (func $run (result (result)) (canon lift (core func $i "run")))
-      (instance $cli_run (export "run" (func $run)))
-      (export "wasi:cli/run@0.2.0" (instance $cli_run))
+      {WAT_CLI_RUN_EXPORT}
     )"#
   );
   wat::parse_str(&wat).expect("parse cli_command_wat")
@@ -27,31 +26,13 @@ async fn wasi_cli_command_world_detection_stdio_exit_codes_and_limits() {
   let ctx = Context::new();
 
   // 1. Standard wasi:cli/command component writing to stdout & stderr and returning Ok(()).
-  let stdio_wat = r#"
+  let stdio_wat = format!(
+    r#"
     (component
-      (import "wasi:io/error@0.2.0" (instance $io_err
-        (export "error" (type (sub resource)))
-      ))
-      (alias export $io_err "error" (type $error))
-      (import "wasi:io/streams@0.2.0" (instance $streams
-        (alias outer 1 $error (type $se))
-        (type $serr_def (variant (case "last-operation-failed" (own $se)) (case "closed")))
-        (export "stream-error" (type $serr (eq $serr_def)))
-        (export "output-stream" (type $out (sub resource)))
-        (export "[method]output-stream.blocking-write-and-flush" (func
-          (param "self" (borrow $out))
-          (param "contents" (list u8))
-          (result (result (error $serr)))))
-      ))
-      (alias export $streams "output-stream" (type $out))
-      (import "wasi:cli/stdout@0.2.0" (instance $stdout
-        (alias outer 1 $out (type $o))
-        (export "get-stdout" (func (result (own $o))))
-      ))
-      (import "wasi:cli/stderr@0.2.0" (instance $stderr
-        (alias outer 1 $out (type $e))
-        (export "get-stderr" (func (result (own $e))))
-      ))
+      {WAT_IO_ERROR}
+      {WAT_STREAMS_OUT_BWF}
+      {WAT_CLI_STDOUT}
+      {WAT_CLI_STDERR}
       (core module $mem_mod
         (memory (export "memory") 1)
         (data (i32.const 1024) "hello stdout\n")
@@ -82,12 +63,11 @@ async fn wasi_cli_command_world_detection_stdio_exit_codes_and_limits() {
         (export "get-stderr" (func $c_err))
         (export "write" (func $c_write))
       ))))
-      (func $run (result (result)) (canon lift (core func $i "run")))
-      (instance $cli_run (export "run" (func $run)))
-      (export "wasi:cli/run@0.2.0" (instance $cli_run))
+      {WAT_CLI_RUN_EXPORT}
     )
-  "#;
-  let stdio_wasm = wat::parse_str(stdio_wat).expect("parse stdio cli command WAT");
+  "#
+  );
+  let stdio_wasm = wat::parse_str(&stdio_wat).expect("parse stdio cli command WAT");
   let policy = WasmWasiPolicy::bounded_logger();
   let limits = WasmResourceLimits { wasi_allow_stdout: true, wasi_allow_stderr: true, ..Default::default() };
   let loader = permissive_loader(limits).with_wasi_policy(policy.clone());
@@ -117,7 +97,8 @@ async fn wasi_cli_command_world_detection_stdio_exit_codes_and_limits() {
   f2.dispose().await.unwrap();
 
   // 3. Calling wasi:cli/exit.exit-with-code(42) produces exit_code == 42.
-  let exit_code_wat = r#"
+  let exit_code_wat = format!(
+    r#"
     (component
       (import "wasi:cli/exit@0.2.0" (instance $exit
         (export "exit-with-code" (func (param "status-code" u8)))
@@ -132,12 +113,11 @@ async fn wasi_cli_command_world_detection_stdio_exit_codes_and_limits() {
         )
       )
       (core instance $i (instantiate $m (with "w" (instance (export "exit" (func $c_exit))))))
-      (func $run (result (result)) (canon lift (core func $i "run")))
-      (instance $cli_run (export "run" (func $run)))
-      (export "wasi:cli/run@0.2.0" (instance $cli_run))
+      {WAT_CLI_RUN_EXPORT}
     )
-  "#;
-  let exit_wasm = wat::parse_str(exit_code_wat).expect("parse exit-with-code WAT");
+  "#
+  );
+  let exit_wasm = wat::parse_str(&exit_code_wat).expect("parse exit-with-code WAT");
   let compiled3 = compile_bytes(&loader2, "cli-exit-42", exit_wasm, CompileOptions::default()).await.unwrap();
   let (f3, h3, _) = common::mount_compiled(&ctx, &loader2, compiled3, Inject::default(), None, WasmPluginConfig::default(), None).await;
   let out3 = h3.run_wasi_command().await.expect("exit-with-code(42) returns exit_code 42");
@@ -178,12 +158,10 @@ async fn wasi_cli_command_stdin_args_env_overrides_policy_and_pool_isolation() {
 
   // Component that reads stdin (up to 256 bytes), reads args and env, and writes a structured summary to stdout:
   //   stdin=<bytes>\nargs=<a0>,<a1>,...\nenv=<k>=<v>,...\n
-  let echo_wat = r#"
+  let echo_wat = format!(
+    r#"
     (component
-      (import "wasi:io/error@0.2.0" (instance $io_err
-        (export "error" (type (sub resource)))
-      ))
-      (alias export $io_err "error" (type $error))
+      {WAT_IO_ERROR}
       (import "wasi:io/streams@0.2.0" (instance $streams
         (alias outer 1 $error (type $se))
         (type $serr_def (variant (case "last-operation-failed" (own $se)) (case "closed")))
@@ -199,16 +177,10 @@ async fn wasi_cli_command_stdin_args_env_overrides_policy_and_pool_isolation() {
           (param "contents" (list u8))
           (result (result (error $serr)))))
       ))
-      (alias export $streams "input-stream" (type $in))
-      (alias export $streams "output-stream" (type $out))
-      (import "wasi:cli/stdin@0.2.0" (instance $stdin
-        (alias outer 1 $in (type $i))
-        (export "get-stdin" (func (result (own $i))))
-      ))
-      (import "wasi:cli/stdout@0.2.0" (instance $stdout
-        (alias outer 1 $out (type $o))
-        (export "get-stdout" (func (result (own $o))))
-      ))
+      (alias export $streams "input-stream" (type $in_stream))
+      (alias export $streams "output-stream" (type $out_stream))
+      {WAT_CLI_STDIN}
+      {WAT_CLI_STDOUT}
       (import "wasi:cli/environment@0.2.0" (instance $env
         (export "get-arguments" (func (result (list string))))
         (export "get-environment" (func (result (list (tuple string string)))))
@@ -323,12 +295,11 @@ async fn wasi_cli_command_stdin_args_env_overrides_policy_and_pool_isolation() {
         (export "get-args" (func $c_args))
         (export "get-env" (func $c_env))
       ))))
-      (func $run (result (result)) (canon lift (core func $i "run")))
-      (instance $cli_run (export "run" (func $run)))
-      (export "wasi:cli/run@0.2.0" (instance $cli_run))
+      {WAT_CLI_RUN_EXPORT}
     )
-  "#;
-  let echo_wasm = wat::parse_str(echo_wat).expect("parse echo cli command WAT");
+  "#
+  );
+  let echo_wasm = wat::parse_str(&echo_wat).expect("parse echo cli command WAT");
   let ctx = Context::new();
 
   // 2. Fail-closed policy denials when allow_stdin / wasi_allow_args / wasi_allow_env are false.

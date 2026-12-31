@@ -1024,7 +1024,7 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
     default_loader().with_trust_store(ts).with_capability_ceiling(WasmCapabilityCeilingPolicy::trust_gated_passthrough_with_fallback(WasmCapabilitySet::deny_all().with_allowed_inject(["cap_probe"])));
   assert!(!pass_l.resolve_manifest_inject(&full_m).contains("svc_denied"));
   let trusted_m = with_inline_sig(&tkp, &wasm, full_m.clone());
-  assert!(pass_l.resolve_manifest_inject(&trusted_m).contains("svc_denied"));
+  assert!(!pass_l.resolve_manifest_inject(&trusted_m).contains("svc_denied"), "unpinned inline signature must not grant passthrough without expected_blake3");
   let pinned_base = full_m.clone().with_expected_blake3(blake3_hash(&wasm).to_hex());
   let mut forged_sig = sign_wasm_artifact(tkp.secret_key(), &wasm, Some(pinned_base.name.clone()), Some(&pinned_base)).unwrap();
   assert!(pass_l.resolve_manifest_inject(&pinned_base.clone().with_signature(forged_sig.clone())).contains("svc_denied"));
@@ -1093,7 +1093,12 @@ async fn capability_clamping_allowlist_passthrough_and_per_plugin_ceilings() {
     ("plugin-a".to_owned(), WasmCapabilitySet::deny_all().with_allowed_inject(["svc_a"])),
     ("plugin-b".to_owned(), WasmCapabilitySet::deny_all().with_allowed_inject(["svc_b"])),
   ]));
-  let signed_ma = with_inline_sig(&signed_kp, &wa, WasmPluginManifest::new("plugin-a").with_inject(["svc_a", "svc_b"]));
+  let signed_ma_unpinned = with_inline_sig(&signed_kp, &wa, WasmPluginManifest::new("plugin-a").with_inject(["svc_a", "svc_b"]));
+  assert!(
+    !signed_pp_loader.resolve_manifest_inject_for_plugin(&signed_ma_unpinned, Some("plugin-a-v2.3.wasm")).contains("svc_a"),
+    "unpinned signed manifest must not authenticate name without expected_blake3"
+  );
+  let signed_ma = with_inline_sig(&signed_kp, &wa, WasmPluginManifest::new("plugin-a").with_inject(["svc_a", "svc_b"]).with_expected_blake3(blake3_hash(&wa).to_hex()));
   let resolved_signed = signed_pp_loader.resolve_manifest_inject_for_plugin(&signed_ma, Some("plugin-a-v2.3.wasm"));
   assert!(resolved_signed.contains("svc_a") && !resolved_signed.contains("svc_b"));
   let c_ver = compile_bytes(&signed_pp_loader, "plugin-a-v2.3.wasm", wa.clone(), opts_manifest(signed_ma.clone())).await.unwrap();
@@ -2569,23 +2574,13 @@ async fn loader_mode_and_manifest_mode_enforce_allowed_inject_ceiling_and_per_pl
 
 #[tokio::test]
 async fn wasi_blocking_write_and_flush_enforces_max_payload_bytes_and_hard_cap() {
+  use super::common_wat::{WAT_CLI_STDOUT, WAT_IO_ERROR, WAT_STREAMS_OUT_BWF};
   let mem_mod = mem_mod_wat(4, 65536, "");
   let wat = format!(
     r#"(component
-      (import "wasi:io/error@0.2.0" (instance $io_err (export "error" (type $err (sub resource)))))
-      (alias export $io_err "error" (type $err_t))
-      (import "wasi:io/streams@0.2.0" (instance $streams
-        (export "error" (type $se_err (eq $err_t)))
-        (type $se_def (variant (case "last-operation-failed" (own $se_err)) (case "closed")))
-        (export "stream-error" (type $stream_err (eq $se_def)))
-        (export "output-stream" (type $out_s (sub resource)))
-        (export "[method]output-stream.blocking-write-and-flush" (func (param "self" (borrow $out_s)) (param "contents" (list u8)) (result (result (error $stream_err)))))
-      ))
-      (alias export $streams "output-stream" (type $out_s_t))
-      (import "wasi:cli/stdout@0.2.0" (instance $stdout
-        (export "output-stream" (type $so (eq $out_s_t)))
-        (export "get-stdout" (func (result (own $so))))
-      ))
+      {WAT_IO_ERROR}
+      {WAT_STREAMS_OUT_BWF}
+      {WAT_CLI_STDOUT}
       {mem_mod}
       (alias export $stdout "get-stdout" (func $get_stdout))
       (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $out_bwf))

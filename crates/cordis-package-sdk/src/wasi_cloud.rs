@@ -645,3 +645,233 @@ pub mod tracing {
     SpanGuard::start(child_span(name, span_id))
   }
 }
+
+/// WASI OpenTelemetry Metrics (`wasi:otel/metrics@0.2.0-rc.2`).
+pub mod metrics {
+  use super::tracing::{Datetime, InstrumentationScope, KeyValue};
+  use alloc::{string::String, vec::Vec};
+
+  #[derive(Debug, Clone, Default, PartialEq, Eq)]
+  pub struct OtelResource {
+    pub attributes: Vec<KeyValue>,
+    pub schema_url: Option<String>,
+  }
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+  pub enum Temporality {
+    #[default]
+    Cumulative,
+    Delta,
+    LowMemory,
+  }
+  #[derive(Debug, Clone, Copy, PartialEq)]
+  pub enum MetricValue {
+    F64(f64),
+    S64(i64),
+    U64(u64),
+  }
+  #[derive(Debug, Clone, PartialEq)]
+  pub struct MetricDataPoint {
+    pub attributes: Vec<KeyValue>,
+    pub value: MetricValue,
+  }
+  impl MetricDataPoint {
+    pub fn new(value: MetricValue) -> Self {
+      Self { attributes: Vec::new(), value }
+    }
+    pub fn with_attribute(mut self, key: impl Into<String>, value: impl AsRef<str>) -> Self {
+      self.attributes.push(KeyValue::new(key, value));
+      self
+    }
+  }
+  #[derive(Debug, Clone, PartialEq)]
+  pub struct HistogramDataPoint {
+    pub attributes: Vec<KeyValue>,
+    pub count: u64,
+    pub bounds: Vec<f64>,
+    pub bucket_counts: Vec<u64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub sum: f64,
+  }
+  #[derive(Debug, Clone, PartialEq)]
+  pub enum MetricData {
+    Gauge { data_points: Vec<MetricDataPoint>, start_time: Option<Datetime>, time: Datetime },
+    Sum { data_points: Vec<MetricDataPoint>, start_time: Datetime, time: Datetime, temporality: Temporality, is_monotonic: bool },
+    Histogram { data_points: Vec<HistogramDataPoint>, start_time: Datetime, time: Datetime, temporality: Temporality },
+  }
+  #[derive(Debug, Clone, PartialEq)]
+  pub struct Metric {
+    pub name: String,
+    pub description: String,
+    pub unit: String,
+    pub data: MetricData,
+  }
+  #[derive(Debug, Clone, Default, PartialEq)]
+  pub struct ScopeMetrics {
+    pub scope: InstrumentationScope,
+    pub metrics: Vec<Metric>,
+  }
+  #[derive(Debug, Clone, Default, PartialEq)]
+  pub struct ResourceMetrics {
+    pub resource: OtelResource,
+    pub scope_metrics: Vec<ScopeMetrics>,
+  }
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  mod wit_conv {
+    use super::{
+      super::wit::wasi::{clocks::wall_clock as wit_clock, otel::metrics as wit_m, otel::types as wit_ty},
+      *,
+    };
+    fn to_dt(dt: Datetime) -> wit_clock::Datetime {
+      wit_clock::Datetime { seconds: dt.seconds, nanoseconds: dt.nanoseconds }
+    }
+    fn to_kv(kv: &KeyValue) -> wit_ty::KeyValue {
+      wit_ty::KeyValue { key: kv.key.clone(), value: kv.value.clone() }
+    }
+    fn to_temp(t: Temporality) -> wit_m::Temporality {
+      match t {
+        Temporality::Cumulative => wit_m::Temporality::Cumulative,
+        Temporality::Delta => wit_m::Temporality::Delta,
+        Temporality::LowMemory => wit_m::Temporality::LowMemory,
+      }
+    }
+    fn to_dp(dp: &MetricDataPoint) -> wit_m::DataPoint {
+      wit_m::DataPoint {
+        attributes: dp.attributes.iter().map(to_kv).collect(),
+        value: match dp.value {
+          MetricValue::F64(v) => wit_m::DataValue::F64(v),
+          MetricValue::S64(v) => wit_m::DataValue::S64(v),
+          MetricValue::U64(v) => wit_m::DataValue::U64(v),
+        },
+      }
+    }
+    pub(super) fn to_wit_rm(rm: &ResourceMetrics) -> wit_m::ResourceMetrics {
+      wit_m::ResourceMetrics {
+        resource: wit_ty::Resource { attributes: rm.resource.attributes.iter().map(to_kv).collect(), schema_url: rm.resource.schema_url.clone() },
+        scope_metrics: rm
+          .scope_metrics
+          .iter()
+          .map(|sm| wit_m::ScopeMetrics {
+            scope: wit_ty::InstrumentationScope {
+              name: sm.scope.name.clone(),
+              version: sm.scope.version.clone(),
+              schema_url: sm.scope.schema_url.clone(),
+              attributes: sm.scope.attributes.iter().map(to_kv).collect(),
+            },
+            metrics: sm
+              .metrics
+              .iter()
+              .map(|m| wit_m::Metric {
+                name: m.name.clone(),
+                description: m.description.clone(),
+                unit: m.unit.clone(),
+                data: match &m.data {
+                  MetricData::Gauge { data_points, start_time, time } => {
+                    wit_m::MetricData::Gauge(wit_m::Gauge { data_points: data_points.iter().map(to_dp).collect(), start_time: start_time.map(to_dt), time: to_dt(*time) })
+                  }
+                  MetricData::Sum { data_points, start_time, time, temporality, is_monotonic } => wit_m::MetricData::Sum(wit_m::Sum {
+                    data_points: data_points.iter().map(to_dp).collect(),
+                    start_time: to_dt(*start_time),
+                    time: to_dt(*time),
+                    temporality: to_temp(*temporality),
+                    is_monotonic: *is_monotonic,
+                  }),
+                  MetricData::Histogram { data_points, start_time, time, temporality } => wit_m::MetricData::Histogram(wit_m::Histogram {
+                    data_points: data_points
+                      .iter()
+                      .map(|hp| wit_m::HistogramDataPoint {
+                        attributes: hp.attributes.iter().map(to_kv).collect(),
+                        count: hp.count,
+                        bounds: hp.bounds.clone(),
+                        bucket_counts: hp.bucket_counts.clone(),
+                        min: hp.min,
+                        max: hp.max,
+                        sum: hp.sum,
+                      })
+                      .collect(),
+                    start_time: to_dt(*start_time),
+                    time: to_dt(*time),
+                    temporality: to_temp(*temporality),
+                  }),
+                },
+              })
+              .collect(),
+          })
+          .collect(),
+      }
+    }
+  }
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  pub fn export(rm: &ResourceMetrics) -> Result<(), String> {
+    super::wit::wasi::otel::metrics::export(&wit_conv::to_wit_rm(rm))
+  }
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  pub fn export(_rm: &ResourceMetrics) -> Result<(), String> {
+    Ok(())
+  }
+}
+
+/// WASI OpenTelemetry Logs (`wasi:otel/logs@0.2.0-rc.2`).
+pub mod logs {
+  use super::{
+    metrics::OtelResource,
+    tracing::{Datetime, InstrumentationScope, KeyValue},
+  };
+  use alloc::{string::String, vec::Vec};
+
+  #[derive(Debug, Clone, Default, PartialEq, Eq)]
+  pub struct OtelLogRecord {
+    pub timestamp: Option<Datetime>,
+    pub observed_timestamp: Option<Datetime>,
+    pub severity_text: Option<String>,
+    pub severity_number: Option<u8>,
+    pub body: Option<String>,
+    pub attributes: Option<Vec<KeyValue>>,
+    pub event_name: Option<String>,
+    pub resource: Option<OtelResource>,
+    pub instrumentation_scope: Option<InstrumentationScope>,
+  }
+  impl OtelLogRecord {
+    pub fn new(body: impl Into<String>) -> Self {
+      Self { body: Some(body.into()), ..Self::default() }
+    }
+    pub fn with_severity(mut self, number: u8, text: impl Into<String>) -> Self {
+      self.severity_number = Some(number);
+      self.severity_text = Some(text.into());
+      self
+    }
+    pub fn with_event_name(mut self, name: impl Into<String>) -> Self {
+      self.event_name = Some(name.into());
+      self
+    }
+    pub fn with_attribute(mut self, key: impl Into<String>, value: impl AsRef<str>) -> Self {
+      self.attributes.get_or_insert_with(Vec::new).push(KeyValue::new(key, value));
+      self
+    }
+  }
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  pub fn on_emit(record: &OtelLogRecord) {
+    use super::wit::wasi::{clocks::wall_clock as wit_clock, otel::logs as wit_l, otel::types as wit_ty};
+    let to_dt = |dt: Datetime| wit_clock::Datetime { seconds: dt.seconds, nanoseconds: dt.nanoseconds };
+    let to_kv = |kv: &KeyValue| wit_ty::KeyValue { key: kv.key.clone(), value: kv.value.clone() };
+    let wit_rec = wit_l::LogRecord {
+      timestamp: record.timestamp.map(to_dt),
+      observed_timestamp: record.observed_timestamp.map(to_dt),
+      severity_text: record.severity_text.clone(),
+      severity_number: record.severity_number,
+      body: record.body.clone(),
+      attributes: record.attributes.as_ref().map(|a| a.iter().map(to_kv).collect()),
+      event_name: record.event_name.clone(),
+      resource: record.resource.as_ref().map(|r| wit_ty::Resource { attributes: r.attributes.iter().map(to_kv).collect(), schema_url: r.schema_url.clone() }),
+      instrumentation_scope: record.instrumentation_scope.as_ref().map(|s| wit_ty::InstrumentationScope {
+        name: s.name.clone(),
+        version: s.version.clone(),
+        schema_url: s.schema_url.clone(),
+        attributes: s.attributes.iter().map(to_kv).collect(),
+      }),
+    };
+    wit_l::on_emit(&wit_rec);
+  }
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  pub fn on_emit(_record: &OtelLogRecord) {}
+}

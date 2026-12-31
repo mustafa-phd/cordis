@@ -66,6 +66,64 @@ pub struct WasmSpanRecord {
   pub events: Vec<WasmSpanEvent>,
 }
 
+/// Scalar numeric value carried on a [`WasmOtelMetricDataPoint`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WasmOtelMetricValue {
+  F64(f64),
+  I64(i64),
+  U64(u64),
+}
+
+/// Single scalar metric data point emitted via `wasi:otel/metrics`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WasmOtelMetricDataPoint {
+  pub value: WasmOtelMetricValue,
+  pub attributes: Vec<(String, String)>,
+}
+
+/// Single histogram data point emitted via `wasi:otel/metrics`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WasmOtelHistogramDataPoint {
+  pub count: u64,
+  pub sum: f64,
+  pub min: Option<f64>,
+  pub max: Option<f64>,
+  pub bounds: Vec<f64>,
+  pub bucket_counts: Vec<u64>,
+  pub attributes: Vec<(String, String)>,
+}
+
+/// Aggregation payload carried on a [`WasmOtelMetricRecord`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum WasmOtelMetricData {
+  Gauge(Vec<WasmOtelMetricDataPoint>),
+  Sum { is_monotonic: bool, data_points: Vec<WasmOtelMetricDataPoint> },
+  Histogram(Vec<WasmOtelHistogramDataPoint>),
+}
+
+/// Lightweight metric record emitted to [`crate::WasmPluginObserver`] hooks via `wasi:otel/metrics`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WasmOtelMetricRecord {
+  pub name: String,
+  pub description: String,
+  pub unit: String,
+  pub scope_name: String,
+  pub time_unix_nanos: u64,
+  pub data: WasmOtelMetricData,
+}
+
+/// Lightweight structured log record emitted to [`crate::WasmPluginObserver`] hooks via `wasi:otel/logs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmOtelLogRecord {
+  pub timestamp_unix_nanos: Option<u64>,
+  pub observed_timestamp_unix_nanos: Option<u64>,
+  pub severity_text: Option<String>,
+  pub severity_number: Option<u8>,
+  pub body: Option<String>,
+  pub event_name: Option<String>,
+  pub attributes: Vec<(String, String)>,
+}
+
 fn next_entropy_bytes() -> [u8; 32] {
   let seq = TRACE_COUNTER.fetch_add(1, Ordering::Relaxed);
   let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u128, |d| d.as_nanos());
@@ -203,9 +261,9 @@ impl WasmTraceContext {
     }
     if !has_tp {
       headers.push(("traceparent".to_owned(), convert(self.to_traceparent())));
-    }
-    if !has_ts && let Some(ref ts) = self.tracestate {
-      headers.push(("tracestate".to_owned(), convert(ts.clone())));
+      if !has_ts && let Some(ref ts) = self.tracestate {
+        headers.push(("tracestate".to_owned(), convert(ts.clone())));
+      }
     }
   }
 
@@ -222,11 +280,11 @@ impl WasmTraceContext {
   pub fn inject_into_http_headers(&self, headers: &mut crate::wire::services::http::HttpHeaders) {
     if !headers.contains_key("traceparent") {
       headers.append("traceparent", self.to_traceparent());
-    }
-    if let Some(ref ts) = self.tracestate
-      && !headers.contains_key("tracestate")
-    {
-      headers.append("tracestate", ts.clone());
+      if let Some(ref ts) = self.tracestate
+        && !headers.contains_key("tracestate")
+      {
+        headers.append("tracestate", ts.clone());
+      }
     }
   }
 }

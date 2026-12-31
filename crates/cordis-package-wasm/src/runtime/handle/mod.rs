@@ -211,7 +211,19 @@ impl WasmPluginHandle {
       return;
     };
     let pending = live.store.data().pending_wasi_fuel.load(Ordering::Relaxed);
-    let consumed = live.store.get_fuel().map_or_else(|_| if on_timeout { live.limits.initial_fuel.unwrap_or(0) } else { pending }, |rem| initial_fuel.saturating_sub(rem).saturating_add(pending));
+    let consumed = match live.store.get_fuel() {
+      Ok(rem) => {
+        let used = initial_fuel.saturating_sub(rem).saturating_add(pending);
+        if used == 0 && on_timeout { live.limits.initial_fuel.unwrap_or(0) } else { used }
+      }
+      Err(_) => {
+        if on_timeout {
+          live.limits.initial_fuel.unwrap_or(0)
+        } else {
+          pending
+        }
+      }
+    };
     obs.record_invocation(consumed, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
   }
   #[inline]
@@ -590,12 +602,16 @@ impl WasmPluginHandle {
     };
     let (host, plugin_name, bg_overflow) = (Arc::clone(&self.host), Arc::clone(&self.plugin_name), Arc::clone(&inbound_overflowed));
     let started = host.factory.spec.observer.as_ref().map(|_| Instant::now());
+    let span_deferred = Arc::new(AtomicBool::new(true));
+    let span_deferred_inner = Arc::clone(&span_deferred);
+    let outer_trace_ctx = trace_ctx.clone();
     type StreamingCallFut = std::pin::Pin<Box<dyn Future<Output = Result<(), WasmHostError>> + Send + 'static>>;
     let mut call_fut: Option<StreamingCallFut> = Some(Box::pin(async move {
       struct StreamingInvocationGuard {
         observer: Option<WasmPluginObserver>,
         started: Option<Instant>,
         trace_ctx: crate::runtime::trace::WasmTraceContext,
+        span_deferred: Arc<AtomicBool>,
         recorded: bool,
       }
       impl Drop for StreamingInvocationGuard {
@@ -605,16 +621,16 @@ impl WasmPluginHandle {
             if !self.recorded {
               obs.record_invocation(0, dur);
             }
-            if obs.has_span_hook() {
+            if !self.span_deferred.load(Ordering::Acquire) && obs.has_span_hook() {
               obs.record_span(&self.trace_ctx.to_span_record("wasi:http/incoming-handler.handle", dur, false));
             }
           }
         }
       }
-      let mut inv_guard = StreamingInvocationGuard { observer: host.factory.spec.observer.clone(), started, trace_ctx: trace_ctx.clone(), recorded: false };
-      let record_err = |guard: &mut StreamingInvocationGuard, live: &LivePluginInstance, err: &WasmHostError| {
+      let mut inv_guard = StreamingInvocationGuard { observer: host.factory.spec.observer.clone(), started, trace_ctx: trace_ctx.clone(), span_deferred: span_deferred_inner, recorded: false };
+      let record_err = |guard: &mut StreamingInvocationGuard, live: &LivePluginInstance, err: &WasmHostError, on_timeout: bool| {
         guard.recorded = true;
-        Self::record_obs(&host, live, started, initial_fuel, false);
+        Self::record_obs(&host, live, started, initial_fuel, on_timeout);
         if let Some(obs) = &guard.observer {
           obs.record_error(err);
           if obs.has_span_hook()
@@ -646,7 +662,7 @@ impl WasmPluginHandle {
       if let Some(Ok(Ok(()))) = outcome {
         if let Err(err) = reconcile_wasi_fuel(&mut live.store.as_context_mut()) {
           let mapped = Self::map_wasmtime_call_err(&host, &plugin_name, stage, label_str, &mut live, err);
-          record_err(&mut inv_guard, &live, &mapped);
+          record_err(&mut inv_guard, &live, &mapped, false);
           return Err(mapped);
         }
         inv_guard.recorded = true;
@@ -654,6 +670,7 @@ impl WasmPluginHandle {
         return Ok(());
       }
       let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
+      let is_timeout = matches!(outcome, Some(Err(_)));
       let mapped = match outcome {
         None => WasmHostError::GuestError(format!("plugin \"{plugin_name}\" has been disposed")).with_context(WasmErrorContext::new(&*plugin_name, stage).with_event(label_str)),
         Some(Err(dur)) => {
@@ -671,7 +688,7 @@ impl WasmPluginHandle {
         }
         Some(Ok(Ok(()))) => return Ok(()),
       };
-      record_err(&mut inv_guard, &live, &mapped);
+      record_err(&mut inv_guard, &live, &mapped, is_timeout);
       Err(mapped)
     }));
     enum PollOutcome {
@@ -700,28 +717,58 @@ impl WasmPluginHandle {
         None => WasmHostError::GuestError("wasi:http response-outparam dropped without setting response (http-response-incomplete)".to_owned()).with_context(err_ctx()),
       }
     };
+    let emit_outer = |err: Option<&WasmHostError>| {
+      if let (Some(obs), Some(s)) = (&self.host.factory.spec.observer, started) {
+        if let Some(e) = err {
+          obs.record_error(e);
+        }
+        if obs.has_span_hook() {
+          let dur = u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX);
+          obs.record_span(&outer_trace_ctx.to_span_record(label_str, dur, err.is_some()));
+        }
+      }
+    };
     match outcome {
       PollOutcome::Finished(Err(err)) => Err(err),
-      PollOutcome::Finished(Ok(())) => match outparam_slot.take() {
-        Some(Ok(captured)) => wasi_http::into_streaming_response(captured, None).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx())),
-        Some(Err(err)) => Err(map_missing_or_code(Some(err))),
-        None => Err(map_missing_or_code(None)),
-      },
+      PollOutcome::Finished(Ok(())) => {
+        let res = match outparam_slot.take() {
+          Some(Ok(captured)) => wasi_http::into_streaming_response(captured, None).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx())),
+          Some(Err(err)) => Err(map_missing_or_code(Some(err))),
+          None => Err(map_missing_or_code(None)),
+        };
+        emit_outer(res.as_ref().err());
+        res
+      }
       PollOutcome::StreamingReady(Ok(captured)) => {
-        let cancel_guard = call_fut.take().map(|fut| {
-          let (client_drop_tx, client_drop_rx) = tokio::sync::oneshot::channel::<()>();
-          let guard = wasi_http::ClientCancelGuard::new(client_drop_tx);
-          tokio::spawn(async move {
-            let client_cancelled = async {
-              if client_drop_rx.await.is_err() {
-                std::future::pending::<()>().await;
-              }
-            };
-            let _ = select(pin!(client_cancelled), fut).await;
-          });
-          guard
-        });
-        wasi_http::into_streaming_response(captured, cancel_guard).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx()))
+        let (cancel_guard, bg_pair) = match call_fut.take() {
+          Some(fut) => {
+            let (client_drop_tx, client_drop_rx) = tokio::sync::oneshot::channel::<()>();
+            (Some(wasi_http::ClientCancelGuard::new(client_drop_tx)), Some((client_drop_rx, fut)))
+          }
+          None => (None, None),
+        };
+        match wasi_http::into_streaming_response(captured, cancel_guard) {
+          Ok(resp) => {
+            span_deferred.store(false, Ordering::Release);
+            if let Some((client_drop_rx, fut)) = bg_pair {
+              tokio::spawn(async move {
+                let client_cancelled = async {
+                  if client_drop_rx.await.is_err() {
+                    std::future::pending::<()>().await;
+                  }
+                };
+                let _ = select(pin!(client_cancelled), fut).await;
+              });
+            }
+            Ok(resp)
+          }
+          Err(msg) => {
+            drop(bg_pair);
+            let e = WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx());
+            emit_outer(Some(&e));
+            Err(e)
+          }
+        }
       }
       PollOutcome::StreamingReady(Err(err)) => {
         if err.is_incomplete()
@@ -731,7 +778,9 @@ impl WasmPluginHandle {
           return Err(call_err);
         }
         drop(call_fut);
-        Err(map_missing_or_code(Some(err)))
+        let e = map_missing_or_code(Some(err));
+        emit_outer(Some(&e));
+        Err(e)
       }
     }
   }

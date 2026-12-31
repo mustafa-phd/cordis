@@ -139,6 +139,26 @@ impl From<HttpStreamOpenResponse> for HttpResponseStream {
     Self::from_open_response(resp)
   }
 }
+#[cfg(feature = "std")]
+impl std::io::Read for HttpResponseStream {
+  fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    if buf.is_empty() || self.handle.closed {
+      return Ok(0);
+    }
+    let cap = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+    loop {
+      let resp = HttpResponseStream::read(self, Some(cap)).map_err(std::io::Error::other)?;
+      if !resp.chunk.is_empty() {
+        let n = resp.chunk.len().min(buf.len());
+        buf[..n].copy_from_slice(&resp.chunk[..n]);
+        return Ok(n);
+      }
+      if resp.eof {
+        return Ok(0);
+      }
+    }
+  }
+}
 #[derive(Debug)]
 pub struct HttpRequestStream {
   handle: StreamHandle,
@@ -158,5 +178,30 @@ impl HttpRequestStream {
     let id = self.handle.ensure_open("request")?;
     self.handle.closed = true;
     stream_finish(id).map(HttpResponseStream::from_open_response)
+  }
+}
+impl core::fmt::Write for HttpRequestStream {
+  fn write_str(&mut self, s: &str) -> core::fmt::Result {
+    let mut rest = s.as_bytes();
+    while !rest.is_empty() {
+      let n = self.write(rest).map_err(|_| core::fmt::Error)? as usize;
+      if n == 0 || n > rest.len() {
+        return Err(core::fmt::Error);
+      }
+      rest = &rest[n..];
+    }
+    Ok(())
+  }
+}
+#[cfg(feature = "std")]
+impl std::io::Write for HttpRequestStream {
+  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    if buf.is_empty() {
+      return Ok(0);
+    }
+    HttpRequestStream::write(self, buf).map(|n| n as usize).map_err(std::io::Error::other)
+  }
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
   }
 }

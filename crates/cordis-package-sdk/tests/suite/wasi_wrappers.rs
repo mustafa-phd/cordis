@@ -1113,3 +1113,78 @@ fn incoming_body_stream_early_drop_drops_child_stream_before_parent_body() {
   assert_eq!(req_stream.trailers().expect("trailers").and_then(|t| t.get("x-checksum").map(String::from)).as_deref(), Some("sha256:abc"));
   drop(req_stream);
 }
+
+#[test]
+fn wasi_http_streaming_body_io_fmt_and_wasi_cloud_otel_metrics_logs() {
+  use cordis_package_sdk::wasi_cloud::{logs, metrics, tracing::Datetime};
+  #[cfg(feature = "std")]
+  use cordis_package_sdk::wasi_http::IncomingBodyStream;
+  use cordis_package_sdk::wasi_http::{HttpError, HttpHeaders, Request, ResponseWriter, StreamingHttpHandler, StreamingRequest, dispatch_streaming_handler};
+  use core::fmt::Write as _;
+
+  struct IoFmtStreamingHandler;
+  impl StreamingHttpHandler for IoFmtStreamingHandler {
+    fn handle(mut request: StreamingRequest, response: ResponseWriter) -> Result<(), HttpError> {
+      #[cfg(feature = "std")]
+      let body = {
+        use std::io::Read as _;
+        let mut s = String::new();
+        request.body.read_to_string(&mut s).map_err(|e| HttpError::Transport(e.to_string()))?;
+        s
+      };
+      #[cfg(not(feature = "std"))]
+      let body = String::from_utf8(request.body.read_to_end(1024)?).unwrap();
+
+      let mut writer = response.start(200, HttpHeaders::new())?;
+      write!(writer, "fmt:{body}:").map_err(|_| HttpError::Transport("fmt failed".into()))?;
+      #[cfg(feature = "std")]
+      {
+        use std::io::Write as _;
+        writer.write_all(b"io-ok").map_err(|e| HttpError::Transport(e.to_string()))?;
+        writer.flush().map_err(|e| HttpError::Transport(e.to_string()))?;
+      }
+      #[cfg(not(feature = "std"))]
+      writer.write_str("io-ok")?;
+      writer.finish()
+    }
+  }
+
+  let resp = dispatch_streaming_handler::<IoFmtStreamingHandler>(Request::post("/io").body_text("ping")).expect("io/fmt handler");
+  assert_eq!((resp.status_code(), resp.body_text().unwrap()), (200, "fmt:ping:io-ok"));
+
+  #[cfg(feature = "std")]
+  {
+    let mut s = IncomingBodyStream::from_response_bytes(b"hello-world");
+    let mut buf = [0u8; 5];
+    assert_eq!(std::io::Read::read(&mut s, &mut buf).unwrap(), 5);
+    assert_eq!(&buf, b"hello");
+    let mut rest = Vec::new();
+    std::io::Read::read_to_end(&mut s, &mut rest).unwrap();
+    assert_eq!(rest, b"-world");
+    assert_eq!(std::io::Read::read(&mut s, &mut buf).unwrap(), 0);
+  }
+
+  // Exercise wasi:otel/metrics & wasi:otel/logs SDK types on native.
+  let rm = metrics::ResourceMetrics {
+    resource: metrics::OtelResource::default(),
+    scope_metrics: vec![metrics::ScopeMetrics {
+      scope: Default::default(),
+      metrics: vec![metrics::Metric {
+        name: "requests_total".into(),
+        description: "total requests".into(),
+        unit: "1".into(),
+        data: metrics::MetricData::Sum {
+          data_points: vec![metrics::MetricDataPoint::new(metrics::MetricValue::U64(42))],
+          start_time: Datetime::new(1, 0),
+          time: Datetime::new(2, 0),
+          temporality: metrics::Temporality::Cumulative,
+          is_monotonic: true,
+        },
+      }],
+    }],
+  };
+  assert!(metrics::export(&rm).is_ok());
+  let rec = logs::OtelLogRecord::new("hello").with_severity(9, "INFO").with_event_name("boot").with_attribute("env", "test");
+  logs::on_emit(&rec);
+  assert_eq!(rec.severity_number, Some(9));
+}
