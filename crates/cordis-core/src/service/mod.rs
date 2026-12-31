@@ -6,14 +6,19 @@ mod multi;
 mod registry;
 mod resolve;
 
-pub(crate) use init::ScopeStore;
-pub(crate) use registry::{BindingChain, BindingChainIds, MAX_ALIAS_HOPS, ServiceBinding, ServiceRegistryInner, TlsCacheMeta};
+pub(crate) use {
+  init::ScopeStore,
+  registry::{BindingChain, BindingChainIds, MAX_ALIAS_HOPS, ServiceBinding, ServiceRegistryInner},
+};
 
 use crate::{
   context::Context,
-  reflect::{RealmId, check_admission},
-  utils::CachePadded,
+  fiber::{Disposable, Fiber, WeakFiber},
+  inspect::ServiceInfo,
+  reflect::{Inject, RealmId, check_admission},
+  utils::{CachePadded, CoreError, FastSet, Key},
 };
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
   any::{Any, type_name},
@@ -76,9 +81,9 @@ pub trait CallableService: Service {
   fn invoke(&self, scope: &Scoped<Self>, input: Self::Input) -> Self::Output;
 }
 
-pub(crate) struct CombinedLease<T: ?Sized> {
-  pub(crate) service: Arc<T>,
-  pub(crate) use_site: Context,
+pub(super) struct CombinedLease<T: ?Sized> {
+  pub(super) service: Arc<T>,
+  pub(super) use_site: Context,
 }
 
 enum ScopedSplit<T: ?Sized> {
@@ -183,3 +188,123 @@ pub struct ServiceChangePayload {
   pub realm: RealmId,
 }
 crate::event_key!(pub ServiceEvent => "service", ServiceChangePayload);
+
+impl ServiceBinding {
+  #[inline(always)]
+  pub(crate) fn key_info(&self) -> (&Arc<str>, RealmId, u64, u64) {
+    (&self.name, self.realm, self.name_hash, self.id)
+  }
+  #[inline(always)]
+  pub(crate) fn provider_fiber(&self) -> &Fiber {
+    self.ctx.fiber()
+  }
+  #[inline]
+  pub(crate) async fn wait_dependents_empty(&self) {
+    self.wait_dependents_empty_inner().await
+  }
+}
+
+impl BindingChain {
+  #[inline]
+  pub(crate) fn ids(&self) -> BindingChainIds {
+    self.ids_inner()
+  }
+  #[inline]
+  pub(crate) fn remove_dependent(&self, fiber_id: u64) {
+    self.remove_dependent_inner(fiber_id);
+  }
+  #[inline]
+  pub(crate) fn try_add_dependent(&self, fiber: &Fiber, svcs: &ServiceRegistryInner) -> bool {
+    for (j, dep) in self.iter().enumerate() {
+      if !dep.try_add_dependent(fiber, svcs) {
+        self.iter().take(j).for_each(|h| h.remove_dependent(fiber.id()));
+        return false;
+      }
+    }
+    true
+  }
+  #[inline]
+  pub(crate) fn inspect_edge(&self) -> (&str, RealmId, u64) {
+    let first = self.iter().next().unwrap_or_else(|| self.terminal());
+    (first.name.as_ref(), first.realm, self.terminal().ctx.fiber().id())
+  }
+  #[inline]
+  pub(crate) fn reconcile_dependents<'a, R>(
+    keep_chains: impl Iterator<Item = &'a BindingChain>, fiber_id: u64, with_deps: impl FnOnce(&mut dyn FnMut(&mut crate::utils::RealmMap<BindingChain>)) -> R,
+  ) -> R {
+    let mut keep = FastSet::default();
+    keep_chains.for_each(|c| c.iter().for_each(|b| _ = keep.insert(b.id)));
+    let mut dropped = Vec::new();
+    let res = with_deps(&mut |deps| {
+      deps.retain(|chain| chain.iter().all(|b| keep.contains(&b.id)) || (dropped.push(chain.clone()), false).1);
+    });
+    dropped.into_iter().for_each(|c| c.iter().filter(|dep| !keep.contains(&dep.id)).for_each(|dep| dep.remove_dependent(fiber_id)));
+    res
+  }
+}
+
+impl ServiceRegistryInner {
+  #[inline]
+  pub(crate) fn notify_if_active_binding(&self, binding: &ServiceBinding) {
+    if self.has_binding_id(&binding.name, binding.realm, binding.id) {
+      self.notify_service_change(&binding.ctx, &binding.name, binding.realm);
+    }
+  }
+  #[inline]
+  pub(crate) fn remove_contender(&self, fid: u64, keys: &[(Arc<str>, RealmId)]) {
+    self.remove_contender_inner(fid, keys);
+  }
+  #[inline]
+  pub(crate) fn unregister_binding(&self, binding: &Arc<ServiceBinding>, notify: bool, detach: Option<(Key, u64)>) -> (bool, bool) {
+    self.unregister_binding_with_detach(binding, notify, detach)
+  }
+  #[inline]
+  pub(crate) fn wake_contenders(&self, name: &str, realm: RealmId) {
+    self.wake_contenders_inner(name, realm);
+  }
+  #[inline]
+  pub(crate) fn update_watchers(&self, fiber: &Fiber, ctx: &Context, old_inject: &Inject, new_inject: &Inject) {
+    self.update_watchers_inner(fiber, ctx, old_inject, new_inject);
+  }
+  #[inline]
+  pub(crate) fn snapshot_services(&self) -> Vec<ServiceInfo> {
+    self.snapshot_services_inner()
+  }
+  #[inline]
+  pub(crate) fn resolve_provider_fiber_id(&self, name: &str, realm: RealmId) -> Option<u64> {
+    self.resolve_provider_fiber_id_inner(name, realm)
+  }
+  #[inline]
+  pub(crate) fn lookup_slot(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<BindingChain> {
+    self.lookup_slot_inner(name, realm, check_ctx, strict)
+  }
+}
+
+impl From<WeakFiber> for ScopeStore {
+  #[inline]
+  fn from(owner_fiber: WeakFiber) -> Self {
+    Self::new_inner(owner_fiber)
+  }
+}
+impl ScopeStore {
+  #[inline(always)]
+  pub(crate) fn is_disposed(&self) -> bool {
+    self.is_disposed_inner()
+  }
+  #[inline]
+  pub(crate) fn is_sync_disposable(&self) -> bool {
+    self.is_sync_disposable_inner()
+  }
+  #[inline]
+  pub(crate) fn attach_disposable(self: &Arc<Self>, disp: Disposable, attach_owner: bool) -> Result<(), CoreError> {
+    self.attach_disposable_inner(disp, attach_owner)
+  }
+  #[inline]
+  pub(crate) fn dispose_sync(&self) -> Result<(), CoreError> {
+    self.dispose_sync_inner()
+  }
+  #[inline]
+  pub(crate) fn dispose(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+    self.dispose_inner()
+  }
+}

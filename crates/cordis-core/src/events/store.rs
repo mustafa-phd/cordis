@@ -4,24 +4,33 @@ use super::{
   wildcard::{WildcardKey, WildcardRegistry},
 };
 use crate::{
-  fiber::{Disposable, EffectEntry},
-  utils::{
-    AbortSubscription, CachePadded, CoreError, DirtyKeys, FastBuildHasher, FastMap, IdPath, SingleOrMap,
-    chain::{Chain, Key},
-    hash_str_const,
-    lock::lock,
-  },
+  fiber::WeakDisposable,
+  utils::{AbortSubscription, CachePadded, Chain, CoreError, FastBuildHasher, FastMap, IdPath, Key, SingleOrMap, hash_str_const, lock::lock},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use std::{
   any::{Any, TypeId, type_name},
   collections::BTreeMap,
   sync::{
-    Arc, LazyLock, Mutex, OnceLock, Weak,
+    Arc, LazyLock, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
   time::Duration,
 };
+
+pub(super) type DirtyKeys<K> = SingleOrMap<K, ()>;
+#[inline]
+pub(super) fn clear_keep_cap<K>(keys: &mut DirtyKeys<K>) {
+  if let SingleOrMap::Map(m) = keys { m.clear() } else { *keys = SingleOrMap::Empty }
+}
+#[inline]
+pub(super) fn drain_keys<K>(keys: &mut DirtyKeys<K>, mut f: impl FnMut(K)) {
+  match std::mem::replace(keys, SingleOrMap::Empty) {
+    SingleOrMap::Empty => {}
+    SingleOrMap::Single(k, _) => f(k),
+    SingleOrMap::Map(mut m) => (m.drain().for_each(|(k, _)| f(k)), *keys = SingleOrMap::Map(m)).0,
+  }
+}
 
 pub(super) enum HookSlot {
   Exact(u64, &'static str, i32),
@@ -56,7 +65,7 @@ pub(crate) struct HookEntry {
   pub(super) id: u64,
   pub(super) fiber_id: u64,
   pub(super) slot: HookSlot,
-  pub(super) disposable: OnceLock<Weak<EffectEntry>>,
+  pub(super) disposable: OnceLock<WeakDisposable>,
   pub(super) abort_sub: OnceLock<Box<Mutex<Option<AbortSubscription>>>>,
   pub(super) scope: Scope,
   pub(super) fiber_path: Option<IdPath>,
@@ -89,10 +98,10 @@ impl HookEntry {
   impl_ctx_fwd!(priv:
     fiber_name_str() -> &str => |s| if s.fiber_id == 0 { "root" } else { s.fiber_name.get_or_init(|| Arc::from(format!("fiber#{}", s.fiber_id))) };
     matches(scope: &Scope) -> bool => |s| s.global || s.scope.hears(scope);
-    clone_fiber_path() -> IdPath => |s| s.fiber_path.clone().unwrap_or_else(|| IdPath::single(s.fiber_id));
+    clone_fiber_path() -> IdPath => |s| s.fiber_path.clone().unwrap_or_else(|| IdPath::from(s.fiber_id));
     is_eligible(scope: Option<&Scope>) -> bool => |s| scope.map_or_else(|| s.is_alive(), |sc| s.check_eligible(sc).is_ok());
     check_eligible(scope: &Scope) -> Result<(), SkipReason> => |s| if !s.matches(scope) { Err(SkipReason::OutOfScope) } else { s.is_alive().then_some(()).ok_or(SkipReason::AlreadyFiredOrDisposed) };
-    matches_ancestor(ancestor: &IdPath) -> bool => |s| s.fiber_path.as_ref().map_or_else(|| ancestor.as_slice() == [s.fiber_id], |p| ancestor.is_ancestor_of(p));
+    matches_ancestor(ancestor: &IdPath) -> bool => |s| s.fiber_path.as_ref().map_or_else(|| **ancestor == [s.fiber_id], |p| ancestor.is_ancestor_of(p));
     visible_to(caller_fiber: Option<&IdPath>) -> bool => |s| caller_fiber.is_none_or(|cf| s.matches_ancestor(cf));
     is_alive() -> bool => |s| s.state.load(Ordering::Acquire) != STATE_DEAD;
     to_skipped(event: &str, reason: SkipReason) -> SkippedListener => |s| hook_meta!(s, event => SkippedListener { reason });
@@ -117,8 +126,8 @@ impl HookEntry {
       HookHandler::AsyncWildcard(x) => x.store(None),
       HookHandler::Typed { .. } => {}
     }
-    if dispose_effect && let Some(entry) = self.disposable.get().and_then(Weak::upgrade) {
-      _ = Disposable { entry }.dispose_sync();
+    if dispose_effect && let Some(disp) = self.disposable.get() {
+      disp.dispose_sync();
     }
   }
   pub(super) fn to_listener_event<'a>(&'a self, event: &'a str) -> ListenerEvent<'a> {
@@ -216,7 +225,7 @@ impl TopicBuckets {
   fn push_chain(c: &mut Chain<Arc<HookEntry>>, entry: Arc<HookEntry>, prepend: bool) {
     let key = if prepend { c.push_front(entry) } else { c.push_back(entry) };
     if let Some(e) = c.get(key) {
-      e.chain_key.store(key.to_raw(), Ordering::Release);
+      e.chain_key.store(u64::from(key), Ordering::Release);
     }
   }
   pub(super) fn insert(&mut self, priority: i32, entry: Arc<HookEntry>, prepend: bool) {
@@ -224,7 +233,7 @@ impl TopicBuckets {
       Self::Empty => *self = Self::One(priority, entry),
       Self::One(p0, _) if *p0 == priority => {
         if let Self::One(p0, e0) = std::mem::take(self) {
-          let mut c = Chain::new();
+          let mut c = Chain::default();
           Self::push_chain(&mut c, e0, false);
           Self::push_chain(&mut c, entry, prepend);
           *self = Self::OnePrio(p0, c);
@@ -265,13 +274,13 @@ impl TopicBuckets {
     match self {
       Self::One(p, e) if *p == priority && std::ptr::eq(e.as_ref(), entry) => self.take_one(),
       Self::OnePrio(p, c) if *p == priority => {
-        let key = Key::from_raw(entry.chain_key.swap(Key::NONE_RAW, Ordering::AcqRel))?;
+        let key = Key::try_from(entry.chain_key.swap(u64::MAX, Ordering::AcqRel)).ok()?;
         let r = c.remove(key)?;
         c.is_empty().then(|| *self = Self::Empty);
         Some(r)
       }
       Self::Multi(n, m) => {
-        let key = Key::from_raw(entry.chain_key.swap(Key::NONE_RAW, Ordering::AcqRel))?;
+        let key = Key::try_from(entry.chain_key.swap(u64::MAX, Ordering::AcqRel)).ok()?;
         let c = m.get_mut(&priority)?;
         let r = c.remove(key)?;
         (*n = n.saturating_sub(1), c.is_empty().then(|| m.remove(&priority)), (*n == 0).then(|| *self = Self::Empty), Some(r)).3
@@ -284,7 +293,7 @@ impl TopicBuckets {
     let mut removed = 0usize;
     for k in keys {
       if let Some(e) = c.remove(k) {
-        e.chain_key.store(Key::NONE_RAW, Ordering::Release);
+        e.chain_key.store(u64::MAX, Ordering::Release);
         out.push(e);
         removed += 1;
       }
@@ -319,11 +328,8 @@ pub(super) type TopicBucket = (u64, TopicBuckets);
 
 pub(super) fn pack_scope_tags(entries: &[Arc<HookEntry>]) -> (bool, Box<[ScopeTag]>) {
   let all_unscoped = entries.iter().all(|h| h.global || h.scope.0.is_empty());
-  let scopes: Box<[ScopeTag]> = if all_unscoped {
-    Box::from([])
-  } else {
-    entries.iter().map(|h| if h.global || h.scope.0.is_empty() { (0, 0) } else { (h.scope.0.as_slice().len() as u32, *h.scope.0.as_slice().last().unwrap_or(&0)) }).collect()
-  };
+  let scopes: Box<[ScopeTag]> =
+    if all_unscoped { Box::from([]) } else { entries.iter().map(|h| if h.global || h.scope.0.is_empty() { (0, 0) } else { (h.scope.0.len() as u32, *h.scope.0.last().unwrap_or(&0)) }).collect() };
   (all_unscoped, scopes)
 }
 
@@ -681,7 +687,7 @@ impl EventShard {
       }
       let ShardState { buckets, pending_keys, has_snap } = &mut *st;
       let mut pending = Vec::new();
-      pending_keys.drain_keys(|t| {
+      drain_keys(pending_keys, |t| {
         if buckets.get(t).is_some_and(|b| !b.in_snap && !b.buckets.is_empty()) {
           pending.push(t);
         }
@@ -868,7 +874,7 @@ impl EventShard {
   }
   fn prune_shard_snap(&self, st: &mut ShardState, rem: &[&'static str], drops: &mut ShardDrops) {
     if st.buckets.is_empty() {
-      st.pending_keys.clear_keep_cap();
+      clear_keep_cap(&mut st.pending_keys);
       self.pending_inserts.store(false, Ordering::Release);
       if st.has_snap {
         drops.1.push(self.snap.swap(Arc::clone(&EMPTY_SHARD_SNAP)));

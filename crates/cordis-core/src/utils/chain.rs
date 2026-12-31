@@ -1,15 +1,17 @@
 const NIL: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Key(u32, u32);
-impl Key {
-  pub(crate) const NONE_RAW: u64 = u64::MAX;
+impl From<Key> for u64 {
   #[inline(always)]
-  pub(crate) const fn to_raw(self) -> u64 {
-    ((self.1 as u64) << 32) | (self.0 as u64)
+  fn from(k: Key) -> Self {
+    ((k.1 as u64) << 32) | (k.0 as u64)
   }
+}
+impl TryFrom<u64> for Key {
+  type Error = ();
   #[inline(always)]
-  pub(crate) const fn from_raw(raw: u64) -> Option<Self> {
-    if raw == Self::NONE_RAW { None } else { Some(Self(raw as u32, (raw >> 32) as u32)) }
+  fn try_from(raw: u64) -> Result<Self, Self::Error> {
+    if raw == u64::MAX { Err(()) } else { Ok(Self(raw as u32, (raw >> 32) as u32)) }
   }
 }
 struct Node<T> {
@@ -82,7 +84,7 @@ impl<T> Default for Chain<T> {
   }
 }
 impl<T> Chain<T> {
-  pub(crate) const fn new() -> Self {
+  const fn new() -> Self {
     Self { nodes: ChainStore::new(), free: NIL, head: NIL, tail: NIL, len: 0 }
   }
   #[inline]
@@ -93,7 +95,7 @@ impl<T> Chain<T> {
   pub(crate) fn len(&self) -> usize {
     self.len
   }
-  pub(crate) fn iter(&self) -> Iter<'_, T> {
+  pub(crate) fn iter(&self) -> impl Iterator<Item = (Key, &T)> {
     Iter(self.nodes.as_slice(), self.head)
   }
   #[inline]
@@ -161,7 +163,7 @@ impl<T> Chain<T> {
     Some(value)
   }
 }
-pub(crate) struct Iter<'a, T>(&'a [Node<T>], u32);
+struct Iter<'a, T>(&'a [Node<T>], u32);
 impl<'a, T> Iterator for Iter<'a, T> {
   type Item = (Key, &'a T);
   fn next(&mut self) -> Option<Self::Item> {

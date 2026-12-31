@@ -1,6 +1,4 @@
-use super::{CoreError, DropGuard, FastMap, FastSet, lock::lock};
-use crate::fiber::Disposable;
-use futures_util::future::{BoxFuture, Either, ready};
+use super::{FastMap, FastSet, lock::lock};
 use std::{
   fmt,
   future::Future,
@@ -11,40 +9,10 @@ use std::{
   },
   time::Duration,
 };
-use tokio::{
-  sync::{oneshot, watch},
-  task::AbortHandle,
-};
+use tokio::{sync::watch, task::AbortHandle};
 
 type AbortListener = Box<dyn FnOnce(&str) + Send>;
 static NEXT_ABORT_ID: AtomicU64 = AtomicU64::new(1);
-
-fn abort_err(sig: &AbortSignal) -> CoreError {
-  sig.reason().map_or(CoreError::Aborted, CoreError::Custom)
-}
-pub(crate) fn wait_with<T: Send + 'static>(
-  signal: Option<AbortSignal>, reg: impl FnOnce(Mutex<Option<oneshot::Sender<T>>>) -> Result<Disposable, CoreError>,
-) -> BoxFuture<'static, Result<T, CoreError>> {
-  if let Some(sig) = signal.as_ref().filter(|s| s.is_aborted()) {
-    return Box::pin(ready(Err(abort_err(sig))));
-  }
-  let (tx, rx) = oneshot::channel();
-  let d = match reg(Mutex::new(Some(tx))) {
-    Ok(d) => d,
-    Err(e) => return Box::pin(ready(Err(e))),
-  };
-  let guard = DropGuard(Some(move || drop(d.dispose_sync())));
-  Box::pin(async move {
-    let _guard = guard;
-    match signal {
-      Some(sig) => match futures_util::future::select(rx, std::pin::pin!(sig.aborted())).await {
-        Either::Left((res, _)) => res.map_err(|_| CoreError::Disposed),
-        Either::Right(((), _)) => Err(abort_err(&sig)),
-      },
-      None => rx.await.map_err(|_| CoreError::Disposed),
-    }
-  })
-}
 
 enum TimerHandle {
   Tokio(AbortHandle),

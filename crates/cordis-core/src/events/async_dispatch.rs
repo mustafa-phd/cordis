@@ -6,21 +6,133 @@ use super::{
 };
 use crate::{
   context::Context,
-  utils::{AggregateError, AnyArc, CatchFuture, CoreError, IdPath, PollStep, await_poll_step, finish_agg, hash_str_const},
+  utils::{AggregateError, AnyArc, CoreError, IdPath, hash_str_const},
 };
 use futures_util::{
   future::BoxFuture,
   stream::{FuturesUnordered, StreamExt},
 };
 use std::{
-  any::TypeId,
+  any::{Any, TypeId},
   future::Future,
+  panic::AssertUnwindSafe,
   sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
   },
   task::{Context as TaskContext, Poll},
 };
+
+trait MappedFuture<R>: Send + 'static {
+  fn poll_mapped(self: std::pin::Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<R>;
+}
+impl<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static> MappedFuture<Result<O, CoreError>> for Fut {
+  #[inline]
+  fn poll_mapped(self: std::pin::Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<O, CoreError>> {
+    self.poll(cx)
+  }
+}
+impl<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static> MappedFuture<Option<Box<str>>> for Fut {
+  #[inline]
+  fn poll_mapped(self: std::pin::Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Box<str>>> {
+    match self.poll(cx) {
+      Poll::Ready(Ok(_)) => Poll::Ready(None),
+      Poll::Ready(Err(e)) => Poll::Ready(Some(box_err_str(&e))),
+      Poll::Pending => Poll::Pending,
+    }
+  }
+}
+impl<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static> MappedFuture<Result<O, Box<CoreError>>> for Fut {
+  #[inline]
+  fn poll_mapped(self: std::pin::Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<O, Box<CoreError>>> {
+    match self.poll(cx) {
+      Poll::Ready(Ok(v)) => Poll::Ready(Ok(v)),
+      Poll::Ready(Err(e)) => Poll::Ready(Err(Box::new(e))),
+      Poll::Pending => Poll::Pending,
+    }
+  }
+}
+pub(super) struct CatchFuture<R> {
+  fut: std::pin::Pin<Box<dyn MappedFuture<R>>>,
+  name: &'static str,
+  on_panic: fn(Box<dyn Any + Send>, &'static str) -> R,
+}
+impl<R> CatchFuture<R> {
+  #[inline]
+  pub(super) fn as_mut(&mut self) -> std::pin::Pin<&mut Self> {
+    std::pin::Pin::new(self)
+  }
+}
+impl<R: 'static> Future for CatchFuture<R> {
+  type Output = R;
+  #[inline]
+  fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<R> {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| self.fut.as_mut().poll_mapped(cx))) {
+      Ok(poll) => poll,
+      Err(p) => Poll::Ready((self.on_panic)(p, self.name)),
+    }
+  }
+}
+pub(super) enum PollStep<T> {
+  Ready(T),
+  Pending(CatchFuture<T>),
+}
+#[cold]
+#[inline(never)]
+fn box_err_str(e: &CoreError) -> Box<str> {
+  e.to_string().into_boxed_str()
+}
+#[cold]
+#[inline(never)]
+fn box_panic_str(p: Box<dyn Any + Send>, name: &'static str) -> Box<str> {
+  CoreError::from_panic(p, name).to_string().into_boxed_str()
+}
+#[inline]
+fn poll_async_with<R: Send + 'static, Fut: MappedFuture<R>>(
+  name: &'static str, cx: &mut TaskContext<'_>, f: impl FnOnce() -> Fut, on_panic: fn(Box<dyn Any + Send>, &'static str) -> R,
+) -> PollStep<R> {
+  std::panic::catch_unwind(AssertUnwindSafe(|| {
+    let mut fut = Box::pin(f());
+    match fut.as_mut().poll_mapped(cx) {
+      Poll::Ready(val) => PollStep::Ready(val),
+      Poll::Pending => PollStep::Pending(CatchFuture { fut, name, on_panic }),
+    }
+  }))
+  .unwrap_or_else(|p| PollStep::Ready(on_panic(p, name)))
+}
+#[inline]
+pub(super) fn poll_async_unit<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
+  name: &'static str, cx: &mut TaskContext<'_>, f: impl FnOnce() -> Fut,
+) -> PollStep<Option<Box<str>>> {
+  poll_async_with(name, cx, f, |p, n| Some(box_panic_str(p, n)))
+}
+#[inline]
+pub(super) fn poll_async_res<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
+  name: &'static str, cx: &mut TaskContext<'_>, f: impl FnOnce() -> Fut,
+) -> PollStep<Result<O, CoreError>> {
+  poll_async_with(name, cx, f, |p, n| Err(CoreError::from_panic(p, n)))
+}
+#[inline]
+pub(super) fn poll_async_box_err<R: Send + 'static, Fut: Future<Output = Result<R, CoreError>> + Send + 'static>(
+  name: &'static str, cx: &mut TaskContext<'_>, f: impl FnOnce() -> Fut,
+) -> PollStep<Result<R, Box<CoreError>>> {
+  poll_async_with(name, cx, f, |p, n| Err(Box::new(CoreError::from_panic(p, n))))
+}
+#[inline]
+pub(super) fn await_poll_step<T: 'static>(f: impl FnOnce(&mut TaskContext<'_>) -> PollStep<T>) -> impl Future<Output = T> {
+  let mut st: Result<Option<_>, CatchFuture<T>> = Ok(Some(f));
+  std::future::poll_fn(move |cx| match &mut st {
+    Err(fut) => fut.as_mut().poll(cx),
+    Ok(init) => match init.take().map(|f| f(cx)) {
+      Some(PollStep::Ready(v)) => Poll::Ready(v),
+      Some(PollStep::Pending(fut)) => (st = Err(fut), Poll::Pending).1,
+      None => Poll::Pending,
+    },
+  })
+}
+pub(super) fn finish_agg<T>(event: &str, ok: T, errors: Vec<String>) -> Result<T, AggregateError> {
+  if errors.is_empty() { Ok(ok) } else { Err(AggregateError::new(event, errors)) }
+}
 
 enum FastFut<'a, In, Out, Pending> {
   Start(Option<In>),
@@ -259,7 +371,7 @@ impl EventBus {
   #[inline(always)]
   fn poll_fast_mut_async<P: 'static>(cx: &mut TaskContext<'_>, fast_ctx: AsyncFastCtx<'_>, slice: &[TypedAsyncMut<P>], mut cur: P, mut control: EventControl) -> FastMutAsyncPoll<P> {
     let AsyncFastCtx { snap, shard_ep, scope, start_idx } = fast_ctx;
-    let (all_unscoped, target_scope, snap_ep) = (snap.all_unscoped(), scope.0.as_slice(), snap.dispose_epoch());
+    let (all_unscoped, target_scope, snap_ep) = (snap.all_unscoped(), &*scope.0, snap.dispose_epoch());
     for (off, f) in slice[start_idx..].iter().enumerate() {
       if control.is_propagation_stopped() {
         break;
@@ -325,7 +437,7 @@ impl EventBus {
     cx: &mut TaskContext<'_>, name: &'static str, fast_ctx: AsyncFastCtx<'_>, fast: &[TypedAsyncEmit<P>], payload: Arc<P>, mut errors: Option<Box<ErrList>>,
   ) -> Result<Result<(), AggregateError>, Box<SeqPending<P>>> {
     let AsyncFastCtx { snap, shard_ep, scope, start_idx } = fast_ctx;
-    let (all_unscoped, target_scope, snap_ep, len) = (snap.all_unscoped(), scope.0.as_slice(), snap.dispose_epoch(), fast.len());
+    let (all_unscoped, target_scope, snap_ep, len) = (snap.all_unscoped(), &*scope.0, snap.dispose_epoch(), fast.len());
     if start_idx < len {
       let last = len - 1;
       for (off, f) in fast[start_idx..last].iter().enumerate() {
@@ -412,7 +524,7 @@ impl EventBus {
     mut errors: Option<Box<ErrList>>,
   ) -> Result<Result<(), AggregateError>, Box<ParPending<P>>> {
     let AsyncFastCtx { snap, shard_ep, scope, start_idx } = fast_ctx;
-    let (all_unscoped, target_scope, snap_ep, len) = (snap.all_unscoped(), scope.0.as_slice(), snap.dispose_epoch(), fast.len());
+    let (all_unscoped, target_scope, snap_ep, len) = (snap.all_unscoped(), &*scope.0, snap.dispose_epoch(), fast.len());
     let mut fresh: Vec<ParFut> = Vec::new();
     let mut i = start_idx;
     while i < len {
@@ -540,7 +652,7 @@ impl EventBus {
     mut futs: Option<CollectFuts<E::Output>>, mut fresh: Vec<CollectFut<E::Output>>, mut errors: Option<Box<ErrList>>,
   ) -> FastCollectPoll<E::Payload, E::Output> {
     let AsyncFastCtx { snap, shard_ep, scope, start_idx } = fast_ctx;
-    let (all_unscoped, target_scope, snap_ep) = (snap.all_unscoped(), scope.0.as_slice(), snap.dispose_epoch());
+    let (all_unscoped, target_scope, snap_ep) = (snap.all_unscoped(), &*scope.0, snap.dispose_epoch());
     let len = match fast {
       CollectFast::Unit(s) => s.len(),
       CollectFast::Typed(s) => s.len(),
@@ -607,7 +719,7 @@ impl EventBus {
   fn poll_fast_collect_start<E: EventKey<Mode = AsyncMode>>(
     cx: &mut TaskContext<'_>, snap: &Arc<HookSnap>, shard_ep: &AtomicU64, scope: &Scope, fast: CollectFast<'_, E::Payload, E::Output>, limit: usize, mut payload: Option<Arc<E::Payload>>,
   ) -> FastCollectPoll<E::Payload, E::Output> {
-    let (all_unscoped, target_scope, snap_ep) = (snap.all_unscoped(), scope.0.as_slice(), snap.dispose_epoch());
+    let (all_unscoped, target_scope, snap_ep) = (snap.all_unscoped(), &*scope.0, snap.dispose_epoch());
     let len = match fast {
       CollectFast::Unit(s) => s.len(),
       CollectFast::Typed(s) => s.len(),

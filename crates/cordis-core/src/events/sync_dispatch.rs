@@ -1,4 +1,5 @@
 use super::{
+  async_dispatch::finish_agg,
   bus::{EventBus, OnceGuard},
   store::*,
   trace::{TraceAcc, TraceOutput},
@@ -7,7 +8,7 @@ use super::{
 };
 use crate::{
   context::Context,
-  utils::{AggregateError, CoreError, IdPath, catch_sync, finish_agg, hash_str_const},
+  utils::{AggregateError, CoreError, IdPath, catch_sync, hash_str_const},
 };
 use std::{
   any::{Any, TypeId},
@@ -139,7 +140,7 @@ fn run_packed_sync_loop<E: EventKey<Mode = SyncMode>>(
   mut invoke: impl FnMut(usize, &HookEntry, &WildcardEvent<'_>, &mut Option<Box<ErrList>>) -> bool,
 ) -> Result<usize, Box<AggregateError>> {
   let is_err_rep = TypeId::of::<E::Payload>() == TypeId::of::<FiberErrorReport>();
-  let target_scope = scope.0.as_slice();
+  let target_scope: &[u64] = &scope.0;
   let ev = WildcardEvent { name: E::NAME, payload };
   let (mut next_i, mut skipped, mut errs): (usize, usize, Option<Box<ErrList>>) = (0, 0, None);
   while next_i < len {
@@ -436,7 +437,7 @@ impl EventBus {
   ) -> Result<usize, Box<AggregateError>> {
     let FastDispatchCtx { name, snap, dispose_epoch: bus_disp_ep, scope } = ctx;
     let (snap_disp_ep, is_err_rep) = (snap.dispose_epoch(), TypeId::of::<P>() == TypeId::of::<FiberErrorReport>());
-    let (scopes, target_scope) = if SCOPED { (&snap.cold.scopes[..], scope.0.as_slice()) } else { (&[][..], &[][..]) };
+    let (scopes, target_scope) = if SCOPED { (&snap.cold.scopes[..], &*scope.0) } else { (&[][..], &[][..]) };
     let len = if SCOPED {
       count.min(scopes.len())
     } else if is_err_rep {
@@ -579,7 +580,7 @@ impl EventBus {
         Err(p) => Err(Self::make_agg_err(E::NAME, vec![CoreError::from_panic(p, E::NAME).to_string()])),
       });
     }
-    let (all_unscoped, target_scope, slice) = (snap.all_unscoped(), scope.0.as_slice(), fast.as_slice());
+    let (all_unscoped, target_scope, slice) = (snap.all_unscoped(), &*scope.0, fast.as_slice());
     let len = if all_unscoped { if is_err_rep { slice.len().min(snap.entries.len()) } else { slice.len() } } else { slice.len().min(snap.cold.scopes.len()) };
     let (mut outputs, mut next_i, mut errs): (Vec<E::Output>, usize, Option<Box<ErrList>>) = (Vec::with_capacity(len), 0, None);
     while next_i < len {

@@ -1,4 +1,5 @@
 use super::{
+  async_dispatch::{CatchFuture, PollStep, await_poll_step},
   bus::{EventBus, OnceGuard},
   store::{EventShard, HookEntry, HookSnap},
   trace::{TraceAcc, TraceOutput},
@@ -6,22 +7,49 @@ use super::{
 };
 use crate::{
   context::Context,
-  fiber::{Disposable, EffectEntry},
-  utils::{AbortSignal, CatchFuture, CoreError, PollStep, await_poll_step, catch_sync, hash_str_const, lock::lock, wait_with},
+  fiber::{Disposable, WeakDisposable},
+  utils::{AbortSignal, CoreError, DropGuard, catch_sync, hash_str_const, lock::lock},
 };
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, Either, ready};
 use std::{
   any::TypeId,
   future::Future,
   panic::AssertUnwindSafe,
   sync::{
-    Arc, Mutex, OnceLock, Weak,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
   },
   task::Context as TaskContext,
 };
 
-pub(super) struct WaitWhenState<T, P>(&'static str, P, Mutex<Option<tokio::sync::oneshot::Sender<T>>>, Arc<OnceLock<Weak<EffectEntry>>>, Arc<AtomicBool>);
+fn abort_err(sig: &AbortSignal) -> CoreError {
+  sig.reason().map_or(CoreError::Aborted, CoreError::Custom)
+}
+pub(super) fn wait_with<T: Send + 'static>(
+  signal: Option<AbortSignal>, reg: impl FnOnce(Mutex<Option<tokio::sync::oneshot::Sender<T>>>) -> Result<Disposable, CoreError>,
+) -> BoxFuture<'static, Result<T, CoreError>> {
+  if let Some(sig) = signal.as_ref().filter(|s| s.is_aborted()) {
+    return Box::pin(ready(Err(abort_err(sig))));
+  }
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  let d = match reg(Mutex::new(Some(tx))) {
+    Ok(d) => d,
+    Err(e) => return Box::pin(ready(Err(e))),
+  };
+  let guard = DropGuard(Some(move || drop(d.dispose_sync())));
+  Box::pin(async move {
+    let _guard = guard;
+    match signal {
+      Some(sig) => match futures_util::future::select(rx, std::pin::pin!(sig.aborted())).await {
+        Either::Left((res, _)) => res.map_err(|_| CoreError::Disposed),
+        Either::Right(((), _)) => Err(abort_err(&sig)),
+      },
+      None => rx.await.map_err(|_| CoreError::Disposed),
+    }
+  })
+}
+
+pub(super) struct WaitWhenState<T, P>(&'static str, P, Mutex<Option<tokio::sync::oneshot::Sender<T>>>, Arc<OnceLock<WeakDisposable>>, Arc<AtomicBool>);
 impl<T, P> WaitWhenState<T, P> {
   pub(super) fn handle<V, R: ?Sized>(&self, val: V, pred_ref: impl FnOnce(&V) -> &R, into_val: impl FnOnce(V) -> T) -> Result<(), CoreError>
   where
@@ -40,8 +68,8 @@ impl<T, P> WaitWhenState<T, P> {
     if sender.is_some() || send_val.is_none() {
       self.4.store(true, Ordering::SeqCst);
       _ = sender.zip(send_val).map(|(s, v)| s.send(v));
-      if let Some(entry) = self.3.get().and_then(Weak::upgrade) {
-        _ = Disposable { entry }.dispose_sync();
+      if let Some(disp) = self.3.get() {
+        disp.dispose_sync();
       }
     }
     res.map(|_| ())
@@ -53,7 +81,7 @@ pub(super) fn wait_when<T: Send + 'static, P: Send + Sync + 'static>(
   wait_with(signal, |tx| {
     let (disp, matched) = (Arc::new(OnceLock::new()), Arc::new(AtomicBool::new(false)));
     let d = register(WaitWhenState(name, predicate, tx, Arc::clone(&disp), Arc::clone(&matched)))?;
-    _ = disp.set(Arc::downgrade(&d.entry));
+    _ = disp.set(d.downgrade());
     std::sync::atomic::fence(Ordering::SeqCst);
     matched.load(Ordering::SeqCst).then(|| _ = d.dispose_sync());
     Ok(d)
@@ -120,7 +148,7 @@ impl Context {
         .unwrap_or_else(|p| Err(CoreError::from_panic(p, E::NAME))),
       );
     }
-    let (all_unscoped, target_scope, slice) = (snap.all_unscoped(), scope.0.as_slice(), fast.as_slice());
+    let (all_unscoped, target_scope, slice) = (snap.all_unscoped(), &*scope.0, fast.as_slice());
     Some(
       std::panic::catch_unwind(AssertUnwindSafe(|| {
         for (idx, f) in slice.iter().enumerate() {
@@ -172,7 +200,7 @@ impl Context {
   fn poll_fast_bail_async<P: 'static, R: Send + Sync + 'static>(
     cx: &mut TaskContext<'_>, snap: &Arc<HookSnap>, shard_ep: &AtomicU64, scope: &Scope, start_idx: usize, fast: &[TypedAsync<P, Option<R>>], payload: Arc<P>,
   ) -> FastBailAsyncPoll<P, R> {
-    let (all_unscoped, target_scope, snap_ep, len) = (snap.all_unscoped(), scope.0.as_slice(), snap.dispose_epoch(), fast.len());
+    let (all_unscoped, target_scope, snap_ep, len) = (snap.all_unscoped(), &*scope.0, snap.dispose_epoch(), fast.len());
     if start_idx < len {
       let last = len - 1;
       for (off, f) in fast[start_idx..last].iter().enumerate() {

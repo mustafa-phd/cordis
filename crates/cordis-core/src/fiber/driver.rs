@@ -1,5 +1,5 @@
 use super::{
-  disposable::{DeferredCleanup, EffectEntry, EffectOutput, SyncMode, in_active_apply, push_active_apply, scope_active_apply},
+  disposable::{Deadline, DeferredCleanup, EffectEntry, EffectOutput, SyncMode, in_active_apply, push_active_apply, run_before, scope_active_apply},
   state::{ApplyOutcome, CleanupParts, DisposableSlot, Fiber, FiberData, FiberState, ParentDisposer, UpdateHookEntry, release_combined_lease_backrefs},
 };
 use crate::{
@@ -8,10 +8,9 @@ use crate::{
   events::run_cascade,
   reflect::empty_inject,
   utils::{
-    AnyArc, CoreError, Deadline, DropGuard, FastSet, RealmMap, catch_async_call, catch_async_res, catch_sync,
-    chain::Chain,
+    AnyArc, Chain, CoreError, DropGuard, RealmMap, catch_async_call, catch_async_res, catch_sync,
     lock::{read, write},
-    run_before, unit_arc,
+    unit_arc,
   },
 };
 use futures_util::future::BoxFuture;
@@ -59,11 +58,14 @@ impl Fiber {
     release_combined_lease_backrefs(combined_leases);
     if !provisions.is_empty() {
       self.detach_provisions_from_providers(&provisions);
-      provisions.values().for_each(|b| _ = self.inner.root.services.unregister_binding(b, false));
+      provisions.values().for_each(|b| _ = self.inner.root.services.unregister_binding(b, false, None));
     }
     signal.into_iter().chain(tasks_cancel).for_each(|sig| sig.trigger(None));
     self.drain_disposables_sync(&mut disposables, &mut SyncMode::Fallback);
-    provisions.values().for_each(|b| self.inner.root.services.wake_contenders(&b.name, b.realm));
+    provisions.values().for_each(|b| {
+      let (name, realm, _, _) = b.key_info();
+      self.inner.root.services.wake_contenders(name, realm);
+    });
     if complete {
       self.complete_disposed(true);
     } else {
@@ -160,7 +162,7 @@ impl Fiber {
             return (Some(Ok(entry)), None);
           }
           if !rt.provide.is_empty() && !d.disposed {
-            let missing: Vec<_> = rt.provide.iter().filter(|p| !d.cold.as_deref().is_some_and(|c| c.provisions.contains_name(p))).cloned().collect();
+            let missing: Vec<_> = rt.provide.iter().filter(|p| !d.cold.as_deref().is_some_and(|c| c.provisions.values().any(|b| b.key_info().0.as_ref() == p.as_str()))).cloned().collect();
             if !missing.is_empty() {
               drop(d);
               return (Some(Err((CoreError::custom(format!("component `{}` did not provide declared service(s): {}", self.name(), missing.join(", "))), true))), None);
@@ -197,7 +199,7 @@ impl Fiber {
     }
     out
   }
-  pub(crate) fn finish_mount(&self, fiber_ctx: Context, parent_disposer: ParentDisposer, fast_loading: Option<(AnyArc, Arc<ComponentRuntime>)>) {
+  pub(super) fn finish_mount(&self, fiber_ctx: Context, parent_disposer: ParentDisposer, fast_loading: Option<(AnyArc, Arc<ComponentRuntime>)>) {
     let (run_ctx, config, rt, mut mount_attach) = if let Some((config, rt)) = fast_loading {
       (fiber_ctx.clone(), config, rt, Some((fiber_ctx, parent_disposer)))
     } else {
@@ -318,7 +320,7 @@ impl Fiber {
     };
     release_combined_lease_backrefs(combined_leases);
     if let Some(deps) = fast_deps {
-      return (deps.into_values().for_each(|dep| dep.remove_dependent(self.id())), Ok(())).1;
+      return (deps.into_iter().for_each(|dep| dep.remove_dependent(self.id())), Ok(())).1;
     }
     self.detach_provisions_from_providers(&provisions);
     signal.into_iter().for_each(|s| s.trigger(None));
@@ -327,14 +329,14 @@ impl Fiber {
     if self.inner.active_tasks.load(Ordering::Acquire) > 0
       && let Err(d) = run_before(
         get_deadline(),
-        self.inner.root.runtime.wait_until(self.inner.tasks_notify.get_or_init(|| Box::new(tokio::sync::Notify::new())), || self.inner.active_tasks.load(Ordering::Acquire) == 0),
+        crate::utils::wait_notify_until(self.inner.tasks_notify.get_or_init(|| Box::new(tokio::sync::Notify::new())), || self.inner.active_tasks.load(Ordering::Acquire) == 0),
       )
       .await
     {
       tasks_cancel.into_iter().for_each(|c| c.trigger(None));
       timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
     }
-    provisions.values().for_each(|b| _ = self.inner.root.services.unregister_binding(b, notify));
+    provisions.values().for_each(|b| _ = self.inner.root.services.unregister_binding(b, notify, None));
     for b in provisions.values() {
       if let Err(d) = run_before(get_deadline(), b.wait_dependents_empty()).await {
         timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
@@ -359,11 +361,22 @@ impl Fiber {
         let mut d = write(&self.inner.data);
         d.disposed || {
           let withheld = &mut d.cold_mut().withheld_contender_keys;
-          provisions.values().map(|b| (Arc::clone(&b.name), b.realm)).for_each(|k| _ = (!withheld.contains(&k)).then(|| withheld.push(k)));
+          provisions
+            .values()
+            .map(|b| {
+              let (n, r, _, _) = b.key_info();
+              (Arc::clone(n), r)
+            })
+            .for_each(|k| _ = (!withheld.contains(&k)).then(|| withheld.push(k)));
           false
         }
       };
-      wake_now.then(|| provisions.values().for_each(|b| self.inner.root.services.wake_contenders(&b.name, b.realm)));
+      wake_now.then(|| {
+        provisions.values().for_each(|b| {
+          let (name, realm, _, _) = b.key_info();
+          self.inner.root.services.wake_contenders(name, realm);
+        })
+      });
     }
     timeout_err.map_or(Ok(()), Err)
   }
@@ -466,7 +479,7 @@ impl Fiber {
         (None, false) => Err((!d.disposed).then(|| {
           if let Some(c) = d.cold.as_deref_mut() {
             c.optional_ids.clear();
-            c.dependencies.clear();
+            c.dependencies = RealmMap::default();
           }
           self.begin_apply_run(&mut d)
         })),
@@ -502,12 +515,9 @@ impl Fiber {
       }
       res.extend(opt_resolved.into_iter().filter_map(|(_, o)| o));
       for (i, (_, _, chain)) in res.iter().enumerate() {
-        for (j, dep) in chain.iter().enumerate() {
-          if !dep.try_add_dependent(self, &self.inner.root.services) {
-            chain.iter().take(j).for_each(|h| h.remove_dependent(self.id()));
-            res[..i].iter().for_each(|(_, _, c)| c.remove_dependent(self.id()));
-            return self.set_pending_reeval(true);
-          }
+        if !chain.try_add_dependent(self, &self.inner.root.services) {
+          res[..i].iter().for_each(|(_, _, c)| c.remove_dependent(self.id()));
+          return self.set_pending_reeval(true);
         }
       }
       let committed = {
@@ -535,17 +545,14 @@ impl Fiber {
         Ok(()) => self.set_pending_reeval(true),
       }
     } else {
-      let keep: FastSet<u64> =
-        res.iter().flat_map(|(_, _, c)| c.iter().map(|b| b.id)).chain(opt_resolved.iter().filter_map(|(_, o)| o.as_ref()).flat_map(|(_, _, c)| c.iter().map(|b| b.id))).collect();
-      let mut dropped = Vec::new();
-      let notify = {
+      let keep_iter = res.iter().map(|(_, _, c)| c).chain(opt_resolved.iter().filter_map(|(_, o)| o.as_ref()).map(|(_, _, c)| c));
+      let notify = crate::service::BindingChain::reconcile_dependents(keep_iter, self.id(), |retain_deps| {
         let mut d = write(&self.inner.data);
         if let Some(c) = d.cold.as_deref_mut() {
-          c.dependencies.retain(|chain| chain.iter().all(|b| keep.contains(&b.id)) || (dropped.push(chain.clone()), false).1);
+          retain_deps(&mut c.dependencies);
         }
         d.state == FiberState::Loading && !d.disposed && self.set_state_locked(&mut d, FiberState::Active)
-      };
-      dropped.into_iter().flat_map(|c| c.iter().cloned().collect::<Vec<_>>()).filter(|dep| !keep.contains(&dep.id)).for_each(|dep| dep.remove_dependent(self.id()));
+      });
       self.notify_provisions_if(notify);
     }
   }

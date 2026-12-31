@@ -111,17 +111,19 @@ pub(crate) enum EffectLabel {
 }
 impl EffectLabel {
   #[inline(always)]
-  pub(crate) fn as_str(&self) -> &str {
+  fn as_str(&self) -> &str {
     match self {
       Self::Borrowed(s) => s,
       Self::Shared(s) => s,
     }
   }
+}
+impl From<&EffectLabel> for Arc<str> {
   #[inline]
-  pub(crate) fn to_arc(&self) -> Arc<str> {
-    match self {
-      Self::Borrowed(s) => Arc::from(*s),
-      Self::Shared(s) => Arc::clone(s),
+  fn from(label: &EffectLabel) -> Self {
+    match label {
+      EffectLabel::Borrowed(s) => Arc::from(*s),
+      EffectLabel::Shared(s) => Arc::clone(s),
     }
   }
 }
@@ -145,27 +147,26 @@ pub(crate) enum IdPath {
 impl PartialEq for IdPath {
   #[inline(always)]
   fn eq(&self, other: &Self) -> bool {
-    self.as_slice() == other.as_slice()
+    **self == **other
   }
 }
 impl Eq for IdPath {}
 impl Hash for IdPath {
   #[inline]
   fn hash<H: Hasher>(&self, state: &mut H) {
-    self.as_slice().hash(state);
+    (**self).hash(state);
   }
 }
-impl IdPath {
+impl From<u64> for IdPath {
   #[inline(always)]
-  pub(crate) const fn single(id: u64) -> Self {
+  fn from(id: u64) -> Self {
     Self::One(id)
   }
+}
+impl std::ops::Deref for IdPath {
+  type Target = [u64];
   #[inline(always)]
-  pub(crate) fn is_empty(&self) -> bool {
-    matches!(self, Self::Empty)
-  }
-  #[inline(always)]
-  pub(crate) fn as_slice(&self) -> &[u64] {
+  fn deref(&self) -> &[u64] {
     match self {
       Self::Empty => &[],
       Self::One(a) => std::slice::from_ref(a),
@@ -173,6 +174,8 @@ impl IdPath {
       Self::Many(s) => s,
     }
   }
+}
+impl IdPath {
   #[inline]
   pub(crate) fn push(&self, id: u64) -> Self {
     match self {
@@ -184,7 +187,7 @@ impl IdPath {
   }
   #[inline(always)]
   pub(crate) fn is_ancestor_of(&self, other: &Self) -> bool {
-    let (a, b) = (self.as_slice(), other.as_slice());
+    let (a, b): (&[u64], &[u64]) = (self, other);
     !a.is_empty() && a.len() <= b.len() && b[a.len() - 1] == a[a.len() - 1]
   }
 }
@@ -245,7 +248,6 @@ pub(crate) enum SingleOrMap<K, V, M = FastMap<K, V>> {
   Single(K, V),
   Map(M),
 }
-pub(crate) type SmallArcMap<K, V> = SingleOrMap<K, V, Arc<FastMap<K, V>>>;
 
 impl<K: Eq + Hash, V, M: MapStore<K, V>> SingleOrMap<K, V, M> {
   pub(crate) fn is_empty(&self) -> bool {
@@ -299,9 +301,6 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
       Self::Map(m) => OneOrManyIter::Many(m.values()),
     }
   }
-  pub(crate) fn clear_keep_cap(&mut self) {
-    if let Self::Map(m) = self { m.clear() } else { *self = Self::Empty }
-  }
   #[inline]
   pub(crate) fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<&mut V>
   where
@@ -350,14 +349,6 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
       _ => None,
     }
   }
-  #[inline]
-  pub(crate) fn drain_keys(&mut self, mut f: impl FnMut(K)) {
-    match std::mem::replace(self, Self::Empty) {
-      Self::Empty => {}
-      Self::Single(k, _) => f(k),
-      Self::Map(mut m) => (m.drain().for_each(|(k, _)| f(k)), *self = Self::Map(m)).0,
-    }
-  }
   pub(crate) fn retain_kv_mut(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) -> bool {
     let keep = match self {
       Self::Empty => return false,
@@ -366,16 +357,7 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
     };
     ((!keep).then(|| *self = Self::Empty), keep).1
   }
-  pub(crate) fn into_values(self) -> impl Iterator<Item = V> {
-    match self {
-      Self::Empty => OneOrManyIter::One(None),
-      Self::Single(_, v) => OneOrManyIter::One(Some(v)),
-      Self::Map(m) => OneOrManyIter::Many(m.into_values()),
-    }
-  }
 }
-
-pub(crate) type DirtyKeys<K> = SingleOrMap<K, ()>;
 
 #[derive(Clone)]
 pub(crate) struct RealmMap<V>(SingleOrMap<Arc<str>, SingleOrMap<RealmId, V>>);
@@ -395,20 +377,11 @@ impl<V> RealmMap<V> {
   pub(crate) fn get(&self, name: &str, realm: RealmId) -> Option<&V> {
     self.0.get(name)?.get(&realm)
   }
-  pub(crate) fn contains(&self, name: &str, realm: RealmId) -> bool {
-    self.0.get(name).and_then(|r| r.get(&realm)).is_some()
-  }
-  pub(crate) fn contains_name(&self, name: &str) -> bool {
-    self.0.get(name).is_some()
-  }
   pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
     self.0.values().flat_map(SingleOrMap::values)
   }
   pub(crate) fn get_mut(&mut self, name: &str, realm: RealmId) -> Option<&mut V> {
     self.0.get_mut(name)?.get_mut(&realm)
-  }
-  pub(crate) fn clear(&mut self) {
-    self.0 = SingleOrMap::Empty;
   }
   pub(crate) fn insert(&mut self, name: Arc<str>, realm: RealmId, value: V) -> Option<V> {
     self.0.with_entry_or_default(name, |sl| sl.insert(realm, value))
@@ -430,7 +403,38 @@ impl<V> RealmMap<V> {
   {
     self.0.with_entry_or_default(name, |sl| sl.with_entry_or_default(realm, f))
   }
-  pub(crate) fn into_values(self) -> impl Iterator<Item = V> {
-    self.0.into_values().flat_map(SingleOrMap::into_values)
+}
+type RealmInnerIter<V> = OneOrManyIter<V, std::collections::hash_map::IntoValues<RealmId, V>>;
+type RealmOuterIter<V> = OneOrManyIter<SingleOrMap<RealmId, V>, std::collections::hash_map::IntoValues<Arc<str>, SingleOrMap<RealmId, V>>>;
+pub(crate) struct RealmMapIntoIter<V> {
+  outer: RealmOuterIter<V>,
+  cur: Option<RealmInnerIter<V>>,
+}
+impl<V> Iterator for RealmMapIntoIter<V> {
+  type Item = V;
+  #[inline]
+  fn next(&mut self) -> Option<V> {
+    loop {
+      if let Some(v) = self.cur.as_mut().and_then(Iterator::next) {
+        return Some(v);
+      }
+      self.cur = Some(match self.outer.next()? {
+        SingleOrMap::Empty => OneOrManyIter::One(None),
+        SingleOrMap::Single(_, v) => OneOrManyIter::One(Some(v)),
+        SingleOrMap::Map(m) => OneOrManyIter::Many(m.into_values()),
+      });
+    }
+  }
+}
+impl<V> IntoIterator for RealmMap<V> {
+  type Item = V;
+  type IntoIter = RealmMapIntoIter<V>;
+  fn into_iter(self) -> Self::IntoIter {
+    let outer = match self.0 {
+      SingleOrMap::Empty => OneOrManyIter::One(None),
+      SingleOrMap::Single(_, v) => OneOrManyIter::One(Some(v)),
+      SingleOrMap::Map(m) => OneOrManyIter::Many(m.into_values()),
+    };
+    RealmMapIntoIter { outer, cur: None }
   }
 }

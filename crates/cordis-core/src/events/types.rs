@@ -1,4 +1,5 @@
 use super::{
+  async_dispatch::{PollStep, finish_agg},
   bus::EventBus,
   store::{HookEntry, HookSnap},
   wildcard::{WildcardKey, parse_wildcard_pattern},
@@ -8,7 +9,7 @@ use crate::{
   fiber::{Disposable, FiberState},
   reflect::RealmId,
   service::Service,
-  utils::{AbortSignal, AggregateError, CachePadded, CoreError, IdPath, PollStep, finish_agg, lock::lock},
+  utils::{AbortSignal, AggregateError, CachePadded, CoreError, IdPath, lock::lock},
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -264,7 +265,7 @@ impl Scope {
     Self(self.0.push(NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed)))
   }
   pub(super) fn hears(&self, target: &Self) -> bool {
-    let (a, b) = (self.0.as_slice(), target.0.as_slice());
+    let (a, b): (&[u64], &[u64]) = (&self.0, &target.0);
     a.is_empty() || (a.len() <= b.len() && b[a.len() - 1] == a[a.len() - 1])
   }
 }

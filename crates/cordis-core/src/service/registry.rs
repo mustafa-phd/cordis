@@ -5,12 +5,13 @@ use super::{
 };
 use crate::{
   context::{Context, LEASE_SHARDS},
-  fiber::{ChildCombinedMap, ChildCombinedTable, Disposable, Fiber, WeakFiber},
+  fiber::{Disposable, Fiber, WeakFiber},
   inspect::{ServiceInfo, ServiceKind, ServiceTarget},
-  reflect::RealmId,
+  reflect::{AdmResolution, RealmId},
   utils::{
-    AnyArc, CachePadded, CoreError, EffectLabel, FAST_HASH_K, FastMap, HASH_GOLDEN_RATIO, RealmMap, SingleOrMap, hash_seed, hash_str_const,
+    AnyArc, CachePadded, CoreError, EffectLabel, FAST_HASH_K, FastBuildHasher, FastMap, HASH_GOLDEN_RATIO, RealmMap, SingleOrMap, hash_str_const,
     lock::{lock, read, write},
+    wait_notify_until,
   },
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -19,6 +20,7 @@ use std::{
   borrow::Cow,
   cell::{Cell, RefCell},
   future::Future,
+  hash::BuildHasher,
   sync::{
     Arc, LazyLock, Mutex, OnceLock, RwLock, Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -29,7 +31,7 @@ use tokio::sync::Notify;
 pub(crate) const MAX_ALIAS_HOPS: usize = 8;
 
 #[derive(Clone, Copy)]
-pub(crate) struct CopyInlineVec<T: Copy, const N: usize> {
+pub(super) struct CopyInlineVec<T: Copy, const N: usize> {
   len: u8,
   buf: [T; N],
 }
@@ -67,7 +69,8 @@ impl<T: Copy + PartialEq, const N: usize> PartialEq for CopyInlineVec<T, N> {
 }
 impl<T: Copy + Eq, const N: usize> Eq for CopyInlineVec<T, N> {}
 
-pub(crate) type BindingChainIds = CopyInlineVec<u64, { MAX_ALIAS_HOPS + 1 }>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BindingChainIds(CopyInlineVec<u64, { MAX_ALIAS_HOPS + 1 }>);
 
 #[derive(Clone)]
 pub(crate) struct BindingChain {
@@ -80,22 +83,22 @@ impl BindingChain {
     Self { terminal, intermediates: [const { None }; MAX_ALIAS_HOPS], inter_len: 0 }
   }
   #[inline]
-  pub(crate) fn terminal(&self) -> &Arc<ServiceBinding> {
+  pub(super) fn terminal(&self) -> &Arc<ServiceBinding> {
     &self.terminal
   }
   #[inline]
-  pub(crate) fn iter(&self) -> impl Iterator<Item = &Arc<ServiceBinding>> {
+  pub(super) fn iter(&self) -> impl Iterator<Item = &Arc<ServiceBinding>> {
     self.intermediates[..self.inter_len as usize].iter().flatten().chain(std::iter::once(&self.terminal))
   }
-  pub(crate) fn remove_dependent(&self, fiber_id: u64) {
+  pub(super) fn remove_dependent_inner(&self, fiber_id: u64) {
     self.iter().for_each(|b| b.remove_dependent(fiber_id));
   }
-  pub(crate) fn ids(&self) -> BindingChainIds {
-    let mut out = BindingChainIds::new(0);
+  pub(super) fn ids_inner(&self) -> BindingChainIds {
+    let mut out = CopyInlineVec::new(0);
     for b in self.iter() {
       out.push(b.id);
     }
-    out
+    BindingChainIds(out)
   }
 }
 
@@ -160,34 +163,34 @@ pub(super) type SlotValue = (SlotData, Option<TypeId>, Option<ValueCheckFn>);
 pub(super) type ServiceDependents = (bool, SingleOrMap<u64, Fiber>);
 
 pub(crate) struct ServiceBinding {
-  pub(crate) id: u64,
-  pub(crate) name_hash: u64,
-  pub(crate) name: Arc<str>,
-  pub(crate) ctx: Context,
-  pub(crate) realm: RealmId,
+  pub(super) id: u64,
+  pub(super) name_hash: u64,
+  pub(super) name: Arc<str>,
+  pub(super) ctx: Context,
+  pub(super) realm: RealmId,
   pub(super) val: RwLock<SlotValue>,
   pub(super) base_ver: AtomicU64,
   pub(super) dependents: Mutex<ServiceDependents>,
   release_notify: Notify,
 }
 impl ServiceBinding {
-  pub(crate) fn try_add_dependent(&self, fiber: &Fiber, svcs: &ServiceRegistryInner) -> bool {
+  pub(super) fn try_add_dependent(&self, fiber: &Fiber, svcs: &ServiceRegistryInner) -> bool {
     let mut d = lock(&self.dependents);
     !d.0 && self.ctx.fiber().is_ready() && svcs.has_binding_id(&self.name, self.realm, self.id) && {
       d.1.get(&fiber.id()).is_none().then(|| d.1.insert(fiber.id(), fiber.clone()));
       true
     }
   }
-  pub(crate) fn remove_dependent(&self, fiber_id: u64) {
+  pub(super) fn remove_dependent(&self, fiber_id: u64) {
     let empty = {
       let mut d = lock(&self.dependents);
       d.1.remove(&fiber_id).is_some() && d.1.is_empty()
     };
     empty.then(|| self.release_notify.notify_waiters());
   }
-  pub(crate) async fn wait_dependents_empty(&self) {
+  pub(super) async fn wait_dependents_empty_inner(&self) {
     if !lock(&self.dependents).1.is_empty() {
-      self.ctx.inner.root.runtime.wait_until(&self.release_notify, || lock(&self.dependents).1.is_empty()).await;
+      wait_notify_until(&self.release_notify, || lock(&self.dependents).1.is_empty()).await;
     }
   }
 }
@@ -305,6 +308,8 @@ impl SvcTlsCache {
 }
 thread_local! { pub(super) static SVC_TLS_CACHE: SvcTlsCache = const { SvcTlsCache::empty() }; }
 
+type ChildCombinedMap = RwLock<FastMap<usize, Box<dyn Any + Send + Sync>>>;
+type ChildCombinedTable<S> = Box<[OnceLock<Arc<CachePadded<CombinedLease<S>>>>; LEASE_SHARDS]>;
 pub(super) type NamedCell = Arc<ArcSwapOption<SlotEntry>>;
 pub(super) type NamedShard = RealmMap<NamedCell>;
 pub(super) struct TypedEntry {
@@ -371,8 +376,36 @@ impl TypedEntry {
     }
     if !ctx.inner.is_root_fiber {
       let map = self.child_combined.get_or_init(|| Arc::new(RwLock::new(FastMap::default())));
-      if let Some(weak) = ctx.fiber().attach_child_combined::<S>(ctx, map, &self.value, shard) {
-        return Some((weak, true));
+      if let Ok(svc) = Arc::clone(&self.value).downcast::<S>() {
+        let arr: ChildCombinedTable<S> = Box::new(std::array::from_fn(|_| OnceLock::new()));
+        let first = arr[shard].get_or_init(|| Arc::new(CachePadded(CombinedLease { service: Arc::clone(&svc), use_site: ctx.clone() })));
+        let new_weak = Arc::downgrade(&(Arc::clone(first) as Arc<dyn Any + Send + Sync>));
+        let mut new_table: Option<Box<dyn Any + Send + Sync>> = Some(Box::new(arr));
+        let weak = ctx.fiber().attach_child_lease(ctx, || {
+          let mut mg = write(map);
+          if let Some(existing) = mg.get(&ctx_ptr).and_then(|t| t.downcast_ref::<ChildCombinedTable<S>>()) {
+            let a = existing[shard].get_or_init(|| Arc::new(CachePadded(CombinedLease { service: svc, use_site: ctx.clone() })));
+            (Some(Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>))), None)
+          } else if let Some(table) = new_table.take() {
+            mg.insert(ctx_ptr, table);
+            drop(mg);
+            let weak_map = Arc::downgrade(map);
+            let alive: Weak<dyn Any + Send + Sync> = weak_map.clone();
+            let cleanup: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+              if let Some(m) = weak_map.upgrade() {
+                let removed = write(&m).remove(&ctx_ptr);
+                drop(removed);
+              }
+            });
+            (Some(new_weak), Some((alive, cleanup)))
+          } else {
+            (None, None)
+          }
+        });
+        drop(new_table);
+        if let Some(w) = weak.flatten() {
+          return Some((w, true));
+        }
       }
     }
     self.lease_for::<S>(shard).map(|a| (Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>)), false))
@@ -385,12 +418,23 @@ pub(super) type OldTypedSlot = (Option<Arc<TypedShard>>, Option<Arc<TypedEntry>>
 pub(super) type RemovedTypedSlot = (Option<Arc<TypedEntry>>, Option<Arc<TypedEntry>>);
 static EMPTY_NAMED_SHARD: LazyLock<Arc<NamedShard>> = LazyLock::new(|| Arc::new(NamedShard::default()));
 static EMPTY_TYPED_SHARD: LazyLock<Arc<TypedShard>> = LazyLock::new(|| Arc::new(TypedShard::Empty));
-pub(crate) struct TlsCacheMeta {
-  pub(crate) adm_fiber_id: u64,
-  pub(crate) struct_ep: u64,
-  pub(crate) svc_ep: u64,
-  pub(crate) require_active: bool,
-  pub(crate) adm_ancestor: Option<WeakFiber>,
+pub(super) struct TlsCacheMeta {
+  pub(super) adm_fiber_id: u64,
+  pub(super) struct_ep: u64,
+  pub(super) svc_ep: u64,
+  pub(super) require_active: bool,
+  pub(super) adm_ancestor: Option<WeakFiber>,
+}
+impl TlsCacheMeta {
+  #[inline]
+  pub(super) fn from_admission(adm: &AdmResolution, fiber_id: u64, struct_ep: u64, svc_ep: u64) -> Self {
+    match adm {
+      AdmResolution::None(_) => Self { adm_fiber_id: fiber_id, struct_ep, svc_ep, require_active: false, adm_ancestor: None },
+      AdmResolution::SelfFiber(opt) => Self { adm_fiber_id: fiber_id, struct_ep, svc_ep, require_active: !*opt, adm_ancestor: None },
+      AdmResolution::Ancestor(f_adm, opt) => Self { adm_fiber_id: fiber_id, struct_ep, svc_ep, require_active: !*opt, adm_ancestor: Some(f_adm.downgrade()) },
+      AdmResolution::Denied => Self { adm_fiber_id: u64::MAX, struct_ep: 0, svc_ep: 0, require_active: false, adm_ancestor: None },
+    }
+  }
 }
 pub(super) type PreparedSlotLookup = (RealmId, TlsCacheMeta, Option<Fiber>);
 pub(super) struct SlotLookup<'a> {
@@ -445,7 +489,7 @@ impl ServiceRegistryInner {
 }
 impl Default for ServiceRegistryInner {
   fn default() -> Self {
-    let (id, seed, shard_locks) = (NEXT_REG_ID.fetch_add(1, Ordering::Relaxed), hash_seed(), std::array::from_fn(|_| CachePadded(Mutex::new(()))));
+    let (id, seed, shard_locks) = (NEXT_REG_ID.fetch_add(1, Ordering::Relaxed), FastBuildHasher::default().hash_one(HASH_GOLDEN_RATIO), std::array::from_fn(|_| CachePadded(Mutex::new(()))));
     let by_name = std::array::from_fn(|_| CachePadded(ArcSwap::new(Arc::clone(&EMPTY_NAMED_SHARD))));
     let by_type = std::array::from_fn(|_| CachePadded(TypedBucket { single: ArcSwapOption::empty(), map: ArcSwap::new(Arc::clone(&EMPTY_TYPED_SHARD)), ver: AtomicU64::new(0) }));
     let (watcher_count, watchers, contender_count, contenders) = (CachePadded(AtomicUsize::new(0)), RwLock::default(), AtomicUsize::new(0), Mutex::default());
@@ -649,10 +693,8 @@ impl Context {
       SlotSource::AsyncTransient(f) => SlotData::AsyncTransient(Arc::new(FactorySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
       SlotSource::AsyncScoped(f) => SlotData::AsyncScoped(Arc::new(FactorySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
     };
-    if !fiber.is_root()
-      && let Some((fctx, inject, provs)) = fiber.validate_provide_snapshot(&name, realm)?
-    {
-      self.inner.root.components.detect_cycle_for(fiber.id(), &fiber.name(), &fctx, &inject, &provs)?;
+    if !fiber.is_root() {
+      fiber.validate_provide(&name, realm)?;
     }
     let name_hash = hash_str_const(&name);
     let (si, binding) = (
@@ -702,11 +744,11 @@ impl Context {
     drop(old_slot);
     if let Some((owner_name, registered)) = conflict {
       if registered && !fiber.record_contender_key(&name, realm) {
-        inner.remove_contender(fiber.id(), &[(Arc::clone(&name), realm)]);
+        inner.remove_contender_inner(fiber.id(), &[(Arc::clone(&name), realm)]);
       }
       return Err(CoreError::AlreadyRegistered { service: name.as_ref().to_owned(), owner: owner_name });
     }
-    let rollback = || (_ = inner.unregister_binding(&binding, false), inner.wake_contenders(&binding.name, binding.realm)).0;
+    let rollback = || (_ = inner.unregister_binding_inner(&binding, false), inner.wake_contenders_inner(&binding.name, binding.realm)).0;
     if let Some((target, target_hash, target_realm)) = alias_info {
       let mut rev = write(&inner.reverse_aliases);
       rev.with_entry_or_default(Arc::clone(&target), target_realm, |m| m.insert(slot_entry.binding.id, slot_entry));
@@ -724,7 +766,7 @@ impl Context {
 }
 
 impl ServiceRegistryInner {
-  pub(crate) fn snapshot_services(&self) -> Vec<ServiceInfo> {
+  pub(super) fn snapshot_services_inner(&self) -> Vec<ServiceInfo> {
     let mut entries = Vec::new();
     for shard in &self.by_name {
       let map = shard.load();
@@ -771,7 +813,7 @@ impl ServiceRegistryInner {
     out.sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| a.realm.cmp(&b.realm)).then_with(|| a.provider_fiber_id.cmp(&b.provider_fiber_id)));
     out
   }
-  pub(crate) fn resolve_provider_fiber_id(&self, name: &str, realm: RealmId) -> Option<u64> {
+  pub(super) fn resolve_provider_fiber_id_inner(&self, name: &str, realm: RealmId) -> Option<u64> {
     let (mut cur_name, mut cur_hash, mut cur_realm) = (Cow::Borrowed(name), hash_str_const(name), realm);
     for _ in 0..=MAX_ALIAS_HOPS {
       let entry = self.by_name[self.shard_idx(cur_hash, cur_realm)].load().get(cur_name.as_ref(), cur_realm).and_then(|c| c.load_full())?;

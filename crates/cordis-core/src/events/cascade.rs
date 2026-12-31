@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
   context::Context,
-  utils::{CoreError, catch_async_res, catch_future_panic, catch_sync, hash_str_const, lock::lock},
+  utils::{CoreError, catch_async_res, catch_sync, hash_str_const, lock::lock},
 };
 use futures_util::{
   FutureExt,
@@ -153,7 +153,7 @@ impl<P: Send + Sync + 'static, O: Send + Sync + 'static, F: FnOnce() -> BoxFutur
   #[inline]
   fn run_layer(&self, idx: usize, make_next: impl FnOnce() -> AsyncNext<O>) -> Option<BoxFuture<'static, Result<O, CoreError>>> {
     if let Some(sc) = self.scope.as_ref()
-      && !scope_tag_matches(self.snap.cold.scopes[idx], sc.0.as_slice())
+      && !scope_tag_matches(self.snap.cold.scopes[idx], &sc.0)
     {
       return None;
     }
@@ -201,7 +201,7 @@ impl Context {
       let (payload, inner) = args.take().ok_or(())?;
       match fast {
         FastSlice::One(f) => {
-          if !EventBus::fast_entry_eligible(snap, &shard.dispose_epoch, snap.all_unscoped(), scope.0.as_slice(), snap.dispose_epoch(), 0, payload.as_ref()) {
+          if !EventBus::fast_entry_eligible(snap, &shard.dispose_epoch, snap.all_unscoped(), &scope.0, snap.dispose_epoch(), 0, payload.as_ref()) {
             args = Some((payload, inner));
             return Ok(None);
           }
@@ -221,7 +221,7 @@ impl Context {
           let first_idx = if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
             Some(0)
           } else {
-            let target_scope = scope.0.as_slice();
+            let target_scope: &[u64] = &scope.0;
             let snap_ep = snap.dispose_epoch();
             (0..slice.len()).find(|&i| EventBus::fast_entry_eligible(snap, &shard.dispose_epoch, all_unscoped, target_scope, snap_ep, i, payload.as_ref()))
           };
@@ -353,7 +353,7 @@ impl Context {
         },
         inner,
       );
-      let res = catch_future_panic(E::NAME, fut).await;
+      let res = catch_async_res(E::NAME, || fut).await;
       let rep = trace_st.and_then(|(st, _)| {
         let mut s = lock(&st);
         let reason = if s.4 || res.is_err() { SkipReason::PriorError } else { SkipReason::PropagationStopped };

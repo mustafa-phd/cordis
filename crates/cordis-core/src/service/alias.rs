@@ -22,13 +22,13 @@ use std::{
 };
 
 impl ServiceRegistryInner {
-  pub(crate) fn has_binding_id(&self, name: &str, realm: RealmId, id: u64) -> bool {
+  pub(super) fn has_binding_id(&self, name: &str, realm: RealmId, id: u64) -> bool {
     self.by_name[self.shard_idx(hash_str_const(name), realm)].load().get(name, realm).is_some_and(|c| c.load().as_deref().is_some_and(|e| e.binding.id == id))
   }
-  pub(crate) fn notify_service_change(&self, ctx: &Context, name: &str, realm: RealmId) {
+  pub(super) fn notify_service_change(&self, ctx: &Context, name: &str, realm: RealmId) {
     self.notify_service_change_with_deps(ctx, name, realm, None, Vec::new());
   }
-  pub(crate) fn remove_contender(&self, fid: u64, keys: &[(Arc<str>, RealmId)]) {
+  pub(super) fn remove_contender_inner(&self, fid: u64, keys: &[(Arc<str>, RealmId)]) {
     if self.contender_count.load(Ordering::Acquire) != 0 {
       let mut cs = lock(&self.contenders);
       keys.iter().for_each(|(n, r)| prune_realm_map(&mut cs, n, *r, Some(fid), Some(weak_alive)));
@@ -59,10 +59,10 @@ impl ServiceRegistryInner {
     self.notify_single_service_change(ctx, name, realm, ef, er);
     deps.iter().filter(|a| a.binding.ctx.fiber().is_ready()).for_each(|a| self.notify_single_service_change(&a.binding.ctx, &a.binding.name, a.binding.realm, None, Vec::new()));
   }
-  pub(crate) fn unregister_binding(&self, binding: &Arc<ServiceBinding>, notify: bool) -> (bool, bool) {
+  pub(super) fn unregister_binding_inner(&self, binding: &Arc<ServiceBinding>, notify: bool) -> (bool, bool) {
     self.unregister_binding_with_detach(binding, notify, None)
   }
-  pub(crate) fn wake_contenders(&self, name: &str, realm: RealmId) {
+  pub(super) fn wake_contenders_inner(&self, name: &str, realm: RealmId) {
     if self.contender_count.load(Ordering::Acquire) != 0 && self.by_name[self.shard_idx(hash_str_const(name), realm)].load().get(name, realm).is_none_or(|c| c.load().is_none()) {
       let fibers: Vec<Fiber> = {
         let mut cs = lock(&self.contenders);
@@ -70,7 +70,7 @@ impl ServiceRegistryInner {
         self.contender_count.store(cs.len(), Ordering::Release);
         rm.into_iter().flat_map(FastMap::into_values).filter_map(|w| w.upgrade()).collect()
       };
-      fibers.into_iter().for_each(|f| f.retry_contender());
+      fibers.into_iter().for_each(|f| f.wake_for_service(true));
     }
   }
   fn set_type_slot(&self, si: usize, tid: TypeId, realm: RealmId, entry: Arc<TypedEntry>) -> OldTypedSlot {
@@ -127,7 +127,7 @@ impl ServiceRegistryInner {
     };
     old.is_some()
   }
-  pub(crate) fn update_watchers(&self, fiber: &Fiber, ctx: &Context, old_inject: &Inject, new_inject: &Inject) {
+  pub(super) fn update_watchers_inner(&self, fiber: &Fiber, ctx: &Context, old_inject: &Inject, new_inject: &Inject) {
     if !old_inject.is_empty() || !new_inject.is_empty() {
       let (mut w, fid, weak) = (write(&self.watchers), fiber.id(), fiber.downgrade());
       old_inject.keys().filter(|n| !new_inject.contains(n)).for_each(|name| prune_realm_map(&mut w, name, ctx.realm_id(name), Some(fid), None));
@@ -254,12 +254,12 @@ impl ServiceRegistryInner {
         prune_realm_map(&mut w, name, realm, None, Some(weak_alive));
         self.watcher_count.store(w.len(), Ordering::Release);
       }
-      live.into_iter().for_each(|f| f.trigger_reevaluate());
+      live.into_iter().for_each(|f| f.wake_for_service(false));
     }
     _ = ctx.emit_with::<ServiceEvent>(|| ServiceChangePayload { name: name.to_owned(), realm });
-    extra_first.into_iter().chain(extra_rest).for_each(|f| f.trigger_reevaluate());
+    extra_first.into_iter().chain(extra_rest).for_each(|f| f.wake_for_service(false));
   }
-  pub(crate) fn unregister_binding_with_detach(&self, binding: &Arc<ServiceBinding>, notify: bool, detach: Option<(crate::utils::chain::Key, u64)>) -> (bool, bool) {
+  pub(super) fn unregister_binding_with_detach(&self, binding: &Arc<ServiceBinding>, notify: bool, detach: Option<(crate::utils::Key, u64)>) -> (bool, bool) {
     let removed = self.remove_from_table(binding);
     if removed
       && self.alias_count.load(Ordering::Acquire) != 0
@@ -284,7 +284,7 @@ impl ServiceRegistryInner {
     if notify {
       self.notify_service_change_with_deps(&binding.ctx, &binding.name, binding.realm, first_dep, rest_deps);
     } else {
-      first_dep.into_iter().chain(rest_deps).for_each(|f| f.trigger_reevaluate());
+      first_dep.into_iter().chain(rest_deps).for_each(|f| f.wake_for_service(false));
     }
     (true, had_deps)
   }
