@@ -30,11 +30,32 @@ enum FastFut<'a, In, Out, Pending> {
 type MutPending<P> = (Arc<HookSnap>, usize, BoxFuture<'static, Result<(P, EventControl), Box<CoreError>>>);
 type MutStepPoll<P> = Result<Result<(P, EventControl), CoreError>, Box<MutPending<P>>>;
 type FastMutAsyncPoll<P> = Result<Result<(P, bool), CoreError>, Box<MutPending<P>>>;
-type SeqPending<P> = (Arc<HookSnap>, usize, Option<Arc<P>>, BoxFuture<'static, Option<Box<str>>>, Option<Box<ErrList>>);
+struct SeqPending<P> {
+  snap: Arc<HookSnap>,
+  next_idx: usize,
+  payload: Option<Arc<P>>,
+  fut: BoxFuture<'static, Option<Box<str>>>,
+  errors: Option<Box<ErrList>>,
+}
 type ParFuts = FuturesUnordered<BoxFuture<'static, Option<Box<str>>>>;
-type ParPending<P> = (Arc<HookSnap>, usize, usize, Option<Arc<P>>, ParFuts, Option<Box<ErrList>>);
+struct ParPending<P> {
+  snap: Arc<HookSnap>,
+  next_idx: usize,
+  limit: usize,
+  payload: Option<Arc<P>>,
+  futs: ParFuts,
+  errors: Option<Box<ErrList>>,
+}
 type CollectFuts<O> = FuturesUnordered<BoxFuture<'static, (usize, Result<O, CoreError>)>>;
-type CollectPending<P, O> = (Arc<HookSnap>, usize, usize, Option<Arc<P>>, Vec<Option<O>>, CollectFuts<O>, Option<Box<ErrList>>);
+struct CollectPending<P, O> {
+  snap: Arc<HookSnap>,
+  next_idx: usize,
+  limit: usize,
+  payload: Option<Arc<P>>,
+  outputs: Vec<Option<O>>,
+  futs: CollectFuts<O>,
+  errors: Option<Box<ErrList>>,
+}
 type FastCollectPoll<P, O> = Result<Result<Vec<O>, AggregateError>, Box<CollectPending<P, O>>>;
 
 #[derive(Clone, Copy)]
@@ -270,7 +291,7 @@ impl EventBus {
           match f(Arc::clone(&payload), cx) {
             PollStep::Ready(None) => {}
             PollStep::Ready(Some(e)) => Self::push_err(&mut errors, e),
-            PollStep::Pending(fut) => return Err(Box::new((Arc::clone(snap), i + 1, Some(payload), fut, errors))),
+            PollStep::Pending(fut) => return Err(Box::new(SeqPending { snap: Arc::clone(snap), next_idx: i + 1, payload: Some(payload), fut, errors })),
           }
         }
       }
@@ -278,7 +299,7 @@ impl EventBus {
         match fast[last](payload, cx) {
           PollStep::Ready(None) => {}
           PollStep::Ready(Some(e)) => Self::push_err(&mut errors, e),
-          PollStep::Pending(fut) => return Err(Box::new((Arc::clone(snap), len, None, fut, errors))),
+          PollStep::Pending(fut) => return Err(Box::new(SeqPending { snap: Arc::clone(snap), next_idx: len, payload: None, fut, errors })),
         }
       }
     }
@@ -299,7 +320,7 @@ impl EventBus {
               return Some(match f(inp.take()?, cx) {
                 PollStep::Ready(None) => Ok(Ok(())),
                 PollStep::Ready(Some(e)) => Ok(Err(*Self::make_agg_err(E::NAME, vec![e.into_string()]))),
-                PollStep::Pending(fut) => Err(Box::new((Arc::clone(snap), 1, None, fut, None))),
+                PollStep::Pending(fut) => Err(Box::new(SeqPending { snap: Arc::clone(snap), next_idx: 1, payload: None, fut, errors: None })),
               });
             }
             FastSlice::Two([f0, f1]) => {
@@ -308,13 +329,13 @@ impl EventBus {
               match f0(Arc::clone(&p), cx) {
                 PollStep::Ready(None) => {}
                 PollStep::Ready(Some(e)) => Self::push_err(&mut errs, e),
-                PollStep::Pending(fut) => return Some(Err(Box::new((Arc::clone(snap), 1, Some(p), fut, errs)))),
+                PollStep::Pending(fut) => return Some(Err(Box::new(SeqPending { snap: Arc::clone(snap), next_idx: 1, payload: Some(p), fut, errors: errs }))),
               }
               if shard.dispose_epoch.load(Ordering::Relaxed) == snap.dispose_epoch() || Self::check_entry_alive_cold(&snap.entries, 1) {
                 match f1(p, cx) {
                   PollStep::Ready(None) => {}
                   PollStep::Ready(Some(e)) => Self::push_err(&mut errs, e),
-                  PollStep::Pending(fut) => return Some(Err(Box::new((Arc::clone(snap), 2, None, fut, errs)))),
+                  PollStep::Pending(fut) => return Some(Err(Box::new(SeqPending { snap: Arc::clone(snap), next_idx: 2, payload: None, fut, errors: errs }))),
                 }
               }
               return Some(Ok(finish_err_list(E::NAME, errs)));
@@ -325,17 +346,17 @@ impl EventBus {
         let fast_ctx = AsyncFastCtx { snap, shard_ep: &shard.dispose_epoch, scope: &ctx.inner.scope, start_idx: 0 };
         Some(Self::poll_fast_async_seq(cx, E::NAME, fast_ctx, fast.as_slice(), inp.take()?, None))
       },
-      |pm, cx| pm.3.as_mut().poll(cx),
+      |pm, cx| pm.fut.as_mut().poll(cx),
       |ctx, shard, pm, res, cx| {
         if let Some(e) = res {
-          Self::push_err(&mut pm.4, e);
+          Self::push_err(&mut pm.errors, e);
         }
-        match (pm.2.take(), pm.0.fast.as_ref().and_then(|a| a.downcast_ref::<FastAsync<E::Payload>>())) {
+        match (pm.payload.take(), pm.snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastAsync<E::Payload>>())) {
           (Some(p), Some(fast)) => {
-            let fast_ctx = AsyncFastCtx { snap: &pm.0, shard_ep: &shard.dispose_epoch, scope: &ctx.inner.scope, start_idx: pm.1 };
-            Self::poll_fast_async_seq(cx, E::NAME, fast_ctx, fast.as_slice(), p, pm.4.take())
+            let fast_ctx = AsyncFastCtx { snap: &pm.snap, shard_ep: &shard.dispose_epoch, scope: &ctx.inner.scope, start_idx: pm.next_idx };
+            Self::poll_fast_async_seq(cx, E::NAME, fast_ctx, fast.as_slice(), p, pm.errors.take())
           }
-          _ => Ok(finish_err_list(E::NAME, pm.4.take())),
+          _ => Ok(finish_err_list(E::NAME, pm.errors.take())),
         }
       },
       |ctx, p| ctx.inner.root.events.emit_async_slow::<E>(ctx, p, 1),
@@ -357,7 +378,7 @@ impl EventBus {
             Poll::Ready(Some(Some(e))) => Self::push_err(&mut errors, e),
             Poll::Ready(Some(None)) => {}
             Poll::Ready(None) => break,
-            Poll::Pending => return Err(Box::new((Arc::clone(snap), i, limit, payload, futs.unwrap_or_default(), errors))),
+            Poll::Pending => return Err(Box::new(ParPending { snap: Arc::clone(snap), next_idx: i, limit, payload, futs: futs.unwrap_or_default(), errors })),
           }
         }
       }
@@ -378,7 +399,7 @@ impl EventBus {
           Poll::Ready(Some(Some(e))) => Self::push_err(&mut errors, e),
           Poll::Ready(Some(None)) => {}
           Poll::Ready(None) => break,
-          Poll::Pending => return Err(Box::new((Arc::clone(snap), len, limit, None, fu, errors))),
+          Poll::Pending => return Err(Box::new(ParPending { snap: Arc::clone(snap), next_idx: len, limit, payload: None, futs: fu, errors })),
         }
       }
     }
@@ -397,18 +418,18 @@ impl EventBus {
         let fast_ctx = AsyncFastCtx { snap, shard_ep: &shard.dispose_epoch, scope: &ctx.inner.scope, start_idx: 0 };
         Some(Self::poll_fast_async_par(cx, E::NAME, fast_ctx, fast.as_slice(), limit, inp.take(), None, None))
       },
-      |pm, cx| pm.4.poll_next_unpin(cx),
+      |pm, cx| pm.futs.poll_next_unpin(cx),
       |ctx, shard, pm, step, cx| {
         if let Some(Some(e)) = step {
-          Self::push_err(&mut pm.5, e);
+          Self::push_err(&mut pm.errors, e);
         }
-        let futs = std::mem::take(&mut pm.4);
-        match pm.0.fast.as_ref().and_then(|a| a.downcast_ref::<FastAsync<E::Payload>>()) {
+        let futs = std::mem::take(&mut pm.futs);
+        match pm.snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastAsync<E::Payload>>()) {
           Some(fast) => {
-            let fast_ctx = AsyncFastCtx { snap: &pm.0, shard_ep: &shard.dispose_epoch, scope: &ctx.inner.scope, start_idx: pm.1 };
-            Self::poll_fast_async_par(cx, E::NAME, fast_ctx, fast.as_slice(), pm.2, pm.3.take(), Some(futs), pm.5.take())
+            let fast_ctx = AsyncFastCtx { snap: &pm.snap, shard_ep: &shard.dispose_epoch, scope: &ctx.inner.scope, start_idx: pm.next_idx };
+            Self::poll_fast_async_par(cx, E::NAME, fast_ctx, fast.as_slice(), pm.limit, pm.payload.take(), Some(futs), pm.errors.take())
           }
-          None => Ok(finish_err_list(E::NAME, pm.5.take())),
+          None => Ok(finish_err_list(E::NAME, pm.errors.take())),
         }
       },
       move |ctx, p| ctx.inner.root.events.emit_async_slow::<E>(ctx, p, limit),
@@ -434,7 +455,7 @@ impl EventBus {
             Poll::Ready(Some((slot, Ok(v)))) => outputs[slot] = Some(v),
             Poll::Ready(Some((_, Err(e)))) => Self::push_err(&mut errors, e),
             Poll::Ready(None) => break,
-            Poll::Pending => return Err(Box::new((Arc::clone(snap), i, limit, payload, outputs, futs.unwrap_or_default(), errors))),
+            Poll::Pending => return Err(Box::new(CollectPending { snap: Arc::clone(snap), next_idx: i, limit, payload, outputs, futs: futs.unwrap_or_default(), errors })),
           }
         }
       }
@@ -473,7 +494,7 @@ impl EventBus {
           Poll::Ready(Some((slot, Ok(v)))) => outputs[slot] = Some(v),
           Poll::Ready(Some((_, Err(e)))) => Self::push_err(&mut errors, e),
           Poll::Ready(None) => break,
-          Poll::Pending => return Err(Box::new((Arc::clone(snap), len, limit, None, outputs, fu, errors))),
+          Poll::Pending => return Err(Box::new(CollectPending { snap: Arc::clone(snap), next_idx: len, limit, payload: None, outputs, futs: fu, errors })),
         }
       }
     }
@@ -526,20 +547,20 @@ impl EventBus {
           Some(Self::poll_fast_collect::<E>(cx, fast_ctx, fast, limit, inp.take(), Vec::with_capacity(snap.entries.len()), None, None))
         }
       },
-      |pm, cx| pm.5.poll_next_unpin(cx),
+      |pm, cx| pm.futs.poll_next_unpin(cx),
       |ctx, shard, pm, step, cx| {
         match step {
-          Some((slot, Ok(v))) => pm.4[slot] = Some(v),
-          Some((_, Err(e))) => Self::push_err(&mut pm.6, e),
+          Some((slot, Ok(v))) => pm.outputs[slot] = Some(v),
+          Some((_, Err(e))) => Self::push_err(&mut pm.errors, e),
           None => {}
         }
-        let (outputs, futs) = (std::mem::take(&mut pm.4), std::mem::take(&mut pm.5));
-        match collect_fast::<E>(&pm.0) {
+        let (outputs, futs) = (std::mem::take(&mut pm.outputs), std::mem::take(&mut pm.futs));
+        match collect_fast::<E>(&pm.snap) {
           Some(fast) => {
-            let fast_ctx = AsyncFastCtx { snap: &pm.0, shard_ep: &shard.dispose_epoch, scope: &ctx.inner.scope, start_idx: pm.1 };
-            Self::poll_fast_collect::<E>(cx, fast_ctx, fast, pm.2, pm.3.take(), outputs, Some(futs), pm.6.take())
+            let fast_ctx = AsyncFastCtx { snap: &pm.snap, shard_ep: &shard.dispose_epoch, scope: &ctx.inner.scope, start_idx: pm.next_idx };
+            Self::poll_fast_collect::<E>(cx, fast_ctx, fast, pm.limit, pm.payload.take(), outputs, Some(futs), pm.errors.take())
           }
-          None => Ok(finish_err_list(E::NAME, pm.6.take()).map(|()| outputs.into_iter().flatten().collect())),
+          None => Ok(finish_err_list(E::NAME, pm.errors.take()).map(|()| outputs.into_iter().flatten().collect())),
         }
       },
       move |ctx, p| ctx.inner.root.events.parallel_collect_slow::<E>(ctx, p, limit),

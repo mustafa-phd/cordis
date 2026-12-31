@@ -1,7 +1,7 @@
 use crate::{
   context::Context,
-  fiber::{Fiber, WeakFiber},
-  service::Service,
+  fiber::Fiber,
+  service::{Service, TlsCacheMeta},
   utils::{AnyArc, CoreError},
 };
 use serde::{Deserialize, Serialize};
@@ -156,12 +156,12 @@ impl AdmResolution {
       Self::Ancestor(f, o) => Some((Some(f), *o)),
     }
   }
-  pub(super) fn tls_cache_meta(&self, fiber_id: u64, struct_ep: u64, svc_ep: u64) -> (u64, u64, u64, bool, Option<WeakFiber>) {
+  pub(super) fn tls_cache_meta(&self, fiber_id: u64, struct_ep: u64, svc_ep: u64) -> TlsCacheMeta {
     match self {
-      Self::None(_) => (fiber_id, struct_ep, svc_ep, false, None),
-      Self::SelfFiber(opt) => (fiber_id, struct_ep, svc_ep, !*opt, None),
-      Self::Ancestor(f_adm, opt) => (fiber_id, struct_ep, svc_ep, !*opt, Some(f_adm.downgrade())),
-      Self::Denied => (u64::MAX, 0, 0, false, None),
+      Self::None(_) => TlsCacheMeta { adm_fiber_id: fiber_id, struct_ep, svc_ep, require_active: false, adm_ancestor: None },
+      Self::SelfFiber(opt) => TlsCacheMeta { adm_fiber_id: fiber_id, struct_ep, svc_ep, require_active: !*opt, adm_ancestor: None },
+      Self::Ancestor(f_adm, opt) => TlsCacheMeta { adm_fiber_id: fiber_id, struct_ep, svc_ep, require_active: !*opt, adm_ancestor: Some(f_adm.downgrade()) },
+      Self::Denied => TlsCacheMeta { adm_fiber_id: u64::MAX, struct_ep: 0, svc_ep: 0, require_active: false, adm_ancestor: None },
     }
   }
 }

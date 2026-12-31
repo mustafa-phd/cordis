@@ -334,12 +334,12 @@ pub(super) struct MergedSyncFast<P> {
   pub(super) all_unscoped: bool,
 }
 pub(super) struct WildSnapCache {
-  pub(super) sync_ep: u64,
+  sync_ep: u64,
   pub(super) sync_entries: Option<Arc<[Arc<HookEntry>]>>,
   sync_seen: AtomicBool,
-  pub(super) sync_fast: OnceLock<AnyBox>,
-  pub(super) all_ep: u64,
-  pub(super) all_entries: Option<Arc<[Arc<HookEntry>]>>,
+  sync_fast: OnceLock<AnyBox>,
+  all_ep: u64,
+  all_entries: Option<Arc<[Arc<HookEntry>]>>,
 }
 impl WildSnapCache {
   #[inline]
@@ -370,7 +370,7 @@ impl WildSnapCache {
   }
 }
 
-pub(super) struct SnapLeaseTable<T: Send + Sync + 'static>([OnceLock<Arc<PaddedLease<T>>>; LEASE_SHARDS]);
+struct SnapLeaseTable<T: Send + Sync + 'static>([OnceLock<Arc<PaddedLease<T>>>; LEASE_SHARDS]);
 impl<T: Send + Sync + 'static> SnapLeaseTable<T> {
   fn new() -> Self {
     Self(std::array::from_fn(|_| OnceLock::new()))

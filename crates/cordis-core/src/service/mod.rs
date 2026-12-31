@@ -1,4 +1,5 @@
 mod alias;
+mod bucket;
 mod decorator;
 mod init;
 mod multi;
@@ -6,7 +7,7 @@ mod registry;
 mod resolve;
 
 pub(crate) use init::ScopeStore;
-pub(crate) use registry::{BindingChain, BindingChainIds, ServiceBinding, ServiceRegistryInner};
+pub(crate) use registry::{BindingChain, BindingChainIds, ServiceBinding, ServiceRegistryInner, TlsCacheMeta};
 
 use crate::{
   context::{Context, PaddedLease},

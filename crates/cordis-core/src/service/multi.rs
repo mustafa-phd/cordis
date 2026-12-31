@@ -1,15 +1,19 @@
-use super::{NEXT_BINDING_ID, Scoped, Service, ValueCheckFn, registry::provider_visible_to, typed_check};
+use super::{
+  NEXT_BINDING_ID, Scoped, Service, ValueCheckFn,
+  bucket::{RealmBucket, RealmBucketRegistry, SortedRealmEntry},
+  registry::provider_visible_to,
+  typed_check,
+};
 use crate::{
   context::Context,
   fiber::{Disposable, Fiber},
   reflect::RealmId,
-  utils::{AnyArc, CoreError, RealmMap, lock::lock},
+  utils::{AnyArc, CoreError, RealmMap},
 };
-use arc_swap::ArcSwap;
 use std::{
   any::Any,
   sync::{
-    Arc, LazyLock, Mutex, OnceLock,
+    Arc, LazyLock, OnceLock,
     atomic::{AtomicBool, Ordering},
   },
 };
@@ -23,6 +27,16 @@ struct MultiEntry {
   value: AnyArc,
   check: Option<ValueCheckFn>,
 }
+impl SortedRealmEntry for MultiEntry {
+  #[inline(always)]
+  fn id(&self) -> u64 {
+    self.id
+  }
+  #[inline(always)]
+  fn priority(&self) -> i32 {
+    self.priority
+  }
+}
 impl MultiEntry {
   #[inline(always)]
   fn visible_to(&self, ctx: &Context) -> bool {
@@ -34,6 +48,13 @@ struct MultiBucket {
   entries: Arc<[MultiEntry]>,
   all_fast: bool,
   typed_fast: OnceLock<Box<dyn Any + Send + Sync>>,
+}
+impl RealmBucket for MultiBucket {
+  type Entry = MultiEntry;
+  #[inline(always)]
+  fn entries(&self) -> &[MultiEntry] {
+    &self.entries
+  }
 }
 impl MultiBucket {
   fn new(entries: Vec<MultiEntry>) -> Arc<Self> {
@@ -56,48 +77,23 @@ impl MultiBucket {
 static EMPTY_MULTI_MAP: LazyLock<Arc<RealmMap<Arc<MultiBucket>>>> = LazyLock::new(|| Arc::new(RealmMap::default()));
 
 pub(super) struct MultiRegistry {
-  write_lock: Mutex<()>,
-  buckets: ArcSwap<RealmMap<Arc<MultiBucket>>>,
+  inner: RealmBucketRegistry<MultiBucket>,
 }
 impl Default for MultiRegistry {
   fn default() -> Self {
-    Self { write_lock: Mutex::new(()), buckets: ArcSwap::new(Arc::clone(&EMPTY_MULTI_MAP)) }
+    Self { inner: RealmBucketRegistry::new(Arc::clone(&EMPTY_MULTI_MAP)) }
   }
 }
 impl MultiRegistry {
   fn insert(&self, name: Arc<str>, realm: RealmId, entry: MultiEntry) {
-    let old = {
-      let _lk = lock(&self.write_lock);
-      let mut next = (**self.buckets.load()).clone();
-      let mut list = next.get(&name, realm).map_or_else(Vec::new, |b| b.entries.to_vec());
-      let pos = list.partition_point(|e| (e.priority, e.id) <= (entry.priority, entry.id));
-      list.insert(pos, entry);
-      next.insert(name, realm, MultiBucket::new(list));
-      self.buckets.swap(Arc::new(next))
-    };
-    drop(old);
+    self.inner.insert_with(name, realm, entry, MultiBucket::new);
   }
   fn remove(&self, name: &str, realm: RealmId, id: u64) {
-    let old = {
-      let _lk = lock(&self.write_lock);
-      let cur = self.buckets.load();
-      let Some(bucket) = cur.get(name, realm) else { return };
-      let Some(pos) = bucket.entries.iter().position(|e| e.id == id) else { return };
-      let mut next = (**cur).clone();
-      if bucket.entries.len() == 1 {
-        next.remove(name, realm);
-      } else {
-        let mut list = bucket.entries.to_vec();
-        list.remove(pos);
-        next.insert(Arc::from(name), realm, MultiBucket::new(list));
-      }
-      self.buckets.swap(Arc::new(next))
-    };
-    drop(old);
+    _ = self.inner.remove_with(name, realm, id, MultiBucket::new);
   }
   #[inline(always)]
   fn get_bucket(&self, name: &str, realm: RealmId) -> Option<Arc<MultiBucket>> {
-    self.buckets.load().get(name, realm).cloned()
+    self.inner.get_bucket(name, realm)
   }
 }
 

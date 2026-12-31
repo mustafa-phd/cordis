@@ -839,7 +839,7 @@ async fn concurrent_replace_provide_dispose_and_cycle_detection_no_deadlock() {
 
 #[test]
 fn context_size_equals_arc_size() {
-  assert_eq!(std::mem::size_of::<Context>(), std::mem::size_of::<Arc<()>>());
+  assert_eq!(size_of::<Context>(), size_of::<Arc<()>>());
 }
 
 #[tokio::test]
