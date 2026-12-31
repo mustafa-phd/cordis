@@ -79,7 +79,7 @@ fn make_sample_dotenv() -> String {
 }
 
 #[test]
-#[ignore]
+#[ignore = "manual performance benchmark; run explicitly with --ignored --nocapture"]
 fn run_perf_benchmarks() {
   // 1. CLI command lookup (hits + aliases + misses)
   let lookup_names = ["run", "start", "dev", "build", "check", "validate", "config", "doctor", "completions", "completion", "sign-wasm", "verify-wasm", "nonexistent", "xyz"];
@@ -285,7 +285,7 @@ fn run_perf_benchmarks() {
 
 #[cfg(all(feature = "hmr", feature = "template"))]
 #[test]
-#[ignore]
+#[ignore = "manual HMR performance benchmark; run explicitly with --ignored --nocapture"]
 fn run_hmr_perf_benchmarks() {
   use std::path::PathBuf;
   use std::sync::Arc;
@@ -430,7 +430,7 @@ fn run_hmr_perf_benchmarks() {
 
 #[cfg(feature = "hmr")]
 #[test]
-#[ignore]
+#[ignore = "manual HMR SSE performance benchmark; run explicitly with --ignored --nocapture"]
 fn run_hmr_sse_perf_benchmark() {
   use cordis_cli::{HmrEventEnvelope, HmrHttpControl, ReloadError, ReloadErrorPhase, ReloadEvent};
 

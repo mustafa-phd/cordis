@@ -1354,7 +1354,7 @@ crate::common::mt_test!(fs_bridge_remove_and_rename_preserve_leaf_symlinks_and_f
   let dangling = sub.join("dangling_link");
   symlink(sub.join("nonexistent_target"), &dangling).unwrap();
   rm("dangling_link", true).await.unwrap();
-  assert!(std::fs::symlink_metadata(&dangling).is_err());
+  assert_eq!(std::fs::symlink_metadata(&dangling).unwrap_err().kind(), std::io::ErrorKind::NotFound);
   let outside_secret = outside.join("secret.txt");
   wr(&outside_secret, b"secret");
   symlink(&outside, sub.join("escape_dir")).unwrap();
@@ -1977,7 +1977,7 @@ async fn template_hmr_single_file_o1_reload_and_compile_error_overlay() {
     ReloadEvent::Failed { path, error } => assert!(path.contains("index.cordis") && error.phase == ReloadErrorPhase::Compile && !error.message.is_empty()),
     other => panic!("expected Failed, got: {other:?}"),
   }
-  assert!(h.rx.try_recv().is_err());
+  assert!(matches!(h.rx.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
   wr(&index, "<h1>Recovered v3</h1>");
   let _ = next_hmr_event(&mut h.rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
   let r3 = h.get("/").await;
@@ -2943,7 +2943,8 @@ async fn watch_dir_async_failure_leaves_no_stale_state_and_allows_retry() {
   let _mount2 = fs2.mount("file:", Arc::clone(&provider2) as Arc<dyn FsProvider>).unwrap();
   let hmr2 = WasmHmr::with_defaults(Context::new(), test_loader());
 
-  assert!(hmr2.watch_dir_async(&fs2, url.clone()).await.is_err());
+  let Err(watch_err) = hmr2.watch_dir_async(&fs2, url.clone()).await else { panic!("expected simulated startup failure") };
+  assert!(watch_err.to_string().contains("simulated startup failure"), "unexpected watch_dir_async error: {watch_err}");
   assert!(hmr2.active_watchers().is_empty());
 
   let registry = TemplateServiceRegistry::new();
@@ -3184,3 +3185,61 @@ fn hmr_encode_sse_matches_exact_json_wire_format_for_all_variants() {
     assert_eq!(parsed, expected, "SSE payload wire mismatch for {}", env.event.event_type());
   }
 }
+
+#[cfg(all(unix, feature = "hmr", feature = "template"))]
+crate::common::mt_test!(hmr_template_watcher_recovers_symlinked_and_later_created_roots, async {
+  use std::os::unix::fs::symlink;
+
+  async fn wait_template_reload(rx: &mut tokio::sync::broadcast::Receiver<cordis_cli::HmrEventEnvelope>) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), async {
+      while let Ok(env) = rx.recv().await {
+        if let ReloadEvent::FullReload { reason } = env.event
+          && reason.contains("template")
+        {
+          return true;
+        }
+      }
+      false
+    })
+    .await
+    .unwrap_or(false)
+  }
+
+  // 1. Symlinked template root: cache bound through a symlinked directory reloads templates cleanly.
+  let dir = TestProject::new("hmr-symlink-late-root");
+  let real_tpls = dir.create_dir("real_tpls");
+  let link_tpls = dir.join("tpl_link");
+  symlink(&real_tpls, &link_tpls).unwrap();
+  let page = real_tpls.join("page.cordis");
+  wr(&page, "<p>v1</p>");
+
+  let (ctx, loader, (fs, _m)) = (Context::new(), crate::common::allow_unsigned_wasm_loader(), dir.local_fs());
+  let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(20), ..Default::default() });
+  let mut rx = hmr.subscribe();
+  let reg = cordis_cli::TemplateServiceRegistry::new();
+  hmr.bind_template_registry(&reg);
+
+  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+  let _reg_id = reg.register_with_root(Arc::clone(&svc), Some(link_tpls.clone()));
+  let _watcher = hmr.watch_dir_async(&fs, dir.url()).await.unwrap();
+
+  // Modify template under real target and verify cache picks up v2 via the symlinked root.
+  wr(&page, "<p>v2</p>");
+  assert!(wait_template_reload(&mut rx).await, "expected HMR template reload event for symlinked root");
+  assert_eq!(svc.render("page.cordis", &HashMap::new()).unwrap().html, "<p>v2</p>");
+
+  // 2. Later-created root: register service before its root directory exists, then create the dir and write a template.
+  let late_root = dir.join("late_tpls");
+  let late_svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+  let _late_id = reg.register_with_root(Arc::clone(&late_svc), Some(late_root.clone()));
+
+  std::fs::create_dir_all(&late_root).unwrap();
+  let late_page = late_root.join("hello.cordis");
+  wr(&late_page, "<p>late-v1</p>");
+  let _late_watcher = hmr.watch_dir_async(&fs, Url::from_directory_path(&late_root).unwrap()).await.unwrap();
+  wr(&late_page, "<p>late-v2</p>");
+  assert!(wait_template_reload(&mut rx).await, "expected HMR template reload event for later-created root");
+  assert_eq!(late_svc.render("hello.cordis", &HashMap::new()).unwrap().html, "<p>late-v2</p>");
+
+  hmr.dispose();
+});

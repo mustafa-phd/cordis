@@ -279,11 +279,12 @@ pub async fn run_supervised_worker(socket_path: &Path) -> Result<i32, IpcError> 
     1
   } else {
     let (mut rd, mut wr) = stream.into_split();
-    let mut heartbeat = bs.config.daemon.heartbeat_interval_ms.filter(|&ms| ms > 0).or_else(|| bs.config.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(|ms| (ms / 3).max(1))).map(|ms| {
+    let mut heartbeat = bs.config.daemon.heartbeat_interval_ms.filter(|&ms| ms > 0).or_else(|| bs.config.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(|ms| (ms / 3).max(1))).and_then(|ms| {
       let period = Duration::from_millis(ms);
-      let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+      let start = tokio::time::Instant::now().checked_add(period)?;
+      let mut iv = tokio::time::interval_at(start, period);
       iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-      iv
+      Some(iv)
     });
     loop {
       let mut read_fut = std::pin::pin!(read_frame(&mut rd, DEFAULT_MAX_FRAME_SIZE));
@@ -333,7 +334,11 @@ impl<T: Eq + Hash> WatchDebouncer<T> {
   }
   fn bump_deadline(&mut self, now: Instant) {
     let first = *self.first_event_at.get_or_insert(now);
-    self.deadline = Some((now + self.window).min(first + self.max_wait));
+    self.deadline = match (now.checked_add(self.window), first.checked_add(self.max_wait)) {
+      (Some(a), Some(b)) => Some(a.min(b)),
+      (Some(a), None) | (None, Some(a)) => Some(a),
+      (None, None) => None,
+    };
   }
   pub fn push(&mut self, item: T, now: Instant) {
     if self.pending.len() < self.max_pending {

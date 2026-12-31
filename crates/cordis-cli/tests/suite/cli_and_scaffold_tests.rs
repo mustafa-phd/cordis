@@ -2064,3 +2064,48 @@ fn security_boundary_helpers_external_subcommands_wasi_dirs_and_ipc_socket() {
     });
   }
 }
+
+#[test]
+fn nested_subcommand_scoped_options_help_and_completions() {
+  // Options belonging to one subcommand are rejected on sibling subcommands.
+  assert_err_contains(parse(&["key", "inspect", "k.sk", "--out", "k.pk"]), "not valid for `cordis key inspect`");
+  assert_err_contains(parse(&["key", "inspect", "k.sk", "--new-password-stdin"]), "only valid with `cordis key passwd`");
+  assert_err_contains(parse(&["key", "public-key", "k.sk", "--new-password-stdin"]), "only valid with `cordis key passwd`");
+  assert_err_contains(parse(&["trust", "inspect", "bundle.ctb", "--key-id", "k1"]), "only valid with `cordis trust revoke`");
+  assert_err_contains(parse(&["trust", "init", "bundle.ctb", "--new-root-key", "new.sk"]), "only valid with `cordis trust rotate`");
+  assert_err_contains(parse(&["manifest", "validate", "cordis-plugin.toml", "--out", "out.bin"]), "only valid with `cordis manifest compile`");
+
+  // Subcommand-scoped help lists only relevant options for each nested subcommand.
+  let rotate_help = show_command_help("trust rotate").expect("trust rotate help");
+  assert!(
+    rotate_help.contains("--new-root-key") && rotate_help.contains("--root-key") && !rotate_help.contains("--key-id") && !rotate_help.contains("--update"),
+    "unexpected trust rotate help:\n{rotate_help}"
+  );
+  let inspect_help = show_command_help("key inspect").expect("key inspect help");
+  assert!(inspect_help.contains("--password-stdin") && !inspect_help.contains("--new-password-stdin") && !inspect_help.contains("--out"), "unexpected key inspect help:\n{inspect_help}");
+  let validate_help = show_command_help("manifest validate").expect("manifest validate help");
+  assert!(validate_help.contains("--json") && !validate_help.contains("--out"), "unexpected manifest validate help:\n{validate_help}");
+
+  // `--help` after a nested subcommand renders the subcommand-specific help.
+  let CliAction::Output(out) = parse(&["trust", "rotate", "--help"]).unwrap() else { panic!("expected Output") };
+  assert_eq!(out, rotate_help);
+
+  // All 4 shell completions include nested subcommand option definitions.
+  for (sh, needles) in [
+    (Shell::Bash, &["rotate) ", "passwd) ", "compile) ", "--new-password-stdin", "--new-root-key"][..]),
+    (Shell::Zsh, &["rotate)", "passwd)", "compile)", "--new-password-stdin", "--new-root-key"][..]),
+    (Shell::Fish, &["__fish_seen_subcommand_from trust", "__fish_seen_subcommand_from rotate", "-l new-password-stdin", "-l new-root-key"][..]),
+    (Shell::PowerShell, &["'trust rotate'", "'key passwd'", "'manifest compile'", "--new-password-stdin", "--new-root-key"][..]),
+  ] {
+    let comp = generate_completions(sh);
+    for needle in needles {
+      assert!(comp.contains(needle), "completions for {sh:?} missing `{needle}`");
+    }
+  }
+}
+
+#[test]
+fn stdin_collision_guards_reject_ambiguous_stdin_flags() {
+  assert_err_contains(parse(&["key", "passwd", "k.sk", "--password-stdin", "--new-password-stdin"]), "cannot use `--password-stdin` and `--new-password-stdin` together");
+  assert_err_contains(parse(&["key", "inspect", "-", "--password-stdin"]), "stdin");
+}

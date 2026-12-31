@@ -362,14 +362,7 @@ impl cordis_template::TemplateSlotResolver for SsrBridgeSlotResolver {
   }
   fn resolve_slot(&self, slot_name: &str, props: &[u8]) -> cordis_template::SlotFuture {
     let (br, name, props) = (self.0.clone(), slot_name.to_owned(), props.to_vec());
-    Box::pin(async move {
-      let had_provider = br.has_slot_provider(&name);
-      match br.render_slot(&name, &props).await {
-        Some(html) => Ok(Some(html)),
-        None if had_provider => Err(cordis_template::TemplateError::Render(format!("WASM slot provider `{name}` failed to render"))),
-        None => Ok(None),
-      }
-    })
+    Box::pin(async move { br.try_render_slot(&name, &props).await.map_err(|e| cordis_template::TemplateError::Render(format!("WASM slot provider `{name}` failed: {e}"))) })
   }
 }
 #[cfg(feature = "ssr")]

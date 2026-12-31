@@ -3739,33 +3739,63 @@ async fn template_config_zero_render_timeout_maps_to_none_and_slot_resolver_prop
   let cfg_pos = parse_template_config_value(&cfg_val!({ "render_options": { "render_timeout_ms": 250 } })).unwrap();
   assert_eq!(cfg_pos.render_options.render_timeout, Some(Duration::from_millis(250)));
 
-  // 2. SsrBridgeSlotResolver in NativeRuntime propagates failing WASM slot provider as Err (not Ok(None)).
+  // 2. SsrBridgeSlotResolver in NativeRuntime distinguishes unloaded/reloading providers (Ok(None) fallback)
+  //    from failing/trapping WASM slot providers (Err propagated under ErrorMode::Strict).
+  let trapping_reg = encode_postcard(&RegisterSlotProviderRequest { slot_name: "trapping_slot".into(), priority: 0, source: SlotProviderSource::Event("render_trap".into()) }).unwrap();
+  let trapping_wasm = build_guest_component_wasm(
+    HostImports::CALL_ONLY,
+    1,
+    2048,
+    &format!(
+      concat!(
+        r#"(data (i32.const 512) "ssr") (data (i32.const 520) "register_slot_provider") (data (i32.const 1024) "{reg}")"#,
+        r#" (func (export "apply") (param i32 i32) (result i32) (call $call (i32.const 512) (i32.const 3) (i32.const 520) (i32.const 22) (i32.const 1024) (i32.const {reg_len}) (i32.const 128)) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))"#,
+        r#" (func (export "on-event") (param i32 i32 i32 i32) (result i32) (unreachable))"#,
+        r#" (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (unreachable))"#,
+        r#" (func (export "dispose"))"#
+      ),
+      reg = crate::common::wasm_helpers::escape_wat_bytes(&trapping_reg),
+      reg_len = trapping_reg.len(),
+    ),
+  );
   let dir = TestProject::new("slot-resolver-error-prop").with_config("- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    render_options:\n      error_mode: strict\n");
   let cfg = WorkerConfig { base_url: Some(crate::common::ps(dir.path())), path: crate::common::ps(dir.cfg_path()), allow_unsigned_wasm: true, env: no_env_opts(), ..Default::default() };
   let rt = boot_runtime(&cfg).await;
+  let loader = crate::common::allow_unsigned_loader_with_limits(WasmResourceLimits::default()).with_allowed_inject([SERVICE_SSR]);
+  let _f_trap = crate::common::mount_wasm_bytes(rt.ctx(), &loader, "trap-provider", trapping_wasm, &[SERVICE_SSR]).await;
   let resolver = rt.ctx().get_named::<cordis_template::TemplateSlotResolverService>(cordis_template::SERVICE_TEMPLATE_SLOT_RESOLVER).expect("slot resolver registered");
   let ssr_rpc = rt.ctx().get_named::<WasmRpcService>(SERVICE_SSR).expect("ssr rpc registered");
 
   // Unregistered slot returns Ok(None) (falls back to template default slot content).
   assert_eq!(resolver.resolve_slot("missing_slot", &[]).await.unwrap(), None);
 
-  // Register a slot provider backed by an event with no listener / failing handler so render_slot returns None.
+  // Provider without an active WASM handle (e.g. during reload/unload) returns Ok(None) so fallback works.
   let caller = pcaller(99, &WasmResourceLimits::default());
-  let _reg: RegisterSlotProviderResponse =
-    rpc_ok(&ssr_rpc, &caller, "register_slot_provider", &RegisterSlotProviderRequest { slot_name: "broken_slot".into(), priority: 0, source: SlotProviderSource::Event("nonexistent:slot_ev".into()) })
-      .await;
-  assert!(resolver.has_provider_for("broken_slot"));
+  let _reg: RegisterSlotProviderResponse = rpc_ok(
+    &ssr_rpc,
+    &caller,
+    "register_slot_provider",
+    &RegisterSlotProviderRequest { slot_name: "reloading_slot".into(), priority: 0, source: SlotProviderSource::Event("nonexistent:slot_ev".into()) },
+  )
+  .await;
+  assert!(resolver.has_provider_for("reloading_slot"));
+  assert_eq!(resolver.resolve_slot("reloading_slot", &[]).await.unwrap(), None);
 
-  let err = resolver.resolve_slot("broken_slot", &[]).await.unwrap_err().to_string();
-  assert!(err.contains("broken_slot"), "expected slot name in error, got: {err}");
-
-  // Verify TemplateService in ErrorMode::Strict propagates the slot error rather than falling back silently.
   let tpl_svc = rt.ctx().get_service::<TemplateService>().expect("TemplateService provided");
-  tpl_svc.register_template("strict.cordis", r#"<div><slot name="broken_slot">fallback</slot></div>"#).unwrap();
+  tpl_svc.register_template("fallback.cordis", r#"<div><slot name="reloading_slot">fallback</slot></div>"#).unwrap();
   use futures_util::TryStreamExt as _;
+  let fb_chunks: Vec<String> = tpl_svc.render_stream("fallback.cordis", &HashMap::new()).unwrap().try_collect().await.unwrap();
+  assert!(fb_chunks.concat().contains("fallback"), "reloading slot should render fallback content");
+
+  // Real trapping WASM slot provider surfaces Err and ErrorMode::Strict propagates it.
+  assert!(resolver.has_provider_for("trapping_slot"));
+  let err = resolver.resolve_slot("trapping_slot", &[]).await.unwrap_err().to_string();
+  assert!(err.contains("trapping_slot"), "expected slot name in error, got: {err}");
+
+  tpl_svc.register_template("strict.cordis", r#"<div><slot name="trapping_slot">fallback</slot></div>"#).unwrap();
   let stream = tpl_svc.render_stream("strict.cordis", &HashMap::new()).unwrap();
   let render_err = stream.try_collect::<Vec<_>>().await.unwrap_err().to_string();
-  assert!(render_err.contains("broken_slot"), "ErrorMode::Strict must propagate slot provider error, got: {render_err}");
+  assert!(render_err.contains("trapping_slot"), "ErrorMode::Strict must propagate slot provider error, got: {render_err}");
 
   rt.shutdown().await;
 }

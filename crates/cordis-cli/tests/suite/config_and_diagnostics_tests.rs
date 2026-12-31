@@ -1072,7 +1072,8 @@ async fn include_reload_remove_and_fail_rollback_restores_disposed_children() {
 
   // Reload with an unknown component rejects before mutating active children; rolling back to valid YAML keeps both children intact.
   ws.write_file("cordis.yml", bad_yaml);
-  assert!(inc.refresh().await.is_err());
+  let refresh_err = inc.refresh().await.unwrap_err().to_string();
+  assert!(refresh_err.contains("MODULE_NOT_FOUND") && refresh_err.contains("missing-item"), "unexpected refresh error: {refresh_err}");
   ctx.flush().await;
   assert_eq!(inc.children().into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec!["keep", "drop-me"]);
   assert_eq!(inc.effective_tree().iter().filter_map(ConfigValue::spec_id).collect::<Vec<_>>(), vec!["keep", "drop-me"]);
@@ -2290,7 +2291,8 @@ async fn logger_intercept_parsing_and_native_runtime_error_event_attachment() {
   // Spawn a child fiber that fails synchronously inside the same realm -> ErrorEvent logged to LoggerService history.
   let failing = Component::new(|_ctx| Err(CoreError::custom("boom-in-runtime"))).with_name("FailingPlugin");
   let child = rt.ctx().use_component(failing).unwrap();
-  assert!(child.await_active().await.is_err());
+  let child_err = child.await_active().await.unwrap_err().to_string();
+  assert!(!child_err.is_empty(), "expected disposed/failed child error");
   let history = svc.history();
   assert!(
     history.iter().any(|m| m.name.as_ref() == "failing-plugin" && m.args.iter().any(|a| matches!(a, cordis_logger::LogValue::String(s) if s.contains("boom-in-runtime")))),
@@ -2877,4 +2879,40 @@ async fn declarative_server_middlewares_validate_schema_and_runtime_wiring() {
   assert_eq!(r3.status, 429);
 
   rt.shutdown().await;
+}
+
+#[test]
+fn yaml_dump_quotes_document_end_marker_and_dot_graph_escapes_backslashes() {
+  // 1. YAML dumper quotes `...`, `... `, and `...\t` so round-trip parsing preserves them as strings.
+  for s in ["...", "... trailing", "...\tindented", "---"] {
+    let mut obj = cordis_spec::ConfigObject::new();
+    obj.insert("val".to_owned(), ConfigValue::String(s.to_owned()));
+    let doc = ConfigValue::Object(obj);
+    let dumped = dump_yaml(&doc);
+    assert!(dumped.contains('"'), "expected quoted YAML for {s:?}, got:\n{dumped}");
+    let parsed = parse_yaml(&dumped);
+    assert!(parsed.errors.is_empty(), "YAML round-trip parse errors for {s:?}: {:?}", parsed.errors);
+    assert_eq!(parsed.value, doc, "YAML round-trip mismatch for {s:?}");
+  }
+
+  // 2. DOT dependency graph escapes backslashes and quotes in node IDs and edges.
+  let snap = DependencyGraphSnapshot { nodes: vec![r#"plugin\a"#.into(), r#"pkg\"name"#.into()], edges: vec![(r#"plugin\a"#.into(), r#"pkg\"name"#.into())] };
+  let out = format_dependency_graph(&snap, GraphFormat::Dot).unwrap();
+  let ConfigOutput::Text(dot) = out else { panic!("expected Text DOT output") };
+  assert!(dot.contains(r#""plugin\\a""#), "DOT node ID must escape backslash:\n{dot}");
+  assert!(dot.contains(r#""pkg\\\"name""#), "DOT node ID must escape backslash and quote:\n{dot}");
+}
+
+#[cfg(feature = "builder")]
+#[test]
+fn run_command_bounded_sync_handles_duration_max_without_overflow() {
+  let mut cmd = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+  if cfg!(windows) {
+    cmd.args(["/C", "echo ok"]);
+  } else {
+    cmd.args(["-c", "echo ok"]);
+  }
+  let (status, stdout, _stderr) = cordis_cli::run_command_bounded_sync(&mut cmd, "echo", Duration::MAX, 1024).expect("Duration::MAX must not panic or overflow");
+  assert!(status.success());
+  assert_eq!(String::from_utf8_lossy(&stdout).trim(), "ok");
 }

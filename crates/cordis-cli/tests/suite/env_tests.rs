@@ -276,8 +276,8 @@ fn env_dir_explicit_files_prefix_filtering_and_validation() {
   assert!(empty_pref.env.is_empty() && empty_pref.file_keys.is_empty());
   for bad in ["../outside", "deploy/../../outside", "/etc", "deploy\\sub", "deploy\0bad"] {
     let (c1, c2) = (EnvConfig { env_dir: Some(bad.into()), ..Default::default() }, EnvConfig { env_file_path: vec![bad.into()], ..Default::default() });
-    assert!(matches!(load_env_with_config(&r, &empty, &c1), Err(EnvError::Config(_))) && try_resolve_env_files(&c1, &empty).is_err());
-    assert!(matches!(load_env_with_config(&r, &empty, &c2), Err(EnvError::Config(_))) && try_resolve_env_files(&c2, &empty).is_err());
+    assert!(matches!(load_env_with_config(&r, &empty, &c1), Err(EnvError::Config(_))) && matches!(try_resolve_env_files(&c1, &empty), Err(EnvError::Config(_))));
+    assert!(matches!(load_env_with_config(&r, &empty, &c2), Err(EnvError::Config(_))) && matches!(try_resolve_env_files(&c2, &empty), Err(EnvError::Config(_))));
   }
   for bad_mode in ["../evil", "prod/../../etc", "prod\\evil", "a..b", "prod\0evil"] {
     assert!(matches!(load_env_with_config(&r, &empty, &EnvConfig { mode: Some(bad_mode.into()), ..Default::default() }), Err(EnvError::Config(_))));

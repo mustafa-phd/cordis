@@ -220,20 +220,10 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
     crate::builder::bmsg(format!("`--hmr-port {}` requires the `hmr` feature, which is not enabled in this build; rebuild with `--features hmr` or `--features full-services`", opts.hmr_port))
   })?;
   _ = (opts.config.apply_output_log_level(output), opts.config.mode = opts.config.mode.or_else(|| Some(current_env.mode.clone())));
-  let (mut specs, mut key, key_cache) = crate::builder::prepare_builds_async(&cfg_path_str, &opts.build, &current_env, opts.config.env.env_prefix.as_deref(), &opts.config.config_overrides).await?;
-  let key_cache = Arc::new(key_cache);
-  if !opts.plugins.is_empty() {
-    let selected = crate::builder::select_plugin_ids(&specs, &opts.plugins, &cfg_path_str)?;
-    if !opts.config.allow_unsigned_wasm {
-      let (specs_check, selected_owned, cfg_check) = (specs.clone(), selected.iter().map(|s| (*s).to_owned()).collect::<HashSet<_>>(), opts.config.clone());
-      crate::blocking(
-        move || crate::builder::check_unselected_signed(&specs_check, &selected_owned.iter().map(String::as_str).collect(), &cfg_check),
-        |e| crate::builder::bctx("verify unselected plugin signatures task failed", e),
-      )
+  let (mut specs, mut key, key_cache) =
+    crate::builder::prepare_filtered_builds_async(&cfg_path_str, &opts.build, &current_env, opts.config.env.env_prefix.as_deref(), &opts.config.config_overrides, &opts.plugins, Some(&opts.config))
       .await?;
-    }
-    specs.retain(|s| selected.contains(s.id.as_str()));
-  }
+  let key_cache = Arc::new(key_cache);
   if !opts.config.allow_unsigned_wasm && key.is_none() {
     let kp = crate::blocking(
       || MlDsa65Keypair::generate().map_err(|e| crate::builder::bctx("generate ephemeral dev signing key", e)),

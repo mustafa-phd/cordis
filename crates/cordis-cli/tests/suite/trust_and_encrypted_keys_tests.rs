@@ -1014,3 +1014,81 @@ fn secret_key_envelope_rejects_malformed_varint_prefixes() {
   assert_err_contains(load_secret_key_from_bytes(&[0xff, 0xff, 0x04], "overflow-3b", None), "invalid secret key envelope:");
   assert_err_contains(load_secret_key_from_bytes(&[0x80, 0x80, 0x80, 0x01], "overflow-4", None), "invalid secret key envelope:");
 }
+
+#[test]
+fn trust_rotate_does_not_reuse_old_passphrase_for_encrypted_new_key() {
+  use std::process::Command;
+  let dir = TestProject::new("trust-rotate-distinct-pw");
+  let old_sk = dir.join("old.sk");
+  let old_pk = dir.join("old.pk");
+  let new_sk = dir.join("new.sk");
+  let new_pk = dir.join("new.pk");
+  let bundle = dir.join("trust.ctb");
+
+  // Generate encrypted old key and encrypted new key with distinct passphrases.
+  let bin = env!("CARGO_BIN_EXE_cordis");
+  let gen_old = Command::new(bin).args(["keygen", "--out-secret", &ps(&old_sk), "--out-public", &ps(&old_pk), "--encrypt"]).env("CORDIS_KEY_PASSWORD", "old-pass-1").output().unwrap();
+  assert!(gen_old.status.success(), "keygen old failed: {}", String::from_utf8_lossy(&gen_old.stderr));
+  let gen_new = Command::new(bin).args(["keygen", "--out-secret", &ps(&new_sk), "--out-public", &ps(&new_pk), "--encrypt"]).env("CORDIS_KEY_PASSWORD", "new-pass-2").output().unwrap();
+  assert!(gen_new.status.success(), "keygen new failed: {}", String::from_utf8_lossy(&gen_new.stderr));
+
+  let init = Command::new(bin).args(["trust", "init", &ps(&bundle), "--public-key", &ps(&old_pk), "--role", "root"]).output().unwrap();
+  assert!(init.status.success(), "trust init failed: {}", String::from_utf8_lossy(&init.stderr));
+
+  // Without CORDIS_NEW_KEY_PASSWORD (non-TTY), rotate must NOT silently reuse CORDIS_KEY_PASSWORD for the new key.
+  let rot_missing = Command::new(bin)
+    .args(["trust", "rotate", &ps(&bundle), "--root-key", &ps(&old_sk), "--new-root-key", &ps(&new_sk)])
+    .env("CORDIS_KEY_PASSWORD", "old-pass-1")
+    .env_remove(NEW_KEY_PASSWORD_ENV)
+    .output()
+    .unwrap();
+  assert!(!rot_missing.status.success(), "trust rotate must fail when new key passphrase is not provided");
+  let stderr = String::from_utf8_lossy(&rot_missing.stderr);
+  assert!(stderr.contains("CORDIS_NEW_KEY_PASSWORD") || stderr.contains("passphrase"), "unexpected stderr: {stderr}");
+
+  // With CORDIS_NEW_KEY_PASSWORD set to the new key's passphrase, rotation succeeds.
+  let rot_ok = Command::new(bin)
+    .args(["trust", "rotate", &ps(&bundle), "--root-key", &ps(&old_sk), "--new-root-key", &ps(&new_sk)])
+    .env("CORDIS_KEY_PASSWORD", "old-pass-1")
+    .env(NEW_KEY_PASSWORD_ENV, "new-pass-2")
+    .output()
+    .unwrap();
+  assert!(rot_ok.status.success(), "trust rotate with distinct passphrases failed: {}", String::from_utf8_lossy(&rot_ok.stderr));
+}
+
+#[cfg(feature = "builder")]
+#[tokio::test]
+async fn build_with_trust_keys_reuses_cache_and_plugin_filter_skips_unselected_encrypted_keys() {
+  use std::process::Command;
+  let dir = TestProject::new("build-key-cache-and-filter");
+  let selected_sk = dir.join("selected.sk");
+  let selected_pk = dir.join("selected.pk");
+  let unselected_sk = dir.join("unselected.sk");
+  let unselected_pk = dir.join("unselected.pk");
+
+  let bin = env!("CARGO_BIN_EXE_cordis");
+  // Selected plugin uses an unencrypted key; unselected plugin uses an encrypted key with an unknown passphrase.
+  let g1 = Command::new(bin).args(["keygen", "--out-secret", &ps(&selected_sk), "--out-public", &ps(&selected_pk)]).output().unwrap();
+  assert!(g1.status.success(), "keygen selected failed: {}", String::from_utf8_lossy(&g1.stderr));
+  let g2 =
+    Command::new(bin).args(["keygen", "--out-secret", &ps(&unselected_sk), "--out-public", &ps(&unselected_pk), "--encrypt"]).env("CORDIS_KEY_PASSWORD", "secret-unselected-pw").output().unwrap();
+  assert!(g2.status.success(), "keygen unselected failed: {}", String::from_utf8_lossy(&g2.stderr));
+
+  let wasm_bytes = crate::common::wasm_helpers::build_minimal_plugin_wasm();
+  dir.write_file("p1/out.wasm", &wasm_bytes);
+  dir.write_file("p2/out.wasm", &wasm_bytes);
+  let build_cmd = if cfg!(windows) { "[cmd, /C, exit, 0]" } else { "[sh, -c, \"true\"]" };
+  let dir = dir.with_config(format!(
+    concat!(
+      "- id: p1\n  name: ./p1/out.wasm\n  source: ./p1\n  build: {cmd}\n  sign_key: ./selected.sk\n", "- id: p2\n  name: ./p2/out.wasm\n  source: ./p2\n  build: {cmd}\n  sign_key: ./unselected.sk\n",
+    ),
+    cmd = build_cmd,
+  ));
+
+  // Filtering to `--plugin p1` with `run: true` must NOT attempt to decrypt `unselected.sk` and must return `selected.sk`'s trust key from cache.
+  let opts = cordis_cli::BuildOptions { path: ps(dir.cfg_path()), plugins: vec!["p1".into()], run: true, env: crate::common::no_env_opts(), ..Default::default() };
+  let (code, trust_keys) =
+    cordis_cli::run_build_with_trust_keys(&opts, cordis_cli::BuildExec::default(), std::future::pending()).await.expect("filtered build must succeed without decrypting unselected key");
+  assert_eq!(code, 0);
+  assert_eq!(trust_keys.len(), 1, "expected 1 trust key from selected plugin");
+}

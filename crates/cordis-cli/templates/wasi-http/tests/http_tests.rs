@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use cordis_package_sdk::wasi_http::Request;
 use {{crate_name}}::handle_http_request;
 

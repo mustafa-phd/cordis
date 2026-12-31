@@ -337,7 +337,8 @@ crate::common::mt_test!(native_runtime_watch_reloads_std_env_with_update_removal
   assert_eq!(try_std_env(&rt).unwrap().env.get("ADDED_KEY"), Some("fresh-val"));
   wr(&cfg_path, ":::malformed: [yaml\n");
   wr(&env_path, "ADDED_KEY=after-bad-yaml\n");
-  assert!(rt.include().refresh_with_env(Arc::new(HashMap::from([("ADDED_KEY".into(), "after-bad-yaml".into())]))).await.is_err());
+  let refresh_err = rt.include().refresh_with_env(Arc::new(HashMap::from([("ADDED_KEY".into(), "after-bad-yaml".into())]))).await.unwrap_err().to_string();
+  assert!(!refresh_err.is_empty(), "malformed YAML refresh must report an error");
   assert_eq!(try_std_env(&rt).unwrap().env.get("ADDED_KEY"), Some("fresh-val"));
   wr(&cfg_path, "- id: env-svc\n  name: \"@cordisjs/env\"\n");
   wr(&env_path, "ADDED_KEY=recovered-val\n");
@@ -944,7 +945,7 @@ fn worker_launch_spec(dir: &Path, mode: &str) -> WorkerLaunchSpec {
 }
 #[cfg(unix)]
 #[tokio::test]
-#[ignore]
+#[ignore = "subprocess helper invoked by supervisor integration tests via CORDIS_TEST_WORKER_IPC"]
 async fn supervisor_worker_helper() {
   let sock_path = match std::env::var("CORDIS_TEST_WORKER_IPC") {
     Ok(p) if !p.is_empty() => PathBuf::from(p),
@@ -1154,7 +1155,7 @@ async fn supervised_worker_sends_exit_ipc_on_sigterm_and_supervisor_cleans_sock_
 }
 #[cfg(unix)]
 #[tokio::test]
-#[ignore]
+#[ignore = "subprocess helper invoked by supervisor signal tests via CORDIS_TEST_SIGNAL_PHASE"]
 async fn supervisor_signal_driver_helper() {
   let Ok(phase) = std::env::var("CORDIS_TEST_SIGNAL_PHASE") else { return };
   let (work_dir, outcome_file) = (PathBuf::from(std::env::var("CORDIS_TEST_SIGNAL_DIR").unwrap()), PathBuf::from(std::env::var("CORDIS_TEST_OUTCOME_FILE").unwrap()));
@@ -1252,7 +1253,8 @@ fn validate_log_rotate_spec_delegates_to_rotation_policy() {
     "", "weekly", "secondly", "size:", "size:0", "size:0mb", "daily-or-size:0", "hourly-or-size:0", "minutely-or-size:0", "size:abc", "size:10k", "size:10x", "size:18446744073709551615kb",
     "daily-or-size:20000000000gb",
   ] {
-    assert!(validate_log_rotate_spec(bad).is_err() && bad.parse::<cordis_logger::RotationPolicy>().is_err());
+    assert_err_contains(validate_log_rotate_spec(bad), "rotation");
+    assert!(!bad.parse::<cordis_logger::RotationPolicy>().unwrap_err().to_string().is_empty());
   }
 }
 #[cfg(all(feature = "json", feature = "server", feature = "http", feature = "template"))]
@@ -2050,4 +2052,16 @@ async fn supervisor_async_ipc_bind_and_cleanup_removes_socket_and_dir_across_rel
   let sock_path = PathBuf::from(&recorded[0]);
   assert!(!sock_path.exists(), "socket file must be unlinked after supervisor exit: {}", sock_path.display());
   assert!(!sock_path.parent().unwrap().exists(), "private socket dir must be removed after supervisor exit");
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn validate_builtin_server_rejects_nul_byte_static_root() {
+  let mut sf = cordis_spec::ConfigObject::new();
+  sf.insert("root".to_owned(), cordis_cli::ConfigValue::String("public\0evil".to_owned()));
+  let mut top = cordis_spec::ConfigObject::new();
+  top.insert("static_files".to_owned(), cordis_cli::ConfigValue::Object(sf));
+  let cfg = cordis_cli::ConfigValue::Object(top);
+  let err = cordis_cli::validate_builtin_service_config("@cordisjs/server", &cfg).unwrap_err();
+  assert!(err.contains("NUL"), "expected NUL-byte rejection error, got: {err}");
 }

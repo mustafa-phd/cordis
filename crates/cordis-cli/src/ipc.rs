@@ -384,17 +384,18 @@ impl Supervisor {
     let outcome = loop {
       let (listener, sock_cleanup) = bind_unix_listener_guarded_async(sock_path.clone()).await?;
       let mut cmd = Command::new(&self.launch_spec.program);
-      cmd.args(&self.launch_spec.pre_args).arg(WORKER_IPC_FLAG).arg(&sock_path).stdin(Stdio::null());
+      cmd.args(&self.launch_spec.pre_args).arg(WORKER_IPC_FLAG).arg(&sock_path).stdin(Stdio::null()).kill_on_drop(true);
       self.launch_spec.extra_env.iter().for_each(|(k, v)| if is_dangerous_env_key(k) { eprintln!("cordis warning: supervisor skipping dangerous env key `{k}`") } else { _ = cmd.env(k, v) });
       let mut child = cmd.spawn()?;
       let (mut started, mut started_at, mut exiting, mut exit_timeout_ms) = (false, None::<Instant>, false, self.config.daemon.exit_timeout_ms);
       let initial_hb = self.config.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
+      let startup_deadline = tokio::time::Instant::now().checked_add(self.startup_timeout);
       let (mut heartbeat_timeout, mut heartbeat_deadline, mut heartbeat_timed_out) =
-        (initial_hb, Some(tokio::time::Instant::now() + initial_hb.map_or(self.startup_timeout, |hb| hb.min(self.startup_timeout))), false);
+        (initial_hb, tokio::time::Instant::now().checked_add(initial_hb.map_or(self.startup_timeout, |hb| hb.min(self.startup_timeout))), false);
       let (mut startup_signal, mut ipc_error) = (None::<SignalKind>, false);
       let accepted = tokio::select! {
         res = listener.accept() => Some(res?),
-        _ = tokio::time::sleep(self.startup_timeout) => {
+        _ = async { match startup_deadline { Some(dl) => tokio::time::sleep_until(dl).await, None => std::future::pending::<()>().await } } => {
           eprintln!("cordis supervisor ipc error: worker did not connect within {}ms", self.startup_timeout.as_millis());
           (ipc_error = true, _ = child.start_kill(), None).2
         }
@@ -429,10 +430,10 @@ impl Supervisor {
                 Ok(Some(IpcMessage::Start(s))) => {
                   (started, started_at, exit_timeout_ms) = (true, Some(Instant::now()), s.daemon.exit_timeout_ms);
                   heartbeat_timeout = s.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
-                  (heartbeat_deadline, policy.config) = (heartbeat_timeout.map(|d| tokio::time::Instant::now() + d), s.daemon);
+                  (heartbeat_deadline, policy.config) = (heartbeat_timeout.and_then(|d| tokio::time::Instant::now().checked_add(d)), s.daemon);
                 }
                 Ok(Some(IpcMessage::Shared(st))) => shared = st,
-                Ok(Some(IpcMessage::Heartbeat(_))) => if let Some(d) = heartbeat_timeout { heartbeat_deadline = Some(tokio::time::Instant::now() + d); },
+                Ok(Some(IpcMessage::Heartbeat(_))) => if let Some(d) = heartbeat_timeout { heartbeat_deadline = tokio::time::Instant::now().checked_add(d); },
                 Ok(Some(IpcMessage::Exit(_))) => { exiting = true; break; }
                 Ok(Some(IpcMessage::ConfigBootstrap(_)) | None) => break,
                 Err(err) => { eprintln!("cordis supervisor ipc error: {err}"); ipc_error = true; break; }
@@ -453,9 +454,12 @@ impl Supervisor {
       let mut ipc_killed = false;
       let reap = (exiting && exit_timeout_ms > 0).then(|| (Duration::from_millis(exit_timeout_ms), false)).or_else(|| ipc_error.then_some((Duration::from_millis(250), true)));
       let status = if let Some((dur, _)) = reap
+        && tokio::time::Instant::now().checked_add(dur).is_some()
         && let Ok(res) = tokio::time::timeout(dur, child.wait()).await
       {
         res?
+      } else if reap.is_some_and(|(dur, _)| tokio::time::Instant::now().checked_add(dur).is_none()) {
+        child.wait().await?
       } else {
         reap.into_iter().for_each(|(_, mark_ipc)| _ = (ipc_killed |= mark_ipc, _ = child.start_kill()));
         child.wait().await?

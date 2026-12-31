@@ -12,8 +12,8 @@ pub fn format_report_json<T: Serialize>(r: &T) -> Result<String, serde_json::Err
 }
 
 #[inline]
-fn push_quoted_escaped(out: &mut String, s: &str, escape_backslash: bool) {
-  if !s.contains('"') && (!escape_backslash || !s.contains('\\')) {
+fn push_quoted_escaped(out: &mut String, s: &str) {
+  if !s.contains(['"', '\\']) {
     out.push_str(s);
     return;
   }
@@ -23,7 +23,7 @@ fn push_quoted_escaped(out: &mut String, s: &str, escape_backslash: bool) {
       out.push_str(&s[lit..i]);
       out.push_str("\\\"");
       lit = i + 1;
-    } else if escape_backslash && b == b'\\' {
+    } else if b == b'\\' {
       out.push_str(&s[lit..i]);
       out.push_str("\\\\");
       lit = i + 1;
@@ -38,7 +38,7 @@ fn push_mermaid_node(out: &mut String, id: &str) {
     out.push_str(id);
   } else {
     out.push('"');
-    push_quoted_escaped(out, id, true);
+    push_quoted_escaped(out, id);
     out.push('"');
   }
 }
@@ -59,14 +59,14 @@ pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) ->
     o.push_str("digraph cordis {\n");
     for n in &s.nodes {
       o.push_str("  \"");
-      push_quoted_escaped(&mut o, n, false);
+      push_quoted_escaped(&mut o, n);
       o.push_str("\";\n");
     }
     for (a, b) in &s.edges {
       o.push_str("  \"");
-      push_quoted_escaped(&mut o, a, false);
+      push_quoted_escaped(&mut o, a);
       o.push_str("\" -> \"");
-      push_quoted_escaped(&mut o, b, false);
+      push_quoted_escaped(&mut o, b);
       o.push_str("\";\n");
     }
     o.push_str("}\n");

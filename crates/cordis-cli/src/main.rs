@@ -262,15 +262,14 @@ mod app {
           launch_dev("build", DevOptions { config, build: o.build, plugins: o.plugins, env: o.env, ..DevOptions::default() }, &env, out_opts, c_err);
         } else {
           let exec = BuildExec { cli_env: Some(&env), output: out_opts, ..Default::default() };
-          let code = if o.watch {
-            run_with_signals("build", c_err, |sig| run_build(&o, exec, sig))
+          if o.watch {
+            exit_if(run_with_signals("build", c_err, |sig| run_build(&o, exec, sig)));
           } else {
-            run_async(run_build(&o, exec, std::future::ready(())), c_err).unwrap_or_else(|e| die("build", e, c_err))
-          };
-          exit_if(code);
-          if o.run {
-            let extra_trust_keys = run_async(collect_build_trust_keys_for_options(&o, &env), c_err).unwrap_or_else(|e| die("build", e, c_err));
-            run_worker_in_process("build", mk_cfg(&o, false), &extra_trust_keys, out_opts, c_err);
+            let (code, extra_trust_keys) = run_async(run_build_with_trust_keys(&o, exec, std::future::ready(())), c_err).unwrap_or_else(|e| die("build", e, c_err));
+            exit_if(code);
+            if o.run {
+              run_worker_in_process("build", mk_cfg(&o, false), &extra_trust_keys, out_opts, c_err);
+            }
           }
         }
       }
