@@ -1,8 +1,8 @@
 use super::forwarded::TrustProxyConfig;
-use cordis_core::{CachePadded, FastBuildHasher, lock::lock};
+use cordis_core::{CachePadded, lock::lock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::collections::hash_map::Entry as MapEntry;
+use std::collections::hash_map::{Entry as MapEntry, RandomState};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -307,7 +307,7 @@ pub struct RateLimitResult {
 pub struct RateLimitStore<K = Arc<str>> {
   max: u64,
   window: Duration,
-  hasher: FastBuildHasher,
+  hasher: RandomState,
   shards: [CachePadded<Mutex<Shard<K>>>; SHARDS],
 }
 impl<K: Eq + Hash + Clone> RateLimitStore<K> {
@@ -316,7 +316,7 @@ impl<K: Eq + Hash + Clone> RateLimitStore<K> {
     Self {
       max: cfg.max,
       window: Duration::from_millis(cfg.window_ms.max(1)),
-      hasher: FastBuildHasher::new(),
+      hasher: RandomState::new(),
       shards: std::array::from_fn(|i| {
         let cap = (t / SHARDS + usize::from(i < t % SHARDS)).max(1).min((u32::MAX - 1) as usize);
         CachePadded::new(Mutex::new(Shard { cap, len: 0, map: HashMap::with_hasher(IdentityBuildHasher), slots: Vec::new(), free_head: NONE, lists: [(NONE, NONE); 3], head_exp: None }))
@@ -331,9 +331,7 @@ impl<K: Eq + Hash + Clone> RateLimitStore<K> {
     let Some(max) = std::num::NonZeroU64::new(self.max) else {
       return RateLimitResult { allowed: false, limit: 0, remaining: 0, reset_secs: self.window.as_secs().max(1) };
     };
-    let mut hash = self.hasher.hash_one(key.as_lookup());
-    hash = (hash ^ (hash >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
-    hash ^= hash >> 33;
+    let hash = self.hasher.hash_one(key.as_lookup());
     lock(&self.shards[((hash >> 32) as usize) & (SHARDS - 1)]).check(key, hash, now, max, self.window)
   }
   #[inline]

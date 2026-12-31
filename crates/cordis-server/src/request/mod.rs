@@ -343,11 +343,11 @@ impl Request {
     #[cfg(feature = "forwarded")]
     if let Some((peer, matcher)) = self.trusted_proxy_peer() {
       let xff_hops = matcher.trusted_hops_from_headers(peer, &self.inner.headers);
-      let proto = crate::middleware::forwarded::extract_header_hop(&self.inner.headers, "x-forwarded-proto", xff_hops).or_else(|| {
+      let proto = crate::middleware::forwarded::extract_header_hop(&self.inner.headers, "x-forwarded-proto", xff_hops).map(Cow::Borrowed).or_else(|| {
         let fwd_hops = matcher.trusted_hops_from_forwarded(peer, &self.inner.headers);
         crate::middleware::forwarded::extract_forwarded_param_headers(&self.inner.headers, "proto", fwd_hops)
       });
-      if let Some(p) = proto {
+      if let Some(p) = proto.as_deref() {
         if p.eq_ignore_ascii_case("https") {
           return "https";
         }
@@ -370,7 +370,10 @@ impl Request {
       let xff_hops = matcher.trusted_hops_from_headers(peer, &self.inner.headers);
       let fwd_host = crate::middleware::forwarded::extract_header_hop(&self.inner.headers, "x-forwarded-host", xff_hops).or_else(|| {
         let fwd_hops = matcher.trusted_hops_from_forwarded(peer, &self.inner.headers);
-        crate::middleware::forwarded::extract_forwarded_param_headers(&self.inner.headers, "host", fwd_hops)
+        match crate::middleware::forwarded::extract_forwarded_param_headers(&self.inner.headers, "host", fwd_hops) {
+          Some(Cow::Borrowed(h)) => Some(h),
+          _ => None,
+        }
       });
       if let Some(h) = fwd_host
         && cordis_http::is_valid_http_host(h)

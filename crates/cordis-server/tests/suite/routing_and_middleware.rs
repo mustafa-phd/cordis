@@ -5235,6 +5235,80 @@ fn rate_limit_store_randomizes_shard_hashing_across_instances() {
   assert!(p1 != p2 || p1 != p3, "independent RateLimitStore instances must not share deterministic shard collisions: p1={p1:?}, p2={p2:?}, p3={p3:?}");
 }
 
+#[cfg(feature = "rate-limit")]
+#[test]
+fn rate_limit_store_resists_fast_hasher_bit63_bit4_collision_families() {
+  use cordis_core::FastBuildHasher;
+  use cordis_server::rate_limit::RateLimitLookup;
+  use std::hash::BuildHasher;
+
+  // Build 64-byte keys whose 8-byte chunks flip bit 63 of chunk 2j and bit 4 of chunk 2j+1.
+  // Under FastHasher, all 64 keys produce the exact same 64-bit hash regardless of seed.
+  #[derive(Clone, PartialEq, Eq, Hash)]
+  struct CollisionBlock([u8; 64]);
+  impl std::borrow::Borrow<[u8; 64]> for CollisionBlock {
+    fn borrow(&self) -> &[u8; 64] {
+      &self.0
+    }
+  }
+  impl RateLimitLookup<CollisionBlock> for &[u8; 64] {
+    type Key = [u8; 64];
+    fn as_lookup(&self) -> &Self::Key {
+      self
+    }
+    fn into_owned_key(self) -> CollisionBlock {
+      CollisionBlock(*self)
+    }
+  }
+
+  let mut family = Vec::with_capacity(64);
+  for mask in 0u8..64 {
+    let mut k = [0x41u8; 64];
+    for i in 0..6usize {
+      if (mask & (1 << i)) != 0 {
+        k[i * 8 + 7] ^= 0x80; // bit 63 of chunk i (little-endian)
+        k[(i + 1) * 8] ^= 0x10; // bit 4 of chunk i+1
+      }
+    }
+    family.push(k);
+  }
+  let fast = FastBuildHasher::new();
+  let expected_fast_hash = fast.hash_one(family[0].as_slice());
+  for k in &family {
+    assert_eq!(fast.hash_one(k.as_slice()), expected_fast_hash, "all family keys must collide under FastHasher");
+  }
+
+  // With max_keys = 16 (1 slot per shard), a single-shard collision would only retain 1 key.
+  // Under RandomState SipHash-1-3, keys distribute across multiple shards so many distinct keys survive.
+  let cfg = RateLimitConfig { max: 5, window_ms: 60_000, max_keys: 16, ..RateLimitConfig::default() };
+  let now = Instant::now();
+  let store = RateLimitStore::<CollisionBlock>::new(&cfg);
+  for k in &family {
+    let r = store.check_at(k, now);
+    assert!(r.allowed && r.remaining == 4);
+  }
+  // Iterate in reverse so the last key inserted into each shard is checked first (cache hit, remaining == 3)
+  // without earlier evicted keys displacing survivors before they are counted.
+  let survivors = family.iter().rev().filter(|k| store.check_at(*k, now).remaining == 3).count();
+  assert!(survivors >= 4, "expected FastHasher collision family to spread across multiple shards, only {survivors} survived");
+
+  // IPv6 bit-63 / bit-4 colliding pairs under FastHasher must get independent quotas and randomized shards.
+  let mut v6_a = [0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+  let mut v6_b = v6_a;
+  v6_b[7] ^= 0x80;
+  v6_b[8] ^= 0x10;
+  let ip_a = IpAddr::V6(Ipv6Addr::from(v6_a));
+  let ip_b = IpAddr::V6(Ipv6Addr::from(v6_b));
+  assert_eq!(fast.hash_one(ip_a), fast.hash_one(ip_b), "IPv6 pair must collide under FastHasher");
+  let ip_store = RateLimitStore::<IpAddr>::new(&RateLimitConfig { max: 2, window_ms: 60_000, max_keys: 64, ..RateLimitConfig::default() });
+  assert_eq!(ip_store.check_at(ip_a, now).remaining, 1);
+  assert_eq!(ip_store.check_at(ip_a, now).remaining, 0);
+  assert!(!ip_store.check_at(ip_a, now).allowed);
+  assert_eq!(ip_store.check_at(ip_b, now).remaining, 1);
+  v6_a[15] = 2;
+  let _ = v6_a;
+}
+
 #[tokio::test(start_paused = true)]
 async fn request_deadline_is_shared_across_hooks_routes_and_fallbacks_without_multiplication() {
   let (ctx, server) = in_mem(ServerConfig { request_timeout_ms: 120, ..no_comp_cfg() });

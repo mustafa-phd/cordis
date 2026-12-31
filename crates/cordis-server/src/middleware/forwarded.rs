@@ -1,6 +1,7 @@
 use cordis_http::{HostPatternSet, normalize_ip, parse_ip_raw};
 pub use cordis_http::{IpRange, parse_ip};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,19 +79,19 @@ impl TrustProxyMatcher {
   }
 
   #[inline]
-  fn walk_right_to_left<'a>(&self, peer_ip: IpAddr, tokens: impl Iterator<Item = Option<&'a str>>, mut on_ip: impl FnMut(IpAddr)) -> usize {
+  fn walk_right_to_left<S: AsRef<str>>(&self, peer_ip: IpAddr, tokens: impl Iterator<Item = Option<S>>, mut on_ip: impl FnMut(IpAddr)) -> usize {
     let mut hops = 0usize;
     match &self.0 {
       CompiledTrustProxy::Hops(n) if *n > 0 => {
         for tok in tokens.take(*n) {
-          let Some(ip) = tok.and_then(parse_ip) else { break };
+          let Some(ip) = tok.as_ref().and_then(|s| parse_ip(s.as_ref())) else { break };
           on_ip(ip);
           hops += 1;
         }
       }
       CompiledTrustProxy::Ranges(cidrs) if cidrs.matches_cidr_ip(peer_ip) => {
         for tok in tokens {
-          let Some(raw) = tok.and_then(parse_ip_raw) else { break };
+          let Some(raw) = tok.as_ref().and_then(|s| parse_ip_raw(s.as_ref())) else { break };
           on_ip(if raw.is_ipv6() { normalize_ip(raw) } else { raw });
           hops += 1;
           if !cidrs.matches_cidr_ip(raw) {
@@ -129,7 +130,8 @@ impl TrustProxyMatcher {
     }
     let fwd = collect_header_lines(headers, "forwarded");
     if !fwd.as_slice().is_empty() {
-      return self.walk_right_to_left(peer_ip, fwd.as_slice().iter().rev().flat_map(|line| line.rsplit(',')).map(|elem| extract_forwarded_param_from_elem(elem, "for")), on_ip);
+      let elems = collect_forwarded_elements(fwd.as_slice());
+      return self.walk_right_to_left(peer_ip, elems.as_slice().iter().rev().map(|elem| extract_forwarded_param_from_elem(elem, "for")), on_ip);
     }
     0
   }
@@ -192,26 +194,145 @@ pub(crate) fn extract_header_hop<'a>(headers: &'a crate::Headers, name: &str, tr
   selected
 }
 
-#[inline]
-fn extract_forwarded_param_from_elem<'a>(elem: &'a str, key: &str) -> Option<&'a str> {
-  for pair in elem.trim().split(';') {
-    let Some((k, v)) = pair.trim().split_once('=') else { continue };
-    if k.trim().eq_ignore_ascii_case(key) {
-      let v = v.trim();
-      let v = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
-      if !v.is_empty() {
-        return Some(v);
+fn split_forwarded_elements(line: &str) -> crate::InlineBuf<&str, 8> {
+  let mut out = crate::InlineBuf::new("");
+  let mut start = 0usize;
+  let mut in_quotes = false;
+  let mut escaped = false;
+  for (i, &b) in line.as_bytes().iter().enumerate() {
+    if in_quotes {
+      if escaped {
+        escaped = false;
+      } else if b == b'\\' {
+        escaped = true;
+      } else if b == b'"' {
+        in_quotes = false;
       }
+    } else if b == b'"' {
+      in_quotes = true;
+    } else if b == b',' {
+      out.push(&line[start..i]);
+      start = i + 1;
     }
   }
-  None
+  // Fail closed on unclosed quoted-string by emitting an invalid empty element at the tail.
+  out.push(if in_quotes { "" } else { &line[start..] });
+  out
+}
+
+fn collect_forwarded_elements<'a>(lines: &[&'a str]) -> crate::InlineBuf<&'a str, 8> {
+  let mut out = crate::InlineBuf::new("");
+  for &line in lines {
+    for &elem in split_forwarded_elements(line).as_slice() {
+      out.push(elem);
+    }
+  }
+  out
+}
+
+fn parse_forwarded_value(v: &str) -> Option<Cow<'_, str>> {
+  let v = v.trim();
+  if v.is_empty() {
+    return None;
+  }
+  let bytes = v.as_bytes();
+  if bytes[0] == b'"' {
+    let mut escaped = false;
+    let mut has_escape = false;
+    let mut close_idx = None;
+    for (i, &b) in bytes.iter().enumerate().skip(1) {
+      if escaped {
+        escaped = false;
+      } else if b == b'\\' {
+        escaped = true;
+        has_escape = true;
+      } else if b == b'"' {
+        close_idx = Some(i);
+        break;
+      }
+    }
+    let end = close_idx?;
+    // Reject trailing bytes after the closing quote.
+    if end + 1 != bytes.len() {
+      return None;
+    }
+    let inner = &v[1..end];
+    if inner.is_empty() {
+      return None;
+    }
+    if !has_escape {
+      return Some(Cow::Borrowed(inner));
+    }
+    let mut unescaped = String::with_capacity(inner.len());
+    let mut esc = false;
+    for ch in inner.chars() {
+      if esc {
+        unescaped.push(ch);
+        esc = false;
+      } else if ch == '\\' {
+        esc = true;
+      } else {
+        unescaped.push(ch);
+      }
+    }
+    return (!unescaped.is_empty()).then_some(Cow::Owned(unescaped));
+  }
+  if bytes.contains(&b'"') {
+    return None;
+  }
+  Some(Cow::Borrowed(v))
 }
 
 #[inline]
-pub(crate) fn extract_forwarded_param_headers<'a>(headers: &'a crate::Headers, key: &str, trusted_hops: usize) -> Option<&'a str> {
+fn extract_forwarded_param_from_elem<'a>(elem: &'a str, key: &str) -> Option<Cow<'a, str>> {
+  let elem = elem.trim();
+  if elem.is_empty() {
+    return None;
+  }
+  let bytes = elem.as_bytes();
+  let mut start = 0usize;
+  let mut in_quotes = false;
+  let mut escaped = false;
+  let mut found: Option<Cow<'a, str>> = None;
+  for (i, &b) in bytes.iter().enumerate() {
+    if in_quotes {
+      if escaped {
+        escaped = false;
+      } else if b == b'\\' {
+        escaped = true;
+      } else if b == b'"' {
+        in_quotes = false;
+      }
+    } else if b == b'"' {
+      in_quotes = true;
+    } else if b == b';' {
+      if found.is_none()
+        && let Some((k, v)) = elem[start..i].trim().split_once('=')
+        && k.trim().eq_ignore_ascii_case(key)
+      {
+        found = parse_forwarded_value(v);
+      }
+      start = i + 1;
+    }
+  }
+  if in_quotes {
+    return None;
+  }
+  if found.is_none()
+    && let Some((k, v)) = elem[start..].trim().split_once('=')
+    && k.trim().eq_ignore_ascii_case(key)
+  {
+    found = parse_forwarded_value(v);
+  }
+  found
+}
+
+#[inline]
+pub(crate) fn extract_forwarded_param_headers<'a>(headers: &'a crate::Headers, key: &str, trusted_hops: usize) -> Option<Cow<'a, str>> {
   let lines = collect_header_lines(headers, "forwarded");
+  let elems = collect_forwarded_elements(lines.as_slice());
   let mut selected = None;
-  for elem in lines.as_slice().iter().rev().flat_map(|line| line.rsplit(',')).take(trusted_hops) {
+  for &elem in elems.as_slice().iter().rev().take(trusted_hops) {
     if let Some(v) = extract_forwarded_param_from_elem(elem, key) {
       selected = Some(v);
     }
