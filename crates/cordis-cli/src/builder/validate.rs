@@ -28,7 +28,7 @@ pub(crate) fn check_plugin_build_toolchains(
     }
     let Ok(tc) = resolve_plugin_toolchain(build.toolchain, &src).map_err(|e| checks.push(dcheck(&name, Fail, e.to_string()))) else { continue };
     let req = preset_required_binaries(tc);
-    let missing: Vec<&str> = req.iter().filter(|p| find_toolchain_executable(p, &src, penv).is_none()).map(String::as_str).collect();
+    let missing: Vec<&str> = req.iter().filter(|p| resolve_preset_executable(p, &src, |k| penv.get(k).map(std::ffi::OsString::from)).is_none()).map(String::as_str).collect();
     if !missing.is_empty() {
       let m = missing.join(", ");
       checks.push(dcheck_with_fix(
@@ -96,7 +96,6 @@ pub(super) const NODE_BIN_SUFFIXES: &[&str] = &[""];
 pub(super) fn append_bin_suffix<'a>(prog: &'a str, suffix: &str) -> std::borrow::Cow<'a, str> {
   if suffix.is_empty() || prog.ends_with(suffix) { std::borrow::Cow::Borrowed(prog) } else { std::borrow::Cow::Owned(format!("{prog}{suffix}")) }
 }
-
 fn with_exe_suffix(path: PathBuf, prog: &str) -> Option<PathBuf> {
   let false = path.is_file() else { return Some(path) };
   let ext = std::env::consts::EXE_SUFFIX;
@@ -163,10 +162,6 @@ pub(super) fn resolve_preset_executable(prog: &str, source_dir: &Path, env_var: 
     return Some(found);
   }
   find_in_path_env(prog, &env_var)
-}
-
-fn find_toolchain_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>) -> Option<PathBuf> {
-  resolve_preset_executable(prog, source_dir, |k| penv.get(k).map(std::ffi::OsString::from))
 }
 pub(super) const PRESET_BUILD_HOST_ENV_ALLOWLIST: &[&str] = &[
   "PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TERM", "SYSTEMROOT", "WINDIR", "RUSTUP_HOME", "CARGO_TARGET_DIR", "WASI_SDK_PATH", "GOPATH", "GOMODCACHE", "GOCACHE",

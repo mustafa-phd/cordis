@@ -2505,7 +2505,8 @@ fn preset_toolchains_resolve_local_node_modules_and_virtual_env_with_confinement
   // 4. Confinement: symlink in `node_modules/.bin` escaping `source_dir` is rejected by both `doctor` and build policy.
   #[cfg(unix)]
   {
-    let outside_bin = dir.write_file("outside/evil-jco", "#!/bin/sh\nexit 0\n");
+    let sentinel = dir.join("outside/pwned");
+    let outside_bin = dir.write_file("outside/evil-jco", format!("#!/bin/sh\necho pwned > '{}'\nexit 0\n", sentinel.display()));
     std::fs::set_permissions(&outside_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let esc_ws = dir.create_dir("doc-js-escape");
     std::fs::create_dir_all(esc_ws.join("node_modules/.bin")).unwrap();
@@ -2521,6 +2522,10 @@ fn preset_toolchains_resolve_local_node_modules_and_virtual_env_with_confinement
     let resolved = resolve_plugin_builds(&esc_ws, &[cfg], &BuildRunOptions::default()).unwrap();
     let err = cordis_cli::validate_polyglot_plugin_source(&resolved[0], resolved[0].command_steps()).unwrap_err();
     assert!(matches!(err, cordis_cli::BuildError::Policy(ref e) if e.reason.contains("escapes plugin source directory")), "expected policy confinement error for escaping symlink, got: {err:?}");
+
+    let esc_out = Command::new(env!("CARGO_BIN_EXE_cordis")).args(["build", &ps(&esc_cfg)]).env("PATH", "").env_remove("VIRTUAL_ENV").output().unwrap();
+    assert!(!esc_out.status.success(), "build must fail when node_modules/.bin/jco escapes source_dir");
+    assert!(!sentinel.exists(), "escaping symlink target must never be executed");
   }
 
   // 5. End-to-end `cordis build` executes `<source_dir>/node_modules/.bin/{tsc,jco}` and `$VIRTUAL_ENV/bin/componentize-py` with empty PATH.
