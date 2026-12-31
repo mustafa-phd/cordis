@@ -38,6 +38,30 @@ impl Default for CorsConfig {
     }
   }
 }
+pub(crate) fn config_schema() -> cordis_spec::SchemaType {
+  use cordis_spec::SchemaType;
+  let s = SchemaType::string;
+  let b = SchemaType::boolean;
+  let u0 = || SchemaType::integer_range(Some(0), None);
+  let sa = || SchemaType::array(s()).build();
+  let origin = SchemaType::union([
+    SchemaType::one_of(["any", "Any", "reflect", "Reflect"]),
+    SchemaType::object().required_field("exact", s()).build(),
+    SchemaType::object().required_field("Exact", s()).build(),
+    SchemaType::object().required_field("list", sa()).build(),
+    SchemaType::object().required_field("List", sa()).build(),
+  ]);
+  SchemaType::object()
+    .field("origin", origin, false)
+    .field("methods", sa(), false)
+    .field("allowed_headers", sa().optional(), false)
+    .field("exposed_headers", sa(), false)
+    .field("credentials", b(), false)
+    .field("max_age", u0().optional(), false)
+    .field("preflight_continue", b(), false)
+    .field("options_success_status", SchemaType::integer_range(Some(100), Some(599)), false)
+    .build()
+}
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use super::{CorsConfig, OriginPolicy};

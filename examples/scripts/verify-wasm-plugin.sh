@@ -38,7 +38,6 @@ fi
 
 EXAMPLES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "${EXAMPLES_DIR}/.." && pwd)"
-WIT_DIR="${EXAMPLES_DIR}/wit"
 EXAMPLE_NAME="wasm-plugin-${LANG}"
 EXAMPLE_DIR="${EXAMPLES_DIR}/${EXAMPLE_NAME}"
 WASI_SDK_PATH="${WASI_SDK_PATH:-/opt/wasi-sdk}"
@@ -120,24 +119,19 @@ case "${LANG}" in
     require_cmd wit-bindgen
     require_exec "${WASI_SDK_PATH}/bin/clang" "wasi-sdk clang"
     require_cmd wasm-tools
-    make -C "${EXAMPLE_DIR}" WASI_SDK_PATH="${WASI_SDK_PATH}"
+    export WASI_SDK_PATH
     ;;
   cpp)
     require_cmd wit-bindgen
     require_exec "${WASI_SDK_PATH}/bin/clang" "wasi-sdk clang"
     require_exec "${WASI_SDK_PATH}/bin/clang++" "wasi-sdk clang++"
     require_cmd wasm-tools
-    make -C "${EXAMPLE_DIR}" WASI_SDK_PATH="${WASI_SDK_PATH}"
+    export WASI_SDK_PATH
     ;;
   go)
     require_cmd tinygo
     require_cmd wit-bindgen-go
     require_cmd wasm-tools
-    cd "${EXAMPLE_DIR}"
-    wit-bindgen-go generate --world plugin --out internal/gen "${WIT_DIR}"
-    mkdir -p build
-    tinygo build -target=wasip2 --wit-package "${WIT_DIR}" --wit-world plugin \
-      -o "${WASM_PATH}" .
     ;;
   js)
     if [ -d "${EXAMPLE_DIR}/node_modules/.bin" ]; then
@@ -146,19 +140,10 @@ case "${LANG}" in
     fi
     require_cmd jco
     require_cmd wasm-tools
-    cd "${EXAMPLE_DIR}"
-    mkdir -p build
-    jco componentize src/plugin.js --wit "${WIT_DIR}" --world-name plugin \
-      -o "${WASM_PATH}"
     ;;
   python)
     require_cmd componentize-py
     require_cmd wasm-tools
-    cd "${EXAMPLE_DIR}"
-    mkdir -p build
-    componentize-py -d "${WIT_DIR}" -w plugin bindings .
-    componentize-py -d "${WIT_DIR}" -w plugin componentize app \
-      -o "${WASM_PATH}"
     ;;
   ts)
     if [ -d "${EXAMPLE_DIR}/node_modules/.bin" ]; then
@@ -168,19 +153,14 @@ case "${LANG}" in
     require_cmd tsc
     require_cmd jco
     require_cmd wasm-tools
-    cd "${EXAMPLE_DIR}"
-    tsc
-    mkdir -p build
-    jco componentize dist/plugin.js --wit "${WIT_DIR}" --world-name plugin \
-      -o "${WASM_PATH}"
     ;;
 esac
 
-wasm-tools validate --features component-model "${WASM_PATH}"
-
 TMP_DIR="$(mktemp -d)"
 run_cordis keygen --out-secret "${TMP_DIR}/plugin.sk" --out-public "${TMP_DIR}/plugin.pk" --force
-run_cordis sign-wasm "${WASM_PATH}" --key "${TMP_DIR}/plugin.sk" --out "${WASM_PATH}.sig"
+run_cordis build "${EXAMPLE_DIR}/cordis.yml" --sign-key "${TMP_DIR}/plugin.sk"
+run_cordis check "${EXAMPLE_DIR}/cordis.yml"
+wasm-tools validate --features component-model "${WASM_PATH}"
 run_cordis verify-wasm "${WASM_PATH}" --sig "${WASM_PATH}.sig" --trust-key "${TMP_DIR}/plugin.pk"
 
 CORDIS_WASM_PLUGIN_PATH="${WASM_PATH}" \

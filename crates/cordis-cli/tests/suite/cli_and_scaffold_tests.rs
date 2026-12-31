@@ -387,7 +387,7 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
     for opt in spec.options.iter().filter(|o| {
       !matches!(
         o.long,
-        "help" | "port" | "strict-port" | "host" | "listen" | "run" | "trust-store" | "fix" | "role" | "out-trust-store" | "manifest" | "dir" | "open" | "clear-screen" | "no-clear-screen"
+        "help" | "port" | "strict-port" | "host" | "listen" | "run" | "trust-store" | "fix" | "role" | "out-trust-store" | "manifest" | "dir" | "open" | "clear-screen" | "no-clear-screen" | "lang"
       )
     }) {
       assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
@@ -2108,4 +2108,120 @@ fn nested_subcommand_scoped_options_help_and_completions() {
 fn stdin_collision_guards_reject_ambiguous_stdin_flags() {
   assert_err_contains(parse(&["key", "passwd", "k.sk", "--password-stdin", "--new-password-stdin"]), "cannot use `--password-stdin` and `--new-password-stdin` together");
   assert_err_contains(parse(&["key", "inspect", "-", "--password-stdin"]), "stdin");
+}
+
+fn walk_wit_tree(root: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+  fn visit(base: &std::path::Path, dir: &std::path::Path, out: &mut std::collections::BTreeMap<String, String>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+      let path = entry.unwrap().path();
+      if path.is_dir() {
+        visit(base, &path, out);
+      } else if path.extension().is_some_and(|e| e == "wit") {
+        let rel = path.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+        out.insert(rel, rd(&path));
+      }
+    }
+  }
+  let mut out = std::collections::BTreeMap::new();
+  visit(root, root, &mut out);
+  out
+}
+
+#[test]
+fn embedded_wit_trees_match_canonical_disk_files_and_export_and_scaffold() {
+  let wit_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-package-wasm/wit");
+
+  let disk_cloud = walk_wit_tree(&wit_root.join("wasi-cloud"));
+  assert_eq!(disk_cloud.len(), 11, "expected 11 canonical wasi-cloud .wit files on disk");
+  assert_eq!(cordis_cli::CANONICAL_WASI_CLOUD_WIT_FILES[0].0, "world.wit");
+  let embedded_cloud: std::collections::BTreeMap<String, String> = cordis_cli::CANONICAL_WASI_CLOUD_WIT_FILES.iter().map(|&(rel, body)| (rel.to_owned(), body.to_owned())).collect();
+  assert_eq!(embedded_cloud, disk_cloud, "CANONICAL_WASI_CLOUD_WIT_FILES drifted from disk");
+
+  let disk_http = walk_wit_tree(&wit_root.join("wasi-http"));
+  assert_eq!(disk_http.len(), 3, "expected 3 canonical wasi-http .wit files on disk");
+  assert_eq!(cordis_cli::CANONICAL_WASI_HTTP_WIT_FILES[0].0, "proxy.wit");
+  let embedded_http: std::collections::BTreeMap<String, String> = cordis_cli::CANONICAL_WASI_HTTP_WIT_FILES.iter().map(|&(rel, body)| (rel.to_owned(), body.to_owned())).collect();
+  assert_eq!(embedded_http, disk_http, "CANONICAL_WASI_HTTP_WIT_FILES drifted from disk");
+
+  let dir = TestProject::new("wit-disk-parity");
+  let exported_dir = dir.path().join("exported-cloud");
+  let msg = run_wit_for_world("0.1.0", "wasi-cloud", Some(&ps(&exported_dir))).unwrap();
+  assert!(msg.contains("11 files"), "unexpected export status: {msg}");
+  assert_eq!(walk_wit_tree(&exported_dir), disk_cloud);
+
+  assert_eq!(scaf_yes(dir.path(), "cloud-parity", "wasi-cloud"), 0);
+  assert_eq!(walk_wit_tree(&dir.path().join("cloud-parity/wit")), disk_cloud);
+}
+
+#[test]
+fn polyglot_init_lang_scaffolding_and_example_manifests_validate_and_resolve() {
+  use cordis_cli::{CheckOptions, PluginLang, format_unknown_lang_error, run_check};
+  let check_opts = |path: &std::path::Path| CheckOptions { path: ps(path), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None };
+
+  // Invalid --lang rejection at CLI parse and programmatic scaffold levels.
+  let bad_parse = parse(&["init", "demo", "--template", "wasm-plugin", "--lang", "pythn"]).unwrap_err().to_string();
+  has_all(&bad_parse, &["rust", "c", "cpp", "go", "js", "python", "ts", "Did you mean 'python'?"]);
+  has_all(&format_unknown_lang_error("pythn"), &["rust", "python", "Did you mean \"python\"?"]);
+
+  let dir = TestProject::new("polyglot-init-lang");
+  assert_eq!(scaf(dir.path(), CreateArgs { project: Some("bad-lang".into()), template: Some("wasm-plugin".into()), lang: Some("cobol".into()), yes: true, ..Default::default() }), 1);
+  assert_eq!(scaf(dir.path(), CreateArgs { project: Some("bad-tpl-lang".into()), template: Some("rust-app".into()), lang: Some("ts".into()), yes: true, ..Default::default() }), 1);
+
+  for (lang, expected_src) in [("rust", "src/lib.rs"), ("c", "src/plugin.c"), ("cpp", "src/plugin.cpp"), ("go", "main.go"), ("js", "src/plugin.js"), ("python", "app.py"), ("ts", "src/plugin.ts")] {
+    assert_eq!(PluginLang::from_name(lang).map(PluginLang::name), Some(lang));
+    assert!(matches!(
+      parse(&["init", "demo", "--template", "wasm-plugin", "--lang", lang, "-y"]).unwrap(),
+      CliAction::Init(a) if a.template.as_deref() == Some("wasm-plugin") && a.lang.as_deref() == Some(lang)
+    ));
+    let proj_name = format!("demo-{lang}");
+    assert_eq!(scaf(dir.path(), CreateArgs { project: Some(proj_name.clone()), template: Some("wasm-plugin".into()), lang: Some(lang.into()), yes: true, ..Default::default() }), 0);
+    let proj = dir.path().join(&proj_name);
+    for req in ["cordis.yml", "wit/cordis-plugin.wit", ".gitignore", "README.md", expected_src] {
+      assert!(proj.join(req).is_file(), "lang `{lang}` missing `{req}`");
+    }
+    assert_eq!(rd(proj.join("wit/cordis-plugin.wit")), cordis_cli::CANONICAL_CORDIS_PLUGIN_WIT);
+
+    let cfg_path = proj.join("cordis.yml");
+    let check_rep = run_check(&check_opts(&cfg_path), None);
+    let non_missing: Vec<_> = check_rep.diagnostics.iter().filter(|d| d.kind != "missing_file").collect();
+    assert!(non_missing.is_empty(), "cordis check failed for scaffolded `{lang}`: {non_missing:?}");
+
+    let doc = parse_yaml(&rd(&cfg_path));
+    assert!(doc.errors.is_empty(), "YAML errors for `{lang}`: {:?}", doc.errors);
+    let builds = extract_plugin_builds(&doc.value).unwrap();
+    assert_eq!(builds.len(), 1, "expected 1 plugin build for `{lang}`");
+    if lang == "rust" {
+      assert!(builds[0].build.is_empty(), "rust scaffold should use preset toolchain");
+    } else {
+      assert!(!builds[0].build.is_empty(), "polyglot `{lang}` scaffold should declare explicit build command");
+    }
+    #[cfg(feature = "builder")]
+    {
+      let resolved = cordis_cli::resolve_plugin_builds(&proj, &builds, &cordis_cli::BuildRunOptions::default()).unwrap();
+      assert_eq!(resolved.len(), 1);
+      assert_eq!(resolved[0].uses_preset_build, lang == "rust");
+    }
+  }
+
+  // Validate all 6 polyglot example cordis.yml manifests in examples/wasm-plugin-*.
+  let examples_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples").canonicalize().unwrap();
+  for lang in ["c", "cpp", "go", "js", "python", "ts"] {
+    let ex_dir = examples_root.join(format!("wasm-plugin-{lang}"));
+    let cfg_path = ex_dir.join("cordis.yml");
+    assert!(cfg_path.is_file(), "missing {}", cfg_path.display());
+    let check_rep = run_check(&check_opts(&cfg_path), None);
+    let non_missing: Vec<_> = check_rep.diagnostics.iter().filter(|d| d.kind != "missing_file").collect();
+    assert!(non_missing.is_empty(), "cordis check failed for example `{lang}`: {non_missing:?}");
+    let doc = parse_yaml(&rd(&cfg_path));
+    assert!(doc.errors.is_empty(), "YAML errors for example `{lang}`: {:?}", doc.errors);
+    let builds = extract_plugin_builds(&doc.value).unwrap();
+    assert_eq!(builds.len(), 1);
+    assert!(!builds[0].build.is_empty(), "example `{lang}` must declare explicit build command");
+    #[cfg(feature = "builder")]
+    {
+      let resolved = cordis_cli::resolve_plugin_builds(&ex_dir, &builds, &cordis_cli::BuildRunOptions::default()).unwrap();
+      assert_eq!(resolved.len(), 1);
+      assert!(!resolved[0].uses_preset_build, "example `{lang}` must not use preset cargo build");
+    }
+  }
 }

@@ -15,6 +15,21 @@ pub enum TrustProxyConfig {
   #[serde(alias = "Ranges")]
   Ranges(Vec<String>),
 }
+pub(crate) fn trust_proxy_schema() -> cordis_spec::SchemaType {
+  use cordis_spec::SchemaType;
+  let b = SchemaType::boolean;
+  let u0 = || SchemaType::integer_range(Some(0), None);
+  let sa = || SchemaType::array(SchemaType::string()).build();
+  SchemaType::union([
+    SchemaType::one_of(["none", "None"]),
+    SchemaType::object().required_field("all", b()).build(),
+    SchemaType::object().required_field("All", b()).build(),
+    SchemaType::object().required_field("hops", u0()).build(),
+    SchemaType::object().required_field("Hops", u0()).build(),
+    SchemaType::object().required_field("ranges", sa()).build(),
+    SchemaType::object().required_field("Ranges", sa()).build(),
+  ])
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CompiledTrustProxy {
   None,

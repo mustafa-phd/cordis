@@ -283,6 +283,20 @@ impl Default for RateLimitConfig {
     Self { max: 100, window_ms: 60_000, max_keys: 10_000, add_headers: true, error_message: "Too Many Requests".into(), trust_proxy: TrustProxyConfig::None }
   }
 }
+pub(crate) fn config_schema() -> cordis_spec::SchemaType {
+  use cordis_spec::SchemaType;
+  let s = SchemaType::string;
+  let b = SchemaType::boolean;
+  let u0 = || SchemaType::integer_range(Some(0), None);
+  SchemaType::object()
+    .field("max", u0(), false)
+    .field("window_ms", u0(), false)
+    .field("max_keys", u0(), false)
+    .field("add_headers", b(), false)
+    .field("error_message", s(), false)
+    .field("trust_proxy", super::forwarded::trust_proxy_schema(), false)
+    .build()
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimitResult {
   pub allowed: bool,

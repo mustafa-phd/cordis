@@ -86,93 +86,13 @@ fn template_service_config_schema() -> &'static SchemaType {
   });
   &SCHEMA
 }
-#[cfg(feature = "server")]
-fn server_service_config_schema() -> &'static SchemaType {
-  static SCHEMA: LazyLock<SchemaType> = LazyLock::new(|| {
-    let s = SchemaType::string;
-    let b = SchemaType::boolean;
-    let u0 = || SchemaType::integer_range(Some(0), None);
-    let sa = || SchemaType::array(s()).build();
-    let allowed_hosts = SchemaType::union([SchemaType::one_of(["any", "Any"]), SchemaType::object().required_field("list", sa()).build(), SchemaType::object().required_field("List", sa()).build()]);
-    let acl = SchemaType::object().field("allowed_hosts", allowed_hosts.optional(), false).field("deny_hosts", sa(), false).build();
-    let origin = SchemaType::union([
-      SchemaType::one_of(["any", "Any", "reflect", "Reflect"]),
-      SchemaType::object().required_field("exact", s()).build(),
-      SchemaType::object().required_field("Exact", s()).build(),
-      SchemaType::object().required_field("list", sa()).build(),
-      SchemaType::object().required_field("List", sa()).build(),
-    ]);
-    let cors = SchemaType::object()
-      .field("origin", origin, false)
-      .field("methods", sa(), false)
-      .field("allowed_headers", sa().optional(), false)
-      .field("exposed_headers", sa(), false)
-      .field("credentials", b(), false)
-      .field("max_age", u0().optional(), false)
-      .field("preflight_continue", b(), false)
-      .field("options_success_status", SchemaType::integer_range(Some(100), Some(599)), false)
-      .build();
-    let trust_proxy = SchemaType::union([
-      SchemaType::one_of(["none", "None"]),
-      SchemaType::object().required_field("all", b()).build(),
-      SchemaType::object().required_field("All", b()).build(),
-      SchemaType::object().required_field("hops", u0()).build(),
-      SchemaType::object().required_field("Hops", u0()).build(),
-      SchemaType::object().required_field("ranges", sa()).build(),
-      SchemaType::object().required_field("Ranges", sa()).build(),
-    ]);
-    let rate_limit = SchemaType::object()
-      .field("max", u0(), false)
-      .field("window_ms", u0(), false)
-      .field("max_keys", u0(), false)
-      .field("add_headers", b(), false)
-      .field("error_message", s(), false)
-      .field("trust_proxy", trust_proxy, false)
-      .build();
-    let static_item = SchemaType::object()
-      .required_field("root", s().non_empty())
-      .field("index", sa(), false)
-      .field("extensions", sa(), false)
-      .field("dotfiles", SchemaType::one_of(["ignore", "Ignore", "deny", "Deny", "allow", "Allow"]), false)
-      .field("etag", b(), false)
-      .field("last_modified", b(), false)
-      .field("max_age", u0(), false)
-      .field("immutable", b(), false)
-      .field("cache_control", b(), false)
-      .field("redirect", b(), false)
-      .field("precompressed", b(), false)
-      .field("fallthrough", b(), false)
-      .field("accept_ranges", b(), false)
-      .field("spa_fallback", s().optional(), false)
-      .field("exclude", sa(), false)
-      .field("headers", SchemaType::map(s()), false)
-      .build();
-    let static_files = SchemaType::union([static_item.clone(), SchemaType::array(static_item).build()]);
-    let tracing =
-      SchemaType::object().field("enabled", b(), false).field("skip_paths", sa(), false).field("min_level", SchemaType::one_of(["info", "Info", "warn", "Warn", "error", "Error"]), false).build();
-    let cli = SchemaType::object()
-      .field("acl", acl.optional(), false)
-      .with_description("Host access control list middleware configuration")
-      .field("cors", cors.optional(), false)
-      .with_description("Cross-Origin Resource Sharing middleware configuration")
-      .field("rate_limit", rate_limit.optional(), false)
-      .with_description("In-memory sliding-window rate limiter middleware configuration")
-      .field("static_files", static_files.optional(), false)
-      .with_description("Static file serving middleware configuration (object or list)")
-      .field("tracing", tracing.optional(), false)
-      .with_description("Structured HTTP request/response tracing middleware configuration")
-      .build();
-    cordis_server::config_schema().clone().merge(cli)
-  });
-  &SCHEMA
-}
 pub fn builtin_config_schema(service: Option<&str>) -> Result<(&'static SchemaType, &'static str, &'static str), String> {
   let s = builtin_schemas();
   match service {
     None => Ok((&s[0], "cordis.yml", "Cordis application configuration schema")),
     Some("@cordisjs/env" | "env") => Ok((&s[1], "@cordisjs/env", "Cordis environment service configuration")),
     #[cfg(feature = "server")]
-    Some("@cordisjs/server" | "server") => Ok((server_service_config_schema(), "@cordisjs/server", "Cordis HTTP server service configuration")),
+    Some("@cordisjs/server" | "server") => Ok((cordis_server::config_schema(), "@cordisjs/server", "Cordis HTTP server service configuration")),
     #[cfg(feature = "http")]
     Some("@cordisjs/http" | "http") => Ok((cordis_http::config_schema(), "@cordisjs/http", "Cordis HTTP client service configuration")),
     #[cfg(feature = "template")]

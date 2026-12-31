@@ -1,0 +1,16 @@
+# Cordis configuration for cordis-example-wasm-plugin-ts (cordis:plugin@1.0.0)
+# Prerequisites: Node.js >= 20, typescript, @bytecodealliance/jco, and @bytecodealliance/componentize-js.
+# Validate with `cordis check`, build with `cordis build`, or develop with `cordis dev`.
+- id: cordis-example-wasm-plugin-ts
+  name: ./build/cordis_example_wasm_plugin_ts.wasm
+  source: .
+  profile: polyglot
+  build:
+    - sh
+    - -c
+    - tsc && mkdir -p build && jco componentize dist/plugin.js --wit ../wit --world-name plugin -o build/cordis_example_wasm_plugin_ts.wasm
+  watch_extensions: ["ts", "mts", "cts", "wit"]
+  allowed_provides: [example]
+  allowed_events: [lifecycle:disposed]
+  config:
+    greeting: Hello

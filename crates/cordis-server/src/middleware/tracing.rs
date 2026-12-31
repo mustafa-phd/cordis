@@ -70,6 +70,15 @@ impl TracingConfig {
     self
   }
 }
+pub(crate) fn config_schema() -> cordis_spec::SchemaType {
+  use cordis_spec::SchemaType;
+  let sa = || SchemaType::array(SchemaType::string()).build();
+  SchemaType::object()
+    .field("enabled", SchemaType::boolean(), false)
+    .field("skip_paths", sa(), false)
+    .field("min_level", SchemaType::one_of(["info", "Info", "warn", "Warn", "error", "Error"]), false)
+    .build()
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceRecord {
   pub level: TraceLevel,
