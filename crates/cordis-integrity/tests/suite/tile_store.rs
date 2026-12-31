@@ -3256,3 +3256,83 @@ fn posix_active_vec_concurrent_reads_and_external_gen_invalidation() {
   assert_eq!(store.read_tile(0, 0, 255).unwrap().unwrap(), expected_hashes);
   assert_eq!(store.read_data_tile(0, 255).unwrap().unwrap(), expected_entries);
 }
+
+#[test]
+fn posix_commit_scratch_reuse_deferred_paths_pwrite_and_rollback_recovery() {
+  let dir = TempDir::new("scratch-pwrite-rollback");
+  let store = Arc::new(PosixTileStore::new(dir.path()).unwrap());
+  let entries = sample_ledger_entries(258);
+  let leaf_hashes: Vec<_> = entries.iter().map(|e| merkle_leaf_hash(&e.entry_hash)).collect();
+
+  // 1. Cached WAL appends across 255 sequential leaves on tile 0.
+  let mut ledger = IntegrityLedger::with_tile_store(LedgerLimits::default(), Arc::clone(&store) as Arc<dyn MerkleTileStore>);
+  for e in &entries[..255] {
+    let appended = ledger.append(&e.kind, e.payload_hash).unwrap();
+    assert_eq!(appended.entry_hash, e.entry_hash);
+  }
+  assert!(store.tile_wal_path(0, 0).unwrap().exists());
+  assert!(store.data_tile_wal_path(0).unwrap().exists());
+  assert_eq!(store.read_tile(0, 0, 255).unwrap().unwrap(), leaf_hashes[..255]);
+  assert_eq!(store.read_data_tile(0, 255).unwrap().unwrap(), entries[..255]);
+
+  // 2. Full-tile promotion on leaf 255 (256th entry) prunes WAL and publishes immutable full tiles.
+  let promoted = ledger.append(&entries[255].kind, entries[255].payload_hash).unwrap();
+  assert_eq!(promoted.entry_hash, entries[255].entry_hash);
+  assert!(store.tile_path(0, 0, TILE_WIDTH).unwrap().exists());
+  assert!(store.data_tile_path(0, TILE_WIDTH).unwrap().exists());
+  assert!(!store.tile_wal_path(0, 0).unwrap().exists());
+  assert!(!store.data_tile_wal_path(0).unwrap().exists());
+  assert_eq!(store.read_tile(0, 0, TILE_WIDTH).unwrap().unwrap(), leaf_hashes[..256]);
+  assert_eq!(store.read_data_tile(0, TILE_WIDTH).unwrap().unwrap(), entries[..256]);
+
+  // 3. Cross-instance generation invalidation via pwrite lock gen bump.
+  let external = PosixTileStore::new(dir.path()).unwrap();
+  external.append_tiles_with_data(&[TileAppend::new(0, 1, 0, leaf_hashes[256], &leaf_hashes[256..257])], Some(DataTileAppend::new(1, 0, &entries[256], &entries[256..257], None))).unwrap();
+  assert_eq!(store.read_tile(0, 1, 1).unwrap().unwrap(), leaf_hashes[256..257]);
+  assert_eq!(store.read_data_tile(1, 1).unwrap().unwrap(), entries[256..257]);
+
+  // 4. Mid-batch I/O failure rollback: append to existing tile (0, 1) + data tile 1 while a blocker
+  // prevents creating WAL for (1, 1), then verify rollback truncation & clean scratch retry.
+  let wal_data_1 = store.data_tile_wal_path(1).unwrap();
+  let wal_hash_0_1 = store.tile_wal_path(0, 1).unwrap();
+  let prev_data_wal_len = fs::metadata(&wal_data_1).unwrap().len();
+  let prev_hash_wal_len = fs::metadata(&wal_hash_0_1).unwrap().len();
+
+  let blocker_pdir = store.tile_wal_path(1, 1).unwrap().parent().unwrap().to_path_buf();
+  fs::create_dir_all(blocker_pdir.parent().unwrap()).unwrap();
+  fs::write(&blocker_pdir, b"not-a-directory").unwrap();
+
+  let level1_hash = [blake3_hash(b"level1-tile1-entry0")];
+  let fail_res = store.append_tiles_with_data(
+    &[TileAppend::new(0, 1, 1, leaf_hashes[257], &leaf_hashes[256..258]), TileAppend::new(1, 1, 0, level1_hash[0], &level1_hash)],
+    Some(DataTileAppend::new(1, 1, &entries[257], &entries[256..258], None)),
+  );
+  assert!(matches!(fail_res, Err(IntegrityError::Io { .. })));
+  // Earlier WALs in the failed batch must be truncated back to their pre-commit lengths.
+  assert_eq!(fs::metadata(&wal_data_1).unwrap().len(), prev_data_wal_len);
+  assert_eq!(fs::metadata(&wal_hash_0_1).unwrap().len(), prev_hash_wal_len);
+  assert_eq!(store.read_tile(0, 1, 1).unwrap().unwrap(), leaf_hashes[256..257]);
+  assert_eq!(store.read_data_tile(1, 1).unwrap().unwrap(), entries[256..257]);
+  assert_eq!(store.read_tile(0, 1, 2).unwrap(), None);
+  assert_eq!(store.read_data_tile(1, 2).unwrap(), None);
+
+  // Remove the blocker and retry on the SAME store instance to confirm scratch buffers were cleared.
+  fs::remove_file(&blocker_pdir).unwrap();
+  store
+    .append_tiles_with_data(
+      &[TileAppend::new(0, 1, 1, leaf_hashes[257], &leaf_hashes[256..258]), TileAppend::new(1, 1, 0, level1_hash[0], &level1_hash)],
+      Some(DataTileAppend::new(1, 1, &entries[257], &entries[256..258], None)),
+    )
+    .unwrap();
+  assert_eq!(store.read_tile(0, 1, 2).unwrap().unwrap(), leaf_hashes[256..258]);
+  assert_eq!(store.read_data_tile(1, 2).unwrap().unwrap(), entries[256..258]);
+  assert_eq!(store.read_tile(1, 1, 1).unwrap().unwrap(), level1_hash);
+
+  // Fresh reopen from disk matches exact on-disk WAL and full-tile state.
+  let reopened = PosixTileStore::new(dir.path()).unwrap();
+  assert_eq!(reopened.read_tile(0, 0, TILE_WIDTH).unwrap().unwrap(), leaf_hashes[..256]);
+  assert_eq!(reopened.read_data_tile(0, TILE_WIDTH).unwrap().unwrap(), entries[..256]);
+  assert_eq!(reopened.read_tile(0, 1, 2).unwrap().unwrap(), leaf_hashes[256..258]);
+  assert_eq!(reopened.read_data_tile(1, 2).unwrap().unwrap(), entries[256..258]);
+  assert_eq!(reopened.read_tile(1, 1, 1).unwrap().unwrap(), level1_hash);
+}

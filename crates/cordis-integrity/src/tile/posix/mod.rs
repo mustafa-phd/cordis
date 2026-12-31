@@ -188,16 +188,16 @@ impl MerkleTileStore for PosixTileStore {
     self.write_tiles_with_data_batch(batch, data_tile.as_slice())
   }
   fn write_tiles_with_data_batch(&self, batch: &[TileWrite<'_>], data_tiles: &[(u64, &[LedgerEntry])]) -> Result<(), IntegrityError> {
-    let incoming_hashes = self.prepare_hash_tiles(batch)?;
+    let incoming_hashes = Self::prepare_hash_tiles(batch)?;
     let coalesced_data = coalesce_data_batch(data_tiles)?;
     let false = (incoming_hashes.is_empty() && coalesced_data.is_empty()) else { return Ok(()) };
     let incoming_data = coalesced_data
       .into_iter()
       .map(|(index, entries, _)| {
         let pre_encoded_full = (entries.len() == TILE_WIDTH).then(|| encode_data_tile(entries).map(Cow::Owned)).transpose()?;
-        self.prepare_data_tile(index, entries, pre_encoded_full, None, None, None)
+        Ok(Self::prepare_data_tile(index, entries, pre_encoded_full, None, None, None))
       })
-      .collect::<Result<Vec<_>, _>>()?;
+      .collect::<Result<Vec<_>, IntegrityError>>()?;
     self.commit_tiles(incoming_data, incoming_hashes)
   }
   fn append_tiles_with_data(&self, batch: &[TileAppend<'_>], data_tile: Option<DataTileAppend<'_>>) -> Result<(), IntegrityError> {
@@ -213,12 +213,10 @@ impl MerkleTileStore for PosixTileStore {
           check_data_tile_limits(d.entries)?;
           (d.entries.len() == TILE_WIDTH).then(|| encode_data_tile(d.entries).map(Cow::Owned)).transpose()?
         };
-        self.prepare_data_tile(d.index, d.entries, pre_encoded_full, d.encoded_tile.and(d.encoded_entry), Some(d.prior_width), d.prefix_digest)
+        Ok::<_, IntegrityError>(Self::prepare_data_tile(d.index, d.entries, pre_encoded_full, d.encoded_tile.and(d.encoded_entry), Some(d.prior_width), d.prefix_digest))
       })
-      .transpose()?
-      .into_iter()
-      .collect();
-    let incoming_hashes = self.prepare_hash_appends(batch)?;
+      .transpose()?;
+    let incoming_hashes = Self::prepare_hash_appends(batch)?;
     self.commit_tiles(incoming_data, incoming_hashes)
   }
 }
