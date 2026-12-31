@@ -209,8 +209,11 @@ fn writer_and_console_try_with_config_validate_json_options() {
     }
   }
 
-  let valid_buf = SharedBuf::default();
-  let valid_writer =
-    WriterExporter::try_with_config(valid_buf, ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::GCP)).expect("valid JSON WriterExporter should succeed");
-  valid_writer.shutdown();
+  for preset in [JsonFormatOptions::CORDIS, JsonFormatOptions::GCP] {
+    let ok_cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(preset);
+    let valid_writer = WriterExporter::try_with_config(SharedBuf::default(), ok_cfg.clone()).expect("valid JSON WriterExporter should succeed");
+    valid_writer.shutdown();
+    let valid_console = ConsoleExporter::try_with_config(ok_cfg).expect("valid JSON ConsoleExporter should succeed");
+    valid_console.shutdown();
+  }
 }

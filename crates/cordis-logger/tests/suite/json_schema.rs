@@ -475,6 +475,15 @@ fn file_exporter_rejects_invalid_json_options_without_creating_files() {
     exp.shutdown();
     assert!(path.exists());
   }
+
+  // Valid JSON presets construct cleanly.
+  for (name, preset) in [("cordis.log", JsonFormatOptions::CORDIS), ("gcp.log", JsonFormatOptions::GCP)] {
+    let path = dir.path().join(name);
+    let cfg = FileExporterConfig::new(&path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(preset));
+    let exp = FileExporter::new(cfg).expect("valid JSON preset must construct FileExporter");
+    exp.shutdown();
+    assert!(path.exists());
+  }
 }
 
 #[test]
