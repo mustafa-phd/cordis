@@ -2380,3 +2380,68 @@ fn html_escape_16_to_127_dirty_and_clean_all_lengths_and_positions() {
     }
   }
 }
+
+#[test]
+fn is_safe_css_swar_chunk_offsets_and_first_mask_offset_le_contract() {
+  // Verify first_mask_offset against u64::from_le_bytes for every byte lane 0..8.
+  for lane in 0..8 {
+    let mut nul_word = *b"abcdefgh";
+    nul_word[lane] = 0;
+    assert_eq!(first_mask_offset(has_zero_byte(u64::from_le_bytes(nul_word))), lane, "nul lane={lane}");
+
+    let mut lt_word = *b"abcdefgh";
+    lt_word[lane] = b'<';
+    assert_eq!(first_mask_offset(swar_text_mask(u64::from_le_bytes(lt_word))), lane, "text lane={lane}");
+
+    let mut quote_word = *b"abcdefgh";
+    quote_word[lane] = b'"';
+    assert_eq!(first_mask_offset(swar_attr_mask(u64::from_le_bytes(quote_word))), lane, "attr lane={lane}");
+  }
+
+  // Verify clearing `0x80u64 << (off * 8)` visits multiple set lanes in strictly ascending order 0..8.
+  let mut multi_mask = swar_attr_mask(u64::from_le_bytes(*b"a<b\"c'd&"));
+  let mut visited = Vec::new();
+  while multi_mask != 0 {
+    let off = first_mask_offset(multi_mask);
+    visited.push(off);
+    multi_mask &= !(0x80u64 << (off * 8));
+  }
+  assert_eq!(visited, vec![1, 3, 5, 7]);
+
+  // Verify dangerous CSS tokens at every byte offset 0..8 inside both the first and second 8-byte chunks.
+  let tokens = [
+    "url(https://evil.test/x)", "expression(alert(1))", "@import 'x.css';", "content:\"unclosed", "content:'unclosed", "content:\"a\nb\"", "content:'a\nb'", r"a:\75rl(x)", "/* unclosed",
+    "u/**/rl(x)", "a:1;\0b:2;",
+  ];
+  for base in [0usize, 8] {
+    for off in 0..8 {
+      let pad = " ".repeat(base + off);
+      for tok in tokens {
+        let css = format!("{pad}{tok}        ");
+        assert!(!is_safe_css(&css), "must reject token={tok:?} at base={base} off={off}");
+      }
+    }
+  }
+
+  // Multiple special bytes within a single 8-byte chunk must be processed strictly from i + 0 to i + 7.
+  for off in 0..8 {
+    let pad = " ".repeat(off);
+    // Comment jump at earliest byte skips safe text containing `url(` inside the comment.
+    assert!(is_safe_css(&format!("{pad}/*url(*/a:1;")), "safe comment jump at off={off}");
+    // Safe comment jump followed by a dangerous token after the comment must still be rejected.
+    assert!(!is_safe_css(&format!("{pad}/*ok*/url(x)")), "post-comment url( at off={off}");
+    // Special byte (`-`, `:`) before a dangerous token or fallback trigger in the same 8-byte chunk.
+    assert!(!is_safe_css(&format!("{pad}a:b;\"bad")), "same-chunk quote fallback at off={off}");
+    assert!(!is_safe_css(&format!("{pad}a-b;url(x)")), "same-chunk dash then url( at off={off}");
+  }
+
+  // Inputs shorter than 8 bytes continue using the scalar tail loop.
+  for short_bad in ["url(x)", "\0", "/*x", "\"a", "'a", "@import", "a:1;\0"] {
+    assert!(short_bad.len() < 8);
+    assert!(!is_safe_css(short_bad), "short bad CSS must be rejected: {short_bad:?}");
+  }
+  for short_ok in ["", "a:1;", "/*a*/", "a-b:1"] {
+    assert!(short_ok.len() < 8);
+    assert!(is_safe_css(short_ok), "short safe CSS must be allowed: {short_ok:?}");
+  }
+}
