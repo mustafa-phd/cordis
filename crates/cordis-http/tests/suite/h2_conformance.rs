@@ -16,6 +16,7 @@ const FRAME_DATA: u8 = 0x00;
 const FRAME_HEADERS: u8 = 0x01;
 const FRAME_RST_STREAM: u8 = 0x03;
 const FRAME_SETTINGS: u8 = 0x04;
+const FRAME_PUSH_PROMISE: u8 = 0x05;
 const FRAME_PING: u8 = 0x06;
 const FRAME_GOAWAY: u8 = 0x07;
 const FRAME_WINDOW_UPDATE: u8 = 0x08;
@@ -131,7 +132,16 @@ where
 
 const H2_ERR_NO_ERROR: u32 = 0x0;
 const H2_ERR_PROTOCOL_ERROR: u32 = 0x1;
+const H2_ERR_FLOW_CONTROL_ERROR: u32 = 0x3;
+const H2_ERR_FRAME_SIZE_ERROR: u32 = 0x6;
 const H2_ERR_COMPRESSION_ERROR: u32 = 0x9;
+
+fn h2_setting(id: u16, value: u32) -> [u8; 6] {
+  let mut out = [0u8; 6];
+  out[0..2].copy_from_slice(&id.to_be_bytes());
+  out[2..6].copy_from_slice(&value.to_be_bytes());
+  out
+}
 
 fn assert_h2_protocol_rejection(err: &cordis_http::HttpError, label: &str) {
   let is_protocol = err.code() == Some(HttpErrorCode::ProtocolError);
@@ -521,5 +531,130 @@ async fn rfc9113_h2_client_rejects_hpack_continuation_window_update_and_cl_misma
     assert_h2_protocol_rejection(&err, label);
     let wire = timed(wire_rx, "Content-Length mismatch wire error frame").await.expect("wire channel");
     assert!(matches!(wire, Some((FRAME_RST_STREAM | FRAME_GOAWAY, H2_ERR_PROTOCOL_ERROR))), "{label} must emit RST_STREAM/GOAWAY(PROTOCOL_ERROR), got: {wire:?}");
+  }
+}
+
+#[tokio::test]
+async fn rfc9113_h2_client_rejects_malformed_settings_window_overflow_ping_stream0_and_push_promise() {
+  let _guard = tls_cache_read_guard().await;
+
+  // 1. Out-of-range peer SETTINGS (RFC 9113 §6.5.2):
+  //    ENABLE_PUSH (0x2) > 1 -> PROTOCOL_ERROR
+  //    INITIAL_WINDOW_SIZE (0x4) > 2^31-1 -> FLOW_CONTROL_ERROR
+  //    MAX_FRAME_SIZE (0x5) < 16384 or > 16777215 -> PROTOCOL_ERROR
+  let settings_cases: &[(&str, [u8; 6], u32)] = &[
+    ("SETTINGS ENABLE_PUSH=2", h2_setting(0x0002, 2), H2_ERR_PROTOCOL_ERROR),
+    ("SETTINGS INITIAL_WINDOW_SIZE > 2^31-1", h2_setting(0x0004, 0x8000_0000), H2_ERR_FLOW_CONTROL_ERROR),
+    ("SETTINGS MAX_FRAME_SIZE < 16384", h2_setting(0x0005, 16_383), H2_ERR_PROTOCOL_ERROR),
+    ("SETTINGS MAX_FRAME_SIZE > 16777215", h2_setting(0x0005, 16_777_216), H2_ERR_PROTOCOL_ERROR),
+  ];
+  for &(label, payload, expected_err) in settings_cases {
+    let (wire_tx, wire_rx) = oneshot::channel::<Option<(u8, u32)>>();
+    let wire_tx = Arc::new(std::sync::Mutex::new(Some(wire_tx)));
+    let srv = spawn_h2_peer(move |stream, sid| {
+      let _ = write_h2_frame_sync(stream, FRAME_SETTINGS, 0x00, 0, &payload);
+      let obs = read_client_h2_error_code(stream, sid);
+      if let Some(tx) = wire_tx.lock().unwrap().take() {
+        let _ = tx.send(obs);
+      }
+    })
+    .await;
+    let (_ctx, client) = h2_client();
+    let err = timed(client.get(format!("https://127.0.0.1:{}/bad-settings", srv.port())).send(), label).await.expect_err(&format!("{label} must be rejected"));
+    assert_h2_protocol_rejection(&err, label);
+    let wire = timed(wire_rx, "SETTINGS wire error frame").await.expect("wire channel");
+    assert_eq!(wire, Some((FRAME_GOAWAY, expected_err)), "{label}: expected GOAWAY({expected_err:#x}), got: {wire:?}");
+  }
+
+  // 2. Peer WINDOW_UPDATE overflow above 2^31 - 1 (RFC 9113 §6.9.1): connection-level and stream-level.
+  for (label, conn_level) in [("connection WINDOW_UPDATE overflow", true), ("stream WINDOW_UPDATE overflow", false)] {
+    let (wire_tx, wire_rx) = oneshot::channel::<Option<(u8, u32)>>();
+    let wire_tx = Arc::new(std::sync::Mutex::new(Some(wire_tx)));
+    let srv = spawn_h2_peer(move |stream, sid| {
+      let target_sid = if conn_level { 0 } else { sid };
+      let _ = write_h2_frame_sync(stream, FRAME_WINDOW_UPDATE, 0x00, target_sid, &0x7FFF_FFFFu32.to_be_bytes());
+      let obs = read_client_h2_error_code(stream, sid);
+      if let Some(tx) = wire_tx.lock().unwrap().take() {
+        let _ = tx.send(obs);
+      }
+    })
+    .await;
+    let (_ctx, client) = h2_client();
+    let err = timed(client.get(format!("https://127.0.0.1:{}/wu-overflow", srv.port())).send(), label).await.expect_err(&format!("{label} must be rejected"));
+    assert_h2_protocol_rejection(&err, label);
+    let wire = timed(wire_rx, "WINDOW_UPDATE overflow wire error frame").await.expect("wire channel");
+    if conn_level {
+      assert_eq!(wire, Some((FRAME_GOAWAY, H2_ERR_FLOW_CONTROL_ERROR)), "{label} must emit GOAWAY(FLOW_CONTROL_ERROR), got: {wire:?}");
+    } else {
+      assert!(matches!(wire, Some((FRAME_RST_STREAM | FRAME_GOAWAY, H2_ERR_FLOW_CONTROL_ERROR))), "{label} must emit RST_STREAM/GOAWAY(FLOW_CONTROL_ERROR), got: {wire:?}");
+    }
+  }
+
+  // 3. Invalid peer PING (RFC 9113 §6.7): non-zero stream (PROTOCOL_ERROR) and payload length != 8 (FRAME_SIZE_ERROR).
+  let ping_cases: &[(&str, bool, &[u8], u32)] = &[("PING on non-zero stream", true, &[0u8; 8], H2_ERR_PROTOCOL_ERROR), ("PING with payload length 4", false, &[0u8; 4], H2_ERR_FRAME_SIZE_ERROR)];
+  for &(label, use_stream_id, payload, expected_err) in ping_cases {
+    let payload = payload.to_vec();
+    let (wire_tx, wire_rx) = oneshot::channel::<Option<(u8, u32)>>();
+    let wire_tx = Arc::new(std::sync::Mutex::new(Some(wire_tx)));
+    let srv = spawn_h2_peer(move |stream, sid| {
+      let target_sid = if use_stream_id { sid } else { 0 };
+      let _ = write_h2_frame_sync(stream, FRAME_PING, 0x00, target_sid, &payload);
+      let obs = read_client_h2_error_code(stream, sid);
+      if let Some(tx) = wire_tx.lock().unwrap().take() {
+        let _ = tx.send(obs);
+      }
+    })
+    .await;
+    let (_ctx, client) = h2_client();
+    let err = timed(client.get(format!("https://127.0.0.1:{}/bad-ping", srv.port())).send(), label).await.expect_err(&format!("{label} must be rejected"));
+    assert_h2_protocol_rejection(&err, label);
+    let wire = timed(wire_rx, "PING wire error frame").await.expect("wire channel");
+    assert_eq!(wire, Some((FRAME_GOAWAY, expected_err)), "{label}: expected GOAWAY({expected_err:#x}), got: {wire:?}");
+  }
+
+  // 4. Peer DATA and RST_STREAM on stream 0 (RFC 9113 §6.1 / §6.4 -> GOAWAY(PROTOCOL_ERROR)).
+  let stream0_cases: &[(&str, u8, &[u8])] = &[("DATA on stream 0", FRAME_DATA, b"bad"), ("RST_STREAM on stream 0", FRAME_RST_STREAM, &[0, 0, 0, 0])];
+  for &(label, ftype, payload) in stream0_cases {
+    let payload = payload.to_vec();
+    let (wire_tx, wire_rx) = oneshot::channel::<Option<(u8, u32)>>();
+    let wire_tx = Arc::new(std::sync::Mutex::new(Some(wire_tx)));
+    let srv = spawn_h2_peer(move |stream, sid| {
+      let _ = write_h2_frame_sync(stream, ftype, 0x00, 0, &payload);
+      let obs = read_client_h2_error_code(stream, sid);
+      if let Some(tx) = wire_tx.lock().unwrap().take() {
+        let _ = tx.send(obs);
+      }
+    })
+    .await;
+    let (_ctx, client) = h2_client();
+    let err = timed(client.get(format!("https://127.0.0.1:{}/stream0", srv.port())).send(), label).await.expect_err(&format!("{label} must be rejected"));
+    assert_h2_protocol_rejection(&err, label);
+    let wire = timed(wire_rx, "stream-0 wire error frame").await.expect("wire channel");
+    assert_eq!(wire, Some((FRAME_GOAWAY, H2_ERR_PROTOCOL_ERROR)), "{label} must emit GOAWAY(PROTOCOL_ERROR), got: {wire:?}");
+  }
+
+  // 5. Peer PUSH_PROMISE rejection when client advertises SETTINGS_ENABLE_PUSH=0 (RFC 9113 §6.6 / §8.4).
+  {
+    let (wire_tx, wire_rx) = oneshot::channel::<Option<(u8, u32)>>();
+    let wire_tx = Arc::new(std::sync::Mutex::new(Some(wire_tx)));
+    let srv = spawn_h2_peer(move |stream, sid| {
+      let promised_hdrs = h2_encode_literal_headers(&[(":method", "GET"), (":scheme", "https"), (":path", "/pushed"), (":authority", "127.0.0.1")]);
+      let mut push_payload = Vec::with_capacity(4 + promised_hdrs.len());
+      push_payload.extend_from_slice(&2u32.to_be_bytes());
+      push_payload.extend_from_slice(&promised_hdrs);
+      let _ = write_h2_frame_sync(stream, FRAME_PUSH_PROMISE, FLAG_END_HEADERS, sid, &push_payload);
+      let obs = read_client_h2_error_code(stream, sid);
+      if let Some(tx) = wire_tx.lock().unwrap().take() {
+        let _ = tx.send(obs);
+      }
+    })
+    .await;
+    let (_ctx, client) = h2_client();
+    let err = timed(client.get(format!("https://127.0.0.1:{}/push-promise", srv.port())).send(), "PUSH_PROMISE when ENABLE_PUSH=0")
+      .await
+      .expect_err("PUSH_PROMISE must be rejected when SETTINGS_ENABLE_PUSH=0");
+    assert_h2_protocol_rejection(&err, "PUSH_PROMISE when ENABLE_PUSH=0");
+    let wire = timed(wire_rx, "PUSH_PROMISE wire error frame").await.expect("wire channel");
+    assert_eq!(wire, Some((FRAME_GOAWAY, H2_ERR_PROTOCOL_ERROR)), "PUSH_PROMISE when ENABLE_PUSH=0 must emit GOAWAY(PROTOCOL_ERROR), got: {wire:?}");
   }
 }
