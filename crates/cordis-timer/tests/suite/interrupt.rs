@@ -1,17 +1,10 @@
-use crate::common::{ms, recv_msg};
+use crate::common::{DropSignal, ms, recv_msg};
 use cordis_core::Context;
 use cordis_timer::{FailurePolicy, JobContext, JobOptions, OverlapPolicy, TimerCompletedEvent, TimerFailedEvent, TimerRemovalReason, TimerRemovedEvent, TimerSchedule, TimerService};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
-
-struct DropSignal(mpsc::UnboundedSender<u64>, u64);
-impl Drop for DropSignal {
-  fn drop(&mut self) {
-    let _ = self.0.send(self.1);
-  }
-}
 
 #[tokio::test(start_paused = true)]
 async fn interrupt_returns_false_when_idle_paused_finished_or_cancelled() {
@@ -94,7 +87,7 @@ async fn interrupt_skip_repeating_honors_grace_period_and_preserves_schedule() {
         let dtx = dropped_tx.clone();
         async move {
           let run = jctx.run_number();
-          let _drop = DropSignal(dtx, run);
+          let _drop = DropSignal::unbounded(dtx, run);
           let _ = stx.send(run);
           match run {
             // Run 1: cooperative cleanup within grace period (20ms < 50ms).
@@ -192,7 +185,7 @@ async fn interrupt_buffer_one_preserves_pending_tick_manual_trigger_and_max_runs
       let dtx = dropped_tx.clone();
       async move {
         let run = jctx.run_number();
-        let _drop = DropSignal(dtx, run);
+        let _drop = DropSignal::unbounded(dtx, run);
         let _ = stx.send((run, jctx.is_manual_trigger()));
         if run <= 2 {
           jctx.cancelled().await;
@@ -255,7 +248,7 @@ async fn interrupt_cancel_other_fresh_and_chained() {
       let dtx = dropped_tx.clone();
       async move {
         let run = jctx.run_number();
-        let _drop = DropSignal(dtx, run);
+        let _drop = DropSignal::unbounded(dtx, run);
         let _ = stx.send(run);
         if run <= 3 {
           jctx.cancelled().await;
@@ -339,7 +332,7 @@ async fn interrupt_allow_all_aborts_all_concurrent_runs_and_preserves_schedule_a
         async move {
           let run = jctx.run_number();
           active.fetch_add(1, Ordering::SeqCst);
-          let _drop = DropSignal(dtx, run);
+          let _drop = DropSignal::unbounded(dtx, run);
           let _ = stx.send(run);
           if run <= 3 {
             jctx.cancelled().await;
@@ -430,7 +423,7 @@ async fn interrupt_oneshot_after_and_at() {
         let dtx = dropped_tx.clone();
         let sc = Arc::clone(&sc);
         async move {
-          let _drop = DropSignal(dtx, 1);
+          let _drop = DropSignal::unbounded(dtx, 1);
           let _ = stx.send(());
           jctx.cancelled().await;
           sc.store(true, Ordering::SeqCst);
@@ -464,7 +457,7 @@ async fn interrupt_oneshot_after_and_at() {
         let stx = started_tx.clone();
         let dtx = dropped_tx.clone();
         async move {
-          let _drop = DropSignal(dtx, 2);
+          let _drop = DropSignal::unbounded(dtx, 2);
           let _ = stx.send(());
           jctx.cancelled().await;
           std::future::pending::<()>().await;

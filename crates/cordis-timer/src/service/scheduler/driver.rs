@@ -371,7 +371,7 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
       (ev, dt, true)
     }
     InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff } => {
-      let (_, _, ev, dt) = finish_repeat_locked(
+      let out = finish_repeat_locked(
         sched,
         shard,
         &mut lock(&shard.inner),
@@ -379,10 +379,10 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
         Some(task_fn),
         &FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen, was_cron_backoff, disposition, mode: Ok((due_deadline, cron_target)) },
       );
-      (ev, dt, false)
+      (out.evicted, out.dropped_task, false)
     }
     InlineRepeatKind::CancelOther { run_gen, resched_gen, was_cron_backoff } => {
-      let (_, _, ev, dt) = finish_repeat_locked(
+      let out = finish_repeat_locked(
         sched,
         shard,
         &mut lock(&shard.inner),
@@ -390,7 +390,7 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
         Some(task_fn),
         &FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen, was_cron_backoff, disposition, mode: Err(run_gen) },
       );
-      (ev, dt, true)
+      (out.evicted, out.dropped_task, true)
     }
   };
   drop(dt);

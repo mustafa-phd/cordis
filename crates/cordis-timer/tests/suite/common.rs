@@ -7,7 +7,7 @@ use cordis_timer::TimerService;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
   Arc, Mutex,
-  atomic::{AtomicBool, Ordering},
+  atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -80,6 +80,77 @@ impl Drop for DropFlag {
       let _ = tx.send(());
     }
   }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum DropSignal {
+  Oneshot(Option<oneshot::Sender<()>>),
+  Unbounded(mpsc::UnboundedSender<u64>, u64),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DropSignal {
+  pub(crate) fn oneshot(tx: Option<oneshot::Sender<()>>) -> Self {
+    Self::Oneshot(tx)
+  }
+
+  pub(crate) fn unbounded(tx: mpsc::UnboundedSender<u64>, val: u64) -> Self {
+    Self::Unbounded(tx, val)
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for DropSignal {
+  fn drop(&mut self) {
+    match self {
+      Self::Oneshot(tx) => {
+        if let Some(tx) = tx.take() {
+          let _ = tx.send(());
+        }
+      }
+      Self::Unbounded(tx, val) => {
+        let _ = tx.send(*val);
+      }
+    }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ActiveGuard {
+  active: Arc<AtomicUsize>,
+  dropped_tx: Option<mpsc::UnboundedSender<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ActiveGuard {
+  pub(crate) fn new(active: Arc<AtomicUsize>) -> Self {
+    Self { active, dropped_tx: None }
+  }
+
+  pub(crate) fn with_signal(active: Arc<AtomicUsize>, dropped_tx: mpsc::UnboundedSender<()>) -> Self {
+    Self { active, dropped_tx: Some(dropped_tx) }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ActiveGuard {
+  fn drop(&mut self) {
+    self.active.fetch_sub(1, Ordering::SeqCst);
+    if let Some(tx) = &self.dropped_tx {
+      let _ = tx.send(());
+    }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn wait_for_alive_tasks(metrics: &tokio::runtime::RuntimeMetrics, expected: usize, what: &str) {
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while metrics.num_alive_tasks() != expected {
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .unwrap_or_else(|_| panic!("timed out waiting for {what}: expected {expected} alive tasks, got {}", metrics.num_alive_tasks()));
 }
 
 #[cfg(not(target_arch = "wasm32"))]

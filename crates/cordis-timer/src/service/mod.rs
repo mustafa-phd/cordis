@@ -17,8 +17,8 @@ use cordis_core::lock::lock;
 use cordis_core::{AbortSignal, AbortSubscription, BoxFuture, Context, CoreError, Service};
 use handle::NONE_TS;
 use scheduler::{
-  AfterTask, CtxTask, IntoRunOutcome, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MIN_INTERVAL, RepeatSpec, RepeatTask, RunOutcome, Scheduler, Shard, ZeroArgTask, apply_cron_options,
-  collect_active_list_into, current_scheduler, fiber_key_of, is_context_live, schedule_after_job, schedule_repeat_job, standby_current, validate_options,
+  AfterTask, CtxTask, DrainedStep, GroupMutation, IntoRunOutcome, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MIN_INTERVAL, RepeatSpec, RepeatTask, RunOutcome, Scheduler, Shard, ZeroArgTask,
+  apply_cron_options, collect_active_list_into, current_scheduler, fiber_key_of, is_context_live, schedule_after_job, schedule_repeat_job, standby_current, validate_options,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -326,8 +326,8 @@ impl TimerService {
     current_scheduler().map_or(0, |s| {
       let now = s.now_on_runtime();
       s.mutate_group(group, |_shard, inner, slot| {
-        let (p, top) = Shard::pause_slot_locked(inner, slot, now);
-        (p, None, p && top && inner.take_notify_token(), None)
+        let (changed, top) = Shard::pause_slot_locked(inner, slot, now);
+        GroupMutation { changed, driver_gen: None, should_notify: changed && top && inner.take_notify_token(), evicted: None }
       })
     })
   }
@@ -335,7 +335,14 @@ impl TimerService {
     current_scheduler().map_or(0, |s| {
       let now = s.now_on_runtime();
       let now_ms = s.clock.now_ms_at(now);
-      s.mutate_group(group, |shard, inner, slot| shard.resume_slot_locked(inner, slot, now, now_ms).map_or((false, None, false, None), |(dg, n, ev)| (true, dg, n, ev)))
+      s.mutate_group(group, |shard, inner, slot| {
+        shard.resume_slot_locked(inner, slot, now, now_ms).map_or_else(GroupMutation::default, |(driver_gen, should_notify, evicted)| GroupMutation {
+          changed: true,
+          driver_gen,
+          should_notify,
+          evicted,
+        })
+      })
     })
   }
   pub fn cancel_group(&self, group: &str) -> usize {
@@ -353,7 +360,10 @@ impl TimerService {
     current_scheduler().map_or_else(Vec::new, |s| {
       Self::collect_jobs(&s, s.used_shards.load(Ordering::Acquire), s.sum_shards(|sh| sh.sync.active_count.load(Ordering::Acquire)), |shard, out| {
         if shard.sync.has_pending_evictions.load(Ordering::Acquire) {
-          shard.run_drained(Some(&s), |_, i| (collect_active_list_into(out, &i.slots, i.active_head, LIST_ACTIVE, false), None, None, false));
+          shard.run_drained(Some(&s), |_, i| {
+            collect_active_list_into(out, &i.slots, i.active_head, LIST_ACTIVE, false);
+            DrainedStep::new(())
+          });
         } else if shard.sync.live_count.load(Ordering::Acquire) != 0 {
           let i = lock(&shard.inner);
           collect_active_list_into(out, &i.slots, i.active_head, LIST_ACTIVE, false);
