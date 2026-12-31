@@ -7,7 +7,7 @@ use super::{
 use crate::{
   context::Context,
   fiber::{Disposable, EffectEntry},
-  utils::{AbortSignal, CoreError, catch_sync, hash_str_const, lock::lock, wait_with},
+  utils::{AbortSignal, CatchFuture, CoreError, PollStep, await_poll_step, catch_sync, hash_str_const, lock::lock, wait_with},
 };
 use futures_util::future::BoxFuture;
 use std::{
@@ -18,7 +18,7 @@ use std::{
     Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
   },
-  task::{Context as TaskContext, Poll},
+  task::Context as TaskContext,
 };
 
 pub(super) struct WaitWhenState<T, P>(&'static str, P, Mutex<Option<tokio::sync::oneshot::Sender<T>>>, Arc<OnceLock<Weak<EffectEntry>>>, Arc<AtomicBool>);
@@ -79,7 +79,7 @@ macro_rules! run_bail_loop {
   }};
 }
 
-type BailAsyncPending<P, R> = (Arc<HookSnap>, usize, Option<Arc<P>>, BoxFuture<'static, Result<Option<R>, CoreError>>);
+type BailAsyncPending<P, R> = (Arc<HookSnap>, usize, Option<Arc<P>>, CatchFuture<Result<Option<R>, CoreError>>);
 type FastBailAsyncPoll<P, R> = Result<Result<Option<R>, CoreError>, Box<BailAsyncPending<P, R>>>;
 
 impl Context {
@@ -178,19 +178,17 @@ impl Context {
       for (off, f) in fast[start_idx..last].iter().enumerate() {
         let i = start_idx + off;
         if EventBus::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, i, payload.as_ref()) {
-          let mut fut = f(Arc::clone(&payload));
-          match fut.as_mut().poll(cx) {
-            Poll::Ready(Ok(None)) => {}
-            Poll::Ready(res) => return Ok(res),
-            Poll::Pending => return Err(Box::new((Arc::clone(snap), i + 1, Some(payload), fut))),
+          match f(Arc::clone(&payload), cx) {
+            PollStep::Ready(Ok(None)) => {}
+            PollStep::Ready(res) => return Ok(res),
+            PollStep::Pending(fut) => return Err(Box::new((Arc::clone(snap), i + 1, Some(payload), fut))),
           }
         }
       }
       if EventBus::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, last, payload.as_ref()) {
-        let mut fut = fast[last](payload);
-        match fut.as_mut().poll(cx) {
-          Poll::Ready(res) => return Ok(res),
-          Poll::Pending => return Err(Box::new((Arc::clone(snap), len, None, fut))),
+        match fast[last](payload, cx) {
+          PollStep::Ready(res) => return Ok(res),
+          PollStep::Pending(fut) => return Err(Box::new((Arc::clone(snap), len, None, fut))),
         }
       }
     }
@@ -211,10 +209,9 @@ impl Context {
           && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch
           && let FastSlice::One(f) = fast
         {
-          let mut fut = f(inp.take()?);
-          return Some(match fut.as_mut().poll(cx) {
-            Poll::Ready(res) => Ok(res),
-            Poll::Pending => Err(Box::new((Arc::clone(snap), 1, None, fut))),
+          return Some(match f(inp.take()?, cx) {
+            PollStep::Ready(res) => Ok(res),
+            PollStep::Pending(fut) => Err(Box::new((Arc::clone(snap), 1, None, fut))),
           });
         }
         Some(Self::poll_fast_bail_async(cx, snap, &shard.dispose_epoch, &ctx.inner.scope, 0, fast.as_slice(), inp.take()?))
@@ -236,6 +233,6 @@ impl Context {
     let Some(s) = self.inner.root.events.shard_hashed(const { hash_str_const(E::NAME) }).load_topic_snap(E::NAME) else {
       return (Ok(None), TRACED.then(|| (DispatchReport::empty(E::NAME), Vec::new(), Vec::new())));
     };
-    run_bail_loop!(self, TRACED, E, R, &s.entries, EventListenerKind::Async, TypedAsync<E::Payload, Option<R>>, payload.as_ref(), |f, _idx| f(Arc::clone(&payload)).await)
+    run_bail_loop!(self, TRACED, E, R, &s.entries, EventListenerKind::Async, TypedAsync<E::Payload, Option<R>>, payload.as_ref(), |f, _idx| await_poll_step(|cx| f(Arc::clone(&payload), cx)).await)
   }
 }

@@ -53,9 +53,6 @@ impl Default for EventBus {
 impl Drop for EventBus {
   fn drop(&mut self) {
     EVENT_TLS_DROP_GEN.fetch_add(1, Ordering::Release);
-    for sh in &self.shards {
-      sh.clear_tls_slots();
-    }
   }
 }
 
@@ -77,7 +74,7 @@ impl EventBus {
     visit_buckets[F: FnMut(&str, &[Arc<HookEntry>]) -> bool](f: F) -> bool => |s| { let mut f = f; s.live_hooks.load(Ordering::Acquire) != 0 && (s.shards.iter().any(|sh| sh.visit_topics(&mut f)) || (s.wildcards.has_any_for(false) && s.wildcards.visit_all(f))) };
     set_listener_observer(hook: Option<Arc<ListenerObserverHook>>) -> () => |s| { let (st, has_obs) = (lock(&s.trace_state), hook.is_some()); s.listener_observer.store(hook); s.observer_active.store(has_obs, Ordering::Release); s.set_shards_bit(TRACE_ACTIVE_BIT, st.active() || has_obs); };
     set_tracing(enabled: bool) -> () => |s| { let mut st = lock(&s.trace_state); let was = st.active(); st.manual_enabled = enabled; (was != st.active()).then(|| s.sync_trace_flag(st.active())); };
-    remove_entry(entry: &HookEntry) -> () => |s| match &entry.slot { HookSlot::Exact(nh, name, prio) => { let sh = s.shard_hashed(*nh); _ = sh.remove_items(&[(name, *prio, entry)]); sh.clear_tls_slots(); }, HookSlot::Wildcard(wk, prio) => _ = s.wildcards.remove_items(&[(wk.as_ref(), *prio, entry)]) };
+    remove_entry(entry: &HookEntry, already_bumped: bool) -> () => |s| match &entry.slot { HookSlot::Exact(nh, name, prio) => _ = s.shard_hashed(*nh).remove_items(&[(name, *prio, entry)], already_bumped), HookSlot::Wildcard(wk, prio) => _ = s.wildcards.remove_items(&[(wk.as_ref(), *prio, entry)]) };
     has_any_for_hashed(nh: u64, name: &str, scope: Option<&Scope>, sync_only: bool, caller_fiber: Option<&IdPath>) -> bool => |s| { let mut hit = false; if s.live_hooks.load(Ordering::Acquire) != 0 { s.visit_named(nh, name, sync_only, |es| { hit = es.iter().any(|h| (!sync_only || h.handler.wild_bits() != 2) && h.is_eligible(scope) && h.visible_to(caller_fiber)); hit }); } hit };
     count_hashed(nh: u64, name: &str, scope: Option<&Scope>, caller_fiber: Option<&IdPath>) -> usize => |s| { let mut n = 0; s.visit_named(nh, name, false, |es| { n += es.iter().filter(|h| h.is_eligible(scope) && h.visible_to(caller_fiber)).count(); false }); n };
     event_names(scope: Option<&Scope>, caller_fiber: Option<&IdPath>) -> Vec<String> => |s| { let mut names = Vec::new(); s.visit_buckets(|name, es| { if es.iter().any(|h| h.is_eligible(scope) && h.visible_to(caller_fiber)) { names.push(name.to_owned()); } false }); names.sort_unstable(); names.dedup(); names };
@@ -96,17 +93,14 @@ impl EventBus {
   }
   fn cleanup_once(&self, fired: &[Arc<HookEntry>]) {
     if let [h] = fired {
-      return self.remove_entry(h);
+      return self.remove_entry(h, false);
     }
     let (mut by_shard, mut wild_items) = (FastMap::<usize, Vec<_>>::default(), Vec::new());
     fired.iter().for_each(|h| match &h.slot {
       HookSlot::Exact(nh, name, prio) => by_shard.entry(Self::shard_idx(*nh)).or_default().push((*name, *prio, h.as_ref())),
       HookSlot::Wildcard(wk, prio) => wild_items.push((wk.as_ref(), *prio, h.as_ref())),
     });
-    by_shard.into_iter().for_each(|(i, items)| {
-      _ = self.shards[i].remove_items(&items);
-      self.shards[i].clear_tls_slots();
-    });
+    by_shard.into_iter().for_each(|(i, items)| _ = self.shards[i].remove_items(&items, false));
     (!wild_items.is_empty()).then(|| self.wildcards.remove_items(&wild_items));
   }
   #[cold]
@@ -216,23 +210,31 @@ impl EventBus {
     if EVENT_TLS_DROP_GEN.load(Ordering::Relaxed) != tls.drop_gen.get() {
       tls.sweep_other_buses(self.id);
     }
-    self.try_fast_snap::<E, R>(shard, name_hash, wild_sync_only, |snap| {
-      let cell = slot.cell.get_or_init(EventTlsCell::new);
-      if let Ok(mut g) = cell.snap.try_lock() {
-        *g = Some(Arc::clone(snap));
-        cell.stale.store(false, Ordering::Relaxed);
-        drop(g);
-        shard.register_tls_slot(cell);
-        if shard.version.load(Ordering::Acquire) == ver {
+    if slot.bus_id.get() != 0
+      && let Ok(mut g) = slot.lease.try_borrow_mut()
+    {
+      *g = std::sync::Weak::new();
+      slot.bus_id.set(0);
+      slot.ver.set(0);
+    }
+    let fs_guard = shard.fast_snap.load();
+    if let Some(entry) = fs_guard.as_ref().and_then(|s| s.lookup_entry(name_hash, E::NAME)) {
+      let cur_ver = shard.version.load(Ordering::Acquire);
+      if (cur_ver & TRACE_ACTIVE_BIT) == 0 && self.wild_snap_clean_fast(cur_ver, &entry.snap, wild_sync_only) {
+        if cur_ver == ver
+          && let Ok(mut g) = slot.lease.try_borrow_mut()
+        {
+          *g = entry.weak_lease(tls.lease_shard());
           slot.bus_id.set(self.id);
           slot.topic_hash.set(name_hash);
           slot.ver.set(ver);
-        } else if let Ok(mut g) = cell.snap.try_lock() {
-          *g = None;
         }
+        return on_hit(&entry.snap).map(Some);
       }
-      on_hit(snap)
-    })
+      return Err(());
+    }
+    drop(fs_guard);
+    self.try_fast_snap_miss(shard, E::NAME, wild_sync_only, on_hit)
   }
   #[inline(always)]
   pub(super) fn try_fast_snap_with_tls<E: EventKey, R>(
@@ -249,18 +251,16 @@ impl EventBus {
     if slot.ver.get() == ver
       && slot.bus_id.get() == self.id
       && slot.topic_hash.get() == name_hash
-      && let Some(cell) = slot.cell.get()
-      && let Ok(guard) = cell.snap.try_lock()
-      && let Some(snap) = guard.as_ref()
-      && Self::str_eq_fast(snap.topic, E::NAME)
+      && let Some(lease) = slot.lease.try_borrow().ok().and_then(|w| w.upgrade())
+      && Self::str_eq_fast(lease.topic, E::NAME)
     {
-      if self.wild_snap_clean_fast(ver, snap, wild_sync_only) {
-        let res = on_hit(snap).map(Some);
-        drop(guard);
-        if cell.stale.load(Ordering::Relaxed) {
-          cell.clear_if_stale();
-        }
-        return res;
+      if self.wild_snap_clean_fast(ver, &lease, wild_sync_only) {
+        return on_hit(&lease).map(Some);
+      }
+      drop(lease);
+      if let Ok(mut g) = slot.lease.try_borrow_mut() {
+        *g = std::sync::Weak::new();
+        slot.ver.set(0);
       }
       return Err(());
     }
@@ -309,7 +309,7 @@ impl EventBus {
     }
     entry.teardown(false);
     self.delta_live(entry.handler.wild_bits(), false);
-    self.remove_entry(entry);
+    self.remove_entry(entry, true);
     true
   }
   pub(super) fn remove_all_listeners(&self, name: Option<&str>, scope: &Scope, only_matching: bool, caller_fiber: Option<&IdPath>) -> usize {
@@ -330,21 +330,8 @@ impl EventBus {
     };
     match name.map(|n| (n, Self::parse_wild_name(n))) {
       Some((_, Some(wk))) => rm_wild(Some(&wk), &mut removed),
-      Some((n, None)) => {
-        let sh = self.shard_hashed(hash_str_const(n));
-        removed.extend(sh.remove_matching(Some(n), pred));
-        sh.clear_tls_slots();
-      }
-      None => {
-        (
-          self.shards.iter().for_each(|sh| {
-            removed.extend(sh.remove_matching(None, pred));
-            sh.clear_tls_slots();
-          }),
-          rm_wild(None, &mut removed),
-        )
-          .0
-      }
+      Some((n, None)) => removed.extend(self.shard_hashed(hash_str_const(n)).remove_matching(Some(n), pred)),
+      None => (self.shards.iter().for_each(|sh| removed.extend(sh.remove_matching(None, pred))), rm_wild(None, &mut removed)).0,
     }
     let count = removed.iter().filter(|h| h.state.swap(STATE_DEAD, Ordering::SeqCst) != STATE_DEAD).inspect(|h| (h.teardown(true), self.delta_live(h.handler.wild_bits(), false)).0).count();
     (had_wild.then(|| self.wildcards.ensure_clean()), count).1

@@ -4,6 +4,7 @@ mod common;
 mod core_insights;
 mod decorators;
 mod dx;
+mod eventbus_perf_and_inject;
 mod events;
 mod introspection_and_perf;
 mod lifecycle;

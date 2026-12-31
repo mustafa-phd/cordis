@@ -318,7 +318,7 @@ async fn cron_serial_skip_and_buffer_one_concurrent_reschedule_pause_cancel() {
         });
 
         barrier.wait();
-        gate.notify_waiters();
+        gate.notify_one();
 
         assert_eq!(t_resched.join().unwrap(), Ok(()), "policy={policy:?} round={round}: reschedule must succeed");
         assert!(t_pause.join().unwrap(), "policy={policy:?} round={round}: pause must succeed");
@@ -425,7 +425,7 @@ async fn cron_serial_skip_and_buffer_one_concurrent_reschedule_pause_cancel() {
         });
 
         barrier.wait();
-        gate.notify_waiters();
+        gate.notify_one();
 
         let resched_res = t_resched.join().unwrap();
         assert!(matches!(resched_res, Ok(()) | Err(ScheduleError::UnsupportedReschedule)), "unexpected reschedule result during cancel race: {resched_res:?}");

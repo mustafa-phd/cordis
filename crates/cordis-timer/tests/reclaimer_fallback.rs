@@ -56,6 +56,7 @@ fn wait_until_cond(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
 #[test]
 fn reclaim_falls_back_inline_when_worker_spawn_unavailable_and_recovers() {
   let _guard = ReclaimTestGuard::acquire();
+  __reclaim_test::enable_virtual_clock();
   __reclaim_test::set_spawn_disabled(true);
   assert!(!__reclaim_test::is_worker_live());
   assert_eq!(__reclaim_test::pending_len(), 0);
@@ -95,7 +96,16 @@ fn reclaim_falls_back_inline_when_worker_spawn_unavailable_and_recovers() {
     tokio::task::yield_now().await;
 
     // After grace window, background worker detaches the idle scheduler and drains the queue.
-    assert!(wait_until_cond(Duration::from_secs(3), || __reclaim_test::pending_len() == 0), "deferred reclaimer must drain pending entries after grace window");
+    assert!(
+      wait_until_cond(Duration::from_secs(3), || {
+        if __reclaim_test::pending_len() == 0 {
+          return true;
+        }
+        __reclaim_test::advance_virtual_clock(Duration::from_millis(600));
+        false
+      }),
+      "deferred reclaimer must drain pending entries after grace window"
+    );
     let h3 = timer.after_in(&root, Duration::from_secs(60), async {});
     let seq3 = job_seq(&h3);
     assert!(seq3.saturating_sub(seq2) >= SHARD_SEQ_BLOCK - 1, "idle scheduler must detach after grace window (seq2={seq2}, seq3={seq3})");
@@ -228,4 +238,80 @@ fn reclaim_heap_orders_earliest_ready_entries_first() {
       root.fiber().dispose().await.unwrap();
     });
   }
+}
+
+#[test]
+fn deferred_reclaim_detaches_after_grace_and_preserves_standby() {
+  let _guard = ReclaimTestGuard::acquire();
+  __reclaim_test::enable_virtual_clock();
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  rt.block_on(async {
+    let (root, timer) = (Context::new(), TimerService);
+
+    // 1. Standby must prevent deferred reclamation across the grace window.
+    assert!(timer.standby());
+    let hs1 = timer.after_in(&root, Duration::from_secs(60), async {});
+    let s_seq1 = job_seq(&hs1);
+    hs1.cancel();
+    tokio::task::yield_now().await;
+    __reclaim_test::advance_virtual_clock(Duration::from_millis(650));
+    assert!(wait_until_cond(Duration::from_secs(3), || __reclaim_test::pending_len() == 0), "standby grace entry must drain without detaching");
+    assert!(timer.is_standby(), "standby scheduler must not be detached by deferred reclaim");
+    let hs2 = timer.after_in(&root, Duration::from_secs(60), async {});
+    let s_seq2 = job_seq(&hs2);
+    assert!(s_seq2.saturating_sub(s_seq1) < SHARD_SEQ_BLOCK, "standby scheduler must stay warm without reallocation (s_seq1={s_seq1}, s_seq2={s_seq2})");
+    hs2.cancel();
+    assert!(timer.resume_all());
+    tokio::task::yield_now().await;
+
+    // 2. Non-standby idle scheduler stays warm during short gaps and detaches after grace window.
+    let h1 = timer.after_in(&root, Duration::from_secs(60), async {});
+    let seq1 = job_seq(&h1);
+    h1.cancel();
+    tokio::task::yield_now().await;
+
+    let h2 = timer.after_in(&root, Duration::from_secs(60), async {});
+    let seq2 = job_seq(&h2);
+    assert!(seq2.saturating_sub(seq1) < SHARD_SEQ_BLOCK, "scheduler must stay warm across transient idle gap");
+    h2.cancel();
+    tokio::task::yield_now().await;
+
+    // Advance virtual clock past up to 2x RECLAIM_GRACE (500ms) to allow single-flight re-arm -> scheduler must detach.
+    assert!(
+      wait_until_cond(Duration::from_secs(3), || {
+        if __reclaim_test::pending_len() == 0 {
+          return true;
+        }
+        __reclaim_test::advance_virtual_clock(Duration::from_millis(600));
+        false
+      }),
+      "idle scheduler must drain pending reclaim entries after grace window"
+    );
+    let h3 = timer.after_in(&root, Duration::from_secs(60), async {});
+    let seq3 = job_seq(&h3);
+    assert!(
+      (seq3 - 1) / SHARD_SEQ_BLOCK > (seq2 - 1) / SHARD_SEQ_BLOCK && seq3.saturating_sub(s_seq1) >= SHARD_SEQ_BLOCK,
+      "idle scheduler must detach after deferred reclaim grace window (s_seq1={s_seq1}, seq2={seq2}, seq3={seq3})"
+    );
+    h3.cancel();
+
+    // 3. Ephemeral runtime dropped without calling drain() shuts down cleanly.
+    std::thread::spawn(|| {
+      let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+      rt.block_on(async {
+        let ctx = Context::new();
+        let h = TimerService.after_in(&ctx, Duration::from_secs(60), async {});
+        h.cancel();
+        tokio::task::yield_now().await;
+        ctx.fiber().dispose().await.unwrap();
+      });
+      drop(rt);
+    })
+    .join()
+    .unwrap();
+
+    assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+    root.fiber().dispose().await.unwrap();
+  });
 }

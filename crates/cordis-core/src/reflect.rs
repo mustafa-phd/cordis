@@ -137,8 +137,52 @@ impl Inject {
     });
     self.required_count = required_count;
   }
-  pub(super) fn is_empty(&self) -> bool {
+  pub fn is_empty(&self) -> bool {
     self.entries.is_empty()
+  }
+  pub fn merge(self, other: &Self) -> Self {
+    if other.entries.is_empty() {
+      return self;
+    }
+    if self.entries.is_empty() {
+      return other.clone();
+    }
+    let mut entries = Vec::with_capacity(self.entries.len() + other.entries.len());
+    let mut required_count = 0usize;
+    let mut it_a = self.entries.into_iter().peekable();
+    let mut it_b = other.entries.iter().peekable();
+    while let (Some(a), Some(b)) = (it_a.peek(), it_b.peek()) {
+      match a.0.as_ref().cmp(b.0.as_ref()) {
+        std::cmp::Ordering::Less => {
+          if let Some(a) = it_a.next() {
+            required_count += usize::from(a.1);
+            entries.push(a);
+          }
+        }
+        std::cmp::Ordering::Greater => {
+          if let Some((k, req, meta)) = it_b.next() {
+            required_count += usize::from(*req);
+            entries.push((k.clone(), *req, meta.clone()));
+          }
+        }
+        std::cmp::Ordering::Equal => {
+          if let (Some((k_a, req_a, meta_a)), Some((_, req_b, meta_b))) = (it_a.next(), it_b.next()) {
+            let req = req_a || *req_b;
+            required_count += usize::from(req);
+            entries.push((k_a, req, meta_a.or_else(|| meta_b.clone())));
+          }
+        }
+      }
+    }
+    for a in it_a {
+      required_count += usize::from(a.1);
+      entries.push(a);
+    }
+    for (k, req, meta) in it_b {
+      required_count += usize::from(*req);
+      entries.push((k.clone(), *req, meta.clone()));
+    }
+    Self { entries, required_count }
   }
   pub(super) fn has_required(&self) -> bool {
     self.required_count > 0
