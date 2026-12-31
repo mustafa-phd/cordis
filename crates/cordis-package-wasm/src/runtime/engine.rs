@@ -73,7 +73,7 @@ pub fn validate_wasm_component_header(path: Option<&Path>, bytes: &[u8]) -> Resu
     v => Err(WasmHostError::InvalidArtifact { message: format!("{label} has unsupported WebAssembly header version {v:02x?}; expected Component Model header {WASM_COMPONENT_MODEL_VERSION:02x?}") }),
   }
 }
-pub fn validate_fs_root(sub_root: &str) -> Result<String, WasmHostError> {
+pub(crate) fn validate_fs_root_str(sub_root: &str) -> Result<&str, WasmHostError> {
   let t = sub_root.trim();
   if t.is_empty() {
     return Err(WasmHostError::InvalidManifest("manifest fs_root cannot be empty".into()));
@@ -99,7 +99,10 @@ pub fn validate_fs_root(sub_root: &str) -> Result<String, WasmHostError> {
   if !has_real_seg {
     return Err(WasmHostError::CapabilityDenied(format!("fs_root {sub_root:?} cannot be unconfined workspace root `.`; specify a confined subdirectory")));
   }
-  Ok(t.to_owned())
+  Ok(t)
+}
+pub fn validate_fs_root(sub_root: &str) -> Result<String, WasmHostError> {
+  validate_fs_root_str(sub_root).map(str::to_owned)
 }
 pub(super) fn default_plugin_name_from_path(path: &Path) -> String {
   path.file_stem().and_then(|s| s.to_str()).unwrap_or("wasm-plugin").to_owned()

@@ -36,6 +36,8 @@ pub enum WasmComponentWorld {
   WasiCliCommand,
 }
 pub use capability::{CapabilitySource, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, format_capability_denial, format_capability_denial_with_source};
+#[cfg(feature = "bridges")]
+pub(crate) use engine::validate_fs_root_str;
 pub use engine::{validate_fs_root, validate_wasm_component_header};
 #[cfg(feature = "bridge-template")]
 pub(crate) use handle::{ActivePluginStack, current_active_plugin_stack, with_inherited_plugin_stack};

@@ -391,3 +391,198 @@ fn outbound_host_matcher_preserves_leading_zero_port_80_in_fallback_patterns() {
     assert!(matches!(err, WasmHostError::InvalidManifest(_)), "expected InvalidManifest for {invalid:?}, got: {err:?}");
   }
 }
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn kv_borrowed_rpc_sync_and_wal_semantics_and_guards() {
+  use crate::common::{TempDir, escape_wat_bytes};
+  use cordis_package_wasm::bridges::kv_rpc_service;
+  use cordis_package_wasm::wire::services::kv::{KvDeleteRequest, KvDeleteResponse, KvGetRequest, KvGetResponse, KvSetRequest};
+  use cordis_package_wasm::{KvStore, PostcardWalBackend, WasmPluginObserver, WasmRpcCallerContext, decode_postcard, encode_postcard};
+
+  fn host_call_guest(service: &str, method: &str, req: &[u8]) -> Vec<u8> {
+    let defs = format!(
+      r#"(data (i32.const 1024) "{}") (data (i32.const 1280) "{}") (data (i32.const 1536) "{}")"#,
+      escape_wat_bytes(service.as_bytes()),
+      escape_wat_bytes(method.as_bytes()),
+      escape_wat_bytes(req),
+    );
+    let on_call = format!(
+      r#"(call $host_call (i32.const 1024) (i32.const {}) (i32.const 1280) (i32.const {}) (i32.const 1536) (i32.const {}) (i32.const 512))
+         (i32.store (i32.const 256) (i32.load (i32.const 512)))
+         (i32.store (i32.const 260) (i32.load (i32.const 516)))
+         (i32.store (i32.const 264) (i32.load (i32.const 520)))
+         (i32.const 256)"#,
+      service.len(),
+      method.len(),
+      req.len(),
+    );
+    compile_plugin("kv-borrowed-guest", PluginSpec { pages: 16, bump_start: 4096, host_call: true, defs: &defs, on_call: &on_call, ..Default::default() })
+  }
+
+  let ctx = Context::new();
+  let mem_store = KvStore::new();
+  let _mem_reg = ctx.provide_named("kv", Arc::new(kv_rpc_service(mem_store.clone()))).unwrap();
+
+  let wal_dir = TempDir::new("kv-borrowed-wal-reg");
+  let wal_path = wal_dir.path().join("kv.wal");
+  let wal_store = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).unwrap())).unwrap();
+  let _wal_reg = ctx.provide_named("kv_wal", Arc::new(kv_rpc_service(wal_store.clone()))).unwrap();
+
+  let loader = default_loader().with_allowed_inject(["kv", "kv_wal"]).with_allowed_kv_stores(["main"]);
+
+  // 1. In-memory set, get, and delete via WASM guest host::call (borrowed DynamicBorrowed path).
+  let set_req = encode_postcard(&KvSetRequest { store: "main".into(), key: "k1".into(), value: b"hello".to_vec() }).unwrap();
+  let obs = WasmPluginObserver::new();
+  let f = ctx
+    .use_component(loader.load_bytes("kv-set", host_call_guest("kv", "set", &set_req), ComponentOptions::new().with_inject(Inject::from_names(["kv"])).with_observer(obs.clone())).await.unwrap())
+    .unwrap();
+  f.await_active().await.unwrap();
+  obs.latest_handle().unwrap().call_service_bytes("t", "r", &[]).await.unwrap();
+  f.dispose().await.unwrap();
+
+  let get_req = encode_postcard(&KvGetRequest { store: "main".into(), key: "k1".into() }).unwrap();
+  let obs = WasmPluginObserver::new();
+  let f = ctx
+    .use_component(loader.load_bytes("kv-get", host_call_guest("kv", "get", &get_req), ComponentOptions::new().with_inject(Inject::from_names(["kv"])).with_observer(obs.clone())).await.unwrap())
+    .unwrap();
+  f.await_active().await.unwrap();
+  let get_resp: KvGetResponse = decode_postcard(&obs.latest_handle().unwrap().call_service_bytes("t", "r", &[]).await.unwrap()).unwrap();
+  assert_eq!(get_resp.value.as_deref(), Some(b"hello".as_slice()));
+  f.dispose().await.unwrap();
+
+  let del_req = encode_postcard(&KvDeleteRequest { store: "main".into(), key: "k1".into() }).unwrap();
+  let obs = WasmPluginObserver::new();
+  let f = ctx
+    .use_component(loader.load_bytes("kv-del", host_call_guest("kv", "delete", &del_req), ComponentOptions::new().with_inject(Inject::from_names(["kv"])).with_observer(obs.clone())).await.unwrap())
+    .unwrap();
+  f.await_active().await.unwrap();
+  let h = obs.latest_handle().unwrap();
+  let del1: KvDeleteResponse = decode_postcard(&h.call_service_bytes("t", "r", &[]).await.unwrap()).unwrap();
+  let del2: KvDeleteResponse = decode_postcard(&h.call_service_bytes("t", "r", &[]).await.unwrap()).unwrap();
+  assert!(del1.deleted, "first in-memory delete must return true");
+  assert!(!del2.deleted, "second in-memory delete must return false");
+  f.dispose().await.unwrap();
+
+  // 2. Persisted WAL set + delete via WASM guest host::call survives reopen.
+  let wal_set_a = encode_postcard(&KvSetRequest { store: "main".into(), key: "keep".into(), value: b"v1".to_vec() }).unwrap();
+  let wal_set_b = encode_postcard(&KvSetRequest { store: "main".into(), key: "drop".into(), value: b"v2".to_vec() }).unwrap();
+  let wal_del_b = encode_postcard(&KvDeleteRequest { store: "main".into(), key: "drop".into() }).unwrap();
+  for (name, meth, req) in [("w-set-a", "set", &wal_set_a), ("w-set-b", "set", &wal_set_b), ("w-del-b", "delete", &wal_del_b)] {
+    let obs = WasmPluginObserver::new();
+    let f = ctx
+      .use_component(loader.load_bytes(name, host_call_guest("kv_wal", meth, req), ComponentOptions::new().with_inject(Inject::from_names(["kv_wal"])).with_observer(obs.clone())).await.unwrap())
+      .unwrap();
+    f.await_active().await.unwrap();
+    obs.latest_handle().unwrap().call_service_bytes("t", "r", &[]).await.unwrap();
+    f.dispose().await.unwrap();
+  }
+  let reopened = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).unwrap())).unwrap();
+  assert_eq!(reopened.get("main", "keep").as_deref(), Some(b"v1".as_slice()));
+  assert_eq!(reopened.get("main", "drop"), None);
+
+  // 3. Payload-size enforcement on Ready responses from DynamicBorrowed.
+  mem_store.set("main".into(), "big".into(), vec![b'x'; 256], None).unwrap();
+  let tight_loader = permissive_loader(WasmResourceLimits { max_payload_bytes: 64, ..Default::default() }).with_allowed_inject(["kv"]).with_allowed_kv_stores(["main"]);
+  let big_req = encode_postcard(&KvGetRequest { store: "main".into(), key: "big".into() }).unwrap();
+  let obs = WasmPluginObserver::new();
+  let f = ctx
+    .use_component(tight_loader.load_bytes("kv-big", host_call_guest("kv", "get", &big_req), ComponentOptions::new().with_inject(Inject::from_names(["kv"])).with_observer(obs.clone())).await.unwrap())
+    .unwrap();
+  f.await_active().await.unwrap();
+  let err = obs.latest_handle().unwrap().call_service_bytes("t", "r", &[]).await.unwrap_err();
+  assert!(err.to_string().contains("maximum allowed payload") || err.to_string().contains("exceeds"), "expected payload size error, got: {err}");
+  f.dispose().await.unwrap();
+
+  // 4. Non-canonical varint frame rejection on borrowed get & delete.
+  let svc = kv_rpc_service(mem_store);
+  let host_caller = WasmRpcCallerContext::host();
+  let overlong = vec![0x84, 0x00, b'm', b'a', b'i', b'n', 0x01, b'k'];
+  for meth in ["get", "delete"] {
+    let err = svc.call_with_context(&host_caller, meth, overlong.clone()).await.unwrap_err();
+    assert!(err.contains("non-canonical"), "expected non-canonical error for {meth}, got: {err}");
+  }
+}
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn fs_bridge_write_url_and_untrimmed_root_regressions() {
+  use crate::common::TempDir;
+  use cordis_fs::{Fs, LocalFs, Stats};
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{
+    MkdirRequest, ReadFileRequest, ReadFileResponse, StatRequest, WriteFileRequest, WriteStreamChunkRequest, WriteStreamFinishRequest, WriteStreamOpenRequest, WriteStreamOpenResponse,
+  };
+  use cordis_package_wasm::{WasmRpcCallerContext, decode_postcard, encode_postcard};
+  use std::collections::HashSet;
+  use url::Url;
+
+  let dir = TempDir::new("fs-bridge-opt-reg");
+  let outside = TempDir::new("fs-bridge-opt-outside");
+  std::fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+  std::fs::create_dir_all(dir.path().join("sub").join("dir")).unwrap();
+
+  let root_url = Url::from_directory_path(dir.path()).unwrap();
+  let local_fs = Fs::new();
+  let _mount = local_fs.mount(root_url.as_str(), Arc::new(LocalFs::new())).unwrap();
+  let scope = WasmFsScope::new_async(local_fs, root_url).await.unwrap();
+  let rpc = fs_rpc_service(scope);
+  let host = WasmRpcCallerContext::host();
+
+  // 1. Create and overwrite file.
+  rpc.call_with_context(&host, "write_file", encode_postcard(&WriteFileRequest { path: "note.txt".into(), data: b"v1".to_vec() }).unwrap()).await.unwrap();
+  rpc.call_with_context(&host, "write_file", encode_postcard(&WriteFileRequest { path: "note.txt".into(), data: b"v2-overwritten".to_vec() }).unwrap()).await.unwrap();
+  let read_bytes = rpc.call_with_context(&host, "read_file", encode_postcard(&ReadFileRequest { path: "note.txt".into() }).unwrap()).await.unwrap();
+  let read_resp: ReadFileResponse = decode_postcard(&read_bytes).unwrap();
+  assert_eq!(read_resp.data, b"v2-overwritten");
+
+  // 2. Nested missing-parent mkdir (with and without trailing slash).
+  rpc.call_with_context(&host, "mkdir", encode_postcard(&MkdirRequest { path: "nested/a/b/c".into(), recursive: true }).unwrap()).await.unwrap();
+  rpc.call_with_context(&host, "mkdir", encode_postcard(&MkdirRequest { path: "trail_dir/".into(), recursive: false }).unwrap()).await.unwrap();
+  assert!(dir.path().join("nested/a/b/c").is_dir());
+  assert!(dir.path().join("trail_dir").is_dir());
+
+  // 3. write_stream_open (create and overwrite).
+  for payload in [b"stream-v1".as_slice(), b"stream-v2".as_slice()] {
+    let open_bytes = rpc.call_with_context(&host, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "streamed.txt".into() }).unwrap()).await.unwrap();
+    let open: WriteStreamOpenResponse = decode_postcard(&open_bytes).unwrap();
+    rpc.call_with_context(&host, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: open.stream_id, chunk: payload.to_vec() }).unwrap()).await.unwrap();
+    rpc.call_with_context(&host, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: open.stream_id }).unwrap()).await.unwrap();
+    assert_eq!(std::fs::read(dir.path().join("streamed.txt")).unwrap(), payload);
+  }
+
+  // 4. URL edge cases: spaces, `#`, `%20` in path segments.
+  rpc.call_with_context(&host, "mkdir", encode_postcard(&MkdirRequest { path: "dir with space".into(), recursive: true }).unwrap()).await.unwrap();
+  for special in ["dir with space/my file #1.txt", "dir with space/literal%20pct.txt"] {
+    rpc.call_with_context(&host, "write_file", encode_postcard(&WriteFileRequest { path: special.into(), data: special.as_bytes().to_vec() }).unwrap()).await.unwrap();
+    let st_bytes = rpc.call_with_context(&host, "stat", encode_postcard(&StatRequest { path: special.into() }).unwrap()).await.unwrap();
+    let st: Stats = decode_postcard(&st_bytes).unwrap();
+    assert_eq!(st.size, special.len() as u64);
+    let rd_bytes = rpc.call_with_context(&host, "read_file", encode_postcard(&ReadFileRequest { path: special.into() }).unwrap()).await.unwrap();
+    let rd: ReadFileResponse = decode_postcard(&rd_bytes).unwrap();
+    assert_eq!(rd.data, special.as_bytes());
+  }
+
+  // 5. Symlink leaf and symlink ancestor rejection.
+  #[cfg(unix)]
+  {
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), dir.path().join("leaf_link.txt")).unwrap();
+    let leaf_err = rpc.call_with_context(&host, "write_file", encode_postcard(&WriteFileRequest { path: "leaf_link.txt".into(), data: b"pwn".to_vec() }).unwrap()).await.unwrap_err();
+    assert!(leaf_err.contains("symlink leaf") || leaf_err.contains("escapes sandbox root"), "expected symlink leaf error, got: {leaf_err}");
+
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("dir_link")).unwrap();
+    let anc_err = rpc.call_with_context(&host, "write_file", encode_postcard(&WriteFileRequest { path: "dir_link/new.txt".into(), data: b"pwn".to_vec() }).unwrap()).await.unwrap_err();
+    assert!(anc_err.contains("symlink") || anc_err.contains("escapes sandbox root"), "expected symlink ancestor error, got: {anc_err}");
+  }
+
+  // 6. Untrimmed fs_root cache hits and invalid untrimmed fs_root rejection.
+  let untrimmed = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_fs_root(Some("  sub/dir  ".into()));
+  for i in 0..3 {
+    let data = format!("cached-{i}").into_bytes();
+    rpc.call_with_context(&untrimmed, "write_file", encode_postcard(&WriteFileRequest { path: "cached.txt".into(), data: data.clone() }).unwrap()).await.unwrap();
+    assert_eq!(std::fs::read(dir.path().join("sub/dir/cached.txt")).unwrap(), data);
+  }
+  let bad_untrimmed = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_fs_root(Some("  ../escape  ".into()));
+  let bad_err = rpc.call_with_context(&bad_untrimmed, "stat", encode_postcard(&StatRequest { path: "x".into() }).unwrap()).await.unwrap_err();
+  assert!(bad_err.contains("traversal") || bad_err.contains("escapes"), "expected traversal error, got: {bad_err}");
+}

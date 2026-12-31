@@ -494,10 +494,8 @@ impl WasmStoreState {
   }
   #[inline]
   fn dispatch_rpc_sync_or_future(&self, svc: &WasmRpcService, method: &str, payload: &[u8]) -> WasmRpcOutput {
-    if let Some(res) = svc.dispatch_sync_borrowed(&self.caller_context, method, payload) {
-      return WasmRpcOutput::Ready(res.and_then(|r| self.check_payload_size(r.len()).map(|()| r)));
-    }
-    match svc.dispatch_with_context(&self.caller_context, method, payload.to_vec()) {
+    let out = svc.dispatch_borrowed_with_context(&self.caller_context, method, payload).unwrap_or_else(|| svc.dispatch_with_context(&self.caller_context, method, payload.to_vec()));
+    match out {
       WasmRpcOutput::Ready(res) => WasmRpcOutput::Ready(res.and_then(|r| self.check_payload_size(r.len()).map(|()| r))),
       fut => fut,
     }

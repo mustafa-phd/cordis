@@ -120,41 +120,69 @@ fn url_within(boundary: &Url, target: &Url) -> bool {
   let (r, t) = (boundary.as_str(), target.as_str());
   if r.ends_with('/') { t == r.trim_end_matches('/') || t.starts_with(r) } else { t == r || (t.starts_with(r) && t.as_bytes().get(r.len()) == Some(&b'/')) }
 }
-fn ensure_dir_url(url: Url) -> Result<Url, WasmHostError> {
+fn ensure_dir_url(mut url: Url) -> Result<Url, WasmHostError> {
   assert_location(&url).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))?;
-  let s = url.as_str();
-  if s.ends_with('/') {
-    return Ok(url);
+  if !url.path().ends_with('/') {
+    url.path_segments_mut().map_err(|()| WasmHostError::CapabilityDenied("cannot-be-a-base url".to_owned()))?.push("");
   }
-  let mut buf = String::with_capacity(s.len() + 1);
-  buf.push_str(s);
-  buf.push('/');
-  Url::parse(&buf).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))
+  Ok(url)
 }
 fn strip_trailing_slash(url: &Url) -> Url {
-  if url.as_str().ends_with('/') && url.path() != "/" { Url::parse(url.as_str().trim_end_matches('/')).unwrap_or_else(|_| url.clone()) } else { url.clone() }
+  let mut out = url.clone();
+  let path = out.path();
+  if path.ends_with('/') && path != "/" {
+    let trailing = path.len() - path.trim_end_matches('/').len();
+    if let Ok(mut segs) = out.path_segments_mut() {
+      for _ in 0..trailing {
+        segs.pop_if_empty();
+      }
+    }
+  }
+  out
 }
 fn split_url_parent_leaf(url: &Url) -> Option<(Url, String)> {
-  let trimmed = url.as_str().trim_end_matches('/');
+  let trimmed = url.path().trim_end_matches('/');
   let slash = trimmed.rfind('/')?;
-  if slash <= url.scheme().len() + 2 {
-    return None;
+  let leaf = trimmed[slash + 1..].to_owned();
+  let trailing = url.path().len() - trimmed.len();
+  let mut parent = url.clone();
+  let mut segs = parent.path_segments_mut().ok()?;
+  for _ in 0..trailing {
+    segs.pop_if_empty();
   }
-  Some((Url::parse(&trimmed[..slash]).ok()?, trimmed[slash + 1..].to_owned()))
+  segs.pop();
+  drop(segs);
+  Some((parent, leaf))
 }
 fn append_url_segments(base: &Url, segments: &[String], trailing_slash: bool) -> Result<Url, String> {
-  let base_trimmed = base.as_str().trim_end_matches('/');
+  if base.cannot_be_a_base() {
+    return Err("failed to construct canonical target url: cannot-be-a-base url".to_owned());
+  }
+  if segments.is_empty() {
+    return if trailing_slash {
+      let mut out = base.clone();
+      if !out.path().ends_with('/') {
+        out.path_segments_mut().map_err(|()| "failed to construct canonical target url: cannot-be-a-base url".to_owned())?.push("");
+      }
+      Ok(out)
+    } else {
+      Ok(strip_trailing_slash(base))
+    };
+  }
+  let base_path = base.path().trim_end_matches('/');
   let extra: usize = segments.iter().map(|s| s.len() + 1).sum();
-  let mut out = String::with_capacity(base_trimmed.len() + extra + usize::from(trailing_slash));
-  out.push_str(base_trimmed);
+  let mut new_path = String::with_capacity(base_path.len() + extra + usize::from(trailing_slash));
+  new_path.push_str(base_path);
   for seg in segments {
-    out.push('/');
-    out.push_str(seg);
+    new_path.push('/');
+    new_path.push_str(seg);
   }
-  if trailing_slash && !out.ends_with('/') {
-    out.push('/');
+  if trailing_slash && !new_path.ends_with('/') {
+    new_path.push('/');
   }
-  Url::parse(&out).map_err(|e| format!("failed to construct canonical target url: {e}"))
+  let mut out = base.clone();
+  out.set_path(&new_path);
+  Ok(out)
 }
 
 #[derive(Clone)]
@@ -224,9 +252,9 @@ impl WasmFsScope {
   fn is_within_bounds(&self, canon_root: &Url, target: &Url) -> bool {
     url_within(canon_root, target) && self.parent_boundary.as_ref().is_none_or(|b| url_within(b, target))
   }
-  fn validate_sub_root(&self, sub_root: &str) -> Result<(String, Url), WasmHostError> {
-    let (valid, deny) = (crate::loader::validate_fs_root(sub_root)?, WasmHostError::CapabilityDenied);
-    let resolved = resolve_path(valid.as_str(), Some(&self.root_url)).map_err(|e| deny(format!("invalid fs_root {sub_root:?}: {e}")))?;
+  fn validate_sub_root<'a>(&self, sub_root: &'a str) -> Result<(&'a str, Url), WasmHostError> {
+    let (valid, deny) = (crate::runtime::validate_fs_root_str(sub_root)?, WasmHostError::CapabilityDenied);
+    let resolved = resolve_path(valid, Some(&self.root_url)).map_err(|e| deny(format!("invalid fs_root {sub_root:?}: {e}")))?;
     assert_location(&resolved).map_err(|e| deny(format!("invalid fs_root {sub_root:?}: {e}")))?;
     if !resolved.as_str().starts_with(self.root_url.as_str()) {
       return Err(deny(format!("access denied: fs_root {sub_root:?} escapes workspace root")));
@@ -325,7 +353,7 @@ impl WasmFsScope {
     if self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &lexical)) {
       return Err(escapes_err(vp));
     }
-    self.check_non_symlink(lexical.clone(), vp, "symlink leaf").await?;
+    let leaf_stat = self.check_non_symlink(lexical.clone(), vp, "symlink leaf").await?;
     let (bound_root, stop_url, require_under_self_root) = if let Ok(canon_root) = self.canonical_root_url().await {
       (canon_root.clone(), self.root_url.clone(), false)
     } else {
@@ -343,6 +371,13 @@ impl WasmFsScope {
       Ok(target)
     };
     let (mut cur, mut tail) = (lexical, Vec::new());
+    if leaf_stat.is_none() && cur.as_str().trim_end_matches('/') != stop_url.as_str().trim_end_matches('/') {
+      let Some((parent, leaf)) = split_url_parent_leaf(&cur) else {
+        return Err(escapes_err(vp));
+      };
+      tail.push(leaf);
+      cur = parent;
+    }
     loop {
       if require_under_self_root && cur.as_str().trim_end_matches('/') == stop_url.as_str().trim_end_matches('/') {
         return finish_target(&bound_root, &mut tail);
@@ -350,7 +385,9 @@ impl WasmFsScope {
       let inspect_fs = if require_under_self_root && !url_within(&self.root_url, &cur) { self.parent_fs.as_ref().unwrap_or(&self.fs) } else { &self.fs };
       match inspect_fs.realpath(cur.clone()).await {
         Ok(canon_ancestor) => {
-          self.check_non_symlink_with(inspect_fs, cur.clone(), vp, "symlink in write path").await?;
+          if leaf_stat.is_none() || !tail.is_empty() {
+            self.check_non_symlink_with(inspect_fs, cur.clone(), vp, "symlink in write path").await?;
+          }
           if !self.is_within_bounds(&bound_root, &canon_ancestor) {
             return Err(escapes_err(vp));
           }
@@ -375,7 +412,7 @@ impl WasmFsScope {
     let (valid, _resolved) = self.validate_sub_root(sub_root)?;
     let deny = WasmHostError::CapabilityDenied;
     let canon_parent_url = ensure_dir_url(self.canonical_root_url().await.map_err(deny)?.clone())?;
-    let resolved_under_canon = ensure_dir_url(resolve_path(valid.as_str(), Some(&canon_parent_url)).map_err(|e| deny(format!("invalid fs_root {sub_root:?}: {e}")))?)?;
+    let resolved_under_canon = ensure_dir_url(resolve_path(valid, Some(&canon_parent_url)).map_err(|e| deny(format!("invalid fs_root {sub_root:?}: {e}")))?)?;
     let parent_boundary = Some(self.parent_boundary.clone().unwrap_or_else(|| Arc::new(canon_parent_url)));
     match self.fs.lstat(strip_trailing_slash(&resolved_under_canon)).await {
       Ok(st) if st.entry_type == EntryType::Symlink => return Err(deny(format!("access denied: symlink in fs_root {sub_root:?} escapes sandbox root"))),
@@ -416,20 +453,17 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
     Box::pin(async move {
       let scope: Arc<WasmFsScope> = match caller.fs_root() {
         Some(sub) => {
-          if let Some(cached) = read(&scope_cache).get(sub).cloned() {
+          let key = sub.trim();
+          if let Some(cached) = read(&scope_cache).get(key).cloned() {
             cached
           } else {
-            let valid = crate::loader::validate_fs_root(sub).map_err(|e| e.to_string())?;
-            if let Some(cached) = read(&scope_cache).get(&valid).cloned() {
-              cached
+            let valid = crate::runtime::validate_fs_root_str(sub).map_err(|e| e.to_string())?;
+            let resolved = Arc::new(base_scope.sub_scope_async(valid).await.map_err(|e| e.to_string())?);
+            if resolved.is_canonicalized() {
+              let mut guard = write(&scope_cache);
+              if guard.len() < MAX_CACHED_SUB_SCOPES { Arc::clone(guard.entry(valid.to_owned()).or_insert_with(|| Arc::clone(&resolved))) } else { resolved }
             } else {
-              let resolved = Arc::new(base_scope.sub_scope_async(&valid).await.map_err(|e| e.to_string())?);
-              if resolved.is_canonicalized() {
-                let mut guard = write(&scope_cache);
-                if guard.len() < MAX_CACHED_SUB_SCOPES { Arc::clone(guard.entry(valid).or_insert_with(|| Arc::clone(&resolved))) } else { resolved }
-              } else {
-                resolved
-              }
+              resolved
             }
           }
         }

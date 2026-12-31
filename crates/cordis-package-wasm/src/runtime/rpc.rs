@@ -387,9 +387,13 @@ pub(crate) enum WasmRpcOutput {
 #[derive(Clone)]
 pub(super) enum WasmRpcHandler {
   Dynamic(WasmRpcDispatchHandler),
+  #[cfg(feature = "bridges")]
+  DynamicBorrowed(WasmRpcBorrowedDispatchHandler),
   SyncBorrowed(WasmRpcBorrowedSyncHandler),
 }
 type WasmRpcDispatchHandler = Arc<dyn Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> WasmRpcOutput + Send + Sync + 'static>;
+#[cfg(feature = "bridges")]
+type WasmRpcBorrowedDispatchHandler = Arc<dyn Fn(&WasmRpcCallerContext, &str, &[u8]) -> WasmRpcOutput + Send + Sync + 'static>;
 type WasmRpcBorrowedSyncHandler = Arc<dyn Fn(&WasmRpcCallerContext, &str, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static>;
 #[derive(Clone)]
 pub struct WasmRpcService {
@@ -404,8 +408,8 @@ impl WasmRpcService {
     Self { name: n.into(), handler: WasmRpcHandler::Dynamic(Arc::new(move |c, m, p| WasmRpcOutput::Future(h(c, m, p)))) }
   }
   #[cfg(feature = "bridges")]
-  pub(crate) fn new_dynamic_with_context<F: Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> WasmRpcOutput + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
-    Self { name: n.into(), handler: WasmRpcHandler::Dynamic(Arc::new(h)) }
+  pub(crate) fn new_dynamic_with_context<F: Fn(&WasmRpcCallerContext, &str, &[u8]) -> WasmRpcOutput + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
+    Self { name: n.into(), handler: WasmRpcHandler::DynamicBorrowed(Arc::new(h)) }
   }
   pub fn new_sync<F: Fn(&str, Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
     Self { name: n.into(), handler: WasmRpcHandler::Dynamic(Arc::new(move |_, m, p| WasmRpcOutput::Ready(h(m, p)))) }
@@ -419,15 +423,19 @@ impl WasmRpcService {
   pub fn name(&self) -> &str {
     &self.name
   }
-  pub(super) fn dispatch_sync_borrowed(&self, caller: &WasmRpcCallerContext, method: &str, payload: &[u8]) -> Option<Result<Vec<u8>, String>> {
+  pub(super) fn dispatch_borrowed_with_context(&self, caller: &WasmRpcCallerContext, method: &str, payload: &[u8]) -> Option<WasmRpcOutput> {
     match &self.handler {
-      WasmRpcHandler::SyncBorrowed(h) => Some(h(caller, method, payload)),
+      WasmRpcHandler::SyncBorrowed(h) => Some(WasmRpcOutput::Ready(h(caller, method, payload))),
+      #[cfg(feature = "bridges")]
+      WasmRpcHandler::DynamicBorrowed(h) => Some(h(caller, method, payload)),
       WasmRpcHandler::Dynamic(_) => None,
     }
   }
   pub(super) fn dispatch_with_context(&self, caller: &WasmRpcCallerContext, method: &str, payload: Vec<u8>) -> WasmRpcOutput {
     match &self.handler {
       WasmRpcHandler::Dynamic(h) => h(caller, method, payload),
+      #[cfg(feature = "bridges")]
+      WasmRpcHandler::DynamicBorrowed(h) => h(caller, method, &payload),
       WasmRpcHandler::SyncBorrowed(h) => WasmRpcOutput::Ready(h(caller, method, &payload)),
     }
   }
