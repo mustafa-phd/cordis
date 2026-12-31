@@ -4,6 +4,8 @@ A minimal **Go** WebAssembly Component Model plugin implementing the `cordis:plu
 
 It decodes binary `postcard` configuration during `guest.apply`, registers the `example` service via `host.provide`, handles `guest.on-call` RPC requests (zero JSON), invokes host services via `host.call`, and emits a `lifecycle:disposed` event via `host.emit` on shutdown.
 
+Contracts: [WIT index](../wit/README.md) · [binary wire format](../../crates/cordis-package-wasm/wit/wire-format.md) · [WASI HTTP](../../crates/cordis-package-wasm/wit/wasi-http/proxy.wit) · [WASI Cloud](../../crates/cordis-package-wasm/wit/wasi-cloud/world.wit)
+
 ## Prerequisites
 
 - [TinyGo](https://tinygo.org/) `>= 0.34` (with `wasip2` target support)
