@@ -6058,3 +6058,48 @@ fn recycle_message_clears_span_names_and_thread_metadata() {
     .join()
     .unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pooled_message_reflects_same_thread_logger_name_mutation() {
+  struct NameAndPtrObserver {
+    records: Mutex<Vec<(usize, String)>>,
+  }
+  impl Exporter for NameAndPtrObserver {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8())
+    }
+    fn export(&self, msg: &Message) -> Result<(), String> {
+      self.records.lock().unwrap().push((msg as *const Message as usize, msg.name.to_string()));
+      Ok(())
+    }
+  }
+
+  std::thread::spawn(|| {
+    let svc = LoggerService::with_buffer_capacity(0);
+    if let Some(id) = svc.console_exporter_id() {
+      svc.remove_exporter(id);
+    }
+    svc.refresh_env_log_filter_from(|_| None);
+    let obs = Arc::new(NameAndPtrObserver { records: Mutex::new(Vec::new()) });
+    svc.register_exporter(obs.clone());
+
+    let mut log = svc.logger("svc:original");
+    log.info(vec!["first".into()]);
+
+    log.name = "svc:mutated".into();
+    log.info(vec!["second".into()]);
+
+    log.name = "svc:original".into();
+    log.info(vec!["third".into()]);
+
+    let records = obs.records.lock().unwrap().clone();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].0, records[1].0, "second log must reuse recycled TLS Message: {records:?}");
+    assert_eq!(records[1].0, records[2].0, "third log must reuse recycled TLS Message: {records:?}");
+    let names: Vec<&str> = records.iter().map(|(_, n)| n.as_str()).collect();
+    assert_eq!(names, vec!["svc:original", "svc:mutated", "svc:original"]);
+  })
+  .join()
+  .unwrap();
+}

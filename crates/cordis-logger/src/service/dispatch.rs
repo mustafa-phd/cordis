@@ -140,7 +140,7 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
   {
     (m.sn, m.ts, m.kind, m.level, m.args, m.trace_id, m.span_id, m.parent_span_id, m.trace_flags, m.file, m.line) =
       (sn, ts, kind, level, args, trace_id, span_id, parent_span_id, trace_flags, file, line);
-    if !Arc::ptr_eq(&m.name, shared_name) && m.name.as_ref() != clamped_name {
+    if m.name.as_ref() != clamped_name {
       m.name = resolve_name();
     }
     crate::message::assign_arc(&mut m.span_name, span_meta.and_then(|sm| sm.name.as_ref()));
@@ -213,6 +213,9 @@ impl ExporterStatus {
     if reported_err == 0 {
       let shard = &self.ok_shards[shard_idx].0;
       if shard.load(Ordering::Relaxed) < sn {
+        #[cfg(not(target_arch = "wasm32"))]
+        shard.fetch_max(sn, Ordering::Release);
+        #[cfg(target_arch = "wasm32")]
         shard.store(sn, Ordering::Release);
       }
       return;
@@ -220,7 +223,7 @@ impl ExporterStatus {
     if sn <= reported_err {
       return;
     }
-    if recovery_ok_atom.load(Ordering::Relaxed) <= reported_err {
+    if recovery_ok_atom.load(Ordering::Relaxed) < sn {
       #[cfg(not(target_arch = "wasm32"))]
       recovery_ok_atom.fetch_max(sn, Ordering::Release);
       #[cfg(target_arch = "wasm32")]

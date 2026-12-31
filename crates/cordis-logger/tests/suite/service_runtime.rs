@@ -365,3 +365,164 @@ fn exporter_error_suppression_and_single_export_recovery_cycle() {
   }
   assert_eq!(error_reports(), 3);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn exporter_recovery_watermark_advances_past_multiple_successes_before_delayed_error() {
+  use std::sync::mpsc;
+  use std::time::Duration;
+
+  struct OrderedRecoveryExporter {
+    err3_entered: Mutex<Option<mpsc::Sender<()>>>,
+    err3_release: Mutex<Option<mpsc::Receiver<()>>>,
+  }
+  impl Exporter for OrderedRecoveryExporter {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())
+    }
+    fn export(&self, msg: &Message) -> Result<(), String> {
+      match msg.args.first().and_then(LogValue::as_str) {
+        Some("err-1") => Err("err-1".into()),
+        Some("ok-2") | Some("ok-5") => Ok(()),
+        Some("err-3") => {
+          if let Some(tx) = self.err3_entered.lock().unwrap().take() {
+            tx.send(()).expect("err-3 entered receiver dropped");
+          }
+          if let Some(rx) = self.err3_release.lock().unwrap().take() {
+            rx.recv_timeout(Duration::from_secs(5)).expect("err-3 release timed out");
+          }
+          Err("err-3".into())
+        }
+        Some("err-6") => Err("err-6".into()),
+        other => panic!("unexpected log arg: {other:?}"),
+      }
+    }
+  }
+
+  let (entered_tx, entered_rx) = mpsc::channel();
+  let (release_tx, release_rx) = mpsc::channel();
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+  let exp = Arc::new(OrderedRecoveryExporter { err3_entered: Mutex::new(Some(entered_tx)), err3_release: Mutex::new(Some(release_rx)) });
+  let obs = RecordingExporter::with_level(LoggerLevel::Trace);
+  svc.register_exporter(exp);
+  svc.register_exporter(obs.clone());
+
+  // Sequence: err(s1), ok(s2), ok(s5), delayed err(s3), err(s6) with s1 < s2 < s3 < s5 < s6.
+  // Separate threads ensure strictly increasing sequence batches across steps.
+  let s1_log = svc.logger("app:watermark");
+  s1_log.info(vec!["err-1".into()]);
+  s1_log.info(vec!["ok-2".into()]);
+
+  std::thread::scope(|s| {
+    let t_err3 = s.spawn(|| {
+      svc.logger("app:watermark").info(vec!["err-3".into()]);
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("err-3 did not enter export");
+
+    // Higher-sn success completes while err-3 is still in flight.
+    s.spawn(|| {
+      svc.logger("app:watermark").info(vec!["ok-5".into()]);
+    })
+    .join()
+    .unwrap();
+
+    // Release delayed err-3 after ok-5 has advanced the recovery watermark.
+    release_tx.send(()).unwrap();
+    t_err3.join().unwrap();
+
+    // Subsequent failure err-6 must be reported.
+    s.spawn(|| {
+      svc.logger("app:watermark").info(vec!["err-6".into()]);
+    })
+    .join()
+    .unwrap();
+  });
+
+  let err_msgs: Vec<String> =
+    obs.snapshot().into_iter().filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error).filter_map(|m| m.args.first().and_then(LogValue::as_str).map(str::to_owned)).collect();
+  assert_eq!(err_msgs, vec!["err-1", "err-6"], "delayed err-3 must not suppress subsequent err-6 after ok-5: {err_msgs:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn exporter_concurrent_record_ok_never_regresses_shard_watermark() {
+  use std::sync::Barrier;
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use std::sync::mpsc;
+  use std::time::Duration;
+
+  struct ConcurrentOkThenFailExporter {
+    fail_all: AtomicBool,
+    stale_entered: Mutex<Option<mpsc::Sender<()>>>,
+    stale_release: Mutex<Option<mpsc::Receiver<()>>>,
+  }
+  impl Exporter for ConcurrentOkThenFailExporter {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())
+    }
+    fn export(&self, msg: &Message) -> Result<(), String> {
+      if msg.args.first().and_then(LogValue::as_str) == Some("stale-err") {
+        if let Some(tx) = self.stale_entered.lock().unwrap().take() {
+          tx.send(()).expect("stale-err entered receiver dropped");
+        }
+        if let Some(rx) = self.stale_release.lock().unwrap().take() {
+          rx.recv_timeout(Duration::from_secs(5)).expect("stale-err release timed out");
+        }
+        return Err("stale-err".into());
+      }
+      if self.fail_all.load(Ordering::Acquire) { Err("fresh-err".into()) } else { Ok(()) }
+    }
+  }
+
+  // Spawn more threads than OK_SHARDS (32) so multiple threads contend on every shard while reported_err == 0.
+  const THREADS: usize = 64;
+  const PER_THREAD: usize = 64;
+
+  let (entered_tx, entered_rx) = mpsc::channel();
+  let (release_tx, release_rx) = mpsc::channel();
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+  let exp = Arc::new(ConcurrentOkThenFailExporter { fail_all: AtomicBool::new(false), stale_entered: Mutex::new(Some(entered_tx)), stale_release: Mutex::new(Some(release_rx)) });
+  let obs = RecordingExporter::with_level(LoggerLevel::Trace);
+  svc.register_exporter(exp.clone());
+  svc.register_exporter(obs.clone());
+
+  std::thread::scope(|s| {
+    // Pause a failure that acquired a low sn before the concurrent Ok burst.
+    let t_stale = s.spawn(|| {
+      svc.logger("app:mt").info(vec!["stale-err".into()]);
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("stale-err did not enter export");
+
+    let barrier = Barrier::new(THREADS);
+    std::thread::scope(|burst| {
+      for t in 0..THREADS {
+        let (svc, barrier) = (&svc, &barrier);
+        burst.spawn(move || {
+          let log = svc.logger(format!("app:mt:{t}"));
+          barrier.wait();
+          for i in 0..PER_THREAD {
+            log.info(vec![LogValue::Uint((t * PER_THREAD + i) as u64)]);
+          }
+        });
+      }
+    });
+
+    // All 64 concurrent Ok threads have finished recording while reported_err == 0.
+    // Release stale-err (lower sn), then emit a fresh failure (higher sn).
+    release_tx.send(()).unwrap();
+    t_stale.join().unwrap();
+
+    exp.fail_all.store(true, Ordering::Release);
+    s.spawn(|| {
+      svc.logger("app:mt").info(vec!["after-burst".into()]);
+    })
+    .join()
+    .unwrap();
+  });
+
+  let err_msgs: Vec<String> =
+    obs.snapshot().into_iter().filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error).filter_map(|m| m.args.first().and_then(LogValue::as_str).map(str::to_owned)).collect();
+  assert_eq!(err_msgs, vec!["stale-err", "fresh-err"], "concurrent record_ok must preserve monotonic shard watermarks: {err_msgs:?}");
+}
