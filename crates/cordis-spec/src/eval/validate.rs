@@ -472,7 +472,7 @@ impl CompiledSchema {
             false
           } else if let Some((seed, t)) = t {
             let h = hash_config_value_budgeted(v, d, *seed, steps).map_err(budget_err)?;
-            t.try_lookup_or_empty(h, steps, || EvalErr::Fatal(FatalKind::StepBudget), |i, s| deep_equal_budgeted(&sl[i], v, d, s).map_err(budget_err))?.is_ok()
+            try_lookup_or_empty_slice(&t.0, h, steps, || EvalErr::Fatal(FatalKind::StepBudget), |i, s| deep_equal_budgeted(&sl[i], v, d, s).map_err(budget_err))?.is_ok()
           } else {
             let mut hit = false;
             for x in sl {

@@ -97,7 +97,7 @@ pub(crate) fn try_lookup_or_empty_slice<E>(
   .map(|r| r.map(|(_, i)| i))
 }
 #[derive(Debug, Clone, Default)]
-pub(crate) struct SlotTable(pub(super) Box<[u32]>);
+pub(crate) struct SlotTable(pub(crate) Box<[u32]>);
 impl SlotTable {
   pub(crate) fn with_capacity(entries: usize) -> Self {
     Self(vec![EMPTY_SLOT; slot_table_cap(entries)].into_boxed_slice())
@@ -161,10 +161,6 @@ impl SlotTable {
   #[inline(always)]
   pub(crate) fn lookup_or_empty(&self, hash: u64, eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
     self.probe_infallible(hash, eq).map(|(_, i)| i)
-  }
-  #[inline(always)]
-  pub(crate) fn try_lookup_or_empty<E>(&self, hash: u64, steps: &mut usize, step_err: impl FnMut() -> E, eq: impl FnMut(usize, &mut usize) -> Result<bool, E>) -> Result<Result<usize, usize>, E> {
-    try_lookup_or_empty_slice(&self.0, hash, steps, step_err, eq)
   }
 }
 thread_local! { static SERDE_STATE: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) }; }
