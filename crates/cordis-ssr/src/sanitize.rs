@@ -1,4 +1,5 @@
 use crate::{
+  escape::{first_mask_offset, has_zero_byte},
   fragment::HeadElement,
   html::Attrs,
   http::{allowlisted_preload_params, is_protocol_relative, is_same_origin_path, lookup_sorted},
@@ -140,6 +141,100 @@ impl CssTokenMatcher {
     exp != 0 && c == exp
   }
 }
+#[inline(always)]
+const fn is_css_ident(c: u8) -> bool {
+  c.is_ascii_alphanumeric() || c == b'-'
+}
+#[inline(always)]
+fn find_css_comment_end(rest: &[u8]) -> Option<usize> {
+  let mut p = 0usize;
+  while let Some(rel) = memchr(b'*', &rest[p..]) {
+    let idx = p + rel;
+    if rest.get(idx + 1) == Some(&b'/') {
+      return memchr(0, &rest[..idx]).is_none().then_some(idx);
+    }
+    p = idx + 1;
+  }
+  None
+}
+#[inline(always)]
+fn prev_css_ident(b: &[u8], mut end: usize) -> &[u8] {
+  while end > 0 && b[end - 1].is_ascii_whitespace() {
+    end -= 1;
+  }
+  let mut start = end;
+  while start > 0 && is_css_ident(b[start - 1]) {
+    start -= 1;
+  }
+  &b[start..end]
+}
+#[inline(always)]
+fn is_blocked_css_func(tok: &[u8]) -> bool {
+  match tok.len() {
+    3 => tok.eq_ignore_ascii_case(b"url") || tok.eq_ignore_ascii_case(b"src"),
+    5 => tok.eq_ignore_ascii_case(b"image"),
+    9 => tok.eq_ignore_ascii_case(b"image-set"),
+    10 => tok.eq_ignore_ascii_case(b"expression") || tok.eq_ignore_ascii_case(b"cross-fade"),
+    17 => tok.eq_ignore_ascii_case(b"-webkit-image-set"),
+    18 => tok.eq_ignore_ascii_case(b"-webkit-cross-fade"),
+    _ => false,
+  }
+}
+#[inline(always)]
+fn is_blocked_css_colon(tok: &[u8]) -> bool {
+  match tok.len() {
+    4 => tok.eq_ignore_ascii_case(b"data"),
+    8 => tok.eq_ignore_ascii_case(b"vbscript") || tok.eq_ignore_ascii_case(b"behavior"),
+    10 => tok.eq_ignore_ascii_case(b"javascript"),
+    _ => false,
+  }
+}
+#[inline(always)]
+const fn swar_css_mask(w: u64) -> u64 {
+  has_zero_byte(w)
+    | has_zero_byte(w ^ 0x2222_2222_2222_2222)
+    | has_zero_byte(w ^ 0x2727_2727_2727_2727)
+    | has_zero_byte(w ^ 0x5C5C_5C5C_5C5C_5C5C)
+    | has_zero_byte(w ^ 0x2F2F_2F2F_2F2F_2F2F)
+    | has_zero_byte(w ^ 0x2828_2828_2828_2828)
+    | has_zero_byte(w ^ 0x3A3A_3A3A_3A3A_3A3A)
+    | has_zero_byte(w ^ 0x4040_4040_4040_4040)
+    | has_zero_byte(w ^ 0x2D2D_2D2D_2D2D_2D2D)
+}
+#[inline(always)]
+fn can_skip_comment_fast(b: &[u8], mut pos: usize) -> bool {
+  while pos > 0 && b[pos - 1].is_ascii_whitespace() {
+    pos -= 1;
+  }
+  pos == 0 || matches!(b[pos - 1], b';' | b'{' | b'}')
+}
+enum CssFastStep {
+  Continue,
+  Jump(usize),
+  Reject,
+  Fallback,
+}
+#[inline(always)]
+fn check_css_special(b: &[u8], pos: usize) -> CssFastStep {
+  match b[pos] {
+    0 => CssFastStep::Reject,
+    b'"' | b'\'' | b'\\' => CssFastStep::Fallback,
+    b'/' if b.get(pos + 1) == Some(&b'*') => {
+      if !can_skip_comment_fast(b, pos) {
+        return CssFastStep::Fallback;
+      }
+      match find_css_comment_end(&b[pos + 2..]) {
+        Some(end) => CssFastStep::Jump(pos + end + 4),
+        None => CssFastStep::Reject,
+      }
+    }
+    b'(' if is_blocked_css_func(prev_css_ident(b, pos)) => CssFastStep::Reject,
+    b':' if is_blocked_css_colon(prev_css_ident(b, pos)) => CssFastStep::Reject,
+    b'@' if b[pos + 1..].get(..6).is_some_and(|h| h.eq_ignore_ascii_case(b"import")) || b[pos + 1..].get(..7).is_some_and(|h| h.eq_ignore_ascii_case(b"charset")) => CssFastStep::Reject,
+    b'-' if (pos == 0 || !is_css_ident(b[pos - 1])) && b[pos..].get(..12).is_some_and(|h| h.eq_ignore_ascii_case(b"-moz-binding")) => CssFastStep::Reject,
+    _ => CssFastStep::Continue,
+  }
+}
 /// Returns `true` if `css` passes strict CSS validation, rejecting exfiltration/script-execution
 /// primitives (`url(`, `src(`, `image(`, `image-set(`, `-webkit-image-set(`, `cross-fade(`,
 /// `expression(`, `@import`, `@charset`, `-moz-binding`, `behavior:`, `javascript:`, `vbscript:`,
@@ -147,6 +242,44 @@ impl CssTokenMatcher {
 /// backslash escapes or comment splitting).
 pub fn is_safe_css(css: &str) -> bool {
   let b = css.as_bytes();
+  let mut i = 0usize;
+  'fast: while i < b.len() {
+    let (chunks, rem) = b[i..].as_chunks::<8>();
+    for chunk in chunks {
+      let mut m = swar_css_mask(u64::from_le_bytes(*chunk));
+      while m != 0 {
+        let pos = i + first_mask_offset(m);
+        m &= m - 1;
+        match check_css_special(b, pos) {
+          CssFastStep::Continue => {}
+          CssFastStep::Jump(next) => {
+            i = next;
+            continue 'fast;
+          }
+          CssFastStep::Reject => return false,
+          CssFastStep::Fallback => return is_safe_css_slow(b),
+        }
+      }
+      i += 8;
+    }
+    for j in 0..rem.len() {
+      match check_css_special(b, i + j) {
+        CssFastStep::Continue => {}
+        CssFastStep::Jump(next) => {
+          i = next;
+          continue 'fast;
+        }
+        CssFastStep::Reject => return false,
+        CssFastStep::Fallback => return is_safe_css_slow(b),
+      }
+    }
+    return true;
+  }
+  true
+}
+#[cold]
+#[inline(never)]
+fn is_safe_css_slow(b: &[u8]) -> bool {
   let (mut spaced, mut stripped, mut stripped_len, mut quote, mut i) = (CssTokenMatcher::default(), [CssTokenMatcher::default(); 8], 0usize, 0u8, 0usize);
   while i < b.len() {
     let c = b[i];
@@ -164,7 +297,7 @@ pub fn is_safe_css(css: &str) -> bool {
         }
         (stripped[stripped_len], stripped_len) = (prev, stripped_len + 1);
       }
-      let Some(end) = b[i + 2..].windows(2).position(|w| w == b"*/").filter(|&end| memchr(0, &b[i + 2..i + 2 + end]).is_none()) else { return false };
+      let Some(end) = find_css_comment_end(&b[i + 2..]) else { return false };
       i += end + 4;
       continue;
     }

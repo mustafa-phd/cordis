@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
   error::SsrError,
-  escape::{escape_attr, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content},
+  escape::{escape_attr, first_mask_offset, has_zero_byte, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content},
   head::{AttrCollector, DEFAULT_MAX_HEAD_ELEMENTS},
   http::{is_same_origin_path, is_valid_http_field_value},
   response::{DEFAULT_MAX_OUTPUT_BYTES, NoncePolicy, RenderOptions, require_script_nonce},
@@ -74,49 +74,132 @@ pub(super) fn write_swap_rc_call(out: &mut String, id: u64, prefix: &str) {
   out.push_str(")</script>");
 }
 const HEX: &[u8; 16] = b"0123456789abcdef";
-pub(super) fn write_js_escaped_string(s: &str, out: &mut String) {
-  out.reserve(s.len().saturating_add(2));
-  out.push('"');
-  let b = s.as_bytes();
-  let (mut last, mut i) = (0usize, 0usize);
-  while i < b.len() {
-    let c = b[i];
-    if (0x20..0x80).contains(&c) && !matches!(c, b'"' | b'\\' | b'<' | b'>' | b'&') {
-      i += 1;
-      continue;
-    }
-    if c >= 0x80 {
-      if c == 0xE2 && i + 2 < b.len() && b[i + 1] == 0x80 && matches!(b[i + 2], 0xA8 | 0xA9) {
-        out.push_str(&s[last..i]);
-        out.push_str(if b[i + 2] == 0xA8 { "\\u2028" } else { "\\u2029" });
-        i += 3;
-        last = i;
-      } else {
-        i += 1;
-      }
-      continue;
-    }
-    out.push_str(&s[last..i]);
-    match c {
-      b'"' => out.push_str("\\\""),
-      b'\\' => out.push_str("\\\\"),
-      b'\n' => out.push_str("\\n"),
-      b'\r' => out.push_str("\\r"),
-      b'\t' => out.push_str("\\t"),
-      b'<' => out.push_str("\\u003c"),
-      b'>' => out.push_str("\\u003e"),
-      b'&' => out.push_str("\\u0026"),
-      _ => {
-        out.push_str("\\u00");
-        out.push(HEX[(c >> 4) as usize] as char);
-        out.push(HEX[(c & 0x0f) as usize] as char);
-      }
-    }
-    i += 1;
-    last = i;
+#[inline(always)]
+const fn swar_js_mask(w: u64) -> u64 {
+  has_zero_byte(w & 0xE0E0_E0E0_E0E0_E0E0)
+    | has_zero_byte((w & 0xFBFB_FBFB_FBFB_FBFB) ^ 0x2222_2222_2222_2222)
+    | has_zero_byte((w & 0xFDFD_FDFD_FDFD_FDFD) ^ 0x3C3C_3C3C_3C3C_3C3C)
+    | has_zero_byte(w ^ 0x5C5C_5C5C_5C5C_5C5C)
+    | has_zero_byte(w ^ 0xE2E2_E2E2_E2E2_E2E2)
+}
+#[inline(always)]
+fn simd_js_dirty_16(chunk: &[u8; 16]) -> bool {
+  let mut acc = [0u8; 16];
+  for i in 0..16 {
+    let c = chunk[i];
+    acc[i] = u8::from(((c & 0xE0) == 0) | ((c & 0xFB) == 0x22) | ((c & 0xFD) == 0x3C) | (c == b'\\') | (c == 0xE2));
   }
-  out.push_str(&s[last..]);
+  acc != [0u8; 16]
+}
+#[inline(always)]
+fn find_js_escape(b: &[u8]) -> Option<usize> {
+  let (chunks16, rem16) = b.as_chunks::<16>();
+  let mut base = 0usize;
+  for chunk in chunks16 {
+    if simd_js_dirty_16(chunk) {
+      let lo = u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
+      let m_lo = swar_js_mask(lo);
+      if m_lo != 0 {
+        return Some(base + first_mask_offset(m_lo));
+      }
+      let hi = u64::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15]]);
+      let m_hi = swar_js_mask(hi);
+      if m_hi != 0 {
+        return Some(base + 8 + first_mask_offset(m_hi));
+      }
+    }
+    base += 16;
+  }
+  let (chunks8, rem8) = rem16.as_chunks::<8>();
+  for chunk in chunks8 {
+    let m = swar_js_mask(u64::from_le_bytes(*chunk));
+    if m != 0 {
+      return Some(base + first_mask_offset(m));
+    }
+    base += 8;
+  }
+  for (j, &c) in rem8.iter().enumerate() {
+    if ((c & 0xE0) == 0) || ((c & 0xFB) == 0x22) || ((c & 0xFD) == 0x3C) || c == b'\\' || c == 0xE2 {
+      return Some(base + j);
+    }
+  }
+  None
+}
+#[inline(always)]
+fn push_js_esc(s: &str, b: &[u8], pos: usize, last: &mut usize, out: &mut String) {
+  let c = b[pos];
+  let (rep, step) = match c {
+    b'"' => ("\\\"", 1),
+    b'\\' => ("\\\\", 1),
+    b'\n' => ("\\n", 1),
+    b'\r' => ("\\r", 1),
+    b'\t' => ("\\t", 1),
+    b'<' => ("\\u003c", 1),
+    b'>' => ("\\u003e", 1),
+    b'&' => ("\\u0026", 1),
+    0xE2 if pos + 2 < b.len() && b[pos + 1] == 0x80 && matches!(b[pos + 2], 0xA8 | 0xA9) => (if b[pos + 2] == 0xA8 { "\\u2028" } else { "\\u2029" }, 3),
+    0x00..=0x1F => {
+      if *last < pos {
+        out.push_str(&s[*last..pos]);
+      }
+      out.push_str("\\u00");
+      out.push(HEX[(c >> 4) as usize] as char);
+      out.push(HEX[(c & 0x0f) as usize] as char);
+      *last = pos + 1;
+      return;
+    }
+    _ => return,
+  };
+  let len = pos - *last;
+  if len == 1 && b[*last] < 0x80 {
+    out.push(b[*last] as char);
+  } else if len > 0 {
+    out.push_str(&s[*last..pos]);
+  }
+  out.push_str(rep);
+  *last = pos + step;
+}
+#[inline(never)]
+fn write_js_escaped_from(s: &str, first: usize, out: &mut String) {
+  let b = s.as_bytes();
+  let extra = (b.len() - first) / 4 + 16;
+  out.reserve(b.len().saturating_add(extra).saturating_add(2));
   out.push('"');
+  let mut last = 0usize;
+  push_js_esc(s, b, first, &mut last, out);
+  let mut base = first + 1;
+  if last > base {
+    base = last;
+  }
+  let (chunks8, rem8) = b[base..].as_chunks::<8>();
+  for chunk in chunks8 {
+    let mut m = swar_js_mask(u64::from_le_bytes(*chunk));
+    while m != 0 {
+      let pos = base + first_mask_offset(m);
+      m &= m - 1;
+      push_js_esc(s, b, pos, &mut last, out);
+    }
+    base += 8;
+  }
+  for (j, &c) in rem8.iter().enumerate() {
+    if ((c & 0xE0) == 0) || ((c & 0xFB) == 0x22) || ((c & 0xFD) == 0x3C) || c == b'\\' || c == 0xE2 {
+      push_js_esc(s, b, base + j, &mut last, out);
+    }
+  }
+  if last < b.len() {
+    out.push_str(&s[last..]);
+  }
+  out.push('"');
+}
+pub(super) fn write_js_escaped_string(s: &str, out: &mut String) {
+  if let Some(first) = find_js_escape(s.as_bytes()) {
+    write_js_escaped_from(s, first, out);
+  } else {
+    out.reserve(s.len().saturating_add(2));
+    out.push('"');
+    out.push_str(s);
+    out.push('"');
+  }
 }
 pub(super) fn merge_attrs(dst: &mut [AttrCollector; 2], src: [AttrCollector; 2]) {
   for (d, s) in dst.iter_mut().zip(src) {

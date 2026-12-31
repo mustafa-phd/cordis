@@ -802,3 +802,76 @@ fn perf_bench_cordis_ssr_escape_swar() {
     black_box(escape_script_json(black_box(&json_dirty_512)));
   });
 }
+
+#[test]
+#[ignore]
+fn perf_bench_cordis_ssr_hot_paths() {
+  use cordis_ssr::{CleanHtmlScanState, DeferredPayload, defer_payload, is_safe_css, scan_clean_html_chunk};
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio rt");
+  let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::OutOfOrder);
+
+  // 1. write_js_escaped_string via deferred streaming (1 KiB & 64 KiB clean and escaped JSON)
+  let defer_clean_1k = "[1234567890,9876543210,true,false,null,42,3.14159,2.71828,1000000]".repeat(16);
+  let defer_escaped_1k = r#"{"user":{"id":12345,"name":"Alice \"A\" Smith","bio":"<b>Hello & welcome</b>\nline2","path":"C:\\app\\ssr"}}"#.repeat(10);
+  let defer_clean_64k = defer_clean_1k.repeat(64);
+  let defer_escaped_64k = defer_escaped_1k.repeat(64);
+
+  for (label, payload, iters) in [
+    ("defer_js_escape_clean_1k", defer_clean_1k.as_str(), 10_000u32),
+    ("defer_js_escape_escaped_1k", defer_escaped_1k.as_str(), 10_000u32),
+    ("defer_js_escape_clean_64k", defer_clean_64k.as_str(), 1_000u32),
+    ("defer_js_escape_escaped_64k", defer_escaped_64k.as_str(), 1_000u32),
+  ] {
+    bench(label, iters, || {
+      let body = payload.to_owned();
+      let page = document("en", h("head").child(charset("utf-8")), h("body").child(defer_payload("k", async move { DeferredPayload::Json(body) })));
+      let req_opts = opts.clone();
+      let total = rt.block_on(async move {
+        let mut s = render_stream_with_options(page, req_opts);
+        let mut bytes = 0usize;
+        while let Some(c) = s.next().await {
+          bytes += c.expect("chunk").len();
+        }
+        bytes
+      });
+      black_box(total);
+    });
+  }
+
+  // 2. scan_clean_html_chunk (attribute-heavy HTML chunks, closing whitespace, unquoted attrs)
+  let attr_heavy_html = concat!(
+    r#"<article class="card shadow-lg rounded-xl" id="article-card-01" data-category="engineering" data-published="2026-12-30" aria-labelledby="heading-01">"#,
+    r#"<header class="card-header flex items-center justify-between"><h2 id="heading-01" class="title-lg">Streaming SSR Performance</h2></header   >"#,
+    r#"<div class="card-body" data-state=active tabindex=0 data-url=https://cdn.example.com/assets/v2/bundle.min.js>"#,
+    r#"<a class="btn btn-primary" href="https://example.com/articles/1" rel="noopener noreferrer" target="_blank">Read Article</a  >"#, r#"</div></article   >"#
+  )
+  .repeat(16);
+  let unquoted_heavy_html = r#"<input type=text name=username autocomplete=username placeholder=alice_smith maxlength=128 data-track=signup_form_field_01 disabled><div data-a=1234567890abcdef data-b=https://example.com/path/to/resource>ok</div>"#.repeat(32);
+
+  bench("scan_clean_html_attr_heavy_8k", 100_000, || {
+    let mut st = CleanHtmlScanState::default();
+    black_box(scan_clean_html_chunk(black_box(&attr_heavy_html), &mut st));
+    black_box(st);
+  });
+  bench("scan_clean_html_unquoted_7k", 100_000, || {
+    let mut st = CleanHtmlScanState::default();
+    black_box(scan_clean_html_chunk(black_box(&unquoted_heavy_html), &mut st));
+    black_box(st);
+  });
+
+  // 3. is_safe_css (clean inline styles, commented CSS, and <style> blocks)
+  let css_inline_clean = "display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 24px; color: #1f2937; background-color: #ffffff; border-radius: 8px;";
+  let css_commented = "/* card layout variables and responsive grid rules for dashboard widgets */\n.card { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; /* spacing */ color: #111; background: #fafafa; border: 1px solid #ddd; }\n".repeat(16);
+  let css_style_block = ".card { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; padding: 1.5rem; margin: 0 auto; max-width: 1200px; color: #111827; background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 0.5rem; }\n".repeat(32);
+
+  bench("is_safe_css_inline_clean", 500_000, || {
+    black_box(is_safe_css(black_box(css_inline_clean)));
+  });
+  bench("is_safe_css_commented_3k", 50_000, || {
+    black_box(is_safe_css(black_box(&css_commented)));
+  });
+  bench("is_safe_css_style_block_7k", 50_000, || {
+    black_box(is_safe_css(black_box(&css_style_block)));
+  });
+}
