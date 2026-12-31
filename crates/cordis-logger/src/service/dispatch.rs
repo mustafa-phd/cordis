@@ -74,29 +74,33 @@ pub(super) fn compute_capture_thread(exporters: &[Entry]) -> u8 {
 #[cold]
 #[inline(never)]
 fn capture_thread_info(mask: u8) -> (Option<u64>, Option<Arc<str>>) {
-  let tid = ((mask & CAPTURE_THREAD_ID) != 0).then(|| {
+  let tid = if (mask & CAPTURE_THREAD_ID) != 0 {
     #[cfg(not(target_arch = "wasm32"))]
     {
       static NEXT_TID: AtomicU64 = AtomicU64::new(1);
       thread_local! {
         static TID: Cell<u64> = const { Cell::new(0) };
       }
-      TID
-        .try_with(|c| match c.get() {
-          0 => {
-            let id = NEXT_TID.fetch_add(1, Ordering::Relaxed);
-            c.set(id);
-            id
-          }
-          id => id,
-        })
-        .unwrap_or(0)
+      Some(
+        TID
+          .try_with(|c| match c.get() {
+            0 => {
+              let id = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+              c.set(id);
+              id
+            }
+            id => id,
+          })
+          .unwrap_or(0),
+      )
     }
     #[cfg(target_arch = "wasm32")]
     {
-      1
+      Some(1)
     }
-  });
+  } else {
+    None
+  };
   let tname = if (mask & CAPTURE_THREAD_NAME) != 0 {
     #[cfg(not(target_arch = "wasm32"))]
     {
