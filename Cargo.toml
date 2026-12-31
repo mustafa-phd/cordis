@@ -47,6 +47,7 @@ flate2 = "1.1"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 getrandom = "0.4"
 httpdate = "1"
+lexopt = "0.3"
 memchr = "2"
 notify = "8"
 ntex = { version = "4.13.2", default-features = false }
@@ -62,6 +63,7 @@ serde = { version = "1.0.230", default-features = false, features = ["alloc", "d
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 serde_urlencoded = "0.7"
 socket2 = { version = "0.6.7", features = ["all"] }
+strsim = "0.11"
 tokio = "1.54.2"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
 url = "2.5"
