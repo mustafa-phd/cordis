@@ -4,6 +4,8 @@ use crate::body::RequestBody;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::body::bytes_to_native;
 use crate::error::HttpError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::error::HttpErrorCode;
 use crate::headers::{is_valid_http_field_value, is_valid_http_token};
 use crate::url::mime_type_for_path;
 use bytes::Bytes;
@@ -12,11 +14,17 @@ use futures_util::StreamExt;
 use futures_util::stream::Stream;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::{fmt, pin::Pin};
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::io::AsyncReadExt;
 
 const INLINE_BUFFERED_PART_MAX: usize = 4096;
+#[cfg(not(target_arch = "wasm32"))]
+const FILE_STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 type StreamChunk = ntex::util::Bytes;
@@ -165,6 +173,37 @@ impl Part {
     Self::from_body(PartBody::Stream(Box::pin(stream), Some(length)))
   }
 
+  /// Opens a file from disk asynchronously and creates a streaming multipart [`Part`].
+  ///
+  /// Regular files set an exact length so [`Form::into_body`] can compute `Content-Length`,
+  /// while non-regular files (such as pipes or FIFOs) stream without a fixed length.
+  /// The path basename is attached via [`Part::file_name`] so `Content-Type` is inferred automatically.
+  #[cfg(not(target_arch = "wasm32"))]
+  pub async fn file(path: impl AsRef<Path>) -> std::io::Result<Self> {
+    let path = path.as_ref();
+    let file = tokio::fs::File::open(path).await?;
+    let metadata = file.metadata().await?;
+    let stream = futures_util::stream::unfold((Some(file), vec![0u8; FILE_STREAM_CHUNK_SIZE]), |(file_opt, mut buf)| async move {
+      let mut file = file_opt?;
+      match file.read(&mut buf).await {
+        Ok(0) => None,
+        Ok(n) => {
+          let chunk = ntex::util::Bytes::copy_from_slice(&buf[..n]);
+          Some((Ok(chunk), (Some(file), buf)))
+        }
+        Err(err) => {
+          let http_err = HttpError::new(format!("failed to read multipart file: {err}"), Some(HttpErrorCode::NetworkError), None, None, None, None, None).with_cause(err);
+          Some((Err(http_err), (None, buf)))
+        }
+      }
+    });
+    let mut part = if metadata.is_file() { Self::native_stream_with_length(stream, metadata.len()) } else { Self::native_stream(stream) };
+    if let Some(name) = path.file_name() {
+      part = part.file_name(name.to_string_lossy().into_owned());
+    }
+    Ok(part)
+  }
+
   pub fn file_name(mut self, name: impl Into<String>) -> Self {
     self.file_name = Some(name.into());
     self
@@ -280,6 +319,13 @@ impl Form {
   pub fn part(mut self, name: impl Into<String>, part: Part) -> Self {
     self.parts.push((name.into(), part));
     self
+  }
+
+  /// Opens a file from disk asynchronously and attaches it as a named multipart part.
+  #[cfg(not(target_arch = "wasm32"))]
+  pub async fn file(self, name: impl Into<String>, path: impl AsRef<Path>) -> std::io::Result<Self> {
+    let part = Part::file(path).await?;
+    Ok(self.part(name, part))
   }
 
   pub fn into_body(self) -> RequestBody {
