@@ -3816,3 +3816,102 @@ fn c2sp_vkey_roundtrip_validation_and_trust_store_helpers() {
   let unknown_id = kp(193).public_key().key_id();
   assert!(matches!(store.export_c2sp_vkey(&unknown_id, C2spKeyType::Checkpoint), Err(IntegrityError::UntrustedKey(id)) if id == unknown_id));
 }
+
+#[test]
+fn trust_store_bound_signer_name_enforced_across_checkpoint_verification_paths() {
+  let k_a = kp(194);
+  let k_b = kp(195);
+  let k_custom = kp(196);
+  let k_unbound = kp(197);
+  let k_expired = kp(198);
+  let k_revoked = kp(199);
+  let k_witness_only = kp(200);
+
+  let origin_a = "cordis.example/prod/log-a";
+  let origin_b = "cordis.example/prod/log-b";
+  let custom_signer = "cordis.example/prod/custom-signer";
+  let now = 1_700_050_000u64;
+
+  let mut store = TrustStore::new();
+  store.insert_c2sp_vkey(&k_a.public_key().to_c2sp_vkey(origin_a, C2spKeyType::Checkpoint).unwrap()).unwrap();
+  store.insert_c2sp_vkey(&k_b.public_key().to_c2sp_vkey(origin_b, C2spKeyType::Checkpoint).unwrap()).unwrap();
+  store.insert_with_window_roles_and_signer_name(k_custom.public_key().clone(), None, None, KeyRoles::CHECKPOINT, custom_signer).unwrap();
+  store.insert_with_roles(k_unbound.public_key().clone(), KeyRoles::CHECKPOINT).unwrap();
+  store.insert_with_window_roles_and_signer_name(k_expired.public_key().clone(), Some(now - 200), Some(now - 100), KeyRoles::CHECKPOINT, origin_b).unwrap();
+  let revoked_id = store.insert_c2sp_vkey(&k_revoked.public_key().to_c2sp_vkey(origin_b, C2spKeyType::Checkpoint).unwrap()).unwrap();
+  store.revoke(revoked_id);
+  store.insert_c2sp_vkey(&k_witness_only.public_key().to_c2sp_vkey(origin_b, C2spKeyType::Witness).unwrap()).unwrap();
+
+  let mut ledger = IntegrityLedger::new();
+  for i in 0..3u64 {
+    ledger.append(format!("early-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let cp_a_early = ledger.sign_checkpoint_for_origin_deterministic(k_a.secret_key(), origin_a).unwrap();
+
+  for i in 3..6u64 {
+    ledger.append(format!("late-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let cp_a_late = ledger.sign_checkpoint_for_origin_deterministic(k_a.secret_key(), origin_a).unwrap();
+
+  // Cross-origin forgery: k_b (bound to origin_b) signs a checkpoint for origin_a
+  let cp_forged = ledger.sign_checkpoint_for_origin_deterministic(k_b.secret_key(), origin_a).unwrap();
+  let mut forged_postcard = LedgerCheckpoint::from_postcard(&cp_forged.to_postcard().unwrap()).unwrap();
+
+  let pol_a = VerifyPolicy::with_trust_store(&store).with_origin(origin_a).at(now);
+
+  // Valid bound key for origin_a succeeds across all paths
+  cp_a_late.verify(&pol_a).unwrap();
+  ledger.verify_checkpoint(&cp_a_late, &pol_a).unwrap();
+  ledger.verify_extends_checkpoint(&cp_a_early, &pol_a).unwrap();
+  ledger.verify_checkpoint_continuity(&cp_a_early, &cp_a_late, &pol_a).unwrap();
+
+  // Mismatched bound signer rejected across postcard and IntegrityLedger verification paths
+  assert_eq!(forged_postcard.verify(&pol_a), Err(IntegrityError::VerificationFailed));
+  assert_eq!(forged_postcard.verify_and_normalize(&pol_a), Err(IntegrityError::VerificationFailed));
+  assert_eq!(forged_postcard.verify_with_witness_timestamps(&pol_a), Err(IntegrityError::VerificationFailed));
+  assert_eq!(ledger.verify_checkpoint(&forged_postcard, &pol_a), Err(IntegrityError::VerificationFailed));
+  assert_eq!(ledger.verify_extends_checkpoint(&forged_postcard, &pol_a), Err(IntegrityError::VerificationFailed));
+  assert_eq!(ledger.verify_checkpoint_continuity(&cp_a_early, &forged_postcard, &pol_a), Err(IntegrityError::VerificationFailed));
+  assert_eq!(ledger.verify_checkpoint_continuity(&forged_postcard, &cp_a_late, &pol_a), Err(IntegrityError::VerificationFailed));
+
+  #[cfg(feature = "c2sp")]
+  {
+    LedgerCheckpoint::from_c2sp_note_verified(&cp_a_late.to_c2sp_note(origin_a).unwrap(), &pol_a).unwrap();
+    let forged_note = cp_forged.to_c2sp_note(origin_a).unwrap();
+    let mut forged_note_cp = LedgerCheckpoint::from_c2sp_note(&forged_note).unwrap();
+    assert_eq!(LedgerCheckpoint::from_c2sp_note_verified(&forged_note, &pol_a), Err(IntegrityError::VerificationFailed));
+    assert_eq!(forged_note_cp.verify(&pol_a), Err(IntegrityError::VerificationFailed));
+    assert_eq!(forged_note_cp.verify_and_normalize(&pol_a), Err(IntegrityError::VerificationFailed));
+    assert_eq!(forged_note_cp.verify_with_witness_timestamps(&pol_a), Err(IntegrityError::VerificationFailed));
+  }
+
+  // Direct PublicKey pinning keeps its existing behavior (no TrustStore signer binding)
+  let pinned_b = VerifyPolicy::with_public_key(k_b.public_key()).with_origin(origin_a);
+  forged_postcard.verify(&pinned_b).unwrap();
+
+  // Custom VerifyPolicy::with_signer_name override accepts matching bound key and rejects mismatched bound key
+  let pol_custom = pol_a.with_signer_name(custom_signer);
+  let cp_custom = ledger.sign_checkpoint_for_origin_deterministic(k_custom.secret_key(), origin_a).unwrap();
+  let cp_custom_postcard = LedgerCheckpoint::from_postcard(&cp_custom.to_postcard().unwrap()).unwrap();
+  cp_custom_postcard.verify(&pol_custom).unwrap();
+  ledger.verify_checkpoint(&cp_custom_postcard, &pol_custom).unwrap();
+  #[cfg(feature = "c2sp")]
+  LedgerCheckpoint::from_c2sp_note_verified(&cp_custom.to_c2sp_note(custom_signer).unwrap(), &pol_custom).unwrap();
+  assert_eq!(cp_custom_postcard.verify(&pol_a), Err(IntegrityError::VerificationFailed));
+  assert_eq!(cp_a_late.verify(&pol_custom), Err(IntegrityError::VerificationFailed));
+
+  // Unbound TrustStore key (signer_name == None) remains accepted for backward compatibility
+  let cp_unbound = ledger.sign_checkpoint_for_origin_deterministic(k_unbound.secret_key(), origin_a).unwrap();
+  let cp_unbound_postcard = LedgerCheckpoint::from_postcard(&cp_unbound.to_postcard().unwrap()).unwrap();
+  cp_unbound_postcard.verify(&pol_a).unwrap();
+  cp_unbound_postcard.verify(&pol_custom).unwrap();
+  ledger.verify_checkpoint(&cp_unbound_postcard, &pol_a).unwrap();
+
+  // Precedence: revoked, expired, and unauthorized-role errors still run before signer-name binding check
+  let cp_revoked = ledger.sign_checkpoint_for_origin_deterministic(k_revoked.secret_key(), origin_a).unwrap();
+  assert_eq!(cp_revoked.verify(&pol_a), Err(IntegrityError::RevokedKey(revoked_id)));
+  let cp_expired = ledger.sign_checkpoint_for_origin_deterministic(k_expired.secret_key(), origin_a).unwrap();
+  assert!(matches!(cp_expired.verify(&pol_a), Err(IntegrityError::Expired { .. })));
+  let cp_wrong_role = ledger.sign_checkpoint_for_origin_deterministic(k_witness_only.secret_key(), origin_a).unwrap();
+  assert!(matches!(cp_wrong_role.verify(&pol_a), Err(IntegrityError::UnauthorizedRole { .. })));
+}

@@ -185,6 +185,22 @@ impl PosixRoot {
     )
   }
 
+  #[cfg(feature = "c2sp")]
+  pub(crate) fn read_prefix<const N: usize>(&self, rel: &Path) -> Result<Option<([u8; N], usize)>, IntegrityError> {
+    use std::io::Read as _;
+    let Some(mut file) = self.open_read_only(rel)? else { return Ok(None) };
+    let (mut buf, mut len) = ([0u8; N], 0usize);
+    while len < N {
+      match file.read(&mut buf[len..]) {
+        Ok(0) => break,
+        Ok(n) => len += n,
+        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+        Err(e) => return Err(self.rel_err(rel, &e)),
+      }
+    }
+    Ok(Some((buf, len)))
+  }
+
   pub(crate) fn open_wal_file(&self, rel: &Path, create: bool) -> Result<Option<fs::File>, IntegrityError> {
     let (parent, leaf) = self.split_parent_leaf(rel)?;
     let opts = SafeOpenOptions { read: true, write: true, create, ..SafeOpenOptions::default() };

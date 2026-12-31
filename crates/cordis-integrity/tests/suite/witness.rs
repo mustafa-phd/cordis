@@ -1180,3 +1180,117 @@ fn witness_log_config_and_e2e_verification_from_c2sp_vkeys() {
   assert_eq!(verified_stored.cosignatures().len(), 1);
   assert_eq!(verified_stored.cosignatures()[0], cosignature);
 }
+
+#[test]
+fn tlog_witness_stored_note_is_byte_identical_and_posix_prefix_handles_legacy_max_and_corrupt_states() {
+  let tmp = TempDir::new("cordis-witness-prefix-c2sp");
+  let witness_kp = kp(99);
+  let log_kp_a = kp(100);
+  let log_kp_b = kp(101);
+  let custom_signer = "log-b.cordis.example/custom";
+
+  let store = Arc::new(PosixWitnessStore::new(tmp.path()).unwrap());
+  let cfg_a = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp_a.public_key().clone()).unwrap();
+  let cfg_b = WitnessLogConfig::with_public_key(ORIGIN_B, log_kp_b.public_key().clone()).unwrap().with_signer_name(custom_signer).unwrap();
+  let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg_a, cfg_b], Arc::clone(&store)).unwrap().with_deterministic_signing(true);
+
+  // 1. Byte-identical stored C2SP note vs manual cosign + to_c2sp_note (default and custom signer)
+  let mut ledger_a = IntegrityLedger::new();
+  append_entries(&mut ledger_a, 0..6, "exact-a");
+  let (mut manual_a, wire_a) = build_request_wire(&ledger_a, 0, &log_kp_a, ORIGIN_A, ORIGIN_A);
+  let ts_a = 1_700_020_000u64;
+  assert_eq!(witness.handle_add_checkpoint_at(&wire_a, ts_a).unwrap().status_code(), 200);
+  manual_a.cosign_deterministic(witness_kp.secret_key(), WITNESS_NAME, ts_a).unwrap();
+  let expected_note_a = manual_a.to_c2sp_note(ORIGIN_A).unwrap();
+  assert_eq!(store.load_checkpoint(ORIGIN_A).unwrap().as_deref(), Some(expected_note_a.as_str()));
+
+  let mut ledger_b = IntegrityLedger::new();
+  append_entries(&mut ledger_b, 0..4, "exact-b");
+  let (mut manual_b, wire_b) = build_request_wire(&ledger_b, 0, &log_kp_b, ORIGIN_B, custom_signer);
+  let ts_b = 1_700_020_010u64;
+  assert_eq!(witness.handle_add_checkpoint_at(&wire_b, ts_b).unwrap().status_code(), 200);
+  manual_b.cosign_deterministic(witness_kp.secret_key(), WITNESS_NAME, ts_b).unwrap();
+  let expected_note_b = manual_b.to_c2sp_note(custom_signer).unwrap();
+  assert_eq!(store.load_checkpoint(ORIGIN_B).unwrap().as_deref(), Some(expected_note_b.as_str()));
+
+  // 2. Prefix decode handles note-bearing files, legacy max-varint (u64::MAX, 42-byte) files, and conflicts
+  assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 6, merkle_root: ledger_a.merkle_root() }));
+  assert_eq!(
+    store.advance_origin(ORIGIN_A, WitnessOriginState::empty(), WitnessOriginState { tree_size: 7, merkle_root: blake3_hash(b"r7") }).unwrap(),
+    WitnessAdvanceOutcome::Conflict { current: WitnessOriginState { tree_size: 6, merkle_root: ledger_a.merkle_root() } }
+  );
+
+  let max_origin = "cordis.example/log/max-varint";
+  let max_state = WitnessOriginState { tree_size: u64::MAX, merkle_root: blake3_hash(b"max-root") };
+  let legacy_max_bytes = encode_postcard_bounded(&max_state, 64).unwrap();
+  assert_eq!(legacy_max_bytes.len(), 42);
+  fs::write(store.origin_path(max_origin), &legacy_max_bytes).unwrap();
+  assert_eq!(store.load_origin(max_origin).unwrap(), Some(max_state));
+  assert_eq!(store.load_checkpoint(max_origin).unwrap(), None);
+
+  // 3. Truncated and non-canonical prefixes are rejected by both load_origin and advance_origin
+  let corrupt_origin = "cordis.example/log/corrupt";
+  for bad_bytes in [&[][..], &[0x01, 0x02, 0x03][..], &[0xFF; 64][..]] {
+    fs::write(store.origin_path(corrupt_origin), bad_bytes).unwrap();
+    assert!(matches!(store.load_origin(corrupt_origin), Err(IntegrityError::Serialization(_))), "expected Serialization error for {} bad bytes", bad_bytes.len());
+    assert!(matches!(store.advance_origin(corrupt_origin, WitnessOriginState::empty(), WitnessOriginState::empty()), Err(IntegrityError::Serialization(_))));
+  }
+}
+
+#[test]
+fn tlog_witness_shared_trust_store_enforces_bound_signer_names_and_preserves_state() {
+  let witness_kp = kp(102);
+  let log_kp_a = kp(103);
+  let log_kp_b = kp(104);
+  let log_kp_custom = kp(105);
+  let custom_signer = "log-custom.cordis.example/signer";
+
+  let mut ts = TrustStore::new();
+  ts.insert_c2sp_vkey(&log_kp_a.public_key().to_c2sp_vkey(ORIGIN_A, C2spKeyType::Checkpoint).unwrap()).unwrap();
+  ts.insert_c2sp_vkey(&log_kp_b.public_key().to_c2sp_vkey(ORIGIN_B, C2spKeyType::Checkpoint).unwrap()).unwrap();
+  ts.insert_c2sp_vkey(&log_kp_custom.public_key().to_c2sp_vkey(custom_signer, C2spKeyType::Checkpoint).unwrap()).unwrap();
+  let ts = Arc::new(ts);
+
+  let origin_c = "cordis.example/log/gamma";
+  let cfg_a = WitnessLogConfig::with_trust_store(ORIGIN_A, Arc::clone(&ts)).unwrap();
+  let cfg_b = WitnessLogConfig::with_trust_store(ORIGIN_B, Arc::clone(&ts)).unwrap();
+  let cfg_c = WitnessLogConfig::with_trust_store(origin_c, Arc::clone(&ts)).unwrap().with_signer_name(custom_signer).unwrap();
+  let store = Arc::new(MemoryWitnessStore::new());
+  let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg_a, cfg_b, cfg_c], Arc::clone(&store)).unwrap().with_deterministic_signing(true);
+
+  // Legitimate checkpoint for ORIGIN_A signed by log_kp_a succeeds
+  let mut ledger_a = IntegrityLedger::new();
+  append_entries(&mut ledger_a, 0..4, "bound-a");
+  let (_, wire_a_ok) = build_request_wire(&ledger_a, 0, &log_kp_a, ORIGIN_A, ORIGIN_A);
+  assert_eq!(witness.handle_add_checkpoint_at(&wire_a_ok, 1_700_030_000).unwrap().status_code(), 200);
+  let expected_state_a = WitnessOriginState { tree_size: 4, merkle_root: ledger_a.merkle_root() };
+  let expected_note_a = store.load_checkpoint(ORIGIN_A).unwrap();
+  assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(expected_state_a));
+
+  // Cross-origin forgery: log_kp_b (bound to ORIGIN_B) signs an extension for ORIGIN_A with spoofed note signer ORIGIN_A
+  append_entries(&mut ledger_a, 4..8, "bound-a");
+  let (_, wire_a_forged) = build_request_wire(&ledger_a, 4, &log_kp_b, ORIGIN_A, ORIGIN_A);
+  let resp_forged = witness.handle_add_checkpoint_at(&wire_a_forged, 1_700_030_010).unwrap();
+  assert!(matches!(resp_forged, AddCheckpointResponse::Forbidden { .. }), "expected Forbidden, got {resp_forged:?}");
+  assert_eq!(resp_forged.status_code(), 403);
+  assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(expected_state_a));
+  assert_eq!(store.load_checkpoint(ORIGIN_A).unwrap(), expected_note_a);
+
+  // Reverse cross-origin forgery: log_kp_a (bound to ORIGIN_A) signs for ORIGIN_B -> Forbidden and state remains None
+  let mut ledger_b = IntegrityLedger::new();
+  append_entries(&mut ledger_b, 0..3, "bound-b");
+  let (_, wire_b_forged) = build_request_wire(&ledger_b, 0, &log_kp_a, ORIGIN_B, ORIGIN_B);
+  assert!(matches!(witness.handle_add_checkpoint_at(&wire_b_forged, 1_700_030_020).unwrap(), AddCheckpointResponse::Forbidden { .. }));
+  assert_eq!(store.load_origin(ORIGIN_B).unwrap(), None);
+
+  // Custom with_signer_name: accepts key bound to custom_signer, rejects key bound to ORIGIN_A
+  let mut ledger_c = IntegrityLedger::new();
+  append_entries(&mut ledger_c, 0..2, "bound-c");
+  let (_, wire_c_wrong) = build_request_wire(&ledger_c, 0, &log_kp_a, origin_c, custom_signer);
+  assert!(matches!(witness.handle_add_checkpoint_at(&wire_c_wrong, 1_700_030_030).unwrap(), AddCheckpointResponse::Forbidden { .. }));
+  assert_eq!(store.load_origin(origin_c).unwrap(), None);
+
+  let (_, wire_c_ok) = build_request_wire(&ledger_c, 0, &log_kp_custom, origin_c, custom_signer);
+  assert_eq!(witness.handle_add_checkpoint_at(&wire_c_ok, 1_700_030_040).unwrap().status_code(), 200);
+  assert_eq!(store.load_origin(origin_c).unwrap(), Some(WitnessOriginState { tree_size: 2, merkle_root: ledger_c.merkle_root() }));
+}
