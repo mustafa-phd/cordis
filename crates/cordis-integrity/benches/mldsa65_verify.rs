@@ -5,7 +5,33 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
-use cordis_integrity::{MlDsa65Keypair, MlDsa65Signature};
+use cordis_integrity::{MlDsa65Keypair, MlDsa65PublicKey, MlDsa65Signature};
+
+fn run_cold_case(kp: &MlDsa65Keypair, count: usize) {
+  let pk_bytes = kp.public_key().to_bytes();
+  let ctx = b"cordis:bench:mldsa65:v1";
+  let msg = [0xA5u8; 256];
+  let sig = kp.secret_key().sign_deterministic(&msg, ctx).unwrap();
+  // Warmup
+  for _ in 0..count.min(16) {
+    let pk = MlDsa65PublicKey::try_from_slice(black_box(&pk_bytes)).unwrap();
+    assert!(black_box(pk.verify(&msg, &sig, ctx)));
+  }
+  let mut samples = Vec::with_capacity(5);
+  for _ in 0..5 {
+    let start = Instant::now();
+    for _ in 0..count {
+      let pk = MlDsa65PublicKey::try_from_slice(black_box(&pk_bytes)).unwrap();
+      assert!(black_box(pk.verify(&msg, &sig, ctx)));
+    }
+    samples.push((start.elapsed().as_nanos() as f64) / (count as f64) / 1000.0);
+  }
+  samples.sort_by(f64::total_cmp);
+  let med_us = samples[samples.len() / 2];
+  let min_us = samples[0];
+  let ops = 1_000_000.0 / med_us;
+  println!("256B cold_key_verify: median={med_us:.2} us/op, min={min_us:.2} us/op ({ops:.0} ops/s) [n={count}]");
+}
 
 fn run_case(label: &str, kp: &MlDsa65Keypair, msg_len: usize, st_count: usize, mt_count: usize, threads: usize) {
   let pk = kp.public_key().clone();
@@ -75,9 +101,11 @@ fn run_case(label: &str, kp: &MlDsa65Keypair, msg_len: usize, st_count: usize, m
 fn main() {
   let kp = MlDsa65Keypair::from_seed(&[0x42; 32]);
   if cfg!(debug_assertions) && !std::env::args().any(|arg| arg == "--bench") {
+    run_cold_case(&kp, 4);
     run_case("256B", &kp, 256, 4, 4, 2);
     return;
   }
+  run_cold_case(&kp, 200);
   run_case("256B", &kp, 256, 2000, 2000, 4);
   run_case("16KB", &kp, 16 * 1024, 2000, 2000, 4);
 }

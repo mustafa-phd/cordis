@@ -1,8 +1,8 @@
-use super::slsa::{index_descriptors_by_uri, parse_rfc3339_unix_secs, validate_rfc3339_timestamp, validate_version_map, verify_pinned_digests, verify_required_versions};
+use super::slsa::{index_descriptors_by_uri, parse_rfc3339_unix_secs, validate_rfc3339_timestamp, verify_pinned_digests, verify_required_versions};
 use super::{
   BoundedUniqueMapSeed, InTotoPredicate, InTotoStatement, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, MAX_IN_TOTO_SUBJECTS, MAX_SLSA_BUILDER_VERSION_KEY_BYTES,
   MAX_SLSA_BUILDER_VERSION_VALUE_BYTES, MAX_SLSA_BUILDER_VERSIONS, MAX_SLSA_TIMESTAMP_BYTES, MAX_SLSA_VSA_DEPENDENCY_LEVELS, MAX_SLSA_VSA_LEVEL_BYTES, MAX_SLSA_VSA_VERIFIED_LEVELS,
-  MAX_SLSA_VSA_VERSION_BYTES, ResourceDescriptor, SLSA_VSA_V1_PREDICATE_TYPE, StrMapLimits, de_bounded_seq, de_bounded_str, de_bounded_str_map, de_opt_bounded_str, is_valid_lowercase_hex,
+  MAX_SLSA_VSA_VERSION_BYTES, ResourceDescriptor, SLSA_VSA_V1_PREDICATE_TYPE, StrMapLimits, is_valid_lowercase_hex, validate_str_map,
 };
 use crate::error::{IntegrityError, bounded_seq_seed, bounded_str_seed, check_bounded_str, check_limit};
 use crate::fxhash::FxHashSet;
@@ -12,9 +12,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
-fn de_vsa_verifier_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-  de_bounded_str(d, MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA VSA verifier.id bytes", Some("SLSA VSA verifier.id cannot be empty"))
-}
 const VSA_VERIFIER_VERSION_LIMITS: StrMapLimits = StrMapLimits {
   max_entries: MAX_SLSA_BUILDER_VERSIONS,
   entries_kind: "SLSA VSA verifier.version entries",
@@ -26,17 +23,13 @@ const VSA_VERIFIER_VERSION_LIMITS: StrMapLimits = StrMapLimits {
   empty_val_err: Some("SLSA version value cannot be empty"),
 };
 
-fn de_vsa_verifier_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
-  de_bounded_str_map(d, &VSA_VERIFIER_VERSION_LIMITS)
-}
-fn de_vsa_time_verified<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-  de_opt_bounded_str(d, MAX_SLSA_TIMESTAMP_BYTES, "SLSA VSA timeVerified", Some("SLSA metadata timestamp cannot be empty"))
-}
-fn de_vsa_resource_uri<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-  de_opt_bounded_str(d, MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, "SLSA VSA resourceUri bytes", Some("SLSA VSA resourceUri cannot be empty"))
-}
-fn de_vsa_input_attestations<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ResourceDescriptor>, D::Error> {
-  de_bounded_seq(d, MAX_IN_TOTO_SUBJECTS, "SLSA VSA inputAttestations")
+de_bounded_fns! {
+  de_vsa_verifier_id: str(MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA VSA verifier.id bytes", Some("SLSA VSA verifier.id cannot be empty"));
+  de_vsa_verifier_version: str_map(VSA_VERIFIER_VERSION_LIMITS);
+  de_vsa_time_verified: opt_str(MAX_SLSA_TIMESTAMP_BYTES, "SLSA VSA timeVerified", Some("SLSA metadata timestamp cannot be empty"));
+  de_vsa_resource_uri: opt_str(MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, "SLSA VSA resourceUri bytes", Some("SLSA VSA resourceUri cannot be empty"));
+  de_vsa_input_attestations: seq(ResourceDescriptor, MAX_IN_TOTO_SUBJECTS, "SLSA VSA inputAttestations");
+  de_vsa_slsa_version: opt_str(MAX_SLSA_VSA_VERSION_BYTES, "SLSA VSA slsaVersion bytes", Some("SLSA VSA slsaVersion cannot be empty"));
 }
 fn de_vsa_verified_levels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
   bounded_seq_seed(
@@ -55,9 +48,6 @@ fn de_vsa_dependency_levels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BT
     val_seed: PhantomData::<u64>,
   }
   .deserialize(d)
-}
-fn de_vsa_slsa_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-  de_opt_bounded_str(d, MAX_SLSA_VSA_VERSION_BYTES, "SLSA VSA slsaVersion bytes", Some("SLSA VSA slsaVersion cannot be empty"))
 }
 
 /// SLSA VSA v1.0 `verifier` identity and component versions.
@@ -129,7 +119,7 @@ impl InTotoPredicate for SlsaVerificationSummaryV1 {
 
   fn validate(&self) -> Result<(), IntegrityError> {
     check_bounded_str(self.verifier.id.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA VSA verifier.id bytes", Some("SLSA VSA verifier.id cannot be empty"))?;
-    validate_version_map(&self.verifier.version, "SLSA VSA verifier.version")?;
+    validate_str_map(&self.verifier.version, &VSA_VERIFIER_VERSION_LIMITS)?;
     if let Some(ts) = self.time_verified.as_deref() {
       validate_rfc3339_timestamp(ts, "SLSA VSA timeVerified")?;
     }

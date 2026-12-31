@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["std", "hash"]
-std = []
+std = ["dep:rustix"]
 hash = ["dep:blake3", "dep:zeroize"]
 pqc = ["std", "hash", "dep:base64", "dep:fips203", "dep:fips204"]
 fs-confinement = ["std", "dep:cap-std", "dep:rustix"]

@@ -153,3 +153,31 @@ fn inode_replaced_unlink_safety_and_disarm_take() {
   assert!(remove_unix_socket_if_owned(&sock_path, dev, ino));
   assert!(!sock_path.exists());
 }
+
+#[test]
+fn pinned_dirfd_cleanup_survives_parent_rename_and_protects_decoy_at_old_path() {
+  let root = TempDir::new("uds-dirfd-swap");
+  let orig_dir = root.create_dir("orig");
+  let moved_dir = root.join("moved");
+  let orig_sock = orig_dir.join("svc.sock");
+
+  let bound = bind_unix_listener(&orig_sock, Some(0o600)).expect("bind in orig_dir");
+  assert!(orig_sock.exists());
+
+  // Rename orig_dir -> moved_dir and place a brand-new directory + decoy socket at orig_dir.
+  std::fs::rename(&orig_dir, &moved_dir).expect("rename parent dir");
+  std::fs::create_dir(&orig_dir).expect("recreate orig_dir");
+  let decoy = bind_unix_listener(&orig_sock, Some(0o600)).expect("bind decoy at old path");
+  let moved_sock = moved_dir.join("svc.sock");
+  assert!(moved_sock.exists());
+  assert!(orig_sock.exists());
+
+  // Dropping `bound` must unlink the original socket inside `moved_dir` via its pinned dirfd
+  // and leave the decoy socket at `orig_sock` completely untouched.
+  drop(bound);
+  assert!(!moved_sock.exists(), "pinned dirfd cleanup must unlink the socket in the moved directory");
+  assert!(orig_sock.exists(), "decoy socket at old path must not be touched");
+
+  drop(decoy);
+  assert!(!orig_sock.exists());
+}

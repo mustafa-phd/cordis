@@ -29,6 +29,42 @@ macro_rules! impl_dual_format_serialize {
   };
 }
 
+macro_rules! de_bounded_fns {
+  (@one $name:ident : str($max:expr, $kind:literal, $empty:expr)) => {
+    fn $name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+      crate::error::de_bounded_str(d, $max, $kind, $empty)
+    }
+  };
+  (@one $name:ident : opt_str($max:expr, $kind:literal, $empty:expr)) => {
+    fn $name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+      crate::error::de_opt_bounded_str(d, $max, $kind, $empty)
+    }
+  };
+  (@one $name:ident : seq($ty:ty, $max:expr, $kind:literal)) => {
+    fn $name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<$ty>, D::Error> {
+      crate::error::de_bounded_seq(d, $max, $kind)
+    }
+  };
+  (@one $name:ident : str_map($limits:expr)) => {
+    fn $name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::BTreeMap<String, String>, D::Error> {
+      super::de_bounded_str_map(d, &$limits)
+    }
+  };
+  (@one $name:ident : att_map($limits:expr)) => {
+    fn $name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::BTreeMap<String, super::AttestationValue>, D::Error> {
+      super::value::de_attestation_map(d, &$limits)
+    }
+  };
+  (@one $name:ident : opt_att_map($limits:expr)) => {
+    fn $name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<std::collections::BTreeMap<String, super::AttestationValue>>, D::Error> {
+      super::value::de_opt_attestation_map(d, &$limits)
+    }
+  };
+  ($($name:ident : $kind:ident ($($args:tt)*);)*) => {
+    $(de_bounded_fns!(@one $name : $kind ($($args)*));)*
+  };
+}
+
 mod dsse;
 mod in_toto;
 mod slsa;
@@ -42,7 +78,7 @@ pub use value::{AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MAX_SLSA_PARAMETE
 pub use vsa::{SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier};
 
 use crate::codec::is_lowercase_hex;
-use crate::error::{IntegrityError, check_bounded_str, de_bounded_seq};
+use crate::error::{IntegrityError, bounded_str_seed, check_bounded_str, check_limit};
 use crate::hash::Blake3Hash;
 use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, current_unix_secs};
 use crate::trust_store::{KeyRoles, TrustStore};
@@ -61,81 +97,6 @@ pub(super) fn dup_key_err<E: de::Error>(key: &str, kind: &'static str) -> E {
 #[inline(never)]
 pub(super) fn limit_err<E: de::Error>(kind: &'static str, limit: usize, actual: usize) -> E {
   E::custom(IntegrityError::LimitExceeded { kind, limit, actual })
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct BoundedStrSeed {
-  pub max: usize,
-  pub kind: &'static str,
-  pub empty_err: Option<&'static str>,
-}
-
-impl Visitor<'_> for BoundedStrSeed {
-  type Value = String;
-
-  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    write!(f, "{} (max {} bytes)", self.kind, self.max)
-  }
-
-  #[inline]
-  fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
-    if v.len() > self.max || (v.is_empty() && self.empty_err.is_some()) {
-      return check_bounded_str(v.len(), self.max, self.kind, self.empty_err).map(|()| String::new()).map_err(de::Error::custom);
-    }
-    Ok(v.to_owned())
-  }
-
-  #[inline]
-  fn visit_string<E: de::Error>(self, v: String) -> Result<String, E> {
-    if v.len() > self.max || (v.is_empty() && self.empty_err.is_some()) {
-      return check_bounded_str(v.len(), self.max, self.kind, self.empty_err).map(|()| String::new()).map_err(de::Error::custom);
-    }
-    Ok(v)
-  }
-}
-
-impl<'de> DeserializeSeed<'de> for BoundedStrSeed {
-  type Value = String;
-
-  #[inline]
-  fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
-    d.deserialize_str(self)
-  }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct OptionSeed<S>(pub(super) S);
-
-impl<'de, S: DeserializeSeed<'de>> Visitor<'de> for OptionSeed<S> {
-  type Value = Option<S::Value>;
-
-  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("optional value")
-  }
-
-  #[inline]
-  fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-    Ok(None)
-  }
-
-  #[inline]
-  fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-    Ok(None)
-  }
-
-  #[inline]
-  fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-    self.0.deserialize(d).map(Some)
-  }
-}
-
-impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for OptionSeed<S> {
-  type Value = Option<S::Value>;
-
-  #[inline]
-  fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-    d.deserialize_option(self)
-  }
 }
 
 #[derive(Clone, Copy)]
@@ -194,16 +155,6 @@ where
   }
 }
 
-#[inline]
-pub(super) fn de_bounded_str<'de, D: Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<String, D::Error> {
-  BoundedStrSeed { max, kind, empty_err }.deserialize(d)
-}
-
-#[inline]
-pub(super) fn de_opt_bounded_str<'de, D: Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<Option<String>, D::Error> {
-  OptionSeed(BoundedStrSeed { max, kind, empty_err }).deserialize(d)
-}
-
 pub(super) struct StrMapLimits {
   pub max_entries: usize,
   pub entries_kind: &'static str,
@@ -220,10 +171,19 @@ pub(super) fn de_bounded_str_map<'de, D: Deserializer<'de>>(d: D, limits: &StrMa
   BoundedUniqueMapSeed {
     max_entries: limits.max_entries,
     entries_kind: limits.entries_kind,
-    key_seed: BoundedStrSeed { max: limits.max_key, kind: limits.key_kind, empty_err: limits.empty_key_err },
-    val_seed: BoundedStrSeed { max: limits.max_val, kind: limits.val_kind, empty_err: limits.empty_val_err },
+    key_seed: bounded_str_seed(limits.max_key, limits.key_kind, limits.empty_key_err, None),
+    val_seed: bounded_str_seed(limits.max_val, limits.val_kind, limits.empty_val_err, None),
   }
   .deserialize(d)
+}
+
+pub(super) fn validate_str_map(map: &BTreeMap<String, String>, limits: &StrMapLimits) -> Result<(), IntegrityError> {
+  check_limit(map.len(), limits.max_entries, limits.entries_kind)?;
+  for (k, v) in map {
+    check_bounded_str(k.len(), limits.max_key, limits.key_kind, limits.empty_key_err)?;
+    check_bounded_str(v.len(), limits.max_val, limits.val_kind, limits.empty_val_err)?;
+  }
+  Ok(())
 }
 
 pub const DSSE_PAE_PREFIX: &str = "DSSEv1";
@@ -417,4 +377,98 @@ pub fn anchor_verified_slsa_vsa<'a>(
   let digest = DsseEnvelope::digest_parts(&envelope.payload_type, &payload);
   let entry = ledger.append(DSSE_ATTESTATION_LEDGER_KIND, digest)?;
   Ok((signer_id, stmt, entry))
+}
+
+/// Offline transparency-log inclusion evidence proving that a DSSE attestation was
+/// anchored into a witness-cosigned [`LedgerCheckpoint`](crate::checkpoint::LedgerCheckpoint).
+#[cfg(feature = "ledger")]
+#[derive(Debug, Clone, Copy)]
+pub struct AttestationLogInclusion<'a> {
+  pub entry: &'a crate::ledger::LedgerEntry,
+  pub inclusion_proof: &'a crate::merkle::MerkleInclusionProof,
+  pub checkpoint: &'a crate::checkpoint::LedgerCheckpoint,
+  pub checkpoint_policy: &'a crate::checkpoint::VerifyPolicy<'a>,
+}
+
+#[cfg(feature = "ledger")]
+fn median_sorted_u64(sorted: &[u64]) -> u64 {
+  let mid = sorted.len() / 2;
+  if sorted.len() % 2 == 1 {
+    sorted[mid]
+  } else {
+    let lo = sorted[mid - 1];
+    let hi = sorted[mid];
+    lo + (hi - lo) / 2
+  }
+}
+
+#[cfg(feature = "ledger")]
+fn verify_log_inclusion_timestamp(inclusion: &AttestationLogInclusion<'_>) -> Result<u64, IntegrityError> {
+  if inclusion.checkpoint_policy.min_witnesses == 0 {
+    return Err(IntegrityError::PolicyViolation("log inclusion verification requires min_witnesses >= 1".to_owned()));
+  }
+  let mut timestamps = inclusion.checkpoint.verify_with_witness_timestamps(inclusion.checkpoint_policy)?;
+  if timestamps.is_empty() {
+    return Err(IntegrityError::PolicyViolation("log inclusion verification requires at least one verified witness timestamp".to_owned()));
+  }
+  if inclusion.entry.kind != DSSE_ATTESTATION_LEDGER_KIND || inclusion.inclusion_proof.leaf_index != inclusion.entry.seq || inclusion.inclusion_proof.tree_size != inclusion.checkpoint.entry_count {
+    return Err(IntegrityError::VerificationFailed);
+  }
+  inclusion.entry.verify_hash()?;
+  inclusion.inclusion_proof.verify_inclusion(&inclusion.entry.entry_hash, &inclusion.checkpoint.merkle_root)?;
+  timestamps.sort_unstable();
+  Ok(median_sorted_u64(&timestamps))
+}
+
+/// Verifies a [`DsseEnvelope`] offline against `store` for `required_role` using the authenticated
+/// median witness timestamp from `inclusion` rather than the current wall clock, allowing rotated
+/// or expired short-lived keys to verify offline while still rejecting revoked keys.
+///
+/// Returns `(signer_key_id, decoded_payload, verified_log_timestamp_unix_secs)`.
+#[cfg(feature = "ledger")]
+pub fn verify_dsse_envelope_with_log_inclusion(
+  envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, inclusion: &AttestationLogInclusion<'_>,
+) -> Result<(Blake3Hash, Vec<u8>, u64), IntegrityError> {
+  let log_timestamp = verify_log_inclusion_timestamp(inclusion)?;
+  let (signer_id, payload) = envelope.verify_with_trust_store_for_role_at(store, required_role, log_timestamp)?;
+  let digest = DsseEnvelope::digest_parts(&envelope.payload_type, &payload);
+  if inclusion.entry.payload_hash != digest {
+    return Err(IntegrityError::VerificationFailed);
+  }
+  Ok((signer_id, payload, log_timestamp))
+}
+
+/// Verifies a DSSE-wrapped SLSA Provenance v1.0 attestation offline against `store`, `artifact_bytes`,
+/// and `policy` using the authenticated witness timestamp from `inclusion`.
+///
+/// Returns `(signer_key_id, verified_statement, verified_log_timestamp_unix_secs)`.
+#[cfg(feature = "ledger")]
+pub fn verify_slsa_provenance_v1_with_log_inclusion(
+  envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, subject_name: Option<&str>, artifact_bytes: &[u8], policy: &SlsaProvenancePolicy, inclusion: &AttestationLogInclusion<'_>,
+) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>, u64), IntegrityError> {
+  let log_timestamp = verify_log_inclusion_timestamp(inclusion)?;
+  let (signer_id, payload, stmt) = verify_typed_attestation_with_payload(envelope, store, required_role, log_timestamp, subject_name, artifact_bytes, |p| policy.verify_validated(p))?;
+  let digest = DsseEnvelope::digest_parts(&envelope.payload_type, &payload);
+  if inclusion.entry.payload_hash != digest {
+    return Err(IntegrityError::VerificationFailed);
+  }
+  Ok((signer_id, stmt, log_timestamp))
+}
+
+/// Verifies a DSSE-wrapped SLSA Verification Summary Attestation (VSA) v1.0 offline against `store`,
+/// `artifact_bytes`, and `policy` using the authenticated witness timestamp from `inclusion`.
+///
+/// Returns `(signer_key_id, verified_statement, verified_log_timestamp_unix_secs)`.
+#[cfg(feature = "ledger")]
+pub fn verify_slsa_vsa_v1_with_log_inclusion(
+  envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, subject_name: Option<&str>, artifact_bytes: &[u8], policy: &SlsaVsaPolicy, inclusion: &AttestationLogInclusion<'_>,
+) -> Result<(Blake3Hash, InTotoStatement<SlsaVerificationSummaryV1>, u64), IntegrityError> {
+  let log_timestamp = verify_log_inclusion_timestamp(inclusion)?;
+  let (signer_id, payload, stmt) =
+    verify_typed_attestation_with_payload(envelope, store, required_role, log_timestamp, subject_name, artifact_bytes, |v| policy.verify_validated(v, Some(log_timestamp)))?;
+  let digest = DsseEnvelope::digest_parts(&envelope.payload_type, &payload);
+  if inclusion.entry.payload_hash != digest {
+    return Err(IntegrityError::VerificationFailed);
+  }
+  Ok((signer_id, stmt, log_timestamp))
 }

@@ -518,6 +518,16 @@ impl LedgerCheckpoint {
   pub fn verify(&self, policy: &VerifyPolicy<'_>) -> Result<(), IntegrityError> {
     self.verify_sigs(self.resolve_verified_key(policy)?, policy)
   }
+  /// Verifies the checkpoint signature and witness cosignatures under `policy`, returning
+  /// the sorted Unix timestamps of all verified witness cosignatures.
+  pub fn verify_with_witness_timestamps(&self, policy: &VerifyPolicy<'_>) -> Result<Vec<u64>, IntegrityError> {
+    let pk = self.resolve_verified_key(policy)?;
+    self.find_verified_signature_index(pk, policy)?;
+    let indices = self.collect_verified_witness_indices(policy)?;
+    let mut timestamps: Vec<u64> = indices.into_iter().map(|i| self.cosignatures[i].timestamp).collect();
+    timestamps.sort_unstable();
+    Ok(timestamps)
+  }
   pub fn verify_inclusion(&self, proof: &MerkleInclusionProof, entry_hash: &Blake3Hash) -> Result<(), IntegrityError> {
     (proof.tree_size == self.entry_count).then_some(()).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: self.entry_count, actual: proof.tree_size })?;
     proof.verify_inclusion(entry_hash, &self.merkle_root)

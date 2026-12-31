@@ -57,25 +57,6 @@ impl_seq_seed!(
     Ok(RootCounterSignature { key_id, signature })
   }
 );
-struct OptionSeed<S>(S);
-impl<'de, S: de::DeserializeSeed<'de>> de::Visitor<'de> for OptionSeed<S> {
-  type Value = Option<S::Value>;
-  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("optional value")
-  }
-  fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-    Ok(None)
-  }
-  fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-    self.0.deserialize(d).map(Some)
-  }
-}
-impl<'de, S: de::DeserializeSeed<'de>> de::DeserializeSeed<'de> for OptionSeed<S> {
-  type Value = Option<S::Value>;
-  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-    d.deserialize_option(self)
-  }
-}
 pub(super) struct TrustStoreUpdateSeed<'a>(pub(super) &'a ErrorSlot);
 impl_seq_seed!(
   TrustStoreUpdateSeed<'_> => TrustStoreUpdate,
@@ -85,7 +66,7 @@ impl_seq_seed!(
     let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &s))?;
     let expires_at: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
     let store = seq.next_element_seed(TrustStoreSeed(Some(s.0)))?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
-    let counter_signature = seq.next_element_seed(OptionSeed(RootCounterSignatureSeed(s.0)))?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
+    let counter_signature = seq.next_element_seed(crate::error::OptionSeed(RootCounterSignatureSeed(s.0)))?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
     Ok(TrustStoreUpdate { version, expires_at, store, counter_signature })
   }
 );

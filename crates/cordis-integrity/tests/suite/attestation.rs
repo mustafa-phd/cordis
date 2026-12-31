@@ -1421,7 +1421,7 @@ fn attestation_rejects_duplicate_keys_in_json_and_postcard() {
   dup_av_postcard.extend_from_slice(&[3u8, 1u8]);
   push_postcard_str(&mut dup_av_postcard, "a");
   dup_av_postcard.extend_from_slice(&[3u8, 2u8]);
-  assert!(decode_postcard::<AttestationValue>(&dup_av_postcard).is_err());
+  assert_eq!(decode_postcard::<AttestationValue>(&dup_av_postcard), Err(cordis_integrity::PostcardError::SerdeDeCustom));
 
   // 3. ResourceDescriptor::digest & ResourceDescriptor::annotations duplicate keys in JSON.
   let dup_digest_json =
@@ -1445,7 +1445,7 @@ fn attestation_rejects_duplicate_keys_in_json_and_postcard() {
   push_postcard_str(&mut dup_rd_postcard, "blake3");
   push_postcard_str(&mut dup_rd_postcard, &"f".repeat(64));
   dup_rd_postcard.extend_from_slice(&[0u8, 0u8, 0u8, 0u8]);
-  assert!(decode_postcard::<ResourceDescriptor>(&dup_rd_postcard).is_err());
+  assert_eq!(decode_postcard::<ResourceDescriptor>(&dup_rd_postcard), Err(cordis_integrity::PostcardError::SerdeDeCustom));
 
   // 4. SlsaBuildDefinition::external_parameters & internal_parameters duplicate keys in JSON.
   let dup_ext_json = r#"{"buildType":"https://x/v1","externalParameters":{"target":"a","target":"b"}}"#;
@@ -1465,7 +1465,7 @@ fn attestation_rejects_duplicate_keys_in_json_and_postcard() {
   push_postcard_str(&mut dup_bd_postcard, "target");
   dup_bd_postcard.extend_from_slice(&[3u8, 2u8]);
   dup_bd_postcard.extend_from_slice(&[0u8, 0u8]); // internal_parameters=None, resolved_dependencies=[]
-  assert!(decode_postcard::<SlsaBuildDefinition>(&dup_bd_postcard).is_err());
+  assert_eq!(decode_postcard::<SlsaBuildDefinition>(&dup_bd_postcard), Err(cordis_integrity::PostcardError::SerdeDeCustom));
 
   // 5. SlsaBuilder::version duplicate keys in JSON & postcard.
   let dup_builder_ver_json = r#"{"id":"https://builder/v1","version":{"rustc":"1.0","rustc":"2.0"}}"#;
@@ -1480,7 +1480,7 @@ fn attestation_rejects_duplicate_keys_in_json_and_postcard() {
   push_postcard_str(&mut dup_builder_postcard, "rustc");
   push_postcard_str(&mut dup_builder_postcard, "2.0");
   dup_builder_postcard.push(0u8); // builder_dependencies=[]
-  assert!(decode_postcard::<SlsaBuilder>(&dup_builder_postcard).is_err());
+  assert_eq!(decode_postcard::<SlsaBuilder>(&dup_builder_postcard), Err(cordis_integrity::PostcardError::SerdeDeCustom));
 
   // 6. SlsaVsaVerifier::version duplicate keys in JSON & postcard.
   let dup_vsa_ver_json = r#"{"id":"https://verifier/v1","version":{"v":"1.0","v":"2.0"}}"#;
@@ -1494,7 +1494,7 @@ fn attestation_rejects_duplicate_keys_in_json_and_postcard() {
   push_postcard_str(&mut dup_vsa_ver_postcard, "1.0");
   push_postcard_str(&mut dup_vsa_ver_postcard, "v");
   push_postcard_str(&mut dup_vsa_ver_postcard, "2.0");
-  assert!(decode_postcard::<SlsaVsaVerifier>(&dup_vsa_ver_postcard).is_err());
+  assert_eq!(decode_postcard::<SlsaVsaVerifier>(&dup_vsa_ver_postcard), Err(cordis_integrity::PostcardError::SerdeDeCustom));
 
   // 7. SlsaVerificationSummaryV1::dependency_levels duplicate keys in JSON & postcard.
   let dup_dep_levels_json = r#"{"verifier":{"id":"https://verifier/v1"},"verificationResult":"PASSED","dependencyLevels":{"L2":1,"L2":2}}"#;
@@ -1513,16 +1513,16 @@ fn attestation_rejects_duplicate_keys_in_json_and_postcard() {
   push_postcard_str(&mut dup_vsa_postcard, "L2");
   dup_vsa_postcard.push(2u8);
   dup_vsa_postcard.push(0u8); // slsa_version = None
-  assert!(decode_postcard::<SlsaVerificationSummaryV1>(&dup_vsa_postcard).is_err());
+  assert_eq!(decode_postcard::<SlsaVerificationSummaryV1>(&dup_vsa_postcard), Err(cordis_integrity::PostcardError::SerdeDeCustom));
 
   // 8. Duplicate struct fields in DSSE envelope JSON rejected.
   let dup_dsse_json = r#"{"payloadType":"a","payloadType":"b","payload":"","signatures":[]}"#;
-  assert!(matches!(DsseEnvelope::from_json(dup_dsse_json), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(DsseEnvelope::from_json(dup_dsse_json), Err(IntegrityError::Serialization(ref m)) if m.contains("duplicate field")));
 }
 
 #[test]
 fn attestation_enforces_depth_bounds_in_deserialization_and_try_from() {
-  use cordis_integrity::{decode_postcard, encode_postcard};
+  use cordis_integrity::{PostcardError, decode_postcard, encode_postcard};
 
   fn make_deep_json_arr(depth: usize) -> String {
     format!("{}1{}", "[".repeat(depth), "]".repeat(depth))
@@ -1567,7 +1567,7 @@ fn attestation_enforces_depth_bounds_in_deserialization_and_try_from() {
     assert!(err.contains("depth"), "expected depth error for JSON, got: {err}");
 
     let pc = encode_postcard(&av).unwrap();
-    assert!(decode_postcard::<AttestationValue>(&pc).is_err(), "expected postcard depth error");
+    assert_eq!(decode_postcard::<AttestationValue>(&pc), Err(PostcardError::SerdeDeCustom));
 
     let jv: serde_json::Value = serde_json::from_str(&json_str).unwrap();
     assert!(matches!(AttestationValue::try_from(jv), Err(IntegrityError::Serialization(ref m)) if m.contains("depth")));
@@ -1582,87 +1582,107 @@ fn attestation_enforces_depth_bounds_in_deserialization_and_try_from() {
 
   // Deep nesting inside SlsaBuildDefinition::externalParameters fails inline during JSON deserialization.
   let bad_slsa_json = format!(r#"{{"buildType":"https://x/v1","externalParameters":{{"nest":{}}}}}"#, make_deep_json_arr(MAX_ATTESTATION_VALUE_DEPTH + 1));
-  assert!(serde_json::from_str::<SlsaBuildDefinition>(&bad_slsa_json).is_err());
+  let err = serde_json::from_str::<SlsaBuildDefinition>(&bad_slsa_json).unwrap_err().to_string();
+  assert!(err.contains("depth"), "expected depth error for SlsaBuildDefinition, got: {err}");
 }
 
 #[test]
 fn attestation_streaming_bounds_reject_oversized_inputs_without_unbounded_allocation() {
   use cordis_integrity::{
-    MAX_DSSE_KEYID_BYTES, MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS, MAX_IN_TOTO_DIGESTS_PER_SUBJECT, MAX_SLSA_BUILDER_VERSIONS, MAX_SLSA_VSA_DEPENDENCY_LEVELS, MAX_SLSA_VSA_VERIFIED_LEVELS,
+    MAX_DSSE_KEYID_BYTES, MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS, MAX_IN_TOTO_DIGESTS_PER_SUBJECT, MAX_SLSA_BUILDER_VERSIONS, MAX_SLSA_VSA_DEPENDENCY_LEVELS, MAX_SLSA_VSA_VERIFIED_LEVELS, PostcardError,
     SlsaVerificationSummaryV1, SlsaVsaVerifier, decode_postcard, write_varint_u64,
   };
 
   // 1. Streaming JSON bounds on DSSE envelope (too many signatures, oversized keyid, empty payloadType).
   let sigs_json: Vec<String> = (0..=MAX_DSSE_SIGNATURES).map(|_| r#"{"keyid":"aa","sig":""}"#.to_owned()).collect();
   let too_many_sigs_json = format!(r#"{{"payloadType":"application/octet-stream","payload":"","signatures":[{}]}}"#, sigs_json.join(","));
-  assert!(matches!(DsseEnvelope::from_json(&too_many_sigs_json), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(DsseEnvelope::from_json(&too_many_sigs_json), Err(IntegrityError::Serialization(ref m)) if m.contains("DSSE signatures limit exceeded")));
 
   let long_keyid_json = format!(r#"{{"payloadType":"application/octet-stream","payload":"","signatures":[{{"keyid":"{}","sig":""}}]}}"#, "a".repeat(MAX_DSSE_KEYID_BYTES + 1));
-  assert!(matches!(DsseEnvelope::from_json(&long_keyid_json), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(DsseEnvelope::from_json(&long_keyid_json), Err(IntegrityError::Serialization(ref m)) if m.contains("DSSE keyid bytes limit exceeded")));
 
   let empty_pt_json = r#"{"payloadType":"","payload":"","signatures":[]}"#;
-  assert!(matches!(DsseEnvelope::from_json(empty_pt_json), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(DsseEnvelope::from_json(empty_pt_json), Err(IntegrityError::Serialization(ref m)) if m.contains("DSSE payloadType cannot be empty")));
 
   // 2. Streaming JSON bounds on maps and sequences across attestation types.
   let over_digests: Vec<String> = (0..=MAX_IN_TOTO_DIGESTS_PER_SUBJECT).map(|i| format!(r#""alg{i}":"00""#)).collect();
   let over_digests_json = format!(r#"{{"digest":{{{}}}}}"#, over_digests.join(","));
-  assert!(serde_json::from_str::<ResourceDescriptor>(&over_digests_json).is_err());
+  let err = serde_json::from_str::<ResourceDescriptor>(&over_digests_json).unwrap_err().to_string();
+  assert!(err.contains("in-toto subject digests limit exceeded"), "unexpected error: {err}");
 
   let over_ann: Vec<String> = (0..=MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS).map(|i| format!(r#""k{i}":{i}"#)).collect();
   let over_ann_json = format!(r#"{{"annotations":{{{}}}}}"#, over_ann.join(","));
-  assert!(serde_json::from_str::<ResourceDescriptor>(&over_ann_json).is_err());
+  let err = serde_json::from_str::<ResourceDescriptor>(&over_ann_json).unwrap_err().to_string();
+  assert!(err.contains("in-toto descriptor annotations limit exceeded"), "unexpected error: {err}");
 
   let over_ext: Vec<String> = (0..=MAX_SLSA_PARAMETER_ENTRIES).map(|i| format!(r#""p{i}":{i}"#)).collect();
   let over_ext_json = format!(r#"{{"buildType":"https://x/v1","externalParameters":{{{}}}}}"#, over_ext.join(","));
-  assert!(serde_json::from_str::<SlsaBuildDefinition>(&over_ext_json).is_err());
+  let err = serde_json::from_str::<SlsaBuildDefinition>(&over_ext_json).unwrap_err().to_string();
+  assert!(err.contains("SLSA externalParameters entries limit exceeded"), "unexpected error: {err}");
 
   let huge_av_str = format!(r#""{}""#, "x".repeat(MAX_SLSA_PARAMETERS_BYTES + 1));
-  assert!(serde_json::from_str::<AttestationValue>(&huge_av_str).is_err());
+  let err = serde_json::from_str::<AttestationValue>(&huge_av_str).unwrap_err().to_string();
+  assert!(err.contains("attestation value bytes limit exceeded"), "unexpected error: {err}");
 
   let over_builder_ver: Vec<String> = (0..=MAX_SLSA_BUILDER_VERSIONS).map(|i| format!(r#""c{i}":"1.0""#)).collect();
   let over_builder_ver_json = format!(r#"{{"id":"https://b/v1","version":{{{}}}}}"#, over_builder_ver.join(","));
-  assert!(serde_json::from_str::<SlsaBuilder>(&over_builder_ver_json).is_err());
+  let err = serde_json::from_str::<SlsaBuilder>(&over_builder_ver_json).unwrap_err().to_string();
+  assert!(err.contains("SLSA builder.version entries limit exceeded"), "unexpected error: {err}");
 
   let over_levels: Vec<String> = (0..=MAX_SLSA_VSA_VERIFIED_LEVELS).map(|i| format!(r#""L{i}""#)).collect();
   let over_levels_json = format!(r#"{{"verifier":{{"id":"https://v/v1"}},"verificationResult":"PASSED","verifiedLevels":[{}]}}"#, over_levels.join(","));
-  assert!(serde_json::from_str::<SlsaVerificationSummaryV1>(&over_levels_json).is_err());
+  let err = serde_json::from_str::<SlsaVerificationSummaryV1>(&over_levels_json).unwrap_err().to_string();
+  assert!(err.contains("SLSA VSA verifiedLevels limit exceeded"), "unexpected error: {err}");
 
   let over_dep_levels: Vec<String> = (0..=MAX_SLSA_VSA_DEPENDENCY_LEVELS).map(|i| format!(r#""L{i}":{i}"#)).collect();
   let over_dep_levels_json = format!(r#"{{"verifier":{{"id":"https://v/v1"}},"verificationResult":"PASSED","dependencyLevels":{{{}}}}}"#, over_dep_levels.join(","));
-  assert!(serde_json::from_str::<SlsaVerificationSummaryV1>(&over_dep_levels_json).is_err());
+  let err = serde_json::from_str::<SlsaVerificationSummaryV1>(&over_dep_levels_json).unwrap_err().to_string();
+  assert!(err.contains("SLSA VSA dependencyLevels limit exceeded"), "unexpected error: {err}");
 
-  // 3. Crafted postcard length-prefix OOM payloads (claiming 1_000_000 elements in <16 bytes) fail immediately.
+  // 3. Crafted postcard length-prefix OOM payloads (claiming 1_000_000 elements) fail via streaming
+  // bound checks (`SerdeDeCustom`), NOT merely via premature EOF (`DeserializeUnexpectedEnd`).
+  // Note: postcard's `MapAccess::size_hint` returns `Some(len)` (so truncated map headers trigger
+  // `SerdeDeCustom` immediately), while `SeqAccess::size_hint` returns `None` (so sequence payloads
+  // include `limit + 1` minimal elements to specifically exercise the streaming bound check).
   let huge_len = 1_000_000u64;
 
-  // AttestationValue::Array claiming 1_000_000 elements.
+  // AttestationValue::Array claiming 1_000_000 elements, supplied with enough `Null` (0u8, 4+1 bytes each)
+  // elements to exceed MAX_SLSA_PARAMETERS_BYTES before EOF.
   let mut pc_arr = vec![6u8];
   write_varint_u64(&mut pc_arr, huge_len);
-  assert!(decode_postcard::<AttestationValue>(&pc_arr).is_err());
+  pc_arr.resize(pc_arr.len() + MAX_SLSA_PARAMETERS_BYTES / 5 + 2, 0u8);
+  assert_eq!(decode_postcard::<AttestationValue>(&pc_arr), Err(PostcardError::SerdeDeCustom));
 
-  // AttestationValue::Object claiming 1_000_000 entries.
+  // AttestationValue::Object claiming 1_000_000 entries (MapAccess::size_hint fails immediately).
   let mut pc_obj = vec![7u8];
   write_varint_u64(&mut pc_obj, huge_len);
-  assert!(decode_postcard::<AttestationValue>(&pc_obj).is_err());
+  assert_eq!(decode_postcard::<AttestationValue>(&pc_obj), Err(PostcardError::SerdeDeCustom));
 
-  // DsseEnvelope claiming 1_000_000 signatures.
+  // DsseEnvelope claiming 1_000_000 signatures, supplied with MAX_DSSE_SIGNATURES + 1 minimal signatures.
   let mut pc_dsse = vec![1u8, b'a', 0u8]; // payload_type="a", payload=""
   write_varint_u64(&mut pc_dsse, huge_len);
-  assert!(decode_postcard::<DsseEnvelope>(&pc_dsse).is_err());
+  for _ in 0..=MAX_DSSE_SIGNATURES {
+    pc_dsse.extend_from_slice(&[0u8, 0u8]); // keyid="", sig=""
+  }
+  assert_eq!(decode_postcard::<DsseEnvelope>(&pc_dsse), Err(PostcardError::SerdeDeCustom));
 
-  // SlsaVsaVerifier claiming 1_000_000 version entries.
+  // SlsaVsaVerifier claiming 1_000_000 version entries (MapAccess::size_hint fails immediately).
   let mut pc_vsa_ver = vec![1u8, b'v']; // id="v"
   write_varint_u64(&mut pc_vsa_ver, huge_len);
-  assert!(decode_postcard::<SlsaVsaVerifier>(&pc_vsa_ver).is_err());
+  assert_eq!(decode_postcard::<SlsaVsaVerifier>(&pc_vsa_ver), Err(PostcardError::SerdeDeCustom));
 
-  // InTotoStatement claiming 1_000_000 subjects.
+  // InTotoStatement claiming 1_000_000 subjects, supplied with MAX_IN_TOTO_SUBJECTS + 1 empty ResourceDescriptors.
   let mut pc_stmt = vec![1u8, b't']; // statement_type="t"
   write_varint_u64(&mut pc_stmt, huge_len);
-  assert!(decode_postcard::<InTotoStatement<AttestationValue>>(&pc_stmt).is_err());
+  for _ in 0..=MAX_IN_TOTO_SUBJECTS {
+    pc_stmt.extend_from_slice(&[0u8; 7]);
+  }
+  assert_eq!(decode_postcard::<InTotoStatement<AttestationValue>>(&pc_stmt), Err(PostcardError::SerdeDeCustom));
 }
 
 #[test]
 fn attestation_array_byte_budget_matches_validation_at_exact_boundary() {
-  use cordis_integrity::{InTotoPredicate, MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES, decode_postcard, encode_postcard};
+  use cordis_integrity::{InTotoPredicate, MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES, PostcardError, decode_postcard, encode_postcard};
 
   fn build_exact_map(target_bytes: usize, mut map: BTreeMap<String, AttestationValue>, pad_key: &str) -> BTreeMap<String, AttestationValue> {
     let base_len = serde_json::to_string(&map).unwrap().len();
@@ -1730,18 +1750,20 @@ fn attestation_array_byte_budget_matches_validation_at_exact_boundary() {
     ext_prov.build_definition.internal_parameters = None;
     assert!(matches!(ext_prov.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA externalParameters bytes", .. })));
     let json = serde_json::to_string(&ext_prov).unwrap();
-    assert!(serde_json::from_str::<SlsaProvenanceV1>(&json).is_err());
+    let err = serde_json::from_str::<SlsaProvenanceV1>(&json).unwrap_err().to_string();
+    assert!(err.contains("SLSA externalParameters bytes limit exceeded"), "unexpected error: {err}");
     let pc = encode_postcard(&ext_prov).unwrap();
-    assert!(decode_postcard::<SlsaProvenanceV1>(&pc).is_err());
+    assert_eq!(decode_postcard::<SlsaProvenanceV1>(&pc), Err(PostcardError::SerdeDeCustom));
 
     let mut int_prov = base_prov.clone();
     int_prov.build_definition.external_parameters = BTreeMap::new();
     int_prov.build_definition.internal_parameters = Some(over_map);
     assert!(matches!(int_prov.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA internalParameters bytes", .. })));
     let json = serde_json::to_string(&int_prov).unwrap();
-    assert!(serde_json::from_str::<SlsaProvenanceV1>(&json).is_err());
+    let err = serde_json::from_str::<SlsaProvenanceV1>(&json).unwrap_err().to_string();
+    assert!(err.contains("SLSA internalParameters bytes limit exceeded"), "unexpected error: {err}");
     let pc = encode_postcard(&int_prov).unwrap();
-    assert!(decode_postcard::<SlsaProvenanceV1>(&pc).is_err());
+    assert_eq!(decode_postcard::<SlsaProvenanceV1>(&pc), Err(PostcardError::SerdeDeCustom));
   }
 
   // 2. in-toto ResourceDescriptor::annotations at exact MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES.
@@ -1759,9 +1781,10 @@ fn attestation_array_byte_budget_matches_validation_at_exact_boundary() {
     let rd = ResourceDescriptor { uri: Some("https://example.com/artifact".to_owned()), annotations: Some(over_map), ..ResourceDescriptor::default() };
     assert!(matches!(rd.validate_descriptor(), Err(IntegrityError::LimitExceeded { kind: "in-toto descriptor annotations bytes", .. })));
     let json = serde_json::to_string(&rd).unwrap();
-    assert!(serde_json::from_str::<ResourceDescriptor>(&json).is_err());
+    let err = serde_json::from_str::<ResourceDescriptor>(&json).unwrap_err().to_string();
+    assert!(err.contains("in-toto descriptor annotations bytes limit exceeded"), "unexpected error: {err}");
     let pc = encode_postcard(&rd).unwrap();
-    assert!(decode_postcard::<ResourceDescriptor>(&pc).is_err());
+    assert_eq!(decode_postcard::<ResourceDescriptor>(&pc), Err(PostcardError::SerdeDeCustom));
   }
 
   // 3. Standalone AttestationValue::Array at exact MAX_SLSA_PARAMETERS_BYTES and +1 byte over.
@@ -1775,6 +1798,202 @@ fn attestation_array_byte_budget_matches_validation_at_exact_boundary() {
   let over_arr = AttestationValue::Array(vec![AttestationValue::String("x".repeat(MAX_SLSA_PARAMETERS_BYTES - 3))]);
   let over_arr_json = serde_json::to_string(&over_arr).unwrap();
   assert_eq!(over_arr_json.len(), MAX_SLSA_PARAMETERS_BYTES + 1);
-  assert!(serde_json::from_str::<AttestationValue>(&over_arr_json).is_err());
-  assert!(decode_postcard::<AttestationValue>(&encode_postcard(&over_arr).unwrap()).is_err());
+  let err = serde_json::from_str::<AttestationValue>(&over_arr_json).unwrap_err().to_string();
+  assert!(err.contains("attestation value bytes limit exceeded"), "unexpected error: {err}");
+  assert_eq!(decode_postcard::<AttestationValue>(&encode_postcard(&over_arr).unwrap()), Err(PostcardError::SerdeDeCustom));
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_entry_hash_and_checkpoint_witness_timestamps_verify_and_detect_tampering() {
+  use cordis_integrity::{IntegrityLedger, LedgerEntry, VerifyPolicy};
+
+  let log_signer = kp(91);
+  let witness_a = kp(92);
+  let witness_b = kp(93);
+  let mut ledger = IntegrityLedger::new();
+  let entry = ledger.append("ev.test", blake3_hash(b"payload")).unwrap().clone();
+
+  assert_eq!(LedgerEntry::compute_entry_hash(entry.seq, &entry.prev_hash, &entry.payload_hash, &entry.kind), entry.entry_hash);
+  entry.verify_hash().unwrap();
+
+  let mut tampered = entry.clone();
+  tampered.kind = "ev.other".to_owned();
+  let expected = LedgerEntry::compute_entry_hash(tampered.seq, &tampered.prev_hash, &tampered.payload_hash, &tampered.kind);
+  assert_eq!(tampered.verify_hash(), Err(IntegrityError::EntryHashMismatch { index: 0, expected, actual: tampered.entry_hash }));
+
+  let mut witness_store = TrustStore::new();
+  witness_store.insert_with_roles(witness_a.public_key().clone(), KeyRoles::WITNESS).unwrap();
+  witness_store.insert_with_roles(witness_b.public_key().clone(), KeyRoles::WITNESS).unwrap();
+
+  let mut cp = ledger.sign_checkpoint_deterministic(log_signer.secret_key()).unwrap();
+  cp.cosign(witness_a.secret_key(), "witness-a", 1_700_001_000).unwrap();
+  cp.cosign(witness_b.secret_key(), "witness-b", 1_700_001_500).unwrap();
+
+  let policy = VerifyPolicy::with_public_key(log_signer.public_key()).with_witness_store(&witness_store).with_min_witnesses(2).at(1_700_002_000);
+  assert_eq!(cp.verify_with_witness_timestamps(&policy).unwrap(), vec![1_700_001_000, 1_700_001_500]);
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn verify_attestations_with_log_inclusion_accepts_expired_key_and_rejects_revoked_or_tampered() {
+  use cordis_integrity::{
+    AttestationLogInclusion, IntegrityLedger, SLSA_VSA_V1_PREDICATE_TYPE, SlsaProvenancePolicy, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier, VerifyPolicy,
+    anchor_verified_dsse_envelope, anchor_verified_slsa_provenance, anchor_verified_slsa_vsa, verify_dsse_envelope_with_log_inclusion, verify_slsa_provenance_v1_with_log_inclusion,
+    verify_slsa_vsa_v1_with_log_inclusion,
+  };
+
+  let short_lived_signer = kp(94);
+  let log_signer = kp(95);
+  let witness_1 = kp(96);
+  let witness_2 = kp(97);
+  let witness_3 = kp(98);
+
+  // Short-lived attestation signing key valid only during [1_700_000_000, 1_700_003_600].
+  let sign_time = 1_700_001_000u64;
+  let far_future = 1_700_100_000u64;
+
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(short_lived_signer.public_key().clone(), Some(1_700_000_000), Some(1_700_003_600), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let mut witness_store = TrustStore::new();
+  for w in [&witness_1, &witness_2, &witness_3] {
+    witness_store.insert_with_roles(w.public_key().clone(), KeyRoles::WITNESS).unwrap();
+  }
+
+  let artifact = b"cordis-offline-log-inclusion-artifact";
+  let raw_env = DsseEnvelope::sign_deterministic(short_lived_signer.secret_key(), "application/vnd.cordis.test", b"hello-log").unwrap();
+  let prov_stmt = sample_slsa_statement(artifact);
+  let prov_env = DsseEnvelope::sign_statement_deterministic(short_lived_signer.secret_key(), &prov_stmt).unwrap();
+  let prov_policy = SlsaProvenancePolicy::new()
+    .allow_builder("https://cordis.dev/builders/ci/v1")
+    .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
+    .require_source_uri("git+https://github.com/mustafa-phd/cordis@refs/heads/main");
+
+  // 2023-11-14T22:20:00Z = 1_700_000_400 (within 3600s of both sign_time=1_700_001_000 and median=1_700_001_200).
+  let vsa_stmt = InTotoStatement::new(
+    vec![ResourceDescriptor::with_blake3("cordis-plugin.wasm", blake3_hash(artifact))],
+    SLSA_VSA_V1_PREDICATE_TYPE,
+    SlsaVerificationSummaryV1 {
+      verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/ci/v1".to_owned(), version: BTreeMap::new() },
+      time_verified: Some("2023-11-14T22:20:00Z".to_owned()),
+      resource_uri: Some("https://cordis.dev/releases/cordis-plugin.wasm".to_owned()),
+      policy: None,
+      input_attestations: Vec::new(),
+      verification_result: SlsaVerificationResult::Passed,
+      verified_levels: vec!["SLSA_BUILD_LEVEL_3".to_owned()],
+      dependency_levels: BTreeMap::new(),
+      slsa_version: Some("1.0".to_owned()),
+    },
+  );
+  let vsa_env = DsseEnvelope::sign_statement_deterministic(short_lived_signer.secret_key(), &vsa_stmt).unwrap();
+  let vsa_policy = SlsaVsaPolicy::new()
+    .allow_verifier("https://cordis.dev/verifiers/ci/v1")
+    .require_verified_level("SLSA_BUILD_LEVEL_3")
+    .require_resource_uri("https://cordis.dev/releases/cordis-plugin.wasm")
+    .with_max_age_secs(3600)
+    .require_slsa_version("1.0");
+
+  let mut ledger = IntegrityLedger::new();
+  let (_, raw_entry) = anchor_verified_dsse_envelope(&mut ledger, &raw_env, &store, KeyRoles::WASM_PLUGIN, sign_time).unwrap();
+  let raw_entry = raw_entry.clone();
+  let (_, _, prov_entry) = anchor_verified_slsa_provenance(&mut ledger, &prov_env, &store, KeyRoles::WASM_PLUGIN, sign_time, Some("cordis-plugin.wasm"), artifact, &prov_policy).unwrap();
+  let prov_entry = prov_entry.clone();
+  let (_, _, vsa_entry) = anchor_verified_slsa_vsa(&mut ledger, &vsa_env, &store, KeyRoles::WASM_PLUGIN, sign_time, Some("cordis-plugin.wasm"), artifact, &vsa_policy).unwrap();
+  let vsa_entry = vsa_entry.clone();
+
+  let raw_proof = ledger.merkle_inclusion_proof(raw_entry.seq).unwrap();
+  let prov_proof = ledger.merkle_inclusion_proof(prov_entry.seq).unwrap();
+  let vsa_proof = ledger.merkle_inclusion_proof(vsa_entry.seq).unwrap();
+
+  let mut cp = ledger.sign_checkpoint_deterministic(log_signer.secret_key()).unwrap();
+  // Unsorted witness timestamps whose median is 1_700_001_200 (inside the short-lived key's window).
+  cp.cosign(witness_1.secret_key(), "witness-1", 1_700_001_800).unwrap();
+  cp.cosign(witness_2.secret_key(), "witness-2", 1_700_001_000).unwrap();
+  cp.cosign(witness_3.secret_key(), "witness-3", 1_700_001_200).unwrap();
+
+  // Direct verification in the far future fails because the short-lived signing key has expired.
+  assert_eq!(
+    raw_env.verify_with_trust_store_for_role_at(&store, KeyRoles::WASM_PLUGIN, far_future),
+    Err(IntegrityError::Expired { key_id: short_lived_signer.public_key().key_id(), expires_at: 1_700_003_600, now: far_future })
+  );
+
+  // Offline log-inclusion verification succeeds at far_future using the median witness timestamp!
+  let cp_policy = VerifyPolicy::with_public_key(log_signer.public_key()).with_witness_store(&witness_store).with_min_witnesses(3).at(far_future);
+
+  let raw_inc = AttestationLogInclusion { entry: &raw_entry, inclusion_proof: &raw_proof, checkpoint: &cp, checkpoint_policy: &cp_policy };
+  let (kid, payload, ts) = verify_dsse_envelope_with_log_inclusion(&raw_env, &store, KeyRoles::WASM_PLUGIN, &raw_inc).unwrap();
+  assert_eq!(kid, short_lived_signer.public_key().key_id());
+  assert_eq!(payload, b"hello-log");
+  assert_eq!(ts, 1_700_001_200);
+
+  let prov_inc = AttestationLogInclusion { entry: &prov_entry, inclusion_proof: &prov_proof, checkpoint: &cp, checkpoint_policy: &cp_policy };
+  let (kid, stmt, ts) = verify_slsa_provenance_v1_with_log_inclusion(&prov_env, &store, KeyRoles::WASM_PLUGIN, Some("cordis-plugin.wasm"), artifact, &prov_policy, &prov_inc).unwrap();
+  assert_eq!(kid, short_lived_signer.public_key().key_id());
+  assert_eq!(stmt, prov_stmt);
+  assert_eq!(ts, 1_700_001_200);
+
+  let vsa_inc = AttestationLogInclusion { entry: &vsa_entry, inclusion_proof: &vsa_proof, checkpoint: &cp, checkpoint_policy: &cp_policy };
+  let (kid, stmt, ts) = verify_slsa_vsa_v1_with_log_inclusion(&vsa_env, &store, KeyRoles::WASM_PLUGIN, Some("cordis-plugin.wasm"), artifact, &vsa_policy, &vsa_inc).unwrap();
+  assert_eq!(kid, short_lived_signer.public_key().key_id());
+  assert_eq!(stmt, vsa_stmt);
+  assert_eq!(ts, 1_700_001_200);
+
+  // Even witness count uses exact integer midpoint without overflow.
+  let mut cp_even = ledger.sign_checkpoint_deterministic(log_signer.secret_key()).unwrap();
+  cp_even.cosign(witness_1.secret_key(), "witness-1", 1_700_001_000).unwrap();
+  cp_even.cosign(witness_2.secret_key(), "witness-2", 1_700_001_400).unwrap();
+  let cp_even_policy = VerifyPolicy::with_public_key(log_signer.public_key()).with_witness_store(&witness_store).with_min_witnesses(2).at(far_future);
+  let even_inc = AttestationLogInclusion { entry: &raw_entry, inclusion_proof: &raw_proof, checkpoint: &cp_even, checkpoint_policy: &cp_even_policy };
+  let (_, _, even_ts) = verify_dsse_envelope_with_log_inclusion(&raw_env, &store, KeyRoles::WASM_PLUGIN, &even_inc).unwrap();
+  assert_eq!(even_ts, 1_700_001_200);
+
+  // Fail closed when min_witnesses == 0 (no authenticated witness timestamp).
+  let no_witness_policy = VerifyPolicy::with_public_key(log_signer.public_key()).at(far_future);
+  let no_witness_inc = AttestationLogInclusion { entry: &raw_entry, inclusion_proof: &raw_proof, checkpoint: &cp, checkpoint_policy: &no_witness_policy };
+  assert!(matches!(
+    verify_dsse_envelope_with_log_inclusion(&raw_env, &store, KeyRoles::WASM_PLUGIN, &no_witness_inc),
+    Err(IntegrityError::PolicyViolation(ref m)) if m.contains("min_witnesses >= 1")
+  ));
+
+  // Fail closed on wrong entry kind.
+  let mut bad_kind_entry = raw_entry.clone();
+  bad_kind_entry.kind = "not.dsse".to_owned();
+  let bad_kind_inc = AttestationLogInclusion { entry: &bad_kind_entry, inclusion_proof: &raw_proof, checkpoint: &cp, checkpoint_policy: &cp_policy };
+  assert_eq!(verify_dsse_envelope_with_log_inclusion(&raw_env, &store, KeyRoles::WASM_PLUGIN, &bad_kind_inc), Err(IntegrityError::VerificationFailed));
+
+  // Fail closed on tampered entry hash.
+  let mut bad_hash_entry = raw_entry.clone();
+  bad_hash_entry.payload_hash = blake3_hash(b"wrong-payload");
+  let expected_hash = cordis_integrity::LedgerEntry::compute_entry_hash(bad_hash_entry.seq, &bad_hash_entry.prev_hash, &bad_hash_entry.payload_hash, &bad_hash_entry.kind);
+  let bad_hash_inc = AttestationLogInclusion { entry: &bad_hash_entry, inclusion_proof: &raw_proof, checkpoint: &cp, checkpoint_policy: &cp_policy };
+  assert_eq!(
+    verify_dsse_envelope_with_log_inclusion(&raw_env, &store, KeyRoles::WASM_PLUGIN, &bad_hash_inc),
+    Err(IntegrityError::EntryHashMismatch { index: 0, expected: expected_hash, actual: bad_hash_entry.entry_hash })
+  );
+
+  // Fail closed when entry & proof are valid for a DIFFERENT envelope (payload digest mismatch).
+  assert_eq!(verify_dsse_envelope_with_log_inclusion(&prov_env, &store, KeyRoles::WASM_PLUGIN, &raw_inc), Err(IntegrityError::VerificationFailed));
+
+  // Fail closed when witness timestamp is outside the signing key's validity window.
+  let mut cp_late = ledger.sign_checkpoint_deterministic(log_signer.secret_key()).unwrap();
+  cp_late.cosign(witness_1.secret_key(), "witness-1", 1_700_050_000).unwrap();
+  let cp_late_policy = VerifyPolicy::with_public_key(log_signer.public_key()).with_witness_store(&witness_store).with_min_witnesses(1).at(far_future);
+  let late_inc = AttestationLogInclusion { entry: &raw_entry, inclusion_proof: &raw_proof, checkpoint: &cp_late, checkpoint_policy: &cp_late_policy };
+  assert_eq!(
+    verify_dsse_envelope_with_log_inclusion(&raw_env, &store, KeyRoles::WASM_PLUGIN, &late_inc),
+    Err(IntegrityError::Expired { key_id: short_lived_signer.public_key().key_id(), expires_at: 1_700_003_600, now: 1_700_050_000 })
+  );
+
+  // Fail closed when the signing key is revoked, even with valid historical log inclusion.
+  store.revoke(short_lived_signer.public_key().key_id());
+  assert_eq!(verify_dsse_envelope_with_log_inclusion(&raw_env, &store, KeyRoles::WASM_PLUGIN, &raw_inc), Err(IntegrityError::RevokedKey(short_lived_signer.public_key().key_id())));
+  assert_eq!(
+    verify_slsa_provenance_v1_with_log_inclusion(&prov_env, &store, KeyRoles::WASM_PLUGIN, Some("cordis-plugin.wasm"), artifact, &prov_policy, &prov_inc),
+    Err(IntegrityError::RevokedKey(short_lived_signer.public_key().key_id()))
+  );
+  assert_eq!(
+    verify_slsa_vsa_v1_with_log_inclusion(&vsa_env, &store, KeyRoles::WASM_PLUGIN, Some("cordis-plugin.wasm"), artifact, &vsa_policy, &vsa_inc),
+    Err(IntegrityError::RevokedKey(short_lived_signer.public_key().key_id()))
+  );
 }

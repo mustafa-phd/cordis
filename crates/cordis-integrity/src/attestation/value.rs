@@ -6,8 +6,8 @@ use std::fmt::{self, Write as _};
 use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{BoundedStrSeed, OptionSeed, dup_key_err, limit_err};
-use crate::error::{IntegrityError, check_bounded_str, check_limit, ser_err};
+use super::{dup_key_err, limit_err};
+use crate::error::{IntegrityError, OptionSeed, bounded_str_seed, check_bounded_str, check_limit, ser_err};
 
 pub const MAX_ATTESTATION_VALUE_DEPTH: usize = 16;
 pub const MAX_SLSA_PARAMETER_ENTRIES: usize = 64;
@@ -373,7 +373,7 @@ impl<'de> Visitor<'de> for AttestationMapSeed<'_> {
       return Err(limit_err(self.limits.entries_kind, self.limits.max_entries, h));
     }
     charge_budget(self.budget, 2, self.limits)?;
-    let key_seed = BoundedStrSeed { max: self.limits.max_key_bytes, kind: self.limits.key_kind, empty_err: self.limits.empty_key_err };
+    let key_seed = bounded_str_seed(self.limits.max_key_bytes, self.limits.key_kind, self.limits.empty_key_err, None);
     let val_seed = AttestationValueSeed { limits: self.limits, budget: self.budget, depth: self.child_depth };
     let mut out = BTreeMap::new();
     while let Some(k) = map.next_key_seed(key_seed)? {
@@ -442,12 +442,8 @@ impl<'de> DeserializeSeed<'de> for AttestationValueSeed<'_> {
           Ok(AttestationValue::Uint(v))
         }
         fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-          if !v.is_finite() {
-            return Err(E::custom("non-finite float in attestation value"));
-          }
-          let mut w = CountWriter(0);
-          let _ = write!(w, "{v}");
-          charge_budget(self.0.budget, w.0, self.0.limits)?;
+          let len = float_encoded_len(v).ok_or_else(|| E::custom("non-finite float in attestation value"))?;
+          charge_budget(self.0.budget, len, self.0.limits)?;
           Ok(AttestationValue::Float(v))
         }
         fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
@@ -504,12 +500,8 @@ impl<'de> DeserializeSeed<'de> for AttestationValueSeed<'_> {
             }
             4 => {
               let f: f64 = variant.newtype_variant()?;
-              if !f.is_finite() {
-                return Err(de::Error::custom("non-finite float in attestation value"));
-              }
-              let mut w = CountWriter(0);
-              let _ = write!(w, "{f}");
-              charge_budget(self.0.budget, w.0, self.0.limits)?;
+              let len = float_encoded_len(f).ok_or_else(|| de::Error::custom("non-finite float in attestation value"))?;
+              charge_budget(self.0.budget, len, self.0.limits)?;
               Ok(AttestationValue::Float(f))
             }
             5 => variant.newtype_variant_seed(AttestationStrSeed { limits: self.0.limits, budget: self.0.budget }).map(AttestationValue::String),
@@ -572,6 +564,16 @@ impl fmt::Write for CountWriter {
 }
 
 #[inline]
+fn float_encoded_len(f: f64) -> Option<usize> {
+  if !f.is_finite() {
+    return None;
+  }
+  let mut w = CountWriter(0);
+  let _ = write!(w, "{f}");
+  Some(w.0)
+}
+
+#[inline]
 fn json_str_encoded_len(s: &str) -> usize {
   let mut extra = 2usize;
   for &b in s.as_bytes() {
@@ -606,12 +608,8 @@ fn validate_value(val: &AttestationValue, depth: usize, used: &mut usize, limits
     AttestationValue::Int(i) => add_bytes(used, i64_decimal_len(*i), limits),
     AttestationValue::Uint(u) => add_bytes(used, u64_decimal_len(*u), limits),
     AttestationValue::Float(f) => {
-      if !f.is_finite() {
-        return Err(ser_err("non-finite float in attestation value"));
-      }
-      let mut w = CountWriter(0);
-      let _ = write!(w, "{f}");
-      add_bytes(used, w.0, limits)
+      let len = float_encoded_len(*f).ok_or_else(|| ser_err("non-finite float in attestation value"))?;
+      add_bytes(used, len, limits)
     }
     AttestationValue::String(s) => add_bytes(used, json_str_encoded_len(s), limits),
     AttestationValue::Array(items) => {

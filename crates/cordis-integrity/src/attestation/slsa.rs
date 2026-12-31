@@ -1,11 +1,7 @@
-use super::value::{
-  AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MAX_SLSA_PARAMETER_ENTRIES, MAX_SLSA_PARAMETER_KEY_BYTES, MAX_SLSA_PARAMETERS_BYTES, MapLimits, de_attestation_map, de_opt_attestation_map,
-  validate_attestation_map,
-};
+use super::value::{AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MAX_SLSA_PARAMETER_ENTRIES, MAX_SLSA_PARAMETER_KEY_BYTES, MAX_SLSA_PARAMETERS_BYTES, MapLimits, validate_attestation_map};
 use super::{
   InTotoPredicate, InTotoStatement, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_IN_TOTO_SUBJECTS, MAX_SLSA_BUILDER_VERSION_KEY_BYTES, MAX_SLSA_BUILDER_VERSION_VALUE_BYTES, MAX_SLSA_BUILDER_VERSIONS,
-  MAX_SLSA_INVOCATION_ID_BYTES, MAX_SLSA_TIMESTAMP_BYTES, ResourceDescriptor, SLSA_PROVENANCE_V1_PREDICATE_TYPE, StrMapLimits, de_bounded_seq, de_bounded_str, de_bounded_str_map, de_opt_bounded_str,
-  is_valid_lowercase_hex,
+  MAX_SLSA_INVOCATION_ID_BYTES, MAX_SLSA_TIMESTAMP_BYTES, ResourceDescriptor, SLSA_PROVENANCE_V1_PREDICATE_TYPE, StrMapLimits, is_valid_lowercase_hex, validate_str_map,
 };
 use crate::error::{IntegrityError, check_bounded_str, check_limit, ser_err};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -107,25 +103,6 @@ pub(super) fn validate_rfc3339_timestamp(ts: &str, field: &'static str) -> Resul
   Ok(())
 }
 
-pub(super) fn validate_version_map(version: &BTreeMap<String, String>, label: &'static str) -> Result<(), IntegrityError> {
-  check_limit(version.len(), MAX_SLSA_BUILDER_VERSIONS, if label == "SLSA builder.version" { "SLSA builder.version entries" } else { "SLSA VSA verifier.version entries" })?;
-  for (component, ver) in version {
-    check_bounded_str(
-      component.len(),
-      MAX_SLSA_BUILDER_VERSION_KEY_BYTES,
-      if label == "SLSA builder.version" { "SLSA builder.version key bytes" } else { "SLSA VSA verifier.version key bytes" },
-      Some("SLSA version key cannot be empty"),
-    )?;
-    check_bounded_str(
-      ver.len(),
-      MAX_SLSA_BUILDER_VERSION_VALUE_BYTES,
-      if label == "SLSA builder.version" { "SLSA builder.version value bytes" } else { "SLSA VSA verifier.version value bytes" },
-      Some("SLSA version value cannot be empty"),
-    )?;
-  }
-  Ok(())
-}
-
 pub(super) fn verify_required_versions(actual_map: &BTreeMap<String, String>, required: &BTreeMap<String, String>, label: &str) -> Result<(), IntegrityError> {
   for (component, expected_version) in required {
     match actual_map.get(component) {
@@ -141,21 +118,6 @@ pub(super) fn verify_required_versions(actual_map: &BTreeMap<String, String>, re
   Ok(())
 }
 
-fn de_build_type<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-  de_bounded_str(d, MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA buildType bytes", Some("SLSA buildType cannot be empty"))
-}
-fn de_external_parameters<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, AttestationValue>, D::Error> {
-  de_attestation_map(d, &EXTERNAL_PARAM_LIMITS)
-}
-fn de_internal_parameters<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BTreeMap<String, AttestationValue>>, D::Error> {
-  de_opt_attestation_map(d, &INTERNAL_PARAM_LIMITS)
-}
-fn de_resolved_dependencies<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ResourceDescriptor>, D::Error> {
-  de_bounded_seq(d, MAX_IN_TOTO_SUBJECTS, "SLSA resolvedDependencies")
-}
-fn de_builder_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-  de_bounded_str(d, MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA builder.id bytes", Some("SLSA builder.id cannot be empty"))
-}
 const BUILDER_VERSION_LIMITS: StrMapLimits = StrMapLimits {
   max_entries: MAX_SLSA_BUILDER_VERSIONS,
   entries_kind: "SLSA builder.version entries",
@@ -167,23 +129,18 @@ const BUILDER_VERSION_LIMITS: StrMapLimits = StrMapLimits {
   empty_val_err: Some("SLSA version value cannot be empty"),
 };
 
-fn de_builder_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
-  de_bounded_str_map(d, &BUILDER_VERSION_LIMITS)
-}
-fn de_builder_dependencies<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ResourceDescriptor>, D::Error> {
-  de_bounded_seq(d, MAX_IN_TOTO_SUBJECTS, "SLSA builderDependencies")
-}
-fn de_invocation_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-  de_opt_bounded_str(d, MAX_SLSA_INVOCATION_ID_BYTES, "SLSA metadata.invocationId bytes", Some("SLSA metadata.invocationId cannot be empty"))
-}
-fn de_started_on<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-  de_opt_bounded_str(d, MAX_SLSA_TIMESTAMP_BYTES, "SLSA metadata.startedOn", Some("SLSA metadata timestamp cannot be empty"))
-}
-fn de_finished_on<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-  de_opt_bounded_str(d, MAX_SLSA_TIMESTAMP_BYTES, "SLSA metadata.finishedOn", Some("SLSA metadata timestamp cannot be empty"))
-}
-fn de_byproducts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ResourceDescriptor>, D::Error> {
-  de_bounded_seq(d, MAX_IN_TOTO_SUBJECTS, "SLSA byproducts")
+de_bounded_fns! {
+  de_build_type: str(MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA buildType bytes", Some("SLSA buildType cannot be empty"));
+  de_external_parameters: att_map(EXTERNAL_PARAM_LIMITS);
+  de_internal_parameters: opt_att_map(INTERNAL_PARAM_LIMITS);
+  de_resolved_dependencies: seq(ResourceDescriptor, MAX_IN_TOTO_SUBJECTS, "SLSA resolvedDependencies");
+  de_builder_id: str(MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA builder.id bytes", Some("SLSA builder.id cannot be empty"));
+  de_builder_version: str_map(BUILDER_VERSION_LIMITS);
+  de_builder_dependencies: seq(ResourceDescriptor, MAX_IN_TOTO_SUBJECTS, "SLSA builderDependencies");
+  de_invocation_id: opt_str(MAX_SLSA_INVOCATION_ID_BYTES, "SLSA metadata.invocationId bytes", Some("SLSA metadata.invocationId cannot be empty"));
+  de_started_on: opt_str(MAX_SLSA_TIMESTAMP_BYTES, "SLSA metadata.startedOn", Some("SLSA metadata timestamp cannot be empty"));
+  de_finished_on: opt_str(MAX_SLSA_TIMESTAMP_BYTES, "SLSA metadata.finishedOn", Some("SLSA metadata timestamp cannot be empty"));
+  de_byproducts: seq(ResourceDescriptor, MAX_IN_TOTO_SUBJECTS, "SLSA byproducts");
 }
 
 /// SLSA Provenance v1.0 `buildDefinition`.
@@ -278,7 +235,7 @@ impl InTotoPredicate for SlsaProvenanceV1 {
       validate_attestation_map(internal, &INTERNAL_PARAM_LIMITS)?;
     }
     check_bounded_str(self.run_details.builder.id.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA builder.id bytes", Some("SLSA builder.id cannot be empty"))?;
-    validate_version_map(&self.run_details.builder.version, "SLSA builder.version")?;
+    validate_str_map(&self.run_details.builder.version, &BUILDER_VERSION_LIMITS)?;
     if let Some(meta) = &self.run_details.metadata {
       if let Some(inv_id) = meta.invocation_id.as_deref() {
         check_bounded_str(inv_id.len(), MAX_SLSA_INVOCATION_ID_BYTES, "SLSA metadata.invocationId bytes", Some("SLSA metadata.invocationId cannot be empty"))?;
