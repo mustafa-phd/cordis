@@ -493,11 +493,11 @@ impl TemplateService {
     Self::call_scoped(scope, &input, cancel, false)
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn resolve_async_hooks(&self, ctx: Option<&CordisContext>) -> (Option<Scoped<RenderHead>>, Option<TemplateSlotResolverService>, bool, bool) {
-    let (head, resolver) = (self.resolve_render_head(ctx), self.resolve_slot_resolver(ctx));
-    let slots_active = self.has_async_slots() || resolver.as_ref().is_some_and(TemplateSlotResolverService::has_providers);
+  pub(crate) fn resolve_async_hooks(&self, ctx: Option<&CordisContext>) -> ResolvedAsyncHooks {
+    let (head, slot_resolver) = (self.resolve_render_head(ctx), self.resolve_slot_resolver(ctx));
+    let slots_active = self.has_async_slots() || slot_resolver.as_ref().is_some_and(TemplateSlotResolverService::has_providers);
     let head_active = head.as_deref().is_some_and(RenderHead::has_active_hooks);
-    (head, resolver, slots_active, head_active)
+    ResolvedAsyncHooks { head, slot_resolver, slots_active, head_active }
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) async fn spawn_resolve_and_eval_with_scope<T: Send + 'static, G>(
@@ -528,7 +528,7 @@ impl TemplateService {
     let active_resolver = slots_active.then_some(slot_resolver).flatten();
     async fn run_ssr<T>(
       enforce: bool, deadline: Option<tokio::time::Instant>, error_mode: cordis_ssr::ErrorMode, cancel: Option<&Arc<AtomicBool>>, abort: Option<&cordis_ssr::AbortController>,
-      fut: impl std::future::Future<Output = Result<T, TemplateError>>,
+      fut: impl Future<Output = Result<T, TemplateError>>,
     ) -> Result<T, TemplateError> {
       if enforce
         && error_mode != cordis_ssr::ErrorMode::Fallback
@@ -541,7 +541,7 @@ impl TemplateService {
     }
     fn timeout_err(cancel: Option<&Arc<AtomicBool>>, abort: Option<&cordis_ssr::AbortController>) -> TemplateError {
       if let Some(c) = cancel {
-        c.store(true, std::sync::atomic::Ordering::Release);
+        c.store(true, AtomicOrdering::Release);
       }
       if let Some(a) = abort {
         a.abort();
@@ -577,7 +577,7 @@ impl TemplateService {
     scope: &Scoped<Self>, ctx: Option<&CordisContext>, input: TemplateRequest, permit: tokio::sync::OwnedSemaphorePermit, cancel: Arc<AtomicBool>, enter_blocking: impl FnOnce() -> G + Send + 'static,
   ) -> Result<TemplateResponse, TemplateError> {
     let resolved = resolve_scoped_entry(scope, &input.path)?;
-    let (head, slot_resolver, slots_active, head_active) = scope.resolve_async_hooks(ctx);
+    let ResolvedAsyncHooks { head, slot_resolver, slots_active, head_active } = scope.resolve_async_hooks(ctx);
     if !slots_active && !head_active {
       let (svc, cancel_cl) = (scope.clone(), Arc::clone(&cancel));
       return tokio::task::spawn_blocking(move || {
@@ -665,6 +665,13 @@ impl Service for TemplateService {
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ResolvedAsyncHooks {
+  pub(crate) head: Option<Scoped<RenderHead>>,
+  pub(crate) slot_resolver: Option<TemplateSlotResolverService>,
+  pub(crate) slots_active: bool,
+  pub(crate) head_active: bool,
+}
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct AsyncBufferedParams<'a> {
   pub(crate) resolved: (PathBuf, Option<PathBuf>),
   pub(crate) head_path: &'a str,
@@ -696,10 +703,12 @@ pub(crate) fn resolve_scoped_entry(scope: &Scoped<TemplateService>, raw_path: &s
   let Some(ref ns) = scope.resolve_intercept().namespace else { return Ok((normalize_path(Path::new(raw_path)), None)) };
   let ns_path = PathBuf::from(normalize_namespace_str(ns).ok_or_else(|| TemplateError::Cache(format!("invalid template namespace `{ns}`")))?);
   check_confined_rel(raw_path, &ns_path, "template path")?;
-  let joined = normalize_path(&ns_path.join(raw_path));
-  (!Path::new(raw_path).components().any(|c| !matches!(c, PathComp::CurDir | PathComp::Normal(_))) && joined.starts_with(&ns_path))
+  Path::new(raw_path)
+    .components()
+    .all(|c| matches!(c, PathComp::CurDir | PathComp::Normal(_)))
     .then_some(())
     .ok_or_else(|| TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`")))?;
+  let joined = normalize_path(&ns_path.join(raw_path));
   (joined != ns_path).then_some((joined, Some(ns_path))).ok_or_else(|| TemplateError::Cache(format!("template path `{raw_path}` is empty within namespace `{ns}`")))
 }
 impl CallableService for TemplateService {

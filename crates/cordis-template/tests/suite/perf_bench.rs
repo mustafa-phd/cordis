@@ -7,7 +7,7 @@ use common_bench::bench_sync_acc as bench_sync;
 use cordis_template::{CompiledTemplate, RenderContext, TemplateCompiler, TemplateService, TemplateValue, VmLimits, render_stream, render_to_string, render_to_string_async};
 use futures_util::StreamExt;
 
-use crate::{compile, ctx_with_components, map, props};
+use crate::{compile, ctx_with_components, fnv_shard, map, props};
 
 fn complex_template_source() -> &'static str {
   r#"---
@@ -361,10 +361,6 @@ fn perf_bench_watcher_and_resolved_cache() {
   };
   use std::time::{Duration, Instant};
 
-  fn fnv_shard(path: &str) -> usize {
-    let h = path.as_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
-    ((h ^ (h >> 32)) as usize) & 63
-  }
   fn p50_us(samples: &mut [u128]) -> f64 {
     samples.sort_unstable();
     samples[samples.len() / 2] as f64 / 1000.0
