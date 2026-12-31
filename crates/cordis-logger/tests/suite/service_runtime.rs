@@ -526,3 +526,37 @@ fn exporter_concurrent_record_ok_never_regresses_shard_watermark() {
     obs.snapshot().into_iter().filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error).filter_map(|m| m.args.first().and_then(LogValue::as_str).map(str::to_owned)).collect();
   assert_eq!(err_msgs, vec!["stale-err", "fresh-err"], "concurrent record_ok must preserve monotonic shard watermarks: {err_msgs:?}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn attach_populates_structured_error_binding_while_preserving_args() {
+  let ctx = Context::new();
+  let _svc_fiber = ctx.use_component(logger_component()).unwrap();
+  ctx.flush().await;
+
+  let svc = ctx.service::<LoggerService>().unwrap();
+  strip_console(&svc);
+  let cap = RecordingExporter::with_level(LoggerLevel::Trace);
+  let _attach = svc.attach(&ctx).unwrap();
+  let _exp = svc.exporter(&ctx, cap.clone()).unwrap();
+
+  let failing = Component::new(|c: Context| -> Result<EffectOutput, CoreError> {
+    c.on_dispose(|| Err(CoreError::custom("attach structured boom")))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("structuredErrWorker");
+  let fiber = ctx.use_component(failing).unwrap();
+  ctx.flush().await;
+  let _ = fiber.dispose().await;
+
+  let errs: Vec<_> = cap.snapshot().into_iter().filter(|m| m.kind == LoggerType::Error).collect();
+  assert_eq!(errs.len(), 1);
+  assert_eq!(errs[0].name.as_ref(), "structured-err-worker");
+  let arg_msg = errs[0].args[0].as_str().expect("args[0] must preserve top-level error string");
+  assert!(arg_msg.contains("attach structured boom"), "unexpected args[0]: {arg_msg}");
+
+  let err_obj = errs[0].bindings.get("error").and_then(LogValue::as_object).expect("attach must populate structured bindings[\"error\"]");
+  assert_eq!(err_obj.get("message").and_then(LogValue::as_str), Some(arg_msg));
+  assert_eq!(err_obj.get("causes"), None);
+  assert_eq!(err_obj.get("causes_truncated"), None);
+}

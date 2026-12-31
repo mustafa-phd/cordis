@@ -138,6 +138,27 @@ impl Logger {
     }
   }
 
+  #[track_caller]
+  #[inline(always)]
+  pub fn log_error(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, err: &dyn std::error::Error) {
+    if self.service.maybe_enabled(level, self.level) {
+      let loc = std::panic::Location::caller();
+      self.dispatch_enabled(kind, level, loc, args, |b, span| b.fill_flat_overlay(span, self.flat_bindings.as_ref(), [("error", LogValue::from_error(err))]));
+    }
+  }
+
+  #[track_caller]
+  #[inline(always)]
+  pub fn error_err(&self, args: Vec<LogValue>, err: &dyn std::error::Error) {
+    self.log_error(LoggerType::Error, 0, args, err);
+  }
+
+  #[track_caller]
+  #[inline(always)]
+  pub fn warn_err(&self, args: Vec<LogValue>, err: &dyn std::error::Error) {
+    self.log_error(LoggerType::Warn, 1, args, err);
+  }
+
   #[inline(never)]
   fn dispatch_enabled<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(&self, kind: LoggerType, level: u8, loc: &'static std::panic::Location<'static>, args: Vec<LogValue>, fill: F) {
     if let Some(known_epoch) = self.check_enabled_with_gate(self.service.inner.gate.0.1.load(Ordering::Relaxed), level) {
