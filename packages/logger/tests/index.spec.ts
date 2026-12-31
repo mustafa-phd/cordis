@@ -4,7 +4,7 @@ import { Exporter, Logger, LoggerService, Message } from '../src/index.ts'
 import { describe, expect, it, vi } from 'vitest'
 
 declare module 'cordis' {
-  interface Context {
+  interface Services {
     foo: any
     bar: any
   }
@@ -92,16 +92,16 @@ describe('Logger', () => {
   it('uses service name when called from inside a Service method (regression)', async () => {
     const { ctx, captured } = await setup()
 
-    class FooService extends Service {
+    class FooService extends Service.define({ provide: 'foo' }) {
       static name = 'foo:driver'
-      constructor(ctx: Context) { super(ctx, 'foo') }
+
       action() {
         this.ctx.get('std:logger')!.debug('from action')
       }
     }
 
     await ctx.use(FooService)
-    ctx.foo.action()
+    ctx.get('foo')!.action()
     await sleep()
     expect(captured.map(m => m.name)).toContain('foo:driver')
     expect(captured.map(m => m.name)).not.toContain('root')
@@ -110,16 +110,16 @@ describe('Logger', () => {
   it('still lets outer caller intercept override the service-derived name', async () => {
     const { ctx, captured } = await setup()
 
-    class FooService extends Service {
+    class FooService extends Service.define({ provide: 'foo' }) {
       static name = 'foo:driver'
-      constructor(ctx: Context) { super(ctx, 'foo') }
+
       action() {
         this.ctx.get('std:logger')!.debug('from action')
       }
     }
 
     await ctx.use(FooService)
-    ctx.intercept('std:logger', { name: 'caller-override' }).foo.action()
+    ctx.intercept('std:logger', { name: 'caller-override' }).get('foo')!.action()
     await sleep()
     expect(captured.map(m => m.name)).toContain('caller-override')
     expect(captured.map(m => m.name)).not.toContain('foo:driver')
@@ -128,18 +128,17 @@ describe('Logger', () => {
   it('uses the innermost service name and restores the outer service', async () => {
     const { ctx, captured } = await setup()
 
-    class BarService extends Service {
+    class BarService extends Service.define({ provide: 'bar' }) {
       static name = 'bar:driver'
-      constructor(ctx: Context) { super(ctx, 'bar') }
+
       action() {
         this.ctx.get('std:logger')!.debug('from bar')
       }
     }
 
-    class FooService extends Service {
+    class FooService extends Service.define({ provide: 'foo', inject: ['bar'] }) {
       static name = 'foo:driver'
-      static inject = ['bar']
-      constructor(ctx: Context) { super(ctx, 'foo') }
+
       action() {
         this.ctx.bar.action()
         this.ctx.get('std:logger')!.debug('from foo')
@@ -159,9 +158,9 @@ describe('Logger', () => {
   it('uses service name when called from inside [Service.init] (unchanged behaviour)', async () => {
     const { ctx, captured } = await setup()
 
-    class FooService extends Service {
+    class FooService extends Service.define({ provide: 'foo' }) {
       static name = 'foo:driver'
-      constructor(ctx: Context) { super(ctx, 'foo') }
+
       async [Service.init]() {
         this.ctx.get('std:logger')!.debug('from init')
       }
@@ -259,6 +258,7 @@ describe('Logger', () => {
     expect(() => ctx['std:logger'].error(proxy)).not.toThrow()
     // a revoked proxy cannot be compared structurally
     expect(captured.map(m => m.args[0] === proxy)).toEqual([true])
+    expect(Logger.format({ export() {} }, captured[0])).toBe('[unformattable]')
   })
 
   it('logs a cause shared by aggregated errors once', async () => {
@@ -427,6 +427,24 @@ describe('Logger', () => {
       value.self = value
       value.other = value.shared
       expect(format('%o', value)).toBe('{"id":"1n","shared":{"a":1},"self":"[Circular]","other":{"a":1}}')
+    })
+
+    it('keeps the message and other arguments when the stack cannot be read', () => {
+      const error = new Error('original')
+      Object.defineProperty(error, 'stack', { configurable: true, value: Object.create(null) })
+      expect(format(error, 'extra')).toBe('original extra')
+
+      Object.defineProperty(error, 'stack', { configurable: true, get() { throw new Error('broken stack') } })
+      expect(format(error, 'extra')).toBe('original extra')
+
+      Object.defineProperty(error, 'message', { configurable: true, get() { throw new Error('broken message') } })
+      expect(format(error, 'extra')).toBe('[unformattable] extra')
+
+      const customExporter: Exporter = { formatters: { s: value => `[${value}]` }, export() {} }
+      expect(Logger.format(customExporter, { args: [error, 'extra'] } as Message)).toBe('[unformattable] extra')
+
+      error.toString = () => 'fallback'
+      expect(format(error, 'extra')).toBe('fallback extra')
     })
 
     it('does not throw on unformattable values', async () => {

@@ -5,7 +5,7 @@ import { FsError } from '@cordisjs/fs'
 import z from 'schemastery'
 
 declare module 'cordis' {
-  interface Context {
+  interface Services {
     /**
      * Frozen environment variables merged from `.env` files and `process.env`.
      * @rename std.env
@@ -21,7 +21,7 @@ namespace Env {
   }
 }
 
-const Config: z<Env.Config> = z.object({
+const schema: z<Env.Config> = z.object({
   populate: z.boolean().default(false).description('Also assign the variables of the env files to `process.env` while the component is active.'),
 })
 
@@ -35,8 +35,9 @@ const Config: z<Env.Config> = z.object({
  */
 const Env = Component.define({
   name: 'env',
+  provide: ['std:env'],
   inject: ['std:fs'],
-  Config,
+  schema,
   async apply(ctx, config: Env.Config = {}) {
     const mode = process.env.NODE_ENV ?? 'development'
 
@@ -99,7 +100,7 @@ const Env = Component.define({
     }
 
     // frozen, so that the values compared at the restoration are the assigned ones
-    ctx.provide('std:env', Object.freeze(env))
+    ctx.std.env = Object.freeze(env)
   },
 })
 

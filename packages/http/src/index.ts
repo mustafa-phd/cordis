@@ -1,7 +1,7 @@
-import { Context, EventEmitter, Service } from 'cordis'
+import { EventEmitter, mixin, Service } from 'cordis'
 import type {} from '@cordisjs/logger'
 import { Awaitable, Binary, defineProperty, Dict, isNullable } from 'cosmokit'
-import { createRequire } from 'node:module'
+import { createRequire, isBuiltin } from 'node:module'
 import fetchFile from '@cordisjs/fetch-file'
 import type { Dispatcher, HeadersInit, RequestInit, WebSocketInit } from 'undici'
 import z from 'schemastery'
@@ -11,16 +11,12 @@ import type { ServerSentEvent } from './event-stream.ts'
 export * from './event-stream.ts'
 
 declare module 'cordis' {
-  interface Context {
+  interface Services {
     /**
      * HTTP and WebSocket client service.
      * @rename std.http
      */
     'std:http': Http
-  }
-
-  interface Intercept {
-    http: Http.Intercept
   }
 }
 
@@ -269,27 +265,37 @@ function normalizeMethod(method: string) {
 // we don't use `raw.ok` because it may be a 3xx redirect
 const validateStatus = (status: number) => status < 400
 
-function mergeConfig(target: Http.Config, source?: Http.Config): Http.Config {
-  return {
-    ...target,
-    ...source,
-    headers: {
-      ...target?.headers,
-      ...source?.headers,
-    },
-  }
-}
+/** Configuration schema for the `Http` service. */
+const schema: z<Http.Config> = z.object({
+  timeout: z.natural().role('ms').description('The time to wait for a response before the request is aborted, in milliseconds.'),
+  keepAlive: z.boolean().description('Set the `keepalive` option of `fetch()`, which allows the request to outlive the context that sends it.'),
+  proxyAgent: z.string().description('The URL of the proxy server, such as `http://127.0.0.1:7890`. Its protocol requires a proxy agent registered through `ctx.std.http.proxy()`.'),
+  noProxy: z.array(z.string().required()).description('The hosts that bypass the proxy, such as `localhost`, `.example.com` or `127.0.0.1:8080`. A host matches its subdomains, and `*` matches every host.'),
+})
+
+/** Schema for `std:http` intercept configuration. */
+const interceptSchema: z<Http.Intercept> = z.object({
+  baseUrl: z.string().description('The base URL against which relative request URLs are resolved.'),
+  timeout: z.natural().role('ms').description('The time to wait for a response before the request is aborted, in milliseconds.'),
+  keepAlive: z.boolean().description('Set the `keepalive` option of `fetch()`, which allows the request to outlive the context that sends it.'),
+  proxyAgent: z.string().description('The URL of the proxy server, such as `http://127.0.0.1:7890`. Its protocol requires a proxy agent registered through `ctx.std.http.proxy()`.'),
+  noProxy: z.array(z.string().required()).description('The hosts that bypass the proxy, such as `localhost`, `.example.com` or `127.0.0.1:8080`. A host matches its subdomains, and `*` matches every host.'),
+})
 
 /** Callable HTTP and WebSocket client service supporting interceptable defaults, response decoders and custom proxy agents. */
-export class Http extends Service<Http.Intercept> {
+export class Http extends Service.define({
+  provide: 'std:http',
+  schema,
+  interceptSchema,
+}) {
   private static _undici: typeof import('undici')
 
   static {
-    EventEmitter.mixin(this.prototype, '_events', ['on'])
+    mixin<EventEmitter>(this.prototype, '_events', ['on'])
 
     const require = createRequire(import.meta.url)
     try {
-      if (process.execArgv.includes('--expose-internals')) {
+      if (isBuiltin('internal/deps/undici/undici')) {
         this._undici = require('internal/deps/undici/undici')
         setupInternalUndici(this._undici)
       } else {
@@ -312,31 +318,11 @@ export class Http extends Service<Http.Intercept> {
     }
   }
 
-  /** Configuration schema for the `Http` service. */
-  static Config: z<Http.Config> = z.object({
-    timeout: z.natural().role('ms').description('The time to wait for a response before the request is aborted, in milliseconds.'),
-    keepAlive: z.boolean().description('Set the `keepalive` option of `fetch()`, which allows the request to outlive the context that sends it.'),
-    proxyAgent: z.string().description('The URL of the proxy server, such as `http://127.0.0.1:7890`. Its protocol requires a proxy agent registered through `ctx.std.http.proxy()`.'),
-    noProxy: z.array(z.string().required()).description('The hosts that bypass the proxy, such as `localhost`, `.example.com` or `127.0.0.1:8080`. A host matches its subdomains, and `*` matches every host.'),
-  })
-
-  /** Schema for `std:http` intercept configuration. */
-  Config: z<Http.Config> = z.object({
-    baseUrl: z.string().description('The base URL against which relative request URLs are resolved.'),
-    timeout: z.natural().role('ms').description('The time to wait for a response before the request is aborted, in milliseconds.'),
-    keepAlive: z.boolean().description('Set the `keepalive` option of `fetch()`, which allows the request to outlive the context that sends it.'),
-    proxyAgent: z.string().description('The URL of the proxy server, such as `http://127.0.0.1:7890`. Its protocol requires a proxy agent registered through `ctx.std.http.proxy()`.'),
-    noProxy: z.array(z.string().required()).description('The hosts that bypass the proxy, such as `localhost`, `.example.com` or `127.0.0.1:8080`. A host matches its subdomains, and `*` matches every host.'),
-  })
-
-  private _events: EventEmitter<Http.Events>
+  private _events = new EventEmitter<Http.Events>(this.ctx, { label: 'ctx.std.http' })
   private _decoders: Dict = Object.create(null)
   private _proxies: Dict<(url: URL) => Dispatcher> = Object.create(null)
 
-  constructor(ctx: Context, private config: Http.Config = {}) {
-    super(ctx, 'std:http')
-    this._events = new EventEmitter(ctx, { label: 'ctx.std.http' })
-
+  ;[Service.init]() {
     this.decoder('json', (raw) => raw.json())
     this.decoder('text', (raw) => raw.text())
     this.decoder('blob', (raw) => raw.blob())
@@ -358,7 +344,7 @@ export class Http extends Service<Http.Intercept> {
       }
       return fetchFile(url, init as globalThis.RequestInit, {
         download: true,
-        onError: (error) => ctx.get('std:logger')?.error(error),
+        onError: (error) => this.ctx.get('std:logger')?.error(error),
       })
     }, { prepend: true })
 
@@ -424,16 +410,6 @@ export class Http extends Service<Http.Intercept> {
     }, 'ctx.std.http.proxy()')
   }
 
-  /**
-   * Derive a child `Http` client with `config` merged over this instance's defaults.
-   * @experimental
-   */
-  extend(config: Http.Config = {}) {
-    return this[Service.extend]({
-      config: mergeConfig(this.config, config),
-    })
-  }
-
   private resolveConfig(init?: Http.RequestConfig): Http.RequestConfig {
     return { ...this.config, ...this[Service.resolveIntercept](), ...init }
   }
@@ -454,7 +430,7 @@ export class Http extends Service<Http.Intercept> {
   }
 
   private defaultDecoder(response: Response) {
-    const type = response.headers.get('content-type')
+    const type = response.headers.get('content-type')?.toLowerCase()
     if (type?.startsWith('application/json')) {
       return response.json()
     } else if (type?.startsWith('text/')) {

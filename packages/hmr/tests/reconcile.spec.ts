@@ -10,6 +10,13 @@ import Hmr from '../src/index.ts'
 import { ModuleLoader } from '../src/runtime/index.ts'
 import { EventService, realpathESM } from './utils.ts'
 
+declare module 'cordis' {
+  interface Services {
+    reconcileScope: object
+    reconcileGate: object
+  }
+}
+
 const testDir = dirname(fileURLToPath(import.meta.url))
 const fixtureDir = resolve(testDir, '__reconcile__')
 
@@ -42,7 +49,7 @@ function fixture(name: string, content: string) {
 }
 
 describe('Hmr.reconcile', () => {
-  let ctx: Context
+  let ctx: Context.Inject<'events' | 'std:fs' | 'std:hmr'>
   let fiber: Fiber | undefined
   let specs: Fiber[] = []
   // at most one HMR instance is active at a time
@@ -66,7 +73,7 @@ describe('Hmr.reconcile', () => {
   })
 
   async function setup(baseUrl = new URL('.', import.meta.url).href) {
-    ctx = new Context()
+    ctx = new Context() as Context.Inject<'events' | 'std:fs' | 'std:hmr'>
     await ctx.use(EventService)
     await ctx.use(Fs, { baseUrl })
     hmr = ctx.use(Hmr)
@@ -76,13 +83,13 @@ describe('Hmr.reconcile', () => {
 
   // a context outside the one of `setup()`
   async function standalone() {
-    const ctx = new Context()
+    const ctx = new Context() as Context.Inject<'std:fs' | 'std:hmr'>
     await ctx.use(Fs)
     return ctx
   }
 
   async function mount(config: { name: string; inject?: string[] }) {
-    const f = ctx.extend({ [Spec.hostKey]: { ctx } }).use(Spec, config)
+    const f = Context.extend(ctx, { [Spec.hostKey]: { ctx } }).isolate('spec').use(Spec, config)
     specs.push(f)
     await Promise.resolve(f).catch(() => {})
     // wrapped so the async function does not unwrap the thenable `Spec`
@@ -96,7 +103,7 @@ describe('Hmr.reconcile', () => {
   }
 
   it('fails to start without loader internals', async () => {
-    ctx = new Context()
+    ctx = new Context() as Context.Inject<'events' | 'std:fs' | 'std:hmr'>
     await ctx.use(Fs)
     const spy = vi.spyOn(ModuleLoader, 'fromInternal').mockReturnValue(undefined)
     try {
@@ -260,14 +267,10 @@ export function apply(ctx) {
   it('replaces a service', async () => {
     await setup()
     const service = (value: string) => `
-import { Context, Service } from 'cordis'
+import { Service } from 'cordis'
 
-export default class ReconcileService extends Service {
+export default class ReconcileService extends Service.define({ provide: 'reconcileService' }) {
   value = '${value}'
-
-  constructor(ctx: Context) {
-    super(ctx, 'reconcileService')
-  }
 }
 `
     const path = await load('service.ts', service('v1'))
@@ -314,7 +317,9 @@ export function apply(ctx: Context) {
 
   it('replaces the inner fiber of an entry with an injection scope in place', async () => {
     await setup()
-    ctx.provide('reconcileScope', {})
+    await ctx.provide(['reconcileScope'], (ctx) => {
+      ctx.reconcileScope = {}
+    })
     const path = fixture('scoped.ts', component('scoped', 'v1'))
     const { spec: instance } = await mount({ name: './__reconcile__/scoped.ts', inject: ['reconcileScope'] })
     const outer = instance['_outerFiber']!
@@ -468,7 +473,9 @@ export function apply(ctx: Context) {
 
   it('keeps the metadata of an entry that re-exports the changed component', async () => {
     await setup()
-    ctx.provide('reconcileGate', {})
+    await ctx.provide(['reconcileGate'], (ctx) => {
+      ctx.reconcileGate = {}
+    })
     const implementation = fixture('reexport-impl.mjs', `
 export function apply(ctx, config) {
   ctx.get('events').on('reconcile/reexport', () => ({ version: 'v1', config }))
@@ -502,7 +509,27 @@ export function apply(ctx, config) {
     // the entry module is refreshed as well
     const refreshed = await importModule(entryUrl, import.meta.url)
     expect(refreshed.apply).to.not.equal(original.apply)
-    expect(ctx[Context.components].get(refreshed)).to.equal(result.settled[0].runtime)
+    expect(result.settled[0].component).to.equal(refreshed)
+  })
+
+  it('reloads entries sharing an apply function with their own metadata', async () => {
+    await setup()
+    const implementation = fixture('shared-apply.mjs', 'export function apply() {}')
+    for (const name of ['a', 'b']) {
+      await load(`shared-${name}.mjs`, `
+export { apply } from './shared-apply.mjs'
+export const name = '${name}'
+`)
+    }
+
+    writeFileSync(implementation, `
+export function apply(ctx) {
+  ctx.get('events').on('reconcile/shared-' + ctx.fiber.name, () => 'updated')
+}
+`)
+    await ctx.std.hmr.reconcile(() => [implementation])
+    expect(ctx.events.bail('reconcile/shared-a')).to.equal('updated')
+    expect(ctx.events.bail('reconcile/shared-b')).to.equal('updated')
   })
 
   it('refreshes a module that no component depends on for its next import', async () => {
@@ -552,6 +579,26 @@ export function apply(ctx, config) {
     // the running instance is not disposed
     expect(stats.invalidDisposed).to.be.undefined
     expect(ctx.events.bail('reconcile/invalid')).to.equal('v1')
+  })
+
+  it('rejects conflicting service declarations before committing the new module', async () => {
+    await setup()
+    const path = await load('conflict.ts', component('conflict', 'v1'))
+    writeFileSync(path, `
+export const inject = ['foo']
+export const provide = ['foo']
+export function apply() {}
+`)
+    const result = await ctx.std.hmr.reconcile(() => [path])
+    expect(result.aborted[0].error).toMatchObject({
+      message: expect.stringMatching(/conflict\.ts.*cannot inject and provide the same service "foo"/),
+      cause: expect.any(TypeError),
+    })
+    expect(ctx.events.bail('reconcile/conflict')).to.equal('v1')
+
+    writeFileSync(path, component('conflict', 'v2'))
+    await ctx.std.hmr.reconcile(() => [path])
+    expect(ctx.events.bail('reconcile/conflict')).to.equal('v2')
   })
 
   it('applies a unit when another unit fails to import', async () => {

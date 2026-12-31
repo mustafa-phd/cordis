@@ -246,7 +246,7 @@ export class Include implements SpecHost {
   static inject = ['std:fs']
 
   /** The host context, whose `std:fs` resolves against the directory of the file. */
-  ctx: Context
+  ctx: Context.Inject<'std:fs'>
   /** Resolved URL of the included configuration file. */
   readonly url: URL
   private filename: string
@@ -277,7 +277,7 @@ export class Include implements SpecHost {
   private _dying = new Set<Promise<void>>()
 
   constructor(
-    ctx: Context,
+    ctx: Context.Inject<'std:fs'>,
     /** Configuration options for this include instance. */
     protected config: Include.Config,
   ) {
@@ -316,7 +316,7 @@ export class Include implements SpecHost {
     await this._readInitial()
     // the file changed during the initial read
     if (this.dirtyRead) this._drain()
-    const fiber = this.ctx[Context.components].use(Group, [], {
+    const fiber = this.ctx.use(Group, [], {
       getStack: this.ctx.fiber.options.getStack,
     }).ctx.fiber
     // the root group is disposed by `stop()`, after the pending changes are written

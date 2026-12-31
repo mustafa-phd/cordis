@@ -1,33 +1,109 @@
+import type { StandardSchemaV1 } from '@standard-schema/spec'
 import { Context, FiberState, Service } from '../src/index.ts'
 import { expect, describe, it } from 'vitest'
 import { mock } from 'node:test'
 import { captureErrors, Counter, sleep } from './utils.ts'
 
-class Reader extends Service {
-  constructor(ctx: Context) {
-    super(ctx, 'reader')
-  }
-
+class Reader extends Service.define({ provide: 'reader' }) {
   read() {
     return this.ctx.get('foo')
   }
 }
 
 declare module '../src/index.ts' {
-  interface Context {
+  interface Services {
     reader: Reader
   }
 }
+
+describe('Service without static provide', () => {
+  class Legacy extends Service {
+    constructor(ctx: Context) {
+      super(ctx, 'foo')
+    }
+  }
+
+  it('infers the slot during construction and waits for initialization before admitting consumers', async () => {
+    const root = new Context()
+    const started = Promise.withResolvers<void>()
+    const ready = Promise.withResolvers<void>()
+    let attempts = 0
+    class Provider extends Legacy {
+      constructor(ctx: Context) {
+        attempts++
+        super(ctx)
+        expect(ctx.get('foo')).toBeInstanceOf(Provider)
+      }
+
+      async [Service.init]() {
+        started.resolve()
+        await ready.promise
+      }
+    }
+    const owner = root.use(Provider)
+    const consumer = root.inject(['foo'], () => {})
+    await started.promise
+    expect(owner.provide).toEqual(['foo'])
+    expect(consumer.state).toBe(FiberState.PENDING)
+    ready.resolve()
+    await owner
+    await consumer
+    expect(attempts).toBe(1)
+    expect(() => new Provider(owner.ctx)).toThrow(/LOADING/)
+    await root.fiber.dispose()
+  })
+
+  it('cancels a contested load and retains the inferred slot across restart until replacement', async () => {
+    const root = new Context()
+    const errors = captureErrors(root)
+    const owner = root.provide(['foo'], () => {})
+    await owner
+    const legacy = root.use(Legacy)
+    expect(await legacy.settle()).toEqual({ state: FiberState.PENDING, inject: [], provide: ['foo'] })
+    expect(errors).toEqual([])
+    await owner.dispose()
+    await legacy
+    const waiter = root.provide(['foo'], () => {})
+    legacy.restart()
+    await legacy
+    expect(root.get('foo')).toBeInstanceOf(Legacy)
+    expect(waiter.state).toBe(FiberState.PENDING)
+    root[Context.components].replace(Legacy, () => {})
+    await legacy
+    expect(legacy.provide).toEqual([])
+    await waiter
+    await root.fiber.dispose()
+  })
+
+  it('rejects a reserved name when the constructor declares it', async () => {
+    class Invalid extends Service {
+      constructor(ctx: Context) {
+        super(ctx, 'use')
+      }
+    }
+    const root = new Context()
+    await expect(root.use(Invalid)).rejects.toThrow(TypeError)
+    await root.fiber.dispose()
+  })
+
+  it('does not infer a slot for a nested constructor or override an explicit declaration', async () => {
+    const root = new Context()
+    class Explicit extends Legacy {
+      static provide = []
+    }
+    await expect(root.use(Explicit)).rejects.toThrow(/without provide/)
+    await expect(root.use((ctx) => { new Legacy(ctx) })).rejects.toThrow(/without provide/)
+    await root.use({ provide: ['foo'], apply(ctx) { new Legacy(ctx) } })
+    expect(root.get('foo')).toBeInstanceOf(Legacy)
+    await root.fiber.dispose()
+  })
+})
 
 describe('Service', () => {
   it('pending inject', async () => {
     const gate = Promise.withResolvers<void>()
 
-    class Foo extends Service {
-      constructor(ctx: Context) {
-        super(ctx, 'foo')
-      }
-
+    class Foo extends Service.define({ provide: 'foo' }) {
       async [Service.init]() {
         await gate.promise
       }
@@ -49,14 +125,30 @@ describe('Service', () => {
     expect(callback.mock.calls).to.have.length(1)
   })
 
+  it('starts each execution with an undefined value and admits consumers without an assignment', async () => {
+    const root = new Context()
+    let first = true
+    const provider = root.provide(['foo'], (ctx) => {
+      expect(ctx.foo).toBeUndefined()
+      if (first) ctx.foo = 1
+    })
+    await provider
+    const seen: unknown[] = []
+    const consumer = root.inject(['foo'], (ctx) => {
+      seen.push(ctx.foo)
+    })
+    await consumer
+
+    first = false
+    provider.restart()
+    await provider
+    await consumer
+    expect(seen).toEqual([1, undefined])
+    await root.fiber.dispose()
+  })
+
   it('traceable effect (with inject)', async () => {
-    class Foo extends Service {
-      static inject = ['counter']
-
-      constructor(ctx: Context) {
-        super(ctx, 'foo')
-      }
-
+    class Foo extends Service.define({ provide: 'foo', inject: ['counter'] }) {
       get value() {
         return this.ctx.counter.value
       }
@@ -66,10 +158,10 @@ describe('Service', () => {
       }
     }
 
-    const root = new Context()
-    const errors = captureErrors(root)
-    root.provide('counter')
-    root.set('counter', new Counter(root))
+    const root = new Context() as Context.Inject<'foo'>
+    await root.provide(['counter'], (ctx) => {
+      ctx.counter = new Counter(ctx)
+    })
 
     await root.use(Foo)
     root.foo.increase()
@@ -86,9 +178,9 @@ describe('Service', () => {
     expect(root.foo.value).to.equal(3)
   })
 
-  it('traceable effect (without inject)', async () => {
-    class Foo extends Service {
-      constructor(ctx: Context) {
+  it('traceable effect (inherited from the providing fiber)', async () => {
+    class Foo extends Service<Context.Inject<'counter'>> {
+      constructor(ctx: Context.Inject<'counter'>) {
         super(ctx, 'foo')
       }
 
@@ -101,11 +193,12 @@ describe('Service', () => {
       }
     }
 
-    const root = new Context()
-    root.provide('counter')
-    root.set('counter', new Counter(root))
+    const root = new Context() as Context.Inject<'foo'>
+    await root.provide(['counter'], async (ctx) => {
+      ctx.counter = new Counter(ctx)
+      await ctx.use(Foo)
+    })
 
-    await root.use(Foo)
     root.foo.increase()
     expect(root.foo.value).to.equal(1)
 
@@ -125,26 +218,15 @@ describe('Service', () => {
     const bar = mock.fn()
     const qux = mock.fn()
 
-    class Foo extends Service {
-      static inject = ['qux']
-      constructor(ctx: Context) {
-        super(ctx, 'foo')
-      }
+    class Foo extends Service.define({ provide: 'foo', inject: ['qux'] }) {
       [Service.init] = foo
     }
 
-    class Bar extends Service {
-      static inject = ['foo', 'qux']
-      constructor(ctx: Context) {
-        super(ctx, 'bar')
-      }
+    class Bar extends Service.define({ provide: 'bar', inject: ['foo', 'qux'] }) {
       [Service.init] = bar
     }
 
-    class Qux extends Service {
-      constructor(ctx: Context) {
-        super(ctx, 'qux')
-      }
+    class Qux extends Service.define({ provide: 'qux' }) {
       [Service.init] = qux
     }
 
@@ -176,7 +258,7 @@ describe('Service', () => {
   }
 
   function dependent(seq: string[]) {
-    return (ctx: Context) => {
+    return (ctx: Context.Inject<'foo'>) => {
       ctx.effect(() => async () => {
         await sleep(10)
         seq.push(ctx.foo.active ? 'dependent' : 'dependent (stale)')
@@ -216,8 +298,9 @@ describe('Service', () => {
     const started = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     const provider = root.use({
-      apply(ctx: Context) {
-        ctx.provide('foo', { value: 1 })
+      provide: ['foo'],
+      apply(ctx) {
+        ctx.foo = { value: 1 }
         ctx.fiber.on('update', async () => {
           started.resolve()
           await release.promise
@@ -240,7 +323,7 @@ describe('Service', () => {
     await updating
     await provider
     expect(provider.state).to.equal(FiberState.ACTIVE)
-    expect(child.ctx.foo.value).to.equal(1)
+    expect(child.ctx.get('foo')!.value).to.equal(1)
     await root.fiber.dispose()
   })
 
@@ -249,8 +332,9 @@ describe('Service', () => {
     const release = Promise.withResolvers<void>()
     const seen: unknown[] = []
     const provider = root.use({
-      async apply(ctx: Context) {
-        ctx.provide('foo', { value: 1 })
+      provide: ['foo'],
+      async apply(ctx) {
+        ctx.foo = { value: 1 }
         seen.push(ctx.get('foo'))
         ctx.use((ctx: Context) => {
           seen.push(ctx.get('foo'))
@@ -271,8 +355,8 @@ describe('Service', () => {
   it('exposes an unloading provider to its dependents through ctx.get()', async () => {
     const root = new Context()
     const seen: unknown[] = []
-    const provider = root.use((ctx: Context) => {
-      ctx.provide('foo', { value: 1 })
+    const provider = root.provide(['foo'], (ctx) => {
+      ctx.foo = { value: 1 }
     })
     await provider
     const dependent = root.inject(['foo'], (ctx) => {
@@ -290,11 +374,15 @@ describe('Service', () => {
     await root.use(Reader)
     const seen: unknown[] = []
     const release = Promise.withResolvers<void>()
-    const provider = root.inject(['reader'], async (ctx) => {
-      ctx.provide('foo', { value: 1 })
-      // the reader is neither the provider nor its descendant
-      seen.push(ctx.reader.read())
-      await release.promise
+    const provider = root.use({
+      inject: ['reader'],
+      provide: ['foo'],
+      async apply(ctx) {
+        ctx.foo = { value: 1 }
+        // the reader is neither the provider nor its descendant
+        seen.push(ctx.reader.read())
+        await release.promise
+      },
     })
     await sleep()
     expect(provider.state).to.equal(FiberState.LOADING)
@@ -312,8 +400,8 @@ describe('Service', () => {
       callback()
       return dispose
     })
-    const fiber = root.use((ctx) => {
-      ctx.isolate('foo', label).provide('foo', {})
+    const fiber = root.isolate('foo', label).provide(['foo'], (ctx) => {
+      ctx.foo = {}
     })
     await sleep()
     expect(callback.mock.calls).to.have.length(1)
@@ -334,5 +422,72 @@ describe('Service[Symbol.hasInstance]', () => {
   it('answers for a plain object after walking to the end of the chain', () => {
     expect({} instanceof Service).to.equal(false)
     expect([] instanceof Service).to.equal(false)
+  })
+})
+
+describe('Service.define', () => {
+  const schema = <I, O>(parse: (input: I) => O): StandardSchemaV1<I, O> => ({
+    '~standard': {
+      version: 1 as const,
+      vendor: 'test',
+      validate: (value: unknown) => ({ value: parse(value as I) }),
+    },
+  })
+
+  it('registers the service with validated config, inject and intercept metadata', async () => {
+    const Config = schema((input: { base?: number } | undefined) => ({
+      base: input?.base ?? 10,
+    }))
+    const Intercept = schema((input: { delta?: number } | undefined) => ({
+      delta: input?.delta,
+    }))
+
+    class Calc extends Service.define({
+      provide: 'foo',
+      inject: ['counter'],
+      schema: Config,
+      interceptSchema: Intercept,
+    }) {
+      compute() {
+        const { delta = 0 } = this[Service.resolveIntercept]()
+        return this.config.base + this.ctx.counter.value + delta
+      }
+    }
+
+    const root = new Context() as Context.Inject<'foo'>
+    await root.provide(['counter'], (ctx) => {
+      ctx.counter = new Counter(ctx)
+    })
+    root.get('counter')!.increase()
+
+    const instance = await root.use(Calc, {})
+    expect(instance).to.be.instanceOf(Service)
+    expect(root.foo).to.be.instanceOf(Calc)
+    expect(instance.compute()).to.equal(11)
+
+    const scoped = root.intercept('foo', { delta: 5 } as any) as Context.Inject<'foo'>
+    expect(scoped.foo.compute()).to.equal(16)
+    await root.fiber.dispose()
+  })
+
+  it('preserves config on callable services with [Service.invoke]', async () => {
+    const Config = schema((input: { prefix?: string } | undefined) => ({
+      prefix: input?.prefix ?? 'hi',
+    }))
+
+    class Greeter extends Service.define({
+      provide: 'foo',
+      schema: Config,
+    }) {
+      [Service.invoke](name: string) {
+        return `${this.config.prefix}, ${name}`
+      }
+    }
+
+    const root = new Context() as Context.Inject<'foo'>
+    const instance = await root.use(Greeter, { prefix: 'hello' })
+    expect(instance).to.be.instanceOf(Service)
+    expect((root.foo as any)('cordis')).to.equal('hello, cordis')
+    await root.fiber.dispose()
   })
 })

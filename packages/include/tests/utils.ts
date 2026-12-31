@@ -1,4 +1,4 @@
-import { Context, EventEmitter, Fiber, Service } from 'cordis'
+import { Context, EventEmitter, Fiber, mixin, Service } from 'cordis'
 import Logger, { Message } from '@cordisjs/logger'
 import Fs from '@cordisjs/fs'
 import MemoryFs from '@cordisjs/fs-memory'
@@ -14,7 +14,7 @@ import { dumpYaml, parseSyntax } from '../src/yaml.ts'
 export type Events = Record<string, (...args: any[]) => any>
 
 declare module 'cordis' {
-  interface Context {
+  interface Services {
     events: EventService
   }
 }
@@ -26,7 +26,7 @@ export class EventService extends Service {
   private _events: EventEmitter<Events>
 
   static {
-    EventEmitter.mixin(this.prototype, '_events', ['on', 'once', 'emit', 'emitAsync', 'bail', 'bailAsync', 'cascade'])
+    mixin<EventEmitter>(this.prototype, '_events', ['on', 'once', 'emit', 'emitAsync', 'bail', 'bailAsync', 'cascade'])
   }
 
   constructor(ctx: Context) {
@@ -150,7 +150,7 @@ export function harness(defaults: Options = {}) {
       if (specifier === '@cordisjs/include') return { default: Include }
       return initialImporter!(specifier, parent, attributes)
     })
-    const ctx = new Context()
+    const ctx = new Context() as Context.Inject<'events' | 'std:fs' | 'std:logger'>
     // installed before the components, which expose their state through it
     await ctx.use(EventService)
     const messages: Message[] = []
@@ -163,7 +163,7 @@ export function harness(defaults: Options = {}) {
     })
     // a failure to load is asserted by the tests through the file and the components
     // without the frames of this call, which would follow the frames of every declaration
-    const current = fiber = ctx[Context.components].use(Include, { path: `./fixtures/${name}`, ...config }, { getStack: () => [] })
+    const current = fiber = ctx.use(Include, { path: `./fixtures/${name}`, ...config }, { getStack: () => [] })
     await current.then(() => {}, () => {})
 
     const include = () => current.ctx[Spec.hostKey] as Include

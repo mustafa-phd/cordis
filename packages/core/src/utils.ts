@@ -3,6 +3,25 @@ import type { StandardSchemaV1 } from '@standard-schema/spec'
 import type { Context } from './context.ts'
 import type { Service } from './service.ts'
 
+type MethodKey<T> = {
+  [K in keyof T]-?: T[K] extends (...args: any[]) => any ? K : never
+}[keyof T]
+
+/**
+ * Define methods on `proto` that forward calls to `this[property]` of type `T`.
+ * For example, `mixin<EventEmitter>(proto, '_events', ['on'])` forwards `on` to the emitter.
+ * Throws if a method already exists on the prototype or its prototype chain.
+ * @experimental
+ */
+export function mixin<T>(proto: object, property: PropertyKey, methods: readonly NoInfer<MethodKey<T>>[]) {
+  for (const key of methods) {
+    if (key in proto) throw new Error(`property "${String(key)}" is already defined on the prototype`)
+    defineProperty(proto, key, function (this: any, ...args: any[]) {
+      return this[property][key](...args)
+    })
+  }
+}
+
 const kValidationError = Symbol.for('ValidationError')
 
 function formatPath(path: StandardSchemaV1.Issue['path']) {
@@ -52,7 +71,17 @@ Object.defineProperties(ValidationError.prototype, {
   [kValidationError]: { value: true },
 })
 
+const RESERVED_WORDS = ['prototype', 'then']
+
+/** @internal */
+export function isSpecialProperty(prop: string) {
+  return RESERVED_WORDS.includes(prop)
+    || prop.startsWith('_')
+    || parseInt(prop).toString() === prop
+}
+
 export interface Tracker {
+  /** Resolve missing ordinary properties as services under this prefix. */
   associate?: string
   property?: string
   noShadow?: boolean
@@ -66,7 +95,6 @@ export const symbols = {
   // internal symbols
   shadow: Symbol.for('cordis.shadow'),
   caller: Symbol.for('cordis.caller'),
-  receiver: Symbol.for('cordis.receiver'),
   original: Symbol.for('cordis.original'),
   decorator: Symbol.for('cordis.decorator'),
   initHooks: Symbol.for('cordis.initHooks'),
@@ -86,26 +114,9 @@ export const symbols = {
   check: Symbol.for('cordis.check') as typeof Service.check,
   invoke: Symbol.for('cordis.invoke') as typeof Service.invoke,
   metadata: Symbol.for('cordis.metadata') as typeof Service.metadata,
-  extend: Symbol.for('cordis.extend') as typeof Service.extend,
   tracker: Symbol.for('cordis.tracker') as typeof Service.tracker,
   mergeIntercept: Symbol.for('cordis.mergeIntercept') as typeof Service.mergeIntercept,
   resolveIntercept: Symbol.for('cordis.resolveIntercept') as typeof Service.resolveIntercept,
-}
-
-const GeneratorFunction = function* () {}.constructor
-const AsyncGeneratorFunction = async function* () {}.constructor
-
-/** @internal */
-export function isConstructor(func: any): func is new (...args: any) => any {
-  // async function or arrow function
-  if (!func.prototype) return false
-  // generator function (a malformed definition is not rejected: `mock.fn()` is proxied)
-  // we cannot use below check because `mock.fn()` is proxied
-  // if (func.prototype.constructor !== func) return false
-  if (func instanceof GeneratorFunction) return false
-  // polyfilled AsyncGeneratorFunction === Function
-  if (AsyncGeneratorFunction !== Function && func instanceof AsyncGeneratorFunction) return false
-  return true
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
@@ -168,6 +179,18 @@ export function getTraceable<T>(ctx: Context, value: T): T {
 }
 
 /** @internal */
+export function bindTraceable<T extends Function>(ctx: Context, callback: T): T {
+  return new Proxy(callback, {
+    apply: (target, thisArg, args) => {
+      return Reflect.apply(target, getTraceable(ctx, thisArg), args.map(arg => getTraceable(ctx, arg)))
+    },
+    construct: (target, args, newTarget) => {
+      return Reflect.construct(target, args.map(arg => getTraceable(ctx, arg)), newTarget)
+    },
+  })
+}
+
+/** @internal */
 export function withProps(target: any, props?: {}) {
   if (!props) return target
   return new Proxy(target, {
@@ -202,7 +225,8 @@ function createShadow(useSite: Context, target: any, property: string | undefine
   const value = getPropertyDescriptor(target, property)?.value
   if (!value) return receiver
   const defSite = (value[symbols.shadow] as Context | undefined) ?? value
-  return withProp(receiver, property, useSite.extend({ [symbols.shadow]: defSite }))
+  const shadow = Object.assign(Object.create(useSite), { [symbols.shadow]: defSite })
+  return withProp(receiver, property, shadow)
 }
 
 function createShadowMethod(ctx: Context, value: any, outer: any, shadow: {}) {
@@ -230,8 +254,8 @@ function createTraceable(ctx: Context, value: any, tracker: Tracker) {
       }
       // `ctx` rather than `useSite`, so that `ctx.foo.bar` and `ctx['foo:bar']` are
       // governed by the same def site
-      if (tracker.associate && useSite[symbols.services]['props'][`${tracker.associate}:${prop}`]) {
-        return Reflect.get(ctx, `${tracker.associate}:${prop}`, withProp(ctx, symbols.receiver, receiver))
+      if (tracker.associate && !Reflect.has(target, prop) && !isSpecialProperty(prop)) {
+        return Reflect.get(ctx, `${tracker.associate}:${prop}`)
       }
       let shadow: any, innerValue: any
       const desc = getPropertyDescriptor(target, prop)
@@ -258,11 +282,15 @@ function createTraceable(ctx: Context, value: any, tracker: Tracker) {
       if (typeof prop === 'symbol') {
         return Reflect.set(target, prop, value, receiver)
       }
-      if (tracker.associate && useSite[symbols.services]['props'][`${tracker.associate}:${prop}`]) {
-        return Reflect.set(ctx, `${tracker.associate}:${prop}`, value, withProp(ctx, symbols.receiver, receiver))
+      if (tracker.associate && !Reflect.has(target, prop) && !isSpecialProperty(prop)) {
+        return Reflect.set(ctx, `${tracker.associate}:${prop}`, value)
       }
       const shadow = createShadow(useSite, target, tracker.property, receiver)
       return Reflect.set(target, prop, value, shadow)
+    },
+    has: (target, prop) => {
+      if (Reflect.has(target, prop)) return true
+      return !!tracker.associate && typeof prop === 'string' && !isSpecialProperty(prop) && `${tracker.associate}:${prop}` in ctx
     },
     apply: (target, thisArg, args) => {
       const receiver = tracker.noShadow
@@ -289,61 +317,30 @@ export function createCallable(name: string, proto: {}, tracker: Tracker) {
   return Object.setPrototypeOf(self, proto)
 }
 
-/** @experimental */
-export interface StackInfo {
-  offset: number
-  error: Error
+// V8 may qualify a method with its receiver and append an alias.
+const BOUNDARY = '__cordis_boundary__'
+const BOUNDARY_FRAME = new RegExp(`^ +at (?:async )?(?:\\S+\\.)?${BOUNDARY} (?:\\[as .+?\\] )?\\(`)
+
+// Prefer `function` for callbacks with parameters: tsx may label an arrow's frame with a parameter name.
+/** @internal */
+export function boundary<T extends Function>(fn: T, enabled = true): T {
+  if (enabled) Object.defineProperty(fn, 'name', { value: BOUNDARY })
+  return fn
 }
 
-function handleError(info: StackInfo, reason: any, getStack: () => string[]): never {
-  // a value without a stack is thrown as it is, and wrapped by `formatError()` when reported
-  if (typeof reason?.stack !== 'string') throw reason
-
-  // long stack trace
-  const innerLines = info.error.stack!.split('\n')
-  const lines: string[] = reason.stack.split('\n')
-  let index = lines.indexOf(innerLines[2])
-  if (index === -1) throw reason
-
-  index -= info.offset
-  while (index > 0) {
-    if (!lines[index - 1].endsWith(' (<anonymous>)')) break
-    index -= 1
-  }
-  lines.splice(index, Infinity, ...getStack())
-  reason.stack = lines.join('\n')
-  throw reason
-}
-
-/**
- * Run `callback` and splice outer stack frames from `getStack` into any
- * synchronous or asynchronous error carrying a `stack` property.
- * @experimental
- */
-export function composeError<T>(callback: (info: StackInfo) => T, getStack = buildStack()): T {
-  const info: StackInfo = { offset: 1, error: new Error() }
-
-  try {
-    const result: any = callback(info)
-    if (isObject(result) && 'then' in result) {
-      return (result as any).then(undefined, (reason) => handleError(info, reason, getStack)) as T
-    } else {
-      return result
-    }
-  } catch (reason: any) {
-    handleError(info, reason, getStack)
-  }
+function trimStack(lines: string[], getStack?: () => string[]) {
+  const index = lines.findIndex(line => BOUNDARY_FRAME.test(line))
+  if (index < 0) return lines
+  return [...lines.slice(0, index), ...getStack?.() ?? []]
 }
 
 /** @internal */
-export function formatError(reason: unknown, getStack: () => string[]) {
-  if (typeof (reason as any)?.stack === 'string') return reason
-  // `new Error()` cannot convert a symbol
-  const error = new Error(typeof reason === 'symbol' ? reason.toString() : reason as any)
-  const lines = error.stack!.split('\n')
-  lines.splice(1, Infinity, ...getStack())
-  error.stack = lines.join('\n')
-  return error
+export function enhanceStack(reason: any, getStack?: () => string[]): unknown {
+  try {
+    const stack = reason?.stack
+    if (typeof stack === 'string') reason.stack = trimStack(stack.split('\n'), getStack).join('\n')
+  } catch {}
+  return reason
 }
 
 /** @internal */
@@ -387,7 +384,10 @@ function createSuppressedError(): SuppressedErrorConstructor {
 export const SuppressedError: SuppressedErrorConstructor = (globalThis as any).SuppressedError ?? createSuppressedError()
 
 /** @internal */
-export function buildStack(offset = 0) {
-  const outerError = new Error()
-  return () => outerError.stack!.split('\n').slice(3 + offset)
+export function buildStack(skipUntil: Function) {
+  const target: { stack?: string } = {}
+  Error.captureStackTrace(target, skipUntil)
+  // Read the stack eagerly so V8 can release the captured frame receivers.
+  const stack = target.stack!
+  return () => trimStack(stack.split('\n').slice(1))
 }
