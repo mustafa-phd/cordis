@@ -286,7 +286,15 @@ impl IpRange {
       IpAddr::V6(v6) => {
         let prefix = prefix.min(128);
         let (lo, hi) = v6_cidr_bounds(v6, prefix);
-        CidrNet::V6 { lo, hi, prefix }
+        if prefix >= 96
+          && let Some(v4) = Ipv6Addr::from(lo).to_ipv4_mapped()
+        {
+          let prefix = prefix - 96;
+          let (lo, hi) = v4_cidr_bounds(v4, prefix);
+          CidrNet::V4 { lo, hi, prefix }
+        } else {
+          CidrNet::V6 { lo, hi, prefix }
+        }
       }
     })
   }
@@ -294,31 +302,12 @@ impl IpRange {
     let t = cidr.trim();
     let (ip, pfx) = t.split_once('/').map_or((t, None), |(a, b)| (a, Some(b)));
     let ip: IpAddr = ip.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(ip).parse().ok()?;
-    let net = match ip {
-      IpAddr::V4(v4) => {
-        let prefix = match pfx {
-          Some(p) => p.parse::<u8>().ok().filter(|&n| n <= 32)?,
-          None => 32,
-        };
-        let (lo, hi) = v4_cidr_bounds(v4, prefix);
-        CidrNet::V4 { lo, hi, prefix }
-      }
-      IpAddr::V6(v6) => {
-        let prefix = match pfx {
-          Some(p) => p.parse::<u8>().ok().filter(|&n| n <= 128)?,
-          None => 128,
-        };
-        let (lo, hi) = v6_cidr_bounds(v6, prefix);
-        if prefix >= 96
-          && let Some(v4) = Ipv6Addr::from(lo).to_ipv4_mapped()
-        {
-          Self::new(IpAddr::V4(v4), prefix - 96).0
-        } else {
-          CidrNet::V6 { lo, hi, prefix }
-        }
-      }
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let prefix = match pfx {
+      Some(p) => p.parse::<u8>().ok().filter(|&n| n <= max)?,
+      None => max,
     };
-    Some(Self(net))
+    Some(Self::new(ip, prefix))
   }
 }
 fn merge_cidr_ranges<T: Copy + Ord>(mut ranges: Vec<(T, T)>, sat_add_one: fn(T) -> T) -> Vec<(T, T)> {

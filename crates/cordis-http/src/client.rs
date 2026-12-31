@@ -3,7 +3,7 @@ use crate::retry::{ResolvedRetryPolicy, RetryBudgetMap, RetryConfig, compute_bac
 use crate::settings::{
   DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, HttpConfig, HttpVersionPolicy, RedirectHook, RedirectHop, RedirectMode, RequestConfig, TcpKeepaliveConfig, validate_http_config_full,
 };
-use crate::url::{resolve_url_with_base, sanitize_parsed_url, sanitize_parsed_url_owned, sanitize_url};
+use crate::url::{resolve_url_with_base, sanitize_parsed_url, sanitize_parsed_url_owned, sanitize_url, url_requires_sanitization};
 use crate::{error::ConfigValidationError, error::HttpError, error::HttpErrorCode, headers::HeaderPatch, headers::HeaderReplay, headers::HttpHeaders, headers::is_valid_http_field_value};
 use crate::{
   proxy::CompiledProxy, proxy::ProxyConfig, proxy::encode_basic_auth, security::DnsResolver, security::HttpTlsConfig, security::SSRF_BLOCKED_PREFIX, transport::FetchInit, transport::HttpTransport,
@@ -437,7 +437,7 @@ impl Http {
       };
       hop_init.signal = hop_sig.clone();
       hop_ctx.apply_hop_routing(cur_url.as_ref(), &mut hop_init, custom_proxy.as_ref());
-      let move_url = self.shared.sets_response_url && matches!(&cur_url, Cow::Owned(u) if u.username().is_empty() && u.password().is_none());
+      let move_url = self.shared.sets_response_url && matches!(&cur_url, Cow::Owned(u) if !url_requires_sanitization(u));
       let (req_url, saved_url) = if move_url { (cur_url.into_owned(), None) } else { (cur_url.as_ref().clone(), Some(cur_url)) };
       #[cfg(not(target_arch = "wasm32"))]
       let resp = if let Some(ntex_t) = self.shared.transport.as_any().and_then(|a| a.downcast_ref::<crate::transport::NtexHttpTransport>()) {

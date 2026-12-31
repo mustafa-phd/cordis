@@ -268,12 +268,45 @@ fn ip_range_cidr_edge_cases_parity() {
   assert_eq!(IpRange::parse("::ffff:192.168.1.255/120").unwrap().parts(), (IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)), 24));
   assert_eq!(IpRange::parse("::ffff:10.20.30.40/96").unwrap().parts(), (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
 
-  // IpRange::new clamps out-of-range prefixes and truncates host bits
+  // IpRange::new clamps out-of-range prefixes, truncates host bits, and normalizes IPv4-mapped IPv6 ranges
   assert_eq!(IpRange::new("10.1.2.3".parse().unwrap(), 64).parts(), ("10.1.2.3".parse().unwrap(), 32));
   assert_eq!(IpRange::new("10.1.2.3".parse().unwrap(), 8).parts(), ("10.0.0.0".parse().unwrap(), 8));
   assert_eq!(IpRange::new("10.1.2.3".parse().unwrap(), 0).parts(), ("0.0.0.0".parse().unwrap(), 0));
   assert_eq!(IpRange::new("2001:db8::1".parse().unwrap(), 200).parts(), ("2001:db8::1".parse().unwrap(), 128));
   assert_eq!(IpRange::new("2001:db8::1".parse().unwrap(), 0).parts(), ("::".parse().unwrap(), 0));
+
+  let mapped_120 = IpRange::new("::ffff:192.168.1.255".parse().unwrap(), 120);
+  assert_eq!(mapped_120, IpRange::parse("::ffff:192.168.1.255/120").unwrap());
+  assert_eq!(mapped_120.parts(), (IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)), 24));
+  assert!(mapped_120.contains("192.168.1.42".parse().unwrap()) && mapped_120.contains("::ffff:192.168.1.42".parse().unwrap()));
+  assert!(!mapped_120.contains("192.168.2.1".parse().unwrap()) && !mapped_120.contains("::1".parse().unwrap()));
+  let mapped_120_set = HostPatternSet::from_ip_ranges([mapped_120]);
+  assert!(mapped_120_set.matches_cidr_ip("192.168.1.42".parse().unwrap()) && mapped_120_set.matches_cidr_ip("::ffff:192.168.1.42".parse().unwrap()));
+  assert!(!mapped_120_set.matches_cidr_ip("192.168.2.1".parse().unwrap()));
+
+  let mapped_96 = IpRange::new("::ffff:10.20.30.40".parse().unwrap(), 96);
+  assert_eq!(mapped_96, IpRange::parse("::ffff:10.20.30.40/96").unwrap());
+  assert_eq!(mapped_96.parts(), (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+  assert!(mapped_96.contains("1.2.3.4".parse().unwrap()) && mapped_96.contains("::ffff:1.2.3.4".parse().unwrap()));
+  assert!(!mapped_96.contains("::1".parse().unwrap()));
+  let mapped_96_set = HostPatternSet::from_ip_ranges([mapped_96]);
+  assert!(mapped_96_set.matches_cidr_ip("1.2.3.4".parse().unwrap()) && mapped_96_set.matches_cidr_ip("::ffff:1.2.3.4".parse().unwrap()));
+  assert!(!mapped_96_set.matches_cidr_ip("::1".parse().unwrap()));
+
+  let mapped_clamped = IpRange::new("::ffff:192.168.1.255".parse().unwrap(), 200);
+  assert_eq!(mapped_clamped.parts(), (IpAddr::V4(Ipv4Addr::new(192, 168, 1, 255)), 32));
+  assert!(mapped_clamped.contains("192.168.1.255".parse().unwrap()) && mapped_clamped.contains("::ffff:192.168.1.255".parse().unwrap()));
+  assert!(!mapped_clamped.contains("192.168.1.254".parse().unwrap()));
+  let mapped_clamped_set = HostPatternSet::from_ip_ranges([mapped_clamped]);
+  assert!(mapped_clamped_set.matches_cidr_ip("192.168.1.255".parse().unwrap()) && mapped_clamped_set.matches_cidr_ip("::ffff:192.168.1.255".parse().unwrap()));
+  assert!(!mapped_clamped_set.matches_cidr_ip("192.168.1.254".parse().unwrap()));
+
+  let mapped_lt96 = IpRange::new("::ffff:192.168.1.255".parse().unwrap(), 80);
+  assert_eq!(mapped_lt96, IpRange::parse("::ffff:192.168.1.255/80").unwrap());
+  assert_eq!(mapped_lt96.parts(), (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 80));
+  assert!(mapped_lt96.contains("::1".parse().unwrap()) && !mapped_lt96.contains("192.168.1.255".parse().unwrap()));
+  let mapped_lt96_set = HostPatternSet::from_ip_ranges([mapped_lt96]);
+  assert!(mapped_lt96_set.matches_cidr_ip("::1".parse().unwrap()) && !mapped_lt96_set.matches_cidr_ip("2001:db8::1".parse().unwrap()));
 
   // Invalid prefixes and malformed CIDRs
   for bad in ["10.0.0.0/33", "10.0.0.0/255", "10.0.0.0/256", "10.0.0.0/-1", "10.0.0.0/", "10.0.0.0/abc", "10.0.0.0/8/16", "::1/129", "::1/255", "::1/", "not-an-ip/24", ""] {

@@ -1842,3 +1842,134 @@ fn tls_native_root_load_error_propagates_across_all_root_combinations() {
     String::from_utf8_lossy(&output.stderr)
   );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn sensitive_query_redirect_preserves_unredacted_url_and_redacts_response_and_errors() {
+  use cordis_http::{HttpConfig, HttpErrorCode, RedirectAction, RedirectMode};
+  use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+  let seen_c = Arc::clone(&seen_paths);
+  let frag_hits = Arc::new(AtomicUsize::new(0));
+  let frag_c = Arc::clone(&frag_hits);
+  let empty_hits = Arc::new(AtomicUsize::new(0));
+  let empty_c = Arc::clone(&empty_hits);
+  let multi2_hits = Arc::new(AtomicUsize::new(0));
+  let multi2_c = Arc::clone(&multi2_hits);
+
+  let srv = crate::common::spawn_http_server(move |r| {
+    let seen = Arc::clone(&seen_c);
+    let frag_hits = Arc::clone(&frag_c);
+    let empty_hits = Arc::clone(&empty_c);
+    let multi2_hits = Arc::clone(&multi2_c);
+    async move {
+      seen.lock().unwrap().push(r.path.clone());
+      let route = r.path.split('?').next().unwrap_or(r.path.as_str());
+      match route {
+        "/frag" if frag_hits.fetch_add(1, Ordering::SeqCst) == 0 => (302, vec![("Location".into(), "#section".into())], Vec::new()),
+        "/empty" if empty_hits.fetch_add(1, Ordering::SeqCst) == 0 => (302, vec![("Location".into(), String::new())], Vec::new()),
+        "/multi-1" => (302, vec![("Location".into(), "/multi-2?api_key=hop2-secret&step=2".into())], Vec::new()),
+        "/multi-2" if multi2_hits.fetch_add(1, Ordering::SeqCst) == 0 => (307, vec![("Location".into(), "#done".into())], Vec::new()),
+        "/stop" => (302, vec![("Location".into(), "#stopped".into())], Vec::new()),
+        "/err" => (302, vec![("Location".into(), "/next?api_key=loc-secret".into())], Vec::new()),
+        _ => crate::common::ok_text(r.path.into_bytes()),
+      }
+    }
+  })
+  .await;
+
+  let (_ctx, http) = crate::common::http_client(HttpConfig::new().base_url(srv.url()));
+
+  // 1. Fragment-only Location preserves unredacted sensitive query on the wire; HttpResponse.url is redacted.
+  let r_frag = http.get("/frag?token=frag-secret&keep=1").send().await.unwrap();
+  assert_eq!(r_frag.status, 200);
+  assert!(r_frag.url.contains("token=[REDACTED]") && r_frag.url.contains("keep=1") && !r_frag.url.contains("frag-secret"), "expected redacted resp.url, got: {}", r_frag.url);
+  assert_eq!(r_frag.text().await.unwrap(), "/frag?token=frag-secret&keep=1");
+
+  // 2. Empty Location preserves unredacted sensitive query on the wire; HttpResponse.url is redacted.
+  let r_empty = http.get("/empty?api_key=empty-secret&mode=2").send().await.unwrap();
+  assert_eq!(r_empty.status, 200);
+  assert!(r_empty.url.contains("api_key=[REDACTED]") && r_empty.url.contains("mode=2") && !r_empty.url.contains("empty-secret"), "expected redacted resp.url, got: {}", r_empty.url);
+  assert_eq!(r_empty.text().await.unwrap(), "/empty?api_key=empty-secret&mode=2");
+
+  // 3. Multi-hop redirects + on_redirect hook see unredacted URLs across hops; final HttpResponse.url is redacted.
+  let hook_log = Arc::new(Mutex::new(Vec::<(usize, String, String, Vec<String>)>::new()));
+  let hook_c = Arc::clone(&hook_log);
+  let r_multi = http
+    .get("/multi-1?token=hop1-secret&step=1")
+    .on_redirect(Arc::new(move |hop| {
+      let log = Arc::clone(&hook_c);
+      Box::pin(async move {
+        log.lock().unwrap().push((hop.hop, hop.from.to_string(), hop.to.to_string(), hop.previous.iter().map(Url::to_string).collect()));
+        Ok(RedirectAction::follow())
+      })
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(r_multi.status, 200);
+  assert!(
+    r_multi.url.contains("api_key=[REDACTED]") && r_multi.url.contains("step=2") && !r_multi.url.contains("hop2-secret") && !r_multi.url.contains("hop1-secret"),
+    "expected redacted multi-hop resp.url, got: {}",
+    r_multi.url
+  );
+  assert_eq!(r_multi.text().await.unwrap(), "/multi-2?api_key=hop2-secret&step=2");
+  {
+    let log = hook_log.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].0, 1);
+    assert!(log[0].1.ends_with("/multi-1?token=hop1-secret&step=1"), "hop 1 from: {}", log[0].1);
+    assert!(log[0].2.ends_with("/multi-2?api_key=hop2-secret&step=2"), "hop 1 to: {}", log[0].2);
+    assert_eq!(log[0].3.len(), 1);
+    assert!(log[0].3[0].ends_with("/multi-1?token=hop1-secret&step=1"));
+    assert_eq!(log[1].0, 2);
+    assert!(log[1].1.ends_with("/multi-2?api_key=hop2-secret&step=2"), "hop 2 from: {}", log[1].1);
+    assert!(log[1].2.ends_with("/multi-2?api_key=hop2-secret&step=2#done"), "hop 2 to: {}", log[1].2);
+    assert_eq!(log[1].3.len(), 2);
+    assert!(log[1].3[0].ends_with("/multi-1?token=hop1-secret&step=1"));
+    assert!(log[1].3[1].ends_with("/multi-2?api_key=hop2-secret&step=2"));
+  }
+
+  // 4. on_redirect stop() sees unredacted URLs while returning redacted HttpResponse.url.
+  let stop_seen = Arc::new(Mutex::new(None::<(String, String)>));
+  let stop_c = Arc::clone(&stop_seen);
+  let r_stop = http
+    .get("/stop?secret=stop-secret&keep=ok")
+    .on_redirect(Arc::new(move |hop| {
+      let seen = Arc::clone(&stop_c);
+      Box::pin(async move {
+        *seen.lock().unwrap() = Some((hop.from.to_string(), hop.to.to_string()));
+        Ok(RedirectAction::stop())
+      })
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(r_stop.status, 302);
+  assert!(r_stop.url.contains("secret=[REDACTED]") && r_stop.url.contains("keep=ok") && !r_stop.url.contains("stop-secret"), "expected redacted stopped resp.url, got: {}", r_stop.url);
+  let (stop_from, stop_to) = stop_seen.lock().unwrap().clone().expect("on_redirect stop must run");
+  assert!(stop_from.ends_with("/stop?secret=stop-secret&keep=ok") && stop_to.ends_with("/stop?secret=stop-secret&keep=ok#stopped"));
+
+  // 5. Redirect errors (RedirectMode::Error and max_redirects(0)) redact sensitive query params in url() and message().
+  let err_mode = http.get("/err?password=err-secret&keep=1").redirect(RedirectMode::Error).send().await.unwrap_err();
+  assert_eq!(err_mode.code(), Some(HttpErrorCode::RedirectError));
+  assert!(err_mode.url().is_some_and(|u| u.contains("password=[REDACTED]") && u.contains("keep=1") && !u.contains("err-secret")), "err.url leaked: {:?}", err_mode.url());
+  assert!(
+    err_mode.message().contains("password=[REDACTED]") && err_mode.message().contains("api_key=[REDACTED]") && !err_mode.message().contains("err-secret") && !err_mode.message().contains("loc-secret"),
+    "err.message leaked: {}",
+    err_mode.message()
+  );
+
+  let err_max = http.get("/err?password=max-secret&keep=2").max_redirects(0).send().await.unwrap_err();
+  assert_eq!(err_max.code(), Some(HttpErrorCode::RedirectError));
+  assert!(err_max.url().is_some_and(|u| u.contains("password=[REDACTED]") && u.contains("keep=2") && !u.contains("max-secret")), "err_max.url leaked: {:?}", err_max.url());
+  assert!(err_max.message().contains("password=[REDACTED]") && !err_max.message().contains("max-secret"), "err_max.message leaked: {}", err_max.message());
+
+  // Confirm no request on the wire ever received [REDACTED].
+  let paths = seen_paths.lock().unwrap();
+  assert!(paths.iter().all(|p| !p.contains("REDACTED")), "server observed redacted query on wire: {paths:?}");
+}

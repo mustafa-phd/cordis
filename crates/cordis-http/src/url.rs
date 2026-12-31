@@ -155,12 +155,17 @@ fn is_sensitive_query_key(key: &str) -> bool {
       | b"x-goog-credential"
   )
 }
+pub(crate) fn has_sensitive_query(query: &str) -> bool {
+  query.split('&').any(|pair| pair.split_once('=').is_some_and(|(k, v)| !v.is_empty() && is_sensitive_query_key(k)))
+}
+pub(crate) fn url_requires_sanitization(url: &Url) -> bool {
+  !url.username().is_empty() || url.password().is_some() || url.query().is_some_and(has_sensitive_query)
+}
 fn redact_sensitive_query(s: &str) -> Cow<'_, str> {
   let Some(q) = memchr::memchr(b'?', s.as_bytes()) else { return Cow::Borrowed(s) };
   let after_q = &s[q + 1..];
   let (query, frag) = memchr::memchr(b'#', after_q.as_bytes()).map_or((after_q, ""), |h| (&after_q[..h], &after_q[h..]));
-  let has_sensitive = query.split('&').any(|pair| pair.split_once('=').is_some_and(|(k, v)| !v.is_empty() && is_sensitive_query_key(k)));
-  bail_if!(!has_sensitive, Cow::Borrowed(s));
+  bail_if!(!has_sensitive_query(query), Cow::Borrowed(s));
   let mut out = String::with_capacity(s.len());
   out.push_str(&s[..=q]);
   for (idx, pair) in query.split('&').enumerate() {
