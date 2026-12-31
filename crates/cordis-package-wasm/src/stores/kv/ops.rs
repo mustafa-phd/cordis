@@ -163,7 +163,7 @@ impl KvStore {
     drop(store);
     res
   }
-  fn set_many_ref(&self, store: &str, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> Result<(), String> {
+  pub(crate) fn set_many_ref(&self, store: &str, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> Result<(), String> {
     enum BatchOutcome {
       Done(Vec<KvEntry>),
       Backend { delta: BatchQuotaDelta, ops: Vec<KvBatchMutation>, put_exps: Vec<Option<Instant>> },
@@ -273,6 +273,22 @@ impl KvStore {
     let Some(bucket) = self.inner.get_bucket(store) else {
       return Ok(0);
     };
+    fn remove_keys_from_bucket(g: &mut StoreBucket, keys: &[String]) -> (usize, usize, Vec<KvEntry>) {
+      let (mut deleted_count, mut deleted_bytes) = (0usize, 0usize);
+      let (mut displaced, mut touched_ttl) = (Vec::new(), false);
+      for key in keys {
+        if let Some((entry_bytes, old)) = g.remove_entry(key.as_str(), false) {
+          touched_ttl |= old.expires_at.is_some();
+          deleted_count = deleted_count.saturating_add(1);
+          deleted_bytes = deleted_bytes.saturating_add(entry_bytes);
+          displaced.push(old);
+        }
+      }
+      if touched_ttl {
+        g.maybe_compact_expiry_heap();
+      }
+      (deleted_count, deleted_bytes, displaced)
+    }
     let (deleted_count, deleted_bytes, displaced) = if let Some(ref be) = backend {
       let _wguard = lock(&bucket.write_mu);
       let (rk, rb, ops) = {
@@ -288,40 +304,14 @@ impl KvStore {
       if !ops.is_empty() {
         be.apply_ref(KvMutationRef::Batch { store, ops: &ops })?;
       }
-      let mut g = write(&bucket.data);
-      let (mut deleted_count, mut deleted_bytes) = (0usize, 0usize);
-      let (mut displaced, mut touched_ttl) = (Vec::new(), false);
-      for key in keys {
-        if let Some((entry_bytes, old)) = g.remove_entry(key.as_str(), false) {
-          touched_ttl |= old.expires_at.is_some();
-          deleted_count = deleted_count.saturating_add(1);
-          deleted_bytes = deleted_bytes.saturating_add(entry_bytes);
-          displaced.push(old);
-        }
-      }
-      if touched_ttl {
-        g.maybe_compact_expiry_heap();
-      }
-      drop(g);
+      let out = remove_keys_from_bucket(&mut write(&bucket.data), keys);
       drop(_wguard);
-      (deleted_count, deleted_bytes, displaced)
+      out
     } else {
       let (rk, rb, deleted_count, deleted_bytes, displaced) = {
         let mut g = write(&bucket.data);
         let (rk, rb) = if !g.expiry_heap.is_empty() { g.purge_expired(self.inner.now()) } else { (0, 0) };
-        let (mut deleted_count, mut deleted_bytes) = (0usize, 0usize);
-        let (mut displaced, mut touched_ttl) = (Vec::new(), false);
-        for key in keys {
-          if let Some((entry_bytes, old)) = g.remove_entry(key.as_str(), false) {
-            touched_ttl |= old.expires_at.is_some();
-            deleted_count = deleted_count.saturating_add(1);
-            deleted_bytes = deleted_bytes.saturating_add(entry_bytes);
-            displaced.push(old);
-          }
-        }
-        if touched_ttl {
-          g.maybe_compact_expiry_heap();
-        }
+        let (deleted_count, deleted_bytes, displaced) = remove_keys_from_bucket(&mut g, keys);
         (rk, rb, deleted_count, deleted_bytes, displaced)
       };
       if rk > 0 || rb > 0 {
@@ -435,50 +425,53 @@ impl KvStore {
         }
       }
     }
-    struct EntriesSeed<'s, 'n> {
+    struct SnapshotDecodeCtx<'s, 'n> {
       inner: &'s KvInner,
       now: &'n mut Option<Instant>,
+      max_stores: usize,
       max_keys_per_store: usize,
       max_bytes_per_store: usize,
       max_total_keys: usize,
       max_total_bytes: usize,
       max_possible_entries: usize,
-      running_total_keys: &'n mut usize,
-      running_total_bytes: &'n mut usize,
-      all_canonical: &'n mut bool,
-      err_slot: &'n mut Option<String>,
+      running_total_keys: usize,
+      running_total_bytes: usize,
+      all_canonical: bool,
+      err_slot: Option<String>,
     }
-    impl<'de> DeserializeSeed<'de> for EntriesSeed<'_, '_> {
+    struct EntriesSeed<'c, 's, 'n>(&'c mut SnapshotDecodeCtx<'s, 'n>);
+    impl<'de> DeserializeSeed<'de> for EntriesSeed<'_, '_, '_> {
       type Value = StagedEntries<'de>;
       fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_seq(self)
       }
     }
-    impl<'de> Visitor<'de> for EntriesSeed<'_, '_> {
+    impl<'de> Visitor<'de> for EntriesSeed<'_, '_, '_> {
       type Value = StagedEntries<'de>;
       fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("sequence of kv snapshot entries")
       }
       fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let ctx = self.0;
         if let Some(hint) = seq.size_hint()
-          && hint > self.max_possible_entries
+          && hint > ctx.max_possible_entries
         {
-          *self.err_slot = Some("failed to decode kv snapshot: declared length exceeds allowed limit (unexpected end)".to_owned());
+          ctx.err_slot = Some("failed to decode kv snapshot: declared length exceeds allowed limit (unexpected end)".to_owned());
           return Err(DeError::custom("declared entries length exceeds snapshot bounds"));
         }
-        let cap = seq.size_hint().unwrap_or(0).min(self.max_keys_per_store).min(self.max_possible_entries);
-        let mut out = if *self.all_canonical { StagedEntries::Canonical(Vec::with_capacity(cap)) } else { StagedEntries::NonCanonical(Vec::with_capacity(cap)) };
+        let cap = seq.size_hint().unwrap_or(0).min(ctx.max_keys_per_store).min(ctx.max_possible_entries);
+        let mut out = if ctx.all_canonical { StagedEntries::Canonical(Vec::with_capacity(cap)) } else { StagedEntries::NonCanonical(Vec::with_capacity(cap)) };
         let mut prev_key: Option<&str> = None;
         let mut store_bytes = 0usize;
         while let Some((key, val, ttl_ms)) = seq.next_element::<(&'de str, &'de [u8], Option<u64>)>()? {
           if let Some(ms) = ttl_ms
             && ms > MAX_DURATION_MS
           {
-            *self.err_slot = Some(format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_DURATION_MS}ms)"));
+            ctx.err_slot = Some(format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_DURATION_MS}ms)"));
             return Err(DeError::custom("kv ttl_ms exceeds limit"));
           }
           if ttl_ms == Some(0) || prev_key.is_some_and(|p| p >= key) {
-            *self.all_canonical = false;
+            ctx.all_canonical = false;
             if let StagedEntries::Canonical(v) = out {
               out = StagedEntries::NonCanonical(v.into_iter().map(|(k, b, e)| (k, b, None, e)).collect());
             }
@@ -487,10 +480,10 @@ impl KvStore {
           let exp = if ttl_ms == Some(0) {
             None
           } else {
-            match self.inner.resolve_expires_at_lazy(self.now, ttl_ms) {
+            match ctx.inner.resolve_expires_at_lazy(ctx.now, ttl_ms) {
               Ok(e) => e,
               Err(e) => {
-                *self.err_slot = Some(e);
+                ctx.err_slot = Some(e);
                 return Err(DeError::custom("kv ttl resolve error"));
               }
             }
@@ -500,31 +493,31 @@ impl KvStore {
               let entry_bytes = match key.len().checked_add(val.len()) {
                 Some(b) => b,
                 None => {
-                  *self.err_slot = Some("kv entry byte size overflow".to_owned());
+                  ctx.err_slot = Some("kv entry byte size overflow".to_owned());
                   return Err(DeError::custom("kv entry byte size overflow"));
                 }
               };
               let next_store_bytes = store_bytes.saturating_add(entry_bytes);
-              let next_total_keys = self.running_total_keys.saturating_add(1);
-              let next_total_bytes = self.running_total_bytes.saturating_add(entry_bytes);
-              if v.len() >= self.max_keys_per_store || next_store_bytes > self.max_bytes_per_store || next_total_keys > self.max_total_keys || next_total_bytes > self.max_total_bytes {
+              let next_total_keys = ctx.running_total_keys.saturating_add(1);
+              let next_total_bytes = ctx.running_total_bytes.saturating_add(entry_bytes);
+              if v.len() >= ctx.max_keys_per_store || next_store_bytes > ctx.max_bytes_per_store || next_total_keys > ctx.max_total_keys || next_total_bytes > ctx.max_total_bytes {
                 // Transition to NonCanonical so later duplicate or zero-TTL entries in this or
                 // subsequent store blocks can deduplicate/cancel before exact quota enforcement.
-                *self.all_canonical = false;
+                ctx.all_canonical = false;
                 let mut nc: Vec<RawSnapshotEntry<'de>> = v.drain(..).map(|(k, b, e)| (k, b, None, e)).collect();
                 nc.push((key, val, ttl_ms, exp));
                 out = StagedEntries::NonCanonical(nc);
               } else {
                 store_bytes = next_store_bytes;
-                *self.running_total_keys = next_total_keys;
-                *self.running_total_bytes = next_total_bytes;
+                ctx.running_total_keys = next_total_keys;
+                ctx.running_total_bytes = next_total_bytes;
                 v.push((key, val, exp));
               }
             }
             StagedEntries::NonCanonical(v) => {
-              let hard_cap = self.max_possible_entries.min(self.max_total_keys.saturating_mul(4).max(1024));
+              let hard_cap = ctx.max_possible_entries.min(ctx.max_total_keys.saturating_mul(4).max(1024));
               if v.len() >= hard_cap {
-                *self.err_slot = Some(format!("kv global key limit exceeded (max {} total keys)", self.max_total_keys));
+                ctx.err_slot = Some(format!("kv global key limit exceeded (max {} total keys)", ctx.max_total_keys));
                 return Err(DeError::custom("kv snapshot entries exceed hard decode bound"));
               }
               v.push((key, val, ttl_ms, exp));
@@ -534,28 +527,18 @@ impl KvStore {
         Ok(out)
       }
     }
-    struct StorePairSeed<'s, 'de, 'n> {
-      inner: &'s KvInner,
-      now: &'n mut Option<Instant>,
-      max_keys_per_store: usize,
-      max_bytes_per_store: usize,
-      max_total_keys: usize,
-      max_total_bytes: usize,
-      max_possible_entries: usize,
-      running_total_keys: &'n mut usize,
-      running_total_bytes: &'n mut usize,
-      all_canonical: &'n mut bool,
-      prev_store: &'n mut Option<&'de str>,
-      err_slot: &'n mut Option<String>,
+    struct StorePairSeed<'c, 's, 'de, 'n> {
+      ctx: &'c mut SnapshotDecodeCtx<'s, 'n>,
+      prev_store: &'c mut Option<&'de str>,
     }
     type RawStoreEntries<'a> = (&'a str, StagedEntries<'a>);
-    impl<'de> DeserializeSeed<'de> for StorePairSeed<'_, 'de, '_> {
+    impl<'de> DeserializeSeed<'de> for StorePairSeed<'_, '_, 'de, '_> {
       type Value = RawStoreEntries<'de>;
       fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_tuple(2, self)
       }
     }
-    impl<'de> Visitor<'de> for StorePairSeed<'_, 'de, '_> {
+    impl<'de> Visitor<'de> for StorePairSeed<'_, '_, 'de, '_> {
       type Value = RawStoreEntries<'de>;
       fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("kv snapshot store tuple")
@@ -563,84 +546,46 @@ impl KvStore {
       fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let name: &'de str = seq.next_element()?.ok_or_else(|| DeError::invalid_length(0, &self))?;
         if name.len() > MAX_SNAPSHOT_STORE_NAME_BYTES {
-          *self.err_slot = Some(format!("kv snapshot store name length ({}) exceeds allowed limit", name.len()));
+          self.ctx.err_slot = Some(format!("kv snapshot store name length ({}) exceeds allowed limit", name.len()));
           return Err(DeError::custom("kv snapshot store name length exceeds limit"));
         }
         if self.prev_store.is_some_and(|p| p >= name) {
-          *self.all_canonical = false;
+          self.ctx.all_canonical = false;
         }
         *self.prev_store = Some(name);
-        let entries = seq
-          .next_element_seed(EntriesSeed {
-            inner: self.inner,
-            now: self.now,
-            max_keys_per_store: self.max_keys_per_store,
-            max_bytes_per_store: self.max_bytes_per_store,
-            max_total_keys: self.max_total_keys,
-            max_total_bytes: self.max_total_bytes,
-            max_possible_entries: self.max_possible_entries,
-            running_total_keys: self.running_total_keys,
-            running_total_bytes: self.running_total_bytes,
-            all_canonical: self.all_canonical,
-            err_slot: self.err_slot,
-          })?
-          .ok_or_else(|| DeError::invalid_length(1, &self))?;
+        let entries = seq.next_element_seed(EntriesSeed(self.ctx))?.ok_or_else(|| DeError::invalid_length(1, &self))?;
         if entries.is_empty() {
-          *self.all_canonical = false;
+          self.ctx.all_canonical = false;
         }
         Ok((name, entries))
       }
     }
-    struct StoresSeed<'s, 'n> {
-      inner: &'s KvInner,
-      now: &'n mut Option<Instant>,
-      max_stores: usize,
-      max_keys_per_store: usize,
-      max_bytes_per_store: usize,
-      max_total_keys: usize,
-      max_total_bytes: usize,
-      max_possible_entries: usize,
-      all_canonical: &'n mut bool,
-      err_slot: &'n mut Option<String>,
-    }
-    impl<'de> DeserializeSeed<'de> for StoresSeed<'_, '_> {
+    struct StoresSeed<'c, 's, 'n>(&'c mut SnapshotDecodeCtx<'s, 'n>);
+    impl<'de> DeserializeSeed<'de> for StoresSeed<'_, '_, '_> {
       type Value = Vec<RawStoreEntries<'de>>;
       fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_seq(self)
       }
     }
-    impl<'de> Visitor<'de> for StoresSeed<'_, '_> {
+    impl<'de> Visitor<'de> for StoresSeed<'_, '_, '_> {
       type Value = Vec<RawStoreEntries<'de>>;
       fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("sequence of kv snapshot stores")
       }
       fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let ctx = self.0;
         if let Some(hint) = seq.size_hint()
-          && hint > self.max_stores
+          && hint > ctx.max_stores
         {
-          *self.err_slot = Some(format!("kv snapshot store count ({hint}) exceeds allowed limit"));
+          ctx.err_slot = Some(format!("kv snapshot store count ({hint}) exceeds allowed limit"));
           return Err(DeError::custom("kv snapshot store count exceeds limit"));
         }
-        let cap = seq.size_hint().unwrap_or(0).min(self.max_stores).min(256);
+        let cap = seq.size_hint().unwrap_or(0).min(ctx.max_stores).min(256);
         let mut stores = Vec::with_capacity(cap);
-        let (mut running_total_keys, mut running_total_bytes) = (0usize, 0usize);
         let mut prev_store: Option<&'de str> = None;
-        while let Some(pair) = seq.next_element_seed(StorePairSeed {
-          inner: self.inner,
-          now: self.now,
-          max_keys_per_store: self.max_keys_per_store,
-          max_bytes_per_store: self.max_bytes_per_store,
-          max_total_keys: self.max_total_keys,
-          max_total_bytes: self.max_total_bytes,
-          max_possible_entries: self.max_possible_entries,
-          running_total_keys: &mut running_total_keys,
-          running_total_bytes: &mut running_total_bytes,
-          all_canonical: self.all_canonical,
-          prev_store: &mut prev_store,
-          err_slot: self.err_slot,
-        })? {
-          if stores.len() >= self.max_stores {
-            *self.err_slot = Some(format!("kv snapshot store count ({}) exceeds allowed limit", stores.len() + 1));
+        while let Some(pair) = seq.next_element_seed(StorePairSeed { ctx, prev_store: &mut prev_store })? {
+          if stores.len() >= ctx.max_stores {
+            ctx.err_slot = Some(format!("kv snapshot store count ({}) exceeds allowed limit", stores.len() + 1));
             return Err(DeError::custom("kv snapshot store count exceeds limit"));
           }
           stores.push(pair);
@@ -648,10 +593,7 @@ impl KvStore {
         Ok(stores)
       }
     }
-    let mut all_canonical = true;
-    let mut err_slot: Option<String> = None;
-    let mut de = postcard::Deserializer::from_bytes(rest);
-    let raw_stores = StoresSeed {
+    let mut ctx = SnapshotDecodeCtx {
       inner: &self.inner,
       now,
       max_stores,
@@ -660,12 +602,14 @@ impl KvStore {
       max_total_keys,
       max_total_bytes,
       max_possible_entries,
-      all_canonical: &mut all_canonical,
-      err_slot: &mut err_slot,
-    }
-    .deserialize(&mut de)
-    .map_err(|e| {
-      if let Some(msg) = err_slot.take() {
+      running_total_keys: 0,
+      running_total_bytes: 0,
+      all_canonical: true,
+      err_slot: None,
+    };
+    let mut de = postcard::Deserializer::from_bytes(rest);
+    let raw_stores = StoresSeed(&mut ctx).deserialize(&mut de).map_err(|e| {
+      if let Some(msg) = ctx.err_slot.take() {
         msg
       } else if e == postcard::Error::DeserializeUnexpectedEnd {
         "failed to decode kv snapshot: declared length exceeds allowed limit (unexpected end)".to_owned()
@@ -677,7 +621,7 @@ impl KvStore {
     if !rem.is_empty() {
       return Err(format!("kv snapshot contains {} trailing byte(s)", rem.len()));
     }
-    if all_canonical {
+    if ctx.all_canonical {
       Ok(
         raw_stores
           .into_iter()
@@ -690,15 +634,18 @@ impl KvStore {
     } else {
       let mut map = std::collections::BTreeMap::<_, FxHashMap<_, _>>::new();
       for (name, raw) in raw_stores {
+        let len_hint = match &raw {
+          StagedEntries::Canonical(v) => v.len(),
+          StagedEntries::NonCanonical(v) => v.len(),
+        };
+        let bm = map.entry(name).or_insert_with(|| FxHashMap::with_capacity_and_hasher(len_hint.min(max_keys_per_store), Default::default()));
         match raw {
           StagedEntries::Canonical(v) => {
-            let bm = map.entry(name).or_insert_with(|| FxHashMap::with_capacity_and_hasher(v.len().min(max_keys_per_store), Default::default()));
             for (k, b, exp) in v {
               bm.insert(k, (b, exp));
             }
           }
           StagedEntries::NonCanonical(v) => {
-            let bm = map.entry(name).or_insert_with(|| FxHashMap::with_capacity_and_hasher(v.len().min(max_keys_per_store), Default::default()));
             for (k, b, ttl, exp) in v {
               if ttl == Some(0) {
                 bm.remove(k);
