@@ -62,10 +62,14 @@ impl CompiledSchema {
     let (slice, bytes) = (entries.as_slice(), self.strings.as_bytes());
     if slice.len() == fields.len() {
       consume_steps(steps, slice.len())?;
-      for ((k, v), &cf) in slice.iter().zip(fields) {
+      let mut it = slice.iter().zip(fields);
+      while let Some(((k, v), &cf)) = it.next() {
         if !eq_span(bytes, cf.0, k.as_bytes()) {
-          *steps += slice.len();
-          return self.eval_object_slow::<SILENT, ()>(obj, val, entries, d, steps);
+          let prefix = fields.len() - 1 - it.len();
+          if prefix == 0 {
+            *steps += slice.len();
+          }
+          return self.eval_object_slow::<SILENT, ()>(obj, val, d, steps, prefix);
         }
         if !self.validate_leaf(cf.1, v) {
           self.eval_node::<SILENT, ()>(cf.1, v, d + 1, steps).map_err(|e| err_key::<SILENT>(e, k))?;
@@ -73,18 +77,29 @@ impl CompiledSchema {
       }
       return Ok(());
     }
-    self.eval_object_slow::<SILENT, ()>(obj, val, entries, d, steps)
+    self.eval_object_slow::<SILENT, ()>(obj, val, d, steps, 0)
   }
   #[inline(never)]
-  fn eval_object_slow<const SILENT: bool, M: EvalMode>(&self, obj: &CompiledObject, val: &ConfigValue, entries: &ConfigObject, d: usize, steps: &mut usize) -> Result<M, EvalErr> {
+  fn eval_object_slow<const SILENT: bool, M: EvalMode>(&self, obj: &CompiledObject, val: &ConfigValue, d: usize, steps: &mut usize, prefix: usize) -> Result<M, EvalErr> {
+    let Some(entries) = val.as_object_ref() else { return Ok(M::default()) };
     let (fields, slice, bytes) = (self.field_slice(obj.fields), entries.as_slice(), self.strings.as_bytes());
     let (mw, lookup) = (fields.len().div_ceil(64).max(1), (obj.lookup != NO_IDX).then(|| &self.obj_lookups[obj.lookup as usize]));
-    check_len::<SILENT>(entries.len(), if M::RESOLVE { 0 } else { obj.min_props }, obj.max_props, "properties")?;
-    consume_steps(steps, slice.len())?;
-    let (mut s1, mut large) = ([0u64; 1], Vec::new());
-    let seen = if mw == 1 { &mut s1[..] } else { (large.resize(mw, 0), &mut large[..]).1 };
-    let (mut first_unknown, mut out, target_cap, mut cursor, child_depth) = (None::<&str>, None::<Vec<(String, ConfigValue)>>, entries.len().max(fields.len()), 0usize, d + 1);
-    for (i, (k, v)) in slice.iter().enumerate() {
+    if prefix == 0 {
+      check_len::<SILENT>(entries.len(), if M::RESOLVE { 0 } else { obj.min_props }, obj.max_props, "properties")?;
+      consume_steps(steps, slice.len())?;
+    }
+    let (mut stack, mut large) = ([0u64; 4], Vec::new());
+    let seen = if mw <= 4 { &mut stack[..mw] } else { (large.resize(mw, 0), &mut large[..]).1 };
+    if prefix > 0 {
+      let full = prefix >> 6;
+      seen[..full].fill(u64::MAX);
+      let rem = prefix & 63;
+      if rem != 0 {
+        seen[full] = (1u64 << rem) - 1;
+      }
+    }
+    let (mut first_unknown, mut out, target_cap, mut cursor, child_depth) = (None::<&str>, None::<Vec<(String, ConfigValue)>>, entries.len().max(fields.len()), prefix, d + 1);
+    for (off, (k, v)) in slice[prefix..].iter().enumerate() {
       let node_id = if let Some(idx) = if cursor < fields.len() && eq_span(bytes, fields[cursor].0, k.as_bytes()) { Some(cursor) } else { find_span(lookup, bytes, fields, |cf| cf.0, k) } {
         (cursor = if idx < cursor { usize::MAX } else { idx + 1 }, seen[idx >> 6] |= 1u64 << (idx & 63), fields[idx].1).2
       } else if obj.addl >= ADDL_OPEN {
@@ -96,7 +111,7 @@ impl CompiledSchema {
       if !M::RESOLVE || !self.has_defaults[node_id as usize] {
         self.eval_val::<SILENT>(node_id, v, child_depth, steps).map_err(|e| err_key::<SILENT>(e, k))?;
       } else if let Some(u) = self.eval_node::<SILENT, Option<ConfigValue>>(node_id, v, child_depth, steps).map_err(|e| err_key::<SILENT>(e, k))? {
-        cow_vec(&mut out, slice, target_cap)[i].1 = u;
+        cow_vec(&mut out, slice, target_cap)[prefix + off].1 = u;
       }
     }
     let (req_m, def_m) = (&self.bitmasks[obj.masks as usize..obj.masks as usize + mw], &self.bitmasks[obj.masks as usize + mw..obj.masks as usize + mw * 2]);
@@ -147,8 +162,8 @@ impl CompiledSchema {
       }
     }
     if M::RESOLVE {
-      if dep_mutated && let Some(resolved @ ConfigValue::Object(resolved_entries)) = cur.as_ref() {
-        self.eval_object_slow::<SILENT, ()>(obj, resolved, resolved_entries, d, steps)?;
+      if dep_mutated && let Some(resolved @ ConfigValue::Object(_)) = cur.as_ref() {
+        self.eval_object_slow::<SILENT, ()>(obj, resolved, d, steps, 0)?;
       } else {
         if obj.dep_reqs.0 != obj.dep_reqs.1 && obj.dep_schemas.0 != obj.dep_schemas.1 {
           seen.iter_mut().zip(def_m).for_each(|(s, &dm)| *s |= dm);
@@ -192,14 +207,14 @@ impl CompiledSchema {
   #[inline(never)]
   fn check_str_rule_fast(&self, ri: u32, s: &str) -> bool {
     let rule = &self.str_rules[ri as usize];
-    rule.format.is_none()
-      && rule.min_len <= 1
+    rule.min_len <= 1
       && s.len() >= rule.min_len
       && s.len() <= rule.max_len
       && rule.starts_with.is_none_or(|sp| s.starts_with(self.str_at(sp)))
       && rule.ends_with.is_none_or(|sp| s.ends_with(self.str_at(sp)))
       && rule.contains.is_none_or(|sp| s.contains(self.str_at(sp)))
       && rule.one_of.as_ref().is_none_or(|set| self.find_in_str_set(set, s).is_some())
+      && rule.format.is_none_or(|fmt| check_format(fmt, s))
   }
   #[cold]
   #[inline(never)]
@@ -481,7 +496,7 @@ impl CompiledSchema {
           if !M::RESOLVE && Self::obj_fast_ok(obj, d) {
             self.eval_object_fast::<SILENT>(obj, self.field_slice(obj.fields), val, entries, d, steps).map(|()| M::default())
           } else {
-            self.eval_object_slow::<SILENT, M>(obj, val, entries, d, steps)
+            self.eval_object_slow::<SILENT, M>(obj, val, d, steps, 0)
           }
         }
         (CompiledNode::Optional(inner) | CompiledNode::Ref(inner), _) => {

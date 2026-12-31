@@ -1,27 +1,96 @@
 use crate::schema::StringFormat;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+const F_ALPHA: u8 = 1 << 0;
+const F_DIGIT: u8 = 1 << 1;
+const F_ALNUM: u8 = F_ALPHA | F_DIGIT;
+const F_HEX: u8 = 1 << 2;
+const F_HOST: u8 = 1 << 3;
+const F_SCHEME: u8 = 1 << 4;
+const F_EMAIL: u8 = 1 << 5;
+const F_URI: u8 = 1 << 6;
+const F_URI_DELIM: u8 = 1 << 7;
+
+const LUT: [u8; 256] = {
+  let mut t = [0u8; 256];
+  let mut i = 0usize;
+  while i < 128 {
+    let c = i as u8;
+    let mut f = 0u8;
+    if c.is_ascii_alphabetic() {
+      f |= F_ALPHA | F_HOST | F_SCHEME | F_EMAIL | F_URI;
+    }
+    if c.is_ascii_digit() {
+      f |= F_DIGIT | F_HEX | F_HOST | F_SCHEME | F_EMAIL | F_URI;
+    }
+    if matches!(c, b'a'..=b'f' | b'A'..=b'F') {
+      f |= F_HEX;
+    }
+    if c == b'-' {
+      f |= F_HOST | F_SCHEME | F_EMAIL | F_URI;
+    }
+    if matches!(c, b'+' | b'.') {
+      f |= F_SCHEME | F_EMAIL | F_URI;
+    }
+    if matches!(c, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'/' | b'=' | b'?' | b'^' | b'_' | b'`' | b'{' | b'|' | b'}' | b'~') {
+      f |= F_EMAIL;
+    }
+    if matches!(c, b'_' | b'~' | b':' | b'/' | b'?' | b'#' | b'[' | b']' | b'@' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b',' | b';' | b'=') {
+      f |= F_URI;
+    }
+    if matches!(c, b':' | b'/' | b'?' | b'#') {
+      f |= F_URI_DELIM;
+    }
+    t[i] = f;
+    i += 1;
+  }
+  t
+};
+
 #[inline]
 pub(super) fn check_format(format: StringFormat, s: &str) -> bool {
   let b = s.as_bytes();
   match format {
-    StringFormat::Email => b.iter().position(|&c| c == b'@').is_some_and(|at| {
-      let (l, d) = (&b[..at], &b[at + 1..]);
-      let ok_l = (1..=64).contains(&l.len()) && l[0] != b'.' && l[l.len() - 1] != b'.' && !l.windows(2).any(|w| w == b"..");
-      ok_l && l.iter().all(|&c| c.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~.".contains(&c)) && d.contains(&b'.') && is_hostname(d)
-    }),
+    StringFormat::Email => is_email(b),
     StringFormat::Uri => b.iter().position(|&c| c == b':').is_some_and(|col| is_scheme(&b[..col]) && !b[col + 1..].is_empty() && is_uri_chars(&b[col + 1..])),
-    StringFormat::Uuid => b.len() == 36 && b.iter().enumerate().all(|(i, &c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }),
+    StringFormat::Uuid => is_uuid(b),
     StringFormat::DateTime => b.len() >= 20 && is_date_prefix(b) && matches!(b[10], b'T' | b't') && is_time(&b[11..]),
     StringFormat::Date => b.len() == 10 && is_date_prefix(b),
     StringFormat::Ipv4 => s.parse::<Ipv4Addr>().is_ok(),
     StringFormat::Ipv6 => s.parse::<Ipv6Addr>().is_ok(),
-    StringFormat::Hostname => is_hostname(b),
+    StringFormat::Hostname => is_hostname_impl(b, false),
     StringFormat::Time => is_time(b),
     StringFormat::Duration => is_duration(b),
     StringFormat::JsonPointer => is_json_pointer(b),
     StringFormat::UriReference => is_uri_reference(b),
   }
+}
+fn is_email(b: &[u8]) -> bool {
+  let Some(at) = b.iter().position(|&c| c == b'@') else { return false };
+  let (l, d) = (&b[..at], &b[at + 1..]);
+  if !(1..=64).contains(&l.len()) || l[0] == b'.' || l[l.len() - 1] == b'.' {
+    return false;
+  }
+  let mut prev_dot = false;
+  for &c in l {
+    if (LUT[c as usize] & F_EMAIL) == 0 || (c == b'.' && prev_dot) {
+      return false;
+    }
+    prev_dot = c == b'.';
+  }
+  is_hostname_impl(d, true)
+}
+fn is_uuid(b: &[u8]) -> bool {
+  if b.len() != 36 || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+    return false;
+  }
+  let mut acc = F_HEX;
+  for seg in [&b[0..8], &b[9..13], &b[14..18], &b[19..23], &b[24..36]] {
+    for &c in seg {
+      acc &= LUT[c as usize];
+    }
+  }
+  acc != 0
 }
 fn dec2(b: &[u8], i: usize) -> Option<u8> {
   let (x, y) = (*b.get(i)?, *b.get(i + 1)?);
@@ -88,43 +157,74 @@ fn is_duration(b: &[u8]) -> bool {
   has_date
 }
 fn is_json_pointer(b: &[u8]) -> bool {
-  if b.is_empty() {
-    return true;
-  }
-  if b[0] != b'/' {
+  let Some((&first, mut rest)) = b.split_first() else { return true };
+  if first != b'/' {
     return false;
   }
-  let mut i = 1;
-  while i < b.len() {
-    if b[i] == b'~' {
-      if !matches!(b.get(i + 1), Some(b'0' | b'1')) {
-        return false;
+  const TILDE: u64 = u64::from_ne_bytes([b'~'; 8]);
+  loop {
+    let (chunks, _) = rest.as_chunks::<8>();
+    let mut skip = 0;
+    for chunk in chunks {
+      let x = u64::from_ne_bytes(*chunk) ^ TILDE;
+      if (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0 {
+        break;
       }
-      i += 2;
-    } else {
+      skip += 8;
+    }
+    rest = &rest[skip..];
+    let Some(pos) = rest.iter().position(|&c| c == b'~') else { return true };
+    if !matches!(rest.get(pos + 1), Some(b'0' | b'1')) {
+      return false;
+    }
+    rest = &rest[pos + 2..];
+  }
+}
+fn is_scheme(b: &[u8]) -> bool {
+  !b.is_empty() && (LUT[b[0] as usize] & F_ALPHA) != 0 && b[1..].iter().all(|&c| (LUT[c as usize] & F_SCHEME) != 0)
+}
+fn is_uri_chars(b: &[u8]) -> bool {
+  let mut i = 0;
+  while i < b.len() {
+    let c = b[i];
+    if (LUT[c as usize] & F_URI) != 0 {
       i += 1;
+    } else if c == b'%' && i + 2 < b.len() && (LUT[b[i + 1] as usize] & F_HEX) != 0 && (LUT[b[i + 2] as usize] & F_HEX) != 0 {
+      i += 3;
+    } else {
+      return false;
     }
   }
   true
 }
-fn is_scheme(b: &[u8]) -> bool {
-  !b.is_empty() && b[0].is_ascii_alphabetic() && b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
-}
-fn is_uri_chars(b: &[u8]) -> bool {
-  b.iter().enumerate().all(|(i, &c)| {
-    if c == b'%' { b.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && b.get(i + 2).is_some_and(u8::is_ascii_hexdigit) } else { c.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=".contains(&c) }
-  })
-}
 fn is_uri_reference(b: &[u8]) -> bool {
-  if let Some(i) = b.iter().position(|&c| matches!(c, b':' | b'/' | b'?' | b'#'))
+  if let Some(i) = b.iter().position(|&c| (LUT[c as usize] & F_URI_DELIM) != 0)
     && b[i] == b':'
-    && !is_scheme(&b[..i])
   {
-    return false;
+    return is_scheme(&b[..i]) && is_uri_chars(&b[i + 1..]);
   }
   is_uri_chars(b)
 }
-fn is_hostname(b: &[u8]) -> bool {
-  let label = |l: &[u8]| (1..=63).contains(&l.len()) && l[0].is_ascii_alphanumeric() && l[l.len() - 1].is_ascii_alphanumeric() && l.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-');
-  (1..=253).contains(&b.len()) && b.split(|&c| c == b'.').all(label)
+fn is_hostname_impl(b: &[u8], require_dot: bool) -> bool {
+  if !(1..=253).contains(&b.len()) {
+    return false;
+  }
+  let (mut label_len, mut prev, mut has_dot) = (0usize, 0u8, false);
+  for &c in b {
+    if c == b'.' {
+      if label_len == 0 || label_len > 63 || (LUT[prev as usize] & F_ALNUM) == 0 {
+        return false;
+      }
+      label_len = 0;
+      has_dot = true;
+    } else {
+      let req = if label_len == 0 { F_ALNUM } else { F_HOST };
+      if (LUT[c as usize] & req) == 0 {
+        return false;
+      }
+      label_len += 1;
+      prev = c;
+    }
+  }
+  label_len > 0 && label_len <= 63 && (LUT[prev as usize] & F_ALNUM) != 0 && (!require_dot || has_dot)
 }

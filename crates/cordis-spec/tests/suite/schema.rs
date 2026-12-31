@@ -3605,3 +3605,150 @@ fn dependent_schemas_resolve_revalidates_outer_and_peer_constraints() {
   assert!(u.validate(&res_u).is_ok());
   assert_compiled_parity(&u, &[cfg_val!({ "a" => 1 }), res_u]);
 }
+
+#[test]
+fn format_lut_boundaries_swar_json_pointer_and_fast_rule_parity() {
+  // Email: all RFC special local chars, fused `..`, length boundaries (64 vs 65), dot requirement, non-ASCII
+  let email = SchemaType::string_format(StringFormat::Email);
+  let valid_emails = ["a@b.c", "a!#$%&'*+-/=?^_`{|}~.z@example.com", &format!("{}@example.com", "a".repeat(64)), "user.name+tag@sub-1.example-2.io"];
+  let invalid_emails = [
+    "",
+    "@example.com",
+    ".a@example.com",
+    "a.@example.com",
+    "a..b@example.com",
+    "a...b@example.com",
+    &format!("{}@example.com", "a".repeat(65)),
+    "a@localhost",
+    "a@-bad.com",
+    "a@bad-.com",
+    "a@b..c",
+    "a@b.c.",
+    "a b@example.com",
+    "a\u{0080}@example.com",
+    "é@example.com",
+  ];
+  for s in valid_emails {
+    assert!(email.validate(&cfg_val!(s)).is_ok(), "expected valid email: {s}");
+    assert_compiled_parity(&email, &[cfg_val!(s)]);
+  }
+  for s in invalid_emails {
+    assert_err_contains(email.validate(&cfg_val!(s)), "does not match format \"email\"");
+    assert_compiled_parity(&email, &[cfg_val!(s)]);
+  }
+
+  // Hostname: 63/64 label len, 253/254 total len, hyphen placement, single-label allowed
+  let host = SchemaType::string_format(StringFormat::Hostname);
+  let l63 = "a".repeat(63);
+  let l64 = "a".repeat(64);
+  let h253 = format!("{l63}.{l63}.{l63}.{}", "a".repeat(61));
+  let h254 = format!("{h253}a");
+  assert_eq!(h253.len(), 253);
+  assert_eq!(h254.len(), 254);
+  for s in ["localhost", "a-1.b-2.example", &l63, &h253] {
+    assert!(host.validate(&cfg_val!(s)).is_ok(), "expected valid hostname: {s}");
+  }
+  for s in ["", ".", "-a", "a-", "a.-b", "a-.b", "a..b", "a.b.", &l64, &h254, "a_b.com", "a\u{00e9}.com"] {
+    assert_err_contains(host.validate(&cfg_val!(s)), "does not match format \"hostname\"");
+  }
+
+  // URI & URI-Reference: RFC chars, %XX hex boundaries, scheme validation
+  let uri = SchemaType::string_format(StringFormat::Uri);
+  let uri_ref = SchemaType::string_format(StringFormat::UriReference);
+  for s in ["https://example.com/a-b._~:/?#[]@!$&'()*+,;=%00%af%AF", "custom+1.2-3:path"] {
+    assert!(uri.validate(&cfg_val!(s)).is_ok(), "expected valid uri: {s}");
+    assert!(uri_ref.validate(&cfg_val!(s)).is_ok(), "expected valid uri-ref: {s}");
+  }
+  for s in ["http:", "1bad:foo", "http://bad space", "http://a%2", "http://a%", "http://a%zz", "http://a\u{0080}"] {
+    assert_err_contains(uri.validate(&cfg_val!(s)), "does not match format \"uri\"");
+  }
+  for s in ["", "/relative/path?x=1&y=%20#frag", "http:", "a/b:c"] {
+    assert!(uri_ref.validate(&cfg_val!(s)).is_ok(), "expected valid uri-ref: {s}");
+  }
+  for s in ["1bad:foo", "a b", "/bad%2", "/bad%zz", "/bad\u{00ff}"] {
+    assert_err_contains(uri_ref.validate(&cfg_val!(s)), "does not match format \"uri-reference\"");
+  }
+
+  // JsonPointer: 8-byte SWAR chunk boundaries (offsets 0..24) + escapes + invalid escapes
+  let jp = SchemaType::string_format(StringFormat::JsonPointer);
+  for pad in 0..20usize {
+    let clean = format!("/{}", "a".repeat(pad));
+    let esc0 = format!("/{}~0/{}~1end", "b".repeat(pad), "c".repeat(pad));
+    let bad_esc = format!("/{}~2tail", "d".repeat(pad));
+    let bad_end = format!("/{}~", "e".repeat(pad));
+    assert!(jp.validate(&cfg_val!(clean.as_str())).is_ok(), "clean pad={pad}");
+    assert!(jp.validate(&cfg_val!(esc0.as_str())).is_ok(), "esc pad={pad}");
+    assert_err_contains(jp.validate(&cfg_val!(bad_esc.as_str())), "does not match format \"json-pointer\"");
+    assert_err_contains(jp.validate(&cfg_val!(bad_end.as_str())), "does not match format \"json-pointer\"");
+  }
+  assert!(jp.validate(&cfg_val!("")).is_ok());
+  assert_err_contains(jp.validate(&cfg_val!("no-leading-slash")), "does not match format \"json-pointer\"");
+
+  // UUID: segment boundary non-hex and dash checks
+  let uuid = SchemaType::string_format(StringFormat::Uuid);
+  let base_uuid = "550e8400-e29b-41d4-a716-446655440000";
+  assert!(uuid.validate(&cfg_val!(base_uuid)).is_ok());
+  assert!(uuid.validate(&cfg_val!("550E8400-E29B-41D4-A716-446655440000")).is_ok());
+  for pos in [0, 7, 9, 12, 14, 17, 19, 22, 24, 35] {
+    let mut bytes = base_uuid.as_bytes().to_vec();
+    bytes[pos] = b'g';
+    let s = String::from_utf8(bytes).unwrap();
+    assert_err_contains(uuid.validate(&cfg_val!(s.as_str())), "does not match format \"uuid\"");
+  }
+  for pos in [8, 13, 18, 23] {
+    let mut bytes = base_uuid.as_bytes().to_vec();
+    bytes[pos] = b'0';
+    let s = String::from_utf8(bytes).unwrap();
+    assert_err_contains(uuid.validate(&cfg_val!(s.as_str())), "does not match format \"uuid\"");
+  }
+
+  // Combined StringRule (format + min_len + affixes) parity
+  let combo = SchemaType::string_format(StringFormat::Email).min_len(6).starts_with("a").ends_with(".com");
+  assert_compiled_parity(&combo, &[cfg_val!("a@b.com"), cfg_val!("a@b.c"), cfg_val!("b@a.com"), cfg_val!("a..b@c.com")]);
+  assert!(combo.validate(&cfg_val!("a@b.com")).is_ok());
+  assert_err_contains(combo.validate(&cfg_val!("a@b.c")), "shorter than 6");
+}
+
+#[test]
+fn eval_object_fast_prefix_resume_word_boundaries_errors_and_budgets() {
+  for n in [16usize, 64, 96, 256] {
+    let schema = (0..n).fold(SchemaType::object(), |b, i| b.required_field(&format!("f{i:03}"), s_ir(Some(0), Some(1000)))).build();
+    let compiled = schema.compile();
+    let entries: Vec<(String, ConfigValue)> = (0..n).map(|i| (format!("f{i:03}"), cfg_val!(i as i64))).collect();
+
+    // 1. Tail swap (prefix = n - 2) and word-boundary swap (prefix = 64 when n > 64)
+    for swap_at in [0usize, n / 2, n - 2].into_iter().chain((n > 65).then_some(64)) {
+      let mut e = entries.clone();
+      e.swap(swap_at, swap_at + 1);
+      let v = ConfigValue::object(e);
+      assert!(compiled.validate(&v).is_ok(), "n={n} swap_at={swap_at}");
+      assert_compiled_parity(&schema, &[v]);
+    }
+
+    // 2. Prefix error (j < prefix) vs post-prefix error (j >= prefix)
+    let mut pre_err = entries.clone();
+    pre_err.swap(n - 2, n - 1);
+    pre_err[1].1 = cfg_val!(-5);
+    assert_err_path_contains(compiled.validate(&ConfigValue::object(pre_err)), "$.f001", "below the minimum 0");
+
+    let mut post_err = entries.clone();
+    post_err.swap(n - 2, n - 1);
+    post_err[n - 1].1 = cfg_val!(9999);
+    assert_err_path_contains(compiled.validate(&ConfigValue::object(post_err)), &format!("$.f{:03}", n - 2), "above the maximum 1000");
+
+    // 3. Unknown key replacing a required key at prefix > 0 must report missing required field before unknown field
+    let mut unk = entries.clone();
+    unk[n - 2].0 = "unknown_extra".into();
+    let v_unk = ConfigValue::object(unk);
+    assert_err_path_contains(compiled.validate(&v_unk), "$", &format!("missing required field \"f{:03}\"", n - 2));
+    assert_compiled_parity(&schema, &[v_unk]);
+  }
+
+  // 4. Optional field replaced by unknown field at prefix > 0 reports unknown field
+  let opt_schema = (0..16).fold(SchemaType::object(), |b, i| if i == 14 { b.optional_field(&format!("f{i:03}"), s_int()) } else { b.required_field(&format!("f{i:03}"), s_int()) }).build();
+  let mut opt_entries: Vec<(String, ConfigValue)> = (0..16).map(|i| (format!("f{i:03}"), cfg_val!(i as i64))).collect();
+  opt_entries[14].0 = "bogus".into();
+  let opt_v = ConfigValue::object(opt_entries);
+  assert_err_path_contains(opt_schema.compile().validate(&opt_v), "$", "unknown field \"bogus\"");
+  assert_compiled_parity(&opt_schema, &[opt_v]);
+}
