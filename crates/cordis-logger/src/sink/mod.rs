@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU8};
@@ -12,7 +11,7 @@ use crate::format::{EncodeScratch, encode_record_into};
 use crate::format::{FormatOptions, OutputFormat, TimestampFormat};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::format::{format_ymd, with_encoded_record};
-use crate::level::{LogLevelFilter, LoggerLevel, LoggerType, lookup_prefix_with_default};
+use crate::level::{LogLevelFilter, LoggerLevel, LoggerType};
 use crate::message::Message;
 use cordis_core::lock::lock;
 use serde::{Deserialize, Serialize};
@@ -85,7 +84,7 @@ impl fmt::Display for RotationPolicy {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExporterConfig {
-  pub levels: Option<HashMap<String, u8>>,
+  pub levels: Option<LogLevelFilter>,
   pub format: OutputFormat,
   pub timestamps: bool,
   pub timestamp_format: TimestampFormat,
@@ -178,12 +177,11 @@ impl ExporterConfig {
     Self::default()
   }
   pub fn with_default_level(mut self, level: u8) -> Self {
-    self.levels.get_or_insert_default().insert("default".into(), level);
+    self.levels.get_or_insert_default().set_default_level(Some(level));
     self
   }
   pub fn set_level_filter(&mut self, filter: &LogLevelFilter) {
-    let map: HashMap<String, u8> = filter.default_level().map(|d| ("default".into(), d)).into_iter().chain(filter.targets().map(|(t, l)| (t.to_owned(), l))).collect();
-    self.levels = (!map.is_empty()).then_some(map);
+    self.levels = (!filter.is_empty()).then(|| filter.clone());
   }
   builder_setters!(
     with_format(format: OutputFormat),
@@ -202,7 +200,7 @@ impl ExporterConfig {
   );
   #[inline]
   pub fn effective_level(&self, name: &str, fallback: Option<u8>) -> u8 {
-    self.levels.as_ref().filter(|m| !m.is_empty()).and_then(|m| lookup_prefix_with_default(m, name)).or(fallback).unwrap_or(LoggerLevel::Info.as_u8())
+    self.levels.as_ref().and_then(|f| f.effective_level(name)).or(fallback).unwrap_or(LoggerLevel::Info.as_u8())
   }
 }
 pub trait Exporter: Send + Sync {

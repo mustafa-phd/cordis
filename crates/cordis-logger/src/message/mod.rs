@@ -313,13 +313,10 @@ pub struct Bindings {
   span: Option<SpanFieldsArc>,
   parent: Option<Arc<FlatBindings>>,
   overlay: Vec<(String, LogValue)>,
-  pub(crate) span_names: Option<Arc<[Arc<str>]>>,
-  pub(crate) thread_id: Option<u64>,
-  pub(crate) thread_name: Option<Arc<str>>,
 }
 impl Bindings {
   fn from_flat(flat: Vec<(String, LogValue)>) -> Self {
-    if flat.is_empty() { Self::default() } else { Self { span: None, parent: Some(Arc::new(FlatBindings::new(flat))), overlay: Vec::new(), span_names: None, thread_id: None, thread_name: None } }
+    if flat.is_empty() { Self::default() } else { Self { span: None, parent: Some(Arc::new(FlatBindings::new(flat))), overlay: Vec::new() } }
   }
   pub fn from_parent(parent: Arc<BTreeMap<String, LogValue>>) -> Self {
     Self::from_flat(parent.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
@@ -332,13 +329,7 @@ impl Bindings {
   pub(crate) fn clear_keep_capacity(&mut self) {
     self.span.take_if(|f| f.exceeds_pool_limits());
     self.parent.take_if(|f| f.entries.len() > MAX_TLS_POOL_BINDING_ENTRIES || f.approx_bytes > MAX_TLS_POOL_BINDING_BYTES);
-    if self.overlay.capacity() > MAX_TLS_POOL_BINDING_ENTRIES {
-      self.overlay = Vec::new()
-    } else {
-      self.overlay.clear()
-    }
-    self.thread_id = None;
-    self.thread_name = None;
+    if self.overlay.capacity() > MAX_TLS_POOL_BINDING_ENTRIES { self.overlay = Vec::new() } else { self.overlay.clear() }
   }
   pub(crate) fn fill_flat_overlay<K: Into<String>>(&mut self, span: Option<&SpanFieldsArc>, parent: Option<&Arc<FlatBindings>>, extra: impl IntoIterator<Item = (K, LogValue)>) {
     self.overlay.clear();
@@ -463,7 +454,7 @@ impl Serialize for Bindings {
     map.end()
   }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Message {
   pub sn: u64,
   pub ts: u64,
@@ -477,31 +468,12 @@ pub struct Message {
   pub parent_span_id: Option<[u8; 8]>,
   pub trace_flags: u8,
   pub span_name: Option<Arc<str>>,
+  pub span_names: Option<Arc<[Arc<str>]>>,
   pub tracestate: Option<Arc<TraceState>>,
   pub file: Option<Cow<'static, str>>,
   pub line: Option<u32>,
-}
-impl PartialEq for Message {
-  fn eq(&self, other: &Self) -> bool {
-    self.sn == other.sn
-      && self.ts == other.ts
-      && self.name == other.name
-      && self.kind == other.kind
-      && self.level == other.level
-      && self.args == other.args
-      && self.bindings == other.bindings
-      && self.trace_id == other.trace_id
-      && self.span_id == other.span_id
-      && self.parent_span_id == other.parent_span_id
-      && self.trace_flags == other.trace_flags
-      && self.span_name == other.span_name
-      && self.tracestate == other.tracestate
-      && self.bindings.span_names == other.bindings.span_names
-      && self.bindings.thread_id == other.bindings.thread_id
-      && self.bindings.thread_name == other.bindings.thread_name
-      && self.file == other.file
-      && self.line == other.line
-  }
+  pub thread_id: Option<u64>,
+  pub thread_name: Option<Arc<str>>,
 }
 #[derive(Serialize)]
 struct MessageWire<N, A, B, SN, SNS, TS, F, TN> {
@@ -540,12 +512,12 @@ impl Serialize for Message {
       parent_span_id: self.parent_span_id,
       trace_flags: self.trace_flags,
       span_name: &self.span_name,
-      span_names: &self.bindings.span_names,
+      span_names: &self.span_names,
       tracestate: &self.tracestate,
       file: self.file.as_deref(),
       line: self.line,
-      thread_id: self.bindings.thread_id,
-      thread_name: self.bindings.thread_name.as_deref(),
+      thread_id: self.thread_id,
+      thread_name: self.thread_name.as_deref(),
     }
     .serialize(serializer)
   }
@@ -553,22 +525,22 @@ impl Serialize for Message {
 impl Message {
   #[inline]
   pub fn span_names(&self) -> &[Arc<str>] {
-    self.bindings.span_names.as_deref().filter(|ns| !ns.is_empty()).unwrap_or(self.span_name.as_slice())
+    self.span_names.as_deref().filter(|ns| !ns.is_empty()).unwrap_or(self.span_name.as_slice())
   }
   #[inline]
   pub const fn thread_id(&self) -> Option<u64> {
-    self.bindings.thread_id
+    self.thread_id
   }
   #[inline]
   pub fn thread_name(&self) -> Option<&str> {
-    self.bindings.thread_name.as_deref()
+    self.thread_name.as_deref()
   }
   pub fn with_thread_id(mut self, thread_id: Option<u64>) -> Self {
-    self.bindings.thread_id = thread_id;
+    self.thread_id = thread_id;
     self
   }
   pub fn with_thread_name(mut self, thread_name: Option<impl Into<Arc<str>>>) -> Self {
-    self.bindings.thread_name = thread_name.map(Into::into);
+    self.thread_name = thread_name.map(Into::into);
     self
   }
   #[inline]
@@ -578,7 +550,7 @@ impl Message {
   }
   pub(crate) fn approx_bytes(&self) -> usize {
     let args_bytes = self.args.iter().fold(self.args.capacity().saturating_sub(self.args.len()).saturating_mul(LOG_VALUE_BASE_BYTES), |a, v| a.saturating_add(approx_log_value_bytes(v, 0)));
-    let span_names_bytes = self.bindings.span_names.as_deref().map_or(0, |ns| ns.len().saturating_mul(size_of::<Arc<str>>()).saturating_add(ns.iter().map(|s| s.len()).sum::<usize>()));
+    let span_names_bytes = self.span_names.as_deref().map_or(0, |ns| ns.len().saturating_mul(size_of::<Arc<str>>()).saturating_add(ns.iter().map(|s| s.len()).sum::<usize>()));
     let file_bytes = match &self.file {
       Some(Cow::Owned(s)) => s.capacity(),
       _ => 0,
@@ -588,7 +560,7 @@ impl Message {
       .saturating_add(self.span_name.as_deref().map_or(0, str::len))
       .saturating_add(self.tracestate.as_deref().map_or(0, TraceState::approx_bytes))
       .saturating_add(file_bytes)
-      .saturating_add(self.bindings.thread_name.as_deref().map_or(0, str::len))
+      .saturating_add(self.thread_name.as_deref().map_or(0, str::len))
       .saturating_add(span_names_bytes)
       .saturating_add(args_bytes)
       .saturating_add(self.bindings.approx_bytes())

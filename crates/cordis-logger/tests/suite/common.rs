@@ -104,7 +104,26 @@ pub(crate) fn new_test_service(buffer_capacity: usize, level: LoggerLevel) -> (L
 
 pub(crate) fn msg_full(sn: u64, ts: u64, name: &str, kind: LoggerType, args: Vec<LogValue>, bindings: Bindings) -> Message {
   let level = [LoggerLevel::Error, LoggerLevel::Warn, LoggerLevel::Info, LoggerLevel::Debug, LoggerLevel::Trace][kind as usize].as_u8();
-  Message { sn, ts, name: Arc::from(name), kind, level, args, bindings, trace_id: None, span_id: None, parent_span_id: None, trace_flags: 0, span_name: None, tracestate: None, file: None, line: None }
+  Message {
+    sn,
+    ts,
+    name: Arc::from(name),
+    kind,
+    level,
+    args,
+    bindings,
+    trace_id: None,
+    span_id: None,
+    parent_span_id: None,
+    trace_flags: 0,
+    span_name: None,
+    span_names: None,
+    tracestate: None,
+    file: None,
+    line: None,
+    thread_id: None,
+    thread_name: None,
+  }
 }
 
 pub(crate) fn make_msg(sn: u64, ts: u64, name: &str, kind: LoggerType, text: &str) -> Message {

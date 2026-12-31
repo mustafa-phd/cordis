@@ -143,9 +143,12 @@ fn message_streaming_budgets_and_amplification_rejection() {
     parent_span_id: Some([3u8; 8]),
     trace_flags: 1,
     span_name: Some(Arc::from("http:req")),
+    span_names: None,
     tracestate: None,
     file: None,
     line: None,
+    thread_id: None,
+    thread_name: None,
   };
   let pc = valid.to_postcard().unwrap();
   assert_eq!(Message::from_postcard(&pc).unwrap(), valid);
@@ -280,9 +283,12 @@ fn postcard_framed_record_roundtrip_and_exact_max_bytes_boundary() {
     parent_span_id: None,
     trace_flags: 0,
     span_name: None,
+    span_names: None,
     tracestate: None,
     file: None,
     line: None,
+    thread_id: None,
+    thread_name: None,
   };
   let opts = FormatOptions { format: OutputFormat::Postcard, ..FormatOptions::default() };
   let raw_payload = msg.to_postcard().unwrap();

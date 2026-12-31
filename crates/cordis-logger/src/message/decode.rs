@@ -278,10 +278,7 @@ struct MessageWireDe {
 }
 
 impl From<MessageWireDe> for Message {
-  fn from(mut w: MessageWireDe) -> Self {
-    w.bindings.0.span_names = w.span_names.map(|v| v.0.into_iter().map(|s| s.0).collect::<Vec<_>>().into());
-    w.bindings.0.thread_id = w.thread_id;
-    w.bindings.0.thread_name = w.thread_name.map(|s| s.0);
+  fn from(w: MessageWireDe) -> Self {
     Self {
       sn: w.sn,
       ts: w.ts,
@@ -295,9 +292,12 @@ impl From<MessageWireDe> for Message {
       parent_span_id: w.parent_span_id,
       trace_flags: w.trace_flags,
       span_name: w.span_name.map(|s| s.0),
+      span_names: w.span_names.map(|v| v.0.into_iter().map(|s| s.0).collect::<Vec<_>>().into()),
       tracestate: w.tracestate.filter(|ts| !ts.is_empty()).map(Arc::new),
       file: w.file.map(|s| Cow::Owned(s.0)),
       line: w.line,
+      thread_id: w.thread_id,
+      thread_name: w.thread_name.map(|s| s.0),
     }
   }
 }
