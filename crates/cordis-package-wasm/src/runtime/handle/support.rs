@@ -21,6 +21,8 @@ pub(in crate::runtime) enum PluginPre {
   CordisPlugin(bindings::PluginPre<WasmStoreState>),
   #[cfg(feature = "wasi-http")]
   WasiHttpProxy(wasi_http::WasiHttpProxyPre),
+  #[cfg(feature = "wasi-cloud")]
+  WasiMessagingHandler(super::super::wasi_cloud_messaging::WasiMessagingHandlerPre),
   WasiCliCommand(wasmtime_wasi::p2::bindings::CommandPre<WasmStoreState>),
 }
 impl PluginPre {
@@ -29,6 +31,8 @@ impl PluginPre {
       Self::CordisPlugin(_) => WasmComponentWorld::CordisPlugin,
       #[cfg(feature = "wasi-http")]
       Self::WasiHttpProxy(_) => WasmComponentWorld::WasiHttpProxy,
+      #[cfg(feature = "wasi-cloud")]
+      Self::WasiMessagingHandler(_) => WasmComponentWorld::WasiMessagingHandler,
       Self::WasiCliCommand(_) => WasmComponentWorld::WasiCliCommand,
     }
   }
@@ -37,6 +41,8 @@ impl PluginPre {
       Self::CordisPlugin(pre) => Ok(LiveBindings::CordisPlugin(pre.instantiate_async(store).await?)),
       #[cfg(feature = "wasi-http")]
       Self::WasiHttpProxy(pre) => Ok(LiveBindings::WasiHttpProxy(pre.instantiate_async(store).await?)),
+      #[cfg(feature = "wasi-cloud")]
+      Self::WasiMessagingHandler(pre) => Ok(LiveBindings::WasiMessagingHandler(pre.instantiate_async(store).await?)),
       Self::WasiCliCommand(pre) => Ok(LiveBindings::WasiCliCommand(pre.instantiate_async(store).await?)),
     }
   }
@@ -45,6 +51,8 @@ pub(in crate::runtime) enum LiveBindings {
   CordisPlugin(bindings::Plugin),
   #[cfg(feature = "wasi-http")]
   WasiHttpProxy(wasi_http::WasiHttpProxy),
+  #[cfg(feature = "wasi-cloud")]
+  WasiMessagingHandler(super::super::wasi_cloud_messaging::WasiMessagingHandler),
   WasiCliCommand(wasmtime_wasi::p2::bindings::Command),
 }
 /// Per-invocation input overrides for [`WasmPluginHandle::run_wasi_command_with`].

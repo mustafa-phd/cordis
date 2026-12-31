@@ -2,8 +2,6 @@ use super::handle::{
   ActivePluginStack, LiveBindings, MAX_GUEST_ERROR_BYTES, PluginPre, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginObserver, run_with_timeout, truncate_guest_error, with_active_plugin_fiber,
   with_inherited_plugin_stack,
 };
-#[cfg(feature = "wasi-cloud")]
-use super::wasi_cloud;
 #[cfg(feature = "wasi-http")]
 use super::wasi_http;
 use super::wire::SharedWasmEvent;
@@ -15,6 +13,8 @@ use super::{
   rpc::PluginResourceRegistry,
   store::{CompiledWasiPolicy, WasmStoreState, add_host_to_linker},
 };
+#[cfg(feature = "wasi-cloud")]
+use super::{wasi_cloud, wasi_cloud_messaging};
 use crate::{
   abi::{WasmLogSink, WasmPluginConfig, decode_postcard},
   error::{WasmBacktraceFrame, WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind},
@@ -372,11 +372,18 @@ pub(super) fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component:
     let instance_pre = linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: {iface} component failed to link against host imports: {err}")))?;
     return Ok(PluginPre::WasiHttpProxy(wasi_http::WasiHttpProxyPre::new(instance_pre, handle_idx)));
   }
+  #[cfg(feature = "wasi-cloud")]
+  if let Some((iface, handle_idx)) = wasi_cloud_messaging::find_incoming_handler_export(linker.engine(), component) {
+    let instance_pre = linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: {iface} component failed to link against host imports: {err}")))?;
+    return Ok(PluginPre::WasiMessagingHandler(wasi_cloud_messaging::WasiMessagingHandlerPre::new(instance_pre, handle_idx)));
+  }
   if component.component_type().exports(linker.engine()).any(|(name, _)| name == "wasi:cli/run" || name.starts_with("wasi:cli/run@0.2.")) {
     let instance_pre = linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: wasi:cli/command component failed to link against host imports: {err}")))?;
     return Ok(PluginPre::WasiCliCommand(wasmtime_wasi::p2::bindings::CommandPre::new(instance_pre)?));
   }
-  Err(wasmtime::Error::msg("ABI mismatch: component must export `cordis:plugin/guest@1.0.0`, `wasi:http/incoming-handler@0.2.x`, or `wasi:cli/run@0.2.x`"))
+  Err(wasmtime::Error::msg(
+    "ABI mismatch: component must export `cordis:plugin/guest@1.0.0`, `wasi:http/incoming-handler@0.2.x`, `wasi:messaging/incoming-handler@0.2.0-draft`, or `wasi:cli/run@0.2.x`",
+  ))
 }
 pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<BuiltEngineComponents, WasmHostError> {
   limits.validate()?;
@@ -454,7 +461,11 @@ impl LivePluginInstance {
       return true;
     }
     #[cfg(all(feature = "wasi-http", feature = "wasi-cloud"))]
-    if matches!(self.bindings, LiveBindings::WasiHttpProxy(_)) && d.live_wasi_cloud_handles() > 0 {
+    if matches!(self.bindings, LiveBindings::WasiHttpProxy(_) | LiveBindings::WasiMessagingHandler(_)) && d.live_wasi_cloud_handles() > 0 {
+      return true;
+    }
+    #[cfg(all(not(feature = "wasi-http"), feature = "wasi-cloud"))]
+    if matches!(self.bindings, LiveBindings::WasiMessagingHandler(_)) && d.live_wasi_cloud_handles() > 0 {
       return true;
     }
     d.live_wasi_handles() >= (self.limits.max_wasi_resources / 2).max(1)
@@ -586,6 +597,8 @@ pub(super) struct ComponentSpec {
   pub(super) variables_store: Option<crate::stores::VariablesStore>,
   #[cfg(feature = "wasi-cloud")]
   pub(super) blob_store: Option<crate::stores::BlobStore>,
+  #[cfg(feature = "wasi-cloud")]
+  pub(super) messaging_broker: Option<crate::stores::MessagingBroker>,
   pub(super) fs_root: Option<Arc<str>>,
   pub(super) log_sink: Option<WasmLogSink>,
   pub(super) capabilities: Arc<WasmCapabilitySet>,
@@ -793,6 +806,8 @@ impl InstanceFactory {
         let label = match other {
           #[cfg(feature = "wasi-http")]
           LiveBindings::WasiHttpProxy(_) => "WASI HTTP proxy instantiation",
+          #[cfg(feature = "wasi-cloud")]
+          LiveBindings::WasiMessagingHandler(_) => "WASI messaging handler instantiation",
           _ => "WASI CLI command instantiation",
         };
         let d = store.data_mut();

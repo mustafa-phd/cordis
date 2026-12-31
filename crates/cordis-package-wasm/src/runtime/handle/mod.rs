@@ -405,6 +405,8 @@ impl WasmPluginHandle {
     match bindings {
       #[cfg(feature = "wasi-http")]
       LiveBindings::WasiHttpProxy(_) => "component exports wasi:http/incoming-handler@0.2.0, not cordis:plugin/guest@1.0.0".to_owned(),
+      #[cfg(feature = "wasi-cloud")]
+      LiveBindings::WasiMessagingHandler(_) => "component exports wasi:messaging/incoming-handler@0.2.0-draft, not cordis:plugin/guest@1.0.0".to_owned(),
       LiveBindings::WasiCliCommand(_) => "component exports wasi:cli/run@0.2.x, not cordis:plugin/guest@1.0.0".to_owned(),
       LiveBindings::CordisPlugin(_) => String::new(),
     }
@@ -505,6 +507,58 @@ impl WasmPluginHandle {
       self.check_payload_size(stage, || Cow::Borrowed(label), total, limits.max_payload_bytes)?;
     }
     Ok(())
+  }
+  #[cfg(feature = "wasi-cloud")]
+  pub async fn handle_wasi_messaging_message(&self, message: crate::stores::BrokerMessage) -> Result<Vec<crate::stores::BrokerMessage>, WasmHostError> {
+    let (stage, label_str) = (WasmLifecycleStage::Call, "wasi:messaging/incoming-handler.handle");
+    let max = self.host.factory.spec.limits.max_payload_bytes;
+    self.check_payload_size(stage, || Cow::Borrowed(label_str), message.encoded_byte_len(), max)?;
+    if let Some(ref topic) = message.topic {
+      crate::stores::validate_messaging_topic(topic).map_err(|msg| WasmHostError::GuestError(msg).with_context(self.call_err_ctx(stage, label_str)))?;
+      if !self.host.factory.spec.capabilities.allowed_messaging_topics.contains(topic) {
+        let msg =
+          crate::runtime::capability::format_capability_denial_with_source(Some(&self.plugin_name), "messaging topic", topic, "allowed_messaging_topics", self.host.factory.spec.capability_source);
+        return Err(WasmHostError::CapabilityDenied(msg).with_context(self.call_err_ctx(stage, label_str)));
+      }
+    }
+    let trace_ctx = crate::runtime::trace::WasmTraceContext::extract_or_new_from_bytes(message.metadata.iter().map(|(k, v)| (k.as_str(), v.as_bytes())));
+    let span_started = self.host.factory.spec.observer.as_ref().filter(|o| o.has_span_hook()).map(|_| Instant::now());
+    let result = crate::runtime::trace::with_trace_context(
+      trace_ctx.clone(),
+      self.run_invocation(
+        stage,
+        || Cow::Borrowed(label_str),
+        0,
+        async |live| {
+          let LiveBindings::WasiMessagingHandler(handler) = &live.bindings else {
+            return Ok(Err("component does not export wasi:messaging/incoming-handler@0.2.0-draft".to_owned()));
+          };
+          let (msg_res, mut reply_rx) = super::wasi_cloud_messaging::push_incoming_message(live.store.data_mut(), message)?;
+          let outcome = handler.call_handle(&mut live.store, msg_res).await?;
+          match outcome {
+            Ok(()) => {
+              let mut replies = Vec::new();
+              while let Ok(reply) = reply_rx.try_recv() {
+                replies.push(reply);
+              }
+              Ok(Ok(replies))
+            }
+            Err(err) => Ok(Err(super::wasi_cloud_messaging::format_wit_messaging_err(err))),
+          }
+        },
+        |_, guest_res, _| guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(self.call_err_ctx(stage, label_str))),
+      ),
+    )
+    .await;
+    if let (Some(obs), Some(started)) = (&self.host.factory.spec.observer, span_started) {
+      let dur = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+      obs.record_span(&trace_ctx.to_span_record(label_str, dur, result.is_err()));
+    }
+    let replies = result?;
+    for reply in &replies {
+      self.check_return_size(|| Cow::Borrowed(label_str), reply.encoded_byte_len(), max)?;
+    }
+    Ok(replies)
   }
   pub async fn run_wasi_command(&self) -> Result<WasiCommandOutput, WasmHostError> {
     self.run_wasi_command_with(WasiCommandInput::default()).await

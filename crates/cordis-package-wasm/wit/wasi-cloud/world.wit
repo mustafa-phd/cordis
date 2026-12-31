@@ -20,6 +20,10 @@ world wasi-cloud {
     import wasi:blobstore/types@0.2.0-draft;
     import wasi:blobstore/container@0.2.0-draft;
     import wasi:blobstore/blobstore@0.2.0-draft;
+
+    import wasi:messaging/types@0.2.0-draft;
+    import wasi:messaging/producer@0.2.0-draft;
+    import wasi:messaging/request-reply@0.2.0-draft;
 }
 
 world wasi-cloud-sdk {
@@ -38,4 +42,16 @@ world wasi-cloud-sdk {
     import wasi:blobstore/types@0.2.0-draft;
     import wasi:blobstore/container@0.2.0-draft;
     import wasi:blobstore/blobstore@0.2.0-draft;
+
+    import wasi:messaging/types@0.2.0-draft;
+    import wasi:messaging/producer@0.2.0-draft;
+    import wasi:messaging/request-reply@0.2.0-draft;
+}
+
+world wasi-messaging-handler {
+    import wasi:messaging/types@0.2.0-draft;
+    import wasi:messaging/producer@0.2.0-draft;
+    import wasi:messaging/request-reply@0.2.0-draft;
+
+    export wasi:messaging/incoming-handler@0.2.0-draft;
 }

@@ -78,6 +78,8 @@ impl WasmPluginLoader {
       variables_store: self.variables_store.clone(),
       #[cfg(feature = "wasi-cloud")]
       blob_store: self.blob_store.clone(),
+      #[cfg(feature = "wasi-cloud")]
+      messaging_broker: self.messaging_broker.clone(),
       fs_root,
       log_sink: self.log_sink.clone(),
       capabilities: Arc::new(capabilities),

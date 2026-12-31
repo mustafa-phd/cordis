@@ -163,6 +163,7 @@ pub struct WasmPluginManifest {
   pub allowed_variables: HashSet<String>,
   pub allowed_provides: HashSet<String>,
   pub allowed_blob_containers: HashSet<String>,
+  pub allowed_messaging_topics: HashSet<String>,
   pub fs_root: Option<String>,
   pub profile: Option<WasmResourceProfile>,
   pub limits: Option<WasmManifestLimits>,
@@ -177,9 +178,12 @@ impl WasmPluginManifest {
     Self { name: name.into(), ..Self::default() }
   }
   pub fn has_policy_overrides(&self) -> bool {
-    [&self.inject, &self.allowed_events, &self.allowed_outbound_hosts, &self.allowed_env, &self.allowed_kv_stores, &self.allowed_variables, &self.allowed_provides, &self.allowed_blob_containers]
-      .iter()
-      .any(|s| !s.is_empty())
+    [
+      &self.inject, &self.allowed_events, &self.allowed_outbound_hosts, &self.allowed_env, &self.allowed_kv_stores, &self.allowed_variables, &self.allowed_provides, &self.allowed_blob_containers,
+      &self.allowed_messaging_topics,
+    ]
+    .iter()
+    .any(|s| !s.is_empty())
       || self.fs_root.is_some()
       || self.profile.is_some()
       || self.limits.is_some()
@@ -195,6 +199,7 @@ impl WasmPluginManifest {
     with_allowed_variables => allowed_variables,
     with_allowed_provides => allowed_provides,
     with_allowed_blob_containers => allowed_blob_containers,
+    with_allowed_messaging_topics => allowed_messaging_topics,
   );
   opt_builders! {
     with_fs_root(r: impl Into<String>) => fs_root = Some(r.into());
@@ -215,6 +220,7 @@ impl WasmPluginManifest {
       (&self.allowed_variables, "manifest allowed_variables key cannot be empty"),
       (&self.allowed_provides, "manifest allowed_provides service name cannot be empty"),
       (&self.allowed_blob_containers, "manifest allowed_blob_containers name cannot be empty"),
+      (&self.allowed_messaging_topics, "manifest allowed_messaging_topics topic cannot be empty"),
     ] {
       if set.iter().any(|s| is_blank(s)) {
         return Err(inv(msg));

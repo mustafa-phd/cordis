@@ -1,0 +1,8 @@
+package wasi:messaging@0.2.0-draft;
+
+interface incoming-handler {
+    use types.{error, message};
+
+    /// Handles an incoming message delivered by the host messaging broker.
+    handle: func(message: message) -> result<_, error>;
+}

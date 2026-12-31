@@ -1,4 +1,4 @@
-//! Ergonomic WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`, `wasi:blobstore`) guest wrappers.
+//! Ergonomic WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`, `wasi:blobstore`, `wasi:messaging`) guest wrappers.
 use alloc::{string::String, string::ToString, vec::Vec};
 use cordis_package_wasm::wire::codec::{GuestError, decode, encode};
 use core::fmt;
@@ -1364,5 +1364,266 @@ pub mod blobstore {
   #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
   pub fn move_object(_src: &ObjectId, _dest: &ObjectId) -> Result<(), BlobError> {
     Err(unsup())
+  }
+}
+/// WASI messaging (`wasi:messaging/{types,producer,request-reply}@0.2.0-draft`) wrapper.
+pub mod messaging {
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  use super::wit::wasi::messaging::{producer as wit_prod, request_reply as wit_rr, types as wit_ty};
+  use super::*;
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub enum MessagingError {
+    Timeout,
+    Connection(String),
+    PermissionDenied(String),
+    InvalidData(String),
+    Codec(GuestError),
+    #[cfg(feature = "json")]
+    Json(String),
+    Utf8(String),
+    Other(String),
+  }
+
+  impl_err!(MessagingError, |s, f| match s {
+    Self::Timeout => f.write_str("messaging operation timed out"),
+    Self::Connection(msg) => write!(f, "messaging connection error: {msg}"),
+    Self::PermissionDenied(msg) => write!(f, "messaging permission denied: {msg}"),
+    Self::InvalidData(msg) => write!(f, "invalid messaging data: {msg}"),
+    Self::Codec(err) => write!(f, "messaging codec error: {err}"),
+    #[cfg(feature = "json")]
+    Self::Json(msg) => write!(f, "messaging JSON error: {msg}"),
+    Self::Utf8(msg) => write!(f, "messaging UTF-8 error: {msg}"),
+    Self::Other(msg) => f.write_str(msg),
+  }; from GuestError => Self::Codec);
+
+  #[cfg(feature = "json")]
+  impl From<serde_json::Error> for MessagingError {
+    fn from(err: serde_json::Error) -> Self {
+      Self::Json(err.to_string())
+    }
+  }
+
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  fn map_err(err: wit_ty::Error) -> MessagingError {
+    match err {
+      wit_ty::Error::Timeout => MessagingError::Timeout,
+      wit_ty::Error::Connection(m) => MessagingError::Connection(m),
+      wit_ty::Error::PermissionDenied(m) => MessagingError::PermissionDenied(m),
+      wit_ty::Error::InvalidData(m) => MessagingError::InvalidData(m),
+      wit_ty::Error::Other(m) => MessagingError::Other(m),
+    }
+  }
+
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  fn unsup() -> MessagingError {
+    MessagingError::Other(String::from("wasi:messaging requires wasm32 with the `wasi-cloud` feature"))
+  }
+
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+  pub struct RequestOptions {
+    pub expected_replies: Option<u32>,
+    pub timeout_ms: Option<u32>,
+  }
+
+  impl RequestOptions {
+    pub const fn new() -> Self {
+      Self { expected_replies: None, timeout_ms: None }
+    }
+    pub const fn with_expected_replies(mut self, expected_replies: u32) -> Self {
+      self.expected_replies = Some(expected_replies);
+      self
+    }
+    pub const fn with_timeout_ms(mut self, timeout_ms: u32) -> Self {
+      self.timeout_ms = Some(timeout_ms);
+      self
+    }
+  }
+
+  pub struct Message {
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    handle: wit_ty::Message,
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    topic: Option<String>,
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    content_type: Option<String>,
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    metadata: Vec<(String, String)>,
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    data: Vec<u8>,
+  }
+
+  impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.debug_struct("Message").field("topic", &self.topic()).field("content_type", &self.content_type()).finish()
+    }
+  }
+
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  impl Message {
+    pub fn new(data: &[u8]) -> Self {
+      Self { handle: wit_ty::Message::new(data) }
+    }
+    pub fn topic(&self) -> Option<String> {
+      self.handle.topic()
+    }
+    pub fn content_type(&self) -> Option<String> {
+      self.handle.content_type()
+    }
+    pub fn set_content_type(&mut self, content_type: &str) {
+      self.handle.set_content_type(content_type);
+    }
+    pub fn metadata(&self) -> Option<Vec<(String, String)>> {
+      self.handle.metadata()
+    }
+    pub fn set_metadata(&mut self, meta: &[(String, String)]) {
+      self.handle.set_metadata(meta);
+    }
+    pub fn add_metadata(&mut self, key: &str, value: &str) {
+      self.handle.add_metadata(key, value);
+    }
+    pub fn remove_metadata(&mut self, key: &str) {
+      self.handle.remove_metadata(key);
+    }
+    pub fn data(&self) -> Vec<u8> {
+      self.handle.data()
+    }
+    pub fn set_data(&mut self, data: &[u8]) {
+      self.handle.set_data(data);
+    }
+    pub fn reply(self, message: Message) -> Result<(), MessagingError> {
+      wit_rr::reply(self.handle, message.handle).map_err(map_err)
+    }
+  }
+
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  impl Message {
+    pub fn new(data: &[u8]) -> Self {
+      Self { topic: None, content_type: None, metadata: Vec::new(), data: data.to_vec() }
+    }
+    pub fn topic(&self) -> Option<String> {
+      self.topic.clone()
+    }
+    pub fn content_type(&self) -> Option<String> {
+      self.content_type.clone()
+    }
+    pub fn set_content_type(&mut self, content_type: &str) {
+      self.content_type = Some(String::from(content_type));
+    }
+    pub fn metadata(&self) -> Option<Vec<(String, String)>> {
+      (!self.metadata.is_empty()).then(|| self.metadata.clone())
+    }
+    pub fn set_metadata(&mut self, meta: &[(String, String)]) {
+      self.metadata = meta.to_vec();
+    }
+    pub fn add_metadata(&mut self, key: &str, value: &str) {
+      self.metadata.push((String::from(key), String::from(value)));
+    }
+    pub fn remove_metadata(&mut self, key: &str) {
+      self.metadata.retain(|(k, _)| k != key);
+    }
+    pub fn data(&self) -> Vec<u8> {
+      self.data.clone()
+    }
+    pub fn set_data(&mut self, data: &[u8]) {
+      self.data = data.to_vec();
+    }
+    pub fn reply(self, _message: Message) -> Result<(), MessagingError> {
+      Err(unsup())
+    }
+  }
+
+  impl Message {
+    pub fn from_text(text: &str) -> Self {
+      let mut msg = Self::new(text.as_bytes());
+      msg.set_content_type("text/plain; charset=utf-8");
+      msg
+    }
+    pub fn from_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Self, MessagingError> {
+      let mut msg = Self::new(&encode(value).map_err(MessagingError::Codec)?);
+      msg.set_content_type("application/x-postcard");
+      Ok(msg)
+    }
+    #[cfg(feature = "json")]
+    pub fn from_json<T: Serialize + ?Sized>(value: &T) -> Result<Self, MessagingError> {
+      let mut msg = Self::new(&serde_json::to_vec(value).map_err(MessagingError::from)?);
+      msg.set_content_type("application/json");
+      Ok(msg)
+    }
+    pub fn text(&self) -> Result<String, MessagingError> {
+      String::from_utf8(self.data()).map_err(|e| MessagingError::Utf8(e.to_string()))
+    }
+    pub fn postcard<T: DeserializeOwned>(&self) -> Result<T, MessagingError> {
+      decode(&self.data()).map_err(MessagingError::Codec)
+    }
+    #[cfg(feature = "json")]
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T, MessagingError> {
+      serde_json::from_slice(&self.data()).map_err(MessagingError::from)
+    }
+    pub fn reply_bytes(self, data: &[u8]) -> Result<(), MessagingError> {
+      self.reply(Self::new(data))
+    }
+    pub fn reply_postcard<T: Serialize + ?Sized>(self, value: &T) -> Result<(), MessagingError> {
+      self.reply(Self::from_postcard(value)?)
+    }
+    #[cfg(feature = "json")]
+    pub fn reply_json<T: Serialize + ?Sized>(self, value: &T) -> Result<(), MessagingError> {
+      self.reply(Self::from_json(value)?)
+    }
+  }
+
+  pub struct Client {
+    name: String,
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    handle: wit_ty::Client,
+  }
+
+  impl_named_debug! { Client => "Client", name; }
+
+  impl_wasi_methods! { Client;
+    connect(name: impl Into<String>) -> Result<Self, MessagingError> { { let name = name.into(); wit_ty::Client::connect(&name).map(|handle| Self { name, handle }).map_err(map_err) } }
+    disconnect(self) -> Result<(), MessagingError> { self.handle.disconnect().map_err(map_err) }
+    send(&self, topic: &str, message: Message) -> Result<(), MessagingError> { wit_prod::send(&self.handle, topic, message.handle).map_err(map_err) }
+    request(&self, topic: &str, message: Message, options: Option<RequestOptions>) -> Result<Vec<Message>, MessagingError> {
+      wit_rr::request(&self.handle, topic, message.handle, options.map(|o| wit_rr::RequestOptions { expected_replies: o.expected_replies, timeout_ms: o.timeout_ms }))
+        .map(|replies| replies.into_iter().map(|handle| Message { handle }).collect())
+        .map_err(map_err)
+    }
+  }
+
+  impl Client {
+    pub fn connect_default() -> Result<Self, MessagingError> {
+      Self::connect("default")
+    }
+    pub fn name(&self) -> &str {
+      &self.name
+    }
+    pub fn send_bytes(&self, topic: &str, data: &[u8]) -> Result<(), MessagingError> {
+      self.send(topic, Message::new(data))
+    }
+    pub fn send_str(&self, topic: &str, text: &str) -> Result<(), MessagingError> {
+      self.send(topic, Message::from_text(text))
+    }
+    pub fn send_postcard<T: Serialize + ?Sized>(&self, topic: &str, value: &T) -> Result<(), MessagingError> {
+      self.send(topic, Message::from_postcard(value)?)
+    }
+    #[cfg(feature = "json")]
+    pub fn send_json<T: Serialize + ?Sized>(&self, topic: &str, value: &T) -> Result<(), MessagingError> {
+      self.send(topic, Message::from_json(value)?)
+    }
+    pub fn request_bytes(&self, topic: &str, data: &[u8], options: Option<RequestOptions>) -> Result<Vec<Message>, MessagingError> {
+      self.request(topic, Message::new(data), options)
+    }
+    pub fn request_postcard<Req: Serialize + ?Sized, Res: DeserializeOwned>(&self, topic: &str, req: &Req, options: Option<RequestOptions>) -> Result<Res, MessagingError> {
+      let replies = self.request(topic, Message::from_postcard(req)?, options)?;
+      let first = replies.into_iter().next().ok_or_else(|| MessagingError::Other(String::from("messaging request returned no reply")))?;
+      first.postcard()
+    }
+    #[cfg(feature = "json")]
+    pub fn request_json<Req: Serialize + ?Sized, Res: DeserializeOwned>(&self, topic: &str, req: &Req, options: Option<RequestOptions>) -> Result<Res, MessagingError> {
+      let replies = self.request(topic, Message::from_json(req)?, options)?;
+      let first = replies.into_iter().next().ok_or_else(|| MessagingError::Other(String::from("messaging request returned no reply")))?;
+      first.json()
+    }
   }
 }

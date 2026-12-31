@@ -1396,3 +1396,48 @@ fn wasi_http_and_blobstore_io_write_single_chunk_contract() {
   assert!(closed.flush().is_err());
   assert!(matches!(closed.write_chunk(&[]), Err(BlobError::Stream(_))));
 }
+
+#[test]
+fn wasi_cloud_messaging_wrappers_postcard_json_and_native_fallback() {
+  use cordis_package_sdk::wasi_cloud::messaging::{Client, Message, MessagingError, RequestOptions};
+
+  let opts = RequestOptions::new().with_expected_replies(3).with_timeout_ms(250);
+  assert_eq!((opts.expected_replies, opts.timeout_ms), (Some(3), Some(250)));
+
+  let mut msg = Message::from_text("hello messaging");
+  assert_eq!(msg.content_type().as_deref(), Some("text/plain; charset=utf-8"));
+  assert_eq!(msg.text().expect("utf8"), "hello messaging");
+  assert_eq!(msg.topic(), None);
+  assert_eq!(msg.metadata(), None);
+
+  msg.add_metadata("trace-id", "abc");
+  msg.add_metadata("env", "prod");
+  assert_eq!(msg.metadata(), Some(vec![("trace-id".into(), "abc".into()), ("env".into(), "prod".into())]));
+  msg.remove_metadata("trace-id");
+  assert_eq!(msg.metadata(), Some(vec![("env".into(), "prod".into())]));
+  msg.set_metadata(&[("k".into(), "v".into())]);
+  assert_eq!(msg.metadata(), Some(vec![("k".into(), "v".into())]));
+  msg.set_data(b"raw");
+  assert_eq!(msg.data(), b"raw");
+
+  let dto = ItemDto { id: 77, label: "order".into() };
+  let pc_msg = Message::from_postcard(&dto).expect("encode postcard message");
+  assert_eq!(pc_msg.content_type().as_deref(), Some("application/x-postcard"));
+  assert_eq!(pc_msg.postcard::<ItemDto>().expect("decode postcard message"), dto);
+
+  #[cfg(feature = "json")]
+  {
+    let json_msg = Message::from_json(&dto).expect("encode json message");
+    assert_eq!(json_msg.content_type().as_deref(), Some("application/json"));
+    assert_eq!(json_msg.json::<ItemDto>().expect("decode json message"), dto);
+  }
+
+  assert!(matches!(Client::connect_default(), Err(MessagingError::Other(ref m)) if m.contains("wasm32")));
+  assert!(matches!(Client::connect("nats"), Err(MessagingError::Other(ref m)) if m.contains("wasm32")));
+  assert!(matches!(pc_msg.reply_bytes(b"ok"), Err(MessagingError::Other(ref m)) if m.contains("wasm32")));
+
+  assert_eq!(MessagingError::Timeout.to_string(), "messaging operation timed out");
+  assert!(MessagingError::Connection("closed".into()).to_string().contains("closed"));
+  assert!(MessagingError::PermissionDenied("denied".into()).to_string().contains("denied"));
+  assert!(MessagingError::InvalidData("bad".into()).to_string().contains("bad"));
+}

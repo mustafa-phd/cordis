@@ -18,6 +18,8 @@ pub(crate) mod trace;
 mod wasi_cloud;
 #[cfg(feature = "wasi-cloud")]
 mod wasi_cloud_blob;
+#[cfg(feature = "wasi-cloud")]
+mod wasi_cloud_messaging;
 #[cfg(feature = "wasi-http")]
 mod wasi_http;
 mod wasi_meter;
@@ -35,6 +37,8 @@ pub enum WasmComponentWorld {
   CordisPlugin,
   #[cfg(feature = "wasi-http")]
   WasiHttpProxy,
+  #[cfg(feature = "wasi-cloud")]
+  WasiMessagingHandler,
   WasiCliCommand,
 }
 pub use capability::{CapabilitySource, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, format_capability_denial, format_capability_denial_with_source};
