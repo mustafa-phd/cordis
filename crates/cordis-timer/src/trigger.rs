@@ -1,11 +1,17 @@
 //! Unified pluggable [`Trigger`] trait, [`CustomTrigger`], and zero-dependency [`CalendarIntervalTrigger`] (WASM-compatible).
+#[cfg(feature = "cron-tz")]
+use crate::cron::CronError;
 use crate::cron::{SECS_PER_DAY, days_in_month_leap, is_leap_year};
+#[cfg(feature = "cron-tz")]
+use crate::tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, LocalResolution};
 use crate::{civil_from_days, days_from_civil};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 const MS_PER_DAY: i64 = SECS_PER_DAY * 1_000;
+#[cfg(feature = "cron-tz")]
+const MAX_DST_SKIP_ITERATIONS: usize = 400;
 
 /// Snapshot of scheduler timing and execution history passed to [`Trigger::next_fire_ms`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +43,13 @@ impl TriggerContext {
 pub trait Trigger: Send + Sync + fmt::Debug + 'static {
   /// Returns the next UTC epoch millisecond fire timestamp, or `None` to stop scheduling further runs.
   fn next_fire_ms(&self, ctx: &TriggerContext) -> Option<i64>;
+
+  /// Applies optional timezone and DST policy overrides, returning a new [`CustomTrigger`] if this
+  /// trigger supports timezone binding or `Ok(None)` if it leaves the trigger unchanged.
+  #[cfg(feature = "cron-tz")]
+  fn apply_timezone_options(&self, _timezone: Option<&CronTimeZone>, _dst_policy: Option<DstPolicy>) -> Result<Option<CustomTrigger>, CronError> {
+    Ok(None)
+  }
 }
 
 /// Closure adapter implementing [`Trigger`].
@@ -96,6 +109,16 @@ impl CustomTrigger {
   pub(crate) fn safe_next_fire_ms(&self, ctx: &TriggerContext) -> Option<i64> {
     catch_unwind(AssertUnwindSafe(|| self.0.next_fire_ms(ctx))).ok().flatten()
   }
+
+  /// Applies optional timezone and DST policy overrides to the underlying [`Trigger`], returning an
+  /// updated [`CustomTrigger`] or a clone of `self` if unchanged.
+  #[cfg(feature = "cron-tz")]
+  pub fn apply_timezone_options(&self, timezone: Option<&CronTimeZone>, dst_policy: Option<DstPolicy>) -> Result<Self, CronError> {
+    if let Some(tz) = timezone {
+      let _ = tz.clone().validate()?;
+    }
+    Ok(self.0.apply_timezone_options(timezone, dst_policy)?.unwrap_or_else(|| self.clone()))
+  }
 }
 
 impl fmt::Debug for CustomTrigger {
@@ -131,11 +154,18 @@ pub enum CalendarIntervalUnit {
 ///
 /// Month and year intervals step from the original `anchor_ms` date and clamp the day of month
 /// when a target month has fewer days (e.g. Jan 31 -> Feb 28 -> Mar 31, or Feb 29 -> Feb 28 -> Feb 29 on leap years).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(feature = "cron-tz"), derive(Copy))]
 pub struct CalendarIntervalTrigger {
   anchor_ms: i64,
   step: u32,
   unit: CalendarIntervalUnit,
+  #[cfg(feature = "cron-tz")]
+  timezone: CronTimeZone,
+  #[cfg(feature = "cron-tz")]
+  dst_policy: DstPolicy,
+  #[cfg(feature = "cron-tz")]
+  preserve_hour_of_day_across_dst: bool,
 }
 
 impl CalendarIntervalTrigger {
@@ -143,7 +173,17 @@ impl CalendarIntervalTrigger {
   ///
   /// A `step` of `0` is clamped to `1`.
   pub const fn new(anchor_ms: i64, step: u32, unit: CalendarIntervalUnit) -> Self {
-    Self { anchor_ms, step: if step == 0 { 1 } else { step }, unit }
+    Self {
+      anchor_ms,
+      step: if step == 0 { 1 } else { step },
+      unit,
+      #[cfg(feature = "cron-tz")]
+      timezone: CronTimeZone::Utc,
+      #[cfg(feature = "cron-tz")]
+      dst_policy: DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::First),
+      #[cfg(feature = "cron-tz")]
+      preserve_hour_of_day_across_dst: true,
+    }
   }
 
   /// Creates a trigger firing every `step` days starting at `anchor_ms`.
@@ -181,9 +221,147 @@ impl CalendarIntervalTrigger {
     self.unit
   }
 
+  /// Parses `tz` and binds this trigger to the resulting [`CronTimeZone`].
+  #[cfg(feature = "cron-tz")]
+  pub fn in_timezone(self, tz: &str) -> Result<Self, CronError> {
+    self.with_timezone(CronTimeZone::parse(tz)?)
+  }
+
+  /// Validates and binds this trigger to `timezone`.
+  #[cfg(feature = "cron-tz")]
+  pub fn with_timezone(mut self, timezone: CronTimeZone) -> Result<Self, CronError> {
+    self.timezone = timezone.validate()?;
+    Ok(self)
+  }
+
+  /// Sets the [`DstPolicy`] used to resolve DST spring-forward gaps and fall-back folds.
+  #[cfg(feature = "cron-tz")]
+  pub const fn with_dst_policy(mut self, dst_policy: DstPolicy) -> Self {
+    self.dst_policy = dst_policy;
+    self
+  }
+
+  /// Configures whether local wall-clock hour-of-day is preserved across DST transitions (defaults to `true`).
+  ///
+  /// When set to `false`, occurrences use exact UTC epoch arithmetic.
+  #[cfg(feature = "cron-tz")]
+  pub const fn preserve_hour_of_day_across_dst(mut self, preserve: bool) -> Self {
+    self.preserve_hour_of_day_across_dst = preserve;
+    self
+  }
+
+  /// Returns the configured [`CronTimeZone`].
+  #[cfg(feature = "cron-tz")]
+  pub const fn timezone(&self) -> &CronTimeZone {
+    &self.timezone
+  }
+
+  /// Returns the configured [`DstPolicy`].
+  #[cfg(feature = "cron-tz")]
+  pub const fn dst_policy(&self) -> DstPolicy {
+    self.dst_policy
+  }
+
+  /// Returns `true` if local wall-clock hour-of-day is preserved across DST transitions.
+  #[cfg(feature = "cron-tz")]
+  pub const fn is_preserve_hour_of_day_across_dst(&self) -> bool {
+    self.preserve_hour_of_day_across_dst
+  }
+
   /// Converts this trigger into a [`CustomTrigger`].
   pub fn into_custom(self) -> CustomTrigger {
     CustomTrigger::new(self)
+  }
+
+  #[cfg(feature = "cron-tz")]
+  fn local_ms_for_k(&self, k: i64, local_anchor_ms: i128, anchor_tod_ms: i128, anchor_civil: (i64, u8, u8)) -> Option<i128> {
+    ret_if!(k < 0, None);
+    let step = i64::from(self.step);
+    match self.unit {
+      CalendarIntervalUnit::Day => Some(local_anchor_ms + i128::from(k) * i128::from(step) * i128::from(MS_PER_DAY)),
+      CalendarIntervalUnit::Week => Some(local_anchor_ms + i128::from(k) * i128::from(step) * 7 * i128::from(MS_PER_DAY)),
+      CalendarIntervalUnit::Month => {
+        let (ay, am, ad) = anchor_civil;
+        let total_months = (i64::from(am) - 1).checked_add(k.checked_mul(step)?)?;
+        let ty = ay.checked_add(total_months.div_euclid(12))?;
+        let tm = (total_months.rem_euclid(12) + 1) as u8;
+        let td = ad.min(days_in_month_leap(is_leap_year(ty), tm));
+        Some(i128::from(days_from_civil(ty, u32::from(tm), u32::from(td))) * i128::from(MS_PER_DAY) + anchor_tod_ms)
+      }
+      CalendarIntervalUnit::Year => {
+        let (ay, am, ad) = anchor_civil;
+        let ty = ay.checked_add(k.checked_mul(step)?)?;
+        let td = ad.min(days_in_month_leap(is_leap_year(ty), am));
+        Some(i128::from(days_from_civil(ty, u32::from(am), u32::from(td))) * i128::from(MS_PER_DAY) + anchor_tod_ms)
+      }
+    }
+  }
+
+  #[cfg(feature = "cron-tz")]
+  fn next_fire_ms_zoned(&self, target: i64) -> Option<i64> {
+    let anchor_off = self.timezone.offset_at_utc(self.anchor_ms.div_euclid(1_000));
+    let local_anchor_ms = i128::from(self.anchor_ms) + i128::from(anchor_off) * 1_000;
+    let anchor_day = i64::try_from(local_anchor_ms.div_euclid(i128::from(MS_PER_DAY))).ok()?;
+    let anchor_tod_ms = local_anchor_ms.rem_euclid(i128::from(MS_PER_DAY));
+    let anchor_civil = if matches!(self.unit, CalendarIntervalUnit::Month | CalendarIntervalUnit::Year) { civil_from_days(anchor_day) } else { (0, 1, 1) };
+
+    let target_off = self.timezone.offset_at_utc(target.div_euclid(1_000));
+    let target_local_ms = i128::from(target) + i128::from(target_off) * 1_000;
+    let step = i64::from(self.step);
+
+    let mut k = match self.unit {
+      CalendarIntervalUnit::Day | CalendarIntervalUnit::Week => {
+        let mult = if matches!(self.unit, CalendarIntervalUnit::Week) { 7i128 } else { 1i128 };
+        let period_ms = i128::from(step) * mult * i128::from(MS_PER_DAY);
+        let diff = target_local_ms - local_anchor_ms;
+        if diff <= 0 { 0 } else { i64::try_from((diff - 1) / period_ms + 1).ok()? }
+      }
+      CalendarIntervalUnit::Month => {
+        let target_day = i64::try_from(target_local_ms.div_euclid(i128::from(MS_PER_DAY))).ok()?;
+        let (ty, tm, _) = civil_from_days(target_day);
+        let (ay, am, _) = anchor_civil;
+        let months_diff = ty.checked_sub(ay)?.checked_mul(12)?.checked_add(i64::from(tm) - i64::from(am))?.max(0);
+        months_diff / step
+      }
+      CalendarIntervalUnit::Year => {
+        let target_day = i64::try_from(target_local_ms.div_euclid(i128::from(MS_PER_DAY))).ok()?;
+        let (ty, _, _) = civil_from_days(target_day);
+        ty.checked_sub(anchor_civil.0)?.max(0) / step
+      }
+    };
+
+    let first_at_or_after = |res: LocalResolution| -> Option<i64> {
+      match res {
+        LocalResolution::Skipped => None,
+        LocalResolution::Single(ts) => (ts >= target).then_some(ts),
+        LocalResolution::Double(t1, t2) => {
+          if t1 >= target {
+            Some(t1)
+          } else if t2 >= target {
+            Some(t2)
+          } else {
+            None
+          }
+        }
+      }
+    };
+
+    let resolve_k = |idx: i64| -> Option<LocalResolution> {
+      let local_ms = self.local_ms_for_k(idx, local_anchor_ms, anchor_tod_ms, anchor_civil)?;
+      self.timezone.resolve_local_ms(local_ms, self.dst_policy)
+    };
+
+    while k > 0 && resolve_k(k - 1).and_then(first_at_or_after).is_some() {
+      k -= 1;
+    }
+    for _ in 0..=MAX_DST_SKIP_ITERATIONS {
+      let res = resolve_k(k)?;
+      if let Some(ts) = first_at_or_after(res) {
+        return Some(ts);
+      }
+      k = k.checked_add(1)?;
+    }
+    None
   }
 
   fn occurrence(&self, k: i64) -> Option<i64> {
@@ -227,6 +405,10 @@ impl Trigger for CalendarIntervalTrigger {
       None => ctx.now_ms,
     };
     ret_if!(target <= self.anchor_ms, Some(self.anchor_ms));
+    #[cfg(feature = "cron-tz")]
+    if self.preserve_hour_of_day_across_dst && !matches!(self.timezone, CronTimeZone::Utc) {
+      return self.next_fire_ms_zoned(target);
+    }
     let step = i64::from(self.step);
     match self.unit {
       CalendarIntervalUnit::Day | CalendarIntervalUnit::Week => {
@@ -262,5 +444,18 @@ impl Trigger for CalendarIntervalTrigger {
         self.occurrence(k)
       }
     }
+  }
+
+  #[cfg(feature = "cron-tz")]
+  fn apply_timezone_options(&self, timezone: Option<&CronTimeZone>, dst_policy: Option<DstPolicy>) -> Result<Option<CustomTrigger>, CronError> {
+    ret_if!(timezone.is_none() && dst_policy.is_none(), Ok(None));
+    let mut updated = self.clone();
+    if let Some(tz) = timezone {
+      updated = updated.with_timezone(tz.clone())?;
+    }
+    if let Some(policy) = dst_policy {
+      updated = updated.with_dst_policy(policy);
+    }
+    Ok(Some(updated.into_custom()))
   }
 }

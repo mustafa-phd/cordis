@@ -97,6 +97,13 @@ pub struct DstRule {
   end: DstTransition,
 }
 impl_validated_serde!(DstTransition, DstRule);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalResolution {
+  Skipped,
+  Single(i64),
+  Double(i64, i64),
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct OffsetSegment {
   pub(crate) start_utc: i64,
@@ -425,6 +432,77 @@ impl CronTimeZone {
       Self::FixedOffset(off) => *off,
       Self::Dst(rule) => rule.std_offset_secs,
       Self::Iana(tz) => tz.0.std_offset_secs,
+    }
+  }
+  #[inline]
+  fn resolve_fold_ms(first_utc_secs: i64, second_utc_secs: i64, subsec_ms: i128, fold: DstFoldPolicy) -> Option<LocalResolution> {
+    let to_ms = |u: i64| i64::try_from(i128::from(u) * 1_000 + subsec_ms).ok();
+    match fold {
+      DstFoldPolicy::First => to_ms(first_utc_secs).map(LocalResolution::Single),
+      DstFoldPolicy::Second => to_ms(second_utc_secs).map(LocalResolution::Single),
+      DstFoldPolicy::Both => Some(LocalResolution::Double(to_ms(first_utc_secs)?, to_ms(second_utc_secs)?)),
+    }
+  }
+  #[inline]
+  fn resolve_gap_ms(transition_utc_secs: i64, gap: DstGapPolicy) -> Option<LocalResolution> {
+    match gap {
+      DstGapPolicy::ShiftForward => i64::try_from(i128::from(transition_utc_secs) * 1_000).ok().map(LocalResolution::Single),
+      DstGapPolicy::Skip => Some(LocalResolution::Skipped),
+    }
+  }
+  /// Resolves a local civil timestamp (milliseconds since 1970-01-01T00:00:00 local) to UTC epoch
+  /// milliseconds in O(1) time using [`OffsetSegment`] and [`DstPolicy`].
+  ///
+  /// Returns `None` only on arithmetic overflow; DST gaps under [`DstGapPolicy::Skip`] return
+  /// `Some(LocalResolution::Skipped)`.
+  pub(crate) fn resolve_local_ms(&self, local_ms: i128, policy: DstPolicy) -> Option<LocalResolution> {
+    match self {
+      Self::Utc => i64::try_from(local_ms).ok().map(LocalResolution::Single),
+      Self::FixedOffset(off) => i64::try_from(local_ms - i128::from(*off) * 1_000).ok().map(LocalResolution::Single),
+      Self::Dst(_) | Self::Iana(_) => {
+        let local_secs_128 = local_ms.div_euclid(1_000);
+        let subsec_ms = local_ms.rem_euclid(1_000);
+        let mut guess_utc = i64::try_from(local_secs_128 - i128::from(self.std_offset_secs())).ok()?;
+        for _ in 0..8 {
+          let seg = self.segment_at_utc(guess_utc)?;
+          let (off, prev_off, next_off) = (i128::from(seg.offset_secs), i128::from(seg.prev_offset_secs), i128::from(seg.next_offset_secs));
+          let seg_local_start = i128::from(seg.start_utc) + off;
+          let seg_local_end = i128::from(seg.end_utc) + off;
+          if local_secs_128 < seg_local_start {
+            if off > prev_off && local_secs_128 >= i128::from(seg.start_utc) + prev_off {
+              return Self::resolve_gap_ms(seg.start_utc, policy.gap);
+            }
+            let next_guess = i64::try_from(local_secs_128 - prev_off).ok()?.min(seg.start_utc.checked_sub(1)?);
+            ret_if!(next_guess == guess_utc, None);
+            guess_utc = next_guess;
+            continue;
+          }
+          if local_secs_128 >= seg_local_end {
+            if next_off > off && local_secs_128 < i128::from(seg.end_utc) + next_off {
+              return Self::resolve_gap_ms(seg.end_utc, policy.gap);
+            }
+            let next_guess = i64::try_from(local_secs_128 - next_off).ok()?.max(seg.end_utc);
+            ret_if!(next_guess == guess_utc, None);
+            guess_utc = next_guess;
+            continue;
+          }
+          let cand_utc = i64::try_from(local_secs_128 - off).ok()?;
+          if off < prev_off && local_secs_128 < i128::from(seg.start_utc) + prev_off {
+            let first_utc = i64::try_from(local_secs_128 - prev_off).ok()?;
+            if self.offset_at_utc(first_utc) == seg.prev_offset_secs {
+              return Self::resolve_fold_ms(first_utc, cand_utc, subsec_ms, policy.fold);
+            }
+          }
+          if next_off < off && local_secs_128 >= i128::from(seg.end_utc) + next_off {
+            let second_utc = i64::try_from(local_secs_128 - next_off).ok()?;
+            if self.offset_at_utc(second_utc) == seg.next_offset_secs {
+              return Self::resolve_fold_ms(cand_utc, second_utc, subsec_ms, policy.fold);
+            }
+          }
+          return i64::try_from(i128::from(cand_utc) * 1_000 + subsec_ms).ok().map(LocalResolution::Single);
+        }
+        None
+      }
     }
   }
 }
