@@ -513,10 +513,10 @@ impl Default for ServiceRegistryInner {
     }
   }
 }
-fn box_sync_factory<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(factory: F) -> Box<LazyFactoryFn> {
+pub(super) fn box_sync_factory<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(factory: F) -> Box<LazyFactoryFn> {
   Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc))
 }
-fn box_async_factory<T: Any + Send + Sync + 'static, F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<Arc<T>, CoreError>> + Send + 'static>(
+pub(super) fn box_async_factory<T: Any + Send + Sync + 'static, F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<Arc<T>, CoreError>> + Send + 'static>(
   factory: F,
 ) -> Box<AsyncFactoryFn> {
   Box::new(move |ctx| {

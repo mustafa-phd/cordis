@@ -6,6 +6,7 @@ mod multi;
 mod registry;
 mod resolve;
 
+pub use multi::MultiLifetime;
 pub(crate) use {
   init::ScopeStore,
   registry::{BindingChain, BindingChainIds, MAX_ALIAS_HOPS, ServiceBinding, ServiceRegistryInner},
