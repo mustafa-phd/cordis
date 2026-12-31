@@ -554,4 +554,46 @@ fn run_unique_items_benchmarks() {
   nested_entries.insert(0, ("child".into(), ConfigValue::object(vec![("a".into(), ConfigValue::Int(1))])));
   let nested_parent_v = ConfigValue::object(nested_entries);
   b!(ok "compiled_resolve_nested_child_13", 50_000, nested_parent_s.resolve(black_box(&nested_parent_v)));
+
+  // Zero-copy resolve_cow / resolve_owned benchmarks
+  let arr_obj_c = SchemaType::array(make_obj_schema(8, false)).build().compile();
+  let arr_obj_v = ConfigValue::Array((0..200).map(|_| make_obj_val(8, false)).collect());
+  b!(ok "compiled_resolve_cow_arr_200_no_defs", 2_000, arr_obj_c.resolve_cow(black_box(&arr_obj_v)));
+  b!(ok "compiled_resolve_cow_obj_16_full_present", 100_000, def16_c.resolve_cow(black_box(&def16_full)));
+
+  // Precompiled dependent_required & dependent_schemas benchmarks
+  let mut dep_req_b = SchemaType::object();
+  for i in 0..64 {
+    dep_req_b = dep_req_b.optional_field(&format!("f{i:02}"), SchemaType::integer());
+  }
+  for i in 0..16 {
+    dep_req_b = dep_req_b.dependent_required(format!("f{:02}", i * 4), [format!("f{:02}", i * 4 + 1), format!("f{:02}", i * 4 + 2)]);
+  }
+  let dep_req_c = dep_req_b.build().compile();
+  let dep_req_v = ConfigValue::object((0..64_i64).map(|i| (format!("f{i:02}"), ConfigValue::Int(i))).collect::<Vec<_>>());
+  b!(ok "compiled_validate_dep_reqs_64", 20_000, dep_req_c.validate(black_box(&dep_req_v)));
+
+  let mut dep_sch_b = SchemaType::object().optional_field("a", SchemaType::integer()).optional_field("b", SchemaType::integer());
+  for i in 0..14 {
+    dep_sch_b = dep_sch_b.optional_field(&format!("k{i:02}"), SchemaType::integer());
+  }
+  let dep_sch_c =
+    dep_sch_b.dependent_schema("a", SchemaType::object().lenient().field_with_default("b", SchemaType::integer(), ConfigValue::Int(42)).build()).dependent_required("a", ["b"]).build().compile();
+  let mut dep_sch_entries: Vec<(String, ConfigValue)> = (0..14_i64).map(|i| (format!("k{i:02}"), ConfigValue::Int(i))).collect();
+  dep_sch_entries.insert(0, ("a".into(), ConfigValue::Int(1)));
+  let dep_sch_v = ConfigValue::object(dep_sch_entries);
+  b!(ok "compiled_resolve_dep_schemas_16", 50_000, dep_sch_c.resolve(black_box(&dep_sch_v)));
+
+  // Strip resolution benchmark
+  let mut strip_b = SchemaType::object().strip();
+  for i in 0..16 {
+    strip_b = strip_b.required_field(&format!("f{i:02}"), SchemaType::integer());
+  }
+  let strip_c = strip_b.build().compile();
+  let mut strip_entries: Vec<(String, ConfigValue)> = (0..16_i64).map(|i| (format!("f{i:02}"), ConfigValue::Int(i))).collect();
+  for i in 0..4_i64 {
+    strip_entries.push((format!("extra_{i:02}"), ConfigValue::Int(i)));
+  }
+  let strip_v = ConfigValue::object(strip_entries);
+  b!(ok "compiled_resolve_strip_obj_16", 50_000, strip_c.resolve(black_box(&strip_v)));
 }

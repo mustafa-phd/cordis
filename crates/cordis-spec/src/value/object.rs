@@ -236,7 +236,7 @@ impl ConfigObject {
     self.pos(key, None).is_some()
   }
   #[inline(always)]
-  pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+  pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
     matches!((&self.0, &other.0), (None, None)) || self.0.as_ref().zip(other.0.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b))
   }
   fn data_mut(&mut self) -> &mut ObjectData {

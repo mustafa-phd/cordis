@@ -4126,3 +4126,179 @@ fn schema_meta_builders_transforms_and_postcard_roundtrip() {
   let deep_meta = (0..=MAX_SCHEMA_DEPTH).fold(SchemaType::boolean().title("leaf"), |acc, i| SchemaType::array(acc).build().title(format!("level-{i}")));
   assert_eq!(postcard::to_allocvec(&deep_meta), Err(postcard::Error::SerdeSerCustom));
 }
+
+#[test]
+fn object_strip_mode_resolution_validation_bounds_deps_and_postcard() {
+  use std::borrow::Cow;
+
+  // 1. Basic strip: validate accepts unknown keys non-mutatingly; resolve drops them in O(n).
+  let s = SchemaType::object().required_field("a", s_int()).optional_field("b", s_str()).strip().build();
+  let with_extra = cfg_val!({ "extra0" => 99, "a" => 1, "extra1" => true, "b" => "hi", "extra2" => null });
+  assert!(s.validate(&with_extra).is_ok());
+  let resolved = s.resolve(&with_extra).unwrap();
+  assert_eq!(resolved, cfg_val!({ "a" => 1, "b" => "hi" }));
+  assert_compiled_parity(&s, &[with_extra.clone(), cfg_val!({ "a" => 1 }), cfg_val!({ "a" => 1, "b" => "ok" })]);
+
+  // Exact-match input with no unknown keys stays zero-copy via resolve_cow.
+  let exact = cfg_val!({ "a" => 1, "b" => "ok" });
+  assert!(matches!(s.resolve_cow(&exact).unwrap(), Cow::Borrowed(_)));
+  assert!(matches!(s.resolve_cow(&with_extra).unwrap(), Cow::Owned(_)));
+
+  // Stripping all keys produces an empty object.
+  let opt_strip = SchemaType::object().optional_field("a", s_int()).strip().build();
+  assert_eq!(opt_strip.resolve(&cfg_val!({ "u1" => 1, "u2" => 2 })).unwrap(), cfg_val!({}));
+
+  // 2. Strip combined with defaults, nested strip objects, nested defaults before & after unknown keys.
+  let inner = SchemaType::object().required_field("x", s_int()).field_with_default("y", s_int(), cfg_val!(10)).strip().build();
+  let outer = SchemaType::object().required_field("first", inner.clone()).required_field("second", inner).field_with_default("def", s_str(), cfg_val!("d")).strip().build();
+  let nested_in = cfg_val!({
+    "first" => { "x" => 1, "drop_inner" => true },
+    "drop_mid" => 42,
+    "second" => { "drop_before" => 0, "x" => 2 }
+  });
+  assert!(outer.validate(&nested_in).is_ok());
+  let nested_out = outer.resolve(&nested_in).unwrap();
+  assert_eq!(nested_out, cfg_val!({ "first" => { "x" => 1, "y" => 10 }, "second" => { "x" => 2, "y" => 10 }, "def" => "d" }));
+  assert_compiled_parity(&outer, &[nested_in]);
+
+  // 3. Strip inside arrays and unions (ancestors propagate has_defaults).
+  let arr_strip = SchemaType::array(SchemaType::object().required_field("k", s_int()).strip().build()).build();
+  let arr_in = cfg_val!([{ "k" => 1, "u" => 2 }, { "k" => 3 }]);
+  assert_eq!(arr_strip.resolve(&arr_in).unwrap(), cfg_val!([{ "k" => 1 }, { "k" => 3 }]));
+  assert_compiled_parity(&arr_strip, &[arr_in]);
+
+  let union_strip = SchemaType::union([
+    SchemaType::object().required_field("kind", SchemaType::one_of(["a"])).required_field("v", s_int()).strip().build(),
+    SchemaType::object().required_field("kind", SchemaType::one_of(["b"])).required_field("v", s_str()).strip().build(),
+  ]);
+  let u_in = cfg_val!({ "kind" => "b", "v" => "ok", "noise" => 123 });
+  assert!(union_strip.validate(&u_in).is_ok());
+  assert_eq!(union_strip.resolve(&u_in).unwrap(), cfg_val!({ "kind" => "b", "v" => "ok" }));
+  assert_compiled_parity(&union_strip, &[u_in]);
+
+  // 4. min_properties and max_properties evaluated post-strip during resolve.
+  let bounded = SchemaType::object().optional_field("a", s_int()).optional_field("b", s_int()).min_properties(1).max_properties(2).strip().build();
+  // 3 input keys -> 1 key after strip -> satisfies max_properties(2) and min_properties(1).
+  assert_eq!(bounded.resolve(&cfg_val!({ "a" => 1, "u1" => 2, "u2" => 3 })).unwrap(), cfg_val!({ "a" => 1 }));
+  // 2 input keys -> 0 keys after strip -> fails min_properties(1).
+  assert_err_contains(bounded.resolve(&cfg_val!({ "u1" => 1, "u2" => 2 })), "fewer than 1 properties");
+  // validate() checks pre-strip bounds (3 > max_properties(2)).
+  assert_err_contains(bounded.validate(&cfg_val!({ "a" => 1, "u1" => 2, "u2" => 3 })), "more than 2 properties");
+
+  // 5. merge() preserves right-hand ObjectAdditional::Strip.
+  let merged = SchemaType::object().required_field("a", s_int()).strict().build().merge(SchemaType::object().optional_field("b", s_int()).strip().build());
+  assert!(matches!(merged.kind(), SchemaKind::Object { additional: ObjectAdditional::Strip, .. }));
+  assert_eq!(merged.resolve(&cfg_val!({ "a" => 1, "extra" => 2 })).unwrap(), cfg_val!({ "a" => 1 }));
+
+  // 6. dependent_required and dependent_schemas evaluated against post-strip object.
+  let dep_strip = SchemaType::object()
+    .optional_field("a", s_int())
+    .optional_field("b", s_int())
+    .dependent_required("ghost", ["b"])
+    .dependent_schema("ghost", SchemaType::object().lenient().required_field("b", s_int()).build())
+    .strip()
+    .build();
+  // "ghost" is stripped during resolve, so neither dependent_required nor dependent_schema fires.
+  assert_eq!(dep_strip.resolve(&cfg_val!({ "a" => 1, "ghost" => true })).unwrap(), cfg_val!({ "a" => 1 }));
+  // validate() does not strip, so "ghost" triggers dependent_required("ghost", ["b"]).
+  assert_err_contains(dep_strip.validate(&cfg_val!({ "a" => 1, "ghost" => true })), "missing required field \"b\"");
+
+  // 7. Large (>8 entries) object SlotTable rebuilds cleanly after stripping.
+  let mut big_b = SchemaType::object().strip();
+  let mut big_entries = Vec::new();
+  for i in 0..16_i64 {
+    let k = format!("k{i:02}");
+    big_b = big_b.required_field(&k, s_int());
+    big_entries.push((k, cfg_val!(i)));
+    if i % 3 == 0 {
+      big_entries.push((format!("extra_{i:02}"), cfg_val!(i * 100)));
+    }
+  }
+  let big_s = big_b.build();
+  let big_res = big_s.resolve(&ConfigValue::object(big_entries)).unwrap();
+  assert_eq!(big_res.as_object().unwrap().len(), 16);
+  for i in 0..16_i64 {
+    assert_eq!(big_res.get(&format!("k{i:02}")), Some(&cfg_val!(i)));
+    assert_eq!(big_res.get(&format!("extra_{i:02}")), None);
+  }
+
+  // 8. Postcard roundtrip for Strip and discriminant preservation for Closed/Open/Schema.
+  assert_postcard_rt(&s);
+  assert_eq!(postcard::to_allocvec(&ObjectAdditional::Closed).unwrap(), vec![0]);
+  assert_eq!(postcard::to_allocvec(&ObjectAdditional::Open).unwrap(), vec![1]);
+  assert_eq!(postcard::to_allocvec(&ObjectAdditional::Strip).unwrap(), vec![3]);
+}
+
+#[test]
+fn zero_copy_resolve_cow_resolve_owned_and_precompiled_deps_and_tags() {
+  use std::borrow::Cow;
+
+  // 1. resolve_cow and resolve_owned: zero-copy when no defaults apply.
+  let no_def_s = SchemaType::object().required_field("name", s_str()).required_field("tags", SchemaType::array(s_str()).build()).build();
+  let no_def_c = no_def_s.compile();
+  let val = cfg_val!({ "name" => "alpha", "tags" => ["x", "y"] });
+  let cow = no_def_c.resolve_cow(&val).unwrap();
+  assert!(matches!(cow, Cow::Borrowed(_)));
+  assert!(std::ptr::eq(cow.as_ref(), &val));
+  assert!(matches!(no_def_s.resolve_cow(&val).unwrap(), Cow::Borrowed(_)));
+
+  // Verify resolve_owned moves through without reallocating String/Array buffers.
+  let owned_str = String::from("zero_copy_string_payload");
+  let str_ptr = owned_str.as_ptr();
+  let out_str = SchemaType::string().resolve_owned(ConfigValue::String(owned_str)).unwrap();
+  assert_eq!(out_str.as_str().unwrap().as_ptr(), str_ptr);
+
+  // When schema has defaults but all fields are already supplied, resolve_cow still borrows.
+  let with_def_s = SchemaType::object().required_field("a", s_int()).field_with_default("b", s_int(), cfg_val!(2)).build();
+  let full = cfg_val!({ "a" => 1, "b" => 5 });
+  assert!(matches!(with_def_s.resolve_cow(&full).unwrap(), Cow::Borrowed(_)));
+  assert_eq!(with_def_s.resolve_owned(full.clone()).unwrap(), full);
+  let partial = cfg_val!({ "a" => 1 });
+  let resolved_cow = with_def_s.resolve_cow(&partial).unwrap();
+  assert!(matches!(resolved_cow, Cow::Owned(_)));
+  assert_eq!(resolved_cow.into_owned(), cfg_val!({ "a" => 1, "b" => 2 }));
+  assert_eq!(with_def_s.resolve_owned(partial).unwrap(), cfg_val!({ "a" => 1, "b" => 2 }));
+
+  // 2. Dependent schema mutating an existing nested object is revalidated against outer constraints.
+  let nested_dep = SchemaType::object()
+    .optional_field("a", s_int())
+    .optional_field("cfg", SchemaType::object().optional_field("x", s_int()).optional_field("y", s_int()).max_properties(1).build())
+    .dependent_schema("a", SchemaType::object().lenient().optional_field("cfg", SchemaType::object().lenient().field_with_default("y", s_int(), cfg_val!(2)).build()).build())
+    .build();
+  assert_err_path_contains(nested_dep.resolve(&cfg_val!({ "a" => 1, "cfg" => { "x" => 1 } })), "$.cfg", "more than 1 properties");
+  assert_compiled_parity(&nested_dep, &[cfg_val!({ "a" => 1, "cfg" => { "x" => 1 } }), cfg_val!({ "a" => 1, "cfg" => {} })]);
+
+  // 3. Unified tagged-union fast path for 1, 2, 3, 4, and 10 fields (including reordered keys and errors).
+  for n_fields in [1usize, 2, 3, 4, 10] {
+    let variants: Vec<SchemaType> = (0..12)
+      .map(|vi| {
+        let mut b = SchemaType::object().required_field("tag", SchemaType::one_of([format!("t{vi:02}")]));
+        for fi in 1..n_fields {
+          b = b.required_field(&format!("f{fi:02}"), s_ir(Some(0), Some(100)));
+        }
+        b.build()
+      })
+      .collect();
+    let u = SchemaType::union(variants);
+    let mut entries: Vec<(String, ConfigValue)> = (1..n_fields).rev().map(|fi| (format!("f{fi:02}"), cfg_val!(fi as i64))).collect();
+    entries.insert(entries.len() / 2, ("tag".into(), cfg_val!("t09")));
+    let ok_v = ConfigValue::object(entries.clone());
+    assert!(u.validate(&ok_v).is_ok());
+    assert_compiled_parity(&u, std::slice::from_ref(&ok_v));
+    if n_fields > 1 {
+      let mut bad_val = entries.clone();
+      bad_val[0].1 = cfg_val!(999);
+      if bad_val[0].0 == "tag" {
+        bad_val[1].1 = cfg_val!(999);
+      }
+      assert!(u.validate(&ConfigValue::object(bad_val)).is_err());
+      let mut bad_key = entries;
+      if bad_key[0].0 == "tag" {
+        bad_key[1].0 = "unknown_key".into();
+      } else {
+        bad_key[0].0 = "unknown_key".into();
+      }
+      assert!(u.validate(&ConfigValue::object(bad_key)).is_err());
+    }
+  }
+}
