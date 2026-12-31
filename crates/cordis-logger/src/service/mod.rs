@@ -2,7 +2,7 @@ mod dispatch;
 mod logger;
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::{
@@ -89,7 +89,6 @@ struct ServiceInner {
   native: (CachePadded<AtomicU64>, u64),
   reg: Mutex<RegistryMeta>,
   ring: Mutex<RingBuffer>,
-  empty_bindings: Arc<BTreeMap<String, LogValue>>,
   span_events: AtomicU8,
   span_event_level: AtomicU8,
   clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
@@ -145,7 +144,6 @@ impl LoggerService {
         native: (CachePadded(AtomicU64::new(0)), service_id),
         reg: Mutex::new((1, Some(1))),
         ring: Mutex::new(RingBuffer { max_records: capacity, max_bytes: DEFAULT_BUFFER_MAX_BYTES, used_bytes: 0, entries: VecDeque::with_capacity(capacity.min(MAX_INITIAL_BUFFER_PREALLOC)) }),
-        empty_bindings: Arc::default(),
         span_events: AtomicU8::new(SpanEvents::NONE.bits()),
         span_event_level: AtomicU8::new(LoggerLevel::Debug.as_u8()),
         clock,
@@ -401,7 +399,7 @@ impl LoggerService {
       name.shrink_to_fit();
     }
     let shared_name = Arc::from(name.as_str());
-    Logger { name, level, bindings: Arc::clone(&self.inner.empty_bindings), flat_bindings: None, shared_name, service: self.clone() }
+    Logger { name, level, flat_bindings: None, shared_name, service: self.clone() }
   }
 
   pub(super) fn dispatch_with_span<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(

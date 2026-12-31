@@ -251,6 +251,15 @@ fn level_parsing_env_precedence_and_hierarchical_resolution() {
   cfg.set_level_filter(&LogLevelFilter::parse("info,net=debug").unwrap());
   assert_eq!(cfg.effective_level("net:tcp", None), LoggerLevel::Debug.as_u8());
   assert_eq!(cfg.effective_level("misc", None), LoggerLevel::Info.as_u8());
+
+  // Empty-key prefix handling matches PrefixMap / LogLevelFilter semantics.
+  let empty_cfg = ExporterConfig { levels: Some(HashMap::from([("".into(), 4), ("default".into(), 1)])), ..ExporterConfig::default() };
+  let mut empty_filter = LogLevelFilter::default();
+  empty_filter.set_default_level(Some(1));
+  empty_filter.set_target("", 4);
+  for query in ["", ":foo", "::foo", ":a:b", "foo", "foo:bar"] {
+    assert_eq!(Some(empty_cfg.effective_level(query, None)), empty_filter.effective_level(query), "mismatch for {query:?}");
+  }
 }
 
 #[test]

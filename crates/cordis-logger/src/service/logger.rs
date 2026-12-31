@@ -11,7 +11,6 @@ use crate::trace::{Span, SpanContext, SpanFieldsArc, SpanMeta};
 pub struct Logger {
   pub name: String,
   pub level: Option<u8>,
-  pub(super) bindings: Arc<BTreeMap<String, LogValue>>,
   pub(super) flat_bindings: Option<Arc<FlatBindings>>,
   pub(super) shared_name: Arc<str>,
   pub(super) service: LoggerService,
@@ -40,7 +39,8 @@ impl Logger {
   }
 
   pub fn bindings(&self) -> &BTreeMap<String, LogValue> {
-    &self.bindings
+    static EMPTY: BTreeMap<String, LogValue> = BTreeMap::new();
+    self.flat_bindings.as_deref().map_or(&EMPTY, FlatBindings::as_map)
   }
 
   pub fn flush(&self) {
@@ -94,17 +94,15 @@ impl Logger {
 
   pub fn child<K: Into<String>>(&self, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     let mut iter = extra.into_iter().peekable();
-    let (bindings, flat_bindings) = if iter.peek().is_none() {
-      (Arc::clone(&self.bindings), self.flat_bindings.clone())
+    let flat_bindings = if iter.peek().is_none() {
+      self.flat_bindings.clone()
     } else {
-      let mut entries: Vec<(String, LogValue)> = self.bindings.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+      let mut entries = self.flat_bindings.as_deref().map_or_else(Vec::new, |fb| fb.entries().to_vec());
       let mut budget = MAX_LOG_TOTAL_BYTES.saturating_sub(self.flat_bindings.as_deref().map_or(0, FlatBindings::approx_bytes));
       clamp_entries_into_sorted(&mut entries, iter, MAX_LOG_BINDINGS, &mut budget, None);
-      let bindings = Arc::new(entries.iter().cloned().collect::<BTreeMap<_, _>>());
-      let flat_bindings = (!entries.is_empty()).then(|| Arc::new(FlatBindings::new(entries)));
-      (bindings, flat_bindings)
+      (!entries.is_empty()).then(|| Arc::new(FlatBindings::new(entries)))
     };
-    Self { name: self.name.clone(), level: self.level, bindings, flat_bindings, shared_name: Arc::clone(&self.shared_name), service: self.service.clone() }
+    Self { name: self.name.clone(), level: self.level, flat_bindings, shared_name: Arc::clone(&self.shared_name), service: self.service.clone() }
   }
 
   fn check_enabled_with_gate(&self, gate: u64, level: u8) -> Option<u64> {

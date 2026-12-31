@@ -3,7 +3,7 @@ mod decode;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError};
 use serde::Serialize;
@@ -273,19 +273,32 @@ fn approx_entry_bytes(entry: &(String, LogValue)) -> usize {
 pub(crate) fn approx_entries_bytes(entries: &[(String, LogValue)]) -> usize {
   entries.iter().fold(0usize, |acc, entry| acc.saturating_add(approx_entry_bytes(entry)))
 }
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct FlatBindings {
   entries: Vec<(String, LogValue)>,
   approx_bytes: usize,
+  map: OnceLock<BTreeMap<String, LogValue>>,
+}
+impl PartialEq for FlatBindings {
+  fn eq(&self, other: &Self) -> bool {
+    self.entries == other.entries && self.approx_bytes == other.approx_bytes
+  }
 }
 impl FlatBindings {
   pub(crate) fn new(entries: Vec<(String, LogValue)>) -> Self {
     let approx_bytes = approx_entries_bytes(&entries);
-    Self { entries, approx_bytes }
+    Self { entries, approx_bytes, map: OnceLock::new() }
   }
   #[inline]
   pub(crate) const fn approx_bytes(&self) -> usize {
     self.approx_bytes
+  }
+  #[inline]
+  pub(crate) fn entries(&self) -> &[(String, LogValue)] {
+    &self.entries
+  }
+  pub(crate) fn as_map(&self) -> &BTreeMap<String, LogValue> {
+    self.map.get_or_init(|| self.entries.iter().cloned().collect())
   }
 }
 pub(crate) fn assign_arc<T: ?Sized>(slot: &mut Option<Arc<T>>, next: Option<&Arc<T>>) {
