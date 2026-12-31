@@ -133,6 +133,79 @@ impl Eq for DigestCache {}
 impl std::hash::Hash for DigestCache {
   fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TlsInfo {
+  #[serde(default)]
+  peer_certificate_chain: Vec<Vec<u8>>,
+  #[serde(default)]
+  version: Option<TlsVersion>,
+  #[serde(default)]
+  cipher_suite: Option<String>,
+  #[serde(default)]
+  key_exchange_group: Option<String>,
+  #[serde(default)]
+  alpn_protocol: Option<Vec<u8>>,
+}
+impl TlsInfo {
+  default_new!();
+  pub fn peer_certificate(&self) -> Option<&[u8]> {
+    self.peer_certificate_chain.first().map(Vec::as_slice)
+  }
+  pub fn peer_certificate_chain(&self) -> &[Vec<u8>] {
+    &self.peer_certificate_chain
+  }
+  pub fn version(&self) -> Option<TlsVersion> {
+    self.version
+  }
+  pub fn cipher_suite(&self) -> Option<&str> {
+    self.cipher_suite.as_deref()
+  }
+  pub fn key_exchange_group(&self) -> Option<&str> {
+    self.key_exchange_group.as_deref()
+  }
+  pub fn alpn_protocol(&self) -> Option<&[u8]> {
+    self.alpn_protocol.as_deref()
+  }
+  pub fn with_peer_certificate_chain(mut self, chain: Vec<Vec<u8>>) -> Self {
+    self.peer_certificate_chain = chain;
+    self
+  }
+  pub fn with_version(mut self, version: impl Into<Option<TlsVersion>>) -> Self {
+    self.version = version.into();
+    self
+  }
+  pub fn with_cipher_suite(mut self, cipher_suite: impl Into<String>) -> Self {
+    self.cipher_suite = Some(cipher_suite.into());
+    self
+  }
+  pub fn with_key_exchange_group(mut self, group: impl Into<String>) -> Self {
+    self.key_exchange_group = Some(group.into());
+    self
+  }
+  pub fn with_alpn_protocol(mut self, alpn: impl Into<Vec<u8>>) -> Self {
+    self.alpn_protocol = Some(alpn.into());
+    self
+  }
+  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+  pub(crate) fn from_rustls_client(conn: &rustls::ClientConnection) -> Self {
+    let peer_certificate_chain = conn.peer_certificates().map_or_else(Vec::new, |cs| cs.iter().map(|c| c.as_ref().to_vec()).collect());
+    let version = match conn.protocol_version() {
+      Some(rustls::ProtocolVersion::TLSv1_2) => Some(TlsVersion::Tls12),
+      Some(rustls::ProtocolVersion::TLSv1_3) => Some(TlsVersion::Tls13),
+      _ => None,
+    };
+    let cipher_suite = conn.negotiated_cipher_suite().map(|cs| {
+      let s = cs.suite();
+      s.as_str().map_or_else(|| format!("{s:?}"), str::to_owned)
+    });
+    let key_exchange_group = conn.negotiated_key_exchange_group().map(|g| {
+      let n = g.name();
+      n.as_str().map_or_else(|| format!("{n:?}"), str::to_owned)
+    });
+    let alpn_protocol = conn.alpn_protocol().map(<[u8]>::to_vec);
+    Self { peer_certificate_chain, version, cipher_suite, key_exchange_group, alpn_protocol }
+  }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HttpTlsConfig {
   require_pq_kex: bool,
@@ -147,6 +220,8 @@ pub struct HttpTlsConfig {
   min_tls_version: Option<TlsVersion>,
   #[serde(default)]
   max_tls_version: Option<TlsVersion>,
+  #[serde(default)]
+  tls_info: bool,
   #[serde(skip)]
   cached_digest: DigestCache,
 }
@@ -164,6 +239,7 @@ impl Default for HttpTlsConfig {
       client_identity,
       min_tls_version,
       max_tls_version,
+      tls_info: false,
       cached_digest,
     }
   }
@@ -179,7 +255,7 @@ macro_rules! tls_accessors {
 impl HttpTlsConfig {
   default_new!();
   tls_accessors!(
-    copy: [require_pq_kex: bool => with_require_pq_kex, use_webpki_roots: bool => with_webpki_roots, use_native_roots: bool => with_native_roots, session_cache_capacity: usize => with_session_cache_capacity];
+    copy: [require_pq_kex: bool => with_require_pq_kex, use_webpki_roots: bool => with_webpki_roots, use_native_roots: bool => with_native_roots, session_cache_capacity: usize => with_session_cache_capacity, tls_info: bool => with_tls_info];
     opt: [min_tls_version: TlsVersion => with_min_tls_version, max_tls_version: TlsVersion => with_max_tls_version];
     slice: [custom_ca_certs_pem => with_custom_ca_pem, custom_ca_certs_der => with_custom_ca_der];
     id: [
@@ -201,7 +277,7 @@ impl HttpTlsConfig {
     *self.cached_digest.0.get_or_init(|| {
       let mut h = cordis_integrity::Blake3Hasher::new();
       h.update(b"cordis-http:tls-config:v1");
-      h.update(&[u8::from(self.require_pq_kex), u8::from(self.use_webpki_roots), u8::from(self.use_native_roots)]);
+      h.update(&[u8::from(self.require_pq_kex), u8::from(self.use_webpki_roots), u8::from(self.use_native_roots), u8::from(self.tls_info)]);
       h.update(&(self.session_cache_capacity as u64).to_le_bytes());
       let enc_ver = |v: Option<TlsVersion>| match v {
         None => 0u8,

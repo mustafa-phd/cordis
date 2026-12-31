@@ -92,7 +92,7 @@ impl LocalPermits {
 
 #[allow(clippy::large_enum_variant)]
 enum WorkerCmd {
-  Fetch { url: Url, init: FetchInit, header_replay: Option<HeaderReplay>, tls: TlsArg, tls_digest: Option<[u8; 32]>, reply: oneshot::Sender<Result<HttpResponse, HttpError>> },
+  Fetch { url: Url, init: FetchInit, header_replay: Option<HeaderReplay>, tls: TlsArg, tls_digest: Option<[u8; 32]>, capture_tls_info: bool, reply: oneshot::Sender<Result<HttpResponse, HttpError>> },
   Shutdown,
 }
 
@@ -281,12 +281,12 @@ impl NtexHttpTransport {
                 break;
               };
               match cmd {
-                WorkerCmd::Fetch { url, init, header_replay, tls, tls_digest, reply } => {
+                WorkerCmd::Fetch { url, init, header_replay, tls, tls_digest, capture_tls_info, reply } => {
                   if !reply.is_closed() {
                     let env_cl = Rc::clone(&env);
                     drop(ntex::rt::spawn(async move {
                       let _permit = permit;
-                      execute_fetch(env_cl, url, init, header_replay, tls, tls_digest, reply).await;
+                      execute_fetch(env_cl, url, init, header_replay, tls, tls_digest, capture_tls_info, reply).await;
                     }));
                   }
                 }
@@ -334,31 +334,35 @@ impl Drop for NtexHttpTransport {
 
 impl NtexHttpTransport {
   pub(crate) fn fetch_with_replay(&self, url: Url, init: FetchInit, header_replay: Option<HeaderReplay>) -> FetchFuture {
-    type PrepOk<'a> = (&'a [mpsc::Sender<WorkerCmd>], TlsArg, Option<[u8; 32]>);
+    type PrepOk<'a> = (&'a [mpsc::Sender<WorkerCmd>], TlsArg, Option<[u8; 32]>, bool);
     let prep = (|| -> Result<PrepOk<'_>, HttpError> {
       ensure!(!self.is_closed() && self.worker_count > 0, net_err(&init.method, url.as_str(), "transport closed"));
       crate::client::check_abort(init.signal.as_ref())?;
       #[cfg(feature = "tls")]
-      let (tls, tls_digest) = match (init.tls.as_deref(), init.http_version) {
-        (None, HttpVersionPolicy::Auto) => (Arc::clone(self.default_tls.as_ref().ok_or_else(|| net_err(&init.method, url.as_str(), "transport closed"))?), None),
-        (None, ver) => {
-          static DEFAULT_TLS_CFG: OnceLock<HttpTlsConfig> = OnceLock::new();
-          let cfg = self.cfg.tls.as_ref().unwrap_or_else(|| DEFAULT_TLS_CFG.get_or_init(HttpTlsConfig::default));
-          cached_http_rustls_client_config_for_version(cfg, ver).map(|(b, _)| (b, None))?
-        }
-        (Some(cfg), ver) => cached_http_rustls_client_config_for_version(cfg, ver).map(|(b, d)| (b, Some(d)))?,
+      let (tls, tls_digest, capture_tls_info) = {
+        let capture = init.tls.as_deref().or(self.cfg.tls.as_ref()).is_some_and(HttpTlsConfig::tls_info);
+        let (tls, dig) = match (init.tls.as_deref(), init.http_version) {
+          (None, HttpVersionPolicy::Auto) => (Arc::clone(self.default_tls.as_ref().ok_or_else(|| net_err(&init.method, url.as_str(), "transport closed"))?), None),
+          (None, ver) => {
+            static DEFAULT_TLS_CFG: OnceLock<HttpTlsConfig> = OnceLock::new();
+            let cfg = self.cfg.tls.as_ref().unwrap_or_else(|| DEFAULT_TLS_CFG.get_or_init(HttpTlsConfig::default));
+            cached_http_rustls_client_config_for_version(cfg, ver).map(|(b, _)| (b, None))?
+          }
+          (Some(cfg), ver) => cached_http_rustls_client_config_for_version(cfg, ver).map(|(b, d)| (b, Some(d)))?,
+        };
+        (tls, dig, capture)
       };
       #[cfg(not(feature = "tls"))]
-      let (tls, tls_digest) = {
+      let (tls, tls_digest, capture_tls_info) = {
         ensure!(!url.scheme().eq_ignore_ascii_case("https"), HttpError::config_error("HTTPS requests require the `tls` feature"));
         ensure!(!init.proxy.as_ref().is_some_and(|p| p.is_https()), HttpError::config_error("HTTPS proxies require the `tls` feature"));
         ensure!(init.tls.is_none(), HttpError::config_error("custom TLS configuration requires the `tls` feature"));
-        ((), None)
+        ((), None, false)
       };
       let ws = self.ensure_workers().map_err(|r| net_err(&init.method, url.as_str(), r))?;
-      (ensure!(!ws.is_empty(), net_err(&init.method, url.as_str(), "worker unavailable")), Ok((ws, tls, tls_digest))).1
+      (ensure!(!ws.is_empty(), net_err(&init.method, url.as_str(), "worker unavailable")), Ok((ws, tls, tls_digest, capture_tls_info))).1
     })();
-    let (workers, tls, tls_digest) = match prep {
+    let (workers, tls, tls_digest, capture_tls_info) = match prep {
       Ok(v) => v,
       Err(e) => return Box::pin(async move { Err(e) }),
     };
@@ -381,7 +385,7 @@ impl NtexHttpTransport {
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
     let method_for_err = (signal.is_some() || req_timeout.is_some()).then(|| init.method.clone());
     let url_for_err = req_timeout.map(|_| sanitize_parsed_url(&url));
-    match workers[slot].try_send(WorkerCmd::Fetch { url, init, header_replay, tls, tls_digest, reply: tx }) {
+    match workers[slot].try_send(WorkerCmd::Fetch { url, init, header_replay, tls, tls_digest, capture_tls_info, reply: tx }) {
       Ok(()) => {
         if signal.is_none() && req_timeout.is_none() {
           Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err("GET", "", "worker dropped reply"))) })

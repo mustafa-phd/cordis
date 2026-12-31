@@ -1,3 +1,5 @@
+#[cfg(feature = "tls")]
+use super::connect::tls_info_key;
 use super::connect::{HAPPY_EYEBALLS_DELAY, PreconnectGuard, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
 use super::errors::{classify_client_error, classify_dns_error, classify_io_error, classify_payload_error, classify_ssrf_error, net_err};
 use super::pool::{AuthorityKeyRef, ClientPoolKeyRef, PoolKeyBase, PoolTarget, TcpSocketOptions, WorkerEnv, build_dedicated_client, get_or_build_client};
@@ -48,8 +50,10 @@ async fn run_with_timeout_and_abort<F: Future<Output = T>, T>(fut: F, to_spec: O
   super::race_timeout_and_abort(fut, to_spec, sig, m, u, timeout).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_fetch(
-  env: Rc<WorkerEnv>, url: Url, mut init: FetchInit, mut header_replay: Option<HeaderReplay>, tls: TlsArg, tls_digest: Option<[u8; 32]>, mut reply: oneshot::Sender<Result<HttpResponse, HttpError>>,
+  env: Rc<WorkerEnv>, url: Url, mut init: FetchInit, mut header_replay: Option<HeaderReplay>, tls: TlsArg, tls_digest: Option<[u8; 32]>, capture_tls_info: bool,
+  mut reply: oneshot::Sender<Result<HttpResponse, HttpError>>,
 ) {
   let head_fut = async {
     crate::client::check_abort(init.signal.as_ref())?;
@@ -158,6 +162,7 @@ pub(super) async fn execute_fetch(
     let capture_trailers = init.capture_trailers.unwrap_or(true);
     let base = PoolKeyBase {
       tls_digest: key_tls,
+      capture_tls_info,
       http_version: init.http_version,
       no_keep_alive: no_ka,
       capture_trailers,
@@ -311,16 +316,17 @@ pub(super) async fn execute_fetch(
       init.body = RequestBody::NativeBytes { data: bytes_to_native(data), content_type };
     }
     let addr_count = resolved_pinned.as_ref().map_or(1, Vec::len);
-    let (mut last_res, mut winning_addr) = (None, None);
+    let (mut last_res, mut winning_addr, mut winning_tls_store) = (None, None, None);
     for idx in 0..addr_count {
       let (attempt_to, addr, is_last) = (remaining_to()?, resolved_pinned.as_ref().map(|v| v[idx]), idx + 1 == addr_count);
       winning_addr = addr;
       let isolation = if no_ka { None } else { env.authority_targets.borrow_mut().resolve(auth_key, addr, ka_lifetime) };
       let pool_key = shared_pool_key.with_isolation(isolation);
-      let client = match &pending_req_trailers {
+      let (client, tls_store) = match &pending_req_trailers {
         Some(slot) => build_dedicated_client(&env, &init, pool_key, &tls, Rc::clone(slot)),
         None => get_or_build_client(&env, &init, pool_key, &tls),
       };
+      winning_tls_store = tls_store;
       let take_body = |b: &mut RequestBody, clone: bool| if clone { b.try_clone_replayable().unwrap_or_else(|| std::mem::take(b)) } else { std::mem::take(b) };
       let owned_hdrs = if let Some(replay) = &header_replay {
         Some(if idx == 0 { std::mem::take(&mut init.headers) } else { replay.rebuild() })
@@ -398,12 +404,19 @@ pub(super) async fn execute_fetch(
     let raw_trailer_id = resp_headers.remove(INTERNAL_TRAILER_ID_HEADER);
     let is_h1_chunked = capture_trailers && http_version == Some(HttpVersion::Http11) && has_te && !is_empty;
     let h1_trailers: Option<SlotState> = is_h1_chunked.then(|| raw_trailer_id.and_then(|vals| vals.first().and_then(|s| parse_trailer_id(s))).and_then(|id| env.trailer_registry.take(id))).flatten();
+    #[cfg(feature = "tls")]
+    let tls_info = if is_https { winning_tls_store.as_ref().and_then(|s| s.borrow_mut().get(&tls_info_key(target_host, target_port, winning_addr)).cloned()) } else { None };
+    #[cfg(not(feature = "tls"))]
+    let tls_info = {
+      let _ = winning_tls_store;
+      None
+    };
     let sanitized_url = sanitize_parsed_url_owned(url);
     let payload = resp.take_payload();
-    Ok((payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, is_empty, is_upgrade, decl_len, is_h1_chunked, h1_trailers))
+    Ok((payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, tls_info, is_empty, is_upgrade, decl_len, is_h1_chunked, h1_trailers))
   };
   let Ok(head_res) = crate::select_either(head_fut, reply.closed()).await else { return };
-  let (mut payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, is_empty, is_upgrade, decl_len, is_h1_chunked, h1_trailers) = match head_res {
+  let (mut payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, tls_info, is_empty, is_upgrade, decl_len, is_h1_chunked, h1_trailers) = match head_res {
     Ok(v) => v,
     Err(e) => return drop(reply.send(Err(e))),
   };
@@ -411,7 +424,7 @@ pub(super) async fn execute_fetch(
     |rx: TrailersRx, method: std::borrow::Cow<'static, str>, url: String| -> TrailersFuture { Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err(&method, &url, "transport closed"))) }) };
   let finish_resp = |mut body: ResponseBody, url: String| {
     body.set_declared_content_length(decl_len);
-    HttpResponse::from_parts(status, status_text, resp_headers, url, body, http_version, remote_addr)
+    HttpResponse::from_parts(status, status_text, resp_headers, url, body, http_version, remote_addr, tls_info)
   };
   bail_if!(is_empty, drop(reply.send(Ok(finish_resp(ResponseBody::empty(), sanitized_url)))));
   let upgrade_done = |len: u64| is_upgrade && decl_len.is_some_and(|n| len >= n);
