@@ -202,9 +202,14 @@ pub(super) fn collect_diff_leaf_refs_buf<'a>(v: &'a ConfigValue, prefix: &mut St
     _ => {}
   }
 }
-type EnvOverrideSpec<'a> = (Option<&'a BTreeMap<String, EnvValueSource>>, Option<&'a str>, &'a str, &'a [(String, String)]);
+pub(crate) struct EnvOverrideSpec<'a> {
+  pub(crate) env_sources: Option<&'a BTreeMap<String, EnvValueSource>>,
+  pub(crate) env_prefix: Option<&'a str>,
+  pub(crate) env_separator: &'a str,
+  pub(crate) cli_overrides: &'a [(String, String)],
+}
 pub(crate) fn apply_env_and_overrides_generic<'a, E: EnvLookup>(
-  merged: &ConfigValue, env_lookup: &E, env_iter: impl Iterator<Item = (&'a str, &'a str)>, (env_sources, env_prefix, env_separator, cli_overrides): EnvOverrideSpec<'_>,
+  merged: &ConfigValue, env_lookup: &E, env_iter: impl Iterator<Item = (&'a str, &'a str)>, EnvOverrideSpec { env_sources, env_prefix, env_separator, cli_overrides }: EnvOverrideSpec<'_>,
   file_origins: Option<&mut OriginMap>,
 ) -> Result<(ConfigValue, OriginMap), Vec<InterpolationIssue>> {
   let (mut pos_vars, mut issues) = (HashMap::new(), Vec::new());

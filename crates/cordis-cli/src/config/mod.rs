@@ -526,7 +526,7 @@ pub fn resolve_config_sync_with_separator(
     }
   }
   let env_map = env_res.loaded.env.as_map();
-  let spec = (Some(&env_res.loaded.sources), env_prefix, env_separator, cli_overrides);
+  let spec = EnvOverrideSpec { env_sources: Some(&env_res.loaded.sources), env_prefix, env_separator, cli_overrides };
   let (resolved_value, env_origins) = apply_env_and_overrides_generic(&merged, env_map, env_map.iter().map(|(k, v)| (k.as_str(), v.as_str())), spec, Some(&mut file_origins)).map_err(|issues| {
     issues
       .iter()
@@ -542,5 +542,5 @@ pub fn resolve_config_sync_with_separator(
 }
 
 mod interp;
-pub(crate) use interp::apply_env_and_overrides_generic;
 use interp::*;
+pub(crate) use interp::{EnvOverrideSpec, apply_env_and_overrides_generic};

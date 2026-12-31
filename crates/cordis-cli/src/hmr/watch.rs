@@ -51,7 +51,15 @@ impl WasmHmr {
   fn snapshot_template_caches(&self) -> Vec<TemplateCacheSnapshot> {
     lock(&self.inner.template_caches)
       .iter()
-      .map(|(&k, e)| (k, Arc::clone(&e.cache), e.service.clone(), e.root_dir.clone(), e.norm_root_dir.clone(), e.canon_root.clone(), Arc::clone(&e.known_paths)))
+      .map(|(&key, e)| TemplateCacheSnapshot {
+        key,
+        cache: Arc::clone(&e.cache),
+        service: e.service.clone(),
+        root_dir: e.root_dir.clone(),
+        norm_root_dir: e.norm_root_dir.clone(),
+        canon_root: e.canon_root.clone(),
+        known_paths: Arc::clone(&e.known_paths),
+      })
       .collect()
   }
   fn apply_updated_template_known(&self, updated: Vec<(usize, Arc<HashSet<PathBuf>>)>) {
@@ -473,24 +481,45 @@ impl WasmHmr {
       for (path, _) in &events_owned {
         canon_cache.entry(path.as_path()).or_insert_with(|| cordis_fs::canonicalize_best_effort(path));
       }
-      let prepared: Vec<(&Path, Option<&Path>, cordis_fs::WatchEventKind, bool)> =
-        events_owned.iter().map(|(path, kind)| (path.as_path(), canon_cache.get(path.as_path()).and_then(|c| c.as_deref()), *kind, cordis_template::is_template_path(path))).collect();
-      type IoErrInfo = (std::io::ErrorKind, String);
-      let mut anchor_cache: cordis_integrity::FxHashMap<&Path, Result<cordis_fs::CapDir, IoErrInfo>> = Default::default();
-      let mut source_cache: cordis_integrity::FxHashMap<(usize, &Path, &Path, usize), Result<String, IoErrInfo>> = Default::default();
-      let caches: Vec<_> = caches
-        .into_iter()
-        .map(|(ckey, cache, service, root_dir, norm_root_dir, canon_root, known)| {
-          let canon_root = root_dir.as_deref().and_then(|r| std::fs::canonicalize(r).ok().or_else(|| cordis_fs::canonicalize_best_effort(r))).map(Arc::from).or(canon_root);
-          (ckey, cache, service, root_dir, norm_root_dir, canon_root, known)
+      #[derive(Clone, Copy)]
+      struct PreparedTemplateEvent<'a> {
+        norm_path: &'a Path,
+        canon_path: Option<&'a Path>,
+        kind: cordis_fs::WatchEventKind,
+        is_tpl: bool,
+      }
+      #[derive(PartialEq, Eq, Hash)]
+      struct TemplateSourceCacheKey<'a> {
+        ev_idx: usize,
+        anchor_root: &'a Path,
+        rel_path: &'a Path,
+        max_source_bytes: usize,
+      }
+      let prepared: Vec<PreparedTemplateEvent<'_>> = events_owned
+        .iter()
+        .map(|(path, kind)| PreparedTemplateEvent {
+          norm_path: path.as_path(),
+          canon_path: canon_cache.get(path.as_path()).and_then(|c| c.as_deref()),
+          kind: *kind,
+          is_tpl: cordis_template::is_template_path(path),
         })
         .collect();
-      for (ckey, cache, service, root_dir, norm_root_dir, canon_root, known) in &caches {
+      type IoErrInfo = (std::io::ErrorKind, String);
+      let mut anchor_cache: cordis_integrity::FxHashMap<&Path, Result<cordis_fs::CapDir, IoErrInfo>> = Default::default();
+      let mut source_cache: cordis_integrity::FxHashMap<TemplateSourceCacheKey<'_>, Result<String, IoErrInfo>> = Default::default();
+      let caches: Vec<_> = caches
+        .into_iter()
+        .map(|mut snap| {
+          snap.canon_root = snap.root_dir.as_deref().and_then(|r| std::fs::canonicalize(r).ok().or_else(|| cordis_fs::canonicalize_best_effort(r))).map(Arc::from).or(snap.canon_root);
+          snap
+        })
+        .collect();
+      for TemplateCacheSnapshot { key: ckey, cache, service, root_dir, norm_root_dir, canon_root, known_paths: known } in &caches {
         let root_ref = canon_root.as_deref();
         let false = (root_dir.is_some() && root_ref.is_none()) else { continue };
         let (mut known_state, mut touched, mut needs_dir_recovery, mut pre_evict_known) = ((Arc::clone(known), false), false, false, None::<Arc<HashSet<PathBuf>>>);
         let max_source_bytes = Self::template_max_source_bytes(service.as_ref());
-        for (ev_idx, &(norm_path, canon_path, kind, is_tpl)) in prepared.iter().enumerate() {
+        for (ev_idx, &PreparedTemplateEvent { norm_path, canon_path, kind, is_tpl }) in prepared.iter().enumerate() {
           if Self::is_dir_recovery_kind(kind) && root_ref.map_or_else(|| canon_path.is_some(), |cr| canon_path.is_some_and(|cp| cp.starts_with(cr))) {
             if root_dir.is_none() && pre_evict_known.is_none() {
               pre_evict_known = Some(Arc::clone(&known_state.0));
@@ -502,7 +531,7 @@ impl WasmHmr {
           let Some(key) = Self::resolve_cache_key(cache, canon_path, root_ref, &roots) else { continue };
           let Some((anchor_root, rel_path)) = Self::resolve_anchored_read_target(norm_path, canon_path, norm_root_dir.as_deref(), root_ref, &roots) else { continue };
           touched = true;
-          let read_res = source_cache.entry((ev_idx, anchor_root, rel_path, max_source_bytes)).or_insert_with(|| {
+          let read_res = source_cache.entry(TemplateSourceCacheKey { ev_idx, anchor_root, rel_path, max_source_bytes }).or_insert_with(|| {
             let anchor = anchor_cache.entry(anchor_root).or_insert_with(|| cordis_fs::open_dir_nofollow(anchor_root).map_err(|e| (e.kind(), e.to_string())));
             match anchor {
               Ok(dir) => cordis_fs::read_bounded_string_in_dir(dir, rel_path, norm_path, max_source_bytes).map_err(|e| (e.kind(), e.to_string())),
@@ -544,7 +573,7 @@ impl WasmHmr {
       let mut all_errors = Vec::new();
       let updated = caches
         .into_iter()
-        .map(|(ckey, cache, service, root_dir, _, canon_root, prev_known)| {
+        .map(|TemplateCacheSnapshot { key: ckey, cache, service, root_dir, canon_root, known_paths: prev_known, .. }| {
           let single;
           let scan_roots: &[(Arc<Path>, bool)] = if let Some(cr) = canon_root {
             single = [(cr, true)];

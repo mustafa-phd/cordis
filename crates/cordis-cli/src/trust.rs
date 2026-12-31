@@ -6,7 +6,6 @@ use cordis_package_wasm::parse_blake3_hex;
 use serde::Serialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_UPDATE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 
@@ -19,8 +18,8 @@ fn ser_blake3_hex_vec<S: serde::Serializer>(hashes: &[Blake3Hash], s: S) -> Resu
   seq.end()
 }
 
-pub(crate) fn now_unix_secs() -> Result<u64, String> {
-  SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "system clock precedes UNIX epoch".to_owned()).map(|d| d.as_secs())
+pub(crate) fn now_unix_secs(at_method: &'static str) -> Result<u64, String> {
+  cordis_integrity::current_unix_secs(at_method).map_err(|e| e.to_string())
 }
 
 fn role_names(roles: KeyRoles) -> Vec<String> {
@@ -296,7 +295,7 @@ fn finalize_signed_trust_update(
   (action, err_label): (&str, &str), store_path: PathBuf, store: &mut TrustStore, target_key_id: Blake3Hash, out_path: Option<&str>, explicit_expires_at: Option<u64>,
   sign: impl FnOnce(u64, u64) -> Result<cordis_integrity::SignedTrustStoreUpdate, cordis_integrity::IntegrityError>,
 ) -> Result<TrustUpdateOutput, String> {
-  let now = now_unix_secs()?;
+  let now = now_unix_secs("apply_signed_update_at")?;
   let next_version = next_store_version(store)?;
   let expires_at = resolve_expires_at(explicit_expires_at, now)?;
   let update = sign(next_version, expires_at).map_err(|e| format!("sign {err_label}: {e}"))?;
@@ -426,7 +425,7 @@ pub fn run_trust_apply(o: &TrustApplyOptions) -> Result<TrustApplyOutput, String
   let counter_signer_key_id = update.body.counter_signature.as_ref().map(|c| c.key_id);
   let now = match o.now {
     Some(ts) => ts,
-    None => now_unix_secs()?,
+    None => now_unix_secs("apply_signed_update_at")?,
   };
   let signer_key_id = store.apply_signed_update_at(&update, now).map_err(|e| format!("apply trust store update: {e}"))?;
   write_trust_store_atomic(&store_path, &store, true)?;

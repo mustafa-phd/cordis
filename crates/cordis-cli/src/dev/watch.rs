@@ -55,7 +55,7 @@ pub(super) fn log_hmr_reload_events(events: &[ReloadEvent], output: CliOutputOpt
   });
 }
 #[cfg(feature = "hmr")]
-pub(super) async fn sync_hmr_wasm_plugins_async(hmr: &WasmHmr, include: &Include, fs: &Fs, extra_dirs: &[PathBuf]) {
+async fn sync_hmr_wasm_plugins_async(hmr: &WasmHmr, include: &Include, fs: &Fs, extra_dirs: &[PathBuf]) {
   let (plugins, hmr_b) = (include.wasm_plugins(), hmr.clone());
   let plugins_b = plugins.clone();
   _ = tokio::task::spawn_blocking(move || sync_hmr_wasm_plugins(&hmr_b, &plugins_b)).await;

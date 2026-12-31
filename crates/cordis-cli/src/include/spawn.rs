@@ -271,7 +271,7 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
       let inner = start_inner(&iso, &init, &env).await?;
       struct SpecControllerState {
         config: ConfigValue,
-        realms: HashMap<String, cordis_core::RealmId>,
+        realms: HashMap<String, RealmId>,
         inner: Option<Fiber>,
         aborted: bool,
       }
@@ -328,9 +328,14 @@ pub(super) fn resolve_effective_tree(
   let mut combined = if overlay_layers.is_empty() { Vec::new() } else { overlay_layers_to_patches(base_items, &overlay_layers.iter().map(Vec::as_slice).collect::<Vec<_>>()) };
   combined.extend_from_slice(programmatic_patches);
   let candidate = if combined.is_empty() { base_items.to_vec() } else { apply_patches(base_items, &combined).data };
-  let (resolved, _) =
-    crate::config::apply_env_and_overrides_generic(&ConfigValue::Array(candidate), env, env.iter().map(|(k, v)| (k.as_str(), v.as_str())), (None, env_prefix, env_separator, cli_overrides), None)
-      .map_err(LoadReconcileError::EnvInterpolation)?;
+  let (resolved, _) = crate::config::apply_env_and_overrides_generic(
+    &ConfigValue::Array(candidate),
+    env,
+    env.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    crate::config::EnvOverrideSpec { env_sources: None, env_prefix, env_separator, cli_overrides },
+    None,
+  )
+  .map_err(LoadReconcileError::EnvInterpolation)?;
   Ok(match resolved {
     ConfigValue::Array(items) => items,
     _ => Vec::new(),

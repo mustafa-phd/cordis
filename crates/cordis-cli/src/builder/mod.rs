@@ -137,7 +137,7 @@ fn manifest_defines_workspace(dir: &Path) -> bool {
   let path = dir.join("Cargo.toml");
   path.is_file() && cordis_fs::read_bounded_string_nofollow(&path, MAX_CONFIG_FILE_BYTES).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()).and_then(|v| v.get("workspace").cloned()).is_some()
 }
-pub(crate) fn has_cargo_lock_for_dir(dir: &Path) -> bool {
+fn has_cargo_lock_for_dir(dir: &Path) -> bool {
   let start = canonicalize_best_effort(dir).unwrap_or_else(|| dir.to_path_buf());
   let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
   for anc in start.ancestors().take_while(|a| home.as_deref() != Some(*a)) {
@@ -170,9 +170,7 @@ pub(crate) fn try_source_watch_filter(tc: PluginToolchain, watch: &[String], ext
     if is_dir { allowed_watch_rel(rel, &extra_ignore, im.as_ref()).is_some() } else { matches_source_watch_path_with_globs(rel, tc, wm.as_ref(), &extra_ext, &extra_ignore, im.as_ref()) }
   })))
 }
-pub(crate) fn canonical_key_path(p: &Path) -> PathBuf {
-  canonicalize_best_effort(p).unwrap_or_else(|| p.to_path_buf())
-}
+use crate::canonical_key_path;
 #[doc(hidden)]
 pub fn predecrypt_signing_keys(cli_key_path: Option<&Path>, cli_key: Option<Arc<MlDsa65SecretKey>>, specs: &[ResolvedPluginBuild]) -> BuildResult<SignKeyCache> {
   let mut cache = SignKeyCache::new();
@@ -642,7 +640,7 @@ pub fn format_build_summary_lines(sum: &BuildSummary, quiet: bool, color_stdout:
 pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl Future<Output = ()>) -> BuildResult<i32> {
   run_build_with_trust_keys(opts, exec, shutdown).await.map(|(code, _)| code)
 }
-pub async fn run_build_with_trust_keys(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl Future<Output = ()>) -> BuildResult<(i32, Vec<cordis_integrity::MlDsa65PublicKey>)> {
+pub async fn run_build_with_trust_keys(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl Future<Output = ()>) -> BuildResult<(i32, Vec<MlDsa65PublicKey>)> {
   #[cfg(not(feature = "json"))]
   let false = opts.json else { return Err(bmsg("`cordis build --json` requires the `json` feature")) };
   let base_process_env = resolve_base_process_env(exec.process_env, exec.cli_env);

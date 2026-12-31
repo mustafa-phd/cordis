@@ -53,7 +53,7 @@ impl WasmHmr {
     manifest.validate().map_err(HmrError::WasmHost)?;
     let limits = crate::wasm_host::validate_manifest_policy(l, &manifest).map_err(HmrError::WasmHost)?;
     let existing_key = lock(&self.inner.plugins).get_key_value(p).map(|(k, _)| k.clone());
-    let key = existing_key.unwrap_or_else(|| Self::canon(p));
+    let key = existing_key.unwrap_or_else(|| crate::canonical_key_path(p));
     let (digest, sig_digest, manifest_digest) = (
       Self::hash_bounded_file(&key, limits.max_wasm_module_bytes).unwrap_or(Blake3Hash::ZERO),
       Self::hash_bounded_file(&wasm_signature_sidecar_path(&key), MAX_SIGNATURE_FILE_BYTES),
@@ -79,7 +79,7 @@ impl WasmHmr {
   pub fn unregister(&self, path: impl AsRef<Path>) -> bool {
     let p = path.as_ref();
     lock(&self.inner.plugins).remove(p).is_some() || {
-      let c = Self::canon(p);
+      let c = crate::canonical_key_path(p);
       c != p && lock(&self.inner.plugins).remove(&c).is_some()
     }
   }
@@ -111,7 +111,7 @@ impl WasmHmr {
     if let Some(entry) = lock(&self.inner.plugins).get(p) {
       return Some(f(entry));
     }
-    let c = Self::canon(p);
+    let c = crate::canonical_key_path(p);
     if c == p {
       return None;
     }
@@ -122,7 +122,7 @@ impl WasmHmr {
       return Some((k.clone(), v.clone()));
     }
     let owned = p.to_path_buf();
-    let c = tokio::task::spawn_blocking(move || Self::canon(&owned)).await.unwrap_or_else(|_| p.to_path_buf());
+    let c = tokio::task::spawn_blocking(move || crate::canonical_key_path(&owned)).await.unwrap_or_else(|_| p.to_path_buf());
     lock(&self.inner.plugins).get_key_value(&c).map(|(k, v)| (k.clone(), v.clone()))
   }
   pub fn publish_event(&self, event: ReloadEvent) -> HmrEventEnvelope {
@@ -233,7 +233,7 @@ impl WasmHmr {
     #[cfg(feature = "template")]
     self.record_watch_fs(fs);
     let input = dir.into();
-    let root = Self::resolve_file_root(fs, &input).map(|p| Self::canon(&p));
+    let root = Self::resolve_file_root(fs, &input).map(|p| crate::canonical_key_path(&p));
     let watcher = fs.watch_with(input, self.watch_dir_options()).map_err(HmrError::Fs)?;
     match self.finish_watch_dir(Arc::clone(&watcher), root) {
       Ok(w) => Ok(w),
@@ -256,7 +256,7 @@ impl WasmHmr {
       }
     }
     let input = dir.into();
-    let root = if let Some(p) = Self::resolve_file_root(fs, &input) { tokio::task::spawn_blocking(move || Self::canon(&p)).await.ok() } else { None };
+    let root = if let Some(p) = Self::resolve_file_root(fs, &input) { tokio::task::spawn_blocking(move || crate::canonical_key_path(&p)).await.ok() } else { None };
     let mut pending = PendingWatcherGuard { watcher: fs.watch_async_with(input, self.watch_dir_options()).await.map_err(HmrError::Fs)?, disarmed: false };
     pending.watcher.wait_ready().await.map_err(HmrError::Fs)?;
     #[cfg(feature = "template")]
@@ -283,7 +283,7 @@ impl WasmHmr {
       return out;
     }
     let targets: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    let canonicalized = tokio::task::spawn_blocking(move || targets.into_iter().map(|raw| (Self::canon(&raw), raw)).collect::<Vec<_>>()).await.unwrap_or_default();
+    let canonicalized = tokio::task::spawn_blocking(move || targets.into_iter().map(|raw| (crate::canonical_key_path(&raw), raw)).collect::<Vec<_>>()).await.unwrap_or_default();
     let (mut seen, mut out) = (HashSet::new(), Vec::with_capacity(canonicalized.len()));
     for (c, raw) in canonicalized {
       let ev = if !seen.insert(c) { ReloadEvent::Skipped { path: raw.to_string_lossy().into_owned(), reason: "duplicate".into() } } else { self.reload_one(&raw, false).await };
@@ -430,7 +430,7 @@ impl WasmHmr {
               let mut seen = HashSet::with_capacity(css_events.len());
               let mut out = Vec::with_capacity(css_events.len());
               for (p, root) in css_events {
-                let c = Self::canon(&p);
+                let c = crate::canonical_key_path(&p);
                 let cs = c.to_string_lossy();
                 if !is_css_path(&cs) || !seen.insert(c.clone()) {
                   continue;
@@ -497,9 +497,6 @@ impl WasmHmr {
   }
   fn hash_bounded_file(path: &Path, max_bytes: usize) -> Option<Blake3Hash> {
     cordis_fs::read_bounded_bytes(path, max_bytes).ok().map(|b| blake3_hash(&b))
-  }
-  pub(super) fn canon(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
   }
   pub fn sidecar_manifest_wasm_name(file_name: &str) -> Option<String> {
     fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {

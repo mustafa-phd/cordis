@@ -254,11 +254,34 @@ pub(crate) async fn spawn_wasm_inner_fiber(
   let preloaded_manifest = wasm.manifest_registry.resolve(decl.spec_id(), name).cloned();
   let ignore_decl_id = decl.spec_id().is_some_and(|id| wasm.manifest_registry.is_synthetic_cli_id(id));
   let wrapper_inject = decl_inject.clone();
-  let shared = Arc::new((path, manifest, loader, wasm.plugins.clone(), preloaded_manifest, decl_inject, wasm.base_dir.clone(), pre_verified, Arc::clone(&wasm.cli_inject), ignore_decl_id));
+  struct SharedWasmSpawnState {
+    path: PathBuf,
+    manifest: Arc<WasmPluginManifest>,
+    loader: WasmPluginLoader,
+    table: WasmPluginTable,
+    preloaded_manifest: Option<WasmPluginManifest>,
+    decl_inject: Inject,
+    base_dir: Option<PathBuf>,
+    pre_verified: Mutex<Option<(Vec<u8>, cordis_package_wasm::WasmSignedEnvelope)>>,
+    cli_inject: Arc<[String]>,
+    ignore_decl_id: bool,
+  }
+  let shared = Arc::new(SharedWasmSpawnState {
+    path,
+    manifest,
+    loader,
+    table: wasm.plugins.clone(),
+    preloaded_manifest,
+    decl_inject,
+    base_dir: wasm.base_dir.clone(),
+    pre_verified,
+    cli_inject: Arc::clone(&wasm.cli_inject),
+    ignore_decl_id,
+  });
   let wrapper = CoreComponent::from_executor(Arc::new(move |ctx, raw_cfg| {
     let shared = Arc::clone(&shared);
     Box::pin(async move {
-      let (path, manifest, loader, table, preloaded_manifest, decl_inject, base_dir, pre_verified, cli_inject, ignore_decl_id) = &*shared;
+      let SharedWasmSpawnState { path, manifest, loader, table, preloaded_manifest, decl_inject, base_dir, pre_verified, cli_inject, ignore_decl_id } = &*shared;
       let cur = raw_cfg.downcast::<ConfigValue>().map_err(|_| cerr("wasm config mismatch"))?;
       let false = matches!(cur.get("disabled"), Some(ConfigValue::Bool(true))) else { return Ok(EffectOutput::None) };
       let cur_routes = parse_decl_wasi_http_routes(&cur)?;

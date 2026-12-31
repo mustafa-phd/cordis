@@ -327,12 +327,12 @@ pub enum TargetState {
   File,
 }
 pub fn run_add_with_args(o: ScaffoldOptions, a: AddArgs, cwd: &Path) -> i32 {
-  run_add_with_args_reader(o, a, cwd, &mut std::io::stdin().lock())
+  run_add_with_args_reader(&o, &a, cwd, &mut std::io::stdin().lock())
 }
 #[doc(hidden)]
-pub fn run_add_with_args_reader<R: BufRead>(o: ScaffoldOptions, a: AddArgs, cwd: &Path, r: &mut R) -> i32 {
+pub fn run_add_with_args_reader<R: BufRead>(o: &ScaffoldOptions, a: &AddArgs, cwd: &Path, r: &mut R) -> i32 {
   let c = o.output.color.should_color_stderr();
-  add_run_inner(&o, &a, cwd, r).err().map_or(0, |e| (eprintln!("{} {e}", if c { "\x1b[1;31merror\x1b[0m" } else { "error" }), 1).1)
+  add_run_inner(o, a, cwd, r).err().map_or(0, |e| (eprintln!("{} {e}", if c { "\x1b[1;31merror\x1b[0m" } else { "error" }), 1).1)
 }
 const ADD_PLUGIN_TEMPLATES: &[BuiltinTemplate] = &[BuiltinTemplate::WasmPlugin, BuiltinTemplate::WasiHttp, BuiltinTemplate::WasiCloud];
 const ADD_OMITTED_FILES: &[&str] = &["cordis.yml", "rust-toolchain.toml", ".gitignore"];
@@ -611,12 +611,12 @@ fn add_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &AddArgs, cwd: &Path, r: &m
   Ok(())
 }
 pub fn run_scaffold_with_args(o: ScaffoldOptions, a: CreateArgs, cwd: &Path) -> i32 {
-  run_scaffold_with_args_reader(o, a, cwd, &mut std::io::stdin().lock())
+  run_scaffold_with_args_reader(&o, &a, cwd, &mut std::io::stdin().lock())
 }
 #[doc(hidden)]
-pub fn run_scaffold_with_args_reader<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path, r: &mut R) -> i32 {
+pub fn run_scaffold_with_args_reader<R: BufRead>(o: &ScaffoldOptions, a: &CreateArgs, cwd: &Path, r: &mut R) -> i32 {
   let c = o.output.color.should_color_stderr();
-  scaffold_run_inner(&o, &a, cwd, r).err().map_or(0, |e| (eprintln!("{} {e}", if c { "\x1b[1;31merror\x1b[0m" } else { "error" }), 1).1)
+  scaffold_run_inner(o, a, cwd, r).err().map_or(0, |e| (eprintln!("{} {e}", if c { "\x1b[1;31merror\x1b[0m" } else { "error" }), 1).1)
 }
 #[doc(hidden)]
 pub fn ensure_safe_overwrite_target(root: &Path, cwd: &Path, proj: &str) -> Result<(), String> {

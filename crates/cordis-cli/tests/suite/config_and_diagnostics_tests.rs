@@ -681,51 +681,22 @@ async fn include_watch_reconciles_atomic_temp_file_rename() {
 }
 #[tokio::test]
 async fn include_watch_dispose_during_confirmation_window_exits_promptly() {
-  struct NotifyOnBrokenReadFs {
-    inner: LocalFs,
-    observed_broken: Arc<Notify>,
-  }
-  impl FsProvider for NotifyOnBrokenReadFs {
-    fn capabilities(&self) -> cordis_fs::Capabilities {
-      self.inner.capabilities()
-    }
-    fn supported_ops(&self) -> cordis_fs::SupportedOps {
-      self.inner.supported_ops()
-    }
-    fn read(&self, url: Url, opts: cordis_fs::ReadOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ReadResult>> {
-      if let Ok(p) = url.to_file_path()
-        && std::fs::read(&p).is_ok_and(|b| b.windows(7).any(|w| w == b"[broken"))
-      {
-        self.observed_broken.notify_waiters();
-      }
-      self.inner.read(url, opts, ctx)
-    }
-    fn read_bytes(&self, url: Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<Vec<u8>>> {
-      let (fut, notify) = (self.inner.read_bytes(url, ctx), Arc::clone(&self.observed_broken));
-      Box::pin(async move {
-        let b = fut.await?;
-        if b.windows(7).any(|w| w == b"[broken") {
-          notify.notify_waiters();
-        }
-        Ok(b)
-      })
-    }
-    fn stat(&self, url: Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::Stats>> {
-      self.inner.stat(url, follow, ctx)
-    }
-    fn realpath(&self, url: Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::RealpathResult>> {
-      self.inner.realpath(url, ctx)
-    }
-    fn watch(&self, watcher: Arc<cordis_fs::Watcher>) -> cordis_fs::FsResult<Box<dyn FnOnce() + Send + Sync + 'static>> {
-      self.inner.watch(watcher)
-    }
-  }
   let ws = TestProject::new("watch-dispose-confirm").with_config("- id: app\n  name: item\n");
   let comps = ComponentMap::new();
   comps.register("item", Component::new(|_| Ok(EffectOutput::None)));
   let obs = Arc::new(Notify::new());
+  let obs_c = Arc::clone(&obs);
   let fs = Fs::with_base_url(Url::from_directory_path(ws.path()).unwrap()).unwrap();
-  let _m = fs.mount("file:", Arc::new(NotifyOnBrokenReadFs { inner: LocalFs::new(), observed_broken: Arc::clone(&obs) })).unwrap();
+  let provider = crate::common::HookFsProvider::local().with_on_read(move |url, bytes| {
+    let broken = match bytes {
+      Some(b) => b.windows(7).any(|w| w == b"[broken"),
+      None => url.to_file_path().is_ok_and(|p| std::fs::read(&p).is_ok_and(|b| b.windows(7).any(|w| w == b"[broken"))),
+    };
+    if broken {
+      obs_c.notify_waiters();
+    }
+  });
+  let _m = fs.mount("file:", Arc::new(provider)).unwrap();
   let inc = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await.unwrap();
   inc.settle().await.unwrap();
   let entered = obs.notified();
@@ -2771,42 +2742,18 @@ fn cli_verbose_emits_stderr_diagnostics_and_preserves_stdout_for_config_check_do
 
 #[tokio::test]
 async fn include_config_watcher_is_non_recursive_and_ignores_nested_config_and_overlay_files() {
-  struct InspectWatchFs {
-    inner: LocalFs,
-    recursive_flags: Arc<Mutex<Vec<bool>>>,
-  }
-  impl FsProvider for InspectWatchFs {
-    fn capabilities(&self) -> cordis_fs::Capabilities {
-      self.inner.capabilities()
-    }
-    fn supported_ops(&self) -> cordis_fs::SupportedOps {
-      self.inner.supported_ops()
-    }
-    fn read(&self, url: Url, opts: cordis_fs::ReadOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ReadResult>> {
-      self.inner.read(url, opts, ctx)
-    }
-    fn read_bytes(&self, url: Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<Vec<u8>>> {
-      self.inner.read_bytes(url, ctx)
-    }
-    fn stat(&self, url: Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::Stats>> {
-      self.inner.stat(url, follow, ctx)
-    }
-    fn realpath(&self, url: Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::RealpathResult>> {
-      self.inner.realpath(url, ctx)
-    }
-    fn watch(&self, watcher: Arc<cordis_fs::Watcher>) -> cordis_fs::FsResult<Box<dyn FnOnce() + Send + Sync + 'static>> {
-      self.recursive_flags.lock().unwrap().push(watcher.options().recursive);
-      self.inner.watch(watcher)
-    }
-  }
-
   let ws = TestProject::new("watch-nonrecursive-include").with_config("- id: app\n  name: counter\n  config:\n    count: 1\n");
   ws.create_dir("nested");
   let comps = ComponentMap::new();
   let (latest, updated) = crate::common::register_latest_int_recorder(&comps, "counter", "count");
   let recursive_flags = Arc::new(Mutex::new(Vec::new()));
+  let flags = Arc::clone(&recursive_flags);
   let fs = Fs::with_base_url(Url::from_directory_path(ws.path()).unwrap()).unwrap();
-  let _m = fs.mount("file:", Arc::new(InspectWatchFs { inner: LocalFs::new(), recursive_flags: Arc::clone(&recursive_flags) })).unwrap();
+  let provider = crate::common::HookFsProvider::local().with_on_watch(move |watcher, inner| {
+    flags.lock().unwrap().push(watcher.options().recursive);
+    inner.watch(Arc::clone(watcher))
+  });
+  let _m = fs.mount("file:", Arc::new(provider)).unwrap();
   let inc = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), mode: Some("dev".into()), watch: true, ..Default::default() }, comps).await.unwrap();
   inc.settle().await.unwrap();
 
