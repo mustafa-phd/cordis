@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::{io::AsyncReadExt, sync::Semaphore};
 pub(crate) type BuildResult<T> = Result<T, BuildError>;
+pub(crate) type SignKeyCache = HashMap<PathBuf, Arc<MlDsa65SecretKey>>;
 pub const DEFAULT_BUILD_CMD_TIMEOUT: Duration = Duration::from_secs(600);
 fn read_stream_bounded_sync<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
   let mut out = Vec::new();
@@ -147,14 +148,39 @@ pub(crate) fn try_source_watch_filter(tc: PluginToolchain, watch: &[String], ext
     if is_dir { allowed_watch_rel(rel, &extra_ignore, im.as_ref()).is_some() } else { matches_source_watch_path_with_globs(rel, tc, wm.as_ref(), &extra_ext, &extra_ignore, im.as_ref()) }
   })))
 }
-pub(crate) fn prepare_builds(
-  path: &str, opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)],
-) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> {
+pub(crate) fn canonical_key_path(p: &Path) -> PathBuf {
+  canonicalize_best_effort(p).unwrap_or_else(|| p.to_path_buf())
+}
+#[doc(hidden)]
+pub fn predecrypt_signing_keys(cli_key_path: Option<&Path>, cli_key: Option<Arc<MlDsa65SecretKey>>, specs: &[ResolvedPluginBuild]) -> BuildResult<SignKeyCache> {
+  let mut cache = SignKeyCache::new();
+  if let (Some(p), Some(k)) = (cli_key_path, cli_key) {
+    cache.insert(canonical_key_path(p), k);
+  }
+  for p in specs.iter().filter_map(|s| s.sign_key_path.as_deref()) {
+    if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(canonical_key_path(p)) {
+      e.insert(Arc::new(load_secret_key(p).map_err(bmsg)?));
+    }
+  }
+  Ok(cache)
+}
+pub(crate) fn resolve_specs_sync(path: &str, opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)]) -> BuildResult<Vec<ResolvedPluginBuild>> {
   let p = Path::new(path);
   let resolved = resolve_config_sync(p, env, env_prefix, config_overrides).map_err(bmsg)?;
-  let specs = resolve_plugin_builds(parent_dir_or_dot(p), &extract_plugin_builds(&resolved.value)?, opts)?;
-  let key = opts.sign_key.as_deref().map(|k| load_secret_key(Path::new(k)).map(Arc::new)).transpose().map_err(bmsg)?;
-  Ok((specs, key))
+  resolve_plugin_builds(parent_dir_or_dot(p), &extract_plugin_builds(&resolved.value)?, opts)
+}
+pub(crate) fn prepare_signing_keys_for_specs(opts: &BuildRunOptions, specs: &[ResolvedPluginBuild]) -> BuildResult<(Option<Arc<MlDsa65SecretKey>>, SignKeyCache)> {
+  let cli_key_path = opts.sign_key.as_deref().map(resolve_cli_sign_key_path);
+  let cli_key = cli_key_path.as_deref().map(|p| load_secret_key(p).map(Arc::new)).transpose().map_err(bmsg)?;
+  let cache = predecrypt_signing_keys(cli_key_path.as_deref(), cli_key.clone(), specs)?;
+  Ok((cli_key, cache))
+}
+pub(crate) fn prepare_builds(
+  path: &str, opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)],
+) -> BuildResult<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>, SignKeyCache)> {
+  let specs = resolve_specs_sync(path, opts, env, env_prefix, config_overrides)?;
+  let (key, cache) = prepare_signing_keys_for_specs(opts, &specs)?;
+  Ok((specs, key, cache))
 }
 pub(crate) async fn load_env_async(path: &str, env_opts: &EnvLoadOptions, env_map: Option<&BTreeMap<String, String>>) -> BuildResult<CliEnvResult> {
   let (path, env_opts, env_map) = (path.to_owned(), env_opts.clone(), env_map.cloned());
@@ -328,7 +354,7 @@ pub(crate) fn print_build_summary_with_output(sum: &BuildSummary, output: CliOut
   err.into_iter().for_each(|l| eprintln!("{l}"));
 }
 pub fn matches_source_watch_path_with_globs(
-  rel_path: &str, _tc: PluginToolchain, watch_matcher: Option<&GlobMatcher>, extra_ext: &[String], extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>,
+  rel_path: &str, tc: PluginToolchain, watch_matcher: Option<&GlobMatcher>, extra_ext: &[String], extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>,
 ) -> bool {
   let Some(t) = allowed_watch_rel(rel_path, extra_ignore, ignore_matcher) else { return false };
   let p = Path::new(&t);
@@ -336,8 +362,26 @@ pub fn matches_source_watch_path_with_globs(
   if let Some(wm) = watch_matcher {
     return wm.is_match(&t) || has_extra_ext();
   }
-  let false = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(n, "Cargo.toml" | "Cargo.lock")) else { return true };
-  p.extension().and_then(|e| e.to_str()).is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "rs" | "toml" | "wit")) || has_extra_ext()
+  let name = p.file_name().and_then(|n| n.to_str());
+  let ext = p.extension().and_then(|e| e.to_str());
+  match tc {
+    PluginToolchain::Rust => {
+      name.is_some_and(|n| matches!(n, "Cargo.toml" | "Cargo.lock" | "build.rs")) || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "rs" | "toml" | "wit")) || has_extra_ext()
+    }
+    PluginToolchain::Auto => {
+      name.is_some_and(|n| {
+        matches!(
+          n,
+          "Cargo.toml" | "Cargo.lock" | "go.mod" | "go.sum" | "pyproject.toml" | "requirements.txt" | "package.json" | "tsconfig.json" | "build.zig" | "build.zig.zon" | "Makefile" | "CMakeLists.txt"
+        )
+      }) || ext.is_some_and(|e| {
+        matches!(
+          e.to_ascii_lowercase().as_str(),
+          "go" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" | "py" | "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx" | "zig" | "rs" | "wit" | "toml" | "sh"
+        )
+      }) || has_extra_ext()
+    }
+  }
 }
 pub fn matches_source_watch_path_with_filters(rel_path: &str, tc: PluginToolchain, extra_ext: &[String], extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> bool {
   matches_source_watch_path_with_globs(rel_path, tc, None, extra_ext, extra_ignore, ignore_matcher)
@@ -450,19 +494,64 @@ type PreparedBuildPlan = (Option<PathBuf>, Option<String>, Vec<ResolvedBuildStep
 pub async fn build_all_plugins_with_signing_and_env(
   specs: &[ResolvedPluginBuild], jobs: Option<usize>, cli_key: Option<Arc<MlDsa65SecretKey>>, env_map: Option<&BTreeMap<String, String>>,
 ) -> BuildSummary {
+  build_all_plugins_with_key_cache(specs, jobs, cli_key, None, env_map).await
+}
+pub(crate) async fn build_all_plugins_with_key_cache(
+  specs: &[ResolvedPluginBuild], jobs: Option<usize>, cli_key: Option<Arc<MlDsa65SecretKey>>, preloaded: Option<&SignKeyCache>, env_map: Option<&BTreeMap<String, String>>,
+) -> BuildSummary {
+  let mut uncached: Vec<(PathBuf, PathBuf)> = Vec::new();
+  let mut seen_uncached = HashSet::new();
+  for p in specs.iter().filter_map(|s| s.sign_key_path.as_deref()) {
+    let canon = canonical_key_path(p);
+    if !preloaded.is_some_and(|c| c.contains_key(&canon)) && seen_uncached.insert(canon.clone()) {
+      uncached.push((canon, p.to_path_buf()));
+    }
+  }
+  let loaded: HashMap<PathBuf, Result<Arc<MlDsa65SecretKey>, String>> = if uncached.is_empty() {
+    HashMap::new()
+  } else {
+    tokio::task::spawn_blocking(move || {
+      let mut out = HashMap::with_capacity(uncached.len());
+      for (canon, raw) in uncached {
+        out.insert(canon, load_secret_key(&raw).map(Arc::new));
+      }
+      out
+    })
+    .await
+    .unwrap_or_default()
+  };
   let sem = Arc::new(Semaphore::new(jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, std::num::NonZero::get)).max(1)));
   let shared_env = env_map.map(|m| Arc::new(m.clone()));
   let hs: Vec<_> = specs
     .iter()
     .cloned()
     .map(|spec| {
-      let (sem, key, env) = (Arc::clone(&sem), cli_key.clone(), shared_env.clone());
+      let resolved_key: Result<Option<Arc<MlDsa65SecretKey>>, BuildError> = match spec.sign_key_path.as_deref() {
+        Some(p) => {
+          let canon = canonical_key_path(p);
+          if let Some(k) = preloaded.and_then(|c| c.get(&canon)) {
+            Ok(Some(Arc::clone(k)))
+          } else {
+            match loaded.get(&canon) {
+              Some(Ok(k)) => Ok(Some(Arc::clone(k))),
+              Some(Err(e)) => Err(bmsg(e)),
+              None => Err(bmsg(format!("failed to load signing key `{}`", p.display()))),
+            }
+          }
+        }
+        None => Ok(cli_key.clone()),
+      };
+      let (sem, env) = (Arc::clone(&sem), shared_env.clone());
       tokio::spawn(async move {
+        let key = match resolved_key {
+          Ok(k) => k,
+          Err(error) => return PluginBuildOutcome::Failed { id: spec.id, error },
+        };
         let Ok(_p) = sem.acquire_owned().await else {
           return PluginBuildOutcome::Failed { id: spec.id, error: bmsg("build semaphore closed") };
         };
         let step_env = if spec.uses_preset_build { None } else { env.as_deref() };
-        match build_single_plugin_with_signing_and_env(&spec, key, step_env).await {
+        match exec::build_single_plugin_with_resolved_key(&spec, key, step_env, DEFAULT_BUILD_CMD_TIMEOUT, MAX_CMD_OUTPUT_BYTES).await {
           Ok(ok) => PluginBuildOutcome::Success(ok),
           Err(error) => PluginBuildOutcome::Failed { id: spec.id, error },
         }
@@ -501,10 +590,14 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
   let base_process_env = resolve_base_process_env(exec.process_env, exec.cli_env);
   let mut current_env = if let Some(e) = exec.cli_env { e.clone() } else { load_env_async(&opts.path, &opts.env, Some(&base_process_env)).await? };
   let (env_prefix, config_overrides, output) = (opts.env.env_prefix.as_deref(), opts.config_overrides.as_slice(), exec.output);
-  let (mut specs, key) = prepare_filtered_builds_async(&opts.path, &opts.build, &current_env, env_prefix, config_overrides, &opts.plugins).await?;
+  let (mut specs, key, key_cache) = prepare_filtered_builds_async(&opts.path, &opts.build, &current_env, env_prefix, config_overrides, &opts.plugins).await?;
+  let key_cache = Arc::new(key_cache);
   let emit = |sum: &BuildSummary| -> BuildResult<()> {
     #[cfg(feature = "json")]
-    let false = opts.json else { return (println!("{}", format_build_summary_json(sum)?), Ok(())).1 };
+    let false = opts.json else {
+      let rendered = if opts.watch { format_build_summary_json_compact(sum)? } else { format_build_summary_json(sum)? };
+      return (println!("{rendered}"), Ok(())).1;
+    };
     (print_build_summary_with_output(sum, output), Ok(())).1
   };
   if specs.is_empty() {
@@ -512,13 +605,13 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
     let false = opts.json else { return emit(&BuildSummary::default()).map(|()| 0) };
     return Ok(((!output.quiet).then(|| println!("No plugin builds configured in {}", opts.path)), 0).1);
   }
-  let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(current_env.loaded.env.as_map())).await;
+  let sum = build_all_plugins_with_key_cache(&specs, opts.build.jobs, key.clone(), Some(&key_cache), Some(current_env.loaded.env.as_map())).await;
   emit(&sum)?;
   let true = opts.watch else { return Ok(i32::from(!sum.all_succeeded())) };
   let spec = crate::dev::WatchReloadSpec::new(opts.path.clone(), opts.build.clone(), opts.env.clone(), base_process_env, config_overrides.to_vec(), opts.plugins.clone());
   crate::dev::run_build_watch_loop(&mut specs, &mut current_env, spec, DEFAULT_DEV_DEBOUNCE_MS, exec.ready, shutdown, |dirty, env_map| {
-    let (key, jobs) = (key.clone(), opts.build.jobs);
-    async move { emit(&build_all_plugins_with_signing_and_env(&dirty, jobs, key, Some(&env_map)).await) }
+    let (key, cache, jobs) = (key.clone(), Arc::clone(&key_cache), opts.build.jobs);
+    async move { emit(&build_all_plugins_with_key_cache(&dirty, jobs, key, Some(&cache), Some(&env_map)).await) }
   })
   .await?;
   Ok(0)
@@ -526,11 +619,11 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
 
 mod exec;
 mod validate;
+use exec::{build_single_plugin_with_timeout, prepare_filtered_builds_async};
+pub(crate) use exec::{check_unselected_signed, collect_build_trust_keys_with_cache, prepare_builds_async, select_plugin_ids};
+pub use exec::{collect_build_trust_keys, collect_build_trust_keys_for_options};
 #[cfg(feature = "json")]
 #[doc(hidden)]
-pub use exec::format_build_summary_json;
-use exec::{build_single_plugin_with_timeout, prepare_filtered_builds_async};
-pub(crate) use exec::{check_unselected_signed, prepare_builds_async, select_plugin_ids};
-pub use exec::{collect_build_trust_keys, collect_build_trust_keys_for_options};
+pub use exec::{format_build_summary_json, format_build_summary_json_compact};
 use validate::{CARGO_METADATA_TIMEOUT, MAX_CARGO_METADATA_BYTES, PRESET_BUILD_HOST_ENV_ALLOWLIST, validate_rust_plugin_source_with_artifact};
 pub(crate) use validate::{check_plugin_build_toolchains, install_rust_wasm_target};

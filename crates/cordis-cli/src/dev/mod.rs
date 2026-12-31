@@ -1,4 +1,4 @@
-use crate::builder::{PluginBuildOutcome, ResolvedPluginBuild, build_all_plugins_with_signing_and_env};
+use crate::builder::{PluginBuildOutcome, ResolvedPluginBuild, SignKeyCache, build_all_plugins_with_key_cache};
 use crate::cli::{CliOutputOptions, DevOptions};
 #[cfg(not(feature = "hmr"))]
 use crate::ensure;
@@ -156,10 +156,11 @@ pub fn diff_plugin_specs(prev: &[ResolvedPluginBuild], next: &[ResolvedPluginBui
   (prev.len() != next.len() || !changed.is_empty(), changed)
 }
 async fn refresh_dev_trust_keys(
-  allow_unsigned_wasm: bool, key: Option<Arc<cordis_integrity::MlDsa65SecretKey>>, specs: Vec<ResolvedPluginBuild>,
+  allow_unsigned_wasm: bool, key: Option<Arc<cordis_integrity::MlDsa65SecretKey>>, key_cache: Arc<SignKeyCache>, specs: Vec<ResolvedPluginBuild>,
 ) -> crate::builder::BuildResult<Vec<cordis_integrity::MlDsa65PublicKey>> {
   let false = allow_unsigned_wasm else { return Ok(Vec::new()) };
-  crate::blocking(move || crate::builder::collect_build_trust_keys(key.as_deref(), &specs), |e| crate::builder::bctx("load plugin signing public keys task failed", e)).await
+  crate::blocking(move || crate::builder::collect_build_trust_keys_with_cache(key.as_deref(), &specs, Some(&key_cache)), |e| crate::builder::bctx("load plugin signing public keys task failed", e))
+    .await
 }
 pub fn browser_open_command(url: &str) -> (&'static str, Vec<String>) {
   #[cfg(target_os = "macos")]
@@ -214,14 +215,13 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
   let base_process_env = resolve_base_process_env(exec.process_env, exec.cli_env);
   let mut current_env = if let Some(e) = exec.cli_env { e.clone() } else { crate::builder::load_env_async(&cfg_path_str, &opts.env, Some(&base_process_env)).await? };
   let (output, ready) = (exec.output, exec.ready);
-  let shortcut_rx =
-    exec.shortcut_rx.or_else(|| (exec.enable_tty_shortcuts && should_enable_dev_shortcuts(std::io::IsTerminal::is_terminal(&std::io::stdin()), output.quiet)).then(spawn_tty_shortcut_reader));
   #[cfg(not(feature = "hmr"))]
   ensure(!opts.hmr_port_explicit, || {
     crate::builder::bmsg(format!("`--hmr-port {}` requires the `hmr` feature, which is not enabled in this build; rebuild with `--features hmr` or `--features full-services`", opts.hmr_port))
   })?;
   _ = (opts.config.apply_output_log_level(output), opts.config.mode = opts.config.mode.or_else(|| Some(current_env.mode.clone())));
-  let (mut specs, mut key) = crate::builder::prepare_builds_async(&cfg_path_str, &opts.build, &current_env, opts.config.env.env_prefix.as_deref(), &opts.config.config_overrides).await?;
+  let (mut specs, mut key, key_cache) = crate::builder::prepare_builds_async(&cfg_path_str, &opts.build, &current_env, opts.config.env.env_prefix.as_deref(), &opts.config.config_overrides).await?;
+  let key_cache = Arc::new(key_cache);
   if !opts.plugins.is_empty() {
     let selected = crate::builder::select_plugin_ids(&specs, &opts.plugins, &cfg_path_str)?;
     if !opts.config.allow_unsigned_wasm {
@@ -242,12 +242,13 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
     .await?;
     key = Some(Arc::new(kp.secret_key().clone()));
   }
-  let (mut extra_trust_keys, win) = (refresh_dev_trust_keys(opts.config.allow_unsigned_wasm, key.clone(), specs.clone()).await?, Duration::from_millis(opts.debounce_ms.max(10)));
+  let (mut extra_trust_keys, win) =
+    (refresh_dev_trust_keys(opts.config.allow_unsigned_wasm, key.clone(), Arc::clone(&key_cache), specs.clone()).await?, Duration::from_millis(opts.debounce_ms.max(10)));
   let DevWatchContext { fs, _fs_mount, tx, mut rx, overflow, fs_debounce_ms, mut plugin_ws, config_ws } = start_watch_context(&specs, &cfg_path_str, opts.debounce_ms).await?;
   let reload_spec = Arc::new(WatchReloadSpec::new(cfg_path_str, opts.build.clone(), opts.config.env.clone(), base_process_env.clone(), opts.config.config_overrides.clone(), opts.plugins.clone()));
   tokio::pin!(shutdown);
   if !opts.skip_build && !specs.is_empty() {
-    let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(current_env.loaded.env.as_map())).await;
+    let sum = build_all_plugins_with_key_cache(&specs, opts.build.jobs, key.clone(), Some(&key_cache), Some(current_env.loaded.env.as_map())).await;
     crate::builder::print_build_summary_with_output(&sum, output);
     if !sum.all_succeeded() {
       let mut failed: HashSet<String> = sum.outcomes.iter().zip(specs.iter()).filter(|&(o, _)| matches!(o, PluginBuildOutcome::Failed { .. })).map(|(_, sp)| sp.id.clone()).collect();
@@ -264,14 +265,14 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
         let force_all = reloaded.updated.is_some() || env_changed;
         let (specs_updated, rebuild) = reloaded.apply(&mut specs, &mut plugin_ws, &batch.items, force_all, Some(&failed));
         if specs_updated {
-          extra_trust_keys = refresh_dev_trust_keys(opts.config.allow_unsigned_wasm, key.clone(), specs.clone())
+          extra_trust_keys = refresh_dev_trust_keys(opts.config.allow_unsigned_wasm, key.clone(), Arc::clone(&key_cache), specs.clone())
             .await
             .unwrap_or_else(|e| (eprintln!("cordis dev: failed to refresh dev trust keys after config reload: {e}"), Vec::new()).1);
           failed = specs.iter().map(|sp| sp.id.clone()).collect();
           let false = specs.is_empty() else { break };
         }
         let false = rebuild.is_empty() else { continue };
-        let rsum = rebuild_dev_plugins(&rebuild, opts.build.jobs, key.clone(), current_env.loaded.env.as_map(), opts.clear_screen, output).await;
+        let rsum = rebuild_dev_plugins(&rebuild, opts.build.jobs, key.clone(), Some(&key_cache), current_env.loaded.env.as_map(), opts.clear_screen, output).await;
         rebuild.iter().zip(rsum.outcomes.iter()).for_each(|(sp, o)| _ = if matches!(o, PluginBuildOutcome::Success(_)) { failed.remove(&sp.id) } else { failed.insert(sp.id.clone()) });
       }
     }
@@ -315,6 +316,8 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
   let (hmr_url, hmr_fallback) = (hmr_server.as_ref().map(|srv| format!("http://{}", srv.addr())), "disabled");
   #[cfg(not(feature = "hmr"))]
   let (hmr_url, hmr_fallback): (Option<String>, &str) = (None, if opts.no_hmr { "disabled" } else { "unavailable" });
+  let shortcut_rx =
+    exec.shortcut_rx.or_else(|| (exec.enable_tty_shortcuts && should_enable_dev_shortcuts(std::io::IsTerminal::is_terminal(&std::io::stdin()), output.quiet)).then(spawn_tty_shortcut_reader));
   let (hmr_status, active_mode) = (hmr_url.as_deref().unwrap_or(hmr_fallback), opts.config.mode.as_deref().unwrap_or(&current_env.mode));
   maybe_clear_dev_screen(opts.clear_screen, output);
   if !output.quiet {
@@ -328,7 +331,8 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
   let open_url = |rt: &NativeRuntime| active_dev_server_url(rt).or_else(|| hmr_url.clone());
   opts.open.as_deref().into_iter().for_each(|p| open_dev_browser(open_url(&rt).as_deref(), Some(p)));
   let (has_runtime_env_watch, bg_state) = (rt.env_watch_count() > 0, Arc::new(std::sync::Mutex::new((specs, plugin_ws, Arc::new(current_env.loaded.env.as_map().clone())))));
-  let (bg_state_main, kc, jobs, live_env, initial_specs, ov_task) = (Arc::clone(&bg_state), key, opts.build.jobs, rt.live_env(), lock(&bg_state).0.len(), Arc::clone(&overflow));
+  let (bg_state_main, kc, key_cache_bg, jobs, live_env, initial_specs, ov_task) =
+    (Arc::clone(&bg_state), key, key_cache, opts.build.jobs, rt.live_env(), lock(&bg_state).0.len(), Arc::clone(&overflow));
   let (wasm_loader_bg, trust_keys_bg, allow_unsigned_bg) = (rt.wasm_loader().clone(), opts.config.trust_keys.clone(), opts.config.allow_unsigned_wasm);
   let (base_dir_bg, cfg_dir_bg) = (base_dir, cfg_dir);
   #[cfg(feature = "hmr")]
@@ -359,8 +363,8 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
   let task = tokio::spawn(async move {
     let deb = dev_watch_debouncer(win, initial_specs);
     run_debounced_channel_loop(rx, ov_task, deb, move |batch| {
-      let (bg_state, reload_spec, kc, live_env, fs_bg, tx_bg, ov_bg) =
-        (Arc::clone(&bg_state), Arc::clone(&reload_spec), kc.clone(), live_env.clone(), fs_bg.clone(), tx_bg.clone(), Arc::clone(&ov_bg));
+      let (bg_state, reload_spec, kc, key_cache_bg, live_env, fs_bg, tx_bg, ov_bg) =
+        (Arc::clone(&bg_state), Arc::clone(&reload_spec), kc.clone(), Arc::clone(&key_cache_bg), live_env.clone(), fs_bg.clone(), tx_bg.clone(), Arc::clone(&ov_bg));
       let (wasm_loader_bg, trust_keys_bg, base_dir_bg, cfg_dir_bg) = (wasm_loader_bg.clone(), trust_keys_bg.clone(), base_dir_bg.clone(), cfg_dir_bg.clone());
       #[cfg(feature = "hmr")]
       let (hmr_bg, include_bg) = (hmr_bg.clone(), include_bg.clone());
@@ -381,7 +385,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
         };
         if let Some(new_specs) = updated_specs {
           let res: crate::builder::BuildResult<_> = async {
-            let extra = refresh_dev_trust_keys(false, kc.clone(), new_specs).await?;
+            let extra = refresh_dev_trust_keys(false, kc.clone(), Arc::clone(&key_cache_bg), new_specs).await?;
             let (tk, bd, cd) = (trust_keys_bg.clone(), base_dir_bg.clone(), cfg_dir_bg.clone());
             crate::blocking(
               move || crate::runtime::build_runtime_trust_store(&tk, &extra, Some(&bd), Some(&cd)).map_err(crate::builder::bmsg),
@@ -397,7 +401,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
         }
         if !dirty.is_empty() {
           let build_env = reloaded_env_map.unwrap_or_else(|| if has_runtime_env_watch { live_env.snapshot() } else { Arc::clone(&lock(&bg_state).2) });
-          let sum = rebuild_dev_plugins(&dirty, jobs, kc, build_env.as_ref(), clear_screen_bg, output).await;
+          let sum = rebuild_dev_plugins(&dirty, jobs, kc, Some(&key_cache_bg), build_env.as_ref(), clear_screen_bg, output).await;
           #[cfg(feature = "hmr")]
           if let Some(ref hmr_bg) = hmr_bg {
             let mut rebuilt = Vec::new();

@@ -2080,3 +2080,250 @@ fn format_build_summary_json_matches_expected_wire_schema() {
     })
   );
 }
+
+#[cfg(feature = "json")]
+#[test]
+fn format_build_summary_json_compact_emits_single_line_ndjson() {
+  use cordis_cli::{BuildError, BuildSummary, PluginBuildOutcome, PluginBuildSuccess, format_build_summary_json, format_build_summary_json_compact};
+
+  let empty = format_build_summary_json_compact(&BuildSummary::default()).unwrap();
+  assert!(!empty.contains('\n'), "compact build summary JSON must be single-line NDJSON: {empty}");
+  assert_eq!(serde_json::from_str::<serde_json::Value>(&empty).unwrap(), serde_json::json!({ "ok": true, "outcomes": [] }));
+
+  let mixed = BuildSummary {
+    outcomes: vec![
+      PluginBuildOutcome::Success(PluginBuildSuccess { id: "alpha".into(), output_path: PathBuf::from("dist/alpha.wasm"), bytes: 256, duration_ms: 9, signed: true }),
+      PluginBuildOutcome::Failed { id: "beta".into(), error: BuildError::Message("line1\nline2".into()) },
+    ],
+  };
+  let compact = format_build_summary_json_compact(&mixed).unwrap();
+  assert!(!compact.contains('\n'), "compact build summary JSON must escape embedded newlines: {compact}");
+  assert_eq!(serde_json::from_str::<serde_json::Value>(&compact).unwrap(), serde_json::from_str::<serde_json::Value>(&format_build_summary_json(&mixed).unwrap()).unwrap());
+}
+
+#[cfg(all(unix, feature = "json"))]
+crate::common::mt_test!(cli_build_json_watch_emits_valid_single_line_ndjson_per_cycle, async {
+  use std::process::Stdio;
+  use tokio::io::{AsyncBufReadExt, BufReader};
+
+  let dir = TestProject::new("cli-build-json-watch-ndjson");
+  let _ = dir.create_dir("go-plug/cmd");
+  let stub_wasm = dir.write_file("stub.wasm", VALID_COMPONENT_WASM);
+  let out_wasm = dir.join("go-plug.wasm");
+  let go_file = dir.write_file("go-plug/cmd/main.go", "package main\n");
+  let cfg_path = dir
+    .write_file("cordis.yml", format!("builds:\n  - id: go-plug\n    source: ./go-plug\n    output: ./go-plug.wasm\n    build: [sh, -c, \"cp '{}' '{}'\"]\n", stub_wasm.display(), out_wasm.display()));
+  let bin = env!("CARGO_BIN_EXE_cordis");
+  let mut child = tokio::process::Command::new(bin).args(["build", "--no-env", "--json", "--watch", &ps(&cfg_path)]).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+  let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+  let mut line1 = String::new();
+  let n1 = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line1)).await.expect("timed out waiting for initial NDJSON line").unwrap();
+  assert!(n1 > 0, "expected initial NDJSON line from `cordis build --json --watch`");
+  let v1: serde_json::Value = serde_json::from_str(line1.trim_end()).expect("first watch cycle must be valid single-line JSON");
+  assert_eq!(v1["ok"], true);
+  assert_eq!(v1["outcomes"][0]["id"], "go-plug");
+  assert_eq!(v1["outcomes"][0]["status"], "success");
+
+  let mut line2 = String::new();
+  let mut tick = tokio::time::interval(Duration::from_millis(50));
+  let mut rev = 2u32;
+  let n2 = tokio::time::timeout(Duration::from_secs(10), async {
+    loop {
+      tokio::select! {
+        res = reader.read_line(&mut line2) => break res.unwrap(),
+        _ = tick.tick() => {
+          wr(&go_file, format!("package main // edit {rev}\n"));
+          rev += 1;
+        }
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for rebuild NDJSON line");
+  assert!(n2 > 0, "expected second NDJSON line after editing Go source");
+  let v2: serde_json::Value = serde_json::from_str(line2.trim_end()).expect("second watch cycle must be valid single-line JSON");
+  assert_eq!(v2["ok"], true);
+  assert_eq!(v2["outcomes"][0]["id"], "go-plug");
+  assert_eq!(v2["outcomes"][0]["status"], "success");
+
+  let _ = child.kill().await;
+  let _ = child.wait().await;
+});
+
+#[test]
+fn polyglot_custom_toolchain_watch_matches_polyglot_sources_and_ignores_build_dirs() {
+  let empty = std::collections::HashSet::new();
+  for matched in [
+    "cmd/main.go", "go.mod", "go.sum", "src/app.c", "src/app.cc", "src/app.cpp", "src/app.cxx", "include/app.h", "include/app.hpp", "include/app.hh", "app.py", "pyproject.toml", "requirements.txt",
+    "src/index.js", "src/index.mjs", "src/index.cjs", "src/index.ts", "src/index.mts", "src/index.cts", "web/App.jsx", "web/App.tsx", "package.json", "tsconfig.json", "src/main.zig", "build.zig",
+    "build.zig.zon", "src/lib.rs", "Cargo.toml", "Cargo.lock", "wit/world.wit", "Makefile", "CMakeLists.txt", "scripts/build.sh",
+  ] {
+    assert!(matches_source_watch_path_with_filters(matched, PluginToolchain::Auto, &[], &empty, None), "polyglot Auto toolchain should watch `{matched}`");
+  }
+  for ignored in
+    ["node_modules/pkg/index.js", "target/wasm32-wasip2/release/plug.rs", ".git/config", "dist/bundle.js", "build/out.c", "__pycache__/mod.py", ".venv/lib/site.py", "README.md", "plugin.wasm"]
+  {
+    assert!(!matches_source_watch_path_with_filters(ignored, PluginToolchain::Auto, &[], &empty, None), "polyglot Auto toolchain should ignore `{ignored}`");
+  }
+  for rust_matched in ["src/lib.rs", "build.rs", "Cargo.toml", "Cargo.lock", "wit/world.wit"] {
+    assert!(matches_source_watch_path_with_filters(rust_matched, PluginToolchain::Rust, &[], &empty, None), "Rust toolchain should watch `{rust_matched}`");
+  }
+  for rust_ignored in ["cmd/main.go", "src/index.ts", "app.py", "src/main.zig", "src/app.c"] {
+    assert!(!matches_source_watch_path_with_filters(rust_ignored, PluginToolchain::Rust, &[], &empty, None), "Rust toolchain should ignore non-Rust `{rust_ignored}`");
+  }
+}
+
+#[cfg(unix)]
+crate::common::mt_test!(run_build_watch_loop_rebuilds_polyglot_custom_plugin_without_explicit_watch_globs, async {
+  let dir = TestProject::new("build-watch-polyglot-default");
+  let _ = dir.create_dir("go-plug/cmd");
+  let _ = dir.create_dir("go-plug/node_modules/dep");
+  let stub_wasm = dir.write_file("stub.wasm", VALID_COMPONENT_WASM);
+  let out_wasm = dir.join("go-plug.wasm");
+  let count_file = dir.join("build.count");
+  let go_file = dir.write_file("go-plug/cmd/main.go", "package main\n");
+  let nm_file = dir.write_file("go-plug/node_modules/dep/index.js", "export const x = 1;\n");
+  let readme_file = dir.write_file("go-plug/README.md", "docs\n");
+  let cfg_path = dir.write_file(
+    "cordis.yml",
+    format!(
+      "builds:\n  - id: go-plug\n    source: ./go-plug\n    output: ./go-plug.wasm\n    build: [sh, -c, \"cp '{}' '{}' && printf x >> '{}'\"]\n",
+      stub_wasm.display(),
+      out_wasm.display(),
+      count_file.display()
+    ),
+  );
+  let opts = BuildOptions { path: ps(&cfg_path), watch: true, env: no_env_opts(), ..Default::default() };
+  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+  let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+  let handle = tokio::spawn(async move {
+    run_build(&opts, BuildExec { process_env: Some(&BTreeMap::new()), ready: Some(ready_tx), ..Default::default() }, async move {
+      let _ = shut_rx.await;
+    })
+    .await
+  });
+  let count = || std::fs::read(&count_file).map(|b| b.len()).unwrap_or(0);
+  tokio::time::timeout(Duration::from_secs(6), ready_rx).await.expect("watch loop should become ready").expect("ready channel closed");
+  assert_eq!(count(), 1, "initial build should run once");
+  wr(&nm_file, "export const x = 2;\n");
+  wr(&readme_file, "docs v2\n");
+  wr(&go_file, "package main // v2\n");
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || count() >= 2).await, "editing .go file without explicit watch globs must trigger rebuild");
+  assert_eq!(count(), 2, "edits in node_modules/ and README.md must not trigger extra rebuilds");
+  let _ = shut_tx.send(());
+  assert_eq!(tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap().unwrap(), 0);
+});
+
+#[cfg(unix)]
+#[test]
+fn predecrypt_signing_keys_shares_arc_and_multi_plugin_encrypted_cli_build_succeeds() {
+  use std::io::Write;
+  use std::process::Stdio;
+
+  let dir = TestProject::new("encrypted-signing-key-reuse");
+  let _ = dir.create_dir("sub");
+  let plain_sk = dir.join("shared.sk");
+  let plain_pk = dir.join("shared.pk");
+  run_keygen(&KeygenOptions {
+    out_secret: ps(&plain_sk),
+    out_public: ps(&plain_pk),
+    role: cordis_cli::KeygenRole::WasmPlugin,
+    out_trust_store: None,
+    encrypt: false,
+    password_stdin: false,
+    force: true,
+    json: false,
+  })
+  .unwrap();
+
+  let stub_wasm = dir.write_file("stub.wasm", VALID_COMPONENT_WASM);
+  let cfgs = vec![
+    PluginBuildConfig { sign_key: Some("./shared.sk".into()), ..mk_build_cfg(Some("p1"), &dir.create_dir("p1"), Path::new("./p1.wasm"), sh_cmd("true")) },
+    PluginBuildConfig { sign_key: Some("./sub/../shared.sk".into()), ..mk_build_cfg(Some("p2"), &dir.create_dir("p2"), Path::new("./p2.wasm"), sh_cmd("true")) },
+    mk_build_cfg(Some("p3"), &dir.create_dir("p3"), Path::new("./p3.wasm"), sh_cmd("true")),
+  ];
+  let specs = resolve_plugin_builds(dir.path(), &cfgs, &BuildRunOptions { sign_key: Some(ps(&plain_sk)), ..Default::default() }).unwrap();
+  let cli_key = Arc::new(load_secret_key(&plain_sk).unwrap());
+  let cache = cordis_cli::predecrypt_signing_keys(Some(&plain_sk), Some(Arc::clone(&cli_key)), &specs).unwrap();
+  assert_eq!(cache.len(), 1, "all 3 specs sharing canonical key path must deduplicate into 1 cached key");
+  let cached = cache.values().next().unwrap();
+  assert!(Arc::ptr_eq(&cli_key, cached), "predecrypt_signing_keys must reuse the already-decrypted CLI key Arc");
+
+  // Multi-plugin parallel build with a v2 Argon2id-encrypted signing key via CLI binary.
+  let bin = env!("CARGO_BIN_EXE_cordis");
+  let enc_sk = dir.join("enc.sk");
+  let enc_pk = dir.join("enc.pk");
+  let pw = "cordis-multi-plugin-passphrase";
+  let mut kg = Command::new(bin)
+    .args(["keygen", "--encrypt", "--password-stdin", "--role", "wasm-plugin", "--out-secret", &ps(&enc_sk), "--out-public", &ps(&enc_pk), "--force"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  kg.stdin.take().unwrap().write_all(format!("{pw}\n").as_bytes()).unwrap();
+  let kg_out = kg.wait_with_output().unwrap();
+  assert!(kg_out.status.success(), "encrypted keygen failed: {}", String::from_utf8_lossy(&kg_out.stderr));
+
+  let cfg_path = dir.write_file(
+    "cordis.yml",
+    format!(
+      "builds:\n  - id: a\n    source: ./p1\n    output: ./a.wasm\n    build: [sh, -c, \"cp '{}' '{}'\"]\n  - id: b\n    source: ./p2\n    output: ./b.wasm\n    build: [sh, -c, \"cp '{}' '{}'\"]\n  - id: c\n    source: ./p3\n    output: ./c.wasm\n    sign_key: ./enc.sk\n    build: [sh, -c, \"cp '{}' '{}'\"]\n",
+      stub_wasm.display(),
+      dir.join("a.wasm").display(),
+      stub_wasm.display(),
+      dir.join("b.wasm").display(),
+      stub_wasm.display(),
+      dir.join("c.wasm").display(),
+    ),
+  );
+  let build_out = Command::new(bin).args(["build", "--no-env", "--jobs", "3", "--sign-key", &ps(&enc_sk), &ps(&cfg_path)]).env("CORDIS_KEY_PASSWORD", pw).output().unwrap();
+  assert!(build_out.status.success(), "multi-plugin encrypted build failed:\n{}\n{}", String::from_utf8_lossy(&build_out.stdout), String::from_utf8_lossy(&build_out.stderr));
+  for name in ["a.wasm", "b.wasm", "c.wasm"] {
+    let verify = run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(dir.join(name)), sig_path: None, trust_keys: vec![ps(&enc_pk)], plugin_name: None, manifest_path: None, json: false });
+    assert!(verify.is_ok(), "expected valid signature on {name}: {verify:?}");
+  }
+}
+
+#[cfg(unix)]
+crate::common::mt_test!(run_dev_prepares_encrypted_signing_key_before_tty_shortcuts, async {
+  use std::io::Write;
+  use std::process::Stdio;
+
+  let dir = TestProject::new("dev-encrypted-key-ordering");
+  let _ = dir.create_dir("p1");
+  let stub_wasm = dir.write_file("stub.wasm", VALID_COMPONENT_WASM);
+  let bin = env!("CARGO_BIN_EXE_cordis");
+  let enc_sk = dir.join("enc.sk");
+  let enc_pk = dir.join("enc.pk");
+  let mut kg = Command::new(bin)
+    .args(["keygen", "--encrypt", "--password-stdin", "--role", "wasm-plugin", "--out-secret", &ps(&enc_sk), "--out-public", &ps(&enc_pk), "--force"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  kg.stdin.take().unwrap().write_all(b"dev-secret-pass\n").unwrap();
+  assert!(kg.wait_with_output().unwrap().status.success());
+
+  let cfg_path =
+    dir.write_file("cordis.yml", format!("builds:\n  - id: p1\n    source: ./p1\n    output: ./p1.wasm\n    build: [sh, -c, \"cp '{}' '{}'\"]\n", stub_wasm.display(), dir.join("p1.wasm").display()));
+  // With enable_tty_shortcuts: true and no passphrase available, prepare_builds_async fails fast
+  // before any TTY shortcut reader is spawned.
+  let mut opts = DevOptions::default();
+  opts.config.path = ps(&cfg_path);
+  opts.build.sign_key = Some(ps(&enc_sk));
+  opts.env = no_env_opts();
+  opts.no_hmr = true;
+  opts.clear_screen = false;
+  let err = run_dev(
+    opts,
+    DevExec { process_env: Some(&BTreeMap::new()), output: CliOutputOptions { quiet: false, ..Default::default() }, enable_tty_shortcuts: true, ..Default::default() },
+    std::future::pending::<()>(),
+  )
+  .await
+  .unwrap_err()
+  .to_string();
+  assert!(err.contains("is encrypted") && err.contains("CORDIS_KEY_PASSWORD"), "expected encrypted key error from prepare_builds_async, got: {err}");
+});

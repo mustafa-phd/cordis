@@ -689,8 +689,12 @@ crate::common::mt_test!(http_bridge_streams_over_1mib_upload_and_reads_response,
   });
   let rpc = loopback_http_rpc(&Context::new(), 10_000);
   let caller = plugin_caller(11, addr, &WasmResourceLimits { max_payload_bytes: MAX_PAYLOAD, ..Default::default() });
-  let open_req =
-    HttpStreamRequestOpenRequest { method: "POST".into(), url: format!("http://{addr}/upload"), headers: vec![("content-type".into(), "application/octet-stream".into())], timeout_ms: Some(10_000) };
+  let open_req = HttpStreamRequestOpenRequest {
+    method: "POST".into(),
+    url: format!("http://{addr}/upload"),
+    headers: vec![("content-type".into(), "application/octet-stream".into())].into(),
+    timeout_ms: Some(10_000),
+  };
   let open_resp: HttpStreamRequestOpenResponse = rpc_ok(&rpc, &caller, "stream_request_open", &open_req).await;
   for chunk in expected.chunks(CHUNK_SIZE) {
     let w: HttpStreamWriteResponse = rpc_ok(&rpc, &caller, "stream_write", &HttpStreamWriteRequest { stream_id: open_resp.stream_id, chunk: chunk.to_vec() }).await;
@@ -764,7 +768,7 @@ crate::common::mt_test!(server_bridge_streams_over_1mib_inbound_response_from_wa
   let open_resp_bytes = encode_postcard(&HttpStreamRouteResponse {
     status: 200,
     status_text: String::new(),
-    headers: vec![("content-type".into(), "application/octet-stream".into())],
+    headers: vec![("content-type".into(), "application/octet-stream".into())].into(),
     stream_id: 7,
     initial_chunk: vec![0xAA; CHUNK_LEN],
     eof: false,
@@ -901,7 +905,7 @@ async fn server_bridge_calls_stream_close_on_host_abort_but_not_guest_eof() {
     let open_resp_bytes = encode_postcard(&HttpStreamRouteResponse {
       status: 200,
       status_text: String::new(),
-      headers: vec![("content-type".into(), "application/octet-stream".into())],
+      headers: vec![("content-type".into(), "application/octet-stream".into())].into(),
       stream_id: 9,
       initial_chunk: b"hi".to_vec(),
       eof: false,
@@ -993,7 +997,7 @@ crate::common::mt_test!(wasm_server_routes_preserve_multi_value_headers_for_buff
     let reg_payload = encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/cookies".into(), event_name: "on_req".into() }).unwrap();
     let headers = vec![("set-cookie".into(), "a=1; Path=/".into()), ("set-cookie".into(), "b=2; HttpOnly".into()), ("x-custom".into(), "v1".into()), ("x-custom".into(), "v2".into())];
     let resp_bytes = if streaming {
-      encode_postcard(&HttpStreamRouteResponse { status: 201, status_text: "Custom Created".into(), headers, stream_id: 1, initial_chunk: b"ok".to_vec(), eof: true }).unwrap()
+      encode_postcard(&HttpStreamRouteResponse { status: 201, status_text: "Custom Created".into(), headers: headers.into(), stream_id: 1, initial_chunk: b"ok".to_vec(), eof: true }).unwrap()
     } else {
       encode_postcard(&HttpResponseEnvelope { status: 201, status_text: "Custom Created".into(), headers, body: b"ok".to_vec() }).unwrap()
     };
@@ -2256,7 +2260,7 @@ crate::common::mt_test!(http_stream_upload_enforces_cumulative_byte_limit_and_re
   let policy = WasmHttpPolicy { block_private_ips: false, allow_loopback: true, max_redirects: 0, default_timeout_ms: 5_000, max_timeout_ms: 5_000 };
   let rpc = http_client_rpc_service_with_upload_limit(http, policy, 1024);
   let caller = plugin_caller(42, addr, &WasmResourceLimits { max_open_http_streams: 1, max_payload_bytes: 512, ..Default::default() });
-  let open_req = HttpStreamRequestOpenRequest { method: "POST".into(), url: format!("http://{addr}/upload"), headers: vec![], timeout_ms: Some(5_000) };
+  let open_req = HttpStreamRequestOpenRequest { method: "POST".into(), url: format!("http://{addr}/upload"), headers: vec![].into(), timeout_ms: Some(5_000) };
   let open_resp: HttpStreamRequestOpenResponse = rpc_ok(&rpc, &caller, "stream_request_open", &open_req).await;
   for _ in 0..2 {
     assert_eq!(rpc_ok::<_, HttpStreamWriteResponse>(&rpc, &caller, "stream_write", &HttpStreamWriteRequest { stream_id: open_resp.stream_id, chunk: vec![b'a'; 400] }).await.written, 400);
@@ -2535,7 +2539,7 @@ async fn wasm_std_http_bridge_is_isolated_from_host_http_credentials_and_interce
   let wasm_rpc = rt.ctx().get_named::<WasmRpcService>(SERVICE_HTTP).unwrap();
   let caller = plugin_caller(42, addr, &WasmResourceLimits::default());
   let mut rpc_req = HttpRpcRequest::get(format!("http://{addr}/wasm"));
-  rpc_req.headers.push(("x-plugin-hdr".into(), "from-wasm".into()));
+  rpc_req.headers.append("x-plugin-hdr", "from-wasm");
   let wasm_resp: HttpRpcResponse = rpc_ok(&wasm_rpc, &caller, "request", &rpc_req).await;
   assert_eq!(wasm_resp.status, 200);
   let wasm_echo = String::from_utf8_lossy(&wasm_resp.body).to_ascii_lowercase();

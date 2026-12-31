@@ -1382,11 +1382,14 @@ fn build_watch_run_rejects_json_and_lean_json_fails_fast() {
   let err = parse(&["build", "--watch", "--run", "--json"]).unwrap_err().to_string();
   assert!(err.contains("--json") && err.contains("--watch") && err.contains("--run"));
   assert!(matches!(parse(&["build", "--watch", "--json"]), Ok(CliAction::Build(o)) if o.json && o.watch && !o.run));
-  assert!(matches!(parse(&["build", "--run", "--json"]), Ok(CliAction::Build(o)) if o.json && !o.watch && o.run));
+  let run_err = parse(&["build", "--run", "--json"]).unwrap_err().to_string();
+  assert!(run_err.contains("--json") && run_err.contains("--run"), "unexpected `--json --run` error: {run_err}");
   #[cfg(feature = "builder")]
   {
     let out = run_bin(&["build", "--watch", "--run", "--json"], &[]);
     assert!(out.status.code() == Some(2) && String::from_utf8_lossy(&out.stderr).contains("--json"));
+    let run_out = run_bin(&["build", "--run", "--json"], &[]);
+    assert!(run_out.status.code() == Some(2) && String::from_utf8_lossy(&run_out.stderr).contains("--json") && String::from_utf8_lossy(&run_out.stderr).contains("--run"));
   }
 }
 #[test]

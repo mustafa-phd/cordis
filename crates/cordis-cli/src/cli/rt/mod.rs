@@ -541,6 +541,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
     "build" => {
       let (json, watch, run) = (p.fl("json"), p.fl("watch"), p.fl("run"));
       ensure(!(json && watch && run), || syn(c, "cannot use `--json` with `--watch` and `--run` together"))?;
+      ensure(!(json && run), || syn(c, "cannot use `--json` with `--run` (`--json` requires machine-readable stdout while `--run` runs the app)"))?;
       let (path, env, build, config_overrides, plugins, trust_keys) =
         (path(), p.env(c)?, p.build_opts(c)?, p.merge_overrides(base.config_overrides, c)?, p.list("plugin"), p.trust_keys(base.trust_keys));
       Ok(CliAction::Build(BuildOptions { path, build, env, config_overrides, plugins, trust_keys, allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"), json, watch, run }))
