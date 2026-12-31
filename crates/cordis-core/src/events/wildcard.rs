@@ -1,9 +1,9 @@
 use super::{
   bus::EventBus,
-  store::{HookEntry, HookHandler, TopicBucket, TopicBuckets, bump_even_version, pack_scope_tags},
+  store::{DirtyKeys, HookEntry, HookHandler, TopicBucket, TopicBuckets, bump_even_version, clear_keep_cap, drain_keys, pack_scope_tags},
   types::{EVENT_SHARDS, MAX_WILD_CACHE_PER_SHARD, MAX_WILDCARD_MULTI_SEGMENTS, MAX_WILDCARD_PATTERN_BYTES, MAX_WILDCARD_SEGMENTS, ScopeTag, WILD_PREFIX_SHARDS},
 };
-use crate::utils::{CachePadded, CoreError, DirtyKeys, EffectLabel, FAST_HASH_K, FastMap, HASH_GOLDEN_RATIO, SingleOrMap, hash_str_const, lock::lock};
+use crate::utils::{CachePadded, CoreError, EffectLabel, FAST_HASH_K, FastMap, HASH_GOLDEN_RATIO, SingleOrMap, hash_str_const, lock::lock};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use std::{
   collections::VecDeque,
@@ -531,7 +531,7 @@ impl WildcardRegistry {
       }
       let WildcardState { buckets, dirty_keys, prefix_mask, other_mask, pattern_count, other } = &mut *st;
       let mut dirty_other = 0u8;
-      dirty_keys.drain_keys(|wk| {
+      drain_keys(dirty_keys, |wk| {
         let bucket = buckets.get(&wk).map(|b| &b.1).filter(|b| !b.is_empty());
         match &wk {
           WildcardKey::CatchAll => drops.0.extend(self.catch_all.swap(bucket.map(|b| Arc::new(WildSlice(b.flatten()))))),
@@ -578,7 +578,7 @@ impl WildcardRegistry {
     if !st.buckets.is_empty() {
       return self.mark_dirty();
     }
-    st.dirty_keys.clear_keep_cap();
+    clear_keep_cap(&mut st.dirty_keys);
     drops.0.extend(self.catch_all.swap(None));
     drops.0.extend(self.single_any.swap(None));
     let mut pm = std::mem::take(&mut st.prefix_mask);

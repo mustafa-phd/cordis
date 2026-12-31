@@ -374,7 +374,7 @@ pub(crate) struct ScopeStore {
   state: OnceLock<Box<ScopeStoreInner>>,
 }
 impl ScopeStore {
-  pub(crate) fn new(owner_fiber: WeakFiber) -> Self {
+  pub(super) fn new_inner(owner_fiber: WeakFiber) -> Self {
     Self { disposed: AtomicU8::new(SCOPE_OPEN), owner_fiber, state: OnceLock::new() }
   }
   #[inline]
@@ -382,20 +382,20 @@ impl ScopeStore {
     self.state.get_or_init(|| Box::new(ScopeStoreInner::default()))
   }
   #[inline(always)]
-  pub(crate) fn is_disposed(&self) -> bool {
+  pub(super) fn is_disposed_inner(&self) -> bool {
     self.disposed.load(Ordering::Acquire) == SCOPE_DISPOSED
   }
   #[inline(always)]
   fn is_open(&self) -> bool {
     self.disposed.load(Ordering::Acquire) == SCOPE_OPEN
   }
-  pub(crate) fn is_sync_disposable(&self) -> bool {
-    if self.is_disposed() {
+  pub(super) fn is_sync_disposable_inner(&self) -> bool {
+    if self.is_disposed_inner() {
       return true;
     }
     self.state.get().is_none_or(|inner| lock(&inner.disposables).iter().all(Disposable::is_sync_disposable))
   }
-  pub(crate) fn attach_disposable(self: &Arc<Self>, disp: Disposable, attach_owner: bool) -> Result<(), CoreError> {
+  pub(super) fn attach_disposable_inner(self: &Arc<Self>, disp: Disposable, attach_owner: bool) -> Result<(), CoreError> {
     if !self.is_open() {
       return Err(CoreError::Disposed);
     }
@@ -408,7 +408,7 @@ impl ScopeStore {
       }
       list.push(disp);
     }
-    if attach_owner && lock(&inner.owner_hook).is_none() && !self.is_disposed() {
+    if attach_owner && lock(&inner.owner_hook).is_none() && !self.is_disposed_inner() {
       let Some(hook) = self.owner_fiber.upgrade().and_then(|owner| owner.attach_scope_store(Arc::clone(self)).ok()) else {
         let mut list = lock(&inner.disposables);
         if let Some(pos) = list.iter().rposition(|d| d.id() == disp_id) {
@@ -417,7 +417,7 @@ impl ScopeStore {
         return Err(CoreError::Disposed);
       };
       let mut slot = lock(&inner.owner_hook);
-      if self.is_disposed() || slot.is_some() {
+      if self.is_disposed_inner() || slot.is_some() {
         drop(slot);
         hook.detach_from_owner();
       } else {
@@ -445,7 +445,7 @@ impl ScopeStore {
     write(&inner.instances).clear();
     first_err.map_or(Ok(()), Err)
   }
-  pub(crate) fn dispose_sync(&self) -> Result<(), CoreError> {
+  pub(super) fn dispose_sync_inner(&self) -> Result<(), CoreError> {
     match self.disposed.load(Ordering::Acquire) {
       SCOPE_DISPOSED => return Ok(()),
       SCOPE_CHECKING => return Err(CoreError::AsyncDisposalRequired),
@@ -494,7 +494,7 @@ impl ScopeStore {
     };
     Self::finish_dispose_sync(inner, drained)
   }
-  pub(crate) fn dispose(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+  pub(super) fn dispose_inner(&self) -> BoxFuture<'_, Result<(), CoreError>> {
     Box::pin(async move {
       if self.disposed.swap(SCOPE_DISPOSED, Ordering::SeqCst) == SCOPE_DISPOSED {
         return Ok(());

@@ -152,7 +152,7 @@ impl ServiceRegistryInner {
       sync => self.materialize_data(ctx, binding, sync),
     }
   }
-  pub(crate) fn lookup_slot(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<BindingChain> {
+  pub(super) fn lookup_slot_inner(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<BindingChain> {
     self
       .resolve_named_slot(
         check_ctx,
@@ -519,7 +519,7 @@ impl ServiceRegistryInner {
     if af.is_some_and(|f_adm| !opt && !f_adm.is_active_or_unloading()) {
       return Err(CoreError::InactiveContext(name.to_owned()));
     }
-    Ok((realm, adm.tls_cache_meta(ctx.fiber().id(), struct_ep, svc_ep), af.cloned()))
+    Ok((realm, TlsCacheMeta::from_admission(&adm, ctx.fiber().id(), struct_ep, svc_ep), af.cloned()))
   }
   fn resolve_bound_dep(af: Option<&Fiber>, name: &str, realm: RealmId) -> Result<(BindingChain, SlotData, HopChecks), CoreError> {
     let miss = || CoreError::NotProvided(name.to_owned());

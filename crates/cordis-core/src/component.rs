@@ -255,7 +255,7 @@ impl ComponentRegistryInner {
   fn runtime_shard(&self, id: u64) -> &RwLock<FastMap<u64, RuntimeSlot>> {
     &self.runtimes[Self::shard_index(id)]
   }
-  pub(crate) fn all_fibers(&self, root_fiber: &Fiber) -> Vec<Fiber> {
+  pub(super) fn all_fibers(&self, root_fiber: &Fiber) -> Vec<Fiber> {
     let mut out = vec![root_fiber.clone()];
     for shard in &self.runtimes {
       let guard = read(shard);
@@ -275,7 +275,7 @@ impl ComponentRegistryInner {
   }
   pub(super) fn detach_provisions(&self, fiber_id: u64, provisions: &RealmMap<Arc<ServiceBinding>>) {
     let mut idx = write(&self.providers);
-    provisions.values().for_each(|b| idx.remove(fiber_id, &b.name));
+    provisions.values().for_each(|b| idx.remove(fiber_id, b.key_info().0));
   }
   pub(super) fn replace_declared_providers(&self, fiber: &Fiber, old_provs: &[String], new_provs: &[String]) {
     let mut idx = write(&self.providers);
@@ -478,15 +478,15 @@ impl Context {
     };
     let fast_args = fast_loading.then(|| (config, Arc::clone(&runtime)));
     let fiber_ctx = self.set_child_fiber(fiber.clone(), 1);
-    let parent_disp = self.fiber().attach_child_fiber(self, fiber.clone()).inspect_err(|_| {
-      comps.remove_fiber_and_prune(runtime.id, fiber.id());
-    })?;
-    if !runtime.provide.is_empty() {
-      let mut idx = write(&comps.providers);
-      runtime.provide.iter().for_each(|svc| idx.add(&fiber, svc));
-    }
-    has_inject.then(|| self.inner.root.services.update_watchers(&fiber, &fiber_ctx, &Inject::empty(), &inject));
-    fiber.finish_mount(fiber_ctx, parent_disp, fast_args);
+    fiber
+      .mount_child_on(self, fiber_ctx, fast_args, |fctx| {
+        if !runtime.provide.is_empty() {
+          let mut idx = write(&comps.providers);
+          runtime.provide.iter().for_each(|svc| idx.add(&fiber, svc));
+        }
+        has_inject.then(|| self.inner.root.services.update_watchers(&fiber, fctx, &Inject::empty(), &inject));
+      })
+      .inspect_err(|_| comps.remove_fiber_and_prune(runtime.id, fiber.id()))?;
     Ok(fiber)
   }
 }

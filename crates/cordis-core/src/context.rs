@@ -4,7 +4,7 @@ use crate::{
   fiber::{Disposable, EffectOutput, Fiber, RuntimeTracker},
   reflect::{InterceptLink, NEXT_ISOLATE_VER, RealmId},
   service::{ScopeStore, Service, ServiceRegistryInner},
-  utils::{AnyArc, CachePadded, CoreError, SmallArcMap},
+  utils::{AnyArc, CachePadded, CoreError, FastMap, SingleOrMap},
 };
 use futures_util::future::BoxFuture;
 use std::{
@@ -17,6 +17,8 @@ use std::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
   },
 };
+
+type SmallArcMap<K, V> = SingleOrMap<K, V, Arc<FastMap<K, V>>>;
 
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -88,7 +90,7 @@ impl ContextInner {
   fn drop_root_admin(&mut self) {
     self.is_root_admin = false;
     if self.fiber.is_root() {
-      self.fiber = Fiber::new_derived_root(Arc::clone(&self.root), &self.fiber);
+      self.fiber = Fiber::new_root(Arc::clone(&self.root), Some(&self.fiber));
       self.is_root_fiber = false;
       self.is_derived_root = true;
       self.generation = 1;
@@ -125,7 +127,7 @@ impl Deref for RootHandle {
 impl RootHandle {
   pub fn new() -> Self {
     let root = Arc::new(RootState::default());
-    let rf = Fiber::new_root(Arc::clone(&root));
+    let rf = Fiber::new_root(Arc::clone(&root), None);
     Self { ctx: Context::root_with_fiber(root, rf, true) }
   }
   #[inline(always)]
@@ -235,7 +237,7 @@ impl Context {
     self.map_inner(|i| {
       i.drop_root_admin();
       i.scope = i.scope.child();
-      i.scoped_instances = Some(Arc::new(ScopeStore::new(i.fiber.downgrade())));
+      i.scoped_instances = Some(Arc::new(ScopeStore::from(i.fiber.downgrade())));
       i.scope_owned_disposables = false;
     })
   }
@@ -309,7 +311,9 @@ impl Context {
     if it.peek().is_none() { self.clone() } else { self.map_inner(|i| it.for_each(|(n, v)| i.push_intercept(Cow::Owned(n.into()), v))) }
   }
   pub async fn tick(&self) {
-    self.inner.root.runtime.tick().await;
+    if tokio::runtime::Handle::try_current().is_ok() {
+      tokio::task::yield_now().await;
+    }
   }
   pub async fn flush(&self) {
     self.inner.root.runtime.wait_idle().await;

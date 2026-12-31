@@ -3,10 +3,8 @@ use crate::{
   events::{AsyncNext, EventBus, HookEntry},
   service::{ScopeStore, ServiceBinding, ServiceRegistryInner},
   utils::{
-    AnyArc, CoreError, Deadline, DropGuard, EffectLabel, catch_async_res, catch_sync,
-    chain::Key,
+    AnyArc, CoreError, DropGuard, EffectLabel, Key, catch_async_res, catch_sync,
     lock::{lock, write},
-    run_before, start_deadline,
   },
 };
 use futures_util::future::BoxFuture;
@@ -19,6 +17,17 @@ use std::{
   time::Duration,
 };
 use tokio::sync::{Notify, oneshot};
+
+pub(super) type Deadline = Option<(Duration, tokio::time::Instant)>;
+pub(super) fn start_deadline(d: Option<Duration>) -> Deadline {
+  d.filter(|d| !d.is_zero()).and_then(|d| tokio::runtime::Handle::try_current().ok().and_then(|_| tokio::time::Instant::now().checked_add(d).map(|at| (d, at))))
+}
+pub(super) async fn run_before<F: Future>(deadline: Deadline, fut: F) -> Result<F::Output, Duration> {
+  match deadline {
+    Some((total, at)) => tokio::time::timeout_at(at, fut).await.map_err(|_| total),
+    None => Ok(fut.await),
+  }
+}
 
 pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_millis(10_000);
 static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(1);
@@ -106,7 +115,7 @@ struct EffectStep {
   key: Option<Key>,
   done_guard: Option<DoneOnDrop>,
 }
-pub(crate) struct EffectEntry {
+pub(super) struct EffectEntry {
   pub(super) id: u64,
   pub(super) label: Option<EffectLabel>,
   has_async_subtree: bool,
@@ -238,7 +247,8 @@ impl EffectEntry {
         SyncDisposerResult::Ok
       }
       Some(InternalDisposer::Provider { svcs, binding }) if matches!(mode, SyncMode::Fallback) => {
-        _ = svcs.unregister_binding(&binding, false).0.then(|| svcs.wake_contenders(&binding.name, binding.realm));
+        let (name, realm, _, _) = binding.key_info();
+        _ = svcs.unregister_binding(&binding, false, None).0.then(|| svcs.wake_contenders(name, realm));
         SyncDisposerResult::Ok
       }
       Some(InternalDisposer::ChildFiber(child)) => {
@@ -407,9 +417,10 @@ impl EffectEntry {
     })
   }
   async fn dispose_provider(svcs: &ServiceRegistryInner, binding: &Arc<ServiceBinding>, inline_detach: Option<(Key, u64)>) {
-    let (removed, had_deps) = svcs.unregister_binding_with_detach(binding, binding.ctx.fiber().is_ready(), inline_detach);
+    let (name, realm, _, _) = binding.key_info();
+    let (removed, had_deps) = svcs.unregister_binding(binding, binding.provider_fiber().is_ready(), inline_detach);
     if removed {
-      let _wake = DropGuard(Some(|| svcs.wake_contenders(&binding.name, binding.realm)));
+      let _wake = DropGuard(Some(|| svcs.wake_contenders(name, realm)));
       if had_deps {
         binding.wait_dependents_empty().await;
       }
@@ -469,21 +480,36 @@ async fn spawn_tracked_dispose<F: Future<Output = Result<(), CoreError>> + Send 
 }
 
 #[derive(Clone)]
+pub(crate) struct WeakDisposable(Weak<EffectEntry>);
+impl WeakDisposable {
+  #[inline]
+  pub(super) fn dispose_sync_inner(&self) {
+    if let Some(entry) = self.0.upgrade() {
+      _ = Disposable { entry }.dispose_sync();
+    }
+  }
+}
+
+#[derive(Clone)]
 pub struct Disposable {
-  pub(crate) entry: Arc<EffectEntry>,
+  pub(super) entry: Arc<EffectEntry>,
 }
 impl Disposable {
   #[inline]
-  pub(crate) fn with_event_hook<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {
+  pub(super) fn downgrade_inner(&self) -> WeakDisposable {
+    WeakDisposable(Arc::downgrade(&self.entry))
+  }
+  #[inline]
+  pub(super) fn with_event_hook_inner<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {
     self.entry.with_event_hook(f)
   }
   pub fn id(&self) -> u64 {
     self.entry.id
   }
-  pub(crate) fn is_sync_disposable(&self) -> bool {
+  pub(super) fn is_sync_disposable_inner(&self) -> bool {
     self.entry.is_sync_disposable(None)
   }
-  pub(crate) fn detach_from_owner(&self) {
+  pub(super) fn detach_from_owner_inner(&self) {
     self.entry.detach_from_owner();
   }
   pub fn dispose_sync(&self) -> Result<(), CoreError> {
@@ -506,11 +532,12 @@ impl Disposable {
       && let Some(InternalDisposer::Provider { svcs, binding }) = p.disposer.take()
     {
       let done = self.entry.done_guard();
-      let inline_detach = p.owner.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&binding.ctx.fiber().inner))).then(|| p.key.map(|k| (k, self.entry.id))).flatten();
-      let (removed, had_deps) = svcs.unregister_binding_with_detach(&binding, binding.ctx.fiber().is_ready(), inline_detach);
+      let inline_detach = p.owner.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&binding.provider_fiber().inner))).then(|| p.key.map(|k| (k, self.entry.id))).flatten();
+      let (removed, had_deps) = svcs.unregister_binding(&binding, binding.provider_fiber().is_ready(), inline_detach);
       if !removed || !had_deps {
         if removed {
-          svcs.wake_contenders(&binding.name, binding.realm);
+          let (name, realm, _, _) = binding.key_info();
+          svcs.wake_contenders(name, realm);
         }
         if inline_detach.is_none() {
           EffectEntry::detach_step(self.entry.id, p.owner.take(), p.key.take());
@@ -521,7 +548,10 @@ impl Disposable {
       let fallback_detach = inline_detach.is_none().then(|| (self.entry.id, p.owner.take(), p.key.take()));
       return spawn_tracked_dispose(owner_fiber.as_ref(), async move {
         let _done = done;
-        let _wake = DropGuard(Some(|| svcs.wake_contenders(&binding.name, binding.realm)));
+        let _wake = DropGuard(Some(|| {
+          let (name, realm, _, _) = binding.key_info();
+          svcs.wake_contenders(name, realm);
+        }));
         binding.wait_dependents_empty().await;
         if let Some((id, owner, key)) = fallback_detach {
           EffectEntry::detach_step(id, owner, key);
@@ -547,11 +577,11 @@ pub(crate) struct RuntimeTracker {
   idle: Notify,
 }
 impl RuntimeTracker {
-  pub(crate) async fn wait_idle(&self) {
+  pub(super) async fn wait_idle_inner(&self) {
     if self.active.load(Ordering::Acquire) == 0 {
       return;
     }
-    self.wait_until(&self.idle, || self.active.load(Ordering::Acquire) == 0).await;
+    crate::utils::wait_notify_until(&self.idle, || self.active.load(Ordering::Acquire) == 0).await;
   }
   pub(super) fn exit_work(&self) {
     (self.active.fetch_sub(1, Ordering::AcqRel) == 1).then(|| self.idle.notify_waiters());
@@ -565,13 +595,5 @@ impl RuntimeTracker {
       let _g = DropGuard(Some(move || t.exit_work()));
       fut.await;
     });
-  }
-  pub(crate) async fn wait_until(&self, notify: &Notify, pred: impl FnMut() -> bool) {
-    crate::utils::wait_notify_until(notify, pred).await;
-  }
-  pub(crate) async fn tick(&self) {
-    if tokio::runtime::Handle::try_current().is_ok() {
-      tokio::task::yield_now().await;
-    }
   }
 }

@@ -1,5 +1,6 @@
 use super::{
-  bail::wait_when,
+  async_dispatch::{poll_async_box_err, poll_async_res, poll_async_unit},
+  bail::{wait_when, wait_with},
   bus::EventBus,
   store::*,
   sync_dispatch::{MutSyncModeDispatch, pack_fast_sync},
@@ -10,9 +11,7 @@ use super::{
 use crate::{
   context::{Context, RootHandle},
   fiber::{Disposable, EffectOutput},
-  utils::{
-    AbortSignal, AggregateError, CoreError, EffectLabel, IdPath, catch_async_call, catch_sync, chain::Key, hash_str_const, lock::lock, poll_async_box_err, poll_async_res, poll_async_unit, wait_with,
-  },
+  utils::{AbortSignal, AggregateError, CoreError, EffectLabel, IdPath, catch_async_call, catch_sync, hash_str_const, lock::lock},
 };
 use arc_swap::ArcSwapOption;
 use futures_util::future::{BoxFuture, ready};
@@ -20,7 +19,7 @@ use std::{
   any::{TypeId, type_name},
   future::Future,
   sync::{
-    Arc, Mutex, OnceLock, Weak,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicU64, AtomicUsize, Ordering},
   },
   task::Context as TaskContext,
@@ -313,7 +312,7 @@ impl Context {
     }
     let entry = Arc::new(HookEntry {
       state: AtomicUsize::new(effective_max.map_or(STATE_UNBOUNDED, |n| n.min(STATE_UNBOUNDED - 1))),
-      chain_key: AtomicU64::new(Key::NONE_RAW),
+      chain_key: AtomicU64::new(u64::MAX),
       id: NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed),
       slot,
       disposable: OnceLock::new(),
@@ -338,14 +337,14 @@ impl Context {
       (entry.state.swap(STATE_DEAD, Ordering::SeqCst) != STATE_DEAD).then(|| bus.delta_live(wild_bits, false));
     })?;
     if let Some(sig) = options.signal {
-      let disp_weak = Arc::downgrade(&disp.entry);
-      _ = entry.disposable.set(Weak::clone(&disp_weak));
-      let sub = sig.on_abort_scoped(move || _ = disp_weak.upgrade().map(|entry| Disposable { entry }.dispose_sync()));
+      let disp_weak = disp.downgrade();
+      _ = entry.disposable.set(disp_weak.clone());
+      let sub = sig.on_abort_scoped(move || disp_weak.dispose_sync());
       _ = entry.abort_sub.set(Box::new(Mutex::new(Some(sub))));
       std::sync::atomic::fence(Ordering::SeqCst);
       (!entry.is_alive()).then(|| entry.abort_sub.get().map(|slot| lock(slot).take()));
     } else {
-      _ = entry.disposable.set(Arc::downgrade(&disp.entry));
+      _ = entry.disposable.set(disp.downgrade());
     }
     if entry.is_alive() {
       let max = bus.max_listeners.load(Ordering::Relaxed);

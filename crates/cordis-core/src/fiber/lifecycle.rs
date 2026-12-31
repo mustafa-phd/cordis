@@ -9,8 +9,7 @@ use crate::{
   reflect::{Inject, RealmId, empty_inject},
   service::{ScopeStore, ServiceBinding, ServiceRegistryInner},
   utils::{
-    AbortSignal, AnyArc, CoreError, DropGuard, EffectLabel, RealmMap,
-    chain::Key,
+    AbortSignal, AnyArc, CoreError, DropGuard, EffectLabel, Key, RealmMap,
     lock::{lock, read, write},
   },
 };
@@ -122,7 +121,7 @@ impl Fiber {
     }
     if err { Err(CoreError::Disposed) } else { Ok(()) }
   }
-  pub(crate) fn attach_scope_store(&self, store: Arc<ScopeStore>) -> Result<Disposable, CoreError> {
+  pub(super) fn attach_scope_store_inner(&self, store: Arc<ScopeStore>) -> Result<Disposable, CoreError> {
     self.ensure_derived_root_attached()?;
     let mut d = write(&self.inner.data);
     if !d.is_running() {
@@ -216,15 +215,13 @@ impl Fiber {
       let provs: Vec<_> = read(&self.inner.data).cold.as_deref().map_or_else(Vec::new, |c| c.provisions.values().cloned().collect());
       let svcs = &self.inner.root.services;
       for b in provs {
-        if svcs.has_binding_id(&b.name, b.realm, b.id) {
-          svcs.notify_service_change(&b.ctx, &b.name, b.realm);
-        }
+        svcs.notify_if_active_binding(&b);
       }
     }
   }
   pub(super) fn detach_provisions_from_providers(&self, provisions: &RealmMap<Arc<ServiceBinding>>) {
     if !provisions.is_empty() {
-      provisions.values().for_each(|b| self.inner.root.bump_adm_service_hashed(b.name_hash));
+      provisions.values().for_each(|b| self.inner.root.bump_adm_service_hashed(b.key_info().2));
       if !self.inner.is_root {
         self.inner.root.components.detach_provisions(self.id(), provisions);
       }
@@ -239,7 +236,7 @@ impl Fiber {
         std::mem::take(&mut c.dependencies)
       })
     };
-    deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
+    deps.into_iter().for_each(|dep| dep.remove_dependent(self.id()));
   }
   fn enter_task(&self) -> DropGuard<impl FnOnce() + 'static> {
     self.inner.active_tasks.fetch_add(1, Ordering::AcqRel);
@@ -263,7 +260,7 @@ impl Fiber {
     }
   }
   #[inline]
-  pub(crate) fn assert_running_generation(&self, g: u64) -> Result<(), CoreError> {
+  pub(super) fn assert_running_generation_inner(&self, g: u64) -> Result<(), CoreError> {
     let b = self.inner.state_bits.load(Ordering::Acquire);
     if (b & FiberState::DERIVED_UNATTACHED_BIT) != 0 && self.is_derived_root_expired_slow() {
       self.mark_derived_root_disposed();
@@ -279,7 +276,7 @@ impl Fiber {
       Ok(())
     }
   }
-  pub(crate) fn retry_contender(&self) {
+  pub(super) fn retry_contender_inner(&self) {
     if !self.inner.is_root {
       self.poke_and_notify(|d| {
         if !d.disposed && matches!(d.failure(), Some(CoreError::AlreadyRegistered { .. })) {
@@ -297,18 +294,19 @@ impl Fiber {
       });
     }
   }
-  pub(crate) fn remove_provision(&self, b: &ServiceBinding, detach: Option<(Key, u64)>) {
+  pub(super) fn remove_provision_inner(&self, b: &ServiceBinding, detach: Option<(Key, u64)>) {
+    let (name, realm, name_hash, id) = b.key_info();
     let removed = {
       let mut d = write(&self.inner.data);
-      if let Some((k, _)) = detach.filter(|&(k, id)| matches!(d.disposables.get(k), Some(DisposableSlot::Entry(e)) if e.id == id)) {
+      if let Some((k, _)) = detach.filter(|&(k, did)| matches!(d.disposables.get(k), Some(DisposableSlot::Entry(e)) if e.id == did)) {
         d.disposables.remove(k);
       }
-      d.cold.as_deref_mut().is_some_and(|c| c.provisions.get(&b.name, b.realm).is_some_and(|cur| cur.id == b.id) && c.provisions.remove(&b.name, b.realm).is_some())
+      d.cold.as_deref_mut().is_some_and(|c| c.provisions.get(name, realm).is_some_and(|cur| cur.key_info().3 == id) && c.provisions.remove(name, realm).is_some())
     };
     if removed {
-      self.inner.root.bump_adm_service_hashed(b.name_hash);
+      self.inner.root.bump_adm_service_hashed(name_hash);
       if !self.inner.is_root {
-        self.inner.root.components.remove_provider(self.id(), &b.name);
+        self.inner.root.components.remove_provider(self.id(), name);
       }
     }
   }
@@ -322,10 +320,10 @@ impl Fiber {
       }
     }
   }
-  pub(crate) fn provides_in_realm(&self, name: &str, realm: RealmId) -> bool {
+  pub(super) fn provides_in_realm_inner(&self, name: &str, realm: RealmId) -> bool {
     let ctx = {
       let d = read(&self.inner.data);
-      if d.cold.as_deref().is_some_and(|c| c.provisions.contains(name, realm)) {
+      if d.cold.as_deref().is_some_and(|c| c.provisions.get(name, realm).is_some()) {
         return true;
       } else if !d.runtime.as_ref().is_some_and(|rt| rt.provide.iter().any(|p| p == name)) {
         return false;
@@ -398,7 +396,7 @@ impl Fiber {
     }
     self.unregister_providers_and_watchers(&declared_provisions, has_provider_entry, base_ctx.as_ref(), old_inject.as_deref());
     self.wake_withheld_contenders(&withheld_contender_keys);
-    dependencies.into_values().for_each(|dep| dep.remove_dependent(self.id()));
+    dependencies.into_iter().for_each(|dep| dep.remove_dependent(self.id()));
     self.notify_settle();
   }
   #[inline]
@@ -411,7 +409,7 @@ impl Fiber {
     });
     Disposable { entry: out.unwrap_or_else(|| EffectEntry::from_output(EffectOutput::None, None, None)) }
   }
-  pub(crate) fn spawn(&self, fut: BoxFuture<'static, ()>) {
+  pub(super) fn spawn_inner(&self, fut: BoxFuture<'static, ()>) {
     if self.inner.is_root {
       return self.inner.root.runtime.spawn(fut);
     }
@@ -615,7 +613,7 @@ impl Fiber {
     w.fetch_add(1, Ordering::AcqRel);
     let _g = DropGuard(Some(|| _ = w.fetch_sub(1, Ordering::AcqRel)));
     let notify = self.inner.settle_notify.get_or_init(|| Box::new(tokio::sync::Notify::new()));
-    self.inner.root.runtime.wait_until(notify, pred).await;
+    crate::utils::wait_notify_until(notify, pred).await;
   }
   pub async fn await_active(&self) -> Result<(), CoreError> {
     let b = self.inner.state_bits.load(Ordering::Acquire);
@@ -634,9 +632,10 @@ impl Fiber {
       _ => Err(CoreError::NotRunning),
     }
   }
-  pub(crate) fn attach_provider(&self, ctx: &Context, svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding>, label: EffectLabel) -> Result<Disposable, CoreError> {
+  pub(super) fn attach_provider_inner(&self, ctx: &Context, svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding>, label: EffectLabel) -> Result<Disposable, CoreError> {
     self.ensure_derived_root_attached()?;
-    let (n, r, h) = (Arc::clone(&binding.name), binding.realm, binding.name_hash);
+    let (bn, r, h, _) = binding.key_info();
+    let n = Arc::clone(bn);
     let (inserted, disp) = {
       let mut d = write(&self.inner.data);
       self.ensure_running_gen_locked(&d, ctx.generation(), true)?;
@@ -744,7 +743,7 @@ impl Fiber {
     }
     (self.complete_disposed(true), true).1
   }
-  pub(crate) fn replace_runtime(&self, runtime: &Arc<ComponentRuntime>, inject: Arc<Inject>) {
+  pub(super) fn replace_runtime_inner(&self, runtime: &Arc<ComponentRuntime>, inject: Arc<Inject>) {
     let (base, new_inject) = (self.ctx(), Arc::clone(&inject));
     let (old_rt, old_inject) = {
       let mut d = write(&self.inner.data);
