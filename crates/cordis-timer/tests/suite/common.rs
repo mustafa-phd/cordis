@@ -5,11 +5,14 @@ use cordis_core::{Context, EffectOutput, Fiber, Inject};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_timer::TimerService;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, Mutex};
+use std::sync::{
+  Arc, Mutex,
+  atomic::{AtomicBool, Ordering},
+};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 pub(crate) fn utc(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> i64 {
   let y = year - i64::from(month <= 2);
@@ -24,6 +27,59 @@ pub(crate) fn utc(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> 
 
 pub(crate) fn utc_ms(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> i64 {
   utc(year, month, day, hour, min, sec) * 1_000
+}
+
+/// Derive 0-based day-of-year from Unix epoch days via Howard Hinnant's civil-from-days algorithm.
+#[cfg(feature = "cron-tz")]
+pub(crate) fn day_of_year_from_epoch_days(epoch_days: i64) -> u16 {
+  let z = epoch_days + 719_468;
+  let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+  let doe = (z - era * 146_097) as u64;
+  let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+  let y = yoe as i64 + era * 400;
+  let doy_mar = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy_mar + 2) / 153;
+  let month = if mp < 10 { mp + 3 } else { mp - 9 };
+  let year = y + i64::from(month <= 2);
+  let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+  if month <= 2 { (doy_mar - 306) as u16 } else { (doy_mar + 59 + u64::from(leap)) as u16 }
+}
+
+/// Wire-compatible stand-in for `CronTimeZone` to forge arbitrary `Iana` names in postcard tests.
+#[cfg(feature = "cron-tz")]
+#[derive(serde::Serialize)]
+pub(crate) enum FakeWireTz<'a> {
+  _Utc,
+  _FixedOffset(i32),
+  _Dst,
+  Iana(&'a str),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct DropFlag {
+  flag: Arc<AtomicBool>,
+  tx: Option<oneshot::Sender<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DropFlag {
+  pub(crate) fn new(flag: Arc<AtomicBool>) -> Self {
+    Self { flag, tx: None }
+  }
+
+  pub(crate) fn with_signal(flag: Arc<AtomicBool>, tx: Option<oneshot::Sender<()>>) -> Self {
+    Self { flag, tx }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for DropFlag {
+  fn drop(&mut self) {
+    self.flag.store(true, Ordering::SeqCst);
+    if let Some(tx) = self.tx.take() {
+      let _ = tx.send(());
+    }
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

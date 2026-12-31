@@ -442,7 +442,7 @@ fn dst_posix_tz_parsing_validation_and_postcard_roundtrip() {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use super::*;
-  use crate::common::{clock_now_ms, ms, recv_msg as recv_tick, spawn_child_ctx, wait_notified, yield_until};
+  use crate::common::{DropFlag, clock_now_ms, ms, recv_msg as recv_tick, spawn_child_ctx, wait_notified, yield_until};
   use cordis_core::{Context, CoreError, EffectOutput, ErrorEvent, Service as _};
   use cordis_timer::{DrainOutcome, FailurePolicy, JobContext, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -797,16 +797,7 @@ mod native {
       .inject(cordis_core::Inject::default(), move |ctx| {
         let (dc, dtx, c) = (Arc::clone(&dc), Arc::clone(&dropped_tx), ctx.clone());
         let _: TimerHandle = TimerService.after_in(&ctx, ms(10), async move {
-          struct DropFlag(Arc<AtomicBool>, Option<oneshot::Sender<()>>);
-          impl Drop for DropFlag {
-            fn drop(&mut self) {
-              self.0.store(true, Ordering::SeqCst);
-              if let Some(tx) = self.1.take() {
-                let _ = tx.send(());
-              }
-            }
-          }
-          let _flag = DropFlag(dc, dtx.lock().unwrap().take());
+          let _flag = DropFlag::with_signal(dc, dtx.lock().unwrap().take());
           let _ = c.fiber().dispose().await;
         });
         Ok(EffectOutput::None)
@@ -2315,9 +2306,7 @@ mod native {
     };
     let advance_to_first = |h: &TimerHandle| {
       let first = h.next_run().expect("cron next_run");
-      let probe = timer.after_in(&root, Duration::ZERO, async {});
-      let now_ms = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
-      probe.cancel();
+      let now_ms = clock_now_ms(&root, &timer);
       ms(first.saturating_sub(now_ms).max(1) as u64)
     };
     for policy in [MisfirePolicy::Skip, MisfirePolicy::Delay] {
@@ -2359,9 +2348,7 @@ mod native {
     adv(1).await;
     assert_eq!(recv_tick(&mut rx_once, "cron fire_once_now resumed tick 3").await, 3);
     h_once.cancel();
-    let probe = timer.after_in(&root, Duration::ZERO, async {});
-    let now_ms = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
-    probe.cancel();
+    let now_ms = clock_now_ms(&root, &timer);
     let end_ms = ((now_ms / 1_000) + 2) * 1_000;
     let (h_end, mut rx_end) = schedule_slow_cron(opts().with_misfire(MisfirePolicy::FireOnceNow).with_end_at_ms(end_ms));
     tokio::time::advance(advance_to_first(&h_end)).await;
@@ -2375,12 +2362,6 @@ mod native {
 
   #[tokio::test(start_paused = true)]
   async fn run_timeout_validation_and_recovery_for_every_cron_and_after() {
-    struct DropFlag(Arc<AtomicBool>);
-    impl Drop for DropFlag {
-      fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-      }
-    }
     let (root, timer) = (Context::new(), TimerService);
     let err = timer.schedule_in(&root, TimerSchedule::After(ms(10)), opts().with_run_timeout(Duration::ZERO), || async {}).unwrap_err();
     assert_eq!(err, ScheduleError::InvalidTimeout);
@@ -2402,7 +2383,7 @@ mod native {
         async move {
           let _ = tx.send(n);
           if n == 1 {
-            let _flag = DropFlag(ed);
+            let _flag = DropFlag::new(ed);
             std::future::pending::<()>().await;
           }
         }
@@ -2431,16 +2412,14 @@ mod native {
         async move {
           let _ = tx.send(n);
           if n == 1 {
-            let _flag = DropFlag(cd);
+            let _flag = DropFlag::new(cd);
             std::future::pending::<()>().await;
           }
         }
       })
       .unwrap();
     let first = h_cron.next_run().expect("cron next_run");
-    let probe = timer.after_in(&root, Duration::ZERO, async {});
-    let now_ms = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
-    probe.cancel();
+    let now_ms = clock_now_ms(&root, &timer);
     tokio::time::advance(ms(first.saturating_sub(now_ms).max(1) as u64)).await;
     assert_eq!(recv_tick(&mut cr_rx, "cron tick 1 start").await, 1);
     adv(50).await;
@@ -2460,7 +2439,7 @@ mod native {
         let (ad, tx) = (Arc::clone(&ad), af_tx.clone());
         async move {
           let _ = tx.send(());
-          let _flag = DropFlag(ad);
+          let _flag = DropFlag::new(ad);
           std::future::pending::<()>().await;
         }
       })
@@ -3791,12 +3770,6 @@ mod native {
   async fn overlap_policy_skip_buffer_one_cancel_other_and_allow_all() {
     use cordis_timer::OverlapPolicy;
     use tokio::sync::Notify;
-    struct DropFlag(Arc<AtomicBool>);
-    impl Drop for DropFlag {
-      fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-      }
-    }
     let (root, timer) = (Context::new(), TimerService);
 
     // 1. Skip (default): overlapping ticks and manual triggers are skipped while running.
@@ -3875,10 +3848,10 @@ mod native {
           async move {
             let n = s.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 1 {
-              let _flag = DropFlag(d1);
+              let _flag = DropFlag::new(d1);
               std::future::pending::<()>().await;
             } else if n == 2 {
-              let _flag = DropFlag(d2);
+              let _flag = DropFlag::new(d2);
               std::future::pending::<()>().await;
             }
           }
@@ -4163,12 +4136,6 @@ mod native {
   async fn cancel_other_reschedule_pause_resume_long_timeout_and_graceful_drain() {
     use cordis_timer::OverlapPolicy;
     use tokio::sync::Notify;
-    struct DropFlag(Arc<AtomicBool>);
-    impl Drop for DropFlag {
-      fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-      }
-    }
     let (root, timer) = (Context::new(), TimerService);
     let _err_sub = root.on_error(|_| Ok(())).unwrap();
 
@@ -4183,7 +4150,7 @@ mod native {
           async move {
             let n = s.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 1 {
-              let _flag = DropFlag(d1);
+              let _flag = DropFlag::new(d1);
               std::future::pending::<()>().await;
             }
           }
@@ -4210,7 +4177,7 @@ mod native {
           async move {
             let n = s.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 1 {
-              let _flag = DropFlag(d1);
+              let _flag = DropFlag::new(d1);
               std::future::pending::<()>().await;
             }
           }
@@ -4269,7 +4236,7 @@ mod native {
           let (g, s, c, d) = (Arc::clone(&g_c), Arc::clone(&s_c), Arc::clone(&c_c), Arc::clone(&d_c));
           async move {
             s.store(true, Ordering::SeqCst);
-            let _drop_guard = DropFlag(d);
+            let _drop_guard = DropFlag::new(d);
             g.notified().await;
             c.store(true, Ordering::SeqCst);
           }
@@ -4379,12 +4346,6 @@ mod native {
 
   #[tokio::test(start_paused = true)]
   async fn cancel_other_next_run_accuracy_and_manual_trigger_preserves_preemption() {
-    struct SetBoolOnDrop(Arc<AtomicBool>);
-    impl Drop for SetBoolOnDrop {
-      fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-      }
-    }
     struct CountOnDrop(Arc<AtomicUsize>);
     impl Drop for CountOnDrop {
       fn drop(&mut self) {
@@ -4494,7 +4455,7 @@ mod native {
           async move {
             let n = s.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 1 {
-              let _drop = SetBoolOnDrop(d);
+              let _drop = DropFlag::new(d);
               std::future::pending::<()>().await;
             }
           }

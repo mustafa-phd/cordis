@@ -1,6 +1,6 @@
 #[cfg(feature = "cron-tz")]
 mod tzif_tests {
-  use crate::common::utc;
+  use crate::common::{FakeWireTz, utc};
   #[cfg(not(target_arch = "wasm32"))]
   use crate::common_temp_dir::TempDir;
   use cordis_timer::{CronSchedule, CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, MAX_TIMEZONE_BYTES};
@@ -351,14 +351,6 @@ mod tzif_tests {
       assert_eq!(decoded.next_utc_secs_after(utc(2026, 7, 15, 0, 0, 0)), sched.next_utc_secs_after(utc(2026, 7, 15, 0, 0, 0)));
     }
 
-    #[derive(serde::Serialize)]
-    enum FakeWireTz<'a> {
-      _Utc,
-      _FixedOffset(i32),
-      _Dst,
-      Iana(&'a str),
-    }
-
     let oversized = format!("America/{}", "A".repeat(MAX_TIMEZONE_BYTES));
     for bad in ["", "../etc/passwd", "/etc/passwd", "Mars/Olympus", "America/../Etc/UTC", oversized.as_str()] {
       let bytes = postcard::to_allocvec(&FakeWireTz::Iana(bad)).unwrap();
@@ -369,14 +361,6 @@ mod tzif_tests {
   #[cfg(not(target_arch = "wasm32"))]
   #[test]
   fn tzif_cache_negative_isolation_and_on_demand_disk_deserialize() {
-    #[derive(serde::Serialize)]
-    enum FakeWireTz<'a> {
-      _Utc,
-      _FixedOffset(i32),
-      _Dst,
-      Iana(&'a str),
-    }
-
     if std::env::var_os("CORDIS_TZIF_CACHE_CHILD").is_none() {
       let dir = TempDir::new("tzif-cache-fixture");
       let fiji_tzif = build_minimal_tzif(b'2', &[], &[], &[(12 * 3600, 0, 0)], b"\n<+12>-12\n");
@@ -428,14 +412,6 @@ mod tzif_tests {
   #[cfg(not(target_arch = "wasm32"))]
   #[test]
   fn tzif_cold_process_deserialization_roundtrips() {
-    #[derive(serde::Serialize)]
-    enum FakeWireTz<'a> {
-      _Utc,
-      _FixedOffset(i32),
-      _Dst,
-      Iana(&'a str),
-    }
-
     if let Some(mode) = std::env::var_os("CORDIS_TZIF_COLD_MODE") {
       if mode == "cold" {
         use cordis_timer::ExclusionCalendar;
