@@ -3573,3 +3573,421 @@ fn posix_tile_store_sigkill_mid_wal_append_and_promotion_recovers_cleanly() {
     verify_consistency(&tile_consistency_proof(&final_store, old_size, FINAL_TARGET).unwrap(), &expected_roots[old_size as usize], &final_root).unwrap();
   }
 }
+
+#[derive(Clone, Copy)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+  const fn new(seed: u64) -> Self {
+    Self(seed)
+  }
+
+  fn next_u64(&mut self) -> u64 {
+    self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = self.0;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+  }
+
+  fn gen_range(&mut self, upper: u64) -> u64 {
+    debug_assert!(upper > 0);
+    self.next_u64() % upper
+  }
+
+  fn gen_range_usize(&mut self, lo: usize, hi_inclusive: usize) -> usize {
+    lo + (self.gen_range((hi_inclusive - lo + 1) as u64) as usize)
+  }
+}
+
+fn assert_error_parity<T: core::fmt::Debug>(mem_res: Result<T, IntegrityError>, posix_res: Result<T, IntegrityError>, seed: u64, step: usize, op: &str) {
+  match (mem_res, posix_res) {
+    (Err(mem_err), Err(posix_err)) => {
+      assert_eq!(std::mem::discriminant(&mem_err), std::mem::discriminant(&posix_err), "seed={seed:#018x} step={step} op={op}: error variant mismatch (mem={mem_err:?}, posix={posix_err:?})");
+      if !matches!(mem_err, IntegrityError::Io { .. }) {
+        assert_eq!(mem_err, posix_err, "seed={seed:#018x} step={step} op={op}: non-IO error payload mismatch");
+      }
+    }
+    (mem_other, posix_other) => {
+      panic!("seed={seed:#018x} step={step} op={op}: expected Err on both stores, got mem={mem_other:?}, posix={posix_other:?}");
+    }
+  }
+}
+
+fn verify_error_case_parity(mem_store: &MemoryTileStore, posix_store: &PosixTileStore, total: u64, rng: &mut SplitMix64, seed: u64, step: usize) {
+  let oob_offset = 1 + rng.gen_range(16);
+  assert_error_parity(tile_merkle_root(mem_store, total + oob_offset), tile_merkle_root(posix_store, total + oob_offset), seed, step, "tile_merkle_root(oob_size)");
+  assert_error_parity(tile_inclusion_proof(mem_store, total, total), tile_inclusion_proof(posix_store, total, total), seed, step, "tile_inclusion_proof(leaf==size)");
+  assert_error_parity(tile_inclusion_proof(mem_store, total, total + oob_offset), tile_inclusion_proof(posix_store, total, total + oob_offset), seed, step, "tile_inclusion_proof(leaf>size)");
+  assert_error_parity(tile_inclusion_proof(mem_store, 0, 0), tile_inclusion_proof(posix_store, 0, 0), seed, step, "tile_inclusion_proof(empty)");
+  assert_error_parity(tile_inclusion_proof(mem_store, total + oob_offset, 0), tile_inclusion_proof(posix_store, total + oob_offset, 0), seed, step, "tile_inclusion_proof(oob_tree_size)");
+  assert_error_parity(tile_consistency_proof(mem_store, total + oob_offset, total), tile_consistency_proof(posix_store, total + oob_offset, total), seed, step, "tile_consistency_proof(old>new)");
+  let oob_new = total + oob_offset;
+  let valid_old = if total > 0 { 1 + rng.gen_range(total) } else { 1 };
+  let oob_new_strict = oob_new.max(valid_old + 1);
+  assert_error_parity(tile_consistency_proof(mem_store, valid_old, oob_new_strict), tile_consistency_proof(posix_store, valid_old, oob_new_strict), seed, step, "tile_consistency_proof(oob_new_size)");
+
+  // Invalid tile coordinates (width 0, width > TILE_WIDTH, level > MAX_TILE_LEVEL).
+  assert_error_parity(mem_store.read_tile(0, 0, 0), posix_store.read_tile(0, 0, 0), seed, step, "read_tile(width=0)");
+  assert_error_parity(mem_store.read_tile(0, 0, TILE_WIDTH + 1), posix_store.read_tile(0, 0, TILE_WIDTH + 1), seed, step, "read_tile(width>256)");
+  assert_error_parity(mem_store.read_tile(MAX_TILE_LEVEL + 1, 0, 1), posix_store.read_tile(MAX_TILE_LEVEL + 1, 0, 1), seed, step, "read_tile(level>max)");
+  assert_error_parity(mem_store.read_data_tile(0, 0), posix_store.read_data_tile(0, 0), seed, step, "read_data_tile(width=0)");
+  assert_error_parity(mem_store.read_data_tile(0, TILE_WIDTH + 1), posix_store.read_data_tile(0, TILE_WIDTH + 1), seed, step, "read_data_tile(width>256)");
+
+  // Out-of-range existing-tile width and nonexistent tile index must return Ok(None) on both stores.
+  let missing_tile_idx = (total / TILE_WIDTH as u64) + 1 + rng.gen_range(8);
+  assert_eq!(
+    mem_store.read_tile(0, missing_tile_idx, 1).unwrap(),
+    posix_store.read_tile(0, missing_tile_idx, 1).unwrap(),
+    "seed={seed:#018x} step={step} op=read_tile(missing_idx={missing_tile_idx})"
+  );
+  assert!(posix_store.read_tile(0, missing_tile_idx, 1).unwrap().is_none(), "seed={seed:#018x} step={step} op=read_tile(missing_idx={missing_tile_idx}): expected None");
+  assert_eq!(
+    mem_store.read_data_tile(missing_tile_idx, 1).unwrap(),
+    posix_store.read_data_tile(missing_tile_idx, 1).unwrap(),
+    "seed={seed:#018x} step={step} op=read_data_tile(missing_idx={missing_tile_idx})"
+  );
+  assert!(posix_store.read_data_tile(missing_tile_idx, 1).unwrap().is_none(), "seed={seed:#018x} step={step} op=read_data_tile(missing_idx={missing_tile_idx}): expected None");
+
+  let rem = (total % TILE_WIDTH as u64) as usize;
+  if rem > 0 {
+    let active_tile = total / TILE_WIDTH as u64;
+    let over_width = rem + 1;
+    assert_eq!(
+      mem_store.read_tile(0, active_tile, over_width).unwrap(),
+      posix_store.read_tile(0, active_tile, over_width).unwrap(),
+      "seed={seed:#018x} step={step} op=read_tile(over_partial_width={over_width})"
+    );
+    assert!(posix_store.read_tile(0, active_tile, over_width).unwrap().is_none(), "seed={seed:#018x} step={step} op=read_tile(over_partial_width={over_width}): expected None");
+    assert_eq!(
+      mem_store.read_data_tile(active_tile, over_width).unwrap(),
+      posix_store.read_data_tile(active_tile, over_width).unwrap(),
+      "seed={seed:#018x} step={step} op=read_data_tile(over_partial_width={over_width})"
+    );
+    assert!(posix_store.read_data_tile(active_tile, over_width).unwrap().is_none(), "seed={seed:#018x} step={step} op=read_data_tile(over_partial_width={over_width}): expected None");
+  }
+
+  // Conflicting overwrite of an existing tile prefix must fail with Io on both stores.
+  if total > 0 {
+    let conflicting = [blake3_hash(b"differential-conflicting-leaf")];
+    assert_error_parity(mem_store.write_tile(0, 0, &conflicting), posix_store.write_tile(0, 0, &conflicting), seed, step, "write_tile(conflicting_prefix)");
+  }
+}
+
+struct ShadowGroundTruth {
+  entries: Vec<LedgerEntry>,
+  entry_hashes: Vec<Blake3Hash>,
+  leaf_hashes: Vec<Blake3Hash>,
+  roots: Vec<Blake3Hash>,
+}
+
+impl ShadowGroundTruth {
+  fn new() -> Self {
+    Self { entries: Vec::new(), entry_hashes: Vec::new(), leaf_hashes: Vec::new(), roots: vec![merkle_empty_root()] }
+  }
+
+  fn len(&self) -> u64 {
+    self.entries.len() as u64
+  }
+
+  fn push(&mut self, entry: LedgerEntry, root: Blake3Hash) {
+    self.entry_hashes.push(entry.entry_hash);
+    self.leaf_hashes.push(merkle_leaf_hash(&entry.entry_hash));
+    self.entries.push(entry);
+    self.roots.push(root);
+  }
+}
+
+fn verify_full_persistence_parity(mem_store: &MemoryTileStore, posix_store: &PosixTileStore, truth: &ShadowGroundTruth, rng: &mut SplitMix64, seed: u64, step: usize) {
+  let total = truth.len();
+  let mem_root = tile_merkle_root(mem_store, total).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_root(mem, size={total}): {e:?}"));
+  let posix_root = tile_merkle_root(posix_store, total).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_root(posix, size={total}): {e:?}"));
+  assert_eq!(posix_root, mem_root, "seed={seed:#018x} step={step} op=reopen_root(size={total}): posix vs mem mismatch");
+  assert_eq!(posix_root, truth.roots[total as usize], "seed={seed:#018x} step={step} op=reopen_root(size={total}): posix vs expected mismatch");
+
+  // Verify every level-0 hash tile and data tile across the entire tree.
+  let tile_count = (total as usize).div_ceil(TILE_WIDTH);
+  for tile_idx in 0..tile_count {
+    let start = tile_idx * TILE_WIDTH;
+    let width = (truth.entries.len() - start).min(TILE_WIDTH);
+    let mem_h = mem_store.read_tile(0, tile_idx as u64, width).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_read_tile(mem, 0, {tile_idx}, {width}): {e:?}"));
+    let posix_h = posix_store.read_tile(0, tile_idx as u64, width).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_read_tile(posix, 0, {tile_idx}, {width}): {e:?}"));
+    assert_eq!(posix_h, mem_h, "seed={seed:#018x} step={step} op=reopen_hash_tile(0, {tile_idx}, {width})");
+    assert_eq!(posix_h.as_deref(), Some(&truth.leaf_hashes[start..start + width]), "seed={seed:#018x} step={step} op=reopen_hash_tile_ground_truth(0, {tile_idx}, {width})");
+
+    let mem_d = mem_store.read_data_tile(tile_idx as u64, width).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_read_data_tile(mem, {tile_idx}, {width}): {e:?}"));
+    let posix_d = posix_store.read_data_tile(tile_idx as u64, width).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_read_data_tile(posix, {tile_idx}, {width}): {e:?}"));
+    assert_eq!(posix_d, mem_d, "seed={seed:#018x} step={step} op=reopen_data_tile({tile_idx}, {width})");
+    assert_eq!(posix_d.as_deref(), Some(&truth.entries[start..start + width]), "seed={seed:#018x} step={step} op=reopen_data_tile_ground_truth({tile_idx}, {width})");
+  }
+
+  // Verify level-1 hash tiles once at least one full level-0 tile exists.
+  let full_l0 = (total as usize) / TILE_WIDTH;
+  if full_l0 > 0 {
+    let l1_tiles = full_l0.div_ceil(TILE_WIDTH);
+    for tile_idx in 0..l1_tiles {
+      let start = tile_idx * TILE_WIDTH;
+      let width = (full_l0 - start).min(TILE_WIDTH);
+      let mem_h = mem_store.read_tile(1, tile_idx as u64, width).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_l1(mem, {tile_idx}, {width}): {e:?}"));
+      let posix_h = posix_store.read_tile(1, tile_idx as u64, width).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_l1(posix, {tile_idx}, {width}): {e:?}"));
+      assert_eq!(posix_h, mem_h, "seed={seed:#018x} step={step} op=reopen_l1_hash_tile({tile_idx}, {width})");
+      assert!(posix_h.is_some(), "seed={seed:#018x} step={step} op=reopen_l1_hash_tile({tile_idx}, {width}): expected Some");
+    }
+  }
+
+  // Verify boundary and sampled inclusion & consistency proofs across both stores.
+  if total > 0 {
+    let mut probe_seqs = vec![0u64, total - 1];
+    for boundary in [1u64, 127, 128, 255, 256, 257, 511, 512, 513] {
+      if boundary < total {
+        probe_seqs.push(boundary);
+      }
+    }
+    probe_seqs.push(rng.gen_range(total));
+    for seq in probe_seqs {
+      let mem_p = tile_inclusion_proof(mem_store, total, seq).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_inc(mem, total={total}, seq={seq}): {e:?}"));
+      let posix_p = tile_inclusion_proof(posix_store, total, seq).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_inc(posix, total={total}, seq={seq}): {e:?}"));
+      assert_eq!(posix_p, mem_p, "seed={seed:#018x} step={step} op=reopen_inc_parity(total={total}, seq={seq})");
+      verify_inclusion(&posix_p, &truth.entry_hashes[seq as usize], &posix_root).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_verify_inc(total={total}, seq={seq}): {e:?}"));
+    }
+  }
+
+  let mut probe_old_sizes = vec![0u64, total];
+  for boundary in [1u64, 2, 128, 255, 256, 257, 511, 512, 513] {
+    if boundary <= total {
+      probe_old_sizes.push(boundary);
+    }
+  }
+  if total > 0 {
+    probe_old_sizes.push(rng.gen_range(total + 1));
+  }
+  for old_size in probe_old_sizes {
+    let mem_c = tile_consistency_proof(mem_store, old_size, total).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_con(mem, old={old_size}, new={total}): {e:?}"));
+    let posix_c = tile_consistency_proof(posix_store, old_size, total).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_con(posix, old={old_size}, new={total}): {e:?}"));
+    assert_eq!(posix_c, mem_c, "seed={seed:#018x} step={step} op=reopen_con_parity(old={old_size}, new={total})");
+    verify_consistency(&posix_c, &truth.roots[old_size as usize], &posix_root).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_verify_con(old={old_size}, new={total}): {e:?}"));
+  }
+}
+
+fn append_batch_shadow(
+  ledgers: (&mut IntegrityLedger, &mut IntegrityLedger), stores: (&MemoryTileStore, &PosixTileStore), truth: &mut ShadowGroundTruth, batch_len: usize, tag: &str, rng: &mut SplitMix64,
+  ctx: (u64, usize),
+) {
+  let ((mem_ledger, posix_ledger), (mem_store, posix_store), (seed, step)) = (ledgers, stores, ctx);
+  let prev_total = truth.len();
+  let mut prev_hash = truth.entry_hashes.last().copied().unwrap_or(Blake3Hash::ZERO);
+  let mut specs = Vec::with_capacity(batch_len);
+  let mut batch_mem = Vec::with_capacity(batch_len);
+  let mut batch_posix = Vec::with_capacity(batch_len);
+  for j in 0..batch_len {
+    let seq = prev_total + j as u64;
+    let kind = format!("{tag}{}-{seq}", rng.gen_range(16));
+    let payload_hash = blake3_hash(&rng.next_u64().to_le_bytes());
+    let entry_hash = LedgerEntry::compute_entry_hash(seq, &prev_hash, &payload_hash, &kind);
+    specs.push(LedgerEntry { seq, prev_hash, payload_hash, kind: kind.clone(), entry_hash });
+    prev_hash = entry_hash;
+    batch_mem.push((kind.clone(), payload_hash));
+    batch_posix.push((kind, payload_hash));
+  }
+  let mem_added = mem_ledger.append_batch(batch_mem).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=append_batch(mem, len={batch_len}): {e:?}"));
+  let posix_added = posix_ledger.append_batch(batch_posix).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=append_batch(posix, len={batch_len}): {e:?}"));
+  assert_eq!((posix_added, mem_added), (batch_len, batch_len), "seed={seed:#018x} step={step} op=append_batch_count(len={batch_len})");
+  assert_eq!(posix_ledger.merkle_root(), mem_ledger.merkle_root(), "seed={seed:#018x} step={step} op=append_batch_root(len={batch_len})");
+  assert_eq!(posix_ledger.total_count(), mem_ledger.total_count(), "seed={seed:#018x} step={step} op=append_batch_total_count(len={batch_len})");
+
+  for entry in specs {
+    let intermediate = truth.len() + 1;
+    let r_mem = tile_merkle_root(mem_store, intermediate).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=batch_tile_root(mem, size={intermediate}): {e:?}"));
+    let r_posix = tile_merkle_root(posix_store, intermediate).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=batch_tile_root(posix, size={intermediate}): {e:?}"));
+    assert_eq!(r_posix, r_mem, "seed={seed:#018x} step={step} op=batch_tile_root_parity(size={intermediate})");
+    truth.push(entry, r_posix);
+  }
+  assert_eq!(*truth.roots.last().unwrap(), posix_ledger.merkle_root(), "seed={seed:#018x} step={step} op=batch_final_root_matches_ledger(total={})", truth.len());
+}
+
+fn run_seeded_tile_store_differential(seed: u64, prefix: &str, max_entries: usize, min_entries: u64, steps: usize) {
+  let mut rng = SplitMix64::new(seed);
+  let tmp = TempDir::new(&format!("diff-{seed:016x}"));
+  let limits = LedgerLimits { max_entries, ..LedgerLimits::default() };
+
+  let mem_store = Arc::new(MemoryTileStore::new());
+  let mut mem_ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&mem_store) as Arc<dyn MerkleTileStore>);
+  let mut posix_store = Arc::new(PosixTileStore::with_prefix(tmp.path(), prefix).unwrap_or_else(|e| panic!("seed={seed:#018x} step=0 op=open_posix(prefix={prefix:?}): {e:?}")));
+  let mut posix_ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&posix_store) as Arc<dyn MerkleTileStore>);
+
+  let mut truth = ShadowGroundTruth::new();
+  let mut reopens = 0usize;
+
+  for step in 0..steps {
+    let total = truth.len();
+    let op_pick = rng.gen_range(100);
+
+    // Bias toward appends while below `min_entries` so every seed reliably crosses > 512 entries.
+    let need_growth = total < min_entries;
+    if (need_growth && op_pick < 30) || (!need_growth && op_pick < 18) {
+      // Single leaf append.
+      let seq = total;
+      let kind = format!("s{}-{seq}-{}", rng.gen_range(8), rng.next_u64() & 0xFFFF);
+      let payload = blake3_hash(&rng.next_u64().to_le_bytes());
+      let mem_entry = mem_ledger.append(&kind, payload).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=append(mem, seq={seq}): {e:?}")).clone();
+      let posix_entry = posix_ledger.append(&kind, payload).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=append(posix, seq={seq}): {e:?}")).clone();
+      assert_eq!(posix_entry, mem_entry, "seed={seed:#018x} step={step} op=append_entry_parity(seq={seq})");
+
+      let mem_root = mem_ledger.merkle_root();
+      let posix_root = posix_ledger.merkle_root();
+      assert_eq!(posix_root, mem_root, "seed={seed:#018x} step={step} op=append_root_parity(seq={seq})");
+      assert_eq!(posix_ledger.total_count(), mem_ledger.total_count(), "seed={seed:#018x} step={step} op=append_total_count(seq={seq})");
+
+      truth.push(posix_entry, posix_root);
+
+      let new_total = truth.len();
+      let stat_mem = tile_merkle_root(mem_store.as_ref(), new_total).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=append_tile_root(mem, size={new_total}): {e:?}"));
+      let stat_posix = tile_merkle_root(posix_store.as_ref(), new_total).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=append_tile_root(posix, size={new_total}): {e:?}"));
+      assert_eq!(stat_posix, stat_mem, "seed={seed:#018x} step={step} op=append_tile_root_parity(size={new_total})");
+      assert_eq!(stat_posix, posix_root, "seed={seed:#018x} step={step} op=append_tile_root_matches_ledger(size={new_total})");
+    } else if (need_growth && op_pick < 70) || (!need_growth && op_pick < 36) {
+      // Batch leaf append (spans partial and full tile boundaries).
+      let batch_len = rng.gen_range_usize(1, 48);
+      append_batch_shadow((&mut mem_ledger, &mut posix_ledger), (mem_store.as_ref(), posix_store.as_ref()), &mut truth, batch_len, "b", &mut rng, (seed, step));
+    } else if op_pick < 84 {
+      // Proof & root verification across varying tree sizes.
+      let query_size = rng.gen_range(total + 1);
+      let mem_r = tile_merkle_root(mem_store.as_ref(), query_size).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=query_root(mem, size={query_size}): {e:?}"));
+      let posix_r = tile_merkle_root(posix_store.as_ref(), query_size).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=query_root(posix, size={query_size}): {e:?}"));
+      assert_eq!(posix_r, mem_r, "seed={seed:#018x} step={step} op=query_root_parity(size={query_size})");
+      assert_eq!(posix_r, truth.roots[query_size as usize], "seed={seed:#018x} step={step} op=query_root_ground_truth(size={query_size})");
+      assert_eq!(posix_ledger.merkle_root_at(query_size), Some(posix_r), "seed={seed:#018x} step={step} op=ledger_root_at(size={query_size})");
+
+      if query_size > 0 {
+        let leaf_idx = rng.gen_range(query_size);
+        let mem_inc =
+          tile_inclusion_proof(mem_store.as_ref(), query_size, leaf_idx).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=query_inc(mem, size={query_size}, leaf={leaf_idx}): {e:?}"));
+        let posix_inc =
+          tile_inclusion_proof(posix_store.as_ref(), query_size, leaf_idx).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=query_inc(posix, size={query_size}, leaf={leaf_idx}): {e:?}"));
+        assert_eq!(posix_inc, mem_inc, "seed={seed:#018x} step={step} op=query_inc_parity(size={query_size}, leaf={leaf_idx})");
+        verify_inclusion(&posix_inc, &truth.entry_hashes[leaf_idx as usize], &posix_r)
+          .unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=verify_inc(size={query_size}, leaf={leaf_idx}): {e:?}"));
+
+        // Also check ledger inclusion proof parity at current tree size.
+        let cur_leaf = rng.gen_range(total);
+        let mem_l_inc = mem_ledger.merkle_inclusion_proof(cur_leaf).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=ledger_inc(mem, seq={cur_leaf}): {e:?}"));
+        let posix_l_inc = posix_ledger.merkle_inclusion_proof(cur_leaf).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=ledger_inc(posix, seq={cur_leaf}): {e:?}"));
+        assert_eq!(posix_l_inc, mem_l_inc, "seed={seed:#018x} step={step} op=ledger_inc_parity(seq={cur_leaf})");
+        verify_inclusion(&posix_l_inc, &truth.entry_hashes[cur_leaf as usize], &posix_ledger.merkle_root())
+          .unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=verify_ledger_inc(seq={cur_leaf}): {e:?}"));
+      }
+
+      let old_size = rng.gen_range(query_size + 1);
+      let new_size = old_size + rng.gen_range(total - old_size + 1);
+      let mem_con = tile_consistency_proof(mem_store.as_ref(), old_size, new_size).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=query_con(mem, old={old_size}, new={new_size}): {e:?}"));
+      let posix_con =
+        tile_consistency_proof(posix_store.as_ref(), old_size, new_size).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=query_con(posix, old={old_size}, new={new_size}): {e:?}"));
+      assert_eq!(posix_con, mem_con, "seed={seed:#018x} step={step} op=query_con_parity(old={old_size}, new={new_size})");
+      verify_consistency(&posix_con, &truth.roots[old_size as usize], &truth.roots[new_size as usize])
+        .unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=verify_con(old={old_size}, new={new_size}): {e:?}"));
+
+      // Random tile hash & data tile slice read parity.
+      if total > 0 {
+        let tile_count = (total as usize).div_ceil(TILE_WIDTH);
+        let tile_idx = rng.gen_range(tile_count as u64);
+        let start = (tile_idx as usize) * TILE_WIDTH;
+        let max_w = (truth.entries.len() - start).min(TILE_WIDTH);
+        let w = rng.gen_range_usize(1, max_w);
+        assert_eq!(posix_store.read_tile(0, tile_idx, w).unwrap(), mem_store.read_tile(0, tile_idx, w).unwrap(), "seed={seed:#018x} step={step} op=read_tile_slice(0, {tile_idx}, {w})");
+        assert_eq!(posix_store.read_data_tile(tile_idx, w).unwrap(), mem_store.read_data_tile(tile_idx, w).unwrap(), "seed={seed:#018x} step={step} op=read_data_tile_slice({tile_idx}, {w})");
+      }
+    } else if op_pick < 92 {
+      // Out-of-bounds / invalid-index / invalid-range error-case parity.
+      verify_error_case_parity(mem_store.as_ref(), posix_store.as_ref(), total, &mut rng, seed, step);
+    } else {
+      // Close and reopen PosixTileStore, then verify full persistence parity.
+      let wire = posix_ledger.to_postcard().unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=to_postcard: {e:?}"));
+      let saved_root = posix_ledger.merkle_root();
+      drop((posix_ledger, posix_store));
+
+      posix_store = Arc::new(PosixTileStore::with_prefix(tmp.path(), prefix).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reopen_posix: {e:?}")));
+      posix_ledger = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, Arc::clone(&posix_store) as Arc<dyn MerkleTileStore>)
+        .unwrap_or_else(|e| panic!("seed={seed:#018x} step={step} op=reload_ledger: {e:?}"));
+      assert_eq!(posix_ledger.merkle_root(), saved_root, "seed={seed:#018x} step={step} op=reopen_ledger_root_unchanged");
+      assert_eq!(posix_ledger.merkle_root(), mem_ledger.merkle_root(), "seed={seed:#018x} step={step} op=reopen_ledger_root_matches_mem");
+      assert_eq!(posix_ledger.total_count(), mem_ledger.total_count(), "seed={seed:#018x} step={step} op=reopen_ledger_total_count");
+
+      verify_full_persistence_parity(mem_store.as_ref(), posix_store.as_ref(), &truth, &mut rng, seed, step);
+      verify_error_case_parity(mem_store.as_ref(), posix_store.as_ref(), total, &mut rng, seed, step);
+      reopens += 1;
+    }
+  }
+
+  assert!(truth.len() >= min_entries, "seed={seed:#018x} step={steps} op=final_growth: expected >= {min_entries} entries, got {}", truth.len());
+  assert!(reopens >= 1, "seed={seed:#018x} step={steps} op=final_reopens: expected at least 1 reopen cycle");
+
+  // Always end with a final close, reopen, and exhaustive verification.
+  let wire = posix_ledger.to_postcard().unwrap_or_else(|e| panic!("seed={seed:#018x} step={steps} op=final_to_postcard: {e:?}"));
+  drop((posix_ledger, posix_store));
+  let final_posix = Arc::new(PosixTileStore::with_prefix(tmp.path(), prefix).unwrap_or_else(|e| panic!("seed={seed:#018x} step={steps} op=final_reopen_posix: {e:?}")));
+  let final_ledger = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, Arc::clone(&final_posix) as Arc<dyn MerkleTileStore>)
+    .unwrap_or_else(|e| panic!("seed={seed:#018x} step={steps} op=final_reload_ledger: {e:?}"));
+  assert_eq!(final_ledger.merkle_root(), mem_ledger.merkle_root(), "seed={seed:#018x} step={steps} op=final_root_parity");
+  verify_full_persistence_parity(mem_store.as_ref(), final_posix.as_ref(), &truth, &mut rng, seed, steps);
+  verify_error_case_parity(mem_store.as_ref(), final_posix.as_ref(), truth.len(), &mut rng, seed, steps);
+}
+
+#[test]
+fn seeded_differential_posix_vs_memory_tile_store_shadow_mode() {
+  let cases: &[(u64, &str, usize, u64, usize)] = &[
+    (0xC0AD_1501_0000_0001, "", 16, 560, 140),
+    (0xC0AD_1501_0000_0002, "diff/v1", 8, 580, 150),
+    (0xC0AD_1501_0000_0003, "shadow/tiles/", 32, 600, 150),
+    (0xC0AD_1501_0000_0004, "nested/a/b", 24, 540, 140),
+  ];
+  for &(seed, prefix, max_entries, min_entries, steps) in cases {
+    run_seeded_tile_store_differential(seed, prefix, max_entries, min_entries, steps);
+  }
+}
+
+#[test]
+fn seeded_differential_boundary_and_error_parity_across_reopens() {
+  const SEED: u64 = 0xB0AD_A41E_5120_0256;
+  let mut rng = SplitMix64::new(SEED);
+  let tmp = TempDir::new("diff-boundaries");
+  let limits = LedgerLimits { max_entries: 16, ..LedgerLimits::default() };
+
+  let mem_store = Arc::new(MemoryTileStore::new());
+  let mut mem_ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&mem_store) as Arc<dyn MerkleTileStore>);
+  let mut posix_store = Arc::new(PosixTileStore::with_prefix(tmp.path(), "bounds/v1").unwrap());
+  let mut posix_ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&posix_store) as Arc<dyn MerkleTileStore>);
+
+  let mut truth = ShadowGroundTruth::new();
+
+  // Step through exact tile boundaries (0, 1, 255, 256, 257, 511, 512, 513, 520) with forced reopens.
+  let checkpoints: &[u64] = &[0, 1, 255, 256, 257, 511, 512, 513, 520];
+  for (step, &target) in checkpoints.iter().enumerate() {
+    let cur = truth.len();
+    if target > cur {
+      let delta = (target - cur) as usize;
+      if delta == 1 {
+        let kind = format!("bnd-single-{cur}");
+        let payload = blake3_hash(&rng.next_u64().to_le_bytes());
+        let me = mem_ledger.append(&kind, payload).unwrap().clone();
+        let pe = posix_ledger.append(&kind, payload).unwrap().clone();
+        assert_eq!(pe, me, "seed={SEED:#018x} step={step} op=boundary_single_append(target={target})");
+        truth.push(pe, posix_ledger.merkle_root());
+      } else {
+        append_batch_shadow((&mut mem_ledger, &mut posix_ledger), (mem_store.as_ref(), posix_store.as_ref()), &mut truth, delta, "bnd", &mut rng, (SEED, step));
+      }
+    }
+
+    // Verify before reopen.
+    verify_full_persistence_parity(mem_store.as_ref(), posix_store.as_ref(), &truth, &mut rng, SEED, step);
+    verify_error_case_parity(mem_store.as_ref(), posix_store.as_ref(), target, &mut rng, SEED, step);
+
+    // Close and reopen PosixTileStore right at this boundary, then re-verify.
+    let wire = posix_ledger.to_postcard().unwrap();
+    drop((posix_ledger, posix_store));
+    posix_store = Arc::new(PosixTileStore::with_prefix(tmp.path(), "bounds/v1").unwrap());
+    posix_ledger = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, Arc::clone(&posix_store) as Arc<dyn MerkleTileStore>).unwrap();
+    assert_eq!(posix_ledger.merkle_root(), mem_ledger.merkle_root(), "seed={SEED:#018x} step={step} op=boundary_reopen_root(target={target})");
+    verify_full_persistence_parity(mem_store.as_ref(), posix_store.as_ref(), &truth, &mut rng, SEED, step);
+    verify_error_case_parity(mem_store.as_ref(), posix_store.as_ref(), target, &mut rng, SEED, step);
+  }
+}
