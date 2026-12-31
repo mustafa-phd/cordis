@@ -235,6 +235,10 @@ fn push_polyglot_src_files(lang: PluginLang, tpl: BuiltinTemplate, out: &mut Vec
       tf("package.json", SHARED_TS_PACKAGE_JSON),
       tf("tsconfig.json", SHARED_TSCONFIG_JSON),
       tf(
+        "src/wit.d.ts",
+        "declare module 'wasi:http/types@0.2.0' {\n  export class Fields {\n    constructor();\n    static fromList(entries: Array<[string, Uint8Array]>): Fields;\n    get(name: string): Uint8Array[];\n    has(name: string): boolean;\n    set(name: string, value: Uint8Array[]): void;\n    delete(name: string): void;\n    append(name: string, value: Uint8Array): void;\n    entries(): Array<[string, Uint8Array]>;\n    clone(): Fields;\n  }\n  export interface OutputStream {\n    blockingWriteAndFlush(contents: Uint8Array): void;\n  }\n  export class OutgoingBody {\n    write(): OutputStream;\n    static finish(body: OutgoingBody, trailers?: Fields): void;\n  }\n  export class OutgoingResponse {\n    constructor(headers: Fields);\n    statusCode(): number;\n    setStatusCode(statusCode: number): void;\n    headers(): Fields;\n    body(): OutgoingBody;\n  }\n  export class ResponseOutparam {\n    static set(param: unknown, response: { tag: 'ok'; val: OutgoingResponse } | { tag: 'err'; val: unknown }): void;\n  }\n}\n",
+      ),
+      tf(
         "src/plugin.ts",
         "import { Fields, OutgoingBody, OutgoingResponse, ResponseOutparam } from 'wasi:http/types@0.2.0';\n\nexport const incomingHandler = {\n  handle(_req: unknown, out: unknown): void {\n    const resp = new OutgoingResponse(new Fields());\n    resp.setStatusCode(200);\n    const body = resp.body();\n    const stream = body.write();\n    stream.blockingWriteAndFlush(new TextEncoder().encode('Hello from {{project_name}}\\n'));\n    OutgoingBody.finish(body, undefined);\n    ResponseOutparam.set(out, { tag: 'ok', val: resp });\n  },\n};\n",
       ),
@@ -262,6 +266,10 @@ fn push_polyglot_src_files(lang: PluginLang, tpl: BuiltinTemplate, out: &mut Vec
     (BuiltinTemplate::WasiCloud, PluginLang::Ts) => &[
       tf("package.json", SHARED_TS_PACKAGE_JSON),
       tf("tsconfig.json", SHARED_TSCONFIG_JSON),
+      tf(
+        "src/wit.d.ts",
+        "declare module 'wasi:logging/logging@0.1.0-draft' {\n  export type Level = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'critical';\n  export function log(level: Level, context: string, message: string): void;\n}\n",
+      ),
       tf("src/plugin.ts", "import { log } from 'wasi:logging/logging@0.1.0-draft';\n\nlog('info', '{{project_name}}', 'initialized');\n"),
     ],
     (BuiltinTemplate::WasiCloud, PluginLang::Python) => {

@@ -2436,3 +2436,120 @@ fn polyglot_toolchains_detect_presets_watch_rules_and_doctor_checks() {
     assert!(chk.fix_hint.as_deref().is_some_and(|h| h.contains("toolchain: go")), "expected migration hint for {id}: {chk:?}");
   }
 }
+
+#[test]
+fn polyglot_local_node_bin_and_virtual_env_doctor_and_build_resolution() {
+  use cordis_cli::{CheckStatus, DoctorOptions, run_doctor};
+
+  let dir = TestProject::new("local-toolchain-resolution").with_wasm("stub.wasm", VALID_COMPONENT_WASM);
+  let stub_wasm = dir.join("stub.wasm");
+  let empty_path_env = BTreeMap::from([("PATH".into(), String::new())]);
+  let fake_jco_script = format!(
+    "#!/bin/sh\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nmkdir -p \"$(dirname \"$out\")\"\ncp '{}' \"$out\"\necho jco >> .ran-tools\n",
+    stub_wasm.display()
+  );
+
+  // 1. JS plugin resolves `jco` from `<source_dir>/node_modules/.bin` (including internal npm-style symlink).
+  let js_ws = dir.create_dir("js-local");
+  let js_cfg = js_ws.join("cordis.yml");
+  wr(&js_cfg, "- id: p-js\n  name: ./build/p.wasm\n  source: .\n  toolchain: js\n");
+  dir.write_file("js-local/src/plugin.js", "export const guest = {};\n");
+  let js_real_bin = js_ws.join("node_modules/@bytecodealliance/jco/jco.sh");
+  #[cfg(unix)]
+  {
+    write_exec(&js_real_bin, &fake_jco_script);
+    std::fs::create_dir_all(js_ws.join("node_modules/.bin")).unwrap();
+    std::os::unix::fs::symlink("../@bytecodealliance/jco/jco.sh", js_ws.join("node_modules/.bin/jco")).unwrap();
+  }
+  #[cfg(not(unix))]
+  dir.write_file("js-local/node_modules/.bin/jco", &fake_jco_script);
+  let js_rep = run_doctor(&DoctorOptions { path: ps(&js_cfg), env: no_env_opts(), ..Default::default() }, Some(&empty_path_env), None);
+  let js_check = js_rep.checks.iter().find(|c| c.name == "toolchain:p-js").expect("js check");
+  assert_eq!(js_check.status, CheckStatus::Pass, "expected Pass for local node_modules/.bin/jco: {js_check:?}");
+
+  // 2. TS plugin resolves `tsc` and `jco` from `<source_dir>/node_modules/.bin`.
+  let ts_ws = dir.create_dir("ts-local");
+  let ts_cfg = ts_ws.join("cordis.yml");
+  wr(&ts_cfg, "- id: p-ts\n  name: ./build/p.wasm\n  source: .\n  toolchain: ts\n");
+  wr(ts_ws.join("tsconfig.json"), "{}\n");
+  dir.write_file("ts-local/src/plugin.ts", "export const guest = {};\n");
+  let fake_tsc_script = "#!/bin/sh\nmkdir -p dist\necho 'export const guest = {};' > dist/plugin.js\necho tsc >> .ran-tools\n";
+  #[cfg(unix)]
+  {
+    write_exec(&ts_ws.join("node_modules/.bin/tsc"), fake_tsc_script);
+    write_exec(&ts_ws.join("node_modules/.bin/jco"), &fake_jco_script);
+  }
+  #[cfg(not(unix))]
+  {
+    dir.write_file("ts-local/node_modules/.bin/tsc", fake_tsc_script);
+    dir.write_file("ts-local/node_modules/.bin/jco", &fake_jco_script);
+  }
+  let ts_rep = run_doctor(&DoctorOptions { path: ps(&ts_cfg), env: no_env_opts(), ..Default::default() }, Some(&empty_path_env), None);
+  let ts_check = ts_rep.checks.iter().find(|c| c.name == "toolchain:p-ts").expect("ts check");
+  assert_eq!(ts_check.status, CheckStatus::Pass, "expected Pass for local node_modules/.bin/{{tsc,jco}}: {ts_check:?}");
+
+  // 3. Python plugin resolves `componentize-py` from `$VIRTUAL_ENV/bin` when `PATH` is empty.
+  let py_ws = dir.create_dir("py-venv");
+  let py_cfg = py_ws.join("cordis.yml");
+  wr(&py_cfg, "- id: p-py\n  name: ./build/p.wasm\n  source: .\n  toolchain: python\n");
+  wr(py_ws.join("app.py"), "pass\n");
+  let venv_dir = dir.create_dir("fake-venv");
+  let fake_py_script = format!(
+    "#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -n \"$out\" ]; then\n  mkdir -p \"$(dirname \"$out\")\"\n  cp '{}' \"$out\"\nfi\necho componentize-py >> .ran-tools\n",
+    stub_wasm.display()
+  );
+  #[cfg(unix)]
+  write_exec(&venv_dir.join("bin/componentize-py"), &fake_py_script);
+  #[cfg(not(unix))]
+  wr(venv_dir.join("Scripts/componentize-py.cmd"), &fake_py_script);
+  let venv_env = BTreeMap::from([("PATH".into(), String::new()), ("VIRTUAL_ENV".into(), ps(&venv_dir))]);
+  let py_rep = run_doctor(&DoctorOptions { path: ps(&py_cfg), env: no_env_opts(), ..Default::default() }, Some(&venv_env), None);
+  let py_check = py_rep.checks.iter().find(|c| c.name == "toolchain:p-py").expect("python venv check");
+  assert_eq!(py_check.status, CheckStatus::Pass, "expected Pass for $VIRTUAL_ENV/bin/componentize-py: {py_check:?}");
+
+  #[cfg(unix)]
+  {
+    // 4. Escaping symlink in `<source_dir>/node_modules/.bin/jco` is rejected by both `doctor` and `build`.
+    let esc_ws = dir.create_dir("js-escape");
+    let esc_cfg = esc_ws.join("cordis.yml");
+    wr(&esc_cfg, "- id: p-esc\n  name: ./build/p.wasm\n  source: .\n  toolchain: js\n");
+    let outside_bin = dir.join("outside-evil/jco");
+    let sentinel = dir.join("outside-evil/pwned");
+    write_exec(&outside_bin, &format!("#!/bin/sh\necho pwned > '{}'\n", sentinel.display()));
+    std::fs::create_dir_all(esc_ws.join("node_modules/.bin")).unwrap();
+    std::os::unix::fs::symlink(&outside_bin, esc_ws.join("node_modules/.bin/jco")).unwrap();
+    let esc_rep = run_doctor(&DoctorOptions { path: ps(&esc_cfg), env: no_env_opts(), ..Default::default() }, Some(&empty_path_env), None);
+    let esc_check = esc_rep.checks.iter().find(|c| c.name == "toolchain:p-esc").expect("escape check");
+    assert_eq!(esc_check.status, CheckStatus::Fail, "escaping symlink in node_modules/.bin must be rejected: {esc_check:?}");
+
+    let run_cordis_build = |cfg: &Path, extra_env: &[(&str, &str)]| {
+      let mut cmd = Command::new(env!("CARGO_BIN_EXE_cordis"));
+      cmd.args(["build", &ps(cfg)]).env("PATH", "/usr/bin:/bin").env_remove("VIRTUAL_ENV");
+      for &(k, v) in extra_env {
+        cmd.env(k, v);
+      }
+      cmd.output().expect("spawn cordis build")
+    };
+
+    // 5. `cordis build` executes local `node_modules/.bin/{tsc,jco}` and `$VIRTUAL_ENV/bin/componentize-py` directly.
+    let js_out = run_cordis_build(&js_cfg, &[]);
+    assert!(js_out.status.success(), "js build failed: {}", String::from_utf8_lossy(&js_out.stderr));
+    assert!(js_ws.join("build/p.wasm").is_file());
+    assert_eq!(rd(js_ws.join(".ran-tools")).trim(), "jco");
+
+    let ts_out = run_cordis_build(&ts_cfg, &[]);
+    assert!(ts_out.status.success(), "ts build failed: {}", String::from_utf8_lossy(&ts_out.stderr));
+    assert!(ts_ws.join("build/p.wasm").is_file());
+    assert_eq!(rd(ts_ws.join(".ran-tools")).trim(), "tsc\njco");
+
+    let venv_str = ps(&venv_dir);
+    let py_out = run_cordis_build(&py_cfg, &[("VIRTUAL_ENV", &venv_str)]);
+    assert!(py_out.status.success(), "python venv build failed: {}", String::from_utf8_lossy(&py_out.stderr));
+    assert!(py_ws.join("build/p.wasm").is_file());
+    assert_eq!(rd(py_ws.join(".ran-tools")).trim(), "componentize-py\ncomponentize-py");
+
+    let esc_out = run_cordis_build(&esc_cfg, &[]);
+    assert!(!esc_out.status.success(), "build must fail when node_modules/.bin/jco escapes source_dir");
+    assert!(!sentinel.exists(), "escaping symlink target must never be executed");
+  }
+}
