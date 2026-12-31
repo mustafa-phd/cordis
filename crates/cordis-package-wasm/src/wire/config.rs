@@ -14,18 +14,6 @@ pub enum WireConfigValue {
   Array(Vec<WireConfigValue>),
   Object(Vec<(String, WireConfigValue)>),
 }
-#[doc = "Zero-copy borrowed counterpart to [`WireConfigValue`] for `serde`-driven `postcard` decoding."]
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename = "WireConfigValue")]
-pub enum WireConfigValueRef<'a> {
-  Null,
-  Bool(bool),
-  Int(i64),
-  Float(f64),
-  String(&'a str),
-  Array(Vec<WireConfigValueRef<'a>>),
-  Object(Vec<(&'a str, WireConfigValueRef<'a>)>),
-}
 impl PartialEq for WireConfigValue {
   fn eq(&self, other: &Self) -> bool {
     match (self, other) {
@@ -75,7 +63,7 @@ define_config_field_type! {
   Any => "any";
 }
 /// Per-field type, requirement, secret, and default specification inside [`ConfigSchema`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound(deserialize = "V: Deserialize<'de>"))]
 pub struct ConfigFieldSchema<V = WireConfigValue> {
   #[serde(rename = "type")]
@@ -87,7 +75,6 @@ pub struct ConfigFieldSchema<V = WireConfigValue> {
   #[serde(default)]
   pub default: Option<V>,
 }
-impl<V: PartialEq> Eq for ConfigFieldSchema<V> {}
 impl<V> ConfigFieldSchema<V> {
   pub const fn optional(field_type: ConfigFieldType) -> Self {
     Self { field_type, required: false, secret: false, default: None }
@@ -105,7 +92,7 @@ impl<V> ConfigFieldSchema<V> {
   }
 }
 /// Declarative typed configuration schema shared across host manifests and `#![no_std]` guest SDK.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound(deserialize = "V: Deserialize<'de>"))]
 pub struct ConfigSchema<V = WireConfigValue> {
   #[serde(default)]
@@ -113,7 +100,6 @@ pub struct ConfigSchema<V = WireConfigValue> {
   #[serde(default)]
   pub strict: bool,
 }
-impl<V: PartialEq> Eq for ConfigSchema<V> {}
 impl<V> Default for ConfigSchema<V> {
   fn default() -> Self {
     Self { fields: BTreeMap::new(), strict: false }

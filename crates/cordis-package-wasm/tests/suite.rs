@@ -92,6 +92,12 @@ mod wire_roundtrips {
       let host_lvl: cordis_package_wasm::WasmLogLevel = HostLogLevel::Info;
       assert_eq!(host_lvl, HostLogLevel::Info);
     }
+    fn assert_eq_trait<T: Eq>() {}
+    assert_eq_trait::<ConfigFieldSchema<WireConfigValue>>();
+    assert_eq_trait::<ConfigSchema<WireConfigValue>>();
+    let mut nan_schema = ConfigSchema::new();
+    nan_schema.fields.insert("ratio".to_owned(), ConfigFieldSchema::optional(ConfigFieldType::Float).with_default(WireConfigValue::Float(f64::NAN)));
+    assert_eq!(nan_schema, nan_schema);
   }
   #[test]
   fn wire_codec_decode_bounded_enforces_depth_size_and_trailing_limits() {

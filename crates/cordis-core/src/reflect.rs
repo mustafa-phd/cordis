@@ -112,6 +112,9 @@ impl Inject {
   pub fn names(&self) -> Vec<String> {
     self.keys().map(str::to_owned).collect()
   }
+  pub fn iter(&self) -> impl Iterator<Item = (&str, bool)> + '_ {
+    self.entries.iter().map(|(k, r, _)| (k.as_ref(), *r))
+  }
   pub(super) fn is_empty(&self) -> bool {
     self.entries.is_empty()
   }
