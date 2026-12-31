@@ -24,8 +24,8 @@ mod lru;
 
 pub(crate) use abort::wait_with;
 pub use abort::{AbortController, AbortSignal, AbortSubscription};
-pub(crate) use collections::{CachePadded, DirtyKeys, EffectLabel, IdPath, RealmMap, SingleOrMap, SmallArcMap, hash_str_const};
-pub use collections::{FastBuildHasher, FastHasher, FastMap, FastSet};
+pub use collections::{CachePadded, FastBuildHasher, FastHasher, FastMap, FastSet};
+pub(crate) use collections::{DirtyKeys, EffectLabel, IdPath, RealmMap, SingleOrMap, SmallArcMap, hash_str_const};
 pub use error::{AggregateError, CoreError};
 pub use lru::LruCache;
 

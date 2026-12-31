@@ -49,7 +49,14 @@ fn cascade_invoke_inner<O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Res
   )
 }
 
-struct CascadeState<L, O, R, F>(Arc<[L]>, &'static str, R, Mutex<Option<F>>, CascadeCalled, std::marker::PhantomData<fn() -> O>);
+struct CascadeState<L, O, R, F> {
+  layers: Arc<[L]>,
+  name: &'static str,
+  run: R,
+  inner: Mutex<Option<F>>,
+  called: CascadeCalled,
+  _marker: std::marker::PhantomData<fn() -> O>,
+}
 fn cascade_step<
   L: Send + Sync + 'static,
   O: Send + 'static,
@@ -58,21 +65,21 @@ fn cascade_step<
 >(
   state: Arc<CascadeState<L, O, R, F>>, idx: usize,
 ) -> BoxFuture<'static, Result<O, CoreError>> {
-  if let Some(err) = cascade_mark_dup(&state.4, idx, state.1) {
+  if let Some(err) = cascade_mark_dup(&state.called, idx, state.name) {
     return err;
   }
-  for (off, layer) in state.0[idx..].iter().enumerate() {
+  for (off, layer) in state.layers[idx..].iter().enumerate() {
     let next_idx = idx + off + 1;
     let make_next = || -> AsyncNext<O> {
       let st = Arc::clone(&state);
       Arc::new(move || cascade_step(Arc::clone(&st), next_idx))
     };
-    if let Some(fut) = (state.2)(layer, &make_next) {
+    if let Some(fut) = (state.run)(layer, &make_next) {
       return fut;
     }
   }
-  let name = state.1;
-  let inner_fn = Arc::try_unwrap(state).map_or_else(|s| lock(&s.3).take(), |o| crate::utils::lock::into_inner(o.3));
+  let name = state.name;
+  let inner_fn = Arc::try_unwrap(state).map_or_else(|s| lock(&s.inner).take(), |o| crate::utils::lock::into_inner(o.inner));
   cascade_invoke_inner(name, inner_fn)
 }
 pub(crate) fn run_cascade<
@@ -84,7 +91,7 @@ pub(crate) fn run_cascade<
   layers: Arc<[L]>, name: &'static str, run: R, inner: F,
 ) -> BoxFuture<'static, Result<O, CoreError>> {
   let called = new_cascade_called(layers.len());
-  cascade_step(Arc::new(CascadeState(layers, name, run, Mutex::new(Some(inner)), called, std::marker::PhantomData)), 0)
+  cascade_step(Arc::new(CascadeState { layers, name, run, inner: Mutex::new(Some(inner)), called, _marker: std::marker::PhantomData }), 0)
 }
 
 struct FastCascadeState<P, O, F> {

@@ -23,7 +23,7 @@ pub use futures_util::future::BoxFuture;
 pub use inspect::{ContainerSnapshot, DependencyEdge, FiberInfo, ServiceDecoratorInfo, ServiceInfo, ServiceKind, ServiceTarget};
 pub use reflect::{Inject, RealmId};
 pub use service::{CallableService, Scoped, Service, ServiceChangePayload, ServiceEvent};
-pub use utils::{AbortController, AbortSignal, AbortSubscription, AggregateError, CoreError, FastBuildHasher, FastHasher, FastMap, FastSet, LruCache, lock, now_epoch_ms};
+pub use utils::{AbortController, AbortSignal, AbortSubscription, AggregateError, CachePadded, CoreError, FastBuildHasher, FastHasher, FastMap, FastSet, LruCache, lock, now_epoch_ms};
 
 pub mod prelude {
   pub use crate::{

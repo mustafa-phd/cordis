@@ -65,13 +65,25 @@ pub type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
 pub type FastSet<K> = HashSet<K, FastBuildHasher>;
 
 #[repr(align(64))]
-#[derive(Default)]
-pub(crate) struct CachePadded<T>(pub(crate) T);
+#[derive(Debug, Default)]
+pub struct CachePadded<T>(pub T);
+impl<T> CachePadded<T> {
+  #[inline]
+  pub const fn new(value: T) -> Self {
+    Self(value)
+  }
+}
 impl<T> std::ops::Deref for CachePadded<T> {
   type Target = T;
   #[inline]
   fn deref(&self) -> &Self::Target {
     &self.0
+  }
+}
+impl<T> std::ops::DerefMut for CachePadded<T> {
+  #[inline]
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    &mut self.0
   }
 }
 

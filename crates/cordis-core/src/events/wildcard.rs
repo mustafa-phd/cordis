@@ -335,7 +335,18 @@ impl WildcardRegistry {
     if single.is_none() && pat_count == 0 {
       return;
     }
-    let mask = name.bytes().fold(0u8, |m, b| m | DELIMS.iter().position(|&d| d == b).map_or(0, |i| 1 << i));
+    let mut mask = 0u8;
+    for b in name.bytes() {
+      mask |= match b {
+        b'.' => 1,
+        b'/' => 2,
+        b':' => 4,
+        _ => 0,
+      };
+      if mask == 0b111 {
+        break;
+      }
+    }
     if (mask == 0 && !name.is_empty() && single.as_deref().is_some_and(|w| !w.0.is_empty() && f(1, &SINGLE_ANY_PAT, &w.0))) || pat_count == 0 || name.is_empty() {
       return;
     }
