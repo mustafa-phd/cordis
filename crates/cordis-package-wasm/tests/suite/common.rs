@@ -258,6 +258,44 @@ static E2E_WASM_BYTES: LazyLock<Result<Vec<u8>, String>> = LazyLock::new(|| {
 pub(crate) fn has_wasm32_wasip2_target() -> bool {
   *HAS_WASM32_WASIP2
 }
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+pub(crate) fn build_sdk_wasm32_wasip2_component(crate_name: &str, sdk_features: &[&str], lib_rs: &str) -> Vec<u8> {
+  assert!(has_wasm32_wasip2_target(), "wasm32-wasip2 target is required");
+  let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates dir");
+  let workspace_root = crates_dir.parent().expect("workspace root");
+  let sdk_src_dir = crates_dir.join("cordis-package-sdk");
+  let shared_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| workspace_root.join("target")).join("wasm-sdk-test-target");
+  let dir = TempDir::new(crate_name);
+  let src_dir = dir.path().join("src");
+  std::fs::create_dir_all(&src_dir).expect("mkdir src");
+  let features_list = sdk_features.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(", ");
+  let cargo_toml = format!(
+    "[workspace]\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\ncordis-package-sdk = {{ path = {:?}, features = [{features_list}] }}\n",
+    sdk_src_dir
+  );
+  std::fs::write(dir.path().join("Cargo.toml"), cargo_toml).expect("write Cargo.toml");
+  let ws_lock = workspace_root.join("Cargo.lock");
+  assert!(ws_lock.is_file(), "workspace Cargo.lock must exist at {}", ws_lock.display());
+  std::fs::copy(&ws_lock, dir.path().join("Cargo.lock")).expect("copy workspace Cargo.lock");
+  std::fs::write(src_dir.join("lib.rs"), lib_rs).expect("write lib.rs");
+  let output = Command::new("cargo")
+    .env("CARGO_INCREMENTAL", "0")
+    .args(["build", "--offline", "--manifest-path"])
+    .arg(dir.path().join("Cargo.toml"))
+    .args(["--target", "wasm32-wasip2", "--target-dir"])
+    .arg(&shared_target_dir)
+    .output()
+    .expect("spawn cargo build for sdk wasm32-wasip2 guest");
+  assert!(
+    output.status.success(),
+    "cargo build failed for {crate_name} ({}):\nstdout:\n{}\nstderr:\n{}",
+    output.status,
+    String::from_utf8_lossy(&output.stdout),
+    String::from_utf8_lossy(&output.stderr)
+  );
+  let wasm_name = format!("{}.wasm", crate_name.replace('-', "_"));
+  std::fs::read(shared_target_dir.join("wasm32-wasip2").join("debug").join(wasm_name)).expect("read compiled wasm32-wasip2 component")
+}
 pub(crate) fn compiled_e2e_guest_wasm() -> PathBuf {
   assert!(has_wasm32_wasip2_target(), "Rust target `wasm32-wasip2` is required to run cordis-package-wasm E2E guest tests. Install it with: `rustup target add wasm32-wasip2`");
   E2E_WASM_PATH.as_ref().unwrap_or_else(|e| panic!("{e}")).clone()

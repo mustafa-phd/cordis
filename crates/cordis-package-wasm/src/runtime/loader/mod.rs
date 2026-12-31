@@ -596,15 +596,19 @@ impl WasmPluginLoader {
       return Ok(());
     };
     let name = plugin_name.unwrap_or(&compiled.name);
-    let Some(key_id) = compiled.provenance_signer_key_id else {
+    let Some(prov_key_id) = compiled.provenance_signer_key_id else {
       self.record_ledger_event("wasm.rejected", name, compiled.digest, None);
       return Err(WasmHostError::IntegrityMismatch { plugin_name: name.to_owned(), reason: "SLSA provenance policy is configured but cached plugin has no verified provenance attestation".into() });
     };
     if compiled.verified_provenance_policy.as_deref() != Some(policy) {
-      self.record_ledger_event("wasm.rejected", name, compiled.digest, Some(key_id));
-      return Err(WasmHostError::IntegrityMismatch { plugin_name: name.to_owned(), reason: "cached plugin SLSA provenance policy does not match active loader provenance policy".into() });
+      self.record_ledger_event("wasm.rejected", name, compiled.digest, Some(prov_key_id));
+      return Err(WasmHostError::IntegrityMismatch { plugin_name: name.to_owned(), reason: "SLSA provenance policy changed since plugin was compiled".into() });
     }
-    revalidate_cached_signer(trust_store, key_id, (None, None)).inspect_err(|_| self.record_ledger_event("wasm.rejected", name, compiled.digest, Some(key_id)))
+    if let Err(err) = revalidate_cached_signer(trust_store, prov_key_id, (None, None)) {
+      self.record_ledger_event("wasm.rejected", name, compiled.digest, Some(prov_key_id));
+      return Err(err);
+    }
+    Ok(())
   }
   fn check_manifest_expected_digest(&self, manifest: &WasmPluginManifest, plugin_name: &str, digest: Blake3Hash) -> Result<(), WasmHostError> {
     if let Some(ref hex) = manifest.expected_blake3 {

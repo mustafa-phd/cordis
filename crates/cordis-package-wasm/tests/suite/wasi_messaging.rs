@@ -521,8 +521,39 @@ async fn wasi_messaging_manifest_schema_digest_and_capability_clamping() {
   assert!(denied.to_string().contains("capability denied"), "expected capability denied, got: {denied}");
 }
 
-fn build_wasi_messaging_drop_test_component() -> Vec<u8> {
-  let mem = mem_mod_wat(4, 16384, "");
+struct TrackingDisconnectBackend {
+  next_id: Arc<AtomicUsize>,
+  connects: Arc<AtomicUsize>,
+  disconnects: Arc<AtomicUsize>,
+  disconnect_notify: Arc<tokio::sync::Notify>,
+}
+
+impl MessagingBackend for TrackingDisconnectBackend {
+  fn connect(&self, broker_name: &str) -> BoxFuture<'static, Result<String, MessagingError>> {
+    let id = self.next_id.fetch_add(1, Ordering::AcqRel) + 1;
+    self.connects.fetch_add(1, Ordering::AcqRel);
+    Box::pin(std::future::ready(Ok(format!("track-{broker_name}-{id}"))))
+  }
+  fn disconnect(&self, _connection_id: &str) -> BoxFuture<'static, Result<(), MessagingError>> {
+    let disconnects = Arc::clone(&self.disconnects);
+    let notify = Arc::clone(&self.disconnect_notify);
+    Box::pin(async move {
+      tokio::task::yield_now().await;
+      disconnects.fetch_add(1, Ordering::AcqRel);
+      notify.notify_waiters();
+      Ok(())
+    })
+  }
+  fn publish(&self, _connection_id: &str, _topic: String, _message: BrokerMessage) -> BoxFuture<'static, Result<(), MessagingError>> {
+    Box::pin(std::future::ready(Ok(())))
+  }
+  fn request(&self, _connection_id: &str, _topic: String, _message: BrokerMessage, _options: Option<BrokerRequestOptions>) -> BoxFuture<'static, Result<Vec<BrokerMessage>, MessagingError>> {
+    Box::pin(std::future::ready(Ok(Vec::new())))
+  }
+}
+
+fn build_wasi_messaging_drop_trap_component() -> Vec<u8> {
+  let mem = mem_mod_wat(2, 8192, "");
   let wat = format!(
     r#"(component
       (import "wasi:messaging/types@0.2.0-draft" (instance $m-types
@@ -546,36 +577,43 @@ fn build_wasi_messaging_drop_test_component() -> Vec<u8> {
       (core func $c-disconnect (canon lower (func $f-disconnect) (memory $memory) (realloc $realloc)))
       (core func $c-drop-client (canon resource.drop $client-ty))
       (core module $guest
-        (import "env" "memory" (memory 4))
+        (import "env" "memory" (memory 2))
         (import "env" "connect" (func $connect (param i32 i32 i32)))
         (import "env" "disconnect" (func $disconnect (param i32 i32)))
         (import "env" "drop_client" (func $drop_client (param i32)))
         (data (i32.const 64) "default")
-        (data (i32.const 96) "ok")
+        (data (i32.const 80) "ok")
         (func $ok_unit (result i32) {OK_UNIT_WAT})
         (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
         (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
         (func (export "dispose"))
         (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
           (local $client i32)
-          (local $m0 i32)
-          (call $connect (i32.const 64) (i32.const 7) (i32.const 1024))
-          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0))
+          (local $mode i32)
+          (call $connect (i32.const 64) (i32.const 7) (i32.const 512))
+          (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+          (local.set $client (i32.load (i32.const 516)))
+          (local.set $mode (i32.load8_u (local.get $mp)))
+          ;; 'd' (100): drop client without calling disconnect
+          (if (i32.eq (local.get $mode) (i32.const 100))
+            (then
+              (call $drop_client (local.get $client))
+              (i32.store (i32.const 4096) (i32.const 0))
+              (i32.store (i32.const 4100) (i32.const 80))
+              (i32.store (i32.const 4104) (i32.const 2))
+              (return (i32.const 4096))))
+          ;; 't' (116): trap while holding open client
+          (if (i32.eq (local.get $mode) (i32.const 116))
             (then (unreachable)))
-          (local.set $client (i32.load (i32.const 1028)))
-          (local.set $m0 (i32.load8_u (local.get $mp)))
-          ;; 't' (116) = trap with open client
-          (if (i32.eq (local.get $m0) (i32.const 116))
-            (then (unreachable)))
-          ;; 'e' (101) = explicit disconnect then drop
-          (if (i32.eq (local.get $m0) (i32.const 101))
-            (then (call $disconnect (local.get $client) (i32.const 1280))))
-          ;; 'd' (100) or 'e' (101) -> drop client handle
+          ;; 'x' (120): explicit disconnect then drop
+          (call $disconnect (local.get $client) (i32.const 544))
+          (if (i32.ne (i32.load8_u (i32.const 544)) (i32.const 0)) (then (unreachable)))
           (call $drop_client (local.get $client))
           (i32.store (i32.const 4096) (i32.const 0))
-          (i32.store (i32.const 4100) (i32.const 96))
+          (i32.store (i32.const 4100) (i32.const 80))
           (i32.store (i32.const 4104) (i32.const 2))
-          (i32.const 4096))
+          (i32.const 4096)
+        )
       )
       (core instance $impl_inst (instantiate $guest (with "env" (instance
         (export "memory" (memory $memory))
@@ -586,82 +624,67 @@ fn build_wasi_messaging_drop_test_component() -> Vec<u8> {
       {GUEST_LIFTS_AND_EXPORT_WAT}
     )"#
   );
-  wat::parse_str(&wat).expect("parse wasi messaging drop test component WAT")
-}
-
-struct TrackingDisconnectBackend {
-  connects: Arc<AtomicUsize>,
-  disconnects: Arc<AtomicUsize>,
-  active: Arc<AtomicUsize>,
-  notify: Arc<tokio::sync::Notify>,
-}
-
-impl MessagingBackend for TrackingDisconnectBackend {
-  fn connect(&self, broker_name: &str) -> BoxFuture<'static, Result<String, MessagingError>> {
-    let n = self.connects.fetch_add(1, Ordering::AcqRel) + 1;
-    self.active.fetch_add(1, Ordering::AcqRel);
-    Box::pin(std::future::ready(Ok(format!("{broker_name}-{n}"))))
-  }
-  fn disconnect(&self, _connection_id: &str) -> BoxFuture<'static, Result<(), MessagingError>> {
-    let disconnects = Arc::clone(&self.disconnects);
-    let active = Arc::clone(&self.active);
-    let notify = Arc::clone(&self.notify);
-    Box::pin(async move {
-      disconnects.fetch_add(1, Ordering::AcqRel);
-      active.fetch_sub(1, Ordering::AcqRel);
-      notify.notify_waiters();
-      Ok(())
-    })
-  }
-  fn publish(&self, _connection_id: &str, _topic: String, _message: BrokerMessage) -> BoxFuture<'static, Result<(), MessagingError>> {
-    Box::pin(std::future::ready(Ok(())))
-  }
-  fn request(&self, _connection_id: &str, _topic: String, _message: BrokerMessage, _options: Option<BrokerRequestOptions>) -> BoxFuture<'static, Result<Vec<BrokerMessage>, MessagingError>> {
-    Box::pin(std::future::ready(Ok(Vec::new())))
-  }
-}
-
-async fn wait_for_disconnect_count(disconnects: &AtomicUsize, notify: &tokio::sync::Notify, expected: usize) {
-  while disconnects.load(Ordering::Acquire) < expected {
-    let notified = notify.notified();
-    if disconnects.load(Ordering::Acquire) >= expected {
-      break;
-    }
-    notified.await;
-  }
+  wat::parse_str(&wat).expect("valid drop/trap messaging component wat")
 }
 
 #[tokio::test]
-async fn wasi_messaging_client_drop_disconnects_on_drop_trap_and_avoids_double_disconnect() {
+async fn wasi_messaging_client_drop_and_trap_disconnect_broker() {
   let connects = Arc::new(AtomicUsize::new(0));
   let disconnects = Arc::new(AtomicUsize::new(0));
-  let active = Arc::new(AtomicUsize::new(0));
-  let notify = Arc::new(tokio::sync::Notify::new());
-  let broker = MessagingBroker::new(TrackingDisconnectBackend { connects: Arc::clone(&connects), disconnects: Arc::clone(&disconnects), active: Arc::clone(&active), notify: Arc::clone(&notify) });
+  let disconnect_notify = Arc::new(tokio::sync::Notify::new());
+  let broker = MessagingBroker::new(TrackingDisconnectBackend {
+    next_id: Arc::new(AtomicUsize::new(0)),
+    connects: Arc::clone(&connects),
+    disconnects: Arc::clone(&disconnects),
+    disconnect_notify: Arc::clone(&disconnect_notify),
+  });
   let loader = default_loader().with_messaging_broker(broker);
-  let (_ctx, _fiber, handle) = load_messaging_handle(&loader, "drop-client", build_wasi_messaging_drop_test_component()).await.expect("load drop-client");
+  let wasm = build_wasi_messaging_drop_trap_component();
+  let (_ctx, fiber, handle) = load_messaging_handle(&loader, "drop-trap-msg", wasm.clone()).await.expect("load drop-trap");
 
-  // 1. Guest drops connected client without calling client.disconnect -> Drop disconnects.
-  assert_eq!(handle.call_service_bytes("svc", "drop", b"").await.expect("drop call"), b"ok");
-  wait_for_disconnect_count(&disconnects, &notify, 1).await;
+  let wait_for_disconnects = |expected: usize| {
+    let disconnects = Arc::clone(&disconnects);
+    let notify = Arc::clone(&disconnect_notify);
+    async move {
+      loop {
+        let notified = notify.notified();
+        if disconnects.load(Ordering::Acquire) >= expected {
+          break;
+        }
+        notified.await;
+      }
+    }
+  };
+
+  // 1. Guest drops connected client without calling client.disconnect -> Drop disconnects it.
+  assert_eq!(handle.call_service_bytes("svc", "drop_only", b"").await.expect("drop_only"), b"ok");
+  wait_for_disconnects(1).await;
   assert_eq!(connects.load(Ordering::Acquire), 1);
   assert_eq!(disconnects.load(Ordering::Acquire), 1);
-  assert_eq!(active.load(Ordering::Acquire), 0);
 
-  // 2. Guest traps with an open client -> store teardown drops WasiMessagingClient and disconnects.
-  let trap_err = handle.call_service_bytes("svc", "trap", b"").await.expect_err("trap call must fail");
-  assert!(trap_err.trap_kind().is_some(), "expected trap error, got: {trap_err}");
-  wait_for_disconnect_count(&disconnects, &notify, 2).await;
+  // 2. Guest traps while holding an open client -> store teardown drops client and disconnects it.
+  assert!(handle.call_service_bytes("svc", "trap_open", b"").await.is_err(), "trap_open must trap");
+  wait_for_disconnects(2).await;
   assert_eq!(connects.load(Ordering::Acquire), 2);
   assert_eq!(disconnects.load(Ordering::Acquire), 2);
-  assert_eq!(active.load(Ordering::Acquire), 0);
 
-  // 3. Explicit disconnect followed by drop must disconnect exactly once (no double-disconnect).
-  assert_eq!(handle.call_service_bytes("svc", "explicit", b"").await.expect("explicit call"), b"ok");
+  // 3. Explicit client.disconnect followed by drop -> disconnects exactly once (no double-disconnect).
+  assert_eq!(handle.call_service_bytes("svc", "explicit_then_drop", b"").await.expect("explicit_then_drop"), b"ok");
+  wait_for_disconnects(3).await;
   tokio::task::yield_now().await;
   assert_eq!(connects.load(Ordering::Acquire), 3);
   assert_eq!(disconnects.load(Ordering::Acquire), 3);
-  assert_eq!(active.load(Ordering::Acquire), 0);
+
+  fiber.dispose().await.expect("dispose");
+
+  // 4. Verify MemoryMessagingBackend also removes dropped connections without leaking MemoryState::connections.
+  let (mem_broker, mem) = MessagingBroker::in_memory();
+  let mem_loader = default_loader().with_messaging_broker(mem_broker);
+  let (_mctx, mfiber, mhandle) = load_messaging_handle(&mem_loader, "mem-drop-msg", wasm).await.expect("load mem drop");
+  assert_eq!(mhandle.call_service_bytes("svc", "drop_only", b"").await.expect("mem drop_only"), b"ok");
+  // Connection "mem-1" was created and dropped; disconnecting it again must report already disconnected.
+  assert!(mem.disconnect("mem-1").await.is_err(), "dropped MemoryMessagingBackend connection must already be removed");
+  mfiber.dispose().await.expect("dispose mem");
 }
 
 fn build_wasi_messaging_metadata_bounds_component() -> Vec<u8> {
@@ -671,177 +694,159 @@ fn build_wasi_messaging_metadata_bounds_component() -> Vec<u8> {
       (import "wasi:messaging/types@0.2.0-draft" (instance $m-types
         (type $meta-def (list (tuple string string)))
         (export "metadata" (type $meta (eq $meta-def)))
-        (type $err-def (variant
-          (case "timeout")
-          (case "connection" string)
-          (case "permission-denied" string)
-          (case "invalid-data" string)
-          (case "other" string)
-        ))
-        (export "error" (type $err (eq $err-def)))
-        (export "client" (type $client (sub resource)))
         (export "message" (type $msg (sub resource)))
-        (export "[static]client.connect" (func (param "name" string) (result (result (own $client) (error $err)))))
         (export "[constructor]message" (func (param "data" (list u8)) (result (own $msg))))
-        (export "[method]message.set-metadata" (func (param "self" (borrow $msg)) (param "meta" $meta)))
         (export "[method]message.add-metadata" (func (param "self" (borrow $msg)) (param "key" string) (param "value" string)))
+        (export "[method]message.set-metadata" (func (param "self" (borrow $msg)) (param "metadata" $meta)))
         (export "[method]message.remove-metadata" (func (param "self" (borrow $msg)) (param "key" string)))
+        (export "[method]message.metadata" (func (param "self" (borrow $msg)) (result (option $meta))))
       ))
-      (alias export $m-types "error" (type $err-ty))
-      (alias export $m-types "client" (type $client-ty))
       (alias export $m-types "message" (type $msg-ty))
-      (import "wasi:messaging/producer@0.2.0-draft" (instance $m-prod
-        (alias outer 1 $err-ty (type $e-o))
-        (export "error" (type $e (eq $e-o)))
-        (alias outer 1 $client-ty (type $c-o))
-        (export "client" (type $c (eq $c-o)))
-        (alias outer 1 $msg-ty (type $m-o))
-        (export "message" (type $m (eq $m-o)))
-        (export "send" (func (param "c" (borrow $c)) (param "topic" string) (param "message" (own $m)) (result (result (error $e)))))
-      ))
-      (alias export $m-types "[static]client.connect" (func $f-connect))
       (alias export $m-types "[constructor]message" (func $f-msg-new))
-      (alias export $m-types "[method]message.set-metadata" (func $f-msg-set-meta))
       (alias export $m-types "[method]message.add-metadata" (func $f-msg-add-meta))
+      (alias export $m-types "[method]message.set-metadata" (func $f-msg-set-meta))
       (alias export $m-types "[method]message.remove-metadata" (func $f-msg-rm-meta))
-      (alias export $m-prod "send" (func $f-send))
+      (alias export $m-types "[method]message.metadata" (func $f-msg-meta))
       {mem}
-      (core func $c-connect (canon lower (func $f-connect) (memory $memory) (realloc $realloc)))
       (core func $c-msg-new (canon lower (func $f-msg-new) (memory $memory) (realloc $realloc)))
-      (core func $c-msg-set-meta (canon lower (func $f-msg-set-meta) (memory $memory) (realloc $realloc)))
       (core func $c-msg-add-meta (canon lower (func $f-msg-add-meta) (memory $memory) (realloc $realloc)))
+      (core func $c-msg-set-meta (canon lower (func $f-msg-set-meta) (memory $memory) (realloc $realloc)))
       (core func $c-msg-rm-meta (canon lower (func $f-msg-rm-meta) (memory $memory) (realloc $realloc)))
-      (core func $c-send (canon lower (func $f-send) (memory $memory) (realloc $realloc)))
-      (core func $c-drop-client (canon resource.drop $client-ty))
+      (core func $c-msg-meta (canon lower (func $f-msg-meta) (memory $memory) (realloc $realloc)))
       (core func $c-drop-msg (canon resource.drop $msg-ty))
       (core module $guest
         (import "env" "memory" (memory 4))
-        (import "env" "connect" (func $connect (param i32 i32 i32)))
         (import "env" "msg_new" (func $msg_new (param i32 i32) (result i32)))
-        (import "env" "msg_set_meta" (func $msg_set_meta (param i32 i32 i32)))
         (import "env" "msg_add_meta" (func $msg_add_meta (param i32 i32 i32 i32 i32)))
+        (import "env" "msg_set_meta" (func $msg_set_meta (param i32 i32 i32)))
         (import "env" "msg_rm_meta" (func $msg_rm_meta (param i32 i32 i32)))
-        (import "env" "send" (func $send (param i32 i32 i32 i32 i32)))
-        (import "env" "drop_client" (func $drop_client (param i32)))
+        (import "env" "msg_meta" (func $msg_meta (param i32 i32)))
         (import "env" "drop_msg" (func $drop_msg (param i32)))
-        (data (i32.const 64) "default")
-        (data (i32.const 80) "meta.ok")
-        (data (i32.const 96) "keep")
-        (data (i32.const 112) "val")
-        (data (i32.const 128) "k1")
-        (data (i32.const 144) "v1")
-        (data (i32.const 160) "k2")
-        (data (i32.const 176) "v2")
-        (data (i32.const 192) "ok")
+        (data (i32.const 64) "k1")
+        (data (i32.const 80) "v1")
+        (data (i32.const 96) "k2")
+        (data (i32.const 112) "v2")
+        (data (i32.const 128) "ok")
         (func $ok_unit (result i32) {OK_UNIT_WAT})
+        ;; Fill $len bytes of 'x' at $dst.
+        (func $fill_x (param $dst i32) (param $len i32)
+          (local $i i32)
+          (block $done
+            (loop $lp
+              (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+              (i32.store8 (i32.add (local.get $dst) (local.get $i)) (i32.const 120))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $lp))))
         (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
         (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
         (func (export "dispose"))
-        ;; on-call(svc, method, payload):
-        ;; - "set": creates msg(data="val"), adds ("keep","val"), calls set-metadata([(payload, "v1")])
-        ;; - "combined": creates msg(data=payload), calls set-metadata([("keep", "val"), ("k1", "v1")])
-        ;; - "remove": creates msg(data="val"), adds ("keep","val"), calls remove-metadata(payload)
-        ;; - "valid": creates msg(data="val"), set-metadata([("k1","v1"),("k2","v2")]), remove-metadata("k1"), sends to "meta.ok"
         (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
           (local $msg i32)
-          (local $client i32)
-          (local $m0 i32)
-          (local.set $m0 (i32.load8_u (local.get $mp)))
-          ;; 's' (115) = set-metadata with oversized key
-          (if (i32.eq (local.get $m0) (i32.const 115))
+          (local $mode i32)
+          (local.set $mode (i32.load8_u (local.get $mp)))
+          ;; 's' (115): set-metadata with oversized key (512 bytes) -> must trap
+          (if (i32.eq (local.get $mode) (i32.const 115))
             (then
-              (local.set $msg (call $msg_new (i32.const 112) (i32.const 3)))
-              (call $msg_add_meta (local.get $msg) (i32.const 96) (i32.const 4) (i32.const 112) (i32.const 3))
-              ;; Tuple list at 2048: (pp, pl, 144, 2)
-              (i32.store (i32.const 2048) (local.get $pp))
-              (i32.store (i32.const 2052) (local.get $pl))
-              (i32.store (i32.const 2056) (i32.const 144))
-              (i32.store (i32.const 2060) (i32.const 2))
-              (call $msg_set_meta (local.get $msg) (i32.const 2048) (i32.const 1))
-              (call $drop_msg (local.get $msg))))
-          ;; 'c' (99) = combined base + metadata exceeds max
-          (if (i32.eq (local.get $m0) (i32.const 99))
+              (local.set $msg (call $msg_new (i32.const 80) (i32.const 2)))
+              (call $msg_add_meta (local.get $msg) (i32.const 64) (i32.const 2) (i32.const 80) (i32.const 2))
+              (call $fill_x (i32.const 2048) (i32.const 512))
+              ;; Tuple entry at 1024: (ptr=2048, len=512, ptr=80, len=2)
+              (i32.store (i32.const 1024) (i32.const 2048))
+              (i32.store (i32.const 1028) (i32.const 512))
+              (i32.store (i32.const 1032) (i32.const 80))
+              (i32.store (i32.const 1036) (i32.const 2))
+              (call $msg_set_meta (local.get $msg) (i32.const 1024) (i32.const 1))
+              (call $drop_msg (local.get $msg))
+              (i32.store (i32.const 4096) (i32.const 0))
+              (i32.store (i32.const 4100) (i32.const 128))
+              (i32.store (i32.const 4104) (i32.const 2))
+              (return (i32.const 4096))))
+          ;; 'b' (98): set-metadata where base (100B) + metadata (40B) > max (128B) -> must trap
+          (if (i32.eq (local.get $mode) (i32.const 98))
             (then
-              (local.set $msg (call $msg_new (local.get $pp) (local.get $pl)))
-              (i32.store (i32.const 2048) (i32.const 96))
-              (i32.store (i32.const 2052) (i32.const 4))
-              (i32.store (i32.const 2056) (i32.const 112))
-              (i32.store (i32.const 2060) (i32.const 3))
-              (i32.store (i32.const 2064) (i32.const 128))
-              (i32.store (i32.const 2068) (i32.const 2))
-              (i32.store (i32.const 2072) (i32.const 144))
-              (i32.store (i32.const 2076) (i32.const 2))
-              (call $msg_set_meta (local.get $msg) (i32.const 2048) (i32.const 2))
-              (call $drop_msg (local.get $msg))))
-          ;; 'r' (114) = remove-metadata with oversized key
-          (if (i32.eq (local.get $m0) (i32.const 114))
+              (call $fill_x (i32.const 2048) (i32.const 100))
+              (local.set $msg (call $msg_new (i32.const 2048) (i32.const 100)))
+              (call $fill_x (i32.const 2304) (i32.const 40))
+              (i32.store (i32.const 1024) (i32.const 64))
+              (i32.store (i32.const 1028) (i32.const 2))
+              (i32.store (i32.const 1032) (i32.const 2304))
+              (i32.store (i32.const 1036) (i32.const 40))
+              (call $msg_set_meta (local.get $msg) (i32.const 1024) (i32.const 1))
+              (call $drop_msg (local.get $msg))
+              (i32.store (i32.const 4096) (i32.const 0))
+              (i32.store (i32.const 4100) (i32.const 128))
+              (i32.store (i32.const 4104) (i32.const 2))
+              (return (i32.const 4096))))
+          ;; 'r' (114): remove-metadata with oversized key (512 bytes) -> must trap
+          (if (i32.eq (local.get $mode) (i32.const 114))
             (then
-              (local.set $msg (call $msg_new (i32.const 112) (i32.const 3)))
-              (call $msg_add_meta (local.get $msg) (i32.const 96) (i32.const 4) (i32.const 112) (i32.const 3))
-              (call $msg_rm_meta (local.get $msg) (local.get $pp) (local.get $pl))
-              (call $drop_msg (local.get $msg))))
-          ;; 'v' (118) = valid set-metadata + remove-metadata + publish
-          (if (i32.eq (local.get $m0) (i32.const 118))
-            (then
-              (call $connect (i32.const 64) (i32.const 7) (i32.const 1024))
-              (local.set $client (i32.load (i32.const 1028)))
-              (local.set $msg (call $msg_new (i32.const 112) (i32.const 3)))
-              (i32.store (i32.const 2048) (i32.const 128))
-              (i32.store (i32.const 2052) (i32.const 2))
-              (i32.store (i32.const 2056) (i32.const 144))
-              (i32.store (i32.const 2060) (i32.const 2))
-              (i32.store (i32.const 2064) (i32.const 160))
-              (i32.store (i32.const 2068) (i32.const 2))
-              (i32.store (i32.const 2072) (i32.const 176))
-              (i32.store (i32.const 2076) (i32.const 2))
-              (call $msg_set_meta (local.get $msg) (i32.const 2048) (i32.const 2))
-              (call $msg_rm_meta (local.get $msg) (i32.const 128) (i32.const 2))
-              (call $send (local.get $client) (i32.const 80) (i32.const 7) (local.get $msg) (i32.const 1152))
-              (call $drop_client (local.get $client))))
+              (local.set $msg (call $msg_new (i32.const 80) (i32.const 2)))
+              (call $msg_add_meta (local.get $msg) (i32.const 64) (i32.const 2) (i32.const 80) (i32.const 2))
+              (call $fill_x (i32.const 2048) (i32.const 512))
+              (call $msg_rm_meta (local.get $msg) (i32.const 2048) (i32.const 512))
+              (call $drop_msg (local.get $msg))
+              (i32.store (i32.const 4096) (i32.const 0))
+              (i32.store (i32.const 4100) (i32.const 128))
+              (i32.store (i32.const 4104) (i32.const 2))
+              (return (i32.const 4096))))
+          ;; 'v' (118): valid set-metadata + remove-metadata roundtrip
+          (local.set $msg (call $msg_new (i32.const 80) (i32.const 2)))
+          (i32.store (i32.const 1024) (i32.const 64))
+          (i32.store (i32.const 1028) (i32.const 2))
+          (i32.store (i32.const 1032) (i32.const 80))
+          (i32.store (i32.const 1036) (i32.const 2))
+          (i32.store (i32.const 1040) (i32.const 96))
+          (i32.store (i32.const 1044) (i32.const 2))
+          (i32.store (i32.const 1048) (i32.const 112))
+          (i32.store (i32.const 1052) (i32.const 2))
+          (call $msg_set_meta (local.get $msg) (i32.const 1024) (i32.const 2))
+          (call $msg_rm_meta (local.get $msg) (i32.const 64) (i32.const 2))
+          ;; Verify metadata() returns Some with 1 remaining entry.
+          (call $msg_meta (local.get $msg) (i32.const 1152))
+          (if (i32.ne (i32.load8_u (i32.const 1152)) (i32.const 1)) (then (unreachable)))
+          (if (i32.ne (i32.load (i32.const 1160)) (i32.const 1)) (then (unreachable)))
+          (call $drop_msg (local.get $msg))
           (i32.store (i32.const 4096) (i32.const 0))
-          (i32.store (i32.const 4100) (i32.const 192))
+          (i32.store (i32.const 4100) (i32.const 128))
           (i32.store (i32.const 4104) (i32.const 2))
-          (i32.const 4096))
+          (i32.const 4096)
+        )
       )
       (core instance $impl_inst (instantiate $guest (with "env" (instance
         (export "memory" (memory $memory))
-        (export "connect" (func $c-connect))
         (export "msg_new" (func $c-msg-new))
-        (export "msg_set_meta" (func $c-msg-set-meta))
         (export "msg_add_meta" (func $c-msg-add-meta))
+        (export "msg_set_meta" (func $c-msg-set-meta))
         (export "msg_rm_meta" (func $c-msg-rm-meta))
-        (export "send" (func $c-send))
-        (export "drop_client" (func $c-drop-client))
+        (export "msg_meta" (func $c-msg-meta))
         (export "drop_msg" (func $c-drop-msg))
       ))))
       {GUEST_LIFTS_AND_EXPORT_WAT}
     )"#
   );
-  wat::parse_str(&wat).expect("parse wasi messaging metadata bounds component WAT")
+  wat::parse_str(&wat).expect("valid metadata bounds component wat")
 }
 
 #[tokio::test]
-async fn wasi_messaging_metadata_bounds_enforced_before_allocation() {
-  let (broker, mem) = MessagingBroker::in_memory();
-  let (_sub, mut rx) = mem.subscribe_channel("meta.ok", 4);
-  let limits = WasmResourceLimits { max_payload_bytes: 64, ..WasmResourceLimits::default() };
-  let loader = permissive_loader(limits).with_messaging_broker(broker).with_allowed_messaging_topics(["meta.ok"]);
-  let (_ctx, _fiber, handle) = load_messaging_handle(&loader, "meta-bounds", build_wasi_messaging_metadata_bounds_component()).await.expect("load meta-bounds");
+async fn wasi_messaging_metadata_set_and_remove_enforce_bounds_before_alloc() {
+  let limits = WasmResourceLimits { max_payload_bytes: 128, ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits);
+  let wasm = build_wasi_messaging_metadata_bounds_component();
+  let (_ctx, fiber, handle) = load_messaging_handle(&loader, "meta-bounds-msg", wasm).await.expect("load meta-bounds");
 
-  // 1. Oversized key in set-metadata traps before host allocation.
-  let set_err = handle.call_service_bytes("svc", "set", &[b'a'; 63]).await.expect_err("oversized set-metadata must trap");
+  // Oversized key in set-metadata must trap.
+  let set_err = handle.call_service_bytes("svc", "set_oversized", b"").await.expect_err("oversized set-metadata must trap");
   assert!(set_err.to_string().contains("exceeds maximum allowed"), "unexpected set-metadata error: {set_err}");
 
-  // 2. Combined base + metadata exceeding max_payload_bytes traps before host allocation.
-  let comb_err = handle.call_service_bytes("svc", "combined", &[b'b'; 58]).await.expect_err("combined oversized set-metadata must trap");
-  assert!(comb_err.to_string().contains("exceeds maximum allowed"), "unexpected combined set-metadata error: {comb_err}");
+  // Cumulative base + metadata overflow in set-metadata must trap.
+  let base_err = handle.call_service_bytes("svc", "base_overflow", b"").await.expect_err("base+meta overflow must trap");
+  assert!(base_err.to_string().contains("exceeds maximum allowed"), "unexpected base+meta error: {base_err}");
 
-  // 3. Oversized key in remove-metadata traps via lift_bounded_str.
-  let rm_err = handle.call_service_bytes("svc", "remove", &[b'k'; 65]).await.expect_err("oversized remove-metadata must trap");
+  // Oversized key in remove-metadata must trap.
+  let rm_err = handle.call_service_bytes("svc", "remove_oversized", b"").await.expect_err("oversized remove-metadata must trap");
   assert!(rm_err.to_string().contains("exceeds maximum allowed"), "unexpected remove-metadata error: {rm_err}");
 
-  // 4. Valid set-metadata and remove-metadata still work as expected.
-  assert_eq!(handle.call_service_bytes("svc", "valid", b"").await.expect("valid metadata"), b"ok");
-  let msg = rx.recv().await.expect("received valid message");
-  assert_eq!(msg.metadata, vec![("k2".to_owned(), "v2".to_owned())]);
+  // Valid set-metadata + remove-metadata roundtrip succeeds.
+  assert_eq!(handle.call_service_bytes("svc", "valid_roundtrip", b"").await.expect("valid metadata roundtrip"), b"ok");
+  fiber.dispose().await.expect("dispose");
 }

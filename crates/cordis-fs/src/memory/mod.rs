@@ -155,10 +155,27 @@ fn push_seg(buf: &mut String, seg: &str) {
   }
   buf.push_str(seg);
 }
-type PendingBatch = (String, Vec<(String, bool, WatchEventKind)>);
+struct PendingEvent {
+  key: String,
+  is_dir: bool,
+  kind: WatchEventKind,
+  from_key: Option<String>,
+  replaced: bool,
+}
+impl PendingEvent {
+  #[inline]
+  fn simple(key: String, is_dir: bool, kind: WatchEventKind) -> Self {
+    Self { key, is_dir, kind, from_key: None, replaced: false }
+  }
+  #[inline]
+  fn rename(from_key: String, key: String, is_dir: bool, replaced: bool) -> Self {
+    Self { key, is_dir, kind: if is_dir { WatchEventKind::RenameDir } else { WatchEventKind::Rename }, from_key: Some(from_key), replaced }
+  }
+}
+type PendingBatch = (String, Vec<PendingEvent>);
 #[inline]
 fn pending_one(hw: bool, root: &str, key: &str, is_dir: bool, kind: WatchEventKind) -> Option<PendingBatch> {
-  hw.then(|| (root.to_owned(), vec![(key.to_owned(), is_dir, kind)]))
+  hw.then(|| (root.to_owned(), vec![PendingEvent::simple(key.to_owned(), is_dir, kind)]))
 }
 fn format_version(v: u64) -> String {
   format!("v{v}")
