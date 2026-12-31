@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 
 pub use logger::Logger;
 
-use dispatch::{CACHE_EPOCH_MASK, DispatchSnapshot, OK_SHARDS, RingBuffer, alloc_message, classify_levels, compute_gate, level_allows, recycle_message};
+use dispatch::{CACHE_EPOCH_MASK, DispatchSnapshot, Entry, OK_SHARDS, RingBuffer, alloc_message, classify_levels, compute_gate, level_allows, recycle_message};
 #[cfg(not(target_arch = "wasm32"))]
-use dispatch::{LOCAL, LOCAL_SHARD, SEQ_BATCH};
+use dispatch::{LOCAL, LOCAL_SHARD, SEQ_BATCH, SeqBatch};
 
 use crate::level::{LogLevelFilter, LoggerLevel, LoggerType};
 use crate::message::{Bindings, LogValue, Message};
@@ -126,7 +126,13 @@ impl LoggerService {
     let env_filter = None;
     let cfg = ExporterConfig::default();
     let rule = classify_levels(&cfg, env_filter.as_ref());
-    let snap = Arc::new(DispatchSnapshot { epoch: 1, exporters: vec![(1, Arc::new(ConsoleExporter::new()), cfg, rule, Arc::default())], env_filter, buffer_enabled: capacity > 0, sampler: None });
+    let snap = Arc::new(DispatchSnapshot {
+      epoch: 1,
+      exporters: vec![Entry { id: 1, exporter: Arc::new(ConsoleExporter::new()), config: cfg, rule, status: Arc::default() }],
+      env_filter,
+      buffer_enabled: capacity > 0,
+      sampler: None,
+    });
     let (max_p1, gate) = compute_gate(&snap);
     Self {
       inner: Arc::new(ServiceInner {
@@ -181,17 +187,16 @@ impl LoggerService {
       let (svc_id, err_ep) = (self.inner.native.1, self.inner.native.0.0.load(Ordering::Relaxed));
       let sn = if is_report {
         next_one()
-      } else if let (s, e, cur, end) = l.seq.get()
-        && s == svc_id
-        && e == err_ep
-        && cur < end
-      {
-        l.seq.set((s, e, cur + 1, end));
-        cur
       } else {
-        let base = self.inner.seq.0.fetch_add(SEQ_BATCH, Ordering::Relaxed) + 1;
-        l.seq.set((svc_id, err_ep, base + 1, base + SEQ_BATCH));
-        base
+        let batch = l.seq.get();
+        if batch.service_id == svc_id && batch.err_epoch == err_ep && batch.next < batch.end {
+          l.seq.set(SeqBatch { next: batch.next + 1, ..batch });
+          batch.next
+        } else {
+          let base = self.inner.seq.0.fetch_add(SEQ_BATCH, Ordering::Relaxed) + 1;
+          l.seq.set(SeqBatch { service_id: svc_id, err_epoch: err_ep, next: base + 1, end: base + SEQ_BATCH });
+          base
+        }
       };
       (sn, l.msg.take(), Self::local_shard_idx())
     }) {
@@ -243,7 +248,7 @@ impl LoggerService {
     self.inner.snapshot.0.load().env_filter.clone()
   }
   pub fn flush(&self) {
-    self.inner.snapshot.0.load_full().exporters.iter().for_each(|e| e.1.flush());
+    self.inner.snapshot.0.load_full().exporters.iter().for_each(|e| e.exporter.flush());
   }
   pub fn logger(&self, name: impl Into<String>) -> Logger {
     self.make_logger(name.into(), None)
@@ -275,7 +280,7 @@ impl LoggerService {
       .update_snapshot(|reg, next| {
         reg.0 += 1;
         let rule = classify_levels(&cfg, next.env_filter.as_ref());
-        next.exporters.push((reg.0, exp, cfg, rule, Arc::default()));
+        next.exporters.push(Entry { id: reg.0, exporter: exp, config: cfg, rule, status: Arc::default() });
         Some(reg.0)
       })
       .unwrap_or(0)
@@ -284,7 +289,7 @@ impl LoggerService {
   pub fn remove_exporter(&self, id: u64) -> bool {
     self
       .update_snapshot(|reg, next| {
-        next.exporters.remove(next.exporters.iter().position(|e| e.0 == id)?);
+        next.exporters.remove(next.exporters.iter().position(|e| e.id == id)?);
         reg.1.take_if(|&mut cid| cid == id);
         Some(())
       })
@@ -381,7 +386,7 @@ impl LoggerService {
   pub fn set_level_filter(&self, filter: Option<LogLevelFilter>) {
     self.update_snapshot(|_, next| {
       next.env_filter = filter;
-      next.exporters.iter_mut().for_each(|e| e.3 = classify_levels(&e.2, next.env_filter.as_ref()));
+      next.exporters.iter_mut().for_each(|e| e.rule = classify_levels(&e.config, next.env_filter.as_ref()));
       Some(())
     });
   }
@@ -447,9 +452,9 @@ impl LoggerService {
     let mut failures = Vec::new();
     for (idx, entry) in exporters[first_idx..].iter().enumerate() {
       if idx == 0 || level_allows(snap.entry_limit(entry, name, ov, &mut fb), level) {
-        match entry.1.export_with_config(&msg, &entry.2) {
-          Ok(()) if !is_report => entry.4.record_ok(shard_idx, sn),
-          Err(err) if !is_report && entry.4.should_report_err(sn) => {
+        match entry.exporter.export_with_config(&msg, &entry.config) {
+          Ok(()) if !is_report => entry.status.record_ok(shard_idx, sn),
+          Err(err) if !is_report && entry.status.should_report_err(sn) => {
             #[cfg(not(target_arch = "wasm32"))]
             self.inner.native.0.0.fetch_add(1, Ordering::Release);
             failures.push(err);

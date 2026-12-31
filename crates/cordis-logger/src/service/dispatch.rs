@@ -26,14 +26,23 @@ pub(super) const GATE_SINGLE_STATIC: u64 = 1 << 9;
 pub(super) const GATE_SINGLE_FALLBACK: u64 = 1 << 10;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Copy, Clone)]
+pub(super) struct SeqBatch {
+  pub(super) service_id: u64,
+  pub(super) err_epoch: u64,
+  pub(super) next: u64,
+  pub(super) end: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct LocalPool {
   pub(super) msg: Cell<Option<Arc<Message>>>,
-  pub(super) seq: Cell<(u64, u64, u64, u64)>,
+  pub(super) seq: Cell<SeqBatch>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
-  pub(super) static LOCAL: LocalPool = const { LocalPool { msg: Cell::new(None), seq: Cell::new((0, 0, 0, 0)) } };
+  pub(super) static LOCAL: LocalPool = const { LocalPool { msg: Cell::new(None), seq: Cell::new(SeqBatch { service_id: 0, err_epoch: 0, next: 0, end: 0 }) } };
   pub(super) static LOCAL_SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
@@ -172,7 +181,14 @@ pub(super) fn classify_levels(cfg: &ExporterConfig, env_filter: Option<&LogLevel
   }
 }
 
-pub(super) type Entry = (u64, Arc<dyn Exporter>, ExporterConfig, LevelRule, Arc<ExporterStatus>);
+#[derive(Clone)]
+pub(super) struct Entry {
+  pub(super) id: u64,
+  pub(super) exporter: Arc<dyn Exporter>,
+  pub(super) config: ExporterConfig,
+  pub(super) rule: LevelRule,
+  pub(super) status: Arc<ExporterStatus>,
+}
 
 #[derive(Clone)]
 pub(super) struct DispatchSnapshot {
@@ -187,7 +203,7 @@ impl DispatchSnapshot {
     fb.get_or_insert_with(|| self.env_filter.as_ref().and_then(|f| f.effective_level(name)).or(ov)).unwrap_or(LoggerLevel::Info.as_u8())
   }
   pub(super) fn entry_limit(&self, entry: &Entry, name: &str, ov: Option<u8>, fb: &mut Option<Option<u8>>) -> u8 {
-    match &entry.3 {
+    match &entry.rule {
       LevelRule::Static(l) => *l,
       LevelRule::Fallback => self.buffer_limit(name, ov, fb),
       LevelRule::Compiled { default, targets } => targets.lookup_prefix(name).or(*default).unwrap_or_else(|| self.buffer_limit(name, ov, fb)),
@@ -207,12 +223,12 @@ pub(super) fn compute_gate(snap: &DispatchSnapshot) -> (u8, u64) {
   let info = LoggerLevel::Info.as_u8();
   let mut has_targets = snap.env_filter.as_ref().is_some_and(|f| f.targets().next().is_some());
   let env_max = snap.env_filter.as_ref().map_or(info, |f| f.targets().fold(f.default_level().unwrap_or(info), |m, (_, l)| max_non_off(m, l)));
-  let max_lvl = snap.exporters.iter().fold(if snap.buffer_enabled { env_max } else { u8::MAX }, |acc, (_, _, cfg, rule, _)| match rule {
+  let max_lvl = snap.exporters.iter().fold(if snap.buffer_enabled { env_max } else { u8::MAX }, |acc, entry| match &entry.rule {
     LevelRule::Static(l) => max_non_off(acc, *l),
     LevelRule::Fallback => max_non_off(acc, env_max),
     LevelRule::Compiled { .. } => {
       has_targets = true;
-      cfg.levels.as_ref().map_or(acc, |m| {
+      entry.config.levels.as_ref().map_or(acc, |m| {
         let hi = m.values().fold(acc, |a, &l| max_non_off(a, l));
         if m.contains_key("default") { hi } else { max_non_off(hi, env_max) }
       })
@@ -223,8 +239,8 @@ pub(super) fn compute_gate(snap: &DispatchSnapshot) -> (u8, u64) {
     0
   } else {
     match snap.exporters.as_slice() {
-      [(_, _, _, LevelRule::Static(_), _)] => GATE_SINGLE_STATIC,
-      [(_, _, _, LevelRule::Fallback, _)] if !has_targets => GATE_SINGLE_FALLBACK,
+      [Entry { rule: LevelRule::Static(_), .. }] => GATE_SINGLE_STATIC,
+      [Entry { rule: LevelRule::Fallback, .. }] if !has_targets => GATE_SINGLE_FALLBACK,
       _ => 0,
     }
   };
