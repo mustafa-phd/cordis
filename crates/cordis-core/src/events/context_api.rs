@@ -10,7 +10,9 @@ use super::{
 use crate::{
   context::{Context, RootHandle},
   fiber::{Disposable, EffectOutput},
-  utils::{AbortSignal, AggregateError, CoreError, EffectLabel, IdPath, catch_async_call, catch_sync, chain::Key, hash_str_const, lock::lock, poll_async_box_err, poll_async_unit, wait_with},
+  utils::{
+    AbortSignal, AggregateError, CoreError, EffectLabel, IdPath, catch_async_call, catch_sync, chain::Key, hash_str_const, lock::lock, poll_async_box_err, poll_async_res, poll_async_unit, wait_with,
+  },
 };
 use arc_swap::ArcSwapOption;
 use futures_util::future::{BoxFuture, ready};
@@ -280,7 +282,7 @@ impl Context {
         let le = Arc::clone(&a);
         (
           Arc::new(move |p: Arc<E::Payload>, cx: &mut TaskContext<'_>| poll_async_unit(E::NAME, cx, || le(p))),
-          Box::new(Arc::new(move |p| catch_async_call(E::NAME, || a(p))) as TypedAsync<E::Payload, E::Output>),
+          Box::new(Arc::new(move |p: Arc<E::Payload>, cx: &mut TaskContext<'_>| poll_async_res(E::NAME, cx, || a(p))) as TypedAsync<E::Payload, E::Output>),
         )
       },
     )

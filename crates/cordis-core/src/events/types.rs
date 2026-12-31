@@ -14,14 +14,14 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
   any::Any,
-  cell::{Cell, OnceCell},
+  cell::{Cell, RefCell},
   collections::VecDeque,
   fmt,
   future::Future,
   panic::AssertUnwindSafe,
   sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Weak,
+    atomic::{AtomicU64, Ordering},
   },
   task::Context as TaskContext,
   time::Duration,
@@ -56,42 +56,39 @@ pub(super) const EVENT_TLS_SLOTS: usize = 16;
 pub(super) fn unit_output<O: 'static>() -> Option<O> {
   (Box::new(()) as Box<dyn Any>).downcast::<O>().ok().map(|b| *b)
 }
-pub(super) struct EventTlsCell {
-  pub(super) snap: Mutex<Option<Arc<HookSnap>>>,
-  pub(super) stale: AtomicBool,
-}
-impl EventTlsCell {
-  pub(super) fn new() -> Arc<CachePadded<Self>> {
-    Arc::new(CachePadded(Self { snap: Mutex::new(None), stale: AtomicBool::new(false) }))
-  }
-  #[cold]
-  #[inline(never)]
-  pub(super) fn clear_if_stale(&self) {
-    if let Ok(mut g) = self.snap.try_lock() {
-      *g = None;
-      self.stale.store(false, Ordering::Release);
-    }
-  }
-}
+pub(super) type EventTlsLease = Arc<CachePadded<Arc<HookSnap>>>;
 pub(super) struct EventTlsSlot {
   pub(super) bus_id: Cell<u64>,
   pub(super) topic_hash: Cell<u64>,
   pub(super) ver: Cell<u64>,
-  pub(super) cell: OnceCell<Arc<CachePadded<EventTlsCell>>>,
+  pub(super) lease: RefCell<Weak<CachePadded<Arc<HookSnap>>>>,
 }
 impl EventTlsSlot {
   const fn empty() -> Self {
-    Self { bus_id: Cell::new(0), topic_hash: Cell::new(0), ver: Cell::new(0), cell: OnceCell::new() }
+    Self { bus_id: Cell::new(0), topic_hash: Cell::new(0), ver: Cell::new(0), lease: RefCell::new(Weak::new()) }
   }
 }
 pub(super) struct EventTlsState {
   pub(super) depth: Cell<u16>,
+  pub(super) lease_shard: Cell<u8>,
   pub(super) drop_gen: Cell<u64>,
   pub(super) slots: [EventTlsSlot; EVENT_TLS_SLOTS],
 }
 impl EventTlsState {
   const fn empty() -> Self {
-    Self { depth: Cell::new(0), drop_gen: Cell::new(0), slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SLOTS] }
+    Self { depth: Cell::new(0), lease_shard: Cell::new(u8::MAX), drop_gen: Cell::new(0), slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SLOTS] }
+  }
+  #[inline(always)]
+  pub(super) fn lease_shard(&self) -> usize {
+    let s = self.lease_shard.get();
+    if s != u8::MAX { s as usize } else { self.init_lease_shard() }
+  }
+  #[cold]
+  #[inline(never)]
+  fn init_lease_shard(&self) -> usize {
+    let s = crate::context::next_lease_shard();
+    self.lease_shard.set(s as u8);
+    s
   }
   #[cold]
   #[inline(never)]
@@ -100,13 +97,9 @@ impl EventTlsState {
     let mut all_swept = true;
     for slot in &self.slots {
       let bid = slot.bus_id.get();
-      if bid != 0
-        && bid != keep_bus_id
-        && let Some(cell) = slot.cell.get()
-      {
-        if let Ok(mut g) = cell.snap.try_lock() {
-          *g = None;
-          cell.stale.store(false, Ordering::Relaxed);
+      if bid != 0 && bid != keep_bus_id {
+        if let Ok(mut g) = slot.lease.try_borrow_mut() {
+          *g = Weak::new();
           slot.bus_id.set(0);
           slot.ver.set(0);
         } else {
@@ -202,7 +195,7 @@ pub(super) trait SyncBatch<P: 'static>: Send + Sync {
 }
 pub(super) type TypedSync<P, O> = Arc<dyn Fn(&P) -> Result<O, CoreError> + Send + Sync>;
 pub(super) type TypedSyncEmit<P> = Arc<dyn SyncEmitFn<P>>;
-pub(super) type TypedAsync<P, O> = Arc<dyn Fn(Arc<P>) -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
+pub(super) type TypedAsync<P, O> = Arc<dyn Fn(Arc<P>, &mut TaskContext<'_>) -> PollStep<Result<O, CoreError>> + Send + Sync>;
 pub(super) type TypedAsyncEmit<P> = Arc<dyn Fn(Arc<P>, &mut TaskContext<'_>) -> PollStep<Option<Box<str>>> + Send + Sync>;
 pub(super) type TypedAsyncCascade<P, O> = Arc<dyn Fn(Arc<P>, AsyncNext<O>) -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
 pub(super) type TypedMutSyncEmit<P> = Arc<dyn Fn(&mut P, &mut EventControl) -> Option<Box<ErrMsg>> + Send + Sync>;
@@ -421,6 +414,7 @@ impl AsyncWildcardEvent {
 }
 impl_debug! { AsyncWildcardEvent: |s, f| f.debug_struct("AsyncWildcardEvent").field("name", &s.name).finish(); }
 
+#[must_use]
 #[derive(Debug, Clone, Default)]
 pub struct EventOptions {
   pub(super) prepend: Option<bool>,
@@ -440,7 +434,9 @@ impl Eq for EventOptions {}
 macro_rules! impl_event_options {
   (flag: $(($ctor:ident, $with:ident, $field:ident: $ty:ty $(= $def:ident)?)),+ $(,)?) => {
     $(
+      #[must_use]
       pub fn $ctor($($def: $ty)?) -> Self { Self::default().$with(impl_event_options!(@arg $($def)?)) }
+      #[must_use]
       pub fn $with(mut self, v: $ty) -> Self { self.$field = Some(v); self }
     )+
   };
@@ -448,7 +444,9 @@ macro_rules! impl_event_options {
   (@arg) => { true };
   (opt: $(($ctor:ident, $with:ident, $field:ident, $ty:ty, $val:expr)),+ $(,)?) => {
     $(
+      #[must_use]
       pub fn $ctor(v: $ty) -> Self { Self::default().$with(v) }
+      #[must_use]
       pub fn $with(mut self, v: $ty) -> Self { self.$field = Some(($val)(v)); self }
     )+
   };

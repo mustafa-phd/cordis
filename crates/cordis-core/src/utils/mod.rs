@@ -73,9 +73,59 @@ impl<F: FnOnce()> Drop for DropGuard<F> {
     self.0.take().into_iter().for_each(|f| f());
   }
 }
+trait MappedFuture<R>: Send + 'static {
+  fn poll_mapped(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<R>;
+}
+impl<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static> MappedFuture<Result<O, CoreError>> for Fut {
+  #[inline]
+  fn poll_mapped(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<O, CoreError>> {
+    self.poll(cx)
+  }
+}
+impl<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static> MappedFuture<Option<Box<str>>> for Fut {
+  #[inline]
+  fn poll_mapped(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Box<str>>> {
+    match self.poll(cx) {
+      std::task::Poll::Ready(Ok(_)) => std::task::Poll::Ready(None),
+      std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Some(box_err_str(&e))),
+      std::task::Poll::Pending => std::task::Poll::Pending,
+    }
+  }
+}
+impl<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static> MappedFuture<Result<O, Box<CoreError>>> for Fut {
+  #[inline]
+  fn poll_mapped(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<O, Box<CoreError>>> {
+    match self.poll(cx) {
+      std::task::Poll::Ready(Ok(v)) => std::task::Poll::Ready(Ok(v)),
+      std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(Box::new(e))),
+      std::task::Poll::Pending => std::task::Poll::Pending,
+    }
+  }
+}
+pub(crate) struct CatchFuture<R> {
+  fut: std::pin::Pin<Box<dyn MappedFuture<R>>>,
+  name: &'static str,
+  on_panic: fn(Box<dyn Any + Send>, &'static str) -> R,
+}
+impl<R> CatchFuture<R> {
+  #[inline]
+  pub(crate) fn as_mut(&mut self) -> std::pin::Pin<&mut Self> {
+    std::pin::Pin::new(self)
+  }
+}
+impl<R: 'static> Future for CatchFuture<R> {
+  type Output = R;
+  #[inline]
+  fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<R> {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| self.fut.as_mut().poll_mapped(cx))) {
+      Ok(poll) => poll,
+      Err(p) => std::task::Poll::Ready((self.on_panic)(p, self.name)),
+    }
+  }
+}
 pub(crate) enum PollStep<T> {
   Ready(T),
-  Pending(BoxFuture<'static, T>),
+  Pending(CatchFuture<T>),
 }
 
 pub(crate) async fn catch_future_panic<T>(ctx: &str, fut: impl Future<Output = Result<T, CoreError>>) -> Result<T, CoreError> {
@@ -103,14 +153,14 @@ fn box_panic_str(p: Box<dyn Any + Send>, name: &'static str) -> Box<str> {
   CoreError::from_panic(p, name).to_string().into_boxed_str()
 }
 #[inline]
-fn poll_async_with<O: Send + 'static, R: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
-  name: &'static str, cx: &mut std::task::Context<'_>, f: impl FnOnce() -> Fut, map_res: fn(Result<O, CoreError>) -> R, on_panic: fn(Box<dyn Any + Send>, &'static str) -> R,
+fn poll_async_with<R: Send + 'static, Fut: MappedFuture<R>>(
+  name: &'static str, cx: &mut std::task::Context<'_>, f: impl FnOnce() -> Fut, on_panic: fn(Box<dyn Any + Send>, &'static str) -> R,
 ) -> PollStep<R> {
   std::panic::catch_unwind(AssertUnwindSafe(|| {
     let mut fut = Box::pin(f());
-    match fut.as_mut().poll(cx) {
-      std::task::Poll::Ready(res) => PollStep::Ready(map_res(res)),
-      std::task::Poll::Pending => PollStep::Pending(Box::pin(async move { map_res(catch_future_panic(name, fut).await) })),
+    match fut.as_mut().poll_mapped(cx) {
+      std::task::Poll::Ready(val) => PollStep::Ready(val),
+      std::task::Poll::Pending => PollStep::Pending(CatchFuture { fut, name, on_panic }),
     }
   }))
   .unwrap_or_else(|p| PollStep::Ready(on_panic(p, name)))
@@ -119,17 +169,23 @@ fn poll_async_with<O: Send + 'static, R: Send + 'static, Fut: Future<Output = Re
 pub(crate) fn poll_async_unit<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
   name: &'static str, cx: &mut std::task::Context<'_>, f: impl FnOnce() -> Fut,
 ) -> PollStep<Option<Box<str>>> {
-  poll_async_with(name, cx, f, |res| res.err().map(|e| box_err_str(&e)), |p, n| Some(box_panic_str(p, n)))
+  poll_async_with(name, cx, f, |p, n| Some(box_panic_str(p, n)))
+}
+#[inline]
+pub(crate) fn poll_async_res<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
+  name: &'static str, cx: &mut std::task::Context<'_>, f: impl FnOnce() -> Fut,
+) -> PollStep<Result<O, CoreError>> {
+  poll_async_with(name, cx, f, |p, n| Err(CoreError::from_panic(p, n)))
 }
 #[inline]
 pub(crate) fn poll_async_box_err<R: Send + 'static, Fut: Future<Output = Result<R, CoreError>> + Send + 'static>(
   name: &'static str, cx: &mut std::task::Context<'_>, f: impl FnOnce() -> Fut,
 ) -> PollStep<Result<R, Box<CoreError>>> {
-  poll_async_with(name, cx, f, |res| res.map_err(Box::new), |p, n| Err(Box::new(CoreError::from_panic(p, n))))
+  poll_async_with(name, cx, f, |p, n| Err(Box::new(CoreError::from_panic(p, n))))
 }
 #[inline]
-pub(crate) fn await_poll_step<T>(f: impl FnOnce(&mut std::task::Context<'_>) -> PollStep<T>) -> impl Future<Output = T> {
-  let mut st: Result<Option<_>, BoxFuture<'static, T>> = Ok(Some(f));
+pub(crate) fn await_poll_step<T: 'static>(f: impl FnOnce(&mut std::task::Context<'_>) -> PollStep<T>) -> impl Future<Output = T> {
+  let mut st: Result<Option<_>, CatchFuture<T>> = Ok(Some(f));
   std::future::poll_fn(move |cx| match &mut st {
     Err(fut) => fut.as_mut().poll(cx),
     Ok(init) => match init.take().map(|f| f(cx)) {

@@ -119,76 +119,6 @@ fn run_unscoped_sync_loop<const CHUNK8: bool, F, E: fmt::Display>(
   errs.map_or(Ok(fns.len().wrapping_sub(skipped)), |e| Err(EventBus::make_agg_err(name, *e)))
 }
 
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn run_unscoped_sync_zst_resume<E: fmt::Display>(
-  name: &'static str, snap_ep: u64, entries: &[Arc<HookEntry>], disp_ep: &AtomicU64, len: usize, mut call: impl FnMut() -> Option<E>, mut next_i: usize, mut skipped: usize,
-  mut errs: Option<Box<ErrList>>, first_panic: Box<dyn Any + Send>,
-) -> Result<usize, Box<AggregateError>> {
-  EventBus::push_err(&mut errs, CoreError::from_panic(first_panic, name));
-  while next_i < len {
-    let start = next_i;
-    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-      for idx in start..len {
-        next_i = idx.wrapping_add(1);
-        if disp_ep.load(Ordering::Relaxed) != snap_ep && !EventBus::check_entry_alive_cold(entries, idx) {
-          skipped = skipped.wrapping_add(1);
-        } else if let Some(err) = call() {
-          EventBus::push_err(&mut errs, err);
-        }
-      }
-    }));
-    if let Err(p) = res {
-      EventBus::push_err(&mut errs, CoreError::from_panic(p, name));
-    }
-  }
-  errs.map_or(Ok(len.wrapping_sub(skipped)), |e| Err(EventBus::make_agg_err(name, *e)))
-}
-
-#[inline(always)]
-fn run_unscoped_sync_zst<E: fmt::Display>(
-  name: &'static str, snap_disp_ep: u64, entries: &[Arc<HookEntry>], disp_ep: &AtomicU64, len: usize, mut call: impl FnMut() -> Option<E>,
-) -> Result<usize, Box<AggregateError>> {
-  let (snap_ep, mut next_i, mut skipped, mut errs): (u64, usize, usize, Option<Box<ErrList>>) = (snap_disp_ep & DISPOSE_EPOCH_MASK, 0, 0, None);
-  let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-    let ep = snap_ep;
-    let mut progress = Progress { out: &mut next_i, next: 0 };
-    if len > 0 {
-      progress.next = 1;
-      if let Some(err) = call() {
-        EventBus::push_err(&mut errs, err);
-      }
-      let mut idx = 1usize;
-      while idx.wrapping_add(8) <= len {
-        for off in 0..8usize {
-          let i = idx.wrapping_add(off);
-          progress.next = i.wrapping_add(1);
-          if disp_ep.load(Ordering::Relaxed) != ep && !EventBus::check_entry_alive_cold(entries, i) {
-            skipped = skipped.wrapping_add(1);
-          } else if let Some(err) = call() {
-            EventBus::push_err(&mut errs, err);
-          }
-        }
-        idx = idx.wrapping_add(8);
-      }
-      while idx < len {
-        progress.next = idx.wrapping_add(1);
-        if disp_ep.load(Ordering::Relaxed) != ep && !EventBus::check_entry_alive_cold(entries, idx) {
-          skipped = skipped.wrapping_add(1);
-        } else if let Some(err) = call() {
-          EventBus::push_err(&mut errs, err);
-        }
-        idx = idx.wrapping_add(1);
-      }
-    }
-  }));
-  if let Err(p) = res {
-    return run_unscoped_sync_zst_resume(name, snap_ep, entries, disp_ep, len, call, next_i, skipped, errs, p);
-  }
-  errs.map_or(Ok(len.wrapping_sub(skipped)), |e| Err(EventBus::make_agg_err(name, *e)))
-}
-
 #[inline(always)]
 fn dispatch_wild_slot(h: &HookEntry, ev: &WildcardEvent<'_>, errs: &mut Option<Box<ErrList>>) -> bool {
   if let HookHandler::Wildcard(slot) = &h.handler
@@ -241,7 +171,7 @@ struct MonoSyncBatch<P, O, F> {
 impl<P: 'static, O: 'static, F: Fn(&P) -> Result<O, CoreError> + Send + Sync + 'static> SyncBatch<P> for MonoSyncBatch<P, O, F> {
   fn run_unscoped(&self, name: &'static str, snap_disp_ep: u64, entries: &[Arc<HookEntry>], disp_ep: &AtomicU64, payload: &P) -> Result<usize, Box<AggregateError>> {
     match &self.fns {
-      MonoFns::Zst(f, len) => run_unscoped_sync_zst(name, snap_disp_ep, entries, disp_ep, *len, || (f.0)(payload).err()),
+      MonoFns::Zst(f, len) => run_unscoped_sync_loop::<true, _, _>(name, snap_disp_ep, entries, disp_ep, &entries[..(*len).min(entries.len())], |_| (f.0)(payload).err()),
       MonoFns::Heap(fns) => run_unscoped_sync_loop::<true, _, _>(name, snap_disp_ep, entries, disp_ep, fns, |f| (f.0)(payload).err()),
     }
   }
@@ -259,42 +189,29 @@ pub(super) fn pack_fast_sync<P: Send + Sync + 'static, O: 'static, F: Fn(&P) -> 
     [h] => get(h).map(|f| Box::new(FastSync::One(f)) as AnyBox),
     [h0, h1] => get(h0).zip(get(h1)).map(|(f0, f1)| Box::new(FastSync::Two([f0, f1])) as AnyBox),
     _ => {
-      if size_of::<F>() == 0 {
-        let mut first_mono: Option<Arc<SyncListener<F, O>>> = None;
-        let mut all_mono = true;
-        for h in entries {
-          let f = get(h)?;
-          match f.into_any_arc().downcast::<SyncListener<F, O>>() {
-            Ok(m) => {
-              if first_mono.is_none() {
-                first_mono = Some(m);
-              }
-            }
-            Err(_) => {
-              all_mono = false;
-              break;
+      let is_zst = const { size_of::<F>() == 0 };
+      let mut first_mono: Option<Arc<SyncListener<F, O>>> = None;
+      let mut mono = if is_zst { Vec::new() } else { Vec::with_capacity(entries.len()) };
+      let mut all_mono = true;
+      for h in entries {
+        let f = get(h)?;
+        match f.into_any_arc().downcast::<SyncListener<F, O>>() {
+          Ok(m) if is_zst => {
+            if first_mono.is_none() {
+              first_mono = Some(m);
             }
           }
-        }
-        if all_mono && let Some(m) = first_mono {
-          let batch: Arc<dyn SyncBatch<P>> = Arc::new(MonoSyncBatch::<P, O, F> { fns: MonoFns::Zst(m, entries.len()), _p: std::marker::PhantomData });
-          return Some(Box::new(FastSync::Mono(batch)) as AnyBox);
-        }
-      } else {
-        let mut mono = Vec::with_capacity(entries.len());
-        let mut all_mono = true;
-        for h in entries {
-          let f = get(h)?;
-          match f.into_any_arc().downcast::<SyncListener<F, O>>() {
-            Ok(m) => mono.push(m),
-            Err(_) => {
-              all_mono = false;
-              break;
-            }
+          Ok(m) => mono.push(m),
+          Err(_) => {
+            all_mono = false;
+            break;
           }
         }
-        if all_mono {
-          let batch: Arc<dyn SyncBatch<P>> = Arc::new(MonoSyncBatch::<P, O, F> { fns: MonoFns::Heap(mono.into_boxed_slice()), _p: std::marker::PhantomData });
+      }
+      if all_mono {
+        let fns = if is_zst { first_mono.map(|m| MonoFns::Zst(m, entries.len())) } else { Some(MonoFns::Heap(mono.into_boxed_slice())) };
+        if let Some(fns) = fns {
+          let batch: Arc<dyn SyncBatch<P>> = Arc::new(MonoSyncBatch::<P, O, F> { fns, _p: std::marker::PhantomData });
           return Some(Box::new(FastSync::Mono(batch)) as AnyBox);
         }
       }
@@ -341,7 +258,7 @@ impl<E: EventKey<Mode = SyncMode>> SyncDispatch<E> for SyncModeDispatch {
   #[inline(always)]
   fn run_fast(shard: &EventShard, snap: &HookSnap, scope: &Scope, arg: &mut &E::Payload) -> Option<Result<usize, Box<AggregateError>>> {
     let (fast, payload) = (snap.fast.as_ref()?.downcast_ref::<FastSync<E::Payload>>()?, *arg);
-    if (shard.dispose_epoch.load(Ordering::Acquire) | UNSCOPED_BIT) == snap.dispose_epoch {
+    if (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
       match fast {
         FastSync::One(f) => {
           if TypeId::of::<E::Payload>() == TypeId::of::<FiberErrorReport>() && !snap.entries[0].allows_payload(payload) {
@@ -373,7 +290,7 @@ impl<E: EventKey<Mode = SyncMode>> SyncDispatch<E> for SyncModeDispatch {
   #[inline]
   fn run_merged_fast(_bus: &EventBus, wc: &WildSnapCache, scope: &Scope, arg: &mut &E::Payload) -> Option<Result<usize, Box<AggregateError>>> {
     let fast = wc.sync_fast_for::<E::Payload>()?;
-    let entries = wc.sync_entries.as_deref()?;
+    let entries = wc.sync_entries().map(AsRef::as_ref)?;
     Some(EventBus::run_packed_merged_sync::<E>(entries, fast, scope, *arg))
   }
   #[inline]
@@ -604,7 +521,7 @@ impl EventBus {
     if let Some(snap) = shard.load_topic_snap(E::NAME) {
       if wild_active
         && let Some(res) = snap.with_wild_merged_sync(E::NAME, &self.wildcards, |wc| {
-          wc.map(|w| D::run_merged_fast(self, w, scope, arg).unwrap_or_else(|| w.sync_entries.as_deref().map_or(Ok(0), |m| D::run_entries(self, m, scope, arg))))
+          wc.map(|w| D::run_merged_fast(self, w, scope, arg).unwrap_or_else(|| w.sync_entries().map_or(Ok(0), |m| D::run_entries(self, m, scope, arg))))
         })
       {
         return res;

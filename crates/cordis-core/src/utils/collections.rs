@@ -64,7 +64,8 @@ impl BuildHasher for FastBuildHasher {
 pub type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
 pub type FastSet<K> = HashSet<K, FastBuildHasher>;
 
-#[repr(align(64))]
+#[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "powerpc64"), repr(align(128)))]
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "powerpc64")), repr(align(64)))]
 #[derive(Debug, Default)]
 pub struct CachePadded<T>(pub T);
 impl<T> CachePadded<T> {

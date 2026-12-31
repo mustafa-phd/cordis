@@ -169,9 +169,7 @@ macro_rules! impl_exporter_boilerplate {
     }
   };
 }
-#[derive(Default)]
-#[repr(align(128))]
-pub(crate) struct CachePadded<T>(pub(crate) T);
+pub(crate) use cordis_core::CachePadded;
 impl ExporterConfig {
   pub fn new() -> Self {
     Self::default()
