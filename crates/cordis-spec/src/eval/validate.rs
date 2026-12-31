@@ -182,20 +182,20 @@ impl CompiledSchema {
       (CompiledNode::Integer32(lo, hi), V::Int(i)) => *i >= i64::from(lo) && *i <= i64::from(hi),
       (CompiledNode::Integer(ix), V::Int(i)) => self.integers[ix as usize].2.is_none() && *i >= self.integers[ix as usize].0 && *i <= self.integers[ix as usize].1,
       (CompiledNode::Number(nx), V::Float(f)) => {
-        let (min, max, fl, mx) = self.numbers[nx as usize];
+        let num = self.numbers[nx as usize];
         f.is_finite()
-          && (fl & NUM_INT) == 0
-          && ((fl & NUM_MIN) == 0 || if (fl & NUM_EMIN) != 0 { *f > min } else { *f >= min })
-          && ((fl & NUM_MAX) == 0 || if (fl & NUM_EMAX) != 0 { *f < max } else { *f <= max })
-          && (mx == NO_IDX || self.mults[mx as usize].matches_f64(*f))
+          && (num.flags & NUM_INT) == 0
+          && ((num.flags & NUM_MIN) == 0 || if (num.flags & NUM_EMIN) != 0 { *f > num.min } else { *f >= num.min })
+          && ((num.flags & NUM_MAX) == 0 || if (num.flags & NUM_EMAX) != 0 { *f < num.max } else { *f <= num.max })
+          && (num.mult == NO_IDX || self.mults[num.mult as usize].matches_f64(*f))
       }
       (CompiledNode::Number(nx), V::Int(i)) => {
-        let (min, max, fl, mx) = self.numbers[nx as usize];
-        ((fl & (NUM_MIN | NUM_MAX)) == 0
+        let num = self.numbers[nx as usize];
+        ((num.flags & (NUM_MIN | NUM_MAX)) == 0
           || (i.unsigned_abs() <= (1u64 << 53)
-            && ((fl & NUM_MIN) == 0 || if (fl & NUM_EMIN) != 0 { (*i as f64) > min } else { (*i as f64) >= min })
-            && ((fl & NUM_MAX) == 0 || if (fl & NUM_EMAX) != 0 { (*i as f64) < max } else { (*i as f64) <= max })))
-          && (mx == NO_IDX || self.mults[mx as usize].matches_i64(*i))
+            && ((num.flags & NUM_MIN) == 0 || if (num.flags & NUM_EMIN) != 0 { (*i as f64) > num.min } else { (*i as f64) >= num.min })
+            && ((num.flags & NUM_MAX) == 0 || if (num.flags & NUM_EMAX) != 0 { (*i as f64) < num.max } else { (*i as f64) <= num.max })))
+          && (num.mult == NO_IDX || self.mults[num.mult as usize].matches_i64(*i))
       }
       (CompiledNode::String(min_l, max_l), V::String(s)) => min_l <= 1 && s.len() >= min_l as usize && (max_l == u32::MAX || s.len() <= max_l as usize),
       (CompiledNode::StringConst(sp), V::String(s)) => eq_span(self.strings.as_bytes(), sp, s.as_bytes()),
@@ -312,7 +312,7 @@ impl CompiledSchema {
   }
   fn eval_union<const SILENT: bool, M: EvalMode>(&self, uid: u32, v: &ConfigValue, d: usize, steps: &mut usize) -> Result<M, EvalErr> {
     consume_step(steps)?;
-    let ((vspan, exclusive, all_mask, unique_by_kind, tag_idx), cd) = (&self.unions[uid as usize], d + 1);
+    let (union, cd) = (&self.unions[uid as usize], d + 1);
     let at_limit = cd >= MAX_SCHEMA_DEPTH;
     let try_m =
       |var: u32, steps: &mut usize| -> Result<M, EvalErr> { if !M::RESOLVE { self.eval_val::<true>(var, v, cd, steps).map(|()| M::default()) } else { self.eval_node::<true, M>(var, v, cd, steps) } };
@@ -320,18 +320,18 @@ impl CompiledSchema {
       match try_m(var, steps) {
         Ok(m) => Ok(m),
         Err(e) if e.is_fatal() => Err(e),
-        Err(_) => self.union_none::<SILENT, M>(*vspan, v, d, steps),
+        Err(_) => self.union_none::<SILENT, M>(union.variants, v, d, steps),
       }
     };
-    if !at_limit && *tag_idx != NO_IDX {
-      let ConfigValue::Object(entries) = v else { return self.union_none::<SILENT, M>(*vspan, v, d, steps) };
-      let ((field_sp, hash, tag_set), slice, bytes) = (&self.union_tags[*tag_idx as usize], entries.as_slice(), self.strings.as_bytes());
+    if !at_limit && union.tag_idx != NO_IDX {
+      let ConfigValue::Object(entries) = v else { return self.union_none::<SILENT, M>(union.variants, v, d, steps) };
+      let ((field_sp, hash, tag_set), slice, bytes) = (&self.union_tags[union.tag_idx as usize], entries.as_slice(), self.strings.as_bytes());
       let field_str = self.str_at(*field_sp);
       if let Some(pos) = entries.pos(field_str, Some(*hash))
         && let Some(tv) = slice[pos].1.as_str()
         && let Some(vi) = self.find_in_str_set(tag_set, tv)
       {
-        let var = self.variant_slice(*vspan)[vi].0;
+        let var = self.variant_slice(union.variants)[vi].0;
         if !M::RESOLVE
           && cd + 1 < MAX_SCHEMA_DEPTH
           && let CompiledNode::Object(oid, false) = self.nodes[var as usize]
@@ -346,7 +346,7 @@ impl CompiledSchema {
                 match self.eval_val::<true>(f[fi].1, ev, cd + 1, steps) {
                   Ok(()) => return Ok(M::default()),
                   Err(e) if e.is_fatal() => return Err(e),
-                  Err(_) => return self.union_none::<SILENT, M>(*vspan, v, d, steps),
+                  Err(_) => return self.union_none::<SILENT, M>(union.variants, v, d, steps),
                 }
               }
             } else if f.len() == 3 {
@@ -375,7 +375,7 @@ impl CompiledSchema {
                   match self.eval_val::<true>(n, val, cd + 1, steps) {
                     Ok(()) => {}
                     Err(e) if e.is_fatal() => return Err(e),
-                    Err(_) => return self.union_none::<SILENT, M>(*vspan, v, d, steps),
+                    Err(_) => return self.union_none::<SILENT, M>(union.variants, v, d, steps),
                   }
                 }
                 return Ok(M::default());
@@ -385,18 +385,18 @@ impl CompiledSchema {
         }
         return try_single(var, steps);
       }
-      return self.union_none::<SILENT, M>(*vspan, v, d, steps);
+      return self.union_none::<SILENT, M>(union.variants, v, d, steps);
     }
     let kidx = v.kind_idx();
-    if !at_limit && unique_by_kind[kidx] != NO_IDX {
-      return try_single(unique_by_kind[kidx], steps);
+    if !at_limit && union.unique_by_kind[kidx] != NO_IDX {
+      return try_single(union.unique_by_kind[kidx], steps);
     }
     let vbit = 1u8 << kidx;
-    if !at_limit && (*all_mask & vbit) == 0 {
-      return self.union_none::<SILENT, M>(*vspan, v, d, steps);
+    if !at_limit && (union.all_mask & vbit) == 0 {
+      return self.union_none::<SILENT, M>(union.variants, v, d, steps);
     }
     let (mut matched, mut tried) = (None::<M>, 0usize);
-    for &(var, mask) in self.variant_slice(*vspan) {
+    for &(var, mask) in self.variant_slice(union.variants) {
       if !at_limit && (mask & vbit) == 0 {
         continue;
       }
@@ -407,11 +407,11 @@ impl CompiledSchema {
       match try_m(var, steps) {
         Ok(m) => {
           if matched.is_none() {
-            if !*exclusive {
+            if !union.exclusive {
               return Ok(m);
             }
             matched = Some(m);
-          } else if *exclusive {
+          } else if union.exclusive {
             return Err(err_plain::<SILENT>(|| format!("value matched more than one oneOf variant for a {}", v.kind())));
           }
         }
@@ -419,7 +419,7 @@ impl CompiledSchema {
         Err(_) => {}
       }
     }
-    if let Some(m) = matched { Ok(m) } else { self.union_none::<SILENT, M>(*vspan, v, d, steps) }
+    if let Some(m) = matched { Ok(m) } else { self.union_none::<SILENT, M>(union.variants, v, d, steps) }
   }
   pub(super) fn eval_node<const SILENT: bool, M: EvalMode>(&self, mut node: u32, val: &ConfigValue, mut d: usize, steps: &mut usize) -> Result<M, EvalErr> {
     use ConfigValue as V;
@@ -435,8 +435,8 @@ impl CompiledSchema {
         (CompiledNode::Integer32(lo, hi), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, (i64::from(lo), i64::from(hi), None)).map(|()| M::default()),
         (CompiledNode::Integer(ix), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, self.integers[ix as usize]).map(|()| M::default()),
         (CompiledNode::Number(nx), V::Int(_) | V::Float(_)) => {
-          let (min, max, fl, mx) = self.numbers[nx as usize];
-          check_f64::<SILENT>(val, (min, max, fl), (mx != NO_IDX).then(|| self.mults[mx as usize])).map(|()| M::default())
+          let num = self.numbers[nx as usize];
+          check_f64::<SILENT>(val, (num.min, num.max, num.flags), (num.mult != NO_IDX).then(|| self.mults[num.mult as usize])).map(|()| M::default())
         }
         (n @ (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_)), V::String(s)) => {
           self.check_str_node::<SILENT>(n, s).map(|()| M::default())
@@ -467,13 +467,13 @@ impl CompiledSchema {
           ok.then(M::default).ok_or_else(|| err_plain::<SILENT>(|| format!("value must be one of {sl:?}")))
         }
         (CompiledNode::Tuple(tid), V::Array(arr)) => {
-          let (prefix, rest, min, max, unique, cidx) = self.tuples[tid as usize];
-          let (_, ps, mut out) = (check_len::<SILENT>(arr.len(), min, max, "items")?, self.variant_slice(prefix), None::<Vec<ConfigValue>>);
-          let head = if M::RESOLVE && rest != NO_IDX { arr.len() } else { arr.len().min(ps.len()) };
+          let tuple = self.tuples[tid as usize];
+          let (_, ps, mut out) = (check_len::<SILENT>(arr.len(), tuple.min_items, tuple.max_items, "items")?, self.variant_slice(tuple.prefix), None::<Vec<ConfigValue>>);
+          let head = if M::RESOLVE && tuple.rest != NO_IDX { arr.len() } else { arr.len().min(ps.len()) };
           if head > 0 {
             consume_steps(steps, head)?;
             for (i, item) in arr[..head].iter().enumerate() {
-              let n = ps.get(i).map_or(rest, |&(n, _)| n);
+              let n = ps.get(i).map_or(tuple.rest, |&(n, _)| n);
               if !M::RESOLVE {
                 self.eval_val::<SILENT>(n, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))?;
               } else if let Some(io) = self.eval_node::<SILENT, Option<ConfigValue>>(n, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))? {
@@ -481,13 +481,13 @@ impl CompiledSchema {
               }
             }
           }
-          if !M::RESOLVE && rest != NO_IDX && arr.len() > ps.len() {
-            self.validate_array_items::<SILENT>(rest, &arr[ps.len()..], d, ps.len(), steps)?;
+          if !M::RESOLVE && tuple.rest != NO_IDX && arr.len() > ps.len() {
+            self.validate_array_items::<SILENT>(tuple.rest, &arr[ps.len()..], d, ps.len(), steps)?;
           }
           let cur = out.as_deref().unwrap_or(arr);
-          unique.then(|| check_unique::<SILENT>(cur, d, steps)).transpose()?;
-          if cidx != NO_IDX {
-            self.check_contains::<SILENT>(cidx, cur, d, steps)?;
+          tuple.unique_items.then(|| check_unique::<SILENT>(cur, d, steps)).transpose()?;
+          if tuple.contains != NO_IDX {
+            self.check_contains::<SILENT>(tuple.contains, cur, d, steps)?;
           }
           Ok(M::from_opt(out.map(V::Array)))
         }
