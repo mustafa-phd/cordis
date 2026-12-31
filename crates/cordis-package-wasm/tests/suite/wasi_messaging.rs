@@ -2,13 +2,14 @@
 use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, default_loader, mem_mod_wat, mount_compiled, mount_loaded, permissive_loader};
 use cordis_core::{Context, Fiber, Inject};
 use cordis_package_wasm::{
-  BrokerMessage, BrokerRequestOptions, CompileOptions, MessagingBackend, MessagingBroker, MessagingError, WasmCapabilitySet, WasmComponentWorld, WasmHostError, WasmPluginConfig, WasmPluginHandle,
-  WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmSource, WasmTrapKind, decl_wasm_manifest_schema, manifest_canonical_digest, validate_messaging_topic,
+  BrokerMessage, BrokerRequestOptions, CompileOptions, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, DEFAULT_MAX_MESSAGING_TOPIC_BYTES, MessagingBackend, MessagingBroker, MessagingError, WasmCapabilitySet,
+  WasmComponentWorld, WasmHostError, WasmPluginConfig, WasmPluginHandle, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmSource, WasmTrapKind, decl_wasm_manifest_schema,
+  manifest_canonical_digest, validate_messaging_topic,
 };
 use futures_util::future::BoxFuture;
 use std::sync::{
-  Arc,
-  atomic::{AtomicUsize, Ordering},
+  Arc, Barrier,
+  atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 async fn load_messaging_handle(loader: &WasmPluginLoader, name: &str, wasm: Vec<u8>) -> Result<(Context, Fiber, WasmPluginHandle), WasmHostError> {
@@ -17,30 +18,43 @@ async fn load_messaging_handle(loader: &WasmPluginLoader, name: &str, wasm: Vec<
   Ok((ctx, fiber, handle))
 }
 
+fn enc_publish_opts(topic: &str, meta_count: u16, gen_payload_len: u32, payload: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(8 + topic.len() + payload.len());
+  out.extend_from_slice(&(topic.len() as u16).to_le_bytes());
+  out.extend_from_slice(&meta_count.to_le_bytes());
+  out.extend_from_slice(&gen_payload_len.to_le_bytes());
+  out.extend_from_slice(topic.as_bytes());
+  out.extend_from_slice(payload);
+  out
+}
+
 fn enc_topic_payload(topic: &str, payload: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(1 + topic.len() + payload.len());
-  out.push(topic.len() as u8);
+  enc_publish_opts(topic, 1, 0, payload)
+}
+
+fn enc_request_opts(topic: &str, expected_replies: u32, timeout_ms: u32, payload: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(10 + topic.len() + payload.len());
+  out.extend_from_slice(&(topic.len() as u16).to_le_bytes());
+  out.extend_from_slice(&expected_replies.to_le_bytes());
+  out.extend_from_slice(&timeout_ms.to_le_bytes());
   out.extend_from_slice(topic.as_bytes());
   out.extend_from_slice(payload);
   out
 }
 
 fn enc_request_payload(topic: &str, timeout_ms: u32, payload: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(5 + topic.len() + payload.len());
-  out.push(topic.len() as u8);
-  out.extend_from_slice(topic.as_bytes());
-  out.extend_from_slice(&timeout_ms.to_le_bytes());
-  out.extend_from_slice(payload);
-  out
+  enc_request_opts(topic, 1, timeout_ms, payload)
 }
 
 /// Builds a real `cordis:plugin/guest@1.0.0` component importing `wasi:messaging/{types,producer,request-reply}@0.2.0-draft`.
-/// - `on-call("publish", [tlen:u8, topic..., payload...])`: connects to `"default"`, constructs a message with content-type
-///   and metadata, calls `producer.send`, disconnects, returns `b"ok"`.
-/// - `on-call("request", [tlen:u8, topic..., timeout_ms:u32_le, payload...])`: connects to `"default"`, sends request with
-///   `expected-replies: Some(1)` and `timeout-ms: Some(timeout_ms)`, returns first reply payload bytes.
+/// - `on-call("publish", [tlen:u16_le, meta_count:u16_le, gen_payload_len:u32_le, topic..., payload...])`: connects to `"default"`,
+///   constructs a message (using `gen_payload_len` bytes of `'x'` if non-zero, else `payload`), sets content-type and adds
+///   `meta_count` metadata entries when `meta_count > 0`, calls `producer.send`, disconnects, returns `b"ok"`.
+/// - `on-call("request", [tlen:u16_le, expected_replies:u32_le, timeout_ms:u32_le, topic..., payload...])`: connects to `"default"`,
+///   sends request with `expected-replies: Some(expected_replies)` and `timeout-ms: Some(timeout_ms)`. Returns empty bytes for 0
+///   replies, reply bytes directly for 1 reply, or `'|'`-joined reply payloads for 2+ replies.
 fn build_wasi_messaging_client_component() -> Vec<u8> {
-  let mem = mem_mod_wat(4, 16384, "");
+  let mem = mem_mod_wat(4, 32768, "");
   let wat = format!(
     r#"(component
       (import "wasi:messaging/types@0.2.0-draft" (instance $m-types
@@ -150,25 +164,54 @@ fn build_wasi_messaging_client_component() -> Vec<u8> {
           (local $tptr i32)
           (local $dptr i32)
           (local $dlen i32)
+          (local $meta_count i32)
+          (local $gen_len i32)
+          (local $expected_replies i32)
           (local $timeout_ms i32)
           (local $replies_ptr i32)
           (local $replies_len i32)
-          (local $first_reply i32)
+          (local $reply_h i32)
+          (local $i i32)
+          (local $out_off i32)
+          (local $r_ptr i32)
+          (local $r_len i32)
           ;; Connect to "default" -> retptr 1024 (result<client, err>: tag u8 at 1024, payload at 1028)
           (call $connect (i32.const 64) (i32.const 7) (i32.const 1024))
           (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0))
             (then (return (call $ret_variant_err (i32.const 1028)))))
           (local.set $client (i32.load (i32.const 1028)))
-          (local.set $tlen (i32.load8_u (local.get $pp)))
-          (local.set $tptr (i32.add (local.get $pp) (i32.const 1)))
+          (local.set $tlen (i32.load16_u align=1 (local.get $pp)))
           ;; Method dispatch by first byte: 'p' (112) = publish, 'r' (114) = request
           (if (i32.eq (i32.load8_u (local.get $mp)) (i32.const 112))
             (then
-              (local.set $dptr (i32.add (local.get $tptr) (local.get $tlen)))
-              (local.set $dlen (i32.sub (local.get $pl) (i32.add (i32.const 1) (local.get $tlen))))
+              (local.set $meta_count (i32.load16_u align=1 (i32.add (local.get $pp) (i32.const 2))))
+              (local.set $gen_len (i32.load align=1 (i32.add (local.get $pp) (i32.const 4))))
+              (local.set $tptr (i32.add (local.get $pp) (i32.const 8)))
+              (if (i32.gt_u (local.get $gen_len) (i32.const 0))
+                (then
+                  (local.set $i (i32.const 0))
+                  (block $fill_done
+                    (loop $fill_lp
+                      (br_if $fill_done (i32.ge_u (local.get $i) (local.get $gen_len)))
+                      (i32.store8 (i32.add (i32.const 8192) (local.get $i)) (i32.const 120))
+                      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                      (br $fill_lp)))
+                  (local.set $dptr (i32.const 8192))
+                  (local.set $dlen (local.get $gen_len)))
+                (else
+                  (local.set $dptr (i32.add (local.get $tptr) (local.get $tlen)))
+                  (local.set $dlen (i32.sub (local.get $pl) (i32.add (i32.const 8) (local.get $tlen))))))
               (local.set $msg (call $msg_new (local.get $dptr) (local.get $dlen)))
-              (call $msg_set_ct (local.get $msg) (i32.const 96) (i32.const 24))
-              (call $msg_add_meta (local.get $msg) (i32.const 128) (i32.const 6) (i32.const 144) (i32.const 13))
+              (if (i32.gt_u (local.get $meta_count) (i32.const 0))
+                (then
+                  (call $msg_set_ct (local.get $msg) (i32.const 96) (i32.const 24))
+                  (local.set $i (i32.const 0))
+                  (block $meta_done
+                    (loop $meta_lp
+                      (br_if $meta_done (i32.ge_u (local.get $i) (local.get $meta_count)))
+                      (call $msg_add_meta (local.get $msg) (i32.const 128) (i32.const 6) (i32.const 144) (i32.const 13))
+                      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                      (br $meta_lp)))))
               (call $send (local.get $client) (local.get $tptr) (local.get $tlen) (local.get $msg) (i32.const 1152))
               (if (i32.ne (i32.load8_u (i32.const 1152)) (i32.const 0))
                 (then
@@ -181,12 +224,14 @@ fn build_wasi_messaging_client_component() -> Vec<u8> {
               (i32.store (i32.const 4104) (i32.const 2))
               (return (i32.const 4096))))
           ;; Request path
-          (local.set $timeout_ms (i32.load (i32.add (local.get $tptr) (local.get $tlen))))
-          (local.set $dptr (i32.add (i32.add (local.get $tptr) (local.get $tlen)) (i32.const 4)))
-          (local.set $dlen (i32.sub (local.get $pl) (i32.add (i32.const 5) (local.get $tlen))))
+          (local.set $expected_replies (i32.load align=1 (i32.add (local.get $pp) (i32.const 2))))
+          (local.set $timeout_ms (i32.load align=1 (i32.add (local.get $pp) (i32.const 6))))
+          (local.set $tptr (i32.add (local.get $pp) (i32.const 10)))
+          (local.set $dptr (i32.add (local.get $tptr) (local.get $tlen)))
+          (local.set $dlen (i32.sub (local.get $pl) (i32.add (i32.const 10) (local.get $tlen))))
           (local.set $msg (call $msg_new (local.get $dptr) (local.get $dlen)))
-          ;; request(client, tptr, tlen, msg, opt_some=1, exp_some=1, exp=1, to_some=1, to=timeout_ms, retptr=1408)
-          (call $request (local.get $client) (local.get $tptr) (local.get $tlen) (local.get $msg) (i32.const 1) (i32.const 1) (i32.const 1) (i32.const 1) (local.get $timeout_ms) (i32.const 1408))
+          ;; request(client, tptr, tlen, msg, opt_some=1, exp_some=1, exp=expected_replies, to_some=1, to=timeout_ms, retptr=1408)
+          (call $request (local.get $client) (local.get $tptr) (local.get $tlen) (local.get $msg) (i32.const 1) (i32.const 1) (local.get $expected_replies) (i32.const 1) (local.get $timeout_ms) (i32.const 1408))
           (if (i32.ne (i32.load8_u (i32.const 1408)) (i32.const 0))
             (then
               (call $drop_client (local.get $client))
@@ -200,12 +245,36 @@ fn build_wasi_messaging_client_component() -> Vec<u8> {
               (i32.store (i32.const 4100) (i32.const 0))
               (i32.store (i32.const 4104) (i32.const 0))
               (return (i32.const 4096))))
-          (local.set $first_reply (i32.load (local.get $replies_ptr)))
-          (call $msg_data (local.get $first_reply) (i32.const 1536))
-          (call $drop_msg (local.get $first_reply))
+          (if (i32.eq (local.get $replies_len) (i32.const 1))
+            (then
+              (local.set $reply_h (i32.load (local.get $replies_ptr)))
+              (call $msg_data (local.get $reply_h) (i32.const 1536))
+              (call $drop_msg (local.get $reply_h))
+              (i32.store (i32.const 4096) (i32.const 0))
+              (i32.store (i32.const 4100) (i32.load (i32.const 1536)))
+              (i32.store (i32.const 4104) (i32.load (i32.const 1540)))
+              (return (i32.const 4096))))
+          (local.set $out_off (i32.const 8192))
+          (local.set $i (i32.const 0))
+          (block $rep_done
+            (loop $rep_lp
+              (br_if $rep_done (i32.ge_u (local.get $i) (local.get $replies_len)))
+              (if (i32.gt_u (local.get $i) (i32.const 0))
+                (then
+                  (i32.store8 (local.get $out_off) (i32.const 124))
+                  (local.set $out_off (i32.add (local.get $out_off) (i32.const 1)))))
+              (local.set $reply_h (i32.load (i32.add (local.get $replies_ptr) (i32.mul (local.get $i) (i32.const 4)))))
+              (call $msg_data (local.get $reply_h) (i32.const 1536))
+              (local.set $r_ptr (i32.load (i32.const 1536)))
+              (local.set $r_len (i32.load (i32.const 1540)))
+              (memory.copy (local.get $out_off) (local.get $r_ptr) (local.get $r_len))
+              (local.set $out_off (i32.add (local.get $out_off) (local.get $r_len)))
+              (call $drop_msg (local.get $reply_h))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $rep_lp)))
           (i32.store (i32.const 4096) (i32.const 0))
-          (i32.store (i32.const 4100) (i32.load (i32.const 1536)))
-          (i32.store (i32.const 4104) (i32.load (i32.const 1540)))
+          (i32.store (i32.const 4100) (i32.const 8192))
+          (i32.store (i32.const 4104) (i32.sub (local.get $out_off) (i32.const 8192)))
           (i32.const 4096))
       )
       (core instance $impl_inst (instantiate $guest (with "env" (instance
@@ -849,4 +918,311 @@ async fn wasi_messaging_metadata_set_and_remove_enforce_bounds_before_alloc() {
   // Valid set-metadata + remove-metadata roundtrip succeeds.
   assert_eq!(handle.call_service_bytes("svc", "valid_roundtrip", b"").await.expect("valid metadata roundtrip"), b"ok");
   fiber.dispose().await.expect("dispose");
+}
+
+#[tokio::test]
+async fn wasi_messaging_outbound_payload_metadata_heap_and_topic_bounds() {
+  let wasm = build_wasi_messaging_client_component();
+
+  // 1. Outbound max_payload_bytes enforcement in message constructor and resize_message_reservation.
+  let (broker, _mem) = MessagingBroker::in_memory();
+  let limits = WasmResourceLimits { max_payload_bytes: 128, ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits).with_messaging_broker(broker).with_allowed_messaging_topics(["b.topic"]);
+  let (_ctx, fiber, handle) = load_messaging_handle(&loader, "out-payload-bound", wasm.clone()).await.expect("load payload bound");
+
+  let over_payload = handle.call_service_bytes("svc", "publish", &enc_publish_opts("b.topic", 0, 129, b"")).await.expect_err("payload > max_payload_bytes must fail");
+  assert!(over_payload.to_string().contains("exceeds maximum allowed"), "unexpected payload error: {over_payload}");
+
+  // Base 100B fits constructor, then set-content-type (24B) + add-metadata (19B) = 143B > 128B in resize_message_reservation.
+  let over_resize = handle.call_service_bytes("svc", "publish", &enc_publish_opts("b.topic", 1, 100, b"")).await.expect_err("resized total > max_payload_bytes must fail");
+  assert!(over_resize.to_string().contains("exceeds maximum allowed"), "unexpected resize error: {over_resize}");
+  fiber.dispose().await.expect("dispose payload bound");
+
+  // 2. DEFAULT_MAX_MESSAGING_METADATA_ENTRIES (128) and DEFAULT_MAX_MESSAGING_TOPIC_BYTES (256).
+  let (broker, mem) = MessagingBroker::in_memory();
+  let exact_topic = "t".repeat(DEFAULT_MAX_MESSAGING_TOPIC_BYTES);
+  let over_topic = "t".repeat(DEFAULT_MAX_MESSAGING_TOPIC_BYTES + 1);
+  assert!(validate_messaging_topic(&exact_topic).is_ok());
+  assert!(validate_messaging_topic(&over_topic).is_err());
+
+  let (_sub, mut rx) = mem.subscribe_channel(exact_topic.clone(), 4);
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics([exact_topic.as_str(), "meta.topic"]);
+  let (_ctx, fiber, handle) = load_messaging_handle(&loader, "out-meta-topic-bound", wasm.clone()).await.expect("load meta/topic bound");
+
+  // Exactly 128 metadata entries and 256-byte topic succeed.
+  assert_eq!(handle.call_service_bytes("svc", "publish", &enc_publish_opts(&exact_topic, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES as u16, 0, b"ok")).await.expect("exact bounds"), b"ok");
+  let msg = rx.recv().await.expect("recv exact bounds");
+  assert_eq!(msg.metadata.len(), DEFAULT_MAX_MESSAGING_METADATA_ENTRIES);
+
+  // 129 metadata entries exceed DEFAULT_MAX_MESSAGING_METADATA_ENTRIES.
+  let over_meta =
+    handle.call_service_bytes("svc", "publish", &enc_publish_opts("meta.topic", (DEFAULT_MAX_MESSAGING_METADATA_ENTRIES + 1) as u16, 0, b"x")).await.expect_err("metadata entries > 128 must fail");
+  assert!(over_meta.to_string().contains("metadata entries exceed maximum allowed"), "unexpected metadata limit error: {over_meta}");
+
+  // 257-byte topic rejected in prepare_outbound_message for both publish and request.
+  let over_topic_pub = handle.call_service_bytes("svc", "publish", &enc_publish_opts(&over_topic, 0, 0, b"x")).await.expect_err("257-byte publish topic must fail");
+  assert!(over_topic_pub.to_string().contains("exceeds maximum (256 bytes)"), "unexpected publish topic error: {over_topic_pub}");
+
+  let over_topic_req = handle.call_service_bytes("svc", "request", &enc_request_opts(&over_topic, 1, 500, b"x")).await.expect_err("257-byte request topic must fail");
+  assert!(over_topic_req.to_string().contains("exceeds maximum (256 bytes)"), "unexpected request topic error: {over_topic_req}");
+  fiber.dispose().await.expect("dispose meta/topic bound");
+
+  // 3. Host heap budget enforcement in push_message (initial alloc) and resize_message_reservation (growth).
+  let (broker, _mem) = MessagingBroker::in_memory();
+  let heap_limits = WasmResourceLimits { max_payload_bytes: 1024, max_wasi_http_host_bytes: 128, ..WasmResourceLimits::default() };
+  let heap_loader = permissive_loader(heap_limits).with_messaging_broker(broker).with_allowed_messaging_topics(["heap.topic"]);
+  let (_ctx, fiber, handle) = load_messaging_handle(&heap_loader, "out-heap-bound", wasm).await.expect("load heap bound");
+
+  // 130B payload <= max_payload_bytes (1024) but > max_wasi_http_host_bytes (128) -> push_message fails.
+  let init_heap_err = handle.call_service_bytes("svc", "publish", &enc_publish_opts("heap.topic", 0, 130, b"")).await.expect_err("payload > host heap budget must fail");
+  assert!(init_heap_err.to_string().contains("host heap budget exceeded"), "unexpected initial heap error: {init_heap_err}");
+
+  // 80B payload fits initially (5B conn + 80B = 85B <= 128B), then set-ct (24B) + 2x add-metadata (38B) = 147B > 128B in resize_message_reservation.
+  let resize_heap_err = handle.call_service_bytes("svc", "publish", &enc_publish_opts("heap.topic", 2, 80, b"")).await.expect_err("metadata resize > host heap budget must fail");
+  assert!(resize_heap_err.to_string().contains("host heap budget exceeded"), "unexpected resize heap error: {resize_heap_err}");
+
+  // Subsequent small publish succeeds cleanly, confirming no leaked host heap reservation.
+  assert_eq!(handle.call_service_bytes("svc", "publish", &enc_publish_opts("heap.topic", 0, 16, b"")).await.expect("small publish after heap errors"), b"ok");
+  fiber.dispose().await.expect("dispose heap bound");
+}
+
+#[tokio::test]
+async fn wasi_messaging_request_reply_zero_multi_no_handler_and_rollback() {
+  let wasm = build_wasi_messaging_client_component();
+  let (broker, mem) = MessagingBroker::in_memory();
+
+  let zero_hits = Arc::new(AtomicUsize::new(0));
+  let zh = Arc::clone(&zero_hits);
+  let _zero_sub = mem.register_request_handler("rr.zero", move |_| {
+    zh.fetch_add(1, Ordering::AcqRel);
+    Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"unused".to_vec())])))
+  });
+
+  let third_hits = Arc::new(AtomicUsize::new(0));
+  let th = Arc::clone(&third_hits);
+  let _m1 = mem.register_request_handler("rr.multi", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"r1".to_vec())]))));
+  let _m2 = mem.register_request_handler("rr.multi", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"r2".to_vec())]))));
+  let _m3 = mem.register_request_handler("rr.multi", move |_| {
+    th.fetch_add(1, Ordering::AcqRel);
+    Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"r3".to_vec())])))
+  });
+
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["rr.zero", "rr.multi", "rr.nobody"]);
+  let (_ctx, fiber, handle) = load_messaging_handle(&loader, "rr-opts-client", wasm.clone()).await.expect("load rr opts");
+
+  // 1. expected_replies == 0 returns empty bytes without invoking handlers.
+  let zero_resp = handle.call_service_bytes("svc", "request", &enc_request_opts("rr.zero", 0, 1_000, b"ping")).await.expect("expected_replies=0 succeeds");
+  assert!(zero_resp.is_empty());
+  assert_eq!(zero_hits.load(Ordering::Acquire), 0);
+
+  // 2. Multi-reply collection across responders (2 of 3 stops before 3rd handler; 3 of 3 collects all).
+  let two_resp = handle.call_service_bytes("svc", "request", &enc_request_opts("rr.multi", 2, 1_000, b"q")).await.expect("expected_replies=2 succeeds");
+  assert_eq!(two_resp, b"r1|r2");
+  assert_eq!(third_hits.load(Ordering::Acquire), 0);
+
+  let three_resp = handle.call_service_bytes("svc", "request", &enc_request_opts("rr.multi", 3, 1_000, b"q")).await.expect("expected_replies=3 succeeds");
+  assert_eq!(three_resp, b"r1|r2|r3");
+  assert_eq!(third_hits.load(Ordering::Acquire), 1);
+
+  // 3. Zero-handler request error.
+  let no_handler_err = handle.call_service_bytes("svc", "request", &enc_request_opts("rr.nobody", 1, 1_000, b"q")).await.expect_err("zero-handler request must fail");
+  assert!(no_handler_err.to_string().contains("no responders for topic"), "unexpected zero-handler error: {no_handler_err}");
+  fiber.dispose().await.expect("dispose rr opts");
+
+  // 4. Resource handle rollback in `request` when a later reply exceeds host heap budget or check_message_bounds.
+  let (rb_broker, rb_mem) = MessagingBroker::in_memory();
+  let _rb1 = rb_mem.register_request_handler("rr.rollback", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(vec![b'A'; 60])]))));
+  let _rb2 = rb_mem.register_request_handler("rr.rollback", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(vec![b'B'; 60])]))));
+  let _rb_meta1 = rb_mem.register_request_handler("rr.meta_rollback", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(vec![b'C'; 60])]))));
+  let _rb_meta2 = rb_mem.register_request_handler("rr.meta_rollback", |_| {
+    let mut bad = BrokerMessage::new(b"x".to_vec());
+    bad.metadata = (0..=DEFAULT_MAX_MESSAGING_METADATA_ENTRIES).map(|i| (format!("k{i}"), "v".to_owned())).collect();
+    Box::pin(std::future::ready(Ok(vec![bad])))
+  });
+  let _rb_ok = rb_mem.register_request_handler("rr.small", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(vec![b'Z'; 60])]))));
+
+  let rb_limits = WasmResourceLimits { max_payload_bytes: 1024, max_wasi_http_host_bytes: 96, ..WasmResourceLimits::default() };
+  let rb_loader = permissive_loader(rb_limits).with_messaging_broker(rb_broker).with_allowed_messaging_topics(["rr.rollback", "rr.meta_rollback", "rr.small"]);
+  let (_ctx, rb_fiber, rb_handle) = load_messaging_handle(&rb_loader, "rr-rollback-client", wasm).await.expect("load rollback client");
+
+  // Reply 1 (60B) fits in 96B host heap budget; reply 2 (60B) overflows and must roll back reply 1's handle & reservation.
+  let heap_rb_err = rb_handle.call_service_bytes("svc", "request", &enc_request_opts("rr.rollback", 2, 1_000, b"go")).await.expect_err("2nd reply exceeding host heap must fail");
+  assert!(heap_rb_err.to_string().contains("host heap budget exceeded"), "unexpected rollback error: {heap_rb_err}");
+
+  // Subsequent 60B single-reply request on the same handle must succeed (proving reply 1's 60B reservation was rolled back).
+  let ok_after_heap_rb = rb_handle.call_service_bytes("svc", "request", &enc_request_opts("rr.small", 1, 1_000, b"go")).await.expect("post-rollback request must succeed");
+  assert_eq!(ok_after_heap_rb, vec![b'Z'; 60]);
+
+  // Reply 1 (60B) fits, reply 2 fails check_message_bounds (>128 metadata entries) -> must roll back reply 1.
+  let meta_rb_err = rb_handle.call_service_bytes("svc", "request", &enc_request_opts("rr.meta_rollback", 2, 1_000, b"go")).await.expect_err("2nd reply exceeding metadata entries must fail");
+  assert!(meta_rb_err.to_string().contains("exceed maximum allowed"), "unexpected metadata rollback error: {meta_rb_err}");
+
+  let ok_after_meta_rb = rb_handle.call_service_bytes("svc", "request", &enc_request_opts("rr.small", 1, 1_000, b"go")).await.expect("post-meta-rollback request must succeed");
+  assert_eq!(ok_after_meta_rb, vec![b'Z'; 60]);
+  rb_fiber.dispose().await.expect("dispose rollback client");
+}
+
+#[tokio::test]
+async fn wasi_messaging_channel_backpressure_capacity_one_with_notify() {
+  let (broker, mem) = MessagingBroker::in_memory();
+  let (sub, mut rx) = mem.subscribe_channel("bp.topic", 1);
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["bp.topic"]);
+  let (_ctx, fiber, handle) = load_messaging_handle(&loader, "bp-client", build_wasi_messaging_client_component()).await.expect("load bp client");
+
+  // Fill capacity-1 channel buffer.
+  assert_eq!(handle.call_service_bytes("svc", "publish", &enc_topic_payload("bp.topic", b"m1")).await.expect("publish m1"), b"ok");
+  assert_eq!(rx.len(), 1);
+
+  // Second publish must block under backpressure until m1 is drained.
+  let started = Arc::new(tokio::sync::Notify::new());
+  let done = Arc::new(tokio::sync::Notify::new());
+  let finished = Arc::new(AtomicBool::new(false));
+  let (h2, s2, d2, f2) = (handle.clone(), Arc::clone(&started), Arc::clone(&done), Arc::clone(&finished));
+  let pub2 = tokio::spawn(async move {
+    s2.notify_one();
+    let res = h2.call_service_bytes("svc", "publish", &enc_topic_payload("bp.topic", b"m2")).await;
+    f2.store(true, Ordering::Release);
+    d2.notify_one();
+    res
+  });
+
+  started.notified().await;
+  for _ in 0..8 {
+    tokio::task::yield_now().await;
+  }
+  assert!(!finished.load(Ordering::Acquire), "second publish must block while capacity-1 channel is full");
+
+  let m1 = rx.recv().await.expect("receive m1");
+  assert_eq!(m1.data, b"m1");
+  done.notified().await;
+  assert_eq!(pub2.await.expect("join pub2").expect("pub2 succeeds"), b"ok");
+  let m2 = rx.recv().await.expect("receive m2");
+  assert_eq!(m2.data, b"m2");
+
+  // Dropping subscription + receiver while a publisher is blocked on a full channel unblocks cleanly.
+  assert_eq!(handle.call_service_bytes("svc", "publish", &enc_topic_payload("bp.topic", b"m3")).await.expect("publish m3"), b"ok");
+  let started3 = Arc::new(tokio::sync::Notify::new());
+  let (h4, s4) = (handle.clone(), Arc::clone(&started3));
+  let pub4 = tokio::spawn(async move {
+    s4.notify_one();
+    h4.call_service_bytes("svc", "publish", &enc_topic_payload("bp.topic", b"m4")).await
+  });
+  started3.notified().await;
+  for _ in 0..8 {
+    tokio::task::yield_now().await;
+  }
+  drop(sub);
+  drop(rx);
+  assert_eq!(pub4.await.expect("join pub4").expect("pub4 unblocks on drop"), b"ok");
+  assert_eq!(mem.subscriber_count("bp.topic"), 0);
+  fiber.dispose().await.expect("dispose bp client");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wasi_messaging_concurrent_publishers_race_subscription_drop() {
+  let (broker, mem) = MessagingBroker::in_memory();
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["race.topic"]);
+  let (_ctx, fiber, handle) = load_messaging_handle(&loader, "race-pub-client", build_wasi_messaging_client_component()).await.expect("load race client");
+
+  for round in 0..4usize {
+    let mut subs = Vec::new();
+    let mut rxs = Vec::new();
+    for _ in 0..4 {
+      let (s, rx) = mem.subscribe_channel("race.topic", 8);
+      subs.push(s);
+      rxs.push(rx);
+    }
+    for _ in 0..2 {
+      subs.push(mem.subscribe_handler("race.topic", |_| Box::pin(std::future::ready(Ok(())))));
+    }
+    assert_eq!(mem.subscriber_count("race.topic"), 6);
+
+    let async_barrier = Arc::new(tokio::sync::Barrier::new(5));
+    let sync_barrier = Arc::new(Barrier::new(2));
+
+    let mut pub_tasks = Vec::new();
+    for idx in 0..4usize {
+      let (h, b) = (handle.clone(), Arc::clone(&async_barrier));
+      pub_tasks.push(tokio::spawn(async move {
+        b.wait().await;
+        let payload = format!("r{round}-p{idx}");
+        h.call_service_bytes("svc", "publish", &enc_topic_payload("race.topic", payload.as_bytes())).await
+      }));
+    }
+
+    let half = subs.split_off(3);
+    let sb1 = Arc::clone(&sync_barrier);
+    let drop_thread = std::thread::spawn(move || {
+      sb1.wait();
+      drop(half);
+    });
+
+    let sb2 = Arc::clone(&sync_barrier);
+    let drop_task = tokio::spawn(async move {
+      async_barrier.wait().await;
+      sb2.wait();
+      drop(subs);
+      drop(rxs);
+    });
+
+    for task in pub_tasks {
+      assert_eq!(task.await.expect("join pub task").expect("concurrent publish succeeds"), b"ok");
+    }
+    drop_task.await.expect("join drop task");
+    drop_thread.join().expect("join drop thread");
+    assert_eq!(mem.subscriber_count("race.topic"), 0);
+  }
+  fiber.dispose().await.expect("dispose race client");
+}
+
+#[tokio::test]
+async fn wasi_messaging_handler_trap_isolation_and_recovery() {
+  let (broker, mem) = MessagingBroker::in_memory();
+  let trap_limits = WasmResourceLimits { initial_fuel: Some(50_000), ..WasmResourceLimits::default() };
+  let handler_loader = permissive_loader(trap_limits).with_messaging_broker(broker.clone()).with_allowed_messaging_topics(["trap.topic"]);
+
+  let (_sctx, sfiber, spin_handle) = load_messaging_handle(&handler_loader, "spin-sub", build_wasi_messaging_handler_component(true)).await.expect("load spin handler");
+  let (_hctx, hfiber, healthy_handle) = load_messaging_handle(&handler_loader, "healthy-sub", build_wasi_messaging_handler_component(false)).await.expect("load healthy handler");
+
+  let spin_sub = mem.subscribe_plugin("trap.topic", spin_handle);
+  let _healthy_sub = mem.subscribe_plugin("trap.topic", healthy_handle);
+
+  let downstream_pub_hits = Arc::new(AtomicUsize::new(0));
+  let dph = Arc::clone(&downstream_pub_hits);
+  let _downstream_pub = mem.subscribe_handler("trap.topic", move |_| {
+    dph.fetch_add(1, Ordering::AcqRel);
+    Box::pin(std::future::ready(Ok(())))
+  });
+
+  let downstream_req_hits = Arc::new(AtomicUsize::new(0));
+  let drh = Arc::clone(&downstream_req_hits);
+  let _downstream_req = mem.register_request_handler("trap.topic", move |_| {
+    drh.fetch_add(1, Ordering::AcqRel);
+    Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"downstream".to_vec())])))
+  });
+
+  let client_loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["trap.topic"]);
+  let (_cctx, cfiber, client_handle) = load_messaging_handle(&client_loader, "trap-client", build_wasi_messaging_client_component()).await.expect("load trap client");
+
+  // Fuel-exhausting handler traps and short-circuits both publish and request before downstream handlers run.
+  let pub_err = client_handle.call_service_bytes("svc", "publish", &enc_topic_payload("trap.topic", b"boom")).await.expect_err("trapping handler must fail publish");
+  assert!(pub_err.to_string().contains("fuel"), "expected fuel trap error on publish, got: {pub_err}");
+  assert_eq!(downstream_pub_hits.load(Ordering::Acquire), 0);
+
+  let req_err = client_handle.call_service_bytes("svc", "request", &enc_request_opts("trap.topic", 2, 2_000, b"boom")).await.expect_err("trapping handler must fail request");
+  assert!(req_err.to_string().contains("fuel"), "expected fuel trap error on request, got: {req_err}");
+  assert_eq!(downstream_req_hits.load(Ordering::Acquire), 0);
+
+  // Removing the trapping handler leaves the host and healthy handler completely intact.
+  drop(spin_sub);
+  assert_eq!(client_handle.call_service_bytes("svc", "publish", &enc_topic_payload("trap.topic", b"recover")).await.expect("publish recovers"), b"ok");
+  assert_eq!(downstream_pub_hits.load(Ordering::Acquire), 1);
+
+  let reply = client_handle.call_service_bytes("svc", "request", &enc_request_opts("trap.topic", 2, 2_000, b"recover")).await.expect("request recovers");
+  assert_eq!(reply, b"echo:recover|downstream");
+  assert_eq!(downstream_req_hits.load(Ordering::Acquire), 1);
+
+  cfiber.dispose().await.expect("dispose client");
+  hfiber.dispose().await.expect("dispose healthy handler");
+  sfiber.dispose().await.expect("dispose spin handler");
 }
