@@ -4261,6 +4261,45 @@ fn zero_copy_resolve_cow_resolve_owned_and_precompiled_deps_and_tags() {
   assert_err_path_contains(nested_dep.resolve(&cfg_val!({ "a" => 1, "cfg" => { "x" => 1 } })), "$.cfg", "more than 1 properties");
   assert_compiled_parity(&nested_dep, &[cfg_val!({ "a" => 1, "cfg" => { "x" => 1 } }), cfg_val!({ "a" => 1, "cfg" => {} })]);
 
+  // 2b. Dependent schema stripping a declared field and inserting defaults rebuilds `seen` bitmask:
+  // same-length replacement (`next.len() == prev.len()`) and net-growth (`next.len() > prev.len()`).
+  let dep_strip_replace = SchemaType::object()
+    .optional_field("a", s_int())
+    .optional_field("b", s_int())
+    .optional_field("c", s_int())
+    .optional_field("e", s_int())
+    .dependent_required("b", ["never"])
+    .dependent_schemas([
+      ("a", SchemaType::object().optional_field("a", s_int()).field_with_default("c", s_int(), cfg_val!(3)).strip().build()),
+      ("b", SchemaType::object().lenient().required_field("never", s_int()).build()),
+      ("c", SchemaType::object().lenient().field_with_default("e", s_int(), cfg_val!(5)).build()),
+    ])
+    .build();
+  let res_replace = dep_strip_replace.resolve(&cfg_val!({ "a" => 1, "b" => 2 })).unwrap();
+  assert_eq!(res_replace, cfg_val!({ "a" => 1, "c" => 3, "e" => 5 }));
+  assert!(dep_strip_replace.validate(&res_replace).is_ok());
+  assert_compiled_parity(&dep_strip_replace, &[cfg_val!({ "a" => 1, "b" => 2 }), res_replace]);
+
+  let dep_strip_grow = SchemaType::object()
+    .optional_field("a", s_int())
+    .optional_field("b", s_int())
+    .optional_field("c", s_int())
+    .optional_field("d", s_int())
+    .optional_field("e", s_int())
+    .optional_field("f", s_int())
+    .dependent_required("b", ["never"])
+    .dependent_schemas([
+      ("a", SchemaType::object().optional_field("a", s_int()).field_with_default("c", s_int(), cfg_val!(3)).field_with_default("d", s_int(), cfg_val!(4)).strip().build()),
+      ("b", SchemaType::object().lenient().required_field("never", s_int()).build()),
+      ("c", SchemaType::object().lenient().field_with_default("e", s_int(), cfg_val!(5)).build()),
+      ("d", SchemaType::object().lenient().field_with_default("f", s_int(), cfg_val!(6)).build()),
+    ])
+    .build();
+  let res_grow = dep_strip_grow.resolve(&cfg_val!({ "a" => 1, "b" => 2 })).unwrap();
+  assert_eq!(res_grow, cfg_val!({ "a" => 1, "c" => 3, "d" => 4, "e" => 5, "f" => 6 }));
+  assert!(dep_strip_grow.validate(&res_grow).is_ok());
+  assert_compiled_parity(&dep_strip_grow, &[cfg_val!({ "a" => 1, "b" => 2 }), res_grow]);
+
   // 3. Unified tagged-union fast path for 1, 2, 3, 4, and 10 fields (including reordered keys and errors).
   for n_fields in [1usize, 2, 3, 4, 10] {
     let variants: Vec<SchemaType> = (0..12)
