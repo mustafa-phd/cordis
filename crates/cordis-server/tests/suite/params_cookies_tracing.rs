@@ -821,3 +821,251 @@ async fn tracing_logfmt_quotes_and_escapes_unsafe_values_while_keeping_clean_val
 
   dispose(&ctx).await;
 }
+
+#[tokio::test]
+async fn cookie_jar_extractor_and_response_part_with_body_extractors_and_options_validation() {
+  use cordis_server::cookie::{CookieOptions, SameSite};
+  use cordis_server::{CookieJar, Form, Request, StatusCode};
+  use serde::Deserialize;
+
+  #[derive(Deserialize)]
+  struct LoginForm {
+    user: String,
+    theme: String,
+  }
+
+  let (ctx, srv) = crate::common::in_mem(crate::common::no_comp_cfg());
+
+  // Typed handler combining CookieJar (FromRequestParts) with Form (FromRequest) and returning multiple Set-Cookie headers + removal
+  srv
+    .handle(&ctx, "POST", "/form-login", |jar: CookieJar, Form(form): Form<LoginForm>| async move {
+      let prev_session = jar.get("sid").unwrap_or("none").to_owned();
+      let mut names: Vec<String> = jar.iter().map(|(k, v)| format!("{k}={v}")).collect();
+      names.sort();
+      let jar = jar
+        .add("sid", format!("u:{}", form.user), CookieOptions::new().with_path("/").with_http_only(true).with_same_site(SameSite::Strict))
+        .add("theme", form.theme.clone(), CookieOptions::new().with_path("/").with_http_only(false).with_same_site(SameSite::Lax))
+        .remove("old_tok", CookieOptions::new().with_path("/"));
+      assert_eq!(jar.get("sid"), Some(format!("u:{}", form.user).as_str()));
+      assert_eq!(jar.get("old_tok"), None);
+      (StatusCode::CREATED, jar, format!("prev={prev_session};in={}", names.join(",")))
+    })
+    .unwrap();
+
+  // Standalone CookieJar as IntoResponse
+  srv.handle(&ctx, "GET", "/standalone", || async move { CookieJar::new().add("standalone", "yes", CookieOptions::new().with_path("/")) }).unwrap();
+
+  // Invalid CookieOptions (SameSite::None without Secure, Partitioned without Secure, invalid cookie name) fail cleanly with 500 and emit no partial Set-Cookie headers
+  srv
+    .handle(&ctx, "GET", "/bad-samesite", |jar: CookieJar| async move {
+      let jar = jar.add("good", "ok", CookieOptions::new()).add("bad", "x", CookieOptions::new().with_same_site(SameSite::None).with_secure(false));
+      (jar, "never")
+    })
+    .unwrap();
+  srv
+    .handle(&ctx, "GET", "/bad-partitioned", |jar: CookieJar| async move {
+      let jar = jar.add("bad", "x", CookieOptions::new().with_partitioned(true).with_secure(false));
+      (jar, "never")
+    })
+    .unwrap();
+  srv
+    .handle(&ctx, "GET", "/bad-name", |jar: CookieJar| async move {
+      let jar = jar.add("bad name", "x", CookieOptions::new());
+      (jar, "never")
+    })
+    .unwrap();
+
+  #[cfg(feature = "json")]
+  {
+    use cordis_server::Json;
+    #[derive(Deserialize)]
+    struct JsonLogin {
+      user: String,
+    }
+    srv
+      .handle(&ctx, "POST", "/json-login", |jar: CookieJar, Json(payload): Json<JsonLogin>| async move {
+        let prev = jar.get("sid").unwrap_or("none").to_owned();
+        let jar = jar.add("sid", payload.user.clone(), CookieOptions::new().with_secure(true).with_same_site(SameSite::None));
+        (jar, Json(serde_json::json!({ "prev": prev, "next": payload.user })))
+      })
+      .unwrap();
+  }
+
+  // Multiple Cookie headers preserve first-seen precedence (sid=first wins over sid=second)
+  let r_form = srv
+    .inject(
+      Request::post("/form-login")
+        .with_header("content-type", "application/x-www-form-urlencoded")
+        .with_header("cookie", "sid=first; old_tok=stale")
+        .with_append_header("cookie", "sid=second; extra=1")
+        .with_body(b"user=alice&theme=dark".to_vec()),
+    )
+    .await;
+  assert_eq!(r_form.status, 201);
+  let set_cookies = r_form.headers.get_all("set-cookie");
+  assert_eq!(set_cookies.len(), 3, "set_cookies={set_cookies:?}");
+  assert_eq!(set_cookies[0], "sid=u:alice; Path=/; HttpOnly; SameSite=Strict");
+  assert_eq!(set_cookies[1], "theme=dark; Path=/; SameSite=Lax");
+  assert_eq!(set_cookies[2], "old_tok=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/; HttpOnly; SameSite=Lax");
+  assert_eq!(r_form.into_text().await.unwrap(), "prev=first;in=extra=1,old_tok=stale,sid=first");
+
+  let r_standalone = srv.inject(Request::get("/standalone")).await;
+  assert_eq!(r_standalone.status, 200);
+  assert_eq!(r_standalone.headers.get_all("set-cookie"), vec!["standalone=yes; Path=/; HttpOnly; SameSite=Lax"]);
+  assert_eq!(r_standalone.into_text().await.unwrap(), "");
+
+  for bad_path in ["/bad-samesite", "/bad-partitioned", "/bad-name"] {
+    let r_bad = srv.inject(Request::get(bad_path)).await;
+    assert_eq!(r_bad.status, 500, "{bad_path}");
+    assert!(r_bad.headers.get_all("set-cookie").is_empty(), "{bad_path} leaked Set-Cookie headers");
+  }
+
+  #[cfg(feature = "json")]
+  {
+    let r_json = srv.inject(Request::post("/json-login").with_header("content-type", "application/json").with_header("cookie", "sid=before").with_body(br#"{"user":"bob"}"#.to_vec())).await;
+    assert_eq!(r_json.status, 200);
+    assert_eq!(r_json.headers.get_all("set-cookie"), vec!["sid=bob; Path=/; HttpOnly; Secure; SameSite=None"]);
+    let body: serde_json::Value = serde_json::from_str(&r_json.into_text().await.unwrap()).unwrap();
+    assert_eq!(body, serde_json::json!({ "prev": "before", "next": "bob" }));
+  }
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn signed_cookie_jar_extractor_and_response_part_handles_signing_rotation_tampering_and_missing_ring() {
+  use cordis_server::cookie::{CookieOptions, SameSite};
+  use cordis_server::{CookieJar, CookieKey, CookieKeyRing, Form, Request, SignedCookieJar, StatusCode};
+  use serde::Deserialize;
+
+  #[derive(Deserialize)]
+  struct ActionForm {
+    action: String,
+    value: String,
+  }
+
+  let old_key = CookieKey::from_bytes([0x11; 32]);
+  let new_key = CookieKey::from_bytes([0x22; 32]);
+  let old_ring = CookieKeyRing::new(old_key.clone());
+  let rotated_ring = CookieKeyRing::new(new_key).with_fallback(old_key);
+
+  // Direct SignedCookieJar::from_jar unit check
+  let direct = SignedCookieJar::from_jar(CookieJar::new(), Arc::new(old_ring.clone())).add("k", "v", CookieOptions::new());
+  assert_eq!(direct.get("k"), Some("v"));
+  assert_eq!(direct.get_verified("k").map(|v| (v.value, v.rotated)), Some(("v", false)));
+  let cleared = direct.remove("k", CookieOptions::new());
+  assert_eq!(cleared.get("k"), None);
+
+  // 1. Server WITH CookieKeyRing state (key rotation enabled)
+  let (ctx, srv) = crate::common::in_mem(crate::common::no_comp_cfg());
+  srv.with_state(rotated_ring.clone());
+
+  srv
+    .handle(&ctx, "POST", "/signed-form", |jar: SignedCookieJar, Form(form): Form<ActionForm>| async move {
+      let existing = jar.get_verified("sid").map(|v| format!("{}:rotated={}", v.value, v.rotated)).unwrap_or_else(|| "none".into());
+      let jar = match form.action.as_str() {
+        "set" => jar.add("sid", form.value, CookieOptions::new().with_path("/").with_secure(true).with_same_site(SameSite::Strict)),
+        "clear" => jar.remove("sid", CookieOptions::new().with_path("/")),
+        _ => jar,
+      };
+      (StatusCode::OK, jar, existing)
+    })
+    .unwrap();
+
+  srv.handle(&ctx, "GET", "/signed-standalone", |jar: SignedCookieJar| async move { jar.add("tok", "fresh", CookieOptions::new()) }).unwrap();
+
+  srv.handle(&ctx, "GET", "/signed-bad-opts", |jar: SignedCookieJar| async move { (jar.add("tok", "x", CookieOptions::new().with_same_site(SameSite::None).with_secure(false)), "never") }).unwrap();
+
+  #[cfg(feature = "json")]
+  {
+    use cordis_server::Json;
+    #[derive(Deserialize)]
+    struct SignedJson {
+      user: String,
+    }
+    srv
+      .handle(&ctx, "POST", "/signed-json", |jar: SignedCookieJar, Json(p): Json<SignedJson>| async move {
+        let prev = jar.get("sid").unwrap_or("none").to_owned();
+        let jar = jar.add("sid", p.user.clone(), CookieOptions::new());
+        (jar, Json(serde_json::json!({ "prev": prev, "user": p.user })))
+      })
+      .unwrap();
+  }
+
+  // Cookie signed by old_key verifies with rotated=true and re-signs with primary key
+  let old_signed = cookie::sign_cookie_value("sid", "alice", &old_ring);
+  let r_rot = srv
+    .inject(
+      Request::post("/signed-form")
+        .with_header("content-type", "application/x-www-form-urlencoded")
+        .with_header("cookie", format!("sid={old_signed}"))
+        .with_body(b"action=set&value=alice-v2".to_vec()),
+    )
+    .await;
+  assert_eq!(r_rot.status, 200);
+  let sc_rot = r_rot.headers.get_all("set-cookie");
+  assert_eq!(sc_rot.len(), 1);
+  let new_signed_val = sc_rot[0].split(';').next().unwrap().strip_prefix("sid=").unwrap().to_owned();
+  let verified_new = cookie::verify_cookie_value("sid", &new_signed_val, &rotated_ring).expect("newly signed cookie should verify");
+  assert_eq!((verified_new.value, verified_new.rotated), ("alice-v2", false));
+  assert_eq!(r_rot.into_text().await.unwrap(), "alice:rotated=true");
+
+  // Tampered signature is rejected (get_verified returns None)
+  let tampered = format!("{old_signed}0");
+  let r_tampered = srv
+    .inject(Request::post("/signed-form").with_header("content-type", "application/x-www-form-urlencoded").with_header("cookie", format!("sid={tampered}")).with_body(b"action=clear&value=".to_vec()))
+    .await;
+  assert_eq!(r_tampered.status, 200);
+  assert_eq!(r_tampered.headers.get_all("set-cookie"), vec!["sid=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/; HttpOnly; SameSite=Lax"]);
+  assert_eq!(r_tampered.into_text().await.unwrap(), "none");
+
+  // Standalone SignedCookieJar IntoResponse
+  let r_standalone = srv.inject(Request::get("/signed-standalone")).await;
+  assert_eq!(r_standalone.status, 200);
+  let sc_standalone = r_standalone.headers.get_all("set-cookie");
+  assert_eq!(sc_standalone.len(), 1);
+  let tok_val = sc_standalone[0].split(';').next().unwrap().strip_prefix("tok=").unwrap();
+  assert_eq!(cookie::verify_cookie_value("tok", tok_val, &rotated_ring).map(|v| v.value), Some("fresh"));
+
+  // Invalid CookieOptions fails with 500
+  let r_bad_opts = srv.inject(Request::get("/signed-bad-opts")).await;
+  assert_eq!(r_bad_opts.status, 500);
+  assert!(r_bad_opts.headers.get_all("set-cookie").is_empty());
+
+  #[cfg(feature = "json")]
+  {
+    let r_json =
+      srv.inject(Request::post("/signed-json").with_header("content-type", "application/json").with_header("cookie", format!("sid={new_signed_val}")).with_body(br#"{"user":"carol"}"#.to_vec())).await;
+    assert_eq!(r_json.status, 200);
+    let sc = r_json.headers.get_all("set-cookie");
+    assert_eq!(sc.len(), 1);
+    let carol_val = sc[0].split(';').next().unwrap().strip_prefix("sid=").unwrap();
+    assert_eq!(cookie::verify_cookie_value("sid", carol_val, &rotated_ring).map(|v| v.value), Some("carol"));
+    let body: serde_json::Value = serde_json::from_str(&r_json.into_text().await.unwrap()).unwrap();
+    assert_eq!(body, serde_json::json!({ "prev": "alice-v2", "user": "carol" }));
+  }
+
+  dispose(&ctx).await;
+
+  // 2. Server WITHOUT CookieKeyRing state: direct extraction fails 500; Option / Result succeed cleanly
+  let (ctx_no_ring, srv_no_ring) = crate::common::in_mem(crate::common::no_comp_cfg());
+  srv_no_ring.handle(&ctx_no_ring, "GET", "/required", |_jar: SignedCookieJar| async move { "ok" }).unwrap();
+  srv_no_ring.handle(&ctx_no_ring, "GET", "/optional", |jar: Option<SignedCookieJar>| async move { if jar.is_some() { "present" } else { "absent" } }).unwrap();
+  srv_no_ring
+    .handle(&ctx_no_ring, "GET", "/result", |jar: Result<SignedCookieJar, ServerError>| async move {
+      match jar {
+        Ok(_) => "ok",
+        Err(ServerError::Internal(_)) => "err:internal",
+        Err(_) => "err:other",
+      }
+    })
+    .unwrap();
+
+  assert_eq!(srv_no_ring.inject(Request::get("/required")).await.status, 500);
+  let r_opt = srv_no_ring.inject(Request::get("/optional")).await;
+  assert_eq!((r_opt.status, r_opt.into_text().await.unwrap().as_str()), (200, "absent"));
+  let r_res = srv_no_ring.inject(Request::get("/result")).await;
+  assert_eq!((r_res.status, r_res.into_text().await.unwrap().as_str()), (200, "err:internal"));
+
+  dispose(&ctx_no_ring).await;
+}

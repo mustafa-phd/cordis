@@ -147,6 +147,11 @@ mod native {
         .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none() && u.fragment().is_none());
     ok.then(|| HeaderValue::from_bytes(origin.as_bytes()).ok()).flatten()
   }
+  #[inline]
+  fn strict_header_value(value: &str, field: &str) -> Result<HeaderValue, crate::ServerError> {
+    ensure!(value.bytes().all(|b| (0x20..=0x7e).contains(&b)), crate::ServerError::internal(format!("invalid CORS {field}")));
+    HeaderValue::from_bytes(value.as_bytes()).map_err(|_| crate::ServerError::internal(format!("invalid CORS {field}")))
+  }
   struct CompiledCors {
     origin: CompiledOrigin,
     varies: bool,
@@ -160,13 +165,8 @@ mod native {
   }
   impl CompiledCors {
     fn new(cfg: CorsConfig, predicate: Option<OriginPredicate>) -> Result<Self, crate::ServerError> {
-      let to_hv = crate::http::sanitized_header_value;
       let allowed_headers_val = match cfg.allowed_headers {
-        Some(ref list) => {
-          let joined = list.join(", ");
-          let hv = joined.bytes().all(|b| (0x20..=0x7e).contains(&b)).then(|| to_hv(&joined)).flatten().ok_or_else(|| crate::ServerError::internal("invalid CORS allowed_headers"))?;
-          Some(hv)
-        }
+        Some(ref list) => Some(strict_header_value(&list.join(", "), "allowed_headers")?),
         None => None,
       };
       let varies = predicate.is_some() || !matches!(cfg.origin, OriginPolicy::Any);
@@ -175,31 +175,37 @@ mod native {
         None => match cfg.origin {
           OriginPolicy::Any => CompiledOrigin::Any,
           OriginPolicy::Reflect => CompiledOrigin::Reflect,
-          OriginPolicy::Exact(e) => match to_hv(&e) {
-            Some(hv) => CompiledOrigin::Exact(e.into_boxed_str(), hv),
-            None => CompiledOrigin::Never,
-          },
+          OriginPolicy::Exact(e) => {
+            ensure!(!e.is_empty(), crate::ServerError::internal("invalid CORS origin"));
+            let hv = strict_header_value(&e, "origin")?;
+            CompiledOrigin::Exact(e.into_boxed_str(), hv)
+          }
           OriginPolicy::List(l) => {
-            let mut map: std::collections::HashMap<Box<str>, HeaderValue, cordis_core::FastBuildHasher> = l.into_iter().filter_map(|o| to_hv(&o).map(|hv| (o.into_boxed_str(), hv))).collect();
+            let mut map = std::collections::HashMap::with_capacity_and_hasher(l.len(), cordis_core::FastBuildHasher::default());
+            for o in l {
+              ensure!(!o.is_empty(), crate::ServerError::internal("invalid CORS origin"));
+              let hv = strict_header_value(&o, "origin")?;
+              map.insert(o.into_boxed_str(), hv);
+            }
             match map.len() {
               0 => CompiledOrigin::Never,
-              1 => {
-                let (k, hv) = map.drain().next().expect("len == 1");
-                CompiledOrigin::Exact(k, hv)
-              }
+              1 => map.drain().next().map_or(CompiledOrigin::Never, |(k, hv)| CompiledOrigin::Exact(k, hv)),
               _ => CompiledOrigin::MapList(map),
             }
           }
         },
       };
+      let methods_val = (!cfg.methods.is_empty()).then(|| strict_header_value(&cfg.methods.join(", "), "methods")).transpose()?;
+      let exposed_headers_val = (!cfg.exposed_headers.is_empty()).then(|| strict_header_value(&cfg.exposed_headers.join(", "), "exposed_headers")).transpose()?;
+      let max_age_val = cfg.max_age.map(|m| strict_header_value(&m.to_string(), "max_age")).transpose()?;
       Ok(Self {
         origin,
         varies,
-        methods_val: to_hv(&cfg.methods.join(", ")),
+        methods_val,
         allowed_headers_val,
-        exposed_headers_val: (!cfg.exposed_headers.is_empty()).then(|| cfg.exposed_headers.join(", ")).and_then(|s| to_hv(&s)),
+        exposed_headers_val,
         credentials: cfg.credentials,
-        max_age_val: cfg.max_age.and_then(|m| to_hv(&m.to_string())),
+        max_age_val,
         preflight_continue: cfg.preflight_continue,
         options_success_status: cfg.options_success_status,
       })

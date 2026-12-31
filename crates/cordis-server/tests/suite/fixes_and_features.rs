@@ -1799,3 +1799,72 @@ fn public_bind_unix_listener_helper_binds_and_cleans_up() {
   drop(cleanup);
   assert!(!sock.exists());
 }
+
+#[cfg(feature = "cors")]
+#[tokio::test]
+async fn cors_strictly_validates_origins_methods_and_exposed_headers_fail_closed() {
+  let (ctx, _srv) = in_mem(no_comp_cfg());
+  let bad_values = ["bad\r\nX-Injected: 1", "bad\nval", "bad\rval", "bad\0val", "bad\tval", "bad\x01val", "bad\x7fval", "bad\u{00e9}"];
+
+  // OriginPolicy::Exact rejects empty string and invalid bytes fail-closed
+  assert_internal_err(cors::register(&ctx, CorsConfig { origin: OriginPolicy::Exact(String::new()), ..CorsConfig::default() }), "origin");
+  for bad in bad_values {
+    let origin = format!("https://app.example/{bad}");
+    assert_internal_err(cors::register(&ctx, CorsConfig { origin: OriginPolicy::Exact(origin.clone()), ..CorsConfig::default() }), "origin");
+    assert_internal_err(cors::register(&ctx, CorsConfig { origin: OriginPolicy::List(vec![origin.clone()]), ..CorsConfig::default() }), "origin");
+    assert_internal_err(cors::register(&ctx, CorsConfig { origin: OriginPolicy::List(vec!["https://good.example".into(), origin]), ..CorsConfig::default() }), "origin");
+  }
+  assert_internal_err(cors::register(&ctx, CorsConfig { origin: OriginPolicy::List(vec![String::new()]), ..CorsConfig::default() }), "origin");
+  assert_internal_err(cors::register(&ctx, CorsConfig { origin: OriginPolicy::List(vec!["https://good.example".into(), String::new()]), ..CorsConfig::default() }), "origin");
+
+  // methods and exposed_headers reject invalid bytes in both register and register_with_origin
+  for bad in bad_values {
+    let bad_methods = CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), methods: vec!["GET".into(), bad.into()], ..CorsConfig::default() };
+    assert_internal_err(cors::register(&ctx, bad_methods.clone()), "methods");
+    assert_internal_err(cors::register_with_origin(&ctx, bad_methods, |_, _| true), "methods");
+
+    let bad_exposed = CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), exposed_headers: vec!["x-trace".into(), bad.into()], ..CorsConfig::default() };
+    assert_internal_err(cors::register(&ctx, bad_exposed.clone()), "exposed_headers");
+    assert_internal_err(cors::register_with_origin(&ctx, bad_exposed, |_, _| true), "exposed_headers");
+  }
+  dispose(&ctx).await;
+
+  // Empty OriginPolicy::List(vec![]) compiles to CompiledOrigin::Never without error
+  let (ctx_empty_list, srv_empty_list) = in_mem(no_comp_cfg());
+  cors::register(&ctx_empty_list, CorsConfig { origin: OriginPolicy::List(vec![]), ..CorsConfig::default() }).unwrap();
+  ok_route(&srv_empty_list, &ctx_empty_list, "/api");
+  let (st, h, _) = inject_req(&srv_empty_list, "GET", "/api", &[("origin", "https://any.example")], b"").await;
+  assert_eq!((st, h.get("access-control-allow-origin")), (200, None));
+  assert!(h.get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")));
+  dispose(&ctx_empty_list).await;
+
+  // Empty methods and exposed_headers slices succeed without error
+  let (ctx_empty_hdrs, srv_empty_hdrs) = in_mem(no_comp_cfg());
+  cors::register(&ctx_empty_hdrs, CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), methods: vec![], exposed_headers: vec![], ..CorsConfig::default() }).unwrap();
+  ok_route(&srv_empty_hdrs, &ctx_empty_hdrs, "/api");
+  let (st, h, _) = inject_req(&srv_empty_hdrs, "OPTIONS", "/api", &[("origin", "https://app.example"), ("access-control-request-method", "POST")], b"").await;
+  assert_eq!((st, h.get("access-control-allow-origin"), h.get("access-control-allow-methods"), h.get("access-control-expose-headers")), (204, Some("https://app.example"), None, None));
+  dispose(&ctx_empty_hdrs).await;
+
+  // Valid multi-origin list, methods, and exposed_headers succeed and emit exact headers
+  let (ctx_ok, srv_ok) = in_mem(no_comp_cfg());
+  cors::register(
+    &ctx_ok,
+    CorsConfig {
+      origin: OriginPolicy::List(vec!["https://a.example".into(), "https://b.example".into()]),
+      methods: vec!["GET".into(), "POST".into()],
+      exposed_headers: vec!["x-req-id".into(), "x-rate-limit".into()],
+      ..CorsConfig::default()
+    },
+  )
+  .unwrap();
+  ok_route(&srv_ok, &ctx_ok, "/api");
+  let (st, h, _) = inject_req(&srv_ok, "OPTIONS", "/api", &[("origin", "https://b.example"), ("access-control-request-method", "POST")], b"").await;
+  assert_eq!(
+    (st, h.get("access-control-allow-origin"), h.get("access-control-allow-methods"), h.get("access-control-expose-headers")),
+    (204, Some("https://b.example"), Some("GET, POST"), Some("x-req-id, x-rate-limit"))
+  );
+  let (st2, h2, _) = inject_req(&srv_ok, "GET", "/api", &[("origin", "https://unlisted.example")], b"").await;
+  assert_eq!((st2, h2.get("access-control-allow-origin")), (200, None));
+  dispose(&ctx_ok).await;
+}
