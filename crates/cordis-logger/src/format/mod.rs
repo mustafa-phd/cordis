@@ -61,6 +61,7 @@ pub(super) fn hex4(c: u16) -> [u8; 4] {
 
 #[inline(always)]
 pub(super) fn encode_hex_stack<const N: usize, const M: usize>(src: &[u8; N]) -> [u8; M] {
+  const { assert!(M == 2 * N) };
   let mut out = [0u8; M];
   let mut i = 0;
   while i < N {

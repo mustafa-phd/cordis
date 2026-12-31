@@ -273,12 +273,16 @@ pub fn walk_dirs_nofollow_ref(dir: &CapDir, comps: &[&OsStr], create: Option<Opt
   walk_dirs_nofollow(step_or_create_dir(dir, first, create)?, rest, create).map(Some)
 }
 
+fn open_leaf_nofollow_with_opts(dir: &CapDir, name: &OsStr, cap_o: &CapOpenOptions) -> io::Result<File> {
+  let file = dir.open_with(name, cap_o)?.into_std();
+  let m = file.metadata()?;
+  if m.file_type().is_symlink() || !m.is_file() { Err(invalid(format!("path {} is not a regular file", Path::new(name).display()))) } else { Ok(file) }
+}
+
 /// Atomically opens a regular file leaf inside `dir` without following symlinks.
 pub fn open_leaf_nofollow_in_dir(dir: &CapDir, name: &OsStr, opts: SafeOpenOptions) -> io::Result<File> {
   check_platform()?;
-  let file = dir.open_with(name, &opts.to_cap_options(true))?.into_std();
-  let m = file.metadata()?;
-  if m.file_type().is_symlink() || !m.is_file() { Err(invalid(format!("path {} is not a regular file", Path::new(name).display()))) } else { Ok(file) }
+  open_leaf_nofollow_with_opts(dir, name, &opts.to_cap_options(true))
 }
 
 /// Opens (and optionally creates) a directory from an ambient path without following symlinks.
@@ -407,13 +411,16 @@ impl<D: Borrow<CapDir>> Drop for TempFileGuard<D> {
 /// Allocates a unique staged temporary file inside `parent`, retrying on `AlreadyExists`.
 pub fn create_temp_file<D: Borrow<CapDir>>(parent: D, attempts: usize, mode: Option<u32>, nofollow: bool, mut next_name: impl FnMut() -> String) -> io::Result<(File, TempFileGuard<D>)> {
   let opts = SafeOpenOptions { mode, ..SafeOpenOptions::write_create_new() };
-  let cap_o = opts.to_cap_options(false);
+  if nofollow {
+    check_platform()?;
+  }
+  let cap_o = opts.to_cap_options(nofollow);
   let max_attempts = attempts.max(1);
   let mut last_err = None;
   let mut opened = None;
   for attempt in 0..max_attempts {
     let name = next_name();
-    let res = if nofollow { open_leaf_nofollow_in_dir(parent.borrow(), OsStr::new(&name), opts) } else { parent.borrow().open_with(&name, &cap_o).map(cap_std::fs::File::into_std) };
+    let res = if nofollow { open_leaf_nofollow_with_opts(parent.borrow(), OsStr::new(&name), &cap_o) } else { parent.borrow().open_with(&name, &cap_o).map(cap_std::fs::File::into_std) };
     match res {
       Ok(file) => {
         opened = Some((name, file));

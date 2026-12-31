@@ -361,6 +361,7 @@ impl CompiledSchema {
               let (ek, ev) = &slice[1 - pos];
               let fi = usize::from(eq_span(bytes, f[0].0, field_str.as_bytes()));
               if eq_span(bytes, f[fi].0, ek.as_bytes()) {
+                consume_steps(steps, 2)?;
                 match self.eval_val::<true>(f[fi].1, ev, cd + 1, steps) {
                   Ok(()) => return Ok(M::default()),
                   Err(e) if e.is_fatal() => return Err(e),

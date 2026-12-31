@@ -4060,3 +4060,34 @@ fn step_budget_enforcement_and_unique_scratch_recovery() {
   assert_eq!(dup_256_err.code, SchemaErrorCode::UniqueItems);
   assert_eq!(dup_256_err.segments, vec![PathSegment::Index(200)]);
 }
+
+#[test]
+fn tagged_union_two_field_step_accounting() {
+  let u2 = SchemaType::union(vec![
+    SchemaType::object().field("kind", SchemaType::one_of(["a"]), true).field("v", s_int(), true).build(),
+    SchemaType::object().field("kind", SchemaType::one_of(["b"]), true).field("v", SchemaType::string(), true).build(),
+  ]);
+  let arr2 = SchemaType::array(u2).build();
+  let item2 = cfg_val!({ "kind" => "a", "v" => 1 });
+  // Each element costs 1 (array) + 1 (union) + 2 (2-field object) = 4 steps; 4_096 * 4 = 16_384.
+  let ok2 = ConfigValue::Array(vec![item2.clone(); 4_096]);
+  assert!(arr2.validate(&ok2).is_ok());
+  let over2 = ConfigValue::Array(vec![item2; 4_097]);
+  let err2 = arr2.validate(&over2).unwrap_err();
+  assert_eq!(err2.code, SchemaErrorCode::StepBudgetExceeded);
+  assert_compiled_parity(&arr2, &[ok2, over2]);
+
+  let u3 = SchemaType::union(vec![
+    SchemaType::object().field("kind", SchemaType::one_of(["a"]), true).field("x", s_int(), true).field("y", s_int(), true).build(),
+    SchemaType::object().field("kind", SchemaType::one_of(["b"]), true).field("x", SchemaType::string(), true).field("y", SchemaType::string(), true).build(),
+  ]);
+  let arr3 = SchemaType::array(u3).build();
+  let item3 = cfg_val!({ "kind" => "a", "x" => 1, "y" => 2 });
+  // Each element costs 1 (array) + 1 (union) + 3 (3-field object) = 5 steps; 3_276 * 5 = 16_380.
+  let ok3 = ConfigValue::Array(vec![item3.clone(); 3_276]);
+  assert!(arr3.validate(&ok3).is_ok());
+  let over3 = ConfigValue::Array(vec![item3; 3_277]);
+  let err3 = arr3.validate(&over3).unwrap_err();
+  assert_eq!(err3.code, SchemaErrorCode::StepBudgetExceeded);
+  assert_compiled_parity(&arr3, &[ok3, over3]);
+}

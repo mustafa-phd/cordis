@@ -349,9 +349,13 @@ impl<'de> Deserialize<'de> for CronTimeZone {
     }
   }
 }
+#[inline]
+fn is_utc_alias(s: &str) -> bool {
+  matches!(s, "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Z")
+}
 impl CronTimeZone {
   fn resolve_iana(name: &str) -> Result<Self, CronError> {
-    ret_if!(matches!(name, "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Z"), Ok(Self::Utc));
+    ret_if!(is_utc_alias(name), Ok(Self::Utc));
     ensure!(validate_iana_name(name), cron_err(format!("invalid IANA timezone name '{name}'")));
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(tz) = load_cached_iana(name)? {
@@ -363,7 +367,7 @@ impl CronTimeZone {
     ensure!(!tz.is_empty(), cron_err("timezone string is empty".into()));
     ensure!(tz.len() <= MAX_TIMEZONE_BYTES, cron_err(format!("timezone length {} exceeds maximum of {MAX_TIMEZONE_BYTES} bytes", tz.len())));
     ensure!(!tz.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()), cron_err(format!("invalid whitespace or control character in timezone '{tz}'")));
-    ret_if!(matches!(tz, "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Z"), Ok(Self::Utc));
+    ret_if!(is_utc_alias(tz), Ok(Self::Utc));
     if validate_iana_name(tz) {
       return Self::resolve_iana(tz);
     }
@@ -440,7 +444,7 @@ fn lookup_iana_zone(name: &str) -> Option<CronTimeZone> {
   let eu = |s_h: i32| dst(s_h * 60, (s_h + 1) * 60, (mwd(3, 5, 0, s_h + 1, 0), mwd(10, 5, 0, s_h + 2, 0)));
   let fix = |m: i32| CronTimeZone::FixedOffset(m * 60);
   Some(match name {
-    "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Z" => CronTimeZone::Utc,
+    s if is_utc_alias(s) => CronTimeZone::Utc,
     "Pacific/Honolulu" => fix(-600),
     "America/Phoenix" => fix(-420),
     "America/Mexico_City" | "America/Guatemala" | "America/Costa_Rica" => fix(-360),

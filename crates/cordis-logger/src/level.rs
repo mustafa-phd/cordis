@@ -106,7 +106,7 @@ impl PrefixMap {
 }
 
 pub(crate) fn lookup_prefix_with_default(map: &HashMap<String, u8>, name: &str) -> Option<u8> {
-  std::iter::successors(Some(name), |c| c.rsplit_once(':').map(|(p, _)| p.trim_end_matches(':')).filter(|p| !p.is_empty())).find_map(|c| map.get(c).copied()).or_else(|| map.get("default").copied())
+  std::iter::successors(Some(name.len()), |&end| rfind_colon_prefix(name.as_bytes(), end).filter(|&p| p > 0)).find_map(|end| map.get(&name[..end]).copied()).or_else(|| map.get("default").copied())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
