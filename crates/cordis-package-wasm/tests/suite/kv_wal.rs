@@ -1738,7 +1738,13 @@ const WAL_SIGKILL_MODE_ENV: &str = "CORDIS_WAL_SIGKILL_CHILD_MODE";
 const WAL_SIGKILL_PATH_ENV: &str = "CORDIS_WAL_SIGKILL_WAL_PATH";
 
 #[cfg(unix)]
+const WAL_SIGKILL_COMPACT_SLOTS: usize = 48;
+#[cfg(unix)]
+const WAL_SIGKILL_COMPACT_PAD_LEN: usize = 16 * 1024;
+
+#[cfg(unix)]
 #[test]
+#[ignore = "worker invoked by wal_sigkill_mid_* tests"]
 fn wal_sigkill_child_worker() {
   let Ok(mode) = std::env::var(WAL_SIGKILL_MODE_ENV) else {
     return;
@@ -1756,6 +1762,26 @@ fn wal_sigkill_child_worker() {
         val[0] = (i & 0xFF) as u8;
         val[payload_len - 1] = ((i >> 8) & 0xFF) as u8;
         kv.set("app".to_owned(), format!("k{i:05}"), val, None).expect("child set");
+
+        let del_key = format!("del_{i:05}");
+        kv.set("app".to_owned(), del_key.clone(), b"ephemeral".to_vec(), None).expect("child set ephemeral");
+        assert!(kv.delete("app", &del_key), "child delete must remove ephemeral key {del_key}");
+
+        if i.is_multiple_of(3) {
+          let keep_key = format!("batch_{i:05}_keep");
+          let drop_key = format!("batch_{i:05}_drop");
+          kv.set_many(
+            "app".to_owned(),
+            vec![
+              KvSetEntry { key: keep_key, value: format!("batch-keep-{i:05}").into_bytes(), ttl_ms: None },
+              KvSetEntry { key: drop_key.clone(), value: format!("batch-drop-{i:05}").into_bytes(), ttl_ms: None },
+            ],
+            None,
+          )
+          .expect("child set_many");
+          assert_eq!(kv.delete_many("app", &[drop_key]).expect("child delete_many"), 1);
+        }
+
         let _ = writeln!(stdout, "ACK {i}");
         let _ = stdout.flush();
       }
@@ -1763,11 +1789,14 @@ fn wal_sigkill_child_worker() {
     "compact" => {
       let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("child open WAL").with_compact_threshold_ops(u64::MAX).with_compact_threshold_bytes(u64::MAX));
       let kv = KvStore::new().with_backend(wal).expect("child attach WAL");
+      let pad = "v".repeat(WAL_SIGKILL_COMPACT_PAD_LEN);
       for round in 0..1_000usize {
-        for slot in 0..24usize {
-          let val = format!("round-{round:04}-slot-{slot:02}-{}", "v".repeat(512)).into_bytes();
+        for slot in 0..WAL_SIGKILL_COMPACT_SLOTS {
+          let val = format!("round-{round:04}-slot-{slot:02}-{pad}").into_bytes();
           kv.set("app".to_owned(), format!("slot_{slot:02}"), val, None).expect("child round set");
         }
+        let _ = writeln!(stdout, "COMPACTING {round}");
+        let _ = stdout.flush();
         kv.compact().expect("child compact");
         let _ = writeln!(stdout, "ROUND {round}");
         let _ = stdout.flush();
@@ -1778,20 +1807,39 @@ fn wal_sigkill_child_worker() {
 }
 
 #[cfg(unix)]
+fn collect_wal_temp_files(dir: &std::path::Path, wal_file_name: &str, label: &str) -> std::collections::BTreeSet<String> {
+  let tmp_prefix = format!(".{wal_file_name}.tmp.");
+  let mut temps = std::collections::BTreeSet::new();
+  for entry in std::fs::read_dir(dir).expect("read WAL dir").flatten() {
+    let name = entry.file_name().to_string_lossy().into_owned();
+    if name == wal_file_name {
+      continue;
+    }
+    assert!(name.starts_with(&tmp_prefix), "{label}: unexpected sibling file {name:?} in WAL directory {}", dir.display());
+    temps.insert(name);
+  }
+  temps
+}
+
+#[cfg(unix)]
 #[test]
 fn wal_sigkill_mid_append_recovers_all_acknowledged_writes_and_repairs_tail() {
   use std::io::{BufRead, BufReader};
+  use std::os::unix::process::ExitStatusExt as _;
   use std::process::{Command, Stdio};
 
   let exe = std::env::current_exe().expect("current_exe");
   let tmp = TempDir::new("kv-wal-sigkill-append");
 
   for attempt in 0..4usize {
-    let wal_path = tmp.path().join(format!("append_{attempt}.wal"));
+    let attempt_dir = tmp.path().join(format!("attempt_{attempt}"));
+    std::fs::create_dir_all(&attempt_dir).expect("create attempt dir");
+    let wal_path = attempt_dir.join("append.wal");
     let target_ack = 25 + attempt * 15;
     let mut child = Command::new(&exe)
       .arg("--exact")
       .arg("kv_wal::wal_sigkill_child_worker")
+      .arg("--ignored")
       .arg("--nocapture")
       .env(WAL_SIGKILL_MODE_ENV, "append")
       .env(WAL_SIGKILL_PATH_ENV, &wal_path)
@@ -1820,9 +1868,12 @@ fn wal_sigkill_mid_append_recovers_all_acknowledged_writes_and_repairs_tail() {
       }
     }
     let status = child.wait().expect("wait append child");
-    assert!(!status.success(), "attempt {attempt}: child must have been terminated by SIGKILL");
+    assert_eq!(status.signal(), Some(9), "attempt {attempt}: child must have been terminated by SIGKILL (9), got {status:?}");
     let acked = last_acked.expect("child must acknowledge writes before SIGKILL");
     assert!(acked >= target_ack, "attempt {attempt}: expected >= {target_ack} acks, got {acked}");
+
+    let pre_temps = collect_wal_temp_files(&attempt_dir, "append.wal", &format!("append attempt {attempt} post-kill"));
+    assert!(pre_temps.is_empty(), "attempt {attempt}: append mode must not leave compaction temp files: {pre_temps:?}");
 
     // Also verify recovery handles a truncated trailing WAL frame gracefully on the final attempt.
     if attempt == 3 {
@@ -1841,15 +1892,29 @@ fn wal_sigkill_mid_append_recovers_all_acknowledged_writes_and_repairs_tail() {
       expected[payload_len - 1] = ((i >> 8) & 0xFF) as u8;
       let got = kv.get("app", &key).unwrap_or_else(|| panic!("attempt {attempt}: acknowledged key {key} missing after SIGKILL"));
       assert_eq!(got, expected, "attempt {attempt}: value corruption for acknowledged key {key}");
+
+      let del_key = format!("del_{i:05}");
+      assert!(kv.get("app", &del_key).is_none(), "attempt {attempt}: acknowledged deleted key {del_key} resurrected after SIGKILL");
+
+      if i.is_multiple_of(3) {
+        let keep_key = format!("batch_{i:05}_keep");
+        let drop_key = format!("batch_{i:05}_drop");
+        assert_eq!(kv.get("app", &keep_key), Some(format!("batch-keep-{i:05}").into_bytes()), "attempt {attempt}: acknowledged batch key {keep_key} missing or corrupt after SIGKILL");
+        assert!(kv.get("app", &drop_key).is_none(), "attempt {attempt}: acknowledged batch-deleted key {drop_key} resurrected after SIGKILL");
+      }
     }
-    // Subsequent writes and compaction after recovery must succeed cleanly.
+    // Subsequent writes and compaction after recovery must succeed cleanly with zero temp leaks.
     kv.set("app".to_owned(), "post_recovery".to_owned(), b"healthy".to_vec(), None).expect("post-recovery set");
     kv.compact().expect("post-recovery compact");
     drop(kv);
 
+    let post_temps = collect_wal_temp_files(&attempt_dir, "append.wal", &format!("append attempt {attempt} post-recovery"));
+    assert!(post_temps.is_empty(), "attempt {attempt}: post-recovery compaction leaked temp files: {post_temps:?}");
+
     let kv2 = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen post-recovery"))).expect("replay post-recovery");
     assert_eq!(kv2.get("app", "post_recovery").as_deref(), Some(&b"healthy"[..]));
     assert!(kv2.get("app", &format!("k{acked:05}")).is_some());
+    assert!(kv2.get("app", &format!("del_{acked:05}")).is_none());
   }
 }
 
@@ -1857,17 +1922,25 @@ fn wal_sigkill_mid_append_recovers_all_acknowledged_writes_and_repairs_tail() {
 #[test]
 fn wal_sigkill_mid_compaction_preserves_atomic_committed_state() {
   use std::io::{BufRead, BufReader};
+  use std::os::unix::process::ExitStatusExt as _;
   use std::process::{Command, Stdio};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::time::{Duration, Instant};
 
   let exe = std::env::current_exe().expect("current_exe");
   let tmp = TempDir::new("kv-wal-sigkill-compact");
+  let pad = "v".repeat(WAL_SIGKILL_COMPACT_PAD_LEN);
+  let mut observed_in_flight_compaction_tmp = 0usize;
 
   for attempt in 0..3usize {
-    let wal_path = tmp.path().join(format!("compact_{attempt}.wal"));
-    let target_round = 3 + attempt;
+    let attempt_dir = tmp.path().join(format!("attempt_{attempt}"));
+    std::fs::create_dir_all(&attempt_dir).expect("create compact attempt dir");
+    let wal_path = attempt_dir.join("compact.wal");
+    let target_round = 1 + attempt;
     let mut child = Command::new(&exe)
       .arg("--exact")
       .arg("kv_wal::wal_sigkill_child_worker")
+      .arg("--ignored")
       .arg("--nocapture")
       .env(WAL_SIGKILL_MODE_ENV, "compact")
       .env(WAL_SIGKILL_PATH_ENV, &wal_path)
@@ -1876,49 +1949,94 @@ fn wal_sigkill_mid_compaction_preserves_atomic_committed_state() {
       .spawn()
       .expect("spawn compact child");
 
-    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
-    let mut line = String::new();
-    let mut last_round: Option<usize> = None;
-    loop {
-      line.clear();
-      let n = reader.read_line(&mut line).expect("read child stdout");
-      if n == 0 {
-        break;
-      }
-      if let Some(rest) = line.trim().strip_prefix("ROUND ")
-        && let Ok(r) = rest.parse::<usize>()
-      {
-        last_round = Some(r);
-        if r >= target_round {
-          child.kill().expect("SIGKILL compact child");
+    let last_committed = Arc::new(AtomicUsize::new(usize::MAX));
+    let last_compacting = Arc::new(AtomicUsize::new(usize::MAX));
+    let stdout = child.stdout.take().expect("child stdout");
+    let reader_committed = Arc::clone(&last_committed);
+    let reader_compacting = Arc::clone(&last_compacting);
+    let reader_handle = std::thread::spawn(move || {
+      let mut reader = BufReader::new(stdout);
+      let mut line = String::new();
+      loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read child stdout");
+        if n == 0 {
           break;
         }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("COMPACTING ")
+          && let Ok(r) = rest.parse::<usize>()
+        {
+          reader_compacting.store(r, Ordering::Release);
+        } else if let Some(rest) = trimmed.strip_prefix("ROUND ")
+          && let Ok(r) = rest.parse::<usize>()
+        {
+          reader_committed.store(r, Ordering::Release);
+        }
       }
+    });
+
+    // Wait until at least `target_round` has committed AND the child has emitted the pre-compaction marker
+    // for a subsequent round, then detect the active compaction temp file before delivering SIGKILL.
+    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+      let committed = last_committed.load(Ordering::Acquire);
+      let compacting = last_compacting.load(Ordering::Acquire);
+      if committed != usize::MAX && committed >= target_round && compacting != usize::MAX && compacting > committed {
+        break;
+      }
+      assert!(Instant::now() < wait_deadline, "attempt {attempt}: timed out waiting for COMPACTING marker after ROUND {target_round}");
+      std::thread::yield_now();
     }
+
+    let tmp_prefix = ".compact.wal.tmp.";
+    let tmp_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < tmp_deadline {
+      let has_active_tmp = std::fs::read_dir(&attempt_dir).expect("read compact attempt dir").flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(tmp_prefix)));
+      if has_active_tmp {
+        observed_in_flight_compaction_tmp += 1;
+        break;
+      }
+      std::thread::yield_now();
+    }
+
+    child.kill().expect("SIGKILL compact child");
     let status = child.wait().expect("wait compact child");
-    assert!(!status.success(), "attempt {attempt}: compact child must have been terminated by SIGKILL");
-    let committed_round = last_round.expect("child must complete at least one compaction round before SIGKILL");
+    reader_handle.join().expect("join stdout reader");
+    assert_eq!(status.signal(), Some(9), "attempt {attempt}: compact child must have been terminated by SIGKILL (9), got {status:?}");
+    let committed_round = last_committed.load(Ordering::Acquire);
+    assert_ne!(committed_round, usize::MAX, "attempt {attempt}: child must complete at least one compaction round before SIGKILL");
     assert!(committed_round >= target_round);
+
+    // Inspect orphan temp files left by SIGKILL without deleting them before recovery.
+    let pre_recovery_temps = collect_wal_temp_files(&attempt_dir, "compact.wal", &format!("compact attempt {attempt} post-kill"));
 
     let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen compacted WAL after SIGKILL"));
     let kv = KvStore::new().with_backend(wal).expect("replay compacted WAL after SIGKILL must succeed");
-    for slot in 0..24usize {
+    for slot in 0..WAL_SIGKILL_COMPACT_SLOTS {
       let key = format!("slot_{slot:02}");
       let val = kv.get("app", &key).unwrap_or_else(|| panic!("attempt {attempt}: slot {key} missing after compaction SIGKILL"));
       let text = std::str::from_utf8(&val).unwrap_or_else(|e| panic!("attempt {attempt}: corrupt UTF-8 for {key}: {e}"));
       let round_str = text.strip_prefix("round-").and_then(|s| s.get(..4)).unwrap_or_else(|| panic!("attempt {attempt}: malformed value for {key}: {text:?}"));
       let seen_round: usize = round_str.parse().unwrap_or_else(|e| panic!("attempt {attempt}: bad round number in {key}: {e}"));
       assert!(seen_round >= committed_round, "attempt {attempt}: {key} regressed to round {seen_round} < committed {committed_round}");
-      let expected = format!("round-{seen_round:04}-slot-{slot:02}-{}", "v".repeat(512));
+      let expected = format!("round-{seen_round:04}-slot-{slot:02}-{pad}");
       assert_eq!(text, expected, "attempt {attempt}: torn value for {key}");
     }
 
     kv.set("app".to_owned(), "after_compact_kill".to_owned(), b"ok".to_vec(), None).expect("write after compact SIGKILL");
     kv.compact().expect("compact after compact SIGKILL");
     drop(kv);
+
+    let post_recovery_temps = collect_wal_temp_files(&attempt_dir, "compact.wal", &format!("compact attempt {attempt} post-recovery"));
+    let new_temps: Vec<_> = post_recovery_temps.difference(&pre_recovery_temps).collect();
+    assert!(new_temps.is_empty(), "attempt {attempt}: post-recovery compaction leaked new temp files: {new_temps:?}");
+
     let kv2 = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen 2"))).expect("replay 2");
     assert_eq!(kv2.get("app", "after_compact_kill").as_deref(), Some(&b"ok"[..]));
   }
+
+  assert!(observed_in_flight_compaction_tmp > 0, "expected to observe at least one active compaction temp file before SIGKILL");
 }
 
 struct SplitMix64(u64);
