@@ -138,7 +138,7 @@ mod native_helpers {
       Self { fs_watcher, _tpl_watcher, events }
     }
     pub fn emit(&self, event_url: &str, kind: cordis_fs::WatchEventKind) {
-      self.fs_watcher.emit_event(cordis_fs::WatchEvent { kind, url: url::Url::parse(event_url).unwrap() });
+      self.fs_watcher.emit_event(cordis_fs::WatchEvent { kind, url: url::Url::parse(event_url).unwrap(), from_url: None });
     }
     pub fn take_events(&self) -> Vec<cordis_template::TemplateWatchInvalidation> {
       std::mem::take(&mut *self.events.lock().unwrap())

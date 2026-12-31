@@ -696,7 +696,7 @@ mod native {
       let _overflow_tpl = TemplateWatcher::attach(Arc::clone(&overflow_watcher), Arc::clone(&sym_cache), None);
       for event_url in [link_url, url::Url::from_directory_path(&canonical_root).unwrap()] {
         seed_sym(&mut sym_cache.write().unwrap());
-        overflow_watcher.emit_event(WatchEvent { url: event_url, kind: WatchEventKind::Any });
+        overflow_watcher.emit_event(WatchEvent { url: event_url, kind: WatchEventKind::Any, from_url: None });
         assert!(sym_evicted() && sym_cache.read().unwrap().get_by_path(&unrelated_file).is_some());
       }
     }
@@ -842,7 +842,7 @@ mod native {
       let (scache, watcher) = (Arc::new(RwLock::new(TemplateCache::new())), Arc::new(Watcher::new(link_url.clone(), WatchOptions::default())));
       let _tw = TemplateWatcher::attach(Arc::clone(&watcher), Arc::clone(&scache), None);
       scache.write().unwrap().compile_and_insert(link.join("a.cordis"), "<p>a</p>").unwrap();
-      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(canon_a.join("a.cordis")).unwrap(), kind: WatchEventKind::Modify });
+      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(canon_a.join("a.cordis")).unwrap(), kind: WatchEventKind::Modify, from_url: None });
       assert!(scache.read().unwrap().get_by_path(link.join("a.cordis")).is_none());
       std::fs::remove_file(&link).unwrap();
       symlink(&target_b, &link).unwrap();
@@ -851,11 +851,11 @@ mod native {
         g.compile_and_insert(link.join("b.cordis"), "<p>b</p>").unwrap();
         g.compile_and_insert(canon_b.join("b.cordis"), "<p>b2</p>").unwrap();
       }
-      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(canon_b.join("b.cordis")).unwrap(), kind: WatchEventKind::Modify });
+      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(canon_b.join("b.cordis")).unwrap(), kind: WatchEventKind::Modify, from_url: None });
       assert!(scache.read().unwrap().get_by_path(link.join("b.cordis")).is_none() && scache.read().unwrap().get_by_path(canon_b.join("b.cordis")).is_none());
       std::fs::remove_file(&link).unwrap();
       scache.write().unwrap().compile_and_insert(link.join("c.cordis"), "<p>c</p>").unwrap();
-      watcher.emit_event(WatchEvent { url: link_url, kind: WatchEventKind::RemoveDir });
+      watcher.emit_event(WatchEvent { url: link_url, kind: WatchEventKind::RemoveDir, from_url: None });
       assert!(scache.read().unwrap().get_by_path(link.join("c.cordis")).is_none());
     }
   }
@@ -891,23 +891,23 @@ mod native {
     symlink(&target_a, &normal_root).unwrap();
     cache.write().unwrap().compile_and_insert(normal_root.join("a.cordis"), "<p>a</p>").unwrap();
     for kind in [WatchEventKind::Create, WatchEventKind::Modify, WatchEventKind::Remove] {
-      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(other_dir.join("notes.txt")).unwrap(), kind });
-      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(target_a.join("notes.txt")).unwrap(), kind });
-      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(other_dir.join("other.cordis")).unwrap(), kind });
-      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(target_a.join("a.cordis")).unwrap(), kind });
+      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(other_dir.join("notes.txt")).unwrap(), kind, from_url: None });
+      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(target_a.join("notes.txt")).unwrap(), kind, from_url: None });
+      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(other_dir.join("other.cordis")).unwrap(), kind, from_url: None });
+      watcher.emit_event(WatchEvent { url: url::Url::from_file_path(target_a.join("a.cordis")).unwrap(), kind, from_url: None });
     }
     assert!(events.lock().unwrap().is_empty(), "out-of-root events on normal root must not trigger canonicalize refresh");
     assert!(cache.read().unwrap().get_by_path(normal_root.join("a.cordis")).is_some());
 
     // A root event (`path == raw_root`) must refresh `canon_root` and detect the symlink replacement.
-    watcher.emit_event(WatchEvent { url: normal_url, kind: WatchEventKind::CreateDir });
+    watcher.emit_event(WatchEvent { url: normal_url, kind: WatchEventKind::CreateDir, from_url: None });
     events.lock().unwrap().clear();
     {
       let mut g = cache.write().unwrap();
       g.compile_and_insert(normal_root.join("b.cordis"), "<p>b</p>").unwrap();
       g.compile_and_insert(target_a.join("b.cordis"), "<p>b2</p>").unwrap();
     }
-    watcher.emit_event(WatchEvent { url: url::Url::from_file_path(target_a.join("b.cordis")).unwrap(), kind: WatchEventKind::Modify });
+    watcher.emit_event(WatchEvent { url: url::Url::from_file_path(target_a.join("b.cordis")).unwrap(), kind: WatchEventKind::Modify, from_url: None });
     assert_eq!(events.lock().unwrap().len(), 1);
     assert!(cache.read().unwrap().get_by_path(normal_root.join("b.cordis")).is_none() && cache.read().unwrap().get_by_path(target_a.join("b.cordis")).is_none());
 
@@ -920,10 +920,10 @@ mod native {
     std::fs::remove_dir(&normal_root2).unwrap();
     symlink(&target_b, &normal_root2).unwrap();
     cache2.write().unwrap().compile_and_insert(normal_root2.join("c.cordis"), "<p>c</p>").unwrap();
-    watcher2.emit_event(WatchEvent { url: url::Url::from_file_path(target_b.join("c.cordis")).unwrap(), kind: WatchEventKind::Modify });
+    watcher2.emit_event(WatchEvent { url: url::Url::from_file_path(target_b.join("c.cordis")).unwrap(), kind: WatchEventKind::Modify, from_url: None });
     assert!(cache2.read().unwrap().get_by_path(normal_root2.join("c.cordis")).is_some());
-    watcher2.emit_event(WatchEvent { url: base_url, kind: WatchEventKind::Any });
-    watcher2.emit_event(WatchEvent { url: url::Url::from_file_path(target_b.join("c.cordis")).unwrap(), kind: WatchEventKind::Modify });
+    watcher2.emit_event(WatchEvent { url: base_url, kind: WatchEventKind::Any, from_url: None });
+    watcher2.emit_event(WatchEvent { url: url::Url::from_file_path(target_b.join("c.cordis")).unwrap(), kind: WatchEventKind::Modify, from_url: None });
     assert!(cache2.read().unwrap().get_by_path(normal_root2.join("c.cordis")).is_none());
   }
 
@@ -3557,10 +3557,10 @@ fn directory_hmr_invalidates_overflowed_parents() {
   let filler_id = cache.write().unwrap().compile_and_insert("/app/filler.cordis", &filler_src).unwrap().id;
 
   // Unrelated directory event must NOT fire invalidation for /app/page.cordis.
-  watcher.emit_event(WatchEvent { url: url::Url::parse("file:///app/unrelated").unwrap(), kind: WatchEventKind::CreateDir });
+  watcher.emit_event(WatchEvent { url: url::Url::parse("file:///app/unrelated").unwrap(), kind: WatchEventKind::CreateDir, from_url: None });
   assert!(events.lock().unwrap().is_empty(), "unrelated directory event must not invalidate overflowed parent");
 
-  watcher.emit_event(WatchEvent { url: url::Url::parse("file:///app/sub").unwrap(), kind: WatchEventKind::CreateDir });
+  watcher.emit_event(WatchEvent { url: url::Url::parse("file:///app/sub").unwrap(), kind: WatchEventKind::CreateDir, from_url: None });
   {
     let log = events.lock().unwrap();
     assert_eq!(log.len(), 1, "CreateDir on /app/sub must trigger invalidation for overflowed parent");
@@ -3570,11 +3570,38 @@ fn directory_hmr_invalidates_overflowed_parents() {
   events.lock().unwrap().clear();
 
   // 2. RemoveDir on /app/sub also invalidates overflowed parent via single-lock RemoveDir path.
-  watcher.emit_event(WatchEvent { url: url::Url::parse("file:///app/sub").unwrap(), kind: WatchEventKind::RemoveDir });
+  watcher.emit_event(WatchEvent { url: url::Url::parse("file:///app/sub").unwrap(), kind: WatchEventKind::RemoveDir, from_url: None });
   {
     let log = events.lock().unwrap();
     assert_eq!(log.len(), 1, "RemoveDir on /app/sub must trigger invalidation for overflowed parent");
     assert!(log[0].invalidated.contains(&page_id), "overflowed parent must be invalidated by RemoveDir: {:?}", log[0].invalidated);
+  }
+  events.lock().unwrap().clear();
+
+  // 3. Rename and RenameDir evict both source and destination entries.
+  let a_id = cache.write().unwrap().compile_and_insert("/app/a.cordis", "<p>a</p>").unwrap().id;
+  let b_id = cache.write().unwrap().compile_and_insert("/app/b.cordis", "<p>b</p>").unwrap().id;
+  watcher.emit_event(WatchEvent { url: url::Url::parse("file:///app/b.cordis").unwrap(), kind: WatchEventKind::Rename, from_url: Some(url::Url::parse("file:///app/a.cordis").unwrap()) });
+  {
+    let g = cache.read().unwrap();
+    assert!(g.get_by_path("/app/a.cordis").is_none() && g.get_by_path("/app/b.cordis").is_none());
+    let log = events.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].kind, WatchEventKind::Rename);
+    assert!(log[0].invalidated.contains(&a_id) && log[0].invalidated.contains(&b_id));
+  }
+  events.lock().unwrap().clear();
+
+  let d1_id = cache.write().unwrap().compile_and_insert("/app/dir1/x.cordis", "<p>x</p>").unwrap().id;
+  let d2_id = cache.write().unwrap().compile_and_insert("/app/dir2/y.cordis", "<p>y</p>").unwrap().id;
+  watcher.emit_event(WatchEvent { url: url::Url::parse("file:///app/dir2/").unwrap(), kind: WatchEventKind::RenameDir, from_url: Some(url::Url::parse("file:///app/dir1/").unwrap()) });
+  {
+    let g = cache.read().unwrap();
+    assert!(g.get_by_path("/app/dir1/x.cordis").is_none() && g.get_by_path("/app/dir2/y.cordis").is_none());
+    let log = events.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].kind, WatchEventKind::RenameDir);
+    assert!(log[0].invalidated.contains(&d1_id) && log[0].invalidated.contains(&d2_id));
   }
 }
 

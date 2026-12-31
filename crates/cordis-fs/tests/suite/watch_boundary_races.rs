@@ -193,6 +193,14 @@ async fn interleaved_multi_cookie_renames_preserve_watch_maps_and_event_delivery
         .unwrap_or_else(|_| panic!("round {r}: timed out waiting for rename events (a_rm={a_rm}, a_mk={a_mk}, b_rm={b_rm}, b_mk={b_mk})"))
         .expect("watcher closed");
       let u = ev.url.as_str();
+      if ev.kind == WatchEventKind::RenameDir && u.ends_with(&a_mk_sfx) && ev.from_url.as_ref().is_some_and(|f| f.as_str().ends_with(&a_rm_sfx)) {
+        a_rm = true;
+        a_mk = true;
+      }
+      if ev.kind == WatchEventKind::RenameDir && u.ends_with(&b_mk_sfx) && ev.from_url.as_ref().is_some_and(|f| f.as_str().ends_with(&b_rm_sfx)) {
+        b_rm = true;
+        b_mk = true;
+      }
       if ev.kind == WatchEventKind::RemoveDir && u.ends_with(&a_rm_sfx) {
         a_rm = true;
       }
@@ -450,6 +458,10 @@ async fn linux_interleaved_directory_renames_pair_all_cookies_without_duplicate_
       break;
     }
     for i in 0..4usize {
+      if ev.kind == WatchEventKind::RenameDir && u.ends_with(&format!("/root/d{i}_renamed/")) && ev.from_url.as_ref().is_some_and(|f| f.as_str().ends_with(&format!("/root/d{i}/"))) {
+        create_counts[i] += 1;
+        remove_seen[i] = true;
+      }
       if ev.kind == WatchEventKind::CreateDir && u.ends_with(&format!("/root/d{i}_renamed/")) {
         create_counts[i] += 1;
       }

@@ -272,6 +272,12 @@ fn watcher_kind_classification_and_merging() {
     (WatchEventKind::Create, WatchEventKind::Modify, WatchEventKind::Create),
     (WatchEventKind::Create, WatchEventKind::Remove, WatchEventKind::Remove),
     (WatchEventKind::Any, WatchEventKind::Modify, WatchEventKind::Modify),
+    (WatchEventKind::Rename, WatchEventKind::Modify, WatchEventKind::Rename),
+    (WatchEventKind::Rename, WatchEventKind::Remove, WatchEventKind::Remove),
+    (WatchEventKind::RenameDir, WatchEventKind::Any, WatchEventKind::RenameDir),
+    (WatchEventKind::RenameDir, WatchEventKind::RemoveDir, WatchEventKind::RemoveDir),
+    (WatchEventKind::Modify, WatchEventKind::Rename, WatchEventKind::Rename),
+    (WatchEventKind::CreateDir, WatchEventKind::RenameDir, WatchEventKind::RenameDir),
   ] {
     assert_eq!(merge_event_kind(a, b), exp);
   }
@@ -309,7 +315,20 @@ async fn local_watcher_directory_tracking_and_file_rename_classification() {
   wh.expect(WatchEventKind::Remove, "/seeded_dir").await;
 
   std::fs::rename(dir.join("src_file.txt"), dir.join("dst_file.txt")).unwrap();
-  wh.expect(WatchEventKind::Remove, "/src_file.txt").await;
+  assert!(
+    next_matching_event(
+      &mut wh.rx,
+      Duration::from_secs(3),
+      |_| {},
+      |e| {
+        (e.kind == WatchEventKind::Rename && e.url.as_str().ends_with("/dst_file.txt") && e.from_url.as_ref().is_some_and(|u| u.as_str().ends_with("/src_file.txt")))
+          || (e.kind == WatchEventKind::Remove && e.url.as_str().ends_with("/src_file.txt"))
+      },
+    )
+    .await
+    .is_some(),
+    "expected Rename(/src_file.txt -> /dst_file.txt) or Remove(/src_file.txt)"
+  );
   wh.dispose();
 }
 
@@ -1376,7 +1395,7 @@ async fn local_watcher_reparents_and_prunes_descendant_dirs_on_rename_and_remove
   let mut wh = WatchHarness::start(&confined_local_fs(&dir.url(""), FsPermissionSet::ALL), &dir.url(""), W10).await;
 
   std::fs::rename(dir.join("a"), dir.join("b")).unwrap();
-  wh.expect(WatchEventKind::CreateDir, "/b/").await;
+  wh.expect_dir_rename("/a/", "/b/").await;
   for rel in ["b/sub/deep", "b/sub"] {
     std::fs::remove_dir(dir.join(rel)).unwrap();
     let ev = next_matching_event(&mut wh.rx, Duration::from_secs(3), |_| {}, |e| e.url.as_str().contains(&format!("/{rel}"))).await;
@@ -4376,7 +4395,7 @@ fn is_temporary_file_handles_24_byte_utf8_boundaries_and_watcher_emit_event() {
 
   for name in [span_8, span_20, ".CoRdIs-0123aBcDeF89.TmP"] {
     let url = Url::parse(&format!("file:///tmp/watch/{name}")).unwrap();
-    watcher.emit_event(WatchEvent { url, kind: WatchEventKind::Create });
+    watcher.emit_event(WatchEvent { url, kind: WatchEventKind::Create, from_url: None });
   }
   let recorded = seen.lock().expect("lock");
   assert_eq!(recorded.len(), 2);

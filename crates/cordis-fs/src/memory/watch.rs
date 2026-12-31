@@ -140,7 +140,7 @@ impl WatchHub {
               match sub.weak.upgrade().filter(|w| !w.is_closed()) {
                 None => dead.push(sub.id),
                 Some(w) if rel.is_empty() || sub.filter.as_ref().is_none_or(|f| f.matches(rel, kind.is_dir())) => {
-                  notes.push((w, WatchEvent { url: url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, key, *is_dir)).clone(), kind: *kind }));
+                  notes.push((w, WatchEvent { url: url_cache.get_or_insert_with(|| key_to_url_from_base(base_url, key, *is_dir)).clone(), kind: *kind, from_url: None }));
                 }
                 Some(_) => {}
               }

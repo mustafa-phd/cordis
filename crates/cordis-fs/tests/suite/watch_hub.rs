@@ -1135,7 +1135,7 @@ async fn linux_pending_watch_slices_rewatch_renamed_subtrees_and_shutdown_cleanl
 
   // 2. Rename the subtree internally (MOVED_FROM + MOVED_TO) and verify re-watching at destination.
   std::fs::rename(dir.join("root/moved_in"), dir.join("root/renamed_dst")).unwrap();
-  wh.expect(WatchEventKind::CreateDir, "/root/renamed_dst/").await;
+  wh.expect_dir_rename("/root/moved_in/", "/root/renamed_dst/").await;
   crate::common::wait_until("renamed_dst subtree watched", || async { count_inotify_watches() >= base_wd + 37 }).await;
   dir.write_file("root/renamed_dst/a0/b0/after_rename.txt", "ok");
   wh.expect(WatchEventKind::Create, "/root/renamed_dst/a0/b0/after_rename.txt").await;
@@ -1150,4 +1150,133 @@ async fn linux_pending_watch_slices_rewatch_renamed_subtrees_and_shutdown_cleanl
 
   wait_for_watcher_threads(0).await;
   assert_eq!(count_inotify_watches(), initial_wd, "hub shutdown with pending watch slices leaked inotify watches");
+}
+
+#[tokio::test]
+async fn paired_rename_events_cover_files_dirs_cross_root_temp_saves_and_policy_confinement() {
+  use cordis_fs::{FsIntercept, FsPermissionSet, FsPolicy, WatchEvent};
+
+  let _test_guard = watch_hub_lock().write().await;
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+
+  let dir = TempDir::new_canonical("fs-paired-rename");
+  let outside = TempDir::new_canonical("fs-paired-rename-outside");
+  dir.write_file("a.txt", "hello");
+  dir.create_dir("sub_a");
+  dir.write_file("sub_a/child.txt", "nested");
+  dir.write_file("moving_out.txt", "bye");
+  dir.create_dir("dir_out");
+  outside.write_file("moving_in.txt", "hi");
+  outside.create_dir("dir_in");
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let root_url = dir_url(&dir, "");
+  let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+  let changes = Arc::new(std::sync::Mutex::new(Vec::<url::Url>::new()));
+  let changes_cb = Arc::clone(&changes);
+  let _unsub_change = wh.watcher.on_change(move |u| changes_cb.lock().unwrap().push(u));
+
+  // 1. Atomic file rename within watched root emits paired Rename with from_url and fires ChangeListener.
+  std::fs::rename(dir.join("a.txt"), dir.join("b.txt")).unwrap();
+  let ev = crate::common::next_matching_event(
+    &mut wh.rx,
+    Duration::from_secs(5),
+    |e| {
+      #[cfg(target_os = "linux")]
+      assert!(!(e.kind == WatchEventKind::Remove && e.url.as_str().ends_with("/a.txt")), "paired rename must not emit stray Remove for src: {e:?}");
+    },
+    |e| e.kind == WatchEventKind::Rename && e.url.as_str().ends_with("/b.txt"),
+  )
+  .await
+  .expect("expected paired WatchEventKind::Rename for a.txt -> b.txt");
+  assert!(ev.is_file() && !ev.is_dir());
+  assert!(ev.from_url.as_ref().is_some_and(|u| u.as_str().ends_with("/a.txt")), "expected from_url ending with /a.txt, got {ev:?}");
+  assert!(changes.lock().unwrap().iter().any(|u| u.as_str().ends_with("/b.txt")), "expected ChangeListener to fire for file rename");
+
+  // 2. Directory rename within watched root emits paired RenameDir with from_url and does NOT fire ChangeListener.
+  changes.lock().unwrap().clear();
+  std::fs::rename(dir.join("sub_a"), dir.join("sub_b")).unwrap();
+  let dir_ev = crate::common::next_matching_event(
+    &mut wh.rx,
+    Duration::from_secs(5),
+    |e| {
+      #[cfg(target_os = "linux")]
+      assert!(!(e.kind == WatchEventKind::RemoveDir && e.url.as_str().ends_with("/sub_a/")), "paired dir rename must not emit stray RemoveDir for src: {e:?}");
+    },
+    |e| e.kind == WatchEventKind::RenameDir && e.url.as_str().ends_with("/sub_b/"),
+  )
+  .await
+  .expect("expected paired WatchEventKind::RenameDir for sub_a -> sub_b");
+  assert!(dir_ev.is_dir() && !dir_ev.is_file());
+  assert!(dir_ev.from_url.as_ref().is_some_and(|u| u.as_str().ends_with("/sub_a/")), "expected from_url ending with /sub_a/, got {dir_ev:?}");
+  assert!(changes.lock().unwrap().is_empty(), "RenameDir must not fire ChangeListener: {:?}", *changes.lock().unwrap());
+
+  // 3. Cross-root moves fall back to Remove/RemoveDir (out) and Modify/CreateDir with from_url: None (in).
+  std::fs::rename(dir.join("moving_out.txt"), outside.join("moved_out.txt")).unwrap();
+  let out_ev = wh.expect(WatchEventKind::Remove, "/moving_out.txt").await;
+  assert_eq!(out_ev.from_url, None);
+
+  std::fs::rename(dir.join("dir_out"), outside.join("dir_out_moved")).unwrap();
+  let dir_out_ev = wh.expect(WatchEventKind::RemoveDir, "/dir_out/").await;
+  assert_eq!(dir_out_ev.from_url, None);
+
+  std::fs::rename(outside.join("moving_in.txt"), dir.join("moving_in.txt")).unwrap();
+  let in_ev = wh.expect(WatchEventKind::Modify, "/moving_in.txt").await;
+  assert_eq!(in_ev.from_url, None);
+
+  std::fs::rename(outside.join("dir_in"), dir.join("dir_in")).unwrap();
+  let dir_in_ev = wh.expect(WatchEventKind::CreateDir, "/dir_in/").await;
+  assert_eq!(dir_in_ev.from_url, None);
+
+  // 4. Temporary-file atomic save (.cordis-<hex>.tmp -> saved.txt) falls back to Modify with from_url: None.
+  dir.write_file(".cordis-0123456789ab.tmp", "draft");
+  std::fs::rename(dir.join(".cordis-0123456789ab.tmp"), dir.join("saved.txt")).unwrap();
+  let save_ev = wh.expect(WatchEventKind::Modify, "/saved.txt").await;
+  assert_eq!(save_ev.from_url, None, "temp-file atomic save must not leak temp source in from_url");
+
+  wh.dispose();
+
+  // 5. Policy confinement on from_url in Watcher::emit_event and local watcher fallback.
+  let pol_dir = TempDir::new_canonical("fs-paired-rename-policy");
+  pol_dir.create_dir("allowed");
+  pol_dir.create_dir("secret");
+  pol_dir.write_file("secret/private.txt", "secret");
+  let allowed_url = dir_url(&pol_dir, "allowed/");
+  let secret_url = dir_url(&pol_dir, "secret/private.txt");
+  let target_url = dir_url(&pol_dir, "allowed/public.txt");
+
+  let policy = Arc::new(FsPolicy::compile(FsIntercept::allow(allowed_url.as_str(), FsPermissionSet::WATCH)).unwrap());
+  let w = Arc::new(Watcher::new(allowed_url.clone(), WatchOptions::default()).with_policy(Some(policy)));
+  let seen = Arc::new(std::sync::Mutex::new(Vec::<WatchEvent>::new()));
+  let seen_cb = Arc::clone(&seen);
+  let _unsub = w.on_event(move |ev| seen_cb.lock().unwrap().push(ev));
+
+  // Direct emit_event with unauthorized from_url must be dropped by Watcher::emit_event.
+  w.emit_event(WatchEvent { url: target_url.clone(), kind: WatchEventKind::Rename, from_url: Some(secret_url) });
+  assert!(seen.lock().unwrap().is_empty(), "Watcher::emit_event must drop Rename with unauthorized from_url");
+
+  // Direct emit_event with authorized from_url must be delivered.
+  let allowed_from = dir_url(&pol_dir, "allowed/old.txt");
+  w.emit_event(WatchEvent { url: target_url.clone(), kind: WatchEventKind::Rename, from_url: Some(allowed_from.clone()) });
+  {
+    let rec = seen.lock().unwrap();
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].kind, WatchEventKind::Rename);
+    assert_eq!(rec[0].from_url.as_ref(), Some(&allowed_from));
+    assert_eq!(rec[0].url, target_url);
+  }
+  w.dispose();
+
+  // Confined local watcher: moving from outside allowed dir into allowed dir emits Modify with from_url: None.
+  let conf_fs = fs.with_intercept(FsIntercept::allow(allowed_url.as_str(), FsPermissionSet::WATCH)).unwrap();
+  let mut conf_wh = WatchHarness::start_exclusive(&conf_fs, &allowed_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+  std::fs::rename(pol_dir.join("secret/private.txt"), pol_dir.join("allowed/imported.txt")).unwrap();
+  let imp_ev = conf_wh.expect(WatchEventKind::Modify, "/allowed/imported.txt").await;
+  assert_eq!(imp_ev.from_url, None, "confined watcher must not leak out-of-policy from_url");
+  conf_wh.dispose();
+
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
 }

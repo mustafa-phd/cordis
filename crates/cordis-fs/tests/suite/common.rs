@@ -140,12 +140,16 @@ impl WatchHarness {
   }
 
   pub(crate) async fn expect_dir_rename(&mut self, from_suffix: &str, to_suffix: &str) {
-    let (mut saw_rm, mut saw_mk) = (false, false);
+    let (mut saw_rm, mut saw_mk, mut saw_paired) = (false, false, false);
     let _ = next_matching_event(
       &mut self.rx,
       Duration::from_secs(3),
       |_| {},
       |e| {
+        if e.kind == WatchEventKind::RenameDir && e.url.as_str().ends_with(to_suffix) && e.from_url.as_ref().is_some_and(|u| u.as_str().ends_with(from_suffix)) {
+          saw_paired = true;
+          return true;
+        }
         if e.kind == WatchEventKind::RemoveDir && e.url.as_str().ends_with(from_suffix) {
           saw_rm = true;
         }
@@ -156,7 +160,7 @@ impl WatchHarness {
       },
     )
     .await;
-    assert!(saw_rm && saw_mk, "expected RemoveDir({from_suffix})={saw_rm} & CreateDir({to_suffix})={saw_mk}");
+    assert!(saw_paired || (saw_rm && saw_mk), "expected RenameDir({from_suffix} -> {to_suffix})={saw_paired} or RemoveDir({from_suffix})={saw_rm} & CreateDir({to_suffix})={saw_mk}");
   }
 
   pub(crate) fn dispose(self) {

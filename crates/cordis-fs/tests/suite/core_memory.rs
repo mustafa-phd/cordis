@@ -239,7 +239,7 @@ async fn watcher_lifecycle_hooks_and_overflow() {
   w.emit_ready();
   assert!(w.is_ready() && ready_hits.load(Ordering::SeqCst) == 1);
   for i in 0..4 {
-    w.emit_event(WatchEvent { url: Url::parse(&format!("memory:///w/f{i}.txt")).unwrap(), kind: WatchEventKind::Create });
+    w.emit_event(WatchEvent { url: Url::parse(&format!("memory:///w/f{i}.txt")).unwrap(), kind: WatchEventKind::Create, from_url: None });
   }
   assert_eq!(change_hits.load(Ordering::SeqCst), 4);
   for i in 0..4 {
@@ -247,7 +247,7 @@ async fn watcher_lifecycle_hooks_and_overflow() {
   }
   w.dispose();
   assert!(w.is_closed());
-  w.emit_event(WatchEvent { url: Url::parse("memory:///w/after.txt").unwrap(), kind: WatchEventKind::Create });
+  w.emit_event(WatchEvent { url: Url::parse("memory:///w/after.txt").unwrap(), kind: WatchEventKind::Create, from_url: None });
   assert_eq!(rx.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Disconnected);
 }
 
