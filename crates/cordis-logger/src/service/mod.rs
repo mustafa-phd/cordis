@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 
 pub use logger::Logger;
 
-use dispatch::{CACHE_EPOCH_MASK, DispatchSnapshot, RingBuffer, alloc_message, classify_levels, compute_gate, level_allows, recycle_message};
+use dispatch::{CACHE_EPOCH_MASK, DispatchSnapshot, OK_SHARDS, RingBuffer, alloc_message, classify_levels, compute_gate, level_allows, recycle_message};
 #[cfg(not(target_arch = "wasm32"))]
-use dispatch::{LOCAL, OK_SHARDS, SEQ_BATCH};
+use dispatch::{LOCAL, LOCAL_SHARD, SEQ_BATCH};
 
 use crate::level::{LogLevelFilter, LoggerLevel, LoggerType};
 use crate::message::{Bindings, LogValue, Message};
@@ -84,7 +84,7 @@ struct ServiceInner {
   gate: CachePadded<(AtomicU8, AtomicU64)>,
   snapshot: CachePadded<ArcSwap<DispatchSnapshot>>,
   seq: CachePadded<AtomicU64>,
-  sampled_dropped: CachePadded<AtomicU64>,
+  sampled_dropped: [CachePadded<AtomicU64>; OK_SHARDS],
   #[cfg(not(target_arch = "wasm32"))]
   native: (CachePadded<AtomicU64>, u64),
   reg: Mutex<RegistryMeta>,
@@ -133,7 +133,7 @@ impl LoggerService {
         gate: CachePadded((AtomicU8::new(max_p1), AtomicU64::new(gate))),
         snapshot: CachePadded(ArcSwap::new(snap)),
         seq: CachePadded(AtomicU64::new(0)),
-        sampled_dropped: CachePadded(AtomicU64::new(0)),
+        sampled_dropped: std::array::from_fn(|_| CachePadded(AtomicU64::new(0))),
         #[cfg(not(target_arch = "wasm32"))]
         native: (CachePadded(AtomicU64::new(0)), service_id),
         reg: Mutex::new((1, Some(1))),
@@ -154,11 +154,30 @@ impl LoggerService {
     }
   }
 
+  #[inline(always)]
+  fn local_shard_idx() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+      LOCAL_SHARD.with(|s| match s.get() {
+        usize::MAX => {
+          let i = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (OK_SHARDS - 1);
+          s.set(i);
+          i
+        }
+        i => i,
+      })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      0
+    }
+  }
+
   fn acquire_local(&self, is_report: bool) -> (u64, Option<Arc<Message>>, usize) {
     let next_one = || self.inner.seq.0.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(not(target_arch = "wasm32"))]
     if let Ok(res) = LOCAL.try_with(|l| {
-      static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
       let (svc_id, err_ep) = (self.inner.native.1, self.inner.native.0.0.load(Ordering::Relaxed));
       let sn = if is_report {
         next_one()
@@ -174,15 +193,7 @@ impl LoggerService {
         l.seq.set((svc_id, err_ep, base + 1, base + SEQ_BATCH));
         base
       };
-      let idx = match l.shard.get() {
-        usize::MAX => {
-          let i = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (OK_SHARDS - 1);
-          l.shard.set(i);
-          i
-        }
-        i => i,
-      };
-      (sn, l.msg.take(), idx)
+      (sn, l.msg.take(), Self::local_shard_idx())
     }) {
       return res;
     }
@@ -384,7 +395,7 @@ impl LoggerService {
     self.inner.snapshot.0.load().sampler.as_ref().map(|s| s.policy())
   }
   pub fn sampled_dropped_count(&self) -> u64 {
-    self.inner.sampled_dropped.0.load(Ordering::Relaxed)
+    self.inner.sampled_dropped.iter().fold(0u64, |acc, s| acc.wrapping_add(s.0.load(Ordering::Relaxed)))
   }
 
   fn make_logger(&self, mut name: String, level: Option<u8>) -> Logger {
@@ -417,7 +428,7 @@ impl LoggerService {
     {
       let now = self.now_ms();
       if !sampler.allow_at(level, name, args.first(), now) {
-        self.inner.sampled_dropped.0.fetch_add(1, Ordering::Relaxed);
+        self.inner.sampled_dropped[Self::local_shard_idx()].0.fetch_add(1, Ordering::Relaxed);
         return;
       }
       now

@@ -8,10 +8,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::{
-  Arc, OnceLock,
-  atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, OnceLock, atomic::AtomicU64};
 use std::task::{Context, Poll};
 
 pub use context::{SpanContext, TRACE_FLAG_SAMPLED};
@@ -21,7 +18,7 @@ pub use lifecycle::SpanEvents;
 pub use tracestate::{MAX_TRACESTATE_BYTES, MAX_TRACESTATE_ENTRIES, TraceState, TraceStateIter};
 
 use fields::build_span_fields;
-use lifecycle::{MonotonicTime, SpanLifecycle, drop_span_lifecycle, enter_span_lifecycle};
+use lifecycle::{LifecycleGuard, MonotonicTime, SpanLifecycle, enter_span_lifecycle};
 
 use crate::message::{LogValue, MAX_LOG_BINDINGS, MAX_LOG_KEY_BYTES, MAX_LOG_VALUE_DEPTH};
 use crate::service::Logger;
@@ -62,9 +59,7 @@ pub struct SpanGuard {
   prev_meta: Option<Arc<SpanMeta>>,
   prev_state: u8,
   cur_state: u8,
-  lifecycle: Option<Arc<SpanLifecycle>>,
-  exit_meta: Option<Arc<SpanMeta>>,
-  entered_at: Option<MonotonicTime>,
+  lifecycle: Option<Box<LifecycleGuard>>,
   _not_send_sync: PhantomData<Rc<()>>,
 }
 impl Drop for SpanGuard {
@@ -73,7 +68,6 @@ impl Drop for SpanGuard {
     if self.cur_state == 0 {
       return;
     }
-    let elapsed_ns = self.entered_at.map(MonotonicTime::elapsed_ns);
     let _ = CURRENT_SPAN.try_with(|s| {
       if self.prev_state != 0 {
         s.ctx.set(self.prev);
@@ -82,10 +76,6 @@ impl Drop for SpanGuard {
     });
     if ((self.cur_state | self.prev_state) & 2) != 0 {
       let _ = CURRENT_SPAN_META.try_with(|m| m.set(self.prev_meta.take()));
-    }
-    if let Some(lc) = self.lifecycle.take() {
-      let exit_meta = self.exit_meta.take();
-      drop_span_lifecycle(lc, exit_meta.as_deref(), elapsed_ns);
     }
   }
 }
@@ -115,17 +105,7 @@ impl Span {
   }
 
   fn with_current_fields<R>(&self, f: impl FnOnce(&SpanFieldsArc) -> R) -> Option<R> {
-    let meta = self.meta.as_deref()?;
-    if let Some(d) = meta.dynamic.get() {
-      if d.dirty.load(Ordering::Acquire) {
-        let _ = meta.materialize_dynamic(d);
-      }
-      let guard = d.snapshot.load();
-      if let Some(arc) = guard.as_ref() {
-        return Some(f(arc));
-      }
-    }
-    meta.fields.as_ref().map(f)
+    self.meta.as_deref()?.with_fields(|fields| fields.map(f))
   }
 
   pub const fn from_context(context: SpanContext) -> Self {
@@ -296,17 +276,14 @@ impl Span {
   #[inline(always)]
   pub fn enter(&self) -> SpanGuard {
     if !self.context.is_valid() {
-      return SpanGuard { prev: SpanContext::EMPTY, prev_meta: None, prev_state: 0, cur_state: 0, lifecycle: None, exit_meta: None, entered_at: None, _not_send_sync: PhantomData };
+      return SpanGuard { prev: SpanContext::EMPTY, prev_meta: None, prev_state: 0, cur_state: 0, lifecycle: None, _not_send_sync: PhantomData };
     }
     let cur_state = 1 + u8::from(self.meta.is_some());
     let (prev, prev_state) = CURRENT_SPAN.try_with(|s| (s.ctx.replace(self.context), s.state.replace(cur_state))).unwrap_or((SpanContext::EMPTY, 0));
     let prev_meta = if ((cur_state | prev_state) & 2) != 0 { CURRENT_SPAN_META.try_with(|m| m.replace(self.meta.clone())).ok().flatten() } else { None };
-    let mut guard = SpanGuard { prev, prev_meta, prev_state, cur_state, lifecycle: None, exit_meta: None, entered_at: None, _not_send_sync: PhantomData };
+    let mut guard = SpanGuard { prev, prev_meta, prev_state, cur_state, lifecycle: None, _not_send_sync: PhantomData };
     if let Some(lc) = &self.lifecycle {
-      let (lifecycle, exit_meta, entered_at) = enter_span_lifecycle(lc, self.meta.as_ref());
-      guard.lifecycle = lifecycle;
-      guard.exit_meta = exit_meta;
-      guard.entered_at = entered_at;
+      guard.lifecycle = enter_span_lifecycle(lc, self.meta.as_ref());
     }
     guard
   }

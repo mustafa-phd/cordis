@@ -28,13 +28,13 @@ pub(super) const GATE_SINGLE_FALLBACK: u64 = 1 << 10;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct LocalPool {
   pub(super) msg: Cell<Option<Arc<Message>>>,
-  pub(super) shard: Cell<usize>,
   pub(super) seq: Cell<(u64, u64, u64, u64)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
-  pub(super) static LOCAL: LocalPool = const { LocalPool { msg: Cell::new(None), shard: Cell::new(usize::MAX), seq: Cell::new((0, 0, 0, 0)) } };
+  pub(super) static LOCAL: LocalPool = const { LocalPool { msg: Cell::new(None), seq: Cell::new((0, 0, 0, 0)) } };
+  pub(super) static LOCAL_SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 #[inline(always)]
@@ -71,8 +71,6 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     Some((ctx, sm)) if ctx.is_valid() => (Some(ctx.trace_id()), Some(ctx.span_id()), ctx.parent_span_id(), ctx.trace_flags(), sm),
     _ => (None, None, None, 0, None),
   };
-  let dynamic_fields = span_meta.and_then(SpanMeta::dynamic_fields);
-  let span_fields = dynamic_fields.as_ref().or_else(|| span_meta.and_then(|m| m.fields.as_ref()));
   let clamped_name = clamp_logger_name(name);
   let resolve_name = || if shared_name.as_ref() == clamped_name { Arc::clone(shared_name) } else { Arc::from(clamped_name) };
   #[cfg(not(target_arch = "wasm32"))]
@@ -87,12 +85,18 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     crate::message::assign_arc(&mut m.span_name, span_meta.and_then(|sm| sm.name.as_ref()));
     crate::message::assign_arc(&mut m.bindings.span_names, span_meta.filter(|sm| !sm.names.is_empty()).map(|sm| &sm.names));
     crate::message::assign_arc(&mut m.tracestate, span_meta.and_then(|sm| sm.tracestate.as_ref()));
-    fill(&mut m.bindings, span_fields);
+    match span_meta {
+      Some(sm) => sm.with_fields(|sf| fill(&mut m.bindings, sf)),
+      None => fill(&mut m.bindings, None),
+    }
     return pooled;
   }
   let _ = pooled;
   let mut bindings = Bindings::default();
-  fill(&mut bindings, span_fields);
+  match span_meta {
+    Some(sm) => sm.with_fields(|sf| fill(&mut bindings, sf)),
+    None => fill(&mut bindings, None),
+  }
   bindings.span_names = span_meta.filter(|sm| !sm.names.is_empty()).map(|sm| Arc::clone(&sm.names));
   Arc::new(Message {
     sn,
@@ -116,7 +120,7 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
 pub(super) fn recycle_message(#[allow(unused_mut)] mut msg: Arc<Message>) {
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(m) = Arc::get_mut(&mut msg) {
-    (m.args, m.trace_id, m.span_id, m.parent_span_id, m.trace_flags, m.span_name, m.tracestate, m.file, m.line) = (Vec::new(), None, None, None, 0, None, None, None, None);
+    (m.args, m.trace_id, m.span_id, m.parent_span_id, m.trace_flags, m.file, m.line) = (Vec::new(), None, None, None, 0, None, None);
     m.bindings.clear_keep_capacity();
     let _ = LOCAL.try_with(|l| l.msg.replace(Some(msg)));
   }

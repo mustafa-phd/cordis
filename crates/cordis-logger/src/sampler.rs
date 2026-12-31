@@ -1,5 +1,5 @@
 use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher as _, Hasher};
+use std::hash::BuildHasher as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,6 @@ use crate::message::LogValue;
 
 const SAMPLER_SETS: usize = 4_096;
 const SAMPLER_WAYS: usize = 2;
-const SAMPLER_SLOTS: usize = SAMPLER_SETS * SAMPLER_WAYS;
 const SAMPLER_SET_MASK: usize = SAMPLER_SETS - 1;
 const _: () = assert!(SAMPLER_SETS.is_power_of_two());
 
@@ -25,6 +24,52 @@ const COUNT_MASK: u32 = (1 << COUNT_BITS) - 1;
 
 const MAX_HASH_DEPTH: usize = 4;
 const MAX_HASH_NODES: usize = 16;
+
+const HASH_P0: u64 = 0xa076_1d64_78bd_642f;
+const HASH_P1: u64 = 0xe703_7ed1_a0b4_28db;
+const HASH_P2: u64 = 0x8ebc_6af0_9c88_c6e3;
+
+#[inline(always)]
+const fn wymix(a: u64, b: u64) -> u64 {
+  let prod = (a as u128).wrapping_mul(b as u128);
+  (prod as u64) ^ ((prod >> 64) as u64)
+}
+
+struct SamplerHasher {
+  acc: u64,
+  k1: u64,
+}
+
+impl SamplerHasher {
+  #[inline(always)]
+  const fn new(k0: u64, k1: u64) -> Self {
+    Self { acc: k0, k1 }
+  }
+
+  #[inline(always)]
+  fn write_u64(&mut self, v: u64) {
+    self.acc = wymix(self.acc ^ v, self.k1);
+  }
+
+  #[inline(always)]
+  fn write_bytes(&mut self, bytes: &[u8]) {
+    self.write_u64(bytes.len() as u64);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+      self.write_u64(u64::from_le_bytes(*chunk));
+    }
+    if !rem.is_empty() {
+      let mut tail = [0u8; 8];
+      tail[..rem.len()].copy_from_slice(rem);
+      self.write_u64(u64::from_le_bytes(tail));
+    }
+  }
+
+  #[inline(always)]
+  const fn finish(self) -> u64 {
+    wymix(self.acc ^ HASH_P1, self.k1 ^ HASH_P2)
+  }
+}
 
 const fn default_min_level() -> u8 {
   LoggerLevel::Info.as_u8()
@@ -105,15 +150,30 @@ impl Slot {
   }
 }
 
+#[repr(align(64))]
+struct Set {
+  slots: [Slot; SAMPLER_WAYS],
+}
+
+impl Set {
+  fn new() -> Self {
+    Self { slots: [Slot::new(), Slot::new()] }
+  }
+}
+
 pub(crate) struct Sampler {
   policy: SamplingPolicy,
-  hasher: RandomState,
-  slots: Box<[Slot]>,
+  k0: u64,
+  k1: u64,
+  sets: Box<[Set]>,
 }
 
 impl Sampler {
   pub(crate) fn new(policy: SamplingPolicy) -> Self {
-    Self { policy, hasher: RandomState::new(), slots: (0..SAMPLER_SLOTS).map(|_| Slot::new()).collect::<Vec<_>>().into_boxed_slice() }
+    let state = RandomState::new();
+    let k0 = state.hash_one(0u64);
+    let k1 = (state.hash_one(1u64) ^ HASH_P0) | 1;
+    Self { policy, k0, k1, sets: (0..SAMPLER_SETS).map(|_| Set::new()).collect::<Vec<_>>().into_boxed_slice() }
   }
 
   #[inline(always)]
@@ -127,9 +187,7 @@ impl Sampler {
       return should_emit(self.policy, 1);
     }
     let (set_idx, tag) = self.hash_key(level, target, first_arg);
-    let base = set_idx * SAMPLER_WAYS;
-    let slot0 = &self.slots[base];
-    let slot1 = &self.slots[base + 1];
+    let [slot0, slot1] = &self.sets[set_idx].slots;
     let window = now_ms / self.policy.tick_ms;
 
     loop {
@@ -139,23 +197,41 @@ impl Sampler {
         continue;
       }
       let w0 = slot0.window.load(Ordering::Relaxed);
-
-      let s1 = slot1.state.load(Ordering::Acquire);
-      if (s1 & UPDATING_BIT) != 0 {
-        std::hint::spin_loop();
-        continue;
-      }
-      let w1 = slot1.window.load(Ordering::Relaxed);
-
       let (t0, g0, c0) = unpack_state(s0);
-      let (t1, g1, c1) = unpack_state(s1);
 
       let matched = if t0 == tag && c0 > 0 {
         Some((slot0, s0, g0, w0, c0))
-      } else if t1 == tag && c1 > 0 {
-        Some((slot1, s1, g1, w1, c1))
       } else {
-        None
+        let s1 = slot1.state.load(Ordering::Acquire);
+        if (s1 & UPDATING_BIT) != 0 {
+          std::hint::spin_loop();
+          continue;
+        }
+        let w1 = slot1.window.load(Ordering::Relaxed);
+        let (t1, g1, c1) = unpack_state(s1);
+        if t1 == tag && c1 > 0 {
+          Some((slot1, s1, g1, w1, c1))
+        } else {
+          let claimable = if t0 == 0 || c0 == 0 || window > w0 {
+            Some((slot0, s0, g0))
+          } else if t1 == 0 || c1 == 0 || window > w1 {
+            Some((slot1, s1, g1))
+          } else {
+            None
+          };
+          if let Some((slot, cur, cur_gen)) = claimable {
+            if slot.state.compare_exchange_weak(cur, cur | UPDATING_BIT, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+              slot.window.store(window, Ordering::Relaxed);
+              slot.state.store(pack_state(tag, cur_gen.wrapping_add(1), 1), Ordering::Release);
+              return should_emit(self.policy, 1);
+            }
+            continue;
+          }
+          if slot0.state.load(Ordering::Acquire) != s0 || slot1.state.load(Ordering::Acquire) != s1 {
+            continue;
+          }
+          return true;
+        }
       };
 
       if let Some((slot, cur, cur_gen, cur_window, cur_count)) = matched {
@@ -185,39 +261,15 @@ impl Sampler {
         }
         continue;
       }
-
-      let claimable = if t0 == 0 || c0 == 0 || window > w0 {
-        Some((slot0, s0, g0))
-      } else if t1 == 0 || c1 == 0 || window > w1 {
-        Some((slot1, s1, g1))
-      } else {
-        None
-      };
-
-      if let Some((slot, cur, cur_gen)) = claimable {
-        if slot.state.compare_exchange_weak(cur, cur | UPDATING_BIT, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-          slot.window.store(window, Ordering::Relaxed);
-          slot.state.store(pack_state(tag, cur_gen.wrapping_add(1), 1), Ordering::Release);
-          return should_emit(self.policy, 1);
-        }
-        continue;
-      }
-
-      if slot0.state.load(Ordering::Acquire) != s0 || slot1.state.load(Ordering::Acquire) != s1 {
-        continue;
-      }
-      return true;
     }
   }
 
   #[inline]
   fn hash_key(&self, level: u8, target: &str, first_arg: Option<&LogValue>) -> (usize, u32) {
-    let mut h = self.hasher.build_hasher();
-    h.write_u8(level);
-    h.write_usize(target.len());
-    h.write(target.as_bytes());
+    let mut h = SamplerHasher::new(self.k0 ^ u64::from(level), self.k1);
+    h.write_bytes(target.as_bytes());
     match first_arg {
-      None => h.write_u8(0),
+      None => h.write_u64(0),
       Some(val) => {
         let mut budget = MAX_HASH_NODES;
         hash_log_value(&mut h, val, 0, &mut budget);
@@ -230,38 +282,34 @@ impl Sampler {
   }
 }
 
-fn hash_log_value(h: &mut impl Hasher, val: &LogValue, depth: usize, budget: &mut usize) {
+fn hash_log_value(h: &mut SamplerHasher, val: &LogValue, depth: usize, budget: &mut usize) {
   if *budget == 0 {
-    h.write_u8(0xFF);
+    h.write_u64(0xFF);
     return;
   }
   *budget -= 1;
   match val {
     LogValue::String(s) => {
-      h.write_u8(1);
-      h.write_usize(s.len());
-      h.write(s.as_bytes());
+      h.write_u64(1);
+      h.write_bytes(s.as_bytes());
     }
     LogValue::Int(i) => {
-      h.write_u8(2);
-      h.write_i64(*i);
+      h.write_u64(2);
+      h.write_u64(*i as u64);
     }
     LogValue::Uint(u) => {
-      h.write_u8(3);
+      h.write_u64(3);
       h.write_u64(*u);
     }
     LogValue::Float(f) => {
-      h.write_u8(4);
+      h.write_u64(4);
       h.write_u64(if *f == 0.0 { 0 } else { f.to_bits() });
     }
-    LogValue::Bool(b) => {
-      h.write_u8(5);
-      h.write_u8(u8::from(*b));
-    }
-    LogValue::Null => h.write_u8(6),
+    LogValue::Bool(b) => h.write_u64(5 | (u64::from(*b) << 8)),
+    LogValue::Null => h.write_u64(6),
     LogValue::Array(items) => {
-      h.write_u8(7);
-      h.write_usize(items.len());
+      h.write_u64(7);
+      h.write_u64(items.len() as u64);
       if depth < MAX_HASH_DEPTH {
         for item in items {
           if *budget == 0 {
@@ -272,15 +320,14 @@ fn hash_log_value(h: &mut impl Hasher, val: &LogValue, depth: usize, budget: &mu
       }
     }
     LogValue::Object(map) => {
-      h.write_u8(8);
-      h.write_usize(map.len());
+      h.write_u64(8);
+      h.write_u64(map.len() as u64);
       if depth < MAX_HASH_DEPTH {
         for (k, v) in map {
           if *budget == 0 {
             break;
           }
-          h.write_usize(k.len());
-          h.write(k.as_bytes());
+          h.write_bytes(k.as_bytes());
           hash_log_value(h, v, depth + 1, budget);
         }
       }

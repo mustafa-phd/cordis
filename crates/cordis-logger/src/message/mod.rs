@@ -316,12 +316,7 @@ impl Bindings {
   pub(crate) fn clear_keep_capacity(&mut self) {
     self.span.take_if(|f| f.exceeds_pool_limits());
     self.parent.take_if(|f| f.entries.len() > MAX_TLS_POOL_BINDING_ENTRIES || f.approx_bytes > MAX_TLS_POOL_BINDING_BYTES);
-    if self.overlay.capacity() > MAX_TLS_POOL_BINDING_ENTRIES {
-      self.overlay = Vec::new()
-    } else {
-      self.overlay.clear()
-    }
-    self.span_names = None;
+    if self.overlay.capacity() > MAX_TLS_POOL_BINDING_ENTRIES { self.overlay = Vec::new() } else { self.overlay.clear() }
   }
   pub(crate) fn fill_flat_overlay<K: Into<String>>(&mut self, span: Option<&SpanFieldsArc>, parent: Option<&Arc<FlatBindings>>, extra: impl IntoIterator<Item = (K, LogValue)>) {
     self.overlay.clear();
@@ -329,7 +324,7 @@ impl Bindings {
     clamp_entries_into_sorted(&mut self.overlay, extra, MAX_LOG_BINDINGS, &mut budget, None);
     self.set_or_clear_flat_parents(span, parent);
   }
-  pub(crate) fn approx_bytes(&self) -> usize {
+  fn approx_bytes(&self) -> usize {
     self.span.as_deref().map_or(0, SpanFieldNode::approx_bytes).saturating_add(self.parent.as_deref().map_or(0, FlatBindings::approx_bytes)).saturating_add(approx_entries_bytes(&self.overlay))
   }
   #[inline]
