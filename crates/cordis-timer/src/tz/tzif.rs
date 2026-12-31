@@ -248,145 +248,42 @@ const MAX_TZIF_SYMLINK_HOPS: usize = 8;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_TZIF_PENDING_COMPONENTS: usize = 64;
 
-#[cfg(all(unix, target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64", target_arch = "riscv32", target_arch = "s390x", target_arch = "loongarch64")))]
-const UNIX_O_NOFOLLOW: i32 = 0o400_000;
-#[cfg(all(unix, target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const UNIX_O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(all(unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
-const UNIX_O_NOFOLLOW: i32 = 0x0100;
-#[cfg(all(
-  unix,
-  not(any(
-    all(
-      target_os = "linux",
-      any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        target_arch = "riscv64",
-        target_arch = "riscv32",
-        target_arch = "s390x",
-        target_arch = "loongarch64",
-        target_arch = "aarch64",
-        target_arch = "arm"
-      )
-    ),
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-  ))
-))]
-const UNIX_O_NOFOLLOW: i32 = 0;
-
-#[cfg(all(unix, target_os = "linux"))]
-const UNIX_ELOOP: i32 = 40;
-#[cfg(all(unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
-const UNIX_ELOOP: i32 = 62;
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))))]
-const UNIX_ELOOP: i32 = 0;
-
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_confined_tzif_path(canon_base: &std::path::Path, name: &str, mut pending: VecDeque<Option<std::ffi::OsString>>) -> Result<Option<(std::path::PathBuf, std::fs::Metadata)>, CronError> {
-  use std::path::Component;
-  let esc = || cron_err(format!("timezone path escapes zoneinfo directory: '{name}'"));
-  let (mut resolved, mut hops) = (Vec::<std::ffi::OsString>::new(), 0usize);
-  while let Some(step) = pending.pop_front() {
-    let Some(comp) = step else {
-      ensure!(resolved.pop().is_some(), esc());
-      continue;
-    };
-    let mut candidate = canon_base.to_path_buf();
-    resolved.iter().for_each(|seg| candidate.push(seg));
-    candidate.push(&comp);
-    let Ok(meta) = std::fs::symlink_metadata(&candidate) else { return Ok(None) };
-    if meta.file_type().is_symlink() {
-      hops += 1;
-      ensure!(hops <= MAX_TZIF_SYMLINK_HOPS, cron_err(format!("timezone symlink loop or too many symlink hops: '{name}'")));
-      let Ok(target) = std::fs::read_link(&candidate) else { return Ok(None) };
-      ensure!(!target.is_absolute(), esc());
-      let mut link_comps = Vec::new();
-      for c in target.components() {
-        match c {
-          Component::Prefix(_) | Component::RootDir => return Err(esc()),
-          Component::CurDir => {}
-          Component::ParentDir => link_comps.push(None),
-          Component::Normal(seg) => link_comps.push(Some(seg.to_os_string())),
-        }
-      }
-      ensure!(pending.len().saturating_add(link_comps.len()) <= MAX_TZIF_PENDING_COMPONENTS, cron_err(format!("timezone symlink path too deep: '{name}'")));
-      link_comps.into_iter().rev().for_each(|c| pending.push_front(c));
-      continue;
-    }
-    if !pending.is_empty() {
-      ret_if!(!meta.is_dir(), Ok(None));
-      resolved.push(comp);
-      continue;
-    }
-    ret_if!(!meta.is_file(), Ok(None));
-    return Ok(Some((candidate, meta)));
-  }
-  Ok(None)
+fn is_symlink_open_err(dir: &cordis_integrity::fs_confinement::CapDir, comp: &std::ffi::OsStr, err: &std::io::Error) -> bool {
+  cordis_integrity::fs_confinement::is_eloop(err) || (err.kind() != std::io::ErrorKind::NotFound && dir.symlink_metadata(comp).is_ok_and(|m| m.file_type().is_symlink()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn open_confined_tzif_file(canon_base: &std::path::Path, final_path: &std::path::Path, expected_meta: &std::fs::Metadata, name: &str) -> Result<Option<(std::fs::File, std::fs::Metadata)>, CronError> {
-  let mut opts = std::fs::OpenOptions::new();
-  opts.read(true);
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::OpenOptionsExt;
-    opts.custom_flags(UNIX_O_NOFOLLOW);
-  }
-  let file = match opts.open(final_path) {
-    Ok(f) => f,
-    Err(e) => {
-      #[cfg(unix)]
-      {
-        let is_eloop = UNIX_ELOOP != 0 && e.raw_os_error() == Some(UNIX_ELOOP);
-        if is_eloop || std::fs::symlink_metadata(final_path).is_ok_and(|m| m.file_type().is_symlink()) {
-          return Err(cron_err(format!("timezone path changed during open: '{name}'")));
-        }
-      }
-      #[cfg(not(unix))]
-      let _ = e;
-      return Ok(None);
+fn expand_tzif_symlink(
+  dir: &cordis_integrity::fs_confinement::CapDir, comp: &std::ffi::OsStr, name: &str, hops: &mut usize, pending: &mut VecDeque<Option<std::ffi::OsString>>,
+) -> Result<bool, CronError> {
+  use std::path::Component;
+  let esc = || cron_err(format!("timezone path escapes zoneinfo directory: '{name}'"));
+  *hops += 1;
+  ensure!(*hops <= MAX_TZIF_SYMLINK_HOPS, cron_err(format!("timezone symlink loop or too many symlink hops: '{name}'")));
+  let Ok(target) = dir.read_link_contents(comp) else { return Ok(false) };
+  ensure!(!target.is_absolute(), esc());
+  let mut link_comps = Vec::new();
+  for c in target.components() {
+    match c {
+      Component::Prefix(_) | Component::RootDir => return Err(esc()),
+      Component::CurDir => {}
+      Component::ParentDir => link_comps.push(None),
+      Component::Normal(seg) => link_comps.push(Some(seg.to_os_string())),
     }
-  };
-  let Ok(meta) = file.metadata() else { return Ok(None) };
-  ret_if!(!meta.is_file(), Ok(None));
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::MetadataExt;
-    ensure!(meta.dev() == expected_meta.dev() && meta.ino() == expected_meta.ino(), cron_err(format!("timezone file changed during open: '{name}'")));
   }
-  #[cfg(not(unix))]
-  let _ = expected_meta;
-  let Ok(post_canon) = std::fs::canonicalize(final_path) else {
-    return Err(cron_err(format!("timezone file changed during open: '{name}'")));
-  };
-  ensure!(post_canon.starts_with(canon_base), cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(post_meta) = std::fs::symlink_metadata(&post_canon) else {
-      return Err(cron_err(format!("timezone file changed during open: '{name}'")));
-    };
-    ensure!(post_meta.dev() == meta.dev() && post_meta.ino() == meta.ino(), cron_err(format!("timezone file changed during open: '{name}'")));
-  }
-  Ok(Some((file, meta)))
+  ensure!(pending.len().saturating_add(link_comps.len()) <= MAX_TZIF_PENDING_COMPONENTS, cron_err(format!("timezone symlink path too deep: '{name}'")));
+  link_comps.into_iter().rev().for_each(|c| pending.push_front(c));
+  Ok(true)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn load_tzif_from_disk(name: &str) -> Result<Option<TzifZone>, CronError> {
-  use std::{
-    io::Read,
-    path::{Component, Path, PathBuf},
-  };
+  use cordis_integrity::fs_confinement::{BoundedReadError, CapDir, SafeOpenOptions, open_ambient_dir, open_dir_step, open_leaf_nofollow_in_dir, read_bounded_file_into};
+  use std::path::{Component, Path, PathBuf};
   let esc = || cron_err(format!("timezone path escapes zoneinfo directory: '{name}'"));
   ensure!(!name.is_empty() && !name.contains(['\0', '\\']) && !name.starts_with('/'), esc());
-  let pending: VecDeque<Option<std::ffi::OsString>> = Path::new(name)
+  let mut pending: VecDeque<Option<std::ffi::OsString>> = Path::new(name)
     .components()
     .map(|c| match c {
       Component::Normal(s) => Ok(Some(s.to_os_string())),
@@ -395,14 +292,40 @@ fn load_tzif_from_disk(name: &str) -> Result<Option<TzifZone>, CronError> {
     .collect::<Result<_, _>>()?;
   ensure!(!pending.is_empty(), esc());
   let base = std::env::var_os("TZDIR").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/usr/share/zoneinfo"));
-  let Ok(canon_base) = std::fs::canonicalize(&base) else { return Ok(None) };
-  let Some((final_path, expected_meta)) = resolve_confined_tzif_path(&canon_base, name, pending)? else { return Ok(None) };
-  let Some((file, meta)) = open_confined_tzif_file(&canon_base, &final_path, &expected_meta, name)? else { return Ok(None) };
-  ensure!(meta.len() <= MAX_TZIF_BYTES as u64, cron_err(format!("timezone file '{name}' exceeds maximum of {MAX_TZIF_BYTES} bytes")));
-  let mut buf = Vec::with_capacity(meta.len() as usize);
-  ret_if!(file.take(MAX_TZIF_BYTES as u64 + 1).read_to_end(&mut buf).is_err(), Ok(None));
-  ensure!(buf.len() <= MAX_TZIF_BYTES, cron_err(format!("timezone file '{name}' exceeds maximum of {MAX_TZIF_BYTES} bytes")));
-  parse_tzif_bytes(name, &buf).map(Some)
+  let Ok(root) = open_ambient_dir(&base) else { return Ok(None) };
+  let (mut dirs, mut hops) = (Vec::<CapDir>::new(), 0usize);
+  while let Some(step) = pending.pop_front() {
+    let Some(comp) = step else {
+      ensure!(dirs.pop().is_some(), esc());
+      continue;
+    };
+    let cur = dirs.last().unwrap_or(&root);
+    if !pending.is_empty() {
+      match open_dir_step(cur, &comp, true) {
+        Ok(next) => dirs.push(next),
+        Err(e) if is_symlink_open_err(cur, &comp, &e) => {
+          ret_if!(!expand_tzif_symlink(cur, &comp, name, &mut hops, &mut pending)?, Ok(None));
+        }
+        Err(_) => return Ok(None),
+      }
+      continue;
+    }
+    match open_leaf_nofollow_in_dir(cur, &comp, SafeOpenOptions::read_only()) {
+      Ok(file) => {
+        let mut buf = Vec::new();
+        return match read_bounded_file_into(file, MAX_TZIF_BYTES, &mut buf) {
+          Ok(()) => parse_tzif_bytes(name, &buf).map(Some),
+          Err(BoundedReadError::TooLarge(_)) => Err(cron_err(format!("timezone file '{name}' exceeds maximum of {MAX_TZIF_BYTES} bytes"))),
+          Err(BoundedReadError::Io(_)) => Ok(None),
+        };
+      }
+      Err(e) if is_symlink_open_err(cur, &comp, &e) => {
+        ret_if!(!expand_tzif_symlink(cur, &comp, name, &mut hops, &mut pending)?, Ok(None));
+      }
+      Err(_) => return Ok(None),
+    }
+  }
+  Ok(None)
 }
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
