@@ -33,7 +33,7 @@ Covers:
 
 ---
 
-### 2. `crates/cordis-template/src/expr.rs`
+### 2. `crates/cordis-template/src/ir/compiler/expr.rs`
 
 Compiles frontmatter (`import`, `const`) and template expressions into a flat `Vec<ExprNode>` arena (`ExprId = u32`), enforcing compile-time node/arity/depth caps (`MAX_EXPR_NODES = 65_536`, `MAX_EXPR_ARITY = 1024`, `MAX_EXPR_STACK = 2048`).
 
@@ -72,7 +72,7 @@ Compiles frontmatter (`import`, `const`) and template expressions into a flat `V
 
 ---
 
-### 3. `crates/cordis-template/src/compiler/mod.rs`
+### 3. `crates/cordis-template/src/ir/compiler/mod.rs`
 
 #### Public Entrypoint: `TemplateCompiler` (L19-74)
 
@@ -112,7 +112,7 @@ Compiles frontmatter (`import`, `const`) and template expressions into a flat `V
 
 ---
 
-### 4. `crates/cordis-template/src/compiler/attrs.rs`
+### 4. `crates/cordis-template/src/ir/compiler/attrs.rs`
 
 Responsible for HTML start-tag attribute lexing, security classification, static/dynamic sanitization, and CSP nonce planning.
 
@@ -142,7 +142,7 @@ Responsible for HTML start-tag attribute lexing, security classification, static
 
 ---
 
-### 5. `crates/cordis-template/src/compiler/tags.rs`
+### 5. `crates/cordis-template/src/ir/compiler/tags.rs`
 
 Parses `<Component ...>` and `<slot ...>` tags.
 
@@ -160,4 +160,4 @@ Parses `<Component ...>` and `<slot ...>` tags.
 
 ## Part 3: Exaggerated / Redundant Code Notes (Compiler & Expr)
 
-1. **Unreachable `AttrKind::Blocked` Match Arm (`src/compiler/attrs.rs:183`)**: `AttrKind::Blocked` returns early at lines 148-153, so the combined arm `AttrKind::Normal | AttrKind::Blocked =>` at line 183 contains a dead `AttrKind::Blocked` pattern. Simplifying to `AttrKind::Normal =>` removes the dead branch.
+- **Resolved:** The unreachable `AttrKind::Blocked` arm in `src/ir/compiler/attrs.rs` has been removed on `origin/main`.

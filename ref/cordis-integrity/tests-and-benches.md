@@ -34,6 +34,7 @@ tests/suite/                 (Single unified integration test binary declared in
 ## Part 2 — Dependencies, Functions, Constants, Interconnections & Line-by-Line Rationale
 
 ### 2.1 Benchmarks (`benches/*`)
+
 All 3 benchmarks have `harness = false` in `Cargo.toml`, `#![forbid(unsafe_code)]`, and a fast smoke-test mode when `cfg!(debug_assertions)` without `--bench` so `cargo test --benches` runs quickly in CI.
 
 - **`benches/merkle_and_wal_perf.rs` (137 lines)**:
@@ -46,6 +47,7 @@ All 3 benchmarks have `harness = false` in `Cargo.toml`, `#![forbid(unsafe_code)
   - `run_max_capacity_ops`: Max-capacity (`1024` active + `4095` revoked) benchmarks for `digest`, `to_postcard`, `key_ids_by_prefix` hit/miss (under `ledger`), `verify_signed_update_at`, and `apply_signed_update_at`.
 
 ### 2.2 Integration Test Suite (`tests/suite/*`)
+
 - **`main.rs` & `common.rs`**: Consolidate all 12 test modules into one binary to minimize link/compile time; `common_temp_dir.rs` is shared from workspace root `tests/`.
 - **`integrity.rs` (3,640 lines)**:
   - Core Postcard/hex codecs, `sidecar_path_for`, `Blake3Hash`/`Blake3Hasher`/`Blake3HashFlavor`, constant-time equality.

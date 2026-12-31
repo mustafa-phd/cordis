@@ -1,6 +1,7 @@
 # `cordis-logger::trace` — Line-by-Line Reference Documentation
 
 > Files covered:
+>
 > - `crates/cordis-logger/src/trace/mod.rs` (340 lines)
 > - `crates/cordis-logger/src/trace/context.rs` (119 lines)
 > - `crates/cordis-logger/src/trace/fields.rs` (219 lines)

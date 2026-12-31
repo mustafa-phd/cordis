@@ -70,8 +70,10 @@ crates/cordis-integrity/
 │           ├── commit.rs              (270 lines) [ledger] Atomic multi-tile batch commit with rollback & prefix verification
 │           ├── recover.rs             (168 lines) [ledger] Crash recovery from WAL + legacy .p/* partials, partial pruning
 │           └── wal.rs                 (326 lines) [ledger] Append-only BLAKE3-checksummed postcard WAL frame codec
-├── benches/                           (3 files)   merkle_and_wal_perf, mldsa65_verify, trust_store_lookup
-└── tests/suite/                       (14 files)  Unified integration test binary (`harness = true` via `tests/suite/main.rs`)
+├── benches/                           (5 files)   common/mod, merkle_and_wal_perf, mldsa65_verify, trust_store_lookup, witness_perf
+└── tests/
+    ├── fixtures/                      (1 file)    mldsa65_acvp_sigver.json (NIST ACVP FIPS 204 ML-DSA-65 sigver vectors)
+    └── suite/                         (15 files)  Unified integration test binary (`harness = true` via `tests/suite/main.rs`, incl. `mldsa65_acvp.rs`)
 ```
 
 ### 1.2 Feature Graph (`Cargo.toml:14-23`)
@@ -91,24 +93,25 @@ default = ["std", "hash"]
 
 `cordis-integrity` sits at the bottom of the Cordis workspace dependency DAG (zero internal workspace dependencies). Every other workspace crate depends on it with tailored feature sets:
 
-| Consumer Crate | Enabled Features | Primary Modules Consumed |
-| :--- | :--- | :--- |
-| `cordis-logger` | `default-features = false` | `codec` (Postcard/hex/varint), `ascii` |
-| `cordis-timer` | `default-features = false` | `civil_from_days`, `days_from_civil` |
-| `cordis-package-sdk` | `default-features = false` | `wire` (`HttpRequestEnvelope`, `HttpResponseEnvelope`), `codec` |
-| `cordis-fs` | `default-features = false` (+ `fs-confinement` under `local`) | `wire` (`EntryType`, `Stats`, `DirEntry`), `fs_confinement`, `codec` |
-| `cordis-ssr` | `default-features = false, features = ["hash"]` | `hash`, `inline_map`, `http`, `ascii`, `codec` |
-| `cordis-server` | `hash` + `std` | `codec`, `wire`, `http`, `ssrf`, `inline_map`, `symmetric_key`, `unix_socket`, `ascii` |
-| `cordis-http` | `default` (`std`, `hash`) | `http`, `ssrf`, `codec`, `hash` |
-| `cordis-template` | `default` + `ledger` | `hash`, `ledger`, `codec`, `ascii`, `error` |
-| `cordis-package-wasm` | `pqc`, `ledger` (optional) | `pqc`, `trust_store`, `ledger`, `checkpoint`, `wire`, `codec` |
-| `cordis-cli` | `std` (+ `pqc`, `ledger` optional) | `pqc`, `trust_store`, `ledger`, `checkpoint`, `fs_confinement`, `config_de` |
+| Consumer Crate        | Enabled Features                                              | Primary Modules Consumed                                                                              |
+| :-------------------- | :------------------------------------------------------------ | :---------------------------------------------------------------------------------------------------- |
+| `cordis-logger`       | `default-features = false`                                    | `codec` (Postcard/hex/varint), `ascii`                                                                |
+| `cordis-timer`        | `default-features = false`                                    | `civil_from_days`, `days_from_civil`                                                                  |
+| `cordis-package-sdk`  | `default-features = false`                                    | `wire` (`HttpRequestEnvelope`, `HttpResponseEnvelope`), `codec`                                       |
+| `cordis-fs`           | `default-features = false` (+ `fs-confinement` under `local`) | `wire` (`EntryType`, `Stats`, `DirEntry`), `fs_confinement`, `codec`                                  |
+| `cordis-ssr`          | `default-features = false, features = ["hash"]`               | `hash`, `inline_map`, `http`, `ascii`, `codec`                                                        |
+| `cordis-server`       | `hash` + `std`                                                | `codec`, `wire`, `http`, `ssrf`, `inline_map`, `symmetric_key`, `unix_socket`, `ascii`                |
+| `cordis-http`         | `default` (`std`, `hash`)                                     | `http`, `ssrf`, `codec`, `hash`                                                                       |
+| `cordis-template`     | `default` + `ledger`                                          | `hash`, `ledger`, `codec`, `ascii`, `error`                                                           |
+| `cordis-package-wasm` | `pqc`, `ledger`, `c2sp`, `attestation` (optional)             | `pqc`, `trust_store`, `ledger`, `checkpoint`, `witness`, `attestation` (SLSA v1.0), `wire`, `codec`   |
+| `cordis-cli`          | `std` (+ `pqc`, `ledger`, `c2sp`, `attestation` optional)     | `pqc`, `trust_store`, `ledger`, `checkpoint`, `witness`, `attestation`, `fs_confinement`, `config_de` |
 
 ---
 
 ## Part 2 — Root Modules (`src/lib.rs`, `src/error.rs`) & Cross-Cutting Architecture
 
 ### 2.1 `src/lib.rs` (lines 1–155)
+
 - **Crate attributes** (`1-3`): `#![forbid(unsafe_code)]`, `#![cfg_attr(not(feature = "std"), no_std)]`, `extern crate alloc;`.
 - **Internal macros**:
   - `impl_display_error!` (`11-26`): Generates `Display` and `core::error::Error` for error enums (`PostcardDecodeError`, `VarintError`, `WireCursorError`, `ConfigDecodeError`, `IntegrityError`) with zero boilerplate.
@@ -120,6 +123,7 @@ default = ["std", "hash"]
 - **Re-exports** (`102-155`): Re-exports `postcard::Error as PostcardError`, `zeroize::Zeroizing` (under `hash`), and flat top-level symbols for every enabled subsystem so consumers can import either `cordis_integrity::Symbol` or `cordis_integrity::submod::Symbol`.
 
 ### 2.2 `src/error.rs` (lines 1–310)
+
 - **`IntegrityError`** (`10-143`): 27-variant unified error enum spanning:
   - Length / hex / key / context: `InvalidLength`, `InvalidHex`, `InvalidKey`, `ContextTooLong`
   - Crypto: `SigningFailed`, `KemFailed`, `VerificationFailed`
@@ -135,15 +139,12 @@ default = ["std", "hash"]
 
 ## Part 3 — Consolidated Exaggerated / Redundant Code Findings
 
-Detailed line-by-line analysis for each finding appears in the corresponding submodule reference doc; this table summarizes every finding across `crates/cordis-integrity/`:
+Most findings from the initial audit have been resolved on `main` (63 files, 28,332 lines total; C2SP vkey codecs, cosigned witness checkpoints & monitor reads, SLSA leap-second enforcement, and `RENAME_NOREPLACE` atomic rename hardening were also added):
 
-| # | Location | Category | Summary & Simplification |
-| :--- | :--- | :--- | :--- |
-| 1 | `src/attestation/slsa.rs:30-42` vs `src/ascii.rs:29-35` | Duplicated parser | `parse_ascii_digits_u32` re-implements ASCII digit parsing already provided by `crate::ascii::parse_ascii_u64` (+ `u32::try_from`). |
-| 2 | `src/http.rs:72-74` | Trivial 1-line alias | `is_valid_http_header_value` is an exact 1-line wrapper over `is_valid_http_field_value`; keep one canonical name or deprecate the alias. |
-| 3 | `src/codec/mod.rs:251-254` | Unnecessary heap alloc | `with_encoded_postcard_bounded` calls `encode_postcard_bounded` (always heap-allocates `Vec<u8>`) instead of using `StackOrVecBuf` / `StackOrVecFlavor` defined right above it (`173-249`). |
-| 4 | `src/config_de.rs:248` | Unconditional `.clone()` | `key.map_or(err.clone(), |k| prefix_field_error(&k, err))` evaluates `err.clone()` eagerly even when `key` is `Some`. Use `match key { Some(k) => prefix_field_error(&k, err), None => err }` (zero clones). |
-| 5 | `src/fs_confinement.rs:410` | Wasted options build | `let cap_o = opts.to_cap_options(false);` is constructed unconditionally before branching on `nofollow`, and the `nofollow` path rebuilds `opts.to_cap_options(true)` on every loop iteration inside `open_leaf_nofollow_in_dir`. |
-| 6 | `src/ledger.rs:347-354` & `src/trust_store/mod.rs:624-626` | Identical duplicate methods | `IntegrityLedger::try_append` == `append` and `TrustStore::try_extend_from` == `extend_from` have identical `Result` signatures; deprecate or consolidate. |
-| 7 | `benches/merkle_and_wal_perf.rs:31-47` vs `benches/trust_store_lookup.rs:8-24` | Duplicated bench harness | `bench_samples` is copy-pasted across both benchmarks (differing only in `us` vs `ns` scaling). |
-| 8 | Cross-crate (`cordis-logger` vs `cordis-integrity`) | Cross-crate duplication | `cordis-logger` already depends on `cordis-integrity` yet re-implements `civil_from_days`, `HEX_LOWER`, and W3C `traceparent` parsing/formatting. |
+- **Resolved**: Removed `is_valid_http_header_value` alias, removed `IntegrityLedger::try_append` duplicate, eliminated eager `.clone()` in `src/config_de.rs`, avoided wasted `to_cap_options` builds in `src/fs_confinement.rs`, deduplicated `bench_samples` into `benches/common/mod.rs`, and migrated `cordis-logger` to delegate `civil_from_days` to `cordis-integrity`.
+
+| #   | Location                                                | Category            | Summary & Simplification                                                                                                                         |
+| :-- | :------------------------------------------------------ | :------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | `src/attestation/slsa.rs:30-42` vs `src/ascii.rs:29-35` | Duplicated parser   | `parse_ascii_digits_u32` still re-implements ASCII digit parsing provided by `crate::ascii::parse_ascii_u64` (+ `u32::try_from`).                |
+| 2   | `src/codec/mod.rs:251`                                  | Heap alloc option   | `with_encoded_postcard_bounded` still encodes via `encode_postcard_bounded` rather than `StackOrVecBuf` / `StackOrVecFlavor` for small payloads. |
+| 3   | `src/trust_store/mod.rs:554`                            | Compatibility alias | `TrustStore::try_extend_from` remains an identical wrapper over `extend_from`.                                                                   |

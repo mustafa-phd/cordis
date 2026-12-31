@@ -141,17 +141,15 @@ This document provides **Part 2** (dependencies, complete symbol inventory, work
 
 ---
 
-## 7. `crates/cordis-ssr/src/scan/html5/template.rs` (90 lines)
+## 7. `TemplateScanner` (merged into `crates/cordis-ssr/src/scan/html5/mod.rs`)
 
-### Imports
-
-- `super::Html5Scanner`.
+> `src/scan/html5/template.rs` was merged into `src/scan/html5/mod.rs` (866 lines) on `origin/main`.
 
 ### Symbols & Workspace Usage
 
-| Symbol            | Kind                | Lines | Used In                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ----------------- | ------------------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TemplateScanner` | `pub(crate) struct` | 10-90 | Thin specialization over `Html5Scanner` used by `stream/walk/` and `stream/engine.rs` for OOO `<template id="cordis-t-N">...</template>` chunks. Tracks `<template>` nesting depth, rawtext/foreign/comment/script states, and detects any breakout attempt (`</template>` at depth 0, unclosed comments/rawtext/script-escaped states at slot end) so OOO swap chunks cannot corrupt the surrounding document. |
+| Symbol            | Kind                | Used In                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ----------------- | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TemplateScanner` | `pub(crate) struct` | Thin specialization over `Html5Scanner` used by `stream/walk/` and `stream/engine.rs` for OOO `<template id="cordis-c-N">...</template>` chunks. Tracks `<template>` nesting depth, rawtext/foreign/comment/script states, and detects any breakout attempt (`</template>` at depth 0, unclosed comments/rawtext/script-escaped states at slot end) so OOO swap chunks cannot corrupt the surrounding document. |
 
 ### Line-by-Line Rationale
 

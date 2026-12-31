@@ -14,6 +14,7 @@ src/trust_store/
 ```
 
 ### Internal & Cross-Module Communication
+
 - Consumes `hash::Blake3Hash`, `pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, SignedEnvelope}`, `codec::{canonical_seed, varint}`, and `error::{ErrorSlot, IntegrityError}`.
 - Consumed by:
   - `pqc::SignedEnvelope::verify_with_trust_store_for_role{_at}`
@@ -27,6 +28,7 @@ src/trust_store/
 ## Part 2 — Dependencies, Functions, Constants, Interconnections & Line-by-Line Rationale
 
 ### 2.1 `src/trust_store/mod.rs` (lines 1–714)
+
 - **Constants & limits** (`20-35`):
   - `DEFAULT_MAX_TRUST_STORE_KEYS = 1_024`, `DEFAULT_MAX_TRUST_STORE_REVOKED = 4_096`, `DEFAULT_MAX_TRUST_STORE_BYTES = 4 MiB`, `MAX_TRUST_STORE_SIGNER_NAME_BYTES = 256`, `MAX_TRUST_STORE_UPDATE_CHAIN = 64`.
 - **`KeyRoles`** (`37-115`):
@@ -50,11 +52,13 @@ src/trust_store/
   - `digest(domain: &[u8]) -> Blake3Hash`: Domain-separated BLAKE3 hash over `version`, sorted active `(pk, window, roles)`, sorted `revoked`, and sorted `signer_names`.
 
 ### 2.2 `src/trust_store/serde_wire.rs` (lines 1–126)
+
 - **Wire format**: 6-field Postcard/Serde tuple `(keys, revoked, windows, version, roles, signer_names)` with canonical ordering and strict bounds checks via `ErrorSlot` + `BoundedSeqSeed`.
 - **Legacy single-key fallback** (`from_postcard`): If `bytes.len() == ML_DSA_65_PUBLIC_KEY_LEN` (raw 1952B key) or decodes as a single Postcard `MlDsa65PublicKey`, wraps it in a single-key `TrustStore` for ergonomic bootstrap configs.
 - **`OptionSeed<S>`** (`60-78`): Generic `DeserializeSeed` for `Option<T>` used to decode `(Option<u64>, Option<u64>)` validity windows under `canonical_seed`.
 
 ### 2.3 `src/trust_store/update.rs` (lines 1–273)
+
 - **Types**:
   - `TRUST_STORE_UPDATE_VERSION = 1`.
   - `RootCounterSignature { key_id: Blake3Hash, signature: MlDsa65Signature }`.

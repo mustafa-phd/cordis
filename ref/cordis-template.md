@@ -9,47 +9,50 @@
 ### Complete Directory & File Tree (`crates/cordis-template/`)
 
 ```text
-crates/cordis-template/                          (31 files total)
-├── Cargo.toml                           (35L)   Crate manifest; feature `server` -> `cordis-server` (ssr); native vs wasm32 deps
+crates/cordis-template/                          (32 files, 17,669 lines total)
+├── Cargo.toml                           (36L)   Crate manifest; feature `server` -> `cordis-server` (ssr); native vs wasm32 deps
 ├── README.md                            (16L)   High-level architecture summary and public API overview
 ├── src/
-│   ├── lib.rs                           (36L)   `#![forbid(unsafe_code)]`, module declarations, target/feature cfg gates, public re-exports
-│   ├── error.rs                        (127L)   `SourceSpan`, `VmErrorKind` (with redacted labels), `VmLimits`, `TemplateError`
-│   ├── expr.rs                         (316L)   Frontmatter parser (`import`, `const`), `ScopeTable`, Pratt/precedence `ExprParser` -> `Vec<ExprNode>`
-│   ├── render.rs                       (445L)   `RenderContext`, `TemplateSlotResolver`/`TemplateSlotResolverService`, `TemplateStream`, sync/async/streaming entrypoints & flat-pending fast paths
-│   ├── server.rs                       (146L)   [cfg(all(feature="server", not(wasm32)))] `mount_template_route`, `mount_template_stream_route`, `AbortOnDrop`, `GuardedTemplateStream`
-│   ├── service.rs                      (651L)   `TemplateService` (`std:template`), `TemplateConfig`/`TemplateConfigRaw`/`config_schema`, `TemplateInterceptMeta`, `PermitPool`, RCU host/slot registries, `CallableService`, `template_component*`
-│   ├── watcher.rs                      (166L)   [cfg(not(wasm32))] `TemplateWatcher`, `TemplateWatchOptions`, `TemplateWatchEviction`, `is_template_path`, symlink/root-confined HMR invalidation
-│   ├── compiler/
-│   │   ├── mod.rs                      (593L)   `TemplateCompiler`, `Scanner` single-pass HTML/template lexer & block parser (`{#if}`, `{#each}`, `{@html}`, `{expr}`, raw-text, foreign SVG/MathML namespaces)
-│   │   ├── attrs.rs                    (346L)   HTML attribute classification (`AttrKind` -> `SanitizedAttrKind`), static/dynamic URL/CSS/ID/name sanitization, `NoncePlan` CSP nonce injection
-│   │   └── tags.rs                     (112L)   Component start-tag (`<Comp ...>`) and `<slot>` attribute/prop parser (`ComponentAttrVal`, `PropArg`)
+│   ├── lib.rs                           (22L)   `#![forbid(unsafe_code)]`, module declarations (`error`, `ir`, `cache`, `service`), target/feature cfg gates, public re-exports
+│   ├── error.rs                        (127L)   `SourceSpan`, `VmErrorKind` (with redacted labels & digest alignment), `VmLimits`, `TemplateError`
 │   ├── ir/
-│   │   ├── mod.rs                      (469L)   `CompiledTemplate`, `ExecProgram`, `ExecOp`, `ExprInstr`, `BlockBatch`, `TernaryFieldExec`, `CleanHtmlValidator`, `TemplateChunkFlags`, BLAKE3 hashing, postcard codec
-│   │   ├── build.rs                    (522L)   `ExecBuilder` lowering `IrOp` + `ExprNode` into `ExecProgram`, bytecode compilation, straight-line batching, `CleanHtmlValidator` certification
-│   │   └── validate.rs                 (434L)   Post-deserialization wire verifier: bounds, UTF-8 spans, CFG fuel-credit proof, DAG op-visit count, batch cost & `CleanHtmlValidator` re-certification
-│   ├── eval/
-│   │   ├── mod.rs                      (459L)   `VmBudget` (fuel + 64-stride `cancel_floor`, loop/depth/alloc caps), `Seg`/`SegBuf`, `Eval` driver, `ResolvedPlan` prop/slot mapping, `CachedCall` 32-entry direct-mapped call cache
-│   │   ├── html.rs                     (228L)   Contextual HTML/attr/raw-text escaping, URL scheme validation (`is_safe_url`), CSS `style` sanitization (`sanitize_style`), DOM-clobbering `id`/`name` guard (`is_blocked_fragment_id`)
-│   │   ├── expr/
-│   │   │   ├── host.rs                  (69L)   `HostFn`, `HostRefFn`, `HostPostcardFn`, `HostEntry`, `HostRegistry`, `call_postcard_host`
-│   │   │   ├── mod.rs                  (316L)   `eval_expr` stack VM, `eval_truthy`, `eval_binary`, `eval_index`, budgeted coercion/concatenation, host function dispatch
-│   │   │   └── val.rs                  (388L)   `FastVal`, `SlotVal`, `InlineSlots`, `EvalEnv`, `Props`/`MappedProps`, zero-copy value borrowing & budgeted materialization
-│   │   └── ops/
-│   │       ├── mod.rs                  (314L)   `Eval::exec_ops`, `exec_straight_line` fast path, `eval_to_buf`, `emit_csp_nonce`, `emit_guarded_attr`, `emit_sanitized_attr`
-│   │       ├── leaf.rs                 (150L)   Leaf text/local/prop/ternary emitters (`emit_text_expr`, `emit_local_field_ternary`, `emit_raw_html`)
-│   │       └── component.rs            (251L)   `exec_component_call`, `eval_child`, single-use vs buffered multi-use `SlotScope`, `exec_slot_outlet` (caller slots, async slots, `TemplateSlotResolverService`)
-│   └── cache/
-│       ├── path.rs                      (49L)   Pure-lexical path normalization (`normalize_path`, `resolve_import_path`, `normalize_namespace_str`)
-│       ├── evict.rs                    (267L)   `WaitingDeps` bounded FIFO queue, `overflowed_parents` tracking, CLOCK eviction (`MAX_CLOCK_SECOND_CHANCES=8`), unbound-slot pruning
-│       ├── resolved.rs                 (452L)   64-shard `ResolvedCache` (`ShardSlot`, lock-free `ArcSwapOption`, singleflight `resolve_lock`, `FifoMap` scoped entries, delta-patched `all: ArcSwapOption<ResolvedGraph>`)
-│       └── mod.rs                      (554L)   `TemplateCache`, `TemplateId`, `TemplateArtifact`, `TemplateEntry`, `DirIndex` (native-only lazy directory prefix index), `IntegrityLedger` sync, `compile_and_insert`/`reload_source`/`remove_path`/`invalidate_dir`
+│   │   ├── mod.rs                      (531L)   `CompiledTemplate`, `ExecProgram`, `ExecOp`, `ExprInstr`, `BlockBatch`, `TernaryFieldExec`, `CleanHtmlValidator`, `TemplateChunkFlags`, BLAKE3 hashing, postcard codec
+│   │   ├── build.rs                    (506L)   `ExecBuilder` lowering `IrOp` + `ExprNode` into `ExecProgram`, bytecode compilation, straight-line batching, `CleanHtmlValidator` certification
+│   │   ├── validate.rs                 (489L)   Post-deserialization wire verifier: bounds, UTF-8 spans, CFG fuel-credit proof, DAG op-visit count, batch cost & `CleanHtmlValidator` re-certification
+│   │   └── compiler/
+│   │       ├── mod.rs                  (611L)   `TemplateCompiler`, `Scanner` single-pass HTML/template lexer & block parser (`{#if}`, `{#each}`, `{@html}`, `{expr}`, raw-text, foreign SVG/MathML namespaces)
+│   │       ├── expr.rs                 (327L)   Frontmatter parser (`import`, `const`), `ScopeTable`, Pratt/precedence `ExprParser` -> `Vec<ExprNode>`
+│   │       ├── attrs.rs                (346L)   HTML attribute classification (`AttrKind` -> `SanitizedAttrKind`), static/dynamic URL/CSS/ID/name sanitization, `NoncePlan` CSP nonce injection
+│   │       └── tags.rs                 (115L)   Component start-tag (`<Comp ...>`) and `<slot>` attribute/prop parser (`ComponentAttrVal`, `PropArg`)
+│   ├── cache/
+│   │   ├── path.rs                      (60L)   Pure-lexical path normalization (`normalize_path`, `resolve_import_path`, `normalize_namespace_str`)
+│   │   ├── evict.rs                    (288L)   `WaitingDeps` bounded FIFO queue, `overflowed_parents` tracking, CLOCK eviction (`MAX_CLOCK_SECOND_CHANCES=8`), unbound-slot pruning
+│   │   ├── resolved.rs                 (484L)   64-shard `ResolvedCache` (`ShardSlot`, lock-free `ArcSwapOption`, singleflight `resolve_lock`, `FifoMap` scoped entries, delta-patched `all: ArcSwapOption<ResolvedGraph>`)
+│   │   ├── watcher.rs                  (274L)   [cfg(not(wasm32))] `TemplateWatcher`, async watcher filtering non-template events & gating canonicalize refreshes, symlink/root-confined HMR invalidation
+│   │   └── mod.rs                      (559L)   `TemplateCache`, `TemplateId`, `TemplateArtifact`, `TemplateEntry`, `DirIndex` (native-only lazy directory prefix index), `IntegrityLedger` sync, `compile_and_insert`/`reload_source`/`remove_path`/`invalidate_dir`
+│   ├── service.rs                      (701L)   `TemplateService` (`std:template`), `TemplateConfig`/`TemplateConfigRaw`/`config_schema`, `TemplateInterceptMeta`, `PermitPool`, RCU host/slot registries, fallible `collect_head_nodes`, `CallableService`, `template_component*`
+│   └── service/
+│       ├── render.rs                   (480L)   `RenderContext`, `TemplateSlotResolver`/`TemplateSlotResolverService`, `TemplateStream`, sync/async/streaming entrypoints & flat-pending fast paths
+│       ├── server.rs                   (255L)   [cfg(all(feature="server", not(wasm32)))] `mount_template_route`, `mount_template_stream_route`, fallible `maybe_collect_head`, `AbortOnDrop`, `GuardedTemplateStream`
+│       └── render/
+│           └── eval/
+│               ├── mod.rs              (483L)   `VmBudget` (fuel + 64-stride `cancel_floor`, loop/depth/alloc caps), `Seg`/`SegBuf`, `Eval` driver, `ResolvedPlan` prop/slot mapping, `CachedCall` 32-entry direct-mapped call cache
+│               ├── html.rs             (269L)   Contextual HTML/attr/raw-text escaping, URL scheme validation (`is_safe_url`), CSS `style` sanitization (`sanitize_style`), DOM-clobbering `id`/`name` guard (`is_blocked_fragment_id`)
+│               ├── expr/
+│               │   ├── host.rs          (68L)   `HostFn`, `HostRefFn`, `HostPostcardFn`, `HostEntry`, `HostRegistry`, `call_postcard_host`
+│               │   ├── mod.rs          (321L)   `eval_expr` stack VM, `eval_truthy`, `eval_binary`, `eval_index`, budgeted coercion/concatenation, host function dispatch
+│               │   └── val.rs          (390L)   `FastVal`, `SlotVal`, `InlineSlots`, `EvalEnv`, `Props`/`MappedProps`, zero-copy value borrowing & budgeted materialization
+│               └── ops/
+│                   ├── mod.rs          (333L)   `Eval::exec_ops`, `exec_straight_line` fast path, `eval_to_buf`, `emit_csp_nonce`, `emit_guarded_attr`, `emit_sanitized_attr`
+│                   ├── leaf.rs         (187L)   Leaf text/local/prop/ternary emitters (`emit_text_expr`, `emit_local_field_ternary`, `emit_raw_html`)
+│                   └── component.rs    (260L)   `exec_component_call`, `exec_component_inline_props<const N>`, `eval_child`, single-use vs buffered multi-use `SlotScope`, `exec_slot_outlet`
 └── tests/
     └── suite/
-        ├── main.rs                     (294L)   Integration test crate root, shared fixtures (`MemWatcherHarness`, HTTP `inject_bytes`/`inject_stream`, `start_server_with_templates`, `extract_csp_nonce`)
-        ├── declarative_engine.rs      (2399L)   Compiler, expression VM, escaping/XSS, CSP nonce, components/slots, postcard wire fuzzing (`Wire*` mirror structs), budget/limit & error tests
-        ├── cache_and_ssr.rs           (4959L)   `TemplateCache`, CLOCK/FIFO eviction, `WaitingDeps`, `ResolvedCache` concurrency, `TemplateWatcher`, `TemplateService`, `RenderHead`, `TemplateSlotResolver`, HTTP routes, timeouts, bootstrap scripts
-        └── perf_bench.rs               (548L)   Micro/macro benchmarks & regression thresholds for compile, eval, streaming, cache invalidation, and sharded resolution
+        ├── main.rs                     (299L)   Integration test crate root, shared fixtures (`MemWatcherHarness`, HTTP `inject_bytes`/`inject_stream`, `start_server_with_templates`, `extract_csp_nonce`)
+        ├── declarative_engine.rs      (2563L)   Compiler, expression VM, escaping/XSS, CSP nonce, components/slots, postcard wire fuzzing (`Wire*` mirror structs), budget/limit & error tests
+        ├── cache_and_ssr.rs           (5354L)   `TemplateCache`, CLOCK/FIFO eviction, `WaitingDeps`, `ResolvedCache` concurrency, `TemplateWatcher`, `TemplateService`, `RenderHead`, `TemplateSlotResolver`, HTTP routes, timeouts, bootstrap scripts
+        ├── perf_bench.rs               (596L)   Micro/macro benchmarks & regression thresholds for compile, eval, streaming, cache invalidation, and sharded resolution
+        └── sanitization_parity.rs      (319L)   HTML/CSS/URL sanitization parity tests against `cordis-ssr`
 ```
 
 ### Internal Architecture & Data Flow
@@ -118,27 +121,21 @@ crates/cordis-template/                          (31 files total)
 ## Index to Submodule Reference Documents
 
 1. **[`ref/cordis-template/service-and-root.md`](cordis-template/service-and-root.md)** — `Cargo.toml`, `README.md`, `src/lib.rs`, `src/service.rs`
-2. **[`ref/cordis-template/compiler-and-expr.md`](cordis-template/compiler-and-expr.md)** — `src/error.rs`, `src/expr.rs`, `src/compiler/mod.rs`, `src/compiler/attrs.rs`, `src/compiler/tags.rs`
+2. **[`ref/cordis-template/compiler-and-expr.md`](cordis-template/compiler-and-expr.md)** — `src/error.rs`, `src/ir/compiler/expr.rs`, `src/ir/compiler/mod.rs`, `src/ir/compiler/attrs.rs`, `src/ir/compiler/tags.rs`
 3. **[`ref/cordis-template/ir.md`](cordis-template/ir.md)** — `src/ir/mod.rs`, `src/ir/build.rs`, `src/ir/validate.rs`
-4. **[`ref/cordis-template/eval.md`](cordis-template/eval.md)** — `src/eval/mod.rs`, `src/eval/html.rs`, `src/eval/expr/{host,mod,val}.rs`, `src/eval/ops/{mod,leaf,component}.rs`
-5. **[`ref/cordis-template/render-and-server.md`](cordis-template/render-and-server.md)** — `src/render.rs`, `src/server.rs`
-6. **[`ref/cordis-template/cache-and-watcher.md`](cordis-template/cache-and-watcher.md)** — `src/cache/{path,evict,resolved,mod}.rs`, `src/watcher.rs`
-7. **[`ref/cordis-template/tests.md`](cordis-template/tests.md)** — `tests/suite/{main,declarative_engine,cache_and_ssr,perf_bench}.rs`
+4. **[`ref/cordis-template/eval.md`](cordis-template/eval.md)** — `src/service/render/eval/mod.rs`, `src/service/render/eval/html.rs`, `src/service/render/eval/expr/{host,mod,val}.rs`, `src/service/render/eval/ops/{mod,leaf,component}.rs`
+5. **[`ref/cordis-template/render-and-server.md`](cordis-template/render-and-server.md)** — `src/service/render.rs`, `src/service/server.rs`
+6. **[`ref/cordis-template/cache-and-watcher.md`](cordis-template/cache-and-watcher.md)** — `src/cache/{path,evict,resolved,watcher,mod}.rs`
+7. **[`ref/cordis-template/tests.md`](cordis-template/tests.md)** — `tests/suite/{main,declarative_engine,cache_and_ssr,perf_bench,sanitization_parity}.rs`
 
 ---
 
 ## Part 3: Consolidated Exaggerated / Redundant Code Findings
 
-The following redundant, dead, or unnecessarily duplicated code patterns were identified during the line-by-line audit of `crates/cordis-template/`. No source files were modified in this documentation pass.
+All 8 production code findings from the prior audit have been **resolved** on `origin/main` (PRs `#2540`, `#2547`, `#2563`, `#2569`, `#2600`, `#2630`, `#2637`, `#2641`): dead inner `wasm32` cfg in `cache/watcher.rs` removed, dead `has_head_hooks` API removed, unused `pub type Expr` alias removed, unreachable `AttrKind::Blocked` match arm removed, `ExprInstr::Call` error mapping consolidated (`let host_err = ...`), `exec_component_inline_props<const N>` extracted for `4` and `8`, and redundant path confinement check cleaned up.
 
-| #   | Severity                                          | Location                                                                                                                  | Finding                                                                                                                                                                                                                                                                                                                                                                  | Suggested Simplification                                                                                                                                                                         |
-| --- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1   | **Dead Code**                                     | `src/watcher.rs:74-82`                                                                                                    | `watcher.rs` is already gated by `#[cfg(not(target_arch = "wasm32"))]` in `src/lib.rs:13-14`, making the inner `#[cfg(not(target_arch = "wasm32"))]` / `#[cfg(target_arch = "wasm32")]` split inside `attach_inner` unreachable dead code.                                                                                                                               | Remove the inner `#[cfg]` pair and keep only the native branch.                                                                                                                                  |
-| 2   | **Dead Public API**                               | `src/render.rs:32-34, 49-51`                                                                                              | `TemplateSlotResolver::has_head_hooks(&self) -> Option<bool>` and `TemplateSlotResolverService::has_head_hooks(&self)` are never called anywhere in the workspace (`RenderHead::has_active_hooks()` is used directly in `service.rs` and `server.rs`), yet downstream `SsrBridgeSlotResolver` (`crates/cordis-cli/src/runtime/mod.rs:360`) and tests still implement it. | Deprecate or remove `has_head_hooks` across the trait, wrapper, and `SsrBridgeSlotResolver` if no longer planned.                                                                                |
-| 3   | **Unused Public Alias**                           | `src/ir/mod.rs:93`, `src/lib.rs:22`                                                                                       | `pub type Expr = ExprNode;` is defined and re-exported at the crate root, but never referenced anywhere in the entire workspace (all `Expr` occurrences are enum variants `PropArg::Expr`, `FastPropArg::Expr`, `ComponentAttrVal::Expr`).                                                                                                                               | Remove `pub type Expr` (or mark `#[deprecated]` if external semver compatibility is required).                                                                                                   |
-| 4   | **Unreachable Match Arm**                         | `src/compiler/attrs.rs:183`                                                                                               | `AttrKind::Blocked` already returns early at `src/compiler/attrs.rs:148-153`, so `AttrKind::Normal                                                                                                                                                                                                                                                                       | AttrKind::Blocked =>`at line 183 contains a dead`AttrKind::Blocked` arm.                                                                                                                         | Match `AttrKind::Normal =>` directly (and optionally `AttrKind::Blocked => unreachable!()` or rely on the earlier return). |
-| 5   | **Duplicated Logic**                              | `src/ir/build.rs:336-350, 376-392, 403-453` vs `src/ir/validate.rs:235-244, 263-303, 323-339, 351-360, 388-401`           | `ExecBuilder` (`build.rs`) and wire validation (`validate.rs`) duplicate identical `CleanHtmlValidator` snapshot/feed/restore/dirty sequences for `WriteLocalFieldTernary`, `GuardedAttr` (`pq_str` + quote scanning), `Cond`, `Loop`, `SlotOutlet`, and `ComponentCall`.                                                                                                | Extract small helper methods on `CleanHtmlValidator` (e.g., `feed_guarded_attr`, `feed_ternary_strings`, `feed_branch_pair`) shared by both modules so validation and construction cannot drift. |
-| 6   | **Repetitive Error Mapping**                      | `src/eval/expr/mod.rs:278-295`                                                                                            | `ExprInstr::Call` repeats `.map_err(\|m\| vm_err(VmErrorKind::HostCallFailed(m), sp))` six separate times across the `HostEntry::Slice` and `HostEntry::Ref` match arms.                                                                                                                                                                                                 | Have the `Slice`/`Ref` arms return `Result<TemplateValue, String>` and apply `.map_err(...)` once, or route through a 2-line helper.                                                             |
-| 7   | **Copy-Pasted Inline Prop Loops**                 | `src/eval/ops/component.rs:213-226`                                                                                       | `exec_component_call` duplicates an identical 5-line fixed-array prop evaluation loop for `props.len() <= 4` and `props.len() <= 8`, differing only in array length `4` vs `8`.                                                                                                                                                                                          | Extract a generic helper `eval_inline_props<const N: usize>(&mut self, ...)` and call it for `4` and `8`.                                                                                        |
-| 8   | **Redundant Path Confinement Check**              | `src/service.rs:626-630`                                                                                                  | `resolve_scoped_entry` calls `check_confined_rel(raw_path, ...)` (rejecting leading `/`, `\`, and `\0`) and then immediately checks `!Path::new(raw_path).components().any(\|c\| !matches!(c, CurDir \| Normal(_)))`, which already rejects `RootDir`, `Prefix`, and `ParentDir`.                                                                                        | Fold the `components()` check into `check_confined_rel` (or avoid repeating the prefix check) so confinement is enforced in one canonical place.                                                 |
-| 9   | **Test-Only Duplication (Intentional Trade-off)** | `tests/suite/declarative_engine.rs:37-156`, `tests/suite/perf_bench.rs:364-367`, `tests/suite/cache_and_ssr.rs:2919-2922` | `declarative_engine.rs` mirrors 120 lines of `Wire*` structs matching `ir/mod.rs` for white-box postcard fuzzing, and both `perf_bench.rs` and `cache_and_ssr.rs` copy the 4-line `fnv_shard` function from `cache/resolved.rs:249-252`.                                                                                                                                 | Acceptable for black-box integration tests; consider exposing a `#[doc(hidden)]` or `test-util` helper only if wire schema churn causes test maintenance friction.                               |
+Only 1 intentional test-only trade-off remains noted:
+
+| #   | Severity                | Location                                                                                         | Finding                                                                                                                                                       | Status                                            |
+| --- | ----------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| 1   | **Test-Only Trade-off** | `tests/suite/declarative_engine.rs`, `tests/suite/perf_bench.rs`, `tests/suite/cache_and_ssr.rs` | `declarative_engine.rs` mirrors `Wire*` structs matching `ir/mod.rs` for white-box postcard fuzzing, and `perf_bench.rs`/`cache_and_ssr.rs` copy `fnv_shard`. | Intentional black-box integration test trade-off. |

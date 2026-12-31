@@ -23,12 +23,14 @@ crates/cordis-spec/src/schema/
 ### `crates/cordis-spec/src/schema/mod.rs`
 
 #### Imports & Constants (1–9)
+
 - Internal: `crate::eval::{CompiledSchema, SchemaError}`, `crate::value::{ConfigValue, SerdeGuard, guarded}`.
 - External/Std: `serde::{Deserialize, Serialize}`, `std::collections::BTreeMap`, `std::fmt`, `std::sync::OnceLock`.
 - **`pub(crate) const MAX_SCHEMA_DEPTH: usize = 128;`** (8): Shared recursion ceiling for compilation, runtime validation/resolution, `deep_equal_budgeted`, `hash_config_value_budgeted`, and `SerdeGuard`.
 - **`pub(crate) const MAX_SCHEMA_NODES: usize = 4_096;`** (9): Shared node ceiling for `CompiledSchema::compile_from` and `SchemaType::deserialize` (`SerdeGuard::enter(true, ...)`).
 
 #### Enums & Macros (10–173)
+
 - **`string_formats!` macro & `pub enum StringFormat` (10–34):**
   - 12 variants (`#[serde(rename_all = "kebab-case")]`): `Email` (`"email"`), `Uri` (`"uri"`), `Uuid` (`"uuid"`), `DateTime` (`"date-time"`), `Date` (`"date"`), `Ipv4` (`"ipv4"`), `Ipv6` (`"ipv6"`), `Hostname` (`"hostname"`), `Time` (`"time"`), `Duration` (`"duration"`), `JsonPointer` (`"json-pointer"`), `UriReference` (`"uri-reference"`).
   - Generates `pub const fn as_str(self) -> &'static str` and `pub fn from_name(name: &str) -> Option<Self>`.
@@ -59,6 +61,7 @@ crates/cordis-spec/src/schema/
   - Every recursive child field uses `#[serde(with = "guarded")]` so deserialization/serialization enforces `MAX_SCHEMA_DEPTH`.
 
 #### `SchemaType` Wrapper & Traits (174–222)
+
 - **`pub struct SchemaType { kind: SchemaKind, pub(crate) compiled: OnceLock<Box<CompiledSchema>> }` (174–177):**
   - Boxing `CompiledSchema` keeps `OnceLock<Box<CompiledSchema>>` at 16 bytes (verified in `tests/suite/schema.rs:1987`) and avoids bloating AST nodes that are never compiled directly.
   - `const fn new(kind)` (179–181): Enables `pub const fn` constructors (`boolean`, `string`, `integer`, `number`, etc.).
@@ -67,6 +70,7 @@ crates/cordis-spec/src/schema/
   - `From<SchemaKind>` (193–197), `Clone` (198–202, starts with fresh `OnceLock::new()` so clones don't share mutable/stale state), `PartialEq` (203–207, compares `self.kind == other.kind`), `Debug` (208–212, transparent to `SchemaKind`), `Serialize` (213–217, transparent to `SchemaKind`), `Deserialize` (218–222, wraps `SchemaKind::deserialize` in `SerdeGuard::enter(true, ...)` to enforce `MAX_SCHEMA_NODES`).
 
 #### `Field` & Macros (223–268)
+
 - **`builder_setters!` macro (223–227):** Generates `pub fn $m(mut self, ...) -> Self` fluent setters.
 - **`pub struct Field { pub schema, pub required, pub default, pub description }` (228–245):**
   - `Field::new(schema, required)`, `with_default`, `with_description`.
@@ -79,11 +83,13 @@ crates/cordis-spec/src/schema/
 ### `crates/cordis-spec/src/schema/builders.rs`
 
 #### Imports & Helpers (1–29)
+
 - Imports: `super::{Field, ObjectAdditional, SchemaKind, SchemaType, StringFormat, TupleRest}`, `crate::value::ConfigValue`, `std::collections::{BTreeMap, HashSet}`.
 - `merge_dep_reqs(map, trigger, reqs)` (5–8): Appends required field names to `dependent_required[trigger]` while deduplicating (preserves insertion order).
 - `struct SeqBounds` (9–17) & `seq_builder_setters!` macro (18–29): Shared `min_items`, `max_items`, `unique_items`, `contains`, `min_contains`, `max_contains` state and setters for both `ArrayBuilder` and `TupleBuilder`.
 
 #### Builders (30–124)
+
 - **`ArrayBuilder` (30–41):** Wraps `items: SchemaType` + `SeqBounds`; `build(self) -> SchemaType` produces `SchemaKind::Array`.
 - **`TupleBuilder` (42–59):** Wraps `prefix_items`, `rest` (defaults to `TupleRest::Closed`), and `SeqBounds`; provides `closed()`, `open()`, `rest(schema)`, all `seq_builder_setters!`, and `build()`.
 - **`ObjectBuilder` (60–124):**
@@ -94,6 +100,7 @@ crates/cordis-spec/src/schema/
   - `dependent_required` (102–105), `dependent_schema` (106–109), `dependent_schemas` (110–113), `build()` (114–123).
 
 #### `SchemaType` Constructors, Combinators & Metadata (125–304)
+
 - **Const primitive constructors (126–158):** `boolean()`, `string()`, `string_format(fmt)`, `number()`, `integer()`, `integer_range(min, max)`, `number_range(min, max)`, `integer_exclusive_range(emin, emax)`, `number_exclusive_range(emin, emax)` (backed by private `const fn int_bounds` / `num_bounds`).
 - **Container & combinator constructors (159–224):** `array`, `map`, `object`, `tuple`, `one_of` (string enum), `literal` (`Const`), `enum_values` (`Enum`), `union`, `all_of`, `not` (`#[allow(clippy::should_implement_trait)]`), `conditional`, `ref_def`, `defs`, `with_def`, `with_defs` (merges into existing `SchemaKind::Defs` or wraps `self`), `optional`, `partial`, `required`.
 - **Fluent mutators via `schema_mutators!` (225–243):** `min_len`, `max_len`, `with_format`, `starts_with`, `ends_with`, `contains`, `exclusive_min_f64`, `exclusive_max_f64`, `multiple_of_f64`, `exclusive_min_i64`, `exclusive_max_i64`, `multiple_of_i64`, `min_properties`, `max_properties`, plus `non_empty()` (`self.min_len(1)`).

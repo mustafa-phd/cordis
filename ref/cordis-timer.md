@@ -1,6 +1,6 @@
 # `crates/cordis-timer/` — Line-by-Line Reference & Bloat Audit
 
-`cordis-timer` (`std:timer`) provides Cordis's native fiber-scoped timer and scheduling service (`TimerService`), a zero-dependency Cron parser and next-fire evaluator (`CronSchedule`), an RFC 8536 TZif + POSIX TZ + IANA timezone engine (`CronTimeZone`, behind the default `cron-tz` feature), an exclusion/blackout calendar (`ExclusionCalendar`), and a sharded 4-ary min-heap Tokio scheduler with cooperative cancellation, misfire/overlap/failure policies, standby/drain, lifecycle events, and debounce/throttle helpers.
+`cordis-timer` (`std:timer`) provides Cordis's native fiber-scoped timer and scheduling service (`TimerService`), a zero-dependency Cron parser and next-fire evaluator (`CronSchedule`), an RFC 8536 TZif + POSIX TZ + IANA timezone engine (`CronTimeZone`, behind the default `cron-tz` feature), an exclusion/blackout calendar (`ExclusionCalendar`), extensible custom triggers (`Trigger` trait, `TimerSchedule::Custom`, and `CalendarIntervalTrigger` with TZ/DST policy & fold-anchor clamping), and a sharded 4-ary min-heap Tokio scheduler with cooperative cancellation, misfire/overlap/failure policies, standby/drain, lifecycle events, and debounce/throttle helpers (40 files, 25,077 lines total).
 
 ---
 
@@ -10,50 +10,51 @@
 
 ```text
 crates/cordis-timer/
-├── Cargo.toml                         (63 lines — crate manifest, default `cron-tz` feature, deps)
-├── README.md                          (122 lines — overview, API examples, feature flags)
-├── src/
-│   ├── lib.rs                         (113 lines — `#![forbid(unsafe_code)]`, module wiring, public re-exports)
+├── Cargo.toml                         (35 lines — crate manifest, default `cron-tz` feature, deps)
+├── README.md                          (17 lines — overview, API examples, feature flags)
+├── src/                               (8,372 lines total)
+│   ├── lib.rs                         (65 lines — `#![forbid(unsafe_code)]`, module wiring, public re-exports)
+│   ├── trigger.rs                     (485 lines — `Trigger` trait, `CalendarIntervalTrigger`, `CalendarUnit`, TZ/DST fold-anchor clamping)
 │   ├── tz/                            (RFC 8536 TZif + POSIX TZ + IANA timezone engine, `#[cfg(feature = "cron-tz")]`)
-│   │   ├── mod.rs                     (1110 lines — CronTimeZone, DstRule, DstTransition, POSIX parser, 66-zone fallback table, DstSegmentCache)
-│   │   └── tzif.rs                    (544 lines — TZif v2/v3 binary parser, symlink-confined zoneinfo loader, positive/negative caches)
+│   │   ├── mod.rs                     (CronTimeZone, DstRule, DstTransition, `is_utc_alias`, POSIX parser, fallback table, DstSegmentCache)
+│   │   └── tzif.rs                    (TZif v2/v3 binary parser, `CapDir` symlink-confined zoneinfo loader, positive/negative caches)
 │   ├── calendar/                      (Exclusion / blackout calendar engine)
-│   │   ├── mod.rs                     (601 lines — ExclusionCalendar, CalendarError, builders, normalization, bounded serde)
-│   │   └── eval.rs                    (495 lines — O(log N) skip-jump evaluation, DST fall-back clamping, cron match-end jumps)
+│   │   ├── mod.rs                     (ExclusionCalendar, CalendarError, builders, normalization, bounded serde)
+│   │   └── eval.rs                    (O(log N) skip-jump evaluation, DST fall-back clamping, cron match-end jumps)
 │   ├── cron/                          (5/6/7-field Cron parser & next-fire evaluator)
-│   │   ├── mod.rs                     (279 lines — CronSchedule, CronError, DstPolicy, serde wire format)
-│   │   ├── parse.rs                   (592 lines — presets, named months/DOW, L/W/#, wrap-around ranges, uniform-period detection)
-│   │   └── next.rs                    (603 lines — O(1) uniform/all-days-wild fast paths, calendar search, DST gap/fold resolution, match_end)
+│   │   ├── mod.rs                     (CronSchedule, CronError, DstPolicy, serde wire format)
+│   │   ├── parse.rs                   (presets, named months/DOW, L/W/#, wrap-around ranges, uniform-period detection)
+│   │   └── next.rs                    (O(1) uniform/all-days-wild fast paths, calendar search, DST gap/fold resolution, match_end)
 │   └── service/                       (Native Tokio scheduler & TimerService, `#[cfg(not(target_arch = "wasm32"))]`)
-│       ├── mod.rs                     (660 lines — TimerService, Service impl, scheduling/query/group/standby/drain/debounce/throttle APIs)
-│       ├── types.rs                   (409 lines — TimerKind, TimerSchedule, MisfirePolicy, OverlapPolicy, FailurePolicy, JobOptions, JobContext, events, errors)
-│       ├── handle.rs                  (477 lines — TimerHandle, ScheduledHandle, JobRecord/JobInner atomic state & introspection)
-│       └── scheduler/                 (Sharded 4-ary min-heap Tokio scheduler)
-│           ├── mod.rs                 (845 lines — global runtime registry, TLS CACHED_SCHED, deferred grace reclaimer worker, Scheduler facade)
-│           ├── driver.rs              (456 lines — per-shard single driver_loop, 4-ary min-heap, VirtualClock, drift-checked sleep)
-│           ├── task.rs                (573 lines — TaskState, SlotMeta, JobSlot, Slab, TimerTask enum, next-deadline planning)
+│       ├── mod.rs                     (TimerService, Service impl, scheduling/query/group/standby/drain/debounce/throttle APIs)
+│       ├── types.rs                   (TimerKind, TimerSchedule (incl. `Custom`), MisfirePolicy, OverlapPolicy, FailurePolicy, JobOptions, JobContext, events, errors)
+│       ├── handle.rs                  (TimerHandle, ScheduledHandle, JobRecord/JobInner atomic state & introspection)
+│       └── scheduler/                 (Sharded 4-ary min-heap Tokio scheduler with sharded `running_count`)
+│           ├── mod.rs                 (global runtime registry, TLS CACHED_SCHED, deferred grace reclaimer worker, Scheduler facade)
+│           ├── driver.rs              (per-shard single driver_loop, 4-ary min-heap, VirtualClock, drift-checked sleep)
+│           ├── task.rs                (TaskState, SlotMeta, JobSlot, Slab, TimerTask enum, next-deadline planning)
 │           ├── shard/
-│           │   ├── mod.rs             (455 lines — ShardState, packed 64-bit IDs, fiber/group/name indexes, slot eviction & heap compaction)
-│           │   └── ops.rs             (715 lines — register, cancel, cancel_fiber, pause/resume, trigger, reschedule, interrupt, standby/drain)
+│           │   ├── mod.rs             (ShardState, packed 64-bit IDs, fiber/group/name indexes, slot eviction & heap compaction)
+│           │   └── ops.rs             (register, cancel, cancel_fiber, pause/resume, trigger, reschedule, interrupt, standby/drain)
 │           └── exec/
-│               ├── mod.rs             (604 lines — one-shot & AllowAll/CancelOther execution, cooperative cancel, grace abort, error/event emission)
-│               └── repeat.rs          (569 lines — unified serial/CancelOther/AllowAll repeat dispatch, backoff/misfire/exclusion replanning)
-└── tests/                             (18 files — unified suite, reclaimer fallback binary, perf benchmarks)
-    ├── reclaimer_fallback.rs          (224 lines)
-    ├── perf_bench.rs                  (984 lines)
-    └── suite/                         (16 files; see ref/cordis-timer/tests.md)
+│               ├── mod.rs             (one-shot & AllowAll/CancelOther execution, cooperative cancel, grace abort, error/event emission)
+│               └── repeat.rs          (unified serial/CancelOther/AllowAll repeat dispatch, `RepeatDisposition`, backoff/misfire/exclusion replanning)
+└── tests/                             (19 files, 16,653 lines — unified suite, reclaimer fallback binary, perf benchmarks)
+    ├── reclaimer_fallback.rs          (317 lines)
+    ├── perf_bench.rs                  (1,046 lines)
+    └── suite/                         (17 files, incl. `custom_trigger.rs` (1,215 lines); see ref/cordis-timer/tests.md)
 ```
 
 ### 1.2 Detailed Submodule Reference Docs
 
-| Submodule | Reference Document | Source Files Covered |
-| --- | --- | --- |
-| Timezone & TZif | [ref/cordis-timer/tz.md](./cordis-timer/tz.md) | `src/tz/mod.rs`, `src/tz/tzif.rs` |
-| Exclusion Calendar | [ref/cordis-timer/calendar.md](./cordis-timer/calendar.md) | `src/calendar/mod.rs`, `src/calendar/eval.rs` |
-| Cron Parser & Evaluator | [ref/cordis-timer/cron.md](./cordis-timer/cron.md) | `src/cron/mod.rs`, `src/cron/parse.rs`, `src/cron/next.rs` |
-| TimerService, Types & Handles | [ref/cordis-timer/service.md](./cordis-timer/service.md) | `src/service/mod.rs`, `src/service/types.rs`, `src/service/handle.rs` |
-| Sharded Scheduler Engine | [ref/cordis-timer/scheduler.md](./cordis-timer/scheduler.md) | `src/service/scheduler/{mod,driver,task}.rs`, `shard/{mod,ops}.rs`, `exec/{mod,repeat}.rs` |
-| Integration Tests & Benchmarks | [ref/cordis-timer/tests.md](./cordis-timer/tests.md) | `tests/reclaimer_fallback.rs`, `tests/perf_bench.rs`, `tests/suite/*` |
+| Submodule                      | Reference Document                                           | Source Files Covered                                                                       |
+| ------------------------------ | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| Timezone & TZif                | [ref/cordis-timer/tz.md](./cordis-timer/tz.md)               | `src/tz/mod.rs`, `src/tz/tzif.rs`                                                          |
+| Exclusion Calendar             | [ref/cordis-timer/calendar.md](./cordis-timer/calendar.md)   | `src/calendar/mod.rs`, `src/calendar/eval.rs`                                              |
+| Cron Parser & Evaluator        | [ref/cordis-timer/cron.md](./cordis-timer/cron.md)           | `src/cron/mod.rs`, `src/cron/parse.rs`, `src/cron/next.rs`                                 |
+| TimerService, Types & Handles  | [ref/cordis-timer/service.md](./cordis-timer/service.md)     | `src/service/mod.rs`, `src/service/types.rs`, `src/service/handle.rs`                      |
+| Sharded Scheduler Engine       | [ref/cordis-timer/scheduler.md](./cordis-timer/scheduler.md) | `src/service/scheduler/{mod,driver,task}.rs`, `shard/{mod,ops}.rs`, `exec/{mod,repeat}.rs` |
+| Integration Tests & Benchmarks | [ref/cordis-timer/tests.md](./cordis-timer/tests.md)         | `tests/reclaimer_fallback.rs`, `tests/perf_bench.rs`, `tests/suite/*`                      |
 
 ### 1.3 Internal Module Communication
 
@@ -98,9 +99,9 @@ crates/cordis-timer/
 
 ### 1.4 Cross-Crate Workspace Usage
 
-| Consumer Crate | Files & Lines | Symbols Used & Role |
-| --- | --- | --- |
-| `crates/cordis-cli` | `Cargo.toml:38,64`, `src/runtime/mod.rs:539` | Registers `Arc::new(cordis_timer::TimerService)` as built-in service `"@cordisjs/timer"` in the CLI runtime. |
+| Consumer Crate               | Files & Lines                                 | Symbols Used & Role                                                                                                |
+| ---------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `crates/cordis-cli`          | `Cargo.toml:38,64`, `src/runtime/mod.rs:539`  | Registers `Arc::new(cordis_timer::TimerService)` as built-in service `"@cordisjs/timer"` in the CLI runtime.       |
 | `crates/cordis-package-wasm` | `Cargo.toml:20,54`, `src/bridges/timer.rs:14` | Bridges `TimerService`, `TimerHandle`, `TimerKind`, `CronSchedule` to WASM guest plugins (host-side timer bridge). |
 
 ---
@@ -142,26 +143,7 @@ crates/cordis-timer/
 
 ## Part 3 — Consolidated Exaggerated / Redundant Code Findings
 
-All findings below are verified against exact file paths and line ranges in `crates/cordis-timer/`:
+All major production findings from the initial audit have been resolved on `main`:
 
-1. **Duplicated UTC alias match across 3 functions** — `crates/cordis-timer/src/tz/mod.rs:354`, `:366`, `:443`:
-   - The 5-way match `"UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Z"` is copy-pasted in `resolve_iana`, `CronTimeZone::parse`, and `lookup_iana_zone`.
-   - **Recommendation**: Extract `const fn is_utc_alias(s: &str) -> bool` (or `fn is_utc_alias(s: &str) -> bool`) and call it from all three sites.
-
-2. **Hand-maintained raw OS/arch `O_NOFOLLOW` / `ELOOP` constants** — `crates/cordis-timer/src/tz/tzif.rs:252-288`:
-   - Hardcodes platform-specific `UNIX_O_NOFOLLOW` and `UNIX_ELOOP` integers across Linux/macOS/BSD architectures to avoid a `libc` dependency, falling back to `0` (silently disabling `O_NOFOLLOW`) on unlisted Unix targets.
-   - **Recommendation**: Either document the fallback as an explicit compile-time warning on unknown Unix targets, or gate a minimal `libc` dependency on Unix if full portability is required.
-
-3. **Redundant match arms in `uniform_recip`** — `crates/cordis-timer/src/cron/parse.rs:49-60`:
-   - Six explicit arms (`60`, `300`, `600`, `900`, `1_800`, `3_600`) compute the exact same expression `(u64::MAX / p as u64).wrapping_add(1)` as the wildcard `p =>` arm immediately below them.
-   - **Recommendation**: Collapse the entire `match` to the single formula `(u64::MAX / p as u64).wrapping_add(1)` (the compiler already constant-folds known divisors).
-
-4. **Triple-nested `Option<Option<Option<(Duration, u64)>>>`** — `crates/cordis-timer/src/service/scheduler/exec/mod.rs:453` and `exec/repeat.rs:16-34, 206, 376, 499-515`:
-   - Encodes a 4-state repeat disposition (`Cancelled` / `Stop` / `Continue` / `Backoff(delay, streak)`) as three nested `Option`s, making call sites and pattern matches cryptic.
-   - **Recommendation**: Replace with a 4-variant `enum RepeatDisposition { Cancelled, Stop, Continue, Backoff { delay: Duration, streak: u64 } }`.
-
-5. **Test-suite helper duplication** (detailed in `ref/cordis-timer/tests.md` §3):
-   - `FakeWireTz` defined 3 times in `tests/suite/regressions_and_tzif.rs:355,373,432`.
-   - Howard Hinnant civil-year derivation duplicated in `tests/suite/exclusion_calendar.rs:837-848,991-1001`.
-   - `clock_now_ms` probe inlined in `tests/suite/lifecycle_events.rs:677` despite `common::clock_now_ms` existing.
-   - `DropFlag` defined 3 times in `tests/suite/timer.rs:2378,3794,4166`.
+- **Resolved**: Extracted `is_utc_alias` in `src/tz/mod.rs`, replaced hand-maintained `UNIX_O_NOFOLLOW`/`UNIX_ELOOP` raw constants in `src/tz/tzif.rs` with `cordis_integrity::fs_confinement::CapDir` traversal, replaced the triple-nested `Option<Option<Option<(Duration, u64)>>>` with the explicit `RepeatDisposition` enum in `src/service/scheduler/exec/repeat.rs`, and sharded `running_count` to eliminate contention.
+- **Minor remaining test-only duplication**: Local test helpers (`FakeWireTz`, `DropFlag`) remain scoped inside individual test modules under `tests/suite/` (acceptable test locality; zero production bloat).

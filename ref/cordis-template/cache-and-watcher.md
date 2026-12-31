@@ -6,7 +6,7 @@ Covers:
 - `crates/cordis-template/src/cache/evict.rs` (267 lines)
 - `crates/cordis-template/src/cache/resolved.rs` (452 lines)
 - `crates/cordis-template/src/cache/mod.rs` (554 lines)
-- `crates/cordis-template/src/watcher.rs` (166 lines)
+- `crates/cordis-template/src/cache/watcher.rs` (166 lines)
 
 ---
 
@@ -85,7 +85,7 @@ Content-addressed BLAKE3 template cache with reverse-dependency graph, lazy dire
 
 ---
 
-### 5. `crates/cordis-template/src/watcher.rs`
+### 5. `crates/cordis-template/src/cache/watcher.rs`
 
 Compiled only under `#[cfg(not(target_arch = "wasm32"))]`. Bridges `cordis_fs::Watcher` filesystem events into `TemplateCache` invalidations.
 

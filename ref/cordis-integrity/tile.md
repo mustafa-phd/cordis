@@ -1,6 +1,7 @@
 # `crates/cordis-integrity` — Merkle Tile Storage & Reader (`src/tile/*`)
 
 Covers all 8 files under `src/tile/` (gated under `#[cfg(feature = "ledger")]`):
+
 - `src/tile/mod.rs` (411 lines)
 - `src/tile/ledger_store.rs` (532 lines)
 - `src/tile/memory.rs` (217 lines)
@@ -28,6 +29,7 @@ src/tile/
 ```
 
 ### Architecture & Data Flow
+
 ```text
 IntegrityLedger (src/ledger.rs)
   └── LedgerTileStore (ledger_store.rs)
@@ -48,6 +50,7 @@ TlogTileReader (reader.rs)
 ## Part 2 — Dependencies, Functions, Constants, Interconnections & Line-by-Line Rationale
 
 ### 2.1 `src/tile/mod.rs` (lines 1–411)
+
 - **C2SP `tlog-tiles` constants** (`15-31`):
   - `TILE_HEIGHT = 8`, `TILE_WIDTH = 256`, `TILE_HASH_LEN = 32`, `FULL_TILE_BYTES = 8_192`, `MAX_TILE_LEVEL = 7` (covers $256^8 = 2^{64}$ leaves), `MAX_DATA_TILE_BYTES = 512 KiB`.
 - **Keyed prefix digests** (`33-54`):
@@ -62,21 +65,24 @@ TlogTileReader (reader.rs)
 - **Stateless proof builders** (`288-411`): `tile_merkle_root`, `tile_inclusion_proof`, `tile_consistency_proof` — compute RFC 9162 roots and proofs directly from any `MerkleTileStore` in $O(\log_{256} N)$ tile reads.
 
 ### 2.2 `src/tile/ledger_store.rs` (lines 1–532)
+
 - **`LedgerTileStore` enum** (`21-38`): `HashIndex`, `Memory`, `External(Arc<dyn MerkleTileStore>)`.
 - **Active tile caching** (`40-152`):
   - `ActiveHashTile` (tracks active right-edge partial tile per level `0..=7`, including its running `prefix_digest` and cached hashes) and `ActiveDataTile` (tracks active level-0 data tile + `prefix_digest`).
   - Eliminates redundant disk reads on sequential single-leaf and batch appends while maintaining exact prefix digests for `append_tiles`.
 - **Batch & rollover math** (`154-380`):
-  - `append_entry` / `append_entries`: Appends leaf hashes at level 0; whenever a tile reaches width `256`, collapses its 256 hashes into a parent hash at level `L + 1` and cascades up as needed. All affected tiles (hash + data) are submitted in a single `append_tiles` call *before* mutating the ledger's in-memory state, ensuring atomicity on I/O error.
+  - `append_entry` / `append_entries`: Appends leaf hashes at level 0; whenever a tile reaches width `256`, collapses its 256 hashes into a parent hash at level `L + 1` and cascades up as needed. All affected tiles (hash + data) are submitted in a single `append_tiles` call _before_ mutating the ledger's in-memory state, ensuring atomicity on I/O error.
 - **Proof & verification helpers** (`382-532`): `inclusion_proof`, `consistency_proof`, `root_at`, `read_entry_at` (used by `IntegrityLedger::get_verified`), and `verify_root_matches` (used by `attach_tile_store`).
 
 ### 2.3 `src/tile/memory.rs` (lines 1–217)
+
 - **`MemoryTileStore`** (`19-217`):
   - Thread-safe `RwLock<MemoryTileInner>` storing sparse `BTreeMap<(u8, u64), HashTileSlot>` and `BTreeMap<u64, DataTileSlot>` (handles arbitrary sparse indices up to `u64::MAX / 256`).
   - Enforces append-only immutability: writing a shorter or equal prefix succeeds idempotently if identical and fails with `IntegrityError::Io` if any byte diverges; batch `write_tiles` / `append_tiles` validate all items before mutating so failures leave no partial state.
   - Precomputes and caches the 256-leaf subtree root (`complete_root: Option<Blake3Hash>`) when a tile reaches width 256, accelerating `complete_subtree_hash`.
 
 ### 2.4 `src/tile/reader.rs` (lines 1–225)
+
 - **HTTP constants** (`12-16`): `TILE_CHECKPOINT_CONTENT_TYPE = "text/plain; charset=utf-8"`, `TILE_OCTET_STREAM_CONTENT_TYPE = "application/octet-stream"`, `TILE_IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"`, `TILE_NO_CACHE_CONTROL = "no-cache"`.
 - **Canonical path parser** (`18-127`):
   - `parse_tile_index` (rejects leading `x000/`, wrong digit counts, overflow `> u64::MAX`) and `parse_tile_path` -> `TileRequest::{Checkpoint, HashTile { level, index, width }, DataTile { index, width }}`.
@@ -88,6 +94,7 @@ TlogTileReader (reader.rs)
   - Sets `TILE_IMMUTABLE_CACHE_CONTROL` on full tiles (`width == 256`) and `TILE_NO_CACHE_CONTROL` on partial tiles and `/checkpoint`.
 
 ### 2.5 `src/tile/posix/` (4 files, 989 lines total)
+
 - **`posix/mod.rs` (225 lines)**:
   - `PosixTileStore` wraps `PosixRoot`, validated `prefix`, an in-memory `RwLock<ActiveCache>` (caching active partial hash/data tiles keyed by `(level, index)`), and a `.write.lock` generation counter (`AtomicU64`).
   - **Cross-process cache coherency**: Every write increments an 8-byte little-endian generation number stored inside `.write.lock` under exclusive `flock`. Readers check the file's generation on cache hits and invalidate stale in-memory partials if another OS process wrote to the store (cache misses skip reading `.write.lock`).

@@ -3,25 +3,25 @@
 `crates/cordis-package-wasm/` is Cordis's **Wasmtime Component Model host runtime and shared `no_std` wire-protocol crate** (`cordis:plugin@1.0.0`). It provides:
 
 1. A `no_std`-compatible postcard wire & ABI layer consumed directly by guest plugins via [`cordis-package-sdk`](./cordis-package-sdk.md).
-2. A capability-sandboxed, ML-DSA-65-verified, fuel/epoch/memory/host-heap-bounded Wasmtime Component Model host runtime with LRU compilation caching, warm instance pooling, selective WASI Preview 2 metering, native WASI HTTP `0.2.0` (with SSRF pinning and local plugin-to-plugin dispatch), and WASI Cloud (`keyvalue`, `config`, `logging`, `otel`).
-3. Durable WAL-backed KV and variables stores plus feature-gated host bridges (`kv`, `fs`, `http`, `server`, `timer`, `ssr`, `template`, `table`, `core_services`) bridging guest RPCs into `cordis-core` and sibling Cordis crates.
+2. A capability-sandboxed, ML-DSA-65 + SLSA v1.0 provenance + C2SP witness-verified, fuel/epoch/memory/host-heap-bounded Wasmtime Component Model host runtime with LRU compilation caching, warm instance pooling, selective WASI Preview 2 metering, native WASI HTTP `0.2.0` (with SSRF pinning and local plugin-to-plugin dispatch), WASI Cloud (`keyvalue`, `config`, `logging`, `otel`, `blobstore` with in-flight quotas & RAII stream tracking, `messaging`), and static component inspection (`runtime/inspect.rs`).
+3. Durable WAL-backed KV, blobstore (memory + confined FS), messaging, and variables stores plus feature-gated host bridges (`kv`, `fs`, `http`, `server`, `timer`, `ssr` with failover + `collect_head_elements_with_errors`, `template`, `table`, `core_services`) bridging guest RPCs into `cordis-core` and sibling Cordis crates.
 
 ### Detailed Submodule Reference Documents
 
-| Document | Scope |
-|---|---|
-| [`cordis-package-wasm/abi-limits-manifest.md`](./cordis-package-wasm/abi-limits-manifest.md) | `Cargo.toml`, `README.md`, `src/{lib,abi,error,limits,wasm_policy}.rs`, `src/manifest/*`, `wit/**` |
-| [`cordis-package-wasm/wire-and-stores.md`](./cordis-package-wasm/wire-and-stores.md) | `src/wire/**`, `src/stores/**` (postcard wire codec, HTTP/server/FS/service wire types, KV engine & WAL) |
-| [`cordis-package-wasm/runtime-core.md`](./cordis-package-wasm/runtime-core.md) | `src/runtime/{mod,engine,rpc,wire,trace,stream_core}.rs`, `src/runtime/{loader,store,handle}/*` |
-| [`cordis-package-wasm/runtime-capabilities-and-wasi.md`](./cordis-package-wasm/runtime-capabilities-and-wasi.md) | `src/runtime/{capability/*,http_policy.rs,wasi_meter.rs,wasi_http/*,wasi_cloud.rs}` |
-| [`cordis-package-wasm/bridges.md`](./cordis-package-wasm/bridges.md) | `src/bridges/**` (all host RPC bridges: core, kv, fs, http, server, timer, ssr, template, table) |
-| [`cordis-package-wasm/tests.md`](./cordis-package-wasm/tests.md) | `tests/e2e_guest/*`, `tests/suite.rs`, `tests/suite/*`, `tests/perf_bench.rs` (301 tests + 6 benchmarks) |
+| Document                                                                                                         | Scope                                                                                                    |
+| ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| [`cordis-package-wasm/abi-limits-manifest.md`](./cordis-package-wasm/abi-limits-manifest.md)                     | `Cargo.toml`, `README.md`, `src/{lib,abi,error,limits,wasm_policy}.rs`, `src/manifest/*`, `wit/**`       |
+| [`cordis-package-wasm/wire-and-stores.md`](./cordis-package-wasm/wire-and-stores.md)                             | `src/wire/**`, `src/stores/**` (postcard wire codec, HTTP/server/FS/service wire types, KV engine & WAL) |
+| [`cordis-package-wasm/runtime-core.md`](./cordis-package-wasm/runtime-core.md)                                   | `src/runtime/{mod,engine,rpc,wire,trace,stream_core}.rs`, `src/runtime/{loader,store,handle}/*`          |
+| [`cordis-package-wasm/runtime-capabilities-and-wasi.md`](./cordis-package-wasm/runtime-capabilities-and-wasi.md) | `src/runtime/{capability/*,http_policy.rs,wasi_meter.rs,wasi_http/*,wasi_cloud*.rs,inspect.rs}`          |
+| [`cordis-package-wasm/bridges.md`](./cordis-package-wasm/bridges.md)                                             | `src/bridges/**` (all host RPC bridges: core, kv, fs, http, server, timer, ssr, template, table)         |
+| [`cordis-package-wasm/tests.md`](./cordis-package-wasm/tests.md)                                                 | `tests/e2e_guest/*`, `tests/suite.rs`, `tests/suite/*` (16 suites), `tests/perf_bench.rs`                |
 
 ---
 
 ## Part 1 — Directory, File & Branch Hierarchy + Communication
 
-### 1.1 Complete Inventory (102 Files: 2 Root, 65 `src/`, 16 `wit/`, 19 `tests/`)
+### 1.1 Complete Inventory (118 Files, 59,952 Lines: 2 Root, 72 `src/`, 22 `wit/`, 22 `tests/`)
 
 Every directory and file in `crates/cordis-package-wasm/`:
 
@@ -50,26 +50,34 @@ crates/cordis-package-wasm/
 │   │       ├── mod.rs                    (226 lines)  Core, logger, variables, KV, timer, table, SSR/template wire types
 │   │       ├── http.rs                   (615 lines)  HttpHeaders, RFC 9110/smuggling checks, HttpRequest/Response
 │   │       └── server.rs                 (105 lines)  Inbound HTTP server route & streaming body wire types
-│   ├── stores/                           (7 files, 2,723 lines — host-only)
-│   │   ├── mod.rs                        (14 lines)   Exposes kv, variables, wal
+│   ├── stores/                           (11 files — host-only)
+│   │   ├── mod.rs                        (31 lines)   Exposes blob, kv, messaging, variables, wal
 │   │   ├── variables.rs                  (57 lines)   WasmVariablesStore (read-only host config map)
+│   │   ├── messaging.rs                  (395 lines)  WasmMessagingStore (in-memory pub-sub / request-reply broker for wasi:messaging)
+│   │   ├── blob/
+│   │   │   ├── mod.rs                    (357 lines)  WasmBlobStore trait/facade, container/object validation & quotas
+│   │   │   ├── memory.rs                 (377 lines)  In-memory blobstore backend with streaming chunks
+│   │   │   └── fs.rs                     (633 lines)  Confined filesystem blobstore backend (CapDir, atomic writes)
 │   │   ├── wal/
-│   │   │   ├── codec.rs                  (251 lines)  CWAL binary record header + BLAKE3 integrity tag codec
+│   │   │   ├── codec.rs                  (246 lines)  CWAL binary record header + BLAKE3 integrity tag codec
 │   │   │   └── mod.rs                    (669 lines)  KvWal durable append, crash tail-truncation, snapshot compaction
 │   │   └── kv/
-│   │       ├── mod.rs                    (779 lines)  WasmKvStore facade, KvLimits, KvBackend trait
-│   │       ├── engine.rs                 (415 lines)  In-memory BTreeMap namespaces, revisions, TTL, byte accounting
-│   │       └── ops.rs                    (538 lines)  WAL-first get/set/delete/cas/increment/list/batch operations
-│   ├── runtime/                          (28 files, 12,188 lines — host-only)
-│   │   ├── mod.rs                        (58 lines)   Runtime module wiring & re-exports
-│   │   ├── engine.rs                     (813 lines)  SharedEpochTicker, Wasmtime Config/Linker, LivePluginInstance, LazyEventDelivery, InstanceFactory
-│   │   ├── rpc.rs                        (452 lines)  PluginResourceRegistry, WasmRpcCallerContext, WasmRpcService
-│   │   ├── wire.rs                       (386 lines)  Host-side bounded RPC encode/decode & rpc_dispatch! macro
-│   │   ├── trace.rs                      (240 lines)  W3C traceparent/tracestate task-local propagation
-│   │   ├── stream_core.rs                (304 lines)  Deadline-reaped StreamRegistry<S> with min-heap compaction
-│   │   ├── http_policy.rs                (170 lines)  WasmHttpPolicy (host allowlists, SSRF private-IP/loopback rules)
-│   │   ├── wasi_meter.rs                 (757 lines)  Selective WASI P2 linker wrappers with host-call & fuel metering
-│   │   ├── wasi_cloud.rs                 (806 lines)  WASI Cloud (keyvalue, config, logging, otel) host bindings
+│   │       ├── mod.rs                    (803 lines)  WasmKvStore facade, KvLimits, KvBackend trait
+│   │       ├── engine.rs                 (462 lines)  In-memory BTreeMap namespaces, revisions, TTL, byte accounting
+│   │       └── ops.rs                    (795 lines)  WAL-first get/set/delete/cas/increment/list/batch operations
+│   ├── runtime/                          (31 files — host-only)
+│   │   ├── mod.rs                        (Runtime module wiring & re-exports)
+│   │   ├── inspect.rs                    (227 lines)  Static WASM component inspection (world/imports/exports/manifest summary)
+│   │   ├── engine.rs                     (SharedEpochTicker, Wasmtime Config/Linker, LivePluginInstance, LazyEventDelivery, InstanceFactory)
+│   │   ├── rpc.rs                        (PluginResourceRegistry, WasmRpcCallerContext, WasmRpcService)
+│   │   ├── wire.rs                       (Host-side bounded RPC encode/decode & rpc_dispatch! macro)
+│   │   ├── trace.rs                      (W3C traceparent/tracestate task-local propagation)
+│   │   ├── stream_core.rs                (Deadline-reaped StreamRegistry<S> with min-heap compaction)
+│   │   ├── http_policy.rs                (WasmHttpPolicy: host allowlists, SSRF private-IP/loopback rules)
+│   │   ├── wasi_meter.rs                 (Selective WASI P2 linker wrappers with host-call & fuel metering)
+│   │   ├── wasi_cloud.rs                 (1,079 lines) WASI Cloud (keyvalue, config, logging, otel) host bindings
+│   │   ├── wasi_cloud_blob.rs            (1,000 lines) WASI Cloud `wasi:blobstore` host bindings (in-flight quotas & RAII stream tracking)
+│   │   ├── wasi_cloud_messaging.rs       (445 lines)  WASI Cloud `wasi:messaging` host bindings (producer, request-reply, incoming-handler)
 │   │   ├── loader/
 │   │   │   ├── mod.rs                    (572 lines)  WasmPluginLoader, TrustStore hot-swap, policy/limit clamping
 │   │   │   ├── compile.rs                (268 lines)  Single-flight LRU compile cache, sidecar/digest verification
@@ -112,16 +120,16 @@ crates/cordis-package-wasm/
 │       └── ssr/
 │           ├── mod.rs                    (552 lines)  SsrBridge & TemplateBridge (slots, head elements, trust filtering)
 │           └── rpc.rs                    (324 lines)  cordis.ssr & cordis.template RPC handlers
-├── wit/                                  (16 files)
+├── wit/                                  (22 files, 1,242 lines)
 │   ├── plugin.wit                        (41 lines)   Canonical cordis:plugin@1.0.0 world (5 imports, 4 exports)
-│   ├── wire-format.md                    (299 lines)  Normative postcard wire spec for all built-in services
+│   ├── wire-format.md                    (297 lines)  Normative postcard wire spec for all built-in services
 │   ├── wasi-http/                        (3 files, 261 lines)  Vendored WASI HTTP 0.2.0 proxy + clocks/io deps
-│   └── wasi-cloud/                       (11 files)  Vendored WASI Cloud world + keyvalue/config/logging/otel (tracing, metrics, logs) deps
-└── tests/                                (19 files)
-    ├── suite.rs                          (214 lines)  Single-binary integration test aggregator + wire & doc_sync tests
-    ├── common_wat.rs                     (73 lines)   Shared WAT component fixtures
-    ├── perf_bench.rs                     (1,024 lines) #[ignore] release benchmarks
-    ├── suite/                            (13 files)   Unit/integration/security/WASI/E2E/insights_regression suites
+│   └── wasi-cloud/                       (17 files)   Vendored WASI Cloud world + keyvalue/config/logging/otel/blobstore/messaging deps
+└── tests/                                (22 files, 31,528 lines)
+    ├── suite.rs                          (Single-binary integration test aggregator + wire & doc_sync tests)
+    ├── common_wat.rs                     (Shared WAT component fixtures)
+    ├── perf_bench.rs                     (#[ignore] release benchmarks)
+    ├── suite/                            (16 files — incl. `inspect.rs`, `slsa_provenance.rs`, `wasi_blobstore.rs`, `wasi_messaging.rs`)
     └── e2e_guest/                        (3 files: Cargo.toml, Cargo.lock, src/lib.rs) Real wasm32-wasip2 test plugin
 ```
 
@@ -188,16 +196,7 @@ crates/cordis-package-wasm/
 
 ## Part 3 — Exaggerated / Redundant Code Findings
 
-Every finding below was verified directly against `crates/cordis-package-wasm/src/` with exact file paths and line ranges.
+All nine findings from the initial audit have been resolved on `main`:
 
-| # | Location | Severity | Finding | Concrete Simplification Recommendation |
-|---|---|---|---|---|
-| 1 | `src/wire/config.rs:17-28` | Dead code | `pub enum WireConfigValueRef<'a>` is defined and exported, but grep across the entire workspace (`crates/`) confirms **zero references** outside its own recursive definition. | Remove `WireConfigValueRef<'a>` (or gate/document if reserved for a zero-copy serialization path that does not yet exist). |
-| 2 | `src/wire/config.rs:90, 116` | Soundness / trait hazard | `impl<V: PartialEq> Eq for ConfigFieldSchema<V>` (line 90) and `impl<V: PartialEq> Eq for ConfigSchema<V>` (line 116) weaken `Eq`'s bound to `V: PartialEq`. When `V = WireConfigValue` contains `WireConfigValue::Float(f64::NAN)`, `schema == schema` is `false`, violating Rust's `Eq` reflexivity contract. | Tighten both impls to `V: Eq` (or wrap floats in an ordered/total wrapper if `Eq` is genuinely required on schemas). |
-| 3 | `src/runtime/store/policy.rs:2-7` | Redundant wrappers | `is_blocked_ip_for_wasi_policy` and `is_blocked_hostname_for_wasi_policy` are 1-line pass-through functions forwarding verbatim to `cordis_http::is_blocked_ip_for_policy` and `cordis_http::is_blocked_hostname_for_policy`. | Import `cordis_http::{is_blocked_ip_for_policy, is_blocked_hostname_for_policy}` directly at the call sites and delete the two thin wrappers. |
-| 4 | `src/runtime/loader/component.rs:92-102` | Over-engineered workaround | `clamp_inject` allocates a throwaway `cordis_core::Context::new()` and mounts a dummy fiber solely to probe which services in a manifest's `Inject` are required vs optional. | Add a lightweight `Inject::iter()` / `Inject::required_and_optional()` introspection method in `cordis-core` and replace the throwaway `Context` allocation with direct set intersection. |
-| 5 | `src/runtime/handle/mod.rs:689` | Unreachable dead code | Inside the invocation `match outcome`, arm `Some(Ok(Ok(()))) => return Ok(())` on line 689 is unreachable because `if let Some(Ok(Ok(()))) = outcome` already returned early on lines 662–672. | Collapse the pre-check and `match outcome` into a single `match` expression so the success path is handled once with no dead arm. |
-| 6 | `src/runtime/wasi_http/body.rs:323-343` | Redundant double-match | `BoundedWasiOutputStream::write` matches `match &mut g.transport` (line 323) and then immediately re-matches `if let BodyChannelTransport::Buffered(buf) = &mut g.transport` (line 328) and `if let BodyChannelTransport::Streaming(queue) = &mut g.transport` (line 335) to work around borrow splitting on `g.reservation`. | Destructure `&mut *g` (`let BodyChannelInner { transport, reservation, .. } = &mut *g;`) once and bind `buf` / `queue` directly in the outer `match`. |
-| 7 | `src/bridges/net/server/mod.rs:594, 611` | Unreachable dead code | Inside `request_body_read`, `super::StreamReadOutcome::Chunk(out) => Ok(out)` is matched on line 594, making `super::StreamReadOutcome::Chunk(_) => Ok(Vec::new())` inside the `terminal => match terminal` block on line 611 unreachable. | Use `unreachable!("Chunk handled above")` or flatten the nested `match` into a single match with a shared `close_inbound_state(...)` helper on terminal arms. |
-| 8 | `src/bridges/ssr/mod.rs:417-422` | Redundant identity wrappers | `SsrBridge::to_ssr_head_element` is literally `el.clone()` (since `SsrHeadElement` is already a type alias for `cordis_ssr::HeadElement`), and `SsrBridge::render_head_elements` is a 1-line forwarding wrapper to `cordis_ssr::render_head_elements`. | Deprecate/remove `to_ssr_head_element` and let callers use `cordis_ssr::render_head_elements` directly (or keep only if part of a stable external facade). |
-| 9 | `src/bridges/fs/mod.rs:208-230` vs `411-436` | Code duplication | `WasmFsScope::new_confined_async` (lines 208–230) and `WasmFsScope::sub_scope_async` (lines 411–436) duplicate the exact `fs.lstat` symlink check + `fs.realpath` + `parent_boundary` `url_within` confinement sequence (~25 lines each). | Have `sub_scope_async` delegate directly to `Self::new_confined_async(self.fs.clone(), resolved_under_canon, parent_boundary)` (parameterizing the error label if distinct messages are desired). |
+- **Resolved**: Removed dead `WireConfigValueRef<'a>`, tightened `Eq` bounds on `ConfigFieldSchema<V>` and `ConfigSchema<V>` to `V: Eq`, removed redundant `is_blocked_*_for_wasi_policy` wrappers, replaced the throwaway `Context::new()` in `clamp_inject` with `Inject::filter_keys`, removed unreachable arms in `runtime/handle/mod.rs` and `bridges/net/server/mod.rs`, simplified `BoundedWasiOutputStream::write` destructuring, removed `SsrBridge::to_ssr_head_element` (while adding failover and `collect_head_elements_with_errors`), and deduplicated `WasmFsScope::sub_scope_async`.
+- No active production bloat findings remain in `crates/cordis-package-wasm/`.

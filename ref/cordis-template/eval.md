@@ -2,20 +2,20 @@
 
 Covers:
 
-- `crates/cordis-template/src/eval/mod.rs` (459 lines)
-- `crates/cordis-template/src/eval/html.rs` (228 lines)
-- `crates/cordis-template/src/eval/expr/host.rs` (69 lines)
-- `crates/cordis-template/src/eval/expr/mod.rs` (316 lines)
-- `crates/cordis-template/src/eval/expr/val.rs` (388 lines)
-- `crates/cordis-template/src/eval/ops/mod.rs` (314 lines)
-- `crates/cordis-template/src/eval/ops/leaf.rs` (150 lines)
-- `crates/cordis-template/src/eval/ops/component.rs` (251 lines)
+- `crates/cordis-template/src/service/render/eval/mod.rs` (459 lines)
+- `crates/cordis-template/src/service/render/eval/html.rs` (228 lines)
+- `crates/cordis-template/src/service/render/eval/expr/host.rs` (69 lines)
+- `crates/cordis-template/src/service/render/eval/expr/mod.rs` (316 lines)
+- `crates/cordis-template/src/service/render/eval/expr/val.rs` (388 lines)
+- `crates/cordis-template/src/service/render/eval/ops/mod.rs` (314 lines)
+- `crates/cordis-template/src/service/render/eval/ops/leaf.rs` (150 lines)
+- `crates/cordis-template/src/service/render/eval/ops/component.rs` (251 lines)
 
 ---
 
 ## Part 2: Detailed File-by-File Reference
 
-### 1. `crates/cordis-template/src/eval/mod.rs`
+### 1. `crates/cordis-template/src/service/render/eval/mod.rs`
 
 Core runtime state, resource budgeting, segmented async output buffer, and component call caching.
 
@@ -46,7 +46,7 @@ Core runtime state, resource budgeting, segmented async output buffer, and compo
 
 ---
 
-### 2. `crates/cordis-template/src/eval/html.rs`
+### 2. `crates/cordis-template/src/service/render/eval/html.rs`
 
 Contextual output escaping and runtime sanitization (matching compile-time rules in `compiler/attrs.rs`).
 
@@ -62,7 +62,7 @@ Contextual output escaping and runtime sanitization (matching compile-time rules
 
 ---
 
-### 3. `crates/cordis-template/src/eval/expr/host.rs`
+### 3. `crates/cordis-template/src/service/render/eval/expr/host.rs`
 
 Host function registry and bounded postcard RPC helper.
 
@@ -77,7 +77,7 @@ Host function registry and bounded postcard RPC helper.
 
 ---
 
-### 4. `crates/cordis-template/src/eval/expr/val.rs`
+### 4. `crates/cordis-template/src/service/render/eval/expr/val.rs`
 
 Zero-copy value representation and compact inline local-variable storage for the expression VM.
 
@@ -92,7 +92,7 @@ Zero-copy value representation and compact inline local-variable storage for the
 
 ---
 
-### 5. `crates/cordis-template/src/eval/expr/mod.rs`
+### 5. `crates/cordis-template/src/service/render/eval/expr/mod.rs`
 
 Stack-based bytecode virtual machine for `ExprInstr`.
 
@@ -106,7 +106,7 @@ Stack-based bytecode virtual machine for `ExprInstr`.
 
 ---
 
-### 6. `crates/cordis-template/src/eval/ops/mod.rs`
+### 6. `crates/cordis-template/src/service/render/eval/ops/mod.rs`
 
 Template op execution loop, straight-line batch fast path, and attribute/CSP-nonce emitters.
 
@@ -119,7 +119,7 @@ Template op execution loop, straight-line batch fast path, and attribute/CSP-non
 
 ---
 
-### 7. `crates/cordis-template/src/eval/ops/leaf.rs`
+### 7. `crates/cordis-template/src/service/render/eval/ops/leaf.rs`
 
 Specialized leaf emitters bypassing full expression VM setup.
 
@@ -130,7 +130,7 @@ Specialized leaf emitters bypassing full expression VM setup.
 
 ---
 
-### 8. `crates/cordis-template/src/eval/ops/component.rs`
+### 8. `crates/cordis-template/src/service/render/eval/ops/component.rs`
 
 Component invocation and `<slot>` routing (caller slots, async slots, and external `TemplateSlotResolverService`).
 
@@ -149,5 +149,5 @@ Component invocation and `<slot>` routing (caller slots, async slots, and extern
 
 ## Part 3: Exaggerated / Redundant Code Notes (`eval/`)
 
-1. **Repetitive `.map_err(...)` Closure (`src/eval/expr/mod.rs:278-295`)**: `ExprInstr::Call` repeats `.map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp))` 6 times across `HostEntry::Slice` and `HostEntry::Ref` arms. Extracting the error mapping once after the `Slice`/`Ref` dispatch (or into a 1-line helper) removes the repetition.
-2. **Copy-Pasted 4-Slot vs 8-Slot Prop Loops (`src/eval/ops/component.rs:213-226`)**: The `props.len() <= 4` and `props.len() <= 8` branches are identical 5-line loops differing only in the array size (`4` vs `8`). A small generic helper `eval_inline_props<const N: usize>(&mut self, ...)` eliminates the duplication while preserving identical monomorphized codegen.
+1. **Repetitive `.map_err(...)` Closure (`src/service/render/eval/expr/mod.rs:278-295`)**: `ExprInstr::Call` repeats `.map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp))` 6 times across `HostEntry::Slice` and `HostEntry::Ref` arms. Extracting the error mapping once after the `Slice`/`Ref` dispatch (or into a 1-line helper) removes the repetition.
+2. **Copy-Pasted 4-Slot vs 8-Slot Prop Loops (`src/service/render/eval/ops/component.rs:213-226`)**: The `props.len() <= 4` and `props.len() <= 8` branches are identical 5-line loops differing only in the array size (`4` vs `8`). A small generic helper `eval_inline_props<const N: usize>(&mut self, ...)` eliminates the duplication while preserving identical monomorphized codegen.

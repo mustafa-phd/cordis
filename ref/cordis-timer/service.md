@@ -8,13 +8,14 @@ The `service` module is compiled on all non-WASM targets (`#[cfg(not(target_arch
 
 ## 1. File Map & Internal Communication
 
-| File | Lines | Responsibility |
-| --- | --- | --- |
-| `src/service/mod.rs` | 427 | `TimerService`, `Service` impl, `ScheduledHandle<T>` / `ScheduledInner<T>` (debounce & throttle), scheduling wrappers (`after_in`, `at_in`, `every_in`, `fixed_delay_in`, `cron_in`, `schedule_in`, `try_schedule_in` + `_with_context` variants), query/group/standby/drain APIs. |
-| `src/service/types.rs` | 270 | Default constants, `TimerKind`, `MisfirePolicy`, `FailurePolicy`, `OverlapPolicy`, `JobOptions` (+ builder setters), `TimerSchedule`, `ScheduleError`, `DrainOutcome`, `TimerFailureReason`, `TimerRemovalReason`, lifecycle event payloads & `event_key!` declarations, and `emit_removed`. |
-| `src/service/handle.rs` | 457 | Job flag constants, `JobContext`, `VirtualClock`, `JobExtra`, `ActiveCancelHandle`, `JobState`, and `TimerHandle` (introspection, pause/resume/trigger/interrupt/reschedule/cancel/`next_runs`). |
+| File                    | Lines | Responsibility                                                                                                                                                                                                                                                                               |
+| ----------------------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/service/mod.rs`    | 427   | `TimerService`, `Service` impl, `ScheduledHandle<T>` / `ScheduledInner<T>` (debounce & throttle), scheduling wrappers (`after_in`, `at_in`, `every_in`, `fixed_delay_in`, `cron_in`, `schedule_in`, `try_schedule_in` + `_with_context` variants), query/group/standby/drain APIs.           |
+| `src/service/types.rs`  | 270   | Default constants, `TimerKind`, `MisfirePolicy`, `FailurePolicy`, `OverlapPolicy`, `JobOptions` (+ builder setters), `TimerSchedule`, `ScheduleError`, `DrainOutcome`, `TimerFailureReason`, `TimerRemovalReason`, lifecycle event payloads & `event_key!` declarations, and `emit_removed`. |
+| `src/service/handle.rs` | 457   | Job flag constants, `JobContext`, `VirtualClock`, `JobExtra`, `ActiveCancelHandle`, `JobState`, and `TimerHandle` (introspection, pause/resume/trigger/interrupt/reschedule/cancel/`next_runs`).                                                                                             |
 
 **Cross-crate consumers**:
+
 - `crates/cordis-cli/src/runtime/mod.rs:539`: registers `Arc::new(cordis_timer::TimerService)` as `"@cordisjs/timer"`.
 - `crates/cordis-package-wasm/src/bridges/timer.rs`: uses `TimerService`, `TimerHandle`, `TimerKind`, and `CronSchedule` to bridge host timers into WASM plugins.
 
@@ -23,11 +24,13 @@ The `service` module is compiled on all non-WASM targets (`#[cfg(not(target_arch
 ## 2. `crates/cordis-timer/src/service/mod.rs`
 
 ### Imports & Internal Wiring
+
 - Submodules: `mod handle; mod scheduler; mod types;`.
 - Re-exports `JobContext`, `TimerHandle`, `#[doc(hidden)] __reclaim_test`, and all public types/constants/events from `types`.
 - Imports `cordis_core::{AbortSignal, AbortSubscription, BoxFuture, Context, CoreError, Service, lock::lock}`, `tokio::time::Instant`, and scheduler internals.
 
 ### Debounce & Throttle (`ScheduledState`, `ScheduledInner`, `ScheduledHandle`, `lines 27-190`)
+
 - **`ScheduledState<T>`**: tracks `disposed`, `pending_arg: Option<T>`, `timer: Option<TimerHandle>`, `timer_gen: u64` (guards against stale firing callbacks after cancel/reset), `last_invoked: Option<Instant>`, and `abort_sub: Option<AbortSubscription>`.
 - **`ScheduledInner<T>`**:
   - `trailing_mode: Option<bool>`: `None` = debounce; `Some(false)` = leading-only throttle; `Some(true)` = leading + trailing throttle.
@@ -41,6 +44,7 @@ The `service` module is compiled on all non-WASM targets (`#[cfg(not(target_arch
 - **`ScheduledHandle<T>`**: `Clone`, `Debug`, `call(arg)`, `cancel()`, `dispose()` (alias), `is_disposed()`.
 
 ### `TimerService` (`lines 191-426`)
+
 - Zero-sized `#[derive(Debug, Default, Clone, Copy)] pub struct TimerService;` implementing `cordis_core::Service` with `const NAME: &'static str = "std:timer"` and `type Metadata = ()`.
 - Macros `oneshot_in_pair!` (`lines 197-208`) and `repeat_in_pair!` (`lines 209-219`) generate the ergonomic default-option scheduling pairs:
   - One-shot: `after_in` / `after_in_with_context`, `at_in` / `at_in_with_context` (silently return an empty `TimerHandle(None)` on error).
@@ -60,12 +64,14 @@ The `service` module is compiled on all non-WASM targets (`#[cfg(not(target_arch
 ## 3. `crates/cordis-timer/src/service/types.rs`
 
 ### Constants (`lines 14-20`)
+
 - `DEFAULT_MAX_CONCURRENT_RUNS = 64` (fail-closed cap for `OverlapPolicy::AllowAll`).
 - `DEFAULT_MAX_PENDING_TRIGGERS = 64` (fail-closed queue cap for manual triggers under `AllowAll`).
 - `DEFAULT_MISFIRE_THRESHOLD = Duration::ZERO`.
 - `DEFAULT_PRIORITY = 0` (lower numeric value = higher priority).
 
 ### Enums & Configuration (`lines 23-201`)
+
 - `TimerKind` (`#[repr(u8)]`): `After = 0`, `Every = 1`, `Cron = 2`, `At = 3`, `FixedDelay = 4`.
 - `MisfirePolicy`: `Delay`, `Skip`, `Burst`, `FireOnceNow`.
 - `FailurePolicy`: `Continue` (default), `StopOnError`, `Backoff { initial_delay, max_delay, multiplier }`.
@@ -78,6 +84,7 @@ The `service` module is compiled on all non-WASM targets (`#[cfg(not(target_arch
 - `TimerRemovalReason` (`#[repr(u8)]`): `Completed = 1`, `Cancelled = 2`, `FiberDisposed = 3`, `MaxRuns = 4`, `FailureStopped = 5`, `Drained = 6`.
 
 ### Lifecycle Events & `emit_removed` (`lines 202-269`)
+
 - `define_timer_event_payloads!` generates `TimerStartedPayload`, `TimerCompletedPayload`, `TimerFailedPayload`, `TimerRemovedPayload`, each sharing `(job_id, name, group, kind, timestamp_ms)` plus event-specific fields.
 - `cordis_core::event_key!` registers `"timer/started"`, `"timer/completed"`, `"timer/failed"`, and `"timer/removed"`.
 - `emit_removed(sched_opt, shard_opt, ctx, state)` (`lines 249-269`): uses an atomic double-checked `FLAG_REMOVAL_EMITTED` bit (`Relaxed` fast-check + `fetch_or(..., AcqRel)`) to guarantee at-most-once `"timer/removed"` emission even under concurrent cancellation, eviction, and completion. Lazily builds the payload inside `ctx.emit_with` so there is zero timestamp/clone work if no listeners are attached.
@@ -87,22 +94,26 @@ The `service` module is compiled on all non-WASM targets (`#[cfg(not(target_arch
 ## 4. `crates/cordis-timer/src/service/handle.rs`
 
 ### Atomic Flag Bits & Utilities (`lines 17-38`)
+
 - `FLAG_CANCELLED = 1`, `FLAG_FINISHED = 2`, `FLAG_PAUSED = 4`, `FLAG_RUNNING = 8`, `FLAG_COUNTED = 16`, `FLAG_EVICTED = 32`, `FLAG_STOPPED = 64`, `FLAG_REMOVAL_EMITTED = 128`.
 - `NONE_TS = i64::MIN` (sentinel for `Option<i64>` stored in `AtomicI64`, decoded by `load_ts`).
 - `wait_until(notify, cond)` (`lines 31-38`): lost-wakeup-free async waiter pattern — pins `notify.notified()`, calls `.enable()` before re-checking `cond()`, then `.await`s.
 
 ### `JobContext` (`lines 40-105`)
+
 - `Clone` wrapper around `Arc<JobContextInner>` passed to `*_with_context` jobs.
 - Exposes `job_id`, `run_number`, `scheduled_fire_time_ms`, `fire_time_ms`, `previous_fire_time_ms`, `next_fire_time_ms`, `consecutive_failures`, `is_manual_trigger`, `deadline`, `name`, `group`, `is_cancelled`, and `async fn cancelled(&self)` (backed by `wait_until` on `cancel_notify`).
 - `cancel()` (`line 85`): atomically flips `cancelled` and calls `notify_waiters()` once.
 
 ### `VirtualClock` (`lines 107-166`)
+
 - Bridges Tokio's monotonic `Instant` (which may be paused/auto-advanced in tests via `tokio::time::pause()`) with real wall-clock epoch milliseconds (`cordis_core::now_epoch_ms()`):
   - Captures `(origin_tokio, origin_std, origin_epoch_ms)` at scheduler creation.
   - `rebase_if_skewed(now)` (`lines 128-138`): when the scheduler wakes after an idle period and `tokio` time jumped ahead of `std::time::Instant` by `>= 5s` (e.g., Tokio auto-advance across tests or OS sleep), records `skew_secs` so wall-clock epoch calculation stays anchored.
   - `now_ms_impl(now, force)` (`lines 143-165`): computes `tokio_ms` using `subsec_nanos().div_ceil(1_000_000)` (rounding up sub-ms so wall-clock targets don't wake 1ms early), periodically (at most once per 1000ms, or when `force == true` for wall-clock shards) measures system clock drift against `origin_std.elapsed()`, and updates `drift_ms` if `|measured - prev| >= 50ms` (NTP step / clock jump detection).
 
 ### `JobExtra`, `ActiveCancelHandle`, and `JobState` (`lines 168-358`)
+
 - `JobExtra`: heap-allocated only when `JobOptions != JobOptions::default()`, keeping the common-case `JobState` small. Holds `name: Option<Arc<str>>`, `group: Option<Arc<str>>`, `options: JobOptions`, and `allow_all_active: AtomicUsize`.
 - `ActiveCancelHandle`: pairs `run_gen: u64` with `preempted`/`finished` atomics + `Notify`s for `OverlapPolicy::CancelOther` preemption chaining.
 - `try_acquire_allow_all` / `release_allow_all_counter`: CAS-bounded concurrency limiter for `OverlapPolicy::AllowAll` (`SeqCst` on release to synchronize with `FLAG_STOPPED` checks in `RepeatRunGuard::drop`).
@@ -114,6 +125,7 @@ The `service` module is compiled on all non-WASM targets (`#[cfg(not(target_arch
   - `finish_oneshot` & `mark_terminal`: atomically update flags, decrement `shard.sync.active_count` (if `FLAG_COUNTED` was set), decrement `sched.sync.running_count` + wake `idle_notify`, and wake `cancel_notify` waiters.
 
 ### `TimerHandle` (`lines 360-456`)
+
 - `TimerHandle(Option<Arc<JobState>>)`: `None` represents a no-op/rejected handle from convenience methods (`after_in`, etc.).
 - Option getters generated by `timer_handle_opt_getters!`, state/control methods generated by `field_getters!` (`id`, `name`, `group`, `kind`, `is_cancelled`, `is_active`, `is_paused`, `is_running`, `next_run`, `previous_run`, `runs`, `error_count`, `consecutive_failures`, `last_error_at`, `last_run_duration`, `pause`, `resume`, `trigger`, `interrupt`).
 - `cancel()` / `dispose()`: sets `TimerRemovalReason::Cancelled`, calls `mark_terminal(FLAG_CANCELLED, ...)`, and calls `shard.remove_job_fast` if not already evicted.

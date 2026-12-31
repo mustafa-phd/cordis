@@ -1,6 +1,7 @@
 # `cordis-logger` Tests & Benchmarks — Line-by-Line Reference Documentation
 
 > Files covered:
+>
 > - `crates/cordis-logger/tests/perf_bench.rs` (736 lines)
 > - `crates/cordis-logger/tests/suite/main.rs` (21 lines)
 > - `crates/cordis-logger/tests/suite/common.rs` (123 lines)
@@ -75,6 +76,7 @@ All integration tests are consolidated under `tests/suite/main.rs` so Cargo comp
 ### 2.4 `tests/suite/logger.rs` (Lines 1–6,017)
 
 Comprehensive legacy + regression test suite covering:
+
 - `LogLevelFilter` parsing (`parse_strict` rejecting `254`/`255`, `off`/`silent`, `::` and `:` prefix inheritance, empty-key `""` matching `":foo"`).
 - `LogValue` conversions, `Display` depth cap, `Bindings` layer merge and equality.
 - `Pretty` escaping (C0, C1, DEL, `\x1b`, Bidi overrides, `U+2028`/`U+2029`) and `Json` RFC 8259 `\uXXXX` escaping and non-finite float handling.

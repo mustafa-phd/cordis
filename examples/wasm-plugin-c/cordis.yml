@@ -5,8 +5,8 @@
   name: ./build/cordis_example_wasm_plugin_c.wasm
   source: .
   profile: standard
-  build: ["make"]
-  watch_extensions: ["c", "h", "wit"]
+  build: ['make']
+  watch_extensions: ['c', 'h', 'wit']
   allowed_provides: [example]
   allowed_events: [lifecycle:disposed]
   config:

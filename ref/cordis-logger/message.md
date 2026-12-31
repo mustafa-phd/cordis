@@ -1,6 +1,7 @@
 # `cordis-logger::message` — Line-by-Line Reference Documentation
 
 > Files covered:
+>
 > - `crates/cordis-logger/src/message/mod.rs` (567 lines)
 > - `crates/cordis-logger/src/message/decode.rs` (319 lines)
 

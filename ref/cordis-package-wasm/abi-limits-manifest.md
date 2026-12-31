@@ -55,19 +55,19 @@ This document covers the crate root, ABI constants, host error taxonomy, resourc
 
 Defines the canonical WIT world identifiers, protocol version, and structural bounds shared identically by host (`cordis-package-wasm`) and guest (`cordis-package-sdk`):
 
-| Constant / Type | Value / Definition | Rationale |
-|---|---|---|
-| `WIT_PACKAGE` | `"cordis:plugin@1.0.0"` | Canonical WIT package identifier checked against `wit/plugin.wit` in `doc_sync`. |
-| `WIT_WORLD` | `"plugin"` | World name in `wit/plugin.wit`. |
-| `WASM_ABI_VERSION` | `1u32` | Checked during manifest validation and `GuestInit::abi_version` handshake. |
-| `DEFAULT_MAX_PAYLOAD_BYTES` | `1_048_576` (1 MiB) | Default cap on any single RPC/event/config payload crossing the Component Model boundary. |
-| `MAX_EVENT_HOPS` | `16u8` | Hard ceiling on recursive `emit` → `on-event` → `emit` chains to prevent infinite event loops. |
-| `MAX_TOPIC_LEN`, `MAX_SERVICE_LEN`, `MAX_METHOD_LEN` | `256` bytes each | Prevents unbounded identifier allocations on host hash maps and log lines. |
-| `MAX_CONFIG_NESTING_DEPTH` | `32` | Prevents stack overflow during recursive `WireConfigValue` deserialization/validation. |
-| `MAX_WASI_STDIO_BYTES` | `65_536` (64 KiB) | Default per-invocation stdout/stderr capture cap. |
-| `MAX_TRAP_STDERR_EXCERPT_BYTES` | `4_096` (4 KiB) | Maximum stderr excerpt attached to `WasmHostError::Trap` diagnostics. |
-| `LogLevel` | `enum { Trace, Debug, Info, Warn, Error }` (with `from_u8` / `as_u8` / `as_str`) | Matches `host.log(level: u8, message: string)` without string-parsing overhead. |
-| `WasmCapabilityId` / well-known service names | Constants for `cordis.kv`, `cordis.fs`, `cordis.http`, `cordis.server`, `cordis.timer`, `cordis.ssr`, `cordis.template`, `cordis.logger`, `cordis.variables`, `cordis.table`, `cordis.core` | Single source of truth for service routing and manifest `inject` / `provide` declarations. |
+| Constant / Type                                      | Value / Definition                                                                                                                                                                          | Rationale                                                                                      |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `WIT_PACKAGE`                                        | `"cordis:plugin@1.0.0"`                                                                                                                                                                     | Canonical WIT package identifier checked against `wit/plugin.wit` in `doc_sync`.               |
+| `WIT_WORLD`                                          | `"plugin"`                                                                                                                                                                                  | World name in `wit/plugin.wit`.                                                                |
+| `WASM_ABI_VERSION`                                   | `1u32`                                                                                                                                                                                      | Checked during manifest validation and `GuestInit::abi_version` handshake.                     |
+| `DEFAULT_MAX_PAYLOAD_BYTES`                          | `1_048_576` (1 MiB)                                                                                                                                                                         | Default cap on any single RPC/event/config payload crossing the Component Model boundary.      |
+| `MAX_EVENT_HOPS`                                     | `16u8`                                                                                                                                                                                      | Hard ceiling on recursive `emit` → `on-event` → `emit` chains to prevent infinite event loops. |
+| `MAX_TOPIC_LEN`, `MAX_SERVICE_LEN`, `MAX_METHOD_LEN` | `256` bytes each                                                                                                                                                                            | Prevents unbounded identifier allocations on host hash maps and log lines.                     |
+| `MAX_CONFIG_NESTING_DEPTH`                           | `32`                                                                                                                                                                                        | Prevents stack overflow during recursive `WireConfigValue` deserialization/validation.         |
+| `MAX_WASI_STDIO_BYTES`                               | `65_536` (64 KiB)                                                                                                                                                                           | Default per-invocation stdout/stderr capture cap.                                              |
+| `MAX_TRAP_STDERR_EXCERPT_BYTES`                      | `4_096` (4 KiB)                                                                                                                                                                             | Maximum stderr excerpt attached to `WasmHostError::Trap` diagnostics.                          |
+| `LogLevel`                                           | `enum { Trace, Debug, Info, Warn, Error }` (with `from_u8` / `as_u8` / `as_str`)                                                                                                            | Matches `host.log(level: u8, message: string)` without string-parsing overhead.                |
+| `WasmCapabilityId` / well-known service names        | Constants for `cordis.kv`, `cordis.fs`, `cordis.http`, `cordis.server`, `cordis.timer`, `cordis.ssr`, `cordis.template`, `cordis.logger`, `cordis.variables`, `cordis.table`, `cordis.core` | Single source of truth for service routing and manifest `inject` / `provide` declarations.     |
 
 ### `src/wasm_policy.rs` (23 lines)
 
@@ -117,7 +117,7 @@ Exhaustive per-plugin sandbox budget struct (`#[derive(Debug, Clone, PartialEq, 
 
 - `WasmResourceLimits::from_profile(profile)` and `Default::default()` (`Standard`).
 - `validate(&self) -> Result<(), WasmHostError>`: enforces invariants (non-zero memory/payload/duration caps, `max_payload_bytes <= HARD_MAX_PAYLOAD_BYTES`, `max_event_hops <= MAX_EVENT_HOPS`, valid stack/cache bounds).
-- `clamp_to(&self, ceiling: &WasmResourceLimits) -> WasmResourceLimits`: component-wise `min()` clamping so a plugin manifest can only *tighten* host-configured resource ceilings, never widen them.
+- `clamp_to(&self, ceiling: &WasmResourceLimits) -> WasmResourceLimits`: component-wise `min()` clamping so a plugin manifest can only _tighten_ host-configured resource ceilings, never widen them.
 - `effective_fuel(stage)` / `effective_timeout(stage)`: stage-aware budget lookup for `Apply`, `OnEvent`, `OnCall`, and `Dispose`.
 
 ---

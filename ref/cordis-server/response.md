@@ -37,7 +37,7 @@ This document covers the four files in `crates/cordis-server/src/response/`: the
 
 - `send_file` & `download` (`lines 451-464`, native + `static-files`): Delegate to `file::native::serve_single_file`, with `download` setting `ContentDisposition::attachment_filename(filename)?`.
 - `#[cfg(feature = "ssr")]` (`lines 466-528`):
-  - `apply_ssr_options_inner` (`lines 468-476`): Applies status and headers from `cordis_ssr::RenderOptions` via `RefCell`. _(See Part 3 Finding #14.)_
+  - `apply_ssr_options_inner` (`lines 468-476`): Applies status and headers from `cordis_ssr::RenderOptions` via `impl cordis_ssr::SsrHeaderSink for HttpResponseData` (no `RefCell`).
   - `set_html_with_options`, `set_prepared_stream`, `set_html_stream_prepared`, `set_html_stream_with_options` (validating CSP nonces with `is_valid_csp_nonce` and failing closed with 500 `text/plain` + `nosniff` if nonce resolution fails).
 
 ---
@@ -82,8 +82,8 @@ Shared file-serving engine powering both `middleware/static_files.rs` and single
 ### Native File Engine (`pub(crate) mod native`, Lines 176-928)
 
 - `INLINE_STATIC_LIMIT = 64 * 1024` (`line 192`): Files <= 64 KiB are read inline into `NativeBytes`; larger files stream via `StaticNativeStream`.
-- `SegBuf<'a>` (`lines 195-223`): 16-slot stack buffer with `Vec` spill for path segments. _(See Part 3 Finding #12.)_
-- `StaticNativeStream` (`lines 231-282`): Streams `cordis_fs::ByteStream` chunks while enforcing exact `rem: u64` length (erroring if the file grows or truncates mid-transfer). _(Note: duplicated with `ExactLengthStream` in `ntex.rs` — see Part 3 Finding #9.)_
+- `SegBuf<'a>` (`lines 195-223`): Thin wrapper over `crate::InlineBuf<&str, 16>` for path segments.
+- `StaticNativeStream` (`lines 231-282`): Streams `cordis_fs::ByteStream` chunks while enforcing exact `rem: u64` length (erroring if the file grows or truncates mid-transfer). Delegates exact-length accounting to `ExactLengthStream` in `response/body.rs` without double-wrapping.
 - Path & precompression helpers (`lines 284-339`):
   - `resolve_root_url`, `push_segments`, `push_file_variants` (prepends `.zst`/`.br`/`.gz` candidates before the uncompressed logical URL), `negotiate_precompressed` (uses `accept::encoding_q_triple` sorted by `q` desc, then zstd > br > gzip), `format_etag` (`W/"{size:x}-{mtime_ms:x}[-{pre}]"` on a 64-byte stack buffer).
 - `consume_or_stream_body` & `finalize_opened_body` (`lines 341-403`): Validates `OpenedBody::Inline` length against `s.size` (triggering `VersionMismatch` retry if changed), slices ranges zero-copy on inline `NativeBytes`, or opens a sliced stream with optimistic concurrency version (`s.version.take()`).

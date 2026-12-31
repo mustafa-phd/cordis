@@ -1,6 +1,6 @@
 # `cordis-package-sdk` — Line-by-Line Reference & Bloat Audit
 
-This reference documents `crates/cordis-package-sdk/`, the `#![no_std]` + `alloc` WebAssembly Component Model guest SDK for writing sandboxed Cordis plugins targeting `cordis:plugin@1.0.0`, `wasi:http/proxy@0.2.0`, and WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`, `wasi:otel/{tracing,metrics,logs}`).
+This reference documents `crates/cordis-package-sdk/` (20 files, 8,336 lines total — 4,419 lines in `src/`, 3,834 lines in `tests/`), the `#![no_std]` + `alloc` WebAssembly Component Model guest SDK for writing sandboxed Cordis plugins targeting `cordis:plugin@1.0.0`, `wasi:http/proxy@0.2.0`, and WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`, `wasi:otel/{tracing,metrics,logs}`, `wasi:blobstore` with 64 KiB chunk streaming & single-chunk `io::Write`, `wasi:messaging`).
 
 ## Detailed Reference Index
 
@@ -28,13 +28,13 @@ crates/cordis-package-sdk/
 │   ├── rpc/
 │   │   ├── mod.rs                  # rpc_fns!/callback_wrappers! macros; fs, timer, env, variables, server, ssr RPC clients
 │   │   ├── kv.rs                   # kv free functions + scoped KvStore handle (postcard/UTF-8/CAS/batch)
-│   │   ├── logger.rs               # logger free functions + scoped Logger with size_hint DoS guard
+│   │   ├── logger.rs               # logger free functions, formatted logging helpers/macros + scoped Logger with size_hint DoS guard
 │   │   └── http.rs                 # http free functions + RAII HttpResponseStream / HttpRequestStream
 │   ├── wasi_http/
 │   │   ├── mod.rs                  # wit_bindgen wasi:http@0.2.0 proxy, Method/Scheme, Request/Response, IntoResponse, HttpHandler, export macros
 │   │   ├── error.rs                # 39-variant ErrorCode, HttpError, sanitized to_response(), IntoErrorResponse
 │   │   └── transport.rs            # IncomingBodyStream, OutgoingBodyWriter, ResponseWriter, PendingOutgoingResponse, poll_ready/wait_any/wait_all
-│   └── wasi_cloud.rs               # wit_bindgen wasi-cloud-sdk; kv, config, logging, tracing (OTel SpanGuard), metrics, logs
+│   └── wasi_cloud.rs               # wit_bindgen wasi-cloud-sdk; kv, config, logging, tracing (OTel SpanGuard), metrics, logs, blobstore (64 KiB streaming & io::Write), messaging
 └── tests/
     ├── perf_bench.rs               # 19-case #[ignore] performance benchmark suite
     └── suite/
@@ -81,14 +81,7 @@ crates/cordis-package-sdk/
 
 ## Part 3 — Exaggerated / Redundant Code Findings
 
-1. **Duplicated Inline-vs-Heap Collection Loop in `flat_wire`** — `crates/cordis-package-sdk/src/config.rs:250-264` & `322-338`
-   - **Finding**: `ArraySeed::visit_seq` and `ObjectSeed::visit_seq` repeat the exact same `if len <= INLINE_CAP { reserve_slots + indexed set loop } else { Vec::with_capacity(len.min(MAX_PREALLOC_CAP)) + push loop + extend_from_slice }` boilerplate.
-   - **Recommendation**: Add a generic `SmallBuf::try_fill<E>(&mut self, len: usize, default: T, mut next: impl FnMut() -> Result<T, E>) -> Result<Option<usize>, E>` helper and call it from both visitors.
+All three findings from the initial audit have been resolved on `main`:
 
-2. **Redundant One-Line Forwarding Wrapper in `wasi_http/transport.rs`** — `crates/cordis-package-sdk/src/wasi_http/transport.rs:268-270`
-   - **Finding**: `fn map_error_code(code: &types::ErrorCode) -> HttpError { map_wit_error_code(code) }` adds an unnecessary indirection around `map_wit_error_code`, which is already in scope via `super::*` (`src/wasi_http/mod.rs:11`).
-   - **Recommendation**: Delete `map_error_code` and call `map_wit_error_code` directly at the 5 call sites in `transport.rs`.
-
-3. **Dead Native Handle-Tracking Fields & Tautological `debug_assert!` in `IncomingBodyStream`** — `crates/cordis-package-sdk/src/wasi_http/transport.rs:44-45, 469-477, 495-499`
-   - **Finding**: On non-`wasm32` targets, `IncomingBodyStream` stores `stream_open: bool` and `body_open: bool`, which are never read anywhere except in `close_handles()`, where `debug_assert!(!self.stream_open, ...)` is immediately preceded by `if self.stream_open { self.stream_open = false; }` (making the assertion tautologically true).
-   - **Recommendation**: Remove `stream_open`, `body_open`, `close_handles()`, and the native `Drop` impl for `IncomingBodyStream`.
+- **Resolved**: Extracted `SmallBuf::try_fill` in `src/config.rs` (eliminating the duplicated inline-vs-heap collection loop across `ArraySeed` and `ObjectSeed`), deleted the redundant `map_error_code` wrapper in `src/wasi_http/transport.rs`, and removed the dead non-`wasm32` `stream_open`/`body_open` fields and tautological `debug_assert!` from `IncomingBodyStream`.
+- No active production bloat findings remain in `crates/cordis-package-sdk/`.

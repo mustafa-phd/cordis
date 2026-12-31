@@ -21,78 +21,79 @@ Detailed file-by-file, symbol-by-symbol, and line-by-line documentation is split
 - [Response, File Responder & `IntoResponse` (`src/response/`)](cordis-server/response.md) — `mod.rs`, `body.rs`, `file.rs`, `into.rs`
 - [Server Core, State, Groups, Unix Socket & ntex Adapter (`src/server/`)](cordis-server/server-core-ntex.md) — `mod.rs`, `state.rs`, `group.rs`, `unix_socket.rs`, `ntex.rs`
 - [Dispatch Pipeline & Radix Router (`src/server/dispatch/`, `src/server/router/`)](cordis-server/server-dispatch-router.md) — `dispatch/{mod,error,timeout}.rs`, `router/{mod,radix}.rs`
-- [Integration Tests & Benchmarks (`tests/`)](cordis-server/tests.md) — `perf_bench.rs` and all 13 files under `tests/suite/`
+- [Integration Tests & Benchmarks (`tests/`)](cordis-server/tests.md) — `perf_bench.rs` and all 14 files under `tests/suite/`
 
 ---
 
 ## Part 1 — Directory, File & Branch Hierarchy + Communication
 
-### 1.1 Complete Directory & File Tree (52 Files)
+### 1.1 Complete Directory & File Tree (53 Files, 31,079 Lines)
 
 ```text
 crates/cordis-server/
-├── Cargo.toml                            (52 lines)   Package manifest, features, target-specific deps
-├── README.md                             (21 lines)   Crate summary and quick-start snippet
+├── Cargo.toml                            (51 lines)   Package manifest, features, target-specific deps
+├── README.md                             (20 lines)   Crate summary and quick-start snippet
 ├── src/
-│   ├── lib.rs                            (147 lines)  Crate root, helper macros, public re-exports, config_schema()
-│   ├── error.rs                          (109 lines)  HttpError, ServerError, default_status_message()
-│   ├── events.rs                         (15 lines)   Cordis event keys: server/{request,route-check,route-request,error}
-│   ├── extract.rs                        (172 lines)  FromRef, FromRequestParts, FromRequest, Path/Query/Form/State/Extension/MatchedPath, Handler<T>
-│   ├── protocol.rs                       (313 lines)  Portable wasm32 config/protocol/route descriptor types + zeroize TLS config
-│   ├── tls.rs                            (47 lines)   Native rustls/ntex TlsServerConfig builder (PEM/DER, mTLS, ALPN, PQ-KEX, TLS versions)
-│   ├── wasm.rs                           (6 lines)    WasmPluginHandler & WasmHttpHandler function type aliases
+│   ├── lib.rs                            (231 lines)  Crate root, InlineBuf<T, N>, helper macros, public re-exports, config_schema() & middleware schemas
+│   ├── error.rs                          (109 lines)  HttpError, ServerError, default_status_message() (incl. 422 on wasm32)
+│   ├── events.rs                         (14 lines)   Cordis event keys: server/{request,route-check,route-request,error}
+│   ├── extract.rs                        (209 lines)  FromRef, FromRequestParts (incl. metadata extractors), FromRequest, Path/Query/Form/State/Extension/MatchedPath/CookieJar/SignedCookieJar, Handler<T>
+│   ├── protocol.rs                       (334 lines)  Portable wasm32 config/protocol/route descriptor types + zeroize TLS config
+│   ├── tls.rs                            (46 lines)   Native rustls/ntex TlsServerConfig builder (PEM/DER, mTLS, ALPN, PQ-KEX, TLS versions)
+│   ├── wasm.rs                           (5 lines)    WasmPluginHandler & WasmHttpHandler function type aliases
 │   ├── http/
-│   │   ├── mod.rs                        (117 lines)  Header/method/query/Vary/HTTP-date/status helpers
-│   │   ├── accept.rs                     (317 lines)  RFC 9110 Accept/Accept-Encoding/Accept-Language content negotiation
-│   │   ├── compression.rs                (42 lines)   Native response compression & streaming request decompression helpers
-│   │   ├── cookie.rs                     (154 lines)  Cookie parsing, Set-Cookie formatting, BLAKE3-keyed signed cookies + key rotation
-│   │   └── sse.rs                        (233 lines)  Server-Sent Events formatting (SseEvent) & native Sse streaming channel
+│   │   ├── mod.rs                        (142 lines)  Header/method/query/Vary/unified HTTP-date cache/status helpers
+│   │   ├── accept.rs                     (316 lines)  RFC 9110 Accept/Accept-Encoding/Accept-Language content negotiation
+│   │   ├── compression.rs                (41 lines)   Native response compression & streaming request decompression helpers
+│   │   ├── cookie.rs                     (252 lines)  Cookie parsing, CookieJar, SignedCookieJar, Set-Cookie formatting, BLAKE3-keyed signed cookies + key rotation
+│   │   └── sse.rs                        (232 lines)  Server-Sent Events formatting (SseEvent) & native Sse streaming channel
 │   ├── middleware/
-│   │   ├── mod.rs                        (20 lines)   Feature-gated middleware submodules & register() re-exports
-│   │   ├── acl.rs                        (81 lines)   Host ACL middleware (exact + wildcard/suffix matching, 64-bit len bloom mask)
-│   │   ├── cors.rs                       (264 lines)  CORS middleware (preflight, origin authority fast-path, precompiled headers)
-│   │   ├── forwarded.rs                  (89 lines)   X-Forwarded-* / RFC 7239 Forwarded parsing with TrustProxyMatcher
-│   │   ├── rate_limit.rs                 (314 lines)  16-shard fixed-window rate limiter with intrusive slot arena & bounded expiry
-│   │   ├── static_files.rs               (336 lines)  Static directory server, glob include/exclude, precompressed variants, SPA fallback
-│   │   └── tracing.rs                    (293 lines)  Structured logfmt access logger with background writer thread & on_response_sync hook
+│   │   ├── mod.rs                        (19 lines)   Feature-gated middleware submodules & register() re-exports
+│   │   ├── acl.rs                        (58 lines)   Host ACL middleware (exact + wildcard/suffix matching, 64-bit len bloom mask)
+│   │   ├── cors.rs                       (303 lines)  CORS middleware (strict Exact/List origin & allowed_headers validation, preflight, precompiled headers)
+│   │   ├── forwarded.rs                  (350 lines)  Right-to-left X-Forwarded-* / RFC 7239 Forwarded parsing with escaped host cache & TrustProxyMatcher
+│   │   ├── rate_limit.rs                 (414 lines)  16-shard cache-padded fixed-window rate limiter indexed by precomputed hash
+│   │   ├── static_files.rs               (397 lines)  Static directory server, glob include/exclude, precompressed variants, SPA fallback
+│   │   └── tracing.rs                    (301 lines)  Structured logfmt access logger with background writer thread & on_response_sync hook
 │   ├── request/
-│   │   ├── mod.rs                        (654 lines)  Request (2-word handle), RequestInner, LazyRequestData, body/header/cookie/param/state APIs
-│   │   ├── body.rs                       (175 lines)  RequestBody (Buffered/NativeStream/Stream), BodyLimit enforcement, decompression
-│   │   └── params.rs                     (309 lines)  MatchedParams (inline 4-slot / Vec), ParamVal, RouteParams, ParamsDeserializer
+│   │   ├── mod.rs                        (789 lines)  Request (2-word handle), RequestInner, LazyRequestData, body/header/cookie/param/state APIs
+│   │   ├── body.rs                       (174 lines)  RequestBody (Buffered/NativeStream/Stream), BodyLimit enforcement, decompression
+│   │   └── params.rs                     (308 lines)  MatchedParams (inline 4-slot / Vec), ParamVal, RouteParams, ParamsDeserializer
 │   ├── response/
-│   │   ├── mod.rs                        (529 lines)  Response (Arc<ResponseSlot>), ResponseBatch, security headers, SSR/streaming helpers
-│   │   ├── body.rs                       (312 lines)  FinalizedBody, HttpResponseData, ResponseParts, ResponseRef, ContentDisposition, trailers
-│   │   ├── file.rs                       (929 lines)  Shared file responder: Range/ETag/If-None-Match/If-Range, RootCache TOCTOU guard, NamedFile
-│   │   └── into.rs                       (257 lines)  IntoResponse, IntoResponseParts, Json, Html, Text, Postcard, Redirect, AppendHeaders
+│   │   ├── mod.rs                        (531 lines)  Response (Arc<ResponseSlot>), ResponseBatch, security headers, SsrHeaderSink impl, SSR/streaming helpers
+│   │   ├── body.rs                       (362 lines)  ExactLengthStream, FinalizedBody, HttpResponseData, ResponseParts, ResponseRef, ContentDisposition, trailers
+│   │   ├── file.rs                       (1025 lines) Shared file responder: Range/ETag/If-None-Match/If-Range, TTL RootCache TOCTOU guard, NamedFile
+│   │   └── into.rs                       (276 lines)  IntoResponse, IntoResponseParts, Json, Html, Text, Postcard, Redirect, AppendHeaders
 │   └── server/
-│       ├── mod.rs                        (578 lines)  Server service, Cordis Service impl, route/group/hook/fallback/state registration, listen/close
-│       ├── state.rs                      (304 lines)  ServerState, DispatchSnapshot, cache-line padded atomics, thread-local Weak snapshot cache
-│       ├── group.rs                      (200 lines)  RouteGroup scoped prefix/options/hooks builder
-│       ├── unix_socket.rs                (61 lines)   Unix domain socket listener binding, stale socket cleanup, chmod permissions
-│       ├── ntex.rs                       (583 lines)  ntex HttpServer runner, thread-local PayloadSlab, eager body poll, H1/H2 trailers & framing
+│       ├── mod.rs                        (584 lines)  Server service, Cordis Service impl, route/group/hook/fallback/state registration, listen/close
+│       ├── state.rs                      (307 lines)  ServerState, DispatchSnapshot, cache-line padded atomics, thread-local Weak snapshot cache
+│       ├── group.rs                      (199 lines)  RouteGroup scoped prefix/options/hooks builder
+│       ├── unix_socket.rs                (60 lines)   Unix domain socket listener binding, stale socket cleanup, chmod permissions
+│       ├── ntex.rs                       (548 lines)  ntex HttpServer runner, thread-local PayloadSlab, eager body poll, H1/H2 trailers & framing
 │       ├── dispatch/
-│       │   ├── mod.rs                    (541 lines)  End-to-end request pipeline, pre_handlers, middlewares, route chain, fallback, on_send, compression
-│       │   ├── error.rs                  (128 lines)  Scoped/global on_error hooks, ServerErrorEvent, Legacy & RFC 9457 ProblemDetails rendering
-│       │   └── timeout.rs                (137 lines)  RequestDeadline (lazy tokio::time::Sleep), DeadlineState pause/resume, with_deadline()
+│       │   ├── mod.rs                    (565 lines)  End-to-end request pipeline, pre_handlers, middlewares, route chain, fallback, on_send, compression
+│       │   ├── error.rs                  (127 lines)  Scoped/global on_error hooks, ServerErrorEvent, Legacy & RFC 9457 ProblemDetails rendering
+│       │   └── timeout.rs                (136 lines)  RequestDeadline (lazy tokio::time::Sleep), DeadlineState pause/resume, with_deadline()
 │       └── router/
-│           ├── mod.rs                    (395 lines)  RouterTable, RouteEntry, CompiledRouter, PrefixIndex, NamedRouteIndex, method masks
-│           └── radix.rs                  (750 lines)  Compressed radix tree, InlineMatcher (SWAR find_byte), single-pass lookup, url_for()
+│           ├── mod.rs                    (394 lines)  RouterTable, RouteEntry, CompiledRouter, PrefixIndex, NamedRouteIndex, method masks
+│           └── radix.rs                  (757 lines)  Compressed radix tree, unified InlineMatcher::match_with, visitor-based single-pass lookup, url_for()
 └── tests/
-    ├── perf_bench.rs                     (852 lines)  Standalone micro/e2e performance benchmark harness (#[ignore])
+    ├── perf_bench.rs                     (851 lines)  Standalone micro/e2e performance benchmark harness (#[ignore])
     └── suite/
-        ├── main.rs                       (35 lines)   Integration test binary entry point declaring 12 submodules
-        ├── common.rs                     (1118 lines) Shared test server helpers, raw HTTP/1.1 & TLS clients, assertions
-        ├── arch_pass.rs                  (562 lines)  Architecture pass: snapshot caching, zero-alloc params, dispatch invariants
-        ├── compression_and_streaming.rs  (3375 lines) Compression, request decompression, streaming, chunked/H2 trailers, SSE
-        ├── extractors_and_routing.rs     (1184 lines) Extractors, typed handlers, radix/optional/wildcard routing, url_for, groups
-        ├── fixes_and_features.rs         (1627 lines) Regression tests for security headers, cookies, Range, timeouts, error formats, SSR
-        ├── hotpath_zero_alloc.rs         (276 lines)  Counting allocator tests enforcing zero-allocation hot paths
-        ├── params_cookies_tracing.rs     (824 lines)  ParamsDeserializer, signed cookies/key rotation, tracing logfmt & backpressure
-        ├── payload_slab.rs               (956 lines)  PayloadSlab lifecycle, eager polling, off-thread promotion, overflow drop queue
-        ├── perf_and_file_responder.rs    (813 lines)  NamedFile, SendFileOptions, RootCache TOCTOU/symlink escape checks, caching
-        ├── routing_and_middleware.rs     (5472 lines) Comprehensive routing, ACL, CORS, forwarded, rate-limit, static files, TLS/mTLS
-        ├── scoped_error_hooks.rs         (484 lines)  Scoped on_error longest-prefix resolution, RouteGroup hooks, fallback errors
-        └── unix_socket.rs                (372 lines)  Unix domain socket binding, mode bits, stale cleanup, client requests
+        ├── main.rs                       (36 lines)   Integration test binary entry point declaring 13 submodules
+        ├── common.rs                     (1147 lines) Shared test server helpers, raw HTTP/1.1 & TLS clients, TlsProbeErr, assertions
+        ├── arch_pass.rs                  (561 lines)  Architecture pass: snapshot caching, zero-alloc params, dispatch invariants
+        ├── compression_and_streaming.rs  (3446 lines) Compression, request decompression, streaming, chunked/H2 trailers, SSE
+        ├── extractors_and_routing.rs     (1291 lines) Extractors, typed handlers, radix/optional/wildcard routing, url_for, groups
+        ├── fixes_and_features.rs         (1981 lines) Regression tests for security headers, cookies, Range, timeouts, error formats, SSR
+        ├── hotpath_zero_alloc.rs         (275 lines)  Counting allocator tests enforcing zero-allocation hot paths
+        ├── http_conformance.rs           (543 lines)  RFC 9112/9113 HTTP/1.1 & HTTP/2 conformance checks
+        ├── params_cookies_tracing.rs     (1071 lines) ParamsDeserializer, signed cookies/key rotation, tracing logfmt & backpressure
+        ├── payload_slab.rs               (955 lines)  PayloadSlab lifecycle, eager polling, off-thread promotion, overflow drop queue
+        ├── perf_and_file_responder.rs    (1371 lines) NamedFile, SendFileOptions, RootCache TTL/TOCTOU/symlink escape checks, caching
+        ├── routing_and_middleware.rs     (5690 lines) Comprehensive routing, ACL, CORS, forwarded, rate-limit, static files, TLS/mTLS
+        ├── scoped_error_hooks.rs         (483 lines)  Scoped on_error longest-prefix resolution, RouteGroup hooks, fallback errors
+        └── unix_socket.rs                (392 lines)  Unix domain socket binding, mode bits, stale cleanup, client requests
 ```
 
 ### 1.2 Internal Module Communication Graph
@@ -170,7 +171,7 @@ crates/cordis-server/
 | `cordis-cli`          | `crates/cordis-cli/src/runtime/mod.rs`                               | Parses `@cordisjs/server` plugin configuration into `ServerConfig`, `AclConfig`, `CorsConfig`, `RateLimitConfig`, `Vec<StaticConfig>`, and `TracingConfig`; registers `Server` as a Cordis service and mounts built-in middleware via their `register()` functions.                                                                                                               |
 | `cordis-cli`          | `crates/cordis-cli/src/hmr/server.rs`                                | `HmrHttpControl::mount` attaches a `Server::fallback` handler using `async_middleware`, `Request`, `Response`, `CookieOptions`, `SameSite`, `parse_cookie_header_into`, `POSTCARD_CONTENT_TYPE`, `ServerError`, `FallbackHandle`, and SSE (`SseEvent` / streaming).                                                                                                               |
 | `cordis-package-wasm` | `crates/cordis-package-wasm/src/bridges/net/server/{mod,routing}.rs` | `ServerRouteRegistry` bridges WASM guest plugins onto native `Server` using `BodyLimit`, `BoxByteStream`, `HttpError`, `HttpMiddleware`, `HttpRoute`, `RouteOptions`, `Response`, `Server`, `ServerError`. Note: `routing.rs` independently re-implements route segment classification (`RouteSegKind`) and `MAX_OPTIONAL_ROUTE_PARAMS = 4` for reserved-prefix shadowing checks. |
-| `cordis-template`     | `crates/cordis-template/src/server.rs`                               | Mounts SSR and streaming template routes on `Server` via `ctx.get_service::<Server>()`, returning `Arc<HttpRoute>`, using `HttpError`, `HttpMiddleware`, `NativeBytes`, `Request`, `RouteOptions`, `RoutePath`, `Server`, `ServerError`, `res.set_html_with_options`, and `res.native_stream`.                                                                                    |
+| `cordis-template`     | `crates/cordis-template/src/service/server.rs`                       | Mounts SSR and streaming template routes on `Server` via `ctx.get_service::<Server>()`, returning `Arc<HttpRoute>`, using `HttpError`, `HttpMiddleware`, `NativeBytes`, `Request`, `RouteOptions`, `RoutePath`, `Server`, `ServerError`, `res.set_html_with_options`, and `res.native_stream`.                                                                                    |
 | `cordis-integrity`    | `crates/cordis-integrity/tests/suite/integrity.rs`                   | References the `"cordis-server:signed-cookie:v2\0"` BLAKE3 domain separation string defined in `crates/cordis-server/src/http/cookie.rs`.                                                                                                                                                                                                                                         |
 
 **Upstream internal crates consumed by `cordis-server`**:
@@ -180,100 +181,18 @@ crates/cordis-server/
 - `cordis-integrity`: `HttpRequestEnvelope`, `HttpResponseEnvelope`, `POSTCARD_CONTENT_TYPE`, `PostcardError`, `PostcardDecodeError`, `constant_time_eq_bytes`, `blake3_keyed_hash`, `encode_postcard`, `decode_postcard`, `base64url` / hex helpers.
 - `cordis-spec`: `SchemaType`, `ObjectBuilder`, `ConfigValue` (for `config_schema()`).
 - `cordis-fs` (optional, `static-files` feature, native): filesystem utilities for static file serving.
-- `cordis-ssr` (optional, `ssr` feature): `SsrResponseOptions`, `apply_response_headers`.
+- `cordis-ssr` (optional, `ssr` feature): `SsrResponseOptions`, `SsrHeaderSink`, `apply_response_headers_to`.
 
 ---
 
 ## Part 3 — Exaggerated / Redundant Code Findings
 
-The following 15 findings were identified during the line-by-line audit of `crates/cordis-server/`. No code in `crates/` was modified; these are documented for follow-up cleanup.
+14 of the 15 prior audit findings have been **resolved** on `origin/main` (PRs `#2539`, `#2550`, `#2561`, `#2571`, `#2577`, `#2583`, `#2589`, `#2608`, `#2637`, `#2642`): `422` added to `wasm32` status table, `RouteOptionValue` `From` impls completed, `append_vary_accept_encoding` & `DATE_CACHE` unified, dead `rate_limit` `max == 0` branches & `has_allowed_headers` removed, `cordis_core::lock::lock` used in `tracing.rs`, `StaticNativeStream`/`ExactLengthStream` double-wrapping removed, `InlineMatcher::match_with` & `CompiledNode` visitor unified, `InlineBuf<T, N>` extracted, `ChainPersistGuard` consolidated, `SsrHeaderSink` implemented directly on `HttpResponseData` (removing `RefCell`), and `TlsProbeErr` consolidated into `tests/suite/common.rs`.
 
-### 1. Missing `422 Unprocessable Entity` in `wasm32` `default_status_message` table
+Only 1 low-severity API-compatibility finding remains:
 
-- **Location**: `crates/cordis-server/src/error.rs:9-31` (vs `error.rs:89`)
-- **Issue**: `ServerError::unprocessable_entity` constructs status `422` (`error.rs:89`), yet the `wasm32` static lookup table `S` in `default_status_message` omits `(422, "Unprocessable Entity")`, causing `HttpError::new(422, None::<&str>)` on `wasm32` to fall back to `"HTTP Error"` while native builds return `"Unprocessable Entity"` via `ntex::http::StatusCode::canonical_reason()`.
-- **Recommendation**: Add `(422, "Unprocessable Entity")` to `S` (or share a single canonical reason-phrase table from `cordis-http`).
+### 1. Single-variant enums `RoutePatternDescriptor` and `RouteKind`
 
-### 2. Single-variant enums `RoutePatternDescriptor` and `RouteKind`
-
-- **Location**: `crates/cordis-server/src/protocol.rs:294-300`; destructured in `src/extract.rs:56`, `src/request/mod.rs:481`, `src/server/dispatch/mod.rs:327`, `src/server/router/mod.rs:112`
-- **Issue**: Both `RoutePatternDescriptor::Pattern { prefix, pattern, full_pattern }` and `RouteKind::Http { method }` have only a single variant, forcing irrefutable `let ... = ...` destructuring at every call site with no second variant (e.g., WebSocket or regex) in the codebase.
-- **Recommendation**: Either flatten them into structs (`RoutePatternDescriptor { prefix, pattern, full_pattern }` and `method: String`) or document the planned future variants and add accessor methods (`RoutePatternDescriptor::full_pattern(&self) -> &str`) to eliminate repeated irrefutable destructuring.
-
-### 3. Incomplete `From` conversions on `RouteOptionValue`
-
-- **Location**: `crates/cordis-server/src/protocol.rs:251-257`
-- **Issue**: `RouteOptionValue` has three variants (`Bool(bool)`, `Int(i64)`, `String(String)`) and `RouteOptions::with_meta` takes `impl Into<RouteOptionValue>`, yet only `From<&str>` is implemented — callers passing `bool`, `i64`, or `String` must manually wrap them in `RouteOptionValue::Bool(...)` / `Int(...)` / `String(...)`.
-- **Recommendation**: Extend the `impl_from!` block at `protocol.rs:257` to also implement `From<bool>`, `From<i64>`, and `From<String>`.
-
-### 4. Redundant OWS trimming and duplicate `accept-encoding` check in `append_vary_accept_encoding`
-
-- **Location**: `crates/cordis-server/src/http/mod.rs:22`
-- **Issue**: The closure calls `trim_http_ows(p)` twice on the same token (`matches!(trim_http_ows(p), "*" | "Accept-Encoding" | "accept-encoding") || trim_http_ows(p).eq_ignore_ascii_case("accept-encoding")`), and explicitly matches `"Accept-Encoding" | "accept-encoding"` right before an ASCII case-insensitive check for the exact same string.
-- **Recommendation**: Bind `let t = trim_http_ows(p); t == "*" || t.eq_ignore_ascii_case("accept-encoding")`.
-
-### 5. Two separate thread-local HTTP-date caches with duplicated upper-bound checks
-
-- **Location**: `crates/cordis-server/src/http/mod.rs:37-63`
-- **Issue**: `DATE_CACHE` (`Cell<(u64, [u8; 29], usize)>`) and `DATE_HV_CACHE` (`RefCell<(u64, HeaderValue)>`) both format the current second via `httpdate` and repeat the same `s <= 253_402_300_799` year-9999 guard independently.
-- **Recommendation**: Consolidate into a single thread-local helper returning the formatted 29-byte ASCII slice (or caching `HeaderValue` derived from the shared byte buffer) with a single `MAX_HTTP_DATE_SECS` constant.
-
-### 6. Dead `max > 0` defensive branches in `rate_limit.rs`
-
-- **Location**: `crates/cordis-server/src/middleware/rate_limit.rs:97`, `151`, `242`
-- **Issue**: `RateLimitStore::check_at` returns early at line 242 whenever `self.max == 0`. Consequently, the `if max > 0` / `max == 0` checks inside `Shard::finalize_window` (line 97) and `Shard::check` (line 151) are unreachable through the only caller.
-- **Recommendation**: Remove the dead `max == 0` branches in `Shard::check` / `finalize_window` (or enforce `NonZeroU64` internally on `Shard` methods).
-
-### 7. Redundant `has_allowed_headers: bool` field in `CompiledCors`
-
-- **Location**: `crates/cordis-server/src/middleware/cors.rs:130-131`, `168-169`
-- **Issue**: `CompiledCors` stores both `allowed_headers_val: Option<HeaderValue>` and `has_allowed_headers: bool`, where `has_allowed_headers` is true if and only if `allowed_headers_val` was populated from a non-empty list (save for invalid header values that `HeaderValue::from_str` rejects).
-- **Recommendation**: Drop `has_allowed_headers` and check `allowed_headers_val.is_some()` (or validate header names at config compile time).
-
-### 8. Inconsistent mutex poison handling in `middleware/tracing.rs`
-
-- **Location**: `crates/cordis-server/src/middleware/tracing.rs:226`
-- **Issue**: `BackgroundWriter::drop` uses `self.thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner)` directly instead of the workspace-standard `cordis_core::lock::lock(&self.thread)` helper used across the rest of `cordis-server`.
-- **Recommendation**: Replace with `cordis_core::lock::lock(&self.thread)` for consistency.
-
-### 9. Duplicated exact-length streaming enforcement (`StaticNativeStream` vs `ExactLengthStream`)
-
-- **Location**: `crates/cordis-server/src/response/file.rs:231-277` vs `crates/cordis-server/src/server/ntex.rs:468-501`
-- **Issue**: Both `StaticNativeStream` (for static files) and `ExactLengthStream` (for all known-length `NativeStream` responses in `ntex.rs`) track `rem: u64`, skip empty chunks, error on overflow, and error on premature EOF/truncation. Because `file.rs` emits `FinalizedBody::NativeStream` with `content_length: Some(len)`, `ntex.rs` wraps `StaticNativeStream` inside `ExactLengthStream` — executing the exact same accounting twice per chunk on large file downloads.
-- **Recommendation**: Extract a single shared exact-length stream wrapper (or let `ntex.rs` be the sole enforcer when `content_length` is set and keep `StaticNativeStream` focused purely on file I/O + `bytes_remaining`).
-
-### 10. Duplicated matching loop in `InlineMatcher::match_seg` vs `matches_no_cap`
-
-- **Location**: `crates/cordis-server/src/server/router/radix.rs:211-251`
-- **Issue**: `InlineMatcher::match_seg` and `InlineMatcher::matches_no_cap` duplicate the exact same prefix/suffix/SWAR-delimited segment matching loop verbatim, differing only in whether capture offsets are pushed to `CapBuf`.
-- **Recommendation**: Unify into a single `#[inline(always)]` helper parameterized by `const CAPTURE: bool` (or a callback/optional `&mut CapBuf`) so LLVM monomorphizes the zero-overhead non-capturing path without duplicated logic.
-
-### 11. Structural duplication across `CompiledNode::visit`, `visit_other_only`, and `visit_lookup`
-
-- **Location**: `crates/cordis-server/src/server/router/radix.rs:424-605`
-- **Issue**: Three separate recursive traversal methods (`visit`, `visit_other_only`, `visit_lookup`) repeat the same single-child fast-path loop, prefix stripping, static child binary search, inline matcher loop, param child descent, and wildcard fallback.
-- **Recommendation**: Consolidate into a single generic traversal parameterized by a lightweight visitor trait (or `const COLLECT_OTHER: bool` + `const COLLECT_MATCHES: bool`), eliminating ~120 lines of duplicated tree-walking logic.
-
-### 12. Three separate hand-rolled inline-array-then-spill buffers
-
-- **Location**: `crates/cordis-server/src/server/router/radix.rs:12-65` (`CapBuf`, cap 8), `crates/cordis-server/src/server/router/radix.rs:718-747` (`url_for` inline param buffer, cap 8), `crates/cordis-server/src/response/file.rs:195-223` (`SegBuf`, cap 16)
-- **Issue**: Three independent mini-`SmallVec` implementations exist in the crate with nearly identical `Inline([T; N], usize)` / `Heap(Vec<T>)` enums and push/slice methods.
-- **Recommendation**: Extract a single `pub(crate) enum InlineBuf<T, const N: usize>` helper in `src/lib.rs` (or a tiny internal module) and reuse it across `radix.rs` and `file.rs`.
-
-### 13. Duplicated `ChainPersistGuard` setup and disarm predicate in `dispatch/mod.rs`
-
-- **Location**: `crates/cordis-server/src/server/dispatch/mod.rs:399-412` and `526-539`
-- **Issue**: Both `invoke_single_with_step` and `step_route_chain` construct `ChainPersistGuard`, run the handler future, and apply the identical disarm check (`matches!(out, Ok(Some(_))) || res.is_finalized()`) to decide whether to persist `RouteStep` params on the request.
-- **Recommendation**: Factor out a small `ChainPersistGuard::finish(&mut self, out: &Res<Option<HttpResponseData>>, res: &Response)` method or shared helper function.
-
-### 14. `RefCell` workaround in `apply_ssr_options_inner`
-
-- **Location**: `crates/cordis-server/src/response/mod.rs:469-475`
-- **Issue**: `apply_ssr_options_inner` wraps `&mut HttpResponseData` in a `std::cell::RefCell` solely so four separate closures passed to `cordis_ssr::apply_response_headers` can mutably borrow it.
-- **Recommendation**: Update `cordis_ssr::apply_response_headers` to accept a small trait or `&mut impl SsrHeaderSink` instead of four independent `FnMut` closures, removing the runtime `RefCell` borrow overhead.
-
-### 15. Duplicated HTTP/TLS test helpers across `tests/suite/`
-
-- **Location**: `tests/suite/payload_slab.rs` (`send_raw_http`), `tests/suite/compression_and_streaming.rs` (`read_raw_response_eof`), `tests/suite/routing_and_middleware.rs:2911,3037` (`TlsProbeErr` vs `TlsVersionProbeErr`)
-- **Issue**: Several test modules define local raw TCP/HTTP/TLS helper functions and error enums that overlap with `tests/suite/common.rs` or with each other (`TlsProbeErr` and `TlsVersionProbeErr` in the same file).
-- **Recommendation**: Consolidate shared raw HTTP/TLS probe helpers into `tests/suite/common.rs` and merge the duplicate TLS probe error enums.
+- **Location**: `crates/cordis-server/src/protocol.rs:309-325`
+- **Issue**: Both `RoutePatternDescriptor::Pattern { prefix, pattern, full_pattern }` and `RouteKind::Http { method }` remain single-variant enums (kept for forward-compatible protocol evolution; `RoutePatternDescriptor` now provides helper methods at `protocol.rs:312`).
+- **Recommendation**: Keep as-is if additional variants (e.g., WebSocket or regex) are planned, or flatten into structs on a breaking protocol revision.

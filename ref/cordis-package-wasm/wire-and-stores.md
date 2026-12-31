@@ -35,7 +35,7 @@ Bounded postcard encoding/decoding that protects both host and guest from alloca
 
 - **`MAX_WIRE_PAYLOAD_BYTES`**: mirrors `abi::DEFAULT_MAX_PAYLOAD_BYTES` (1 MiB default ceiling for convenience helpers).
 - **`encode_wire<T: Serialize>(value: &T) -> Result<Vec<u8>, GuestError>`** and **`encode_wire_bounded<T: Serialize>(value: &T, max_bytes: usize) -> Result<Vec<u8>, GuestError>`**:
-  - Uses a custom `BoundedVecFlavor` implementing `postcard::ser_flavors::Flavor` that rejects writes *before* reallocating past `max_bytes` — preventing a malicious or buggy serializer from exhausting host heap before a post-hoc length check could run.
+  - Uses a custom `BoundedVecFlavor` implementing `postcard::ser_flavors::Flavor` that rejects writes _before_ reallocating past `max_bytes` — preventing a malicious or buggy serializer from exhausting host heap before a post-hoc length check could run.
 - **`decode_wire<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError>`** and **`decode_wire_bounded<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize) -> Result<T, GuestError>`**:
   - Checks `bytes.len() <= max_bytes`, runs `postcard::take_from_bytes`, and **rejects trailing garbage bytes** (`!rest.is_empty()`), ensuring canonical unambiguous framing.
 - **`encode_wire_into` / `WireCodecError`**: zero-extra-copy helpers used by hot RPC paths.
@@ -133,7 +133,7 @@ Full-featured, namespace-isolated, quota-enforced Key-Value store backing both t
   - **`kv/engine.rs`** (415 lines): in-memory indexed state (`KvEngine`) maintaining per-namespace `BTreeMap<String, KvRecord>` (sorted keys for fast prefix `list` + cursor pagination), monotonic per-key `revision: u64` (for optimistic Compare-And-Swap `cas`), lazy + active TTL expiration (`expires_at_ms`), and exact byte-accounting trackers per namespace so memory quotas cannot be bypassed.
   - **`kv/ops.rs`** (538 lines): concrete atomic operations with WAL durability ordering:
     - `get` / `get_with_revision`: checks TTL expiry (lazily evicting expired entries) and returns value + revision.
-    - `set` / `set_with_ttl`: validates key/value byte limits and namespace entry/byte quotas, appends to `KvWal` *before* committing in-memory state (WAL-first durability), and increments revision.
+    - `set` / `set_with_ttl`: validates key/value byte limits and namespace entry/byte quotas, appends to `KvWal` _before_ committing in-memory state (WAL-first durability), and increments revision.
     - `delete` / `clear_namespace`: removes entry/namespace, updates byte accounting, appends WAL tombstone.
     - `cas` (Compare-And-Swap): checks expected revision (`None` = create-if-absent, `Some(rev)` = update-if-matching) under namespace lock for linearizable atomic updates.
     - `increment` (atomic `i64` counter): parses/initializes 8-byte little-endian or decimal integer, applies checked delta (rejecting overflow), persists via WAL, and returns the new value.

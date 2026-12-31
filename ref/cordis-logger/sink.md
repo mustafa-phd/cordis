@@ -1,6 +1,7 @@
 # `cordis-logger::sink` — Line-by-Line Reference Documentation
 
 > Files covered:
+>
 > - `crates/cordis-logger/src/sink/mod.rs` (388 lines)
 > - `crates/cordis-logger/src/sink/file.rs` (287 lines, `#[cfg(not(target_arch = "wasm32"))]`)
 > - `crates/cordis-logger/src/sink/native.rs` (658 lines, `#[cfg(not(target_arch = "wasm32"))]`)

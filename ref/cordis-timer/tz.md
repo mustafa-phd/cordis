@@ -8,12 +8,13 @@ This module is feature-gated behind `#[cfg(feature = "cron-tz")]` in `src/lib.rs
 
 ## 1. File Map & Internal Communication
 
-| File | Lines | Responsibility |
-| --- | --- | --- |
-| `src/tz/mod.rs` | 516 | Public DST policies (`DstGapPolicy`, `DstFoldPolicy`, `DstPolicy`), `DstTransition`, `DstRule`, `OffsetSegment`, `CronTimeZone`, built-in IANA fallback table, and POSIX TZ parser. |
-| `src/tz/tzif.rs` | 453 | `IanaZone(Arc<TzifZone>)`, TZif v2/v3 binary parser, IANA zone name validation, confined zoneinfo file opener (`O_NOFOLLOW` + symlink/path confinement), and bounded FIFO cache (`TZIF_CACHE`). |
+| File             | Lines | Responsibility                                                                                                                                                                                  |
+| ---------------- | ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/tz/mod.rs`  | 516   | Public DST policies (`DstGapPolicy`, `DstFoldPolicy`, `DstPolicy`), `DstTransition`, `DstRule`, `OffsetSegment`, `CronTimeZone`, built-in IANA fallback table, and POSIX TZ parser.             |
+| `src/tz/tzif.rs` | 453   | `IanaZone(Arc<TzifZone>)`, TZif v2/v3 binary parser, IANA zone name validation, confined zoneinfo file opener (`O_NOFOLLOW` + symlink/path confinement), and bounded FIFO cache (`TZIF_CACHE`). |
 
 **Communication flow**:
+
 - `src/cron/mod.rs:100` re-exports `CronTimeZone`, `DstFoldPolicy`, `DstGapPolicy`, `DstPolicy`, `DstRule`, `DstTransition`, and `IanaZone`.
 - `src/cron/next.rs` calls `CronTimeZone::segment_at_utc_cached` and `DstRule`/`IanaZone::max_offset_secs` + `segment_at_utc` for DST-aware cron stepping and `match_end_utc_secs`.
 - `src/calendar/eval.rs` calls `CronTimeZone::segment_at_utc_cached` and `DstRule`/`IanaZone::segment_at_utc` for DST-aware local-to-UTC wall-clock conversion and exclusion-end computation.
@@ -24,6 +25,7 @@ This module is feature-gated behind `#[cfg(feature = "cron-tz")]` in `src/lib.rs
 ## 2. `crates/cordis-timer/src/tz/mod.rs`
 
 ### Imports & Constants
+
 - **Internal imports**: `crate::cron::{CUM_DAYS, CronError, MAX_TIMEZONE_BYTES, SECS_PER_DAY, check_utc_offset, cron_err, de_bounded_string, days_in_month_leap, dow_from_days, is_leap_year}`, `crate::{civil_from_days, days_from_civil}`.
 - **External imports**: `serde::{Deserialize, Deserializer, Serialize, Serializer}`, `std::{borrow::Cow, fmt, str::FromStr}`.
 - **Submodule**: `mod tzif; pub use tzif::IanaZone;`.
@@ -70,6 +72,7 @@ This module is feature-gated behind `#[cfg(feature = "cron-tz")]` in `src/lib.rs
 ## 3. `crates/cordis-timer/src/tz/tzif.rs`
 
 ### Imports & Constants
+
 - **Internal imports**: `super::{DstRule, OffsetSegment, parse_posix_tz}`, `crate::cron::{CronError, MAX_TIMEZONE_BYTES, check_utc_offset, cron_err}`.
 - **External imports**: `cordis_core::{FastMap, lock::lock}`, `std::{collections::VecDeque, fmt, fs, io::Read, path::*, sync::{Arc, LazyLock, Mutex}}` (+ `std::os::unix::fs::{MetadataExt, OpenOptionsExt}` on Unix).
 - **Constants**:
