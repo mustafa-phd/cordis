@@ -3295,3 +3295,117 @@ async fn atomic_rename_busy_retry_uses_non_spinning_backoff() {
   assert_eq!(rename_calls.load(Ordering::Acquire), 2);
   assert_eq!(fs.read_text("memory:///retry.txt").await.unwrap(), "hello");
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn atomic_rename_busy_retry_dedups_repoll_wakers_and_cancels_on_drop() {
+  use cordis_fs::{BoxFuture, Capabilities, FsProvider, FsResult, OpContext, Stats, SupportedOps};
+  use std::future::Future;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::task::{Context, Poll, Wake, Waker};
+
+  struct BusyFirstNProvider {
+    inner: MemoryFs,
+    remaining_busy: Arc<AtomicUsize>,
+    rename_calls: Arc<AtomicUsize>,
+  }
+  impl FsProvider for BusyFirstNProvider {
+    fn capabilities(&self) -> Capabilities {
+      Capabilities { atomic: false, ..self.inner.capabilities() }
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      self.inner.supported_ops()
+    }
+    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+      self.inner.stat(url, follow, ctx)
+    }
+    fn write(&self, url: Url, body: cordis_fs::ByteStream, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<cordis_fs::WriteResult>> {
+      self.inner.write(url, body, opts, ctx)
+    }
+    fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+      self.inner.read_bytes(url, ctx)
+    }
+    fn rename(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      self.rename_calls.fetch_add(1, Ordering::AcqRel);
+      if self.remaining_busy.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
+        return Box::pin(async move { Err(cordis_fs::FsError::new(FsErrorCode::Busy, Some(dest), "transient busy")) });
+      }
+      self.inner.rename(src, dest, ctx)
+    }
+    fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      self.inner.remove(url, recursive, ctx)
+    }
+    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<cordis_fs::RealpathResult>> {
+      self.inner.realpath(url, ctx)
+    }
+  }
+
+  struct CountingWaker(AtomicUsize);
+  impl Wake for CountingWaker {
+    fn wake(self: Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+  }
+
+  // 1. Repeated polls with distinct wakers replace the slot waker in place (no duplicate wake of old waker).
+  {
+    let remaining_busy = Arc::new(AtomicUsize::new(1));
+    let rename_calls = Arc::new(AtomicUsize::new(0));
+    let prov = Arc::new(BusyFirstNProvider { inner: MemoryFs::new(), remaining_busy: Arc::clone(&remaining_busy), rename_calls: Arc::clone(&rename_calls) });
+    let fs = Fs::new();
+    let _mount = fs.mount("memory:///", prov).unwrap();
+
+    let mut fut = Box::pin(fs.write_file_with("memory:///repoll.txt", "dedup", WriteOptions { atomic: true, ..Default::default() }));
+    let first = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    let w1 = Waker::from(Arc::clone(&first));
+    let mut cx1 = Context::from_waker(&w1);
+    assert!(matches!(fut.as_mut().poll(&mut cx1), Poll::Pending));
+    assert_eq!(rename_calls.load(Ordering::Acquire), 1);
+
+    let second = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    let w2 = Waker::from(Arc::clone(&second));
+    let mut cx2 = Context::from_waker(&w2);
+    for _ in 0..4 {
+      assert!(matches!(fut.as_mut().poll(&mut cx2), Poll::Pending));
+    }
+    drop(w1);
+    assert_eq!(Arc::strong_count(&first), 1, "superseded waker must be released immediately on re-poll");
+    assert_eq!(first.0.load(Ordering::Acquire), 0);
+    drop(w2);
+
+    fut.await.unwrap();
+    assert_eq!(rename_calls.load(Ordering::Acquire), 2);
+    assert_eq!(first.0.load(Ordering::Acquire), 0, "superseded waker must never be woken");
+    assert_eq!(fs.read_text("memory:///repoll.txt").await.unwrap(), "dedup");
+  }
+
+  // 2. Dropping a pending retry future cancels its slot immediately and releases the waker; subsequent retries still work.
+  {
+    let remaining_busy = Arc::new(AtomicUsize::new(2));
+    let rename_calls = Arc::new(AtomicUsize::new(0));
+    let prov = Arc::new(BusyFirstNProvider { inner: MemoryFs::new(), remaining_busy: Arc::clone(&remaining_busy), rename_calls: Arc::clone(&rename_calls) });
+    let fs = Fs::new();
+    let _mount = fs.mount("memory:///", prov).unwrap();
+
+    let dropped_counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    {
+      let mut fut = Box::pin(fs.write_file_with("memory:///canceled.txt", "cancel", WriteOptions { atomic: true, ..Default::default() }));
+      let w = Waker::from(Arc::clone(&dropped_counter));
+      let mut cx = Context::from_waker(&w);
+      assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+      assert_eq!(rename_calls.load(Ordering::Acquire), 1);
+      drop(w);
+      assert!(Arc::strong_count(&dropped_counter) > 1, "timer wheel should hold the registered waker while pending");
+    }
+    assert_eq!(Arc::strong_count(&dropped_counter), 1, "Drop must cancel the timer slot and release the waker immediately");
+    assert_eq!(dropped_counter.0.load(Ordering::Acquire), 0, "canceled future must not be woken");
+
+    // A follow-up retry on the same timer wheel completes cleanly after skipping the canceled entry.
+    fs.write_file_with("memory:///after_cancel.txt", "ok", WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+    assert_eq!(dropped_counter.0.load(Ordering::Acquire), 0);
+    assert_eq!(fs.read_text("memory:///after_cancel.txt").await.unwrap(), "ok");
+  }
+}

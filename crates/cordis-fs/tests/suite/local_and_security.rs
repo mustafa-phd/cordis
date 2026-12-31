@@ -4755,7 +4755,9 @@ async fn local_watch_and_resolve_watch_url_guard_tokio_runtime_threads() {
 
   // 1. Direct LocalFs::watch() and LocalFs::resolve_watch_url_with_policy() reject Tokio runtime threads.
   let w_direct = Arc::new(Watcher::new(a_url.clone(), WatchOptions { debounce_ms: Some(0), ..Default::default() }));
-  assert_eq!(local.watch(w_direct).err().expect("LocalFs::watch must reject Tokio thread").code, FsErrorCode::NotSupported);
+  let direct_err = local.watch(w_direct).err().expect("LocalFs::watch must reject Tokio thread");
+  assert_eq!(direct_err.code, FsErrorCode::NotSupported);
+  assert!(direct_err.message.contains("Fs::watch_async()") && direct_err.message.contains("non-Tokio thread"), "unexpected guard_sync_watch message: {}", direct_err.message);
   assert_eq!(local.resolve_watch_url_with_policy(&a_url, None).expect("LocalFs returns Some").expect_err("resolve_watch_url_with_policy must reject Tokio thread").code, FsErrorCode::NotSupported);
 
   // 2. Synchronous Fs::watch() on a LocalFs mount rejects Tokio runtime threads in favor of Fs::watch_async().
