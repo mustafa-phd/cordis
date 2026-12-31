@@ -56,5 +56,11 @@ harness = false
 test = false
 required-features = ["ledger"]
 
+[[bench]]
+name = "witness_perf"
+harness = false
+test = false
+required-features = ["c2sp"]
+
 [lints]
 workspace = true
