@@ -181,3 +181,162 @@ fn pinned_dirfd_cleanup_survives_parent_rename_and_protects_decoy_at_old_path() 
   drop(decoy);
   assert!(!orig_sock.exists());
 }
+
+#[test]
+fn concurrent_bind_allows_only_one_active_listener() {
+  use std::sync::{Arc, Barrier};
+
+  let dir = TempDir::new("uds-concurrent-bind");
+  let sock_path = dir.join("race.sock");
+  let threads = 8;
+  let barrier = Arc::new(Barrier::new(threads));
+
+  let results: Vec<_> = std::thread::scope(|s| {
+    let handles: Vec<_> = (0..threads)
+      .map(|_| {
+        let barrier = Arc::clone(&barrier);
+        let sock_path = sock_path.clone();
+        s.spawn(move || {
+          barrier.wait();
+          bind_unix_listener(&sock_path, Some(0o600))
+        })
+      })
+      .collect();
+    handles.into_iter().map(|h| h.join().expect("thread panicked")).collect()
+  });
+
+  let mut winners = Vec::new();
+  for res in results {
+    match res {
+      Ok(bound) => winners.push(bound),
+      Err(err) => assert!(matches!(err.kind(), ErrorKind::AddrInUse | ErrorKind::AlreadyExists), "unexpected concurrent bind error: {err:?}"),
+    }
+  }
+  assert_eq!(winners.len(), 1, "exactly one concurrent bind must succeed");
+  let winner = winners.pop().unwrap();
+  let meta = std::fs::symlink_metadata(&sock_path).unwrap();
+  assert_eq!(winner.id(), Some((meta.dev(), meta.ino())));
+  assert!(!has_stage_dirs(dir.path()), "no staging directories may remain after concurrent binds");
+
+  let _client = UnixStream::connect(&sock_path).expect("connect to winning listener");
+  let (_accepted, _) = winner.listener().accept().expect("accept on winning listener");
+
+  drop(winner);
+  assert!(!sock_path.exists());
+}
+
+#[test]
+fn concurrent_bind_recovers_stale_socket_without_overwriting_winner() {
+  use std::sync::{Arc, Barrier};
+
+  let dir = TempDir::new("uds-concurrent-stale");
+  let sock_path = dir.join("stale.sock");
+  {
+    let stale = UnixListener::bind(&sock_path).expect("bind stale listener");
+    drop(stale);
+  }
+  let stale_meta = std::fs::symlink_metadata(&sock_path).unwrap();
+  let stale_id = (stale_meta.dev(), stale_meta.ino());
+
+  let threads = 8;
+  let barrier = Arc::new(Barrier::new(threads));
+
+  let results: Vec<_> = std::thread::scope(|s| {
+    let handles: Vec<_> = (0..threads)
+      .map(|_| {
+        let barrier = Arc::clone(&barrier);
+        let sock_path = sock_path.clone();
+        s.spawn(move || {
+          barrier.wait();
+          bind_unix_listener(&sock_path, Some(0o600))
+        })
+      })
+      .collect();
+    handles.into_iter().map(|h| h.join().expect("thread panicked")).collect()
+  });
+
+  let mut winners = Vec::new();
+  for res in results {
+    match res {
+      Ok(bound) => winners.push(bound),
+      Err(err) => assert!(matches!(err.kind(), ErrorKind::AddrInUse | ErrorKind::AlreadyExists), "unexpected concurrent stale recovery error: {err:?}"),
+    }
+  }
+  assert_eq!(winners.len(), 1, "exactly one concurrent stale-socket replacement must succeed");
+  let winner = winners.pop().unwrap();
+  let meta = std::fs::symlink_metadata(&sock_path).unwrap();
+  assert_ne!((meta.dev(), meta.ino()), stale_id, "stale socket must be replaced with a new inode");
+  assert_eq!(winner.id(), Some((meta.dev(), meta.ino())));
+  assert!(!has_stage_dirs(dir.path()));
+
+  let _client = UnixStream::connect(&sock_path).expect("connect to recovered listener");
+  let (_accepted, _) = winner.listener().accept().expect("accept on recovered listener");
+
+  drop(winner);
+  assert!(!sock_path.exists());
+}
+
+#[test]
+fn concurrent_bind_never_overwrites_non_socket_file() {
+  use std::sync::{Arc, Barrier};
+
+  let dir = TempDir::new("uds-concurrent-file");
+  let target = dir.write_file("occupied.sock", b"keep-intact");
+  let threads = 6;
+  let barrier = Arc::new(Barrier::new(threads));
+
+  std::thread::scope(|s| {
+    let handles: Vec<_> = (0..threads)
+      .map(|_| {
+        let barrier = Arc::clone(&barrier);
+        let target = target.clone();
+        s.spawn(move || {
+          barrier.wait();
+          bind_unix_listener(&target, Some(0o600))
+        })
+      })
+      .collect();
+    for h in handles {
+      let err = h.join().expect("thread panicked").expect_err("non-socket target must fail");
+      assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    }
+  });
+
+  assert_eq!(std::fs::read(&target).unwrap(), b"keep-intact");
+  assert!(!has_stage_dirs(dir.path()));
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn linux_proc_fd_bind_and_probe_bypass_ambient_sun_path_limit() {
+  let root = TempDir::new("uds-long-path");
+  let mut deep = root.path().to_path_buf();
+  for i in 0..4 {
+    deep.push(format!("segment_{i}_aaaaaaaaaaaaaaaaaaaa"));
+  }
+  std::fs::create_dir_all(&deep).expect("create deep directory");
+  let sock_path = deep.join("service.sock");
+  assert!(sock_path.as_os_str().len() > 108, "test path must exceed Linux sun_path limit of 108 bytes");
+
+  // Binding succeeds via /proc/self/fd/<stage_fd>/s despite ambient path exceeding sun_path limit.
+  let mut bound = bind_unix_listener(&sock_path, Some(0o600)).expect("bind via /proc/self/fd must bypass sun_path limit");
+  assert!(sock_path.exists());
+  assert!(!has_stage_dirs(&deep));
+
+  // Probing active socket succeeds via /proc/self/fd/<sock_fd> and rejects with AddrInUse.
+  let err = bind_unix_listener(&sock_path, Some(0o600)).expect_err("active socket at long path must be rejected");
+  assert_eq!(err.kind(), ErrorKind::AddrInUse);
+
+  // Leave a stale socket behind and verify stale recovery also works via /proc/self/fd/<sock_fd>.
+  let stale_id = bound.id().unwrap();
+  bound.disarm();
+  drop(bound);
+  assert!(sock_path.exists());
+
+  let recovered = bind_unix_listener(&sock_path, Some(0o600)).expect("stale recovery via /proc/self/fd must succeed");
+  assert_ne!(recovered.id(), Some(stale_id));
+  assert!(!has_stage_dirs(&deep));
+
+  drop(recovered);
+  assert!(!sock_path.exists());
+}

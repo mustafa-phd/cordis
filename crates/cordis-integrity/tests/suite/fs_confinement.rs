@@ -199,3 +199,116 @@ fn step_or_create_dir_status_reports_creation_vs_existing() {
   let (_, grandchild_again) = step_or_create_dir_status(&child, OsStr::new("grandchild"), Some(None)).unwrap();
   assert!(!grandchild_again, "re-opening a nested child directory must report created=false");
 }
+
+#[test]
+fn temp_file_guard_exclusive_commit_refuses_existing_file_and_symlinks() {
+  let tmp = TempDir::new("fs-confinement-exclusive-refuse");
+  let dir = create_dir_all_nofollow(tmp.path(), true).unwrap();
+  let seq = AtomicU64::new(0);
+  let next_name = || format!(".tmp.excl.{}", seq.fetch_add(1, Ordering::Relaxed));
+
+  // 1. Existing regular file is refused with AlreadyExists, untouched, and temp file is cleaned up.
+  let existing = tmp.path().join("existing.txt");
+  fs::write(&existing, b"original-content").unwrap();
+  let temp_name = {
+    let (mut file, guard) = create_temp_file(dir.try_clone().unwrap(), 8, None, true, next_name).unwrap();
+    file.write_all(b"replacement-attempt").unwrap();
+    drop(file);
+    let err = guard.commit(OsStr::new("existing.txt"), true).expect_err("exclusive commit must refuse existing file");
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    guard.temp_name().to_string()
+  };
+  assert_eq!(fs::read(&existing).unwrap(), b"original-content");
+  assert!(!tmp.path().join(&temp_name).exists(), "failed exclusive commit must clean up temp file on drop");
+
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::symlink;
+
+    // 2. Existing live symlink is refused without modifying symlink or target.
+    let target = tmp.path().join("real-target.txt");
+    fs::write(&target, b"target-intact").unwrap();
+    let live_link = tmp.path().join("live-link.txt");
+    symlink(&target, &live_link).unwrap();
+
+    let temp_name = {
+      let (mut file, guard) = create_temp_file(dir.try_clone().unwrap(), 8, None, true, next_name).unwrap();
+      file.write_all(b"overwrite-link").unwrap();
+      drop(file);
+      let err = guard.commit(OsStr::new("live-link.txt"), true).expect_err("exclusive commit must refuse live symlink");
+      assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+      guard.temp_name().to_string()
+    };
+    assert!(fs::symlink_metadata(&live_link).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read(&target).unwrap(), b"target-intact");
+    assert!(!tmp.path().join(&temp_name).exists());
+
+    // 3. Existing dangling symlink is refused without creating its target.
+    let missing_target = tmp.path().join("does-not-exist.txt");
+    let dangling_link = tmp.path().join("dangling-link.txt");
+    symlink(&missing_target, &dangling_link).unwrap();
+
+    let temp_name = {
+      let (mut file, guard) = create_temp_file(dir.try_clone().unwrap(), 8, None, true, next_name).unwrap();
+      file.write_all(b"overwrite-dangling").unwrap();
+      drop(file);
+      let err = guard.commit(OsStr::new("dangling-link.txt"), true).expect_err("exclusive commit must refuse dangling symlink");
+      assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+      guard.temp_name().to_string()
+    };
+    assert!(fs::symlink_metadata(&dangling_link).unwrap().file_type().is_symlink());
+    assert!(!missing_target.exists());
+    assert!(!tmp.path().join(&temp_name).exists());
+  }
+}
+
+#[test]
+fn temp_file_guard_concurrent_exclusive_commit_allows_single_winner() {
+  use std::sync::{Arc, Barrier};
+
+  let tmp = TempDir::new("fs-confinement-exclusive-race");
+  let root_dir = create_dir_all_nofollow(tmp.path(), true).unwrap();
+  let threads = 8;
+  let barrier = Arc::new(Barrier::new(threads));
+
+  let outcomes: Vec<(usize, std::io::Result<()>)> = std::thread::scope(|s| {
+    let handles: Vec<_> = (0..threads)
+      .map(|idx| {
+        let barrier = Arc::clone(&barrier);
+        let dir = root_dir.try_clone().unwrap();
+        s.spawn(move || {
+          let mut n = 0u64;
+          let (mut file, guard) = create_temp_file(dir, 8, None, true, || {
+            let name = format!(".tmp.race.{idx}.{n}");
+            n += 1;
+            name
+          })
+          .unwrap();
+          file.write_all(format!("winner-{idx}").as_bytes()).unwrap();
+          drop(file);
+          barrier.wait();
+          let res = guard.commit(OsStr::new("race-target.txt"), true);
+          drop(guard);
+          (idx, res)
+        })
+      })
+      .collect();
+    handles.into_iter().map(|h| h.join().expect("thread panicked")).collect()
+  });
+
+  let mut winner_idx = None;
+  for (idx, res) in outcomes {
+    match res {
+      Ok(()) => {
+        assert!(winner_idx.is_none(), "only one concurrent exclusive commit may succeed");
+        winner_idx = Some(idx);
+      }
+      Err(err) => assert_eq!(err.kind(), ErrorKind::AlreadyExists, "losing concurrent commit must fail with AlreadyExists"),
+    }
+  }
+  let winner = winner_idx.expect("one concurrent exclusive commit must succeed");
+  assert_eq!(fs::read(tmp.path().join("race-target.txt")).unwrap(), format!("winner-{winner}").as_bytes());
+
+  let leftover_temps = fs::read_dir(tmp.path()).unwrap().flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".tmp.")));
+  assert!(!leftover_temps, "all losing temp files must be cleaned up on drop");
+}
