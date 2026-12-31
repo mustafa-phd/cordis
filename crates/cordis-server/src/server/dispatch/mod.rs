@@ -412,7 +412,7 @@ fn dispatch_matched_cold(
 #[cold]
 #[inline(never)]
 fn finish_unmatched_cold(
-  state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: &Request, res: &Response, dl: &mut RequestDeadline, is_options: bool, all_bailed: bool,
+  state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: &Request, res: &Response, dl: &RequestDeadline, is_options: bool, all_bailed: bool,
 ) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
   let (state, snap, req, res, mut sub_dl) = (Arc::clone(state), Arc::clone(snap), req.clone(), res.clone(), dl.clone());
   Box::pin(async move {
