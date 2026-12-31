@@ -536,6 +536,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
     "add" => Ok(CliAction::Add(AddArgs {
       name: p.pos.first().cloned(),
       template: p.sopt("template"),
+      lang: p.sopt("lang"),
       output: p.sopt("output"),
       file: p.sopt("file"),
       yes: p.fl("yes"),

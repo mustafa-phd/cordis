@@ -390,7 +390,23 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
     for opt in spec.options.iter().filter(|o| {
       !matches!(
         o.long,
-        "help" | "port" | "strict-port" | "host" | "listen" | "run" | "trust-store" | "fix" | "role" | "out-trust-store" | "manifest" | "dir" | "open" | "clear-screen" | "no-clear-screen" | "lang"
+        "help"
+          | "port"
+          | "strict-port"
+          | "host"
+          | "listen"
+          | "run"
+          | "trust-store"
+          | "fix"
+          | "role"
+          | "out-trust-store"
+          | "manifest"
+          | "dir"
+          | "open"
+          | "clear-screen"
+          | "no-clear-screen"
+          | "lang"
+          | "blob-store"
       )
     }) {
       assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
@@ -554,7 +570,7 @@ fn check_info_mermaid_manifest_and_schema_regressions() {
     assert_eq!((&parsed["valid"], &parsed["path"]), (&serde_json::json!(true), &serde_json::json!(weird.to_string_lossy().as_ref())));
     let schema: serde_json::Value = serde_json::from_str(&export_config_json_schema(None).unwrap()).unwrap();
     let toolchains: Vec<&str> = schema["properties"]["builds"]["items"]["properties"]["toolchain"]["enum"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
-    assert_eq!(toolchains, vec!["auto", "rust"]);
+    assert_eq!(toolchains, vec!["auto", "rust", "c", "cpp", "go", "js", "ts", "python"]);
     let env_schema: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/env")).unwrap()).unwrap();
     assert!(!env_schema["properties"].as_object().unwrap().contains_key("populate"));
   }
@@ -2226,19 +2242,14 @@ fn polyglot_init_lang_scaffolding_and_example_manifests_validate_and_resolve() {
     assert!(doc.errors.is_empty(), "YAML errors for `{lang}`: {:?}", doc.errors);
     let builds = extract_plugin_builds(&doc.value).unwrap();
     assert_eq!(builds.len(), 1, "expected 1 plugin build for `{lang}`");
-    if lang == "rust" {
-      assert!(builds[0].build.is_empty(), "rust scaffold should use preset toolchain");
-    } else {
-      assert!(!builds[0].build.is_empty(), "polyglot `{lang}` scaffold should declare explicit build command");
-      if matches!(lang, "js" | "ts") {
-        assert_eq!(builds[0].build, vec!["npm", "run", "build"], "scaffolded `{lang}` must invoke local npm run build");
-      }
-    }
+    assert!(builds[0].build.is_empty(), "polyglot `{lang}` scaffold should use declarative preset toolchain");
+    assert_eq!(builds[0].toolchain.map(cordis_cli::PluginToolchain::as_str), Some(lang));
     #[cfg(feature = "builder")]
     {
       let resolved = cordis_cli::resolve_plugin_builds(&proj, &builds, &cordis_cli::BuildRunOptions::default()).unwrap();
       assert_eq!(resolved.len(), 1);
-      assert_eq!(resolved[0].uses_preset_build, lang == "rust");
+      assert!(resolved[0].uses_preset_build);
+      assert_eq!(resolved[0].toolchain.as_str(), lang);
     }
   }
 
@@ -2333,6 +2344,7 @@ fn cordis_add_scaffolds_plugins_preserves_comments_and_handles_edge_cases() {
     CliAction::Add(AddArgs {
       name: Some("greeter".into()),
       template: Some("wasm-plugin".into()),
+      lang: None,
       output: Some("components/greeter".into()),
       file: Some("custom.yml".into()),
       yes: true,
@@ -2494,5 +2506,114 @@ fn cordis_add_wasi_http_server_id_collision_and_yaml_path_quoting_regressions() 
     let expected_name = format!("./{out_path}/target/wasm32-wasip2/release/{crate_name}.wasm");
     assert_eq!(last.spec_name(), Some(expected_name.as_str()), "name mismatch for {out_path:?}");
     assert_eq!(last.as_object_ref().and_then(|o| o.get("source")).and_then(ConfigValue::as_str), Some(out_path), "source mismatch for {out_path:?}");
+  }
+}
+
+#[test]
+fn cli_parses_blob_store_flag_on_run_and_dev() {
+  let CliAction::Run(run_fs) = parse(&["run", "--blob-store", "./data/blobs"]).unwrap() else { panic!("expected Run") };
+  assert_eq!(run_fs.config.blob_store.as_deref(), Some("./data/blobs"));
+  let CliAction::Run(run_mem) = parse(&["run", "--blob-store", "memory"]).unwrap() else { panic!("expected Run") };
+  assert_eq!(run_mem.config.blob_store.as_deref(), Some("memory"));
+  #[cfg(feature = "builder")]
+  {
+    let CliAction::Dev(dev_fs) = parse(&["dev", "--blob-store", "./dev-blobs"]).unwrap() else { panic!("expected Dev") };
+    assert_eq!(dev_fs.config.blob_store.as_deref(), Some("./dev-blobs"));
+    let CliAction::Dev(dev_mem) = parse(&["dev", "--blob-store", "memory"]).unwrap() else { panic!("expected Dev") };
+    assert_eq!(dev_mem.config.blob_store.as_deref(), Some("memory"));
+    assert_err_contains(parse(&["dev", "--blob-store", "   "]), "--blob-store");
+  }
+  assert_err_contains(parse(&["run", "--blob-store", ""]), "--blob-store");
+}
+
+#[test]
+fn polyglot_init_and_add_lang_across_all_worlds_and_languages() {
+  use cordis_cli::{AddArgs, CheckOptions, run_add_with_args_reader, run_check};
+  let check_opts = |path: &Path| CheckOptions { path: ps(path), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None };
+
+  // CLI parsing for `cordis add --lang`.
+  let parsed = parse(&["add", "my-api", "--template", "wasi-http", "--lang", "ts", "-y"]).unwrap();
+  assert!(matches!(
+    parsed,
+    CliAction::Add(AddArgs { name: Some(ref n), template: Some(ref t), lang: Some(ref l), yes: true, .. })
+      if n == "my-api" && t == "wasi-http" && l == "ts"
+  ));
+
+  let dir = TestProject::new("polyglot-all-worlds");
+  let run_add = |cwd: &Path, args: AddArgs| -> i32 { run_add_with_args_reader(&ScaffoldOptions::default(), &args, cwd, &mut std::io::Cursor::new("")) };
+
+  for (lang, expected_src, expected_profile) in [
+    ("rust", "src/lib.rs", "standard"),
+    ("c", "src/plugin.c", "standard"),
+    ("cpp", "src/plugin.cpp", "standard"),
+    ("go", "main.go", "standard"),
+    ("js", "src/plugin.js", "polyglot"),
+    ("python", "app.py", "polyglot"),
+    ("ts", "src/plugin.ts", "polyglot"),
+  ] {
+    for (tpl, expected_wit_count) in [("wasm-plugin", 1usize), ("wasi-http", 3), ("wasi-cloud", 13)] {
+      let proj_name = format!("init-{tpl}-{lang}");
+      assert_eq!(
+        scaf(dir.path(), CreateArgs { project: Some(proj_name.clone()), template: Some(tpl.into()), lang: Some(lang.into()), yes: true, ..Default::default() }),
+        0,
+        "cordis init failed for template={tpl} lang={lang}"
+      );
+      let proj = dir.path().join(&proj_name);
+      assert!(proj.join(expected_src).is_file(), "missing {expected_src} for {tpl}/{lang}");
+      let wit_files = walk_wit_tree(&proj.join("wit"));
+      assert_eq!(wit_files.len(), expected_wit_count, "unexpected WIT count for {tpl}/{lang}");
+
+      let cfg_path = proj.join("cordis.yml");
+      let cfg_raw = rd(&cfg_path);
+      assert!(!cfg_raw.contains("sh -c") && !cfg_raw.contains("- sh\n"), "scaffold {tpl}/{lang} must not use sh -c wrapper:\n{cfg_raw}");
+      assert!(cfg_raw.contains(&format!("toolchain: {lang}")), "scaffold {tpl}/{lang} must declare toolchain: {lang}:\n{cfg_raw}");
+
+      let check_rep = run_check(&check_opts(&cfg_path), None);
+      let non_missing: Vec<_> = check_rep.diagnostics.iter().filter(|d| d.kind != "missing_file").collect();
+      assert!(non_missing.is_empty(), "cordis check failed for {tpl}/{lang}: {non_missing:?}");
+
+      let doc = parse_yaml(&cfg_raw);
+      assert!(doc.errors.is_empty());
+      let builds = extract_plugin_builds(&doc.value).unwrap();
+      assert_eq!(builds.len(), 1);
+      assert!(builds[0].build.is_empty());
+      assert_eq!(builds[0].toolchain.map(cordis_cli::PluginToolchain::as_str), Some(lang));
+      #[cfg(feature = "builder")]
+      {
+        let resolved = cordis_cli::resolve_plugin_builds(&proj, &builds, &cordis_cli::BuildRunOptions::default()).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert!(resolved[0].uses_preset_build);
+        assert_eq!(resolved[0].toolchain.as_str(), lang);
+      }
+
+      // Test `cordis add --lang` (both dry-run and real run) in a fresh workspace.
+      let ws = dir.create_dir(&format!("add-ws-{tpl}-{lang}"));
+      wr(ws.join("cordis.yml"), "[]\n");
+      let plug_name = format!("plug-{lang}");
+      assert_eq!(
+        run_add(&ws, AddArgs { name: Some(plug_name.clone()), template: Some(tpl.into()), lang: Some(lang.into()), yes: true, dry_run: true, ..Default::default() }),
+        0,
+        "cordis add --dry-run failed for {tpl}/{lang}"
+      );
+      assert!(!ws.join(format!("plugins/{plug_name}")).exists(), "dry-run must not write files");
+      assert_eq!(rd(ws.join("cordis.yml")), "[]\n", "dry-run must not modify cordis.yml");
+
+      assert_eq!(
+        run_add(&ws, AddArgs { name: Some(plug_name.clone()), template: Some(tpl.into()), lang: Some(lang.into()), yes: true, ..Default::default() }),
+        0,
+        "cordis add failed for {tpl}/{lang}"
+      );
+      let added_dir = ws.join(format!("plugins/{plug_name}"));
+      assert!(added_dir.join(expected_src).is_file(), "cordis add missing {expected_src} for {tpl}/{lang}");
+      assert_eq!(walk_wit_tree(&added_dir.join("wit")).len(), expected_wit_count);
+      let updated_cfg = rd(ws.join("cordis.yml"));
+      assert!(updated_cfg.contains(&format!("toolchain: {lang}")), "cordis add missing toolchain: {lang}:\n{updated_cfg}");
+      assert!(updated_cfg.contains(&format!("profile: {expected_profile}")), "cordis add missing profile: {expected_profile}:\n{updated_cfg}");
+      let expected_wasm_sub = if lang == "rust" { "/target/wasm32-wasip2/release/" } else { "/build/" };
+      assert!(updated_cfg.contains(expected_wasm_sub), "cordis add wrong output path for {tpl}/{lang}:\n{updated_cfg}");
+      let add_check = run_check(&check_opts(&ws.join("cordis.yml")), None);
+      let add_non_missing: Vec<_> = add_check.diagnostics.iter().filter(|d| d.kind != "missing_file").collect();
+      assert!(add_non_missing.is_empty(), "cordis check failed after cordis add for {tpl}/{lang}: {add_non_missing:?}");
+    }
   }
 }

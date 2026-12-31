@@ -3799,3 +3799,190 @@ async fn template_config_zero_render_timeout_maps_to_none_and_slot_resolver_prop
 
   rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn blob_container_manifest_parsing_signed_immutability_and_policy_ceiling() {
+  let items = vec![
+    cfg_val!({ "id": "snake-plug", "name": "./snake.wasm", "allowed_blob_containers": ["uploads", "cache"] }),
+    cfg_val!({ "id": "camel-plug", "name": "./camel.wasm", "allowedBlobContainers": ["assets"] }),
+  ];
+  let snake_m = parse_decl_wasm_manifest(&items[0]).unwrap();
+  assert!(snake_m.allowed_blob_containers.contains("uploads") && snake_m.allowed_blob_containers.contains("cache"));
+  let camel_m = parse_decl_wasm_manifest(&items[1]).unwrap();
+  assert!(camel_m.allowed_blob_containers.contains("assets"));
+
+  // Policy ceiling propagates allowed_blob_containers for inline declarations and verified sidecars.
+  let mut sidecar = WasmPluginManifest::new("signed-blob");
+  sidecar.allowed_blob_containers.insert("signed-bucket".into());
+  let policy = cordis_cli::resolve_worker_wasm_capabilities(&[], &[], &items, &HashMap::new(), &[(Some("signed-blob".into()), sidecar.clone())]).unwrap();
+  assert!(policy.ceiling_for_plugin("snake-plug").allowed_blob_containers().contains("uploads"));
+  assert!(policy.ceiling_for_plugin("camel-plug").allowed_blob_containers().contains("assets"));
+  assert!(policy.ceiling_for_plugin("signed-blob").allowed_blob_containers().contains("signed-bucket"));
+  assert!(!policy.ceiling_for_plugin("signed-blob").allowed_blob_containers().contains("uploads"));
+
+  // Signed sidecar immutability: inline cordis.yml cannot widen or alter allowed_blob_containers on a signed plugin.
+  let wasm_bytes = minimal_component_wasm();
+  let ws = TestProject::new("blob-signed-immutability")
+    .with_wasm("signed_blob.wasm", &wasm_bytes)
+    .with_config("- id: signed-blob\n  name: ./signed_blob.wasm\n  allowed_blob_containers: [approved, escalated]\n");
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let mut sc = WasmPluginManifest::new("signed-blob");
+  sc.allowed_blob_containers.insert("approved".into());
+  sign_manifest_in_place(&kp, &mut sc, &wasm_bytes);
+  ws.write_file("signed_blob.wasm.postcard", postcard::to_allocvec(&sc).unwrap());
+  let (fs, _mount) = ws.local_fs();
+  let err = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().unwrap();
+  assert!(
+    matches!(err, IncludeError::Host(ref h) if h.code == "INVALID_WASM_MANIFEST" && h.message.contains("signed sidecar") && h.message.contains("allowed_blob_containers")),
+    "unexpected error: {err:?}"
+  );
+}
+
+#[tokio::test]
+async fn native_runtime_wasi_blobstore_memory_and_fs_persistence_and_denial() {
+  // Component that:
+  // 1. Checks `container-exists("uploads")` -> records "1" or "0" in KV key "existed_before"
+  // 2. If not existing, calls `create-container("uploads")` and checks `container-exists("uploads")` -> records "1" in KV key "exists_after"
+  // 3. Calls `create-container("forbidden")` -> records the returned error string in KV key "denied_err"
+  let mem_mod = crate::common::common_wat::mem_mod_wat(
+    2,
+    16384,
+    r#"(data (i32.const 4096) "app") (data (i32.const 4128) "uploads") (data (i32.const 4160) "forbidden") (data (i32.const 4192) "existed_before") (data (i32.const 4224) "exists_after") (data (i32.const 4256) "denied_err") (data (i32.const 4288) "1") (data (i32.const 4296) "0")"#,
+  );
+  let guest_lifts = crate::common::common_wat::GUEST_LIFTS_AND_EXPORT_WAT;
+  let wat = format!(
+    r#"(component
+  (import "wasi:keyvalue/store@0.2.0-draft2" (instance $kv
+    (type $kv-err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+    (export "error" (type $kv-err (eq $kv-err-def)))
+    (export "bucket" (type $bucket (sub resource)))
+    (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $kv-err)))))
+    (export "[method]bucket.set" (func (param "self" (borrow $bucket)) (param "key" string) (param "value" (list u8)) (result (result (error $kv-err)))))
+  ))
+  (import "wasi:blobstore/container@0.2.0-draft" (instance $bs-cont
+    (export "container" (type $cont (sub resource)))
+  ))
+  (alias export $bs-cont "container" (type $cont-ty))
+  (import "wasi:blobstore/blobstore@0.2.0-draft" (instance $bs
+    (alias outer 1 $cont-ty (type $cont-o))
+    (export "container" (type $c (eq $cont-o)))
+    (export "create-container" (func (param "name" string) (result (result (own $c) (error string)))))
+    (export "container-exists" (func (param "name" string) (result (result bool (error string)))))
+  ))
+  (alias export $kv "bucket" (type $bucket-t))
+  (alias export $kv "open" (func $kv-open))
+  (alias export $kv "[method]bucket.set" (func $kv-set))
+  (alias export $bs "create-container" (func $bs-create))
+  (alias export $bs "container-exists" (func $bs-exists))
+  {mem_mod}
+  (core func $c-kv-open (canon lower (func $kv-open) (memory $memory) (realloc $realloc)))
+  (core func $c-kv-set (canon lower (func $kv-set) (memory $memory) (realloc $realloc)))
+  (core func $c-bdrop (canon resource.drop $bucket-t))
+  (core func $c-bs-create (canon lower (func $bs-create) (memory $memory) (realloc $realloc)))
+  (core func $c-bs-exists (canon lower (func $bs-exists) (memory $memory) (realloc $realloc)))
+  (core func $c-cdrop (canon resource.drop $cont-ty))
+  (core module $impl
+    (import "env" "memory" (memory 2))
+    (import "env" "kv-open" (func $kv-open (param i32 i32 i32)))
+    (import "env" "kv-set" (func $kv-set (param i32 i32 i32 i32 i32 i32)))
+    (import "env" "bdrop" (func $bdrop (param i32)))
+    (import "env" "bs-create" (func $bs-create (param i32 i32 i32)))
+    (import "env" "bs-exists" (func $bs-exists (param i32 i32 i32)))
+    (import "env" "cdrop" (func $cdrop (param i32)))
+    (func (export "apply") (param i32 i32) (result i32) (local $b i32) (local $existed i32)
+      (call $kv-open (i32.const 4096) (i32.const 3) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+      (local.set $b (i32.load (i32.const 516)))
+
+      (call $bs-exists (i32.const 4128) (i32.const 7) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+      (local.set $existed (i32.load8_u (i32.const 516)))
+      (if (local.get $existed)
+        (then (call $kv-set (local.get $b) (i32.const 4192) (i32.const 14) (i32.const 4288) (i32.const 1) (i32.const 640)))
+        (else
+          (call $kv-set (local.get $b) (i32.const 4192) (i32.const 14) (i32.const 4296) (i32.const 1) (i32.const 640))
+          (call $bs-create (i32.const 4128) (i32.const 7) (i32.const 512))
+          (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+          (call $cdrop (i32.load (i32.const 516)))))
+
+      (call $bs-exists (i32.const 4128) (i32.const 7) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+      (if (i32.load8_u (i32.const 516))
+        (then (call $kv-set (local.get $b) (i32.const 4224) (i32.const 12) (i32.const 4288) (i32.const 1) (i32.const 640)))
+        (else (call $kv-set (local.get $b) (i32.const 4224) (i32.const 12) (i32.const 4296) (i32.const 1) (i32.const 640))))
+
+      (call $bs-create (i32.const 4160) (i32.const 9) (i32.const 512))
+      (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 1)) (then (unreachable)))
+      (call $kv-set (local.get $b) (i32.const 4256) (i32.const 10) (i32.load (i32.const 516)) (i32.load (i32.const 520)) (i32.const 640))
+
+      (call $bdrop (local.get $b))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256))
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256))
+    (func (export "dispose")))
+  (core instance $impl_inst (instantiate $impl (with "env" (instance
+    (export "memory" (memory $memory))
+    (export "kv-open" (func $c-kv-open))
+    (export "kv-set" (func $c-kv-set))
+    (export "bdrop" (func $c-bdrop))
+    (export "bs-create" (func $c-bs-create))
+    (export "bs-exists" (func $c-bs-exists))
+    (export "cdrop" (func $c-cdrop))))))
+  {guest_lifts}
+)"#
+  );
+  let wasm_bytes = wat::parse_str(&wat).expect("parse blobstore component WAT");
+  let caller = pcaller(1, &WasmResourceLimits::default()).with_allowed_kv_stores(sset(&["app"]));
+
+  // 1. Default in-memory mode (blob_store: None): succeeds, denies disallowed container, creates no blob dir on disk.
+  let mem_dir = TestProject::new("blob-runtime-memory");
+  mem_dir.write_file("blob_plugin.wasm", &wasm_bytes);
+  let mem_cfg_path = mem_dir.write_file("cordis.yml", "- id: blob-plug\n  name: ./blob_plugin.wasm\n  allowed_kv_stores: [app]\n  allowed_blob_containers: [uploads]\n");
+  let mem_cfg = WorkerConfig {
+    path: mem_cfg_path.to_string_lossy().into(),
+    base_url: Some(mem_dir.path().to_string_lossy().into()),
+    env: no_env_opts(),
+    kv_store: Some("memory".into()),
+    blob_store: None,
+    allow_unsigned_wasm: true,
+    ..Default::default()
+  };
+  let rt_mem = boot_runtime(&mem_cfg).await;
+  let kv_rpc = rt_mem.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).unwrap();
+  assert_eq!(rpc_ok::<_, KvGetResponse>(&kv_rpc, &caller, "get", &KvGetRequest { store: "app".into(), key: "existed_before".into() }).await.value.as_deref(), Some(b"0".as_slice()));
+  assert_eq!(rpc_ok::<_, KvGetResponse>(&kv_rpc, &caller, "get", &KvGetRequest { store: "app".into(), key: "exists_after".into() }).await.value.as_deref(), Some(b"1".as_slice()));
+  let denied_err = String::from_utf8(rpc_ok::<_, KvGetResponse>(&kv_rpc, &caller, "get", &KvGetRequest { store: "app".into(), key: "denied_err".into() }).await.value.unwrap()).unwrap();
+  assert!(!denied_err.contains("blob store is not attached"), "blob store must be attached, got: {denied_err}");
+  assert!(denied_err.contains("forbidden") || denied_err.contains("denied") || denied_err.contains("not permitted"), "expected capability denial, got: {denied_err}");
+  rt_mem.shutdown().await;
+  assert!(!mem_dir.path().join(".cordis").exists(), "in-memory default must not create .cordis directory");
+
+  // 2. Filesystem-backed `--blob-store <path>` persists containers across runtime restarts.
+  let fs_dir = TestProject::new("blob-runtime-fs");
+  fs_dir.write_file("blob_plugin.wasm", &wasm_bytes);
+  let fs_cfg_path = fs_dir.write_file("cordis.yml", "- id: blob-plug\n  name: ./blob_plugin.wasm\n  allowed_kv_stores: [app]\n  allowed_blob_containers: [uploads]\n");
+  let fs_cfg = WorkerConfig {
+    path: fs_cfg_path.to_string_lossy().into(),
+    base_url: Some(fs_dir.path().to_string_lossy().into()),
+    env: no_env_opts(),
+    kv_store: Some("memory".into()),
+    blob_store: Some("./data/blobs".into()),
+    allow_unsigned_wasm: true,
+    ..Default::default()
+  };
+  let rt1 = boot_runtime(&fs_cfg).await;
+  let kv1 = rt1.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).unwrap();
+  assert_eq!(rpc_ok::<_, KvGetResponse>(&kv1, &caller, "get", &KvGetRequest { store: "app".into(), key: "existed_before".into() }).await.value.as_deref(), Some(b"0".as_slice()));
+  assert_eq!(rpc_ok::<_, KvGetResponse>(&kv1, &caller, "get", &KvGetRequest { store: "app".into(), key: "exists_after".into() }).await.value.as_deref(), Some(b"1".as_slice()));
+  rt1.shutdown().await;
+  assert!(fs_dir.path().join("data/blobs").is_dir(), "fs blob store directory should be created");
+
+  let rt2 = boot_runtime(&fs_cfg).await;
+  let kv2 = rt2.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).unwrap();
+  assert_eq!(rpc_ok::<_, KvGetResponse>(&kv2, &caller, "get", &KvGetRequest { store: "app".into(), key: "existed_before".into() }).await.value.as_deref(), Some(b"1".as_slice()));
+  assert_eq!(rpc_ok::<_, KvGetResponse>(&kv2, &caller, "get", &KvGetRequest { store: "app".into(), key: "exists_after".into() }).await.value.as_deref(), Some(b"1".as_slice()));
+  let denied_err2 = String::from_utf8(rpc_ok::<_, KvGetResponse>(&kv2, &caller, "get", &KvGetRequest { store: "app".into(), key: "denied_err".into() }).await.value.unwrap()).unwrap();
+  assert!(!denied_err2.contains("blob store is not attached"), "blob store must be attached on restart, got: {denied_err2}");
+  rt2.shutdown().await;
+}

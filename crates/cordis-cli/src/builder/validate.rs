@@ -11,16 +11,24 @@ pub(crate) fn check_plugin_build_toolchains(
   for (i, build) in builds.iter().enumerate() {
     let (name, src) = (format!("toolchain:{}", build.id.as_deref().unwrap_or(&format!("plugin-{i}"))), resolve_relative_path(base, &build.source));
     if let Some(prog) = build.build.first() {
-      checks.push(if find_executable(prog, &src, penv).is_some() {
-        dcheck(&name, Pass, format!("custom build command ready ({prog})"))
-      } else {
+      let prog_name = Path::new(prog).file_name().and_then(|n| n.to_str()).unwrap_or(prog);
+      let is_shell_wrapper = matches!(prog_name.to_ascii_lowercase().as_str(), "sh" | "bash" | "make" | "cmd" | "cmd.exe" | "powershell" | "pwsh");
+      checks.push(if find_executable(prog, &src, penv).is_none() {
         dcheck_with_fix(&name, Fail, format!("missing custom build binary `{prog}` in PATH"), Some(format!("Install `{prog}` or update the `build` command in cordis.yml")), None, false)
+      } else if is_shell_wrapper {
+        let hint = detect_plugin_toolchain(&src).map_or_else(
+          || "Migrate to a built-in `toolchain` preset (rust, c, cpp, go, js, ts, python) in cordis.yml so `cordis doctor` can verify real compiler binaries".to_owned(),
+          |detected| format!("Migrate from custom `{prog}` wrapper to `toolchain: {detected}` in cordis.yml so `cordis doctor` can verify real compiler binaries"),
+        );
+        dcheck_with_fix(&name, Warn, format!("custom build uses shell/make wrapper `{prog}`; compiler binaries cannot be verified"), Some(hint), None, false)
+      } else {
+        dcheck(&name, Pass, format!("custom build command ready ({prog})"))
       });
       continue;
     }
     let Ok(tc) = resolve_plugin_toolchain(build.toolchain, &src).map_err(|e| checks.push(dcheck(&name, Fail, e.to_string()))) else { continue };
     let req = preset_required_binaries(tc);
-    let missing: Vec<&str> = req.iter().filter(|p| find_executable(p, &src, penv).is_none()).map(String::as_str).collect();
+    let missing: Vec<&str> = req.iter().filter(|p| find_toolchain_executable(p, &src, penv).is_none()).map(String::as_str).collect();
     if !missing.is_empty() {
       let m = missing.join(", ");
       checks.push(dcheck_with_fix(
@@ -89,7 +97,28 @@ fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String
   let false = prog.contains(['/', '\\']) else { return with_exe(resolve_relative_path(source_dir, prog)) };
   penv.get("PATH").filter(|s| !s.is_empty()).and_then(|pv| std::env::split_paths(pv).find_map(|d| with_exe(d.join(prog))))
 }
-pub(super) const PRESET_BUILD_HOST_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TERM", "SYSTEMROOT", "WINDIR", "RUSTUP_HOME", "CARGO_TARGET_DIR"];
+fn find_toolchain_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>) -> Option<PathBuf> {
+  if matches!(prog, "clang" | "clang++")
+    && let Some(sdk) = penv.get("WASI_SDK_PATH").map(|s| s.trim()).filter(|s| !s.is_empty())
+  {
+    let cand = Path::new(sdk).join("bin").join(prog);
+    if cand.is_file() {
+      return Some(cand);
+    }
+    let ext = std::env::consts::EXE_SUFFIX;
+    if !ext.is_empty() {
+      let cand_exe = PathBuf::from(format!("{}{ext}", cand.display()));
+      if cand_exe.is_file() {
+        return Some(cand_exe);
+      }
+    }
+  }
+  find_executable(prog, source_dir, penv)
+}
+pub(super) const PRESET_BUILD_HOST_ENV_ALLOWLIST: &[&str] = &[
+  "PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TERM", "SYSTEMROOT", "WINDIR", "RUSTUP_HOME", "CARGO_TARGET_DIR", "WASI_SDK_PATH", "GOPATH", "GOMODCACHE", "GOCACHE",
+  "VIRTUAL_ENV",
+];
 pub(super) const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const MAX_CARGO_METADATA_BYTES: usize = MAX_CMD_OUTPUT_BYTES * 4;
 const MAX_PLUGIN_MANIFESTS: usize = 128;

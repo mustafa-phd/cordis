@@ -48,6 +48,8 @@ pub struct WorkerConfig {
   #[serde(default)]
   pub kv_store: Option<String>,
   #[serde(default)]
+  pub blob_store: Option<String>,
+  #[serde(default)]
   pub color: crate::cli::ColorChoice,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +176,7 @@ impl Default for WorkerConfig {
       config_overrides: vec![],
       variables: vec![],
       kv_store: None,
+      blob_store: None,
       color: crate::cli::ColorChoice::default(),
     }
   }

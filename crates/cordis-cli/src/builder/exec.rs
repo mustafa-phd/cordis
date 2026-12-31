@@ -25,7 +25,20 @@ async fn build_single_plugin_inner(
       let expected_wasm_name = if prep_spec.uses_default_cargo { validate_rust_plugin_source_with_artifact(&prep_spec.source_dir, &prep_spec.id, &prep_spec.allowed_crates)? } else { None };
       non_empty_parent(&prep_spec.output_path).map(|dir| create_dir_all_nofollow(dir, None).map_err(|e| bctx("create output dir", e))).transpose()?;
       let cargo_target_root = prep_spec.uses_default_cargo.then(|| resolve_cargo_target_root(&prep_spec, prep_env.as_ref()));
-      let steps = prep_spec.command_steps().iter().filter_map(|s| s.split_first().map(|(p, a)| (PathBuf::from(p), p.clone(), a.to_vec()))).collect();
+      let steps = prep_spec
+        .command_steps()
+        .iter()
+        .filter_map(|s| {
+          s.split_first().map(|(p, a)| {
+            let resolved = if prep_spec.uses_preset_build && matches!(p.as_str(), "clang" | "clang++") {
+              std::env::var_os("WASI_SDK_PATH").filter(|v| !v.is_empty()).map(|sdk| PathBuf::from(sdk).join("bin").join(p)).filter(|cand| cand.is_file()).unwrap_or_else(|| PathBuf::from(p))
+            } else {
+              PathBuf::from(p)
+            };
+            (resolved, p.clone(), a.to_vec())
+          })
+        })
+        .collect();
       Ok((cargo_target_root, expected_wasm_name, steps))
     },
     |e| bctx("build preparation task failed", e),

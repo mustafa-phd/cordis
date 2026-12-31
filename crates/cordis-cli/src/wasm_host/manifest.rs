@@ -308,7 +308,7 @@ fn builtin_schemas() -> &'static [SchemaType; 2] {
         ("output", F::Str, true, Some("Output .wasm artifact path")),
         ("artifact", F::Str, false, Some("Intermediate built .wasm artifact path")),
         ("id", F::Str, false, None),
-        ("toolchain", F::Enum(&["auto", "rust"]), false, None),
+        ("toolchain", F::Enum(&["auto", "rust", "c", "cpp", "go", "js", "ts", "python"]), false, None),
         ("world", F::Enum(&["plugin", "wasi-http", "wasi-cloud"]), false, None),
         ("watch", F::StrOrArr, false, Some("Glob patterns relative to `source` to watch for rebuilds")),
         ("watch_ignore", F::StrOrArr, false, None),
@@ -402,6 +402,7 @@ pub(super) fn resolve_decl_wasm_manifest_with_sidecar(
       ("allowed_outbound_hosts", &["allowed_outbound_hosts", "allowedOutboundHosts"], &mut m.allowed_outbound_hosts),
       ("allowed_env", &["allowed_env", "allowedEnv"], &mut m.allowed_env),
       ("allowed_kv_stores", &["allowed_kv_stores", "allowedKvStores"], &mut m.allowed_kv_stores),
+      ("allowed_blob_containers", &["allowed_blob_containers", "allowedBlobContainers"], &mut m.allowed_blob_containers),
       ("allowed_variables", &["allowed_variables", "allowedVariables"], &mut m.allowed_variables),
       ("allowed_provides", &["allowed_provides", "allowedProvides"], &mut m.allowed_provides),
     ] {
