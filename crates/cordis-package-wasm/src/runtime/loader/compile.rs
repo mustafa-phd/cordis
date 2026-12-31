@@ -118,7 +118,17 @@ impl WasmPluginLoader {
       let trust_store_gen = self.trust_store_gen.load(Ordering::Acquire);
       return Ok(Some(PreparedWasmModule {
         bytes,
-        meta: PreparedWasmMeta { name: source_name, digest, signer: None, verified_manifest_digest: None, verified_manifest_envelope: None, trust_store_gen, verified_validity_window: (None, None) },
+        meta: PreparedWasmMeta {
+          name: source_name,
+          digest,
+          signer: None,
+          provenance_signer_key_id: None,
+          verified_provenance_policy: None,
+          verified_manifest_digest: None,
+          verified_manifest_envelope: None,
+          trust_store_gen,
+          verified_validity_window: (None, None),
+        },
       }));
     }
     let ((trust_store, trust_store_gen), manifest_digest) = (self.load_trust_store(), manifest.as_ref().map(manifest_canonical_digest));
@@ -165,7 +175,7 @@ impl WasmPluginLoader {
     } else {
       source_name
     };
-    if let Some(policy) = self.provenance_policy.as_deref() {
+    let (provenance_signer_key_id, verified_provenance_policy) = if let Some(policy) = self.provenance_policy.as_deref() {
       let prov_env = if let Some(env) = provenance {
         env
       } else if let Some(p) = path.as_deref() {
@@ -174,13 +184,29 @@ impl WasmPluginLoader {
         self.record_ledger_event("wasm.rejected", &name, digest, None);
         return Err(WasmHostError::IntegrityMismatch { plugin_name: name, reason: "SLSA provenance policy is configured but no provenance attestation was provided".into() });
       };
-      verify_wasm_provenance_cached(&trust_store, trust_store_gen, &bytes, digest, &prov_env, None, policy, &self.verified_provenances)
+      let prov_key = verify_wasm_provenance_cached(&trust_store, trust_store_gen, &bytes, digest, &prov_env, None, policy, &self.verified_provenances)
         .inspect_err(|_| self.record_ledger_event("wasm.rejected", &name, digest, None))?;
-    }
+      (Some(prov_key), self.provenance_policy.clone())
+    } else {
+      (None, None)
+    };
     if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
       return Ok(None);
     }
-    Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, signer, verified_manifest_digest, verified_manifest_envelope, trust_store_gen, verified_validity_window } }))
+    Ok(Some(PreparedWasmModule {
+      bytes,
+      meta: PreparedWasmMeta {
+        name,
+        digest,
+        signer,
+        provenance_signer_key_id,
+        verified_provenance_policy,
+        verified_manifest_digest,
+        verified_manifest_envelope,
+        trust_store_gen,
+        verified_validity_window,
+      },
+    }))
   }
   async fn compile_verified_bytes_async_inner(&self, prepared: PreparedWasmModule) -> Result<CompiledWasmPlugin, WasmHostError> {
     let PreparedWasmModule { bytes, meta } = prepared;
