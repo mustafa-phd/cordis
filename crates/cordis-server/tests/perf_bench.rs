@@ -180,10 +180,111 @@ fn run_perf_benchmarks() {
       Ok(())
     })
     .unwrap();
+  url_srv
+    .on_with_options(&url_ctx, "GET", "/a/:p1/b/:p2/c/:p3/d/:p4/e/:p5/f/:p6/g/:p7/h/:p8", RouteOptions { name: Some("deep8".into()), ..RouteOptions::new() }, |_req, res| async move {
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
   bench("router_url_for_3_params", 100_000, || {
     let u = url_srv.url_for("issue", black_box([("org", "acme"), ("repo", "cordis"), ("id", "42")])).unwrap();
     black_box(u);
   });
+  bench("router_url_for_8_params", 100_000, || {
+    let u = url_srv.url_for("deep8", black_box([("p1", "1"), ("p2", "2"), ("p3", "3"), ("p4", "4"), ("p5", "5"), ("p6", "6"), ("p7", "7"), ("p8", "8")])).unwrap();
+    black_box(u);
+  });
+
+  // 6b: Dynamic route with 6 params (exercises CapBuf inline vs heap spill)
+  let dyn6_ctx = Context::new();
+  let dyn6_srv = Server::new_in_memory(&dyn6_ctx, ServerConfig::default()).unwrap();
+  dyn6_srv
+    .get_async(&dyn6_ctx, "/v1/:a/:b/:c/:d/:e/:f", |req, res| async move {
+      let f = req.param("f").unwrap_or("");
+      res.text(f);
+      Ok(())
+    })
+    .unwrap();
+  let req_dyn6 = Request::get("/v1/alpha-segment/beta-segment/gamma-segment/delta-segment/epsilon-segment/zeta-segment");
+  bench("inject_dynamic_6_params", 20_000, || {
+    let resp = rt.block_on(dyn6_srv.inject(black_box(req_dyn6.clone())));
+    black_box(resp.status);
+  });
+
+  // 6c: Prefix fallback dispatch (nested prefixes, longest match finalizes)
+  let fb_ctx = Context::new();
+  let fb_srv = Server::new_in_memory(&fb_ctx, ServerConfig::default()).unwrap();
+  for prefix in ["/", "/api", "/api/v1", "/api/v1/users"] {
+    fb_srv
+      .group(&fb_ctx, prefix)
+      .fallback_async(|_req, res| async move {
+        res.status(200).text("fallback");
+        Ok(())
+      })
+      .unwrap();
+  }
+  let req_fb = Request::get("/api/v1/users/profile/settings");
+  bench("inject_fallback_prefix", 20_000, || {
+    let resp = rt.block_on(fb_srv.inject(black_box(req_fb.clone())));
+    black_box(resp.status);
+  });
+
+  // 6d: Fresh request with app state + named routes + decompression + request IDs active
+  let ctx_att = Context::new();
+  let ctx_cfg = ServerConfig {
+    request_id_header: Some("x-request-id".into()),
+    request_decompression: cordis_server::RequestDecompressionConfig { enabled: true, ..cordis_server::RequestDecompressionConfig::default() },
+    ..ServerConfig::default()
+  };
+  let ctx_srv = Server::new_in_memory(&ctx_att, ctx_cfg).unwrap();
+  ctx_srv.with_state(42u64);
+  ctx_srv
+    .on_with_options(&ctx_att, "GET", "/api/v1/ctx", RouteOptions { name: Some("ctx_route".into()), ..RouteOptions::new() }, |req, res| async move {
+      let n = req.state::<u64>().map(|v| *v).unwrap_or(0);
+      res.text(if n == 42 { "ok" } else { "bad" });
+      Ok(())
+    })
+    .unwrap();
+  bench("inject_with_context_attached", 20_000, || {
+    let resp = rt.block_on(ctx_srv.inject(black_box(Request::get("/api/v1/ctx"))));
+    black_box(resp.status);
+  });
+
+  // 6e: Multi-thread concurrent dispatch (exercises active/req_id vs flags/dispatch_ver cache lines)
+  {
+    let workers = 4usize;
+    let iters_per_worker = 25_000usize;
+    let total = workers * iters_per_worker;
+    let mut samples = [0.0f64; 5];
+    for slot in &mut samples {
+      let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers + 1));
+      let mut handles = Vec::with_capacity(workers);
+      for _ in 0..workers {
+        let s = ctx_srv.clone();
+        let b = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+          let wrt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+          for _ in 0..500 {
+            black_box(wrt.block_on(s.inject(Request::get("/api/v1/ctx"))).status);
+          }
+          b.wait();
+          for _ in 0..iters_per_worker {
+            black_box(wrt.block_on(s.inject(black_box(Request::get("/api/v1/ctx")))).status);
+          }
+        }));
+      }
+      barrier.wait();
+      let t0 = Instant::now();
+      for h in handles {
+        h.join().unwrap();
+      }
+      *slot = t0.elapsed().as_secs_f64() * 1e9 / total as f64;
+    }
+    samples.sort_by(f64::total_cmp);
+    let med = samples[samples.len() / 2];
+    let rps = 1e9 / med;
+    println!("inject_concurrent_4w                     {med:>6.1} ns/op  ({rps:.0} req/s, median of 5 x {total})");
+  }
 
   // 7: Rate-limit middleware (allowed + headers)
   let rl_ctx = Context::new();

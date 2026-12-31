@@ -55,7 +55,7 @@ impl Request {
     let ovr = self.inner.decompression_override.load(Ordering::Acquire);
     bail_if!(ovr == 1 || !self.inner.headers.contains_ntex(&ntex::http::header::CONTENT_ENCODING), Ok(None));
     static DEFAULT_DECOMP: LazyLock<RequestDecompressionConfig> = LazyLock::new(RequestDecompressionConfig::default);
-    let cfg = self.inner.lazy.get().and_then(|l| l.decompression.get()).map_or(&*DEFAULT_DECOMP, Arc::as_ref);
+    let cfg = self.inner.decompression.get().map_or(&*DEFAULT_DECOMP, Arc::as_ref);
     bail_if!(ovr == 0 && !cfg.enabled, Ok(None));
     let mut encs = Vec::new();
     for tok in cordis_http::iter_content_encoding_tokens(self.inner.headers.get_all_iter("content-encoding")) {

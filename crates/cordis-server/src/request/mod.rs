@@ -85,11 +85,6 @@ struct LazyRequestData {
   remote_addr: OnceLock<String>,
   cookies: OnceLock<HashMap<String, String>>,
   extensions: RwLock<Option<AppStateMap>>,
-  app_state: OnceLock<Arc<AppStateMap>>,
-  #[cfg(not(target_arch = "wasm32"))]
-  named_routes: OnceLock<Arc<NamedRouteIndex>>,
-  #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-  decompression: OnceLock<Arc<RequestDecompressionConfig>>,
 }
 
 #[derive(Default)]
@@ -104,6 +99,11 @@ struct RequestInner {
   decompression_override: AtomicU8,
   remote_ip: Option<std::net::IpAddr>,
   lazy: OnceLock<Box<LazyRequestData>>,
+  app_state: OnceLock<Arc<AppStateMap>>,
+  #[cfg(not(target_arch = "wasm32"))]
+  named_routes: OnceLock<Arc<NamedRouteIndex>>,
+  #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+  decompression: OnceLock<Arc<RequestDecompressionConfig>>,
   matched_route: OnceLock<Arc<RouteDescriptor>>,
   #[cfg(not(target_arch = "wasm32"))]
   matched_params: OnceLock<MatchedParams>,
@@ -115,8 +115,10 @@ impl Clone for RequestInner {
   #[cold]
   #[inline(never)]
   fn clone(&self) -> Self {
-    fn clone_once<T>(src: &OnceLock<Arc<T>>, dst: &OnceLock<Arc<T>>) -> bool {
-      src.get().is_some_and(|v| dst.set(Arc::clone(v)).is_ok())
+    fn clone_once<T>(src: &OnceLock<Arc<T>>, dst: &OnceLock<Arc<T>>) {
+      if let Some(v) = src.get() {
+        let _ = dst.set(Arc::clone(v));
+      }
     }
     let body = {
       let mut slot = lock(&self.body);
@@ -139,20 +141,16 @@ impl Clone for RequestInner {
       }
     };
     let cloned = Request::new_inner(self.method.clone(), self.url.clone(), self.path_len, self.headers.clone(), body, self.body_limit.load(Ordering::Acquire), self.remote_ip);
-    if let Some(l) = self.lazy.get() {
-      let mut lazy = Box::<LazyRequestData>::default();
-      let any = read(&l.extensions).clone().is_some_and(|e| {
-        lazy.extensions = RwLock::new(Some(e));
-        true
-      }) | clone_once(&l.app_state, &lazy.app_state);
-      #[cfg(not(target_arch = "wasm32"))]
-      let any = any | clone_once(&l.named_routes, &lazy.named_routes);
-      #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-      let any = any | clone_once(&l.decompression, &lazy.decompression);
-      if any {
-        let _ = cloned.lazy.set(lazy);
-      }
+    if let Some(l) = self.lazy.get()
+      && let Some(e) = read(&l.extensions).clone()
+    {
+      let _ = cloned.lazy.set(Box::new(LazyRequestData { extensions: RwLock::new(Some(e)), ..Default::default() }));
     }
+    clone_once(&self.app_state, &cloned.app_state);
+    #[cfg(not(target_arch = "wasm32"))]
+    clone_once(&self.named_routes, &cloned.named_routes);
+    #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+    clone_once(&self.decompression, &cloned.decompression);
     clone_once(&self.matched_route, &cloned.matched_route);
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -354,11 +352,11 @@ impl Request {
   }
 
   pub fn state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-    self.scoped_state().and_then(downcast_arc).or_else(|| self.inner.lazy.get().and_then(|l| l.app_state.get()).and_then(|m| downcast_arc(m)))
+    self.scoped_state().and_then(downcast_arc).or_else(|| self.inner.app_state.get().and_then(|m| downcast_arc(m)))
   }
 
   pub fn has_state<T: 'static>(&self) -> bool {
-    self.scoped_state().is_some_and(|m| m.contains_key(&TypeId::of::<T>())) || self.inner.lazy.get().and_then(|l| l.app_state.get()).is_some_and(|m| m.contains_key(&TypeId::of::<T>()))
+    self.scoped_state().is_some_and(|m| m.contains_key(&TypeId::of::<T>())) || self.inner.app_state.get().is_some_and(|m| m.contains_key(&TypeId::of::<T>()))
   }
 
   pub fn state_from<Outer, Inner>(&self) -> Option<Inner>
@@ -572,7 +570,7 @@ impl Drop for RequestOverrideGuard<'_> {
 #[cfg(not(target_arch = "wasm32"))]
 impl Request {
   pub fn url_for<I: IntoIterator<Item = P>, P: UrlParam>(&self, name: &str, params: I) -> Res<String> {
-    self.inner.lazy.get().and_then(|l| l.named_routes.get()).map_or_else(|| Err(NamedRouteIndex::unknown_route_err(name)), |idx| idx.url_for(name, params))
+    self.inner.named_routes.get().map_or_else(|| Err(NamedRouteIndex::unknown_route_err(name)), |idx| idx.url_for(name, params))
   }
 
   #[inline]
@@ -628,16 +626,10 @@ impl Request {
         let _ = dst.set(Arc::clone(v));
       }
     }
+    set_once(app_state, &self.inner.app_state);
+    set_once(named, &self.inner.named_routes);
     #[cfg(feature = "compression")]
-    let any = app_state.is_some() || named.is_some() || decomp.is_some();
-    #[cfg(not(feature = "compression"))]
-    let any = app_state.is_some() || named.is_some();
-    bail_if!(!any);
-    let lazy = self.lazy();
-    set_once(app_state, &lazy.app_state);
-    set_once(named, &lazy.named_routes);
-    #[cfg(feature = "compression")]
-    set_once(decomp, &lazy.decompression);
+    set_once(decomp, &self.inner.decompression);
   }
 
   #[inline]

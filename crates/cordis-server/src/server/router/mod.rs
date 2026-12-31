@@ -345,6 +345,29 @@ pub(super) struct PrefixIndex {
   by_prefix: RouteMap<String, BTreeSet<u64>>,
   entries: RouteMap<u64, String>,
 }
+pub(super) struct PrefixMatchIter<'a> {
+  by_prefix: &'a RouteMap<String, BTreeSet<u64>>,
+  norm: Cow<'a, str>,
+  next_len: Option<usize>,
+  ids: Option<std::iter::Rev<std::collections::btree_set::Iter<'a, u64>>>,
+}
+impl Iterator for PrefixMatchIter<'_> {
+  type Item = u64;
+  #[inline]
+  fn next(&mut self) -> Option<u64> {
+    loop {
+      if let Some(id) = self.ids.as_mut().and_then(Iterator::next) {
+        return Some(*id);
+      }
+      let len = self.next_len?;
+      let k = &self.norm[..len];
+      self.next_len = k.rfind('/').or_else(|| (!k.is_empty()).then_some(0));
+      if let Some(ids) = self.by_prefix.get(k) {
+        self.ids = Some(ids.iter().rev());
+      }
+    }
+  }
+}
 impl PrefixIndex {
   pub(super) fn insert(&mut self, id: u64, prefix: &str) {
     let key = path_segs(RoutePath::new(prefix).as_str()).join("/");
@@ -359,15 +382,13 @@ impl PrefixIndex {
       ids.is_empty().then(|| self.by_prefix.remove(&key));
     }
   }
-  pub(super) fn match_longest_first(&self, path: &str) -> Vec<u64> {
-    let (norm, mut out) = (normalize_trimmed(trim_path_slashes(path)), Vec::new());
-    let mut cur = Some(norm.as_ref());
-    while let Some(k) = cur {
-      if let Some(ids) = self.by_prefix.get(k) {
-        out.extend(ids.iter().rev().copied());
-      }
-      cur = k.rsplit_once('/').map(|(p, _)| p).or_else(|| (!k.is_empty()).then_some(""));
+  #[inline]
+  pub(super) fn match_longest_first<'a>(&'a self, path: &'a str) -> PrefixMatchIter<'a> {
+    if self.by_prefix.is_empty() {
+      return PrefixMatchIter { by_prefix: &self.by_prefix, norm: Cow::Borrowed(""), next_len: None, ids: None };
     }
-    out
+    let norm = normalize_trimmed(trim_path_slashes(path));
+    let next_len = Some(norm.len());
+    PrefixMatchIter { by_prefix: &self.by_prefix, norm, next_len, ids: None }
   }
 }

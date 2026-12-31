@@ -138,7 +138,7 @@ pub(super) async fn execute_http_pipeline_with_snap(state: &Arc<ServerState>, sn
     has_headers
       .then(|| req.headers().get_ntex_joined(h).and_then(|ex| crate::http::sanitized_header_value(&ex)))
       .flatten()
-      .or_else(|| HeaderValue::from_bytes(format_req_id(state.ids.req.fetch_add(1, Ordering::Relaxed) + 1, &mut [0u8; 20])).ok())
+      .or_else(|| HeaderValue::from_bytes(format_req_id(state.req_id.fetch_add(1, Ordering::Relaxed) + 1, &mut [0u8; 20])).ok())
   });
   #[cfg(feature = "compression")]
   let ae = (state.config.compression.enabled && has_headers).then(|| req.headers().get_ntex_joined(&header::ACCEPT_ENCODING)).flatten();
@@ -245,7 +245,7 @@ async fn apply_response_compression(comp: &CompressionConfig, ae: Option<&str>, 
 async fn run_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &mut RequestDeadline) -> Res<bool> {
   bail_if!(!state.flags.has_fallbacks.load(Ordering::Acquire), Ok(false));
   let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
-  for entry in snap.fallbacks.index.match_longest_first(req.path()).into_iter().filter_map(|id| snap.fallbacks.items.get(&id)) {
+  for entry in snap.fallbacks.index.match_longest_first(req.path()).filter_map(|id| snap.fallbacks.items.get(&id)) {
     let fb_req = req.with_scoped_state(entry.2.clone());
     if has_route_check && route_bailed(state, fb_req.clone(), &entry.0) {
       continue;
