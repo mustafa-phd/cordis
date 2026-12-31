@@ -544,6 +544,17 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
+  fn rollback_linux_added(&mut self, added: Vec<(PathBuf, i32)>) {
+    let mut removed: FastHashSet<i32> = FastHashSet::default();
+    for (p, wd) in added {
+      self.os_dirs.remove(&p);
+      if !self.wd_map.contains_key(&wd) && removed.insert(wd) {
+        let _ = inotify::remove_watch(&*self.fd, wd);
+      }
+    }
+  }
+
+  #[cfg(target_os = "linux")]
   fn watch_tree_linux(&mut self, root: &Path) -> notify::Result<()> {
     let mut added: Vec<(PathBuf, i32)> = Vec::new();
     if !self.os_dirs.contains_key(root) {
@@ -553,6 +564,7 @@ impl OsWatchTable {
       added.push((pb, wd));
     }
     let mut stack = vec![root.to_path_buf()];
+    let mut seeded: Vec<bool> = Vec::new();
     while let Some(dir) = stack.pop() {
       let Ok(rd) = std::fs::read_dir(&dir) else { continue };
       for entry in rd.flatten() {
@@ -560,24 +572,50 @@ impl OsWatchTable {
           continue;
         }
         let child = entry.path();
-        if !self.os_dirs.contains_key(&child) {
+        let was_watched = self.os_dirs.contains_key(&child);
+        if !was_watched {
           match inotify::add_watch(&*self.fd, &child, LINUX_WATCH_FLAGS) {
             Ok(wd) => {
               self.os_dirs.insert(child.clone(), wd);
               added.push((child.clone(), wd));
             }
             Err(Errno::NOSPC) => {
-              for (p, wd) in added {
-                self.os_dirs.remove(&p);
-                let _ = inotify::remove_watch(&*self.fd, wd);
-              }
+              self.rollback_linux_added(added);
               return Err(errno_to_notify(Errno::NOSPC, Some(&child)));
             }
             Err(_) => continue,
           }
         }
-        if !self.watches.get(&child).is_some_and(|rc| rc.recursive > 0) {
+        if !was_watched || !self.watches.get(&child).is_some_and(|rc| rc.recursive > 0) {
           stack.push(child);
+        } else if !self.pending_watch.is_empty() {
+          if seeded.is_empty() {
+            seeded.resize(self.pending_watch.len(), false);
+          }
+          for idx in 0..self.pending_watch.len() {
+            if seeded[idx] || !self.pending_watch[idx].starts_with(&child) {
+              continue;
+            }
+            seeded[idx] = true;
+            let p = self.pending_watch[idx].clone();
+            if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+              continue;
+            }
+            if !self.os_dirs.contains_key(&p) {
+              match inotify::add_watch(&*self.fd, &p, LINUX_WATCH_FLAGS) {
+                Ok(wd) => {
+                  self.os_dirs.insert(p.clone(), wd);
+                  added.push((p.clone(), wd));
+                }
+                Err(Errno::NOSPC) => {
+                  self.rollback_linux_added(added);
+                  return Err(errno_to_notify(Errno::NOSPC, Some(&p)));
+                }
+                Err(_) => continue,
+              }
+            }
+            stack.push(p);
+          }
         }
       }
     }

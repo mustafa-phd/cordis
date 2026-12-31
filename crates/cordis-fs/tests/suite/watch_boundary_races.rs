@@ -2,9 +2,17 @@ use crate::common::{WatchHarness, temp_url as dir_url, watch_hub_lock};
 #[cfg(target_os = "linux")]
 use crate::common::{wait_ready, wait_until, watch_rx};
 use crate::common_temp_dir::TempDir;
-#[cfg(target_os = "linux")]
-use cordis_fs::WatchFilter;
 use cordis_fs::{Fs, FsIntercept, FsPermissionSet, LocalFs, WatchEventKind, WatchOptions};
+#[cfg(target_os = "linux")]
+use cordis_fs::{FsErrorCode, FsProvider, WatchFilter, Watcher};
+#[cfg(target_os = "linux")]
+use rustix::{
+  fd::OwnedFd,
+  fs::inotify::{self, CreateFlags, WatchFlags},
+  io::Errno,
+};
+#[cfg(target_os = "linux")]
+use std::collections::VecDeque;
 use std::{
   sync::{Arc, Barrier},
   time::Duration,
@@ -684,4 +692,224 @@ async fn linux_nested_recursive_watch_during_pending_watch_traversal_delivers_ev
   w_child.dispose();
   ancestor.dispose();
   wait_until("nested watch inotify cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+}
+
+#[cfg(target_os = "linux")]
+struct InotifyQuotaGuard {
+  _fds: Vec<OwnedFd>,
+  _dir: TempDir,
+}
+
+#[cfg(target_os = "linux")]
+fn exhaust_inotify_watches_leaving(headroom: usize) -> Option<InotifyQuotaGuard> {
+  let max_watches: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches").ok()?.trim().parse().ok()?;
+  if max_watches > 1_000_000 {
+    return None;
+  }
+  let mut fds = Vec::new();
+  for _ in 0..64 {
+    match inotify::init(CreateFlags::CLOEXEC) {
+      Ok(fd) => fds.push(fd),
+      Err(_) => break,
+    }
+  }
+  if fds.is_empty() {
+    return None;
+  }
+  let dir = TempDir::new_canonical("fs-inotify-quota");
+  let mut recent: VecDeque<(usize, i32)> = VecDeque::with_capacity(headroom + 1);
+  let mut hit_nospc = false;
+  let max_dirs = (max_watches / fds.len()).saturating_add(32);
+  'fill: for d_idx in 0..max_dirs {
+    let sub = dir.create_dir(format!("q{d_idx}"));
+    for (fd_idx, fd) in fds.iter().enumerate() {
+      match inotify::add_watch(fd, &sub, WatchFlags::ATTRIB) {
+        Ok(wd) => {
+          if recent.len() == headroom {
+            recent.pop_front();
+          }
+          recent.push_back((fd_idx, wd));
+        }
+        Err(Errno::NOSPC) => {
+          hit_nospc = true;
+          break 'fill;
+        }
+        Err(_) => return None,
+      }
+    }
+  }
+  if !hit_nospc || recent.len() < headroom {
+    return None;
+  }
+  for (fd_idx, wd) in recent {
+    let _ = inotify::remove_watch(&fds[fd_idx], wd);
+  }
+  Some(InotifyQuotaGuard { _fds: fds, _dir: dir })
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_enospc_rollback_preserves_reused_watch_descriptors() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let local: Arc<dyn FsProvider> = Arc::new(LocalFs::new());
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::clone(&local)).unwrap();
+  let dir = TempDir::new_canonical("fs-enospc-rollback-reused-wd");
+  dir.create_dir("live_parent/live");
+  for i in 0..6usize {
+    dir.create_dir(format!("live_parent/live/n{i}"));
+  }
+  dir.create_dir("fail_tree");
+
+  let mut live = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "live_parent/live/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+  let baseline_wd = count_inotify_watches();
+
+  // Move unwatched live_parent/ under fail_tree/ so fail_tree/moved_parent/live aliases
+  // live_parent/live's inode (and reuses its inotify wd) without emitting MOVE_SELF on live/.
+  std::fs::rename(dir.join("live_parent"), dir.join("fail_tree/moved_parent")).unwrap();
+
+  // Leave headroom for: fail_tree (1) + moved_parent (1) + one child nX (1) = 3 new wds.
+  // moved_parent/live reuses live's existing wd (0 new wds), and the 2nd child nY hits ENOSPC.
+  let quota_guard = exhaust_inotify_watches_leaving(3).expect("expected to exhaust Linux inotify max_user_watches");
+
+  let w_fail = Arc::new(Watcher::new(dir_url(&dir, "fail_tree/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }));
+  let (err_tx, err_rx) = oneshot::channel();
+  let err_tx = std::sync::Mutex::new(Some(err_tx));
+  let _err_unsub = w_fail.on_error(move |err| {
+    if let Some(tx) = err_tx.lock().unwrap().take() {
+      let _ = tx.send(err);
+    }
+  });
+  let fail_disposer = local.watch(Arc::clone(&w_fail)).unwrap();
+
+  let err = tokio::time::timeout(Duration::from_secs(5), err_rx).await.expect("timed out waiting for ENOSPC watch error").unwrap();
+  assert_eq!(err.code, FsErrorCode::Busy, "expected MaxFilesWatch -> Busy on ENOSPC, got {err:?}");
+
+  // Release reserved watches and restore live_parent/ to its original path.
+  drop(quota_guard);
+  fail_disposer();
+  w_fail.dispose();
+  std::fs::rename(dir.join("fail_tree/moved_parent"), dir.join("live_parent")).unwrap();
+
+  // Newly added fail_tree watches must be rolled back while live's pre-existing watch stays intact.
+  assert_eq!(count_inotify_watches(), baseline_wd, "ENOSPC rollback either leaked new watches or destroyed reused live watch");
+
+  // Pre-existing live watch must still deliver real events.
+  dir.write_file("live_parent/live/still_alive.txt", "ok");
+  live.expect(WatchEventKind::Create, "/live_parent/live/still_alive.txt").await;
+
+  // Rolled-back fail_tree must be cleanly watchable again (not stuck in os_dirs).
+  let mut retry = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "fail_tree/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+  dir.write_file("fail_tree/after_rollback.txt", "ok");
+  retry.expect(WatchEventKind::Create, "/fail_tree/after_rollback.txt").await;
+
+  retry.dispose();
+  live.dispose();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_ancestor_recursive_watch_during_nested_burst_queueing_preserves_pending_subtrees() {
+  let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-ancestor-rec-nested-burst");
+  dir.create_dir("root/nested");
+  dir.create_dir("staging/burst");
+  // > WATCH_SLICE_DIRS (16) so queue_watch_linux leaves overflow subdirs in pending_watch.
+  for i in 0..32usize {
+    dir.create_dir(format!("staging/burst/s{i:02}/child/deep"));
+  }
+
+  let (pause_tx, pause_rx) = oneshot::channel();
+  let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+  let pause_tx = std::sync::Mutex::new(Some(pause_tx));
+  let resume_rx = std::sync::Mutex::new(Some(resume_rx));
+
+  let mut nested = WatchHarness::start_exclusive(
+    &fs,
+    &dir_url(&dir, "root/nested/"),
+    WatchOptions {
+      debounce_ms: Some(0),
+      filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+        if rel == "burst"
+          && let Some(tx) = pause_tx.lock().unwrap().take()
+        {
+          let _ = tx.send(());
+          if let Some(rx) = resume_rx.lock().unwrap().take() {
+            let _ = rx.recv();
+          }
+        }
+        true
+      }))),
+      recursive: true,
+    },
+  )
+  .await;
+
+  // Move the 97-dir burst tree into watched root/nested/. When the predicate pauses on "burst",
+  // sync_linux_event has exhausted its 16-dir slice budget and left the rest in pending_watch.
+  std::fs::rename(dir.join("staging/burst"), dir.join("root/nested/burst")).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), pause_rx).await.expect("timed out waiting for burst pauser").unwrap();
+
+  // Register an ancestor recursive watch on root/ while root/nested/ has queued pending_watch entries.
+  let w_ancestor = fs.watch_with(dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).unwrap();
+  let (mut rx_ancestor, _u_ancestor) = watch_rx(&w_ancestor);
+
+  let _ = resume_tx.send(());
+  wait_ready(&w_ancestor).await;
+
+  // Immediately after ancestor readiness, writes across the queued burst subtrees must reach BOTH watchers.
+  for idx in [0usize, 16, 31] {
+    let rel = format!("root/nested/burst/s{idx:02}/child/deep/probe_{idx}.txt");
+    let suffix = format!("/{rel}");
+    dir.write_file(&rel, "ok");
+    assert!(
+      crate::common::next_matching_event(&mut rx_ancestor, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with(&suffix)).await.is_some(),
+      "ancestor watcher missed queued burst event for {rel}"
+    );
+    nested.expect(WatchEventKind::Create, &suffix).await;
+  }
+
+  drop(_u_ancestor);
+  w_ancestor.dispose();
+  nested.dispose();
+  wait_until("ancestor burst inotify cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_deleted_and_recreated_nested_recursive_root_descends_on_ancestor_watch() {
+  let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-recreated-nested-rec-root");
+  dir.create_dir("root/nested/old_sub");
+
+  let mut nested = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/nested/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+  dir.write_file("root/nested/old_sub/init.txt", "init");
+  nested.expect(WatchEventKind::Create, "/root/nested/old_sub/init.txt").await;
+
+  // Remove the nested recursive root and wait for forget_linux_subtree to clear its os_dirs entries
+  // while self.watches still retains rc.recursive > 0 for root/nested/.
+  std::fs::remove_dir_all(dir.join("root/nested")).unwrap();
+  wait_until("forget_linux_subtree cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+
+  // Recreate the nested root with subdirectories before adding an ancestor recursive watch.
+  dir.create_dir("root/nested/recreated/deep");
+
+  let mut ancestor = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+
+  dir.write_file("root/nested/recreated/deep/probe.txt", "ok");
+  ancestor.expect(WatchEventKind::Create, "/root/nested/recreated/deep/probe.txt").await;
+  nested.expect(WatchEventKind::Create, "/root/nested/recreated/deep/probe.txt").await;
+
+  ancestor.dispose();
+  nested.dispose();
+  wait_until("recreated nested root inotify cleanup", || async { count_inotify_watches() <= initial_wd }).await;
 }
