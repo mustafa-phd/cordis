@@ -241,6 +241,24 @@ pub mod logging {
     };
   }
   define_levels! { Trace => trace, "trace"; Debug => debug, "debug"; Info => info, "info"; Warn => warn, "warn"; Error => error, "error"; Critical => critical, "critical"; }
+  pub fn log_fmt(level: Level, context: &str, args: fmt::Arguments<'_>) {
+    match args.as_str() {
+      Some(msg) => log(level, context, msg),
+      None => log(level, context, &alloc::fmt::format(args)),
+    }
+  }
+  #[macro_export]
+  macro_rules! wasi_log {
+    (@level trace) => { $crate::wasi_cloud::logging::Level::Trace };
+    (@level debug) => { $crate::wasi_cloud::logging::Level::Debug };
+    (@level info) => { $crate::wasi_cloud::logging::Level::Info };
+    (@level warn) => { $crate::wasi_cloud::logging::Level::Warn };
+    (@level error) => { $crate::wasi_cloud::logging::Level::Error };
+    (@level critical) => { $crate::wasi_cloud::logging::Level::Critical };
+    (@level $level:expr) => { $level };
+    ($level:tt, $ctx:expr, $($arg:tt)+) => { $crate::wasi_cloud::logging::log_fmt($crate::wasi_log!(@level $level), $ctx, ::core::format_args!($($arg)+)) };
+    ($level:expr, $ctx:expr, $($arg:tt)+) => { $crate::wasi_cloud::logging::log_fmt($level, $ctx, ::core::format_args!($($arg)+)) };
+  }
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub struct LogRecord {
     pub level: Level,
