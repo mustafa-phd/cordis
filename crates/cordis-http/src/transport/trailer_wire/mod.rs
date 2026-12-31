@@ -1,8 +1,8 @@
 mod framing;
 
 use super::h1_wire::{
-  CursorBuf, H1FramingError, H1FramingHooks, H1Phase, HeadStep, ReadBufs, WireBufs, WriteBufs, drive_h1_framing, move_read_bytes, parse_content_length, parse_h1_request_head, parse_h1_response_head,
-  scan_chunked_run,
+  CursorBuf, DeferredEnd, H1FramingError, H1FramingHooks, H1Phase, HeadStep, ReadBufs, WriteBufs, drive_h1_framing, move_read_bytes, parse_content_length, parse_h1_request_head,
+  parse_h1_response_head,
 };
 use framing::{H2_PREFACE, MAX_HEAD_BYTES, MAX_TRAILER_HEADERS, MAX_TRAILER_SECTION_BYTES, encode_h2_trailers_block, write_h1_trailers, write_h2_trailer_frames, write_head_with_trailer_id};
 pub(super) use framing::{INTERNAL_TRAILER_ID_HEADER, parse_trailer_id};
@@ -16,6 +16,7 @@ use ntex::{
   connect::{Connect, ConnectError},
   io::{Filter, FilterBuf, FilterLayer, Io, Sealed, types::HttpProtocol},
   service::{Ctx, Service},
+  util::{BytePages, BytesMut as NtexBytesMut},
 };
 use ntex_httparse::Status;
 use std::{
@@ -504,49 +505,12 @@ fn append_trailer_line(content: &[u8], headers: &mut HttpHeaders, count: &mut us
   }
 }
 
-enum SingleReadChunked {
-  IncompleteOrInvalid,
-  Complete { consumed: usize, headers: Option<HttpHeaders> },
-}
-
-fn scan_single_read_chunked(data: &[u8]) -> SingleReadChunked {
-  let mut phase = H1Phase::ChunkSize(());
-  let (mut pos, err) = scan_chunked_run(&mut phase, data, MAX_HEAD_BYTES);
-  if err.is_some() || !matches!(phase, H1Phase::ChunkTrailers(())) {
-    return SingleReadChunked::IncompleteOrInvalid;
-  }
-  if data.len().saturating_sub(pos) >= 2 && &data[pos..pos + 2] == b"\r\n" {
-    return SingleReadChunked::Complete { consumed: pos + 2, headers: None };
-  }
-  let mut headers = HttpHeaders::new();
-  let (mut count, mut bytes) = (0usize, 0usize);
-  loop {
-    let slice = &data[pos..];
-    let Some(lf) = memchr::memchr(b'\n', slice) else {
-      return SingleReadChunked::IncompleteOrInvalid;
-    };
-    if lf == 0 || slice[lf - 1] != b'\r' {
-      return SingleReadChunked::IncompleteOrInvalid;
-    }
-    if lf == 1 {
-      pos += 2;
-      return SingleReadChunked::Complete { consumed: pos, headers: (!headers.is_empty()).then_some(headers) };
-    }
-    let line_len = lf + 1;
-    bytes = bytes.saturating_add(line_len);
-    if bytes > MAX_TRAILER_SECTION_BYTES {
-      return SingleReadChunked::IncompleteOrInvalid;
-    }
-    append_trailer_line(&slice[..lf - 1], &mut headers, &mut count);
-    pos += line_len;
-  }
-}
-
 struct ChunkedReadTrailers {
   tx: Option<TrailersTx>,
   headers: HttpHeaders,
   count: usize,
   bytes: usize,
+  has_detected_header: bool,
 }
 enum ReadMode {
   Framing(H1Phase<ChunkedReadTrailers>),
@@ -576,13 +540,6 @@ impl ReadState {
     if let Some(id) = self.pending_trailer_id.take() {
       registry.remove(id);
     }
-  }
-  fn finish_response(&mut self) -> bool {
-    if decrement_drain_counter(&mut self.passthrough_after_responses) {
-      self.mode = ReadMode::Passthrough;
-      return true;
-    }
-    false
   }
 }
 
@@ -676,13 +633,12 @@ impl H1FramingHooks<(), WriteBufs<'_>, Infallible> for H1WriteHooks<'_> {
   const MAX_HEAD_BYTES: usize = MAX_HEAD_BYTES;
   const MAX_TRAILER_BYTES: usize = MAX_TRAILER_SECTION_BYTES;
   const REQUIRE_TRAILER_CRLF: bool = false;
-  fn on_head(&mut self, buf: &[u8], io: &mut WriteBufs<'_>) -> Result<HeadStep<()>, Infallible> {
+  fn on_head(&mut self, buf: &[u8], _dst: &mut BytePages, _can_defer: bool) -> Result<HeadStep<()>, Infallible> {
     Ok(match parse_h1_request_head(buf, MAX_HEADER_SLOTS) {
       Ok(Status::Complete(p)) if p.head_len <= MAX_HEAD_BYTES => {
         if self.track_head {
           self.pending_req_is_head.push_back(p.is_head);
         }
-        io.emit_slice(&buf[..p.head_len]);
         let next = match (p.framing.chunked, p.framing.content_length.filter(|&c| c > 0)) {
           (true, _) => {
             *self.current_req_is_head = Some(p.is_head);
@@ -697,7 +653,7 @@ impl H1FramingHooks<(), WriteBufs<'_>, Infallible> for H1WriteHooks<'_> {
             H1Phase::Head
           }
         };
-        HeadStep::Advance { consumed: p.head_len, next }
+        HeadStep::Forward { consumed: p.head_len, next }
       }
       Ok(Status::Partial) if buf.len() <= MAX_HEAD_BYTES => HeadStep::NeedMore,
       _ => {
@@ -712,15 +668,15 @@ impl H1FramingHooks<(), WriteBufs<'_>, Infallible> for H1WriteHooks<'_> {
       }
     })
   }
-  fn on_trailers_end(&mut self, _tr: (), io: &mut WriteBufs<'_>) -> bool {
+  fn on_trailers_end(&mut self, _tr: (), dst: &mut BytePages) -> bool {
     *self.current_req_is_head = None;
     if let Some(trailers) = self.req_trailers.and_then(|t| t.borrow_mut().take()).filter(|t| !t.is_empty()) {
-      write_h1_trailers(io.1, &trailers);
+      write_h1_trailers(dst, &trailers);
     }
-    io.1.extend_from_slice(b"\r\n");
+    dst.extend_from_slice(b"\r\n");
     false
   }
-  fn on_framing_error(&mut self, _err: H1FramingError, _tr: Option<()>, _io: &mut WriteBufs<'_>) -> Result<bool, Infallible> {
+  fn on_framing_error(&mut self, _err: H1FramingError, _tr: Option<()>, _dst: &mut BytePages) -> Result<bool, Infallible> {
     if self.current_req_is_head.take() == Some(false) {
       self.keep_read_framing = true;
     }
@@ -731,12 +687,12 @@ impl H1FramingHooks<(), WriteBufs<'_>, Infallible> for H1WriteHooks<'_> {
 enum ClassifiedRespHead {
   NeedMore,
   Passthrough,
-  Upgrade101(usize),
+  Upgrade101,
   Info1xx(usize),
   Chunked { head_len: usize, has_detected_header: bool },
   NoBody(usize),
   FixedBody { head_len: usize, content_length: u64 },
-  EofDelimited(usize),
+  EofDelimited,
 }
 
 fn classify_h1_response_head(buf: &[u8], pending_req_is_head: &mut VecDeque<bool>) -> ClassifiedRespHead {
@@ -744,7 +700,7 @@ fn classify_h1_response_head(buf: &[u8], pending_req_is_head: &mut VecDeque<bool
     Ok(Status::Complete(p)) if p.head_len <= MAX_HEAD_BYTES => {
       let n = p.head_len;
       if (100..=199).contains(&p.code) {
-        return if p.code == 101 { ClassifiedRespHead::Upgrade101(n) } else { ClassifiedRespHead::Info1xx(n) };
+        return if p.code == 101 { ClassifiedRespHead::Upgrade101 } else { ClassifiedRespHead::Info1xx(n) };
       }
       let no_body = pending_req_is_head.pop_front().unwrap_or(false) || p.code == 204 || p.code == 304;
       if p.is_http11 && p.framing.chunked && !no_body {
@@ -754,7 +710,7 @@ fn classify_h1_response_head(buf: &[u8], pending_req_is_head: &mut VecDeque<bool
       } else if let Some(content_length) = p.framing.content_length {
         ClassifiedRespHead::FixedBody { head_len: n, content_length }
       } else {
-        ClassifiedRespHead::EofDelimited(n)
+        ClassifiedRespHead::EofDelimited
       }
     }
     Ok(Status::Partial) if buf.len() <= MAX_HEAD_BYTES => ClassifiedRespHead::NeedMore,
@@ -794,48 +750,40 @@ impl H1FramingHooks<ChunkedReadTrailers, ReadBufs<'_>, Infallible> for H1ReadHoo
   const MAX_HEAD_BYTES: usize = MAX_HEAD_BYTES;
   const MAX_TRAILER_BYTES: usize = MAX_TRAILER_SECTION_BYTES;
   const REQUIRE_TRAILER_CRLF: bool = true;
-  fn on_head(&mut self, buf: &[u8], io: &mut ReadBufs<'_>) -> Result<HeadStep<ChunkedReadTrailers>, Infallible> {
+  fn on_head(&mut self, buf: &[u8], dst: &mut NtexBytesMut, can_defer: bool) -> Result<HeadStep<ChunkedReadTrailers>, Infallible> {
     Ok(match classify_h1_response_head(buf, self.pending_req_is_head) {
       ClassifiedRespHead::NeedMore => HeadStep::NeedMore,
-      ClassifiedRespHead::Passthrough => (self.clear_pending(), HeadStep::Passthrough).1,
-      ClassifiedRespHead::Upgrade101(n) => (io.emit_slice(&buf[..n]), self.clear_pending(), HeadStep::Passthrough).2,
-      ClassifiedRespHead::Info1xx(n) => (io.emit_slice(&buf[..n]), HeadStep::Advance { consumed: n, next: H1Phase::Head }).1,
+      ClassifiedRespHead::Upgrade101 | ClassifiedRespHead::EofDelimited | ClassifiedRespHead::Passthrough => (self.clear_pending(), HeadStep::Passthrough).1,
+      ClassifiedRespHead::Info1xx(n) => HeadStep::Forward { consumed: n, next: H1Phase::Head },
       ClassifiedRespHead::Chunked { head_len: n, has_detected_header } => {
-        if let Some((id, tx)) = self.registry.register() {
+        if can_defer {
+          HeadStep::Defer { consumed: n, next: H1Phase::ChunkSize(ChunkedReadTrailers { tx: None, headers: HttpHeaders::new(), count: 0, bytes: 0, has_detected_header }) }
+        } else if let Some((id, tx)) = self.registry.register() {
           replace_pending_trailer(self.registry, self.pending_trailer_id, id);
-          write_head_with_trailer_id(io.1, &buf[..n], id, has_detected_header);
-          HeadStep::Advance { consumed: n, next: H1Phase::ChunkSize(ChunkedReadTrailers { tx: Some(tx), headers: HttpHeaders::new(), count: 0, bytes: 0 }) }
+          write_head_with_trailer_id(dst, &buf[..n], id, has_detected_header);
+          HeadStep::Advance { consumed: n, next: H1Phase::ChunkSize(ChunkedReadTrailers { tx: Some(tx), headers: HttpHeaders::new(), count: 0, bytes: 0, has_detected_header }) }
         } else {
-          (self.clear_pending(), io.emit_slice(&buf[..n]), HeadStep::Passthrough).2
+          (self.clear_pending(), HeadStep::Passthrough).1
         }
       }
       ClassifiedRespHead::NoBody(n) => {
         self.clear_pending();
-        if self.finish_response() {
-          HeadStep::Passthrough
-        } else {
-          io.emit_slice(&buf[..n]);
-          HeadStep::Advance { consumed: n, next: H1Phase::Head }
-        }
+        if self.finish_response() { HeadStep::Passthrough } else { HeadStep::Forward { consumed: n, next: H1Phase::Head } }
       }
-      ClassifiedRespHead::FixedBody { head_len: n, content_length } => {
-        (self.clear_pending(), io.emit_slice(&buf[..n]), HeadStep::Advance { consumed: n, next: H1Phase::Body { rem: content_length, chunked: None } }).2
-      }
-      ClassifiedRespHead::EofDelimited(n) => (self.clear_pending(), io.emit_slice(&buf[..n]), HeadStep::Passthrough).2,
+      ClassifiedRespHead::FixedBody { head_len: n, content_length } => (self.clear_pending(), HeadStep::Forward { consumed: n, next: H1Phase::Body { rem: content_length, chunked: None } }).1,
     })
   }
-  fn on_fixed_body_end(&mut self, _io: &mut ReadBufs<'_>) -> bool {
+  fn on_fixed_body_end(&mut self, _dst: &mut NtexBytesMut) -> bool {
     self.finish_response()
   }
-  fn on_trailer_line(&mut self, line: &[u8], tr: &mut ChunkedReadTrailers, io: &mut ReadBufs<'_>) {
-    io.emit_slice(line);
+  fn on_trailer_line(&mut self, line: &[u8], tr: &mut ChunkedReadTrailers) {
     tr.bytes = tr.bytes.saturating_add(line.len());
     if tr.bytes <= MAX_TRAILER_SECTION_BYTES {
       append_trailer_line(&line[..line.len() - 2], &mut tr.headers, &mut tr.count);
     }
   }
-  fn on_trailers_end(&mut self, mut tr: ChunkedReadTrailers, io: &mut ReadBufs<'_>) -> bool {
-    io.emit_slice(b"\r\n");
+  fn on_trailers_end(&mut self, mut tr: ChunkedReadTrailers, dst: &mut NtexBytesMut) -> bool {
+    dst.extend_from_slice(b"\r\n");
     if let Some(tx) = tr.tx.take()
       && tx.send(Ok((!tr.headers.is_empty()).then_some(tr.headers))).is_err()
     {
@@ -843,7 +791,35 @@ impl H1FramingHooks<ChunkedReadTrailers, ReadBufs<'_>, Infallible> for H1ReadHoo
     }
     self.finish_response()
   }
-  fn on_framing_error(&mut self, _err: H1FramingError, tr: Option<ChunkedReadTrailers>, _io: &mut ReadBufs<'_>) -> Result<bool, Infallible> {
+  fn on_deferred_head_stream(&mut self, head: &[u8], tr: Option<&mut ChunkedReadTrailers>, dst: &mut NtexBytesMut) -> bool {
+    if let Some(tr) = tr
+      && let Some((id, tx)) = self.registry.register()
+    {
+      replace_pending_trailer(self.registry, self.pending_trailer_id, id);
+      write_head_with_trailer_id(dst, head, id, tr.has_detected_header);
+      tr.tx = Some(tx);
+      return false;
+    }
+    self.clear_pending();
+    true
+  }
+  fn on_deferred_trailers_end(&mut self, head: &[u8], body_and_trailers: &[u8], tr: ChunkedReadTrailers, dst: &mut NtexBytesMut) -> DeferredEnd {
+    if tr.headers.is_empty() && !tr.has_detected_header {
+      self.clear_pending();
+      return DeferredEnd::ForwardUnchanged { passthrough: self.finish_response() };
+    }
+    let headers = (!tr.headers.is_empty()).then_some(tr.headers);
+    if let Some(id) = self.registry.register_ready(headers) {
+      replace_pending_trailer(self.registry, self.pending_trailer_id, id);
+      write_head_with_trailer_id(dst, head, id, tr.has_detected_header);
+      dst.extend_from_slice(body_and_trailers);
+      DeferredEnd::Emitted { passthrough: self.finish_response() }
+    } else {
+      self.clear_pending();
+      DeferredEnd::ForwardUnchanged { passthrough: true }
+    }
+  }
+  fn on_framing_error(&mut self, _err: H1FramingError, tr: Option<ChunkedReadTrailers>, _dst: &mut NtexBytesMut) -> Result<bool, Infallible> {
     (drop(tr), self.clear_pending(), Ok(true)).2
   }
 }
@@ -991,93 +967,6 @@ impl FilterLayer for TrailerWireFilter {
         return src_opt.take().into_iter().for_each(|s| move_read_bytes(s, dst));
       }
       let Some(mut src) = src_opt.take().filter(|b| !b.is_empty()) else { return };
-      while matches!(inner.read.mode, ReadMode::Framing(H1Phase::Head)) && inner.read.buf.is_empty() && !src.is_empty() {
-        match classify_h1_response_head(&src, &mut inner.pending_req_is_head) {
-          ClassifiedRespHead::NeedMore => {
-            ReadBufs(&mut src, dst).refill_cursor(&mut inner.read.buf, MAX_HEAD_BYTES + 1);
-            return;
-          }
-          ClassifiedRespHead::Info1xx(n) => {
-            if src.len() == n {
-              return move_read_bytes(src, dst);
-            }
-            dst.extend_from_slice(&src.split_to(n));
-          }
-          ClassifiedRespHead::Chunked { head_len: n, has_detected_header } => {
-            match scan_single_read_chunked(&src[n..]) {
-              SingleReadChunked::Complete { consumed: body_len, headers: None } if !has_detected_header => {
-                inner.read.clear_pending_trailer(&self.registry);
-                let total = n + body_len;
-                if inner.read.finish_response() || src.len() == total {
-                  return move_read_bytes(src, dst);
-                }
-                dst.extend_from_slice(&src.split_to(total));
-                continue;
-              }
-              SingleReadChunked::Complete { consumed: body_len, headers } => {
-                if let Some(id) = self.registry.register_ready(headers) {
-                  replace_pending_trailer(&self.registry, &mut inner.read.pending_trailer_id, id);
-                  write_head_with_trailer_id(dst, &src[..n], id, has_detected_header);
-                  let _ = src.split_to(n);
-                  if inner.read.finish_response() || src.len() == body_len {
-                    dst.extend_from_slice(&src);
-                    return;
-                  }
-                  dst.extend_from_slice(&src.split_to(body_len));
-                  continue;
-                }
-                move_read_bytes(src, dst);
-                inner.fallback_to_passthrough(&self.registry, self.req_trailers.is_some());
-                return;
-              }
-              SingleReadChunked::IncompleteOrInvalid => {}
-            }
-            if let Some((id, tx)) = self.registry.register() {
-              replace_pending_trailer(&self.registry, &mut inner.read.pending_trailer_id, id);
-              write_head_with_trailer_id(dst, &src[..n], id, has_detected_header);
-              let _ = src.split_to(n);
-              inner.read.mode = ReadMode::Framing(H1Phase::ChunkSize(ChunkedReadTrailers { tx: Some(tx), headers: HttpHeaders::new(), count: 0, bytes: 0 }));
-              if src.is_empty() {
-                return;
-              }
-              break;
-            }
-            move_read_bytes(src, dst);
-            inner.fallback_to_passthrough(&self.registry, self.req_trailers.is_some());
-            return;
-          }
-          ClassifiedRespHead::NoBody(n) => {
-            inner.read.clear_pending_trailer(&self.registry);
-            if inner.read.finish_response() || src.len() == n {
-              return move_read_bytes(src, dst);
-            }
-            dst.extend_from_slice(&src.split_to(n));
-          }
-          ClassifiedRespHead::FixedBody { head_len: n, content_length: body_len } => {
-            inner.read.clear_pending_trailer(&self.registry);
-            let total = n.saturating_add(usize::try_from(body_len).unwrap_or(usize::MAX));
-            if src.len() <= total {
-              let rem = body_len - (src.len() - n) as u64;
-              move_read_bytes(src, dst);
-              if rem > 0 {
-                inner.read.mode = ReadMode::Framing(H1Phase::Body { rem, chunked: None });
-              } else {
-                let _ = inner.read.finish_response();
-              }
-              return;
-            }
-            if inner.read.finish_response() {
-              return move_read_bytes(src, dst);
-            }
-            dst.extend_from_slice(&src.split_to(total));
-          }
-          ClassifiedRespHead::Upgrade101(_) | ClassifiedRespHead::EofDelimited(_) | ClassifiedRespHead::Passthrough => {
-            move_read_bytes(src, dst);
-            inner.fallback_to_passthrough(&self.registry, self.req_trailers.is_some());
-            return;
-          }
-        }
-      }
       if let ReadMode::Framing(phase) = &mut inner.read.mode {
         let mut hooks = H1ReadHooks {
           registry: &self.registry,
