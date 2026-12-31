@@ -6,11 +6,14 @@ use super::{
   HtmlStream, PendItem, PendKind, PreparedStream, SWAP_RUNTIME_BODY, SpliceTrack, StreamCore, To, assemble_with_root_attrs_tracked,
   blocking::resolve_blocking_slice_inner,
   check_aborted, check_max_bytes,
-  engine::{EngineMode, OooMode, StreamEngine},
+  engine::{EngineMode, StreamEngine},
   find_closing_tail_start,
   in_order::InOrderMode,
   limit_err, make_to, notify_prepare_err, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
-  walk::{HeadShell, HeadState, Seg, TmplSink, WalkBudget, WalkMode, alloc_slot_id, emit_slot_marker, hoist_or_flatten_head, segs_bytes, walk_body_then_head, walk_with_sink},
+  walk::{
+    HeadShell, HeadState, Seg, TmplSink, WalkBudget, WalkMode, alloc_slot_id, emit_slot_marker, hoist_or_flatten_head, push_island_preload_to_head, push_root_attrs_to_head, segs_bytes,
+    walk_body_then_head, walk_with_sink,
+  },
 };
 use crate::{
   error::SsrError,
@@ -70,15 +73,10 @@ impl WalkMode for PrerenderWalk<'_> {
     hoist_or_flatten_head(self.head.as_deref_mut(), v)
   }
   fn on_root_attrs<T: TmplSink>(&mut self, is_body: bool, attrs: Attrs, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {
-    if let Some(hs) = self.head.as_deref_mut() {
-      hs.hoisted.extend([if is_body { Html::BodyAttrs(attrs) } else { Html::HtmlAttrs(attrs) }]);
-    }
+    push_root_attrs_to_head(self.head.as_deref_mut(), is_body, attrs);
   }
   fn on_island_preload<T: TmplSink>(&mut self, preload: Html, _out: &mut String, tmpl: &T, budget: &mut WalkBudget, _scanning: bool) {
-    let blocked = if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() };
-    if !blocked && let Some(hs) = self.head.as_deref_mut() {
-      hs.hoisted.extend([preload]);
-    }
+    push_island_preload_to_head(self.head.as_deref_mut(), true, preload, tmpl, budget);
   }
   fn on_head_tag(&mut self, tag: &'static str, ch: &mut Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
     if self.slot_depth == 0
@@ -437,7 +435,7 @@ impl StreamEngine {
         init.push_str(tail);
       }
       core.account_bytes(init.len())?;
-      return Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), ..OooMode::default() }) });
+      return Ok(Self::queued_ooo_chunk(core, init));
     }
     let pending = collect_postponed_pending(state, &mut slots, &mut core)?;
     Self::finish_ooo_pending(core, init, state.tail.clone(), open, pending)

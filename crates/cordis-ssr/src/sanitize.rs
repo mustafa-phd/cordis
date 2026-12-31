@@ -112,7 +112,7 @@ impl CssTokenMatcher {
         self.buf[self.len as usize] = c;
         self.len += 1;
         let tok = &self.buf[..self.len as usize];
-        return tok == b"-moz-binding" || (self.at && matches!(tok, b"import" | b"charset"));
+        return tok == CSS_MOZ_BINDING || (self.at && is_blocked_css_at_tok(tok));
       }
       self.len = u8::MAX;
       return false;
@@ -132,6 +132,16 @@ impl CssTokenMatcher {
     }
     exp != 0 && c == exp
   }
+}
+const CSS_MOZ_BINDING: &[u8] = b"-moz-binding";
+const CSS_AT_BLOCKED: &[&[u8]] = &[b"import", b"charset"];
+#[inline(always)]
+fn is_blocked_css_at_tok(tok: &[u8]) -> bool {
+  CSS_AT_BLOCKED.contains(&tok)
+}
+#[inline(always)]
+fn starts_with_blocked_css_at(rest: &[u8]) -> bool {
+  CSS_AT_BLOCKED.iter().any(|&kw| rest.get(..kw.len()).is_some_and(|h| h.eq_ignore_ascii_case(kw)))
 }
 #[inline(always)]
 const fn is_css_ident(c: u8) -> bool {
@@ -224,8 +234,8 @@ fn check_css_special(b: &[u8], pos: usize) -> CssFastStep {
     }
     b'(' if is_blocked_css_func(prev_css_ident(b, pos)) => CssFastStep::Reject,
     b':' if is_blocked_css_colon(prev_css_ident(b, pos)) => CssFastStep::Reject,
-    b'@' if b[pos + 1..].get(..6).is_some_and(|h| h.eq_ignore_ascii_case(b"import")) || b[pos + 1..].get(..7).is_some_and(|h| h.eq_ignore_ascii_case(b"charset")) => CssFastStep::Reject,
-    b'-' if (pos == 0 || !is_css_ident(b[pos - 1])) && b[pos..].get(..12).is_some_and(|h| h.eq_ignore_ascii_case(b"-moz-binding")) => CssFastStep::Reject,
+    b'@' if starts_with_blocked_css_at(&b[pos + 1..]) => CssFastStep::Reject,
+    b'-' if (pos == 0 || !is_css_ident(b[pos - 1])) && b[pos..].get(..CSS_MOZ_BINDING.len()).is_some_and(|h| h.eq_ignore_ascii_case(CSS_MOZ_BINDING)) => CssFastStep::Reject,
     _ => CssFastStep::Continue,
   }
 }
@@ -358,6 +368,13 @@ fn decode_css_escape(b: &[u8], i: &mut usize) -> Result<Option<u8>, ()> {
   let ok = val != 0 && (val >= 0x20 || matches!(val, 0x09 | 0x0A | 0x0C | 0x0D)) && val != 0x7F;
   ok.then(|| Some(if val < 0x80 { (val as u8).to_ascii_lowercase() } else { 0xFF })).ok_or(())
 }
+#[inline]
+fn opt_sanitized_precedence(val: Option<&str>) -> Option<Option<&str>> {
+  match val {
+    Some(p) => sanitize_precedence(p).map(Some),
+    None => Some(None),
+  }
+}
 pub(crate) fn visit_safe_head_element<T>(
   el: &HeadElement, out: &mut T, on_void: impl FnOnce(&mut T, &'static str, &[(&'static str, &str)]), on_style: impl FnOnce(&mut T, &str, Option<&str>, Option<&str>),
 ) {
@@ -380,34 +397,13 @@ pub(crate) fn visit_safe_head_element<T>(
     }
     HeadElement::Style(css) if is_safe_css(css) => on_style(out, css, None, None),
     HeadElement::StyleBlock { css, precedence, key } if is_safe_css(css) => {
-      let prec = match precedence.as_deref() {
-        Some(p) => match sanitize_precedence(p) {
-          Some(ok) => Some(ok),
-          None => return,
-        },
-        None => None,
-      };
-      let sk = match key.as_deref() {
-        Some(k) => match sanitize_precedence(k) {
-          Some(ok) => Some(ok),
-          None => return,
-        },
-        None => None,
-      };
+      let Some(prec) = opt_sanitized_precedence(precedence.as_deref()) else { return };
+      let Some(sk) = opt_sanitized_precedence(key.as_deref()) else { return };
       on_style(out, css, prec, sk);
     }
     HeadElement::Stylesheet { href, precedence } => {
       let trimmed = href.trim();
-      if !is_same_origin_path(trimmed) {
-        return;
-      }
-      let prec = match precedence.as_deref() {
-        Some(p) => match sanitize_precedence(p) {
-          Some(ok) => Some(ok),
-          None => return,
-        },
-        None => None,
-      };
+      let Some(prec) = is_same_origin_path(trimmed).then(|| opt_sanitized_precedence(precedence.as_deref())).flatten() else { return };
       let attrs = [("rel", "stylesheet"), ("href", trimmed), ("data-cordis-p", prec.unwrap_or(""))];
       on_void(out, "link", &attrs[..2 + usize::from(prec.is_some())]);
     }

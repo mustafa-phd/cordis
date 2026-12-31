@@ -5,7 +5,8 @@ use crate::{
   ir::{EscapeContext, ExprId, IrOp, SanitizedAttrKind},
 };
 use cordis_ssr::{
-  AttrKind, AttrScanError, HtmlAttr, classify_attr, decode_entities, decode_entities_strict, find_byte2, find_closing_brace, is_blocked_fragment_id, scan_html_attr_with, write_escaped_attr,
+  __internal::{AttrScanError, HtmlAttr, decode_entities, decode_entities_strict, find_byte2, find_closing_brace, scan_html_attr_with},
+  AttrKind, classify_attr, is_blocked_fragment_id, write_escaped_attr,
 };
 use std::borrow::Cow;
 
@@ -317,7 +318,6 @@ pub(super) fn map_attr_scan_err(e: AttrScanError, base_off: usize, sp: impl Fn(u
   let (msg, off) = match e {
     AttrScanError::MissingValue(off) => (if component { "missing value for attribute after `=`" } else { "missing HTML attribute value after `=`" }, off),
     AttrScanError::UnclosedQuote(off) => ("unclosed attribute quote", off),
-    AttrScanError::UnquotedQuote(off) => (if component { "unexpected quote in unquoted attribute value" } else { "unexpected quote in unquoted HTML attribute value" }, off),
     AttrScanError::UnbalancedBrace(off) => (if component { "unbalanced `{` brace in prop expression" } else { "unbalanced `{` brace" }, off),
   };
   TemplateError::parse(msg, sp(base_off + off))

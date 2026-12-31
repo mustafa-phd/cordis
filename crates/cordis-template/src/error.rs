@@ -1,6 +1,6 @@
 use cordis_integrity::IntegrityError;
 use cordis_integrity::codec::PostcardDecodeError;
-use cordis_ssr::find_byte;
+use cordis_ssr::__internal::find_byte;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

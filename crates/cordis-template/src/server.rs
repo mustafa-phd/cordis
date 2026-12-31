@@ -1,9 +1,9 @@
 use crate::{
   error::{TemplateError, VmErrorKind},
-  eval::{check_ready, eval_root},
+  eval::check_ready,
   ir::CompiledTemplate,
-  render::{RenderContext, TemplateSlotResolverService, TemplateStream, finish_html_with_head, map_ssr_err, render_to_ssr_html_inner, resolve_async_segments_body},
-  service::{TemplateService, collect_head_nodes, extract_page_title, resolve_scoped_entry},
+  render::{RenderContext, TemplateSlotResolverService, TemplateStream, map_ssr_err, render_to_ssr_html_inner},
+  service::{AsyncBufferedParams, TemplateService, collect_head_nodes, extract_page_title, resolve_scoped_entry},
 };
 use cordis_core::{Context as CordisContext, Scoped};
 use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, RouteOptions, RoutePath, Server, ServerError};
@@ -90,8 +90,6 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         }
         let (deadline, abort) = (t.render_timeout().and_then(|d| Instant::now().checked_add(d)), AbortController::new());
         let rem = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
-        let active_resolver = slots_active.then_some(resolver).flatten();
-        let page_title = extract_page_title(&props, head_active);
         let mut opts = t.request_opts().map_err(map_tpl_err)?;
         let caller_abort = opts.abort_signal.take();
         if caller_abort.as_ref().is_some_and(AbortSignal::is_aborted) {
@@ -109,6 +107,8 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         let mut guard = AbortOnDrop(abort.clone(), true, abort_bridge);
         (opts.abort_signal, opts.render_timeout) = (Some(abort.signal()), rem());
         if stream {
+          let active_resolver = slots_active.then_some(resolver).flatten();
+          let page_title = extract_page_title(&props, head_active);
           if t.auto_detect_bots() {
             opts = opts.with_user_agent(req.header_first("user-agent"));
           }
@@ -133,18 +133,29 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           }
           res.native_stream(Box::pin(GuardedTemplateStream(TemplateStream::new(prepared.into_stream(), None, Some(slot_cancelled)).with_permit(permit), guard)));
         } else {
-          let render_opts = opts.clone();
-          let render_fut = async {
-            let (seg_buf, mut rc, permit) =
-              render_mounted(t, resolved, permit, (deadline, &abort), active_resolver, render_opts, move |tpl, rc| eval_root(tpl, &props, &rc.eval_ctx()?, slots_active)).await?;
-            rc.options.render_timeout = rem();
-            Ok::<_, ServerError>((run_ssr_until(deadline, rc.options.error_mode, &abort, resolve_async_segments_body(seg_buf, &rc)).await?, permit))
-          };
-          let (((body_html, body_flags), _permit), nodes) = try_join(render_fut, maybe_collect_head(&req, head.as_ref(), page_title, &opts, deadline, &abort)).await?;
-          opts.render_timeout = rem();
-          let html = run_ssr_until(deadline, opts.error_mode, &abort, finish_html_with_head(body_html, body_flags, nodes, &opts, None)).await?;
+          let (_digest, html, final_opts) = TemplateService::render_async_buffered(
+            &t,
+            AsyncBufferedParams {
+              resolved: (resolved.0.clone(), resolved.1.clone()),
+              head_path: req.path(),
+              props,
+              opts,
+              head,
+              slot_resolver: resolver,
+              slots_active,
+              head_active,
+              deadline,
+              cancel: None,
+              abort: Some(&abort),
+              enforce_ssr_deadline: true,
+            },
+            || (),
+          )
+          .await
+          .map_err(map_tpl_err)?;
+          drop(permit);
           guard.1 = false;
-          res.set_html_with_options(html, &opts);
+          res.set_html_with_options(html, &final_opts);
         }
         Ok(())
       }

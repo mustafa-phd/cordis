@@ -7488,6 +7488,7 @@ async fn ppr_svg_math_and_noscript_nonce_roundtrip_and_resume() {
 
 #[test]
 fn find_head_close_preserves_foreign_and_noscript_skipping() {
+  use cordis_ssr::__internal::find_head_close;
   let doc_ns = "<head><noscript></head></noscript></head>";
   assert_eq!(find_head_close(doc_ns), Some(doc_ns.rfind("</head>").unwrap()));
 
@@ -9036,7 +9037,7 @@ async fn in_order_pre_flush_fast_slot_preserves_rawtext_and_comment_scanner_stat
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn verified_chunk_and_clean_html_validator_seal_contract() {
-  use cordis_ssr::{CleanHtmlValidator, typed_chunk, verified_chunk};
+  use cordis_ssr::{__internal::CleanHtmlValidator, typed_chunk, verified_chunk};
   let mut good = CleanHtmlValidator::default();
   good.feed_chunk("<div><a href=\"/ok\">ok</a></div>");
   assert!(good.finish().is_clean(), "valid HTML chunk must certify CLEAN");
@@ -9631,7 +9632,7 @@ assert.deepEqual(order, [
 
 #[tokio::test]
 async fn insights_scanner_nonce_head_swaps_late_meta_and_lifecycle() {
-  use cordis_ssr::{ForeignNsTracker, try_generate_csp_nonce};
+  use cordis_ssr::{__internal::ForeignNsTracker, try_generate_csp_nonce};
   use std::collections::HashSet;
   use std::sync::{
     Arc,

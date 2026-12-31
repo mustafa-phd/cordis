@@ -5,7 +5,7 @@ use crate::{
   ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, HostRegistry, VmLimits},
 };
 use cordis_ssr::{
-  AbortSignal, CleanHtmlValidator, ErrorMode, FALLBACK, Html, HtmlStream, NoncePolicy, PageInfo, RenderHead, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue, fragment, h, raw,
+  __internal::CleanHtmlValidator, AbortSignal, ErrorMode, FALLBACK, Html, HtmlStream, NoncePolicy, PageInfo, RenderHead, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue, fragment, h, raw,
   render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback, typed_chunk,
 };
 use futures_util::{

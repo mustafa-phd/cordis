@@ -7,9 +7,10 @@ mod common_bench;
 use std::hint::black_box;
 
 use cordis_ssr::{
+  __internal::{decode_entities, find_closing_brace, scan_tag_open_with},
   AbortController, ClientDirective, FragmentBody, FragmentResponse, HeadElement, Html, HtmlNode, IntoHtml, NoncePolicy, PageInfo, RenderHead, RenderOptions, StreamingMode, blocking, body_attrs,
-  charset, decode_entities, document, escape_script_json, escape_style, find_closing_brace, fragment, h, head, html_attrs, island, meta, prepare_stream_with_options, raw, render_head_elements,
-  render_stream_with_options, render_to_string, render_to_string_with_options, scan_tag_open_with, suspense, title, visit_sanitized_srcset_attr, write_escaped_attr, write_escaped_text,
+  charset, document, escape_script_json, escape_style, fragment, h, head, html_attrs, island, meta, prepare_stream_with_options, raw, render_head_elements, render_stream_with_options,
+  render_to_string, render_to_string_with_options, suspense, title, visit_sanitized_srcset_attr, write_escaped_attr, write_escaped_text,
 };
 use futures_util::StreamExt;
 
@@ -806,7 +807,7 @@ fn perf_bench_cordis_ssr_escape_swar() {
 #[test]
 #[ignore]
 fn perf_bench_cordis_ssr_escape_16_127() {
-  use cordis_ssr::{find_attr_escape, find_text_escape};
+  use cordis_ssr::__internal::{find_attr_escape, find_text_escape};
 
   let text_clean_64 = "Server-side rendered HTML content without any special characters";
   let text_clean_112 = "Server-side rendered HTML content without any special characters in this hundred and twelve byte clean benchmark";
@@ -875,7 +876,10 @@ fn perf_bench_cordis_ssr_escape_16_127() {
 #[test]
 #[ignore]
 fn perf_bench_cordis_ssr_hot_paths() {
-  use cordis_ssr::{CleanHtmlScanState, DeferredPayload, defer_payload, is_safe_css, scan_clean_html_chunk};
+  use cordis_ssr::{
+    __internal::{CleanHtmlScanState, scan_clean_html_chunk},
+    DeferredPayload, defer_payload, is_safe_css,
+  };
 
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio rt");
   let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::OutOfOrder);
