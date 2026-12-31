@@ -1529,3 +1529,54 @@ fn wal_kv_mutation_ref_single_buffer_wire_compatibility() {
   assert!(loaded.entries.iter().any(|e| e.store == "s" && e.key == "k3" && e.value == b"v3" && e.version == 8));
   assert!(loaded.store_versions.iter().any(|(s, v)| s == "s" && *v == 8));
 }
+
+#[test]
+fn wal_rejects_mutation_frame_with_trailing_bytes_despite_valid_checksum() {
+  let tmp = TempDir::new("kv-wal-trailing-bytes");
+  let wal_path = tmp.path().join("trailing_bytes.wal");
+
+  {
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("open WAL"));
+    let kv = KvStore::new().with_backend(wal).expect("attach WAL");
+    kv.set("app".to_owned(), "before".to_owned(), b"ok".to_vec(), None).expect("set before");
+  }
+  let valid_len = std::fs::metadata(&wal_path).expect("stat valid WAL").len();
+
+  // Append a WAL mutation frame containing a valid postcard-encoded KvMutation followed by
+  // trailing garbage bytes, sealed with a valid BLAKE3 frame checksum.
+  {
+    let poisoned = KvMutation::Put { store: "app".to_owned(), key: "poisoned".to_owned(), value: b"bad".to_vec(), expires_at_unix_ms: None, version: 99 };
+    let mut payload = postcard::to_allocvec(&poisoned).expect("encode poisoned mutation");
+    payload.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let frame_type = 1u8;
+    let len_le = u32::try_from(payload.len()).expect("payload fits u32").to_le_bytes();
+    let mut hasher = cordis_integrity::Blake3Hasher::new();
+    hasher.update(&[frame_type]);
+    hasher.update(&len_le);
+    hasher.update(&payload);
+    let checksum = *hasher.finalize().as_bytes();
+
+    let mut f = OpenOptions::new().append(true).open(&wal_path).expect("open WAL for append");
+    f.write_all(&[frame_type]).expect("write frame type");
+    f.write_all(&len_le).expect("write payload len");
+    f.write_all(&checksum).expect("write checksum");
+    f.write_all(&payload).expect("write payload");
+    f.flush().expect("flush");
+  }
+
+  {
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen WAL"));
+    let kv = KvStore::new().with_backend(wal).expect("replay WAL");
+    assert_eq!(kv.get("app", "before").as_deref(), Some(&b"ok"[..]));
+    assert_eq!(kv.get("app", "poisoned"), None, "mutation frame with trailing bytes must be rejected");
+    assert_eq!(std::fs::metadata(&wal_path).expect("stat truncated WAL").len(), valid_len, "WAL must be truncated back to the last valid frame");
+    // Subsequent writes must append cleanly after truncation repair.
+    kv.set("app".to_owned(), "after".to_owned(), b"clean".to_vec(), None).expect("set after");
+  }
+
+  let wal2 = Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen repaired WAL"));
+  let kv2 = KvStore::new().with_backend(wal2).expect("replay repaired WAL");
+  assert_eq!(kv2.get("app", "before").as_deref(), Some(&b"ok"[..]));
+  assert_eq!(kv2.get("app", "poisoned"), None);
+  assert_eq!(kv2.get("app", "after").as_deref(), Some(&b"clean"[..]));
+}

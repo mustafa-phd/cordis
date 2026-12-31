@@ -364,13 +364,14 @@ impl KvStore {
       #[serde(borrow)]
       stores: Vec<(&'a str, Vec<WireEntry<'a>>)>,
     }
-    let (wire, rest): (SnapshotWire<'_>, &[u8]) = postcard::take_from_bytes(bytes).map_err(|e| match e {
-      postcard::Error::DeserializeUnexpectedEnd => "failed to decode kv snapshot: declared length exceeds allowed limit (unexpected end)".to_owned(),
+    let wire = cordis_integrity::decode_postcard_borrowed_with_limits::<SnapshotWire<'_>>(bytes, max_snapshot_bytes, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| match e {
+      cordis_integrity::PostcardDecodeError::PayloadTooLarge { actual, max } => {
+        format!("kv snapshot size ({actual} bytes) exceeds maximum allowed ({max} bytes)")
+      }
+      cordis_integrity::PostcardDecodeError::TrailingBytes { count } => format!("kv snapshot contains {count} trailing byte(s)"),
+      cordis_integrity::PostcardDecodeError::Postcard(postcard::Error::DeserializeUnexpectedEnd) => "failed to decode kv snapshot: declared length exceeds allowed limit (unexpected end)".to_owned(),
       other => format!("failed to decode kv snapshot: {other}"),
     })?;
-    if !rest.is_empty() {
-      return Err(format!("kv snapshot contains {} trailing byte(s)", rest.len()));
-    }
     if wire.stores.len() > max_stores {
       return Err(format!("kv snapshot store count ({}) exceeds allowed limit", wire.stores.len()));
     }
