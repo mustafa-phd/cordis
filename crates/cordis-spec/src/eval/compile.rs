@@ -212,9 +212,13 @@ impl CompiledSchema {
         std::array::from_fn(|k| (((all & !twice) & (1u8 << k)) != 0).then(|| self.variants[s..e].iter().find_map(|&(v, m)| ((m & (1u8 << k)) != 0).then_some(v))).flatten().unwrap_or(NO_IDX));
     }
   }
+  fn find_field_idx(&self, fs: usize, flen: usize, key: &str) -> Option<u32> {
+    let bytes = self.strings.as_bytes();
+    self.fields[fs..fs + flen].binary_search_by(|cf| bytes[cf.0.0 as usize..cf.0.1 as usize].cmp(key.as_bytes())).ok().map(|i| i as u32)
+  }
   fn for_each_child<const ALL: bool>(&self, i: usize, mut f: impl FnMut(u32)) {
     let mut emit = |n: u32| {
-      if n < ADDL_OPEN {
+      if n < ADDL_STRIP {
         f(n);
       }
     };
@@ -225,7 +229,7 @@ impl CompiledSchema {
         let obj = self.objects[oid as usize];
         self.field_slice(obj.fields).iter().for_each(|cf| emit(cf.1));
         emit(obj.addl);
-        self.dep_schemas[obj.dep_schemas.0 as usize..obj.dep_schemas.1 as usize].iter().for_each(|&(_, cn)| emit(cn));
+        self.dep_schemas[obj.dep_schemas.0 as usize..obj.dep_schemas.1 as usize].iter().for_each(|ds| emit(ds.sub_node));
       }
       CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].variants).iter().for_each(|&(v, _)| emit(v)),
       CompiledNode::AllOf(vspan) => self.variant_slice(vspan).iter().for_each(|&(v, _)| emit(v)),
@@ -389,21 +393,49 @@ impl CompiledSchema {
           any_def |= chd;
           self.fields[fs + i] = (sp, cn, def_idx);
         }
-        let addl = additional.as_opt().map_or(Some(ADDL_OPEN), |o| o.map_or(Some(NO_IDX), |s| self.compile_node(s, depth + 1, defs, hr).map(|(n, hd)| (any_def |= hd, n).1)))?;
+        let addl = match additional {
+          ObjectAdditional::Closed => NO_IDX,
+          ObjectAdditional::Open => ADDL_OPEN,
+          ObjectAdditional::Strip => {
+            any_def = true;
+            ADDL_STRIP
+          }
+          ObjectAdditional::Schema(s) => {
+            let (n, hd) = self.compile_node(s, depth + 1, defs, hr)?;
+            any_def |= hd;
+            n
+          }
+        };
         let (fs_s, st) = (&self.fields[fs..fs + flen], &self.strings);
         let lookup = (flen > INDEX_THRESHOLD)
           .then(hash_seed)
           .map_or(NO_IDX, |s| push_idx(&mut self.obj_lookups, (s, SlotTable::build(flen, |i| hash_str_with_seed(&st[fs_s[i].0.0 as usize..fs_s[i].0.1 as usize], s)))));
         let dep_start = self.dep_reqs.len() as u32;
         for (t, r) in dependent_required.iter().filter(|(_, r)| !r.is_empty()) {
-          let (ts, rs) = (self.push_str(t), self.push_str_set(r.iter().map(String::as_str), None).0);
-          self.dep_reqs.push((ts, rs));
+          let trig_field = self.find_field_idx(fs, flen, t).unwrap_or(NO_IDX);
+          let trig_span = if trig_field != NO_IDX { self.fields[fs + trig_field as usize].0 } else { self.push_str(t) };
+          let (mut req_mask_off, extra_start) = (NO_IDX, self.str_spans.len() as u32);
+          for req in r {
+            if let Some(fi) = self.find_field_idx(fs, flen, req) {
+              if req_mask_off == NO_IDX {
+                req_mask_off = self.bitmasks.len() as u32;
+                self.bitmasks.resize(self.bitmasks.len() + words, 0);
+              }
+              self.bitmasks[req_mask_off as usize + (fi as usize >> 6)] |= 1u64 << (fi & 63);
+            } else {
+              let sp = self.push_str(req);
+              self.str_spans.push(sp);
+            }
+          }
+          self.dep_reqs.push(CompiledDepReq { trig_field, trig_span, req_mask_off, extra_reqs: (extra_start, self.str_spans.len() as u32) });
         }
         let dep_s_start = self.dep_schemas.len() as u32;
         for (t, ds) in dependent_schemas {
-          let (ts, (cn, chd)) = (self.push_str(t), self.compile_node(ds, depth + 1, defs, hr)?);
+          let trig_field = self.find_field_idx(fs, flen, t).unwrap_or(NO_IDX);
+          let trig_span = if trig_field != NO_IDX { self.fields[fs + trig_field as usize].0 } else { self.push_str(t) };
+          let (cn, chd) = self.compile_node(ds, depth + 1, defs, hr)?;
           any_def |= chd;
-          self.dep_schemas.push((ts, cn));
+          self.dep_schemas.push(CompiledDepSchema { trig_field, trig_span, sub_node: cn });
         }
         let obj = CompiledObject {
           fields: (fs as u32, (fs + flen) as u32),
@@ -418,13 +450,27 @@ impl CompiledSchema {
         (CompiledNode::Object(push_idx(&mut self.objects, obj), false), any_def)
       }
       SchemaKind::Union { variants } | SchemaKind::OneOf { variants } => {
-        let tag_idx = detect_tag(variants).map_or(NO_IDX, |(f, h, tags, l)| {
+        let detected = detect_tag(variants);
+        let fm = if detected.is_some() { 32 } else { 0 };
+        if detected.is_some() {
           self.objects.reserve(variants.len());
-          let (sp, set) = (self.push_str(f), self.push_str_set(tags, l));
-          push_idx(&mut self.union_tags, (sp, h, set))
-        });
-        let fm = if tag_idx != NO_IDX { 32 } else { 0 };
+        }
         let (vspan, any_def) = self.compile_variants(variants, depth + 1, fm, defs, hr)?;
+        let tag_idx = detected.map_or(NO_IDX, |(f, h, tags, l)| {
+          let fi_start = self.tag_field_indices.len() as u32;
+          self.tag_field_indices.reserve(variants.len());
+          for vi in vspan.0 as usize..vspan.1 as usize {
+            let fi = if let CompiledNode::Object(oid, false) = self.nodes[self.variants[vi].0 as usize] {
+              let (ofs, ofe) = self.objects[oid as usize].fields;
+              self.find_field_idx(ofs as usize, (ofe - ofs) as usize, f).unwrap_or(NO_IDX)
+            } else {
+              NO_IDX
+            };
+            self.tag_field_indices.push(fi);
+          }
+          let (field, tags) = (self.push_str(f), self.push_str_set(tags, l));
+          push_idx(&mut self.union_tags, CompiledUnionTag { field, hash: h, tags, field_indices: fi_start })
+        });
         (
           CompiledNode::Union(push_idx(
             &mut self.unions,

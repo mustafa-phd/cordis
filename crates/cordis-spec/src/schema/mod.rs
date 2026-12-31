@@ -32,16 +32,28 @@ string_formats!(
   JsonPointer => "json-pointer",
   UriReference => "uri-reference",
 );
-macro_rules! open_closed_enum {
-  ($($name:ident),+) => {
-    $(#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    pub enum $name { Closed, Open, Schema(#[serde(with = "guarded")] Box<SchemaType>) }
-    impl $name {
-      pub(crate) fn as_opt(&self) -> Option<Option<&SchemaType>> { if let Self::Schema(s) = self { Some(Some(s)) } else { matches!(self, Self::Closed).then_some(None) } }
-    })+
-  };
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TupleRest {
+  Closed,
+  Open,
+  Schema(#[serde(with = "guarded")] Box<SchemaType>),
 }
-open_closed_enum!(TupleRest, ObjectAdditional);
+impl TupleRest {
+  pub(crate) fn as_opt(&self) -> Option<Option<&SchemaType>> {
+    match self {
+      Self::Closed => Some(None),
+      Self::Open => None,
+      Self::Schema(s) => Some(Some(s)),
+    }
+  }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ObjectAdditional {
+  Closed,
+  Open,
+  Schema(#[serde(with = "guarded")] Box<SchemaType>),
+  Strip,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename = "SchemaType")]
 pub enum SchemaKind {

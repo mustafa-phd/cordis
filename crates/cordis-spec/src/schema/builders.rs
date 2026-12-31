@@ -108,6 +108,7 @@ impl ObjectBuilder {
   builder_setters! {
     strict() => additional = ObjectAdditional::Closed;
     lenient() => additional = ObjectAdditional::Open;
+    strip() => additional = ObjectAdditional::Strip;
     catchall(schema: SchemaType) => additional = ObjectAdditional::Schema(Box::new(schema));
     min_properties(min: usize) => min_properties = Some(min);
     max_properties(max: usize) => max_properties = Some(max);

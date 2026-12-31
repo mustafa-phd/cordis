@@ -1,18 +1,19 @@
 mod compile;
 mod validate;
 use crate::format::check_format;
-use crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaKind, SchemaType, StringFormat};
+use crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, SchemaKind, SchemaType, StringFormat};
 use crate::value::{
   ConfigObject, ConfigValue, EMPTY_SLOT, I64_MIN_F64, PathSegment, SlotTable, cmp_i64_f64, deep_equal_budgeted, f64_as_exact_i64, hash_config_value_budgeted, hash_seed, hash_str_with_seed,
   set_slot_in, slot_table_cap, try_lookup_or_empty_slice,
 };
 use serde::{Deserialize, Serialize};
-use std::{cell::Cell, cmp::Ordering, collections::HashMap, fmt};
+use std::{borrow::Cow, cell::Cell, cmp::Ordering, collections::HashMap, fmt};
 const MAX_EVAL_STEPS: usize = 16_384;
 const INDEX_THRESHOLD: usize = 8;
 const MAX_UNIQUE_SCRATCH: usize = 4_096;
 const NO_IDX: u32 = u32::MAX;
 const ADDL_OPEN: u32 = u32::MAX - 1;
+const ADDL_STRIP: u32 = u32::MAX - 2;
 const NUM_INT: u8 = 1;
 const NUM_MIN: u8 = 2;
 const NUM_MAX: u8 = 4;
@@ -509,6 +510,26 @@ struct CompiledObject {
   lookup: u32,
   masks: u32,
 }
+#[derive(Debug, Clone, Copy)]
+struct CompiledDepReq {
+  trig_field: u32,
+  trig_span: Span,
+  req_mask_off: u32,
+  extra_reqs: Span,
+}
+#[derive(Debug, Clone, Copy)]
+struct CompiledDepSchema {
+  trig_field: u32,
+  trig_span: Span,
+  sub_node: u32,
+}
+#[derive(Debug, Clone)]
+struct CompiledUnionTag {
+  field: Span,
+  hash: u64,
+  tags: CompiledStrSet,
+  field_indices: u32,
+}
 type DetectedTag<'a> = (&'a str, u64, Vec<&'a str>, Option<(u64, SlotTable)>);
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn find_span<T>(lookup: Option<&(u64, SlotTable)>, bytes: &[u8], items: &[T], span: impl Fn(&T) -> Span, key: &str) -> Option<usize> {
@@ -585,7 +606,8 @@ pub struct CompiledSchema {
   fields: Vec<CompiledField>,
   defaults: Vec<(u32, ConfigValue, u8)>,
   unions: Vec<CompiledUnion>,
-  union_tags: Vec<(Span, u64, CompiledStrSet)>,
+  union_tags: Vec<CompiledUnionTag>,
+  tag_field_indices: Vec<u32>,
   variants: Vec<(u32, u8)>,
   str_enums: Vec<CompiledStrSet>,
   str_rules: Vec<CompiledStrRule>,
@@ -594,8 +616,8 @@ pub struct CompiledSchema {
   tuples: Vec<CompiledTuple>,
   strings: String,
   str_spans: Vec<Span>,
-  dep_reqs: Vec<(Span, Span)>,
-  dep_schemas: Vec<(Span, u32)>,
+  dep_reqs: Vec<CompiledDepReq>,
+  dep_schemas: Vec<CompiledDepSchema>,
   conditionals: Vec<(u32, u32, u32)>,
   tuple_contains: Vec<(u32, usize, usize)>,
   node_names: Vec<&'static str>,
@@ -630,12 +652,25 @@ impl CompiledSchema {
   pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {
     self.eval_val::<false>(0, value, 0, &mut { MAX_EVAL_STEPS }).map_err(|e| into_schema_error(self, e))
   }
-  pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> {
+  #[inline]
+  pub fn resolve_cow<'a>(&self, value: &'a ConfigValue) -> Result<Cow<'a, ConfigValue>, SchemaError> {
     if !self.has_defaults[0] {
-      self.validate(value).map(|()| value.clone())
+      self.validate(value).map(|()| Cow::Borrowed(value))
     } else {
-      self.eval_node::<false, Option<ConfigValue>>(0, value, 0, &mut { MAX_EVAL_STEPS }).map(|o| o.unwrap_or_else(|| value.clone())).map_err(|e| into_schema_error(self, e))
+      self.eval_node::<false, Option<ConfigValue>>(0, value, 0, &mut { MAX_EVAL_STEPS }).map(|o| o.map_or(Cow::Borrowed(value), Cow::Owned)).map_err(|e| into_schema_error(self, e))
     }
+  }
+  #[inline]
+  pub fn resolve_owned(&self, value: ConfigValue) -> Result<ConfigValue, SchemaError> {
+    if !self.has_defaults[0] {
+      self.validate(&value).map(|()| value)
+    } else {
+      self.eval_node::<false, Option<ConfigValue>>(0, &value, 0, &mut { MAX_EVAL_STEPS }).map(|o| o.unwrap_or(value)).map_err(|e| into_schema_error(self, e))
+    }
+  }
+  #[inline]
+  pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> {
+    self.resolve_cow(value).map(Cow::into_owned)
   }
 }
 impl SchemaType {
@@ -649,6 +684,14 @@ impl SchemaType {
   #[inline]
   pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {
     self.compiled().validate(value)
+  }
+  #[inline]
+  pub fn resolve_cow<'a>(&self, value: &'a ConfigValue) -> Result<Cow<'a, ConfigValue>, SchemaError> {
+    self.compiled().resolve_cow(value)
+  }
+  #[inline]
+  pub fn resolve_owned(&self, value: ConfigValue) -> Result<ConfigValue, SchemaError> {
+    self.compiled().resolve_owned(value)
   }
   #[inline]
   pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> {

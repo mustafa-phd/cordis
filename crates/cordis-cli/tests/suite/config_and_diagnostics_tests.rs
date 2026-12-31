@@ -3068,4 +3068,10 @@ fn schema_meta_serde_json_and_json_schema_draft_2020_12_emission() {
   assert_eq!(js_false.get("deprecated").and_then(ConfigValue::as_bool), Some(false));
   assert_eq!(js_false.get("readOnly").and_then(ConfigValue::as_bool), Some(false));
   assert_eq!(js_false.get("writeOnly").and_then(ConfigValue::as_bool), Some(false));
+
+  // Verify ObjectBuilder::strip() omits additionalProperties (non-rejecting validation semantics).
+  let strip_obj = SchemaType::object().required_field("id", SchemaType::string()).strip().build();
+  let js_strip = cordis_cli::to_json_schema(&strip_obj, None, None);
+  assert_eq!(js_strip.get("type").and_then(ConfigValue::as_str), Some("object"));
+  assert!(js_strip.get("additionalProperties").is_none());
 }

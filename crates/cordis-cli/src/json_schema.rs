@@ -118,7 +118,7 @@ fn build_node<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSchemaEmitt
 fn additional_opt(a: &ObjectAdditional) -> Option<Option<&SchemaType>> {
   match a {
     ObjectAdditional::Closed => Some(None),
-    ObjectAdditional::Open => None,
+    ObjectAdditional::Open | ObjectAdditional::Strip => None,
     ObjectAdditional::Schema(s) => Some(Some(s)),
   }
 }
