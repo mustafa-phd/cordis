@@ -526,11 +526,19 @@ mod tzif_tests {
     if std::env::var_os("CORDIS_TZIF_SYMLINK_CHILD").is_some() {
       let sample_utc = utc(2026, 7, 15, 12, 0, 0);
 
-      // Legitimate internal relative symlinks load cleanly.
+      // Valid deeply nested zone and intermediate directory relative symlink load cleanly.
+      let nested = CronTimeZone::parse("Nested/A/B/Zone").expect("nested 4-component zone should load");
+      assert_eq!(nested.offset_at_utc(sample_utc), 3600);
+      let dir_link = CronTimeZone::parse("Nested/LinkDir/Zone").expect("in-root directory symlink should load");
+      assert_eq!(dir_link.offset_at_utc(sample_utc), 3600);
+
+      // Legitimate internal relative symlinks (including exact MAX_TZIF_SYMLINK_HOPS=8 chain) load cleanly.
       let alias = CronTimeZone::parse("Test/Alias").expect("internal relative symlink should load");
       assert_eq!(alias.offset_at_utc(sample_utc), 3600);
       let parent_alias = CronTimeZone::parse("Other/ParentAlias").expect("internal parent-relative symlink should load");
       assert_eq!(parent_alias.offset_at_utc(sample_utc), 3600);
+      let hop8 = CronTimeZone::parse("Test/Hop8").expect("8-hop symlink chain should load");
+      assert_eq!(hop8.offset_at_utc(sample_utc), 3600);
 
       // Escaping symlinks (relative, absolute, intermediate directory) are rejected.
       for escaping in ["Test/EscapeRel", "Test/EscapeAbs", "Test/EscapeDir/Secret"] {
@@ -538,10 +546,20 @@ mod tzif_tests {
         assert!(err.to_string().contains("escapes zoneinfo directory"), "unexpected error for {escaping}: {err}");
       }
 
-      // Symlink loops are rejected without hanging.
-      for looping in ["Test/LoopA", "Test/SelfLoop"] {
+      // Symlink loops and chains exceeding MAX_TZIF_SYMLINK_HOPS (9 hops) are rejected without hanging.
+      for looping in ["Test/LoopA", "Test/SelfLoop", "Test/Hop9"] {
         let err = CronTimeZone::parse(looping).expect_err(&format!("symlink loop {looping} must be rejected"));
         assert!(err.to_string().contains("symlink loop"), "unexpected error for {looping}: {err}");
+      }
+
+      // Oversized file (even via symlink) is rejected with size limit error.
+      let big_err = CronTimeZone::parse("Test/BigAlias").expect_err("oversized TZif via symlink must be rejected");
+      assert_eq!(big_err.to_string(), "timezone file 'Test/BigAlias' exceeds maximum of 65536 bytes");
+
+      // Non-regular files (FIFO directly, FIFO via symlink, and directory leaf) are rejected immediately without blocking.
+      for non_regular in ["Test/Fifo", "Test/FifoAlias", "Test/Sub"] {
+        let err = CronTimeZone::parse(non_regular).expect_err(&format!("non-regular entry {non_regular} must be rejected"));
+        assert_eq!(err.to_string(), format!("unknown timezone '{non_regular}'"));
       }
       return;
     }
@@ -552,17 +570,29 @@ mod tzif_tests {
     let outside = root.join("outside");
     root.create_dir("tzdir/Test/Sub");
     root.create_dir("tzdir/Other");
+    root.create_dir("tzdir/Nested/A/B");
     root.create_dir("outside");
 
-    // Valid TZif inside TZDIR (+3600s) and another valid TZif outside TZDIR (+7200s).
+    // Valid TZif inside TZDIR (+3600s), oversized file inside TZDIR, and valid TZif outside TZDIR (+7200s).
     let internal_tzif = build_minimal_tzif(b'2', &[], &[], &[(3600, 0, 0)], b"\n<+01>-1\n");
     let external_tzif = build_minimal_tzif(b'2', &[], &[], &[(7200, 0, 0)], b"\n<+02>-2\n");
+    let oversized = vec![0u8; 65_537];
     root.write_file("tzdir/Test/Sub/Zone", &internal_tzif);
+    root.write_file("tzdir/Nested/A/B/Zone", &internal_tzif);
+    root.write_file("tzdir/Test/BigFile", &oversized);
     root.write_file("outside/Secret", &external_tzif);
 
-    // Legitimate internal relative symlinks (sibling/subdir and parent-relative like US/Eastern -> ../America/New_York).
+    // Legitimate internal relative symlinks (sibling/subdir, intermediate dir, and parent-relative).
     symlink("Sub/Zone", tzdir.join("Test/Alias")).unwrap();
     symlink("../Test/Sub/Zone", tzdir.join("Other/ParentAlias")).unwrap();
+    symlink("../Test/Sub", tzdir.join("Nested/LinkDir")).unwrap();
+    symlink("BigFile", tzdir.join("Test/BigAlias")).unwrap();
+
+    // Symlink hop chain: Hop1 -> Sub/Zone, Hop2 -> Hop1, ..., Hop9 -> Hop8.
+    symlink("Sub/Zone", tzdir.join("Test/Hop1")).unwrap();
+    for i in 2..=9 {
+      symlink(format!("Hop{}", i - 1), tzdir.join(format!("Test/Hop{i}"))).unwrap();
+    }
 
     // Symlinks escaping TZDIR (relative, absolute, and via an intermediate directory symlink).
     symlink("../../outside/Secret", tzdir.join("Test/EscapeRel")).unwrap();
@@ -573,6 +603,12 @@ mod tzif_tests {
     symlink("LoopB", tzdir.join("Test/LoopA")).unwrap();
     symlink("LoopA", tzdir.join("Test/LoopB")).unwrap();
     symlink("SelfLoop", tzdir.join("Test/SelfLoop")).unwrap();
+
+    // Unix FIFO (named pipe) with no writer and a symlink pointing to it; O_NONBLOCK must prevent open stalls.
+    let fifo_path = tzdir.join("Test/Fifo");
+    let mkfifo = std::process::Command::new("mkfifo").arg(&fifo_path).status().expect("mkfifo should be available on Unix");
+    assert!(mkfifo.success(), "mkfifo failed with {mkfifo}");
+    symlink("Fifo", tzdir.join("Test/FifoAlias")).unwrap();
 
     let output = std::process::Command::new(std::env::current_exe().unwrap())
       .args(["--exact", "regressions_and_tzif::tzif_tests::tzif_symlink_confinement_internal_escape_and_loop", "--nocapture"])
