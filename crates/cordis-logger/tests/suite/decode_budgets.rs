@@ -24,6 +24,8 @@ struct RawMessageWireMap {
   span_name: Option<String>,
   span_names: Option<Vec<String>>,
   tracestate: Option<String>,
+  file: Option<String>,
+  line: Option<u32>,
 }
 
 fn base_wire_map() -> RawMessageWireMap {
@@ -42,6 +44,8 @@ fn base_wire_map() -> RawMessageWireMap {
     span_name: None,
     span_names: None,
     tracestate: None,
+    file: None,
+    line: None,
   }
 }
 
@@ -180,6 +184,8 @@ fn message_streaming_budgets_and_amplification_rejection() {
     trace_flags: 1,
     span_name: Some(Arc::from("http:req")),
     tracestate: None,
+    file: None,
+    line: None,
   };
   let pc = valid.to_postcard().unwrap();
   assert_eq!(Message::from_postcard(&pc).unwrap(), valid);
@@ -315,6 +321,8 @@ fn postcard_framed_record_roundtrip_and_exact_max_bytes_boundary() {
     trace_flags: 0,
     span_name: None,
     tracestate: None,
+    file: None,
+    line: None,
   };
   let opts = FormatOptions { format: OutputFormat::Postcard, ..FormatOptions::default() };
   let raw_payload = msg.to_postcard().unwrap();

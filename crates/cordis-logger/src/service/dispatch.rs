@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -58,9 +59,14 @@ fn clamp_logger_name(name: &str) -> &str {
 }
 
 pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
-  (sn, ts, kind, level): (u64, u64, LoggerType, u8), name: &str, shared_name: &Arc<str>, args: Vec<LogValue>, span: Option<(SpanContext, Option<&SpanMeta>)>, pooled: Option<Arc<Message>>, fill: F,
+  (sn, ts, kind, level, location): (u64, u64, LoggerType, u8, Option<(&'static str, u32)>), name: &str, shared_name: &Arc<str>, args: Vec<LogValue>, span: Option<(SpanContext, Option<&SpanMeta>)>,
+  pooled: Option<Arc<Message>>, fill: F,
 ) -> Arc<Message> {
   let args = if args.is_empty() { args } else { clamp_args(args) };
+  let (file, line) = match location {
+    Some((f, l)) => (Some(Cow::Borrowed(f)), Some(l)),
+    None => (None, None),
+  };
   let (trace_id, span_id, parent_span_id, trace_flags, span_meta) = match span {
     Some((ctx, sm)) if ctx.is_valid() => (Some(ctx.trace_id()), Some(ctx.span_id()), ctx.parent_span_id(), ctx.trace_flags(), sm),
     _ => (None, None, None, 0, None),
@@ -73,7 +79,8 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
   if let Some(mut pooled) = pooled
     && let Some(m) = Arc::get_mut(&mut pooled)
   {
-    (m.sn, m.ts, m.kind, m.level, m.args, m.trace_id, m.span_id, m.parent_span_id, m.trace_flags) = (sn, ts, kind, level, args, trace_id, span_id, parent_span_id, trace_flags);
+    (m.sn, m.ts, m.kind, m.level, m.args, m.trace_id, m.span_id, m.parent_span_id, m.trace_flags, m.file, m.line) =
+      (sn, ts, kind, level, args, trace_id, span_id, parent_span_id, trace_flags, file, line);
     if !Arc::ptr_eq(&m.name, shared_name) && m.name.as_ref() != clamped_name {
       m.name = resolve_name();
     }
@@ -101,13 +108,15 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     trace_flags,
     span_name: span_meta.and_then(|sm| sm.name.clone()),
     tracestate: span_meta.and_then(|sm| sm.tracestate.clone()),
+    file,
+    line,
   })
 }
 
 pub(super) fn recycle_message(#[allow(unused_mut)] mut msg: Arc<Message>) {
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(m) = Arc::get_mut(&mut msg) {
-    (m.args, m.trace_id, m.span_id, m.parent_span_id, m.trace_flags, m.span_name, m.tracestate) = (Vec::new(), None, None, None, 0, None, None);
+    (m.args, m.trace_id, m.span_id, m.parent_span_id, m.trace_flags, m.span_name, m.tracestate, m.file, m.line) = (Vec::new(), None, None, None, 0, None, None, None, None);
     m.bindings.clear_keep_capacity();
     let _ = LOCAL.try_with(|l| l.msg.replace(Some(msg)));
   }

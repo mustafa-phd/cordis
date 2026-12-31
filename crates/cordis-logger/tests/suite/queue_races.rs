@@ -1,0 +1,194 @@
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+use cordis_logger::{BackpressureMode, Exporter, ExporterConfig, LoggerType, WriterExporter};
+
+use crate::common::make_msg;
+
+#[derive(Clone, Default)]
+struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+impl SharedBuf {
+  fn line_count(&self) -> usize {
+    String::from_utf8(self.0.lock().unwrap().clone()).unwrap().lines().count()
+  }
+}
+impl Write for SharedBuf {
+  fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    self.0.lock().unwrap().extend_from_slice(buf);
+    Ok(buf.len())
+  }
+  fn flush(&mut self) -> io::Result<()> {
+    Ok(())
+  }
+}
+
+#[test]
+fn shared_queue_lossy_concurrent_16_plus_producers_small_capacity_without_flush() {
+  const THREADS: usize = 20;
+  const QUEUE_CAP: usize = 8;
+  const PER_THREAD: usize = 32;
+
+  let buf = SharedBuf::default();
+  let cfg = ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Lossy).with_queue_capacity(QUEUE_CAP).with_queue_max_bytes(64 * 1024);
+  let exp = Arc::new(WriterExporter::with_config(buf.clone(), cfg));
+
+  let barrier = Arc::new(Barrier::new(THREADS));
+  let ok_count = Arc::new(AtomicUsize::new(0));
+  let err_count = Arc::new(AtomicUsize::new(0));
+
+  std::thread::scope(|s| {
+    for t in 0..THREADS {
+      let (exp, barrier, ok_count, err_count) = (Arc::clone(&exp), Arc::clone(&barrier), Arc::clone(&ok_count), Arc::clone(&err_count));
+      s.spawn(move || {
+        barrier.wait();
+        for i in 0..PER_THREAD {
+          let sn = (t * PER_THREAD + i + 1) as u64;
+          match exp.export(&make_msg(sn, 1_700_000_000_000 + sn, "lossy", LoggerType::Info, "payload")) {
+            Ok(()) => {
+              ok_count.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+              assert!(e.contains("queue full"), "unexpected lossy error: {e}");
+              err_count.fetch_add(1, Ordering::Relaxed);
+            }
+          }
+        }
+      });
+    }
+  });
+
+  exp.flush();
+  exp.shutdown();
+
+  let ok = ok_count.load(Ordering::Acquire);
+  let err = err_count.load(Ordering::Acquire);
+  assert_eq!(ok + err, THREADS * PER_THREAD);
+  assert!(ok > 0, "at least some records must be accepted");
+  assert_eq!(exp.dropped_count() as usize, err);
+  assert_eq!(buf.line_count(), ok);
+}
+
+#[test]
+fn shared_queue_block_mode_release_budget_wakeups_16_plus_producers() {
+  const THREADS: usize = 20;
+  const QUEUE_CAP: usize = 4;
+  const PER_THREAD: usize = 25;
+
+  let buf = SharedBuf::default();
+  let cfg = ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block).with_queue_capacity(QUEUE_CAP).with_queue_max_bytes(16 * 1024);
+  let exp = Arc::new(WriterExporter::with_config(buf.clone(), cfg));
+
+  let barrier = Arc::new(Barrier::new(THREADS));
+  std::thread::scope(|s| {
+    for t in 0..THREADS {
+      let (exp, barrier) = (Arc::clone(&exp), Arc::clone(&barrier));
+      s.spawn(move || {
+        barrier.wait();
+        for i in 0..PER_THREAD {
+          let sn = (t * PER_THREAD + i + 1) as u64;
+          exp.export(&make_msg(sn, 1_700_000_000_000 + sn, "blk", LoggerType::Info, "record")).expect("block mode must never drop");
+        }
+      });
+    }
+  });
+
+  exp.flush();
+  exp.shutdown();
+
+  assert_eq!(exp.dropped_count(), 0);
+  assert_eq!(exp.last_error(), None);
+  assert_eq!(buf.line_count(), THREADS * PER_THREAD);
+}
+
+#[test]
+fn shared_queue_block_mode_shutdown_wakes_all_blocked_producers() {
+  const THREADS: usize = 20;
+  const QUEUE_CAP: usize = 2;
+  const PER_THREAD: usize = 16;
+
+  struct Gate {
+    state: Mutex<(bool, bool)>,
+    cv: Condvar,
+  }
+  struct GatedWriter {
+    gate: Arc<Gate>,
+    buf: Vec<u8>,
+  }
+  impl Write for GatedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+      let mut st = self.gate.state.lock().unwrap();
+      if !st.0 {
+        st.0 = true;
+        self.gate.cv.notify_all();
+      }
+      while !st.1 {
+        st = self.gate.cv.wait(st).unwrap();
+      }
+      self.buf.extend_from_slice(data);
+      Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+      Ok(())
+    }
+  }
+
+  let gate = Arc::new(Gate { state: Mutex::new((false, false)), cv: Condvar::new() });
+  let cfg = ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block).with_queue_capacity(QUEUE_CAP).with_queue_max_bytes(4 * 1024);
+  let exp = Arc::new(WriterExporter::with_config(GatedWriter { gate: Arc::clone(&gate), buf: Vec::new() }, cfg));
+
+  let start_barrier = Arc::new(Barrier::new(THREADS + 1));
+  let disconnected = Arc::new(AtomicUsize::new(0));
+
+  std::thread::scope(|s| {
+    for t in 0..THREADS {
+      let (exp, start_barrier, disconnected) = (Arc::clone(&exp), Arc::clone(&start_barrier), Arc::clone(&disconnected));
+      s.spawn(move || {
+        start_barrier.wait();
+        for i in 0..PER_THREAD {
+          let sn = (t * PER_THREAD + i + 1) as u64;
+          match exp.export(&make_msg(sn, 1_700_000_000_000 + sn, "shut", LoggerType::Info, "payload")) {
+            Ok(()) => {}
+            Err(e) => {
+              assert!(e.contains("disconnected"), "expected disconnected error on shutdown, got: {e}");
+              disconnected.fetch_add(1, Ordering::Relaxed);
+              break;
+            }
+          }
+        }
+      });
+    }
+
+    start_barrier.wait();
+
+    // Wait until the worker enters GatedWriter::write so the tiny queue fills and producers park on not_full.
+    {
+      let mut st = gate.state.lock().unwrap();
+      while !st.0 {
+        st = gate.cv.wait(st).unwrap();
+      }
+    }
+
+    // Trigger shutdown on a helper thread (sets closed + notifies not_full), then unblock the writer so the worker exits cleanly.
+    let shut_exp = Arc::clone(&exp);
+    let shut_barrier = Arc::new(Barrier::new(2));
+    let sb = Arc::clone(&shut_barrier);
+    s.spawn(move || {
+      sb.wait();
+      shut_exp.shutdown();
+    });
+    shut_barrier.wait();
+    {
+      let mut st = gate.state.lock().unwrap();
+      st.1 = true;
+      gate.cv.notify_all();
+    }
+  });
+
+  // Every producer thread joined cleanly without deadlocking, and shutdown completed.
+  assert_eq!(exp.dropped_count(), 0);
+  // Post-shutdown export must immediately fail as disconnected.
+  let err = exp.export(&make_msg(999, 1_700_000_000_999, "after", LoggerType::Info, "x")).unwrap_err();
+  assert!(err.contains("disconnected"), "unexpected post-shutdown error: {err}");
+  let _ = disconnected.load(Ordering::Acquire);
+}

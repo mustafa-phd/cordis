@@ -277,10 +277,28 @@ pub(super) fn encode_pretty_into(opts: FormatOptions, msg: &Message, scratch: &m
   let out = &mut scratch.buf;
   out.extend_from_slice((if opts.ansi { ANSI } else { PLAIN })[msg.kind as usize]);
   push_str(out, &msg.name, max_bytes)
-    .inspect_err(|_| out.clear())
     .and_then(|()| {
+      let file = opts.file.then_some(msg.file.as_deref()).flatten();
+      let line = opts.line_number.then_some(msg.line).flatten();
+      if file.is_some() || line.is_some() {
+        check_cap(out.len(), 1, max_bytes)?;
+        out.push(b' ');
+        if let Some(f) = file {
+          push_str(out, f, max_bytes)?;
+        }
+        if let Some(l) = line {
+          if file.is_some() {
+            check_cap(out.len(), 1, max_bytes)?;
+            out.push(b':');
+          }
+          push_u64_bytes(out, u64::from(l));
+          check_cap(out.len(), 0, max_bytes)?;
+        }
+      }
+      check_cap(out.len(), 1, max_bytes)?;
       out.push(b' ');
       write_text_body(out, msg, opts.span_list, max_bytes)
     })
+    .inspect_err(|_| out.clear())
     .map_err(|e| enc_err_msg(e, max_bytes))
 }

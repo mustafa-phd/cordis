@@ -1226,6 +1226,8 @@ fn runtime_without_json_rejects_json_output_and_flags() {
     trace_flags: 0,
     tracestate: None,
     span_name: None,
+    file: None,
+    line: None,
   };
   assert!(cordis_logger::encode_record(cordis_logger::FormatOptions { format: OutputFormat::Json, ..Default::default() }, &msg).unwrap_err().contains("json"));
   let dir = TestProject::new("runtime-json-disabled");

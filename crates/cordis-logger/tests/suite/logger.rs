@@ -33,7 +33,7 @@ use crate::common::{block_cfg, read_lines};
 use crate::common_temp_dir::TempDir;
 
 fn fo(format: OutputFormat, timestamps: bool, timestamp_format: TimestampFormat, ansi: bool) -> FormatOptions {
-  FormatOptions { format, timestamps, timestamp_format, ansi, span_list: true }
+  FormatOptions { format, timestamps, timestamp_format, ansi, span_list: true, file: false, line_number: false }
 }
 fn enc_str(opts: FormatOptions, msg: &Message) -> String {
   String::from_utf8(encode_record(opts, msg).unwrap()).unwrap()
@@ -1424,9 +1424,15 @@ fn concurrent_sharded_out_of_order_failure_suppression_and_recovery() {
 #[test]
 fn public_format_api_custom_exporter_and_float_guards() {
   let default_opts = FormatOptions::default();
-  assert_eq!(default_opts, FormatOptions { format: OutputFormat::Pretty, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false, span_list: true });
+  assert_eq!(
+    default_opts,
+    FormatOptions { format: OutputFormat::Pretty, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false, span_list: true, file: false, line_number: false }
+  );
   let cfg = ExporterConfig::new().with_format(OutputFormat::Pretty).with_timestamps(true).with_ansi(true);
-  assert_eq!(FormatOptions::from_config(&cfg), FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: true, span_list: true });
+  assert_eq!(
+    FormatOptions::from_config(&cfg),
+    FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: true, span_list: true, file: false, line_number: false }
+  );
   assert_ne!(FormatOptions::from_config(&cfg), default_opts);
 
   struct CustomExp(ExporterConfig, Mutex<EncodeScratch>, Mutex<Vec<Vec<u8>>>, usize);
@@ -3538,7 +3544,9 @@ fn otel_span_nested_in_scope_and_panic_unwind_restores_parent() {
         panic!("simulated failure");
       });
     }));
-    assert!(res.is_err());
+    let err = res.expect_err("expected simulated failure panic");
+    let msg = err.downcast_ref::<&str>().copied().or_else(|| err.downcast_ref::<String>().map(String::as_str));
+    assert_eq!(msg, Some("simulated failure"));
 
     assert_eq!(Span::current(), Some(root.clone()));
     log.info(vec!["in-root-after-panic".into()]);
@@ -4119,7 +4127,9 @@ fn named_spans_nested_scoping_precedence_and_panic_restore() {
         panic!("boom");
       });
     }));
-    assert!(res.is_err());
+    let err = res.expect_err("expected boom panic");
+    let msg = err.downcast_ref::<&str>().copied().or_else(|| err.downcast_ref::<String>().map(String::as_str));
+    assert_eq!(msg, Some("boom"));
     assert_eq!(Span::current(), Some(outer.clone()));
     base_log.info(vec!["after-panic".into()]);
   });
@@ -5171,6 +5181,8 @@ fn codecs_postcard_partial_span_parity_and_json_rfc8259_bidi_escaping() {
     trace_flags: TRACE_FLAG_SAMPLED,
     span_name: Some(Arc::from("orphan-span")),
     tracestate: None,
+    file: None,
+    line: None,
   };
   let raw = partial.to_postcard().unwrap();
   assert_eq!(raw, postcard::to_allocvec(&partial).unwrap());
