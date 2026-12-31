@@ -26,7 +26,7 @@ use std::{
 };
 use tokio::sync::Notify;
 
-pub(super) const MAX_ALIAS_HOPS: usize = 8;
+pub(crate) const MAX_ALIAS_HOPS: usize = 8;
 
 #[derive(Clone, Copy)]
 pub(crate) struct CopyInlineVec<T: Copy, const N: usize> {

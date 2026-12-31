@@ -122,6 +122,7 @@ impl EventBus {
   #[cold]
   #[inline(never)]
   pub(super) fn check_entry_alive_cold(entries: &[Arc<HookEntry>], i: usize) -> bool {
+    std::sync::atomic::fence(Ordering::Acquire);
     entries.get(i).is_some_and(|e| e.is_alive())
   }
   #[inline(always)]

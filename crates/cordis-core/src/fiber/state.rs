@@ -606,7 +606,8 @@ impl Fiber {
     }
     required.sort_unstable();
     optional.sort_unstable();
-    (FiberInfo { id: self.inner.id, name, snapshot, provisions, required, optional }, edges)
+    let is_scoped = ctx.as_ref().or(self.inner.parent.as_ref()).is_some_and(|c| c.inner.scoped_instances.is_some());
+    (FiberInfo { id: self.inner.id, name, is_scoped, snapshot, provisions, required, optional }, edges)
   }
   pub(crate) fn attach_child_combined<S: Service>(&self, ctx: &Context, map: &Arc<ChildCombinedMap>, value: &AnyArc, shard: usize) -> Option<Weak<dyn Any + Send + Sync>> {
     if self.inner.is_root {

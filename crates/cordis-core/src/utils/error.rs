@@ -46,6 +46,7 @@ pub enum CoreError {
   Panic(String),
   Custom(String),
   AsyncResolutionRequired(String),
+  ValidationFailed(Vec<String>),
 }
 impl CoreError {
   pub fn aborted() -> Self {
@@ -101,6 +102,11 @@ impl fmt::Display for CoreError {
       Self::Aborted => f.write_str("operation aborted"),
       Self::Panic(m) | Self::Custom(m) => f.write_str(m),
       Self::AsyncResolutionRequired(s) => write!(f, "service \"{s}\" requires async resolution: call service_async().await instead of service()"),
+      Self::ValidationFailed(issues) if issues.is_empty() => f.write_str("container validation failed"),
+      Self::ValidationFailed(issues) => {
+        f.write_str("container validation failed:")?;
+        issues.iter().try_for_each(|issue| write!(f, "\n  - {issue}"))
+      }
     }
   }
 }
