@@ -1,15 +1,15 @@
 use crate::seeded_rng::SplitMix64;
-use cordis_fs::GlobMatcher;
+use cordis_fs::{FsErrorCode, GlobMatcher};
 
 /// Token representation for the simple, obviously-correct DP reference glob matcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RefToken {
-  Literal(char),
+  Literal(u8),
   AnyChar,
   AnySegment,
   /// `**/` at segment boundary: matches zero or more path segments (each ending in `/`).
   GlobStarSlash,
-  /// `**` anywhere: matches zero or more arbitrary characters including `/`.
+  /// `**` anywhere: matches zero or more arbitrary bytes including `/`.
   GlobStarAny,
   CharClass {
     negated: bool,
@@ -19,11 +19,11 @@ enum RefToken {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ClassItem {
-  Single(char),
-  Range(char, char),
+  Single(u8),
+  Range(u8, u8),
 }
 
-fn expand_braces(pattern: &str) -> Vec<String> {
+fn expand_brace_tokens(pattern: &str) -> Vec<Vec<RefToken>> {
   // Find the first balanced `{...}` group respecting backslash escapes and character classes `[...]`.
   let bytes = pattern.as_bytes();
   let mut i = 0;
@@ -69,8 +69,8 @@ fn expand_braces(pattern: &str) -> Vec<String> {
           j += 1;
         }
         if depth == 0 {
-          let prefix = &pattern[..start];
-          let suffix = &pattern[j + 1..];
+          let prefix_tokens = parse_ref_tokens(&pattern[..start]);
+          let suffix_alts = expand_brace_tokens(&pattern[j + 1..]);
           let mut alts = Vec::new();
           let mut prev = start + 1;
           for c in commas {
@@ -80,8 +80,16 @@ fn expand_braces(pattern: &str) -> Vec<String> {
           alts.push(&pattern[prev..j]);
           let mut out = Vec::new();
           for alt in alts {
-            let combined = format!("{prefix}{alt}{suffix}");
-            out.extend(expand_braces(&combined));
+            let alt_variants = expand_brace_tokens(alt);
+            for av in &alt_variants {
+              for sv in &suffix_alts {
+                let mut combined = Vec::with_capacity(prefix_tokens.len() + av.len() + sv.len());
+                combined.extend_from_slice(&prefix_tokens);
+                combined.extend_from_slice(av);
+                combined.extend_from_slice(sv);
+                out.push(combined);
+              }
+            }
           }
           return out;
         }
@@ -90,38 +98,38 @@ fn expand_braces(pattern: &str) -> Vec<String> {
       _ => i += 1,
     }
   }
-  vec![pattern.to_owned()]
+  vec![parse_ref_tokens(pattern)]
 }
 
 fn parse_ref_tokens(pat: &str) -> Vec<RefToken> {
-  let chars: Vec<char> = pat.chars().collect();
+  let bytes = pat.as_bytes();
   let mut tokens = Vec::new();
   let mut i = 0;
-  while i < chars.len() {
-    match chars[i] {
-      '\\' => {
-        if i + 1 < chars.len() {
-          tokens.push(RefToken::Literal(chars[i + 1]));
+  while i < bytes.len() {
+    match bytes[i] {
+      b'\\' => {
+        if i + 1 < bytes.len() {
+          tokens.push(RefToken::Literal(bytes[i + 1]));
           i += 2;
         } else {
           i += 1;
         }
       }
-      '?' => {
+      b'?' => {
         tokens.push(RefToken::AnyChar);
         i += 1;
       }
-      '*' => {
+      b'*' => {
         let start = i;
-        while i < chars.len() && chars[i] == '*' {
+        while i < bytes.len() && bytes[i] == b'*' {
           i += 1;
         }
         let stars = i - start;
-        let at_seg_start = start == 0 || chars[start - 1] == '/';
+        let at_seg_start = start == 0 || bytes[start - 1] == b'/';
         if stars == 2 && at_seg_start {
-          if i == chars.len() {
+          if i == bytes.len() {
             tokens.push(RefToken::GlobStarAny);
-          } else if chars[i] == '/' {
+          } else if bytes[i] == b'/' {
             tokens.push(RefToken::GlobStarSlash);
             i += 1;
           } else {
@@ -131,17 +139,17 @@ fn parse_ref_tokens(pat: &str) -> Vec<RefToken> {
           tokens.push(RefToken::AnySegment);
         }
       }
-      '[' => {
-        if let Some((tok, next_i)) = parse_char_class(&chars, i) {
+      b'[' => {
+        if let Some((tok, next_i)) = parse_char_class(bytes, i) {
           tokens.push(tok);
           i = next_i;
         } else {
-          tokens.push(RefToken::Literal('['));
+          tokens.push(RefToken::Literal(b'['));
           i += 1;
         }
       }
-      c => {
-        tokens.push(RefToken::Literal(c));
+      b => {
+        tokens.push(RefToken::Literal(b));
         i += 1;
       }
     }
@@ -149,12 +157,12 @@ fn parse_ref_tokens(pat: &str) -> Vec<RefToken> {
   tokens
 }
 
-fn parse_char_class(chars: &[char], start: usize) -> Option<(RefToken, usize)> {
+fn parse_char_class(bytes: &[u8], start: usize) -> Option<(RefToken, usize)> {
   let mut i = start + 1;
-  if i >= chars.len() {
+  if i >= bytes.len() {
     return None;
   }
-  let negated = if chars[i] == '!' || chars[i] == '^' {
+  let negated = if bytes[i] == b'!' || bytes[i] == b'^' {
     i += 1;
     true
   } else {
@@ -162,28 +170,28 @@ fn parse_char_class(chars: &[char], start: usize) -> Option<(RefToken, usize)> {
   };
   let mut items = Vec::new();
   let mut first = true;
-  while i < chars.len() {
-    if chars[i] == ']' && !first {
+  while i < bytes.len() {
+    if bytes[i] == b']' && !first {
       return Some((RefToken::CharClass { negated, items }, i + 1));
     }
     first = false;
-    let c = if chars[i] == '\\' && i + 1 < chars.len() {
-      let esc = chars[i + 1];
+    let c = if bytes[i] == b'\\' && i + 1 < bytes.len() {
+      let esc = bytes[i + 1];
       i += 2;
       esc
     } else {
-      let ch = chars[i];
+      let ch = bytes[i];
       i += 1;
       ch
     };
-    if i + 1 < chars.len() && chars[i] == '-' && chars[i + 1] != ']' {
+    if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] != b']' {
       i += 1;
-      let end = if chars[i] == '\\' && i + 1 < chars.len() {
-        let esc = chars[i + 1];
+      let end = if bytes[i] == b'\\' && i + 1 < bytes.len() {
+        let esc = bytes[i + 1];
         i += 2;
         esc
       } else {
-        let ch = chars[i];
+        let ch = bytes[i];
         i += 1;
         ch
       };
@@ -195,8 +203,8 @@ fn parse_char_class(chars: &[char], start: usize) -> Option<(RefToken, usize)> {
   None
 }
 
-fn match_char_class(negated: bool, items: &[ClassItem], ch: char) -> bool {
-  if ch == '/' {
+fn match_char_class(negated: bool, items: &[ClassItem], ch: u8) -> bool {
+  if ch == b'/' {
     return false;
   }
   let matched = items.iter().any(|item| match *item {
@@ -207,7 +215,7 @@ fn match_char_class(negated: bool, items: &[ClassItem], ch: char) -> bool {
 }
 
 /// Bottom-up DP matcher for a single expanded glob pattern against a normalized path.
-fn dp_match_tokens(tokens: &[RefToken], path: &[char]) -> bool {
+fn dp_match_tokens(tokens: &[RefToken], path: &[u8]) -> bool {
   let m = tokens.len();
   let n = path.len();
   let mut dp = vec![vec![false; n + 1]; m + 1];
@@ -217,14 +225,14 @@ fn dp_match_tokens(tokens: &[RefToken], path: &[char]) -> bool {
     for pi in (0..=n).rev() {
       dp[ti][pi] = match &tokens[ti] {
         RefToken::Literal(c) => pi < n && path[pi] == *c && dp[ti + 1][pi + 1],
-        RefToken::AnyChar => pi < n && path[pi] != '/' && dp[ti + 1][pi + 1],
+        RefToken::AnyChar => pi < n && path[pi] != b'/' && dp[ti + 1][pi + 1],
         RefToken::CharClass { negated, items } => pi < n && match_char_class(*negated, items, path[pi]) && dp[ti + 1][pi + 1],
         RefToken::AnySegment => {
-          // Match 0 chars OR consume 1 non-'/' char and stay on AnySegment.
-          dp[ti + 1][pi] || (pi < n && path[pi] != '/' && dp[ti][pi + 1])
+          // Match 0 bytes OR consume 1 non-'/' byte and stay on AnySegment.
+          dp[ti + 1][pi] || (pi < n && path[pi] != b'/' && dp[ti][pi + 1])
         }
         RefToken::GlobStarAny => {
-          // Match 0 chars OR consume 1 arbitrary char and stay on GlobStarAny.
+          // Match 0 bytes OR consume 1 arbitrary byte and stay on GlobStarAny.
           dp[ti + 1][pi] || (pi < n && dp[ti][pi + 1])
         }
         RefToken::GlobStarSlash => {
@@ -234,7 +242,7 @@ fn dp_match_tokens(tokens: &[RefToken], path: &[char]) -> bool {
           } else {
             let mut matched = false;
             for k in pi..n {
-              if path[k] == '/' && dp[ti + 1][k + 1] {
+              if path[k] == b'/' && dp[ti + 1][k + 1] {
                 matched = true;
                 break;
               }
@@ -268,25 +276,29 @@ fn ref_match_single(raw_pattern: &str, raw_path: &str) -> bool {
   if trimmed_pat.is_empty() {
     return false;
   }
-  let path_chars: Vec<char> = norm_path.chars().collect();
-  let expanded = expand_braces(trimmed_pat);
+  let path_bytes = norm_path.as_bytes();
+  let expanded = expand_brace_tokens(trimmed_pat);
 
   // GlobMatcher's `fg_globstar_prefix` applies to the top-level pattern before brace expansion.
   let top_prefix = strip_trailing_globstar_prefix(trimmed_pat);
 
-  for variant in expanded {
-    let variant_trimmed = variant.trim_start_matches('/');
-    let tokens = parse_ref_tokens(variant_trimmed);
-    if dp_match_tokens(&tokens, &path_chars) {
+  for tokens in expanded {
+    let trimmed = match tokens.iter().position(|t| *t != RefToken::Literal(b'/')) {
+      Some(idx) => &tokens[idx..],
+      None => &[],
+    };
+    if dp_match_tokens(trimmed, path_bytes) {
       return true;
     }
   }
 
   if let Some(pre) = top_prefix {
-    for variant in expand_braces(pre) {
-      let variant_trimmed = variant.trim_start_matches('/');
-      let tokens = parse_ref_tokens(variant_trimmed);
-      if dp_match_tokens(&tokens, &path_chars) {
+    for tokens in expand_brace_tokens(pre) {
+      let trimmed = match tokens.iter().position(|t| *t != RefToken::Literal(b'/')) {
+        Some(idx) => &tokens[idx..],
+        None => &[],
+      };
+      if dp_match_tokens(trimmed, path_bytes) {
         return true;
       }
     }
@@ -299,8 +311,42 @@ fn ref_match_any(patterns: &[&str], path: &str) -> bool {
   patterns.iter().any(|p| ref_match_single(p, path))
 }
 
+fn has_malformed_glob_syntax(pat: &str) -> bool {
+  let bytes = pat.as_bytes();
+  let mut i = 0;
+  let mut in_class = false;
+  let mut brace_depth = 0usize;
+  while i < bytes.len() {
+    match bytes[i] {
+      b'\\' => {
+        i += 2;
+        continue;
+      }
+      b'[' if !in_class => in_class = true,
+      b']' if in_class => in_class = false,
+      b'{' if !in_class => brace_depth += 1,
+      b'}' if !in_class => {
+        if brace_depth == 0 {
+          return true;
+        }
+        brace_depth -= 1;
+      }
+      _ => {}
+    }
+    i += 1;
+  }
+  in_class || brace_depth > 0
+}
+
 fn assert_glob_parity(seed: u64, case_idx: usize, patterns: &[&str], paths: &[&str]) {
-  let matcher = GlobMatcher::try_new(patterns.iter().copied()).unwrap_or_else(|e| panic!("GlobMatcher::try_new failed at seed={seed:#018x} case={case_idx} patterns={patterns:?}: {e}"));
+  let matcher = match GlobMatcher::try_new(patterns.iter().copied()) {
+    Ok(m) => m,
+    Err(e) => {
+      assert_eq!(e.code, FsErrorCode::InvalidPath, "unexpected GlobMatcher error code at seed={seed:#018x} case={case_idx} patterns={patterns:?}: {e}");
+      assert!(patterns.iter().any(|p| has_malformed_glob_syntax(p)), "GlobMatcher::try_new rejected valid pattern at seed={seed:#018x} case={case_idx} patterns={patterns:?}: {e}");
+      return;
+    }
+  };
   for &path in paths {
     let actual = matcher.is_match(path);
     let expected = ref_match_any(patterns, path);
@@ -377,7 +423,7 @@ fn differential_glob_adversarial_fast_paths_and_edge_cases() {
 }
 
 fn gen_segment(rng: &mut SplitMix64) -> String {
-  const ATOMS: &[&str] = &["a", "b", "c", "foo", "bar", "0", "9", "x", ".rs", ".ts", "_t"];
+  const ATOMS: &[&str] = &["a", "b", "c", "foo", "bar", "0", "9", "x", ".rs", ".ts", "_t", ".env", ".hidden", " ", "my file", "café", "日本語", "🦀"];
   let parts = 1 + rng.next_usize(3);
   let mut out = String::new();
   for _ in 0..parts {
@@ -398,7 +444,11 @@ fn gen_path(rng: &mut SplitMix64) -> String {
   }
   for i in 0..segs {
     if i > 0 {
-      out.push('/');
+      if rng.next_usize(8) == 0 {
+        out.push_str("//");
+      } else {
+        out.push('/');
+      }
     }
     out.push_str(&gen_segment(rng));
   }
@@ -406,8 +456,8 @@ fn gen_path(rng: &mut SplitMix64) -> String {
 }
 
 fn gen_pattern_piece(rng: &mut SplitMix64, allow_brace: bool) -> String {
-  match rng.next_usize(if allow_brace { 10 } else { 9 }) {
-    0 => (*rng.choose(&["a", "b", "c", "foo", "bar", "x", ".rs", ".ts", "_t", "0", "9"])).to_owned(),
+  match rng.next_usize(if allow_brace { 14 } else { 13 }) {
+    0 => (*rng.choose(&["a", "b", "c", "foo", "bar", "x", ".rs", ".ts", "_t", "0", "9", ".env", ".hidden", " ", "my file", "café", "日本語", "🦀"])).to_owned(),
     1 => "*".to_owned(),
     2 => "?".to_owned(),
     3 => "[a-c]".to_owned(),
@@ -416,6 +466,10 @@ fn gen_pattern_piece(rng: &mut SplitMix64, allow_brace: bool) -> String {
     6 => r"\*".to_owned(),
     7 => r"\?".to_owned(),
     8 => ".rs".to_owned(),
+    9 => "[abc".to_owned(),
+    10 => "[!0-9".to_owned(),
+    11 => "{a,b".to_owned(),
+    12 => "{foo".to_owned(),
     _ => {
       let a = gen_pattern_piece(rng, false);
       let b = gen_pattern_piece(rng, false);
@@ -429,9 +483,9 @@ fn gen_pattern(rng: &mut SplitMix64) -> String {
   match rng.next_usize(10) {
     0 => format!("**/*.{}", rng.choose(&["rs", "ts", "md", "txt"])),
     1 => format!("**/*.{{{},{}}}", rng.choose(&["rs", "ts"]), rng.choose(&["md", "txt", "rs"])),
-    2 => format!("**/{}/**", rng.choose(&["a", "foo", "bar", "x"])),
-    3 => format!("{}/**", rng.choose(&["a", "foo", "a/b"])),
-    4 => format!("{}*{}", rng.choose(&["a", "foo/", ""]), rng.choose(&[".rs", ".ts", "b", ""])),
+    2 => format!("**/{}/**", rng.choose(&["a", "foo", "bar", "x", ".hidden", "café", "my file"])),
+    3 => format!("{}/**", rng.choose(&["a", "foo", "a/b", "café", "a//b"])),
+    4 => format!("{}*{}", rng.choose(&["a", "foo/", "", ".env", "café/"]), rng.choose(&[".rs", ".ts", "b", "", "🦀"])),
     _ => {
       let segs = 1 + rng.next_usize(3);
       let mut out = String::new();
@@ -440,7 +494,11 @@ fn gen_pattern(rng: &mut SplitMix64) -> String {
       }
       for s in 0..segs {
         if s > 0 {
-          out.push('/');
+          if rng.next_usize(8) == 0 {
+            out.push_str("//");
+          } else {
+            out.push('/');
+          }
         }
         if rng.next_usize(4) == 0 {
           out.push_str("**");

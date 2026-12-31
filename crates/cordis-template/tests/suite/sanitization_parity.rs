@@ -31,6 +31,23 @@ fn escape_static_attr_for_source(val: &str) -> String {
   out
 }
 
+/// Preserves `&` so HTML character references reach the template compiler directly.
+fn escape_static_entity_attr_for_source(val: &str) -> String {
+  let mut out = String::with_capacity(val.len());
+  for ch in val.chars() {
+    match ch {
+      '"' => out.push_str("&quot;"),
+      '\'' => out.push_str("&#39;"),
+      '<' => out.push_str("&lt;"),
+      '>' => out.push_str("&gt;"),
+      '{' => out.push_str("&#123;"),
+      '}' => out.push_str("&#125;"),
+      c => out.push(c),
+    }
+  }
+  out
+}
+
 async fn render_all_modes(src: &str, p: &HashMap<String, TemplateValue>) -> (String, String, String) {
   let tpl = compile(src);
   let ctx = RenderContext::new();
@@ -65,6 +82,28 @@ async fn static_and_dynamic_url_srcset_css_parity_against_cordis_ssr() {
       let static_src = format!("<{tag} {attr}=\"{}\"></{tag}>", escape_static_attr_for_source(val));
       let static_out = render_empty(&static_src);
       assert_eq!(static_out, expected, "static URL parity mismatch for <{tag} {attr}={val:?}>");
+    }
+  }
+
+  // 1b. Entity-obfuscated static URL attributes reaching the template compiler directly (unescaped `&`).
+  let entity_url_cases: &[(&str, &str)] = &[
+    ("&#106;avascript:alert(1)", "javascript:alert(1)"),
+    ("&#x6A;avascript&colon;alert(1)", "javascript:alert(1)"),
+    ("&#0000106;avascript&#58;alert(1)", "javascript:alert(1)"),
+    ("java&#x09;script:alert(1)", "java\tscript:alert(1)"),
+    ("&#x2f;&#x2f;evil.example/x.js", "//evil.example/x.js"),
+    ("&#x64;ata:text/html,<script>alert(1)</script>", "data:text/html,<script>alert(1)</script>"),
+    ("https://example.com/a?x=1&amp;y=2", "https://example.com/a?x=1&y=2"),
+  ];
+  for attr in ["href", "src", "action", "formaction"] {
+    let tag = if attr == "src" { "video" } else { "a" };
+    for &(raw_entity_val, decoded_val) in entity_url_cases {
+      let expected = ssr_attr_html(tag, attr, decoded_val);
+      let static_src = format!("<{tag} {attr}=\"{}\"></{tag}>", escape_static_entity_attr_for_source(raw_entity_val));
+      let (sync, async_buf, streamed) = render_all_modes(&static_src, &HashMap::new()).await;
+      assert_eq!(sync, expected, "entity-obfuscated static URL sync mismatch for <{tag} {attr}={raw_entity_val:?}>");
+      assert_eq!(async_buf, expected, "entity-obfuscated static URL async mismatch for <{tag} {attr}={raw_entity_val:?}>");
+      assert_eq!(streamed, expected, "entity-obfuscated static URL stream mismatch for <{tag} {attr}={raw_entity_val:?}>");
     }
   }
 
@@ -139,6 +178,26 @@ async fn static_and_dynamic_blocked_invalid_and_dom_clobbering_attr_parity() {
       assert_eq!(render_empty(&static_src), expected, "static {attr}={val:?} parity mismatch");
     }
   }
+
+  // Entity-obfuscated static DOM-clobbering id / name values reaching the template compiler directly.
+  let entity_id_cases: &[(&str, &str)] = &[
+    ("&#x63;onstructor", "constructor"),
+    ("&#99;onstructor", "constructor"),
+    ("&#x5f;&#x5f;proto&#x5f;&#x5f;", "__proto__"),
+    ("&#x6c;ocation", "location"),
+    ("&#x63;ordis-slot", "cordis-slot"),
+    ("safe&#45;id&#95;1", "safe-id_1"),
+  ];
+  for attr in ["id", "name"] {
+    for &(raw_entity_val, decoded_val) in entity_id_cases {
+      let expected = ssr_attr_html("div", attr, decoded_val);
+      let static_src = format!("<div {attr}=\"{}\"></div>", escape_static_entity_attr_for_source(raw_entity_val));
+      let (sync, async_buf, streamed) = render_all_modes(&static_src, &HashMap::new()).await;
+      assert_eq!(sync, expected, "entity-obfuscated static {attr}={raw_entity_val:?} sync mismatch");
+      assert_eq!(async_buf, expected, "entity-obfuscated static {attr}={raw_entity_val:?} async mismatch");
+      assert_eq!(streamed, expected, "entity-obfuscated static {attr}={raw_entity_val:?} stream mismatch");
+    }
+  }
 }
 
 #[test]
@@ -206,12 +265,13 @@ impl SplitMix64 {
   }
 }
 
-#[test]
-fn seeded_splitmix64_cross_crate_sanitization_parity() {
+#[tokio::test]
+async fn seeded_splitmix64_cross_crate_sanitization_parity() {
   const SEED: u64 = 0x5EED_C0DE_2026_55A1;
   const CASES: usize = 512;
 
   let mut rng = SplitMix64(SEED);
+  let tags = ["div", "svg", "math", "script", "style"];
   let attrs = ["href", "src", "action", "srcset", "imagesrcset", "style", "id", "name", "class", "title", "data-info", "aria-label", "onclick", "srcdoc", "data-cordis-x"];
   let prefixes = ["", " ", "\t", "\n", "https://example.com/", "http://a.test/", "javascript:", "JaVa\tScRiPt:", "vbscript:", "data:text/html,", "//evil.example/", "/\\", "/safe/", "#"];
   let middles = [
@@ -220,8 +280,8 @@ fn seeded_splitmix64_cross_crate_sanitization_parity() {
   ];
   let suffixes = ["", " ", " 2x", "; color: blue", "?q=1&k=2", "#top", "\r\n"];
 
-  let ctx = RenderContext::new();
   for idx in 0..CASES {
+    let tag = *rng.pick(&tags);
     let attr = *rng.pick(&attrs);
     let mut val = String::new();
     val.push_str(rng.pick(&prefixes));
@@ -234,15 +294,26 @@ fn seeded_splitmix64_cross_crate_sanitization_parity() {
       val.clear();
     }
 
-    let ssr_out = ssr_attr_html("div", attr, &val);
-    let expected = if attr == "style" && ssr_out == "<div></div>" { "<div style=\"\"></div>".to_owned() } else { ssr_out };
+    let ssr_out = ssr_attr_html(tag, attr, &val);
+    let empty_tag = format!("<{tag}></{tag}>");
+    let expected = if attr == "style" && ssr_out == empty_tag { format!("<{tag} style=\"\"></{tag}>") } else { ssr_out };
 
-    let dyn_src = format!("<div {attr}=\"{{v}}\"></div>");
-    let dyn_out = render_ok(&dyn_src, &props([("v", TemplateValue::String(val.clone()))]), &ctx);
-    assert_eq!(dyn_out, expected, "SplitMix64 dynamic parity mismatch (seed=0x{SEED:016x}, index={idx}, attr={attr:?}, val={val:?}): template={dyn_out:?} vs ssr={expected:?}");
+    let dyn_src = format!("<{tag} {attr}=\"{{v}}\"></{tag}>");
+    let (dyn_sync, dyn_async, dyn_stream) = render_all_modes(&dyn_src, &props([("v", TemplateValue::String(val.clone()))])).await;
+    assert_eq!(dyn_sync, expected, "SplitMix64 dynamic sync parity mismatch (seed=0x{SEED:016x}, index={idx}, tag={tag}, attr={attr:?}, val={val:?}): template={dyn_sync:?} vs ssr={expected:?}");
+    assert_eq!(dyn_async, expected, "SplitMix64 dynamic async parity mismatch (seed=0x{SEED:016x}, index={idx}, tag={tag}, attr={attr:?}, val={val:?}): template={dyn_async:?} vs ssr={expected:?}");
+    assert_eq!(dyn_stream, expected, "SplitMix64 dynamic stream parity mismatch (seed=0x{SEED:016x}, index={idx}, tag={tag}, attr={attr:?}, val={val:?}): template={dyn_stream:?} vs ssr={expected:?}");
 
-    let static_src = format!("<div {attr}=\"{}\"></div>", escape_static_attr_for_source(&val));
-    let static_out = render_empty(&static_src);
-    assert_eq!(static_out, expected, "SplitMix64 static parity mismatch (seed=0x{SEED:016x}, index={idx}, attr={attr:?}, val={val:?}): template={static_out:?} vs ssr={expected:?}");
+    let static_src = format!("<{tag} {attr}=\"{}\"></{tag}>", escape_static_attr_for_source(&val));
+    let (static_sync, static_async, static_stream) = render_all_modes(&static_src, &HashMap::new()).await;
+    assert_eq!(static_sync, expected, "SplitMix64 static sync parity mismatch (seed=0x{SEED:016x}, index={idx}, tag={tag}, attr={attr:?}, val={val:?}): template={static_sync:?} vs ssr={expected:?}");
+    assert_eq!(
+      static_async, expected,
+      "SplitMix64 static async parity mismatch (seed=0x{SEED:016x}, index={idx}, tag={tag}, attr={attr:?}, val={val:?}): template={static_async:?} vs ssr={expected:?}"
+    );
+    assert_eq!(
+      static_stream, expected,
+      "SplitMix64 static stream parity mismatch (seed=0x{SEED:016x}, index={idx}, tag={tag}, attr={attr:?}, val={val:?}): template={static_stream:?} vs ssr={expected:?}"
+    );
   }
 }

@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use url::Url;
 
-const PATH_POOL: &[&str] = &["a", "b", "c", "a/x", "a/y", "a/sub", "a/sub/f1.txt", "a/sub/f2.bin", "b/k", "b/k/deep.txt", "c/file.txt", "c/nested/inner"];
+const PATH_POOL: &[&str] = &[
+  "a", "b", "c", "a/x", "a/y", "a/sub", "a/sub/f1.txt", "a/sub/f2.bin", "b/k", "b/k/deep.txt", "c/file.txt", "c/nested/inner", ".hidden", ".env", "dir with spaces", "dir with spaces/file name.txt",
+  "café", "café/日本語.txt", "🦀/data.bin",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TreeNode {
@@ -169,22 +172,6 @@ fn gen_op(rng: &mut SplitMix64) -> FsOp {
   }
 }
 
-fn outcomes_match(op: &FsOp, local: &OpOutcome, mem: &OpOutcome) -> bool {
-  if local == mem {
-    return true;
-  }
-  // Renaming a directory into its own descendant yields OS EINVAL (mapped to Unknown) on LocalFs
-  // and InvalidPath on MemoryFs; both reject the operation without mutating the tree.
-  if let FsOp::Rename { from, to } = op
-    && to.starts_with(from)
-    && to.as_bytes().get(from.len()) == Some(&b'/')
-    && matches!((local, mem), (OpOutcome::Err(FsErrorCode::Unknown), OpOutcome::Err(FsErrorCode::InvalidPath)))
-  {
-    return true;
-  }
-  false
-}
-
 async fn run_seeded_fs_differential(seed: u64, steps: usize) {
   let mut rng = SplitMix64::new(seed);
   let local_dir = TestDir::new(&format!("diff-{seed:016x}"));
@@ -199,7 +186,7 @@ async fn run_seeded_fs_differential(seed: u64, steps: usize) {
     let op = gen_op(&mut rng);
     let local_out = exec_op(&local, &local_root, &op).await;
     let mem_out = exec_op(&mem, &mem_root, &op).await;
-    assert!(outcomes_match(&op, &local_out, &mem_out), "result mismatch at seed={seed:#018x} step={step} op={op:?}\n  local={local_out:?}\n  memory={mem_out:?}");
+    assert_eq!(local_out, mem_out, "result mismatch at seed={seed:#018x} step={step} op={op:?}\n  local={local_out:?}\n  memory={mem_out:?}");
 
     let local_tree = snapshot_tree(&local, &local_root).await;
     let mem_tree = snapshot_tree(&mem, &mem_root).await;
@@ -252,6 +239,7 @@ async fn differential_local_vs_memory_error_kind_and_traversal_parity() {
     ("readdir_on_file", FsOp::Readdir { path: "existing.txt" }, FsErrorCode::NotADirectory),
     ("mkdir_under_file", FsOp::Mkdir { path: "existing.txt/child" }, FsErrorCode::NotADirectory),
     ("rename_missing_src", FsOp::Rename { from: "missing.txt", to: "target.txt" }, FsErrorCode::NotFound),
+    ("rename_dir_into_descendant", FsOp::Rename { from: "dir", to: "dir/sub/moved" }, FsErrorCode::InvalidPath),
     ("copy_missing_src", FsOp::Copy { from: "missing.txt", to: "target.txt", recursive: false, force: true, error_on_exist: false }, FsErrorCode::NotFound),
   ];
 
