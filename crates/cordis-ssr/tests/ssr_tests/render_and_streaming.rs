@@ -11175,3 +11175,84 @@ console.log(JSON.stringify(head._ch.map((e) => (e.getAttribute('type') || 'class
   assert_eq!(decoded.prelude().matches("src=\"/ppr/a.js\"").count(), 1);
   assert_eq!(decoded.prelude().matches("src=\"/ppr/m.js\"").count(), 1);
 }
+
+#[test]
+fn script_link_headers_skip_nomodule_and_non_js_types() {
+  let scripts = || {
+    vec![
+      // Skipped: nomodule (classic, uppercase attribute, and module+nomodule)
+      h("script").attr("nomodule", "").attr("src", "/assets/legacy.js"),
+      h("script").attr("NOMODULE", "nomodule").attr("src", "/assets/legacy-upper.js"),
+      h("script").attr("type", "module").attr("nomodule", "").attr("src", "/assets/mod-nomodule.js"),
+      // Skipped: non-JavaScript data/metadata types & whitespace-only type
+      h("script").attr("type", "application/json").attr("src", "/data/state.json"),
+      h("script").attr("TYPE", "application/ld+json").attr("src", "/data/schema.jsonld"),
+      h("script").attr("type", "importmap").attr("src", "/data/importmap.json"),
+      h("script").attr("type", "speculationrules").attr("src", "/data/speculation.json"),
+      h("script").attr("type", "text/plain").attr("src", "/data/notes.txt"),
+      h("script").attr("type", "   ").attr("src", "/data/blank-type.js"),
+      // Preloaded: classic JS (omitted type, empty type, JS MIME types with params/whitespace) and ES modules
+      h("script").attr("src", "/assets/classic.js"),
+      h("script").attr("type", "").attr("src", "/assets/empty-type.js"),
+      h("script").attr("type", "text/javascript").attr("src", "/assets/text-js.js"),
+      h("script").attr("TYPE", "TEXT/JAVASCRIPT; charset=utf-8").attr("src", "/assets/params.js").attr("crossorigin", "anonymous"),
+      h("script").attr("type", " application/javascript ; charset=utf-8 ").attr("src", "/assets/app-js.js"),
+      h("script").attr("type", "module").attr("src", "/assets/module.js"),
+      h("script").attr("TYPE", " MODULE ").attr("src", "/assets/module-upper.js").attr("crossorigin", "anonymous"),
+    ]
+  };
+
+  let mut head = RenderHead::new();
+  head.register_fn(move |_| scripts());
+  let info = PageInfo::new("/scripts", "Scripts");
+  let headers = head.collect_link_headers(&info);
+  let expected = vec![
+    "</assets/classic.js>; rel=preload; as=script".to_owned(),
+    "</assets/empty-type.js>; rel=preload; as=script".to_owned(),
+    "</assets/text-js.js>; rel=preload; as=script".to_owned(),
+    "</assets/params.js>; rel=preload; as=script; crossorigin=anonymous".to_owned(),
+    "</assets/app-js.js>; rel=preload; as=script".to_owned(),
+    "</assets/module.js>; rel=modulepreload".to_owned(),
+    "</assets/module-upper.js>; rel=modulepreload; crossorigin=anonymous".to_owned(),
+  ];
+  assert_eq!(headers, expected);
+
+  // Skipped scripts must still render in <head> and deduplicate by src as before.
+  let mut dedupe_head = RenderHead::new();
+  dedupe_head.register_fn(move |_| {
+    let mut nodes = scripts();
+    nodes.push(h("script").attr("nomodule", "").attr("src", "/assets/legacy.js"));
+    nodes.push(h("script").attr("type", "application/json").attr("src", "/data/state.json"));
+    nodes
+  });
+  let rendered = render_sync(dedupe_head.document("en", &info, h("body")));
+  assert_eq!(rendered.matches("src=\"/assets/legacy.js\"").count(), 1);
+  assert_eq!(rendered.matches("src=\"/data/state.json\"").count(), 1);
+  assert_eq!(rendered.matches("src=\"/data/importmap.json\"").count(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn render_to_string_response_meta_skips_nomodule_and_non_js_script_preloads() {
+  let meta = ResponseMeta::new();
+  let opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=").with_response_meta(meta.clone());
+  let tree = doc(
+    [
+      h("title").text("Script Preloads"),
+      h("script").attr("nomodule", "").attr("src", "/assets/legacy.js"),
+      h("script").attr("type", "application/json").attr("src", "/data/bootstrap.json"),
+      h("script").attr("type", "application/ld+json").attr("src", "/data/ld.json"),
+      h("script").attr("type", "importmap").attr("src", "/data/map.json"),
+      h("script").attr("src", "/assets/classic.js"),
+      h("script").attr("type", "text/javascript; charset=utf-8").attr("src", "/assets/params.js"),
+      h("script").attr("type", "module").attr("src", "/assets/app.js"),
+    ],
+    [h("main").text("ok")],
+  );
+  let html = render_to_string_with_options(tree, &opts).await.expect("render");
+  assert!(html.contains("src=\"/assets/legacy.js\"") && html.contains("src=\"/data/bootstrap.json\""));
+  assert_eq!(
+    meta.header_values("link"),
+    vec!["</assets/classic.js>; rel=preload; as=script".to_owned(), "</assets/params.js>; rel=preload; as=script".to_owned(), "</assets/app.js>; rel=modulepreload".to_owned(),]
+  );
+}
