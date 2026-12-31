@@ -171,6 +171,13 @@ fn remove_local_sync(e: &Path, t: bool, ctx: &OpContext, r: &RootCache, u: &Url,
   Ok(())
 }
 
+fn guard_sync_watch(url: &Url, op: &str) -> FsResult<()> {
+  if !super::in_watch_blocking_offload() && tokio::runtime::Handle::try_current().is_ok() {
+    return Err(fserr(FsErrorCode::NotSupported, url, format!("cannot call synchronous LocalFs::{op}() on a Tokio runtime thread; use Fs::watch_async()")));
+  }
+  Ok(())
+}
+
 impl FsProvider for LocalFs {
   fn capabilities(&self) -> Capabilities {
     Capabilities {
@@ -190,6 +197,7 @@ impl FsProvider for LocalFs {
   }
   fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
     let url = watcher.url();
+    guard_sync_watch(url, "watch")?;
     let conf_root = self.watch_confinement_root(url, watcher.policy().map(Arc::as_ref))?;
     let path = to_entry_owned(to_path(url)?.0);
     let mut slot = if let Some(max) = self.max_watchers {
@@ -213,6 +221,7 @@ impl FsProvider for LocalFs {
   }
   fn resolve_watch_url_with_policy(&self, url: &Url, policy: Option<&FsPolicy>) -> Option<FsResult<Url>> {
     Some((|| {
+      guard_sync_watch(url, "resolve_watch_url_with_policy")?;
       let root = self.watch_confinement_root(url, policy)?;
       let (p, t) = to_path(url)?;
       resolve_realpath_sync(&p, t, root.as_deref(), Some(&self.roots), url, true)

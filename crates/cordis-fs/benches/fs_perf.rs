@@ -334,7 +334,6 @@ fn bench_confined_root_depth_and_small_read() {
 fn bench_watch_hub_recursive_downgrade_and_unwatch() {
   use cordis_fs::WatchOptions;
   use std::time::Duration;
-  use tokio::sync::oneshot;
 
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
   let base = PathBuf::from(format!("/tmp/cordis-fs-watch-bench-{}", std::process::id()));
@@ -358,18 +357,7 @@ fn bench_watch_hub_recursive_downgrade_and_unwatch() {
   let start_ready = |url: &Url, recursive: bool| {
     let w = fs.watch_with(url, WatchOptions { debounce_ms: Some(10), filter: None, recursive }).expect("watch");
     rt.block_on(async {
-      if !w.is_ready() {
-        let (tx, rx) = oneshot::channel();
-        let tx = std::sync::Mutex::new(Some(tx));
-        let _u = w.on_ready(move || {
-          if let Some(t) = tx.lock().unwrap().take() {
-            let _ = t.send(());
-          }
-        });
-        if !w.is_ready() {
-          tokio::time::timeout(Duration::from_secs(5), rx).await.expect("ready timeout").unwrap();
-        }
-      }
+      tokio::time::timeout(Duration::from_secs(5), w.wait_ready()).await.expect("ready timeout").unwrap();
     });
     w
   };
@@ -403,7 +391,7 @@ fn bench_watch_hub_recursive_downgrade_and_unwatch() {
 fn bench_watch_hub_prune_and_unconfined_policy() {
   use cordis_fs::{WatchEventKind, WatchOptions};
   use std::time::Duration;
-  use tokio::sync::{mpsc, oneshot};
+  use tokio::sync::mpsc;
 
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
   let base = PathBuf::from(format!("/tmp/cordis-fs-prune-bench-{}", std::process::id()));
@@ -422,18 +410,7 @@ fn bench_watch_hub_prune_and_unconfined_policy() {
   let start_ready = |fs_ref: &Fs, url: &Url, recursive: bool, debounce_ms: u64| {
     let w = fs_ref.watch_with(url, WatchOptions { debounce_ms: Some(debounce_ms), filter: None, recursive }).expect("watch");
     rt.block_on(async {
-      if !w.is_ready() {
-        let (tx, rx) = oneshot::channel();
-        let tx = std::sync::Mutex::new(Some(tx));
-        let _u = w.on_ready(move || {
-          if let Some(t) = tx.lock().unwrap().take() {
-            let _ = t.send(());
-          }
-        });
-        if !w.is_ready() {
-          tokio::time::timeout(Duration::from_secs(30), rx).await.expect("ready timeout").unwrap();
-        }
-      }
+      tokio::time::timeout(Duration::from_secs(30), w.wait_ready()).await.expect("ready timeout").unwrap();
     });
     w
   };
@@ -560,7 +537,7 @@ fn bench_linux_inotify_reader_burst_10k() {
   use cordis_fs::{WatchEventKind, WatchFilter, WatchOptions};
   use std::io::Write;
   use std::time::Duration;
-  use tokio::sync::{mpsc, oneshot};
+  use tokio::sync::mpsc;
 
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
   let base = PathBuf::from(format!("/tmp/cordis-fs-burst10k-bench-{}", std::process::id()));
@@ -584,18 +561,7 @@ fn bench_linux_inotify_reader_burst_10k() {
 
   let w = fs.watch_with(&root_url, WatchOptions { debounce_ms: Some(0), filter: Some(WatchFilter::Patterns(vec!["s0/sentinel.txt".into()])), recursive: true }).expect("watch");
   rt.block_on(async {
-    if !w.is_ready() {
-      let (tx, rx) = oneshot::channel();
-      let tx = std::sync::Mutex::new(Some(tx));
-      let _u = w.on_ready(move || {
-        if let Some(t) = tx.lock().unwrap().take() {
-          let _ = t.send(());
-        }
-      });
-      if !w.is_ready() {
-        tokio::time::timeout(Duration::from_secs(10), rx).await.expect("ready timeout").unwrap();
-      }
-    }
+    tokio::time::timeout(Duration::from_secs(10), w.wait_ready()).await.expect("ready timeout").unwrap();
   });
 
   // Separate directory tree for concurrent watch-table updates (exercises reader vs watch-table contention).
@@ -604,18 +570,7 @@ fn bench_linux_inotify_reader_burst_10k() {
   let churn_url = Url::from_directory_path(&churn_dir).unwrap();
   let churn_w = fs.watch_with(&churn_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).expect("churn watch");
   rt.block_on(async {
-    if !churn_w.is_ready() {
-      let (tx, rx) = oneshot::channel();
-      let tx = std::sync::Mutex::new(Some(tx));
-      let _u = churn_w.on_ready(move || {
-        if let Some(t) = tx.lock().unwrap().take() {
-          let _ = t.send(());
-        }
-      });
-      if !churn_w.is_ready() {
-        tokio::time::timeout(Duration::from_secs(10), rx).await.expect("churn ready timeout").unwrap();
-      }
-    }
+    tokio::time::timeout(Duration::from_secs(10), churn_w.wait_ready()).await.expect("churn ready timeout").unwrap();
   });
   let churn_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
   let churn_stop_bg = Arc::clone(&churn_stop);
@@ -683,7 +638,7 @@ fn bench_linux_inotify_reader_burst_10k() {
 fn bench_linux_sibling_latency_under_500_dir_subtree() {
   use cordis_fs::{WatchEventKind, WatchOptions};
   use std::time::Duration;
-  use tokio::sync::{mpsc, oneshot};
+  use tokio::sync::mpsc;
 
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
   let base = PathBuf::from(format!("/tmp/cordis-fs-siblat-bench-{}", std::process::id()));
@@ -720,18 +675,7 @@ fn bench_linux_sibling_latency_under_500_dir_subtree() {
   let start_ready = |url: &Url, recursive: bool| {
     let w = fs.watch_with(url, WatchOptions { debounce_ms: Some(0), filter: None, recursive }).expect("watch");
     rt.block_on(async {
-      if !w.is_ready() {
-        let (tx, rx) = oneshot::channel();
-        let tx = std::sync::Mutex::new(Some(tx));
-        let _u = w.on_ready(move || {
-          if let Some(t) = tx.lock().unwrap().take() {
-            let _ = t.send(());
-          }
-        });
-        if !w.is_ready() {
-          tokio::time::timeout(Duration::from_secs(10), rx).await.expect("ready timeout").unwrap();
-        }
-      }
+      tokio::time::timeout(Duration::from_secs(10), w.wait_ready()).await.expect("ready timeout").unwrap();
     });
     w
   };

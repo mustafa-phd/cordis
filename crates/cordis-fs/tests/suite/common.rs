@@ -129,7 +129,7 @@ impl WatchHarness {
   }
 
   async fn start_with_guard(fs: &Fs, root: &Url, opts: WatchOptions, _hub_guard: Option<OwnedRwLockReadGuard<()>>) -> Self {
-    let watcher = fs.watch_with(root, opts).unwrap();
+    let watcher = fs.watch_async_with(root, opts).await.unwrap();
     let (rx, _unsub) = watch_rx(&watcher);
     wait_ready(&watcher).await;
     Self { watcher, rx, _unsub, _hub_guard }
@@ -243,6 +243,11 @@ pub(crate) async fn recv_timeout<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
 #[cfg(feature = "local")]
 #[path = "../../../../tests/common_async.rs"]
 mod common_async;
+
+#[cfg(feature = "local")]
+pub(crate) fn watch_off_runtime<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+  std::thread::spawn(f).join().expect("watch_off_runtime thread panicked")
+}
 
 #[cfg(feature = "local")]
 pub(crate) async fn wait_ready(w: &Arc<Watcher>) {

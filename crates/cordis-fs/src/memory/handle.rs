@@ -111,7 +111,6 @@ impl MemoryFileHandle {
     self.write_slices_impl(offset, &[data])
   }
   fn write_vectored_impl(&self, offset: u64, bufs: &[Vec<u8>]) -> FsResult<(usize, u64)> {
-    self.check_access(self.can_write, "writing")?;
     self.write_slices_impl(offset, bufs)
   }
   fn lock_fut(&self, exclusive: bool) -> BoxFuture<'_, FsResult<()>> {

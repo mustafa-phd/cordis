@@ -230,131 +230,42 @@ struct OsWatchRef {
   recursive: usize,
 }
 
-#[derive(Default)]
-struct TrieNode {
-  children: FastHashMap<OsString, usize>,
-  watch: Option<(PathBuf, bool)>,
-}
+struct OsWatchTrie(crate::local::path_trie::PathTrie<(PathBuf, bool)>);
 
-struct PathTrie {
-  nodes: Vec<TrieNode>,
-  free: Vec<usize>,
-}
-
-impl PathTrie {
+impl OsWatchTrie {
   fn new() -> Self {
-    Self { nodes: vec![TrieNode::default()], free: Vec::new() }
-  }
-
-  fn alloc(&mut self) -> usize {
-    if let Some(idx) = self.free.pop() {
-      self.nodes[idx].children.clear();
-      self.nodes[idx].watch = None;
-      idx
-    } else {
-      let idx = self.nodes.len();
-      self.nodes.push(TrieNode::default());
-      idx
-    }
+    Self(crate::local::path_trie::PathTrie::new())
   }
 
   fn insert(&mut self, path: &Path, recursive: bool) {
-    let mut cur = 0usize;
-    for comp in path.components() {
-      let key = comp.as_os_str();
-      if let Some(&next) = self.nodes[cur].children.get(key) {
-        cur = next;
-      } else {
-        let next = self.alloc();
-        self.nodes[cur].children.insert(key.to_os_string(), next);
-        cur = next;
-      }
-    }
-    self.nodes[cur].watch = Some((path.to_path_buf(), recursive));
+    self.0.insert(path, (path.to_path_buf(), recursive));
   }
 
   fn set_recursive(&mut self, path: &Path, recursive: bool) {
-    let mut cur = 0usize;
-    for comp in path.components() {
-      let Some(&next) = self.nodes[cur].children.get(comp.as_os_str()) else { return };
-      cur = next;
-    }
-    if let Some((_, rec)) = &mut self.nodes[cur].watch {
+    if let Some((_, rec)) = self.0.get_mut(path) {
       *rec = recursive;
     }
   }
 
   fn remove(&mut self, path: &Path) {
-    let mut cur = 0usize;
-    let mut trail = Vec::new();
-    for comp in path.components() {
-      let key = comp.as_os_str();
-      let Some(&next) = self.nodes[cur].children.get(key) else { return };
-      trail.push((cur, key.to_os_string(), next));
-      cur = next;
-    }
-    self.nodes[cur].watch = None;
-    while let Some((parent, key, child)) = trail.pop() {
-      if self.nodes[child].watch.is_none() && self.nodes[child].children.is_empty() {
-        self.nodes[parent].children.remove(&key);
-        self.free.push(child);
-      } else {
-        break;
-      }
-    }
-    if self.nodes[0].watch.is_none() && self.nodes[0].children.is_empty() {
-      self.nodes.truncate(1);
-      self.free.clear();
-    }
+    self.0.remove(path);
   }
 
   fn has_recursive_ancestor(&self, path: &Path) -> bool {
-    let mut cur = 0usize;
-    for comp in path.components() {
-      if matches!(self.nodes[cur].watch, Some((_, true))) {
-        return true;
-      }
-      let Some(&next) = self.nodes[cur].children.get(comp.as_os_str()) else { return false };
-      cur = next;
-    }
-    false
+    self.0.any_strict_ancestor(path, |(_, rec)| *rec)
   }
 
   #[cfg(target_os = "linux")]
   fn recursive_root_for(&self, path: &Path) -> Option<PathBuf> {
-    let mut cur = 0usize;
-    let mut found = None;
-    for comp in path.components() {
-      if let Some((p, true)) = &self.nodes[cur].watch {
-        found = Some(p.clone());
-      }
-      let Some(&next) = self.nodes[cur].children.get(comp.as_os_str()) else { break };
-      cur = next;
-    }
-    if let Some((p, true)) = &self.nodes[cur].watch {
-      found = Some(p.clone());
-    }
-    found
+    self.0.find_deepest_ancestor(path, |(p, rec)| (*rec).then(|| p.clone()))
   }
 
   #[cfg(not(target_os = "linux"))]
   fn maximal_descendants(&self, root: &Path, out: &mut Vec<(PathBuf, bool)>) {
-    let mut cur = 0usize;
-    for comp in root.components() {
-      let Some(&next) = self.nodes[cur].children.get(comp.as_os_str()) else { return };
-      cur = next;
-    }
-    let mut stack: Vec<usize> = self.nodes[cur].children.values().copied().collect();
-    while let Some(idx) = stack.pop() {
-      let node = &self.nodes[idx];
-      if let Some((p, rec)) = &node.watch {
-        out.push((p.clone(), *rec));
-        if *rec {
-          continue;
-        }
-      }
-      stack.extend(node.children.values().copied());
-    }
+    self.0.visit_maximal_descendants(root, |(p, rec)| {
+      out.push((p.clone(), *rec));
+      *rec
+    });
   }
 }
 
@@ -370,7 +281,7 @@ pub(super) struct OsWatchTable {
   #[cfg(target_os = "linux")]
   shutdown: Arc<AtomicBool>,
   watches: FastHashMap<PathBuf, OsWatchRef>,
-  trie: PathTrie,
+  trie: OsWatchTrie,
   #[cfg(target_os = "linux")]
   os_dirs: BTreeMap<PathBuf, i32>,
   #[cfg(target_os = "linux")]
@@ -414,7 +325,7 @@ impl OsWatchTable {
         wd_to_path,
         shutdown,
         watches: FastHashMap::default(),
-        trie: PathTrie::new(),
+        trie: OsWatchTrie::new(),
         os_dirs: BTreeMap::new(),
         pending_watch: VecDeque::new(),
         batch_watch_budget: WATCH_SLICE_DIRS,
@@ -425,7 +336,7 @@ impl OsWatchTable {
     #[cfg(not(target_os = "linux"))]
     {
       let nw = RecommendedWatcher::new(move |res| send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, res), Config::default().with_follow_symlinks(false))?;
-      Ok(Self { nw, watches: FastHashMap::default(), trie: PathTrie::new() })
+      Ok(Self { nw, watches: FastHashMap::default(), trie: OsWatchTrie::new() })
     }
   }
 

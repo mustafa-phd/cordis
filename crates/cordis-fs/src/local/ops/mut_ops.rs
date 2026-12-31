@@ -86,25 +86,33 @@ pub(in crate::local) fn mkdir_sync(path: &Path, root: Option<&Path>, cache: Opti
   create_dir_with_mode(&par, leaf, mode).map_err(|e| if e.kind() == ErrorKind::AlreadyExists && is_sym() { denied(url, "symlink component rejected") } else { me(e) })
 }
 
+#[cfg(unix)]
+fn sync_dir_checked(dir: &CapDir, confined: bool, url: &Url) -> FsResult<()> {
+  match cordis_integrity::fs_confinement::sync_dir(dir) {
+    Ok(()) => Ok(()),
+    Err(e) if e.kind() == ErrorKind::Unsupported => Ok(()),
+    Err(e) => Err(err_for(confined, e, url, Op::Mut)),
+  }
+}
+
 pub(in crate::local) fn sync_parent_dir_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url) -> FsResult<()> {
   #[cfg(unix)]
   {
     let target = Target::open(path, root, cache, url, Op::Mut, true, false)?;
     if target.is_root {
-      let _ = cordis_integrity::fs_confinement::sync_dir(&target.handle);
-      return Ok(());
+      return sync_dir_checked(&target.handle, target.confined, url);
     }
     if let Some(rel_parent) = target.rel.parent().filter(|p| !p.as_os_str().is_empty()) {
-      if let Ok(dir) = reopen_rel_dir(&target.handle, rel_parent, false) {
-        let _ = cordis_integrity::fs_confinement::sync_dir(&dir);
-      }
-    } else {
-      let _ = cordis_integrity::fs_confinement::sync_dir(&target.handle);
+      let dir = reopen_rel_dir(&target.handle, rel_parent, false).map_err(|e| err_for(target.confined, e, url, Op::Mut))?;
+      return sync_dir_checked(&dir, target.confined, url);
     }
+    sync_dir_checked(&target.handle, target.confined, url)
   }
   #[cfg(not(unix))]
-  let _ = (path, root, cache, url);
-  Ok(())
+  {
+    let _ = (path, root, cache, url);
+    Ok(())
+  }
 }
 
 pub(in crate::local) fn rename_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, require_dir: bool) -> FsResult<()> {

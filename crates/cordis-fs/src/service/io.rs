@@ -390,7 +390,7 @@ impl Fs {
     let conf = |target: &Url| conf_root(self.policy.as_deref(), target, url, FsPermissionSet::WRITE, "write");
     if !staged && caps.local_confinement && self.policy.is_some() && (if_match.is_none() || native) {
       let root = if opts.atomic {
-        ensure(!(is_hierarchical(url) && url.path().ends_with('/')), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
+        ensure(!has_dir_slash(url), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
         let probe = if url.path().ends_with("/.cordis-000000000000.tmp") { ".cordis-000000000001.tmp" } else { ".cordis-000000000000.tmp" };
         conf(&join_sibling_url(url, fast_parent_prefix(url), probe)?)?
       } else {
@@ -405,7 +405,7 @@ impl Fs {
     if !staged && !(opts.exclusive && ops.realpath) {
       if if_match.is_some() && !native {
         check_ver(p, &mount.prefix, &canon, if_match.as_deref(), true, &canon_ctx).await.map_err(redact)?;
-        ensure(!(is_hierarchical(&canon) && canon.path().ends_with('/')), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
+        ensure(!has_dir_slash(&canon), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
       }
       return dispatch_write(canon, source, fwd, &canon_ctx).await.map_err(redact);
     }
@@ -415,7 +415,7 @@ impl Fs {
       .map_err(|err| if err.code == FsErrorCode::NotFound && if_match.is_some() { fserr(FsErrorCode::VersionMismatch, url, format!("missing {url}")) } else { redact(err) })?;
     let dest_root = conf(&dest)?;
     if_match.as_deref().map_or(Ok(()), |exp| match_version(&dest, stats.as_ref(), exp, &mount.prefix))?;
-    ensure(!(is_hierarchical(&dest) && dest.path().ends_with('/')) && stats.as_ref().map(|s| s.entry_type) != Some(EntryType::Directory), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
+    ensure(!has_dir_slash(&dest) && stats.as_ref().map(|s| s.entry_type) != Some(EntryType::Directory), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
     ensure(!(opts.exclusive && stats.is_some()), || fserr(FsErrorCode::AlreadyExists, &dest, "file exists"))?;
     let dest_ctx = op_ctx(dest_root.clone());
     if !staged {
