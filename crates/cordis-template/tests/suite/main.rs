@@ -142,7 +142,7 @@ mod native_helpers {
   pub async fn attach_ready_watcher(
     fs: &cordis_fs::Fs, watch_url: url::Url, cache: Arc<std::sync::RwLock<TemplateCache>>, on_inv: cordis_template::InvalidationListener, label: &str,
   ) -> cordis_template::TemplateWatcher {
-    let fs_watcher = fs.watch_with(watch_url, cordis_fs::WatchOptions { filter: None, debounce_ms: Some(10), recursive: true }).unwrap();
+    let fs_watcher = fs.watch_async_with(watch_url, cordis_fs::WatchOptions { filter: None, debounce_ms: Some(10), recursive: true }).await.unwrap();
     let (signal, ready_rx) = common_async::ready_signal();
     let _ready_unsub = fs_watcher.on_ready(signal);
     let watcher = cordis_template::TemplateWatcher::attach(fs_watcher, cache, Some(on_inv));

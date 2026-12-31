@@ -3,7 +3,15 @@ use cordis_core::lock;
 use cordis_fs::{Fs, FsResult, PathInput, WatchEvent, WatchEventKind, WatchOptions, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 const DEFAULT_TEMPLATE_DEBOUNCE_MS: u64 = 50;
+const CANON_MISS_REFRESH_COOLDOWN: Duration = Duration::from_millis(250);
+struct CanonRootState {
+  initialized: bool,
+  cur: Option<Arc<Path>>,
+  prev: Option<Arc<Path>>,
+  last_miss_refresh: Option<Instant>,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateWatchInvalidation {
   pub path: PathBuf,
@@ -67,15 +75,19 @@ impl TemplateWatcher {
   fn attach_inner(watcher: Arc<Watcher>, options: TemplateWatchOptions, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, owns_watcher: bool) -> Self {
     let (is_file, root_confined, evict_on_modify) = (watcher.url().scheme() == "file", options.root_dir.is_some(), options.eviction == TemplateWatchEviction::Immediate);
     let raw_root = options.root_dir.map_or_else(|| url_to_normalized_path(watcher.url().to_file_path(), watcher.url().path()), |d| normalize_path(&d));
-    type CanonRootCell = Arc<Mutex<Option<(Option<PathBuf>, Option<PathBuf>)>>>;
-    let canon_root: CanonRootCell = Arc::new(Mutex::new((!is_file).then_some((None, None))));
+    type CanonRootCell = Arc<RwLock<CanonRootState>>;
+    let canon_root: CanonRootCell = Arc::new(RwLock::new(CanonRootState { initialized: !is_file, cur: None, prev: None, last_miss_refresh: None }));
     if is_file {
       let init = |cell: &CanonRootCell, root: &Path| {
-        if lock::lock(cell).is_some() {
+        if lock::read(cell).initialized {
           return;
         }
-        let fresh = canonicalize_distinct(root);
-        _ = lock::lock(cell).get_or_insert((fresh, None));
+        let fresh: Option<Arc<Path>> = canonicalize_distinct(root).map(Arc::from);
+        let mut state = lock::write(cell);
+        if !state.initialized {
+          state.initialized = true;
+          state.cur = fresh;
+        }
       };
       if let Ok(h) = tokio::runtime::Handle::try_current() {
         let (cell, root) = (Arc::clone(&canon_root), raw_root.clone());
@@ -86,27 +98,36 @@ impl TemplateWatcher {
     }
     let unsub = watcher.on_event(move |ev: WatchEvent| {
       let path = url_to_normalized_path(ev.url.to_file_path(), ev.url.path());
+      let is_tpl = is_template_path(&path);
+      if !is_tpl && matches!(ev.kind, WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Remove) {
+        return;
+      }
       let (canon, prev_canon) = if is_file {
-        let snapshot = lock::lock(&canon_root).clone();
-        let needs_refresh = match &snapshot {
-          None => true,
-          Some((cur, prev)) => {
-            path == raw_root
-              || cur.as_deref() == Some(path.as_path())
-              || prev.as_deref() == Some(path.as_path())
-              || (!path.starts_with(&raw_root) && cur.as_deref().is_none_or(|c| !path.starts_with(c)))
-          }
+        let (cur, prev, needs_refresh, is_miss_refresh) = {
+          let state = lock::read(&canon_root);
+          let is_root_or_ancestor = (!path.as_os_str().is_empty() && raw_root.starts_with(&path)) || state.cur.as_deref() == Some(path.as_path()) || state.prev.as_deref() == Some(path.as_path());
+          let in_known_root = path.starts_with(&raw_root) || state.cur.as_deref().is_some_and(|c| path.starts_with(c));
+          let is_miss_refresh =
+            state.initialized && !is_root_or_ancestor && !in_known_root && state.cur.is_some() && state.last_miss_refresh.is_none_or(|last| last.elapsed() >= CANON_MISS_REFRESH_COOLDOWN);
+          let needs_refresh = !state.initialized || is_root_or_ancestor || is_miss_refresh;
+          (state.cur.clone(), state.prev.clone(), needs_refresh, is_miss_refresh)
         };
         if needs_refresh {
-          let fresh = canonicalize_distinct(&raw_root);
-          let mut cached = lock::lock(&canon_root);
-          let (cur, prev) = cached.get_or_insert_with(|| (fresh.clone(), None));
-          if fresh != *cur {
-            (*prev, *cur) = (cur.take(), fresh);
+          let fresh: Option<Arc<Path>> = canonicalize_distinct(&raw_root).map(Arc::from);
+          let mut state = lock::write(&canon_root);
+          if !state.initialized {
+            state.initialized = true;
+            state.cur = fresh;
+          } else if fresh != state.cur {
+            state.prev = state.cur.take();
+            state.cur = fresh;
           }
-          (cur.clone(), prev.clone())
+          if is_miss_refresh {
+            state.last_miss_refresh = Some(Instant::now());
+          }
+          (state.cur.clone(), state.prev.clone())
         } else {
-          snapshot.unwrap_or((None, None))
+          (cur, prev)
         }
       } else {
         (None, None)
@@ -124,7 +145,7 @@ impl TemplateWatcher {
       }
       let alt_raw = rel_path.as_deref().filter(|_| !path.starts_with(&raw_root)).map(|rp| normalize_path(&raw_root.join(rp)));
       let alt_canon = canon_ref.zip(rel_path.as_deref()).filter(|(c, _)| !path.starts_with(c)).map(|(c, rp)| normalize_path(&c.join(rp)));
-      let (keys, root_keys, is_tpl) = ([Some(path.as_path()), alt_raw.as_deref(), alt_canon.as_deref(), rel_path.as_deref()], [Some(raw_root.as_path()), canon_ref, prev_ref], is_template_path(&path));
+      let (keys, root_keys) = ([Some(path.as_path()), alt_raw.as_deref(), alt_canon.as_deref(), rel_path.as_deref()], [Some(raw_root.as_path()), canon_ref, prev_ref]);
       let evict_if_dir = |non_empty: bool| {
         let has = lock::read(&cache).has_dir_prefixes(&keys, false);
         has.then(|| lock::write(&cache).evict_dir_prefixes(&keys, false)).filter(|e| !non_empty || !e.is_empty())
