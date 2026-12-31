@@ -4732,7 +4732,7 @@ async fn mkdir_with_symlink_target_and_restrictive_mode_edges() {
         let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
       }
     }
-    let err = rec_res.expect_err("{label}: descending into 0o000 dir must fail with PermissionDenied");
+    let err = rec_res.expect_err(&format!("{label}: descending into 0o000 dir must fail with PermissionDenied"));
     assert_eq!(err.code, FsErrorCode::PermissionDenied, "{label}: expected PermissionDenied descending into 0o000 dir");
   }
 }
