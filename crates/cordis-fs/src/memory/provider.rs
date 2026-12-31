@@ -158,7 +158,7 @@ impl FsProvider for MemoryFs {
       let dl = locate(dest)?;
       ensure(sl.root == dl.root, || fserr(FsErrorCode::CrossesDevices, &sl.url, "cross-root rename"))?;
       ensure(!sl.segs.is_empty() && !dl.segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &sl.url, "cannot rename root"))?;
-      let ((s_key, s_ok), (d_key, d_ok)) = (st.resolve(&sl.root, &sl.segs, &sl.url, NO_FOLLOW)?, st.resolve(&dl.root, &dl.segs, &dl.url, NO_FOLLOW_MISS)?);
+      let ((s_key, s_ok), (d_key, d_ok)) = (st.resolve(&sl.root, &sl.segs, &sl.url, NO_FOLLOW_MISS)?, st.resolve(&dl.root, &dl.segs, &dl.url, NO_FOLLOW_MISS)?);
       ensure(!s_key.is_empty() && !d_key.is_empty(), || fserr(FsErrorCode::PermissionDenied, &sl.url, "cannot rename root"))?;
       let store = st.roots.get_mut(&sl.root).ok_or_else(|| err(FsErrorCode::NotFound, &sl.url))?;
       let src_dir = s_ok.then(|| store.entries.get(&s_key)).flatten().ok_or_else(|| err(FsErrorCode::NotFound, &sl.url))?.is_dir();

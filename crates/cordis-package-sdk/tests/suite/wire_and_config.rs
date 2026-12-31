@@ -903,6 +903,52 @@ fn flat_arena_seeded_splitmix64_differential_against_wire_config_value() {
     tags: Vec<String>,
   }
 
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  enum DecodeErrorCategory {
+    DepthExceeded,
+    NonFiniteFloat,
+    TrailingBytes,
+    PayloadTooLarge,
+    Postcard,
+    ConfigDecode,
+  }
+
+  fn classify_guest_err(err: &GuestError) -> DecodeErrorCategory {
+    match err {
+      GuestError::DepthExceeded { .. } => DecodeErrorCategory::DepthExceeded,
+      GuestError::TrailingBytes { .. } => DecodeErrorCategory::TrailingBytes,
+      GuestError::PayloadTooLarge { .. } => DecodeErrorCategory::PayloadTooLarge,
+      GuestError::Postcard(_) => DecodeErrorCategory::Postcard,
+      GuestError::ConfigDecode(msg) if msg.contains("non-finite") || msg.contains("NaN") || msg.contains("infinit") => DecodeErrorCategory::NonFiniteFloat,
+      GuestError::ConfigDecode(_) | GuestError::Host(_) | GuestError::HandlerNotFound(_) => DecodeErrorCategory::ConfigDecode,
+    }
+  }
+
+  fn classify_apply_err(err: &str) -> DecodeErrorCategory {
+    assert!(err.starts_with("config decode failed: "), "unexpected apply_and_capture error prefix: {err}");
+    if err.contains("nesting depth exceeds limit") {
+      DecodeErrorCategory::DepthExceeded
+    } else if err.contains("trailing bytes rejected") {
+      DecodeErrorCategory::TrailingBytes
+    } else if err.contains("payload size") && err.contains("exceeds limit") {
+      DecodeErrorCategory::PayloadTooLarge
+    } else if err.contains("postcard codec error:") {
+      DecodeErrorCategory::Postcard
+    } else if err.contains("non-finite") || err.contains("NaN") || err.contains("infinit") {
+      DecodeErrorCategory::NonFiniteFloat
+    } else {
+      DecodeErrorCategory::ConfigDecode
+    }
+  }
+
+  fn make_over_depth_tree(rng: &mut SplitMix64, depth: usize) -> WireConfigValue {
+    let mut node = WireConfigValue::Int((rng.next_u64() & 0xFF) as i64);
+    for level in 0..depth {
+      node = if (level + (rng.next_u64() as usize)).is_multiple_of(2) { WireConfigValue::Array(vec![node]) } else { WireConfigValue::Object(vec![(format!("d{level}"), node)]) };
+    }
+    node
+  }
+
   const SEEDS: [u64; 8] =
     [0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF, 0xA5A5_5A5A_F0F0_0F0F, 0x0000_0000_0000_0007, 0xFFFF_FFFF_FFFF_FFFF, 0x1357_9BDF_2468_ACE0, 0x4242_4242_1337_1337, 0x8000_0000_0000_0001];
 
@@ -910,18 +956,64 @@ fn flat_arena_seeded_splitmix64_differential_against_wire_config_value() {
     let mut rng = SplitMix64(seed);
     for step in 0..64usize {
       let max_depth = 1 + rng.gen_range(5);
-      let val = rng.gen_wire_value(0, max_depth);
+      let val = match step % 16 {
+        // Inject over-depth trees exceeding MAX_CONFIG_DECODE_DEPTH.
+        13 => {
+          let extra = rng.gen_range(3);
+          make_over_depth_tree(&mut rng, MAX_CONFIG_DECODE_DEPTH + 1 + extra)
+        }
+        // Inject non-finite floats (NaN, +inf, -inf) into the seeded loop.
+        14 => {
+          let bad = match rng.gen_range(3) {
+            0 => f64::NAN,
+            1 => f64::INFINITY,
+            _ => f64::NEG_INFINITY,
+          };
+          if rng.gen_range(2) == 0 { WireConfigValue::Float(bad) } else { WireConfigValue::Object(vec![("bad_float".into(), WireConfigValue::Float(bad))]) }
+        }
+        _ => rng.gen_wire_value(0, max_depth),
+      };
       let bytes = encode(&val).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step}: encode failed: {e}"));
 
-      // 1. Full tree round-trip parity between WireConfigValue and FlatArena.
+      // 1. Full tree round-trip & structured error-category parity between WireConfigValue and FlatArena.
       let ref_res = decode_wire_config::<DiffVal>(&val);
       let flat_res = apply_and_capture::<DiffVal>(&bytes);
       match (ref_res, flat_res) {
         (Ok(expected), Ok(actual)) => {
+          assert_ne!(step % 16, 13, "seed={seed:#018x} step={step}: over-depth tree must not succeed");
+          assert_ne!(step % 16, 14, "seed={seed:#018x} step={step}: non-finite float must not succeed");
           assert_eq!(actual, expected, "seed={seed:#018x} step={step}: FlatArena DiffVal mismatch");
         }
-        (Err(_), Err(_)) => {}
+        (Err(ref_err), Err(flat_err)) => {
+          let ref_cat = classify_guest_err(&ref_err);
+          let flat_cat = classify_apply_err(&flat_err);
+          assert_eq!(ref_cat, flat_cat, "seed={seed:#018x} step={step}: error-category mismatch: ref={ref_cat:?} ({ref_err:?}) vs flat={flat_cat:?} ({flat_err:?})");
+          if step % 16 == 13 {
+            assert_eq!(ref_cat, DecodeErrorCategory::DepthExceeded, "seed={seed:#018x} step={step}: expected DepthExceeded");
+          }
+        }
         (r, f) => panic!("seed={seed:#018x} step={step}: Ok/Err mismatch: ref={r:?}, flat={f:?}"),
+      }
+
+      // 1b. When injecting a non-finite float, also verify typed f64 decoding yields NonFiniteFloat parity.
+      if step % 16 == 14 && matches!(val, WireConfigValue::Float(_)) {
+        let ref_err = decode_wire_config::<f64>(&val).unwrap_err();
+        let flat_err = apply_and_capture::<f64>(&bytes).unwrap_err();
+        assert_eq!(classify_guest_err(&ref_err), DecodeErrorCategory::NonFiniteFloat, "seed={seed:#018x} step={step}: ref non-finite float err={ref_err:?}");
+        assert_eq!(classify_apply_err(&flat_err), DecodeErrorCategory::NonFiniteFloat, "seed={seed:#018x} step={step}: flat non-finite float err={flat_err:?}");
+      }
+
+      // 1c. Inject trailing bytes into the seeded loop and verify TrailingBytes error-category parity.
+      if step % 16 == 15 {
+        let mut trailing = bytes.clone();
+        let extra = 1 + rng.gen_range(4);
+        for _ in 0..extra {
+          trailing.push((rng.next_u64() & 0xFF) as u8);
+        }
+        let ref_trailing = decode_bounded::<WireConfigValue>(&trailing, DEFAULT_MAX_WIRE_PAYLOAD_BYTES).unwrap_err();
+        let flat_trailing = apply_and_capture::<DiffVal>(&trailing).unwrap_err();
+        assert_eq!(classify_guest_err(&ref_trailing), DecodeErrorCategory::TrailingBytes, "seed={seed:#018x} step={step}: ref trailing err={ref_trailing:?}");
+        assert_eq!(classify_apply_err(&flat_trailing), DecodeErrorCategory::TrailingBytes, "seed={seed:#018x} step={step}: flat trailing err={flat_trailing:?}");
       }
 
       // 2. Nested struct lookup parity (with extra sibling keys ignored and partial fields defaulted).
@@ -947,7 +1039,11 @@ fn flat_arena_seeded_splitmix64_differential_against_wire_config_value() {
         (Ok(expected), Ok(actual)) => {
           assert_eq!(actual, expected, "seed={seed:#018x} step={step}: FlatArena nested lookup mismatch");
         }
-        (Err(_), Err(_)) => {}
+        (Err(ref_err), Err(flat_err)) => {
+          let ref_cat = classify_guest_err(&ref_err);
+          let flat_cat = classify_apply_err(&flat_err);
+          assert_eq!(ref_cat, flat_cat, "seed={seed:#018x} step={step}: nested lookup error-category mismatch: ref={ref_cat:?} ({ref_err:?}) vs flat={flat_cat:?} ({flat_err:?})");
+        }
         (r, f) => panic!("seed={seed:#018x} step={step}: nested lookup Ok/Err mismatch: ref={r:?}, flat={f:?}"),
       }
     }

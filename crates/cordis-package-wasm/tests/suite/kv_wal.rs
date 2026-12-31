@@ -2067,8 +2067,17 @@ fn wal_seeded_splitmix64_differential_against_btreemap_model() {
   use std::collections::BTreeMap;
 
   const STORES: [&str; 3] = ["s0", "s1", "s2"];
-  const KEYS: [&str; 12] = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "prefix/a", "prefix/b"];
+  const KEYS: [&str; 14] = ["k0", "k1", "k2", "k3", "k4", "k5", "prefix/a", "prefix/b", "prefix/sub/deep", "café/日本語", "café/naïve", "a/b/c/d", "🦀/key", "space key/v1"];
+  const PREFIXES: [Option<&str>; 7] = [None, Some(""), Some("prefix/"), Some("prefix/sub/"), Some("café/"), Some("k"), Some("missing/")];
   const SEEDS: [u64; 6] = [0x0123_4567_89AB_CDEF, 0xCAFE_BABE_DEAD_BEEF, 0x1111_2222_3333_4444, 0x9999_8888_7777_6666, 0x0000_0000_0000_002A, 0xFFFF_FFFF_0000_0001];
+
+  let pick_ttl = |rng: &mut SplitMix64| -> Option<u64> {
+    match rng.gen_range(5) {
+      0 => Some(0),       // deterministic immediate expiration
+      1 => Some(600_000), // long-lived TTL surviving compaction and reopen
+      _ => None,
+    }
+  };
 
   let tmp = TempDir::new("kv-wal-diff-splitmix64");
 
@@ -2076,7 +2085,7 @@ fn wal_seeded_splitmix64_differential_against_btreemap_model() {
     let mut rng = SplitMix64(seed);
     let wal_path = tmp.path().join(format!("diff_{seed:016x}.wal"));
     let open_kv = || {
-      let wal = Arc::new(PostcardWalBackend::open(&wal_path).unwrap_or_else(|e| panic!("seed={seed:#018x}: open WAL failed: {e}")).with_compact_threshold_ops(10_000));
+      let wal = Arc::new(PostcardWalBackend::open(&wal_path).unwrap_or_else(|e| panic!("seed={seed:#018x}: open WAL failed: {e}")).with_compact_threshold_ops(16));
       KvStore::new().with_backend(wal).unwrap_or_else(|e| panic!("seed={seed:#018x}: replay WAL failed: {e}"))
     };
 
@@ -2093,8 +2102,13 @@ fn wal_seeded_splitmix64_differential_against_btreemap_model() {
         0..=34 => {
           let key = KEYS[rng.gen_range(KEYS.len())];
           let val = rng.gen_bytes(128);
-          kv.set(store.to_owned(), key.to_owned(), val.clone(), None).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step}: set failed: {e}"));
-          model.get_mut(store).unwrap().insert(key.to_owned(), val);
+          let ttl_ms = pick_ttl(&mut rng);
+          kv.set(store.to_owned(), key.to_owned(), val.clone(), ttl_ms).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step}: set failed: {e}"));
+          if ttl_ms == Some(0) {
+            model.get_mut(store).unwrap().remove(key);
+          } else {
+            model.get_mut(store).unwrap().insert(key.to_owned(), val);
+          }
         }
         35..=52 => {
           let key = KEYS[rng.gen_range(KEYS.len())];
@@ -2108,8 +2122,13 @@ fn wal_seeded_splitmix64_differential_against_btreemap_model() {
           for _ in 0..count {
             let key = KEYS[rng.gen_range(KEYS.len())];
             let val = rng.gen_bytes(64);
-            entries.push(KvSetEntry { key: key.to_owned(), value: val.clone(), ttl_ms: None });
-            model.get_mut(store).unwrap().insert(key.to_owned(), val);
+            let ttl_ms = pick_ttl(&mut rng);
+            entries.push(KvSetEntry { key: key.to_owned(), value: val.clone(), ttl_ms });
+            if ttl_ms == Some(0) {
+              model.get_mut(store).unwrap().remove(key);
+            } else {
+              model.get_mut(store).unwrap().insert(key.to_owned(), val);
+            }
           }
           kv.set_many(store.to_owned(), entries, None).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step}: set_many failed: {e}"));
         }
@@ -2133,12 +2152,17 @@ fn wal_seeded_splitmix64_differential_against_btreemap_model() {
           let use_stale = rng.gen_range(3) == 0;
           let expected_ver = if use_stale { cur.map(|v| v.wrapping_add(1)).or(Some(999)) } else { cur };
           let val = rng.gen_bytes(48);
-          let res = kv.compare_and_swap(store.to_owned(), key.to_owned(), expected_ver, val.clone(), None).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step}: cas failed: {e}"));
+          let ttl_ms = pick_ttl(&mut rng);
+          let res = kv.compare_and_swap(store.to_owned(), key.to_owned(), expected_ver, val.clone(), ttl_ms).unwrap_or_else(|e| panic!("seed={seed:#018x} step={step}: cas failed: {e}"));
           if use_stale {
             assert!(matches!(res, KvCasResult::Conflict { .. }), "seed={seed:#018x} step={step}: expected CAS conflict, got {res:?}");
           } else {
             assert!(matches!(res, KvCasResult::Swapped { .. }), "seed={seed:#018x} step={step}: expected CAS swap, got {res:?}");
-            model.get_mut(store).unwrap().insert(key.to_owned(), val);
+            if ttl_ms == Some(0) {
+              model.get_mut(store).unwrap().remove(key);
+            } else {
+              model.get_mut(store).unwrap().insert(key.to_owned(), val);
+            }
           }
         }
         88..=93 => {
@@ -2154,9 +2178,11 @@ fn wal_seeded_splitmix64_differential_against_btreemap_model() {
       if op >= 88 || step % 10 == 0 {
         for s in STORES {
           let expected_map = &model[s];
-          let expected_keys: Vec<String> = expected_map.keys().cloned().collect();
-          let actual_keys = kv.list_keys(s, None);
-          assert_eq!(actual_keys, expected_keys, "seed={seed:#018x} step={step}: list_keys mismatch in store {s}");
+          for prefix in PREFIXES {
+            let expected_keys: Vec<String> = expected_map.keys().filter(|k| prefix.is_none_or(|p| k.starts_with(p))).cloned().collect();
+            let actual_keys = kv.list_keys(s, prefix);
+            assert_eq!(actual_keys, expected_keys, "seed={seed:#018x} step={step}: list_keys(prefix={prefix:?}) mismatch in store {s}");
+          }
           for k in KEYS {
             let expected_val = expected_map.get(k).cloned();
             let actual_val = kv.get(s, k);
@@ -2167,13 +2193,15 @@ fn wal_seeded_splitmix64_differential_against_btreemap_model() {
       }
     }
 
-    // Final reopen verification for each seed.
+    // Final reopen verification for each seed (including prefix queries).
     drop(kv);
     let reopened = open_kv();
     for s in STORES {
       let expected_map = &model[s];
-      let expected_keys: Vec<String> = expected_map.keys().cloned().collect();
-      assert_eq!(reopened.list_keys(s, None), expected_keys, "seed={seed:#018x} final reopen: list_keys mismatch in store {s}");
+      for prefix in PREFIXES {
+        let expected_keys: Vec<String> = expected_map.keys().filter(|k| prefix.is_none_or(|p| k.starts_with(p))).cloned().collect();
+        assert_eq!(reopened.list_keys(s, prefix), expected_keys, "seed={seed:#018x} final reopen: list_keys(prefix={prefix:?}) mismatch in store {s}");
+      }
       for (k, v) in expected_map {
         assert_eq!(reopened.get(s, k).as_deref(), Some(v.as_slice()), "seed={seed:#018x} final reopen: value mismatch for ({s}, {k})");
       }

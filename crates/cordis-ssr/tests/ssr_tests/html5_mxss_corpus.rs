@@ -205,21 +205,58 @@ fn whatwg_foreign_ns_and_owasp_mxss_breakout_corpus() {
     assert!(!t.in_foreign(), "<svg><{breakout_tag}> must break out to HTML namespace");
   }
 
-  // 2. Held-out OWASP mXSS payloads: verify chunk-split invariance & safe SSR rendering.
-  let mxss_payloads: &[&str] = &[
-    r#"<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=1 onerror=alert(1)&gt;"></style></mglyph></table></mtext></math>"#,
-    r#"<svg><style><img src=x onerror=alert(1)></style></svg>"#, r#"<form><math><mtext></form><form><mglyph><style></math><img src onerror=alert(1)>"#,
-    r#"<noscript><p title="</noscript><img src=x onerror=alert(1)>"></noscript>"#, r#"<svg><desc><![CDATA[</desc><script>alert(1)</script>]]></desc></svg>"#,
-    r#"<math><annotation-xml encoding="text/html"><style><script>alert(1)</script></style></annotation-xml></math>"#, r#"<svg><font color="red"><script>alert(1)</script></font></svg>"#,
+  // 2. Held-out OWASP mXSS payloads: verify fail-closed validation, chunk-split invariance,
+  // and safe SSR rendering across raw(), FragmentResponse, NoncePolicy::PerRequest, and both streaming modes.
+  // Each tuple carries `(payload, has_active_script_outside_inert_context)`.
+  let mxss_payloads: &[(&str, bool)] = &[
+    (r#"<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=1 onerror=alert(1)&gt;"></style></mglyph></table></mtext></math>"#, false),
+    (r#"<svg><style><img src=x onerror=alert(1)></style></svg>"#, false),
+    (r#"<form><math><mtext></form><form><mglyph><style></math><img src onerror=alert(1)>"#, false),
+    (r#"<noscript><p title="</noscript><img src=x onerror=alert(1)>"></noscript>"#, false),
+    (r#"<svg><desc><![CDATA[</desc><script>alert(1)</script>]]></desc></svg>"#, true),
+    (r#"<math><annotation-xml encoding="text/html"><style><script>alert(1)</script></style></annotation-xml></math>"#, false),
+    (r#"<svg><font color="red"><script>alert(1)</script></font></svg>"#, true),
   ];
-  let opts = RenderOptions::default().with_streaming_mode(StreamingMode::InOrder);
-  for &payload in mxss_payloads {
+  let nonce = "mxssNonce12345678";
+  let nonce_attr = format!("nonce=\"{nonce}\"");
+  let modes = [StreamingMode::InOrder, StreamingMode::OutOfOrder];
+  for &(payload, has_active_script) in mxss_payloads {
     let whole = validate_chunked(payload, payload.len().max(1));
+    assert!(!whole, "CleanHtmlValidator must fail closed (!whole) for mXSS payload `{payload}`");
     assert_eq!(validate_chunked(payload, 1), whole, "1-byte chunk invariance failed for mXSS payload `{payload}`");
     assert_eq!(validate_chunked(payload, 5), whole, "5-byte chunk invariance failed for mXSS payload `{payload}`");
-    // Rendering as escaped text must never contain raw unescaped `<script` or `<img` tags.
-    let safe_text = render_sync(h("div").text(payload), &opts);
-    assert!(!safe_text.contains("<script") && !safe_text.contains("<img"), "text escaping leaked tag for `{payload}` -> `{safe_text}`");
+
+    let mut raw_outputs = Vec::with_capacity(modes.len());
+    for mode in modes {
+      let opts = RenderOptions::default().with_streaming_mode(mode).with_nonce(nonce).with_nonce_policy(NoncePolicy::PerRequest);
+
+      // Rendering through raw() with NoncePolicy::PerRequest must never inject a nonce into an inert <script> context.
+      let raw_out = render_sync(raw(payload), &opts);
+      if !has_active_script {
+        assert!(!raw_out.contains(&format!("<script {nonce_attr}")), "inert <script> received CSP nonce in raw() ({mode:?}) for `{payload}` -> `{raw_out}`");
+      }
+      raw_outputs.push(raw_out);
+
+      // Rendering through FragmentResponse (both Text and Nodes) must never leak raw executable tags or nonces.
+      let frag_text = FragmentResponse { slot_id: 0, head: Vec::new(), body: FragmentBody::Text(payload.to_owned()) };
+      let frag_text_out = render_sync(frag_text.into_html().expect("fragment text into_html"), &opts);
+      assert!(
+        !frag_text_out.contains("<script") && !frag_text_out.contains("<img") && !frag_text_out.contains(&nonce_attr),
+        "FragmentResponse::Text leaked executable tag or nonce ({mode:?}) for `{payload}` -> `{frag_text_out}`"
+      );
+
+      let frag_nodes = FragmentResponse { slot_id: 1, head: Vec::new(), body: FragmentBody::Nodes(vec![HtmlNode::element("div").child(payload), HtmlNode::element("script").child(payload)]) };
+      let frag_nodes_out = render_sync(frag_nodes.into_html().expect("fragment nodes into_html"), &opts);
+      assert!(
+        !frag_nodes_out.contains("<script") && !frag_nodes_out.contains("<img") && !frag_nodes_out.contains(&nonce_attr),
+        "FragmentResponse::Nodes leaked executable tag or nonce ({mode:?}) for `{payload}` -> `{frag_nodes_out}`"
+      );
+
+      // Rendering as escaped text must never contain raw unescaped `<script`, `<img`, or injected nonces.
+      let safe_text = render_sync(h("div").text(payload), &opts);
+      assert!(!safe_text.contains("<script") && !safe_text.contains("<img") && !safe_text.contains(&nonce_attr), "text escaping leaked tag or nonce ({mode:?}) for `{payload}` -> `{safe_text}`");
+    }
+    assert_eq!(raw_outputs[0], raw_outputs[1], "InOrder vs OutOfOrder raw() mismatch for `{payload}`");
   }
 }
 

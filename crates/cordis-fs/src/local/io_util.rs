@@ -54,6 +54,7 @@ pub(super) fn classify_io(err: &io::Error, op: Op) -> FsErrorCode {
     K::ResourceBusy => C::Busy,
     K::CrossesDevices => C::CrossesDevices,
     K::InvalidFilename => C::InvalidPath,
+    K::InvalidInput if op == Op::DirMut => C::InvalidPath,
     K::Unsupported => C::NotSupported,
     _ => C::Unknown,
   }
