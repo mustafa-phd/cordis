@@ -103,10 +103,6 @@ src/sink/
 
 ## Part 3 — Exaggerated / Redundant Code Findings
 
-1. **Duplicate TLS shard-index allocator (`src/sink/native.rs:24-36`)**
-   - `PRODUCER_SHARD` / `producer_shard_idx()` duplicates `LOCAL_SHARD` / `local_shard_idx()` in `src/service/mod.rs:164-181`.
-   - **Recommendation**: Share a single `pub(crate)` thread-index allocator across `service` and `sink::native`.
-
-2. **Separate `HashMap<String, u8>` target map in `ExporterConfig` (`src/sink/mod.rs:125-155`)**
+1. **Separate `HashMap<String, u8>` target map in `ExporterConfig` (`src/sink/mod.rs:204-206`)**
    - `ExporterConfig::effective_level` calls `level::lookup_prefix_with_default` over a raw `HashMap<String, u8>`, bypassing `PrefixMap`'s bitmask fast-reject optimization and duplicating prefix-matching code.
    - **Recommendation**: Store `PrefixMap` inside `ExporterConfig` (keeping the public setter/getter API unchanged).

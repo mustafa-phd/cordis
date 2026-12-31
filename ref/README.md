@@ -57,8 +57,8 @@ mustafa-phd/cordis/
 | **`cordis-server`** | Native `ntex` HTTP server (`std:server`) with radix routing, extractors, signed cookies, SSE, TLS, UDS, and middleware | `["forwarded", "static-files", "cors", "acl", "rate-limit", "tls", "compression"]` | `Server`, `ServerConfig`, `RouteGroup`, `Request`, `Response`, `IntoResponse`, `FromRequest`, `Handler`, `HttpError`, `ServerError`, `NamedFile`, `Sse`, `SignedCookieJar`, `middleware::{acl,cors,forwarded,rate_limit,static_files,tracing}`, `config_schema()` | [`./cordis-server.md`](./cordis-server.md) |
 | **`cordis-ssr`** | Escaped-by-default streaming HTML5 SSR renderer with Suspense, head hoisting, CSP3 nonces, islands, and PPR | `["runtime", "json"]` | `Html`, `Element`, `IntoHtml`, `TemplateValue`, `HeadElement`, `FragmentRequest`, `FragmentResponse`, `RenderOptions`, `ResponseMeta`, `NoncePolicy`, `RenderHead`, `PageInfo`, `Html5Scanner`, `CleanHtmlValidator`, `render_to_string_with_options`, `prepare_stream_with_options`, `prerender_to_postponed`, `resume_postponed_stream` | [`./cordis-ssr.md`](./cordis-ssr.md) |
 | **`cordis-template`** | Declarative `.cordis`/`.astro` template compiler, postcard VM, BLAKE3 cache, service (`std:template`), and HMR watcher | `[]` (optional `server`) | `TemplateService`, `TemplateConfig`, `TemplateCompiler`, `CompiledTemplate`, `ExecProgram`, `TemplateCache`, `TemplateWatcher`, `TemplateSlotResolver`, `RenderContext`, `TemplateStream`, `mount_template_route`, `mount_template_stream_route`, `config_schema()` | [`./cordis-template.md`](./cordis-template.md) |
-| **`cordis-package-wasm`** | Wasmtime Component Model host runtime (`cordis:plugin@1.0.0`), shared `no_std` wire layer, WAL KV store, WASI P2/HTTP/Cloud, and host bridges | `["host", "wasi-http", "wasi-cloud"]` | `WasmPluginLoader`, `WasmPluginHandle`, `WasmPluginManifest`, `WasmResourceLimits`, `WasmWasiPolicy`, `WasmHttpPolicy`, `WasmKvStore`, `WasmVariablesStore`, `wire::*`, `bridges::{core_services,kv,fs,net,timer,ssr,table}`, `CANONICAL_*_WIT` | [`./cordis-package-wasm.md`](./cordis-package-wasm.md) |
-| **`cordis-package-sdk`** | `no_std` + `alloc` guest SDK for writing sandboxed `wasm32-wasip2` Cordis plugins | `["runtime", "std"]` | `CordisPlugin`, `plugin!`, `export_plugin!`, `ServiceRouter`, `decode_wire_config`, `rpc::{fs,http,timer,logger,env,variables,kv,server,ssr}`, `wasi_http::{HttpHandler,StreamingHttpHandler,Request,Response,ResponseWriter}`, `wasi_cloud::{kv,config,logging,tracing}` | [`./cordis-package-sdk.md`](./cordis-package-sdk.md) |
+| **`cordis-package-wasm`** | Wasmtime Component Model host runtime (`cordis:plugin@1.0.0`), shared `no_std` wire layer, WAL KV store, WASI P2/CLI/HTTP/Cloud, and host bridges | `["host", "wasi-http", "wasi-cloud"]` | `WasmPluginLoader`, `WasmPluginHandle`, `WasmPluginManifest`, `WasmResourceLimits`, `WasmWasiPolicy`, `WasmHttpPolicy`, `WasmComponentWorld`, `WasiCommandInput`, `WasiCommandOutput`, `KvStore`, `VariablesStore`, `WasmPluginObserver`, `WasmTraceContext`, `wire::*`, `bridges::*`, `CANONICAL_*_WIT` | [`./cordis-package-wasm.md`](./cordis-package-wasm.md) |
+| **`cordis-package-sdk`** | `no_std` + `alloc` guest SDK for writing sandboxed `wasm32-wasip2` Cordis plugins | `["runtime", "std"]` | `CordisPlugin`, `plugin!`, `export_plugin!`, `ServiceRouter`, `decode_wire_config`, `rpc::{fs,http,timer,logger,env,variables,kv,server,ssr}`, `wasi_http::{HttpHandler,StreamingHttpHandler,Request,Response,ResponseWriter,PendingOutgoingResponse}`, `wasi_cloud::{kv,config,logging,tracing,metrics,logs}` | [`./cordis-package-sdk.md`](./cordis-package-sdk.md) |
 | **`cordis-cli`** | Native `cordis` CLI binary and orchestration library tying together all Cordis services, supervisor IPC, dev/HMR, builder, signing, and trust | `["runtime", "builder", "full-services", "json"]` | `run_cli`, `parse_args`, `NativeRuntime`, `WorkerConfig`, `Include`, `Supervisor`, `WasmHmr`, `run_dev`, `run_build`, `commands::*`, `signing::*`, `trust::*`, `scaffold::*`, `completions::*`, `env::*`, `yaml::*`, `json_schema::*` | [`./cordis-cli.md`](./cordis-cli.md) |
 
 ---
@@ -272,20 +272,20 @@ All **96** reference documents under `ref/` (**14** top-level `ref/*.md` + **82*
 
 ### `cordis-package-wasm` (7 files)
 
-- [`./cordis-package-wasm.md`](./cordis-package-wasm.md) — Crate overview, 98-file inventory, host↔guest architecture diagram, feature matrix, workspace interconnections, and consolidated Part 3 audit.
+- [`./cordis-package-wasm.md`](./cordis-package-wasm.md) — Crate overview, 102-file inventory, host↔guest architecture diagram, feature matrix, workspace interconnections, and consolidated Part 3 audit.
 - [`./cordis-package-wasm/abi-limits-manifest.md`](./cordis-package-wasm/abi-limits-manifest.md) — `Cargo.toml`, `README.md`, `src/{lib,abi,error,limits,wasm_policy}.rs`, `src/manifest/*`, `wit/**`: WIT contracts (`cordis:plugin@1.0.0`, WASI HTTP/Cloud), limits, manifest/schema/ML-DSA-65 signature & WASI policy clamping.
 - [`./cordis-package-wasm/wire-and-stores.md`](./cordis-package-wasm/wire-and-stores.md) — `src/wire/**` and `src/stores/**`: `no_std` bounded postcard wire codec, HTTP/server/FS/service wire DTOs, `WasmVariablesStore`, durable `KvWal` and `WasmKvStore`.
 - [`./cordis-package-wasm/runtime-core.md`](./cordis-package-wasm/runtime-core.md) — `src/runtime/{mod,engine,rpc,wire,trace,stream_core}.rs` and `src/runtime/{loader,store,handle}/*`: `SharedEpochTicker`, Wasmtime engine/compile LRU/instance pool, `WasmPluginLoader`, `WasmStoreState` + `HostHeapBudget`, `WasmPluginHandle`, `StreamRegistry`.
 - [`./cordis-package-wasm/runtime-capabilities-and-wasi.md`](./cordis-package-wasm/runtime-capabilities-and-wasi.md) — `src/runtime/{capability/*,http_policy.rs,wasi_meter.rs,wasi_http/*,wasi_cloud.rs}`: capability enforcement, SSRF outbound DNS pinning, metered WASI P2, full WASI HTTP `0.2.0` & WASI Cloud host bindings.
 - [`./cordis-package-wasm/bridges.md`](./cordis-package-wasm/bridges.md) — `src/bridges/**`: all built-in host RPC bridges (`core_services`, `kv`, `table`, `timer`, `fs`, `net/{http,server}`, `ssr`/`template`).
-- [`./cordis-package-wasm/tests.md`](./cordis-package-wasm/tests.md) — `tests/e2e_guest/*`, `tests/suite.rs`, `tests/suite/*` (12 files), and `tests/perf_bench.rs`.
+- [`./cordis-package-wasm/tests.md`](./cordis-package-wasm/tests.md) — `tests/e2e_guest/*`, `tests/common_wat.rs`, `tests/suite.rs`, `tests/suite/*` (13 files), and `tests/perf_bench.rs`.
 
 ### `cordis-package-sdk` (5 files)
 
 - [`./cordis-package-sdk.md`](./cordis-package-sdk.md) — Crate overview, file hierarchy, host↔guest communication channels, workspace consumers, design rationales, and Part 3 audit.
 - [`./cordis-package-sdk/core-and-config.md`](./cordis-package-sdk/core-and-config.md) — `Cargo.toml`, `README.md`, `src/{lib,host,plugin,runtime,config}.rs`: `wit-bindgen` bindings, `CordisPlugin` & `plugin!` macros, `RuntimeState` (`HeapTable`), zero-copy `FlatArena`/`SmallBuf` config deserializer.
 - [`./cordis-package-sdk/rpc.md`](./cordis-package-sdk/rpc.md) — `src/rpc/{mod,kv,logger,http}.rs`: `rpc_fns!`/`callback_wrappers!` macros and typed guest RPC clients for `fs`, `timer`, `env`, `variables`, `server`, `ssr`, `kv`, `logger`, and `http`.
-- [`./cordis-package-sdk/wasi.md`](./cordis-package-sdk/wasi.md) — `src/wasi_http/{mod,error,transport}.rs` and `src/wasi_cloud.rs`: WASI HTTP `0.2.0` handler/streaming/fan-in wrappers, sanitized `HttpError`, WASI Cloud KV/config/logging/OTel tracing.
+- [`./cordis-package-sdk/wasi.md`](./cordis-package-sdk/wasi.md) — `src/wasi_http/{mod,error,transport}.rs` and `src/wasi_cloud.rs`: WASI HTTP `0.2.0` handler/streaming/fan-in wrappers, sanitized `HttpError`, WASI Cloud KV/config/logging/OTel (`tracing`, `metrics`, `logs`).
 - [`./cordis-package-sdk/tests.md`](./cordis-package-sdk/tests.md) — `tests/perf_bench.rs` and `tests/suite/{main,wire_and_config,runtime_and_rpc,wasi_wrappers}.rs`.
 
 ### `cordis-cli` (7 files)
@@ -341,44 +341,35 @@ This section aggregates all concrete Part 3 audit findings from every crate's `r
 - **Low**: `src/context.rs:262–265, 292`; `src/events/sync_dispatch.rs:641, 740` & `async_dispatch.rs:85–87`; `src/events/types.rs:58, 105–120, 666`; `src/events/store.rs:260–263, 294–297`; `src/service/{mod.rs:177–182, alias.rs:215–219, registry.rs:770}`; `src/component.rs:185–194`; `src/fiber/state.rs:529–542`; `src/utils/abort.rs:71–77, 87–96` — Small cleanups (batch isolate version bump, shared `unit_output`, reuse `HASH_GOLDEN_RATIO`, `Scoped::from_direct`, `Cow::Borrowed`, `std::mem::replace`, merge loops).
 
 #### 3. `cordis-spec` ([`./cordis-spec.md`](./cordis-spec.md))
-- `src/eval/validate.rs:335–385` — Hand-unrolled 2-field and 3-field tagged-union fast paths with inconsistent `consume_steps` accounting (2-field omits it); collapse into `eval_object_fast`.
-- `src/format.rs:240–275` — `is_uri_after_scheme` duplicates `is_pct_chars` twice and `is_uri` re-implements `is_scheme`; delegate to `is_pct_chars` and `is_scheme`.
-- `src/schema/mod.rs:49–59`, `src/schema/builders.rs:138–140`, `src/eval/{mod.rs:14,294, compile.rs:316, validate.rs:187}` — Redundant `integer: bool` on `SchemaKind::Number` alongside `SchemaKind::Integer`; compile into `CompiledNode::Integer` or deprecate on next wire revision.
-- `src/eval/validate.rs:536–555` — Duplicated 5-line `Conditional` predicate evaluation block; factor into a local closure.
+- `src/eval/validate.rs:360–405` — Hand-unrolled 2-field and 3-field tagged-union fast paths with inconsistent `consume_steps` accounting (2-field omits it); collapse into `eval_object_fast`.
+- `src/format.rs:251–257` — `is_uri` re-implements `is_scheme` (`180–182`) inline; delegate to `is_scheme`.
+- `src/schema/mod.rs:49–59`, `src/schema/builders.rs:141–143`, `src/eval/{mod.rs:16,371, validate.rs:205}` — Redundant `integer: bool` on `SchemaKind::Number` alongside `SchemaKind::Integer`; compile into `CompiledNode::Integer` or deprecate on next wire revision.
 - `src/schema/builders.rs:179–181` vs `src/schema/mod.rs:127–130` — API asymmetry: `SchemaType::one_of` builds a string enum while `SchemaKind::OneOf` lacks a builder; add `SchemaType::one_of_schemas`.
-- `tests/suite/schema.rs:1236–1362, 1649–1746, 1955–1981, 3363–3607` — Stale `COMPILED_CACHE` comments (now inline `OnceLock`) and duplicated `dependent_schemas` test coverage.
+- `tests/suite/schema.rs:1274, 1956, 3363–3607` — Stale `COMPILED_CACHE` comments (now inline `OnceLock`) and duplicated `dependent_schemas` test coverage.
 
 #### 4. `cordis-integrity` ([`./cordis-integrity.md`](./cordis-integrity.md))
-- `src/attestation/mod.rs:66–140` vs `src/error.rs:204–242` & `src/trust_store/serde_wire.rs:60–78` — Re-implements `BoundedStrSeed` and `OptionSeed` locally; reuse `crate::error::BoundedStrSeed` and lift `OptionSeed` to `crate::error`.
-- `src/attestation/slsa.rs:34–46` vs `src/ascii.rs:29–35` — `parse_ascii_digits_u32` duplicates `crate::ascii::parse_ascii_u64`.
-- `src/attestation/slsa.rs:110–127` — Stringly-typed `label == "SLSA builder.version"` dispatch 3×; accept `&StrMapLimits` directly.
+- `src/attestation/slsa.rs:30–42` vs `src/ascii.rs:29–35` — `parse_ascii_digits_u32` duplicates `crate::ascii::parse_ascii_u64`.
 - `src/http.rs:72–74` — Trivial 1-line alias `is_valid_http_header_value` over `is_valid_http_field_value`; consolidate.
 - `src/codec/mod.rs:251–254` — `with_encoded_postcard_bounded` always heap-allocates via `encode_postcard_bounded` instead of reusing `StackOrVecBuf` (`173–249`).
 - `src/config_de.rs:248` — `key.map_or(err.clone(), ...)` eagerly clones `err` even when `key` is `Some`; replace with `match key`.
 - `src/fs_confinement.rs:410` — Unconditional `opts.to_cap_options(false)` before `nofollow` branch, plus repeated `to_cap_options(true)` inside `open_leaf_nofollow_in_dir` loop.
-- `src/ledger.rs:341–348` & `src/trust_store/mod.rs:624–626` — Identical duplicate methods `try_append` == `append` and `try_extend_from` == `extend_from`.
+- `src/ledger.rs:347–354` & `src/trust_store/mod.rs:624–626` — Identical duplicate methods `try_append` == `append` and `try_extend_from` == `extend_from`.
 - `benches/merkle_and_wal_perf.rs:31–47` vs `benches/trust_store_lookup.rs:8–24` — Copy-pasted `bench_samples` harness.
 
 #### 5. `cordis-timer` ([`./cordis-timer.md`](./cordis-timer.md))
-- `src/tz/mod.rs:320, 332, 409` — 5-way UTC alias match duplicated across 3 functions; extract `is_utc_alias`.
-- `src/tz/tzif.rs:251–288` — Hand-maintained raw OS/arch `UNIX_O_NOFOLLOW` / `UNIX_ELOOP` integers silently falling back to `0` on unlisted Unix targets; add compile-time warning or minimal Unix gating.
-- `src/calendar/eval.rs:80–86, 99–106, 151–156, 171–178, 211–221, 231–238, 261–268, 275–278, 289–292, 304–307` — 10 repeated `#[cfg(feature = "cron-tz")]` blocks for `seg_cache`; define ZST `type SegCache = ();` when disabled.
+- `src/tz/mod.rs:354, 366, 443` — 5-way UTC alias match duplicated across 3 functions; extract `is_utc_alias`.
+- `src/tz/tzif.rs:252–288` — Hand-maintained raw OS/arch `UNIX_O_NOFOLLOW` / `UNIX_ELOOP` integers silently falling back to `0` on unlisted Unix targets; add compile-time warning or minimal Unix gating.
 - `src/cron/parse.rs:49–60` — 6 redundant match arms in `uniform_recip` computing the exact same expression as the wildcard arm.
-- `src/cron/next.rs:192–220` — Duplicated 4-arm timezone dispatch between `next_utc_secs_after` and `next_utc_secs_after_cached`.
-- `src/service/scheduler/exec/mod.rs:449` & `exec/repeat.rs:16–34, 230–246, 375, 500–518` — Cryptic triple-nested `Option<Option<Option<(Duration, u64)>>>`; replace with a 4-variant `RepeatDisposition` enum.
-- `src/service/scheduler/exec/repeat.rs:370, 440, 464` — Redundant double `Instant::now()` calls on the same line; reuse `now`.
-- `src/service/scheduler/mod.rs:699–727` — Duplicated 25-line lock-order idle-pruning loop in `try_prune_if_idle` vs `prune_if_idle`.
-- `tests/suite/{regressions_and_tzif.rs:354,372,431, exclusion_calendar.rs:837–848,991–1001, timer.rs:2318,2362,2378,2441,3794,4166, lifecycle_events.rs:677}` — Duplicated `FakeWireTz` (3×), Hinnant civil-year math (2×), `clock_now_ms` probe (4×), and `DropFlag` (3×).
+- `src/service/scheduler/exec/mod.rs:453` & `exec/repeat.rs:16–34, 206, 376, 499–515` — Cryptic triple-nested `Option<Option<Option<(Duration, u64)>>>`; replace with a 4-variant `RepeatDisposition` enum.
+- `tests/suite/{regressions_and_tzif.rs:355,373,432, exclusion_calendar.rs:837–848,991–1001, timer.rs:2378,3794,4166, lifecycle_events.rs:677}` — Duplicated `FakeWireTz` (3×), Hinnant civil-year math (2×), `clock_now_ms` probe (1×), and `DropFlag` (3×).
 
 #### 6. `cordis-logger` ([`./cordis-logger.md`](./cordis-logger.md))
 - `src/level.rs:108–110` vs `49–106` — `lookup_prefix_with_default` duplicates prefix walking with subtly different empty-key behavior from `PrefixMap`; reuse `rfind_colon_prefix` or store `PrefixMap` in `ExporterConfig`.
 - `src/service/logger.rs:14–15, 95–106` — `Logger` stores both `Arc<BTreeMap<String, LogValue>>` and `Option<Arc<FlatBindings>>` (2× copies per `child()`); back `bindings()` from `FlatBindings`.
-- `src/message/mod.rs:302, 477` — `span_names` stored inside `Bindings` forces manual `PartialEq` overrides; move `span_names` onto `Message`.
-- `src/sink/native.rs:24–36` vs `src/service/mod.rs:164–181` — Duplicated TLS shard-index allocator; extract `crate::util::thread_shard_index`.
-- `src/service/mod.rs:314–319` vs `src/trace/lifecycle.rs:100–105` — Duplicated RAII TLS boolean re-entrancy guard; unify as `BoolTlsGuard`.
+- `src/message/mod.rs:303, 486` — `span_names` stored inside `Bindings` forces manual `PartialEq` overrides; move `span_names` onto `Message`.
 - `src/format/mod.rs:63–73` — Unchecked dual const generics `<const N, const M>` in `encode_hex_stack` (also duplicates `cordis-integrity` hex helpers); add `const { assert!(M == 2 * N) }` or delegate.
 - `src/format/pretty.rs:45, 59` — Unnecessary `usize` widening of `flags: u8` in `push_escaped_slow`.
-- `tests/suite/{logger.rs, sampling.rs}` — 6,017-line monolithic `logger.rs` with duplicated test exporters, plus duplicated `tick_ms_zero_and_extreme_timestamps*` and `CountingExporter` in `sampling.rs`.
+- `tests/suite/{logger.rs, sampling.rs}` — 5,967-line monolithic `logger.rs` plus overlapping `tick_ms_zero_and_extreme_timestamps*` tests in `sampling.rs` (`101`, `315`).
 
 #### 7. `cordis-fs` ([`./cordis-fs.md`](./cordis-fs.md))
 - `src/local/ops/walk.rs:284–303` vs `313–332` — Duplicated 20-line leaf-matcher filtering across `unix` and `not(unix)` branches; extract `should_keep_file`.
@@ -454,18 +445,16 @@ This section aggregates all concrete Part 3 audit findings from every crate's `r
 - `src/wire/config.rs:90, 116` — Unsound `impl<V: PartialEq> Eq` on `ConfigFieldSchema<V>` and `ConfigSchema<V>` (breaks reflexivity on `f64::NAN`).
 - `src/runtime/store/policy.rs:2–7` — 1-line pass-through wrappers `is_blocked_ip_for_wasi_policy` / `is_blocked_hostname_for_wasi_policy` over `cordis_http::*`.
 - `src/runtime/loader/component.rs:92–102` — `clamp_inject` allocates a throwaway `Context::new()` + dummy fiber to inspect `Inject`.
-- `src/runtime/handle/mod.rs:672` — Unreachable `Some(Ok(Ok(()))) => return Ok(())` arm (already handled at lines `646–655`).
-- `src/runtime/wasi_http/outbound.rs:112–201` — ~80 lines duplicated between `extract_outgoing_headers_direct` and `extract_outgoing_headers_raw`; unify via generic sink closure.
+- `src/runtime/handle/mod.rs:689` — Unreachable `Some(Ok(Ok(()))) => return Ok(())` arm (already handled at lines `662–672`).
 - `src/runtime/wasi_http/body.rs:323–343` — Redundant double-match on `g.transport` in `BoundedWasiOutputStream::write`; destructure `&mut *g` once.
 - `src/bridges/net/server/mod.rs:594, 611` — Unreachable `StreamReadOutcome::Chunk(_)` arm in `request_body_read`.
 - `src/bridges/ssr/mod.rs:417–422` — Identity wrapper `SsrBridge::to_ssr_head_element` (`el.clone()`) and 1-line forwarder `render_head_elements`.
 - `src/bridges/fs/mod.rs:208–230` vs `411–436` — ~25 lines duplicated between `WasmFsScope::new_confined_async` and `sub_scope_async`.
 
 #### 13. `cordis-package-sdk` ([`./cordis-package-sdk.md`](./cordis-package-sdk.md))
-- `README.md:18–19` — Stale/incomplete API surface (lists nonexistent `Router`/`StreamingRouter` under `wasi-http` and omits `wasi_cloud::tracing`).
 - `src/config.rs:250–264` & `322–338` — Duplicated inline-vs-heap collection loop in `ArraySeed::visit_seq` and `ObjectSeed::visit_seq`; extract `SmallBuf::try_fill`.
-- `src/wasi_http/transport.rs:232–234` — Redundant 1-line wrapper `map_error_code` forwarding to `map_wit_error_code`.
-- `src/wasi_http/transport.rs:44–45, 433–441, 459–463` — Dead non-`wasm32` fields `stream_open`/`body_open`, `close_handles()`, and tautological `debug_assert!` in `IncomingBodyStream`.
+- `src/wasi_http/transport.rs:268–270` — Redundant 1-line wrapper `map_error_code` forwarding to `map_wit_error_code`.
+- `src/wasi_http/transport.rs:44–45, 469–477, 495–499` — Dead non-`wasm32` fields `stream_open`/`body_open`, `close_handles()`, and tautological `debug_assert!` in `IncomingBodyStream`.
 
 #### 14. `cordis-cli` ([`./cordis-cli.md`](./cordis-cli.md) & `ref/cordis-cli/*.md`)
 - **Crate root (`ref/cordis-cli.md`)**:

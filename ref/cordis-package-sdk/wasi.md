@@ -1,6 +1,6 @@
 # `cordis-package-sdk` — WASI HTTP & WASI Cloud Wrappers (`src/wasi_http/`, `src/wasi_cloud.rs`)
 
-This document provides the line-by-line reference for the WASI HTTP (`wasi:http@0.2.0`) and WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`, `wasi:otel/tracing`) guest wrappers in `crates/cordis-package-sdk/`.
+This document provides the line-by-line reference for the WASI HTTP (`wasi:http@0.2.0`) and WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`, `wasi:otel/{tracing,metrics,logs}`) guest wrappers in `crates/cordis-package-sdk/`.
 
 Files covered:
 
@@ -90,14 +90,14 @@ Files covered:
 
 ### Redundancy / Bloat Notes in `src/wasi_http/transport.rs`
 
-1. **`src/wasi_http/transport.rs:232-234`**: `fn map_error_code(code: &types::ErrorCode) -> HttpError { map_wit_error_code(code) }` is a redundant one-line forwarding wrapper around `map_wit_error_code` (already imported on `mod.rs:11`).
-2. **`src/wasi_http/transport.rs:44-45, 433-441`**: On native targets, `IncomingBodyStream` tracks `stream_open: bool` and `body_open: bool` which are only mutated in `close_handles()`, where `debug_assert!(!self.stream_open, ...)` is tautologically true immediately after `if self.stream_open { self.stream_open = false; }`. Both fields and `close_handles()`/`Drop` are dead state on native targets.
+1. **`src/wasi_http/transport.rs:268-270`**: `fn map_error_code(code: &types::ErrorCode) -> HttpError { map_wit_error_code(code) }` is a redundant one-line forwarding wrapper around `map_wit_error_code` (already imported on `mod.rs:11`).
+2. **`src/wasi_http/transport.rs:44-45, 469-477, 495-499`**: On native targets, `IncomingBodyStream` tracks `stream_open: bool` and `body_open: bool` which are only mutated in `close_handles()`, where `debug_assert!(!self.stream_open, ...)` is tautologically true immediately after `if self.stream_open { self.stream_open = false; }`. Both fields and `close_handles()`/`Drop` are dead state on native targets.
 
 ---
 
 ## `src/wasi_cloud.rs`
 
-Provides four WASI Cloud submodules with dual `wasm32` (`wasi-cloud` feature) / native stub implementations, sharing `impl_err!`, `impl_wasi_methods!`, and `impl_named_debug!` macros (`src/wasi_cloud.rs:12-35`).
+Provides six WASI Cloud submodules with dual `wasm32` (`wasi-cloud` feature) / native stub implementations, sharing `impl_err!`, `impl_wasi_methods!`, and `impl_named_debug!` macros (`src/wasi_cloud.rs:12-35`).
 
 - **WIT Generation** (`src/wasi_cloud.rs:6-11`): `wit_bindgen::generate!` on `../cordis-package-wasm/wit/wasi-cloud`, world `"wasi-cloud-sdk"`.
 - **`pub mod kv`** (`src/wasi_cloud.rs:36-179`, `wasi:keyvalue/{store,atomics,batch}@0.2.0-draft2`):
@@ -114,3 +114,7 @@ Provides four WASI Cloud submodules with dual `wasm32` (`wasi-cloud` feature) / 
   - `KeyValue` (`new`, `from_json`, `bool`, `i64`, `f64`, optional `typed`), `InstrumentationScope`, `SpanContext` (`is_valid` validates W3C 32-hex `trace_id` and 16-hex `span_id`, rejecting all-zeros), `SpanKind`, `SpanStatus`, `SpanEvent`, `SpanLink`, `SpanData` (builder methods).
   - Host calls: `outer_span_context()`, `on_start(&SpanContext)`, `on_end(&SpanData)`, `child_span(name, span_id)`.
   - **`SpanGuard`** (`src/wasi_cloud.rs:579-646`): RAII guard emitting `on_start` on `start()` and `on_end` once on `end()` or `Drop`, clamping `end_time >= start_time` if wall clock moves backward; `start_child_span` shorthand.
+- **`pub mod metrics`** (`wasi:otel/metrics@0.2.0-rc.2`):
+  - `ResourceMetrics`, `ScopeMetrics`, `Metric`, `MetricData`, `MetricDataPoint`, `HistogramDataPoint`, and `export(&ResourceMetrics)` for exporting OTel metrics to the host `WasmPluginObserver`.
+- **`pub mod logs`** (`wasi:otel/logs@0.2.0-rc.2`):
+  - `OtelLogRecord` and `on_emit(&OtelLogRecord)` for emitting structured OTel log records to the host `WasmPluginObserver`.

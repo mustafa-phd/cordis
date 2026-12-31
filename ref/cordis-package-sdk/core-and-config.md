@@ -24,7 +24,7 @@ Files covered:
   - `ssr = ["cordis-package-wasm/ssr"]` — re-exports `wire::services::ssr`.
   - `json = ["dep:serde_json"]` — enables `wasi_http::Json<T>` and JSON helpers on `Request`/`Response`.
   - `wasi-http = ["dep:wit-bindgen"]` — enables `wasm32` `wasi:http@0.2.0` WIT bindings and handler export macros.
-  - `wasi-cloud = ["dep:wit-bindgen"]` — enables `wasm32` `wasi:config`, `wasi:keyvalue`, `wasi:logging`, and `wasi:otel/tracing` WIT bindings.
+  - `wasi-cloud = ["dep:wit-bindgen"]` — enables `wasm32` `wasi:config`, `wasi:keyvalue`, `wasi:logging`, and `wasi:otel/{tracing,metrics,logs}` WIT bindings.
 - **Dependencies** (`Cargo.toml:19-30`):
   - `cordis-integrity` (`default-features = false`) — `HeapTable`, `fxhash`, `config_de`, bounded `postcard` codec.
   - `cordis-package-wasm` (`default-features = false`) — shared wire types (`wire::codec`, `wire::config`, `wire::fs`, `wire::services`).
@@ -40,8 +40,7 @@ Files covered:
 
 ## `README.md`
 
-- High-level overview of `cordis-package-sdk`, showing a `cordis:plugin@1.0.0` `plugin!` macro example, a `wasi:http/proxy@0.2.0` `http_handler!` example, and a feature flag table.
-- **Documentation drift / discrepancy**: `README.md:18` claims the `wasi-http` feature provides `Router` and `StreamingRouter` (`Request, Response, Router, StreamingRouter, HttpError, Json, outbound::send`), neither of which exists in `src/wasi_http/`. Meanwhile `wasi-cloud` (`README.md:19`) omits `wasi_cloud::tracing` (`src/wasi_cloud.rs:252-647`).
+- High-level overview of `cordis-package-sdk`, documenting plugin authoring (`CordisPlugin`, `export_plugin!`, `plugin!`), `prelude`, config schemas, typed `rpc::*` bridges, `wasi_http` inbound/outbound/streaming/fan-in wrappers, `wasi_cloud::{kv,config,logging,tracing,metrics,logs}`, feature gates, and verification commands.
 
 ---
 

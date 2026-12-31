@@ -113,8 +113,8 @@ This module is feature-gated behind `#[cfg(feature = "cron-tz")]` in `src/lib.rs
 
 ## 4. Exaggerated / Redundant Code Findings (`src/tz/`)
 
-1. **Duplicated UTC alias list (`src/tz/mod.rs:320`, `src/tz/mod.rs:332`, `src/tz/mod.rs:409`)**:
+1. **Duplicated UTC alias list (`src/tz/mod.rs:354`, `src/tz/mod.rs:366`, `src/tz/mod.rs:443`)**:
    - The exact pattern `matches!(..., "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Z")` (or case-insensitive equivalent) appears three times across `CronTimeZone::resolve_iana`, `CronTimeZone::parse`, and `lookup_iana_zone`.
    - **Recommendation**: Extract a single `fn is_utc_alias(s: &str) -> bool` helper and call it from all three sites.
-2. **Hand-maintained raw OS constants (`src/tz/tzif.rs:251-288`)**:
+2. **Hand-maintained raw OS constants (`src/tz/tzif.rs:252-288`)**:
    - `UNIX_O_NOFOLLOW` and `UNIX_ELOOP` enumerate raw numeric values across Linux architectures (`mips`, `sparc`, `arm`/`aarch64`/`powerpc`, `x86_64`), macOS/BSD, Solaris/Illumos, and AIX. While intentional to keep `cordis-timer` free of a `libc` dependency, any unsupported Unix target silently falls back to `None` (disabling `O_NOFOLLOW`). Worth keeping in mind if `libc` is ever added or if new Unix targets are supported.

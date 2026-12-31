@@ -40,10 +40,10 @@ DsseEnvelope (dsse.rs)
 
 ## Part 2 — Dependencies, Functions, Constants, Interconnections & Line-by-Line Rationale
 
-### 2.1 `src/attestation/mod.rs` (lines 1–421)
-- **`impl_dual_format_serialize!` macro** (`24-64`):
+### 2.1 `src/attestation/mod.rs` (lines 1–474)
+- **`impl_dual_format_serialize!` macro**:
   - Solves a classic Serde dual-format pitfall: JSON (`is_human_readable() == true`) omits `None` / empty `Vec` / empty `BTreeMap` fields to match official in-toto/SLSA JSON schemas, whereas Postcard (`is_human_readable() == false`) is positional and MUST serialize every field unconditionally.
-- **Local Serde seeds** (`66-140`): `BoundedStrSeed` and `OptionSeed` (see Part 3 Finding 1).
+- **Bounded Serde seeds**: Reuses `crate::error` bounded seeds alongside `BoundedUniqueMapSeed` for strict duplicate-key and size-cap enforcement during deserialization.
 - **Single-pass strict standard Base64 validator** (`142-212`):
   - `validate_standard_base64(input, max_decoded_bytes, kind)`: Validates length multiple of 4, alphabet (`A-Za-z0-9+/`), canonical trailing `=` padding, non-zero trailing pad bits (rejects malleable base64), and decoded byte limit — without allocating a decoded `Vec<u8>`.
 - **Shared string/map validators** (`214-274`): `StrMapLimits`, `validate_str_bound`, `validate_str_map` (enforces entry count, non-empty keys, key byte limit, value byte limit).
@@ -68,7 +68,7 @@ DsseEnvelope (dsse.rs)
   - `verify_blake3(artifact_bytes)`: Constant-time BLAKE3 comparison returning `DigestMismatch` on mismatch.
 - **`InTotoStatement<P>` & `InTotoPredicate`**: Validates `_type`, non-empty unique subject names, bounded counts, and `verify_subject_blake3(name: Option<&str>, bytes)` (requires explicit name when statement has multiple subjects).
 
-### 2.4 `src/attestation/slsa.rs` (lines 1–437)
+### 2.4 `src/attestation/slsa.rs` (lines 1–393)
 - **Constants**: `SLSA_PROVENANCE_V1_PREDICATE_TYPE = "https://slsa.dev/provenance/v1"`, `MAX_SLSA_PARAMETER_ENTRIES = 64`, `MAX_SLSA_PARAMETER_KEY_BYTES = 128`, `MAX_SLSA_PARAMETERS_BYTES = 64 KiB`.
 - **RFC 3339 parser (`validate_rfc3339_timestamp`)** (`48-108`): Validates `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)` including leap-year day counts via calendar logic and offset bounds (`-23:59..=+23:59`).
 - **Types**: `SlsaProvenanceV1`, `SlsaBuildDefinition`, `SlsaRunDetails`, `SlsaBuilder`, `SlsaBuildMetadata`.
@@ -94,15 +94,6 @@ DsseEnvelope (dsse.rs)
 
 ## Part 3 — Exaggerated / Redundant Code Findings
 
-1. **Duplicated `BoundedStrSeed` and `OptionSeed` in `src/attestation/mod.rs:66-140`**:
-   - `src/error.rs:204-242` already defines `BoundedStrSeed`, and `src/trust_store/serde_wire.rs:60-78` already defines `OptionSeed`.
-   - `src/attestation/mod.rs` re-implements both locally (~75 lines of boilerplate).
-   - **Recommendation**: Reuse `crate::error::BoundedStrSeed` and promote `OptionSeed` to `crate::error` so all three modules share one implementation.
-
-2. **Duplicated ASCII digit parser in `src/attestation/slsa.rs:34-46`**:
+1. **Duplicated ASCII digit parser in `src/attestation/slsa.rs:30-42`**:
    - `parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32>` duplicates `crate::ascii::parse_ascii_u64` (`src/ascii.rs:29-35`).
    - **Recommendation**: Replace with `crate::ascii::parse_ascii_u64(bytes).and_then(|v| u32::try_from(v).ok())` (or keep a 1-line wrapper).
-
-3. **Stringly-typed branching in `validate_version_map` (`src/attestation/slsa.rs:110-127`)**:
-   - `validate_version_map` takes `label: &'static str` and branches `if label == "SLSA builder.version"` three separate times to pick limits, even though `StrMapLimits` constants (`BUILDER_VERSION_LIMITS`, `VSA_VERIFIER_VERSION_LIMITS`) are already defined in the crate.
-   - **Recommendation**: Accept `limits: &StrMapLimits` directly and delegate to `validate_str_map`, removing all string-equality branches.

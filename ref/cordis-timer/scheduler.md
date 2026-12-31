@@ -135,7 +135,7 @@ To guarantee deadlock freedom across the entire scheduler:
 
 ## 4. Exaggerated / Redundant Code Findings (`src/service/scheduler/`)
 
-1. **Triple-nested `Option` for `RepeatDisposition` (`src/service/scheduler/exec/mod.rs:449`, `exec/repeat.rs:16-34, 230-246, 375, 500-518`)**:
+1. **Triple-nested `Option` for `RepeatDisposition` (`src/service/scheduler/exec/mod.rs:453`, `exec/repeat.rs:16-34, 206, 376, 499-515`)**:
    - `type RepeatDisposition = Option<Option<(Duration, u64)>>;` is further wrapped in `Option<RepeatDisposition>` (`Option<Option<Option<(Duration, u64)>>>`) across 4 functions, producing opaque matches like `Some(Some(None))`, `Some(None)`, `None`, and `Some(Some(Some((delay, streak))))`.
    - **Recommendation**: Replace with an explicit 4-variant enum:
      ```rust
@@ -146,9 +146,3 @@ To guarantee deadlock freedom across the entire scheduler:
        Backoff { delay: Duration, streak: u64 },
      }
      ```
-2. **Double `Instant::now()` call on the same line (`src/service/scheduler/exec/repeat.rs:370, 440, 464`)**:
-   - Three sites write `let (now, now_ms) = (Instant::now(), guard.sched.clock.now_ms_at(Instant::now()));` (or `(Instant::now(), ..., Instant::now())`), invoking the OS clock syscall twice instead of passing `now` to `now_ms_at(now)`.
-   - **Recommendation**: Compute `let now = Instant::now(); let now_ms = guard.sched.clock.now_ms_at(now);`.
-3. **Duplicated idle-prune logic (`src/service/scheduler/mod.rs:699-727`)**:
-   - `try_prune_if_idle` and `prune_if_idle` duplicate the exact same lock-order acquisition (`by_name` → `fiber_meta` → `shards[0..32]`), busy/detached/live checks, and `finish_detach` call, differing only in `try_lock` + `expected_gen` vs blocking `lock`.
-   - **Recommendation**: Unify into a single helper parameterized by `expected_gen: Option<u64>` (using `try_lock` when `Some` and `lock` when `None`), saving ~20 lines and guaranteeing both paths keep identical lock order and invariants.

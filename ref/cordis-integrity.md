@@ -48,16 +48,16 @@ crates/cordis-integrity/
 │   ├── mldsa65_verify.rs              (358 lines) [pqc] Pure safe Rust FIPS 204 ML-DSA-65 verifier (Keccak LC + Montgomery NTT)
 │   ├── checkpoint.rs                  (585 lines) [ledger+pqc] LedgerCheckpoint, VerifyPolicy, C2SP signed notes, witness cosignatures
 │   ├── witness.rs                     (317 lines) [c2sp] C2SP tlog-witness protocol, MemoryWitnessStore, PosixWitnessStore, TlogWitness
-│   ├── ledger.rs                      (478 lines) [ledger] IntegrityLedger, hash-chained LedgerEntry, bounded eviction, Merkle proofs
+│   ├── ledger.rs                      (483 lines) [ledger] IntegrityLedger, hash-chained LedgerEntry, bounded eviction, Merkle proofs
 │   ├── trust_store/
 │   │   ├── mod.rs                     (714 lines) [pqc] KeyRoles, TrustStore (sorted + open-addressing index), permanent revocations
 │   │   ├── serde_wire.rs              (126 lines) [pqc] Canonical Postcard/JSON codec + OptionSeed for TrustStore
 │   │   └── update.rs                  (273 lines) [pqc] TrustStoreUpdate, RootCounterSignature, monotonic sequential/chain rotation
 │   ├── attestation/
-│   │   ├── mod.rs                     (421 lines) [attestation] Dual-format serialize macro, ledger anchoring, strict base64 & bounded seeds
+│   │   ├── mod.rs                     (474 lines) [attestation] Dual-format serialize macro, ledger anchoring, strict base64 & bounded seeds
 │   │   ├── dsse.rs                    (228 lines) [attestation] DsseEnvelope, PAE, ML-DSA-65 signing/verification
 │   │   ├── in_toto.rs                 (263 lines) [attestation] InTotoStatement<P>, ResourceDescriptor, digest/subject validation
-│   │   ├── slsa.rs                    (437 lines) [attestation] SlsaProvenanceV1, SlsaProvenancePolicy, RFC 3339 validator
+│   │   ├── slsa.rs                    (393 lines) [attestation] SlsaProvenanceV1, SlsaProvenancePolicy, RFC 3339 validator
 │   │   ├── value.rs                   (656 lines) [attestation] AttestationValue lossless dual JSON/Postcard tree with JSON byte budget
 │   │   └── vsa.rs                     (327 lines) [attestation] SlsaVerificationSummaryV1, SlsaVsaPolicy, verify_slsa_vsa_v1_at
 │   └── tile/
@@ -139,13 +139,11 @@ Detailed line-by-line analysis for each finding appears in the corresponding sub
 
 | # | Location | Category | Summary & Simplification |
 | :--- | :--- | :--- | :--- |
-| 1 | `src/attestation/mod.rs:66-140` vs `src/error.rs:204-242` & `src/trust_store/serde_wire.rs:60-78` | Duplicated Serde seeds | `attestation/mod.rs` re-implements `BoundedStrSeed` and `OptionSeed` locally instead of reusing `crate::error::BoundedStrSeed` and lifting `OptionSeed` to `crate::error`. |
-| 2 | `src/attestation/slsa.rs:34-46` vs `src/ascii.rs:29-35` | Duplicated parser | `parse_ascii_digits_u32` re-implements ASCII digit parsing already provided by `crate::ascii::parse_ascii_u64` (+ `u32::try_from`). |
-| 3 | `src/attestation/slsa.rs:110-127` | Stringly-typed dispatch | `validate_version_map` compares `label == "SLSA builder.version"` 3 times instead of taking `&StrMapLimits` (which is already defined as `BUILDER_VERSION_LIMITS` / `VSA_VERIFIER_VERSION_LIMITS`). |
-| 4 | `src/http.rs:72-74` | Trivial 1-line alias | `is_valid_http_header_value` is an exact 1-line wrapper over `is_valid_http_field_value`; keep one canonical name or deprecate the alias. |
-| 5 | `src/codec/mod.rs:251-254` | Unnecessary heap alloc | `with_encoded_postcard_bounded` calls `encode_postcard_bounded` (always heap-allocates `Vec<u8>`) instead of using `StackOrVecBuf` / `StackOrVecFlavor` defined right above it (`173-249`). |
-| 6 | `src/config_de.rs:248` | Unconditional `.clone()` | `key.map_or(err.clone(), |k| prefix_field_error(&k, err))` evaluates `err.clone()` eagerly even when `key` is `Some`. Use `match key { Some(k) => prefix_field_error(&k, err), None => err }` (zero clones). |
-| 7 | `src/fs_confinement.rs:410` | Wasted options build | `let cap_o = opts.to_cap_options(false);` is constructed unconditionally before branching on `nofollow`, and the `nofollow` path rebuilds `opts.to_cap_options(true)` on every loop iteration inside `open_leaf_nofollow_in_dir`. |
-| 8 | `src/ledger.rs:341-348` & `src/trust_store/mod.rs:624-626` | Identical duplicate methods | `IntegrityLedger::try_append` == `append` and `TrustStore::try_extend_from` == `extend_from` have identical `Result` signatures; deprecate or consolidate. |
-| 9 | `benches/merkle_and_wal_perf.rs:31-47` vs `benches/trust_store_lookup.rs:8-24` | Duplicated bench harness | `bench_samples` is copy-pasted across both benchmarks (differing only in `us` vs `ns` scaling). |
-| 10 | Cross-crate (`cordis-logger` vs `cordis-integrity`) | Cross-crate duplication | `cordis-logger` already depends on `cordis-integrity` yet re-implements `civil_from_days`, `HEX_LOWER`, and W3C `traceparent` parsing/formatting. |
+| 1 | `src/attestation/slsa.rs:30-42` vs `src/ascii.rs:29-35` | Duplicated parser | `parse_ascii_digits_u32` re-implements ASCII digit parsing already provided by `crate::ascii::parse_ascii_u64` (+ `u32::try_from`). |
+| 2 | `src/http.rs:72-74` | Trivial 1-line alias | `is_valid_http_header_value` is an exact 1-line wrapper over `is_valid_http_field_value`; keep one canonical name or deprecate the alias. |
+| 3 | `src/codec/mod.rs:251-254` | Unnecessary heap alloc | `with_encoded_postcard_bounded` calls `encode_postcard_bounded` (always heap-allocates `Vec<u8>`) instead of using `StackOrVecBuf` / `StackOrVecFlavor` defined right above it (`173-249`). |
+| 4 | `src/config_de.rs:248` | Unconditional `.clone()` | `key.map_or(err.clone(), |k| prefix_field_error(&k, err))` evaluates `err.clone()` eagerly even when `key` is `Some`. Use `match key { Some(k) => prefix_field_error(&k, err), None => err }` (zero clones). |
+| 5 | `src/fs_confinement.rs:410` | Wasted options build | `let cap_o = opts.to_cap_options(false);` is constructed unconditionally before branching on `nofollow`, and the `nofollow` path rebuilds `opts.to_cap_options(true)` on every loop iteration inside `open_leaf_nofollow_in_dir`. |
+| 6 | `src/ledger.rs:347-354` & `src/trust_store/mod.rs:624-626` | Identical duplicate methods | `IntegrityLedger::try_append` == `append` and `TrustStore::try_extend_from` == `extend_from` have identical `Result` signatures; deprecate or consolidate. |
+| 7 | `benches/merkle_and_wal_perf.rs:31-47` vs `benches/trust_store_lookup.rs:8-24` | Duplicated bench harness | `bench_samples` is copy-pasted across both benchmarks (differing only in `us` vs `ns` scaling). |
+| 8 | Cross-crate (`cordis-logger` vs `cordis-integrity`) | Cross-crate duplication | `cordis-logger` already depends on `cordis-integrity` yet re-implements `civil_from_days`, `HEX_LOWER`, and W3C `traceparent` parsing/formatting. |

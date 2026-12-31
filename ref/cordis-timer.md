@@ -144,40 +144,24 @@ crates/cordis-timer/
 
 All findings below are verified against exact file paths and line ranges in `crates/cordis-timer/`:
 
-1. **Duplicated UTC alias match across 3 functions** — `crates/cordis-timer/src/tz/mod.rs:320`, `:332`, `:409`:
+1. **Duplicated UTC alias match across 3 functions** — `crates/cordis-timer/src/tz/mod.rs:354`, `:366`, `:443`:
    - The 5-way match `"UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Z"` is copy-pasted in `resolve_iana`, `CronTimeZone::parse`, and `lookup_iana_zone`.
    - **Recommendation**: Extract `const fn is_utc_alias(s: &str) -> bool` (or `fn is_utc_alias(s: &str) -> bool`) and call it from all three sites.
 
-2. **Hand-maintained raw OS/arch `O_NOFOLLOW` / `ELOOP` constants** — `crates/cordis-timer/src/tz/tzif.rs:251-288`:
+2. **Hand-maintained raw OS/arch `O_NOFOLLOW` / `ELOOP` constants** — `crates/cordis-timer/src/tz/tzif.rs:252-288`:
    - Hardcodes platform-specific `UNIX_O_NOFOLLOW` and `UNIX_ELOOP` integers across Linux/macOS/BSD architectures to avoid a `libc` dependency, falling back to `0` (silently disabling `O_NOFOLLOW`) on unlisted Unix targets.
    - **Recommendation**: Either document the fallback as an explicit compile-time warning on unknown Unix targets, or gate a minimal `libc` dependency on Unix if full portability is required.
 
-3. **Repeated `#[cfg(feature = "cron-tz")]` branching for `seg_cache`** — `crates/cordis-timer/src/calendar/eval.rs:80-86, 99-106, 151-156, 171-178, 211-221, 231-238, 261-268, 275-278, 289-292, 304-307`:
-   - Ten separate `#[cfg(feature = "cron-tz")]` / `#[cfg(not(feature = "cron-tz"))]` blocks guard the `seg_cache` parameter and local variable throughout calendar evaluation.
-   - **Recommendation**: Define a private zero-sized `type SegCache = ();` (with `const fn new() -> Self`) under `#[cfg(not(feature = "cron-tz"))]` so every call site compiles unconditionally with zero runtime cost.
+3. **Redundant match arms in `uniform_recip`** — `crates/cordis-timer/src/cron/parse.rs:49-60`:
+   - Six explicit arms (`60`, `300`, `600`, `900`, `1_800`, `3_600`) compute the exact same expression `(u64::MAX / p as u64).wrapping_add(1)` as the wildcard `p =>` arm immediately below them.
+   - **Recommendation**: Collapse the entire `match` to the single formula `(u64::MAX / p as u64).wrapping_add(1)` (the compiler already constant-folds known divisors).
 
-4. **Redundant match arms in `uniform_recip`** — `crates/cordis-timer/src/cron/parse.rs:49-60`:
-   - Six explicit arms (`60`, `300`, `600`, `900`, `1_800`, `3_600`) compute the exact same expression `((1u128 << 64) + (p as u128) - 1) / (p as u128)` as the wildcard `p =>` arm immediately below them.
-   - **Recommendation**: Collapse the entire `match` to the single formula `(u128::from(p) + (1u128 << 64) - 1) / u128::from(p)` (the compiler already constant-folds known divisors).
-
-5. **Duplicated 4-arm timezone dispatch** — `crates/cordis-timer/src/cron/next.rs:192-220`:
-   - `next_utc_secs_after` and `next_utc_secs_after_cached` repeat the identical 4-variant `match &self.timezone` (`Utc`, `FixedOffset`, `Dst`, `Iana`).
-   - **Recommendation**: Have `next_utc_secs_after` delegate directly to `next_utc_secs_after_cached(after, &mut DstSegmentCache::default())` (or share a single `#[inline]` helper taking `Option<&mut DstSegmentCache>`).
-
-6. **Triple-nested `Option<Option<Option<(Duration, u64)>>>`** — `crates/cordis-timer/src/service/scheduler/exec/mod.rs:449` and `exec/repeat.rs:16-34, 230-246, 375, 500-518`:
+4. **Triple-nested `Option<Option<Option<(Duration, u64)>>>`** — `crates/cordis-timer/src/service/scheduler/exec/mod.rs:453` and `exec/repeat.rs:16-34, 206, 376, 499-515`:
    - Encodes a 4-state repeat disposition (`Cancelled` / `Stop` / `Continue` / `Backoff(delay, streak)`) as three nested `Option`s, making call sites and pattern matches cryptic.
    - **Recommendation**: Replace with a 4-variant `enum RepeatDisposition { Cancelled, Stop, Continue, Backoff { delay: Duration, streak: u64 } }`.
 
-7. **Redundant double `Instant::now()` calls on the same line** — `crates/cordis-timer/src/service/scheduler/exec/repeat.rs:370, 440, 464`:
-   - Calls `Instant::now()` twice in a single statement (`let now = Instant::now(); ... clock.now_ms_at(Instant::now())`) instead of passing the already-captured `now`.
-   - **Recommendation**: Reuse `now` in `clock.now_ms_at(now)` for both consistency and eliminating a redundant clock syscall.
-
-8. **Duplicated lock-order idle-pruning loop** — `crates/cordis-timer/src/service/scheduler/mod.rs:699-727`:
-   - `try_prune_if_idle` and `prune_if_idle` duplicate the exact same 25-line shard lock acquisition and idle verification sequence, differing only in `try_lock` vs `lock`.
-   - **Recommendation**: Factor the shared idle-check and detach logic into a single helper parameterized by a lock-acquisition closure (or boolean `blocking: bool`).
-
-9. **Test-suite helper duplication** (detailed in `ref/cordis-timer/tests.md` §3):
-   - `FakeWireTz` defined 3 times in `tests/suite/regressions_and_tzif.rs:354,372,431`.
+5. **Test-suite helper duplication** (detailed in `ref/cordis-timer/tests.md` §3):
+   - `FakeWireTz` defined 3 times in `tests/suite/regressions_and_tzif.rs:355,373,432`.
    - Howard Hinnant civil-year derivation duplicated in `tests/suite/exclusion_calendar.rs:837-848,991-1001`.
-   - `clock_now_ms` probe inlined in `tests/suite/timer.rs:2318,2362,2441` and `lifecycle_events.rs:677` despite `common::clock_now_ms` existing.
+   - `clock_now_ms` probe inlined in `tests/suite/lifecycle_events.rs:677` despite `common::clock_now_ms` existing.
    - `DropFlag` defined 3 times in `tests/suite/timer.rs:2378,3794,4166`.

@@ -135,6 +135,6 @@ src/
 
 ## Part 3 — Exaggerated / Redundant Code Findings
 
-1. **Identical alias `IntegrityLedger::try_append` (`src/ledger.rs:341-348`)**:
-   - `append` and `try_append` both return `Result<&LedgerEntry, IntegrityError>` and have identical bodies (`try_append` literally just calls `self.append(kind, payload_hash)`).
+1. **Identical alias `IntegrityLedger::try_append` (`src/ledger.rs:347-354`)**:
+   - `append` and `try_append` both return `Result<&LedgerEntry, IntegrityError>` and have identical bodies (`append` literally just calls `self.try_append(kind, payload_hash)`).
    - **Recommendation**: Keep `append` and deprecate/remove `try_append` to avoid API surface duplication.
