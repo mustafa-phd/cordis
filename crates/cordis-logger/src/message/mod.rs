@@ -41,12 +41,12 @@ impl LogValue {
     map.insert("message".to_owned(), Self::String(err.to_string()));
     let mut cur = err.source();
     if cur.is_some() {
-      let mut visited = vec![std::ptr::from_ref(err).cast::<()>()];
+      let mut visited: Vec<*const dyn std::error::Error> = vec![std::ptr::from_ref(err)];
       let mut causes = Vec::new();
       let mut truncated = false;
       while let Some(source) = cur {
-        let ptr = std::ptr::from_ref(source).cast::<()>();
-        if visited.contains(&ptr) || causes.len() >= MAX_LOG_ARRAY_LEN {
+        let ptr: *const dyn std::error::Error = std::ptr::from_ref(source);
+        if visited.iter().any(|&prev| std::ptr::eq(prev, ptr)) || causes.len() >= MAX_LOG_ARRAY_LEN {
           truncated = true;
           break;
         }
