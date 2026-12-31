@@ -35,6 +35,7 @@ const fn map_timer_kind(kind: TimerKind) -> WireTimerKind {
     TimerKind::After | TimerKind::At => WireTimerKind::After,
     TimerKind::Every | TimerKind::FixedDelay => WireTimerKind::Every,
     TimerKind::Cron => WireTimerKind::Cron,
+    TimerKind::Custom => WireTimerKind::Custom,
   }
 }
 fn check_timer_quota(state: &TimerBridgeState, caller: &WasmRpcCallerContext) -> Result<(), String> {

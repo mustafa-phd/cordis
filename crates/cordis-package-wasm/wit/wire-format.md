@@ -186,7 +186,7 @@ Fiber-scoped timeouts, intervals, cron schedules, and plugin-scoped named timers
 Supporting enums and structs:
 
 - `ConflictPolicy` (enum): `0 = Reject`, `1 = Replace`
-- `WireTimerKind` (enum): `0 = After`, `1 = Every`, `2 = Cron`
+- `WireTimerKind` (enum): `0 = After`, `1 = Every`, `2 = Cron`, `3 = Custom`
 - `NamedTimerKind` (enum):
   - `0 = Timeout { delay_ms: u64 }`
   - `1 = Interval { delay_ms: u64 }`
