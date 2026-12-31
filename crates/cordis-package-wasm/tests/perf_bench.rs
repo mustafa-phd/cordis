@@ -1022,3 +1022,60 @@ async fn bench_http_header_boundary_paths() {
     black_box(req);
   });
 }
+
+#[cfg(feature = "wasi-cloud")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "performance benchmark harness; run with --release -- --ignored --nocapture"]
+async fn bench_wasi_blobstore_paths() {
+  use cordis_package_wasm::{BlobBackend, BlobObjectId, BlobStore, FsBlobBackend};
+
+  println!("=== cordis-package-wasm WASI Blobstore --release benchmarks (median ns/op) ===");
+
+  // 1. FsBlobBackend O(1) move_object on 1 MiB file across containers
+  let move_dir = common::TempDir::new("bench-blob-move");
+  let fs_move = FsBlobBackend::open(move_dir.path()).expect("open fs move");
+  fs_move.create_container("a").expect("create a");
+  fs_move.create_container("b").expect("create b");
+  {
+    let mut w = fs_move.begin_write("a", "blob.bin").expect("begin write");
+    w.write_chunk(&vec![0x5Au8; 1024 * 1024]).expect("write 1m");
+    w.finish().expect("finish 1m");
+  }
+  let id_a = BlobObjectId { container: "a".into(), object: "blob.bin".into() };
+  let id_b = BlobObjectId { container: "b".into(), object: "blob.bin".into() };
+  bench_sync("blob_fs_move_object_1m_roundtrip", 1_000, || {
+    fs_move.move_object(&id_a, &id_b).expect("move a->b");
+    fs_move.move_object(&id_b, &id_a).expect("move b->a");
+  });
+
+  // 2. FsBlobReadStream 256 KiB streaming read with scratch buffer reuse
+  let read_dir = common::TempDir::new("bench-blob-read");
+  let fs_read = FsBlobBackend::open(read_dir.path()).expect("open fs read");
+  fs_read.create_container("r").expect("create r");
+  {
+    let mut w = fs_read.begin_write("r", "payload.bin").expect("begin write");
+    w.write_chunk(&vec![0xA5u8; 256 * 1024]).expect("write 256k");
+    w.finish().expect("finish 256k");
+  }
+  bench_sync("blob_fs_stream_read_256k", 1_000, || {
+    let mut stream = fs_read.open_read("r", "payload.bin", 0, u64::MAX).expect("open read");
+    let mut total = 0usize;
+    while let Some(chunk) = stream.read_chunk(64 * 1024).expect("read chunk") {
+      total += chunk.len();
+    }
+    black_box(total);
+  });
+
+  // 3. MemoryBlobBackend inline control-plane lookup
+  let mem_store = BlobStore::new();
+  mem_store.create_container("m").expect("create m");
+  {
+    let mut w = mem_store.begin_write("m", "k").expect("begin write");
+    w.write_chunk(b"hello").expect("write");
+    w.finish().expect("finish");
+  }
+  bench_sync("blob_mem_has_object_inline", 100_000, || {
+    let exists = mem_store.has_object("m", "k").expect("has_object");
+    black_box(exists);
+  });
+}

@@ -8,8 +8,8 @@ pub(crate) use blob::BLOB_STREAM_CHUNK_BYTES;
 #[cfg(feature = "wasi-cloud")]
 pub use blob::{
   BlobBackend, BlobContainerMetadata, BlobObjectId, BlobObjectMetadata, BlobQuotaConfig, BlobReadStream, BlobStore, BlobWriteStream, DEFAULT_MAX_BLOB_CONTAINER_BYTES, DEFAULT_MAX_BLOB_CONTAINERS,
-  DEFAULT_MAX_BLOB_NAME_BYTES, DEFAULT_MAX_BLOB_OBJECT_BYTES, DEFAULT_MAX_BLOB_OBJECTS_PER_CONTAINER, DEFAULT_MAX_BLOB_TOTAL_BYTES, DEFAULT_MAX_BLOB_TOTAL_OBJECTS, FsBlobBackend, MemoryBlobBackend,
-  validate_blob_name,
+  DEFAULT_MAX_BLOB_IN_FLIGHT_STREAMS, DEFAULT_MAX_BLOB_NAME_BYTES, DEFAULT_MAX_BLOB_OBJECT_BYTES, DEFAULT_MAX_BLOB_OBJECTS_PER_CONTAINER, DEFAULT_MAX_BLOB_TOTAL_BYTES, DEFAULT_MAX_BLOB_TOTAL_OBJECTS,
+  FsBlobBackend, MemoryBlobBackend, validate_blob_name,
 };
 #[cfg(not(feature = "bridges"))]
 pub(crate) use kv::DEFAULT_MAX_BATCH_ITEMS;
