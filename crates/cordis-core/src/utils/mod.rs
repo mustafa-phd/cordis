@@ -81,6 +81,17 @@ pub(crate) enum PollStep<T> {
 pub(crate) async fn catch_future_panic<T>(ctx: &str, fut: impl Future<Output = Result<T, CoreError>>) -> Result<T, CoreError> {
   AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx)))
 }
+pub(crate) async fn wait_notify_until(notify: &tokio::sync::Notify, mut pred: impl FnMut() -> bool) {
+  loop {
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if pred() {
+      return;
+    }
+    notified.await;
+  }
+}
 #[cold]
 #[inline(never)]
 fn box_err_str(e: &CoreError) -> Box<str> {

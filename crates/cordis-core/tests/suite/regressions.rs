@@ -1238,3 +1238,241 @@ fn mono_50_listener_sync_dispatch_zst_and_stateful_ordering_dispose_and_panic() 
     assert!(agg.errors.iter().any(|e| e.contains("stateful-boom-40")));
   }
 }
+
+#[test]
+fn wave2_scoped_repr_is_16_bytes() {
+  assert_eq!(std::mem::size_of::<cordis_core::Scoped<()>>(), 16);
+  assert_eq!(std::mem::size_of::<cordis_core::Scoped<u64>>(), 16);
+}
+
+#[tokio::test]
+async fn wave2_derived_root_combined_lease_and_clean_disposal() {
+  struct DerivedSvc(u64);
+  impl Service for DerivedSvc {
+    const NAME: &'static str = "wave2/derived-svc";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let _prov = root.provide::<DerivedSvc>(Arc::new(DerivedSvc(77))).unwrap();
+  let token = Arc::new(123u64);
+  let weak_tok = Arc::downgrade(&token);
+
+  let derived = root.with_child_scope();
+  let _effect = derived
+    .effect(
+      move || {
+        Ok(EffectOutput::sync(move || {
+          let _keep = &token;
+          Ok(())
+        }))
+      },
+      None,
+    )
+    .unwrap();
+
+  for _ in 0..8 {
+    let s = derived.service::<DerivedSvc>().unwrap();
+    assert_eq!(s.0, 77);
+  }
+
+  derived.fiber().dispose().await.unwrap();
+  drop(derived);
+  assert_eq!(weak_tok.strong_count(), 0, "derived-root fiber must not be pinned by TypedEntry::child_combined after disposal");
+}
+
+#[test]
+fn wave2_svc_tls_way1_collision_promotion_across_isolated_realms() {
+  struct IsoSvc(usize);
+  impl Service for IsoSvc {
+    const NAME: &'static str = "wave2/iso-svc";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let _root_p = root.provide::<IsoSvc>(Arc::new(IsoSvc(0))).unwrap();
+  // Create 32 isolated realms (> 16 TLS sets) to guarantee way-1 collisions and promotion.
+  let mut ctxs = Vec::with_capacity(32);
+  let mut _provs = Vec::with_capacity(32);
+  for i in 1..=32 {
+    let iso = root.isolate_named(IsoSvc::NAME, None);
+    _provs.push(iso.provide::<IsoSvc>(Arc::new(IsoSvc(i))).unwrap());
+    ctxs.push(iso);
+  }
+
+  for round in 0..4 {
+    for (idx, ctx) in ctxs.iter().enumerate() {
+      let expected = idx + 1;
+      for _ in 0..3 {
+        let s = ctx.service::<IsoSvc>().unwrap();
+        assert_eq!(s.0, expected, "round {round} realm {expected} leaked cross-realm service");
+      }
+    }
+    assert_eq!(root.service::<IsoSvc>().unwrap().0, 0);
+  }
+}
+
+#[tokio::test]
+async fn wave2_mixed_lifo_disposable_slots_scoped_children_and_concurrent_replace_dispose() {
+  // 1. Mixed LIFO disposal of DisposableSlot::Child and DisposableSlot::Entry
+  let root = Context::new();
+  let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let parent = root
+    .use_component(Component::new({
+      let order = Arc::clone(&order);
+      move |ctx| {
+        let o1 = Arc::clone(&order);
+        let _e1 = ctx.effect(
+          move || {
+            let o = Arc::clone(&o1);
+            Ok(EffectOutput::sync(move || {
+              o.lock().unwrap().push("entry-1");
+              Ok(())
+            }))
+          },
+          None,
+        )?;
+        let o2 = Arc::clone(&order);
+        let _c1 = ctx.use_component(Component::new(move |_| {
+          let o = Arc::clone(&o2);
+          Ok(EffectOutput::sync(move || {
+            o.lock().unwrap().push("child-1");
+            Ok(())
+          }))
+        }))?;
+        let o3 = Arc::clone(&order);
+        let _e2 = ctx.effect(
+          move || {
+            let o = Arc::clone(&o3);
+            Ok(EffectOutput::sync(move || {
+              o.lock().unwrap().push("entry-2");
+              Ok(())
+            }))
+          },
+          None,
+        )?;
+        let o4 = Arc::clone(&order);
+        let _c2 = ctx.use_component(Component::new(move |_| {
+          let o = Arc::clone(&o4);
+          Ok(EffectOutput::sync(move || {
+            o.lock().unwrap().push("child-2");
+            Ok(())
+          }))
+        }))?;
+        Ok(EffectOutput::None)
+      }
+    }))
+    .unwrap();
+  parent.await_active().await.unwrap();
+  parent.dispose().await.unwrap();
+  assert_eq!(*order.lock().unwrap(), vec!["child-2", "entry-2", "child-1", "entry-1"]);
+
+  // 2. Scoped child fiber disposal cleans up when scope is disposed
+  let scoped_cleaned = Arc::new(AtomicUsize::new(0));
+  let sc = Arc::clone(&scoped_cleaned);
+  let scoped_ctx = root.with_child_scope();
+  let child_f = scoped_ctx
+    .use_component(Component::new(move |_| {
+      let c = Arc::clone(&sc);
+      Ok(EffectOutput::sync(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      }))
+    }))
+    .unwrap();
+  child_f.await_active().await.unwrap();
+  scoped_ctx.dispose_scope().await.unwrap();
+  assert_eq!(scoped_cleaned.load(Ordering::SeqCst), 1);
+
+  // 3. Concurrent try_replace + dispose across threads without deadlock
+  let root_h = cordis_core::RootHandle::new();
+  let rctx = root_h.context();
+  let comp = Component::new(|_| Ok(EffectOutput::None)).with_static_name("wave2/replace-race");
+  let mut fibers = Vec::new();
+  for _ in 0..32 {
+    let f = rctx.use_component(comp.clone()).unwrap();
+    f.await_active().await.unwrap();
+    fibers.push(f);
+  }
+  let bar = Arc::new(std::sync::Barrier::new(2));
+  let b1 = Arc::clone(&bar);
+  let rh_clone = root_h.clone();
+  let comp_clone = comp.clone();
+  let t_rep = std::thread::spawn(move || {
+    b1.wait();
+    for _ in 0..16 {
+      let next = Component::new(|_| Ok(EffectOutput::None)).with_static_name("wave2/replace-race");
+      let _ = rh_clone.try_replace(&comp_clone, next);
+    }
+  });
+  let b2 = Arc::clone(&bar);
+  let t_disp = std::thread::spawn(move || {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    b2.wait();
+    rt.block_on(async {
+      for f in fibers {
+        let _ = f.dispose().await;
+      }
+    });
+  });
+  t_rep.join().unwrap();
+  t_disp.join().unwrap();
+}
+
+#[test]
+fn wave2_reentrant_emit_sync_and_bus_drop_reclamation() {
+  cordis_core::event_key!(ReentEv => "wave2/reent-ev", u32);
+  let hits = Arc::new(AtomicUsize::new(0));
+  let token = Arc::new(99u64);
+  let weak_tok = Arc::downgrade(&token);
+  {
+    let root = Context::new();
+    let r2 = Arc::new(Mutex::new(Some(root.clone())));
+    let r2_cl = Arc::clone(&r2);
+    let h = Arc::clone(&hits);
+    let _d = root
+      .on_default::<ReentEv, _>(move |depth| {
+        let _keep = &token;
+        h.fetch_add(1, Ordering::SeqCst);
+        if *depth < 3 {
+          let next = r2_cl.lock().unwrap().clone();
+          if let Some(c) = next {
+            c.emit::<ReentEv>(&(*depth + 1)).unwrap();
+          }
+        }
+        Ok(())
+      })
+      .unwrap();
+    root.emit::<ReentEv>(&0).unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    r2.lock().unwrap().take();
+  }
+  assert_eq!(weak_tok.strong_count(), 0, "dropping EventBus must immediately reclaim cached TLS strong snapshot");
+}
+
+#[test]
+fn wave2_inject_filter_keys_and_component_with_provide_dedup() {
+  struct MetaSvc;
+  impl Service for MetaSvc {
+    const NAME: &'static str = "svc.meta";
+    type Metadata = u32;
+  }
+
+  let inj = cordis_core::Inject::empty().require_meta::<MetaSvc>(42).with_name("svc.req").optional_name("svc.opt").optional_name("svc.drop");
+
+  let filtered = inj.filter_keys(|k| k != "svc.drop");
+  assert!(filtered.contains("svc.meta"));
+  assert!(filtered.contains("svc.req"));
+  assert!(filtered.contains("svc.opt"));
+  assert!(!filtered.contains("svc.drop"));
+  let pairs: Vec<(&str, bool)> = filtered.iter().collect();
+  assert_eq!(pairs, vec![("svc.meta", true), ("svc.opt", false), ("svc.req", true)]);
+
+  // Filtering out all required keys leaves only optional entries
+  let opt_only = inj.filter_keys(|k| k == "svc.opt");
+  assert_eq!(opt_only.iter().collect::<Vec<_>>(), vec![("svc.opt", false)]);
+
+  // Component::with_provide deduplicates while preserving order
+  let comp = Component::new(|_| Ok(EffectOutput::None)).with_provide(["b", "a", "b", "c", "a"]);
+  assert_eq!(comp.provide_deps(), &["b".to_owned(), "a".to_owned(), "c".to_owned()]);
+}

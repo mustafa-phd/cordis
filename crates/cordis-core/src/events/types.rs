@@ -1,6 +1,6 @@
 use super::{
   bus::EventBus,
-  store::HookEntry,
+  store::{HookEntry, HookSnap},
   wildcard::{WildcardKey, parse_wildcard_pattern},
 };
 use crate::{
@@ -8,20 +8,20 @@ use crate::{
   fiber::{Disposable, FiberState},
   reflect::RealmId,
   service::Service,
-  utils::{AbortSignal, AggregateError, CoreError, IdPath, PollStep, finish_agg, lock::lock},
+  utils::{AbortSignal, AggregateError, CachePadded, CoreError, IdPath, PollStep, finish_agg, lock::lock},
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
   any::Any,
-  cell::Cell,
+  cell::{Cell, OnceCell},
   collections::VecDeque,
   fmt,
   future::Future,
   panic::AssertUnwindSafe,
   sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
   },
   task::Context as TaskContext,
   time::Duration,
@@ -47,14 +47,84 @@ pub(super) const STATE_UNBOUNDED: usize = usize::MAX;
 const DEFAULT_MAX_TRACE_DISPATCHES: usize = 4096;
 const MAX_SYNC_EMIT_DEPTH: u16 = 64;
 pub(super) static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
+pub(super) static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
+pub(super) static EVENT_TLS_DROP_GEN: AtomicU64 = AtomicU64::new(0);
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+pub(super) const EVENT_TLS_SLOTS: usize = 16;
 
 #[inline(always)]
 pub(super) fn unit_output<O: 'static>() -> Option<O> {
   (Box::new(()) as Box<dyn Any>).downcast::<O>().ok().map(|b| *b)
 }
+pub(super) struct EventTlsCell {
+  pub(super) snap: Mutex<Option<Arc<HookSnap>>>,
+  pub(super) stale: AtomicBool,
+}
+impl EventTlsCell {
+  pub(super) fn new() -> Arc<CachePadded<Self>> {
+    Arc::new(CachePadded(Self { snap: Mutex::new(None), stale: AtomicBool::new(false) }))
+  }
+  #[cold]
+  #[inline(never)]
+  pub(super) fn clear_if_stale(&self) {
+    if let Ok(mut g) = self.snap.try_lock() {
+      *g = None;
+      self.stale.store(false, Ordering::Release);
+    }
+  }
+}
+pub(super) struct EventTlsSlot {
+  pub(super) bus_id: Cell<u64>,
+  pub(super) topic_hash: Cell<u64>,
+  pub(super) ver: Cell<u64>,
+  pub(super) cell: OnceCell<Arc<CachePadded<EventTlsCell>>>,
+}
+impl EventTlsSlot {
+  const fn empty() -> Self {
+    Self { bus_id: Cell::new(0), topic_hash: Cell::new(0), ver: Cell::new(0), cell: OnceCell::new() }
+  }
+}
+pub(super) struct EventTlsState {
+  pub(super) depth: Cell<u16>,
+  pub(super) drop_gen: Cell<u64>,
+  pub(super) slots: [EventTlsSlot; EVENT_TLS_SLOTS],
+}
+impl EventTlsState {
+  const fn empty() -> Self {
+    Self { depth: Cell::new(0), drop_gen: Cell::new(0), slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SLOTS] }
+  }
+  #[cold]
+  #[inline(never)]
+  pub(super) fn sweep_other_buses(&self, keep_bus_id: u64) {
+    let gen_now = EVENT_TLS_DROP_GEN.load(Ordering::Acquire);
+    let mut all_swept = true;
+    for slot in &self.slots {
+      let bid = slot.bus_id.get();
+      if bid != 0
+        && bid != keep_bus_id
+        && let Some(cell) = slot.cell.get()
+      {
+        if let Ok(mut g) = cell.snap.try_lock() {
+          *g = None;
+          cell.stale.store(false, Ordering::Relaxed);
+          slot.bus_id.set(0);
+          slot.ver.set(0);
+        } else {
+          all_swept = false;
+        }
+      }
+    }
+    if all_swept {
+      self.drop_gen.set(gen_now);
+    }
+  }
+}
 thread_local! {
-  static EVENT_TLS: Cell<u16> = const { Cell::new(0) };
+  pub(super) static EVENT_TLS: EventTlsState = const { EventTlsState::empty() };
+}
+#[inline(always)]
+pub(super) const fn event_tls_idx(bus_id: u64, topic_hash: u64) -> usize {
+  ((bus_id ^ topic_hash ^ (topic_hash >> 32)) as usize) & (EVENT_TLS_SLOTS - 1)
 }
 struct ResetDepth<'a>(&'a Cell<u16>, u16);
 impl Drop for ResetDepth<'_> {
@@ -67,31 +137,31 @@ pub(super) struct SyncDepthGuard(u16);
 impl SyncDepthGuard {
   #[inline(always)]
   pub(super) fn enter() -> Option<Self> {
-    EVENT_TLS.with(|depth| {
-      let d = depth.get();
+    EVENT_TLS.with(|tls| {
+      let d = tls.depth.get();
       if d >= MAX_SYNC_EMIT_DEPTH {
         return None;
       }
-      depth.set(d.wrapping_add(1));
+      tls.depth.set(d.wrapping_add(1));
       Some(Self(d))
     })
   }
   #[inline(always)]
-  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce() -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
-    EVENT_TLS.with(|depth| {
-      let d = depth.get();
+  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
+    EVENT_TLS.with(|tls| {
+      let d = tls.depth.get();
       if d >= MAX_SYNC_EMIT_DEPTH {
         on_limit();
         return Err(EventBus::make_agg_err(name, vec![Self::depth_err(name)]));
       }
-      depth.set(d.wrapping_add(1));
-      let _reset = ResetDepth(depth, d);
-      f()
+      tls.depth.set(d.wrapping_add(1));
+      let _reset = ResetDepth(&tls.depth, d);
+      f(tls)
     })
   }
   #[inline(always)]
   pub(super) fn is_at_limit() -> bool {
-    EVENT_TLS.with(|depth| depth.get() >= MAX_SYNC_EMIT_DEPTH)
+    EVENT_TLS.with(|tls| tls.depth.get() >= MAX_SYNC_EMIT_DEPTH)
   }
   #[cold]
   #[inline(never)]
@@ -103,7 +173,7 @@ impl Drop for SyncDepthGuard {
   #[inline(always)]
   fn drop(&mut self) {
     let prev = self.0;
-    let _ = EVENT_TLS.try_with(|depth| depth.set(prev));
+    let _ = EVENT_TLS.try_with(|tls| tls.depth.set(prev));
   }
 }
 

@@ -21,6 +21,7 @@ impl Drop for OnceGuard<'_> {
 }
 
 pub(crate) struct EventBus {
+  pub(super) id: u64,
   pub(super) wildcards: WildcardRegistry,
   pub(super) live_hooks: CachePadded<AtomicUsize>,
   pub(super) max_listeners: AtomicUsize,
@@ -35,6 +36,7 @@ pub(crate) struct EventBus {
 impl Default for EventBus {
   fn default() -> Self {
     Self {
+      id: NEXT_BUS_ID.fetch_add(1, Ordering::Relaxed),
       wildcards: WildcardRegistry::default(),
       live_hooks: CachePadded(AtomicUsize::new(0)),
       max_listeners: AtomicUsize::new(0),
@@ -45,6 +47,14 @@ impl Default for EventBus {
       trace_active: CachePadded(AtomicBool::new(false)),
       trace_state: Mutex::default(),
       shards: std::array::from_fn(|_| EventShard::new()),
+    }
+  }
+}
+impl Drop for EventBus {
+  fn drop(&mut self) {
+    EVENT_TLS_DROP_GEN.fetch_add(1, Ordering::Release);
+    for sh in &self.shards {
+      sh.clear_tls_slots();
     }
   }
 }
@@ -67,7 +77,7 @@ impl EventBus {
     visit_buckets[F: FnMut(&str, &[Arc<HookEntry>]) -> bool](f: F) -> bool => |s| { let mut f = f; s.live_hooks.load(Ordering::Acquire) != 0 && (s.shards.iter().any(|sh| sh.visit_topics(&mut f)) || (s.wildcards.has_any_for(false) && s.wildcards.visit_all(f))) };
     set_listener_observer(hook: Option<Arc<ListenerObserverHook>>) -> () => |s| { let (st, has_obs) = (lock(&s.trace_state), hook.is_some()); s.listener_observer.store(hook); s.observer_active.store(has_obs, Ordering::Release); s.set_shards_bit(TRACE_ACTIVE_BIT, st.active() || has_obs); };
     set_tracing(enabled: bool) -> () => |s| { let mut st = lock(&s.trace_state); let was = st.active(); st.manual_enabled = enabled; (was != st.active()).then(|| s.sync_trace_flag(st.active())); };
-    remove_entry(entry: &HookEntry) -> () => |s| match &entry.slot { HookSlot::Exact(nh, name, prio) => _ = s.shard_hashed(*nh).remove_items(&[(name, *prio, entry)]), HookSlot::Wildcard(wk, prio) => _ = s.wildcards.remove_items(&[(wk.as_ref(), *prio, entry)]) };
+    remove_entry(entry: &HookEntry) -> () => |s| match &entry.slot { HookSlot::Exact(nh, name, prio) => { let sh = s.shard_hashed(*nh); _ = sh.remove_items(&[(name, *prio, entry)]); sh.clear_tls_slots(); }, HookSlot::Wildcard(wk, prio) => _ = s.wildcards.remove_items(&[(wk.as_ref(), *prio, entry)]) };
     has_any_for_hashed(nh: u64, name: &str, scope: Option<&Scope>, sync_only: bool, caller_fiber: Option<&IdPath>) -> bool => |s| { let mut hit = false; if s.live_hooks.load(Ordering::Acquire) != 0 { s.visit_named(nh, name, sync_only, |es| { hit = es.iter().any(|h| (!sync_only || h.handler.wild_bits() != 2) && h.is_eligible(scope) && h.visible_to(caller_fiber)); hit }); } hit };
     count_hashed(nh: u64, name: &str, scope: Option<&Scope>, caller_fiber: Option<&IdPath>) -> usize => |s| { let mut n = 0; s.visit_named(nh, name, false, |es| { n += es.iter().filter(|h| h.is_eligible(scope) && h.visible_to(caller_fiber)).count(); false }); n };
     event_names(scope: Option<&Scope>, caller_fiber: Option<&IdPath>) -> Vec<String> => |s| { let mut names = Vec::new(); s.visit_buckets(|name, es| { if es.iter().any(|h| h.is_eligible(scope) && h.visible_to(caller_fiber)) { names.push(name.to_owned()); } false }); names.sort_unstable(); names.dedup(); names };
@@ -93,7 +103,10 @@ impl EventBus {
       HookSlot::Exact(nh, name, prio) => by_shard.entry(Self::shard_idx(*nh)).or_default().push((*name, *prio, h.as_ref())),
       HookSlot::Wildcard(wk, prio) => wild_items.push((wk.as_ref(), *prio, h.as_ref())),
     });
-    by_shard.into_iter().for_each(|(i, items)| _ = self.shards[i].remove_items(&items));
+    by_shard.into_iter().for_each(|(i, items)| {
+      _ = self.shards[i].remove_items(&items);
+      self.shards[i].clear_tls_slots();
+    });
     (!wild_items.is_empty()).then(|| self.wildcards.remove_items(&wild_items));
   }
   #[cold]
@@ -193,6 +206,65 @@ impl EventBus {
       None => true,
     }
   }
+  #[cold]
+  #[inline(never)]
+  #[allow(clippy::too_many_arguments)]
+  fn try_fast_snap_tls_miss<E: EventKey, R>(
+    &self, tls: &EventTlsState, slot: &EventTlsSlot, shard: &EventShard, name_hash: u64, ver: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>,
+  ) -> Result<Option<R>, ()> {
+    if EVENT_TLS_DROP_GEN.load(Ordering::Relaxed) != tls.drop_gen.get() {
+      tls.sweep_other_buses(self.id);
+    }
+    self.try_fast_snap::<E, R>(shard, name_hash, wild_sync_only, |snap| {
+      let cell = slot.cell.get_or_init(EventTlsCell::new);
+      if let Ok(mut g) = cell.snap.try_lock() {
+        *g = Some(Arc::clone(snap));
+        cell.stale.store(false, Ordering::Relaxed);
+        drop(g);
+        shard.register_tls_slot(cell);
+        if shard.version.load(Ordering::Acquire) == ver {
+          slot.bus_id.set(self.id);
+          slot.topic_hash.set(name_hash);
+          slot.ver.set(ver);
+        } else if let Ok(mut g) = cell.snap.try_lock() {
+          *g = None;
+        }
+      }
+      on_hit(snap)
+    })
+  }
+  #[inline(always)]
+  pub(super) fn try_fast_snap_with_tls<E: EventKey, R>(
+    &self, tls: &EventTlsState, shard: &EventShard, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>,
+  ) -> Result<Option<R>, ()> {
+    let ver = shard.version.load(Ordering::Acquire);
+    if (ver & (TRACE_ACTIVE_BIT | SHARD_NONEMPTY_BIT)) != SHARD_NONEMPTY_BIT {
+      if (ver & TRACE_ACTIVE_BIT) != 0 {
+        return Err(());
+      }
+      return if wild_sync_only.is_some_and(|s| (ver & if s { WILD_ACTIVE_BIT } else { ALL_WILD_BITS }) != 0) { Err(()) } else { Ok(None) };
+    }
+    let slot = &tls.slots[event_tls_idx(self.id, name_hash)];
+    if slot.ver.get() == ver
+      && slot.bus_id.get() == self.id
+      && slot.topic_hash.get() == name_hash
+      && let Some(cell) = slot.cell.get()
+      && let Ok(guard) = cell.snap.try_lock()
+      && let Some(snap) = guard.as_ref()
+      && Self::str_eq_fast(snap.topic, E::NAME)
+    {
+      if self.wild_snap_clean_fast(ver, snap, wild_sync_only) {
+        let res = on_hit(snap).map(Some);
+        drop(guard);
+        if cell.stale.load(Ordering::Relaxed) {
+          cell.clear_if_stale();
+        }
+        return res;
+      }
+      return Err(());
+    }
+    self.try_fast_snap_tls_miss::<E, R>(tls, slot, shard, name_hash, ver, wild_sync_only, on_hit)
+  }
   #[inline(always)]
   pub(super) fn try_fast_snap<E: EventKey, R>(&self, shard: &EventShard, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>) -> Result<Option<R>, ()> {
     let fs_guard = shard.fast_snap.load();
@@ -257,8 +329,21 @@ impl EventBus {
     };
     match name.map(|n| (n, Self::parse_wild_name(n))) {
       Some((_, Some(wk))) => rm_wild(Some(&wk), &mut removed),
-      Some((n, None)) => removed.extend(self.shard_hashed(hash_str_const(n)).remove_matching(Some(n), pred)),
-      None => (self.shards.iter().for_each(|sh| removed.extend(sh.remove_matching(None, pred))), rm_wild(None, &mut removed)).0,
+      Some((n, None)) => {
+        let sh = self.shard_hashed(hash_str_const(n));
+        removed.extend(sh.remove_matching(Some(n), pred));
+        sh.clear_tls_slots();
+      }
+      None => {
+        (
+          self.shards.iter().for_each(|sh| {
+            removed.extend(sh.remove_matching(None, pred));
+            sh.clear_tls_slots();
+          }),
+          rm_wild(None, &mut removed),
+        )
+          .0
+      }
     }
     let count = removed.iter().filter(|h| h.state.swap(STATE_DEAD, Ordering::SeqCst) != STATE_DEAD).inspect(|h| (h.teardown(true), self.delta_live(h.handler.wild_bits(), false)).0).count();
     (had_wild.then(|| self.wildcards.ensure_clean()), count).1

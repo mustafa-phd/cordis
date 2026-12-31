@@ -1,4 +1,4 @@
-use super::state::{Fiber, FiberInner, FiberState};
+use super::state::{DisposableSlot, Fiber, FiberInner, FiberState};
 use crate::{
   events::{AsyncNext, EventBus, HookEntry},
   service::{ScopeStore, ServiceBinding, ServiceRegistryInner},
@@ -150,15 +150,7 @@ impl EffectEntry {
       return;
     }
     let notify = self.done_notify.get_or_init(|| Box::new(Notify::new()));
-    loop {
-      let notified = notify.notified();
-      tokio::pin!(notified);
-      notified.as_mut().enable();
-      if self.done.load(Ordering::SeqCst) {
-        return;
-      }
-      notified.await;
-    }
+    crate::utils::wait_notify_until(notify, || self.done.load(Ordering::SeqCst)).await;
   }
   #[inline]
   fn with_event_hook<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {
@@ -170,12 +162,15 @@ impl EffectEntry {
       _ => None,
     }
   }
+  #[inline]
   fn detach_from_inner(id: u64, owner: &FiberInner, key: Key) {
     if FiberState::is_disposed_bits(owner.state_bits.load(Ordering::Acquire)) {
       return;
     }
     let mut d = write(&owner.data);
-    d.disposables.get(key).is_some_and(|e| e.id == id).then(|| d.disposables.remove(key));
+    if matches!(d.disposables.get(key), Some(DisposableSlot::Entry(e)) if e.id == id) {
+      d.disposables.remove(key);
+    }
   }
   fn detach_step(id: u64, owner: Option<Weak<FiberInner>>, key: Option<Key>) {
     if let Some((i, k)) = owner.and_then(|w| w.upgrade()).zip(key) {
@@ -547,16 +542,8 @@ impl RuntimeTracker {
       fut.await;
     });
   }
-  pub(crate) async fn wait_until(&self, notify: &Notify, mut pred: impl FnMut() -> bool) {
-    loop {
-      let notified = notify.notified();
-      tokio::pin!(notified);
-      notified.as_mut().enable();
-      if pred() {
-        return;
-      }
-      notified.await;
-    }
+  pub(crate) async fn wait_until(&self, notify: &Notify, pred: impl FnMut() -> bool) {
+    crate::utils::wait_notify_until(notify, pred).await;
   }
   pub(crate) async fn tick(&self) {
     if tokio::runtime::Handle::try_current().is_ok() {

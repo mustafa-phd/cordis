@@ -226,60 +226,69 @@ pub(super) struct SlotEntry {
 pub(super) type WeakFiberBuckets = RealmMap<FastMap<u64, WeakFiber>>;
 
 pub(super) const SVC_SHARDS: usize = 128;
-const SVC_TLS_SETS: usize = 32;
+const SVC_TLS_SETS: usize = 16;
 const SVC_TLS_WAYS: usize = 2;
 
 pub(super) const SVC_TLS_FAST_WEAK: u32 = 1 << 30;
 pub(super) const SVC_TLS_COMBINED: u32 = 1 << 29;
 pub(super) const SVC_TLS_SKIP_ADM: u32 = 1 << 28;
 pub(super) const SVC_TLS_ANCESTOR_ADM: u32 = 1 << 27;
-pub(super) struct SvcTlsSlot {
+pub(super) struct SvcTlsHot {
+  pub(super) ctx_ptr: Cell<usize>,
+  pub(super) tid: Cell<TypeId>,
+  pub(super) shard_ver: Cell<u64>,
+  pub(super) shard_and_flags: Cell<u32>,
+  pub(super) weak: RefCell<Option<Weak<dyn Any + Send + Sync>>>,
+}
+const _: () = assert!(size_of::<SvcTlsHot>() <= 64);
+impl SvcTlsHot {
+  const fn empty() -> Self {
+    Self { ctx_ptr: Cell::new(0), tid: Cell::new(TypeId::of::<()>()), shard_ver: Cell::new(0), shard_and_flags: Cell::new(0), weak: RefCell::new(None) }
+  }
+}
+pub(super) struct SvcTlsCold {
   pub(super) reg_id: Cell<u64>,
   pub(super) iso_id: Cell<u64>,
-  pub(super) tid: Cell<TypeId>,
   pub(super) realm: Cell<RealmId>,
   pub(super) adm_fiber_id: Cell<u64>,
   pub(super) adm_ep_tag: Cell<u64>,
-  pub(super) ctx_ptr: Cell<usize>,
-  pub(super) shard_and_flags: Cell<u32>,
-  pub(super) shard_ver: Cell<u64>,
-  pub(super) weak: RefCell<Option<Weak<dyn Any + Send + Sync>>>,
   pub(super) adm_ancestor: RefCell<Option<WeakFiber>>,
 }
-impl SvcTlsSlot {
+impl SvcTlsCold {
   const fn empty() -> Self {
-    let (reg_id, iso_id, tid, realm) = (Cell::new(0), Cell::new(0), Cell::new(TypeId::of::<()>()), Cell::new(RealmId::SHARED));
-    Self {
-      reg_id,
-      iso_id,
-      tid,
-      realm,
-      adm_fiber_id: Cell::new(u64::MAX),
-      adm_ep_tag: Cell::new(0),
-      ctx_ptr: Cell::new(0),
-      shard_and_flags: Cell::new(0),
-      shard_ver: Cell::new(0),
-      weak: RefCell::new(None),
-      adm_ancestor: RefCell::new(None),
-    }
-  }
-}
-pub(super) struct SvcTlsSet {
-  pub(super) ways: [SvcTlsSlot; SVC_TLS_WAYS],
-  pub(super) next_way: Cell<u8>,
-}
-impl SvcTlsSet {
-  const fn empty() -> Self {
-    Self { ways: [const { SvcTlsSlot::empty() }; SVC_TLS_WAYS], next_way: Cell::new(0) }
+    Self { reg_id: Cell::new(0), iso_id: Cell::new(0), realm: Cell::new(RealmId::SHARED), adm_fiber_id: Cell::new(u64::MAX), adm_ep_tag: Cell::new(0), adm_ancestor: RefCell::new(None) }
   }
 }
 pub(super) struct SvcTlsCache {
   lease_shard: Cell<u8>,
-  pub(super) sets: [SvcTlsSet; SVC_TLS_SETS],
+  pub(super) next_way: [Cell<u8>; SVC_TLS_SETS],
+  pub(super) hot: [[SvcTlsHot; SVC_TLS_WAYS]; SVC_TLS_SETS],
+  pub(super) cold: [[SvcTlsCold; SVC_TLS_WAYS]; SVC_TLS_SETS],
 }
 impl SvcTlsCache {
   const fn empty() -> Self {
-    Self { lease_shard: Cell::new(u8::MAX), sets: [const { SvcTlsSet::empty() }; SVC_TLS_SETS] }
+    Self {
+      lease_shard: Cell::new(u8::MAX),
+      next_way: [const { Cell::new(0) }; SVC_TLS_SETS],
+      hot: [const { [const { SvcTlsHot::empty() }; SVC_TLS_WAYS] }; SVC_TLS_SETS],
+      cold: [const { [const { SvcTlsCold::empty() }; SVC_TLS_WAYS] }; SVC_TLS_SETS],
+    }
+  }
+  #[inline]
+  pub(super) fn promote_way1(&self, set_idx: usize) {
+    let [h0, h1] = &self.hot[set_idx];
+    h0.ctx_ptr.swap(&h1.ctx_ptr);
+    h0.tid.swap(&h1.tid);
+    h0.shard_ver.swap(&h1.shard_ver);
+    h0.shard_and_flags.swap(&h1.shard_and_flags);
+    h0.weak.swap(&h1.weak);
+    let [c0, c1] = &self.cold[set_idx];
+    c0.reg_id.swap(&c1.reg_id);
+    c0.iso_id.swap(&c1.iso_id);
+    c0.realm.swap(&c1.realm);
+    c0.adm_fiber_id.swap(&c1.adm_fiber_id);
+    c0.adm_ep_tag.swap(&c1.adm_ep_tag);
+    c0.adm_ancestor.swap(&c1.adm_ancestor);
   }
   #[inline(always)]
   pub(super) fn lease_shard(&self) -> usize {
@@ -360,7 +369,7 @@ impl TypedEntry {
         return Some((Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>)), true));
       }
     }
-    if !ctx.inner.is_root_fiber && !ctx.inner.is_derived_root {
+    if !ctx.inner.is_root_fiber {
       let map = self.child_combined.get_or_init(|| Arc::new(RwLock::new(FastMap::default())));
       if let Some(weak) = ctx.fiber().attach_child_combined::<S>(ctx, map, &self.value, shard) {
         return Some((weak, true));
