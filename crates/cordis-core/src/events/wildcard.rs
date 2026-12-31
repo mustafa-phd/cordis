@@ -340,13 +340,15 @@ struct WildCacheSnap {
   epoch: u64,
   entries: WildCacheEntries,
 }
+static EMPTY_WILD_CACHE_SNAP: LazyLock<Arc<WildCacheSnap>> = LazyLock::new(|| Arc::new(WildCacheSnap::default()));
+
 struct WildCacheShard {
   snap: CachePadded<ArcSwap<WildCacheSnap>>,
   write_lock: Mutex<()>,
 }
 impl Default for WildCacheShard {
   fn default() -> Self {
-    Self { snap: CachePadded(ArcSwap::from_pointee(WildCacheSnap::default())), write_lock: Mutex::new(()) }
+    Self { snap: CachePadded(ArcSwap::new(Arc::clone(&EMPTY_WILD_CACHE_SNAP))), write_lock: Mutex::new(()) }
   }
 }
 
@@ -363,8 +365,6 @@ struct WildDrops(Vec<Arc<WildSlice>>, Vec<Arc<Arc<[WildPat]>>>, Vec<Arc<WildSegM
 
 #[repr(align(64))]
 pub(super) struct WildcardRegistry {
-  pub(super) counts: [CachePadded<AtomicUsize>; 2],
-  pub(super) locks: [Mutex<()>; 2],
   epochs: [CachePadded<AtomicU64>; 2],
   version: AtomicU64,
   pattern_count: AtomicUsize,
@@ -380,8 +380,6 @@ pub(super) struct WildcardRegistry {
 impl Default for WildcardRegistry {
   fn default() -> Self {
     Self {
-      counts: [CachePadded(AtomicUsize::new(0)), CachePadded(AtomicUsize::new(0))],
-      locks: [Mutex::new(()), Mutex::new(())],
       epochs: [CachePadded(AtomicU64::new(1)), CachePadded(AtomicU64::new(1))],
       version: AtomicU64::new(0),
       pattern_count: AtomicUsize::new(0),
@@ -398,7 +396,6 @@ impl Default for WildcardRegistry {
 }
 impl WildcardRegistry {
   impl_ctx_fwd!(priv:
-    has_any_for(sync_only: bool) -> bool => |s| s.counts[0].load(Ordering::Acquire) > 0 || (!sync_only && s.counts[1].load(Ordering::Acquire) > 0);
     bump_epochs(bump_sync: bool, bump_all: bool) -> () => |s| { bump_sync.then(|| s.epochs[0].fetch_add(1, Ordering::AcqRel)); bump_all.then(|| s.epochs[1].fetch_add(1, Ordering::AcqRel)); };
     mark_clean_version() -> () => |s| bump_even_version(&s.version, !0, 0);
     mark_dirty() -> () => |s| { ((s.version.load(Ordering::Relaxed) & 1) == 0).then(|| s.version.fetch_or(1, Ordering::Release)); };
@@ -600,14 +597,14 @@ impl WildcardRegistry {
   pub(super) fn lookup_resolved<R>(&self, name_hash: u64, name: &str, sync_only: bool, f: impl FnOnce(Option<&WildCachedEntry>) -> R) -> R {
     let (mode, ep) = (usize::from(!sync_only), self.epoch_for(sync_only));
     let cache = &self.resolve_cache[mode][EventBus::shard_idx(name_hash)];
-    let hit = {
-      let guard = cache.snap.load();
-      if guard.epoch == ep { guard.entries.get(name).cloned() } else { None }
-    };
-    match hit {
-      Some(cached) => f(cached.as_deref()),
-      None => f(self.populate_resolved(cache, ep, name, sync_only).as_deref()),
+    let guard = cache.snap.load();
+    if guard.epoch == ep
+      && let Some(cached) = guard.entries.get(name)
+    {
+      return f(cached.as_deref());
     }
+    drop(guard);
+    f(self.populate_resolved(cache, ep, name, sync_only).as_deref())
   }
   #[cold]
   #[inline(never)]
@@ -633,7 +630,7 @@ impl WildcardRegistry {
       drop(cur);
       next.entries.insert(name, resolved.clone());
       let old = cache.snap.swap(Arc::new(next));
-      let old_reset = (self.epoch_for(sync_only) != ep).then(|| cache.snap.swap(Arc::new(WildCacheSnap::default())));
+      let old_reset = (self.epoch_for(sync_only) != ep).then(|| cache.snap.swap(Arc::clone(&EMPTY_WILD_CACHE_SNAP)));
       (old, old_reset)
     };
     drop(old);

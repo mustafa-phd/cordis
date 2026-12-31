@@ -5,7 +5,7 @@ use std::{
   any::TypeId,
   fmt,
   sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
 };
@@ -22,7 +22,9 @@ impl Drop for OnceGuard<'_> {
 
 pub(crate) struct EventBus {
   pub(super) id: u64,
-  pub(super) wildcards: WildcardRegistry,
+  pub(super) wild_counts: [CachePadded<AtomicUsize>; 2],
+  pub(super) wild_locks: [Mutex<()>; 2],
+  pub(super) wildcards: OnceLock<Box<WildcardRegistry>>,
   pub(super) live_hooks: CachePadded<AtomicUsize>,
   pub(super) max_listeners: AtomicUsize,
   pub(super) max_listeners_gen: AtomicU64,
@@ -37,7 +39,9 @@ impl Default for EventBus {
   fn default() -> Self {
     Self {
       id: NEXT_BUS_ID.fetch_add(1, Ordering::Relaxed),
-      wildcards: WildcardRegistry::default(),
+      wild_counts: [CachePadded(AtomicUsize::new(0)), CachePadded(AtomicUsize::new(0))],
+      wild_locks: [Mutex::new(()), Mutex::new(())],
+      wildcards: OnceLock::new(),
       live_hooks: CachePadded(AtomicUsize::new(0)),
       max_listeners: AtomicUsize::new(0),
       max_listeners_gen: AtomicU64::new(1),
@@ -59,6 +63,9 @@ impl Drop for EventBus {
 impl EventBus {
   impl_ctx_fwd!(priv_inline:
     shard_hashed(name_hash: u64) -> &EventShard => |s| &s.shards[Self::shard_idx(name_hash)];
+    has_wild_for(sync_only: bool) -> bool => |s| s.wild_counts[0].load(Ordering::Acquire) > 0 || (!sync_only && s.wild_counts[1].load(Ordering::Acquire) > 0);
+    wildcards_opt() -> Option<&WildcardRegistry> => |s| s.wildcards.get().map(Box::as_ref);
+    wildcards_init() -> &WildcardRegistry => |s| s.wildcards.get_or_init(|| Box::new(WildcardRegistry::default()));
   );
   impl_ctx_fwd!(priv:
     is_traced() -> bool => |s| s.trace_active.load(Ordering::Acquire) || s.observer_active.load(Ordering::Acquire);
@@ -69,17 +76,17 @@ impl EventBus {
     finish_traced_opt[R](scope: &Scope, emitter: &IdPath, pair: (R, Option<TraceOutput>)) -> R => |s| { if let Some(r) = pair.1 { s.record_trace(scope, emitter, r); } pair.0 };
     load_sync_entries[E: EventKey]() -> Option<Arc<[Arc<HookEntry>]>> => |s| {
       let nh = const { hash_str_const(E::NAME) };
-      if s.wildcards.counts[0].load(Ordering::Acquire) == 0 { s.shard_hashed(nh).load_topic_snap(E::NAME).map(|sn| Arc::clone(&sn.entries)) } else { s.merged_entries_hashed_for(nh, E::NAME, true) }
+      if s.wild_counts[0].load(Ordering::Acquire) == 0 { s.shard_hashed(nh).load_topic_snap(E::NAME).map(|sn| Arc::clone(&sn.entries)) } else { s.merged_entries_hashed_for(nh, E::NAME, true) }
     };
-    visit_buckets[F: FnMut(&str, &[Arc<HookEntry>]) -> bool](f: F) -> bool => |s| { let mut f = f; s.live_hooks.load(Ordering::Acquire) != 0 && (s.shards.iter().any(|sh| sh.visit_topics(&mut f)) || (s.wildcards.has_any_for(false) && s.wildcards.visit_all(f))) };
+    visit_buckets[F: FnMut(&str, &[Arc<HookEntry>]) -> bool](f: F) -> bool => |s| { let mut f = f; s.live_hooks.load(Ordering::Acquire) != 0 && (s.shards.iter().any(|sh| sh.visit_topics(&mut f)) || (s.has_wild_for(false) && s.wildcards_opt().is_some_and(|w| w.visit_all(f)))) };
     set_listener_observer(hook: Option<Arc<ListenerObserverHook>>) -> () => |s| { let (st, has_obs) = (lock(&s.trace_state), hook.is_some()); s.listener_observer.store(hook); s.observer_active.store(has_obs, Ordering::Release); s.set_shards_bit(TRACE_ACTIVE_BIT, st.active() || has_obs); };
     set_tracing(enabled: bool) -> () => |s| { let mut st = lock(&s.trace_state); let was = st.active(); st.manual_enabled = enabled; (was != st.active()).then(|| s.sync_trace_flag(st.active())); };
-    remove_entry(entry: &HookEntry, already_bumped: bool) -> () => |s| match &entry.slot { HookSlot::Exact(nh, name, prio) => _ = s.shard_hashed(*nh).remove_items(&[(name, *prio, entry)], already_bumped), HookSlot::Wildcard(wk, prio) => _ = s.wildcards.remove_items(&[(wk.as_ref(), *prio, entry)]) };
+    remove_entry(entry: &HookEntry, already_bumped: bool) -> () => |s| match &entry.slot { HookSlot::Exact(nh, name, prio) => _ = s.shard_hashed(*nh).remove_items(&[(name, *prio, entry)], already_bumped), HookSlot::Wildcard(wk, prio) => _ = s.wildcards_opt().map(|w| w.remove_items(&[(wk.as_ref(), *prio, entry)])) };
     has_any_for_hashed(nh: u64, name: &str, scope: Option<&Scope>, sync_only: bool, caller_fiber: Option<&IdPath>) -> bool => |s| { let mut hit = false; if s.live_hooks.load(Ordering::Acquire) != 0 { s.visit_named(nh, name, sync_only, |es| { hit = es.iter().any(|h| (!sync_only || h.handler.wild_bits() != 2) && h.is_eligible(scope) && h.visible_to(caller_fiber)); hit }); } hit };
     count_hashed(nh: u64, name: &str, scope: Option<&Scope>, caller_fiber: Option<&IdPath>) -> usize => |s| { let mut n = 0; s.visit_named(nh, name, false, |es| { n += es.iter().filter(|h| h.is_eligible(scope) && h.visible_to(caller_fiber)).count(); false }); n };
     event_names(scope: Option<&Scope>, caller_fiber: Option<&IdPath>) -> Vec<String> => |s| { let mut names = Vec::new(); s.visit_buckets(|name, es| { if es.iter().any(|h| h.is_eligible(scope) && h.visible_to(caller_fiber)) { names.push(name.to_owned()); } false }); names.sort_unstable(); names.dedup(); names };
-    merged_entries_hashed_for(name_hash: u64, name: &str, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> => |s| match s.shard_hashed(name_hash).load_topic_snap(name) { Some(snap) => snap.load_wild_merged(name, &s.wildcards, sync_only).or_else(|| (!snap.entries.is_empty()).then(|| Arc::clone(&snap.entries))), None => s.wildcards.has_any_for(sync_only).then(|| s.wildcards.lookup_resolved(name_hash, name, sync_only, |h| h.map(|c| Arc::clone(&c.entries)))).flatten() };
-    visit_named(nh: u64, name: &str, sync_only: bool, f: impl FnMut(&[Arc<HookEntry>]) -> bool) -> () => |s| { let mut f = f; if let Some(wk) = Self::parse_wild_name(name) { if s.wildcards.has_any_for(sync_only) && let Some(es) = s.wildcards.bucket(&wk) { f(&es); } } else if !s.shard_hashed(nh).load_topic_snap(name).is_some_and(|sn| f(&sn.entries)) && s.wildcards.has_any_for(sync_only) { s.wildcards.visit_matching(name, |_, _, es| f(es)); } };
+    merged_entries_hashed_for(name_hash: u64, name: &str, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> => |s| match s.shard_hashed(name_hash).load_topic_snap(name) { Some(snap) => (s.has_wild_for(sync_only).then(|| s.wildcards_opt()).flatten().and_then(|w| snap.load_wild_merged(name, w, sync_only))).or_else(|| (!snap.entries.is_empty()).then(|| Arc::clone(&snap.entries))), None => s.has_wild_for(sync_only).then(|| s.wildcards_opt().and_then(|w| w.lookup_resolved(name_hash, name, sync_only, |h| h.map(|c| Arc::clone(&c.entries))))).flatten() };
+    visit_named(nh: u64, name: &str, sync_only: bool, f: impl FnMut(&[Arc<HookEntry>]) -> bool) -> () => |s| { let mut f = f; if let Some(wk) = Self::parse_wild_name(name) { if s.has_wild_for(sync_only) && let Some(es) = s.wildcards_opt().and_then(|w| w.bucket(&wk)) { f(&es); } } else if !s.shard_hashed(nh).load_topic_snap(name).is_some_and(|sn| f(&sn.entries)) && s.has_wild_for(sync_only) && let Some(w) = s.wildcards_opt() { w.visit_matching(name, |_, _, es| f(es)); } };
   );
   #[inline(always)]
   pub(super) fn delta_live(&self, wild_bits: u8, add: bool) {
@@ -101,7 +108,11 @@ impl EventBus {
       HookSlot::Wildcard(wk, prio) => wild_items.push((wk.as_ref(), *prio, h.as_ref())),
     });
     by_shard.into_iter().for_each(|(i, items)| _ = self.shards[i].remove_items(&items, false));
-    (!wild_items.is_empty()).then(|| self.wildcards.remove_items(&wild_items));
+    if !wild_items.is_empty()
+      && let Some(w) = self.wildcards_opt()
+    {
+      _ = w.remove_items(&wild_items);
+    }
   }
   #[cold]
   #[inline(never)]
@@ -138,7 +149,7 @@ impl EventBus {
   #[inline(always)]
   fn wild_snap_clean(&self, snap: &HookSnap, wild_sync_only: Option<bool>) -> bool {
     let Some(sync_only) = wild_sync_only else { return true };
-    !self.wildcards.has_any_for(sync_only) || snap.cold.clean_ep[usize::from(!sync_only)].load(Ordering::Acquire) == self.wildcards.epoch_for(sync_only)
+    !self.has_wild_for(sync_only) || self.wildcards_opt().is_none_or(|w| snap.cold.clean_ep[usize::from(!sync_only)].load(Ordering::Acquire) == w.epoch_for(sync_only))
   }
   #[cold]
   #[inline(never)]
@@ -148,7 +159,7 @@ impl EventBus {
       return Err(());
     }
     if (ver & SHARD_NONEMPTY_BIT) == 0 {
-      return if wild_sync_only.is_some_and(|s| self.wildcards.has_any_for(s)) { Err(()) } else { Ok(None) };
+      return if wild_sync_only.is_some_and(|s| self.has_wild_for(s)) { Err(()) } else { Ok(None) };
     }
     let guard = shard.snap.load();
     match &**guard {
@@ -186,7 +197,7 @@ impl EventBus {
     if !shard.pending_inserts.load(Ordering::Acquire) {
       drop(guard);
       if shard.version.load(Ordering::Acquire) == ver {
-        return if wild_sync_only.is_some_and(|s| self.wildcards.has_any_for(s)) { Err(()) } else { Ok(None) };
+        return if wild_sync_only.is_some_and(|s| self.has_wild_for(s)) { Err(()) } else { Ok(None) };
       }
     }
     Err(())
@@ -196,7 +207,7 @@ impl EventBus {
     match wild_sync_only {
       Some(sync_only) => {
         let wild_bit = if sync_only { WILD_ACTIVE_BIT } else { ALL_WILD_BITS };
-        (ver & wild_bit) == 0 || snap.cold.clean_ep[usize::from(!sync_only)].load(Ordering::Acquire) == self.wildcards.epoch_for(sync_only)
+        (ver & wild_bit) == 0 || self.wildcards_opt().is_none_or(|w| snap.cold.clean_ep[usize::from(!sync_only)].load(Ordering::Acquire) == w.epoch_for(sync_only))
       }
       None => true,
     }
@@ -267,6 +278,22 @@ impl EventBus {
     self.try_fast_snap_tls_miss::<E, R>(tls, slot, shard, name_hash, ver, wild_sync_only, on_hit)
   }
   #[inline(always)]
+  pub(super) fn try_fast_snap_tls<E: EventKey, R>(
+    &self, shard: &EventShard, name_hash: u64, wild_sync_only: Option<bool>, mut on_hit: impl FnMut(&Arc<HookSnap>) -> Result<R, ()>,
+  ) -> Result<Option<R>, ()> {
+    match EVENT_TLS.try_with(|tls| self.try_fast_snap_with_tls::<E, R>(tls, shard, name_hash, wild_sync_only, &mut on_hit)) {
+      Ok(res) => res,
+      Err(_) => self.try_fast_snap_tls_fallback::<E, R>(shard, name_hash, wild_sync_only, on_hit),
+    }
+  }
+  #[cold]
+  #[inline(never)]
+  fn try_fast_snap_tls_fallback<E: EventKey, R>(
+    &self, shard: &EventShard, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>,
+  ) -> Result<Option<R>, ()> {
+    self.try_fast_snap::<E, R>(shard, name_hash, wild_sync_only, on_hit)
+  }
+  #[inline(always)]
   pub(super) fn try_fast_snap<E: EventKey, R>(&self, shard: &EventShard, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>) -> Result<Option<R>, ()> {
     let fs_guard = shard.fast_snap.load();
     if let Some(snap) = fs_guard.as_ref().and_then(|s| s.lookup(name_hash, E::NAME)) {
@@ -287,7 +314,7 @@ impl EventBus {
   }
   #[inline(always)]
   fn delta_wild_count(&self, idx: usize, bit: u64, add: bool) {
-    let (count, lock_mu) = (&self.wildcards.counts[idx], &self.wildcards.locks[idx]);
+    let (count, lock_mu) = (&self.wild_counts[idx], &self.wild_locks[idx]);
     let fast =
       if add { count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then_some(n + 1)) } else { count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 1).then_some(n - 1)) };
     if fast.is_err() {
@@ -322,8 +349,10 @@ impl EventBus {
     };
     let (mut removed, mut had_wild) = (Vec::new(), false);
     let mut rm_wild = |wk: Option<&WildcardKey>, out: &mut Vec<Arc<HookEntry>>| {
-      if self.wildcards.has_any_for(false) {
-        let r = self.wildcards.remove_matching(wk, pred);
+      if self.has_wild_for(false)
+        && let Some(w) = self.wildcards_opt()
+      {
+        let r = w.remove_matching(wk, pred);
         had_wild = !r.is_empty();
         out.extend(r);
       }
@@ -334,6 +363,6 @@ impl EventBus {
       None => (self.shards.iter().for_each(|sh| removed.extend(sh.remove_matching(None, pred))), rm_wild(None, &mut removed)).0,
     }
     let count = removed.iter().filter(|h| h.state.swap(STATE_DEAD, Ordering::SeqCst) != STATE_DEAD).inspect(|h| (h.teardown(true), self.delta_live(h.handler.wild_bits(), false)).0).count();
-    (had_wild.then(|| self.wildcards.ensure_clean()), count).1
+    (had_wild.then(|| self.wildcards_opt().map(WildcardRegistry::ensure_clean)), count).1
   }
 }

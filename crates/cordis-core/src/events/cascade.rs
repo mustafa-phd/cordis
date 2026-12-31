@@ -22,6 +22,8 @@ use std::{
   time::Duration,
 };
 
+struct AlreadyTracedPanic(Box<dyn std::any::Any + Send>);
+
 type CascadeCalled = Result<AtomicU64, Box<[AtomicBool]>>;
 type TracedCascadeLayer<P, O> = (usize, Arc<HookEntry>, Option<TypedAsyncCascade<P, O>>);
 type TracedCascadeFuture<'a, O> = BoxFuture<'a, (Result<O, CoreError>, Option<TraceOutput>)>;
@@ -34,10 +36,10 @@ fn new_cascade_called(len: usize) -> CascadeCalled {
 fn cascade_mark_dup<O: Send + 'static>(called: &CascadeCalled, idx: usize, name: &'static str) -> Option<BoxFuture<'static, Result<O, CoreError>>> {
   let dup = idx > 0
     && match called {
-      Ok(b) => (b.fetch_or(1u64 << (idx - 1), Ordering::AcqRel) & (1u64 << (idx - 1))) != 0,
-      Err(a) => a[idx - 1].swap(true, Ordering::AcqRel),
+      Ok(b) => (b.fetch_or(1u64 << (idx - 1), Ordering::Relaxed) & (1u64 << (idx - 1))) != 0,
+      Err(a) => a[idx - 1].swap(true, Ordering::Relaxed),
     };
-  dup.then(|| Box::pin(ready(Err(CoreError::custom(format!("{name} next() called multiple times"))))) as BoxFuture<'static, _>)
+  dup.then(|| cascade_dup_err(name))
 }
 #[inline]
 fn cascade_invoke_inner<O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
@@ -48,34 +50,15 @@ fn cascade_invoke_inner<O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Res
     |f| catch_sync(name, || Ok(f())).unwrap_or_else(|e| Box::pin(ready(Err(e)))),
   )
 }
-
-trait CascadeDriver<O: Send + 'static>: Send + Sync + 'static {
-  fn name(&self) -> &'static str;
-  fn len(&self) -> usize;
-  fn called(&self) -> &CascadeCalled;
-  fn run_layer(&self, idx: usize, make_next: impl FnOnce() -> AsyncNext<O>) -> Option<BoxFuture<'static, Result<O, CoreError>>>;
-  fn invoke_inner(&self, is_terminal_dup: bool) -> BoxFuture<'static, Result<O, CoreError>>;
-}
-
 #[inline]
-fn drive_cascade_step<O: Send + 'static, D: CascadeDriver<O>>(driver: &Arc<D>, idx: usize) -> BoxFuture<'static, Result<O, CoreError>> {
-  let len = driver.len();
-  if idx >= len {
-    return driver.invoke_inner(idx > 0);
+fn invoke_inner_slot<O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
+  slot: &Mutex<Option<F>>, name: &'static str, is_terminal_dup: bool,
+) -> BoxFuture<'static, Result<O, CoreError>> {
+  match lock(slot).take() {
+    Some(f) => catch_sync(name, || Ok(f())).unwrap_or_else(|e| Box::pin(ready(Err(e)))),
+    None if is_terminal_dup => cascade_dup_err(name),
+    None => cascade_invoke_inner::<O, F>(name, None),
   }
-  if let Some(err) = cascade_mark_dup(driver.called(), idx, driver.name()) {
-    return err;
-  }
-  for cur in idx..len {
-    let next_idx = cur + 1;
-    if let Some(fut) = driver.run_layer(cur, || {
-      let d = Arc::clone(driver);
-      Arc::new(move || drive_cascade_step(&d, next_idx))
-    }) {
-      return fut;
-    }
-  }
-  driver.invoke_inner(false)
 }
 
 struct CascadeState<L, O, R, F> {
@@ -86,34 +69,33 @@ struct CascadeState<L, O, R, F> {
   called: CascadeCalled,
   _marker: std::marker::PhantomData<fn() -> O>,
 }
-impl<
+#[inline]
+fn drive_cascade_step<
   L: Send + Sync + 'static,
   O: Send + 'static,
   R: Fn(&L, &dyn Fn() -> AsyncNext<O>) -> Option<BoxFuture<'static, Result<O, CoreError>>> + Send + Sync + 'static,
   F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static,
-> CascadeDriver<O> for CascadeState<L, O, R, F>
-{
-  fn name(&self) -> &'static str {
-    self.name
+>(
+  state: &Arc<CascadeState<L, O, R, F>>, idx: usize,
+) -> BoxFuture<'static, Result<O, CoreError>> {
+  let len = state.layers.len();
+  if idx >= len {
+    return invoke_inner_slot(&state.inner, state.name, idx > 0);
   }
-  fn len(&self) -> usize {
-    self.layers.len()
+  if let Some(err) = cascade_mark_dup(&state.called, idx, state.name) {
+    return err;
   }
-  fn called(&self) -> &CascadeCalled {
-    &self.called
-  }
-  fn run_layer(&self, idx: usize, make_next: impl FnOnce() -> AsyncNext<O>) -> Option<BoxFuture<'static, Result<O, CoreError>>> {
-    let cell = std::cell::Cell::new(Some(make_next));
-    let call_next = || cell.take().expect("cascade make_next called once")();
-    (self.run)(&self.layers[idx], &call_next)
-  }
-  fn invoke_inner(&self, is_terminal_dup: bool) -> BoxFuture<'static, Result<O, CoreError>> {
-    match lock(&self.inner).take() {
-      Some(f) => catch_sync(self.name, || Ok(f())).unwrap_or_else(|e| Box::pin(ready(Err(e)))),
-      None if is_terminal_dup => cascade_dup_err(self.name),
-      None => cascade_invoke_inner::<O, F>(self.name, None),
+  for cur in idx..len {
+    let next_idx = cur + 1;
+    let call_next = || {
+      let d = Arc::clone(state);
+      Arc::new(move || drive_cascade_step(&d, next_idx)) as AsyncNext<O>
+    };
+    if let Some(fut) = (state.run)(&state.layers[cur], &call_next) {
+      return fut;
     }
   }
+  invoke_inner_slot(&state.inner, state.name, false)
 }
 pub(crate) fn run_cascade<
   L: Send + Sync + 'static,
@@ -128,49 +110,52 @@ pub(crate) fn run_cascade<
   drive_cascade_step(&state, 0)
 }
 
-struct FastCascadeRun<P, O, F> {
-  fast: FastCascade<P, O>,
+struct FastCascadeStep<P, O, F> {
+  bus: Arc<EventBus>,
+  shard_idx: usize,
+  snap_ep: u64,
   snap: Arc<HookSnap>,
   payload: Arc<P>,
   scope: Option<Box<Scope>>,
   name: &'static str,
-  inner: Mutex<Option<F>>,
-  called: CascadeCalled,
+  inner: F,
+  _out: std::marker::PhantomData<fn() -> O>,
 }
-impl<P: Send + Sync + 'static, O: Send + Sync + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static> CascadeDriver<O> for FastCascadeRun<P, O, F> {
-  #[inline]
-  fn name(&self) -> &'static str {
-    self.name
-  }
-  #[inline]
-  fn len(&self) -> usize {
-    self.fast.as_slice().len()
-  }
-  #[inline]
-  fn called(&self) -> &CascadeCalled {
-    &self.called
-  }
-  #[inline]
-  fn run_layer(&self, idx: usize, make_next: impl FnOnce() -> AsyncNext<O>) -> Option<BoxFuture<'static, Result<O, CoreError>>> {
-    if let Some(sc) = self.scope.as_ref()
-      && !scope_tag_matches(self.snap.cold.scopes[idx], &sc.0)
-    {
-      return None;
+#[inline]
+fn fast_cascade_next<P: Send + Sync + 'static, O: Send + Sync + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
+  step: FastCascadeStep<P, O, F>, idx: usize,
+) -> AsyncNext<O> {
+  let name = step.name;
+  let slot = Mutex::new(Some(step));
+  Arc::new(move || {
+    let Some(step) = lock(&slot).take() else { return cascade_dup_err(name) };
+    let Some(fast) = step.snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<P, O>>()) else {
+      return cascade_invoke_inner(name, Some(step.inner));
+    };
+    let slice = fast.as_slice();
+    let len = slice.len();
+    let shard_ep = &step.bus.shards[step.shard_idx].dispose_epoch;
+    for cur in idx..len {
+      if let Some(sc) = step.scope.as_ref()
+        && !scope_tag_matches(step.snap.cold.scopes[cur], &sc.0)
+      {
+        continue;
+      }
+      if TypeId::of::<P>() == TypeId::of::<FiberErrorReport>() && !step.snap.entries[cur].allows_payload(&*step.payload) {
+        continue;
+      }
+      if shard_ep.load(Ordering::Relaxed) != step.snap_ep && !EventBus::check_entry_alive_cold(&step.snap.entries, cur) {
+        continue;
+      }
+      if cur + 1 >= len {
+        return (slice[cur])(step.payload, terminal_next(name, step.inner));
+      }
+      let f = Arc::clone(&slice[cur]);
+      let p = Arc::clone(&step.payload);
+      return f(p, fast_cascade_next(step, cur + 1));
     }
-    let entry = &self.snap.entries[idx];
-    if (TypeId::of::<P>() == TypeId::of::<FiberErrorReport>() && !entry.allows_payload(&*self.payload)) || !entry.is_alive() {
-      return None;
-    }
-    Some((self.fast.as_slice()[idx])(Arc::clone(&self.payload), make_next()))
-  }
-  #[inline]
-  fn invoke_inner(&self, is_terminal_dup: bool) -> BoxFuture<'static, Result<O, CoreError>> {
-    match lock(&self.inner).take() {
-      Some(f) => catch_sync(self.name, || Ok(f())).unwrap_or_else(|e| Box::pin(ready(Err(e)))),
-      None if is_terminal_dup => cascade_dup_err(self.name),
-      None => cascade_invoke_inner::<O, F>(self.name, None),
-    }
-  }
+    cascade_invoke_inner(name, Some(step.inner))
+  })
 }
 
 #[cold]
@@ -196,7 +181,7 @@ impl Context {
     let shard = bus.shard_hashed(nh);
     let scope = &self.inner.scope;
     let mut args = Some((payload, inner));
-    let built = bus.try_fast_snap::<E, _>(shard, nh, None, |snap| {
+    let mut build = |snap: &Arc<HookSnap>| {
       let fast = snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>()).ok_or(())?;
       let (payload, inner) = args.take().ok_or(())?;
       match fast {
@@ -207,22 +192,14 @@ impl Context {
           }
           Ok(Some(f(payload, terminal_next(E::NAME, inner))))
         }
-        FastSlice::Two([f0, f1]) if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch => {
-          let slot1 = Mutex::new(Some((Arc::clone(&payload), inner, Arc::clone(f1), Arc::clone(&snap.entries[1]))));
-          let next1: AsyncNext<E::Output> = Arc::new(move || {
-            let Some((p, inn, f1, e1)) = lock(&slot1).take() else { return cascade_dup_err(E::NAME) };
-            if e1.is_alive() { f1(p, terminal_next(E::NAME, inn)) } else { cascade_invoke_inner(E::NAME, Some(inn)) }
-          });
-          Ok(Some(f0(payload, next1)))
-        }
         FastSlice::Two(_) | FastSlice::Many(_) => {
           let slice = fast.as_slice();
           let all_unscoped = snap.all_unscoped();
+          let snap_ep = snap.dispose_epoch();
           let first_idx = if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
             Some(0)
           } else {
             let target_scope: &[u64] = &scope.0;
-            let snap_ep = snap.dispose_epoch();
             (0..slice.len()).find(|&i| EventBus::fast_entry_eligible(snap, &shard.dispose_epoch, all_unscoped, target_scope, snap_ep, i, payload.as_ref()))
           };
           let Some(i0) = first_idx else {
@@ -230,24 +207,26 @@ impl Context {
             return Ok(None);
           };
           let next_idx = i0 + 1;
-          let next: AsyncNext<E::Output> = if next_idx >= slice.len() {
-            terminal_next(E::NAME, inner)
-          } else {
-            let run = Arc::new(FastCascadeRun {
-              fast: fast.clone(),
-              snap: Arc::clone(snap),
-              payload: Arc::clone(&payload),
-              scope: (!all_unscoped).then(|| Box::new(scope.clone())),
-              name: E::NAME,
-              inner: Mutex::new(Some(inner)),
-              called: new_cascade_called(slice.len()),
-            });
-            Arc::new(move || drive_cascade_step(&run, next_idx))
+          if next_idx >= slice.len() {
+            return Ok(Some((slice[i0])(payload, terminal_next(E::NAME, inner))));
+          }
+          let p0 = Arc::clone(&payload);
+          let step = FastCascadeStep {
+            bus: Arc::clone(bus),
+            shard_idx: EventBus::shard_idx(nh),
+            snap_ep,
+            snap: Arc::clone(snap),
+            payload,
+            scope: (!all_unscoped).then(|| Box::new(scope.clone())),
+            name: E::NAME,
+            inner,
+            _out: std::marker::PhantomData,
           };
-          Ok(Some((slice[i0])(payload, next)))
+          Ok(Some((slice[i0])(p0, fast_cascade_next(step, next_idx))))
         }
       }
-    });
+    };
+    let built = bus.try_fast_snap_tls::<E, _>(shard, nh, None, &mut build);
     match built {
       Ok(Some(Some(fut))) => AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, E::NAME))),
       Ok(_) => match args {
@@ -334,13 +313,17 @@ impl Context {
                   let res = match AssertUnwindSafe(fut).catch_unwind().await {
                     Ok(res) => res,
                     Err(p) => {
+                      if p.is::<AlreadyTracedPanic>() {
+                        lock(&st_fut).0[slot_idx].1 = Some(span.finish(false, None));
+                        std::panic::resume_unwind(p);
+                      }
                       let msg = p.downcast_ref::<&str>().copied().or_else(|| p.downcast_ref::<String>().map(String::as_str)).unwrap_or("non-string panic payload").to_owned();
                       let err_str = CoreError::from_panic(Box::new(msg), E::NAME).to_string();
                       {
                         let mut s = lock(&st_fut);
                         (s.4, s.0[slot_idx].1) = (true, Some(span.finish(false, Some(err_str))));
                       }
-                      std::panic::resume_unwind(p);
+                      std::panic::resume_unwind(Box::new(AlreadyTracedPanic(p)));
                     }
                   };
                   let (stopped, mut s) = (!next_called.load(Ordering::Acquire) && res.is_ok(), lock(&st_fut));
@@ -353,7 +336,13 @@ impl Context {
         },
         inner,
       );
-      let res = catch_async_res(E::NAME, || fut).await;
+      let res = AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| {
+        let raw = match p.downcast::<AlreadyTracedPanic>() {
+          Ok(wrapped) => wrapped.0,
+          Err(orig) => orig,
+        };
+        Err(CoreError::from_panic(raw, E::NAME))
+      });
       let rep = trace_st.and_then(|(st, _)| {
         let mut s = lock(&st);
         let reason = if s.4 || res.is_err() { SkipReason::PriorError } else { SkipReason::PropagationStopped };
