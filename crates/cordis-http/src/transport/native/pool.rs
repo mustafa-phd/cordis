@@ -267,6 +267,7 @@ pub(super) struct WorkerEnv {
   pub(super) next_ticket: Rc<Cell<u64>>,
   pub(super) race_io_cfg: SharedCfg,
   pub(super) dns: SsrfDnsCache,
+  pub(super) local_custom_dns_caches: Rc<RefCell<LruCache<usize, (u64, SsrfDnsCache)>>>,
   pub(super) custom_dns_caches: CustomDnsCacheMap,
   pub(super) next_custom_dns_id: Arc<AtomicU64>,
   pub(super) pin_ttl: Duration,
@@ -279,19 +280,28 @@ impl WorkerEnv {
   pub(super) fn active_dns(&self, custom: Option<&SharedDnsResolver>) -> (u64, SsrfDnsCache) {
     let Some(resolver) = custom else { return (0, self.dns.clone()) };
     let key = resolver.ptr_id();
-    if let Ok(mut guard) = self.custom_dns_caches.lock() {
+    if let Some((id, cache)) = self.local_custom_dns_caches.borrow_mut().get(&key)
+      && cache.uses_resolver(resolver.as_arc())
+    {
+      return (*id, cache.clone());
+    }
+    let pair = if let Ok(mut guard) = self.custom_dns_caches.lock() {
       if let Some((id, cache)) = guard.get(&key)
         && cache.uses_resolver(resolver.as_arc())
       {
-        return (*id, cache.clone());
+        (*id, cache.clone())
+      } else {
+        let id = self.next_custom_dns_id.fetch_add(1, Ordering::Relaxed);
+        let cache = SsrfDnsCache::with_config_and_async_resolver(DnsCacheConfig { ttl: self.pin_ttl, ..DnsCacheConfig::default() }, Arc::clone(resolver.as_arc()));
+        guard.insert(key, (id, cache.clone()));
+        (id, cache)
       }
+    } else {
       let id = self.next_custom_dns_id.fetch_add(1, Ordering::Relaxed);
-      let cache = SsrfDnsCache::with_config_and_async_resolver(DnsCacheConfig { ttl: self.pin_ttl, ..DnsCacheConfig::default() }, Arc::clone(resolver.as_arc()));
-      guard.insert(key, (id, cache.clone()));
-      return (id, cache);
-    }
-    let id = self.next_custom_dns_id.fetch_add(1, Ordering::Relaxed);
-    (id, SsrfDnsCache::with_config_and_async_resolver(DnsCacheConfig { ttl: self.pin_ttl, ..DnsCacheConfig::default() }, Arc::clone(resolver.as_arc())))
+      (id, SsrfDnsCache::with_config_and_async_resolver(DnsCacheConfig { ttl: self.pin_ttl, ..DnsCacheConfig::default() }, Arc::clone(resolver.as_arc())))
+    };
+    self.local_custom_dns_caches.borrow_mut().insert(key, pair.clone());
+    pair
   }
 }
 fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>) -> Client {

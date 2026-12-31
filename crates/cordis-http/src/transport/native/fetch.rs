@@ -1,14 +1,14 @@
 use super::connect::{HAPPY_EYEBALLS_DELAY, PreconnectGuard, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
 use super::errors::{classify_client_error, classify_dns_error, classify_io_error, classify_payload_error, classify_ssrf_error, net_err};
 use super::pool::{AuthorityKeyRef, ClientPoolKeyRef, PoolKeyBase, PoolTarget, TcpSocketOptions, WorkerEnv, build_dedicated_client, get_or_build_client};
-use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, bytes_to_native, native_to_bytes, ready_trailers};
+use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, bytes_to_native, native_to_bytes};
 use crate::proxy::ProxyScheme;
 use crate::security::{SSRF_BLOCKED_PREFIX, is_blocked_ip};
 use crate::settings::{HttpVersionPolicy, duration_to_ms, validate_tcp_keepalive};
 use crate::transport::FetchInit;
 use crate::transport::h1_wire::{parse_content_length, trim_ows};
 use crate::transport::proxy_wire::TlsArg;
-use crate::transport::trailer_wire::{INTERNAL_TRAILER_ID_HEADER, PendingReqTrailers, TrailersRx, TrailersTx, parse_trailer_id};
+use crate::transport::trailer_wire::{INTERNAL_TRAILER_ID_HEADER, PendingReqTrailers, SlotState, TrailersRx, TrailersTx, parse_trailer_id};
 use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HeaderReplay, headers::HttpHeaders, url::sanitize_parsed_url, url::sanitize_parsed_url_owned};
 use cordis_core::AbortSignal;
 use futures_util::{FutureExt, StreamExt, future, stream};
@@ -391,15 +391,14 @@ pub(super) async fn execute_fetch(
     let has_te = resp_headers.contains_ntex(&TRANSFER_ENCODING);
     let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !has_te);
     let raw_trailer_id = resp_headers.remove(INTERNAL_TRAILER_ID_HEADER);
-    let h1_trailers_rx: Option<TrailersRx> = (http_version == Some(HttpVersion::Http11) && has_te && !is_empty)
-      .then(|| raw_trailer_id.and_then(|vals| vals.first().and_then(|s| parse_trailer_id(s))).and_then(|id| env.trailer_registry.take(id)))
-      .flatten();
+    let is_h1_chunked = http_version == Some(HttpVersion::Http11) && has_te && !is_empty;
+    let h1_trailers: Option<SlotState> = is_h1_chunked.then(|| raw_trailer_id.and_then(|vals| vals.first().and_then(|s| parse_trailer_id(s))).and_then(|id| env.trailer_registry.take(id))).flatten();
     let sanitized_url = sanitize_parsed_url_owned(url);
     let payload = resp.take_payload();
-    Ok((payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, is_empty, is_upgrade, decl_len, h1_trailers_rx))
+    Ok((payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, is_empty, is_upgrade, decl_len, is_h1_chunked, h1_trailers))
   };
   let Ok(head_res) = crate::select_either(head_fut, reply.closed()).await else { return };
-  let (mut payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, is_empty, is_upgrade, decl_len, h1_trailers_rx) = match head_res {
+  let (mut payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, is_empty, is_upgrade, decl_len, is_h1_chunked, h1_trailers) = match head_res {
     Ok(v) => v,
     Err(e) => return drop(reply.send(Err(e))),
   };
@@ -435,10 +434,15 @@ pub(super) async fn execute_fetch(
       1 => ResponseBody::from_bytes(native_to_bytes(chunks.pop().unwrap_or_default())),
       _ => ResponseBody::from_bytes(chunks.into_iter().fold(bytes::BytesMut::with_capacity(buffered_len), |mut f, c| (f.extend_from_slice(&c), f).1).freeze()),
     };
-    if let Some(rx) = h1_trailers_rx {
-      body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), sanitized_url.clone()));
-    } else if let Some(h2_tr) = payload.take_trailers().filter(|m| !m.is_empty()) {
-      body.set_trailers(ready_trailers(Some(HttpHeaders::from_ntex_owned(h2_tr))));
+    match h1_trailers {
+      Some(SlotState::Ready(headers)) => body.set_ready_trailers(headers),
+      Some(SlotState::Pending(rx)) => body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), sanitized_url.clone())),
+      None if is_h1_chunked => body.set_ready_trailers(None),
+      None => {
+        if let Some(h2_tr) = payload.take_trailers().filter(|m| !m.is_empty()) {
+          body.set_ready_trailers(Some(HttpHeaders::from_ntex_owned(h2_tr)));
+        }
+      }
     }
     return drop(reply.send(Ok(finish_resp(body, sanitized_url))));
   }
@@ -457,12 +461,16 @@ pub(super) async fn execute_fetch(
   });
   let body = if chunks.is_empty() { ResponseBody::from_stream(rx_stream) } else { ResponseBody::from_stream(buf_stream(chunks).chain(rx_stream)) };
   let mut h2_trailers_tx = None;
-  if let Some(rx) = h1_trailers_rx {
-    body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), sanitized_url.clone()));
-  } else if matches!(payload, ntex::http::Payload::H2(_)) {
-    let (ttx, trx) = oneshot::channel();
-    body.set_trailers(rx_to_trailers_fut(trx, init.method.clone(), sanitized_url.clone()));
-    h2_trailers_tx = Some(ttx);
+  match h1_trailers {
+    Some(SlotState::Ready(headers)) => body.set_ready_trailers(headers),
+    Some(SlotState::Pending(rx)) => body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), sanitized_url.clone())),
+    None if is_h1_chunked => body.set_ready_trailers(None),
+    None if matches!(payload, ntex::http::Payload::H2(_)) => {
+      let (ttx, trx) = oneshot::channel();
+      body.set_trailers(rx_to_trailers_fut(trx, init.method.clone(), sanitized_url.clone()));
+      h2_trailers_tx = Some(ttx);
+    }
+    None => {}
   }
   let url_str = sanitized_url.clone();
   let out = finish_resp(body, sanitized_url);
