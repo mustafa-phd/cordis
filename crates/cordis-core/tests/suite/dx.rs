@@ -92,7 +92,7 @@ async fn plugin_trait_default_and_explicit_config_with_hot_update_and_disposal()
 
   let opts = FiberOptions { apply_timeout: Some(Duration::from_secs(5)), dispose_timeout: Some(Duration::from_secs(5)) };
   let consumer = root.plugin_with_options(AsyncConsumerPlugin { seen: Arc::clone(&seen), async_disposed: Arc::clone(&async_disposed) }, "world".to_owned(), opts).unwrap();
-  assert!(matches!(consumer.settle().await, FiberSnapshot::Pending { missing } if missing == vec!["dx:greeting"]));
+  assert!(matches!(consumer.settle().await, FiberSnapshot::Pending { missing, contended } if missing == vec!["dx:greeting"] && contended.is_empty()));
 
   let greeter = root.plugin(GreeterPlugin { disposed: Arc::clone(&disposed), updates: Arc::clone(&updates) }).unwrap();
   greeter.await_active().await.unwrap();

@@ -158,7 +158,7 @@ impl ServiceRegistryInner {
       let guard = self.by_name[self.shard_idx(cur.1, cur.2)].load();
       let Some(cell) = guard.get(&cur.0, cur.2) else { return Err((cur.0, false)) };
       let e_guard = cell.load();
-      let Some(e) = e_guard.as_deref() else { return Err((cur.0, false)) };
+      let Some(e) = e_guard.as_deref().filter(|e| !matches!(e.data, SlotData::Reserved)) else { return Err((cur.0, false)) };
       if let Break(out) = step(hop, &cur.0, e) {
         return Ok(out);
       }

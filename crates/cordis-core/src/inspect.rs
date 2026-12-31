@@ -110,7 +110,7 @@ impl ValidationOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ValidationIssue {
-  PendingFiber { fiber_id: u64, fiber_name: String, missing: Vec<String> },
+  PendingFiber { fiber_id: u64, fiber_name: String, missing: Vec<String>, contended: Vec<String> },
   MissingRequiredDependency { fiber_id: u64, fiber_name: String, service_name: String, realm: RealmId },
   FailedFiber { fiber_id: u64, fiber_name: String, reason: String },
   DanglingAlias { alias: String, realm: RealmId, target: String, target_realm: RealmId, hop_limit_exceeded: bool },
@@ -119,8 +119,12 @@ pub enum ValidationIssue {
 impl fmt::Display for ValidationIssue {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::PendingFiber { fiber_id, fiber_name, missing } if missing.is_empty() => write!(f, "fiber <{fiber_name}> (#{fiber_id}) is pending"),
-      Self::PendingFiber { fiber_id, fiber_name, missing } => write!(f, "fiber <{fiber_name}> (#{fiber_id}) is pending: missing {}", missing.join(", ")),
+      Self::PendingFiber { fiber_id, fiber_name, missing, contended } => match (missing.is_empty(), contended.is_empty()) {
+        (true, true) => write!(f, "fiber <{fiber_name}> (#{fiber_id}) is pending"),
+        (false, true) => write!(f, "fiber <{fiber_name}> (#{fiber_id}) is pending: missing {}", missing.join(", ")),
+        (true, false) => write!(f, "fiber <{fiber_name}> (#{fiber_id}) is pending: contended {}", contended.join(", ")),
+        (false, false) => write!(f, "fiber <{fiber_name}> (#{fiber_id}) is pending: missing {}; contended {}", missing.join(", "), contended.join(", ")),
+      },
       Self::MissingRequiredDependency { fiber_id, fiber_name, service_name, .. } => write!(f, "fiber <{fiber_name}> (#{fiber_id}) has missing required dependency \"{service_name}\""),
       Self::FailedFiber { fiber_id, fiber_name, reason } => write!(f, "fiber <{fiber_name}> (#{fiber_id}) failed: {reason}"),
       Self::DanglingAlias { alias, target, hop_limit_exceeded: true, .. } => write!(f, "alias \"{alias}\" exceeded hop limit resolving \"{target}\""),
@@ -180,8 +184,8 @@ impl ContainerSnapshot {
     for fiber in &self.fibers {
       fiber_map.insert(fiber.id, fiber);
       match &fiber.snapshot {
-        FiberSnapshot::Pending { missing } if options.check_pending => {
-          issues.push(ValidationIssue::PendingFiber { fiber_id: fiber.id, fiber_name: fiber.name.clone(), missing: missing.clone() });
+        FiberSnapshot::Pending { missing, contended } if options.check_pending => {
+          issues.push(ValidationIssue::PendingFiber { fiber_id: fiber.id, fiber_name: fiber.name.clone(), missing: missing.clone(), contended: contended.clone() });
         }
         FiberSnapshot::Failed { reason } if options.check_failed => {
           issues.push(ValidationIssue::FailedFiber { fiber_id: fiber.id, fiber_name: fiber.name.clone(), reason: reason.clone() });

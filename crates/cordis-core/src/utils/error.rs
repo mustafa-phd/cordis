@@ -29,7 +29,7 @@ impl std::error::Error for AggregateError {}
 pub enum CoreError {
   NotRunning,
   Disposed,
-  Pending(Vec<String>),
+  Pending { missing: Vec<String>, contended: Vec<String> },
   AsyncDisposalRequired,
   StaleContext { expected: u64, actual: u64 },
   Timeout { component: Option<String>, phase: String, timeout_ms: Option<u64> },
@@ -71,8 +71,12 @@ impl fmt::Display for CoreError {
     match self {
       Self::NotRunning => f.write_str("fiber is not running"),
       Self::Disposed => f.write_str("fiber has been disposed"),
-      Self::Pending(m) if m.is_empty() => f.write_str("fiber is pending"),
-      Self::Pending(m) => write!(f, "fiber is pending: missing {}", m.join(", ")),
+      Self::Pending { missing, contended } => match (missing.is_empty(), contended.is_empty()) {
+        (true, true) => f.write_str("fiber is pending"),
+        (false, true) => write!(f, "fiber is pending: missing {}", missing.join(", ")),
+        (true, false) => write!(f, "fiber is pending: contended {}", contended.join(", ")),
+        (false, false) => write!(f, "fiber is pending: missing {}; contended {}", missing.join(", "), contended.join(", ")),
+      },
       Self::AsyncDisposalRequired => f.write_str("async disposal required: call dispose().await instead of dispose_sync()"),
       Self::StaleContext { expected, actual } => write!(f, "stale context: fiber is at generation {expected}, but context has generation {actual}"),
       Self::Timeout { component, phase, timeout_ms } => {

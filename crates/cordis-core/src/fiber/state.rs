@@ -5,7 +5,7 @@ use crate::{
   events::{EventBus, HookEntry},
   inspect::{DependencyEdge, FiberInfo},
   reflect::{Inject, RealmId, declared_provisions, empty_inject},
-  service::{BindingChain, BindingChainIds, ServiceBinding},
+  service::{BindingChain, BindingChainIds, ReservedSlot, ServiceBinding},
   utils::{
     AbortSignal, AnyArc, Chain, CoreError, EffectLabel, IdPath, Key, RealmMap, catch_sync,
     lock::{read, write},
@@ -73,7 +73,7 @@ impl FiberState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FiberSnapshot {
-  Pending { missing: Vec<String> },
+  Pending { missing: Vec<String>, contended: Vec<String> },
   Loading,
   Active,
   Failed { reason: String },
@@ -116,6 +116,7 @@ pub(super) struct DisposedCleanup {
   pub(super) has_provider_entry: bool,
   pub(super) contender_keys: Vec<(Arc<str>, RealmId)>,
   pub(super) withheld_contender_keys: Vec<(Arc<str>, RealmId)>,
+  pub(super) reserved_provisions: Vec<ReservedSlot>,
   pub(super) dependencies: RealmMap<BindingChain>,
   pub(super) combined_leases: CombinedLeaseBackrefs,
 }
@@ -153,6 +154,7 @@ pub(super) struct CleanupParts {
   pub(super) tasks_cancel: Option<AbortSignal>,
   pub(super) disposables: Chain<DisposableSlot>,
   pub(super) provisions: RealmMap<Arc<ServiceBinding>>,
+  pub(super) reserved_provisions: Vec<ReservedSlot>,
   pub(super) combined_leases: CombinedLeaseBackrefs,
 }
 
@@ -163,6 +165,7 @@ pub(super) struct FiberCold {
   pub(super) failure: Option<CoreError>,
   pub(super) update_hooks: Chain<Arc<UpdateHookEntry>>,
   pub(super) provisions: RealmMap<Arc<ServiceBinding>>,
+  pub(super) reserved_provisions: Vec<ReservedSlot>,
   pub(super) dependencies: RealmMap<BindingChain>,
   pub(super) optional_ids: Vec<(String, Option<BindingChainIds>)>,
   pub(super) contender_keys: Vec<(Arc<str>, RealmId)>,
@@ -202,6 +205,10 @@ impl FiberData {
     self.cold.as_deref().is_some_and(|c| !c.provisions.is_empty())
   }
   #[inline]
+  pub(super) fn has_reserved_provisions(&self) -> bool {
+    self.cold.as_deref().is_some_and(|c| !c.reserved_provisions.is_empty())
+  }
+  #[inline]
   pub(super) fn has_pending_update(&self) -> bool {
     self.cold.as_deref().is_some_and(|c| c.pending_update.is_some())
   }
@@ -226,11 +233,11 @@ impl FiberData {
     }
   }
   pub(super) fn take_cleanup_parts(&mut self) -> CleanupParts {
-    let (signal, tasks_cancel, provisions, combined_leases) = match self.cold.as_deref_mut() {
-      Some(c) => (c.signal.take(), c.tasks_cancel.take(), std::mem::take(&mut c.provisions), std::mem::take(&mut c.combined_leases)),
-      None => (None, None, RealmMap::default(), Vec::new()),
+    let (signal, tasks_cancel, provisions, reserved_provisions, combined_leases) = match self.cold.as_deref_mut() {
+      Some(c) => (c.signal.take(), c.tasks_cancel.take(), std::mem::take(&mut c.provisions), std::mem::take(&mut c.reserved_provisions), std::mem::take(&mut c.combined_leases)),
+      None => (None, None, RealmMap::default(), Vec::new(), Vec::new()),
     };
-    CleanupParts { signal, tasks_cancel, disposables: std::mem::take(&mut self.disposables), provisions, combined_leases }
+    CleanupParts { signal, tasks_cancel, disposables: std::mem::take(&mut self.disposables), provisions, reserved_provisions, combined_leases }
   }
   fn provision_keys(&self) -> Vec<(String, RealmId)> {
     self.cold.as_deref().map_or_else(Vec::new, |c| {
@@ -252,6 +259,8 @@ impl Drop for FiberInner {
     if let Some(c) = self.data.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).cold.as_deref_mut() {
       let keys = std::mem::take(&mut c.contender_keys);
       (!keys.is_empty()).then(|| self.root.services.remove_contender(self.id, &keys));
+      let reserved = std::mem::take(&mut c.reserved_provisions);
+      (!reserved.is_empty()).then(|| _ = self.root.services.release_reservations(&reserved, true));
     }
   }
 }
@@ -530,7 +539,7 @@ impl Fiber {
         let fiber_name = d.runtime.as_deref().and_then(|r| r.name.as_deref()).map_or_else(|| format!("fiber#{}", self.inner.id), str::to_owned);
         return Err(CoreError::custom(format!("component `{fiber_name}` attempted to provide undeclared service `{name}`")));
       }
-      let Some(inject) = d.inject.as_ref().filter(|i| i.has_required()).cloned() else {
+      let Some(inject) = d.inject.as_ref().filter(|i| !i.is_empty()).cloned() else {
         return Ok(());
       };
       let ctx = d.ctx.clone().unwrap_or_else(|| self.make_ctx(d.generation));
@@ -544,13 +553,18 @@ impl Fiber {
     self.inner.root.components.detect_cycle_for(self.id(), &self.name(), &snap.0, &snap.1, &snap.2)
   }
   pub(super) fn record_contender_key_inner(&self, name: &Arc<str>, realm: RealmId) -> bool {
+    self.record_contender_keys_inner(&[(Arc::clone(name), realm)])
+  }
+  pub(super) fn record_contender_keys_inner(&self, new_keys: &[(Arc<str>, RealmId)]) -> bool {
     let mut d = write(&self.inner.data);
     if d.disposed {
       return false;
     }
     let keys = &mut d.cold_mut().contender_keys;
-    if !keys.iter().any(|(n, r)| *r == realm && n.as_ref() == name.as_ref()) {
-      keys.push((Arc::clone(name), realm));
+    for (name, realm) in new_keys {
+      if !keys.iter().any(|(n, r)| *r == *realm && n.as_ref() == name.as_ref()) {
+        keys.push((Arc::clone(name), *realm));
+      }
     }
     true
   }

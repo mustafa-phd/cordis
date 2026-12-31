@@ -236,12 +236,12 @@ async fn same_id_try_replace_updates_alias_metadata_chained_replace_and_prunes_t
   assert_eq!(root.try_replace(&comp, comp.clone().with_name("v2").require::<SvcA>()).unwrap().len(), 1);
   root.flush().await;
   assert_eq!(f1.name(), "v2");
-  assert!(matches!(f1.snapshot(), FiberSnapshot::Pending { ref missing } if missing == &vec!["svc_a".to_owned()]));
+  assert!(matches!(f1.snapshot(), FiberSnapshot::Pending { ref missing, ref contended } if missing == &vec!["svc_a".to_owned()] && contended.is_empty()));
 
   let f2 = root.use_component(comp.clone()).unwrap();
   root.flush().await;
   assert_eq!(f2.name(), "v2");
-  assert!(matches!(f2.snapshot(), FiberSnapshot::Pending { ref missing } if missing == &vec!["svc_a".to_owned()]));
+  assert!(matches!(f2.snapshot(), FiberSnapshot::Pending { ref missing, ref contended } if missing == &vec!["svc_a".to_owned()] && contended.is_empty()));
 
   let _prov_a = root.provide(Arc::new(SvcA)).unwrap();
   f1.await_active().await.unwrap();
@@ -254,7 +254,7 @@ async fn same_id_try_replace_updates_alias_metadata_chained_replace_and_prunes_t
   let f3 = root.use_component(comp.clone()).unwrap();
   root.flush().await;
   assert_eq!(f3.name(), "b-v2");
-  assert!(matches!(f3.snapshot(), FiberSnapshot::Pending { ref missing } if missing == &vec!["svc_b".to_owned()]));
+  assert!(matches!(f3.snapshot(), FiberSnapshot::Pending { ref missing, ref contended } if missing == &vec!["svc_b".to_owned()] && contended.is_empty()));
 
   for f in [f1, f2, f3] {
     f.dispose().await.unwrap();
@@ -1853,7 +1853,7 @@ async fn try_replace_and_use_component_with_modified_clone_of_mounted_component_
   root.flush().await;
 
   assert_eq!(fiber_a.name(), "b_v2");
-  assert!(matches!(fiber_a.snapshot(), FiberSnapshot::Pending { ref missing } if missing == &vec!["svc_a".to_owned()]));
+  assert!(matches!(fiber_a.snapshot(), FiberSnapshot::Pending { ref missing, ref contended } if missing == &vec!["svc_a".to_owned()] && contended.is_empty()));
   assert_eq!((fiber_b.name().as_str(), fiber_b.state(), runs_b.load(Ordering::SeqCst)), ("b_v1", FiberState::Active, 1));
 
   let _prov_a = root.provide(Arc::new(SvcA)).unwrap();
@@ -1864,7 +1864,7 @@ async fn try_replace_and_use_component_with_modified_clone_of_mounted_component_
   let fiber_b_v3 = root.use_component(comp_b.clone().with_name("b_v3").require::<SvcB>()).unwrap();
   root.flush().await;
   assert_eq!(fiber_b_v3.name(), "b_v3");
-  assert!(matches!(fiber_b_v3.snapshot(), FiberSnapshot::Pending { ref missing } if missing == &vec!["svc_b".to_owned()]));
+  assert!(matches!(fiber_b_v3.snapshot(), FiberSnapshot::Pending { ref missing, ref contended } if missing == &vec!["svc_b".to_owned()] && contended.is_empty()));
   assert_eq!((fiber_b.name().as_str(), fiber_b.state()), ("b_v1", FiberState::Active));
 
   for f in [fiber_a, fiber_b, fiber_b_v3] {

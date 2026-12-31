@@ -9,7 +9,7 @@ mod resolve;
 pub use multi::MultiLifetime;
 pub(crate) use {
   init::ScopeStore,
-  registry::{BindingChain, BindingChainIds, MAX_ALIAS_HOPS, ServiceBinding, ServiceRegistryInner},
+  registry::{BindingChain, BindingChainIds, MAX_ALIAS_HOPS, ReservedSlot, ServiceBinding, ServiceRegistryInner},
 };
 
 use crate::{
@@ -250,6 +250,18 @@ impl ServiceRegistryInner {
   #[inline]
   pub(crate) fn wake_contenders(&self, name: &str, realm: RealmId) {
     self.wake_contenders_inner(name, realm);
+  }
+  #[inline]
+  pub(crate) fn is_slot_occupied_by_other(&self, name: &str, realm: RealmId, fiber_id: u64) -> bool {
+    self.is_slot_occupied_by_other_inner(name, realm, fiber_id)
+  }
+  #[inline]
+  pub(crate) fn reserve_slots(&self, fiber: &Fiber, ctx: &Context, provide: &[String]) -> Result<Vec<ReservedSlot>, Vec<String>> {
+    self.reserve_slots_inner(fiber, ctx, provide)
+  }
+  #[inline]
+  pub(crate) fn release_reservations(&self, reserved: &[ReservedSlot], wake: bool) -> Vec<(Arc<str>, RealmId)> {
+    self.release_reservations_inner(reserved, wake)
   }
   #[inline]
   pub(crate) fn update_watchers(&self, fiber: &Fiber, ctx: &Context, old_inject: &Inject, new_inject: &Inject) {

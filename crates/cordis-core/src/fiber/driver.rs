@@ -54,18 +54,20 @@ impl Fiber {
       }
     }
   }
-  fn run_sync_fallback_cleanup(&self, CleanupParts { signal, tasks_cancel, mut disposables, provisions, combined_leases }: CleanupParts, complete: bool) {
+  fn run_sync_fallback_cleanup(&self, CleanupParts { signal, tasks_cancel, mut disposables, provisions, reserved_provisions, combined_leases }: CleanupParts, complete: bool) {
     release_combined_lease_backrefs(combined_leases);
     if !provisions.is_empty() {
       self.detach_provisions_from_providers(&provisions);
       provisions.values().for_each(|b| _ = self.inner.root.services.unregister_binding(b, false, None));
     }
+    let released_res = if reserved_provisions.is_empty() { Vec::new() } else { self.inner.root.services.release_reservations(&reserved_provisions, false) };
     signal.into_iter().chain(tasks_cancel).for_each(|sig| sig.trigger(None));
     self.drain_disposables_sync(&mut disposables, &mut SyncMode::Fallback);
     provisions.values().for_each(|b| {
       let (name, realm, _, _) = b.key_info();
       self.inner.root.services.wake_contenders(name, realm);
     });
+    released_res.iter().for_each(|(name, realm)| self.inner.root.services.wake_contenders(name, *realm));
     if complete {
       self.complete_disposed(true);
     } else {
@@ -173,6 +175,7 @@ impl Fiber {
           let active = !d.disposed && !d.needs_restart && {
             d.contender_retry = false;
             if let Some(c) = d.cold.as_deref_mut() {
+              c.reserved_provisions.clear();
               withheld = std::mem::take(&mut c.withheld_contender_keys);
             }
             self.set_state_locked(&mut d, FiberState::Active)
@@ -187,7 +190,7 @@ impl Fiber {
         let (disposed, cleanup, finish) = {
           let mut d = write(&self.inner.data);
           detach_pd = d.attach_mount(mount_attach);
-          let cold_clean = d.cold.as_deref().is_none_or(|c| c.signal.is_none() && c.tasks_cancel.is_none() && c.provisions.is_empty() && c.dependencies.is_empty());
+          let cold_clean = d.cold.as_deref().is_none_or(|c| c.signal.is_none() && c.tasks_cancel.is_none() && c.provisions.is_empty() && c.reserved_provisions.is_empty() && c.dependencies.is_empty());
           let c = !(d.disposables.is_empty() && cold_clean) || self.inner.active_tasks.load(Ordering::Acquire) > 0;
           (!d.disposed && !c).then(|| d.live = false);
           (d.disposed, c, (d.disposed && finish_sync).then(|| self.finish_sync_driver_locked(&mut d)).flatten())
@@ -204,19 +207,64 @@ impl Fiber {
     let (run_ctx, config, rt, mut mount_attach, run_epoch) = if let Some((config, rt)) = fast_loading {
       (fiber_ctx.clone(), config, rt, Some((fiber_ctx, parent_disposer)), 0)
     } else {
-      let fast_setup = {
+      let (provide, fast_setup) = {
         let mut d = write(&self.inner.data);
         if d.disposed {
           return;
         }
-        (d.ctx, d.parent_disposer) = (Some(fiber_ctx), Some(parent_disposer));
-        (d.inject.is_none() && !d.driver_active && d.runtime.is_some())
-          .then(|| {
-            d.driver_active = true;
+        (d.ctx, d.parent_disposer) = (Some(fiber_ctx.clone()), Some(parent_disposer));
+        if d.inject.is_none() && !d.driver_active && d.runtime.is_some() {
+          let prov = d.runtime.as_deref().map_or_else(Vec::new, |rt| rt.provide.clone());
+          d.driver_active = true;
+          if prov.is_empty() {
             let (run_ctx, config, rt, epoch) = self.begin_apply_run(&mut d);
-            rt.map(|rt| (run_ctx, config, rt, epoch))
-          })
-          .flatten()
+            (prov, rt.map(|rt| (run_ctx, config, rt, epoch)))
+          } else {
+            self.sync_bits(&d);
+            (prov, None)
+          }
+        } else {
+          (Vec::new(), None)
+        }
+      };
+      let fast_setup = if let Some(setup) = fast_setup {
+        Some(setup)
+      } else if !provide.is_empty() {
+        match self.inner.root.services.reserve_slots(self, &fiber_ctx, &provide) {
+          Err(_) => {
+            let finish = self.finish_sync_driver_locked(&mut write(&self.inner.data));
+            return match finish {
+              Some(true) => self.spawn_drive(),
+              Some(false) => self.run_sync_fallback_locked(true),
+              None => self.notify_settle(),
+            };
+          }
+          Ok(reserved) => {
+            let setup = {
+              let mut d = write(&self.inner.data);
+              if !d.disposed && d.inject.is_none() && d.runtime.is_some() {
+                d.cold_mut().reserved_provisions = reserved;
+                let (run_ctx, config, rt, epoch) = self.begin_apply_run(&mut d);
+                Ok(rt.map(|rt| (run_ctx, config, rt, epoch)))
+              } else {
+                Err((reserved, self.finish_sync_driver_locked(&mut d)))
+              }
+            };
+            match setup {
+              Ok(s) => s,
+              Err((reserved, finish)) => {
+                _ = self.inner.root.services.release_reservations(&reserved, true);
+                return match finish {
+                  Some(true) => self.spawn_drive(),
+                  Some(false) => self.run_sync_fallback_locked(true),
+                  None => self.notify_settle(),
+                };
+              }
+            }
+          }
+        }
+      } else {
+        None
       };
       let Some((run_ctx, config, rt, run_epoch)) = fast_setup else {
         return self.poke_and_notify(|d| !d.disposed && (d.needs_reeval = true, true).1);
@@ -304,20 +352,23 @@ impl Fiber {
     }
   }
   async fn cleanup_effects_and_deps(&self, notify: bool) -> Result<(), CoreError> {
-    let (signal, tasks_cancel, mut disposables, provisions, combined_leases, fast_deps) = {
+    let (signal, tasks_cancel, mut disposables, provisions, reserved_provisions, combined_leases, fast_deps) = {
       let mut d = write(&self.inner.data);
       if !self.inner.is_root {
         self.set_state_locked(&mut d, FiberState::Unloading);
       }
-      let CleanupParts { signal, tasks_cancel, disposables, provisions, combined_leases } = d.take_cleanup_parts();
-      let fast_deps = (signal.is_none() && tasks_cancel.is_none() && disposables.is_empty() && provisions.is_empty() && self.inner.active_tasks.load(Ordering::Acquire) == 0).then(|| {
-        d.live = false;
-        d.cold.as_deref_mut().map_or_else(RealmMap::default, |c| {
-          c.optional_ids.clear();
-          std::mem::take(&mut c.dependencies)
-        })
-      });
-      (signal, tasks_cancel, disposables, provisions, combined_leases, fast_deps)
+      let CleanupParts { signal, tasks_cancel, disposables, provisions, reserved_provisions, combined_leases } = d.take_cleanup_parts();
+      let fast_deps =
+        (signal.is_none() && tasks_cancel.is_none() && disposables.is_empty() && provisions.is_empty() && reserved_provisions.is_empty() && self.inner.active_tasks.load(Ordering::Acquire) == 0).then(
+          || {
+            d.live = false;
+            d.cold.as_deref_mut().map_or_else(RealmMap::default, |c| {
+              c.optional_ids.clear();
+              std::mem::take(&mut c.dependencies)
+            })
+          },
+        );
+      (signal, tasks_cancel, disposables, provisions, reserved_provisions, combined_leases, fast_deps)
     };
     release_combined_lease_backrefs(combined_leases);
     if let Some(deps) = fast_deps {
@@ -338,6 +389,7 @@ impl Fiber {
       timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
     }
     provisions.values().for_each(|b| _ = self.inner.root.services.unregister_binding(b, notify, None));
+    let released_res = if reserved_provisions.is_empty() { Vec::new() } else { self.inner.root.services.release_reservations(&reserved_provisions, false) };
     for b in provisions.values() {
       if let Err(d) = run_before(get_deadline(), b.wait_dependents_empty()).await {
         timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
@@ -357,7 +409,7 @@ impl Fiber {
       }
     }
     self.detach_dependencies();
-    if !provisions.is_empty() {
+    if !provisions.is_empty() || !released_res.is_empty() {
       let wake_now = FiberState::is_disposed_bits(self.inner.state_bits.load(Ordering::Acquire)) || {
         let mut d = write(&self.inner.data);
         d.disposed || {
@@ -368,6 +420,7 @@ impl Fiber {
               let (n, r, _, _) = b.key_info();
               (Arc::clone(n), r)
             })
+            .chain(released_res.iter().cloned())
             .for_each(|k| _ = (!withheld.contains(&k)).then(|| withheld.push(k)));
           false
         }
@@ -376,7 +429,8 @@ impl Fiber {
         provisions.values().for_each(|b| {
           let (name, realm, _, _) = b.key_info();
           self.inner.root.services.wake_contenders(name, realm);
-        })
+        });
+        released_res.iter().for_each(|(name, realm)| self.inner.root.services.wake_contenders(name, *realm));
       });
     }
     timeout_err.map_or(Ok(()), Err)
@@ -474,24 +528,27 @@ impl Fiber {
     self.cleanup_effects_and_deps(w).await
   }
   async fn step_eval(&self, is_live: bool) {
-    let resolved_inj = {
+    let (resolved_inj, provide) = {
       let mut d = write(&self.inner.data);
       d.needs_reeval = false;
-      match (&d.inject, is_live) {
-        (None, false) => Err((!d.disposed).then(|| {
+      let provide = d.runtime.as_deref().map_or_else(Vec::new, |rt| rt.provide.clone());
+      let resolved = match (&d.inject, is_live) {
+        (None, false) if provide.is_empty() => Err((!d.disposed).then(|| {
           if let Some(c) = d.cold.as_deref_mut() {
             c.optional_ids.clear();
             c.dependencies = RealmMap::default();
           }
           self.begin_apply_run(&mut d)
         })),
+        (None, false) => Ok(None),
         (None, true) if d.cold.as_deref().is_none_or(|c| c.dependencies.is_empty() && c.optional_ids.is_empty()) => {
           let notify = d.state == FiberState::Loading && !d.disposed && self.set_state_locked(&mut d, FiberState::Active);
           drop(d);
           return self.notify_provisions_if(notify);
         }
-        (inj, _) => Ok(inj.clone().unwrap_or_else(empty_inject)),
-      }
+        (inj, _) => Ok(Some(inj.clone().unwrap_or_else(empty_inject))),
+      };
+      (resolved, provide)
     };
     let inject = match resolved_inj {
       Err(None) => return,
@@ -499,6 +556,34 @@ impl Fiber {
       Ok(inj) => inj,
     };
     let base = self.ctx();
+    let Some(inject) = inject else {
+      if FiberState::is_disposed_bits(self.inner.state_bits.load(Ordering::Acquire)) {
+        return;
+      }
+      let Ok(reserved) = self.inner.root.services.reserve_slots(self, &base, &provide) else {
+        return self.set_pending_reeval(false);
+      };
+      let (committed, stale_contenders) = {
+        let mut d = write(&self.inner.data);
+        if d.disposed {
+          (Err(reserved), Vec::new())
+        } else {
+          let c = d.cold_mut();
+          c.optional_ids.clear();
+          c.dependencies = RealmMap::default();
+          c.reserved_provisions = reserved;
+          let stale = std::mem::take(&mut c.contender_keys);
+          (Ok(self.begin_apply_run(&mut d)), stale)
+        }
+      };
+      if !stale_contenders.is_empty() {
+        self.inner.root.services.remove_contender(self.id(), &stale_contenders);
+      }
+      return match committed {
+        Ok((c, cfg, rt, epoch)) => self.execute_committed_apply(c, cfg, rt, epoch).await,
+        Err(reserved) => _ = self.inner.root.services.release_reservations(&reserved, true),
+      };
+    };
     let resolve = |dep: &str| {
       let realm = base.realm_id(dep);
       self.inner.root.services.lookup_slot(dep, realm, &base, true).map(|b| (Arc::from(dep), realm, b))
@@ -515,25 +600,47 @@ impl Fiber {
       if FiberState::is_disposed_bits(self.inner.state_bits.load(Ordering::Acquire)) {
         return;
       }
+      let reserved = if !provide.is_empty() {
+        match self.inner.root.services.reserve_slots(self, &base, &provide) {
+          Ok(r) => r,
+          Err(_) => return self.set_pending_reeval(false),
+        }
+      } else {
+        Vec::new()
+      };
       res.extend(opt_resolved.into_iter().filter_map(|(_, o)| o));
       for (i, (_, _, chain)) in res.iter().enumerate() {
         if !chain.try_add_dependent(self, &self.inner.root.services) {
+          if !reserved.is_empty() {
+            _ = self.inner.root.services.release_reservations(&reserved, true);
+          }
           res[..i].iter().for_each(|(_, _, c)| c.remove_dependent(self.id()));
           return self.set_pending_reeval(true);
         }
       }
-      let committed = {
+      let (committed, stale_contenders) = {
         let mut d = write(&self.inner.data);
-        (!d.disposed).then(|| {
+        if d.disposed {
+          (Err(reserved), Vec::new())
+        } else {
           let c = d.cold_mut();
-          (c.optional_ids, c.dependencies) = (opt_ids, RealmMap::default());
+          (c.optional_ids, c.dependencies, c.reserved_provisions) = (opt_ids, RealmMap::default(), reserved);
+          let stale = std::mem::take(&mut c.contender_keys);
           res.drain(..).for_each(|(n, r, dep)| _ = c.dependencies.insert(n, r, dep));
-          self.begin_apply_run(&mut d)
-        })
+          (Ok(self.begin_apply_run(&mut d)), stale)
+        }
       };
+      if !stale_contenders.is_empty() {
+        self.inner.root.services.remove_contender(self.id(), &stale_contenders);
+      }
       return match committed {
-        Some((c, cfg, rt, epoch)) => self.execute_committed_apply(c, cfg, rt, epoch).await,
-        None => res.into_iter().for_each(|(_, _, c)| c.remove_dependent(self.id())),
+        Ok((c, cfg, rt, epoch)) => self.execute_committed_apply(c, cfg, rt, epoch).await,
+        Err(reserved) => {
+          if !reserved.is_empty() {
+            _ = self.inner.root.services.release_reservations(&reserved, true);
+          }
+          res.into_iter().for_each(|(_, _, c)| c.remove_dependent(self.id()));
+        }
       };
     }
     let changed = {
