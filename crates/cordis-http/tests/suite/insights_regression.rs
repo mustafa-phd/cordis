@@ -2287,3 +2287,213 @@ async fn wave1_worker_dns_cache_enforces_ssrf_with_custom_resolver() {
   }
   assert!(calls.load(Ordering::Acquire) >= 1);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn native_worker_local_permits_and_full_queue_backpressure() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  use crate::common::{http_ok_response, http_with_ntex, timed};
+  use cordis_http::{HttpConfig, NtexTransportConfig};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+  use tokio::sync::{Notify, mpsc};
+
+  let active = Arc::new(AtomicUsize::new(0));
+  let peak = Arc::new(AtomicUsize::new(0));
+  let (entered_tx, mut entered_rx) = mpsc::unbounded_channel::<()>();
+  let release = Arc::new(Notify::new());
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let (active_s, peak_s, release_s) = (Arc::clone(&active), Arc::clone(&peak), Arc::clone(&release));
+  let srv = tokio::spawn(async move {
+    for _ in 0..5 {
+      let Ok((mut tcp, _)) = listener.accept().await else { break };
+      let (active, peak, tx, rel) = (Arc::clone(&active_s), Arc::clone(&peak_s), entered_tx.clone(), Arc::clone(&release_s));
+      tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        let _ = tcp.read(&mut buf).await;
+        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(cur, Ordering::SeqCst);
+        let _ = tx.send(());
+        rel.notified().await;
+        active.fetch_sub(1, Ordering::SeqCst);
+        let _ = tcp.write_all(&http_ok_response(b"ok", false)).await;
+      });
+    }
+  });
+
+  // max_in_flight_per_worker=2, worker_queue_capacity=1: 5 concurrent requests exercise
+  // local permit saturation + TrySendError::Full lazy Sender cloning.
+  let (ctx, http) = http_with_ntex(HttpConfig::new().keep_alive(false), NtexTransportConfig::new().workers(1).worker_queue_capacity(1).max_in_flight_per_worker(2));
+  let url = format!("http://127.0.0.1:{port}/permits");
+
+  let mut handles = Vec::with_capacity(5);
+  for _ in 0..5 {
+    let h = http.clone();
+    let u = url.clone();
+    handles.push(tokio::spawn(async move { h.get(&u).send().await.unwrap().text().await.unwrap() }));
+  }
+
+  // First 2 requests saturate max_in_flight_per_worker = 2.
+  for _ in 0..2 {
+    timed(entered_rx.recv(), "initial 2 in-flight").await.unwrap();
+  }
+  assert_eq!(peak.load(Ordering::SeqCst), 2, "local permit counter must cap in-flight at 2");
+
+  // Release requests wave by wave so all queued and backpressured requests drain cleanly.
+  let mut remaining = 3usize;
+  while remaining > 0 {
+    release.notify_waiters();
+    timed(entered_rx.recv(), "next queued request").await.unwrap();
+    remaining -= 1;
+    assert!(peak.load(Ordering::SeqCst) <= 2, "peak in-flight exceeded 2: {}", peak.load(Ordering::SeqCst));
+  }
+  release.notify_waiters();
+
+  for h in handles {
+    assert_eq!(timed(h, "request completion").await.unwrap(), "ok");
+  }
+  assert!(peak.load(Ordering::SeqCst) <= 2, "peak in-flight must stay <= 2, got {}", peak.load(Ordering::SeqCst));
+  ctx.fiber().dispose().await.unwrap();
+  srv.abort();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn native_worker_graceful_shutdown_while_idle_and_saturated() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  use std::sync::Arc;
+
+  use crate::common::{direct_fetch_init, http_ok_response, timed};
+  use cordis_http::{HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+  use tokio::sync::{Notify, oneshot};
+
+  // Part 1: Graceful shutdown while workers are idle.
+  let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let ok_port = ok_listener.local_addr().unwrap().port();
+  let ok_srv = tokio::spawn(async move {
+    if let Ok((mut tcp, _)) = ok_listener.accept().await {
+      let mut buf = [0u8; 1024];
+      let _ = tcp.read(&mut buf).await;
+      let _ = tcp.write_all(&http_ok_response(b"idle-ok", false)).await;
+    }
+  });
+  let idle_transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(2)).unwrap();
+  let ok_url = Url::parse(&format!("http://127.0.0.1:{ok_port}/idle")).unwrap();
+  let resp = timed(idle_transport.fetch(ok_url.clone(), direct_fetch_init(None, false, false, Some(false))), "idle warmup").await.unwrap();
+  assert_eq!(resp.text().await.unwrap(), "idle-ok");
+  assert_eq!(idle_transport.thread_count(), 2);
+  timed(idle_transport.close_async(), "close_async while idle").await;
+  assert!(idle_transport.is_closed());
+  let post_err = idle_transport.fetch(ok_url, direct_fetch_init(None, false, false, Some(false))).await.unwrap_err();
+  assert_eq!(post_err.code(), Some(HttpErrorCode::NetworkError));
+  ok_srv.abort();
+
+  // Part 2: Graceful shutdown while worker is saturated at max_in_flight_per_worker = 1.
+  let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let stall_port = stall_listener.local_addr().unwrap().port();
+  let (entered_tx, entered_rx) = oneshot::channel::<()>();
+  let release = Arc::new(Notify::new());
+  let release_s = Arc::clone(&release);
+  let stall_srv = tokio::spawn(async move {
+    if let Ok((mut tcp, _)) = stall_listener.accept().await {
+      let mut buf = [0u8; 1024];
+      let _ = tcp.read(&mut buf).await;
+      let _ = entered_tx.send(());
+      release_s.notified().await;
+      let _ = tcp.write_all(&http_ok_response(b"late", false)).await;
+    }
+  });
+  let sat_transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).max_in_flight_per_worker(1)).unwrap());
+  let stall_url = Url::parse(&format!("http://127.0.0.1:{stall_port}/sat")).unwrap();
+  let t_cl = Arc::clone(&sat_transport);
+  let in_flight = tokio::spawn(async move { t_cl.fetch(stall_url, direct_fetch_init(None, false, false, Some(false))).await });
+  timed(entered_rx, "saturated request reached server").await.unwrap();
+
+  // Worker is now waiting on LocalPermits::acquire(); pinned shutdown waiter must wake it immediately.
+  timed(sat_transport.close_async(), "close_async while saturated").await;
+  assert!(sat_transport.is_closed());
+  let sat_err = timed(in_flight, "stalled request resolves on shutdown").await.unwrap().unwrap_err();
+  assert_eq!(sat_err.code(), Some(HttpErrorCode::NetworkError));
+  release.notify_waiters();
+  stall_srv.abort();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn native_fast_hash_keepalive_reuse_and_custom_dns_isolation() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  use crate::common::{http_ok_response, http_with_ntex, timed};
+  use cordis_http::{DnsResolveFuture, DnsResolver, HttpConfig, NtexTransportConfig};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
+  async fn spawn_ka_server(body: &'static [u8]) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_s = Arc::clone(&accepts);
+    let resp = Arc::new(http_ok_response(body, true));
+    let handle = tokio::spawn(async move {
+      while let Ok((mut tcp, _)) = listener.accept().await {
+        accepts_s.fetch_add(1, Ordering::SeqCst);
+        let resp = Arc::clone(&resp);
+        tokio::spawn(async move {
+          let mut buf = [0u8; 4096];
+          while let Ok(n) = tcp.read(&mut buf).await {
+            if n == 0 || tcp.write_all(&resp).await.is_err() {
+              break;
+            }
+          }
+        });
+      }
+    });
+    (port, accepts, handle)
+  }
+
+  struct FixedPortResolver(u16);
+  impl DnsResolver for FixedPortResolver {
+    fn resolve(&self, _host: &str, _port: u16) -> DnsResolveFuture {
+      let port = self.0;
+      Box::pin(async move { Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]) })
+    }
+  }
+
+  let (port_a, accepts_a, srv_a) = spawn_ka_server(b"alpha").await;
+  let (port_b, accepts_b, srv_b) = spawn_ka_server(b"beta").await;
+
+  let (ctx, http) = http_with_ntex(HttpConfig::new().keep_alive(true), NtexTransportConfig::new().workers(2));
+
+  // 1. Default DNS keep-alive reuse (borrowed ActiveDns::Default + precomputed ClientPoolKeyRef hash)
+  let direct_url = format!("http://127.0.0.1:{port_a}/ka");
+  for _ in 0..4 {
+    assert_eq!(timed(http.get(&direct_url).send(), "direct ka").await.unwrap().text().await.unwrap(), "alpha");
+  }
+  assert_eq!(accepts_a.load(Ordering::SeqCst), 1, "default-DNS keep-alive requests must reuse a single connection");
+
+  // 2. Two distinct custom DNS resolvers for the same logical hostname stay isolated and each reuses keep-alive
+  let res_a: Arc<dyn DnsResolver> = Arc::new(FixedPortResolver(port_a));
+  let res_b: Arc<dyn DnsResolver> = Arc::new(FixedPortResolver(port_b));
+  let iso_url = "http://isolated.fast-hash.test:8080/check";
+  for _ in 0..4 {
+    let body_a = timed(http.get(iso_url).dns_resolver(Arc::clone(&res_a)).send(), "custom res_a").await.unwrap().text().await.unwrap();
+    let body_b = timed(http.get(iso_url).dns_resolver(Arc::clone(&res_b)).send(), "custom res_b").await.unwrap().text().await.unwrap();
+    assert_eq!(body_a, "alpha");
+    assert_eq!(body_b, "beta");
+  }
+  assert_eq!(accepts_a.load(Ordering::SeqCst), 2, "res_a must open 1 dedicated pooled connection and reuse it across 4 requests");
+  assert_eq!(accepts_b.load(Ordering::SeqCst), 1, "res_b must open 1 isolated pooled connection and reuse it across 4 requests");
+
+  ctx.fiber().dispose().await.unwrap();
+  srv_a.abort();
+  srv_b.abort();
+}
