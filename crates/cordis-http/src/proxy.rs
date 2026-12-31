@@ -104,9 +104,6 @@ impl Zeroize for ResolvedProxy {
 }
 impl ZeroizeOnDrop for ResolvedProxy {}
 impl ResolvedProxy {
-  pub fn zeroize(&mut self) {
-    <Self as Zeroize>::zeroize(self);
-  }
   pub const fn is_https(&self) -> bool {
     self.scheme.is_https()
   }

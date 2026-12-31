@@ -57,8 +57,9 @@ impl DecompressWork {
   }
 
   fn run_batch(&mut self, input: &[u8], eof: bool) -> Result<Bytes, HttpError> {
-    fn push_layer(idx: usize, input: &[u8], dec: &mut StreamDecoder, b: &mut Budget, work_a: &mut Vec<u8>, work_b: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<(), HttpError> {
-      let inp = if idx == 0 {
+    let Self { layers, work_a, work_b, scratch, .. } = self;
+    for (i, (dec, b)) in layers.iter_mut().enumerate() {
+      let inp = if i == 0 {
         work_a.clear();
         input
       } else {
@@ -69,18 +70,12 @@ impl DecompressWork {
       if !inp.is_empty() {
         dec.push_into(inp, b, work_a, scratch, None)?;
       }
-      Ok(())
+      if eof {
+        dec.finish_into(b, work_a, scratch)?;
+      }
     }
-    let Self { layers, work_a, work_b, scratch, .. } = self;
     if eof {
-      for (i, (mut dec, mut b)) in std::mem::take(layers).into_iter().enumerate() {
-        push_layer(i, input, &mut dec, &mut b, work_a, work_b, scratch)?;
-        dec.finish_into(&mut b, work_a, scratch)?;
-      }
-    } else {
-      for (i, (dec, b)) in layers.iter_mut().enumerate() {
-        push_layer(i, input, dec, b, work_a, work_b, scratch)?;
-      }
+      layers.clear();
     }
     Ok(self.finish_slab())
   }

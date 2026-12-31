@@ -553,6 +553,7 @@ async fn owned_headers_transfer_and_redirect_replay_preserve_semantics() {
 fn tls_config_digest_varies_across_every_field_and_shares_secret_arc() {
   use cordis_http::{ClientIdentity, HttpConfig, HttpTlsConfig, SecretBytes, TlsVersion, from_postcard_bytes, to_postcard_bytes};
   use std::collections::HashSet;
+  use zeroize::Zeroize;
 
   let variants = vec![
     HttpTlsConfig::new(),
@@ -1733,7 +1734,7 @@ async fn retry_budget_shard_overflow_eviction_and_port_isolation() {
 fn debug_redacts_credentials_in_config_redirect_hop_headers_and_patches() {
   use cordis_http::{HeaderPatch, HeaderPatchOp, HttpConfig, HttpHeaders, RedirectHop, ResolvedProxy, sanitize_url};
   use url::Url;
-  use zeroize::Zeroizing;
+  use zeroize::{Zeroize, Zeroizing};
 
   // 1. HttpConfig::fmt sanitizes base_url (userinfo + sensitive query params)
   let cfg = HttpConfig::new().base_url("https://alice:top-secret-pw@api.example.com:8443/v1?api_key=sk_live_999&token=tok_abc&page=2#sec");
