@@ -1098,3 +1098,58 @@ fn perf_bench_native_dispatch() {
   let total4 = (threads4 * per_thread4) as f64;
   println!("  keepalive_4w_8t_multi_port_routing       {:>7.2} us/op  {:>8.1} req/s aggregate", (el4.as_secs_f64() * 1e6) / total4, total4 / el4.as_secs_f64());
 }
+
+#[test]
+#[ignore = "release performance benchmark harness"]
+fn perf_bench_fastmap_and_retry_budget() {
+  println!("=== cordis-http FastMap PortTable::Large & RetryBudgetMap Benchmarks ===");
+
+  // HostPatternSet with >8 exact domains, >8 suffix domains, and >8 IPs (all promoted to PortTable::Large)
+  let mut patterns: Vec<String> = Vec::with_capacity(48);
+  for i in 0..16 {
+    patterns.push(format!("svc-{i:02}.prod.internal"));
+    patterns.push(format!("*.region-{i:02}.cluster.local"));
+    patterns.push(format!("10.20.0.{}", i + 1));
+  }
+  let large_acl = HostPatternSet::from_acl_patterns(&patterns);
+  let url_exact_hit = Url::parse("https://svc-12.prod.internal:8443/v1/items").unwrap();
+  let url_suffix_hit = Url::parse("https://payments.region-11.cluster.local:8443/v1/charge").unwrap();
+  let url_ip_hit = Url::parse("http://10.20.0.13:8080/health").unwrap();
+  let url_miss = Url::parse("https://api.github.com/repos/rust-lang/rust").unwrap();
+
+  bench("host_pattern_large_exact_hit", 1_000_000, || {
+    black_box(large_acl.matches_url(black_box(&url_exact_hit)));
+  });
+  bench("host_pattern_large_suffix_hit", 1_000_000, || {
+    black_box(large_acl.matches_url(black_box(&url_suffix_hit)));
+  });
+  bench("host_pattern_large_ip_hit", 1_000_000, || {
+    black_box(large_acl.matches_url(black_box(&url_ip_hit)));
+  });
+  bench("host_pattern_large_miss", 1_000_000, || {
+    black_box(large_acl.matches_url(black_box(&url_miss)));
+  });
+  bench("host_pattern_large_allows_host", 1_000_000, || {
+    black_box(HostPatternSet::allows_host(black_box(&large_acl), None, black_box("svc-12.prod.internal")));
+    black_box(HostPatternSet::allows_host(black_box(&large_acl), None, black_box("payments.region-11.cluster.local")));
+  });
+
+  // RetryBudgetMap::record exercised via Http::get().send() across warm hosts (including mixed-case)
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  let ctx = Context::new();
+  let http_budget = Http::register_with_transport(&ctx, HttpConfig::new().retry(RetryConfig::new().max_retries(2).budget(RetryBudgetConfig::default())), Arc::new(InstantTransport)).unwrap();
+  let hosts: Vec<String> = (0..16).map(|i| format!("https://API-Service-{i:02}.Example.COM/v1/items")).collect();
+  // Warm up shards
+  rt.block_on(async {
+    for u in &hosts {
+      let _ = http_budget.get(u).send().await;
+    }
+  });
+  let mut idx = 0usize;
+  bench("retry_budget_record_16_hosts", 50_000, || {
+    let u = &hosts[idx & 15];
+    idx = idx.wrapping_add(1);
+    let resp = rt.block_on(http_budget.get(black_box(u)).send());
+    black_box(resp).ok();
+  });
+}
