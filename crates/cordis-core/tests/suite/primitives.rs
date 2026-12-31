@@ -360,3 +360,19 @@ fn abort_signal_timeout_outside_tokio_runtime() {
   assert_eq!(combined.reason().as_deref(), Some("timeout"));
   assert!(!ctrl.signal().is_aborted());
 }
+
+#[test]
+fn cache_padded_public_api_and_alignment() {
+  use cordis_core::CachePadded;
+
+  const CONST_VAL: CachePadded<u32> = CachePadded::new(42);
+  assert_eq!(*CONST_VAL, 42);
+  assert_eq!(CONST_VAL.0, 42);
+  assert!(format!("{CONST_VAL:?}").contains("42"));
+  assert!(std::mem::align_of::<CachePadded<u8>>() >= 64);
+
+  let mut padded = CachePadded::<u32>::default();
+  assert_eq!(*padded, 0);
+  *padded = 99;
+  assert_eq!(*padded, 99);
+}
