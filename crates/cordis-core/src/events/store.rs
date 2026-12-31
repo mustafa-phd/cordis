@@ -4,7 +4,6 @@ use super::{
   wildcard::{WildcardKey, WildcardRegistry},
 };
 use crate::{
-  context::LEASE_SHARDS,
   fiber::{Disposable, EffectEntry},
   utils::{
     AbortSubscription, CachePadded, CoreError, DirtyKeys, FastBuildHasher, FastMap, IdPath, SingleOrMap,
@@ -370,27 +369,10 @@ impl WildSnapCache {
   }
 }
 
-struct SnapLeaseTable<T: Send + Sync + 'static>([OnceLock<Arc<CachePadded<T>>>; LEASE_SHARDS]);
-impl<T: Send + Sync + 'static> SnapLeaseTable<T> {
-  fn new() -> Self {
-    Self(std::array::from_fn(|_| OnceLock::new()))
-  }
-  #[inline]
-  fn weak_for(&self, shard: usize, init: impl FnOnce() -> T) -> Weak<CachePadded<T>> {
-    Arc::downgrade(self.0[shard & (LEASE_SHARDS - 1)].get_or_init(|| Arc::new(CachePadded(init()))))
-  }
-}
-pub(super) struct TypedFastSync<P: 'static> {
-  pub(super) dispose_epoch: u64,
-  pub(super) fast: FastSync<P>,
-  pub(super) entries: Arc<[Arc<HookEntry>]>,
-}
-
 pub(super) struct HookSnapCold {
   pub(super) scopes: Box<[ScopeTag]>,
   pub(super) clean_ep: [AtomicU64; 2],
   wild_cache: ArcSwapOption<WildSnapCache>,
-  sync_leases: OnceLock<AnyBox>,
   output_fast: OnceLock<Option<AnyBox>>,
 }
 
@@ -415,12 +397,6 @@ impl HookSnap {
   pub(super) fn output_fast<T: Clone + Send + Sync + 'static>(&self, expected: EventListenerKind) -> Option<&FastSlice<T>> {
     self.fast.as_ref()?;
     self.cold.output_fast.get_or_init(|| pack_fast_bail::<T>(&self.entries, expected)).as_ref()?.downcast_ref::<FastSlice<T>>()
-  }
-  pub(super) fn sync_lease_weak<P: Send + Sync + 'static>(&self, shard: usize) -> Option<Weak<dyn Any + Send + Sync>> {
-    let fast = self.fast.as_ref()?.downcast_ref::<FastSync<P>>()?;
-    let table = self.cold.sync_leases.get_or_init(|| Box::new(SnapLeaseTable::<TypedFastSync<P>>::new()) as AnyBox).downcast_ref::<SnapLeaseTable<TypedFastSync<P>>>()?;
-    let w: Weak<CachePadded<TypedFastSync<P>>> = table.weak_for(shard, || TypedFastSync { dispose_epoch: self.dispose_epoch, fast: fast.clone(), entries: Arc::clone(&self.entries) });
-    Some(w as Weak<dyn Any + Send + Sync>)
   }
   #[inline(always)]
   fn with_wild_cache<R>(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool, f: impl FnOnce(Option<&WildSnapCache>) -> R) -> R {
@@ -487,7 +463,7 @@ fn build_hook_snap(topic: &'static str, by_prio: &TopicBuckets, shard_dispose_ep
       _ => None,
     })
     .flatten();
-  let cold = Box::new(HookSnapCold { scopes, clean_ep: [AtomicU64::new(0), AtomicU64::new(0)], wild_cache: ArcSwapOption::empty(), sync_leases: OnceLock::new(), output_fast: OnceLock::new() });
+  let cold = Box::new(HookSnapCold { scopes, clean_ep: [AtomicU64::new(0), AtomicU64::new(0)], wild_cache: ArcSwapOption::empty(), output_fast: OnceLock::new() });
   HookSnap { topic, dispose_epoch: ep | if all_unscoped { UNSCOPED_BIT } else { 0 }, fast, entries: v, cold }
 }
 
@@ -513,28 +489,15 @@ struct ExactBucket {
   buckets: TopicBuckets,
   slot: Option<Arc<TopicSlot>>,
 }
-pub(super) struct FastSingleSnap {
-  pub(super) snap: Arc<HookSnap>,
-  leases: OnceLock<Box<SnapLeaseTable<Arc<HookSnap>>>>,
-}
-impl FastSingleSnap {
-  fn new(snap: Arc<HookSnap>) -> Self {
-    Self { snap, leases: OnceLock::new() }
-  }
-  #[inline]
-  pub(super) fn weak_lease(&self, shard: usize) -> Weak<CachePadded<Arc<HookSnap>>> {
-    self.leases.get_or_init(|| Box::new(SnapLeaseTable::new())).weak_for(shard, || Arc::clone(&self.snap))
-  }
-}
-type FastSnapEntry = (u64, FastSingleSnap);
+type FastSnapEntry = (u64, Arc<HookSnap>);
 pub(super) enum FastShard {
-  Single(FastSingleSnap),
+  Single(Arc<HookSnap>),
   Table(Box<[Option<FastSnapEntry>]>),
 }
 impl FastShard {
   #[inline]
   fn single(snap: Arc<HookSnap>) -> Arc<Self> {
-    Arc::new(Self::Single(FastSingleSnap::new(snap)))
+    Arc::new(Self::Single(snap))
   }
   fn build_table(entries: Vec<(u64, Arc<HookSnap>)>) -> Option<Arc<Self>> {
     let cap = entries.len().checked_mul(2)?.next_power_of_two().max(4);
@@ -545,20 +508,20 @@ impl FastShard {
       while slots[idx].is_some() {
         idx = (idx + 1) & mask;
       }
-      slots[idx] = Some((h, FastSingleSnap::new(snap)));
+      slots[idx] = Some((h, snap));
     }
     Some(Arc::new(Self::Table(slots.into_boxed_slice())))
   }
   #[inline(always)]
-  pub(super) fn lookup(&self, name_hash: u64, name: &str) -> Option<&FastSingleSnap> {
+  pub(super) fn lookup(&self, name_hash: u64, name: &str) -> Option<&Arc<HookSnap>> {
     match self {
-      Self::Single(fs) => EventBus::str_eq_fast(fs.snap.topic, name).then_some(fs),
+      Self::Single(snap) => EventBus::str_eq_fast(snap.topic, name).then_some(snap),
       Self::Table(slots) => {
         let mask = slots.len() - 1;
         let mut idx = ((name_hash >> 6) as usize) & mask;
         loop {
           match &slots[idx] {
-            Some((h, fs)) if *h == name_hash && EventBus::str_eq_fast(fs.snap.topic, name) => return Some(fs),
+            Some((h, snap)) if *h == name_hash && EventBus::str_eq_fast(snap.topic, name) => return Some(snap),
             Some(_) => idx = (idx + 1) & mask,
             None => return None,
           }

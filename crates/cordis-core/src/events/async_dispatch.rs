@@ -200,7 +200,7 @@ impl EventBus {
   }
   #[inline(always)]
   #[allow(clippy::too_many_arguments)]
-  pub(super) fn drive_fast_fut<'a, const USE_TLS: bool, E: EventKey, In: 'a, Out: 'a, Step: 'a, Pend: 'a>(
+  pub(super) fn drive_fast_fut<'a, E: EventKey, In: 'a, Out: 'a, Step: 'a, Pend: 'a>(
     ctx: &'a Context, input: In, wild_sync_only: Option<bool>, mut on_empty: impl FnMut(Option<In>) -> Out + 'a,
     mut try_fast: impl FnMut(&'a Context, &'a EventShard, &mut TaskContext<'_>, &Arc<HookSnap>, &mut Option<In>) -> Option<Result<Out, Box<Pend>>> + 'a,
     mut poll_step: impl FnMut(&mut Pend, &mut TaskContext<'_>) -> Poll<Step> + 'a,
@@ -208,16 +208,11 @@ impl EventBus {
   ) -> impl Future<Output = Out> + 'a {
     let (bus, mut st): (_, FastFut<'a, In, Out, Box<Pend>>) = (&ctx.inner.root.events, FastFut::Start(Some(input)));
     let nh = const { hash_str_const(E::NAME) };
-    let shard_idx = Self::shard_idx(nh);
-    let shard = &bus.shards[shard_idx];
+    let shard = bus.shard_hashed(nh);
     std::future::poll_fn(move |cx| match &mut st {
       FastFut::Start(slot) => {
         let mut inp = slot.take();
-        let hit = if USE_TLS {
-          EVENT_TLS.try_with(|tls| bus.try_fast_snap_tls::<E, _>(tls, shard_idx, nh, wild_sync_only, |snap| try_fast(ctx, shard, cx, snap, &mut inp).ok_or(()))).ok().and_then(Result::ok)
-        } else {
-          bus.try_fast_snap::<E, _>(shard, nh, wild_sync_only, |snap| try_fast(ctx, shard, cx, snap, &mut inp).ok_or(())).ok()
-        };
+        let hit = bus.try_fast_snap::<E, _>(shard, nh, wild_sync_only, |snap| try_fast(ctx, shard, cx, snap, &mut inp).ok_or(())).ok();
         match hit {
           Some(None) => Poll::Ready(on_empty(inp)),
           Some(Some(Ok(done))) => Poll::Ready(done),
@@ -257,7 +252,7 @@ impl EventBus {
   }
   #[inline(always)]
   pub(super) fn emit_mut_async_in_scope<'a, E: EventKey<Mode = MutAsyncMode>>(ctx: &'a Context, payload: E::Payload) -> impl Future<Output = Result<(E::Payload, bool), CoreError>> + 'a {
-    Self::drive_fast_fut::<true, E, _, _, _, _>(
+    Self::drive_fast_fut::<E, _, _, _, _>(
       ctx,
       payload,
       Some(true),
@@ -329,7 +324,7 @@ impl EventBus {
   }
   #[inline(always)]
   pub(super) fn emit_async_seq<'a, E: EventKey<Mode = AsyncMode>>(ctx: &'a Context, payload: Arc<E::Payload>) -> impl Future<Output = Result<(), AggregateError>> + 'a {
-    Self::drive_fast_fut::<false, E, _, _, _, _>(
+    Self::drive_fast_fut::<E, _, _, _, _>(
       ctx,
       payload,
       Some(false),
@@ -446,7 +441,7 @@ impl EventBus {
   #[inline(always)]
   pub(super) fn emit_async_parallel_fast<'a, E: EventKey<Mode = AsyncMode>>(ctx: &'a Context, payload: Arc<E::Payload>, concurrency: usize) -> impl Future<Output = Result<(), AggregateError>> + 'a {
     let limit = concurrency.max(1);
-    Self::drive_fast_fut::<false, E, _, _, _, _>(
+    Self::drive_fast_fut::<E, _, _, _, _>(
       ctx,
       payload,
       Some(false),
@@ -585,7 +580,7 @@ impl EventBus {
     ctx: &'a Context, payload: Arc<E::Payload>, concurrency: usize,
   ) -> impl Future<Output = Result<Vec<E::Output>, AggregateError>> + 'a {
     let limit = concurrency.max(1);
-    Self::drive_fast_fut::<false, E, _, _, _, _>(
+    Self::drive_fast_fut::<E, _, _, _, _>(
       ctx,
       payload,
       Some(false),

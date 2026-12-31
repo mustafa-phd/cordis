@@ -290,7 +290,8 @@ impl Context {
     &self, effect_label: EffectLabel, target: Result<(u64, &'static str), WildcardKey>, payload_ty: TypeId, payload_name: &'static str, output_name: &'static str, once: bool, handler: HookHandler,
     options: EventOptions,
   ) -> Result<Disposable, CoreError> {
-    if options.global && !self.inner.is_root_admin {
+    let (is_global, priority, is_prepend) = (options.is_global(), options.get_priority(), options.is_prepend());
+    if is_global && !self.inner.is_root_admin {
       return Err(CoreError::custom("global event listener registration requires a root context"));
     }
     let effective_max = if once { Some(options.max_calls.map_or(1, |n| n.min(1))) } else { options.max_calls };
@@ -299,7 +300,7 @@ impl Context {
       let disp = self.effect(|| Ok(EffectOutput::None), Some(&effect_label))?;
       return (_ = disp.dispose_sync(), Ok(disp)).1;
     }
-    let (bus, fiber, priority, wild_bits) = (&self.inner.root.events, self.fiber(), options.priority, handler.wild_bits());
+    let (bus, fiber, wild_bits) = (&self.inner.root.events, self.fiber(), handler.wild_bits());
     let slot = match &target {
       Ok((nh, name)) => HookSlot::Exact(*nh, name, priority),
       Err(wk) => HookSlot::Wildcard(Box::new(wk.clone()), priority),
@@ -316,7 +317,7 @@ impl Context {
       disposable: OnceLock::new(),
       abort_sub: OnceLock::new(),
       scope: self.inner.scope.clone(),
-      global: options.global,
+      global: is_global,
       is_root: self.inner.is_root_admin,
       once: effective_max == Some(1),
       capped: effective_max.is_some(),
@@ -348,10 +349,10 @@ impl Context {
       let max = bus.max_listeners.load(Ordering::Relaxed);
       let max_guard = (max != 0).then(|| (max, bus.max_listeners_gen.load(Ordering::Relaxed)));
       match target {
-        Ok((nh, name)) => _ = bus.shard_hashed(nh).insert(name, priority, Arc::clone(&entry), options.prepend, max_guard).map(|c| bus.warn_max_listeners(name, c, max, fiber)),
+        Ok((nh, name)) => _ = bus.shard_hashed(nh).insert(name, priority, Arc::clone(&entry), is_prepend, max_guard).map(|c| bus.warn_max_listeners(name, c, max, fiber)),
         Err(wk) => {
           let pat = max_guard.map(|_| wk.as_str().to_owned());
-          bus.wildcards.insert(wk, priority, Arc::clone(&entry), options.prepend, max_guard).zip(pat).into_iter().for_each(|(c, p)| bus.warn_max_listeners(&p, c, max, fiber));
+          bus.wildcards.insert(wk, priority, Arc::clone(&entry), is_prepend, max_guard).zip(pat).into_iter().for_each(|(c, p)| bus.warn_max_listeners(&p, c, max, fiber));
         }
       }
     }

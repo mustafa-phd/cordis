@@ -503,9 +503,9 @@ async fn emit_async_parallel_with_child_scope_bounded_concurrency_and_aggregate_
 
 #[tokio::test]
 async fn priority_ordering_lower_number_first_across_all_modes_and_cleanup() {
-  assert_eq!((EventOptions::default().priority, opt_p(-10).priority), (0, -10));
+  assert_eq!((EventOptions::default().get_priority(), opt_p(-10).get_priority()), (0, -10));
   let chained = opt_p(100).with_prepend(true).with_global(true).with_label("audit");
-  assert_eq!((chained.priority, chained.prepend, chained.global, chained.label.as_deref()), (100, true, true, Some("audit")));
+  assert_eq!((chained.get_priority(), chained.is_prepend(), chained.is_global(), chained.get_label()), (100, true, true, Some("audit")));
 
   let (root, order) = (Context::new(), log_new::<&'static str>());
   let d_max = on_push!(root, Ping, order, "max", opt_p(i32::MAX));
@@ -6540,9 +6540,17 @@ async fn event_subscriptions_explicit_false_and_zero_override_defaults() {
   cordis_core::event_key!(MergeSync => "test/merge-opt-sync", i32);
   cordis_core::event_key!(MergeAsync => "test/merge-opt-async", AsyncMode, i32);
 
-  // Semantic PartialEq ignores explicit-override bitmask.
-  assert_eq!(EventOptions::default(), EventOptions::priority(0));
-  assert_eq!(EventOptions::default(), EventOptions::default().with_prepend(false).with_global(false).with_priority(0));
+  // Semantic PartialEq compares resolved effective values and getters return effective values.
+  let def = EventOptions::default();
+  let explicit_defaults = EventOptions::default().with_prepend(false).with_global(false).with_priority(0);
+  assert_eq!(def, EventOptions::priority(0));
+  assert_eq!(def, explicit_defaults);
+  assert_eq!((def.is_prepend(), def.is_global(), def.get_priority(), def.get_label(), def.get_max_calls(), def.get_signal().is_some()), (false, false, 0, None, None, false));
+  assert_eq!((explicit_defaults.is_prepend(), explicit_defaults.is_global(), explicit_defaults.get_priority()), (false, false, 0));
+  let ac = AbortController::new();
+  let rich = EventOptions::prepend().with_global(true).with_priority(-5).with_label("lbl").with_max_calls(3).with_signal(ac.signal());
+  assert_eq!((rich.is_prepend(), rich.is_global(), rich.get_priority(), rich.get_label(), rich.get_max_calls()), (true, true, -5, Some("lbl"), Some(3)));
+  assert!(rich.get_signal().is_some_and(|s| s.ptr_eq(&ac.signal())));
 
   let root = RootHandle::new();
   let child = root.with_child_scope();

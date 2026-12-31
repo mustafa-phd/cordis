@@ -5,7 +5,7 @@ use std::{
   any::TypeId,
   fmt,
   sync::{
-    Arc, Mutex, Weak,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
 };
@@ -21,7 +21,6 @@ impl Drop for OnceGuard<'_> {
 }
 
 pub(crate) struct EventBus {
-  pub(super) id: u64,
   pub(super) wildcards: WildcardRegistry,
   pub(super) live_hooks: CachePadded<AtomicUsize>,
   pub(super) max_listeners: AtomicUsize,
@@ -36,7 +35,6 @@ pub(crate) struct EventBus {
 impl Default for EventBus {
   fn default() -> Self {
     Self {
-      id: NEXT_BUS_ID.fetch_add(1, Ordering::Relaxed),
       wildcards: WildcardRegistry::default(),
       live_hooks: CachePadded(AtomicUsize::new(0)),
       max_listeners: AtomicUsize::new(0),
@@ -48,11 +46,6 @@ impl Default for EventBus {
       trace_state: Mutex::default(),
       shards: std::array::from_fn(|_| EventShard::new()),
     }
-  }
-}
-impl Drop for EventBus {
-  fn drop(&mut self) {
-    EVENT_TLS_DROP_GEN.fetch_add(1, Ordering::Relaxed);
   }
 }
 
@@ -203,96 +196,15 @@ impl EventBus {
   #[inline(always)]
   pub(super) fn try_fast_snap<E: EventKey, R>(&self, shard: &EventShard, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>) -> Result<Option<R>, ()> {
     let fs_guard = shard.fast_snap.load();
-    if let Some(fs) = fs_guard.as_ref().and_then(|s| s.lookup(name_hash, E::NAME)) {
+    if let Some(snap) = fs_guard.as_ref().and_then(|s| s.lookup(name_hash, E::NAME)) {
       let ver = shard.version.load(Ordering::Acquire);
-      if (ver & TRACE_ACTIVE_BIT) == 0 && self.wild_snap_clean_fast(ver, &fs.snap, wild_sync_only) {
-        return on_hit(&fs.snap).map(Some);
+      if (ver & TRACE_ACTIVE_BIT) == 0 && self.wild_snap_clean_fast(ver, snap, wild_sync_only) {
+        return on_hit(snap).map(Some);
       }
       return Err(());
     }
     drop(fs_guard);
     self.try_fast_snap_miss(shard, E::NAME, wild_sync_only, on_hit)
-  }
-  #[cold]
-  #[inline(never)]
-  fn try_fast_snap_tls_miss<E: EventKey, R>(
-    &self, tls: &EventTlsState, shard_idx: usize, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>,
-  ) -> Result<Option<R>, ()> {
-    let cur_gen = EVENT_TLS_DROP_GEN.load(Ordering::Relaxed);
-    if tls.drop_gen.get() != cur_gen {
-      tls.sweep_dropped(cur_gen);
-    }
-    let shard = &self.shards[shard_idx];
-    let ver1 = shard.version.load(Ordering::Acquire);
-    if (ver1 & TRACE_ACTIVE_BIT) != 0 {
-      return Err(());
-    }
-    let fs_guard = shard.fast_snap.load();
-    if let Some(fs) = fs_guard.as_ref().and_then(|s| s.lookup(name_hash, E::NAME)) {
-      let ver2 = shard.version.load(Ordering::Acquire);
-      if (ver2 & TRACE_ACTIVE_BIT) != 0 {
-        return Err(());
-      }
-      let wild_ep = match wild_sync_only {
-        Some(sync_only) => {
-          let (wild_bit, tag) = if sync_only { (WILD_ACTIVE_BIT, WILD_EP_SYNC_TAG) } else { (ALL_WILD_BITS, 0) };
-          if (ver2 & wild_bit) == 0 {
-            0
-          } else {
-            let ep = self.wildcards.epoch_for(sync_only);
-            if fs.snap.cold.clean_ep[usize::from(!sync_only)].load(Ordering::Acquire) != ep {
-              return Err(());
-            }
-            ep | tag
-          }
-        }
-        None => 0,
-      };
-      if ver2 == ver1 {
-        let slot = &tls.slots[evt_tls_idx(self.id, name_hash)];
-        slot.bus_and_shard.set((self.id << 6) | (shard_idx as u64));
-        slot.version.set(ver1);
-        slot.name_hash.set(name_hash);
-        slot.wild_ep.set(wild_ep);
-        slot.weak.set(Some(fs.weak_lease(tls.lease_shard())));
-      }
-      return on_hit(&fs.snap).map(Some);
-    }
-    drop(fs_guard);
-    self.try_fast_snap_miss(shard, E::NAME, wild_sync_only, on_hit)
-  }
-  #[inline(always)]
-  pub(super) fn try_fast_snap_tls<E: EventKey, R>(
-    &self, tls: &EventTlsState, shard_idx: usize, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>,
-  ) -> Result<Option<R>, ()> {
-    let shard = &self.shards[shard_idx];
-    let ver = shard.version.load(Ordering::Acquire);
-    if (ver & TRACE_ACTIVE_BIT) != 0 {
-      return Err(());
-    }
-    let slot = &tls.slots[evt_tls_idx(self.id, name_hash)];
-    let key = (self.id << 6) | (shard_idx as u64);
-    if slot.version.get() == ver && slot.bus_and_shard.get() == key && slot.name_hash.get() == name_hash {
-      let wild_ok = match wild_sync_only {
-        Some(sync_only) => {
-          let (wild_bit, tag) = if sync_only { (WILD_ACTIVE_BIT, WILD_EP_SYNC_TAG) } else { (ALL_WILD_BITS, 0) };
-          (ver & wild_bit) == 0 || slot.wild_ep.get() == (self.wildcards.epoch_for(sync_only) | tag)
-        }
-        None => true,
-      };
-      if wild_ok {
-        let w = slot.weak.take();
-        if let Some(lease) = w.as_ref().and_then(Weak::upgrade) {
-          slot.weak.set(w);
-          if Self::str_eq_fast(lease.0.topic, E::NAME) {
-            return on_hit(&lease.0).map(Some);
-          }
-        } else {
-          slot.bus_and_shard.set(0);
-        }
-      }
-    }
-    self.try_fast_snap_tls_miss::<E, _>(tls, shard_idx, name_hash, wild_sync_only, on_hit)
   }
   #[inline(always)]
   pub(super) fn fast_entry_eligible<P: 'static>(snap: &HookSnap, shard_ep: &AtomicU64, all_unscoped: bool, target_scope: &[u64], snap_ep: u64, i: usize, payload: &P) -> bool {
@@ -316,7 +228,16 @@ impl EventBus {
     }
   }
   pub(crate) fn dispose_hook(&self, entry: &HookEntry) -> bool {
-    (entry.state.swap(STATE_DEAD, Ordering::AcqRel) != STATE_DEAD).then(|| (entry.teardown(false), self.delta_live(entry.handler.wild_bits(), false), self.remove_entry(entry))).is_some()
+    if entry.state.swap(STATE_DEAD, Ordering::AcqRel) == STATE_DEAD {
+      return false;
+    }
+    if let HookSlot::Exact(nh, _, _) = &entry.slot {
+      self.shard_hashed(*nh).dispose_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    entry.teardown(false);
+    self.delta_live(entry.handler.wild_bits(), false);
+    self.remove_entry(entry);
+    true
   }
   pub(super) fn remove_all_listeners(&self, name: Option<&str>, scope: &Scope, only_matching: bool, caller_fiber: Option<&IdPath>) -> usize {
     if self.live_hooks.load(Ordering::Acquire) == 0 {
