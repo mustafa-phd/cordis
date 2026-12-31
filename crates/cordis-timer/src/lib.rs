@@ -39,7 +39,7 @@ macro_rules! define_string_error {
   };
 }
 
-pub(crate) use cordis_integrity::civil_from_days;
+pub(crate) use cordis_integrity::{civil_from_days, days_from_civil};
 
 pub mod calendar;
 pub mod cron;

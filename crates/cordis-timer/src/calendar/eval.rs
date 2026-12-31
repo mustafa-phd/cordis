@@ -36,18 +36,18 @@ impl ExclusionCalendar {
       let Some(seg) = self.timezone.segment_at_utc_cached(div_euclid_pos(approx, 1_000), seg_cache) else {
         return Some(approx);
       };
-      let (s0_ms, s1_ms) = (seg.0.saturating_mul(1_000), seg.1.saturating_mul(1_000));
-      let (off, prev_off, next_off) = (seg.2, seg.3, seg.4);
+      let (s0_ms, s1_ms) = (seg.start_utc.saturating_mul(1_000), seg.end_utc.saturating_mul(1_000));
+      let (off, prev_off, next_off) = (seg.offset_secs, seg.prev_offset_secs, seg.next_offset_secs);
       let mut utc = target_local_ms.checked_sub(i64::from(off) * 1_000)?;
       if utc < s0_ms {
-        utc = if off > prev_off && target_local_ms >= seg.0.checked_add(i64::from(prev_off))?.checked_mul(1_000)? {
-          seg.0.checked_mul(1_000)?
+        utc = if off > prev_off && target_local_ms >= seg.start_utc.checked_add(i64::from(prev_off))?.checked_mul(1_000)? {
+          seg.start_utc.checked_mul(1_000)?
         } else {
           target_local_ms.checked_sub(i64::from(prev_off) * 1_000)?
         };
       } else if utc >= s1_ms {
-        utc = if next_off > off && target_local_ms < seg.1.checked_add(i64::from(next_off))?.checked_mul(1_000)? {
-          seg.1.checked_mul(1_000)?
+        utc = if next_off > off && target_local_ms < seg.end_utc.checked_add(i64::from(next_off))?.checked_mul(1_000)? {
+          seg.end_utc.checked_mul(1_000)?
         } else {
           target_local_ms.checked_sub(i64::from(next_off) * 1_000)?
         };
@@ -99,11 +99,11 @@ impl ExclusionCalendar {
       #[cfg(feature = "cron-tz")]
       let seg = self.timezone.segment_at_utc_cached(ts_sec, seg_cache);
       #[cfg(feature = "cron-tz")]
-      let off_secs = seg.map_or_else(|| self.offset_at_utc(ts_sec), |s| s.2);
+      let off_secs = seg.map_or_else(|| self.offset_at_utc(ts_sec), |s| s.offset_secs);
       #[cfg(not(feature = "cron-tz"))]
       let off_secs = self.offset_at_utc(ts_sec);
       #[cfg(feature = "cron-tz")]
-      let fallback_end_ms = seg.filter(|s| s.4 < s.2).and_then(|s| s.1.checked_mul(1_000)).filter(|&s1_ms| s1_ms > ts_ms);
+      let fallback_end_ms = seg.filter(|s| s.next_offset_secs < s.offset_secs).and_then(|s| s.end_utc.checked_mul(1_000)).filter(|&s1_ms| s1_ms > ts_ms);
       let local_ms = ts_ms.checked_add(i64::from(off_secs) * 1_000)?;
       let local_day = div_euclid_pos(local_ms, MS_PER_DAY);
       let mut target_local_ms = None;
@@ -263,7 +263,7 @@ impl ExclusionCalendar {
       #[cfg(feature = "cron-tz")]
       let seg = self.timezone.segment_at_utc_cached(ts_sec, &mut seg_cache);
       #[cfg(feature = "cron-tz")]
-      let off_secs = seg.map_or_else(|| self.offset_at_utc(ts_sec), |s| s.2);
+      let off_secs = seg.map_or_else(|| self.offset_at_utc(ts_sec), |s| s.offset_secs);
       #[cfg(not(feature = "cron-tz"))]
       let off_secs = self.offset_at_utc(ts_sec);
       if let Some(local_ms) = ts_ms.checked_add(i64::from(off_secs) * 1_000) {
@@ -314,11 +314,11 @@ impl ExclusionCalendar {
 
       #[cfg(feature = "cron-tz")]
       if let Some(seg) = seg
-        && seg.4 < seg.2
-        && let Some(s1_ms) = seg.1.checked_mul(1_000)
+        && seg.next_offset_secs < seg.offset_secs
+        && let Some(s1_ms) = seg.end_utc.checked_mul(1_000)
         && s1_ms > ts_ms
         && s1_ms <= limit_ms
-        && let Some(post_local_ms) = s1_ms.checked_add(i64::from(seg.4) * 1_000)
+        && let Some(post_local_ms) = s1_ms.checked_add(i64::from(seg.next_offset_secs) * 1_000)
       {
         let post_day = div_euclid_pos(post_local_ms, MS_PER_DAY);
         let post_sod_sec = local_sod_sec(post_local_ms, post_day);
@@ -330,7 +330,7 @@ impl ExclusionCalendar {
           let idx = self.daily_windows.partition_point(|&(s, _)| s <= post_sod_sec);
           if idx > 0 && post_sod_sec < self.daily_windows[idx - 1].1 {
             consider(s1_ms);
-          } else if let Some(utc) = self.next_daily_window_utc_ms(post_day, idx, seg.4, s1_ms.saturating_sub(1), &mut seg_cache) {
+          } else if let Some(utc) = self.next_daily_window_utc_ms(post_day, idx, seg.next_offset_secs, s1_ms.saturating_sub(1), &mut seg_cache) {
             consider(utc);
           }
         }

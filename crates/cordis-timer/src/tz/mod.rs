@@ -98,7 +98,27 @@ pub struct DstRule {
 }
 impl_validated_serde!(DstTransition, DstRule);
 #[derive(Clone, Copy)]
-pub(crate) struct OffsetSegment(pub(crate) i64, pub(crate) i64, pub(crate) i32, pub(crate) i32, pub(crate) i32);
+pub(crate) struct OffsetSegment {
+  pub(crate) start_utc: i64,
+  pub(crate) end_utc: i64,
+  pub(crate) offset_secs: i32,
+  pub(crate) prev_offset_secs: i32,
+  pub(crate) next_offset_secs: i32,
+}
+impl OffsetSegment {
+  #[inline]
+  pub(super) const fn new(start_utc: i64, end_utc: i64, offset_secs: i32, prev_offset_secs: i32, next_offset_secs: i32) -> Self {
+    Self { start_utc, end_utc, offset_secs, prev_offset_secs, next_offset_secs }
+  }
+}
+struct YearTransitions {
+  first: i64,
+  second: i64,
+  in_off: i32,
+  out_off: i32,
+  first_tr: DstTransition,
+  second_tr: DstTransition,
+}
 impl DstRule {
   pub fn new(std_offset_secs: i32, dst_offset_secs: i32, start: DstTransition, end: DstTransition) -> Result<Self, CronError> {
     let (std_offset_secs, dst_offset_secs) = (check_utc_offset(std_offset_secs)?, check_utc_offset(dst_offset_secs)?);
@@ -149,7 +169,7 @@ impl DstRule {
         self.dst_offset_secs
       };
     }
-    self.segment_at_utc_slow(utc_secs, year, ys0, l0, (s0, e0)).map_or(self.std_offset_secs, |seg| seg.2)
+    self.segment_at_utc_slow(utc_secs, year, ys0, l0, (s0, e0)).map_or(self.std_offset_secs, |seg| seg.offset_secs)
   }
   #[inline]
   fn pair_in_year(self, year_start: i64, leap: bool) -> Option<(i64, i64)> {
@@ -172,10 +192,10 @@ impl DstRule {
     }
     if len == 0 {
       let (a, b) = (intervals[0].0, intervals[4].1);
-      return (a < b && utc_secs >= a && utc_secs < b).then_some(OffsetSegment(a, b, out_off, out_off, out_off));
+      return (a < b && utc_secs >= a && utc_secs < b).then_some(OffsetSegment::new(a, b, out_off, out_off, out_off));
     }
     if utc_secs >= intervals[0].1 && utc_secs < merged[0].0 {
-      return Some(OffsetSegment(intervals[0].1, merged[0].0, out_off, out_off, in_off));
+      return Some(OffsetSegment::new(intervals[0].1, merged[0].0, out_off, out_off, in_off));
     }
     let merged_prev = intervals[0].1 >= intervals[1].0;
     let merged_next = intervals[3].1 >= intervals[4].0;
@@ -184,14 +204,14 @@ impl DstRule {
       if utc_secs >= a && utc_secs < b {
         let prev_off = if i == 0 && merged_prev { in_off } else { out_off };
         let next_off = if i + 1 == len && merged_next { in_off } else { out_off };
-        return Some(OffsetSegment(a, b, in_off, prev_off, next_off));
+        return Some(OffsetSegment::new(a, b, in_off, prev_off, next_off));
       }
       if i + 1 < len && utc_secs >= b && utc_secs < merged[i + 1].0 {
-        return Some(OffsetSegment(b, merged[i + 1].0, out_off, in_off, in_off));
+        return Some(OffsetSegment::new(b, merged[i + 1].0, out_off, in_off, in_off));
       }
     }
     if utc_secs >= merged[len - 1].1 && utc_secs < intervals[4].0 {
-      return Some(OffsetSegment(merged[len - 1].1, intervals[4].0, out_off, in_off, out_off));
+      return Some(OffsetSegment::new(merged[len - 1].1, intervals[4].0, out_off, in_off, out_off));
     }
     None
   }
@@ -204,20 +224,24 @@ impl DstRule {
     let (s0, e0) = self.pair_in_year(ys0, l0)?;
     if Self::is_well_separated(ys0, l0, s0, e0) {
       let (so, doff) = (self.std_offset_secs, self.dst_offset_secs);
-      let (first, second, in_off, out_off, first_tr, second_tr) = if s0 < e0 { (s0, e0, doff, so, self.start, self.end) } else { (e0, s0, so, doff, self.end, self.start) };
-      if utc_secs < first {
+      let tr = if s0 < e0 {
+        YearTransitions { first: s0, second: e0, in_off: doff, out_off: so, first_tr: self.start, second_tr: self.end }
+      } else {
+        YearTransitions { first: e0, second: s0, in_off: so, out_off: doff, first_tr: self.end, second_tr: self.start }
+      };
+      if utc_secs < tr.first {
         let lm1 = is_leap_year(year.checked_sub(1)?);
         let ysm1 = ys0.checked_sub(365 + i64::from(lm1))?;
-        let prev_end = second_tr.utc_secs_in_year_with_start(ysm1, lm1, in_off)?;
-        return Some(OffsetSegment(prev_end, first, out_off, in_off, in_off));
+        let prev_end = tr.second_tr.utc_secs_in_year_with_start(ysm1, lm1, tr.in_off)?;
+        return Some(OffsetSegment::new(prev_end, tr.first, tr.out_off, tr.in_off, tr.in_off));
       }
-      if utc_secs < second {
-        return Some(OffsetSegment(first, second, in_off, out_off, out_off));
+      if utc_secs < tr.second {
+        return Some(OffsetSegment::new(tr.first, tr.second, tr.in_off, tr.out_off, tr.out_off));
       }
       let lp1 = is_leap_year(year.checked_add(1)?);
       let ysp1 = ys0.checked_add(365 + i64::from(l0))?;
-      let next_start = first_tr.utc_secs_in_year_with_start(ysp1, lp1, out_off)?;
-      return Some(OffsetSegment(second, next_start, out_off, in_off, in_off));
+      let next_start = tr.first_tr.utc_secs_in_year_with_start(ysp1, lp1, tr.out_off)?;
+      return Some(OffsetSegment::new(tr.second, next_start, tr.out_off, tr.in_off, tr.in_off));
     }
     self.segment_at_utc_slow(utc_secs, year, ys0, l0, (s0, e0))
   }
@@ -249,7 +273,7 @@ impl DstRule {
       (pairs[4].1, doff, so),
     ];
     tr.sort_unstable_by_key(|&(t, _, _)| t);
-    tr.windows(2).find(|w| w[0].0 < w[1].0 && utc_secs >= w[0].0 && utc_secs < w[1].0).map(|w| OffsetSegment(w[0].0, w[1].0, w[0].2, w[0].1, w[1].2))
+    tr.windows(2).find(|w| w[0].0 < w[1].0 && utc_secs >= w[0].0 && utc_secs < w[1].0).map(|w| OffsetSegment::new(w[0].0, w[1].0, w[0].2, w[0].1, w[1].2))
   }
   fn validate(self) -> Result<Self, CronError> {
     Self::new(self.std_offset_secs, self.dst_offset_secs, self.start, self.end)
@@ -343,8 +367,8 @@ impl CronTimeZone {
       Self::Utc | Self::FixedOffset(_) => None,
       Self::Dst(_) | Self::Iana(_) => {
         if let Some(seg) = *cache
-          && utc_secs >= seg.0
-          && utc_secs < seg.1
+          && utc_secs >= seg.start_utc
+          && utc_secs < seg.end_utc
         {
           return Some(seg);
         }

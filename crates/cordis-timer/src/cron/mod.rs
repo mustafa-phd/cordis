@@ -99,14 +99,33 @@ impl fmt::Debug for ExprText {
 #[cfg(feature = "cron-tz")]
 pub use crate::tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, IanaZone};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CronMasks {
+  pub(super) second: u64,
+  pub(super) minute: u64,
+  pub(super) hour: u32,
+  pub(super) dom: [u32; 3],
+  pub(super) month: u16,
+  pub(super) dow: [u8; 2],
+  pub(super) dow_nth: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CronFastPath {
+  pub(super) uniform_recip: u64,
+  pub(super) first_sod: u32,
+  pub(super) first_ms: u32,
+  pub(super) uniform_period: u32,
+  pub(super) flags: u8,
+  pub(super) first_sec: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronSchedule {
-  // (second, minute, hour, dom, month, dow, dow_nth)
-  pub(super) m: (u64, u64, u32, [u32; 3], u16, [u8; 2], u64),
+  pub(super) m: CronMasks,
   // [0; 3] means unconstrained (`*`), otherwise bit (year - 1970) in 1970..=2099
   pub(super) year: [u64; 3],
-  // (uniform_recip, first_sod, first_ms, uniform_period, flags, first_sec)
-  pub(super) f: (u64, u32, u32, u32, u8, u8),
+  pub(super) f: CronFastPath,
   #[cfg(not(feature = "cron-tz"))]
   pub(super) utc_offset_secs: i32,
   #[cfg(feature = "cron-tz")]
@@ -219,15 +238,6 @@ impl<'de> Deserialize<'de> for CronSchedule {
     let res = Self::parse_with_offset(&w.expression, w.utc_offset_secs);
     res.map_err(serde::de::Error::custom)
   }
-}
-
-#[inline]
-pub(crate) fn days_from_year_start_checked(year: i64) -> Option<i64> {
-  let y = year.checked_sub(1)?;
-  let era = div_euclid_pos(y, 400);
-  let yoe = (y - era * 400) as u64;
-  let doe = yoe * 365 + yoe / 4 - yoe / 100 + 306;
-  era.checked_mul(146_097)?.checked_add(doe as i64)?.checked_sub(719_468)
 }
 
 #[inline]

@@ -55,7 +55,7 @@ impl TzifZone {
           if utc_secs.saturating_sub(last_t) > 800 * 86_400 {
             rule.offset_at_utc(utc_secs)
           } else {
-            self.segment_at_utc(utc_secs).map_or(self.std_offset_secs, |seg| seg.2)
+            self.segment_at_utc(utc_secs).map_or(self.std_offset_secs, |seg| seg.offset_secs)
           }
         }
         _ => self.footer_fixed_offset(self.offset_at_index(n - 1)),
@@ -73,13 +73,13 @@ impl TzifZone {
         Some(CronTimeZone::Dst(rule)) => rule.segment_at_utc(utc_secs),
         _ => {
           let off = self.footer_fixed_offset(self.initial_offset);
-          Some(OffsetSegment(MIN_BOUND, MAX_BOUND, off, off, off))
+          Some(OffsetSegment::new(MIN_BOUND, MAX_BOUND, off, off, off))
         }
       };
     }
     if utc_secs < self.transitions[0] {
       let off = self.initial_offset;
-      return Some(OffsetSegment(MIN_BOUND, self.transitions[0], off, off, self.offset_at_index(0)));
+      return Some(OffsetSegment::new(MIN_BOUND, self.transitions[0], off, off, self.offset_at_index(0)));
     }
     let last_t = self.transitions[n - 1];
     if utc_secs >= last_t {
@@ -88,16 +88,16 @@ impl TzifZone {
       return match &self.footer {
         Some(CronTimeZone::Dst(rule)) => {
           let mut seg = rule.segment_at_utc(utc_secs)?;
-          if seg.0 < last_t {
-            seg.0 = last_t;
-            seg.2 = last_off;
-            seg.3 = prev_off;
+          if seg.start_utc < last_t {
+            seg.start_utc = last_t;
+            seg.offset_secs = last_off;
+            seg.prev_offset_secs = prev_off;
           }
           Some(seg)
         }
         _ => {
           let off = self.footer_fixed_offset(last_off);
-          Some(OffsetSegment(last_t, MAX_BOUND, off, prev_off, off))
+          Some(OffsetSegment::new(last_t, MAX_BOUND, off, prev_off, off))
         }
       };
     }
@@ -105,7 +105,7 @@ impl TzifZone {
     let off = self.offset_at_index(idx);
     let prev_off = if idx == 0 { self.initial_offset } else { self.offset_at_index(idx - 1) };
     let next_off = self.offset_at_index(idx + 1);
-    Some(OffsetSegment(self.transitions[idx], self.transitions[idx + 1], off, prev_off, next_off))
+    Some(OffsetSegment::new(self.transitions[idx], self.transitions[idx + 1], off, prev_off, next_off))
   }
 }
 #[derive(Clone)]

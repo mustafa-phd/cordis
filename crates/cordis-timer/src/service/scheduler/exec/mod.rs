@@ -147,7 +147,15 @@ pub(super) fn compute_bounded_jitter(state: &JobState, clock_ms: i64, target_ms:
   };
   Duration::new((offset_ns / 1_000_000_000) as u64, (offset_ns % 1_000_000_000) as u32)
 }
-pub(super) type OneshotDispatch = (Arc<JobState>, Context, u64, i64, bool, AfterTask, Option<JobContext>);
+pub(super) struct OneshotDispatch {
+  pub(super) state: Arc<JobState>,
+  pub(super) ctx: Context,
+  pub(super) run_number: u64,
+  pub(super) fire_time_ms: i64,
+  pub(super) is_manual_trigger: bool,
+  pub(super) task: AfterTask,
+  pub(super) job_ctx: Option<JobContext>,
+}
 
 struct CallbackExitGuard {
   sched: Arc<Scheduler>,
@@ -435,7 +443,7 @@ pub(super) fn prepare_after_dispatch_slot(
   is_manual_trigger.then(|| inner.heap_remove_slot(slot));
   let job_ctx = matches!(task, AfterTask::WithContext(_))
     .then(|| JobContext::new(&state, run_number, (scheduled_ms, now_ms, prev_ms, None), is_manual_trigger, state.opts().and_then(|o| o.run_timeout).and_then(|d| now.checked_add(d))));
-  (Some((state, ctx, run_number, now_ms, is_manual_trigger, task, job_ctx)), newly_running, None)
+  (Some(OneshotDispatch { state, ctx, run_number, fire_time_ms: now_ms, is_manual_trigger, task, job_ctx }), newly_running, None)
 }
 
 type RepeatDisposition = Option<Option<(Duration, u64)>>;

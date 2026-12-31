@@ -249,7 +249,7 @@ impl TimerService {
   );
   repeat_in_pair!(
     cron_in, cron_in_with_context, "Schedules a repeating cron timer job that receives a [`JobContext`] on each execution.",
-    schedule: CronSchedule, RepeatSpec::Cron(std::sync::Arc::new(schedule), NONE_TS)
+    schedule: CronSchedule, RepeatSpec::Cron(Arc::new(schedule), NONE_TS)
   );
   fn schedule_inner<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
     ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: T, wrap_after: impl FnOnce(T) -> AfterTask,
@@ -263,7 +263,7 @@ impl TimerService {
         ensure!(!matches!(extra.as_deref().and_then(|e| e.options.overlap), Some(OverlapPolicy::AllowAll | OverlapPolicy::CancelOther)), ScheduleError::InvalidOverlapPolicy);
         schedule_repeat_job(ctx, RepeatSpec::FixedDelay(delay.max(MIN_INTERVAL)), extra, task)
       }
-      TimerSchedule::Cron(cron) => schedule_repeat_job(ctx, RepeatSpec::Cron(std::sync::Arc::new(apply_cron_options(cron, extra.as_deref())?), NONE_TS), extra, task),
+      TimerSchedule::Cron(cron) => schedule_repeat_job(ctx, RepeatSpec::Cron(Arc::new(apply_cron_options(cron, extra.as_deref())?), NONE_TS), extra, task),
     }
   }
   fn schedule_zero<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
