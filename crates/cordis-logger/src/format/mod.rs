@@ -37,13 +37,15 @@ fn check_val_depth_nested(v: &LogValue, depth: usize) -> Result<(), EncErr> {
 }
 
 #[inline(always)]
-fn check_val_depth(v: &LogValue) -> Result<(), EncErr> {
+pub(crate) fn check_val_depth(v: &LogValue) -> Result<(), EncErr> {
   match v {
     LogValue::Array(_) | LogValue::Object(_) => check_val_depth_nested(v, 0),
     _ => Ok(()),
   }
 }
 
+#[cfg(feature = "json")]
+#[cold]
 pub(super) fn check_msg_depth(msg: &Message) -> Result<(), EncErr> {
   msg.args.iter().try_for_each(check_val_depth)?;
   msg.bindings.try_for_each_entry(|_, v| check_val_depth(v))
@@ -361,10 +363,10 @@ pub fn encode_record_into(opts: FormatOptions, msg: &Message, scratch: &mut Enco
     OutputFormat::Json => Err("json output format requires the `json` feature".into()),
     OutputFormat::Postcard => {
       check_cap(0, 4, max_bytes).map_err(|e| enc_err_msg(e, max_bytes))?;
-      check_msg_depth(msg).map_err(|e| enc_err_msg(e, max_bytes))?;
+      let wire = msg.prepare_postcard_wire(check_val_depth).map_err(|e| enc_err_msg(e, max_bytes))?;
       let out = &mut scratch.buf;
       out.reserve(132.min(max_bytes));
-      encode_postcard_framed_into_bounded(msg, out, max_bytes).map_err(|e| match e {
+      encode_postcard_framed_into_bounded(&wire, out, max_bytes).map_err(|e| match e {
         PostcardDecodeError::PayloadTooLarge { .. } => enc_err_msg(EncErr::MaxBytes, max_bytes),
         other => other.to_string(),
       })

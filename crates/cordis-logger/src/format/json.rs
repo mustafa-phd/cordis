@@ -1,11 +1,12 @@
 use std::io::{self, Write as _};
 use std::sync::Arc;
 
+use cordis_integrity::codec::DEFAULT_MAX_POSTCARD_DEPTH;
 use cordis_integrity::encode_hex_lower_stack;
 use serde::Serialize;
 use serde::ser::{Error as _, SerializeMap as _};
 
-use super::{EncErr, EncodeScratch, FormatOptions, JsonFormatOptions, JsonLevelFormat, TimestampFormat, check_msg_depth, enc_err_msg, hex4, match_utf8_control, utf8_width};
+use super::{EncErr, EncodeScratch, FormatOptions, JsonFormatOptions, JsonLevelFormat, TimestampFormat, check_msg_depth, check_val_depth, enc_err_msg, hex4, match_utf8_control, utf8_width};
 use crate::level::LoggerType;
 use crate::message::{Bindings, LogValue, Message};
 use crate::trace::TraceState;
@@ -87,7 +88,7 @@ fn write_string_fragment_non_ascii<W: ?Sized + io::Write>(writer: &mut W, bytes:
   Ok(())
 }
 
-struct JsonLogValue<'a>(&'a LogValue);
+struct JsonLogValue<'a>(&'a LogValue, usize);
 impl Serialize for JsonLogValue<'_> {
   #[inline]
   fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
@@ -99,8 +100,9 @@ impl Serialize for JsonLogValue<'_> {
       LogValue::Float(_) => Err(S::Error::custom("cannot serialize non-finite float to JSON")),
       LogValue::Bool(b) => ser.serialize_bool(*b),
       LogValue::Null => ser.serialize_unit(),
-      LogValue::Array(items) => ser.collect_seq(items.iter().map(JsonLogValue)),
-      LogValue::Object(map) => ser.collect_map(map.iter().map(|(k, v)| (k, JsonLogValue(v)))),
+      LogValue::Array(_) | LogValue::Object(_) if self.1 >= DEFAULT_MAX_POSTCARD_DEPTH => Err(S::Error::custom(enc_err_msg(EncErr::Depth, 0))),
+      LogValue::Array(items) => ser.collect_seq(items.iter().map(|v| JsonLogValue(v, self.1 + 1))),
+      LogValue::Object(map) => ser.collect_map(map.iter().map(|(k, v)| (k, JsonLogValue(v, self.1 + 1)))),
     }
   }
 }
@@ -109,7 +111,7 @@ struct JsonArgs<'a>(&'a [LogValue]);
 impl Serialize for JsonArgs<'_> {
   #[inline]
   fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-    ser.collect_seq(self.0.iter().map(JsonLogValue))
+    ser.collect_seq(self.0.iter().map(|v| JsonLogValue(v, 0)))
   }
 }
 
@@ -118,7 +120,7 @@ impl Serialize for JsonBindings<'_> {
   #[inline]
   fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
     let mut map = ser.serialize_map(None)?;
-    self.0.try_for_each_entry(|k, v| map.serialize_entry(k, &JsonLogValue(v)))?;
+    self.0.try_for_each_entry(|k, v| map.serialize_entry(k, &JsonLogValue(v, 0)))?;
     map.end()
   }
 }
@@ -203,11 +205,15 @@ impl Serialize for JsonEnvelope<'_> {
     }
     if !o.args_key.is_empty() {
       map.serialize_entry(o.args_key, &JsonArgs(self.args))?;
+    } else {
+      self.args.iter().try_for_each(check_val_depth).map_err(|e| S::Error::custom(enc_err_msg(e, 0)))?;
     }
     match o.bindings_key {
       Some(key) if !key.is_empty() => map.serialize_entry(key, &JsonBindings(self.bindings))?,
-      Some(_) => {}
-      None => self.bindings.try_for_each_entry(|k, v| if self.is_active_envelope_key(k) { Ok(()) } else { map.serialize_entry(k, &JsonLogValue(v)) })?,
+      Some(_) => self.bindings.try_for_each_entry(|_, v| check_val_depth(v)).map_err(|e| S::Error::custom(enc_err_msg(e, 0)))?,
+      None => self
+        .bindings
+        .try_for_each_entry(|k, v| if self.is_active_envelope_key(k) { check_val_depth(v).map_err(|e| S::Error::custom(enc_err_msg(e, 0))) } else { map.serialize_entry(k, &JsonLogValue(v, 0)) })?,
     }
     if let Some(v) = self.span_name {
       map.serialize_entry("span_name", v)?;
@@ -248,7 +254,6 @@ impl Serialize for JsonEnvelope<'_> {
 
 pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
   let max_bytes = scratch.max_bytes;
-  check_msg_depth(msg).map_err(|e| enc_err_msg(e, max_bytes))?;
   let iso_ok = opts.timestamps && !matches!(opts.timestamp_format, TimestampFormat::EpochMs) && scratch.update_civil_ts(msg.ts);
   let ts = opts.timestamps.then(|| {
     if matches!(opts.timestamp_format, TimestampFormat::EpochMs) || (matches!(opts.timestamp_format, TimestampFormat::Iso8601) && !iso_ok) {
@@ -308,7 +313,11 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
   let overflow = writer.overflow;
   if let Err(err) = res {
     scratch.buf.clear();
-    return Err(if overflow { enc_err_msg(EncErr::MaxBytes, max_bytes) } else { err });
+    if overflow {
+      check_msg_depth(msg).map_err(|e| enc_err_msg(e, max_bytes))?;
+      return Err(enc_err_msg(EncErr::MaxBytes, max_bytes));
+    }
+    return Err(err);
   }
   Ok(())
 }

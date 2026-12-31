@@ -246,3 +246,71 @@ fn flattened_schema_preserves_safe_escaping_float_guards_depth_and_max_bytes() {
   assert!(overflow_err.contains("exceeds maximum of 64 bytes"), "unexpected error: {overflow_err}");
   assert!(scratch.as_bytes().is_empty(), "scratch buffer must be cleared on overflow");
 }
+
+fn make_deep_value(depth: usize) -> LogValue {
+  let mut v = LogValue::from("leaf");
+  for _ in 0..depth {
+    v = LogValue::Array(vec![v]);
+  }
+  v
+}
+
+#[test]
+fn json_fused_depth_checks_cover_suppressed_fields_colliding_keys_and_max_bytes_precedence() {
+  let ok_deep = make_deep_value(DEFAULT_MAX_POSTCARD_DEPTH);
+  let too_deep = make_deep_value(DEFAULT_MAX_POSTCARD_DEPTH + 1);
+  let expected_err = format!("log value nesting depth exceeds maximum of {DEFAULT_MAX_POSTCARD_DEPTH}");
+
+  // Exact boundary (DEFAULT_MAX_POSTCARD_DEPTH) succeeds.
+  let ok_msg = msg_full(1, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![ok_deep.clone()], Bindings::from_iter([("ok", ok_deep)]));
+  assert!(encode_record(json_opts(JsonFormatOptions::CORDIS), &ok_msg).is_ok());
+  assert!(encode_record(json_opts(JsonFormatOptions::GCP), &ok_msg).is_ok());
+
+  // 1. Suppressed args (args_key == "") still rejects deep arg.
+  let suppressed_args_opts = json_opts(JsonFormatOptions::CORDIS.with_args_key(""));
+  let deep_arg_msg = msg_full(2, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![too_deep.clone()], Bindings::default());
+  assert_eq!(encode_record(suppressed_args_opts, &deep_arg_msg).unwrap_err(), expected_err);
+
+  // 2. Suppressed bindings (bindings_key == Some("")) still rejects deep binding.
+  let suppressed_bindings_opts = json_opts(JsonFormatOptions::CORDIS.with_bindings_key(Some("")));
+  let deep_binding_msg = msg_full(3, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![], Bindings::from_iter([("hidden", too_deep.clone())]));
+  assert_eq!(encode_record(suppressed_bindings_opts, &deep_binding_msg).unwrap_err(), expected_err);
+
+  // 3. Flattened binding colliding with active envelope key still rejects deep value.
+  let colliding_msg = msg_full(4, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![], Bindings::from_iter([("severity", too_deep.clone()), ("ok", LogValue::Int(1))]));
+  assert_eq!(encode_record(json_opts(JsonFormatOptions::GCP), &colliding_msg).unwrap_err(), expected_err);
+
+  // 4. EncErr::Depth takes precedence over EncErr::MaxBytes even when max_bytes is tiny.
+  let deep_and_large = msg_full(5, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![LogValue::from("x".repeat(256))], Bindings::from_iter([("deep", too_deep)]));
+  for opts in [json_opts(JsonFormatOptions::CORDIS), json_opts(JsonFormatOptions::GCP)] {
+    let mut scratch = EncodeScratch::with_max_bytes(32, 32);
+    assert_eq!(encode_record_into(opts, &deep_and_large, &mut scratch).unwrap_err(), expected_err);
+    assert!(scratch.as_bytes().is_empty());
+  }
+}
+
+#[test]
+fn multilayer_bindings_json_byte_parity_and_precedence() {
+  use cordis_logger::Span;
+
+  let (svc, cap) = crate::common::new_test_service(0, LoggerLevel::Trace);
+  let root = Span::named_with_fields("root", [("a", LogValue::from("root_a")), ("shared", LogValue::from("root")), ("z", LogValue::Int(1))]);
+  let mid = root.child_named_with_fields("mid", [("b", LogValue::from("mid_b")), ("shared", LogValue::from("mid"))]);
+  let leaf = mid.child_named_with_fields("leaf", [("c", LogValue::from("leaf_c")), ("shared", LogValue::from("leaf")), ("severity", LogValue::from("spoof"))]);
+  let child = svc.logger("svc:multi").child([("d", LogValue::from("child_d")), ("shared", LogValue::from("child"))]);
+
+  leaf.in_scope(|| {
+    child.log_with_fields(LoggerType::Info, LoggerLevel::Info.as_u8(), vec![LogValue::from("ok")], [("e", LogValue::from("overlay_e")), ("shared", LogValue::from("overlay"))]);
+  });
+
+  let multi_msg = cap.take_messages().into_iter().next().expect("captured message");
+  let flat_bindings = Bindings::from_iter(multi_msg.bindings.iter().map(|(k, v)| (k.to_owned(), v.clone())));
+  let mut single_msg = multi_msg.clone();
+  single_msg.bindings = flat_bindings;
+
+  for opts in [json_opts(JsonFormatOptions::CORDIS), json_opts(JsonFormatOptions::GCP)] {
+    let multi_bytes = encode_record(opts, &multi_msg).unwrap();
+    let single_bytes = encode_record(opts, &single_msg).unwrap();
+    assert_eq!(multi_bytes, single_bytes, "multi-layer and single-layer JSON bytes must be identical");
+  }
+}
