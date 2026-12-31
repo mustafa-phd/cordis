@@ -72,6 +72,7 @@ fn build_host_call_plugin_wasm(service: &str, method: &str, req_bytes: &[u8]) ->
     (data (i32.const 1536) "{req_esc}")
   "#
   );
+  let bump_start = ((1536 + req_bytes.len() + 4095) & !4095).max(4096);
   let on_call = format!(
     r#"
     (call $host_call
@@ -88,7 +89,7 @@ fn build_host_call_plugin_wasm(service: &str, method: &str, req_bytes: &[u8]) ->
     method.len(),
     req_bytes.len()
   );
-  compile_plugin("bench-host-call", PluginSpec { pages: 64, bump_start: 4096, host_call: true, defs: &defs, on_call: &on_call, ..Default::default() })
+  compile_plugin("bench-host-call", PluginSpec { pages: 128, bump_start, host_call: true, defs: &defs, on_call: &on_call, ..Default::default() })
 }
 
 fn build_host_emit_plugin_wasm(topic: &str, payload: &[u8]) -> Vec<u8> {
@@ -755,4 +756,212 @@ async fn bench_ssr_template_helper() {
   .await;
 
   fiber.dispose().await.expect("dispose helper");
+}
+
+#[cfg(feature = "bridges")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "performance benchmark harness; run with --release -- --ignored --nocapture"]
+async fn bench_kv_rpc_paths() {
+  use cordis_package_wasm::PostcardWalBackend;
+  use cordis_package_wasm::wire::services::kv::{KvDeleteRequest, KvSetRequest};
+
+  println!("=== cordis-package-wasm KV RPC --release benchmarks (median ns/op) ===");
+
+  let kv_store = KvStore::new();
+  kv_store.set("main".to_owned(), "small_key".to_owned(), b"small_value_0123456789abcdef".to_vec(), None).expect("seed small");
+  kv_store.set("main".to_owned(), "large_key".to_owned(), vec![0xABu8; 4 * 1024], None).expect("seed large");
+
+  let wal_dir = common::TempDir::new("bench-kv-wal");
+  let wal_path = wal_dir.path().join("kv.wal");
+  let wal_store = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).expect("open wal"))).expect("attach wal");
+
+  let ctx = Context::new();
+  let _kv_reg = ctx.provide_named("kv", Arc::new(cordis_package_wasm::bridges::kv_rpc_service(kv_store.clone()))).expect("provide kv");
+  let _wal_reg = ctx.provide_named("kv_wal", Arc::new(cordis_package_wasm::bridges::kv_rpc_service(wal_store.clone()))).expect("provide kv_wal");
+  let loader = default_loader().with_allowed_inject(["kv", "kv_wal"]).with_allowed_kv_stores(["main", "wal"]);
+
+  let mount_kv_caller = |name: &str, service: &str, method: &str, req: &[u8]| {
+    let wasm = build_host_call_plugin_wasm(service, method, req);
+    let loader = loader.clone();
+    let ctx = ctx.clone();
+    let name = name.to_owned();
+    let service = service.to_owned();
+    async move {
+      let obs = WasmPluginObserver::new();
+      let comp = loader.load_bytes(&name, wasm, ComponentOptions::new().with_inject(Inject::from_names([service.as_str()])).with_observer(obs.clone())).await.expect("load kv bench");
+      let fiber = ctx.use_component(comp).expect("mount kv bench");
+      fiber.await_active().await.expect("active kv bench");
+      (fiber, obs.latest_handle().expect("handle"))
+    }
+  };
+
+  let get_small_req = encode_postcard(&KvGetRequest { store: "main".into(), key: "small_key".into() }).expect("enc");
+  let (f, h) = mount_kv_caller("kv-get-small", "kv", "get", &get_small_req).await;
+  bench_async("kv_rpc_get_small", 3_000, || {
+    let h = &h;
+    async move {
+      black_box(h.call_service_bytes("bench", "run", &[]).await.expect("get small"));
+    }
+  })
+  .await;
+  f.dispose().await.expect("dispose");
+
+  let get_large_req = encode_postcard(&KvGetRequest { store: "main".into(), key: "large_key".into() }).expect("enc");
+  let (f, h) = mount_kv_caller("kv-get-large", "kv", "get", &get_large_req).await;
+  bench_async("kv_rpc_get_large_4k", 200, || {
+    let h = &h;
+    async move {
+      black_box(h.call_service_bytes("bench", "run", &[]).await.expect("get large"));
+    }
+  })
+  .await;
+  f.dispose().await.expect("dispose");
+
+  let set_small_req = encode_postcard(&KvSetRequest { store: "main".into(), key: "write_small".into(), value: vec![0x5Au8; 32] }).expect("enc");
+  let (f, h) = mount_kv_caller("kv-set-small", "kv", "set", &set_small_req).await;
+  bench_async("kv_rpc_set_mem_small", 3_000, || {
+    let h = &h;
+    async move {
+      black_box(h.call_service_bytes("bench", "run", &[]).await.expect("set small"));
+    }
+  })
+  .await;
+  f.dispose().await.expect("dispose");
+
+  let set_large_req = encode_postcard(&KvSetRequest { store: "main".into(), key: "write_large".into(), value: vec![0x5Au8; 16 * 1024] }).expect("enc");
+  let (f, h) = mount_kv_caller("kv-set-large", "kv", "set", &set_large_req).await;
+  bench_async("kv_rpc_set_mem_large_16k", 1_500, || {
+    let h = &h;
+    async move {
+      black_box(h.call_service_bytes("bench", "run", &[]).await.expect("set large"));
+    }
+  })
+  .await;
+  f.dispose().await.expect("dispose");
+
+  let del_mem_req = encode_postcard(&KvDeleteRequest { store: "main".into(), key: "missing_key".into() }).expect("enc");
+  let (f, h) = mount_kv_caller("kv-del-mem", "kv", "delete", &del_mem_req).await;
+  bench_async("kv_rpc_delete_mem", 3_000, || {
+    let h = &h;
+    async move {
+      black_box(h.call_service_bytes("bench", "run", &[]).await.expect("del mem"));
+    }
+  })
+  .await;
+  f.dispose().await.expect("dispose");
+
+  let del_wal_req = encode_postcard(&KvDeleteRequest { store: "wal".into(), key: "missing_key".into() }).expect("enc");
+  let (f, h) = mount_kv_caller("kv-del-wal", "kv_wal", "delete", &del_wal_req).await;
+  bench_async("kv_rpc_delete_wal", 500, || {
+    let h = &h;
+    async move {
+      black_box(h.call_service_bytes("bench", "run", &[]).await.expect("del wal"));
+    }
+  })
+  .await;
+  f.dispose().await.expect("dispose");
+}
+
+#[cfg(feature = "bridges")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "performance benchmark harness; run with --release -- --ignored --nocapture"]
+async fn bench_fs_bridge_paths() {
+  use cordis_fs::Fs;
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{MkdirRequest, StatRequest, WriteFileRequest};
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  println!("=== cordis-package-wasm FS bridge --release benchmarks (median ns/op) ===");
+
+  let dir = common::TempDir::new("bench-fs-bridge");
+  let sub_dir = dir.path().join("sub").join("dir");
+  std::fs::create_dir_all(&sub_dir).expect("mkdir sub");
+  std::fs::write(sub_dir.join("existing.txt"), b"initial-content").expect("seed existing");
+  std::fs::write(dir.path().join("overwrite.txt"), b"initial-overwrite").expect("seed overwrite");
+
+  let root_url = Url::from_directory_path(dir.path()).expect("root url");
+  let local_fs = Fs::new();
+  let _mount = local_fs.mount(root_url.as_str(), Arc::new(cordis_fs::LocalFs::new())).expect("mount local fs");
+  let scope = WasmFsScope::new_async(local_fs, root_url).await.expect("scope");
+  let rpc = fs_rpc_service(scope);
+
+  let host_caller = WasmRpcCallerContext::host();
+  let untrimmed_caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_fs_root(Some("  sub/dir  ".to_owned()));
+
+  // Warm up untrimmed caller cache once.
+  let stat_req = encode_postcard(&StatRequest { path: "existing.txt".into() }).expect("enc stat");
+  let _ = rpc.call_with_context(&untrimmed_caller, "stat", stat_req.clone()).await.expect("warm untrimmed");
+
+  let create_seq = AtomicU64::new(0);
+  bench_async("fs_rpc_write_file_create", 300, || {
+    let rpc = &rpc;
+    let caller = &host_caller;
+    let id = create_seq.fetch_add(1, Ordering::Relaxed);
+    let payload = encode_postcard(&WriteFileRequest { path: format!("created_{id}.txt"), data: b"hello-world-payload".to_vec() }).expect("enc");
+    async move {
+      black_box(rpc.call_with_context(caller, "write_file", payload).await.expect("create"));
+    }
+  })
+  .await;
+
+  let overwrite_payload = encode_postcard(&WriteFileRequest { path: "overwrite.txt".into(), data: b"overwritten-payload".to_vec() }).expect("enc");
+  bench_async("fs_rpc_write_file_overwrite", 500, || {
+    let rpc = &rpc;
+    let caller = &host_caller;
+    let payload = overwrite_payload.clone();
+    async move {
+      black_box(rpc.call_with_context(caller, "write_file", payload).await.expect("overwrite"));
+    }
+  })
+  .await;
+
+  let mkdir_seq = AtomicU64::new(0);
+  bench_async("fs_rpc_mkdir", 300, || {
+    let rpc = &rpc;
+    let caller = &host_caller;
+    let id = mkdir_seq.fetch_add(1, Ordering::Relaxed);
+    let payload = encode_postcard(&MkdirRequest { path: format!("dir_{id}"), recursive: false }).expect("enc");
+    async move {
+      black_box(rpc.call_with_context(caller, "mkdir", payload).await.expect("mkdir"));
+    }
+  })
+  .await;
+
+  let root_stat_req = encode_postcard(&StatRequest { path: "overwrite.txt".into() }).expect("enc");
+  bench_async("fs_rpc_stat", 2_000, || {
+    let rpc = &rpc;
+    let caller = &host_caller;
+    let payload = root_stat_req.clone();
+    async move {
+      black_box(rpc.call_with_context(caller, "stat", payload).await.expect("stat"));
+    }
+  })
+  .await;
+
+  bench_async("fs_rpc_stat_untrimmed_fs_root", 2_000, || {
+    let rpc = &rpc;
+    let caller = &untrimmed_caller;
+    let payload = stat_req.clone();
+    async move {
+      black_box(rpc.call_with_context(caller, "stat", payload).await.expect("stat untrimmed"));
+    }
+  })
+  .await;
+
+  let mem_fs = Fs::new();
+  let _mem_mount = mem_fs.mount("mem:///", Arc::new(cordis_fs::MemoryFs::new())).expect("mount mem fs");
+  mem_fs.mkdir_all(Url::parse("mem:///sandbox/sub/dir/").expect("url")).await.expect("mkdir mem");
+  mem_fs.write_file(Url::parse("mem:///sandbox/sub/dir/existing.txt").expect("url"), b"initial-content".to_vec()).await.expect("seed mem");
+  let mem_scope = WasmFsScope::new_async(mem_fs, Url::parse("mem:///sandbox/").expect("url")).await.expect("mem scope");
+  let mem_rpc = fs_rpc_service(mem_scope);
+  let _ = mem_rpc.call_with_context(&untrimmed_caller, "stat", stat_req.clone()).await.expect("warm mem untrimmed");
+  bench_async("fs_rpc_mem_stat_untrimmed_fs_root", 5_000, || {
+    let rpc = &mem_rpc;
+    let caller = &untrimmed_caller;
+    let payload = stat_req.clone();
+    async move {
+      black_box(rpc.call_with_context(caller, "stat", payload).await.expect("mem stat untrimmed"));
+    }
+  })
+  .await;
 }
