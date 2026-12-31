@@ -81,7 +81,13 @@ impl PosixTileStore {
       return Ok(TileAction::PromoteFull { key: tile.key, full_rel: tile.full_rel, pdir: tile.pdir, bytes });
     }
     let delta_slice = &tile.items[start_w..];
-    let frame = encode_wal_frame(start_w as u16, delta_slice, codec.max_rec_bytes, codec.limit_kind)?;
+    let frame = if delta_slice.len() == 1
+      && let Some(encoded_entry) = tile.pre_encoded_entry
+    {
+      encode_single_wal_frame(start_w as u16, encoded_entry, codec.max_rec_bytes, codec.limit_kind)?
+    } else {
+      encode_wal_frame(start_w as u16, delta_slice, codec.max_rec_bytes, codec.limit_kind)?
+    };
     Ok(TileAction::AppendWal {
       pending: PendingWal {
         key: tile.key,
@@ -213,12 +219,12 @@ impl PosixTileStore {
     Ok(())
   }
   pub(super) fn prepare_data_tile<'a>(
-    &self, index: u64, entries: &'a [LedgerEntry], pre_encoded_full: Option<Cow<'a, [u8]>>, prior_width: Option<usize>, prefix_digest: Option<Blake3Hash>,
+    &self, index: u64, entries: &'a [LedgerEntry], pre_encoded_full: Option<Cow<'a, [u8]>>, pre_encoded_entry: Option<&'a [u8]>, prior_width: Option<usize>, prefix_digest: Option<Blake3Hash>,
   ) -> Result<IncomingTile<'a, u64, LedgerEntry>, IntegrityError> {
     let full_rel = self.data_tile_rel_path(index, TILE_WIDTH)?;
     let pdir = partial_rel_dir_for(full_rel.clone());
     let wal_rel = wal_rel_for_pdir(&pdir);
-    Ok(IncomingTile { key: index, items: entries, full_rel, pdir, wal_rel, pre_encoded_full, prior_width, prefix_digest })
+    Ok(IncomingTile { key: index, items: entries, full_rel, pdir, wal_rel, pre_encoded_full, pre_encoded_entry, prior_width, prefix_digest })
   }
   pub(super) fn prepare_hash_tiles<'a>(&self, batch: &[TileWrite<'a>]) -> Result<Vec<PreparedHashTile<'a>>, IntegrityError> {
     let mut coalesced = coalesce_tile_batch(batch)?;
@@ -229,7 +235,7 @@ impl PosixTileStore {
         let full_rel = self.tile_rel_path(tile.level, tile.index, TILE_WIDTH)?;
         let pdir = partial_rel_dir_for(full_rel.clone());
         let wal_rel = wal_rel_for_pdir(&pdir);
-        Ok(IncomingTile { key: (tile.level, tile.index), items: tile.hashes, full_rel, pdir, wal_rel, pre_encoded_full: None, prior_width: None, prefix_digest: None })
+        Ok(IncomingTile { key: (tile.level, tile.index), items: tile.hashes, full_rel, pdir, wal_rel, pre_encoded_full: None, pre_encoded_entry: None, prior_width: None, prefix_digest: None })
       })
       .collect()
   }
@@ -256,7 +262,7 @@ impl PosixTileStore {
         let full_rel = self.tile_rel_path(level, index, TILE_WIDTH)?;
         let pdir = partial_rel_dir_for(full_rel.clone());
         let wal_rel = wal_rel_for_pdir(&pdir);
-        Ok(IncomingTile { key: (level, index), items, full_rel, pdir, wal_rel, pre_encoded_full: None, prior_width, prefix_digest })
+        Ok(IncomingTile { key: (level, index), items, full_rel, pdir, wal_rel, pre_encoded_full: None, pre_encoded_entry: None, prior_width, prefix_digest })
       })
       .collect()
   }

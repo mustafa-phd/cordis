@@ -179,6 +179,36 @@ pub fn decode_data_tile(bytes: &[u8], expected_width: usize) -> Result<Vec<Ledge
   let actual = entries.len();
   (actual == expected_width).then_some(entries).ok_or(IntegrityError::InvalidLength { kind: "data tile entries", expected: expected_width, actual })
 }
+/// Builds a 1-indexed binary heap of internal Merkle nodes for `1..=256` tile hashes.
+fn build_internal_tree(hashes: &[Blake3Hash]) -> Vec<Blake3Hash> {
+  let mut tree = vec![Blake3Hash::ZERO; TILE_WIDTH];
+  let (mut count, mut base) = (hashes.len() / 2, TILE_WIDTH / 2);
+  tree[base..base + count].iter_mut().zip(hashes.as_chunks::<2>().0).for_each(|(dst, pair)| *dst = merkle_node_hash(&pair[0], &pair[1]));
+  while count > 1 {
+    let child_base = base;
+    base /= 2;
+    count /= 2;
+    (0..count).for_each(|i| tree[base + i] = merkle_node_hash(&tree[child_base + 2 * i], &tree[child_base + 2 * i + 1]));
+  }
+  tree
+}
+/// Incrementally updates the 1-indexed internal Merkle tree after pushing one hash onto `hashes`.
+fn update_internal_tree_on_push(hashes: &[Blake3Hash], internal: &mut Vec<Blake3Hash>) {
+  let len = hashes.len();
+  if (len & 1) != 0 {
+    return;
+  }
+  if internal.is_empty() {
+    internal.resize(TILE_WIDTH, Blake3Hash::ZERO);
+  }
+  let mut idx = (TILE_WIDTH / 2) + (len / 2 - 1);
+  internal[idx] = merkle_node_hash(&hashes[len - 2], &hashes[len - 1]);
+  while idx > 1 && (idx & 1) == 1 {
+    let parent = idx >> 1;
+    internal[parent] = merkle_node_hash(&internal[idx - 1], &internal[idx]);
+    idx = parent;
+  }
+}
 /// Computes the RFC 9162 Merkle root of a non-empty power-of-two slice (`1..=256` hashes).
 fn merkle_complete_root(hashes: &[Blake3Hash]) -> Blake3Hash {
   let true = hashes.len() > 2 else { return if hashes.len() == 1 { hashes[0] } else { merkle_node_hash(&hashes[0], &hashes[1]) } };
@@ -368,7 +398,7 @@ mod memory;
 #[cfg(not(target_arch = "wasm32"))]
 mod posix;
 mod reader;
-pub(crate) use ledger_store::{LedgerTileStore, ProofTileCache, build_consistency_subproof_with, build_inclusion_path_with};
+pub(crate) use ledger_store::{HashTileIndex, LedgerTileStore, ProofTileCache, build_consistency_subproof_with, build_inclusion_path_with};
 pub use ledger_store::{tile_consistency_proof, tile_inclusion_proof, tile_merkle_root};
 use memory::MemoryLevels;
 pub use memory::MemoryTileStore;

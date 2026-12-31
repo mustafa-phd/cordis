@@ -3051,3 +3051,208 @@ fn memory_tile_store_complete_subtree_hash_validates_height_alignment_and_bounds
     assert_eq!(store.complete_subtree_hash(0, 1, off, rem_h, width), Some(expected_complete_root(&hashes[off..off + span])));
   }
 }
+
+#[test]
+fn evicted_inclusion_proof_reads_level0_tile_once() {
+  struct Level0CountingStore {
+    inner: PosixTileStore,
+    level0_reads: AtomicUsize,
+  }
+  impl MerkleTileStore for Level0CountingStore {
+    fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
+      if level == 0 {
+        self.level0_reads.fetch_add(1, Ordering::Relaxed);
+      }
+      self.inner.read_tile(level, index, width)
+    }
+    fn write_tile(&self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError> {
+      self.inner.write_tile(level, index, hashes)
+    }
+    fn write_tiles(&self, batch: &[TileWrite<'_>]) -> Result<(), IntegrityError> {
+      self.inner.write_tiles(batch)
+    }
+    fn read_data_tile(&self, index: u64, width: usize) -> Result<Option<Vec<LedgerEntry>>, IntegrityError> {
+      self.inner.read_data_tile(index, width)
+    }
+    fn write_data_tile(&self, index: u64, entries: &[LedgerEntry]) -> Result<(), IntegrityError> {
+      self.inner.write_data_tile(index, entries)
+    }
+    fn write_tiles_with_data(&self, batch: &[TileWrite<'_>], data_tile: Option<(u64, &[LedgerEntry])>) -> Result<(), IntegrityError> {
+      self.inner.write_tiles_with_data(batch, data_tile)
+    }
+    fn write_tiles_with_data_batch(&self, batch: &[TileWrite<'_>], data_tiles: &[(u64, &[LedgerEntry])]) -> Result<(), IntegrityError> {
+      self.inner.write_tiles_with_data_batch(batch, data_tiles)
+    }
+    fn append_tiles_with_data(&self, batch: &[TileAppend<'_>], data_tile: Option<DataTileAppend<'_>>) -> Result<(), IntegrityError> {
+      self.inner.append_tiles_with_data(batch, data_tile)
+    }
+  }
+
+  let dir = TempDir::new("evicted-single-read");
+  let store = Arc::new(Level0CountingStore { inner: PosixTileStore::new(dir.path()).unwrap(), level0_reads: AtomicUsize::new(0) });
+  let limits = LedgerLimits { max_entries: 64, ..LedgerLimits::default() };
+  let mut ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&store) as Arc<dyn MerkleTileStore>);
+  let mut hashes = Vec::new();
+  let mut roots = Vec::new();
+  append_n(&mut ledger, 0..700, "evict", &mut hashes, &mut roots);
+  assert_eq!(ledger.evicted_count(), 636);
+
+  for seq in [0u64, 17, 255, 256, 399, 511] {
+    store.level0_reads.store(0, Ordering::Relaxed);
+    let proof = ledger.merkle_inclusion_proof(seq).unwrap();
+    assert_eq!(store.level0_reads.load(Ordering::Relaxed), 1, "expected exactly 1 level-0 read for evicted seq={seq}");
+    proof.verify_inclusion(&hashes[seq as usize], &ledger.merkle_root()).unwrap();
+  }
+  // Evicted seq=635 lies inside the active partial level-0 tile (512..700) and hits ActiveHashTile with 0 reads.
+  store.level0_reads.store(0, Ordering::Relaxed);
+  let proof = ledger.merkle_inclusion_proof(635).unwrap();
+  assert_eq!(store.level0_reads.load(Ordering::Relaxed), 0);
+  proof.verify_inclusion(&hashes[635], &ledger.merkle_root()).unwrap();
+}
+
+#[test]
+fn default_hash_tile_index_matches_memory_and_posix_across_eviction_batch_and_postcard() {
+  let dir = TempDir::new("hash-tile-index-parity");
+  let posix = Arc::new(PosixTileStore::new(dir.path()).unwrap());
+  let limits = LedgerLimits { max_entries: 400, ..LedgerLimits::default() };
+  let mut default_l = IntegrityLedger::with_limits(limits);
+  let mut mem_l = IntegrityLedger::with_memory_tile_store(limits);
+  let mut posix_l = IntegrityLedger::with_tile_store(limits, posix);
+
+  let mut entry_hashes = Vec::new();
+  for i in 0..300u64 {
+    let p = blake3_hash(&i.to_le_bytes());
+    let h = default_l.append("ev.seq", p).unwrap().entry_hash;
+    assert_eq!(mem_l.append("ev.seq", p).unwrap().entry_hash, h);
+    assert_eq!(posix_l.append("ev.seq", p).unwrap().entry_hash, h);
+    entry_hashes.push(h);
+  }
+  let batch: Vec<_> = (300..700u64).map(|i| ("ev.batch", blake3_hash(&i.to_le_bytes()))).collect();
+  assert_eq!(default_l.append_batch(batch.clone()).unwrap(), 400);
+  assert_eq!(mem_l.append_batch(batch.clone()).unwrap(), 400);
+  assert_eq!(posix_l.append_batch(batch).unwrap(), 400);
+  for seq in 300..700u64 {
+    entry_hashes.push(default_l.get(seq).unwrap().entry_hash);
+  }
+  assert_eq!(default_l.evicted_count(), 300);
+  assert_eq!(default_l.merkle_root(), mem_l.merkle_root());
+  assert_eq!(default_l.merkle_root(), posix_l.merkle_root());
+
+  let check_ledger = |l: &IntegrityLedger, tag: &str| {
+    // Evicted entries must still be rejected without an attached tile store.
+    for evicted_seq in [0u64, 1, 255, 299] {
+      assert!(l.merkle_inclusion_proof(evicted_seq).is_err(), "{tag}: expected evicted seq={evicted_seq} rejected");
+    }
+    // Retained entries across straddling tile 1 (300..512) and tile 2 (512..700) must match memory & posix.
+    for seq in [300u64, 301, 383, 384, 511, 512, 513, 639, 699] {
+      let p_def = l.merkle_inclusion_proof(seq).unwrap();
+      let p_mem = mem_l.merkle_inclusion_proof(seq).unwrap();
+      let p_pos = posix_l.merkle_inclusion_proof(seq).unwrap();
+      assert_eq!(p_def, p_mem, "{tag}: inclusion mismatch vs memory at seq={seq}");
+      assert_eq!(p_def, p_pos, "{tag}: inclusion mismatch vs posix at seq={seq}");
+      p_def.verify_inclusion(&entry_hashes[seq as usize], &l.merkle_root()).unwrap();
+    }
+    for old_size in [300u64, 301, 512, 600, 699] {
+      let c_def = l.merkle_consistency_proof(old_size).unwrap();
+      let c_mem = mem_l.merkle_consistency_proof(old_size).unwrap();
+      let c_pos = posix_l.merkle_consistency_proof(old_size).unwrap();
+      assert_eq!(c_def, c_mem, "{tag}: consistency mismatch vs memory at old_size={old_size}");
+      assert_eq!(c_def, c_pos, "{tag}: consistency mismatch vs posix at old_size={old_size}");
+      let r_def = l.try_merkle_root_at(old_size).unwrap().unwrap();
+      assert_eq!(r_def, mem_l.try_merkle_root_at(old_size).unwrap().unwrap(), "{tag}: root_at mismatch at {old_size}");
+      assert_eq!(r_def, posix_l.try_merkle_root_at(old_size).unwrap().unwrap(), "{tag}: root_at posix mismatch at {old_size}");
+      c_def.verify_consistency(&r_def, &l.merkle_root()).unwrap();
+    }
+    // Non-peak historical root below evicted_count must remain None on default ledger.
+    assert_eq!(l.try_merkle_root_at(299).unwrap(), None, "{tag}: expected None for non-peak evicted root_at(299)");
+  };
+
+  check_ledger(&default_l, "live");
+  let wire = default_l.to_postcard().unwrap();
+  let mut restored = IntegrityLedger::from_postcard_verified_with_limits(&wire, limits).unwrap();
+  assert_eq!(restored, default_l);
+  check_ledger(&restored, "restored");
+
+  // Appending further after deserialization must continue updating and pruning cleanly.
+  let extra_payload = blake3_hash(b"post-restore");
+  let h_extra = restored.append("ev.post", extra_payload).unwrap().entry_hash;
+  mem_l.append("ev.post", extra_payload).unwrap();
+  assert_eq!(restored.evicted_count(), 301);
+  assert!(restored.merkle_inclusion_proof(300).is_err());
+  let p_last = restored.merkle_inclusion_proof(700).unwrap();
+  assert_eq!(p_last, mem_l.merkle_inclusion_proof(700).unwrap());
+  p_last.verify_inclusion(&h_extra, &restored.merkle_root()).unwrap();
+}
+
+#[test]
+fn posix_wal_pre_encoded_entry_fast_path_matches_encode_wal_frame_byte_for_byte() {
+  let dir_fast = TempDir::new("wal-fast-path");
+  let dir_generic = TempDir::new("wal-generic-path");
+  let store_fast = Arc::new(PosixTileStore::new(dir_fast.path()).unwrap());
+  let store_generic = PosixTileStore::new(dir_generic.path()).unwrap();
+
+  let mut ledger = IntegrityLedger::with_tile_store(LedgerLimits::default(), Arc::clone(&store_fast) as Arc<dyn MerkleTileStore>);
+  let mut entries = Vec::with_capacity(255);
+  for i in 0..255u64 {
+    let kind = if i < 128 { "wal.varint.1byte" } else { "wal.varint.2byte.payload.kind" };
+    let entry = ledger.append(kind, blake3_hash(&i.to_le_bytes())).unwrap().clone();
+    entries.push(entry);
+    store_generic.write_data_tile(0, &entries).unwrap();
+  }
+
+  let wal_fast = fs::read(store_fast.data_tile_wal_path(0).unwrap()).unwrap();
+  let wal_generic = fs::read(store_generic.data_tile_wal_path(0).unwrap()).unwrap();
+  assert_eq!(wal_fast, wal_generic, "pre-encoded single-entry WAL frames must be byte-for-byte identical across start_width 0..=254");
+
+  let reopened = PosixTileStore::new(dir_fast.path()).unwrap();
+  assert_eq!(reopened.read_data_tile(0, 255).unwrap().unwrap(), entries);
+}
+
+#[test]
+fn posix_active_vec_concurrent_reads_and_external_gen_invalidation() {
+  let dir = TempDir::new("active-vec-concurrent");
+  let store = Arc::new(PosixTileStore::new(dir.path()).unwrap());
+  let expected_entries = sample_ledger_entries(255);
+  let expected_hashes: Vec<_> = expected_entries.iter().map(|e| merkle_leaf_hash(&e.entry_hash)).collect();
+  let committed = Arc::new(AtomicUsize::new(0));
+  let done = Arc::new(AtomicBool::new(false));
+
+  let reader_store = Arc::clone(&store);
+  let reader_committed = Arc::clone(&committed);
+  let reader_done = Arc::clone(&done);
+  let reader_entries = expected_entries.clone();
+  let reader_hashes = expected_hashes.clone();
+  let reader = std::thread::spawn(move || {
+    let mut reads = 0usize;
+    loop {
+      let w = reader_committed.load(Ordering::Acquire);
+      if w > 0 {
+        let h = reader_store.read_tile(0, 0, w).unwrap().unwrap();
+        assert_eq!(h, reader_hashes[..w]);
+        let d = reader_store.read_data_tile(0, w).unwrap().unwrap();
+        assert_eq!(d, reader_entries[..w]);
+        reads += 1;
+      }
+      if reader_done.load(Ordering::Acquire) && reader_committed.load(Ordering::Acquire) == 254 {
+        break;
+      }
+      std::thread::yield_now();
+    }
+    assert!(reads > 0);
+  });
+
+  let mut ledger = IntegrityLedger::with_tile_store(LedgerLimits::default(), Arc::clone(&store) as Arc<dyn MerkleTileStore>);
+  for (i, e) in expected_entries[..254].iter().enumerate() {
+    let appended = ledger.append(&e.kind, e.payload_hash).unwrap();
+    assert_eq!(appended.entry_hash, e.entry_hash);
+    committed.store(i + 1, Ordering::Release);
+  }
+  done.store(true, Ordering::Release);
+  reader.join().unwrap();
+
+  // External writer instance bumps disk generation and appends entry 255.
+  let external = PosixTileStore::new(dir.path()).unwrap();
+  external.append_tiles_with_data(&[TileAppend::new(0, 0, 254, expected_hashes[254], &expected_hashes)], Some(DataTileAppend::new(0, 254, &expected_entries[254], &expected_entries, None))).unwrap();
+  assert_eq!(store.read_tile(0, 0, 255).unwrap().unwrap(), expected_hashes);
+  assert_eq!(store.read_data_tile(0, 255).unwrap().unwrap(), expected_entries);
+}

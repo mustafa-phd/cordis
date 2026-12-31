@@ -6,7 +6,7 @@ impl PosixTileStore {
   fn recover_wal_list<K: Eq + Hash, V: DeserializeOwned>(&self, found: Vec<(K, PathBuf, PathBuf)>, codec: &TileCodec<V>, map: &mut FxHashMap<K, ActiveTile<V>>) -> Result<(), IntegrityError> {
     for (key, pdir, wal_rel) in found {
       let Some(raw) = self.root.read_file(&wal_rel, codec.max_wal_bytes, codec.limit_kind)? else { continue };
-      let (items, valid_len) = replay_wal::<V>(&raw, codec.max_rec_bytes, codec.validate_wal);
+      let (mut items, valid_len) = replay_wal::<V>(&raw, codec.max_rec_bytes, codec.validate_wal);
       let mut wal_file = None;
       if valid_len < raw.len() {
         if valid_len == 0 {
@@ -23,8 +23,9 @@ impl PosixTileStore {
         if wal_file.is_none() {
           wal_file = self.root.open_wal_file(&wal_rel, false)?.map(Arc::new);
         }
+        items.reserve(TILE_WIDTH.saturating_sub(items.len()));
         let prefix_digest = (codec.fold_prefix_digest)(Blake3Hash::ZERO, &items);
-        map.insert(key, ActiveTile { items: Arc::from(items), wal_file, wal_len: valid_len as u64, prefix_digest });
+        map.insert(key, ActiveTile { items, wal_file, wal_len: valid_len as u64, prefix_digest });
       }
     }
     Ok(())
