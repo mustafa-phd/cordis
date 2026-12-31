@@ -3221,3 +3221,77 @@ async fn memory_fs_mkdir_with_mode_single_recursive_and_masking() {
   assert_eq!(fs.stat("memory:///rec_masked/mid").await.unwrap().mode, Some(0o700));
   assert_eq!(fs.stat("memory:///rec_masked/mid/leaf").await.unwrap().mode, Some(0o700));
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn atomic_rename_busy_retry_uses_non_spinning_backoff() {
+  use cordis_fs::{BoxFuture, Capabilities, FsProvider, FsResult, OpContext, Stats, SupportedOps};
+  use std::future::Future;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::task::{Context, Poll, Wake, Waker};
+
+  struct BusyOnceRenameProvider {
+    inner: MemoryFs,
+    rename_calls: Arc<AtomicUsize>,
+  }
+  impl FsProvider for BusyOnceRenameProvider {
+    fn capabilities(&self) -> Capabilities {
+      Capabilities { atomic: false, ..self.inner.capabilities() }
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      self.inner.supported_ops()
+    }
+    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+      self.inner.stat(url, follow, ctx)
+    }
+    fn write(&self, url: Url, body: cordis_fs::ByteStream, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<cordis_fs::WriteResult>> {
+      self.inner.write(url, body, opts, ctx)
+    }
+    fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+      self.inner.read_bytes(url, ctx)
+    }
+    fn rename(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      if self.rename_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+        return Box::pin(async move { Err(cordis_fs::FsError::new(FsErrorCode::Busy, Some(dest), "transient busy")) });
+      }
+      self.inner.rename(src, dest, ctx)
+    }
+    fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      self.inner.remove(url, recursive, ctx)
+    }
+    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<cordis_fs::RealpathResult>> {
+      self.inner.realpath(url, ctx)
+    }
+  }
+
+  struct CountingWaker(AtomicUsize);
+  impl Wake for CountingWaker {
+    fn wake(self: Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+  }
+
+  let rename_calls = Arc::new(AtomicUsize::new(0));
+  let prov = Arc::new(BusyOnceRenameProvider { inner: MemoryFs::new(), rename_calls: Arc::clone(&rename_calls) });
+  let fs = Fs::new();
+  let _mount = fs.mount("memory:///", prov).unwrap();
+
+  let mut fut = Box::pin(fs.write_file_with("memory:///retry.txt", "hello", WriteOptions { atomic: true, ..Default::default() }));
+  let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+  let waker = Waker::from(Arc::clone(&counter));
+  let mut cx = Context::from_waker(&waker);
+
+  // First poll hits Busy on rename() and enters retry_backoff(0).
+  // It must return Pending WITHOUT synchronously calling wake_by_ref() (no busy-spin).
+  assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+  assert_eq!(rename_calls.load(Ordering::Acquire), 1);
+  assert_eq!(counter.0.load(Ordering::Acquire), 0, "retry_backoff must not busy-spin by waking immediately during poll");
+
+  // Completing the future awaits the bounded backoff timer and succeeds on attempt 2.
+  fut.await.unwrap();
+  assert_eq!(rename_calls.load(Ordering::Acquire), 2);
+  assert_eq!(fs.read_text("memory:///retry.txt").await.unwrap(), "hello");
+}

@@ -62,11 +62,11 @@ async fn linux_inotify_rewatch_during_pending_unwatch_pruning_keeps_emitting_eve
   tokio::time::timeout(Duration::from_secs(5), drop_rx).await.expect("timed out waiting for recursive subscriber drop").unwrap();
 
   // Queue all three re-watches immediately after remove_subscriber triggers queue_prune_linux.
-  let w_mid = fs.watch_with(&d0900_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).unwrap();
+  let w_mid = fs.watch_async_with(&d0900_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await.unwrap();
   let (mut rx_mid, _u_mid) = watch_rx(&w_mid);
-  let w_rec = fs.watch_with(&d1100_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).unwrap();
+  let w_rec = fs.watch_async_with(&d1100_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await.unwrap();
   let (mut rx_rec, _u_rec) = watch_rx(&w_rec);
-  let w_tail = fs.watch_with(&d1199_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).unwrap();
+  let w_tail = fs.watch_async_with(&d1199_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await.unwrap();
   let (mut rx_tail, _u_tail) = watch_rx(&w_tail);
 
   wait_ready(&w_mid).await;
@@ -124,7 +124,7 @@ async fn linux_inotify_rewatch_during_pending_unwatch_pruning_keeps_emitting_eve
   rec2.dispose();
   tokio::time::timeout(Duration::from_secs(5), drop2_rx).await.expect("timed out waiting for second recursive subscriber drop").unwrap();
 
-  let w_unwatch_re = fs.watch_with(&d1150_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).unwrap();
+  let w_unwatch_re = fs.watch_async_with(&d1150_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await.unwrap();
   let (mut rx_unwatch_re, _u_unwatch_re) = watch_rx(&w_unwatch_re);
   wait_ready(&w_unwatch_re).await;
 
@@ -377,7 +377,7 @@ async fn linux_inotify_wd_reuse_during_deferred_step_unwatch_keeps_active_watche
     let new_rel = format!("fresh/moved_{idx:04}");
     let new_path = dir.join(&new_rel);
     std::fs::rename(&old_path, &new_path).unwrap();
-    let w = fs.watch_with(dir_url(&dir, &format!("{new_rel}/")), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).unwrap();
+    let w = fs.watch_async_with(dir_url(&dir, &format!("{new_rel}/")), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await.unwrap();
     let (rx, unsub) = watch_rx(&w);
     moved_watchers.push((idx, new_rel, w, rx, unsub));
   }
@@ -555,11 +555,11 @@ async fn linux_nested_recursive_watch_during_pending_watch_traversal_delivers_ev
   // Register (a) a brand-new nested recursive watch on s00/child/, and
   // (b) a non-recursive watch immediately upgraded to recursive on s01/child/.
   // Both execute in drain_control() before the next deferred step_watch slice runs.
-  let w_child = fs.watch_with(dir_url(&dir, "root/moved_in/s00/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).unwrap();
+  let w_child = fs.watch_async_with(dir_url(&dir, "root/moved_in/s00/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await.unwrap();
   let (mut rx_child, _u_child) = watch_rx(&w_child);
 
-  let w_upgrade_nonrec = fs.watch_with(dir_url(&dir, "root/moved_in/s01/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).unwrap();
-  let w_upgrade_rec = fs.watch_with(dir_url(&dir, "root/moved_in/s01/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).unwrap();
+  let w_upgrade_nonrec = fs.watch_async_with(dir_url(&dir, "root/moved_in/s01/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await.unwrap();
+  let w_upgrade_rec = fs.watch_async_with(dir_url(&dir, "root/moved_in/s01/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await.unwrap();
   let (mut rx_upgrade, _u_upgrade) = watch_rx(&w_upgrade_rec);
 
   let _ = r1_tx.send(());
@@ -630,7 +630,7 @@ async fn linux_nested_recursive_watch_during_pending_watch_traversal_delivers_ev
   std::fs::rename(dir.join("staging/moved_in_2"), dir.join("root/moved_in_2")).unwrap();
   tokio::time::timeout(Duration::from_secs(5), p2_rx).await.expect("timed out waiting for phase 2 pauser").unwrap();
 
-  let w_mid = fs.watch_with(dir_url(&dir, "root/moved_in_2/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).unwrap();
+  let w_mid = fs.watch_async_with(dir_url(&dir, "root/moved_in_2/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await.unwrap();
   let (mut rx_mid, _u_mid) = watch_rx(&w_mid);
 
   let _ = r2_tx.send(());
@@ -713,7 +713,10 @@ async fn linux_enospc_rollback_preserves_reused_watch_descriptors() {
       let _ = tx.send(err);
     }
   });
-  let fail_disposer = local.watch(Arc::clone(&w_fail)).unwrap();
+  let fail_disposer = {
+    let (l, w) = (Arc::clone(&local), Arc::clone(&w_fail));
+    crate::common::watch_off_runtime(move || l.watch(w)).unwrap()
+  };
 
   let err = tokio::time::timeout(Duration::from_secs(5), err_rx).await.expect("timed out waiting for ENOSPC watch error").unwrap();
   assert_eq!(err.code, FsErrorCode::Busy, "expected MaxFilesWatch -> Busy on ENOSPC, got {err:?}");
@@ -788,7 +791,7 @@ async fn linux_ancestor_recursive_watch_during_nested_burst_queueing_preserves_p
   tokio::time::timeout(Duration::from_secs(5), pause_rx).await.expect("timed out waiting for burst pauser").unwrap();
 
   // Register an ancestor recursive watch on root/ while root/nested/ has queued pending_watch entries.
-  let w_ancestor = fs.watch_with(dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).unwrap();
+  let w_ancestor = fs.watch_async_with(dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await.unwrap();
   let (mut rx_ancestor, _u_ancestor) = watch_rx(&w_ancestor);
 
   let _ = resume_tx.send(());

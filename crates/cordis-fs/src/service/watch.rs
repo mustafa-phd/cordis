@@ -23,6 +23,26 @@ impl Fs {
       mount.provider.watch(Arc::clone(w)).map_err(redact)
     })
   }
+  fn apply_remounts(&self, conn: Vec<(u64, Arc<Watcher>, Mount)>) {
+    for (id, w, m) in conn.into_iter().filter(|(_, w, _)| !w.is_closed()) {
+      match Self::watch_on_remount(&m, &w) {
+        Ok(d) => {
+          let to_dispose = {
+            let st = read(&self.inner.state);
+            if st.watchers.get(&id).is_some_and(|e| e.active && e.mount_id == Some(m.id)) { w.set_disposer(Some(d)).unwrap_or_else(Some) } else { Some(d) }
+          };
+          if let Some(old) = to_dispose {
+            old();
+          }
+        }
+        Err(e) => {
+          if read(&self.inner.state).watchers.get(&id).is_some_and(|e| e.active && e.mount_id == Some(m.id)) {
+            w.emit_error(e);
+          }
+        }
+      }
+    }
+  }
   pub(super) fn reroute_watchers(&self) {
     let (mut disp, mut conn) = (Vec::new(), Vec::new());
     {
@@ -46,24 +66,21 @@ impl Fs {
       });
     }
     disp.into_iter().for_each(|d| d());
-    for (id, w, m) in conn.into_iter().filter(|(_, w, _)| !w.is_closed()) {
-      match Self::watch_on_remount(&m, &w) {
-        Ok(d) => {
-          let to_dispose = {
-            let st = read(&self.inner.state);
-            if st.watchers.get(&id).is_some_and(|e| e.active && e.mount_id == Some(m.id)) { w.set_disposer(Some(d)).unwrap_or_else(Some) } else { Some(d) }
-          };
-          if let Some(old) = to_dispose {
-            old();
-          }
-        }
-        Err(e) => {
-          if read(&self.inner.state).watchers.get(&id).is_some_and(|e| e.active && e.mount_id == Some(m.id)) {
-            w.emit_error(e);
-          }
-        }
+    #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+    if !crate::local::in_watch_blocking_offload()
+      && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+      let (local_conn, other_conn): (Vec<_>, Vec<_>) = conn.into_iter().partition(|(_, _, m)| m.provider.capabilities().local_confinement);
+      if !other_conn.is_empty() {
+        self.apply_remounts(other_conn);
       }
+      if !local_conn.is_empty() {
+        let fs = self.clone();
+        drop(handle.spawn_blocking(move || crate::local::with_watch_blocking_offload(|| fs.apply_remounts(local_conn))));
+      }
+      return;
     }
+    self.apply_remounts(conn);
   }
   fn install_watch_unregister(&self, w: &Watcher, id: u64) {
     let wi = Arc::downgrade(&self.inner);
@@ -218,7 +235,9 @@ impl Fs {
     #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
     return {
       let (fs, url_err) = (self.clone(), url.clone());
-      tokio::task::spawn_blocking(move || fs.start_watcher(&mount, &url, opts)).await.map_err(|e| fserr(FsErrorCode::Unknown, &url_err, format!("watch setup task failed: {e}")))?
+      tokio::task::spawn_blocking(move || crate::local::with_watch_blocking_offload(|| fs.start_watcher(&mount, &url, opts)))
+        .await
+        .map_err(|e| fserr(FsErrorCode::Unknown, &url_err, format!("watch setup task failed: {e}")))?
     };
     #[cfg(any(target_arch = "wasm32", not(feature = "local")))]
     self.start_watcher(&mount, &url, opts)

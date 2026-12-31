@@ -1,6 +1,8 @@
 use super::*;
+use crate::local::path_trie::PathTrie;
 
 const ROOT_CACHE_MAX: usize = 256;
+const RING_NONE: usize = usize::MAX;
 pub(super) const WATCH_ACTIVE: u64 = 1 << 0;
 pub(super) const WATCH_DIRTY: u64 = 1 << 1;
 pub(super) const WATCH_EVICTED: u64 = 1 << 2;
@@ -25,8 +27,8 @@ fn is_detaching_event(kind: EventKind) -> bool {
 fn is_invalidating_event(kind: EventKind) -> bool {
   matches!(kind, EventKind::Create(_)) || is_detaching_event(kind)
 }
-fn mark_weak_list(list: &mut Vec<Weak<AtomicU64>>, mark: fn(&AtomicU64)) {
-  list.retain(|w| {
+fn mark_weak_map(map: &mut FastHashMap<u64, Weak<AtomicU64>>, mark: fn(&AtomicU64)) {
+  map.retain(|_, w| {
     w.upgrade().is_some_and(|st| {
       mark(&st);
       true
@@ -51,51 +53,80 @@ pub(super) fn collect_watch_paths(entry_root: &Path, canon_root: &Path, has_dist
 
 #[derive(Default)]
 struct WatchRegistry {
-  by_path: FastHashMap<PathBuf, Vec<Weak<AtomicU64>>>,
+  next_id: u64,
+  by_path: FastHashMap<PathBuf, FastHashMap<u64, Weak<AtomicU64>>>,
   os_refs: FastHashMap<PathBuf, usize>,
   live_watches: FastHashSet<PathBuf>,
-  all: Vec<Weak<AtomicU64>>,
+  live_trie: PathTrie<PathBuf>,
+  all: FastHashMap<u64, Weak<AtomicU64>>,
 }
 impl WatchRegistry {
+  fn insert_live_watch(&mut self, p: PathBuf) {
+    self.live_trie.insert(&p, p.clone());
+    self.live_watches.insert(p);
+  }
+  fn remove_live_watch(&mut self, p: &Path) {
+    if self.live_watches.remove(p) {
+      self.live_trie.remove(p);
+    }
+  }
+  fn clear_live_watches(&mut self) {
+    self.live_watches.clear();
+    self.live_trie.clear();
+  }
   fn mark_all(&mut self) {
-    mark_weak_list(&mut self.all, mark_watch_dirty);
+    mark_weak_map(&mut self.all, mark_watch_dirty);
   }
   fn detach_all(&mut self) {
-    self.live_watches.clear();
-    mark_weak_list(&mut self.all, mark_watch_detached);
+    self.clear_live_watches();
+    mark_weak_map(&mut self.all, mark_watch_detached);
   }
   fn mark_paths(&mut self, paths: &[PathBuf]) {
     for p in paths {
-      if let Some(list) = self.by_path.get_mut(p) {
-        mark_weak_list(list, mark_watch_dirty);
+      let empty = if let Some(entries) = self.by_path.get_mut(p) {
+        mark_weak_map(entries, mark_watch_dirty);
+        entries.is_empty()
+      } else {
+        false
+      };
+      if empty {
+        self.by_path.remove(p);
       }
     }
   }
   fn detach_paths(&mut self, paths: &[PathBuf]) {
     for p in paths {
-      self.live_watches.remove(p);
-      if let Some(list) = self.by_path.get_mut(p) {
-        mark_weak_list(list, mark_watch_detached);
+      self.remove_live_watch(p);
+      let empty = if let Some(entries) = self.by_path.get_mut(p) {
+        mark_weak_map(entries, mark_watch_detached);
+        entries.is_empty()
+      } else {
+        false
+      };
+      if empty {
+        self.by_path.remove(p);
       }
     }
   }
   fn missing_paths(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
     paths.iter().filter(|p| !self.live_watches.contains(*p)).cloned().collect()
   }
-  fn add_refs(&mut self, paths: &[PathBuf], state: &Arc<AtomicU64>) {
+  fn add_refs(&mut self, paths: &[PathBuf], state: &Arc<AtomicU64>) -> u64 {
+    self.next_id = self.next_id.wrapping_add(1);
+    let id = self.next_id;
     for p in paths {
       *self.os_refs.entry(p.clone()).or_insert(0) += 1;
-      self.by_path.entry(p.clone()).or_default().push(Arc::downgrade(state));
+      self.by_path.entry(p.clone()).or_default().insert(id, Arc::downgrade(state));
     }
-    self.all.push(Arc::downgrade(state));
+    self.all.insert(id, Arc::downgrade(state));
+    id
   }
-  fn remove_refs(&mut self, paths: &[PathBuf], state: &Arc<AtomicU64>) -> (Vec<PathBuf>, bool) {
-    let target = Arc::downgrade(state);
+  fn remove_refs(&mut self, id: u64, paths: &[PathBuf]) -> (Vec<PathBuf>, bool) {
     let mut dropped_paths = Vec::new();
     for p in paths {
-      if let Some(list) = self.by_path.get_mut(p) {
-        list.retain(|w| w.strong_count() > 0 && !Weak::ptr_eq(w, &target));
-        if list.is_empty() {
+      if let Some(entries) = self.by_path.get_mut(p) {
+        entries.remove(&id);
+        if entries.is_empty() {
           self.by_path.remove(p);
         }
       }
@@ -103,12 +134,12 @@ impl WatchRegistry {
         *rc = rc.saturating_sub(1);
         if *rc == 0 {
           self.os_refs.remove(p);
-          self.live_watches.remove(p);
+          self.remove_live_watch(p);
           dropped_paths.push(p.clone());
         }
       }
     }
-    self.all.retain(|w| w.strong_count() > 0 && !Weak::ptr_eq(w, &target));
+    self.all.remove(&id);
     (dropped_paths, self.os_refs.is_empty())
   }
 }
@@ -127,7 +158,10 @@ impl RootWatchHub {
       Ok(ev) if ev.need_rescan() || (is_detaching_event(ev.kind) && ev.paths.is_empty()) => lock(registry).detach_all(),
       Ok(ev) if is_detaching_event(ev.kind) => {
         let mut reg = lock(registry);
-        let desc: Vec<PathBuf> = reg.live_watches.iter().filter(|cand| ev.paths.iter().any(|p| *cand != p && cand.starts_with(p))).cloned().collect();
+        let mut desc = Vec::new();
+        for p in &ev.paths {
+          reg.live_trie.visit_subtree(p, false, |cand| desc.push(cand.clone()));
+        }
         reg.detach_paths(&ev.paths);
         if !desc.is_empty() {
           reg.detach_paths(&desc);
@@ -173,19 +207,19 @@ impl RootWatchHub {
       drop(dropped);
       return None;
     }
-    {
+    let id = {
       let mut reg = lock(&self.registry);
       for p in added {
-        reg.live_watches.insert(p);
+        reg.insert_live_watch(p);
       }
-      reg.add_refs(&paths, state);
-    }
+      reg.add_refs(&paths, state)
+    };
     drop(watcher_slot);
-    Some(RootWatchGuard { hub: Arc::clone(self), paths, state: Arc::clone(state) })
+    Some(RootWatchGuard { hub: Arc::clone(self), id, paths })
   }
-  fn unregister(&self, paths: &[PathBuf], state: &Arc<AtomicU64>) {
+  fn unregister(&self, id: u64, paths: &[PathBuf]) {
     let mut watcher_slot = lock(&self.watcher);
-    let (to_unwatch, should_drop) = lock(&self.registry).remove_refs(paths, state);
+    let (to_unwatch, should_drop) = lock(&self.registry).remove_refs(id, paths);
     if let Some(nw) = watcher_slot.as_mut() {
       for p in &to_unwatch {
         let _ = nw.unwatch(p);
@@ -199,16 +233,120 @@ impl RootWatchHub {
 
 pub(super) struct RootWatchGuard {
   hub: Arc<RootWatchHub>,
+  id: u64,
   paths: Vec<PathBuf>,
-  state: Arc<AtomicU64>,
 }
 impl Drop for RootWatchGuard {
   fn drop(&mut self) {
-    self.hub.unregister(&self.paths, &self.state);
+    self.hub.unregister(self.id, &self.paths);
   }
 }
 
-type RootCacheInner = (FastHashMap<Arc<Path>, Arc<ConfinedDir>>, VecDeque<Arc<Path>>);
+struct CacheSlot {
+  key: Arc<Path>,
+  dir: Arc<ConfinedDir>,
+  prev: usize,
+  next: usize,
+}
+
+struct RootCacheInner {
+  map: FastHashMap<Arc<Path>, usize>,
+  slots: Vec<Option<CacheSlot>>,
+  free: Vec<usize>,
+  hand: usize,
+  path_index: PathTrie<Vec<usize>>,
+}
+
+impl RootCacheInner {
+  fn new() -> Self {
+    Self { map: FastHashMap::with_capacity_and_hasher(ROOT_CACHE_MAX, Default::default()), slots: Vec::with_capacity(ROOT_CACHE_MAX), free: Vec::new(), hand: RING_NONE, path_index: PathTrie::new() }
+  }
+
+  fn index_dir_paths(&mut self, idx: usize, dir: &ConfinedDir) {
+    let mut insert_one = |p: &Path| {
+      let bucket = self.path_index.get_or_insert_with(p, Vec::new);
+      if !bucket.contains(&idx) {
+        bucket.push(idx);
+      }
+    };
+    insert_one(&dir.root);
+    if dir.entry_root != dir.root {
+      insert_one(&dir.entry_root);
+    }
+    if dir.canon_root != dir.root && dir.canon_root != dir.entry_root {
+      insert_one(&dir.canon_root);
+    }
+  }
+
+  fn unindex_dir_paths(&mut self, idx: usize, dir: &ConfinedDir) {
+    let mut remove_one = |p: &Path| {
+      self.path_index.mutate_or_remove(p, |bucket| {
+        if let Some(pos) = bucket.iter().position(|&v| v == idx) {
+          bucket.swap_remove(pos);
+        }
+        bucket.is_empty()
+      });
+    };
+    remove_one(&dir.root);
+    if dir.entry_root != dir.root {
+      remove_one(&dir.entry_root);
+    }
+    if dir.canon_root != dir.root && dir.canon_root != dir.entry_root {
+      remove_one(&dir.canon_root);
+    }
+  }
+
+  fn push_slot(&mut self, key: Arc<Path>, dir: Arc<ConfinedDir>) -> usize {
+    let idx = if let Some(free_idx) = self.free.pop() {
+      free_idx
+    } else {
+      let next_idx = self.slots.len();
+      self.slots.push(None);
+      next_idx
+    };
+    let (prev, next) = if self.hand == RING_NONE {
+      self.hand = idx;
+      (idx, idx)
+    } else {
+      let head = self.hand;
+      let tail = self.slots[head].as_ref().expect("clock hand points to live slot").prev;
+      self.slots[tail].as_mut().expect("ring tail is live").next = idx;
+      self.slots[head].as_mut().expect("ring head is live").prev = idx;
+      (tail, head)
+    };
+    self.index_dir_paths(idx, &dir);
+    self.map.insert(Arc::clone(&key), idx);
+    self.slots[idx] = Some(CacheSlot { key, dir, prev, next });
+    idx
+  }
+
+  fn remove_slot(&mut self, idx: usize) -> Option<Arc<ConfinedDir>> {
+    let slot = self.slots[idx].take()?;
+    if slot.prev == idx {
+      self.hand = RING_NONE;
+    } else {
+      self.slots[slot.prev].as_mut().expect("ring prev is live").next = slot.next;
+      self.slots[slot.next].as_mut().expect("ring next is live").prev = slot.prev;
+      if self.hand == idx {
+        self.hand = slot.next;
+      }
+    }
+    self.map.remove(slot.key.as_ref());
+    self.unindex_dir_paths(idx, &slot.dir);
+    self.free.push(idx);
+    Some(slot.dir)
+  }
+
+  fn replace_slot(&mut self, idx: usize, new_dir: Arc<ConfinedDir>) -> Arc<ConfinedDir> {
+    let old_dir = {
+      let slot = self.slots[idx].as_mut().expect("slot is live");
+      std::mem::replace(&mut slot.dir, Arc::clone(&new_dir))
+    };
+    self.unindex_dir_paths(idx, &old_dir);
+    self.index_dir_paths(idx, &new_dir);
+    old_dir
+  }
+}
 
 pub(in crate::local) struct RootCache {
   inner: RwLock<RootCacheInner>,
@@ -224,15 +362,10 @@ impl RootCache {
     Self::with_pinned(Some(root))
   }
   fn with_pinned(pinned: Option<Arc<Path>>) -> Self {
-    Self {
-      inner: RwLock::new((FastHashMap::with_capacity_and_hasher(ROOT_CACHE_MAX, Default::default()), VecDeque::with_capacity(ROOT_CACHE_MAX))),
-      count: AtomicUsize::new(0),
-      pinned: pinned.map(|p| (p, ArcSwapOption::empty())),
-      watcher: Arc::new(RootWatchHub::new()),
-    }
+    Self { inner: RwLock::new(RootCacheInner::new()), count: AtomicUsize::new(0), pinned: pinned.map(|p| (p, ArcSwapOption::empty())), watcher: Arc::new(RootWatchHub::new()) }
   }
   pub(in crate::local) fn len(&self) -> usize {
-    read(&self.inner).0.len()
+    read(&self.inner).map.len()
   }
   #[inline]
   pub(super) fn get_pinned(&self, root: &Path) -> Option<Arc<ConfinedDir>> {
@@ -244,7 +377,11 @@ impl RootCache {
     (!vd.is_evicted()).then_some(vd)
   }
   pub(in crate::local) fn get(&self, root: &Path) -> Option<Arc<ConfinedDir>> {
-    let dir = Arc::clone(read(&self.inner).0.get(root)?);
+    let dir = {
+      let inner = read(&self.inner);
+      let &idx = inner.map.get(root)?;
+      Arc::clone(&inner.slots[idx].as_ref()?.dir)
+    };
     if dir.is_evicted() {
       return None;
     }
@@ -255,7 +392,7 @@ impl RootCache {
     dir.referenced.store(false, Ordering::Relaxed);
     let mut detach = Vec::new();
     let out = {
-      let (ref mut map, ref mut order) = *write(&self.inner);
+      let mut inner = write(&self.inner);
       if dir.is_evicted() {
         dir
       } else {
@@ -278,12 +415,13 @@ impl RootCache {
           existing
         } else {
           let is_active_pinned = |d: &Arc<ConfinedDir>| self.pinned.as_ref().is_some_and(|(_, slot)| slot.load().as_ref().is_some_and(|p| Arc::ptr_eq(p, d) && !p.is_evicted()));
-          if let Some(slot) = map.get_mut(root.as_path()) {
-            if is_active_pinned(slot) && !Arc::ptr_eq(slot, &dir) {
+          if let Some(&idx) = inner.map.get(root.as_path()) {
+            let existing_dir = &inner.slots[idx].as_ref().expect("slot is live").dir;
+            if is_active_pinned(existing_dir) && !Arc::ptr_eq(existing_dir, &dir) {
               detach.push(dir);
-              Arc::clone(slot)
+              Arc::clone(existing_dir)
             } else {
-              let prev = std::mem::replace(slot, Arc::clone(&dir));
+              let prev = inner.replace_slot(idx, Arc::clone(&dir));
               if !Arc::ptr_eq(&prev, &dir) {
                 detach.push(prev);
               }
@@ -291,23 +429,24 @@ impl RootCache {
             }
           } else {
             let mut scanned = 0usize;
-            let max_scans = order.len().saturating_mul(2);
-            while map.len() >= ROOT_CACHE_MAX && scanned < max_scans {
-              let Some(key) = order.pop_front() else { break };
-              if let Some(d) = map.get(key.as_ref()) {
-                if is_active_pinned(d) || d.referenced.swap(false, Ordering::Relaxed) {
-                  order.push_back(key);
-                  scanned += 1;
-                } else if let Some(evicted) = map.remove(key.as_ref()) {
-                  detach.push(evicted);
-                  scanned = 0;
-                }
+            let max_scans = inner.map.len().saturating_mul(2);
+            while inner.map.len() >= ROOT_CACHE_MAX && scanned < max_scans && inner.hand != RING_NONE {
+              let idx = inner.hand;
+              let (keep, next) = {
+                let slot = inner.slots[idx].as_ref().expect("clock hand points to live slot");
+                (is_active_pinned(&slot.dir) || slot.dir.referenced.swap(false, Ordering::Relaxed), slot.next)
+              };
+              if keep {
+                inner.hand = next;
+                scanned += 1;
+              } else if let Some(evicted) = inner.remove_slot(idx) {
+                detach.push(evicted);
+                scanned = 0;
               }
             }
             let key: Arc<Path> = Arc::from(root.into_boxed_path());
-            order.push_back(Arc::clone(&key));
-            map.insert(key, Arc::clone(&dir));
-            self.count.store(map.len(), Ordering::Release);
+            inner.push_slot(key, Arc::clone(&dir));
+            self.count.store(inner.map.len(), Ordering::Release);
             dir
           }
         }
@@ -325,7 +464,7 @@ impl RootCache {
     }
     let mut removed = Vec::new();
     {
-      let (ref mut map, ref mut order) = *write(&self.inner);
+      let mut inner = write(&self.inner);
       if let Some((_, ref slot)) = self.pinned
         && slot.load().as_ref().is_some_and(|vd| vd.matches_ancestor(mutated))
         && let Some(old) = slot.swap(None)
@@ -333,15 +472,17 @@ impl RootCache {
         mark_watch_evicted(&old.watch_state);
         removed.push(old);
       }
-      let keys: Vec<Arc<Path>> = map.iter().filter(|(k, d)| k.starts_with(mutated) || d.matches_ancestor(mutated)).map(|(k, _)| Arc::clone(k)).collect();
-      for k in keys {
-        if let Some(d) = map.remove(k.as_ref()) {
+      let mut matched = Vec::new();
+      inner.path_index.visit_subtree(mutated, true, |bucket| matched.extend_from_slice(bucket));
+      matched.sort_unstable();
+      matched.dedup();
+      for idx in matched {
+        if let Some(d) = inner.remove_slot(idx) {
           mark_watch_evicted(&d.watch_state);
           removed.push(d);
         }
-        order.iter().position(|o| o.as_ref() == k.as_ref()).map(|pos| order.remove(pos));
       }
-      self.count.store(map.len(), Ordering::Release);
+      self.count.store(inner.map.len(), Ordering::Release);
     }
     for d in &removed {
       d.detach_watch();
@@ -350,7 +491,7 @@ impl RootCache {
   }
   pub(super) fn evict_if(&self, root: &Path, pred: impl Fn(&Arc<ConfinedDir>) -> bool) {
     let (evicted_pinned, evicted_map) = {
-      let (ref mut map, ref mut order) = *write(&self.inner);
+      let mut inner = write(&self.inner);
       let evicted_pinned = if let Some((ref pinned_path, ref slot)) = self.pinned
         && pinned_path.as_ref() == root
         && slot.load().as_ref().is_some_and(&pred)
@@ -359,10 +500,11 @@ impl RootCache {
       } else {
         None
       };
-      let evicted_map = if map.get(root).is_some_and(&pred) {
-        let removed = map.remove(root).inspect(|d| mark_watch_evicted(&d.watch_state));
-        order.iter().position(|k| k.as_ref() == root).map(|pos| order.remove(pos));
-        self.count.store(map.len(), Ordering::Release);
+      let evicted_map = if let Some(&idx) = inner.map.get(root)
+        && inner.slots[idx].as_ref().is_some_and(|s| pred(&s.dir))
+      {
+        let removed = inner.remove_slot(idx).inspect(|d| mark_watch_evicted(&d.watch_state));
+        self.count.store(inner.map.len(), Ordering::Release);
         removed
       } else {
         None

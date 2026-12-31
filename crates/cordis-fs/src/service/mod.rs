@@ -18,8 +18,8 @@ use crate::{
   error::{denied, ensure, fserr, inv_path, not_sup},
   intercept::UrlPrefixTrie,
   path::{
-    append_encoded_segments, assert_location, ensure_trailing_slash, is_hierarchical, is_trailing_dir, next_temp_hex, next_temp_name, normalize_prefix, percent_decode_segment, push_encoded_path,
-    resolve_path, split_parent_leaf,
+    append_encoded_segments, assert_location, ensure_trailing_slash, is_hierarchical, is_trailing_dir, is_windows_drive_pipe, needs_name_encode, next_temp_hex, next_temp_name, normalize_prefix,
+    percent_decode_segment, push_encoded_path, resolve_path, split_parent_leaf,
   },
 };
 use cordis_core::{
@@ -37,7 +37,6 @@ use url::Url;
 
 pub(crate) const ATOMIC_TEMP_ATTEMPTS: usize = 16;
 pub(crate) const ATOMIC_RENAME_RETRIES: usize = 10;
-#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 pub(crate) const fn busy_retry_backoff_ms(attempt: usize) -> u64 {
   20 * (attempt as u64 + 1)
 }
@@ -45,19 +44,128 @@ pub(crate) const fn busy_retry_backoff_ms(attempt: usize) -> u64 {
 async fn retry_backoff(attempt: usize) {
   tokio::time::sleep(std::time::Duration::from_millis(busy_retry_backoff_ms(attempt))).await;
 }
-#[cfg(not(all(not(target_arch = "wasm32"), feature = "local")))]
-async fn retry_backoff(_attempt: usize) {
-  let mut yielded = false;
-  std::future::poll_fn(|cx| {
-    if yielded {
-      std::task::Poll::Ready(())
-    } else {
-      yielded = true;
-      cx.waker().wake_by_ref();
-      std::task::Poll::Pending
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "local")))]
+mod std_backoff {
+  use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
+    future::Future,
+    pin::Pin,
+    sync::{Condvar, Mutex, OnceLock},
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant},
+  };
+
+  struct TimerEntry {
+    deadline: Instant,
+    id: u64,
+    waker: Waker,
+  }
+  impl PartialEq for TimerEntry {
+    fn eq(&self, other: &Self) -> bool {
+      self.deadline == other.deadline && self.id == other.id
     }
-  })
-  .await;
+  }
+  impl Eq for TimerEntry {}
+  impl PartialOrd for TimerEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+      Some(self.cmp(other))
+    }
+  }
+  impl Ord for TimerEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+      self.deadline.cmp(&other.deadline).then_with(|| self.id.cmp(&other.id))
+    }
+  }
+
+  #[derive(Default)]
+  struct TimerState {
+    next_id: u64,
+    heap: BinaryHeap<Reverse<TimerEntry>>,
+  }
+
+  struct TimerWheel {
+    state: Mutex<TimerState>,
+    cv: Condvar,
+  }
+
+  fn timer_wheel() -> &'static TimerWheel {
+    static WHEEL: OnceLock<TimerWheel> = OnceLock::new();
+    WHEEL.get_or_init(|| {
+      let wheel = TimerWheel { state: Mutex::new(TimerState::default()), cv: Condvar::new() };
+      let _ = std::thread::Builder::new().name("cordis-fs-backoff".into()).spawn(|| {
+        let wheel = timer_wheel();
+        let mut guard = wheel.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+          let now = Instant::now();
+          let mut ready = Vec::new();
+          while let Some(Reverse(top)) = guard.heap.peek() {
+            if top.deadline <= now {
+              if let Some(Reverse(entry)) = guard.heap.pop() {
+                ready.push(entry.waker);
+              }
+            } else {
+              break;
+            }
+          }
+          if !ready.is_empty() {
+            drop(guard);
+            for w in ready {
+              w.wake();
+            }
+            guard = wheel.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            continue;
+          }
+          if let Some(Reverse(top)) = guard.heap.peek() {
+            let wait = top.deadline.saturating_duration_since(now);
+            let (g, _) = wheel.cv.wait_timeout(guard, wait).unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = g;
+          } else {
+            guard = wheel.cv.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+          }
+        }
+      });
+      wheel
+    })
+  }
+
+  pub(super) struct SleepFuture {
+    deadline: Instant,
+    registered: bool,
+  }
+  impl SleepFuture {
+    pub(super) fn new(dur: Duration) -> Self {
+      Self { deadline: Instant::now() + dur, registered: false }
+    }
+  }
+  impl Future for SleepFuture {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+      if Instant::now() >= self.deadline {
+        return Poll::Ready(());
+      }
+      let wheel = timer_wheel();
+      let mut st = wheel.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      st.next_id = st.next_id.wrapping_add(1);
+      let id = st.next_id;
+      let is_earlier = st.heap.peek().is_none_or(|Reverse(top)| self.deadline < top.deadline);
+      st.heap.push(Reverse(TimerEntry { deadline: self.deadline, id, waker: cx.waker().clone() }));
+      if is_earlier || !self.registered {
+        wheel.cv.notify_one();
+      }
+      self.registered = true;
+      Poll::Pending
+    }
+  }
+}
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "local")))]
+async fn retry_backoff(attempt: usize) {
+  std_backoff::SleepFuture::new(std::time::Duration::from_millis(busy_retry_backoff_ms(attempt))).await;
+}
+#[cfg(target_arch = "wasm32")]
+async fn retry_backoff(attempt: usize) {
+  let _ = busy_retry_backoff_ms(attempt);
+  std::future::ready(()).await;
 }
 pub(crate) fn join_rel_into(buf: &mut String, prefix: &str, name: &str) {
   buf.clear();
@@ -82,14 +190,17 @@ fn join_sibling_url(url: &Url, fast_par: Option<&str>, name: &str) -> FsResult<U
 fn fast_parent_prefix(url: &Url) -> Option<&str> {
   (is_hierarchical(url) && url.query().is_none() && url.fragment().is_none()).then(|| url.as_str().rfind('/').map(|pos| &url.as_str()[..=pos])).flatten()
 }
+pub(super) fn has_dir_slash(url: &Url) -> bool {
+  is_hierarchical(url) && url.path().ends_with('/')
+}
 pub(super) fn join_child_url(dir: &Url, name: &str) -> FsResult<Url> {
   let b = name.as_bytes();
   ensure(!b.is_empty() && b != b"." && b != b".." && !b.contains(&b'/'), || inv_path(dir, format!("invalid segment: {name:?}")))?;
-  if dir.scheme() == "file" && b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b'|' {
+  if dir.scheme() == "file" && is_windows_drive_pipe(b) {
     return resolve_path([name], Some(dir));
   }
   let mut out = dir.clone();
-  if b.iter().all(|&c| c > 0x20 && !matches!(c, b'%' | b'?' | b'#' | b'\\') && c < 0x80) && out.path_segments_mut().is_ok_and(|mut s| (s.pop_if_empty().push(name), true).1) {
+  if b.iter().all(|&c| !needs_name_encode(c)) && out.path_segments_mut().is_ok_and(|mut s| (s.pop_if_empty().push(name), true).1) {
     return Ok(out);
   }
   let base_path = dir.path().trim_end_matches('/');
@@ -160,7 +271,7 @@ async fn resolve_write_target(
   url: &Url, prefix: &str, prov: &dyn FsProvider, owns: &(impl Fn(&Url) -> bool + ?Sized), staged: bool, exclusive: bool, ctx: &OpContext,
 ) -> FsResult<(Url, Option<Stats>)> {
   let chk = |d: &Url| ensure(!staged || is_hierarchical(d), || not_sup(url, format!("cannot stage beside {d}")));
-  if is_hierarchical(url) && url.path().ends_with('/') {
+  if has_dir_slash(url) {
     return Ok((url.clone(), None));
   }
   let stats = stat_opt(url, prov, false, ctx).await?;
@@ -184,7 +295,7 @@ async fn resolve_write_target(
     }
   }
   ensure(owns(&dest), || fserr(FsErrorCode::CrossesDevices, url, format!("cross-mount write {url} -> {dest}")))?;
-  if is_hierarchical(&dest) && dest.path().ends_with('/') {
+  if has_dir_slash(&dest) {
     Ok((dest, None))
   } else {
     chk(&dest)?;

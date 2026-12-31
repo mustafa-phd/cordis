@@ -319,3 +319,58 @@ async fn concurrent_confined_reads_and_eviction_churn_never_resurrect_detached_w
   }
   assert_eq!(target_fs.read_text(&data_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn indexed_clock_ring_eviction_and_trie_descendant_invalidation_under_high_churn() {
+  let tmp = TempDir::new_canonical("watch-cache-o1-ring-trie");
+  let base = tmp.path();
+  let branch = base.join("branch");
+  let outside = TempDir::new_canonical("watch-cache-o1-outside");
+  std::fs::write(outside.path().join("f.txt"), "outside-secret").unwrap();
+
+  for i in 0..300 {
+    let sub = branch.join(format!("sub_{i:03}"));
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("f.txt"), format!("v1-{i}")).unwrap();
+  }
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file://", Arc::new(LocalFs::new())).unwrap();
+
+  // Populate >256 confined roots under branch/ to exercise O(1) clock-ring eviction and WatchRegistry ID churn.
+  for i in 0..300 {
+    let sub = branch.join(format!("sub_{i:03}"));
+    let scoped = fs.with_intercept(FsIntercept::allow(dir_url(&sub).as_str(), FsPermissionSet::READ)).unwrap();
+    assert_eq!(scoped.read_text(&file_url(&sub.join("f.txt"))).await.unwrap(), format!("v1-{i}"));
+  }
+
+  // Touch a hot subset so referenced bits are exercised in the clock ring, then evict more roots.
+  for i in 260..280 {
+    let sub = branch.join(format!("sub_{i:03}"));
+    let scoped = fs.with_intercept(FsIntercept::allow(dir_url(&sub).as_str(), FsPermissionSet::READ)).unwrap();
+    assert_eq!(scoped.read_text(&file_url(&sub.join("f.txt"))).await.unwrap(), format!("v1-{i}"));
+  }
+
+  // Rename ancestor `branch` -> `branch_old` and replace `branch` with a symlink to `outside`.
+  // PathTrie descendant invalidation in RootWatchHub and RootCache must detach/evict all cached descendants.
+  let moved = base.join("branch_old");
+  std::fs::rename(&branch, &moved).unwrap();
+  std::os::unix::fs::symlink(outside.path(), &branch).unwrap();
+
+  let probe_sub = branch.join("sub_275");
+  let probe_fs = fs.with_intercept(FsIntercept::allow(dir_url(&probe_sub).as_str(), FsPermissionSet::READ)).unwrap();
+  let probe_file = file_url(&probe_sub.join("f.txt"));
+  wait_until("ancestor swap invalidates cached descendant", || async { probe_fs.read_text(&probe_file).await.is_err_and(|e| matches!(e.code, FsErrorCode::InterceptDenied | FsErrorCode::NotFound)) })
+    .await;
+
+  // Also verify Fs::rename triggers RootCache::invalidate_path via PathTrie on nested cached roots.
+  std::fs::remove_file(&branch).unwrap();
+  std::fs::rename(&moved, &branch).unwrap();
+  let sub_keep = branch.join("sub_290");
+  let scoped_keep = fs.with_intercept(FsIntercept::allow(dir_url(&sub_keep).as_str(), FsPermissionSet::READ)).unwrap();
+  assert_eq!(scoped_keep.read_text(&file_url(&sub_keep.join("f.txt"))).await.unwrap(), "v1-290");
+
+  fs.rename(dir_url(&branch), dir_url(&base.join("branch_renamed"))).await.unwrap();
+  assert!(scoped_keep.read_text(&file_url(&sub_keep.join("f.txt"))).await.is_err());
+}

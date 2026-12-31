@@ -44,7 +44,29 @@ mod io_util;
 #[cfg(not(target_arch = "wasm32"))]
 mod ops;
 #[cfg(not(target_arch = "wasm32"))]
+mod path_trie;
+#[cfg(not(target_arch = "wasm32"))]
 mod provider;
+#[cfg(not(target_arch = "wasm32"))]
+std::thread_local! {
+  static IN_WATCH_BLOCKING_OFFLOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn in_watch_blocking_offload() -> bool {
+  IN_WATCH_BLOCKING_OFFLOAD.with(std::cell::Cell::get)
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_watch_blocking_offload<R>(f: impl FnOnce() -> R) -> R {
+  struct Reset(bool);
+  impl Drop for Reset {
+    fn drop(&mut self) {
+      IN_WATCH_BLOCKING_OFFLOAD.with(|flag| flag.set(self.0));
+    }
+  }
+  let prev = IN_WATCH_BLOCKING_OFFLOAD.with(|flag| flag.replace(true));
+  let _guard = Reset(prev);
+  f()
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub mod safe_open {
   pub use super::confinement::{

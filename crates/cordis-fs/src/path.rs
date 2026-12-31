@@ -161,11 +161,11 @@ pub(crate) fn append_encoded_segments(base: &Url, segs: &[String], trailing: boo
   out
 }
 #[inline]
-fn needs_name_encode(b: u8) -> bool {
+pub(crate) fn needs_name_encode(b: u8) -> bool {
   b <= 0x20 || matches!(b, b'%' | b'?' | b'#' | b'\\') || b >= 0x80
 }
 #[inline]
-fn is_windows_drive_pipe(b: &[u8]) -> bool {
+pub(crate) fn is_windows_drive_pipe(b: &[u8]) -> bool {
   b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b'|'
 }
 #[inline]

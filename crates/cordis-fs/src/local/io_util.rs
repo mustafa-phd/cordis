@@ -135,7 +135,7 @@ pub(super) fn join_rel_to_url(base_url: Option<&Url>, canon_root: &Path, rel: &P
       return Ok(u);
     }
     if let Some(rs) = rel.to_str()
-      && rs.as_bytes().iter().all(|&b| b > 0x20 && !matches!(b, b'%' | b'?' | b'#' | b'\\') && b < 0x80)
+      && rs.as_bytes().iter().all(|&b| !crate::path::needs_name_encode(b))
     {
       if !dir && orig.as_str().strip_prefix(base.as_str()) == Some(rs) {
         return Ok(orig.clone());

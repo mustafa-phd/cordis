@@ -1,6 +1,6 @@
 #[cfg(unix)]
 use crate::common::create_fifo;
-use crate::common::{TestDir, WatchHarness, assert_err, confined_local_fs, local_fs, next_matching_event, pos_lt, recv_timeout, set_mtime, wait_until, watch_hub_lock};
+use crate::common::{TestDir, WatchHarness, assert_err, confined_local_fs, local_fs, next_matching_event, pos_lt, recv_timeout, set_mtime, wait_until, watch_hub_lock, watch_off_runtime};
 use cordis_fs::local::confine::{
   ConfineError, canonicalize_best_effort, canonicalize_confined, canonicalize_under_canon_root, has_traversal_or_abs, non_empty_parent, normalize_confined_rel_path, parent_dir_or_dot,
   read_bounded_bytes, read_bounded_bytes_async, read_bounded_string, read_bounded_string_async, read_bounded_string_nofollow, resolve_relative_path,
@@ -173,7 +173,7 @@ async fn local_confinement_blocks_symlink_escapes_without_leaking_target() {
   assert_blocked(fs.truncate(&esc, 0).await.unwrap_err(), "truncate");
   assert_blocked(fs.set_permissions(&esc, 0o644).await.unwrap_err(), "set_permissions");
   assert_blocked(fs.copy(&esc, root.url("stolen.txt")).await.unwrap_err(), "copy");
-  assert_blocked(fs.watch(&esc).err().unwrap(), "watch");
+  assert_blocked(fs.watch_async(&esc).await.err().unwrap(), "watch");
   assert_blocked(fs.read_text(root.url("escape_dir/secret.txt")).await.unwrap_err(), "read via escape_dir");
   assert_blocked(fs.readdir(root.url("escape_dir/")).await.err().unwrap(), "readdir escape_dir");
 
@@ -196,7 +196,7 @@ async fn fifo_is_rejected_non_blockingly_everywhere() {
   assert_err!(tokio::time::timeout(dl, fs.write_file(&fifo_url, "data")).await.expect("write hung"), NotSupported);
   assert_err!(tokio::time::timeout(dl, fs.truncate(&fifo_url, 0)).await.expect("truncate hung"), NotSupported);
   assert_err!(tokio::time::timeout(dl, fs.set_times(&fifo_url, FileTimes { accessed_ms: None, modified_ms: Some(1_700_000_000_000) })).await.expect("set_times hung"), NotSupported);
-  assert_eq!(fs.watch(&fifo_url).err().expect("watch should reject fifo").code, FsErrorCode::NotSupported);
+  assert_eq!(fs.watch_async(&fifo_url).await.err().expect("watch should reject fifo").code, FsErrorCode::NotSupported);
   assert_eq!(open_file_nofollow(&fifo, SafeOpenOptions::read_only()).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
   assert_eq!(read_bounded_string_nofollow(&fifo, 1024).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
 }
@@ -1137,7 +1137,7 @@ async fn local_watcher_bounded_seeding_prompt_startup_and_depth_limit() {
 
   let fs = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
   let mut wh = WatchHarness::start(&fs, &dir.url(""), W10).await;
-  let quick = fs.watch_with(dir.url(""), W10).unwrap();
+  let quick = fs.watch_async_with(dir.url(""), W10).await.unwrap();
   quick.dispose();
   assert!(quick.is_closed());
 
@@ -2338,7 +2338,10 @@ async fn confined_local_watch_and_reroute_enforce_confinement_and_policy() {
   // 1. Direct LocalFs::confined(root).watch(...) rejects out-of-root paths and symlink escapes.
   let confined = LocalFs::confined(&root);
   let out_watcher = Arc::new(Watcher::new(outside_url.clone(), WatchOptions::default()));
-  assert_eq!(confined.watch(out_watcher).err().unwrap().code, FsErrorCode::InterceptDenied);
+  {
+    let c = confined.clone();
+    assert_eq!(watch_off_runtime(move || c.watch(out_watcher)).err().unwrap().code, FsErrorCode::InterceptDenied);
+  }
 
   #[cfg(unix)]
   {
@@ -2346,38 +2349,42 @@ async fn confined_local_watch_and_reroute_enforce_confinement_and_policy() {
     std::os::unix::fs::symlink(&outside, &escape).unwrap();
     let escape_url = Url::from_directory_path(&escape).unwrap();
     let esc_watcher = Arc::new(Watcher::new(escape_url, WatchOptions::default()));
-    assert_eq!(confined.watch(esc_watcher).err().unwrap().code, FsErrorCode::InterceptDenied);
+    let c = confined.clone();
+    assert_eq!(watch_off_runtime(move || c.watch(esc_watcher)).err().unwrap().code, FsErrorCode::InterceptDenied);
   }
 
   // Inside path works directly on confined LocalFs.
   let ok_watcher = Arc::new(Watcher::new(inside_url.clone(), WatchOptions::default()));
-  let disp = confined.watch(ok_watcher).unwrap();
+  let disp = {
+    let c = confined.clone();
+    watch_off_runtime(move || c.watch(ok_watcher)).unwrap()
+  };
   disp();
 
   // 2. Fs with LocalFs::confined(root) and NO FsPolicy still enforces confinement on watch().
   let fs_no_pol = Fs::new();
   let _g1 = fs_no_pol.mount("file:", Arc::new(LocalFs::confined(&root))).unwrap();
-  assert_eq!(fs_no_pol.watch(&outside_url).err().unwrap().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs_no_pol.watch_async(&outside_url).await.err().unwrap().code, FsErrorCode::InterceptDenied);
   #[cfg(unix)]
   {
     let escape_url = Url::from_directory_path(root.join("escape_link")).unwrap();
-    assert_eq!(fs_no_pol.watch(&escape_url).err().unwrap().code, FsErrorCode::InterceptDenied);
+    assert_eq!(fs_no_pol.watch_async(&escape_url).await.err().unwrap().code, FsErrorCode::InterceptDenied);
   }
-  let w_in = fs_no_pol.watch(&inside_url).unwrap();
+  let w_in = fs_no_pol.watch_async(&inside_url).await.unwrap();
   w_in.dispose();
 
   // 3. Fs with LocalFs::confined(root) AND broader FsPolicy enforces the stricter LocalFs root.
   let fs_broad_base = Fs::new();
   let _g2 = fs_broad_base.mount("file:", Arc::new(LocalFs::confined(&root))).unwrap();
   let fs_broad = fs_broad_base.with_intercept(FsIntercept::allow(Url::from_directory_path(tmp.path()).unwrap().as_str(), FsPermissionSet::ALL)).unwrap();
-  assert_eq!(fs_broad.watch(&outside_url).err().unwrap().code, FsErrorCode::InterceptDenied);
-  let w_broad_in = fs_broad.watch(&inside_url).unwrap();
+  assert_eq!(fs_broad.watch_async(&outside_url).await.err().unwrap().code, FsErrorCode::InterceptDenied);
+  let w_broad_in = fs_broad.watch_async(&inside_url).await.unwrap();
   w_broad_in.dispose();
 
   // 4. Dynamic remount via Fs::reroute_watchers fails closed when new mount confinement rejects w.url().
   let fs_remount = Fs::new();
   let _base = fs_remount.mount("file:", Arc::new(LocalFs::new())).unwrap();
-  let watcher = fs_remount.watch(&outside_url).unwrap();
+  let watcher = fs_remount.watch_async(&outside_url).await.unwrap();
   let (tx_err, mut rx_err) = tokio::sync::mpsc::unbounded_channel();
   let _unsub = watcher.on_error(move |e| {
     let _ = tx_err.send(e);
@@ -3116,18 +3123,30 @@ async fn watcher_quotas_enforce_busy_in_fs_and_local_fs() {
   let zero_local = LocalFs::new().with_max_watchers(0);
   assert_eq!(zero_local.max_watchers(), Some(0));
   let w0 = Arc::new(Watcher::new(dir.url("a/"), W10));
-  assert_eq!(zero_local.watch(w0).err().expect("quota 0 must fail").code, FsErrorCode::Busy);
+  assert_eq!(watch_off_runtime(move || zero_local.watch(w0)).err().expect("quota 0 must fail").code, FsErrorCode::Busy);
 
   // 2. LocalFs::with_max_watchers(2) allows 2, rejects 3rd with Busy, frees slot on dispose.
   let capped_local = LocalFs::new().with_max_watchers(2);
   let w1 = Arc::new(Watcher::new(dir.url("a/"), W10));
   let w2 = Arc::new(Watcher::new(dir.url("b/"), W10));
   let w3 = Arc::new(Watcher::new(dir.url("c/"), W10));
-  let d1 = capped_local.watch(Arc::clone(&w1)).unwrap();
-  let d2 = capped_local.watch(Arc::clone(&w2)).unwrap();
-  assert_eq!(capped_local.watch(Arc::clone(&w3)).err().expect("3rd local watch must fail").code, FsErrorCode::Busy);
+  let d1 = {
+    let (l, w) = (capped_local.clone(), Arc::clone(&w1));
+    watch_off_runtime(move || l.watch(w)).unwrap()
+  };
+  let d2 = {
+    let (l, w) = (capped_local.clone(), Arc::clone(&w2));
+    watch_off_runtime(move || l.watch(w)).unwrap()
+  };
+  {
+    let (l, w) = (capped_local.clone(), Arc::clone(&w3));
+    assert_eq!(watch_off_runtime(move || l.watch(w)).err().expect("3rd local watch must fail").code, FsErrorCode::Busy);
+  }
   d1();
-  let d3 = capped_local.watch(Arc::clone(&w3)).unwrap();
+  let d3 = {
+    let (l, w) = (capped_local.clone(), Arc::clone(&w3));
+    watch_off_runtime(move || l.watch(w)).unwrap()
+  };
   d2();
   d3();
 
@@ -3135,15 +3154,15 @@ async fn watcher_quotas_enforce_busy_in_fs_and_local_fs() {
   let fs = Fs::new().with_max_watchers(2);
   assert_eq!(fs.max_watchers(), Some(2));
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-  let fw1 = fs.watch_with(dir.url("a/"), W10).unwrap();
-  let fw2 = fs.watch_with(dir.url("b/"), W10).unwrap();
-  assert_eq!(fs.watch_with(dir.url("c/"), W10).err().expect("3rd Fs watch must fail").code, FsErrorCode::Busy);
+  let fw1 = fs.watch_async_with(dir.url("a/"), W10).await.unwrap();
+  let fw2 = fs.watch_async_with(dir.url("b/"), W10).await.unwrap();
+  assert_eq!(fs.watch_async_with(dir.url("c/"), W10).await.err().expect("3rd Fs watch must fail").code, FsErrorCode::Busy);
   fw1.dispose();
-  let fw3 = fs.watch_with(dir.url("c/"), W10).unwrap();
-  assert_eq!(fs.watch_with(dir.url("a/"), W10).err().expect("4th Fs watch must fail while 2 active").code, FsErrorCode::Busy);
+  let fw3 = fs.watch_async_with(dir.url("c/"), W10).await.unwrap();
+  assert_eq!(fs.watch_async_with(dir.url("a/"), W10).await.err().expect("4th Fs watch must fail while 2 active").code, FsErrorCode::Busy);
   fs.set_max_watchers(None);
   assert_eq!(fs.max_watchers(), None);
-  let fw4 = fs.watch_with(dir.url("a/"), W10).unwrap();
+  let fw4 = fs.watch_async_with(dir.url("a/"), W10).await.unwrap();
   fw2.dispose();
   fw3.dispose();
   fw4.dispose();
@@ -4127,7 +4146,7 @@ async fn watcher_confined_root_refresh_detects_swap_after_cache_eviction_detache
   let fs = local_fs();
   let watched_url = base.url("watched/");
   let scoped_watch = fs.with_intercept(FsIntercept::allow(watched_url.as_str(), FsPermissionSet::READ | FsPermissionSet::WATCH)).unwrap();
-  let watcher = scoped_watch.watch_with(&watched_url, WatchOptions { recursive: false, debounce_ms: Some(0), ..Default::default() }).unwrap();
+  let watcher = scoped_watch.watch_async_with(&watched_url, WatchOptions { recursive: false, debounce_ms: Some(0), ..Default::default() }).await.unwrap();
   let (mut ev_rx, _unsub_ev) = watch_rx(&watcher);
   wait_ready(&watcher).await;
 
@@ -4685,4 +4704,82 @@ async fn mkdir_with_symlink_target_and_restrictive_mode_edges() {
       }
     }
   }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sync_parent_dir_propagates_reopen_and_sync_errors() {
+  use std::os::unix::fs::PermissionsExt as _;
+
+  let dir = TestDir::new("sync-parent-dir-errors");
+  dir.mkdir("ok");
+  dir.mkdir("outside");
+  dir.mkdir("locked");
+  dir.symlink("outside", "sym_dir");
+
+  let confined = LocalFs::confined(dir.path());
+  let ctx = OpContext::unconfined();
+
+  // 1. Existing parent directory succeeds.
+  confined.sync_parent_dir(dir.url("ok/file.txt"), &ctx).await.expect("existing parent dir should sync cleanly");
+
+  // 2. Missing relative parent directory propagates NotFound instead of silently returning Ok(()).
+  let missing_err = confined.sync_parent_dir(dir.url("missing_sub/file.txt"), &ctx).await.expect_err("missing parent dir must return error");
+  assert_eq!(missing_err.code, FsErrorCode::NotFound);
+
+  // 3. Symlink parent directory under confinement propagates InterceptDenied.
+  let sym_err = confined.sync_parent_dir(dir.url("sym_dir/file.txt"), &ctx).await.expect_err("symlink parent dir must fail under confinement");
+  assert_eq!(sym_err.code, FsErrorCode::InterceptDenied);
+
+  // 4. Unreadable 0o000 parent directory propagates PermissionDenied (when non-root).
+  let locked_path = dir.join("locked");
+  std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+  let locked_res = confined.sync_parent_dir(dir.url("locked/file.txt"), &ctx).await;
+  std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+  if let Err(err) = locked_res {
+    assert_eq!(err.code, FsErrorCode::PermissionDenied);
+  }
+}
+
+#[tokio::test]
+async fn local_watch_and_resolve_watch_url_guard_tokio_runtime_threads() {
+  let _guard = watch_hub_lock().read().await;
+  let dir = TestDir::new("local-watch-async-guard");
+  dir.mkdir("a");
+  let a_url = dir.url("a/");
+  let local = LocalFs::new();
+
+  // 1. Direct LocalFs::watch() and LocalFs::resolve_watch_url_with_policy() reject Tokio runtime threads.
+  let w_direct = Arc::new(Watcher::new(a_url.clone(), WatchOptions { debounce_ms: Some(0), ..Default::default() }));
+  assert_eq!(local.watch(w_direct).err().expect("LocalFs::watch must reject Tokio thread").code, FsErrorCode::NotSupported);
+  assert_eq!(local.resolve_watch_url_with_policy(&a_url, None).expect("LocalFs returns Some").expect_err("resolve_watch_url_with_policy must reject Tokio thread").code, FsErrorCode::NotSupported);
+
+  // 2. Synchronous Fs::watch() on a LocalFs mount rejects Tokio runtime threads in favor of Fs::watch_async().
+  let fs = Fs::new();
+  let _m1 = fs.mount("file://", Arc::new(LocalFs::new())).unwrap();
+  assert_eq!(fs.watch(&a_url).err().expect("Fs::watch on LocalFs must reject Tokio thread").code, FsErrorCode::NotSupported);
+
+  // 3. Off-runtime calls succeed.
+  {
+    let l = local.clone();
+    let u = a_url.clone();
+    let resolved = watch_off_runtime(move || l.resolve_watch_url_with_policy(&u, None).unwrap()).unwrap();
+    assert_eq!(resolved, dir.url("a"));
+  }
+
+  // 4. Fs::watch_async() succeeds on the Tokio runtime thread and delivers events.
+  let w = fs.watch_async_with(&a_url, WatchOptions { debounce_ms: Some(0), ..Default::default() }).await.unwrap();
+  let (mut rx, _unsub) = crate::common::watch_rx(&w);
+  crate::common::wait_ready(&w).await;
+
+  // 5. Fs::reroute_watchers() triggered from a Tokio runtime thread offloads LocalFs remounts cleanly.
+  let _m2 = fs.mount(a_url.as_str(), Arc::new(LocalFs::new())).unwrap();
+  wait_until("remounted watcher receives event", || {
+    let probe = dir.join("a/after_remount.txt");
+    let _ = std::fs::write(&probe, "ok");
+    let found = rx.try_recv().is_ok();
+    async move { found }
+  })
+  .await;
+  w.dispose();
 }

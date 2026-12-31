@@ -360,9 +360,15 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
     });
 
     // Synchronous registration succeeds and occupies the single quota slot (1/1).
-    let d_fail = capped.watch(Arc::clone(&w_fail)).expect("initial watch should acquire quota slot");
+    let d_fail = {
+      let (c, w) = (capped.clone(), Arc::clone(&w_fail));
+      crate::common::watch_off_runtime(move || c.watch(w)).expect("initial watch should acquire quota slot")
+    };
     let w_busy = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
-    assert_eq!(capped.watch(Arc::clone(&w_busy)).err().expect("quota should be full").code, FsErrorCode::Busy);
+    {
+      let (c, w) = (capped.clone(), Arc::clone(&w_busy));
+      assert_eq!(crate::common::watch_off_runtime(move || c.watch(w)).err().expect("quota should be full").code, FsErrorCode::Busy);
+    }
 
     // Delete victim_dir while HubWorker is paused, then resume so async add_os_watch fails.
     std::fs::remove_dir_all(victim_dir.path()).unwrap();
@@ -373,11 +379,17 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
 
     // Without calling d_fail() or disposing/dropping w_fail, the quota slot MUST already be released!
     let w_ok = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
-    let d_ok = capped.watch(Arc::clone(&w_ok)).expect("quota slot must be released immediately after async watch failure");
+    let d_ok = {
+      let (c, w) = (capped.clone(), Arc::clone(&w_ok));
+      crate::common::watch_off_runtime(move || c.watch(w)).expect("quota slot must be released immediately after async watch failure")
+    };
 
     // Subsequent disposal of failed watcher must be idempotent and not underflow quota.
     d_fail();
-    assert_eq!(capped.watch(Arc::clone(&w_busy)).err().expect("quota should still be 1/1 occupied by w_ok").code, FsErrorCode::Busy);
+    {
+      let (c, w) = (capped.clone(), Arc::clone(&w_busy));
+      assert_eq!(crate::common::watch_off_runtime(move || c.watch(w)).err().expect("quota should still be 1/1 occupied by w_ok").code, FsErrorCode::Busy);
+    }
     d_ok();
     pauser.dispose();
   }
@@ -778,7 +790,10 @@ async fn async_watch_error_callback_can_immediately_reacquire_quota_slot() {
   });
 
   // Occupy the single quota slot (1/1).
-  let d_fail = capped.watch(Arc::clone(&w_fail)).expect("initial watch should acquire quota slot");
+  let d_fail = {
+    let (c, w) = (capped.clone(), Arc::clone(&w_fail));
+    crate::common::watch_off_runtime(move || c.watch(w)).expect("initial watch should acquire quota slot")
+  };
 
   // Delete victim_dir while HubWorker is paused, then resume so async os_watches.add fails.
   std::fs::remove_dir_all(victim_dir.path()).unwrap();
@@ -794,7 +809,10 @@ async fn async_watch_error_callback_can_immediately_reacquire_quota_slot() {
   wait_ready(&w_ok).await;
   d_fail();
   let w_busy = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
-  assert_eq!(capped.watch(w_busy).err().expect("quota should still be 1/1 occupied by w_ok").code, FsErrorCode::Busy);
+  {
+    let c = capped.clone();
+    assert_eq!(crate::common::watch_off_runtime(move || c.watch(w_busy)).err().expect("quota should still be 1/1 occupied by w_ok").code, FsErrorCode::Busy);
+  }
 
   d_ok();
   pauser.dispose();
@@ -849,7 +867,7 @@ async fn disposed_pending_watcher_does_not_leak_os_watches_or_emit_stale_events(
   tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("pauser did not trigger").unwrap();
 
   // Case 1: Register and immediately dispose a pending watcher while HubWorker is paused.
-  let pending = fs.watch_with(dir_url(&pending_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).unwrap();
+  let pending = fs.watch_async_with(dir_url(&pending_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await.unwrap();
   pending.dispose();
 
   // Case 2: Mount a live Watcher onto remount_old, release that mount while still pending, and keep the Watcher alive.
@@ -857,7 +875,10 @@ async fn disposed_pending_watcher_does_not_leak_os_watches_or_emit_stale_events(
   let stale_events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
   let stale_cb = Arc::clone(&stale_events);
   let _unsub = live_w.on_event(move |ev| stale_cb.lock().unwrap().push(ev.url.to_string()));
-  let release_old = local.watch(Arc::clone(&live_w)).unwrap();
+  let release_old = {
+    let (l, w) = (Arc::clone(&local), Arc::clone(&live_w));
+    crate::common::watch_off_runtime(move || l.watch(w)).unwrap()
+  };
   release_old();
 
   // Resume HubWorker so it drains pending_registers and pending_removals.
