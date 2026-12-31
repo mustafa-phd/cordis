@@ -464,6 +464,65 @@ fn bench_static_files_get() {
   });
 }
 
+#[cfg(feature = "static-files")]
+#[test]
+#[ignore]
+fn bench_rooted_single_file() {
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_server::{NamedFile, SendFileOptions};
+  use std::sync::Arc;
+
+  let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+  let dir = common_temp_dir::TempDir::new("single-file-bench");
+  dir.write_file("4k.bin", vec![b'b'; 4 * 1024]);
+  let root = dir.path().to_string_lossy().into_owned();
+
+  let ctx = Context::new();
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let srv = Server::new_in_memory(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).unwrap();
+
+  let fs_send = fs.clone();
+  let root_send = root.clone();
+  srv
+    .on(&ctx, "GET", "/send/*path", move |req, res| {
+      let fs_send = fs_send.clone();
+      let root_send = root_send.clone();
+      async move {
+        let rel = req.param("path").unwrap_or("").to_owned();
+        let opts = SendFileOptions::new().with_root(root_send);
+        res.send_file(&req, &fs_send, &rel, &opts).await?;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let fs_named = fs.clone();
+  let root_named = root;
+  srv
+    .handle(&ctx, "GET", "/named/*path", move |req: Request| {
+      let fs_named = fs_named.clone();
+      let root_named = root_named.clone();
+      async move {
+        let rel = req.param("path").unwrap_or("").to_owned();
+        let opts = SendFileOptions::new().with_root(root_named);
+        NamedFile::open_for_request(&req, &fs_named, &rel, opts).await
+      }
+    })
+    .unwrap();
+
+  for (name, path) in [("send_file_rooted_4k", "/send/4k.bin"), ("named_file_rooted_4k", "/named/4k.bin")] {
+    let req = Request::get(path);
+    let check = rt.block_on(srv.inject(req.clone()));
+    assert_eq!(check.status, 200);
+    assert!(matches!(check.body, cordis_server::FinalizedBody::Bytes(ref b) if b.len() == 4 * 1024));
+    bench(name, 2_000, || {
+      let resp = rt.block_on(srv.inject(black_box(req.clone())));
+      black_box(resp.status);
+    });
+  }
+}
+
 #[test]
 #[ignore]
 fn bench_http_upload_streaming() {

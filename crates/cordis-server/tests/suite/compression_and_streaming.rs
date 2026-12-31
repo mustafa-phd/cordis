@@ -1964,7 +1964,7 @@ async fn static_files_cached_root_policy_precompressed_redirects_spa_and_symlink
     let ed = send_get(&server, "/escape_dir").await;
     assert_eq!((ed.status, ed.header("location")), (403, None));
   }
-  assert_eq!(hooked.root_realpath_calls(), if cfg!(unix) { 10 } else { 7 });
+  assert_eq!(hooked.root_realpath_calls(), if cfg!(unix) { 2 } else { 7 });
   dispose(&ctx).await;
 }
 
