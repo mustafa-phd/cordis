@@ -194,12 +194,10 @@ pub(crate) fn extract_header_hop<'a>(headers: &'a crate::Headers, name: &str, tr
   selected
 }
 
-fn split_forwarded_elements(line: &str) -> crate::InlineBuf<&str, 8> {
-  let mut out = crate::InlineBuf::new("");
-  let mut start = 0usize;
-  let mut in_quotes = false;
-  let mut escaped = false;
-  for (i, &b) in line.as_bytes().iter().enumerate() {
+#[inline]
+fn split_quoted<'a>(s: &'a str, delim: u8, mut on_part: impl FnMut(&'a str)) -> bool {
+  let (mut start, mut in_quotes, mut escaped) = (0usize, false, false);
+  for (i, &b) in s.as_bytes().iter().enumerate() {
     if in_quotes {
       if escaped {
         escaped = false;
@@ -210,13 +208,24 @@ fn split_forwarded_elements(line: &str) -> crate::InlineBuf<&str, 8> {
       }
     } else if b == b'"' {
       in_quotes = true;
-    } else if b == b',' {
-      out.push(&line[start..i]);
+    } else if b == delim {
+      on_part(&s[start..i]);
       start = i + 1;
     }
   }
+  if in_quotes {
+    return false;
+  }
+  on_part(&s[start..]);
+  true
+}
+
+fn split_forwarded_elements(line: &str) -> crate::InlineBuf<&str, 8> {
+  let mut out = crate::InlineBuf::new("");
   // Fail closed on unclosed quoted-string by emitting an invalid empty element at the tail.
-  out.push(if in_quotes { "" } else { &line[start..] });
+  if !split_quoted(line, b',', |part| out.push(part)) {
+    out.push("");
+  }
   out
 }
 
@@ -289,42 +298,16 @@ fn extract_forwarded_param_from_elem<'a>(elem: &'a str, key: &str) -> Option<Cow
   if elem.is_empty() {
     return None;
   }
-  let bytes = elem.as_bytes();
-  let mut start = 0usize;
-  let mut in_quotes = false;
-  let mut escaped = false;
   let mut found: Option<Cow<'a, str>> = None;
-  for (i, &b) in bytes.iter().enumerate() {
-    if in_quotes {
-      if escaped {
-        escaped = false;
-      } else if b == b'\\' {
-        escaped = true;
-      } else if b == b'"' {
-        in_quotes = false;
-      }
-    } else if b == b'"' {
-      in_quotes = true;
-    } else if b == b';' {
-      if found.is_none()
-        && let Some((k, v)) = elem[start..i].trim().split_once('=')
-        && k.trim().eq_ignore_ascii_case(key)
-      {
-        found = parse_forwarded_value(v);
-      }
-      start = i + 1;
+  let balanced = split_quoted(elem, b';', |part| {
+    if found.is_none()
+      && let Some((k, v)) = part.trim().split_once('=')
+      && k.trim().eq_ignore_ascii_case(key)
+    {
+      found = parse_forwarded_value(v);
     }
-  }
-  if in_quotes {
-    return None;
-  }
-  if found.is_none()
-    && let Some((k, v)) = elem[start..].trim().split_once('=')
-    && k.trim().eq_ignore_ascii_case(key)
-  {
-    found = parse_forwarded_value(v);
-  }
-  found
+  });
+  balanced.then_some(found).flatten()
 }
 
 #[inline]

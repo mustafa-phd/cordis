@@ -99,6 +99,35 @@ macro_rules! impl_key_lookup {
     }
   };
 }
+#[doc(hidden)]
+#[derive(Default)]
+pub struct IdentityHasher(u64);
+impl std::hash::Hasher for IdentityHasher {
+  #[inline(always)]
+  fn finish(&self) -> u64 {
+    self.0
+  }
+  #[inline(always)]
+  fn write(&mut self, bytes: &[u8]) {
+    for &b in bytes {
+      self.0 = self.0.wrapping_mul(0x100000001b3) ^ u64::from(b);
+    }
+  }
+  #[inline(always)]
+  fn write_u64(&mut self, i: u64) {
+    self.0 = i;
+  }
+}
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct IdentityBuildHasher;
+impl std::hash::BuildHasher for IdentityBuildHasher {
+  type Hasher = IdentityHasher;
+  #[inline(always)]
+  fn build_hasher(&self) -> IdentityHasher {
+    IdentityHasher(0)
+  }
+}
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AsciiStr<'a>(pub(crate) &'a str);
 impl PartialEq for AsciiStr<'_> {

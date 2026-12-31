@@ -261,13 +261,26 @@ impl SseStream {
     self.next().await
   }
 
-  fn fail(&mut self, err: HttpError) -> HttpError {
+  #[inline]
+  fn clear_chunk(&mut self) {
     self.cur_chunk = Bytes::new();
     self.cursor = 0;
+  }
+
+  fn fail(&mut self, err: HttpError) -> HttpError {
+    self.clear_chunk();
     self.parser.fail(err)
   }
 
   fn parse_cur_chunk(&mut self) -> Result<Option<SseEvent>, HttpError> {
+    let res = self.parse_cur_chunk_inner();
+    if !matches!(res, Ok(Some(_))) || self.cursor >= self.cur_chunk.len() {
+      self.clear_chunk();
+    }
+    res
+  }
+
+  fn parse_cur_chunk_inner(&mut self) -> Result<Option<SseEvent>, HttpError> {
     let chunk = &self.cur_chunk[..];
     if !self.parser.bom_done {
       while self.cursor < chunk.len() && !self.parser.bom_done {
@@ -287,8 +300,6 @@ impl SseStream {
         }
       }
       if !self.parser.bom_done {
-        self.cur_chunk = Bytes::new();
-        self.cursor = 0;
         return Ok(None);
       }
     }
@@ -316,45 +327,24 @@ impl SseStream {
         self.cursor += consume;
         if self.parser.line_buf.is_empty() {
           if pos > self.parser.config.max_line_bytes {
-            let err = self.parser.line_too_large();
-            self.cur_chunk = Bytes::new();
-            self.cursor = 0;
-            return Err(err);
+            return Err(self.parser.line_too_large());
           }
           if let Some(ev) = self.parser.process_line_bytes(line)? {
-            if self.cursor >= chunk.len() {
-              self.cur_chunk = Bytes::new();
-              self.cursor = 0;
-            }
             return Ok(Some(ev));
           }
         } else {
-          if pos > 0
-            && let Err(err) = self.parser.push_line_bytes(line)
-          {
-            self.cur_chunk = Bytes::new();
-            self.cursor = 0;
-            return Err(err);
+          if pos > 0 {
+            self.parser.push_line_bytes(line)?;
           }
           if let Some(ev) = self.parser.process_buffered_line()? {
-            if self.cursor >= chunk.len() {
-              self.cur_chunk = Bytes::new();
-              self.cursor = 0;
-            }
             return Ok(Some(ev));
           }
         }
       } else {
-        if let Err(err) = self.parser.push_line_bytes(rem) {
-          self.cur_chunk = Bytes::new();
-          self.cursor = 0;
-          return Err(err);
-        }
+        self.parser.push_line_bytes(rem)?;
         self.cursor = chunk.len();
       }
     }
-    self.cur_chunk = Bytes::new();
-    self.cursor = 0;
     Ok(None)
   }
 }

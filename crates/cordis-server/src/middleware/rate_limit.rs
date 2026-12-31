@@ -1,9 +1,10 @@
 use super::forwarded::TrustProxyConfig;
 use cordis_core::{CachePadded, lock::lock};
+use cordis_http::IdentityBuildHasher;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::collections::hash_map::{Entry as MapEntry, RandomState};
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{BuildHasher, Hash};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{borrow::Borrow, net::IpAddr};
@@ -17,34 +18,6 @@ const LIST_ACTIVE: usize = 0;
 const LIST_THROTTLED: usize = 1;
 const LIST_EXP: usize = 2;
 type List = (u32, u32);
-
-#[derive(Default)]
-struct IdentityHasher(u64);
-impl Hasher for IdentityHasher {
-  #[inline(always)]
-  fn finish(&self) -> u64 {
-    self.0
-  }
-  #[inline(always)]
-  fn write(&mut self, bytes: &[u8]) {
-    for &b in bytes {
-      self.0 = self.0.wrapping_mul(0x100000001b3) ^ u64::from(b);
-    }
-  }
-  #[inline(always)]
-  fn write_u64(&mut self, i: u64) {
-    self.0 = i;
-  }
-}
-#[derive(Clone, Default)]
-struct IdentityBuildHasher;
-impl BuildHasher for IdentityBuildHasher {
-  type Hasher = IdentityHasher;
-  #[inline(always)]
-  fn build_hasher(&self) -> IdentityHasher {
-    IdentityHasher(0)
-  }
-}
 
 struct Entry<K> {
   count: u64,

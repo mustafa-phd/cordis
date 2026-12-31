@@ -239,6 +239,70 @@ impl ResponseTrailers {
   }
 }
 
+macro_rules! impl_response_meta_getters {
+  (owned) => {
+    impl_response_meta_getters!(@common);
+    #[inline]
+    pub fn request_id(&self) -> Option<&str> {
+      self.request_id.as_deref()
+    }
+    #[inline]
+    pub fn matched_route(&self) -> Option<&str> {
+      self.matched_route.as_deref()
+    }
+    #[inline]
+    pub fn path(&self) -> &str {
+      &self.path
+    }
+    #[inline]
+    pub fn headers(&self) -> &Headers {
+      &self.headers
+    }
+    #[inline]
+    pub fn header(&self, name: &str) -> Option<Cow<'_, str>> {
+      self.headers.get_joined(name)
+    }
+  };
+  (borrowed $lt:lifetime) => {
+    impl_response_meta_getters!(@common);
+    #[inline]
+    pub fn request_id(&self) -> Option<&$lt str> {
+      self.request_id
+    }
+    #[inline]
+    pub fn matched_route(&self) -> Option<&$lt str> {
+      self.matched_route
+    }
+    #[inline]
+    pub fn path(&self) -> &$lt str {
+      self.path
+    }
+    #[inline]
+    pub fn headers(&self) -> &$lt Headers {
+      self.headers
+    }
+    #[inline]
+    pub fn header(&self, name: &str) -> Option<Cow<$lt, str>> {
+      self.headers.get_joined(name)
+    }
+  };
+  (@common) => {
+    #[inline]
+    pub fn status(&self) -> u16 {
+      self.status
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub fn status_code(&self) -> ntex::http::StatusCode {
+      ntex::http::StatusCode::from_u16(self.status).unwrap_or(ntex::http::StatusCode::INTERNAL_SERVER_ERROR)
+    }
+    #[inline]
+    pub fn latency(&self) -> std::time::Duration {
+      self.latency
+    }
+  };
+}
+
 #[derive(Debug, Clone)]
 pub struct ResponseInfo {
   status: u16,
@@ -255,46 +319,7 @@ impl ResponseInfo {
     Self { status, latency, request_id, matched_route, path, headers }
   }
 
-  #[inline]
-  pub fn status(&self) -> u16 {
-    self.status
-  }
-
-  #[cfg(not(target_arch = "wasm32"))]
-  #[inline]
-  pub fn status_code(&self) -> ntex::http::StatusCode {
-    ntex::http::StatusCode::from_u16(self.status).unwrap_or(ntex::http::StatusCode::INTERNAL_SERVER_ERROR)
-  }
-
-  #[inline]
-  pub fn latency(&self) -> std::time::Duration {
-    self.latency
-  }
-
-  #[inline]
-  pub fn request_id(&self) -> Option<&str> {
-    self.request_id.as_deref()
-  }
-
-  #[inline]
-  pub fn matched_route(&self) -> Option<&str> {
-    self.matched_route.as_deref()
-  }
-
-  #[inline]
-  pub fn path(&self) -> &str {
-    &self.path
-  }
-
-  #[inline]
-  pub fn headers(&self) -> &Headers {
-    &self.headers
-  }
-
-  #[inline]
-  pub fn header(&self, name: &str) -> Option<Cow<'_, str>> {
-    self.headers.get_joined(name)
-  }
+  impl_response_meta_getters!(owned);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -314,46 +339,7 @@ impl<'a> ResponseRef<'a> {
     Self { status, latency, request_id, matched_route, path, headers }
   }
 
-  #[inline]
-  pub fn status(&self) -> u16 {
-    self.status
-  }
-
-  #[cfg(not(target_arch = "wasm32"))]
-  #[inline]
-  pub fn status_code(&self) -> ntex::http::StatusCode {
-    ntex::http::StatusCode::from_u16(self.status).unwrap_or(ntex::http::StatusCode::INTERNAL_SERVER_ERROR)
-  }
-
-  #[inline]
-  pub fn latency(&self) -> std::time::Duration {
-    self.latency
-  }
-
-  #[inline]
-  pub fn request_id(&self) -> Option<&'a str> {
-    self.request_id
-  }
-
-  #[inline]
-  pub fn matched_route(&self) -> Option<&'a str> {
-    self.matched_route
-  }
-
-  #[inline]
-  pub fn path(&self) -> &'a str {
-    self.path
-  }
-
-  #[inline]
-  pub fn headers(&self) -> &'a Headers {
-    self.headers
-  }
-
-  #[inline]
-  pub fn header(&self, name: &str) -> Option<Cow<'a, str>> {
-    self.headers.get_joined(name)
-  }
+  impl_response_meta_getters!(borrowed 'a);
 
   #[cfg(not(target_arch = "wasm32"))]
   pub fn to_owned_info(&self) -> ResponseInfo {

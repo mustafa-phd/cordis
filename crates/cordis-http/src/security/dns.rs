@@ -87,33 +87,7 @@ mod native {
   type DnsClockFn = Arc<dyn Fn() -> Instant + Send + Sync>;
   type DnsResult = Result<Arc<[SocketAddr]>, HttpError>;
 
-  #[derive(Default)]
-  struct IdentityHasher(u64);
-  impl Hasher for IdentityHasher {
-    #[inline(always)]
-    fn finish(&self) -> u64 {
-      self.0
-    }
-    #[inline(always)]
-    fn write(&mut self, bytes: &[u8]) {
-      for &b in bytes {
-        self.0 = self.0.wrapping_mul(0x100000001b3) ^ u64::from(b);
-      }
-    }
-    #[inline(always)]
-    fn write_u64(&mut self, i: u64) {
-      self.0 = i;
-    }
-  }
-  #[derive(Clone, Default)]
-  struct IdentityBuildHasher;
-  impl BuildHasher for IdentityBuildHasher {
-    type Hasher = IdentityHasher;
-    #[inline(always)]
-    fn build_hasher(&self) -> IdentityHasher {
-      IdentityHasher(0)
-    }
-  }
+  use crate::IdentityBuildHasher;
 
   #[derive(Debug, Clone)]
   struct DnsKey {

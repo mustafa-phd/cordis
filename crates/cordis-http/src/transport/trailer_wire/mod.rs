@@ -170,6 +170,24 @@ enum HeadScanOutcome {
   FallbackAll,
 }
 
+#[inline]
+fn scan_to_crlf(slice: &[u8], pos: &mut usize, prev_cr: &mut bool) -> Result<bool, ()> {
+  let rem = &slice[*pos..];
+  if let Some(lf) = memchr::memchr(b'\n', rem) {
+    let valid_cr = if lf == 0 { *prev_cr } else { rem[lf - 1] == b'\r' };
+    if !valid_cr {
+      return Err(());
+    }
+    *pos += lf + 1;
+    *prev_cr = false;
+    Ok(true)
+  } else {
+    *prev_cr = rem.last() == Some(&b'\r');
+    *pos = slice.len();
+    Ok(false)
+  }
+}
+
 #[derive(Debug)]
 struct H1HeadScanState {
   phase: HeadScanPhase,
@@ -236,17 +254,8 @@ impl H1HeadScanState {
           }
         }
         HeadScanPhase::RequestLineRest { prev_cr } | HeadScanPhase::HeaderSkipValue { prev_cr } => {
-          let rem = &slice[pos..];
-          if let Some(lf) = memchr::memchr(b'\n', rem) {
-            let valid_cr = if lf == 0 { *prev_cr } else { rem[lf - 1] == b'\r' };
-            if !valid_cr {
-              return Err(());
-            }
-            pos += lf + 1;
+          if scan_to_crlf(slice, &mut pos, prev_cr)? {
             self.phase = HeadScanPhase::HeaderName { name_buf: [0; 18], name_len: 0, prev_cr: false };
-          } else {
-            *prev_cr = rem.last() == Some(&b'\r');
-            pos = slice.len();
           }
         }
         HeadScanPhase::HeaderName { name_buf, name_len, prev_cr } => {
@@ -342,18 +351,12 @@ impl H1HeadScanState {
         }
         HeadScanPhase::ChunkSize { size, has_digit, in_ext, saw_bws, prev_cr } => {
           if *in_ext {
-            let rem = &slice[pos..];
-            if let Some(lf) = memchr::memchr(b'\n', rem) {
-              let valid_cr = if lf == 0 { *prev_cr } else { rem[lf - 1] == b'\r' };
-              if !valid_cr || !*has_digit {
+            if scan_to_crlf(slice, &mut pos, prev_cr)? {
+              if !*has_digit {
                 return Err(());
               }
-              pos += lf + 1;
               let sz = *size;
               self.phase = if sz == 0 { HeadScanPhase::ChunkTrailers { at_line_start: true, prev_cr: false } } else { HeadScanPhase::ChunkData { rem: sz } };
-            } else {
-              *prev_cr = rem.last() == Some(&b'\r');
-              pos = slice.len();
             }
             continue;
           }
@@ -430,20 +433,8 @@ impl H1HeadScanState {
             } else {
               *at_line_start = false;
             }
-          } else {
-            let rem = &slice[pos..];
-            if let Some(lf) = memchr::memchr(b'\n', rem) {
-              let valid_cr = if lf == 0 { *prev_cr } else { rem[lf - 1] == b'\r' };
-              if !valid_cr {
-                return Err(());
-              }
-              pos += lf + 1;
-              *at_line_start = true;
-              *prev_cr = false;
-            } else {
-              *prev_cr = rem.last() == Some(&b'\r');
-              pos = slice.len();
-            }
+          } else if scan_to_crlf(slice, &mut pos, prev_cr)? {
+            *at_line_start = true;
           }
         }
       }
