@@ -1,4 +1,4 @@
-use crate::common::{ms, recv_msg, wait_notified};
+use crate::common::{ActiveGuard, ms, recv_msg, wait_notified};
 use cordis_core::Context;
 use cordis_timer::{
   DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DrainOutcome, FailurePolicy, JobContext, JobOptions, OverlapPolicy, ScheduleError, TimerFailedEvent, TimerRemovalReason,
@@ -38,17 +38,6 @@ async fn rejects_zero_concurrency_and_pending_trigger_limits() {
   root.fiber().dispose().await.unwrap();
 }
 
-struct ActiveGuard {
-  active: Arc<AtomicUsize>,
-  dropped_tx: mpsc::UnboundedSender<()>,
-}
-impl Drop for ActiveGuard {
-  fn drop(&mut self) {
-    self.active.fetch_sub(1, Ordering::SeqCst);
-    let _ = self.dropped_tx.send(());
-  }
-}
-
 #[tokio::test(start_paused = true)]
 async fn stalled_1ms_allow_all_respects_custom_and_default_concurrency_caps() {
   let root = Context::new();
@@ -71,7 +60,7 @@ async fn stalled_1ms_allow_all_respects_custom_and_default_concurrency_caps() {
         let dtx = dropped_tx.clone();
         async move {
           let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-          let _guard = ActiveGuard { active: Arc::clone(&active), dropped_tx: dtx };
+          let _guard = ActiveGuard::with_signal(Arc::clone(&active), dtx);
           peak.fetch_max(cur, Ordering::SeqCst);
           let gate = Arc::new(Notify::new());
           let _ = tx.send(Arc::clone(&gate));
@@ -137,7 +126,7 @@ async fn stalled_1ms_allow_all_respects_custom_and_default_concurrency_caps() {
         let dtx = dropped_tx.clone();
         async move {
           let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-          let _guard = ActiveGuard { active: Arc::clone(&active), dropped_tx: dtx };
+          let _guard = ActiveGuard::with_signal(Arc::clone(&active), dtx);
           peak.fetch_max(cur, Ordering::SeqCst);
           let _ = stx.send(());
           release.notified().await;
@@ -273,7 +262,7 @@ async fn trigger_job_enforces_pending_trigger_cap_and_drains_on_slot_release() {
         let dtx = dropped_tx.clone();
         async move {
           active.fetch_add(1, Ordering::SeqCst);
-          let _guard = ActiveGuard { active, dropped_tx: dtx };
+          let _guard = ActiveGuard::with_signal(active, dtx);
           let _ = tx.send(());
           release.notified().await;
         }

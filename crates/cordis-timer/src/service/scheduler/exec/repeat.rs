@@ -6,7 +6,7 @@ use crate::service::handle::{
   ActiveCancelHandle, FLAG_CANCELLED, FLAG_EVICTED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobContext, JobState, NONE_TS, release_allow_all_counter, try_acquire_allow_all, wait_until,
 };
 use crate::service::scheduler::{
-  EvictedJob, JobBody, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, RepeatSpec, RepeatTaskFn, RunOutcome, Scheduler, Shard, ShardInner, check_cancelled_or_disposed, is_context_live,
+  DrainedStep, EvictedJob, JobBody, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, RepeatSpec, RepeatTaskFn, RunOutcome, Scheduler, Shard, ShardInner, check_cancelled_or_disposed, is_context_live,
 };
 use crate::service::types::{FailurePolicy, OverlapPolicy, TimerRemovalReason};
 use cordis_core::lock::lock;
@@ -226,14 +226,21 @@ pub(in crate::service::scheduler) struct FinishRepeatCtx {
   pub(in crate::service::scheduler) mode: FinishRepeatMode,
 }
 
+pub(in crate::service::scheduler) struct FinishRepeatOutcome {
+  pub(in crate::service::scheduler) driver_gen: Option<u64>,
+  pub(in crate::service::scheduler) should_notify: bool,
+  pub(in crate::service::scheduler) evicted: Option<EvictedJob>,
+  pub(in crate::service::scheduler) dropped_task: Option<RepeatTaskFn>,
+}
+
 pub(in crate::service::scheduler) fn finish_repeat_locked(
   sched: &Scheduler, shard: &Shard, inner: &mut ShardInner, state: &JobState, task_fn: Option<RepeatTaskFn>, ctx: &FinishRepeatCtx,
-) -> (Option<u64>, bool, Option<EvictedJob>, Option<RepeatTaskFn>) {
+) -> FinishRepeatOutcome {
   let dropped_task = task_fn.and_then(|tf| return_repeat_task_locked(inner, state.id, tf));
   ctx.mode.is_ok().then(|| sched.clear_running(state, shard));
   let Some((slot, job)) = inner.get_mut_by_id(state.id) else {
     ctx.mode.is_err().then(|| state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel));
-    return (None, false, None, dropped_task);
+    return FinishRepeatOutcome { driver_gen: None, should_notify: false, evicted: None, dropped_task };
   };
   let was_rescheduled = match (&mut job.body, ctx.mode) {
     (JobBody::Repeat(rb), Err(run_gen)) if rb.run_gen == run_gen => {
@@ -241,7 +248,7 @@ pub(in crate::service::scheduler) fn finish_repeat_locked(
       state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel);
       rb.resched_gen != ctx.resched_gen
     }
-    (_, Err(_)) => return (None, false, None, dropped_task),
+    (_, Err(_)) => return FinishRepeatOutcome { driver_gen: None, should_notify: false, evicted: None, dropped_task },
     (JobBody::Repeat(rb), Ok(_)) => rb.resched_gen != ctx.resched_gen,
     (JobBody::After(..), Ok(_)) => false,
   };
@@ -250,18 +257,20 @@ pub(in crate::service::scheduler) fn finish_repeat_locked(
     _ if draining || check_cancelled_or_disposed(&job.state, &job.ctx) => {
       draining.then(|| job.state.set_removal_reason(TimerRemovalReason::Drained));
       let mask = if !draining && job.state.is_cancelled() { FLAG_CANCELLED | FLAG_FINISHED } else { FLAG_FINISHED };
-      return (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, mask), dropped_task);
+      return FinishRepeatOutcome { driver_gen: None, should_notify: inner.idle_notify(), evicted: inner.terminal_evict_slot(slot, shard, mask), dropped_task };
     }
-    RepeatDisposition::Cancelled => return (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED), dropped_task),
-    RepeatDisposition::Stop => return (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), dropped_task),
+    RepeatDisposition::Cancelled => {
+      return FinishRepeatOutcome { driver_gen: None, should_notify: inner.idle_notify(), evicted: inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED), dropped_task };
+    }
+    RepeatDisposition::Stop => return FinishRepeatOutcome { driver_gen: None, should_notify: inner.idle_notify(), evicted: inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), dropped_task },
     _ if job.state.has_flag(FLAG_STOPPED) || should_stop_repeat(&job.state, shard, Some(ctx.now_ms), false) => {
-      return (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), dropped_task);
+      return FinishRepeatOutcome { driver_gen: None, should_notify: inner.idle_notify(), evicted: inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), dropped_task };
     }
     d => d,
   };
   let (has_pending_trigger, is_paused, on_heap) = (job.pending_triggers > 0, job.state.is_paused(), job.heap_index != NONE_SLOT);
   let times = (ctx.now, ctx.now_ms);
-  let (mut dg, mut notify, ev) = match (disp, ctx.mode) {
+  let (mut driver_gen, mut should_notify, evicted) = match (disp, ctx.mode) {
     (RepeatDisposition::Backoff(delay, _), _) => inner.apply_repeat_backoff_slot(shard, slot, times, delay, true),
     (_, Ok(_)) if is_paused => {
       if let Some(j) = inner.get_slot_mut(slot) {
@@ -281,18 +290,18 @@ pub(in crate::service::scheduler) fn finish_repeat_locked(
     (_, Err(_)) if !on_heap && !is_paused => (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, FLAG_FINISHED)),
     (_, Err(_)) => (None, false, None),
   };
-  if ctx.mode.is_ok() && ev.is_none() && has_pending_trigger {
+  if ctx.mode.is_ok() && evicted.is_none() && has_pending_trigger {
     inner.manual_triggers.push_back(state.id);
-    dg = dg.or_else(|| inner.ensure_driver_gen(shard));
-    notify = notify || (dg.is_none() && inner.take_notify_token());
+    driver_gen = driver_gen.or_else(|| inner.ensure_driver_gen(shard));
+    should_notify = should_notify || (driver_gen.is_none() && inner.take_notify_token());
   }
-  (dg, notify, ev, dropped_task)
+  FinishRepeatOutcome { driver_gen, should_notify, evicted, dropped_task }
 }
 
 fn finish_repeat_drained(sched: &Arc<Scheduler>, state: &JobState, ctx: &FinishRepeatCtx) {
   Arc::clone(sched.shard_for_id(state.id)).run_drained(Some(sched), |shard, inner| {
-    let (dg, notify, ev, _) = finish_repeat_locked(sched, shard, inner, state, None, ctx);
-    ((), ev, dg, notify)
+    let out = finish_repeat_locked(sched, shard, inner, state, None, ctx);
+    DrainedStep { result: (), evicted: out.evicted, driver_gen: out.driver_gen, should_notify: out.should_notify }
   });
 }
 
@@ -329,10 +338,10 @@ impl Drop for RepeatRunGuard {
             {
               rb.active_cancel = None;
               self.state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel);
-              return ((), inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED), None, inner.idle_notify());
+              return DrainedStep { result: (), evicted: inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED), driver_gen: None, should_notify: inner.idle_notify() };
             }
             self.state.has_flag(FLAG_EVICTED).then(|| self.state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel));
-            ((), None, None, false)
+            DrainedStep::new(())
           });
         }
         h.signal_finished();
@@ -344,8 +353,8 @@ impl Drop for RepeatRunGuard {
           let stopped_or_draining = self.state.flags.load(Ordering::SeqCst) & FLAG_STOPPED != 0 || shard.sync.draining.load(Ordering::SeqCst);
           if (prev >= self.state.max_concurrent_runs() || (prev == 1 && stopped_or_draining)) && !self.state.has_flag(FLAG_EVICTED) {
             shard.run_drained(Some(&self.sched), |shard, inner| {
-              let (dg, notify, ev) = post_allow_all_release_locked(shard, inner, &self.state, counter, prev);
-              ((), ev, dg, notify)
+              let (driver_gen, should_notify, evicted) = post_allow_all_release_locked(shard, inner, &self.state, counter, prev);
+              DrainedStep { result: (), evicted, driver_gen, should_notify }
             });
           }
         }
@@ -394,8 +403,8 @@ pub(in crate::service::scheduler) fn spawn_pending_repeat(sched: &Arc<Scheduler>
       guard.completed = true;
     } else if !matches!(disposition, RepeatDisposition::Cancelled | RepeatDisposition::Continue) || run.was_cron_backoff {
       Arc::clone(guard.sched.shard_for_id(guard.state.id)).run_drained(Some(&guard.sched), |shard, inner| {
-        let (dg, notify) = apply_allow_all_disposition_locked(shard, inner, &guard.state, (now, now_ms), run.was_cron_backoff, disposition);
-        ((), None, dg, notify)
+        let (driver_gen, should_notify) = apply_allow_all_disposition_locked(shard, inner, &guard.state, (now, now_ms), run.was_cron_backoff, disposition);
+        DrainedStep { result: (), evicted: None, driver_gen, should_notify }
       });
     }
     drop(guard);

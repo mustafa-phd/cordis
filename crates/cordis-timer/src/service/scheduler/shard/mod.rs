@@ -169,6 +169,20 @@ pub(in crate::service) struct Shard {
   pub(in crate::service) inner: Mutex<ShardInner>,
 }
 
+pub(in crate::service) struct DrainedStep<R> {
+  pub(in crate::service) result: R,
+  pub(in crate::service) evicted: Option<EvictedJob>,
+  pub(in crate::service) driver_gen: Option<u64>,
+  pub(in crate::service) should_notify: bool,
+}
+
+impl<R> DrainedStep<R> {
+  #[inline]
+  pub(in crate::service) const fn new(result: R) -> Self {
+    Self { result, evicted: None, driver_gen: None, should_notify: false }
+  }
+}
+
 impl Shard {
   #[inline]
   pub(super) fn sched(&self) -> Option<Arc<Scheduler>> {
@@ -221,10 +235,10 @@ impl Shard {
   pub(in crate::service) fn resume_job(self: &Arc<Self>, job_id: u64) -> bool {
     let Some((now, now_ms)) = self.now_and_ms_on_runtime() else { return false };
     let (resumed, empty) = self.run_drained(None, |shard, inner| {
-      let Some((dg, n, ev)) = inner.get_by_id(job_id).map(|(s, _)| s).and_then(|s| shard.resume_slot_locked(inner, s, now, now_ms)) else {
-        return ((false, false), None, None, false);
+      let Some((driver_gen, should_notify, evicted)) = inner.get_by_id(job_id).map(|(s, _)| s).and_then(|s| shard.resume_slot_locked(inner, s, now, now_ms)) else {
+        return DrainedStep::new((false, false));
       };
-      ((true, dg.is_none() && inner.live_count == 0 && inner.driver_gen.is_none()), ev, dg, n)
+      DrainedStep { result: (true, driver_gen.is_none() && inner.live_count == 0 && inner.driver_gen.is_none()), evicted, driver_gen, should_notify }
     });
     empty.then(|| self.sched().inspect(Scheduler::schedule_reclaim_if_idle));
     resumed
@@ -233,38 +247,44 @@ impl Shard {
     let (now, now_ms) = self.now_and_ms_on_runtime().ok_or(ScheduleError::UnsupportedReschedule)?;
     let (res, empty) = self.run_drained(sched_opt, |shard, inner| match inner.get_by_id(job_id).filter(|(_, j)| !require_active || j.state.is_active()) {
       Some((slot, _)) => match shard.reschedule_slot_locked(inner, slot, schedule, now, now_ms) {
-        Ok((dg, n, ev)) => ((Ok(true), dg.is_none() && inner.live_count == 0 && inner.driver_gen.is_none()), ev, dg, n),
-        Err(e) => ((Err(e), false), None, None, false),
+        Ok((driver_gen, should_notify, evicted)) => DrainedStep { result: (Ok(true), driver_gen.is_none() && inner.live_count == 0 && inner.driver_gen.is_none()), evicted, driver_gen, should_notify },
+        Err(e) => DrainedStep::new((Err(e), false)),
       },
-      None => ((if require_active { Ok(false) } else { Err(ScheduleError::UnsupportedReschedule) }, false), None, None, false),
+      None => DrainedStep::new((if require_active { Ok(false) } else { Err(ScheduleError::UnsupportedReschedule) }, false)),
     });
     empty.then(|| sched_opt.cloned().or_else(|| self.sched()).inspect(Scheduler::schedule_reclaim_if_idle));
     res
   }
   pub(in crate::service) fn remove_job_fast(self: &Arc<Self>, job_id: u64, notify_driver: bool) {
     let empty = self.run_drained(None, |shard, inner| {
-      let (ev, was_top) = inner.get_by_id(job_id).map(|(s, _)| s).and_then(|s| inner.evict_slot(s, shard, true)).map_or((None, false), |(ev, top)| (Some(ev), top));
-      (inner.live_count == 0 && inner.driver_gen.is_none(), ev, None, notify_driver && (was_top || !inner.needs_driver()) && inner.take_notify_token())
+      let (evicted, was_top) = inner.get_by_id(job_id).map(|(s, _)| s).and_then(|s| inner.evict_slot(s, shard, true)).map_or((None, false), |(ev, top)| (Some(ev), top));
+      DrainedStep {
+        result: inner.live_count == 0 && inner.driver_gen.is_none(),
+        evicted,
+        driver_gen: None,
+        should_notify: notify_driver && (was_top || !inner.needs_driver()) && inner.take_notify_token(),
+      }
     });
     empty.then(|| self.sched().inspect(Scheduler::schedule_reclaim_if_idle));
   }
-  pub(in crate::service) fn run_drained<R>(self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, f: impl FnOnce(&Arc<Self>, &mut ShardInner) -> (R, Option<EvictedJob>, Option<u64>, bool)) -> R {
+  pub(in crate::service) fn run_drained<R>(self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, f: impl FnOnce(&Arc<Self>, &mut ShardInner) -> DrainedStep<R>) -> R {
     let pending_ids = self.take_pending_evictions();
-    let (res, single, multi, dg, notify) = {
+    let (step, multi, notify) = {
       let (mut inner, mut multi) = (lock(&self.inner), Vec::new());
       let drained_empty = !pending_ids.is_empty() && {
         inner.evict_ids(&pending_ids, self, &mut multi);
         !multi.is_empty() && !inner.needs_driver()
       };
-      let (res, ev, dg, notify) = f(self, &mut inner);
-      (res, ev, multi, dg, notify || (drained_empty && inner.take_notify_token()))
+      let step = f(self, &mut inner);
+      let notify = step.should_notify || (drained_empty && inner.take_notify_token());
+      (step, multi, notify)
     };
     drop_evicted(sched_opt.map(Arc::as_ref), Some(self), multi);
-    if let Some(ev) = single {
+    if let Some(ev) = step.evicted {
       drop_evicted(sched_opt.map(Arc::as_ref), Some(self), [ev]);
     }
-    self.maybe_wake(sched_opt, dg, notify);
-    res
+    self.maybe_wake(sched_opt, step.driver_gen, notify);
+    step.result
   }
   pub(in crate::service) fn pause_slot_locked(inner: &mut ShardInner, slot: usize, now: Instant) -> (bool, bool) {
     let Some(Slot::Occupied(job)) = inner.slots.get_mut(slot) else { return (false, false) };

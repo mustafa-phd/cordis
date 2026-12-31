@@ -1,21 +1,11 @@
-use crate::common::{recv_msg as recv_signal, spawn_child_ctx, wait_notified};
+use crate::common::{recv_msg as recv_signal, spawn_child_ctx, wait_for_alive_tasks, wait_notified};
 use cordis_core::Context;
 use cordis_timer::{CronSchedule, DrainOutcome, JobOptions, OverlapPolicy, TimerHandle, TimerSchedule, TimerService};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::runtime::{Handle, RuntimeMetrics};
+use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc};
-
-async fn wait_for_alive_tasks(metrics: &RuntimeMetrics, expected: usize, what: &str) {
-  tokio::time::timeout(Duration::from_secs(5), async {
-    while metrics.num_alive_tasks() != expected {
-      tokio::task::yield_now().await;
-    }
-  })
-  .await
-  .unwrap_or_else(|_| panic!("timed out waiting for {what}: expected {expected} alive tasks, got {}", metrics.num_alive_tasks()));
-}
 
 #[tokio::test(start_paused = true)]
 async fn parked_repeating_and_cron_timers_spawn_zero_per_job_tasks() {

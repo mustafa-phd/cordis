@@ -442,7 +442,7 @@ fn dst_posix_tz_parsing_validation_and_postcard_roundtrip() {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use super::*;
-  use crate::common::{DropFlag, clock_now_ms, ms, recv_msg as recv_tick, spawn_child_ctx, wait_notified, yield_until};
+  use crate::common::{ActiveGuard, DropFlag, DropSignal, clock_now_ms, ms, recv_msg as recv_tick, spawn_child_ctx, wait_for_alive_tasks, wait_notified, yield_until};
   use cordis_core::{Context, CoreError, EffectOutput, ErrorEvent, Service as _};
   use cordis_timer::{DrainOutcome, FailurePolicy, JobContext, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1231,16 +1231,6 @@ mod native {
     h_cron.cancel();
     root.fiber().dispose().await.unwrap();
     assert_eq!(timer.active_count(), 0);
-  }
-
-  async fn wait_for_alive_tasks(metrics: &tokio::runtime::RuntimeMetrics, expected: usize, context: &str) {
-    tokio::time::timeout(secs(5), async {
-      while metrics.num_alive_tasks() != expected {
-        tokio::task::yield_now().await;
-      }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {context}: expected {expected} alive tasks, got {}", metrics.num_alive_tasks()));
   }
 
   #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2852,14 +2842,6 @@ mod native {
 
   #[tokio::test(start_paused = true)]
   async fn running_oneshot_cancellation_by_handle_name_and_fiber_preserves_exact_state() {
-    struct DropSignal(Option<oneshot::Sender<()>>);
-    impl Drop for DropSignal {
-      fn drop(&mut self) {
-        if let Some(tx) = self.0.take() {
-          let _ = tx.send(());
-        }
-      }
-    }
     let (root, timer) = (Context::new(), TimerService);
     let (started_tx, started_rx) = oneshot::channel();
     let (dropped_tx, dropped_rx) = oneshot::channel();
@@ -2869,7 +2851,7 @@ mod native {
         let started = started_slot.lock().unwrap().take();
         let dropped = dropped_slot.lock().unwrap().take();
         async move {
-          let _guard = DropSignal(dropped);
+          let _guard = DropSignal::oneshot(dropped);
           if let Some(tx) = started {
             let _ = tx.send(());
           }
@@ -2896,7 +2878,7 @@ mod native {
         let started = started_slot.lock().unwrap().take();
         let dropped = dropped_slot.lock().unwrap().take();
         async move {
-          let _guard = DropSignal(dropped);
+          let _guard = DropSignal::oneshot(dropped);
           if let Some(tx) = started {
             let _ = tx.send(());
           }
@@ -2915,7 +2897,7 @@ mod native {
     let (started_tx, started_rx) = oneshot::channel();
     let (dropped_tx, dropped_rx) = oneshot::channel();
     let h3 = timer.after_in(&child_ctx, ms(5), async move {
-      let _guard = DropSignal(Some(dropped_tx));
+      let _guard = DropSignal::oneshot(Some(dropped_tx));
       let _ = started_tx.send(());
       std::future::pending::<()>().await;
     });
@@ -3874,12 +3856,6 @@ mod native {
 
     // 4. AllowAll: overlapping ticks and manual triggers execute concurrently.
     {
-      struct ActiveGuard(Arc<AtomicUsize>);
-      impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-          self.0.fetch_sub(1, Ordering::SeqCst);
-        }
-      }
       let gate = Arc::new(Notify::new());
       let active_now = Arc::new(AtomicUsize::new(0));
       let peak_active = Arc::new(AtomicUsize::new(0));
@@ -3891,7 +3867,7 @@ mod native {
           async move {
             s.fetch_add(1, Ordering::SeqCst);
             let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
-            let _guard = ActiveGuard(a);
+            let _guard = ActiveGuard::new(a);
             p.fetch_max(cur, Ordering::SeqCst);
             g.notified().await;
           }

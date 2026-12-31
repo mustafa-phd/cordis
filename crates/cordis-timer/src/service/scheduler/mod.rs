@@ -4,14 +4,14 @@ mod shard;
 mod task;
 
 pub(super) use exec::{RepeatFireTimes, schedule_after_job, schedule_repeat_job};
-pub(super) use shard::{JobRecord, Shard, ShardInner, ShardSync, Slot};
+pub(super) use shard::{DrainedStep, JobRecord, Shard, ShardInner, ShardSync, Slot};
 pub(super) use task::{AfterTask, CtxTask, IntoRunOutcome, JobBody, RepeatBody, RepeatSpec, RepeatTask, RepeatTaskFn, RunOutcome, ZeroArgTask, validate_options};
 
 use super::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobExtra, JobState, TimerHandle, VirtualClock, wait_until};
 use super::types::{DrainOutcome, OverlapPolicy, ScheduleError, TimerRemovalReason, emit_removed};
 use crate::CronSchedule;
 use cordis_core::lock::lock;
-use cordis_core::{AbortSubscription, Context, FastMap, FiberState};
+use cordis_core::{AbortSubscription, CachePadded, Context, FastMap, FiberState};
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -55,17 +55,6 @@ const SEQ_SHIFT: u32 = 29;
 const PENDING_EVICT_WAKE_THRESHOLD: usize = 256;
 const SHARD_SLOTS_SHRINK_THRESHOLD: usize = 64;
 const RECLAIM_GRACE: Duration = Duration::from_millis(500);
-#[repr(align(64))]
-#[derive(Default)]
-pub(super) struct CachePadded<T>(pub(super) T);
-
-impl<T> std::ops::Deref for CachePadded<T> {
-  type Target = T;
-  #[inline]
-  fn deref(&self) -> &T {
-    &self.0
-  }
-}
 
 static NEXT_SHARD_IDX: AtomicUsize = AtomicUsize::new(0);
 static NEXT_JOB_SEQ: CachePadded<AtomicU64> = CachePadded(AtomicU64::new(1));
@@ -533,6 +522,14 @@ pub(super) fn standby_current() -> bool {
   }
 }
 
+#[derive(Default)]
+pub(super) struct GroupMutation {
+  pub(super) changed: bool,
+  pub(super) driver_gen: Option<u64>,
+  pub(super) should_notify: bool,
+  pub(super) evicted: Option<EvictedJob>,
+}
+
 pub(super) struct Scheduler {
   pub(super) runtime: RuntimeHandle,
   pub(super) runtime_id: RuntimeId,
@@ -606,8 +603,8 @@ impl Scheduler {
     let Some(id) = self.id_by_name(name) else { return false };
     let shard = self.shard_for_id(id);
     let changed = shard.run_drained(Some(self), |shard, inner| {
-      let (changed, ev, was_top) = inner.cancel_slot(id, shard);
-      (changed, ev, None, changed && (was_top || !inner.needs_driver()) && inner.take_notify_token())
+      let (changed, evicted, was_top) = inner.cancel_slot(id, shard);
+      DrainedStep { result: changed, evicted, driver_gen: None, should_notify: changed && (was_top || !inner.needs_driver()) && inner.take_notify_token() }
     });
     (shard.sync.live_count.load(Ordering::Acquire) == 0).then(|| self.schedule_reclaim_if_idle());
     changed
@@ -624,7 +621,7 @@ impl Scheduler {
           inner.evict_list_batch(shard, list.head, LIST_FIBER, true, false, &mut evicted);
           drop_metas[1] = Some(list.meta);
         }
-        ((), None, None, !evicted.is_empty() && inner.driver_gen.is_some() && inner.take_notify_token())
+        DrainedStep { result: (), evicted: None, driver_gen: None, should_notify: !evicted.is_empty() && inner.driver_gen.is_some() && inner.take_notify_token() }
       });
       evicted.iter().for_each(|(r, _)| r.state.set_removal_reason(TimerRemovalReason::FiberDisposed));
       drop_evicted(Some(self), None, evicted);
@@ -637,11 +634,11 @@ impl Scheduler {
     let (mut total, mut all_evicted) = (0usize, Vec::new());
     self.for_each_group_shard(|_, shard| {
       total += shard.run_drained(Some(self), |shard, inner| {
-        let Some(list) = inner.by_group.remove(group) else { return (0usize, None, None, false) };
+        let Some(list) = inner.by_group.remove(group) else { return DrainedStep::new(0usize) };
         shard.sync.group_count.fetch_sub(1, Ordering::AcqRel);
         let start = all_evicted.len();
         let uncount = inner.evict_list_batch(shard, list.head, LIST_GROUP, false, true, &mut all_evicted);
-        (uncount, None, None, all_evicted.len() > start && inner.driver_gen.is_some() && inner.take_notify_token())
+        DrainedStep { result: uncount, evicted: None, driver_gen: None, should_notify: all_evicted.len() > start && inner.driver_gen.is_some() && inner.take_notify_token() }
       });
     });
     all_evicted.iter().for_each(|(r, _)| r.state.set_removal_reason(TimerRemovalReason::Cancelled));
@@ -661,7 +658,7 @@ impl Scheduler {
     });
     total
   }
-  pub(super) fn mutate_group(self: &Arc<Self>, group: &str, mut f: impl FnMut(&Shard, &mut ShardInner, usize) -> (bool, Option<u64>, bool, Option<EvictedJob>)) -> usize {
+  pub(super) fn mutate_group(self: &Arc<Self>, group: &str, mut f: impl FnMut(&Shard, &mut ShardInner, usize) -> GroupMutation) -> usize {
     let (mut total, mut all_evicted) = (0usize, Vec::new());
     self.for_each_group_shard(|_, shard| {
       let (count, spawn_driver, should_notify) = {
@@ -669,9 +666,9 @@ impl Scheduler {
         let (mut count, mut spawn_driver, mut should_notify, mut cur) = (0usize, None, false, inner.by_group.get(group).map_or(NONE_SLOT, |list| list.head));
         while let Some(Slot::Occupied(j)) = (cur != NONE_SLOT).then(|| inner.slots.get(cur as usize)).flatten() {
           let slot = std::mem::replace(&mut cur, j.list_links[LIST_GROUP].next) as usize;
-          let (changed, dg, notify, ev) = f(shard, &mut inner, slot);
-          (count, spawn_driver, should_notify) = (count + usize::from(changed), spawn_driver.or(dg), should_notify || notify);
-          all_evicted.extend(ev);
+          let GroupMutation { changed, driver_gen, should_notify: notify, evicted } = f(shard, &mut inner, slot);
+          (count, spawn_driver, should_notify) = (count + usize::from(changed), spawn_driver.or(driver_gen), should_notify || notify);
+          all_evicted.extend(evicted);
         }
         (count, spawn_driver, should_notify)
       };
@@ -746,7 +743,7 @@ impl Scheduler {
             let _ = inner.heap_remove_slot(slot);
           }
         }
-        ((), None, None, inner.driver_gen.is_some() && inner.take_notify_token())
+        DrainedStep { result: (), evicted: None, driver_gen: None, should_notify: inner.driver_gen.is_some() && inner.take_notify_token() }
       });
     }
     drop_evicted(Some(self), None, all_evicted);
