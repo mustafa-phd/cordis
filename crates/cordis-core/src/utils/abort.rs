@@ -1,4 +1,4 @@
-use super::{CoreError, DropGuard, FastMap, lock::lock};
+use super::{CoreError, DropGuard, FastMap, FastSet, lock::lock};
 use crate::fiber::Disposable;
 use futures_util::future::{BoxFuture, Either, ready};
 use std::{
@@ -188,12 +188,12 @@ impl AbortSignal {
     Self { inner }
   }
   pub fn any(signals: impl IntoIterator<Item = Self>) -> Self {
-    let mut unique: Vec<Self> = Vec::new();
+    let (mut unique, mut seen) = (Vec::new(), FastSet::<usize>::default());
     for sig in signals {
       if sig.is_aborted() {
         return sig;
       }
-      if !unique.iter().any(|u| u.ptr_eq(&sig)) {
+      if seen.insert(Arc::as_ptr(&sig.inner) as usize) {
         unique.push(sig);
       }
     }
@@ -268,7 +268,9 @@ impl AbortSignal {
         return (map.insert(id, listener), AbortSubscription { inner: Some(Arc::downgrade(&self.inner)), id }).1;
       }
     }
-    (listener(&self.reason().unwrap_or_else(|| "aborted".to_owned())), AbortSubscription { inner: None, id: 0 }).1
+    let r = self.reason().unwrap_or_else(|| "aborted".to_owned());
+    _ = std::panic::catch_unwind(AssertUnwindSafe(move || listener(&r)));
+    AbortSubscription { inner: None, id: 0 }
   }
   pub(crate) fn trigger(&self, reason: Option<String>) {
     let mut resolved = None;

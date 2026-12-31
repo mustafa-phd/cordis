@@ -9,14 +9,14 @@ use crate::{
   inspect::ServiceDecoratorInfo,
   reflect::RealmId,
   utils::{
-    AnyArc, CoreError, RealmMap, catch_sync, hash_str_const,
+    AnyArc, CoreError, catch_sync, hash_str_const,
     lock::{lock, read},
   },
 };
 use std::{
   any::{Any, type_name},
   sync::{
-    Arc, LazyLock,
+    Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
   },
 };
@@ -54,15 +54,13 @@ impl RealmBucket for DecoratorBucket {
   }
 }
 
-static EMPTY_DECORATOR_MAP: LazyLock<Arc<RealmMap<Arc<DecoratorBucket>>>> = LazyLock::new(|| Arc::new(RealmMap::default()));
-
 pub(super) struct DecoratorRegistry {
   inner: RealmBucketRegistry<DecoratorBucket>,
   next_version: AtomicU64,
 }
 impl Default for DecoratorRegistry {
   fn default() -> Self {
-    Self { inner: RealmBucketRegistry::new(Arc::clone(&EMPTY_DECORATOR_MAP)), next_version: AtomicU64::new(1) }
+    Self { inner: RealmBucketRegistry::default(), next_version: AtomicU64::new(1) }
   }
 }
 impl DecoratorRegistry {

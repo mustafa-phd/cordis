@@ -7,7 +7,7 @@ use crate::{
   context::Context,
   events::AsyncNext,
   reflect::{Inject, RealmId, empty_inject},
-  service::{ServiceBinding, ServiceRegistryInner},
+  service::{ScopeStore, ServiceBinding, ServiceRegistryInner},
   utils::{
     AbortSignal, AnyArc, CoreError, DropGuard, EffectLabel, RealmMap,
     chain::Key,
@@ -115,12 +115,46 @@ impl Fiber {
     }
     if err { Err(CoreError::Disposed) } else { Ok(()) }
   }
-  #[inline]
-  pub(super) fn attach_running_disposable(&self, ctx: &Context, disposer: InternalDisposer, label: EffectLabel, stale: bool) -> Result<Disposable, CoreError> {
+  pub(crate) fn attach_scope_store(&self, store: Arc<ScopeStore>) -> Result<Disposable, CoreError> {
     self.ensure_derived_root_attached()?;
     let mut d = write(&self.inner.data);
-    self.ensure_running_gen_locked(&d, ctx.generation(), stale)?;
-    Ok(self.push_internal_disposable(&mut d, disposer, Some(label)))
+    if !d.is_running() {
+      return Err(CoreError::Disposed);
+    }
+    Ok(self.push_internal_disposable(&mut d, InternalDisposer::ScopeStore(store), Some(EffectLabel::Borrowed("scope"))))
+  }
+  #[inline]
+  pub(super) fn attach_running_disposable(&self, ctx: &Context, disposer: InternalDisposer, label: EffectLabel, stale: bool) -> Result<Disposable, CoreError> {
+    if let Some(store) = ctx.inner.scoped_instances.as_ref() {
+      if store.is_disposed() {
+        return Err(CoreError::Disposed);
+      }
+      if ctx.inner.scope_owned_disposables {
+        let d = read(&self.inner.data);
+        self.ensure_running_gen_locked(&d, ctx.generation(), stale)?;
+        drop(d);
+        let is_async = !matches!(disposer, InternalDisposer::User(DisposerFn::Sync(_)) | InternalDisposer::EventHook { .. });
+        let disp = Disposable { entry: EffectEntry::mk(is_async, Vec::new(), Some(disposer), Some(label), None, None) };
+        if let Err(err) = store.attach_disposable(disp.clone(), true) {
+          self.cleanup_detached_entry(&disp.entry);
+          return Err(err);
+        }
+        return Ok(disp);
+      }
+    }
+    self.ensure_derived_root_attached()?;
+    let disp = {
+      let mut d = write(&self.inner.data);
+      self.ensure_running_gen_locked(&d, ctx.generation(), stale)?;
+      self.push_internal_disposable(&mut d, disposer, Some(label))
+    };
+    if let Some(store) = ctx.inner.scoped_instances.as_ref()
+      && let Err(err) = store.attach_disposable(disp.clone(), false)
+    {
+      self.cleanup_detached_entry(&disp.entry);
+      return Err(err);
+    }
+    Ok(disp)
   }
   pub(super) fn set_state_locked(&self, d: &mut FiberData, st: FiberState) -> bool {
     let ch = matches!(d.state, FiberState::Active | FiberState::Updating) != matches!(st, FiberState::Active | FiberState::Updating);
@@ -443,7 +477,34 @@ impl Fiber {
       FiberState::Updating => FiberSnapshot::Updating,
     }
   }
+  fn cleanup_detached_entry(&self, entry: &Arc<EffectEntry>) {
+    if !entry.is_sync_disposable(None) {
+      let (f, entry) = (self.clone(), Arc::clone(entry));
+      self.inner.root.runtime.spawn(Box::pin(async move {
+        if let Some(p) = entry.take_if_undisposed(true) {
+          let _done = entry.done_guard();
+          f.report_if_err(EffectEntry::run_async_parts(entry.id, p, true, None).await);
+        }
+      }));
+    } else {
+      self.report_if_err(entry.dispose_sync_inner(true, &mut SyncMode::Strict));
+    }
+  }
   pub(super) fn effect_with_entry<F: FnOnce() -> Result<Arc<EffectEntry>, CoreError>>(&self, ctx: &Context, setup: F) -> Result<Disposable, CoreError> {
+    if let Some(store) = ctx.inner.scoped_instances.as_ref() {
+      if store.is_disposed() {
+        return Err(CoreError::Disposed);
+      }
+      if ctx.inner.scope_owned_disposables {
+        self.assert_running_generation(ctx.generation())?;
+        let disp = Disposable { entry: setup()? };
+        if let Err(err) = store.attach_disposable(disp.clone(), true) {
+          self.cleanup_detached_entry(&disp.entry);
+          return Err(err);
+        }
+        return Ok(disp);
+      }
+    }
     self.ensure_derived_root_attached()?;
     self.assert_running_generation(ctx.generation())?;
     let entry = setup()?;
@@ -452,20 +513,17 @@ impl Fiber {
       (!self.attach_disposable_locked(&mut d, ctx.generation(), &entry)).then_some(d.generation)
     };
     if let Some(cur) = stale_gen {
-      if !entry.is_sync_disposable(None) {
-        let f = self.clone();
-        self.inner.root.runtime.spawn(Box::pin(async move {
-          if let Some(p) = entry.take_if_undisposed(true) {
-            let _done = entry.done_guard();
-            f.report_if_err(EffectEntry::run_async_parts(entry.id, p, true, None).await);
-          }
-        }));
-      } else {
-        self.report_if_err(entry.dispose_sync_inner(true, &mut SyncMode::Strict));
-      }
+      self.cleanup_detached_entry(&entry);
       return Err(CoreError::StaleContext { expected: cur, actual: ctx.generation() });
     }
-    Ok(Disposable { entry })
+    let disp = Disposable { entry };
+    if let Some(store) = ctx.inner.scoped_instances.as_ref()
+      && let Err(err) = store.attach_disposable(disp.clone(), false)
+    {
+      self.cleanup_detached_entry(&disp.entry);
+      return Err(err);
+    }
+    Ok(disp)
   }
   pub fn dispose(&self) -> impl Future<Output = Result<(), CoreError>> + Send + 'static {
     let f = self.clone();

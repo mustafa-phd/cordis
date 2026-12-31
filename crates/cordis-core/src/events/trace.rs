@@ -181,7 +181,7 @@ impl EventBus {
   }
   pub(super) fn listener_priority(&self, name: &str, handle: &Disposable) -> Option<i32> {
     handle.with_event_hook(|bus, h| {
-      (bus.id == self.id && h.is_alive())
+      (std::ptr::eq(bus, self) && h.is_alive())
         .then(|| match &h.slot {
           HookSlot::Exact(_, en, prio) => (*en == name).then_some(*prio),
           HookSlot::Wildcard(wk, prio) => Self::parse_wild_name(name).map_or_else(|| wk.matches_event(name), |q| **wk == q).then_some(*prio),

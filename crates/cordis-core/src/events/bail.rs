@@ -150,13 +150,10 @@ impl Context {
     };
     let bus = &self.inner.root.events;
     let nh = const { hash_str_const(E::NAME) };
-    let shard_idx = EventBus::shard_idx(nh);
-    let shard = &bus.shards[shard_idx];
+    let shard = bus.shard_hashed(nh);
     if !TRACED
-      && let Ok(opt) = EVENT_TLS.with(|tls| {
-        bus.try_fast_snap_tls::<E, _>(tls, shard_idx, nh, None, |snap| {
-          Ok(Self::run_fast_bail_sync::<E, R>(shard, snap, &self.inner.scope, payload).unwrap_or_else(|| self.run_bail_sync_entries::<false, E, R>(&snap.entries, payload).0))
-        })
+      && let Ok(opt) = bus.try_fast_snap::<E, _>(shard, nh, None, |snap| {
+        Ok(Self::run_fast_bail_sync::<E, R>(shard, snap, &self.inner.scope, payload).unwrap_or_else(|| self.run_bail_sync_entries::<false, E, R>(&snap.entries, payload).0))
       })
     {
       return (opt.unwrap_or(Ok(None)), None);
@@ -203,7 +200,7 @@ impl Context {
   pub(super) fn bail_async_fast<'a, E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static>(
     &'a self, payload: Arc<E::Payload>,
   ) -> impl Future<Output = Result<Option<R>, CoreError>> + 'a {
-    EventBus::drive_fast_fut::<E, _, _, _, _>(
+    EventBus::drive_fast_fut::<false, E, _, _, _, _>(
       self,
       payload,
       None,

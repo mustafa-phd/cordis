@@ -190,6 +190,29 @@ impl EventBus {
     }
     Err(())
   }
+  #[inline(always)]
+  fn wild_snap_clean_fast(&self, ver: u64, snap: &HookSnap, wild_sync_only: Option<bool>) -> bool {
+    match wild_sync_only {
+      Some(sync_only) => {
+        let wild_bit = if sync_only { WILD_ACTIVE_BIT } else { ALL_WILD_BITS };
+        (ver & wild_bit) == 0 || snap.cold.clean_ep[usize::from(!sync_only)].load(Ordering::Acquire) == self.wildcards.epoch_for(sync_only)
+      }
+      None => true,
+    }
+  }
+  #[inline(always)]
+  pub(super) fn try_fast_snap<E: EventKey, R>(&self, shard: &EventShard, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>) -> Result<Option<R>, ()> {
+    let fs_guard = shard.fast_snap.load();
+    if let Some(fs) = fs_guard.as_ref().and_then(|s| s.lookup(name_hash, E::NAME)) {
+      let ver = shard.version.load(Ordering::Acquire);
+      if (ver & TRACE_ACTIVE_BIT) == 0 && self.wild_snap_clean_fast(ver, &fs.snap, wild_sync_only) {
+        return on_hit(&fs.snap).map(Some);
+      }
+      return Err(());
+    }
+    drop(fs_guard);
+    self.try_fast_snap_miss(shard, E::NAME, wild_sync_only, on_hit)
+  }
   #[cold]
   #[inline(never)]
   fn try_fast_snap_tls_miss<E: EventKey, R>(

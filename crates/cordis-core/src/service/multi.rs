@@ -8,12 +8,12 @@ use crate::{
   context::Context,
   fiber::{Disposable, Fiber},
   reflect::RealmId,
-  utils::{AnyArc, CoreError, RealmMap},
+  utils::{AnyArc, CoreError},
 };
 use std::{
   any::Any,
   sync::{
-    Arc, LazyLock, OnceLock,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
   },
 };
@@ -74,15 +74,9 @@ impl MultiBucket {
   }
 }
 
-static EMPTY_MULTI_MAP: LazyLock<Arc<RealmMap<Arc<MultiBucket>>>> = LazyLock::new(|| Arc::new(RealmMap::default()));
-
+#[derive(Default)]
 pub(super) struct MultiRegistry {
   inner: RealmBucketRegistry<MultiBucket>,
-}
-impl Default for MultiRegistry {
-  fn default() -> Self {
-    Self { inner: RealmBucketRegistry::new(Arc::clone(&EMPTY_MULTI_MAP)) }
-  }
 }
 impl MultiRegistry {
   fn insert(&self, name: Arc<str>, realm: RealmId, entry: MultiEntry) {

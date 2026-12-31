@@ -263,9 +263,16 @@ impl ServiceRegistryInner {
     }
   }
   #[inline(always)]
-  fn check_combined_slot<S: Service>(&self, ctx: &Context, sl: &SvcTlsSlot, name_hash: u64, tid: TypeId, ctx_ptr: usize) -> Option<Scoped<S>> {
+  fn check_fast_slot<S: Service>(&self, ctx: &Context, sl: &SvcTlsSlot, name_hash: u64, tid: TypeId, iso_id: u64, ctx_ptr: usize) -> Option<Scoped<S>> {
     let sf = sl.shard_and_flags.get();
-    if (sf & SVC_TLS_COMBINED) != 0 && sl.ctx_ptr.get() == ctx_ptr && sl.tid.get() == tid && sl.adm_fiber_id.get() != u64::MAX {
+    if (sf & SVC_TLS_FAST_WEAK) != 0 && sl.ctx_ptr.get() == ctx_ptr && sl.tid.get() == tid && sl.adm_fiber_id.get() != u64::MAX {
+      let is_combined = (sf & SVC_TLS_COMBINED) != 0;
+      if !is_combined {
+        let fid_ok = if ctx.inner.is_root_fiber { sl.adm_fiber_id.get() == 0 } else { sl.adm_fiber_id.get() == ctx.fiber().id() };
+        if !fid_ok || sl.iso_id.get() != iso_id || sl.reg_id.get() != self.id {
+          return None;
+        }
+      }
       let si = (sf as usize) & (SVC_SHARDS - 1);
       let ok = if (sf & SVC_TLS_SKIP_ADM) != 0 {
         ((sf >> 31) == 0 || ctx.fiber().is_active_or_unloading()) && self.by_type[si].ver.load(Ordering::Acquire) == sl.shard_ver.get()
@@ -273,33 +280,39 @@ impl ServiceRegistryInner {
         let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
         sl.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && Self::check_tls_adm(sl, sf, ctx.fiber()) && self.by_type[si].ver.load(Ordering::Acquire) == sl.shard_ver.get()
       };
-      if ok && let Some(Ok(comb)) = Self::upgrade_slot_weak(sl).map(Arc::downcast::<PaddedLease<CombinedLease<S>>>) {
-        return Some(Scoped::from_combined(comb));
+      if ok {
+        if is_combined {
+          if let Some(Ok(comb)) = Self::upgrade_slot_weak(sl).map(Arc::downcast::<PaddedLease<CombinedLease<S>>>) {
+            return Some(Scoped::from_combined(comb));
+          }
+        } else if let Some(Ok(lease)) = Self::upgrade_slot_weak(sl).map(Arc::downcast::<PaddedLease<Arc<S>>>) {
+          return Some(Scoped::from_leased(lease, ctx.clone()));
+        }
       }
     }
     None
   }
   #[inline(never)]
-  fn check_combined_way1<S: Service>(&self, ctx: &Context, sl: &SvcTlsSlot, name_hash: u64, tid: TypeId, ctx_ptr: usize) -> Option<Scoped<S>> {
-    self.check_combined_slot::<S>(ctx, sl, name_hash, tid, ctx_ptr)
+  fn check_fast_way1<S: Service>(&self, ctx: &Context, sl: &SvcTlsSlot, name_hash: u64, tid: TypeId, iso_id: u64, ctx_ptr: usize) -> Option<Scoped<S>> {
+    self.check_fast_slot::<S>(ctx, sl, name_hash, tid, iso_id, ctx_ptr)
   }
   #[inline(always)]
   fn try_resolve_typed_fast<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
     let (name_hash, tid, iso_id, ctx_ptr) = (const { hash_str_const(S::NAME) }, TypeId::of::<S>(), ctx.inner.isolate_id, ctx.inner_ptr());
     let set_idx = svc_tls_set(self.id, name_hash, ctx_ptr);
     if !S::HAS_CHECK {
-      let combined = SVC_TLS_CACHE
+      let fast = SVC_TLS_CACHE
         .try_with(|c| {
           let ways = &c.sets[set_idx].ways;
-          if let Some(hit) = self.check_combined_slot::<S>(ctx, &ways[0], name_hash, tid, ctx_ptr) {
+          if let Some(hit) = self.check_fast_slot::<S>(ctx, &ways[0], name_hash, tid, iso_id, ctx_ptr) {
             return Some(hit);
           }
-          self.check_combined_way1::<S>(ctx, &ways[1], name_hash, tid, ctx_ptr)
+          self.check_fast_way1::<S>(ctx, &ways[1], name_hash, tid, iso_id, ctx_ptr)
         })
         .ok()
         .flatten();
-      if combined.is_some() {
-        return combined;
+      if fast.is_some() {
+        return fast;
       }
     }
     self.try_resolve_typed_non_combined::<S>(ctx, name_hash, tid, iso_id, ctx_ptr, set_idx)
