@@ -1207,3 +1207,94 @@ fn wasi_cloud_logging_log_fmt_and_wasi_log_macro_no_std_compat() {
   wasi_log!(critical, "ctx", "critical={code}");
   wasi_log!(logging::Level::Critical, "ctx", "expr-critical={}", code,);
 }
+
+#[test]
+fn wasi_cloud_blobstore_streaming_reader_writer_and_io_traits() {
+  use cordis_package_sdk::wasi_cloud::blobstore::{BlobError, Container, IncomingValueStream, OutgoingValue, OutgoingValueWriter};
+  use core::fmt::Write as _;
+
+  // Native container/outgoing constructors remain unsupported outside wasm32 + wasi-cloud.
+  assert!(matches!(Container::create("bucket"), Err(BlobError::Store(ref m)) if m.contains("wasm32")));
+  assert!(matches!(OutgoingValue::new(), Err(BlobError::Store(ref m)) if m.contains("wasm32")));
+
+  // 1. IncomingValueStream: size, next_chunk clamping (0 -> 1, >65536 -> 65536), and EOF.
+  let mut empty = IncomingValueStream::from_bytes(Vec::new());
+  assert_eq!(empty.size(), 0);
+  assert_eq!(empty.next_chunk(16).unwrap(), None);
+
+  let mut small = IncomingValueStream::from_bytes(b"hello-blob".to_vec());
+  assert_eq!(small.size(), 10);
+  assert!(format!("{small:?}").contains("IncomingValueStream"));
+  assert_eq!(small.next_chunk(0).unwrap(), Some(b"h".to_vec()));
+  assert_eq!(small.next_chunk(4).unwrap(), Some(b"ello".to_vec()));
+  assert_eq!(small.next_chunk(16).unwrap(), Some(b"-blob".to_vec()));
+  assert_eq!(small.next_chunk(16).unwrap(), None);
+  assert_eq!(small.next_chunk(16).unwrap(), None);
+  assert_eq!(small.size(), 10);
+
+  let large_payload: Vec<u8> = (0..70_000usize).map(|i| (i % 251) as u8).collect();
+  let mut large = IncomingValueStream::from_bytes(large_payload.clone());
+  assert_eq!(large.size(), 70_000);
+  let first = large.next_chunk(100_000).unwrap().expect("first clamped chunk");
+  assert_eq!(first.len(), 65_536);
+  let second = large.next_chunk(100_000).unwrap().expect("second chunk");
+  assert_eq!(second.len(), 4_464);
+  assert_eq!(large.next_chunk(16).unwrap(), None);
+  let mut reassembled = first;
+  reassembled.extend_from_slice(&second);
+  assert_eq!(reassembled, large_payload);
+
+  // 2. OutgoingValueWriter: write_chunk (empty, small, >4096), flush, core::fmt::Write, finish.
+  let (mut writer, sink) = OutgoingValueWriter::in_memory();
+  assert!(format!("{writer:?}").contains("OutgoingValueWriter"));
+  writer.write_chunk(&[]).unwrap();
+  writer.write_chunk(b"head:").unwrap();
+  write!(writer, "fmt={}:", 42).unwrap();
+  let multi_chunk = vec![b'z'; 9_000];
+  writer.write_chunk(&multi_chunk).unwrap();
+  writer.flush().unwrap();
+  writer.finish().unwrap();
+  let mut expected = b"head:fmt=42:".to_vec();
+  expected.extend_from_slice(&multi_chunk);
+  assert_eq!(*sink.borrow(), expected);
+
+  // 3. Closed writer returns BlobError::Stream on write_chunk, flush, fmt::Write, and finish.
+  let mut closed = OutgoingValueWriter::closed();
+  assert!(matches!(closed.write_chunk(b"data"), Err(BlobError::Stream(_))));
+  assert!(matches!(closed.write_chunk(&[]), Err(BlobError::Stream(_))));
+  assert!(matches!(closed.flush(), Err(BlobError::Stream(_))));
+  assert!(write!(closed, "fail").is_err());
+  #[cfg(feature = "std")]
+  {
+    use std::io::Write as _;
+    assert_eq!(closed.write(&[]).unwrap(), 0);
+    assert!(closed.write(b"x").is_err());
+    assert!(closed.flush().is_err());
+  }
+  assert!(matches!(closed.finish(), Err(BlobError::Stream(_))));
+
+  // 4. std::io::Read, std::io::Write, and std::io::copy round-trip across >64 KiB boundary.
+  #[cfg(feature = "std")]
+  {
+    use std::io::{Read as _, Write as _};
+
+    let mut reader = IncomingValueStream::from_bytes(b"streaming-io".to_vec());
+    assert_eq!(reader.read(&mut []).unwrap(), 0);
+    let mut prefix = [0u8; 9];
+    assert_eq!(reader.read(&mut prefix).unwrap(), 9);
+    assert_eq!(&prefix, b"streaming");
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, b"-io");
+    assert_eq!(reader.read(&mut prefix).unwrap(), 0);
+
+    let mut src = IncomingValueStream::from_bytes(large_payload.clone());
+    let (mut dst, copied_sink) = OutgoingValueWriter::in_memory();
+    assert_eq!(dst.write(&[]).unwrap(), 0);
+    let copied = std::io::copy(&mut src, &mut dst).unwrap();
+    assert_eq!(copied, large_payload.len() as u64);
+    dst.flush().unwrap();
+    dst.finish().unwrap();
+    assert_eq!(*copied_sink.borrow(), large_payload);
+  }
+}
