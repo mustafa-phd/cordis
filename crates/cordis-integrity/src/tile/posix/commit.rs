@@ -163,7 +163,7 @@ impl PosixTileStore {
       let rel = match wal_rel_cache.as_deref() {
         Some(r) => r,
         None => {
-          computed = pdir.map(wal_rel_for_pdir).unwrap_or_else(|| key.wal_rel_best_effort(self));
+          computed = pdir.map_or_else(|| key.wal_rel_best_effort(self), wal_rel_for_pdir);
           &computed
         }
       };
