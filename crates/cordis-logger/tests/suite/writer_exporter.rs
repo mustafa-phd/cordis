@@ -6,7 +6,7 @@ use std::sync::{
 
 #[cfg(feature = "json")]
 use cordis_logger::TimestampFormat;
-use cordis_logger::{BackpressureMode, Exporter, ExporterConfig, LogValue, LoggerLevel, LoggerService, Message, OutputFormat, WriterExporter};
+use cordis_logger::{BackpressureMode, ConsoleExporter, Exporter, ExporterConfig, JsonFormatOptions, LogValue, LoggerLevel, LoggerService, Message, OutputFormat, WriterExporter};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::common::{GatedWriter, WriteGate};
@@ -183,4 +183,49 @@ fn writer_exporter_lossy_backpressure_and_concurrent_writes() {
   assert_eq!(mt_exp.dropped_count(), 0);
   assert_eq!(mt_buf.text().lines().count(), threads * per_thread);
   mt_exp.shutdown();
+}
+
+#[test]
+fn exporter_try_with_config_and_with_config_validate_json_options() {
+  let invalid_schemas = [JsonFormatOptions::CORDIS.with_level_key("type"), JsonFormatOptions::CORDIS.with_args_key("trace_id")];
+
+  for schema in invalid_schemas {
+    let expected_err = schema.validate().unwrap_err();
+    let bad_json_cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(schema);
+    assert_eq!(bad_json_cfg.validate(), Err(expected_err));
+
+    assert_eq!(WriterExporter::try_with_config(SharedBuf::default(), bad_json_cfg.clone()).err(), Some(expected_err));
+    assert_eq!(ConsoleExporter::try_with_config(bad_json_cfg.clone()).err(), Some(expected_err));
+
+    // with_config fails fast on invalid JSON key configuration.
+    let writer_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _ = WriterExporter::with_config(SharedBuf::default(), bad_json_cfg.clone());
+    }));
+    assert!(writer_panic.is_err(), "WriterExporter::with_config must fail fast on invalid JSON options");
+
+    let console_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _ = ConsoleExporter::with_config(bad_json_cfg);
+    }));
+    assert!(console_panic.is_err(), "ConsoleExporter::with_config must fail fast on invalid JSON options");
+
+    // Non-JSON formats must ignore invalid JsonFormatOptions.
+    for format in [OutputFormat::Pretty, OutputFormat::Postcard] {
+      let non_json_cfg = ExporterConfig::new().with_format(format).with_json_options(schema);
+      assert_eq!(non_json_cfg.validate(), Ok(()));
+      let w_exp = WriterExporter::try_with_config(SharedBuf::default(), non_json_cfg.clone()).expect("non-JSON WriterExporter must succeed");
+      w_exp.shutdown();
+      let c_exp = ConsoleExporter::try_with_config(non_json_cfg).expect("non-JSON ConsoleExporter must succeed");
+      c_exp.shutdown();
+    }
+  }
+
+  // Valid JSON presets construct cleanly via try_with_config.
+  for preset in [JsonFormatOptions::CORDIS, JsonFormatOptions::GCP] {
+    let ok_cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(preset);
+    assert_eq!(ok_cfg.validate(), Ok(()));
+    let w_exp = WriterExporter::try_with_config(SharedBuf::default(), ok_cfg.clone()).expect("valid JSON WriterExporter must succeed");
+    w_exp.shutdown();
+    let c_exp = ConsoleExporter::try_with_config(ok_cfg).expect("valid JSON ConsoleExporter must succeed");
+    c_exp.shutdown();
+  }
 }
