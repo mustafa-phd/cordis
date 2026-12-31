@@ -19,7 +19,7 @@ fn ser_blake3_hex_vec<S: serde::Serializer>(hashes: &[Blake3Hash], s: S) -> Resu
   seq.end()
 }
 
-fn now_unix_secs() -> Result<u64, String> {
+pub(crate) fn now_unix_secs() -> Result<u64, String> {
   SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "system clock precedes UNIX epoch".to_owned()).map(|d| d.as_secs())
 }
 

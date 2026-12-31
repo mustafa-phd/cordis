@@ -16,7 +16,6 @@ use cordis_package_wasm::{
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const SECRET_KEY_V2_AAD_DOMAIN: &[u8] = b"cordis:cli:secret-key:v2";
 const ARGON2_DEFAULT_MEM_KIB: u32 = 19_456;
@@ -793,7 +792,7 @@ pub fn run_verify_ledger_at(ledger_path: &Path, sig_path: Option<&Path>, trust_k
   ensure(!trust_keys.is_empty(), || "missing required `--trust-key <path>` to verify ledger checkpoint".to_owned())?;
   let sp = sig_path.map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), Path::to_path_buf);
   let cp = LedgerCheckpoint::from_postcard(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read checkpoint: {e}"))?).map_err(|e| format!("invalid checkpoint: {e}"))?;
-  let (store, now) = (load_trust_store_from_paths(trust_keys, None)?, SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "system clock precedes UNIX epoch".to_owned())?.as_secs());
+  let (store, now) = (load_trust_store_from_paths(trust_keys, None)?, crate::trust::now_unix_secs()?);
   ledger.verify_checkpoint(&cp, &cordis_integrity::VerifyPolicy::with_trust_store(&store).at(now)).map_err(|e| match e {
     cordis_integrity::IntegrityError::UntrustedKey(id) => format!("checkpoint signed by untrusted key {id}"),
     other => format!("verify checkpoint failed: {other}"),
