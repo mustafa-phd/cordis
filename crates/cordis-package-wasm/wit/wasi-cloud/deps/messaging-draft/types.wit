@@ -1,0 +1,54 @@
+package wasi:messaging@0.2.0-draft;
+
+interface types {
+    /// A topic is a string that represents a channel or subject for messages.
+    type topic = string;
+    /// Message metadata represented as ordered key-value string pairs.
+    type metadata = list<tuple<string, string>>;
+
+    /// A client connection to a messaging broker.
+    resource client {
+        /// Connects to a messaging broker by logical name.
+        connect: static func(name: string) -> result<client, error>;
+        /// Disconnects the client from the messaging broker.
+        disconnect: func() -> result<_, error>;
+    }
+
+    /// A message exchanged over a messaging broker.
+    resource message {
+        /// Creates a new message with the given payload bytes.
+        constructor(data: list<u8>);
+        /// Returns the topic on which this message was received, if any.
+        topic: func() -> option<topic>;
+        /// Returns the content-type of the message, if set.
+        content-type: func() -> option<string>;
+        /// Sets the content-type of the message.
+        set-content-type: func(content-type: string);
+        /// Returns the metadata key-value pairs of the message, if any.
+        metadata: func() -> option<metadata>;
+        /// Replaces the metadata key-value pairs of the message.
+        set-metadata: func(meta: metadata);
+        /// Appends a metadata key-value pair to the message.
+        add-metadata: func(key: string, value: string);
+        /// Removes all metadata entries matching the given key.
+        remove-metadata: func(key: string);
+        /// Returns the payload bytes of the message.
+        data: func() -> list<u8>;
+        /// Replaces the payload bytes of the message.
+        set-data: func(data: list<u8>);
+    }
+
+    /// Errors returned by messaging operations.
+    variant error {
+        /// The operation timed out.
+        timeout,
+        /// A broker connection error occurred.
+        connection(string),
+        /// Access to the requested topic or broker was denied.
+        permission-denied(string),
+        /// Invalid topic, payload, or argument was supplied.
+        invalid-data(string),
+        /// Any other broker or host runtime error.
+        other(string),
+    }
+}

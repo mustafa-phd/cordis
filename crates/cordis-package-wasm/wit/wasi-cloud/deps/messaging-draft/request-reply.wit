@@ -1,0 +1,24 @@
+package wasi:messaging@0.2.0-draft;
+
+interface request-reply {
+    use types.{client, error, message, topic};
+
+    /// Options controlling a request-reply invocation.
+    record request-options {
+        /// Maximum number of replies expected before returning.
+        expected-replies: option<u32>,
+        /// Maximum time in milliseconds to wait for replies.
+        timeout-ms: option<u32>,
+    }
+
+    /// Sends a request message to a topic and awaits zero or more replies.
+    request: func(
+        c: borrow<client>,
+        topic: topic,
+        message: message,
+        options: option<request-options>
+    ) -> result<list<message>, error>;
+
+    /// Sends a reply message in response to an incoming request message.
+    reply: func(reply-to: message, message: message) -> result<_, error>;
+}

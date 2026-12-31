@@ -32,10 +32,13 @@ wasmtime::component::bindgen!({
     "wasi:blobstore/types@0.2.0-draft.outgoing-value": super::wasi_cloud_blob::WasiBlobOutgoingValue,
     "wasi:blobstore/container@0.2.0-draft.container": super::wasi_cloud_blob::WasiBlobContainer,
     "wasi:blobstore/container@0.2.0-draft.stream-object-names": super::wasi_cloud_blob::WasiBlobObjectNameStream,
+    "wasi:messaging/types@0.2.0-draft.client": super::wasi_cloud_messaging::WasiMessagingClient,
+    "wasi:messaging/types@0.2.0-draft.message": super::wasi_cloud_messaging::WasiMessagingMessage,
   },
   imports: { default: async | trappable },
 });
 pub(super) use self::wasi::blobstore as blobstore_wit;
+pub(super) use self::wasi::messaging as messaging_wit;
 // Required to be `pub` by `wasmtime::component::bindgen!` `with:` re-exports.
 #[allow(unreachable_pub)]
 pub struct WasiKvBucket {
@@ -1071,5 +1074,6 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     })?;
   }
   super::wasi_cloud_blob::add_to_linker(linker)?;
+  super::wasi_cloud_messaging::add_to_linker(linker)?;
   Ok(())
 }

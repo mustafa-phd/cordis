@@ -1,0 +1,8 @@
+package wasi:messaging@0.2.0-draft;
+
+interface producer {
+    use types.{client, error, message, topic};
+
+    /// Publishes a message to the specified topic using the given client.
+    send: func(c: borrow<client>, topic: topic, message: message) -> result<_, error>;
+}

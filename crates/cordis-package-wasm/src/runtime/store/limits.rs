@@ -197,7 +197,7 @@ impl HostHeapReservation {
     let bytes = std::mem::take(&mut self.bytes);
     self.budget.release_raw(bytes);
   }
-  #[cfg(feature = "wasi-http")]
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   pub(in crate::runtime) fn shrink(&mut self, sub: usize) {
     let actual = sub.min(self.bytes);
     if actual > 0 {
@@ -216,7 +216,7 @@ impl HostHeapReservation {
     }
     ok
   }
-  #[cfg(feature = "wasi-http")]
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   pub(in crate::runtime) fn try_resize(&mut self, next: usize) -> bool {
     if next > self.bytes {
       self.try_grow(next - self.bytes)
