@@ -4359,3 +4359,220 @@ async fn inject_provide_full_disjointness_enforced_for_optional_on_mount_replace
   iso_ok.dispose().await?;
   Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn declarative_provide_contention_races_concurrent_dispose_no_leak() -> Result<(), CoreError> {
+  let slots = ["race.a", "race.b", "race.c"];
+  for round in 0..8usize {
+    let root_handle = cordis_core::RootHandle::new();
+    let root = (*root_handle).clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (e1, r1) = (Arc::clone(&entered), Arc::clone(&release));
+
+    let primary = root.use_component(
+      Component::new_async(move |ctx| {
+        let (e, r) = (Arc::clone(&e1), Arc::clone(&r1));
+        async move {
+          ctx.provide_named("race.a", Arc::new(format!("p-a-{round}")))?;
+          e.notify_one();
+          r.notified().await;
+          ctx.provide_named("race.b", Arc::new(format!("p-b-{round}")))?;
+          ctx.provide_named("race.c", Arc::new(format!("p-c-{round}")))?;
+          Ok(EffectOutput::None)
+        }
+      })
+      .with_provide(slots),
+    )?;
+    entered.notified().await;
+
+    let barrier = Arc::new(Barrier::new(3));
+    let rt = tokio::runtime::Handle::current();
+
+    let (ctx1, b1) = (root.clone(), Arc::clone(&barrier));
+    let t1 = std::thread::spawn(move || {
+      let comp = Component::new(move |ctx| {
+        ctx.provide_named("race.a", Arc::new(format!("c1-a-{round}")))?;
+        ctx.provide_named("race.b", Arc::new(format!("c1-b-{round}")))?;
+        ctx.provide_named("race.c", Arc::new(format!("c1-c-{round}")))?;
+        Ok(EffectOutput::None)
+      })
+      .with_provide(["race.a", "race.b", "race.c"]);
+      b1.wait();
+      ctx1.use_component(comp)
+    });
+
+    let (ctx2, b2) = (root.clone(), Arc::clone(&barrier));
+    let t2 = std::thread::spawn(move || {
+      let comp = Component::new(move |ctx| {
+        ctx.provide_named("race.c", Arc::new(format!("c2-c-{round}")))?;
+        ctx.provide_named("race.b", Arc::new(format!("c2-b-{round}")))?;
+        ctx.provide_named("race.a", Arc::new(format!("c2-a-{round}")))?;
+        Ok(EffectOutput::None)
+      })
+      .with_provide(["race.c", "race.b", "race.a"]);
+      b2.wait();
+      ctx2.use_component(comp)
+    });
+
+    let (p_disp, rel, b3, rt3) = (primary.clone(), Arc::clone(&release), Arc::clone(&barrier), rt.clone());
+    let t3 = std::thread::spawn(move || {
+      b3.wait();
+      rel.notify_one();
+      rt3.block_on(p_disp.dispose())
+    });
+
+    let c1 = t1.join().unwrap()?;
+    let c2 = t2.join().unwrap()?;
+    t3.join().unwrap()?;
+    root.flush().await;
+
+    // Verify atomic slot ownership: if all 3 slots are active, one single provider owns all 3.
+    let live_owners: Vec<u64> = root_handle.services().into_iter().filter(|s| slots.contains(&s.name.as_str())).map(|s| s.provider_fiber_id).collect();
+    if !live_owners.is_empty() {
+      assert_eq!(live_owners.len(), 3, "round {round}: partial slot ownership detected: {live_owners:?}");
+      assert!(live_owners.iter().all(|&id| id == live_owners[0]), "round {round}: split slot ownership: {live_owners:?}");
+    }
+
+    // Race disposal of both contenders concurrently.
+    let disp_barrier = Arc::new(Barrier::new(2));
+    let (dc1, db1, rt_d1) = (c1.clone(), Arc::clone(&disp_barrier), rt.clone());
+    let (dc2, db2, rt_d2) = (c2.clone(), Arc::clone(&disp_barrier), rt);
+    let dt1 = std::thread::spawn(move || {
+      db1.wait();
+      rt_d1.block_on(dc1.dispose())
+    });
+    let dt2 = std::thread::spawn(move || {
+      db2.wait();
+      rt_d2.block_on(dc2.dispose())
+    });
+    dt1.join().unwrap()?;
+    dt2.join().unwrap()?;
+    root.flush().await;
+
+    // Assert zero leaked reservations and empty contender lists after teardown.
+    for svc in root_handle.services() {
+      assert!(!slots.contains(&svc.name.as_str()), "round {round}: leaked service slot {}", svc.name);
+      assert!(svc.contenders.is_empty(), "round {round}: leaked contenders on {}: {:?}", svc.name, svc.contenders);
+    }
+    for slot in slots {
+      let probe = root.provide_named(slot, Arc::new(round))?;
+      probe.dispose().await?;
+    }
+  }
+  Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn declarative_provide_contention_races_concurrent_restart_and_update_no_leak() -> Result<(), CoreError> {
+  let slots = ["ru.a", "ru.b", "ru.c"];
+  for round in 0..8usize {
+    let root_handle = cordis_core::RootHandle::new();
+    let root = (*root_handle).clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let e1 = Arc::clone(&entered);
+
+    let primary = root.use_component(
+      Component::new_async(move |ctx| {
+        let e = Arc::clone(&e1);
+        async move {
+          ctx.provide_named("ru.a", Arc::new(format!("p-a-{round}")))?;
+          e.notify_one();
+          ctx.provide_named("ru.b", Arc::new(format!("p-b-{round}")))?;
+          ctx.provide_named("ru.c", Arc::new(format!("p-c-{round}")))?;
+          Ok(EffectOutput::None)
+        }
+      })
+      .with_provide(slots),
+    )?;
+    entered.notified().await;
+    primary.await_active().await?;
+
+    let rt = tokio::runtime::Handle::current();
+    let barrier = Arc::new(Barrier::new(4));
+
+    let (ctx1, b1) = (root.clone(), Arc::clone(&barrier));
+    let t1 = std::thread::spawn(move || {
+      let comp = Component::new(move |ctx| {
+        ctx.provide_named("ru.a", Arc::new(format!("c1-a-{round}")))?;
+        ctx.provide_named("ru.b", Arc::new(format!("c1-b-{round}")))?;
+        ctx.provide_named("ru.c", Arc::new(format!("c1-c-{round}")))?;
+        Ok(EffectOutput::None)
+      })
+      .with_provide(["ru.a", "ru.b", "ru.c"]);
+      b1.wait();
+      ctx1.use_component(comp)
+    });
+
+    let (ctx2, b2) = (root.clone(), Arc::clone(&barrier));
+    let t2 = std::thread::spawn(move || {
+      let comp = Component::new(move |ctx| {
+        ctx.provide_named("ru.c", Arc::new(format!("c2-c-{round}")))?;
+        ctx.provide_named("ru.b", Arc::new(format!("c2-b-{round}")))?;
+        ctx.provide_named("ru.a", Arc::new(format!("c2-a-{round}")))?;
+        Ok(EffectOutput::None)
+      })
+      .with_provide(["ru.c", "ru.b", "ru.a"]);
+      b2.wait();
+      ctx2.use_component(comp)
+    });
+
+    let (p_rst, b3) = (primary.clone(), Arc::clone(&barrier));
+    let t3 = std::thread::spawn(move || {
+      b3.wait();
+      p_rst.restart()
+    });
+
+    let (p_upd, b4, rt4) = (primary.clone(), Arc::clone(&barrier), rt.clone());
+    let t4 = std::thread::spawn(move || {
+      b4.wait();
+      rt4.block_on(p_upd.update(Arc::new(round + 100)))
+    });
+
+    let c1 = t1.join().unwrap()?;
+    let c2 = t2.join().unwrap()?;
+    let _ = t3.join().unwrap();
+    let _ = t4.join().unwrap();
+    root.flush().await;
+
+    // Verify atomic ownership: all 3 slots belong to the same provider fiber.
+    let live_owners: Vec<u64> = root_handle.services().into_iter().filter(|s| slots.contains(&s.name.as_str())).map(|s| s.provider_fiber_id).collect();
+    assert_eq!(live_owners.len(), 3, "round {round}: expected all 3 slots active, got {live_owners:?}");
+    assert!(live_owners.iter().all(|&id| id == live_owners[0]), "round {round}: split slot ownership: {live_owners:?}");
+
+    // Phase 2: race primary.dispose() against contender restart() and update().
+    let barrier2 = Arc::new(Barrier::new(3));
+    let (pd, b2_1, rt_p) = (primary.clone(), Arc::clone(&barrier2), rt.clone());
+    let (c1_r, b2_2) = (c1.clone(), Arc::clone(&barrier2));
+    let (c2_u, b2_3, rt_u) = (c2.clone(), Arc::clone(&barrier2), rt);
+    let p_disp = std::thread::spawn(move || {
+      b2_1.wait();
+      rt_p.block_on(pd.dispose())
+    });
+    let c1_rst = std::thread::spawn(move || {
+      b2_2.wait();
+      c1_r.restart()
+    });
+    let c2_upd = std::thread::spawn(move || {
+      b2_3.wait();
+      rt_u.block_on(c2_u.update(Arc::new(round + 200)))
+    });
+    p_disp.join().unwrap()?;
+    let _ = c1_rst.join().unwrap();
+    let _ = c2_upd.join().unwrap();
+
+    c1.dispose().await?;
+    c2.dispose().await?;
+    root.flush().await;
+
+    for svc in root_handle.services() {
+      assert!(!slots.contains(&svc.name.as_str()), "round {round}: leaked service slot {}", svc.name);
+      assert!(svc.contenders.is_empty(), "round {round}: leaked contenders on {}: {:?}", svc.name, svc.contenders);
+    }
+    for slot in slots {
+      let probe = root.provide_named(slot, Arc::new(round))?;
+      probe.dispose().await?;
+    }
+  }
+  Ok(())
+}
