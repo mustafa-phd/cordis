@@ -163,15 +163,34 @@ fn build_wasi_http_streaming_post_wasm(authority: &str, path: &str, post_body: &
   );
   compile_wasi_http_component("streaming-post", WasiHttpWatSpec { pages: 2, bump_start: 8192, outgoing_handler: true, data: &data, imports: &imports, body: &body, ..Default::default() })
 }
+async fn read_request_line(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+  let mut line = Vec::with_capacity(64);
+  let mut tmp = [0u8; 256];
+  while let Ok(n) = sock.read(&mut tmp).await {
+    if n == 0 {
+      break;
+    }
+    line.extend_from_slice(&tmp[..n]);
+    if let Some(pos) = line.windows(2).position(|w| w == b"\r\n") {
+      line.truncate(pos);
+      break;
+    }
+    if line.len() >= 1024 {
+      break;
+    }
+  }
+  line
+}
 #[cfg(feature = "bridge-server")]
-fn build_wasi_http_cancel_safe_poll_wasm(authority: &str, path: &str) -> Vec<u8> {
-  let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "{path}")"#);
+fn build_wasi_http_cancel_safe_poll_wasm(authority: &str, slow_path: &str, release_path: &str) -> Vec<u8> {
+  let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "{slow_path}") (data (i32.const 1536) "{release_path}")"#);
   let mut imports = OUTBOUND_FORWARD_IMPORTS.to_vec();
   imports.extend(["clock-sub", "poll-list"]);
   let body = format!(
-    r#"(local $oreq i32) (local $fut i32) (local $hpoll i32) (local $tpoll i32) (local $iresp i32) (local $status i32) (local $ibody i32) (local $istream i32) (local $chunk_ptr i32) (local $chunk_len i32) (local $resp i32) (local $obody i32) (local $ostream i32) (local.set $oreq (call $out-req-new (call $fields-new))) (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0))) (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len}))) (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const {path_len}))) (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048)) (local.set $fut (i32.load (i32.const 2056))) (local.set $hpoll (call $fut-sub (local.get $fut))) (local.set $tpoll (call $clock-sub (i64.const 1))) (i32.store (i32.const 3000) (local.get $hpoll)) (i32.store (i32.const 3004) (local.get $tpoll)) (call $poll-list (i32.const 3000) (i32.const 2) (i32.const 2048)) (call $poll-drop (local.get $tpoll)) (local.set $oreq (call $out-req-new (call $fields-new))) (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0))) (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len}))) (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const {path_len}))) (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048)) (call $poll-block (local.get $hpoll)) (call $poll-drop (local.get $hpoll)) (call $fut-get (local.get $fut) (i32.const 2048)) (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 1)) (then (local.set $resp (call $resp-new (call $fields-new))) (drop (call $resp-set-status (local.get $resp) (i32.const 500))) (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)) (return))) {FORWARD_UPSTREAM_BODY_WAT}"#,
+    r#"(local $oreq i32) (local $fut i32) (local $hpoll i32) (local $tpoll i32) (local $iresp i32) (local $status i32) (local $ibody i32) (local $istream i32) (local $chunk_ptr i32) (local $chunk_len i32) (local $resp i32) (local $obody i32) (local $ostream i32) (local.set $oreq (call $out-req-new (call $fields-new))) (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0))) (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len}))) (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const {slow_len}))) (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048)) (local.set $fut (i32.load (i32.const 2056))) (local.set $hpoll (call $fut-sub (local.get $fut))) (local.set $tpoll (call $clock-sub (i64.const 1))) (i32.store (i32.const 3000) (local.get $hpoll)) (i32.store (i32.const 3004) (local.get $tpoll)) (call $poll-list (i32.const 3000) (i32.const 2) (i32.const 2048)) (call $poll-drop (local.get $tpoll)) (local.set $oreq (call $out-req-new (call $fields-new))) (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0))) (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len}))) (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1536) (i32.const {rel_len}))) (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048)) (call $poll-block (local.get $hpoll)) (call $poll-drop (local.get $hpoll)) (call $fut-get (local.get $fut) (i32.const 2048)) (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 1)) (then (local.set $resp (call $resp-new (call $fields-new))) (drop (call $resp-set-status (local.get $resp) (i32.const 500))) (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)) (return))) {FORWARD_UPSTREAM_BODY_WAT}"#,
     auth_len = authority.len(),
-    path_len = path.len()
+    slow_len = slow_path.len(),
+    rel_len = release_path.len(),
   );
   compile_wasi_http_component(
     "cancel-safe-poll",
@@ -401,24 +420,25 @@ async fn wasi_http_response_size_cap_streaming_wakeup_cancel_safe_poll_and_concu
   fiber_post.dispose().await.expect("dispose post");
   let cs_release = Arc::new(Notify::new());
   let cs_rel_s = Arc::clone(&cs_release);
-  let (cs_auth, cs_task) = spawn_tcp_server_concurrent(2, move |idx, mut sock| {
+  let (cs_auth, cs_task) = spawn_tcp_server_concurrent(2, move |_, mut sock| {
     let rel = Arc::clone(&cs_rel_s);
     async move {
-      let mut buf = [0u8; 512];
-      let _ = sock.read(&mut buf).await;
-      if idx == 0 {
+      let line = read_request_line(&mut sock).await;
+      if line.starts_with(b"GET /slow ") {
         tokio::time::timeout(Duration::from_secs(3), rel.notified()).await.expect("release cancel-safe upstream");
         let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\ncancel-safe").await;
-      } else {
+      } else if line.starts_with(b"GET /release ") {
         rel.notify_one();
         let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+      } else {
+        panic!("unexpected cancel-safe request line: {}", String::from_utf8_lossy(&line));
       }
     }
   })
   .await;
   let cs_loader = outbound_loader(WasmResourceLimits { wasi_allow_monotonic_clock: true, ..Default::default() }, [format!("http://{cs_auth}")])
     .with_wasi_policy(WasmWasiPolicy::bounded_logger().with_monotonic_clock(true));
-  let (fiber_cs, cs_handle) = mount_loaded(&ctx, &cs_loader, "cancel-safe", build_wasi_http_cancel_safe_poll_wasm(&cs_auth, "/slow")).await.expect("mount cs");
+  let (fiber_cs, cs_handle) = mount_loaded(&ctx, &cs_loader, "cancel-safe", build_wasi_http_cancel_safe_poll_wasm(&cs_auth, "/slow", "/release")).await.expect("mount cs");
   let cs_req = tokio::spawn(async move { cs_handle.handle_wasi_http_request(wasi_get_request("localhost", "/")).await });
   let cs_resp = tokio::time::timeout(Duration::from_secs(3), cs_req).await.expect("cancel-safe poll must not hang").expect("join").expect("cancel-safe response");
   assert_eq!((cs_resp.status, cs_resp.body.as_slice()), (200, b"cancel-safe".as_slice()));
@@ -2133,25 +2153,52 @@ async fn wasi_http_minimal_profile_enforces_host_heap_budget_string_caps_and_hos
 async fn wasi_http_sdk_concurrent_multi_response_poll_wait_any_wait_all_and_drop() {
   let (release_slow_any, release_slow_all) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
   let (slow_any_n, slow_all_n) = (Arc::clone(&release_slow_any), Arc::clone(&release_slow_all));
-  let (slow_auth, slow_task) = spawn_tcp_server(2, move |idx, mut sock| {
-    let n = if idx == 0 { Arc::clone(&slow_any_n) } else { Arc::clone(&slow_all_n) };
-    async move {
-      let mut buf = [0u8; 512];
-      let _ = sock.read(&mut buf).await;
-      n.notified().await;
-      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow").await;
+  let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind slow tcp server");
+  let slow_auth = slow_listener.local_addr().expect("slow local_addr").to_string();
+  let (slow_shutdown_tx, mut slow_shutdown_rx) = tokio::sync::watch::channel(false);
+  let slow_task = tokio::spawn(async move {
+    let mut conns = Vec::new();
+    let shut_template = slow_shutdown_rx.clone();
+    loop {
+      tokio::select! {
+        accepted = slow_listener.accept() => {
+          let Ok((mut sock, _)) = accepted else { break };
+          let (any_n, all_n, mut shut_rx) = (Arc::clone(&slow_any_n), Arc::clone(&slow_all_n), shut_template.clone());
+          conns.push(tokio::spawn(async move {
+            let line = read_request_line(&mut sock).await;
+            if line.starts_with(b"GET /s-any ") {
+              tokio::select! {
+                _ = any_n.notified() => {}
+                _ = shut_rx.wait_for(|&s| s) => return,
+              }
+            } else if line.starts_with(b"GET /s-all ") {
+              tokio::select! {
+                _ = all_n.notified() => {}
+                _ = shut_rx.wait_for(|&s| s) => return,
+              }
+            } else {
+              return;
+            }
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow").await;
+          }));
+        }
+        _ = slow_shutdown_rx.wait_for(|&s| s) => break,
+      }
     }
-  })
-  .await;
+    for conn in conns {
+      let _ = conn.await;
+    }
+  });
   let fast_notify = Arc::clone(&release_slow_all);
-  let (fast_auth, fast_task) = spawn_tcp_server(2, move |idx, mut sock| {
+  let (fast_auth, fast_task) = spawn_tcp_server(2, move |_, mut sock| {
     let n = Arc::clone(&fast_notify);
     async move {
-      let mut buf = [0u8; 512];
-      let _ = sock.read(&mut buf).await;
+      let line = read_request_line(&mut sock).await;
       let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfast").await;
-      if idx == 1 {
+      if line.starts_with(b"GET /f-all ") {
         n.notify_one();
+      } else {
+        assert!(line.starts_with(b"GET /f-any "), "unexpected fast request line: {}", String::from_utf8_lossy(&line));
       }
     }
   })
@@ -2177,7 +2224,7 @@ impl HttpHandler for MultiPollHandler {
       return Response::internal_error("empty wait_all failed");
     }
     if req.path() == "/wait-any" {
-      let (r_slow, r_fast) = (Request::get("/s").scheme(Scheme::Http).authority(slow), Request::get("/f").scheme(Scheme::Http).authority(fast));
+      let (r_slow, r_fast) = (Request::get("/s-any").scheme(Scheme::Http).authority(slow), Request::get("/f-any").scheme(Scheme::Http).authority(fast));
       let p0 = match start_request(&r_slow) { Ok(p) => p, Err(e) => return Response::internal_error(e.to_string()) };
       let p1 = match start_request(&r_fast) { Ok(p) => p, Err(e) => return Response::internal_error(e.to_string()) };
       let mut pending = vec![p0, p1];
@@ -2192,7 +2239,7 @@ impl HttpHandler for MultiPollHandler {
       drop(pending);
       Response::text(format!("first={idx}:{}", String::from_utf8_lossy(&body)))
     } else {
-      let (r_slow, r_fast) = (Request::get("/s").scheme(Scheme::Http).authority(slow), Request::get("/f").scheme(Scheme::Http).authority(fast));
+      let (r_slow, r_fast) = (Request::get("/s-all").scheme(Scheme::Http).authority(slow), Request::get("/f-all").scheme(Scheme::Http).authority(fast));
       let p0 = match start_request(&r_slow) { Ok(p) => p, Err(e) => return Response::internal_error(e.to_string()) };
       let p1 = match start_request(&r_fast) { Ok(p) => p, Err(e) => return Response::internal_error(e.to_string()) };
       let resps = wait_all(vec![p0, p1]);
@@ -2221,6 +2268,7 @@ cordis_package_sdk::export_http_handler!(MultiPollHandler);
   let resp_all = tokio::time::timeout(Duration::from_secs(5), handle.handle_wasi_http_request(req_all)).await.expect("wait_all timeout").expect("wait_all ok");
   assert_eq!((resp_all.status, resp_all.body.as_slice()), (200, b"slow:fast".as_slice()));
   fiber.dispose().await.expect("dispose multi-poll");
+  let _ = slow_shutdown_tx.send(true);
   slow_task.await.expect("slow server join");
   fast_task.await.expect("fast server join");
 }

@@ -72,7 +72,7 @@ impl RouteParams {
       ParamValues::Inline(_, _, len) => usize::from(*len),
       ParamValues::Heap(v) => v.len(),
     };
-    self.names.as_deref().map_or(0, |n| n.len()).min(vlen)
+    self.names.as_deref().map_or(0, <[Box<str>]>::len).min(vlen)
   }
   pub fn is_empty(&self) -> bool {
     self.len() == 0
@@ -277,7 +277,7 @@ impl<'a, 'p, H> MatchCtx<'a, 'p, '_, H> {
   #[cold]
   fn record_fb(&mut self, fb: &'a RouteEntry<H>) {
     let mut prefix = self.values.clone();
-    prefix.truncate(fb.param_names.as_deref().map_or(0, |n| n.len()));
+    prefix.truncate(fb.param_names.as_deref().map_or(0, <[Box<str>]>::len));
     self.fallback = Some(Box::new((fb, prefix)));
   }
 }

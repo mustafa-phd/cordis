@@ -276,42 +276,45 @@ impl WasmPluginHandle {
     F: AsyncFnOnce(&mut LivePluginInstance) -> Result<T, wasmtime::Error>,
     Post: FnOnce(&mut LivePluginInstance, T, &ReentrantSlot) -> Result<R, WasmHostError>,
   {
-    let timeout = self.host.factory.spec.limits.max_call_duration;
-    let CheckedOutInstance { mut live, permit, next_stack, mut deadline, mut dispose_rx } = if wasi_overrides.is_none() {
-      match self.try_checkout_fast(stage, &label)? {
-        Some(checked_out) => checked_out,
-        None => self.checkout_instance_slow(stage, &label, None).await?,
+    Box::pin(async move {
+      let timeout = self.host.factory.spec.limits.max_call_duration;
+      let CheckedOutInstance { mut live, permit, next_stack, mut deadline, mut dispose_rx } = if wasi_overrides.is_none() {
+        match self.try_checkout_fast(stage, &label)? {
+          Some(checked_out) => checked_out,
+          None => self.checkout_instance_slow(stage, &label, None).await?,
+        }
+      } else {
+        self.checkout_instance_slow(stage, &label, wasi_overrides).await?
+      };
+      let initial_fuel =
+        live.arm_invocation(live.limits.initial_fuel, hops).map_err(|err| contextualize_wasmtime_error(&self.plugin_name, stage, Some(label().as_ref()), &self.host.factory.spec.limits, err, None))?;
+      let started = self.host.factory.spec.observer.as_ref().map(|_| Instant::now());
+      let reentrant_slot = next_stack.reentrant_slot();
+      let call_outcome =
+        race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), ACTIVE_PLUGIN_STACK.scope(next_stack, f(&mut live))).await;
+      let result = match call_outcome {
+        None => return Err(self.state_err(stage, label().as_ref(), "disposed")),
+        Some(Ok(res)) => res,
+        Some(Err(dur)) => {
+          let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
+          Self::record_obs(&self.host, &live, started, initial_fuel, true);
+          return Err(self.timeout_err(stage, label().as_ref(), dur));
+        }
+      };
+      let fuel_res = reconcile_wasi_fuel(&mut live.store.as_context_mut());
+      match result.and_then(|val| fuel_res.map(|()| val)) {
+        Ok(val) => {
+          let out = post(&mut live, val, &reentrant_slot);
+          Self::checkin_and_dispose(&self.host, &self.plugin_name, live, permit, (hops, started, initial_fuel, timeout), &mut deadline, &mut dispose_rx).await;
+          out
+        }
+        Err(err) => {
+          Self::record_obs(&self.host, &live, started, initial_fuel, false);
+          Err(Self::map_wasmtime_call_err(&self.host, &self.plugin_name, stage, label().as_ref(), &mut live, err))
+        }
       }
-    } else {
-      self.checkout_instance_slow(stage, &label, wasi_overrides).await?
-    };
-    let initial_fuel =
-      live.arm_invocation(live.limits.initial_fuel, hops).map_err(|err| contextualize_wasmtime_error(&self.plugin_name, stage, Some(label().as_ref()), &self.host.factory.spec.limits, err, None))?;
-    let started = self.host.factory.spec.observer.as_ref().map(|_| Instant::now());
-    let reentrant_slot = next_stack.reentrant_slot();
-    let call_outcome =
-      race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), ACTIVE_PLUGIN_STACK.scope(next_stack, f(&mut live))).await;
-    let result = match call_outcome {
-      None => return Err(self.state_err(stage, label().as_ref(), "disposed")),
-      Some(Ok(res)) => res,
-      Some(Err(dur)) => {
-        let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
-        Self::record_obs(&self.host, &live, started, initial_fuel, true);
-        return Err(self.timeout_err(stage, label().as_ref(), dur));
-      }
-    };
-    let fuel_res = reconcile_wasi_fuel(&mut live.store.as_context_mut());
-    match result.and_then(|val| fuel_res.map(|()| val)) {
-      Ok(val) => {
-        let out = post(&mut live, val, &reentrant_slot);
-        Self::checkin_and_dispose(&self.host, &self.plugin_name, live, permit, (hops, started, initial_fuel, timeout), &mut deadline, &mut dispose_rx).await;
-        out
-      }
-      Err(err) => {
-        Self::record_obs(&self.host, &live, started, initial_fuel, false);
-        Err(Self::map_wasmtime_call_err(&self.host, &self.plugin_name, stage, label().as_ref(), &mut live, err))
-      }
-    }
+    })
+    .await
   }
   async fn run_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, f: F) -> Result<T, WasmHostError>
   where

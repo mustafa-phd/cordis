@@ -230,8 +230,11 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
     };
     let chained = {
       let _req_res = t.request_reservation.take();
-      tokio::time::timeout(t.timeouts.overall(), with_inherited_plugin_stack(t.inherited_stack, ACTIVE_HTTP_CHAIN_DEPTH.scope(next_depth, target_handle.handle_wasi_http_request_streaming(incoming))))
-        .await
+      Box::pin(tokio::time::timeout(
+        t.timeouts.overall(),
+        with_inherited_plugin_stack(t.inherited_stack, ACTIVE_HTTP_CHAIN_DEPTH.scope(next_depth, target_handle.handle_wasi_http_request_streaming(incoming))),
+      ))
+      .await
     };
     let resp = match chained {
       Ok(Ok(r)) => r,
@@ -501,7 +504,7 @@ impl WasmStoreState {
     };
     let join = tokio::spawn(async move {
       let _slot_guard = slot_guard;
-      let res = execute_outbound_request(task).await;
+      let res = Box::pin(execute_outbound_request(task)).await;
       if res.is_err() {
         let _ = lock(&task_permit).take();
       }

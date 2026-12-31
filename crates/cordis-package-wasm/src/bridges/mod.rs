@@ -59,9 +59,9 @@ pub use kv::{KvStore, kv_rpc_service};
 pub use ssr::{SlotRenderError, SsrBridge, ssr_rpc_service};
 #[cfg(feature = "bridge-timer")]
 use table::MAX_DURATION_MS;
-use table::{BridgeCleanupTarget, BridgeQuotaReservation, DeadlineBridgeTable, TaskAbortGuard, register_bridge_cleanup, remove_owned_entry};
 #[cfg(any(feature = "bridge-server", feature = "bridge-ssr", feature = "bridge-timer"))]
-use table::{OwnedBridgeEntry, OwnedBridgeTable};
+use table::OwnedBridgeTable;
+use table::{BridgeCleanupTarget, BridgeQuotaReservation, DeadlineBridgeTable, OwnedBridgeEntry, TaskAbortGuard, register_bridge_cleanup, remove_owned_entry};
 #[cfg(feature = "bridge-timer")]
 pub use timer::timer_rpc_service;
 #[inline]

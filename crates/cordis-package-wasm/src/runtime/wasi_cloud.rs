@@ -509,12 +509,12 @@ fn build_bounded_guest_span_record(state: &WasmStoreState, data: wasi::otel::tra
   let (max_attrs, max_events, max_str) = (state.max_span_attributes, state.max_span_events, state.max_span_string_bytes);
   let active = current_trace_context();
   let trace_id = if is_blank_or_zero_id(&data.span_context.trace_id) {
-    active.as_ref().map_or_else(|| trunc_str(&data.span_context.trace_id, max_str), |c| c.trace_id_hex())
+    active.as_ref().map_or_else(|| trunc_str(&data.span_context.trace_id, max_str), super::trace::WasmTraceContext::trace_id_hex)
   } else {
     trunc_str(&data.span_context.trace_id, max_str)
   };
   let span_id = trunc_str(&data.span_context.span_id, max_str);
-  let parent_span_id = if is_blank_or_zero_id(&data.parent_span_id) { active.as_ref().map(|c| c.span_id_hex()) } else { Some(trunc_str(&data.parent_span_id, max_str)) };
+  let parent_span_id = if is_blank_or_zero_id(&data.parent_span_id) { active.as_ref().map(super::trace::WasmTraceContext::span_id_hex) } else { Some(trunc_str(&data.parent_span_id, max_str)) };
   let start_ns = datetime_to_unix_nanos(data.start_time);
   let end_ns = datetime_to_unix_nanos(data.end_time);
   let duration_us = end_ns.saturating_sub(start_ns) / 1_000;
@@ -589,7 +589,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       if charge_host_call(&mut store, "wasi:otel/tracing@0.2.0-rc.2.on-end")?.is_err() {
         return Ok(());
       }
-      let has_hook = store.data().observer.as_ref().is_some_and(|o| o.has_span_hook());
+      let has_hook = store.data().observer.as_ref().is_some_and(super::handle::WasmPluginObserver::has_span_hook);
       if !has_hook {
         return Ok(());
       }
