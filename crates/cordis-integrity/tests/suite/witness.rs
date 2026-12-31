@@ -1021,3 +1021,113 @@ fn posix_witness_store_sigkill_mid_add_checkpoint_recovers_without_split_view() 
     min_known_size = next_size;
   }
 }
+
+#[test]
+fn witness_stores_reject_same_size_equivocation_and_non_empty_zero_root() {
+  fn assert_store_invariants<S: WitnessStateStore>(store: &S) {
+    let empty = WitnessOriginState::empty();
+    let bogus_zero = WitnessOriginState { tree_size: 0, merkle_root: blake3_hash(b"non-empty-zero-root") };
+    let state_5a = WitnessOriginState { tree_size: 5, merkle_root: blake3_hash(b"root-5a") };
+    let state_5b = WitnessOriginState { tree_size: 5, merkle_root: blake3_hash(b"root-5b") };
+    let state_4 = WitnessOriginState { tree_size: 4, merkle_root: blake3_hash(b"root-4") };
+
+    // 1. advance_origin
+    assert!(matches!(store.advance_origin(ORIGIN_A, empty, bogus_zero), Err(IntegrityError::DigestMismatch { .. })));
+    assert_eq!(store.load_origin(ORIGIN_A).unwrap(), None);
+
+    assert_eq!(store.advance_origin(ORIGIN_A, empty, empty).unwrap(), WitnessAdvanceOutcome::Advanced);
+    assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(empty));
+
+    assert!(matches!(store.advance_origin(ORIGIN_A, empty, bogus_zero), Err(IntegrityError::DigestMismatch { .. })));
+    assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(empty));
+
+    assert_eq!(store.advance_origin(ORIGIN_A, empty, state_5a).unwrap(), WitnessAdvanceOutcome::Advanced);
+    assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(state_5a));
+
+    assert!(matches!(store.advance_origin(ORIGIN_A, state_5a, state_5b), Err(IntegrityError::DigestMismatch { .. })));
+    assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(state_5a));
+
+    assert_eq!(store.advance_origin(ORIGIN_A, state_5a, state_5a).unwrap(), WitnessAdvanceOutcome::Advanced);
+    assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(state_5a));
+
+    assert_eq!(store.advance_origin(ORIGIN_A, state_5a, state_4), Err(IntegrityError::SequenceMismatch { index: 0, expected: 5, actual: 4 }));
+    assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(state_5a));
+
+    // 2. advance_origin_with_checkpoint
+    assert!(matches!(store.advance_origin_with_checkpoint(ORIGIN_B, empty, bogus_zero, "note-bad"), Err(IntegrityError::DigestMismatch { .. })));
+    assert_eq!(store.load_origin(ORIGIN_B).unwrap(), None);
+    assert_eq!(store.load_checkpoint(ORIGIN_B).unwrap(), None);
+
+    assert_eq!(store.advance_origin_with_checkpoint(ORIGIN_B, empty, empty, "note-0").unwrap(), WitnessAdvanceOutcome::Advanced);
+    assert_eq!(store.load_origin(ORIGIN_B).unwrap(), Some(empty));
+    assert_eq!(store.load_checkpoint(ORIGIN_B).unwrap().as_deref(), Some("note-0"));
+
+    assert_eq!(store.advance_origin_with_checkpoint(ORIGIN_B, empty, state_5a, "note-5a").unwrap(), WitnessAdvanceOutcome::Advanced);
+    assert_eq!(store.load_origin(ORIGIN_B).unwrap(), Some(state_5a));
+    assert_eq!(store.load_checkpoint(ORIGIN_B).unwrap().as_deref(), Some("note-5a"));
+
+    assert!(matches!(store.advance_origin_with_checkpoint(ORIGIN_B, state_5a, state_5b, "note-5b"), Err(IntegrityError::DigestMismatch { .. })));
+    assert_eq!(store.load_origin(ORIGIN_B).unwrap(), Some(state_5a));
+    assert_eq!(store.load_checkpoint(ORIGIN_B).unwrap().as_deref(), Some("note-5a"));
+
+    assert_eq!(store.advance_origin_with_checkpoint(ORIGIN_B, state_5a, state_5a, "note-5a-updated").unwrap(), WitnessAdvanceOutcome::Advanced);
+    assert_eq!(store.load_origin(ORIGIN_B).unwrap(), Some(state_5a));
+    assert_eq!(store.load_checkpoint(ORIGIN_B).unwrap().as_deref(), Some("note-5a-updated"));
+  }
+
+  let mem = MemoryWitnessStore::new();
+  assert_store_invariants(&mem);
+
+  let tmp = TempDir::new("cordis-witness-equivocation");
+  let posix = PosixWitnessStore::new(tmp.path()).unwrap();
+  assert_store_invariants(&posix);
+}
+
+#[test]
+fn witness_trust_store_recosign_replaces_stale_cosignature_timestamp() {
+  let witness_kp = kp(95);
+  let log_kp = kp(96);
+
+  let mut ts = TrustStore::new();
+  ts.insert_with_roles(log_kp.public_key().clone(), KeyRoles::CHECKPOINT).unwrap();
+  ts.insert_witness(witness_kp.public_key().clone(), WITNESS_NAME).unwrap();
+  let ts = Arc::new(ts);
+
+  let cfg = WitnessLogConfig::with_trust_store(ORIGIN_A, Arc::clone(&ts)).unwrap();
+  let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg], MemoryWitnessStore::new()).unwrap().with_deterministic_signing(true);
+
+  let mut ledger = IntegrityLedger::new();
+  append_entries(&mut ledger, 0..5, "truststore-recosign");
+
+  // 1. Initial cosign at t1.
+  let t1 = 1_700_005_000u64;
+  let (_, wire_t1) = build_request_wire(&ledger, 0, &log_kp, ORIGIN_A, ORIGIN_A);
+  let resp_t1 = witness.handle_add_checkpoint_at(&wire_t1, t1).unwrap();
+  assert_eq!(resp_t1.status_code(), 200);
+  let note_t1 = witness.get_checkpoint(ORIGIN_A).unwrap().expect("stored note at t1");
+  let pol_t1 = VerifyPolicy::with_trust_store(ts.as_ref()).with_origin(ORIGIN_A).at(t1).with_min_witnesses(1).with_max_witness_skew_secs(5);
+  let verified_t1 = LedgerCheckpoint::from_c2sp_note_verified(&note_t1, &pol_t1).unwrap();
+  assert_eq!(verified_t1.cosignatures().len(), 1);
+  assert_eq!(verified_t1.cosignatures()[0].timestamp, t1);
+
+  // 2. Re-submit the already-cosigned checkpoint note at t2 > t1 under WitnessLogKey::TrustStore.
+  let t2 = t1 + 100;
+  let wire_t2 = format!("old 5\n\n{note_t1}");
+  let resp_t2 = witness.handle_add_checkpoint_at(&wire_t2, t2).unwrap();
+  assert_eq!(resp_t2.status_code(), 200);
+  let AddCheckpointResponse::Cosigned { cosignature, .. } = resp_t2 else {
+    panic!("expected Cosigned response at t2");
+  };
+  assert_eq!(cosignature.timestamp, t2);
+
+  // Stored note must contain only the single fresh cosignature at t2 (no stale t1 shadowing).
+  let note_t2 = witness.get_checkpoint(ORIGIN_A).unwrap().expect("stored note at t2");
+  let raw_t2 = LedgerCheckpoint::from_c2sp_note(&note_t2).unwrap();
+  assert_eq!(raw_t2.cosignatures().len(), 1);
+  assert_eq!(raw_t2.cosignatures()[0].timestamp, t2);
+
+  let pol_t2 = VerifyPolicy::with_trust_store(ts.as_ref()).with_origin(ORIGIN_A).at(t2).with_min_witnesses(1).with_max_witness_skew_secs(5);
+  let verified_t2 = LedgerCheckpoint::from_c2sp_note_verified(&note_t2, &pol_t2).unwrap();
+  assert_eq!(verified_t2.cosignatures().len(), 1);
+  assert_eq!(verified_t2.cosignatures()[0].timestamp, t2);
+}

@@ -2,7 +2,7 @@
 
 use crate::checkpoint::{LedgerCheckpoint, VerifyPolicy, WitnessCosignature, decode_b64_hash, parse_canonical_u64, validate_c2sp_origin};
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, is_lowercase_hex};
-use crate::error::{IntegrityError, check_limit, ser_err};
+use crate::error::{IntegrityError, check_digest, check_limit, ser_err};
 use crate::fxhash::FxHashMap;
 use crate::hash::{BLAKE3_HASH_LEN, Blake3Hash, blake3_hash};
 use crate::merkle::{MAX_MERKLE_PROOF_LEN, MerkleConsistencyProof, merkle_empty_root, verify_consistency};
@@ -108,7 +108,14 @@ impl<S: WitnessStateStore + ?Sized> WitnessStateStore for Arc<S> {
   }
 }
 fn check_monotonic_advance(expected: WitnessOriginState, next: WitnessOriginState) -> Result<(), IntegrityError> {
-  (next.tree_size >= expected.tree_size).then_some(()).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: expected.tree_size, actual: next.tree_size })
+  (next.tree_size >= expected.tree_size).then_some(()).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: expected.tree_size, actual: next.tree_size })?;
+  if next.tree_size == 0 {
+    check_digest("witness origin empty merkle root", merkle_empty_root(), next.merkle_root)?;
+  }
+  if next.tree_size == expected.tree_size {
+    check_digest("witness origin merkle root", expected.merkle_root, next.merkle_root)?;
+  }
+  Ok(())
 }
 #[derive(Debug, Default)]
 pub struct MemoryWitnessStore {
@@ -449,6 +456,7 @@ impl<S: WitnessStateStore> TlogWitness<S> {
       Err(e) => return Ok(R::BadRequest { message: e.to_string() }),
     };
     let Some(log_cfg) = self.logs.get(&req.checkpoint.origin) else { return Ok(R::UnknownLog { origin: req.checkpoint.origin }) };
+    req.checkpoint.clear_cosignatures();
     if let Err(e) = req.checkpoint.verify_and_normalize(&log_cfg.verify_policy(now_unix_secs)) {
       return Ok(R::Forbidden { message: e.to_string() });
     }

@@ -35,7 +35,7 @@ mod c2sp_wire {
   pub(super) const WITNESS_TIMESTAMP_LEN: usize = 8;
   pub(super) const C2SP_COSIG_PAYLOAD_LEN: usize = C2SP_KEY_HASH_LEN + WITNESS_TIMESTAMP_LEN + ML_DSA_65_SIGNATURE_LEN;
   pub(super) const MAX_C2SP_CANDIDATE_SIGNATURES: usize = 16;
-  pub(super) const MAX_C2SP_SIGNATURE_LINES: usize = 64;
+  pub(super) const MAX_C2SP_SIGNATURE_LINES: usize = MAX_C2SP_WITNESS_COSIGNATURES + 1;
   pub(super) fn decode_b64_into<'a>(s: &str, stack: &'a mut [u8], heap: &'a mut Vec<u8>, err_label: &str) -> Result<&'a [u8], IntegrityError> {
     let err = |e| ser_err(format!("invalid {err_label} base64: {e}"));
     match BASE64_STANDARD.decode_slice(s, stack) {
@@ -340,6 +340,10 @@ impl LedgerCheckpoint {
   }
   pub fn cosignatures(&self) -> &[WitnessCosignature] {
     &self.cosignatures
+  }
+  pub fn clear_cosignatures(&mut self) {
+    self.cosignatures.clear();
+    self.has_unverified_cosignatures = false;
   }
   pub fn add_cosignature(&mut self, cosig: WitnessCosignature) -> Result<(), IntegrityError> {
     validate_c2sp_signer_name(&cosig.signer_name)?;
