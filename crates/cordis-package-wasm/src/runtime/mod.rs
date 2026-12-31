@@ -8,6 +8,7 @@ mod engine;
 mod handle;
 #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
 pub(crate) mod http_policy;
+mod inspect;
 mod loader;
 mod rpc;
 mod store;
@@ -50,6 +51,10 @@ pub(crate) use handle::{ActivePluginStack, current_active_plugin_stack, with_inh
 pub use handle::{CompiledWasmPlugin, WasiCommandInput, WasiCommandOutput, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginMetricsSnapshot, WasmPluginObserver};
 #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
 pub use http_policy::WasmHttpPolicy;
+pub use inspect::{
+  DetectedWasmWorld, InferredCapability, WasmComponentInspection, WasmComponentInterface, WasmLinkCheckResult, WasmManifestCapabilityDiff, detect_component_world_from_exports,
+  diff_manifest_capabilities, infer_capability_for_wit_interface, inspect_wasm_component,
+};
 pub use loader::{CompileOptions, ComponentOptions, WasmPluginLoader, WasmSource};
 #[cfg(feature = "bridges")]
 pub(crate) use rpc::WasmRpcOutput;

@@ -1,6 +1,4 @@
-pub use cordis_integrity::{
-  is_valid_http_field_value, is_valid_http_header_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token, validate_authority_and_host, validate_http_headers,
-};
+pub use cordis_integrity::{is_valid_http_field_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token, validate_authority_and_host, validate_http_headers};
 #[cfg(not(target_arch = "wasm32"))]
 use ntex::http::header::{ACCEPT_ENCODING, HeaderName, HeaderValue, SET_COOKIE};
 use serde::{Deserialize, Serialize};

@@ -385,6 +385,20 @@ pub(super) fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component:
     "ABI mismatch: component must export `cordis:plugin/guest@1.0.0`, `wasi:http/incoming-handler@0.2.x`, `wasi:messaging/incoming-handler@0.2.0-draft`, or `wasi:cli/run@0.2.x`",
   ))
 }
+pub(super) fn build_inspection_engine_and_linker(with_linker: bool) -> Result<(Engine, Option<Linker<WasmStoreState>>), WasmHostError> {
+  let mut cfg = Config::new();
+  cfg.wasm_component_model(true);
+  let engine = Engine::new(&cfg)?;
+  let linker = if with_linker {
+    let mut linker = Linker::<WasmStoreState>::new(&engine);
+    add_selective_wasi_to_linker_async(&mut linker)?;
+    add_host_to_linker(&mut linker)?;
+    Some(linker)
+  } else {
+    None
+  };
+  Ok((engine, linker))
+}
 pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<BuiltEngineComponents, WasmHostError> {
   limits.validate()?;
   let mut cfg = Config::new();

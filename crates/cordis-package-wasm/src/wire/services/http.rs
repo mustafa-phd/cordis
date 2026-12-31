@@ -5,7 +5,7 @@ use alloc::{
   string::{String, ToString},
   vec::Vec,
 };
-pub use cordis_integrity::{is_valid_http_field_value, is_valid_http_field_value_bytes, is_valid_http_header_value, is_valid_http_token, validate_http_headers};
+pub use cordis_integrity::{is_valid_http_field_value, is_valid_http_field_value_bytes, is_valid_http_token, validate_http_headers};
 use core::{fmt, str::Utf8Error};
 use serde::{
   de::{SeqAccess, Visitor},
@@ -229,7 +229,7 @@ impl HttpHeaders {
       if !is_valid_http_token(k) {
         return Err("invalid HTTP header name");
       }
-      if !is_valid_http_header_value(v) {
+      if !is_valid_http_field_value(v) {
         return Err("invalid HTTP header value");
       }
     }

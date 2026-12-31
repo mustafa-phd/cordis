@@ -75,6 +75,8 @@ fn execute_doctor_fix(
         out_path: None,
         plugin_name,
         manifest_path: None,
+        not_before: None,
+        expires_at: None,
         json: false,
       };
       run_sign_wasm(&opts).map(|out| format!("signed {} -> {}", out.wasm_path.display(), out.signature_path.display()))

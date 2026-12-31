@@ -195,27 +195,16 @@ impl HmrHttpControl {
   }
   #[doc(hidden)]
   pub fn encode_sse(env: &HmrEventEnvelope) -> Result<SseEvent, ServerError> {
-    struct SseEventBody<'a>(&'a ReloadEvent);
-    impl Serialize for SseEventBody<'_> {
-      fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        macro_rules! obj {
-          ($($k:ident),+) => {{
-            let mut m = s.serialize_struct("E", 0 $(+ { let _ = $k; 1 })+)?;
-            $(m.serialize_field(stringify!($k), $k)?;)+
-            m.end()
-          }};
-        }
-        match self.0 {
-          ReloadEvent::Connected { latest_seq } => obj!(latest_seq),
-          ReloadEvent::FullReload { reason } => obj!(reason),
-          ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => obj!(path, plugin_name, replaced_fibers),
-          ReloadEvent::Failed { path, error } => obj!(path, error),
-          ReloadEvent::Skipped { path, reason } => obj!(path, reason),
-          ReloadEvent::Custom { event, payload } => obj!(event, payload),
-          ReloadEvent::CssUpdated { path, href, timestamp_ms } => obj!(path, href, timestamp_ms),
-        }
-      }
+    #[derive(Serialize)]
+    #[serde(remote = "ReloadEvent", untagged)]
+    enum SseReloadEvent {
+      Connected { latest_seq: u64 },
+      FullReload { reason: String },
+      Reloaded { path: String, plugin_name: String, replaced_fibers: usize },
+      Failed { path: String, error: super::ReloadError },
+      Skipped { path: String, reason: String },
+      Custom { event: String, payload: String },
+      CssUpdated { path: String, href: String, timestamp_ms: u64 },
     }
     #[derive(Serialize)]
     struct SsePayload<'a> {
@@ -223,10 +212,11 @@ impl HmrHttpControl {
       timestamp_ms: u64,
       #[serde(rename = "type")]
       kind: &'static str,
-      event: SseEventBody<'a>,
+      #[serde(with = "SseReloadEvent")]
+      event: &'a ReloadEvent,
     }
-    let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, kind: env.event.event_type(), event: SseEventBody(&env.event) })
-      .map_err(|e| ServerError::internal(e.to_string()))?;
+    let data =
+      serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, kind: env.event.event_type(), event: &env.event }).map_err(|e| ServerError::internal(e.to_string()))?;
     Ok(SseEvent::new().id(env.seq.to_string())?.event(env.event.event_type())?.data(data))
   }
 }

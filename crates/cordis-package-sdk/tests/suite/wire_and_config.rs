@@ -11,8 +11,7 @@ use cordis_package_sdk::services::env::{EnvGetRequest, EnvGetResponse};
 #[cfg(feature = "runtime")]
 use cordis_package_sdk::services::http::HttpStreamOpenResponse;
 use cordis_package_sdk::services::http::{
-  HttpHeaders, HttpRequest, HttpResponse, HttpStreamReadRequest, HttpStreamRequestOpenRequest, HttpStreamWriteResponse, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token,
-  validate_http_headers,
+  HttpHeaders, HttpRequest, HttpResponse, HttpStreamReadRequest, HttpStreamRequestOpenRequest, HttpStreamWriteResponse, is_valid_http_field_value, is_valid_http_token, validate_http_headers,
 };
 use cordis_package_sdk::services::kv::{
   KvCasResult, KvCompareAndSwapResponse, KvDeleteManyResponse, KvGetManyResponse, KvGetVersionedResponse, KvIncrementRequest, KvListKeysPageRequest, KvListKeysPageResponse, KvSetEntry,
@@ -315,8 +314,6 @@ fn http_token_and_header_validation_matches_rfc9110() {
     let expected = byte == b'\t' || (0x20..=0x7E).contains(&byte);
     assert_eq!(is_valid_http_field_value(single), expected);
     assert_eq!(is_valid_http_field_value(&embedded), expected);
-    assert_eq!(is_valid_http_header_value(single), expected);
-    assert_eq!(is_valid_http_header_value(&embedded), expected);
     if expected {
       valid_ascii += 1;
     }

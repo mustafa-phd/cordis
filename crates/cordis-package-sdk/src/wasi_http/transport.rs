@@ -1,6 +1,6 @@
 use super::*;
 use alloc::rc::Rc;
-use cordis_package_wasm::wire::services::http::{is_forbidden_http_header, is_forbidden_http_trailer, is_valid_http_header_value, is_valid_http_token};
+use cordis_package_wasm::wire::services::http::{is_forbidden_http_header, is_forbidden_http_trailer, is_valid_http_field_value, is_valid_http_token};
 use core::cell::RefCell;
 #[inline]
 pub(super) fn validate_headers(headers: &HttpHeaders, is_trailer: bool) -> Result<(), HttpError> {
@@ -11,7 +11,7 @@ pub(super) fn validate_headers(headers: &HttpHeaders, is_trailer: bool) -> Resul
     if !is_valid_http_token(n) {
       return Err(HttpError::InvalidHeader(String::from("invalid HTTP header name")));
     }
-    if !is_valid_http_header_value(v) {
+    if !is_valid_http_field_value(v) {
       return Err(HttpError::InvalidHeader(String::from("invalid HTTP header value")));
     }
     if is_forbidden_http_header(n) {

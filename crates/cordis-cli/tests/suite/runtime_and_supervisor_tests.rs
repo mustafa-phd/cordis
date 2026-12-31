@@ -1559,6 +1559,8 @@ async fn integrity_rejects_oversized_and_non_regular_files() {
       out_path: None,
       plugin_name: Some("p".into()),
       manifest_path: None,
+      not_before: None,
+      expires_at: None,
       json: false
     })
     .unwrap_err()

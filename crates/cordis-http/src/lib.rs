@@ -148,8 +148,8 @@ pub use client::{Http, HttpFetchEvent, HttpFetchPayload, RequestBuilder};
 pub use cordis_core::{AbortController, AbortSignal, AbortSubscription};
 pub use error::{ConfigValidationError, HttpError, HttpErrorCode, HttpErrorMeta};
 pub use headers::{
-  HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token, sanitize_header_value,
-  validate_authority_and_host, validate_http_headers,
+  HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token, sanitize_header_value, validate_authority_and_host,
+  validate_http_headers,
 };
 pub use multipart::{Form, Part};
 pub use proxy::{HostPatternSet, IpRange, ProxyConfig, ProxyScheme, ResolvedProxy};

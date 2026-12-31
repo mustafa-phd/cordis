@@ -75,7 +75,7 @@ impl HttpStreamRouteResponse {
   }
   #[inline]
   pub fn validate_headers(&self) -> Result<(), &'static str> {
-    if !super::http::is_valid_http_header_value(&self.status_text) {
+    if !super::http::is_valid_http_field_value(&self.status_text) {
       return Err("invalid HTTP status text");
     }
     self.headers.validate()

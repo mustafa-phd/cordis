@@ -259,12 +259,6 @@ pub mod logging {
     ($level:tt, $ctx:expr, $($arg:tt)+) => { $crate::wasi_cloud::logging::log_fmt($crate::wasi_log!(@level $level), $ctx, ::core::format_args!($($arg)+)) };
     ($level:expr, $ctx:expr, $($arg:tt)+) => { $crate::wasi_cloud::logging::log_fmt($level, $ctx, ::core::format_args!($($arg)+)) };
   }
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub struct LogRecord {
-    pub level: Level,
-    pub context: String,
-    pub message: String,
-  }
 }
 /// WASI OpenTelemetry tracing (`wasi:otel/tracing@0.2.0-rc.2`) wrapper.
 pub mod tracing {
@@ -981,6 +975,18 @@ pub mod blobstore {
   }
 
   impl_named_debug! { Container => "Container", name; IncomingValue => "IncomingValue", size; IncomingValueStream => "IncomingValueStream", size; }
+
+  impl fmt::Debug for ObjectNameStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.debug_struct("ObjectNameStream").finish_non_exhaustive()
+    }
+  }
+
+  impl fmt::Debug for OutgoingValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.debug_struct("OutgoingValue").finish_non_exhaustive()
+    }
+  }
 
   impl fmt::Debug for OutgoingValueWriter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

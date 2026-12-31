@@ -269,6 +269,14 @@ mod app {
         vdiag(out_opts, "verify-wasm", format!("wasm={} trust_keys={}", o.wasm_path, o.trust_keys.len()));
         emit_res("verify-wasm", o.json, run_verify_wasm(&o), quiet, c_out, c_err)
       }
+      CliAction::Inspect(o) => {
+        reject_json("inspect", o.json, c_err);
+        vdiag(out_opts, "inspect", format!("wasm={} wit={} check_link={}", o.wasm_path, o.wit, o.check_link));
+        let out = run_inspect(&o).unwrap_or_else(|e| die("inspect", e, c_err));
+        let failed = out.inspection.link_check.as_ref().is_some_and(|l| !l.ok);
+        emit_cmd_output("inspect", format_inspect_output(&out, o.json, o.wit), quiet, c_out, c_err);
+        exit_if(i32::from(failed));
+      }
       CliAction::Trust(a) => {
         let json = a.json();
         reject_json("trust", json, c_err);

@@ -21,6 +21,9 @@ pub(crate) mod common_wat;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/insights_regression.rs"]
 mod insights_regression;
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+#[path = "suite/inspect.rs"]
+mod inspect;
 #[cfg(all(feature = "host", feature = "wasi-cloud", not(target_arch = "wasm32")))]
 #[path = "suite/kv_wal.rs"]
 mod kv_wal;

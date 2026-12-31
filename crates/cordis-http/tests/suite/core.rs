@@ -8,8 +8,8 @@ use bytes::Bytes;
 use cordis_http::ssrf::*;
 use cordis_http::{
   HeaderPatch, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpHeaders, HttpRequestMeta, HttpResponse, ResolvedRetryPolicy, ResponseBody, RetryConfig, compute_backoff_delay,
-  compute_backoff_delay_with_random, from_postcard_bytes, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token, mime_type_for_path, resolve_retry_policy, sanitize_header_value,
-  to_postcard_bytes, validate_http_config, validate_http_headers,
+  compute_backoff_delay_with_random, from_postcard_bytes, is_valid_http_field_value, is_valid_http_token, mime_type_for_path, resolve_retry_policy, sanitize_header_value, to_postcard_bytes,
+  validate_http_config, validate_http_headers,
 };
 use futures_util::stream;
 
@@ -594,10 +594,10 @@ async fn response_error_for_status_ref_chunk_and_into_stream() {
 #[test]
 fn header_validators_sanitization_and_mime_types() {
   for v in ["", "text/plain; charset=utf-8", " ", "~", "a\tb", "\t", "café", "日本語", "obs-\u{0080}-text"] {
-    assert!(is_valid_http_field_value(v) && is_valid_http_header_value(v));
+    assert!(is_valid_http_field_value(v));
   }
   for v in ["\x00", "bad\x00val", "\x08", "\x0B", "\x0C", "\x1F", "\x7F", "ok\r\nX-Injected: 1", "line1\rline2", "line1\nline2"] {
-    assert!(!is_valid_http_field_value(v) && !is_valid_http_header_value(v));
+    assert!(!is_valid_http_field_value(v));
   }
   for b in 0u8..=0x7F {
     assert_eq!(is_valid_http_field_value(std::str::from_utf8(&[b]).unwrap()), b == b'\t' || (0x20..=0x7E).contains(&b));
