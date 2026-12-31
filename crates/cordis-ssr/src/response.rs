@@ -464,8 +464,10 @@ impl ResponseMeta {
     }
     let mut g = lock(&self.0.state);
     if g.sealed {
-      g.late_redirect = Some(loc);
-      self.0.has_late.store(true, Ordering::Release);
+      if is_safe_late_meta_redirect(&loc) {
+        g.late_redirect = Some(loc);
+        self.0.has_late.store(true, Ordering::Release);
+      }
       return false;
     }
     g.try_set_header("location".into(), loc, true) && {
@@ -567,9 +569,9 @@ pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
   Err(SsrError::from("non-WASI wasm32 has no OS CSPRNG; supply a nonce generator via RenderOptions::with_nonce_generator or RenderOptions::try_for_request_with, or set NoncePolicy::Disabled"))
 }
-fn is_safe_redirect_location(loc: &str) -> bool {
+pub(crate) fn is_safe_redirect_location(loc: &str) -> bool {
   let trimmed = loc.trim_start_matches(|c: char| (c as u32) <= 0x20);
-  if trimmed.is_empty() || is_protocol_relative(trimmed) || trimmed.starts_with('\\') {
+  if trimmed.is_empty() || is_protocol_relative(trimmed) || trimmed.starts_with(['\\', '\'', '"']) {
     return false;
   }
   if let Some(colon) = trimmed.as_bytes().iter().position(|&c| matches!(c, b':' | b'/' | b'?' | b'#')).filter(|&i| trimmed.as_bytes()[i] == b':') {
@@ -577,6 +579,9 @@ fn is_safe_redirect_location(loc: &str) -> bool {
     return (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) && trimmed[colon..].starts_with("://");
   }
   true
+}
+pub(crate) fn is_safe_late_meta_redirect(loc: &str) -> bool {
+  is_safe_redirect_location(loc) && !loc.as_bytes().iter().any(|&b| matches!(b, b'\'' | b'"' | b';'))
 }
 pub fn is_valid_csp_nonce(nonce: &str) -> bool {
   let b = nonce.as_bytes();

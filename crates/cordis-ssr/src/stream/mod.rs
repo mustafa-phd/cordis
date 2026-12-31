@@ -12,7 +12,7 @@ use crate::{
   escape::{escape_attr, write_js_escaped_string},
   head::{AttrCollector, HeadCollector, HeadKeySet, LinkHeaderSet},
   html::{DeferredPayload, Html},
-  response::{AbortRegistration, AbortSignal, ErrorRedaction, NoncePolicy, RenderOptions, ResponseMeta, TimeoutFuture, require_script_nonce},
+  response::{AbortRegistration, AbortSignal, ErrorRedaction, NoncePolicy, RenderOptions, ResponseMeta, TimeoutFuture, is_safe_late_meta_redirect, require_script_nonce},
   scan::Html5Scanner,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -209,7 +209,7 @@ impl StreamCore {
   fn take_late_meta_nodes(&self) -> Vec<Html> {
     let (redir, not_found) = self.opts.response.take_late_signals();
     let mut nodes = Vec::new();
-    if let Some(loc) = redir {
+    if let Some(loc) = redir.filter(|loc| is_safe_late_meta_redirect(loc)) {
       nodes.push(Html::Element("meta", vec![(Cow::Borrowed("http-equiv"), Cow::Borrowed("refresh")), (Cow::Borrowed("content"), Cow::Owned(format!("0;url={loc}")))], Vec::new()));
     }
     if not_found {

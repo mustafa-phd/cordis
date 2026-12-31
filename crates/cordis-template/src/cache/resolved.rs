@@ -378,6 +378,7 @@ pub(super) struct ResolvedShard {
   unscoped: FastMap<Arc<Path>, Arc<ResolvedEntry>>,
   pub(super) scoped: FifoMap<Arc<Path>, Arc<Path>, Arc<ResolvedEntry>>,
 }
+#[repr(align(64))]
 #[derive(Default)]
 pub(super) struct ShardSlot {
   last: ArcSwapOption<ResolvedEntry>,
