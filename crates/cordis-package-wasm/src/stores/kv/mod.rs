@@ -607,7 +607,7 @@ impl KvStore {
     drop((store, key));
     res
   }
-  fn set_ref(&self, store: &str, key: &str, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
+  pub(crate) fn set_ref(&self, store: &str, key: &str, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
     if ttl_ms == Some(0) {
       self.try_delete(store, key)?;
       return Ok(());
@@ -690,7 +690,7 @@ impl KvStore {
     drop((store, key));
     res
   }
-  fn increment_ref(&self, store: &str, key: &str, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
+  pub(crate) fn increment_ref(&self, store: &str, key: &str, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
     let backend = self.inner.backend_for(store);
     let (mut now, zero_ttl) = (None, ttl_ms == Some(0));
     let explicit_exp = if zero_ttl { None } else { self.inner.resolve_expires_at_lazy(&mut now, ttl_ms)? };
@@ -742,7 +742,7 @@ impl KvStore {
     drop((store, key));
     res
   }
-  fn compare_and_swap_ref(&self, store: &str, key: &str, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
+  pub(crate) fn compare_and_swap_ref(&self, store: &str, key: &str, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
     let backend = self.inner.backend_for(store);
     let (mut now, zero_ttl) = (None, ttl_ms == Some(0));
     let expires_at = if zero_ttl { None } else { self.inner.resolve_expires_at_lazy(&mut now, ttl_ms)? };

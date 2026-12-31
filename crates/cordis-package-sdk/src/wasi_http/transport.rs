@@ -257,14 +257,11 @@ mod imp {
     }))
   }
   fn encode_headers(headers: &HttpHeaders) -> Result<types::Fields, HttpError> {
-    let fields = types::Fields::new();
-    for (k, v) in headers.iter() {
-      fields.append(k, v.as_bytes()).map_err(|e| HttpError::InvalidHeader(format!("{e:?}")))?;
+    if headers.is_empty() {
+      return Ok(types::Fields::new());
     }
-    Ok(fields)
-  }
-  fn map_error_code(code: &types::ErrorCode) -> HttpError {
-    map_wit_error_code(code)
+    let pairs: Vec<(String, Vec<u8>)> = headers.iter().map(|(k, v)| (String::from(k), v.as_bytes().to_vec())).collect();
+    types::Fields::from_list(&pairs).map_err(|e| HttpError::InvalidHeader(format!("{e:?}")))
   }
   impl IncomingBodyStream {
     fn from_wit(is_request: bool, b: types::IncomingBody, err_msg: &str) -> Result<Self, HttpError> {
@@ -283,7 +280,7 @@ mod imp {
             self.future_trailers = self.body.take().map(types::IncomingBody::finish);
             return Ok(None);
           }
-          Err(StreamError::LastOperationFailed(err)) => return Err(types::http_error_code(&err).map_or_else(|| transport_err("HTTP stream operation failed"), |c| map_error_code(&c))),
+          Err(StreamError::LastOperationFailed(err)) => return Err(types::http_error_code(&err).map_or_else(|| transport_err("HTTP stream operation failed"), |c| map_wit_error_code(&c))),
         }
       }
     }
@@ -294,7 +291,7 @@ mod imp {
       let Some(fut) = self.future_trailers.take() else { return self.trailers.clone().unwrap_or(Ok(None)) };
       fut.subscribe().block();
       let res = fut.get().ok_or_else(|| transport_err("incoming HTTP trailers not ready after block"))?.map_err(|()| transport_err("incoming HTTP trailers already consumed"));
-      let out = res.and_then(|r| r.map_err(|e| map_error_code(&e))).map(|f| f.map(|f| decode_headers(&f)).filter(|h| !h.is_empty()));
+      let out = res.and_then(|r| r.map_err(|e| map_wit_error_code(&e))).map(|f| f.map(|f| decode_headers(&f)).filter(|h| !h.is_empty()));
       self.trailers = Some(out.clone());
       out
     }
@@ -316,7 +313,7 @@ mod imp {
       let st = self.stream.as_ref().ok_or_else(|| transport_err(STREAM_FINISHED_ERR))?;
       let werr = |e: StreamError| match e {
         StreamError::Closed => transport_err("outgoing HTTP body stream closed unexpectedly"),
-        StreamError::LastOperationFailed(e) => types::http_error_code(&e).map_or_else(|| transport_err("HTTP stream operation failed"), |c| map_error_code(&c)),
+        StreamError::LastOperationFailed(e) => types::http_error_code(&e).map_or_else(|| transport_err("HTTP stream operation failed"), |c| map_wit_error_code(&c)),
       };
       while !rem.is_empty() {
         match usize::try_from(st.check_write().map_err(werr)?).unwrap_or(usize::MAX) {
@@ -333,7 +330,7 @@ mod imp {
     pub(super) fn finish_validated(mut self, trailers: Option<HttpHeaders>) -> Result<(), HttpError> {
       let encoded = trailers.as_ref().map(encode_headers).transpose()?;
       self.stream = None;
-      self.body.take().map(|b| types::OutgoingBody::finish(b, encoded).map_err(|e| map_error_code(&e))).transpose().map(|_| ())
+      self.body.take().map(|b| types::OutgoingBody::finish(b, encoded).map_err(|e| map_wit_error_code(&e))).transpose().map(|_| ())
     }
   }
   impl ResponseWriter {
@@ -407,7 +404,7 @@ mod imp {
       let Some(fut) = self.future.as_ref() else { return Err(transport_err(AWAITED)) };
       let Some(res) = fut.get() else { return Ok(None) };
       self.future = None;
-      let resp = res.map_err(|()| transport_err("outgoing HTTP response already consumed"))?.map_err(|e| map_error_code(&e))?;
+      let resp = res.map_err(|()| transport_err("outgoing HTTP response already consumed"))?.map_err(|e| map_wit_error_code(&e))?;
       let (status, headers) = (resp.status(), decode_headers(&resp.headers()));
       let body = IncomingBodyStream::from_wit(false, wit_ok(resp.consume(), "failed to consume incoming HTTP response body")?, "failed to open incoming HTTP response body stream")?;
       Ok(Some(StreamingResponse { status, headers, body, trailers: None }))
@@ -436,7 +433,7 @@ mod imp {
   pub(super) fn start_request_impl(request: &Request, options: Option<&RequestOptions>) -> Result<PendingOutgoingResponse, HttpError> {
     if request.body.is_empty() {
       let (out_req, wit_opts) = build_outgoing_request(request, options)?;
-      return Ok(PendingOutgoingResponse { future: Some(outgoing_handler::handle(out_req, wit_opts).map_err(|e| map_error_code(&e))?) });
+      return Ok(PendingOutgoingResponse { future: Some(outgoing_handler::handle(out_req, wit_opts).map_err(|e| map_wit_error_code(&e))?) });
     }
     let (mut writer, pending) = start_streaming_impl(request, options)?;
     writer.write_chunk(&request.body)?;
@@ -446,7 +443,7 @@ mod imp {
     let (out_req, wit_opts) = build_outgoing_request(request, options)?;
     let out_body = wit_ok(out_req.body(), "failed to acquire outgoing HTTP request body")?;
     let stream = wit_ok(out_body.write(), "failed to open outgoing HTTP request stream")?;
-    let future = Some(outgoing_handler::handle(out_req, wit_opts).map_err(|e| map_error_code(&e))?);
+    let future = Some(outgoing_handler::handle(out_req, wit_opts).map_err(|e| map_wit_error_code(&e))?);
     Ok((OutgoingBodyWriter { suppress_body: false, stream: Some(stream), body: Some(out_body) }, PendingOutgoingResponse { future }))
   }
 }

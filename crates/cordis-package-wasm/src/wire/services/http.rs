@@ -160,15 +160,7 @@ impl HttpHeaders {
           }
           return;
         }
-        self.promote_if_needed();
-        match &mut self.storage {
-          HttpHeadersStorage::Inline(e) => e.push((name, value)),
-          HttpHeadersStorage::Indexed(map) => {
-            name.make_ascii_lowercase();
-            map.entry(name).or_default().push(value);
-          }
-        }
-        self.len += 1;
+        self.append(name, value);
       }
       HttpHeadersStorage::Indexed(map) => {
         name.make_ascii_lowercase();

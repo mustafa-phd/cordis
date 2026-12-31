@@ -756,3 +756,414 @@ fn kv_list_keys_and_page_never_miss_anchor_under_concurrent_writes() {
   assert_eq!(purge_kv.total_keys(), 1);
   assert_eq!(purge_kv.total_bytes(), live_key.len() + 2);
 }
+
+#[test]
+fn config_schema_eq_and_http_headers_set_inline_miss() {
+  use cordis_package_wasm::wire::config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, WireConfigValue};
+  use cordis_package_wasm::wire::services::http::HttpHeaders;
+
+  fn assert_eq_trait<T: Eq>() {}
+  assert_eq_trait::<ConfigFieldSchema<WireConfigValue>>();
+  assert_eq_trait::<ConfigSchema<WireConfigValue>>();
+
+  let field = ConfigFieldSchema { field_type: ConfigFieldType::Int, required: true, default: Some(WireConfigValue::Int(5000)), secret: false };
+  let schema_a = ConfigSchema { fields: std::collections::BTreeMap::from([("timeout_ms".into(), field.clone())]), strict: true };
+  let schema_b = ConfigSchema { fields: std::collections::BTreeMap::from([("timeout_ms".into(), field)]), strict: true };
+  assert_eq!(schema_a, schema_b);
+
+  // HttpHeaders::set inline-miss delegates to append, spills cleanly, and updates in place.
+  let mut headers = HttpHeaders::new();
+  for i in 0..12 {
+    headers.set(format!("X-Key-{i}"), format!("v{i}"));
+  }
+  assert_eq!(headers.len(), 12);
+  assert_eq!(headers.get("x-key-0"), Some("v0"));
+  assert_eq!(headers.get("x-key-11"), Some("v11"));
+  headers.set("x-key-0", "updated-0");
+  headers.set("X-KEY-11", "updated-11");
+  assert_eq!(headers.len(), 12);
+  assert_eq!(headers.get("X-Key-0"), Some("updated-0"));
+  assert_eq!(headers.get("x-key-11"), Some("updated-11"));
+}
+
+#[cfg(feature = "wasi-http")]
+#[tokio::test]
+async fn wasi_http_fields_from_list_and_mutable_immutable_precedence() {
+  use crate::common::{self, mount_loaded, wasi_get_request};
+  // Tests fields.from-list case-folding & error variants, mutable in-place set/append,
+  // and immutable incoming-request headers returning Immutable (tag 2) ahead of InvalidSyntax/Forbidden.
+  let types_decl = common::WASI_HTTP_TYPES_IMPORT_DECL.replace("wasi:http/types@0.2.0", "wasi:http/types@0.2.6").replace(
+    r#"(export "[constructor]fields" (func (result (own $fields))))"#,
+    r#"(export "[constructor]fields" (func (result (own $fields))))
+        (export "[static]fields.from-list" (func (param "entries" (list (tuple string (list u8)))) (result (result (own $fields) (error $he)))))
+        (export "[method]fields.get" (func (param "self" (borrow $fields)) (param "name" string) (result (list (list u8)))))
+        (export "[method]fields.set" (func (param "self" (borrow $fields)) (param "name" string) (param "value" (list (list u8))) (result (result (error $he)))))
+        (export "[method]fields.delete" (func (param "self" (borrow $fields)) (param "name" string) (result (result (error $he)))))"#,
+  );
+  let wat = format!(
+    r#"(component
+      {types_decl}
+      {mem}
+      (alias export $http-types "fields" (type $fields))
+      (alias export $http-types "incoming-request" (type $inc-req))
+      (alias export $http-types "response-outparam" (type $resp-out))
+      (core func $c-from-list (canon lower (func $http-types "[static]fields.from-list") (memory $memory)))
+      (core func $c-get (canon lower (func $http-types "[method]fields.get") (memory $memory) (realloc $realloc)))
+      (core func $c-set (canon lower (func $http-types "[method]fields.set") (memory $memory)))
+      (core func $c-append (canon lower (func $http-types "[method]fields.append") (memory $memory)))
+      (core func $c-delete (canon lower (func $http-types "[method]fields.delete") (memory $memory)))
+      (core func $c-req-hdrs (canon lower (func $http-types "[method]incoming-request.headers")))
+      (core func $c-resp-new (canon lower (func $http-types "[constructor]outgoing-response")))
+      (core func $c-out-set (canon lower (func $http-types "[static]response-outparam.set") (memory $memory)))
+      (core func $c-fdrop (canon resource.drop $fields))
+      (core module $impl
+        (import "env" "memory" (memory 2))
+        (import "env" "from-list" (func $from-list (param i32 i32 i32)))
+        (import "env" "get" (func $get (param i32 i32 i32 i32)))
+        (import "env" "set" (func $set (param i32 i32 i32 i32 i32 i32)))
+        (import "env" "append" (func $append (param i32 i32 i32 i32 i32 i32)))
+        (import "env" "delete" (func $delete (param i32 i32 i32 i32)))
+        (import "env" "req-hdrs" (func $req-hdrs (param i32) (result i32)))
+        (import "env" "resp-new" (func $resp-new (param i32) (result i32)))
+        (import "env" "out-set" (func $out-set (param i32 i32 i32 i32 i64 i32 i32 i32 i32)))
+        (import "env" "fdrop" (func $fdrop (param i32)))
+        (func (export "handle") (param $req i32) (param $out i32)
+          (local $f i32) (local $imm i32) (local $resp i32)
+          ;; 1. from-list with [("X-Dup", "a"), ("x-dup", "b")] -> Ok($f)
+          (i32.store (i32.const 4096) (i32.const 1024)) (i32.store (i32.const 4100) (i32.const 5))
+          (i32.store (i32.const 4104) (i32.const 1040)) (i32.store (i32.const 4108) (i32.const 1))
+          (i32.store (i32.const 4112) (i32.const 1032)) (i32.store (i32.const 4116) (i32.const 5))
+          (i32.store (i32.const 4120) (i32.const 1044)) (i32.store (i32.const 4124) (i32.const 1))
+          (call $from-list (i32.const 4096) (i32.const 2) (i32.const 512))
+          (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+          (local.set $f (i32.load (i32.const 516)))
+
+          ;; Verify get("x-dup") returns 2 values.
+          (call $get (local.get $f) (i32.const 1032) (i32.const 5) (i32.const 512))
+          (if (i32.ne (i32.load (i32.const 516)) (i32.const 2)) (then (unreachable)))
+
+          ;; append("X-Dup", "c") -> 3 values, then set("x-dup", ["z"]) -> 1 value in place.
+          (call $append (local.get $f) (i32.const 1024) (i32.const 5) (i32.const 1048) (i32.const 1) (i32.const 512))
+          (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+          (call $get (local.get $f) (i32.const 1032) (i32.const 5) (i32.const 512))
+          (if (i32.ne (i32.load (i32.const 516)) (i32.const 3)) (then (unreachable)))
+
+          (i32.store (i32.const 4200) (i32.const 1052)) (i32.store (i32.const 4204) (i32.const 1))
+          (call $set (local.get $f) (i32.const 1032) (i32.const 5) (i32.const 4200) (i32.const 1) (i32.const 512))
+          (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+          (call $get (local.get $f) (i32.const 1032) (i32.const 5) (i32.const 512))
+          (if (i32.ne (i32.load (i32.const 516)) (i32.const 1)) (then (unreachable)))
+
+          ;; 2. from-list with forbidden "host" -> Err(Forbidden = 1)
+          (i32.store (i32.const 4300) (i32.const 1056)) (i32.store (i32.const 4304) (i32.const 4))
+          (i32.store (i32.const 4308) (i32.const 1040)) (i32.store (i32.const 4312) (i32.const 1))
+          (call $from-list (i32.const 4300) (i32.const 1) (i32.const 512))
+          (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 1)) (then (unreachable)))
+          (if (i32.ne (i32.load8_u (i32.const 516)) (i32.const 1)) (then (unreachable)))
+
+          ;; 3. from-list with invalid syntax "bad name" -> Err(InvalidSyntax = 0)
+          (i32.store (i32.const 4300) (i32.const 1064)) (i32.store (i32.const 4304) (i32.const 8))
+          (call $from-list (i32.const 4300) (i32.const 1) (i32.const 512))
+          (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 1)) (then (unreachable)))
+          (if (i32.ne (i32.load8_u (i32.const 516)) (i32.const 0)) (then (unreachable)))
+
+          ;; 4. Immutable incoming request headers: Immutable (2) takes precedence over InvalidSyntax and Forbidden.
+          (local.set $imm (call $req-hdrs (local.get $req)))
+          (call $append (local.get $imm) (i32.const 1064) (i32.const 8) (i32.const 1040) (i32.const 1) (i32.const 512))
+          (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 1)) (then (unreachable)))
+          (if (i32.ne (i32.load8_u (i32.const 513)) (i32.const 2)) (then (unreachable)))
+
+          (call $set (local.get $imm) (i32.const 1056) (i32.const 4) (i32.const 4200) (i32.const 1) (i32.const 512))
+          (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 1)) (then (unreachable)))
+          (if (i32.ne (i32.load8_u (i32.const 513)) (i32.const 2)) (then (unreachable)))
+
+          (call $delete (local.get $imm) (i32.const 1064) (i32.const 8) (i32.const 512))
+          (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 1)) (then (unreachable)))
+          (if (i32.ne (i32.load8_u (i32.const 513)) (i32.const 2)) (then (unreachable)))
+
+          (call $fdrop (local.get $imm))
+          (local.set $resp (call $resp-new (local.get $f)))
+          (call $out-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "from-list" (func $c-from-list))
+        (export "get" (func $c-get))
+        (export "set" (func $c-set))
+        (export "append" (func $c-append))
+        (export "delete" (func $c-delete))
+        (export "req-hdrs" (func $c-req-hdrs))
+        (export "resp-new" (func $c-resp-new))
+        (export "out-set" (func $c-out-set))
+        (export "fdrop" (func $c-fdrop))
+      ))))
+      (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle")))
+      (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle)))
+      (export "wasi:http/incoming-handler@0.2.6" (instance $ih))
+    )"#,
+    mem = common::mem_mod_wat(
+      2,
+      8192,
+      r#"(data (i32.const 1024) "X-Dup") (data (i32.const 1032) "x-dup") (data (i32.const 1040) "a") (data (i32.const 1044) "b") (data (i32.const 1048) "c") (data (i32.const 1052) "z") (data (i32.const 1056) "host") (data (i32.const 1064) "bad name")"#,
+    ),
+  );
+  let ctx = Context::new();
+  let loader = permissive_loader(WasmResourceLimits::default());
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "fields-precedence-inplace", wat::parse_str(&wat).unwrap()).await.unwrap();
+  let resp = handle.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.unwrap();
+  assert_eq!(resp.status, 200);
+  assert_eq!(resp.headers, vec![("x-dup".to_owned(), b"z".to_vec())]);
+  fiber.dispose().await.unwrap();
+}
+
+#[cfg(feature = "wasi-cloud")]
+#[tokio::test]
+async fn wasi_kv_swap_early_error_cleans_up_cas_resource_without_leak() {
+  use crate::common::{self, mount_loaded};
+  use cordis_package_wasm::KvStore;
+  for ver in ["0.2.0-draft", "0.2.0-draft2"] {
+    let wat = format!(
+      r#"(component
+        (import "wasi:keyvalue/store@{ver}" (instance $kv-store
+          (type $err (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+          (export "error" (type $e (eq $err)))
+          (export "bucket" (type $bucket (sub resource)))
+          (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $e)))))
+          (export "[method]bucket.set" (func (param "self" (borrow $bucket)) (param "key" string) (param "value" (list u8)) (result (result (error $e)))))
+        ))
+        (alias export $kv-store "error" (type $e))
+        (alias export $kv-store "bucket" (type $bucket))
+        (import "wasi:keyvalue/atomics@{ver}" (instance $kv-atomics
+          (export "error" (type $ae (eq $e)))
+          (export "bucket" (type $ab (eq $bucket)))
+          (export "cas" (type $cas (sub resource)))
+          (type $cas-err (variant (case "store-error" $ae) (case "cas-failed" (own $cas))))
+          (export "cas-error" (type $ce (eq $cas-err)))
+          (export "[static]cas.new" (func (param "bucket" (borrow $ab)) (param "key" string) (result (result (own $cas) (error $ae)))))
+          (export "swap" (func (param "cas" (own $cas)) (param "value" (list u8)) (result (result (error $ce)))))
+        ))
+        (alias export $kv-atomics "cas" (type $cas))
+        {mem}
+        (core func $c-open (canon lower (func $kv-store "open") (memory $memory) (realloc $realloc)))
+        (core func $c-set (canon lower (func $kv-store "[method]bucket.set") (memory $memory) (realloc $realloc)))
+        (core func $c-cas-new (canon lower (func $kv-atomics "[static]cas.new") (memory $memory) (realloc $realloc)))
+        (core func $c-swap (canon lower (func $kv-atomics "swap") (memory $memory) (realloc $realloc)))
+        (core func $c-bdrop (canon resource.drop $bucket))
+        (core module $impl
+          (import "env" "memory" (memory 2))
+          (import "env" "open" (func $open (param i32 i32 i32)))
+          (import "env" "set" (func $set (param i32 i32 i32 i32 i32 i32)))
+          (import "env" "cas-new" (func $cas-new (param i32 i32 i32 i32)))
+          (import "env" "swap" (func $swap (param i32 i32 i32 i32)))
+          (import "env" "bdrop" (func $bdrop (param i32)))
+          (func $ret (param $p i32) (param $l i32) (result i32)
+            (i32.store (i32.const 256) (i32.const 0))
+            (i32.store (i32.const 260) (local.get $p))
+            (i32.store (i32.const 264) (local.get $l))
+            (i32.const 256)
+          )
+          (func (export "apply") (param i32 i32) (result i32) {ok_unit})
+          (func (export "on-event") (param i32 i32 i32 i32) (result i32) {ok_unit})
+          (func (export "dispose"))
+          (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+            (local $b i32) (local $c i32) (local $i i32)
+            (call $open (i32.const 1024) (i32.const 3) (i32.const 512))
+            (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+            (local.set $b (i32.load (i32.const 516)))
+            (call $set (local.get $b) (i32.const 1032) (i32.const 1) (i32.const 1040) (i32.const 2) (i32.const 512))
+            (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+            ;; Loop 70 times (exceeding the 64-handle cloud resource cap):
+            ;; Oversized 8-byte swap value fails early; CAS must be deleted & counter decremented each time.
+            (loop $lp
+              (call $cas-new (local.get $b) (i32.const 1032) (i32.const 1) (i32.const 512))
+              (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+              (local.set $c (i32.load (i32.const 516)))
+              (call $swap (local.get $c) (i32.const 1048) (i32.const 8) (i32.const 512))
+              ;; Result::Err (1), CasError::StoreError (0)
+              (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 1)) (then (unreachable)))
+              (if (i32.ne (i32.load8_u (i32.const 516)) (i32.const 0)) (then (unreachable)))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $lp (i32.lt_u (local.get $i) (i32.const 70)))
+            )
+            ;; Final valid 2-byte swap must succeed.
+            (call $cas-new (local.get $b) (i32.const 1032) (i32.const 1) (i32.const 512))
+            (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+            (local.set $c (i32.load (i32.const 516)))
+            (call $swap (local.get $c) (i32.const 1060) (i32.const 2) (i32.const 512))
+            (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
+            (call $bdrop (local.get $b))
+            (i32.store8 (i32.const 2048) (i32.const 42))
+            (call $ret (i32.const 2048) (i32.const 1))
+          )
+        )
+        (core instance $impl_inst (instantiate $impl (with "env" (instance
+          (export "memory" (memory $memory))
+          (export "open" (func $c-open))
+          (export "set" (func $c-set))
+          (export "cas-new" (func $c-cas-new))
+          (export "swap" (func $c-swap))
+          (export "bdrop" (func $c-bdrop))
+        ))))
+        {lifts}
+      )"#,
+      mem = common::mem_mod_wat(2, 4096, r#"(data (i32.const 1024) "app") (data (i32.const 1032) "k") (data (i32.const 1040) "v1") (data (i32.const 1048) "12345678") (data (i32.const 1060) "v2")"#),
+      ok_unit = common::OK_UNIT_WAT,
+      lifts = common::GUEST_LIFTS_AND_EXPORT_WAT,
+    );
+    let ctx = Context::new();
+    let kv = KvStore::new();
+    let limits = WasmResourceLimits { max_payload_bytes: 4, ..WasmResourceLimits::default() };
+    let loader = permissive_loader(limits).with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
+    let (fiber, handle) = mount_loaded(&ctx, &loader, &format!("kv-swap-cleanup-{ver}"), wat::parse_str(&wat).unwrap()).await.unwrap();
+    let out = handle.call_service("kv", "swap_cleanup", Vec::new()).await.unwrap();
+    assert_eq!(out, vec![42], "swap early error cleanup failed for {ver}");
+    assert_eq!(kv.get("app", "k").as_deref(), Some(b"v2".as_slice()));
+    fiber.dispose().await.unwrap();
+  }
+}
+
+#[cfg(feature = "wasi-cloud")]
+#[tokio::test]
+async fn wasi_otel_attr_json_escapes_surrogates_and_oversize_edges() {
+  use crate::common;
+  use cordis_package_wasm::{WasmPluginObserver, WasmSpanRecord};
+  use std::sync::Mutex;
+  let oversize_valid = format!("\"{}\"", "abcdefghijklMNOPQRSTUVWXYZ".repeat(4));
+  let oversize_invalid = format!("\"ab\"cd{}\"", "x".repeat(80));
+  let attrs_data = [("esc", "\"a\\n\\\"b\""), ("surr", "\"\\uD83D\\uDE00\""), ("bad", "\"\\x\""), ("plain", "raw_val"), ("big_ok", oversize_valid.as_str()), ("big_bad", oversize_invalid.as_str())];
+  // Lay out strings starting at offset 2048 and build key-value descriptor array at offset 4096.
+  let mut data_segs = String::from(r#"(data (i32.const 1024) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") (data (i32.const 1064) "1111111111111111") (data (i32.const 1088) "edge-span")"#);
+  let mut stores = String::new();
+  let mut off = 2048usize;
+  for (idx, (k, v)) in attrs_data.iter().enumerate() {
+    let k_off = off;
+    let k_hex: String = k.as_bytes().iter().map(|b| format!("\\{b:02x}")).collect();
+    data_segs.push_str(&format!(r#" (data (i32.const {k_off}) "{k_hex}")"#));
+    off += k.len() + 1;
+    let v_off = off;
+    let v_hex: String = v.as_bytes().iter().map(|b| format!("\\{b:02x}")).collect();
+    data_segs.push_str(&format!(r#" (data (i32.const {v_off}) "{v_hex}")"#));
+    off += v.len() + 1;
+    let entry = 4096 + idx * 16;
+    stores.push_str(&format!(
+      "(i32.store (i32.const {entry}) (i32.const {k_off})) (i32.store (i32.const {}) (i32.const {})) (i32.store (i32.const {}) (i32.const {v_off})) (i32.store (i32.const {}) (i32.const {}))\n",
+      entry + 4,
+      k.len(),
+      entry + 8,
+      entry + 12,
+      v.len()
+    ));
+  }
+  let attr_count = attrs_data.len();
+  let wat = format!(
+    r#"(component
+      (import "wasi:clocks/wall-clock@0.2.0" (instance $wc
+        (type $dt-def (record (field "seconds" u64) (field "nanoseconds" u32)))
+        (export "datetime" (type $dt (eq $dt-def)))
+      ))
+      (alias export $wc "datetime" (type $dt))
+      (import "wasi:otel/types@0.2.0-rc.2" (instance $ot-types
+        (type $kv-def (record (field "key" string) (field "value" string)))
+        (export "key-value" (type $kv (eq $kv-def)))
+        (type $scope-def (record (field "name" string) (field "version" (option string)) (field "schema-url" (option string)) (field "attributes" (list $kv))))
+        (export "instrumentation-scope" (type $scope (eq $scope-def)))
+      ))
+      (alias export $ot-types "key-value" (type $kv))
+      (alias export $ot-types "instrumentation-scope" (type $scope))
+      (import "wasi:otel/tracing@0.2.0-rc.2" (instance $ot-trace
+        (alias outer 1 $dt (type $tdt))
+        (alias outer 1 $kv (type $tkv))
+        (alias outer 1 $scope (type $tscope))
+        (type $tf (flags "sampled"))
+        (export "trace-flags" (type $trace-flags (eq $tf)))
+        (type $sc (record (field "trace-id" string) (field "span-id" string) (field "trace-flags" $trace-flags) (field "is-remote" bool) (field "trace-state" (list (tuple string string)))))
+        (export "span-context" (type $span-context (eq $sc)))
+        (type $sk (enum "client" "server" "producer" "consumer" "internal"))
+        (export "span-kind" (type $span-kind (eq $sk)))
+        (type $ev (record (field "name" string) (field "time" $tdt) (field "attributes" (list $tkv))))
+        (export "event" (type $event (eq $ev)))
+        (type $lk (record (field "span-context" $span-context) (field "attributes" (list $tkv))))
+        (export "link" (type $link (eq $lk)))
+        (type $st (variant (case "unset") (case "ok") (case "error" string)))
+        (export "status" (type $status (eq $st)))
+        (type $sd (record
+          (field "name" string)
+          (field "span-context" $span-context)
+          (field "parent-span-id" string)
+          (field "span-kind" $span-kind)
+          (field "start-time" $tdt)
+          (field "end-time" $tdt)
+          (field "attributes" (list $tkv))
+          (field "events" (list $event))
+          (field "links" (list $link))
+          (field "status" $status)
+          (field "instrumentation-scope" $tscope)
+          (field "dropped-attributes" u32)
+          (field "dropped-events" u32)
+          (field "dropped-links" u32)
+        ))
+        (export "span-data" (type $span-data (eq $sd)))
+        (export "on-end" (func (param "span-data" $span-data)))
+      ))
+      {mem}
+      (core func $c-on-end (canon lower (func $ot-trace "on-end") (memory $memory)))
+      (core module $impl
+        (import "env" "memory" (memory 2))
+        (import "env" "on-end" (func $on-end (param i32)))
+        (func (export "apply") (param i32 i32) (result i32) {ok_unit})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {ok_unit})
+        (func (export "dispose"))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          {stores}
+          ;; span-data struct at 8192 (zero-initialized).
+          (memory.fill (i32.const 8192) (i32.const 0) (i32.const 256))
+          ;; name (offset 0)
+          (i32.store (i32.const 8192) (i32.const 1088)) (i32.store (i32.const 8196) (i32.const 9))
+          ;; span-context.trace-id (offset 8), span-id (offset 16)
+          (i32.store (i32.const 8200) (i32.const 1024)) (i32.store (i32.const 8204) (i32.const 32))
+          (i32.store (i32.const 8208) (i32.const 1064)) (i32.store (i32.const 8212) (i32.const 16))
+          ;; attributes list (ptr at offset 80, len at offset 84)
+          (i32.store (i32.const 8272) (i32.const 4096)) (i32.store (i32.const 8276) (i32.const {attr_count}))
+          (call $on-end (i32.const 8192))
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 0))
+          (i32.store (i32.const 264) (i32.const 0))
+          (i32.const 256)
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "on-end" (func $c-on-end))
+      ))))
+      {lifts}
+    )"#,
+    mem = common::mem_mod_wat(2, 16384, &data_segs),
+    ok_unit = common::OK_UNIT_WAT,
+    lifts = common::GUEST_LIFTS_AND_EXPORT_WAT,
+  );
+  let ctx = Context::new();
+  let spans: Arc<Mutex<Vec<WasmSpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
+  let s_cb = Arc::clone(&spans);
+  let obs = WasmPluginObserver::new().with_on_span(move |s| s_cb.lock().unwrap().push(s.clone()));
+  let loader = permissive_loader(WasmResourceLimits { max_span_string_bytes: 12, ..WasmResourceLimits::default() });
+  let compiled = compile_bytes(&loader, "otel-json-edges", wat::parse_str(&wat).unwrap(), CompileOptions::default()).await.unwrap();
+  let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), Some(obs)).await;
+  handle.call_service("otel", "edges", Vec::new()).await.unwrap();
+  {
+    let recorded = spans.lock().unwrap();
+    let span = recorded.iter().find(|s| s.name == "edge-span").expect("recorded edge-span");
+    assert_eq!(
+      span.attributes,
+      vec![
+        ("esc".into(), "a\n\"b".into()),
+        ("surr".into(), "😀".into()),
+        ("bad".into(), "\"\\x\"".into()),
+        ("plain".into(), "raw_val".into()),
+        ("big_ok".into(), "abcdefghijkl".into()),
+        ("big_bad".into(), "\"ab\"cdxxxxxx".into()),
+      ]
+    );
+  }
+  fiber.dispose().await.unwrap();
+}
