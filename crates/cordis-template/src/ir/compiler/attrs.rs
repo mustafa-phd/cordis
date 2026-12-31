@@ -1,7 +1,7 @@
+use super::expr::trim_with_lead;
 use super::{BlockMode, Scanner, is_stop_kw, is_tag_end, strip_kw_rel};
 use crate::{
   error::{SourceSpan, TemplateError},
-  expr::trim_with_lead,
   ir::{EscapeContext, ExprId, IrOp, SanitizedAttrKind},
 };
 use cordis_ssr::{

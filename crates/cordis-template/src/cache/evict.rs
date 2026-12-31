@@ -154,7 +154,7 @@ impl TemplateCache {
       }
     }
   }
-  pub(crate) fn evict_paths(&mut self, paths: &[Option<&Path>]) -> Vec<TemplateId> {
+  pub(super) fn evict_paths(&mut self, paths: &[Option<&Path>]) -> Vec<TemplateId> {
     let (mut targets, mut waiting, mut norms) = (Vec::new(), Vec::new(), Vec::new());
     for p in paths.iter().flatten() {
       let norm = normalize_path_cow(p);
@@ -172,7 +172,7 @@ impl TemplateCache {
     self.evict_targets(targets, waiting)
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn has_paths(&self, paths: &[Option<&Path>]) -> bool {
+  fn has_paths(&self, paths: &[Option<&Path>]) -> bool {
     paths.iter().flatten().any(|p| {
       let norm = normalize_path_cow(p);
       let n = norm.as_ref();
@@ -197,7 +197,7 @@ impl TemplateCache {
       .is_some_and(|(e, a)| a.tpl.imports.iter().any(|imp| resolve_rel_path(&e.path, &imp.path).is_some_and(|dp| dp.as_path() != e.path.as_ref() && pred(dp.as_path()))))
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn has_dir_prefixes(&self, prefixes: &[Option<&Path>], strict: bool) -> bool {
+  fn has_dir_prefixes(&self, prefixes: &[Option<&Path>], strict: bool) -> bool {
     let entry_dirs = self.entry_dirs();
     prefixes.iter().flatten().any(|p| {
       let norm = normalize_path_cow(p);
@@ -213,11 +213,11 @@ impl TemplateCache {
     })
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn evict_dir_prefixes(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Vec<TemplateId> {
+  fn evict_dir_prefixes(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Vec<TemplateId> {
     self.evict_dir_prefixes_if_any(prefixes, include_relative).unwrap_or_default()
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn evict_dir_prefixes_if_any(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Option<Vec<TemplateId>> {
+  fn evict_dir_prefixes_if_any(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Option<Vec<TemplateId>> {
     let (mut targets, mut seen_targets) = (Vec::new(), None::<FastSet<TemplateId>>);
     let (mut waiting, mut seen_waiting) = (Vec::new(), None::<FastSet<TemplateId>>);
     let mut match_all = false;
@@ -264,4 +264,25 @@ impl TemplateCache {
     }
     (!(targets.is_empty() && waiting.is_empty())).then(|| self.evict_targets(targets, waiting))
   }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(super) fn apply_watch_evict(cache: &std::sync::RwLock<Self>, op: WatchEvict<'_>) -> Option<Vec<TemplateId>> {
+    match op {
+      WatchEvict::Paths(keys) => Some(if cordis_core::lock::read(cache).has_paths(keys) { cordis_core::lock::write(cache).evict_paths(keys) } else { Vec::new() }),
+      WatchEvict::Dir { prefixes, include_relative, check_first, non_empty } => {
+        if check_first {
+          let has = cordis_core::lock::read(cache).has_dir_prefixes(prefixes, false);
+          has.then(|| cordis_core::lock::write(cache).evict_dir_prefixes(prefixes, include_relative)).filter(|e| !non_empty || !e.is_empty())
+        } else if include_relative {
+          Some(cordis_core::lock::write(cache).evict_dir_prefixes(prefixes, true))
+        } else {
+          cordis_core::lock::write(cache).evict_dir_prefixes_if_any(prefixes, false)
+        }
+      }
+    }
+  }
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) enum WatchEvict<'a> {
+  Paths(&'a [Option<&'a Path>]),
+  Dir { prefixes: &'a [Option<&'a Path>], include_relative: bool, check_first: bool, non_empty: bool },
 }

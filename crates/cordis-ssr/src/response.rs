@@ -1,12 +1,15 @@
 use crate::{
   error::SsrError,
+  escape::escape_attr,
   http::{ascii_lower_stack, is_html_limited_bot, is_protocol_relative, is_valid_http_field_value, is_valid_http_token},
+  stream::FALLBACK,
 };
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use cordis_integrity::{InlineMap, blake3_hash, encode_hex_lower_stack};
 use serde::Deserialize;
 use std::{
+  borrow::Cow,
   fmt,
   future::Future,
   pin::Pin,
@@ -224,7 +227,7 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> Future for TimeoutFutur
     if self.abort.as_mut().is_some_and(|reg| reg.poll_aborted(Some(cx))) { Poll::Ready(Err(SsrError::Aborted)) } else { Poll::Pending }
   }
 }
-pub(crate) async fn await_timeout<T, F: Future<Output = Result<T, SsrError>>>(
+async fn await_timeout<T, F: Future<Output = Result<T, SsrError>>>(
   fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &'static str, id: u64, abort: Option<AbortSignal>,
 ) -> Result<T, SsrError> {
   #[cfg(not(target_arch = "wasm32"))]
@@ -400,7 +403,7 @@ impl ResponseMeta {
       return (None, false);
     }
     let mut g = lock(&self.0.state);
-    (g.late_redirect.take(), std::mem::take(&mut g.late_not_found))
+    (g.late_redirect.take().filter(|loc| is_safe_late_meta_redirect(loc)), std::mem::take(&mut g.late_not_found))
   }
   pub fn insert_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
     self.push_header(name.into(), value.into(), true)
@@ -569,7 +572,7 @@ pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
   Err(SsrError::from("non-WASI wasm32 has no OS CSPRNG; supply a nonce generator via RenderOptions::with_nonce_generator or RenderOptions::try_for_request_with, or set NoncePolicy::Disabled"))
 }
-pub(crate) fn is_safe_redirect_location(loc: &str) -> bool {
+fn is_safe_redirect_location(loc: &str) -> bool {
   let trimmed = loc.trim_start_matches(|c: char| (c as u32) <= 0x20);
   if trimmed.is_empty() || is_protocol_relative(trimmed) || trimmed.starts_with(['\\', '\'', '"']) {
     return false;
@@ -580,7 +583,7 @@ pub(crate) fn is_safe_redirect_location(loc: &str) -> bool {
   }
   true
 }
-pub(crate) fn is_safe_late_meta_redirect(loc: &str) -> bool {
+fn is_safe_late_meta_redirect(loc: &str) -> bool {
   is_safe_redirect_location(loc) && !loc.as_bytes().iter().any(|&b| matches!(b, b'\'' | b'"' | b';'))
 }
 pub fn is_valid_csp_nonce(nonce: &str) -> bool {
@@ -588,7 +591,7 @@ pub fn is_valid_csp_nonce(nonce: &str) -> bool {
   let pad = b.iter().rev().take_while(|&&c| c == b'=').count();
   pad <= 2 && pad < b.len() && b[..b.len() - pad].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'-' | b'_'))
 }
-pub(crate) fn is_valid_identifier_prefix(prefix: &str) -> bool {
+fn is_valid_identifier_prefix(prefix: &str) -> bool {
   let b = prefix.as_bytes();
   b.len() <= 64 && b.iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) && !b.windows(2).any(|w| w == b"--")
 }
@@ -599,7 +602,7 @@ pub(crate) fn validate_identifier_prefix(prefix: Option<&str>) -> Result<&str, S
     Some(_) => Err(SsrError::from("invalid identifier_prefix")),
   }
 }
-pub(crate) fn compute_error_digest(err: &SsrError) -> String {
+fn compute_error_digest(err: &SsrError) -> String {
   const DOMAIN: &str = "cordis-ssr:error-digest:v1\0";
   let mut input = String::with_capacity(DOMAIN.len() + 64);
   input.push_str(DOMAIN);
@@ -612,7 +615,7 @@ pub(crate) fn compute_error_digest(err: &SsrError) -> String {
   }
   out
 }
-pub(crate) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> Result<Option<&str>, SsrError> {
+fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> Result<Option<&str>, SsrError> {
   match (nonce, policy) {
     (Some(n), _) if is_valid_csp_nonce(n) => Ok(Some(n)),
     (Some(_), _) => Err(SsrError::from("invalid CSP nonce")),
@@ -770,12 +773,31 @@ impl RenderOptions {
     notify_shell_error: on_shell_error(err: &SsrError),
     notify_all_ready: on_all_ready(),
   );
-  pub(crate) fn notify_error_with_digest(&self, err: &SsrError) -> Option<String> {
+  pub fn notify_error_with_digest(&self, err: &SsrError) -> Option<String> {
     self.notify_error(err);
     if let Some(digest) = self.on_error_digest.as_ref().and_then(|cb| cb(err)) {
       return Some(digest);
     }
     (self.error_redaction == ErrorRedaction::Redact).then(|| compute_error_digest(err))
+  }
+  pub fn fallback_html_for_error(&self, err: &SsrError, digest: Option<&str>) -> Cow<'static, str> {
+    if let Some(f) = self.error_fallback_with_digest.as_ref() {
+      return Cow::Owned(f(err, digest));
+    }
+    if let Some(f) = self.error_fallback.as_ref() {
+      return Cow::Owned(f(err));
+    }
+    match digest {
+      Some(d) => {
+        let escaped = escape_attr(d);
+        let mut out = String::with_capacity(FALLBACK.len() + 28 + escaped.len());
+        out.push_str("<section role=\"alert\" data-cordis-error-digest=\"");
+        out.push_str(&escaped);
+        out.push_str("\"><p>This section is temporarily unavailable.</p></section>");
+        Cow::Owned(out)
+      }
+      None => Cow::Borrowed(FALLBACK),
+    }
   }
   pub async fn await_boundary<T, F: Future<Output = Result<T, SsrError>>>(&self, fut: F) -> Result<T, SsrError> {
     await_timeout(fut, self.boundary_timeout, self.render_timeout, "boundary", 0, self.abort_signal.clone()).await

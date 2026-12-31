@@ -1,5 +1,5 @@
 use super::{
-  MAX_BLOCKING_DEPTH, Pend, PendingOutcome, StreamCore, SuspFut, To, assemble_sync_final, check_aborted,
+  AttrCollector, MAX_BLOCKING_DEPTH, Pend, PendingOutcome, StreamCore, SuspFut, To, assemble_sync_final, check_aborted,
   engine::{BoundaryOutcome, InFlight, PendingBoundary, resolve_boundary_outcome},
   in_order::InOrderMode,
   limit_err, make_to, remaining, validate_bootstrap, validate_opt_nonce,
@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
   error::SsrError,
-  head::{AttrCollector, LinkHeaderSet},
+  head::LinkHeaderSet,
   html::{ClientDirective, Html},
   response::{AbortRegistration, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, NoncePolicy, RenderOptions, TimeoutFuture, validate_identifier_prefix},
   scan::Html5Scanner,
@@ -90,7 +90,7 @@ impl<'a> BlockScan<'a> {
         self.bytes <= self.max_bytes || self.fail("output bytes", self.max_bytes)
       }
       Html::TypedChunk(c) if !in_fb => {
-        self.bytes = self.bytes.saturating_add(c.0.len());
+        self.bytes = self.bytes.saturating_add(c.as_str().len());
         self.bytes <= self.max_bytes || self.fail("output bytes", self.max_bytes)
       }
       _ => visit_html_children_mut(node, |c, sub_fb| self.visit(c, depth + 1, in_fb || sub_fb)),
@@ -176,7 +176,7 @@ fn render_to_string_sync_pass(html: Html, opts: Option<&RenderOptions>) -> Resul
   if !bw.in_order {
     let (pre_len, (hoisted_nodes, root_attrs)) = (shell_bytes(&bw.hs.shell), bw.hs.hoisted.finish(None));
     if let Some(o) = opts.filter(|o| o.emit_link_headers && (!hoisted_nodes.is_empty() || has_bootstrap)) {
-      LinkHeaderSet::default().collect(Some(&hoisted_nodes), &o.bootstrap_scripts, &o.bootstrap_modules, |hdr| {
+      LinkHeaderSet::default().collect(Some(&hoisted_nodes), &o.bootstrap_scripts, &o.bootstrap_modules, &[], |hdr| {
         o.response.append_validated_link_header(hdr);
       });
     }
@@ -223,7 +223,7 @@ async fn render_to_string_async_tail(outcome: AsyncRender, opts: Option<&RenderO
     }
     AsyncRender::Body(state) => {
       let AsyncBodyPayload { hs, segs, pend, blocked_slots: blocked, slot_scanners: scanners, has_island } = *state;
-      core.synthesize_links_with(Some(hs.hoisted.nodes()));
+      core.synthesize_links_with(Some(hs.hoisted.as_ref()));
       core.synthesize_links_from_segs(&segs, &[]);
       core.register_buffered_pending(pend, false, &blocked, scanners);
       let mut io = InOrderMode::from_blocking(hs, has_island, segs_bytes(&segs));

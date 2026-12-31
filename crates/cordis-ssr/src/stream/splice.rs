@@ -1,16 +1,16 @@
 use super::{
-  check_max_bytes, runtime_len,
+  AttrCollector, check_max_bytes, require_script_nonce, runtime_len,
   walk::{HeadShell, WalkBudget, write_one_elem_attr},
   write_runtime_body,
 };
 use crate::{
   error::SsrError,
   escape::{escape_attr, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content},
-  head::{AttrCollector, AttrCollectorMap, DEFAULT_MAX_HEAD_ELEMENTS},
+  head::{AttrCollectorMap, DEFAULT_MAX_HEAD_ELEMENTS},
   http::{is_same_origin_path, is_valid_http_field_value},
-  response::{DEFAULT_MAX_OUTPUT_BYTES, NoncePolicy, RenderOptions, require_script_nonce},
+  response::{DEFAULT_MAX_OUTPUT_BYTES, NoncePolicy, RenderOptions},
   sanitize::{AttrKind, classify_attr},
-  scan::{decode_entities, find_doc_markers, for_each_html_attr},
+  scan::{Html5Op, Html5Scanner, Html5State, decode_entities, find_doc_markers, for_each_html_attr},
 };
 use cordis_integrity::ascii::push_u64;
 use std::{borrow::Cow, prelude::v1::*};
@@ -61,27 +61,27 @@ pub(super) fn find_closing_tail_start_with_head(s: &str, head_prefix: Option<(&H
   if let Some(ok) = known_root_data(idx) {
     return ok.then_some(idx);
   }
-  let mut scan = crate::scan::Html5Scanner::default();
+  let mut scan = Html5Scanner::default();
   match head_prefix {
     Some(((Some(pre), close_tag), head_html)) => {
-      scan.feed_raw(pre);
-      scan.feed_raw(head_html);
+      scan.apply(Html5Op::FeedRaw(pre));
+      scan.apply(Html5Op::FeedRaw(head_html));
       if let Some(tag) = close_tag {
-        scan.feed_raw("</");
-        scan.feed_raw(tag);
-        scan.feed_raw(">");
+        scan.apply(Html5Op::FeedRaw("</"));
+        scan.apply(Html5Op::FeedRaw(tag));
+        scan.apply(Html5Op::FeedRaw(">"));
       }
-      scan.feed_raw(&s[..idx]);
+      scan.apply(Html5Op::FeedRaw(&s[..idx]));
     }
     Some(((None, _), head_html)) if !head_html.is_empty() => {
       let head_pos = find_doc_markers(&s[..idx], true, false, false).0.unwrap_or(0);
-      scan.feed_raw(&s[..head_pos]);
-      scan.feed_raw(head_html);
-      scan.feed_raw(&s[head_pos..idx]);
+      scan.apply(Html5Op::FeedRaw(&s[..head_pos]));
+      scan.apply(Html5Op::FeedRaw(head_html));
+      scan.apply(Html5Op::FeedRaw(&s[head_pos..idx]));
     }
-    _ => scan.feed_raw(&s[..idx]),
+    _ => scan.apply(Html5Op::FeedRaw(&s[..idx])),
   }
-  scan.is_root_data().then_some(idx)
+  Html5State::from(&scan).is_root_data.then_some(idx)
 }
 pub(super) fn write_tpl_open(o: &mut String, id_prefix: &str, user_prefix: &str, id: u64, dup_attr: Option<&str>, suffix: &str) {
   o.reserve(48 + user_prefix.len() * 2 + suffix.len());
@@ -106,7 +106,7 @@ pub(super) fn merge_attrs(dst: &mut [AttrCollector; 2], src: [AttrCollector; 2])
     if d.entries.is_empty() {
       *d = s;
     } else if !s.entries.is_empty() {
-      d.extend_capped(s.entries, DEFAULT_MAX_HEAD_ELEMENTS);
+      d.extend(s.entries);
     }
   }
 }
@@ -118,7 +118,7 @@ fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes
     if scanned > MAX_RAW_ROOT_ATTR_SCAN {
       return true;
     }
-    raw_entries.push_capped(Cow::Borrowed(n), Cow::Borrowed(v.unwrap_or("")), DEFAULT_MAX_HEAD_ELEMENTS);
+    raw_entries.extend([(Cow::Borrowed(n), Cow::Borrowed(v.unwrap_or("")))]);
     false
   });
   let (hs, mut budget) = (&hoisted.entries, WalkBudget::new(base_bytes, max_output_bytes, None));

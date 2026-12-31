@@ -4,11 +4,11 @@ mod ns;
 
 use crate::{
   escape::{first_mask_offset, has_zero_byte},
-  sanitize::{TagFlags, has_ascii_prefix},
+  sanitize::{TagFlag, TagFlags, has_ascii_prefix},
 };
 pub use entities::{decode_entities, decode_entities_strict, decode_named_entity};
 pub use html5::{CleanHtmlScanState, CleanHtmlValidator, scan_clean_html_chunk};
-pub(crate) use html5::{Html5Scanner, TemplateScanState};
+pub(crate) use html5::{Html5Op, Html5Scanner, Html5State, TemplateScanState};
 use memchr::{memchr, memchr2, memchr3};
 use ns::{FixedNsScope, Stack, TagMatch, TagPending, VecNsScope, foreign_raw_kind};
 use std::prelude::v1::*;
@@ -52,7 +52,7 @@ const fn is_ascii_ws(c: u8) -> bool {
   (BYTE_CLASS[c as usize] & B_WS) != 0
 }
 #[inline]
-pub(crate) fn is_tag_match(s: &str, pre: &str, tag: &[u8], allow_eof: bool) -> bool {
+fn is_tag_match(s: &str, pre: &str, tag: &[u8], allow_eof: bool) -> bool {
   s.strip_prefix(pre).is_some_and(|a| has_ascii_prefix(a, tag) && a.as_bytes().get(tag.len()).map_or(allow_eof, |&c| is_boundary_byte(c)))
 }
 #[inline]
@@ -510,13 +510,13 @@ fn find_doc_markers_inner(s: &str, want_head: bool, want_html: bool, want_body: 
   let (mut head_close, mut html_span, mut body_span) = (None, None, None);
   if want_head || want_html || want_body {
     let _ = Html5Scanner::scan_tags::<true, false, _>(s, |is_open, tag, pos, attr_start, attr_end, _| {
-      let flags = TagFlags::classify(tag);
-      if is_open && flags.has(TagFlags::BODY) {
+      let flags = TagFlags::from(tag);
+      if is_open && flags.has(TagFlag::Body) {
         body_span = body_span.or_else(|| want_body.then_some((attr_start, attr_end)));
         return Some(());
-      } else if is_open && want_html && flags.has(TagFlags::HTML) {
+      } else if is_open && want_html && flags.has(TagFlag::Html) {
         html_span.get_or_insert((attr_start, attr_end));
-      } else if !is_open && want_head && flags.has(TagFlags::HEAD) {
+      } else if !is_open && want_head && flags.has(TagFlag::Head) {
         head_close.get_or_insert(pos);
       }
       ((!want_head || head_close.is_some()) && (!want_html || html_span.is_some()) && (!want_body || body_span.is_some())).then_some(())

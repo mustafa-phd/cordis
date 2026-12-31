@@ -1,8 +1,8 @@
 use crate::{
   error::SsrError,
-  html::{Attrs, Html, document, fragment, h, raw},
+  html::{Html, document, fragment, h, raw},
   http::{ascii_lower_stack, format_link_header},
-  response::{AbortSignal, ErrorMode, RenderOptions, ResponseMeta, await_timeout},
+  response::{AbortSignal, ErrorMode, RenderOptions, ResponseMeta, TimeoutFuture},
   sanitize::sanitize_precedence,
 };
 use cordis_integrity::{Blake3Hasher, InlineMap, blake3_hash, encode_hex_lower};
@@ -27,7 +27,7 @@ pub(crate) enum HeadKey {
   DnsPrefetch(Cow<'static, str>),
 }
 impl HeadKey {
-  pub(crate) fn is_normalized(&self) -> bool {
+  fn is_normalized(&self) -> bool {
     let is_lower = |s: &str| !s.bytes().any(|b| b.is_ascii_uppercase());
     match self {
       Self::MetaName(s) | Self::MetaProp(s) | Self::MetaHttpEquiv(s) => is_lower(s),
@@ -47,7 +47,7 @@ struct LinkAttrs<'a> {
   as_val: LinkAttr<'a>,
   crossorigin: LinkAttr<'a>,
 }
-fn extract_link_attrs(attrs: &Attrs) -> LinkAttrs<'_> {
+fn extract_link_attrs<'a>(attrs: &'a [(Cow<'static, str>, Cow<'static, str>)]) -> LinkAttrs<'a> {
   let (mut rel, mut href, mut as_val, mut crossorigin) = (None, None, None, None);
   for (k, v) in attrs {
     match k.len() {
@@ -84,7 +84,7 @@ fn style_content_hash(children: &[Html]) -> Option<String> {
   }
   Some(encode_hex_lower(&hasher.finalize().as_bytes()[..12]))
 }
-fn extract_style_key(attrs: &Attrs, children: &[Html]) -> Option<(Cow<'static, str>, bool)> {
+fn extract_style_key(attrs: &[(Cow<'static, str>, Cow<'static, str>)], children: &[Html]) -> Option<(Cow<'static, str>, bool)> {
   let mut href = None;
   for (k, v) in attrs {
     if k.len() == 14 && k.eq_ignore_ascii_case("data-cordis-sk") && !v.is_empty() {
@@ -183,15 +183,17 @@ fn set_insert<K: Eq + Hash>(s: &mut InlineSet<K>, k: K) -> bool {
 }
 #[derive(Default)]
 pub(crate) struct HeadKeySet(InlineSet<HeadKey>);
-impl HeadKeySet {
-  pub(crate) fn to_vec(&self) -> Vec<HeadKey> {
+impl From<&HeadKeySet> for Vec<HeadKey> {
+  fn from(set: &HeadKeySet) -> Self {
     let mut out = Vec::new();
-    if let Some(map) = self.0.as_deref() {
+    if let Some(map) = set.0.as_deref() {
       map.keys().for_each(|k| out.push(k.clone()));
     }
     out
   }
-  pub(crate) fn from_vec(keys: Vec<HeadKey>) -> Self {
+}
+impl From<Vec<HeadKey>> for HeadKeySet {
+  fn from(keys: Vec<HeadKey>) -> Self {
     let mut set = Self::default();
     for k in keys {
       set_insert(&mut set.0, k);
@@ -199,20 +201,33 @@ impl HeadKeySet {
     set
   }
 }
+impl TryFrom<&[HeadKey]> for HeadKeySet {
+  type Error = ();
+  fn try_from(keys: &[HeadKey]) -> Result<Self, ()> {
+    if keys.len() > DEFAULT_MAX_HEAD_ELEMENTS {
+      return Err(());
+    }
+    let mut set = Self::default();
+    for k in keys {
+      if !k.is_normalized() || !set_insert(&mut set.0, k.clone()) {
+        return Err(());
+      }
+    }
+    Ok(set)
+  }
+}
 #[derive(Default)]
 pub(crate) struct LinkHeaderSet(InlineSet<String>);
 impl LinkHeaderSet {
-  pub(crate) fn insert(&mut self, hdr: String) -> bool {
-    set_insert(&mut self.0, hdr)
-  }
-  pub(crate) fn collect(&mut self, nodes: Option<&[Html]>, scripts: &[String], modules: &[String], mut on_header: impl FnMut(String)) {
+  pub(crate) fn collect(&mut self, nodes: Option<&[Html]>, scripts: &[String], modules: &[String], extra_raw: &[String], mut on_header: impl FnMut(String)) {
     let mut push = |hdr: String| {
-      let map = self.0.get_or_insert_with(Default::default);
-      if map.get(hdr.as_str()).is_none() {
-        map.insert_if_absent(hdr.clone(), ());
+      if set_insert(&mut self.0, hdr.clone()) {
         on_header(hdr);
       }
     };
+    for hdr in extra_raw {
+      push(hdr.clone());
+    }
     if let Some(nodes) = nodes {
       let mut stack: Vec<_> = nodes.iter().rev().map(|n| (0usize, n)).collect();
       while let Some((depth, node)) = stack.pop() {
@@ -237,10 +252,9 @@ impl LinkHeaderSet {
 }
 #[derive(Default)]
 pub(crate) struct AttrCollectorMap<'a> {
-  pub(crate) entries: Vec<(Cow<'a, str>, Cow<'a, str>)>,
+  pub entries: Vec<(Cow<'a, str>, Cow<'a, str>)>,
   index: Option<Box<InlineMap<Cow<'a, str>, usize>>>,
 }
-pub(crate) type AttrCollector = AttrCollectorMap<'static>;
 impl<'a> AttrCollectorMap<'a> {
   #[inline]
   pub(crate) fn find_index(&self, name: &str) -> Option<usize> {
@@ -254,7 +268,7 @@ impl<'a> AttrCollectorMap<'a> {
     }
     map.get(name.to_ascii_lowercase().as_str()).copied()
   }
-  pub(crate) fn push_capped(&mut self, key: Cow<'a, str>, val: Cow<'a, str>, max_len: usize) {
+  fn push_capped(&mut self, key: Cow<'a, str>, val: Cow<'a, str>, max_len: usize) {
     let key = cow_lower(key);
     if let Some(&idx) = self.index.as_deref().and_then(|m| m.get(&key)) {
       if key.as_ref() != "class" {
@@ -269,9 +283,11 @@ impl<'a> AttrCollectorMap<'a> {
       self.entries.push((key, val));
     }
   }
-  pub(crate) fn extend_capped(&mut self, attrs: impl IntoIterator<Item = (Cow<'a, str>, Cow<'a, str>)>, max_len: usize) {
-    for (k, v) in attrs {
-      self.push_capped(k, v, max_len);
+}
+impl<'a> Extend<(Cow<'a, str>, Cow<'a, str>)> for AttrCollectorMap<'a> {
+  fn extend<T: IntoIterator<Item = (Cow<'a, str>, Cow<'a, str>)>>(&mut self, iter: T) {
+    for (k, v) in iter {
+      self.push_capped(k, v, DEFAULT_MAX_HEAD_ELEMENTS);
     }
   }
 }
@@ -279,8 +295,13 @@ impl<'a> AttrCollectorMap<'a> {
 pub(crate) struct HeadCollector {
   nodes: Vec<Html>,
   keys: Option<Box<InlineMap<HeadKey, usize>>>,
-  root_attrs: [AttrCollector; 2],
+  root_attrs: [AttrCollectorMap<'static>; 2],
   has_precedence: bool,
+}
+impl AsRef<[Html]> for HeadCollector {
+  fn as_ref(&self) -> &[Html] {
+    &self.nodes
+  }
 }
 impl Extend<Html> for HeadCollector {
   fn extend<I: IntoIterator<Item = Html>>(&mut self, items: I) {
@@ -294,13 +315,10 @@ impl Extend<Html> for HeadCollector {
   }
 }
 impl HeadCollector {
-  pub(crate) fn nodes(&self) -> &[Html] {
-    &self.nodes
-  }
   fn push_or_descend(&mut self, mut n: Html, depth: usize, stack: &mut Vec<(usize, Html)>) {
     match &mut n {
-      Html::HtmlAttrs(a) => self.root_attrs[0].extend_capped(std::mem::take(a), DEFAULT_MAX_HEAD_ELEMENTS),
-      Html::BodyAttrs(a) => self.root_attrs[1].extend_capped(std::mem::take(a), DEFAULT_MAX_HEAD_ELEMENTS),
+      Html::HtmlAttrs(a) => self.root_attrs[0].extend(std::mem::take(a)),
+      Html::BodyAttrs(a) => self.root_attrs[1].extend(std::mem::take(a)),
       Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
       Html::Empty | Html::Fragment(_) | Html::Head(_) => {}
       other if self.nodes.len() < DEFAULT_MAX_HEAD_ELEMENTS => {
@@ -330,7 +348,7 @@ impl HeadCollector {
       _ => {}
     }
   }
-  pub(crate) fn finish(&mut self, seen: Option<&mut HeadKeySet>) -> (Vec<Html>, [AttrCollector; 2]) {
+  pub(crate) fn finish(&mut self, seen: Option<&mut HeadKeySet>) -> (Vec<Html>, [AttrCollectorMap<'static>; 2]) {
     let mut nodes = std::mem::take(&mut self.nodes);
     let has_prec = std::mem::take(&mut self.has_precedence);
     if let Some(seen) = seen
@@ -372,7 +390,7 @@ impl HeadCollector {
     }
     (nodes, std::mem::take(&mut self.root_attrs))
   }
-  fn push_root_attrs(dst: &mut Vec<Html>, [ha, ba]: [AttrCollector; 2]) {
+  fn push_root_attrs(dst: &mut Vec<Html>, [ha, ba]: [AttrCollectorMap<'static>; 2]) {
     dst.extend((!ha.entries.is_empty()).then_some(Html::HtmlAttrs(ha.entries)));
     dst.extend((!ba.entries.is_empty()).then_some(Html::BodyAttrs(ba.entries)));
   }
@@ -429,7 +447,7 @@ impl RenderHead {
   /// Collects deduplicated RFC 8288 HTTP `Link` preload header values from synchronous head hooks.
   pub fn collect_link_headers(&self, info: &PageInfo) -> Vec<String> {
     let (mut s, mut o) = (LinkHeaderSet::default(), Vec::new());
-    s.collect(Some(&self.collect(info)), &[], &[], |h| o.push(h));
+    s.collect(Some(&self.collect(info)), &[], &[], &[], |h| o.push(h));
     o
   }
   pub async fn collect_async(&self, info: &PageInfo) -> Vec<Html> {
@@ -463,14 +481,14 @@ impl RenderHead {
     if ha.entries.is_empty() && ba.entries.is_empty() {
       return document(lang, h("head").children(nodes), body);
     }
-    let mut html_merged = AttrCollector::default();
-    html_merged.extend_capped([(Cow::Borrowed("lang"), Cow::Borrowed(lang))].into_iter().chain(ha.entries), DEFAULT_MAX_HEAD_ELEMENTS);
+    let mut html_merged = AttrCollectorMap::default();
+    html_merged.extend([(Cow::Borrowed("lang"), Cow::Borrowed(lang))].into_iter().chain(ha.entries));
     if !ba.entries.is_empty() {
       if let Html::Element(tag, ref mut attrs, _) = body
         && tag.eq_ignore_ascii_case("body")
       {
-        let mut m = AttrCollector::default();
-        m.extend_capped(std::mem::take(attrs).into_iter().chain(ba.entries), DEFAULT_MAX_HEAD_ELEMENTS);
+        let mut m = AttrCollectorMap::default();
+        m.extend(std::mem::take(attrs).into_iter().chain(ba.entries));
         *attrs = m.entries;
       } else {
         body = Html::Fragment(vec![Html::BodyAttrs(ba.entries), body]);
@@ -507,7 +525,11 @@ impl RenderHead {
       .filter_map(|(i, hook)| match hook {
         HeadHook::Async(h) => {
           let fut = h(info);
-          Some(await_timeout(async move { Ok(fut.await) }, opts.boundary_timeout, opts.render_timeout, "head hook", i as u64, opts.abort_signal.clone()))
+          #[cfg(not(target_arch = "wasm32"))]
+          let has_rt = tokio::runtime::Handle::try_current().is_ok();
+          #[cfg(target_arch = "wasm32")]
+          let has_rt = false;
+          Some(TimeoutFuture::new_checked(Box::pin(async move { Ok(fut.await) }), opts.boundary_timeout, opts.render_timeout, "head hook", i as u64, has_rt, opts.abort_signal.clone()))
         }
         HeadHook::Sync(_) => None,
       })

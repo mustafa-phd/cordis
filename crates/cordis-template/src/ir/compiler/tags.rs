@@ -1,7 +1,7 @@
+use super::expr::trim_with_lead;
 use super::{Scanner, SlotTarget, attrs::map_attr_scan_err, tag_delim};
 use crate::{
   error::{SourceSpan, TemplateError},
-  expr::trim_with_lead,
   ir::{DEFAULT_SLOT, EscapeContext, IrOp, PropArg},
 };
 use cordis_ssr::{

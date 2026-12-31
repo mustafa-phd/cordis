@@ -1,18 +1,18 @@
 use super::{
-  DeferredErrPayload, PendingOutcome, StreamCore, apply_doc_splices, assemble_with_root_attrs, attrs_empty,
+  AttrCollector, DeferredErrPayload, PendingOutcome, StreamCore, apply_doc_splices, assemble_with_root_attrs, attrs_empty,
   blocking::walk_sync,
   check_max_bytes,
   engine::{BoundaryOutcome, DrainStop, resolve_boundary_outcome},
-  maybe_append_tail_scripts, merge_attrs, slot_index, slot_set, slot_take, tail_scripts_extra, validate_opt_nonce,
+  maybe_append_tail_scripts, merge_attrs, require_script_nonce, slot_index, slot_set, slot_take, tail_scripts_extra, validate_opt_nonce,
   walk::{BufferedWalk, HeadShell, HeadState, Seg, deferred_entry_bytes, push_segs_front, segs_bytes, shell_bytes, take_single_html_tagged},
   write_root_attr_tpls, write_tpl_open,
 };
 use crate::{
   error::SsrError,
-  head::{AttrCollector, DEFAULT_MAX_HEAD_ELEMENTS, HeadCollector},
-  html::{DeferredPayload, Html},
-  response::{ErrorMode, NoncePolicy, require_script_nonce},
-  scan::{Html5Scanner, TemplateScanState},
+  head::HeadCollector,
+  html::{DeferredPayload, Html, TemplateChunkFlags},
+  response::{ErrorMode, NoncePolicy},
+  scan::{Html5Op, Html5Scanner, Html5State, TemplateScanState},
 };
 use std::{
   borrow::Cow,
@@ -79,19 +79,23 @@ impl InOrderMode {
   }
   #[inline]
   fn blocks_inline_swap(&self) -> bool {
-    self.head_tmpl.as_ref().is_some_and(|t| t.blocks_slot_markers()) || (self.flushed && (self.out_scan.blocks_slot_markers() || self.out_scan.in_foreign() || self.out_scan.in_template()))
+    let st = Html5State::from(&self.out_scan);
+    self.head_tmpl.as_ref().is_some_and(|t| Html5State::from(&**t).blocks_slot_markers) || (self.flushed && (st.blocks_slot_markers || st.in_foreign || st.in_template))
   }
   #[inline]
   fn can_defer_inline_swap(&self) -> bool {
-    self.flushed && self.head_tmpl.is_none() && !self.out_scan.blocks_slot_markers() && (self.out_scan.in_foreign() || self.out_scan.in_template())
+    let st = Html5State::from(&self.out_scan);
+    self.flushed && self.head_tmpl.is_none() && !st.blocks_slot_markers && (st.in_foreign || st.in_template)
   }
   #[inline]
   fn blocks_deferred_data(&self) -> bool {
-    self.head_tmpl.as_ref().is_some_and(|t| t.blocks_slot_markers()) || self.out_scan.blocks_slot_markers() || self.out_scan.in_foreign() || self.out_scan.in_template()
+    let st = Html5State::from(&self.out_scan);
+    self.head_tmpl.as_ref().is_some_and(|t| Html5State::from(&**t).blocks_slot_markers) || st.blocks_slot_markers || st.in_foreign || st.in_template
   }
   #[inline]
   fn can_defer_deferred_data(&self) -> bool {
-    self.head_tmpl.is_none() && !self.out_scan.blocks_slot_markers() && (self.out_scan.in_foreign() || self.out_scan.in_template())
+    let st = Html5State::from(&self.out_scan);
+    self.head_tmpl.is_none() && !st.blocks_slot_markers && (st.in_foreign || st.in_template)
   }
   fn flush_deferred_swaps(&mut self, q: &mut VecDeque<Seg>, hoist_head: bool) {
     if !hoist_head || self.head_tmpl.is_some() {
@@ -135,22 +139,22 @@ impl InOrderMode {
   fn append_buffered_html(&mut self, h: String, clean: bool, out: &mut String, hoist_head: bool) {
     self.buffered_bytes = self.buffered_bytes.saturating_sub(h.len());
     if let Some(tmpl) = self.head_tmpl.as_mut() {
-      if clean && tmpl.is_root_data() {
+      if clean && Html5State::from(&**tmpl).is_root_data {
         if out.is_empty() {
           *out = h;
         } else {
           out.push_str(&h);
         }
       } else {
-        tmpl.push_raw(&h, out);
+        tmpl.push(Some((Cow::Owned(h), TemplateChunkFlags::EMPTY)), out);
       }
     } else {
       if !hoist_head {
         if !clean {
           self.head_dirty = true;
         }
-      } else if !(clean && self.out_scan.is_root_data()) {
-        self.out_scan.feed_raw(&h);
+      } else if !(clean && Html5State::from(&self.out_scan).is_root_data) {
+        self.out_scan.apply(Html5Op::FeedRaw(&h));
       }
       if out.is_empty() { *out = h } else { out.push_str(&h) }
     }
@@ -188,7 +192,7 @@ impl InOrderMode {
     }
     for (u, a) in self.unspliced_attrs.iter_mut().zip(&mut attrs) {
       if !a.entries.is_empty() && !u.entries.is_empty() {
-        u.extend_capped(std::mem::take(a).entries, DEFAULT_MAX_HEAD_ELEMENTS);
+        u.extend(std::mem::take(a).entries);
       }
     }
     if attrs_empty(&attrs) {
@@ -240,7 +244,7 @@ impl InOrderMode {
         }
         Seg::RootAttrs(is_body, a) => {
           let mut pair = [AttrCollector::default(), AttrCollector::default()];
-          pair[usize::from(is_body)].extend_capped(a, DEFAULT_MAX_HEAD_ELEMENTS);
+          pair[usize::from(is_body)].extend(a);
           self.push_root_attrs(core, out, hoist_head, &mut root_attrs, pair)?;
         }
         Seg::Head(v) if hoist_head && !self.flushed => self.hs.hoisted.extend(v),
@@ -271,13 +275,14 @@ impl InOrderMode {
           }
         }
         Seg::CloseHeadTemplate(hid) => {
-          if self.flushed && (self.out_scan.blocks_slot_markers() || self.out_scan.in_foreign() || self.out_scan.in_template()) {
+          let st = Html5State::from(&self.out_scan);
+          if self.flushed && (st.blocks_slot_markers || st.in_foreign || st.in_template) {
             self.head_tmpl = None;
             self.pending_late_attrs = [AttrCollector::default(), AttrCollector::default()];
             continue;
           }
           if let Some(mut tmpl) = self.head_tmpl.take() {
-            tmpl.finish(out);
+            tmpl.push(None, out);
           }
           out.push_str("</template>");
           let late = std::mem::take(&mut self.pending_late_attrs);
@@ -289,7 +294,7 @@ impl InOrderMode {
           core.emit_swap_rc(out, hid)?;
         }
         Seg::HeadTag(tag, ch) if hoist_head && !self.flushed => {
-          if !self.out_scan.is_root_data() {
+          if !Html5State::from(&self.out_scan).is_root_data {
             self.head_shell_dirty = true;
           }
           self.hs.capture_head_tag(tag, ch, out, None, true);
@@ -330,8 +335,8 @@ impl InOrderMode {
                   core.take_slot_scanner(id);
                   if let Some(tmpl) = self.head_tmpl.as_mut() {
                     match node {
-                      Html::Raw(fb) => tmpl.push_raw(fb, out),
-                      Html::TypedChunk(c) => tmpl.push_typed_chunk(std::mem::take(&mut c.0), c.1, out),
+                      Html::Raw(fb) => tmpl.push(Some((std::mem::take(fb), TemplateChunkFlags::EMPTY)), out),
+                      Html::TypedChunk(c) => tmpl.push(Some(std::mem::take(c).into()), out),
                       _ => {}
                     }
                   }
@@ -449,11 +454,11 @@ impl InOrderMode {
     let need_rescan = !is_final
       && !head_html.is_empty()
       && (self.head_shell_dirty
-        || !self.out_scan.is_root_data()
+        || !Html5State::from(&self.out_scan).is_root_data
         || (self.head_dirty && {
           let mut hs = Html5Scanner::default();
-          hs.feed_raw(&head_html);
-          !hs.is_root_data()
+          hs.apply(Html5Op::FeedRaw(&head_html));
+          !Html5State::from(&hs).is_root_data
         }));
     let (mut chunk, ok) = if shell.0.is_some() || shell.1.is_some() || !out.is_empty() || !head_html.is_empty() {
       let (c, ok) = assemble_with_root_attrs(shell, head_html, out, &attrs, tail_scripts_extra(need_island, boot, core.opts.nonce.as_deref()), max_bytes)?;
@@ -475,7 +480,7 @@ impl InOrderMode {
         self.flushed = true;
         if need_rescan {
           self.out_scan = Html5Scanner::default();
-          self.out_scan.feed_raw(c);
+          self.out_scan.apply(Html5Op::FeedRaw(c));
         }
         if let Some((id, e)) = ds {
           self.defer_strict_err(core, id, e)?;

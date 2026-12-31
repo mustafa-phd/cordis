@@ -12,7 +12,7 @@ pub(super) fn record_hash_path(map: &mut FastMap<Blake3Hash, Option<Arc<Path>>>,
 }
 
 #[inline]
-pub(crate) fn normalize_path_cow(path: &Path) -> Cow<'_, Path> {
+pub(super) fn normalize_path_cow(path: &Path) -> Cow<'_, Path> {
   let b = path.as_os_str().as_encoded_bytes();
   let needs_norm = !b.is_empty()
     && (b == b"." || (b.len() > 1 && b[b.len() - 1] == b'/') || b.starts_with(b"./") || b.windows(2).any(|w| w[0] == b'/' && (w[1] == b'/' || w[1] == b'.')) || (cfg!(windows) && b.contains(&b'\\')));
@@ -30,8 +30,19 @@ pub(crate) fn normalize_path(path: &Path) -> PathBuf {
   out
 }
 
-pub(crate) fn check_confined_rel<'a>(raw: &'a str, ns: &Path, label: &str) -> Result<&'a str, TemplateError> {
+fn check_confined_rel<'a>(raw: &'a str, ns: &Path, label: &str) -> Result<&'a str, TemplateError> {
   (!raw.starts_with(['/', '\\']) && !raw.contains(['\\', '\0'])).then_some(raw).ok_or_else(|| TemplateError::Cache(format!("{label} `{raw}` is not allowed within namespace `{}`", ns.display())))
+}
+
+pub(crate) fn resolve_scoped_path(raw_path: &str, ns: &str, ns_path: PathBuf) -> Result<(PathBuf, Option<PathBuf>), TemplateError> {
+  check_confined_rel(raw_path, &ns_path, "template path")?;
+  Path::new(raw_path)
+    .components()
+    .all(|c| matches!(c, PathComp::CurDir | PathComp::Normal(_)))
+    .then_some(())
+    .ok_or_else(|| TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`")))?;
+  let joined = normalize_path(&ns_path.join(raw_path));
+  (joined != ns_path).then_some((joined, Some(ns_path))).ok_or_else(|| TemplateError::Cache(format!("template path `{raw_path}` is empty within namespace `{ns}`")))
 }
 
 pub(super) fn resolve_rel_path(cur_path: &Path, spec: &str) -> Option<PathBuf> {

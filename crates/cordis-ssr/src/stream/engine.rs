@@ -2,7 +2,7 @@ use super::{
   DeferFut, FALLBACK, Pend, PendItem, PendKind, PendingOutcome, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, assemble_sync_final, assemble_with_root_attrs, check_aborted, err_fallback_str,
   find_closing_tail_start_with_head,
   in_order::InOrderMode,
-  runtime_len, slot_index, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
+  require_script_nonce, runtime_len, slot_index, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
   walk::{HeadState, OooWalk, WalkBudget, WithTmpl, initial_capacity, segs_bytes, walk_body_then_head, walk_with_sink},
   write_bootstrap_scripts, write_root_attr_tpls, write_runtime_script, write_script, write_swap_rc_call, write_tpl_open,
 };
@@ -10,7 +10,7 @@ use crate::{
   error::SsrError,
   head::HeadCollector,
   html::{Html, raw},
-  response::{AbortRegistration, ErrorMode, NoncePolicy, RenderOptions, StreamingMode, TimeoutFuture, require_script_nonce, validate_identifier_prefix},
+  response::{AbortRegistration, ErrorMode, NoncePolicy, RenderOptions, StreamingMode, TimeoutFuture, validate_identifier_prefix},
   scan::TemplateScanState,
 };
 use futures_util::stream::{FuturesUnordered, Stream};
@@ -154,7 +154,7 @@ impl OooMode {
       self.tmpl_scratch = String::new();
     }
     if budget.err.is_none() {
-      state.finish(out);
+      state.push(None, out);
       out.push_str("</template>");
     } else {
       self.tmpl_state = None;

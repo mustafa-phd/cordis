@@ -17,6 +17,7 @@ mod cache_and_ssr;
 mod common_temp_dir;
 mod declarative_engine;
 mod perf_bench;
+mod sanitization_parity;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use common_temp_dir::TempDir;
