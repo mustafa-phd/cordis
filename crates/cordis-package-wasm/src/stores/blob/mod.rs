@@ -17,6 +17,7 @@ pub const DEFAULT_MAX_BLOB_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_BLOB_OBJECTS_PER_CONTAINER: usize = 10_000;
 pub const DEFAULT_MAX_BLOB_TOTAL_OBJECTS: usize = 100_000;
 pub const DEFAULT_MAX_BLOB_CONTAINERS: usize = 1_024;
+pub const DEFAULT_MAX_BLOB_IN_FLIGHT_STREAMS: usize = 64;
 pub const DEFAULT_MAX_BLOB_NAME_BYTES: usize = 256;
 pub(crate) const BLOB_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_CONCURRENT_BLOCKING_OPS: usize = 32;
@@ -30,6 +31,7 @@ pub struct BlobQuotaConfig {
   pub max_objects_per_container: usize,
   pub max_total_objects: usize,
   pub max_containers: usize,
+  pub max_in_flight_streams: usize,
 }
 
 impl Default for BlobQuotaConfig {
@@ -41,6 +43,7 @@ impl Default for BlobQuotaConfig {
       max_objects_per_container: DEFAULT_MAX_BLOB_OBJECTS_PER_CONTAINER,
       max_total_objects: DEFAULT_MAX_BLOB_TOTAL_OBJECTS,
       max_containers: DEFAULT_MAX_BLOB_CONTAINERS,
+      max_in_flight_streams: DEFAULT_MAX_BLOB_IN_FLIGHT_STREAMS,
     }
   }
 }
@@ -68,6 +71,10 @@ impl BlobQuotaConfig {
   }
   pub const fn with_max_containers(mut self, max: usize) -> Self {
     self.max_containers = max;
+    self
+  }
+  pub const fn with_max_in_flight_streams(mut self, max: usize) -> Self {
+    self.max_in_flight_streams = max;
     self
   }
 }
@@ -112,6 +119,14 @@ pub trait BlobWriteStream: Send {
 
 /// Pluggable object storage backend for [`BlobStore`] and `wasi:blobstore@0.2.0-draft`.
 pub trait BlobBackend: Send + Sync + 'static {
+  /// Returns `true` if backend operations may block on filesystem or network I/O.
+  fn is_blocking(&self) -> bool {
+    true
+  }
+  /// Returns `true` if uncommitted write streams buffer object bytes in host RAM.
+  fn buffers_in_memory(&self) -> bool {
+    false
+  }
   fn create_container(&self, name: &str) -> Result<(), String>;
   fn get_container_info(&self, name: &str) -> Result<BlobContainerMetadata, String>;
   fn delete_container(&self, name: &str) -> Result<(), String>;
@@ -225,11 +240,38 @@ impl BlobStore {
   pub fn with_backend(backend: impl BlobBackend) -> Self {
     Self { backend: Arc::new(backend), blocking_sem: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_BLOCKING_OPS)) }
   }
-  /// Runs a blocking backend operation on Tokio's blocking pool with bounded concurrency.
+  #[inline]
+  pub(crate) fn is_blocking(&self) -> bool {
+    self.backend.is_blocking()
+  }
+  #[inline]
+  pub(crate) fn buffers_in_memory(&self) -> bool {
+    self.backend.buffers_in_memory()
+  }
+  #[inline]
+  pub(crate) fn blocking_sem(&self) -> Arc<Semaphore> {
+    Arc::clone(&self.blocking_sem)
+  }
+  /// Runs a backend operation inline for non-blocking backends, or on Tokio's blocking pool with bounded concurrency.
   pub(crate) async fn run_blocking<T: Send + 'static>(&self, op: impl FnOnce(Self) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    if !self.backend.is_blocking() {
+      return op(self.clone());
+    }
     let _permit = self.blocking_sem.acquire().await.map_err(|_| "blobstore blocking executor closed".to_owned())?;
     let this = self.clone();
     tokio::task::spawn_blocking(move || op(this)).await.map_err(|e| format!("blobstore task failed: {e}"))?
+  }
+  /// Offloads dropping a blocking resource (such as an uncommitted write stream) to Tokio's blocking pool.
+  pub(crate) fn spawn_blocking_drop<T: Send + 'static>(&self, value: T) {
+    if !self.backend.is_blocking() {
+      drop(value);
+      return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+      handle.spawn_blocking(move || drop(value));
+    } else {
+      drop(value);
+    }
   }
   pub fn create_container(&self, name: &str) -> Result<(), String> {
     validate_blob_name("container", name)?;

@@ -11,6 +11,7 @@ struct MemoryObject {
 struct MemoryContainer {
   created_at: u64,
   bytes: u64,
+  in_flight_bytes: u64,
   objects: FxHashMap<String, MemoryObject>,
 }
 
@@ -18,7 +19,9 @@ struct MemoryContainer {
 struct MemoryState {
   containers: FxHashMap<String, MemoryContainer>,
   total_bytes: u64,
+  total_in_flight_bytes: u64,
   total_objects: usize,
+  in_flight_streams: usize,
 }
 
 impl MemoryState {
@@ -45,15 +48,44 @@ impl MemoryState {
         return Err(format!("blob store total object quota ({}) exceeded", quotas.max_total_objects));
       }
     }
-    let next_c_bytes = c.bytes.saturating_sub(old_len).checked_add(new_len).ok_or_else(|| "blob container byte quota overflow".to_owned())?;
+    let next_c_bytes = c.bytes.saturating_sub(old_len).checked_add(c.in_flight_bytes).and_then(|v| v.checked_add(new_len)).ok_or_else(|| "blob container byte quota overflow".to_owned())?;
     if next_c_bytes > quotas.max_container_bytes {
       return Err(format!("blob container \"{container}\" byte quota ({} bytes) exceeded", quotas.max_container_bytes));
     }
-    let next_total_bytes = self.total_bytes.saturating_sub(old_len).checked_add(new_len).ok_or_else(|| "blob store total byte quota overflow".to_owned())?;
+    let next_total_bytes =
+      self.total_bytes.saturating_sub(old_len).checked_add(self.total_in_flight_bytes).and_then(|v| v.checked_add(new_len)).ok_or_else(|| "blob store total byte quota overflow".to_owned())?;
     if next_total_bytes > quotas.max_total_bytes {
       return Err(format!("blob store total byte quota ({} bytes) exceeded", quotas.max_total_bytes));
     }
     Ok(())
+  }
+  fn reserve_in_flight(&mut self, quotas: &BlobQuotaConfig, container: &str, object: &str, next_len: u64, delta: u64) -> Result<(), String> {
+    if next_len > quotas.max_object_bytes {
+      return Err(format!("blob object \"{object}\" ({next_len} bytes) exceeds max_object_bytes ({})", quotas.max_object_bytes));
+    }
+    let c = self.container(container)?;
+    let old_len = c.objects.get(object).map_or(0, |existing| existing.data.len() as u64);
+    let next_c_bytes = c.bytes.saturating_sub(old_len).checked_add(c.in_flight_bytes).and_then(|v| v.checked_add(delta)).ok_or_else(|| "blob container byte quota overflow".to_owned())?;
+    if next_c_bytes > quotas.max_container_bytes {
+      return Err(format!("blob container \"{container}\" byte quota ({} bytes) exceeded", quotas.max_container_bytes));
+    }
+    let next_total_bytes =
+      self.total_bytes.saturating_sub(old_len).checked_add(self.total_in_flight_bytes).and_then(|v| v.checked_add(delta)).ok_or_else(|| "blob store total byte quota overflow".to_owned())?;
+    if next_total_bytes > quotas.max_total_bytes {
+      return Err(format!("blob store total byte quota ({} bytes) exceeded", quotas.max_total_bytes));
+    }
+    if let Some(c) = self.containers.get_mut(container) {
+      c.in_flight_bytes = c.in_flight_bytes.saturating_add(delta);
+    }
+    self.total_in_flight_bytes = self.total_in_flight_bytes.saturating_add(delta);
+    Ok(())
+  }
+  fn release_in_flight_stream(&mut self, container: &str, bytes: u64) {
+    if let Some(c) = self.containers.get_mut(container) {
+      c.in_flight_bytes = c.in_flight_bytes.saturating_sub(bytes);
+    }
+    self.total_in_flight_bytes = self.total_in_flight_bytes.saturating_sub(bytes);
+    self.in_flight_streams = self.in_flight_streams.saturating_sub(1);
   }
   fn commit_put(&mut self, quotas: &BlobQuotaConfig, container: &str, object: String, data: Arc<[u8]>) -> Result<(), String> {
     let new_len = data.len() as u64;
@@ -117,7 +149,10 @@ impl BlobReadStream for MemoryBlobReadStream {
     if self.offset >= self.end_exclusive {
       return Ok(None);
     }
-    let take = (self.end_exclusive - self.offset).min(max_bytes.max(1));
+    if max_bytes == 0 {
+      return Ok(Some(Vec::new()));
+    }
+    let take = (self.end_exclusive - self.offset).min(max_bytes);
     let out = self.data[self.offset..self.offset + take].to_vec();
     self.offset += take;
     Ok(Some(out))
@@ -130,6 +165,18 @@ struct MemoryBlobWriteStream {
   container: String,
   object: String,
   buf: Vec<u8>,
+  reserved_bytes: u64,
+  active: bool,
+}
+
+impl Drop for MemoryBlobWriteStream {
+  fn drop(&mut self) {
+    if self.active {
+      self.active = false;
+      let reserved = std::mem::take(&mut self.reserved_bytes);
+      write(&self.state).release_in_flight_stream(&self.container, reserved);
+    }
+  }
 }
 
 impl BlobWriteStream for MemoryBlobWriteStream {
@@ -137,18 +184,36 @@ impl BlobWriteStream for MemoryBlobWriteStream {
     if chunk.is_empty() {
       return Ok(());
     }
-    let next_len = (self.buf.len() as u64).checked_add(chunk.len() as u64).ok_or_else(|| "blob object size overflow".to_owned())?;
-    read(&self.state).check_put_quotas(&self.quotas, &self.container, &self.object, next_len)?;
+    let delta = chunk.len() as u64;
+    let next_len = self.reserved_bytes.checked_add(delta).ok_or_else(|| "blob object size overflow".to_owned())?;
+    {
+      let mut s = write(&self.state);
+      s.reserve_in_flight(&self.quotas, &self.container, &self.object, next_len, delta)?;
+      self.reserved_bytes = next_len;
+    }
     self.buf.extend_from_slice(chunk);
     Ok(())
   }
-  fn finish(self: Box<Self>) -> Result<(), String> {
-    let this = *self;
-    write(&this.state).commit_put(&this.quotas, &this.container, this.object, Arc::from(this.buf))
+  fn finish(mut self: Box<Self>) -> Result<(), String> {
+    let mut s = write(&self.state);
+    if self.active {
+      self.active = false;
+      let reserved = std::mem::take(&mut self.reserved_bytes);
+      s.release_in_flight_stream(&self.container, reserved);
+    }
+    let object = std::mem::take(&mut self.object);
+    let data = Arc::from(std::mem::take(&mut self.buf));
+    s.commit_put(&self.quotas, &self.container, object, data)
   }
 }
 
 impl BlobBackend for MemoryBlobBackend {
+  fn is_blocking(&self) -> bool {
+    false
+  }
+  fn buffers_in_memory(&self) -> bool {
+    true
+  }
   fn create_container(&self, name: &str) -> Result<(), String> {
     let mut s = write(&self.state);
     if s.containers.contains_key(name) {
@@ -157,7 +222,7 @@ impl BlobBackend for MemoryBlobBackend {
     if s.containers.len() >= self.quotas.max_containers {
       return Err(format!("blob container limit ({}) exceeded", self.quotas.max_containers));
     }
-    s.containers.insert(name.to_owned(), MemoryContainer { created_at: now_unix_secs(), bytes: 0, objects: FxHashMap::default() });
+    s.containers.insert(name.to_owned(), MemoryContainer { created_at: now_unix_secs(), bytes: 0, in_flight_bytes: 0, objects: FxHashMap::default() });
     Ok(())
   }
   fn get_container_info(&self, name: &str) -> Result<BlobContainerMetadata, String> {
@@ -201,8 +266,21 @@ impl BlobBackend for MemoryBlobBackend {
     Ok(Box::new(MemoryBlobReadStream { data: Arc::clone(&obj.data), offset: start_idx, end_exclusive: end_idx }))
   }
   fn begin_write(&self, container: &str, object: &str) -> Result<Box<dyn BlobWriteStream>, String> {
-    read(&self.state).check_put_quotas(&self.quotas, container, object, 0)?;
-    Ok(Box::new(MemoryBlobWriteStream { state: Arc::clone(&self.state), quotas: self.quotas, container: container.to_owned(), object: object.to_owned(), buf: Vec::new() }))
+    let mut s = write(&self.state);
+    if s.in_flight_streams >= self.quotas.max_in_flight_streams {
+      return Err(format!("blob store in-flight write stream limit ({}) exceeded", self.quotas.max_in_flight_streams));
+    }
+    s.check_put_quotas(&self.quotas, container, object, 0)?;
+    s.in_flight_streams = s.in_flight_streams.saturating_add(1);
+    Ok(Box::new(MemoryBlobWriteStream {
+      state: Arc::clone(&self.state),
+      quotas: self.quotas,
+      container: container.to_owned(),
+      object: object.to_owned(),
+      buf: Vec::new(),
+      reserved_bytes: 0,
+      active: true,
+    }))
   }
   fn delete_object(&self, container: &str, object: &str) -> Result<(), String> {
     let mut s = write(&self.state);

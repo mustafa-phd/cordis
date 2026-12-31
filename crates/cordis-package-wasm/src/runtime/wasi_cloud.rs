@@ -10,7 +10,13 @@ use crate::{
   stores::{KvOpError, KvStore},
   wire::services::kv::{KvCasResult, KvSetEntry},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+  sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  },
+  time::Duration,
+};
 use wasmtime::component::{ComponentType, Lift, Linker, Resource, ResourceType, WasmList, WasmStr};
 use wasmtime_wasi::ResourceTable;
 wasmtime::component::bindgen!({
@@ -44,22 +50,40 @@ pub struct WasiKvCas {
   current_value: Option<Arc<[u8]>>,
   _reservation: HostHeapReservation,
 }
-#[derive(Default)]
+#[derive(Clone)]
 pub(super) struct WasiCloudResourceTracker {
-  live_handles: usize,
+  live_handles: Arc<AtomicUsize>,
+}
+impl Default for WasiCloudResourceTracker {
+  fn default() -> Self {
+    Self { live_handles: Arc::new(AtomicUsize::new(0)) }
+  }
+}
+pub(super) struct WasiCloudResourceGuard {
+  live_handles: Arc<AtomicUsize>,
+}
+impl Drop for WasiCloudResourceGuard {
+  fn drop(&mut self) {
+    self.live_handles.fetch_sub(1, Ordering::AcqRel);
+  }
 }
 impl WasiCloudResourceTracker {
   #[inline]
   pub(super) fn live_handles(&self) -> usize {
-    self.live_handles
+    self.live_handles.load(Ordering::Acquire)
   }
   #[inline]
   pub(super) fn dec(&mut self) {
-    self.live_handles = self.live_handles.saturating_sub(1)
+    let _ = self.live_handles.try_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+  }
+  #[inline]
+  pub(super) fn acquire_guard(&self) -> WasiCloudResourceGuard {
+    self.live_handles.fetch_add(1, Ordering::AcqRel);
+    WasiCloudResourceGuard { live_handles: Arc::clone(&self.live_handles) }
   }
   pub(super) fn push<T: 'static + Send>(&mut self, table: &mut ResourceTable, val: T) -> Result<Resource<T>, wasmtime_wasi::ResourceTableError> {
     let res = table.push(val)?;
-    self.live_handles = self.live_handles.saturating_add(1);
+    self.live_handles.fetch_add(1, Ordering::AcqRel);
     Ok(res)
   }
   pub(super) fn drop_rep<T: 'static + Send>(&mut self, table: &mut ResourceTable, rep: u32) -> wasmtime::Result<()> {

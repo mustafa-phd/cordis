@@ -1297,4 +1297,12 @@ fn wasi_cloud_blobstore_streaming_reader_writer_and_io_traits() {
     dst.finish().unwrap();
     assert_eq!(*copied_sink.borrow(), large_payload);
   }
+
+  // 5. Large (>64 KiB) single-call OutgoingValueWriter::write_chunk without 4 KiB splitting.
+  let payload_256k: Vec<u8> = (0..256 * 1024usize).map(|i| (i % 251) as u8).collect();
+  let (mut bulk_writer, bulk_sink) = OutgoingValueWriter::in_memory();
+  bulk_writer.write_chunk(&payload_256k).unwrap();
+  bulk_writer.flush().unwrap();
+  bulk_writer.finish().unwrap();
+  assert_eq!(*bulk_sink.borrow(), payload_256k);
 }
