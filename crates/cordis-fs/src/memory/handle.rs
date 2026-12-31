@@ -84,7 +84,7 @@ impl MemoryFileHandle {
       out
     };
     if self.fs.watchers.has_any() && read(&self.fs.state).entry(&self.root, &self.key).and_then(Entry::file_node).is_some_and(|n| Arc::ptr_eq(n, &self.node)) {
-      self.fs.watchers.dispatch((self.root.clone(), vec![(self.key.clone(), false, WatchEventKind::Modify)]));
+      self.fs.watchers.dispatch((self.root.clone(), vec![(self.key.clone(), false, WatchEventKind::Modify, None, false)]));
     }
     Ok(out)
   }

@@ -1280,3 +1280,159 @@ async fn paired_rename_events_cover_files_dirs_cross_root_temp_saves_and_policy_
   #[cfg(target_os = "linux")]
   wait_for_watcher_threads(0).await;
 }
+
+#[tokio::test]
+async fn memory_fs_paired_rename_events_and_boundary_fallbacks() {
+  use cordis_fs::{FsIntercept, FsPermissionSet, MemoryFs, WatchEvent};
+  use std::sync::Mutex;
+
+  let fs = Fs::new();
+  let _mount = fs.mount("memory:///", Arc::new(MemoryFs::new())).unwrap();
+  fs.mkdir("memory:///ws").await.unwrap();
+  for sub in ["sub_a", "outside", "allowed", "secret"] {
+    fs.mkdir(format!("memory:///ws/{sub}")).await.unwrap();
+  }
+  fs.write_file("memory:///ws/a.txt", "hello").await.unwrap();
+  fs.write_file("memory:///ws/sub_a/child.txt", "nested").await.unwrap();
+  fs.write_file("memory:///ws/moving_out.txt", "out").await.unwrap();
+  fs.write_file("memory:///ws/outside/moving_in.txt", "in").await.unwrap();
+  fs.write_file("memory:///ws/outside/overwrite_in.txt", "new").await.unwrap();
+  fs.write_file("memory:///ws/existing.txt", "old").await.unwrap();
+  fs.write_file("memory:///ws/secret/private.txt", "secret").await.unwrap();
+
+  let collect = |w: &Arc<Watcher>| {
+    let evs = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
+    let evs_cb = Arc::clone(&evs);
+    let _unsub = w.on_event(move |ev| evs_cb.lock().unwrap().push(ev));
+    evs
+  };
+
+  let rec_w = fs.watch_with("memory:///ws/", WatchOptions { debounce_ms: None, filter: None, recursive: true }).unwrap();
+  let non_rec_w = fs.watch_with("memory:///ws/", WatchOptions { debounce_ms: None, filter: None, recursive: false }).unwrap();
+  let sub_w = fs.watch_with("memory:///ws/sub_a/", WatchOptions { debounce_ms: None, filter: None, recursive: true }).unwrap();
+  let filt_w = fs.watch_with("memory:///ws/", WatchOptions { debounce_ms: None, filter: Some(WatchFilter::Predicate(Arc::new(|rel, _| rel.ends_with(".txt")))), recursive: false }).unwrap();
+  let rec_evs = collect(&rec_w);
+  let non_rec_evs = collect(&non_rec_w);
+  let sub_evs = collect(&sub_w);
+  let filt_evs = collect(&filt_w);
+
+  // 1. In-scope file rename emits single paired Rename with from_url and no stray Remove.
+  fs.rename("memory:///ws/a.txt", "memory:///ws/b.txt").await.unwrap();
+  for (label, buf) in [("rec", &rec_evs), ("non_rec", &non_rec_evs), ("filt", &filt_evs)] {
+    let evs = std::mem::take(&mut *buf.lock().unwrap());
+    assert_eq!(evs.len(), 1, "{label}: expected single paired Rename, got {evs:?}");
+    assert_eq!(evs[0].kind, WatchEventKind::Rename);
+    assert_eq!(evs[0].url.as_str(), "memory:///ws/b.txt");
+    assert_eq!(evs[0].from_url.as_ref().map(|u| u.as_str()), Some("memory:///ws/a.txt"));
+  }
+
+  // 2. In-scope directory rename emits paired RenameDir (+ nested child Rename for recursive; non-recursive ignores child).
+  fs.rename("memory:///ws/sub_a", "memory:///ws/sub_b").await.unwrap();
+  {
+    let evs = std::mem::take(&mut *rec_evs.lock().unwrap());
+    assert_eq!(evs.len(), 2, "recursive watcher should get RenameDir + child Rename, got {evs:?}");
+    assert_eq!(evs[0].kind, WatchEventKind::RenameDir);
+    assert_eq!(evs[0].url.as_str(), "memory:///ws/sub_b/");
+    assert_eq!(evs[0].from_url.as_ref().map(|u| u.as_str()), Some("memory:///ws/sub_a/"));
+    assert_eq!(evs[1].kind, WatchEventKind::Rename);
+    assert_eq!(evs[1].url.as_str(), "memory:///ws/sub_b/child.txt");
+    assert_eq!(evs[1].from_url.as_ref().map(|u| u.as_str()), Some("memory:///ws/sub_a/child.txt"));
+  }
+  {
+    let evs = std::mem::take(&mut *non_rec_evs.lock().unwrap());
+    assert_eq!(evs.len(), 1, "non-recursive watcher must ignore nested child rename, got {evs:?}");
+    assert_eq!(evs[0].kind, WatchEventKind::RenameDir);
+    assert_eq!(evs[0].url.as_str(), "memory:///ws/sub_b/");
+    assert_eq!(evs[0].from_url.as_ref().map(|u| u.as_str()), Some("memory:///ws/sub_a/"));
+  }
+  {
+    let evs = std::mem::take(&mut *sub_evs.lock().unwrap());
+    assert!(evs.iter().any(|e| e.kind == WatchEventKind::RemoveDir && e.url.as_str() == "memory:///ws/sub_a/" && e.from_url.is_none()), "sub_a watcher should see RemoveDir: {evs:?}");
+    assert!(evs.iter().any(|e| e.kind == WatchEventKind::Remove && e.url.as_str() == "memory:///ws/sub_a/child.txt" && e.from_url.is_none()), "sub_a watcher should see child Remove: {evs:?}");
+  }
+  filt_evs.lock().unwrap().clear();
+
+  // 3. Cross-watch-root boundaries: Remove on move out, Create on move in, Modify on move-in overwrite.
+  let out_w = fs.watch_with("memory:///ws/outside/", WatchOptions { debounce_ms: None, filter: None, recursive: true }).unwrap();
+  let out_evs = collect(&out_w);
+  fs.rename("memory:///ws/moving_out.txt", "memory:///ws/outside/moved_out.txt").await.unwrap();
+  {
+    let evs = std::mem::take(&mut *non_rec_evs.lock().unwrap());
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].kind, WatchEventKind::Remove);
+    assert_eq!(evs[0].url.as_str(), "memory:///ws/moving_out.txt");
+    assert_eq!(evs[0].from_url, None);
+  }
+  {
+    let evs = std::mem::take(&mut *out_evs.lock().unwrap());
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].kind, WatchEventKind::Create);
+    assert_eq!(evs[0].url.as_str(), "memory:///ws/outside/moved_out.txt");
+    assert_eq!(evs[0].from_url, None);
+  }
+  fs.rename("memory:///ws/outside/moving_in.txt", "memory:///ws/arrived.txt").await.unwrap();
+  {
+    let evs = std::mem::take(&mut *non_rec_evs.lock().unwrap());
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].kind, WatchEventKind::Create);
+    assert_eq!(evs[0].url.as_str(), "memory:///ws/arrived.txt");
+    assert_eq!(evs[0].from_url, None);
+  }
+  fs.rename("memory:///ws/outside/overwrite_in.txt", "memory:///ws/existing.txt").await.unwrap();
+  {
+    let evs = std::mem::take(&mut *non_rec_evs.lock().unwrap());
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].kind, WatchEventKind::Modify);
+    assert_eq!(evs[0].url.as_str(), "memory:///ws/existing.txt");
+    assert_eq!(evs[0].from_url, None);
+  }
+
+  // 4. Filter boundary moves: .log -> .txt emits Create; .txt -> .log emits Remove.
+  filt_evs.lock().unwrap().clear();
+  fs.write_file("memory:///ws/note.log", "x").await.unwrap();
+  fs.rename("memory:///ws/note.log", "memory:///ws/note.txt").await.unwrap();
+  {
+    let evs = std::mem::take(&mut *filt_evs.lock().unwrap());
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].kind, WatchEventKind::Create);
+    assert_eq!(evs[0].url.as_str(), "memory:///ws/note.txt");
+    assert_eq!(evs[0].from_url, None);
+  }
+  fs.rename("memory:///ws/note.txt", "memory:///ws/note.log").await.unwrap();
+  {
+    let evs = std::mem::take(&mut *filt_evs.lock().unwrap());
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].kind, WatchEventKind::Remove);
+    assert_eq!(evs[0].url.as_str(), "memory:///ws/note.txt");
+    assert_eq!(evs[0].from_url, None);
+  }
+
+  // 5. Temp-file atomic save falls back to Create/Modify with from_url: None.
+  rec_evs.lock().unwrap().clear();
+  fs.write_file("memory:///ws/.cordis-0123456789ab.tmp", "draft").await.unwrap();
+  fs.rename("memory:///ws/.cordis-0123456789ab.tmp", "memory:///ws/saved.txt").await.unwrap();
+  {
+    let evs = std::mem::take(&mut *rec_evs.lock().unwrap());
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].kind, WatchEventKind::Create);
+    assert_eq!(evs[0].url.as_str(), "memory:///ws/saved.txt");
+    assert_eq!(evs[0].from_url, None);
+  }
+
+  // 6. Policy-confined watcher must not leak out-of-policy from_url.
+  let conf_fs = fs.with_intercept(FsIntercept::allow("memory:///ws/allowed/", FsPermissionSet::WATCH)).unwrap();
+  let conf_w = conf_fs.watch_with("memory:///ws/allowed/", WatchOptions { debounce_ms: None, filter: None, recursive: true }).unwrap();
+  let conf_evs = collect(&conf_w);
+  fs.rename("memory:///ws/secret/private.txt", "memory:///ws/allowed/imported.txt").await.unwrap();
+  {
+    let evs = std::mem::take(&mut *conf_evs.lock().unwrap());
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].kind, WatchEventKind::Create);
+    assert_eq!(evs[0].url.as_str(), "memory:///ws/allowed/imported.txt");
+    assert_eq!(evs[0].from_url, None);
+  }
+
+  for w in [rec_w, non_rec_w, sub_w, filt_w, out_w, conf_w] {
+    w.dispose();
+  }
+}

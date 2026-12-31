@@ -1,12 +1,12 @@
 //! Pure-Rust in-memory virtual filesystem provider for Cordis.
 
 use crate::{
-  BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, CopyOptions, DirEntry, DirEntryStream, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPolicy,
-  FsProvider, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, WalkEntry, WalkOptions, WatchDisposer,
-  WatchEvent, WatchEventKind, Watcher, WriteOptions, WriteResult, bytes_stream,
+  BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, CopyOptions, DirEntry, DirEntryStream, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPermissionSet,
+  FsPolicy, FsProvider, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, WalkEntry, WalkOptions,
+  WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteOptions, WriteResult, bytes_stream,
   entry::{clamp_range, validate_open_opts, validate_write_opts},
   error::{ensure, fserr, inv_path},
-  now_millis,
+  is_temporary_file, now_millis,
   path::{ensure_trailing_slash, push_encoded_path},
   percent_decode_segment,
   provider::{WaiterFuture, WaiterQueue, collect_stream_with, fwd_file_handle, ready_fut},
@@ -155,10 +155,11 @@ fn push_seg(buf: &mut String, seg: &str) {
   }
   buf.push_str(seg);
 }
-type PendingBatch = (String, Vec<(String, bool, WatchEventKind)>);
+type PendingEvent = (String, bool, WatchEventKind, Option<String>, bool);
+type PendingBatch = (String, Vec<PendingEvent>);
 #[inline]
 fn pending_one(hw: bool, root: &str, key: &str, is_dir: bool, kind: WatchEventKind) -> Option<PendingBatch> {
-  hw.then(|| (root.to_owned(), vec![(key.to_owned(), is_dir, kind)]))
+  hw.then(|| (root.to_owned(), vec![(key.to_owned(), is_dir, kind, None, false)]))
 }
 fn format_version(v: u64) -> String {
   format!("v{v}")

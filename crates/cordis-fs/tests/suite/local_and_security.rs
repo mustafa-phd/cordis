@@ -4673,10 +4673,14 @@ async fn watch_async_convenience_and_nonblocking_local_handle_unlock_close() {
 #[tokio::test]
 async fn mkdir_with_symlink_target_and_restrictive_mode_edges() {
   use cordis_fs::MkdirOptions;
-  use std::os::unix::fs::PermissionsExt as _;
+  use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
   // 1. Symlink target edges (existing symlink to dir, dangling symlink, symlink intermediate component).
   let conf_dir = TestDir::new("mkdir-sym-confined");
+  if std::fs::metadata(conf_dir.path()).unwrap().uid() == 0 {
+    run_unprivileged_self_test("local_and_security::mkdir_with_symlink_target_and_restrictive_mode_edges");
+    return;
+  }
   conf_dir.mkdir("real_dir");
   conf_dir.symlink("real_dir", "link_to_dir");
   conf_dir.symlink("no_such_target", "dangling_link");
@@ -4712,29 +4716,32 @@ async fn mkdir_with_symlink_target_and_restrictive_mode_edges() {
     fs.mkdir_with(&zero_url, MkdirOptions { recursive: false, mode: Some(0o000) }).await.unwrap();
     assert_eq!(fs.stat(&zero_url).await.unwrap().mode.unwrap() & 0o777, 0o000, "{label}: 0o000 mode mismatch");
 
-    // Recursive mkdir with mode 0o000 on a multi-level path fails when descending into the 0o000 parent (for non-root UID).
+    // Recursive mkdir with mode 0o000 on a multi-level path must fail when descending into the 0o000 parent.
     let rec_zero = dir.url("rec_000/child");
     let rec_res = fs.mkdir_with(&rec_zero, MkdirOptions { recursive: true, mode: Some(0o000) }).await;
-    if let Err(err) = rec_res {
-      assert_eq!(err.code, FsErrorCode::PermissionDenied, "{label}: expected PermissionDenied descending into 0o000 dir");
-    }
 
-    // Restore owner rwx so TempDir cleanup succeeds cleanly.
+    // Restore owner rwx before asserting so TempDir cleanup succeeds deterministically even on failure.
     for rel in ["mode_500", "mode_000", "rec_000"] {
       let p = dir.join(rel);
       if p.exists() {
         let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
       }
     }
+    let err = rec_res.expect_err(&format!("{label}: descending into 0o000 dir must fail"));
+    assert_eq!(err.code, FsErrorCode::PermissionDenied, "{label}: expected PermissionDenied descending into 0o000 dir");
   }
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn sync_parent_dir_propagates_reopen_and_sync_errors() {
-  use std::os::unix::fs::PermissionsExt as _;
+  use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
   let dir = TestDir::new("sync-parent-dir-errors");
+  if std::fs::metadata(dir.path()).unwrap().uid() == 0 {
+    run_unprivileged_self_test("local_and_security::sync_parent_dir_propagates_reopen_and_sync_errors");
+    return;
+  }
   dir.mkdir("ok");
   dir.mkdir("outside");
   dir.mkdir("locked");
@@ -4754,14 +4761,13 @@ async fn sync_parent_dir_propagates_reopen_and_sync_errors() {
   let sym_err = confined.sync_parent_dir(dir.url("sym_dir/file.txt"), &ctx).await.expect_err("symlink parent dir must fail under confinement");
   assert_eq!(sym_err.code, FsErrorCode::InterceptDenied);
 
-  // 4. Unreadable 0o000 parent directory propagates PermissionDenied (when non-root).
+  // 4. Unreadable 0o000 parent directory must propagate PermissionDenied.
   let locked_path = dir.join("locked");
   std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o000)).unwrap();
   let locked_res = confined.sync_parent_dir(dir.url("locked/file.txt"), &ctx).await;
   std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-  if let Err(err) = locked_res {
-    assert_eq!(err.code, FsErrorCode::PermissionDenied);
-  }
+  let err = locked_res.expect_err("0o000 parent dir must fail with PermissionDenied");
+  assert_eq!(err.code, FsErrorCode::PermissionDenied);
 }
 
 #[tokio::test]
