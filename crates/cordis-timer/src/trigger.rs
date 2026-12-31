@@ -3,7 +3,7 @@
 use crate::cron::CronError;
 use crate::cron::{SECS_PER_DAY, days_in_month_leap, is_leap_year};
 #[cfg(feature = "cron-tz")]
-use crate::tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, LocalResolution};
+use crate::tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, LocalResolution, OffsetSegment};
 use crate::{civil_from_days, days_from_civil};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -150,6 +150,15 @@ pub enum CalendarIntervalUnit {
   Year,
 }
 
+#[cfg(feature = "cron-tz")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ZonedAnchorCache {
+  local_anchor_ms: i128,
+  anchor_tod_ms: i128,
+  anchor_civil: (i64, u8, u8),
+  anchor_segment: Option<OffsetSegment>,
+}
+
 /// Zero-dependency calendar-unit repeating [`Trigger`] supporting day, week, month, and year intervals.
 ///
 /// Month and year intervals step from the original `anchor_ms` date and clamp the day of month
@@ -166,6 +175,8 @@ pub struct CalendarIntervalTrigger {
   dst_policy: DstPolicy,
   #[cfg(feature = "cron-tz")]
   preserve_hour_of_day_across_dst: bool,
+  #[cfg(feature = "cron-tz")]
+  zoned_anchor: Option<ZonedAnchorCache>,
 }
 
 impl CalendarIntervalTrigger {
@@ -183,6 +194,8 @@ impl CalendarIntervalTrigger {
       dst_policy: DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::First),
       #[cfg(feature = "cron-tz")]
       preserve_hour_of_day_across_dst: true,
+      #[cfg(feature = "cron-tz")]
+      zoned_anchor: None,
     }
   }
 
@@ -231,6 +244,7 @@ impl CalendarIntervalTrigger {
   #[cfg(feature = "cron-tz")]
   pub fn with_timezone(mut self, timezone: CronTimeZone) -> Result<Self, CronError> {
     self.timezone = timezone.validate()?;
+    self.zoned_anchor = self.compute_zoned_anchor();
     Ok(self)
   }
 
@@ -274,38 +288,48 @@ impl CalendarIntervalTrigger {
   }
 
   #[cfg(feature = "cron-tz")]
-  fn local_ms_for_k(&self, k: i64, local_anchor_ms: i128, anchor_tod_ms: i128, anchor_civil: (i64, u8, u8)) -> Option<i128> {
+  fn compute_zoned_anchor(&self) -> Option<ZonedAnchorCache> {
+    ret_if!(matches!(self.timezone, CronTimeZone::Utc), None);
+    let mut anchor_segment = None;
+    let anchor_utc_secs = self.anchor_ms.div_euclid(1_000);
+    let anchor_off = self.timezone.segment_at_utc_cached(anchor_utc_secs, &mut anchor_segment).map_or_else(|| self.timezone.offset_at_utc(anchor_utc_secs), |seg| seg.offset_secs);
+    let local_anchor_ms = i128::from(self.anchor_ms) + i128::from(anchor_off) * 1_000;
+    let anchor_day = i64::try_from(local_anchor_ms.div_euclid(i128::from(MS_PER_DAY))).ok()?;
+    let anchor_tod_ms = local_anchor_ms.rem_euclid(i128::from(MS_PER_DAY));
+    let anchor_civil = if matches!(self.unit, CalendarIntervalUnit::Month | CalendarIntervalUnit::Year) { civil_from_days(anchor_day) } else { (0, 1, 1) };
+    Some(ZonedAnchorCache { local_anchor_ms, anchor_tod_ms, anchor_civil, anchor_segment })
+  }
+
+  #[cfg(feature = "cron-tz")]
+  fn local_ms_for_k(&self, k: i64, anchor: ZonedAnchorCache) -> Option<i128> {
     ret_if!(k < 0, None);
     let step = i64::from(self.step);
     match self.unit {
-      CalendarIntervalUnit::Day => Some(local_anchor_ms + i128::from(k) * i128::from(step) * i128::from(MS_PER_DAY)),
-      CalendarIntervalUnit::Week => Some(local_anchor_ms + i128::from(k) * i128::from(step) * 7 * i128::from(MS_PER_DAY)),
+      CalendarIntervalUnit::Day => Some(anchor.local_anchor_ms + i128::from(k) * i128::from(step) * i128::from(MS_PER_DAY)),
+      CalendarIntervalUnit::Week => Some(anchor.local_anchor_ms + i128::from(k) * i128::from(step) * 7 * i128::from(MS_PER_DAY)),
       CalendarIntervalUnit::Month => {
-        let (ay, am, ad) = anchor_civil;
+        let (ay, am, ad) = anchor.anchor_civil;
         let total_months = (i64::from(am) - 1).checked_add(k.checked_mul(step)?)?;
         let ty = ay.checked_add(total_months.div_euclid(12))?;
         let tm = (total_months.rem_euclid(12) + 1) as u8;
         let td = ad.min(days_in_month_leap(is_leap_year(ty), tm));
-        Some(i128::from(days_from_civil(ty, u32::from(tm), u32::from(td))) * i128::from(MS_PER_DAY) + anchor_tod_ms)
+        Some(i128::from(days_from_civil(ty, u32::from(tm), u32::from(td))) * i128::from(MS_PER_DAY) + anchor.anchor_tod_ms)
       }
       CalendarIntervalUnit::Year => {
-        let (ay, am, ad) = anchor_civil;
+        let (ay, am, ad) = anchor.anchor_civil;
         let ty = ay.checked_add(k.checked_mul(step)?)?;
         let td = ad.min(days_in_month_leap(is_leap_year(ty), am));
-        Some(i128::from(days_from_civil(ty, u32::from(am), u32::from(td))) * i128::from(MS_PER_DAY) + anchor_tod_ms)
+        Some(i128::from(days_from_civil(ty, u32::from(am), u32::from(td))) * i128::from(MS_PER_DAY) + anchor.anchor_tod_ms)
       }
     }
   }
 
   #[cfg(feature = "cron-tz")]
   fn next_fire_ms_zoned(&self, target: i64) -> Option<i64> {
-    let anchor_off = self.timezone.offset_at_utc(self.anchor_ms.div_euclid(1_000));
-    let local_anchor_ms = i128::from(self.anchor_ms) + i128::from(anchor_off) * 1_000;
-    let anchor_day = i64::try_from(local_anchor_ms.div_euclid(i128::from(MS_PER_DAY))).ok()?;
-    let anchor_tod_ms = local_anchor_ms.rem_euclid(i128::from(MS_PER_DAY));
-    let anchor_civil = if matches!(self.unit, CalendarIntervalUnit::Month | CalendarIntervalUnit::Year) { civil_from_days(anchor_day) } else { (0, 1, 1) };
-
-    let target_off = self.timezone.offset_at_utc(target.div_euclid(1_000));
+    let anchor = self.zoned_anchor?;
+    let mut seg_cache = anchor.anchor_segment;
+    let target_utc_secs = target.div_euclid(1_000);
+    let target_off = self.timezone.segment_at_utc_cached(target_utc_secs, &mut seg_cache).map_or_else(|| self.timezone.offset_at_utc(target_utc_secs), |seg| seg.offset_secs);
     let target_local_ms = i128::from(target) + i128::from(target_off) * 1_000;
     let step = i64::from(self.step);
 
@@ -313,20 +337,20 @@ impl CalendarIntervalTrigger {
       CalendarIntervalUnit::Day | CalendarIntervalUnit::Week => {
         let mult = if matches!(self.unit, CalendarIntervalUnit::Week) { 7i128 } else { 1i128 };
         let period_ms = i128::from(step) * mult * i128::from(MS_PER_DAY);
-        let diff = target_local_ms - local_anchor_ms;
+        let diff = target_local_ms - anchor.local_anchor_ms;
         if diff <= 0 { 0 } else { i64::try_from((diff - 1) / period_ms + 1).ok()? }
       }
       CalendarIntervalUnit::Month => {
         let target_day = i64::try_from(target_local_ms.div_euclid(i128::from(MS_PER_DAY))).ok()?;
         let (ty, tm, _) = civil_from_days(target_day);
-        let (ay, am, _) = anchor_civil;
+        let (ay, am, _) = anchor.anchor_civil;
         let months_diff = ty.checked_sub(ay)?.checked_mul(12)?.checked_add(i64::from(tm) - i64::from(am))?.max(0);
         months_diff / step
       }
       CalendarIntervalUnit::Year => {
         let target_day = i64::try_from(target_local_ms.div_euclid(i128::from(MS_PER_DAY))).ok()?;
         let (ty, _, _) = civil_from_days(target_day);
-        ty.checked_sub(anchor_civil.0)?.max(0) / step
+        ty.checked_sub(anchor.anchor_civil.0)?.max(0) / step
       }
     };
 
@@ -346,9 +370,9 @@ impl CalendarIntervalTrigger {
       }
     };
 
-    let resolve_k = |idx: i64| -> Option<LocalResolution> {
-      let local_ms = self.local_ms_for_k(idx, local_anchor_ms, anchor_tod_ms, anchor_civil)?;
-      self.timezone.resolve_local_ms(local_ms, self.dst_policy)
+    let mut resolve_k = |idx: i64| -> Option<LocalResolution> {
+      let local_ms = self.local_ms_for_k(idx, anchor)?;
+      self.timezone.resolve_local_ms_cached(local_ms, self.dst_policy, &mut seg_cache)
     };
 
     while k > 0 && resolve_k(k - 1).and_then(first_at_or_after).is_some() {
@@ -404,11 +428,11 @@ impl Trigger for CalendarIntervalTrigger {
       Some(last) => last.checked_add(1)?,
       None => ctx.now_ms,
     };
-    ret_if!(target <= self.anchor_ms, Some(self.anchor_ms));
     #[cfg(feature = "cron-tz")]
     if self.preserve_hour_of_day_across_dst && !matches!(self.timezone, CronTimeZone::Utc) {
       return self.next_fire_ms_zoned(target);
     }
+    ret_if!(target <= self.anchor_ms, Some(self.anchor_ms));
     let step = i64::from(self.step);
     match self.unit {
       CalendarIntervalUnit::Day | CalendarIntervalUnit::Week => {

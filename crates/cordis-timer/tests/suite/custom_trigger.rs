@@ -902,6 +902,108 @@ mod tz_tests {
   }
 
   #[test]
+  fn calendar_interval_trigger_fold_anchor_policies() {
+    let cases = [
+      // America/New_York fall-back: 2025-11-02 01:30:00.250 occurs at 05:30:00.250 UTC (EDT) and 06:30:00.250 UTC (EST).
+      ("America/New_York", utc_ms(2025, 11, 2, 5, 30, 0) + 250, utc_ms(2025, 11, 2, 6, 30, 0) + 250, utc_ms(2025, 11, 2, 6, 0, 0), utc_ms(2025, 11, 3, 6, 30, 0) + 250),
+      // Europe/Berlin fall-back: 2025-10-26 02:30:00 occurs at 00:30:00 UTC (CEST) and 01:30:00 UTC (CET).
+      ("Europe/Berlin", utc_ms(2025, 10, 26, 0, 30, 0), utc_ms(2025, 10, 26, 1, 30, 0), utc_ms(2025, 10, 26, 1, 0, 0), utc_ms(2025, 10, 27, 1, 30, 0)),
+    ];
+
+    for (tz_name, t1, t2, t_mid, t_next) in cases {
+      for anchor in [t1, t2] {
+        let first = CalendarIntervalTrigger::days(anchor, 1).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::First));
+        let second = CalendarIntervalTrigger::days(anchor, 1).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Second));
+        let both = CalendarIntervalTrigger::days(anchor, 1).in_timezone(tz_name).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+
+        // Before the fold: k = 0 resolves through DstFoldPolicy.
+        assert_eq!(collect_runs(&first, t1 - 1_000, 2), vec![t1, t_next]);
+        assert_eq!(collect_runs(&second, t1 - 1_000, 2), vec![t2, t_next]);
+        assert_eq!(collect_runs(&both, t1 - 1_000, 3), vec![t1, t2, t_next]);
+
+        // At t1 (exact first occurrence):
+        assert_eq!(collect_runs(&first, t1, 2), vec![t1, t_next]);
+        assert_eq!(collect_runs(&second, t1, 2), vec![t2, t_next]);
+        assert_eq!(collect_runs(&both, t1, 3), vec![t1, t2, t_next]);
+
+        // Between fold occurrences (just after t1, and midway between t1 and t2):
+        for between in [t1 + 1, t_mid, t2] {
+          assert_eq!(collect_runs(&first, between, 1), vec![t_next]);
+          assert_eq!(collect_runs(&second, between, 2), vec![t2, t_next]);
+          assert_eq!(collect_runs(&both, between, 2), vec![t2, t_next]);
+        }
+
+        // After t2: advances directly to next day.
+        assert_eq!(collect_runs(&first, t2 + 1, 1), vec![t_next]);
+        assert_eq!(collect_runs(&second, t2 + 1, 1), vec![t_next]);
+        assert_eq!(collect_runs(&both, t2 + 1, 1), vec![t_next]);
+      }
+    }
+  }
+
+  #[test]
+  fn calendar_interval_trigger_all_units_dst_gaps_folds_and_apply_options() {
+    let ny = CronTimeZone::parse("America/New_York").unwrap();
+
+    // Week across spring-forward gap (2025-03-09 02:30 does not exist) and fall-back fold (2025-11-02 01:30).
+    let w_gap_anchor = utc_ms(2025, 3, 2, 7, 30, 0);
+    let w_shift = CalendarIntervalTrigger::weeks(w_gap_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::ShiftForward));
+    let w_skip = CalendarIntervalTrigger::weeks(w_gap_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::Skip));
+    assert_eq!(collect_runs(&w_shift, w_gap_anchor - 1_000, 3), vec![w_gap_anchor, utc_ms(2025, 3, 9, 7, 0, 0), utc_ms(2025, 3, 16, 6, 30, 0)]);
+    assert_eq!(collect_runs(&w_skip, w_gap_anchor - 1_000, 2), vec![w_gap_anchor, utc_ms(2025, 3, 16, 6, 30, 0)]);
+
+    let w_fold_anchor = utc_ms(2025, 10, 26, 5, 30, 0);
+    let w_first = CalendarIntervalTrigger::weeks(w_fold_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::First));
+    let w_second = CalendarIntervalTrigger::weeks(w_fold_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Second));
+    let w_both = CalendarIntervalTrigger::weeks(w_fold_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+    assert_eq!(collect_runs(&w_first, w_fold_anchor - 1_000, 3), vec![w_fold_anchor, utc_ms(2025, 11, 2, 5, 30, 0), utc_ms(2025, 11, 9, 6, 30, 0)]);
+    assert_eq!(collect_runs(&w_second, w_fold_anchor - 1_000, 3), vec![w_fold_anchor, utc_ms(2025, 11, 2, 6, 30, 0), utc_ms(2025, 11, 9, 6, 30, 0)]);
+    assert_eq!(collect_runs(&w_both, w_fold_anchor - 1_000, 4), vec![w_fold_anchor, utc_ms(2025, 11, 2, 5, 30, 0), utc_ms(2025, 11, 2, 6, 30, 0), utc_ms(2025, 11, 9, 6, 30, 0)]);
+
+    // Month across spring-forward gap (2025-03-09 02:30) and fall-back fold (2025-11-02 01:30).
+    let m_gap_anchor = utc_ms(2025, 2, 9, 7, 30, 0);
+    let m_shift = CalendarIntervalTrigger::months(m_gap_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::ShiftForward));
+    let m_skip = CalendarIntervalTrigger::months(m_gap_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::Skip));
+    assert_eq!(collect_runs(&m_shift, m_gap_anchor - 1_000, 3), vec![m_gap_anchor, utc_ms(2025, 3, 9, 7, 0, 0), utc_ms(2025, 4, 9, 6, 30, 0)]);
+    assert_eq!(collect_runs(&m_skip, m_gap_anchor - 1_000, 2), vec![m_gap_anchor, utc_ms(2025, 4, 9, 6, 30, 0)]);
+
+    let m_fold_anchor = utc_ms(2025, 10, 2, 5, 30, 0);
+    let m_first = CalendarIntervalTrigger::months(m_fold_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::First));
+    let m_second = CalendarIntervalTrigger::months(m_fold_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Second));
+    let m_both = CalendarIntervalTrigger::months(m_fold_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+    assert_eq!(collect_runs(&m_first, m_fold_anchor - 1_000, 3), vec![m_fold_anchor, utc_ms(2025, 11, 2, 5, 30, 0), utc_ms(2025, 12, 2, 6, 30, 0)]);
+    assert_eq!(collect_runs(&m_second, m_fold_anchor - 1_000, 3), vec![m_fold_anchor, utc_ms(2025, 11, 2, 6, 30, 0), utc_ms(2025, 12, 2, 6, 30, 0)]);
+    assert_eq!(collect_runs(&m_both, m_fold_anchor - 1_000, 4), vec![m_fold_anchor, utc_ms(2025, 11, 2, 5, 30, 0), utc_ms(2025, 11, 2, 6, 30, 0), utc_ms(2025, 12, 2, 6, 30, 0)]);
+
+    // Year across spring-forward gap (2025-03-09 02:30) and fall-back fold (2025-11-02 01:30).
+    let y_gap_anchor = utc_ms(2024, 3, 9, 7, 30, 0);
+    let y_shift = CalendarIntervalTrigger::years(y_gap_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::ShiftForward));
+    let y_skip = CalendarIntervalTrigger::years(y_gap_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_gap(DstGapPolicy::Skip));
+    assert_eq!(collect_runs(&y_shift, y_gap_anchor - 1_000, 3), vec![y_gap_anchor, utc_ms(2025, 3, 9, 7, 0, 0), utc_ms(2026, 3, 9, 6, 30, 0)]);
+    assert_eq!(collect_runs(&y_skip, y_gap_anchor - 1_000, 2), vec![y_gap_anchor, utc_ms(2026, 3, 9, 6, 30, 0)]);
+
+    let y_fold_anchor = utc_ms(2024, 11, 2, 5, 30, 0);
+    let y_first = CalendarIntervalTrigger::years(y_fold_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::First));
+    let y_second = CalendarIntervalTrigger::years(y_fold_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Second));
+    let y_both = CalendarIntervalTrigger::years(y_fold_anchor, 1).with_timezone(ny.clone()).unwrap().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Both));
+    assert_eq!(collect_runs(&y_first, y_fold_anchor - 1_000, 3), vec![y_fold_anchor, utc_ms(2025, 11, 2, 5, 30, 0), utc_ms(2026, 11, 2, 6, 30, 0)]);
+    assert_eq!(collect_runs(&y_second, y_fold_anchor - 1_000, 3), vec![y_fold_anchor, utc_ms(2025, 11, 2, 6, 30, 0), utc_ms(2026, 11, 2, 6, 30, 0)]);
+    assert_eq!(collect_runs(&y_both, y_fold_anchor - 1_000, 4), vec![y_fold_anchor, utc_ms(2025, 11, 2, 5, 30, 0), utc_ms(2025, 11, 2, 6, 30, 0), utc_ms(2026, 11, 2, 6, 30, 0)]);
+
+    // apply_timezone_options populates cached anchor state and respects fold-anchor policy.
+    let fold_t1 = utc_ms(2025, 11, 2, 5, 30, 0);
+    let fold_t2 = utc_ms(2025, 11, 2, 6, 30, 0);
+    let custom: CustomTrigger = CalendarIntervalTrigger::days(fold_t1, 1).into();
+    assert_eq!(custom.apply_timezone_options(None, None).unwrap(), custom);
+    let bound = custom.apply_timezone_options(Some(&ny), Some(DstPolicy::new(DstGapPolicy::Skip, DstFoldPolicy::Second))).unwrap();
+    assert_eq!(bound.as_trigger().next_fire_ms(&TriggerContext::initial(fold_t1 - 1_000)), Some(fold_t2));
+
+    // Equality is preserved between default UTC and explicit with_timezone(Utc), and between in_timezone and with_timezone.
+    assert_eq!(CalendarIntervalTrigger::days(fold_t1, 1), CalendarIntervalTrigger::days(fold_t1, 1).with_timezone(CronTimeZone::Utc).unwrap());
+    assert_eq!(CalendarIntervalTrigger::days(fold_t1, 1).in_timezone("America/New_York").unwrap(), CalendarIntervalTrigger::days(fold_t1, 1).with_timezone(ny).unwrap());
+  }
+
+  #[test]
   fn calendar_interval_trigger_preserve_hour_false_and_utc_parity() {
     let anchors = [
       (CalendarIntervalUnit::Day, utc_ms(2025, 3, 8, 14, 0, 0), 1u32),

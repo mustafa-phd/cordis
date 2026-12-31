@@ -104,7 +104,7 @@ pub(crate) enum LocalResolution {
   Double(i64, i64),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OffsetSegment {
   pub(crate) start_utc: i64,
   pub(crate) end_utc: i64,
@@ -451,20 +451,21 @@ impl CronTimeZone {
     }
   }
   /// Resolves a local civil timestamp (milliseconds since 1970-01-01T00:00:00 local) to UTC epoch
-  /// milliseconds in O(1) time using [`OffsetSegment`] and [`DstPolicy`].
+  /// milliseconds using a cached [`OffsetSegment`] and [`DstPolicy`].
   ///
   /// Returns `None` only on arithmetic overflow; DST gaps under [`DstGapPolicy::Skip`] return
   /// `Some(LocalResolution::Skipped)`.
-  pub(crate) fn resolve_local_ms(&self, local_ms: i128, policy: DstPolicy) -> Option<LocalResolution> {
+  pub(crate) fn resolve_local_ms_cached(&self, local_ms: i128, policy: DstPolicy, seg_cache: &mut Option<OffsetSegment>) -> Option<LocalResolution> {
     match self {
       Self::Utc => i64::try_from(local_ms).ok().map(LocalResolution::Single),
       Self::FixedOffset(off) => i64::try_from(local_ms - i128::from(*off) * 1_000).ok().map(LocalResolution::Single),
       Self::Dst(_) | Self::Iana(_) => {
         let local_secs_128 = local_ms.div_euclid(1_000);
         let subsec_ms = local_ms.rem_euclid(1_000);
-        let mut guess_utc = i64::try_from(local_secs_128 - i128::from(self.std_offset_secs())).ok()?;
+        let init_off = seg_cache.map_or_else(|| self.std_offset_secs(), |seg| seg.offset_secs);
+        let mut guess_utc = i64::try_from(local_secs_128 - i128::from(init_off)).ok()?;
         for _ in 0..8 {
-          let seg = self.segment_at_utc(guess_utc)?;
+          let seg = self.segment_at_utc_cached(guess_utc, seg_cache)?;
           let (off, prev_off, next_off) = (i128::from(seg.offset_secs), i128::from(seg.prev_offset_secs), i128::from(seg.next_offset_secs));
           let seg_local_start = i128::from(seg.start_utc) + off;
           let seg_local_end = i128::from(seg.end_utc) + off;
