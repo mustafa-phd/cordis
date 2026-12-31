@@ -3643,3 +3643,39 @@ fn trust_store_root_chain_rejects_failures_atomically_without_mutation() {
   assert_eq!(store.apply_signed_update_chain_at(&[v1, v2_op_signer], 1_000), Err(IntegrityError::UnauthorizedRole { key_id: op1_id, required: KeyRoles::ROOT, actual: KeyRoles::OPERATIONAL }));
   assert_eq!(store, snapshot);
 }
+
+#[cfg(feature = "c2sp")]
+#[test]
+fn c2sp_note_roundtrips_max_witness_cosignatures_and_rejects_excess_signature_lines() {
+  let log_kp = kp(180);
+  let witness_kp = kp(181);
+  let origin = "cordis.example/log/c2sp-limit";
+
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("entry-0", blake3_hash(b"payload-0")).unwrap();
+  let mut cp = ledger.sign_checkpoint_for_origin_deterministic(log_kp.secret_key(), origin).unwrap();
+
+  let max_cosigs = cordis_integrity::MAX_C2SP_WITNESS_COSIGNATURES;
+  assert_eq!(max_cosigs, 64);
+  for i in 0..max_cosigs {
+    let cosig = WitnessCosignature::sign_deterministic(witness_kp.secret_key(), format!("witness-{i}.example/v1"), 2_000 + i as u64, &cp).unwrap();
+    cp.add_cosignature(cosig).unwrap();
+  }
+  assert_eq!(cp.cosignatures().len(), max_cosigs);
+
+  let extra_cosig = WitnessCosignature::sign_deterministic(witness_kp.secret_key(), "witness-extra.example/v1", 3_000, &cp).unwrap();
+  assert_eq!(cp.add_cosignature(extra_cosig), Err(IntegrityError::LimitExceeded { kind: "C2SP witness cosignatures", limit: max_cosigs, actual: max_cosigs + 1 }));
+
+  let note = cp.to_c2sp_note(origin).unwrap();
+  let (_, sig_block) = note.split_once("\n\n").unwrap();
+  let sig_lines: Vec<&str> = sig_block.trim_end_matches('\n').split('\n').collect();
+  assert_eq!(sig_lines.len(), max_cosigs + 1);
+
+  let parsed = LedgerCheckpoint::from_c2sp_note(&note).unwrap();
+  assert_eq!(parsed.cosignatures().len(), max_cosigs);
+  assert_eq!(parsed.cosignatures(), cp.cosignatures());
+
+  let mut over_limit = note;
+  over_limit.push_str("\u{2014} overflow.example/w AAAAAAAA\n");
+  assert_eq!(LedgerCheckpoint::from_c2sp_note(&over_limit), Err(IntegrityError::LimitExceeded { kind: "C2SP signature lines", limit: max_cosigs + 1, actual: max_cosigs + 2 }));
+}
