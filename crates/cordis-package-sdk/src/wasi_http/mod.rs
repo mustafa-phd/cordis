@@ -1,36 +1,21 @@
 //! Ergonomic WASI HTTP (`wasi:http@0.2.0`) guest request/response wrappers, streaming bodies, traits, and macros.
 mod error;
-mod extensions;
-mod extract;
-mod router;
 mod transport;
-mod urlencoded;
-use alloc::{borrow::Cow, format, string::String, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use cordis_package_wasm::wire::codec::{decode, encode};
 pub use cordis_package_wasm::wire::services::http::HttpHeaders;
 use cordis_package_wasm::wire::services::http::{HttpHeaderValues, HttpHeadersIter};
 use cordis_package_wasm::wire::services::server::POSTCARD_CONTENT_TYPE;
-use core::{convert::Infallible, fmt, str::Utf8Error};
+use core::{fmt, str::Utf8Error};
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 use error::map_wit_error_code;
 use error::transport_err;
 pub use error::{DnsErrorPayload, ErrorCode, FieldSizePayload, HttpError, TlsAlertReceivedPayload};
-pub use extensions::Extensions;
-pub use extract::{
-  Extension, ExtractionRejection, Form, FromRef, FromRequest, FromRequestParts, Handler, Headers, MatchedPath, MiddlewareFn, Path, Postcard, Query, RequestParts, State, StreamingHandler,
-  from_fn_with_state, typed,
-};
-pub use router::{
-  RouteHandler, RouteMiddleware, RouteNext, RouteParams, Router, StatefulRouteHandler, StatefulRouteMiddleware, StatefulRouteNext, StatefulStreamingRouteHandler, StatefulStreamingRouteMiddleware,
-  StatefulStreamingRouteNext, StreamingRouteHandler, StreamingRouteMiddleware, StreamingRouteNext, StreamingRouter,
-};
 use serde::{Serialize, de::DeserializeOwned};
 #[doc(hidden)]
 pub use transport::__wait_all_with;
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
 pub use transport::dispatch_streaming_handler;
-#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
-use transport::imp;
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 #[doc(hidden)]
 pub use transport::{__handle_wasi_incoming, __handle_wasi_streaming_incoming};
@@ -39,13 +24,10 @@ pub use transport::{
   start_request, start_request_with_options, start_streaming_request, wait_all, wait_any,
 };
 use transport::{validate_head, validate_headers};
-pub use urlencoded::{MAX_URLENCODED_BYTES, MAX_URLENCODED_PAIRS};
-use urlencoded::{encode_urlencoded_pairs, from_urlencoded_bytes, parse_urlencoded_pairs, to_urlencoded_string};
 pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 pub const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
 pub const JSON_CONTENT_TYPE: &str = "application/json";
-pub const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
 pub const BYTES_CONTENT_TYPE: &str = "application/octet-stream";
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 #[doc(hidden)]
@@ -143,7 +125,7 @@ macro_rules! impl_http_body_methods {
     }
   };
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request<B = Vec<u8>> {
   pub method: Method,
   pub path_with_query: String,
@@ -151,19 +133,7 @@ pub struct Request<B = Vec<u8>> {
   pub authority: Option<String>,
   pub headers: HttpHeaders,
   pub body: B,
-  pub extensions: Extensions,
 }
-impl<B: PartialEq> PartialEq for Request<B> {
-  fn eq(&self, other: &Self) -> bool {
-    self.method == other.method
-      && self.path_with_query == other.path_with_query
-      && self.scheme == other.scheme
-      && self.authority == other.authority
-      && self.headers == other.headers
-      && self.body == other.body
-  }
-}
-impl<B: Eq> Eq for Request<B> {}
 pub type StreamingRequest = Request<IncomingBodyStream>;
 #[cold]
 fn parse_request_target_slow(input: String) -> (Option<Scheme>, Option<String>, String) {
@@ -190,36 +160,10 @@ impl<B> Request<B> {
   pub fn with_body(method: Method, path_with_query: impl Into<String>, body: B) -> Self {
     let input = path_with_query.into();
     let (scheme, authority, path_with_query) = if input.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) { parse_request_target_slow(input) } else { (None, None, input) };
-    Self { method, path_with_query, scheme, authority, headers: HttpHeaders::new(), body, extensions: Extensions::new() }
+    Self { method, path_with_query, scheme, authority, headers: HttpHeaders::new(), body }
   }
   pub fn map_body<B2>(self, f: impl FnOnce(B) -> B2) -> Request<B2> {
-    Request { method: self.method, path_with_query: self.path_with_query, scheme: self.scheme, authority: self.authority, headers: self.headers, body: f(self.body), extensions: self.extensions }
-  }
-  #[inline]
-  pub fn extensions(&self) -> &Extensions {
-    &self.extensions
-  }
-  #[inline]
-  pub fn extensions_mut(&mut self) -> &mut Extensions {
-    &mut self.extensions
-  }
-  pub fn insert_extension<T: Clone + Send + Sync + 'static>(&mut self, value: T) -> Option<T> {
-    self.extensions.insert(value)
-  }
-  pub fn with_extension<T: Clone + Send + Sync + 'static>(mut self, value: T) -> Self {
-    self.extensions.insert(value);
-    self
-  }
-  #[inline]
-  pub fn extension<T: Send + Sync + 'static>(&self) -> Option<&T> {
-    self.extensions.get::<T>()
-  }
-  #[inline]
-  pub fn extension_mut<T: Send + Sync + 'static>(&mut self) -> Option<&mut T> {
-    self.extensions.get_mut::<T>()
-  }
-  pub fn remove_extension<T: Send + Sync + 'static>(&mut self) -> Option<T> {
-    self.extensions.remove::<T>()
+    Request { method: self.method, path_with_query: self.path_with_query, scheme: self.scheme, authority: self.authority, headers: self.headers, body: f(self.body) }
   }
   pub fn scheme(mut self, scheme: Scheme) -> Self {
     self.scheme = Some(scheme);
@@ -250,26 +194,6 @@ impl<B> Request<B> {
     self.authority.as_deref()
   }
   impl_http_header_methods!();
-  pub fn query_param(&self, key: &str) -> Result<Option<Cow<'_, str>>, HttpError> {
-    Ok(self.query_pairs()?.find_map(|(k, v)| (k == key).then_some(v)))
-  }
-  pub fn query_pairs(&self) -> Result<impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)>, HttpError> {
-    parse_urlencoded_pairs(self.query().unwrap_or("").as_bytes())
-  }
-  pub fn query_params<'a>(&'a self, key: &'a str) -> Result<impl Iterator<Item = Cow<'a, str>>, HttpError> {
-    Ok(self.query_pairs()?.filter_map(move |(k, v)| (k == key).then_some(v)))
-  }
-  pub fn query_as<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
-    from_urlencoded_bytes(self.query().unwrap_or("").as_bytes())
-  }
-}
-impl<B: AsRef<[u8]>> Request<B> {
-  pub fn form_pairs(&self) -> Result<impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)>, HttpError> {
-    parse_urlencoded_pairs(self.body.as_ref())
-  }
-  pub fn form<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
-    from_urlencoded_bytes(self.body.as_ref())
-  }
 }
 macro_rules! impl_method_constructors {
   ($($fn:ident => $variant:ident),+ $(,)?) => { $(#[inline] pub fn $fn(path_with_query: impl Into<String>) -> Self { Self::new(Method::$variant, path_with_query) })+ };
@@ -298,17 +222,6 @@ impl Request {
   }
   pub fn body_postcard<T: Serialize + ?Sized>(self, value: &T) -> Result<Self, HttpError> {
     Ok(self.body_with_ct(POSTCARD_CONTENT_TYPE, encode(value)?))
-  }
-  pub fn body_form_pairs<I, K, V>(self, pairs: I) -> Result<Self, HttpError>
-  where
-    I: IntoIterator<Item = (K, V)>,
-    K: AsRef<str>,
-    V: AsRef<str>,
-  {
-    Ok(self.body_with_ct(FORM_CONTENT_TYPE, encode_urlencoded_pairs(pairs)?.into_bytes()))
-  }
-  pub fn body_form<T: Serialize + ?Sized>(self, value: &T) -> Result<Self, HttpError> {
-    Ok(self.body_with_ct(FORM_CONTENT_TYPE, to_urlencoded_string(value)?.into_bytes()))
   }
   impl_method_constructors!(get => Get, head => Head, post => Post, put => Put, patch => Patch, delete => Delete, options => Options);
   impl_http_body_methods!(text, postcard, json);
@@ -381,82 +294,6 @@ impl_response_builders!(
 pub trait IntoResponse {
   fn into_response(self) -> Response;
 }
-/// Mutable view of a [`Response`]'s headers and trailers used by [`IntoResponseParts`].
-#[derive(Debug)]
-pub struct ResponseParts {
-  res: Response,
-}
-impl ResponseParts {
-  #[inline]
-  pub fn headers(&self) -> &HttpHeaders {
-    &self.res.headers
-  }
-  #[inline]
-  pub fn headers_mut(&mut self) -> &mut HttpHeaders {
-    &mut self.res.headers
-  }
-  #[inline]
-  pub fn trailers(&self) -> Option<&HttpHeaders> {
-    self.res.trailers.as_ref()
-  }
-  #[inline]
-  pub fn trailers_mut(&mut self) -> &mut Option<HttpHeaders> {
-    &mut self.res.trailers
-  }
-}
-/// Modifies a [`Response`]'s headers or trailers when composed in a response tuple.
-pub trait IntoResponseParts {
-  type Error: IntoResponse;
-  fn into_response_parts(self, res: ResponseParts) -> Result<ResponseParts, Self::Error>;
-}
-impl IntoResponseParts for () {
-  type Error = Infallible;
-  #[inline]
-  fn into_response_parts(self, res: ResponseParts) -> Result<ResponseParts, Self::Error> {
-    Ok(res)
-  }
-}
-impl IntoResponseParts for HttpHeaders {
-  type Error = Infallible;
-  #[inline]
-  fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
-    if res.res.headers.is_empty() {
-      res.res.headers = self;
-    } else {
-      for (k, v) in self.into_vec() {
-        res.res.headers.append(k, v);
-      }
-    }
-    Ok(res)
-  }
-}
-impl IntoResponseParts for Headers {
-  type Error = Infallible;
-  #[inline]
-  fn into_response_parts(self, res: ResponseParts) -> Result<ResponseParts, Self::Error> {
-    self.0.into_response_parts(res)
-  }
-}
-impl<K: Into<String>, V: Into<String>, const N: usize> IntoResponseParts for [(K, V); N] {
-  type Error = Infallible;
-  #[inline]
-  fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
-    for (k, v) in self {
-      res.res.headers.append(k, v);
-    }
-    Ok(res)
-  }
-}
-impl<T: IntoResponseParts> IntoResponseParts for Option<T> {
-  type Error = T::Error;
-  #[inline]
-  fn into_response_parts(self, res: ResponseParts) -> Result<ResponseParts, Self::Error> {
-    match self {
-      Some(parts) => parts.into_response_parts(res),
-      None => Ok(res),
-    }
-  }
-}
 /// Converts a handler error into an HTTP error [`Response`].
 ///
 /// Custom implementations must sanitize internal failure messages before writing
@@ -469,15 +306,9 @@ macro_rules! impl_into_response {
 }
 impl_into_response! {
   Response => |r| r; HttpError => |e| e.to_response(); u16 => |s| Response::new(s, Vec::new());
-  HttpHeaders => |h| Response { status: 200, headers: h, body: Vec::new(), trailers: None }; Headers => |h| h.0.into_response();
+  HttpHeaders => |h| Response { status: 200, headers: h, body: Vec::new(), trailers: None };
   String => |s| Response::text(s); &'static str => |s| Response::text(s);
   Vec<u8> => |b| Response::bytes(b); &'static [u8] => |b| Response::bytes(b); () => |_u| Response::no_content();
-}
-impl<K: Into<String>, V: Into<String>, const N: usize> IntoResponse for [(K, V); N] {
-  #[inline]
-  fn into_response(self) -> Response {
-    Response::new(200, Vec::new()).headers(self)
-  }
 }
 impl<R: IntoResponse> IntoResponse for (u16, R) {
   #[inline]
@@ -485,102 +316,9 @@ impl<R: IntoResponse> IntoResponse for (u16, R) {
     self.1.into_response().status(self.0)
   }
 }
-macro_rules! impl_into_response_tuples {
-  () => {};
-  ($head:ident : $H:ident $(, $rest:ident : $R:ident)*) => {
-    impl_into_response_tuples!($($rest : $R),*);
-    impl_into_response_tuples!(@impl ($H, $($R,)* B) => ($head, $($rest,)* body), body, res => res; [$head : $H $(, $rest : $R)*]);
-    impl_into_response_tuples!(@impl (u16, $H, $($R,)* B) => (status, $head, $($rest,)* body), body, res => res.status(status); [$head : $H $(, $rest : $R)*]);
-  };
-  (@impl $tuple_ty:ty => $pat:pat, $body:ident, $res:ident => $finish:expr; [$($p:ident : $T:ident),+]) => {
-    impl<$($T: IntoResponseParts,)+ B: IntoResponse> IntoResponse for $tuple_ty {
-      #[inline]
-      fn into_response(self) -> Response {
-        let $pat = self;
-        let mut parts = ResponseParts { res: $body.into_response() };
-        $(
-          parts = match $p.into_response_parts(parts) {
-            Ok(p) => p,
-            Err(err) => return err.into_response(),
-          };
-        )+
-        let $res = parts.res;
-        $finish
-      }
-    }
-  };
-}
-impl_into_response_tuples!(p1: P1, p2: P2, p3: P3, p4: P4);
 impl<T: IntoResponse, E: IntoErrorResponse> IntoResponse for Result<T, E> {
   fn into_response(self) -> Response {
     self.map_or_else(IntoErrorResponse::into_error_response, IntoResponse::into_response)
-  }
-}
-/// HTML response wrapper setting `content-type: text/html; charset=utf-8`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Html<T>(pub T);
-impl<T> From<T> for Html<T> {
-  #[inline]
-  fn from(inner: T) -> Self {
-    Self(inner)
-  }
-}
-impl<T: Into<Vec<u8>>> IntoResponse for Html<T> {
-  #[inline]
-  fn into_response(self) -> Response {
-    Response::new(200, self.0).header("content-type", HTML_CONTENT_TYPE)
-  }
-}
-/// Typed HTTP redirect response carrying a status code and `location` header.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Redirect {
-  status: u16,
-  location: String,
-}
-impl Redirect {
-  /// `303 See Other` redirect (matches `axum::response::Redirect::to`).
-  #[inline]
-  pub fn to(uri: impl Into<String>) -> Self {
-    Self::see_other(uri)
-  }
-  /// `303 See Other` redirect.
-  #[inline]
-  pub fn see_other(uri: impl Into<String>) -> Self {
-    Self { status: 303, location: uri.into() }
-  }
-  /// `307 Temporary Redirect`.
-  #[inline]
-  pub fn temporary(uri: impl Into<String>) -> Self {
-    Self { status: 307, location: uri.into() }
-  }
-  /// `308 Permanent Redirect`.
-  #[inline]
-  pub fn permanent(uri: impl Into<String>) -> Self {
-    Self { status: 308, location: uri.into() }
-  }
-  /// `302 Found` redirect.
-  #[inline]
-  pub fn found(uri: impl Into<String>) -> Self {
-    Self { status: 302, location: uri.into() }
-  }
-  /// `301 Moved Permanently` redirect.
-  #[inline]
-  pub fn moved_permanently(uri: impl Into<String>) -> Self {
-    Self { status: 301, location: uri.into() }
-  }
-  #[inline]
-  pub const fn status_code(&self) -> u16 {
-    self.status
-  }
-  #[inline]
-  pub fn location(&self) -> &str {
-    &self.location
-  }
-}
-impl IntoResponse for Redirect {
-  #[inline]
-  fn into_response(self) -> Response {
-    Response::redirect(self.status, self.location)
   }
 }
 #[cfg(feature = "json")]

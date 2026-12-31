@@ -189,12 +189,22 @@ impl WasmTraceContext {
   }
 
   fn inject_headers<V>(&self, headers: &mut Vec<(String, V)>, convert: fn(String) -> V) {
-    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("traceparent")) {
+    let want_ts = self.tracestate.is_some();
+    let (mut has_tp, mut has_ts) = (false, !want_ts);
+    for (k, _) in headers.iter() {
+      if !has_tp && k.eq_ignore_ascii_case("traceparent") {
+        has_tp = true;
+      } else if !has_ts && k.eq_ignore_ascii_case("tracestate") {
+        has_ts = true;
+      }
+      if has_tp && has_ts {
+        return;
+      }
+    }
+    if !has_tp {
       headers.push(("traceparent".to_owned(), convert(self.to_traceparent())));
     }
-    if let Some(ref ts) = self.tracestate
-      && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("tracestate"))
-    {
+    if !has_ts && let Some(ref ts) = self.tracestate {
       headers.push(("tracestate".to_owned(), convert(ts.clone())));
     }
   }
@@ -206,6 +216,18 @@ impl WasmTraceContext {
   #[cfg(feature = "bridge-http")]
   pub fn inject_into_strings(&self, headers: &mut Vec<(String, String)>) {
     self.inject_headers(headers, std::convert::identity);
+  }
+
+  #[cfg(feature = "bridge-http")]
+  pub fn inject_into_http_headers(&self, headers: &mut crate::wire::services::http::HttpHeaders) {
+    if !headers.contains_key("traceparent") {
+      headers.append("traceparent", self.to_traceparent());
+    }
+    if let Some(ref ts) = self.tracestate
+      && !headers.contains_key("tracestate")
+    {
+      headers.append("tracestate", ts.clone());
+    }
   }
 }
 

@@ -789,11 +789,15 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
         match m {
           "request" => {
             let r: HttpRequest = rpc_dec(&p)?;
-            rpc_ok(&HttpResponse { status: 200, headers: vec![("x-ok".into(), "1".into())], body: if r.body.is_empty() { b"pong".to_vec() } else { r.body } })
+            rpc_ok(&HttpResponse {
+              status: 200,
+              headers: cordis_package_wasm::wire::services::http::HttpHeaders::from_pairs([("x-ok", "1")]),
+              body: if r.body.is_empty() { b"pong".to_vec() } else { r.body },
+            })
           }
           "stream_open" => {
             assert_eq!(rpc_dec::<HttpStreamOpenRequest>(&p)?.url, "https://api.example.test/stream");
-            rpc_ok(&HttpStreamOpenResponse { stream_id: 101, status: 200, headers: Vec::new() })
+            rpc_ok(&HttpStreamOpenResponse { stream_id: 101, status: 200, headers: cordis_package_wasm::wire::services::http::HttpHeaders::new() })
           }
           "stream_read" => {
             assert_eq!(rpc_dec::<HttpStreamReadRequest>(&p)?.stream_id, 101);
@@ -809,7 +813,9 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
             assert_eq!(r.stream_id, 202);
             rpc_ok(&HttpStreamWriteResponse { written: u32::try_from(r.chunk.len()).unwrap() })
           }
-          "stream_finish" => rpc_ok(&HttpStreamOpenResponse { stream_id: rpc_dec::<HttpStreamFinishRequest>(&p)?.stream_id, status: 201, headers: Vec::new() }),
+          "stream_finish" => {
+            rpc_ok(&HttpStreamOpenResponse { stream_id: rpc_dec::<HttpStreamFinishRequest>(&p)?.stream_id, status: 201, headers: cordis_package_wasm::wire::services::http::HttpHeaders::new() })
+          }
           o => Err(format!("unknown http {o}")),
         }
       })),

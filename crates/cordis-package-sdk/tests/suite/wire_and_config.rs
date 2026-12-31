@@ -11,7 +11,7 @@ use cordis_package_sdk::services::env::{EnvGetRequest, EnvGetResponse};
 #[cfg(feature = "runtime")]
 use cordis_package_sdk::services::http::HttpStreamOpenResponse;
 use cordis_package_sdk::services::http::{
-  HttpRequest, HttpResponse, HttpStreamReadRequest, HttpStreamRequestOpenRequest, HttpStreamWriteResponse, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token,
+  HttpHeaders, HttpRequest, HttpResponse, HttpStreamReadRequest, HttpStreamRequestOpenRequest, HttpStreamWriteResponse, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token,
   validate_http_headers,
 };
 use cordis_package_sdk::services::kv::{
@@ -110,34 +110,33 @@ fn http_builders_envelopes_headers_and_bounds() {
   let payload = SamplePayload { id: 7, name: "cordis".into() };
   let pc_req = HttpRequest::post("https://api.example.com/rpc").body_postcard(&payload).unwrap();
   assert_eq!(pc_req.body, encode(&payload).unwrap());
-  assert_eq!(pc_req.headers, vec![("content-type".into(), POSTCARD_CONTENT_TYPE.into())]);
+  assert_eq!(pc_req.headers.to_vec(), vec![("content-type".into(), POSTCARD_CONTENT_TYPE.into())]);
   let custom_ct = HttpRequest::post("https://api.example.com/rpc").header("Content-Type", "application/octet-stream").body_postcard(&payload).unwrap();
-  assert_eq!(custom_ct.headers, vec![("Content-Type".into(), "application/octet-stream".into())]);
+  assert_eq!(custom_ct.headers.to_vec(), vec![("Content-Type".into(), "application/octet-stream".into())]);
   let mutated = HttpRequest::post("https://api.example.com/items")
     .header("Content-Type", "text/plain")
     .header("content-type", "application/octet-stream")
     .header("x-keep", "1")
     .set_header("content-type", POSTCARD_CONTENT_TYPE)
     .remove_header("X-KEEP");
-  assert_eq!(mutated.headers, vec![("content-type".into(), POSTCARD_CONTENT_TYPE.into())]);
+  assert_eq!(mutated.headers.to_vec(), vec![("content-type".into(), POSTCARD_CONTENT_TYPE.into())]);
   let encoded = encode(&payload).unwrap();
-  let ok_resp =
-    HttpResponse { status: 201, headers: vec![("Content-Type".into(), POSTCARD_CONTENT_TYPE.into()), ("Set-Cookie".into(), "a=1".into()), ("set-cookie".into(), "b=2".into())], body: encoded.clone() };
+  let ok_resp = HttpResponse { status: 201, headers: HttpHeaders::from_pairs([("Content-Type", POSTCARD_CONTENT_TYPE), ("Set-Cookie", "a=1"), ("set-cookie", "b=2")]), body: encoded.clone() };
   assert!((ok_resp.is_success(), ok_resp.is_client_error(), ok_resp.is_server_error()) == (true, false, false));
   assert_eq!(ok_resp.header("CONTENT-TYPE"), Some(POSTCARD_CONTENT_TYPE));
   assert_eq!(ok_resp.header("x-missing"), None);
   assert_eq!(ok_resp.header_values("SET-COOKIE").collect::<Vec<_>>(), vec!["a=1", "b=2"]);
   assert!(ok_resp.header_values("x-missing").next().is_none());
   assert_eq!(ok_resp.postcard::<SamplePayload>().unwrap(), payload);
-  let resp_404 = HttpResponse { status: 404, headers: Vec::new(), body: b"not found".to_vec() };
+  let resp_404 = HttpResponse { status: 404, headers: HttpHeaders::new(), body: b"not found".to_vec() };
   assert!((resp_404.is_success(), resp_404.is_client_error(), resp_404.is_server_error()) == (false, true, false));
   assert_eq!(resp_404.text().unwrap(), "not found");
-  let resp_503 = HttpResponse { status: 503, headers: Vec::new(), body: vec![0xFF, 0xFE] };
+  let resp_503 = HttpResponse { status: 503, headers: HttpHeaders::new(), body: vec![0xFF, 0xFE] };
   assert!((resp_503.is_success(), resp_503.is_client_error(), resp_503.is_server_error()) == (false, false, true));
   assert_eq!(resp_503.text().unwrap_err().valid_up_to(), 0);
   let mut trailing_body = encoded.clone();
   trailing_body.push(0x99);
-  assert!(matches!(HttpResponse { status: 200, headers: Vec::new(), body: trailing_body.clone() }.postcard::<SamplePayload>(), Err(GuestError::TrailingBytes { remaining: 1 })));
+  assert!(matches!(HttpResponse { status: 200, headers: HttpHeaders::new(), body: trailing_body.clone() }.postcard::<SamplePayload>(), Err(GuestError::TrailingBytes { remaining: 1 })));
   let env_req = HttpRequestEnvelope {
     method: "POST".into(),
     url: "/items/42?tag=rust&tag=wasm".into(),
@@ -211,8 +210,7 @@ fn http_builders_envelopes_headers_and_bounds() {
   assert!(HttpStreamRouteResponse::ok(1).header("x-bad", "val\r\ninjected").validate_headers().unwrap_err().contains("header"));
   #[cfg(feature = "runtime")]
   {
-    let mut stream =
-      HttpResponseStream::from_open_response(HttpStreamOpenResponse { stream_id: 99, status: 200, headers: vec![("Set-Cookie".into(), "c1=1".into()), ("set-cookie".into(), "c2=2".into())] });
+    let mut stream = HttpResponseStream::from_open_response(HttpStreamOpenResponse { stream_id: 99, status: 200, headers: HttpHeaders::from_pairs([("Set-Cookie", "c1=1"), ("set-cookie", "c2=2")]) });
     assert_eq!(stream.header_values("set-cookie").collect::<Vec<_>>(), vec!["c1=1", "c2=2"]);
     let _ = stream.close();
   }
@@ -351,7 +349,7 @@ fn http_token_and_header_validation_matches_rfc9110() {
       assert_eq!(HttpResponseEnvelope::from_postcard(&encode(&r).unwrap()), Err(postcard::Error::DeserializeBadEncoding));
     }
     assert!(HttpRequest::get("https://example.test/").header("x-test", injected).validate_headers().unwrap_err().contains("header"));
-    assert!(HttpResponse { status: 200, headers: vec![("x-test".into(), injected.into())], body: Vec::new() }.validate_headers().unwrap_err().contains("header"));
+    assert!(HttpResponse { status: 200, headers: HttpHeaders::from_pairs([("x-test", injected)]), body: Vec::new() }.validate_headers().unwrap_err().contains("header"));
   }
 }
 #[test]

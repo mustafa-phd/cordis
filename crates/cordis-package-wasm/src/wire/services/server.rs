@@ -1,12 +1,13 @@
 use super::super::{decode_validated, encode_validated, map_decode_err, map_encode_err};
+use super::http::{HttpHeaderValues, HttpHeaders};
 use crate::wire::codec::GuestError;
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 pub use cordis_integrity::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 wire_dto! {
   RegisterRouteRequest { method: String, path: String, event_name: String };
-  HttpStreamingRequestEnvelope { method: String, url: String, path: String, query: Vec<(String, String)>, headers: Vec<(String, String)>, params: BTreeMap<String, String>, body_stream_id: u64 };
-  HttpStreamRouteResponse { status: u16, status_text: String, headers: Vec<(String, String)>, stream_id: u64, initial_chunk: Vec<u8>, eof: bool };
+  HttpStreamingRequestEnvelope { method: String, url: String, path: String, query: Vec<(String, String)>, headers: HttpHeaders, params: BTreeMap<String, String>, body_stream_id: u64 };
+  HttpStreamRouteResponse { status: u16, status_text: String, headers: HttpHeaders, stream_id: u64, initial_chunk: Vec<u8>, eof: bool };
 }
 wire_dto! {
   copy RegisterRouteResponse { route_id: u64 };
@@ -15,10 +16,10 @@ wire_dto! {
 pub type UnregisterRouteRequest = RegisterRouteResponse;
 impl HttpStreamingRequestEnvelope {
   pub fn header(&self, name: &str) -> Option<&str> {
-    super::http::find_http_header(&self.headers, name)
+    self.headers.get(name)
   }
-  pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-    super::http::http_header_values(&self.headers, name)
+  pub fn header_values<'a>(&'a self, name: &'a str) -> HttpHeaderValues<'a> {
+    self.headers.values(name)
   }
   pub fn query_param(&self, name: &str) -> Option<&str> {
     self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
@@ -31,7 +32,7 @@ impl HttpStreamingRequestEnvelope {
   }
   #[inline]
   pub fn validate_headers(&self) -> Result<(), &'static str> {
-    super::http::validate_http_headers(&self.headers)
+    self.headers.validate()
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
     self.to_postcard_bounded().map_err(map_encode_err)
@@ -48,7 +49,7 @@ impl HttpStreamingRequestEnvelope {
 }
 impl HttpStreamRouteResponse {
   pub fn new(status: u16, stream_id: u64) -> Self {
-    Self { status, status_text: String::new(), headers: Vec::new(), stream_id, initial_chunk: Vec::new(), eof: false }
+    Self { status, status_text: String::new(), headers: HttpHeaders::new(), stream_id, initial_chunk: Vec::new(), eof: false }
   }
   pub fn ok(stream_id: u64) -> Self {
     Self::new(200, stream_id)
@@ -61,15 +62,15 @@ impl HttpStreamRouteResponse {
     self
   }
   pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-    super::http::push_http_header(&mut self.headers, name, value);
+    self.headers.append(name, value);
     self
   }
   pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-    super::http::set_http_header(&mut self.headers, name, value);
+    self.headers.set(name, value);
     self
   }
   pub fn remove_header(mut self, name: &str) -> Self {
-    super::http::remove_http_header(&mut self.headers, name);
+    self.headers.remove(name);
     self
   }
   #[inline]
@@ -77,7 +78,7 @@ impl HttpStreamRouteResponse {
     if !super::http::is_valid_http_header_value(&self.status_text) {
       return Err("invalid HTTP status text");
     }
-    super::http::validate_http_headers(&self.headers)
+    self.headers.validate()
   }
   pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, GuestError> {
     encode_validated(self, self.validate_headers())

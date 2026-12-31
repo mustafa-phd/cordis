@@ -125,13 +125,13 @@ fn close_stream_state(state: tokio::sync::MutexGuard<'_, StreamState>, registry:
   drop(state);
   close_and_remove(registry, id);
 }
-fn extract_response_headers(resp: &cordis_http::HttpResponse) -> Vec<(String, String)> {
-  resp.headers.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
+fn extract_response_headers(resp: &cordis_http::HttpResponse) -> crate::wire::services::http::HttpHeaders {
+  crate::wire::services::http::HttpHeaders::from_pairs(resp.headers.iter().map(|(k, v)| (k.to_owned(), v.to_owned())))
 }
 struct BufferedHttpInput<'a> {
   url: &'a str,
   method: String,
-  headers: Vec<(String, String)>,
+  headers: crate::wire::services::http::HttpHeaders,
   body: Vec<u8>,
   timeout_ms: Option<u64>,
   max_body_bytes: Option<usize>,

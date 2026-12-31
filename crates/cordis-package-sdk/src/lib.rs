@@ -52,17 +52,13 @@ pub use services::server::{
 #[cfg(feature = "ssr")]
 pub use services::ssr;
 pub use services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger, server, timer, variables};
-pub use wasi_http::MatchedPath;
 #[cfg(feature = "runtime")]
 pub mod prelude {
   #[cfg(feature = "ssr")]
   pub use crate::ssr;
   #[cfg(feature = "json")]
   pub use crate::wasi_http::Json;
-  pub use crate::wasi_http::{
-    Extension, ExtractionRejection, Form, FromRef, FromRequest, FromRequestParts, Handler, Headers, Html, IntoResponse, IntoResponseParts, MatchedPath, Path, Postcard, Query, Redirect, RequestParts,
-    ResponseParts, State, StreamingHandler, from_fn_with_state, typed,
-  };
+  pub use crate::wasi_http::{HttpError, HttpHandler, HttpHeaders, IntoErrorResponse, IntoResponse, Method, Request, Response, Scheme, StreamingHttpHandler, StreamingRequest, StreamingResponse};
   pub use crate::{
     ConfigEncoding, ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpRequestEnvelope,
     HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpStreamingRequestEnvelope, KvStore, Logger, MAX_CONFIG_DECODE_DEPTH, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV,

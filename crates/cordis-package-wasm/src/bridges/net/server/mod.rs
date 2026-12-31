@@ -159,25 +159,30 @@ fn close_inbound_state(state: tokio::sync::MutexGuard<'_, InboundRequestStreamSt
   drop(state);
   close_inbound_stream(registry, id);
 }
-fn apply_response_head(res: &cordis_server::Response, status: u16, status_text: String, headers: Vec<(String, String)>) -> Result<(), ServerError> {
+fn validate_and_set_response_status<'a>(res: &cordis_server::Response, status: u16, status_text: String, headers: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Result<(), ServerError> {
   let status = crate::wire::services::http::validate_http_status(status).map_err(ServerError::internal)?;
-  crate::wire::services::http::validate_http_headers_bounded(headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes()))).map_err(ServerError::internal)?;
+  crate::wire::services::http::validate_http_headers_bounded(headers).map_err(ServerError::internal)?;
   res.status(status);
   if !status_text.is_empty() {
     res.set_status_text(status_text);
-  }
-  for (k, v) in headers {
-    res.append_header(k, v);
   }
   Ok(())
 }
 #[cfg(feature = "wasi-http")]
 fn apply_response_head_bytes(res: &cordis_server::Response, status: u16, headers: Vec<(String, Vec<u8>)>) -> Result<(), ServerError> {
-  let utf8_headers = headers
-    .into_iter()
-    .map(|(k, v)| String::from_utf8(v).map(|val| (k, val)).map_err(|_| HttpError::new(502, Some("Bad Gateway")).with_code("WASI_HTTP_BAD_GATEWAY").into()))
-    .collect::<Result<Vec<_>, ServerError>>()?;
-  apply_response_head(res, status, String::new(), utf8_headers).map_err(|_| HttpError::new(502, Some("Bad Gateway")).with_code("WASI_HTTP_BAD_GATEWAY").into())
+  let bad_gw = || HttpError::new(502, Some("Bad Gateway")).with_code("WASI_HTTP_BAD_GATEWAY").into();
+  let status = crate::wire::services::http::validate_http_status(status).map_err(|_| bad_gw())?;
+  crate::wire::services::http::validate_http_headers_bounded(headers.iter().map(|(k, v)| (k.as_str(), v.as_slice()))).map_err(|_| bad_gw())?;
+  if headers.iter().any(|(_, v)| std::str::from_utf8(v).is_err()) {
+    return Err(bad_gw());
+  }
+  res.status(status);
+  for (k, v) in headers {
+    if let Ok(val) = String::from_utf8(v) {
+      res.append_header(k, val);
+    }
+  }
+  Ok(())
 }
 fn dispose_live_route(rec: RouteRecord) {
   if let Some(live) = rec.live_route {
@@ -280,7 +285,10 @@ async fn dispatch_route_envelope<Req: serde::Serialize + Sync>(mut target: Route
     if resp.initial_chunk.len() > target.max_payload_bytes {
       return Err(ServerError::internal(format!("streaming response initial chunk ({} bytes) exceeds maximum allowed ({} bytes)", resp.initial_chunk.len(), target.max_payload_bytes)));
     }
-    apply_response_head(target.res, resp.status, resp.status_text, resp.headers)?;
+    validate_and_set_response_status(target.res, resp.status, resp.status_text, resp.headers.iter().map(|(k, v)| (k, v.as_bytes())))?;
+    for (k, v) in resp.headers {
+      target.res.append_header(k, v);
+    }
     if resp.eof {
       target.res.bytes(resp.initial_chunk);
     } else {
@@ -288,7 +296,10 @@ async fn dispatch_route_envelope<Req: serde::Serialize + Sync>(mut target: Route
     }
   } else {
     let resp = target.handle.call_service_typed::<Req, HttpResponseEnvelope>(SERVICE_SERVER, target.event_name, envelope).await.map_err(map_err)?;
-    apply_response_head(target.res, resp.status, resp.status_text, resp.headers)?;
+    validate_and_set_response_status(target.res, resp.status, resp.status_text, resp.headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes())))?;
+    for (k, v) in resp.headers {
+      target.res.append_header(k, v);
+    }
     target.res.bytes(resp.body);
   }
   Ok(())
@@ -350,18 +361,29 @@ impl ServerRouteRegistry {
           res.status(503).text("wasm route handler unavailable");
           return Ok(None);
         };
+        struct BorrowedServerHeaders<'a>(&'a cordis_server::Headers);
+        impl serde::Serialize for BorrowedServerHeaders<'_> {
+          fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq;
+            let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+            for pair in self.0.iter() {
+              seq.serialize_element(&pair)?;
+            }
+            seq.end()
+          }
+        }
         #[derive(serde::Serialize)]
         struct BorrowedHttpRequestEnvelope<'a, B> {
           method: &'a str,
           url: &'a str,
           path: &'a str,
           query: &'a [(String, String)],
-          headers: Vec<(&'a str, &'a str)>,
+          headers: BorrowedServerHeaders<'a>,
           params: &'a std::collections::BTreeMap<String, String>,
           body: B,
         }
         fn make_envelope<'a, B>(req: &'a cordis_server::Request, body: B) -> BorrowedHttpRequestEnvelope<'a, B> {
-          BorrowedHttpRequestEnvelope { method: req.method(), url: req.url(), path: req.path(), query: req.query(), headers: req.headers().iter().collect(), params: &req.params().named, body }
+          BorrowedHttpRequestEnvelope { method: req.method(), url: req.url(), path: req.path(), query: req.query(), headers: BorrowedServerHeaders(req.headers()), params: &req.params().named, body }
         }
         let make_target = |guard| RouteDispatchTarget { handle, res: &res, event_name: &ev, outbound_streaming: mode.is_outbound_streaming(), max_payload_bytes, guard };
         if mode.is_inbound_streaming() {

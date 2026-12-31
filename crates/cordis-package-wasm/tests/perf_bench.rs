@@ -965,3 +965,60 @@ async fn bench_fs_bridge_paths() {
   })
   .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "performance benchmark harness; run with --release -- --ignored --nocapture"]
+async fn bench_http_header_boundary_paths() {
+  use cordis_package_wasm::WasmTraceContext;
+  use cordis_package_wasm::wire::services::http::{HttpRequest, HttpResponse};
+
+  println!("=== cordis-package-wasm HTTP header boundary --release benchmarks (median ns/op) ===");
+
+  let pairs_24: Vec<(String, String)> = (0..24).map(|i| (format!("X-Bench-Header-{i:02}"), format!("value-{i:02}"))).collect();
+  let byte_pairs_24: Vec<(String, Vec<u8>)> = pairs_24.iter().map(|(k, v)| (k.clone(), v.as_bytes().to_vec())).collect();
+  let mut trace_ctx = WasmTraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").expect("traceparent");
+  trace_ctx.tracestate = Some("vendor=abc,tier=edge".to_owned());
+
+  // 1. Trace context header injection into 24-header Vec<(String, Vec<u8>)>
+  bench_sync("trace_inject_into_bytes_24", 50_000, || {
+    let mut hdrs = byte_pairs_24.clone();
+    trace_ctx.inject_into_bytes(&mut hdrs);
+    black_box(hdrs);
+  });
+
+  // 2. HttpRequest DTO header upsert/remove/validate (24 headers)
+  let base_req = HttpRequest::post("https://api.example.com/v1/items").headers(pairs_24.clone());
+  bench_sync("http_request_dto_upsert_validate_24", 20_000, || {
+    let req = base_req.clone().set_header("X-Bench-Header-12", "updated").set_header("X-New-Header", "added").remove_header("X-Bench-Header-05");
+    req.validate_headers().expect("valid");
+    black_box(req);
+  });
+
+  // 3. HttpResponse DTO header lookups (24 headers, 8 lookups per op)
+  let encoded_resp = encode_bounded(&HttpRequest::post("https://api.example.com/v1/items").headers(pairs_24.clone()), 64 * 1024).expect("enc req");
+  let sample_resp: HttpResponse = {
+    let mut raw = Vec::new();
+    let pairs = pairs_24.clone();
+    let resp_wire = (200u16, pairs, b"ok".to_vec());
+    raw.extend_from_slice(&encode_bounded(&resp_wire, 64 * 1024).expect("enc resp"));
+    decode_bounded(&raw, 64 * 1024).expect("dec resp")
+  };
+  bench_sync("http_response_dto_lookup_24", 50_000, || {
+    let a = sample_resp.header("x-bench-header-00");
+    let b = sample_resp.header("X-Bench-Header-11");
+    let c = sample_resp.header("x-bench-header-23");
+    let d = sample_resp.header("x-missing-1");
+    let e = sample_resp.header("x-missing-2");
+    let f = sample_resp.header("x-bench-header-19");
+    let g = sample_resp.header("X-Bench-Header-07");
+    let h = sample_resp.header("x-bench-header-15");
+    black_box((a, b, c, d, e, f, g, h));
+  });
+
+  // 4. HttpRequest wire decode + validate (24 headers)
+  bench_sync("http_request_wire_decode_validate_24", 10_000, || {
+    let req: HttpRequest = decode_bounded(&encoded_resp, 64 * 1024).expect("dec");
+    req.validate_headers().expect("valid");
+    black_box(req);
+  });
+}
