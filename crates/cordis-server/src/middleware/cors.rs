@@ -147,6 +147,12 @@ mod native {
         .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none() && u.fragment().is_none());
     ok.then(|| HeaderValue::from_bytes(origin.as_bytes()).ok()).flatten()
   }
+  const WILDCARD_CREDENTIALS_ERR: &str = "CORS credentials cannot be combined with wildcard origin '*'";
+  #[inline]
+  fn validate_configured_origin(origin: &str, credentials: bool) -> Result<HeaderValue, crate::ServerError> {
+    ensure!(!(credentials && origin.trim() == "*"), crate::ServerError::internal(WILDCARD_CREDENTIALS_ERR));
+    validate_origin_hv(origin).ok_or_else(|| crate::ServerError::internal("invalid CORS origin"))
+  }
   #[inline]
   fn strict_header_value(value: &str, field: &str) -> Result<HeaderValue, crate::ServerError> {
     ensure!(value.bytes().all(|b| (0x20..=0x7e).contains(&b)), crate::ServerError::internal(format!("invalid CORS {field}")));
@@ -176,15 +182,13 @@ mod native {
           OriginPolicy::Any => CompiledOrigin::Any,
           OriginPolicy::Reflect => CompiledOrigin::Reflect,
           OriginPolicy::Exact(e) => {
-            ensure!(!e.is_empty(), crate::ServerError::internal("invalid CORS origin"));
-            let hv = strict_header_value(&e, "origin")?;
+            let hv = validate_configured_origin(&e, cfg.credentials)?;
             CompiledOrigin::Exact(e.into_boxed_str(), hv)
           }
           OriginPolicy::List(l) => {
             let mut map = std::collections::HashMap::with_capacity_and_hasher(l.len(), cordis_core::FastBuildHasher::default());
             for o in l {
-              ensure!(!o.is_empty(), crate::ServerError::internal("invalid CORS origin"));
-              let hv = strict_header_value(&o, "origin")?;
+              let hv = validate_configured_origin(&o, cfg.credentials)?;
               map.insert(o.into_boxed_str(), hv);
             }
             match map.len() {
@@ -286,7 +290,7 @@ mod native {
     .map_err(Into::into)
   }
   pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
-    ensure!(!(cfg.credentials && matches!(cfg.origin, OriginPolicy::Any)), crate::ServerError::internal("CORS credentials cannot be combined with wildcard origin '*'"));
+    ensure!(!(cfg.credentials && matches!(cfg.origin, OriginPolicy::Any)), crate::ServerError::internal(WILDCARD_CREDENTIALS_ERR));
     register_compiled(ctx, CompiledCors::new(cfg, None)?)
   }
   pub fn register_with_origin<F: Fn(&str, &crate::Request) -> bool + Send + Sync + 'static>(
