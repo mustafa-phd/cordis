@@ -33,173 +33,115 @@ fn apply_cwd(cwd: &mut Option<PathBuf>, raw: &str) -> Result<(), CliError> {
   *cwd = Some(cwd.take().filter(|_| !p.is_absolute()).map_or_else(|| p.clone(), |prev| prev.join(&p)));
   Ok(())
 }
-pub(super) fn take_opt_val<'a, S: AsRef<str>>(args: &'a [S], i: &mut usize, inline: Option<&'a str>, cmd: &str, err: impl FnOnce() -> String) -> Result<&'a str, CliError> {
-  let (v, step) = if let Some(v) = inline { (v, 1) } else { (args.get(*i + 1).ok_or_else(|| syn(cmd, err()))?.as_ref(), 2) };
-  *i += step;
-  Ok(v)
+pub(super) fn os_to_string(v: std::ffi::OsString) -> String {
+  v.into_string().unwrap_or_else(|os| os.to_string_lossy().into_owned())
 }
-#[inline(always)]
-pub(super) fn scan_short_cluster<'a>(body: &'a str, mut on_opt: impl FnMut(char, &'a str, Option<&'a str>) -> Result<bool, CliError>) -> Result<(), CliError> {
-  for (byte_pos, ch) in body.char_indices() {
-    let rem = &body[byte_pos + ch.len_utf8()..];
-    let inl = rem.strip_prefix('=').or_else(|| (!rem.is_empty()).then_some(rem));
-    if on_opt(ch, rem, inl)? {
-      break;
-    }
+pub(super) fn lexopt_parser<S: AsRef<str>>(args: &[S]) -> lexopt::Parser {
+  lexopt::Parser::from_iter(std::iter::once("cordis").chain(args.iter().map(AsRef::as_ref)))
+}
+pub(super) fn take_lexopt_val(parser: &mut lexopt::Parser, is_short: bool, cmd: &str, err: impl FnOnce() -> String) -> Result<String, CliError> {
+  if is_short && let Some(v) = parser.optional_value() {
+    let s = os_to_string(v);
+    return Ok(match s.strip_prefix('=') {
+      Some(rest) => rest.to_owned(),
+      None => s,
+    });
   }
-  Ok(())
+  parser.value().map(os_to_string).map_err(|_| syn(cmd, err()))
 }
 /// Pure single-pass O(N) extractor for global `-C <dir>` / `--cwd <dir>`, `-q` / `--quiet`,
 /// `--verbose`, and `--color <auto|always|never>` flags before or after any subcommand (stopping at `--`).
 pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<String>), CliError> {
-  let (mut globals, mut out, mut i) = (GlobalOptions::default(), Vec::with_capacity(args.len()), 0);
+  let (mut globals, mut out) = (GlobalOptions::default(), Vec::with_capacity(args.len()));
   let (mut active_cmd_idx, mut active_opt_idx, mut seen_cmd) = (None::<usize>, None::<&'static CmdOptIndex>, false);
-  while i < args.len() {
-    let tok = &args[i];
-    let false = tok == "--" else {
-      out.extend_from_slice(&args[i..]);
+  let mut parser = lexopt_parser(args);
+  let mut kept = String::new();
+  loop {
+    if let Some(raw) = parser.try_raw_args() {
+      if !kept.is_empty() {
+        out.push(std::mem::take(&mut kept));
+      }
+      if raw.peek().is_some_and(|a| a == "--") {
+        out.extend(raw.map(os_to_string));
+        break;
+      }
+    }
+    let Some(arg) = parser.next().map_err(|e| syn("", e.to_string()))? else {
       break;
     };
-    if !tok.starts_with('-') || tok == "-" {
-      if !seen_cmd {
-        let Some(ci) = cmd_index(tok) else {
-          out.extend_from_slice(&args[i..]);
-          break;
-        };
-        (seen_cmd, active_cmd_idx, active_opt_idx) = (true, Some(ci), Some(opt_index_for_idx(ci)));
-      }
-      _ = (out.push(tok.clone()), i += 1);
-      continue;
-    }
-    let mut pass = |take_next: bool, i: &mut usize| {
-      out.push(tok.clone());
-      *i += if take_next && let Some(next) = args.get(*i + 1) { (out.push(next.clone()), 2).1 } else { 1 };
-    };
-    if let Some((name, inl)) = split_long_opt(tok) {
-      match name {
-        "cwd" => apply_cwd(&mut globals.cwd, take_opt_val(args, &mut i, inl, "", || "global option `-C`/`--cwd` requires a directory argument".into())?)?,
-        "quiet" => (globals.quiet = inl.map_or(Ok(true), |v| parse_bool_val("", "--quiet", v))?, i += 1).0,
-        "verbose" => (globals.verbose = inl.map_or(Ok(true), |v| parse_bool_val("", "--verbose", v))?, i += 1).0,
-        "color" => {
-          let v = take_opt_val(args, &mut i, inl, "", || "global option `--color` requires a value (expected one of: auto, always, never)".into())?;
-          globals.color = ColorChoice::parse(v).map_err(|_| syn("", format_invalid_opt_value("--color", v, &["auto", "always", "never"])))?;
-        }
-        _ => {
-          let takes_val =
-            inl.is_none() && active_cmd_idx.zip(active_opt_idx).and_then(|(ci, idx)| idx.by_long.get(name).map(|&oi| &CMD_SPECS[ci].options[usize::from(oi)])).is_some_and(OptSpec::takes_value);
-          pass(takes_val, &mut i);
-        }
-      }
-      continue;
-    }
-    let (spec, idx, body) = (&CMD_SPECS[active_cmd_idx.unwrap_or(0)], active_opt_idx.unwrap_or_else(|| opt_index_for_idx(0)), &tok[1..]);
-    let takes = |ch| idx.get_short(ch).is_some_and(|oi| spec.options[oi].takes_value());
-    if !body.as_bytes().iter().any(|&b| b == b'C' || b == b'q') {
-      pass(body.char_indices().find(|&(_, ch)| takes(ch)).is_some_and(|(bp, ch)| bp + ch.len_utf8() == body.len()), &mut i);
-      continue;
-    }
-    let (mut kept, mut take_next, mut consumed_next) = (String::new(), false, false);
-    scan_short_cluster(body, |ch, rem, inl| {
-      match ch {
-        'C' => {
-          let raw = match inl {
-            Some(v) => v,
-            None => (consumed_next = true, args.get(i + 1).ok_or_else(|| syn("", "global option `-C`/`--cwd` requires a directory argument"))?.as_str()).1,
+    match arg {
+      lexopt::Arg::Value(v) => {
+        let tok = os_to_string(v);
+        if !seen_cmd {
+          let Some(ci) = cmd_index(&tok) else {
+            out.push(tok);
+            if let Some(raw) = parser.try_raw_args() {
+              out.extend(raw.map(os_to_string));
+            }
+            break;
           };
-          apply_cwd(&mut globals.cwd, raw)?;
-          return Ok(true);
+          (seen_cmd, active_cmd_idx, active_opt_idx) = (true, Some(ci), Some(opt_index_for_idx(ci)));
         }
-        'q' => globals.quiet = true,
+        out.push(tok);
+      }
+      lexopt::Arg::Long(name) => match name {
+        "cwd" => apply_cwd(&mut globals.cwd, &take_lexopt_val(&mut parser, false, "", || "global option `-C`/`--cwd` requires a directory argument".into())?)?,
+        "quiet" => globals.quiet = parser.optional_value().map_or(Ok(true), |v| parse_bool_val("", "--quiet", &os_to_string(v)))?,
+        "verbose" => globals.verbose = parser.optional_value().map_or(Ok(true), |v| parse_bool_val("", "--verbose", &os_to_string(v)))?,
+        "color" => {
+          let v = take_lexopt_val(&mut parser, false, "", || "global option `--color` requires a value (expected one of: auto, always, never)".into())?;
+          globals.color = ColorChoice::parse(&v).map_err(|_| syn("", format_invalid_opt_value("--color", &v, &["auto", "always", "never"])))?;
+        }
         _ => {
-          _ = (kept.is_empty().then(|| kept.push('-')), kept.push(ch));
-          if takes(ch) {
-            _ = (kept.push_str(rem), take_next = rem.is_empty() && args.get(i + 1).is_some());
-            return Ok(true);
+          let name = name.to_owned();
+          if let Some(v) = parser.optional_value() {
+            out.push(format!("--{name}={}", os_to_string(v)));
+          } else {
+            let takes_val =
+              active_cmd_idx.zip(active_opt_idx).and_then(|(ci, idx)| idx.by_long.get(name.as_str()).map(|&oi| &CMD_SPECS[ci].options[usize::from(oi)])).is_some_and(OptSpec::takes_value);
+            out.push(format!("--{name}"));
+            if takes_val && let Ok(v) = parser.value() {
+              out.push(os_to_string(v));
+            }
           }
         }
-      }
-      Ok(false)
-    })?;
-    (!kept.is_empty()).then(|| _ = (out.push(kept), take_next.then(|| args.get(i + 1).into_iter().for_each(|n| out.push(n.clone())))));
-    i += usize::from(take_next || consumed_next) + 1;
+      },
+      lexopt::Arg::Short(ch) => match ch {
+        'C' => apply_cwd(&mut globals.cwd, &take_lexopt_val(&mut parser, true, "", || "global option `-C`/`--cwd` requires a directory argument".into())?)?,
+        'q' => globals.quiet = true,
+        _ => {
+          let (spec, idx) = (&CMD_SPECS[active_cmd_idx.unwrap_or(0)], active_opt_idx.unwrap_or_else(|| opt_index_for_idx(0)));
+          let takes = idx.get_short(ch).is_some_and(|oi| spec.options[oi].takes_value());
+          if kept.is_empty() {
+            kept.push('-');
+          }
+          kept.push(ch);
+          if takes {
+            if let Some(v) = parser.optional_value() {
+              kept.push_str(&os_to_string(v));
+            } else {
+              out.push(std::mem::take(&mut kept));
+              if let Ok(v) = parser.value() {
+                out.push(os_to_string(v));
+              }
+            }
+          }
+        }
+      },
+    }
+  }
+  if !kept.is_empty() {
+    out.push(kept);
   }
   Ok((globals, out))
 }
-fn levenshtein_bounded_slice<T: Copy + Eq>(mut a: &[T], mut b: &[T], cap: usize, prev_vec: &mut Vec<usize>, curr_vec: &mut Vec<usize>) -> usize {
-  let prefix = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
-  a = &a[prefix..];
-  b = &b[prefix..];
-  let suffix = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
-  a = &a[..a.len() - suffix];
-  b = &b[..b.len() - suffix];
-  let (n, m) = (a.len(), b.len());
-  if n == 0 {
-    return m;
-  }
-  if m == 0 {
-    return n;
-  }
-  if n.abs_diff(m) > cap {
-    return cap + 1;
-  }
-  if m < 64 {
-    let mut prev = [0usize; 64];
-    let mut curr = [0usize; 64];
-    for (j, slot) in prev.iter_mut().enumerate().take(m + 1) {
-      *slot = j;
-    }
-    for (i, &ca) in a.iter().enumerate() {
-      curr[0] = i + 1;
-      let mut row_min = curr[0];
-      for (j, &cb) in b.iter().enumerate() {
-        let cost = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
-        curr[j + 1] = cost;
-        row_min = row_min.min(cost);
-      }
-      if row_min > cap {
-        return cap + 1;
-      }
-      prev[..=m].copy_from_slice(&curr[..=m]);
-    }
-    return prev[m];
-  }
-  prev_vec.clear();
-  prev_vec.extend(0..=m);
-  curr_vec.resize(m + 1, 0);
-  for (i, &ca) in a.iter().enumerate() {
-    curr_vec[0] = i + 1;
-    let mut row_min = curr_vec[0];
-    for (j, &cb) in b.iter().enumerate() {
-      let cost = (prev_vec[j + 1] + 1).min(curr_vec[j] + 1).min(prev_vec[j] + usize::from(ca != cb));
-      curr_vec[j + 1] = cost;
-      row_min = row_min.min(cost);
-    }
-    if row_min > cap {
-      return cap + 1;
-    }
-    std::mem::swap(prev_vec, curr_vec);
-  }
-  prev_vec[m]
-}
 pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str> {
-  let input_ascii = input.is_ascii();
-  let mut a_chars = if input_ascii { Vec::new() } else { input.chars().collect::<Vec<_>>() };
-  let (mut b_chars, mut prev, mut curr) = (Vec::new(), Vec::new(), Vec::new());
   let (mut cap, mut best) = ((input.len() / 2).clamp(1, 3), None::<(usize, &'a str)>);
   for &c in cands {
-    let d = if input_ascii && c.is_ascii() {
-      if input.len().abs_diff(c.len()) > cap {
-        continue;
-      }
-      levenshtein_bounded_slice(input.as_bytes(), c.as_bytes(), cap, &mut prev, &mut curr)
-    } else {
-      if a_chars.is_empty() && !input.is_empty() {
-        a_chars.extend(input.chars());
-      }
-      b_chars.clear();
-      b_chars.extend(c.chars());
-      levenshtein_bounded_slice(&a_chars, &b_chars, cap, &mut prev, &mut curr)
-    };
+    if input.is_ascii() && c.is_ascii() && input.len().abs_diff(c.len()) > cap {
+      continue;
+    }
+    let d = strsim::levenshtein(input, c);
     if d <= cap && best.is_none_or(|(bd, _)| d < bd) {
       best = Some((d, c));
       if d == 0 {

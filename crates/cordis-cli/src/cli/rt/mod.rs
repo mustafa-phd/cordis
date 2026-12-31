@@ -1,46 +1,52 @@
 use super::*;
 const MAX_CMD_OPTS: usize = 48;
-struct Parsed<'a> {
+struct Parsed {
   idx: &'static CmdOptIndex,
-  pos: Vec<&'a str>,
+  pos: Vec<String>,
   flags: u64,
   set_vals: u64,
-  last: [Option<&'a str>; MAX_CMD_OPTS],
-  multi: Vec<(u8, &'a str)>,
+  last: [Option<String>; MAX_CMD_OPTS],
+  multi: Vec<(u8, String)>,
 }
-impl<'a> Parsed<'a> {
+impl Parsed {
   fn new(idx: &'static CmdOptIndex) -> Self {
-    Self { idx, pos: Vec::new(), flags: 0, set_vals: 0, last: [None; MAX_CMD_OPTS], multi: Vec::new() }
+    Self { idx, pos: Vec::new(), flags: 0, set_vals: 0, last: [const { None }; MAX_CMD_OPTS], multi: Vec::new() }
   }
   #[inline]
   fn set_flag_idx(&mut self, oi: usize, v: bool) {
     (oi < 64).then(|| if v { self.flags |= 1u64 << oi } else { self.flags &= !(1u64 << oi) });
   }
   #[inline]
-  fn push_val_idx(&mut self, oi: usize, is_multi: bool, v: &'a str) {
-    _ = ((oi < MAX_CMD_OPTS).then(|| (self.last[oi] = Some(v), self.set_vals |= 1u64 << oi)), is_multi.then(|| self.multi.push((oi as u8, v))));
+  fn push_val_idx(&mut self, oi: usize, is_multi: bool, v: String) {
+    if is_multi {
+      self.multi.push((oi as u8, v.clone()));
+    }
+    if oi < MAX_CMD_OPTS {
+      self.last[oi] = Some(v);
+      self.set_vals |= 1u64 << oi;
+    }
   }
   #[inline]
   fn fl(&self, k: &str) -> bool {
     self.flags != 0 && self.idx.by_long.get(k).is_some_and(|&oi| (self.flags & (1u64 << oi)) != 0)
   }
   #[inline]
-  fn opt(&self, k: &str) -> Option<&'a str> {
-    (self.set_vals != 0).then(|| self.idx.by_long.get(k).and_then(|&oi| self.last.get(usize::from(oi)).copied().flatten())).flatten()
+  fn opt(&self, k: &str) -> Option<&str> {
+    (self.set_vals != 0).then(|| self.idx.by_long.get(k).and_then(|&oi| self.last.get(usize::from(oi)).and_then(Option::as_deref))).flatten()
   }
   #[inline]
   fn sopt(&self, k: &str) -> Option<String> {
     self.opt(k).map(str::to_owned)
   }
-  fn vals_iter<'b>(&'b self, k: &str) -> impl Iterator<Item = &'a str> + 'b {
+  fn vals_iter<'b>(&'b self, k: &str) -> impl Iterator<Item = &'b str> + 'b {
     let t = (!self.multi.is_empty()).then(|| self.idx.by_long.get(k).copied()).flatten();
-    self.multi.iter().filter_map(move |&(oi, v)| (t == Some(oi)).then_some(v))
+    self.multi.iter().filter_map(move |(oi, v)| (t == Some(*oi)).then_some(v.as_str()))
   }
   fn list(&self, k: &str) -> Vec<String> {
     if self.multi.is_empty() { Vec::new() } else { self.vals_iter(k).map(str::to_owned).collect() }
   }
   fn req(&self, c: &str, i: usize, m: &str) -> Result<String, CliError> {
-    self.pos.get(i).copied().map(str::to_owned).ok_or_else(|| syn(c, m))
+    self.pos.get(i).cloned().ok_or_else(|| syn(c, m))
   }
   fn wasm(&self, c: &str, mut base: Vec<String>) -> Result<Vec<String>, CliError> {
     self.vals_iter("wasm").try_for_each(|w| validate_wasm_plugin_path(w).map(|_| base.push(w.to_owned())).map_err(|e| syn(c, e.to_string())))?;
@@ -459,7 +465,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
   let false = p.fl("help") else {
     return Ok(CliAction::Output(p.pos.first().and_then(|sub| show_command_help(&format!("{} {sub}", spec.name))).or_else(|| show_command_help(spec.name)).unwrap_or_else(show_command_list)));
   };
-  if let Some(&sub) = p.pos.first()
+  if let Some(sub) = p.pos.first().map(String::as_str)
     && let Some(allowed_opts) = subcommand_options(spec.name, sub)
   {
     let seen = p.flags | p.set_vals;
@@ -477,7 +483,8 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       }
     }
   }
-  let (c, path, graph) = (spec.name, || p.pos.first().copied().unwrap_or(&base.path).to_owned(), || p.opt("graph").map(|g| GraphFormat::parse(g).map_err(|e| syn(spec.name, e))).transpose());
+  let (c, path, graph) =
+    (spec.name, || p.pos.first().map_or(base.path.as_str(), String::as_str).to_owned(), || p.opt("graph").map(|g| GraphFormat::parse(g).map_err(|e| syn(spec.name, e))).transpose());
   let key_env_opt = || -> Result<Option<String>, CliError> {
     if !p.fl("key-env") {
       return Ok(None);
@@ -504,7 +511,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
   };
   ensure(p.pos.len() <= max_p, || syn(c, format!("unexpected argument `{}`", p.pos[max_p])))?;
   match c {
-    "help" => match (p.pos.first().copied(), p.pos.get(1).copied()) {
+    "help" => match (p.pos.first().map(String::as_str), p.pos.get(1).map(String::as_str)) {
       (None, _) => Ok(CliAction::Output(show_command_list())),
       (Some(cmd), None) => show_command_help(cmd).map(CliAction::Output).ok_or_else(|| unknown_cmd_err(c, cmd)),
       (Some(cmd), Some(sub)) => {
@@ -522,12 +529,12 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
     "init" | "new" => {
       let (forced, ignore_existing) = (p.fl("force"), p.fl("ignore-existing"));
       ensure(!(forced && ignore_existing), || syn(c, "cannot use `--force` and `--ignore-existing` together"))?;
-      let project = p.pos.first().copied().map(str::to_owned).or_else(|| (c == "init").then(|| ".".into()));
+      let project = p.pos.first().cloned().or_else(|| (c == "init").then(|| ".".into()));
       let o = CreateArgs { project, template: p.sopt("template"), lang: p.sopt("lang"), yes: p.fl("yes"), forced, ignore_existing, git: p.fl("git"), dry_run: p.fl("dry-run") };
       Ok(if c == "init" { CliAction::Init(o) } else { CliAction::New(o) })
     }
     "add" => Ok(CliAction::Add(AddArgs {
-      name: p.pos.first().copied().map(str::to_owned),
+      name: p.pos.first().cloned(),
       template: p.sopt("template"),
       output: p.sopt("output"),
       file: p.sopt("file"),
@@ -611,7 +618,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
     }
     "key" => {
       let sub = p.req(c, 0, "missing subcommand (`inspect`, `public-key`, or `passwd`)")?;
-      let pos_key = p.pos.get(1).copied().map(str::to_owned);
+      let pos_key = p.pos.get(1).cloned();
       let opt_key = p.sopt("key");
       let key_env = key_env_opt()?;
       let (secret_key_path, key_env) = match (pos_key, opt_key, key_env) {
@@ -755,7 +762,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         }
         "apply" => {
           let update_opt = p.sopt("update");
-          let update_pos = p.pos.get(2).copied().map(str::to_owned);
+          let update_pos = p.pos.get(2).cloned();
           let update_path = match (update_pos, update_opt) {
             (Some(_), Some(_)) => return Err(syn(c, "cannot specify both positional <update> and `--update <path>`")),
             (Some(u), None) | (None, Some(u)) => u,
@@ -767,7 +774,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       }))
     }
     "wit" => {
-      ensure(p.pos.first().is_none_or(|&sub| sub == "export"), || syn(c, format_invalid_choice("unknown wit subcommand", p.pos[0], spec.subcommands, "")))?;
+      ensure(p.pos.first().is_none_or(|sub| sub == "export"), || syn(c, format_invalid_choice("unknown wit subcommand", &p.pos[0], spec.subcommands, "")))?;
       let world = p.opt("world").map(|w| validate_wit_world(w).map_err(|e| syn(c, e))).transpose()?.unwrap_or(DEFAULT_WIT_WORLD);
       let default_ver = match world {
         "wasi-http" => DEFAULT_WASI_HTTP_WIT_VERSION,

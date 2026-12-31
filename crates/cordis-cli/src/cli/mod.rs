@@ -102,9 +102,6 @@ fn format_did_you_mean(input: &str, cands: &[&str], prefix: &str) -> String {
 fn format_invalid_opt_value(lbl: &str, raw: &str, valid: &[&str]) -> String {
   format!("invalid value `{raw}` for `{lbl}` (expected one of: {}).{}", valid.join(", "), format_did_you_mean(raw, valid, ""))
 }
-fn split_long_opt(tok: &str) -> Option<(&str, Option<&str>)> {
-  tok.strip_prefix("--").map(|rest| rest.split_once('=').map_or((rest, None), |(n, v)| (n, Some(v))))
-}
 pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String {
   let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") };
   if use_color { format!("\x1b[1;31mcordis{p} error:\x1b[0m {msg}\nRun `cordis{p} --help` for usage.") } else { format!("cordis{p} error: {msg}\nRun `cordis{p} --help` for usage.") }
@@ -421,7 +418,7 @@ use parse::CmdOptIndex;
 pub(crate) use parse::SUBCMD_GLOBAL_O;
 pub use parse::{extract_global_options, find_closest_match, show_command_help, show_command_list};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-use parse::{opt_index_for_idx, parse_bool_val, scan_short_cluster, take_opt_val};
+use parse::{lexopt_parser, opt_index_for_idx, os_to_string, parse_bool_val, take_lexopt_val};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod rt;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

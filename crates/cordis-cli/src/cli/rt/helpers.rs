@@ -101,75 +101,59 @@ pub(super) fn posint(cmd: &str, flag: &str, raw: &str) -> Result<usize, CliError
     Err(_) => Err(syn(cmd, format!("invalid positive integer `{raw}` for `--{flag}`"))),
   }
 }
-pub(super) fn parse_for_spec<'a, S: AsRef<str>>(cmd_idx: usize, args: &'a [S]) -> Result<Parsed<'a>, CliError> {
+pub(super) fn parse_for_spec<S: AsRef<str>>(cmd_idx: usize, args: &[S]) -> Result<Parsed, CliError> {
   let (spec, idx) = (&CMD_SPECS[cmd_idx], opt_index_for_idx(cmd_idx));
-  let (mut p, mut i, mut end) = (Parsed::new(idx), 0, false);
-  while i < args.len() {
-    let tok = args[i].as_ref();
-    if end || !tok.starts_with('-') || tok == "-" {
-      _ = (p.pos.push(tok), i += 1);
-      continue;
-    }
-    if tok == "--" {
-      (end, i) = (true, i + 1);
-      continue;
-    }
-    let (oi, opt, inline, short_ch) = if let Some((name, inl)) = split_long_opt(tok) {
-      let Some(&oi) = idx.by_long.get(name) else {
-        let ns: Vec<&str> = spec.options.iter().map(|o| o.long).collect();
-        let h = find_closest_match(name, &ns).map_or_else(String::new, |m| format!(" (did you mean `--{m}`?)"));
-        let valid: Vec<String> = ns.iter().map(|n| format!("--{n}")).collect();
-        return Err(syn(spec.name, format!("unknown option `--{name}`{h} (valid options: {})", valid.join(", "))));
-      };
-      (usize::from(oi), &spec.options[usize::from(oi)], inl, None)
-    } else {
-      let mut found_val = None;
-      scan_short_cluster(&tok[1..], |ch, _, inl| {
+  let (mut p, mut parser) = (Parsed::new(idx), lexopt_parser(args));
+  while let Some(arg) = parser.next().map_err(|e| syn(spec.name, e.to_string()))? {
+    let (oi, opt, short_ch) = match arg {
+      lexopt::Arg::Value(v) => {
+        p.pos.push(os_to_string(v));
+        continue;
+      }
+      lexopt::Arg::Long(name) => {
+        let Some(&oi) = idx.by_long.get(name) else {
+          let ns: Vec<&str> = spec.options.iter().map(|o| o.long).collect();
+          let h = find_closest_match(name, &ns).map_or_else(String::new, |m| format!(" (did you mean `--{m}`?)"));
+          let valid: Vec<String> = ns.iter().map(|n| format!("--{n}")).collect();
+          return Err(syn(spec.name, format!("unknown option `--{name}`{h} (valid options: {})", valid.join(", "))));
+        };
+        (usize::from(oi), &spec.options[usize::from(oi)], None)
+      }
+      lexopt::Arg::Short(ch) => {
         let Some(oi) = idx.get_short(ch) else {
           let shorts: Vec<String> = spec.options.iter().flat_map(|o| o.all_shorts().map(|c| format!("-{c}"))).collect();
           let msg = if shorts.is_empty() { format!("unknown option `-{ch}`") } else { format!("unknown option `-{ch}` (valid short options: {})", shorts.join(", ")) };
           return Err(syn(spec.name, msg));
         };
-        let o = &spec.options[oi];
-        if matches!(o.kind, OptKind::Bool | OptKind::OptionalValue(_)) { (p.set_flag_idx(oi, true), Ok(false)).1 } else { (found_val = Some((oi, o, inl, Some(ch))), Ok(true)).1 }
-      })?;
-      let Some(val_opt) = found_val else {
-        i += 1;
-        continue;
-      };
-      val_opt
+        (oi, &spec.options[oi], Some(ch))
+      }
     };
     let lbl = || short_ch.map_or_else(|| format!("--{}", opt.long), |c| format!("-{c}"));
     match opt.kind {
-      OptKind::Bool => _ = (p.set_flag_idx(oi, inline.map_or(Ok(true), |raw| parse_bool_val(spec.name, &lbl(), raw))?), i += 1),
+      OptKind::Bool => {
+        let val = if short_ch.is_none() { parser.optional_value().map_or(Ok(true), |raw| parse_bool_val(spec.name, &lbl(), &os_to_string(raw)))? } else { true };
+        p.set_flag_idx(oi, val);
+      }
       OptKind::OptionalValue(_) => {
         p.set_flag_idx(oi, true);
-        if let Some(v) = inline {
-          p.push_val_idx(oi, false, v);
-          i += 1;
-        } else if opt.long == "host"
-          && let Some(next) = args.get(i + 1).map(AsRef::as_ref)
-          && !next.starts_with('-')
-          && !looks_like_config_path(next)
-        {
-          p.push_val_idx(oi, false, next);
-          i += 2;
-        } else if opt.long == "key-env"
-          && let Some(next) = args.get(i + 1).map(AsRef::as_ref)
-          && looks_like_env_var_name(next)
-        {
-          p.push_val_idx(oi, false, next);
-          i += 2;
-        } else {
-          i += 1;
+        if short_ch.is_none() {
+          if let Some(v) = parser.optional_value() {
+            p.push_val_idx(oi, false, os_to_string(v));
+          } else if let Some(raw) = parser.try_raw_args()
+            && let Some(next) = raw.peek().and_then(|s| s.to_str())
+            && ((opt.long == "host" && !next.starts_with('-') && !looks_like_config_path(next)) || (opt.long == "key-env" && looks_like_env_var_name(next)))
+          {
+            let v = take_lexopt_val(&mut parser, false, spec.name, || format!("option `{}` requires a value", lbl()))?;
+            p.push_val_idx(oi, false, v);
+          }
         }
       }
       OptKind::Value(_) | OptKind::Multi(_) => {
-        let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{}` requires a value", lbl()))?;
+        let v = take_lexopt_val(&mut parser, short_ch.is_some(), spec.name, || format!("option `{}` requires a value", lbl()))?;
         if opt.long == "log-level" && (v.contains(',') || v.contains('=')) {
-          validate_log_level_directive(v).map_err(|e| syn(spec.name, format!("invalid log level `{v}`: {e}")))?;
+          validate_log_level_directive(&v).map_err(|e| syn(spec.name, format!("invalid log level `{v}`: {e}")))?;
         } else {
-          ensure(opt.values.is_empty() || opt.values.iter().chain(opt.value_aliases.iter()).any(|&a| a.eq_ignore_ascii_case(v)), || syn(spec.name, format_invalid_opt_value(&lbl(), v, opt.values)))?;
+          ensure(opt.values.is_empty() || opt.values.iter().chain(opt.value_aliases.iter()).any(|&a| a.eq_ignore_ascii_case(&v)), || syn(spec.name, format_invalid_opt_value(&lbl(), &v, opt.values)))?;
         }
         p.push_val_idx(oi, matches!(opt.kind, OptKind::Multi(_)), v);
       }
@@ -201,7 +185,7 @@ fn looks_like_env_var_name(s: &str) -> bool {
     && bytes.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
     && bytes.iter().any(u8::is_ascii_uppercase)
 }
-fn apply_bind_overrides(cmd: &str, p: &Parsed<'_>, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
+fn apply_bind_overrides(cmd: &str, p: &Parsed, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
   if let Some((host, port)) = p.opt("listen").map(|raw| parse_listen_addr(cmd, raw)).transpose()? {
     overrides.extend([("server.host".to_owned(), host), ("server.port".to_owned(), port.to_string())]);
   }
@@ -343,11 +327,11 @@ pub fn parse_wasi_dir_spec(raw: &str) -> Result<WasmWasiPreopenDir, String> {
   let (host, guest) = validate_wasi_dir_paths(host_raw, guest_raw, Some(raw))?;
   Ok(WasmWasiPreopenDir { host_path: host.to_owned(), guest_path: guest.to_owned(), mode })
 }
-pub(super) fn apply_worker(cmd: &str, p: &Parsed<'_>, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {
-  p.pos.first().filter(|s| !s.is_empty()).into_iter().for_each(|&path| c.path = path.to_owned());
+pub(super) fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {
+  p.pos.first().filter(|s| !s.is_empty()).into_iter().for_each(|path| c.path = path.clone());
   (c.daemon.enabled, c.watch, c.allow_unsigned_wasm, c.allow_loopback_http) =
     (c.daemon.enabled | p.fl("daemon"), c.watch | p.fl("watch"), c.allow_unsigned_wasm | p.fl("allow-unsigned-wasm"), c.allow_loopback_http | p.fl("allow-loopback-http"));
-  fn map_opt<T>(p: &Parsed<'_>, cmd: &str, flag: &str, cur: Option<T>, f: impl FnOnce(&str, &str) -> Result<T, CliError>) -> Result<Option<T>, CliError> {
+  fn map_opt<T>(p: &Parsed, cmd: &str, flag: &str, cur: Option<T>, f: impl FnOnce(&str, &str) -> Result<T, CliError>) -> Result<Option<T>, CliError> {
     Ok(p.opt(flag).map(|v| f(cmd, v)).transpose()?.or(cur))
   }
   c.log_level = map_opt(p, cmd, "log-level", c.log_level, |cmd, l| validate_log_level_directive(l).map_err(|e| syn(cmd, format!("invalid log level `{l}`: {e}"))))?;
