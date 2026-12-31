@@ -23,16 +23,7 @@ thread_local! {
 }
 fn producer_shard_idx() -> usize {
   static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
-  PRODUCER_SHARD
-    .try_with(|c| match c.get() {
-      usize::MAX => {
-        let next = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (QUEUE_SHARDS - 1);
-        c.set(next);
-        next
-      }
-      idx => idx,
-    })
-    .unwrap_or(0)
+  crate::tls_shard_idx(&PRODUCER_SHARD, &NEXT_SHARD, QUEUE_SHARDS)
 }
 enum Payload {
   Inline(usize, usize),

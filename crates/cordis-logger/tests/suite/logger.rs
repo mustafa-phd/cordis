@@ -26,14 +26,14 @@ use cordis_logger::{
 
 #[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
 use crate::common::has_worker_thread;
-use crate::common::{RecordingExporter, make_msg, msg_full, rec, service_clean};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::common::{block_cfg, read_lines};
+use crate::common::{CountingExporter, NoopExporter, PtrObserver, block_cfg, read_lines};
+use crate::common::{RecordingExporter, base_wire_map, make_msg, msg_full, rec, service_clean};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::common_temp_dir::TempDir;
 
 fn fo(format: OutputFormat, timestamps: bool, timestamp_format: TimestampFormat, ansi: bool) -> FormatOptions {
-  FormatOptions { format, timestamps, timestamp_format, ansi, span_list: true, file: false, line_number: false }
+  FormatOptions { format, timestamps, timestamp_format, ansi, ..FormatOptions::default() }
 }
 fn enc_str(opts: FormatOptions, msg: &Message) -> String {
   String::from_utf8(encode_record(opts, msg).unwrap()).unwrap()
@@ -1426,12 +1426,32 @@ fn public_format_api_custom_exporter_and_float_guards() {
   let default_opts = FormatOptions::default();
   assert_eq!(
     default_opts,
-    FormatOptions { format: OutputFormat::Pretty, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false, span_list: true, file: false, line_number: false }
+    FormatOptions {
+      format: OutputFormat::Pretty,
+      timestamps: false,
+      timestamp_format: TimestampFormat::Iso8601,
+      ansi: false,
+      span_list: true,
+      file: false,
+      line_number: false,
+      thread_ids: false,
+      thread_names: false
+    }
   );
   let cfg = ExporterConfig::new().with_format(OutputFormat::Pretty).with_timestamps(true).with_ansi(true);
   assert_eq!(
     FormatOptions::from_config(&cfg),
-    FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: true, span_list: true, file: false, line_number: false }
+    FormatOptions {
+      format: OutputFormat::Pretty,
+      timestamps: true,
+      timestamp_format: TimestampFormat::Iso8601,
+      ansi: true,
+      span_list: true,
+      file: false,
+      line_number: false,
+      thread_ids: false,
+      thread_names: false
+    }
   );
   assert_ne!(FormatOptions::from_config(&cfg), default_opts);
 
@@ -1684,21 +1704,8 @@ fn coalesced_batch_encode_errors_preserve_prior_records_and_error_slot() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn msg_pool_recycles_arc_message_for_async_file_and_console_exporters() {
-  struct PtrObs(Mutex<Vec<(usize, usize)>>);
-  impl Exporter for PtrObs {
-    fn config(&self) -> ExporterConfig {
-      ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8())
-    }
-    fn export(&self, _: &Message) -> Result<(), String> {
-      Ok(())
-    }
-    fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
-      self.0.lock().unwrap().push((Arc::as_ptr(msg) as usize, Arc::strong_count(msg)));
-      Ok(())
-    }
-  }
   let verify = |exp: Arc<dyn Exporter>, label: &str| {
-    let (svc, obs) = (service_clean(), Arc::new(PtrObs(Mutex::new(Vec::new()))));
+    let (svc, obs) = (service_clean(), PtrObserver::new());
     svc.register_exporter(exp);
     svc.register_exporter(obs.clone());
     let log = svc.logger("pool:test");
@@ -1706,7 +1713,7 @@ fn msg_pool_recycles_arc_message_for_async_file_and_console_exporters() {
       log.info(vec![LogValue::from("steady-state"), LogValue::Uint(i)]);
     }
     svc.flush();
-    let recs = obs.0.lock().unwrap();
+    let recs = obs.records();
     assert!(recs.len() == 16 && recs.iter().all(|&(_, c)| c == 1) && recs.windows(2).all(|w| w[0].0 == w[1].0), "{label}: {recs:?}");
   };
 
@@ -2751,20 +2758,6 @@ fn default_console_exporter_concurrent_writes_and_shutdown_flushes_all_accepted(
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn logging_during_thread_local_destructor_exits_cleanly() {
-  struct CountExp(AtomicUsize);
-  impl Exporter for CountExp {
-    fn config(&self) -> ExporterConfig {
-      ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8())
-    }
-    fn export(&self, _: &Message) -> Result<(), String> {
-      self.0.fetch_add(1, Ordering::Relaxed);
-      Ok(())
-    }
-    fn export_shared(&self, _: &Arc<Message>) -> Result<(), String> {
-      self.0.fetch_add(1, Ordering::Relaxed);
-      Ok(())
-    }
-  }
   struct Teardown(Arc<LoggerService>, &'static str);
   impl Drop for Teardown {
     fn drop(&mut self) {
@@ -2778,11 +2771,11 @@ fn logging_during_thread_local_destructor_exits_cleanly() {
   let dir = TempDir::new("tls-teardown-logger");
   let path = dir.path().join("teardown.log");
   let fexp = Arc::new(file_exp(&path, block_cfg().with_default_level(LoggerLevel::Trace.as_u8()), RotationPolicy::None, None));
-  let (cexp, svc) = (Arc::new(CountExp(AtomicUsize::new(0))), Arc::new(service_clean()));
+  let (cexp, svc) = (CountingExporter::with_level(LoggerLevel::Trace), Arc::new(service_clean()));
   svc.register_exporter(cexp.clone());
   svc.register_exporter(fexp.clone());
 
-  let (rsvc, rcnt) = (Arc::new(service_clean()), Arc::new(CountExp(AtomicUsize::new(0))));
+  let (rsvc, rcnt) = (Arc::new(service_clean()), CountingExporter::with_level(LoggerLevel::Trace));
   rsvc.register_exporter(rcnt.clone());
   let (s1, s2, s3) = (Arc::clone(&svc), Arc::clone(&svc), Arc::clone(&rsvc));
   let t1 = std::thread::spawn(move || {
@@ -2803,7 +2796,7 @@ fn logging_during_thread_local_destructor_exits_cleanly() {
   .unwrap();
 
   fexp.shutdown();
-  assert_eq!((cexp.0.load(Ordering::Acquire), rcnt.0.load(Ordering::Acquire)), (4, 2));
+  assert_eq!((cexp.count(), rcnt.count()), (4, 2));
   let lines = read_lines(&path);
   for exp in ["[I] teardown warm-before", "[I] teardown drop-before", "[I] teardown warm-after", "[I] teardown drop-after"] {
     assert!(lines.iter().any(|l| l == exp));
@@ -4457,22 +4450,9 @@ fn named_spans_enforce_bounds_and_share_parent_chain_without_cloning() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn tls_pool_drops_oversized_span_and_logger_bindings_immediately() {
-  struct ZeroRetainExporter(ExporterConfig);
-  impl Exporter for ZeroRetainExporter {
-    fn config(&self) -> ExporterConfig {
-      self.0.clone()
-    }
-    fn export(&self, _msg: &Message) -> Result<(), String> {
-      Ok(())
-    }
-    fn export_shared(&self, _msg: &Arc<Message>) -> Result<(), String> {
-      Ok(())
-    }
-  }
-
   std::thread::spawn(|| {
     let svc = service_clean();
-    svc.register_exporter(Arc::new(ZeroRetainExporter(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()))));
+    svc.register_exporter(Arc::new(NoopExporter(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()))));
     let base = svc.logger("tls:test");
 
     // Small span (<= entry cap and <= byte cap) is retained in TLS pool slot.
@@ -5590,39 +5570,10 @@ fn ancestor_span_stack_nesting_anonymous_depth_cap_escaping_and_postcard() {
   assert_eq!(decoded, **deep);
   assert_eq!(decoded.span_names().iter().map(|s| s.as_ref()).collect::<Vec<_>>(), expected_deep);
 
-  #[derive(serde::Serialize)]
-  struct MaliciousWire {
-    sn: u64,
-    ts: u64,
-    name: String,
-    #[serde(rename = "type")]
-    kind: LoggerType,
-    level: u8,
-    args: Vec<LogValue>,
-    bindings: BTreeMap<String, LogValue>,
-    trace_id: Option<[u8; 16]>,
-    span_id: Option<[u8; 8]>,
-    parent_span_id: Option<[u8; 8]>,
-    trace_flags: u8,
-    span_name: Option<String>,
-    span_names: Option<Vec<String>>,
-    tracestate: Option<String>,
-  }
-  let base_wire = |span_names: Vec<String>| MaliciousWire {
-    sn: 1,
-    ts: 0,
-    name: "t".into(),
-    kind: LoggerType::Info,
-    level: 2,
-    args: Vec::new(),
-    bindings: BTreeMap::new(),
-    trace_id: None,
-    span_id: None,
-    parent_span_id: None,
-    trace_flags: 0,
-    span_name: None,
-    span_names: Some(span_names),
-    tracestate: None,
+  let base_wire = |span_names: Vec<String>| {
+    let mut w = base_wire_map();
+    w.span_names = Some(span_names);
+    w
   };
   let too_deep = postcard::to_allocvec(&base_wire((0..=MAX_SPAN_CHAIN_DEPTH).map(|i| format!("s{i}")).collect())).unwrap();
   let too_deep_err = Message::from_postcard(&too_deep).expect_err("postcard decode must reject span_names > MAX_SPAN_CHAIN_DEPTH");

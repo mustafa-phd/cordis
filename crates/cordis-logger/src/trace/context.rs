@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher as _;
 use std::sync::{
@@ -10,6 +11,7 @@ use cordis_integrity::codec::{format_traceparent, parse_traceparent};
 use super::CURRENT_SPAN;
 
 pub const TRACE_FLAG_SAMPLED: u8 = 0x01;
+const ID_BATCH: u64 = 1024;
 
 #[inline(always)]
 fn mix_nonzero_u64(seed: u64, seq: u64) -> u64 {
@@ -25,16 +27,57 @@ fn id_seed() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     #[cfg(target_arch = "wasm32")]
     let now = cordis_core::now_epoch_ms();
-    RandomState::new().hash_one(now) ^ now.rotate_left(17)
+    (RandomState::new().hash_one(now) ^ now.rotate_left(17)).max(1)
   });
   *SEED
 }
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Copy)]
+struct IdBatch {
+  seed: u64,
+  next: u64,
+  end: u64,
+}
+
+thread_local! {
+  static LOCAL_ID: Cell<IdBatch> = const { Cell::new(IdBatch { seed: 0, next: 0, end: 0 }) };
+}
+
+#[cold]
+#[inline(never)]
+fn refill_id_batch(cell: &Cell<IdBatch>, cached_seed: u64, count: u64) -> (u64, u64) {
+  let seed = if cached_seed != 0 { cached_seed } else { id_seed() };
+  let batch = ID_BATCH.max(count);
+  let base = ID_COUNTER.fetch_add(batch, Ordering::Relaxed);
+  let end = base.checked_add(batch).unwrap_or(base);
+  let next = base.checked_add(count).unwrap_or(end);
+  cell.set(IdBatch { seed, next, end });
+  (seed, base)
+}
+
+#[inline(always)]
+fn next_seq(count: u64) -> (u64, u64) {
+  LOCAL_ID
+    .try_with(|cell| {
+      let b = cell.get();
+      if let Some(rem) = b.end.checked_sub(b.next)
+        && rem >= count
+      {
+        cell.set(IdBatch { next: b.next + count, ..b });
+        (b.seed, b.next)
+      } else {
+        refill_id_batch(cell, b.seed, count)
+      }
+    })
+    .unwrap_or_else(|_| (id_seed(), ID_COUNTER.fetch_add(count, Ordering::Relaxed)))
+}
+
 #[inline]
 fn next_nonzero_u64() -> u64 {
-  mix_nonzero_u64(id_seed(), ID_COUNTER.fetch_add(1, Ordering::Relaxed))
+  let (seed, seq) = next_seq(1);
+  mix_nonzero_u64(seed, seq)
 }
 
 /// Compact W3C / OpenTelemetry trace context carried on log records.
@@ -63,8 +106,7 @@ impl SpanContext {
   }
 
   pub fn generate() -> Self {
-    let seed = id_seed();
-    let seq = ID_COUNTER.fetch_add(3, Ordering::Relaxed);
+    let (seed, seq) = next_seq(3);
     let hi = mix_nonzero_u64(seed, seq);
     let lo = mix_nonzero_u64(seed, seq.wrapping_add(1));
     let sid = mix_nonzero_u64(seed, seq.wrapping_add(2));

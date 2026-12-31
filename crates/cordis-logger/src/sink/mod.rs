@@ -93,6 +93,8 @@ pub struct ExporterConfig {
   pub span_list: bool,
   pub file: bool,
   pub line_number: bool,
+  pub thread_ids: bool,
+  pub thread_names: bool,
   pub stream: ConsoleStream,
   pub queue_capacity: usize,
   pub queue_max_bytes: usize,
@@ -109,6 +111,8 @@ impl Default for ExporterConfig {
       span_list: true,
       file: false,
       line_number: false,
+      thread_ids: false,
+      thread_names: false,
       stream: ConsoleStream::Split,
       queue_capacity: DEFAULT_QUEUE_CAPACITY,
       queue_max_bytes: DEFAULT_QUEUE_MAX_BYTES,
@@ -189,6 +193,8 @@ impl ExporterConfig {
     with_span_list(span_list: bool),
     with_file(file: bool),
     with_line_number(line_number: bool),
+    with_thread_ids(thread_ids: bool),
+    with_thread_names(thread_names: bool),
     with_stream(stream: ConsoleStream),
     with_queue_capacity(queue_capacity: usize),
     with_queue_max_bytes(queue_max_bytes: usize),
@@ -253,6 +259,12 @@ impl ErrorSlot {
     }
   }
   #[inline]
+  pub(super) fn clear(&self) {
+    if ((self.state.0.load(Ordering::Acquire) >> 32) & 1) != 0 {
+      self.clear_locked(None);
+    }
+  }
+  #[inline]
   #[cfg(not(target_arch = "wasm32"))]
   fn clear_if_epoch(&self, expected: u32) {
     if (expected & 1) != 0 && (self.state.0.load(Ordering::Relaxed) >> 32) as u32 == expected {
@@ -261,11 +273,7 @@ impl ErrorSlot {
   }
   #[cfg(target_arch = "wasm32")]
   fn set(&self, err: Option<String>) {
-    if let Some(e) = err {
-      self.set_err(e)
-    } else if ((self.state.0.load(Ordering::Relaxed) >> 32) & 1) != 0 {
-      self.clear_locked(None)
-    }
+    if let Some(e) = err { self.set_err(e) } else { self.clear() }
   }
 }
 

@@ -1,27 +1,9 @@
-use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Condvar, Mutex};
+use std::sync::{Arc, Barrier};
 
 use cordis_logger::{BackpressureMode, Exporter, ExporterConfig, LoggerType, WriterExporter};
 
-use crate::common::make_msg;
-
-#[derive(Clone, Default)]
-struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-impl SharedBuf {
-  fn line_count(&self) -> usize {
-    String::from_utf8(self.0.lock().unwrap().clone()).unwrap().lines().count()
-  }
-}
-impl Write for SharedBuf {
-  fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-    self.0.lock().unwrap().extend_from_slice(buf);
-    Ok(buf.len())
-  }
-  fn flush(&mut self) -> io::Result<()> {
-    Ok(())
-  }
-}
+use crate::common::{GatedWriter, SharedBuf, WriteGate, make_msg};
 
 #[test]
 fn shared_queue_lossy_concurrent_16_plus_producers_small_capacity_without_flush() {
@@ -107,35 +89,9 @@ fn shared_queue_block_mode_shutdown_wakes_all_blocked_producers() {
   const QUEUE_CAP: usize = 2;
   const PER_THREAD: usize = 16;
 
-  struct Gate {
-    state: Mutex<(bool, bool)>,
-    cv: Condvar,
-  }
-  struct GatedWriter {
-    gate: Arc<Gate>,
-    buf: Vec<u8>,
-  }
-  impl Write for GatedWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-      let mut st = self.gate.state.lock().unwrap();
-      if !st.0 {
-        st.0 = true;
-        self.gate.cv.notify_all();
-      }
-      while !st.1 {
-        st = self.gate.cv.wait(st).unwrap();
-      }
-      self.buf.extend_from_slice(data);
-      Ok(data.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-      Ok(())
-    }
-  }
-
-  let gate = Arc::new(Gate { state: Mutex::new((false, false)), cv: Condvar::new() });
+  let gate = WriteGate::new();
   let cfg = ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block).with_queue_capacity(QUEUE_CAP).with_queue_max_bytes(4 * 1024);
-  let exp = Arc::new(WriterExporter::with_config(GatedWriter { gate: Arc::clone(&gate), buf: Vec::new() }, cfg));
+  let exp = Arc::new(WriterExporter::with_config(GatedWriter::new(Arc::clone(&gate), SharedBuf::default(), false), cfg));
 
   let start_barrier = Arc::new(Barrier::new(THREADS + 1));
   let disconnected = Arc::new(AtomicUsize::new(0));
@@ -162,12 +118,7 @@ fn shared_queue_block_mode_shutdown_wakes_all_blocked_producers() {
     start_barrier.wait();
 
     // Wait until the worker enters GatedWriter::write so the tiny queue fills and producers park on not_full.
-    {
-      let mut st = gate.state.lock().unwrap();
-      while !st.0 {
-        st = gate.cv.wait(st).unwrap();
-      }
-    }
+    gate.wait_entered();
 
     // Trigger shutdown on a helper thread (sets closed + notifies not_full), then unblock the writer so the worker exits cleanly.
     let shut_exp = Arc::clone(&exp);
@@ -178,11 +129,7 @@ fn shared_queue_block_mode_shutdown_wakes_all_blocked_producers() {
       shut_exp.shutdown();
     });
     shut_barrier.wait();
-    {
-      let mut st = gate.state.lock().unwrap();
-      st.1 = true;
-      gate.cv.notify_all();
-    }
+    gate.release();
   });
 
   // Every producer thread joined cleanly without deadlocking, and shutdown completed.
@@ -200,45 +147,15 @@ fn shared_queue_lossy_skewed_producers_do_not_drop_below_capacity() {
   const IDLE_THREADS: usize = 15;
   const BUSY_RECORDS: usize = 40;
 
-  struct Gate {
-    state: Mutex<(bool, bool)>,
-    cv: Condvar,
-  }
-  struct GatedWriter {
-    gate: Arc<Gate>,
-    out: SharedBuf,
-  }
-  impl Write for GatedWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-      let mut st = self.gate.state.lock().unwrap();
-      if !st.0 {
-        st.0 = true;
-        self.gate.cv.notify_all();
-      }
-      while !st.1 {
-        st = self.gate.cv.wait(st).unwrap();
-      }
-      self.out.write(data)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-      Ok(())
-    }
-  }
-
-  let gate = Arc::new(Gate { state: Mutex::new((false, false)), cv: Condvar::new() });
+  let gate = WriteGate::new();
   let out = SharedBuf::default();
   let cfg = ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Lossy).with_queue_capacity(QUEUE_CAP).with_queue_max_bytes(QUEUE_MAX_BYTES);
-  let exp = Arc::new(WriterExporter::with_config(GatedWriter { gate: Arc::clone(&gate), out: out.clone() }, cfg));
+  let exp = Arc::new(WriterExporter::with_config(GatedWriter::new(Arc::clone(&gate), out.clone(), false), cfg));
 
   // Exceed BufWriter's 64 KiB buffer with one record so the worker deterministically pauses inside GatedWriter::write.
   let trigger_payload = "t".repeat(65 * 1024);
   exp.export(&make_msg(1, 1_700_000_000_001, "skew", LoggerType::Info, &trigger_payload)).expect("trigger record must succeed");
-  {
-    let mut st = gate.state.lock().unwrap();
-    while !st.0 {
-      st = gate.cv.wait(st).unwrap();
-    }
-  }
+  gate.wait_entered();
 
   // Spread budget across 15 other threads/shards: each pulls a batch of 4 items (60 items total) and uses only 1,
   // leaving 45 unused items stranded in those idle shards while global_avail drops to <= 3 items.
@@ -264,11 +181,7 @@ fn shared_queue_lossy_skewed_producers_do_not_drop_below_capacity() {
     });
   });
 
-  {
-    let mut st = gate.state.lock().unwrap();
-    st.1 = true;
-    gate.cv.notify_all();
-  }
+  gate.release();
   exp.flush();
   exp.shutdown();
 
@@ -284,45 +197,15 @@ fn shared_queue_lossy_large_record_succeeds_after_budget_fragmented_across_shard
   const QUEUE_MAX_BYTES: usize = 1088 * 1024;
   const IDLE_THREADS: usize = 14;
 
-  struct Gate {
-    state: Mutex<(bool, bool)>,
-    cv: Condvar,
-  }
-  struct GatedWriter {
-    gate: Arc<Gate>,
-    out: SharedBuf,
-  }
-  impl Write for GatedWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-      let mut st = self.gate.state.lock().unwrap();
-      if !st.0 {
-        st.0 = true;
-        self.gate.cv.notify_all();
-      }
-      while !st.1 {
-        st = self.gate.cv.wait(st).unwrap();
-      }
-      self.out.write(data)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-      Ok(())
-    }
-  }
-
-  let gate = Arc::new(Gate { state: Mutex::new((false, false)), cv: Condvar::new() });
+  let gate = WriteGate::new();
   let out = SharedBuf::default();
   let cfg = ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Lossy).with_queue_capacity(QUEUE_CAP).with_queue_max_bytes(QUEUE_MAX_BYTES);
-  let exp = Arc::new(WriterExporter::with_config(GatedWriter { gate: Arc::clone(&gate), out: out.clone() }, cfg));
+  let exp = Arc::new(WriterExporter::with_config(GatedWriter::new(Arc::clone(&gate), out.clone(), false), cfg));
 
   // Pause the worker inside GatedWriter::write with one 65 KiB record (consumes 1 batch of 2 items / 68 KiB).
   let trigger_payload = "p".repeat(65 * 1024);
   exp.export(&make_msg(1, 1_700_000_000_001, "pause", LoggerType::Info, &trigger_payload)).expect("trigger record must succeed");
-  {
-    let mut st = gate.state.lock().unwrap();
-    while !st.0 {
-      st = gate.cv.wait(st).unwrap();
-    }
-  }
+  gate.wait_entered();
 
   // 14 idle threads each pull (2 items, 68 KiB) and use only (1 item, ~30 B), stranding 14 items and ~952 KiB.
   std::thread::scope(|s| {
@@ -348,11 +231,7 @@ fn shared_queue_lossy_large_record_succeeds_after_budget_fragmented_across_shard
     });
   });
 
-  {
-    let mut st = gate.state.lock().unwrap();
-    st.1 = true;
-    gate.cv.notify_all();
-  }
+  gate.release();
   exp.flush();
   exp.shutdown();
 

@@ -97,17 +97,7 @@ impl fmt::Debug for SpanLifecycle {
 }
 impl SpanLifecycle {
   pub(super) fn emit(&self, meta: Option<&SpanMeta>, event: &'static str, timing: Option<(u64, u64)>) {
-    struct Reset;
-    impl Drop for Reset {
-      fn drop(&mut self) {
-        let _ = IN_SPAN_EVENT.try_with(|f| f.set(false));
-      }
-    }
-    if !IN_SPAN_EVENT.try_with(|f| !f.replace(true)).unwrap_or(false) {
-      return;
-    }
-    let _reset = Reset;
-    self.logger.emit_span_event(self.context, meta, event, timing);
+    crate::with_reentrancy_guard(&IN_SPAN_EVENT, || self.logger.emit_span_event(self.context, meta, event, timing));
   }
 }
 impl Drop for SpanLifecycle {
@@ -142,14 +132,11 @@ impl Drop for LifecycleGuard {
 
 #[cold]
 #[inline(never)]
-pub(super) fn enter_span_lifecycle(lc: &Arc<SpanLifecycle>, meta: Option<&Arc<SpanMeta>>) -> Option<Box<LifecycleGuard>> {
+pub(super) fn enter_span_lifecycle(lc: &Arc<SpanLifecycle>, meta: Option<&Arc<SpanMeta>>) -> Option<LifecycleGuard> {
   if lc.events.contains(SpanEvents::ENTER) {
     lc.emit(meta.map(Arc::as_ref), "enter", None);
   }
   let need_exit = lc.events.contains(SpanEvents::EXIT);
   let need_close = lc.events.contains(SpanEvents::CLOSE);
-  if !(need_exit || need_close) {
-    return None;
-  }
-  Some(Box::new(LifecycleGuard { lc: Arc::clone(lc), exit_meta: need_exit.then(|| meta.cloned()).flatten(), entered_at: need_close.then(MonotonicTime::now) }))
+  (need_exit || need_close).then(|| LifecycleGuard { lc: Arc::clone(lc), exit_meta: need_exit.then(|| meta.cloned()).flatten(), entered_at: need_close.then(MonotonicTime::now) })
 }

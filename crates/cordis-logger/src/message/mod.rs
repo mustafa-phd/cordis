@@ -122,8 +122,9 @@ pub const MAX_LOG_TOTAL_BYTES: usize = 64 * 1024;
 
 const LOG_VALUE_BASE_BYTES: usize = size_of::<LogValue>();
 const LOG_ENTRY_BASE_BYTES: usize = size_of::<(String, LogValue)>();
-const MESSAGE_FIELDS: &[&str] =
-  &["sn", "ts", "name", "type", "level", "args", "bindings", "trace_id", "span_id", "parent_span_id", "trace_flags", "span_name", "span_names", "tracestate", "file", "line"];
+const MESSAGE_FIELDS: &[&str] = &[
+  "sn", "ts", "name", "type", "level", "args", "bindings", "trace_id", "span_id", "parent_span_id", "trace_flags", "span_name", "span_names", "tracestate", "file", "line", "thread_id", "thread_name",
+];
 
 #[inline]
 fn clamp_string_in_place(s: &mut String, max_bytes: usize) {
@@ -300,10 +301,12 @@ pub struct Bindings {
   parent: Option<Arc<FlatBindings>>,
   overlay: Vec<(String, LogValue)>,
   pub(crate) span_names: Option<Arc<[Arc<str>]>>,
+  pub(crate) thread_id: Option<u64>,
+  pub(crate) thread_name: Option<Arc<str>>,
 }
 impl Bindings {
   fn from_flat(flat: Vec<(String, LogValue)>) -> Self {
-    if flat.is_empty() { Self::default() } else { Self { span: None, parent: Some(Arc::new(FlatBindings::new(flat))), overlay: Vec::new(), span_names: None } }
+    if flat.is_empty() { Self::default() } else { Self { span: None, parent: Some(Arc::new(FlatBindings::new(flat))), overlay: Vec::new(), span_names: None, thread_id: None, thread_name: None } }
   }
   pub fn from_parent(parent: Arc<BTreeMap<String, LogValue>>) -> Self {
     Self::from_flat(parent.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
@@ -316,7 +319,13 @@ impl Bindings {
   pub(crate) fn clear_keep_capacity(&mut self) {
     self.span.take_if(|f| f.exceeds_pool_limits());
     self.parent.take_if(|f| f.entries.len() > MAX_TLS_POOL_BINDING_ENTRIES || f.approx_bytes > MAX_TLS_POOL_BINDING_BYTES);
-    if self.overlay.capacity() > MAX_TLS_POOL_BINDING_ENTRIES { self.overlay = Vec::new() } else { self.overlay.clear() }
+    if self.overlay.capacity() > MAX_TLS_POOL_BINDING_ENTRIES {
+      self.overlay = Vec::new()
+    } else {
+      self.overlay.clear()
+    }
+    self.thread_id = None;
+    self.thread_name = None;
   }
   pub(crate) fn fill_flat_overlay<K: Into<String>>(&mut self, span: Option<&SpanFieldsArc>, parent: Option<&Arc<FlatBindings>>, extra: impl IntoIterator<Item = (K, LogValue)>) {
     self.overlay.clear();
@@ -475,12 +484,14 @@ impl PartialEq for Message {
       && self.span_name == other.span_name
       && self.tracestate == other.tracestate
       && self.bindings.span_names == other.bindings.span_names
+      && self.bindings.thread_id == other.bindings.thread_id
+      && self.bindings.thread_name == other.bindings.thread_name
       && self.file == other.file
       && self.line == other.line
   }
 }
 #[derive(Serialize)]
-struct MessageWire<N, A, B, SN, SNS, TS, F> {
+struct MessageWire<N, A, B, SN, SNS, TS, F, TN> {
   sn: u64,
   ts: u64,
   name: N,
@@ -498,6 +509,8 @@ struct MessageWire<N, A, B, SN, SNS, TS, F> {
   tracestate: TS,
   file: F,
   line: Option<u32>,
+  thread_id: Option<u64>,
+  thread_name: TN,
 }
 impl Serialize for Message {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -518,6 +531,8 @@ impl Serialize for Message {
       tracestate: &self.tracestate,
       file: self.file.as_deref(),
       line: self.line,
+      thread_id: self.bindings.thread_id,
+      thread_name: self.bindings.thread_name.as_deref(),
     }
     .serialize(serializer)
   }
@@ -526,6 +541,22 @@ impl Message {
   #[inline]
   pub fn span_names(&self) -> &[Arc<str>] {
     self.bindings.span_names.as_deref().filter(|ns| !ns.is_empty()).unwrap_or(self.span_name.as_slice())
+  }
+  #[inline]
+  pub const fn thread_id(&self) -> Option<u64> {
+    self.bindings.thread_id
+  }
+  #[inline]
+  pub fn thread_name(&self) -> Option<&str> {
+    self.bindings.thread_name.as_deref()
+  }
+  pub fn with_thread_id(mut self, thread_id: Option<u64>) -> Self {
+    self.bindings.thread_id = thread_id;
+    self
+  }
+  pub fn with_thread_name(mut self, thread_name: Option<impl Into<Arc<str>>>) -> Self {
+    self.bindings.thread_name = thread_name.map(Into::into);
+    self
   }
   #[inline]
   pub(crate) fn valid_span_context(&self) -> Option<SpanContext> {
@@ -544,6 +575,7 @@ impl Message {
       .saturating_add(self.span_name.as_deref().map_or(0, str::len))
       .saturating_add(self.tracestate.as_deref().map_or(0, TraceState::approx_bytes))
       .saturating_add(file_bytes)
+      .saturating_add(self.bindings.thread_name.as_deref().map_or(0, str::len))
       .saturating_add(span_names_bytes)
       .saturating_add(args_bytes)
       .saturating_add(self.bindings.approx_bytes())

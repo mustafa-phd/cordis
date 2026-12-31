@@ -2,6 +2,8 @@ use std::borrow::Cow;
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::Cell;
 use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
 use std::sync::{
   Arc,
   atomic::{AtomicU64, Ordering},
@@ -62,14 +64,60 @@ const fn max_non_off(a: u8, b: u8) -> u8 {
   }
 }
 
-#[inline]
-fn clamp_logger_name(name: &str) -> &str {
-  if name.len() <= MAX_SPAN_NAME_BYTES { name } else { &name[..name.floor_char_boundary(MAX_SPAN_NAME_BYTES)] }
+pub(super) const CAPTURE_THREAD_ID: u8 = 1 << 0;
+pub(super) const CAPTURE_THREAD_NAME: u8 = 1 << 1;
+
+pub(super) fn compute_capture_thread(exporters: &[Entry]) -> u8 {
+  exporters.iter().fold(0u8, |mask, e| mask | if e.config.thread_ids { CAPTURE_THREAD_ID } else { 0 } | if e.config.thread_names { CAPTURE_THREAD_NAME } else { 0 })
+}
+
+#[cold]
+#[inline(never)]
+fn capture_thread_info(mask: u8) -> (Option<u64>, Option<Arc<str>>) {
+  let tid = ((mask & CAPTURE_THREAD_ID) != 0).then(|| {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      static NEXT_TID: AtomicU64 = AtomicU64::new(1);
+      thread_local! {
+        static TID: Cell<u64> = const { Cell::new(0) };
+      }
+      TID
+        .try_with(|c| match c.get() {
+          0 => {
+            let id = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+            c.set(id);
+            id
+          }
+          id => id,
+        })
+        .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      1
+    }
+  });
+  let tname = if (mask & CAPTURE_THREAD_NAME) != 0 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      thread_local! {
+        static TNAME: OnceLock<Option<Arc<str>>> = const { OnceLock::new() };
+      }
+      TNAME.try_with(|c| c.get_or_init(|| std::thread::current().name().filter(|s| !s.is_empty()).map(|s| Arc::from(crate::clamp_str(s, MAX_SPAN_NAME_BYTES)))).clone()).ok().flatten()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      None
+    }
+  } else {
+    None
+  };
+  (tid, tname)
 }
 
 pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
-  (sn, ts, kind, level, location): (u64, u64, LoggerType, u8, Option<(&'static str, u32)>), name: &str, shared_name: &Arc<str>, args: Vec<LogValue>, span: Option<(SpanContext, Option<&SpanMeta>)>,
-  pooled: Option<Arc<Message>>, fill: F,
+  (sn, ts, kind, level, location): (u64, u64, LoggerType, u8, Option<(&'static str, u32)>), (name, shared_name): (&str, &Arc<str>), args: Vec<LogValue>,
+  span: Option<(SpanContext, Option<&SpanMeta>)>, capture_thread: u8, pooled: Option<Arc<Message>>, fill: F,
 ) -> Arc<Message> {
   let args = if args.is_empty() { args } else { clamp_args(args) };
   let (file, line) = match location {
@@ -80,7 +128,7 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     Some((ctx, sm)) if ctx.is_valid() => (Some(ctx.trace_id()), Some(ctx.span_id()), ctx.parent_span_id(), ctx.trace_flags(), sm),
     _ => (None, None, None, 0, None),
   };
-  let clamped_name = clamp_logger_name(name);
+  let clamped_name = crate::clamp_str(name, MAX_SPAN_NAME_BYTES);
   let resolve_name = || if shared_name.as_ref() == clamped_name { Arc::clone(shared_name) } else { Arc::from(clamped_name) };
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(mut pooled) = pooled
@@ -94,6 +142,14 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     crate::message::assign_arc(&mut m.span_name, span_meta.and_then(|sm| sm.name.as_ref()));
     crate::message::assign_arc(&mut m.bindings.span_names, span_meta.filter(|sm| !sm.names.is_empty()).map(|sm| &sm.names));
     crate::message::assign_arc(&mut m.tracestate, span_meta.and_then(|sm| sm.tracestate.as_ref()));
+    if capture_thread != 0 {
+      let (tid, tname) = capture_thread_info(capture_thread);
+      m.bindings.thread_id = tid;
+      crate::message::assign_arc(&mut m.bindings.thread_name, tname.as_ref());
+    } else if m.bindings.thread_id.is_some() || m.bindings.thread_name.is_some() {
+      m.bindings.thread_id = None;
+      m.bindings.thread_name = None;
+    }
     match span_meta {
       Some(sm) => sm.with_fields(|sf| fill(&mut m.bindings, sf)),
       None => fill(&mut m.bindings, None),
@@ -107,6 +163,9 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     None => fill(&mut bindings, None),
   }
   bindings.span_names = span_meta.filter(|sm| !sm.names.is_empty()).map(|sm| Arc::clone(&sm.names));
+  if capture_thread != 0 {
+    (bindings.thread_id, bindings.thread_name) = capture_thread_info(capture_thread);
+  }
   Arc::new(Message {
     sn,
     ts,
@@ -196,6 +255,7 @@ pub(super) struct DispatchSnapshot {
   pub(super) exporters: Vec<Entry>,
   pub(super) env_filter: Option<LogLevelFilter>,
   pub(super) buffer_enabled: bool,
+  pub(super) capture_thread: u8,
   pub(super) sampler: Option<Arc<Sampler>>,
 }
 impl DispatchSnapshot {
