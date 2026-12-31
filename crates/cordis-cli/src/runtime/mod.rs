@@ -415,17 +415,25 @@ pub(crate) fn collect_template_paths_in_dir(canon_root: &Path, anchor: &cordis_f
 #[cfg(feature = "template")]
 type TemplateReadError = (PathBuf, PathBuf, std::io::Error);
 #[cfg(feature = "template")]
-pub(crate) fn read_templates_under_dir(root: &Path, max_artifacts: usize, max_source_bytes: usize) -> (Vec<(PathBuf, PathBuf, String)>, Vec<TemplateReadError>) {
-  let canon_root = match std::fs::canonicalize(root) {
-    Ok(c) => c,
-    Err(e) => return (Vec::new(), vec![(PathBuf::new(), root.to_path_buf(), e)]),
+pub(crate) fn read_templates_under_dir(root: &Path, already_canon: bool, max_artifacts: usize, max_source_bytes: usize) -> (Vec<(PathBuf, PathBuf, String)>, Vec<TemplateReadError>) {
+  let canon_owned;
+  let canon_root = if already_canon {
+    root
+  } else {
+    match std::fs::canonicalize(root) {
+      Ok(c) => {
+        canon_owned = c;
+        canon_owned.as_path()
+      }
+      Err(e) => return (Vec::new(), vec![(PathBuf::new(), root.to_path_buf(), e)]),
+    }
   };
-  let anchor = match cordis_fs::open_dir_nofollow(&canon_root) {
+  let anchor = match cordis_fs::open_dir_nofollow(canon_root) {
     Ok(a) => a,
-    Err(e) => return (Vec::new(), vec![(PathBuf::new(), canon_root, e)]),
+    Err(e) => return (Vec::new(), vec![(PathBuf::new(), canon_root.to_path_buf(), e)]),
   };
   let (mut loaded, mut errors) = (Vec::new(), Vec::new());
-  for (rel, path) in collect_template_paths_in_dir(&canon_root, &anchor, max_artifacts) {
+  for (rel, path) in collect_template_paths_in_dir(canon_root, &anchor, max_artifacts) {
     match cordis_fs::read_bounded_string_in_dir(&anchor, &rel, &path, max_source_bytes) {
       Ok(src) => loaded.push((rel, path, src)),
       Err(e) => errors.push((rel, path, e)),
@@ -435,7 +443,7 @@ pub(crate) fn read_templates_under_dir(root: &Path, max_artifacts: usize, max_so
 }
 #[cfg(feature = "template")]
 fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Path, max_source_bytes: usize, max_artifacts: usize) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
-  let (loaded, read_errs) = read_templates_under_dir(root, max_artifacts, max_source_bytes);
+  let (loaded, read_errs) = read_templates_under_dir(root, false, max_artifacts, max_source_bytes);
   let mut errors: Vec<(PathBuf, String)> = read_errs.into_iter().map(|(_, path, err)| (path, format!("failed to read template: {err}"))).collect();
   let mut ok_paths = Vec::with_capacity(loaded.len());
   for (rel, path, source) in loaded {

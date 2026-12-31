@@ -346,6 +346,50 @@ fn run_hmr_perf_benchmarks() {
     hmr.dispose();
   }
 
+  // 1b. Template HMR single-event dispatch: 1 modified file across 8 caches x 100 templates each.
+  {
+    let tmp = common_temp_dir::TempDir::new("cordis-cli-hmr-tpl-single-bench");
+    let registry = cordis_cli::TemplateServiceRegistry::new();
+    let mut services = Vec::with_capacity(8);
+    let mut target_path = PathBuf::new();
+    for c in 0..8 {
+      let dir = tmp.create_dir(format!("cache_{c}"));
+      let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+      for f in 0..100 {
+        let rel = format!("page_{f:03}.cordis");
+        let src = format!("<div class=\"c{c}\"><h1>Page {f}</h1><p>{{{{title}}}}</p></div>");
+        let full = dir.join(&rel);
+        std::fs::write(&full, &src).expect("write template");
+        svc.register_template(&rel, &src).expect("register template");
+        if c == 0 && f == 0 {
+          target_path = full;
+        }
+      }
+      registry.register_with_root(Arc::clone(&svc), Some(dir));
+      services.push(svc);
+    }
+    let single_event = vec![(target_path, cordis_fs::WatchEventKind::Modify)];
+    let ctx = cordis_core::Context::new();
+    let loader = cordis_package_wasm::WasmPluginLoader::with_defaults().expect("loader").with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned);
+    let hmr = cordis_cli::WasmHmr::with_defaults(ctx, loader);
+    hmr.bind_template_registry(&registry);
+
+    // Warmup
+    let (touched, _) = rt.block_on(hmr.reload_template_paths(&single_event));
+    assert!(touched);
+
+    let iters = 200u32;
+    let start = Instant::now();
+    for _ in 0..iters {
+      let (ok, _) = rt.block_on(hmr.reload_template_paths(black_box(&single_event)));
+      assert!(ok);
+    }
+    let elapsed = start.elapsed();
+    let per_event_us = elapsed.as_secs_f64() * 1_000_000.0 / f64::from(iters);
+    eprintln!("BENCH hmr_reload_template_single_1x8x100 | iters={iters} | total_ms={:.3} | per_event_us={:.2}", elapsed.as_secs_f64() * 1_000.0, per_event_us);
+    hmr.dispose();
+  }
+
   // 2. WASM HMR reload_path (exercises reload_one with sidecar manifest + detached signature).
   {
     let tmp = common_temp_dir::TempDir::new("cordis-cli-hmr-wasm-bench");
