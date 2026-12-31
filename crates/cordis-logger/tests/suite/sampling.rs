@@ -98,35 +98,6 @@ fn thereafter_zero_and_initial_zero_semantics() {
 }
 
 #[test]
-fn tick_ms_zero_and_extreme_timestamps_handled_gracefully() {
-  let (svc, cap) = new_test_service(0, LoggerLevel::Info);
-  let log = svc.logger("svc:zero-tick");
-
-  svc.set_sampling_policy(Some(SamplingPolicy::new(0, 1, 0)));
-  for _ in 0..5 {
-    log.info(vec!["tick-zero".into()]);
-  }
-  assert_eq!(cap.snapshot().len(), 5);
-  assert_eq!(svc.sampled_dropped_count(), 0);
-
-  cap.clear();
-  svc.set_sampling_policy(Some(SamplingPolicy::new(0, 0, 0)));
-  for _ in 0..5 {
-    log.info(vec!["tick-zero".into()]);
-  }
-  assert_eq!(cap.snapshot().len(), 0);
-  assert_eq!(svc.sampled_dropped_count(), 5);
-
-  // Verify policy reset and re-application with initial=1, thereafter=0.
-  cap.clear();
-  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 1, 0).with_min_level(LoggerLevel::Warn.as_u8())));
-  log.warn(vec!["edge".into()]);
-  log.warn(vec!["edge".into()]);
-  assert_eq!(cap.snapshot().len(), 1);
-  assert_eq!(svc.sampled_dropped_count(), 6);
-}
-
-#[test]
 fn distinct_targets_levels_and_message_keys_do_not_starve_each_other() {
   let (svc, cap) = new_test_service(0, LoggerLevel::Trace);
   svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 1, 0).with_min_level(LoggerLevel::Error.as_u8())));
@@ -322,21 +293,36 @@ fn tick_ms_zero_and_extreme_timestamps() {
     cap.snapshot().len() > before
   };
 
+  // tick_ms == 0 with initial > 0 allows all records across repeated and extreme timestamps.
   svc.set_sampling_policy(Some(SamplingPolicy::new(0, 1, 0)));
-  for ts in [0, 1, u64::MAX / 2, u64::MAX] {
+  for ts in [0, 0, 1, u64::MAX / 2, u64::MAX] {
     assert!(emit(ts));
   }
   assert_eq!(svc.sampled_dropped_count(), 0);
 
+  // tick_ms == 0 with initial == 0, thereafter == 0 drops all records across repeated and extreme timestamps.
+  cap.clear();
   svc.set_sampling_policy(Some(SamplingPolicy::new(0, 0, 0)));
-  assert!(!emit(0));
-  assert!(!emit(u64::MAX));
-  assert_eq!(svc.sampled_dropped_count(), 2);
+  for ts in [0, 0, u64::MAX] {
+    assert!(!emit(ts));
+  }
+  assert_eq!(cap.snapshot().len(), 0);
+  assert_eq!(svc.sampled_dropped_count(), 3);
 
+  // Non-zero tick_ms handles 0 and u64::MAX without overflow.
   svc.set_sampling_policy(Some(SamplingPolicy::new(1_000, 1, 0)));
   assert!(emit(0));
   assert!(!emit(0));
   assert!(emit(u64::MAX));
+  assert_eq!(svc.sampled_dropped_count(), 4);
+
+  // Verify policy reset and re-application with min_level=Warn, initial=1, thereafter=0.
+  cap.clear();
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 1, 0).with_min_level(LoggerLevel::Warn.as_u8())));
+  log.warn(vec!["edge".into()]);
+  log.warn(vec!["edge".into()]);
+  assert_eq!(cap.snapshot().len(), 1);
+  assert_eq!(svc.sampled_dropped_count(), 5);
 }
 
 #[test]
