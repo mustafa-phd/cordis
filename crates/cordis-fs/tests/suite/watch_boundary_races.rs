@@ -1106,3 +1106,115 @@ async fn linux_stale_dir_refresh_failure_rolls_back_probe_wd() {
     wait_until("stale refresh enospc cleanup", || async { count_inotify_watches() <= initial_wd }).await;
   }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_stale_dir_replacement_before_upgrade_restores_watch_and_descends() {
+  let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+
+  // 1. Uncovered non-recursive -> recursive upgrade after unwatched parent rename replacement.
+  {
+    let dir = TempDir::new_canonical("fs-stale-upgrade-uncovered");
+    dir.create_dir("parent/target");
+    let target_url = dir_url(&dir, "parent/target/");
+
+    let mut non_rec = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+    dir.write_file("parent/target/before.txt", "1");
+    non_rec.expect(WatchEventKind::Create, "/parent/target/before.txt").await;
+
+    // Rename unwatched parent/ so parent/target/ becomes a new inode without emitting events on target/.
+    std::fs::rename(dir.join("parent"), dir.join("parent_old")).unwrap();
+    dir.create_dir("parent/target/nested");
+
+    // Upgrading the existing non-recursive watch to recursive must probe and replace the stale wd and descend.
+    let mut rec = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+    assert_eq!(count_inotify_watches(), initial_wd + 2, "expected refreshed root + nested watch descriptors");
+
+    dir.write_file("parent/target/root_after.txt", "2");
+    rec.expect(WatchEventKind::Create, "/parent/target/root_after.txt").await;
+    non_rec.expect(WatchEventKind::Create, "/parent/target/root_after.txt").await;
+
+    dir.write_file("parent/target/nested/deep_after.txt", "3");
+    rec.expect(WatchEventKind::Create, "/parent/target/nested/deep_after.txt").await;
+
+    rec.dispose();
+    non_rec.dispose();
+    wait_until("stale upgrade uncovered cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+  }
+
+  // 2. Covered non-recursive -> recursive upgrade under a recursive ancestor watch after unwatched outer rename.
+  {
+    let dir = TempDir::new_canonical("fs-stale-upgrade-covered");
+    dir.create_dir("outer/ancestor/target");
+    let ancestor_url = dir_url(&dir, "outer/ancestor/");
+    let target_url = dir_url(&dir, "outer/ancestor/target/");
+
+    let mut ancestor = WatchHarness::start_exclusive(&fs, &ancestor_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+    let mut non_rec = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+
+    std::fs::rename(dir.join("outer"), dir.join("outer_old")).unwrap();
+    dir.create_dir("outer/ancestor/target/nested");
+
+    let mut rec = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+
+    dir.write_file("outer/ancestor/target/root_after.txt", "2");
+    rec.expect(WatchEventKind::Create, "/outer/ancestor/target/root_after.txt").await;
+    non_rec.expect(WatchEventKind::Create, "/outer/ancestor/target/root_after.txt").await;
+    ancestor.expect(WatchEventKind::Create, "/outer/ancestor/target/root_after.txt").await;
+
+    dir.write_file("outer/ancestor/target/nested/deep_after.txt", "3");
+    rec.expect(WatchEventKind::Create, "/outer/ancestor/target/nested/deep_after.txt").await;
+    ancestor.expect(WatchEventKind::Create, "/outer/ancestor/target/nested/deep_after.txt").await;
+
+    rec.dispose();
+    non_rec.dispose();
+    ancestor.dispose();
+    wait_until("stale upgrade covered cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+  }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_stale_dir_replacement_before_new_subdir_watch_under_recursive_ancestor() {
+  let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+
+  for recursive in [false, true] {
+    let dir = TempDir::new_canonical(&format!("fs-stale-new-subdir-rec-{recursive}"));
+    dir.create_dir("outer/ancestor/sub/nested");
+    let ancestor_url = dir_url(&dir, "outer/ancestor/");
+    let sub_url = dir_url(&dir, "outer/ancestor/sub/");
+
+    let mut ancestor = WatchHarness::start_exclusive(&fs, &ancestor_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+    dir.write_file("outer/ancestor/sub/before.txt", "1");
+    ancestor.expect(WatchEventKind::Create, "/outer/ancestor/sub/before.txt").await;
+
+    // Rename unwatched outer/ so outer/ancestor/sub/ remains in os_dirs with a stale wd.
+    std::fs::rename(dir.join("outer"), dir.join("outer_old")).unwrap();
+    dir.create_dir("outer/ancestor/sub/nested");
+
+    // Adding a brand-new watch on outer/ancestor/sub/ must probe and replace the stale wd.
+    let mut sub = WatchHarness::start_exclusive(&fs, &sub_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive }).await;
+
+    dir.write_file("outer/ancestor/sub/after.txt", "2");
+    sub.expect(WatchEventKind::Create, "/outer/ancestor/sub/after.txt").await;
+    ancestor.expect(WatchEventKind::Create, "/outer/ancestor/sub/after.txt").await;
+
+    if recursive {
+      dir.write_file("outer/ancestor/sub/nested/deep_after.txt", "3");
+      sub.expect(WatchEventKind::Create, "/outer/ancestor/sub/nested/deep_after.txt").await;
+      ancestor.expect(WatchEventKind::Create, "/outer/ancestor/sub/nested/deep_after.txt").await;
+    }
+
+    sub.dispose();
+    ancestor.dispose();
+    wait_until("stale new subdir cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+  }
+}

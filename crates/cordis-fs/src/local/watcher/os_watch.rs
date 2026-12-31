@@ -699,7 +699,12 @@ impl OsWatchTable {
     if let Some((needs_upgrade, _want_rec)) = self.watches.get(root).map(|rc| (recursive && rc.recursive == 0, recursive || rc.recursive > 0)) {
       if needs_upgrade {
         #[cfg(target_os = "linux")]
-        self.ensure_linux_tree_watch(root, covered)?;
+        {
+          if self.os_dirs.contains_key(root) {
+            self.restore_linux_watch_if_stale(root, true)?;
+          }
+          self.ensure_linux_tree_watch(root, covered)?;
+        }
         #[cfg(not(target_os = "linux"))]
         if !covered {
           self.nw.watch(root, RecursiveMode::Recursive)?;
@@ -719,10 +724,15 @@ impl OsWatchTable {
       return Ok(());
     }
     #[cfg(target_os = "linux")]
-    if recursive {
-      self.ensure_linux_tree_watch(root, covered)?;
-    } else {
-      self.watch_single_linux(root)?;
+    {
+      if self.os_dirs.contains_key(root) {
+        self.restore_linux_watch_if_stale(root, recursive)?;
+      }
+      if recursive {
+        self.ensure_linux_tree_watch(root, covered)?;
+      } else {
+        self.watch_single_linux(root)?;
+      }
     }
     #[cfg(not(target_os = "linux"))]
     if !covered {
