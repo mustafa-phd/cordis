@@ -37,6 +37,7 @@ pub(super) const SHARD_NONEMPTY_BIT: u64 = 1;
 pub(super) const VERSION_MASK: u64 = !(ALL_FLAG_BITS | SHARD_NONEMPTY_BIT);
 pub(super) const UNSCOPED_BIT: u64 = 1 << 63;
 pub(super) const DISPOSE_EPOCH_MASK: u64 = !UNSCOPED_BIT;
+pub(super) const WILD_EP_SYNC_TAG: u64 = 1 << 63;
 pub(super) const WILD_PREFIX_SHARDS: usize = 64;
 pub(super) const MAX_WILD_CACHE_PER_SHARD: usize = 64;
 pub(super) const MAX_WILDCARD_PATTERN_BYTES: usize = 512;

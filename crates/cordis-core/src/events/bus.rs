@@ -212,7 +212,7 @@ impl EventBus {
       }
       let wild_ep = match wild_sync_only {
         Some(sync_only) => {
-          let wild_bit = if sync_only { WILD_ACTIVE_BIT } else { ALL_WILD_BITS };
+          let (wild_bit, tag) = if sync_only { (WILD_ACTIVE_BIT, WILD_EP_SYNC_TAG) } else { (ALL_WILD_BITS, 0) };
           if (ver2 & wild_bit) == 0 {
             0
           } else {
@@ -220,7 +220,7 @@ impl EventBus {
             if fs.snap.cold.clean_ep[usize::from(!sync_only)].load(Ordering::Acquire) != ep {
               return Err(());
             }
-            ep
+            ep | tag
           }
         }
         None => 0,
@@ -252,8 +252,8 @@ impl EventBus {
     if slot.version.get() == ver && slot.bus_and_shard.get() == key && slot.name_hash.get() == name_hash {
       let wild_ok = match wild_sync_only {
         Some(sync_only) => {
-          let wild_bit = if sync_only { WILD_ACTIVE_BIT } else { ALL_WILD_BITS };
-          (ver & wild_bit) == 0 || slot.wild_ep.get() == self.wildcards.epoch_for(sync_only)
+          let (wild_bit, tag) = if sync_only { (WILD_ACTIVE_BIT, WILD_EP_SYNC_TAG) } else { (ALL_WILD_BITS, 0) };
+          (ver & wild_bit) == 0 || slot.wild_ep.get() == (self.wildcards.epoch_for(sync_only) | tag)
         }
         None => true,
       };

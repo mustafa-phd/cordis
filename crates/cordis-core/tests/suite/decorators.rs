@@ -391,3 +391,156 @@ fn concurrent_reads_and_decorator_churn_invalidates_tls_cache() {
     assert_eq!(h.join().unwrap(), "base");
   }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Alias1Service(String);
+impl_service!(Alias1Service => "dec.alias1");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Alias2Service(String);
+impl_service!(Alias2Service => "dec.alias2");
+
+#[tokio::test]
+async fn alias_decorators_apply_sync_async_chained_and_before_or_after_binding() {
+  let root = RootHandle::new();
+
+  // Register decorator on alias1 BEFORE alias or target is bound.
+  let d_a1 = root.decorate::<Alias1Service, _>(|inner, _| Ok(Arc::new(Alias1Service(format!("a1({})", inner.0))))).unwrap();
+  // Named alias chain: n_a1 -> n_a2 -> n_target, with decorator registered before binding.
+  let d_na1 = root.decorate_named::<String, _>("dec.n_a1", |inner, _| Ok(Arc::new(format!("na1({inner})")))).unwrap();
+
+  let _base = root.provide(Arc::new(Alias1Service("base".into()))).unwrap();
+  // Provide named target and chained named aliases.
+  let _n_target = root.provide_named("dec.n_target", Arc::new(String::from("nbase"))).unwrap();
+  let _n_a2 = root.provide_named_alias("dec.n_a2", "dec.n_target").unwrap();
+  let _n_a1 = root.provide_named_alias("dec.n_a1", "dec.n_a2").unwrap();
+
+  // Decorate target and intermediate alias AFTER binding.
+  let d_ntarget = root.decorate_named::<String, _>("dec.n_target", |inner, _| Ok(Arc::new(format!("nt({inner})")))).unwrap();
+  let d_na2 = root.decorate_named::<String, _>("dec.n_a2", |inner, _| Ok(Arc::new(format!("na2({inner})")))).unwrap();
+
+  // Sync resolution at every hop of the chain.
+  assert_eq!(root.service_named::<String>("dec.n_target").unwrap().as_str(), "nt(nbase)");
+  assert_eq!(root.service_named::<String>("dec.n_a2").unwrap().as_str(), "na2(nt(nbase))");
+  assert_eq!(root.service_named::<String>("dec.n_a1").unwrap().as_str(), "na1(na2(nt(nbase)))");
+  assert_eq!(root.with_service_named::<String, _>("dec.n_a1", |s| s.clone()).unwrap(), "na1(na2(nt(nbase)))");
+
+  // Async resolution at every hop of the chain.
+  assert_eq!(root.service_named_async::<String>("dec.n_target").await.unwrap().as_str(), "nt(nbase)");
+  assert_eq!(root.service_named_async::<String>("dec.n_a2").await.unwrap().as_str(), "na2(nt(nbase))");
+  assert_eq!(root.service_named_async::<String>("dec.n_a1").await.unwrap().as_str(), "na1(na2(nt(nbase)))");
+
+  // Typed alias pointing to an async-lazy target decorated before and after binding.
+  let _alazy = root.provide_named_lazy_async::<Alias2Service, _, _>("dec.alazy_target", |_| async { Ok(Arc::new(Alias2Service("alazy".into()))) }).unwrap();
+  let d_a2_pre = root.decorate_priority::<Alias2Service, _>(-1, |inner, _| Ok(Arc::new(Alias2Service(format!("pre({})", inner.0))))).unwrap();
+  let _a2_alias = root.provide_alias::<Alias2Service>("dec.alazy_target").unwrap();
+  let d_a2_post = root.decorate_priority::<Alias2Service, _>(1, |inner, _| Ok(Arc::new(Alias2Service(format!("post({})", inner.0))))).unwrap();
+
+  assert_eq!(root.service_async::<Alias2Service>().await.unwrap().0, "post(pre(alazy))");
+  // Once materialized to eager, sync resolution through typed alias also applies alias decorators.
+  assert_eq!(root.service::<Alias2Service>().unwrap().0, "post(pre(alazy))");
+  assert_eq!(root.with_service::<Alias2Service, _>(|s| s.0.clone()).unwrap(), "post(pre(alazy))");
+
+  // Disposing alias decorators cleanly removes only the disposed decorators.
+  d_na2.dispose().await.unwrap();
+  assert_eq!(root.service_named::<String>("dec.n_a1").unwrap().as_str(), "na1(nt(nbase))");
+  assert_eq!(root.service_named_async::<String>("dec.n_a1").await.unwrap().as_str(), "na1(nt(nbase))");
+
+  d_na1.dispose().await.unwrap();
+  assert_eq!(root.service_named::<String>("dec.n_a1").unwrap().as_str(), "nt(nbase)");
+  d_ntarget.dispose().await.unwrap();
+  assert_eq!(root.service_named::<String>("dec.n_a1").unwrap().as_str(), "nbase");
+
+  d_a2_post.dispose().await.unwrap();
+  assert_eq!(root.service::<Alias2Service>().unwrap().0, "pre(alazy)");
+  d_a2_pre.dispose().await.unwrap();
+  assert_eq!(root.service::<Alias2Service>().unwrap().0, "alazy");
+
+  d_a1.dispose().await.unwrap();
+  assert_eq!(root.service::<Alias1Service>().unwrap().0, "base");
+}
+
+#[tokio::test]
+async fn failed_decorator_disposal_never_leaves_stale_wrapper_published() {
+  let root = RootHandle::new();
+  let events = Arc::new(Mutex::new(Vec::<ServiceChangePayload>::new()));
+  let ev_ref = Arc::clone(&events);
+  let _sub = root
+    .on_service(move |p| {
+      ev_ref.lock().unwrap().push(p.clone());
+      Ok(())
+    })
+    .unwrap();
+
+  // Case 1: remaining decorator returns Err on recomposition during disposal.
+  let _base = root.provide(Arc::new(MsgService("base".into()))).unwrap();
+  let fail_d1 = Arc::new(AtomicBool::new(false));
+  let f1 = Arc::clone(&fail_d1);
+  let d1 = root
+    .decorate_priority::<MsgService, _>(1, move |inner, _| {
+      if f1.load(Ordering::Acquire) {
+        return Err(CoreError::custom("d1-recompose-failed"));
+      }
+      Ok(Arc::new(MsgService(format!("d1({})", inner.0))))
+    })
+    .unwrap();
+  let d2 = root.decorate_priority::<MsgService, _>(2, |inner, _| Ok(Arc::new(MsgService(format!("d2({})", inner.0))))).unwrap();
+  let d3 = root.decorate_priority::<MsgService, _>(3, |inner, _| Ok(Arc::new(MsgService(format!("d3({})", inner.0))))).unwrap();
+
+  // Warm TLS and typed caches with d3(d2(d1(base))).
+  assert_eq!(root.service::<MsgService>().unwrap().0, "d3(d2(d1(base)))");
+  assert_eq!(root.with_service::<MsgService, _>(|s| s.0.clone()).unwrap(), "d3(d2(d1(base)))");
+  events.lock().unwrap().clear();
+
+  // Arm d1 to fail, then dispose d3.
+  fail_d1.store(true, Ordering::Release);
+  let err = d3.dispose().await.unwrap_err();
+  assert!(matches!(err, CoreError::Custom(ref m) if m == "d1-recompose-failed"));
+
+  // Exactly one change notification because the slot transitioned from Eager to invalidated.
+  assert_eq!(events.lock().unwrap().iter().filter(|p| p.name == MsgService::NAME).count(), 1);
+  events.lock().unwrap().clear();
+
+  // Disposed wrapper d3 MUST NEVER be returned from any sync or async lookup path.
+  assert!(matches!(root.service::<MsgService>(), Err(CoreError::Custom(ref m)) if m == "d1-recompose-failed"));
+  assert!(matches!(root.with_service::<MsgService, _>(|s| s.0.clone()), Err(CoreError::Custom(ref m)) if m == "d1-recompose-failed"));
+  assert!(matches!(root.service_named::<MsgService>(MsgService::NAME), Err(CoreError::Custom(ref m)) if m == "d1-recompose-failed"));
+  assert!(matches!(root.service_async::<MsgService>().await, Err(CoreError::Custom(ref m)) if m == "d1-recompose-failed"));
+
+  // Disposing d2 while still invalidated must NOT broadcast a redundant change notification.
+  let err2 = d2.dispose().await.unwrap_err();
+  assert!(matches!(err2, CoreError::Custom(ref m) if m == "d1-recompose-failed"));
+  assert_eq!(events.lock().unwrap().iter().filter(|p| p.name == MsgService::NAME).count(), 0);
+
+  // Once d1 recovers, service recomposes cleanly without d2 or d3.
+  fail_d1.store(false, Ordering::Release);
+  assert_eq!(root.service::<MsgService>().unwrap().0, "d1(base)");
+  assert_eq!(root.with_service::<MsgService, _>(|s| s.0.clone()).unwrap(), "d1(base)");
+  d1.dispose().await.unwrap();
+  assert_eq!(root.service::<MsgService>().unwrap().0, "base");
+
+  // Case 2: remaining decorator panics on recomposition during disposal.
+  let panic_d = Arc::new(AtomicBool::new(false));
+  let pd = Arc::clone(&panic_d);
+  let dp1 = root
+    .decorate_priority::<MsgService, _>(1, move |inner, _| {
+      if pd.load(Ordering::Acquire) {
+        panic!("d1-recompose-panic");
+      }
+      Ok(Arc::new(MsgService(format!("p1({})", inner.0))))
+    })
+    .unwrap();
+  let dp2 = root.decorate_priority::<MsgService, _>(2, |inner, _| Ok(Arc::new(MsgService(format!("p2({})", inner.0))))).unwrap();
+  assert_eq!(root.service::<MsgService>().unwrap().0, "p2(p1(base))");
+
+  panic_d.store(true, Ordering::Release);
+  let perr = dp2.dispose().await.unwrap_err();
+  assert!(matches!(perr, CoreError::Panic(_)));
+  assert!(matches!(root.service::<MsgService>(), Err(CoreError::Panic(_))));
+  assert!(matches!(root.with_service::<MsgService, _>(|s| s.0.clone()), Err(CoreError::Panic(_))));
+
+  // Disposing the panicking decorator restores base cleanly.
+  dp1.dispose().await.unwrap();
+  assert_eq!(root.service::<MsgService>().unwrap().0, "base");
+  assert_eq!(root.with_service::<MsgService, _>(|s| s.0.clone()).unwrap(), "base");
+}

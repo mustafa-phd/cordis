@@ -101,6 +101,7 @@ impl BindingChain {
 #[derive(Clone)]
 pub(super) enum SlotData {
   Eager(AnyArc),
+  StaleEager,
   Lazy(Arc<LazySlot<LazyFactoryFn>>),
   Transient(Arc<FactorySlot<LazyFactoryFn>>),
   Scoped(Arc<FactorySlot<LazyFactoryFn>>),
@@ -120,7 +121,7 @@ impl SlotData {
   }
   pub(super) fn kind(&self) -> ServiceKind {
     match self {
-      Self::Eager(_) => ServiceKind::Eager,
+      Self::Eager(_) | Self::StaleEager => ServiceKind::Eager,
       Self::Lazy(_) => ServiceKind::Lazy,
       Self::Transient(_) => ServiceKind::Transient,
       Self::Scoped(_) => ServiceKind::Scoped,
