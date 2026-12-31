@@ -115,8 +115,15 @@ fn write_yaml_inline(out: &mut String, v: &ConfigValue) {
     ConfigValue::Object(_) => out.push_str("{}"),
   }
 }
-fn write_yaml_kv(out: &mut String, k: &str, v: &ConfigValue, child_indent: usize, depth: usize) {
+fn write_yaml_kv(out: &mut String, k: &str, v: &ConfigValue, key_indent: usize, depth: usize) {
+  let key_start = out.len();
   write_yaml_str(out, k);
+  if out.len() - key_start > 1024 {
+    out.insert_str(key_start, "? ");
+    out.push('\n');
+    push_indent(out, key_indent);
+  }
+  let child_indent = key_indent + 2;
   if matches!(v, ConfigValue::Array(a) if !a.is_empty()) || matches!(v, ConfigValue::Object(m) if !m.is_empty()) {
     _ = (out.push_str(":\n"), write_yaml_depth(out, v, child_indent, depth + 1));
   } else {
@@ -126,10 +133,10 @@ fn write_yaml_kv(out: &mut String, k: &str, v: &ConfigValue, child_indent: usize
 fn write_yaml_depth(out: &mut String, val: &ConfigValue, indent: usize, depth: usize) {
   let true = depth <= MAX_EVAL_DEPTH else { return (push_indent(out, indent), out.push_str("null\n")).1 };
   match val {
-    ConfigValue::Object(es) if !es.is_empty() => es.iter().for_each(|(k, v)| _ = (push_indent(out, indent), write_yaml_kv(out, k, v, indent + 2, depth))),
+    ConfigValue::Object(es) if !es.is_empty() => es.iter().for_each(|(k, v)| _ = (push_indent(out, indent), write_yaml_kv(out, k, v, indent, depth))),
     ConfigValue::Array(xs) if !xs.is_empty() => xs.iter().for_each(|item| match item {
       ConfigValue::Object(es) if !es.is_empty() => es.iter().enumerate().for_each(|(i, (k, v))| {
-        _ = (push_indent(out, if i == 0 { indent } else { indent + 2 }), (i == 0).then(|| out.push_str("- ")), write_yaml_kv(out, k, v, indent + 4, depth));
+        _ = (push_indent(out, if i == 0 { indent } else { indent + 2 }), (i == 0).then(|| out.push_str("- ")), write_yaml_kv(out, k, v, indent + 2, depth));
       }),
       ConfigValue::Array(a) if !a.is_empty() => _ = (push_indent(out, indent), out.push_str("-\n"), write_yaml_depth(out, item, indent + 2, depth + 1)),
       _ => _ = (push_indent(out, indent), out.push_str("- "), write_yaml_inline(out, item), out.push('\n')),
