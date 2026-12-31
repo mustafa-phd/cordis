@@ -21,17 +21,16 @@ use crate::security::{cached_http_rustls_client_config, cached_http_rustls_clien
 use crate::settings::HttpVersionPolicy;
 use crate::settings::{DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, TcpKeepaliveConfig, validate_tcp_keepalive};
 use crate::{error::HttpError, headers::HeaderReplay, url::sanitize_parsed_url};
-use cordis_core::AbortSignal;
-use cordis_core::LruCache;
+use cordis_core::{AbortSignal, FastBuildHasher, FastMap, LruCache};
 use ntex::io::IoConfig;
 use ntex::{SharedCfg, time::Millis};
 #[cfg(feature = "tls")]
 use rustls::ClientConfig as RustlsClientConfig;
 use std::{
-  cell::Cell, cell::RefCell, collections::HashMap, collections::hash_map::RandomState, future::Future, hash::BuildHasher, hash::Hash, hash::Hasher, net::IpAddr, pin::Pin, rc::Rc, sync::Arc,
-  sync::Mutex, sync::OnceLock, sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::AtomicUsize, sync::atomic::Ordering, thread::JoinHandle, time::Duration, time::Instant,
+  cell::Cell, cell::RefCell, future::Future, hash::BuildHasher, hash::Hash, hash::Hasher, net::IpAddr, pin::Pin, rc::Rc, sync::Arc, sync::Mutex, sync::OnceLock, sync::atomic::AtomicBool,
+  sync::atomic::AtomicU64, sync::atomic::AtomicUsize, sync::atomic::Ordering, task::Poll, task::Waker, thread::JoinHandle, time::Duration, time::Instant,
 };
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use url::Url;
 
 const DEFAULT_WORKER_QUEUE_CAPACITY: usize = 1024;
@@ -40,6 +39,55 @@ const CUSTOM_DNS_CACHE_CAPACITY: usize = 64;
 
 fn join_handles(hs: Vec<JoinHandle<()>>) {
   hs.into_iter().for_each(|h| drop(h.join()))
+}
+
+struct LocalPermits {
+  available: Cell<usize>,
+  waiter: Cell<Option<Waker>>,
+}
+
+struct LocalPermit(Rc<LocalPermits>);
+
+impl Drop for LocalPermit {
+  fn drop(&mut self) {
+    self.0.available.set(self.0.available.get() + 1);
+    if let Some(waker) = self.0.waiter.take() {
+      waker.wake();
+    }
+  }
+}
+
+impl LocalPermits {
+  fn new(max_in_flight: usize) -> Rc<Self> {
+    Rc::new(Self { available: Cell::new(max_in_flight), waiter: Cell::new(None) })
+  }
+  #[inline]
+  fn try_acquire(self: &Rc<Self>) -> Option<LocalPermit> {
+    let avail = self.available.get();
+    if avail > 0 {
+      self.available.set(avail - 1);
+      Some(LocalPermit(Rc::clone(self)))
+    } else {
+      None
+    }
+  }
+  async fn acquire(self: &Rc<Self>) -> LocalPermit {
+    struct WaiterGuard<'a>(&'a LocalPermits);
+    impl Drop for WaiterGuard<'_> {
+      fn drop(&mut self) {
+        self.0.waiter.set(None);
+      }
+    }
+    let _guard = WaiterGuard(self);
+    futures_util::future::poll_fn(|cx| {
+      if let Some(permit) = self.try_acquire() {
+        return Poll::Ready(permit);
+      }
+      self.waiter.set(Some(cx.waker().clone()));
+      Poll::Pending
+    })
+    .await
+  }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -101,7 +149,7 @@ pub struct NtexHttpTransport {
   workers: OnceLock<Vec<mpsc::Sender<WorkerCmd>>>,
   handles: Mutex<Vec<JoinHandle<()>>>,
   next_worker: AtomicUsize,
-  worker_hasher: RandomState,
+  worker_hasher: FastBuildHasher,
   closed: Arc<AtomicBool>,
   shutdown_notify: Arc<Notify>,
   dns: SsrfDnsCache,
@@ -144,7 +192,7 @@ impl NtexHttpTransport {
     #[cfg(not(feature = "tls"))]
     let _ = default_tls;
     let (workers, handles, next_worker, worker_hasher, closed, shutdown_notify, pending_trailers) =
-      (OnceLock::new(), Mutex::new(Vec::new()), AtomicUsize::new(0), RandomState::new(), Arc::new(AtomicBool::new(closed)), Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
+      (OnceLock::new(), Mutex::new(Vec::new()), AtomicUsize::new(0), FastBuildHasher::new(), Arc::new(AtomicBool::new(closed)), Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
     let (custom_dns_caches, next_custom_dns_id) = (Arc::new(Mutex::new(LruCache::with_capacity(CUSTOM_DNS_CACHE_CAPACITY))), Arc::new(AtomicU64::new(1)));
     #[cfg(feature = "tls")]
     return Self { cfg, worker_count, workers, handles, next_worker, worker_hasher, closed, shutdown_notify, dns, custom_dns_caches, next_custom_dns_id, pin_ttl, pending_trailers, default_tls };
@@ -189,11 +237,11 @@ impl NtexHttpTransport {
         .spawn(move || {
           ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime).block_on(async move {
             let (pool, authority_targets) = (Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1)))), Rc::new(RefCell::new(AuthorityTargets::default())));
-            let (preconnected, next_ticket) = (Rc::new(RefCell::new(HashMap::new())), Rc::new(Cell::new(0u64)));
+            let (preconnected, next_ticket) = (Rc::new(RefCell::new(FastMap::default())), Rc::new(Cell::new(0u64)));
             let race_io_cfg = SharedCfg::new("cordis-http-race").add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build();
             let trailer_registry = TrailerRegistry::with_counter(pending_trailers);
             let local_custom_dns_caches = Rc::new(RefCell::new(LruCache::with_capacity(CUSTOM_DNS_CACHE_CAPACITY)));
-            let env = WorkerEnv {
+            let env = Rc::new(WorkerEnv {
               pool,
               authority_targets,
               preconnected,
@@ -208,33 +256,34 @@ impl NtexHttpTransport {
               pool_max_idle_per_host,
               tcp_opts,
               trailer_registry,
-            };
-            let sem = Arc::new(Semaphore::new(max_in_flight));
+            });
+            let permits = LocalPermits::new(max_in_flight);
+            let shut = shutdown_notify.notified();
+            tokio::pin!(shut);
+            shut.as_mut().enable();
             loop {
-              let shut = shutdown_notify.notified();
-              tokio::pin!(shut);
-              shut.as_mut().enable();
               if closed.load(Ordering::Acquire) {
                 break;
               }
-              let Ok(Ok(permit)) = crate::select_either(Arc::clone(&sem).acquire_owned(), shut.as_mut()).await else {
-                break;
+              let permit = match permits.try_acquire() {
+                Some(p) => p,
+                None => match crate::select_either(permits.acquire(), shut.as_mut()).await {
+                  Ok(p) => p,
+                  Err(()) => break,
+                },
               };
-              let shut2 = shutdown_notify.notified();
-              tokio::pin!(shut2);
-              shut2.as_mut().enable();
               if closed.load(Ordering::Acquire) {
                 drop(permit);
                 break;
               }
-              let Ok(Some(cmd)) = crate::select_either(rx.recv(), shut2.as_mut()).await else {
+              let Ok(Some(cmd)) = crate::select_either(rx.recv(), shut.as_mut()).await else {
                 drop(permit);
                 break;
               };
               match cmd {
                 WorkerCmd::Fetch { url, init, header_replay, tls, tls_digest, reply } => {
                   if !reply.is_closed() {
-                    let env_cl = env.clone();
+                    let env_cl = Rc::clone(&env);
                     drop(ntex::rt::spawn(async move {
                       let _permit = permit;
                       execute_fetch(env_cl, url, init, header_replay, tls, tls_digest, reply).await;
@@ -332,8 +381,7 @@ impl NtexHttpTransport {
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
     let method_for_err = (signal.is_some() || req_timeout.is_some()).then(|| init.method.clone());
     let url_for_err = req_timeout.map(|_| sanitize_parsed_url(&url));
-    let worker_tx = workers[slot].clone();
-    match worker_tx.try_send(WorkerCmd::Fetch { url, init, header_replay, tls, tls_digest, reply: tx }) {
+    match workers[slot].try_send(WorkerCmd::Fetch { url, init, header_replay, tls, tls_digest, reply: tx }) {
       Ok(()) => {
         if signal.is_none() && req_timeout.is_none() {
           Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err("GET", "", "worker dropped reply"))) })
@@ -348,6 +396,7 @@ impl NtexHttpTransport {
       }
       Err(mpsc::error::TrySendError::Closed(WorkerCmd::Fetch { url, init, .. })) => Box::pin(async move { Err(net_err(&init.method, url.as_str(), "worker unavailable")) }),
       Err(mpsc::error::TrySendError::Full(cmd)) => {
+        let worker_tx = workers[slot].clone();
         let headers_dl = req_timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
         let m_owned = method_for_err.unwrap_or_else(|| match &cmd {
           WorkerCmd::Fetch { init, .. } => init.method.clone(),

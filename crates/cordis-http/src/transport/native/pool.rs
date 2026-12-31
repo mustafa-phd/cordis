@@ -8,12 +8,13 @@ use crate::AsciiStr;
 use crate::proxy::ProxyScheme;
 use crate::security::{DnsCacheConfig, SharedDnsResolver, SsrfDnsCache};
 use crate::settings::{HttpVersionPolicy, TcpKeepaliveConfig};
-use cordis_core::LruCache;
+use cordis_core::{FastBuildHasher, FastMap, LruCache};
 use ntex::client::{Client, ClientConfig};
 use ntex::io::IoConfig;
 use ntex::{SharedCfg, time::Millis, time::Seconds};
 use std::{
-  cell::Cell, cell::RefCell, collections::HashMap, net::IpAddr, net::SocketAddr, rc::Rc, sync::Arc, sync::Mutex, sync::atomic::AtomicU64, sync::atomic::Ordering, time::Duration, time::Instant,
+  cell::Cell, cell::RefCell, hash::BuildHasher, hash::Hash, hash::Hasher, net::IpAddr, net::SocketAddr, ops::Deref, rc::Rc, sync::Arc, sync::Mutex, sync::atomic::AtomicU64, sync::atomic::Ordering,
+  time::Duration, time::Instant,
 };
 
 const AUTHORITY_TARGET_CAP: usize = 4096;
@@ -58,21 +59,60 @@ pub(super) struct PoolTarget<S, A> {
 pub(super) type PoolIsolation = Option<Option<SocketAddr>>;
 #[derive(Debug, Clone)]
 pub(super) struct ClientPoolKey {
+  hash: u64,
   base: PoolKeyBase,
   target: Option<PoolTarget<String, Box<[SocketAddr]>>>,
   isolation: PoolIsolation,
   unix_socket: Option<String>,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct ClientPoolKeyRef<'a> {
+  hash: u64,
   pub(super) base: PoolKeyBase,
   pub(super) target: Option<PoolTarget<AsciiStr<'a>, &'a [SocketAddr]>>,
   pub(super) isolation: PoolIsolation,
   pub(super) unix_socket: Option<&'a str>,
 }
-impl ClientPoolKeyRef<'_> {
+impl PartialEq for ClientPoolKeyRef<'_> {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.hash == other.hash && self.base == other.base && self.target == other.target && self.isolation == other.isolation && self.unix_socket == other.unix_socket
+  }
+}
+impl Eq for ClientPoolKeyRef<'_> {}
+impl Hash for ClientPoolKeyRef<'_> {
+  #[inline]
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    state.write_u64(self.hash);
+  }
+}
+impl<'a> ClientPoolKeyRef<'a> {
+  #[inline]
+  fn compute_hash(&self) -> u64 {
+    let mut h = FastBuildHasher::default().build_hasher();
+    self.base.hash(&mut h);
+    self.target.hash(&mut h);
+    self.isolation.hash(&mut h);
+    self.unix_socket.hash(&mut h);
+    h.finish()
+  }
+  #[inline]
+  pub(super) fn new(base: PoolKeyBase, target: Option<PoolTarget<AsciiStr<'a>, &'a [SocketAddr]>>, isolation: PoolIsolation, unix_socket: Option<&'a str>) -> Self {
+    let mut key = Self { hash: 0, base, target, isolation, unix_socket };
+    key.hash = key.compute_hash();
+    key
+  }
+  #[inline]
+  pub(super) fn with_isolation(mut self, isolation: PoolIsolation) -> Self {
+    if self.isolation != isolation {
+      self.isolation = isolation;
+      self.hash = self.compute_hash();
+    }
+    self
+  }
   fn to_owned(self) -> ClientPoolKey {
     ClientPoolKey {
+      hash: self.hash,
       base: self.base,
       target: self.target.map(|t| PoolTarget {
         is_https: t.is_https,
@@ -90,6 +130,7 @@ impl ClientPoolKeyRef<'_> {
 impl ClientPoolKey {
   fn as_ref(&self) -> ClientPoolKeyRef<'_> {
     ClientPoolKeyRef {
+      hash: self.hash,
       base: self.base,
       target: self.target.as_ref().map(|t| PoolTarget { is_https: t.is_https, scheme: t.scheme, host: AsciiStr(t.host.as_str()), port: t.port, addrs: t.addrs.as_deref(), auth_digest: t.auth_digest }),
       isolation: self.isolation,
@@ -138,7 +179,7 @@ struct AuthoritySlot {
 }
 pub(super) struct AuthorityTargets {
   cap: usize,
-  index: HashMap<SharedAuthorityKey, u32>,
+  index: FastMap<SharedAuthorityKey, u32>,
   slots: Vec<AuthoritySlot>,
   heap: Vec<u32>,
 }
@@ -149,7 +190,7 @@ impl Default for AuthorityTargets {
 }
 impl AuthorityTargets {
   fn with_capacity(cap: usize) -> Self {
-    Self { cap: cap.max(1), index: HashMap::new(), slots: Vec::new(), heap: Vec::new() }
+    Self { cap: cap.max(1), index: FastMap::default(), slots: Vec::new(), heap: Vec::new() }
   }
   #[inline]
   fn swap_heap(&mut self, a: usize, b: usize) {
@@ -260,7 +301,20 @@ impl AuthorityTargets {
   }
 }
 pub(super) type CustomDnsCacheMap = Arc<Mutex<LruCache<usize, (u64, SsrfDnsCache)>>>;
-#[derive(Clone)]
+pub(super) enum ActiveDns<'a> {
+  Default(&'a SsrfDnsCache),
+  Custom(SsrfDnsCache),
+}
+impl Deref for ActiveDns<'_> {
+  type Target = SsrfDnsCache;
+  #[inline]
+  fn deref(&self) -> &SsrfDnsCache {
+    match self {
+      Self::Default(d) => d,
+      Self::Custom(c) => c,
+    }
+  }
+}
 pub(super) struct WorkerEnv {
   pub(super) pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>,
   pub(super) authority_targets: Rc<RefCell<AuthorityTargets>>,
@@ -278,13 +332,13 @@ pub(super) struct WorkerEnv {
   pub(super) trailer_registry: TrailerRegistry,
 }
 impl WorkerEnv {
-  pub(super) fn active_dns(&self, custom: Option<&SharedDnsResolver>) -> (u64, SsrfDnsCache) {
-    let Some(resolver) = custom else { return (0, self.dns.clone()) };
+  pub(super) fn active_dns(&self, custom: Option<&SharedDnsResolver>) -> (u64, ActiveDns<'_>) {
+    let Some(resolver) = custom else { return (0, ActiveDns::Default(&self.dns)) };
     let key = resolver.ptr_id();
     if let Some((id, cache)) = self.local_custom_dns_caches.borrow_mut().get(&key)
       && cache.uses_resolver(resolver.as_arc())
     {
-      return (*id, cache.clone());
+      return (*id, ActiveDns::Custom(cache.clone()));
     }
     let pair = if let Ok(mut guard) = self.custom_dns_caches.lock() {
       if let Some((id, cache)) = guard.get(&key)
@@ -302,7 +356,7 @@ impl WorkerEnv {
       (id, SsrfDnsCache::with_config_and_async_resolver(DnsCacheConfig { ttl: self.pin_ttl, ..DnsCacheConfig::default() }, Arc::clone(resolver.as_arc())))
     };
     self.local_custom_dns_caches.borrow_mut().insert(key, pair.clone());
-    pair
+    (pair.0, ActiveDns::Custom(pair.1))
   }
 }
 fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>) -> Client {

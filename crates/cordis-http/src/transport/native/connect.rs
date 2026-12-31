@@ -4,6 +4,7 @@ use super::pool::TcpSocketOptions;
 use crate::error::HttpErrorCode;
 use crate::security::{SSRF_BLOCKED_PREFIX, is_blocked_ip};
 use crate::settings::{HttpVersionPolicy, TcpKeepaliveConfig};
+use cordis_core::FastMap;
 use futures_util::{StreamExt, future, stream::FuturesUnordered};
 use ntex::client::Client;
 use ntex::connect::{Connect, ConnectError};
@@ -13,7 +14,7 @@ use ntex::tls::rustls::TlsConnector;
 use ntex::{Error as NtexError, SharedCfg, service::Ctx, service::Service, time::timeout};
 #[cfg(feature = "tls")]
 use std::sync::Arc;
-use std::{cell::RefCell, collections::HashMap, future::Future, io, net::IpAddr, net::SocketAddr, pin::Pin, rc::Rc, time::Duration};
+use std::{cell::RefCell, future::Future, io, net::IpAddr, net::SocketAddr, pin::Pin, rc::Rc, time::Duration};
 
 pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 pub fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -104,7 +105,7 @@ where
     }
   }
 }
-pub(super) type PreconnectMap = Rc<RefCell<HashMap<(SocketAddr, TcpSocketOptions), Vec<(u64, Io<Base>)>>>>;
+pub(super) type PreconnectMap = Rc<RefCell<FastMap<(SocketAddr, TcpSocketOptions), Vec<(u64, Io<Base>)>>>>;
 pub(super) struct PreconnectGuard(pub(super) PreconnectMap, pub(super) (SocketAddr, TcpSocketOptions), pub(super) u64);
 impl Drop for PreconnectGuard {
   fn drop(&mut self) {

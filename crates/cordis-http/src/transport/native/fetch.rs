@@ -49,7 +49,7 @@ async fn run_with_timeout_and_abort<F: Future<Output = T>, T>(fut: F, to_spec: O
 }
 
 pub(super) async fn execute_fetch(
-  env: WorkerEnv, url: Url, mut init: FetchInit, mut header_replay: Option<HeaderReplay>, tls: TlsArg, tls_digest: Option<[u8; 32]>, mut reply: oneshot::Sender<Result<HttpResponse, HttpError>>,
+  env: Rc<WorkerEnv>, url: Url, mut init: FetchInit, mut header_replay: Option<HeaderReplay>, tls: TlsArg, tls_digest: Option<[u8; 32]>, mut reply: oneshot::Sender<Result<HttpResponse, HttpError>>,
 ) {
   let head_fut = async {
     crate::client::check_abort(init.signal.as_ref())?;
@@ -172,7 +172,7 @@ pub(super) async fn execute_fetch(
     };
     let key_target =
       init.proxy.as_ref().map(|p| PoolTarget { is_https, scheme: p.scheme, host: AsciiStr(p.host.as_str()), port: p.port, addrs: resolved_proxy_addrs.as_deref(), auth_digest: p.auth_digest() });
-    let shared_pool_key = ClientPoolKeyRef { base, target: key_target, isolation: None, unix_socket: init.unix_socket.as_deref() };
+    let shared_pool_key = ClientPoolKeyRef::new(base, key_target, None, init.unix_socket.as_deref());
     let proxy_auth =
       init.proxy.as_ref().filter(|p| !is_https && !p.is_socks() && !init.headers.as_ntex().contains_key(&PROXY_AUTHORIZATION)).and_then(|p| p.authorization.as_deref().map(String::as_str));
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
@@ -316,7 +316,7 @@ pub(super) async fn execute_fetch(
       let (attempt_to, addr, is_last) = (remaining_to()?, resolved_pinned.as_ref().map(|v| v[idx]), idx + 1 == addr_count);
       winning_addr = addr;
       let isolation = if no_ka { None } else { env.authority_targets.borrow_mut().resolve(auth_key, addr, ka_lifetime) };
-      let pool_key = ClientPoolKeyRef { isolation, ..shared_pool_key };
+      let pool_key = shared_pool_key.with_isolation(isolation);
       let client = match &pending_req_trailers {
         Some(slot) => build_dedicated_client(&env, &init, pool_key, &tls, Rc::clone(slot)),
         None => get_or_build_client(&env, &init, pool_key, &tls),

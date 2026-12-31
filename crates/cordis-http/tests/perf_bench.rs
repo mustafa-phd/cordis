@@ -956,3 +956,145 @@ fn perf_bench_chunked_and_custom_dns() {
   let total_reqs = (threads * per_thread) as f64;
   println!("  custom_dns_4workers_8t_multi_host        {:>7.2} us/op  {:>8.1} req/s aggregate", (el.as_secs_f64() * 1e6) / total_reqs, total_reqs / el.as_secs_f64());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "release performance benchmark harness"]
+fn perf_bench_native_dispatch() {
+  use cordis_http::{NtexHttpTransport, NtexTransportConfig};
+  use std::sync::Barrier;
+  use std::thread;
+  use std::time::Instant;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
+  println!("=== cordis-http Native Transport Dispatch Benchmarks (Keep-Alive & Multi-Worker Routing) ===");
+  let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+  let fixed_ok: Arc<Vec<u8>> = Arc::new(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec());
+
+  let ports: Vec<u16> = rt.block_on(async {
+    let mut out = Vec::with_capacity(4);
+    for _ in 0..4 {
+      let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let port = l.local_addr().unwrap().port();
+      let resp = Arc::clone(&fixed_ok);
+      tokio::spawn(async move {
+        while let Ok((mut sock, _)) = l.accept().await {
+          let _ = sock.set_nodelay(true);
+          let resp = Arc::clone(&resp);
+          tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = sock.read(&mut buf).await {
+              if n == 0 || sock.write_all(&resp).await.is_err() {
+                break;
+              }
+            }
+          });
+        }
+      });
+      out.push(port);
+    }
+    out
+  });
+
+  // 1. Single-worker default-DNS keep-alive hits (sequential)
+  let ctx1 = Context::new();
+  let t1 = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).tcp_nodelay(true)).unwrap());
+  let http1 = Http::register_with_transport(&ctx1, HttpConfig::new().capture_trailers(false), t1).unwrap();
+  let url1 = format!("http://127.0.0.1:{}/ok", ports[0]);
+  rt.block_on(async {
+    for _ in 0..50 {
+      assert_eq!(http1.get(&url1).send().await.unwrap().bytes().await.unwrap().as_ref(), b"ok");
+    }
+  });
+  let iters_seq = 5_000usize;
+  let mut samples = Vec::with_capacity(iters_seq);
+  let t_all = Instant::now();
+  for _ in 0..iters_seq {
+    let t0 = Instant::now();
+    let b = rt.block_on(async { http1.get(&url1).send().await.unwrap().bytes().await.unwrap() });
+    samples.push(t0.elapsed().as_nanos() as u64);
+    black_box(b);
+  }
+  let el1 = t_all.elapsed();
+  samples.sort_unstable();
+  println!(
+    "  keepalive_1w_default_dns                 p50={:>6.1}us  p99={:>6.1}us  {:>8.1} req/s",
+    samples[iters_seq / 2] as f64 / 1e3,
+    samples[(iters_seq * 99) / 100] as f64 / 1e3,
+    (iters_seq as f64) / el1.as_secs_f64()
+  );
+
+  // 2. Default multi-worker (workers=2) routing & keep-alive hits across 4 ports, 4 caller threads
+  let ctx2 = Context::new();
+  let t2 = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(2).tcp_nodelay(true)).unwrap());
+  let http2 = Http::register_with_transport(&ctx2, HttpConfig::new().capture_trailers(false), t2).unwrap();
+  let urls: Vec<String> = ports.iter().map(|p| format!("http://127.0.0.1:{p}/ok")).collect();
+  rt.block_on(async {
+    for u in &urls {
+      for _ in 0..10 {
+        assert_eq!(http2.get(u).send().await.unwrap().bytes().await.unwrap().as_ref(), b"ok");
+      }
+    }
+  });
+  let threads = 4usize;
+  let per_thread = 2_000usize;
+  let barrier = Arc::new(Barrier::new(threads));
+  let t_start = Instant::now();
+  thread::scope(|s| {
+    for _ in 0..threads {
+      let b = Arc::clone(&barrier);
+      let client = http2.clone();
+      let urls = urls.clone();
+      s.spawn(move || {
+        let local_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        b.wait();
+        local_rt.block_on(async {
+          for i in 0..per_thread {
+            let body = client.get(&urls[i & 3]).send().await.unwrap().bytes().await.unwrap();
+            black_box(body);
+          }
+        });
+      });
+    }
+  });
+  let el2 = t_start.elapsed();
+  let total2 = (threads * per_thread) as f64;
+  println!("  keepalive_2w_4t_multi_port_routing       {:>7.2} us/op  {:>8.1} req/s aggregate", (el2.as_secs_f64() * 1e6) / total2, total2 / el2.as_secs_f64());
+
+  // 3. High-concurrency multi-worker (workers=4) routing & keep-alive hits, 8 caller threads
+  let ctx4 = Context::new();
+  let t4 = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(4).tcp_nodelay(true)).unwrap());
+  let http4 = Http::register_with_transport(&ctx4, HttpConfig::new().capture_trailers(false), t4).unwrap();
+  rt.block_on(async {
+    for u in &urls {
+      for _ in 0..10 {
+        assert_eq!(http4.get(u).send().await.unwrap().bytes().await.unwrap().as_ref(), b"ok");
+      }
+    }
+  });
+  let threads4 = 8usize;
+  let per_thread4 = 2_000usize;
+  let barrier4 = Arc::new(Barrier::new(threads4));
+  let t_start4 = Instant::now();
+  thread::scope(|s| {
+    for _ in 0..threads4 {
+      let b = Arc::clone(&barrier4);
+      let client = http4.clone();
+      let urls = urls.clone();
+      s.spawn(move || {
+        let local_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        b.wait();
+        local_rt.block_on(async {
+          for i in 0..per_thread4 {
+            let body = client.get(&urls[i & 3]).send().await.unwrap().bytes().await.unwrap();
+            black_box(body);
+          }
+        });
+      });
+    }
+  });
+  let el4 = t_start4.elapsed();
+  let total4 = (threads4 * per_thread4) as f64;
+  println!("  keepalive_4w_8t_multi_port_routing       {:>7.2} us/op  {:>8.1} req/s aggregate", (el4.as_secs_f64() * 1e6) / total4, total4 / el4.as_secs_f64());
+}
