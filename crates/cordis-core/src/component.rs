@@ -139,6 +139,10 @@ impl Component {
   fn mk(executor: ComponentExecutor) -> Self {
     Self { id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed), name: None, inject: Inject::empty(), provide: Vec::new(), executor }
   }
+  #[inline]
+  fn bump_id(&mut self) {
+    self.id = NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed);
+  }
   pub fn from_executor(executor: ExecutorFn) -> Self {
     Self::mk(ComponentExecutor::Async(executor))
   }
@@ -171,18 +175,22 @@ impl Component {
     &self.provide
   }
   pub fn with_static_name(mut self, name: &'static str) -> Self {
+    self.bump_id();
     self.name = Some(EffectLabel::Borrowed(name));
     self
   }
   pub fn with_name(mut self, name: impl AsRef<str>) -> Self {
+    self.bump_id();
     self.name = Some(EffectLabel::Shared(Arc::from(name.as_ref())));
     self
   }
   pub fn with_inject(mut self, inject: impl Into<Inject>) -> Self {
+    self.bump_id();
     self.inject = inject.into();
     self
   }
   pub fn with_provide<I: IntoIterator<Item = S>, S: Into<String>>(mut self, provide: I) -> Self {
+    self.bump_id();
     self.provide.clear();
     for item in provide {
       let s = item.into();
@@ -193,6 +201,7 @@ impl Component {
     self
   }
   pub fn provide_service<S: Service>(mut self) -> Self {
+    self.bump_id();
     if !self.provide.iter().any(|p| p == S::NAME) {
       self.provide.push(S::NAME.to_owned());
     }
@@ -205,13 +214,13 @@ impl Component {
 
 macro_rules! impl_inject_forwarders {
   ($($fn_name:ident => $target:ident;)+) => {
-    $(pub fn $fn_name<S: Service>(mut self) -> Self { self.inject = self.inject.$target::<S>(); self })+
+    $(pub fn $fn_name<S: Service>(mut self) -> Self { self.bump_id(); self.inject = self.inject.$target::<S>(); self })+
   };
   (meta: $($fn_name:ident => $target:ident;)+) => {
-    $(pub fn $fn_name<S: Service>(mut self, metadata: S::Metadata) -> Self { self.inject = self.inject.$target::<S>(metadata); self })+
+    $(pub fn $fn_name<S: Service>(mut self, metadata: S::Metadata) -> Self { self.bump_id(); self.inject = self.inject.$target::<S>(metadata); self })+
   };
   (name: $($fn_name:ident => $target:ident;)+) => {
-    $(pub fn $fn_name(mut self, name: impl AsRef<str>) -> Self { self.inject = self.inject.$target(name); self })+
+    $(pub fn $fn_name(mut self, name: impl AsRef<str>) -> Self { self.bump_id(); self.inject = self.inject.$target(name); self })+
   };
 }
 use impl_inject_forwarders;

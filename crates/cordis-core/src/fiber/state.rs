@@ -174,6 +174,7 @@ pub(super) struct FiberCold {
 pub(super) struct FiberData {
   pub(super) state: FiberState,
   pub(super) generation: u64,
+  pub(super) epoch: u64,
   pub(super) requested: u64,
   pub(super) observed: u64,
   pub(super) disposed: bool,

@@ -350,20 +350,31 @@ impl Fiber {
       self.spawn_drive();
     }
   }
+  #[inline]
+  pub(super) fn is_superseded_locked(d: &FiberData, run_epoch: u64) -> bool {
+    d.epoch != run_epoch || d.needs_restart
+  }
+  #[inline]
+  pub(super) fn is_aborted_cancellation_locked(d: &FiberData, run_epoch: u64, err: &CoreError) -> bool {
+    matches!(err, CoreError::Aborted) && (d.disposed || Self::is_superseded_locked(d, run_epoch) || d.cold.as_deref().and_then(|c| c.signal.as_ref()).is_some_and(AbortSignal::is_aborted))
+  }
   pub fn restart(&self) -> Result<(), CoreError> {
     self.ensure_derived_root_attached()?;
-    let mut disp = false;
+    let (mut disp, mut signal) = (false, None);
     self.poke_and_notify(|d| {
       disp = d.disposed;
       if disp {
         return false;
       }
+      d.epoch += 1;
       if let Some(c) = d.cold.as_deref_mut() {
         c.failure = None;
+        signal = c.signal.take();
       }
       (d.needs_restart, d.needs_reeval) = (true, true);
       true
     });
+    signal.into_iter().for_each(|s| s.trigger(None));
     if disp { Err(CoreError::Disposed) } else { Ok(()) }
   }
   pub fn signal(&self) -> AbortSignal {
@@ -372,13 +383,13 @@ impl Fiber {
     }
     let existing = {
       let d = read(&self.inner.data);
-      if !d.is_running() { Some(AbortSignal::new(true)) } else { d.cold.as_deref().and_then(|c| c.signal.clone()) }
+      if !d.is_running() || d.needs_restart { Some(AbortSignal::new(true)) } else { d.cold.as_deref().and_then(|c| c.signal.clone()) }
     };
     if let Some(sig) = existing {
       return sig;
     }
     let mut d = write(&self.inner.data);
-    if !d.is_running() { AbortSignal::new(true) } else { d.cold_mut().signal.get_or_insert_with(|| AbortSignal::new(false)).clone() }
+    if !d.is_running() || d.needs_restart { AbortSignal::new(true) } else { d.cold_mut().signal.get_or_insert_with(|| AbortSignal::new(false)).clone() }
   }
   #[inline]
   fn finish_disposed_cleanup(&self, cleanup: DisposedCleanup) {
@@ -443,11 +454,21 @@ impl Fiber {
       fut.await
     }))
   }
-  pub(super) fn record_failure(&self, err: CoreError) {
+  pub(super) fn record_failure(&self, err: CoreError, run_epoch: Option<u64>) {
     let err = err.with_fiber(&self.name());
     let mut d = write(&self.inner.data);
     if d.disposed {
       return;
+    }
+    if let Some(epoch) = run_epoch {
+      if Self::is_aborted_cancellation_locked(&d, epoch, &err) {
+        return;
+      }
+      if Self::is_superseded_locked(&d, epoch) {
+        drop(d);
+        self.ctx().report_error(err);
+        return;
+      }
     }
     if std::mem::take(&mut d.contender_retry) && matches!(err, CoreError::AlreadyRegistered { .. }) {
       if let Some(c) = d.cold.as_deref_mut() {
@@ -693,7 +714,7 @@ impl Fiber {
       if !self.can_dispose_sync_locked(&d, (!prechecked).then_some(0)) {
         return false;
       }
-      (d.disposed, d.needs_restart, d.needs_reeval, d.requested) = (true, false, false, d.requested + 1);
+      (d.disposed, d.needs_restart, d.needs_reeval, d.requested, d.epoch) = (true, false, false, d.requested + 1, d.epoch + 1);
       let parent_disp = detach_parent.then(|| d.parent_disposer.take()).flatten();
       let (signal, tasks_cancel) = match d.cold.as_deref_mut() {
         Some(c) => (c.signal.take(), c.tasks_cancel.take()),
