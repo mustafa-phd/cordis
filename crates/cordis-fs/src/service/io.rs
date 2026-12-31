@@ -285,6 +285,7 @@ impl Fs {
         .insert_unique(&key, Arc::new(MountInner { id, prefix: Box::from(key.as_str()), provider }))
         .map_err(|e| FsError::new(FsErrorCode::AlreadyExists, None, format!("mount {key} overlaps {}", e.map_or(key.as_str(), |o| &o.prefix))))?;
       st.next_mount_id += 1;
+      self.inner.mount_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
     self.reroute_watchers();
     Ok(MountGuard { fs: Some(self.clone()), prefix: key })

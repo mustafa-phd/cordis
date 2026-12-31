@@ -31,7 +31,10 @@ use std::{
   collections::HashMap,
   future::Future,
   path::Path,
-  sync::{Arc, RwLock, Weak},
+  sync::{
+    Arc, RwLock, Weak,
+    atomic::{AtomicU64, Ordering},
+  },
 };
 use url::Url;
 
@@ -146,7 +149,11 @@ impl MountGuard {
 impl Drop for MountGuard {
   fn drop(&mut self) {
     if let Some(fs) = self.fs.take() {
-      write(&fs.inner.state).mounts.remove(&self.prefix);
+      {
+        let mut st = write(&fs.inner.state);
+        st.mounts.remove(&self.prefix);
+        fs.inner.mount_generation.fetch_add(1, Ordering::Release);
+      }
       fs.reroute_watchers();
     }
   }
@@ -213,7 +220,11 @@ struct FsState {
   mounts: UrlPrefixTrie<Mount>,
   watchers: HashMap<u64, WatchEntry>,
 }
+static NEXT_FS_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 struct FsInner {
+  instance_id: u64,
+  mount_generation: AtomicU64,
   base_url: Option<Url>,
   state: RwLock<FsState>,
 }
@@ -346,7 +357,12 @@ async fn check_ver(prov: &dyn FsProvider, pref: &str, dest: &Url, exp: Option<&s
 impl Fs {
   fn from_base(base_url: Option<Url>) -> Self {
     let st = FsState { next_mount_id: 1, next_watcher_id: 1, max_watchers: None, mounts: UrlPrefixTrie::default(), watchers: HashMap::new() };
-    Self { inner: Arc::new(FsInner { base_url, state: RwLock::new(st) }), base_url: None, policy: None }
+    let instance_id = NEXT_FS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+    Self { inner: Arc::new(FsInner { instance_id, mount_generation: AtomicU64::new(0), base_url, state: RwLock::new(st) }), base_url: None, policy: None }
+  }
+  #[inline]
+  pub fn cache_identity(&self) -> (u64, u64) {
+    (self.inner.instance_id, self.inner.mount_generation.load(Ordering::Acquire))
   }
   pub fn new() -> Self {
     Self::from_base(None)
