@@ -113,9 +113,11 @@ struct Shard<K> {
   head_exp: Option<Instant>,
 }
 const _: () = {
-  assert!(align_of::<CachePadded<Mutex<Shard<()>>>>() == 64);
-  assert!(size_of::<CachePadded<Mutex<Shard<()>>>>() >= 64);
-  assert!(size_of::<CachePadded<Mutex<Shard<()>>>>().is_multiple_of(64));
+  let line = align_of::<CachePadded<()>>();
+  assert!(line >= 64);
+  assert!(align_of::<CachePadded<Mutex<Shard<()>>>>() == line);
+  assert!(size_of::<CachePadded<Mutex<Shard<()>>>>() >= line);
+  assert!(size_of::<CachePadded<Mutex<Shard<()>>>>().is_multiple_of(line));
 };
 impl<K: Eq + Hash> Shard<K> {
   #[inline]

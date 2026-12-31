@@ -142,16 +142,18 @@ pub(super) struct ServerState {
 }
 
 const _: () = {
-  assert!(align_of::<CachePadded<AtomicUsize>>() == 64);
-  assert!(align_of::<CachePadded<AtomicU64>>() == 64);
-  assert!(size_of::<CachePadded<AtomicUsize>>() == 64);
-  assert!(size_of::<CachePadded<AtomicU64>>() == 64);
-  let active_line = std::mem::offset_of!(ServerState, active) / 64;
-  let req_line = std::mem::offset_of!(ServerState, req_id) / 64;
-  let flags_start = std::mem::offset_of!(ServerState, flags) / 64;
-  let flags_end = (std::mem::offset_of!(ServerState, flags) + size_of::<ServerFlags>() - 1) / 64;
-  let ids_start = std::mem::offset_of!(ServerState, ids) / 64;
-  let ids_end = (std::mem::offset_of!(ServerState, ids) + size_of::<ServerIds>() - 1) / 64;
+  let line = align_of::<CachePadded<()>>();
+  assert!(line >= 64);
+  assert!(align_of::<CachePadded<AtomicUsize>>() == line);
+  assert!(align_of::<CachePadded<AtomicU64>>() == line);
+  assert!(size_of::<CachePadded<AtomicUsize>>() == line);
+  assert!(size_of::<CachePadded<AtomicU64>>() == line);
+  let active_line = std::mem::offset_of!(ServerState, active) / line;
+  let req_line = std::mem::offset_of!(ServerState, req_id) / line;
+  let flags_start = std::mem::offset_of!(ServerState, flags) / line;
+  let flags_end = (std::mem::offset_of!(ServerState, flags) + size_of::<ServerFlags>() - 1) / line;
+  let ids_start = std::mem::offset_of!(ServerState, ids) / line;
+  let ids_end = (std::mem::offset_of!(ServerState, ids) + size_of::<ServerIds>() - 1) / line;
   assert!(active_line != req_line);
   assert!(active_line != flags_start && active_line != flags_end);
   assert!(active_line != ids_start && active_line != ids_end);

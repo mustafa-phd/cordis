@@ -2560,6 +2560,9 @@ async fn template_hmr_rescan_preserves_cache_on_root_failure_and_reloads_healthy
 
   assert!(hmr.rescan_all_template_caches().await.is_empty());
   assert_eq!(tpl_html(&svc, "home.cordis"), "<p>home</p>");
+  // Stop any live OS watcher spawned by bind_template_registry before deleting the root so
+  // OnRemoveOnly eviction callbacks cannot race with rescan_all_template_caches().
+  hmr.active_watchers().into_iter().for_each(|w| w.dispose());
 
   // Missing root (canonicalize -> NotFound): cache must remain intact.
   std::fs::remove_dir_all(&tpl_root).unwrap();
@@ -2592,6 +2595,11 @@ async fn template_hmr_rescan_preserves_cache_on_root_failure_and_reloads_healthy
   assert_eq!(tpl_html(&multi_svc, "a.cordis"), "<p>a-v1</p>");
   assert_eq!(tpl_html(&multi_svc, "b.cordis"), "<p>b-v1</p>");
 
+  // Synchronously dispose the live OS watchers before removing root_a so watch_a's OnRemoveOnly
+  // eviction cannot race with rescan_all_template_caches() while keeping both roots registered.
+  watch_a.dispose();
+  watch_b.dispose();
+
   // Remove root_a while updating b.cordis and adding c.cordis in healthy root_b.
   std::fs::remove_dir_all(&root_a).unwrap();
   wr(&b_file, "<p>b-v2</p>");
@@ -2600,8 +2608,6 @@ async fn template_hmr_rescan_preserves_cache_on_root_failure_and_reloads_healthy
   assert_eq!(tpl_html(&multi_svc, "a.cordis"), "<p>a-v1</p>", "template from failed root must remain cached");
   assert_eq!(tpl_html(&multi_svc, "b.cordis"), "<p>b-v2</p>", "template from healthy root must reload");
   assert_eq!(tpl_html(&multi_svc, "c.cordis"), "<p>c-v1</p>", "new template from healthy root must load");
-  watch_a.dispose();
-  watch_b.dispose();
   multi_hmr.dispose();
 }
 
@@ -3478,3 +3484,124 @@ async fn hmr_concurrent_template_task_drain_and_dispose_while_draining() {
   let drained = tokio::time::timeout(Duration::from_secs(5), drain_fut).await.expect("drain must not hang after dispose").expect("drain task must not panic");
   assert!(drained.iter().all(|w| w.is_closed()) || drained.is_empty());
 }
+
+#[cfg(feature = "hmr")]
+crate::common::mt_test!(hmr_reload_resolves_sidecar_first_and_bounds_wasm_read_to_effective_limit, async {
+  let dir = TestProject::new("hmr-sidecar-first-limit");
+  let wasm_path = dir.path().join("bounded.wasm");
+  let wasm_v1 = v_bytes("v1", 1, b"e1");
+  wr(&wasm_path, &wasm_v1);
+
+  // Configure a strict max_wasm_module_bytes limit well below MAX_WASM_FILE_BYTES (64 MiB).
+  let strict_limit = wasm_v1.len();
+  let loader = WasmPluginLoader::new(WasmResourceLimits { max_wasm_module_bytes: strict_limit, ..Default::default() })
+    .unwrap()
+    .with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned)
+    .with_module_root(dir.path());
+  let initial_man = WasmPluginManifest::new("bounded");
+  let comp = load_comp(&loader, &wasm_path, &initial_man, None).await;
+  let hmr = WasmHmr::new(Context::new(), loader.clone(), HmrConfig::default());
+  hmr.register(&wasm_path, comp, initial_man, None).unwrap();
+
+  // 1. Corrupt sidecar manifest must be rejected BEFORE opening/reading an oversized .wasm file.
+  let sidecar_path = dir.path().join("bounded.wasm.postcard");
+  wr(&sidecar_path, b"not-valid-postcard");
+  let f = std::fs::File::create(&wasm_path).unwrap();
+  f.set_len(128 * 1024 * 1024).unwrap();
+  drop(f);
+  let bad_sidecar_ev = hmr.reload_path(&wasm_path).await;
+  assert!(
+    matches!(
+      bad_sidecar_ev,
+      ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, ref message, .. }, .. }
+        if message.contains("sidecar") || message.contains("postcard")
+    ),
+    "expected sidecar decode error before wasm read, got: {bad_sidecar_ev:?}"
+  );
+
+  // 2. With a valid sidecar, oversized sparse .wasm files (both < 64 MiB and > 64 MiB) must be
+  // rejected against the strict effective limit without buffering beyond strict_limit.
+  let valid_man = WasmPluginManifest::new("bounded");
+  wr(&sidecar_path, cordis_package_wasm::encode_postcard(&valid_man).unwrap());
+  for oversized_bytes in [16 * 1024 * 1024u64, 128 * 1024 * 1024u64] {
+    let f = std::fs::File::create(&wasm_path).unwrap();
+    f.set_len(oversized_bytes).unwrap();
+    drop(f);
+    let ev = hmr.reload_path(&wasm_path).await;
+    assert!(
+      matches!(
+        ev,
+        ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, ref message, .. }, .. }
+          if (message.contains("exceeds maximum") || message.contains("too large")) && message.contains(&strict_limit.to_string())
+      ),
+      "expected FileTooLarge against strict effective limit {strict_limit} for {oversized_bytes}-byte sparse wasm, got: {ev:?}"
+    );
+  }
+  hmr.dispose();
+});
+
+#[cfg(feature = "hmr")]
+crate::common::mt_test!(merge_component_inject_preserves_optional_deps_and_metadata_across_declarative_load_and_hmr_reload, async {
+  use cordis_core::{Component, EffectOutput, Inject};
+  use cordis_fs::{Fs, FsIntercept, FsProvider, LocalFs};
+  use std::sync::Mutex;
+
+  // 1. Declarative loading via Include::start: component's optional dependency must NOT be promoted
+  // to required, and its Fs metadata must survive merging with declarative `inject`.
+  let ws = TestProject::new("merge-inject-decl");
+  let allowed_dir = ws.create_dir("allowed");
+  ws.write_file("allowed/ok.txt", "ok");
+  ws.write_file("cordis.yml", "- id: probe\n  name: meta-probe\n  inject:\n    - decl:req\n");
+
+  let observed = Arc::new(Mutex::new(None::<(bool, bool)>));
+  let obs_clone = Arc::clone(&observed);
+  let base_url = Url::from_directory_path(&allowed_dir).unwrap();
+  let comp_inject = Inject::empty().optional_name("opt:absent").require_meta::<Fs>(FsIntercept::unrestricted().with_base_url(base_url.clone()));
+  let probe_comp = Component::with_config::<ConfigValue, _>(move |c, _| {
+    let opt_present = c.get_named::<u32>("opt:absent").is_some();
+    let fs_scoped = c.get_service::<Fs>().is_some_and(|sfs| sfs.resolve_intercept().base_url() == Some(&base_url));
+    *obs_clone.lock().unwrap() = Some((opt_present, fs_scoped));
+    Ok(EffectOutput::None)
+  })
+  .with_inject(comp_inject);
+
+  let comps = ComponentMap::new();
+  comps.register("meta-probe", probe_comp);
+  let ctx = Context::new();
+  let host_fs = Arc::new(Fs::new());
+  let _hm = host_fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+  let (_pfs, _preq) = (ctx.provide(Arc::clone(&host_fs)).unwrap(), ctx.provide_named("decl:req", Arc::new(1u32)).unwrap());
+  let (cfg_fs, _m) = ws.local_fs();
+  let inc = Include::start(ctx.clone(), cfg_fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps).await.unwrap();
+  inc.settle().await.unwrap();
+  assert_eq!(*observed.lock().unwrap(), Some((false, true)), "optional dep must stay optional and Fs metadata must be preserved across declarative load");
+  inc.dispose().await.unwrap();
+  ctx.fiber().dispose().await.unwrap();
+
+  // 2. HMR reload: optional dependencies on the registered component and reload_context.decl_inject
+  // must remain optional after reload, and fiber must settle Active even when optional services are absent.
+  let hmr_dir = TestProject::new("merge-inject-hmr");
+  let wasm_path = hmr_dir.path().join("opt_plugin.wasm");
+  let (wasm_v1, wasm_v2) = (v_bytes("v1", 1, b"e1"), v_bytes("v2", 2, b"e2"));
+  wr(&wasm_path, &wasm_v1);
+  let loader = test_loader();
+  let man = WasmPluginManifest::new("opt_plugin");
+  let obs = WasmPluginObserver::new();
+  let base_comp = load_comp(&loader, &wasm_path, &man, Some(obs.clone())).await;
+  let comp_with_opt = base_comp.with_inject(Inject::empty().optional_name("opt:hmr-absent").with_named_meta("meta:hmr", "preserved".to_owned()));
+
+  let hmr_ctx = Context::new();
+  let _pmeta = hmr_ctx.provide_named("meta:hmr", Arc::new(7u32)).unwrap();
+  let hmr = WasmHmr::new(hmr_ctx.clone(), loader.clone(), HmrConfig::default());
+  hmr.register(&wasm_path, comp_with_opt.clone(), man, Some(obs)).unwrap();
+  mount_comp(&hmr_ctx, comp_with_opt).await;
+
+  wr(&wasm_path, &wasm_v2);
+  let ev = hmr.reload_path(&wasm_path).await;
+  assert!(matches!(ev, ReloadEvent::Reloaded { replaced_fibers: 1, .. }), "HMR reload must keep optional deps optional and settle active, got: {ev:?}");
+  let reloaded = hmr.get_component(&wasm_path).unwrap();
+  assert!(reloaded.inject_deps().iter().any(|(k, req)| k == "opt:hmr-absent" && !req), "opt:hmr-absent must remain optional after HMR reload");
+  assert!(reloaded.inject_deps().iter().any(|(k, req)| k == "meta:hmr" && req), "meta:hmr must remain required after HMR reload");
+  hmr.dispose();
+  hmr_ctx.fiber().dispose().await.unwrap();
+});

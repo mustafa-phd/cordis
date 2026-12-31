@@ -17,7 +17,6 @@ use cordis_spec::value::ConfigValue;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -26,12 +25,6 @@ use tokio::{io::AsyncReadExt, sync::Semaphore};
 pub(crate) type BuildResult<T> = Result<T, BuildError>;
 pub(crate) type SignKeyCache = HashMap<PathBuf, Arc<MlDsa65SecretKey>>;
 pub const DEFAULT_BUILD_CMD_TIMEOUT: Duration = Duration::from_secs(600);
-fn read_stream_bounded_sync<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
-  let mut out = Vec::new();
-  std::io::copy(&mut reader.by_ref().take(max_bytes as u64), &mut out)?;
-  std::io::copy(&mut reader, &mut std::io::sink())?;
-  Ok(out)
-}
 async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
   let mut out = Vec::new();
   tokio::io::copy(&mut (&mut reader).take(max_bytes as u64), &mut out).await?;
@@ -208,62 +201,33 @@ fn cmd_timeout_err(prog: &str, timeout: Duration) -> BuildError {
 fn take_pipe<T>(pipe: Option<T>, prog: &str, name: &str) -> BuildResult<T> {
   pipe.ok_or_else(|| cmd_err("spawn", prog, format!("missing {name} pipe")))
 }
-struct ChildReapGuard(Option<std::process::Child>);
-impl ChildReapGuard {
-  fn as_mut(&mut self) -> Option<&mut std::process::Child> {
-    self.0.as_mut()
-  }
-  fn disarm(&mut self) {
-    self.0 = None;
-  }
+struct CommandRestoreGuard<'a> {
+  target: &'a mut std::process::Command,
+  tokio_cmd: Option<tokio::process::Command>,
 }
-impl Drop for ChildReapGuard {
+impl Drop for CommandRestoreGuard<'_> {
   fn drop(&mut self) {
-    if let Some(mut c) = self.0.take() {
-      let _ = (c.kill(), c.wait());
+    if let Some(tc) = self.tokio_cmd.take() {
+      *self.target = tc.into_std();
     }
   }
 }
 #[doc(hidden)]
 pub fn run_command_bounded_sync(cmd: &mut std::process::Command, prog: &str, timeout: Duration, max_output_bytes: usize) -> BuildResult<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-  cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-  let mut guard = ChildReapGuard(Some(cmd.spawn().map_err(|e| cmd_err("spawn", prog, e))?));
-  let child = guard.as_mut().ok_or_else(|| cmd_err("spawn", prog, "missing child handle"))?;
-  let (stdout, stderr) = (take_pipe(child.stdout.take(), prog, "stdout")?, take_pipe(child.stderr.take(), prog, "stderr")?);
-  let out_t = std::thread::spawn(move || read_stream_bounded_sync(stdout, max_output_bytes));
-  let err_t = std::thread::spawn(move || read_stream_bounded_sync(stderr, max_output_bytes));
-  let deadline = Instant::now().checked_add(timeout);
-  let status = loop {
-    let try_res = guard.as_mut().ok_or_else(|| cmd_err("run", prog, "missing child handle"))?.try_wait();
-    match try_res {
-      Ok(Some(st)) => {
-        guard.disarm();
-        break st;
-      }
-      Ok(None) => {
-        let sleep_for = match deadline {
-          Some(dl) => {
-            let now = Instant::now();
-            if now >= dl {
-              drop(guard);
-              let _ = (out_t.join(), err_t.join());
-              return Err(cmd_timeout_err(prog, timeout));
-            }
-            Duration::from_millis(5).min(dl.saturating_duration_since(now))
-          }
-          None => Duration::from_millis(5),
-        };
-        std::thread::sleep(sleep_for);
-      }
-      Err(e) => {
-        drop(guard);
-        let _ = (out_t.join(), err_t.join());
-        return Err(cmd_err("run", prog, e));
-      }
-    }
+  let owned = std::mem::replace(cmd, std::process::Command::new(""));
+  let mut guard = CommandRestoreGuard { target: cmd, tokio_cmd: Some(tokio::process::Command::from(owned)) };
+  let tokio_cmd = guard.tokio_cmd.as_mut().ok_or_else(|| cmd_err("spawn", prog, "missing command handle"))?;
+  let run_fresh_rt = |cmd: &mut tokio::process::Command| -> BuildResult<_> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| cmd_err("spawn", prog, e))?;
+    rt.block_on(run_command_bounded(cmd, prog, timeout, max_output_bytes))
   };
-  let join_pipe = |h: std::thread::JoinHandle<std::io::Result<Vec<u8>>>, lbl: &str| h.join().map_err(|_| cmd_err("run", prog, format!("{lbl} reader panicked")))?.map_err(|e| cmd_err("run", prog, e));
-  Ok((status, join_pipe(out_t, "stdout")?, join_pipe(err_t, "stderr")?))
+  match tokio::runtime::Handle::try_current() {
+    Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+      tokio::task::block_in_place(|| handle.block_on(run_command_bounded(tokio_cmd, prog, timeout, max_output_bytes)))
+    }
+    Ok(_) => std::thread::scope(|s| s.spawn(|| run_fresh_rt(tokio_cmd)).join().map_err(|_| cmd_err("run", prog, "command runner thread panicked"))?),
+    Err(_) => run_fresh_rt(tokio_cmd),
+  }
 }
 pub async fn run_command_bounded(cmd: &mut tokio::process::Command, prog: &str, timeout: Duration, max_output_bytes: usize) -> BuildResult<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
   cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);

@@ -392,7 +392,12 @@ impl Group {
 type GlobalRealmMap = Arc<Mutex<HashMap<(String, String), RealmId>>>;
 #[doc(hidden)]
 pub fn merge_component_inject(comp: &Inject, decl: Inject) -> Inject {
-  if decl.names().is_empty() { comp.clone() } else { comp.names().into_iter().fold(decl, |m, n| if m.contains(&n) { m } else { m.with_name(n) }) }
+  if decl.is_empty() {
+    comp.clone()
+  } else {
+    let extra = comp.filter_keys(|k| !decl.contains(k));
+    decl.merge(&extra)
+  }
 }
 impl Default for IncludeConfig {
   fn default() -> Self {
