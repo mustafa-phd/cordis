@@ -97,12 +97,12 @@ pub struct CompiledWasmPlugin {
   pub(in crate::runtime) name: String,
   pub(in crate::runtime) digest: Blake3Hash,
   pub(in crate::runtime) signer_key_id: Option<Blake3Hash>,
+  pub(in crate::runtime) provenance_signer_key_id: Option<Blake3Hash>,
+  pub(in crate::runtime) verified_provenance_policy: Option<Arc<crate::signature::SlsaProvenancePolicy>>,
   pub(in crate::runtime) verified_manifest_digest: Option<Blake3Hash>,
   pub(in crate::runtime) verified_manifest_envelope: Option<Arc<crate::signature::WasmSignedEnvelope>>,
   pub(in crate::runtime) trust_store_gen: u64,
   pub(in crate::runtime) verified_validity_window: (Option<u64>, Option<u64>),
-  pub(in crate::runtime) provenance_signer_key_id: Option<Blake3Hash>,
-  pub(in crate::runtime) verified_provenance_policy: Option<Arc<cordis_integrity::SlsaProvenancePolicy>>,
   pub(in crate::runtime) plugin_pre: Arc<PluginPre>,
 }
 impl CompiledWasmPlugin {

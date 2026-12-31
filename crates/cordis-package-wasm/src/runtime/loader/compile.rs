@@ -122,12 +122,12 @@ impl WasmPluginLoader {
           name: source_name,
           digest,
           signer: None,
+          provenance_signer_key_id: None,
+          verified_provenance_policy: None,
           verified_manifest_digest: None,
           verified_manifest_envelope: None,
           trust_store_gen,
           verified_validity_window: (None, None),
-          provenance_signer_key_id: None,
-          verified_provenance_policy: None,
         },
       }));
     }
@@ -184,9 +184,9 @@ impl WasmPluginLoader {
         self.record_ledger_event("wasm.rejected", &name, digest, None);
         return Err(WasmHostError::IntegrityMismatch { plugin_name: name, reason: "SLSA provenance policy is configured but no provenance attestation was provided".into() });
       };
-      let prov_signer = verify_wasm_provenance_cached(&trust_store, trust_store_gen, &bytes, digest, &prov_env, None, policy, &self.verified_provenances)
+      let prov_key = verify_wasm_provenance_cached(&trust_store, trust_store_gen, &bytes, digest, &prov_env, None, policy, &self.verified_provenances)
         .inspect_err(|_| self.record_ledger_event("wasm.rejected", &name, digest, None))?;
-      (Some(prov_signer), self.provenance_policy.clone())
+      (Some(prov_key), self.provenance_policy.clone())
     } else {
       (None, None)
     };
@@ -199,12 +199,12 @@ impl WasmPluginLoader {
         name,
         digest,
         signer,
+        provenance_signer_key_id,
+        verified_provenance_policy,
         verified_manifest_digest,
         verified_manifest_envelope,
         trust_store_gen,
         verified_validity_window,
-        provenance_signer_key_id,
-        verified_provenance_policy,
       },
     }))
   }

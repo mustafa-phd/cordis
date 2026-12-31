@@ -16,8 +16,8 @@ type WitReqOpts = messaging_wit::request_reply::RequestOptions;
 #[allow(unreachable_pub)]
 pub struct WasiMessagingClient {
   connection_id: String,
-  disconnected: bool,
   broker: MessagingBroker,
+  disconnected: bool,
   _reservation: HostHeapReservation,
 }
 
@@ -215,8 +215,8 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
         };
         let res = push_cloud_resource(store.data_mut(), conn_id.len(), HOST_HEAP_BUDGET_ERR, |_reservation| WasiMessagingClient {
           connection_id: conn_id.clone(),
-          disconnected: false,
           broker: broker.clone(),
+          disconnected: false,
           _reservation,
         });
         match res {

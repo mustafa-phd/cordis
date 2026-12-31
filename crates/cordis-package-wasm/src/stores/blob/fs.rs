@@ -16,6 +16,7 @@ use std::{
 };
 
 const TEMP_PREFIX: &str = ".cordis-blob-tmp-";
+const TOMBSTONE_PREFIX: &str = ".cordis-blob-tmp-del-";
 
 #[derive(Default)]
 struct FsContainerStats {
@@ -43,11 +44,9 @@ impl FsContainerStats {
 
 impl FsQuotaState {
   fn alloc_generation(&mut self) -> u64 {
-    self.next_generation = self.next_generation.wrapping_add(1);
-    if self.next_generation == 0 {
-      self.next_generation = 1;
-    }
-    self.next_generation
+    let generation = self.next_generation.max(1);
+    self.next_generation = generation.saturating_add(1);
+    generation
   }
   fn totals(&self) -> QuotaTotals {
     QuotaTotals { bytes: self.total_bytes, in_flight_bytes: self.total_in_flight_bytes, objects: self.total_objects }
@@ -55,22 +54,30 @@ impl FsQuotaState {
   fn container(&self, name: &str) -> Result<&FsContainerStats, String> {
     self.containers.get(name).ok_or_else(|| format!("blob container \"{name}\" does not exist"))
   }
-  fn container_with_generation(&self, name: &str, generation: u64) -> Result<&FsContainerStats, String> {
-    self.containers.get(name).filter(|s| s.generation == generation).ok_or_else(|| format!("blob container \"{name}\" does not exist"))
+  fn container_with_gen(&self, name: &str, generation: u64) -> Result<&FsContainerStats, String> {
+    match self.containers.get(name) {
+      Some(stats) if stats.generation == generation => Ok(stats),
+      _ => Err(format!("blob container \"{name}\" does not exist")),
+    }
   }
-  fn check_put(&self, quotas: &BlobQuotaConfig, container: &str, generation: u64, object: &str, existing_len: Option<u64>, new_len: u64) -> Result<(), String> {
-    check_put_quotas(quotas, container, object, self.container_with_generation(container, generation)?.totals(), self.totals(), existing_len, new_len)
+  fn check_put(&self, quotas: &BlobQuotaConfig, container: (&str, u64), object: &str, existing_len: Option<u64>, new_len: u64) -> Result<(), String> {
+    check_put_quotas(quotas, container.0, object, self.container_with_gen(container.0, container.1)?.totals(), self.totals(), existing_len, new_len)
   }
-  fn reserve_in_flight(&mut self, quotas: &BlobQuotaConfig, (container, generation): (&str, u64), object: &str, existing_len: Option<u64>, next_written: u64, delta: u64) -> Result<(), String> {
-    check_in_flight_quotas(quotas, container, object, self.container_with_generation(container, generation)?.totals(), self.totals(), existing_len, next_written, delta)?;
-    if let Some(stats) = self.containers.get_mut(container).filter(|s| s.generation == generation) {
+  fn reserve_in_flight(&mut self, quotas: &BlobQuotaConfig, container: (&str, u64), object: &str, existing_len: Option<u64>, next_written: u64, delta: u64) -> Result<(), String> {
+    let container_totals = self.container_with_gen(container.0, container.1)?.totals();
+    check_in_flight_quotas(quotas, container.0, object, container_totals, self.totals(), existing_len, next_written, delta)?;
+    if let Some(stats) = self.containers.get_mut(container.0)
+      && stats.generation == container.1
+    {
       stats.in_flight_bytes = stats.in_flight_bytes.saturating_add(delta);
     }
     self.total_in_flight_bytes = self.total_in_flight_bytes.saturating_add(delta);
     Ok(())
   }
   fn release_in_flight_bytes(&mut self, container: &str, generation: u64, bytes: u64) {
-    if let Some(stats) = self.containers.get_mut(container).filter(|s| s.generation == generation) {
+    if let Some(stats) = self.containers.get_mut(container)
+      && stats.generation == generation
+    {
       stats.in_flight_bytes = stats.in_flight_bytes.saturating_sub(bytes);
     }
     self.total_in_flight_bytes = self.total_in_flight_bytes.saturating_sub(bytes);
@@ -85,19 +92,20 @@ impl FsQuotaState {
       self.total_objects = self.total_objects.saturating_sub(removed.objects);
     }
   }
-  fn check_move(
-    &self, quotas: &BlobQuotaConfig, src_container: &str, (dest_container, dest_generation): (&str, u64), dest_object: &str, dest_existing: Option<u64>, src_len: u64,
-  ) -> Result<(), String> {
+  fn check_move(&self, quotas: &BlobQuotaConfig, src_container: &str, dest: (&str, u64), dest_object: &str, dest_existing: Option<u64>, src_len: u64) -> Result<(), String> {
     check_object_size(quotas, dest_object, src_len)?;
-    if src_container == dest_container {
+    if src_container == dest.0 {
       return Ok(());
     }
-    check_move_dest_quotas(quotas, dest_container, self.container_with_generation(dest_container, dest_generation)?.totals(), dest_existing, src_len)
+    check_move_dest_quotas(quotas, dest.0, self.container_with_gen(dest.0, dest.1)?.totals(), dest_existing, src_len)
   }
   fn record_put(&mut self, container: &str, generation: u64, existing_len: Option<u64>, new_len: u64) {
-    let Some(stats) = self.containers.get_mut(container).filter(|s| s.generation == generation) else {
+    let Some(stats) = self.containers.get_mut(container) else {
       return;
     };
+    if stats.generation != generation {
+      return;
+    }
     let old_len = match existing_len {
       Some(len) => len,
       None => {
@@ -109,22 +117,15 @@ impl FsQuotaState {
     stats.bytes = stats.bytes.saturating_sub(old_len).saturating_add(new_len);
     self.total_bytes = self.total_bytes.saturating_sub(old_len).saturating_add(new_len);
   }
-  fn record_delete(&mut self, container: &str, removed_len: u64) {
-    if let Some(stats) = self.containers.get_mut(container) {
+  fn record_delete(&mut self, container: &str, generation: u64, removed_len: u64) {
+    if let Some(stats) = self.containers.get_mut(container)
+      && stats.generation == generation
+    {
       stats.bytes = stats.bytes.saturating_sub(removed_len);
       stats.objects = stats.objects.saturating_sub(1);
+      self.total_bytes = self.total_bytes.saturating_sub(removed_len);
+      self.total_objects = self.total_objects.saturating_sub(1);
     }
-    self.total_bytes = self.total_bytes.saturating_sub(removed_len);
-    self.total_objects = self.total_objects.saturating_sub(1);
-  }
-  fn record_delete_for_generation(&mut self, container: &str, generation: u64, removed_len: u64) {
-    let Some(stats) = self.containers.get_mut(container).filter(|s| s.generation == generation) else {
-      return;
-    };
-    stats.bytes = stats.bytes.saturating_sub(removed_len);
-    stats.objects = stats.objects.saturating_sub(1);
-    self.total_bytes = self.total_bytes.saturating_sub(removed_len);
-    self.total_objects = self.total_objects.saturating_sub(1);
   }
 }
 
@@ -202,6 +203,11 @@ impl FsBlobBackend {
   pub fn open(root: impl AsRef<Path>) -> Result<Self, String> {
     Self::open_with_quotas(root, BlobQuotaConfig::default())
   }
+  /// Opens or creates the blob store root and rebuilds exact quota totals.
+  ///
+  /// Assumes exclusive single-process ownership of `root` during startup so orphaned
+  /// `.cordis-blob-tmp-*` staging files and `.cordis-blob-tmp-del-*` tombstone directories
+  /// left behind by a previous hard crash can be safely reclaimed without following symlinks.
   pub fn open_with_quotas(root: impl AsRef<Path>, quotas: BlobQuotaConfig) -> Result<Self, String> {
     let root_path = root.as_ref();
     let dir = create_dir_all_nofollow(root_path, None).map_err(|e| format!("failed to open blob root {}: {e}", root_path.display()))?;
@@ -211,13 +217,21 @@ impl FsBlobBackend {
         let Ok(name) = entry.file_name().into_string() else {
           continue;
         };
-        if name.starts_with(TEMP_PREFIX) {
-          continue;
-        }
         let Ok(meta) = dir.symlink_metadata(&name) else {
           continue;
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if meta.file_type().is_symlink() {
+          continue;
+        }
+        if name.starts_with(TEMP_PREFIX) {
+          if meta.is_file() {
+            let _ = dir.remove_file(&name);
+          } else if meta.is_dir() && name.starts_with(TOMBSTONE_PREFIX) {
+            sweep_tombstone_dir(&dir, &name);
+          }
+          continue;
+        }
+        if !meta.is_dir() {
           continue;
         }
         let mut cstats = FsContainerStats { generation: state.alloc_generation(), ..FsContainerStats::default() };
@@ -228,13 +242,19 @@ impl FsBlobBackend {
             let Ok(oname) = obj.file_name().into_string() else {
               continue;
             };
-            if oname.starts_with(TEMP_PREFIX) {
+            let Ok(ometa) = cdir.symlink_metadata(&oname) else {
+              continue;
+            };
+            if ometa.file_type().is_symlink() {
               continue;
             }
-            if let Ok(ometa) = cdir.symlink_metadata(&oname)
-              && !ometa.file_type().is_symlink()
-              && ometa.is_file()
-            {
+            if oname.starts_with(TEMP_PREFIX) {
+              if ometa.is_file() {
+                let _ = cdir.remove_file(&oname);
+              }
+              continue;
+            }
+            if ometa.is_file() {
               cstats.bytes = cstats.bytes.saturating_add(ometa.len());
               cstats.objects = cstats.objects.saturating_add(1);
             }
@@ -354,13 +374,13 @@ impl BlobWriteStream for FsBlobWriteStream {
       let reserved = std::mem::take(&mut self.reserved_bytes);
       qs.release_in_flight_stream(&self.container, self.container_generation, reserved);
     }
-    if let Err(err) = qs.container_with_generation(&self.container, self.container_generation) {
+    if qs.container_with_gen(&self.container, self.container_generation).is_err() {
       let _ = self.container_dir.remove_file(&self.temp_name);
       self.committed = true;
-      return Err(err);
+      return Err(format!("blob container \"{}\" does not exist", self.container));
     }
     let current_existing = stat_regular_object_opt(&self.container_dir, &self.container, &self.object)?;
-    qs.check_put(&self.quotas, &self.container, self.container_generation, &self.object, current_existing, self.written)?;
+    qs.check_put(&self.quotas, (&self.container, self.container_generation), &self.object, current_existing, self.written)?;
     self.container_dir.rename(&self.temp_name, &self.container_dir, &self.object).map_err(|e| format!("failed to commit blob object \"{}/{}\": {e}", self.container, self.object))?;
     self.committed = true;
     qs.record_put(&self.container, self.container_generation, current_existing, self.written);
@@ -393,14 +413,14 @@ impl BlobBackend for FsBlobBackend {
   }
   fn delete_container(&self, name: &str) -> Result<(), String> {
     reject_temp_name(name)?;
-    if stat_container_dir_opt(&self.root, name)?.is_none() {
-      lock(&self.quota_state).remove_container(name);
-      return Ok(());
-    }
     let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
-    let tombstone = format!("{TEMP_PREFIX}del-{}-{seq}", std::process::id());
+    let tombstone = format!("{TOMBSTONE_PREFIX}{}-{seq}", std::process::id());
     {
       let mut qs = lock(&self.quota_state);
+      if stat_container_dir_opt(&self.root, name)?.is_none() {
+        qs.remove_container(name);
+        return Ok(());
+      }
       match self.root.rename(name, &self.root, &tombstone) {
         Ok(()) => qs.remove_container(name),
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -489,13 +509,13 @@ impl BlobBackend for FsBlobBackend {
     reject_temp_name(container)?;
     reject_temp_name(object)?;
     let mut qs = lock(&self.quota_state);
-    let container_generation = qs.container(container)?.generation;
     if qs.in_flight_streams >= self.quotas.max_in_flight_streams {
       return Err(format!("blob store in-flight write stream limit ({}) exceeded", self.quotas.max_in_flight_streams));
     }
     let cdir = open_container_dir(&self.root, container)?;
+    let container_generation = qs.container(container)?.generation;
     let existing_len = stat_regular_object_opt(&cdir, container, object)?;
-    qs.check_put(&self.quotas, container, container_generation, object, existing_len, 0)?;
+    qs.check_put(&self.quotas, (container, container_generation), object, existing_len, 0)?;
     let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
     let temp_name = format!("{TEMP_PREFIX}{}-{seq}", std::process::id());
     let file = open_file_nofollow_in_dir(&cdir, Path::new(&temp_name), SafeOpenOptions::write_create_new()).map_err(|e| format!("failed to create blob temp file in \"{container}\": {e}"))?;
@@ -520,18 +540,24 @@ impl BlobBackend for FsBlobBackend {
   fn delete_object(&self, container: &str, object: &str) -> Result<(), String> {
     reject_temp_name(container)?;
     reject_temp_name(object)?;
-    let cdir = open_container_dir(&self.root, container)?;
     let mut qs = lock(&self.quota_state);
+    let cdir = open_container_dir(&self.root, container)?;
+    let container_generation = qs.container(container)?.generation;
     let Some(len) = stat_regular_object_opt(&cdir, container, object)? else {
       return Ok(());
     };
     cdir.remove_file(object).map_err(|e| format!("failed to delete blob object \"{container}/{object}\": {e}"))?;
-    qs.record_delete(container, len);
+    qs.record_delete(container, container_generation, len);
     Ok(())
   }
   fn clear(&self, container: &str) -> Result<(), String> {
     reject_temp_name(container)?;
-    let cdir = open_container_dir(&self.root, container)?;
+    let (cdir, container_generation) = {
+      let qs = lock(&self.quota_state);
+      let cdir = open_container_dir(&self.root, container)?;
+      let container_generation = qs.container(container)?.generation;
+      (cdir, container_generation)
+    };
     let entries = cdir.entries().map_err(|e| format!("failed to read blob container \"{container}\": {e}"))?;
     for entry in entries {
       let entry = entry.map_err(|e| format!("failed to read entry in \"{container}\": {e}"))?;
@@ -553,7 +579,7 @@ impl BlobBackend for FsBlobBackend {
         match cdir.remove_file(&fname) {
           Ok(()) => {
             if tracked {
-              lock(&self.quota_state).record_delete(container, len);
+              lock(&self.quota_state).record_delete(container, container_generation, len);
             }
           }
           Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -569,23 +595,51 @@ impl BlobBackend for FsBlobBackend {
     reject_temp_name(&dest.container)?;
     reject_temp_name(&dest.object)?;
     let mut qs = lock(&self.quota_state);
-    let src_gen = qs.container(&src.container)?.generation;
-    let dest_gen = qs.container(&dest.container)?.generation;
     let src_dir = open_container_dir(&self.root, &src.container)?;
     if src == dest {
       let _ = stat_regular_object_opt(&src_dir, &src.container, &src.object)?.ok_or_else(|| format!("blob object \"{}/{}\" does not exist", src.container, src.object))?;
       return Ok(());
     }
+    let src_gen = qs.container(&src.container)?.generation;
     let dest_dir_opt = if src.container == dest.container { None } else { Some(open_container_dir(&self.root, &dest.container)?) };
     let dest_dir = dest_dir_opt.as_ref().unwrap_or(&src_dir);
+    let dest_gen = qs.container(&dest.container)?.generation;
     let Some(src_len) = stat_regular_object_opt(&src_dir, &src.container, &src.object)? else {
       return Err(format!("blob object \"{}/{}\" does not exist", src.container, src.object));
     };
     let dest_existing = stat_regular_object_opt(dest_dir, &dest.container, &dest.object)?;
     qs.check_move(&self.quotas, &src.container, (&dest.container, dest_gen), &dest.object, dest_existing, src_len)?;
     src_dir.rename(&src.object, dest_dir, &dest.object).map_err(|e| format!("failed to move blob object \"{}/{}\" to \"{}/{}\": {e}", src.container, src.object, dest.container, dest.object))?;
-    qs.record_delete_for_generation(&src.container, src_gen, src_len);
+    qs.record_delete(&src.container, src_gen, src_len);
     qs.record_put(&dest.container, dest_gen, dest_existing, src_len);
     Ok(())
+  }
+}
+
+fn sweep_tombstone_dir(root: &CapDir, name: &str) {
+  let Ok(tdir) = root.open_dir(name) else {
+    return;
+  };
+  let Ok(entries) = tdir.entries() else {
+    return;
+  };
+  let mut has_non_regular = false;
+  for entry in entries.flatten() {
+    let fname = entry.file_name();
+    let Ok(emeta) = tdir.symlink_metadata(&fname) else {
+      has_non_regular = true;
+      continue;
+    };
+    if emeta.file_type().is_symlink() || !emeta.is_file() {
+      has_non_regular = true;
+      continue;
+    }
+    if tdir.remove_file(&fname).is_err() {
+      has_non_regular = true;
+    }
+  }
+  drop(tdir);
+  if !has_non_regular {
+    let _ = root.remove_dir(name);
   }
 }

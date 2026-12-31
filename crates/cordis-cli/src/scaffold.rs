@@ -235,6 +235,10 @@ fn push_polyglot_src_files(lang: PluginLang, tpl: BuiltinTemplate, out: &mut Vec
       tf("package.json", SHARED_TS_PACKAGE_JSON),
       tf("tsconfig.json", SHARED_TSCONFIG_JSON),
       tf(
+        "src/wit.d.ts",
+        "declare module 'wasi:http/types@0.2.0' {\n  export type FieldKey = string;\n  export type FieldValue = Uint8Array;\n  export type StatusCode = number;\n  export type Result<T, E> = { tag: 'ok'; val: T } | { tag: 'err'; val: E };\n  export interface OutputStream {\n    blockingWriteAndFlush(contents: Uint8Array): void;\n    write(contents: Uint8Array): void;\n    flush(): void;\n    blockingFlush(): void;\n  }\n  export class Fields {\n    constructor();\n    static fromList(entries: Array<[FieldKey, FieldValue]>): Fields;\n    get(name: FieldKey): FieldValue[];\n    has(name: FieldKey): boolean;\n    set(name: FieldKey, value: FieldValue[]): void;\n    delete(name: FieldKey): void;\n    append(name: FieldKey, value: FieldValue): void;\n    entries(): Array<[FieldKey, FieldValue]>;\n    clone(): Fields;\n  }\n  export type Headers = Fields;\n  export type Trailers = Fields;\n  export class OutgoingBody {\n    write(): OutputStream;\n    static finish(body: OutgoingBody, trailers?: Trailers): void;\n  }\n  export class OutgoingResponse {\n    constructor(headers: Headers);\n    statusCode(): StatusCode;\n    setStatusCode(statusCode: StatusCode): void;\n    headers(): Headers;\n    body(): OutgoingBody;\n  }\n  export class ResponseOutparam {\n    static set(param: unknown, response: Result<OutgoingResponse, unknown>): void;\n  }\n}\n",
+      ),
+      tf(
         "src/plugin.ts",
         "import { Fields, OutgoingBody, OutgoingResponse, ResponseOutparam } from 'wasi:http/types@0.2.0';\n\nexport const incomingHandler = {\n  handle(_req: unknown, out: unknown): void {\n    const resp = new OutgoingResponse(new Fields());\n    resp.setStatusCode(200);\n    const body = resp.body();\n    const stream = body.write();\n    stream.blockingWriteAndFlush(new TextEncoder().encode('Hello from {{project_name}}\\n'));\n    OutgoingBody.finish(body, undefined);\n    ResponseOutparam.set(out, { tag: 'ok', val: resp });\n  },\n};\n",
       ),
@@ -262,6 +266,10 @@ fn push_polyglot_src_files(lang: PluginLang, tpl: BuiltinTemplate, out: &mut Vec
     (BuiltinTemplate::WasiCloud, PluginLang::Ts) => &[
       tf("package.json", SHARED_TS_PACKAGE_JSON),
       tf("tsconfig.json", SHARED_TSCONFIG_JSON),
+      tf(
+        "src/wit.d.ts",
+        "declare module 'wasi:logging/logging@0.1.0-draft' {\n  export type Level = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'critical';\n  export function log(level: Level, context: string, message: string): void;\n}\n",
+      ),
       tf("src/plugin.ts", "import { log } from 'wasi:logging/logging@0.1.0-draft';\n\nlog('info', '{{project_name}}', 'initialized');\n"),
     ],
     (BuiltinTemplate::WasiCloud, PluginLang::Python) => {

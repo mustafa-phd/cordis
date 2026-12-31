@@ -199,6 +199,9 @@ impl ExporterConfig {
     with_queue_max_bytes(queue_max_bytes: usize),
     with_backpressure(backpressure: BackpressureMode),
   );
+  pub const fn validate(&self) -> Result<(), &'static str> {
+    if matches!(self.format, OutputFormat::Json) { self.json.validate() } else { Ok(()) }
+  }
   #[inline]
   pub fn effective_level(&self, name: &str, fallback: Option<u8>) -> u8 {
     self.levels.as_ref().and_then(|f| f.effective_level(name)).or(fallback).unwrap_or(LoggerLevel::Info.as_u8())
@@ -358,11 +361,15 @@ impl ConsoleExporter {
   pub fn new() -> Self {
     Self::default()
   }
-  pub fn with_config(config: ExporterConfig) -> Self {
+  pub fn try_with_config(config: ExporterConfig) -> Result<Self, &'static str> {
+    config.validate()?;
     let config = normalize_queue_config(config);
     let last_error = Arc::default();
     let backend = backend::ConsoleBackend::stdio(config.queue_capacity, config.queue_max_bytes, &last_error);
-    Self { config, backend, last_error }
+    Ok(Self { config, backend, last_error })
+  }
+  pub fn with_config(config: ExporterConfig) -> Self {
+    Self::try_with_config(config).unwrap_or_else(|err| panic!("invalid console exporter config: {err}"))
   }
   fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
     let is_stderr = matches!(self.config.stream, ConsoleStream::Stderr) || matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
@@ -381,11 +388,15 @@ impl WriterExporter {
   pub fn new<W: std::io::Write + Send + 'static>(writer: W) -> Self {
     Self::with_config(writer, ExporterConfig::default())
   }
-  pub fn with_config<W: std::io::Write + Send + 'static>(writer: W, config: ExporterConfig) -> Self {
+  pub fn try_with_config<W: std::io::Write + Send + 'static>(writer: W, config: ExporterConfig) -> Result<Self, &'static str> {
+    config.validate()?;
     let config = normalize_queue_config(config);
     let last_error = Arc::default();
     let backend = backend::ConsoleBackend::writer(config.queue_capacity, config.queue_max_bytes, Box::new(writer), &last_error);
-    Self { config, backend, last_error }
+    Ok(Self { config, backend, last_error })
+  }
+  pub fn with_config<W: std::io::Write + Send + 'static>(writer: W, config: ExporterConfig) -> Self {
+    Self::try_with_config(writer, config).unwrap_or_else(|err| panic!("invalid writer exporter config: {err}"))
   }
   fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
     self.backend.send(msg, opts, self.config.backpressure, false, &self.last_error)

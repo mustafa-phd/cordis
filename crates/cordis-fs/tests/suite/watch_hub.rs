@@ -1280,3 +1280,220 @@ async fn paired_rename_events_cover_files_dirs_cross_root_temp_saves_and_policy_
   #[cfg(target_os = "linux")]
   wait_for_watcher_threads(0).await;
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_fs_paired_rename_events_match_local_fs_scope_filter_and_policy_rules() {
+  use cordis_fs::{FsIntercept, FsPermissionSet, MemoryFs, WatchEvent};
+
+  fn drain_events(rx: &mut mpsc::UnboundedReceiver<WatchEvent>) -> Vec<WatchEvent> {
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+      out.push(ev);
+    }
+    out
+  }
+
+  let fs = Fs::new();
+  let _mount = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
+  fs.mkdir_all("memory:///ws/sub_a/deep").await.unwrap();
+  fs.mkdir_all("memory:///ws/dir_out").await.unwrap();
+  fs.mkdir_all("memory:///outside/dir_in").await.unwrap();
+  fs.write_file("memory:///ws/a.txt", "hello").await.unwrap();
+  fs.write_file("memory:///ws/sub_a/child.txt", "nested").await.unwrap();
+  fs.write_file("memory:///ws/sub_a/deep/leaf.txt", "leaf").await.unwrap();
+  fs.write_file("memory:///ws/moving_out.txt", "bye").await.unwrap();
+  fs.write_file("memory:///ws/existing_target.txt", "old").await.unwrap();
+  fs.write_file("memory:///outside/moving_in.txt", "hi").await.unwrap();
+  fs.write_file("memory:///outside/overwrite_in.txt", "new").await.unwrap();
+
+  let w_rec = fs.watch_with("memory:///ws/", WatchOptions { debounce_ms: None, filter: None, recursive: true }).unwrap();
+  let (mut rx_rec, _u_rec) = crate::common::watch_rx(&w_rec);
+  let changes = Arc::new(std::sync::Mutex::new(Vec::<url::Url>::new()));
+  let changes_cb = Arc::clone(&changes);
+  let _u_chg = w_rec.on_change(move |u| changes_cb.lock().unwrap().push(u));
+
+  // 1. In-scope file rename emits a single paired Rename with from_url and fires ChangeListener.
+  fs.rename("memory:///ws/a.txt", "memory:///ws/b.txt").await.unwrap();
+  let evs = drain_events(&mut rx_rec);
+  assert_eq!(evs.len(), 1, "expected exactly 1 paired rename event without duplicates: {evs:?}");
+  assert_eq!(evs[0].kind, WatchEventKind::Rename);
+  assert_eq!(evs[0].url.as_str(), "memory:///ws/b.txt");
+  assert_eq!(evs[0].from_url.as_ref().map(url::Url::as_str), Some("memory:///ws/a.txt"));
+  assert_eq!(changes.lock().unwrap().iter().map(url::Url::as_str).collect::<Vec<_>>(), vec!["memory:///ws/b.txt"]);
+
+  // 2. In-scope directory rename emits paired RenameDir/Rename events with from_url; RenameDir does not fire ChangeListener.
+  changes.lock().unwrap().clear();
+  fs.rename("memory:///ws/sub_a", "memory:///ws/sub_b").await.unwrap();
+  let evs = drain_events(&mut rx_rec);
+  assert_eq!(evs.len(), 4, "expected 4 paired events for moved subtree: {evs:?}");
+  assert_eq!(evs[0].kind, WatchEventKind::RenameDir);
+  assert_eq!(evs[0].url.as_str(), "memory:///ws/sub_b/");
+  assert_eq!(evs[0].from_url.as_ref().map(url::Url::as_str), Some("memory:///ws/sub_a/"));
+  assert!(
+    evs.iter().any(|e| { e.kind == WatchEventKind::Rename && e.url.as_str() == "memory:///ws/sub_b/child.txt" && e.from_url.as_ref().map(url::Url::as_str) == Some("memory:///ws/sub_a/child.txt") })
+  );
+  assert!(evs.iter().any(|e| { e.kind == WatchEventKind::RenameDir && e.url.as_str() == "memory:///ws/sub_b/deep/" && e.from_url.as_ref().map(url::Url::as_str) == Some("memory:///ws/sub_a/deep/") }));
+  assert!(
+    evs
+      .iter()
+      .any(|e| { e.kind == WatchEventKind::Rename && e.url.as_str() == "memory:///ws/sub_b/deep/leaf.txt" && e.from_url.as_ref().map(url::Url::as_str) == Some("memory:///ws/sub_a/deep/leaf.txt") })
+  );
+  let chg_urls: Vec<String> = changes.lock().unwrap().iter().map(|u| u.as_str().to_owned()).collect();
+  assert!(!chg_urls.iter().any(|u| u.ends_with('/')), "RenameDir must not fire ChangeListener: {chg_urls:?}");
+  assert_eq!(chg_urls.len(), 2, "only the 2 moved files should fire ChangeListener: {chg_urls:?}");
+
+  // 3. Cross-watch-root moves fall back to Remove/RemoveDir (out) and Create/CreateDir/Modify (in) with from_url: None.
+  fs.rename("memory:///ws/moving_out.txt", "memory:///outside/moved_out.txt").await.unwrap();
+  let evs = drain_events(&mut rx_rec);
+  assert_eq!(evs.len(), 1);
+  assert_eq!((evs[0].kind, evs[0].url.as_str(), evs[0].from_url.as_ref()), (WatchEventKind::Remove, "memory:///ws/moving_out.txt", None));
+
+  fs.rename("memory:///ws/dir_out", "memory:///outside/dir_out_moved").await.unwrap();
+  let evs = drain_events(&mut rx_rec);
+  assert_eq!(evs.len(), 1);
+  assert_eq!((evs[0].kind, evs[0].url.as_str(), evs[0].from_url.as_ref()), (WatchEventKind::RemoveDir, "memory:///ws/dir_out/", None));
+
+  fs.rename("memory:///outside/moving_in.txt", "memory:///ws/moving_in.txt").await.unwrap();
+  let evs = drain_events(&mut rx_rec);
+  assert_eq!(evs.len(), 1);
+  assert_eq!((evs[0].kind, evs[0].url.as_str(), evs[0].from_url.as_ref()), (WatchEventKind::Create, "memory:///ws/moving_in.txt", None));
+
+  fs.rename("memory:///outside/overwrite_in.txt", "memory:///ws/existing_target.txt").await.unwrap();
+  let evs = drain_events(&mut rx_rec);
+  assert_eq!(evs.len(), 1);
+  assert_eq!((evs[0].kind, evs[0].url.as_str(), evs[0].from_url.as_ref()), (WatchEventKind::Modify, "memory:///ws/existing_target.txt", None));
+
+  fs.rename("memory:///outside/dir_in", "memory:///ws/dir_in").await.unwrap();
+  let evs = drain_events(&mut rx_rec);
+  assert_eq!(evs.len(), 1);
+  assert_eq!((evs[0].kind, evs[0].url.as_str(), evs[0].from_url.as_ref()), (WatchEventKind::CreateDir, "memory:///ws/dir_in/", None));
+
+  // 4. Temporary-file atomic save (.cordis-<hex>.tmp -> saved.txt) falls back to Create/Modify with from_url: None.
+  fs.write_file("memory:///ws/.cordis-0123456789ab.tmp", "draft").await.unwrap();
+  drain_events(&mut rx_rec);
+  fs.rename("memory:///ws/.cordis-0123456789ab.tmp", "memory:///ws/saved.txt").await.unwrap();
+  let evs = drain_events(&mut rx_rec);
+  assert_eq!(evs.len(), 1);
+  assert_eq!((evs[0].kind, evs[0].url.as_str(), evs[0].from_url.as_ref()), (WatchEventKind::Create, "memory:///ws/saved.txt", None));
+
+  fs.write_file("memory:///ws/.cordis-abcdef012345.tmp", "v2").await.unwrap();
+  drain_events(&mut rx_rec);
+  fs.rename("memory:///ws/.cordis-abcdef012345.tmp", "memory:///ws/saved.txt").await.unwrap();
+  let evs = drain_events(&mut rx_rec);
+  assert_eq!(evs.len(), 1);
+  assert_eq!((evs[0].kind, evs[0].url.as_str(), evs[0].from_url.as_ref()), (WatchEventKind::Modify, "memory:///ws/saved.txt", None));
+
+  w_rec.dispose();
+
+  // 5. Filter boundary transitions: matched->matched (Rename), matched->excluded (Remove), excluded->matched (Create/Modify), excluded->excluded (none).
+  fs.mkdir_all("memory:///flt").await.unwrap();
+  fs.write_file("memory:///flt/a.rs", "fn a() {}").await.unwrap();
+  fs.write_file("memory:///flt/raw.txt", "raw").await.unwrap();
+  fs.write_file("memory:///flt/keep.rs", "old").await.unwrap();
+  fs.write_file("memory:///flt/raw2.txt", "new").await.unwrap();
+  fs.write_file("memory:///flt/skip.md", "md").await.unwrap();
+  let w_flt = fs.watch_with("memory:///flt/", WatchOptions { debounce_ms: None, filter: Some(WatchFilter::Patterns(vec!["**/*.rs".into()])), recursive: true }).unwrap();
+  let (mut rx_flt, _u_flt) = crate::common::watch_rx(&w_flt);
+
+  fs.rename("memory:///flt/a.rs", "memory:///flt/b.rs").await.unwrap();
+  let evs = drain_events(&mut rx_flt);
+  assert_eq!(evs.len(), 1);
+  assert_eq!(evs[0].kind, WatchEventKind::Rename);
+  assert_eq!(evs[0].url.as_str(), "memory:///flt/b.rs");
+  assert_eq!(evs[0].from_url.as_ref().map(url::Url::as_str), Some("memory:///flt/a.rs"));
+
+  fs.rename("memory:///flt/b.rs", "memory:///flt/b.txt").await.unwrap();
+  let evs = drain_events(&mut rx_flt);
+  assert_eq!(evs.len(), 1);
+  assert_eq!((evs[0].kind, evs[0].url.as_str(), evs[0].from_url.as_ref()), (WatchEventKind::Remove, "memory:///flt/b.rs", None));
+
+  fs.rename("memory:///flt/raw.txt", "memory:///flt/promoted.rs").await.unwrap();
+  let evs = drain_events(&mut rx_flt);
+  assert_eq!(evs.len(), 1);
+  assert_eq!((evs[0].kind, evs[0].url.as_str(), evs[0].from_url.as_ref()), (WatchEventKind::Create, "memory:///flt/promoted.rs", None));
+
+  fs.rename("memory:///flt/raw2.txt", "memory:///flt/keep.rs").await.unwrap();
+  let evs = drain_events(&mut rx_flt);
+  assert_eq!(evs.len(), 1);
+  assert_eq!((evs[0].kind, evs[0].url.as_str(), evs[0].from_url.as_ref()), (WatchEventKind::Modify, "memory:///flt/keep.rs", None));
+
+  fs.rename("memory:///flt/skip.md", "memory:///flt/skip2.md").await.unwrap();
+  assert!(drain_events(&mut rx_flt).is_empty(), "excluded->excluded rename must emit nothing");
+  w_flt.dispose();
+
+  // 6. Non-recursive vs recursive watchers on the same directory prefix.
+  fs.mkdir_all("memory:///nr/nested").await.unwrap();
+  fs.write_file("memory:///nr/top.txt", "top").await.unwrap();
+  fs.write_file("memory:///nr/nested/deep.txt", "deep").await.unwrap();
+  let w_nonrec = fs.watch_with("memory:///nr/", WatchOptions { debounce_ms: None, filter: None, recursive: false }).unwrap();
+  let w_both_rec = fs.watch_with("memory:///nr/", WatchOptions { debounce_ms: None, filter: None, recursive: true }).unwrap();
+  let (mut rx_nr, _u_nr) = crate::common::watch_rx(&w_nonrec);
+  let (mut rx_br, _u_br) = crate::common::watch_rx(&w_both_rec);
+
+  // Nested-to-nested rename: ignored by non-recursive, paired Rename for recursive.
+  fs.rename("memory:///nr/nested/deep.txt", "memory:///nr/nested/deeper.txt").await.unwrap();
+  assert!(drain_events(&mut rx_nr).is_empty(), "non-recursive watcher must ignore nested renames");
+  let evs = drain_events(&mut rx_br);
+  assert_eq!(evs.len(), 1);
+  assert_eq!(evs[0].kind, WatchEventKind::Rename);
+  assert_eq!(evs[0].url.as_str(), "memory:///nr/nested/deeper.txt");
+  assert_eq!(evs[0].from_url.as_ref().map(url::Url::as_str), Some("memory:///nr/nested/deep.txt"));
+
+  // Direct-to-nested rename: Remove for non-recursive, paired Rename for recursive.
+  fs.rename("memory:///nr/top.txt", "memory:///nr/nested/demoted.txt").await.unwrap();
+  let evs_nr = drain_events(&mut rx_nr);
+  assert_eq!(evs_nr.len(), 1);
+  assert_eq!((evs_nr[0].kind, evs_nr[0].url.as_str(), evs_nr[0].from_url.as_ref()), (WatchEventKind::Remove, "memory:///nr/top.txt", None));
+  let evs_br = drain_events(&mut rx_br);
+  assert_eq!(evs_br.len(), 1);
+  assert_eq!(evs_br[0].kind, WatchEventKind::Rename);
+  assert_eq!(evs_br[0].url.as_str(), "memory:///nr/nested/demoted.txt");
+  assert_eq!(evs_br[0].from_url.as_ref().map(url::Url::as_str), Some("memory:///nr/top.txt"));
+
+  // Nested-to-direct rename: Create for non-recursive, paired Rename for recursive (no duplicates on either).
+  fs.rename("memory:///nr/nested/demoted.txt", "memory:///nr/promoted.txt").await.unwrap();
+  let evs_nr = drain_events(&mut rx_nr);
+  assert_eq!(evs_nr.len(), 1);
+  assert_eq!((evs_nr[0].kind, evs_nr[0].url.as_str(), evs_nr[0].from_url.as_ref()), (WatchEventKind::Create, "memory:///nr/promoted.txt", None));
+  let evs_br = drain_events(&mut rx_br);
+  assert_eq!(evs_br.len(), 1);
+  assert_eq!(evs_br[0].kind, WatchEventKind::Rename);
+  assert_eq!(evs_br[0].url.as_str(), "memory:///nr/promoted.txt");
+  assert_eq!(evs_br[0].from_url.as_ref().map(url::Url::as_str), Some("memory:///nr/nested/demoted.txt"));
+
+  // Direct sibling rename: paired Rename for both non-recursive and recursive.
+  fs.rename("memory:///nr/promoted.txt", "memory:///nr/sibling.txt").await.unwrap();
+  for rx in [&mut rx_nr, &mut rx_br] {
+    let evs = drain_events(rx);
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].kind, WatchEventKind::Rename);
+    assert_eq!(evs[0].url.as_str(), "memory:///nr/sibling.txt");
+    assert_eq!(evs[0].from_url.as_ref().map(url::Url::as_str), Some("memory:///nr/promoted.txt"));
+  }
+  w_nonrec.dispose();
+  w_both_rec.dispose();
+
+  // 7. Policy confinement: watcher covering both prefixes with policy allowing only /pol/allowed/
+  //    falls back to Create with from_url: None instead of dropping or leaking from_url.
+  {
+    use cordis_fs::{FsPolicy, FsProvider};
+    let mem = Arc::new(MemoryFs::new());
+    let fs_pol = Fs::new();
+    let _m_pol = fs_pol.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).unwrap();
+    fs_pol.mkdir_all("memory:///pol/secret").await.unwrap();
+    fs_pol.mkdir_all("memory:///pol/allowed").await.unwrap();
+    fs_pol.write_file("memory:///pol/secret/private.txt", "secret").await.unwrap();
+    let policy = Arc::new(FsPolicy::compile(FsIntercept::allow("memory:///pol/allowed/", FsPermissionSet::WATCH)).unwrap());
+    let w_pol = Arc::new(Watcher::new(url::Url::parse("memory:///pol/").unwrap(), WatchOptions { debounce_ms: None, filter: None, recursive: true }).with_policy(Some(policy)));
+    let (mut rx_pol, _u_pol) = crate::common::watch_rx(&w_pol);
+    let disp_pol = mem.watch(Arc::clone(&w_pol)).unwrap();
+
+    fs_pol.rename("memory:///pol/secret/private.txt", "memory:///pol/allowed/public.txt").await.unwrap();
+    let evs = drain_events(&mut rx_pol);
+    assert_eq!(evs.len(), 1, "policy-confined move into allowed subtree must fall back to Create without leaking from_url: {evs:?}");
+    assert_eq!((evs[0].kind, evs[0].url.as_str(), evs[0].from_url.as_ref()), (WatchEventKind::Create, "memory:///pol/allowed/public.txt", None));
+    disp_pol();
+    w_pol.dispose();
+  }
+}

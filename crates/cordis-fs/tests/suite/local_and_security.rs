@@ -2349,6 +2349,7 @@ fn leaf_nofollow_helpers_reject_parent_traversal_upfront() {
 
 #[tokio::test]
 async fn confined_local_watch_and_reroute_enforce_confinement_and_policy() {
+  let _hub_guard = watch_hub_lock().read().await;
   let tmp = TestDir::new("watch-confine");
   let root = tmp.path().join("root");
   let inside = root.join("inside");
@@ -3137,6 +3138,7 @@ async fn direct_local_write_validates_options_and_preserves_existing_file() {
 
 #[tokio::test]
 async fn watcher_quotas_enforce_busy_in_fs_and_local_fs() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("watcher-quotas");
   dir.mkdir("a");
   dir.mkdir("b");
@@ -3374,6 +3376,7 @@ async fn confined_raii_temp_dir_and_temp_file_local() {
 
 #[tokio::test]
 async fn watcher_wait_ready_resolves_for_memory_local_error_and_dispose() {
+  let _hub_guard = watch_hub_lock().read().await;
   // 1. MemoryFs watcher is immediately ready.
   #[cfg(feature = "memory")]
   {
@@ -4156,6 +4159,7 @@ async fn pinned_root_concurrent_cold_start_and_over_256_eviction_detects_root_sw
 async fn watcher_confined_root_refresh_detects_swap_after_cache_eviction_detaches_handle() {
   use crate::common::{WatchHarness, wait_ready, watch_rx};
 
+  let _hub_guard = watch_hub_lock().read().await;
   let base = TestDir::new("watcher-detach-refresh");
   let watched_dir = base.mkdir("watched");
   let outside_dir = base.mkdir("outside");
@@ -4173,7 +4177,7 @@ async fn watcher_confined_root_refresh_detects_swap_after_cache_eviction_detache
   let (mut ev_rx, _unsub_ev) = watch_rx(&watcher);
   wait_ready(&watcher).await;
 
-  let mut sentinel = WatchHarness::start(&fs, &base.url("sentinel/"), WatchOptions { recursive: false, debounce_ms: Some(0), ..Default::default() }).await;
+  let mut sentinel = WatchHarness::start_exclusive(&fs, &base.url("sentinel/"), WatchOptions { recursive: false, debounce_ms: Some(0), ..Default::default() }).await;
 
   // Evict watched_dir from LocalFs's RootCache so detach_watch() runs on the ConfinedDir held by the watcher.
   for i in 0..270 {
@@ -4634,6 +4638,7 @@ async fn confined_chained_symlink_escape_blocked_on_symlink_and_read_link() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn watch_async_convenience_and_nonblocking_local_handle_unlock_close() {
+  let _hub_guard = watch_hub_lock().read().await;
   let dir = TestDir::new("watch-async-unlock-close");
   let fs = local_fs();
   let w = fs.watch_async(dir.url("")).await.unwrap();
@@ -4673,10 +4678,14 @@ async fn watch_async_convenience_and_nonblocking_local_handle_unlock_close() {
 #[tokio::test]
 async fn mkdir_with_symlink_target_and_restrictive_mode_edges() {
   use cordis_fs::MkdirOptions;
-  use std::os::unix::fs::PermissionsExt as _;
+  use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
   // 1. Symlink target edges (existing symlink to dir, dangling symlink, symlink intermediate component).
   let conf_dir = TestDir::new("mkdir-sym-confined");
+  if std::fs::metadata(conf_dir.path()).unwrap().uid() == 0 {
+    run_unprivileged_self_test("local_and_security::mkdir_with_symlink_target_and_restrictive_mode_edges");
+    return;
+  }
   conf_dir.mkdir("real_dir");
   conf_dir.symlink("real_dir", "link_to_dir");
   conf_dir.symlink("no_such_target", "dangling_link");
@@ -4712,29 +4721,32 @@ async fn mkdir_with_symlink_target_and_restrictive_mode_edges() {
     fs.mkdir_with(&zero_url, MkdirOptions { recursive: false, mode: Some(0o000) }).await.unwrap();
     assert_eq!(fs.stat(&zero_url).await.unwrap().mode.unwrap() & 0o777, 0o000, "{label}: 0o000 mode mismatch");
 
-    // Recursive mkdir with mode 0o000 on a multi-level path fails when descending into the 0o000 parent (for non-root UID).
+    // Recursive mkdir with mode 0o000 on a multi-level path fails when descending into the 0o000 parent.
     let rec_zero = dir.url("rec_000/child");
     let rec_res = fs.mkdir_with(&rec_zero, MkdirOptions { recursive: true, mode: Some(0o000) }).await;
-    if let Err(err) = rec_res {
-      assert_eq!(err.code, FsErrorCode::PermissionDenied, "{label}: expected PermissionDenied descending into 0o000 dir");
-    }
 
-    // Restore owner rwx so TempDir cleanup succeeds cleanly.
+    // Restore owner rwx before asserting so TempDir cleanup succeeds deterministically.
     for rel in ["mode_500", "mode_000", "rec_000"] {
       let p = dir.join(rel);
       if p.exists() {
         let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
       }
     }
+    let err = rec_res.expect_err("{label}: descending into 0o000 dir must fail with PermissionDenied");
+    assert_eq!(err.code, FsErrorCode::PermissionDenied, "{label}: expected PermissionDenied descending into 0o000 dir");
   }
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn sync_parent_dir_propagates_reopen_and_sync_errors() {
-  use std::os::unix::fs::PermissionsExt as _;
+  use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
   let dir = TestDir::new("sync-parent-dir-errors");
+  if std::fs::metadata(dir.path()).unwrap().uid() == 0 {
+    run_unprivileged_self_test("local_and_security::sync_parent_dir_propagates_reopen_and_sync_errors");
+    return;
+  }
   dir.mkdir("ok");
   dir.mkdir("outside");
   dir.mkdir("locked");
@@ -4754,14 +4766,13 @@ async fn sync_parent_dir_propagates_reopen_and_sync_errors() {
   let sym_err = confined.sync_parent_dir(dir.url("sym_dir/file.txt"), &ctx).await.expect_err("symlink parent dir must fail under confinement");
   assert_eq!(sym_err.code, FsErrorCode::InterceptDenied);
 
-  // 4. Unreadable 0o000 parent directory propagates PermissionDenied (when non-root).
+  // 4. Unreadable 0o000 parent directory propagates PermissionDenied.
   let locked_path = dir.join("locked");
   std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o000)).unwrap();
   let locked_res = confined.sync_parent_dir(dir.url("locked/file.txt"), &ctx).await;
   std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-  if let Err(err) = locked_res {
-    assert_eq!(err.code, FsErrorCode::PermissionDenied);
-  }
+  let err = locked_res.expect_err("0o000 parent dir must fail with PermissionDenied");
+  assert_eq!(err.code, FsErrorCode::PermissionDenied);
 }
 
 #[tokio::test]
