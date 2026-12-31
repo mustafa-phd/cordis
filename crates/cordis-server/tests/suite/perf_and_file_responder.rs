@@ -440,3 +440,163 @@ async fn send_file_download_named_file_ranges_etag_precompressed_and_confinement
   opened.into_response(&dummy_res).expect("into_response");
   let _ = ServerError::bad_request("check import");
 }
+
+#[cfg(all(unix, feature = "static-files"))]
+struct CountingLocalFs {
+  inner: LocalFs,
+  realpath_calls: Arc<AtomicUsize>,
+}
+
+#[cfg(all(unix, feature = "static-files"))]
+impl cordis_fs::FsProvider for CountingLocalFs {
+  fn capabilities(&self) -> cordis_fs::Capabilities {
+    self.inner.capabilities()
+  }
+  fn supported_ops(&self) -> cordis_fs::SupportedOps {
+    self.inner.supported_ops()
+  }
+  fn realpath(&self, url: url::Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::RealpathResult>> {
+    self.realpath_calls.fetch_add(1, Ordering::Relaxed);
+    self.inner.realpath(url, ctx)
+  }
+  fn stat(&self, url: url::Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::Stats>> {
+    self.inner.stat(url, follow, ctx)
+  }
+  fn read(&self, url: url::Url, opts: cordis_fs::ReadOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ReadResult>> {
+    self.inner.read(url, opts, ctx)
+  }
+  fn resolve_and_stat(&self, url: url::Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ResolveAndStatResult>> {
+    self.inner.resolve_and_stat(url, follow, ctx)
+  }
+  fn resolve_and_stat_batch(&self, urls: &[url::Url], opts: cordis_fs::StatOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, Vec<cordis_fs::FsResult<cordis_fs::ResolveAndStatResult>>> {
+    self.inner.resolve_and_stat_batch(urls, opts, ctx)
+  }
+  fn resolve_and_open_batch(
+    &self, urls: &[url::Url], opts: cordis_fs::StatOptions, inline_limit: usize, ctx: &cordis_fs::OpContext,
+  ) -> cordis_fs::BoxFuture<'_, Vec<cordis_fs::FsResult<cordis_fs::ResolveAndOpenResult>>> {
+    self.inner.resolve_and_open_batch(urls, opts, inline_limit, ctx)
+  }
+}
+
+#[cfg(all(unix, feature = "static-files"))]
+#[tokio::test]
+async fn static_files_and_rooted_single_file_hit_root_cache_without_redundant_realpath() {
+  use cordis_server::static_files::{self, StaticConfig};
+
+  let tmp = TempDir::new("root-cache-warm-hits");
+  let v1 = tmp.path().join("v1");
+  let v2 = tmp.path().join("v2");
+  let outside = tmp.path().join("outside");
+  let current = tmp.path().join("current");
+  let next_link = tmp.path().join("current.next");
+  std::fs::create_dir_all(&v1).unwrap();
+  std::fs::create_dir_all(&v2).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+  std::fs::write(v1.join("hello.txt"), b"v1-body").unwrap();
+  std::fs::write(v2.join("hello.txt"), b"v2-body").unwrap();
+  std::fs::write(outside.join("secret.txt"), b"outside-secret").unwrap();
+  std::os::unix::fs::symlink(outside.join("secret.txt"), v1.join("escape.txt")).unwrap();
+  std::os::unix::fs::symlink(&v1, &current).unwrap();
+
+  // 1. Static file middleware on real directory root
+  let static_realpaths = Arc::new(AtomicUsize::new(0));
+  let (ctx_static, srv_static) = in_mem(no_comp_cfg());
+  let fs_static = Fs::new();
+  let _m1 = fs_static.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&static_realpaths) })).unwrap();
+  ctx_static.provide(Arc::new(fs_static)).unwrap();
+  static_files::register(&ctx_static, StaticConfig { root: v1.to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+  let r0 = inject_get_raw(&srv_static, "/hello.txt").await;
+  assert_eq!((r0.status, read_body_bytes(r0.body).await), (200, b"v1-body".to_vec()));
+  assert_eq!(static_realpaths.load(Ordering::Relaxed), 1, "cold static request should call realpath once");
+
+  for _ in 0..5 {
+    let r = inject_get_raw(&srv_static, "/hello.txt").await;
+    assert_eq!((r.status, read_body_bytes(r.body).await), (200, b"v1-body".to_vec()));
+  }
+  // Creating a new file inside root changes dir mtime, but must NOT invalidate RootCache
+  std::fs::write(v1.join("added.txt"), b"added").unwrap();
+  let r_added = inject_get_raw(&srv_static, "/added.txt").await;
+  assert_eq!((r_added.status, read_body_bytes(r_added.body).await), (200, b"added".to_vec()));
+  assert_eq!(static_realpaths.load(Ordering::Relaxed), 1, "warm static requests must not call realpath again");
+
+  // Symlink escape inside root still fails closed
+  let r_esc = inject_get_raw(&srv_static, "/escape.txt").await;
+  assert_eq!(r_esc.status, 403);
+  assert_eq!(static_realpaths.load(Ordering::Relaxed), 1);
+
+  // 2. Rooted Response::send_file and NamedFile::open_for_request share bounded root cache
+  let single_realpaths = Arc::new(AtomicUsize::new(0));
+  let (ctx_single, srv_single) = in_mem(no_comp_cfg());
+  let fs_single = Fs::new();
+  let _m2 = fs_single.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&single_realpaths) })).unwrap();
+  let cur_str = current.to_string_lossy().into_owned();
+
+  let fs_send = fs_single.clone();
+  let root_send = cur_str.clone();
+  let _r_send = srv_single
+    .on(&ctx_single, "GET", "/send/*path", move |req, res| {
+      let fs_send = fs_send.clone();
+      let root_send = root_send.clone();
+      async move {
+        let rel = req.param("path").unwrap_or("").to_owned();
+        let opts = SendFileOptions::new().with_root(root_send);
+        res.send_file(&req, &fs_send, &rel, &opts).await?;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let fs_named = fs_single.clone();
+  let root_named = cur_str.clone();
+  let _r_named = typed_get(&srv_single, &ctx_single, "/named/*path", move |req: Request| {
+    let fs_named = fs_named.clone();
+    let root_named = root_named.clone();
+    async move {
+      let rel = req.param("path").unwrap_or("").to_owned();
+      let opts = SendFileOptions::new().with_root(root_named);
+      NamedFile::open_for_request(&req, &fs_named, &rel, opts).await
+    }
+  });
+
+  // Cold miss populates shared cache
+  let s0 = inject_get_raw(&srv_single, "/send/hello.txt").await;
+  assert_eq!((s0.status, read_body_bytes(s0.body).await), (200, b"v1-body".to_vec()));
+  assert_eq!(single_realpaths.load(Ordering::Relaxed), 1);
+
+  // Subsequent warm send_file and NamedFile requests reuse shared cache without realpath
+  for _ in 0..4 {
+    let s = inject_get_raw(&srv_single, "/send/hello.txt").await;
+    assert_eq!((s.status, read_body_bytes(s.body).await), (200, b"v1-body".to_vec()));
+    let n = inject_get_raw(&srv_single, "/named/hello.txt").await;
+    assert_eq!((n.status, read_body_bytes(n.body).await), (200, b"v1-body".to_vec()));
+  }
+  assert_eq!(single_realpaths.load(Ordering::Relaxed), 1, "warm rooted send_file/NamedFile must not call realpath again");
+
+  // Symlink escape inside symlinked root fails closed
+  let s_esc = inject_get_raw(&srv_single, "/send/escape.txt").await;
+  assert_eq!(s_esc.status, 403);
+  let n_esc = inject_get_raw(&srv_single, "/named/escape.txt").await;
+  assert_eq!(n_esc.status, 403);
+
+  // Atomic symlink root swap: current -> v2 invalidates cache and serves v2
+  std::os::unix::fs::symlink(&v2, &next_link).unwrap();
+  std::fs::rename(&next_link, &current).unwrap();
+  let s_v2 = inject_get_raw(&srv_single, "/send/hello.txt").await;
+  assert_eq!((s_v2.status, read_body_bytes(s_v2.body).await), (200, b"v2-body".to_vec()));
+  assert_eq!(single_realpaths.load(Ordering::Relaxed), 2, "symlink swap must trigger a single re-resolve");
+  let n_v2 = inject_get_raw(&srv_single, "/named/hello.txt").await;
+  assert_eq!((n_v2.status, read_body_bytes(n_v2.body).await), (200, b"v2-body".to_vec()));
+  assert_eq!(single_realpaths.load(Ordering::Relaxed), 2, "warm requests after swap must hit cache again");
+
+  // Deleting the root fails closed
+  std::fs::remove_file(&current).unwrap();
+  let s_gone = inject_get_raw(&srv_single, "/send/hello.txt").await;
+  assert_eq!(s_gone.status, 404);
+
+  // 3. Shared cache must not leak confinement or provider config across distinct Fs instances
+  let fs_limited = Fs::new();
+  let _m3 = fs_limited.mount("file:///", Arc::new(LocalFs::new().with_max_read_bytes(2))).unwrap();
+  let err = NamedFile::open_with_options(&fs_limited, "hello.txt", SendFileOptions::new().with_root(v1.to_string_lossy().into_owned())).await;
+  assert!(err.is_err(), "distinct Fs with max_read_bytes must not bypass its provider via shared cache");
+}
