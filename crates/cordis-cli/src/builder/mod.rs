@@ -527,7 +527,8 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
 mod exec;
 mod validate;
 #[cfg(feature = "json")]
-use exec::format_build_summary_json;
+#[doc(hidden)]
+pub use exec::format_build_summary_json;
 use exec::{build_single_plugin_with_timeout, prepare_filtered_builds_async};
 pub(crate) use exec::{check_unselected_signed, prepare_builds_async, select_plugin_ids};
 pub use exec::{collect_build_trust_keys, collect_build_trust_keys_for_options};

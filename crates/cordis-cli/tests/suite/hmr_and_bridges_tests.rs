@@ -3123,3 +3123,81 @@ fn sidecar_manifest_wasm_name_handles_non_ascii_without_panicking() {
   assert_eq!(WasmHmr::sidecar_manifest_wasm_name("plugin.manifest.json"), None);
   assert_eq!(WasmHmr::sidecar_manifest_wasm_name(".manifest.postcard"), None);
 }
+
+#[cfg(feature = "hmr")]
+#[test]
+fn hmr_encode_sse_matches_exact_json_wire_format_for_all_variants() {
+  use cordis_cli::HmrEventEnvelope;
+
+  let cases: Vec<(HmrEventEnvelope, serde_json::Value)> = vec![
+    (
+      HmrEventEnvelope { seq: 1, timestamp_ms: 1001, event: ReloadEvent::Connected { latest_seq: 42 } },
+      serde_json::json!({ "seq": 1, "timestamp_ms": 1001, "type": "connected", "event": { "latest_seq": 42 } }),
+    ),
+    (
+      HmrEventEnvelope { seq: 2, timestamp_ms: 1002, event: ReloadEvent::FullReload { reason: "lagged 3 \"quoted\"\nline".into() } },
+      serde_json::json!({ "seq": 2, "timestamp_ms": 1002, "type": "full-reload", "event": { "reason": "lagged 3 \"quoted\"\nline" } }),
+    ),
+    (
+      HmrEventEnvelope { seq: 3, timestamp_ms: 1003, event: ReloadEvent::Reloaded { path: "/app/a.wasm".into(), plugin_name: "alpha".into(), replaced_fibers: 2 } },
+      serde_json::json!({
+        "seq": 3,
+        "timestamp_ms": 1003,
+        "type": "reloaded",
+        "event": { "path": "/app/a.wasm", "plugin_name": "alpha", "replaced_fibers": 2 }
+      }),
+    ),
+    (
+      HmrEventEnvelope {
+        seq: 4,
+        timestamp_ms: 1004,
+        event: ReloadEvent::Failed {
+          path: "/app/b.wasm".into(),
+          error: ReloadError { phase: ReloadErrorPhase::SettleRollback, plugin_name: "beta".into(), path: "/app/b.wasm".into(), message: "boom".into(), fiber_ids: vec![7, 9] },
+        },
+      },
+      serde_json::json!({
+        "seq": 4,
+        "timestamp_ms": 1004,
+        "type": "failed",
+        "event": {
+          "path": "/app/b.wasm",
+          "error": {
+            "phase": "settle_rollback",
+            "plugin_name": "beta",
+            "path": "/app/b.wasm",
+            "message": "boom",
+            "fiber_ids": [7, 9]
+          }
+        }
+      }),
+    ),
+    (
+      HmrEventEnvelope { seq: 5, timestamp_ms: 1005, event: ReloadEvent::Skipped { path: "/app/c.wasm".into(), reason: "unchanged".into() } },
+      serde_json::json!({ "seq": 5, "timestamp_ms": 1005, "type": "skipped", "event": { "path": "/app/c.wasm", "reason": "unchanged" } }),
+    ),
+    (
+      HmrEventEnvelope { seq: 6, timestamp_ms: 1006, event: ReloadEvent::Custom { event: "tpl:reload".into(), payload: "/index.cordis".into() } },
+      serde_json::json!({ "seq": 6, "timestamp_ms": 1006, "type": "custom", "event": { "event": "tpl:reload", "payload": "/index.cordis" } }),
+    ),
+    (
+      HmrEventEnvelope { seq: 7, timestamp_ms: 1007, event: ReloadEvent::CssUpdated { path: "/app/main.css".into(), href: "/main.css".into(), timestamp_ms: 9999 } },
+      serde_json::json!({
+        "seq": 7,
+        "timestamp_ms": 1007,
+        "type": "css-update",
+        "event": { "path": "/app/main.css", "href": "/main.css", "timestamp_ms": 9999 }
+      }),
+    ),
+  ];
+
+  for (env, expected) in cases {
+    let raw = String::from_utf8(HmrHttpControl::encode_sse(&env).unwrap().into_bytes().to_vec()).unwrap();
+    let expected_prefix = format!("id: {}\nevent: {}\ndata: ", env.seq, env.event.event_type());
+    assert!(raw.starts_with(&expected_prefix), "unexpected SSE header: {raw:?}");
+    assert!(raw.ends_with("\n\n"), "SSE frame must end with blank line: {raw:?}");
+    let json_str = &raw[expected_prefix.len()..raw.len() - 2];
+    let parsed: serde_json::Value = serde_json::from_str(json_str).expect("valid SSE JSON payload");
+    assert_eq!(parsed, expected, "SSE payload wire mismatch for {}", env.event.event_type());
+  }
+}

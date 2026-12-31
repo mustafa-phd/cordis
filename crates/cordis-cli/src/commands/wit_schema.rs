@@ -160,14 +160,17 @@ pub fn run_manifest_output(action: &ManifestAction) -> Result<CommandOutput, Str
       if *json { emit_manifest_json("inspect", &m, true) } else { Ok(CommandOutput::Payload(format!("Manifest: {path}\nName    : {}\nInject  : {:?}", m.name, m.inject))) }
     }
     ManifestAction::Validate { path, json } => {
+      #[derive(Serialize)]
+      struct ManifestValidateJson<'a> {
+        path: &'a str,
+        name: &'a str,
+        valid: bool,
+      }
       let m = load_wasm_manifest_file(Path::new(path))?;
       if !*json {
         return Ok(CommandOutput::Status(format!("OK: valid WASM manifest {path} ({})", m.name)));
       }
-      #[cfg(feature = "json")]
-      return emit_manifest_json("validate", &serde_json::json!({ "path": path, "name": m.name, "valid": true }), false);
-      #[cfg(not(feature = "json"))]
-      emit_manifest_json("validate", &(), false)
+      emit_manifest_json("validate", &ManifestValidateJson { path, name: &m.name, valid: true }, false)
     }
   }
 }

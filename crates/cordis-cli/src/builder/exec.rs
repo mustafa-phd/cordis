@@ -92,18 +92,35 @@ pub(super) async fn build_single_plugin_with_timeout(
   Ok(PluginBuildSuccess { id: spec.id.clone(), output_path: spec.output_path.clone(), bytes: byte_len, duration_ms: start.elapsed().as_millis() as u64, signed })
 }
 #[cfg(feature = "json")]
-pub(super) fn format_build_summary_json(sum: &BuildSummary) -> BuildResult<String> {
-  let outcomes: Vec<_> = sum
-    .outcomes
-    .iter()
-    .map(|o| match o {
-      PluginBuildOutcome::Success(s) => {
-        serde_json::json!({"status": "success", "id": s.id, "output_path": s.output_path.to_string_lossy(), "bytes": s.bytes, "duration_ms": s.duration_ms, "signed": s.signed})
-      }
-      PluginBuildOutcome::Failed { id, error } => serde_json::json!({"status": "failed", "id": id, "error": error.to_string()}),
-    })
-    .collect();
-  serde_json::to_string_pretty(&serde_json::json!({"ok": sum.all_succeeded(), "outcomes": outcomes})).map_err(bmsg)
+#[doc(hidden)]
+pub fn format_build_summary_json(sum: &BuildSummary) -> BuildResult<String> {
+  struct DisplayStr<'a>(&'a dyn fmt::Display);
+  impl serde::Serialize for DisplayStr<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      serializer.collect_str(self.0)
+    }
+  }
+  #[derive(serde::Serialize)]
+  #[serde(tag = "status", rename_all = "lowercase")]
+  enum OutcomeJson<'a> {
+    Success { id: &'a str, output_path: std::borrow::Cow<'a, str>, bytes: usize, duration_ms: u64, signed: bool },
+    Failed { id: &'a str, error: DisplayStr<'a> },
+  }
+  struct OutcomesJson<'a>(&'a [PluginBuildOutcome]);
+  impl serde::Serialize for OutcomesJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      serializer.collect_seq(self.0.iter().map(|o| match o {
+        PluginBuildOutcome::Success(s) => OutcomeJson::Success { id: &s.id, output_path: s.output_path.to_string_lossy(), bytes: s.bytes, duration_ms: s.duration_ms, signed: s.signed },
+        PluginBuildOutcome::Failed { id, error } => OutcomeJson::Failed { id, error: DisplayStr(error) },
+      }))
+    }
+  }
+  #[derive(serde::Serialize)]
+  struct BuildSummaryJson<'a> {
+    ok: bool,
+    outcomes: OutcomesJson<'a>,
+  }
+  serde_json::to_string_pretty(&BuildSummaryJson { ok: sum.all_succeeded(), outcomes: OutcomesJson(&sum.outcomes) }).map_err(bmsg)
 }
 pub(crate) fn select_plugin_ids<'a>(specs: &[ResolvedPluginBuild], plugins: &'a [String], config_path: &str) -> BuildResult<HashSet<&'a str>> {
   let available: HashSet<&str> = specs.iter().map(|s| s.id.as_str()).collect();

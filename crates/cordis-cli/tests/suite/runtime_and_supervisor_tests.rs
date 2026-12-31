@@ -994,6 +994,11 @@ async fn supervisor_worker_helper() {
       std::future::pending::<()>().await;
     }
     "shared_reload" => {
+      if let Ok(rec) = std::env::var("CORDIS_TEST_SOCK_RECORD_FILE") {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(rec).unwrap();
+        writeln!(f, "{}", sock_path.display()).unwrap();
+      }
       if bootstrap.shared.entries.get("generation").map(Vec::as_slice) == Some(b"1".as_slice()) {
         assert!(bootstrap.shared.start_time_ms > 0);
         write_frame(&mut stream, &IpcMessage::Exit(ExitPayload { signal: None, reason: Some("shared state verified".into()) }), DEFAULT_MAX_FRAME_SIZE).await.unwrap();
@@ -2020,4 +2025,29 @@ async fn template_dir_confinement_errors_use_plain_language() {
       assert!(!err.contains(raw_debug), "{label}: error must not leak raw debug token `{raw_debug}`: {err}");
     }
   }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervisor_async_ipc_bind_and_cleanup_removes_socket_and_dir_across_reload() {
+  let dir = TestProject::new("sup-async-ipc-bind-cleanup");
+  let sock_record = dir.join("recorded_sockets.txt");
+  let mut spec = worker_launch_spec(dir.path(), "shared_reload");
+  spec.extra_env.push(("CORDIS_TEST_SOCK_RECORD_FILE".into(), ps(&sock_record)));
+  let outcome = tokio::time::timeout(
+    Duration::from_secs(10),
+    Supervisor::new(WorkerConfig { daemon: DaemonConfig { enabled: true, auto_restart: true, ..DaemonConfig::default() }, ..WorkerConfig::default() }, spec).run(),
+  )
+  .await
+  .expect("supervisor async ipc lifecycle timeout")
+  .expect("supervisor async ipc lifecycle succeeded");
+  assert_eq!(outcome.exit_code, 0);
+  assert_eq!(outcome.restarts, 1);
+
+  let recorded: Vec<String> = rd(&sock_record).lines().map(str::to_owned).collect();
+  assert_eq!(recorded.len(), 2, "expected 2 socket bind/accept cycles across reload, got: {recorded:?}");
+  assert_eq!(recorded[0], recorded[1], "supervisor should reuse private socket path across reload");
+  let sock_path = PathBuf::from(&recorded[0]);
+  assert!(!sock_path.exists(), "socket file must be unlinked after supervisor exit: {}", sock_path.display());
+  assert!(!sock_path.parent().unwrap().exists(), "private socket dir must be removed after supervisor exit");
 }
