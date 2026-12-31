@@ -324,3 +324,64 @@ fn postcard_framed_record_roundtrip_and_exact_max_bytes_boundary() {
   let decoded_unsorted: Bindings = postcard::from_bytes(&postcard::to_allocvec(&RawMap(&unsorted_wire)).unwrap()).unwrap();
   assert_eq!(decoded_unsorted.iter().collect::<Vec<_>>(), vec![("a", &LogValue::String("second".into())), ("z", &LogValue::Int(1))]);
 }
+
+#[test]
+fn multilayer_bindings_override_precedence_postcard_parity_and_depth_guard() {
+  use cordis_logger::{DEFAULT_MAX_POSTCARD_DEPTH, EncodeScratch, FormatOptions, OutputFormat, Span, encode_record_into};
+
+  let (svc, cap) = crate::common::new_test_service(0, LoggerLevel::Trace);
+  let root = Span::named_with_fields("root", [("a", LogValue::from("root")), ("k1", LogValue::Int(1)), ("override_all", LogValue::from("root")), ("override_mid", LogValue::from("root"))]);
+  let mid = root.child_named_with_fields("mid", [("k2", LogValue::Int(2)), ("override_all", LogValue::from("mid")), ("override_mid", LogValue::from("mid"))]);
+  let leaf = mid.child_named_with_fields("leaf", [("k3", LogValue::Int(3)), ("override_all", LogValue::from("leaf")), ("z", LogValue::from("leaf"))]);
+  let child = svc.logger("svc:pc").child([("k4", LogValue::Int(4)), ("override_all", LogValue::from("child")), ("override_child", LogValue::from("child"))]);
+
+  leaf.in_scope(|| {
+    child.log_with_fields(
+      LoggerType::Info,
+      LoggerLevel::Info.as_u8(),
+      vec![LogValue::from("multi")],
+      [("k5", LogValue::Int(5)), ("override_all", LogValue::from("overlay")), ("override_child", LogValue::from("overlay"))],
+    );
+  });
+
+  let multi_msg = cap.take_messages().into_iter().next().expect("captured message");
+  let expected_pairs: Vec<(&str, LogValue)> = vec![
+    ("a", LogValue::from("root")),
+    ("k1", LogValue::Int(1)),
+    ("k2", LogValue::Int(2)),
+    ("k3", LogValue::Int(3)),
+    ("k4", LogValue::Int(4)),
+    ("k5", LogValue::Int(5)),
+    ("override_all", LogValue::from("overlay")),
+    ("override_child", LogValue::from("overlay")),
+    ("override_mid", LogValue::from("mid")),
+    ("z", LogValue::from("leaf")),
+  ];
+  let actual_pairs: Vec<(&str, LogValue)> = multi_msg.bindings.iter().map(|(k, v)| (k, v.clone())).collect();
+  assert_eq!(actual_pairs, expected_pairs);
+  assert_eq!(multi_msg.bindings.len(), expected_pairs.len());
+
+  let mut single_msg = multi_msg.clone();
+  single_msg.bindings = Bindings::from_iter(expected_pairs.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
+
+  // Exact byte parity between multi-layer and single-layer Postcard encoding (both to_postcard and framed encode_record_into).
+  let multi_pc = multi_msg.to_postcard().unwrap();
+  let single_pc = single_msg.to_postcard().unwrap();
+  assert_eq!(multi_pc, single_pc);
+  assert_eq!(Message::from_postcard(&multi_pc).unwrap(), single_msg);
+
+  let opts = FormatOptions { format: OutputFormat::Postcard, ..FormatOptions::default() };
+  let (mut s_multi, mut s_single) = (EncodeScratch::new(256), EncodeScratch::new(256));
+  encode_record_into(opts, &multi_msg, &mut s_multi).unwrap();
+  encode_record_into(opts, &single_msg, &mut s_single).unwrap();
+  assert_eq!(s_multi.as_bytes(), s_single.as_bytes());
+
+  // Depth error in multi-layer Postcard takes precedence over MaxBytes (when max_bytes >= 4).
+  let too_deep = make_nested_array(DEFAULT_MAX_POSTCARD_DEPTH + 1);
+  let mut deep_msg = single_msg.clone();
+  deep_msg.bindings = Bindings::from_iter([("deep", too_deep)]);
+  assert!(matches!(deep_msg.to_postcard(), Err(postcard::Error::SerdeSerCustom)));
+  let mut tiny = EncodeScratch::with_max_bytes(16, 16);
+  let err = encode_record_into(opts, &deep_msg, &mut tiny).unwrap_err();
+  assert_eq!(err, format!("log value nesting depth exceeds maximum of {DEFAULT_MAX_POSTCARD_DEPTH}"));
+}

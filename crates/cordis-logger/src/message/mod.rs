@@ -380,6 +380,21 @@ impl Bindings {
   pub(crate) fn try_for_each_entry<E>(&self, mut f: impl FnMut(&str, &LogValue) -> Result<(), E>) -> Result<(), E> {
     if let Some(entries) = self.single_slice() { entries.iter().try_for_each(|(k, v)| f(k, v)) } else { self.iter().try_for_each(|(k, v)| f(k, v)) }
   }
+  pub(crate) fn prepare_validated<E>(&self, mut check: impl FnMut(&LogValue) -> Result<(), E>) -> Result<PreparedBindings<'_>, E> {
+    if let Some(entries) = self.single_slice() {
+      for (_, v) in entries {
+        check(v)?;
+      }
+      return Ok(PreparedBindings::Single(entries));
+    }
+    let cap = self.overlay.len().saturating_add(self.parent.as_deref().map_or(0, |p| p.entries.len())).saturating_add(if self.span.is_some() { 16 } else { 0 }).min(MAX_LOG_BINDINGS);
+    let mut merged = Vec::with_capacity(cap);
+    for (k, v) in self.iter() {
+      check(v)?;
+      merged.push((k, v));
+    }
+    Ok(PreparedBindings::Merged(merged))
+  }
   pub fn get(&self, key: &str) -> Option<&LogValue> {
     [Some(self.overlay.as_slice()), self.parent.as_deref().map(|p| p.entries.as_slice())]
       .into_iter()
@@ -409,29 +424,67 @@ impl Bindings {
 const MAX_ITER_LAYERS: usize = MAX_SPAN_CHAIN_DEPTH + 2;
 pub struct MergedLayersIter<'a, const N: usize> {
   layers: [&'a [(String, LogValue)]; N],
-  count: u8,
+  active: u32,
 }
 impl<'a, const N: usize> MergedLayersIter<'a, N> {
   #[inline]
   pub(crate) const fn from_layers(layers: [&'a [(String, LogValue)]; N], count: u8) -> Self {
-    Self { layers, count }
+    const { assert!(N <= u32::BITS as usize) };
+    let active = match 1u32.checked_shl(count as u32) {
+      Some(bit) => bit - 1,
+      None => u32::MAX,
+    };
+    Self { layers, active }
   }
 }
 impl<'a, const N: usize> Iterator for MergedLayersIter<'a, N> {
   type Item = (&'a str, &'a LogValue);
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    let layers = &mut self.layers[..self.count as usize];
-    let key = layers.iter().filter_map(|l| l.first().map(|e| e.0.as_str())).min()?;
-    let mut val = None;
-    for layer in layers.iter_mut() {
-      if let Some((first, rest)) = layer.split_first()
-        && first.0.as_str() == key
-      {
-        (*layer, val) = (rest, Some(&first.1));
+    let mut rem = self.active;
+    if rem == 0 {
+      return None;
+    }
+    let mut best: Option<(&'a str, &'a LogValue)> = None;
+    let mut mask = 0u32;
+    while rem != 0 {
+      let i = rem.trailing_zeros() as usize;
+      rem &= rem - 1;
+      let Some((k, v)) = self.layers[i].first() else {
+        self.active &= !(1u32 << i);
+        continue;
+      };
+      let k = k.as_str();
+      match best {
+        None => {
+          best = Some((k, v));
+          mask = 1u32 << i;
+        }
+        Some((cur, _)) => match k.cmp(cur) {
+          std::cmp::Ordering::Less => {
+            best = Some((k, v));
+            mask = 1u32 << i;
+          }
+          std::cmp::Ordering::Equal => {
+            best = Some((cur, v));
+            mask |= 1u32 << i;
+          }
+          std::cmp::Ordering::Greater => {}
+        },
       }
     }
-    val.map(|v| (key, v))
+    let (key, val) = best?;
+    while mask != 0 {
+      let i = mask.trailing_zeros() as usize;
+      mask &= mask - 1;
+      if let Some((_, rest)) = self.layers[i].split_first() {
+        self.layers[i] = rest;
+        if rest.is_empty() {
+          self.active &= !(1u32 << i);
+        }
+      }
+    }
+    Some((key, val))
   }
 }
 pub type BindingsIter<'a> = MergedLayersIter<'a, MAX_ITER_LAYERS>;
@@ -473,13 +526,41 @@ impl<K: Into<String>> FromIterator<(K, LogValue)> for Bindings {
   }
 }
 
-impl Serialize for Bindings {
+pub(crate) enum PreparedBindings<'a> {
+  Single(&'a [(String, LogValue)]),
+  Merged(Vec<(&'a str, &'a LogValue)>),
+}
+impl Serialize for PreparedBindings<'_> {
   #[inline]
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeMap as _;
-    let mut map = serializer.serialize_map(Some(self.len()))?;
-    self.try_for_each_entry(|k, v| map.serialize_entry(k, v))?;
-    map.end()
+    match self {
+      Self::Single(entries) => {
+        let mut map = serializer.serialize_map(Some(entries.len()))?;
+        for (k, v) in *entries {
+          map.serialize_entry(k.as_str(), v)?;
+        }
+        map.end()
+      }
+      Self::Merged(entries) => {
+        let mut map = serializer.serialize_map(Some(entries.len()))?;
+        for &(k, v) in entries {
+          map.serialize_entry(k, v)?;
+        }
+        map.end()
+      }
+    }
+  }
+}
+
+impl Serialize for Bindings {
+  #[inline]
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    let prepared = match self.single_slice() {
+      Some(entries) => PreparedBindings::Single(entries),
+      None => PreparedBindings::Merged(self.iter().collect()),
+    };
+    prepared.serialize(serializer)
   }
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -504,29 +585,35 @@ pub struct Message {
   pub thread_name: Option<Arc<str>>,
 }
 #[derive(Serialize)]
-struct MessageWire<N, A, B, SN, SNS, TS, F, TN> {
+struct MessageWire<'a, B> {
   sn: u64,
   ts: u64,
-  name: N,
+  name: &'a Arc<str>,
   #[serde(rename = "type")]
   kind: LoggerType,
   level: u8,
-  args: A,
+  args: &'a [LogValue],
   bindings: B,
   trace_id: Option<[u8; 16]>,
   span_id: Option<[u8; 8]>,
   parent_span_id: Option<[u8; 8]>,
   trace_flags: u8,
-  span_name: SN,
-  span_names: SNS,
-  tracestate: TS,
-  file: F,
+  span_name: &'a Option<Arc<str>>,
+  span_names: &'a Option<Arc<[Arc<str>]>>,
+  tracestate: &'a Option<Arc<TraceState>>,
+  file: Option<&'a str>,
   line: Option<u32>,
   thread_id: Option<u64>,
-  thread_name: TN,
+  thread_name: Option<&'a str>,
 }
 impl Serialize for Message {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    self.wire_with_bindings(&self.bindings).serialize(serializer)
+  }
+}
+impl Message {
+  #[inline]
+  fn wire_with_bindings<B: Serialize>(&self, bindings: B) -> MessageWire<'_, B> {
     MessageWire {
       sn: self.sn,
       ts: self.ts,
@@ -534,7 +621,7 @@ impl Serialize for Message {
       kind: self.kind,
       level: self.level,
       args: self.args.as_slice(),
-      bindings: &self.bindings,
+      bindings,
       trace_id: self.trace_id,
       span_id: self.span_id,
       parent_span_id: self.parent_span_id,
@@ -547,10 +634,11 @@ impl Serialize for Message {
       thread_id: self.thread_id,
       thread_name: self.thread_name.as_deref(),
     }
-    .serialize(serializer)
   }
-}
-impl Message {
+  pub(crate) fn prepare_postcard_wire<E>(&self, mut check: impl FnMut(&LogValue) -> Result<(), E>) -> Result<impl Serialize + '_, E> {
+    self.args.iter().try_for_each(&mut check)?;
+    Ok(self.wire_with_bindings(self.bindings.prepare_validated(check)?))
+  }
   #[inline]
   pub fn span_names(&self) -> &[Arc<str>] {
     self.span_names.as_deref().filter(|ns| !ns.is_empty()).unwrap_or(self.span_name.as_slice())
@@ -594,9 +682,9 @@ impl Message {
       .saturating_add(self.bindings.approx_bytes())
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-    crate::format::check_msg_depth(self).map_err(|_| postcard::Error::SerdeSerCustom)?;
+    let wire = self.prepare_postcard_wire(crate::format::check_val_depth).map_err(|_| postcard::Error::SerdeSerCustom)?;
     let mut out = Vec::with_capacity(128);
-    cordis_integrity::codec::encode_postcard_into_bounded(self, &mut out, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES).map(|()| out).map_err(|e| match e {
+    cordis_integrity::codec::encode_postcard_into_bounded(&wire, &mut out, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES).map(|()| out).map_err(|e| match e {
       PostcardDecodeError::PayloadTooLarge { .. } => postcard::Error::SerializeBufferFull,
       PostcardDecodeError::Postcard(err) => err,
       _ => postcard::Error::SerdeSerCustom,

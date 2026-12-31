@@ -781,3 +781,79 @@ fn bench_span_contention_and_lifecycle() {
     black_box(SpanContext::current());
   });
 }
+
+fn build_multilayer_msg(span_layers: usize) -> Arc<Message> {
+  let (svc, cap) = common::new_test_service(0, LoggerLevel::Trace);
+  let mut span = Span::named_with_fields("span_0", [("env", LogValue::from("prod")), ("layer_00", LogValue::Int(0)), ("shared", LogValue::from("root"))]);
+  for i in 1..span_layers {
+    span = span.child_named_with_fields(format!("span_{i}"), [(format!("layer_{i:02}"), LogValue::Int(i as i64)), ("shared".into(), LogValue::from(format!("span_{i}")))]);
+  }
+  let child = svc.logger("http:router").child([("method", LogValue::from("POST")), ("path", LogValue::from("/api/v1/orders")), ("shared", LogValue::from("child"))]);
+  span.in_scope(|| {
+    child.log_with_fields(
+      LoggerType::Info,
+      LoggerLevel::Info.as_u8(),
+      vec![LogValue::from("request completed"), LogValue::Uint(200), LogValue::Bool(true)],
+      [("req_id", LogValue::from("req-0192837465")), ("status", LogValue::Int(200)), ("shared", LogValue::from("overlay"))],
+    );
+  });
+  cap.snapshot().into_iter().next().expect("captured multilayer message")
+}
+
+#[test]
+#[ignore = "multi-layer bindings benchmark; run with cargo test --release --all-features -p cordis-logger --test perf_bench bench_multilayer_bindings_encode -- --exact --ignored --nocapture --test-threads=1"]
+fn bench_multilayer_bindings_encode() {
+  let single = ascii_msg();
+  let ml6 = build_multilayer_msg(4);
+  let ml12 = build_multilayer_msg(10);
+  let mut scratch = EncodeScratch::new(1024);
+
+  let opts_pc = FormatOptions { format: OutputFormat::Postcard, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ..FormatOptions::default() };
+
+  bench("ml6_iter", 200_000, || {
+    black_box(ml6.bindings.iter().count());
+  });
+  bench("ml12_iter", 100_000, || {
+    black_box(ml12.bindings.iter().count());
+  });
+
+  #[cfg(feature = "json")]
+  {
+    use cordis_logger::JsonFormatOptions;
+    let opts_json_nested = FormatOptions { format: OutputFormat::Json, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ..FormatOptions::default() };
+    let opts_json_flat = opts_json_nested.with_json_options(JsonFormatOptions::GCP);
+
+    bench("single_json_nested", 100_000, || {
+      encode_record_into(opts_json_nested, &single, &mut scratch).unwrap();
+      black_box(scratch.as_bytes().len());
+    });
+    bench("ml6_json_nested", 50_000, || {
+      encode_record_into(opts_json_nested, &ml6, &mut scratch).unwrap();
+      black_box(scratch.as_bytes().len());
+    });
+    bench("ml6_json_flat", 50_000, || {
+      encode_record_into(opts_json_flat, &ml6, &mut scratch).unwrap();
+      black_box(scratch.as_bytes().len());
+    });
+    bench("ml12_json_nested", 25_000, || {
+      encode_record_into(opts_json_nested, &ml12, &mut scratch).unwrap();
+      black_box(scratch.as_bytes().len());
+    });
+  }
+
+  bench("single_postcard_framed", 100_000, || {
+    encode_record_into(opts_pc, &single, &mut scratch).unwrap();
+    black_box(scratch.as_bytes().len());
+  });
+  bench("ml6_postcard_framed", 50_000, || {
+    encode_record_into(opts_pc, &ml6, &mut scratch).unwrap();
+    black_box(scratch.as_bytes().len());
+  });
+  bench("ml6_to_postcard", 50_000, || {
+    black_box(ml6.to_postcard().unwrap().len());
+  });
+  bench("ml12_postcard_framed", 25_000, || {
+    encode_record_into(opts_pc, &ml12, &mut scratch).unwrap();
+    black_box(scratch.as_bytes().len());
+  });
+}
