@@ -19,7 +19,7 @@ use crate::tls::build_ntex_tls_server_config;
 use crate::{extract::Handler, protocol::*, wasm::*};
 use ::ntex::http::header::HeaderName;
 use cordis_core::lock::{lock, read, write};
-use cordis_core::{Context, EffectOutput, Service};
+use cordis_core::{CachePadded, Context, EffectOutput, Service};
 use futures_util::future::BoxFuture;
 use group::{derive_from_outer, join_prefix, run_on_send_hooks, run_pre_handlers, typed_wasm_middleware, wrap_with_hooks};
 use router::{UrlParam, prefix_from_path};
@@ -242,8 +242,8 @@ impl Server {
       dispatch_pub: RwLock::new(Arc::new(DispatchSnapshot::default())),
       dispatch_write: Mutex::new(DispatchMutable::default()),
       runtime: Mutex::new(None),
-      active: state::CachePadded::new(AtomicUsize::new(0)),
-      req_id: state::CachePadded::new(std::sync::atomic::AtomicU64::new(0)),
+      active: CachePadded::new(AtomicUsize::new(0)),
+      req_id: CachePadded::new(std::sync::atomic::AtomicU64::new(0)),
     });
     Self { state }
   }
