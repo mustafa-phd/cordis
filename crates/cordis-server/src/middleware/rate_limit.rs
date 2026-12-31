@@ -1,7 +1,9 @@
 use super::forwarded::TrustProxyConfig;
-use cordis_core::{FastBuildHasher, FastMap, lock::lock};
+use cordis_core::{CachePadded, FastBuildHasher, lock::lock};
 use serde::{Deserialize, Serialize};
-use std::hash::{BuildHasher, Hash};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry as MapEntry;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{borrow::Borrow, net::IpAddr};
@@ -15,11 +17,42 @@ const LIST_ACTIVE: usize = 0;
 const LIST_THROTTLED: usize = 1;
 const LIST_EXP: usize = 2;
 type List = (u32, u32);
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+impl Hasher for IdentityHasher {
+  #[inline(always)]
+  fn finish(&self) -> u64 {
+    self.0
+  }
+  #[inline(always)]
+  fn write(&mut self, bytes: &[u8]) {
+    for &b in bytes {
+      self.0 = self.0.wrapping_mul(0x100000001b3) ^ u64::from(b);
+    }
+  }
+  #[inline(always)]
+  fn write_u64(&mut self, i: u64) {
+    self.0 = i;
+  }
+}
+#[derive(Clone, Default)]
+struct IdentityBuildHasher;
+impl BuildHasher for IdentityBuildHasher {
+  type Hasher = IdentityHasher;
+  #[inline(always)]
+  fn build_hasher(&self) -> IdentityHasher {
+    IdentityHasher(0)
+  }
+}
+
 struct Entry<K> {
   count: u64,
   exp: Instant,
-  throttled: bool,
+  hash: u64,
   links: [(u32, u32); 2],
+  hash_next: u32,
+  throttled: bool,
   key: K,
 }
 enum Slot<K> {
@@ -72,15 +105,52 @@ impl<F: Fn(&crate::Request) -> Option<K> + Send + Sync + 'static, K: Eq + Hash +
 }
 struct Shard<K> {
   cap: usize,
-  map: FastMap<K, u32>,
+  len: usize,
+  map: HashMap<u64, u32, IdentityBuildHasher>,
   slots: Vec<Slot<K>>,
   free_head: u32,
   lists: [List; 3],
   head_exp: Option<Instant>,
 }
-impl<K: Eq + Hash + Clone> Shard<K> {
+const _: () = {
+  assert!(align_of::<CachePadded<Mutex<Shard<()>>>>() == 64);
+  assert!(size_of::<CachePadded<Mutex<Shard<()>>>>() >= 64);
+  assert!(size_of::<CachePadded<Mutex<Shard<()>>>>().is_multiple_of(64));
+};
+impl<K: Eq + Hash> Shard<K> {
+  #[inline]
   fn entry_mut(&mut self, idx: u32) -> Option<&mut Entry<K>> {
     if let Slot::Occupied(e) = self.slots.get_mut(idx as usize)? { Some(e) } else { None }
+  }
+  #[inline]
+  fn index_insert(&mut self, hash: u64, idx: u32) {
+    if let Some(prev_head) = self.map.insert(hash, idx)
+      && let Some(e) = self.entry_mut(idx)
+    {
+      e.hash_next = prev_head;
+    }
+  }
+  #[inline]
+  fn index_remove(&mut self, hash: u64, target_idx: u32, target_next: u32) {
+    let MapEntry::Occupied(mut occ) = self.map.entry(hash) else { return };
+    let head = *occ.get();
+    if head == target_idx {
+      if target_next == NONE {
+        occ.remove();
+      } else {
+        *occ.get_mut() = target_next;
+      }
+      return;
+    }
+    let mut cur = head;
+    while cur != NONE {
+      let Some(e) = self.entry_mut(cur) else { break };
+      if e.hash_next == target_idx {
+        e.hash_next = target_next;
+        return;
+      }
+      cur = e.hash_next;
+    }
   }
   fn unlink_both(&mut self, idx: u32) {
     let Some(Slot::Occupied(e)) = self.slots.get(idx as usize) else { return };
@@ -135,49 +205,53 @@ impl<K: Eq + Hash + Clone> Shard<K> {
       self.unlink_both(idx);
       if let Slot::Occupied(entry) = std::mem::replace(&mut self.slots[idx as usize], Slot::Free { next: self.free_head }) {
         self.free_head = idx;
-        self.map.remove(&entry.key);
+        self.len -= 1;
+        self.index_remove(entry.hash, idx, entry.hash_next);
       }
       popped += 1;
     }
     popped
   }
   #[inline]
-  fn check<L: RateLimitLookup<K>>(&mut self, lookup: L, now: Instant, max: std::num::NonZeroU64, win: Duration) -> RateLimitResult
+  fn check<L: RateLimitLookup<K>>(&mut self, lookup: L, hash: u64, now: Instant, max: std::num::NonZeroU64, win: Duration) -> RateLimitResult
   where
     K: Borrow<L::Key>,
   {
     self.head_exp.is_some_and(|e| now >= e).then(|| self.pop_expired(now, MAX_EXPIRED_POPS_PER_CHECK));
     let (max_val, exp) = (max.get(), now + win);
     let throttled = max_val == 1;
-    if let Some(&idx) = self.map.get(lookup.as_lookup())
-      && let Some(Slot::Occupied(e)) = self.slots.get_mut(idx as usize)
-    {
-      if now < e.exp {
-        let allowed = e.count < max_val;
-        e.count += u64::from(allowed);
-        let res = RateLimitResult { allowed, limit: max_val, remaining: max_val.saturating_sub(e.count), reset_secs: (e.exp - now).as_secs().max(1) };
-        if allowed && e.count == max_val && !e.throttled {
-          e.throttled = true;
-          self.unlink_list(LIST_ACTIVE, LINK_STATE, idx);
-          self.push_list(LIST_THROTTLED, LINK_STATE, idx);
+    let lookup_key = lookup.as_lookup();
+    let mut idx = self.map.get(&hash).copied().unwrap_or(NONE);
+    while idx != NONE {
+      let Some(Slot::Occupied(e)) = self.slots.get_mut(idx as usize) else { break };
+      if e.key.borrow() == lookup_key {
+        if now < e.exp {
+          let allowed = e.count < max_val;
+          e.count += u64::from(allowed);
+          let res = RateLimitResult { allowed, limit: max_val, remaining: max_val.saturating_sub(e.count), reset_secs: (e.exp - now).as_secs().max(1) };
+          if allowed && e.count == max_val && !e.throttled {
+            e.throttled = true;
+            self.unlink_list(LIST_ACTIVE, LINK_STATE, idx);
+            self.push_list(LIST_THROTTLED, LINK_STATE, idx);
+          }
+          return res;
         }
-        return res;
+        self.unlink_both(idx);
+        if let Some(e) = self.entry_mut(idx) {
+          (e.count, e.exp, e.throttled) = (1, exp, throttled);
+        }
+        return self.finalize_window(idx, now, max, exp, throttled);
       }
-      self.unlink_both(idx);
-      if let Some(e) = self.entry_mut(idx) {
-        (e.count, e.exp, e.throttled) = (1, exp, throttled);
-      }
-      return self.finalize_window(idx, now, max, exp, throttled);
+      idx = e.hash_next;
     }
-    let key = lookup.into_owned_key();
-    let entry = Entry { count: 1, exp, throttled, links: [(NONE, NONE); 2], key: key.clone() };
-    let idx = if self.map.len() >= self.cap && self.pop_expired(now, 1) == 0 && (self.lists[LIST_ACTIVE].0 != NONE || self.lists[LIST_THROTTLED].0 != NONE) {
+    let entry = Entry { count: 1, exp, hash, links: [(NONE, NONE); 2], hash_next: NONE, throttled, key: lookup.into_owned_key() };
+    let idx = if self.len >= self.cap && self.pop_expired(now, 1) == 0 && (self.lists[LIST_ACTIVE].0 != NONE || self.lists[LIST_THROTTLED].0 != NONE) {
       let victim = if self.lists[LIST_ACTIVE].0 != NONE { self.lists[LIST_ACTIVE].0 } else { self.lists[LIST_THROTTLED].0 };
       self.unlink_both(victim);
       if let Slot::Occupied(old) = std::mem::replace(&mut self.slots[victim as usize], Slot::Occupied(entry)) {
-        self.map.remove::<K>(&old.key);
+        self.index_remove(old.hash, victim, old.hash_next);
       }
-      self.map.insert(key, victim);
+      self.index_insert(hash, victim);
       return self.finalize_window(victim, now, max, exp, throttled);
     } else if self.free_head != NONE {
       let idx = self.free_head;
@@ -189,7 +263,8 @@ impl<K: Eq + Hash + Clone> Shard<K> {
       self.slots.push(Slot::Occupied(entry));
       (self.slots.len() - 1) as u32
     };
-    self.map.insert(key, idx);
+    self.len += 1;
+    self.index_insert(hash, idx);
     self.finalize_window(idx, now, max, exp, throttled)
   }
 }
@@ -219,7 +294,7 @@ pub struct RateLimitStore<K = Arc<str>> {
   max: u64,
   window: Duration,
   hasher: FastBuildHasher,
-  shards: [Mutex<Shard<K>>; SHARDS],
+  shards: [CachePadded<Mutex<Shard<K>>>; SHARDS],
 }
 impl<K: Eq + Hash + Clone> RateLimitStore<K> {
   pub fn new(cfg: &RateLimitConfig) -> Self {
@@ -230,7 +305,7 @@ impl<K: Eq + Hash + Clone> RateLimitStore<K> {
       hasher: FastBuildHasher::new(),
       shards: std::array::from_fn(|i| {
         let cap = (t / SHARDS + usize::from(i < t % SHARDS)).max(1).min((u32::MAX - 1) as usize);
-        Mutex::new(Shard { cap, map: FastMap::default(), slots: Vec::new(), free_head: NONE, lists: [(NONE, NONE); 3], head_exp: None })
+        CachePadded::new(Mutex::new(Shard { cap, len: 0, map: HashMap::with_hasher(IdentityBuildHasher), slots: Vec::new(), free_head: NONE, lists: [(NONE, NONE); 3], head_exp: None }))
       }),
     }
   }
@@ -245,7 +320,7 @@ impl<K: Eq + Hash + Clone> RateLimitStore<K> {
     let mut hash = self.hasher.hash_one(key.as_lookup());
     hash = (hash ^ (hash >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
     hash ^= hash >> 33;
-    lock(&self.shards[(hash as usize) & (SHARDS - 1)]).check(key, now, max, self.window)
+    lock(&self.shards[((hash >> 32) as usize) & (SHARDS - 1)]).check(key, hash, now, max, self.window)
   }
   #[inline]
   pub fn check<L: RateLimitLookup<K>>(&self, key: L) -> RateLimitResult

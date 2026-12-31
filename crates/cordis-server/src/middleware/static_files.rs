@@ -78,8 +78,8 @@ mod native {
   use crate::http::sanitized_header_value;
   use crate::response::FinalizedBody;
   use crate::response::file::native::{
-    ConfinedRoot, FileProbeBatch, FileServePolicy, RequestFileParams, RootCache, SegBuf, apply_file_outcome, build_precompressed_url, decode_rel, dotfile_err, fs_error_status, prepare_file_outcome,
-    push_segments, request_file_params, resolve_confined_root, resolve_root_url, retry_fs_transient, validate_rel_path,
+    ConfinedRoot, FileProbeBatch, FileServePolicy, RequestFileParams, RootCache, SegBuf, apply_file_outcome, build_precompressed_url, check_single_path_dotfiles, decode_rel, dotfile_err,
+    fs_error_status, prepare_file_outcome, push_segments, request_file_params, resolve_confined_root, resolve_root_url, retry_fs_transient, validate_rel_path,
   };
   use crate::server::router::prefix_from_path;
   use crate::{HttpResponseData, HttpRoute, Request, Response, RouteNext, RouteOptions, Server, ServerError};
@@ -236,7 +236,7 @@ mod native {
             let segs = SegBuf::from_rel_path(&dec);
             check_segments_access(segs.as_slice(), &self.st.excludes, true, self.st.cfg.dotfiles)?;
           } else {
-            ensure!(self.st.cfg.dotfiles == DotfilesPolicy::Allow || !dec.split('/').any(|seg| seg.len() > 1 && seg.starts_with('.')), dotfile_err(self.st.cfg.dotfiles));
+            check_single_path_dotfiles(&dec, self.st.cfg.dotfiles)?;
           }
         } else {
           ensure!(s == root_trimmed, err_excl());

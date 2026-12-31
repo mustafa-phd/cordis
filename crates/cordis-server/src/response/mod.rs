@@ -478,11 +478,7 @@ impl Response {
   }
 
   pub fn set_html_with_options(&self, html: impl Into<String>, opts: &cordis_ssr::RenderOptions) -> &Self {
-    let mut g = lock(&self.slot.inner);
-    Self::apply_ssr_options_inner(&mut g.data, opts);
-    g.set_body(FinalizedBody::from_vec(html.into().into_bytes()));
-    self.slot.finalized.store(true, Ordering::Release);
-    self
+    self.finish_with(|d| Self::apply_ssr_options_inner(d, opts), FinalizedBody::from_vec(html.into().into_bytes()))
   }
 
   fn resolve_ssr_nonce(opts: &mut cordis_ssr::RenderOptions) -> Res<()> {
@@ -493,10 +489,7 @@ impl Response {
   }
 
   fn finish_ssr_stream(&self, opts: &cordis_ssr::RenderOptions, s: BoxByteStream) -> &Self {
-    self.with_data(|d, fin| {
-      Self::apply_ssr_options_inner(d, opts);
-      (d.body, d.trailers, *fin) = (FinalizedBody::Stream { stream: s, content_length: None }, None, true);
-    })
+    self.finish_with(|d| Self::apply_ssr_options_inner(d, opts), FinalizedBody::Stream { stream: s, content_length: None })
   }
 
   pub fn set_prepared_stream(&self, prepared: cordis_ssr::PreparedStream) -> &Self {

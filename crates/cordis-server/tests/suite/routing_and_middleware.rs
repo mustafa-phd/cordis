@@ -5538,3 +5538,128 @@ async fn static_directory_redirect_omits_empty_query_string() {
   }
   dispose(&ctx).await;
 }
+
+#[cfg(feature = "rate-limit")]
+#[test]
+fn rate_limit_hash_collision_chain_eviction_expiry_shard_isolation_and_concurrency() {
+  use cordis_server::rate_limit::RateLimitLookup;
+  use std::hash::{Hash, Hasher};
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  struct CollidingKey(u32);
+  impl Hash for CollidingKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+      state.write_u64(0xdead_beef_cafe_babe);
+    }
+  }
+  impl RateLimitLookup<CollidingKey> for CollidingKey {
+    type Key = CollidingKey;
+    fn as_lookup(&self) -> &Self::Key {
+      self
+    }
+    fn into_owned_key(self) -> CollidingKey {
+      self
+    }
+  }
+
+  // 1. 64-bit hash collision chain: coexistence, len-based cap enforcement, and same-hash eviction.
+  // max_keys = 48 => cap = 3 per shard; all CollidingKey values hash to the exact same 64-bit value.
+  let t0 = Instant::now();
+  let store = RateLimitStore::<CollidingKey>::new(&RateLimitConfig { max: 3, window_ms: 40, max_keys: 48, ..RateLimitConfig::default() });
+  // Exhaust key 1 so it moves to LIST_THROTTLED, while keys 2 and 3 remain active.
+  for expected_rem in [2, 1, 0] {
+    let r = store.check_at(CollidingKey(1), t0);
+    assert!(r.allowed && r.remaining == expected_rem);
+  }
+  assert!(!store.check_at(CollidingKey(1), t0).allowed);
+  assert_eq!(store.check_at(CollidingKey(2), t0).remaining, 2);
+  assert_eq!(store.check_at(CollidingKey(2), t0).remaining, 1);
+  assert_eq!(store.check_at(CollidingKey(3), t0).remaining, 2);
+
+  // Inserting colliding key 4 must enforce shard cap=3 via self.len (even though map.len()==1),
+  // evicting oldest active key 2 while keeping throttled key 1 and active key 3 intact.
+  let r4 = store.check_at(CollidingKey(4), t0);
+  assert!(r4.allowed && r4.remaining == 2);
+  assert!(!store.check_at(CollidingKey(1), t0).allowed, "throttled colliding peer must survive active eviction");
+  let r3 = store.check_at(CollidingKey(3), t0);
+  assert!(r3.allowed && r3.remaining == 1, "active colliding peer must keep its count");
+  // Re-inserting key 2 proves it was evicted (fresh remaining==2) and evicts key 3.
+  let r2_fresh = store.check_at(CollidingKey(2), t0);
+  assert!(r2_fresh.allowed && r2_fresh.remaining == 2);
+  assert_eq!(store.check_at(CollidingKey(4), t0).remaining, 1);
+
+  // 2. Expiration cleanup inside a collision chain preserves non-expired peers.
+  let exp_store = RateLimitStore::<CollidingKey>::new(&RateLimitConfig { max: 3, window_ms: 40, max_keys: 48, ..RateLimitConfig::default() });
+  assert_eq!(exp_store.check_at(CollidingKey(10), t0).remaining, 2);
+  let t1 = t0 + Duration::from_millis(20);
+  assert_eq!(exp_store.check_at(CollidingKey(11), t1).remaining, 2);
+  assert_eq!(exp_store.check_at(CollidingKey(11), t1).remaining, 1);
+  assert_eq!(exp_store.check_at(CollidingKey(12), t1).remaining, 2);
+
+  // At t2 = t0 + 45ms, key 10 is expired while keys 11 and 12 are still live.
+  // Inserting key 13 must pop expired key 10 from the collision chain and reuse its slot.
+  let t2 = t0 + Duration::from_millis(45);
+  assert_eq!(exp_store.check_at(CollidingKey(13), t2).remaining, 2);
+  assert_eq!(exp_store.check_at(CollidingKey(11), t2).remaining, 0);
+  assert!(!exp_store.check_at(CollidingKey(11), t2).allowed);
+  assert_eq!(exp_store.check_at(CollidingKey(12), t2).remaining, 1);
+  // Key 10 expired and was removed; re-checking at t2 starts a fresh window (evicting active key 12).
+  assert_eq!(exp_store.check_at(CollidingKey(10), t2).remaining, 2);
+
+  // 3. Shard isolation: saturating one shard does not evict keys in other shards.
+  let iso_store = RateLimitStore::<Arc<str>>::new(&RateLimitConfig { max: 10, window_ms: 60_000, max_keys: 16, ..RateLimitConfig::default() });
+  let anchor = "iso-anchor";
+  let r_a1 = iso_store.check_at(anchor, t0);
+  assert_eq!(r_a1.remaining, 9);
+  let mut other_shard_key = None;
+  for i in 0..256 {
+    let probe = format!("iso-probe-{i}");
+    let _ = iso_store.check_at(&probe, t0);
+    let r_after = iso_store.check_at(anchor, t0);
+    if r_after.remaining < r_a1.remaining {
+      other_shard_key = Some(probe);
+      break;
+    }
+    // Anchor was evicted by a same-shard probe; reset anchor's count for next iteration.
+    let _ = iso_store.check_at(anchor, t0);
+  }
+  let other = other_shard_key.expect("must find a key mapped to a different shard");
+  let before = iso_store.check_at(anchor, t0).remaining;
+  let _ = iso_store.check_at(&other, t0);
+  assert_eq!(iso_store.check_at(anchor, t0).remaining, before - 1, "activity on another shard must not evict anchor");
+
+  // 4. Multi-thread concurrency across all 16 padded shards (hits + misses + evictions).
+  const WORKERS: usize = 16;
+  const HOT_MAX: u64 = 5;
+  let conc_store = Arc::new(RateLimitStore::<IpAddr>::new(&RateLimitConfig { max: HOT_MAX, window_ms: 60_000, max_keys: 256, ..RateLimitConfig::default() }));
+  let barrier = Arc::new(Barrier::new(WORKERS));
+  let handles: Vec<_> = (0..WORKERS)
+    .map(|tid| {
+      let (s, b) = (Arc::clone(&conc_store), Arc::clone(&barrier));
+      std::thread::spawn(move || {
+        let hot_ip = IpAddr::V4(Ipv4Addr::new(10, 0, tid as u8, 1));
+        b.wait();
+        let mut allowed = 0u64;
+        for _ in 0..(HOT_MAX + 4) {
+          if s.check_at(hot_ip, t0).allowed {
+            allowed += 1;
+          }
+        }
+        b.wait();
+        for seq in 0..128u32 {
+          let ip = IpAddr::V4(Ipv4Addr::new(192, 168, tid as u8, (seq & 0xff) as u8));
+          let res = s.check_at(ip, t0);
+          assert!(res.allowed && res.limit == HOT_MAX);
+        }
+        allowed
+      })
+    })
+    .collect();
+  for h in handles {
+    assert_eq!(h.join().unwrap(), HOT_MAX);
+  }
+  for tid in 0..WORKERS {
+    let hot_ip = IpAddr::V4(Ipv4Addr::new(10, 0, tid as u8, 1));
+    assert!(!conc_store.check_at(hot_ip, t0).allowed, "throttled hot key must survive concurrent active-key flood");
+  }
+}
