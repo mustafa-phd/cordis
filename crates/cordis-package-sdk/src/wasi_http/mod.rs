@@ -423,7 +423,7 @@ impl IntoResponseParts for HttpHeaders {
     if res.res.headers.is_empty() {
       res.res.headers = self;
     } else {
-      for (k, v) in self.iter() {
+      for (k, v) in self.into_vec() {
         res.res.headers.append(k, v);
       }
     }

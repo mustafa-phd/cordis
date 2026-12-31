@@ -1,18 +1,29 @@
 use super::*;
 use alloc::rc::Rc;
-use cordis_package_wasm::wire::services::http::{is_forbidden_http_header, is_forbidden_http_trailer};
+use cordis_package_wasm::wire::services::http::{is_forbidden_http_header, is_forbidden_http_trailer, is_valid_http_header_value, is_valid_http_token};
 use core::cell::RefCell;
+#[inline]
 pub(super) fn validate_headers(headers: &HttpHeaders, is_trailer: bool) -> Result<(), HttpError> {
   if headers.is_empty() {
     return Ok(());
   }
-  headers.validate().map_err(|m| HttpError::InvalidHeader(String::from(m)))?;
-  headers.iter().try_for_each(|(n, _)| match () {
-    _ if is_forbidden_http_header(n) => Err(HttpError::InvalidHeader(format!("forbidden HTTP header `{n}`"))),
-    _ if is_trailer && is_forbidden_http_trailer(n) => Err(HttpError::InvalidHeader(format!("forbidden HTTP trailer `{n}`"))),
-    _ => Ok(()),
-  })
+  for (n, v) in headers.iter() {
+    if !is_valid_http_token(n) {
+      return Err(HttpError::InvalidHeader(String::from("invalid HTTP header name")));
+    }
+    if !is_valid_http_header_value(v) {
+      return Err(HttpError::InvalidHeader(String::from("invalid HTTP header value")));
+    }
+    if is_forbidden_http_header(n) {
+      return Err(HttpError::InvalidHeader(format!("forbidden HTTP header `{n}`")));
+    }
+    if is_trailer && is_forbidden_http_trailer(n) {
+      return Err(HttpError::InvalidHeader(format!("forbidden HTTP trailer `{n}`")));
+    }
+  }
+  Ok(())
 }
+#[inline]
 pub(super) fn validate_head(status: u16, headers: &HttpHeaders) -> Result<(), HttpError> {
   if !(100..=599).contains(&status) { Err(HttpError::InvalidStatus(status)) } else { validate_headers(headers, false) }
 }
@@ -210,11 +221,17 @@ pub(super) mod imp {
     v.map(|x| wit_ok(f(x), msg)).transpose().map(|_| ())
   }
   fn decode_headers(fields: &types::Fields) -> HttpHeaders {
-    HttpHeaders::from_pairs(fields.entries().into_iter().map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned())))
+    HttpHeaders::from_pairs(fields.entries().into_iter().map(|(k, v)| {
+      let val = String::from_utf8(v).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+      (k, val)
+    }))
   }
   fn encode_headers(headers: &HttpHeaders) -> Result<types::Fields, HttpError> {
-    let entries: Vec<(String, Vec<u8>)> = headers.iter().map(|(k, v)| (String::from(k), v.as_bytes().to_vec())).collect();
-    types::Fields::from_list(&entries).map_err(|e| HttpError::InvalidHeader(format!("{e:?}")))
+    let fields = types::Fields::new();
+    for (k, v) in headers.iter() {
+      fields.append(k, v.as_bytes()).map_err(|e| HttpError::InvalidHeader(format!("{e:?}")))?;
+    }
+    Ok(fields)
   }
   fn map_error_code(code: &types::ErrorCode) -> HttpError {
     map_wit_error_code(code)
