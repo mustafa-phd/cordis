@@ -81,9 +81,15 @@ pub struct WasmStoreState {
   #[cfg(feature = "wasi-cloud")]
   pub(super) max_guest_spans_per_invocation: u32,
   #[cfg(feature = "wasi-cloud")]
+  pub(super) max_guest_metrics_per_invocation: u32,
+  #[cfg(feature = "wasi-cloud")]
+  pub(super) max_guest_logs_per_invocation: u32,
+  #[cfg(feature = "wasi-cloud")]
   pub(super) max_span_attributes: usize,
   #[cfg(feature = "wasi-cloud")]
   pub(super) max_span_events: usize,
+  #[cfg(feature = "wasi-cloud")]
+  pub(super) max_metric_data_points: usize,
   #[cfg(feature = "wasi-cloud")]
   pub(super) max_span_string_bytes: usize,
   stdout_stream: BoundedStdioStream,
@@ -253,9 +259,15 @@ impl WasmStoreState {
       #[cfg(feature = "wasi-cloud")]
       max_guest_spans_per_invocation: limits.max_guest_spans_per_invocation,
       #[cfg(feature = "wasi-cloud")]
+      max_guest_metrics_per_invocation: limits.max_guest_metrics_per_invocation,
+      #[cfg(feature = "wasi-cloud")]
+      max_guest_logs_per_invocation: limits.max_guest_logs_per_invocation,
+      #[cfg(feature = "wasi-cloud")]
       max_span_attributes: limits.max_span_attributes,
       #[cfg(feature = "wasi-cloud")]
       max_span_events: limits.max_span_events,
+      #[cfg(feature = "wasi-cloud")]
+      max_metric_data_points: limits.max_metric_data_points,
       #[cfg(feature = "wasi-cloud")]
       max_span_string_bytes: limits.max_span_string_bytes,
       stdout_stream,
