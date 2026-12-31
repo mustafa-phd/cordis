@@ -1646,90 +1646,125 @@ async fn inject_retain_preserves_order_required_count_and_metadata() {
 }
 
 #[tokio::test]
-async fn isolated_service_provision_releases_base_realm_reservation_on_commit() {
+async fn isolated_provide_releases_base_realm_reservation_on_commit() {
+  struct IsoReservedSvc(u64);
+  cordis_core::impl_service!(IsoReservedSvc => "reg.iso.reserved");
+
   let root = Context::new();
   let iso_realm = RealmId::new();
   let started = Arc::new(tokio::sync::Notify::new());
   let proceed = Arc::new(tokio::sync::Notify::new());
-  let (st, pr) = (Arc::clone(&started), Arc::clone(&proceed));
 
-  let iso_provider = root
-    .use_component(
-      Component::new_async(move |ctx| {
-        let (st, pr) = (Arc::clone(&st), Arc::clone(&pr));
-        async move {
-          st.notify_one();
-          pr.notified().await;
-          ctx.isolate::<RegSvc>(Some(iso_realm)).provide(Arc::new(RegSvc { val: 11, dropped: None }))?;
-          Ok(EffectOutput::None)
-        }
-      })
-      .with_provide([RegSvc::NAME]),
-    )
-    .unwrap();
+  let s1 = Arc::clone(&started);
+  let p1 = Arc::clone(&proceed);
+  let comp_iso = Component::new_async(move |ctx| {
+    let s = Arc::clone(&s1);
+    let p = Arc::clone(&p1);
+    async move {
+      s.notify_one();
+      p.notified().await;
+      let iso = ctx.isolate::<IsoReservedSvc>(Some(iso_realm));
+      iso.provide(Arc::new(IsoReservedSvc(10)))?;
+      Ok(EffectOutput::None)
+    }
+  })
+  .with_name("iso-provider")
+  .provide_service::<IsoReservedSvc>();
 
+  let f_iso = root.use_component(comp_iso).unwrap();
   started.notified().await;
 
-  // Contender fiber tries to reserve and provide RegSvc in the base realm while iso_provider holds the reservation.
-  let base_provider = root
+  // Register a contender while f_iso still holds the base-realm SlotData::Reserved entry.
+  let comp_base = Component::new(|ctx| {
+    ctx.provide(Arc::new(IsoReservedSvc(20)))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("base-contender")
+  .provide_service::<IsoReservedSvc>();
+  let f_base = root.use_component(comp_base).unwrap();
+  tokio::task::yield_now().await;
+  assert_eq!(f_base.state(), FiberState::Pending, "contender must wait while base-realm slot is reserved");
+
+  // Finish f_iso: it provided only in the isolated realm, so commit must release the base-realm reservation and wake f_base.
+  proceed.notify_one();
+  f_iso.await_active().await.unwrap();
+  f_base.await_active().await.unwrap();
+
+  assert_eq!(root.service::<IsoReservedSvc>().unwrap().0, 20);
+  assert_eq!(root.isolate::<IsoReservedSvc>(Some(iso_realm)).service::<IsoReservedSvc>().unwrap().0, 10);
+
+  // Disposing f_base allows a subsequent fiber to register in the base realm as well.
+  f_base.dispose().await.unwrap();
+  let f_next = root
     .use_component(
       Component::new(|ctx| {
-        ctx.provide(Arc::new(RegSvc { val: 22, dropped: None }))?;
+        ctx.provide(Arc::new(IsoReservedSvc(30)))?;
         Ok(EffectOutput::None)
       })
-      .with_provide([RegSvc::NAME]),
+      .with_name("base-next")
+      .provide_service::<IsoReservedSvc>(),
     )
     .unwrap();
-
-  proceed.notify_one();
-  iso_provider.await_active().await.unwrap();
-  base_provider.await_active().await.unwrap();
-
-  assert_eq!(root.service::<RegSvc>().unwrap().val, 22);
-  assert_eq!(root.isolate::<RegSvc>(Some(iso_realm)).service::<RegSvc>().unwrap().val, 11);
+  f_next.await_active().await.unwrap();
+  assert_eq!(root.service::<IsoReservedSvc>().unwrap().0, 30);
 }
 
 #[tokio::test]
 async fn replace_runtime_releases_pending_service_reservations() {
-  let root = Context::new();
-  let started = Arc::new(tokio::sync::Notify::new());
-  let proceed = Arc::new(tokio::sync::Notify::new());
-  let (st, pr) = (Arc::clone(&started), Arc::clone(&proceed));
+  struct ReplaceReservedSvc(u64);
+  cordis_core::impl_service!(ReplaceReservedSvc => "reg.replace.reserved");
 
-  let old_comp = Component::new_async(move |_ctx| {
-    let (st, pr) = (Arc::clone(&st), Arc::clone(&pr));
+  let root = Context::new();
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let release_v1 = Arc::new(tokio::sync::Notify::new());
+  let v2_ran = Arc::new(AtomicBool::new(false));
+
+  let e1 = Arc::clone(&entered);
+  let r1 = Arc::clone(&release_v1);
+  let comp_v1 = Component::new_async(move |_ctx| {
+    let e = Arc::clone(&e1);
+    let r = Arc::clone(&r1);
     async move {
-      st.notify_one();
-      pr.notified().await;
+      e.notify_one();
+      r.notified().await;
       Ok(EffectOutput::None)
     }
   })
-  .with_provide([RegSvc::NAME]);
+  .with_name("replace-res-v1")
+  .provide_service::<ReplaceReservedSvc>();
 
-  let replaced_fiber = root.use_component(old_comp.clone()).unwrap();
-  started.notified().await;
+  let f_a = root.use_component(comp_v1.clone()).unwrap();
+  entered.notified().await;
 
-  // Contending fiber waits on the reserved RegSvc slot while old_comp is mid-activation.
-  let contender = root
+  let f_b = root
     .use_component(
       Component::new(|ctx| {
-        ctx.provide(Arc::new(RegSvc { val: 33, dropped: None }))?;
+        ctx.provide(Arc::new(ReplaceReservedSvc(42)))?;
         Ok(EffectOutput::None)
       })
-      .with_provide([RegSvc::NAME]),
+      .with_name("replace-res-contender")
+      .provide_service::<ReplaceReservedSvc>(),
     )
     .unwrap();
+  tokio::task::yield_now().await;
+  assert_eq!(f_b.state(), FiberState::Pending, "contender must block while v1 holds reservation");
 
-  // Replace old_comp with a component that no longer declares RegSvc while activation is still paused.
-  let new_comp = Component::new(|_| Ok(EffectOutput::None));
-  let updated = root.try_replace(&old_comp, new_comp).unwrap();
-  assert_eq!(updated.len(), 1);
+  // Replace v1 with v2 that drops the declared service while v1 is still suspended in apply.
+  let v2_flag = Arc::clone(&v2_ran);
+  let comp_v2 = Component::new(move |_| {
+    v2_flag.store(true, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("replace-res-v2");
+  root.try_replace(&comp_v1, comp_v2).unwrap();
 
-  // Contender must wake and claim the released slot immediately without waiting for old_comp to finish.
-  contender.await_active().await.unwrap();
-  assert_eq!(root.service::<RegSvc>().unwrap().val, 33);
+  // replace_runtime must release the pending reservation and wake f_b immediately, even before v1 unblocks.
+  f_b.await_active().await.unwrap();
+  assert_eq!(root.service::<ReplaceReservedSvc>().unwrap().0, 42);
 
-  proceed.notify_one();
-  replaced_fiber.await_active().await.unwrap();
-  assert_eq!(root.service::<RegSvc>().unwrap().val, 33);
+  release_v1.notify_one();
+  f_a.settle().await;
+  f_a.await_active().await.unwrap();
+  assert!(v2_ran.load(Ordering::SeqCst));
+  assert_eq!(root.service::<ReplaceReservedSvc>().unwrap().0, 42);
 }

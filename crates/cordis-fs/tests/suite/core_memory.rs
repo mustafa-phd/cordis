@@ -460,11 +460,14 @@ async fn mount_prefix_matching_and_memory_dir_rename_watch_and_depth() {
   assert_eq!(fs.read_text("memory:///app/moved/inner/b.txt").await.unwrap(), "world");
   assert!(!fs.exists("memory:///app/sub").await.unwrap());
   let mut events = Vec::new();
-  for _ in 0..8 {
+  for _ in 0..4 {
     events.push(recv_timeout(&mut rx).await);
   }
-  assert!(events.iter().any(|e| e.kind == WatchEventKind::Remove && e.url.as_str().ends_with("/sub/inner/b.txt")));
-  assert!(events.iter().any(|e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/moved/inner/b.txt")));
+  assert_eq!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty));
+  assert!(events.iter().any(|e| { e.kind == WatchEventKind::RenameDir && e.url.as_str().ends_with("/moved/") && e.from_url.as_ref().is_some_and(|u| u.as_str().ends_with("/sub/")) }));
+  assert!(
+    events.iter().any(|e| { e.kind == WatchEventKind::Rename && e.url.as_str().ends_with("/moved/inner/b.txt") && e.from_url.as_ref().is_some_and(|u| u.as_str().ends_with("/sub/inner/b.txt")) })
+  );
   watcher.dispose();
 }
 
