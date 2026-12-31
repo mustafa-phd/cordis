@@ -2346,8 +2346,15 @@ async fn static_files_multi_range_fallback_and_if_range_validation() {
   let full = send_get(&app.server, "/hello.txt").await;
   let (lm, weak_etag) = (full.header("last-modified").unwrap(), full.header("etag").unwrap());
   assert!(full.status == 200 && full.body == b"0123456789" && weak_etag.starts_with("W/\""));
+  // RFC 9110 §14.2 permits ignoring multi-range requests and returning 200 OK with the full
+  // representation instead of multipart/byteranges framing (parse_single_byte_range returns Ok(None)).
   let multi = send_get_hdr(&app.server, "/hello.txt", "range", "bytes=0-1, 4-5").await;
-  assert_eq!((multi.status, multi.header("content-range"), multi.body.as_slice()), (200, None, &b"0123456789"[..]));
+  assert_eq!((multi.status, multi.header("content-range"), multi.header("content-length").as_deref(), multi.body.as_slice()), (200, None, Some("10"), &b"0123456789"[..]));
+  // Multi-range fallback still returns 200 full body regardless of matching or mismatching If-Range.
+  for ir in [lm.as_str(), "Wed, 21 Oct 2015 07:28:00 GMT", weak_etag.as_str()] {
+    let r = send(&app.server, TestRequest::get("/hello.txt").header("range", "bytes=0-1, 4-5").header("if-range", ir)).await;
+    assert_eq!((r.status, r.header("content-range"), r.header("content-length").as_deref(), r.body.as_slice()), (200, None, Some("10"), &b"0123456789"[..]));
+  }
   let e416 = send_get_hdr(&app.server, "/empty.txt", "range", "bytes=0-0").await;
   assert_eq!((e416.status, e416.header("content-range").as_deref()), (416, Some("bytes */0")));
   let md = send(&app.server, TestRequest::get("/hello.txt").header("range", "bytes=2-5").header("if-range", &lm)).await;

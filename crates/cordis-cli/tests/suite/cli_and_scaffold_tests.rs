@@ -2609,7 +2609,7 @@ fn polyglot_init_and_add_lang_across_all_worlds_and_languages() {
         let expected_dts_needles: &[&str] = match tpl {
           "wasm-plugin" => &["declare module 'cordis:plugin/host@1.0.0'", "export function emit(", "export function provide("],
           "wasi-http" => &["declare module 'wasi:http/types@0.2.0'", "export class Fields", "export class OutgoingBody", "export class OutgoingResponse", "export class ResponseOutparam"],
-          "wasi-cloud" => &["declare module 'wasi:logging/logging@0.1.0-draft'", "export function log("],
+          "wasi-cloud" => &["declare module 'wasi:logging/logging@0.1.0-draft'", "export type Level", "export function log("],
           _ => unreachable!(),
         };
         has_all(&rd(&wit_dts), expected_dts_needles);

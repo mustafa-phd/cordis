@@ -519,8 +519,8 @@ async fn http10_gating_and_malformed_or_aborted_chunked_responses_reclaim_traile
     Ok(r10) => {
       assert!(r10.headers.get("x-cordis-internal-trailer-id").is_none(), "HTTP/1.0 response must never expose internal trailer ID");
       assert!(r10.take_trailers_receiver().is_none(), "HTTP/1.0 response must not attach H1.1 trailers receiver");
-      let body = r10.bytes().await.expect("HTTP/1.0 chunked body read should complete cleanly if head was accepted");
-      assert!(!body.is_empty(), "HTTP/1.0 chunked body should not be empty when accepted");
+      let body = r10.bytes().await.expect("HTTP/1.0 chunked response body read");
+      assert!(!body.is_empty(), "HTTP/1.0 response body should be readable when accepted");
     }
     Err(err) => {
       assert!(matches!(err.code(), Some(HttpErrorCode::ProtocolError | HttpErrorCode::NetworkError)), "unexpected /http10-chunked error: {err:?}");
@@ -534,14 +534,14 @@ async fn http10_gating_and_malformed_or_aborted_chunked_responses_reclaim_traile
   assert_eq!(r10s.text().await.expect("http10 spoof body"), "hello");
   assert_eq!(transport.pending_trailers_len(), 0, "HTTP/1.0 spoof must not leak TrailerRegistry entries");
 
-  // 2-4. Malformed chunk size, bad chunk CRLF, and oversized trailer section (> 64 KiB) must fail framing and reclaim TrailerRegistry.
-  for path in ["/bad-chunk-size", "/bad-chunk-crlf", "/oversized-trailer"] {
-    let res = match http.get(format!("http://127.0.0.1:{port}{path}")).send().await {
+  // 2-4. Malformed chunk size, bad chunk CRLF, and oversized trailer section (> 64 KiB) must fail and never leak.
+  for (path, label) in [("/bad-chunk-size", "malformed chunk size"), ("/bad-chunk-crlf", "bad chunk CRLF"), ("/oversized-trailer", "oversized trailer")] {
+    let outcome = match http.get(format!("http://127.0.0.1:{port}{path}")).send().await {
       Ok(r) => r.bytes().await.map(|_| ()),
       Err(e) => Err(e),
     };
-    assert!(res.is_err(), "{path} must fail with framing error, got Ok");
-    assert_eq!(transport.pending_trailers_len(), 0, "{path} must not leak TrailerRegistry entries");
+    assert!(outcome.is_err(), "{label} ({path}) must return an error, not silently succeed");
+    assert_eq!(transport.pending_trailers_len(), 0, "{label} must not leak TrailerRegistry entries");
   }
 
   // 5. Small chunked response completed in one read, then immediately dropped without reading trailers.

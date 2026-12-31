@@ -137,7 +137,6 @@ async fn slsa_provenance_cached_plugin_revalidates_on_into_component() {
 
   let sig_env = sign_wasm_artifact(artifact_kp.secret_key(), &wasm, Some("plug".into()), None).unwrap();
   let dsse = sign_wasm_slsa_provenance(prov_kp.secret_key(), &wasm, "plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
-
   let compiled = loader.compile(WasmSource::bytes("plug", wasm.clone()), CompileOptions::default().with_envelope(sig_env.clone()).with_provenance(dsse)).await.unwrap().expect("compiled");
   assert_eq!(compiled.signer_key_id(), Some(artifact_key_id));
 
@@ -173,10 +172,17 @@ async fn slsa_provenance_cached_plugin_revalidates_on_into_component() {
   assert!(stricter_loader.ledger_snapshot().total_count() > before_pol);
 
   // 5. A plugin compiled on a loader WITHOUT provenance policy must fail if passed to a loader WITH provenance policy.
-  let no_prov_loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_trust_store(trust).with_trust_policy(WasmTrustPolicy::Strict);
+  let no_prov_loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_trust_store(trust.clone()).with_trust_policy(WasmTrustPolicy::Strict);
   let no_prov_compiled = no_prov_loader.compile(WasmSource::bytes("plug", wasm), CompileOptions::default().with_envelope(sig_env)).await.unwrap().expect("compiled without provenance");
   let before_missing = loader.ledger_snapshot().total_count();
   let missing_err = loader.into_component(no_prov_compiled, ComponentOptions::default()).err().expect("plugin without provenance must be rejected");
   assert!(missing_err.to_string().contains("provenance"), "expected missing provenance error, got: {missing_err}");
   assert!(loader.ledger_snapshot().total_count() > before_missing);
+
+  // 6. Revoking artifact signer while provenance signer stays valid still fails.
+  let mut revoked_art_trust = trust;
+  revoked_art_trust.revoke(artifact_key_id);
+  let revoked_art_loader = loader.with_trust_store(revoked_art_trust);
+  let art_err = revoked_art_loader.into_component(compiled, ComponentOptions::default()).err().expect("revoked artifact signer must fail");
+  assert!(art_err.to_string().to_ascii_lowercase().contains("revoked"), "expected artifact revocation error, got: {art_err}");
 }

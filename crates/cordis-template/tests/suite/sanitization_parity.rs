@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
 use cordis_ssr::{NoncePolicy, RenderOptions, h, render_to_string as ssr_render_to_string};
-use cordis_template::{RenderContext, TemplateValue, render_stream, render_to_string, render_to_string_async};
+use cordis_template::{RenderContext, TemplateCompiler, TemplateValue, render_stream, render_to_string, render_to_string_async};
 use futures_util::{FutureExt, StreamExt};
 
-use super::{compile, props, render_empty, render_ok};
+use super::{compile, props, render_empty};
 
 fn ssr_sync(node: cordis_ssr::Html) -> String {
   ssr_render_to_string(node).now_or_never().expect("sync ssr render")
@@ -48,17 +48,20 @@ fn escape_static_entity_attr_for_source(val: &str) -> String {
   out
 }
 
-async fn render_all_modes(src: &str, p: &HashMap<String, TemplateValue>) -> (String, String, String) {
+async fn render_all_modes_with_ctx(src: &str, p: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> (String, String, String) {
   let tpl = compile(src);
-  let ctx = RenderContext::new();
-  let sync = render_to_string(&tpl, p, &ctx).unwrap();
-  let async_buf = render_to_string_async(&tpl, p, &ctx).await.unwrap();
-  let mut stream = render_stream(&tpl, p, &ctx).unwrap();
+  let sync = render_to_string(&tpl, p, ctx).unwrap();
+  let async_buf = render_to_string_async(&tpl, p, ctx).await.unwrap();
+  let mut stream = render_stream(&tpl, p, ctx).unwrap();
   let mut streamed = String::new();
   while let Some(chunk) = stream.next().await {
     streamed.push_str(&chunk.unwrap());
   }
   (sync, async_buf, streamed)
+}
+
+async fn render_all_modes(src: &str, p: &HashMap<String, TemplateValue>) -> (String, String, String) {
+  render_all_modes_with_ctx(src, p, &RenderContext::new()).await
 }
 
 #[tokio::test]
@@ -200,12 +203,15 @@ async fn static_and_dynamic_blocked_invalid_and_dom_clobbering_attr_parity() {
   }
 }
 
-#[test]
-fn foreign_ns_comments_cdata_rcdata_parity_against_cordis_ssr() {
-  // Foreign namespaces (SVG/MathML), integration points, comments, CDATA, and RCDATA with CSP nonce parity.
+#[tokio::test]
+async fn foreign_ns_comments_cdata_rcdata_parity_against_cordis_ssr() {
+  // Foreign namespaces (SVG/MathML), integration points, comments, CDATA, and RCDATA with CSP nonce parity
+  // across render_to_string, render_to_string_async, and render_stream.
   let nonce = "parityNonce123456";
+  let nonce_attr = format!("nonce=\"{nonce}\"");
   let opts = RenderOptions::default().with_nonce(nonce).with_nonce_policy(NoncePolicy::PerRequest);
   let ctx = RenderContext::new().with_options(opts.clone());
+  let empty = HashMap::new();
 
   // Inert contexts (comments, CDATA, RCDATA) must NOT receive a nonce in either crate.
   let inert_nonce_cases = [
@@ -213,10 +219,12 @@ fn foreign_ns_comments_cdata_rcdata_parity_against_cordis_ssr() {
     "<textarea><script>alert(1)</script></textarea>", "<svg><![CDATA[<script>alert(1)</script>]]></svg>",
   ];
   for snippet in inert_nonce_cases {
-    let tpl_out = render_ok(snippet, &HashMap::new(), &ctx);
+    let (sync, async_buf, streamed) = render_all_modes_with_ctx(snippet, &empty, &ctx).await;
     let ssr_out = cordis_ssr::render_to_string_with_options(cordis_ssr::raw(snippet), &opts).now_or_never().expect("sync ssr").unwrap();
-    assert_eq!(tpl_out, ssr_out, "inert nonce/foreign-ns parity mismatch for `{snippet}`");
-    assert!(!tpl_out.contains("nonce="), "unexpected nonce injection in inert context `{snippet}` -> `{tpl_out}`");
+    assert_eq!(sync, ssr_out, "inert nonce/foreign-ns sync parity mismatch for `{snippet}`");
+    assert_eq!(async_buf, ssr_out, "inert nonce/foreign-ns async parity mismatch for `{snippet}`");
+    assert_eq!(streamed, ssr_out, "inert nonce/foreign-ns stream parity mismatch for `{snippet}`");
+    assert!(!sync.contains("nonce="), "unexpected nonce injection in inert context `{snippet}` -> `{sync}`");
   }
 
   // HTML integration points, foreign breakouts, and foreign <style> elements MUST inject the CSP nonce identically across cordis-template and cordis-ssr.
@@ -233,20 +241,76 @@ fn foreign_ns_comments_cdata_rcdata_parity_against_cordis_ssr() {
     ("<math><style>mi{color:blue}</style></math>", h("math").child(h("style").child(cordis_ssr::raw("mi{color:blue}")))),
   ];
   for (snippet, ssr_node) in active_nonce_cases {
-    let tpl_out = render_ok(snippet, &HashMap::new(), &ctx);
+    let (sync, async_buf, streamed) = render_all_modes_with_ctx(snippet, &empty, &ctx).await;
     let ssr_out = cordis_ssr::render_to_string_with_options(ssr_node, &opts).now_or_never().expect("sync ssr").unwrap();
-    assert_eq!(tpl_out, ssr_out, "integration-point/breakout nonce parity mismatch for `{snippet}`");
-    assert!(tpl_out.contains(&format!("nonce=\"{nonce}\"")), "expected nonce injection for `{snippet}` -> `{tpl_out}`");
+    assert_eq!(sync, ssr_out, "integration-point/breakout nonce sync parity mismatch for `{snippet}`");
+    assert_eq!(async_buf, ssr_out, "integration-point/breakout nonce async parity mismatch for `{snippet}`");
+    assert_eq!(streamed, ssr_out, "integration-point/breakout nonce stream parity mismatch for `{snippet}`");
+    assert!(sync.contains(&nonce_attr), "expected nonce injection for `{snippet}` -> `{sync}`");
   }
 
-  // Dynamic interpolation inside HTML integration points must escape identically to cordis-ssr,
+  // Dynamic interpolation inside HTML integration points must escape identically to cordis-ssr across all render modes,
   // while RCDATA (<title>, <textarea>) treats braces as literal text.
   let payload = "<img src=x onerror=alert(1)>&\"'";
   let p = props([("v", TemplateValue::String(payload.into()))]);
-  assert_eq!(render_ok("<svg><foreignObject><p>{v}</p></foreignObject></svg>", &p, &RenderContext::new()), ssr_sync(h("svg").child(h("foreignObject").child(h("p").text(payload)))));
-  assert_eq!(render_ok("<math><mtext><span>{v}</span></mtext></math>", &p, &RenderContext::new()), ssr_sync(h("math").child(h("mtext").child(h("span").text(payload)))));
-  assert_eq!(render_ok("<title>{v}</title>", &p, &RenderContext::new()), ssr_sync(h("title").text("{v}")));
-  assert_eq!(render_ok("<textarea>{v}</textarea>", &p, &RenderContext::new()), ssr_sync(h("textarea").text("{v}")));
+  for (src, ssr_expected) in [
+    ("<svg><foreignObject><p>{v}</p></foreignObject></svg>", ssr_sync(h("svg").child(h("foreignObject").child(h("p").text(payload))))),
+    ("<math><mtext><span>{v}</span></mtext></math>", ssr_sync(h("math").child(h("mtext").child(h("span").text(payload))))),
+    ("<title>{v}</title>", ssr_sync(h("title").text("{v}"))),
+    ("<textarea>{v}</textarea>", ssr_sync(h("textarea").text("{v}"))),
+  ] {
+    let (sync, async_buf, streamed) = render_all_modes(src, &p).await;
+    assert_eq!(sync, ssr_expected, "interpolation sync parity mismatch for `{src}`");
+    assert_eq!(async_buf, ssr_expected, "interpolation async parity mismatch for `{src}`");
+    assert_eq!(streamed, ssr_expected, "interpolation stream parity mismatch for `{src}`");
+  }
+
+  // Full 11-vector OWASP mXSS breakout corpus: verify sync, async, and streaming parity against cordis-ssr
+  // for escaped dynamic interpolation and safe CSP-nonce handling across raw/static templates.
+  let mxss_corpus: &[(&str, bool)] = &[
+    (r#"<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=1 onerror=alert(1)&gt;"></style></mglyph></table></mtext></math>"#, false),
+    (r#"<svg><style><img src=x onerror=alert(1)></style></svg>"#, false),
+    (r#"<form><math><mtext></form><form><mglyph><style></math><img src onerror=alert(1)>"#, false),
+    (r#"<noscript><p title="</noscript><img src=x onerror=alert(1)>"></noscript>"#, false),
+    (r#"<svg><desc><![CDATA[</desc><script>alert(1)</script>]]></desc></svg>"#, true),
+    (r#"<math><annotation-xml encoding="text/html"><style><script>alert(1)</script></style></annotation-xml></math>"#, false),
+    (r#"<svg><font color="red"><script>alert(1)</script></font></svg>"#, true),
+    (r#"<template><img src=x onerror=alert(1)></template>"#, false),
+    (r#"<noembed><img src=x onerror=alert(1)></noembed>"#, false),
+    (r#"<noframes><img src=x onerror=alert(1)></noframes>"#, false),
+    (r#"<iframe><img src=x onerror=alert(1)></iframe>"#, false),
+  ];
+  for &(vector, has_active_script) in mxss_corpus {
+    // 1. Dynamic text interpolation parity across sync, async, and stream vs cordis-ssr.
+    let ssr_escaped = cordis_ssr::render_to_string_with_options(h("div").text(vector), &opts).now_or_never().expect("sync ssr").unwrap();
+    let (sync_esc, async_esc, stream_esc) = render_all_modes_with_ctx("<div>{v}</div>", &props([("v", TemplateValue::String(vector.into()))]), &ctx).await;
+    assert_eq!(sync_esc, ssr_escaped, "mXSS dynamic text sync parity mismatch for `{vector}`");
+    assert_eq!(async_esc, ssr_escaped, "mXSS dynamic text async parity mismatch for `{vector}`");
+    assert_eq!(stream_esc, ssr_escaped, "mXSS dynamic text stream parity mismatch for `{vector}`");
+    assert!(!sync_esc.contains("<script") && !sync_esc.contains("<img") && !sync_esc.contains(&nonce_attr), "mXSS dynamic text leaked tag or nonce for `{vector}` -> `{sync_esc}`");
+
+    // 2. Static template compilation & rendering parity across sync, async, and stream with CSP nonce.
+    // Malformed mXSS vectors may fail closed at compile time; compilable vectors must agree across all render modes
+    // and never inject a CSP nonce into an inert <script> context.
+    if let Ok(tpl) = TemplateCompiler::new().compile(vector) {
+      let sync_raw = render_to_string(&tpl, &empty, &ctx).unwrap();
+      let async_raw = render_to_string_async(&tpl, &empty, &ctx).await.unwrap();
+      let mut stream = render_stream(&tpl, &empty, &ctx).unwrap();
+      let mut stream_raw = String::new();
+      while let Some(chunk) = stream.next().await {
+        stream_raw.push_str(&chunk.unwrap());
+      }
+      assert_eq!(sync_raw, async_raw, "mXSS static sync vs async mismatch for `{vector}`");
+      assert_eq!(sync_raw, stream_raw, "mXSS static sync vs stream mismatch for `{vector}`");
+      let ssr_raw = cordis_ssr::render_to_string_with_options(cordis_ssr::raw(vector), &opts).now_or_never().expect("sync ssr").unwrap();
+      if !has_active_script {
+        assert!(!sync_raw.contains(&format!("<script {nonce_attr}")), "inert <script> received CSP nonce in cordis-template for `{vector}` -> `{sync_raw}`");
+        assert!(!ssr_raw.contains(&format!("<script {nonce_attr}")), "inert <script> received CSP nonce in cordis-ssr for `{vector}` -> `{ssr_raw}`");
+      } else {
+        assert!(sync_raw.contains(&format!("<script {nonce_attr}")), "active <script> missing CSP nonce in cordis-template for `{vector}` -> `{sync_raw}`");
+      }
+    }
+  }
 }
 
 #[derive(Clone, Copy)]

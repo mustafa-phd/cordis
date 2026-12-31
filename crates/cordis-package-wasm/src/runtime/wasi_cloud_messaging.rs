@@ -290,17 +290,18 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
           break;
         };
         let (k, v) = item?;
-        let k_ref = k.to_str(&store)?;
-        let v_ref = v.to_str(&store)?;
-        meta_bytes = meta_bytes.saturating_add(k_ref.len()).saturating_add(v_ref.len());
-        if meta_bytes > max {
-          return Err(wasmtime::Error::msg(format!("messaging metadata ({meta_bytes} bytes) exceeds maximum allowed ({max} bytes)")));
+        let (ks, vs) = (k.to_str(&store)?, v.to_str(&store)?);
+        let next_meta_bytes =
+          meta_bytes.checked_add(ks.len()).and_then(|n| n.checked_add(vs.len())).ok_or_else(|| wasmtime::Error::msg(format!("messaging metadata exceeds maximum allowed ({max} bytes)")))?;
+        if next_meta_bytes > max {
+          return Err(wasmtime::Error::msg(format!("messaging metadata ({next_meta_bytes} bytes) exceeds maximum allowed ({max} bytes)")));
         }
-        let next_total = base.saturating_add(meta_bytes);
+        let next_total = base.checked_add(next_meta_bytes).ok_or_else(|| wasmtime::Error::msg(format!("messaging message exceeds maximum allowed ({max} bytes)")))?;
         if next_total > max {
           return Err(wasmtime::Error::msg(format!("messaging message ({next_total} bytes) exceeds maximum allowed ({max} bytes)")));
         }
-        entries.push((k_ref.into_owned(), v_ref.into_owned()));
+        meta_bytes = next_meta_bytes;
+        entries.push((ks.into_owned(), vs.into_owned()));
       }
       let entry = store.data_mut().wasi_table.get_mut(&this)?;
       resize_message_reservation(entry, max, base.saturating_add(meta_bytes))?;

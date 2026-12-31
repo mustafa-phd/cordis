@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[cfg(feature = "static-files")]
-use crate::common::typed_get;
+use crate::common::{StaticApp, TestRequest, send, send_get, typed_get};
 #[cfg(feature = "static-files")]
 use crate::common_temp_dir::TempDir;
 #[cfg(feature = "static-files")]
@@ -390,6 +390,15 @@ async fn send_file_download_named_file_ranges_etag_precompressed_and_confinement
   let r_304_ims = inject_raw(&server, "GET", "/files/hello.txt", &[("if-modified-since", last_mod.as_str())]).await;
   assert_eq!(r_304_ims.status, 304);
 
+  // RFC 9110 §13.2.2 combined If-None-Match + If-Modified-Since precedence on send_file
+  let r_inm_wins_304 = inject_raw(&server, "GET", "/files/hello.txt", &[("if-none-match", etag.as_str()), ("if-modified-since", "Wed, 21 Oct 2015 07:28:00 GMT")]).await;
+  assert_eq!(r_inm_wins_304.status, 304);
+  assert!(read_body_bytes(r_inm_wins_304.body).await.is_empty());
+
+  let r_inm_mismatch_200 = inject_raw(&server, "GET", "/files/hello.txt", &[("if-none-match", "\"non-matching-etag\""), ("if-modified-since", "Wed, 21 Oct 2099 07:28:00 GMT")]).await;
+  assert_eq!(r_inm_mismatch_200.status, 200);
+  assert_eq!(read_body_bytes(r_inm_mismatch_200.body).await, small_content);
+
   // HEAD returns headers and empty body
   let r_head = inject_raw(&server, "HEAD", "/files/hello.txt", &[]).await;
   assert_eq!(r_head.status, 200);
@@ -455,6 +464,43 @@ async fn send_file_download_named_file_ranges_etag_precompressed_and_confinement
   let dummy_res = Response::new();
   opened.into_response(&dummy_res).expect("into_response");
   let _ = ServerError::bad_request("check import");
+}
+
+#[cfg(feature = "static-files")]
+#[tokio::test]
+async fn rfc9110_live_http_conditional_precedence_matrix() {
+  let payload = b"rfc9110-conditional-precedence-body";
+  let app = StaticApp::no_comp("cordis-rfc9110-cond-matrix", &[("hello.txt", payload)], |c| c.fallthrough = false).await;
+
+  let baseline = send_get(&app.server, "/hello.txt").await;
+  assert_eq!(baseline.status, 200);
+  assert_eq!(baseline.body.as_slice(), payload);
+  let weak_etag = baseline.header("etag").expect("weak etag");
+  let last_mod = baseline.header("last-modified").expect("last-modified");
+  assert!(weak_etag.starts_with("W/\""), "expected weak ETag, got {weak_etag}");
+  let strong_form = weak_etag.strip_prefix("W/").expect("strip W/ prefix");
+  let list_with_weak = format!("\"other\", {weak_etag}");
+
+  let older_date = "Wed, 21 Oct 2015 07:28:00 GMT";
+  let newer_date = "Wed, 21 Oct 2099 07:28:00 GMT";
+
+  // RFC 9110 §13.2.2: when If-None-Match is present, it takes precedence over If-Modified-Since.
+  let matrix: &[(&str, &str, &str, u16, &[u8])] = &[
+    ("INM match + IMS older -> 304", weak_etag.as_str(), older_date, 304, b""),
+    ("INM mismatch + IMS exact -> 200", "\"no-match\"", last_mod.as_str(), 200, payload),
+    ("INM mismatch + IMS newer -> 200", "\"no-match\"", newer_date, 200, payload),
+    ("INM wildcard * + IMS older -> 304", "*", older_date, 304, b""),
+    ("INM strong form matches weak ETag + IMS older -> 304", strong_form, older_date, 304, b""),
+    ("INM list with weak ETag + IMS older -> 304", list_with_weak.as_str(), older_date, 304, b""),
+  ];
+
+  for &(label, inm, ims, expected_status, expected_body) in matrix {
+    let resp = send(&app.server, TestRequest::get("/hello.txt").header("if-none-match", inm).header("if-modified-since", ims)).await;
+    assert_eq!(resp.status, expected_status, "{label}: unexpected status");
+    assert_eq!(resp.body.as_slice(), expected_body, "{label}: unexpected body");
+  }
+
+  app.dispose().await;
 }
 
 #[cfg(all(unix, feature = "static-files"))]
