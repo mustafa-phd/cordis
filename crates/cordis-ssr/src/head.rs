@@ -1,7 +1,7 @@
 use crate::{
   error::SsrError,
   html::{Html, document, fragment, h, raw},
-  http::{ascii_lower_stack, format_link_header},
+  http::{ascii_lower_stack, format_link_header, lookup_sorted},
   response::{AbortSignal, ErrorMode, RenderOptions, ResponseMeta, TimeoutFuture},
   sanitize::sanitize_precedence,
 };
@@ -62,22 +62,38 @@ fn extract_link_attrs<'a>(attrs: &'a [(Cow<'static, str>, Cow<'static, str>)]) -
   }
   LinkAttrs { rel, href, as_val, crossorigin }
 }
+const JS_MIME_TYPES: &[&str] = &[
+  "application/ecmascript", "application/javascript", "application/x-ecmascript", "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0", "text/javascript1.1",
+  "text/javascript1.2", "text/javascript1.3", "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript",
+];
+fn is_js_script_type(ty: Option<&str>) -> bool {
+  let Some(raw) = ty else { return true };
+  if raw.is_empty() {
+    return true;
+  }
+  let essence = raw.split_once(';').map_or(raw, |(head, _)| head).trim_ascii();
+  lookup_sorted(essence, JS_MIME_TYPES).is_some()
+}
 struct ScriptAttrs<'a> {
   src: LinkAttr<'a>,
   is_module: bool,
+  preloadable: bool,
   crossorigin: LinkAttr<'a>,
 }
 fn extract_script_attrs<'a>(attrs: &'a [(Cow<'static, str>, Cow<'static, str>)]) -> ScriptAttrs<'a> {
-  let (mut src, mut ty, mut crossorigin) = (None, None, None);
+  let (mut src, mut ty, mut crossorigin, mut nomodule) = (None, None, None, false);
   for (k, v) in attrs {
     match k.len() {
       3 if src.is_none() && k.eq_ignore_ascii_case("src") => src = Some(v),
       4 if ty.is_none() && k.eq_ignore_ascii_case("type") => ty = Some(v),
+      8 if !nomodule && k.eq_ignore_ascii_case("nomodule") => nomodule = true,
       11 if crossorigin.is_none() && k.eq_ignore_ascii_case("crossorigin") => crossorigin = Some(v),
       _ => {}
     }
   }
-  ScriptAttrs { src, is_module: ty.is_some_and(|t| t.trim().eq_ignore_ascii_case("module")), crossorigin }
+  let is_module = ty.is_some_and(|t| t.trim_ascii().eq_ignore_ascii_case("module"));
+  let preloadable = !nomodule && (is_module || is_js_script_type(ty.map(AsRef::as_ref)));
+  ScriptAttrs { src, is_module, preloadable, crossorigin }
 }
 fn style_content_hash(children: &[Html]) -> Option<String> {
   if let [Html::Raw(s) | Html::Text(s)] = children {
@@ -266,8 +282,9 @@ impl LinkHeaderSet {
             }
           }
           Html::Element(tag, attrs, _) if tag.len() == 6 && tag.eq_ignore_ascii_case("script") => {
-            let ScriptAttrs { src, is_module, crossorigin: co } = extract_script_attrs(attrs);
-            if let Some(src) = src.filter(|s| !s.is_empty())
+            let ScriptAttrs { src, is_module, preloadable, crossorigin: co } = extract_script_attrs(attrs);
+            if preloadable
+              && let Some(src) = src.filter(|s| !s.is_empty())
               && let Some(hdr) = format_link_header(src.as_ref(), if is_module { "modulepreload" } else { "preload" }, (!is_module).then_some("script"), co.map(AsRef::as_ref))
             {
               push(hdr);
