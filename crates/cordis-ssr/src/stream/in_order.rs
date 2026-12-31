@@ -22,7 +22,14 @@ use std::{
 };
 
 type HeadFlushPrep = (HeadShell, [AttrCollector; 2], Result<String, VecDeque<Seg>>);
-type HeadFlushPending = (VecDeque<Seg>, String, HeadShell, [AttrCollector; 2], bool, Option<(u64, SsrError)>);
+struct HeadFlushPending {
+  hq: VecDeque<Seg>,
+  head_html: String,
+  shell: HeadShell,
+  attrs: [AttrCollector; 2],
+  is_final: bool,
+  deferred_err: Option<(u64, SsrError)>,
+}
 enum ReadySlot {
   Html(String, bool),
   Segs(Vec<Seg>),
@@ -462,23 +469,23 @@ impl InOrderMode {
     match self.prepare_head_flush(core)? {
       (shell, attrs, Ok(head_html)) => self.finish_head_chunk(core, shell, attrs, head_html, is_final, ds),
       (shell, attrs, Err(hq)) => {
-        self.head_flush = Some((hq, String::new(), shell, attrs, is_final, ds));
+        self.head_flush = Some(HeadFlushPending { hq, head_html: String::new(), shell, attrs, is_final, deferred_err: ds });
         Ok(None)
       }
     }
   }
   pub(super) fn poll_step(&mut self, core: &mut StreamCore, cx: &mut Context<'_>) -> Result<Poll<Option<String>>, SsrError> {
     loop {
-      if let Some((mut hq, mut head_html, shell, mut attrs, is_final, ds)) = self.head_flush.take() {
+      if let Some(HeadFlushPending { mut hq, mut head_html, shell, mut attrs, is_final, deferred_err: ds }) = self.head_flush.take() {
         match self.drain_queue(core, &mut hq, &mut head_html, false, Some(&mut attrs))? {
           DrainStop::StrictErr(_, e) => return Err(e),
           DrainStop::Blocked => match core.inf.poll_next_item(cx) {
             Poll::Pending => {
-              self.head_flush = Some((hq, head_html, shell, attrs, is_final, ds));
+              self.head_flush = Some(HeadFlushPending { hq, head_html, shell, attrs, is_final, deferred_err: ds });
               return Ok(Poll::Pending);
             }
             Poll::Ready(Some((id, res))) => {
-              self.head_flush = Some((hq, head_html, shell, attrs, is_final, ds));
+              self.head_flush = Some(HeadFlushPending { hq, head_html, shell, attrs, is_final, deferred_err: ds });
               self.record_resolved(core, id, res)?;
               continue;
             }
