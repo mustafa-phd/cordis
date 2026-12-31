@@ -1167,3 +1167,294 @@ async fn wasi_otel_attr_json_escapes_surrogates_and_oversize_edges() {
   }
   fiber.dispose().await.unwrap();
 }
+
+#[cfg(all(feature = "wasi-http", feature = "bridge-http"))]
+#[tokio::test]
+async fn outbound_http_respects_custom_max_redirects_above_20_and_exact_hop_cap() {
+  use crate::common::{WasiHttpWatSpec, compile_wasi_http_component, mount_loaded, outbound_loader, rpc_call, wasi_get_request};
+  use cordis_http::{Http, HttpConfig};
+  use cordis_package_wasm::bridges::http_client_rpc_service_with_policy;
+  use cordis_package_wasm::wire::services::http::{HttpRequest, HttpResponse};
+  use cordis_package_wasm::{OutboundHostMatcher, WasmHttpPolicy, WasmRpcCallerContext};
+  use std::collections::HashSet;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redirect server");
+  let addr = listener.local_addr().expect("local addr");
+  let authority = format!("127.0.0.1:{}", addr.port());
+  let server = tokio::spawn(async move {
+    while let Ok((mut sock, _)) = listener.accept().await {
+      tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let Ok(n) = sock.read(&mut buf).await else { return };
+        if n == 0 {
+          return;
+        }
+        let req_str = String::from_utf8_lossy(&buf[..n]);
+        let path = req_str.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+        let reply = if path == "/forbidden" {
+          "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+        } else if let Some(rest) = path.strip_prefix("/hop/") {
+          let mut parts = rest.split('/');
+          let cur: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+          let total: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+          if cur < total {
+            format!("HTTP/1.1 302 Found\r\nLocation: /hop/{}/{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", cur + 1)
+          } else {
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone".to_owned()
+          }
+        } else {
+          "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+        };
+        let _ = sock.write_all(reply.as_bytes()).await;
+      });
+    }
+  });
+
+  let ctx = Context::new();
+  let origin = format!("http://{authority}");
+  let allowed = Arc::new(OutboundHostMatcher::compile([origin.as_str()]).expect("compile allowed"));
+  let caller = WasmRpcCallerContext::for_plugin(42, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_context(ctx.clone()).with_allowed_outbound_hosts(allowed);
+  let http = Arc::new(Http::register(&ctx, HttpConfig::default()).expect("register Http"));
+
+  // 1. Custom policy with max_redirects = 22 (> cordis-http default 20): 22 hops succeed, 23 hops fail.
+  let policy_22 = WasmHttpPolicy { allow_loopback: true, block_private_ips: false, max_redirects: 22, ..WasmHttpPolicy::default() };
+  let svc_22 = http_client_rpc_service_with_policy(Arc::clone(&http), policy_22.clone());
+  let ok_22: HttpResponse =
+    rpc_call(&svc_22, &caller, "request", &HttpRequest { method: "GET".into(), url: format!("{origin}/hop/0/22"), headers: Default::default(), body: Vec::new(), timeout_ms: Some(10_000) })
+      .await
+      .expect("22 redirects must succeed when policy.max_redirects == 22");
+  assert_eq!(ok_22.status, 200);
+  assert_eq!(ok_22.body, b"done");
+
+  let err_23 = rpc_call::<HttpRequest, HttpResponse>(
+    &svc_22,
+    &caller,
+    "request",
+    &HttpRequest { method: "GET".into(), url: format!("{origin}/hop/0/23"), headers: Default::default(), body: Vec::new(), timeout_ms: Some(10_000) },
+  )
+  .await
+  .expect_err("23 redirects must fail when policy.max_redirects == 22");
+  assert!(err_23.contains("redirect") || err_23.contains("22"), "unexpected 23-hop error: {err_23}");
+
+  // 2. Exact low hop cap (max_redirects = 2): 2 hops succeed, 3 hops fail, disallowed redirect target still blocked.
+  let policy_2 = WasmHttpPolicy { allow_loopback: true, block_private_ips: false, max_redirects: 2, ..WasmHttpPolicy::default() };
+  let svc_2 = http_client_rpc_service_with_policy(Arc::clone(&http), policy_2);
+  let ok_2: HttpResponse =
+    rpc_call(&svc_2, &caller, "request", &HttpRequest { method: "GET".into(), url: format!("{origin}/hop/0/2"), headers: Default::default(), body: Vec::new(), timeout_ms: Some(5_000) })
+      .await
+      .expect("2 redirects must succeed when policy.max_redirects == 2");
+  assert_eq!(ok_2.status, 200);
+  assert_eq!(ok_2.body, b"done");
+
+  let err_3 = rpc_call::<HttpRequest, HttpResponse>(
+    &svc_2,
+    &caller,
+    "request",
+    &HttpRequest { method: "GET".into(), url: format!("{origin}/hop/0/3"), headers: Default::default(), body: Vec::new(), timeout_ms: Some(5_000) },
+  )
+  .await
+  .expect_err("3 redirects must fail when policy.max_redirects == 2");
+  assert!(err_3.contains("redirect") || err_3.contains("2"), "unexpected 3-hop error: {err_3}");
+
+  let err_forbidden = rpc_call::<HttpRequest, HttpResponse>(
+    &svc_2,
+    &caller,
+    "request",
+    &HttpRequest { method: "GET".into(), url: format!("{origin}/forbidden"), headers: Default::default(), body: Vec::new(), timeout_ms: Some(5_000) },
+  )
+  .await
+  .expect_err("redirect to disallowed host must remain blocked");
+  assert!(err_forbidden.contains("allowed_outbound_hosts") || err_forbidden.contains("denied") || err_forbidden.contains("redirect"), "unexpected forbidden redirect error: {err_forbidden}");
+
+  // 3. WASI HTTP outbound path also honors custom max_redirects = 22 (> 20).
+  let path = "/hop/0/22";
+  let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "{path}")"#);
+  let body = format!(
+    r#"(local $hdrs i32) (local $oreq i32) (local $fut i32) (local $poll i32) (local $iresp i32) (local $status i32) (local $resp i32)
+       (local.set $hdrs (call $fields-new))
+       (local.set $oreq (call $out-req-new (local.get $hdrs)))
+       (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+       (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {})))
+       (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const {})))
+       (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+       (local.set $fut (i32.load (i32.const 2056)))
+       (local.set $poll (call $fut-sub (local.get $fut)))
+       (call $poll-block (local.get $poll))
+       (call $poll-drop (local.get $poll))
+       (call $fut-get (local.get $fut) (i32.const 2048))
+       (if (i32.ne (i32.load8_u (i32.const 2064)) (i32.const 0))
+         (then
+           (call $outparam-set (local.get $out) (i32.const 1) (i32.load8_u (i32.const 2072)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+           (return)))
+       (local.set $iresp (i32.load (i32.const 2072)))
+       (local.set $status (call $in-resp-status (local.get $iresp)))
+       (local.set $resp (call $resp-new (call $fields-new)))
+       (drop (call $resp-set-status (local.get $resp) (local.get $status)))
+       (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+    authority.len(),
+    path.len()
+  );
+  let wasi_wasm = compile_wasi_http_component(
+    "wasi-redir-22",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 8192,
+      outgoing_handler: true,
+      data: &data,
+      imports: &[
+        "fields-new", "out-req-new", "out-req-set-scheme", "out-req-set-authority", "out-req-set-path", "oh-handle", "fut-sub", "fut-get", "poll-block", "poll-drop", "in-resp-status", "resp-new",
+        "resp-set-status", "outparam-set",
+      ],
+      body: &body,
+      ..Default::default()
+    },
+  );
+  let wasi_loader = outbound_loader(WasmResourceLimits::default(), [origin]).with_http_policy(&policy_22);
+  let (fiber, handle) = mount_loaded(&ctx, &wasi_loader, "wasi-redir-22", wasi_wasm).await.expect("mount wasi-redir-22");
+  let wasi_resp = handle.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("WASI HTTP 22 redirects must succeed");
+  assert_eq!(wasi_resp.status, 200);
+  fiber.dispose().await.expect("dispose wasi-redir-22");
+
+  server.abort();
+  let _ = server.await;
+}
+
+#[cfg(feature = "wasi-http")]
+#[tokio::test]
+async fn wasi_http_output_stream_overflow_and_heap_exhaustion_notify_trailers() {
+  use crate::common::{WasiHttpWatSpec, compile_wasi_http_component, mount_loaded, wasi_empty_streaming_get};
+  use futures_util::StreamExt;
+  use std::time::Duration;
+
+  let ctx = Context::new();
+
+  // Guest sets streaming response-outparam, takes outgoing-body.write, writes 6+6=12 bytes (exceeding max_payload_bytes=8),
+  // and drops stream & body without calling finish.
+  let overflow_wasm = compile_wasi_http_component(
+    "trailer-notify-overflow",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 8192,
+      data: r#"(data (i32.const 1024) "0123456789abcdef")"#,
+      imports: &["fields-new", "resp-new", "resp-body", "body-write", "outparam-set", "stream-write", "stream-drop"],
+      body: r#"(local $resp i32) (local $obody i32) (local $ostream i32)
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (call $resp-body (local.get $resp) (i32.const 2048))
+        (local.set $obody (i32.load (i32.const 2052)))
+        (call $body-write (local.get $obody) (i32.const 2048))
+        (local.set $ostream (i32.load (i32.const 2052)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        (call $stream-write (local.get $ostream) (i32.const 1024) (i32.const 6) (i32.const 2048))
+        (call $stream-write (local.get $ostream) (i32.const 1030) (i32.const 6) (i32.const 2048))
+        (call $stream-drop (local.get $ostream))"#,
+      ..Default::default()
+    },
+  );
+  let overflow_loader = permissive_loader(WasmResourceLimits { max_payload_bytes: 8, ..WasmResourceLimits::default() });
+  let (f_ovf, h_ovf) = mount_loaded(&ctx, &overflow_loader, "trailer-notify-overflow", overflow_wasm).await.expect("mount overflow");
+
+  // 1a. Eager trailer attachment before draining body observes HttpResponseBodySize(Some(8)) immediately.
+  let mut resp_eager = h_ovf.handle_wasi_http_request_streaming(wasi_empty_streaming_get("/eager", 64)).await.expect("eager streaming resp");
+  let trailers_eager_rx = resp_eager.take_trailers_receiver();
+  let mut saw_body_err = false;
+  while let Some(item) = resp_eager.body.next().await {
+    if item.is_err() {
+      saw_body_err = true;
+      break;
+    }
+  }
+  assert!(saw_body_err, "overflowed streaming body must yield an error");
+  let eager_outcome = tokio::time::timeout(Duration::from_secs(5), trailers_eager_rx).await.expect("eager trailer receiver must not stall").expect("trailer oneshot must not drop");
+  let eager_err = eager_outcome.expect_err("eager trailer receiver must observe overflow error");
+  assert!(format!("{eager_err:?}").contains("HttpResponseBodySize(Some(8))"), "expected HttpResponseBodySize(Some(8)), got {eager_err:?}");
+
+  // 1b. Late trailer attachment after body overflow also observes HttpResponseBodySize(Some(8)) immediately.
+  let mut resp_late = h_ovf.handle_wasi_http_request_streaming(wasi_empty_streaming_get("/late", 64)).await.expect("late streaming resp");
+  while let Some(item) = resp_late.body.next().await {
+    if item.is_err() {
+      break;
+    }
+  }
+  let trailers_late_rx = resp_late.take_trailers_receiver();
+  let late_outcome = tokio::time::timeout(Duration::from_secs(5), trailers_late_rx).await.expect("late trailer receiver must not stall").expect("late trailer oneshot must not drop");
+  let late_err = late_outcome.expect_err("late trailer receiver must observe prior overflow");
+  assert!(format!("{late_err:?}").contains("HttpResponseBodySize(Some(8))"), "expected HttpResponseBodySize(Some(8)), got {late_err:?}");
+  f_ovf.dispose().await.expect("dispose overflow");
+
+  // 2. Host-heap exhaustion on output stream write notifies both eager and late trailer receivers with InternalError(Some(HOST_HEAP_BUDGET_ERR)).
+  // Guest calls outparam-set, then blocks reading the incoming request body so the host deterministically receives `resp`
+  // before the guest triggers host-heap exhaustion on the outgoing body stream.
+  let heap_wasm = compile_wasi_http_component(
+    "trailer-notify-heap",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 16384,
+      imports: &[
+        "fields-new", "req-consume", "in-body-stream", "in-stream-sub", "in-stream-read", "in-stream-drop", "poll-block", "poll-drop", "resp-new", "resp-body", "body-write", "outparam-set",
+        "stream-write", "stream-drop",
+      ],
+      body: r#"(local $resp i32) (local $obody i32) (local $ostream i32) (local $ibody i32) (local $istream i32) (local $poll i32)
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (call $resp-body (local.get $resp) (i32.const 2048))
+        (local.set $obody (i32.load (i32.const 2052)))
+        (call $body-write (local.get $obody) (i32.const 2048))
+        (local.set $ostream (i32.load (i32.const 2052)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        (call $req-consume (local.get $req) (i32.const 2100))
+        (local.set $ibody (i32.load (i32.const 2104)))
+        (call $in-body-stream (local.get $ibody) (i32.const 2100))
+        (local.set $istream (i32.load (i32.const 2104)))
+        (local.set $poll (call $in-stream-sub (local.get $istream)))
+        (call $poll-block (local.get $poll))
+        (call $poll-drop (local.get $poll))
+        (call $in-stream-read (local.get $istream) (i64.const 16) (i32.const 2100))
+        (call $in-stream-drop (local.get $istream))
+        (call $stream-write (local.get $ostream) (i32.const 4096) (i32.const 1536) (i32.const 2048))
+        (call $stream-write (local.get $ostream) (i32.const 4096) (i32.const 1536) (i32.const 2048))
+        (call $stream-write (local.get $ostream) (i32.const 4096) (i32.const 1536) (i32.const 2048))
+        (call $stream-drop (local.get $ostream))"#,
+      ..Default::default()
+    },
+  );
+  let heap_loader = permissive_loader(WasmResourceLimits { max_payload_bytes: 64 * 1024, max_wasi_http_host_bytes: 4096, ..WasmResourceLimits::default() });
+  let (f_heap, h_heap) = mount_loaded(&ctx, &heap_loader, "trailer-notify-heap", heap_wasm).await.expect("mount heap");
+
+  let gated_req = |path: &str, gate: Arc<tokio::sync::Notify>| {
+    let body: cordis_http::BoxByteStream = Box::pin(futures_util::stream::once(async move {
+      gate.notified().await;
+      Ok::<cordis_http::Bytes, cordis_http::HttpError>(cordis_http::Bytes::from_static(b"go"))
+    }));
+    crate::common::wasi_streaming_request("POST", path, body, 64, None)
+  };
+
+  // 2a. Eager trailer attachment on host-heap exhaustion.
+  let gate_eager = Arc::new(tokio::sync::Notify::new());
+  let mut heap_eager = h_heap.handle_wasi_http_request_streaming(gated_req("/heap-eager", Arc::clone(&gate_eager))).await.expect("heap eager streaming resp");
+  let heap_eager_rx = heap_eager.take_trailers_receiver();
+  gate_eager.notify_one();
+  while let Some(item) = heap_eager.body.next().await {
+    if item.is_err() {
+      break;
+    }
+  }
+  let heap_eager_outcome = tokio::time::timeout(Duration::from_secs(5), heap_eager_rx).await.expect("heap eager trailer receiver must not stall").expect("heap eager oneshot must not drop");
+  let heap_eager_err = heap_eager_outcome.expect_err("heap eager trailer receiver must observe heap exhaustion error");
+  assert!(format!("{heap_eager_err:?}").contains("host heap budget exceeded"), "expected host heap budget error, got {heap_eager_err:?}");
+
+  // 2b. Late trailer attachment after host-heap exhaustion observes aborted error immediately without stalling.
+  let gate_late = Arc::new(tokio::sync::Notify::new());
+  let mut heap_late = h_heap.handle_wasi_http_request_streaming(gated_req("/heap-late", Arc::clone(&gate_late))).await.expect("heap late streaming resp");
+  gate_late.notify_one();
+  while let Some(item) = heap_late.body.next().await {
+    if item.is_err() {
+      break;
+    }
+  }
+  let heap_late_rx = heap_late.take_trailers_receiver();
+  let heap_late_outcome = tokio::time::timeout(Duration::from_secs(5), heap_late_rx).await.expect("heap late trailer receiver must not stall").expect("heap late oneshot must not drop");
+  let heap_late_err = heap_late_outcome.expect_err("heap late trailer receiver must observe abort error");
+  assert!(matches!(heap_late_err, cordis_package_wasm::WasiHttpErrorCode::HttpResponseIncomplete), "expected HttpResponseIncomplete on late aborted attachment, got {heap_late_err:?}");
+  f_heap.dispose().await.expect("dispose heap");
+}

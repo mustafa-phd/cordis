@@ -87,6 +87,7 @@ impl BodyChannel {
     let http_err = match &err_code {
       ErrorCode::HttpRequestBodySize(_) => HttpError::request_body_too_large(msg),
       ErrorCode::HttpResponseBodySize(_) => HttpError::response_body_too_large(msg),
+      ErrorCode::InternalError(_) if msg == HOST_HEAP_BUDGET_ERR => HttpError::config_error(msg),
       _ => HttpError::protocol_error(msg),
     };
     self.notify_trailers(Err(err_code));
@@ -103,8 +104,10 @@ impl BodyChannel {
   }
   pub(super) fn attach_trailers_receiver(&mut self) -> WasiHttpTrailersReceiver {
     let (tx, rx) = oneshot::channel();
-    if self.finished {
-      let _ = tx.send(if self.cap.is_overflowed() { Err(body_size_error(self.kind, self.cap.max_bytes())) } else { Ok(self.trailers.as_ref().map(|(t, _)| t.clone())) });
+    if self.cap.is_overflowed() {
+      let _ = tx.send(Err(body_size_error(self.kind, self.cap.max_bytes())));
+    } else if self.finished {
+      let _ = tx.send(Ok(self.trailers.as_ref().map(|(t, _)| t.clone())));
     } else if self.aborted {
       let _ = tx.send(Err(self.kind.aborted_err()));
     } else {
@@ -307,10 +310,10 @@ impl OutputStream for BoundedWasiOutputStream {
       Ok(next) => next,
       Err(max) => {
         g.cap.mark_overflowed();
+        let err_code = body_size_error(kind, Some(max));
         let msg = body_size_err_msg(kind.label(), Some(max));
-        let http_err = if matches!(kind, BodyChannelKind::Request) { HttpError::request_body_too_large(msg) } else { HttpError::response_body_too_large(msg) };
-        g.close_transport(Some(http_err));
-        return Err(stream_error_from_code(body_size_error(kind, Some(max))));
+        g.fail_and_close(false, err_code.clone(), msg);
+        return Err(stream_error_from_code(err_code));
       }
     };
     let mut wake_reader = None;
@@ -341,8 +344,7 @@ impl OutputStream for BoundedWasiOutputStream {
         }
       };
       if budget_exceeded {
-        g.aborted = true;
-        g.close_transport(Some(HttpError::config_error(HOST_HEAP_BUDGET_ERR)));
+        g.fail_and_close(true, ErrorCode::InternalError(Some(HOST_HEAP_BUDGET_ERR.to_owned())), HOST_HEAP_BUDGET_ERR.to_owned());
         return Err(StreamError::Trap(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR)));
       }
     }
