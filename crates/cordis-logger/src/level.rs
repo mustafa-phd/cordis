@@ -67,12 +67,6 @@ impl PartialEq for PrefixMap {
 }
 impl Eq for PrefixMap {}
 impl PrefixMap {
-  pub(crate) fn from_hash_map(map: &HashMap<String, u8>, skip_default: bool) -> Self {
-    let entries = map.iter().filter(|(k, _)| !(skip_default && k.as_str() == "default")).map(|(k, &v)| (Box::<str>::from(k.as_str()), v)).collect();
-    let mut pm = Self { entries, ..Self::default() };
-    pm.recompute_meta();
-    pm
-  }
   fn recompute_meta(&mut self) {
     (self.min_len, self.max_len, self.len_mask, self.first_mask, self.has_non_ascii) = (usize::MAX, 0, 0, 0, false);
     for k in self.entries.keys() {
@@ -105,10 +99,6 @@ impl PrefixMap {
   }
 }
 
-pub(crate) fn lookup_prefix_with_default(map: &HashMap<String, u8>, name: &str) -> Option<u8> {
-  std::iter::successors(Some(name.len()), |&end| rfind_colon_prefix(name.as_bytes(), end)).find_map(|end| map.get(&name[..end]).copied()).or_else(|| map.get("default").copied())
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LogLevelFilter {
   default_level: Option<u8>,
@@ -133,6 +123,12 @@ impl LogLevelFilter {
   }
   pub const fn default_level(&self) -> Option<u8> {
     self.default_level
+  }
+  pub(crate) fn is_empty(&self) -> bool {
+    self.default_level.is_none() && self.targets.entries.is_empty()
+  }
+  pub(crate) fn has_targets(&self) -> bool {
+    !self.targets.entries.is_empty()
   }
   pub fn targets(&self) -> impl Iterator<Item = (&str, u8)> {
     self.targets.entries.iter().map(|(k, &v)| (k.as_ref(), v))

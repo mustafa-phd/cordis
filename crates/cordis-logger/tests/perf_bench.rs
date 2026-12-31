@@ -60,9 +60,12 @@ fn ascii_msg() -> Arc<Message> {
     parent_span_id: None,
     trace_flags: 0,
     span_name: None,
+    span_names: None,
     tracestate: None,
     file: None,
     line: None,
+    thread_id: None,
+    thread_name: None,
   })
 }
 
@@ -80,9 +83,12 @@ fn escaped_msg() -> Arc<Message> {
     parent_span_id: None,
     trace_flags: 0,
     span_name: None,
+    span_names: None,
     tracestate: None,
     file: None,
     line: None,
+    thread_id: None,
+    thread_name: None,
   })
 }
 

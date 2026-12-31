@@ -9,7 +9,7 @@ use std::sync::{
   atomic::{AtomicU64, Ordering},
 };
 
-use crate::level::{LogLevelFilter, LoggerLevel, LoggerType, PrefixMap};
+use crate::level::{LogLevelFilter, LoggerLevel, LoggerType};
 use crate::message::{Bindings, LogValue, Message, clamp_args};
 use crate::sampler::Sampler;
 use crate::sink::{CachePadded, Exporter, ExporterConfig};
@@ -144,15 +144,15 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
       m.name = resolve_name();
     }
     crate::message::assign_arc(&mut m.span_name, span_meta.and_then(|sm| sm.name.as_ref()));
-    crate::message::assign_arc(&mut m.bindings.span_names, span_meta.filter(|sm| !sm.names.is_empty()).map(|sm| &sm.names));
+    crate::message::assign_arc(&mut m.span_names, span_meta.filter(|sm| !sm.names.is_empty()).map(|sm| &sm.names));
     crate::message::assign_arc(&mut m.tracestate, span_meta.and_then(|sm| sm.tracestate.as_ref()));
     if capture_thread != 0 {
       let (tid, tname) = capture_thread_info(capture_thread);
-      m.bindings.thread_id = tid;
-      crate::message::assign_arc(&mut m.bindings.thread_name, tname.as_ref());
-    } else if m.bindings.thread_id.is_some() || m.bindings.thread_name.is_some() {
-      m.bindings.thread_id = None;
-      m.bindings.thread_name = None;
+      m.thread_id = tid;
+      crate::message::assign_arc(&mut m.thread_name, tname.as_ref());
+    } else if m.thread_id.is_some() || m.thread_name.is_some() {
+      m.thread_id = None;
+      m.thread_name = None;
     }
     match span_meta {
       Some(sm) => sm.with_fields(|sf| fill(&mut m.bindings, sf)),
@@ -166,10 +166,7 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     Some(sm) => sm.with_fields(|sf| fill(&mut bindings, sf)),
     None => fill(&mut bindings, None),
   }
-  bindings.span_names = span_meta.filter(|sm| !sm.names.is_empty()).map(|sm| Arc::clone(&sm.names));
-  if capture_thread != 0 {
-    (bindings.thread_id, bindings.thread_name) = capture_thread_info(capture_thread);
-  }
+  let (thread_id, thread_name) = if capture_thread != 0 { capture_thread_info(capture_thread) } else { (None, None) };
   Arc::new(Message {
     sn,
     ts,
@@ -183,16 +180,19 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     parent_span_id,
     trace_flags,
     span_name: span_meta.and_then(|sm| sm.name.clone()),
+    span_names: span_meta.filter(|sm| !sm.names.is_empty()).map(|sm| Arc::clone(&sm.names)),
     tracestate: span_meta.and_then(|sm| sm.tracestate.clone()),
     file,
     line,
+    thread_id,
+    thread_name,
   })
 }
 
 pub(super) fn recycle_message(#[allow(unused_mut)] mut msg: Arc<Message>) {
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(m) = Arc::get_mut(&mut msg) {
-    (m.args, m.trace_id, m.span_id, m.parent_span_id, m.trace_flags, m.file, m.line) = (Vec::new(), None, None, None, 0, None, None);
+    (m.args, m.trace_id, m.span_id, m.parent_span_id, m.trace_flags, m.span_names, m.file, m.line, m.thread_id, m.thread_name) = (Vec::new(), None, None, None, 0, None, None, None, None, None);
     m.bindings.clear_keep_capacity();
     let _ = LOCAL.try_with(|l| l.msg.replace(Some(msg)));
   }
@@ -233,14 +233,14 @@ impl ExporterStatus {
 pub(super) enum LevelRule {
   Fallback,
   Static(u8),
-  Compiled { default: Option<u8>, targets: PrefixMap },
+  Compiled(LogLevelFilter),
 }
 
 pub(super) fn classify_levels(cfg: &ExporterConfig, env_filter: Option<&LogLevelFilter>) -> LevelRule {
-  match cfg.levels.as_ref().filter(|m| !m.is_empty()) {
-    None => env_filter.filter(|f| f.targets().next().is_none()).and_then(LogLevelFilter::default_level).map_or(LevelRule::Fallback, LevelRule::Static),
-    Some(m) if m.len() == 1 && m.contains_key("default") => LevelRule::Static(m["default"]),
-    Some(m) => LevelRule::Compiled { default: m.get("default").copied(), targets: PrefixMap::from_hash_map(m, true) },
+  match cfg.levels.as_ref().filter(|f| !f.is_empty()) {
+    None => env_filter.filter(|f| !f.has_targets()).and_then(LogLevelFilter::default_level).map_or(LevelRule::Fallback, LevelRule::Static),
+    Some(f) if !f.has_targets() => f.default_level().map_or(LevelRule::Fallback, LevelRule::Static),
+    Some(f) => LevelRule::Compiled(f.clone()),
   }
 }
 
@@ -270,7 +270,7 @@ impl DispatchSnapshot {
     match &entry.rule {
       LevelRule::Static(l) => *l,
       LevelRule::Fallback => self.buffer_limit(name, ov, fb),
-      LevelRule::Compiled { default, targets } => targets.lookup_prefix(name).or(*default).unwrap_or_else(|| self.buffer_limit(name, ov, fb)),
+      LevelRule::Compiled(filter) => filter.effective_level(name).unwrap_or_else(|| self.buffer_limit(name, ov, fb)),
     }
   }
   pub(super) fn effective_max_p1(&self, name: &str, ov: Option<u8>) -> u8 {
@@ -290,12 +290,10 @@ pub(super) fn compute_gate(snap: &DispatchSnapshot) -> (u8, u64) {
   let max_lvl = snap.exporters.iter().fold(if snap.buffer_enabled { env_max } else { u8::MAX }, |acc, entry| match &entry.rule {
     LevelRule::Static(l) => max_non_off(acc, *l),
     LevelRule::Fallback => max_non_off(acc, env_max),
-    LevelRule::Compiled { .. } => {
+    LevelRule::Compiled(filter) => {
       has_targets = true;
-      entry.config.levels.as_ref().map_or(acc, |m| {
-        let hi = m.values().fold(acc, |a, &l| max_non_off(a, l));
-        if m.contains_key("default") { hi } else { max_non_off(hi, env_max) }
-      })
+      let hi = filter.targets().fold(filter.default_level().map_or(acc, |d| max_non_off(acc, d)), |a, (_, l)| max_non_off(a, l));
+      if filter.default_level().is_some() { hi } else { max_non_off(hi, env_max) }
     }
   });
   let max_p1 = max_lvl.wrapping_add(1);

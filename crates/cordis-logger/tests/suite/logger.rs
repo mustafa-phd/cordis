@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 #[cfg(all(not(target_arch = "wasm32"), unix))]
 use std::os::unix::fs::symlink;
 #[cfg(not(target_arch = "wasm32"))]
@@ -243,8 +243,8 @@ fn level_parsing_env_precedence_and_hierarchical_resolution() {
   svc.refresh_env_log_filter_from(|k| (k == "RUST_LOG").then(|| "trace".into()));
   assert_eq!(svc.level_filter().unwrap().default_level(), Some(LoggerLevel::Trace.as_u8()));
 
-  // ExporterConfig HashMap levels + fallback + hierarchical prefix resolution.
-  let mut cfg = ExporterConfig { levels: Some(HashMap::from([("default".into(), 1), ("app".into(), 2), ("app:http".into(), 4)])), ..ExporterConfig::default() };
+  // ExporterConfig LogLevelFilter levels + fallback + hierarchical prefix resolution.
+  let mut cfg = ExporterConfig { levels: LogLevelFilter::parse("warn,app=info,app:http=trace"), ..ExporterConfig::default() };
   assert_eq!(cfg.effective_level("other", Some(3)), 1);
   assert_eq!(cfg.effective_level("app:db", None), 2);
   assert_eq!(cfg.effective_level("app:http:req", None), 4);
@@ -253,10 +253,10 @@ fn level_parsing_env_precedence_and_hierarchical_resolution() {
   assert_eq!(cfg.effective_level("misc", None), LoggerLevel::Info.as_u8());
 
   // Empty-key prefix handling matches PrefixMap / LogLevelFilter semantics.
-  let empty_cfg = ExporterConfig { levels: Some(HashMap::from([("".into(), 4), ("default".into(), 1)])), ..ExporterConfig::default() };
   let mut empty_filter = LogLevelFilter::default();
   empty_filter.set_default_level(Some(1));
   empty_filter.set_target("", 4);
+  let empty_cfg = ExporterConfig { levels: Some(empty_filter.clone()), ..ExporterConfig::default() };
   for query in ["", ":foo", "::foo", ":a:b", "foo", "foo:bar"] {
     assert_eq!(Some(empty_cfg.effective_level(query, None)), empty_filter.effective_level(query), "mismatch for {query:?}");
   }
@@ -372,7 +372,7 @@ fn formatting_sanitization_typed_values_and_postcard_bounds() {
   // Single non-default target in ExporterConfig must fall back for unmatched names, and empty-target LogLevelFilter must resolve directly.
   let simple_filter = LogLevelFilter::parse("warn").unwrap();
   assert_eq!(simple_filter.effective_level("a:b:c:d"), Some(LoggerLevel::Warn.as_u8()));
-  let single_target_cfg = ExporterConfig { levels: Some(HashMap::from([("app".into(), LoggerLevel::Trace.as_u8())])), ..ExporterConfig::default() };
+  let single_target_cfg = ExporterConfig { levels: LogLevelFilter::parse("app=trace"), ..ExporterConfig::default() };
   assert_eq!(single_target_cfg.effective_level("app:http", Some(LoggerLevel::Error.as_u8())), LoggerLevel::Trace.as_u8());
   assert_eq!(single_target_cfg.effective_level("other", Some(LoggerLevel::Error.as_u8())), LoggerLevel::Error.as_u8());
 }
@@ -828,7 +828,7 @@ fn disabled_level_fast_path_skips_allocation_and_sequence_numbers() {
 
   // 3. Dynamic exporter with explicit default + target rule: levels above max short-circuit.
   let svc2 = service_clean();
-  let dyn_cfg = ExporterConfig { levels: Some(HashMap::from([("default".into(), LoggerLevel::Error.as_u8()), ("net".into(), LoggerLevel::Info.as_u8())])), ..ExporterConfig::default() };
+  let dyn_cfg = ExporterConfig { levels: LogLevelFilter::parse("error,net=info"), ..ExporterConfig::default() };
   let dyn_exp = Arc::new(RecordingExporter::new(dyn_cfg));
   svc2.register_exporter(dyn_exp.clone());
   let net = svc2.logger("net:tcp");
@@ -2100,10 +2100,12 @@ fn prefix_map_hash_spill_matches_linear_mode_including_empty_key() {
   assert_eq!(spilled.effective_level("t20:sub:leaf"), Some(LoggerLevel::Error.as_u8()));
   assert_eq!(spilled.effective_level("t23:leaf"), Some(LoggerLevel::Debug.as_u8()));
 
-  // Also verify via LoggerService + ExporterConfig::levels (PrefixMap::from_hash_map > 16 entries).
-  let mut levels = HashMap::from([("default".to_owned(), LoggerLevel::Warn.as_u8()), (String::new(), LoggerLevel::Trace.as_u8())]);
+  // Also verify via LoggerService + ExporterConfig::levels (PrefixMap > 16 entries).
+  let mut levels = LogLevelFilter::default();
+  levels.set_default_level(Some(LoggerLevel::Warn.as_u8()));
+  levels.set_target("", LoggerLevel::Trace.as_u8());
   for i in 0..24usize {
-    levels.insert(format!("svc{i:02}"), LoggerLevel::Debug.as_u8());
+    levels.set_target(format!("svc{i:02}"), LoggerLevel::Debug.as_u8());
   }
   let svc = service_clean();
   let cap = Arc::new(RecordingExporter::new(ExporterConfig { levels: Some(levels), ..ExporterConfig::default() }));
@@ -4603,7 +4605,7 @@ fn dispatch_single_exporter_stricter_than_default_ring_buffer() {
 
   // Also test a target-compiled stricter single exporter without an env filter (default buffer Info).
   let svc2 = service_default_buffered();
-  let cfg = ExporterConfig { levels: Some(HashMap::from([("default".into(), LoggerLevel::Error.as_u8()), ("app".into(), LoggerLevel::Warn.as_u8())])), ..ExporterConfig::default() };
+  let cfg = ExporterConfig { levels: LogLevelFilter::parse("error,app=warn"), ..ExporterConfig::default() };
   let compiled_strict = Arc::new(RecordingExporter::new(cfg));
   svc2.register_exporter(compiled_strict.clone());
 
@@ -4689,7 +4691,7 @@ fn dispatch_single_exporter_with_zero_buffer_capacity() {
 
   // Buffer capacity 0 with a single target-compiled exporter (GATE_HAS_TARGETS cached-epoch fast path).
   assert!(svc.remove_exporter(warn_id));
-  let cfg = ExporterConfig { levels: Some(HashMap::from([("default".into(), LoggerLevel::Error.as_u8()), ("zero:dbg".into(), LoggerLevel::Debug.as_u8())])), ..ExporterConfig::default() };
+  let cfg = ExporterConfig { levels: LogLevelFilter::parse("error,zero:dbg=debug"), ..ExporterConfig::default() };
   let target_exp = Arc::new(RecordingExporter::new(cfg));
   svc.register_exporter(target_exp.clone());
 
@@ -5169,9 +5171,12 @@ fn codecs_postcard_partial_span_parity_and_json_rfc8259_bidi_escaping() {
     parent_span_id: None,
     trace_flags: TRACE_FLAG_SAMPLED,
     span_name: Some(Arc::from("orphan-span")),
+    span_names: None,
     tracestate: None,
     file: None,
     line: None,
+    thread_id: None,
+    thread_name: None,
   };
   let raw = partial.to_postcard().unwrap();
   assert_eq!(raw, postcard::to_allocvec(&partial).unwrap());
@@ -5973,4 +5978,83 @@ async fn instrument_inline_non_unpin_and_concrete_wrapper() {
   let mut cx = Context::from_waker(waker);
   assert_eq!(Pin::new(&mut wrapped).poll(&mut cx), Poll::Ready(77));
   let _inner_owned: std::future::Ready<u32> = wrapped.into_inner();
+}
+
+#[test]
+fn child_logger_single_clone_flat_bindings_and_empty_sharing() {
+  let svc = service_clean();
+  let root = svc.logger("child:flat");
+  assert_eq!(root.flat_bindings_strong_count(), 0);
+  assert!(root.bindings().is_empty());
+
+  // Empty child on root keeps no FlatBindings allocation.
+  let root_empty = root.child(std::iter::empty::<(&str, LogValue)>());
+  assert_eq!(root_empty.flat_bindings_strong_count(), 0);
+
+  // First non-empty child allocates a single FlatBindings Arc.
+  let parent = root.child([("env", LogValue::from("prod")), ("svc", LogValue::from("api"))]);
+  assert_eq!(parent.flat_bindings_strong_count(), 1);
+
+  // Empty child shares parent's FlatBindings Arc without cloning entries.
+  let shared = parent.child(std::iter::empty::<(&str, LogValue)>());
+  assert_eq!(parent.flat_bindings_strong_count(), 2);
+  assert_eq!(shared.flat_bindings_strong_count(), 2);
+  drop(shared);
+  assert_eq!(parent.flat_bindings_strong_count(), 1);
+
+  // Non-empty child copies parent entries once into a new FlatBindings Arc and leaves parent untouched.
+  let child = parent.child([("svc", LogValue::from("worker")), ("req", LogValue::Uint(42))]);
+  assert_eq!(parent.flat_bindings_strong_count(), 1);
+  assert_eq!(child.flat_bindings_strong_count(), 1);
+  assert_eq!(parent.bindings().get("svc"), Some(&LogValue::from("api")));
+  assert_eq!(parent.bindings().get("req"), None);
+  assert_eq!(child.bindings().get("env"), Some(&LogValue::from("prod")));
+  assert_eq!(child.bindings().get("svc"), Some(&LogValue::from("worker")));
+  assert_eq!(child.bindings().get("req"), Some(&LogValue::Uint(42)));
+}
+
+#[test]
+fn recycle_message_clears_span_names_and_thread_metadata() {
+  // Run on a dedicated thread so thread-local scratch recycling is isolated.
+  std::thread::Builder::new()
+    .name("recycle-meta-worker".into())
+    .spawn(|| {
+      let svc = LoggerService::with_buffer_capacity(0);
+      if let Some(id) = svc.console_exporter_id() {
+        svc.remove_exporter(id);
+      }
+      svc.refresh_env_log_filter_from(|_| None);
+      let noop_cfg = ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()).with_thread_ids(true).with_thread_names(true);
+      let noop_id = svc.register_exporter(Arc::new(NoopExporter(noop_cfg)));
+      let log = svc.logger("recycle:meta");
+
+      let weak_outer = {
+        let outer = Span::named("outer-ephemeral-span");
+        let _g_outer = outer.enter();
+        let inner = Span::current_or_root_named("inner-ephemeral-span");
+        let _g_inner = inner.enter();
+        let weak = Arc::downgrade(&inner.span_names()[0]);
+        assert!(weak.upgrade().is_some());
+        // Log inside nested spans: NoopExporter drops its borrow immediately, so recycle_message parks the Message in TLS.
+        log.info(vec!["spanned-recycle".into()]);
+        weak
+      };
+
+      // After dropping both spans, the parked thread-local scratch Message must NOT retain the outer span name via span_names.
+      assert!(weak_outer.upgrade().is_none(), "recycled thread-local Message must clear span_names immediately");
+
+      // Subsequent log without span and without thread capture must not see stale span_names, thread_id, or thread_name.
+      assert!(svc.remove_exporter(noop_id));
+      let cap = rec(LoggerLevel::Trace);
+      svc.register_exporter(cap.clone());
+      log.info(vec!["after-recycle".into()]);
+      let snap = cap.snapshot();
+      assert_eq!(snap.len(), 1);
+      assert!(snap[0].span_names.is_none());
+      assert_eq!(snap[0].thread_id(), None);
+      assert_eq!(snap[0].thread_name(), None);
+    })
+    .unwrap()
+    .join()
+    .unwrap();
 }
