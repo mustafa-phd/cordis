@@ -87,7 +87,7 @@ pub(super) struct EffectState {
 }
 pub(super) struct DoneOnDrop(Option<Arc<EffectEntry>>);
 impl DoneOnDrop {
-  pub(super) fn disarm(&mut self) {
+  fn disarm(&mut self) {
     self.0 = None;
   }
 }

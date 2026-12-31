@@ -1283,11 +1283,7 @@ async fn wave2_derived_root_combined_lease_and_clean_disposal() {
 
 #[test]
 fn wave2_svc_tls_way1_collision_promotion_across_isolated_realms() {
-  struct IsoSvc(usize);
-  impl Service for IsoSvc {
-    const NAME: &'static str = "wave2/iso-svc";
-    type Metadata = ();
-  }
+  use crate::common::IsoSvc;
 
   let root = Context::new();
   let _root_p = root.provide::<IsoSvc>(Arc::new(IsoSvc(0))).unwrap();

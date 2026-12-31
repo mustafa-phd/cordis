@@ -419,7 +419,7 @@ impl Fiber {
     self.attach_running_disposable(ctx, InternalDisposer::EventHook { bus, entry }, label, true)
   }
   #[inline]
-  pub(super) fn detach_direct_child(parent: &FiberInner, child_id: u64, key: Key) {
+  fn detach_direct_child(parent: &FiberInner, child_id: u64, key: Key) {
     if FiberState::is_disposed_bits(parent.state_bits.load(Ordering::Acquire)) {
       return;
     }
