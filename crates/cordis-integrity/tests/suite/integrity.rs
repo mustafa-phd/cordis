@@ -784,12 +784,12 @@ fn trust_store_iterators_merge_intersections_and_deserialization_errors() {
 
   let mut overlap = TrustStore::new();
   overlap.insert_with_window(kp1.public_key().clone(), Some(120), Some(180)).unwrap();
-  store.extend_from(overlap).unwrap();
+  store.try_extend_from(overlap).unwrap();
   assert_eq!(store.validity_window(&id1), Some((Some(120), Some(180))));
 
   let mut disjoint = TrustStore::new();
   disjoint.insert_with_window(kp1.public_key().clone(), Some(250), Some(300)).unwrap();
-  assert!(matches!(store.extend_from(disjoint), Err(IntegrityError::InvalidKey(_))));
+  assert!(matches!(store.try_extend_from(disjoint), Err(IntegrityError::InvalidKey(_))));
   assert!(store.contains(&id1) && !store.is_revoked(&id1) && store.validity_window(&id1) == Some((Some(120), Some(180))) && store.revoked_len() == 1);
 
   let empty_names = Vec::<(Blake3Hash, String)>::new();
@@ -908,7 +908,7 @@ fn trust_store_extend_from_propagates_capacity_and_window_errors_without_mutatin
   let mut incoming = TrustStore::new();
   incoming.insert_with_window(kp1.public_key().clone(), Some(60), Some(100)).unwrap();
   incoming.revoke(id2);
-  assert!(matches!(base.extend_from(incoming), Err(IntegrityError::InvalidKey(_))));
+  assert!(matches!(base.try_extend_from(incoming), Err(IntegrityError::InvalidKey(_))));
   assert!(base.contains(&id1) && !base.is_revoked(&id1) && !base.is_revoked(&id2) && base.validity_window(&id1) == Some((Some(10), Some(50))));
 
   let mut rev_base = TrustStore::new();
@@ -919,7 +919,7 @@ fn trust_store_extend_from_propagates_capacity_and_window_errors_without_mutatin
   let mut rev_extra = TrustStore::new();
   rev_extra.revoke(id2);
   assert_eq!(
-    rev_base.extend_from(rev_extra),
+    rev_base.try_extend_from(rev_extra),
     Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED + 1 })
   );
   assert_eq!((rev_base.revoked_len(), rev_base.contains(&id1), rev_base.is_revoked(&id2)), (TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, true, false));
@@ -941,13 +941,13 @@ fn trust_store_extend_from_propagates_capacity_and_window_errors_without_mutatin
   ))
   .unwrap();
   let mut key_base = TrustStore::new();
-  key_base.extend_from(TrustStore::from_postcard(&full_wire).unwrap()).unwrap();
+  key_base.try_extend_from(TrustStore::from_postcard(&full_wire).unwrap()).unwrap();
   assert_eq!(key_base.len(), TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS);
 
   let mut one_more = TrustStore::new();
   one_more.insert(kp2.public_key().clone()).unwrap();
   assert_eq!(
-    key_base.extend_from(one_more),
+    key_base.try_extend_from(one_more),
     Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS + 1 })
   );
   assert_eq!((key_base.len(), key_base.contains(&id2)), (TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, false));
@@ -983,12 +983,12 @@ fn trust_store_remove_and_window_merge_conflicts() {
   open_base.insert_with_window(kp1.public_key().clone(), Some(200), None).unwrap();
   open_in.insert_with_window(kp1.public_key().clone(), None, Some(199)).unwrap();
   open_in.insert(kp2.public_key().clone()).unwrap();
-  assert!(matches!(open_base.extend_from(open_in), Err(IntegrityError::InvalidKey(_))));
+  assert!(matches!(open_base.try_extend_from(open_in), Err(IntegrityError::InvalidKey(_))));
   assert_eq!((open_base.validity_window(&id1), open_base.contains(&id2)), (Some((Some(200), None)), false));
 
   let mut touch = TrustStore::new();
   touch.insert_with_window(kp1.public_key().clone(), Some(100), Some(200)).unwrap();
-  store.extend_from(touch).unwrap();
+  store.try_extend_from(touch).unwrap();
   assert_eq!(store.validity_window(&id1), Some((Some(200), Some(200))));
   assert!(matches!(store.resolve_key_at(&id1, 199), Err(IntegrityError::NotYetValid { .. })));
   assert!(store.resolve_key_at(&id1, 200).is_ok());

@@ -167,7 +167,7 @@ pub(super) struct StrMapLimits {
 }
 
 #[inline]
-pub(super) fn de_bounded_str_map<'de, D: Deserializer<'de>>(d: D, limits: &StrMapLimits) -> Result<BTreeMap<String, String>, D::Error> {
+fn de_bounded_str_map<'de, D: Deserializer<'de>>(d: D, limits: &StrMapLimits) -> Result<BTreeMap<String, String>, D::Error> {
   BoundedUniqueMapSeed {
     max_entries: limits.max_entries,
     entries_kind: limits.entries_kind,

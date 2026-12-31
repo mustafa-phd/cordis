@@ -6,9 +6,9 @@ use std::thread;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cordis_integrity::{
-  AddCheckpointRequest, AddCheckpointResponse, Blake3Hash, FxHashMap, IntegrityError, IntegrityLedger, KeyRoles, LedgerCheckpoint, MemoryWitnessStore, MlDsa65Keypair, PosixWitnessStore,
-  TEXT_PLAIN_CONTENT_TYPE, TLOG_SIZE_CONTENT_TYPE, TlogWitness, TrustStore, VerifyPolicy, WitnessAdvanceOutcome, WitnessCosignature, WitnessLogConfig, WitnessOriginState, WitnessStateStore,
-  blake3_hash,
+  AddCheckpointRequest, AddCheckpointResponse, Blake3Hash, DEFAULT_MAX_POSTCARD_BYTES, FxHashMap, GetCheckpointResponse, IntegrityError, IntegrityLedger, KeyRoles, LedgerCheckpoint,
+  MemoryWitnessStore, MlDsa65Keypair, PosixWitnessStore, TEXT_PLAIN_CONTENT_TYPE, TLOG_SIZE_CONTENT_TYPE, TlogWitness, TrustStore, VerifyPolicy, WITNESS_NO_CACHE_CONTROL, WitnessAdvanceOutcome,
+  WitnessCosignature, WitnessLogConfig, WitnessOriginState, WitnessStateStore, blake3_hash, encode_postcard_bounded,
 };
 
 use crate::common::kp;
@@ -451,9 +451,18 @@ fn posix_witness_store_dual_instance_concurrency_prevents_split_view() {
   assert_eq!(outcomes.iter().filter(|r| r.status_code() == 200).count(), 1, "exactly one instance must win: {outcomes:?}");
   assert_eq!(outcomes.iter().filter(|r| **r == AddCheckpointResponse::Conflict { known_size: 4 }).count(), 3);
 
-  let final_state = PosixWitnessStore::new(tmp.path()).unwrap().load_origin(ORIGIN_A).unwrap().unwrap();
+  let final_store = PosixWitnessStore::new(tmp.path()).unwrap();
+  let final_state = final_store.load_origin(ORIGIN_A).unwrap().unwrap();
   assert_eq!(final_state.tree_size, 4);
   assert!(final_state.merkle_root == fork_a.merkle_root() || final_state.merkle_root == fork_b.merkle_root());
+
+  let persisted_note = final_store.load_checkpoint(ORIGIN_A).unwrap().expect("winning fork must persist cosigned checkpoint note");
+  let mut witness_ts = TrustStore::new();
+  witness_ts.insert_with_roles(witness_kp.public_key().clone(), KeyRoles::WITNESS).unwrap();
+  let verify_policy = VerifyPolicy::with_public_key(log_kp.public_key()).with_origin(ORIGIN_A).at(704).with_min_witnesses(1).with_witness_store(&witness_ts).with_max_witness_skew_secs(10);
+  let verified_cp = LedgerCheckpoint::from_c2sp_note_verified(&persisted_note, &verify_policy).unwrap();
+  assert_eq!(verified_cp.entry_count, final_state.tree_size);
+  assert_eq!(verified_cp.merkle_root, final_state.merkle_root);
 }
 
 #[test]
@@ -550,9 +559,20 @@ fn posix_witness_store_multiprocess_prevents_split_view() {
   append_entries(&mut fork_a, 0..5, "mp-fork-a");
   let mut fork_b = IntegrityLedger::new();
   append_entries(&mut fork_b, 0..5, "mp-fork-b");
-  let final_state = PosixWitnessStore::new(tmp.path()).unwrap().load_origin(ORIGIN_A).unwrap().unwrap();
+  let final_store = PosixWitnessStore::new(tmp.path()).unwrap();
+  let final_state = final_store.load_origin(ORIGIN_A).unwrap().unwrap();
   assert_eq!(final_state.tree_size, 5);
   assert!(final_state.merkle_root == fork_a.merkle_root() || final_state.merkle_root == fork_b.merkle_root());
+
+  let persisted_note = final_store.load_checkpoint(ORIGIN_A).unwrap().expect("winning process must persist cosigned checkpoint note");
+  let witness_kp = kp(65);
+  let log_kp = kp(66);
+  let mut witness_ts = TrustStore::new();
+  witness_ts.insert_with_roles(witness_kp.public_key().clone(), KeyRoles::WITNESS).unwrap();
+  let verify_policy = VerifyPolicy::with_public_key(log_kp.public_key()).with_origin(ORIGIN_A).at(804).with_min_witnesses(1).with_witness_store(&witness_ts).with_max_witness_skew_secs(10);
+  let verified_cp = LedgerCheckpoint::from_c2sp_note_verified(&persisted_note, &verify_policy).unwrap();
+  assert_eq!(verified_cp.entry_count, final_state.tree_size);
+  assert_eq!(verified_cp.merkle_root, final_state.merkle_root);
 }
 
 #[cfg(unix)]
@@ -656,4 +676,218 @@ fn trust_store_key_ids_by_prefix_boundary_zero_and_max_do_not_overflow_or_leak()
   assert_eq!(store.key_ids_by_prefix([0xFF, 0xFF, 0xFF, 0xFE]).copied().collect::<Vec<_>>(), vec![ff_neighbor]);
   assert_eq!(store.key_ids_by_prefix([0xFF; 4]).copied().collect::<Vec<_>>(), vec![ff_lo, ff_hi]);
   assert!(store.key_ids_by_prefix([0x7F; 4]).next().is_none());
+}
+
+#[test]
+fn monitor_get_checkpoint_returns_verified_note_updates_on_recosign_and_handles_prefixes() {
+  let witness_kp = kp(80);
+  let log_kp_a = kp(81);
+  let log_kp_b = kp(82);
+  let custom_signer = "log-b.cordis.example/signer";
+
+  let store = Arc::new(MemoryWitnessStore::new());
+  let cfg_a = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp_a.public_key().clone()).unwrap();
+  let cfg_b = WitnessLogConfig::with_public_key(ORIGIN_B, log_kp_b.public_key().clone()).unwrap().with_signer_name(custom_signer).unwrap();
+  let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg_a, cfg_b], Arc::clone(&store)).unwrap().with_deterministic_signing(true);
+
+  let hash_a = blake3_hash(ORIGIN_A.as_bytes()).to_hex();
+  let hash_b = blake3_hash(ORIGIN_B.as_bytes()).to_hex();
+  let unknown_hash = blake3_hash(b"cordis.example/log/unknown").to_hex();
+
+  // Before any cosign: configured origins return Ok(None) / 404 Not Found.
+  assert_eq!(witness.get_checkpoint(ORIGIN_A).unwrap(), None);
+  assert_eq!(witness.get_checkpoint("cordis.example/log/unknown").unwrap(), None);
+  let not_yet = witness.handle_get_checkpoint(&format!("/{hash_a}/checkpoint")).unwrap();
+  assert_eq!(not_yet.status_code(), 404);
+  assert_eq!(not_yet.content_type(), TEXT_PLAIN_CONTENT_TYPE);
+  assert_eq!(not_yet.cache_control(), WITNESS_NO_CACHE_CONTROL);
+  assert!(matches!(not_yet, GetCheckpointResponse::NotFound { .. }));
+
+  // Unknown origin hash returns 404 Not Found.
+  let unknown_resp = witness.handle_get_checkpoint(&format!("/{unknown_hash}/checkpoint")).unwrap();
+  assert_eq!(unknown_resp.status_code(), 404);
+  assert_eq!(unknown_resp.content_type(), TEXT_PLAIN_CONTENT_TYPE);
+  assert_eq!(unknown_resp.cache_control(), WITNESS_NO_CACHE_CONTROL);
+
+  // Cosign ORIGIN_A at tree_size=6, timestamp=1_700_001_000.
+  let mut ledger_a = IntegrityLedger::new();
+  append_entries(&mut ledger_a, 0..6, "mon-a");
+  let (_, wire_a) = build_request_wire(&ledger_a, 0, &log_kp_a, ORIGIN_A, ORIGIN_A);
+  let add_a = witness.handle_add_checkpoint_at(&wire_a, 1_700_001_000).unwrap();
+  assert_eq!(add_a.status_code(), 200);
+
+  let mut witness_ts = TrustStore::new();
+  witness_ts.insert_with_roles(witness_kp.public_key().clone(), KeyRoles::WITNESS).unwrap();
+
+  let note_a = witness.get_checkpoint(ORIGIN_A).unwrap().expect("checkpoint note must be stored");
+  let resp_a = witness.handle_get_checkpoint(&format!("/{hash_a}/checkpoint")).unwrap();
+  assert_eq!(resp_a.status_code(), 200);
+  assert_eq!(resp_a.content_type(), TEXT_PLAIN_CONTENT_TYPE);
+  assert_eq!(resp_a.cache_control(), WITNESS_NO_CACHE_CONTROL);
+  assert_eq!(resp_a.body(), note_a);
+  assert_eq!(resp_a.body_bytes(), note_a.as_bytes());
+  assert_eq!(resp_a.clone().into_body_bytes(), note_a.as_bytes());
+
+  let policy_a = VerifyPolicy::with_public_key(log_kp_a.public_key()).with_origin(ORIGIN_A).at(1_700_001_000).with_min_witnesses(1).with_witness_store(&witness_ts).with_max_witness_skew_secs(5);
+  let verified_a = LedgerCheckpoint::from_c2sp_note_verified(&note_a, &policy_a).unwrap();
+  assert_eq!(verified_a.entry_count, 6);
+  assert_eq!(verified_a.merkle_root, ledger_a.merkle_root());
+  assert_eq!(verified_a.cosignatures().len(), 1);
+  assert_eq!(verified_a.cosignatures()[0].timestamp, 1_700_001_000);
+
+  // Idempotent same-size re-cosign (6 -> 6) updates the stored checkpoint note with the latest timestamp.
+  let (_, wire_a_idem) = build_request_wire(&ledger_a, 6, &log_kp_a, ORIGIN_A, ORIGIN_A);
+  assert_eq!(witness.handle_add_checkpoint_at(&wire_a_idem, 1_700_001_050).unwrap().status_code(), 200);
+  let note_a_updated = witness.get_checkpoint(ORIGIN_A).unwrap().unwrap();
+  assert_ne!(note_a_updated, note_a);
+  let policy_a_updated =
+    VerifyPolicy::with_public_key(log_kp_a.public_key()).with_origin(ORIGIN_A).at(1_700_001_050).with_min_witnesses(1).with_witness_store(&witness_ts).with_max_witness_skew_secs(5);
+  let verified_a_updated = LedgerCheckpoint::from_c2sp_note_verified(&note_a_updated, &policy_a_updated).unwrap();
+  assert_eq!(verified_a_updated.cosignatures().len(), 1);
+  assert_eq!(verified_a_updated.cosignatures()[0].timestamp, 1_700_001_050);
+
+  // Custom log signer name on ORIGIN_B renders and verifies with that signer name.
+  let mut ledger_b = IntegrityLedger::new();
+  append_entries(&mut ledger_b, 0..3, "mon-b");
+  let (_, wire_b) = build_request_wire(&ledger_b, 0, &log_kp_b, ORIGIN_B, custom_signer);
+  assert_eq!(witness.handle_add_checkpoint_at(&wire_b, 1_700_001_100).unwrap().status_code(), 200);
+
+  let resp_b_prefixed = witness.handle_get_checkpoint_with_prefix("/v1/monitor", &format!("/v1/monitor/{hash_b}/checkpoint")).unwrap();
+  assert_eq!(resp_b_prefixed.status_code(), 200);
+  assert_eq!(resp_b_prefixed.cache_control(), WITNESS_NO_CACHE_CONTROL);
+  let policy_b = VerifyPolicy::with_public_key(log_kp_b.public_key())
+    .with_origin(ORIGIN_B)
+    .with_signer_name(custom_signer)
+    .at(1_700_001_100)
+    .with_min_witnesses(1)
+    .with_witness_store(&witness_ts)
+    .with_max_witness_skew_secs(5);
+  let verified_b = LedgerCheckpoint::from_c2sp_note_verified(&resp_b_prefixed.body(), &policy_b).unwrap();
+  assert_eq!(verified_b.entry_count, 3);
+  assert_eq!(verified_b.cosignatures()[0].timestamp, 1_700_001_100);
+
+  // Prefix without leading slash and with trailing slash both match cleanly.
+  assert_eq!(witness.handle_get_checkpoint_with_prefix("v1/monitor/", &format!("/v1/monitor/{hash_b}/checkpoint")).unwrap().status_code(), 200);
+  assert_eq!(witness.handle_get_checkpoint_with_prefix("", &format!("{hash_a}/checkpoint")).unwrap().status_code(), 200);
+}
+
+#[test]
+fn monitor_get_checkpoint_rejects_malformed_uppercase_and_traversal_paths_with_400() {
+  let witness_kp = kp(83);
+  let log_kp = kp(84);
+  let witness = witness_with_memory(&witness_kp, &log_kp);
+  let valid_hash = blake3_hash(ORIGIN_A.as_bytes()).to_hex();
+  let upper_hash = valid_hash.to_ascii_uppercase();
+  let short_hash = &valid_hash[..63];
+  let long_hash = format!("{valid_hash}0");
+  let non_hex_hash = format!("g{}", &valid_hash[1..]);
+
+  let bad_paths = [
+    String::new(),
+    "/".to_owned(),
+    "/checkpoint".to_owned(),
+    format!("/{valid_hash}"),
+    format!("/{valid_hash}/"),
+    format!("/{valid_hash}/other"),
+    format!("/{valid_hash}/checkpoint/"),
+    format!("/{valid_hash}/checkpoint/extra"),
+    format!("/{valid_hash}/checkpoint?v=1"),
+    format!("/{upper_hash}/checkpoint"),
+    format!("/{short_hash}/checkpoint"),
+    format!("/{long_hash}/checkpoint"),
+    format!("/{non_hex_hash}/checkpoint"),
+    format!("//{valid_hash}/checkpoint"),
+    format!("/../{valid_hash}/checkpoint"),
+    format!("/./{valid_hash}/checkpoint"),
+    format!("/{valid_hash}/../checkpoint"),
+    format!("/prefix/{valid_hash}/checkpoint"),
+  ];
+
+  for path in &bad_paths {
+    let resp = witness.handle_get_checkpoint(path).unwrap();
+    assert_eq!(resp.status_code(), 400, "expected 400 Bad Request for path {path:?}, got {resp:?}");
+    assert_eq!(resp.content_type(), TEXT_PLAIN_CONTENT_TYPE);
+    assert_eq!(resp.cache_control(), WITNESS_NO_CACHE_CONTROL);
+    assert!(matches!(resp, GetCheckpointResponse::BadRequest { .. }));
+  }
+
+  // Invalid prefixes or prefix mismatches also return 400 Bad Request.
+  for (prefix, path) in [
+    ("../escape", format!("/../escape/{valid_hash}/checkpoint")),
+    ("/v1/../monitor", format!("/v1/../monitor/{valid_hash}/checkpoint")),
+    ("/v1//monitor", format!("/v1//monitor/{valid_hash}/checkpoint")),
+    ("/v1/monitor", format!("/v1/monitor2/{valid_hash}/checkpoint")),
+    ("/v1/monitor", format!("/{valid_hash}/checkpoint")),
+  ] {
+    let resp = witness.handle_get_checkpoint_with_prefix(prefix, &path).unwrap();
+    assert_eq!(resp.status_code(), 400, "expected 400 for prefix={prefix:?} path={path:?}, got {resp:?}");
+  }
+}
+
+#[test]
+fn posix_witness_store_persists_checkpoint_note_across_reopen_and_upgrades_legacy_state_in_place() {
+  let tmp = TempDir::new("cordis-witness-posix-checkpoint");
+  let witness_kp = kp(85);
+  let log_kp = kp(86);
+
+  let mut ledger = IntegrityLedger::new();
+  append_entries(&mut ledger, 0..4, "legacy");
+  let legacy_state = WitnessOriginState { tree_size: 4, merkle_root: ledger.merkle_root() };
+
+  // 1. Write a legacy 256-byte WitnessOriginState file directly (no trailing checkpoint note).
+  {
+    let store = PosixWitnessStore::new(tmp.path()).unwrap();
+    let legacy_bytes = encode_postcard_bounded(&legacy_state, 256).unwrap();
+    fs::write(store.origin_path(ORIGIN_A), &legacy_bytes).unwrap();
+    assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(legacy_state));
+    assert_eq!(store.load_checkpoint(ORIGIN_A).unwrap(), None);
+
+    let cfg = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp.public_key().clone()).unwrap();
+    let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg], store).unwrap().with_deterministic_signing(true);
+    let hash_a = blake3_hash(ORIGIN_A.as_bytes()).to_hex();
+    assert_eq!(witness.get_checkpoint(ORIGIN_A).unwrap(), None);
+    let resp404 = witness.handle_get_checkpoint(&format!("/{hash_a}/checkpoint")).unwrap();
+    assert_eq!(resp404.status_code(), 404);
+
+    // 2. Extend from 4 -> 9: upgrades the legacy file in place to a full WitnessRecord.
+    append_entries(&mut ledger, 4..9, "legacy");
+    let (_, wire9) = build_request_wire(&ledger, 4, &log_kp, ORIGIN_A, ORIGIN_A);
+    assert_eq!(witness.handle_add_checkpoint_at(&wire9, 1_700_002_000).unwrap().status_code(), 200);
+  }
+
+  // Verify zero leftover .tmp.* files after atomic upgrade.
+  for entry in fs::read_dir(tmp.path()).unwrap() {
+    let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+    assert!(!name.starts_with(".tmp."), "unexpected leftover temp file: {name}");
+  }
+
+  // 3. Reopen PosixWitnessStore and verify exact persisted cosigned checkpoint note.
+  {
+    let store = PosixWitnessStore::new(tmp.path()).unwrap();
+    assert_eq!(store.load_origin(ORIGIN_A).unwrap(), Some(WitnessOriginState { tree_size: 9, merkle_root: ledger.merkle_root() }));
+    let cfg = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp.public_key().clone()).unwrap();
+    let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg], store).unwrap().with_deterministic_signing(true);
+    let hash_a = blake3_hash(ORIGIN_A.as_bytes()).to_hex();
+    let resp200 = witness.handle_get_checkpoint(&format!("/{hash_a}/checkpoint")).unwrap();
+    assert_eq!(resp200.status_code(), 200);
+    assert_eq!(resp200.content_type(), TEXT_PLAIN_CONTENT_TYPE);
+    assert_eq!(resp200.cache_control(), WITNESS_NO_CACHE_CONTROL);
+    assert_eq!(witness.get_checkpoint(ORIGIN_A).unwrap().as_deref(), Some(resp200.body().as_str()));
+
+    let mut witness_ts = TrustStore::new();
+    witness_ts.insert_with_roles(witness_kp.public_key().clone(), KeyRoles::WITNESS).unwrap();
+    let policy = VerifyPolicy::with_public_key(log_kp.public_key()).with_origin(ORIGIN_A).at(1_700_002_000).with_min_witnesses(1).with_witness_store(&witness_ts).with_max_witness_skew_secs(5);
+    let verified = LedgerCheckpoint::from_c2sp_note_verified(&resp200.body(), &policy).unwrap();
+    assert_eq!(verified.entry_count, 9);
+    assert_eq!(verified.merkle_root, ledger.merkle_root());
+    assert_eq!(verified.cosignatures()[0].timestamp, 1_700_002_000);
+  }
+
+  // 4. Reject oversized (> 64 KiB) state files cleanly.
+  {
+    let store = PosixWitnessStore::new(tmp.path()).unwrap();
+    let oversized = vec![0u8; DEFAULT_MAX_POSTCARD_BYTES + 1];
+    fs::write(store.origin_path(ORIGIN_B), &oversized).unwrap();
+    assert!(matches!(store.load_checkpoint(ORIGIN_B), Err(IntegrityError::LimitExceeded { limit, .. }) if limit == DEFAULT_MAX_POSTCARD_BYTES));
+  }
 }

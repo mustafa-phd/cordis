@@ -621,9 +621,6 @@ impl TrustStore {
     self.version = self.version.max(other.version);
     Ok(())
   }
-  pub fn extend_from(&mut self, other: Self) -> Result<(), IntegrityError> {
-    self.try_extend_from(other)
-  }
   fn from_wire(
     wire_keys: Vec<MlDsa65PublicKey>, mut revoked: Vec<Blake3Hash>, windows: Vec<ValidityWindow>, version: u64, roles: Vec<u8>, wire_signer_names: Vec<(Blake3Hash, String)>,
   ) -> Result<Self, IntegrityError> {
