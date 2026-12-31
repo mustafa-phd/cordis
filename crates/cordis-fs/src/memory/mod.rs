@@ -1,12 +1,12 @@
 //! Pure-Rust in-memory virtual filesystem provider for Cordis.
 
 use crate::{
-  BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, CopyOptions, DirEntry, DirEntryStream, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPermissionSet,
-  FsPolicy, FsProvider, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, WalkEntry, WalkOptions,
-  WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteOptions, WriteResult, bytes_stream,
+  BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, CopyOptions, DirEntry, DirEntryStream, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPolicy,
+  FsProvider, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, WalkEntry, WalkOptions, WatchDisposer,
+  WatchEvent, WatchEventKind, Watcher, WriteOptions, WriteResult, bytes_stream,
   entry::{clamp_range, validate_open_opts, validate_write_opts},
   error::{ensure, fserr, inv_path},
-  is_temporary_file, now_millis,
+  now_millis,
   path::{ensure_trailing_slash, push_encoded_path},
   percent_decode_segment,
   provider::{WaiterFuture, WaiterQueue, collect_stream_with, fwd_file_handle, ready_fut},
@@ -160,12 +160,16 @@ struct PendingEvent {
   is_dir: bool,
   kind: WatchEventKind,
   from_key: Option<String>,
-  overwrote: bool,
+  replaced: bool,
 }
 impl PendingEvent {
   #[inline]
   fn simple(key: String, is_dir: bool, kind: WatchEventKind) -> Self {
-    Self { key, is_dir, kind, from_key: None, overwrote: false }
+    Self { key, is_dir, kind, from_key: None, replaced: false }
+  }
+  #[inline]
+  fn rename(from_key: String, key: String, is_dir: bool, replaced: bool) -> Self {
+    Self { key, is_dir, kind: if is_dir { WatchEventKind::RenameDir } else { WatchEventKind::Rename }, from_key: Some(from_key), replaced }
   }
 }
 type PendingBatch = (String, Vec<PendingEvent>);

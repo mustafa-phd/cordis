@@ -177,23 +177,17 @@ impl FsProvider for MemoryFs {
       keys.reverse();
       let detached: Vec<_> =
         keys.into_iter().filter_map(|old_k| Some((old_k.clone(), if old_k == s_key { d_key.clone() } else { format!("{d_key}{}", &old_k[s_key.len()..]) }, store.remove(&old_k)?))).collect();
-      let mut events = if hw { Vec::with_capacity(detached.len()) } else { Vec::new() };
+      let mut events = Vec::with_capacity(if hw { detached.len() } else { 0 });
       for (old_k, new_k, entry) in detached.into_iter().rev() {
         if hw {
           let is_d = entry.is_dir();
-          events.push(PendingEvent {
-            key: new_k.clone(),
-            is_dir: is_d,
-            kind: if is_d { WatchEventKind::RenameDir } else { WatchEventKind::Rename },
-            from_key: Some(old_k),
-            overwrote: !is_d && d_ok && !src_dir,
-          });
+          events.push(PendingEvent::rename(old_k, new_k.clone(), is_d, d_ok && !src_dir));
         }
         store.insert(new_k, entry);
       }
       store.touch_parent(&s_key, now);
       store.touch_parent(&d_key, now);
-      Ok(((), hw.then_some((sl.root, events))))
+      Ok(((), (hw && !events.is_empty()).then_some((sl.root, events))))
     })
   }
   fn open(&self, url: Url, opts: OpenOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
