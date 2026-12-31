@@ -668,14 +668,6 @@ impl KvStore {
     let has_backends = self.inner.has_backends.load(Ordering::Acquire);
     let target_buckets: Vec<Arc<BucketSlot>> = staged.iter().map(|(name, _)| self.inner.get_or_create_bucket(name)).collect();
     let _write_guards: Vec<_> = if has_backends { target_buckets.iter().map(|b| lock(&b.write_mu)).collect() } else { Vec::new() };
-    let mut locked_existing: Vec<Option<_>> = target_buckets
-      .iter()
-      .map(|b| {
-        let mut g = write(&b.data);
-        self.inner.purge_bucket_lazy(&mut g, &mut now);
-        Some(g)
-      })
-      .collect();
     struct PendingStoreImport {
       backend: Option<Arc<dyn KvBackend>>,
       ops: Vec<KvBatchMutation>,
@@ -683,27 +675,62 @@ impl KvStore {
       old_bytes: usize,
       new_bytes: usize,
     }
-    let (mut total_added_keys, mut total_old_bytes, mut total_new_bytes) = (0usize, 0usize, 0usize);
-    let mut per_store_mutations: Vec<PendingStoreImport> = Vec::with_capacity(staged.len());
-    for ((store_name, entries), g_opt) in staged.iter().zip(locked_existing.iter()) {
-      let Some(g) = g_opt.as_ref() else {
-        continue;
-      };
-      let (mut store_added_keys, mut store_old_bytes, mut store_new_bytes) = (0usize, 0usize, 0usize);
-      for (key, val, _) in entries {
-        let entry_bytes = key.len().checked_add(val.len()).ok_or_else(|| "kv entry byte size overflow".to_owned())?;
-        store_new_bytes = store_new_bytes.checked_add(entry_bytes).ok_or_else(|| "kv store byte size overflow".to_owned())?;
-        if let Some(existing) = g.entries.get(*key) {
-          store_old_bytes = store_old_bytes.saturating_add(key.len().saturating_add(existing.value.len()));
-        } else {
-          store_added_keys = store_added_keys.saturating_add(1);
+    let mut reserved = None;
+    for retried in [false, true] {
+      let locked_existing: Vec<Option<_>> = target_buckets
+        .iter()
+        .map(|b| {
+          let mut g = write(&b.data);
+          self.inner.purge_bucket_lazy(&mut g, &mut now);
+          Some(g)
+        })
+        .collect();
+      let (mut total_added_keys, mut total_old_bytes, mut total_new_bytes) = (0usize, 0usize, 0usize);
+      let mut per_store_quotas: Vec<(usize, usize, usize)> = Vec::with_capacity(staged.len());
+      for ((store_name, entries), g_opt) in staged.iter().zip(locked_existing.iter()) {
+        let Some(g) = g_opt.as_ref() else {
+          continue;
+        };
+        let (mut store_added_keys, mut store_old_bytes, mut store_new_bytes) = (0usize, 0usize, 0usize);
+        for (key, val, _) in entries {
+          let entry_bytes = key.len().checked_add(val.len()).ok_or_else(|| "kv entry byte size overflow".to_owned())?;
+          store_new_bytes = store_new_bytes.checked_add(entry_bytes).ok_or_else(|| "kv store byte size overflow".to_owned())?;
+          if let Some(existing) = g.entries.get(*key) {
+            store_old_bytes = store_old_bytes.saturating_add(key.len().saturating_add(existing.value.len()));
+          } else {
+            store_added_keys = store_added_keys.saturating_add(1);
+          }
+        }
+        self.inner.check_store_quota(store_name, g, 0, store_added_keys, store_old_bytes, store_new_bytes)?;
+        per_store_quotas.push((store_added_keys, store_old_bytes, store_new_bytes));
+        total_added_keys = total_added_keys.checked_add(store_added_keys).ok_or_else(|| "kv total key count overflow".to_owned())?;
+        total_old_bytes = total_old_bytes.saturating_add(store_old_bytes);
+        total_new_bytes = total_new_bytes.checked_add(store_new_bytes).ok_or_else(|| "kv global byte size overflow".to_owned())?;
+      }
+      match self.inner.try_reserve_global(total_added_keys, total_old_bytes, total_new_bytes) {
+        Ok(()) => {
+          reserved = Some((locked_existing, per_store_quotas));
+          break;
+        }
+        Err(global_err) => {
+          drop(locked_existing);
+          if retried {
+            return Err(KvInner::format_reserve_err(global_err));
+          }
+          let cur = *now.get_or_insert_with(|| self.inner.now());
+          self.inner.purge_all_expired(cur);
         }
       }
-      self.inner.check_store_quota(store_name, g, 0, store_added_keys, store_old_bytes, store_new_bytes)?;
+    }
+    let Some((mut locked_existing, per_store_quotas)) = reserved else {
+      return Err("kv global limit exceeded".to_owned());
+    };
+    let mut per_store_mutations: Vec<PendingStoreImport> = Vec::with_capacity(staged.len());
+    for (((store_name, entries), g_opt), (added_keys, old_bytes, new_bytes)) in staged.iter().zip(locked_existing.iter_mut()).zip(per_store_quotas) {
       let backend = if has_backends { self.inner.backend_for(store_name) } else { None };
       let ops = if backend.is_some() {
         let cur = *now.get_or_insert_with(|| self.inner.now());
-        let mut next_ver = g.next_version;
+        let mut next_ver = g_opt.as_ref().map_or(0, |g| g.next_version);
         entries
           .iter()
           .map(|(k, v, exp)| {
@@ -714,23 +741,10 @@ impl KvStore {
       } else {
         Vec::new()
       };
-      per_store_mutations.push(PendingStoreImport { backend, ops, added_keys: store_added_keys, old_bytes: store_old_bytes, new_bytes: store_new_bytes });
-      total_added_keys = total_added_keys.checked_add(store_added_keys).ok_or_else(|| "kv total key count overflow".to_owned())?;
-      total_old_bytes = total_old_bytes.saturating_add(store_old_bytes);
-      total_new_bytes = total_new_bytes.checked_add(store_new_bytes).ok_or_else(|| "kv global byte size overflow".to_owned())?;
-    }
-    if self.inner.try_reserve_global(total_added_keys, total_old_bytes, total_new_bytes).is_err() {
-      let other_buckets: Vec<_> = read(&self.inner.stores).snapshot_named().into_iter().filter(|(name, _)| staged.binary_search_by_key(&name.as_str(), |(s, _)| *s).is_err()).collect();
-      let cur = *now.get_or_insert_with(|| self.inner.now());
-      for (_, bucket) in other_buckets {
-        let _ = self.inner.try_purge_bucket(&bucket, cur);
+      if backend.is_some() {
+        *g_opt = None;
       }
-      self.inner.try_reserve_global(total_added_keys, total_old_bytes, total_new_bytes).map_err(KvInner::format_reserve_err)?;
-    }
-    for (guard, pending) in locked_existing.iter_mut().zip(&per_store_mutations) {
-      if pending.backend.is_some() {
-        *guard = None;
-      }
+      per_store_mutations.push(PendingStoreImport { backend, ops, added_keys, old_bytes, new_bytes });
     }
     let (mut imported, mut displaced) = (0usize, Vec::new());
     let mut compact_targets: Vec<Arc<dyn KvBackend>> = Vec::new();

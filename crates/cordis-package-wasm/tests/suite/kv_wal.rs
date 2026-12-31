@@ -928,6 +928,88 @@ fn in_memory_concurrent_cross_bucket_import_snapshot_quota_pressure_never_deadlo
   assert_eq!(kv.get("bucket_a", "final").as_deref(), Some(b"ok".as_slice()));
 }
 
+#[test]
+fn import_snapshot_quota_retry_with_concurrent_reads_writes_and_new_store_creation_never_deadlocks() {
+  use std::sync::Barrier;
+
+  let seed = KvStore::new();
+  for i in 0..4usize {
+    seed.set("target_store".to_owned(), format!("k-{i}"), vec![b'v'; 32], Some(50)).unwrap();
+  }
+  let snap = Arc::new(seed.export_snapshot().unwrap());
+
+  let kv = KvStore::new().with_max_keys_per_store(8).with_max_bytes_per_store(1024).with_max_total_keys(8).with_max_total_bytes(1024);
+  for i in 0..6usize {
+    kv.set("other_store".to_owned(), format!("exp-{i}"), vec![b'e'; 32], Some(10)).unwrap();
+  }
+  kv.advance_clock(Duration::from_millis(15));
+
+  let barrier = Arc::new(Barrier::new(4));
+  let kv_import = kv.clone();
+  let b_import = Arc::clone(&barrier);
+  let snap_import = Arc::clone(&snap);
+  let importer = std::thread::spawn(move || {
+    b_import.wait();
+    for _ in 0..120usize {
+      let _ = kv_import.import_snapshot(&snap_import);
+    }
+  });
+
+  let kv_rw = kv.clone();
+  let b_rw = Arc::clone(&barrier);
+  let target_rw = std::thread::spawn(move || {
+    let keys: Vec<String> = (0..4usize).map(|i| format!("k-{i}")).collect();
+    b_rw.wait();
+    for iter in 0..120usize {
+      let _ = kv_rw.get("target_store", "k-0");
+      let _ = kv_rw.get_many_bounded("target_store", &keys, 4096);
+      let _ = kv_rw.list_keys("target_store", None);
+      let wkey = format!("w-{iter}");
+      let _ = kv_rw.set("target_store".to_owned(), wkey.clone(), vec![b'w'; 24], Some(10));
+      let _ = kv_rw.delete("target_store", &wkey);
+    }
+  });
+
+  let kv_new = kv.clone();
+  let b_new = Arc::clone(&barrier);
+  let store_creator = std::thread::spawn(move || {
+    b_new.wait();
+    for iter in 0..120usize {
+      let _ = kv_new.set(format!("dyn_store_{iter}"), "k".to_owned(), vec![b'n'; 16], Some(10));
+    }
+  });
+
+  let kv_clk = kv.clone();
+  let b_clk = Arc::clone(&barrier);
+  let clock_driver = std::thread::spawn(move || {
+    b_clk.wait();
+    for iter in 0..120usize {
+      let _ = kv_clk.set("other_store".to_owned(), format!("o-{iter}"), vec![b'o'; 32], Some(10));
+      kv_clk.advance_clock(Duration::from_millis(15));
+    }
+  });
+
+  importer.join().expect("importer thread must not panic or deadlock");
+  target_rw.join().expect("target reader/writer thread must not panic or deadlock");
+  store_creator.join().expect("new-store creator thread must not panic or deadlock");
+  clock_driver.join().expect("clock driver thread must not panic or deadlock");
+
+  // Advance clock past all TTLs and verify exact zero-counter cleanup with no accounting drift.
+  kv.advance_clock(Duration::from_secs(10));
+  assert_eq!(kv.total_keys(), 0, "all expired keys must be reclaimed");
+  assert_eq!(kv.total_bytes(), 0, "total_bytes must return to 0 with no leak or underflow");
+  assert_eq!(kv.store_bytes("target_store"), 0);
+  assert_eq!(kv.store_bytes("other_store"), 0);
+
+  kv.set("target_store".to_owned(), "final".to_owned(), b"ok".to_vec(), None).expect("post-stress set must succeed");
+  assert_eq!(kv.total_keys(), 1);
+  assert_eq!(kv.total_bytes(), 7);
+  assert_eq!(kv.store_bytes("target_store"), 7);
+  assert!(kv.delete("target_store", "final"));
+  assert_eq!(kv.total_keys(), 0);
+  assert_eq!(kv.total_bytes(), 0);
+}
+
 #[cfg(feature = "bridges")]
 #[tokio::test]
 async fn kv_rpc_backed_write_offloads_off_tokio_worker_and_respects_timeout() {

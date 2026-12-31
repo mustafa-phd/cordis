@@ -76,7 +76,8 @@ mod native {
     DEFAULT_FUEL_ASYNC_YIELD_INTERVAL: u64 = 20_000; DEFAULT_MINIMAL_MAX_WASI_HTTP_HOST_BYTES: usize = 4 * 1024 * 1024; DEFAULT_STANDARD_MAX_WASI_HTTP_HOST_BYTES: usize = 16 * 1024 * 1024;
     DEFAULT_POLYGLOT_MAX_WASI_HTTP_HOST_BYTES: usize = 32 * 1024 * 1024; DEFAULT_MINIMAL_MAX_HOST_CALLS: u32 = 256; DEFAULT_STANDARD_MAX_HOST_CALLS: u32 = 1_024;
     DEFAULT_POLYGLOT_MAX_HOST_CALLS: u32 = 4_096; DEFAULT_HOST_CALL_FUEL_COST: u64 = 1_000; DEFAULT_BACKTRACE_MAX_FRAMES: usize = 32;
-    DEFAULT_MAX_GUEST_SPANS_PER_INVOCATION: u32 = 64; DEFAULT_MAX_SPAN_ATTRIBUTES: usize = 32; DEFAULT_MAX_SPAN_EVENTS: usize = 16; DEFAULT_MAX_SPAN_STRING_BYTES: usize = 1_024;
+    DEFAULT_MAX_GUEST_SPANS_PER_INVOCATION: u32 = 64; DEFAULT_MAX_GUEST_METRICS_PER_INVOCATION: u32 = 64; DEFAULT_MAX_GUEST_LOGS_PER_INVOCATION: u32 = 64;
+    DEFAULT_MAX_SPAN_ATTRIBUTES: usize = 32; DEFAULT_MAX_SPAN_EVENTS: usize = 16; DEFAULT_MAX_METRIC_DATA_POINTS: usize = 16; DEFAULT_MAX_SPAN_STRING_BYTES: usize = 1_024;
   }
   struct ProfileTier {
     max_memory_bytes: usize,
@@ -193,8 +194,11 @@ mod native {
     pub max_host_calls: Option<u32>,
     pub host_call_fuel_cost: Option<u64>,
     pub max_guest_spans_per_invocation: u32,
+    pub max_guest_metrics_per_invocation: u32,
+    pub max_guest_logs_per_invocation: u32,
     pub max_span_attributes: usize,
     pub max_span_events: usize,
+    pub max_metric_data_points: usize,
     pub max_span_string_bytes: usize,
     pub max_invocations_per_instance: Option<u64>,
     pub max_idle_memory_bytes: Option<usize>,
@@ -288,8 +292,11 @@ mod native {
         max_host_calls: t.max_host_calls,
         host_call_fuel_cost: Some(DEFAULT_HOST_CALL_FUEL_COST),
         max_guest_spans_per_invocation: DEFAULT_MAX_GUEST_SPANS_PER_INVOCATION,
+        max_guest_metrics_per_invocation: DEFAULT_MAX_GUEST_METRICS_PER_INVOCATION,
+        max_guest_logs_per_invocation: DEFAULT_MAX_GUEST_LOGS_PER_INVOCATION,
         max_span_attributes: DEFAULT_MAX_SPAN_ATTRIBUTES,
         max_span_events: DEFAULT_MAX_SPAN_EVENTS,
+        max_metric_data_points: DEFAULT_MAX_METRIC_DATA_POINTS,
         max_span_string_bytes: DEFAULT_MAX_SPAN_STRING_BYTES,
         max_invocations_per_instance: None,
         max_idle_memory_bytes: None,
@@ -364,7 +371,8 @@ mod native {
         max_wasi_socket_addrs, max_subscriptions, max_provided_services, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_slot_providers_per_plugin,
         max_template_helpers_per_plugin, max_active_timers, max_outbound_http_timeout_ms,
         max_open_http_streams, max_inbound_stream_bytes, max_wasi_http_host_bytes, max_wasi_http_resources, max_wasi_resources, event_queue_capacity, max_table_elements, max_instances, max_tables,
-        max_memories, max_guest_spans_per_invocation, max_span_attributes, max_span_events, max_span_string_bytes
+        max_memories, max_guest_spans_per_invocation, max_guest_metrics_per_invocation, max_guest_logs_per_invocation, max_span_attributes, max_span_events, max_metric_data_points,
+        max_span_string_bytes
       );
       cf!(
         and

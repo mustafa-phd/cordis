@@ -2566,3 +2566,268 @@ async fn wasi_otel_guest_root_span_oversize_json_and_metrics_logs() {
 
   fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn wasi_otel_metric_and_log_budgets_are_isolated_from_span_limits() {
+  use super::common::{compile_bytes, mount_compiled};
+  use cordis_core::Inject;
+  use cordis_package_wasm::{CompileOptions, WasmOtelLogRecord, WasmOtelMetricData, WasmOtelMetricRecord, WasmOtelMetricValue, WasmPluginConfig, WasmPluginObserver, WasmSpanRecord};
+  use std::sync::{Arc, Mutex};
+
+  // 1. Verify WasmResourceLimits::clamp_to clamps all three new fields with min.
+  let high = WasmResourceLimits { max_guest_metrics_per_invocation: 100, max_guest_logs_per_invocation: 100, max_metric_data_points: 32, ..WasmResourceLimits::default() };
+  let ceiling = WasmResourceLimits { max_guest_metrics_per_invocation: 12, max_guest_logs_per_invocation: 8, max_metric_data_points: 4, ..WasmResourceLimits::default() };
+  let clamped = high.clamp_to(&ceiling);
+  assert_eq!(clamped.max_guest_metrics_per_invocation, 12);
+  assert_eq!(clamped.max_guest_logs_per_invocation, 8);
+  assert_eq!(clamped.max_metric_data_points, 4);
+  let clamped_rev = ceiling.clamp_to(&high);
+  assert_eq!(clamped_rev.max_guest_metrics_per_invocation, 12);
+  assert_eq!(clamped_rev.max_guest_logs_per_invocation, 8);
+  assert_eq!(clamped_rev.max_metric_data_points, 4);
+
+  // Guest component that emits:
+  //   's' -> 2 spans (each with 2 events)
+  //   'm' -> 3 metric export calls (each gauge with 3 data points: 10, 20, 30)
+  //   'l' -> 3 log records
+  let mem_mod = mem_mod_wat(
+    2,
+    16384,
+    concat!(
+      r#"(data (i32.const 1024) "guest-span")"#, r#"(data (i32.const 1040) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")"#, r#"(data (i32.const 1080) "1111111111111111")"#, r#"(data (i32.const 1100) "ev1")"#,
+      r#"(data (i32.const 1110) "ev2")"#, r#"(data (i32.const 1220) "req_count")"#, r#"(data (i32.const 1240) "requests")"#, r#"(data (i32.const 1260) "1")"#, r#"(data (i32.const 1280) "my-scope")"#,
+      r#"(data (i32.const 1300) "INFO")"#, r#"(data (i32.const 1310) "\"hello-log\"")"#, r#"(data (i32.const 1340) "evt.log")"#,
+    ),
+  );
+  let wat = format!(
+    r#"(component
+      (import "wasi:clocks/wall-clock@0.2.0" (instance $wc
+        (type $dt_def (record (field "seconds" u64) (field "nanoseconds" u32)))
+        (export "datetime" (type $dt (eq $dt_def)))
+      ))
+      (alias export $wc "datetime" (type $dt))
+      (import "wasi:otel/types@0.2.0-rc.2" (instance $otel_types
+        (type $kv_def (record (field "key" string) (field "value" string)))
+        (export "key-value" (type $kv (eq $kv_def)))
+        (type $res_def (record (field "attributes" (list $kv)) (field "schema-url" (option string))))
+        (export "resource" (type $res (eq $res_def)))
+        (type $is_def (record (field "name" string) (field "version" (option string)) (field "schema-url" (option string)) (field "attributes" (list $kv))))
+        (export "instrumentation-scope" (type $is (eq $is_def)))
+      ))
+      (alias export $otel_types "key-value" (type $kv))
+      (alias export $otel_types "resource" (type $res))
+      (alias export $otel_types "instrumentation-scope" (type $is))
+      (import "wasi:otel/tracing@0.2.0-rc.2" (instance $otel_tracing
+        (alias outer 1 $dt (type $tdt))
+        (alias outer 1 $kv (type $tkv))
+        (alias outer 1 $is (type $tis))
+        (type $tf_def (flags "sampled"))
+        (export "trace-flags" (type $tf (eq $tf_def)))
+        (type $sc_def (record (field "trace-id" string) (field "span-id" string) (field "trace-flags" $tf) (field "is-remote" bool) (field "trace-state" (list (tuple string string)))))
+        (export "span-context" (type $sc (eq $sc_def)))
+        (type $sk_def (enum "client" "server" "producer" "consumer" "internal"))
+        (export "span-kind" (type $sk (eq $sk_def)))
+        (type $ev_def (record (field "name" string) (field "time" $tdt) (field "attributes" (list $tkv))))
+        (export "event" (type $ev (eq $ev_def)))
+        (type $lk_def (record (field "span-context" $sc) (field "attributes" (list $tkv))))
+        (export "link" (type $lk (eq $lk_def)))
+        (type $st_def (variant (case "unset") (case "ok") (case "error" string)))
+        (export "status" (type $st (eq $st_def)))
+        (type $sd_def (record
+          (field "name" string) (field "span-context" $sc) (field "parent-span-id" string) (field "span-kind" $sk)
+          (field "start-time" $tdt) (field "end-time" $tdt) (field "attributes" (list $tkv)) (field "events" (list $ev))
+          (field "links" (list $lk)) (field "status" $st) (field "instrumentation-scope" $tis)
+          (field "dropped-attributes" u32) (field "dropped-events" u32) (field "dropped-links" u32)))
+        (export "span-data" (type $sd (eq $sd_def)))
+        (export "on-end" (func (param "span-data" $sd)))
+      ))
+      (import "wasi:otel/metrics@0.2.0-rc.2" (instance $otel_metrics
+        (alias outer 1 $dt (type $mdt))
+        (alias outer 1 $kv (type $mkv))
+        (alias outer 1 $res (type $mres))
+        (alias outer 1 $is (type $mis))
+        (type $temp_def (enum "cumulative" "delta" "low-memory"))
+        (export "temporality" (type $temp (eq $temp_def)))
+        (type $dv_def (variant (case "f64" f64) (case "s64" s64) (case "u64" u64)))
+        (export "data-value" (type $dv (eq $dv_def)))
+        (type $dp_def (record (field "attributes" (list $mkv)) (field "value" $dv)))
+        (export "data-point" (type $dp (eq $dp_def)))
+        (type $hdp_def (record (field "attributes" (list $mkv)) (field "count" u64) (field "bounds" (list f64)) (field "bucket-counts" (list u64)) (field "min" (option f64)) (field "max" (option f64)) (field "sum" f64)))
+        (export "histogram-data-point" (type $hdp (eq $hdp_def)))
+        (type $g_def (record (field "data-points" (list $dp)) (field "start-time" (option $mdt)) (field "time" $mdt)))
+        (export "gauge" (type $g (eq $g_def)))
+        (type $s_def (record (field "data-points" (list $dp)) (field "start-time" $mdt) (field "time" $mdt) (field "temporality" $temp) (field "is-monotonic" bool)))
+        (export "sum" (type $s (eq $s_def)))
+        (type $h_def (record (field "data-points" (list $hdp)) (field "start-time" $mdt) (field "time" $mdt) (field "temporality" $temp)))
+        (export "histogram" (type $h (eq $h_def)))
+        (type $md_def (variant (case "gauge" $g) (case "sum" $s) (case "histogram" $h)))
+        (export "metric-data" (type $md (eq $md_def)))
+        (type $m_def (record (field "name" string) (field "description" string) (field "unit" string) (field "data" $md)))
+        (export "metric" (type $m (eq $m_def)))
+        (type $sm_def (record (field "scope" $mis) (field "metrics" (list $m))))
+        (export "scope-metrics" (type $sm (eq $sm_def)))
+        (type $rm_def (record (field "resource" $mres) (field "scope-metrics" (list $sm))))
+        (export "resource-metrics" (type $rm (eq $rm_def)))
+        (export "export" (func (param "rm" $rm) (result (result (error string)))))
+      ))
+      (import "wasi:otel/logs@0.2.0-rc.2" (instance $otel_logs
+        (alias outer 1 $dt (type $ldt))
+        (alias outer 1 $kv (type $lkv))
+        (alias outer 1 $res (type $lres))
+        (alias outer 1 $is (type $lis))
+        (type $lr_def (record
+          (field "timestamp" (option $ldt)) (field "observed-timestamp" (option $ldt))
+          (field "severity-text" (option string)) (field "severity-number" (option u8))
+          (field "body" (option string)) (field "attributes" (option (list $lkv)))
+          (field "event-name" (option string)) (field "resource" (option $lres))
+          (field "instrumentation-scope" (option $lis))))
+        (export "log-record" (type $lr (eq $lr_def)))
+        (export "on-emit" (func (param "data" $lr)))
+      ))
+      {mem_mod}
+      (alias export $otel_tracing "on-end" (func $on_end))
+      (alias export $otel_metrics "export" (func $export_metrics))
+      (alias export $otel_logs "on-emit" (func $on_emit))
+      (core func $c_on_end (canon lower (func $on_end) (memory $memory)))
+      (core func $c_export_metrics (canon lower (func $export_metrics) (memory $memory) (realloc $realloc)))
+      (core func $c_on_emit (canon lower (func $on_emit) (memory $memory)))
+      (core module $impl
+        (import "env" "memory" (memory 2))
+        (import "env" "on_end" (func $on_end (param i32)))
+        (import "env" "export_metrics" (func $export_metrics (param i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "env" "on_emit" (func $on_emit (param i32)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-call") (param i32 i32) (param $m_ptr i32) (param $m_len i32) (param $p_ptr i32) (param $p_len i32) (result i32)
+          (if (i32.eq (i32.load8_u (local.get $m_ptr)) (i32.const 115))
+            (then
+              ;; 2 events at 2400 (32 bytes each): ev1, ev2
+              (i32.store (i32.const 2400) (i32.const 1100)) (i32.store (i32.const 2404) (i32.const 3))
+              (i32.store (i32.const 2432) (i32.const 1110)) (i32.store (i32.const 2436) (i32.const 3))
+              ;; span-data at 2048: name="guest-span"(10), trace-id, span-id, events=(2400, 2) at +88 (2136)
+              (i32.store (i32.const 2048) (i32.const 1024)) (i32.store (i32.const 2052) (i32.const 10))
+              (i32.store (i32.const 2056) (i32.const 1040)) (i32.store (i32.const 2060) (i32.const 32))
+              (i32.store (i32.const 2064) (i32.const 1080)) (i32.store (i32.const 2068) (i32.const 16))
+              (i32.store (i32.const 2136) (i32.const 2400)) (i32.store (i32.const 2140) (i32.const 2))
+              (call $on_end (i32.const 2048))
+              (call $on_end (i32.const 2048))
+            )
+          )
+          (if (i32.eq (i32.load8_u (local.get $m_ptr)) (i32.const 109))
+            (then
+              ;; 3 data-points at 2600 (24 bytes each): U64(10), U64(20), U64(30)
+              (i32.store (i32.const 2608) (i32.const 2)) (i64.store (i32.const 2616) (i64.const 10))
+              (i32.store (i32.const 2632) (i32.const 2)) (i64.store (i32.const 2640) (i64.const 20))
+              (i32.store (i32.const 2656) (i32.const 2)) (i64.store (i32.const 2664) (i64.const 30))
+              ;; metric at 2704: gauge with 3 data points
+              (i32.store (i32.const 2704) (i32.const 1220)) (i32.store (i32.const 2708) (i32.const 9))
+              (i32.store (i32.const 2712) (i32.const 1240)) (i32.store (i32.const 2716) (i32.const 8))
+              (i32.store (i32.const 2720) (i32.const 1260)) (i32.store (i32.const 2724) (i32.const 1))
+              (i32.store (i32.const 2736) (i32.const 2600)) (i32.store (i32.const 2740) (i32.const 3))
+              (i64.store (i32.const 2768) (i64.const 10)) (i32.store (i32.const 2776) (i32.const 5))
+              ;; scope-metrics at 2904
+              (i32.store (i32.const 2904) (i32.const 1280)) (i32.store (i32.const 2908) (i32.const 8))
+              (i32.store (i32.const 2944) (i32.const 2704)) (i32.store (i32.const 2948) (i32.const 1))
+              (call $export_metrics (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2904) (i32.const 1) (i32.const 3100))
+              (call $export_metrics (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2904) (i32.const 1) (i32.const 3100))
+              (call $export_metrics (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2904) (i32.const 1) (i32.const 3100))
+            )
+          )
+          (if (i32.eq (i32.load8_u (local.get $m_ptr)) (i32.const 108))
+            (then
+              ;; log-record at 3200
+              (i32.store8 (i32.const 3200) (i32.const 1)) (i64.store (i32.const 3208) (i64.const 10)) (i32.store (i32.const 3216) (i32.const 5))
+              (i32.store8 (i32.const 3248) (i32.const 1)) (i32.store (i32.const 3252) (i32.const 1300)) (i32.store (i32.const 3256) (i32.const 4))
+              (i32.store8 (i32.const 3260) (i32.const 1)) (i32.store8 (i32.const 3261) (i32.const 9))
+              (i32.store8 (i32.const 3264) (i32.const 1)) (i32.store (i32.const 3268) (i32.const 1310)) (i32.store (i32.const 3272) (i32.const 11))
+              (i32.store8 (i32.const 3288) (i32.const 1)) (i32.store (i32.const 3292) (i32.const 1340)) (i32.store (i32.const 3296) (i32.const 7))
+              (call $on_emit (i32.const 3200))
+              (call $on_emit (i32.const 3200))
+              (call $on_emit (i32.const 3200))
+            )
+          )
+          (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256))
+        (func (export "dispose"))
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "on_end" (func $c_on_end))
+        (export "export_metrics" (func $c_export_metrics))
+        (export "on_emit" (func $c_on_emit))
+      ))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse wasi:otel budget isolation WAT");
+
+  async fn run_case(wasm: Vec<u8>, name: &str, limits: WasmResourceLimits) -> (Vec<WasmSpanRecord>, Vec<WasmOtelMetricRecord>, Vec<WasmOtelLogRecord>) {
+    let ctx = Context::new();
+    let spans: Arc<Mutex<Vec<WasmSpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let metrics: Arc<Mutex<Vec<WasmOtelMetricRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs: Arc<Mutex<Vec<WasmOtelLogRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let (s_cb, m_cb, l_cb) = (Arc::clone(&spans), Arc::clone(&metrics), Arc::clone(&logs));
+    let obs = WasmPluginObserver::new()
+      .with_on_span(move |s| s_cb.lock().unwrap().push(s.clone()))
+      .with_on_metric(move |m| m_cb.lock().unwrap().push(m.clone()))
+      .with_on_log(move |l| l_cb.lock().unwrap().push(l.clone()));
+    let loader = permissive_loader(limits);
+    let compiled = compile_bytes(&loader, name, wasm, CompileOptions::default()).await.unwrap();
+    let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), Some(obs)).await;
+    handle.call_service("svc", "span", Vec::new()).await.unwrap();
+    handle.call_service("svc", "metric", Vec::new()).await.unwrap();
+    handle.call_service("svc", "log", Vec::new()).await.unwrap();
+    fiber.dispose().await.unwrap();
+    let guest_spans = spans.lock().unwrap().iter().filter(|s| s.name == "guest-span").cloned().collect();
+    let out_metrics = metrics.lock().unwrap().clone();
+    let out_logs = logs.lock().unwrap().clone();
+    (guest_spans, out_metrics, out_logs)
+  }
+
+  // Case A: zero span limits must NOT throttle metrics, metric data points, or logs.
+  let (spans_a, metrics_a, logs_a) = run_case(wasm.clone(), "otel-iso-a", WasmResourceLimits { max_guest_spans_per_invocation: 0, max_span_events: 0, ..WasmResourceLimits::default() }).await;
+  assert_eq!(spans_a.len(), 0, "max_guest_spans_per_invocation=0 must drop guest spans");
+  assert_eq!(metrics_a.len(), 3, "zero span budget must not throttle metrics");
+  for m in &metrics_a {
+    match &m.data {
+      WasmOtelMetricData::Gauge(pts) => assert_eq!(pts.len(), 3, "max_span_events=0 must not throttle metric data points"),
+      other => panic!("expected Gauge, got {other:?}"),
+    }
+  }
+  assert_eq!(logs_a.len(), 3, "zero span budget must not throttle logs");
+
+  // Case B: independent non-zero caps on metrics, metric data points, and logs must not throttle spans.
+  let (spans_b, metrics_b, logs_b) =
+    run_case(wasm.clone(), "otel-iso-b", WasmResourceLimits { max_guest_metrics_per_invocation: 2, max_metric_data_points: 1, max_guest_logs_per_invocation: 2, ..WasmResourceLimits::default() })
+      .await;
+  assert_eq!(spans_b.len(), 2, "metric/log caps must not throttle guest spans");
+  assert!(spans_b.iter().all(|s| s.events.len() == 2), "max_metric_data_points must not throttle span events");
+  assert_eq!(metrics_b.len(), 2, "max_guest_metrics_per_invocation=2 must cap metrics");
+  for m in &metrics_b {
+    match &m.data {
+      WasmOtelMetricData::Gauge(pts) => {
+        assert_eq!(pts.len(), 1, "max_metric_data_points=1 must cap data points");
+        assert_eq!(pts[0].value, WasmOtelMetricValue::U64(10));
+      }
+      other => panic!("expected Gauge, got {other:?}"),
+    }
+  }
+  assert_eq!(logs_b.len(), 2, "max_guest_logs_per_invocation=2 must cap logs");
+
+  // Case C: zero metric/log/data-point budgets drop cleanly without trapping.
+  let (spans_c, metrics_c, logs_c) =
+    run_case(wasm.clone(), "otel-iso-c", WasmResourceLimits { max_guest_metrics_per_invocation: 0, max_guest_logs_per_invocation: 0, max_metric_data_points: 0, ..WasmResourceLimits::default() })
+      .await;
+  assert_eq!(spans_c.len(), 2);
+  assert_eq!(metrics_c.len(), 0, "max_guest_metrics_per_invocation=0 must drop metrics cleanly");
+  assert_eq!(logs_c.len(), 0, "max_guest_logs_per_invocation=0 must drop logs cleanly");
+
+  // Case D: zero max_metric_data_points alone emits metrics with 0 data points without trapping.
+  let (_, metrics_d, _) = run_case(wasm, "otel-iso-d", WasmResourceLimits { max_metric_data_points: 0, ..WasmResourceLimits::default() }).await;
+  assert_eq!(metrics_d.len(), 3);
+  for m in &metrics_d {
+    match &m.data {
+      WasmOtelMetricData::Gauge(pts) => assert_eq!(pts.len(), 0, "max_metric_data_points=0 must drop data points cleanly"),
+      other => panic!("expected Gauge, got {other:?}"),
+    }
+  }
+}

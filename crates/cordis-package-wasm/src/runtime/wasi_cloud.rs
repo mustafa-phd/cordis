@@ -871,7 +871,7 @@ fn lift_bounded_list<T: ComponentType + Lift + 'static>(store: &mut wasmtime::St
 fn lift_bounded_otel_metrics(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, rm: LazyOtelResourceMetrics, remaining_budget: usize) -> wasmtime::Result<Vec<WasmOtelMetricRecord>> {
   let (max_attrs, max_pts, max_str) = {
     let st = store.data();
-    (st.max_span_attributes, st.max_span_events, st.max_span_string_bytes)
+    (st.max_span_attributes, st.max_metric_data_points, st.max_span_string_bytes)
   };
   let mut out = Vec::new();
   let scope_count = rm.scope_metrics.len().min(remaining_budget);
@@ -936,8 +936,8 @@ fn build_bounded_guest_log_record(store: &mut wasmtime::StoreContextMut<'_, Wasm
   })
 }
 fn handle_otel_single<T, R>(
-  store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, metric: &'static str, data: T, has_hook: fn(&super::handle::WasmPluginObserver) -> bool, counter: fn(&mut WasmStoreState) -> &mut u32,
-  build: fn(&mut wasmtime::StoreContextMut<'_, WasmStoreState>, T) -> wasmtime::Result<R>, record: fn(&super::handle::WasmPluginObserver, &R),
+  store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, metric: &'static str, data: T, has_hook: fn(&super::handle::WasmPluginObserver) -> bool,
+  budget: fn(&mut WasmStoreState) -> (&mut u32, u32), build: fn(&mut wasmtime::StoreContextMut<'_, WasmStoreState>, T) -> wasmtime::Result<R>, record: fn(&super::handle::WasmPluginObserver, &R),
 ) -> wasmtime::Result<()> {
   if charge_host_call(store, metric)?.is_err() {
     return Ok(());
@@ -946,9 +946,7 @@ fn handle_otel_single<T, R>(
     return Ok(());
   }
   {
-    let st = store.data_mut();
-    let max = st.max_guest_spans_per_invocation;
-    let emitted = counter(st);
+    let (emitted, max) = budget(store.data_mut());
     if *emitted >= max {
       return Ok(());
     }
@@ -994,7 +992,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
         "wasi:otel/tracing@0.2.0-rc.2.on-end",
         span_data,
         super::handle::WasmPluginObserver::has_span_hook,
-        |s| &mut s.guest_spans_emitted,
+        |s| (&mut s.guest_spans_emitted, s.max_guest_spans_per_invocation),
         build_bounded_guest_span_record,
         super::handle::WasmPluginObserver::record_span,
       )
@@ -1012,7 +1010,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       }
       let remaining = {
         let data = store.data();
-        data.max_guest_spans_per_invocation.saturating_sub(data.guest_metrics_emitted) as usize
+        data.max_guest_metrics_per_invocation.saturating_sub(data.guest_metrics_emitted) as usize
       };
       if remaining == 0 {
         return Ok((Ok(()),));
@@ -1036,7 +1034,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
         "wasi:otel/logs@0.2.0-rc.2.on-emit",
         log_data,
         super::handle::WasmPluginObserver::has_log_hook,
-        |s| &mut s.guest_logs_emitted,
+        |s| (&mut s.guest_logs_emitted, s.max_guest_logs_per_invocation),
         build_bounded_guest_log_record,
         super::handle::WasmPluginObserver::record_log,
       )
