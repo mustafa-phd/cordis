@@ -659,34 +659,31 @@ impl WasmPluginHandle {
         )
         .await
       };
-      if let Some(Ok(Ok(()))) = outcome {
-        if let Err(err) = reconcile_wasi_fuel(&mut live.store.as_context_mut()) {
-          let mapped = Self::map_wasmtime_call_err(&host, &plugin_name, stage, label_str, &mut live, err);
-          record_err(&mut inv_guard, &live, &mapped, false);
-          return Err(mapped);
-        }
-        inv_guard.recorded = true;
-        Self::checkin_and_dispose(&host, &plugin_name, live, permit, (0, started, initial_fuel, timeout), &mut deadline, &mut dispose_rx).await;
-        return Ok(());
-      }
-      let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
-      let is_timeout = matches!(outcome, Some(Err(_)));
-      let mapped = match outcome {
-        None => WasmHostError::GuestError(format!("plugin \"{plugin_name}\" has been disposed")).with_context(WasmErrorContext::new(&*plugin_name, stage).with_event(label_str)),
+      let fuel_res = reconcile_wasi_fuel(&mut live.store.as_context_mut());
+      let (mapped, is_timeout) = match outcome {
+        Some(Ok(Ok(()))) => match fuel_res {
+          Ok(()) => {
+            inv_guard.recorded = true;
+            Self::checkin_and_dispose(&host, &plugin_name, live, permit, (0, started, initial_fuel, timeout), &mut deadline, &mut dispose_rx).await;
+            return Ok(());
+          }
+          Err(err) => (Self::map_wasmtime_call_err(&host, &plugin_name, stage, label_str, &mut live, err), false),
+        },
+        None => (WasmHostError::GuestError(format!("plugin \"{plugin_name}\" has been disposed")).with_context(WasmErrorContext::new(&*plugin_name, stage).with_event(label_str)), false),
         Some(Err(dur)) => {
           let ctx = WasmErrorContext::new(&*plugin_name, stage).with_event(label_str).with_trap(WasmTrapKind::CallTimedOut { timeout: dur });
-          WasmHostError::CallTimedOut { timeout: dur }.with_context(ctx)
+          (WasmHostError::CallTimedOut { timeout: dur }.with_context(ctx), true)
         }
         Some(Ok(Err(err))) => {
-          if bg_overflow.load(Ordering::Acquire) {
+          let mapped = if bg_overflow.load(Ordering::Acquire) {
             let _ = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
             WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }
               .with_context(WasmErrorContext::new(&*plugin_name, stage).with_event(label_str))
           } else {
             Self::map_wasmtime_call_err(&host, &plugin_name, stage, label_str, &mut live, err)
-          }
+          };
+          (mapped, false)
         }
-        Some(Ok(Ok(()))) => return Ok(()),
       };
       record_err(&mut inv_guard, &live, &mapped, is_timeout);
       Err(mapped)

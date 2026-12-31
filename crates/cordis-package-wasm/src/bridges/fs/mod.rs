@@ -203,29 +203,42 @@ impl WasmFsScope {
     Self::new_confined(fs, canonical_root_url.clone(), Some(canonical_root_url), None)
   }
   pub async fn new_async(fs: Fs, root_url: Url) -> Result<Self, WasmHostError> {
-    Self::new_confined_async(fs, root_url, None).await
+    Self::new_confined_async(fs, root_url, None, None).await
   }
-  async fn new_confined_async(fs: Fs, root_url: Url, parent_boundary: Option<Arc<Url>>) -> Result<Self, WasmHostError> {
+  async fn new_confined_async(fs: Fs, root_url: Url, parent_boundary: Option<Arc<Url>>, sub_root: Option<&str>) -> Result<Self, WasmHostError> {
     let deny = WasmHostError::CapabilityDenied;
+    let symlink_err = || match sub_root {
+      Some(sub) => deny(format!("access denied: symlink in fs_root {sub:?} escapes sandbox root")),
+      None => deny("access denied: symlink in sandbox root".to_owned()),
+    };
+    let escape_err = |parent: bool| match sub_root {
+      Some(sub) => deny(format!("access denied: fs_root {sub:?} escapes workspace root")),
+      None if parent => deny("access denied: sandbox root escapes parent workspace boundary".to_owned()),
+      None => deny("access denied: sandbox root escapes workspace boundary".to_owned()),
+    };
+    let op_err = |op: &str, code: FsErrorCode| match sub_root {
+      Some(sub) => deny(format!("access denied: failed to {op} fs_root {sub:?}: {code}")),
+      None => deny(format!("access denied: failed to {op} sandbox root: {code}")),
+    };
     let root_url = ensure_dir_url(root_url)?;
     match fs.lstat(strip_trailing_slash(&root_url)).await {
-      Ok(st) if st.entry_type == EntryType::Symlink => return Err(deny("access denied: symlink in sandbox root".to_owned())),
+      Ok(st) if st.entry_type == EntryType::Symlink => return Err(symlink_err()),
       Ok(_) => {}
       Err(e) if e.code == FsErrorCode::NotFound => return Self::new_confined(fs, root_url, None, parent_boundary),
-      Err(e) if is_local_escape(&e) => return Err(deny("access denied: sandbox root escapes workspace boundary".to_owned())),
-      Err(e) => return Err(deny(format!("access denied: failed to inspect sandbox root: {}", e.code))),
+      Err(e) if is_local_escape(&e) => return Err(escape_err(false)),
+      Err(e) => return Err(op_err("inspect", e.code)),
     }
     match fs.realpath(root_url.clone()).await {
       Ok(canon) => {
         let canon_url = ensure_dir_url(canon)?;
         if parent_boundary.as_ref().is_some_and(|b| !url_within(b, &canon_url)) {
-          return Err(deny("access denied: sandbox root escapes parent workspace boundary".to_owned()));
+          return Err(escape_err(true));
         }
         Self::new_confined(fs, canon_url.clone(), Some(canon_url), parent_boundary)
       }
       Err(e) if e.code == FsErrorCode::NotFound => Self::new_confined(fs, root_url, None, parent_boundary),
-      Err(e) if is_local_escape(&e) => Err(deny("access denied: sandbox root escapes workspace boundary".to_owned())),
-      Err(e) => Err(deny(format!("access denied: failed to resolve sandbox root: {}", e.code))),
+      Err(e) if is_local_escape(&e) => Err(escape_err(false)),
+      Err(e) => Err(op_err("resolve", e.code)),
     }
   }
   fn new_confined(fs: Fs, root_url: Url, pre_canon: Option<Url>, parent_boundary: Option<Arc<Url>>) -> Result<Self, WasmHostError> {
@@ -414,25 +427,7 @@ impl WasmFsScope {
     let canon_parent_url = ensure_dir_url(self.canonical_root_url().await.map_err(deny)?.clone())?;
     let resolved_under_canon = ensure_dir_url(resolve_path(valid, Some(&canon_parent_url)).map_err(|e| deny(format!("invalid fs_root {sub_root:?}: {e}")))?)?;
     let parent_boundary = Some(self.parent_boundary.clone().unwrap_or_else(|| Arc::new(canon_parent_url)));
-    match self.fs.lstat(strip_trailing_slash(&resolved_under_canon)).await {
-      Ok(st) if st.entry_type == EntryType::Symlink => return Err(deny(format!("access denied: symlink in fs_root {sub_root:?} escapes sandbox root"))),
-      Ok(_) => {}
-      Err(e) if e.code == FsErrorCode::NotFound => return Self::new_confined(self.fs.clone(), resolved_under_canon, None, parent_boundary),
-      Err(e) if is_local_escape(&e) => return Err(deny(format!("access denied: fs_root {sub_root:?} escapes workspace root"))),
-      Err(e) => return Err(deny(format!("access denied: failed to inspect fs_root {sub_root:?}: {}", e.code))),
-    }
-    match self.fs.realpath(resolved_under_canon.clone()).await {
-      Ok(canon_child) => {
-        let canon_child_url = ensure_dir_url(canon_child)?;
-        if parent_boundary.as_ref().is_some_and(|b| !url_within(b, &canon_child_url)) {
-          return Err(deny(format!("access denied: fs_root {sub_root:?} escapes workspace root")));
-        }
-        Self::new_confined(self.fs.clone(), canon_child_url.clone(), Some(canon_child_url), parent_boundary)
-      }
-      Err(e) if e.code == FsErrorCode::NotFound => Self::new_confined(self.fs.clone(), resolved_under_canon, None, parent_boundary),
-      Err(e) if is_local_escape(&e) => Err(deny(format!("access denied: fs_root {sub_root:?} escapes workspace root"))),
-      Err(e) => Err(deny(format!("access denied: failed to resolve fs_root {sub_root:?}: {}", e.code))),
-    }
+    Self::new_confined_async(self.fs.clone(), resolved_under_canon, parent_boundary, Some(sub_root)).await
   }
 }
 

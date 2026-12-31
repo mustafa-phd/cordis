@@ -314,32 +314,36 @@ impl OutputStream for BoundedWasiOutputStream {
       }
     };
     let mut wake_reader = None;
-    let abort_budget = |g: &mut BodyChannel| {
-      g.aborted = true;
-      g.close_transport(Some(HttpError::config_error(HOST_HEAP_BUDGET_ERR)));
-      StreamError::Trap(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))
-    };
     if !bytes.is_empty() {
-      match &mut g.transport {
-        BodyChannelTransport::Buffered(_) => {
-          if !g.reservation.try_grow(bytes.len()) {
-            return Err(abort_budget(&mut g));
-          }
-          if let BodyChannelTransport::Buffered(buf) = &mut g.transport {
+      let BodyChannel { transport, reservation, .. } = &mut *g;
+      let budget_exceeded = match transport {
+        BodyChannelTransport::Buffered(buf) => {
+          if reservation.try_grow(bytes.len()) {
             buf.extend_from_slice(&bytes);
+            false
+          } else {
+            true
           }
         }
-        BodyChannelTransport::Streaming(_) => {
-          let Some(chunk_reservation) = g.reservation.budget().try_reserve(bytes.len()) else { return Err(abort_budget(&mut g)) };
-          let chunk = BudgetedChunk { bytes, _reservation: chunk_reservation };
-          if let BodyChannelTransport::Streaming(queue) = &mut g.transport {
-            match queue.try_push(chunk) {
-              Ok(waker) => wake_reader = waker,
+        BodyChannelTransport::Streaming(queue) => {
+          if let Some(chunk_reservation) = reservation.budget().try_reserve(bytes.len()) {
+            match queue.try_push(BudgetedChunk { bytes, _reservation: chunk_reservation }) {
+              Ok(waker) => {
+                wake_reader = waker;
+                false
+              }
               Err(QueuePushError::ReceiverDropped) => return Err(StreamError::Closed),
               Err(QueuePushError::Full) => return Err(StreamError::Trap(wasmtime::Error::msg("write exceeds check-write budget"))),
             }
+          } else {
+            true
           }
         }
+      };
+      if budget_exceeded {
+        g.aborted = true;
+        g.close_transport(Some(HttpError::config_error(HOST_HEAP_BUDGET_ERR)));
+        return Err(StreamError::Trap(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR)));
       }
     }
     g.cap.commit(next);

@@ -1,10 +1,5 @@
 use super::*;
-fn is_blocked_ip_for_wasi_policy(ip: IpAddr, allow_loopback: bool, block_private_ips: bool) -> bool {
-  cordis_http::is_blocked_ip_for_policy(ip, allow_loopback, block_private_ips)
-}
-fn is_blocked_hostname_for_wasi_policy(host: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
-  cordis_http::is_blocked_hostname_for_policy(host, allow_loopback, block_private_ips)
-}
+use cordis_http::{is_blocked_hostname_for_policy, is_blocked_ip_for_policy};
 pub(in crate::runtime) struct WasiDnsPolicy {
   pub(in crate::runtime) allow_ip_name_lookup: bool,
   exact_dns_hosts: FxHashSet<String>,
@@ -56,7 +51,7 @@ impl WasiSocketPolicy {
   pub(super) fn check(&self, addr: SocketAddr, reason: SocketAddrUse) -> bool {
     let (proto_ok, outbound_only, is_listen) = match reason {
       SocketAddrUse::TcpAccept => {
-        return self.allow_tcp && !self.allowed_bind_addrs.is_empty() && !is_blocked_ip_for_wasi_policy(addr.ip(), self.allow_loopback, self.block_private_ips);
+        return self.allow_tcp && !self.allowed_bind_addrs.is_empty() && !is_blocked_ip_for_policy(addr.ip(), self.allow_loopback, self.block_private_ips);
       }
       SocketAddrUse::TcpConnect => (self.allow_tcp, true, false),
       SocketAddrUse::TcpBind => (self.allow_tcp, false, false),
@@ -69,11 +64,11 @@ impl WasiSocketPolicy {
     }
     let matches_bind = || !self.allowed_bind_addrs.is_empty() && (self.allowed_bind_addrs.matches(addr) || (is_listen && self.allowed_bind_addrs.matches(SocketAddr::new(addr.ip(), 0))));
     if outbound_only {
-      !is_blocked_ip_for_wasi_policy(addr.ip(), self.allow_loopback, self.block_private_ips) && !self.allowed_socket_addrs.is_empty() && self.allowed_socket_addrs.matches(addr)
+      !is_blocked_ip_for_policy(addr.ip(), self.allow_loopback, self.block_private_ips) && !self.allowed_socket_addrs.is_empty() && self.allowed_socket_addrs.matches(addr)
     } else if !is_listen && addr.ip().is_unspecified() && addr.port() == 0 {
       !self.allowed_socket_addrs.is_empty() || matches_bind()
     } else {
-      (addr.ip().is_unspecified() || !is_blocked_ip_for_wasi_policy(addr.ip(), self.allow_loopback, self.block_private_ips)) && matches_bind()
+      (addr.ip().is_unspecified() || !is_blocked_ip_for_policy(addr.ip(), self.allow_loopback, self.block_private_ips)) && matches_bind()
     }
   }
 }
@@ -147,8 +142,8 @@ impl WasiDnsPolicy {
     }
     let normalized: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(trimmed.to_ascii_lowercase()) } else { Cow::Borrowed(trimmed) };
     let blocked = match normalized.parse::<IpAddr>() {
-      Ok(ip) => is_blocked_ip_for_wasi_policy(ip, self.allow_loopback, self.block_private_ips),
-      Err(_) => is_blocked_hostname_for_wasi_policy(&normalized, self.allow_loopback, self.block_private_ips),
+      Ok(ip) => is_blocked_ip_for_policy(ip, self.allow_loopback, self.block_private_ips),
+      Err(_) => is_blocked_hostname_for_policy(&normalized, self.allow_loopback, self.block_private_ips),
     };
     !blocked
       && (self.exact_dns_hosts.contains(normalized.as_ref())
@@ -156,7 +151,7 @@ impl WasiDnsPolicy {
   }
   #[inline]
   pub(in crate::runtime) fn is_resolved_ip_allowed(&self, ip: IpAddr) -> bool {
-    !is_blocked_ip_for_wasi_policy(ip, self.allow_loopback, self.block_private_ips)
+    !is_blocked_ip_for_policy(ip, self.allow_loopback, self.block_private_ips)
   }
 }
 #[derive(Clone, Copy)]

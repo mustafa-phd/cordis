@@ -376,3 +376,16 @@ fn cache_padded_public_api_and_alignment() {
   *padded = 99;
   assert_eq!(*padded, 99);
 }
+
+#[test]
+fn inject_iter_reports_required_and_optional_entries() {
+  use cordis_core::Inject;
+
+  assert_eq!(Inject::empty().iter().collect::<Vec<_>>(), Vec::<(&str, bool)>::new());
+
+  let inject = Inject::empty().with_name("beta").optional_name("alpha").with_name("gamma");
+  assert_eq!(inject.iter().collect::<Vec<_>>(), vec![("alpha", false), ("beta", true), ("gamma", true)]);
+
+  let overwritten = inject.with_name("alpha").optional_name("beta");
+  assert_eq!(overwritten.iter().collect::<Vec<_>>(), vec![("alpha", true), ("beta", false), ("gamma", true)]);
+}

@@ -45,7 +45,7 @@ impl WasmPluginLoader {
       let canonical_name = Self::resolve_canonical_plugin_name(trimmed_m_name, trimmed_compiled_name, manifest_sig_verified);
       let trust_verified = compiled.signer_key_id().is_some() && (!m.has_policy_overrides() || manifest_sig_verified);
       let caps = WasmCapabilitySet::from_manifest(&m)?.clamp_to_policy_for_plugin(&self.capability_ceiling, canonical_name, trust_verified);
-      let inject = if !options.inject.names().is_empty() { Self::clamp_inject(options.inject, caps.allowed_inject()) } else { Inject::from_names(caps.allowed_inject().iter().cloned()) };
+      let inject = if options.inject.iter().next().is_some() { Self::clamp_inject(options.inject, caps.allowed_inject()) } else { Inject::from_names(caps.allowed_inject().iter().cloned()) };
       if canonical_name != compiled.name() {
         compiled.name = canonical_name.to_owned();
       }
@@ -90,15 +90,10 @@ impl WasmPluginLoader {
     Ok(Self::build_component(component_name, inject, spec))
   }
   fn clamp_inject(inject: Inject, allowed: &std::collections::HashSet<String>) -> Inject {
-    let names = inject.names();
-    if names.iter().all(|n| allowed.contains(n)) {
+    if inject.iter().all(|(name, _)| allowed.contains(name)) {
       return inject;
     }
-    let required: std::collections::HashSet<String> = match cordis_core::Context::new().inject(inject, |_| Ok(EffectOutput::None)).map(|f| f.snapshot()) {
-      Ok(cordis_core::FiberSnapshot::Pending { missing }) => missing.into_iter().collect(),
-      _ => std::collections::HashSet::new(),
-    };
-    names.into_iter().filter(|n| allowed.contains(n)).fold(Inject::empty(), |out, name| if required.contains(&name) { out.with_name(name) } else { out.optional_name(name) })
+    inject.iter().filter(|(name, _)| allowed.contains(*name)).fold(Inject::empty(), |out, (name, req)| if req { out.with_name(name) } else { out.optional_name(name) })
   }
   fn build_component(component_name: String, inject: Inject, spec: Arc<ComponentSpec>) -> Component {
     Component::from_executor(Arc::new(move |ctx, raw_config| {
