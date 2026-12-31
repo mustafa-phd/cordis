@@ -104,19 +104,110 @@ pub fn resolve_url(raw: &str, base_url: Option<&str>, params: &[(String, String)
     None => resolve_url_with_base(raw, None, params),
   }
 }
-pub(crate) fn sanitize_parsed_url_owned(mut url: Url) -> String {
+fn is_sensitive_query_key(key: &str) -> bool {
+  let b = key.as_bytes();
+  bail_if!(b.is_empty() || b.len() > 32, false);
+  let mut buf = [0u8; 32];
+  buf.iter_mut().zip(b).for_each(|(d, &s)| *d = s.to_ascii_lowercase());
+  matches!(
+    &buf[..b.len()],
+    b"key"
+      | b"api_key"
+      | b"apikey"
+      | b"api-key"
+      | b"x-api-key"
+      | b"token"
+      | b"access_token"
+      | b"access-token"
+      | b"refresh_token"
+      | b"refresh-token"
+      | b"id_token"
+      | b"id-token"
+      | b"auth_token"
+      | b"auth-token"
+      | b"session_token"
+      | b"session-token"
+      | b"secret"
+      | b"client_secret"
+      | b"client-secret"
+      | b"secret_key"
+      | b"secret-key"
+      | b"private_key"
+      | b"private-key"
+      | b"password"
+      | b"passwd"
+      | b"pwd"
+      | b"auth"
+      | b"authorization"
+      | b"credential"
+      | b"credentials"
+      | b"signature"
+      | b"sig"
+      | b"session"
+      | b"session_id"
+      | b"session-id"
+      | b"jwt"
+      | b"bearer"
+      | b"x-amz-signature"
+      | b"x-amz-security-token"
+      | b"x-amz-credential"
+      | b"x-goog-signature"
+      | b"x-goog-credential"
+  )
+}
+fn redact_sensitive_query(s: &str) -> Cow<'_, str> {
+  let Some(q) = memchr::memchr(b'?', s.as_bytes()) else { return Cow::Borrowed(s) };
+  let after_q = &s[q + 1..];
+  let (query, frag) = memchr::memchr(b'#', after_q.as_bytes()).map_or((after_q, ""), |h| (&after_q[..h], &after_q[h..]));
+  let has_sensitive = query.split('&').any(|pair| pair.split_once('=').is_some_and(|(k, v)| !v.is_empty() && is_sensitive_query_key(k)));
+  bail_if!(!has_sensitive, Cow::Borrowed(s));
+  let mut out = String::with_capacity(s.len());
+  out.push_str(&s[..=q]);
+  for (idx, pair) in query.split('&').enumerate() {
+    if idx > 0 {
+      out.push('&');
+    }
+    match pair.split_once('=') {
+      Some((k, v)) if !v.is_empty() && is_sensitive_query_key(k) => {
+        out.push_str(k);
+        out.push_str("=[REDACTED]");
+      }
+      _ => out.push_str(pair),
+    }
+  }
+  out.push_str(frag);
+  Cow::Owned(out)
+}
+fn strip_parsed_userinfo(mut url: Url) -> String {
   (!url.username().is_empty() || url.password().is_some()).then(|| (url.set_username(""), url.set_password(None)));
   url.into()
 }
-pub fn sanitize_parsed_url(url: &Url) -> String {
-  bail_if!(url.username().is_empty() && url.password().is_none(), url.as_str().to_owned());
-  let (s, after_scheme) = (url.as_str(), url.scheme().len() + 3);
-  let userinfo_len = url.username().len() + url.password().map_or(0, |p| 1 + p.len());
-  if s.as_bytes().get(url.scheme().len()..after_scheme) == Some(b"://") && s.as_bytes().get(after_scheme + userinfo_len) == Some(&b'@') {
-    let mut out = String::with_capacity(s.len() - userinfo_len - 1);
-    return (out.push_str(&s[..after_scheme]), out.push_str(&s[after_scheme + userinfo_len + 1..]), out).2;
+pub(crate) fn sanitize_parsed_url_owned(url: Url) -> String {
+  let stripped = strip_parsed_userinfo(url);
+  match redact_sensitive_query(&stripped) {
+    Cow::Borrowed(_) => stripped,
+    Cow::Owned(redacted) => redacted,
   }
-  sanitize_parsed_url_owned(url.clone())
+}
+pub fn sanitize_parsed_url(url: &Url) -> String {
+  let stripped = if url.username().is_empty() && url.password().is_none() {
+    Cow::Borrowed(url.as_str())
+  } else {
+    let (s, after_scheme) = (url.as_str(), url.scheme().len() + 3);
+    let userinfo_len = url.username().len() + url.password().map_or(0, |p| 1 + p.len());
+    if s.as_bytes().get(url.scheme().len()..after_scheme) == Some(b"://") && s.as_bytes().get(after_scheme + userinfo_len) == Some(&b'@') {
+      let mut out = String::with_capacity(s.len() - userinfo_len - 1);
+      out.push_str(&s[..after_scheme]);
+      out.push_str(&s[after_scheme + userinfo_len + 1..]);
+      Cow::Owned(out)
+    } else {
+      Cow::Owned(strip_parsed_userinfo(url.clone()))
+    }
+  };
+  match redact_sensitive_query(&stripped) {
+    Cow::Borrowed(_) => stripped.into_owned(),
+    Cow::Owned(redacted) => redacted,
+  }
 }
 const SIMPLE_PATH_BYTE: [bool; 256] = byte_table!(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'~'));
 pub(crate) fn resolve_url_with_base(raw: &str, base: Option<&Url>, params: &[(String, String)]) -> Result<Url, HttpError> {
@@ -166,21 +257,27 @@ fn try_fast_sanitize_http_url(raw: &str, first_at: usize) -> Option<String> {
   (out.push_str(&raw[..prefix_len]), out.push_str(&raw[prefix_len + at + 1..]), Some(out)).2
 }
 pub fn sanitize_url(raw: &str) -> String {
-  let Some(first_at) = memchr::memchr(b'@', raw.as_bytes()) else { return raw.to_owned() };
-  try_fast_sanitize_http_url(raw, first_at).unwrap_or_else(|| {
-    Url::parse(raw).map_or_else(
-      |_| {
-        raw
-          .find("://")
-          .and_then(|s| {
-            let r = &raw[s + 3..];
-            r[..r.find(['/', '?', '#']).unwrap_or(r.len())].rfind('@').map(|at| format!("{}{}", &raw[..s + 3], &r[at + 1..]))
-          })
-          .unwrap_or_else(|| raw.to_owned())
-      },
-      sanitize_parsed_url_owned,
-    )
-  })
+  let stripped = match memchr::memchr(b'@', raw.as_bytes()) {
+    None => Cow::Borrowed(raw),
+    Some(first_at) => Cow::Owned(try_fast_sanitize_http_url(raw, first_at).unwrap_or_else(|| {
+      Url::parse(raw).map_or_else(
+        |_| {
+          raw
+            .find("://")
+            .and_then(|s| {
+              let r = &raw[s + 3..];
+              r[..r.find(['/', '?', '#']).unwrap_or(r.len())].rfind('@').map(|at| format!("{}{}", &raw[..s + 3], &r[at + 1..]))
+            })
+            .unwrap_or_else(|| raw.to_owned())
+        },
+        strip_parsed_userinfo,
+      )
+    })),
+  };
+  match redact_sensitive_query(&stripped) {
+    Cow::Borrowed(_) => stripped.into_owned(),
+    Cow::Owned(redacted) => redacted,
+  }
 }
 pub(crate) struct TlsSlotCache<V, const N: usize> {
   slots: RefCell<[(zeroize::Zeroizing<String>, Option<V>); N]>,

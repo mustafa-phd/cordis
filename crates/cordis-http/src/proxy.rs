@@ -21,18 +21,18 @@ pub(crate) fn encode_basic_auth(user: &str, pass: &str) -> String {
   encode_basic_auth_bytes(&raw)
 }
 #[inline]
-fn decode_proxy_auth(raw_u: &str, raw_p: Option<&str>) -> Result<String, HttpError> {
+fn decode_proxy_auth(raw_u: &str, raw_p: Option<&str>) -> Result<Zeroizing<String>, HttpError> {
   let err = |w, e| HttpError::config_error(format!("invalid proxy {w} encoding: {e}"));
   if raw_u.len() + 1 + raw_p.map_or(0, str::len) <= 256 {
     let mut stack = Zeroizing::new([0u8; 256]);
     let u_len = decode_percent_strict_into(raw_u, &mut *stack).map_err(|e| err("username", e))?;
     stack[u_len] = b':';
     let p_len = raw_p.filter(|p| !p.is_empty()).map_or(Ok(0), |p| decode_percent_strict_into(p, &mut stack[u_len + 1..]).map_err(|e| err("password", e)))?;
-    return Ok(encode_basic_auth_bytes(&stack[..u_len + 1 + p_len]));
+    return Ok(Zeroizing::new(encode_basic_auth_bytes(&stack[..u_len + 1 + p_len])));
   }
   let user = Zeroizing::new(decode_percent_strict_cow(raw_u).map_err(|e| err("username", e))?.into_owned());
   let pass = Zeroizing::new(raw_p.map_or(Ok(Cow::Borrowed("")), |p| decode_percent_strict_cow(p).map_err(|e| err("password", e)))?.into_owned());
-  Ok(encode_basic_auth(&user, &pass))
+  Ok(Zeroizing::new(encode_basic_auth(&user, &pass)))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProxyScheme {
@@ -82,10 +82,10 @@ impl ProxyScheme {
     }
   }
 }
-fn decode_socks_auth(raw_u: &str, raw_p: Option<&str>) -> Result<(String, String), HttpError> {
+fn decode_socks_auth(raw_u: &str, raw_p: Option<&str>) -> Result<(Zeroizing<String>, Zeroizing<String>), HttpError> {
   let err = |w, e| HttpError::config_error(format!("invalid proxy {w} encoding: {e}"));
-  let user = decode_percent_strict_cow(raw_u).map_err(|e| err("username", e))?.into_owned();
-  let pass = raw_p.map_or(Ok(String::new()), |p| decode_percent_strict_cow(p).map(Cow::into_owned).map_err(|e| err("password", e)))?;
+  let user = Zeroizing::new(decode_percent_strict_cow(raw_u).map_err(|e| err("username", e))?.into_owned());
+  let pass = Zeroizing::new(raw_p.map_or(Ok(String::new()), |p| decode_percent_strict_cow(p).map(Cow::into_owned).map_err(|e| err("password", e)))?);
   Ok((user, pass))
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -93,19 +93,14 @@ pub struct ResolvedProxy {
   pub scheme: ProxyScheme,
   pub host: String,
   pub port: u16,
-  pub authorization: Option<String>,
+  pub authorization: Option<Zeroizing<String>>,
   pub sanitized_url: String,
-  socks_auth: Option<(String, String)>,
+  socks_auth: Option<(Zeroizing<String>, Zeroizing<String>)>,
 }
 impl Zeroize for ResolvedProxy {
   fn zeroize(&mut self) {
-    if let Some(mut auth) = self.authorization.take() {
-      auth.zeroize();
-    }
-    if let Some((mut u, mut p)) = self.socks_auth.take() {
-      u.zeroize();
-      p.zeroize();
-    }
+    self.authorization = None;
+    self.socks_auth = None;
   }
 }
 impl ZeroizeOnDrop for ResolvedProxy {}
@@ -121,7 +116,7 @@ impl ResolvedProxy {
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn socks_auth_zeroizing(&self) -> Option<(Zeroizing<String>, Zeroizing<String>)> {
-    self.socks_auth.as_ref().map(|(u, p)| (Zeroizing::new(u.clone()), Zeroizing::new(p.clone())))
+    self.socks_auth.clone()
   }
 }
 impl Drop for ResolvedProxy {
