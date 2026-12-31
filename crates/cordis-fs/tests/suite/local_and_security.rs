@@ -4924,7 +4924,9 @@ async fn exclusive_atomic_writes_concurrent_symlink_refusal_and_no_temp_leaks() 
 
 #[cfg(unix)]
 #[test]
+#[ignore = "worker invoked by sigkill_mid_write_preserves_atomicity_and_allows_orphan_temp_cleanup"]
 fn sigkill_atomic_overwrite_child_helper() {
+  use cordis_fs::WriteSource;
   use std::io::Write as _;
 
   let Ok(mode) = std::env::var("CORDIS_FS_SIGKILL_MODE") else {
@@ -4936,10 +4938,10 @@ fn sigkill_atomic_overwrite_child_helper() {
   let mut stdout = std::io::stdout().lock();
   writeln!(stdout, "CORDIS_FS_SIGKILL_READY").expect("write ready marker");
   stdout.flush().expect("flush ready marker");
-  drop(stdout);
 
   match mode.as_str() {
     "nofollow" => {
+      drop(stdout);
       let mut iter = 0usize;
       loop {
         let tag = b'1' + (iter % 9) as u8;
@@ -4948,17 +4950,75 @@ fn sigkill_atomic_overwrite_child_helper() {
         iter = iter.wrapping_add(1);
       }
     }
-    "local_fs" => {
+    "local_fs" | "local_fs_nosync" => {
+      drop(stdout);
+      let sync = mode == "local_fs";
       let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("child tokio runtime");
       let provider = LocalFs::new();
       let target_url = Url::from_file_path(&target).expect("target file url");
-      let opts = WriteOptions { atomic: true, sync: true, ..Default::default() };
+      let opts = WriteOptions { atomic: true, sync, ..Default::default() };
       let ctx = OpContext::unconfined();
       let mut iter = 0usize;
       loop {
         let tag = b'1' + (iter % 9) as u8;
         let payload = vec![tag; payload_len];
         rt.block_on(provider.write_bytes(target_url.clone(), payload, opts.clone(), &ctx)).expect("LocalFs::write_bytes");
+        iter = iter.wrapping_add(1);
+      }
+    }
+    "write_stream" => {
+      drop(stdout);
+      let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("child tokio runtime");
+      let fs = local_fs();
+      let target_url = Url::from_file_path(&target).expect("target file url");
+      let opts = WriteOptions { atomic: true, sync: true, ..Default::default() };
+      let chunk_size = 64 * 1024;
+      let chunk_count = payload_len.div_ceil(chunk_size);
+      let mut iter = 0usize;
+      loop {
+        let tag = b'1' + (iter % 9) as u8;
+        let chunks: Vec<FsResult<Vec<u8>>> = (0..chunk_count)
+          .map(|c| {
+            let remaining = payload_len - c * chunk_size;
+            Ok(vec![tag; remaining.min(chunk_size)])
+          })
+          .collect();
+        let source = WriteSource::Stream(Box::pin(stream::iter(chunks)));
+        rt.block_on(fs.write_file_with(&target_url, source, opts.clone())).expect("Fs::write_file_with(Stream)");
+        iter = iter.wrapping_add(1);
+      }
+    }
+    "rename" => {
+      let src_dir = PathBuf::from(std::env::var_os("CORDIS_FS_SIGKILL_SRC_DIR").expect("CORDIS_FS_SIGKILL_SRC_DIR"));
+      let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("child tokio runtime");
+      let fs = local_fs();
+      let target_url = Url::from_file_path(&target).expect("target file url");
+      let staging = src_dir.join("staging.bin");
+      let staging_url = Url::from_file_path(&staging).expect("staging file url");
+      let mut iter = 0usize;
+      loop {
+        let tag = b'1' + (iter % 9) as u8;
+        std::fs::write(&staging, vec![tag; payload_len]).expect("write rename staging");
+        rt.block_on(fs.rename(&staging_url, &target_url)).expect("Fs::rename");
+        let _ = writeln!(stdout, "ITER:{iter}");
+        let _ = stdout.flush();
+        iter = iter.wrapping_add(1);
+      }
+    }
+    "copy_with" => {
+      let src_dir = PathBuf::from(std::env::var_os("CORDIS_FS_SIGKILL_SRC_DIR").expect("CORDIS_FS_SIGKILL_SRC_DIR"));
+      let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("child tokio runtime");
+      let fs = local_fs();
+      let target_url = Url::from_file_path(&target).expect("target file url");
+      let src_a_url = Url::from_file_path(src_dir.join("src_a.bin")).expect("src_a url");
+      let src_b_url = Url::from_file_path(src_dir.join("src_b.bin")).expect("src_b url");
+      let opts = CopyOptions { force: true, ..Default::default() };
+      let mut iter = 0usize;
+      loop {
+        let src_url = if iter.is_multiple_of(2) { &src_a_url } else { &src_b_url };
+        rt.block_on(fs.copy_with(src_url, &target_url, opts.clone())).expect("Fs::copy_with");
+        let _ = writeln!(stdout, "ITER:{iter}");
+        let _ = stdout.flush();
         iter = iter.wrapping_add(1);
       }
     }
@@ -4969,34 +5029,63 @@ fn sigkill_atomic_overwrite_child_helper() {
 #[cfg(unix)]
 #[tokio::test]
 async fn sigkill_mid_write_preserves_atomicity_and_allows_orphan_temp_cleanup() {
+  use cordis_fs::WriteSource;
+  use std::collections::BTreeSet;
   use std::io::{BufRead as _, BufReader};
   use std::os::unix::process::ExitStatusExt as _;
   use std::process::{Command, Stdio};
   use std::time::Instant;
 
   const PAYLOAD_LEN: usize = 2 * 1024 * 1024;
+  const NOSYNC_PAYLOAD_LEN: usize = 8 * 1024 * 1024;
   const ROUNDS_PER_MODE: usize = 4;
 
   let root = TestDir::new("sigkill-atomic");
   let exe = std::env::current_exe().expect("current_exe");
+  let fs = local_fs();
 
-  for mode in ["nofollow", "local_fs"] {
+  let collect_temps = |dir: &Path, allowed: &[&str], label: &str| -> BTreeSet<String> {
+    let mut temps = BTreeSet::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+      let name = entry.file_name().to_string_lossy().into_owned();
+      if allowed.contains(&name.as_str()) {
+        continue;
+      }
+      assert!(is_temporary_file(&name), "{label}: unexpected non-temp sibling {name:?} in {}", dir.display());
+      temps.insert(name);
+    }
+    temps
+  };
+
+  for mode in ["nofollow", "local_fs", "local_fs_nosync", "write_stream", "rename", "copy_with"] {
     let sub = root.join(mode);
     std::fs::create_dir_all(&sub).unwrap();
+    let src_dir = root.join(&format!("{mode}_src"));
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let payload_len = if mode == "local_fs_nosync" { NOSYNC_PAYLOAD_LEN } else { PAYLOAD_LEN };
     let target = sub.join("target.bin");
-    std::fs::write(&target, vec![b'0'; PAYLOAD_LEN]).unwrap();
+    std::fs::write(&target, vec![b'0'; payload_len]).unwrap();
 
+    if mode == "copy_with" {
+      std::fs::write(src_dir.join("src_a.bin"), vec![b'1'; payload_len]).unwrap();
+      std::fs::write(src_dir.join("src_b.bin"), vec![b'2'; payload_len]).unwrap();
+    }
+
+    let uses_temp_staging = matches!(mode, "nofollow" | "local_fs" | "local_fs_nosync" | "write_stream");
     let mut observed_in_flight_temp = 0usize;
+    let mut known_orphans = BTreeSet::new();
+
     for round in 0..ROUNDS_PER_MODE {
-      let mut child = Command::new(&exe)
-        .args(["--exact", "local_and_security::sigkill_atomic_overwrite_child_helper", "--nocapture"])
+      let mut cmd = Command::new(&exe);
+      cmd
+        .args(["--exact", "local_and_security::sigkill_atomic_overwrite_child_helper", "--ignored", "--nocapture"])
         .env("CORDIS_FS_SIGKILL_MODE", mode)
         .env("CORDIS_FS_SIGKILL_TARGET", &target)
-        .env("CORDIS_FS_SIGKILL_LEN", PAYLOAD_LEN.to_string())
+        .env("CORDIS_FS_SIGKILL_LEN", payload_len.to_string())
+        .env("CORDIS_FS_SIGKILL_SRC_DIR", &src_dir)
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap_or_else(|e| panic!("spawn sigkill helper ({mode} round {round}): {e}"));
+        .stderr(Stdio::inherit());
+      let mut child = cmd.spawn().unwrap_or_else(|e| panic!("spawn sigkill helper ({mode} round {round}): {e}"));
 
       let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
       let mut line = String::new();
@@ -5014,58 +5103,107 @@ async fn sigkill_mid_write_preserves_atomicity_and_allows_orphan_temp_cleanup() 
       }
       assert!(ready, "sigkill helper ({mode} round {round}) exited before signaling ready");
 
-      // Poll directory until an in-flight temporary file is visible, then deliver real SIGKILL.
-      let deadline = Instant::now() + Duration::from_secs(5);
-      while Instant::now() < deadline {
-        let has_temp = std::fs::read_dir(&sub).unwrap().flatten().any(|e| e.file_name().to_str().is_some_and(is_temporary_file));
-        if has_temp {
-          observed_in_flight_temp += 1;
-          break;
+      if uses_temp_staging {
+        // Poll directory until a NEW in-flight temporary file (not an existing crash orphan) is visible,
+        // then immediately deliver real SIGKILL.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+          let has_new_temp = std::fs::read_dir(&sub).unwrap().flatten().any(|e| e.file_name().to_str().is_some_and(|n| is_temporary_file(n) && !known_orphans.contains(n)));
+          if has_new_temp {
+            observed_in_flight_temp += 1;
+            break;
+          }
+          std::thread::yield_now();
         }
-        std::thread::yield_now();
+      } else {
+        // For rename and copy_with, wait deterministically for at least two completed iterations before SIGKILL.
+        let mut completed = 0usize;
+        while completed < 2 {
+          line.clear();
+          let n = reader.read_line(&mut line).expect("read helper iter stdout");
+          assert!(n > 0, "sigkill helper ({mode} round {round}) exited before completing 2 iterations");
+          if line.trim().starts_with("ITER:") {
+            completed += 1;
+          }
+        }
       }
 
       child.kill().expect("send SIGKILL to child");
       let status = child.wait().expect("reap SIGKILL child");
       assert_eq!(status.signal(), Some(9), "expected child to terminate via SIGKILL (9) in {mode} round {round}, got {status:?}");
 
-      // Verify strict old-or-new atomicity: target must be exact PAYLOAD_LEN and uniform fill byte.
-      let data = std::fs::read(&target).unwrap_or_else(|e| panic!("read target after SIGKILL ({mode} round {round}): {e}"));
-      assert_eq!(data.len(), PAYLOAD_LEN, "torn/truncated target length after SIGKILL ({mode} round {round})");
-      let fill = data[0];
-      assert!(fill.is_ascii_digit(), "unexpected payload tag byte {fill:#x} after SIGKILL ({mode} round {round})");
-      assert!(data.iter().all(|&b| b == fill), "torn/mixed payload bytes after SIGKILL ({mode} round {round})");
+      if mode == "copy_with" {
+        // Source files must remain completely intact after SIGKILL mid-copy_with.
+        assert_eq!(std::fs::read(src_dir.join("src_a.bin")).unwrap(), vec![b'1'; payload_len]);
+        assert_eq!(std::fs::read(src_dir.join("src_b.bin")).unwrap(), vec![b'2'; payload_len]);
+      } else {
+        // Verify strict old-or-new atomicity: target must be exact payload_len and uniform fill byte.
+        let data = std::fs::read(&target).unwrap_or_else(|e| panic!("read target after SIGKILL ({mode} round {round}): {e}"));
+        assert_eq!(data.len(), payload_len, "torn/truncated target length after SIGKILL ({mode} round {round})");
+        let fill = data[0];
+        assert!(fill.is_ascii_digit(), "unexpected payload tag byte {fill:#x} after SIGKILL ({mode} round {round})");
+        assert!(data.iter().all(|&b| b == fill), "torn/mixed payload bytes after SIGKILL ({mode} round {round})");
+      }
 
-      // Any extra entries left by SIGKILL must be recognized temp files and cleanly removable.
-      let mut orphans = Vec::new();
-      for entry in std::fs::read_dir(&sub).unwrap().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "target.bin" {
-          continue;
-        }
-        assert!(is_temporary_file(&name), "unexpected non-temp sibling {name:?} left after SIGKILL ({mode} round {round})");
-        orphans.push(entry.path());
-      }
-      for orphan in orphans {
-        std::fs::remove_file(&orphan).unwrap_or_else(|e| panic!("remove orphan temp {}: {e}", orphan.display()));
-      }
+      // Record crash orphan temp files WITHOUT deleting them before post-crash recovery.
+      known_orphans = collect_temps(&sub, &["target.bin"], &format!("{mode} round {round} post-kill"));
     }
 
-    assert!(observed_in_flight_temp > 0, "expected to catch at least one in-flight temp file during {mode} SIGKILL rounds");
+    if uses_temp_staging {
+      assert!(observed_in_flight_temp > 0, "expected to catch at least one in-flight temp file during {mode} SIGKILL rounds");
+    }
 
-    // Verify post-crash recovery: a follow-up atomic overwrite succeeds cleanly with zero temp leaks.
+    // Run post-crash recovery with all crash orphans STILL PRESENT on disk, and verify zero new temp files are created.
+    let pre_recovery_orphans = collect_temps(&sub, &["target.bin"], &format!("{mode} pre-recovery"));
     let recovered = b"post-crash-recovered";
+    let target_url = Url::from_file_path(&target).unwrap();
     match mode {
       "nofollow" => cordis_fs::write_file_atomic_nofollow(&target, recovered, 0o600, "sigkill-recover", true).unwrap(),
       "local_fs" => {
         let provider = LocalFs::new();
-        let target_url = Url::from_file_path(&target).unwrap();
-        provider.write_bytes(target_url, recovered.to_vec(), WriteOptions { atomic: true, sync: true, ..Default::default() }, &OpContext::unconfined()).await.unwrap();
+        provider.write_bytes(target_url.clone(), recovered.to_vec(), WriteOptions { atomic: true, sync: true, ..Default::default() }, &OpContext::unconfined()).await.unwrap();
+      }
+      "local_fs_nosync" => {
+        let provider = LocalFs::new();
+        provider.write_bytes(target_url.clone(), recovered.to_vec(), WriteOptions { atomic: true, sync: false, ..Default::default() }, &OpContext::unconfined()).await.unwrap();
+      }
+      "write_stream" => {
+        let source = WriteSource::Stream(Box::pin(stream::iter([Ok(b"post-crash-".to_vec()), Ok(b"recovered".to_vec())])));
+        fs.write_file_with(&target_url, source, WriteOptions { atomic: true, sync: true, ..Default::default() }).await.unwrap();
+      }
+      "rename" => {
+        let recover_src = src_dir.join("recover_rename.bin");
+        std::fs::write(&recover_src, recovered).unwrap();
+        fs.rename(Url::from_file_path(&recover_src).unwrap(), &target_url).await.unwrap();
+      }
+      "copy_with" => {
+        let recover_src = src_dir.join("recover_copy.bin");
+        std::fs::write(&recover_src, recovered).unwrap();
+        fs.copy_with(Url::from_file_path(&recover_src).unwrap(), &target_url, CopyOptions { force: true, ..Default::default() }).await.unwrap();
       }
       _ => unreachable!(),
     }
     assert_eq!(std::fs::read(&target).unwrap(), recovered);
-    let remaining_temps: Vec<_> = std::fs::read_dir(&sub).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| is_temporary_file(n)).collect();
-    assert!(remaining_temps.is_empty(), "orphan temp files remained after {mode} recovery: {remaining_temps:?}");
+
+    // Also verify copy_with and rename succeed cleanly alongside pre-existing crash orphans.
+    let copied_path = sub.join("copied.bin");
+    let renamed_path = sub.join("renamed.bin");
+    let copied_url = Url::from_file_path(&copied_path).unwrap();
+    let renamed_url = Url::from_file_path(&renamed_path).unwrap();
+    fs.copy_with(&target_url, &copied_url, CopyOptions { force: true, ..Default::default() }).await.unwrap();
+    assert_eq!(std::fs::read(&copied_path).unwrap(), recovered);
+    fs.rename(&copied_url, &renamed_url).await.unwrap();
+    assert_eq!(std::fs::read(&renamed_path).unwrap(), recovered);
+    assert!(!copied_path.exists());
+
+    let post_recovery_temps = collect_temps(&sub, &["target.bin", "renamed.bin"], &format!("{mode} post-recovery"));
+    let new_temps: Vec<_> = post_recovery_temps.difference(&pre_recovery_orphans).collect();
+    assert!(new_temps.is_empty(), "post-crash recovery in {mode} leaked new temp files: {new_temps:?}");
+
+    // Verify all pre-existing crash orphans are cleanly removable after recovery.
+    for orphan in post_recovery_temps {
+      std::fs::remove_file(sub.join(&orphan)).unwrap_or_else(|e| panic!("remove orphan temp {orphan} in {mode}: {e}"));
+    }
+    assert!(collect_temps(&sub, &["target.bin", "renamed.bin"], &format!("{mode} post-cleanup")).is_empty(), "temp files remained after cleanup in {mode}");
   }
 }
