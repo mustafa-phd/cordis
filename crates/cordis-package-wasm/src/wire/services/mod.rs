@@ -67,6 +67,7 @@ pub mod timer {
     After,
     Every,
     Cron,
+    Custom,
   }
   wire_dto! {
     copy ScheduleTimerResponse { timer_id: u64 };
