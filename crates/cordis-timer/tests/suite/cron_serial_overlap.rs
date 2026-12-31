@@ -336,8 +336,18 @@ async fn cron_serial_skip_and_buffer_one_concurrent_reschedule_pause_cancel() {
         }
 
         // Resume restores the rescheduled 5m cron schedule and subsequent manual trigger sees 5m-aligned next_fire_time_ms.
+        // If an in-flight manual trigger from t_trigger is still finishing, wait for resume's next_run to become visible.
         assert!(handle.resume());
-        let resumed_next = handle.next_run().expect("resumed 5m cron must have next_run");
+        let resumed_next = tokio::time::timeout(Duration::from_secs(5), async {
+          loop {
+            if let Some(next) = handle.next_run() {
+              break next;
+            }
+            tokio::task::yield_now().await;
+          }
+        })
+        .await
+        .expect("resumed 5m cron must have next_run");
         assert_eq!(resumed_next % 300_000, 0, "resumed next_run must align with rescheduled 5m cron");
 
         // If t_trigger won after reschedule, its queued trigger may still be draining; wait until a fresh post-resume trigger is accepted.

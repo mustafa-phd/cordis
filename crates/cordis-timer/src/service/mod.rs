@@ -3,6 +3,7 @@ mod scheduler;
 mod types;
 
 pub use handle::{JobContext, TimerHandle};
+#[cfg(feature = "reclaim-test-hooks")]
 #[doc(hidden)]
 pub use scheduler::__reclaim_test;
 pub use types::{
@@ -362,7 +363,7 @@ impl TimerService {
   pub fn jobs_in(&self, ctx: &Context) -> Vec<TimerHandle> {
     current_scheduler().map_or_else(Vec::new, |s| {
       let (used, fk) = (s.used_shards.load(Ordering::Acquire), fiber_key_of(ctx.fiber(), ctx));
-      let mask = if used.is_power_of_two() { used } else { lock(&s.sync.fiber_meta).get(&fk).map_or(0, |m| m.shard_mask.load(Ordering::Acquire)) & used };
+      let mask = if used.is_power_of_two() { used } else { s.fiber_shard_mask(fk) & used };
       Self::collect_jobs(&s, mask, 0, |shard, out| {
         if shard.sync.live_count.load(Ordering::Acquire) != 0 {
           let i = lock(&shard.inner);

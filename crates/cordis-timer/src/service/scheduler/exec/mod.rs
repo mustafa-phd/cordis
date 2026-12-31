@@ -1,8 +1,8 @@
 mod repeat;
 use super::{
   AfterTask, EvictedJob, FiberKey, FiberMeta, IntoRunOutcome, JobBody, MAX_SLEEP_CHUNK, NextSchedule, PENDING_EVICT_WAKE_THRESHOLD, REC_FLAG_SAVED_REM, RepeatBody, RepeatPlan, RepeatSpec, RepeatTask,
-  RepeatTaskFn, RunOutcome, Scheduler, Shard, ShardInner, THREAD_SHARD_IDX, cached_scheduler, check_cancelled_or_disposed, delay_to_ms, drop_evicted, fiber_key_of, get_or_create_scheduler_for,
-  is_context_live, is_fiber_live, note_fiber_disposed, remove_name_if_matches, split_sleep_chunk,
+  RepeatTaskFn, RunOutcome, Scheduler, Shard, ShardInner, THREAD_SHARD_IDX, cached_scheduler, check_cancelled_or_disposed, delay_to_ms, drop_evicted, fiber_key_of, fiber_shard_idx,
+  get_or_create_scheduler_for, is_context_live, is_fiber_live, name_shard_idx, note_fiber_disposed, remove_name_if_matches, split_sleep_chunk,
 };
 use crate::service::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobContext, JobExtra, JobState, TimerHandle, VirtualClock, load_ts};
 use crate::service::types::{
@@ -189,7 +189,7 @@ impl Drop for CallbackExitGuard {
 
 fn get_or_init_fiber_meta(sched: &Arc<Scheduler>, fk: FiberKey, signal: &AbortSignal, fiber: &cordis_core::Fiber, ctx: &Context) -> Result<Option<Arc<FiberMeta>>, ScheduleError> {
   let (meta, needs_sub) = {
-    let mut fm = lock(&sched.sync.fiber_meta);
+    let mut fm = lock(&sched.sync.fiber_meta[fiber_shard_idx(fk)]);
     ret_if!(sched.sync.detached.load(Ordering::Acquire), Ok(None));
     match fm.entry(fk) {
       Entry::Occupied(e) => (Arc::clone(e.get()), false),
@@ -221,7 +221,11 @@ fn check_and_evict_stale_name(sched: &Scheduler, by_name: &mut FastMap<Arc<str>,
       None => false,
     }
   };
-  pending_evicted[start..].iter().for_each(|(rec, _)| remove_name_if_matches(by_name, &rec.state));
+  pending_evicted[start..].iter().for_each(|(rec, _)| {
+    if rec.state.name() == Some(name) {
+      remove_name_if_matches(by_name, &rec.state);
+    }
+  });
   ensure!(!duplicate, ScheduleError::DuplicateName);
   by_name.remove(name);
   Ok(())
@@ -252,8 +256,8 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
     let (pending_ids, mut pending_evicted) = (shard.take_pending_evictions(), Vec::new());
     let now_ms = shard.clock.now_ms_at(now);
     let locked_res = 'locked: {
-      let mut by_name_guard = has_name.then(|| sched_opt.as_ref().map(|s| lock(&s.sync.by_name))).flatten();
-      let name_arc = by_name_guard.as_ref().and_then(|_| extra_opt.as_deref().and_then(|e| e.name.clone()));
+      let name_arc = extra_opt.as_deref().and_then(|e| e.name.clone());
+      let mut by_name_guard = name_arc.as_deref().and_then(|k| sched_opt.as_ref().map(|s| lock(&s.sync.by_name[name_shard_idx(k)])));
       if let (Some(bn), Some(sched), Some(k)) = (&mut by_name_guard, &sched_opt, name_arc.as_deref())
         && bn.contains_key(k)
         && let Err(err) = check_and_evict_stale_name(sched, bn, k, &mut pending_evicted)
@@ -296,7 +300,7 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
       let (driver_gen, should_notify, ev) = if let Some(target) = after_target {
         inner.schedule_after_or_evict(&shard, slot, now, now_ms, target)
       } else {
-        let next = inner.get_slot_mut(slot).and_then(|j| if let JobBody::Repeat(rb) = &j.body { rb.spec.initial_next(now, now_ms, None) } else { None });
+        let next = inner.get_slot_mut(slot).and_then(|j| if let JobBody::Repeat(rb) = &j.body { rb.spec.initial_next(now, now_ms, None, j.state.opts().and_then(|o| o.initial_delay)) } else { None });
         inner.schedule_repeat_or_evict(&shard, slot, now, now_ms, next, true)
       };
       ev.is_none().then(|| by_name_guard.as_mut().zip(name_arc).map(|(bn, key)| bn.insert(key, state.id)));

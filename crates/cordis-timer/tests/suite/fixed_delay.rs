@@ -598,3 +598,103 @@ async fn fixed_delay_trigger_buffer_one_interrupt_and_drain() {
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn initial_delay_supports_immediate_and_custom_warmup_for_every_and_fixed_delay() {
+  let root = Context::new();
+  let timer = TimerService;
+  let origin = Instant::now();
+
+  // 1. Every with initial_delay = ZERO fires immediately at 0ms, then every 100ms.
+  let every_zero_times = Arc::new(Mutex::new(Vec::<u128>::new()));
+  let ez = Arc::clone(&every_zero_times);
+  let h_ez = timer
+    .schedule_in(&root, TimerSchedule::Every(ms(100)), JobOptions::new().with_initial_delay(Duration::ZERO), move || {
+      let ez = Arc::clone(&ez);
+      async move {
+        ez.lock().unwrap().push(origin.elapsed().as_millis());
+      }
+    })
+    .unwrap();
+  assert_eq!(h_ez.initial_delay(), Some(Duration::ZERO));
+
+  // 2. Every with custom initial_delay = 30ms fires at 30ms, then 130ms, 230ms.
+  let every_custom_times = Arc::new(Mutex::new(Vec::<u128>::new()));
+  let ec = Arc::clone(&every_custom_times);
+  let h_ec = timer
+    .schedule_in(&root, TimerSchedule::Every(ms(100)), JobOptions::new().with_initial_delay(ms(30)), move || {
+      let ec = Arc::clone(&ec);
+      async move {
+        ec.lock().unwrap().push(origin.elapsed().as_millis());
+      }
+    })
+    .unwrap();
+  assert_eq!(h_ec.initial_delay(), Some(ms(30)));
+
+  // 3. FixedDelay with initial_delay = ZERO fires immediately at 0ms, does 20ms work, next at 120ms.
+  let fd_zero_times = Arc::new(Mutex::new(Vec::<u128>::new()));
+  let fz = Arc::clone(&fd_zero_times);
+  let h_fz = timer
+    .schedule_in(&root, TimerSchedule::FixedDelay(ms(100)), JobOptions::new().with_initial_delay(Duration::ZERO), move || {
+      let fz = Arc::clone(&fz);
+      async move {
+        fz.lock().unwrap().push(origin.elapsed().as_millis());
+        tokio::time::sleep(ms(20)).await;
+      }
+    })
+    .unwrap();
+  assert_eq!(h_fz.initial_delay(), Some(Duration::ZERO));
+
+  // 4. FixedDelay with initial_delay = 40ms, paused at 15ms and resumed at 55ms -> remaining 25ms -> fires at 80ms, then 180ms.
+  let fd_pause_times = Arc::new(Mutex::new(Vec::<u128>::new()));
+  let fp = Arc::clone(&fd_pause_times);
+  let h_fp = timer
+    .schedule_in(&root, TimerSchedule::FixedDelay(ms(100)), JobOptions::new().with_initial_delay(ms(40)), move || {
+      let fp = Arc::clone(&fp);
+      async move {
+        fp.lock().unwrap().push(origin.elapsed().as_millis());
+      }
+    })
+    .unwrap();
+  assert_eq!(h_fp.initial_delay(), Some(ms(40)));
+
+  // Yield at t=0 so ZERO initial_delay jobs run immediately.
+  yield_until(|| every_zero_times.lock().unwrap().len() == 1 && fd_zero_times.lock().unwrap().len() == 1, "immediate initial_delay runs").await;
+  assert_eq!(*every_zero_times.lock().unwrap(), vec![0]);
+  assert_eq!(*fd_zero_times.lock().unwrap(), vec![0]);
+
+  adv_ms(15).await;
+  assert!(h_fp.pause());
+  adv_ms(5).await; // t = 20ms -> h_fz finishes its 20ms work (next at 120ms)
+  yield_until(|| !h_fz.is_running(), "fd zero run 1 finished").await;
+  adv_ms(10).await; // t = 30ms -> h_ec fires
+  yield_until(|| every_custom_times.lock().unwrap().len() == 1, "every custom run 1").await;
+  adv_ms(25).await; // t = 55ms -> resume h_fp (25ms remaining -> 80ms)
+  assert!(h_fp.resume());
+
+  adv_ms(25).await; // t = 80ms -> h_fp fires
+  yield_until(|| fd_pause_times.lock().unwrap().len() == 1, "fd paused initial_delay run 1").await;
+
+  adv_ms(20).await; // t = 100ms -> h_ez fires
+  yield_until(|| every_zero_times.lock().unwrap().len() == 2, "every zero run 2").await;
+
+  adv_ms(20).await; // t = 120ms -> h_fz fires (0 + 20ms work + 100ms delay)
+  yield_until(|| fd_zero_times.lock().unwrap().len() == 2, "fd zero run 2").await;
+
+  adv_ms(10).await; // t = 130ms -> h_ec fires
+  yield_until(|| every_custom_times.lock().unwrap().len() == 2, "every custom run 2").await;
+
+  adv_ms(50).await; // t = 180ms -> h_fp fires
+  yield_until(|| fd_pause_times.lock().unwrap().len() == 2, "fd paused run 2").await;
+
+  assert_eq!(*every_zero_times.lock().unwrap(), vec![0, 100]);
+  assert_eq!(*every_custom_times.lock().unwrap(), vec![30, 130]);
+  assert_eq!(*fd_zero_times.lock().unwrap(), vec![0, 120]);
+  assert_eq!(*fd_pause_times.lock().unwrap(), vec![80, 180]);
+
+  h_ez.cancel();
+  h_ec.cancel();
+  h_fz.cancel();
+  h_fp.cancel();
+  root.fiber().dispose().await.unwrap();
+}

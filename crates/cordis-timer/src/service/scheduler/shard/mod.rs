@@ -308,7 +308,7 @@ impl Shard {
       match match &job.body {
         JobBody::After(_, Some(ts)) => Ok(Err(*ts)),
         JobBody::After(_, None) => Ok(Ok(saved_rem.unwrap_or(Duration::ZERO))),
-        JobBody::Repeat(rb) => Err(rb.spec.initial_next(now, now_ms, saved_rem)),
+        JobBody::Repeat(rb) => Err(rb.spec.initial_next(now, now_ms, saved_rem, None)),
       } {
         Ok(target) => inner.schedule_after_or_evict(self, slot, now, now_ms, target),
         Err(next) => inner.schedule_repeat_or_evict(self, slot, now, now_ms, next, true),

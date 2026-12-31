@@ -52,7 +52,7 @@ pub use calendar::{CalendarError, ExclusionCalendar, MAX_CALENDAR_CRON_RULES, MA
 pub use cron::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 #[cfg(feature = "cron-tz")]
 pub use cron::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, IanaZone, MAX_TIMEZONE_BYTES};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "reclaim-test-hooks"))]
 #[doc(hidden)]
 pub use service::__reclaim_test;
 #[cfg(not(target_arch = "wasm32"))]

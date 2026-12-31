@@ -250,6 +250,12 @@ pub(crate) fn dow_from_days(days: i64) -> u8 {
   if days >= -4 { (((days + 4) as u64) % 7) as u8 } else { (days + 4).rem_euclid(7) as u8 }
 }
 
+#[inline]
+pub(crate) fn next_dow_delta(mask: u8, dow: u8) -> i64 {
+  let m = u32::from(mask & 0x7F);
+  i64::from(((m | (m << 7)) >> (dow + 1)).trailing_zeros()) + 1
+}
+
 pub(crate) const fn is_leap_year(y: i64) -> bool {
   (y & 3) == 0 && (y % 100 != 0 || y % 400 == 0)
 }

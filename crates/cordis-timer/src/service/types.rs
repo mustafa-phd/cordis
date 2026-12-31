@@ -73,6 +73,8 @@ pub struct JobOptions {
   pub priority: Option<i32>,
   pub run_timeout: Option<Duration>,
   pub jitter: Option<Duration>,
+  /// Optional delay before the first firing of a repeating `Every` or `FixedDelay` timer (e.g. `Duration::ZERO` to fire immediately).
+  pub initial_delay: Option<Duration>,
   #[cfg(feature = "cron-tz")]
   pub timezone: Option<CronTimeZone>,
   #[cfg(feature = "cron-tz")]
@@ -111,6 +113,7 @@ impl JobOptions {
     with_priority => priority: i32,
     with_run_timeout => run_timeout: Duration,
     with_jitter => jitter: Duration,
+    with_initial_delay => initial_delay: Duration,
     with_failure_policy => failure_policy: FailurePolicy,
     with_max_consecutive_failures => max_consecutive_failures: u64,
     with_overlap => overlap: OverlapPolicy,

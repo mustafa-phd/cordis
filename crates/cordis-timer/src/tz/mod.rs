@@ -152,12 +152,16 @@ impl DstRule {
     let Some(hi) = y1_sec.checked_sub(MARGIN) else { return false };
     s0 >= lo && s0 <= hi && e0 >= lo && e0 <= hi && (e0 - s0).abs() > MIN_GAP
   }
-  pub fn offset_at_utc(&self, utc_secs: i64) -> i32 {
+  #[inline]
+  fn year_pair(self, utc_secs: i64) -> Option<(i64, i64, bool, (i64, i64))> {
     let days = div_euclid_pos(utc_secs, SECS_PER_DAY);
     let (year, mon, day) = civil_from_days(days);
     let l0 = is_leap_year(year);
     let ys0 = days - i64::from(CUM_DAYS[usize::from(l0)][usize::from(mon - 1)]) - i64::from(day - 1);
-    let Some((s0, e0)) = self.pair_in_year(ys0, l0) else {
+    Some((year, ys0, l0, self.pair_in_year(ys0, l0)?))
+  }
+  pub fn offset_at_utc(&self, utc_secs: i64) -> i32 {
+    let Some((year, ys0, l0, (s0, e0))) = self.year_pair(utc_secs) else {
       return self.std_offset_secs;
     };
     if Self::is_well_separated(ys0, l0, s0, e0) {
@@ -217,11 +221,7 @@ impl DstRule {
   }
   #[inline]
   pub(crate) fn segment_at_utc(self, utc_secs: i64) -> Option<OffsetSegment> {
-    let days = div_euclid_pos(utc_secs, SECS_PER_DAY);
-    let (year, mon, day) = civil_from_days(days);
-    let l0 = is_leap_year(year);
-    let ys0 = days - i64::from(CUM_DAYS[usize::from(l0)][usize::from(mon - 1)]) - i64::from(day - 1);
-    let (s0, e0) = self.pair_in_year(ys0, l0)?;
+    let (year, ys0, l0, (s0, e0)) = self.year_pair(utc_secs)?;
     if Self::is_well_separated(ys0, l0, s0, e0) {
       let (so, doff) = (self.std_offset_secs, self.dst_offset_secs);
       let tr = if s0 < e0 {
@@ -260,20 +260,54 @@ impl DstRule {
     if pairs.iter().all(|&(s, e)| e <= s) {
       return Self::segment_from_intervals(pairs.map(|(s, e)| (e, s)), utc_secs, so, doff);
     }
-    let mut tr = [
-      (pairs[0].0, so, doff),
-      (pairs[0].1, doff, so),
-      (pairs[1].0, so, doff),
-      (pairs[1].1, doff, so),
-      (pairs[2].0, so, doff),
-      (pairs[2].1, doff, so),
-      (pairs[3].0, so, doff),
-      (pairs[3].1, doff, so),
-      (pairs[4].0, so, doff),
-      (pairs[4].1, doff, so),
-    ];
-    tr.sort_unstable_by_key(|&(t, _, _)| t);
-    tr.windows(2).find(|w| w[0].0 < w[1].0 && utc_secs >= w[0].0 && utc_secs < w[1].0).map(|w| OffsetSegment::new(w[0].0, w[1].0, w[0].2, w[0].1, w[1].2))
+    let mut tr =
+      [(pairs[0].0, doff), (pairs[0].1, so), (pairs[1].0, doff), (pairs[1].1, so), (pairs[2].0, doff), (pairs[2].1, so), (pairs[3].0, doff), (pairs[3].1, so), (pairs[4].0, doff), (pairs[4].1, so)];
+    tr.sort_unstable_by_key(|&(t, _)| t);
+    let (min_t, max_t) = (tr[0].0, tr[9].0);
+    let mut col = [(0i64, 0i32); 10];
+    let (mut len, mut i) = (0usize, 0usize);
+    while i < tr.len() {
+      let t = tr[i].0;
+      let (mut has_so, mut has_doff) = (false, false);
+      while i < tr.len() && tr[i].0 == t {
+        if tr[i].1 == so {
+          has_so = true;
+        } else {
+          has_doff = true;
+        }
+        i += 1;
+      }
+      let eff = match (has_so, has_doff) {
+        (true, false) => so,
+        (false, true) => doff,
+        _ => continue,
+      };
+      if len == 0 || col[len - 1].1 != eff {
+        col[len] = (t, eff);
+        len += 1;
+      }
+    }
+    if len == 0 {
+      return (min_t < max_t && utc_secs >= min_t && utc_secs < max_t).then_some(OffsetSegment::new(min_t, max_t, so, so, so));
+    }
+    let other = |o: i32| if o == so { doff } else { so };
+    if utc_secs < col[0].0 {
+      let off = other(col[0].1);
+      return (utc_secs >= min_t).then_some(OffsetSegment::new(min_t, col[0].0, off, off, col[0].1));
+    }
+    for k in 0..len - 1 {
+      if utc_secs >= col[k].0 && utc_secs < col[k + 1].0 {
+        let off = col[k].1;
+        let prev_off = if k > 0 { col[k - 1].1 } else { other(off) };
+        return Some(OffsetSegment::new(col[k].0, col[k + 1].0, off, prev_off, col[k + 1].1));
+      }
+    }
+    if utc_secs >= col[len - 1].0 && utc_secs < max_t {
+      let off = col[len - 1].1;
+      let prev_off = if len >= 2 { col[len - 2].1 } else { other(off) };
+      return Some(OffsetSegment::new(col[len - 1].0, max_t, off, prev_off, off));
+    }
+    None
   }
   fn validate(self) -> Result<Self, CronError> {
     Self::new(self.std_offset_secs, self.dst_offset_secs, self.start, self.end)

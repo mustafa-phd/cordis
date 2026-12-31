@@ -115,9 +115,9 @@ impl RepeatSpec {
   pub(super) fn is_wall_clock(&self, opts: Option<&JobOptions>) -> bool {
     matches!(self, Self::Cron(..)) || opts.is_some_and(|o| o.start_at_ms.is_some() || o.end_at_ms.is_some() || o.exclusion_calendar.is_some())
   }
-  pub(super) fn initial_next(&self, now: Instant, now_ms: i64, saved_rem: Option<Duration>) -> NextSchedule {
+  pub(super) fn initial_next(&self, now: Instant, now_ms: i64, saved_rem: Option<Duration>, initial_delay: Option<Duration>) -> NextSchedule {
     match self {
-      Self::Every(period) | Self::FixedDelay(period) => Some(Ok((saved_rem.unwrap_or(*period), None))),
+      Self::Every(period) | Self::FixedDelay(period) => Some(Ok((saved_rem.or(initial_delay).unwrap_or(*period), None))),
       Self::Cron(..) => saved_rem.map_or(Some(Err(now_ms)), |delay| Some(Ok((delay, now.checked_add(delay))))),
     }
   }
