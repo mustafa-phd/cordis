@@ -584,6 +584,10 @@ pub(in crate::local) fn open_temp_file_sync(path: &Path, root: Option<&Path>, ca
     CapHandle::Owned(open_ambient_dir(path).map_err(|e| io_err(e, &url, Op::Mut))?)
   };
   let file = open_anon_temp_in_dir(&dir_handle, mode.unwrap_or(0o600)).map_err(|e| err_for(confined, e, &url, Op::Mut))?;
+  #[cfg(unix)]
+  if let Some(m) = mode {
+    file.set_permissions(std::fs::Permissions::from_mode(m & 0o7777)).map_err(|e| err_for(confined, e, &url, Op::Mut))?;
+  }
   let meta = file.metadata().map_err(|e| err_for(confined, e, &url, Op::Mut))?;
   Ok(Box::new(LocalFileHandle::new(file, &meta, url, true, true, false, max_read_bytes)) as Box<dyn FileHandle>)
 }

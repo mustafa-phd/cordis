@@ -175,7 +175,6 @@ impl<V> PathTrie<V> {
     }
   }
 
-  #[cfg(not(target_os = "linux"))]
   pub(in crate::local) fn visit_maximal_descendants(&self, root: &Path, mut f: impl FnMut(&V) -> bool) {
     let Some(cur) = self.walk(root) else { return };
     let mut stack: Vec<usize> = self.nodes[cur].children.values().copied().collect();
