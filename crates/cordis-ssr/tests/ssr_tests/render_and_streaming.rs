@@ -4889,9 +4889,9 @@ fn abort_signal_deregisters_wakers_on_drop_repoll_and_stream_completion() {
 
 #[test]
 fn linear_multi_attribute_root_splicing_preserves_order_and_escaping() {
-  // Build raw <html> and <body> tags with many attributes, mixed-case duplicates, class merges,
-  // blocked event handlers, HTML entities, and overlapping + appended hoisted attributes.
-  let raw_count = 400usize;
+  // Build raw <html> and <body> tags with many attributes (within DEFAULT_MAX_HEAD_ELEMENTS),
+  // mixed-case duplicates, class merges, blocked event handlers, HTML entities, and overlapping + appended hoisted attributes.
+  let raw_count = 240usize;
   let mut raw_html_attrs = String::new();
   let mut raw_body_attrs = String::new();
   raw_html_attrs.push_str(r#" lang="en" CLASS="base-h" onclick="evil()" data-ent="a &amp; &quot;b&quot;" DATA-DUP="first""#);
@@ -4937,10 +4937,10 @@ fn linear_multi_attribute_root_splicing_preserves_order_and_escaping() {
   let pos_class = html_tag.find(r#"class="base-h extra-h hoisted-h""#).unwrap();
   let pos_dup = html_tag.find(r#"data-dup="second""#).unwrap();
   let pos_h0 = html_tag.find(r#"data-h-0="override-0"#).unwrap();
-  let pos_h399 = html_tag.find(r#"data-h-399="vh-399""#).unwrap();
+  let pos_h239 = html_tag.find(r#"data-h-239="vh-239""#).unwrap();
   let pos_new0 = html_tag.find(r#"data-new-h-0="#).unwrap();
   let pos_new99 = html_tag.find(r#"data-new-h-99="#).unwrap();
-  assert!(pos_lang < pos_class && pos_class < pos_dup && pos_dup < pos_h0 && pos_h0 < pos_h399 && pos_h399 < pos_new0 && pos_new0 < pos_new99);
+  assert!(pos_lang < pos_class && pos_class < pos_dup && pos_dup < pos_h0 && pos_h0 < pos_h239 && pos_h239 < pos_new0 && pos_new0 < pos_new99);
 
   let body_start = out.find("<body").expect("body open");
   let body_end = out[body_start..].find("><main>").expect("body open end") + body_start;
@@ -4960,6 +4960,37 @@ fn linear_multi_attribute_root_splicing_preserves_order_and_escaping() {
     other => panic!("expected immediate byte limit error, got {other:?}"),
   };
   assert!(matches!(err, SsrError::Limit(_)));
+}
+
+#[test]
+fn spliced_root_attrs_enforces_cap_and_bounds_duplicate_scan() {
+  // 1. Distinct raw root attributes beyond DEFAULT_MAX_HEAD_ELEMENTS are capped, while
+  //    mixed-case duplicates and class concatenation on retained keys still apply.
+  let mut raw_attrs = String::from(r#" CLASS="c0" DATA-FOLD="v1""#);
+  for i in 0..(DEFAULT_MAX_HEAD_ELEMENTS + 100) {
+    raw_attrs.push_str(&format!(r#" data-k-{i}="v-{i}""#));
+  }
+  raw_attrs.push_str(r#" data-fold="v2" class="c1""#);
+  let doc = format!("<!doctype html><html{raw_attrs}><head></head><body><p>ok</p></body></html>");
+  let out = render_sync(fragment([raw(doc), html_attrs().attr("class", "hoisted").attr("data-extra", "yes")]));
+  let html_end = out.find("><head>").expect("html open end");
+  let html_tag = &out[..=html_end];
+  assert!(html_tag.contains(r#"class="c0 c1 hoisted""#));
+  assert!(html_tag.contains(r#"data-fold="v2""#));
+  assert!(!html_tag.contains(r#"data-fold="v1""#));
+  assert!(html_tag.contains(r#"data-k-0="v-0""#));
+  assert!(html_tag.contains(&format!(r#"data-k-{}="v-{}""#, DEFAULT_MAX_HEAD_ELEMENTS - 3, DEFAULT_MAX_HEAD_ELEMENTS - 3)));
+  assert!(!html_tag.contains(&format!(r#"data-k-{}="#, DEFAULT_MAX_HEAD_ELEMENTS + 50)));
+  assert!(html_tag.contains(r#"data-extra="yes""#));
+
+  // 2. Thousands of repeated duplicate `class` attributes hit the hard scan cap without quadratic blowup.
+  let dup_classes = r#" class="a""#.repeat(4000);
+  let dup_doc = format!("<!doctype html><html{dup_classes}><head></head><body><p>ok</p></body></html>");
+  let dup_out = render_sync(fragment([raw(dup_doc), html_attrs().attr("data-ok", "1")]));
+  let dup_html_end = dup_out.find("><head>").expect("dup html open end");
+  let dup_html_tag = &dup_out[..=dup_html_end];
+  assert!(dup_html_tag.contains(r#"data-ok="1""#));
+  assert!(dup_html_tag.matches(" a").count() <= DEFAULT_MAX_HEAD_ELEMENTS * 4);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

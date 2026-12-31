@@ -113,10 +113,7 @@ type WireCompSlot = ((u32, u32), (u32, u32), WireBlockBatch);
 struct WireComponentExec {
   name: (u32, u32),
   props: Vec<((u32, u32), WireFastPropArg)>,
-  prop_order: Option<Box<[u32]>>,
   slots: Vec<WireCompSlot>,
-  has_dup_props: bool,
-  has_props_key: bool,
 }
 type WireTernary = (u32, (u32, u32), u32, u32, (u32, u32), (u32, u32), bool, Option<EscapeContext>, u32);
 type WireCond = (Vec<(u32, u32, (u32, u32))>, (u32, u32), u32);
@@ -934,7 +931,7 @@ fn bound_expanded_expr_dag_and_bytecode_count() {
   for bad_span in [(0, 10), (1, 1)] {
     assert_wire_codec_err(&wire_tpl(0, WireExecProgram { pool: "é".into(), ops: vec![WireExecOp::StaticHtml(bad_span)], root_range: (0, 1), ..Default::default() }));
   }
-  // Out-of-bounds OpRange and invalid prop_order
+  // Out-of-bounds OpRange and out-of-bounds component prop key span
   assert_wire_codec_err(&wire_tpl(0, WireExecProgram { root_range: (0, 5), ..Default::default() }));
   assert_wire_codec_err(&wire_tpl(
     0,
@@ -942,7 +939,7 @@ fn bound_expanded_expr_dag_and_bytecode_count() {
       pool: "Carda".into(),
       ops: vec![WireExecOp::ComponentCall(0)],
       root_range: (0, 1),
-      components: vec![WireComponentExec { name: (0, 4), props: vec![((4, 1), WireFastPropArg::Static(TemplateValue::Int(1)))], prop_order: Some(Box::new([9])), ..Default::default() }],
+      components: vec![WireComponentExec { name: (0, 4), props: vec![((9, 1), WireFastPropArg::Static(TemplateValue::Int(1)))], ..Default::default() }],
       ..Default::default()
     },
   ));
@@ -2396,4 +2393,93 @@ async fn quoted_close_tag_payloads_cannot_bypass_sanitization_or_csp_nonce() {
     r#"<script>1</script a=">unclosed"#, "unclosed", r#"<style>a{}</style a='>unclosed"#, "unclosed", r#"<Card>hi</Card a=">unclosed"#, "missing `</Card>`",
     r#"<Box><div slot="head">hi</div a=">unclosed</Box>"#, "missing `</div>`",
   ]);
+}
+
+#[test]
+fn derived_component_prop_meta_and_clean_html_scope_parity() {
+  // 1. WireComponentExec with duplicate prop keys derives has_dup_props=true on decode (last-wins).
+  let dup_wire = wire_tpl(
+    0,
+    WireExecProgram {
+      pool: "Cardab".into(),
+      ops: vec![WireExecOp::ComponentCall(0)],
+      root_range: (0, 1),
+      components: vec![WireComponentExec {
+        name: (0, 4),
+        props: vec![
+          ((4, 1), WireFastPropArg::Static(TemplateValue::String("first".into()))),
+          ((5, 1), WireFastPropArg::Static(TemplateValue::String("mid".into()))),
+          ((4, 1), WireFastPropArg::Static(TemplateValue::String("second".into()))),
+        ],
+        slots: Vec::new(),
+      }],
+      ..Default::default()
+    },
+  );
+  let dup_decoded = CompiledTemplate::from_postcard(&dup_wire).unwrap();
+  let dup_ctx = ctx_with_components([("Card", "{a}-{b}")]);
+  assert_eq!(render_to_string(&dup_decoded, &HashMap::new(), &dup_ctx).unwrap(), "second-mid");
+
+  // 2. WireComponentExec with a "props" key derives has_props_key=true on decode.
+  let props_key_wire = wire_tpl(
+    0,
+    WireExecProgram {
+      pool: "Cardpropstitle".into(),
+      ops: vec![WireExecOp::ComponentCall(0)],
+      root_range: (0, 1),
+      components: vec![WireComponentExec {
+        name: (0, 4),
+        props: vec![((4, 5), WireFastPropArg::Static(TemplateValue::String("custom-props".into()))), ((9, 5), WireFastPropArg::Static(TemplateValue::String("hello".into())))],
+        slots: Vec::new(),
+      }],
+      ..Default::default()
+    },
+  );
+  let props_key_decoded = CompiledTemplate::from_postcard(&props_key_wire).unwrap();
+  let props_key_ctx = ctx_with_components([("Card", "{props}|{title}")]);
+  assert_eq!(render_to_string(&props_key_decoded, &HashMap::new(), &props_key_ctx).unwrap(), "custom-props|hello");
+  let props_shadow_ctx = ctx_with_components([("Card", "{props.title}")]);
+  assert!(matches!(render_to_string(&props_key_decoded, &HashMap::new(), &props_shadow_ctx), Err(TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. })));
+
+  // 3. WireComponentExec with >8 unsorted unique props derives sorted prop_order for binary search.
+  let keys = ["k09", "k01", "k10", "k02", "k08", "k03", "k07", "k04", "k06", "k05"];
+  let mut pool = String::from("Wide");
+  let mut wire_props = Vec::new();
+  for k in keys {
+    let off = pool.len() as u32;
+    pool.push_str(k);
+    wire_props.push(((off, k.len() as u32), WireFastPropArg::Static(TemplateValue::String(format!("v-{k}")))));
+  }
+  let wide_wire = wire_tpl(
+    0,
+    WireExecProgram {
+      pool,
+      ops: vec![WireExecOp::ComponentCall(0)],
+      root_range: (0, 1),
+      components: vec![WireComponentExec { name: (0, 4), props: wire_props, slots: Vec::new() }],
+      ..Default::default()
+    },
+  );
+  let wide_decoded = CompiledTemplate::from_postcard(&wide_wire).unwrap();
+  // Access via props[key] forces Props::Mapped::get -> binary_search on derived prop_order.
+  let wide_ctx = ctx_with_components([("Wide", "{props['k01']},{props['k05']},{props['k10']},{props['k09']},{props['missing']}")]);
+  assert_eq!(render_to_string(&wide_decoded, &HashMap::new(), &wide_ctx).unwrap(), "v-k01,v-k05,v-k10,v-k09,");
+
+  // 4. Compiled template with >8 props round-trips identically through postcard (PartialEq checks derived fields too).
+  let compiled_wide = compile(r#"<Wide k09="v-k09" k01="v-k01" k10="v-k10" k02="v-k02" k08="v-k08" k03="v-k03" k07="v-k07" k04="v-k04" k06="v-k06" k05="v-k05" />"#);
+  let decoded_wide = CompiledTemplate::from_postcard(&compiled_wide.to_postcard().unwrap()).unwrap();
+  assert_eq!(compiled_wide, decoded_wide);
+  assert_eq!(render_to_string(&decoded_wide, &HashMap::new(), &wide_ctx).unwrap(), "v-k01,v-k05,v-k10,v-k09,");
+
+  // 5. Clean-HTML scope parity across Cond, Loop, SlotOutlet, and ComponentCall (compiled == deserialized).
+  let scope_cases = [
+    "<div>{#if ok}<span>yes</span>{:else}<span>no</span>{/if}</div>", "<div>{#each items as item}<li>{item}</li>{:else}<p>empty</p>{/each}</div>",
+    "<section><slot><span>fallback</span></slot></section>", "<Box><span slot=\"head\">title</span><p>body</p></Box>", "<div data-x=\"{#if ok}a{:else}b{/if}\">ok</div>",
+    "<div {#if ok}data-a=\"1\"{/if}>ok</div>",
+  ];
+  for src in scope_cases {
+    let compiled = compile(src);
+    let decoded = CompiledTemplate::from_postcard(&compiled.to_postcard().unwrap()).unwrap();
+    assert_eq!(compiled, decoded, "round-trip mismatch for scope case: {src}");
+  }
 }

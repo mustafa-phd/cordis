@@ -205,24 +205,26 @@ impl<'a> Eval<'_, 'a> {
       }
     }
   }
+  #[inline(always)]
+  fn exec_component_inline_props<const N: usize>(
+    &mut self, frame: EvalFrame<'_>, props: &[((u32, u32), FastPropArg)], target: ChildTarget<'_>, prop_map: Option<&[u8]>, slot_scope: Option<&SlotScope<'_>>, out: &mut SegBuf,
+  ) -> Result<(), TemplateError> {
+    let mut vals = [const { Cow::Borrowed(&NULL_VALUE) }; N];
+    for (dst, (_, v)) in vals.iter_mut().zip(props) {
+      *dst = self.resolve_fast_prop_arg(frame.prog, v, frame.env, frame.env.slots)?;
+    }
+    self.eval_child(target, Props::Mapped(&MappedProps { program: frame.prog, entries: props, values: &vals[..props.len()], prop_map, sorted_order: None }), slot_scope, out)
+  }
   fn exec_component_multi_props(
     &mut self, frame: EvalFrame<'_>, comp: &ComponentExec, target: ChildTarget<'_>, prop_map: Option<&[u8]>, slot_scope: Option<&SlotScope<'_>>, out: &mut SegBuf,
   ) -> Result<(), TemplateError> {
     let (props, slot_slice) = (comp.props.as_slice(), frame.env.slots);
     if !comp.has_dup_props {
       if props.len() <= 4 {
-        let mut vals = [const { Cow::Borrowed(&NULL_VALUE) }; 4];
-        for (dst, (_, v)) in vals.iter_mut().zip(props) {
-          *dst = self.resolve_fast_prop_arg(frame.prog, v, frame.env, slot_slice)?;
-        }
-        return self.eval_child(target, Props::Mapped(&MappedProps { program: frame.prog, entries: props, values: &vals[..props.len()], prop_map, sorted_order: None }), slot_scope, out);
+        return self.exec_component_inline_props::<4>(frame, props, target, prop_map, slot_scope, out);
       }
       if props.len() <= 8 {
-        let mut vals = [const { Cow::Borrowed(&NULL_VALUE) }; 8];
-        for (dst, (_, v)) in vals.iter_mut().zip(props) {
-          *dst = self.resolve_fast_prop_arg(frame.prog, v, frame.env, slot_slice)?;
-        }
-        return self.eval_child(target, Props::Mapped(&MappedProps { program: frame.prog, entries: props, values: &vals[..props.len()], prop_map, sorted_order: None }), slot_scope, out);
+        return self.exec_component_inline_props::<8>(frame, props, target, prop_map, slot_scope, out);
       }
       self.budget.charge_alloc(props.len().saturating_mul(size_of::<Cow<'_, TemplateValue>>()), SourceSpan::default())?;
       let vals = props.iter().map(|(_, v)| self.resolve_fast_prop_arg(frame.prog, v, frame.env, slot_slice)).collect::<Result<Vec<_>, _>>()?;

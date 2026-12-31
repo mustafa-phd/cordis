@@ -1,13 +1,11 @@
 use super::{
   BinOp, BlockBatch, ComponentExec, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, ExprId, ExprInstr, ExprNode, ExprProg, FastPropArg, Frontmatter, GuardedTarget, InlineSummary, IrOp, LoopExec,
-  MAX_EXEC_BUILD_DEPTH, MAX_EXPR_INSTRS, MAX_EXPR_NODES, MAX_EXPR_STACK, OpRange, PropArg, SimpleRef, StrSpan, TernaryFieldExec, WriteCtx, check_max, checked_u32, depth_err, push_table,
-  validate::{check_guarded_attr_clean, check_ternary_pre_clean},
+  MAX_EXEC_BUILD_DEPTH, MAX_EXPR_INSTRS, MAX_EXPR_NODES, MAX_EXPR_STACK, OpRange, PropArg, SimpleRef, StrSpan, TernaryFieldExec, WriteCtx, check_max, checked_u32, compute_component_prop_meta,
+  depth_err, push_table,
+  validate::{check_guarded_attr_clean, check_ternary_pre_clean, with_clean_branch, with_clean_branch_scope, with_clean_isolated_block, with_clean_root_scope},
 };
 use crate::error::{SourceSpan, TemplateError};
-use cordis_ssr::{
-  __internal::{CleanHtmlScanState, CleanHtmlValidator},
-  TemplateChunkFlags, TemplateValue,
-};
+use cordis_ssr::{__internal::CleanHtmlValidator, TemplateChunkFlags, TemplateValue};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
@@ -389,66 +387,60 @@ impl ExecProgram {
         }
         IrOp::Conditional { branches, else_ops } => {
           batch.straight_line = false;
-          let (default_span, saved) = (branches.first().map_or(Ok(0), |&(_, sp, _)| self.push_span(sp))?, meta.validator.snapshot());
-          let b_exec = branches
-            .iter()
-            .map(|&(c, sp, ref b)| {
-              let (cprog, csp) = (self.compile_expr(exprs, c, prop_idx, meta)?, self.push_span(sp)?);
-              meta.validator.restore(saved);
-              let brange = self.emit_block(exprs, b, depth + 1, prop_idx, meta, track_html)?.0;
-              if track_html && meta.validator.snapshot() != saved {
-                meta.validator.mark_dirty();
-              }
-              Ok((cprog, csp, brange))
-            })
-            .collect::<Result<Vec<_>, TemplateError>>()?;
-          meta.validator.restore(saved);
-          let else_range = self.emit_block(exprs, else_ops, depth + 1, prop_idx, meta, track_html)?.0;
-          if track_html && meta.validator.snapshot() != saved {
-            meta.validator.mark_dirty();
-          }
-          meta.validator.restore(saved);
+          let default_span = branches.first().map_or(Ok(0), |&(_, sp, _)| self.push_span(sp))?;
+          let mut ctx = (&mut *self, &mut *meta);
+          let (b_exec, else_range) = with_clean_branch_scope(
+            &mut ctx,
+            |c| &mut c.1.validator,
+            |c, saved| {
+              let b_exec = branches
+                .iter()
+                .map(|&(cond, sp, ref b)| {
+                  let (cprog, csp) = (c.0.compile_expr(exprs, cond, prop_idx, c.1)?, c.0.push_span(sp)?);
+                  let brange = with_clean_branch(c, |x| &mut x.1.validator, saved, track_html, |x| x.0.emit_block(exprs, b, depth + 1, prop_idx, x.1, track_html))?.0;
+                  Ok((cprog, csp, brange))
+                })
+                .collect::<Result<Vec<_>, TemplateError>>()?;
+              let else_range = with_clean_branch(c, |x| &mut x.1.validator, saved, track_html, |x| x.0.emit_block(exprs, else_ops, depth + 1, prop_idx, x.1, track_html))?.0;
+              Ok((b_exec, else_range))
+            },
+          )?;
           ExecOp::Cond(push_table(&mut self.conds, (b_exec, else_range, default_span), "conditional op")?)
         }
         IrOp::Loop { iterable, item_slot, index_slot, span, body, else_ops } => {
           (batch.straight_line, self.max_slots) = (false, self.max_slots.max(item_slot.saturating_add(1)).max(index_slot.map_or(0, |s| s.saturating_add(1))));
-          let (iterable_prog, sp, saved) = (self.compile_expr(exprs, *iterable, prop_idx, meta)?, self.push_span(*span)?, meta.validator.snapshot());
-          let (body, est_body_bytes, batch) = self.emit_block(exprs, body, depth + 1, prop_idx, meta, track_html)?;
-          if track_html && meta.validator.snapshot() != saved {
-            meta.validator.mark_dirty();
-          }
-          meta.validator.restore(saved);
-          let else_range = self.emit_block(exprs, else_ops, depth + 1, prop_idx, meta, track_html)?.0;
-          if track_html && meta.validator.snapshot() != saved {
-            meta.validator.mark_dirty();
-          }
-          meta.validator.restore(saved);
+          let (iterable_prog, sp) = (self.compile_expr(exprs, *iterable, prop_idx, meta)?, self.push_span(*span)?);
+          let mut ctx = (&mut *self, &mut *meta);
+          let ((body, est_body_bytes, batch), else_range) = with_clean_branch_scope(
+            &mut ctx,
+            |c| &mut c.1.validator,
+            |c, saved| {
+              let body_res = with_clean_branch(c, |x| &mut x.1.validator, saved, track_html, |x| x.0.emit_block(exprs, body, depth + 1, prop_idx, x.1, track_html))?;
+              let else_range = with_clean_branch(c, |x| &mut x.1.validator, saved, track_html, |x| x.0.emit_block(exprs, else_ops, depth + 1, prop_idx, x.1, track_html))?.0;
+              Ok((body_res, else_range))
+            },
+          )?;
           ExecOp::Loop(push_table(&mut self.loops, LoopExec { iterable_prog, item_slot: *item_slot, index_slot: *index_slot, span: sp, body, else_range, est_body_bytes, batch }, "loop op")?)
         }
         IrOp::SlotOutlet { name, fallback } => {
           batch.straight_line = false;
-          let (name, saved) = (name.as_deref().map(|n| self.push_pool(n)).transpose()?, meta.validator.snapshot());
-          if track_html && !meta.validator.is_root_data() {
-            meta.validator.mark_dirty();
-          }
-          meta.validator.restore(CleanHtmlScanState::default());
-          let fallback = self.emit_block(exprs, fallback, depth + 1, prop_idx, meta, track_html)?.0;
-          if track_html && !meta.validator.is_root_data() {
-            meta.validator.mark_dirty();
-          }
-          meta.validator.restore(saved);
+          let name = name.as_deref().map(|n| self.push_pool(n)).transpose()?;
+          let mut ctx = (&mut *self, &mut *meta);
+          let fallback = with_clean_root_scope(
+            &mut ctx,
+            |c| &mut c.1.validator,
+            track_html,
+            |c| with_clean_isolated_block(c, |x| &mut x.1.validator, track_html, |x| x.0.emit_block(exprs, fallback, depth + 1, prop_idx, x.1, track_html)),
+          )?
+          .0;
           ExecOp::SlotOutlet(push_table(&mut self.slots, (name, fallback), "slot outlet")?)
         }
         IrOp::ComponentCall { name, props, slots } => {
           batch.straight_line = false;
-          let (name, mut has_dup_props, mut has_props_key, mut slot_est) = (self.push_pool(name)?, false, false, 0u32);
-          let mut seen_props: Option<HashSet<&str>> = (props.len() > 8).then(|| HashSet::with_capacity(props.len()));
+          let (name, mut slot_est) = (self.push_pool(name)?, 0u32);
           let fast_props = props
             .iter()
-            .enumerate()
-            .map(|(i, (k, arg))| {
-              has_props_key |= k == "props";
-              has_dup_props |= seen_props.as_mut().map_or_else(|| props[..i].iter().any(|(prev, _)| prev == k), |set| !set.insert(k.as_str()));
+            .map(|(k, arg)| {
               let farg = match arg {
                 PropArg::Static(v) => {
                   if let TemplateValue::String(st) = v {
@@ -468,27 +460,23 @@ impl ExecProgram {
             })
             .collect::<Result<Vec<_>, TemplateError>>()?;
           meta.op_count = meta.op_count.saturating_add(fast_props.len());
-          let prop_order = (!has_dup_props && fast_props.len() > 8).then(|| {
-            let mut order: Vec<u32> = (0..fast_props.len() as u32).collect();
-            order.sort_unstable_by(|&a, &b| self.pool_str(fast_props[a as usize].0).cmp(self.pool_str(fast_props[b as usize].0)));
-            order.into_boxed_slice()
-          });
-          let saved = meta.validator.snapshot();
-          if track_html && !meta.validator.is_root_data() {
-            meta.validator.mark_dirty();
-          }
-          let slot_ranges = slots
-            .iter()
-            .map(|(sname, sops)| {
-              meta.validator.restore(CleanHtmlScanState::default());
-              let (sspan, (range, s_est, s_batch)) = (self.push_pool(sname)?, self.emit_block(exprs, sops, depth + 1, prop_idx, meta, track_html)?);
-              if track_html && !meta.validator.is_root_data() {
-                meta.validator.mark_dirty();
-              }
-              (slot_est = slot_est.saturating_add(s_est), Ok((sspan, range, s_batch))).1
-            })
-            .collect::<Result<Vec<_>, TemplateError>>()?;
-          meta.validator.restore(saved);
+          let (has_dup_props, has_props_key, prop_order) = compute_component_prop_meta(&self.pool, &fast_props);
+          let mut ctx = (&mut *self, &mut *meta);
+          let slot_ranges = with_clean_root_scope(
+            &mut ctx,
+            |c| &mut c.1.validator,
+            track_html,
+            |c| {
+              slots
+                .iter()
+                .map(|(sname, sops)| {
+                  let sspan = c.0.push_pool(sname)?;
+                  let (range, s_est, s_batch) = with_clean_isolated_block(c, |x| &mut x.1.validator, track_html, |x| x.0.emit_block(exprs, sops, depth + 1, prop_idx, x.1, track_html))?;
+                  (slot_est = slot_est.saturating_add(s_est), Ok((sspan, range, s_batch))).1
+                })
+                .collect::<Result<Vec<_>, TemplateError>>()
+            },
+          )?;
           est_bytes = est_bytes.saturating_add(slot_est.saturating_add(64));
           ExecOp::ComponentCall(push_table(&mut self.components, ComponentExec { name, props: fast_props, prop_order, slots: slot_ranges, has_dup_props, has_props_key }, "component call")?)
         }
