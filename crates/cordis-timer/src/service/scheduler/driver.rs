@@ -85,7 +85,7 @@ fn drain_manual_triggers(
         if d.is_some() && inner.get_by_id(job_id).is_some_and(|(_, j)| j.pending_triggers > 0) {
           requeue_triggers.push(job_id);
         }
-        push_item(d.map(|rd| DispatchItem::Repeat(Box::new(rd))), nr, ev);
+        push_item(d.map(DispatchItem::Repeat), nr, ev);
       }
       _ => {}
     }
@@ -113,7 +113,7 @@ fn collect_due_heap_batch(shard: &Shard, inner: &mut ShardInner, now: Instant, n
       push_item(d.map(DispatchItem::After), usize::from(nr), ev);
     } else if !is_after {
       let (d, nr, ev) = prepare_repeat_dispatch_slot(inner, shard, slot, now, now_ms, false, Some(top_deadline));
-      push_item(d.map(|rd| DispatchItem::Repeat(Box::new(rd))), nr, ev);
+      push_item(d.map(DispatchItem::Repeat), nr, ev);
     }
   }
 }
@@ -143,7 +143,7 @@ fn collect_dispatch_batch(
     false
   };
   if newly_running_batch > 0 {
-    sched.sync.running_count.fetch_add(newly_running_batch, Ordering::AcqRel);
+    shard.sync.running_count.fetch_add(newly_running_batch, Ordering::AcqRel);
   }
   inner.notify_pending = false;
   BatchCycle { next_deadline, sleep_anchor: now, has_wall_clock: inner.wall_clock_count > 0, park_standby }
@@ -232,7 +232,7 @@ struct PendingCancelCleanupGuard {
 impl Drop for PendingCancelCleanupGuard {
   fn drop(&mut self) {
     self.evicted.then(|| self.state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel));
-    self.sched.dec_running();
+    self.sched.dec_running(self.sched.shard_for_id(self.state.id));
     self.sched.sync.active_drivers.fetch_sub(1, Ordering::AcqRel);
     self.sched.schedule_reclaim_if_idle();
   }
@@ -292,13 +292,13 @@ fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pending: P
   } else {
     drop(fut);
     evicted.then(|| state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel));
-    sched.dec_running();
+    sched.dec_running(shard);
   }
 }
 
 #[inline]
-async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Box<RepeatDispatch>, started_at: &mut Option<Instant>) {
-  let RepeatDispatch { state, ctx, label, run_number, mut fire_times, is_manual_trigger, mode } = *rd;
+async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: RepeatDispatch, started_at: &mut Option<Instant>) {
+  let RepeatDispatch { state, ctx, label, run_number, mut fire_times, is_manual_trigger, mode } = rd;
   let (mut task_fn, kind) = match mode {
     RepeatDispatchMode::CancelOtherChained { prev, handle, resched_gen, was_cron_backoff } => {
       spawn_cancel_other_task(
@@ -395,7 +395,7 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Box<Re
   };
   drop(dt);
   drop_one_evicted(sched, ev);
-  dec.then(|| sched.dec_running());
+  dec.then(|| sched.dec_running(shard));
 }
 
 fn try_teardown_idle_driver(sched: &Arc<Scheduler>, shard: &Shard, guard: &mut DriverDropGuard, pending_ids: &mut Vec<u64>, evicted_batch: &mut Vec<EvictedJob>) -> bool {

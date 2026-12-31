@@ -46,7 +46,7 @@ pub(in crate::service::scheduler) enum RepeatDispatchMode {
 }
 pub(in crate::service::scheduler) enum DispatchItem {
   After(OneshotDispatch),
-  Repeat(Box<RepeatDispatch>),
+  Repeat(RepeatDispatch),
 }
 #[derive(Clone, Copy)]
 pub(in crate::service) struct RepeatFireTimes {
@@ -227,7 +227,7 @@ pub(in crate::service::scheduler) fn finish_repeat_locked(
   sched: &Scheduler, shard: &Shard, inner: &mut ShardInner, state: &JobState, task_fn: Option<RepeatTaskFn>, ctx: &FinishRepeatCtx,
 ) -> (Option<u64>, bool, Option<EvictedJob>, Option<RepeatTaskFn>) {
   let dropped_task = task_fn.and_then(|tf| return_repeat_task_locked(inner, state.id, tf));
-  ctx.mode.is_ok().then(|| sched.clear_running(state));
+  ctx.mode.is_ok().then(|| sched.clear_running(state, shard));
   let Some((slot, job)) = inner.get_mut_by_id(state.id) else {
     ctx.mode.is_err().then(|| state.flags.fetch_and(!FLAG_RUNNING, Ordering::AcqRel));
     return (None, false, None, dropped_task);
@@ -310,9 +310,9 @@ impl Drop for RepeatRunGuard {
   fn drop(&mut self) {
     match &mut self.kind {
       RepeatGuardKind::Serial if !self.completed => {
-        let _ = self.sched.clear_running(&self.state);
+        let shard = self.sched.shard_for_id(self.state.id);
+        let _ = self.sched.clear_running(&self.state, shard);
         if !self.state.has_flag(FLAG_EVICTED) {
-          let shard = self.sched.shard_for_id(self.state.id);
           let _ = self.state.mark_terminal(FLAG_CANCELLED | FLAG_FINISHED, Some(shard));
           shard.remove_job_fast(self.state.id, false);
         }
@@ -333,7 +333,7 @@ impl Drop for RepeatRunGuard {
           });
         }
         h.signal_finished();
-        self.sched.dec_running();
+        self.sched.dec_running(self.sched.shard_for_id(self.state.id));
       }
       RepeatGuardKind::AllowAll => {
         if let Some(counter) = self.state.allow_all_active() {
@@ -346,7 +346,7 @@ impl Drop for RepeatRunGuard {
             });
           }
         }
-        self.sched.dec_running();
+        self.sched.dec_running(self.sched.shard_for_id(self.state.id));
       }
       _ => {}
     }

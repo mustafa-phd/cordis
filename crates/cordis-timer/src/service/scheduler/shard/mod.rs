@@ -151,6 +151,7 @@ pub(in crate::service) struct ShardSync {
   pub(super) scheduler: OnceLock<Weak<Scheduler>>,
   pub(in crate::service) active_count: AtomicUsize,
   pub(in crate::service) live_count: AtomicUsize,
+  pub(in crate::service) running_count: AtomicUsize,
   pub(in crate::service) group_count: AtomicUsize,
   pub(super) draining: AtomicBool,
   pub(super) driver_active: AtomicBool,

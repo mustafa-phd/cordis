@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use crate::common::make_child_context;
 use cordis_core::Context;
-use cordis_timer::{CronSchedule, DrainOutcome, JobOptions, ScheduleError, TimerHandle, TimerSchedule, TimerService};
-use tokio::sync::{Barrier, Notify};
+use cordis_timer::{CronSchedule, DrainOutcome, JobOptions, OverlapPolicy, ScheduleError, TimerHandle, TimerSchedule, TimerService};
+use tokio::sync::{Barrier, Notify, watch};
 
 async fn make_children(root: &Context, n: usize) -> Vec<Context> {
   let mut out = Vec::with_capacity(n);
@@ -339,5 +339,212 @@ async fn multi_shard_jobs_in_and_single_sub_cross_shard_fiber_disposal() {
   assert_eq!(timer.active_count(), 12 * 10);
   dispose_all(ctxs).await;
   assert!(timer.jobs().is_empty());
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_shard_wait_idle_wakes_when_concurrent_jobs_complete() {
+  let (root, timer) = (Context::new(), TimerService);
+  let ctxs = make_children(&root, 4).await;
+  for _ in 0..16 {
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let (started, completed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let all_started = Arc::new(Notify::new());
+    let total_jobs = 8usize;
+    let spawn_barrier = Arc::new(Barrier::new(4));
+    let joins: Vec<_> = ctxs
+      .iter()
+      .map(|ctx| {
+        let (ctx, b, rx, s, c, ns) = (ctx.clone(), Arc::clone(&spawn_barrier), gate_rx.clone(), Arc::clone(&started), Arc::clone(&completed), Arc::clone(&all_started));
+        tokio::spawn(async move {
+          b.wait().await;
+          let (mut rx1, s1, c1, ns1) = (rx.clone(), Arc::clone(&s), Arc::clone(&c), Arc::clone(&ns));
+          let _h1 = timer.after_in(&ctx, Duration::ZERO, async move {
+            if s1.fetch_add(1, Ordering::AcqRel) + 1 == total_jobs {
+              ns1.notify_one();
+            }
+            let _ = rx1.wait_for(|&open| open).await;
+            c1.fetch_add(1, Ordering::AcqRel);
+          });
+          let (rx2, s2, c2, ns2) = (rx, s, c, ns);
+          let _h2 = timer
+            .schedule_in(&ctx, TimerSchedule::Every(Duration::from_millis(1)), JobOptions::new().with_max_runs(1), move || {
+              let (mut rx, s, c, ns) = (rx2.clone(), Arc::clone(&s2), Arc::clone(&c2), Arc::clone(&ns2));
+              async move {
+                if s.fetch_add(1, Ordering::AcqRel) + 1 == total_jobs {
+                  ns.notify_one();
+                }
+                let _ = rx.wait_for(|&open| open).await;
+                c.fetch_add(1, Ordering::AcqRel);
+              }
+            })
+            .unwrap();
+          let _ = _h2.trigger();
+        })
+      })
+      .collect();
+    for j in joins {
+      j.await.unwrap();
+    }
+    while started.load(Ordering::Acquire) < total_jobs {
+      let n = all_started.notified();
+      if started.load(Ordering::Acquire) >= total_jobs {
+        break;
+      }
+      n.await;
+    }
+    let w1 = tokio::spawn(async move { timer.wait_idle(Some(Duration::from_secs(5))).await });
+    let w2 = tokio::spawn(async move { timer.wait_idle(Some(Duration::from_secs(5))).await });
+    let _ = gate_tx.send(true);
+    assert!(w1.await.unwrap(), "first wait_idle must wake once all shards reach zero");
+    assert!(w2.await.unwrap(), "second wait_idle must wake once all shards reach zero");
+    assert_eq!(completed.load(Ordering::Acquire), total_jobs);
+    assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
+  }
+  dispose_all(ctxs).await;
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_idle_timeout_and_cancellation_cleanup_waiters() {
+  let (root, timer) = (Context::new(), TimerService);
+  let ctxs = make_children(&root, 4).await;
+  let (gate_tx, gate_rx) = watch::channel(false);
+  let started = Arc::new(AtomicUsize::new(0));
+  let all_started = Arc::new(Notify::new());
+  let total_jobs = ctxs.len();
+  let spawn_barrier = Arc::new(Barrier::new(total_jobs));
+  let joins: Vec<_> = ctxs
+    .iter()
+    .map(|ctx| {
+      let (ctx, b, mut rx, s, ns) = (ctx.clone(), Arc::clone(&spawn_barrier), gate_rx.clone(), Arc::clone(&started), Arc::clone(&all_started));
+      tokio::spawn(async move {
+        b.wait().await;
+        let _h = timer.after_in(&ctx, Duration::ZERO, async move {
+          if s.fetch_add(1, Ordering::AcqRel) + 1 == total_jobs {
+            ns.notify_one();
+          }
+          let _ = rx.wait_for(|&open| open).await;
+        });
+      })
+    })
+    .collect();
+  for j in joins {
+    j.await.unwrap();
+  }
+  while started.load(Ordering::Acquire) < total_jobs {
+    let n = all_started.notified();
+    if started.load(Ordering::Acquire) >= total_jobs {
+      break;
+    }
+    n.await;
+  }
+  for _ in 0..8 {
+    assert!(!timer.wait_idle(Some(Duration::from_millis(2))).await, "wait_idle must time out while multi-shard jobs are running");
+  }
+  for _ in 0..8 {
+    let mut fut = std::pin::pin!(timer.wait_idle(None));
+    let polled_once = std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_pending())).await;
+    assert!(polled_once, "wait_idle must be pending while jobs are running");
+  }
+  let waiter = tokio::spawn(async move { timer.wait_idle(Some(Duration::from_secs(5))).await });
+  let _ = gate_tx.send(true);
+  assert!(waiter.await.unwrap(), "wait_idle must still wake cleanly after timed-out and dropped waiters");
+  assert!(timer.wait_idle(None).await);
+  dispose_all(ctxs).await;
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_shard_drain_remaining_counts_overlapping_oneshot_and_repeat() {
+  let (root, timer) = (Context::new(), TimerService);
+  let ctxs = make_children(&root, 4).await;
+  let (gate_tx, gate_rx) = watch::channel(false);
+  let (started, completed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let all_started = Arc::new(Notify::new());
+  // 4 oneshots + 2 serial repeats + 2 concurrent AllowAll runs + 1 CancelOther run = 9 in-flight runs.
+  let expected_running = 9usize;
+  let spawn_barrier = Arc::new(Barrier::new(4));
+  let joins: Vec<_> = ctxs
+    .iter()
+    .enumerate()
+    .map(|(idx, ctx)| {
+      let (ctx, b, rx, s, c, ns) = (ctx.clone(), Arc::clone(&spawn_barrier), gate_rx.clone(), Arc::clone(&started), Arc::clone(&completed), Arc::clone(&all_started));
+      tokio::spawn(async move {
+        b.wait().await;
+        let (mut rx_o, s_o, c_o, ns_o) = (rx.clone(), Arc::clone(&s), Arc::clone(&c), Arc::clone(&ns));
+        let _oneshot = timer.after_in(&ctx, Duration::ZERO, async move {
+          if s_o.fetch_add(1, Ordering::AcqRel) + 1 == expected_running {
+            ns_o.notify_one();
+          }
+          let _ = rx_o.wait_for(|&open| open).await;
+          c_o.fetch_add(1, Ordering::AcqRel);
+        });
+        match idx {
+          0 | 1 => {
+            let h = timer
+              .schedule_in(&ctx, TimerSchedule::Every(Duration::from_secs(60)), JobOptions::new().with_overlap(OverlapPolicy::Skip), move || {
+                let (mut rx, s, c, ns) = (rx.clone(), Arc::clone(&s), Arc::clone(&c), Arc::clone(&ns));
+                async move {
+                  if s.fetch_add(1, Ordering::AcqRel) + 1 == expected_running {
+                    ns.notify_one();
+                  }
+                  let _ = rx.wait_for(|&open| open).await;
+                  c.fetch_add(1, Ordering::AcqRel);
+                }
+              })
+              .unwrap();
+            assert!(h.trigger());
+          }
+          2 => {
+            let h = timer
+              .schedule_in(&ctx, TimerSchedule::Every(Duration::from_secs(60)), JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(4), move || {
+                let (mut rx, s, c, ns) = (rx.clone(), Arc::clone(&s), Arc::clone(&c), Arc::clone(&ns));
+                async move {
+                  if s.fetch_add(1, Ordering::AcqRel) + 1 == expected_running {
+                    ns.notify_one();
+                  }
+                  let _ = rx.wait_for(|&open| open).await;
+                  c.fetch_add(1, Ordering::AcqRel);
+                }
+              })
+              .unwrap();
+            assert!(h.trigger());
+            assert!(h.trigger());
+          }
+          _ => {
+            let h = timer
+              .schedule_in(&ctx, TimerSchedule::Every(Duration::from_secs(60)), JobOptions::new().with_overlap(OverlapPolicy::CancelOther), move || {
+                let (mut rx, s, c, ns) = (rx.clone(), Arc::clone(&s), Arc::clone(&c), Arc::clone(&ns));
+                async move {
+                  if s.fetch_add(1, Ordering::AcqRel) + 1 == expected_running {
+                    ns.notify_one();
+                  }
+                  let _ = rx.wait_for(|&open| open).await;
+                  c.fetch_add(1, Ordering::AcqRel);
+                }
+              })
+              .unwrap();
+            assert!(h.trigger());
+          }
+        }
+      })
+    })
+    .collect();
+  for j in joins {
+    j.await.unwrap();
+  }
+  while started.load(Ordering::Acquire) < expected_running {
+    let n = all_started.notified();
+    if started.load(Ordering::Acquire) >= expected_running {
+      break;
+    }
+    n.await;
+  }
+  assert_eq!(timer.drain(Some(Duration::from_millis(10))).await, DrainOutcome::TimedOut { remaining: expected_running });
+  let _ = gate_tx.send(true);
+  assert_eq!(timer.drain(Some(Duration::from_secs(5))).await, DrainOutcome::Idle);
+  assert_eq!(completed.load(Ordering::Acquire), expected_running);
+  dispose_all(ctxs).await;
   root.fiber().dispose().await.unwrap();
 }
