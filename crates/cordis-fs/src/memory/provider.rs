@@ -258,6 +258,34 @@ impl FsProvider for MemoryFs {
       Ok((Box::new(h) as Box<dyn FileHandle>, pending))
     })
   }
+  fn open_temp_file(&self, dir: Url, mode: Option<u32>, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
+    ready_fut((|| {
+      self.read_lookup(dir.clone(), true, false, false, Some(|| ()), |_, _, entry, _, u| ensure(entry.is_dir(), || err(FsErrorCode::NotADirectory, u)))?;
+      let now = now_millis();
+      let node = Arc::new(RwLock::new(FileNode {
+        data: Arc::new(Vec::new()),
+        tracked_bytes: 0,
+        quota: Arc::clone(&self.inner.quota),
+        version: self.inner.next_ver(),
+        meta: Meta::new(now, mode.unwrap_or(0o600) & 0o7777),
+        lock: Mutex::new(InodeLock::default()),
+      }));
+      let h = MemoryFileHandle {
+        handle_id: NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
+        fs: Arc::clone(&self.inner),
+        node,
+        root: fast_root(&dir).into_owned(),
+        key: String::new(),
+        url: dir,
+        can_read: true,
+        can_write: true,
+        append: false,
+        closed: AtomicBool::new(false),
+        held_lock: AtomicU8::new(LOCK_NONE),
+      };
+      Ok(Box::new(h) as Box<dyn FileHandle>)
+    })())
+  }
   fn remove(&self, url: Url, recursive: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     ready_fut(self.remove_sync_inner(url, recursive))
   }

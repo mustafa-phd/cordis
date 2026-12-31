@@ -520,3 +520,70 @@ pub(in crate::local) fn open_for_write(path: &Path, root: Option<&Path>, cache: 
   }
   Ok((sf, created, orig_len))
 }
+
+#[cfg(unix)]
+fn open_anon_temp_in_dir(dir: &CapDir, mode: u32) -> io::Result<std::fs::File> {
+  use rustix::fs::{Mode, openat};
+  use std::os::fd::AsFd as _;
+  let raw_mode = Mode::from_raw_mode((mode & 0o7777) as _);
+  #[cfg(any(target_os = "linux", target_os = "android"))]
+  match openat(dir.as_fd(), ".", OFlags::TMPFILE | OFlags::RDWR | OFlags::EXCL | OFlags::CLOEXEC, raw_mode) {
+    Ok(fd) => return Ok(std::fs::File::from(fd)),
+    Err(Errno::OPNOTSUPP | Errno::INVAL | Errno::ISDIR | Errno::NOSYS) => {}
+    Err(e) => return Err(io::Error::from(e)),
+  }
+  let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+  for attempt in 0..crate::service::ATOMIC_TEMP_ATTEMPTS {
+    let name = crate::path::next_temp_name("");
+    match openat(dir.as_fd(), &name, flags, raw_mode) {
+      Ok(fd) => {
+        let file = std::fs::File::from(fd);
+        dir.remove_file(&name)?;
+        return Ok(file);
+      }
+      Err(Errno::EXIST) if attempt + 1 < crate::service::ATOMIC_TEMP_ATTEMPTS => continue,
+      Err(e) => return Err(io::Error::from(e)),
+    }
+  }
+  Err(io::Error::new(ErrorKind::AlreadyExists, "failed to allocate temporary file"))
+}
+
+#[cfg(windows)]
+fn open_anon_temp_in_dir(dir: &CapDir, _mode: u32) -> io::Result<std::fs::File> {
+  use cap_std::fs::{OpenOptions as CapOpenOptions, OpenOptionsExt as _};
+  const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+  let mut opts = CapOpenOptions::new();
+  opts.read(true).write(true).create_new(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+  for attempt in 0..crate::service::ATOMIC_TEMP_ATTEMPTS {
+    let name = crate::path::next_temp_name("");
+    match dir.open_with(&name, &opts) {
+      Ok(file) => return Ok(file.into_std()),
+      Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt + 1 < crate::service::ATOMIC_TEMP_ATTEMPTS => continue,
+      Err(e) => return Err(e),
+    }
+  }
+  Err(io::Error::new(ErrorKind::AlreadyExists, "failed to allocate temporary file"))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_anon_temp_in_dir(_dir: &CapDir, _mode: u32) -> io::Result<std::fs::File> {
+  Err(io::Error::new(ErrorKind::Unsupported, "anonymous temporary files are unsupported on this platform"))
+}
+
+pub(in crate::local) fn open_temp_file_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, mode: Option<u32>, url: Url, max_read_bytes: Option<u64>) -> FsResult<Box<dyn FileHandle>> {
+  let confined = root.is_some();
+  let dir_handle = if confined {
+    let mut target = Target::open(path, root, cache, &url, Op::Mut, false, false)?;
+    if target.is_root {
+      target.handle
+    } else {
+      let dir = target.run_io(true, true, &url, Op::Mut, false, |tg| if tg.is_root { open_dir_step(&tg.handle, OsStr::new("."), false) } else { tg.handle.open_dir(&tg.rel) })?;
+      CapHandle::Owned(dir)
+    }
+  } else {
+    CapHandle::Owned(open_ambient_dir(path).map_err(|e| io_err(e, &url, Op::Mut))?)
+  };
+  let file = open_anon_temp_in_dir(&dir_handle, mode.unwrap_or(0o600)).map_err(|e| err_for(confined, e, &url, Op::Mut))?;
+  let meta = file.metadata().map_err(|e| err_for(confined, e, &url, Op::Mut))?;
+  Ok(Box::new(LocalFileHandle::new(file, &meta, url, true, true, false, max_read_bytes)) as Box<dyn FileHandle>)
+}

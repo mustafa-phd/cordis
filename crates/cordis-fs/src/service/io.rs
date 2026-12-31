@@ -72,6 +72,19 @@ impl Fs {
     let url = self.create_temp_entry_in(parent, (&builder.prefix, &builder.suffix, builder.rand_bytes), "temp_file", false, builder.mode.unwrap_or(0o600)).await?;
     Ok(TempFile::from_created(self.clone(), url, builder.cleanup))
   }
+  async fn open_temp_file_inner(&self, dir: impl Into<PathInput>, mode: Option<u32>) -> FsResult<OpenedFile> {
+    let dir_url = self.resolve_dir(dir)?;
+    let req = FsPermissionSet::READ | FsPermissionSet::WRITE;
+    let (m, c, ctx) = self.prep_confined(&dir_url, req, |o| o.open_temp_file, "open_temp_file", true).await?;
+    let handle = m.provider.open_temp_file(c, mode.map(|m| m & 0o7777), &ctx).await.map_err(|e| self.redact_err(e, &dir_url, req, "open_temp_file"))?;
+    Ok(OpenedFile::new(dir_url, handle, true, true, false))
+  }
+  pub async fn open_temp_file(&self, dir: impl Into<PathInput>) -> FsResult<OpenedFile> {
+    self.open_temp_file_inner(dir, None).await
+  }
+  pub async fn open_temp_file_with_mode(&self, dir: impl Into<PathInput>, mode: u32) -> FsResult<OpenedFile> {
+    self.open_temp_file_inner(dir, Some(mode)).await
+  }
   pub(super) fn remove_best_effort_sync(&self, url: &Url, recursive: bool) {
     #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
     let runtime = tokio::runtime::Handle::try_current().ok();
