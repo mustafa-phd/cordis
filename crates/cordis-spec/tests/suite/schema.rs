@@ -4295,3 +4295,65 @@ fn zero_copy_resolve_cow_resolve_owned_and_precompiled_deps_and_tags() {
     }
   }
 }
+
+#[test]
+fn dependent_schema_strip_and_default_rebuilds_seen_bitmask() {
+  // 1. Subschema strips declared field "b" and inserts default "c" (same length: next_obj.len() == prev_len).
+  //    "b" must stop triggering its dependent_schema & dependent_required, while "c" must trigger its chained schema.
+  let same_len = SchemaType::object()
+    .optional_field("a", s_int())
+    .optional_field("b", s_int())
+    .optional_field("c", s_int())
+    .optional_field("d", s_int())
+    .optional_field("forbidden", s_int())
+    .dependent_required("b", ["forbidden"])
+    .dependent_schemas([
+      ("a", SchemaType::object().optional_field("a", s_int()).field_with_default("c", s_int(), cfg_val!(3)).strip().build()),
+      ("b", SchemaType::object().lenient().required_field("forbidden", s_int()).build()),
+      ("c", SchemaType::object().lenient().field_with_default("d", s_int(), cfg_val!(4)).build()),
+    ])
+    .build();
+  let in_same = cfg_val!({ "a" => 1, "b" => 2 });
+  let res_same = same_len.resolve(&in_same).unwrap();
+  assert_eq!(res_same, cfg_val!({ "a" => 1, "c" => 3, "d" => 4 }));
+  assert!(same_len.validate(&res_same).is_ok());
+  assert_compiled_parity(&same_len, &[in_same, res_same]);
+
+  // 2. Subschema strips one declared field "b" and inserts two defaults "c" and "d" (longer: next_obj.len() > prev_len).
+  //    "c" lands at index < prev_len and must still trigger its downstream dependent_schema and dependent_required.
+  let longer_ok = SchemaType::object()
+    .optional_field("a", s_int())
+    .optional_field("b", s_int())
+    .optional_field("c", s_int())
+    .optional_field("d", s_int())
+    .optional_field("e", s_int())
+    .optional_field("f", s_int())
+    .optional_field("forbidden", s_int())
+    .dependent_required("b", ["forbidden"])
+    .dependent_schemas([
+      ("a", SchemaType::object().optional_field("a", s_int()).field_with_default("c", s_int(), cfg_val!(3)).field_with_default("d", s_int(), cfg_val!(4)).strip().build()),
+      ("b", SchemaType::object().lenient().required_field("forbidden", s_int()).build()),
+      ("c", SchemaType::object().lenient().field_with_default("e", s_int(), cfg_val!(5)).build()),
+      ("d", SchemaType::object().lenient().field_with_default("f", s_int(), cfg_val!(6)).build()),
+    ])
+    .build();
+  let in_longer = cfg_val!({ "a" => 1, "b" => 2 });
+  let res_longer = longer_ok.resolve(&in_longer).unwrap();
+  assert_eq!(res_longer, cfg_val!({ "a" => 1, "c" => 3, "d" => 4, "e" => 5, "f" => 6 }));
+  assert!(longer_ok.validate(&res_longer).is_ok());
+  assert_compiled_parity(&longer_ok, &[in_longer, res_longer]);
+
+  // 3. Newly inserted default placed before prev_len triggers dependent_required error when requirement is missing.
+  let longer_dep_req = SchemaType::object()
+    .optional_field("a", s_int())
+    .optional_field("b", s_int())
+    .optional_field("c", s_int())
+    .optional_field("d", s_int())
+    .optional_field("must_exist", s_int())
+    .dependent_required("c", ["must_exist"])
+    .dependent_schema("a", SchemaType::object().optional_field("a", s_int()).field_with_default("c", s_int(), cfg_val!(3)).field_with_default("d", s_int(), cfg_val!(4)).strip().build())
+    .build();
+  let in_missing = cfg_val!({ "a" => 1, "b" => 2 });
+  assert_err_path_contains(longer_dep_req.resolve(&in_missing), "$", "missing required field \"must_exist\" (required by \"c\")");
+  assert_compiled_parity(&longer_dep_req, &[in_missing]);
+}
