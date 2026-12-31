@@ -1,12 +1,12 @@
-if (!window.$cordisData) {
-  ;(function () {
-    const dp = typeof Document === 'function' && Document.prototype,
-      csd = dp && Object.getOwnPropertyDescriptor(dp, 'currentScript'),
-      rm = function () {
-        const cs = csd && csd.get ? csd.get.call(document) : document.currentScript
-        if (cs) cs.remove()
-      },
-      d = Object.create(null),
+;(function () {
+  const dp = typeof Document === 'function' && Document.prototype,
+    csd = dp && Object.getOwnPropertyDescriptor(dp, 'currentScript'),
+    rm = function () {
+      const cs = csd && csd.get ? csd.get.call(document) : document.currentScript
+      if (cs) cs.remove()
+    }
+  if (!window.$cordisData) {
+    const d = Object.create(null),
       p = Object.create(null)
     function dec(b64) {
       const s = atob(b64),
@@ -36,8 +36,9 @@ if (!window.$cordisData) {
       }
       rm()
     }
-    window.$cordisDE = function (k, msg) {
+    window.$cordisDE = function (k, msg, dg) {
       const err = new Error(msg)
+      if (dg != null) err.digest = dg
       d[k] = { s: 2, e: err }
       const e = p[k]
       if (e) {
@@ -59,5 +60,6 @@ if (!window.$cordisData) {
       p[k] = { p: pr, r, j }
       return pr
     }
-  })()
-}
+  }
+  rm()
+})()

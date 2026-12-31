@@ -55,7 +55,7 @@ pub(super) enum Seg {
   HeadTag(&'static str, Vec<Html>),
   RootAttrs(bool, Attrs),
   Slot(u64),
-  DeferredData(Cow<'static, str>, Result<DeferredPayload, String>),
+  DeferredData(Cow<'static, str>, Result<DeferredPayload, super::DeferredErrPayload>),
   CloseHeadTemplate(u64),
 }
 

@@ -948,7 +948,11 @@ async fn csp_nonce_html5_markers_byte_stream_and_64_wave_stress() {
   assert!(stream.next().await.is_none());
   let joined = chunks.concat();
   for idx in 0..64u64 {
-    assert!(if idx % 11 == 0 { joined.contains(FALLBACK) } else { joined.contains(&format!("<span>ok-{idx}</span>")) });
+    assert!(if idx % 11 == 0 {
+      joined.contains("data-cordis-error-digest=\"") && joined.contains("<p>This section is temporarily unavailable.</p></section>")
+    } else {
+      joined.contains(&format!("<span>ok-{idx}</span>"))
+    });
   }
 }
 
@@ -1096,9 +1100,14 @@ async fn error_boundaries_and_timeouts_across_modes() {
 
   // Fallback vs Strict in buffered, OutOfOrder, InOrder (including document-order error)
   let make_failing = || h("div").child(try_suspense("loading...", async { Err::<Html, _>("db timeout") })).child(suspense("ok...", async { h("span").text("OK") }));
-  assert!(collect_stream_str(make_failing(), Some(no_nonce_opts())).await.contains(FALLBACK));
-  assert_eq!(render_to_string(make_failing()).await, format!("<div>{FALLBACK}<span>OK</span></div>"));
-  assert_eq!(collect_stream_str(make_failing(), Some(in_order_opts(ErrorMode::Fallback))).await, format!("<div>{FALLBACK}<span>OK</span></div>"));
+  let has_digest_fallback = |html: &str| html.contains("<section role=\"alert\" data-cordis-error-digest=\"") && html.contains("\"><p>This section is temporarily unavailable.</p></section>");
+  assert!(has_digest_fallback(&collect_stream_str(make_failing(), Some(no_nonce_opts())).await));
+  assert!(has_digest_fallback(&render_to_string(make_failing()).await));
+  assert!(has_digest_fallback(&collect_stream_str(make_failing(), Some(in_order_opts(ErrorMode::Fallback))).await));
+  assert_eq!(
+    collect_stream_str(make_failing(), Some(in_order_opts(ErrorMode::Fallback).with_error_redaction(cordis_ssr::ErrorRedaction::Expose))).await,
+    format!("<div>{FALLBACK}<span>OK</span></div>")
+  );
   assert_eq!(render_to_string_with_options(make_failing(), &RenderOptions::new().with_error_mode(ErrorMode::Strict)).await, Err(SsrError::Deferred("db timeout".into())));
 
   let strict_doc = body_doc([try_suspense("w1", async { Err::<Html, _>("boom") }), suspense("w2", async { std::future::pending::<Html>().await })]);
@@ -1141,10 +1150,10 @@ async fn error_boundaries_and_timeouts_across_modes() {
   tokio::time::advance(Duration::from_millis(24)).await;
   assert!(!bto_handle.is_finished(), "boundary timeout must not fire before 25ms virtual time");
   tokio::time::advance(Duration::from_millis(1)).await;
-  assert!(bto_handle.await.unwrap().unwrap().contains(FALLBACK));
+  assert!(has_digest_fallback(&bto_handle.await.unwrap().unwrap()));
   assert!(matches!(render_to_string_with_options(make_stalled(), &bto.clone().with_error_mode(ErrorMode::Strict)).await, Err(SsrError::Timeout(_))));
   let rto_fb = collect_stream_str(make_stalled(), Some(opts(StreamingMode::OutOfOrder, ErrorMode::Fallback, Some(Duration::from_secs(10)), Some(Duration::from_millis(30))))).await;
-  assert!(rto_fb.contains(FALLBACK) && rto_fb.ends_with("</body></html>"));
+  assert!(has_digest_fallback(&rto_fb) && rto_fb.ends_with("</body></html>"));
 
   let mut ooo_to = render_stream_with_options(make_stalled(), bto.with_error_mode(ErrorMode::Strict));
   let _ = next_ok(&mut ooo_to).await;
@@ -1153,7 +1162,7 @@ async fn error_boundaries_and_timeouts_across_modes() {
 
   let make_seq = || body_doc([suspense("f1", async { fragment([h("p").text("b1"), suspense("f2", async { std::future::pending::<Html>().await })]) })]);
   let seq_fb = collect_stream_str(make_seq(), Some(opts(StreamingMode::InOrder, ErrorMode::Fallback, Some(Duration::from_secs(10)), Some(Duration::from_millis(15))))).await;
-  assert!(seq_fb.contains("<p>b1</p>") && seq_fb.contains(FALLBACK) && seq_fb.ends_with("</body></html>"));
+  assert!(seq_fb.contains("<p>b1</p>") && has_digest_fallback(&seq_fb) && seq_fb.ends_with("</body></html>"));
   let mut seq_s = render_stream_with_options(make_seq(), opts(StreamingMode::InOrder, ErrorMode::Strict, Some(Duration::from_secs(10)), Some(Duration::from_millis(15))));
   let (mut out, mut got_to) = (String::new(), false);
   while let Some(item) = seq_s.next().await {
@@ -1204,7 +1213,17 @@ async fn custom_error_fallbacks_and_strict_bypass_across_modes() {
   assert_eq!(io_seen.lock().unwrap().as_slice(), &["deferred: db <down>"]);
 
   let pb_buf = render_to_string_with_options(make_pb_page(), &opts(StreamingMode::OutOfOrder, ErrorMode::Fallback, Some(Duration::from_millis(25)), Some(Duration::from_secs(5)))).await.unwrap();
-  assert_eq!(pb_buf, format!("<div><p>local</template></p><em>local-to</em>{FALLBACK}<span>OK</span></div>"));
+  assert!(
+    pb_buf.starts_with("<div><p>local</template></p><em>local-to</em><section role=\"alert\" data-cordis-error-digest=\"")
+      && pb_buf.ends_with("\"><p>This section is temporarily unavailable.</p></section><span>OK</span></div>")
+  );
+  let pb_buf_expose = render_to_string_with_options(
+    make_pb_page(),
+    &opts(StreamingMode::OutOfOrder, ErrorMode::Fallback, Some(Duration::from_millis(25)), Some(Duration::from_secs(5))).with_error_redaction(cordis_ssr::ErrorRedaction::Expose),
+  )
+  .await
+  .unwrap();
+  assert_eq!(pb_buf_expose, format!("<div><p>local</template></p><em>local-to</em>{FALLBACK}<span>OK</span></div>"));
 
   // Strict aborts without invoking global error_fallback
   let calls = Arc::new(AtomicUsize::new(0));
@@ -4743,7 +4762,7 @@ async fn on_error_observer_fires_uniformly_in_fallback_and_strict_modes() {
       try_blocking_with_fallback(Some(h("em").text("blk-fb")), async { Err::<Html, SsrError>(SsrError::Deferred("err-blocking-fb".into())) }),
     ]);
     let html = drain_to_string(prepare_stream_with_options(page, opts).await.expect("prepare fallback").into_stream()).await;
-    assert_contains_all(&html, &[FALLBACK, "<span>custom-fb</span>", "<em>blk-fb</em>"]);
+    assert_contains_all(&html, &["<section role=\"alert\" data-cordis-error-digest=\"", "\"><p>This section is temporarily unavailable.</p></section>", "<span>custom-fb</span>", "<em>blk-fb</em>"]);
     {
       let errs = observed.lock().expect("obs lock");
       assert_eq!(errs.len(), 3, "expected 3 observed errors in {mode:?}: {errs:?}");
@@ -4766,7 +4785,11 @@ async fn on_error_observer_fires_uniformly_in_fallback_and_strict_modes() {
 
   let (fb_obs, fb_opts) = make_obs(StreamingMode::OutOfOrder, ErrorMode::Fallback);
   let out = render_to_string_with_options(body_doc([try_suspense("load", async { Err::<Html, SsrError>(SsrError::Deferred("buf-fb".into())) })]), &fb_opts).await.expect("buffered fallback ok");
-  assert!(out.contains(FALLBACK) && *fb_obs.lock().expect("obs lock") == vec![SsrError::Deferred("buf-fb".into())]);
+  assert!(
+    out.contains("<section role=\"alert\" data-cordis-error-digest=\"")
+      && out.contains("\"><p>This section is temporarily unavailable.</p></section>")
+      && *fb_obs.lock().expect("obs lock") == vec![SsrError::Deferred("buf-fb".into())]
+  );
 
   let (st_obs, st_opts) = make_obs(StreamingMode::OutOfOrder, ErrorMode::Strict);
   let err = render_to_string_with_options(body_doc([try_suspense("load", async { Err::<Html, SsrError>(SsrError::Deferred("buf-strict".into())) })]), &st_opts).await.expect_err("buffered strict err");
@@ -8175,8 +8198,8 @@ async fn wave43a_deferred_island_data_streaming_and_client_runtime() {
   assert!(rest.contains(&format!(r#"<script nonce="{nonce}">window.$cordisD("user\u003c/script\u003e","#)), "missing escaped json $cordisD:\n{rest}");
   assert!(rest.contains(r#"\u003c/script\u003e\u003c!--\u0026--\u003e"#), "XSS chars in JSON payload must be escaped:\n{rest}");
   assert!(rest.contains(r#"a\u2028b\u2029c"#), "LS/PS line separators must be escaped:\n{rest}");
-  assert!(rest.contains(&format!(r#"<script nonce="{nonce}">window.$cordisDE("failing_key",""#)), "missing escaped $cordisDE:\n{rest}");
-  assert!(rest.contains(r#"db down\u003c/script\u003e")</script>"#), "missing escaped error payload in $cordisDE:\n{rest}");
+  assert!(rest.contains(&format!(r#"<script nonce="{nonce}">window.$cordisDE("failing_key","An error occurred while rendering deferred data.",""#)), "missing redacted $cordisDE with digest:\n{rest}");
+  assert!(!rest.contains("db down"), "default Redact mode must not leak raw SsrError text:\n{rest}");
   assert!(rest.ends_with("</body></html>"), "closing tail must arrive at end of stream:\n{rest}");
 
   // 2. CSP nonce enforcement: PerRequest without nonce fails closed.
@@ -8246,8 +8269,13 @@ async fn wave43a_deferred_island_data_streaming_and_client_runtime() {
   const userVal = await preUserPromise;
   assert.deepEqual(plain(userVal), {{ name: 'Ada', tag: '</script><!--&-->', sep: 'a\u2028b\u2029c' }});
 
-  // Pre-arrival error promise rejects with the server error message.
-  await assert.rejects(preErrPromise, /db down<\/script>/);
+  // Pre-arrival error promise rejects with redacted message and 16-char lowercase hex digest.
+  await assert.rejects(preErrPromise, (e) => {{
+    assert.ok(e && e.name === 'Error');
+    assert.equal(e.message, 'An error occurred while rendering deferred data.');
+    assert.match(e.digest, /^[0-9a-f]{{16}}$/);
+    return true;
+  }});
 
   // Post-arrival binary promises resolve immediately with exact Uint8Array bytes.
   const pcBytes = await env.sandbox.window.$cordisData('pc_data');
@@ -8258,8 +8286,13 @@ async fn wave43a_deferred_island_data_streaming_and_client_runtime() {
   assert.ok(rawBytes instanceof env.sandbox.Uint8Array);
   assert.deepEqual(Array.from(rawBytes), [0, 1, 2, 254, 255]);
 
-  // Post-arrival error promise also rejects.
-  await assert.rejects(env.sandbox.window.$cordisData('failing_key'), /db down<\/script>/);
+  // Post-arrival error promise also rejects with the same redacted message and digest.
+  await assert.rejects(env.sandbox.window.$cordisData('failing_key'), (e) => {{
+    assert.ok(e && e.name === 'Error');
+    assert.equal(e.message, 'An error occurred while rendering deferred data.');
+    assert.match(e.digest, /^[0-9a-f]{{16}}$/);
+    return true;
+  }});
 
   // Standalone DEFER_RUNTIME_BODY DOM-clobbering resistance test:
   let protoCsRemoved = 0;
@@ -10240,7 +10273,8 @@ async fn unified_defer_and_island_runtime_single_source_of_truth_and_dedup() {
   assert_eq!(out_defer.matches("window.$cordisData =").count(), 1, "standalone defer must define $cordisData once");
   assert_eq!(out_defer.matches("window.$cordisD =").count(), 1, "standalone defer must define $cordisD once");
   assert_eq!(out_defer.matches("customElements.get('cordis-island')").count(), 0, "standalone defer must not emit island runtime");
-  assert_eq!(out_defer.matches("if(cs)cs.remove()").count(), 1, "standalone defer runtime must self-remove once");
+  assert_eq!(out_defer.matches("if (cs) cs.remove()").count(), 1, "standalone defer runtime must self-remove once via defer_runtime.js");
+  assert_eq!(out_defer.matches("if(cs)cs.remove()").count(), 0, "standalone defer runtime must not append duplicate SCRIPT_SELF_REMOVE");
 
   // 2. Island + defer in the same document emits a single combined runtime <script> with zero duplicate $cordisData.
   let combined = doc([h("title").text("Combined")], [make_island("App", Some(ClientDirective::Load)), defer_json("k2", async { serde_json::json!({"ok": 2}) })]);
@@ -10248,6 +10282,8 @@ async fn unified_defer_and_island_runtime_single_source_of_truth_and_dedup() {
   assert_eq!(out_combined.matches("window.$cordisData =").count(), 1, "combined runtime must define $cordisData exactly once");
   assert_eq!(out_combined.matches("window.$cordisD =").count(), 1, "combined runtime must define $cordisD exactly once");
   assert_eq!(out_combined.matches("customElements.get('cordis-island')").count(), 1, "combined runtime must define cordis-island once");
+  assert_eq!(out_combined.matches("if (cs) cs.remove()").count(), 1, "combined runtime must self-remove via defer_runtime.js");
+  assert_eq!(out_combined.matches("if(cs)cs.remove()").count(), 0, "combined runtime must not append duplicate SCRIPT_SELF_REMOVE");
 
   // 3. Deferred data emitted in shell followed by a late island inside a Suspense boundary must not duplicate defer runtime.
   let defer_then_late_island =
@@ -10256,6 +10292,7 @@ async fn unified_defer_and_island_runtime_single_source_of_truth_and_dedup() {
   assert_eq!(out_late.matches("window.$cordisData =").count(), 1, "late island after defer must not duplicate $cordisData");
   assert_eq!(out_late.matches("window.$cordisD =").count(), 1, "late island after defer must not duplicate $cordisD");
   assert_eq!(out_late.matches("customElements.get('cordis-island')").count(), 1, "late island must still emit island runtime once");
+  assert_eq!(out_late.matches("if(cs)cs.remove()").count(), 1, "late island without defer must append SCRIPT_SELF_REMOVE once");
 }
 
 #[test]
@@ -10693,4 +10730,166 @@ fn escape_16_to_127_byte_strings_and_csprng_reseed() {
     assert_ne!(n, prev, "nonce #{i} repeated previous");
     prev = n;
   }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[tokio::test]
+async fn error_redaction_and_digest_pipeline_across_modes_and_hooks() {
+  use cordis_ssr::{ErrorRedaction, try_defer_json};
+
+  assert_eq!(RenderOptions::default().error_redaction, ErrorRedaction::Redact);
+  let nonce = "err_d1g3st_n0nc3_01";
+  let make_page = || {
+    document(
+      "en",
+      h("head").child(title("Error Digest Pipeline")),
+      h("body")
+        .child(try_suspense("loading", async { Err::<Html, _>(SsrError::from("secret db password</script>")) }))
+        .child(try_defer_json::<u32, _>("user_data", async { Err(SsrError::from("secret db password</script>")) })),
+    )
+  };
+  let extract_attr_digest = |html: &str| -> Option<String> {
+    let marker = "data-cordis-error-digest=\"";
+    let start = html.find(marker)? + marker.len();
+    let end = start + html[start..].find('"')?;
+    Some(html[start..end].to_owned())
+  };
+  let extract_de_args = |html: &str| -> String {
+    let marker = "window.$cordisDE(";
+    let start = html.find(marker).expect("missing $cordisDE") + marker.len();
+    let end = start + html[start..].find(")</script>").expect("missing $cordisDE close");
+    html[start..end].to_owned()
+  };
+
+  // 1. Default ErrorRedaction::Redact in both OutOfOrder and InOrder modes:
+  //    never leaks raw error text, emits deterministic 16-char lowercase hex BLAKE3 digest in both
+  //    window.$cordisDE and default Suspense fallback data-cordis-error-digest.
+  let mut expected_digest = None;
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let html = drain_html_stream(render_stream_with_options(make_page(), RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode))).await.expect("redact render ok");
+    assert!(!html.contains("secret db password"), "{mode:?}: Redact mode must not leak raw error:\n{html}");
+    let attr_digest = extract_attr_digest(&html).expect("Redact mode must emit data-cordis-error-digest");
+    assert_eq!(attr_digest.len(), 16, "{mode:?}: automatic BLAKE3 digest must be 16 hex chars: {attr_digest}");
+    assert!(attr_digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{mode:?}: digest must be lowercase hex: {attr_digest}");
+    let de_args = extract_de_args(&html);
+    assert_eq!(de_args, format!(r#""user_data","An error occurred while rendering deferred data.","{attr_digest}""#), "{mode:?}: $cordisDE args mismatch");
+    if let Some(prev) = &expected_digest {
+      assert_eq!(prev, &attr_digest, "digest must match across OutOfOrder and InOrder modes");
+    } else {
+      expected_digest = Some(attr_digest);
+    }
+  }
+
+  // 2. ErrorRedaction::Expose in both OutOfOrder and InOrder modes:
+  //    emits escaped SsrError::to_string() with no digest, and plain FALLBACK without data-cordis-error-digest.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let html = drain_html_stream(render_stream_with_options(make_page(), RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode).with_error_redaction(ErrorRedaction::Expose)))
+      .await
+      .expect("expose render ok");
+    assert!(html.contains(FALLBACK), "{mode:?}: Expose mode without digest must emit plain FALLBACK:\n{html}");
+    assert!(extract_attr_digest(&html).is_none(), "{mode:?}: Expose mode without custom digest must omit data-cordis-error-digest");
+    let de_args = extract_de_args(&html);
+    assert_eq!(de_args, r#""user_data","deferred: secret db password\u003c/script\u003e""#, "{mode:?}: Expose mode must emit raw escaped SsrError");
+  }
+
+  // 3. Custom with_on_error_digest returning Some(custom_id) + existing with_on_error both run,
+  //    and custom digest is escaped in both HTML attr and JS string contexts.
+  let custom_raw = "trace-\"<&>'</script>";
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let on_err_hits = Arc::new(AtomicUsize::new(0));
+    let on_err_hits_cb = Arc::clone(&on_err_hits);
+    let opts = RenderOptions::new()
+      .with_nonce(nonce)
+      .with_streaming_mode(mode)
+      .with_on_error(move |_| {
+        on_err_hits_cb.fetch_add(1, Ordering::SeqCst);
+      })
+      .with_on_error_digest(move |_| Some(custom_raw.to_owned()));
+    let html = drain_html_stream(render_stream_with_options(make_page(), opts)).await.expect("custom digest render ok");
+    assert_eq!(on_err_hits.load(Ordering::SeqCst), 2, "{mode:?}: existing on_error must still fire alongside on_error_digest");
+    assert_eq!(extract_attr_digest(&html).as_deref(), Some("trace-&quot;&lt;&amp;&gt;&#39;&lt;/script&gt;"), "{mode:?}: HTML attr digest must be escaped");
+    let de_args = extract_de_args(&html);
+    assert_eq!(de_args, r#""user_data","An error occurred while rendering deferred data.","trace-\"\u003c\u0026\u003e'\u003c/script\u003e""#, "{mode:?}: JS digest must be escaped");
+  }
+
+  // 4. Custom with_on_error_digest returning None falls back to automatic BLAKE3 digest in Redact mode,
+  //    and omits digest in Expose mode.
+  let fallback_to_blake3 = drain_html_stream(render_stream_with_options(make_page(), RenderOptions::new().with_nonce(nonce).with_on_error_digest(|_| None))).await.expect("redact none fallback");
+  assert_eq!(extract_attr_digest(&fallback_to_blake3), expected_digest, "Redact + None digest hook must fall back to automatic BLAKE3 digest");
+
+  let expose_none = drain_html_stream(render_stream_with_options(make_page(), RenderOptions::new().with_nonce(nonce).with_error_redaction(ErrorRedaction::Expose).with_on_error_digest(|_| None)))
+    .await
+    .expect("expose none");
+  assert!(extract_attr_digest(&expose_none).is_none(), "Expose + None digest hook must omit digest");
+
+  // 5. Custom with_error_fallback_with_digest receives Option<&str> digest (Some in Redact / custom, None in Expose).
+  let fb_redact = render_to_string_with_options(
+    make_page(),
+    &RenderOptions::new().with_nonce(nonce).with_on_error_digest(|_| Some("custom-42".into())).with_error_fallback_with_digest(|_e, d| format!("<p data-d=\"{}\">oops</p>", d.unwrap_or("none"))),
+  )
+  .await
+  .expect("fb with digest redact");
+  assert!(fb_redact.contains("<p data-d=\"custom-42\">oops</p>"), "custom error_fallback_with_digest missing digest:\n{fb_redact}");
+
+  let fb_expose = render_to_string_with_options(
+    make_page(),
+    &RenderOptions::new().with_nonce(nonce).with_error_redaction(ErrorRedaction::Expose).with_error_fallback_with_digest(|_e, d| format!("<p data-d=\"{}\">oops</p>", d.unwrap_or("none"))),
+  )
+  .await
+  .expect("fb with digest expose");
+  assert!(fb_expose.contains("<p data-d=\"none\">oops</p>"), "custom error_fallback_with_digest should see None in Expose mode:\n{fb_expose}");
+
+  // 6. Node.js VM verification of defer_runtime.js:
+  //    - window.$cordisDE(k, msg, digest) sets err.digest = digest
+  //    - window.$cordisDE(k, msg) leaves err.digest undefined
+  //    - Re-executing defer_runtime.js when window.$cordisData already exists still calls rm() via Document.prototype.currentScript
+  let standalone_html =
+    render_to_string_with_options(document("en", h("head").child(title("VM")), h("body").child(try_defer_json::<u32, SsrError>("k", async { Ok(1) }))), &RenderOptions::new().with_nonce(nonce))
+      .await
+      .expect("standalone defer html");
+  let script_prefix = format!(r#"<script nonce="{nonce}">"#);
+  let rt_start = standalone_html.find(&script_prefix).expect("defer script") + script_prefix.len();
+  let rt_end = rt_start + standalone_html[rt_start..].find("</script>").expect("defer script end");
+  let defer_rt_js = &standalone_html[rt_start..rt_end];
+
+  let vm_script = r#"
+(async () => {
+  let csRemoved = 0;
+  function FakeDoc() {}
+  Object.defineProperty(FakeDoc.prototype, 'currentScript', {
+    get() { return { remove() { csRemoved++; } }; },
+    configurable: true,
+  });
+  const doc = Object.create(FakeDoc.prototype);
+  doc.currentScript = { remove() { throw new Error('clobbered currentScript'); } };
+  const sandbox = { Document: FakeDoc, document: doc, Object, Promise, Error, SyntaxError, JSON, Uint8Array, atob: strictAtob };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+
+  // First run installs $cordisData/$cordisD/$cordisDE and removes currentScript.
+  vm.runInContext(process.env.CORDIS_DEFER_JS, sandbox);
+  assert.equal(csRemoved, 1);
+  const firstFn = sandbox.window.$cordisData;
+
+  // Second run with existing window.$cordisData must NOT overwrite it, and MUST still remove currentScript.
+  vm.runInContext(process.env.CORDIS_DEFER_JS, sandbox);
+  assert.equal(csRemoved, 2);
+  assert.strictEqual(sandbox.window.$cordisData, firstFn);
+
+  // $cordisDE with digest sets err.digest (pre-arrival & post-arrival).
+  const preWithDigest = sandbox.window.$cordisData('with_digest');
+  vm.runInContext('window.$cordisDE("with_digest","redacted","0123456789abcdef")', sandbox);
+  await assert.rejects(preWithDigest, (e) => e instanceof sandbox.Error && e.message === 'redacted' && e.digest === '0123456789abcdef');
+  await assert.rejects(sandbox.window.$cordisData('with_digest'), (e) => e instanceof sandbox.Error && e.digest === '0123456789abcdef');
+
+  // $cordisDE without digest leaves err.digest undefined (pre-arrival & post-arrival).
+  const preNoDigest = sandbox.window.$cordisData('no_digest');
+  vm.runInContext('window.$cordisDE("no_digest","raw msg")', sandbox);
+  await assert.rejects(preNoDigest, (e) => e instanceof sandbox.Error && e.message === 'raw msg' && e.digest === undefined && !('digest' in e));
+  await assert.rejects(sandbox.window.$cordisData('no_digest'), (e) => e instanceof sandbox.Error && e.digest === undefined && !('digest' in e));
+
+  assert.equal(csRemoved, 4);
+})().catch((e) => { console.error(e); process.exit(1); });
+"#;
+  run_node_vm(vm_script, &[("CORDIS_DEFER_JS", defer_rt_js)]);
 }

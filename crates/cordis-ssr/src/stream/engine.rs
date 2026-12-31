@@ -111,8 +111,8 @@ pub(super) fn resolve_boundary_outcome(res: Result<Html, SsrError>, slot_fb: Opt
     Err(SsrError::Aborted) => BoundaryOutcome::Aborted,
     Err(e) if opts.error_mode == ErrorMode::Strict => BoundaryOutcome::Strict(e),
     Err(e) => {
-      opts.notify_error(&e);
-      BoundaryOutcome::Node(slot_fb.unwrap_or_else(|| raw(err_fallback_str(opts, &e))))
+      let digest = opts.notify_error_with_digest(&e);
+      BoundaryOutcome::Node(slot_fb.unwrap_or_else(|| raw(err_fallback_str(opts, &e, digest.as_deref()))))
     }
   }
 }
@@ -249,9 +249,8 @@ impl OooMode {
           Err(SsrError::Aborted) => return Err(SsrError::Aborted),
           Err(e) if core.opts.error_mode == ErrorMode::Strict => return self.abort_strict(core, e, chunk, &mut budget),
           Err(e) => {
-            core.opts.notify_error(&e);
-            let msg = e.to_string();
-            core.emit_deferred_script(&key, Err(&msg), &mut chunk)?;
+            let err = core.resolve_deferred_error(&e);
+            core.emit_deferred_script(&key, Err(&err), &mut chunk)?;
           }
         }
         let late_meta = core.take_late_meta_nodes();
