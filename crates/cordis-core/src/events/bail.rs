@@ -200,43 +200,14 @@ impl Context {
     )
   }
   #[inline(always)]
-  fn poll_fast_bail_async<P: 'static, R: Send + Sync + 'static>(
-    cx: &mut TaskContext<'_>, snap: &HookSnap, shard_ep: &AtomicU64, scope: &Scope, start_idx: usize, fast: &[TypedAsync<P, Option<R>>], payload: &mut Option<Arc<P>>,
+  fn poll_bail_async_slice<P: 'static, R: Send + Sync + 'static>(
+    cx: &mut TaskContext<'_>, start_idx: usize, fast: &[TypedAsync<P, Option<R>>], payload: &mut Option<Arc<P>>, mut eligible: impl FnMut(usize, usize, &P) -> bool,
   ) -> BailAsyncStep<R> {
-    let len = fast.len();
-    if start_idx >= len {
-      return Ok(Ok(None));
-    }
-    let last = len - 1;
-    let snap_ep = snap.dispose_epoch();
-    if TypeId::of::<P>() != TypeId::of::<FiberErrorReport>() && (shard_ep.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
-      for (off, f) in fast[start_idx..last].iter().enumerate() {
-        let i = start_idx + off;
-        if off != 0 && shard_ep.load(Ordering::Relaxed) != snap_ep && !EventBus::check_entry_alive_cold(&snap.entries, i) {
-          continue;
-        }
-        let Some(p) = payload.as_ref().map(Arc::clone) else { return Ok(Ok(None)) };
-        match f(p, cx) {
-          PollStep::Ready(Ok(None)) => {}
-          PollStep::Ready(res) => return Ok(res),
-          PollStep::Pending(fut) => return Err((i + 1, fut)),
-        }
-      }
-      if (start_idx == last || shard_ep.load(Ordering::Relaxed) == snap_ep || EventBus::check_entry_alive_cold(&snap.entries, last))
-        && let Some(p) = payload.take()
-      {
-        match fast[last](p, cx) {
-          PollStep::Ready(res) => return Ok(res),
-          PollStep::Pending(fut) => return Err((len, fut)),
-        }
-      }
-      return Ok(Ok(None));
-    }
-    let (all_unscoped, target_scope) = (snap.all_unscoped(), &*scope.0);
+    let (len, last) = (fast.len(), fast.len() - 1);
     for (off, f) in fast[start_idx..last].iter().enumerate() {
       let i = start_idx + off;
       let Some(p_ref) = payload.as_ref() else { return Ok(Ok(None)) };
-      if EventBus::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, i, p_ref.as_ref()) {
+      if eligible(off, i, p_ref.as_ref()) {
         match f(Arc::clone(p_ref), cx) {
           PollStep::Ready(Ok(None)) => {}
           PollStep::Ready(res) => return Ok(res),
@@ -245,7 +216,7 @@ impl Context {
       }
     }
     if let Some(p_ref) = payload.as_ref()
-      && EventBus::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, last, p_ref.as_ref())
+      && eligible(last - start_idx, last, p_ref.as_ref())
       && let Some(p) = payload.take()
     {
       match fast[last](p, cx) {
@@ -254,6 +225,21 @@ impl Context {
       }
     }
     Ok(Ok(None))
+  }
+  #[inline(always)]
+  fn poll_fast_bail_async<P: 'static, R: Send + Sync + 'static>(
+    cx: &mut TaskContext<'_>, snap: &HookSnap, shard_ep: &AtomicU64, scope: &Scope, start_idx: usize, fast: &[TypedAsync<P, Option<R>>], payload: &mut Option<Arc<P>>,
+  ) -> BailAsyncStep<R> {
+    if start_idx >= fast.len() {
+      return Ok(Ok(None));
+    }
+    let snap_ep = snap.dispose_epoch();
+    if TypeId::of::<P>() != TypeId::of::<FiberErrorReport>() && (shard_ep.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
+      Self::poll_bail_async_slice(cx, start_idx, fast, payload, |off, i, _| off == 0 || shard_ep.load(Ordering::Relaxed) == snap_ep || EventBus::check_entry_alive_cold(&snap.entries, i))
+    } else {
+      let (all_unscoped, target_scope) = (snap.all_unscoped(), &*scope.0);
+      Self::poll_bail_async_slice(cx, start_idx, fast, payload, |_, i, p| EventBus::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, i, p))
+    }
   }
   #[inline(always)]
   pub(super) fn bail_async_fast<'a, E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static>(

@@ -207,18 +207,14 @@ impl Context {
     self.fiber().assert_running_generation(self.generation()).map_err(|_| CoreError::InactiveContext(name.to_owned()))?;
     Ok(self.inner.root.services.multi.get().and_then(|m| m.get_bucket(name, self.realm_id(name))))
   }
+  fn accept_multi_entry<T: Any + Send + Sync + 'static>(&self, e: &MultiEntry, val: AnyArc) -> Option<Arc<T>> {
+    (!e.check.is_some_and(|c| !c(val.as_ref(), self))).then(|| val.downcast::<T>().ok()).flatten()
+  }
   fn resolve_multi_sync<T: Any + Send + Sync + 'static>(&self, name: &str, bucket: &MultiBucket) -> Result<Vec<Arc<T>>, CoreError> {
     let (svcs, tid) = (&self.inner.root.services, TypeId::of::<T>());
     let mut vals = Vec::with_capacity(bucket.entries.len());
-    for e in bucket.entries.iter() {
-      if e.type_id != tid || !provider_visible_to(e.provider_is_root, &e.provider, self) {
-        continue;
-      }
-      let val = e.materialize_sync(name, self, svcs)?;
-      if e.check.is_some_and(|c| !c(val.as_ref(), self)) {
-        continue;
-      }
-      if let Ok(typed) = val.downcast::<T>() {
+    for e in bucket.entries.iter().filter(|e| e.type_id == tid && provider_visible_to(e.provider_is_root, &e.provider, self)) {
+      if let Some(typed) = self.accept_multi_entry::<T>(e, e.materialize_sync(name, self, svcs)?) {
         vals.push(typed);
       }
     }
@@ -227,15 +223,8 @@ impl Context {
   async fn resolve_multi_async<T: Any + Send + Sync + 'static>(&self, name: &str, bucket: &MultiBucket) -> Result<Vec<Arc<T>>, CoreError> {
     let (svcs, tid) = (&self.inner.root.services, TypeId::of::<T>());
     let mut vals = Vec::with_capacity(bucket.entries.len());
-    for e in bucket.entries.iter() {
-      if e.type_id != tid || !provider_visible_to(e.provider_is_root, &e.provider, self) {
-        continue;
-      }
-      let val = e.materialize_async(name, self, svcs).await?;
-      if e.check.is_some_and(|c| !c(val.as_ref(), self)) {
-        continue;
-      }
-      if let Ok(typed) = val.downcast::<T>() {
+    for e in bucket.entries.iter().filter(|e| e.type_id == tid && provider_visible_to(e.provider_is_root, &e.provider, self)) {
+      if let Some(typed) = self.accept_multi_entry::<T>(e, e.materialize_async(name, self, svcs).await?) {
         vals.push(typed);
       }
     }

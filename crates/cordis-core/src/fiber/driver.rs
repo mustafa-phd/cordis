@@ -6,7 +6,8 @@ use crate::{
   component::{ComponentExecutor, ComponentRuntime},
   context::Context,
   events::run_cascade,
-  reflect::empty_inject,
+  reflect::{RealmId, empty_inject},
+  service::{BindingChain, BindingChainIds, ReservedSlot, ServiceBinding},
   utils::{
     AnyArc, Chain, CoreError, DropGuard, RealmMap, catch_async_call, catch_async_res, catch_sync,
     lock::{read, write},
@@ -23,6 +24,27 @@ use std::{
 };
 
 impl Fiber {
+  #[inline]
+  pub(crate) fn mount_child_on(&self, parent_ctx: &Context, fiber_ctx: Context, fast_loading: Option<(AnyArc, Arc<ComponentRuntime>)>, on_attached: impl FnOnce(&Context)) -> Result<(), CoreError> {
+    let parent_disposer = parent_ctx.fiber().attach_child_fiber(parent_ctx, self.clone())?;
+    on_attached(&fiber_ctx);
+    self.finish_mount(fiber_ctx, parent_disposer, fast_loading);
+    Ok(())
+  }
+  fn dispatch_sync_driver_finish(&self, finish: Option<bool>) {
+    match finish {
+      Some(true) => self.spawn_drive(),
+      Some(false) => self.run_sync_fallback_locked(true),
+      None => self.notify_settle(),
+    }
+  }
+  fn wake_provision_contenders(&self, provisions: &RealmMap<Arc<ServiceBinding>>, released_res: &[(Arc<str>, RealmId)]) {
+    provisions.values().for_each(|b| {
+      let (name, realm, _, _) = b.key_info();
+      self.inner.root.services.wake_contenders(name, realm);
+    });
+    released_res.iter().for_each(|(name, realm)| self.inner.root.services.wake_contenders(name, *realm));
+  }
   fn run_sync_fallback_locked(&self, complete: bool) {
     let p = write(&self.inner.data).take_cleanup_parts();
     self.run_sync_fallback_cleanup(p, complete);
@@ -63,11 +85,7 @@ impl Fiber {
     let released_res = if reserved_provisions.is_empty() { Vec::new() } else { self.inner.root.services.release_reservations(&reserved_provisions, false) };
     signal.into_iter().chain(tasks_cancel).for_each(|sig| sig.trigger(None));
     self.drain_disposables_sync(&mut disposables, &mut SyncMode::Fallback);
-    provisions.values().for_each(|b| {
-      let (name, realm, _, _) = b.key_info();
-      self.inner.root.services.wake_contenders(name, realm);
-    });
-    released_res.iter().for_each(|(name, realm)| self.inner.root.services.wake_contenders(name, *realm));
+    self.wake_provision_contenders(&provisions, &released_res);
     if complete {
       self.complete_disposed(true);
     } else {
@@ -231,14 +249,7 @@ impl Fiber {
         Some(setup)
       } else if !provide.is_empty() {
         match self.inner.root.services.reserve_slots(self, &fiber_ctx, &provide) {
-          Err(_) => {
-            let finish = self.finish_sync_driver_locked(&mut write(&self.inner.data));
-            return match finish {
-              Some(true) => self.spawn_drive(),
-              Some(false) => self.run_sync_fallback_locked(true),
-              None => self.notify_settle(),
-            };
-          }
+          Err(_) => return self.dispatch_sync_driver_finish(self.finish_sync_driver_locked(&mut write(&self.inner.data))),
           Ok(reserved) => {
             let setup = {
               let mut d = write(&self.inner.data);
@@ -254,11 +265,7 @@ impl Fiber {
               Ok(s) => s,
               Err((reserved, finish)) => {
                 _ = self.inner.root.services.release_reservations(&reserved, true);
-                return match finish {
-                  Some(true) => self.spawn_drive(),
-                  Some(false) => self.run_sync_fallback_locked(true),
-                  None => self.notify_settle(),
-                };
+                return self.dispatch_sync_driver_finish(finish);
               }
             }
           }
@@ -312,11 +319,7 @@ impl Fiber {
         self.finish_sync_driver_locked(&mut write(&self.inner.data))
       }
     };
-    match finish {
-      Some(true) => self.spawn_drive(),
-      Some(false) => self.run_sync_fallback_locked(true),
-      None => self.notify_settle(),
-    }
+    self.dispatch_sync_driver_finish(finish);
   }
   async fn dispose_effect_entry(&self, entry: Arc<EffectEntry>, get_deadline: impl FnOnce() -> Deadline) -> Option<CoreError> {
     if entry.is_sync_disposable(None) {
@@ -425,13 +428,7 @@ impl Fiber {
           false
         }
       };
-      wake_now.then(|| {
-        provisions.values().for_each(|b| {
-          let (name, realm, _, _) = b.key_info();
-          self.inner.root.services.wake_contenders(name, realm);
-        });
-        released_res.iter().for_each(|(name, realm)| self.inner.root.services.wake_contenders(name, *realm));
-      });
+      wake_now.then(|| self.wake_provision_contenders(&provisions, &released_res));
     }
     timeout_err.map_or(Ok(()), Err)
   }
@@ -527,6 +524,32 @@ impl Fiber {
     let w = self.set_state_locked(&mut write(&self.inner.data), FiberState::Unloading);
     self.cleanup_effects_and_deps(w).await
   }
+  async fn commit_and_apply(&self, reserved: Vec<ReservedSlot>, opt_ids: Vec<(String, Option<BindingChainIds>)>, mut deps: Vec<(Arc<str>, RealmId, BindingChain)>) {
+    let (committed, stale_contenders) = {
+      let mut d = write(&self.inner.data);
+      if d.disposed {
+        (Err(reserved), Vec::new())
+      } else {
+        let c = d.cold_mut();
+        (c.optional_ids, c.dependencies, c.reserved_provisions) = (opt_ids, RealmMap::default(), reserved);
+        let stale = std::mem::take(&mut c.contender_keys);
+        deps.drain(..).for_each(|(n, r, dep)| _ = c.dependencies.insert(n, r, dep));
+        (Ok(self.begin_apply_run(&mut d)), stale)
+      }
+    };
+    if !stale_contenders.is_empty() {
+      self.inner.root.services.remove_contender(self.id(), &stale_contenders);
+    }
+    match committed {
+      Ok((c, cfg, rt, epoch)) => self.execute_committed_apply(c, cfg, rt, epoch).await,
+      Err(reserved) => {
+        if !reserved.is_empty() {
+          _ = self.inner.root.services.release_reservations(&reserved, true);
+        }
+        deps.into_iter().for_each(|(_, _, c)| c.remove_dependent(self.id()));
+      }
+    }
+  }
   async fn step_eval(&self, is_live: bool) {
     let (resolved_inj, provide) = {
       let mut d = write(&self.inner.data);
@@ -563,26 +586,7 @@ impl Fiber {
       let Ok(reserved) = self.inner.root.services.reserve_slots(self, &base, &provide) else {
         return self.set_pending_reeval(false);
       };
-      let (committed, stale_contenders) = {
-        let mut d = write(&self.inner.data);
-        if d.disposed {
-          (Err(reserved), Vec::new())
-        } else {
-          let c = d.cold_mut();
-          c.optional_ids.clear();
-          c.dependencies = RealmMap::default();
-          c.reserved_provisions = reserved;
-          let stale = std::mem::take(&mut c.contender_keys);
-          (Ok(self.begin_apply_run(&mut d)), stale)
-        }
-      };
-      if !stale_contenders.is_empty() {
-        self.inner.root.services.remove_contender(self.id(), &stale_contenders);
-      }
-      return match committed {
-        Ok((c, cfg, rt, epoch)) => self.execute_committed_apply(c, cfg, rt, epoch).await,
-        Err(reserved) => _ = self.inner.root.services.release_reservations(&reserved, true),
-      };
+      return self.commit_and_apply(reserved, Vec::new(), Vec::new()).await;
     };
     let resolve = |dep: &str| {
       let realm = base.realm_id(dep);
@@ -618,30 +622,7 @@ impl Fiber {
           return self.set_pending_reeval(true);
         }
       }
-      let (committed, stale_contenders) = {
-        let mut d = write(&self.inner.data);
-        if d.disposed {
-          (Err(reserved), Vec::new())
-        } else {
-          let c = d.cold_mut();
-          (c.optional_ids, c.dependencies, c.reserved_provisions) = (opt_ids, RealmMap::default(), reserved);
-          let stale = std::mem::take(&mut c.contender_keys);
-          res.drain(..).for_each(|(n, r, dep)| _ = c.dependencies.insert(n, r, dep));
-          (Ok(self.begin_apply_run(&mut d)), stale)
-        }
-      };
-      if !stale_contenders.is_empty() {
-        self.inner.root.services.remove_contender(self.id(), &stale_contenders);
-      }
-      return match committed {
-        Ok((c, cfg, rt, epoch)) => self.execute_committed_apply(c, cfg, rt, epoch).await,
-        Err(reserved) => {
-          if !reserved.is_empty() {
-            _ = self.inner.root.services.release_reservations(&reserved, true);
-          }
-          res.into_iter().for_each(|(_, _, c)| c.remove_dependent(self.id()));
-        }
-      };
+      return self.commit_and_apply(reserved, opt_ids, res).await;
     }
     let changed = {
       let d = read(&self.inner.data);

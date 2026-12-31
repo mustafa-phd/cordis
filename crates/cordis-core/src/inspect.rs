@@ -83,6 +83,11 @@ impl Default for ValidationOptions {
     Self::strict()
   }
 }
+macro_rules! impl_validation_setters {
+  ($($name:ident => $field:ident),+ $(,)?) => {
+    $(pub const fn $name(mut self, enabled: bool) -> Self { self.$field = enabled; self })+
+  };
+}
 impl ValidationOptions {
   pub const fn strict() -> Self {
     Self { check_pending: true, check_failed: true, check_dangling_aliases: true, check_captive_scopes: true }
@@ -90,22 +95,7 @@ impl ValidationOptions {
   pub const fn none() -> Self {
     Self { check_pending: false, check_failed: false, check_dangling_aliases: false, check_captive_scopes: false }
   }
-  pub const fn with_pending(mut self, enabled: bool) -> Self {
-    self.check_pending = enabled;
-    self
-  }
-  pub const fn with_failed(mut self, enabled: bool) -> Self {
-    self.check_failed = enabled;
-    self
-  }
-  pub const fn with_dangling_aliases(mut self, enabled: bool) -> Self {
-    self.check_dangling_aliases = enabled;
-    self
-  }
-  pub const fn with_captive_scopes(mut self, enabled: bool) -> Self {
-    self.check_captive_scopes = enabled;
-    self
-  }
+  impl_validation_setters!(with_pending => check_pending, with_failed => check_failed, with_dangling_aliases => check_dangling_aliases, with_captive_scopes => check_captive_scopes);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -489,7 +489,7 @@ async fn spawn_tracked_dispose<F: Future<Output = Result<(), CoreError>> + Send 
 pub(crate) struct WeakDisposable(Weak<EffectEntry>);
 impl WeakDisposable {
   #[inline]
-  pub(super) fn dispose_sync_inner(&self) {
+  pub(crate) fn dispose_sync(&self) {
     if let Some(entry) = self.0.upgrade() {
       _ = Disposable { entry }.dispose_sync();
     }
@@ -502,20 +502,22 @@ pub struct Disposable {
 }
 impl Disposable {
   #[inline]
-  pub(super) fn downgrade_inner(&self) -> WeakDisposable {
+  pub(crate) fn downgrade(&self) -> WeakDisposable {
     WeakDisposable(Arc::downgrade(&self.entry))
   }
   #[inline]
-  pub(super) fn with_event_hook_inner<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {
+  pub(crate) fn with_event_hook<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {
     self.entry.with_event_hook(f)
   }
   pub fn id(&self) -> u64 {
     self.entry.id
   }
-  pub(super) fn is_sync_disposable_inner(&self) -> bool {
+  #[inline]
+  pub(crate) fn is_sync_disposable(&self) -> bool {
     self.entry.is_sync_disposable(None)
   }
-  pub(super) fn detach_from_owner_inner(&self) {
+  #[inline]
+  pub(crate) fn detach_from_owner(&self) {
     self.entry.detach_from_owner();
   }
   pub fn dispose_sync(&self) -> Result<(), CoreError> {
@@ -583,7 +585,8 @@ pub(crate) struct RuntimeTracker {
   idle: Notify,
 }
 impl RuntimeTracker {
-  pub(super) async fn wait_idle_inner(&self) {
+  #[inline]
+  pub(crate) async fn wait_idle(&self) {
     if self.active.load(Ordering::Acquire) == 0 {
       return;
     }

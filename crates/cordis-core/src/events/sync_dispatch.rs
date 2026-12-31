@@ -563,6 +563,31 @@ impl EventBus {
     (finish_agg(E::NAME, control, errors), acc.finish())
   }
   #[inline(always)]
+  fn collect_sync_loop<P, O>(name: &'static str, slice: &[TypedSync<P, O>], payload: &P, mut eligible: impl FnMut(usize) -> bool) -> Result<Vec<O>, Box<AggregateError>> {
+    let (len, mut outputs, mut next_i, mut errs): (usize, Vec<O>, usize, Option<Box<ErrList>>) = (slice.len(), Vec::with_capacity(slice.len()), 0, None);
+    while next_i < len {
+      let start = next_i;
+      let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut progress = Progress { out: &mut next_i, next: start };
+        for (off, f) in slice[start..len].iter().enumerate() {
+          let idx = start.wrapping_add(off);
+          progress.next = idx.wrapping_add(1);
+          if !eligible(idx) {
+            continue;
+          }
+          match f(payload) {
+            Ok(v) => outputs.push(v),
+            Err(e) => Self::push_err(&mut errs, e),
+          }
+        }
+      }));
+      if let Err(p) = res {
+        Self::push_err(&mut errs, CoreError::from_panic(p, name));
+      }
+    }
+    errs.map_or(Ok(outputs), |e| Err(Self::make_agg_err(name, *e)))
+  }
+  #[inline(always)]
   fn run_fast_collect_sync<E: EventKey<Mode = SyncMode>>(shard: &EventShard, snap: &HookSnap, scope: &Scope, mut payload: &E::Payload) -> Option<Result<Vec<E::Output>, Box<AggregateError>>> {
     if TypeId::of::<E::Output>() == TypeId::of::<()>() {
       if !snap.cold.all_unit_output {
@@ -580,58 +605,17 @@ impl EventBus {
           Err(p) => Err(Self::make_agg_err(E::NAME, vec![CoreError::from_panic(p, E::NAME).to_string()])),
         });
       }
-      let slice = fast.as_slice();
-      let len = slice.len();
-      let (mut outputs, mut next_i, mut errs): (Vec<E::Output>, usize, Option<Box<ErrList>>) = (Vec::with_capacity(len), 0, None);
-      while next_i < len {
-        let start = next_i;
-        let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-          let mut progress = Progress { out: &mut next_i, next: start };
-          for (off, f) in slice[start..len].iter().enumerate() {
-            let idx = start.wrapping_add(off);
-            progress.next = idx.wrapping_add(1);
-            if idx != 0 && shard.dispose_epoch.load(Ordering::Relaxed) != snap_ep && !Self::check_entry_alive_cold(&snap.entries, idx) {
-              continue;
-            }
-            match f(payload) {
-              Ok(v) => outputs.push(v),
-              Err(e) => Self::push_err(&mut errs, e),
-            }
-          }
-        }));
-        if let Err(p) = res {
-          Self::push_err(&mut errs, CoreError::from_panic(p, E::NAME));
-        }
-      }
-      return Some(errs.map_or(Ok(outputs), |e| Err(Self::make_agg_err(E::NAME, *e))));
+      return Some(Self::collect_sync_loop(E::NAME, fast.as_slice(), payload, |idx| {
+        idx == 0 || shard.dispose_epoch.load(Ordering::Relaxed) == snap_ep || Self::check_entry_alive_cold(&snap.entries, idx)
+      }));
     }
     let (all_unscoped, target_scope, slice) = (snap.all_unscoped(), &*scope.0, fast.as_slice());
     let len = if all_unscoped { if is_err_rep { slice.len().min(snap.entries.len()) } else { slice.len() } } else { slice.len().min(snap.cold.scopes.len()) };
-    let (mut outputs, mut next_i, mut errs): (Vec<E::Output>, usize, Option<Box<ErrList>>) = (Vec::with_capacity(len), 0, None);
-    while next_i < len {
-      let start = next_i;
-      let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut progress = Progress { out: &mut next_i, next: start };
-        for (off, f) in slice[start..len].iter().enumerate() {
-          let idx = start.wrapping_add(off);
-          progress.next = idx.wrapping_add(1);
-          if (!all_unscoped && !scope_tag_matches(snap.cold.scopes[idx], target_scope))
-            || (is_err_rep && !snap.entries[idx].allows_payload(payload))
-            || (shard.dispose_epoch.load(Ordering::Relaxed) != snap_ep && !Self::check_entry_alive_cold(&snap.entries, idx))
-          {
-            continue;
-          }
-          match f(payload) {
-            Ok(v) => outputs.push(v),
-            Err(e) => Self::push_err(&mut errs, e),
-          }
-        }
-      }));
-      if let Err(p) = res {
-        Self::push_err(&mut errs, CoreError::from_panic(p, E::NAME));
-      }
-    }
-    Some(errs.map_or(Ok(outputs), |e| Err(Self::make_agg_err(E::NAME, *e))))
+    Some(Self::collect_sync_loop(E::NAME, &slice[..len], payload, |idx| {
+      (all_unscoped || scope_tag_matches(snap.cold.scopes[idx], target_scope))
+        && (!is_err_rep || snap.entries[idx].allows_payload(payload))
+        && (shard.dispose_epoch.load(Ordering::Relaxed) == snap_ep || Self::check_entry_alive_cold(&snap.entries, idx))
+    }))
   }
   #[cold]
   #[inline(never)]

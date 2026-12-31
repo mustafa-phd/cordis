@@ -110,16 +110,19 @@ impl SlotTable {
   pub(crate) fn get_hashed(&self, hash: u64, eq: impl FnMut(usize) -> bool) -> Option<usize> {
     self.lookup_or_empty(hash, eq).ok()
   }
+  #[inline(always)]
+  fn insert_unique(&mut self, h: u64, idx: usize) {
+    let mask = self.0.len() - 1;
+    let mut pos = (h as usize) & mask;
+    while self.0[pos] != EMPTY_SLOT {
+      pos = (pos + 1) & mask;
+    }
+    self.set_slot(pos, h, idx);
+  }
   pub(crate) fn build(len: usize, mut hash_at: impl FnMut(usize) -> u64) -> Self {
     let mut t = Self::with_capacity(len);
-    let mask = t.0.len() - 1;
     for i in 0..len {
-      let h = hash_at(i);
-      let mut pos = (h as usize) & mask;
-      while t.0[pos] != EMPTY_SLOT {
-        pos = (pos + 1) & mask;
-      }
-      t.set_slot(pos, h, i);
+      t.insert_unique(hash_at(i), i);
     }
     t
   }
@@ -251,14 +254,9 @@ impl ConfigObject {
     }
     let mut idx = d.1.clone();
     if entries.len() > old_len {
-      let (seed, mask) = (hash_seed(), cap - 1);
+      let seed = hash_seed();
       for (i, (k, _)) in entries.iter().enumerate().skip(old_len) {
-        let h = hash_str_with_seed(k, seed);
-        let mut pos = (h as usize) & mask;
-        while idx.0[pos] != EMPTY_SLOT {
-          pos = (pos + 1) & mask;
-        }
-        idx.set_slot(pos, h, i);
+        idx.insert_unique(hash_str_with_seed(k, seed), i);
       }
     }
     Some(idx)
@@ -278,27 +276,31 @@ impl ConfigObject {
   }
   pub fn from_entries(mut entries: Vec<(String, ConfigValue)>) -> Self {
     let mut write = 0usize;
-    if entries.len() <= OBJECT_INDEX_THRESHOLD {
-      for read in 0..entries.len() {
-        let kb = entries[read].0.as_bytes();
-        match entries[..write].iter().position(|(k, _)| k.as_bytes() == kb) {
-          Some(pos) => entries[pos].1 = std::mem::replace(&mut entries[read].1, ConfigValue::Null),
-          None => (_ = (write != read).then(|| entries.swap(write, read)), write += 1).1,
-        }
-      }
-      entries.truncate(write);
-      return Self::from_deduped(entries, None);
-    }
-    let (seed, mut t) = (hash_seed(), SlotTable::with_capacity(entries.len()));
+    let mut indexed = (entries.len() > OBJECT_INDEX_THRESHOLD).then(|| (hash_seed(), SlotTable::with_capacity(entries.len())));
     for read in 0..entries.len() {
-      let (kb, h) = (entries[read].0.as_bytes(), hash_str_with_seed(&entries[read].0, seed));
-      match t.lookup_or_empty(h, |i| entries[i].0.as_bytes() == kb) {
+      let kb = entries[read].0.as_bytes();
+      let (h, found) = match &indexed {
+        None => (0, entries[..write].iter().position(|(k, _)| k.as_bytes() == kb).ok_or(0)),
+        Some((seed, tbl)) => {
+          let h = hash_str_with_seed(&entries[read].0, *seed);
+          (h, tbl.lookup_or_empty(h, |i| entries[i].0.as_bytes() == kb))
+        }
+      };
+      match found {
         Ok(pos) => entries[pos].1 = std::mem::replace(&mut entries[read].1, ConfigValue::Null),
-        Err(sp) => (_ = (write != read).then(|| entries.swap(write, read)), t.set_slot(sp, h, write), write += 1).2,
+        Err(sp) => {
+          if write != read {
+            entries.swap(write, read);
+          }
+          if let Some((_, tbl)) = &mut indexed {
+            tbl.set_slot(sp, h, write);
+          }
+          write += 1;
+        }
       }
     }
     entries.truncate(write);
-    Self(Some(Arc::new(ObjectData(entries, if write > OBJECT_INDEX_THRESHOLD { t } else { SlotTable::default() }))))
+    Self::from_deduped(entries, indexed.and_then(|(_, t)| (write > OBJECT_INDEX_THRESHOLD).then_some(t)))
   }
   pub fn insert(&mut self, key: impl Into<String>, value: ConfigValue) {
     let (key, inner) = (key.into(), self.data_mut());

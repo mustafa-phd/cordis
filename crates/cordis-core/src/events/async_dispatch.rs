@@ -212,6 +212,33 @@ impl<P, O> Clone for CollectFast<'_, P, O> {
 }
 
 impl<P, O> Copy for CollectFast<'_, P, O> {}
+impl<P, O> CollectFast<'_, P, O> {
+  #[inline(always)]
+  fn len(self) -> usize {
+    match self {
+      Self::Unit(s) => s.len(),
+      Self::Typed(s) => s.len(),
+    }
+  }
+  #[inline(always)]
+  fn poll_step(self, cx: &mut TaskContext<'_>, i: usize, p: Arc<P>, on_ok: impl FnOnce(Option<O>), errors: &mut Option<Box<ErrList>>) -> Option<CollectStepFut<O>>
+  where
+    O: 'static,
+  {
+    match self {
+      Self::Unit(s) => match s[i](p, cx) {
+        PollStep::Ready(None) => (on_ok(unit_output::<O>()), None).1,
+        PollStep::Ready(Some(e)) => (EventBus::push_err(errors, e), None).1,
+        PollStep::Pending(fut) => Some(CollectStepFut::Unit(fut)),
+      },
+      Self::Typed(s) => match s[i](p, cx) {
+        PollStep::Ready(Ok(v)) => (on_ok(Some(v)), None).1,
+        PollStep::Ready(Err(e)) => (EventBus::push_err(errors, e), None).1,
+        PollStep::Pending(fut) => Some(CollectStepFut::Typed(fut)),
+      },
+    }
+  }
+}
 
 #[inline(always)]
 fn collect_fast<E: EventKey<Mode = AsyncMode>>(snap: &HookSnap) -> Option<CollectFast<'_, E::Payload, E::Output>> {
@@ -712,11 +739,7 @@ impl EventBus {
     cx: &mut TaskContext<'_>, snap: &HookSnap, shard_ep: &AtomicU64, scope: &Scope, fast: CollectFast<'_, E::Payload, E::Output>, limit: usize, next_idx: &mut usize,
     payload: &mut Option<Arc<E::Payload>>, outputs: &mut Vec<Option<E::Output>>, futs: Option<&mut CollectFuts<E::Output>>, mut fresh: Vec<CollectFut<E::Output>>, errors: &mut Option<Box<ErrList>>,
   ) -> FastCollectAdvance<E::Output> {
-    let (all_unscoped, target_scope, snap_ep) = (snap.all_unscoped(), &*scope.0, snap.dispose_epoch());
-    let len = match fast {
-      CollectFast::Unit(s) => s.len(),
-      CollectFast::Typed(s) => s.len(),
-    };
+    let (all_unscoped, target_scope, snap_ep, len) = (snap.all_unscoped(), &*scope.0, snap.dispose_epoch(), fast.len());
     let mut futs = futs;
     while *next_idx < len {
       let i = *next_idx;
@@ -742,17 +765,8 @@ impl EventBus {
         let Some(p) = (if i + 1 == len { payload.take() } else { payload.clone() }) else { break };
         let slot = outputs.len();
         outputs.push(None);
-        match fast {
-          CollectFast::Unit(fu_slice) => match fu_slice[i](p, cx) {
-            PollStep::Ready(None) => outputs[slot] = unit_output::<E::Output>(),
-            PollStep::Ready(Some(e)) => Self::push_err(errors, e),
-            PollStep::Pending(fut) => fresh.push(IndexedFut { slot, fut: CollectStepFut::Unit(fut) }),
-          },
-          CollectFast::Typed(fo_slice) => match fo_slice[i](p, cx) {
-            PollStep::Ready(Ok(v)) => outputs[slot] = Some(v),
-            PollStep::Ready(Err(e)) => Self::push_err(errors, e),
-            PollStep::Pending(fut) => fresh.push(IndexedFut { slot, fut: CollectStepFut::Typed(fut) }),
-          },
+        if let Some(fut) = fast.poll_step(cx, i, p, |v| outputs[slot] = v, errors) {
+          fresh.push(IndexedFut { slot, fut });
         }
       }
       *next_idx = i + 1;
@@ -782,89 +796,35 @@ impl EventBus {
   fn poll_fast_collect_start<E: EventKey<Mode = AsyncMode>>(
     cx: &mut TaskContext<'_>, snap: &Arc<HookSnap>, shard_ep: &AtomicU64, scope: &Scope, fast: CollectFast<'_, E::Payload, E::Output>, limit: usize, mut payload: Option<Arc<E::Payload>>,
   ) -> FastCollectPoll<E::Payload, E::Output> {
-    let snap_ep = snap.dispose_epoch();
-    let len = match fast {
-      CollectFast::Unit(s) => s.len(),
-      CollectFast::Typed(s) => s.len(),
-    };
+    let (snap_ep, len) = (snap.dispose_epoch(), fast.len());
     let (mut outputs, mut errors): (Vec<E::Output>, Option<Box<ErrList>>) = (Vec::with_capacity(len), None);
-    let transition = |cx: &mut TaskContext<'_>, outputs: Vec<E::Output>, fut: CollectStepFut<E::Output>, next_idx: usize, mut payload: Option<Arc<E::Payload>>, mut errors: Option<Box<ErrList>>| {
-      let mut opt_out: Vec<Option<E::Output>> = Vec::with_capacity(len);
-      opt_out.extend(outputs.into_iter().map(Some));
-      let slot = opt_out.len();
-      opt_out.push(None);
-      let fresh: Vec<CollectFut<E::Output>> = vec![IndexedFut { slot, fut }];
-      let mut next_idx = next_idx;
-      match Self::advance_fast_collect::<E>(cx, snap, shard_ep, scope, fast, limit, &mut next_idx, &mut payload, &mut opt_out, None, fresh, &mut errors) {
-        Ok(done) => Ok(done),
-        Err(rem_fresh) => {
-          let mut futs = CollectFuts::new();
-          flush_fresh_into(&mut futs, rem_fresh);
-          Err(Box::new(CollectPending { snap: Arc::clone(snap), next_idx, limit, payload, outputs: opt_out, futs, errors }))
-        }
-      }
-    };
-    if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard_ep.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
-      match fast {
-        CollectFast::Typed(fo_slice) => {
-          for (i, f) in fo_slice.iter().enumerate() {
-            if i != 0 && shard_ep.load(Ordering::Relaxed) != snap_ep && !Self::check_entry_alive_cold(&snap.entries, i) {
-              continue;
-            }
-            let Some(p) = (if i + 1 == len { payload.take() } else { payload.clone() }) else { break };
-            match f(p, cx) {
-              PollStep::Ready(Ok(v)) => outputs.push(v),
-              PollStep::Ready(Err(e)) => Self::push_err(&mut errors, e),
-              PollStep::Pending(fut) => return transition(cx, outputs, CollectStepFut::Typed(fut), i + 1, payload, errors),
-            }
+    let transition =
+      |cx: &mut TaskContext<'_>, outputs: Vec<E::Output>, fut: CollectStepFut<E::Output>, mut next_idx: usize, mut payload: Option<Arc<E::Payload>>, mut errors: Option<Box<ErrList>>| {
+        let mut opt_out: Vec<Option<E::Output>> = Vec::with_capacity(len);
+        opt_out.extend(outputs.into_iter().map(Some));
+        let slot = opt_out.len();
+        opt_out.push(None);
+        match Self::advance_fast_collect::<E>(cx, snap, shard_ep, scope, fast, limit, &mut next_idx, &mut payload, &mut opt_out, None, vec![IndexedFut { slot, fut }], &mut errors) {
+          Ok(done) => Ok(done),
+          Err(rem_fresh) => {
+            let mut futs = CollectFuts::new();
+            flush_fresh_into(&mut futs, rem_fresh);
+            Err(Box::new(CollectPending { snap: Arc::clone(snap), next_idx, limit, payload, outputs: opt_out, futs, errors }))
           }
         }
-        CollectFast::Unit(fu_slice) => {
-          for (i, f) in fu_slice.iter().enumerate() {
-            if i != 0 && shard_ep.load(Ordering::Relaxed) != snap_ep && !Self::check_entry_alive_cold(&snap.entries, i) {
-              continue;
-            }
-            let Some(p) = (if i + 1 == len { payload.take() } else { payload.clone() }) else { break };
-            match f(p, cx) {
-              PollStep::Ready(None) => outputs.extend(unit_output::<E::Output>()),
-              PollStep::Ready(Some(e)) => Self::push_err(&mut errors, e),
-              PollStep::Pending(fut) => return transition(cx, outputs, CollectStepFut::Unit(fut), i + 1, payload, errors),
-            }
-          }
-        }
-      }
-      return Ok(finish_err_list(E::NAME, errors).map(|()| outputs));
-    }
+      };
+    let unscoped_fast = TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard_ep.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch;
     let (all_unscoped, target_scope) = (snap.all_unscoped(), &*scope.0);
     for i in 0..len {
       let Some(p_ref) = payload.as_ref() else { break };
-      if Self::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, i, p_ref.as_ref()) {
+      let eligible = if unscoped_fast {
+        i == 0 || shard_ep.load(Ordering::Relaxed) == snap_ep || Self::check_entry_alive_cold(&snap.entries, i)
+      } else {
+        Self::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, i, p_ref.as_ref())
+      };
+      if eligible {
         let Some(p) = (if i + 1 == len { payload.take() } else { payload.clone() }) else { break };
-        let pending_step = match fast {
-          CollectFast::Unit(fu_slice) => match fu_slice[i](p, cx) {
-            PollStep::Ready(None) => {
-              outputs.extend(unit_output::<E::Output>());
-              None
-            }
-            PollStep::Ready(Some(e)) => {
-              Self::push_err(&mut errors, e);
-              None
-            }
-            PollStep::Pending(fut) => Some(CollectStepFut::Unit(fut)),
-          },
-          CollectFast::Typed(fo_slice) => match fo_slice[i](p, cx) {
-            PollStep::Ready(Ok(v)) => {
-              outputs.push(v);
-              None
-            }
-            PollStep::Ready(Err(e)) => {
-              Self::push_err(&mut errors, e);
-              None
-            }
-            PollStep::Pending(fut) => Some(CollectStepFut::Typed(fut)),
-          },
-        };
-        if let Some(fut) = pending_step {
+        if let Some(fut) = fast.poll_step(cx, i, p, |v| outputs.extend(v), &mut errors) {
           return transition(cx, outputs, fut, i + 1, payload, errors);
         }
       }

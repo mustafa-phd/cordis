@@ -49,59 +49,21 @@ impl ServiceRegistryInner {
     }
   }
   #[inline(always)]
-  fn tls_lookup<S: Service, R>(
-    &self, ctx: &Context, use_tls_for_root: bool, on_hit: impl FnOnce(&SvcTlsHot, &SvcTlsCold, usize, u32, usize) -> Option<R>, on_root_uniso: impl FnOnce(usize) -> Option<R>,
+  fn scan_tls_set<R>(
+    &self, set_idx: usize, ctx_ptr: usize, iso_id: u64, tid: TypeId, mut check: impl FnMut(&SvcTlsHot, &SvcTlsCold, u32) -> bool,
+    mut on_hit: impl FnMut(&SvcTlsHot, &SvcTlsCold, usize, u32, usize) -> Option<R>,
   ) -> Option<R> {
-    let (name_hash, tid, iso_id, ctx_ptr) = (const { hash_str_const(S::NAME) }, TypeId::of::<S>(), ctx.inner.isolate_id, ctx.inner_ptr());
-    if ctx.inner.is_root_fiber {
-      if iso_id == 0 && !use_tls_for_root {
-        return on_root_uniso(self.shard_idx(name_hash, RealmId::SHARED));
-      }
-      let set_idx = svc_tls_set(self.id, name_hash, ctx_ptr);
-      return SVC_TLS_CACHE
-        .try_with(|c| {
-          let (hots, colds) = (&c.hot[set_idx], &c.cold[set_idx]);
-          for i in 0..2 {
-            let (h, co) = (&hots[i], &colds[i]);
-            if h.ctx_ptr.get() == ctx_ptr && co.iso_id.get() == iso_id && co.reg_id.get() == self.id && h.tid.get() == tid {
-              let sf = h.shard_and_flags.get();
-              return on_hit(h, co, (sf as usize) & (SVC_SHARDS - 1), sf, c.lease_shard());
-            }
-          }
-          None
-        })
-        .ok()
-        .flatten();
-    }
-    let (fiber, set_idx) = (ctx.fiber(), svc_tls_set(self.id, name_hash, ctx_ptr));
-    let fid = fiber.id();
-    if ctx.inner.is_derived_root {
-      return SVC_TLS_CACHE
-        .try_with(|c| {
-          let (hots, colds) = (&c.hot[set_idx], &c.cold[set_idx]);
-          for i in 0..2 {
-            let (h, co) = (&hots[i], &colds[i]);
-            if h.ctx_ptr.get() == ctx_ptr && co.iso_id.get() == iso_id && co.reg_id.get() == self.id && h.tid.get() == tid && co.adm_fiber_id.get() == fid && fiber.is_active_or_unloading() {
-              let sf = h.shard_and_flags.get();
-              return on_hit(h, co, (sf as usize) & (SVC_SHARDS - 1), sf, c.lease_shard());
-            }
-          }
-          None
-        })
-        .ok()
-        .flatten();
-    }
-    let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
-    let ep_tag = se ^ ve.rotate_left(32);
     SVC_TLS_CACHE
       .try_with(|c| {
         let (hots, colds) = (&c.hot[set_idx], &c.cold[set_idx]);
         for i in 0..2 {
           let (h, co) = (&hots[i], &colds[i]);
-          if h.ctx_ptr.get() == ctx_ptr && co.iso_id.get() == iso_id && co.reg_id.get() == self.id && h.tid.get() == tid && co.adm_fiber_id.get() == fid && co.adm_ep_tag.get() == ep_tag {
+          if h.ctx_ptr.get() == ctx_ptr && co.iso_id.get() == iso_id && co.reg_id.get() == self.id && h.tid.get() == tid {
             let sf = h.shard_and_flags.get();
-            if Self::check_tls_adm(co, sf, fiber) {
-              return on_hit(h, co, (sf as usize) & (SVC_SHARDS - 1), sf, c.lease_shard());
+            if check(h, co, sf)
+              && let Some(r) = on_hit(h, co, (sf as usize) & (SVC_SHARDS - 1), sf, c.lease_shard())
+            {
+              return Some(r);
             }
           }
         }
@@ -109,6 +71,26 @@ impl ServiceRegistryInner {
       })
       .ok()
       .flatten()
+  }
+  #[inline(always)]
+  fn tls_lookup<S: Service, R>(
+    &self, ctx: &Context, use_tls_for_root: bool, on_hit: impl FnMut(&SvcTlsHot, &SvcTlsCold, usize, u32, usize) -> Option<R>, on_root_uniso: impl FnOnce(usize) -> Option<R>,
+  ) -> Option<R> {
+    let (name_hash, tid, iso_id, ctx_ptr) = (const { hash_str_const(S::NAME) }, TypeId::of::<S>(), ctx.inner.isolate_id, ctx.inner_ptr());
+    if ctx.inner.is_root_fiber {
+      if iso_id == 0 && !use_tls_for_root {
+        return on_root_uniso(self.shard_idx(name_hash, RealmId::SHARED));
+      }
+      return self.scan_tls_set(svc_tls_set(self.id, name_hash, ctx_ptr), ctx_ptr, iso_id, tid, |_, _, _| true, on_hit);
+    }
+    let (fiber, set_idx) = (ctx.fiber(), svc_tls_set(self.id, name_hash, ctx_ptr));
+    let fid = fiber.id();
+    if ctx.inner.is_derived_root {
+      return self.scan_tls_set(set_idx, ctx_ptr, iso_id, tid, |_, co, _| co.adm_fiber_id.get() == fid && fiber.is_active_or_unloading(), on_hit);
+    }
+    let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
+    let ep_tag = se ^ ve.rotate_left(32);
+    self.scan_tls_set(set_idx, ctx_ptr, iso_id, tid, |_, co, sf| co.adm_fiber_id.get() == fid && co.adm_ep_tag.get() == ep_tag && Self::check_tls_adm(co, sf, fiber), on_hit)
   }
   #[inline(always)]
   fn fast_typed_slot<S: Service>(&self, ctx: &Context) -> Option<(usize, RealmId)> {
@@ -149,7 +131,8 @@ impl ServiceRegistryInner {
       sync => self.materialize_data(ctx, binding, sync),
     }
   }
-  pub(super) fn lookup_slot_inner(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<BindingChain> {
+  #[inline]
+  pub(crate) fn lookup_slot(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<BindingChain> {
     self
       .resolve_named_slot(
         check_ctx,
@@ -225,39 +208,9 @@ impl ServiceRegistryInner {
   }
   #[cold]
   #[inline(never)]
-  fn try_resolve_typed_non_combined<S: Service>(&self, ctx: &Context, name_hash: u64, tid: TypeId, iso_id: u64, ctx_ptr: usize, set_idx: usize) -> Option<Scoped<S>> {
-    let hit = SVC_TLS_CACHE
-      .try_with(|c| {
-        let (hots, colds) = (&c.hot[set_idx], &c.cold[set_idx]);
-        for i in 0..2 {
-          let (h, co) = (&hots[i], &colds[i]);
-          let sf = h.shard_and_flags.get();
-          if (sf & SVC_TLS_FAST_WEAK) != 0 || h.ctx_ptr.get() != ctx_ptr || co.iso_id.get() != iso_id || co.reg_id.get() != self.id || h.tid.get() != tid {
-            continue;
-          }
-          let si = (sf as usize) & (SVC_SHARDS - 1);
-          if ctx.inner.is_root_fiber {
-            return Some((si, co.realm.get(), c.lease_shard()));
-          }
-          let fiber = ctx.fiber();
-          if co.adm_fiber_id.get() != fiber.id() {
-            continue;
-          }
-          let adm_ok = if ctx.inner.is_derived_root {
-            fiber.is_active_or_unloading()
-          } else {
-            let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
-            co.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && Self::check_tls_adm(co, sf, fiber)
-          };
-          if adm_ok {
-            return Some((si, co.realm.get(), c.lease_shard()));
-          }
-        }
-        None
-      })
-      .ok()
-      .flatten();
-    hit.and_then(|(si, realm, lease_shard)| self.lookup_typed_bucket_leased::<S>(ctx, si, realm, lease_shard).map(|lease| Scoped::from_leased(lease, ctx.clone())))
+  fn try_resolve_typed_non_combined<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
+    let (si, realm, lease_shard) = self.tls_lookup::<S, _>(ctx, true, |_, co, si, sf, ls| ((sf & SVC_TLS_FAST_WEAK) == 0).then(|| (si, co.realm.get(), ls)), |_| None)?;
+    self.lookup_typed_bucket_leased::<S>(ctx, si, realm, lease_shard).map(|lease| Scoped::from_leased(lease, ctx.clone()))
   }
   #[inline(always)]
   fn check_fast_slot(&self, ctx: &Context, hot: &SvcTlsHot, cold: &SvcTlsCold, name_hash: u64, tid: TypeId, ctx_ptr: usize) -> Option<(AnyArc, bool)> {
@@ -283,9 +236,9 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   fn try_resolve_typed_fast<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
-    let (name_hash, tid, iso_id, ctx_ptr) = (const { hash_str_const(S::NAME) }, TypeId::of::<S>(), ctx.inner.isolate_id, ctx.inner_ptr());
-    let set_idx = svc_tls_set(self.id, name_hash, ctx_ptr);
     if !S::HAS_CHECK {
+      let (name_hash, tid, ctx_ptr) = (const { hash_str_const(S::NAME) }, TypeId::of::<S>(), ctx.inner_ptr());
+      let set_idx = svc_tls_set(self.id, name_hash, ctx_ptr);
       let fast = SVC_TLS_CACHE
         .try_with(|c| {
           let si = set_idx & (SVC_TLS_SETS - 1);
@@ -313,7 +266,7 @@ impl ServiceRegistryInner {
         }
       }
     }
-    self.try_resolve_typed_non_combined::<S>(ctx, name_hash, tid, iso_id, ctx_ptr, set_idx)
+    self.try_resolve_typed_non_combined::<S>(ctx)
   }
   #[inline(always)]
   pub(super) fn resolve_typed<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {
