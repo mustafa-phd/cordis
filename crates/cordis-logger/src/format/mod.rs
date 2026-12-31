@@ -128,19 +128,60 @@ pub enum JsonLevelFormat {
   Uppercase,
 }
 
-const fn str_eq(a: &str, b: &str) -> bool {
-  let (ab, bb) = (a.as_bytes(), b.as_bytes());
-  if ab.len() != bb.len() {
+const RESERVED_JSON_KEY_ERRS: [(&str, &str); 11] = [
+  ("span_name", "json format key collides with reserved metadata key `span_name`"),
+  ("spans", "json format key collides with reserved metadata key `spans`"),
+  ("trace_id", "json format key collides with reserved metadata key `trace_id`"),
+  ("span_id", "json format key collides with reserved metadata key `span_id`"),
+  ("parent_span_id", "json format key collides with reserved metadata key `parent_span_id`"),
+  ("trace_flags", "json format key collides with reserved metadata key `trace_flags`"),
+  ("tracestate", "json format key collides with reserved metadata key `tracestate`"),
+  ("code.file.path", "json format key collides with reserved metadata key `code.file.path`"),
+  ("code.line.number", "json format key collides with reserved metadata key `code.line.number`"),
+  ("thread.id", "json format key collides with reserved metadata key `thread.id`"),
+  ("thread.name", "json format key collides with reserved metadata key `thread.name`"),
+];
+
+const fn const_str_eq(a: &str, b: &str) -> bool {
+  let (a, b) = (a.as_bytes(), b.as_bytes());
+  if a.len() != b.len() {
     return false;
   }
   let mut i = 0;
-  while i < ab.len() {
-    if ab[i] != bb[i] {
+  while i < a.len() {
+    if a[i] != b[i] {
       return false;
     }
     i += 1;
   }
   true
+}
+
+const fn dup_json_key_err(i: usize, j: usize) -> &'static str {
+  match (i, j) {
+    (0, 1) => "duplicate json format key: `sn_key` and `timestamp_key`",
+    (0, 2) => "duplicate json format key: `sn_key` and `name_key`",
+    (0, 3) => "duplicate json format key: `sn_key` and `type_key`",
+    (0, 4) => "duplicate json format key: `sn_key` and `level_key`",
+    (0, 5) => "duplicate json format key: `sn_key` and `args_key`",
+    (0, 6) => "duplicate json format key: `sn_key` and `bindings_key`",
+    (1, 2) => "duplicate json format key: `timestamp_key` and `name_key`",
+    (1, 3) => "duplicate json format key: `timestamp_key` and `type_key`",
+    (1, 4) => "duplicate json format key: `timestamp_key` and `level_key`",
+    (1, 5) => "duplicate json format key: `timestamp_key` and `args_key`",
+    (1, 6) => "duplicate json format key: `timestamp_key` and `bindings_key`",
+    (2, 3) => "duplicate json format key: `name_key` and `type_key`",
+    (2, 4) => "duplicate json format key: `name_key` and `level_key`",
+    (2, 5) => "duplicate json format key: `name_key` and `args_key`",
+    (2, 6) => "duplicate json format key: `name_key` and `bindings_key`",
+    (3, 4) => "duplicate json format key: `type_key` and `level_key`",
+    (3, 5) => "duplicate json format key: `type_key` and `args_key`",
+    (3, 6) => "duplicate json format key: `type_key` and `bindings_key`",
+    (4, 5) => "duplicate json format key: `level_key` and `args_key`",
+    (4, 6) => "duplicate json format key: `level_key` and `bindings_key`",
+    (5, 6) => "duplicate json format key: `args_key` and `bindings_key`",
+    _ => "duplicate json format key",
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -160,15 +201,6 @@ impl Default for JsonFormatOptions {
   }
 }
 impl JsonFormatOptions {
-  pub const RESERVED_METADATA_KEYS: [&'static str; 11] =
-    ["span_name", "spans", "trace_id", "span_id", "parent_span_id", "trace_flags", "tracestate", "code.file.path", "code.line.number", "thread.id", "thread.name"];
-  const RESERVED_METADATA_ERRORS: [&'static str; 11] = [
-    "JSON format key collides with reserved metadata key `span_name`", "JSON format key collides with reserved metadata key `spans`", "JSON format key collides with reserved metadata key `trace_id`",
-    "JSON format key collides with reserved metadata key `span_id`", "JSON format key collides with reserved metadata key `parent_span_id`",
-    "JSON format key collides with reserved metadata key `trace_flags`", "JSON format key collides with reserved metadata key `tracestate`",
-    "JSON format key collides with reserved metadata key `code.file.path`", "JSON format key collides with reserved metadata key `code.line.number`",
-    "JSON format key collides with reserved metadata key `thread.id`", "JSON format key collides with reserved metadata key `thread.name`",
-  ];
   pub const CORDIS: Self =
     Self { sn_key: "sn", timestamp_key: "ts", name_key: "name", type_key: "type", level_key: "level", args_key: "args", bindings_key: Some("bindings"), level_format: JsonLevelFormat::Numeric };
   pub const GCP: Self =
@@ -206,26 +238,33 @@ impl JsonFormatOptions {
     self
   }
   pub const fn validate(&self) -> Result<(), &'static str> {
-    let bindings = match self.bindings_key {
-      Some(key) => key,
-      None => "",
-    };
-    let keys = [self.sn_key, self.timestamp_key, self.name_key, self.type_key, self.level_key, self.args_key, bindings];
+    let keys = [
+      self.sn_key,
+      self.timestamp_key,
+      self.name_key,
+      self.type_key,
+      self.level_key,
+      self.args_key,
+      match self.bindings_key {
+        Some(k) => k,
+        None => "",
+      },
+    ];
     let mut i = 0;
     while i < keys.len() {
       let key = keys[i];
       if !key.is_empty() {
         let mut r = 0;
-        while r < Self::RESERVED_METADATA_KEYS.len() {
-          if str_eq(key, Self::RESERVED_METADATA_KEYS[r]) {
-            return Err(Self::RESERVED_METADATA_ERRORS[r]);
+        while r < RESERVED_JSON_KEY_ERRS.len() {
+          if const_str_eq(key, RESERVED_JSON_KEY_ERRS[r].0) {
+            return Err(RESERVED_JSON_KEY_ERRS[r].1);
           }
           r += 1;
         }
         let mut j = i + 1;
         while j < keys.len() {
-          if !keys[j].is_empty() && str_eq(key, keys[j]) {
-            return Err("duplicate configured JSON format key");
+          if !keys[j].is_empty() && const_str_eq(key, keys[j]) {
+            return Err(dup_json_key_err(i, j));
           }
           j += 1;
         }
@@ -236,8 +275,10 @@ impl JsonFormatOptions {
   }
 }
 
-const _: () = assert!(JsonFormatOptions::CORDIS.validate().is_ok());
-const _: () = assert!(JsonFormatOptions::GCP.validate().is_ok());
+const _: () = {
+  assert!(JsonFormatOptions::CORDIS.validate().is_ok());
+  assert!(JsonFormatOptions::GCP.validate().is_ok());
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatOptions {

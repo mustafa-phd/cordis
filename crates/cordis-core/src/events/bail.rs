@@ -19,14 +19,14 @@ use std::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
   },
-  task::Context as TaskContext,
+  task::{Context as TaskContext, Poll},
 };
 
 fn abort_err(sig: &AbortSignal) -> CoreError {
   sig.reason().map_or(CoreError::Aborted, CoreError::Custom)
 }
 pub(super) fn wait_with<T: Send + 'static>(
-  signal: Option<AbortSignal>, reg: impl FnOnce(Mutex<Option<tokio::sync::oneshot::Sender<T>>>) -> Result<Disposable, CoreError>,
+  signal: Option<AbortSignal>, reg: impl FnOnce(Mutex<Option<tokio::sync::oneshot::Sender<Result<T, CoreError>>>>) -> Result<Disposable, CoreError>,
 ) -> BoxFuture<'static, Result<T, CoreError>> {
   if let Some(sig) = signal.as_ref().filter(|s| s.is_aborted()) {
     return Box::pin(ready(Err(abort_err(sig))));
@@ -41,15 +41,15 @@ pub(super) fn wait_with<T: Send + 'static>(
     let _guard = guard;
     match signal {
       Some(sig) => match futures_util::future::select(rx, std::pin::pin!(sig.aborted())).await {
-        Either::Left((res, _)) => res.map_err(|_| CoreError::Disposed),
+        Either::Left((res, _)) => res.unwrap_or(Err(CoreError::Disposed)),
         Either::Right(((), _)) => Err(abort_err(&sig)),
       },
-      None => rx.await.map_err(|_| CoreError::Disposed),
+      None => rx.await.unwrap_or(Err(CoreError::Disposed)),
     }
   })
 }
 
-pub(super) struct WaitWhenState<T, P>(&'static str, P, Mutex<Option<tokio::sync::oneshot::Sender<T>>>, Arc<OnceLock<WeakDisposable>>, Arc<AtomicBool>);
+pub(super) struct WaitWhenState<T, P>(&'static str, P, Mutex<Option<tokio::sync::oneshot::Sender<Result<T, CoreError>>>>, Arc<OnceLock<WeakDisposable>>, Arc<AtomicBool>);
 impl<T, P> WaitWhenState<T, P> {
   pub(super) fn handle<V, R: ?Sized>(&self, val: V, pred_ref: impl FnOnce(&V) -> &R, into_val: impl FnOnce(V) -> T) -> Result<(), CoreError>
   where
@@ -60,14 +60,16 @@ impl<T, P> WaitWhenState<T, P> {
     }
     let res = catch_sync(self.0, || Ok((self.1)(pred_ref(&val))));
     let send_val = match &res {
-      Ok(true) => Some(into_val(val)),
+      Ok(true) => Ok(into_val(val)),
       Ok(false) => return Ok(()),
-      Err(_) => None,
+      Err(err) => Err(err.clone()),
     };
     let sender = lock(&self.2).take();
-    if sender.is_some() || send_val.is_none() {
+    if sender.is_some() || send_val.is_err() {
       self.4.store(true, Ordering::SeqCst);
-      _ = sender.zip(send_val).map(|(s, v)| s.send(v));
+      if let Some(s) = sender {
+        _ = s.send(send_val);
+      }
       if let Some(disp) = self.3.get() {
         disp.dispose_sync();
       }
@@ -107,8 +109,7 @@ macro_rules! run_bail_loop {
   }};
 }
 
-type BailAsyncPending<P, R> = (Arc<HookSnap>, usize, Option<Arc<P>>, CatchFuture<Result<Option<R>, CoreError>>);
-type FastBailAsyncPoll<P, R> = Result<Result<Option<R>, CoreError>, Box<BailAsyncPending<P, R>>>;
+type BailAsyncStep<R> = Result<Result<Option<R>, CoreError>, (usize, CatchFuture<Result<Option<R>, CoreError>>)>;
 
 impl Context {
   #[inline(always)]
@@ -173,51 +174,83 @@ impl Context {
   pub(super) fn bail_inner<const TRACED: bool, E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static>(
     &self, payload: &E::Payload,
   ) -> (Result<Option<R>, CoreError>, Option<TraceOutput>) {
-    let Some(_depth) = SyncDepthGuard::enter() else {
-      return (Err(CoreError::custom(SyncDepthGuard::depth_err(E::NAME))), TRACED.then(|| self.depth_limit_trace(E::NAME, EventListenerKind::Sync)));
-    };
-    let bus = &self.inner.root.events;
-    let nh = const { hash_str_const(E::NAME) };
-    let shard = bus.shard_hashed(nh);
-    if !TRACED
-      && let Ok(opt) = bus.try_fast_snap::<E, _>(shard, nh, None, |snap| {
-        Ok(Self::run_fast_bail_sync::<E, R>(shard, snap, &self.inner.scope, payload).unwrap_or_else(|| self.run_bail_sync_entries::<false, E, R>(&snap.entries, payload).0))
-      })
-    {
-      return (opt.unwrap_or(Ok(None)), None);
-    }
-    shard.load_topic_snap(E::NAME).map_or_else(
-      || (Ok(None), TRACED.then(|| (DispatchReport::empty(E::NAME), Vec::new(), Vec::new()))),
-      |s| {
-        if !TRACED && let Some(res) = Self::run_fast_bail_sync::<E, R>(shard, &s, &self.inner.scope, payload) {
-          return (res, None);
+    SyncDepthGuard::with_tls_depth(
+      |tls| {
+        let bus = &self.inner.root.events;
+        let nh = const { hash_str_const(E::NAME) };
+        let shard = bus.shard_hashed(nh);
+        if !TRACED
+          && let Ok(opt) = bus.try_fast_snap_with_tls::<E, _>(tls, shard, nh, None, |snap| {
+            Ok(Self::run_fast_bail_sync::<E, R>(shard, snap, &self.inner.scope, payload).unwrap_or_else(|| self.run_bail_sync_entries::<false, E, R>(&snap.entries, payload).0))
+          })
+        {
+          return (opt.unwrap_or(Ok(None)), None);
         }
-        self.run_bail_sync_entries::<TRACED, E, R>(&s.entries, payload)
+        shard.load_topic_snap(E::NAME).map_or_else(
+          || (Ok(None), TRACED.then(|| (DispatchReport::empty(E::NAME), Vec::new(), Vec::new()))),
+          |s| {
+            if !TRACED && let Some(res) = Self::run_fast_bail_sync::<E, R>(shard, &s, &self.inner.scope, payload) {
+              return (res, None);
+            }
+            self.run_bail_sync_entries::<TRACED, E, R>(&s.entries, payload)
+          },
+        )
       },
+      || (Err(CoreError::custom(SyncDepthGuard::depth_err(E::NAME))), TRACED.then(|| self.depth_limit_trace(E::NAME, EventListenerKind::Sync))),
     )
   }
   #[inline(always)]
   fn poll_fast_bail_async<P: 'static, R: Send + Sync + 'static>(
-    cx: &mut TaskContext<'_>, snap: &Arc<HookSnap>, shard_ep: &AtomicU64, scope: &Scope, start_idx: usize, fast: &[TypedAsync<P, Option<R>>], payload: Arc<P>,
-  ) -> FastBailAsyncPoll<P, R> {
-    let (all_unscoped, target_scope, snap_ep, len) = (snap.all_unscoped(), &*scope.0, snap.dispose_epoch(), fast.len());
-    if start_idx < len {
-      let last = len - 1;
+    cx: &mut TaskContext<'_>, snap: &HookSnap, shard_ep: &AtomicU64, scope: &Scope, start_idx: usize, fast: &[TypedAsync<P, Option<R>>], payload: &mut Option<Arc<P>>,
+  ) -> BailAsyncStep<R> {
+    let len = fast.len();
+    if start_idx >= len {
+      return Ok(Ok(None));
+    }
+    let last = len - 1;
+    let snap_ep = snap.dispose_epoch();
+    if TypeId::of::<P>() != TypeId::of::<FiberErrorReport>() && (shard_ep.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
       for (off, f) in fast[start_idx..last].iter().enumerate() {
         let i = start_idx + off;
-        if EventBus::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, i, payload.as_ref()) {
-          match f(Arc::clone(&payload), cx) {
-            PollStep::Ready(Ok(None)) => {}
-            PollStep::Ready(res) => return Ok(res),
-            PollStep::Pending(fut) => return Err(Box::new((Arc::clone(snap), i + 1, Some(payload), fut))),
-          }
+        if off != 0 && shard_ep.load(Ordering::Relaxed) != snap_ep && !EventBus::check_entry_alive_cold(&snap.entries, i) {
+          continue;
+        }
+        let Some(p) = payload.as_ref().map(Arc::clone) else { return Ok(Ok(None)) };
+        match f(p, cx) {
+          PollStep::Ready(Ok(None)) => {}
+          PollStep::Ready(res) => return Ok(res),
+          PollStep::Pending(fut) => return Err((i + 1, fut)),
         }
       }
-      if EventBus::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, last, payload.as_ref()) {
-        match fast[last](payload, cx) {
+      if (start_idx == last || shard_ep.load(Ordering::Relaxed) == snap_ep || EventBus::check_entry_alive_cold(&snap.entries, last))
+        && let Some(p) = payload.take()
+      {
+        match fast[last](p, cx) {
           PollStep::Ready(res) => return Ok(res),
-          PollStep::Pending(fut) => return Err(Box::new((Arc::clone(snap), len, None, fut))),
+          PollStep::Pending(fut) => return Err((len, fut)),
         }
+      }
+      return Ok(Ok(None));
+    }
+    let (all_unscoped, target_scope) = (snap.all_unscoped(), &*scope.0);
+    for (off, f) in fast[start_idx..last].iter().enumerate() {
+      let i = start_idx + off;
+      let Some(p_ref) = payload.as_ref() else { return Ok(Ok(None)) };
+      if EventBus::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, i, p_ref.as_ref()) {
+        match f(Arc::clone(p_ref), cx) {
+          PollStep::Ready(Ok(None)) => {}
+          PollStep::Ready(res) => return Ok(res),
+          PollStep::Pending(fut) => return Err((i + 1, fut)),
+        }
+      }
+    }
+    if let Some(p_ref) = payload.as_ref()
+      && EventBus::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, last, p_ref.as_ref())
+      && let Some(p) = payload.take()
+    {
+      match fast[last](p, cx) {
+        PollStep::Ready(res) => return Ok(res),
+        PollStep::Pending(fut) => return Err((len, fut)),
       }
     }
     Ok(Ok(None))
@@ -242,15 +275,26 @@ impl Context {
             PollStep::Pending(fut) => Err(Box::new((Arc::clone(snap), 1, None, fut))),
           });
         }
-        Some(Self::poll_fast_bail_async(cx, snap, &shard.dispose_epoch, &ctx.inner.scope, 0, fast.as_slice(), inp.take()?))
+        let mut p = inp.take();
+        Some(match Self::poll_fast_bail_async(cx, snap, &shard.dispose_epoch, &ctx.inner.scope, 0, fast.as_slice(), &mut p) {
+          Ok(res) => Ok(res),
+          Err((next_idx, fut)) => Err(Box::new((Arc::clone(snap), next_idx, p, fut))),
+        })
       },
       |pm, cx| pm.3.as_mut().poll(cx),
       |ctx, shard, pm, step, cx| match step {
-        Ok(None) => match (pm.2.take(), pm.0.output_fast::<TypedAsync<E::Payload, Option<R>>>(EventListenerKind::Async)) {
-          (Some(p), Some(fast)) => Self::poll_fast_bail_async(cx, &pm.0, &shard.dispose_epoch, &ctx.inner.scope, pm.1, fast.as_slice(), p),
-          _ => Ok(Ok(None)),
+        Ok(None) => match pm.0.output_fast::<TypedAsync<E::Payload, Option<R>>>(EventListenerKind::Async) {
+          Some(fast) if pm.2.is_some() => match Self::poll_fast_bail_async(cx, &pm.0, &shard.dispose_epoch, &ctx.inner.scope, pm.1, fast.as_slice(), &mut pm.2) {
+            Ok(res) => Poll::Ready(res),
+            Err((next_idx, fut)) => {
+              pm.1 = next_idx;
+              pm.3 = fut;
+              Poll::Pending
+            }
+          },
+          _ => Poll::Ready(Ok(None)),
         },
-        res => Ok(res),
+        res => Poll::Ready(res),
       },
       |ctx, p| Box::pin(async move { dispatch_traced!(&ctx.inner.root.events, &ctx.inner.scope, ctx.fiber().ancestor_ids(), |T| ctx.bail_async_inner::<T, E, R>(p).await) }),
     )

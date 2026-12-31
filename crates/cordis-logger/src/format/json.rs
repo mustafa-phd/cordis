@@ -254,7 +254,7 @@ impl Serialize for JsonEnvelope<'_> {
 
 pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
   if opts.json != JsonFormatOptions::CORDIS && opts.json != JsonFormatOptions::GCP {
-    opts.json.validate()?;
+    opts.json.validate().map_err(str::to_owned)?;
   }
   let max_bytes = scratch.max_bytes;
   let iso_ok = opts.timestamps && !matches!(opts.timestamp_format, TimestampFormat::EpochMs) && scratch.update_civil_ts(msg.ts);

@@ -46,6 +46,7 @@ pub(super) const MAX_WILDCARD_MULTI_SEGMENTS: usize = 16;
 pub(super) const STATE_DEAD: usize = 0;
 pub(super) const STATE_UNBOUNDED: usize = usize::MAX;
 const DEFAULT_MAX_TRACE_DISPATCHES: usize = 4096;
+const MAX_DROPPED_TRACE_LOG: usize = 4096;
 const MAX_DROPPED_TRACE_ORIGINS: usize = 4096;
 const MAX_SYNC_EMIT_DEPTH: u16 = 64;
 pub(super) static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
@@ -142,16 +143,22 @@ impl SyncDepthGuard {
     })
   }
   #[inline(always)]
-  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
+  pub(super) fn with_tls_depth<R>(f: impl FnOnce(&EventTlsState) -> R, on_limit: impl FnOnce() -> R) -> R {
     EVENT_TLS.with(|tls| {
       let d = tls.depth.get();
       if d >= MAX_SYNC_EMIT_DEPTH {
-        on_limit();
-        return Err(EventBus::make_agg_err(name, vec![Self::depth_err(name)]));
+        return on_limit();
       }
       tls.depth.set(d.wrapping_add(1));
       let _reset = ResetDepth(&tls.depth, d);
       f(tls)
+    })
+  }
+  #[inline(always)]
+  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
+    Self::with_tls_depth(f, || {
+      on_limit();
+      Err(EventBus::make_agg_err(name, vec![Self::depth_err(name)]))
     })
   }
   #[inline(always)]
@@ -622,6 +629,12 @@ pub(super) struct TracedDispatch {
   pub(super) skipped_fibers: Vec<IdPath>,
 }
 
+pub(super) struct DroppedTrace {
+  pub(super) seq: u64,
+  pub(super) scope: Scope,
+  pub(super) emitter: IdPath,
+}
+
 pub(super) struct TracerState {
   pub(super) manual_enabled: bool,
   pub(super) sessions: usize,
@@ -629,11 +642,25 @@ pub(super) struct TracerState {
   pub(super) manual_start_seq: u64,
   pub(super) max_dispatches: usize,
   pub(super) dispatches: VecDeque<TracedDispatch>,
-  pub(super) dropped_by_origin: FastMap<(Scope, IdPath), u64>,
+  pub(super) dropped_log: VecDeque<DroppedTrace>,
+  pub(super) overflow_by_origin: FastMap<(Scope, IdPath), (u64, u64)>,
+  pub(super) overflow_untracked: u64,
+  pub(super) overflow_untracked_max_seq: u64,
 }
 impl Default for TracerState {
   fn default() -> Self {
-    Self { manual_enabled: false, sessions: 0, base_seq: 0, manual_start_seq: 0, max_dispatches: DEFAULT_MAX_TRACE_DISPATCHES, dispatches: VecDeque::new(), dropped_by_origin: FastMap::default() }
+    Self {
+      manual_enabled: false,
+      sessions: 0,
+      base_seq: 0,
+      manual_start_seq: 0,
+      max_dispatches: DEFAULT_MAX_TRACE_DISPATCHES,
+      dispatches: VecDeque::new(),
+      dropped_log: VecDeque::new(),
+      overflow_by_origin: FastMap::default(),
+      overflow_untracked: 0,
+      overflow_untracked_max_seq: 0,
+    }
   }
 }
 impl TracerState {
@@ -641,25 +668,42 @@ impl TracerState {
     active() -> bool => |s| s.manual_enabled || s.sessions > 0;
     next_seq() -> u64 => |s| s.base_seq + s.dispatches.len() as u64;
   );
-  pub(super) fn record_drop(&mut self, seq: u64, scope: &Scope, emitter: &IdPath) {
-    if seq < self.manual_start_seq {
-      return;
+  pub(super) fn record_drop(&mut self, seq: u64, scope: Scope, emitter: IdPath) {
+    if self.dropped_log.len() >= MAX_DROPPED_TRACE_LOG
+      && let Some(old) = self.dropped_log.pop_front()
+    {
+      let key = (old.scope, old.emitter);
+      if let Some((count, max_seq)) = self.overflow_by_origin.get_mut(&key) {
+        *count += 1;
+        *max_seq = (*max_seq).max(old.seq);
+      } else if self.overflow_by_origin.len() < MAX_DROPPED_TRACE_ORIGINS {
+        self.overflow_by_origin.insert(key, (1, old.seq));
+      } else {
+        self.overflow_untracked += 1;
+        self.overflow_untracked_max_seq = self.overflow_untracked_max_seq.max(old.seq);
+      }
     }
-    let key = (scope.clone(), emitter.clone());
-    if let Some(count) = self.dropped_by_origin.get_mut(&key) {
-      *count += 1;
-    } else if self.dropped_by_origin.len() < MAX_DROPPED_TRACE_ORIGINS {
-      self.dropped_by_origin.insert(key, 1);
-    }
+    self.dropped_log.push_back(DroppedTrace { seq, scope, emitter });
   }
   pub(super) fn dropped_for(&self, eff: u64, scope: &Scope, caller_fiber: Option<&IdPath>) -> u64 {
     if self.base_seq <= eff {
       return 0;
     }
+    let max_in_window = self.base_seq - eff;
     if scope.0.is_empty() && caller_fiber.is_none() {
-      return self.base_seq - eff;
+      return max_in_window;
     }
-    self.dropped_by_origin.iter().filter(|((s, emitter), _)| scope.hears(s) && caller_fiber.is_none_or(|cf| cf.is_ancestor_of(emitter))).map(|(_, &n)| n).sum()
+    let start = self.dropped_log.partition_point(|d| d.seq < eff);
+    let mut count = self.dropped_log.range(start..).filter(|d| scope.hears(&d.scope) && caller_fiber.is_none_or(|cf| cf.is_ancestor_of(&d.emitter))).count() as u64;
+    if !self.overflow_by_origin.is_empty() {
+      count = count.saturating_add(
+        self.overflow_by_origin.iter().filter(|((s, emitter), (_, max_seq))| *max_seq >= eff && scope.hears(s) && caller_fiber.is_none_or(|cf| cf.is_ancestor_of(emitter))).map(|(_, &(n, _))| n).sum(),
+      );
+    }
+    if self.overflow_untracked > 0 && self.overflow_untracked_max_seq >= eff {
+      count = count.saturating_add(self.overflow_untracked);
+    }
+    count.min(max_in_window)
   }
   pub(super) fn trim_to(&mut self, cap: usize) {
     let n = self.dispatches.len().saturating_sub(cap);
@@ -667,7 +711,7 @@ impl TracerState {
       if let Some(td) = self.dispatches.pop_front() {
         let seq = self.base_seq;
         self.base_seq += 1;
-        self.record_drop(seq, &td.scope, &td.emitter);
+        self.record_drop(seq, td.scope, td.emitter);
       }
     }
   }
@@ -675,7 +719,10 @@ impl TracerState {
     let next = self.next_seq();
     (self.base_seq, self.manual_start_seq) = (next, next);
     self.dispatches.clear();
-    self.dropped_by_origin.clear();
+    self.dropped_log.clear();
+    self.overflow_by_origin.clear();
+    self.overflow_untracked = 0;
+    self.overflow_untracked_max_seq = 0;
   }
 }
 

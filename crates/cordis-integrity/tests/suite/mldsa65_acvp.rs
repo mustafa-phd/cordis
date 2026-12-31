@@ -1,0 +1,250 @@
+use cordis_integrity::codec::decode_hex_bytes;
+use cordis_integrity::{IntegrityError, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65Signature};
+use fips204::ml_dsa_65;
+use fips204::traits::{SerDes, Verifier};
+use serde::Deserialize;
+
+const FIXTURE_JSON: &str = include_str!("../fixtures/mldsa65_acvp_sigver.json");
+const C_TILDE_LEN: usize = 48;
+const Z_POLY_BYTES: usize = 640;
+const K: usize = 6;
+const L: usize = 5;
+const OMEGA: usize = 55;
+const HINT_OFFSET: usize = C_TILDE_LEN + L * Z_POLY_BYTES;
+const GAMMA1: u32 = 1 << 19;
+const BETA: u32 = 49 * 4;
+
+#[derive(Deserialize)]
+struct AcvpFixture {
+  algorithm: String,
+  mode: String,
+  revision: String,
+  parameter_set: String,
+  signature_interface: String,
+  pre_hash: String,
+  vectors: Vec<AcvpVector>,
+}
+
+#[derive(Deserialize)]
+struct AcvpVector {
+  id: String,
+  source: String,
+  tg_id: u32,
+  tc_id: u32,
+  reason: String,
+  expected: bool,
+  pk: String,
+  message: String,
+  context: String,
+  signature: String,
+}
+
+fn load_fixture() -> AcvpFixture {
+  let fixture: AcvpFixture = serde_json::from_str(FIXTURE_JSON).expect("valid ML-DSA-65 ACVP JSON fixture");
+  assert_eq!(fixture.algorithm, "ML-DSA");
+  assert_eq!(fixture.mode, "sigVer");
+  assert_eq!(fixture.revision, "FIPS204");
+  assert_eq!(fixture.parameter_set, "ML-DSA-65");
+  assert_eq!(fixture.signature_interface, "external");
+  assert_eq!(fixture.pre_hash, "pure");
+  assert!(!fixture.vectors.is_empty());
+  fixture
+}
+
+fn decode_vector(vec: &AcvpVector) -> (MlDsa65PublicKey, ml_dsa_65::PublicKey, Vec<u8>, Vec<u8>, MlDsa65Signature) {
+  let pk_bytes = decode_hex_bytes(&vec.pk).expect("valid pk hex");
+  let msg = decode_hex_bytes(&vec.message).expect("valid message hex");
+  let ctx = decode_hex_bytes(&vec.context).expect("valid context hex");
+  let sig_bytes = decode_hex_bytes(&vec.signature).expect("valid signature hex");
+
+  let pk = MlDsa65PublicKey::try_from_slice(&pk_bytes).expect("valid ML-DSA-65 public key");
+  let pk_arr: [u8; ml_dsa_65::PK_LEN] = pk_bytes.try_into().expect("exact ML-DSA-65 pk length");
+  let ref_pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).expect("valid fips204 ML-DSA-65 public key");
+  let sig = MlDsa65Signature::try_from_slice(&sig_bytes).expect("valid ML-DSA-65 signature length");
+  (pk, ref_pk, msg, ctx, sig)
+}
+
+fn pack_z_coeff(sig: &mut [u8; ML_DSA_65_SIGNATURE_LEN], poly: usize, coeff_idx: usize, t: u32) {
+  assert!(poly < L && coeff_idx < 256 && t < (1 << 20));
+  let base = C_TILDE_LEN + poly * Z_POLY_BYTES + (coeff_idx / 2) * 5;
+  if coeff_idx.is_multiple_of(2) {
+    sig[base] = (t & 0xFF) as u8;
+    sig[base + 1] = ((t >> 8) & 0xFF) as u8;
+    sig[base + 2] = (sig[base + 2] & 0xF0) | (((t >> 16) & 0x0F) as u8);
+  } else {
+    sig[base + 2] = (sig[base + 2] & 0x0F) | (((t & 0x0F) << 4) as u8);
+    sig[base + 3] = ((t >> 4) & 0xFF) as u8;
+    sig[base + 4] = ((t >> 12) & 0xFF) as u8;
+  }
+}
+
+fn assert_rejects_and_matches_ref(pk: &MlDsa65PublicKey, ref_pk: &ml_dsa_65::PublicKey, msg: &[u8], sig_bytes: [u8; ML_DSA_65_SIGNATURE_LEN], ctx: &[u8], label: &str) {
+  let sig = MlDsa65Signature::from_bytes(sig_bytes);
+  assert!(!pk.verify(msg, &sig, ctx), "{label}: cordis verify must reject");
+  assert_eq!(pk.verify_strict(msg, &sig, ctx), Err(IntegrityError::VerificationFailed), "{label}: cordis verify_strict must return VerificationFailed");
+  assert!(!ref_pk.verify(msg, &sig_bytes, ctx), "{label}: fips204 reference verify must also reject");
+}
+
+#[test]
+fn mldsa65_acvp_sigver_vectors_and_fips204_crosscheck() {
+  let fixture = load_fixture();
+  let mut saw_valid_empty_ctx = false;
+  let mut saw_valid_non_empty_ctx = false;
+  let mut saw_invalid = 0usize;
+
+  for v in &fixture.vectors {
+    let (pk, ref_pk, msg, ctx, sig) = decode_vector(v);
+    let actual = pk.verify(&msg, &sig, &ctx);
+    let ref_actual = ref_pk.verify(&msg, sig.as_bytes(), &ctx);
+
+    assert_eq!(actual, v.expected, "vector {} (source={}, tg={}, tc={}, reason={}): cordis verify mismatch", v.id, v.source, v.tg_id, v.tc_id, v.reason);
+    assert_eq!(ref_actual, v.expected, "vector {} (source={}, tg={}, tc={}, reason={}): fips204 verify mismatch", v.id, v.source, v.tg_id, v.tc_id, v.reason);
+
+    let strict = pk.verify_strict(&msg, &sig, &ctx);
+    if v.expected {
+      assert_eq!(strict, Ok(()), "vector {}: verify_strict must succeed", v.id);
+      if ctx.is_empty() {
+        saw_valid_empty_ctx = true;
+      } else {
+        saw_valid_non_empty_ctx = true;
+      }
+    } else {
+      assert_eq!(strict, Err(IntegrityError::VerificationFailed), "vector {}: verify_strict must return VerificationFailed", v.id);
+      saw_invalid += 1;
+    }
+  }
+
+  assert!(saw_valid_empty_ctx, "fixture must contain at least one valid empty-context vector");
+  assert!(saw_valid_non_empty_ctx, "fixture must contain at least one valid non-empty-context vector");
+  assert!(saw_invalid >= 6, "fixture must contain negative vectors for all rejection categories");
+}
+
+#[test]
+fn mldsa65_z_norm_exact_boundaries() {
+  let fixture = load_fixture();
+  let base_vec = fixture.vectors.iter().find(|v| v.expected && !v.context.is_empty()).expect("valid base ACVP vector");
+  let (pk, ref_pk, msg, ctx, base_sig) = decode_vector(base_vec);
+  assert!(pk.verify(&msg, &base_sig, &ctx));
+  assert!(ref_pk.verify(&msg, base_sig.as_bytes(), &ctx));
+
+  // FIPS 204 ML-DSA-65 requires ||z||_inf < GAMMA1 - BETA, where z = GAMMA1 - t.
+  // Valid encoded range is t in [BETA + 1, 2 * GAMMA1 - BETA - 1].
+  // Out-of-range boundary values are t = BETA (z = GAMMA1 - BETA) and t = 2 * GAMMA1 - BETA (z = -(GAMMA1 - BETA)).
+  let boundary_values = [
+    (0u32, "t=0 (max positive out-of-range)"),
+    (BETA, "t=BETA (exact lower rejected boundary)"),
+    (BETA + 1, "t=BETA+1 (exact lower accepted boundary)"),
+    (2 * GAMMA1 - BETA - 1, "t=2*GAMMA1-BETA-1 (exact upper accepted boundary)"),
+    (2 * GAMMA1 - BETA, "t=2*GAMMA1-BETA (exact upper rejected boundary)"),
+    ((1 << 20) - 1, "t=2^20-1 (max negative out-of-range)"),
+  ];
+
+  for (poly, coeff_idx) in [(0usize, 0usize), (0, 1), (L - 1, 254), (L - 1, 255)] {
+    for (t, desc) in boundary_values {
+      let mut mutated = *base_sig.as_bytes();
+      pack_z_coeff(&mut mutated, poly, coeff_idx, t);
+      assert_ne!(mutated, *base_sig.as_bytes(), "mutation must modify signature bytes");
+      let label = format!("poly={poly}, coeff={coeff_idx}, {desc}");
+      assert_rejects_and_matches_ref(&pk, &ref_pk, &msg, mutated, &ctx, &label);
+    }
+  }
+}
+
+#[test]
+fn mldsa65_hint_weight_and_encoding_boundaries() {
+  let fixture = load_fixture();
+  let base_vec = fixture.vectors.iter().find(|v| v.expected && !v.context.is_empty()).expect("valid base ACVP vector");
+  let (pk, ref_pk, msg, ctx, base_sig) = decode_vector(base_vec);
+  assert!(pk.verify(&msg, &base_sig, &ctx));
+
+  // 1. Exact maximum hint weight OMEGA = 55 with strictly increasing indices per polynomial.
+  let mut weight_55 = *base_sig.as_bytes();
+  let hint = &mut weight_55[HINT_OFFSET..];
+  for (i, slot) in hint[..OMEGA].iter_mut().enumerate() {
+    *slot = i as u8;
+  }
+  hint[OMEGA..OMEGA + K].copy_from_slice(&[10, 20, 30, 40, 50, OMEGA as u8]);
+  assert_rejects_and_matches_ref(&pk, &ref_pk, &msg, weight_55, &ctx, "hint weight OMEGA=55 (valid structure, mismatched commitment)");
+
+  // 2. Excess hint weight OMEGA + 1 = 56 in final polynomial and first polynomial.
+  for (poly_idx, val) in [(K - 1, (OMEGA + 1) as u8), (0, (OMEGA + 1) as u8), (K - 1, 255u8)] {
+    let mut excess = *base_sig.as_bytes();
+    excess[HINT_OFFSET + OMEGA + poly_idx] = val;
+    assert_rejects_and_matches_ref(&pk, &ref_pk, &msg, excess, &ctx, &format!("excess hint count poly={poly_idx} end={val}"));
+  }
+
+  // 3. Duplicate hint indices within a polynomial (first polynomial and last polynomial).
+  let mut dup_first = *base_sig.as_bytes();
+  dup_first[HINT_OFFSET..].fill(0);
+  dup_first[HINT_OFFSET] = 17;
+  dup_first[HINT_OFFSET + 1] = 17;
+  dup_first[HINT_OFFSET + OMEGA..HINT_OFFSET + OMEGA + K].fill(2);
+  assert_rejects_and_matches_ref(&pk, &ref_pk, &msg, dup_first, &ctx, "duplicate hint indices in poly 0");
+
+  let mut dup_last = *base_sig.as_bytes();
+  dup_last[HINT_OFFSET..].fill(0);
+  dup_last[HINT_OFFSET] = 42;
+  dup_last[HINT_OFFSET + 1] = 42;
+  dup_last[HINT_OFFSET + OMEGA + K - 1] = 2;
+  assert_rejects_and_matches_ref(&pk, &ref_pk, &msg, dup_last, &ctx, "duplicate hint indices in poly 5");
+
+  // 4. Descending hint indices within a polynomial.
+  let mut descending = *base_sig.as_bytes();
+  descending[HINT_OFFSET..].fill(0);
+  descending[HINT_OFFSET] = 25;
+  descending[HINT_OFFSET + 1] = 24;
+  descending[HINT_OFFSET + OMEGA..HINT_OFFSET + OMEGA + K].fill(2);
+  assert_rejects_and_matches_ref(&pk, &ref_pk, &msg, descending, &ctx, "descending hint indices");
+
+  // 5. Decreasing section end counters across polynomials.
+  let mut dec_ends = *base_sig.as_bytes();
+  dec_ends[HINT_OFFSET..].fill(0);
+  dec_ends[HINT_OFFSET] = 1;
+  dec_ends[HINT_OFFSET + 1] = 2;
+  dec_ends[HINT_OFFSET + 2] = 3;
+  dec_ends[HINT_OFFSET + OMEGA..HINT_OFFSET + OMEGA + K].copy_from_slice(&[3, 2, 2, 2, 2, 2]);
+  assert_rejects_and_matches_ref(&pk, &ref_pk, &msg, dec_ends, &ctx, "decreasing hint end counters");
+
+  // 6. Non-zero trailing padding bytes in [prev..OMEGA).
+  for pad_offset in [0usize, 1, OMEGA - 1] {
+    let mut nz_pad = *base_sig.as_bytes();
+    nz_pad[HINT_OFFSET..].fill(0);
+    nz_pad[HINT_OFFSET + pad_offset] = 1;
+    assert_rejects_and_matches_ref(&pk, &ref_pk, &msg, nz_pad, &ctx, &format!("non-zero trailing hint byte at offset {pad_offset}"));
+  }
+}
+
+#[test]
+fn mldsa65_context_length_boundaries() {
+  let fixture = load_fixture();
+  let empty_ctx_vec = fixture.vectors.iter().find(|v| v.expected && v.context.is_empty()).expect("valid empty-context ACVP vector");
+  let max_ctx_vec = fixture.vectors.iter().find(|v| v.expected && v.context.len() == ML_DSA_65_MAX_CONTEXT_LEN * 2).expect("valid 255-byte-context ACVP vector");
+
+  let (empty_pk, empty_ref_pk, empty_msg, empty_ctx, empty_sig) = decode_vector(empty_ctx_vec);
+  assert!(empty_ctx.is_empty());
+  assert!(empty_pk.verify(&empty_msg, &empty_sig, &empty_ctx));
+  assert_eq!(empty_pk.verify_strict(&empty_msg, &empty_sig, &empty_ctx), Ok(()));
+  assert!(empty_ref_pk.verify(&empty_msg, empty_sig.as_bytes(), &empty_ctx));
+  assert_rejects_and_matches_ref(&empty_pk, &empty_ref_pk, &empty_msg, *empty_sig.as_bytes(), &[0x00], "wrong non-empty context on empty-context sig");
+
+  let (max_pk, max_ref_pk, max_msg, max_ctx, max_sig) = decode_vector(max_ctx_vec);
+  assert_eq!(max_ctx.len(), ML_DSA_65_MAX_CONTEXT_LEN);
+  assert!(max_pk.verify(&max_msg, &max_sig, &max_ctx));
+  assert_eq!(max_pk.verify_strict(&max_msg, &max_sig, &max_ctx), Ok(()));
+  assert!(max_ref_pk.verify(&max_msg, max_sig.as_bytes(), &max_ctx));
+
+  let mut tampered_max_ctx = max_ctx.clone();
+  tampered_max_ctx[ML_DSA_65_MAX_CONTEXT_LEN - 1] ^= 0x01;
+  assert_rejects_and_matches_ref(&max_pk, &max_ref_pk, &max_msg, *max_sig.as_bytes(), &tampered_max_ctx, "tampered 255-byte context");
+
+  for oversized_len in [ML_DSA_65_MAX_CONTEXT_LEN + 1, ML_DSA_65_MAX_CONTEXT_LEN + 2, 512] {
+    let oversized_ctx = vec![0xA5u8; oversized_len];
+    assert!(!max_pk.verify(&max_msg, &max_sig, &oversized_ctx), "verify must reject context len {oversized_len}");
+    assert_eq!(
+      max_pk.verify_strict(&max_msg, &max_sig, &oversized_ctx),
+      Err(IntegrityError::ContextTooLong { actual: oversized_len }),
+      "verify_strict must return ContextTooLong for len {oversized_len}"
+    );
+    assert!(!max_ref_pk.verify(&max_msg, max_sig.as_bytes(), &oversized_ctx), "fips204 verify must reject context len {oversized_len}");
+  }
+}

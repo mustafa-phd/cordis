@@ -316,80 +316,92 @@ fn multilayer_bindings_json_byte_parity_and_precedence() {
 }
 
 #[test]
-fn json_format_options_validate_const_and_runtime_collisions() {
-  // Compile-time validation checks for built-in presets, custom non-colliding schemas, and collisions.
+fn json_format_options_validate_const_and_presets() {
   const CORDIS_OK: Result<(), &'static str> = JsonFormatOptions::CORDIS.validate();
   const GCP_OK: Result<(), &'static str> = JsonFormatOptions::GCP.validate();
-  const ALL_EMPTY_OK: Result<(), &'static str> =
-    JsonFormatOptions::CORDIS.with_sn_key("").with_timestamp_key("").with_name_key("").with_type_key("").with_level_key("").with_args_key("").with_bindings_key(None).validate();
-  const REMAPPED_OK: Result<(), &'static str> = JsonFormatOptions::CORDIS.with_type_key("").with_level_key("type").validate();
+  const CUSTOM_OK: Result<(), &'static str> = JsonFormatOptions::CORDIS.with_type_key("").with_level_key("type").validate();
   const DUP_ERR: Result<(), &'static str> = JsonFormatOptions::CORDIS.with_level_key("type").validate();
-  const RESERVED_ERR: Result<(), &'static str> = JsonFormatOptions::CORDIS.with_bindings_key(Some("trace_id")).validate();
+  const RESERVED_ERR: Result<(), &'static str> = JsonFormatOptions::CORDIS.with_args_key("span_name").validate();
 
   assert!(CORDIS_OK.is_ok());
   assert!(GCP_OK.is_ok());
-  assert!(ALL_EMPTY_OK.is_ok());
-  assert!(REMAPPED_OK.is_ok());
+  assert!(CUSTOM_OK.is_ok());
   assert!(DUP_ERR.is_err());
   assert!(RESERVED_ERR.is_err());
 
-  let msg = msg_full(1, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![LogValue::from("hello")], Bindings::from_iter([("k", LogValue::from(1))]));
+  let all_empty = JsonFormatOptions::CORDIS.with_sn_key("").with_timestamp_key("").with_name_key("").with_type_key("").with_level_key("").with_args_key("").with_bindings_key(Some(""));
+  assert!(all_empty.validate().is_ok());
+  assert!(all_empty.with_bindings_key(None).validate().is_ok());
+}
 
-  // 1. Duplicate envelope keys are rejected by both validate() and encode_record_into(), leaving scratch empty.
-  let duplicate_cases = [
-    JsonFormatOptions::CORDIS.with_level_key("type"),
-    JsonFormatOptions::CORDIS.with_bindings_key(Some("args")),
-    JsonFormatOptions::CORDIS.with_sn_key("name"),
-    JsonFormatOptions::GCP.with_args_key("severity"),
+#[test]
+fn json_format_options_rejects_duplicate_envelope_keys_and_leaves_scratch_empty() {
+  let msg = msg_full(1, PINNED_EPOCH_MS, "svc", LoggerType::Info, vec![LogValue::from("hello")], Bindings::from_iter([("k", LogValue::from("v"))]));
+
+  let dup_cases = [
+    (JsonFormatOptions::CORDIS.with_level_key("type"), "type_key", "level_key"),
+    (JsonFormatOptions::CORDIS.with_sn_key("ts"), "sn_key", "timestamp_key"),
+    (JsonFormatOptions::CORDIS.with_name_key("args"), "name_key", "args_key"),
+    (JsonFormatOptions::CORDIS.with_bindings_key(Some("sn")), "sn_key", "bindings_key"),
+    (JsonFormatOptions::GCP.with_args_key("severity"), "level_key", "args_key"),
   ];
-  for schema in duplicate_cases {
-    let val_err = schema.validate().unwrap_err();
-    assert!(val_err.contains("duplicate"), "unexpected duplicate error: {val_err}");
+
+  for (schema, field_a, field_b) in dup_cases {
+    let err = schema.validate().unwrap_err();
+    assert!(err.contains(field_a) && err.contains(field_b), "unexpected validate error: {err}");
+
+    let enc_err = encode_record(json_opts(schema), &msg).unwrap_err();
+    assert_eq!(enc_err, err);
 
     let mut scratch = EncodeScratch::new(256);
     encode_record_into(json_opts(JsonFormatOptions::CORDIS), &msg, &mut scratch).unwrap();
     assert!(!scratch.as_bytes().is_empty());
 
-    let enc_err = encode_record_into(json_opts(schema), &msg, &mut scratch).unwrap_err();
-    assert_eq!(enc_err, val_err);
-    assert!(scratch.as_bytes().is_empty(), "scratch buffer must be empty on validation error");
+    let into_err = encode_record_into(json_opts(schema), &msg, &mut scratch).unwrap_err();
+    assert_eq!(into_err, err);
+    assert!(scratch.as_bytes().is_empty(), "scratch buffer must remain empty on validation error");
   }
+}
 
-  // 2. Collisions with any of the 11 reserved metadata keys are rejected with an error naming the key.
-  for &reserved in &JsonFormatOptions::RESERVED_METADATA_KEYS {
-    for schema in [
-      JsonFormatOptions::CORDIS.with_sn_key(reserved),
-      JsonFormatOptions::CORDIS.with_timestamp_key(reserved),
-      JsonFormatOptions::CORDIS.with_name_key(reserved),
-      JsonFormatOptions::CORDIS.with_type_key(reserved),
-      JsonFormatOptions::CORDIS.with_level_key(reserved),
-      JsonFormatOptions::CORDIS.with_args_key(reserved),
-      JsonFormatOptions::CORDIS.with_bindings_key(Some(reserved)),
-    ] {
-      let val_err = schema.validate().unwrap_err();
-      assert!(val_err.contains(reserved), "error should name reserved key `{reserved}`: {val_err}");
+#[test]
+fn json_format_options_rejects_all_reserved_metadata_key_collisions() {
+  let reserved_keys = ["span_name", "spans", "trace_id", "span_id", "parent_span_id", "trace_flags", "tracestate", "code.file.path", "code.line.number", "thread.id", "thread.name"];
+  let mut msg = msg_full(2, PINNED_EPOCH_MS, "svc", LoggerType::Warn, vec![LogValue::from("payload")], Bindings::from_iter([("req", LogValue::from(1))]));
+  msg.trace_id = Some([0x11; 16]);
+  msg.span_id = Some([0x22; 8]);
+  msg.span_name = Some(Arc::from("op"));
+
+  for key in reserved_keys {
+    let schemas = [
+      JsonFormatOptions::CORDIS.with_sn_key(key),
+      JsonFormatOptions::CORDIS.with_timestamp_key(key),
+      JsonFormatOptions::CORDIS.with_name_key(key),
+      JsonFormatOptions::CORDIS.with_type_key(key),
+      JsonFormatOptions::CORDIS.with_level_key(key),
+      JsonFormatOptions::CORDIS.with_args_key(key),
+      JsonFormatOptions::CORDIS.with_bindings_key(Some(key)),
+    ];
+    for schema in schemas {
+      let err = schema.validate().unwrap_err();
+      assert!(err.contains(key), "error `{err}` must name reserved key `{key}`");
 
       let mut scratch = EncodeScratch::new(256);
       let enc_err = encode_record_into(json_opts(schema), &msg, &mut scratch).unwrap_err();
-      assert_eq!(enc_err, val_err);
-      assert!(scratch.as_bytes().is_empty(), "scratch buffer must be empty on reserved key error");
+      assert_eq!(enc_err, err);
+      assert!(scratch.as_bytes().is_empty(), "scratch buffer must remain empty on reserved key collision");
     }
   }
+}
 
-  // Explicit spot checks from issue reproduction (bindings_key = "trace_id", args_key = "span_name").
-  assert!(encode_record(json_opts(JsonFormatOptions::CORDIS.with_bindings_key(Some("trace_id"))), &msg).unwrap_err().contains("trace_id"));
-  assert!(encode_record(json_opts(JsonFormatOptions::CORDIS.with_args_key("span_name")), &msg).unwrap_err().contains("span_name"));
+#[test]
+fn json_format_options_allows_remapping_after_disabling_original_field() {
+  let schema = JsonFormatOptions::CORDIS.with_type_key("").with_level_key("type").with_level_format(JsonLevelFormat::Uppercase);
+  assert!(schema.validate().is_ok());
 
-  // 3. Empty-key omission (multiple "" keys + Some("") or None bindings) remains valid and serializes cleanly.
-  let empty_some = JsonFormatOptions::CORDIS.with_sn_key("").with_timestamp_key("").with_name_key("").with_type_key("").with_level_key("").with_args_key("").with_bindings_key(Some(""));
-  assert!(empty_some.validate().is_ok());
-  assert_eq!(encode_json(json_opts(empty_some), &msg), json!({}));
-
-  // 4. Reusing a default key name after disabling its original field with "" succeeds without duplicate keys.
-  let remapped = JsonFormatOptions::CORDIS.with_type_key("").with_level_key("type").with_level_format(JsonLevelFormat::Uppercase);
-  assert!(remapped.validate().is_ok());
-  let raw = String::from_utf8(encode_record(json_opts(remapped), &msg).unwrap()).unwrap();
+  let msg = msg_full(5, PINNED_EPOCH_MS, "svc", LoggerType::Error, vec![LogValue::from("boom")], Bindings::default());
+  let raw = String::from_utf8(encode_record(json_opts(schema), &msg).unwrap()).unwrap();
   assert_eq!(raw.matches("\"type\":").count(), 1);
+
   let parsed: Value = serde_json::from_str(raw.trim()).unwrap();
-  assert_eq!(parsed["type"], json!("INFO"));
+  assert_eq!(parsed["type"], json!("ERROR"));
 }

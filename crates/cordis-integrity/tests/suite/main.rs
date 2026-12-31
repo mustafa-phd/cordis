@@ -11,6 +11,8 @@ mod attestation;
 #[cfg(all(feature = "fs-confinement", not(target_arch = "wasm32")))]
 mod fs_confinement;
 mod integrity;
+#[cfg(feature = "pqc")]
+mod mldsa65_acvp;
 mod perf_boundaries;
 mod shared_primitives;
 mod ssrf;

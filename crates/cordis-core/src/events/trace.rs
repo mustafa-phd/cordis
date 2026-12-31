@@ -128,7 +128,7 @@ impl EventBus {
   pub(super) fn record_skipped_trace(&self, event_hash: u64, event: &str, scope: &Scope, emitter: &IdPath, sync_only: bool) {
     let (mut skipped, mut skipped_fibers) = (Vec::new(), Vec::new());
     if let Some(es) = self.merged_entries_hashed(event_hash, event) {
-      for h in es.iter().filter(|h| !(sync_only && h.handler.wild_bits() == 2)) {
+      for h in es.iter().filter(|h| !(sync_only && matches!(h.handler.kind(), EventListenerKind::Async | EventListenerKind::AsyncWildcard))) {
         if let Err(r) = h.check_eligible(scope) {
           skipped.push(h.to_skipped(event, r));
           skipped_fibers.push(h.clone_fiber_path());
@@ -139,7 +139,7 @@ impl EventBus {
   }
   pub(super) fn listeners(&self, name: &str, scope: &Scope, only_matching: bool, caller_fiber: Option<&IdPath>) -> Vec<ListenerInfo> {
     match Self::parse_wild_name(name) {
-      Some(wk) if self.wildcards.has_any_for(false) => self.wildcards.bucket(&wk),
+      Some(wk) if self.has_wild_for(false) => self.wildcards_opt().and_then(|w| w.bucket(&wk)),
       Some(_) => None,
       None => self.merged_entries_hashed(hash_str_const(name), name),
     }
@@ -173,7 +173,7 @@ impl EventBus {
     }
     if st.max_dispatches == 0 {
       let seq = st.next_seq();
-      st.record_drop(seq, scope, emitter);
+      st.record_drop(seq, scope.clone(), emitter.clone());
       st.base_seq += 1;
     } else {
       let cap = st.max_dispatches - 1;

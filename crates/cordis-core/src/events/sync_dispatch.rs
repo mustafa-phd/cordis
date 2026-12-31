@@ -518,12 +518,12 @@ impl EventBus {
       return D::run_traced(self, scope, ctx.fiber().ancestor_ids(), arg);
     }
     let nh = const { hash_str_const(E::NAME) };
-    let wild_active = self.wildcards.counts[0].load(Ordering::Acquire) != 0;
+    let wild_active = self.wild_counts[0].load(Ordering::Acquire) != 0;
     if let Some(snap) = shard.load_topic_snap(E::NAME) {
       if wild_active
-        && let Some(res) = snap.with_wild_merged_sync(E::NAME, &self.wildcards, |wc| {
-          wc.map(|w| D::run_merged_fast(self, w, scope, arg).unwrap_or_else(|| w.sync_entries().map_or(Ok(0), |m| D::run_entries(self, m, scope, arg))))
-        })
+        && let Some(w) = self.wildcards_opt()
+        && let Some(res) =
+          snap.with_wild_merged_sync(E::NAME, w, |wc| wc.map(|w| D::run_merged_fast(self, w, scope, arg).unwrap_or_else(|| w.sync_entries().map_or(Ok(0), |m| D::run_entries(self, m, scope, arg)))))
       {
         return res;
       }
@@ -532,9 +532,8 @@ impl EventBus {
     if !wild_active {
       return Ok(0);
     }
-    self
-      .wildcards
-      .lookup_resolved(nh, E::NAME, true, |matched| matched.map_or(Ok(0), |cached| D::run_wild_fast(self, cached, scope, arg).unwrap_or_else(|| D::run_entries(self, &cached.entries, scope, arg))))
+    let Some(w) = self.wildcards_opt() else { return Ok(0) };
+    w.lookup_resolved(nh, E::NAME, true, |matched| matched.map_or(Ok(0), |cached| D::run_wild_fast(self, cached, scope, arg).unwrap_or_else(|| D::run_entries(self, &cached.entries, scope, arg))))
   }
   #[inline(always)]
   pub(super) fn emit_sync<E: EventKey<Mode = SyncMode>>(&self, ctx: &Context, mut payload: &E::Payload) -> Result<usize, Box<AggregateError>> {
@@ -573,15 +572,38 @@ impl EventBus {
     }
     let fast = snap.output_fast::<TypedSync<E::Payload, E::Output>>(EventListenerKind::Sync)?;
     let (snap_ep, is_err_rep) = (snap.dispose_epoch(), TypeId::of::<E::Payload>() == TypeId::of::<FiberErrorReport>());
-    if !is_err_rep
-      && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch
-      && let FastSlice::One(f) = fast
-    {
-      return Some(match std::panic::catch_unwind(AssertUnwindSafe(|| f(payload))) {
-        Ok(Ok(v)) => Ok(vec![v]),
-        Ok(Err(e)) => Err(Self::make_agg_err(E::NAME, vec![e.to_string()])),
-        Err(p) => Err(Self::make_agg_err(E::NAME, vec![CoreError::from_panic(p, E::NAME).to_string()])),
-      });
+    if !is_err_rep && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
+      if let FastSlice::One(f) = fast {
+        return Some(match std::panic::catch_unwind(AssertUnwindSafe(|| f(payload))) {
+          Ok(Ok(v)) => Ok(vec![v]),
+          Ok(Err(e)) => Err(Self::make_agg_err(E::NAME, vec![e.to_string()])),
+          Err(p) => Err(Self::make_agg_err(E::NAME, vec![CoreError::from_panic(p, E::NAME).to_string()])),
+        });
+      }
+      let slice = fast.as_slice();
+      let len = slice.len();
+      let (mut outputs, mut next_i, mut errs): (Vec<E::Output>, usize, Option<Box<ErrList>>) = (Vec::with_capacity(len), 0, None);
+      while next_i < len {
+        let start = next_i;
+        let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+          let mut progress = Progress { out: &mut next_i, next: start };
+          for (off, f) in slice[start..len].iter().enumerate() {
+            let idx = start.wrapping_add(off);
+            progress.next = idx.wrapping_add(1);
+            if idx != 0 && shard.dispose_epoch.load(Ordering::Relaxed) != snap_ep && !Self::check_entry_alive_cold(&snap.entries, idx) {
+              continue;
+            }
+            match f(payload) {
+              Ok(v) => outputs.push(v),
+              Err(e) => Self::push_err(&mut errs, e),
+            }
+          }
+        }));
+        if let Err(p) = res {
+          Self::push_err(&mut errs, CoreError::from_panic(p, E::NAME));
+        }
+      }
+      return Some(errs.map_or(Ok(outputs), |e| Err(Self::make_agg_err(E::NAME, *e))));
     }
     let (all_unscoped, target_scope, slice) = (snap.all_unscoped(), &*scope.0, fast.as_slice());
     let len = if all_unscoped { if is_err_rep { slice.len().min(snap.entries.len()) } else { slice.len() } } else { slice.len().min(snap.cold.scopes.len()) };
@@ -619,7 +641,7 @@ impl EventBus {
       let entries = self.load_sync_entries::<E>();
       return self.finish_traced_opt(scope, ctx.fiber().ancestor_ids(), self.run_sync_collect::<true, E>(entries.as_deref(), scope, payload)).map_err(Box::new);
     }
-    if self.wildcards.counts[0].load(Ordering::Acquire) == 0 {
+    if self.wild_counts[0].load(Ordering::Acquire) == 0 {
       return match shard.load_topic_snap(E::NAME) {
         Some(snap) => Self::run_fast_collect_sync::<E>(shard, &snap, scope, payload).unwrap_or_else(|| self.run_sync_collect::<false, E>(Some(&snap.entries), scope, payload).0.map_err(Box::new)),
         None => Ok(Vec::new()),

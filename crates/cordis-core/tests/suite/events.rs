@@ -2193,7 +2193,10 @@ async fn wait_for_when_and_wait_for_async_when_predicate_panic_cleanup() {
   assert_eq!(root.listener_count_of::<JobDoneSync>(), 1);
   let err = root.emit::<JobDoneSync>(&(2, "boom".into())).unwrap_err();
   assert!(err.errors.len() == 1 && err.errors[0].contains("sync-pred-boom") && root.listener_count_of::<JobDoneSync>() == 0);
-  assert_eq!(sync_waiter.await, Err(CoreError::Disposed));
+  match sync_waiter.await {
+    Err(CoreError::Panic(msg)) => assert!(msg.contains("sync-pred-boom"), "unexpected panic msg: {msg}"),
+    other => panic!("expected CoreError::Panic, got {other:?}"),
+  }
   root.emit::<JobDoneSync>(&(2, "clean".into())).unwrap();
   let sync_waiter2 = root.wait_for_when::<JobDoneSync, _>(|p| p.0 == 3, EventOptions::default(), None);
   root.emit::<JobDoneSync>(&(3, "ok".into())).unwrap();
@@ -2211,7 +2214,10 @@ async fn wait_for_when_and_wait_for_async_when_predicate_panic_cleanup() {
   assert_eq!(root.listener_count_of::<JobDoneAsync>(), 1);
   let aerr = root.emit_async::<JobDoneAsync>(Arc::new((20, "boom".into()))).await.unwrap_err();
   assert!(aerr.errors.len() == 1 && aerr.errors[0].contains("async-pred-boom") && root.listener_count_of::<JobDoneAsync>() == 0);
-  assert_eq!(async_waiter.await, Err(CoreError::Disposed));
+  match async_waiter.await {
+    Err(CoreError::Panic(msg)) => assert!(msg.contains("async-pred-boom"), "unexpected panic msg: {msg}"),
+    other => panic!("expected CoreError::Panic, got {other:?}"),
+  }
   root.emit_async::<JobDoneAsync>(Arc::new((20, "clean".into()))).await.unwrap();
   let async_waiter2 = root.wait_for_async_when::<JobDoneAsync, _>(|p| p.0 == 30, EventOptions::default(), None);
   root.emit_async::<JobDoneAsync>(Arc::new((30, "ok".into()))).await.unwrap();
@@ -2236,7 +2242,10 @@ async fn wait_for_when_and_wait_for_async_when_predicate_panic_cleanup() {
       None,
     );
     let _ = root.emit::<JobDoneSync>(&(99, "race-boom".into()));
-    assert_eq!(w.await, Err(CoreError::Disposed));
+    match w.await {
+      Err(CoreError::Panic(msg)) => assert!(msg.contains("race-pred-boom"), "unexpected panic msg: {msg}"),
+      other => panic!("expected CoreError::Panic, got {other:?}"),
+    }
   }
   done.store(true, Ordering::Release);
   emitter.join().unwrap();
@@ -6027,7 +6036,8 @@ async fn observer_raii_exit_guard_async_cancellation_all_dispatchers_lifo_and_pa
   assert_eq!(panic_log.iter().filter(|s| s.starts_with("enter:cancel/cascade:")).count(), 2);
   let exits: Vec<&String> = panic_log.iter().filter(|s| s.starts_with("exit:cancel/cascade:")).collect();
   assert_eq!(exits.len(), 2, "must not double-exit on panic: {panic_log:?}");
-  assert!(exits.iter().all(|s| s.contains("cascade-layer-boom") && !s.contains("err=cancelled")), "expected real panic message in on_exit, got: {exits:?}");
+  assert!(exits.iter().any(|s| s.contains(":p_inner:") && s.contains("cascade-layer-boom") && !s.contains("err=cancelled")), "expected inner panic in on_exit, got: {exits:?}");
+  assert!(exits.iter().any(|s| s.contains(":p_outer:") && s.ends_with("err=")), "expected outer layer not to double-attribute inner panic, got: {exits:?}");
   _dp1.dispose_sync().unwrap();
   _dp2.dispose_sync().unwrap();
 
@@ -10257,4 +10267,273 @@ async fn trace_report_dropped_dispatches_scoped_to_caller_fiber_and_scope() {
   fiber_gc.dispose().await.unwrap();
   fiber_b.dispose().await.unwrap();
   fiber_a.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn eventbus_waiter_panic_cascade_dedup_and_sync_skipped_trace_filter() {
+  // 1. wait_for_when / wait_for_async_when propagate CoreError::Panic on predicate panic while disposal still yields CoreError::Disposed.
+  let root = Context::new();
+  let child = root.use_component(cordis_core::Component::new(|_| Ok(cordis_core::EffectOutput::None)).with_name("wait-child")).unwrap();
+  child.await_active().await.unwrap();
+  let child_ctx = root.fiber_context(&child).unwrap();
+  let disposed_waiter = child_ctx.wait_for_when::<JobDoneSync, _>(|p| p.0 == 42, EventOptions::default(), None);
+  child.dispose().await.unwrap();
+  assert_eq!(disposed_waiter.await, Err(CoreError::Disposed));
+
+  // 2. Multi-layer cascade_async_traced attributes inner panic only to the panicking layer and preserves original panic message.
+  cordis_core::event_key!(DedupCascadeEv => "dedup/cascade", AsyncCascadeMode, u32, u32);
+  let _l1 = root.on_cascade_async::<DedupCascadeEv, _>(|_, next| Box::pin(async move { next().await }), opt_pl(1, "outer")).unwrap();
+  let _l2 = root.on_cascade_async::<DedupCascadeEv, _>(|_, next| Box::pin(async move { next().await }), opt_pl(2, "mid")).unwrap();
+  let _l3 = root.on_cascade_async::<DedupCascadeEv, _>(|_, _| Box::pin(async move { panic!("inner-cascade-boom") }), opt_pl(3, "inner")).unwrap();
+  let (res, rep) = root.cascade_async_traced::<DedupCascadeEv, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(0)))).await;
+  match res {
+    Err(CoreError::Panic(msg)) => assert!(msg.contains("inner-cascade-boom"), "expected original panic message, got: {msg}"),
+    other => panic!("expected CoreError::Panic, got {other:?}"),
+  }
+  assert_eq!(rep.called.len(), 3);
+  let outer = rep.called.iter().find(|c| c.label.as_deref() == Some("outer")).unwrap();
+  let mid = rep.called.iter().find(|c| c.label.as_deref() == Some("mid")).unwrap();
+  let inner = rep.called.iter().find(|c| c.label.as_deref() == Some("inner")).unwrap();
+  assert!(outer.error.is_none(), "outer must not double-attribute inner panic: {:?}", outer.error);
+  assert!(mid.error.is_none(), "mid must not double-attribute inner panic: {:?}", mid.error);
+  assert!(inner.error.as_deref().is_some_and(|e| e.contains("inner-cascade-boom")), "inner must record panic: {:?}", inner.error);
+
+  // 3. Sync-only emit_with skipped traces exclude out-of-scope exact async listeners while keeping MutAsync on emit_mut_async_with.
+  cordis_core::event_key!(MixedSyncEv => "mixed/skip-filter", SyncMode, u32, ());
+  cordis_core::event_key!(MixedAsyncEv => "mixed/skip-filter", AsyncMode, u32, ());
+  cordis_core::event_key!(MixedMutAsyncEv => "mixed/skip-filter-mut", MutAsyncMode, u32, ());
+  let root_h = cordis_core::RootHandle::new();
+  let scope_a = root_h.with_child_scope();
+  let scope_b = root_h.with_child_scope();
+  let _exact_async = scope_b.on_async::<MixedAsyncEv, _, _>(|_| async { Ok(()) }, opt_pl(1, "exact-async")).unwrap();
+  let _exact_sync = scope_b.on::<MixedSyncEv, _>(|_| Ok(()), opt_pl(2, "exact-sync")).unwrap();
+  let _mut_async = scope_b.on_mut_async::<MixedMutAsyncEv, _, _>(|v, c| async move { Ok((v, c)) }, opt_pl(1, "mut-async")).unwrap();
+  root_h.set_event_tracing(true);
+  scope_a.emit_with::<MixedSyncEv>(|| 1).unwrap();
+  let _ = scope_a.emit_mut_async_with::<MixedMutAsyncEv>(|| 1).await.unwrap();
+  let trace = root_h.context().event_trace_report();
+  let sync_disp = trace.dispatches.iter().find(|d| d.event == MixedSyncEv::NAME).unwrap();
+  assert!(sync_disp.skipped.iter().any(|s| s.label.as_deref() == Some("exact-sync")));
+  assert!(!sync_disp.skipped.iter().any(|s| s.label.as_deref() == Some("exact-async")), "exact async must be filtered from sync_only skipped trace");
+  let mut_disp = trace.dispatches.iter().find(|d| d.event == MixedMutAsyncEv::NAME).unwrap();
+  assert!(mut_disp.skipped.iter().any(|s| s.label.as_deref() == Some("mut-async")), "MutAsync must remain in emit_mut_async_with skipped trace");
+}
+
+#[tokio::test]
+async fn trace_dropped_log_overlapping_windows_clear_and_overflow_fail_closed() {
+  cordis_core::event_key!(RingEv => "trace/ring-drop", SyncMode, u32, ());
+  let root = cordis_core::RootHandle::new();
+  let scope_a = root.with_child_scope();
+  let scope_b = root.with_child_scope();
+  root.set_event_trace_limit(2);
+
+  // 1. Overlapping trace sessions: later session must not overcount drops from before its start_seq.
+  root.set_event_tracing(true);
+  let sess_early = root.trace_events();
+  for i in 0..5u32 {
+    scope_a.emit::<RingEv>(&i).unwrap();
+  }
+  // Base seq is now 3 (0, 1, 2 dropped from scope_a).
+  let sess_late = root.trace_events();
+  // Emit 3 from scope_b (seqs 5, 6, 7), evicting seqs 3, 4 (scope_a) and 5 (scope_b).
+  for i in 5..8u32 {
+    scope_b.emit::<RingEv>(&i).unwrap();
+  }
+  // Manual clear during active sessions must preserve active session drops.
+  root.clear_event_trace();
+  assert_eq!(scope_a.event_trace_report().dropped_dispatches, 0);
+  let early_rep = sess_early.finish();
+  assert_eq!(early_rep.dropped_dispatches, 6);
+  let late_rep = sess_late.finish();
+  // sess_late started at seq 5; seq 5 was dropped, seqs 6 and 7 retained.
+  assert_eq!(late_rep.dropped_dispatches, 1);
+
+  // 2. High-volume fiber isolation past 4,096 drops (spills into overflow_by_origin) and fail-closed past 8,192 distinct origins.
+  root.clear_event_trace();
+  root.set_event_trace_limit(0);
+  for i in 0..4200u32 {
+    scope_a.emit::<RingEv>(&i).unwrap();
+  }
+  assert_eq!(scope_a.event_trace_report().dropped_dispatches, 4200);
+  assert_eq!(scope_b.event_trace_report().dropped_dispatches, 0);
+
+  // Create >8,192 distinct child scopes and drop 1 event from each to trigger overflow_untracked fail-closed reporting.
+  let probe_scope = root.with_child_scope();
+  root.clear_event_trace();
+  for i in 0..8300u32 {
+    let sc = root.with_child_scope();
+    sc.emit::<RingEv>(&i).unwrap();
+  }
+  let probe_rep = probe_scope.event_trace_report();
+  assert!(probe_rep.is_truncated() && probe_rep.dropped_dispatches > 0, "must fail closed when overflow_untracked > 0");
+}
+
+#[tokio::test]
+async fn lazy_wildcard_registry_activation_concurrent_lookups_and_epoch_invalidation() {
+  cordis_core::event_key!(ExactOnlyEv => "lazy/exact", SyncMode, u32, ());
+  cordis_core::event_key!(WildHitEv => "lazy.wild.hit", SyncMode, u32, ());
+
+  // 1. Exact-only context works without activating wildcards.
+  let root = Context::new();
+  let exact_hits = cnt_new();
+  let eh = Arc::clone(&exact_hits);
+  let _de = root
+    .on_default::<ExactOnlyEv, _>(move |v| {
+      eh.fetch_add(*v as usize, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  root.emit::<ExactOnlyEv>(&7).unwrap();
+  assert_eq!(exact_hits.load(Ordering::Relaxed), 7);
+  assert!(!root.has_hooks("lazy.*"));
+
+  // 2. First wildcard registration activates WildcardRegistry lazily; concurrent lookups succeed.
+  let wild_hits = cnt_new();
+  let wh = Arc::clone(&wild_hits);
+  let dw = root
+    .on_pattern_default("lazy.wild.*", move |_| {
+      wh.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  let bar = Arc::new(Barrier::new(4));
+  let mut threads = Vec::new();
+  for _ in 0..4 {
+    let ctx = root.clone();
+    let b = Arc::clone(&bar);
+    threads.push(std::thread::spawn(move || {
+      b.wait();
+      for i in 0..200u32 {
+        ctx.emit::<WildHitEv>(&i).unwrap();
+      }
+    }));
+  }
+  for t in threads {
+    t.join().unwrap();
+  }
+  assert_eq!(wild_hits.load(Ordering::Relaxed), 800);
+
+  // 3. Removing wildcard invalidates cache epoch cleanly.
+  dw.dispose_sync().unwrap();
+  root.emit::<WildHitEv>(&1).unwrap();
+  assert_eq!(wild_hits.load(Ordering::Relaxed), 800);
+}
+
+#[tokio::test]
+async fn async_in_place_pending_wakeups_stop_errors_disposal_and_tls_invalidation() {
+  cordis_core::event_key!(PendMutEv => "pend/mut", MutAsyncMode, Vec<u32>, ());
+  cordis_core::event_key!(PendSeqEv => "pend/seq", AsyncMode, u32, ());
+  cordis_core::event_key!(PendColEv => "pend/col", AsyncMode, u32, u32);
+  cordis_core::event_key!(PendBailEv => "pend/bail", AsyncMode, u32, Option<u32>);
+  cordis_core::event_key!(PendSyncBailEv => "pend/sync-bail", SyncMode, u32, Option<u32>);
+  cordis_core::event_key!(PendCascadeEv => "pend/cascade", AsyncCascadeMode, u32, u32);
+
+  let root = Context::new();
+
+  // 1. emit_mut_async across 4 yielding listeners with stop_propagation on listener 3.
+  for id in 1..=4u32 {
+    let _ = root
+      .on_mut_async_default::<PendMutEv, _, _>(move |mut v, mut ctrl| async move {
+        tokio::task::yield_now().await;
+        v.push(id);
+        if id == 3 {
+          ctrl.stop_propagation();
+        }
+        Ok((v, ctrl))
+      })
+      .unwrap();
+  }
+  let (out, stopped) = root.emit_mut_async::<PendMutEv>(Vec::new()).await.unwrap();
+  assert_eq!(out, vec![1, 2, 3]);
+  assert!(stopped);
+
+  // 2. emit_async (seq) and emit_async_parallel across 4 yielding listeners with error aggregation and mid-dispatch disposal.
+  let disp_holder: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+  let seq_hits = Arc::new(Mutex::new(Vec::new()));
+  for id in 1..=4u32 {
+    let hits = Arc::clone(&seq_hits);
+    let dh = Arc::clone(&disp_holder);
+    let d = root
+      .on_async_default::<PendSeqEv, _, _>(move |_| {
+        let hits = Arc::clone(&hits);
+        let dh = Arc::clone(&dh);
+        async move {
+          tokio::task::yield_now().await;
+          hits.lock().unwrap().push(id);
+          if id == 1
+            && let Some(target) = dh.lock().unwrap().take()
+          {
+            target.dispose_sync().unwrap();
+          }
+          if id == 2 { Err(CoreError::custom("seq-err-2")) } else { Ok(()) }
+        }
+      })
+      .unwrap();
+    if id == 3 {
+      *disp_holder.lock().unwrap() = Some(d);
+    } else {
+      std::mem::forget(d);
+    }
+  }
+  let err = root.emit_async::<PendSeqEv>(Arc::new(1)).await.unwrap_err();
+  assert_eq!(err.errors, vec!["seq-err-2"]);
+  assert_eq!(*seq_hits.lock().unwrap(), vec![1, 2, 4]);
+  // Re-emit verifies TLS cache invalidation after disposal of listener 3.
+  seq_hits.lock().unwrap().clear();
+  let err_par = root.emit_async_parallel::<PendSeqEv>(Arc::new(2), 2).await.unwrap_err();
+  assert_eq!(err_par.errors, vec!["seq-err-2"]);
+  assert_eq!(seq_hits.lock().unwrap().len(), 3);
+
+  // 3. serial_collect & parallel_collect across 5 yielding listeners preserving order.
+  for id in 1..=5u32 {
+    let _ = root
+      .on_async_default::<PendColEv, _, _>(move |p| async move {
+        for _ in 0..(6 - id) {
+          tokio::task::yield_now().await;
+        }
+        Ok(*p + id)
+      })
+      .unwrap();
+  }
+  assert_eq!(root.serial_collect::<PendColEv>(Arc::new(10)).await.unwrap(), vec![11, 12, 13, 14, 15]);
+  assert_eq!(root.parallel_collect::<PendColEv>(Arc::new(20), 2).await.unwrap(), vec![21, 22, 23, 24, 25]);
+
+  // 4. bail_async & bail across multiple yielding/sync listeners.
+  for id in 1..=4u32 {
+    let _ = root
+      .on_async_default::<PendBailEv, _, _>(move |p| async move {
+        tokio::task::yield_now().await;
+        Ok((id == *p).then_some(id * 10))
+      })
+      .unwrap();
+    let _ = root.on_default::<PendSyncBailEv, _>(move |p| Ok((id == *p).then_some(id * 100))).unwrap();
+  }
+  assert_eq!(root.bail_async::<PendBailEv, _>(Arc::new(3)).await.unwrap(), Some(30));
+  assert_eq!(root.bail_async::<PendBailEv, _>(Arc::new(9)).await.unwrap(), None);
+  assert_eq!(root.bail::<PendSyncBailEv, _>(&4).unwrap(), Some(400));
+  assert_eq!(root.bail::<PendSyncBailEv, _>(&9).unwrap(), None);
+
+  // 5. cascade_async 3-layer fast path with mid-cascade disposal and duplicate next() error.
+  let c_disp: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+  let cd = Arc::clone(&c_disp);
+  let _c1 = root
+    .on_cascade_async_default::<PendCascadeEv, _>(move |_, next| {
+      let cd = Arc::clone(&cd);
+      Box::pin(async move {
+        if let Some(d) = cd.lock().unwrap().take() {
+          d.dispose_sync().unwrap();
+        }
+        let v = next().await?;
+        let dup = next().await;
+        assert!(dup.is_err(), "duplicate next() must error");
+        Ok(v + 1)
+      })
+    })
+    .unwrap();
+  let c2 = root.on_cascade_async_default::<PendCascadeEv, _>(|_, next| Box::pin(async move { Ok(next().await? + 10) })).unwrap();
+  let _c3 = root.on_cascade_async_default::<PendCascadeEv, _>(|_, next| Box::pin(async move { Ok(next().await? + 100) })).unwrap();
+  *c_disp.lock().unwrap() = Some(c2);
+  let out_c = root.cascade_async::<PendCascadeEv, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(1000)))).await.unwrap();
+  // c2 was disposed before next() reached it, so only c1 (+1) and c3 (+100) ran on top of 1000.
+  assert_eq!(out_c, 1101);
 }
