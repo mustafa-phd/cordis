@@ -5,7 +5,9 @@ use super::{
 use crate::service::handle::{
   ActiveCancelHandle, FLAG_CANCELLED, FLAG_EVICTED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobContext, JobState, NONE_TS, release_allow_all_counter, try_acquire_allow_all, wait_until,
 };
-use crate::service::scheduler::{EvictedJob, JobBody, NONE_SLOT, REC_FLAG_SAVED_REM, RepeatSpec, RepeatTaskFn, RunOutcome, Scheduler, Shard, ShardInner, check_cancelled_or_disposed, is_context_live};
+use crate::service::scheduler::{
+  EvictedJob, JobBody, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, RepeatSpec, RepeatTaskFn, RunOutcome, Scheduler, Shard, ShardInner, check_cancelled_or_disposed, is_context_live,
+};
 use crate::service::types::{FailurePolicy, OverlapPolicy, TimerRemovalReason};
 use cordis_core::lock::lock;
 use cordis_core::{BoxFuture, Context};
@@ -118,12 +120,12 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
     {
       let next = if let JobBody::Repeat(rb) = &job.body {
         match &rb.spec {
-          RepeatSpec::Every(p) => Some(Ok((*p, now.checked_add(*p)))),
-          RepeatSpec::FixedDelay(_) => Some(Ok((Duration::ZERO, Some(now)))),
-          RepeatSpec::Cron(..) => Some(Err(now_ms)),
+          RepeatSpec::Every(p) => NextSchedule::Delay(*p, now.checked_add(*p)),
+          RepeatSpec::FixedDelay(_) => NextSchedule::Delay(Duration::ZERO, Some(now)),
+          RepeatSpec::Cron(..) | RepeatSpec::Custom(..) => NextSchedule::Cursor(now_ms),
         }
       } else {
-        None
+        NextSchedule::None
       };
       let (_, _, ev) = inner.schedule_repeat_or_evict(shard, slot, now, now_ms, next, true);
       return (None, 0, ev);
@@ -155,7 +157,8 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
     let ct = rb.cron_target();
     (rb.logical_deadline.take().or(heap_deadline), ct, ct.or(rb.scheduled_ms).unwrap_or(now_ms))
   };
-  let (label, resched_gen, was_cron_backoff) = (rb.spec.label(), rb.resched_gen, matches!(&rb.spec, RepeatSpec::Cron(_, ts) if *ts == NONE_TS));
+  let (label, resched_gen, was_cron_backoff) = (rb.spec.label(), rb.resched_gen, matches!(&rb.spec, RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) if *ts == NONE_TS));
+  job.state.last_scheduled_ms.store(scheduled_ms, Ordering::Release);
   let ((run_number, prev_fire_ms), state, ctx) = (job.state.record_run(now_ms), Arc::clone(&job.state), job.ctx.clone());
   let (mode, newly_running, next_fire_ms) = match policy {
     OverlapPolicy::Skip | OverlapPolicy::BufferOne => {

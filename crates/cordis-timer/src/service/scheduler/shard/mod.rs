@@ -282,7 +282,7 @@ impl Shard {
       }
       JobBody::Repeat(rb) => {
         let keep_rem = (!is_running || job.state.overlap_policy() == OverlapPolicy::AllowAll)
-          && (matches!(&rb.spec, RepeatSpec::Every(_) | RepeatSpec::FixedDelay(_)) || matches!(&rb.spec, RepeatSpec::Cron(_, ts) if *ts == NONE_TS));
+          && (matches!(&rb.spec, RepeatSpec::Every(_) | RepeatSpec::FixedDelay(_)) || matches!(&rb.spec, RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) if *ts == NONE_TS));
         (job.remaining_delay, job.rec_flags) = (keep_rem && h_idx != NONE_SLOT)
           .then(|| inner.heap_keys[h_idx as usize].0.saturating_duration_since(now).saturating_add(job.remaining_delay))
           .map_or((Duration::ZERO, 0), |r| (r, REC_FLAG_SAVED_REM));
@@ -327,20 +327,20 @@ impl Shard {
         ensure!(fut.is_some() && flags & FLAG_RUNNING == 0 && job.pending_triggers == 0, ScheduleError::UnsupportedReschedule);
         *target = None;
         job.state.kind.store(TimerKind::After as u8, Ordering::Release);
-        (Some(Ok((d, None))), Some(d))
+        (NextSchedule::Delay(d, None), Some(d))
       }
       (JobBody::After(fut, target), TimerSchedule::At(ts)) => {
         ensure!(fut.is_some() && flags & FLAG_RUNNING == 0 && job.pending_triggers == 0, ScheduleError::UnsupportedReschedule);
         *target = Some(ts);
         job.state.kind.store(TimerKind::At as u8, Ordering::Release);
-        (Some(Err(ts)), None)
+        (NextSchedule::Cursor(ts), None)
       }
       (JobBody::Repeat(rb), TimerSchedule::Every(p)) => {
         let p = p.max(MIN_INTERVAL);
         rb.spec = RepeatSpec::Every(p);
         rb.resched_gen = rb.resched_gen.wrapping_add(1);
         job.state.kind.store(TimerKind::Every as u8, Ordering::Release);
-        (Some(Ok((p, None))), Some(p))
+        (NextSchedule::Delay(p, None), Some(p))
       }
       (JobBody::Repeat(rb), TimerSchedule::FixedDelay(d)) => {
         ensure!(!matches!(job.state.overlap_policy(), OverlapPolicy::AllowAll | OverlapPolicy::CancelOther), ScheduleError::InvalidOverlapPolicy);
@@ -348,13 +348,20 @@ impl Shard {
         rb.spec = RepeatSpec::FixedDelay(d);
         rb.resched_gen = rb.resched_gen.wrapping_add(1);
         job.state.kind.store(TimerKind::FixedDelay as u8, Ordering::Release);
-        (Some(Ok((d, None))), Some(d))
+        (NextSchedule::Delay(d, None), Some(d))
       }
       (JobBody::Repeat(rb), TimerSchedule::Cron(cron)) => {
         rb.spec = RepeatSpec::Cron(Arc::new(apply_cron_options(cron, job.state.extra.as_deref())?), NONE_TS);
         rb.resched_gen = rb.resched_gen.wrapping_add(1);
         job.state.kind.store(TimerKind::Cron as u8, Ordering::Release);
-        (Some(Err(now_ms)), None)
+        (NextSchedule::Cursor(now_ms), None)
+      }
+      (JobBody::Repeat(rb), TimerSchedule::Custom(trigger)) => {
+        rb.spec = RepeatSpec::Custom(trigger, NONE_TS);
+        rb.resched_gen = rb.resched_gen.wrapping_add(1);
+        job.state.kind.store(TimerKind::Custom as u8, Ordering::Release);
+        job.state.last_scheduled_ms.store(NONE_TS, Ordering::Release);
+        (NextSchedule::Cursor(now_ms), None)
       }
       _ => return Err(ScheduleError::UnsupportedReschedule),
     };
@@ -372,9 +379,9 @@ impl Shard {
     ret_if!(deferred, Ok((None, false, None)));
     Ok(if is_after {
       let target = match next_sched {
-        Some(Ok((d, _))) => Ok(d),
-        Some(Err(ts)) => Err(ts),
-        None => Ok(Duration::ZERO),
+        NextSchedule::Delay(d, _) => Ok(d),
+        NextSchedule::Cursor(ts) | NextSchedule::CustomTarget(ts) => Err(ts),
+        NextSchedule::None => Ok(Duration::ZERO),
       };
       inner.schedule_after_or_evict(self, slot, now, now_ms, target)
     } else {

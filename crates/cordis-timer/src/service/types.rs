@@ -2,7 +2,7 @@ use super::handle::{FLAG_CANCELLED, FLAG_REMOVAL_EMITTED, JobState};
 use super::scheduler::{Scheduler, Shard};
 #[cfg(doc)]
 use super::{TimerHandle, TimerService};
-use crate::{CronSchedule, ExclusionCalendar};
+use crate::{CronSchedule, CustomTrigger, ExclusionCalendar};
 #[cfg(feature = "cron-tz")]
 use crate::{CronTimeZone, DstPolicy};
 use cordis_core::Context;
@@ -28,6 +28,7 @@ pub enum TimerKind {
   Cron = 2,
   At = 3,
   FixedDelay = 4,
+  Custom = 5,
 }
 /// Policy controlling how repeating timers handle overdue ticks after a slow run or runtime pause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +136,7 @@ pub enum TimerSchedule {
   Cron(CronSchedule),
   At(i64),
   FixedDelay(Duration),
+  Custom(CustomTrigger),
 }
 /// Error returned when scheduling or rescheduling a timer job fails.
 #[derive(Debug, Clone, PartialEq, Eq)]

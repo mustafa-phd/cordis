@@ -1,0 +1,682 @@
+use crate::common::utc_ms;
+use cordis_timer::{CalendarIntervalTrigger, CalendarIntervalUnit, CustomTrigger, ExclusionCalendar, FnTrigger, MAX_CALENDAR_SKIP_ITERATIONS, Trigger, TriggerContext};
+use std::sync::{
+  Arc,
+  atomic::{AtomicU64, Ordering},
+};
+
+#[test]
+fn custom_trigger_pointer_equality_and_debug() {
+  let t1 = CustomTrigger::from_fn(|ctx| Some(ctx.now_ms + 100));
+  let t1_clone = t1.clone();
+  let t2 = CustomTrigger::from_fn(|ctx| Some(ctx.now_ms + 100));
+  assert_eq!(t1, t1_clone);
+  assert_ne!(t1, t2);
+  assert!(format!("{t1:?}").contains("FnTrigger"));
+
+  let arc_trig: Arc<dyn Trigger> = Arc::new(FnTrigger::new(|ctx: &TriggerContext| Some(ctx.now_ms + 50)));
+  let t3 = CustomTrigger::from_arc(Arc::clone(&arc_trig));
+  let t4 = CustomTrigger::from(arc_trig);
+  assert_eq!(t3, t4);
+  assert_eq!(t3.as_trigger().next_fire_ms(&TriggerContext::initial(1_000)), Some(1_050));
+}
+
+#[test]
+fn calendar_interval_trigger_days_weeks_months_years_clamping_and_leap_years() {
+  // Zero step clamps to 1.
+  let clamped = CalendarIntervalTrigger::new(utc_ms(2025, 1, 1, 0, 0, 0), 0, CalendarIntervalUnit::Day);
+  assert_eq!(clamped.step(), 1);
+  assert_eq!(clamped.unit(), CalendarIntervalUnit::Day);
+  assert_eq!(clamped.anchor_ms(), utc_ms(2025, 1, 1, 0, 0, 0));
+
+  // Bi-weekly (every 2 weeks).
+  let biweekly = CalendarIntervalTrigger::weeks(utc_ms(2025, 1, 1, 8, 30, 0), 2);
+  let f0 = biweekly.next_fire_ms(&TriggerContext::initial(utc_ms(2025, 1, 1, 0, 0, 0))).unwrap();
+  assert_eq!(f0, utc_ms(2025, 1, 1, 8, 30, 0));
+  let f1 = biweekly.next_fire_ms(&TriggerContext { last_scheduled_ms: Some(f0), ..TriggerContext::initial(f0) }).unwrap();
+  assert_eq!(f1, utc_ms(2025, 1, 15, 8, 30, 0));
+  let f2 = biweekly.next_fire_ms(&TriggerContext { last_scheduled_ms: Some(f1), ..TriggerContext::initial(f1) }).unwrap();
+  assert_eq!(f2, utc_ms(2025, 1, 29, 8, 30, 0));
+
+  // Multi-month (quarterly) + month-end clamping: Jan 31 -> Feb 28 -> Mar 31 -> Apr 30 -> May 31.
+  let monthly = CalendarIntervalTrigger::months(utc_ms(2025, 1, 31, 9, 0, 0), 1);
+  let mut cur = monthly.next_fire_ms(&TriggerContext::initial(utc_ms(2025, 1, 31, 9, 0, 0))).unwrap();
+  let mut seq = vec![cur];
+  for _ in 0..4 {
+    cur = monthly.next_fire_ms(&TriggerContext { last_scheduled_ms: Some(cur), ..TriggerContext::initial(cur) }).unwrap();
+    seq.push(cur);
+  }
+  assert_eq!(seq, vec![utc_ms(2025, 1, 31, 9, 0, 0), utc_ms(2025, 2, 28, 9, 0, 0), utc_ms(2025, 3, 31, 9, 0, 0), utc_ms(2025, 4, 30, 9, 0, 0), utc_ms(2025, 5, 31, 9, 0, 0)]);
+
+  // Multi-month (3 months) anchored on 2025-11-30: Nov 30 -> Feb 28 2026 -> May 30 2026.
+  let quarterly = CalendarIntervalTrigger::months(utc_ms(2025, 11, 30, 10, 0, 0), 3);
+  let q0 = quarterly.next_fire_ms(&TriggerContext::initial(utc_ms(2025, 11, 30, 10, 0, 0))).unwrap();
+  let q1 = quarterly.next_fire_ms(&TriggerContext { last_scheduled_ms: Some(q0), ..TriggerContext::initial(q0) }).unwrap();
+  let q2 = quarterly.next_fire_ms(&TriggerContext { last_scheduled_ms: Some(q1), ..TriggerContext::initial(q1) }).unwrap();
+  assert_eq!((q0, q1, q2), (utc_ms(2025, 11, 30, 10, 0, 0), utc_ms(2026, 2, 28, 10, 0, 0), utc_ms(2026, 5, 30, 10, 0, 0)));
+
+  // Leap-year annual clamping: 2024-02-29 -> 2025-02-28 -> 2026-02-28 -> 2027-02-28 -> 2028-02-29.
+  let yearly = CalendarIntervalTrigger::years(utc_ms(2024, 2, 29, 12, 0, 0), 1);
+  let mut ycur = yearly.next_fire_ms(&TriggerContext::initial(utc_ms(2024, 2, 29, 12, 0, 0))).unwrap();
+  let mut yseq = vec![ycur];
+  for _ in 0..4 {
+    ycur = yearly.next_fire_ms(&TriggerContext { last_scheduled_ms: Some(ycur), ..TriggerContext::initial(ycur) }).unwrap();
+    yseq.push(ycur);
+  }
+  assert_eq!(yseq, vec![utc_ms(2024, 2, 29, 12, 0, 0), utc_ms(2025, 2, 28, 12, 0, 0), utc_ms(2026, 2, 28, 12, 0, 0), utc_ms(2027, 2, 28, 12, 0, 0), utc_ms(2028, 2, 29, 12, 0, 0)]);
+
+  // O(1) jump from anchor many years in the past.
+  let old_anchor = CalendarIntervalTrigger::months(utc_ms(1990, 1, 31, 6, 0, 0), 1);
+  assert_eq!(old_anchor.next_fire_ms(&TriggerContext::initial(utc_ms(2026, 2, 1, 0, 0, 0))), Some(utc_ms(2026, 2, 28, 6, 0, 0)));
+}
+
+#[test]
+fn exclusion_calendar_next_allowed_trigger_skips_and_bounds() {
+  // 2026-01-03 is Saturday, 2026-01-04 is Sunday, 2026-01-05 is Monday.
+  let cal = ExclusionCalendar::new().exclude_weekends().exclude_date(2026, 1, 5).unwrap();
+  let daily: CustomTrigger = CalendarIntervalTrigger::days(utc_ms(2026, 1, 3, 9, 0, 0), 1).into();
+  // Sat, Sun, and holiday Mon are excluded -> skips straight to Tue 2026-01-06 09:00:00.
+  let next = cal.next_allowed_trigger_ms(&daily, TriggerContext::initial(utc_ms(2026, 1, 3, 0, 0, 0)), None, None);
+  assert_eq!(next, Some(utc_ms(2026, 1, 6, 9, 0, 0)));
+
+  // Respects end_at_ms.
+  let capped = cal.next_allowed_trigger_ms(&daily, TriggerContext::initial(utc_ms(2026, 1, 3, 0, 0, 0)), None, Some(utc_ms(2026, 1, 5, 23, 59, 59)));
+  assert_eq!(capped, None);
+
+  // Non-monotonic trigger stops cleanly.
+  let stuck = CustomTrigger::from_fn(|_| Some(utc_ms(2026, 1, 3, 9, 0, 0)));
+  assert_eq!(cal.next_allowed_trigger_ms(&stuck, TriggerContext::initial(utc_ms(2026, 1, 3, 0, 0, 0)), None, None), None);
+
+  // Stateful trigger exceeding MAX_CALENDAR_SKIP_ITERATIONS inside a long blocked range stops cleanly.
+  let base = utc_ms(2026, 2, 1, 0, 0, 0);
+  let long_block = ExclusionCalendar::new().exclude_range_ms(base, base + (MAX_CALENDAR_SKIP_ITERATIONS as i64 + 100) * 1_000).unwrap();
+  let calls = Arc::new(AtomicU64::new(0));
+  let calls_clone = Arc::clone(&calls);
+  let slow_step = CustomTrigger::from_fn(move |_| {
+    let n = calls_clone.fetch_add(1, Ordering::SeqCst);
+    Some(base + (n as i64) * 1_000)
+  });
+  assert_eq!(long_block.next_allowed_trigger_ms(&slow_step, TriggerContext::initial(base), None, None), None);
+  assert!(calls.load(Ordering::SeqCst) <= (MAX_CALENDAR_SKIP_ITERATIONS as u64) + 2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+  use super::*;
+  use crate::common::{adv_ms, clock_now_ms, ms, yield_n, yield_until};
+  use cordis_core::{Context, CoreError};
+  use cordis_timer::{DrainOutcome, FailurePolicy, JobOptions, MisfirePolicy, OverlapPolicy, TimerKind, TimerRemovalReason, TimerRemovedEvent, TimerSchedule, TimerService};
+  use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicUsize},
+  };
+  use std::time::Duration;
+  use tokio::sync::Notify;
+
+  #[tokio::test(start_paused = true)]
+  async fn custom_trigger_all_schedule_apis_and_kind() {
+    let (root, timer) = (Context::new(), TimerService);
+    let c1 = Arc::new(AtomicUsize::new(0));
+    let c2 = Arc::new(AtomicUsize::new(0));
+    let c3 = Arc::new(AtomicUsize::new(0));
+    let c4 = Arc::new(AtomicUsize::new(0));
+
+    let make_trig = || CustomTrigger::from_fn(|ctx| Some(ctx.last_scheduled_ms.map_or(ctx.now_ms + 50, |last| last + 50)));
+
+    let c1c = Arc::clone(&c1);
+    let h1 = timer
+      .schedule_in(&root, TimerSchedule::Custom(make_trig()), JobOptions::new().with_max_runs(2), move || {
+        let c = Arc::clone(&c1c);
+        async move {
+          c.fetch_add(1, Ordering::SeqCst);
+        }
+      })
+      .unwrap();
+
+    let c2c = Arc::clone(&c2);
+    let h2 = timer
+      .try_schedule_in(&root, TimerSchedule::Custom(make_trig()), JobOptions::new().with_max_runs(2), move || {
+        let c = Arc::clone(&c2c);
+        async move {
+          c.fetch_add(1, Ordering::SeqCst);
+          Ok::<(), CoreError>(())
+        }
+      })
+      .unwrap();
+
+    let c3c = Arc::clone(&c3);
+    let h3 = timer
+      .schedule_in_with_context(&root, TimerSchedule::Custom(make_trig()), JobOptions::new().with_max_runs(2), move |jctx| {
+        let c = Arc::clone(&c3c);
+        async move {
+          assert!(jctx.run_number() >= 1);
+          c.fetch_add(1, Ordering::SeqCst);
+        }
+      })
+      .unwrap();
+
+    let c4c = Arc::clone(&c4);
+    let h4 = timer
+      .try_schedule_in_with_context(&root, TimerSchedule::Custom(make_trig()), JobOptions::new().with_max_runs(2), move |jctx| {
+        let c = Arc::clone(&c4c);
+        async move {
+          assert!(jctx.run_number() >= 1);
+          c.fetch_add(1, Ordering::SeqCst);
+          Ok::<(), CoreError>(())
+        }
+      })
+      .unwrap();
+
+    assert_eq!(h1.kind(), Some(TimerKind::Custom));
+    assert_eq!(h2.kind(), Some(TimerKind::Custom));
+    assert_eq!(h3.kind(), Some(TimerKind::Custom));
+    assert_eq!(h4.kind(), Some(TimerKind::Custom));
+
+    adv_ms(50).await;
+    adv_ms(50).await;
+    yield_until(|| !h1.is_active() && !h2.is_active() && !h3.is_active() && !h4.is_active(), "all four custom APIs to complete").await;
+
+    assert_eq!(c1.load(Ordering::SeqCst), 2);
+    assert_eq!(c2.load(Ordering::SeqCst), 2);
+    assert_eq!(c3.load(Ordering::SeqCst), 2);
+    assert_eq!(c4.load(Ordering::SeqCst), 2);
+
+    assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn custom_trigger_context_fields_across_runs_and_failures() {
+    let (root, timer) = (Context::new(), TimerService);
+    let seen = Arc::new(Mutex::new(Vec::<TriggerContext>::new()));
+    let seen_c = Arc::clone(&seen);
+
+    // Adaptive polling: widen delay to 200ms after failure, 60ms after success, stop after 3 runs.
+    let trigger = CustomTrigger::from_fn(move |ctx| {
+      seen_c.lock().unwrap().push(*ctx);
+      if ctx.runs >= 3 {
+        return None;
+      }
+      let base = ctx.last_completion_ms.unwrap_or(ctx.now_ms);
+      let step = if ctx.consecutive_failures > 0 { 200 } else { 60 };
+      Some(base + step)
+    });
+
+    let run_count = Arc::new(AtomicUsize::new(0));
+    let rc = Arc::clone(&run_count);
+    let handle = timer
+      .try_schedule_in(&root, TimerSchedule::Custom(trigger), JobOptions::new().with_failure_policy(FailurePolicy::Continue), move || {
+        let rc = Arc::clone(&rc);
+        async move {
+          let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
+          tokio::time::sleep(ms(25)).await;
+          if n == 2 { Err(CoreError::custom("boom")) } else { Ok(()) }
+        }
+      })
+      .unwrap();
+
+    // Run 1: fires at +60, sleeps 25ms, completes at +85.
+    adv_ms(60).await;
+    adv_ms(25).await;
+    assert_eq!(run_count.load(Ordering::SeqCst), 1);
+
+    // Run 2: fires at +85 + 60 = +145, sleeps 25ms, fails at +170.
+    adv_ms(60).await;
+    adv_ms(25).await;
+    assert_eq!(run_count.load(Ordering::SeqCst), 2);
+    assert_eq!(handle.consecutive_failures(), 1);
+
+    // After failure, adaptive trigger widened delay to 200ms -> should NOT have fired after 150ms.
+    adv_ms(150).await;
+    assert_eq!(run_count.load(Ordering::SeqCst), 2);
+
+    // Advance remaining 50ms to fire Run 3, then 25ms for Run 3 to complete -> trigger returns None.
+    adv_ms(50).await;
+    adv_ms(25).await;
+    yield_until(|| !handle.is_active(), "adaptive custom job to finish").await;
+    assert_eq!(run_count.load(Ordering::SeqCst), 3);
+
+    let history = seen.lock().unwrap().clone();
+    assert_eq!(history.len(), 4);
+
+    // Initial computation.
+    assert_eq!(history[0].runs, 0);
+    assert_eq!(history[0].last_scheduled_ms, None);
+    assert_eq!(history[0].last_actual_ms, None);
+    assert_eq!(history[0].last_completion_ms, None);
+    assert_eq!(history[0].consecutive_failures, 0);
+
+    // After Run 1 (succeeded after 25ms).
+    assert_eq!(history[1].runs, 1);
+    assert!(history[1].last_scheduled_ms.is_some());
+    assert!(history[1].last_actual_ms.is_some());
+    assert!(history[1].last_completion_ms.unwrap() >= history[1].last_actual_ms.unwrap() + 25);
+    assert_eq!(history[1].consecutive_failures, 0);
+
+    // After Run 2 (failed after 25ms).
+    assert_eq!(history[2].runs, 2);
+    assert_eq!(history[2].consecutive_failures, 1);
+    assert!(history[2].last_completion_ms.unwrap() >= history[2].last_actual_ms.unwrap() + 25);
+
+    // After Run 3 (succeeded -> consecutive_failures reset to 0).
+    assert_eq!(history[3].runs, 3);
+    assert_eq!(history[3].consecutive_failures, 0);
+
+    assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn custom_trigger_none_panic_and_non_monotonic_stop_cleanly() {
+    let (root, timer) = (Context::new(), TimerService);
+    let removed = Arc::new(Mutex::new(Vec::<(u64, u64, TimerRemovalReason)>::new()));
+    let rem_c = Arc::clone(&removed);
+    let _sub = root.on_default::<TimerRemovedEvent, _>(move |ev| {
+      rem_c.lock().unwrap().push((ev.job_id, ev.runs, ev.reason));
+      Ok(())
+    });
+
+    // 1. Trigger returning None after 2 runs.
+    let h_none = timer.schedule_in(&root, TimerSchedule::Custom(CustomTrigger::from_fn(|ctx| (ctx.runs < 2).then_some(ctx.now_ms + 20))), JobOptions::new(), || async {}).unwrap();
+
+    // 2. Trigger panicking on initial schedule.
+    let h_panic_init = timer.schedule_in(&root, TimerSchedule::Custom(CustomTrigger::from_fn(|_| panic!("init trigger boom"))), JobOptions::new(), || async {}).unwrap();
+    assert!(!h_panic_init.is_active());
+
+    // 3. Trigger panicking on second computation.
+    let h_panic_second = timer
+      .schedule_in(
+        &root,
+        TimerSchedule::Custom(CustomTrigger::from_fn(|ctx| {
+          if ctx.runs >= 1 {
+            panic!("second trigger boom");
+          }
+          Some(ctx.now_ms + 20)
+        })),
+        JobOptions::new(),
+        || async {},
+      )
+      .unwrap();
+
+    // 4. Non-monotonic trigger returning last_scheduled_ms (no progress).
+    let h_non_mono = timer.schedule_in(&root, TimerSchedule::Custom(CustomTrigger::from_fn(|ctx| Some(ctx.last_scheduled_ms.unwrap_or(ctx.now_ms + 20)))), JobOptions::new(), || async {}).unwrap();
+
+    // 5. Healthy sibling job must keep firing without shard poisoning.
+    let sibling_hits = Arc::new(AtomicUsize::new(0));
+    let sh = Arc::clone(&sibling_hits);
+    let h_sibling = timer
+      .schedule_in(&root, TimerSchedule::Every(ms(25)), JobOptions::new(), move || {
+        let sh = Arc::clone(&sh);
+        async move {
+          sh.fetch_add(1, Ordering::SeqCst);
+        }
+      })
+      .unwrap();
+
+    for _ in 0..5 {
+      adv_ms(25).await;
+    }
+    yield_until(|| !h_none.is_active() && !h_panic_second.is_active() && !h_non_mono.is_active(), "terminating custom jobs").await;
+
+    assert!(sibling_hits.load(Ordering::SeqCst) >= 4);
+    h_sibling.cancel();
+
+    let events = removed.lock().unwrap().clone();
+    let find_ev = |id: u64| events.iter().find(|&&(eid, _, _)| eid == id).copied();
+    assert_eq!(find_ev(h_none.id()), Some((h_none.id(), 2, TimerRemovalReason::Completed)));
+    assert_eq!(find_ev(h_panic_init.id()), Some((h_panic_init.id(), 0, TimerRemovalReason::Completed)));
+    assert_eq!(find_ev(h_panic_second.id()), Some((h_panic_second.id(), 1, TimerRemovalReason::Completed)));
+    assert_eq!(find_ev(h_non_mono.id()), Some((h_non_mono.id(), 1, TimerRemovalReason::Completed)));
+
+    assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn custom_trigger_next_runs_and_exclusion_calendar() {
+    let (root, timer) = (Context::new(), TimerService);
+    let now_ms = clock_now_ms(&root, &timer);
+    let anchor = now_ms + 1_000;
+
+    // CalendarIntervalTrigger next_runs with ExclusionCalendar & max_runs.
+    let cal = Arc::new(ExclusionCalendar::new().exclude_range_ms(anchor + 14 * 86_400_000, anchor + 15 * 86_400_000).unwrap());
+    let biweekly = CalendarIntervalTrigger::weeks(anchor, 2);
+    let h = timer.schedule_in(&root, TimerSchedule::Custom(biweekly.into()), JobOptions::new().with_exclusion_calendar(cal).with_max_runs(3), || async {}).unwrap();
+
+    let runs = h.next_runs(5);
+    // Max runs caps at 3; second occurrence (+14d) is excluded so it skips to +28d, then +42d.
+    assert_eq!(runs, vec![anchor, anchor + 28 * 86_400_000, anchor + 42 * 86_400_000]);
+    h.cancel();
+
+    // Runtime execution skips excluded maintenance range and fires at next allowed timestamp.
+    let fired_at = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let fa = Arc::clone(&fired_at);
+    let start_now = clock_now_ms(&root, &timer);
+    let range_cal = Arc::new(ExclusionCalendar::new().exclude_range_ms(start_now + 100, start_now + 250).unwrap());
+    let step_trig = CustomTrigger::from_fn(move |ctx| Some(ctx.last_scheduled_ms.map_or(start_now + 50, |last| last + 100)));
+    let h2 = timer
+      .schedule_in_with_context(&root, TimerSchedule::Custom(step_trig), JobOptions::new().with_exclusion_calendar(range_cal).with_max_runs(2), move |jctx| {
+        let fa = Arc::clone(&fa);
+        async move {
+          fa.lock().unwrap().push(jctx.scheduled_fire_time_ms());
+        }
+      })
+      .unwrap();
+
+    adv_ms(50).await;
+    adv_ms(300).await;
+    yield_until(|| !h2.is_active(), "excluded custom job to finish").await;
+    let recorded = fired_at.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0], start_now + 50);
+    assert!(recorded[1] >= start_now + 250);
+
+    // next_runs on panicking/non-monotonic triggers never panics or loops forever.
+    let h_panic = timer
+      .schedule_in(
+        &root,
+        TimerSchedule::Custom(CustomTrigger::from_fn(|ctx| {
+          if ctx.last_scheduled_ms.is_some() {
+            panic!("next_runs boom");
+          }
+          Some(ctx.now_ms + 1_000)
+        })),
+        JobOptions::new(),
+        || async {},
+      )
+      .unwrap();
+    assert_eq!(h_panic.next_runs(5).len(), 1);
+    h_panic.cancel();
+
+    let h_non_mono = timer.schedule_in(&root, TimerSchedule::Custom(CustomTrigger::from_fn(|ctx| Some(ctx.last_scheduled_ms.unwrap_or(ctx.now_ms + 1_000)))), JobOptions::new(), || async {}).unwrap();
+    assert_eq!(h_non_mono.next_runs(5).len(), 1);
+    h_non_mono.cancel();
+
+    assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn custom_trigger_misfire_policies() {
+    let (root, timer) = (Context::new(), TimerService);
+
+    // Helper: trigger fires every 50ms from start; run 1 sleeps 180ms (missing 3 slots).
+    let run_with_policy = |policy: MisfirePolicy| {
+      let root = root.clone();
+      async move {
+        let count = Arc::new(AtomicUsize::new(0));
+        let cc = Arc::clone(&count);
+        let trig = CustomTrigger::from_fn(|ctx| Some(ctx.last_scheduled_ms.map_or(ctx.now_ms + 50, |last| last + 50)));
+        let h = timer
+          .schedule_in(&root, TimerSchedule::Custom(trig), JobOptions::new().with_misfire(policy).with_max_runs(5), move || {
+            let cc = Arc::clone(&cc);
+            async move {
+              let n = cc.fetch_add(1, Ordering::SeqCst) + 1;
+              if n == 1 {
+                tokio::time::sleep(ms(180)).await;
+              }
+            }
+          })
+          .unwrap();
+        // Advance 50ms so run 1 starts and registers its 180ms sleep, then 180ms for run 1 to finish.
+        adv_ms(50).await;
+        adv_ms(180).await;
+        yield_n(12).await;
+        let after_overrun = count.load(Ordering::SeqCst);
+        h.cancel();
+        after_overrun
+      }
+    };
+
+    // Skip: skips missed slots (100, 150, 200) and waits for 250 -> only run 1 has executed at 235ms.
+    assert_eq!(run_with_policy(MisfirePolicy::Skip).await, 1);
+    // FireOnceNow: fires once immediately upon completion -> 2 runs at 235ms.
+    assert_eq!(run_with_policy(MisfirePolicy::FireOnceNow).await, 2);
+    // Burst: catches up all 3 missed slots (100, 150, 200) immediately -> 4 runs at 235ms.
+    assert_eq!(run_with_policy(MisfirePolicy::Burst).await, 4);
+
+    assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn custom_trigger_failure_policies_stop_and_backoff() {
+    let (root, timer) = (Context::new(), TimerService);
+
+    // StopOnError stops after first failure.
+    let stop_runs = Arc::new(AtomicUsize::new(0));
+    let sr = Arc::clone(&stop_runs);
+    let h_stop = timer
+      .try_schedule_in(
+        &root,
+        TimerSchedule::Custom(CustomTrigger::from_fn(|ctx| Some(ctx.last_scheduled_ms.map_or(ctx.now_ms + 30, |l| l + 30)))),
+        JobOptions::new().with_failure_policy(FailurePolicy::StopOnError),
+        move || {
+          let sr = Arc::clone(&sr);
+          async move {
+            sr.fetch_add(1, Ordering::SeqCst);
+            Err::<(), CoreError>(CoreError::custom("fail"))
+          }
+        },
+      )
+      .unwrap();
+    adv_ms(100).await;
+    yield_until(|| !h_stop.is_active(), "StopOnError custom job").await;
+    assert_eq!(stop_runs.load(Ordering::SeqCst), 1);
+
+    // Backoff retries after backoff delay, then returns to custom trigger on recovery.
+    let backoff_runs = Arc::new(AtomicUsize::new(0));
+    let br = Arc::clone(&backoff_runs);
+    let saw_post_recovery = Arc::new(AtomicBool::new(false));
+    let spr = Arc::clone(&saw_post_recovery);
+    let h_backoff = timer
+      .try_schedule_in(
+        &root,
+        TimerSchedule::Custom(CustomTrigger::from_fn(move |ctx| {
+          if ctx.runs >= 2 && ctx.consecutive_failures == 0 {
+            spr.store(true, Ordering::SeqCst);
+          }
+          Some(ctx.now_ms + 40)
+        })),
+        JobOptions::new().with_failure_policy(FailurePolicy::Backoff { initial_delay: ms(120), max_delay: ms(500), multiplier: 2 }).with_max_runs(3),
+        move || {
+          let br = Arc::clone(&br);
+          async move {
+            let n = br.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 { Err(CoreError::custom("transient")) } else { Ok(()) }
+          }
+        },
+      )
+      .unwrap();
+
+    // Run 1 fails at +40ms -> backs off 120ms (to +160ms).
+    adv_ms(40).await;
+    adv_ms(60).await;
+    assert_eq!(backoff_runs.load(Ordering::SeqCst), 1);
+
+    // At +160ms Run 2 succeeds -> replans via custom trigger (+40ms = +200ms) -> Run 3 completes.
+    adv_ms(60).await;
+    adv_ms(40).await;
+    yield_until(|| !h_backoff.is_active(), "Backoff custom job to complete").await;
+    assert_eq!(backoff_runs.load(Ordering::SeqCst), 3);
+    assert!(saw_post_recovery.load(Ordering::SeqCst));
+
+    assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn custom_trigger_overlap_policies() {
+    let (root, timer) = (Context::new(), TimerService);
+
+    // AllowAll runs concurrently.
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let (a, ma) = (Arc::clone(&active), Arc::clone(&max_active));
+    let h_allow = timer
+      .schedule_in(
+        &root,
+        TimerSchedule::Custom(CustomTrigger::from_fn(|ctx| Some(ctx.last_scheduled_ms.map_or(ctx.now_ms + 30, |l| l + 30)))),
+        JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_max_runs(3),
+        move || {
+          let (a, ma) = (Arc::clone(&a), Arc::clone(&ma));
+          async move {
+            let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+            ma.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(ms(100)).await;
+            a.fetch_sub(1, Ordering::SeqCst);
+          }
+        },
+      )
+      .unwrap();
+    for _ in 0..8 {
+      adv_ms(30).await;
+    }
+    yield_until(|| !h_allow.is_active(), "AllowAll custom job").await;
+    assert!(max_active.load(Ordering::SeqCst) >= 2);
+
+    // CancelOther cancels in-flight run when next custom tick arrives.
+    let cancelled_first = Arc::new(AtomicBool::new(false));
+    let cf = Arc::clone(&cancelled_first);
+    let gate = Arc::new(Notify::new());
+    let gc = Arc::clone(&gate);
+    let h_cancel = timer
+      .schedule_in_with_context(
+        &root,
+        TimerSchedule::Custom(CustomTrigger::from_fn(|ctx| Some(ctx.last_scheduled_ms.map_or(ctx.now_ms + 30, |l| l + 30)))),
+        JobOptions::new().with_overlap(OverlapPolicy::CancelOther).with_max_runs(2),
+        move |jctx| {
+          let (cf, gc) = (Arc::clone(&cf), Arc::clone(&gc));
+          async move {
+            if jctx.run_number() == 1 {
+              jctx.cancelled().await;
+              cf.store(true, Ordering::SeqCst);
+              gc.notify_one();
+            }
+          }
+        },
+      )
+      .unwrap();
+    adv_ms(30).await;
+    adv_ms(30).await;
+    yield_until(|| !h_cancel.is_active() && cancelled_first.load(Ordering::SeqCst), "CancelOther custom job").await;
+
+    // BufferOne fires buffered run immediately after slow first run finishes.
+    let buf_runs = Arc::new(AtomicUsize::new(0));
+    let br = Arc::clone(&buf_runs);
+    let h_buf = timer
+      .schedule_in(
+        &root,
+        TimerSchedule::Custom(CustomTrigger::from_fn(|ctx| Some(ctx.last_scheduled_ms.map_or(ctx.now_ms + 30, |l| l + 30)))),
+        JobOptions::new().with_overlap(OverlapPolicy::BufferOne).with_max_runs(2),
+        move || {
+          let br = Arc::clone(&br);
+          async move {
+            let n = br.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+              tokio::time::sleep(ms(80)).await;
+            }
+          }
+        },
+      )
+      .unwrap();
+    adv_ms(30).await;
+    adv_ms(80).await;
+    yield_until(|| !h_buf.is_active(), "BufferOne custom job").await;
+    assert_eq!(buf_runs.load(Ordering::SeqCst), 2);
+
+    assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn custom_trigger_pause_resume_and_reschedule() {
+    let (root, timer) = (Context::new(), TimerService);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hc = Arc::clone(&hits);
+
+    // Start as Every(100ms) with name & group.
+    let handle = timer
+      .schedule_in(&root, TimerSchedule::Every(ms(100)), JobOptions::new().with_name("live-job").with_group("ops"), move || {
+        let hc = Arc::clone(&hc);
+        async move {
+          hc.fetch_add(1, Ordering::SeqCst);
+        }
+      })
+      .unwrap();
+    assert_eq!(handle.kind(), Some(TimerKind::Every));
+
+    adv_ms(110).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Live reschedule by name from Every -> Custom (40ms steps).
+    let changed = timer.reschedule_by_name("live-job", TimerSchedule::Custom(CustomTrigger::from_fn(|ctx| Some(ctx.last_scheduled_ms.map_or(ctx.now_ms + 40, |l| l + 40))))).unwrap();
+    assert!(changed);
+    assert_eq!(handle.kind(), Some(TimerKind::Custom));
+    assert_eq!(handle.name(), Some("live-job"));
+    assert_eq!(handle.group(), Some("ops"));
+
+    adv_ms(40).await;
+    adv_ms(40).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    // Pause stops firing; resume resumes from current clock without bursting missed ticks.
+    assert!(handle.pause());
+    assert!(handle.is_paused());
+    adv_ms(200).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    assert!(handle.resume());
+    assert!(!handle.is_paused());
+    adv_ms(50).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+    // Reschedule via handle from Custom -> Every(200ms).
+    handle.reschedule(TimerSchedule::Every(ms(200))).unwrap();
+    assert_eq!(handle.kind(), Some(TimerKind::Every));
+    adv_ms(100).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    adv_ms(110).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
+
+    handle.cancel();
+    assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn custom_trigger_standby_and_drain() {
+    let (root, timer) = (Context::new(), TimerService);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hc = Arc::clone(&hits);
+    let removed = Arc::new(Mutex::new(Vec::<(u64, TimerRemovalReason)>::new()));
+    let rc = Arc::clone(&removed);
+    let _sub = root.on_default::<TimerRemovedEvent, _>(move |ev| {
+      rc.lock().unwrap().push((ev.job_id, ev.reason));
+      Ok(())
+    });
+
+    let handle = timer
+      .schedule_in(&root, TimerSchedule::Custom(CustomTrigger::from_fn(|ctx| Some(ctx.last_scheduled_ms.map_or(ctx.now_ms + 50, |l| l + 50)))), JobOptions::new(), move || {
+        let hc = Arc::clone(&hc);
+        async move {
+          hc.fetch_add(1, Ordering::SeqCst);
+        }
+      })
+      .unwrap();
+
+    assert!(timer.standby());
+    adv_ms(300).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    assert!(timer.resume_all());
+    yield_n(12).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+    assert!(!handle.is_active());
+    assert!(removed.lock().unwrap().contains(&(handle.id(), TimerRemovalReason::Drained)));
+
+    root.fiber().dispose().await.unwrap();
+  }
+}

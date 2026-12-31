@@ -1,9 +1,11 @@
 mod repeat;
+use super::task::{advance_custom_until, eval_custom_cursor};
 use super::{
   AfterTask, EvictedJob, FiberKey, FiberMeta, IntoRunOutcome, JobBody, MAX_SLEEP_CHUNK, NextSchedule, PENDING_EVICT_WAKE_THRESHOLD, REC_FLAG_SAVED_REM, RepeatBody, RepeatPlan, RepeatSpec, RepeatTask,
   RepeatTaskFn, RunOutcome, Scheduler, Shard, ShardInner, THREAD_SHARD_IDX, cached_scheduler, check_cancelled_or_disposed, delay_to_ms, drop_evicted, fiber_key_of, fiber_shard_idx,
   get_or_create_scheduler_for, is_context_live, is_fiber_live, name_shard_idx, note_fiber_disposed, remove_name_if_matches, split_sleep_chunk,
 };
+use crate::TriggerContext;
 use crate::service::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobContext, JobExtra, JobState, TimerHandle, VirtualClock, load_ts};
 use crate::service::types::{
   JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerKind, TimerRemovalReason,
@@ -309,7 +311,9 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
       let (driver_gen, should_notify, ev) = if let Some(target) = after_target {
         inner.schedule_after_or_evict(&shard, slot, now, now_ms, target)
       } else {
-        let next = inner.get_slot_mut(slot).and_then(|j| if let JobBody::Repeat(rb) = &j.body { rb.spec.initial_next(now, now_ms, None, j.state.opts().and_then(|o| o.initial_delay)) } else { None });
+        let next = inner
+          .get_slot_mut(slot)
+          .map_or(NextSchedule::None, |j| if let JobBody::Repeat(rb) = &j.body { rb.spec.initial_next(now, now_ms, None, j.state.opts().and_then(|o| o.initial_delay)) } else { NextSchedule::None });
         inner.schedule_repeat_or_evict(&shard, slot, now, now_ms, next, true)
       };
       ev.is_none().then(|| by_name_guard.as_mut().zip(name_arc).map(|(bn, key)| bn.insert(key, state.id)));
@@ -345,7 +349,7 @@ pub(super) fn compute_next_repeat_schedule(
   match spec {
     RepeatSpec::FixedDelay(d) => {
       let delay = *d;
-      Some(Ok((delay, now.checked_add(delay))))
+      NextSchedule::Delay(delay, now.checked_add(delay))
     }
     RepeatSpec::Every(p) => {
       let period = *p;
@@ -377,7 +381,7 @@ pub(super) fn compute_next_repeat_schedule(
           }
         },
       };
-      Some(Ok((delay, logical)))
+      NextSchedule::Delay(delay, logical)
     }
     RepeatSpec::Cron(cron, next_ts) => {
       let policy = misfire.unwrap_or(MisfirePolicy::Skip);
@@ -389,27 +393,70 @@ pub(super) fn compute_next_repeat_schedule(
         let cal = state.exclusion_calendar();
         let next = if let Some(cal) = cal { cal.next_allowed_cron_ms(cron, target, end_at_ms) } else { cron.next_utc_millis_after(target) }.filter(|&ts| state.is_within_end_at(ts));
         return match next {
-          None => None,
+          None => NextSchedule::None,
           Some(next) if next <= now_ms => {
             if let Some(cal) = cal
               && cal.is_excluded_ms(now_ms)
             {
-              Some(Err(now_ms))
+              NextSchedule::Cursor(now_ms)
             } else {
               *next_ts = now_ms;
-              Some(Ok((Duration::ZERO, Some(now))))
+              NextSchedule::Delay(Duration::ZERO, Some(now))
             }
           }
-          Some(_) => Some(Err(target)),
+          Some(_) => NextSchedule::Cursor(target),
         };
       }
       let threshold_ms = i64::try_from(threshold.as_millis()).unwrap_or(i64::MAX);
       let cutoff_ms = if threshold_ms > 0 { now_ms.saturating_sub(threshold_ms).saturating_sub(1) } else { now_ms };
-      Some(Err(match (was_rescheduled, policy) {
+      NextSchedule::Cursor(match (was_rescheduled, policy) {
         (true, _) => now_ms,
         (false, MisfirePolicy::Burst) => cron_target_ms.unwrap_or(now_ms),
         (false, _) => cron_target_ms.map_or(now_ms, |t| t.max(cutoff_ms)),
-      }))
+      })
+    }
+    RepeatSpec::Custom(trigger, _) => {
+      if was_rescheduled {
+        return NextSchedule::Cursor(now_ms);
+      }
+      let policy = misfire.unwrap_or(MisfirePolicy::Skip);
+      let last_sched = cron_target_ms.or_else(|| load_ts(&state.last_scheduled_ms));
+      let Some(cand) = eval_custom_cursor(trigger, state, now_ms, last_sched, false) else {
+        return NextSchedule::None;
+      };
+      if cand < now_ms {
+        let overdue_ms = now_ms.saturating_sub(cand);
+        let threshold_ms = i64::try_from(threshold.as_millis()).unwrap_or(i64::MAX);
+        if policy == MisfirePolicy::FireOnceNow || buffer_one {
+          return if state.is_within_end_at(now_ms) { NextSchedule::CustomTarget(now_ms) } else { NextSchedule::None };
+        }
+        if overdue_ms > threshold_ms && !matches!(policy, MisfirePolicy::Burst) {
+          let cutoff_ms = if threshold_ms > 0 { now_ms.saturating_sub(threshold_ms) } else { now_ms.saturating_add(1) };
+          let ctx = TriggerContext {
+            now_ms,
+            last_scheduled_ms: Some(cand),
+            last_actual_ms: load_ts(&state.previous_run_ms),
+            last_completion_ms: load_ts(&state.last_completion_ms),
+            runs: state.runs(),
+            consecutive_failures: state.consecutive_failures.load(Ordering::Acquire),
+          };
+          let Some(mut skipped) = advance_custom_until(trigger, state, ctx, cand, cutoff_ms) else {
+            return NextSchedule::None;
+          };
+          if skipped <= now_ms
+            && let Some(cal) = state.exclusion_calendar()
+            && let Some(excl_end) = cal.exclusion_end_ms(now_ms)
+          {
+            ret_if!(excl_end == i64::MAX, NextSchedule::None);
+            let Some(next) = advance_custom_until(trigger, state, ctx, skipped, excl_end) else {
+              return NextSchedule::None;
+            };
+            skipped = next;
+          }
+          return if state.is_within_end_at(skipped) { NextSchedule::CustomTarget(skipped) } else { NextSchedule::None };
+        }
+      }
+      NextSchedule::CustomTarget(cand)
     }
   }
 }
@@ -588,8 +635,10 @@ fn record_run_outcome(ctx: &Context, state: &JobState, label: &str, run_number: 
   state.last_run_duration_ms.store(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX), Ordering::Release);
   let reason = match outcome {
     RunOutcome::Completed => {
+      let ts_ms = get_ts();
+      state.last_completion_ms.store(ts_ms, Ordering::Release);
       (state.consecutive_failures.load(Ordering::Relaxed) != 0).then(|| state.consecutive_failures.store(0, Ordering::Release));
-      let _ = ctx.emit_with::<TimerCompletedEvent>(|| TimerCompletedPayload::new(state, get_ts(), run_number, duration));
+      let _ = ctx.emit_with::<TimerCompletedEvent>(|| TimerCompletedPayload::new(state, ts_ms, run_number, duration));
       return if state.is_cancelled() { RecordedOutcome::Cancelled } else { RecordedOutcome::Completed };
     }
     RunOutcome::Failed(err) => {
@@ -609,6 +658,7 @@ fn record_run_outcome(ctx: &Context, state: &JobState, label: &str, run_number: 
     RunOutcome::Cancelled | RunOutcome::Interrupted => return RecordedOutcome::Cancelled,
   };
   let (ts_ms, streak) = (get_ts(), state.consecutive_failures.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
+  state.last_completion_ms.store(ts_ms, Ordering::Release);
   state.error_count.fetch_add(1, Ordering::AcqRel);
   state.last_error_at_ms.store(ts_ms, Ordering::Release);
   let _ = ctx.emit_with::<TimerFailedEvent>(|| TimerFailedPayload::new(state, ts_ms, run_number, duration, streak, reason));

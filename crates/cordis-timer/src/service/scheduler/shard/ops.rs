@@ -136,7 +136,7 @@ impl ShardInner {
   ) -> (Option<u64>, bool, Option<EvictedJob>) {
     let Some(job) = self.get_slot_mut(slot) else { return (None, false, None) };
     if let JobBody::Repeat(rb) = &mut job.body
-      && let RepeatSpec::Cron(_, ts) = &mut rb.spec
+      && let RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) = &mut rb.spec
     {
       *ts = NONE_TS;
     }
@@ -147,7 +147,7 @@ impl ShardInner {
       self.heap_remove_slot(slot);
       return (None, false, None);
     }
-    self.schedule_repeat_or_evict(shard, slot, now, now_ms, Some(Ok((delay, now.checked_add(delay)))), evict_if_none)
+    self.schedule_repeat_or_evict(shard, slot, now, now_ms, NextSchedule::Delay(delay, now.checked_add(delay)), evict_if_none)
   }
   pub(in crate::service::scheduler) fn schedule_repeat_or_evict(
     &mut self, shard: &Shard, slot: usize, now: Instant, now_ms: i64, next: NextSchedule, evict_if_none: bool,
@@ -281,6 +281,7 @@ impl ShardInner {
         RepeatSpec::Every(_) => TimerKind::Every,
         RepeatSpec::FixedDelay(_) => TimerKind::FixedDelay,
         RepeatSpec::Cron(..) => TimerKind::Cron,
+        RepeatSpec::Custom(..) => TimerKind::Custom,
       },
     };
     let state = Arc::new(JobState {
@@ -292,6 +293,8 @@ impl ShardInner {
       removal_reason: AtomicU8::new(0),
       next_run_ms: AtomicI64::new(NONE_TS),
       previous_run_ms: AtomicI64::new(NONE_TS),
+      last_scheduled_ms: AtomicI64::new(NONE_TS),
+      last_completion_ms: AtomicI64::new(NONE_TS),
       last_error_at_ms: AtomicI64::new(NONE_TS),
       last_run_duration_ms: AtomicI64::new(NONE_TS),
       runs: AtomicU64::new(0),
@@ -427,7 +430,7 @@ impl ShardInner {
           }
           JobBody::After(_, None) => (realign_window(&j.state, now_ms, wc_anchored, None, || rem), false),
           JobBody::Repeat(rb) => match &rb.spec {
-            RepeatSpec::Cron(_, ts) if *ts != NONE_TS => {
+            RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) if *ts != NONE_TS => {
               let d = if !j.state.is_within_end_at(now_ms) { Duration::ZERO } else { Duration::from_millis(ts.saturating_sub(now_ms).max(0) as u64) };
               (RealignAction::Rearm { delay: d, target_ms: None, wc_anchored }, false)
             }

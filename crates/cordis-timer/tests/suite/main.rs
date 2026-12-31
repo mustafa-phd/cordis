@@ -16,6 +16,7 @@ mod absolute_oneshot;
 mod allow_all_caps;
 #[cfg(not(target_arch = "wasm32"))]
 mod cron_serial_overlap;
+mod custom_trigger;
 mod exclusion_calendar;
 #[cfg(not(target_arch = "wasm32"))]
 mod fixed_delay;

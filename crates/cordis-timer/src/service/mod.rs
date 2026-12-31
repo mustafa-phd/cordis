@@ -265,6 +265,7 @@ impl TimerService {
         schedule_repeat_job(ctx, RepeatSpec::FixedDelay(delay.max(MIN_INTERVAL)), extra, task)
       }
       TimerSchedule::Cron(cron) => schedule_repeat_job(ctx, RepeatSpec::Cron(Arc::new(apply_cron_options(cron, extra.as_deref())?), NONE_TS), extra, task),
+      TimerSchedule::Custom(trigger) => schedule_repeat_job(ctx, RepeatSpec::Custom(trigger, NONE_TS), extra, task),
     }
   }
   fn schedule_zero<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
