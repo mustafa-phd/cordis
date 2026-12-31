@@ -305,72 +305,53 @@ impl HubWorker {
         self.canon_dirs.remove_subtree(p);
       }
     }
+    type SubHandler<'a> = &'a mut dyn FnMut(&mut Subscriber, &mut CanonDirCache) -> Option<Result<(Option<Instant>, bool), ()>>;
     let ctx = DispatchCtx { kind: ev.kind, batch_gen: self.batch_gen, now, shutdown: &self.shutdown };
     let (mut dead, mut new_dues, mut new_seeds) = (Vec::new(), Vec::new(), Vec::new());
+    let mut dispatch_ancestors = |p: &Path, handle: SubHandler<'_>| -> bool {
+      let mut cur: Option<&Path> = Some(p);
+      let mut depth = 0usize;
+      while let Some(anc) = cur {
+        if let Some(bucket) = self.by_root.get_mut(anc) {
+          let slices: [&mut [Subscriber]; 2] = if depth <= 1 { [&mut bucket.direct, &mut bucket.recursive] } else { [&mut [], &mut bucket.recursive] };
+          for slice in slices {
+            for sub in slice {
+              if self.shutdown.load(Ordering::Acquire) {
+                return false;
+              }
+              let Some(res) = handle(sub, &mut self.canon_dirs) else { continue };
+              match res {
+                Ok((due, needs_seed)) => {
+                  if let Some(d) = due {
+                    new_dues.push((d, sub.id));
+                  }
+                  if needs_seed {
+                    new_seeds.push(sub.id);
+                  }
+                }
+                Err(()) => dead.push(sub.id),
+              }
+            }
+          }
+        }
+        cur = anc.parent();
+        depth += 1;
+      }
+      true
+    };
     if matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)))
       && let [src, dst, ..] = ev.paths.as_slice()
     {
       let mut seen = FastHashSet::default();
       for p in [src.as_path(), dst.as_path()] {
-        let mut cur: Option<&Path> = Some(p);
-        let mut depth = 0usize;
-        while let Some(anc) = cur {
-          if let Some(bucket) = self.by_root.get_mut(anc) {
-            let slices: [&mut [Subscriber]; 2] = if depth <= 1 { [&mut bucket.direct, &mut bucket.recursive] } else { [&mut [], &mut bucket.recursive] };
-            for slice in slices {
-              for sub in slice {
-                if self.shutdown.load(Ordering::Acquire) {
-                  return;
-                }
-                if !seen.insert(sub.id) {
-                  continue;
-                }
-                match sub.handle_rename(src, dst, &ctx, &mut self.canon_dirs) {
-                  Ok((due, needs_seed)) => {
-                    if let Some(d) = due {
-                      new_dues.push((d, sub.id));
-                    }
-                    if needs_seed {
-                      new_seeds.push(sub.id);
-                    }
-                  }
-                  Err(()) => dead.push(sub.id),
-                }
-              }
-            }
-          }
-          cur = anc.parent();
-          depth += 1;
+        if !dispatch_ancestors(p, &mut |sub, canon| seen.insert(sub.id).then(|| sub.handle_rename(src, dst, &ctx, canon))) {
+          return;
         }
       }
     } else {
       for p in &ev.paths {
-        let mut cur: Option<&Path> = Some(p.as_path());
-        let mut depth = 0usize;
-        while let Some(anc) = cur {
-          if let Some(bucket) = self.by_root.get_mut(anc) {
-            let slices: [&mut [Subscriber]; 2] = if depth <= 1 { [&mut bucket.direct, &mut bucket.recursive] } else { [&mut [], &mut bucket.recursive] };
-            for slice in slices {
-              for sub in slice {
-                if self.shutdown.load(Ordering::Acquire) {
-                  return;
-                }
-                match sub.handle_path(p, &ctx, &mut self.canon_dirs) {
-                  Ok((due, needs_seed)) => {
-                    if let Some(d) = due {
-                      new_dues.push((d, sub.id));
-                    }
-                    if needs_seed {
-                      new_seeds.push(sub.id);
-                    }
-                  }
-                  Err(()) => dead.push(sub.id),
-                }
-              }
-            }
-          }
-          cur = anc.parent();
-          depth += 1;
+        if !dispatch_ancestors(p.as_path(), &mut |sub, canon| Some(sub.handle_path(p, &ctx, canon))) {
+          return;
         }
       }
     }

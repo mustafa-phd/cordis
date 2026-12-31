@@ -329,18 +329,23 @@ pub enum PluginToolchain {
 }
 impl PluginToolchain {
   pub fn parse(raw: &str) -> Result<Self, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
       "auto" => Ok(Self::Auto),
-      "rust" | "rs" | "cargo" => Ok(Self::Rust),
-      "c" => Ok(Self::C),
-      "cpp" | "c++" | "cxx" => Ok(Self::Cpp),
-      "go" | "golang" | "tinygo" => Ok(Self::Go),
-      "js" | "javascript" => Ok(Self::Js),
-      "ts" | "typescript" => Ok(Self::Ts),
-      "python" | "py" => Ok(Self::Python),
-      o => {
-        Err(format!("unsupported plugin toolchain \"{o}\" (built-in presets: auto, rust, c, cpp, go, js, ts, python; for other languages, configure an explicit `build: [...]` command in cordis.yml)"))
-      }
+      "cargo" => Ok(Self::Rust),
+      "tinygo" => Ok(Self::Go),
+      _ => match crate::scaffold::PluginLang::from_name(&norm) {
+        Some(crate::scaffold::PluginLang::Rust) => Ok(Self::Rust),
+        Some(crate::scaffold::PluginLang::C) => Ok(Self::C),
+        Some(crate::scaffold::PluginLang::Cpp) => Ok(Self::Cpp),
+        Some(crate::scaffold::PluginLang::Go) => Ok(Self::Go),
+        Some(crate::scaffold::PluginLang::Js) => Ok(Self::Js),
+        Some(crate::scaffold::PluginLang::Ts) => Ok(Self::Ts),
+        Some(crate::scaffold::PluginLang::Python) => Ok(Self::Python),
+        None => Err(format!(
+          "unsupported plugin toolchain \"{norm}\" (built-in presets: auto, rust, c, cpp, go, js, ts, python; for other languages, configure an explicit `build: [...]` command in cordis.yml)"
+        )),
+      },
     }
   }
   pub const fn as_str(self) -> &'static str {
@@ -454,15 +459,26 @@ impl Drop for SttyEchoGuard {
     let _ = cmd.stdin(std::process::Stdio::inherit()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
   }
 }
-fn read_passphrase_line_from_reader(reader: impl std::io::BufRead) -> Result<Zeroizing<Vec<u8>>, String> {
+fn read_passphrase_bounded(read_fn: impl FnOnce(&mut Vec<u8>) -> std::io::Result<usize>, trim_before_len_check: bool) -> Result<Zeroizing<Vec<u8>>, String> {
   let mut buf = Zeroizing::new(Vec::new());
-  reader.take((MAX_PASSPHRASE_BYTES + 2) as u64).read_until(b'\n', &mut buf).map_err(|e| format!("read key passphrase: {e}"))?;
-  while matches!(buf.last(), Some(b'\n' | b'\r')) {
-    buf.pop();
+  read_fn(&mut buf).map_err(|e| format!("read key passphrase: {e}"))?;
+  let trim_eol = |b: &mut Vec<u8>| {
+    while matches!(b.last(), Some(b'\n' | b'\r')) {
+      b.pop();
+    }
+  };
+  if trim_before_len_check {
+    trim_eol(&mut buf);
   }
   ensure(buf.len() <= MAX_PASSPHRASE_BYTES, || format!("key passphrase exceeds maximum allowed length ({MAX_PASSPHRASE_BYTES} bytes)"))?;
+  if !trim_before_len_check {
+    trim_eol(&mut buf);
+  }
   ensure(!buf.is_empty(), || "key passphrase cannot be empty".to_owned())?;
   Ok(buf)
+}
+fn read_passphrase_line_from_reader(reader: impl std::io::BufRead) -> Result<Zeroizing<Vec<u8>>, String> {
+  read_passphrase_bounded(|buf| reader.take((MAX_PASSPHRASE_BYTES + 2) as u64).read_until(b'\n', buf), true)
 }
 fn prompt_passphrase_tty_line(prompt: &str) -> Result<Zeroizing<Vec<u8>>, String> {
   #[cfg(unix)]
@@ -492,14 +508,7 @@ fn prompt_passphrase_tty_confirmed() -> Result<Zeroizing<Vec<u8>>, String> {
   prompt_passphrase_tty_confirmed_with("Enter key passphrase: ", "Confirm key passphrase: ")
 }
 fn read_passphrase_from_reader(reader: impl std::io::Read) -> Result<Zeroizing<Vec<u8>>, String> {
-  let mut buf = Zeroizing::new(Vec::new());
-  reader.take((MAX_PASSPHRASE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read key passphrase: {e}"))?;
-  ensure(buf.len() <= MAX_PASSPHRASE_BYTES, || format!("key passphrase exceeds maximum allowed length ({MAX_PASSPHRASE_BYTES} bytes)"))?;
-  while matches!(buf.last(), Some(b'\n' | b'\r')) {
-    buf.pop();
-  }
-  ensure(!buf.is_empty(), || "key passphrase cannot be empty".to_owned())?;
-  Ok(buf)
+  read_passphrase_bounded(|buf| reader.take((MAX_PASSPHRASE_BYTES + 1) as u64).read_to_end(buf), false)
 }
 fn read_passphrase_stdin() -> Result<Zeroizing<Vec<u8>>, String> {
   read_passphrase_from_reader(std::io::stdin().lock())

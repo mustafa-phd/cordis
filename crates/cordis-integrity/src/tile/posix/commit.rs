@@ -5,39 +5,6 @@ use std::io::ErrorKind;
 
 pub(super) type PreparedHashTile<'a> = IncomingTile<'a, (u8, u64), Blake3Hash>;
 
-pub(super) enum HashIncoming<'a> {
-  Empty,
-  One(PreparedHashTile<'a>),
-  Many(Vec<PreparedHashTile<'a>>),
-}
-
-pub(super) enum HashIncomingIter<'a> {
-  One(Option<PreparedHashTile<'a>>),
-  Many(std::vec::IntoIter<PreparedHashTile<'a>>),
-}
-
-impl<'a> Iterator for HashIncomingIter<'a> {
-  type Item = PreparedHashTile<'a>;
-  fn next(&mut self) -> Option<Self::Item> {
-    match self {
-      Self::One(item) => item.take(),
-      Self::Many(iter) => iter.next(),
-    }
-  }
-}
-
-impl<'a> IntoIterator for HashIncoming<'a> {
-  type Item = PreparedHashTile<'a>;
-  type IntoIter = HashIncomingIter<'a>;
-  fn into_iter(self) -> Self::IntoIter {
-    match self {
-      Self::Empty => HashIncomingIter::One(None),
-      Self::One(tile) => HashIncomingIter::One(Some(tile)),
-      Self::Many(tiles) => HashIncomingIter::Many(tiles.into_iter()),
-    }
-  }
-}
-
 impl PosixTileStore {
   fn check_full_prefix<V: PartialEq>(&self, full_rel: &Path, incoming: &[V], codec: &TileCodec<V>) -> Result<bool, IntegrityError> {
     let cmp = incoming.len().min(TILE_WIDTH);
@@ -305,36 +272,28 @@ impl PosixTileStore {
         .collect(),
     )
   }
-  pub(super) fn prepare_hash_appends<'a>(batch: &[TileAppend<'a>]) -> Result<HashIncoming<'a>, IntegrityError> {
-    match batch {
-      [] => Ok(HashIncoming::Empty),
-      [t] => Ok(HashIncoming::One(IncomingTile {
-        key: (t.level, t.index),
-        items: t.hashes,
-        pre_encoded_full: None,
-        pre_encoded_entry: None,
-        prior_width: Some(t.prior_width),
-        prefix_digest: t.prefix_digest,
-      })),
-      _ => {
-        let mut out: Vec<PreparedHashTile<'a>> = Vec::with_capacity(batch.len());
-        let mut seen = InlineMap::<(u8, u64), usize, 16>::new();
-        for &t in batch {
-          if let Some(&pos) = seen.get(&(t.level, t.index)) {
-            check_tile_prefix_compatible(t.level, t.index, out[pos].items, t.hashes)?;
-            if t.hashes.len() > out[pos].items.len() {
-              out[pos].items = t.hashes;
-            }
-            out[pos].prior_width = None;
-            out[pos].prefix_digest = None;
-          } else {
-            seen.insert((t.level, t.index), out.len());
-            out.push(IncomingTile { key: (t.level, t.index), items: t.hashes, pre_encoded_full: None, pre_encoded_entry: None, prior_width: Some(t.prior_width), prefix_digest: t.prefix_digest });
-          }
+  pub(super) fn prepare_hash_appends<'a>(batch: &[TileAppend<'a>]) -> Result<Vec<PreparedHashTile<'a>>, IntegrityError> {
+    if batch.is_empty() {
+      return Ok(Vec::new());
+    }
+    let mut out: Vec<PreparedHashTile<'a>> = Vec::with_capacity(batch.len());
+    let mut seen = InlineMap::<(u8, u64), usize, 16>::new();
+    for &t in batch {
+      if let Some(&pos) = seen.get(&(t.level, t.index)) {
+        check_tile_prefix_compatible(t.level, t.index, out[pos].items, t.hashes)?;
+        if t.hashes.len() > out[pos].items.len() {
+          out[pos].items = t.hashes;
         }
-        out.sort_by(|a, b| b.key.0.cmp(&a.key.0).then_with(|| (a.items.len() == TILE_WIDTH).cmp(&(b.items.len() == TILE_WIDTH))));
-        Ok(HashIncoming::Many(out))
+        out[pos].prior_width = None;
+        out[pos].prefix_digest = None;
+      } else {
+        seen.insert((t.level, t.index), out.len());
+        out.push(IncomingTile { key: (t.level, t.index), items: t.hashes, pre_encoded_full: None, pre_encoded_entry: None, prior_width: Some(t.prior_width), prefix_digest: t.prefix_digest });
       }
     }
+    if out.len() > 1 {
+      out.sort_by(|a, b| b.key.0.cmp(&a.key.0).then_with(|| (a.items.len() == TILE_WIDTH).cmp(&(b.items.len() == TILE_WIDTH))));
+    }
+    Ok(out)
   }
 }

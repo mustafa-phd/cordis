@@ -563,61 +563,50 @@ impl TrustStore {
       ri < next_revoked.len() && next_revoked[ri] == *id
     };
     while si < self.metas.len() || oi < other.metas.len() {
-      let (meta, key) = match (self.metas.get(si), other.metas.get(oi)) {
-        (Some(a), Some(b)) => match a.id.cmp(&b.id) {
-          core::cmp::Ordering::Less => {
-            let idx = si;
-            si += 1;
-            if is_rev(&a.id) {
-              continue;
-            }
-            (a.clone(), self.keys[idx].clone())
-          }
-          core::cmp::Ordering::Greater => {
-            let idx = oi;
-            oi += 1;
-            if is_rev(&b.id) {
-              continue;
-            }
-            validate_roles(&b.id, b.roles())?;
-            (b.clone(), other.keys[idx].clone())
-          }
-          core::cmp::Ordering::Equal => {
-            let s_idx = si;
-            si += 1;
-            oi += 1;
-            if is_rev(&a.id) {
-              continue;
-            }
-            let (w, r) = (intersect_windows(&a.id, a.window(), b.window())?, intersect_roles(&a.id, a.roles(), b.roles())?);
-            if let (Some(sn_a), Some(sn_b)) = (self.signer_names.get(&a.id), other.signer_names.get(&a.id))
-              && sn_a != sn_b
-            {
-              return Err(IntegrityError::InvalidKey(format!("conflicting signer names for ML-DSA-65 key {}: {sn_a:?} vs {sn_b:?}", a.id)));
-            }
-            let mut merged = a.clone();
-            merged.set_window_and_roles(w, r);
-            (merged, self.keys[s_idx].clone())
-          }
-        },
-        (Some(a), None) => {
+      let ord = match (self.metas.get(si), other.metas.get(oi)) {
+        (Some(a), Some(b)) => a.id.cmp(&b.id),
+        (Some(_), None) => core::cmp::Ordering::Less,
+        (None, Some(_)) => core::cmp::Ordering::Greater,
+        (None, None) => break,
+      };
+      let (meta, key) = match ord {
+        core::cmp::Ordering::Less => {
           let idx = si;
           si += 1;
+          let a = &self.metas[idx];
           if is_rev(&a.id) {
             continue;
           }
           (a.clone(), self.keys[idx].clone())
         }
-        (None, Some(b)) => {
+        core::cmp::Ordering::Greater => {
           let idx = oi;
           oi += 1;
+          let b = &other.metas[idx];
           if is_rev(&b.id) {
             continue;
           }
           validate_roles(&b.id, b.roles())?;
           (b.clone(), other.keys[idx].clone())
         }
-        (None, None) => break,
+        core::cmp::Ordering::Equal => {
+          let (s_idx, o_idx) = (si, oi);
+          si += 1;
+          oi += 1;
+          let (a, b) = (&self.metas[s_idx], &other.metas[o_idx]);
+          if is_rev(&a.id) {
+            continue;
+          }
+          let (w, r) = (intersect_windows(&a.id, a.window(), b.window())?, intersect_roles(&a.id, a.roles(), b.roles())?);
+          if let (Some(sn_a), Some(sn_b)) = (self.signer_names.get(&a.id), other.signer_names.get(&a.id))
+            && sn_a != sn_b
+          {
+            return Err(IntegrityError::InvalidKey(format!("conflicting signer names for ML-DSA-65 key {}: {sn_a:?} vs {sn_b:?}", a.id)));
+          }
+          let mut merged = a.clone();
+          merged.set_window_and_roles(w, r);
+          (merged, self.keys[s_idx].clone())
+        }
       };
       check_limit(next_metas.len().saturating_add(1), Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
       next_metas.push(meta);

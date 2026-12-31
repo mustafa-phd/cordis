@@ -522,6 +522,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
   }
   let (c, path, graph) =
     (spec.name, || p.pos.first().map_or(base.path.as_str(), String::as_str).to_owned(), || p.opt("graph").map(|g| GraphFormat::parse(g).map_err(|e| syn(spec.name, e))).transpose());
+  let parse_ts = |flag: &str| p.opt(flag).map(|raw| raw.trim().parse::<u64>().map_err(|_| syn(c, format!("invalid timestamp `{raw}` for `--{flag}`")))).transpose();
   let key_env_opt = || -> Result<Option<String>, CliError> {
     if !p.fl("key-env") {
       return Ok(None);
@@ -685,8 +686,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       let (secret_key_path, key_env) = req_signing_key()?;
       let password_stdin = p.fl("password-stdin");
       ensure(!(secret_key_path == "-" && password_stdin), || syn(c, "cannot use `--key -` and `--password-stdin` together"))?;
-      let parse_u64 = |flag: &str| p.opt(flag).map(|raw| raw.trim().parse::<u64>().map_err(|_| syn(c, format!("invalid timestamp `{raw}` for `--{flag}`")))).transpose();
-      let (not_before, expires_at) = (parse_u64("not-before")?, parse_u64("expires-at")?);
+      let (not_before, expires_at) = (parse_ts("not-before")?, parse_ts("expires-at")?);
       if let (Some(nb), Some(exp)) = (not_before, expires_at) {
         ensure(nb <= exp, || syn(c, format!("invalid validity window: `--not-before` ({nb}) cannot exceed `--expires-at` ({exp})")))?;
       }
@@ -770,14 +770,20 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       let sub = p.req(c, 0, "missing subcommand (`inspect`, `init`, `add`, `revoke`, `rotate`, or `apply`)")?;
       let store_path = p.req(c, 1, "missing required <store> path")?;
       let json = p.fl("json");
-      let parse_u64 = |flag: &str| p.opt(flag).map(|raw| raw.trim().parse::<u64>().map_err(|_| syn(c, format!("invalid timestamp `{raw}` for `--{flag}`")))).transpose();
-      let (not_before, key_expires_at, expires_at, now) = (parse_u64("not-before")?, parse_u64("key-expires-at")?, parse_u64("expires-at")?, parse_u64("now")?);
+      let (not_before, key_expires_at, expires_at, now) = (parse_ts("not-before")?, parse_ts("key-expires-at")?, parse_ts("expires-at")?, parse_ts("now")?);
       let key_env = key_env_opt()?;
       let root_key_path = p.sopt("root-key");
       let password_stdin = p.fl("password-stdin");
       if sub != "apply" {
         ensure(p.pos.len() <= 2, || syn(c, format!("unexpected argument `{}`", p.pos[2])))?;
       }
+      let check_key_source = |path_flag: &str, env_flag: &str, env_hint: &str, path_val: &Option<String>, env_val: &Option<String>, required: bool| -> Result<(), CliError> {
+        ensure(!(path_val.is_some() && env_val.is_some()), || syn(c, format!("cannot use `--{path_flag}` and `--{env_flag}` together")))?;
+        if required {
+          ensure(path_val.is_some() || env_val.is_some(), || syn(c, format!("missing required `--{path_flag} <path>` or `--{env_flag} {env_hint}`")))?;
+        }
+        Ok(())
+      };
       Ok(CliAction::Trust(match sub.as_str() {
         "inspect" => TrustAction::Inspect(TrustInspectOptions { store_path, json }),
         "init" => TrustAction::Init(TrustInitOptions {
@@ -791,7 +797,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           json,
         }),
         "add" => {
-          ensure(!(root_key_path.is_some() && key_env.is_some()), || syn(c, "cannot use `--root-key` and `--key-env` together"))?;
+          check_key_source("root-key", "key-env", "[var]", &root_key_path, &key_env, false)?;
           ensure(!(root_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--root-key -` and `--password-stdin` together"))?;
           let public_key_path = p.sopt("public-key").ok_or_else(|| syn(c, "missing required `--public-key <path>`"))?;
           TrustAction::Add(TrustAddOptions {
@@ -810,18 +816,15 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           })
         }
         "revoke" => {
-          ensure(!(root_key_path.is_some() && key_env.is_some()), || syn(c, "cannot use `--root-key` and `--key-env` together"))?;
-          ensure(root_key_path.is_some() || key_env.is_some(), || syn(c, "missing required `--root-key <path>` or `--key-env [var]`"))?;
+          check_key_source("root-key", "key-env", "[var]", &root_key_path, &key_env, true)?;
           ensure(!(root_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--root-key -` and `--password-stdin` together"))?;
           let key_id = p.sopt("key-id").ok_or_else(|| syn(c, "missing required `--key-id <hex>`"))?;
           TrustAction::Revoke(TrustRevokeOptions { store_path, key_id, root_key_path, key_env, password_stdin, expires_at, out_path: p.sopt("out"), json })
         }
         "rotate" => {
-          ensure(!(root_key_path.is_some() && key_env.is_some()), || syn(c, "cannot use `--root-key` and `--key-env` together"))?;
-          ensure(root_key_path.is_some() || key_env.is_some(), || syn(c, "missing required `--root-key <path>` or `--key-env [var]`"))?;
+          check_key_source("root-key", "key-env", "[var]", &root_key_path, &key_env, true)?;
           let (new_root_key_path, new_root_key_env) = (p.sopt("new-root-key"), p.sopt("new-root-key-env"));
-          ensure(!(new_root_key_path.is_some() && new_root_key_env.is_some()), || syn(c, "cannot use `--new-root-key` and `--new-root-key-env` together"))?;
-          ensure(new_root_key_path.is_some() || new_root_key_env.is_some(), || syn(c, "missing required `--new-root-key <path>` or `--new-root-key-env <var>`"))?;
+          check_key_source("new-root-key", "new-root-key-env", "<var>", &new_root_key_path, &new_root_key_env, true)?;
           ensure(!((root_key_path.as_deref() == Some("-") || new_root_key_path.as_deref() == Some("-")) && password_stdin), || {
             syn(c, "cannot combine stdin secret key (`-`) with `--password-stdin`")
           })?;

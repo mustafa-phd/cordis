@@ -1,5 +1,12 @@
 use super::*;
 
+fn tile_complete_hash(hashes: &[Blake3Hash], internal: &[Blake3Hash], off: usize, rem_h: u32, count: usize) -> Option<Blake3Hash> {
+  if off + count > hashes.len() {
+    return None;
+  }
+  if rem_h == 0 { hashes.get(off).copied() } else { internal.get((TILE_WIDTH >> rem_h) + (off >> rem_h)).copied() }
+}
+
 pub(crate) struct CachedTile {
   index: u64,
   hashes: Vec<Blake3Hash>,
@@ -10,13 +17,10 @@ impl CachedTile {
     if off + count > self.hashes.len() {
       return None;
     }
-    if rem_h == 0 {
-      return self.hashes.get(off).copied();
-    }
-    if self.internal.is_empty() {
+    if rem_h != 0 && self.internal.is_empty() {
       self.internal = build_internal_tree(&self.hashes);
     }
-    self.internal.get((TILE_WIDTH >> rem_h) + (off >> rem_h)).copied()
+    tile_complete_hash(&self.hashes, &self.internal, off, rem_h, count)
   }
 }
 pub(crate) type ProofTileCache = [Option<CachedTile>; TILE_LEVEL_COUNT];
@@ -76,10 +80,7 @@ impl HashTile {
     update_internal_tree_on_push(&self.hashes, &mut self.internal);
   }
   fn complete_subtree_hash(&self, off: usize, rem_h: u32, span: usize) -> Option<Blake3Hash> {
-    if off < self.start_off || off + span > self.hashes.len() {
-      return None;
-    }
-    if rem_h == 0 { self.hashes.get(off).copied() } else { self.internal.get((TILE_WIDTH >> rem_h) + (off >> rem_h)).copied() }
+    (off >= self.start_off).then(|| tile_complete_hash(&self.hashes, &self.internal, off, rem_h, span)).flatten()
   }
 }
 #[derive(Clone, Default)]
@@ -167,10 +168,7 @@ impl ActiveHashTile {
     self.internal[1]
   }
   fn complete_subtree_hash(&self, off: usize, rem_h: u32, count: usize) -> Option<Blake3Hash> {
-    if off + count > self.hashes.len() {
-      return None;
-    }
-    if rem_h == 0 { self.hashes.get(off).copied() } else { self.internal.get((TILE_WIDTH >> rem_h) + (off >> rem_h)).copied() }
+    tile_complete_hash(&self.hashes, &self.internal, off, rem_h, count)
   }
   fn resolve(store: &dyn MerkleTileStore, cached: Option<Self>, level: u8, tile_idx: u64, off: usize) -> Result<Self, IntegrityError> {
     match cached {

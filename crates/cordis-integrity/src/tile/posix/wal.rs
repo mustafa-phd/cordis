@@ -124,30 +124,24 @@ pub(super) fn write_all_at_offset(file: &File, offset: u64, bytes: &[u8]) -> std
   }
 }
 
-pub(super) fn lock_file_is_linked(f: &File) -> bool {
-  let Ok(meta) = f.metadata() else { return false };
+fn linked_file_metadata(f: &File) -> Option<std::fs::Metadata> {
+  let meta = f.metadata().ok()?;
   #[cfg(unix)]
-  {
+  let linked = {
     use std::os::unix::fs::MetadataExt;
     meta.is_file() && meta.nlink() > 0
-  }
+  };
   #[cfg(not(unix))]
-  {
-    meta.is_file()
-  }
+  let linked = meta.is_file();
+  linked.then_some(meta)
+}
+
+pub(super) fn lock_file_is_linked(f: &File) -> bool {
+  linked_file_metadata(f).is_some()
 }
 
 pub(super) fn wal_file_matches_len(f: &File, expected_len: u64) -> bool {
-  let Ok(meta) = f.metadata() else { return false };
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::MetadataExt;
-    meta.is_file() && meta.nlink() > 0 && meta.len() == expected_len
-  }
-  #[cfg(not(unix))]
-  {
-    meta.is_file() && meta.len() == expected_len
-  }
+  linked_file_metadata(f).is_some_and(|meta| meta.len() == expected_len)
 }
 
 pub(super) fn write_lock_gen(root: &PosixRoot, lock_rel: &Path, lock_file: &File, generation: u64) -> Result<(), IntegrityError> {
