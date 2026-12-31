@@ -22,13 +22,24 @@ use url::Url;
 const INLINE_BODY_LIMIT: usize = 64 * 1024;
 
 async fn race_body_cancel<T>(
-  fut: impl Future<Output = T>, abort_fut: &mut Option<Pin<Box<dyn Future<Output = String> + Send>>>, body_sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>, bt: Option<u64>, method: &str, url: &str,
+  fut: impl Future<Output = T>, abort_fut: &mut Option<Pin<Box<dyn Future<Output = String> + Send>>>, body_sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>, bt: Option<u64>,
+  read_sleep: Option<(&mut Pin<Box<tokio::time::Sleep>>, u64)>, method: &str, url: &str,
 ) -> Result<T, HttpError> {
   futures_util::pin_mut!(fut);
-  future::poll_fn(|cx| match (abort_fut.as_mut().map(|ab| ab.as_mut().poll(cx)), body_sleep.as_mut().is_some_and(|sl| sl.as_mut().poll(cx).is_ready())) {
-    (Some(std::task::Poll::Ready(r)), _) => std::task::Poll::Ready(Err(HttpError::aborted(r))),
-    (_, true) => std::task::Poll::Ready(Err(HttpError::timeout(method, url, bt.unwrap_or(0)))),
-    _ => fut.as_mut().poll(cx).map(Ok),
+  let mut read_sleep = read_sleep;
+  future::poll_fn(|cx| {
+    if let Some(std::task::Poll::Ready(r)) = abort_fut.as_mut().map(|ab| ab.as_mut().poll(cx)) {
+      return std::task::Poll::Ready(Err(HttpError::aborted(r)));
+    }
+    if body_sleep.as_mut().is_some_and(|sl| sl.as_mut().poll(cx).is_ready()) {
+      return std::task::Poll::Ready(Err(HttpError::timeout(method, url, bt.unwrap_or(0))));
+    }
+    if let Some((rsl, rms)) = read_sleep.as_mut()
+      && rsl.as_mut().poll(cx).is_ready()
+    {
+      return std::task::Poll::Ready(Err(HttpError::timeout(method, url, *rms)));
+    }
+    fut.as_mut().poll(cx).map(Ok)
   })
   .await
 }
@@ -270,7 +281,7 @@ pub(super) async fn execute_fetch(
     if init.proxy.is_none()
       && let Some(addrs) = resolved_pinned.as_ref().filter(|v| v.len() > 1)
     {
-      let warm = (!no_ka && init.body.is_replayable()).then(|| env.authority_targets.borrow().warm_addr(auth_key, addrs)).flatten();
+      let warm = (!no_ka).then(|| env.authority_targets.borrow().warm_addr(auth_key, addrs)).flatten();
       if let Some(warm_addr) = warm {
         let mut reordered = Vec::with_capacity(addrs.len());
         reordered.push(warm_addr);
@@ -502,11 +513,14 @@ pub(super) async fn execute_fetch(
   }
   let mut finish_guard = StreamFinishGuard { terminal_err: Arc::clone(&terminal_err), h2_trailers_tx, method: init.method, url: url_str, finished: false };
   let bt = init.body_timeout.filter(|&ms| ms > 0);
+  let rt = init.read_timeout.filter(|&ms| ms > 0);
   let mut body_sleep = bt.map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
+  let mut read_sleep = rt.map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
+  let mut reset_read_timer = true;
   let mut abort_fut = init.signal.map(|s| Box::pin(async move { s.aborted_with_reason().await }) as Pin<Box<dyn Future<Output = String> + Send>>);
   let mut sent_len = buffered_len as u64;
   loop {
-    let permit = match race_body_cancel(tx.reserve(), &mut abort_fut, &mut body_sleep, bt, &finish_guard.method, &finish_guard.url).await {
+    let permit = match race_body_cancel(tx.reserve(), &mut abort_fut, &mut body_sleep, bt, None, &finish_guard.method, &finish_guard.url).await {
       Ok(Ok(p)) => p,
       Ok(Err(_)) => {
         finish_guard.finished = true;
@@ -523,7 +537,12 @@ pub(super) async fn execute_fetch(
         return;
       }
     };
-    match race_body_cancel(async { crate::select_either(payload.next(), tx.closed()).await.ok() }, &mut abort_fut, &mut body_sleep, bt, &finish_guard.method, &finish_guard.url).await {
+    if reset_read_timer && let (Some(sl), Some(ms)) = (read_sleep.as_mut(), rt) {
+      sl.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(ms));
+      reset_read_timer = false;
+    }
+    let read_spec = read_sleep.as_mut().zip(rt);
+    match race_body_cancel(async { crate::select_either(payload.next(), tx.closed()).await.ok() }, &mut abort_fut, &mut body_sleep, bt, read_spec, &finish_guard.method, &finish_guard.url).await {
       Ok(Some(None)) => {
         finish_guard.finished = true;
         if let Some(ttx) = finish_guard.h2_trailers_tx.take() {
@@ -537,6 +556,7 @@ pub(super) async fn execute_fetch(
         break;
       }
       Ok(Some(Some(Ok(b)))) if !b.is_empty() => {
+        reset_read_timer = true;
         sent_len = sent_len.saturating_add(b.len() as u64);
         permit.send(Ok(b));
         if upgrade_done(sent_len) {

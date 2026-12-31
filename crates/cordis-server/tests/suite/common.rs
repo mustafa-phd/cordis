@@ -261,21 +261,23 @@ impl FsProvider for HookedLocalFs {
   }
 
   fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
-    self.stat_batch_calls.fetch_add(1, Ordering::SeqCst);
-    self.resolve_batches.lock().unwrap().push(urls.iter().map(|u| u.as_str().to_owned()).collect());
-    if self.fail_non_root_realpath || self.denied_suffix.is_some() {
-      let owned = urls.to_vec();
-      let ctx = ctx.clone();
-      return Box::pin(async move {
-        let mut out = Vec::with_capacity(owned.len());
-        for url in owned {
-          out.push(match self.check_err(&url) {
-            Some(e) => Err(e),
-            None => self.map_rs(self.inner.resolve_and_stat(url, opts.follow, &ctx).await),
-          });
-        }
-        out
-      });
+    if opts.follow {
+      self.stat_batch_calls.fetch_add(1, Ordering::SeqCst);
+      self.resolve_batches.lock().unwrap().push(urls.iter().map(|u| u.as_str().to_owned()).collect());
+      if self.fail_non_root_realpath || self.denied_suffix.is_some() {
+        let owned = urls.to_vec();
+        let ctx = ctx.clone();
+        return Box::pin(async move {
+          let mut out = Vec::with_capacity(owned.len());
+          for url in owned {
+            out.push(match self.check_err(&url) {
+              Some(e) => Err(e),
+              None => self.map_rs(self.inner.resolve_and_stat(url, opts.follow, &ctx).await),
+            });
+          }
+          out
+        });
+      }
     }
     let fut = self.inner.resolve_and_stat_batch(urls, opts, ctx);
     Box::pin(async move { fut.await.into_iter().map(|r| self.map_rs(r)).collect() })

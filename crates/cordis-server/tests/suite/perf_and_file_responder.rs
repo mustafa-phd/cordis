@@ -810,3 +810,118 @@ async fn root_cache_invalidates_on_ancestor_dir_rename_symlink_retarget_and_cano
   assert_eq!(opened2.content_length(), Some(b"v2-ancestor".len() as u64));
   assert_eq!(restricted_rp.load(Ordering::Relaxed), 2, "unvalidatable ancestor must fail closed through realpath on every request");
 }
+
+#[cfg(feature = "forwarded")]
+#[tokio::test]
+async fn wave1_proxy_aware_request_accessors_and_ipv6_supernet_trust_proxy() {
+  use cordis_server::forwarded::TrustProxyConfig;
+  use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+  // 1. Broad IPv6 supernets (::/0, ::/64, ::/80) match IPv4-mapped IPv6 peers and XFF hops
+  for cidr in ["::/0", "::/64", "::/80"] {
+    let cfg = TrustProxyConfig::Ranges(vec![cidr.into()]);
+    let peer_mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+    let resolved = cfg.resolve_client_ip(peer_mapped, Some("203.0.113.9, ::ffff:10.0.0.2"));
+    assert_eq!(resolved, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), "trust_proxy={cidr} must trust mapped IPv6 peer and hop");
+
+    // Plain IPv4 peer must NOT match pure IPv6 supernet
+    let peer_v4: IpAddr = "10.0.0.1".parse().unwrap();
+    assert_eq!(cfg.resolve_client_ip(peer_v4, Some("203.0.113.9")), peer_v4, "trust_proxy={cidr} must not trust plain IPv4 peer");
+  }
+
+  // 2. ServerConfig::with_trust_proxy wires client_ip(), ips(), scheme(), is_secure(), host(), hostname()
+  use cordis_core::Context;
+  use cordis_server::{Server, ServerConfig};
+  let ctx = Context::new();
+  let cfg = ServerConfig::default().with_trust_proxy(TrustProxyConfig::Ranges(vec!["::/64".into(), "10.0.0.0/8".into()]));
+  let srv = Server::new_in_memory(&ctx, cfg).unwrap();
+  srv
+    .get_async(&ctx, "/inspect", |req, res| async move {
+      let body = format!("ip={:?}|ips={:?}|scheme={}|secure={}|host={:?}|hostname={:?}", req.client_ip(), req.ips(), req.scheme(), req.is_secure(), req.host(), req.hostname());
+      res.text(body);
+      Ok(())
+    })
+    .unwrap();
+
+  // Trusted IPv4-mapped IPv6 proxy peer honors X-Forwarded-* headers
+  let trusted = srv
+    .inject(
+      Request::get("/inspect")
+        .with_remote_ip("::ffff:10.0.0.1".parse().unwrap())
+        .with_header("host", "internal.local:8080")
+        .with_header("x-forwarded-for", "198.51.100.42, ::ffff:10.0.0.2")
+        .with_header("x-forwarded-proto", "https")
+        .with_header("x-forwarded-host", "app.example.com:8443"),
+    )
+    .await;
+  assert_eq!(trusted.status, 200);
+  let trusted_body = String::from_utf8(read_body_bytes(trusted.body).await).unwrap();
+  assert!(trusted_body.contains("ip=Some(198.51.100.42)"), "got: {trusted_body}");
+  assert!(trusted_body.contains("ips=[198.51.100.42, 10.0.0.2]"), "got: {trusted_body}");
+  assert!(trusted_body.contains("scheme=https|secure=true"), "got: {trusted_body}");
+  assert!(trusted_body.contains("host=Some(\"app.example.com:8443\")|hostname=Some(\"app.example.com\")"), "got: {trusted_body}");
+
+  // Untrusted peer ignores spoofed forwarding headers and falls back to peer IP / http / Host
+  let untrusted = srv
+    .inject(
+      Request::get("/inspect")
+        .with_remote_ip("203.0.113.7".parse().unwrap())
+        .with_header("host", "[2001:db8::1]:9000")
+        .with_header("x-forwarded-for", "198.51.100.42")
+        .with_header("x-forwarded-proto", "https")
+        .with_header("x-forwarded-host", "evil.example.com"),
+    )
+    .await;
+  assert_eq!(untrusted.status, 200);
+  let untrusted_body = String::from_utf8(read_body_bytes(untrusted.body).await).unwrap();
+  assert!(untrusted_body.contains("ip=Some(203.0.113.7)|ips=[]"), "got: {untrusted_body}");
+  assert!(untrusted_body.contains("scheme=http|secure=false"), "got: {untrusted_body}");
+  assert!(untrusted_body.contains("host=Some(\"[2001:db8::1]:9000\")|hostname=Some(\"[2001:db8::1]\")"), "got: {untrusted_body}");
+
+  // RFC 7239 Forwarded fallback + invalid X-Forwarded-Host rejection + with_tls(true)
+  let rfc = Request::get("/inspect")
+    .with_remote_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)))
+    .with_trust_proxy(TrustProxyConfig::Ranges(vec!["10.0.0.0/8".into()]))
+    .with_header("host", "fallback.example:80")
+    .with_header("forwarded", "for=\"[2001:db8::9]:443\";proto=https;host=\"edge.example:443\"");
+  assert_eq!(rfc.client_ip(), Some(IpAddr::V6("2001:db8::9".parse::<Ipv6Addr>().unwrap())));
+  assert_eq!(rfc.scheme(), "https");
+  assert!(rfc.is_secure());
+  assert_eq!(rfc.host(), Some("edge.example:443"));
+  assert_eq!(rfc.hostname(), Some("edge.example"));
+
+  let tls_req = Request::get("/inspect").with_tls(true).with_header("host", "tls.example:443");
+  assert_eq!(tls_req.scheme(), "https");
+  assert!(tls_req.is_secure());
+  assert_eq!(tls_req.hostname(), Some("tls.example"));
+}
+
+#[cfg(all(unix, feature = "static-files"))]
+#[tokio::test]
+async fn wave1_single_file_root_cache_eviction_above_64_roots() {
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_server::{NamedFile, SendFileOptions};
+
+  let tmp = TempDir::new("single-file-root-cache-evict");
+  let fs = Fs::new();
+  let _m = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+
+  let mut roots = Vec::with_capacity(70);
+  for i in 0..70 {
+    let dir = tmp.path().join(format!("root-{i:03}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("f.txt"), format!("payload-{i}")).unwrap();
+    roots.push(dir.to_string_lossy().into_owned());
+  }
+
+  // Fill past SINGLE_FILE_ROOT_CACHE_MAX (64) to trigger FIFO eviction
+  for (i, root) in roots.iter().enumerate() {
+    let nf = NamedFile::open_with_options(&fs, "f.txt", SendFileOptions::new().with_root(root.clone())).await.unwrap();
+    assert_eq!(nf.content_length(), Some(format!("payload-{i}").len() as u64));
+  }
+  // Re-opening evicted early roots must still resolve cleanly
+  for (i, root) in roots.iter().take(10).enumerate() {
+    let nf = NamedFile::open_with_options(&fs, "f.txt", SendFileOptions::new().with_root(root.clone())).await.unwrap();
+    assert_eq!(nf.content_length(), Some(format!("payload-{i}").len() as u64));
+  }
+}

@@ -44,6 +44,7 @@ fn socks_proxy_url_parsing_redaction_and_env() {
 
 #[tokio::test]
 async fn sse_cow_default_event_shared_arc_id_and_comment_limits() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let payload = b"\xEF\xBB\xBFid: shared-42\n: this is a comment\ndata: first\n\ndata: second\n\nevent: custom\ndata: third\n\n";
   // Split 1 byte at a time to verify partial BOM, CRLF/LF, and cursor framing.
   let chunks: Vec<Result<Bytes, HttpError>> = payload.iter().map(|&b| Ok(Bytes::copy_from_slice(&[b]))).collect();
@@ -78,6 +79,7 @@ async fn sse_cow_default_event_shared_arc_id_and_comment_limits() {
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 #[tokio::test]
 async fn multi_chunk_and_multi_layer_decompression_inline_and_offload() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{CompressionEncoding, codec};
   use futures_util::StreamExt;
 
@@ -477,6 +479,7 @@ mod native_socks_and_replay {
 
   #[tokio::test]
   async fn lazy_header_replay_redirects_and_cross_origin_stripping() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
     let observed = Arc::new(Mutex::new(Vec::<(String, Option<String>, Option<String>, Option<String>)>::new()));
     let obs_target = Arc::clone(&observed);
     let target = spawn_http_sync(move |req| {

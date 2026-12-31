@@ -1,4 +1,4 @@
-use crate::{addr::parse_port_bytes, error::HttpError};
+use crate::error::HttpError;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{borrow::Cow, cell::Cell, cell::RefCell};
 use url::Url;
@@ -13,7 +13,6 @@ macro_rules! byte_table {
     t
   }};
 }
-const SAFE_URL_BYTE: [bool; 256] = byte_table!(|b| b >= 0x21 && b < 0x7F && !matches!(b, b'\\' | b'<' | b'>' | b'"' | b'`' | b'{' | b'}'));
 pub(crate) const LOWER_HOST_BYTE: [bool; 256] = byte_table!(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'));
 #[inline]
 pub fn mime_type_for_path(path: &str) -> &'static str {
@@ -234,50 +233,21 @@ pub(crate) fn resolve_url_with_base(raw: &str, base: Option<&Url>, params: &[(St
   }
   Ok(url)
 }
-#[inline]
-fn try_fast_sanitize_http_url(raw: &str, first_at: usize) -> Option<String> {
-  let (prefix_len, default_port) = if raw.starts_with("https://") {
-    (8, 443u16)
-  } else if raw.starts_with("http://") {
-    (7, 80)
-  } else {
-    return None;
-  };
-  bail_if!(first_at < prefix_len, None);
-  let rest = &raw.as_bytes()[prefix_len..];
-  let (auth_end, rel_first_at) = (memchr::memchr3(b'/', b'?', b'#', rest).unwrap_or(rest.len()), first_at - prefix_len);
-  bail_if!(rel_first_at >= auth_end || rest.get(auth_end) != Some(&b'/'), None);
-  let auth = &rest[..auth_end];
-  let at = memchr::memrchr(b'@', &auth[rel_first_at + 1..]).map_or(rel_first_at, |r| rel_first_at + 1 + r);
-  bail_if!(!auth[..at].iter().all(|&b| SAFE_URL_BYTE[b as usize]), None);
-  let hostport = &auth[at + 1..];
-  let (host, port) = memchr::memchr(b':', hostport).map_or((hostport, None), |c| (&hostport[..c], Some(&hostport[c + 1..])));
-  bail_if!(host.is_empty() || host[0].is_ascii_digit() || !host.iter().all(|&b| LOWER_HOST_BYTE[b as usize]), None);
-  bail_if!(port.is_some_and(|p| p.first() == Some(&b'0') || parse_port_bytes(p).is_none_or(|v| v == 0 || v == default_port)), None);
-  let tail = &rest[auth_end..];
-  bail_if!(!tail.iter().all(|&b| SAFE_URL_BYTE[b as usize]), None);
-  let path = &tail[..memchr::memchr2(b'?', b'#', tail).unwrap_or(tail.len())];
-  bail_if!(memchr::memchr_iter(b'.', path).any(|i| i > 0 && matches!(path[i - 1], b'/' | b'.')), None);
-  let mut out = String::with_capacity(raw.len() - at - 1);
-  (out.push_str(&raw[..prefix_len]), out.push_str(&raw[prefix_len + at + 1..]), Some(out)).2
-}
 pub fn sanitize_url(raw: &str) -> String {
   let stripped = match memchr::memchr(b'@', raw.as_bytes()) {
     None => Cow::Borrowed(raw),
-    Some(first_at) => Cow::Owned(try_fast_sanitize_http_url(raw, first_at).unwrap_or_else(|| {
-      Url::parse(raw).map_or_else(
-        |_| {
-          raw
-            .find("://")
-            .and_then(|s| {
-              let r = &raw[s + 3..];
-              r[..r.find(['/', '?', '#']).unwrap_or(r.len())].rfind('@').map(|at| format!("{}{}", &raw[..s + 3], &r[at + 1..]))
-            })
-            .unwrap_or_else(|| raw.to_owned())
-        },
-        strip_parsed_userinfo,
-      )
-    })),
+    Some(_) => Cow::Owned(Url::parse(raw).map_or_else(
+      |_| {
+        raw
+          .find("://")
+          .and_then(|s| {
+            let r = &raw[s + 3..];
+            r[..r.find(['/', '?', '#']).unwrap_or(r.len())].rfind('@').map(|at| format!("{}{}", &raw[..s + 3], &r[at + 1..]))
+          })
+          .unwrap_or_else(|| raw.to_owned())
+      },
+      strip_parsed_userinfo,
+    )),
   };
   match redact_sensitive_query(&stripped) {
     Cow::Borrowed(_) => stripped.into_owned(),

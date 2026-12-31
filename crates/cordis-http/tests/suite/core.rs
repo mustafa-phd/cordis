@@ -359,6 +359,7 @@ mod ssrf_reexport_interop {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn cache_blocks_private_ips_and_allows_loopback_when_configured() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let cache = SsrfDnsCache::with_config(DnsCacheConfig { capacity: 16, ttl: Duration::from_secs(60) });
   assert!(matches!(cache.resolve_host_port_with_loopback("127.0.0.1", 80, false).await, Err(SsrfError::BlockedIp { .. })));
   assert!(matches!(cache.resolve_host_port_with_loopback("localhost", 80, false).await, Err(SsrfError::BlockedHostname { .. })));
@@ -503,6 +504,7 @@ fn response_content_length_and_status_predicates() {
 
 #[tokio::test]
 async fn response_error_for_status_ref_chunk_and_into_stream() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use futures_util::{Stream, StreamExt};
   use std::pin::Pin;
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1545,6 +1547,7 @@ fn make_client(n_headers: usize, extra_patch: &HeaderPatch, auto_decompress: Opt
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn borrowed_config_view_delta_headers_and_validation() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   for n in [4usize, 64] {
     let (_ctx, http, t) = make_client(n, &HeaderPatch::new(), None);
     http.get("/a").send().await.unwrap();
@@ -1730,6 +1733,7 @@ fn bytes_to_native_and_tls_config_digest_caching() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn bytes_to_native_zero_copy_and_outbound_bodies() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::bytes_to_native;
   use futures_util::StreamExt;
 
@@ -1809,6 +1813,7 @@ async fn bytes_to_native_zero_copy_and_outbound_bodies() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn fluent_config_builders_timeout_drop_and_connect_codec() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let rf = RetryConfig::new().max_retries(3).delay(50).max_delay(500).backoff_factor(1.5).jitter(false).methods(["GET", "HEAD"]).status_codes([429, 503]);
   assert_eq!(
     rf,
@@ -1860,6 +1865,7 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
       connect_timeout: Some(1_000),
       headers_timeout: Some(2_000),
       body_timeout: Some(3_000),
+      read_timeout: None,
       keep_alive: Some(true),
       pool_idle_timeout: Some(30_000),
       pool_max_idle_per_host: Some(4),
@@ -1935,6 +1941,7 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn perf_fast_paths_noproxy_headers_percent_and_cow_patch() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{HostPatternSet, IpRange, decode_percent_lenient, decode_percent_strict, sanitize_parsed_url};
   let p = ProxyConfig::all("http://proxy.test:8080").with_no_proxy("api.test:8080,api.test:9090,wild.test:80,wild.test");
   for (u, is_some) in [("http://api.test:8080/x", false), ("http://api.test:9090/x", false), ("http://api.test:7070/x", true), ("http://wild.test:1234/x", false)] {
@@ -1987,6 +1994,7 @@ async fn perf_fast_paths_noproxy_headers_percent_and_cow_patch() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn deserialized_header_patch_normalizes_case_and_guards_auto_decompress() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::HeaderPatchOp;
   #[derive(Serialize)]
   struct RawPatchWire<'a> {
@@ -2040,6 +2048,7 @@ async fn deserialized_header_patch_normalizes_case_and_guards_auto_decompress() 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn unified_redirect_state_machine_first_hop_and_multi_hop() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{RedirectAction, RedirectHop};
   type RecB = (String, Option<String>, Option<String>, Option<String>, Option<String>, Vec<u8>);
   let seen_b = Arc::new(Mutex::new(Vec::<RecB>::new()));

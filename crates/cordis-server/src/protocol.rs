@@ -195,6 +195,9 @@ pub struct ServerConfig {
   pub unix_socket: Option<String>,
   #[serde(default)]
   pub unix_socket_mode: Option<u32>,
+  #[cfg(feature = "forwarded")]
+  #[serde(default)]
+  pub trust_proxy: crate::middleware::forwarded::TrustProxyConfig,
 }
 impl Default for ServerConfig {
   fn default() -> Self {
@@ -222,6 +225,8 @@ impl Default for ServerConfig {
       tls: None,
       unix_socket: None,
       unix_socket_mode: None,
+      #[cfg(feature = "forwarded")]
+      trust_proxy: Default::default(),
     }
   }
 }
@@ -231,6 +236,11 @@ impl ServerConfig {
   }
   pub fn with_tls(mut self, tls: ServerTlsConfig) -> Self {
     self.tls = Some(tls);
+    self
+  }
+  #[cfg(feature = "forwarded")]
+  pub fn with_trust_proxy(mut self, trust_proxy: crate::middleware::forwarded::TrustProxyConfig) -> Self {
+    self.trust_proxy = trust_proxy;
     self
   }
   pub fn with_unix_socket(mut self, path: impl Into<String>) -> Self {

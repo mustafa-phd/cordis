@@ -98,6 +98,9 @@ struct RequestInner {
   #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
   decompression_override: AtomicU8,
   remote_ip: Option<std::net::IpAddr>,
+  is_tls: AtomicBool,
+  #[cfg(feature = "forwarded")]
+  trust_proxy: OnceLock<Arc<crate::middleware::forwarded::TrustProxyMatcher>>,
   lazy: OnceLock<Box<LazyRequestData>>,
   app_state: OnceLock<Arc<AppStateMap>>,
   #[cfg(not(target_arch = "wasm32"))]
@@ -141,6 +144,9 @@ impl Clone for RequestInner {
       }
     };
     let cloned = Request::new_inner(self.method.clone(), self.url.clone(), self.path_len, self.headers.clone(), body, self.body_limit.load(Ordering::Acquire), self.remote_ip);
+    cloned.is_tls.store(self.is_tls.load(Ordering::Acquire), Ordering::Release);
+    #[cfg(feature = "forwarded")]
+    clone_once(&self.trust_proxy, &cloned.trust_proxy);
     if let Some(l) = self.lazy.get()
       && let Some(e) = read(&l.extensions).clone()
     {
@@ -289,9 +295,114 @@ impl Request {
     self.inner.remote_ip.map(|ip| self.lazy().remote_addr.get_or_init(|| ip.to_string()).as_str())
   }
 
-  #[cfg(all(not(target_arch = "wasm32"), feature = "rate-limit"))]
-  pub(crate) fn remote_ip(&self) -> Option<std::net::IpAddr> {
+  #[inline]
+  pub fn remote_ip(&self) -> Option<std::net::IpAddr> {
     self.inner.remote_ip
+  }
+
+  pub fn with_tls(mut self, is_tls: bool) -> Self {
+    Arc::make_mut(&mut self.inner).is_tls.store(is_tls, Ordering::Release);
+    self
+  }
+
+  #[cfg(feature = "forwarded")]
+  pub fn with_trust_proxy(mut self, trust_proxy: crate::middleware::forwarded::TrustProxyConfig) -> Self {
+    let m = trust_proxy.compile();
+    let inner = Arc::make_mut(&mut self.inner);
+    inner.trust_proxy = OnceLock::new();
+    if m.needs_xff() {
+      let _ = inner.trust_proxy.set(Arc::new(m));
+    }
+    self
+  }
+
+  #[cfg(feature = "forwarded")]
+  fn forwarded_for_value(&self) -> Option<Cow<'_, str>> {
+    self.inner.headers.get_joined("x-forwarded-for").or_else(|| self.inner.headers.get_joined("forwarded").and_then(|f| crate::middleware::forwarded::extract_forwarded_for_list(&f).map(Cow::Owned)))
+  }
+
+  #[cfg(feature = "forwarded")]
+  #[inline]
+  fn is_peer_trusted(&self) -> bool {
+    let Some(matcher) = self.inner.trust_proxy.get() else { return false };
+    self.inner.remote_ip.is_some_and(|ip| matcher.is_trusted_peer(ip))
+  }
+
+  pub fn client_ip(&self) -> Option<std::net::IpAddr> {
+    let peer = self.inner.remote_ip?;
+    #[cfg(feature = "forwarded")]
+    if let Some(matcher) = self.inner.trust_proxy.get() {
+      return Some(matcher.resolve_client_ip(peer, self.forwarded_for_value().as_deref()));
+    }
+    Some(cordis_http::normalize_ip(peer))
+  }
+
+  pub fn ips(&self) -> Vec<std::net::IpAddr> {
+    #[cfg(feature = "forwarded")]
+    if let (Some(peer), Some(matcher)) = (self.inner.remote_ip, self.inner.trust_proxy.get()) {
+      return matcher.resolve_ips(peer, self.forwarded_for_value().as_deref());
+    }
+    Vec::new()
+  }
+
+  pub fn scheme(&self) -> &str {
+    #[cfg(feature = "forwarded")]
+    if self.is_peer_trusted() {
+      let proto = self
+        .inner
+        .headers
+        .get_first("x-forwarded-proto")
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| self.inner.headers.get_first("forwarded").and_then(|f| crate::middleware::forwarded::extract_forwarded_param(f, "proto")));
+      if let Some(p) = proto {
+        if p.eq_ignore_ascii_case("https") {
+          return "https";
+        }
+        if p.eq_ignore_ascii_case("http") {
+          return "http";
+        }
+      }
+    }
+    if self.inner.is_tls.load(Ordering::Acquire) { "https" } else { "http" }
+  }
+
+  #[inline]
+  pub fn is_secure(&self) -> bool {
+    self.scheme() == "https"
+  }
+
+  pub fn host(&self) -> Option<&str> {
+    #[cfg(feature = "forwarded")]
+    if self.is_peer_trusted() {
+      let fwd_host = self
+        .inner
+        .headers
+        .get_first("x-forwarded-host")
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| self.inner.headers.get_first("forwarded").and_then(|f| crate::middleware::forwarded::extract_forwarded_param(f, "host")));
+      if let Some(h) = fwd_host
+        && cordis_http::is_valid_http_host(h)
+      {
+        return Some(h);
+      }
+    }
+    self.inner.headers.get_first("host").map(str::trim).filter(|h| !h.is_empty())
+  }
+
+  pub fn hostname(&self) -> Option<&str> {
+    let host = self.host()?;
+    Some(if host.starts_with('[') {
+      match host.find(']') {
+        Some(end) => &host[..=end],
+        None => host,
+      }
+    } else {
+      host.rsplit_once(':').map_or(host, |(h, _)| h)
+    })
   }
 
   #[inline]
@@ -619,7 +730,10 @@ impl Request {
   }
 
   #[inline]
-  pub(crate) fn attach_context(&self, app_state: Option<&Arc<AppStateMap>>, named: Option<&Arc<NamedRouteIndex>>, #[cfg(feature = "compression")] decomp: Option<&Arc<RequestDecompressionConfig>>) {
+  pub(crate) fn attach_context(
+    &self, app_state: Option<&Arc<AppStateMap>>, named: Option<&Arc<NamedRouteIndex>>, #[cfg(feature = "compression")] decomp: Option<&Arc<RequestDecompressionConfig>>, is_tls: bool,
+    #[cfg(feature = "forwarded")] trust_proxy: Option<&Arc<crate::middleware::forwarded::TrustProxyMatcher>>,
+  ) {
     fn set_once<T>(src: Option<&Arc<T>>, dst: &OnceLock<Arc<T>>) {
       if let Some(v) = src {
         let _ = dst.set(Arc::clone(v));
@@ -629,6 +743,11 @@ impl Request {
     set_once(named, &self.inner.named_routes);
     #[cfg(feature = "compression")]
     set_once(decomp, &self.inner.decompression);
+    if is_tls {
+      self.inner.is_tls.store(true, Ordering::Release);
+    }
+    #[cfg(feature = "forwarded")]
+    set_once(trust_proxy, &self.inner.trust_proxy);
   }
 
   #[inline]

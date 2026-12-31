@@ -1,4 +1,4 @@
-use crate::addr::{parse_bracketed_ipv6, parse_port_bytes, split_host_port};
+use crate::addr::{parse_bracketed_ipv6, split_host_port};
 use crate::url::{LOWER_HOST_BYTE, TlsSlotCache, sanitize_parsed_url, sanitize_url};
 use crate::{error::ConfigValidationError, error::HttpError, security::normalize_hostname, security::normalize_hostname_cow, security::normalize_ip};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -138,79 +138,6 @@ impl fmt::Debug for ResolvedProxy {
 impl ResolvedProxy {
   pub fn from_url(raw: &str) -> Result<Self, HttpError> {
     let trimmed = crate::trim_ascii_fast(raw);
-    Self::from_url_fast(trimmed).unwrap_or_else(|| Self::from_url_slow(raw, trimmed))
-  }
-  #[inline]
-  fn from_url_fast(trimmed: &str) -> Option<Result<Self, HttpError>> {
-    let (scheme, prefix_len) = if trimmed.starts_with("http://") {
-      (ProxyScheme::Http, 7usize)
-    } else if trimmed.starts_with("https://") {
-      (ProxyScheme::Https, 8)
-    } else if trimmed.starts_with("socks5h://") {
-      (ProxyScheme::Socks5h, 10)
-    } else if trimmed.starts_with("socks5://") {
-      (ProxyScheme::Socks5, 9)
-    } else if trimmed.starts_with("socks4a://") {
-      (ProxyScheme::Socks4a, 10)
-    } else if trimmed.starts_with("socks4://") {
-      (ProxyScheme::Socks4, 9)
-    } else if trimmed.starts_with("socks://") {
-      (ProxyScheme::Socks5h, 8)
-    } else {
-      return None;
-    };
-    let default_port = scheme.default_port();
-    let rest = trimmed[prefix_len..].strip_suffix('/').unwrap_or(&trimmed[prefix_len..]);
-    let rb = rest.as_bytes();
-    bail_if!(rb.is_empty() || memchr::memchr3(b'/', b'?', b'#', rb).is_some() || memchr::memchr(b'\\', rb).is_some(), None);
-    let (userinfo, hostport) = memchr::memrchr(b'@', rb).map_or((None, rest), |at| (Some(&rest[..at]), &rest[at + 1..]));
-    let (host, port) = match memchr::memchr(b':', hostport.as_bytes()) {
-      Some(c) => {
-        let pb = &hostport.as_bytes()[c + 1..];
-        bail_if!(pb.first() == Some(&b'0'), None);
-        (&hostport[..c], Some(parse_port_bytes(pb).filter(|&p| p != 0)?))
-      }
-      None => (hostport, None),
-    };
-    let hb = host.as_bytes();
-    let last_label = memchr::memrchr(b'.', hb).map_or(hb, |dot| &hb[dot + 1..]);
-    bail_if!(
-      hb.is_empty()
-        || hb[0] == b'.'
-        || hb[hb.len() - 1] == b'.'
-        || last_label.first().is_none_or(u8::is_ascii_digit)
-        || !hb.iter().all(|&b| LOWER_HOST_BYTE[b as usize])
-        || hb.windows(2).any(|w| w == b"..")
-        || host.contains("xn--"),
-      None
-    );
-    let (mut authorization, mut socks_auth) = (None, None);
-    if let Some(ui) = userinfo.filter(|ui| !ui.is_empty()) {
-      bail_if!(!ui.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b':' | b'%')), None);
-      let (u, p) = memchr::memchr(b':', ui.as_bytes()).map_or((ui, None), |c| (&ui[..c], Some(&ui[c + 1..])));
-      if scheme.is_socks() {
-        match decode_socks_auth(u, p) {
-          Ok(sa) => socks_auth = Some(sa),
-          Err(e) => return Some(Err(e)),
-        }
-      } else {
-        match decode_proxy_auth(u, p) {
-          Ok(a) => authorization = Some(a),
-          Err(e) => return Some(Err(e)),
-        }
-      }
-    }
-    let eff_port = port.unwrap_or(default_port);
-    let mut sanitized_url = String::with_capacity(prefix_len + hostport.len() + 1);
-    sanitized_url.push_str(&trimmed[..prefix_len]);
-    sanitized_url.push_str(if eff_port == default_port && !scheme.is_socks() { host } else { hostport });
-    if !scheme.is_socks() {
-      sanitized_url.push('/');
-    }
-    Some(Ok(Self { scheme, host: host.to_owned(), port: eff_port, authorization, sanitized_url, socks_auth }))
-  }
-  #[cold]
-  fn from_url_slow(raw: &str, trimmed: &str) -> Result<Self, HttpError> {
     let parsed = Url::parse(trimmed).map_err(|_| HttpError::config_error(format!("invalid proxy URL '{}'", sanitize_url(raw))))?;
     let scheme = ProxyScheme::parse(parsed.scheme())
       .ok_or_else(|| HttpError::config_error(format!("unsupported proxy scheme '{}' (expected http, https, socks, socks4, socks4a, socks5, or socks5h)", parsed.scheme())))?;
@@ -264,16 +191,20 @@ impl IpRange {
     }
   }
   pub fn contains(self, ip: IpAddr) -> bool {
-    match (self.0, normalize_ip(ip)) {
+    match (self.0, ip) {
       (CidrNet::V4 { lo, hi, .. }, IpAddr::V4(v4)) => {
         let bits = u32::from(v4);
         bits >= lo && bits <= hi
       }
+      (CidrNet::V4 { lo, hi, .. }, IpAddr::V6(v6)) => v6.to_ipv4_mapped().is_some_and(|v4| {
+        let bits = u32::from(v4);
+        bits >= lo && bits <= hi
+      }),
       (CidrNet::V6 { lo, hi, .. }, IpAddr::V6(v6)) => {
         let bits = u128::from(v6);
         bits >= lo && bits <= hi
       }
-      _ => false,
+      (CidrNet::V6 { .. }, IpAddr::V4(_)) => false,
     }
   }
   pub fn new(network: IpAddr, prefix: u8) -> Self {
@@ -443,11 +374,11 @@ impl HostPatternSet {
     let s = raw.trim();
     let bytes = s.as_bytes();
     bail_if!(bytes.is_empty() || bytes.iter().any(|&b| b == b',' || b <= 0x20 || b == 0x7F) || (bytes.iter().any(|&b| b >= 0x80) && s.chars().any(|c| c.is_whitespace() || c.is_control())), None);
-    bail_if!(bytes[0] == b'[', parse_bracketed_ipv6(s).map(|(ip, port)| ParsedHost::Ip(normalize_ip(IpAddr::V6(ip)), port)));
+    bail_if!(bytes[0] == b'[', parse_bracketed_ipv6(s).map(|(ip, port)| ParsedHost::Ip(IpAddr::V6(ip), port)));
     if memchr::memchr(b':', bytes).is_some()
       && let Ok(ip) = s.parse::<Ipv6Addr>()
     {
-      return Some(ParsedHost::Ip(normalize_ip(IpAddr::V6(ip)), None));
+      return Some(ParsedHost::Ip(IpAddr::V6(ip), None));
     }
     let (h, port) = split_host_port(s)?;
     if h.as_bytes().first().is_some_and(u8::is_ascii_digit)
@@ -484,20 +415,20 @@ impl HostPatternSet {
     !self.wildcard && self.ips.is_empty() && self.exact.table.is_empty() && self.suffixes.table.is_empty() && !self.any_v4 && !self.any_v6 && self.v4_cidrs.is_empty() && self.v6_cidrs.is_empty()
   }
   pub fn matches_cidr_ip(&self, ip: IpAddr) -> bool {
-    self.matches_normalized_cidr_ip(if ip.is_ipv6() { normalize_ip(ip) } else { ip })
-  }
-  pub fn matches_normalized_cidr_ip(&self, ip: IpAddr) -> bool {
     match ip {
       IpAddr::V4(a) => search_cidr_ranges(self.any_v4, &self.v4_cidrs, u32::from(a)),
-      IpAddr::V6(a) => search_cidr_ranges(self.any_v6, &self.v6_cidrs, u128::from(a)),
+      IpAddr::V6(a) => search_cidr_ranges(self.any_v6, &self.v6_cidrs, u128::from(a)) || a.to_ipv4_mapped().is_some_and(|v4| search_cidr_ranges(self.any_v4, &self.v4_cidrs, u32::from(v4))),
     }
+  }
+  pub fn matches_normalized_cidr_ip(&self, ip: IpAddr) -> bool {
+    self.matches_cidr_ip(ip)
   }
   pub fn matches_ip_addr(&self, ip: IpAddr) -> bool {
     self.wildcard || self.matches_ip(ip, None)
   }
   fn matches_ip(&self, ip: IpAddr, port: Option<u16>) -> bool {
-    let ip = if ip.is_ipv6() { normalize_ip(ip) } else { ip };
-    (!self.ips.is_empty() && self.ips.get(&ip).is_some_and(|pm| pm.matches(port))) || self.matches_normalized_cidr_ip(ip)
+    let norm = if ip.is_ipv6() { normalize_ip(ip) } else { ip };
+    (!self.ips.is_empty() && self.ips.get(&norm).is_some_and(|pm| pm.matches(port))) || self.matches_cidr_ip(ip)
   }
   #[inline]
   fn matches_domain(&self, norm: &str, port: Option<u16>) -> bool {
@@ -522,7 +453,7 @@ impl HostPatternSet {
     match tok {
       ParsedHost::Ip(ip, port) => {
         ensure!(!(no_proxy && port == Some(0)), format!("invalid port in no_proxy entry '{entry}'"));
-        self.ips.insert_port(ip, no_proxy.then_some(port).flatten());
+        self.ips.insert_port(normalize_ip(ip), no_proxy.then_some(port).flatten());
       }
       ParsedHost::Domain(host, port) if no_proxy => {
         ensure!(port != Some(0), format!("invalid port in no_proxy entry '{entry}'"));

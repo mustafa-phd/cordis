@@ -91,6 +91,7 @@ fn proxy_url_fast_path_matches_url_parse_strictly() {
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 #[tokio::test]
 async fn deflate_init_enforces_inline_cap_and_bomb_limits() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use bytes::Bytes;
   use cordis_http::{CompressionEncoding, HttpError, HttpErrorCode, codec};
   use futures_util::{StreamExt, stream};
@@ -147,6 +148,7 @@ fn happy_eyeballs_interleaves_ipv6_and_ipv4_and_deduplicates() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(start_paused = true)]
 async fn happy_eyeballs_race_staggers_concurrent_attempts_and_cancels_losers() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{HAPPY_EYEBALLS_DELAY, happy_eyeballs_race};
   use std::sync::{
     Arc, Mutex,
@@ -239,6 +241,7 @@ async fn happy_eyeballs_race_staggers_concurrent_attempts_and_cancels_losers() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn non_replayable_request_stream_fails_over_across_connect_attempts() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use bytes::Bytes;
   use cordis_http::{HttpError, HttpTransport, RequestBody};
   use futures_util::stream;
@@ -273,6 +276,7 @@ async fn non_replayable_request_stream_fails_over_across_connect_attempts() {
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 #[tokio::test]
 async fn pooled_streaming_codecs_roundtrip_empty_single_multi_and_early_drop() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use bytes::Bytes;
   use cordis_http::{CompressionEncoding, HttpError, HttpErrorCode, codec};
   use futures_util::{StreamExt, stream};
@@ -390,6 +394,7 @@ async fn pooled_streaming_codecs_roundtrip_empty_single_multi_and_early_drop() {
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 #[tokio::test]
 async fn streaming_codecs_offload_threshold_boundary_roundtrip() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use bytes::Bytes;
   use cordis_http::{CompressionEncoding, HttpError, codec};
   use futures_util::{StreamExt, stream};
@@ -458,6 +463,7 @@ async fn streaming_codecs_offload_threshold_boundary_roundtrip() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn owned_headers_transfer_and_redirect_replay_preserve_semantics() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{HttpConfig, RedirectMode};
   use std::sync::{Arc, Mutex};
 
@@ -669,6 +675,7 @@ fn tls_cache_isolates_distinct_configs() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn consumed_stream_body_returns_non_retryable_config_error() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use bytes::Bytes;
   use cordis_http::{HttpConfig, HttpError, HttpErrorCode, RequestBody};
   use futures_util::stream;
@@ -708,6 +715,7 @@ async fn consumed_stream_body_returns_non_retryable_config_error() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn multipart_form_buffered_streaming_redirect_and_escaping() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use bytes::Bytes;
   use cordis_http::{Form, HttpConfig, HttpError, HttpErrorCode, Part, RequestBody, RequestConfig};
   use futures_util::stream;
@@ -858,6 +866,7 @@ fn bytes_to_native_handles_unique_sliced_and_shared_bytes() {
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 #[tokio::test]
 async fn concurrent_streaming_codecs_use_thread_local_pools() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use bytes::Bytes;
   use cordis_http::{CompressionEncoding, HttpError, codec};
   use futures_util::{StreamExt, stream};
@@ -890,6 +899,7 @@ async fn concurrent_streaming_codecs_use_thread_local_pools() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn multipart_streaming_fault_empty_yield_chunk_and_quoted_boundaries() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use bytes::Bytes;
   use cordis_http::{Form, HttpError, HttpErrorCode, Part, RequestBody};
   use futures_util::{StreamExt, stream};
@@ -944,6 +954,7 @@ async fn multipart_streaming_fault_empty_yield_chunk_and_quoted_boundaries() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn tls_der_parse_error_proxy_zeroize_bounds_and_connect_auth_handshake() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{ProxyConfig, ResolvedProxy};
   use url::Url;
   use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -1021,6 +1032,7 @@ async fn tls_der_parse_error_proxy_zeroize_bounds_and_connect_auth_handshake() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn request_body_take_stream_adapts_native_stream_and_multipart() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use bytes::Bytes;
   use cordis_http::{FetchFuture, FetchInit, Form, Http, HttpConfig, HttpError, HttpResponse, HttpTransport, Part, RequestBody};
   use futures_util::{StreamExt, stream};
@@ -1110,6 +1122,7 @@ fn resolve_url_without_base_redacts_embedded_credentials() {
 
 #[tokio::test]
 async fn final_retry_attempt_preserves_all_request_headers_without_fetch_hooks() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{FetchFuture, FetchInit, Http, HttpConfig, HttpResponse, HttpTransport, RetryConfig};
   use std::sync::{Arc, Mutex};
   use url::Url;
@@ -1160,6 +1173,7 @@ async fn final_retry_attempt_preserves_all_request_headers_without_fetch_hooks()
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn native_fetch_strict_framing_rejects_non_ascii_ows_and_signed_content_length() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{HttpConfig, HttpErrorCode};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::TcpListener;
@@ -1191,6 +1205,7 @@ async fn native_fetch_strict_framing_rejects_non_ascii_ows_and_signed_content_le
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn socks4_dual_stack_streaming_request_filters_ipv4_before_connecting() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use bytes::Bytes;
   use cordis_http::{HttpConfig, HttpError, HttpErrorCode, ProxyConfig, RequestBody};
   use futures_util::stream;
@@ -1368,6 +1383,7 @@ fn ipv6_special_purpose_ranges_classification_and_policy_boundaries() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn ipv6_special_purpose_ranges_blocked_in_outbound_requests_dns_and_redirects() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{DnsCacheConfig, HttpConfig, NtexTransportConfig, SsrfDnsCache};
   use std::collections::HashMap;
   use std::sync::Arc;
@@ -1486,6 +1502,7 @@ fn tls_cache_concurrent_lock_free_hits_and_cached_native_roots() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn retry_budget_sharded_concurrent_hosts_isolation_and_case_folding() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_core::Context;
   use cordis_http::{FetchFuture, FetchInit, Http, HttpConfig, HttpResponse, HttpTransport, RetryBudgetConfig, RetryConfig};
   use std::sync::{
@@ -1626,6 +1643,7 @@ fn tls_cache_concurrent_eviction_refreshes_tl_cache_and_snap_epoch() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn retry_budget_shard_overflow_eviction_and_port_isolation() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_core::Context;
   use cordis_http::{FetchFuture, FetchInit, Http, HttpConfig, HttpResponse, HttpTransport, RetryBudgetConfig, RetryConfig};
   use std::sync::{
@@ -1846,6 +1864,7 @@ fn tls_native_root_load_error_propagates_across_all_root_combinations() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn sensitive_query_redirect_preserves_unredacted_url_and_redacts_response_and_errors() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{HttpConfig, HttpErrorCode, RedirectAction, RedirectMode};
   use std::sync::{
     Arc, Mutex,
@@ -1972,4 +1991,298 @@ async fn sensitive_query_redirect_preserves_unredacted_url_and_redacts_response_
   // Confirm no request on the wire ever received [REDACTED].
   let paths = seen_paths.lock().unwrap();
   assert!(paths.iter().all(|p| !p.contains("REDACTED")), "server observed redacted query on wire: {paths:?}");
+}
+
+#[test]
+fn wave1_ipv6_supernets_match_ipv4_mapped_in_ip_range_host_pattern_set_and_no_proxy() {
+  use cordis_http::{HostPatternSet, IpRange, ProxyConfig};
+  use std::net::IpAddr;
+
+  let mapped_a: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+  let mapped_b: IpAddr = "::ffff:192.168.1.255".parse().unwrap();
+  let plain_v4: IpAddr = "10.0.0.1".parse().unwrap();
+  let native_v6: IpAddr = "2001:db8::1".parse().unwrap();
+
+  for cidr in ["::/0", "::/64", "::/80", "::ffff:192.168.1.255/80"] {
+    let range = IpRange::parse(cidr).unwrap();
+    assert!(range.contains(mapped_a), "{cidr} must match {mapped_a}");
+    assert!(range.contains(mapped_b), "{cidr} must match {mapped_b}");
+    assert!(!range.contains(plain_v4), "{cidr} must not match plain IPv4 {plain_v4}");
+
+    let set = HostPatternSet::from_ip_ranges([range]);
+    assert!(set.matches_cidr_ip(mapped_a), "HostPatternSet({cidr}) must match_cidr_ip {mapped_a}");
+    assert!(set.matches_ip_addr(mapped_a), "HostPatternSet({cidr}) must match_ip_addr {mapped_a}");
+    assert!(set.matches_host("[::ffff:10.0.0.1]"), "HostPatternSet({cidr}) must match_host [::ffff:10.0.0.1]");
+    assert!(set.matches_url(&Url::parse("http://[::ffff:10.0.0.1]/").unwrap()), "HostPatternSet({cidr}) must match_url");
+    assert!(!set.matches_cidr_ip(plain_v4), "HostPatternSet({cidr}) must not match plain IPv4");
+
+    let proxy = ProxyConfig::http("http://proxy.example.test:8080").with_no_proxy(cidr);
+    assert!(proxy.resolve_for(&Url::parse("http://[::ffff:10.0.0.1]/").unwrap()).unwrap().is_none(), "no_proxy={cidr} must bypass mapped IPv6");
+    assert!(proxy.resolve_for(&Url::parse("http://10.0.0.1/").unwrap()).unwrap().is_some(), "no_proxy={cidr} must still proxy plain IPv4");
+  }
+
+  let any_v6 = IpRange::parse("::/0").unwrap();
+  assert!(any_v6.contains(native_v6));
+}
+
+#[tokio::test]
+async fn wave1_trailer_wire_filter_pooled_body_head_and_single_read_chunked_limits() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  use std::sync::Arc;
+
+  use crate::common::single_worker_http;
+  use cordis_http::HttpConfig;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+  use tokio::sync::Notify;
+
+  async fn read_req(sock: &mut tokio::net::TcpStream, acc: &mut Vec<u8>) -> String {
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+      if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+        break pos + 4;
+      }
+      let n = sock.read(&mut tmp).await.unwrap();
+      assert!(n > 0, "unexpected EOF reading request head");
+      acc.extend_from_slice(&tmp[..n]);
+    };
+    let head = std::str::from_utf8(&acc[..head_end]).unwrap().to_owned();
+    let cl: usize = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok())).unwrap_or(0);
+    while acc.len() < head_end + cl {
+      let n = sock.read(&mut tmp).await.unwrap();
+      assert!(n > 0, "unexpected EOF reading request body");
+      acc.extend_from_slice(&tmp[..n]);
+    }
+    acc.drain(..head_end + cl);
+    head
+  }
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let done = Arc::new(Notify::new());
+  let done_srv = Arc::clone(&done);
+  let srv = tokio::spawn(async move {
+    let (mut sock, _) = listener.accept().await.unwrap();
+    let mut acc = Vec::with_capacity(8192);
+    // 1. POST with body starting with "HEAD " -> normal 200 keep-alive
+    let h1 = read_req(&mut sock, &mut acc).await;
+    assert!(h1.starts_with("POST /first "), "unexpected h1: {h1}");
+    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok").await.unwrap();
+
+    // 2. HEAD request -> 200 with Content-Length: 999 and NO body on wire
+    let h2 = read_req(&mut sock, &mut acc).await;
+    assert!(h2.starts_with("HEAD /check "), "unexpected h2: {h2}");
+    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\nConnection: keep-alive\r\n\r\n").await.unwrap();
+
+    // 3. GET chunked response with trailers in a single TCP write
+    let h3 = read_req(&mut sock, &mut acc).await;
+    assert!(h3.starts_with("GET /trailers "), "unexpected h3: {h3}");
+    sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\nX-After: synced\r\n\r\n").await.unwrap();
+
+    // 4. GET chunked response with > MAX_TRAILER_HEADERS (256) trailer headers (capped cleanly)
+    let h4 = read_req(&mut sock, &mut acc).await;
+    assert!(h4.starts_with("GET /many-trailers "), "unexpected h4: {h4}");
+    let mut big = Vec::from(&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2\r\nhi\r\n0\r\n"[..]);
+    for i in 0..270 {
+      big.extend_from_slice(format!("X-T{i}: 1\r\n").as_bytes());
+    }
+    big.extend_from_slice(b"\r\n");
+    sock.write_all(&big).await.unwrap();
+    done_srv.notified().await;
+  });
+
+  let (_ctx, http) = single_worker_http(HttpConfig::new().base_url(format!("http://{addr}")).keep_alive(true));
+  let r1 = http.post("/first").body(b"HEAD /not-a-request HTTP/1.1\r\n\r\n".to_vec()).send().await.unwrap();
+  assert_eq!((r1.status, r1.text().await.unwrap().as_str()), (200, "ok"));
+
+  let r2 = http.head("/check").send().await.unwrap();
+  assert_eq!(r2.status, 200);
+  assert_eq!(r2.bytes().await.unwrap().len(), 0);
+
+  let r3 = http.get("/trailers").send().await.unwrap();
+  assert_eq!(r3.status, 200);
+  let tr3_fut = r3.take_trailers_receiver().expect("expected trailers receiver on pooled connection after HEAD");
+  assert_eq!(r3.text().await.unwrap(), "hello");
+  let tr3 = tr3_fut.await.unwrap().expect("expected trailers on pooled connection after HEAD");
+  assert_eq!(tr3.get("x-after"), Some("synced"));
+
+  let r4 = http.get("/many-trailers").send().await.unwrap();
+  assert_eq!(r4.status, 200);
+  let tr4_fut = r4.take_trailers_receiver().expect("expected trailers receiver for capped trailers");
+  assert_eq!(r4.text().await.unwrap(), "hi");
+  let tr4 = tr4_fut.await.unwrap().expect("expected capped trailers");
+  assert_eq!(tr4.len(), 256, "trailer header count must be capped at 256, got {}", tr4.len());
+  assert_eq!(tr4.get("x-t0"), Some("1"));
+
+  done.notify_one();
+  srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn wave1_streaming_request_reuses_warm_pooled_connection_without_extra_tcp_connect() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  use crate::common::single_worker_http;
+  use bytes::Bytes;
+  use cordis_http::{HttpConfig, RequestBody};
+  use futures_util::stream;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let unused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let unused_addr = unused_listener.local_addr().unwrap();
+
+  let accepts = Arc::new(AtomicUsize::new(0));
+  let accepts_c = Arc::clone(&accepts);
+  let srv = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else { break };
+      accepts_c.fetch_add(1, Ordering::AcqRel);
+      tokio::spawn(async move {
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        loop {
+          let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+              break pos + 4;
+            }
+            let Ok(n) = sock.read(&mut tmp).await else { return };
+            if n == 0 {
+              return;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+          };
+          let is_chunked = std::str::from_utf8(&buf[..header_end]).is_ok_and(|h| h.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+          buf.drain(..header_end);
+          if is_chunked {
+            let body_end = loop {
+              if let Some(pos) = buf.windows(5).position(|w| w == b"0\r\n\r\n") {
+                break pos + 5;
+              }
+              let Ok(n) = sock.read(&mut tmp).await else { return };
+              if n == 0 {
+                return;
+              }
+              buf.extend_from_slice(&tmp[..n]);
+            };
+            buf.drain(..body_end);
+          }
+          if sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok").await.is_err() {
+            return;
+          }
+        }
+      });
+    }
+  });
+
+  let (_ctx, http) = single_worker_http(HttpConfig::new().keep_alive(true));
+  let url = format!("http://{addr}/stream");
+  // 1. Warm up pool with two pinned addresses (triggers warm_addr path)
+  let r0 = http.get(&url).pinned_addrs(vec![addr, unused_addr]).send().await.unwrap();
+  assert_eq!((r0.status, r0.text().await.unwrap().as_str()), (200, "ok"));
+  assert_eq!(accepts.load(Ordering::Acquire), 1);
+
+  // 2. Subsequent streaming POST requests must reuse the warm pooled connection without opening extra TCP sockets
+  for _ in 0..2 {
+    let body = RequestBody::stream(Box::pin(stream::iter(vec![Ok(Bytes::from_static(b"chunk-a")), Ok(Bytes::from_static(b"chunk-b"))])), Some("application/octet-stream".into()));
+    let r = http.post(&url).pinned_addrs(vec![addr, unused_addr]).body(body).send().await.unwrap();
+    assert_eq!((r.status, r.text().await.unwrap().as_str()), (200, "ok"));
+  }
+  assert_eq!(accepts.load(Ordering::Acquire), 1, "streaming requests must reuse warm pooled connection without opening unused TCP sockets");
+  srv.abort();
+}
+
+#[tokio::test]
+async fn wave1_per_read_idle_timeout_resets_on_chunks_and_fails_on_stall() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  use std::sync::Arc;
+  use std::time::Duration;
+
+  use crate::common::single_worker_http;
+  use cordis_http::{HttpConfig, HttpErrorCode};
+  use futures_util::StreamExt;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+  use tokio::sync::Notify;
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let next_chunk = Arc::new(Notify::new());
+  let next_chunk_s = Arc::clone(&next_chunk);
+  let release_stall = Arc::new(Notify::new());
+  let release_stall_s = Arc::clone(&release_stall);
+
+  let srv = tokio::spawn(async move {
+    // Connection 1: drip 3 chunks gated by client receipt
+    let (mut s1, _) = listener.accept().await.unwrap();
+    let mut b = [0u8; 1024];
+    let _ = s1.read(&mut b).await.unwrap();
+    s1.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nc1\r\n").await.unwrap();
+    next_chunk_s.notified().await;
+    s1.write_all(b"2\r\nc2\r\n").await.unwrap();
+    next_chunk_s.notified().await;
+    s1.write_all(b"2\r\nc3\r\n0\r\n\r\n").await.unwrap();
+
+    // Connection 2: send first chunk then stall until notified
+    let (mut s2, _) = listener.accept().await.unwrap();
+    let _ = s2.read(&mut b).await.unwrap();
+    s2.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\n").await.unwrap();
+    release_stall_s.notified().await;
+  });
+
+  let (_ctx, http) = single_worker_http(HttpConfig::new().base_url(format!("http://{addr}")).keep_alive(false));
+
+  // Steady chunks with read_timeout succeed
+  let resp = http.get("/drip").read_timeout_duration(Duration::from_millis(2_000)).send().await.unwrap();
+  let mut strm = resp.stream();
+  let mut got = Vec::new();
+  while let Some(chunk) = strm.next().await {
+    got.extend_from_slice(&chunk.unwrap());
+    next_chunk.notify_one();
+  }
+  assert_eq!(got, b"c1c2c3");
+
+  // Idle stall exceeding read_timeout fails with Timeout
+  let stalled = http.get("/stall").read_timeout(60).send().await.unwrap();
+  let err = stalled.bytes().await.unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::Timeout), "expected Timeout on per-read idle stall, got: {err:?}");
+  release_stall.notify_one();
+  srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn wave1_worker_dns_cache_enforces_ssrf_with_custom_resolver() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  use std::net::{IpAddr, Ipv4Addr};
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  use crate::common::single_worker_http;
+  use cordis_http::{DnsResolveFuture, DnsResolver, HttpConfig, HttpErrorCode};
+
+  struct StaticResolver {
+    calls: Arc<AtomicUsize>,
+    ip: IpAddr,
+  }
+  impl DnsResolver for StaticResolver {
+    fn resolve(&self, _host: &str, port: u16) -> DnsResolveFuture {
+      self.calls.fetch_add(1, Ordering::AcqRel);
+      let ip = self.ip;
+      Box::pin(async move { Ok(vec![SocketAddr::new(ip, port)]) })
+    }
+  }
+
+  let calls = Arc::new(AtomicUsize::new(0));
+  let resolver: Arc<dyn DnsResolver> = Arc::new(StaticResolver { calls: Arc::clone(&calls), ip: IpAddr::V6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()) });
+  let (_ctx, http) = single_worker_http(HttpConfig::new().block_private_ips(true).dns_resolver(resolver));
+
+  for _ in 0..2 {
+    let err = http.get("http://ssrf-worker-dns.example.test/").send().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::PolicyDenied), "custom resolver returning ::ffff:10.0.0.1 must be blocked by SSRF policy");
+  }
+  assert!(calls.load(Ordering::Acquire) >= 1);
 }

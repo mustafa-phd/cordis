@@ -33,6 +33,7 @@ pub struct FetchInit {
   pub connect_timeout: Option<u64>,
   pub headers_timeout: Option<u64>,
   pub body_timeout: Option<u64>,
+  pub read_timeout: Option<u64>,
   pub max_body_bytes: Option<usize>,
   pub signal: Option<AbortSignal>,
   pub pinned_addrs: Option<Vec<SocketAddr>>,

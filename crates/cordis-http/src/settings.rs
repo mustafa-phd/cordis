@@ -119,7 +119,7 @@ macro_rules! header_patch_builders {
     }
     duration_setters!(
       timeout_duration => timeout, connect_timeout_duration => connect_timeout, headers_timeout_duration => headers_timeout,
-      body_timeout_duration => body_timeout, pool_idle_timeout_duration => pool_idle_timeout
+      body_timeout_duration => body_timeout, read_timeout_duration => read_timeout, pool_idle_timeout_duration => pool_idle_timeout
     );
   };
 }
@@ -132,6 +132,8 @@ pub struct HttpConfig {
   pub connect_timeout: Option<u64>,
   pub headers_timeout: Option<u64>,
   pub body_timeout: Option<u64>,
+  #[serde(default)]
+  pub read_timeout: Option<u64>,
   pub redirect: Option<RedirectMode>,
   pub max_redirects: Option<usize>,
   pub max_body_bytes: Option<usize>,
@@ -182,7 +184,7 @@ impl fmt::Debug for HttpConfig {
 macro_rules! for_copy_cfg_fields {
   ($m:ident) => {
     $m!(
-      timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, pool_idle_timeout,
+      timeout, connect_timeout, headers_timeout, body_timeout, read_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, pool_idle_timeout,
       pool_max_idle_per_host, block_private_ips, allow_loopback, https_only, http_version, local_address, tcp_nodelay, tcp_keepalive, capture_trailers
     )
   };
@@ -197,7 +199,7 @@ macro_rules! effective_getters {
 impl HttpConfig {
   default_new!();
   option_setters!(
-    timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, redirect: RedirectMode,
+    timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, read_timeout: u64, redirect: RedirectMode,
     max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize,
     keep_alive: bool, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, tls: HttpTlsConfig,
     proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy,
@@ -306,7 +308,7 @@ impl RequestConfig {
   default_new!();
   req_cfg_setters!(
     cfg: [
-      timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize,
+      timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, read_timeout: u64, max_redirects: usize, max_body_bytes: usize,
       auto_decompress: bool, max_decompression_ratio: usize, pool_idle_timeout: u64, pool_max_idle_per_host: usize,
       retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig, http_version: HttpVersionPolicy,
       local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool

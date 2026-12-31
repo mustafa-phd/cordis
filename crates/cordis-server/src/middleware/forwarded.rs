@@ -1,4 +1,4 @@
-use cordis_http::{HostPatternSet, normalize_ip};
+use cordis_http::{HostPatternSet, normalize_ip, parse_ip_raw};
 pub use cordis_http::{IpRange, parse_ip};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -48,9 +48,18 @@ impl TrustProxyMatcher {
     Self(inner)
   }
 
-  #[cfg(all(not(target_arch = "wasm32"), feature = "rate-limit"))]
-  pub(super) fn needs_xff(&self) -> bool {
+  #[inline]
+  pub(crate) fn needs_xff(&self) -> bool {
     !matches!(self.0, CompiledTrustProxy::None)
+  }
+
+  #[inline]
+  pub fn is_trusted_peer(&self, peer_ip: IpAddr) -> bool {
+    match &self.0 {
+      CompiledTrustProxy::None => false,
+      CompiledTrustProxy::Hops(n) => *n > 0,
+      CompiledTrustProxy::Ranges(cidrs) => cidrs.matches_cidr_ip(peer_ip),
+    }
   }
 
   #[inline]
@@ -64,11 +73,11 @@ impl TrustProxyMatcher {
           client = ip;
         }
       }
-      CompiledTrustProxy::Ranges(cidrs) if cidrs.matches_normalized_cidr_ip(client) => {
+      CompiledTrustProxy::Ranges(cidrs) if cidrs.matches_cidr_ip(peer_ip) => {
         for part in xff.rsplit(',') {
-          let Some(ip) = parse_ip(part) else { break };
-          client = ip;
-          if !cidrs.matches_normalized_cidr_ip(ip) {
+          let Some(raw) = parse_ip_raw(part) else { break };
+          client = if raw.is_ipv6() { normalize_ip(raw) } else { raw };
+          if !cidrs.matches_cidr_ip(raw) {
             break;
           }
         }
@@ -77,7 +86,72 @@ impl TrustProxyMatcher {
     }
     client
   }
+
+  pub fn resolve_ips(&self, peer_ip: IpAddr, xff: Option<&str>) -> Vec<IpAddr> {
+    let Some(xff) = xff else { return Vec::new() };
+    let mut out = Vec::new();
+    match &self.0 {
+      CompiledTrustProxy::Hops(n) if *n > 0 => {
+        for part in xff.rsplit(',').take(*n) {
+          let Some(ip) = parse_ip(part) else { break };
+          out.push(ip);
+        }
+      }
+      CompiledTrustProxy::Ranges(cidrs) if cidrs.matches_cidr_ip(peer_ip) => {
+        for part in xff.rsplit(',') {
+          let Some(raw) = parse_ip_raw(part) else { break };
+          out.push(if raw.is_ipv6() { normalize_ip(raw) } else { raw });
+          if !cidrs.matches_cidr_ip(raw) {
+            break;
+          }
+        }
+      }
+      _ => return Vec::new(),
+    }
+    out.reverse();
+    out
+  }
 }
+
+pub(crate) fn extract_forwarded_param<'a>(header: &'a str, key: &str) -> Option<&'a str> {
+  let first_elem = header.split(',').next()?.trim();
+  for pair in first_elem.split(';') {
+    let Some((k, v)) = pair.trim().split_once('=') else { continue };
+    if k.trim().eq_ignore_ascii_case(key) {
+      let v = v.trim();
+      let v = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
+      if !v.is_empty() {
+        return Some(v);
+      }
+    }
+  }
+  None
+}
+
+pub(crate) fn extract_forwarded_for_list(header: &str) -> Option<String> {
+  let mut out = String::new();
+  for elem in header.split(',') {
+    let mut found = None;
+    for pair in elem.trim().split(';') {
+      let Some((k, v)) = pair.trim().split_once('=') else { continue };
+      if k.trim().eq_ignore_ascii_case("for") {
+        let v = v.trim();
+        let v = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
+        if !v.is_empty() {
+          found = Some(v);
+          break;
+        }
+      }
+    }
+    let hop = found?;
+    if !out.is_empty() {
+      out.push(',');
+    }
+    out.push_str(hop);
+  }
+  (!out.is_empty()).then_some(out)
+}
+
 impl TrustProxyConfig {
   pub fn compile(&self) -> TrustProxyMatcher {
     TrustProxyMatcher::new(self)

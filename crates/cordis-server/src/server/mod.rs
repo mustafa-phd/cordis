@@ -224,12 +224,19 @@ impl Server {
     };
     #[cfg(feature = "compression")]
     let request_decompression = (config.request_decompression != RequestDecompressionConfig::default()).then(|| Arc::new(config.request_decompression.clone()));
+    #[cfg(feature = "forwarded")]
+    let trust_proxy = {
+      let m = config.trust_proxy.compile();
+      m.needs_xff().then(|| Arc::new(m))
+    };
     let state = Arc::new(ServerState {
       state_id: NEXT_SERVER_STATE_ID.fetch_add(1, Ordering::Relaxed),
       ctx: ctx.clone(),
       config,
       #[cfg(feature = "compression")]
       request_decompression,
+      #[cfg(feature = "forwarded")]
+      trust_proxy,
       request_id_header,
       security_headers,
       bound_port,

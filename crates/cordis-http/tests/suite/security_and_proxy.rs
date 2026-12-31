@@ -54,7 +54,7 @@ fn proxy_config_validation_env_no_proxy_and_host_normalization() {
     assert_eq!(IpRange::parse(a), IpRange::parse(b));
   }
   for (cidr, yes, no) in [
-    ("::ffff:10.0.0.0/80", &["::1", "0:0:0:0:0:1::1"][..], &["::ffff:10.0.0.1", "2001:db8::1", "0:0:0:0:1::1", "10.0.0.1"][..]),
+    ("::ffff:10.0.0.0/80", &["::1", "0:0:0:0:0:1::1", "::ffff:10.0.0.1"][..], &["2001:db8::1", "0:0:0:0:1::1", "10.0.0.1"][..]),
     ("::ffff:10.0.0.0/96", &["10.0.0.1", "::ffff:10.0.0.1"], &["::1"]),
     ("::ffff:10.0.0.0/104", &["10.0.0.1", "::ffff:10.0.0.1"], &["11.0.0.1", "::ffff:11.0.0.1"]),
     ("::ffff:10.0.0.1/128", &["10.0.0.1", "::ffff:10.0.0.1"], &["10.0.0.2", "::ffff:10.0.0.2"]),
@@ -132,7 +132,7 @@ fn proxy_config_validation_env_no_proxy_and_host_normalization() {
   );
   assert!(validate_http_config(&HttpConfig::default().with_proxy(net)).is_ok() && validate_http_config(&HttpConfig::default().with_proxy(base.clone().with_no_proxy(" , , "))).is_ok());
   assert_no_proxy(&base.clone().with_no_proxy("0.0.0.0/0"), &["http://93.184.216.34/", "http://[::ffff:93.184.216.34]/"], &["http://[::1]/"]);
-  assert_no_proxy(&base.clone().with_no_proxy("::/0"), &["http://[::1]/"], &["http://10.0.0.1/", "http://[::ffff:10.0.0.1]/"]);
+  assert_no_proxy(&base.clone().with_no_proxy("::/0"), &["http://[::1]/", "http://[::ffff:10.0.0.1]/"], &["http://10.0.0.1/"]);
   assert_no_proxy(
     &base.clone().with_no_proxy("127.0.0.1, 10.0.0.0/8, 192.168.1.5:9000"),
     &["http://[::ffff:127.0.0.1]:8080/", "http://[::ffff:10.1.2.3]/", "http://[::ffff:192.168.1.5]:9000/"],
@@ -907,6 +907,7 @@ async fn run_singleflight_burst(
 
 #[tokio::test(flavor = "current_thread")]
 async fn ssrf_dns_cache_singleflight_leader_cancel_and_rebinding() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   // Cold & expired singleflight coalescing
   for (ttl, calls_expected, ip, host, n) in
     [(Duration::from_secs(60), 1, Ipv4Addr::new(93, 184, 216, 34), "singleflight.cordis.test", 16), (Duration::ZERO, 2, Ipv4Addr::new(93, 184, 216, 35), "expired.cordis.test", 12)]
@@ -997,6 +998,7 @@ async fn ssrf_dns_cache_singleflight_leader_cancel_and_rebinding() {
 
 #[tokio::test]
 async fn ssrf_dns_cache_concurrency_timeout_and_seeded_hashing() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   // Concurrent distinct hosts not serialized
   let bar = Arc::new(std::sync::Barrier::new(2));
   let b = Arc::clone(&bar);

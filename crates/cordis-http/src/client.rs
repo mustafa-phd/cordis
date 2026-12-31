@@ -136,8 +136,8 @@ impl<'a> HopCtx<'a> {
       FetchInit { method, headers, body, signal, pinned_addrs, tls: self.base.tls.clone(), unix_socket: self.base.config.unix_socket.clone(), redirect, max_redirects, ..FetchInit::default() };
     (init.keep_alive, init.pool_idle_timeout, init.pool_max_idle_per_host) =
       (Some(self.eff(|c| c.keep_alive).unwrap_or(true)), self.eff(|c| c.pool_idle_timeout), self.eff(|c| c.pool_max_idle_per_host));
-    (init.connect_timeout, init.headers_timeout, init.body_timeout, init.max_body_bytes) =
-      (self.eff(|c| c.connect_timeout).or(to), self.eff(|c| c.headers_timeout).or(to), self.eff(|c| c.body_timeout).or(to), self.max_body());
+    (init.connect_timeout, init.headers_timeout, init.body_timeout, init.read_timeout, init.max_body_bytes) =
+      (self.eff(|c| c.connect_timeout).or(to), self.eff(|c| c.headers_timeout).or(to), self.eff(|c| c.body_timeout).or(to), self.eff(|c| c.read_timeout), self.max_body());
     (init.block_private_ips, init.allow_loopback, init.http_version) =
       (self.eff(|c| c.block_private_ips).unwrap_or(false), self.eff(|c| c.allow_loopback).unwrap_or(false), self.eff(|c| c.http_version).unwrap_or_default());
     (init.local_address, init.tcp_nodelay, init.tcp_keepalive, init.capture_trailers) =
@@ -541,8 +541,8 @@ impl RequestBuilder<'_> {
   forward_req!(
     one: [
       omit_header: impl Into<String>, headers: HeaderPatch, body: impl Into<RequestBody>, user_agent: impl Into<String>,
-      timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64,
-      timeout_duration: Duration, connect_timeout_duration: Duration, headers_timeout_duration: Duration, body_timeout_duration: Duration,
+      timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, read_timeout: u64,
+      timeout_duration: Duration, connect_timeout_duration: Duration, headers_timeout_duration: Duration, body_timeout_duration: Duration, read_timeout_duration: Duration,
       pool_idle_timeout: u64, pool_idle_timeout_duration: Duration, pool_max_idle_per_host: usize,
       redirect: RedirectMode, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool,
       max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig,
