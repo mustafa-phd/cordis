@@ -1188,3 +1188,22 @@ fn wasi_http_streaming_body_io_fmt_and_wasi_cloud_otel_metrics_logs() {
   logs::on_emit(&rec);
   assert_eq!(rec.severity_number, Some(9));
 }
+
+#[test]
+fn wasi_cloud_logging_log_fmt_and_wasi_log_macro_no_std_compat() {
+  use cordis_package_sdk::wasi_log;
+  let code = 503u16;
+  for lvl in [logging::Level::Trace, logging::Level::Debug, logging::Level::Info, logging::Level::Warn, logging::Level::Error, logging::Level::Critical] {
+    logging::log_fmt(lvl, "http", format_args!("static"));
+    logging::log_fmt(lvl, "http", format_args!("status={code}"));
+    wasi_log!(lvl, "http", "var-static");
+    wasi_log!(lvl, "http", "var-dyn={}", code,);
+  }
+  wasi_log!(trace, "ctx", "static-trace");
+  wasi_log!(debug, "ctx", "static-debug",);
+  wasi_log!(info, "ctx", "status={code}");
+  wasi_log!(warn, "ctx", "status={}", code);
+  wasi_log!(error, "ctx", "status={} {}", code, "retry",);
+  wasi_log!(critical, "ctx", "critical={code}");
+  wasi_log!(logging::Level::Critical, "ctx", "expr-critical={}", code,);
+}

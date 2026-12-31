@@ -2,6 +2,17 @@
 use super::*;
 use crate::services::{SERVICE_LOGGER, logger::LogEntry, logger::LogEntryRef, logger::LogLevel};
 rpc_fns! { SERVICE_LOGGER; log(entry: &LogEntry) => "log", entry => (); }
+pub fn log_fmt(level: LogLevel, target: impl AsRef<str>, args: core::fmt::Arguments<'_>) -> Result<(), String> {
+  let target = target.as_ref();
+  let send = |message: &str| {
+    let entry = LogEntryRef { level, target, message, fields: &[] as &[(&str, &str)] };
+    rpc_raw(SERVICE_LOGGER, "log", &entry).map(|_| ())
+  };
+  match args.as_str() {
+    Some(msg) => send(msg),
+    None => send(&alloc::fmt::format(args)),
+  }
+}
 macro_rules! logger_level_fns {
   ($($name:ident => $level:ident;)*) => {
     $(pub fn $name(target: impl AsRef<str>, message: impl AsRef<str>) -> Result<(), String> {
@@ -62,6 +73,12 @@ impl Logger {
     let entry = LogEntryRef { level, target: &self.target, message: message.as_ref(), fields: self.fields.as_slice() };
     rpc_raw(SERVICE_LOGGER, "log", &entry).map(|_| ())
   }
+  pub fn log_fmt(&self, level: LogLevel, args: core::fmt::Arguments<'_>) -> Result<(), String> {
+    match args.as_str() {
+      Some(msg) => self.log(level, msg),
+      None => self.log(level, alloc::fmt::format(args)),
+    }
+  }
   pub fn with_fields<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, fields: I) -> Self {
     let iter = fields.into_iter();
     self.fields.reserve(iter.size_hint().0.min(64));
@@ -85,5 +102,31 @@ impl Logger {
     let entry = LogEntryRef { level, target: &self.target, message: message.as_ref(), fields: ChainedFields { base: &self.fields, extra: &extra } };
     rpc_raw(SERVICE_LOGGER, "log", &entry).map(|_| ())
   }
+  pub fn log_fmt_with_fields<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(&self, level: LogLevel, args: core::fmt::Arguments<'_>, fields: I) -> Result<(), String> {
+    match args.as_str() {
+      Some(msg) => self.log_with_fields(level, msg, fields),
+      None => self.log_with_fields(level, alloc::fmt::format(args), fields),
+    }
+  }
   logger_methods! { error / error_with => Error; warn / warn_with => Warn; info / info_with => Info; debug / debug_with => Debug; trace / trace_with => Trace; }
+}
+#[macro_export]
+macro_rules! rpc_log {
+  (@level trace) => { $crate::services::logger::LogLevel::Trace };
+  (@level debug) => { $crate::services::logger::LogLevel::Debug };
+  (@level info) => { $crate::services::logger::LogLevel::Info };
+  (@level warn) => { $crate::services::logger::LogLevel::Warn };
+  (@level error) => { $crate::services::logger::LogLevel::Error };
+  (@level $level:expr) => { $level };
+  (trace, $target:expr, $($arg:tt)+) => { $crate::rpc::logger::log_fmt($crate::services::logger::LogLevel::Trace, $target, ::core::format_args!($($arg)+)) };
+  (debug, $target:expr, $($arg:tt)+) => { $crate::rpc::logger::log_fmt($crate::services::logger::LogLevel::Debug, $target, ::core::format_args!($($arg)+)) };
+  (info, $target:expr, $($arg:tt)+) => { $crate::rpc::logger::log_fmt($crate::services::logger::LogLevel::Info, $target, ::core::format_args!($($arg)+)) };
+  (warn, $target:expr, $($arg:tt)+) => { $crate::rpc::logger::log_fmt($crate::services::logger::LogLevel::Warn, $target, ::core::format_args!($($arg)+)) };
+  (error, $target:expr, $($arg:tt)+) => { $crate::rpc::logger::log_fmt($crate::services::logger::LogLevel::Error, $target, ::core::format_args!($($arg)+)) };
+  (target: $target:expr, $level:tt, $($arg:tt)+) => { $crate::rpc::logger::log_fmt($crate::rpc_log!(@level $level), $target, ::core::format_args!($($arg)+)) };
+  (target: $target:expr, $level:expr, $($arg:tt)+) => { $crate::rpc::logger::log_fmt($level, $target, ::core::format_args!($($arg)+)) };
+  ($logger:expr, $level:tt, fields: $fields:expr, $($arg:tt)+) => { ($logger).log_fmt_with_fields($crate::rpc_log!(@level $level), ::core::format_args!($($arg)+), $fields) };
+  ($logger:expr, $level:expr, fields: $fields:expr, $($arg:tt)+) => { ($logger).log_fmt_with_fields($level, ::core::format_args!($($arg)+), $fields) };
+  ($logger:expr, $level:tt, $($arg:tt)+) => { ($logger).log_fmt($crate::rpc_log!(@level $level), ::core::format_args!($($arg)+)) };
+  ($logger:expr, $level:expr, $($arg:tt)+) => { ($logger).log_fmt($level, ::core::format_args!($($arg)+)) };
 }

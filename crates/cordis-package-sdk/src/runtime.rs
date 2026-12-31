@@ -83,6 +83,32 @@ fn with_state<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
 pub fn log(level: HostLogLevel, message: &str) {
   host::log(level, message);
 }
+pub fn log_fmt(level: HostLogLevel, args: core::fmt::Arguments<'_>) {
+  match args.as_str() {
+    Some(msg) => log(level, msg),
+    None => log(level, &alloc::fmt::format(args)),
+  }
+}
+#[macro_export]
+macro_rules! trace {
+  ($($arg:tt)+) => { $crate::runtime::log_fmt($crate::HostLogLevel::Trace, ::core::format_args!($($arg)+)) };
+}
+#[macro_export]
+macro_rules! debug {
+  ($($arg:tt)+) => { $crate::runtime::log_fmt($crate::HostLogLevel::Debug, ::core::format_args!($($arg)+)) };
+}
+#[macro_export]
+macro_rules! info {
+  ($($arg:tt)+) => { $crate::runtime::log_fmt($crate::HostLogLevel::Info, ::core::format_args!($($arg)+)) };
+}
+#[macro_export]
+macro_rules! warn {
+  ($($arg:tt)+) => { $crate::runtime::log_fmt($crate::HostLogLevel::Warn, ::core::format_args!($($arg)+)) };
+}
+#[macro_export]
+macro_rules! error {
+  ($($arg:tt)+) => { $crate::runtime::log_fmt($crate::HostLogLevel::Error, ::core::format_args!($($arg)+)) };
+}
 pub fn on<T: DeserializeOwned + 'static, F: FnMut(T) -> Result<(), String> + Send + 'static>(topic: &str, mut handler: F) -> Result<(), GuestError> {
   on_raw(topic, move |payload| handler(decode_str(payload)?))
 }

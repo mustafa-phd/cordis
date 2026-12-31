@@ -851,3 +851,70 @@ fn rpc_http_streaming_body_io_and_fmt_traits() {
     assert!(err.to_string().contains("host"), "unexpected read error: {err}");
   }
 }
+
+#[test]
+fn formatted_logging_helpers_and_macros_coexist_with_str_fns_and_enforce_limits() {
+  let _guard = ResetGuard::new();
+  let id = 42u32;
+
+  // 1. Host log_fmt + trace!..error! macros coexist with &str functions via prelude::* and crate root.
+  for lvl in [HostLogLevel::Trace, HostLogLevel::Debug, HostLogLevel::Info, HostLogLevel::Warn, HostLogLevel::Error] {
+    log_fmt(lvl, format_args!("static-host"));
+    log_fmt(lvl, format_args!("dyn-host:{id}"));
+  }
+  trace("fn-trace");
+  debug("fn-debug");
+  info("fn-info");
+  warn("fn-warn");
+  error("fn-error");
+  trace!("static-trace");
+  trace!("static-trace-comma",);
+  debug!("dyn-debug={id}");
+  info!("dyn-info={}", id);
+  warn!("dyn-warn={}", id,);
+  error!("multi={} {}", id, "boom",);
+  cordis_package_sdk::info("root-fn");
+  cordis_package_sdk::info!("root-macro:{id}");
+
+  // 2. RPC logger log_fmt, Logger::log_fmt, Logger::log_fmt_with_fields, and rpc_log!.
+  let scoped = Logger::new("auth").with_field("env", "test");
+  let lvl = logger::LogLevel::Debug;
+  for res in [
+    rpc::logger::log_fmt(logger::LogLevel::Info, "auth", format_args!("static")),
+    rpc::logger::log_fmt(logger::LogLevel::Warn, "auth", format_args!("id={id}")),
+    scoped.log_fmt(logger::LogLevel::Info, format_args!("static")),
+    scoped.log_fmt(logger::LogLevel::Error, format_args!("id={id}")),
+    scoped.log_fmt_with_fields(logger::LogLevel::Info, format_args!("static"), [("k", "v")]),
+    scoped.log_fmt_with_fields(logger::LogLevel::Warn, format_args!("id={id}"), [("k", "v")]),
+    rpc_log!(trace, "auth", "static-trace"),
+    rpc_log!(debug, "auth", "static-debug",),
+    rpc_log!(info, "auth", "id={id}"),
+    rpc_log!(warn, "auth", "id={}", id,),
+    rpc_log!(error, "auth", "err={} {}", id, "x"),
+    rpc_log!(target: "auth", info, "target-static"),
+    rpc_log!(target: "auth", lvl, "target-var={id}"),
+    rpc_log!(target: "auth", logger::LogLevel::Warn, "target-expr={}", id,),
+    rpc_log!(scoped, trace, "scoped-static"),
+    rpc_log!(&scoped, info, "scoped-dyn={id}"),
+    rpc_log!(scoped, lvl, "scoped-var={}", id,),
+    rpc_log!(scoped, logger::LogLevel::Error, "scoped-expr={id}"),
+    rpc_log!(scoped, info, fields: [("req", "1")], "scoped-fields-static"),
+    rpc_log!(&scoped, warn, fields: [("req", "2")], "scoped-fields-dyn={}", id,),
+    rpc_log!(scoped, logger::LogLevel::Error, fields: [("req", "3")], "scoped-fields-expr={id}"),
+  ] {
+    assert_unsupported(res);
+  }
+
+  // 3. Payload-limit errors propagate through log_fmt and rpc_log!.
+  let big = "x".repeat(DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1);
+  for err in [
+    rpc::logger::log_fmt(logger::LogLevel::Info, "t", format_args!("{big}")).unwrap_err(),
+    scoped.log_fmt(logger::LogLevel::Error, format_args!("{big}")).unwrap_err(),
+    scoped.log_fmt_with_fields(logger::LogLevel::Warn, format_args!("{big}"), [("k", "v")]).unwrap_err(),
+    rpc_log!(info, "t", "{big}").unwrap_err(),
+    rpc_log!(scoped, error, "{big}").unwrap_err(),
+    rpc_log!(scoped, warn, fields: [("k", "v")], "{big}").unwrap_err(),
+  ] {
+    assert!(err.contains("exceeds limit"), "expected limit error, got: {err}");
+  }
+}
