@@ -116,8 +116,7 @@ impl<'a> Eval<'_, 'a> {
   pub(super) fn exec_component_call(&mut self, idx: u32, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let EvalFrame { prog, scope, plan_node, .. } = frame;
     let comp = &prog.view().components[idx as usize];
-    if let Some(call) = self.ctx.resolved_plan.zip(plan_node).and_then(|(p, n)| p.call(n, idx)) {
-      let ((template, program, path, child_idx), (prop_map, slot_map)) = call.into_parts();
+    if let Some(((template, program, path, child_idx), (prop_map, slot_map))) = self.ctx.resolved_plan.zip(plan_node).and_then(|(p, n)| p.call(n, idx)) {
       return self.dispatch_component_call(frame, comp, ChildTarget(template, program, path, Some(child_idx)), prop_map, slot_map, out);
     } else if self.ctx.resolved_plan.is_some() && plan_node.is_some() {
       return Err(TemplateError::Render(format!("component `<{}>` is not registered", prog.pool_str(comp.name))));
@@ -188,7 +187,7 @@ impl<'a> Eval<'_, 'a> {
       allow_flat.then(resolve_flat).flatten()
     }
     .ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
-    let cprog = child.exec_meta().0.as_ref();
+    let cprog = child.exec_prog().as_ref();
     let (plen, slen) = prog.fill_call_maps(comp, cprog, pbuf, sbuf);
     let (prog_ptr, scope_map_ptr) = (std::ptr::from_ref(prog), scope.1.map_or(std::ptr::null(), std::ptr::from_ref));
     self.comp_cache.get_or_insert_with(|| Box::new([None; COMP_CACHE_SIZE]))[cache_slot] =

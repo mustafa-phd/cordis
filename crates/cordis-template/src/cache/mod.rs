@@ -7,6 +7,8 @@ mod watcher;
 use self::path::normalize_path_cow;
 #[cfg(not(target_arch = "wasm32"))]
 use self::resolved::DirIndex;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub(crate) use self::resolved::path_shard_idx;
 #[cfg(not(target_arch = "wasm32"))]
 pub use self::watcher::{InvalidationListener, TemplateWatchEviction, TemplateWatchInvalidation, TemplateWatchOptions, TemplateWatcher, is_template_path};
 use self::{
@@ -16,7 +18,7 @@ use self::{
 };
 pub(crate) use self::{
   path::{normalize_path, resolve_scoped_path},
-  resolved::{ResolvedCache, ResolvedEntry, ResolvedGraph, ResolvedPlan, ScopeMap, ScopedComponents, path_shard_idx},
+  resolved::{ResolvedCache, ResolvedEntry, ResolvedGraph, ResolvedPlan, ScopeMap, ScopedComponents},
 };
 use crate::{
   error::TemplateError,
@@ -160,15 +162,13 @@ impl TemplateCache {
     self.waiting_deps.evict_to(lim);
   }
   pub fn set_max_scoped(&mut self, cap: usize) {
-    let cap = cap.max(1);
-    self.resolved.max_scoped.store(cap, AtomicOrdering::Release);
-    self.resolved.shards.iter().for_each(|slot| lock::write(&slot.data).scoped.evict_to(cap, |_, _| {}));
+    self.resolved.set_max_scoped(cap.max(1));
   }
   pub fn max_artifacts(&self) -> usize {
     self.max_artifacts
   }
   pub fn scoped_resolved_max_shard_len(&self) -> usize {
-    self.resolved.shards.iter().map(|s| lock::read(&s.data).scoped.len).max().unwrap_or(0)
+    self.resolved.max_scoped_shard_len()
   }
   pub fn entry_count(&self) -> usize {
     self.entries.len()
@@ -460,9 +460,9 @@ impl TemplateCache {
       && rtpl.imports.is_empty()
     {
       let scoped = Arc::new(ScopedComponents::from_parts(Some(Arc::clone(rpath)), Some(rtpl.hash), FastMap::default(), FastMap::default(), FastMap::default()));
-      return Ok((ResolvedGraph::new(Arc::clone(&EMPTY_COMPONENTS), scoped), rtpl.exec_meta().1.has_host));
+      return Ok((ResolvedGraph::new(Arc::clone(&EMPTY_COMPONENTS), scoped), rtpl.has_host()));
     }
-    let (has_root, mut has_host, mut seen, mut queue) = (root.is_some(), root.as_ref().is_some_and(|(_, _, t)| t.exec_meta().1.has_host), FastSet::default(), VecDeque::new());
+    let (has_root, mut has_host, mut seen, mut queue) = (root.is_some(), root.as_ref().is_some_and(|(_, _, t)| t.has_host()), FastSet::default(), VecDeque::new());
     let cap = root.as_ref().map_or(self.entries.len(), |(_, _, t)| t.imports.len() + 1);
     let (mut by_path, mut hash_to_path) =
       (FastMap::with_capacity_and_hasher(if has_root { 1 } else { cap }, FastBuildHasher::default()), FastMap::with_capacity_and_hasher(cap, FastBuildHasher::default()));
@@ -486,7 +486,7 @@ impl TemplateCache {
         let Some((dep_id, dep_path, dep_tpl)) = resolve_import_path(&cur_path, &imp.path, namespace)?.and_then(|p| self.lookup_node(&p)) else {
           continue;
         };
-        has_host |= skip_id.is_some() && dep_tpl.exec_meta().1.has_host;
+        has_host |= skip_id.is_some() && dep_tpl.has_host();
         let imp_name: Arc<str> = Arc::from(imp.name.as_str());
         skip_id.is_none().then(|| (flat.insert(imp.name.clone(), Arc::clone(&dep_tpl)), flat_paths.insert(Arc::clone(&imp_name), (dep_tpl.hash, Arc::clone(&dep_path)))));
         local.insert(imp_name, (Arc::clone(&dep_path), Arc::clone(&dep_tpl)));
@@ -510,7 +510,7 @@ impl TemplateCache {
     cache: &RwLock<Self>, resolved: &ResolvedCache, path: &Path, namespace: Option<&Path>, mut f: impl FnMut(&ResolvedEntry) -> Result<R, TemplateError>,
   ) -> Result<R, TemplateError> {
     if namespace.is_none()
-      && let Some(res) = resolved.with_shard_last_hit(path, path_shard_idx(path), |e| f(e))
+      && let Some(res) = resolved.with_shard_last_hit(path, resolved::path_shard_idx(path), |e| f(e))
     {
       return res;
     }
@@ -518,7 +518,7 @@ impl TemplateCache {
   }
   pub(crate) fn resolve_for_render_cached(cache: &RwLock<Self>, resolved: &ResolvedCache, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
     let norm = normalize_path_cow(path);
-    let shard_idx = path_shard_idx(&norm);
+    let shard_idx = resolved::path_shard_idx(&norm);
     Self::resolve_for_render_cached_at(cache, resolved, &norm, shard_idx, namespace)
   }
   fn resolve_for_render_cached_at(cache: &RwLock<Self>, resolved: &ResolvedCache, norm: &Path, shard_idx: usize, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {

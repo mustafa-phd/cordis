@@ -8,13 +8,12 @@ use cordis_integrity::{
   codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits, encode_postcard},
 };
 use cordis_ssr::{TemplateChunkFlags, TemplateValue};
-use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
   collections::{BTreeMap, HashMap, HashSet},
   sync::Arc,
 };
-pub(super) const DEFAULT_SLOT: &str = "default";
+const DEFAULT_SLOT: &str = "default";
 const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v6\0";
 pub(crate) const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
@@ -27,11 +26,11 @@ type StrSpan = (u32, u32);
 type OpRange = (u32, u32);
 type WriteCtx = Option<EscapeContext>;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct InlineSummary {
-  pub has_host: bool,
-  pub has_loop: bool,
-  pub has_comp: bool,
-  pub op_count: usize,
+struct InlineSummary {
+  has_host: bool,
+  has_loop: bool,
+  has_comp: bool,
+  op_count: usize,
 }
 #[inline(always)]
 fn check_max(cond: bool, msg: impl FnOnce() -> String) -> Result<(), TemplateError> {
@@ -63,7 +62,6 @@ pub enum HostEntry {
   Postcard { func: HostPostcardFn, max_payload_bytes: usize },
 }
 pub type HostRegistry = HashMap<String, HostEntry>;
-pub(crate) type AsyncSlotProducer = Arc<dyn Fn() -> BoxFuture<'static, Result<String, TemplateError>> + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmLimits {
   pub max_fuel: u64,
@@ -120,9 +118,9 @@ pub enum ExprNode {
   CspNonce,
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub(super) struct Frontmatter {
-  pub imports: Vec<TemplateImport>,
-  pub bindings: Vec<(u32, ExprId, SourceSpan)>,
+struct Frontmatter {
+  imports: Vec<TemplateImport>,
+  bindings: Vec<(u32, ExprId, SourceSpan)>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EscapeContext {
@@ -153,7 +151,7 @@ impl TryFrom<EscapeContext> for SanitizedAttrKind {
 }
 impl SanitizedAttrKind {
   #[inline]
-  pub(super) const fn from_attr_kind(kind: cordis_ssr::AttrKind) -> Option<(Self, EscapeContext)> {
+  const fn from_attr_kind(kind: cordis_ssr::AttrKind) -> Option<(Self, EscapeContext)> {
     match kind {
       cordis_ssr::AttrKind::Url => Some((Self::Url, EscapeContext::UrlAttr)),
       cordis_ssr::AttrKind::Srcset => Some((Self::Srcset, EscapeContext::SrcsetAttr)),
@@ -170,17 +168,17 @@ impl SanitizedAttrKind {
     }
   }
   #[inline]
-  pub(super) fn write_escaped(self, val: &str, out: &mut String) {
+  fn write_escaped(self, val: &str, out: &mut String) {
     let _ = self.visit(val, &mut |seg| (cordis_ssr::write_escaped_attr(seg, out), Ok::<(), std::convert::Infallible>(())).1);
   }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(super) enum PropArg {
+enum PropArg {
   Static(TemplateValue),
   Expr { expr: ExprId, span: SourceSpan },
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(super) enum IrOp {
+enum IrOp {
   StaticHtml(String),
   TextExpr { expr: ExprId, span: SourceSpan, context: EscapeContext },
   RawExpr { expr: ExprId, span: SourceSpan },
@@ -289,7 +287,7 @@ pub(crate) struct ComponentExec {
   #[serde(skip)]
   pub has_props_key: bool,
 }
-pub(super) fn compute_component_prop_meta(pool: &str, props: &[(StrSpan, FastPropArg)]) -> (bool, bool, Option<Box<[u32]>>) {
+fn compute_component_prop_meta(pool: &str, props: &[(StrSpan, FastPropArg)]) -> (bool, bool, Option<Box<[u32]>>) {
   let key_at = |i: usize| {
     let (off, len) = props[i].0;
     &pool[off as usize..off as usize + len as usize]
@@ -310,10 +308,10 @@ pub(super) fn compute_component_prop_meta(pool: &str, props: &[(StrSpan, FastPro
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct ExprProg {
-  pub range: OpRange,
-  pub static_fuel: u32,
-  pub max_depth: u16,
-  pub max_stack: u16,
+  range: OpRange,
+  static_fuel: u32,
+  max_depth: u16,
+  max_stack: u16,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TernaryFieldExec {
@@ -392,10 +390,10 @@ pub(crate) struct ExecProgram {
 }
 #[derive(Clone, Copy)]
 pub(crate) struct ExprProgView<'a> {
-  pub(crate) instrs: &'a [ExprInstr],
-  pub(crate) static_fuel: u32,
-  pub(crate) max_depth: u16,
-  pub(crate) max_stack: u16,
+  pub instrs: &'a [ExprInstr],
+  pub static_fuel: u32,
+  pub max_depth: u16,
+  pub max_stack: u16,
 }
 
 impl ExecProgram {
@@ -498,7 +496,7 @@ pub struct CompiledTemplate {
   chunk_flags: TemplateChunkFlags,
 }
 impl CompiledTemplate {
-  pub(super) fn from_compiled(
+  fn from_compiled(
     hash: Blake3Hash, frontmatter: Option<&Frontmatter>, prop_schema: PropSchema, imports: Vec<TemplateImport>, exprs: &[ExprNode], fm_slots: u32, ops: &[IrOp],
   ) -> Result<Self, TemplateError> {
     let est_pool = ops.iter().fold(64usize, |acc, op| if let IrOp::StaticHtml(s) = op { acc.saturating_add(s.len()) } else { acc.saturating_add(32) });
@@ -510,8 +508,29 @@ impl CompiledTemplate {
     self.exec.ops.len()
   }
   #[inline(always)]
-  pub(crate) fn exec_meta(&self) -> (&Arc<ExecProgram>, InlineSummary, TemplateChunkFlags) {
-    (&self.exec, self.inline_summary, self.chunk_flags)
+  pub(crate) fn exec_prog(&self) -> &Arc<ExecProgram> {
+    &self.exec
+  }
+  #[inline(always)]
+  pub(crate) fn chunk_flags(&self) -> TemplateChunkFlags {
+    self.chunk_flags
+  }
+  #[inline(always)]
+  pub(crate) fn has_host(&self) -> bool {
+    self.inline_summary.has_host
+  }
+  #[inline(always)]
+  pub(crate) fn has_comp(&self) -> bool {
+    self.inline_summary.has_comp
+  }
+  #[inline(always)]
+  pub(crate) fn has_loop(&self) -> bool {
+    self.inline_summary.has_loop
+  }
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  #[inline(always)]
+  pub(crate) fn inline_op_count(&self) -> usize {
+    self.inline_summary.op_count
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
     encode_postcard(self).map_err(|e| TemplateError::Codec(e.to_string()))

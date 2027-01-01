@@ -13,12 +13,13 @@ use crate::error::{SourceSpan, VmErrorKind};
 use crate::{
   cache::{CacheUpdateOutcome, DEFAULT_MAX_ARTIFACTS, ResolvedCache, ResolvedEntry, ResolvedGraph, ScopedComponents, TemplateCache, normalize_path, resolve_scoped_path},
   error::TemplateError,
-  ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, TemplateCompiler, VmLimits},
+  ir::{CompiledTemplate, ComponentLibrary, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, TemplateCompiler, VmLimits},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use cordis_core::{CallableService, Component, Context as CordisContext, CoreError, EffectOutput, Scoped, Service, lock};
 use cordis_integrity::Blake3Hash;
 use cordis_ssr::{RenderHead, RenderOptions, ResponseMeta, TemplateChunkFlags, TemplateValue};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
   collections::HashMap,
@@ -33,6 +34,7 @@ use std::{
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
 pub const DEFAULT_MAX_CONCURRENT_RENDERS: usize = 32;
 pub const DEFAULT_RENDER_PERMIT_TIMEOUT: Duration = Duration::from_millis(250);
+type AsyncSlotProducer = Arc<dyn Fn() -> BoxFuture<'static, Result<String, TemplateError>> + Send + Sync>;
 static EMPTY_HOSTS: std::sync::LazyLock<Arc<HostRegistry>> = std::sync::LazyLock::new(|| Arc::new(HostRegistry::new()));
 #[derive(Clone, Deserialize)]
 #[serde(try_from = "TemplateConfigRaw")]
@@ -634,7 +636,7 @@ impl TemplateService {
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   fn try_render_inline(&self, norm_path: &Path, shard_idx: usize, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<Option<InlineRender>, TemplateError> {
-    let Some(entry) = self.resolved.get_in_shard(norm_path, shard_idx, namespace).filter(|e| e.exec_hints().1) else {
+    let Some(entry) = self.resolved.get_inline_safe(norm_path, shard_idx, namespace) else {
       return Ok(None);
     };
     let inline_limits = VmLimits { max_fuel: self.cfg.limits.max_fuel.min(1024), max_allocations: self.cfg.limits.max_allocations.min(32 * 1024), ..self.cfg.limits };
