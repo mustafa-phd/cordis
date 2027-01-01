@@ -8,6 +8,20 @@ use serde::{Serialize, de::DeserializeOwned};
 #[allow(unsafe_code)]
 pub mod wit {
   wit_bindgen::generate!({ path: "../cordis-package-wasm/wit/wasi-cloud", world: "wasi-cloud-sdk", generate_all });
+  #[doc(hidden)]
+  pub mod messaging_handler {
+    wit_bindgen::generate!({
+      path: "../cordis-package-wasm/wit/wasi-cloud",
+      world: "wasi-messaging-handler",
+      pub_export_macro: true,
+      export_macro_name: "export_wasi_messaging_handler",
+      with: {
+        "wasi:messaging/types@0.2.0-draft": crate::wasi_cloud::wit::wasi::messaging::types,
+        "wasi:messaging/producer@0.2.0-draft": crate::wasi_cloud::wit::wasi::messaging::producer,
+        "wasi:messaging/request-reply@0.2.0-draft": crate::wasi_cloud::wit::wasi::messaging::request_reply,
+      },
+    });
+  }
 }
 macro_rules! impl_err {
   ($ty:ty, |$s:ident, $f:ident| $body:expr $(; from $src:ty => $map:expr)?) => {
@@ -1305,11 +1319,15 @@ pub mod blobstore {
     move_object(src: &ObjectId, dest: &ObjectId) -> Result<(), BlobError> { wit_bs::move_object(&to_wit_id(src), &to_wit_id(dest)).map_err(BlobError::Store) }
   }
 }
-/// WASI messaging (`wasi:messaging/{types,producer,request-reply}@0.2.0-draft`) wrapper.
+/// WASI messaging (`wasi:messaging/{types,producer,request-reply,incoming-handler}@0.2.0-draft`) wrapper.
 pub mod messaging {
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
   use super::wit::wasi::messaging::{producer as wit_prod, request_reply as wit_rr, types as wit_ty};
   use super::*;
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  use alloc::rc::Rc;
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  use core::cell::RefCell;
 
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub enum MessagingError {
@@ -1354,6 +1372,21 @@ pub mod messaging {
     }
   }
 
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  fn to_wit_err(err: MessagingError) -> wit_ty::Error {
+    match err {
+      MessagingError::Timeout => wit_ty::Error::Timeout,
+      MessagingError::Connection(m) => wit_ty::Error::Connection(m),
+      MessagingError::PermissionDenied(m) => wit_ty::Error::PermissionDenied(m),
+      MessagingError::InvalidData(m) => wit_ty::Error::InvalidData(m),
+      MessagingError::Codec(e) => wit_ty::Error::InvalidData(e.to_string()),
+      #[cfg(feature = "json")]
+      MessagingError::Json(m) => wit_ty::Error::InvalidData(m),
+      MessagingError::Utf8(m) => wit_ty::Error::InvalidData(m),
+      MessagingError::Other(m) => wit_ty::Error::Other(m),
+    }
+  }
+
   #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
   fn unsup() -> MessagingError {
     MessagingError::Other(String::from("wasi:messaging requires wasm32 with the `wasi-cloud` feature"))
@@ -1390,6 +1423,8 @@ pub mod messaging {
     metadata: Vec<(String, String)>,
     #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
     data: Vec<u8>,
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    replies: Option<Rc<RefCell<Vec<Message>>>>,
   }
 
   impl fmt::Debug for Message {
@@ -1399,7 +1434,7 @@ pub mod messaging {
   }
 
   impl_wasi_methods! { Message;
-    new(data: &[u8]) -> Self { Self { handle: wit_ty::Message::new(data) }; native: Self { topic: None, content_type: None, metadata: Vec::new(), data: data.to_vec() } }
+    new(data: &[u8]) -> Self { Self { handle: wit_ty::Message::new(data) }; native: Self { topic: None, content_type: None, metadata: Vec::new(), data: data.to_vec(), replies: None } }
     topic(&self) -> Option<String> { self.handle.topic(); native: self.topic.clone() }
     content_type(&self) -> Option<String> { self.handle.content_type(); native: self.content_type.clone() }
     set_content_type(&mut self, content_type: &str) { self.handle.set_content_type(content_type); native: self.content_type = Some(String::from(content_type)) }
@@ -1409,7 +1444,24 @@ pub mod messaging {
     remove_metadata(&mut self, key: &str) { self.handle.remove_metadata(key); native: self.metadata.retain(|(k, _)| k != key) }
     data(&self) -> Vec<u8> { self.handle.data(); native: self.data.clone() }
     set_data(&mut self, data: &[u8]) { self.handle.set_data(data); native: self.data = data.to_vec() }
-    reply(self, message: Message) -> Result<(), MessagingError> { wit_rr::reply(self.handle, message.handle).map_err(map_err) }
+    reply(self, message: Message) -> Result<(), MessagingError> {
+      wit_rr::reply(self.handle, message.handle).map_err(map_err);
+      native: match self.replies {
+        Some(replies) => {
+          replies.borrow_mut().push(message);
+          Ok(())
+        }
+        None => Err(unsup()),
+      }
+    }
+  }
+
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  impl Message {
+    pub fn with_topic(mut self, topic: impl Into<String>) -> Self {
+      self.topic = Some(topic.into());
+      self
+    }
   }
 
   impl Message {
@@ -1505,4 +1557,76 @@ pub mod messaging {
       first.json()
     }
   }
+
+  /// Guest handler trait for `wasi:messaging/incoming-handler@0.2.0-draft`.
+  pub trait MessagingHandler {
+    fn handle(message: Message) -> Result<(), MessagingError>;
+  }
+
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  #[doc(hidden)]
+  pub fn __handle_wasi_messaging_incoming<H: MessagingHandler>(message: wit_ty::Message) -> Result<(), wit_ty::Error> {
+    H::handle(Message { handle: message }).map_err(to_wit_err)
+  }
+
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  pub fn dispatch_handler<H: MessagingHandler>(mut message: Message) -> (Result<(), MessagingError>, Vec<Message>) {
+    let replies = Rc::new(RefCell::new(Vec::new()));
+    message.replies = Some(Rc::clone(&replies));
+    let result = H::handle(message);
+    let captured = core::mem::take(&mut *replies.borrow_mut());
+    (result, captured)
+  }
+}
+
+#[cfg(feature = "wasi-cloud")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __export_wasi_messaging_guest {
+  ($handler:ty, $_macro:literal) => {
+    #[cfg(target_arch = "wasm32")]
+    mod __cordis_wasi_messaging_export {
+      use super::*;
+      struct __CordisWasiMessagingGuest;
+      impl $crate::wasi_cloud::wit::messaging_handler::exports::wasi::messaging::incoming_handler::Guest for __CordisWasiMessagingGuest {
+        fn handle(message: $crate::wasi_cloud::wit::wasi::messaging::types::Message) -> ::core::result::Result<(), $crate::wasi_cloud::wit::wasi::messaging::types::Error> {
+          $crate::wasi_cloud::messaging::__handle_wasi_messaging_incoming::<$handler>(message)
+        }
+      }
+      $crate::wasi_cloud::wit::messaging_handler::export_wasi_messaging_handler!(__CordisWasiMessagingGuest with_types_in $crate::wasi_cloud::wit::messaging_handler);
+    }
+  };
+}
+
+#[cfg(not(feature = "wasi-cloud"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __export_wasi_messaging_guest {
+  ($handler:ty, $macro:literal) => {
+    #[cfg(target_arch = "wasm32")]
+    compile_error!(concat!("`", $macro, "` requires enabling the `wasi-cloud` feature on `cordis-package-sdk`"));
+  };
+}
+
+#[macro_export]
+macro_rules! export_messaging_handler {
+  ($h:ty) => {
+    $crate::__export_wasi_messaging_guest!($h, "export_messaging_handler!");
+  };
+}
+
+#[macro_export]
+macro_rules! messaging_handler {
+  ($handler:expr $(,)?) => {
+    $crate::messaging_handler!(__CordisFnMessagingHandler, $handler);
+  };
+  ($name:ident, $handler:expr $(,)?) => {
+    struct $name;
+    impl $crate::wasi_cloud::messaging::MessagingHandler for $name {
+      fn handle(message: $crate::wasi_cloud::messaging::Message) -> ::core::result::Result<(), $crate::wasi_cloud::messaging::MessagingError> {
+        ($handler)(message)
+      }
+    }
+    $crate::__export_wasi_messaging_guest!($name, "messaging_handler!");
+  };
 }

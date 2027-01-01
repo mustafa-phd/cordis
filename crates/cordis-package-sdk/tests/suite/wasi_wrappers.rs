@@ -1446,3 +1446,92 @@ fn wasi_cloud_messaging_wrappers_postcard_json_and_native_fallback() {
   assert!(MessagingError::PermissionDenied("denied".into()).to_string().contains("denied"));
   assert!(MessagingError::InvalidData("bad".into()).to_string().contains("bad"));
 }
+
+#[test]
+fn wasi_cloud_messaging_handler_trait_macros_and_native_dispatch() {
+  use cordis_package_sdk::wasi_cloud::messaging::{Message, MessagingError, MessagingHandler, dispatch_handler as dispatch_messaging};
+  use cordis_package_sdk::{export_messaging_handler, messaging_handler};
+
+  struct TopicEchoHandler;
+  impl MessagingHandler for TopicEchoHandler {
+    fn handle(message: Message) -> Result<(), MessagingError> {
+      let topic = message.topic().ok_or_else(|| MessagingError::InvalidData("missing topic".into()))?;
+      if topic == "orders.fail" {
+        return Err(MessagingError::PermissionDenied("denied".into()));
+      }
+      if topic == "orders.fire_and_forget" {
+        return Ok(());
+      }
+      let item: ItemDto = message.postcard()?;
+      let reply = ItemDto { id: item.id + 1, label: format!("{topic}:{}", item.label) };
+      message.reply_postcard(&reply)
+    }
+  }
+  export_messaging_handler!(TopicEchoHandler);
+
+  let (res, replies) = dispatch_messaging::<TopicEchoHandler>(Message::from_text("ignored").with_topic("orders.fire_and_forget"));
+  assert_eq!(res, Ok(()));
+  assert!(replies.is_empty());
+
+  let (res, replies) = dispatch_messaging::<TopicEchoHandler>(Message::from_text("no topic"));
+  assert_eq!(res, Err(MessagingError::InvalidData("missing topic".into())));
+  assert!(replies.is_empty());
+
+  let (res, replies) = dispatch_messaging::<TopicEchoHandler>(Message::from_text("nope").with_topic("orders.fail"));
+  assert_eq!(res, Err(MessagingError::PermissionDenied("denied".into())));
+  assert!(replies.is_empty());
+
+  let req_msg = Message::from_postcard(&ItemDto { id: 10, label: "widget".into() }).expect("encode postcard").with_topic("orders.rpc");
+  assert_eq!(req_msg.topic().as_deref(), Some("orders.rpc"));
+  let (res, replies) = dispatch_messaging::<TopicEchoHandler>(req_msg);
+  assert_eq!(res, Ok(()));
+  assert_eq!(replies.len(), 1);
+  assert_eq!(replies[0].content_type().as_deref(), Some("application/x-postcard"));
+  assert_eq!(replies[0].postcard::<ItemDto>().expect("decode reply"), ItemDto { id: 11, label: "orders.rpc:widget".into() });
+
+  messaging_handler!(ClosureReplyHandler, |msg: Message| {
+    let text = msg.text()?;
+    let topic = msg.topic().unwrap_or_default();
+    msg.reply_bytes(format!("{topic}:{text}").as_bytes())
+  });
+  let (res, replies) = dispatch_messaging::<ClosureReplyHandler>(Message::from_text("ping").with_topic("health"));
+  assert_eq!(res, Ok(()));
+  assert_eq!(replies.len(), 1);
+  assert_eq!(replies[0].text().expect("utf8 reply"), "health:ping");
+
+  #[cfg(feature = "json")]
+  {
+    messaging_handler!(JsonReplyHandler, |msg: Message| {
+      let item: ItemDto = msg.json()?;
+      msg.reply_json(&ItemDto { id: item.id * 2, label: item.label })
+    });
+    let json_req = Message::from_json(&ItemDto { id: 21, label: "json".into() }).expect("encode json").with_topic("orders.json");
+    let (res, replies) = dispatch_messaging::<JsonReplyHandler>(json_req);
+    assert_eq!(res, Ok(()));
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].content_type().as_deref(), Some("application/json"));
+    assert_eq!(replies[0].json::<ItemDto>().expect("decode json reply"), ItemDto { id: 42, label: "json".into() });
+  }
+
+  #[cfg(feature = "runtime")]
+  {
+    use cordis_package_sdk::prelude::{MessagingHandler as PreludeMessagingHandler, export_messaging_handler as prelude_export_messaging_handler, messaging_handler as prelude_messaging_handler};
+
+    struct PreludeHandler;
+    impl PreludeMessagingHandler for PreludeHandler {
+      fn handle(message: Message) -> Result<(), MessagingError> {
+        message.reply_bytes(b"ok")
+      }
+    }
+    prelude_export_messaging_handler!(PreludeHandler);
+    let (res, replies) = dispatch_messaging::<PreludeHandler>(Message::new(b"req"));
+    assert_eq!(res, Ok(()));
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].data(), b"ok");
+
+    prelude_messaging_handler!(PreludeFnHandler, |_msg: Message| Ok(()));
+    let (res, replies) = dispatch_messaging::<PreludeFnHandler>(Message::new(b"req"));
+    assert_eq!(res, Ok(()));
+    assert!(replies.is_empty());
+  }
+}
