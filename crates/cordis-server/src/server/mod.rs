@@ -357,7 +357,11 @@ impl Server {
     };
     let (srv, sys) = match rrx.await {
       Ok(Ok(pair)) => pair,
-      Ok(Err(e)) => {
+      other => {
+        let msg = match other {
+          Ok(Err(e)) => e,
+          _ => "server thread stopped".to_owned(),
+        };
         #[cfg(unix)]
         let cleanup = lock(&server.state.unix_socket_cleanup).take();
         let _ = tokio::task::spawn_blocking(move || {
@@ -366,18 +370,7 @@ impl Server {
           drop(cleanup);
         })
         .await;
-        return Err(ServerError::internal(e));
-      }
-      Err(_) => {
-        #[cfg(unix)]
-        let cleanup = lock(&server.state.unix_socket_cleanup).take();
-        let _ = tokio::task::spawn_blocking(move || {
-          let _ = th.join();
-          #[cfg(unix)]
-          drop(cleanup);
-        })
-        .await;
-        return Err(ServerError::internal("server thread stopped"));
+        return Err(ServerError::internal(msg));
       }
     };
     *lock(&server.state.runtime) = Some((srv, sys, Some(th)));
@@ -404,6 +397,12 @@ impl Server {
 
   pub fn unix_socket(&self) -> Option<&str> {
     self.state.bound_unix_socket.as_deref()
+  }
+
+  #[cfg(feature = "compression")]
+  #[inline]
+  pub(crate) fn compression_config(&self) -> &CompressionConfig {
+    &self.state.config.compression
   }
 
   pub fn url_for<I: IntoIterator<Item = P>, P: UrlParam>(&self, name: &str, params: I) -> Res<String> {

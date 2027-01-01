@@ -238,8 +238,7 @@ impl FilterInner {
       }
     }
   }
-  fn fallback_to_passthrough(&mut self, registry: &TrailerRegistry, keep_write_for_req_trailers: bool) {
-    self.pending_req_is_head.clear();
+  fn fail_in_flight_trailer(&mut self, registry: &TrailerRegistry) {
     if let ReadMode::Framing(phase) = &mut self.read.mode
       && let Some(mut tr) = phase.take_chunked()
       && let Some(tx) = tr.tx.take()
@@ -247,6 +246,10 @@ impl FilterInner {
       let _ = tx.send(Err(HttpError::network("", "", "transport closed", None)));
     }
     self.read.clear_pending_trailer(registry);
+  }
+  fn fallback_to_passthrough(&mut self, registry: &TrailerRegistry, keep_write_for_req_trailers: bool) {
+    self.pending_req_is_head.clear();
+    self.fail_in_flight_trailer(registry);
     self.read.passthrough_after_responses = None;
     self.read.mode = ReadMode::Passthrough;
     if !keep_write_for_req_trailers {
@@ -266,14 +269,7 @@ impl std::fmt::Debug for TrailerWireFilter {
 }
 impl Drop for TrailerWireFilter {
   fn drop(&mut self) {
-    let inner = self.state.get_mut();
-    if let ReadMode::Framing(phase) = &mut inner.read.mode
-      && let Some(mut tr) = phase.take_chunked()
-      && let Some(tx) = tr.tx.take()
-    {
-      let _ = tx.send(Err(HttpError::network("", "", "transport closed", None)));
-    }
-    inner.read.clear_pending_trailer(&self.registry);
+    self.state.get_mut().fail_in_flight_trailer(&self.registry);
   }
 }
 impl TrailerWireFilter {

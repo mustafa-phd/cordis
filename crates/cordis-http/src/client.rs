@@ -207,7 +207,7 @@ impl<'a> HopCtx<'a> {
       }
     };
     let mut resp = resp.with_meta(HttpRequestMeta { method, url });
-    let dec_max_body = if self.auto_dec && max_body_is_default && is_event_stream_content_type(&resp.headers) { None } else { max_body };
+    let dec_max_body = if self.auto_dec && max_body_is_default && crate::headers::is_event_stream_content_type(&resp.headers) { None } else { max_body };
     resp.body.set_max_body_bytes_with_source(dec_max_body, max_body_is_default && dec_max_body.is_some());
     if self.auto_dec {
       let mut resp = maybe_decompress_response(resp, dec_max_body, self.eff(|c| c.max_decompression_ratio).map_or(Some(DEFAULT_MAX_DECOMPRESSION_RATIO), |n| (n > 0).then_some(n)))?;
@@ -217,9 +217,6 @@ impl<'a> HopCtx<'a> {
       Ok(resp)
     }
   }
-}
-fn is_event_stream_content_type(headers: &HttpHeaders) -> bool {
-  headers.get("content-type").and_then(|v| v.split(';').next()).is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 macro_rules! http_verbs {
   ($($f:ident => $m:literal),*) => {

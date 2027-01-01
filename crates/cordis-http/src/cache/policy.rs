@@ -36,11 +36,6 @@ fn is_heuristically_cacheable_status(status: u16) -> bool {
   matches!(status, 200 | 203 | 204 | 300 | 301 | 404 | 405 | 410 | 414 | 501)
 }
 
-#[inline]
-fn is_event_stream_headers(headers: &HttpHeaders) -> bool {
-  headers.get("content-type").and_then(|v| v.split(';').next()).is_some_and(|m| m.trim_ascii().eq_ignore_ascii_case("text/event-stream"))
-}
-
 fn parse_delta_seconds(raw: &str) -> Option<u64> {
   let s = raw.trim_ascii();
   if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -219,7 +214,7 @@ pub(super) fn can_store_response(req_headers: &HttpHeaders, req_cc: &CacheContro
   bail_if!(req_cc.no_store || resp_cc.no_store, None);
   bail_if!(shared && resp_cc.private, None);
   bail_if!(resp_headers.contains("set-cookie"), None);
-  bail_if!(is_event_stream_headers(resp_headers), None);
+  bail_if!(crate::headers::is_event_stream_content_type(resp_headers), None);
   if req_headers.contains("authorization") {
     let permitted =
       if shared { resp_cc.public || resp_cc.must_revalidate || resp_cc.s_maxage.is_some() } else { resp_cc.private || resp_cc.public || resp_cc.must_revalidate || resp_cc.s_maxage.is_some() };
@@ -243,22 +238,19 @@ pub(super) fn evaluate_freshness(req_cc: &CacheControl, resp_cc: &CacheControl, 
   if req_cc.no_cache || resp_cc.no_cache {
     return (FreshnessDecision::MustRevalidate, age);
   }
-  let mut eff_lifetime = freshness_lifetime;
-  if let Some(req_max) = req_cc.max_age {
-    eff_lifetime = eff_lifetime.min(req_max);
-  }
-  if let Some(min_fresh) = req_cc.min_fresh {
-    eff_lifetime = eff_lifetime.saturating_sub(min_fresh);
-  }
-  if age < eff_lifetime {
-    return (FreshnessDecision::Fresh, age);
-  }
-  if !resp_cc.must_revalidate
-    && let Some(max_stale) = req_cc.max_stale
-  {
-    let staleness = age.saturating_sub(eff_lifetime);
-    if max_stale.is_none_or(|limit| staleness <= limit) {
+  let violates_req_max_age = req_cc.max_age.is_some_and(|req_max| age >= req_max);
+  let fails_min_fresh = req_cc.min_fresh.is_some_and(|min_fresh| age >= freshness_lifetime.saturating_sub(min_fresh));
+  if !violates_req_max_age && !fails_min_fresh {
+    if age < freshness_lifetime {
       return (FreshnessDecision::Fresh, age);
+    }
+    if !resp_cc.must_revalidate
+      && let Some(max_stale) = req_cc.max_stale
+    {
+      let staleness = age.saturating_sub(freshness_lifetime);
+      if max_stale.is_none_or(|limit| staleness <= limit) {
+        return (FreshnessDecision::Fresh, age);
+      }
     }
   }
   let decision = if resp_cc.must_revalidate { FreshnessDecision::MustRevalidate } else { FreshnessDecision::Stale };

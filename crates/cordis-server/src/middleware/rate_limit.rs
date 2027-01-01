@@ -260,9 +260,7 @@ impl Default for RateLimitConfig {
 }
 pub(super) fn config_schema() -> cordis_spec::SchemaType {
   use cordis_spec::SchemaType;
-  let s = SchemaType::string;
-  let b = SchemaType::boolean;
-  let u0 = || SchemaType::integer_range(Some(0), None);
+  let (s, b, u0) = (SchemaType::string, SchemaType::boolean, super::schema_u0);
   SchemaType::object()
     .field("max", u0(), false)
     .field("window_ms", u0(), false)

@@ -2298,3 +2298,96 @@ async fn server_max_concurrent_requests_sheds_load_with_503() {
 
   ctx2.fiber().dispose().await.unwrap();
 }
+
+#[cfg(feature = "compression")]
+#[tokio::test]
+async fn etag_middleware_compression_ordering_consistent_304_vary_and_if_match_412() {
+  use cordis_server::CompressionConfig;
+  use cordis_server::etag::{self, EtagConfig};
+
+  let payload = "compressible-etag-payload-".repeat(20);
+  let strong_tag = etag::compute_etag(payload.as_bytes(), false);
+  let weak_tag = etag::compute_etag(payload.as_bytes(), true);
+  assert!(strong_tag.starts_with('"') && !strong_tag.starts_with("W/"));
+  assert_eq!(weak_tag, format!("W/{strong_tag}"));
+
+  // 1. Strong ETag configured + compression enabled.
+  let comp = CompressionConfig { enabled: true, threshold: 32, ..CompressionConfig::default() };
+  let (ctx, srv) = in_mem(ServerConfig { compression: comp.clone(), ..ServerConfig::default() });
+  let _etag = etag::register(&ctx, EtagConfig::new().with_weak(false)).unwrap();
+  let body1 = payload.clone();
+  srv
+    .handle(&ctx, "GET", "/doc", move || {
+      let body = body1.clone();
+      async move { body }
+    })
+    .unwrap();
+  let body2 = payload.clone();
+  srv
+    .handle(&ctx, "GET", "/no-transform", move || {
+      let body = body2.clone();
+      async move { ([("cache-control", "no-transform")], body) }
+    })
+    .unwrap();
+
+  // Compressed 200 emits weak ETag + Content-Encoding: gzip + Vary: Accept-Encoding.
+  let r200_gz = srv.inject(Request::get("/doc").with_header("accept-encoding", "gzip")).await;
+  assert_eq!(r200_gz.status, 200);
+  assert_eq!(r200_gz.headers.get("content-encoding"), Some("gzip"));
+  assert_eq!(r200_gz.headers.get("etag"), Some(weak_tag.as_str()));
+  assert!(r200_gz.headers.get_joined("vary").is_some_and(|v| v.contains("Accept-Encoding")));
+
+  // Conditional GET with Accept-Encoding: gzip returns 304 with the SAME weak ETag and Vary: Accept-Encoding.
+  let r304_gz = srv.inject(Request::get("/doc").with_header("accept-encoding", "gzip").with_header("if-none-match", &weak_tag)).await;
+  assert_eq!(r304_gz.status, 304);
+  assert_eq!(r304_gz.headers.get("etag"), Some(weak_tag.as_str()));
+  assert!(r304_gz.headers.get_joined("vary").is_some_and(|v| v.contains("Accept-Encoding")));
+  assert!(r304_gz.bytes().await.unwrap().is_empty());
+
+  // Strong If-Match MUST fail with 412 against a compressed response whose emitted ETag is weak (RFC 9110 §13.1.1).
+  let r412_gz = srv.inject(Request::get("/doc").with_header("accept-encoding", "gzip").with_header("if-match", &strong_tag)).await;
+  assert_eq!(r412_gz.status, 412);
+  assert_eq!(r412_gz.headers.get("etag"), Some(weak_tag.as_str()));
+  assert!(r412_gz.bytes().await.unwrap().is_empty());
+
+  // Uncompressed GET still emits strong ETag, succeeds on strong If-Match, and omits Vary on 304.
+  let r200_plain = srv.inject(Request::get("/doc")).await;
+  assert_eq!(r200_plain.status, 200);
+  assert_eq!(r200_plain.headers.get("content-encoding"), None);
+  assert_eq!(r200_plain.headers.get("etag"), Some(strong_tag.as_str()));
+
+  let r200_if_match = srv.inject(Request::get("/doc").with_header("if-match", &strong_tag)).await;
+  assert_eq!(r200_if_match.status, 200);
+  assert_eq!(r200_if_match.headers.get("etag"), Some(strong_tag.as_str()));
+
+  let r304_plain = srv.inject(Request::get("/doc").with_header("if-none-match", &strong_tag)).await;
+  assert_eq!(r304_plain.status, 304);
+  assert_eq!(r304_plain.headers.get("etag"), Some(strong_tag.as_str()));
+  assert_eq!(r304_plain.headers.get("vary"), None);
+
+  // Cache-Control: no-transform suppresses compression, so strong ETag and strong If-Match succeed.
+  let r_nt = srv.inject(Request::get("/no-transform").with_header("accept-encoding", "gzip").with_header("if-match", &strong_tag)).await;
+  assert_eq!(r_nt.status, 200);
+  assert_eq!(r_nt.headers.get("content-encoding"), None);
+  assert_eq!(r_nt.headers.get("etag"), Some(strong_tag.as_str()));
+
+  ctx.fiber().dispose().await.unwrap();
+
+  // 2. Default weak ETag configured + compression enabled still emits Vary: Accept-Encoding on 304.
+  let (ctx2, srv2) = in_mem(ServerConfig { compression: comp, ..ServerConfig::default() });
+  let _etag2 = etag::register(&ctx2, EtagConfig::default()).unwrap();
+  let body3 = payload.clone();
+  srv2
+    .handle(&ctx2, "GET", "/weak", move || {
+      let body = body3.clone();
+      async move { body }
+    })
+    .unwrap();
+
+  let r304_weak = srv2.inject(Request::get("/weak").with_header("accept-encoding", "gzip").with_header("if-none-match", &weak_tag)).await;
+  assert_eq!(r304_weak.status, 304);
+  assert_eq!(r304_weak.headers.get("etag"), Some(weak_tag.as_str()));
+  assert!(r304_weak.headers.get_joined("vary").is_some_and(|v| v.contains("Accept-Encoding")));
+
+  ctx2.fiber().dispose().await.unwrap();
+}
