@@ -161,7 +161,6 @@ impl HookEntry {
 fn pack_slice_with<T: Clone + Send + Sync + 'static>(entries: &[Arc<HookEntry>], get: impl Fn(&Arc<HookEntry>) -> Option<T>) -> Option<AnyBox> {
   match entries {
     [h] => get(h).map(|f| Box::new(FastSlice::One(f)) as AnyBox),
-    [h0, h1] => get(h0).zip(get(h1)).map(|(f0, f1)| Box::new(FastSlice::Two([f0, f1])) as AnyBox),
     _ => entries.iter().map(get).collect::<Option<Arc<[_]>>>().map(|b| Box::new(FastSlice::Many(b)) as AnyBox),
   }
 }

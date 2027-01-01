@@ -56,7 +56,7 @@ const MAX_SYNC_EMIT_DEPTH: u16 = 64;
 pub(super) static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
-pub(super) const EVENT_TLS_SLOTS: usize = 16;
+const EVENT_TLS_SLOTS: usize = 16;
 pub(super) static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
 
 #[inline(always)]
@@ -250,11 +250,10 @@ pub(super) fn scope_tag_matches((depth, leaf): ScopeTag, target: &[u64]) -> bool
 #[derive(Clone)]
 pub(super) enum FastSlice<F> {
   One(F),
-  Two([F; 2]),
   Many(Arc<[F]>),
 }
 impl<F> FastSlice<F> {
-  impl_ctx_fwd!(priv_inline: as_slice() -> &[F] => |s| match s { Self::One(f) => std::slice::from_ref(f), Self::Two(pair) => pair.as_slice(), Self::Many(s) => s };);
+  impl_ctx_fwd!(priv_inline: as_slice() -> &[F] => |s| match s { Self::One(f) => std::slice::from_ref(f), Self::Many(s) => s };);
 }
 pub(super) enum FastSync<P: 'static> {
   One(TypedSyncEmit<P>),
@@ -325,7 +324,7 @@ pub struct EventControl {
   stopped: bool,
 }
 impl EventControl {
-  impl_ctx_fwd!(sync: is_propagation_stopped() -> bool => |s| s.stopped;);
+  impl_ctx_fwd!(must_use: is_propagation_stopped() -> bool => |s| s.stopped;);
   pub fn stop_propagation(&mut self) {
     self.stopped = true;
   }
@@ -416,6 +415,7 @@ pub struct FiberErrorReport {
 }
 impl_debug! { FiberErrorReport: |s, f| f.debug_struct("FiberErrorReport").field("fiber_id", &s.ctx.fiber().id()).field("error", &s.error).finish(); }
 impl FiberErrorReport {
+  #[must_use]
   pub fn new(ctx: &Context, error: CoreError) -> Self {
     Self { ctx: ctx.clone(), error }
   }
@@ -423,7 +423,7 @@ impl FiberErrorReport {
   pub(super) fn fiber_path(&self) -> &IdPath {
     self.ctx.fiber().ancestor_ids()
   }
-  impl_ctx_fwd!(sync:
+  impl_ctx_fwd!(must_use:
     fiber_id() -> u64 => |s| s.ctx.fiber().id();
     fiber_name() -> String => |s| s.ctx.fiber().name();
     fiber_state() -> FiberState => |s| s.ctx.fiber().state();
@@ -442,7 +442,7 @@ pub struct WildcardEvent<'a> {
   pub payload: &'a (dyn Any + Send + Sync),
 }
 impl<'a> WildcardEvent<'a> {
-  impl_ctx_fwd!(sync: downcast_payload[T: Any + Send + Sync + 'static]() -> Option<&'a T> => |s| s.payload.downcast_ref::<T>(););
+  impl_ctx_fwd!(must_use: downcast_payload[T: Any + Send + Sync + 'static]() -> Option<&'a T> => |s| s.payload.downcast_ref::<T>(););
 }
 impl_debug! { WildcardEvent<'_>: |s, f| f.debug_struct("WildcardEvent").field("name", &s.name).finish(); }
 
@@ -452,7 +452,8 @@ pub struct AsyncWildcardEvent {
   pub payload: Arc<dyn Any + Send + Sync>,
 }
 impl AsyncWildcardEvent {
-  impl_ctx_fwd!(sync: downcast_payload[T: Any + Send + Sync + 'static]() -> Option<&T> => |s| s.payload.downcast_ref::<T>(););
+  impl_ctx_fwd!(must_use: downcast_payload[T: Any + Send + Sync + 'static]() -> Option<&T> => |s| s.payload.downcast_ref::<T>(););
+  #[must_use]
   #[inline]
   pub fn into_payload<T: Any + Send + Sync + 'static>(self) -> Option<Arc<T>> {
     self.payload.downcast::<T>().ok()
@@ -505,7 +506,7 @@ impl EventOptions {
     (signal, with_signal, signal, AbortSignal, |v| v),
     (label, with_label, label, impl Into<Arc<str>>, Into::into),
   );
-  impl_ctx_fwd!(sync:
+  impl_ctx_fwd!(must_use:
     is_prepend() -> bool => |s| s.prepend.unwrap_or(false);
     is_global() -> bool => |s| s.global.unwrap_or(false);
     get_priority() -> i32 => |s| s.priority.unwrap_or(0);
@@ -594,7 +595,7 @@ pub struct DispatchReport {
   pub inner_error: Option<String>,
 }
 impl DispatchReport {
-  impl_ctx_fwd!(sync:
+  impl_ctx_fwd!(must_use:
     is_propagation_stopped() -> bool => |s| s.stopped_by.is_some();
     has_errors() -> bool => |s| s.inner_error.is_some() || s.called.iter().any(|t| t.error.is_some());
   );
@@ -623,7 +624,7 @@ pub struct EventTraceReport {
   pub dropped_dispatches: u64,
 }
 impl EventTraceReport {
-  impl_ctx_fwd!(sync:
+  impl_ctx_fwd!(must_use:
     is_empty() -> bool => |s| s.dispatches.is_empty();
     dispatch_count() -> usize => |s| s.dispatches.len();
     has_errors() -> bool => |s| s.dispatches.iter().any(DispatchReport::has_errors);
@@ -639,8 +640,10 @@ pub struct EventTraceSession {
   pub(super) scope: Scope,
 }
 impl EventTraceSession {
-  impl_ctx_fwd!(sync:
+  impl_ctx_fwd!(must_use:
     report() -> EventTraceReport => |s| { let start = *lock(&s.start); s.bus.build_trace_report(Some(start), &s.scope, None) };
+  );
+  impl_ctx_fwd!(sync:
     clear() -> () => |s| { let next = lock(&s.bus.trace_state).advance_epoch(); *lock(&s.start) = next; };
   );
   pub fn finish(self) -> EventTraceReport {
@@ -736,19 +739,8 @@ impl TracerState {
     {
       let parent_scope = old.scope.parent();
       if !self.bump_overflow((old.epoch, old.scope, Some(old.emitter)), 1) && !self.bump_overflow((old.epoch, parent_scope.clone(), None), 1) {
-        let mut carried = 1u64;
-        if let Some(evict_key) = self.overflow_order.pop_front()
-          && let Some(evicted) = self.overflow.remove(&evict_key)
-        {
-          carried = carried.saturating_add(evicted);
-        }
-        let key = (old.epoch, parent_scope, None);
-        if let Some(count) = self.overflow.get_mut(&key) {
-          *count = count.saturating_add(carried);
-        } else {
-          self.overflow_order.push_back(key.clone());
-          self.overflow.insert(key, carried);
-        }
+        let evicted = self.overflow_order.pop_front().and_then(|k| self.overflow.remove(&k)).unwrap_or(0);
+        self.bump_overflow((old.epoch, parent_scope, None), evicted.saturating_add(1));
       }
     }
     self.dropped_log.push_back(DroppedTrace { seq, epoch, scope, emitter });
@@ -817,6 +809,7 @@ pub struct EventSubscriptions<'a> {
   pub(super) defaults: Option<EventOptions>,
 }
 impl<'a> EventSubscriptions<'a> {
+  #[must_use]
   pub fn ctx(&self) -> &'a Context {
     self.ctx
   }

@@ -294,9 +294,7 @@ impl EventBus {
     }
   }
   #[inline(always)]
-  pub(super) fn try_fast_snap_wild<E: EventKey, R>(
-    &self, shard: &EventShard, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>, bool) -> Result<R, ()>,
-  ) -> FastSnapOutcome<R> {
+  fn try_fast_snap_wild<E: EventKey, R>(&self, shard: &EventShard, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>, bool) -> Result<R, ()>) -> FastSnapOutcome<R> {
     let ver = shard.version.load(Ordering::Acquire);
     if (ver & (TRACE_ACTIVE_BIT | SHARD_NONEMPTY_BIT)) != SHARD_NONEMPTY_BIT {
       if (ver & TRACE_ACTIVE_BIT) != 0 {
