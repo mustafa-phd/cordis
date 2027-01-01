@@ -567,7 +567,7 @@ macro_rules! loader_cap_builders {
   };
 }
 loader_cap_builders!(
-  infallible: with_allowed_inject, with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides, with_allowed_blob_containers, with_allowed_sql_databases, with_allowed_secrets;
+  infallible: with_allowed_inject, with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides, with_allowed_blob_containers, with_allowed_sql_databases, with_allowed_secrets, with_allowed_secret_reveals;
   fallible: with_allowed_outbound_hosts, with_allowed_messaging_topics;
 );
 impl WasmPluginLoader {

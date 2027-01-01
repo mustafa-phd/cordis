@@ -2245,4 +2245,53 @@ fn wasi_http_interop_scheme_validation_and_options_asterisk() {
     let req = Request::new(method, "*").authority("example.com");
     assert!(matches!(std_http::Request::try_from(req), Err(HttpError::Other(ref m)) if m.contains("scheme")));
   }
+
+  // 5. OPTIONS * with BOTH scheme and authority produces asterisk-form URI, inserts Host, and preserves scheme in extensions.
+  let opt_both = Request::options("*").scheme(Scheme::Https).authority("api.example.com:8443");
+  let opt_both_std = std_http::Request::try_from(opt_both).expect("OPTIONS * with scheme and authority converts");
+  assert_eq!(opt_both_std.method(), &std_http::Method::OPTIONS);
+  assert_eq!(opt_both_std.uri(), "*");
+  assert!(opt_both_std.uri().scheme().is_none());
+  assert!(opt_both_std.uri().authority().is_none());
+  assert_eq!(opt_both_std.headers().get(std_http::header::HOST).and_then(|v| v.to_str().ok()), Some("api.example.com:8443"));
+  assert_eq!(opt_both_std.extensions().get::<std_http::uri::Scheme>().map(Scheme::from), Some(Scheme::Https));
+  let back = Request::try_from(opt_both_std).expect("round-trip OPTIONS * with scheme");
+  assert_eq!(back.method(), &Method::Options);
+  assert_eq!(back.path_with_query(), "*");
+  assert_eq!(back.scheme_ref(), Some(&Scheme::Https));
+}
+
+#[test]
+fn wasi_cloud_secrets_wrappers_redaction_and_native_fallback() {
+  use cordis_package_sdk::wasi_cloud::secrets::{self, SecretValue, SecretsError};
+
+  // Native stubs return structured SecretsError::Other.
+  assert!(matches!(secrets::get("api_key"), Err(SecretsError::Other(ref m)) if m.contains("wasmcloud:secrets")));
+  assert!(matches!(secrets::get_opaque("db", Some("pass")), Err(SecretsError::Other(ref m)) if m.contains("wasmcloud:secrets")));
+  assert!(matches!(secrets::get_and_reveal("api_key"), Err(SecretsError::Other(_))));
+  assert!(matches!(secrets::get_string("api_key"), Err(SecretsError::Other(_))));
+  assert!(matches!(secrets::get_bytes("api_key"), Err(SecretsError::Other(_))));
+
+  // SecretValue accessors and redacted Debug (never leaks plaintext).
+  let s_val = SecretValue::String(String::from("sk-super-secret"));
+  assert_eq!(s_val.as_str(), Some("sk-super-secret"));
+  assert_eq!(s_val.as_bytes(), b"sk-super-secret");
+  assert_eq!(s_val.len(), 15);
+  assert!(!s_val.is_empty());
+  let s_dbg = format!("{s_val:?}");
+  assert!(s_dbg.contains("REDACTED") && !s_dbg.contains("sk-super-secret"), "unexpected debug: {s_dbg}");
+  assert_eq!(s_val.into_string().as_deref(), Some("sk-super-secret"));
+
+  let b_val = SecretValue::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+  assert_eq!(b_val.as_str(), None);
+  assert_eq!(b_val.as_bytes(), &[0xDE, 0xAD, 0xBE, 0xEF]);
+  assert_eq!(b_val.len(), 4);
+  let b_dbg = format!("{b_val:?}");
+  assert!(b_dbg.contains("REDACTED") && b_dbg.contains("4 bytes"), "unexpected debug: {b_dbg}");
+  assert_eq!(b_val.into_bytes(), vec![0xDE, 0xAD, 0xBE, 0xEF]);
+
+  // SecretsError Display formatting.
+  assert!(SecretsError::NotFound.to_string().contains("not found"));
+  assert!(SecretsError::Upstream(String::from("vault")).to_string().contains("vault"));
+  assert!(SecretsError::Io(String::from("eof")).to_string().contains("eof"));
 }

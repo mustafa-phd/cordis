@@ -1,13 +1,32 @@
 use super::{
   store::{HostHeapReservation, WasmStoreState, charge_host_call},
-  wasi_cloud::{check_payload_len, drop_cloud_resource, lift_bounded_str, push_cloud_resource, reserve_host_heap, secrets_wit},
+  wasi_cloud::{check_payload_len, drop_cloud_resource, lift_bounded_str, push_cloud_resource, reserve_host_heap, run_with_opt_timeout, secrets_wit},
 };
 use crate::stores::{SecretValue, SecretsError};
+use cordis_integrity::pqc::Zeroizing;
 use std::sync::Arc;
-use wasmtime::component::{Linker, Resource, ResourceType, WasmStr};
+use wasmtime::component::{ComponentType, Linker, Lower, Resource, ResourceType, WasmStr};
 
 const HOST_HEAP_BUDGET_ERR: &str = "wasmcloud:secrets host heap budget exceeded";
 const NO_STORE_ERR: &str = "secrets store is not attached";
+
+#[derive(ComponentType, Lower)]
+#[component(variant)]
+enum ZeroizingWitSecretValue {
+  #[component(name = "string")]
+  String(String),
+  #[component(name = "binary")]
+  Binary(Vec<u8>),
+}
+
+impl Drop for ZeroizingWitSecretValue {
+  fn drop(&mut self) {
+    match self {
+      Self::String(s) => drop(Zeroizing::new(std::mem::take(s))),
+      Self::Binary(b) => drop(Zeroizing::new(std::mem::take(b))),
+    }
+  }
+}
 
 // Required to be `pub` by `wasmtime::component::bindgen!` `with:` re-exports.
 #[allow(unreachable_pub)]
@@ -52,8 +71,12 @@ fn fetch_secret<'a>(mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, me
     ready_ret!(Ok((Err(WitErr::Io(NO_STORE_ERR.to_owned())),)));
   };
   let caller = Arc::clone(&store.data().caller_context);
+  let timeout = caller.limits.max_call_duration;
   Box::new(async move {
-    let value = match secrets_store.get_opaque(&caller, &key_str, field_str.as_deref()).await {
+    let Some(res) = run_with_opt_timeout(timeout, secrets_store.get_opaque(&caller, &key_str, field_str.as_deref())).await else {
+      return Ok((Err(WitErr::Io(format!("{metric} timed out after {}ms", timeout.map_or(0, |d| d.as_millis())))),));
+    };
+    let value = match res {
       Ok(v) => v,
       Err(err) => return Ok((Err(map_secrets_err(err)),)),
     };
@@ -74,19 +97,19 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     inst.func_wrap_async("get-opaque", |store, (key, field): (WasmStr, Option<WasmStr>)| fetch_secret(store, "wasmcloud:secrets/store@0.1.0-draft.get-opaque", key, field))?;
   }
   {
-    use secrets_wit::store::SecretValue as WitSecretValue;
     let mut inst = linker.instance("wasmcloud:secrets/reveal@0.1.0-draft")?;
     inst.func_wrap("reveal", |mut store, (secret,): (Resource<WasiSecretHandle>,)| {
       charge_trap!(store, "wasmcloud:secrets/reveal@0.1.0-draft.reveal");
       let (wit_val, reservation) = {
         let state = store.data();
         let handle = state.wasi_table.get(&secret)?;
+        state.caller_context.check_secret_reveal(&handle.key).map_err(wasmtime::Error::msg)?;
         let len = handle.value.byte_len();
         check_payload_len(state, "secret value", len).map_err(wasmtime::Error::msg)?;
         let res = reserve_host_heap(state, len).map_err(wasmtime::Error::msg)?;
         let wit_val = match &handle.value {
-          SecretValue::String(s) => WitSecretValue::String(s.clone()),
-          SecretValue::Binary(b) => WitSecretValue::Binary(b.clone()),
+          SecretValue::String(s) => ZeroizingWitSecretValue::String(s.clone()),
+          SecretValue::Binary(b) => ZeroizingWitSecretValue::Binary(b.clone()),
         };
         if let Some(obs) = state.observer.as_ref() {
           obs.record_secret_reveal(state.plugin_name(), &handle.key);

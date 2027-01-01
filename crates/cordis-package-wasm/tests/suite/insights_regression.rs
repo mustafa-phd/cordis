@@ -2308,3 +2308,140 @@ async fn composed_skip_if_digest_tracks_dependencies_and_keeps_root_expected_bla
   let err = loader_v1.into_component(c1, ComponentOptions::new().with_manifest(wrong_manifest)).err().expect("composed digest must not match root expected_blake3");
   assert!(matches!(err, WasmHostError::DigestMismatch { .. }), "expected DigestMismatch, got: {err:?}");
 }
+
+#[tokio::test]
+async fn composed_dependency_enforces_pinned_manifest_digest_under_strict_policy() {
+  use cordis_integrity::{MlDsa65Keypair, TrustStore, blake3_hash};
+  use cordis_package_wasm::{WasmComponentDependency, WasmPluginLoader, WasmSource, WasmTrustPolicy, sign_wasm_artifact};
+
+  let kp = MlDsa65Keypair::generate().expect("keypair");
+  let trust = TrustStore::new().with_key(kp.public_key().clone());
+  let (leaf_wasm, root_wasm) = build_leaf_and_root_pair(7);
+
+  // Sign root and leaf WITHOUT a manifest_digest in leaf's envelope.
+  let root_env = sign_wasm_artifact(kp.secret_key(), &root_wasm, Some("root".into()), None).expect("sign root");
+  let leaf_env = sign_wasm_artifact(kp.secret_key(), &leaf_wasm, Some("leaf".into()), None).expect("sign leaf");
+  let pinned_digest = blake3_hash(b"expected-leaf-manifest");
+
+  let dep = WasmComponentDependency::new("leaf", leaf_wasm).with_envelope(leaf_env).with_manifest_digest(pinned_digest);
+  let loader = WasmPluginLoader::with_defaults().expect("loader").with_trust_store(trust).with_trust_policy(WasmTrustPolicy::Strict).with_dependency(dep);
+
+  let err = loader
+    .compile(WasmSource::bytes("root", root_wasm), CompileOptions::new().with_envelope(root_env))
+    .await
+    .err()
+    .expect("caller-pinned dep.manifest_digest must fail closed when envelope omits manifest_digest");
+  assert!(err.to_string().contains("manifest"), "expected manifest digest verification failure, got: {err:?}");
+}
+
+#[tokio::test]
+async fn composed_component_preserves_wit_resources_across_dependency_boundary() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, mem_mod_wat};
+  use cordis_package_wasm::{WasmComponentDependency, WasmSource};
+
+  // Dependency component exports `acme:state/counter@0.1.0` with a stateful WIT resource `counter`:
+  // constructor(init: u32), method `inc(delta: u32) -> u32`.
+  let dep_wasm = wat::parse_str(
+    r#"(component
+      (component $iface
+        (core module $impl
+          (memory (export "memory") 1)
+          (global $next (mut i32) (i32.const 1))
+          (func (export "[constructor]counter") (param $init i32) (result i32)
+            (local $id i32)
+            (local.set $id (global.get $next))
+            (global.set $next (i32.add (local.get $id) (i32.const 1)))
+            (i32.store (i32.mul (local.get $id) (i32.const 4)) (local.get $init))
+            (local.get $id)
+          )
+          (func (export "[method]counter.inc") (param $rep i32) (param $delta i32) (result i32)
+            (local $addr i32) (local $val i32)
+            (local.set $addr (i32.mul (local.get $rep) (i32.const 4)))
+            (local.set $val (i32.add (i32.load (local.get $addr)) (local.get $delta)))
+            (i32.store (local.get $addr) (local.get $val))
+            (local.get $val)
+          )
+          (func (export "dtor") (param $rep i32))
+        )
+        (core instance $i (instantiate $impl))
+        (alias core export $i "dtor" (core func $dtor))
+        (type $counter (resource (rep i32) (dtor (core func $dtor))))
+        (core func $new (canon resource.new $counter))
+        (core func $rep (canon resource.rep $counter))
+        (core module $shim
+          (import "i" "[constructor]counter" (func $c (param i32) (result i32)))
+          (import "i" "[method]counter.inc" (func $inc (param i32 i32) (result i32)))
+          (import "r" "new" (func $new (param i32) (result i32)))
+          (import "r" "rep" (func $rep (param i32) (result i32)))
+          (func (export "ctor") (param i32) (result i32) (call $new (call $c (local.get 0))))
+          (func (export "inc") (param i32 i32) (result i32) (call $inc (local.get 0) (local.get 1)))
+        )
+        (core instance $s (instantiate $shim
+          (with "i" (instance $i))
+          (with "r" (instance (export "new" (func $new)) (export "rep" (func $rep))))
+        ))
+        (export $c_exp "counter" (type $counter))
+        (func $f_ctor (param "init" u32) (result (own $c_exp)) (canon lift (core func $s "ctor")))
+        (func $f_inc (param "self" (borrow $c_exp)) (param "delta" u32) (result u32) (canon lift (core func $s "inc")))
+        (export "[constructor]counter" (func $f_ctor))
+        (export "[method]counter.inc" (func $f_inc))
+      )
+      (instance $exp (instantiate $iface))
+      (export "acme:state/counter@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse resource dep component");
+
+  let mem = mem_mod_wat(1, 1024, "");
+  let root_wat = format!(
+    r#"(component
+      (import "acme:state/counter@0.1.0" (instance $ctr
+        (export "counter" (type $counter (sub resource)))
+        (export "[constructor]counter" (func (param "init" u32) (result (own $counter))))
+        (export "[method]counter.inc" (func (param "self" (borrow $counter)) (param "delta" u32) (result u32)))
+      ))
+      (alias export $ctr "counter" (type $ctr_ty))
+      (alias export $ctr "[constructor]counter" (func $ctor))
+      (alias export $ctr "[method]counter.inc" (func $inc))
+      {mem}
+      (core func $c_ctor (canon lower (func $ctor)))
+      (core func $c_inc (canon lower (func $inc)))
+      (core func $c_drop (canon resource.drop $ctr_ty))
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "c" "ctor" (func $ctor (param i32) (result i32)))
+        (import "c" "inc" (func $inc (param i32 i32) (result i32)))
+        (import "c" "drop" (func $drop (param i32)))
+        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "dispose"))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (local $h i32) (local $v i32)
+          (local.set $h (call $ctor (i32.const 10)))
+          (local.set $v (call $inc (local.get $h) (i32.const 5)))
+          (local.set $v (call $inc (local.get $h) (i32.const 27)))
+          (call $drop (local.get $h))
+          (i32.store (i32.const 256) (local.get $v))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 256))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512)
+        )
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "c" (instance (export "ctor" (func $c_ctor)) (export "inc" (func $c_inc)) (export "drop" (func $c_drop))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let root_wasm = wat::parse_str(&root_wat).expect("parse resource root component");
+
+  let loader = permissive_loader(WasmResourceLimits::default()).with_dependency(WasmComponentDependency::new("state-dep", dep_wasm));
+  let compiled = loader.compile(WasmSource::bytes("resource-root", root_wasm), CompileOptions::default()).await.expect("compile composed resource component").expect("compiled");
+  let ctx = Context::new();
+  let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let out = handle.call_service("state", "run", Vec::new()).await.expect("resource call succeeds");
+  assert_eq!(out, 42u32.to_le_bytes().to_vec(), "10 + 5 + 27 must equal 42 across composed resource boundary");
+  fiber.dispose().await.unwrap();
+}

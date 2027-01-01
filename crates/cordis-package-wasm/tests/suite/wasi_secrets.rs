@@ -298,7 +298,8 @@ async fn wasi_secrets_string_binary_opaque_backend_and_config_isolation() {
     .with_variables_store(vars)
     .with_secrets_store(secrets)
     .with_allowed_variables(["app_env", "region"])
-    .with_allowed_secrets(["api_key", "hmac_key", "db_creds", "vault_token", "vault_cert", "missing_key", "io_error_key"]);
+    .with_allowed_secrets(["api_key", "hmac_key", "db_creds", "vault_token", "vault_cert", "missing_key", "io_error_key"])
+    .with_allowed_secret_reveals(["api_key", "hmac_key", "db_creds", "vault_token", "vault_cert"]);
 
   let ctx = Context::new();
   let (fiber, handle) = mount_loaded(&ctx, &loader, "secrets-plugin", build_wasi_secrets_component()).await.expect("mount secrets plugin");
@@ -391,8 +392,8 @@ async fn wasi_secrets_observer_audit_hook_records_plugin_and_key_without_secret_
     log_clone.lock().unwrap().push((plugin.to_owned(), key.to_owned()));
   });
 
-  let manifest = WasmPluginManifest::new("billing-plugin").with_allowed_secrets(["stripe_secret", "signing_seed"]);
-  let loader = default_loader().with_secrets_store(secrets).with_allowed_secrets(["stripe_secret", "signing_seed"]);
+  let manifest = WasmPluginManifest::new("billing-plugin").with_allowed_secrets(["stripe_secret", "signing_seed"]).with_allowed_secret_reveals(["stripe_secret", "signing_seed"]);
+  let loader = default_loader().with_secrets_store(secrets).with_allowed_secrets(["stripe_secret", "signing_seed"]).with_allowed_secret_reveals(["stripe_secret", "signing_seed"]);
   let component = loader.load_bytes("billing-plugin", build_wasi_secrets_component(), ComponentOptions::new().with_manifest(manifest).with_observer(observer.clone())).await.expect("load");
   let ctx = Context::new();
   let fiber = ctx.use_component(component).expect("mount");
@@ -464,7 +465,7 @@ async fn wasi_secrets_resource_tracker_heap_budget_payload_and_host_call_limits(
 
   // 3. max_host_calls enforced on store.get + reveal (1 call budget allows store.get, traps on reveal)
   let call_limits = WasmResourceLimits { max_host_calls: Some(1), ..WasmResourceLimits::default() };
-  let loader_calls = permissive_loader(call_limits).with_secrets_store(secrets).with_allowed_secrets(["token_128"]);
+  let loader_calls = permissive_loader(call_limits).with_secrets_store(secrets).with_allowed_secrets(["token_128"]).with_allowed_secret_reveals(["token_128"]);
   let ctx3 = Context::new();
   let (fiber3, handle3) = mount_loaded(&ctx3, &loader_calls, "secrets-calls", build_wasi_secrets_component()).await.expect("mount");
   // get_only performs 1 host call (store.get) -> succeeds
@@ -478,27 +479,32 @@ async fn wasi_secrets_resource_tracker_heap_budget_payload_and_host_call_limits(
 #[test]
 fn wasi_secrets_inspect_manifest_diff_redaction_and_schema() {
   assert_eq!(infer_capability_for_wit_interface("wasmcloud:secrets/store@0.1.0-draft"), Some("allowed_secrets"));
-  assert_eq!(infer_capability_for_wit_interface("wasmcloud:secrets/reveal@0.1.0-draft"), Some("allowed_secrets"));
+  assert_eq!(infer_capability_for_wit_interface("wasmcloud:secrets/reveal@0.1.0-draft"), Some("allowed_secret_reveals"));
 
   let wasm = build_wasi_secrets_component();
   let report = inspect_wasm_component(None, &wasm, true).expect("inspect secrets component");
   assert_eq!(report.link_check.as_ref().map(|l| l.ok), Some(true), "secrets component must link cleanly: {:?}", report.link_check);
   let sec_cap = report.inferred_capabilities.iter().find(|c| c.capability == "allowed_secrets").expect("allowed_secrets must be inferred");
   assert!(sec_cap.imports.iter().any(|i| i == "wasmcloud:secrets/store@0.1.0-draft"));
-  assert!(sec_cap.imports.iter().any(|i| i == "wasmcloud:secrets/reveal@0.1.0-draft"));
+  let rev_cap = report.inferred_capabilities.iter().find(|c| c.capability == "allowed_secret_reveals").expect("allowed_secret_reveals must be inferred");
+  assert!(rev_cap.imports.iter().any(|i| i == "wasmcloud:secrets/reveal@0.1.0-draft"));
 
   let missing_manifest = WasmPluginManifest::new("p").with_allowed_variables(["app_env"]);
   let diff_missing = diff_manifest_capabilities(&report.inferred_capabilities, &missing_manifest);
   assert!(diff_missing.missing_capabilities.contains(&"allowed_secrets"));
+  assert!(diff_missing.missing_capabilities.contains(&"allowed_secret_reveals"));
 
-  let granted_manifest = missing_manifest.with_allowed_secrets(["api_key"]);
+  let granted_manifest = missing_manifest.with_allowed_secrets(["api_key"]).with_allowed_secret_reveals(["api_key"]);
   let diff_ok = diff_manifest_capabilities(&report.inferred_capabilities, &granted_manifest);
   assert!(!diff_ok.missing_capabilities.contains(&"allowed_secrets"));
+  assert!(!diff_ok.missing_capabilities.contains(&"allowed_secret_reveals"));
   assert!(!diff_ok.unused_capabilities.contains(&"allowed_secrets"));
+  assert!(!diff_ok.unused_capabilities.contains(&"allowed_secret_reveals"));
 
-  // Unused allowed_secrets flagged when component does not import wasmcloud:secrets/*
+  // Unused allowed_secrets & allowed_secret_reveals flagged when component does not import wasmcloud:secrets/*
   let unused_diff = diff_manifest_capabilities(&[], &granted_manifest);
   assert!(unused_diff.unused_capabilities.contains(&"allowed_secrets"));
+  assert!(unused_diff.unused_capabilities.contains(&"allowed_secret_reveals"));
 
   // SecretValue Debug never leaks secret bytes
   let s_dbg = format!("{:?}", SecretValue::string("super-secret-value"));
@@ -508,10 +514,91 @@ fn wasi_secrets_inspect_manifest_diff_redaction_and_schema() {
 
   // Manifest validation, canonical digest sensitivity, and declarative schema
   assert!(WasmPluginManifest::new("bad").with_allowed_secrets(["  "]).validate().is_err());
+  assert!(WasmPluginManifest::new("bad").with_allowed_secret_reveals(["  "]).validate().is_err());
   let m1 = WasmPluginManifest::new("p").with_allowed_secrets(["k1"]);
   let m2 = WasmPluginManifest::new("p").with_allowed_secrets(["k1", "k2"]);
+  let m3 = WasmPluginManifest::new("p").with_allowed_secrets(["k1"]).with_allowed_secret_reveals(["k1"]);
   assert!(m1.has_policy_overrides());
   assert_ne!(manifest_canonical_digest(&m1), manifest_canonical_digest(&m2));
+  assert_ne!(manifest_canonical_digest(&m1), manifest_canonical_digest(&m3));
   let schema_str = format!("{:?}", decl_wasm_manifest_schema());
   assert!(schema_str.contains("allowed_secrets") && schema_str.contains("allowedSecrets"));
+  assert!(schema_str.contains("allowed_secret_reveals") && schema_str.contains("allowedSecretReveals"));
+}
+
+#[tokio::test]
+async fn wasi_secrets_reveal_capability_gating_and_wasmcloud_namespace_reservation() {
+  use cordis_package_wasm::{CompileOptions, WasmComponentDependency, WasmSource};
+
+  let secrets = SecretsStore::new();
+  secrets.set_string("opaque_only", "never-revealed");
+  secrets.set_string("revealable", "yes-revealed");
+
+  let audit_log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+  let log_clone = Arc::clone(&audit_log);
+  let observer = WasmPluginObserver::new().with_on_secret_reveal(move |plugin, key| {
+    log_clone.lock().unwrap().push((plugin.to_owned(), key.to_owned()));
+  });
+
+  // Grant opaque handle for both keys, but reveal ONLY for `revealable`.
+  let loader = default_loader().with_secrets_store(secrets).with_allowed_secrets(["opaque_only", "revealable"]).with_allowed_secret_reveals(["revealable"]);
+  let comp = loader.load_bytes("reveal-gate", build_wasi_secrets_component(), ComponentOptions::new().with_observer(observer.clone())).await.expect("load");
+  let ctx = Context::new();
+  let fiber = ctx.use_component(comp).expect("mount");
+  fiber.await_active().await.expect("active");
+  let handle = observer.latest_handle().expect("handle");
+
+  // Opaque handle fetch without reveal succeeds for `opaque_only`.
+  assert_eq!(handle.call_service("s", "get_only", b"opaque_only".to_vec()).await.unwrap(), vec![0]);
+  // Calling reveal on `opaque_only` fails closed without firing audit hook or leaking bytes.
+  let err = handle.call_service("s", "get", b"opaque_only".to_vec()).await.expect_err("reveal without allowed_secret_reveals must fail closed");
+  let err_str = err.to_string();
+  assert!(err_str.contains("allowed_secret_reveals"), "expected allowed_secret_reveals hint, got: {err_str}");
+  assert!(!err_str.contains("never-revealed"), "secret bytes must not leak");
+  assert!(audit_log.lock().unwrap().is_empty(), "denied reveal must not fire audit hook");
+
+  // Calling reveal on `revealable` succeeds and records audit entry.
+  let ok = handle.call_service("s", "get", b"revealable".to_vec()).await.unwrap();
+  assert_eq!(&ok[2..], b"yes-revealed");
+  assert_eq!(audit_log.lock().unwrap().as_slice(), &[("reveal-gate".to_owned(), "revealable".to_owned())]);
+  let _ = fiber.dispose().await;
+
+  // Component composition must reject any dependency exporting a reserved `wasmcloud:` interface.
+  let spoof_dep = wat::parse_str(
+    r#"(component
+      (core module $m (func (export "noop")))
+      (core instance $i (instantiate $m))
+      (func $f (canon lift (core func $i "noop")))
+      (instance $exp (export "noop" (func $f)))
+      (export "wasmcloud:secrets/store@0.1.0-draft" (instance $exp))
+    )"#,
+  )
+  .expect("parse spoof dep");
+  let loader_comp = permissive_loader(WasmResourceLimits::default()).with_dependency(WasmComponentDependency::new("spoof", spoof_dep));
+  let comp_err = loader_comp.compile(WasmSource::bytes("root", build_wasi_secrets_component()), CompileOptions::default()).await.err().expect("wasmcloud: export must be rejected during composition");
+  assert!(comp_err.to_string().contains("reserved") && comp_err.to_string().contains("wasmcloud:"), "unexpected composition error: {comp_err}");
+}
+
+struct HangingSecretsBackend;
+impl SecretsBackend for HangingSecretsBackend {
+  fn get<'a>(&'a self, _caller: &'a WasmRpcCallerContext, _key: &'a str, _field: Option<&'a str>) -> SecretsFuture<'a, SecretValue> {
+    Box::pin(std::future::pending())
+  }
+}
+
+#[tokio::test]
+async fn wasi_secrets_async_backend_enforces_max_call_duration_timeout() {
+  use std::time::Duration;
+
+  tokio::time::pause();
+  let secrets = SecretsStore::from_backend(Arc::new(HangingSecretsBackend));
+  let limits = WasmResourceLimits { max_call_duration: Some(Duration::from_millis(50)), ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits).with_secrets_store(secrets).with_allowed_secrets(["slow_key"]).with_allowed_secret_reveals(["slow_key"]);
+  let ctx = Context::new();
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "secrets-timeout", build_wasi_secrets_component()).await.expect("mount");
+
+  let res = handle.call_service("s", "get", b"slow_key".to_vec()).await.expect("hostcall returns structured timeout error");
+  assert_eq!(&res[..2], &[1, 1], "expected Err(SecretsError::Io) on backend timeout");
+  assert!(String::from_utf8_lossy(&res[2..]).contains("timed out"), "expected timeout message, got: {:?}", String::from_utf8_lossy(&res[2..]));
+  let _ = fiber.dispose().await;
 }

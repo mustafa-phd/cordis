@@ -77,6 +77,7 @@ pub mod kv;
 pub mod logging;
 pub mod messaging;
 mod otel;
+pub mod secrets;
 pub mod sql;
 
 pub use otel::{logs, metrics, tracing};

@@ -1933,3 +1933,45 @@ fn messaging_topic_matcher_enforces_pattern_cap_on_clamp_to_and_merge() {
   let merged = set_a.merge(&set_b);
   assert!(merged.allowed_messaging_topics().is_empty(), "overflowing merge must fail closed to empty");
 }
+
+struct HangingMessagingBackend {
+  hang_connect: bool,
+  hang_publish: bool,
+}
+
+impl MessagingBackend for HangingMessagingBackend {
+  fn connect(&self, broker_name: &str) -> BoxFuture<'static, Result<String, MessagingError>> {
+    if self.hang_connect { Box::pin(std::future::pending()) } else { Box::pin(std::future::ready(Ok(format!("conn:{broker_name}")))) }
+  }
+  fn disconnect(&self, _connection_id: &str) -> BoxFuture<'static, Result<(), MessagingError>> {
+    Box::pin(std::future::ready(Ok(())))
+  }
+  fn publish(&self, _connection_id: &str, _topic: String, _message: BrokerMessage) -> BoxFuture<'static, Result<(), MessagingError>> {
+    if self.hang_publish { Box::pin(std::future::pending()) } else { Box::pin(std::future::ready(Ok(()))) }
+  }
+  fn request(&self, _connection_id: &str, _topic: String, _message: BrokerMessage, _options: Option<BrokerRequestOptions>) -> BoxFuture<'static, Result<Vec<BrokerMessage>, MessagingError>> {
+    Box::pin(std::future::pending())
+  }
+}
+
+#[tokio::test]
+async fn wasi_messaging_async_hostcalls_enforce_max_call_duration_timeout() {
+  tokio::time::pause();
+  let limits = WasmResourceLimits { max_call_duration: Some(Duration::from_millis(50)), ..WasmResourceLimits::default() };
+
+  // 1. Hanging connect times out cleanly.
+  let broker_conn = MessagingBroker::new(HangingMessagingBackend { hang_connect: true, hang_publish: false });
+  let loader_conn = permissive_loader(limits.clone()).with_messaging_broker(broker_conn).with_allowed_messaging_topics(["events"]).expect("allow");
+  let (_c1, f1, h1) = load_messaging_handle(&loader_conn, "hang-connect", build_wasi_messaging_client_component()).await.expect("load");
+  let err_conn = h1.call_service_bytes("svc", "publish", &enc_topic_payload("events", b"x")).await.expect_err("hanging connect must time out");
+  assert!(err_conn.to_string().contains("timeout"), "expected timeout error on connect, got: {err_conn}");
+  let _ = f1.dispose().await;
+
+  // 2. Hanging publish times out cleanly.
+  let broker_pub = MessagingBroker::new(HangingMessagingBackend { hang_connect: false, hang_publish: true });
+  let loader_pub = permissive_loader(limits).with_messaging_broker(broker_pub).with_allowed_messaging_topics(["events"]).expect("allow");
+  let (_c2, f2, h2) = load_messaging_handle(&loader_pub, "hang-publish", build_wasi_messaging_client_component()).await.expect("load");
+  let err_pub = h2.call_service_bytes("svc", "publish", &enc_topic_payload("events", b"x")).await.expect_err("hanging publish must time out");
+  assert!(err_pub.to_string().contains("timeout"), "expected timeout error on publish, got: {err_pub}");
+  let _ = f2.dispose().await;
+}

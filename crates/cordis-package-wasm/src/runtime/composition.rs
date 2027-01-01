@@ -8,8 +8,14 @@ use cordis_integrity::{Blake3Hash, Blake3Hasher, blake3_hash};
 use std::{collections::HashMap, sync::Arc};
 use wasmtime::{
   Engine,
-  component::{Component as WasmComponent, ComponentExportIndex, InstancePre, Linker, Val, types::ComponentItem},
+  component::{Component as WasmComponent, ComponentExportIndex, InstancePre, Linker, Resource, ResourceAny, ResourceType, Val, types::ComponentItem},
 };
+
+struct ComposedResourceHandle {
+  inner: ResourceAny,
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+  _reservation: super::store::HostHeapReservation,
+}
 
 /// A local or configured WASM component whose exported WIT interfaces can be imported
 /// by another component compiled and instantiated in the same runtime.
@@ -53,7 +59,7 @@ pub(super) fn composition_cache_key(root_digest: Blake3Hash, deps: &[WasmCompone
 }
 
 enum ExportProvider {
-  Instance { dep_idx: usize, funcs: Vec<(String, ComponentExportIndex)> },
+  Instance { dep_idx: usize, resources: Vec<String>, funcs: Vec<(String, ComponentExportIndex)> },
   Func { dep_idx: usize, export_idx: ComponentExportIndex },
 }
 
@@ -69,7 +75,7 @@ fn collect_dependency_providers(engine: &Engine, deps: &[WasmComponentDependency
   let mut providers: HashMap<String, ExportProvider> = HashMap::new();
   for (dep_idx, comp) in compiled.iter().enumerate() {
     for (export_name, item) in comp.component_type().exports(engine) {
-      if export_name.starts_with("wasi:") || export_name.starts_with("cordis:") {
+      if export_name.starts_with("wasi:") || export_name.starts_with("cordis:") || export_name.starts_with("wasmcloud:") {
         return Err(wasmtime::Error::msg(format!("component dependency `{}` cannot export reserved host interface `{export_name}`", deps[dep_idx].name)));
       }
       let provider = match item.ty {
@@ -77,18 +83,22 @@ fn collect_dependency_providers(engine: &Engine, deps: &[WasmComponentDependency
           let Some(iface_idx) = comp.get_export_index(None, export_name) else {
             continue;
           };
-          let mut funcs = Vec::new();
-          for (fn_name, fn_item) in inst_ty.exports(engine) {
-            if matches!(fn_item.ty, ComponentItem::ComponentFunc(_))
-              && let Some(fn_idx) = comp.get_export_index(Some(&iface_idx), fn_name)
-            {
-              funcs.push((fn_name.to_owned(), fn_idx));
+          let (mut resources, mut funcs) = (Vec::new(), Vec::new());
+          for (item_name, sub_item) in inst_ty.exports(engine) {
+            match sub_item.ty {
+              ComponentItem::ComponentFunc(_) => {
+                if let Some(fn_idx) = comp.get_export_index(Some(&iface_idx), item_name) {
+                  funcs.push((item_name.to_owned(), fn_idx));
+                }
+              }
+              ComponentItem::Resource(_) => resources.push(item_name.to_owned()),
+              _ => {}
             }
           }
-          if funcs.is_empty() {
+          if funcs.is_empty() && resources.is_empty() {
             continue;
           }
-          ExportProvider::Instance { dep_idx, funcs }
+          ExportProvider::Instance { dep_idx, resources, funcs }
         }
         ComponentItem::ComponentFunc(_) => {
           let Some(export_idx) = comp.get_export_index(None, export_name) else {
@@ -176,6 +186,68 @@ fn estimate_vals_bytes(vals: &[Val]) -> usize {
   vals.iter().map(|v| estimate_val_bytes(v, 0)).fold(0usize, usize::saturating_add)
 }
 
+fn val_has_resource(val: &Val, depth: usize) -> bool {
+  if depth >= MAX_VAL_ESTIMATE_DEPTH {
+    return false;
+  }
+  match val {
+    Val::Resource(_) => true,
+    Val::List(items) | Val::Tuple(items) => items.iter().any(|v| val_has_resource(v, depth + 1)),
+    Val::Record(fields) => fields.iter().any(|(_, v)| val_has_resource(v, depth + 1)),
+    Val::Variant(_, Some(v)) | Val::Option(Some(v)) | Val::Result(Ok(Some(v)) | Err(Some(v))) => val_has_resource(v, depth + 1),
+    _ => false,
+  }
+}
+
+fn map_val_resources(val: &mut Val, depth: usize, f: &mut impl FnMut(ResourceAny) -> wasmtime::Result<ResourceAny>) -> wasmtime::Result<()> {
+  if depth >= MAX_VAL_ESTIMATE_DEPTH {
+    return Ok(());
+  }
+  match val {
+    Val::Resource(res) => *res = f(*res)?,
+    Val::List(items) | Val::Tuple(items) => {
+      for v in items {
+        map_val_resources(v, depth + 1, f)?;
+      }
+    }
+    Val::Record(fields) => {
+      for (_, v) in fields {
+        map_val_resources(v, depth + 1, f)?;
+      }
+    }
+    Val::Variant(_, Some(v)) | Val::Option(Some(v)) | Val::Result(Ok(Some(v)) | Err(Some(v))) => map_val_resources(v, depth + 1, f)?,
+    _ => {}
+  }
+  Ok(())
+}
+
+fn unwrap_composed_resource(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, res: ResourceAny) -> wasmtime::Result<ResourceAny> {
+  if res.ty() != ResourceType::host::<ComposedResourceHandle>() {
+    return Ok(res);
+  }
+  let owned = res.owned();
+  let host_res = res.try_into_resource::<ComposedResourceHandle>(&mut *store)?;
+  if owned { Ok(store.data_mut().wasi_table.delete(host_res)?.inner) } else { Ok(store.data().wasi_table.get(&host_res)?.inner) }
+}
+
+fn wrap_composed_resource(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, res: ResourceAny) -> wasmtime::Result<ResourceAny> {
+  if res.ty() == ResourceType::host::<ComposedResourceHandle>() {
+    return Ok(res);
+  }
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+  let reservation = store.data().host_heap_budget.try_reserve(64).ok_or_else(|| wasmtime::Error::msg("composed dependency resource host heap budget exceeded"))?;
+  let host_res = store
+    .data_mut()
+    .wasi_table
+    .push(ComposedResourceHandle {
+      inner: res,
+      #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+      _reservation: reservation,
+    })
+    .map_err(|e| wasmtime::Error::msg(format!("WASI resource table limit exceeded: {e}")))?;
+  ResourceAny::try_from_resource(host_res, store)
+}
+
 fn forward_dep_func(
   slot: usize, export_idx: ComponentExportIndex,
 ) -> impl for<'a> Fn(wasmtime::StoreContextMut<'a, WasmStoreState>, wasmtime::component::types::ComponentFunc, &'a [Val], &'a mut [Val]) -> ForwardFut<'a> + Send + Sync + 'static {
@@ -200,10 +272,23 @@ fn forward_dep_func(
     };
     Box::new(async move {
       let func = dep_inst.get_func(&mut store, export_idx).ok_or_else(|| wasmtime::Error::msg("composed dependency export function not found"))?;
-      let call_res = func.call_async(&mut store, params, results).await;
+      let call_res = if params.iter().any(|v| val_has_resource(v, 0)) {
+        let mut translated = params.to_vec();
+        for val in &mut translated {
+          map_val_resources(val, 0, &mut |r| unwrap_composed_resource(&mut store, r))?;
+        }
+        func.call_async(&mut store, &translated, results).await
+      } else {
+        func.call_async(&mut store, params, results).await
+      };
       #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
       drop(params_reservation);
       call_res?;
+      for val in results.iter_mut() {
+        if val_has_resource(val, 0) {
+          map_val_resources(val, 0, &mut |r| wrap_composed_resource(&mut store, r))?;
+        }
+      }
       let results_bytes = estimate_vals_bytes(results);
       if let Err(msg) = store.data().check_payload_size(results_bytes) {
         return Err(wasmtime::Error::msg(format!("composed dependency call results {msg}")));
@@ -230,8 +315,16 @@ fn bind_dependency_imports(
       continue;
     };
     match provider {
-      ExportProvider::Instance { funcs, .. } => {
+      ExportProvider::Instance { resources, funcs, .. } => {
         let mut inst = linker.instance(import_name)?;
+        for res_name in resources {
+          inst.resource_async(res_name, ResourceType::host::<ComposedResourceHandle>(), |mut store, rep| {
+            Box::new(async move {
+              let handle = store.data_mut().wasi_table.delete(Resource::<ComposedResourceHandle>::new_own(rep))?;
+              handle.inner.resource_drop_async(&mut store).await
+            })
+          })?;
+        }
         for (fn_name, export_idx) in funcs {
           inst.func_new_async(fn_name, forward_dep_func(slot, *export_idx))?;
         }

@@ -1047,3 +1047,83 @@ fn from_request_six_tuple_composition_and_http_interop() {
     assert_eq!(back.body(), b"hi");
   }
 }
+
+#[test]
+fn router_nest_merge_prefix_middleware_and_custom_fallback() {
+  let mut v1 = Router::with_state(String::from("app"));
+  v1.middleware(|req, next| next.run(req).header("x-v1", "1"))
+    .get("/", |_req, _params| Response::text("v1-root"))
+    .get("/users/:id", |_req, params| Response::text(format!("u:{}", params.get("id").unwrap_or(""))))
+    .fallback_with_state(|req, state| Response::not_found(format!("v1-404:{state}:{}", req.path())));
+
+  let mut admin = Router::with_state(String::from("app"));
+  admin.get("/health", |_req, _params| Response::text("admin-ok"));
+
+  let mut root = Router::with_state(String::from("app"));
+  root
+    .middleware(|req, next| next.run(req).header("x-root", "1"))
+    .middleware_for("/api", |req, next| next.run(req).header("x-api", "1"))
+    .get("/ping", |_req, _params| Response::text("pong"))
+    .nest("/api/v1", v1)
+    .merge(admin)
+    .fallback(|req| Response::not_found(format!("root-404:{}", req.path())));
+
+  // Nested static root + dynamic route + scoped middleware chain.
+  let r_v1_root = root.handle(Request::get("/api/v1"));
+  assert_eq!((r_v1_root.status, r_v1_root.body_text().unwrap()), (200, "v1-root"));
+  assert_eq!(r_v1_root.headers.get("x-root"), Some("1"));
+  assert_eq!(r_v1_root.headers.get("x-api"), Some("1"));
+  assert_eq!(r_v1_root.headers.get("x-v1"), Some("1"));
+
+  let r_user = root.handle(Request::get("/api/v1/users/42"));
+  assert_eq!((r_user.status, r_user.body_text().unwrap()), (200, "u:42"));
+  assert_eq!(r_user.headers.get("x-v1"), Some("1"));
+
+  // Segment-boundary check: `/apiv2` must NOT trigger `/api` middleware.
+  let r_apiv2 = root.handle(Request::get("/apiv2"));
+  assert_eq!((r_apiv2.status, r_apiv2.body_text().unwrap()), (404, "root-404:/apiv2"));
+  assert_eq!(r_apiv2.headers.get("x-root"), Some("1"));
+  assert_eq!(r_apiv2.headers.get("x-api"), None);
+  assert_eq!(r_apiv2.headers.get("x-v1"), None);
+
+  // Merged root route works without `/api` middleware.
+  let r_admin = root.handle(Request::get("/health"));
+  assert_eq!((r_admin.status, r_admin.body_text().unwrap()), (200, "admin-ok"));
+  assert_eq!(r_admin.headers.get("x-api"), None);
+
+  // Sub-router scoped fallback wins for `/api/v1/*` 404s, runs inside middlewares, and strips body on HEAD.
+  let r_v1_404 = root.handle(Request::get("/api/v1/unknown"));
+  assert_eq!((r_v1_404.status, r_v1_404.body_text().unwrap()), (404, "v1-404:app:/api/v1/unknown"));
+  assert_eq!(r_v1_404.headers.get("x-v1"), Some("1"));
+
+  let r_v1_head_404 = root.handle(Request::head("/api/v1/unknown"));
+  assert_eq!((r_v1_head_404.status, r_v1_head_404.body_bytes()), (404, b"".as_slice()));
+
+  // 405 Method Not Allowed must NOT invoke custom fallback.
+  let r_405 = root.handle(Request::post("/api/v1/users/42"));
+  assert_eq!(r_405.status, 405);
+  assert_eq!(r_405.headers.get("allow"), Some("GET, HEAD"));
+
+  // Path rewrite in earlier middleware affects downstream `middleware_for`.
+  let mut rw = Router::new();
+  rw.middleware(|mut req, next| {
+    if req.path() == "/legacy" {
+      req.path_with_query = String::from("/api/new");
+    }
+    next.run(req)
+  })
+  .middleware_for("/api", |req, next| next.run(req).header("x-rewritten-api", "yes"))
+  .get("/api/new", |_req, _params| Response::text("new-ok"));
+  let r_rw = rw.handle(Request::get("/legacy"));
+  assert_eq!((r_rw.status, r_rw.body_text().unwrap(), r_rw.headers.get("x-rewritten-api")), (200, "new-ok", Some("yes")));
+
+  // Dynamic nest prefix propagates prefix param names to nested static and dynamic routes.
+  let mut tenant_sub = Router::new();
+  tenant_sub
+    .get("/info", |_req, params| Response::text(format!("t={}", params.get("tid").unwrap_or(""))))
+    .get("/docs/:doc", |_req, params| Response::text(format!("t={},d={}", params.get("tid").unwrap_or(""), params.get("doc").unwrap_or(""))));
+  let mut dyn_root = Router::new();
+  dyn_root.nest("/tenants/:tid", tenant_sub);
+  assert_eq!(dyn_root.handle(Request::get("/tenants/acme/info")).body_text().unwrap(), "t=acme");
+  assert_eq!(dyn_root.handle(Request::get("/tenants/acme/docs/readme")).body_text().unwrap(), "t=acme,d=readme");
+}
