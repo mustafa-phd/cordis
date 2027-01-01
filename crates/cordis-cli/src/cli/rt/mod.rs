@@ -693,8 +693,12 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
     "init" | "new" => {
       let (forced, ignore_existing) = (p.fl("force"), p.fl("ignore-existing"));
       ensure(!(forced && ignore_existing), || syn(c, "cannot use `--force` and `--ignore-existing` together"))?;
+      let (template, lang, from_git, branch, subdir) = (p.sopt("template"), p.sopt("lang"), p.sopt("from-git"), p.sopt("branch"), p.sopt("subdir"));
+      ensure(!(from_git.is_some() && template.is_some()), || syn(c, "cannot use `--from-git` and `--template` together"))?;
+      ensure(!(from_git.is_some() && lang.is_some()), || syn(c, "cannot use `--from-git` and `--lang` together"))?;
+      ensure(!(from_git.is_none() && (branch.is_some() || subdir.is_some())), || syn(c, "`--branch` and `--subdir` require `--from-git <url>`"))?;
       let project = p.pos.first().cloned().or_else(|| (c == "init").then(|| ".".into()));
-      let o = CreateArgs { project, template: p.sopt("template"), lang: p.sopt("lang"), yes: p.fl("yes"), forced, ignore_existing, git: p.fl("git"), dry_run: p.fl("dry-run") };
+      let o = CreateArgs { project, template, lang, from_git, branch, subdir, yes: p.fl("yes"), forced, ignore_existing, git: p.fl("git"), dry_run: p.fl("dry-run") };
       Ok(if c == "init" { CliAction::Init(o) } else { CliAction::New(o) })
     }
     "add" => Ok(CliAction::Add(AddArgs {

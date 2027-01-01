@@ -20,6 +20,12 @@ pub struct CreateArgs {
   pub template: Option<String>,
   #[serde(default)]
   pub lang: Option<String>,
+  #[serde(default)]
+  pub from_git: Option<String>,
+  #[serde(default)]
+  pub branch: Option<String>,
+  #[serde(default)]
+  pub subdir: Option<String>,
   pub yes: bool,
   pub project: Option<String>,
 }
@@ -888,6 +894,9 @@ pub fn write_template_files(root: &Path, proj: &str, tpl: BuiltinTemplate, ign: 
   write_resolved_template_files(root, proj, tpl.files(), ign)
 }
 fn write_resolved_template_files(root: &Path, proj: &str, files: &[TemplateFile], ign: bool) -> Result<(), String> {
+  write_template_entries(root, proj, files.iter().map(|f| (f.path, f.contents.as_bytes(), true)), ign)
+}
+fn write_template_entries<'a>(root: &Path, proj: &str, entries: impl Iterator<Item = (&'a str, &'a [u8], bool)>, ign: bool) -> Result<(), String> {
   use cordis_integrity::fs_confinement::{SafeOpenOptions, create_temp_file, is_eloop, open_leaf_nofollow_in_dir, step_or_create_dir_status};
   use std::sync::atomic::{AtomicU64, Ordering};
   static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -896,9 +905,8 @@ fn write_resolved_template_files(root: &Path, proj: &str, files: &[TemplateFile]
   let res = (|| -> ScaffoldRes {
     let cargo = to_valid_cargo_name(proj);
     let id = cargo.replace('-', "_");
-    for f in files {
-      let rel = validate_template_rel_path(f.path)?;
-      let contents = f.contents;
+    for (path, raw_bytes, render_text) in entries {
+      let rel = validate_template_rel_path(path)?;
       let mut cur_dir = root_dir.try_clone()?;
       let mut cur_rel = PathBuf::new();
       for c in rel.parent().into_iter().flat_map(Path::components) {
@@ -920,10 +928,11 @@ fn write_resolved_template_files(root: &Path, proj: &str, files: &[TemplateFile]
         }
       }
       let leaf = rel.file_name().ok_or("invalid template file path")?;
-      let rendered = contents.replace("{{project_name}}", &cargo).replace("{{crate_name}}", &id);
+      let rendered_owned = if render_text { std::str::from_utf8(raw_bytes).ok().map(|s| s.replace("{{project_name}}", &cargo).replace("{{crate_name}}", &id).into_bytes()) } else { None };
+      let out_bytes = rendered_owned.as_deref().unwrap_or(raw_bytes);
       match open_leaf_nofollow_in_dir(&cur_dir, leaf, SafeOpenOptions::write_create_new()) {
         Ok(mut file) => {
-          file.write_all(rendered.as_bytes())?;
+          file.write_all(out_bytes)?;
           log.push((rel, false));
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match open_leaf_nofollow_in_dir(&cur_dir, leaf, SafeOpenOptions::read_only()) {
@@ -931,7 +940,7 @@ fn write_resolved_template_files(root: &Path, proj: &str, files: &[TemplateFile]
           Ok(_) => {
             let pid = std::process::id();
             let (mut tmp, guard) = create_temp_file(&cur_dir, 16, Some(0o644), true, || format!(".cordis-tpl-{pid}-{}", NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed)))?;
-            tmp.write_all(rendered.as_bytes())?;
+            tmp.write_all(out_bytes)?;
             drop(tmp);
             guard.commit(leaf, false)?;
             log.push((rel, false));
@@ -958,6 +967,123 @@ fn write_resolved_template_files(root: &Path, proj: &str, files: &[TemplateFile]
   }
   res.map_err(|e| e.to_string())
 }
+const MAX_GIT_TEMPLATE_FILES: usize = 512;
+const MAX_GIT_TEMPLATE_BYTES: usize = 16 * 1024 * 1024;
+pub fn validate_git_template_url(raw: &str) -> Result<&str, String> {
+  let u = raw.trim();
+  ensure(!u.is_empty(), || "external Git template URL cannot be empty".to_owned())?;
+  ensure(!u.starts_with('-'), || format!("invalid Git template URL `{u}`: cannot start with `-`"))?;
+  ensure(!u.bytes().any(|b| b <= 0x20 || b == 0x7f), || format!("invalid Git template URL `{u}`: contains whitespace or control characters"))?;
+  ensure(!u.contains("::"), || format!("invalid Git template URL `{u}`: remote helper syntax (`::`) is not allowed"))?;
+  if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("ssh://")) {
+    let (host, path) = rest.split_once('/').ok_or_else(|| format!("invalid Git template URL `{u}`: missing repository path"))?;
+    ensure(!host.is_empty() && !path.is_empty(), || format!("invalid Git template URL `{u}`: missing host or path"))?;
+    return Ok(u);
+  }
+  if let Some(rest) = u.strip_prefix("file://") {
+    ensure(rest.starts_with('/'), || format!("invalid Git template URL `{u}`: `file://` URL must use an absolute path"))?;
+    return Ok(u);
+  }
+  if let Some(rest) = u.strip_prefix("http://") {
+    let (authority, path) = rest.split_once('/').ok_or_else(|| format!("invalid Git template URL `{u}`: missing repository path"))?;
+    let host = authority.strip_prefix('[').and_then(|s| s.split_once(']').map(|(h, _)| h)).unwrap_or_else(|| authority.split(':').next().unwrap_or(""));
+    ensure(!path.is_empty() && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"), || {
+      format!("refusing non-loopback plain HTTP Git template URL `{u}` (use `https://` or `ssh://`)")
+    })?;
+    return Ok(u);
+  }
+  if let Some((user_host, path)) = u.split_once(':')
+    && let Some((user, host)) = user_host.split_once('@')
+    && !user.is_empty()
+    && !host.is_empty()
+    && !host.contains('/')
+    && !path.is_empty()
+    && !path.starts_with('-')
+    && user.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+  {
+    return Ok(u);
+  }
+  Err(format!("unsupported Git template URL `{u}` (expected `https://`, `ssh://`, `file://`, loopback `http://`, or `user@host:path`)"))
+}
+pub fn validate_git_ref(raw: &str) -> Result<&str, String> {
+  let r = raw.trim();
+  ensure(!r.is_empty() && r.len() <= 256, || format!("invalid Git ref `{r}`"))?;
+  ensure(
+    !r.starts_with('-')
+      && !r.starts_with('/')
+      && !r.ends_with('/')
+      && !r.starts_with('.')
+      && !r.ends_with('.')
+      && !r.contains("..")
+      && !r.contains("//")
+      && !r.contains("@{")
+      && !r.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\'))
+      && !r.split('/').any(|seg| seg.is_empty() || seg.ends_with(".lock")),
+    || format!("invalid Git ref `{r}`"),
+  )?;
+  Ok(r)
+}
+struct TempCloneDir(PathBuf);
+impl Drop for TempCloneDir {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
+}
+fn fetch_git_template_files(raw_url: &str, branch: Option<&str>, subdir: Option<&str>) -> Result<Vec<(String, Vec<u8>, bool)>, String> {
+  use std::sync::atomic::{AtomicU64, Ordering};
+  static NEXT_CLONE_ID: AtomicU64 = AtomicU64::new(0);
+  let url = validate_git_template_url(raw_url)?;
+  let branch_ref = branch.map(validate_git_ref).transpose()?;
+  let subdir_rel = subdir.map(|s| validate_template_rel_path(s).map_err(|e| e.to_string())).transpose()?;
+  let tmp_dir = std::env::temp_dir().join(format!("cordis-git-tpl-{}-{}", std::process::id(), NEXT_CLONE_ID.fetch_add(1, Ordering::Relaxed)));
+  let _guard = TempCloneDir(tmp_dir.clone());
+  let mut cmd = std::process::Command::new("git");
+  cmd.env("GIT_TERMINAL_PROMPT", "0").args(["-c", "protocol.ext.allow=never", "-c", "core.symlinks=false", "clone", "--depth", "1", "--no-recurse-submodules"]);
+  if let Some(br) = branch_ref {
+    cmd.args(["--single-branch", "--branch", br]);
+  }
+  cmd.arg("--").arg(url).arg(&tmp_dir);
+  let out = cmd.output().map_err(|e| format!("failed to execute `git clone` for `{url}`: {e}"))?;
+  ensure(out.status.success(), || format!("`git clone` failed for `{url}`: {}", String::from_utf8_lossy(&out.stderr).trim()))?;
+  let src_root = match subdir_rel {
+    Some(ref rel) => tmp_dir.join(rel),
+    None => tmp_dir.clone(),
+  };
+  let root_meta = std::fs::symlink_metadata(&src_root).map_err(|e| format!("template directory `{}` not found in repository: {e}", src_root.display()))?;
+  ensure(root_meta.is_dir() && !root_meta.file_type().is_symlink(), || format!("template subdirectory `{}` is not a regular directory", subdir.unwrap_or(".")))?;
+  let mut files: Vec<(String, Vec<u8>, bool)> = Vec::new();
+  let mut total_bytes = 0usize;
+  let mut stack = vec![(src_root, String::new())];
+  while let Some((dir, prefix)) = stack.pop() {
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("read template dir {}: {e}", dir.display()))? {
+      let entry = entry.map_err(|e| format!("read template entry: {e}"))?;
+      let name = entry.file_name();
+      if name == ".git" {
+        continue;
+      }
+      let name_str = name.to_str().ok_or_else(|| format!("non-UTF-8 filename in Git template: {:?}", name))?;
+      let rel = if prefix.is_empty() { name_str.to_owned() } else { format!("{prefix}/{name_str}") };
+      let path = entry.path();
+      let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("stat template entry `{rel}`: {e}"))?;
+      ensure(!meta.file_type().is_symlink(), || format!("refusing symlink `{rel}` in external Git template"))?;
+      if meta.is_dir() {
+        stack.push((path, rel));
+      } else if meta.is_file() {
+        ensure(files.len() < MAX_GIT_TEMPLATE_FILES, || format!("external Git template exceeds maximum file limit ({MAX_GIT_TEMPLATE_FILES})"))?;
+        validate_template_rel_path(&rel).map_err(|e| e.to_string())?;
+        let remaining = MAX_GIT_TEMPLATE_BYTES.saturating_sub(total_bytes);
+        let bytes = cordis_fs::read_bounded_bytes(&path, remaining).map_err(|e| format!("read template file `{rel}`: {e}"))?;
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        let is_utf8 = std::str::from_utf8(&bytes).is_ok();
+        files.push((rel, bytes, is_utf8));
+      }
+    }
+  }
+  ensure(!files.is_empty(), || format!("external Git template `{url}` contains no files"))?;
+  files.sort_by(|a, b| a.0.cmp(&b.0));
+  Ok(files)
+}
 fn scaffold_prompt<R: BufRead>(msg: &str, eof: &str, r: &mut R) -> ScaffoldRes<String> {
   (print!("{msg}"), _ = std::io::stdout().flush());
   let mut s = String::new();
@@ -977,15 +1103,28 @@ fn scaffold_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &CreateArgs, cwd: &Pat
   };
   ensure(!(name.is_empty() || name.bytes().any(|b| b == 0)), || "invalid project name")?;
   let root = cordis_fs::normalize_lexical_path(&if name == "." { cwd.to_path_buf() } else { cwd.join(&name) });
-  let (proj, tpl) = (root.file_name().and_then(|s| s.to_str()).unwrap_or(&name), pick_tpl(a, o, r)?);
-  let lang = match a.lang.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-    Some(raw) => PluginLang::from_name(raw).ok_or_else(|| format_unknown_lang_error(raw))?,
-    None => PluginLang::Rust,
+  let proj = root.file_name().and_then(|s| s.to_str()).unwrap_or(&name);
+  enum ResolvedSource {
+    Builtin(BuiltinTemplate, PluginLang, &'static [TemplateFile]),
+    Git(String, Vec<(String, Vec<u8>, bool)>),
+  }
+  let source = if let Some(git_url) = a.from_git.as_deref() {
+    ensure(a.template.is_none(), || "cannot use `--from-git` and `--template` together")?;
+    ensure(a.lang.is_none(), || "cannot use `--from-git` and `--lang` together")?;
+    let files = fetch_git_template_files(git_url, a.branch.as_deref(), a.subdir.as_deref())?;
+    ResolvedSource::Git(git_url.trim().to_owned(), files)
+  } else {
+    ensure(a.branch.is_none() && a.subdir.is_none(), || "`--branch` and `--subdir` require `--from-git <url>`")?;
+    let tpl = pick_tpl(a, o, r)?;
+    let lang = match a.lang.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+      Some(raw) => PluginLang::from_name(raw).ok_or_else(|| format_unknown_lang_error(raw))?,
+      None => PluginLang::Rust,
+    };
+    ensure(lang == PluginLang::Rust || tpl != RustApp, || {
+      format!("--lang \"{}\" is not supported with `--template rust-app`; use wasm-plugin, wasi-http, wasi-cloud, or wasi-messaging-handler", lang.name())
+    })?;
+    ResolvedSource::Builtin(tpl, lang, lang.template_files(tpl))
   };
-  ensure(lang == PluginLang::Rust || tpl != RustApp, || {
-    format!("--lang \"{}\" is not supported with `--template rust-app`; use wasm-plugin, wasi-http, wasi-cloud, or wasi-messaging-handler", lang.name())
-  })?;
-  let tpl_files = lang.template_files(tpl);
   let st = probe_target_state(&root)?;
   let ign = match st {
     File if a.ignore_existing => return Err("not a directory; --ignore-existing".into()),
@@ -1019,14 +1158,32 @@ fn scaffold_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &CreateArgs, cwd: &Pat
       NonEmptyDir if a.ignore_existing => "scaffold ignoring existing files",
       _ => "scaffold",
     };
-    println!("  Dry run (no files will be modified)\n  Target action: {act} \"{proj}\"\n  Template: {} (built-in offline)\n  Planned files:", tpl.name());
     let (pre, sep) = if name == "." { ("", "") } else { (proj, "/") };
-    tpl_files.iter().try_for_each(|f| validate_template_rel_path(f.path).map(|_| println!("    - {pre}{sep}{}", f.path)))?;
+    match &source {
+      ResolvedSource::Builtin(tpl, _, tpl_files) => {
+        println!("  Dry run (no files will be modified)\n  Target action: {act} \"{proj}\"\n  Template: {} (built-in offline)\n  Planned files:", tpl.name());
+        tpl_files.iter().try_for_each(|f| validate_template_rel_path(f.path).map(|_| println!("    - {pre}{sep}{}", f.path)))?;
+      }
+      ResolvedSource::Git(url, files) => {
+        println!("  Dry run (no files will be modified)\n  Target action: {act} \"{proj}\"\n  Template: {url} (git)\n  Planned files:");
+        files.iter().try_for_each(|(p, _, _)| validate_template_rel_path(p).map(|_| println!("    - {pre}{sep}{p}")))?;
+      }
+    }
     a.git.then(|| println!("  Planned git: {}", if git_ok { "git init" } else { "unavailable\n" }));
     return ensure(git_ok, || NO_GIT.into());
   }
   ensure(git_ok, || NO_GIT)?;
-  _ = (prepare_dir(&root, cwd, proj, &st, ign)?, say(&format!("  Scaffolding {} project in {proj} ...", tpl.name())), write_resolved_template_files(&root, proj, tpl_files, ign)?);
+  prepare_dir(&root, cwd, proj, &st, ign)?;
+  match &source {
+    ResolvedSource::Builtin(tpl, _, tpl_files) => {
+      say(&format!("  Scaffolding {} project in {proj} ...", tpl.name()));
+      write_resolved_template_files(&root, proj, tpl_files, ign)?;
+    }
+    ResolvedSource::Git(url, files) => {
+      say(&format!("  Scaffolding project in {proj} from {url} ..."));
+      write_template_entries(&root, proj, files.iter().map(|(p, b, r)| (p.as_str(), b.as_slice(), *r)), ign)?;
+    }
+  }
   let done_label = if c_out { "\x1b[32mDone.\x1b[0m" } else { "Done." };
   say(&format!("  {done_label}\n"));
   if a.git {
@@ -1038,12 +1195,13 @@ fn scaffold_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &CreateArgs, cwd: &Pat
   let false = quiet else { return Ok(()) };
   let cd = root.strip_prefix(cwd).ok().filter(|p| !p.as_os_str().is_empty()).map_or(String::new(), |p| format!("  cd {}\n", p.display()));
   let (id, sk, pk) = (to_valid_cargo_name(proj).replace('-', "_"), DEFAULT_SECRET_KEY_PATH, DEFAULT_PUBLIC_KEY_PATH);
-  match tpl {
-    RustApp => print!("  You can build and run it with:\n\n{cd}  cargo check\n  cargo test\n  cargo run\n  cordis check\n  cordis doctor\n  cordis run\n\n"),
-    _ if lang != PluginLang::Rust => {
+  match source {
+    ResolvedSource::Git(_, _) => print!("  Next steps:\n\n{cd}  cordis check\n  cordis doctor\n  cordis run\n\n"),
+    ResolvedSource::Builtin(RustApp, _, _) => print!("  You can build and run it with:\n\n{cd}  cargo check\n  cargo test\n  cargo run\n  cordis check\n  cordis doctor\n  cordis run\n\n"),
+    ResolvedSource::Builtin(_, lang, _) if lang != PluginLang::Rust => {
       print!("  Next steps:\n\n{cd}  cordis check\n  cordis dev\n  cordis doctor\n  cordis keygen\n  cordis build --sign-key {sk}\n  cordis run --trust-key {pk}\n\n")
     }
-    _ => {
+    ResolvedSource::Builtin(tpl, _, _) => {
       let (w, extra) = match tpl {
         WasmPlugin => ("", format!("  cordis run --wasm ./target/wasm32-wasip2/release/{id}.wasm --trust-key {pk}\n")),
         _ => (tpl.name(), String::new()),

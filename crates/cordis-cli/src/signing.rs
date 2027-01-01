@@ -15,9 +15,9 @@ use cordis_integrity::{
   witness::{AddCheckpointRequest, AddCheckpointResponse, MemoryWitnessStore, PosixWitnessStore, TlogWitness, WitnessLogConfig, WitnessStateStore},
 };
 use cordis_package_wasm::{
-  AttestationValue, DEFAULT_SLSA_BUILD_TYPE, DEFAULT_SLSA_BUILDER_ID, DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, SlsaProvenancePolicy, WasmHostError, WasmPluginManifest, encode_wasm_envelope,
-  find_forbidden_native_extension, is_wasm_path, manifest_canonical_digest, sign_wasm_artifact_with_window, sign_wasm_slsa_provenance, validate_wasm_component_header, verify_wasm_slsa_provenance,
-  wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
+  AttestationValue, DEFAULT_SLSA_BUILD_TYPE, DEFAULT_SLSA_BUILDER_ID, DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, WasmHostError, WasmPluginManifest, encode_wasm_envelope, find_forbidden_native_extension,
+  is_wasm_path, manifest_canonical_digest, sign_wasm_artifact_with_window, sign_wasm_slsa_provenance, validate_wasm_component_header, verify_wasm_slsa_provenance, wasm_provenance_sidecar_path,
+  wasm_signature_sidecar_path,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -660,8 +660,16 @@ fn load_secret_key_interactive_with_label(source: &SecretKeySource, passphrase: 
 pub(crate) fn load_secret_key_interactive(source: &SecretKeySource, passphrase: Option<&[u8]>, allow_tty_prompt: bool, prompt: &str, env_hint: &str) -> Result<MlDsa65SecretKey, String> {
   load_secret_key_interactive_with_label(source, passphrase, allow_tty_prompt, prompt, env_hint).map(|(sk, _)| sk)
 }
+fn ensure_no_stdin_conflict(source: &SecretKeySource, password_stdin: bool) -> Result<(), String> {
+  ensure(!(matches!(source, SecretKeySource::Stdin) && password_stdin), || "cannot read both secret key (`--key -`) and passphrase (`--password-stdin`) from stdin".to_owned())
+}
+fn encode_encrypted_secret_key(sk: &MlDsa65SecretKey, passphrase: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+  let raw_sk = Zeroizing::new(sk.try_to_bytes().map_err(|e| format!("encode secret key: {e}"))?.to_vec());
+  let env = encrypt_secret_key_envelope(&raw_sk, passphrase)?;
+  Ok(Zeroizing::new(encode_postcard(&env).map_err(|e| format!("encode encrypted secret key: {e}"))?))
+}
 fn load_secret_key_with_password_stdin_with_label(source: &SecretKeySource, password_stdin: bool) -> Result<(MlDsa65SecretKey, String), String> {
-  ensure(!(matches!(source, SecretKeySource::Stdin) && password_stdin), || "cannot read both secret key (`--key -`) and passphrase (`--password-stdin`) from stdin".to_owned())?;
+  ensure_no_stdin_conflict(source, password_stdin)?;
   let pw = resolve_passphrase(password_stdin, None)?;
   load_secret_key_interactive_with_label(source, pw.as_deref().map(Vec::as_slice), !password_stdin, "Enter key passphrase: ", DEFAULT_KEY_PASSWORD_ENV)
 }
@@ -1003,11 +1011,10 @@ pub fn run_keygen_with_passphrase(o: &KeygenOptions, passphrase: Option<&[u8]>) 
     return Err(format!("`--encrypt` requires a passphrase via {DEFAULT_KEY_PASSWORD_ENV} or `--password-stdin`"));
   }
   let kp = MlDsa65Keypair::generate().map_err(|e| format!("keygen failed: {e}"))?;
-  let raw_sk = Zeroizing::new(kp.secret_key().try_to_bytes().map_err(|e| format!("encode secret key: {e}"))?.to_vec());
   let sk_b = if let Some(pw) = passphrase.filter(|_| encrypt) {
-    let env = encrypt_secret_key_envelope(&raw_sk, pw)?;
-    Zeroizing::new(encode_postcard(&env).map_err(|e| format!("encode encrypted secret key: {e}"))?)
+    encode_encrypted_secret_key(kp.secret_key(), pw)?
   } else {
+    let raw_sk = Zeroizing::new(kp.secret_key().try_to_bytes().map_err(|e| format!("encode secret key: {e}"))?.to_vec());
     let env = SecretKeyFileEnvelope { version: SECRET_KEY_FILE_VERSION, secret_key_bytes: raw_sk };
     Zeroizing::new(encode_postcard(&env).map_err(|e| format!("encode secret key: {e}"))?)
   };
@@ -1109,33 +1116,21 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
   let expected_name = resolve_wasm_plugin_name_with_manifest(&wp, o.plugin_name.as_deref(), manifest.as_ref(), None);
   let mode = if o.manifest_path.is_some() { crate::wasm_host::ManifestCheckMode::Explicit } else { crate::wasm_host::ManifestCheckMode::Strict };
   crate::wasm_host::verify_wasm_bundle_envelope(&store, &wp, &bytes, &env, manifest.as_ref(), expected_name.as_deref(), mode).map_err(|e| format!("verify failed: {e}"))?;
-  let (provenance_path, provenance_builder_id, provenance_build_type) =
-    if o.provenance_path.is_some() || o.builder_id.is_some() || o.build_type.is_some() || o.provenance_max_age_secs.is_some() || o.provenance_min_finished_on_unix_secs.is_some() {
+  let (provenance_path, provenance_builder_id, provenance_build_type) = {
+    let builders: Vec<String> = o.builder_id.iter().cloned().collect();
+    let build_types: Vec<String> = o.build_type.iter().cloned().collect();
+    if let Some(policy) = crate::runtime::build_slsa_provenance_policy(o.provenance_path.is_some(), &builders, &build_types, o.provenance_max_age_secs, o.provenance_min_finished_on_unix_secs)? {
       let pp = o.provenance_path.as_deref().map_or_else(|| wasm_provenance_sidecar_path(&wp), PathBuf::from);
       let prov_bytes = read_bounded_bytes(&pp, MAX_DSSE_ENVELOPE_BYTES).map_err(|e| format!("read provenance {}: {e}", pp.display()))?;
       let prov_json = std::str::from_utf8(&prov_bytes).map_err(|e| format!("invalid provenance UTF-8: {e}"))?;
       let prov_env = DsseEnvelope::from_json(prov_json).map_err(|e| format!("invalid provenance envelope: {e}"))?;
-      let mut policy = SlsaProvenancePolicy::new();
-      policy = match o.builder_id.as_deref() {
-        Some(bid) => policy.allow_builder(bid),
-        None => policy.allow_any_builder(),
-      };
-      policy = match o.build_type.as_deref() {
-        Some(bt) => policy.allow_build_type(bt),
-        None => policy.allow_any_build_type(),
-      };
-      if let Some(max_age) = o.provenance_max_age_secs {
-        policy = policy.with_max_age_secs(max_age);
-      }
-      if let Some(min_ts) = o.provenance_min_finished_on_unix_secs {
-        policy = policy.require_min_finished_on(min_ts);
-      }
       let subject_name = expected_name.as_deref();
       let (_, stmt) = verify_wasm_slsa_provenance(&store, &bytes, &prov_env, subject_name, &policy).map_err(|e| format!("verify provenance failed: {e}"))?;
       (Some(pp), Some(stmt.predicate.run_details.builder.id), Some(stmt.predicate.build_definition.build_type))
     } else {
       (None, None, None)
-    };
+    }
+  };
   Ok(VerifyWasmOutput {
     wasm_path: wp,
     signature_path: sp,
@@ -1161,7 +1156,7 @@ pub fn run_key_inspect_with_passphrase(o: &KeyInspectOptions, passphrase: Option
 }
 pub fn run_key_inspect(o: &KeyInspectOptions) -> Result<KeyInspectOutput, String> {
   let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
-  ensure(!(matches!(src, SecretKeySource::Stdin) && o.password_stdin), || "cannot read both secret key (`--key -`) and passphrase (`--password-stdin`) from stdin".to_owned())?;
+  ensure_no_stdin_conflict(&src, o.password_stdin)?;
   let pw = resolve_passphrase(o.password_stdin, None)?;
   let (bytes, label, try_b64) = read_secret_key_source_bytes(&src)?;
   inspect_secret_key_bytes(&bytes, &label, pw.as_deref().map(Vec::as_slice), try_b64)
@@ -1207,7 +1202,7 @@ struct PreparedKeyPasswd {
 fn prepare_key_passwd(o: &KeyPasswdOptions) -> Result<PreparedKeyPasswd, String> {
   ensure(!(o.password_stdin && o.new_password_stdin), || "cannot use `--password-stdin` and `--new-password-stdin` together".to_owned())?;
   let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
-  ensure(!(matches!(src, SecretKeySource::Stdin) && (o.password_stdin || o.new_password_stdin)), || "cannot read both secret key (`--key -`) and passphrase from stdin".to_owned())?;
+  ensure_no_stdin_conflict(&src, o.password_stdin || o.new_password_stdin)?;
   let target = resolve_key_passwd_target(o, &src)?;
   let (bytes, label, try_b64) = read_secret_key_source_bytes(&src)?;
   Ok(PreparedKeyPasswd { src, target, bytes, label, try_b64 })
@@ -1216,9 +1211,7 @@ fn rewrite_secret_key_v2(prep: PreparedKeyPasswd, current_passphrase: Option<&[u
   ensure(!new_passphrase.is_empty(), || "secret key passphrase cannot be empty".to_owned())?;
   let (sk, meta) = with_base64_fallback(&prep.bytes, prep.try_b64, |b| decode_secret_key_bytes_with_meta(b, &prep.label, current_passphrase, true))?;
   let sk = sk.ok_or_else(|| "internal error: missing decoded secret key".to_owned())?;
-  let raw_sk = Zeroizing::new(sk.try_to_bytes().map_err(|e| format!("encode secret key: {e}"))?.to_vec());
-  let env = encrypt_secret_key_envelope(&raw_sk, new_passphrase)?;
-  let encoded = Zeroizing::new(encode_postcard(&env).map_err(|e| format!("encode encrypted secret key: {e}"))?);
+  let encoded = encode_encrypted_secret_key(&sk, new_passphrase)?;
   let (out_path, in_place) = prep.target;
   cordis_fs::write_file_atomic_nofollow(&out_path, &encoded, 0o600, "secret key", force || in_place)?;
   Ok(KeyPasswdOutput { source: prep.label, out_path, in_place, key_id: sk.key_id(), previous_version: meta.version, version: SECRET_KEY_FILE_VERSION_V2, encrypted: true })

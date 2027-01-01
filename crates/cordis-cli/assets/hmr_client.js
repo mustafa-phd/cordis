@@ -70,10 +70,12 @@
   window.__CORDIS_HMR_CLIENT__ = Object.freeze({ on, off, once })
   const OT = 'cordis-error-overlay'
   const ST = 'cordis-hmr-status'
-  const ss =
-    document.currentScript && typeof document.currentScript.src === 'string'
-      ? document.currentScript.src
-      : ''
+  const sc = document.currentScript
+  const ss = sc && typeof sc.src === 'string' ? sc.src : ''
+  const sn =
+    (sc && typeof sc.nonce === 'string' && sc.nonce) ||
+    (sc && typeof sc.getAttribute === 'function' && sc.getAttribute('nonce')) ||
+    ''
   function rr(p) {
     if (!ss || typeof URL === 'undefined') return p
     try {
@@ -93,6 +95,10 @@
     ':host{all:initial;position:fixed;inset:0;z-index:2147483647;display:flex;align-items:flex-start;justify-content:center;padding:40px 20px;box-sizing:border-box;background:rgba(10,12,16,.78);font-family:ui-monospace,monospace;color:#f3f4f6;overflow:auto}.panel{width:100%;max-width:820px;background:#14171f;border:1px solid #303646;border-top:4px solid #ef4444;border-radius:10px;overflow:hidden}.header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;background:#1b1f2a;border-bottom:1px solid #2a3040}.badge{padding:3px 8px;border-radius:4px;background:rgba(239,68,68,.18);border:1px solid rgba(239,68,68,.45);color:#fca5a5;font-size:11px;font-weight:700;text-transform:uppercase}.title{margin:0;font-size:14px;font-weight:700;color:#fff}.dismiss{border:1px solid #3a4256;background:#232836;color:#e5e7eb;border-radius:6px;padding:6px 12px;font:inherit;font-size:12px;cursor:pointer}.body{padding:18px}.message{margin:0;padding:14px;border-radius:6px;background:#0d1017;border:1px solid #262c3a;color:#fecaca;font-size:13px;white-space:pre-wrap;word-break:break-word}'
   function el(t, c, x) {
     const n = document.createElement(t)
+    if (t === 'style' && sn) {
+      n.nonce = sn
+      if (typeof n.setAttribute === 'function') n.setAttribute('nonce', sn)
+    }
     if (c) n.className = c
     if (x !== undefined) n.textContent = x
     return n

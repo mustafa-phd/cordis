@@ -106,16 +106,7 @@ impl NativeRuntime {
     let bridges = register_wasm_rpc_bridges(&ctx, logger, &config.env_allow, &config.variables, Some(Arc::clone(&env_map)), config.allow_loopback_http, !has_http_decl).map_err(StartupError::boot)?;
     let kv_store_path = resolve_kv_store_path(config.kv_store.as_deref(), &base_dir, &cfg_dir);
     if let Some(kv_path) = kv_store_path.clone() {
-      let kv_store = bridges.kv_store.clone();
-      boot_blocking("kv store snapshot load", move || {
-        let max_bytes = cordis_package_wasm::bridges::kv::DEFAULT_MAX_TOTAL_BYTES.saturating_mul(2).max(16 * 1024 * 1024);
-        match cordis_fs::read_bounded_bytes(&kv_path, max_bytes) {
-          Ok(bytes) => kv_store.import_snapshot(&bytes).map_err(|e| StartupError::boot(format!("failed to load kv store snapshot `{}`: {e}", kv_path.display()))),
-          Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-          Err(e) => Err(StartupError::boot(format!("failed to read kv store snapshot `{}`: {e}", kv_path.display()))),
-        }
-      })
-      .await?;
+      load_kv_store_snapshot(&bridges.kv_store, kv_path).await.map_err(StartupError::boot)?;
     }
     let sink_logger = logger.clone();
     let log_sink: cordis_package_wasm::WasmLogSink = Arc::new(move |plugin, level, msg| {
@@ -242,6 +233,21 @@ impl NativeRuntime {
       persist_artifact_async(out_path, "integrity ledger", unified.to_postcard().map_err(|e| format!("encode integrity ledger: {e}")), &self.logger).await;
     }
   }
+}
+pub(crate) async fn load_kv_store_snapshot(kv_store: &cordis_package_wasm::bridges::KvStore, kv_path: PathBuf) -> Result<(), String> {
+  let kv = kv_store.clone();
+  crate::blocking(
+    move || -> Result<(), String> {
+      let max_bytes = cordis_package_wasm::bridges::kv::DEFAULT_MAX_TOTAL_BYTES.saturating_mul(2).max(16 * 1024 * 1024);
+      match cordis_fs::read_bounded_bytes(&kv_path, max_bytes) {
+        Ok(bytes) => kv.import_snapshot(&bytes).map(|_| ()).map_err(|e| format!("failed to load kv store snapshot `{}`: {e}", kv_path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed to read kv store snapshot `{}`: {e}", kv_path.display())),
+      }
+    },
+    |e| format!("kv store snapshot load task failed: {e}"),
+  )
+  .await
 }
 async fn persist_artifact_async(path: PathBuf, label: &'static str, encoded: Result<Vec<u8>, String>, logger: &Logger) {
   let res = match encoded {

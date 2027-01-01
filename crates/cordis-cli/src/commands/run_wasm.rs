@@ -1,20 +1,20 @@
 use crate::cli::RunWasmOptions;
-use crate::runtime::{build_runtime_trust_store, build_slsa_provenance_policy, resolve_host_wasi_preopened_dirs};
-use crate::wasm_host::{ManifestCheckMode, load_confined_sidecar_manifest, load_wasm_manifest_file, verify_wasm_bundle_envelope};
-use cordis_core::{Context, FiberOptions};
+use crate::runtime::{build_runtime_trust_store, build_slsa_provenance_policy, load_kv_store_snapshot, resolve_host_wasi_preopened_dirs};
+use crate::wasm_host::{ManifestCheckMode, load_confined_sidecar_manifest, load_wasm_manifest_file, read_confined_provenance_async, verify_wasm_bundle_envelope};
+use cordis_core::{Context, Fiber, FiberOptions};
 use cordis_fs::resolve_relative_path;
 use cordis_package_wasm::bridges::{KvStore, VariablesStore};
-use cordis_package_wasm::manifest::sidecar_io::{decode_bundle_envelope, decode_optional_sidecar, read_confined_wasm_provenance};
+use cordis_package_wasm::manifest::sidecar_io::{decode_bundle_envelope, decode_optional_sidecar};
 use cordis_package_wasm::{
-  BlobStore, CapabilitySource, CompileOptions, ComponentOptions, DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, TrustStore, VerifiedWasmBundle, WasiCommandInput, WasiCommandOutput,
-  WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmComponentWorld, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmSource,
+  BlobStore, CapabilitySource, CompileOptions, CompiledWasmPlugin, ComponentOptions, TrustStore, VerifiedWasmBundle, WasiCommandInput, WasiCommandOutput, WasmCapabilityCeilingPolicy,
+  WasmCapabilitySet, WasmComponentWorld, WasmPluginConfig, WasmPluginHandle, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmSource,
   WasmTrustPolicy, WasmWasiPolicy, format_capability_denial_with_source, manifest_canonical_digest, read_confined_wasm_bundle_if_signed,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::io::{IsTerminal as _, Read as _};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 struct ResolvedStandaloneWasm {
@@ -22,20 +22,96 @@ struct ResolvedStandaloneWasm {
   wasm_path: PathBuf,
   trust_store: Option<TrustStore>,
   manifest: Option<WasmPluginManifest>,
+  manifest_trusted_for_ceiling: bool,
   verified_bundle: Option<VerifiedWasmBundle>,
   loader_limits: WasmResourceLimits,
   effective_limits: WasmResourceLimits,
+}
+
+struct StandaloneVerifyInput<'a> {
+  wasm_path: &'a Path,
+  wasm_bytes: Vec<u8>,
+  sig_path: Option<&'a Path>,
+  sig_bytes: Option<&'a [u8]>,
+  manifest_path: Option<PathBuf>,
+  manifest: Option<WasmPluginManifest>,
+  mode: ManifestCheckMode,
+  allow_unsigned: bool,
+}
+
+fn verify_standalone_bundle_bytes(store: &TrustStore, input: StandaloneVerifyInput<'_>) -> Result<Option<VerifiedWasmBundle>, String> {
+  let StandaloneVerifyInput { wasm_path, wasm_bytes, sig_path, sig_bytes, manifest_path, manifest, mode, allow_unsigned } = input;
+  let env_res = decode_bundle_envelope(sig_bytes, manifest.as_ref()).map_err(|e| format!("failed to decode wasm signature {}: {e}", sig_path.unwrap_or(wasm_path).display()));
+  match env_res {
+    Ok(Some(envelope)) => {
+      let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(wasm_path, None, manifest.as_ref(), None);
+      match verify_wasm_bundle_envelope(store, wasm_path, &wasm_bytes, &envelope, manifest.as_ref(), expected_name.as_deref(), mode) {
+        Ok(v) => {
+          let manifest_digest = manifest.as_ref().map(manifest_canonical_digest);
+          let signer_key_id = v.signer_key_id.unwrap_or(envelope.key_id);
+          Ok(Some(VerifiedWasmBundle { wasm_path: wasm_path.to_path_buf(), wasm_bytes, digest: v.digest, signer_key_id, envelope, manifest_path, manifest, manifest_digest }))
+        }
+        Err(e) if !allow_unsigned => Err(format!("wasm signature verification failed for {}: {e}", wasm_path.display())),
+        Err(_) => Ok(None),
+      }
+    }
+    Ok(None) => Ok(None),
+    Err(e) if !allow_unsigned => Err(e),
+    Err(_) => Ok(None),
+  }
 }
 
 fn resolve_standalone_wasm(opts: &RunWasmOptions) -> Result<ResolvedStandaloneWasm, String> {
   let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
   let wasm_path = resolve_relative_path(&base_dir, &opts.wasm_path);
   let trust_store = build_runtime_trust_store(&opts.trust_keys, &[], Some(&base_dir), None)?;
-  let (manifest, verified_bundle, promoted_profile) = match opts.wasm_manifest.as_deref() {
+  let (manifest, manifest_trusted_for_ceiling, verified_bundle, promoted_profile) = match opts.wasm_manifest.as_deref() {
     Some(mp) => {
-      let m = load_wasm_manifest_file(&resolve_relative_path(&base_dir, mp))?;
-      let prof = m.profile;
-      (Some(m), None, prof)
+      let manifest_path = resolve_relative_path(&base_dir, mp);
+      let m = load_wasm_manifest_file(&manifest_path)?;
+      let verified = if let Some(ref store) = trust_store {
+        let pre_verify_max = WasmResourceLimits::from_profile(opts.wasm_profile.or(m.profile).unwrap_or_default()).max_wasm_module_bytes;
+        match read_confined_wasm_bundle_if_signed(&wasm_path, None, pre_verify_max, crate::MAX_SIGNATURE_FILE_BYTES, crate::MAX_MANIFEST_FILE_BYTES, false) {
+          Ok(Some(bundle)) => verify_standalone_bundle_bytes(
+            store,
+            StandaloneVerifyInput {
+              wasm_path: &bundle.wasm_path,
+              wasm_bytes: bundle.wasm_bytes,
+              sig_path: bundle.sig_path.as_deref(),
+              sig_bytes: bundle.sig_bytes.as_deref(),
+              manifest_path: Some(manifest_path),
+              manifest: Some(m.clone()),
+              mode: ManifestCheckMode::Explicit,
+              allow_unsigned: opts.allow_unsigned_wasm,
+            },
+          )?,
+          Ok(None) if m.signature.is_some() => match cordis_fs::read_bounded_bytes(&wasm_path, pre_verify_max) {
+            Ok(wasm_bytes) => verify_standalone_bundle_bytes(
+              store,
+              StandaloneVerifyInput {
+                wasm_path: &wasm_path,
+                wasm_bytes,
+                sig_path: None,
+                sig_bytes: None,
+                manifest_path: Some(manifest_path),
+                manifest: Some(m.clone()),
+                mode: ManifestCheckMode::Explicit,
+                allow_unsigned: opts.allow_unsigned_wasm,
+              },
+            )?,
+            Err(e) if !opts.allow_unsigned_wasm => return Err(format!("failed to read `{}`: {e}", wasm_path.display())),
+            Err(_) => None,
+          },
+          Ok(None) => None,
+          Err(e) if !opts.allow_unsigned_wasm => return Err(e.to_string()),
+          Err(_) => None,
+        }
+      } else {
+        None
+      };
+      let trusted = verified.is_some() || (trust_store.is_none() && opts.allow_unsigned_wasm);
+      let prof = trusted.then_some(m.profile).flatten();
+      (Some(m), trusted, verified, prof)
     }
     None => {
       let pre_verify_max = WasmResourceLimits::from_profile(opts.wasm_profile.unwrap_or(WasmResourceProfile::Polyglot)).max_wasm_module_bytes;
@@ -45,37 +121,20 @@ fn resolve_standalone_wasm(opts: &RunWasmOptions) -> Result<ResolvedStandaloneWa
           Ok(Some(bundle)) => {
             let disk_sidecar = decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref())?;
             let sidecar_manifest = disk_sidecar.as_ref().map(|(_, m)| m.clone());
-            let env_res = decode_bundle_envelope(bundle.sig_bytes.as_deref(), sidecar_manifest.as_ref())
-              .map_err(|e| format!("failed to decode wasm signature {}: {e}", bundle.sig_path.as_deref().unwrap_or(&wasm_path).display()));
-            match env_res {
-              Ok(Some(envelope)) => {
-                let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&wasm_path, None, sidecar_manifest.as_ref(), None);
-                match verify_wasm_bundle_envelope(store, &wasm_path, &bundle.wasm_bytes, &envelope, sidecar_manifest.as_ref(), expected_name.as_deref(), ManifestCheckMode::WithFallback) {
-                  Ok(v) => {
-                    let manifest_digest = sidecar_manifest.as_ref().map(manifest_canonical_digest);
-                    let signer_key_id = v.signer_key_id.unwrap_or(envelope.key_id);
-                    verified = Some(VerifiedWasmBundle {
-                      wasm_path: bundle.wasm_path,
-                      wasm_bytes: bundle.wasm_bytes,
-                      digest: v.digest,
-                      signer_key_id,
-                      envelope,
-                      manifest_path: bundle.manifest_path,
-                      manifest: sidecar_manifest.clone(),
-                      manifest_digest,
-                    });
-                    sidecar_manifest
-                  }
-                  Err(e) if !opts.allow_unsigned_wasm => {
-                    return Err(format!("wasm signature verification failed for {}: {e}", wasm_path.display()));
-                  }
-                  Err(_) => sidecar_manifest,
-                }
-              }
-              Ok(None) => sidecar_manifest,
-              Err(e) if !opts.allow_unsigned_wasm => return Err(e),
-              Err(_) => sidecar_manifest,
-            }
+            verified = verify_standalone_bundle_bytes(
+              store,
+              StandaloneVerifyInput {
+                wasm_path: &bundle.wasm_path,
+                wasm_bytes: bundle.wasm_bytes,
+                sig_path: bundle.sig_path.as_deref(),
+                sig_bytes: bundle.sig_bytes.as_deref(),
+                manifest_path: bundle.manifest_path,
+                manifest: sidecar_manifest.clone(),
+                mode: ManifestCheckMode::WithFallback,
+                allow_unsigned: opts.allow_unsigned_wasm,
+              },
+            )?;
+            sidecar_manifest
           }
           Ok(None) => load_confined_sidecar_manifest(&wasm_path, None)?.map(|(_, m)| m),
           Err(e) if !opts.allow_unsigned_wasm => return Err(e.to_string()),
@@ -84,8 +143,9 @@ fn resolve_standalone_wasm(opts: &RunWasmOptions) -> Result<ResolvedStandaloneWa
       } else {
         load_confined_sidecar_manifest(&wasm_path, None)?.map(|(_, m)| m)
       };
+      let trusted = verified.is_some();
       let prof = verified.as_ref().and_then(|b| b.manifest.as_ref()).and_then(|m| m.profile);
-      (disk_manifest, verified, prof)
+      (disk_manifest, trusted, verified, prof)
     }
   };
   let effective_profile = opts.wasm_profile.or(promoted_profile).unwrap_or_default();
@@ -99,7 +159,7 @@ fn resolve_standalone_wasm(opts: &RunWasmOptions) -> Result<ResolvedStandaloneWa
     Some(m) => loader_limits.apply_manifest_profile_and_limits(m.profile, m.limits.as_ref()).map_err(|e| e.to_string())?,
     None => loader_limits.clone(),
   };
-  Ok(ResolvedStandaloneWasm { base_dir, wasm_path, trust_store, manifest, verified_bundle, loader_limits, effective_limits })
+  Ok(ResolvedStandaloneWasm { base_dir, wasm_path, trust_store, manifest, manifest_trusted_for_ceiling, verified_bundle, loader_limits, effective_limits })
 }
 
 fn read_piped_stdin(max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
@@ -185,7 +245,7 @@ where
 async fn run_wasm_command_resolved(
   opts: &RunWasmOptions, resolved: ResolvedStandaloneWasm, stdin_source: StdinSource, host_env: Option<&BTreeMap<String, String>>, http_hooks: HttpServeHooks,
 ) -> Result<WasiCommandOutput, String> {
-  let ResolvedStandaloneWasm { base_dir, wasm_path, trust_store, manifest, verified_bundle, loader_limits, effective_limits } = resolved;
+  let ResolvedStandaloneWasm { base_dir, wasm_path, trust_store, manifest, manifest_trusted_for_ceiling, verified_bundle, loader_limits, effective_limits } = resolved;
   let resolved_preopened_dirs = resolve_host_wasi_preopened_dirs(&opts.preopened_dirs, &base_dir)?;
   let provenance_policy =
     build_slsa_provenance_policy(opts.require_provenance, &opts.provenance_builders, &opts.provenance_build_types, opts.provenance_max_age_secs, opts.provenance_min_finished_on_unix_secs)?;
@@ -220,19 +280,7 @@ async fn run_wasm_command_resolved(
   let kv_store = KvStore::new();
   let kv_store_path = opts.kv_store.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("memory")).map(|raw| resolve_relative_path(&base_dir, raw));
   if let Some(kv_path) = kv_store_path.clone() {
-    let kv_for_load = kv_store.clone();
-    crate::blocking(
-      move || -> Result<(), String> {
-        let max_bytes = cordis_package_wasm::bridges::kv::DEFAULT_MAX_TOTAL_BYTES.saturating_mul(2).max(16 * 1024 * 1024);
-        match cordis_fs::read_bounded_bytes(&kv_path, max_bytes) {
-          Ok(bytes) => kv_for_load.import_snapshot(&bytes).map(|_| ()).map_err(|e| format!("failed to load kv store snapshot `{}`: {e}", kv_path.display())),
-          Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-          Err(e) => Err(format!("failed to read kv store snapshot `{}`: {e}", kv_path.display())),
-        }
-      },
-      |e| format!("kv store snapshot load task failed: {e}"),
-    )
-    .await?;
+    load_kv_store_snapshot(&kv_store, kv_path).await?;
   }
 
   let blob_store_path = opts.blob_store.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("memory")).map(|raw| resolve_relative_path(&base_dir, raw));
@@ -251,6 +299,7 @@ async fn run_wasm_command_resolved(
 
   let mut wasi_policy = WasmWasiPolicy::bounded_logger().with_stdin(true);
   wasi_policy.preopened_dirs = resolved_preopened_dirs;
+  wasi_policy.env = merged_env.clone();
 
   let effective_allowed_env: Vec<String> =
     opts.env_allow.iter().map(String::as_str).chain(opts.env.iter().map(|(k, _)| k.as_str())).map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned).collect();
@@ -262,21 +311,20 @@ async fn run_wasm_command_resolved(
     .with_variables_store(variables_store)
     .with_sql_store(crate::runtime::default_sql_store())
     .with_trust_policy(if opts.allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
-  if let Some(ref m) = manifest {
-    let caps = WasmCapabilitySet::from_manifest(m).map_err(|e| e.to_string())?.with_allowed_env(effective_allowed_env.clone());
-    loader = loader.with_capability_ceiling(WasmCapabilityCeilingPolicy::allowlist(caps));
-  } else {
-    loader = loader.with_allowed_env(effective_allowed_env.clone());
-    if !opts.variables.is_empty() {
-      loader = loader.with_allowed_variables(opts.variables.iter().map(|(k, _)| k.clone()).chain(effective_allowed_env.iter().cloned()));
-    }
-    if opts.kv_store.is_some() {
-      loader = loader.with_allowed_kv_stores(["default"]);
-    }
-    if opts.blob_store.is_some() {
-      loader = loader.with_allowed_blob_containers(["default"]);
-    }
+  let mut caps = if manifest_trusted_for_ceiling && let Some(ref m) = manifest { WasmCapabilitySet::from_manifest(m).map_err(|e| e.to_string())? } else { WasmCapabilitySet::deny_all() };
+  if !effective_allowed_env.is_empty() {
+    caps = caps.with_allowed_env(effective_allowed_env.clone());
   }
+  if !opts.variables.is_empty() {
+    caps = caps.with_allowed_variables(opts.variables.iter().map(|(k, _)| k.clone()).chain(effective_allowed_env.iter().cloned()));
+  }
+  if opts.kv_store.is_some() {
+    caps = caps.with_allowed_kv_stores(["default"]);
+  }
+  if opts.blob_store.is_some() {
+    caps = caps.with_allowed_blob_containers(["default"]);
+  }
+  loader = loader.with_capability_ceiling(WasmCapabilityCeilingPolicy::allowlist(caps));
   #[cfg(any(feature = "http", feature = "server"))]
   {
     loader = loader.with_allow_loopback_http(opts.allow_loopback_http);
@@ -298,22 +346,7 @@ async fn run_wasm_command_resolved(
         compile_opts.envelope = Some(bundle.envelope);
       }
       if loader.provenance_policy().is_some() {
-        let wp = wasm_path.clone();
-        compile_opts.provenance = crate::blocking(
-          move || -> Result<Option<DsseEnvelope>, String> {
-            match read_confined_wasm_provenance(&wp, None, MAX_DSSE_ENVELOPE_BYTES) {
-              Ok(Some((p, prov_bytes))) => {
-                let json = std::str::from_utf8(&prov_bytes).map_err(|e| format!("invalid provenance UTF-8 {}: {e}", p.display()))?;
-                let prov_env = DsseEnvelope::from_json(json).map_err(|e| format!("invalid provenance envelope {}: {e}", p.display()))?;
-                Ok(Some(prov_env))
-              }
-              Ok(None) => Ok(None),
-              Err(e) => Err(e.to_string()),
-            }
-          },
-          |e| format!("provenance read task failed: {e}"),
-        )
-        .await?;
+        compile_opts.provenance = read_confined_provenance_async(wasm_path.clone(), None).await?;
       }
       let source_name = manifest
         .as_ref()
@@ -348,26 +381,14 @@ async fn run_wasm_command_resolved(
         input = input.with_env(merged_env);
       }
 
-      let observer = WasmPluginObserver::new();
-      let mut comp_opts = ComponentOptions::new().with_observer(observer.clone());
-      if let Some(m) = manifest {
-        comp_opts = comp_opts.with_manifest(m);
-      }
-      let component = loader.into_component(compiled, comp_opts).map_err(|e| e.to_string())?;
       let ctx = Context::new();
-      let fiber = ctx.use_component_with(component, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).map_err(|e| e.to_string())?;
-      if let Err(err) = fiber.await_active().await {
-        let _ = fiber.dispose().await;
-        return Err(err.to_string());
-      }
-      let Some(handle) = observer.latest_handle() else {
-        let _ = fiber.dispose().await;
-        return Err(format!("failed to acquire WASI handle for `{}`", opts.wasm_path));
-      };
+      let (fiber, handle) = mount_standalone_wasi_component(&ctx, &loader, compiled, manifest, &opts.wasm_path, "WASI").await?;
       let result = handle.run_wasi_command_with(input).await.map_err(|e| e.to_string());
       let _ = fiber.dispose().await;
-      flush_kv_snapshot(&kv_store, kv_store_path).await;
-      result
+      let flush_res = flush_kv_snapshot(&kv_store, kv_store_path).await;
+      let output = result?;
+      flush_res?;
+      Ok(output)
     }
     WasmComponentWorld::WasiHttpProxy => {
       #[cfg(not(feature = "server"))]
@@ -378,12 +399,6 @@ async fn run_wasm_command_resolved(
       #[cfg(feature = "server")]
       {
         let (bind_host, bind_port) = resolve_standalone_listen_addr(opts)?;
-        let observer = WasmPluginObserver::new();
-        let mut comp_opts = ComponentOptions::new().with_observer(observer.clone());
-        if let Some(m) = manifest {
-          comp_opts = comp_opts.with_manifest(m);
-        }
-        let component = loader.into_component(compiled, comp_opts).map_err(|e| e.to_string())?;
         let ctx = Context::new();
         let server_cfg = cordis_server::ServerConfig { host: bind_host.clone(), port: bind_port, workers: Some(1), ..cordis_server::ServerConfig::default() };
         let server = cordis_server::Server::start(&ctx, server_cfg).await.map_err(|e| format!("failed to start standalone HTTP server: {e}"))?;
@@ -391,16 +406,12 @@ async fn run_wasm_command_resolved(
         let bound_ip = bind_host.parse().unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         let bound_addr = std::net::SocketAddr::new(bound_ip, bound_port);
         let bridge = cordis_package_wasm::bridges::WasmHttpBridge::new(server);
-        let fiber = ctx.use_component_with(component, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).map_err(|e| e.to_string())?;
-        if let Err(err) = fiber.await_active().await {
-          let _ = fiber.dispose().await;
-          let _ = ctx.fiber().dispose().await;
-          return Err(err.to_string());
-        }
-        let Some(handle) = observer.latest_handle() else {
-          let _ = fiber.dispose().await;
-          let _ = ctx.fiber().dispose().await;
-          return Err(format!("failed to acquire WASI HTTP handle for `{}`", opts.wasm_path));
+        let (fiber, handle) = match mount_standalone_wasi_component(&ctx, &loader, compiled, manifest, &opts.wasm_path, "WASI HTTP").await {
+          Ok(pair) => pair,
+          Err(e) => {
+            let _ = ctx.fiber().dispose().await;
+            return Err(e);
+          }
         };
         let max_body = effective_limits.max_payload_bytes;
         if let Err(e) = bridge.mount_wasi_http_route(&ctx, "ALL", "/", handle.clone(), max_body).and_then(|_| bridge.mount_wasi_http_route(&ctx, "ALL", "/*", handle, max_body)) {
@@ -412,15 +423,23 @@ async fn run_wasm_command_resolved(
         if let Some(on_ready) = http_hooks.on_ready {
           on_ready(bound_addr);
         }
-        if let Some(shutdown) = http_hooks.shutdown {
+        let shutdown_res = if let Some(shutdown) = http_hooks.shutdown {
           shutdown.await;
+          Ok(())
         } else {
-          let mut signals = crate::ipc::ShutdownSignals::new().map_err(|e| format!("failed to register shutdown signals: {e}"))?;
-          let _ = signals.recv().await;
-        }
+          match crate::ipc::ShutdownSignals::new() {
+            Ok(mut signals) => {
+              let _ = signals.recv().await;
+              Ok(())
+            }
+            Err(e) => Err(format!("failed to register shutdown signals: {e}")),
+          }
+        };
         let _ = fiber.dispose().await;
         let _ = ctx.fiber().dispose().await;
-        flush_kv_snapshot(&kv_store, kv_store_path).await;
+        let flush_res = flush_kv_snapshot(&kv_store, kv_store_path).await;
+        shutdown_res?;
+        flush_res?;
         Ok(WasiCommandOutput { exit_code: 0, stdout: Vec::new(), stderr: Vec::new() })
       }
     }
@@ -428,10 +447,31 @@ async fn run_wasm_command_resolved(
   }
 }
 
-async fn flush_kv_snapshot(kv_store: &KvStore, kv_store_path: Option<PathBuf>) {
-  if let Some(kv_path) = kv_store_path.filter(|p| !kv_store.is_empty() || p.exists())
-    && let Ok(bytes) = kv_store.export_snapshot()
-  {
-    let _ = crate::blocking(move || crate::signing::write_file_atomic(&kv_path, &bytes, "kv store snapshot"), |e| format!("kv store write task failed: {e}")).await;
+async fn mount_standalone_wasi_component(
+  ctx: &Context, loader: &WasmPluginLoader, compiled: CompiledWasmPlugin, manifest: Option<WasmPluginManifest>, wasm_path: &str, handle_label: &str,
+) -> Result<(Fiber, WasmPluginHandle), String> {
+  let observer = WasmPluginObserver::new();
+  let mut comp_opts = ComponentOptions::new().with_observer(observer.clone());
+  if let Some(m) = manifest {
+    comp_opts = comp_opts.with_manifest(m);
   }
+  let component = loader.into_component(compiled, comp_opts).map_err(|e| e.to_string())?;
+  let fiber = ctx.use_component_with(component, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).map_err(|e| e.to_string())?;
+  if let Err(err) = fiber.await_active().await {
+    let _ = fiber.dispose().await;
+    return Err(err.to_string());
+  }
+  let Some(handle) = observer.latest_handle() else {
+    let _ = fiber.dispose().await;
+    return Err(format!("failed to acquire {handle_label} handle for `{wasm_path}`"));
+  };
+  Ok((fiber, handle))
+}
+
+async fn flush_kv_snapshot(kv_store: &KvStore, kv_store_path: Option<PathBuf>) -> Result<(), String> {
+  if let Some(kv_path) = kv_store_path.filter(|p| !kv_store.is_empty() || p.exists()) {
+    let bytes = kv_store.export_snapshot().map_err(|e| format!("failed to export kv store snapshot `{}`: {e}", kv_path.display()))?;
+    crate::blocking(move || crate::signing::write_file_atomic(&kv_path, &bytes, "kv store snapshot"), |e| format!("kv store write task failed: {e}")).await?;
+  }
+  Ok(())
 }
