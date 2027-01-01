@@ -439,6 +439,58 @@ async fn trailing_slash_redirect_blocks_absolute_and_scheme_relative_open_redire
 }
 
 #[tokio::test]
+async fn trailing_slash_redirect_blocks_backslash_and_control_bytes() {
+  let (ctx, srv) = start_with(|c| {
+    c.trailing_slash = TrailingSlashPolicy::Redirect;
+  })
+  .await;
+  text_route(&srv, &ctx, "GET", "/:seg", "param-one");
+  text_route(&srv, &ctx, "GET", "/:a/:b", "param-two");
+  text_route(&srv, &ctx, "GET", "/files/*rest", "files-wildcard");
+  text_route(&srv, &ctx, "GET", "/*path", "catch-all");
+
+  let unsafe_targets = [
+    "/\\evil.com/", "/\\evil.com/?token=1", "/\\evil.com/path/", "/\\evil.com/path/?token=1", "/\t/evil.com/", "/\n/evil.com/", "/\r/evil.com/", "/\x00/evil.com/", "/\x1f/evil.com/",
+    "/\x7f/evil.com/", "/\t\\evil.com/",
+  ];
+
+  // In-process inject dispatch must never emit a 308 or Location header for backslash or control-byte targets.
+  for target in unsafe_targets {
+    let resp = srv.inject(Request::get(target)).await;
+    assert_ne!(resp.status, 308, "must not 308-redirect injected target {target:?}");
+    assert!(resp.headers.get("location").is_none(), "must not emit Location for injected target {target:?}");
+  }
+
+  // Live TCP dispatch exercises ntex -> dispatch_route_and_fallbacks directly (bypassing inject's has_valid_target).
+  for target in unsafe_targets {
+    let raw_req = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let raw_resp = String::from_utf8_lossy(&send_raw(&srv, raw_req.as_bytes()).await).into_owned();
+    assert!(!raw_resp.starts_with("HTTP/1.1 308"), "must not 308-redirect live TCP target {target:?}, got: {raw_resp}");
+    assert!(!raw_resp.to_ascii_lowercase().contains("\r\nlocation:"), "must not emit Location for live TCP target {target:?}, got: {raw_resp}");
+  }
+
+  // Valid same-origin trailing-slash paths still redirect with query strings intact across param and wildcard routes.
+  for (target, expected_loc) in
+    [("/alpha/?q=1", "/alpha?q=1"), ("/orgs/42/?a=1&b=2", "/orgs/42?a=1&b=2"), ("/files/docs/readme/?v=3", "/files/docs/readme?v=3"), ("/files/a%5Cb/?k=1", "/files/a%5Cb?k=1")]
+  {
+    let resp = srv.inject(Request::get(target)).await;
+    assert_eq!(resp.status, 308, "expected 308 for safe target {target}");
+    assert_eq!(resp.headers.get("location"), Some(expected_loc));
+  }
+
+  // A raw backslash after byte 1 behaves safely (rejected as 400 with no Location by request-target validation and HTTP/1.1 parser).
+  let inj_bs = srv.inject(Request::get("/files/a\\b/?k=1")).await;
+  assert_eq!(inj_bs.status, 400);
+  assert!(inj_bs.headers.get("location").is_none());
+  let raw_safe_bs = "GET /files/a\\b/?k=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  let raw_safe_bs_resp = String::from_utf8_lossy(&send_raw(&srv, raw_safe_bs.as_bytes()).await).into_owned();
+  assert!(raw_safe_bs_resp.starts_with("HTTP/1.1 400"), "expected safe 400 for raw backslash /files/a\\b/, got: {raw_safe_bs_resp}");
+  assert!(!raw_safe_bs_resp.to_ascii_lowercase().contains("\r\nlocation:"), "must not emit Location on 400: {raw_safe_bs_resp}");
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
 async fn trailing_slash_redirect_enforces_host_acl_route_checks_and_methods() {
   use cordis_server::events::ServerRouteCheckEvent;
 
