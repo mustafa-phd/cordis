@@ -773,23 +773,29 @@ impl ServiceRegistryInner {
   }
   #[inline]
   pub(crate) fn reserve_slots(&self, fiber: &Fiber, ctx: &Context, provide: &[String]) -> Result<Vec<ReservedSlot>, Vec<String>> {
-    let mut targets: Vec<(Arc<str>, u64, RealmId, usize)> = Vec::with_capacity(provide.len());
+    struct ReserveTarget {
+      name: Arc<str>,
+      name_hash: u64,
+      realm: RealmId,
+      shard_idx: usize,
+    }
+    let mut targets: Vec<ReserveTarget> = Vec::with_capacity(provide.len());
     for name in provide {
       let realm = ctx.realm_id(name);
-      if !targets.iter().any(|(n, _, r, _)| *r == realm && n.as_ref() == name.as_str()) {
-        let h = hash_str_const(name);
-        targets.push((Arc::from(name.as_str()), h, realm, self.shard_idx(h, realm)));
+      if !targets.iter().any(|t| t.realm == realm && t.name.as_ref() == name.as_str()) {
+        let name_hash = hash_str_const(name);
+        targets.push(ReserveTarget { name: Arc::from(name.as_str()), name_hash, realm, shard_idx: self.shard_idx(name_hash, realm) });
       }
     }
-    let mut shards: Vec<usize> = targets.iter().map(|t| t.3).collect();
+    let mut shards: Vec<usize> = targets.iter().map(|t| t.shard_idx).collect();
     shards.sort_unstable();
     shards.dedup();
     let (res, contender_keys) = {
       let _guards: Vec<_> = shards.iter().map(|&si| lock(&self.shard_locks[si])).collect();
       let mut contended_keys: Vec<(Arc<str>, RealmId)> = Vec::new();
-      for (name, _, realm, si) in &targets {
-        if self.by_name[*si].load().get(name, *realm).and_then(|c| c.load_full()).is_some_and(|ex| ex.provider.id() != fiber.id()) {
-          contended_keys.push((Arc::clone(name), *realm));
+      for target in &targets {
+        if self.by_name[target.shard_idx].load().get(&target.name, target.realm).and_then(|c| c.load_full()).is_some_and(|ex| ex.provider.id() != fiber.id()) {
+          contended_keys.push((Arc::clone(&target.name), target.realm));
         }
       }
       if !contended_keys.is_empty() {
@@ -805,7 +811,7 @@ impl ServiceRegistryInner {
         (Err(names), contended_keys)
       } else {
         let mut reserved = Vec::with_capacity(targets.len());
-        for (name, name_hash, realm, si) in targets {
+        for ReserveTarget { name, name_hash, realm, shard_idx: si } in targets {
           let guard = self.by_name[si].load();
           if let Some(ex) = guard.get(&name, realm).and_then(|c| c.load_full()) {
             if matches!(ex.data, SlotData::Reserved) && ex.provider.id() == fiber.id() {

@@ -127,7 +127,13 @@ fn resize_message_reservation(entry: &mut WasiMessagingMessage, max: usize, next
   Ok(())
 }
 
-type PreparedOutbound = (String, MessagingBroker, String, BrokerMessage, HostHeapReservation);
+struct PreparedOutbound {
+  conn_id: String,
+  broker: MessagingBroker,
+  topic_str: String,
+  message: BrokerMessage,
+  reservation: HostHeapReservation,
+}
 
 fn prepare_outbound_message(
   store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, client: &Resource<WasiMessagingClient>, topic: &WasmStr, message: Resource<WasiMessagingMessage>, metric: &'static str,
@@ -150,7 +156,7 @@ fn prepare_outbound_message(
     Ok(pair) => pair,
     Err(err) => return Ok(Err(err)),
   };
-  Ok(Ok((conn_id, broker, topic_str, taken.message, taken.reservation)))
+  Ok(Ok(PreparedOutbound { conn_id, broker, topic_str, message: taken.message, reservation: taken.reservation }))
 }
 
 pub(super) fn push_incoming_message(state: &mut WasmStoreState, message: BrokerMessage) -> wasmtime::Result<(Resource<WasiMessagingMessage>, mpsc::Receiver<BrokerMessage>)> {
@@ -351,7 +357,8 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
   {
     let mut inst = linker.instance("wasi:messaging/producer@0.2.0-draft")?;
     inst.func_wrap_async("send", |mut store, (client, topic, message): (Resource<WasiMessagingClient>, WasmStr, Resource<WasiMessagingMessage>)| {
-      let (conn_id, broker, topic_str, msg, reservation) = try_res_async!(try_trap_async!(prepare_outbound_message(&mut store, &client, &topic, message, "wasi:messaging/producer@0.2.0-draft.send",)));
+      let PreparedOutbound { conn_id, broker, topic_str, message: msg, reservation } =
+        try_res_async!(try_trap_async!(prepare_outbound_message(&mut store, &client, &topic, message, "wasi:messaging/producer@0.2.0-draft.send",)));
       Box::new(async move {
         let _reservation = reservation;
         Ok((broker.publish(&conn_id, topic_str, msg).await.map_err(map_messaging_err),))
@@ -361,7 +368,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
   {
     let mut inst = linker.instance("wasi:messaging/request-reply@0.2.0-draft")?;
     inst.func_wrap_async("request", |mut store, (client, topic, message, options): (Resource<WasiMessagingClient>, WasmStr, Resource<WasiMessagingMessage>, Option<WitReqOpts>)| {
-      let (conn_id, broker, topic_str, msg, reservation) =
+      let PreparedOutbound { conn_id, broker, topic_str, message: msg, reservation } =
         try_res_async!(try_trap_async!(prepare_outbound_message(&mut store, &client, &topic, message, "wasi:messaging/request-reply@0.2.0-draft.request",)));
       let caller = &store.data().caller_context;
       let mut max_timeout_ms = caller.max_messaging_request_timeout_ms();

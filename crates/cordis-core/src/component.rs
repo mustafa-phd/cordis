@@ -28,7 +28,12 @@ pub(super) enum ComponentExecutor {
   Async(ExecutorFn),
 }
 static NEXT_COMPONENT_ID: AtomicU64 = AtomicU64::new(1);
-type OverrideSpec<'a> = (String, Context, &'a Inject, Vec<(String, RealmId)>);
+struct OverrideSpec<'a> {
+  name: String,
+  ctx: Context,
+  inject: &'a Inject,
+  provisions: Vec<(String, RealmId)>,
+}
 
 #[derive(Default)]
 struct ProviderIndex {
@@ -63,7 +68,7 @@ impl CycleDfs<'_> {
   fn visit(&mut self, cur_id: u64) -> Option<Vec<String>> {
     let owned: Arc<Inject>;
     let (ctx, inject) = match self.overrides.get(&cur_id) {
-      Some((_, ctx, inject, _)) => (ctx.clone(), *inject),
+      Some(spec) => (spec.ctx.clone(), spec.inject),
       None => {
         let f = self.live.get(&cur_id)?;
         owned = f.inject_or_empty();
@@ -72,7 +77,7 @@ impl CycleDfs<'_> {
     };
     for dep in inject.names_by(true) {
       let realm = ctx.realm_id(dep);
-      let mut next_ids: Vec<u64> = self.overlay.get(dep).into_iter().flatten().copied().filter(|oid| self.overrides[oid].3.iter().any(|(p, r)| p == dep && *r == realm)).collect();
+      let mut next_ids: Vec<u64> = self.overlay.get(dep).into_iter().flatten().copied().filter(|oid| self.overrides[oid].provisions.iter().any(|(p, r)| p == dep && *r == realm)).collect();
       let candidates: Vec<(u64, Fiber)> = {
         let idx = read(&self.reg.providers);
         idx
@@ -94,7 +99,7 @@ impl CycleDfs<'_> {
       next_ids.dedup();
       for nid in next_ids {
         if nid == self.start_id {
-          return Some(self.path.iter().copied().chain([self.start_id]).map(|fid| self.overrides.get(&fid).map_or_else(|| self.live[&fid].name(), |o| o.0.clone())).collect());
+          return Some(self.path.iter().copied().chain([self.start_id]).map(|fid| self.overrides.get(&fid).map_or_else(|| self.live[&fid].name(), |o| o.name.clone())).collect());
         }
         if self.visited.insert(nid) {
           self.path.push(nid);
@@ -284,7 +289,7 @@ impl ComponentRegistryInner {
   }
   pub(super) fn detach_provisions(&self, fiber_id: u64, provisions: &RealmMap<Arc<ServiceBinding>>) {
     let mut idx = write(&self.providers);
-    provisions.values().for_each(|b| idx.remove(fiber_id, b.key_info().0));
+    provisions.values().for_each(|b| idx.remove(fiber_id, b.key_info().name));
   }
   pub(super) fn replace_declared_providers(&self, fiber: &Fiber, old_provs: &[String], new_provs: &[String]) {
     let mut idx = write(&self.providers);
@@ -299,14 +304,14 @@ impl ComponentRegistryInner {
   fn check_cycles(&self, start_ids: &[u64], overrides: &FastMap<u64, OverrideSpec<'_>>, overlay: &FastMap<String, Vec<u64>>) -> Result<(), CoreError> {
     for &sid in start_ids {
       let spec = &overrides[&sid];
-      if spec.2.has_required()
-        && !spec.3.is_empty()
+      if spec.inject.has_required()
+        && !spec.provisions.is_empty()
         && let Some(cycle) = (CycleDfs { reg: self, start_id: sid, overrides, overlay, live: FastMap::default(), path: vec![sid], visited: FastSet::from_iter([sid]) }).visit(sid)
       {
-        return Err(CoreError::CircularDependency { component: Some(spec.0.clone()), cycle });
+        return Err(CoreError::CircularDependency { component: Some(spec.name.clone()), cycle });
       }
-      if !spec.2.is_empty()
-        && let Some((svc, _)) = spec.3.iter().find(|(svc, realm)| spec.2.contains(svc) && spec.1.realm_id(svc) == *realm)
+      if !spec.inject.is_empty()
+        && let Some((svc, _)) = spec.provisions.iter().find(|(svc, realm)| spec.inject.contains(svc) && spec.ctx.realm_id(svc) == *realm)
       {
         return Err(CoreError::custom(format!("cannot inject and provide the same service \"{svc}\"")));
       }
@@ -319,7 +324,7 @@ impl ComponentRegistryInner {
     }
     let mut ov: FastMap<String, Vec<u64>> = FastMap::default();
     provide.iter().for_each(|(svc, _)| ov.entry(svc.clone()).or_default().push(id));
-    self.check_cycles(&[id], &FastMap::from_iter([(id, (name.to_owned(), ctx.clone(), inject, provide.to_vec()))]), &ov)
+    self.check_cycles(&[id], &FastMap::from_iter([(id, OverrideSpec { name: name.to_owned(), ctx: ctx.clone(), inject, provisions: provide.to_vec() })]), &ov)
   }
   pub(super) fn remove_fiber_and_prune(&self, id: u64, fiber_id: u64) {
     let old_rt = {
@@ -387,7 +392,7 @@ impl Context {
           let ids = overlay.entry(svc.clone()).or_default();
           (!ids.contains(&fid)).then(|| ids.push(fid));
         }
-        overrides.insert(fid, (new_comp.name.as_deref().map_or_else(|| f.name(), str::to_owned), fctx, &new_comp.inject, provide));
+        overrides.insert(fid, OverrideSpec { name: new_comp.name.as_deref().map_or_else(|| f.name(), str::to_owned), ctx: fctx, inject: &new_comp.inject, provisions: provide });
         replaced_ids.push(fid);
       }
     }

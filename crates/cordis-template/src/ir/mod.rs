@@ -390,6 +390,14 @@ pub(crate) struct ExecProgram {
   slots: Vec<SlotExec>,
   components: Vec<ComponentExec>,
 }
+#[derive(Clone, Copy)]
+pub(crate) struct ExprProgView<'a> {
+  pub(crate) instrs: &'a [ExprInstr],
+  pub(crate) static_fuel: u32,
+  pub(crate) max_depth: u16,
+  pub(crate) max_stack: u16,
+}
+
 impl ExecProgram {
   #[inline(always)]
   pub(crate) fn view(&self) -> ExecProgramView<'_> {
@@ -421,9 +429,9 @@ impl ExecProgram {
     if idx == 0 { SourceSpan::default() } else { self.spans.get(idx as usize - 1).copied().unwrap_or_default() }
   }
   #[inline]
-  pub(crate) fn expr_prog(&self, idx: u32) -> (&[ExprInstr], u32, u16, u16) {
+  pub(crate) fn expr_prog(&self, idx: u32) -> ExprProgView<'_> {
     let ep = self.expr_progs[idx as usize];
-    (&self.expr_instrs[ep.range.0 as usize..ep.range.1 as usize], ep.static_fuel, ep.max_depth, ep.max_stack)
+    ExprProgView { instrs: &self.expr_instrs[ep.range.0 as usize..ep.range.1 as usize], static_fuel: ep.static_fuel, max_depth: ep.max_depth, max_stack: ep.max_stack }
   }
   pub(crate) fn fill_call_maps(&self, comp: &ComponentExec, callee: &Self, pbuf: &mut [u8], sbuf: &mut [u8]) -> (u8, u8) {
     fn fill_map<'a, S, T>(src: &'a [S], dst: &'a [T], out: &mut [u8], src_key: impl Fn(&'a S) -> &'a str, dst_key: impl Fn(&'a T) -> &'a str) -> u8 {
@@ -490,8 +498,8 @@ impl CompiledTemplate {
     hash: Blake3Hash, frontmatter: Option<&Frontmatter>, prop_schema: PropSchema, imports: Vec<TemplateImport>, exprs: &[ExprNode], fm_slots: u32, ops: &[IrOp],
   ) -> Result<Self, TemplateError> {
     let est_pool = ops.iter().fold(64usize, |acc, op| if let IrOp::StaticHtml(s) = op { acc.saturating_add(s.len()) } else { acc.saturating_add(32) });
-    let (prog, inline_summary, estimated_size, chunk_flags) = ExecProgram::build(frontmatter, exprs, ops, fm_slots, est_pool)?;
-    Ok(Self { hash, prop_schema, imports, fm_slots, estimated_size, exec: Arc::new(prog), inline_summary, chunk_flags })
+    let built = ExecProgram::build(frontmatter, exprs, ops, fm_slots, est_pool)?;
+    Ok(Self { hash, prop_schema, imports, fm_slots, estimated_size: built.estimated_size, exec: Arc::new(built.prog), inline_summary: built.inline_summary, chunk_flags: built.chunk_flags })
   }
   #[inline]
   pub fn op_count(&self) -> usize {

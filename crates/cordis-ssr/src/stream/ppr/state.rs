@@ -133,7 +133,12 @@ fn count_static_nonce_offsets<const CHECK_BOUNDARY: bool>(offsets: &[usize], ord
   Ok(count)
 }
 
-type InOrderIndex = (Vec<(usize, usize, u64)>, usize, usize, bool);
+struct InOrderIndex {
+  ordered_spans: Vec<(usize, usize, u64)>,
+  static_bytes: usize,
+  static_nonce_count: usize,
+  has_error_fallback_script: bool,
+}
 
 impl_getters!(PostponedState {
   prelude: ref -> &str,
@@ -151,11 +156,11 @@ impl PostponedState {
     self.validate_inner::<true>().map(|_| ())
   }
   fn validate_and_index<const FULL: bool>(&mut self) -> Result<(), SsrError> {
-    let (ordered_spans, static_bytes, static_nonce_count, has_error_fallback_script) = self.validate_inner::<FULL>()?;
-    self.ordered_spans = ordered_spans;
-    self.static_bytes = static_bytes;
-    self.static_nonce_count = static_nonce_count;
-    self.has_error_fallback_script = has_error_fallback_script;
+    let index = self.validate_inner::<FULL>()?;
+    self.ordered_spans = index.ordered_spans;
+    self.static_bytes = index.static_bytes;
+    self.static_nonce_count = index.static_nonce_count;
+    self.has_error_fallback_script = index.has_error_fallback_script;
     self.import_map_pos = find_import_map_insert_pos(&self.prelude);
     Ok(())
   }
@@ -218,7 +223,7 @@ impl PostponedState {
       }
     }
     let span_bytes: usize = ordered.iter().map(|&(s, e, _)| e - s).sum();
-    Ok((ordered, self.prelude.len() - span_bytes, static_nonce_count, has_error_fallback_script))
+    Ok(InOrderIndex { ordered_spans: ordered, static_bytes: self.prelude.len() - span_bytes, static_nonce_count, has_error_fallback_script })
   }
   /// Encodes this state as raw unsigned `postcard` bytes.
   ///

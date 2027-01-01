@@ -90,7 +90,13 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
   parse_yaml_with_limits(content, MAX_EVAL_NODES, MAX_YAML_EXPANDED_BYTES)
 }
 pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize) -> ParsedDocument {
-  let (mut errors, mut stack, mut anchors, mut root, mut root_pos) = (Vec::new(), Vec::with_capacity(8), FxHashMap::<usize, (ConfigValue, usize, usize, usize)>::default(), None, None);
+  struct AnchoredValue {
+    value: ConfigValue,
+    node_count: usize,
+    byte_size: usize,
+    depth: usize,
+  }
+  let (mut errors, mut stack, mut anchors, mut root, mut root_pos) = (Vec::new(), Vec::with_capacity(8), FxHashMap::<usize, AnchoredValue>::default(), None, None);
   let mut budget = YamlBudget::new(max_nodes, max_bytes);
   for item in Parser::new_from_str(content) {
     let (event, span) = match item {
@@ -107,16 +113,16 @@ pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize)
     match event {
       Event::Nothing | Event::StreamStart | Event::StreamEnd | Event::DocumentStart(_) | Event::DocumentEnd => {}
       Event::Alias(aid) => {
-        let Some((anchored, node_count, byte_size, anchored_depth)) = anchors.get(&aid) else {
+        let Some(anchored) = anchors.get(&aid) else {
           errors.push(YamlError::at(format!("Unresolved alias #{aid}"), span));
           push_val(ConfigValue::Null, &mut stack, &mut root);
           continue;
         };
-        if let Err(err) = YamlBudget::check_depth(stack.len().saturating_add(*anchored_depth), span).and_then(|()| budget.consume(*node_count, *byte_size, span)) {
+        if let Err(err) = YamlBudget::check_depth(stack.len().saturating_add(anchored.depth), span).and_then(|()| budget.consume(anchored.node_count, anchored.byte_size, span)) {
           errors.push(err);
           break;
         }
-        push_val(anchored.clone(), &mut stack, &mut root);
+        push_val(anchored.value.clone(), &mut stack, &mut root);
       }
       Event::Scalar(text, style, aid, tag) => {
         if let Err(err) = budget.consume(1, YAML_NODE_OVERHEAD_BYTES.saturating_add(text.len()), span) {
@@ -140,7 +146,7 @@ pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize)
           (_, Some("bool" | "int" | "float")) => parse_scalar_cow(text, true),
           (Some(t), _) => (errors.push(YamlError::at(format!("Unresolved tag: {}{}", t.handle, t.suffix), span)), ConfigValue::String(text.into_owned())).1,
         };
-        (aid != 0).then(|| anchors.insert(aid, (val.clone(), 1, scalar_byte_cost(&val), 0)));
+        (aid != 0).then(|| anchors.insert(aid, AnchoredValue { value: val.clone(), node_count: 1, byte_size: scalar_byte_cost(&val), depth: 0 }));
         if tag.is_none()
           && style == ScalarStyle::Plain
           && val.as_str() == Some("<<")
@@ -177,8 +183,8 @@ pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize)
           }
         };
         if aid != 0 {
-          let (nodes, bytes, depth) = subtree_cost(&val, max_nodes.saturating_add(1), max_bytes.saturating_add(1));
-          anchors.insert(aid, (val.clone(), nodes, bytes, depth));
+          let (node_count, byte_size, depth) = subtree_cost(&val, max_nodes.saturating_add(1), max_bytes.saturating_add(1));
+          anchors.insert(aid, AnchoredValue { value: val.clone(), node_count, byte_size, depth });
         }
         push_val(val, &mut stack, &mut root);
       }

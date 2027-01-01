@@ -266,8 +266,8 @@ impl EffectEntry {
         Err(e) => SyncDisposerResult::Err(e),
       },
       Some(InternalDisposer::Provider { svcs, binding }) if matches!(mode, SyncMode::Fallback) => {
-        let (name, realm, _, _) = binding.key_info();
-        _ = svcs.unregister_binding(&binding, false, None).0.then(|| svcs.wake_contenders(name, realm));
+        let key = binding.key_info();
+        _ = svcs.unregister_binding(&binding, false, None).0.then(|| svcs.wake_contenders(key.name, key.realm));
         SyncDisposerResult::Ok
       }
       Some(InternalDisposer::ChildFiber(child)) => {
@@ -426,10 +426,10 @@ impl EffectEntry {
     })
   }
   async fn dispose_provider(svcs: &ServiceRegistryInner, binding: &Arc<ServiceBinding>, inline_detach: Option<(Key, u64)>) {
-    let (name, realm, _, _) = binding.key_info();
+    let key = binding.key_info();
     let (removed, had_deps) = svcs.unregister_binding(binding, binding.provider_fiber().is_ready(), inline_detach);
     if removed {
-      let _wake = DropGuard(Some(|| svcs.wake_contenders(name, realm)));
+      let _wake = DropGuard(Some(|| svcs.wake_contenders(key.name, key.realm)));
       if had_deps {
         binding.wait_dependents_empty().await;
       }
@@ -563,8 +563,8 @@ impl Disposable {
       let (removed, had_deps) = svcs.unregister_binding(&binding, binding.provider_fiber().is_ready(), inline_detach);
       if !removed || !had_deps {
         if removed {
-          let (name, realm, _, _) = binding.key_info();
-          svcs.wake_contenders(name, realm);
+          let key = binding.key_info();
+          svcs.wake_contenders(key.name, key.realm);
         }
         if inline_detach.is_none() {
           EffectEntry::detach_step(self.entry.id, p.owner.take(), p.key.take());
@@ -576,8 +576,8 @@ impl Disposable {
       return spawn_tracked_dispose(owner_fiber.as_ref(), async move {
         let _done = done;
         let _wake = DropGuard(Some(|| {
-          let (name, realm, _, _) = binding.key_info();
-          svcs.wake_contenders(name, realm);
+          let key = binding.key_info();
+          svcs.wake_contenders(key.name, key.realm);
         }));
         binding.wait_dependents_empty().await;
         if let Some((id, owner, key)) = fallback_detach {

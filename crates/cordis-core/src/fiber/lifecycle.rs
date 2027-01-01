@@ -223,7 +223,7 @@ impl Fiber {
   }
   pub(super) fn detach_provisions_from_providers(&self, provisions: &RealmMap<Arc<ServiceBinding>>) {
     if !provisions.is_empty() {
-      provisions.values().for_each(|b| self.inner.root.bump_adm_service_hashed(b.key_info().2));
+      provisions.values().for_each(|b| self.inner.root.bump_adm_service_hashed(b.key_info().name_hash));
       if !self.inner.is_root {
         self.inner.root.components.detach_provisions(self.id(), provisions);
       }
@@ -307,18 +307,18 @@ impl Fiber {
   }
   #[inline]
   pub(crate) fn remove_provision(&self, b: &ServiceBinding, detach: Option<(Key, u64)>) {
-    let (name, realm, name_hash, id) = b.key_info();
+    let key = b.key_info();
     let removed = {
       let mut d = write(&self.inner.data);
       if let Some((k, _)) = detach.filter(|&(k, did)| matches!(d.disposables.get(k), Some(DisposableSlot::Entry(e)) if e.id == did)) {
         d.disposables.remove(k);
       }
-      d.cold.as_deref_mut().is_some_and(|c| c.provisions.get(name, realm).is_some_and(|cur| cur.key_info().3 == id) && c.provisions.remove(name, realm).is_some())
+      d.cold.as_deref_mut().is_some_and(|c| c.provisions.get(key.name, key.realm).is_some_and(|cur| cur.key_info().id == key.id) && c.provisions.remove(key.name, key.realm).is_some())
     };
     if removed {
-      self.inner.root.bump_adm_service_hashed(name_hash);
+      self.inner.root.bump_adm_service_hashed(key.name_hash);
       if !self.inner.is_root {
-        self.inner.root.components.remove_provider(self.id(), name);
+        self.inner.root.components.remove_provider(self.id(), key.name);
       }
     }
   }
@@ -709,20 +709,20 @@ impl Fiber {
   #[inline]
   pub(crate) fn attach_provider(&self, ctx: &Context, svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding>, label: EffectLabel) -> Result<Disposable, CoreError> {
     self.ensure_derived_root_attached()?;
-    let (bn, r, h, _) = binding.key_info();
-    let n = Arc::clone(bn);
+    let key = binding.key_info();
+    let (n, realm, name_hash) = (Arc::clone(key.name), key.realm, key.name_hash);
     let (inserted, disp) = {
       let mut d = write(&self.inner.data);
       self.ensure_running_gen_locked(&d, ctx.generation(), true)?;
       let cold = d.cold_mut();
-      let inserted = cold.provisions.insert(Arc::clone(&n), r, Arc::clone(&binding)).is_none();
-      (!cold.withheld_contender_keys.is_empty()).then(|| cold.withheld_contender_keys.retain(|(kn, kr)| !(*kr == r && kn.as_ref() == n.as_ref())));
+      let inserted = cold.provisions.insert(Arc::clone(&n), realm, Arc::clone(&binding)).is_none();
+      (!cold.withheld_contender_keys.is_empty()).then(|| cold.withheld_contender_keys.retain(|(kn, kr)| !(*kr == realm && kn.as_ref() == n.as_ref())));
       d.has_provider_entry |= inserted && !self.inner.is_root;
       (inserted, self.push_internal_disposable(&mut d, InternalDisposer::Provider { svcs, binding }, Some(label)))
     };
     if inserted {
       (!self.inner.is_root).then(|| self.inner.root.components.add_provider(self, &n));
-      self.inner.root.bump_adm_service_hashed(h);
+      self.inner.root.bump_adm_service_hashed(name_hash);
     }
     Ok(disp)
   }

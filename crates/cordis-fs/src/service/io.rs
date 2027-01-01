@@ -303,7 +303,13 @@ impl Fs {
     if urls.is_empty() {
       return Ok(Vec::new());
     }
-    let mut runs: Vec<(Mount, Option<Arc<Path>>, usize, usize)> = Vec::new();
+    struct ResolveRun {
+      mount: Mount,
+      root: Option<Arc<Path>>,
+      start: usize,
+      end: usize,
+    }
+    let mut runs: Vec<ResolveRun> = Vec::new();
     {
       let st = read(&self.inner.state);
       for (idx, u) in urls.iter().enumerate() {
@@ -312,10 +318,10 @@ impl Fs {
         let m = match_mount_ref(&st.mounts, u).ok_or_else(|| fserr(FsErrorCode::NoProvider, u, format!("no provider for {u}")))?;
         m.require_op(|o| o.stat, op, u)?;
         need_read.then(|| m.require_op(|o| o.read, op, u)).transpose()?;
-        if let Some(last) = runs.last_mut().filter(|l| l.0.id == m.id && l.1 == root) {
-          last.3 = idx + 1;
+        if let Some(last) = runs.last_mut().filter(|l| l.mount.id == m.id && l.root == root) {
+          last.end = idx + 1;
         } else {
-          runs.push((m.clone(), root, idx, idx + 1));
+          runs.push(ResolveRun { mount: m.clone(), root, start: idx, end: idx + 1 });
         }
       }
     }
@@ -325,7 +331,7 @@ impl Fs {
       None => Err(fserr(FsErrorCode::Unknown, u, "provider returned short batch")),
     };
     let mut out = Vec::with_capacity(urls.len());
-    for (m, root, start, end) in runs {
+    for ResolveRun { mount: m, root, start, end } in runs {
       let slice = &urls[start..end];
       if self.policy.is_some() && m.provider.supported_ops().realpath && (root.is_none() || !m.provider.capabilities().local_confinement) {
         let (mut pre, mut dispatch) = (Vec::with_capacity(slice.len()), Vec::with_capacity(slice.len()));

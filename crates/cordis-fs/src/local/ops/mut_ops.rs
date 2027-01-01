@@ -220,7 +220,7 @@ fn open_symlink_target(path: &Path, root: Option<&Path>, cache: Option<&RootCach
     CapHandle::Owned(_) => std::fs::canonicalize(rp).map_err(|e| err_for(true, e, url, op))?,
   };
   let par = t.rel.parent().unwrap_or_else(|| Path::new(""));
-  let par_rel = if par.as_os_str().is_empty() { PathBuf::new() } else { resolve_rel_in_dir(&t.handle, rp, &canon_root, par, true, url, false)?.0 };
+  let par_rel = if par.as_os_str().is_empty() { PathBuf::new() } else { resolve_rel_in_dir(&t.handle, rp, &canon_root, par, true, url, false)?.rel };
   let par_dir = (!par_rel.as_os_str().is_empty()).then(|| t.handle.open_dir(&par_rel).map_err(|e| err_for(true, e, url, op))).transpose()?;
   Ok(SymlinkTarget { root: t.handle, par: par_dir, leaf, confined: Some((par_rel, canon_root)) })
 }

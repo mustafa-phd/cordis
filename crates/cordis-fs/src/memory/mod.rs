@@ -11,7 +11,7 @@ use crate::{
   percent_decode_segment,
   provider::{WaiterFuture, WaiterQueue, collect_stream_with, fwd_file_handle, ready_fut},
   resolve_path,
-  service::{WalkBackend, WalkDriver},
+  service::{WalkBackend, WalkDriver, WalkSymTarget},
 };
 use cordis_core::{
   FastMap as FastHashMap,

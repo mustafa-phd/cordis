@@ -30,6 +30,13 @@ struct AsyncSlotTarget {
   slow_alias: Option<bool>,
 }
 
+struct FastWeakEntry {
+  shard_ver: u64,
+  weak: Weak<dyn Any + Send + Sync>,
+  combined: bool,
+  skip_adm: bool,
+}
+
 impl ServiceRegistryInner {
   #[cold]
   #[inline(never)]
@@ -329,7 +336,7 @@ impl ServiceRegistryInner {
     self.promote_lazy_slot(binding, &val)
   }
   #[inline]
-  fn populate_tls_cache(&self, ctx: &Context, l: &SlotLookup<'_>, tid: TypeId, shard_idx: usize, fast_weak: Option<(u64, Weak<dyn Any + Send + Sync>, bool, bool)>) {
+  fn populate_tls_cache(&self, ctx: &Context, l: &SlotLookup<'_>, tid: TypeId, shard_idx: usize, fast_weak: Option<FastWeakEntry>) {
     if l.tls_meta.adm_fiber_id == u64::MAX {
       return;
     }
@@ -360,10 +367,10 @@ impl ServiceRegistryInner {
       h.ctx_ptr.set(ctx_ptr);
       let base = (shard_idx as u32) | ((l.tls_meta.require_active as u32) << 31) | if is_ancestor { SVC_TLS_ANCESTOR_ADM } else { 0 };
       let (flags, w) = match fast_weak {
-        Some((ver, w, combined, skip_adm)) => {
-          h.shard_ver.set(ver);
+        Some(FastWeakEntry { shard_ver, weak, combined, skip_adm }) => {
+          h.shard_ver.set(shard_ver);
           let extra = SVC_TLS_FAST_WEAK | if combined { SVC_TLS_COMBINED } else { 0 } | if skip_adm { SVC_TLS_SKIP_ADM } else { 0 };
-          (base | extra, Some(w))
+          (base | extra, Some(weak))
         }
         None => (base, None),
       };
@@ -425,7 +432,7 @@ impl ServiceRegistryInner {
           .then(|| {
             let shard = SVC_TLS_CACHE.try_with(super::registry::SvcTlsCache::lease_shard).unwrap_or(0);
             let skip_adm = l.tls_meta.adm_ancestor.is_none() && (ctx.inner.is_root_fiber || ctx.inner.is_derived_root || ctx.ptr_eq(&e.provider_ctx));
-            l.make_weak.and_then(|mk| mk(e, shard, ctx)).map(|(w, combined)| (ver, w, combined, skip_adm))
+            l.make_weak.and_then(|mk| mk(e, shard, ctx)).map(|(weak, combined)| FastWeakEntry { shard_ver: ver, weak, combined, skip_adm })
           })
           .flatten();
         self.populate_tls_cache(ctx, l, tid, si, fast_weak);

@@ -70,9 +70,9 @@ pub use cordis_package_wasm::decl_wasm_manifest_schema;
 #[cfg(feature = "template")]
 fn template_service_config_schema() -> &'static SchemaType {
   static SCHEMA: LazyLock<SchemaType> = LazyLock::new(|| {
-    let base = [("template", F::Str1, true, Some("Relative template path to render")), ("stream", F::Bool, false, Some("Enable streaming HTML responses"))];
+    let base = [SchemaField::new("template", F::Str1, true, Some("Relative template path to render")), SchemaField::new("stream", F::Bool, false, Some("Enable streaming HTML responses"))];
     let det = build_object_schema(false, &base);
-    let item = build_object_schema(false, &[("path", F::Str1, true, Some("HTTP route path starting with `/`")), base[0], base[1]]);
+    let item = build_object_schema(false, &[SchemaField::new("path", F::Str1, true, Some("HTTP route path starting with `/`")), base[0], base[1]]);
     let routes = SchemaType::union([SchemaType::map(SchemaType::union([F::Str1.ty(), det])), SchemaType::array(item).build()]);
     let cli = SchemaType::object()
       .field("dir", F::Str1.ty(), false)
@@ -273,13 +273,25 @@ pub fn load_wasm_manifest_file(path: &Path) -> Result<WasmPluginManifest, String
   m.validate().map_err(|e| bad("", &e))?;
   Ok(m)
 }
-fn build_object_schema(lenient: bool, fields: &[(&str, F, bool, Option<&str>)]) -> SchemaType {
+#[derive(Clone, Copy)]
+struct SchemaField<'a> {
+  name: &'a str,
+  kind: F,
+  required: bool,
+  description: Option<&'a str>,
+}
+impl<'a> SchemaField<'a> {
+  const fn new(name: &'a str, kind: F, required: bool, description: Option<&'a str>) -> Self {
+    Self { name, kind, required, description }
+  }
+}
+fn build_object_schema(lenient: bool, fields: &[SchemaField<'_>]) -> SchemaType {
   let base = if lenient { SchemaType::object().lenient() } else { SchemaType::object() };
   fields
     .iter()
-    .fold(base, |b, &(n, ty, req, desc)| {
-      let b = b.field(n, ty.ty(), req);
-      if let Some(d) = desc { b.with_description(d) } else { b }
+    .fold(base, |b, f| {
+      let b = b.field(f.name, f.kind.ty(), f.required);
+      if let Some(d) = f.description { b.with_description(d) } else { b }
     })
     .build()
 }
@@ -289,33 +301,33 @@ fn builtin_schemas() -> &'static [SchemaType; 2] {
     let plugin_spec = build_object_schema(
       true,
       &[
-        ("id", F::Str, false, Some("Unique plugin instance identifier")),
-        ("name", F::Str, true, Some("Built-in @cordisjs/* service name or .wasm plugin path")),
-        ("fs_root", F::Str, false, Some("Confined filesystem root for WASM plugin")),
-        ("disabled", F::Bool, false, Some("Disable this plugin entry")),
-        ("config", F::AnyObj, false, Some("Plugin or service configuration object")),
-        ("limits", F::AnyObj, false, Some("WASM resource limit overrides")),
-        ("wasi", F::AnyObj, false, Some("WASI capability policy")),
-        ("inject", F::Inject, false, Some("Host services injected into the plugin")),
-        ("profile", F::Enum(&["minimal", "standard", "polyglot"]), false, None),
+        SchemaField::new("id", F::Str, false, Some("Unique plugin instance identifier")),
+        SchemaField::new("name", F::Str, true, Some("Built-in @cordisjs/* service name or .wasm plugin path")),
+        SchemaField::new("fs_root", F::Str, false, Some("Confined filesystem root for WASM plugin")),
+        SchemaField::new("disabled", F::Bool, false, Some("Disable this plugin entry")),
+        SchemaField::new("config", F::AnyObj, false, Some("Plugin or service configuration object")),
+        SchemaField::new("limits", F::AnyObj, false, Some("WASM resource limit overrides")),
+        SchemaField::new("wasi", F::AnyObj, false, Some("WASI capability policy")),
+        SchemaField::new("inject", F::Inject, false, Some("Host services injected into the plugin")),
+        SchemaField::new("profile", F::Enum(&["minimal", "standard", "polyglot"]), false, None),
       ],
     );
     let plugin_build = build_object_schema(
       true,
       &[
-        ("source", F::Str, true, Some("Plugin source directory")),
-        ("sign_key", F::Str, false, Some("ML-DSA-65 signing secret key path")),
-        ("output", F::Str, true, Some("Output .wasm artifact path")),
-        ("artifact", F::Str, false, Some("Intermediate built .wasm artifact path")),
-        ("id", F::Str, false, None),
-        ("toolchain", F::Enum(&["auto", "rust", "c", "cpp", "go", "js", "ts", "python"]), false, None),
-        ("world", F::Enum(&["plugin", "wasi-http", "wasi-cloud", "wasi-messaging-handler"]), false, None),
-        ("wit_dir", F::Str, false, Some("WIT directory path relative to `source`")),
-        ("watch", F::StrOrArr, false, Some("Glob patterns relative to `source` to watch for rebuilds")),
-        ("watch_ignore", F::StrOrArr, false, None),
-        ("ignore_dirs", F::StrOrArr, false, None),
-        ("watch_extensions", F::StrOrArr, false, None),
-        ("build", F::StrOrArr, false, None),
+        SchemaField::new("source", F::Str, true, Some("Plugin source directory")),
+        SchemaField::new("sign_key", F::Str, false, Some("ML-DSA-65 signing secret key path")),
+        SchemaField::new("output", F::Str, true, Some("Output .wasm artifact path")),
+        SchemaField::new("artifact", F::Str, false, Some("Intermediate built .wasm artifact path")),
+        SchemaField::new("id", F::Str, false, None),
+        SchemaField::new("toolchain", F::Enum(&["auto", "rust", "c", "cpp", "go", "js", "ts", "python"]), false, None),
+        SchemaField::new("world", F::Enum(&["plugin", "wasi-http", "wasi-cloud", "wasi-messaging-handler"]), false, None),
+        SchemaField::new("wit_dir", F::Str, false, Some("WIT directory path relative to `source`")),
+        SchemaField::new("watch", F::StrOrArr, false, Some("Glob patterns relative to `source` to watch for rebuilds")),
+        SchemaField::new("watch_ignore", F::StrOrArr, false, None),
+        SchemaField::new("ignore_dirs", F::StrOrArr, false, None),
+        SchemaField::new("watch_extensions", F::StrOrArr, false, None),
+        SchemaField::new("build", F::StrOrArr, false, None),
       ],
     );
     let cordis_yml = [
@@ -330,10 +342,10 @@ fn builtin_schemas() -> &'static [SchemaType; 2] {
     let env = build_object_schema(
       true,
       &[
-        ("mode", F::Str, false, Some("Environment mode name (e.g. development, production)")),
-        ("env_dir", F::Str, false, Some("Directory containing .env files")),
-        ("env_file_path", F::StrArr, false, Some("Explicit .env file paths")),
-        ("env_prefix", F::StrArr, false, Some("Allowed environment variable prefixes")),
+        SchemaField::new("mode", F::Str, false, Some("Environment mode name (e.g. development, production)")),
+        SchemaField::new("env_dir", F::Str, false, Some("Directory containing .env files")),
+        SchemaField::new("env_file_path", F::StrArr, false, Some("Explicit .env file paths")),
+        SchemaField::new("env_prefix", F::StrArr, false, Some("Allowed environment variable prefixes")),
       ],
     );
     [cordis_yml, env]

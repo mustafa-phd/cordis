@@ -13,7 +13,7 @@ use crate::{
   Stats, WalkEntry, WalkOptions, WriteOptions,
   error::{ensure, fserr},
   provider::{WaiterFuture, WaiterQueue, fwd_file_handle, ready_fut},
-  service::{WalkBackend, WalkDriver},
+  service::{WalkBackend, WalkDriver, WalkSymTarget},
 };
 use cordis_core::{
   FastMap as FastHashMap,
