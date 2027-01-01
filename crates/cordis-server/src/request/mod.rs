@@ -259,7 +259,8 @@ impl Request {
 
   #[cfg(feature = "json")]
   pub fn with_json<T: Serialize + ?Sized>(self, value: &T) -> Res<Self> {
-    Ok(self.with_header("content-type", "application/json").with_body(crate::http::json::to_vec(value)?))
+    let body = serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?;
+    Ok(self.with_header("content-type", "application/json").with_body(body))
   }
 
   pub fn with_body_limit(mut self, lim: BodyLimit) -> Self {

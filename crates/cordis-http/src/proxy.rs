@@ -120,36 +120,43 @@ fn clone_proxy_headers(headers: &[(String, String)]) -> Vec<(String, Zeroizing<S
   headers.iter().map(|(k, v)| (k.clone(), Zeroizing::new(v.clone()))).collect()
 }
 fn compute_proxy_auth_digest(authorization: Option<&Zeroizing<String>>, socks_auth: Option<&(Zeroizing<String>, Zeroizing<String>)>, headers: &[(String, Zeroizing<String>)]) -> Option<[u8; 32]> {
+  let update_len_prefixed = |h: &mut cordis_integrity::Blake3Hasher, b: &[u8]| {
+    h.update(&(b.len() as u64).to_le_bytes());
+    h.update(b);
+  };
   if let Some((u, p)) = socks_auth {
-    let mut raw = Zeroizing::new(Vec::with_capacity(17 + u.len() + p.len()));
-    raw.push(2);
-    raw.extend_from_slice(&(u.len() as u64).to_le_bytes());
-    raw.extend_from_slice(u.as_bytes());
-    raw.extend_from_slice(&(p.len() as u64).to_le_bytes());
-    raw.extend_from_slice(p.as_bytes());
-    return Some(*cordis_integrity::blake3_hash(&raw).as_bytes());
+    let mut h = cordis_integrity::Blake3Hasher::new();
+    h.update(&[2]);
+    update_len_prefixed(&mut h, u.as_bytes());
+    update_len_prefixed(&mut h, p.as_bytes());
+    return Some(*h.finalize().as_bytes());
   }
   if authorization.is_none() && headers.is_empty() {
     return None;
   }
-  let cap = 16 + authorization.map_or(0, |a| a.len()) + headers.iter().map(|(k, v)| 16 + k.len() + v.len()).sum::<usize>();
-  let mut raw = Zeroizing::new(Vec::with_capacity(cap));
+  let mut h = cordis_integrity::Blake3Hasher::new();
   match authorization {
     Some(a) => {
-      raw.push(1);
-      raw.extend_from_slice(&(a.len() as u64).to_le_bytes());
-      raw.extend_from_slice(a.as_bytes());
+      h.update(&[1]);
+      update_len_prefixed(&mut h, a.as_bytes());
     }
-    None => raw.push(0),
+    None => {
+      h.update(&[0]);
+    }
   }
-  raw.extend_from_slice(&(headers.len() as u64).to_le_bytes());
+  h.update(&(headers.len() as u64).to_le_bytes());
   for (k, v) in headers {
-    raw.extend_from_slice(&(k.len() as u64).to_le_bytes());
-    raw.extend(k.bytes().map(|b| b.to_ascii_lowercase()));
-    raw.extend_from_slice(&(v.len() as u64).to_le_bytes());
-    raw.extend_from_slice(v.as_bytes());
+    h.update(&(k.len() as u64).to_le_bytes());
+    let mut lower = [0u8; 64];
+    for chunk in k.as_bytes().chunks(lower.len()) {
+      for (dst, &b) in lower.iter_mut().zip(chunk) {
+        *dst = b.to_ascii_lowercase();
+      }
+      h.update(&lower[..chunk.len()]);
+    }
+    update_len_prefixed(&mut h, v.as_bytes());
   }
-  Some(*cordis_integrity::blake3_hash(&raw).as_bytes())
+  Some(*h.finalize().as_bytes())
 }
 #[derive(PartialEq, Eq)]
 struct ResolvedProxyInner {

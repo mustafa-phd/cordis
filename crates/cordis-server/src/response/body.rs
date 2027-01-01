@@ -172,7 +172,7 @@ impl FinalizedBody {
 
   #[cfg(feature = "json")]
   pub async fn into_json_with_limit<T: DeserializeOwned>(self, limit: BodyLimit) -> Res<T> {
-    crate::http::json::from_slice(&self.into_bytes_with_limit(limit).await?).map_err(|e| ServerError::internal(format!("invalid JSON response body: {e}")))
+    serde_json::from_slice(&self.into_bytes_with_limit(limit).await?).map_err(|e| ServerError::internal(format!("invalid JSON response body: {e}")))
   }
 
   pub async fn into_bytes_with_limit(self, limit: BodyLimit) -> Res<Bytes> {

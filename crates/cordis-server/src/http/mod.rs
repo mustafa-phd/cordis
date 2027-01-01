@@ -2,10 +2,9 @@ pub mod accept;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub mod compression;
 pub mod cookie;
-#[cfg(feature = "json")]
-pub(crate) mod json;
 pub mod sse;
 use crate::Headers;
+use std::borrow::Cow;
 
 #[inline]
 pub(crate) fn scan_lut_or(bytes: &[u8], lut: &[u8; 256]) -> u8 {
@@ -18,6 +17,61 @@ pub(crate) fn trim_http_ows(s: &str) -> &str {
   let b = s.as_bytes();
   bail_if!(b.first().is_some_and(|&c| !matches!(c, b' ' | b'\t')) && b.last().is_some_and(|&c| !matches!(c, b' ' | b'\t')), s);
   s.trim_matches([' ', '\t'])
+}
+#[inline]
+pub(crate) fn split_quoted<'a>(s: &'a str, delim: u8, mut on_part: impl FnMut(&'a str)) -> bool {
+  let (mut start, mut in_quotes, mut escaped) = (0usize, false, false);
+  for (i, &b) in s.as_bytes().iter().enumerate() {
+    if in_quotes {
+      if escaped {
+        escaped = false;
+      } else if b == b'\\' {
+        escaped = true;
+      } else if b == b'"' {
+        in_quotes = false;
+      }
+    } else if b == b'"' {
+      in_quotes = true;
+    } else if b == delim {
+      on_part(&s[start..i]);
+      start = i + 1;
+    }
+  }
+  if in_quotes {
+    return false;
+  }
+  on_part(&s[start..]);
+  true
+}
+pub(crate) fn unquote_http_string(v: &str) -> Option<Cow<'_, str>> {
+  let rest = v.strip_prefix('"')?;
+  let mut out: Option<String> = None;
+  let mut chars = rest.char_indices();
+  while let Some((i, c)) = chars.next() {
+    match c {
+      '\\' => {
+        let (_, esc) = chars.next()?;
+        let buf = out.get_or_insert_with(|| {
+          let mut s = String::with_capacity(rest.len());
+          s.push_str(&rest[..i]);
+          s
+        });
+        buf.push(esc);
+      }
+      '"' => {
+        return chars.next().is_none().then(|| match out {
+          Some(s) => Cow::Owned(s),
+          None => Cow::Borrowed(&rest[..i]),
+        });
+      }
+      _ => {
+        if let Some(buf) = &mut out {
+          buf.push(c);
+        }
+      }
+    }
+  }
+  None
 }
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression")))]
 pub(crate) fn append_vary_accept_encoding(h: &mut Headers) {
