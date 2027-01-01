@@ -69,6 +69,25 @@ pub(in crate::runtime) fn sanitize_status_text(raw: String) -> Option<String> {
   (!val.is_empty()).then_some(val)
 }
 
+const MAX_EARLY_HINTS_FLUSHES: usize = 8;
+const MAX_EARLY_HINTS_BYTES: usize = 16 * 1024;
+
+#[inline]
+fn is_forbidden_early_hint_header(name: &str) -> bool {
+  let b = name.as_bytes();
+  if b.is_empty() || b.len() > 24 {
+    return false;
+  }
+  let mut low = [0u8; 24];
+  for (d, &c) in low.iter_mut().zip(b) {
+    *d = c.to_ascii_lowercase();
+  }
+  matches!(
+    &low[..b.len()],
+    b"content-length" | b"transfer-encoding" | b"set-cookie" | b"connection" | b"keep-alive" | b"proxy-authenticate" | b"proxy-authorization" | b"proxy-connection" | b"te" | b"trailer" | b"upgrade"
+  )
+}
+
 pub struct HttpResponseData {
   pub status: u16,
   pub status_text: Option<String>,
@@ -76,6 +95,7 @@ pub struct HttpResponseData {
   pub body: FinalizedBody,
   pub force_close: bool,
   pub trailers: Option<ResponseTrailers>,
+  pub early_hints: Vec<Headers>,
 }
 
 macro_rules! fwd_body {
@@ -87,7 +107,12 @@ macro_rules! fwd_body {
 impl HttpResponseData {
   #[inline]
   pub fn new(status: u16, body: impl Into<Bytes>) -> Self {
-    Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_bytes(body.into()), force_close: false, trailers: None }
+    Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_bytes(body.into()), force_close: false, trailers: None, early_hints: Vec::new() }
+  }
+
+  #[inline]
+  pub fn early_hints(&self) -> &[Headers] {
+    &self.early_hints
   }
 
   pub fn trailers(&self) -> Option<Headers> {
@@ -140,6 +165,7 @@ impl HttpResponseData {
 
 struct ResponseInner {
   data: HttpResponseData,
+  early_hints_bytes: usize,
 }
 
 impl ResponseInner {
@@ -156,6 +182,8 @@ impl ResponseInner {
 struct ResponseSlot {
   finalized: AtomicBool,
   inner: Mutex<ResponseInner>,
+  #[cfg(not(target_arch = "wasm32"))]
+  early_hints_sink: Option<crate::runtime::server::EarlyHintsSink>,
 }
 
 impl ResponseSlot {
@@ -259,7 +287,72 @@ macro_rules! fwd_batch {
 impl Response {
   #[inline]
   pub fn new() -> Self {
-    Self { slot: Arc::new(ResponseSlot { finalized: AtomicBool::new(false), inner: Mutex::new(ResponseInner { data: HttpResponseData::new(200, Bytes::new()) }) }) }
+    Self {
+      slot: Arc::new(ResponseSlot {
+        finalized: AtomicBool::new(false),
+        inner: Mutex::new(ResponseInner { data: HttpResponseData::new(200, Bytes::new()), early_hints_bytes: 0 }),
+        #[cfg(not(target_arch = "wasm32"))]
+        early_hints_sink: None,
+      }),
+    }
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  pub(in crate::runtime) fn new_with_early_hints(early_hints_sink: Option<crate::runtime::server::EarlyHintsSink>) -> Self {
+    Self {
+      slot: Arc::new(ResponseSlot { finalized: AtomicBool::new(false), inner: Mutex::new(ResponseInner { data: HttpResponseData::new(200, Bytes::new()), early_hints_bytes: 0 }), early_hints_sink }),
+    }
+  }
+
+  /// Validates, records, and immediately flushes an RFC 8297 HTTP `103 Early Hints` interim response block.
+  pub fn write_early_hints<I, K, V>(&self, headers: I) -> Res<&Self>
+  where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+  {
+    ensure!(!self.is_finalized(), ServerError::internal("cannot write early hints after response is finalized"));
+    let mut block = Headers::new();
+    let mut block_bytes = 0usize;
+    let mut count = 0usize;
+    for (k, v) in headers {
+      let name = k.as_ref();
+      let raw_val = v.as_ref();
+      ensure!(cordis_integrity::is_valid_http_token(name), ServerError::internal("invalid early-hints header name"));
+      ensure!(!is_forbidden_early_hint_header(name), ServerError::internal("forbidden early-hints header"));
+      ensure!(cordis_integrity::is_valid_http_field_value(raw_val), ServerError::internal("invalid early-hints header value"));
+      let val = cordis_http::sanitize_header_value(raw_val);
+      let trimmed = val.trim_matches(|c| c == ' ' || c == '\t');
+      block_bytes = block_bytes.saturating_add(name.len() + trimmed.len() + 4);
+      ensure!(block_bytes <= MAX_EARLY_HINTS_BYTES, ServerError::internal("early-hints byte limit exceeded"));
+      block.append(name, trimmed);
+      count += 1;
+    }
+    if count == 0 {
+      return Ok(self);
+    }
+    let mut g = lock(&self.slot.inner);
+    ensure!(!self.slot.finalized.load(Ordering::Acquire), ServerError::internal("cannot write early hints after response is finalized"));
+    ensure!(g.data.early_hints.len() < MAX_EARLY_HINTS_FLUSHES, ServerError::internal("early-hints flush limit exceeded"));
+    let new_total = g.early_hints_bytes.saturating_add(block_bytes);
+    ensure!(new_total <= MAX_EARLY_HINTS_BYTES, ServerError::internal("early-hints byte limit exceeded"));
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(sink) = self.slot.early_hints_sink.as_ref() {
+      sink.flush(&block)?;
+    }
+    g.early_hints_bytes = new_total;
+    g.data.early_hints.push(block);
+    Ok(self)
+  }
+
+  /// Validates, records, and flushes an RFC 8297 HTTP `103 Early Hints` block containing `Link` headers.
+  pub fn write_early_hints_links<I, S>(&self, links: I) -> Res<&Self>
+  where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+  {
+    self.write_early_hints(links.into_iter().map(|v| ("link", v)))
   }
 
   pub fn batch<R>(&self, f: impl FnOnce(&mut ResponseBatch<'_>) -> R) -> R {
@@ -408,6 +501,7 @@ impl Response {
       dst.set_status(d.status);
       dst.status_text = d.status_text.or_else(|| dst.status_text.take());
       dst.headers.extend_from(&d.headers);
+      dst.early_hints.extend(d.early_hints);
       dst.force_close |= d.force_close;
       (dst.body, dst.trailers, *fin) = (d.body, d.trailers, true);
     });
@@ -490,9 +584,75 @@ impl cordis_ssr::SsrHeaderSink for HttpResponseData {
 }
 
 #[cfg(feature = "ssr")]
+fn early_hints_has_link(early_hints: &[Headers], link: &str) -> bool {
+  early_hints.iter().any(|h| h.get_all_iter("link").any(|v| v == link))
+}
+
+#[cfg(feature = "ssr")]
+struct DedupSsrHeaderSink<'a>(&'a mut HttpResponseData);
+
+#[cfg(feature = "ssr")]
+impl cordis_ssr::SsrHeaderSink for DedupSsrHeaderSink<'_> {
+  fn set_status(&mut self, status: u16) {
+    self.0.set_status(status);
+  }
+  fn has_header(&self, name: &str) -> bool {
+    self.0.headers.contains(name)
+  }
+  fn set_header(&mut self, name: &str, value: &str) {
+    if name.eq_ignore_ascii_case("link") && early_hints_has_link(&self.0.early_hints, value) {
+      return;
+    }
+    self.0.headers.set_sanitized(name, value);
+  }
+  fn append_header(&mut self, name: &str, value: &str) {
+    if name.eq_ignore_ascii_case("link") && early_hints_has_link(&self.0.early_hints, value) {
+      return;
+    }
+    self.0.headers.append_sanitized(name, value);
+  }
+}
+
+#[cfg(feature = "ssr")]
+fn collect_ssr_early_hint_links(opts: &cordis_ssr::RenderOptions, extra_links: &[String]) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut push_unique = |hdr: String| {
+    if !hdr.is_empty() && !out.iter().any(|existing: &String| existing == &hdr) {
+      out.push(hdr);
+    }
+  };
+  if opts.emit_link_headers {
+    for s in &opts.bootstrap_scripts {
+      if let Some(hdr) = cordis_ssr::format_link_header(&s.src, "preload", Some("script"), s.crossorigin.as_deref()) {
+        push_unique(hdr);
+      }
+    }
+    for m in &opts.bootstrap_modules {
+      if let Some(hdr) = cordis_ssr::format_link_header(&m.src, "modulepreload", None, m.crossorigin.as_deref()) {
+        push_unique(hdr);
+      }
+    }
+  }
+  for l in extra_links {
+    push_unique(l.clone());
+  }
+  out
+}
+
+#[cfg(feature = "ssr")]
 impl Response {
   fn apply_ssr_options_inner(d: &mut HttpResponseData, opts: &cordis_ssr::RenderOptions) {
-    opts.apply_response_headers_to(d);
+    if d.early_hints.is_empty() {
+      opts.apply_response_headers_to(d);
+    } else {
+      opts.apply_response_headers_to(&mut DedupSsrHeaderSink(d));
+    }
+  }
+
+  /// Flushes validated `Link` preload headers derived from `RenderOptions` as HTTP `103 Early Hints`.
+  pub fn write_early_hints_ssr_options(&self, opts: &cordis_ssr::RenderOptions) -> Res<&Self> {
+    let links = collect_ssr_early_hint_links(opts, &[]);
+    self.write_early_hints_links(&links)
   }
 
   pub fn set_html_with_options(&self, html: impl Into<String>, opts: &cordis_ssr::RenderOptions) -> &Self {
@@ -503,7 +663,9 @@ impl Response {
     self.finish_with(
       |d| {
         for hdr in link_headers {
-          cordis_ssr::SsrHeaderSink::append_header(d, "link", hdr);
+          if d.early_hints.is_empty() || !early_hints_has_link(&d.early_hints, hdr) {
+            cordis_ssr::SsrHeaderSink::append_header(d, "link", hdr);
+          }
         }
         cordis_ssr::apply_html_security_headers_to(d, nonce, nonce_policy);
       },
@@ -540,6 +702,15 @@ impl Response {
 
   pub async fn set_html_stream_prepared(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> Res<&Self> {
     Self::resolve_ssr_nonce(&mut opts)?;
+    Ok(self.set_prepared_stream(cordis_ssr::prepare_stream_with_options(html, opts).await.map_err(|e| ServerError::internal(e.to_string()))?))
+  }
+
+  /// Flushes validated preload `Link` headers as HTTP `103 Early Hints` before awaiting
+  /// `cordis_ssr::prepare_stream_with_options`, avoiding duplicate `Link` headers on the final response.
+  pub async fn set_html_stream_prepared_with_early_hints(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions, link_headers: &[String]) -> Res<&Self> {
+    Self::resolve_ssr_nonce(&mut opts)?;
+    let links = collect_ssr_early_hint_links(&opts, link_headers);
+    self.write_early_hints_links(&links)?;
     Ok(self.set_prepared_stream(cordis_ssr::prepare_stream_with_options(html, opts).await.map_err(|e| ServerError::internal(e.to_string()))?))
   }
 

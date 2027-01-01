@@ -1132,6 +1132,7 @@ async fn stream_compression_respects_threshold_for_sized_streams_and_static_file
               body: FinalizedBody::Stream { stream: s, content_length: Some(len) },
               force_close: false,
               trailers: None,
+              early_hints: Vec::new(),
             }))
           })
         }),
@@ -1966,7 +1967,7 @@ async fn static_files_head_finalizes_without_opening_stream_or_triggering_fallba
   let etag = h200.header("etag").unwrap();
   assert!(h200.header("content-type").is_some_and(|ct| ct.starts_with("text/plain")));
   for (req, status, exp_hdrs) in [
-    (TestRequest::head("/hello.txt").header("range", "bytes=2-5"), 206, &[("content-range", Some("bytes 2-5/10")), ("content-length", Some("4"))][..]),
+    (TestRequest::head("/hello.txt").header("range", "bytes=2-5"), 200, &[("content-range", None), ("content-length", Some("10")), ("accept-ranges", Some("bytes"))][..]),
     (TestRequest::head("/hello.txt").header("if-none-match", &etag), 304, &[]),
     (TestRequest::head("/hello.txt").header("accept-encoding", "gzip"), 200, &[("content-encoding", Some("gzip")), ("content-length", Some("7"))]),
   ] {
@@ -2480,6 +2481,68 @@ async fn static_files_range_unit_is_case_insensitive() {
     let r = send_get_hdr(&app.server, "/sample.txt", "range", range).await;
     assert_eq!((r.status, r.header("content-range").as_deref(), r.header("content-length").as_deref(), r.body.as_slice()), (206, Some("bytes 0-10/16"), Some("11"), &b"0123456789a"[..]));
   }
+  app.dispose().await;
+}
+
+#[cfg(feature = "static-files")]
+#[tokio::test]
+async fn head_and_non_get_file_requests_ignore_range_per_rfc9110() {
+  let app = StaticApp::no_comp("cordis-head-range-rfc9110", &[("sample.txt", b"0123456789")], |c| c.fallthrough = false).await;
+  let etag = send(&app.server, TestRequest::head("/sample.txt")).await.header("etag").unwrap();
+
+  // Valid and unsatisfiable Range headers on HEAD must be ignored (200 OK, empty body, full Content-Length, no Content-Range).
+  for range in ["bytes=2-5", "bytes=99-100"] {
+    let r = send(&app.server, TestRequest::head("/sample.txt").header("range", range)).await;
+    assert_eq!((r.status, r.body.is_empty(), r.header("content-length").as_deref(), r.header("accept-ranges").as_deref(), r.header("content-range")), (200, true, Some("10"), Some("bytes"), None));
+  }
+
+  // HEAD with both If-None-Match and Range still evaluates preconditions and returns 304 Not Modified.
+  let r304 = send(&app.server, TestRequest::head("/sample.txt").header("if-none-match", &etag).header("range", "bytes=2-5")).await;
+  assert_eq!((r304.status, r304.body.is_empty(), r304.header("content-range")), (304, true, None));
+
+  // GET range negotiation stays unchanged (206 for valid, 416 for unsatisfiable).
+  let g206 = send_get_hdr(&app.server, "/sample.txt", "range", "bytes=2-5").await;
+  assert_eq!((g206.status, g206.header("content-range").as_deref(), g206.header("content-length").as_deref(), g206.body.as_slice()), (206, Some("bytes 2-5/10"), Some("4"), &b"2345"[..]));
+  let g416 = send_get_hdr(&app.server, "/sample.txt", "range", "bytes=99-100").await;
+  assert_eq!((g416.status, g416.header("content-range").as_deref()), (416, Some("bytes */10")));
+
+  // Single-file serving via Response::send_file also ignores Range on HEAD and non-GET (POST) methods.
+  let tmp = TempDir::new("cordis-head-range-single");
+  write_files(tmp.path(), &[("sample.txt", b"0123456789")]);
+  let single_ctx = Context::new();
+  let single_srv = Server::new_in_memory(&single_ctx, no_comp_cfg()).unwrap();
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let root_url = url::Url::from_directory_path(tmp.path()).unwrap().to_string();
+  let opts = cordis_server::SendFileOptions::new().with_root(root_url);
+  let (fs_h, opts_h) = (fs.clone(), opts.clone());
+  single_srv
+    .head_async(&single_ctx, "/single", move |req, res| {
+      let (fs, opts) = (fs_h.clone(), opts_h.clone());
+      async move {
+        res.send_file(&req, &fs, "sample.txt", &opts).await?;
+        Ok(())
+      }
+    })
+    .unwrap();
+  single_srv
+    .post_async(&single_ctx, "/single", move |req, res| {
+      let (fs, opts) = (fs.clone(), opts.clone());
+      async move {
+        res.send_file(&req, &fs, "sample.txt", &opts).await?;
+        Ok(())
+      }
+    })
+    .unwrap();
+  let head_single = inject_raw(&single_srv, "HEAD", "/single", &[("range", "bytes=0-3")]).await;
+  assert_eq!(
+    (head_single.status, head_single.headers.get("content-length"), head_single.headers.get("accept-ranges"), head_single.headers.get("content-range")),
+    (200, Some("10"), Some("bytes"), None)
+  );
+  let post_single = inject_raw(&single_srv, "POST", "/single", &[("range", "bytes=99-100")]).await;
+  assert_eq!((post_single.status, post_single.headers.get("content-length"), post_single.headers.get("content-range"), post_single.body_bytes()), (200, Some("10"), None, Some(&b"0123456789"[..])));
+
+  dispose(&single_ctx).await;
   app.dispose().await;
 }
 

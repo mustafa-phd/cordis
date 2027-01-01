@@ -232,10 +232,12 @@ pub(super) async fn execute_http_pipeline(state: &Arc<ServerState>, req: Request
   let Some(guard) = state.try_acquire_active() else {
     return overload_503_response();
   };
-  execute_http_pipeline_guarded(state, &state.load_dispatch(), req, hbytes, guard).await
+  execute_http_pipeline_guarded(state, &state.load_dispatch(), req, hbytes, guard, None).await
 }
 
-pub(super) async fn execute_http_pipeline_guarded(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: Request, hbytes: usize, guard: ActiveGuard<'_>) -> HttpResponseData {
+pub(super) async fn execute_http_pipeline_guarded(
+  state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: Request, hbytes: usize, guard: ActiveGuard<'_>, early_hints: Option<super::EarlyHintsSink>,
+) -> HttpResponseData {
   if let Some(early) = check_early_reject(state, hbytes, true) {
     return early;
   }
@@ -259,7 +261,7 @@ pub(super) async fn execute_http_pipeline_guarded(state: &Arc<ServerState>, snap
   });
   #[cfg(feature = "compression")]
   let ae = (state.config.compression.enabled && has_headers).then(|| req.headers().get_ntex_joined(&header::ACCEPT_ENCODING)).flatten();
-  let (is_head, res, mut on_send_ran) = (req.method().as_bytes() == b"HEAD", Response::new(), false);
+  let (is_head, res, mut on_send_ran) = (req.method().as_bytes() == b"HEAD", Response::new_with_early_hints(early_hints), false);
   let has_global = state.flags.has_global_hooks.load(Ordering::Acquire);
   let mut dl = if has_global && state.flags.has_route_timeout_override.load(Ordering::Acquire) {
     RequestDeadline::from_ms(state.config.request_timeout_ms, true)

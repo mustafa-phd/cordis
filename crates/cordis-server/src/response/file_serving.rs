@@ -641,7 +641,7 @@ impl<'a> FileRequest<'a> {
         PreconditionOutcome::Proceed => {}
       }
     }
-    let range = match self.accept_ranges.then(|| self.req_hdrs.and_then(|h| h.get_ntex_joined(&header::RANGE))).flatten() {
+    let range = match (self.accept_ranges && self.is_get_or_head && !self.is_head).then(|| self.req_hdrs.and_then(|h| h.get_ntex_joined(&header::RANGE))).flatten() {
       Some(rh) if self.req_hdrs.is_some_and(|h| if_range_matches(h, etag_str, last_mod.is_some().then_some(s.mtime_ms))) => match parse_single_byte_range(&rh, s.size) {
         Ok(r) => r,
         Err(_) => return Ok(FileResponseOutcome(FileResponseOutcomeInner::RangeNotSatisfiable { total: s.size })),
