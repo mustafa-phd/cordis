@@ -4576,3 +4576,128 @@ async fn declarative_provide_contention_races_concurrent_restart_and_update_no_l
   }
   Ok(())
 }
+
+#[tokio::test]
+async fn service_visibility_private_subtree_isolation_watchers_and_snapshot() -> Result<(), CoreError> {
+  struct PrivSvc(u32);
+  impl Service for PrivSvc {
+    const NAME: &'static str = "vis/priv-svc";
+    type Metadata = ();
+  }
+  struct PrivFac(u32);
+  impl Service for PrivFac {
+    const NAME: &'static str = "vis/priv-fac";
+    type Metadata = ();
+  }
+  struct PrivAsyncFac(u32);
+  impl Service for PrivAsyncFac {
+    const NAME: &'static str = "vis/priv-async-fac";
+    type Metadata = ();
+  }
+  struct PrivMulti(u32);
+  impl Service for PrivMulti {
+    const NAME: &'static str = "vis/priv-multi";
+    type Metadata = ();
+  }
+  struct PubSvc(u32);
+  impl Service for PubSvc {
+    const NAME: &'static str = "vis/pub-svc";
+    type Metadata = ();
+  }
+
+  let root_handle = cordis_core::RootHandle::new();
+  let root = root_handle.context();
+  let _d_pub = root.provide(Arc::new(PubSvc(1)))?;
+
+  let owner_ctx_slot: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+  let child_ctx_slot: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+  let child_fiber_slot: Arc<Mutex<Option<cordis_core::Fiber>>> = Arc::new(Mutex::new(None));
+  let (oc, cc, cf) = (Arc::clone(&owner_ctx_slot), Arc::clone(&child_ctx_slot), Arc::clone(&child_fiber_slot));
+  let owner = root.use_component(
+    Component::new(move |ctx| {
+      ctx.provide_private(Arc::new(PrivSvc(42)))?;
+      ctx.provide_named_private("vis/priv-named", Arc::new(99u32))?;
+      ctx.provide_private_factory::<PrivFac, _>(cordis_core::MultiLifetime::Lazy, |_| Ok(Arc::new(PrivFac(7))))?;
+      ctx.provide_private_factory_async::<PrivAsyncFac, _, _>(cordis_core::MultiLifetime::Lazy, |_| async { Ok(Arc::new(PrivAsyncFac(8))) })?;
+      ctx.provide_named_private_alias("vis/priv-alias", PrivSvc::NAME)?;
+      ctx.provide_multi_private(Arc::new(PrivMulti(10)), 0)?;
+      *oc.lock().unwrap() = Some(ctx.clone());
+      let cc2 = Arc::clone(&cc);
+      let child_f = ctx.use_component(
+        Component::new(move |cctx| {
+          *cc2.lock().unwrap() = Some(cctx);
+          Ok(EffectOutput::None)
+        })
+        .with_name("priv-child")
+        .with_inject(Inject::empty().require::<PrivSvc>().require::<PrivFac>().require::<PrivAsyncFac>().with_name("vis/priv-alias").with_name("vis/priv-named").optional::<PrivMulti>()),
+      )?;
+      *cf.lock().unwrap() = Some(child_f);
+      Ok(EffectOutput::None)
+    })
+    .with_name("priv-owner"),
+  )?;
+  owner.await_active().await?;
+  let child_fiber = child_fiber_slot.lock().unwrap().clone().expect("priv-child spawned");
+  child_fiber.await_active().await?;
+  root.flush().await;
+
+  // Sibling fiber waiting on PrivSvc must remain Pending (private service does not wake or bind siblings).
+  let sibling_waiter = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("priv-sibling-waiter").require::<PrivSvc>())?;
+  assert_eq!(sibling_waiter.settle().await, FiberSnapshot::Pending { missing: vec![PrivSvc::NAME.to_owned()], contended: Vec::new() });
+
+  // Active sibling fiber cannot resolve private services.
+  let sibling_ctx_slot: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+  let sc = Arc::clone(&sibling_ctx_slot);
+  let sibling = root.use_component(
+    Component::new(move |ctx| {
+      *sc.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    })
+    .with_name("priv-sibling")
+    .with_inject(Inject::empty().optional::<PrivSvc>().optional::<PrivFac>().optional::<PrivAsyncFac>().optional_name("vis/priv-alias").optional_name("vis/priv-named").optional::<PrivMulti>()),
+  )?;
+  sibling.await_active().await?;
+
+  let owner_ctx = owner_ctx_slot.lock().unwrap().clone().unwrap();
+  let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+  let sibling_ctx = sibling_ctx_slot.lock().unwrap().clone().unwrap();
+
+  // Owner and descendant resolve all private services (including repeated TLS fast-path hits).
+  for ctx in [&owner_ctx, &child_ctx] {
+    for _ in 0..4 {
+      assert_eq!(ctx.service::<PrivSvc>()?.0, 42);
+    }
+    assert_eq!(*ctx.service_named::<u32>("vis/priv-named")?, 99);
+    assert_eq!(ctx.service::<PrivFac>()?.0, 7);
+    assert_eq!(ctx.service_async::<PrivAsyncFac>().await?.0, 8);
+    assert_eq!(ctx.service_named::<PrivSvc>("vis/priv-alias")?.0, 42);
+    assert_eq!(ctx.multi_services::<PrivMulti>()?.iter().map(|s| s.0).collect::<Vec<_>>(), vec![10]);
+    assert_eq!(root.service::<PubSvc>()?.0, 1);
+    assert!(ctx.service_provider(PrivSvc::NAME).is_some());
+  }
+
+  // Sibling and root (parent) cannot see private services.
+  for ctx in [&sibling_ctx, root] {
+    assert!(matches!(ctx.service::<PrivSvc>(), Err(CoreError::NotProvided(_))));
+    assert!(ctx.get_service::<PrivSvc>().is_none());
+    assert!(matches!(ctx.service_named::<u32>("vis/priv-named"), Err(CoreError::NotProvided(_))));
+    assert!(matches!(ctx.service::<PrivFac>(), Err(CoreError::NotProvided(_))));
+    assert!(matches!(ctx.service_async::<PrivAsyncFac>().await, Err(CoreError::NotProvided(_))));
+    assert!(matches!(ctx.service_named::<PrivSvc>("vis/priv-alias"), Err(CoreError::NotProvided(_))));
+    assert!(ctx.multi_services::<PrivMulti>()?.is_empty());
+    assert!(ctx.service_provider(PrivSvc::NAME).is_none());
+  }
+
+  // ContainerSnapshot accurately reports Public vs Private visibility.
+  let snap = root_handle.container_snapshot();
+  let pub_info = snap.services.iter().find(|s| s.name == PubSvc::NAME).expect("PubSvc in snapshot");
+  assert_eq!(pub_info.visibility, cordis_core::ServiceVisibility::Public);
+  let priv_info = snap.services.iter().find(|s| s.name == PrivSvc::NAME).expect("PrivSvc in snapshot");
+  assert_eq!(priv_info.visibility, cordis_core::ServiceVisibility::Private);
+
+  sibling.dispose().await?;
+  sibling_waiter.dispose().await?;
+  owner.dispose().await?;
+  root.flush().await;
+  Ok(())
+}

@@ -1,9 +1,9 @@
 use super::{
-  CombinedLease, Scoped, Service, ValueCheckFn,
+  CombinedLease, Scoped, Service, ServiceVisibility, ValueCheckFn,
   init::{AsyncFactoryFn, LazyFactoryFn, LazySlot},
   registry::{
-    BindingChain, HopChecks, MakeWeakFn, NamedSlotLookup, PreparedSlotLookup, SVC_SHARDS, SVC_TLS_ANCESTOR_ADM, SVC_TLS_CACHE, SVC_TLS_COMBINED, SVC_TLS_FAST_WEAK, SVC_TLS_SETS, SVC_TLS_SKIP_ADM,
-    ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsCold, SvcTlsHot, TlsCacheMeta, TypedEntry, empty_hop_checks, provider_visible_to, svc_tls_set,
+    BindingChain, HopChecks, MakeLeaseFn, NamedSlotLookup, PreparedSlotLookup, SVC_SHARDS, SVC_TLS_ANCESTOR_ADM, SVC_TLS_CACHE, SVC_TLS_COMBINED, SVC_TLS_DROP_GEN, SVC_TLS_FAST_WEAK, SVC_TLS_SETS,
+    SVC_TLS_SKIP_ADM, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsCold, SvcTlsHot, TlsCacheMeta, TypedEntry, empty_hop_checks, provider_visible_to, svc_tls_set,
   },
 };
 use crate::{
@@ -30,7 +30,7 @@ struct AsyncSlotTarget {
   slow_alias: Option<bool>,
 }
 
-struct FastWeakEntry {
+struct FastLeaseEntry {
   shard_ver: u64,
   weak: Weak<dyn Any + Send + Sync>,
   combined: bool,
@@ -106,9 +106,9 @@ impl ServiceRegistryInner {
   #[cold]
   #[inline(never)]
   pub(super) fn checked_resolve_hashed<T: Any + Send + Sync + 'static, R>(
-    &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_weak: Option<MakeWeakFn>, f: impl FnOnce(&AnyArc, &T) -> R,
+    &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_lease: Option<MakeLeaseFn>, f: impl FnOnce(&AnyArc, &T) -> R,
   ) -> Result<R, CoreError> {
-    self.resolve_slot_hashed(ctx, name, name_hash, typed, make_weak, |val, chk| Self::check_and_apply(ctx, name, val, chk, f))
+    self.resolve_slot_hashed(ctx, name, name_hash, typed, make_lease, |val, chk| Self::check_and_apply(ctx, name, val, chk, f))
   }
   pub(super) fn resolve_named_scoped<S: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64) -> Result<Scoped<S>, CoreError> {
     self.checked_resolve_hashed::<S, _>(ctx, name, name_hash, None, None, |v, _| Self::to_scoped::<S>(ctx, name, v))?
@@ -144,7 +144,10 @@ impl ServiceRegistryInner {
       .resolve_named_slot(
         check_ctx,
         NamedSlotLookup { shard_idx: self.shard_idx(hash_str_const(name), realm), name, realm, allow_unmaterialized_lazy: true },
-        |e| e.provider.is_ready() || (!strict && e.provider.is_ancestor_of(check_ctx.fiber())),
+        |e| match e.visibility {
+          ServiceVisibility::Public => e.provider.is_ready() || (!strict && e.provider.is_ancestor_of(check_ctx.fiber())),
+          ServiceVisibility::Private => e.provider.is_ancestor_of(check_ctx.fiber()) && (!strict || e.provider.is_ready()),
+        },
         |b, ch, val, chk, _, _| Ok(val.is_none_or(|v| chk.is_none_or(|c| c(v.as_ref(), check_ctx))).then(|| ch.unwrap_or_else(|| BindingChain::single(Arc::clone(b))))),
       )
       .ok()
@@ -173,7 +176,7 @@ impl ServiceRegistryInner {
   #[inline(always)]
   fn lookup_typed_bucket<S: Service, R, F: FnOnce(&AnyArc, &S) -> R>(&self, ctx: &Context, si: usize, realm: RealmId, f: F) -> Result<R, F> {
     self.with_typed_entry::<false, _, _>(si, TypeId::of::<S>(), realm, f, |e, _, f| {
-      if provider_visible_to(e.provider_is_root, &e.provider, ctx)
+      if provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx)
         && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx)))
         && let Some(svc) = e.value.downcast_ref::<S>()
       {
@@ -187,7 +190,7 @@ impl ServiceRegistryInner {
     self
       .with_typed_entry::<false, _, _>(si, TypeId::of::<S>(), realm, (), |e, _, ()| {
         Ok(
-          (provider_visible_to(e.provider_is_root, &e.provider, ctx) && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))))
+          (provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx) && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))))
             .then(|| e.lease_for::<S>(shard).map(Arc::clone))
             .flatten(),
         )
@@ -250,13 +253,12 @@ impl ServiceRegistryInner {
         .try_with(|c| {
           let si = set_idx & (SVC_TLS_SETS - 1);
           let (hots, colds) = (&c.hot[si], &c.cold[si]);
-          for i in 0..2 {
-            if let Some(hit) = self.check_fast_slot(ctx, &hots[i], &colds[i], name_hash, tid, ctx_ptr) {
-              if i == 1 {
-                c.promote_way1(si);
-              }
-              return Some(hit);
-            }
+          if let Some(hit) = self.check_fast_slot(ctx, &hots[0], &colds[0], name_hash, tid, ctx_ptr) {
+            return Some(hit);
+          }
+          if let Some(hit) = self.check_fast_slot(ctx, &hots[1], &colds[1], name_hash, tid, ctx_ptr) {
+            c.promote_way1(si);
+            return Some(hit);
           }
           None
         })
@@ -321,7 +323,7 @@ impl ServiceRegistryInner {
     };
     drop(old);
     if promoted && binding.ctx.fiber().is_ready() {
-      self.notify_service_change(&binding.ctx, &binding.name, binding.realm);
+      self.notify_service_change(&binding.ctx, &binding.name, binding.realm, binding.visibility);
     }
     Ok(out)
   }
@@ -336,7 +338,7 @@ impl ServiceRegistryInner {
     self.promote_lazy_slot(binding, &val)
   }
   #[inline]
-  fn populate_tls_cache(&self, ctx: &Context, l: &SlotLookup<'_>, tid: TypeId, shard_idx: usize, fast_weak: Option<FastWeakEntry>) {
+  fn populate_tls_cache(&self, ctx: &Context, l: &SlotLookup<'_>, tid: TypeId, shard_idx: usize, fast_lease: Option<FastLeaseEntry>) {
     if l.tls_meta.adm_fiber_id == u64::MAX {
       return;
     }
@@ -346,6 +348,9 @@ impl ServiceRegistryInner {
     }
     let ctx_ptr = ctx.inner_ptr();
     _ = SVC_TLS_CACHE.try_with(|c| {
+      if SVC_TLS_DROP_GEN.load(Ordering::Relaxed) != c.drop_gen.get() {
+        c.sweep_other_registries(self.id);
+      }
       let set_idx = svc_tls_set(self.id, l.name_hash, ctx_ptr);
       let (hots, colds) = (&c.hot[set_idx], &c.cold[set_idx]);
       let way_idx = if let Some(i) = (0..2).find(|&i| hots[i].ctx_ptr.get() == ctx_ptr && hots[i].tid.get() == tid && colds[i].reg_id.get() == self.id) {
@@ -366,8 +371,8 @@ impl ServiceRegistryInner {
       co.adm_ep_tag.set(l.tls_meta.struct_ep ^ l.tls_meta.svc_ep.rotate_left(32));
       h.ctx_ptr.set(ctx_ptr);
       let base = (shard_idx as u32) | ((l.tls_meta.require_active as u32) << 31) | if is_ancestor { SVC_TLS_ANCESTOR_ADM } else { 0 };
-      let (flags, w) = match fast_weak {
-        Some(FastWeakEntry { shard_ver, weak, combined, skip_adm }) => {
+      let (flags, w_arc) = match fast_lease {
+        Some(FastLeaseEntry { shard_ver, weak, combined, skip_adm }) => {
           h.shard_ver.set(shard_ver);
           let extra = SVC_TLS_FAST_WEAK | if combined { SVC_TLS_COMBINED } else { 0 } | if skip_adm { SVC_TLS_SKIP_ADM } else { 0 };
           (base | extra, Some(weak))
@@ -375,7 +380,7 @@ impl ServiceRegistryInner {
         None => (base, None),
       };
       co.adm_ancestor.replace(l.tls_meta.adm_ancestor.clone());
-      h.weak.replace(w);
+      h.weak.replace(w_arc);
       h.shard_and_flags.set(flags);
     });
   }
@@ -424,18 +429,18 @@ impl ServiceRegistryInner {
     let tid = l.typed?;
     self
       .with_typed_entry::<true, _, _>(si, tid, l.realm, (), |e, ver, ()| {
-        if !provider_visible_to(e.provider_is_root, &e.provider, ctx) {
+        if !provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx) {
           return Ok(None);
         }
-        let always_vis = e.provider_is_root || (e.provider.is_derived_root() && e.provider.is_ready()) || e.provider.is_ancestor_of(ctx.fiber());
-        let fast_weak = (always_vis && e.check.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver)
+        let always_vis = e.provider_is_root || (e.visibility == ServiceVisibility::Public && e.provider.is_derived_root() && e.provider.is_ready()) || e.provider.is_ancestor_of(ctx.fiber());
+        let fast_lease = (always_vis && e.check.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver)
           .then(|| {
             let shard = SVC_TLS_CACHE.try_with(super::registry::SvcTlsCache::lease_shard).unwrap_or(0);
             let skip_adm = l.tls_meta.adm_ancestor.is_none() && (ctx.inner.is_root_fiber || ctx.inner.is_derived_root || ctx.ptr_eq(&e.provider_ctx));
-            l.make_weak.and_then(|mk| mk(e, shard, ctx)).map(|(weak, combined)| FastWeakEntry { shard_ver: ver, weak, combined, skip_adm })
+            l.make_lease.and_then(|mk| mk(e, shard, ctx)).map(|(weak, combined)| FastLeaseEntry { shard_ver: ver, weak, combined, skip_adm })
           })
           .flatten();
-        self.populate_tls_cache(ctx, l, tid, si, fast_weak);
+        self.populate_tls_cache(ctx, l, tid, si, fast_lease);
         Ok(Some((Arc::clone(&e.value), e.check)))
       })
       .ok()
@@ -499,7 +504,7 @@ impl ServiceRegistryInner {
     self.resolve_named_slot(
       ctx,
       NamedSlotLookup { shard_idx: si, name: l.name, realm: l.realm, allow_unmaterialized_lazy: false },
-      |e| provider_visible_to(e.provider_is_root, &e.provider, ctx),
+      |e| provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx),
       |_, _, val, chk, typed_key, slow_alias| {
         self.cache_slow_typed(ctx, si, l, typed_key, slow_alias);
         f(val.ok_or_else(|| CoreError::NotProvided(l.name.to_owned()))?, chk)
@@ -519,12 +524,12 @@ impl ServiceRegistryInner {
   }
   #[inline]
   fn resolve_slot_hashed<R>(
-    &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_weak: Option<MakeWeakFn>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>,
+    &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_lease: Option<MakeLeaseFn>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>,
   ) -> Result<R, CoreError> {
     let (realm, tls_meta, af) = Self::prepare_slot_lookup(ctx, name, name_hash)?;
     let miss = || CoreError::NotProvided(name.to_owned());
     let mut f = Some(f);
-    let lookup = SlotLookup { name, name_hash, typed, make_weak, realm, isolate_id: ctx.inner.isolate_id, tls_meta };
+    let lookup = SlotLookup { name, name_hash, typed, make_lease, realm, isolate_id: ctx.inner.isolate_id, tls_meta };
     if let Some(res) = self.with_slot_and_cache(ctx, &lookup, |val, chk| f.take().ok_or_else(miss)?(val, chk))? {
       return Ok(res);
     }
@@ -540,14 +545,14 @@ impl ServiceRegistryInner {
       guard
         .get(name, realm)
         .and_then(|c| c.load_full())
-        .filter(|e| !matches!(e.data, SlotData::Reserved) && provider_visible_to(e.provider_is_root, &e.provider, ctx))
+        .filter(|e| !matches!(e.data, SlotData::Reserved) && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx))
         .map(|e| (Arc::clone(&e.binding), e.data.clone(), e.check, e.typed_key))
     };
     let Some((binding, data, check, typed_key)) = loaded else { return Ok(None) };
     match data {
       SlotData::Alias { target, target_hash, target_realm } => Ok(
         self
-          .resolve_alias_or_err(ctx, &binding, check, (&target, target_hash, target_realm), |e| provider_visible_to(e.provider_is_root, &e.provider, ctx))?
+          .resolve_alias_or_err(ctx, &binding, check, (&target, target_hash, target_realm), |e| provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx))?
           .map(|(chain, data, checks)| AsyncSlotTarget { binding: Arc::clone(chain.terminal()), chain: Some(chain), data, checks, value_check: None, typed_key, slow_alias: Some(true) }),
       ),
       other => {
@@ -557,10 +562,10 @@ impl ServiceRegistryInner {
     }
   }
   async fn resolve_slot_hashed_async<T: Any + Send + Sync + 'static>(
-    &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_weak: Option<MakeWeakFn>,
+    &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_lease: Option<MakeLeaseFn>,
   ) -> Result<Scoped<T>, CoreError> {
     let (realm, tls_meta, af_opt) = Self::prepare_slot_lookup(ctx, name, name_hash)?;
-    let l = SlotLookup { name, name_hash, typed, make_weak, realm, isolate_id: ctx.inner.isolate_id, tls_meta };
+    let l = SlotLookup { name, name_hash, typed, make_lease, realm, isolate_id: ctx.inner.isolate_id, tls_meta };
     let si = self.shard_idx(name_hash, realm);
     let to_scoped = |val: &AnyArc, chk| Self::check_and_apply::<T, _>(ctx, name, val, chk, |v, _| Self::to_scoped::<T>(ctx, name, v))?;
     if let Some(Some((val, chk))) = self.lookup_typed_and_cache(ctx, si, &l) {

@@ -470,7 +470,7 @@ impl EventBus {
         Self::push_err(&mut errs, CoreError::from_panic(p, name));
       }
     }
-    errs.map_or(Ok(len.wrapping_sub(skipped)), |e| Err(Box::new(Self::make_agg_err(name, *e))))
+    errs.map_or(Ok(next_i.wrapping_sub(skipped)), |e| Err(Box::new(Self::make_agg_err(name, *e))))
   }
   #[inline]
   fn run_packed_wild_sync<E: EventKey<Mode = SyncMode>>(entries: &[Arc<HookEntry>], fast: &WildSyncFast, scope: &Scope, payload: &E::Payload) -> Result<usize, Box<AggregateError>> {
@@ -502,7 +502,7 @@ impl EventBus {
     let scope = &ctx.inner.scope;
     SyncDepthGuard::with_depth_boxed(
       E::NAME,
-      |tls| match self.try_fast_snap_with_tls::<E, _>(tls, shard, nh, Some(true), |snap| Ok(D::run_fast(shard, snap, scope, arg).unwrap_or_else(|| D::run_entries(self, &snap.entries, scope, arg)))) {
+      || match self.try_fast_snap::<E, _>(shard, nh, Some(true), |snap| Ok(D::run_fast(shard, snap, scope, arg).unwrap_or_else(|| D::run_entries(self, &snap.entries, scope, arg)))) {
         Ok(Some(res)) => res,
         Ok(None) => Ok(0),
         Err(()) => self.emit_sync_miss::<E, D>(shard, ctx, arg),
@@ -656,7 +656,7 @@ impl EventBus {
     let scope = &ctx.inner.scope;
     SyncDepthGuard::with_depth(
       E::NAME,
-      |tls| match self.try_fast_snap_with_tls::<E, _>(tls, shard, nh, Some(true), |snap| {
+      || match self.try_fast_snap::<E, _>(shard, nh, Some(true), |snap| {
         Ok(Self::run_fast_collect_sync::<E>(shard, snap, scope, payload).unwrap_or_else(|| self.run_sync_collect::<false, E>(Some(&snap.entries), scope, payload).0))
       }) {
         Ok(Some(res)) => res,

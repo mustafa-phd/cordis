@@ -1,5 +1,5 @@
 use super::{
-  CombinedLease, NEXT_BINDING_ID, NEXT_REG_ID, Scoped, Service, ServiceChangePayload, ServiceEvent, ValueCheckFn,
+  CombinedLease, MultiLifetime, NEXT_BINDING_ID, NEXT_REG_ID, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceVisibility, ValueCheckFn,
   init::{AsyncFactoryFn, AsyncInitCoordinator, FactorySlot, InitCoordinator, LazyFactoryFn, LazySlot},
   typed_check,
 };
@@ -173,14 +173,26 @@ pub(crate) struct ServiceBinding {
   pub(super) name: Arc<str>,
   pub(super) ctx: Context,
   pub(super) realm: RealmId,
+  pub(super) visibility: ServiceVisibility,
   pub(super) val: RwLock<SlotValue>,
   pub(super) base_ver: AtomicU64,
   pub(super) dependents: Mutex<ServiceDependents>,
   release_notify: Notify,
 }
 impl ServiceBinding {
-  fn new(id: u64, name_hash: u64, name: Arc<str>, ctx: Context, realm: RealmId, val: SlotValue) -> Arc<Self> {
-    Arc::new(Self { id, name_hash, name, ctx, realm, val: RwLock::new(val), base_ver: AtomicU64::new(0), dependents: Mutex::new((false, SingleOrMap::Empty)), release_notify: Notify::new() })
+  fn new(id: u64, name_hash: u64, name: Arc<str>, ctx: Context, realm: RealmId, visibility: ServiceVisibility, val: SlotValue) -> Arc<Self> {
+    Arc::new(Self {
+      id,
+      name_hash,
+      name,
+      ctx,
+      realm,
+      visibility,
+      val: RwLock::new(val),
+      base_ver: AtomicU64::new(0),
+      dependents: Mutex::new((false, SingleOrMap::Empty)),
+      release_notify: Notify::new(),
+    })
   }
   pub(super) fn try_add_dependent(&self, fiber: &Fiber, svcs: &ServiceRegistryInner) -> bool {
     let mut d = lock(&self.dependents);
@@ -205,8 +217,11 @@ impl ServiceBinding {
 }
 
 #[inline(always)]
-pub(super) fn provider_visible_to(provider_is_root: bool, provider: &Fiber, ctx: &Context) -> bool {
-  provider_is_root || provider.is_ready() || provider.is_ancestor_of(ctx.fiber())
+pub(super) fn provider_visible_to(provider_is_root: bool, visibility: ServiceVisibility, provider: &Fiber, ctx: &Context) -> bool {
+  match visibility {
+    ServiceVisibility::Public => provider_is_root || provider.is_ready() || provider.is_ancestor_of(ctx.fiber()),
+    ServiceVisibility::Private => provider.is_ancestor_of(ctx.fiber()),
+  }
 }
 pub(super) fn prune_realm_map<V>(map: &mut RealmMap<FastMap<u64, V>>, name: &str, realm: RealmId, rm_id: Option<u64>, keep: Option<fn(&V) -> bool>) {
   if map.get_mut(name, realm).is_some_and(|b| {
@@ -229,6 +244,7 @@ pub(super) fn svc_tls_set(reg_id: u64, name_hash: u64, ctx_ptr: usize) -> usize 
 #[derive(Clone)]
 pub(super) struct SlotEntry {
   pub(super) provider_is_root: bool,
+  pub(super) visibility: ServiceVisibility,
   pub(super) data: SlotData,
   pub(super) typed_key: Option<TypeId>,
   pub(super) check: Option<ValueCheckFn>,
@@ -240,6 +256,7 @@ pub(super) type WeakFiberBuckets = RealmMap<FastMap<u64, WeakFiber>>;
 pub(super) const SVC_SHARDS: usize = 128;
 pub(super) const SVC_TLS_SETS: usize = 16;
 const SVC_TLS_WAYS: usize = 2;
+pub(super) static SVC_TLS_DROP_GEN: AtomicU64 = AtomicU64::new(0);
 
 pub(super) const SVC_TLS_FAST_WEAK: u32 = 1 << 30;
 pub(super) const SVC_TLS_COMBINED: u32 = 1 << 29;
@@ -273,6 +290,7 @@ impl SvcTlsCold {
 }
 pub(super) struct SvcTlsCache {
   lease_shard: Cell<u8>,
+  pub(super) drop_gen: Cell<u64>,
   pub(super) next_way: [Cell<u8>; SVC_TLS_SETS],
   pub(super) hot: [[SvcTlsHot; SVC_TLS_WAYS]; SVC_TLS_SETS],
   pub(super) cold: [[SvcTlsCold; SVC_TLS_WAYS]; SVC_TLS_SETS],
@@ -281,9 +299,54 @@ impl SvcTlsCache {
   const fn empty() -> Self {
     Self {
       lease_shard: Cell::new(u8::MAX),
+      drop_gen: Cell::new(0),
       next_way: [const { Cell::new(0) }; SVC_TLS_SETS],
       hot: [const { [const { SvcTlsHot::empty() }; SVC_TLS_WAYS] }; SVC_TLS_SETS],
       cold: [const { [const { SvcTlsCold::empty() }; SVC_TLS_WAYS] }; SVC_TLS_SETS],
+    }
+  }
+  #[cold]
+  #[inline(never)]
+  pub(super) fn clear_registry(&self, reg_id: u64) {
+    for si in 0..SVC_TLS_SETS {
+      for wi in 0..SVC_TLS_WAYS {
+        if self.cold[si][wi].reg_id.get() == reg_id
+          && let Ok(mut g) = self.hot[si][wi].weak.try_borrow_mut()
+        {
+          *g = None;
+          self.hot[si][wi].ctx_ptr.set(0);
+          self.hot[si][wi].shard_and_flags.set(0);
+          self.cold[si][wi].reg_id.set(0);
+          self.cold[si][wi].adm_fiber_id.set(u64::MAX);
+          _ = self.cold[si][wi].adm_ancestor.try_borrow_mut().map(|mut a| *a = None);
+        }
+      }
+    }
+  }
+  #[cold]
+  #[inline(never)]
+  pub(super) fn sweep_other_registries(&self, keep_reg_id: u64) {
+    let gen_now = SVC_TLS_DROP_GEN.load(Ordering::Acquire);
+    let mut all_swept = true;
+    for si in 0..SVC_TLS_SETS {
+      for wi in 0..SVC_TLS_WAYS {
+        let rid = self.cold[si][wi].reg_id.get();
+        if rid != 0 && rid != keep_reg_id {
+          if let Ok(mut g) = self.hot[si][wi].weak.try_borrow_mut() {
+            *g = None;
+            self.hot[si][wi].ctx_ptr.set(0);
+            self.hot[si][wi].shard_and_flags.set(0);
+            self.cold[si][wi].reg_id.set(0);
+            self.cold[si][wi].adm_fiber_id.set(u64::MAX);
+            _ = self.cold[si][wi].adm_ancestor.try_borrow_mut().map(|mut a| *a = None);
+          } else {
+            all_swept = false;
+          }
+        }
+      }
+    }
+    if all_swept {
+      self.drop_gen.set(gen_now);
     }
   }
   #[cold]
@@ -326,6 +389,7 @@ pub(super) struct TypedEntry {
   pub(super) tid: TypeId,
   pub(super) realm: RealmId,
   pub(super) provider_is_root: bool,
+  pub(super) visibility: ServiceVisibility,
   pub(super) value: AnyArc,
   pub(super) check: Option<ValueCheckFn>,
   pub(super) binding_id: u64,
@@ -338,8 +402,10 @@ pub(super) struct TypedEntry {
 type LeaseTable<T> = Option<Box<[OnceLock<Arc<CachePadded<T>>>; LEASE_SHARDS]>>;
 impl TypedEntry {
   #[allow(clippy::too_many_arguments)]
-  pub(super) fn new(tid: TypeId, realm: RealmId, provider_is_root: bool, value: AnyArc, check: Option<ValueCheckFn>, binding_id: u64, provider: Fiber, provider_ctx: Context) -> Self {
-    Self { tid, realm, provider_is_root, value, check, binding_id, provider, provider_ctx, leases: OnceLock::new(), combined_leases: OnceLock::new(), child_combined: OnceLock::new() }
+  pub(super) fn new(
+    tid: TypeId, realm: RealmId, provider_is_root: bool, visibility: ServiceVisibility, value: AnyArc, check: Option<ValueCheckFn>, binding_id: u64, provider: Fiber, provider_ctx: Context,
+  ) -> Self {
+    Self { tid, realm, provider_is_root, visibility, value, check, binding_id, provider, provider_ctx, leases: OnceLock::new(), combined_leases: OnceLock::new(), child_combined: OnceLock::new() }
   }
   #[inline]
   fn get_or_init_lease<'a, S: Service, T: Send + Sync + 'static>(
@@ -366,7 +432,7 @@ impl TypedEntry {
     Self::get_or_init_lease::<S, CombinedLease<S>>(&self.combined_leases, &self.value, shard, |service| CombinedLease { service, use_site: self.provider_ctx.clone() })
   }
   fn downgrade_any<T: Send + Sync + 'static>(a: &Arc<T>) -> Weak<dyn Any + Send + Sync> {
-    Arc::downgrade(&(Arc::clone(a) as Arc<dyn Any + Send + Sync>))
+    Arc::downgrade(a) as Weak<dyn Any + Send + Sync>
   }
   fn child_combined_weak<S: Service>(slot: &OnceLock<Arc<CachePadded<CombinedLease<S>>>>, svc: Arc<S>, ctx: &Context) -> Weak<dyn Any + Send + Sync> {
     Self::downgrade_any(slot.get_or_init(|| Arc::new(CachePadded(CombinedLease { service: svc, use_site: ctx.clone() }))))
@@ -415,7 +481,7 @@ impl TypedEntry {
     self.lease_for::<S>(shard).map(|a| (Self::downgrade_any(a), false))
   }
 }
-pub(super) type MakeWeakFn = fn(&TypedEntry, usize, &Context) -> Option<(Weak<dyn Any + Send + Sync>, bool)>;
+pub(super) type MakeLeaseFn = fn(&TypedEntry, usize, &Context) -> Option<(Weak<dyn Any + Send + Sync>, bool)>;
 pub(super) type TypedCell = Arc<ArcSwapOption<TypedEntry>>;
 pub(super) type TypedShard = SingleOrMap<(TypeId, RealmId), TypedCell>;
 pub(super) type OldTypedSlot = (Option<Arc<TypedShard>>, Option<Arc<TypedEntry>>, Option<Arc<TypedEntry>>);
@@ -445,7 +511,7 @@ pub(super) struct SlotLookup<'a> {
   pub(super) name: &'a str,
   pub(super) name_hash: u64,
   pub(super) typed: Option<TypeId>,
-  pub(super) make_weak: Option<MakeWeakFn>,
+  pub(super) make_lease: Option<MakeLeaseFn>,
   pub(super) realm: RealmId,
   pub(super) isolate_id: u64,
   pub(super) tls_meta: TlsCacheMeta,
@@ -491,6 +557,13 @@ impl ServiceRegistryInner {
     self.decorators.get_or_init(|| Box::new(super::decorator::DecoratorRegistry::default()))
   }
 }
+impl Drop for ServiceRegistryInner {
+  fn drop(&mut self) {
+    SVC_TLS_DROP_GEN.fetch_add(1, Ordering::Release);
+    let id = self.id;
+    _ = SVC_TLS_CACHE.try_with(|c| c.clear_registry(id));
+  }
+}
 impl Default for ServiceRegistryInner {
   fn default() -> Self {
     let (id, seed, shard_locks) = (NEXT_REG_ID.fetch_add(1, Ordering::Relaxed), FastBuildHasher::default().hash_one(HASH_GOLDEN_RATIO), std::array::from_fn(|_| CachePadded(Mutex::new(()))));
@@ -533,24 +606,24 @@ macro_rules! impl_provide_factory {
   ($(($typed:ident, $named:ident, $variant:ident)),+ $(,)?) => {
     $(
       pub fn $typed<S: Service, F: Fn(&Context) -> Result<Arc<S>, CoreError> + Send + Sync + 'static>(&self, factory: F) -> Result<Disposable, CoreError> {
-        self.provide_typed::<S>(SlotSource::$variant(box_sync_factory(factory)))
+        self.provide_typed::<S>(SlotSource::$variant(box_sync_factory(factory)), ServiceVisibility::Public)
       }
       pub fn $named<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(
         &self, name: impl Into<String>, factory: F,
       ) -> Result<Disposable, CoreError> {
-        self.provide_slot(Arc::from(name.into()), None, SlotSource::$variant(box_sync_factory(factory)), None, true)
+        self.provide_slot(Arc::from(name.into()), None, SlotSource::$variant(box_sync_factory(factory)), None, true, ServiceVisibility::Public)
       }
     )+
   };
   (async: $(($typed:ident, $named:ident, $variant:ident)),+ $(,)?) => {
     $(
       pub fn $typed<S: Service, F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<Arc<S>, CoreError>> + Send + 'static>(&self, factory: F) -> Result<Disposable, CoreError> {
-        self.provide_typed::<S>(SlotSource::$variant(box_async_factory(factory)))
+        self.provide_typed::<S>(SlotSource::$variant(box_async_factory(factory)), ServiceVisibility::Public)
       }
       pub fn $named<T: Any + Send + Sync + 'static, F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<Arc<T>, CoreError>> + Send + 'static>(
         &self, name: impl Into<String>, factory: F,
       ) -> Result<Disposable, CoreError> {
-        self.provide_slot(Arc::from(name.into()), None, SlotSource::$variant(box_async_factory(factory)), None, true)
+        self.provide_slot(Arc::from(name.into()), None, SlotSource::$variant(box_async_factory(factory)), None, true, ServiceVisibility::Public)
       }
     )+
   };
@@ -563,7 +636,7 @@ impl Context {
       .load()
       .get(name, r)
       .and_then(|c| c.load_full())
-      .filter(|e| !matches!(e.data, SlotData::Reserved))
+      .filter(|e| !matches!(e.data, SlotData::Reserved) && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, self))
       .map(|e| e.provider.clone())
   }
   #[inline(always)]
@@ -600,10 +673,22 @@ impl Context {
     self.inner.root.services.checked_resolve_hashed::<T, R>(self, name, hash_str_const(name), None, None, |_, v| f(v))
   }
   pub fn provide<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
-    self.provide_typed::<S>(SlotSource::Data(SlotData::Eager(service)))
+    self.provide_with_visibility(service, ServiceVisibility::Public)
+  }
+  pub fn provide_private<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
+    self.provide_with_visibility(service, ServiceVisibility::Private)
+  }
+  pub fn provide_with_visibility<S: Service>(&self, service: Arc<S>, visibility: ServiceVisibility) -> Result<Disposable, CoreError> {
+    self.provide_typed::<S>(SlotSource::Data(SlotData::Eager(service)), visibility)
   }
   pub fn provide_named<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> {
-    self.provide_slot(Arc::from(name.into()), None, SlotSource::Data(SlotData::Eager(value)), None, true)
+    self.provide_named_with_visibility(name, value, ServiceVisibility::Public)
+  }
+  pub fn provide_named_private<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> {
+    self.provide_named_with_visibility(name, value, ServiceVisibility::Private)
+  }
+  pub fn provide_named_with_visibility<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>, visibility: ServiceVisibility) -> Result<Disposable, CoreError> {
+    self.provide_slot(Arc::from(name.into()), None, SlotSource::Data(SlotData::Eager(value)), None, true, visibility)
   }
   impl_provide_factory!((provide_lazy, provide_named_lazy, Lazy), (provide_transient, provide_named_transient, Transient), (provide_scoped, provide_named_scoped, Scoped),);
   impl_provide_factory!(
@@ -612,11 +697,37 @@ impl Context {
     (provide_transient_async, provide_named_transient_async, AsyncTransient),
     (provide_scoped_async, provide_named_scoped_async, AsyncScoped),
   );
+  pub fn provide_private_factory<S: Service, F: Fn(&Context) -> Result<Arc<S>, CoreError> + Send + Sync + 'static>(&self, lifetime: MultiLifetime, factory: F) -> Result<Disposable, CoreError> {
+    let f = box_sync_factory(factory);
+    let src = match lifetime {
+      MultiLifetime::Lazy => SlotSource::Lazy(f),
+      MultiLifetime::Transient => SlotSource::Transient(f),
+      MultiLifetime::Scoped => SlotSource::Scoped(f),
+    };
+    self.provide_typed::<S>(src, ServiceVisibility::Private)
+  }
+  pub fn provide_private_factory_async<S: Service, F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<Arc<S>, CoreError>> + Send + 'static>(
+    &self, lifetime: MultiLifetime, factory: F,
+  ) -> Result<Disposable, CoreError> {
+    let f = box_async_factory(factory);
+    let src = match lifetime {
+      MultiLifetime::Lazy => SlotSource::AsyncLazy(f),
+      MultiLifetime::Transient => SlotSource::AsyncTransient(f),
+      MultiLifetime::Scoped => SlotSource::AsyncScoped(f),
+    };
+    self.provide_typed::<S>(src, ServiceVisibility::Private)
+  }
   pub fn provide_alias<S: Service>(&self, target: impl AsRef<str>) -> Result<Disposable, CoreError> {
-    self.provide_typed::<S>(SlotSource::Data(self.alias_data(target.as_ref())))
+    self.provide_typed::<S>(SlotSource::Data(self.alias_data(target.as_ref())), ServiceVisibility::Public)
+  }
+  pub fn provide_private_alias<S: Service>(&self, target: impl AsRef<str>) -> Result<Disposable, CoreError> {
+    self.provide_typed::<S>(SlotSource::Data(self.alias_data(target.as_ref())), ServiceVisibility::Private)
   }
   pub fn provide_named_alias(&self, alias: impl AsRef<str>, target: impl AsRef<str>) -> Result<Disposable, CoreError> {
-    self.provide_slot(Arc::from(alias.as_ref()), None, SlotSource::Data(self.alias_data(target.as_ref())), None, true)
+    self.provide_slot(Arc::from(alias.as_ref()), None, SlotSource::Data(self.alias_data(target.as_ref())), None, true, ServiceVisibility::Public)
+  }
+  pub fn provide_named_private_alias(&self, alias: impl AsRef<str>, target: impl AsRef<str>) -> Result<Disposable, CoreError> {
+    self.provide_slot(Arc::from(alias.as_ref()), None, SlotSource::Data(self.alias_data(target.as_ref())), None, true, ServiceVisibility::Private)
   }
   pub fn set_service<S: Service>(&self, value: Arc<S>) -> Result<(), CoreError> {
     self.set_inner(S::NAME, Some(TypeId::of::<S>()), &(value as AnyArc), S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn))
@@ -624,8 +735,8 @@ impl Context {
   pub fn on_service<F: Fn(&ServiceChangePayload) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
     self.on_default::<ServiceEvent, _>(l)
   }
-  fn provide_typed<S: Service>(&self, src: SlotSource) -> Result<Disposable, CoreError> {
-    self.provide_slot(Arc::from(S::NAME), Some(TypeId::of::<S>()), src, S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn), true)
+  fn provide_typed<S: Service>(&self, src: SlotSource, visibility: ServiceVisibility) -> Result<Disposable, CoreError> {
+    self.provide_slot(Arc::from(S::NAME), Some(TypeId::of::<S>()), src, S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn), true, visibility)
   }
   fn alias_data(&self, target: &str) -> SlotData {
     let target: Arc<str> = Arc::from(target);
@@ -634,7 +745,7 @@ impl Context {
   pub fn set_named<T: Any + Send + Sync + 'static>(&self, name: impl AsRef<str>, value: Arc<T>) -> Result<(), CoreError> {
     let (nr, val): (&str, AnyArc) = (name.as_ref(), value);
     match self.set_inner(nr, None, &val, None) {
-      Err(CoreError::CannotSetWithoutProvide(_)) => match self.provide_slot(Arc::from(nr), None, SlotSource::Data(SlotData::Eager(Arc::clone(&val))), None, false) {
+      Err(CoreError::CannotSetWithoutProvide(_)) => match self.provide_slot(Arc::from(nr), None, SlotSource::Data(SlotData::Eager(Arc::clone(&val))), None, false, ServiceVisibility::Public) {
         Ok(_) => Ok(()),
         Err(CoreError::AlreadyRegistered { .. }) => self.set_inner(nr, None, &val, None),
         Err(e) => Err(e),
@@ -679,16 +790,19 @@ impl Context {
       binding.base_ver.fetch_add(1, Ordering::Release);
       let removed_old = (old_val.1 != typed_key).then(|| old_val.1.and_then(|t| inner.remove_type_slot(si, t, realm, binding.id))).flatten();
       let new_entry = Arc::new(SlotEntry { data: SlotData::Eager(published), typed_key, check, ..(*entry).clone() });
-      break (binding.id, old_val, removed_old, inner.write_slot(si, &guard, &binding.name, realm, typed_key, new_entry));
+      break (binding.id, binding.visibility, old_val, removed_old, inner.write_slot(si, &guard, &binding.name, realm, typed_key, new_entry));
     };
-    if let SlotData::Alias { target, target_realm, .. } = &old.1.0 {
+    if let SlotData::Alias { target, target_realm, .. } = &old.2.0 {
       inner.remove_reverse_alias(target, *target_realm, old.0);
     }
+    let visibility = old.1;
     drop(old);
-    self.fiber().is_ready().then(|| inner.notify_service_change(self, name, realm));
+    self.fiber().is_ready().then(|| inner.notify_service_change(self, name, realm, visibility));
     Ok(())
   }
-  fn provide_slot(&self, name: Arc<str>, typed_key: Option<TypeId>, src: SlotSource, check: Option<ValueCheckFn>, register_contender: bool) -> Result<Disposable, CoreError> {
+  fn provide_slot(
+    &self, name: Arc<str>, typed_key: Option<TypeId>, src: SlotSource, check: Option<ValueCheckFn>, register_contender: bool, visibility: ServiceVisibility,
+  ) -> Result<Disposable, CoreError> {
     let (inner, realm, fiber) = (&self.inner.root.services, self.realm_id(&name), self.fiber());
     if let SlotSource::Data(SlotData::Alias { target, target_hash, target_realm }) = &src {
       inner.check_alias_cycle(&name, realm, target, *target_hash, *target_realm, Some(fiber.name()))?;
@@ -708,7 +822,7 @@ impl Context {
       fiber.validate_provide(&name, realm)?;
     }
     let name_hash = hash_str_const(&name);
-    let (si, binding) = (inner.shard_idx(name_hash, realm), ServiceBinding::new(binding_id, name_hash, Arc::clone(&name), self.clone(), realm, (data.clone(), typed_key, check)));
+    let (si, binding) = (inner.shard_idx(name_hash, realm), ServiceBinding::new(binding_id, name_hash, Arc::clone(&name), self.clone(), realm, visibility, (data.clone(), typed_key, check)));
     let alias_info = match &data {
       SlotData::Alias { target, target_hash, target_realm } => Some((Arc::clone(target), *target_hash, *target_realm)),
       _ => None,
@@ -724,7 +838,7 @@ impl Context {
         }
         _ => (data.clone(), 0),
       };
-      let slot_entry = Arc::new(SlotEntry { provider_is_root: fiber.is_root(), data: pub_data, typed_key, check, binding: Arc::clone(&binding), provider: fiber.clone() });
+      let slot_entry = Arc::new(SlotEntry { provider_is_root: fiber.is_root(), visibility, data: pub_data, typed_key, check, binding: Arc::clone(&binding), provider: fiber.clone() });
       let (_w, guard) = (lock(&inner.shard_locks[si]), inner.by_name[si].load());
       if let Some(ex) = guard.get(&name, realm).and_then(|c| c.load_full()).filter(|e| !(matches!(e.data, SlotData::Reserved) && e.provider.id() == fiber.id())) {
         let ex = &ex.binding;
@@ -761,7 +875,7 @@ impl Context {
     }
     fiber
       .attach_provider(self, Arc::clone(inner), Arc::clone(&binding), EffectLabel::Shared(name))
-      .map(|disp| (fiber.is_ready().then(|| inner.notify_service_change(self, &binding.name, realm)), disp).1)
+      .map(|disp| (fiber.is_ready().then(|| inner.notify_service_change(self, &binding.name, realm, visibility)), disp).1)
       .inspect_err(|_| rollback())
   }
 }
@@ -820,8 +934,9 @@ impl ServiceRegistryInner {
             continue;
           }
           let bid = NEXT_BINDING_ID.fetch_add(1, Ordering::Relaxed);
-          let binding = ServiceBinding::new(bid, name_hash, Arc::clone(&name), ctx.clone(), realm, (SlotData::Reserved, None, None));
-          let entry = Arc::new(SlotEntry { provider_is_root: fiber.is_root(), data: SlotData::Reserved, typed_key: None, check: None, binding, provider: fiber.clone() });
+          let binding = ServiceBinding::new(bid, name_hash, Arc::clone(&name), ctx.clone(), realm, ServiceVisibility::Public, (SlotData::Reserved, None, None));
+          let entry =
+            Arc::new(SlotEntry { provider_is_root: fiber.is_root(), visibility: ServiceVisibility::Public, data: SlotData::Reserved, typed_key: None, check: None, binding, provider: fiber.clone() });
           drop(self.write_slot(si, &guard, &name, realm, None, entry));
           reserved.push((name, realm, bid));
         }
@@ -875,6 +990,7 @@ impl ServiceRegistryInner {
         realm: e.binding.realm,
         provider_fiber_id: e.provider.id(),
         kind: e.data.kind(),
+        visibility: e.visibility,
         alias_target: e.data.alias_target(),
         aliases: Vec::new(),
         contenders: Vec::new(),

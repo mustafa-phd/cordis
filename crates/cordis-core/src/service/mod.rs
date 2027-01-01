@@ -169,6 +169,13 @@ impl<T: ?Sized> Scoped<T> {
   }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ServiceVisibility {
+  #[default]
+  Public,
+  Private,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceChangePayload {
   pub name: String,
@@ -230,7 +237,7 @@ impl ServiceRegistryInner {
   #[inline]
   pub(crate) fn notify_if_active_binding(&self, binding: &ServiceBinding) {
     if self.has_binding_id(&binding.name, binding.realm, binding.id) {
-      self.notify_service_change(&binding.ctx, &binding.name, binding.realm);
+      self.notify_service_change(&binding.ctx, &binding.name, binding.realm, binding.visibility);
     }
   }
 }

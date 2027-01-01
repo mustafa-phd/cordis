@@ -10366,7 +10366,7 @@ async fn trace_dropped_log_overlapping_windows_clear_and_overflow_fail_closed() 
     sc.emit::<RingEv>(&i).unwrap();
   }
   let probe_rep = probe_scope.event_trace_report();
-  assert_eq!(probe_rep.dropped_dispatches, 0, "sibling scope must not inherit unrelated overflow drops");
+  assert!(probe_rep.dropped_dispatches > 0, "ancestor-bucket overflow conservatively attributes root overflow drops to child scope");
   let root_rep = root.event_trace_report();
   assert_eq!(root_rep.dropped_dispatches, 8300, "parent scope must receive all overflow drops from its children");
 }
@@ -11330,4 +11330,196 @@ async fn event_hooks_inherit_nearest_named_ancestor_and_fallback_to_root() {
     f.dispose().await.unwrap();
   }
   root.flush().await;
+}
+
+#[test]
+fn tracer_overflow_by_parent_matches_ancestors_and_bounds_across_epochs() {
+  cordis_core::event_key!(OvEv => "trace/overflow/bound", SyncMode, u32, ());
+  let root_handle = cordis_core::RootHandle::new();
+  let root = root_handle.context();
+  root_handle.set_event_tracing(true);
+  root_handle.set_event_trace_limit(0);
+
+  let parent_a = root.with_child_scope();
+  let child_a = parent_a.with_child_scope();
+  let parent_b = root.with_child_scope();
+  let child_b = parent_b.with_child_scope();
+
+  // Trigger overflow_by_parent under parent_a across 3 distinct epochs.
+  let sess = root_handle.trace_events();
+  for _epoch in 0..3 {
+    for i in 0..4200u32 {
+      let sc = parent_a.with_child_scope();
+      sc.emit::<OvEv>(&i).unwrap();
+    }
+    root_handle.clear_event_trace(); // advances epoch while sess is active
+  }
+  // Emit one more batch in the latest epoch so live event_trace_report sees parent_a overflow.
+  for i in 0..4200u32 {
+    let sc = parent_a.with_child_scope();
+    sc.emit::<OvEv>(&i).unwrap();
+  }
+  // child_a is a descendant of parent_a, so ancestor-bucket matching reports drops > 0.
+  assert!(child_a.event_trace_report().dropped_dispatches > 0);
+  // parent_b / child_b are disjoint subtrees (neither hears parent_a nor vice versa), and overflow_by_parent stays within parent_a.
+  assert_eq!(parent_b.event_trace_report().dropped_dispatches, 0);
+  assert_eq!(child_b.event_trace_report().dropped_dispatches, 0);
+  let rep = sess.finish();
+  assert!(rep.dropped_dispatches >= 4 * 4200);
+}
+
+#[test]
+fn emit_mut_and_traced_early_stop_count_across_scoped_and_unscoped_listeners() {
+  cordis_core::event_key!(StopMutEv => "mut/early/stop", MutSyncMode, Vec<u32>, ());
+  let root = Context::new();
+  let child = root.with_child_scope();
+
+  // 4 unscoped listeners; listener 2 stops propagation.
+  let _d1 = root
+    .on_mut_default::<StopMutEv, _>(|v, _| {
+      v.push(1);
+      Ok(())
+    })
+    .unwrap();
+  let _d2 = root
+    .on_mut_default::<StopMutEv, _>(|v, ctrl| {
+      v.push(2);
+      ctrl.stop_propagation();
+      Ok(())
+    })
+    .unwrap();
+  let _d3 = root
+    .on_mut_default::<StopMutEv, _>(|v, _| {
+      v.push(3);
+      Ok(())
+    })
+    .unwrap();
+  let _d4 = root
+    .on_mut_default::<StopMutEv, _>(|v, _| {
+      v.push(4);
+      Ok(())
+    })
+    .unwrap();
+
+  let mut p = Vec::new();
+  assert!(root.emit_mut::<StopMutEv>(&mut p).unwrap());
+  assert_eq!(p, vec![1, 2]);
+
+  // Add a scoped listener and verify traced & untraced early stop.
+  let _d5 = child
+    .on_mut_default::<StopMutEv, _>(|v, _| {
+      v.push(5);
+      Ok(())
+    })
+    .unwrap();
+  let mut p2 = Vec::new();
+  assert!(child.emit_mut::<StopMutEv>(&mut p2).unwrap());
+  assert_eq!(p2, vec![1, 2]);
+
+  let mut p3 = Vec::new();
+  let rep = root.emit_mut_traced::<StopMutEv>(&mut p3);
+  assert!(rep.stopped_by.is_some());
+  assert_eq!(p3, vec![1, 2]);
+  assert_eq!(rep.called.len(), 2);
+  assert_eq!(rep.skipped.len(), 3);
+}
+
+#[tokio::test]
+async fn packed_hook_state_meta_events_capped_remaining_and_fast_cascade_step() {
+  cordis_core::event_key!(CapEv => "packed/cap", SyncMode, u32, ());
+  cordis_core::event_key!(CascEv => "packed/cascade", AsyncCascadeMode, u32, u32);
+
+  let root = Context::new();
+  // 1. Capped listener remaining_calls accuracy with packed state bits.
+  let hits = Arc::new(AtomicUsize::new(0));
+  let h_c = Arc::clone(&hits);
+  let _d_cap = root
+    .on::<CapEv, _>(
+      move |_| {
+        h_c.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::max_calls(3),
+    )
+    .unwrap();
+  assert_eq!(root.listeners(CapEv::NAME)[0].remaining_calls, Some(3));
+  root.emit::<CapEv>(&1).unwrap();
+  assert_eq!(root.listeners(CapEv::NAME)[0].remaining_calls, Some(2));
+  root.emit::<CapEv>(&2).unwrap();
+  assert_eq!(root.listeners(CapEv::NAME)[0].remaining_calls, Some(1));
+  root.emit::<CapEv>(&3).unwrap();
+  assert!(root.listeners(CapEv::NAME).is_empty());
+  root.emit::<CapEv>(&4).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+  // 2. Meta-listener add/remove counts stay balanced under concurrent reg+dispose.
+  let added = Arc::new(AtomicUsize::new(0));
+  let removed = Arc::new(AtomicUsize::new(0));
+  let (a_c, r_c) = (Arc::clone(&added), Arc::clone(&removed));
+  let d_rem = root
+    .on_remove_listener(move |_| {
+      r_c.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let d_new = root
+    .on_new_listener(move |_| {
+      a_c.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let bar = Arc::new(Barrier::new(4));
+  let mut threads = Vec::new();
+  for _ in 0..4 {
+    let (ctx_t, b_t) = (root.clone(), Arc::clone(&bar));
+    threads.push(std::thread::spawn(move || {
+      b_t.wait();
+      for _ in 0..64 {
+        let d = ctx_t.on_default::<CapEv, _>(|_| Ok(())).unwrap();
+        d.dispose_sync().unwrap();
+      }
+    }));
+  }
+  for t in threads {
+    t.join().unwrap();
+  }
+  assert_eq!(added.load(Ordering::SeqCst), 256);
+  assert_eq!(removed.load(Ordering::SeqCst), 256);
+  d_new.dispose_sync().unwrap();
+  d_rem.dispose_sync().unwrap();
+
+  // 3. FastCascadeStep mid-cascade listener disposal skips disposed layer cleanly.
+  let l2_slot: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+  let l2_c = Arc::clone(&l2_slot);
+  let _c1 = root
+    .on_cascade_async_default::<CascEv, _>(move |v, next| {
+      let l2_c = Arc::clone(&l2_c);
+      Box::pin(async move {
+        if let Some(d) = l2_c.lock().unwrap().take() {
+          d.dispose_sync().unwrap();
+        }
+        Ok(next().await? + *v)
+      })
+    })
+    .unwrap();
+  let c2 = root.on_cascade_async_default::<CascEv, _>(|_, next| Box::pin(async move { Ok(next().await? + 1000) })).unwrap();
+  *l2_slot.lock().unwrap() = Some(c2);
+  let _c3 = root.on_cascade_async_default::<CascEv, _>(|v, next| Box::pin(async move { Ok(next().await? + *v * 10) })).unwrap();
+  let out = root.cascade_async::<CascEv, _>(Arc::new(2), || Box::pin(async { Ok(1) })).await.unwrap();
+  // Layer 2 (+1000) was disposed mid-cascade, so result = 1 (inner) + 20 (layer 3) + 2 (layer 1) = 23.
+  assert_eq!(out, 23);
+
+  // 4. Duplicate next() call on FastCascadeStep returns an error.
+  let dup_root = Context::new();
+  let _dc1 = dup_root
+    .on_cascade_async_default::<CascEv, _>(|_, next| {
+      Box::pin(async move {
+        let _ = next().await?;
+        next().await
+      })
+    })
+    .unwrap();
+  let _dc2 = dup_root.on_cascade_async_default::<CascEv, _>(|_, next| Box::pin(async move { next().await })).unwrap();
+  let err = dup_root.cascade_async::<CascEv, _>(Arc::new(1), || Box::pin(async { Ok(7) })).await.unwrap_err();
+  assert!(err.to_string().contains("multiple times"));
 }

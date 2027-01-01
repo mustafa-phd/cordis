@@ -2,7 +2,7 @@ use crate::{
   context::RootHandle,
   fiber::FiberSnapshot,
   reflect::RealmId,
-  service::MAX_ALIAS_HOPS,
+  service::{MAX_ALIAS_HOPS, ServiceVisibility},
   utils::{CoreError, FastMap, FastSet},
 };
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,7 @@ pub struct ServiceInfo {
   pub realm: RealmId,
   pub provider_fiber_id: u64,
   pub kind: ServiceKind,
+  pub visibility: ServiceVisibility,
   pub alias_target: Option<ServiceTarget>,
   pub aliases: Vec<ServiceTarget>,
   pub contenders: Vec<u64>,

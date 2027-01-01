@@ -177,6 +177,7 @@ pub(super) struct FiberCold {
   pub(super) withheld_contender_keys: Vec<(Arc<str>, RealmId)>,
   pub(super) pending_update: Option<PendingUpdate>,
   pub(super) combined_leases: CombinedLeaseBackrefs,
+  pub(super) committed_inject: Option<Arc<Inject>>,
 }
 #[derive(Default)]
 pub(super) struct FiberData {
@@ -216,6 +217,10 @@ impl FiberData {
   #[inline]
   pub(super) fn has_pending_update(&self) -> bool {
     self.cold.as_deref().is_some_and(|c| c.pending_update.is_some())
+  }
+  #[inline]
+  pub(super) fn effective_inject(&self) -> Option<&Inject> {
+    if self.live { self.cold.as_deref().and_then(|c| c.committed_inject.as_deref()) } else { self.inject.as_deref() }
   }
   #[inline]
   pub(super) fn failure(&self) -> Option<&CoreError> {
@@ -590,7 +595,7 @@ impl Fiber {
       if d.cold.as_deref().is_some_and(|c| c.provisions.get(name, realm).is_some()) {
         Some(false)
       } else if check_inject {
-        d.inject.as_deref().and_then(|i| i.requirement(name).or_else(|| prefix.and_then(|p| i.requirement(p)))).map(|req| !req)
+        d.effective_inject().and_then(|i| i.requirement(name).or_else(|| prefix.and_then(|p| i.requirement(p)))).map(|req| !req)
       } else {
         None
       }
@@ -601,7 +606,7 @@ impl Fiber {
   #[inline]
   pub(crate) fn intercept_metadata<M: Clone + Send + Sync + 'static>(&self, name: &str, realm: RealmId) -> Option<M> {
     let d = read(&self.inner.data);
-    (!d.cold.as_deref().is_some_and(|c| c.provisions.get(name, realm).is_some())).then(|| d.inject.as_deref().and_then(|i| i.get_metadata::<M>(name)))?
+    (!d.cold.as_deref().is_some_and(|c| c.provisions.get(name, realm).is_some())).then(|| d.effective_inject().and_then(|i| i.get_metadata::<M>(name)))?
   }
   #[inline]
   pub(crate) fn bound_dependency_chain(&self, name: &str, realm: RealmId) -> Option<BindingChain> {

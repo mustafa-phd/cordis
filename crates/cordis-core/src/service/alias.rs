@@ -1,5 +1,5 @@
 use super::{
-  ServiceChangePayload, ServiceEvent, ValueCheckFn,
+  ServiceChangePayload, ServiceEvent, ServiceVisibility, ValueCheckFn,
   registry::{
     BindingChain, CopyInlineVec, HopChecks, MAX_ALIAS_HOPS, OldTypedSlot, RemovedTypedSlot, SVC_SHARDS, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, TypedEntry, empty_hop_checks,
     prune_realm_map, weak_alive,
@@ -25,8 +25,8 @@ impl ServiceRegistryInner {
   pub(super) fn has_binding_id(&self, name: &str, realm: RealmId, id: u64) -> bool {
     self.by_name[self.shard_idx(hash_str_const(name), realm)].load().get(name, realm).is_some_and(|c| c.load().as_deref().is_some_and(|e| e.binding.id == id))
   }
-  pub(super) fn notify_service_change(&self, ctx: &Context, name: &str, realm: RealmId) {
-    self.notify_service_change_with_deps(ctx, name, realm, None, Vec::new());
+  pub(super) fn notify_service_change(&self, ctx: &Context, name: &str, realm: RealmId, visibility: ServiceVisibility) {
+    self.notify_service_change_with_deps(ctx, name, realm, visibility, None, Vec::new());
   }
   #[inline]
   pub(crate) fn remove_contender(&self, fid: u64, keys: &[(Arc<str>, RealmId)]) {
@@ -55,10 +55,10 @@ impl ServiceRegistryInner {
       self.alias_count.store(rev.len(), Ordering::Release);
     }
   }
-  fn notify_service_change_with_deps(&self, ctx: &Context, name: &str, realm: RealmId, ef: Option<Fiber>, er: Vec<Fiber>) {
+  fn notify_service_change_with_deps(&self, ctx: &Context, name: &str, realm: RealmId, visibility: ServiceVisibility, ef: Option<Fiber>, er: Vec<Fiber>) {
     let deps = self.collect_dependent_aliases(name, realm);
-    self.notify_single_service_change(ctx, name, realm, ef, er);
-    deps.iter().filter(|a| a.binding.ctx.fiber().is_ready()).for_each(|a| self.notify_single_service_change(&a.binding.ctx, &a.binding.name, a.binding.realm, None, Vec::new()));
+    self.notify_single_service_change(ctx, name, realm, visibility, ef, er);
+    deps.iter().filter(|a| a.binding.ctx.fiber().is_ready()).for_each(|a| self.notify_single_service_change(&a.binding.ctx, &a.binding.name, a.binding.realm, a.visibility, None, Vec::new()));
   }
   #[inline]
   pub(crate) fn wake_contenders(&self, name: &str, realm: RealmId) {
@@ -99,7 +99,7 @@ impl ServiceRegistryInner {
         shard_idx,
         tid,
         realm,
-        Arc::new(TypedEntry::new(tid, realm, entry.provider_is_root, Arc::clone(val), entry.check, entry.binding.id, entry.provider.clone(), entry.binding.ctx.clone())),
+        Arc::new(TypedEntry::new(tid, realm, entry.provider_is_root, entry.visibility, Arc::clone(val), entry.check, entry.binding.id, entry.provider.clone(), entry.binding.ctx.clone())),
       )),
       _ => None,
     });
@@ -238,11 +238,15 @@ impl ServiceRegistryInner {
     }
     Ok(Some(val))
   }
-  fn notify_single_service_change(&self, ctx: &Context, name: &str, realm: RealmId, mut extra_first: Option<Fiber>, extra_rest: Vec<Fiber>) {
+  fn notify_single_service_change(&self, ctx: &Context, name: &str, realm: RealmId, visibility: ServiceVisibility, mut extra_first: Option<Fiber>, extra_rest: Vec<Fiber>) {
     if self.watcher_count.load(Ordering::Acquire) != 0 {
       let (mut live, mut has_dead) = (Vec::new(), false);
+      let provider = ctx.fiber();
       for w in read(&self.watchers).get(name, realm).into_iter().flat_map(FastMap::values) {
         if let Some(f) = w.upgrade() {
+          if visibility == ServiceVisibility::Private && !provider.is_ancestor_of(&f) {
+            continue;
+          }
           extra_first.as_ref().is_some_and(|e| e.id() == f.id()).then(|| extra_first = None);
           live.push(f);
         } else {
@@ -283,7 +287,7 @@ impl ServiceRegistryInner {
     };
     let had_deps = first_dep.is_some() || !rest_deps.is_empty();
     if notify {
-      self.notify_service_change_with_deps(&binding.ctx, &binding.name, binding.realm, first_dep, rest_deps);
+      self.notify_service_change_with_deps(&binding.ctx, &binding.name, binding.realm, binding.visibility, first_dep, rest_deps);
     } else {
       first_dep.into_iter().chain(rest_deps).for_each(|f| f.wake_for_service(false));
     }
