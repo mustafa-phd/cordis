@@ -89,6 +89,36 @@ impl JobRecord {
   pub(super) fn sync_pending_work(&self) {
     self.state.has_pending_work.store(self.has_pending_work(), Ordering::SeqCst);
   }
+  #[inline]
+  pub(super) fn can_dispatch_heap(&self) -> bool {
+    match &self.body {
+      JobBody::After(..) => true,
+      JobBody::Repeat(rb) => {
+        let policy = self.state.overlap_policy();
+        rb.can_dispatch(policy) && !(policy == OverlapPolicy::CancelOther && self.state.is_running() && rb.active_cancel.is_none())
+      }
+    }
+  }
+  #[inline]
+  pub(super) fn can_dispatch_manual_work(&self, draining: bool) -> bool {
+    if draining || !self.has_pending_work() || !self.state.is_active() || self.state.has_flag(FLAG_STOPPED) {
+      return false;
+    }
+    match &self.body {
+      JobBody::After(f, _) => f.is_some() && !self.state.is_running(),
+      JobBody::Repeat(rb) => {
+        let policy = rb.next_dispatch_policy(self.state.overlap_policy(), self.pending_triggers);
+        if !rb.can_dispatch(policy) {
+          return false;
+        }
+        match policy {
+          OverlapPolicy::Skip | OverlapPolicy::BufferOne | OverlapPolicy::BufferAll => !self.state.is_running(),
+          OverlapPolicy::CancelOther => !self.state.is_running() || rb.active_cancel.is_some(),
+          OverlapPolicy::AllowAll => self.state.allow_all_active().load(Ordering::SeqCst) < self.state.max_concurrent_runs(),
+        }
+      }
+    }
+  }
   pub(super) fn defer_evict_if_inflight(&self) -> bool {
     match &self.body {
       JobBody::Repeat(rb) => {
@@ -151,6 +181,7 @@ pub(in crate::service) struct ShardInner {
   pub(super) heap_keys: Vec<(Instant, i32)>,
   pub(super) heap_slots: Vec<u32>,
   pub(super) manual_triggers: VecDeque<u64>,
+  pub(super) deferred_slots: Option<Box<FastMap<u32, Instant>>>,
   pub(super) driver_gen: Option<u64>,
   pub(super) next_driver_gen: u64,
   pub(super) notify_pending: bool,
@@ -328,6 +359,7 @@ impl Shard {
         (j.defer_evict_if_inflight(), j.heap_index != NONE_SLOT)
       });
       on_heap.then(|| inner.heap_remove_slot(slot));
+      let _ = inner.remove_deferred_slot(slot);
       let ev = (!defer).then(|| inner.terminal_evict_slot(slot, self, FLAG_FINISHED)).flatten();
       return Ok((None, inner.idle_notify(), ev, None));
     }
@@ -337,7 +369,7 @@ impl Shard {
       let wake = new_policy == OverlapPolicy::AllowAll
         && flags & (FLAG_PAUSED | FLAG_RUNNING) == 0
         && matches!(&job.body, JobBody::Repeat(_))
-        && job.has_pending_work()
+        && job.can_dispatch_manual_work(false)
         && job.state.allow_all_active().load(Ordering::Acquire) < new_limit;
       (job.state.id, job.heap_index, job.rec_flags & REC_FLAG_WC_ANCHORED != 0, job.remaining_delay, load_ts(&job.state.next_run_ms), paused || job.heap_index == NONE_SLOT, wake)
     };
@@ -351,7 +383,8 @@ impl Shard {
       }
     };
     if deferred {
-      let (dg, notify) = if wake_allow_all { enqueue_allow_all_wake(inner, None, false) } else { (None, false) };
+      let (def_dg, def_notify) = inner.requeue_deferred_slot(self, slot);
+      let (dg, notify) = if wake_allow_all { enqueue_allow_all_wake(inner, def_dg, def_notify) } else { (def_dg, def_notify) };
       return Ok((dg, notify, None, None));
     }
     let cal_changed = update.exclusion_calendar.is_some();
@@ -459,6 +492,7 @@ impl Shard {
       }
     }
     job.sync_pending_work();
+    let _ = inner.remove_deferred_slot(slot);
     (true, h_idx != NONE_SLOT && inner.heap_remove_at(h_idx as usize))
   }
   pub(in crate::service) fn resume_slot_locked(&self, inner: &mut ShardInner, slot: usize, now: Instant, now_ms: i64) -> Option<SlotPlanOutcome> {
@@ -546,7 +580,8 @@ impl Shard {
     (job.pending_triggers, job.remaining_delay, job.rec_flags) =
       if deferred && flags & FLAG_PAUSED != 0 { paused_rem.map_or((0, Duration::ZERO, 0), |r| (0, r, REC_FLAG_SAVED_REM)) } else { (0, Duration::ZERO, 0) };
     job.sync_pending_work();
-    if deferred {
+    let _ = inner.remove_deferred_slot(slot);
+    if deferred && let Some(job) = inner.get_slot_mut(slot) {
       job.state.set_next_run_ms(None);
       if let JobBody::Repeat(rb) = &mut job.body {
         rb.logical_deadline = None;
@@ -581,7 +616,7 @@ impl Shard {
           job.sync_pending_work();
           true
         }
-        JobBody::Repeat(_) => {
+        JobBody::Repeat(rb) => {
           let ok = match policy {
             OverlapPolicy::Skip => !is_running && job.pending_triggers == 0,
             OverlapPolicy::BufferOne | OverlapPolicy::CancelOther => job.pending_triggers == 0,
@@ -592,14 +627,17 @@ impl Shard {
           };
           ret_if!(!ok, false);
           let prev = job.pending_triggers;
+          let can_dispatch = rb.can_dispatch(policy);
+          let active_cancel_some = rb.active_cancel.is_some();
           job.pending_triggers = job.pending_triggers.saturating_add(1);
           job.sync_pending_work();
-          match policy {
-            OverlapPolicy::Skip | OverlapPolicy::BufferOne => !job.state.is_running(),
-            OverlapPolicy::BufferAll => prev == 0 && !job.state.is_running(),
-            OverlapPolicy::CancelOther => true,
-            OverlapPolicy::AllowAll => prev == 0 && job.state.allow_all_active().load(Ordering::SeqCst) < job.state.max_concurrent_runs(),
-          }
+          can_dispatch
+            && match policy {
+              OverlapPolicy::Skip | OverlapPolicy::BufferOne => !job.state.is_running(),
+              OverlapPolicy::BufferAll => prev == 0 && !job.state.is_running(),
+              OverlapPolicy::CancelOther => !job.state.is_running() || active_cancel_some,
+              OverlapPolicy::AllowAll => prev == 0 && job.state.allow_all_active().load(Ordering::SeqCst) < job.state.max_concurrent_runs(),
+            }
         }
       };
       if enqueue {
@@ -679,17 +717,12 @@ impl Shard {
       };
       let should_enqueue = !candidates.is_empty();
       let was_empty = !has_queued;
-      for &scheduled_ms in &candidates {
-        rb.backfill_queue.push_back(BackfillEntry { scheduled_ms, overlap: policy });
+      for (idx, &scheduled_ms) in candidates.iter().enumerate() {
+        let overlap = if policy == OverlapPolicy::CancelOther && idx > 0 { OverlapPolicy::Skip } else { policy };
+        rb.backfill_queue.push_back(BackfillEntry { scheduled_ms, overlap });
       }
-      let active_cancel_some = rb.active_cancel.is_some();
       should_enqueue.then(|| job.sync_pending_work());
-      let push_to_worklist = should_enqueue
-        && match policy {
-          OverlapPolicy::Skip | OverlapPolicy::BufferOne | OverlapPolicy::BufferAll => !is_running && was_empty,
-          OverlapPolicy::CancelOther => !is_running || active_cancel_some,
-          OverlapPolicy::AllowAll => was_empty && job.state.allow_all_active().load(Ordering::SeqCst) < job.state.max_concurrent_runs(),
-        };
+      let push_to_worklist = should_enqueue && job.can_dispatch_manual_work(false) && (was_empty || policy == OverlapPolicy::CancelOther);
       let (dg, notify) = if push_to_worklist {
         inner.manual_triggers.push_back(job_id);
         inner.ensure_driver_gen(self).map_or_else(|| (None, inner.take_notify_token()), |dg| (Some(dg), false))

@@ -713,6 +713,7 @@ impl Scheduler {
     for shard in &self.shards {
       shard.run_drained(Some(self), |shard, inner| {
         inner.manual_triggers.clear();
+        inner.deferred_slots = None;
         let mut cur = inner.active_head;
         while let Some(Slot::Occupied(j)) = (cur != NONE_SLOT).then(|| inner.slots.get(cur as usize)).flatten() {
           let slot = std::mem::replace(&mut cur, j.list_links[LIST_ACTIVE].next) as usize;
@@ -833,6 +834,7 @@ impl Scheduler {
       inner.heap_keys.clear();
       inner.heap_slots.clear();
       inner.manual_triggers.clear();
+      inner.deferred_slots = None;
       inner.by_group.clear();
       inner.detached = true;
       dropped_metas.extend(inner.cached_fiber_meta.take().map(|(_, m)| m));

@@ -1,7 +1,7 @@
 use super::exec::{
   CancelOtherInit, CancelOtherRun, DispatchItem, FinishRepeatCtx, OneshotDispatch, PendingRepeatRun, RepeatDispatch, RepeatDispatchMode, RepeatFireTimes, apply_allow_all_disposition_locked,
   eval_oneshot_outcome, eval_repeat_disposition, finish_cooperative_cancel, finish_repeat_locked, invoke_repeat_fn, is_run_vetoed, poll_once_caught, post_allow_all_release_locked,
-  prepare_after_dispatch_slot, prepare_repeat_dispatch_slot, return_repeat_task_locked, spawn_cancel_other_task, spawn_pending_oneshot, spawn_pending_repeat, start_and_invoke,
+  prepare_after_dispatch_slot, prepare_repeat_dispatch_slot, return_repeat_task, return_repeat_task_locked, spawn_cancel_other_task, spawn_pending_oneshot, spawn_pending_repeat, start_and_invoke,
   stop_repeat_at_max_runs,
 };
 use super::{
@@ -86,10 +86,10 @@ fn drain_manual_triggers(
         let (d, nr, ev, mf) = prepare_after_dispatch_slot(inner, shard, slot, now, now_ms, true);
         push_item(d.map(DispatchItem::After), usize::from(nr), ev, mf);
       }
-      Some((_, false, false)) => requeue_triggers.push(job_id),
+      Some((_, false, false)) => {}
       Some((slot, false, true)) => {
         let (d, nr, ev, mf) = prepare_repeat_dispatch_slot(inner, shard, slot, now, now_ms, true, None);
-        if d.is_some() && inner.get_by_id(job_id).is_some_and(|(_, j)| j.has_pending_work()) {
+        if d.is_some() && inner.get_by_id(job_id).is_some_and(|(_, j)| j.can_dispatch_manual_work(false)) {
           requeue_triggers.push(job_id);
         }
         push_item(d.map(DispatchItem::Repeat), nr, ev, mf);
@@ -112,8 +112,13 @@ fn collect_due_heap_batch(
       continue;
     };
     let flags = job.state.flags.load(Ordering::Acquire);
-    if top_deadline > now || matches!(&job.body, JobBody::Repeat(rb) if !rb.can_dispatch(job.state.overlap_policy())) {
+    if top_deadline > now {
       return Some(top_deadline);
+    }
+    if !job.can_dispatch_heap() {
+      inner.heap_remove_at(0);
+      inner.defer_slot(slot, top_deadline);
+      continue;
     }
     let is_after = matches!(job.body, JobBody::After(..));
     inner.heap_remove_at(0);
@@ -270,9 +275,8 @@ impl Drop for PendingCancelCleanupGuard {
 fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pending: PendingCancelOther) {
   let PendingCancelOther { state, ctx, label, run_number, is_manual_trigger, is_backfill, run_gen, resched_gen, was_cron_backoff, start, timeout_at, start_gen, job_ctx, mut fut, task_fn } = pending;
   let handle = ActiveCancelHandle::new(run_gen);
-  let (stored, evicted, dt) = {
+  let (stored, evicted, dt, dg, notify) = {
     let mut inner = lock(&shard.inner);
-    let dt = return_repeat_task_locked(&mut inner, state.id, task_fn);
     let (stored, evicted) = match inner.get_mut_by_id(state.id) {
       Some((_, j)) => match &mut j.body {
         JobBody::Repeat(rb) if rb.run_gen == run_gen => {
@@ -283,9 +287,11 @@ fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pending: P
       },
       None => (false, true),
     };
-    (stored, evicted, dt)
+    let (dt, dg, notify) = return_repeat_task_locked(shard, &mut inner, state.id, task_fn);
+    (stored, evicted, dt, dg, notify)
   };
   drop(dt);
+  shard.maybe_wake(Some(sched), dg, notify);
   if stored {
     spawn_cancel_other_task(
       sched,
@@ -388,14 +394,14 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
               PendingCancelOther { state, ctx, label, run_number, is_manual_trigger, is_backfill, run_gen, resched_gen, was_cron_backoff, start, timeout_at, start_gen, job_ctx, fut, task_fn },
             ),
             InlineRepeatKind::Serial { replan, resched_gen, was_cron_backoff } => {
-              drop(return_repeat_task_locked(&mut lock(&shard.inner), state.id, task_fn));
+              return_repeat_task(sched, shard, state.id, task_fn);
               spawn_pending_repeat(
                 sched,
                 PendingRepeatRun { state, ctx, label, run_number, started_at: start, timeout_at, start_gen, was_cron_backoff, job_ctx, fut, kind: Some((replan, resched_gen)) },
               );
             }
             InlineRepeatKind::AllowAll { was_cron_backoff } => {
-              drop(return_repeat_task_locked(&mut lock(&shard.inner), state.id, task_fn));
+              return_repeat_task(sched, shard, state.id, task_fn);
               spawn_pending_repeat(sched, PendingRepeatRun { state, ctx, label, run_number, started_at: start, timeout_at, start_gen, was_cron_backoff, job_ctx, fut, kind: None });
             }
           }
@@ -421,7 +427,7 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
       let counter = state.allow_all_active();
       let _ = release_allow_all_counter(counter);
       let mut inner = lock(&shard.inner);
-      let dt = return_repeat_task_locked(&mut inner, state.id, task_fn);
+      let (dt, _, _) = return_repeat_task_locked(shard, &mut inner, state.id, task_fn);
       let (_, _, mf) = apply_allow_all_disposition_locked(shard, &mut inner, &state, (end, end_ms), was_cron_backoff, disposition);
       let ev = post_allow_all_release_locked(shard, &mut inner, &state, counter).2;
       (ev, dt, true, mf)

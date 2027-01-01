@@ -21,6 +21,34 @@ impl ShardInner {
     !self.heap_keys.is_empty() || !self.manual_triggers.is_empty()
   }
   #[inline]
+  pub(in crate::service::scheduler) fn defer_slot(&mut self, slot: usize, deadline: Instant) {
+    self.deferred_slots.get_or_insert_with(Default::default).insert(slot as u32, deadline);
+  }
+  #[inline]
+  pub(in crate::service::scheduler) fn remove_deferred_slot(&mut self, slot: usize) -> Option<Instant> {
+    self.deferred_slots.as_mut().and_then(|d| d.remove(&(slot as u32)))
+  }
+  pub(in crate::service::scheduler) fn requeue_deferred_slot(&mut self, shard: &Shard, slot: usize) -> (Option<u64>, bool) {
+    if self.deferred_slots.as_ref().is_none_or(|d| !d.contains_key(&(slot as u32))) {
+      return (None, false);
+    }
+    let Some(job) = self.get_slot_mut(slot) else {
+      let _ = self.remove_deferred_slot(slot);
+      return (None, false);
+    };
+    if shard.sync.draining.load(Ordering::Acquire) || !job.state.is_active() || job.state.is_paused() || job.state.has_flag(FLAG_STOPPED) || !job.can_dispatch_heap() {
+      return (None, false);
+    }
+    let h_idx = job.heap_index;
+    let Some(dl) = self.remove_deferred_slot(slot) else {
+      return (None, false);
+    };
+    let prev_top = self.heap_keys.first().map(|&(d, _)| d);
+    self.heap_upsert_at(slot, h_idx, dl);
+    let dg = self.ensure_driver_gen(shard);
+    (dg, dg.is_none() && prev_top.is_none_or(|top| dl <= top) && self.take_notify_token())
+  }
+  #[inline]
   fn slot_for_id(id: u64) -> Option<usize> {
     (id != 0).then_some((id & SLOT_MASK) as usize)
   }
@@ -231,6 +259,9 @@ impl ShardInner {
   }
   #[inline]
   pub(super) fn heap_upsert_at(&mut self, slot: usize, existing_idx: u32, deadline: Instant) {
+    if self.deferred_slots.is_some() {
+      let _ = self.remove_deferred_slot(slot);
+    }
     let priority = match self.slots.get(slot) {
       Some(Slot::Occupied(r)) => r.state.priority(),
       _ => DEFAULT_PRIORITY,
@@ -380,6 +411,7 @@ impl ShardInner {
     })
   }
   fn cleanup_evicted_maps(&mut self, slot: usize, record: &JobRecord, shard: &Shard, unlink_group: bool, store_live: bool) {
+    let _ = self.remove_deferred_slot(slot);
     (slot < NONE_SLOT as usize).then(|| self.free_head = slot as u32);
     let _ = list_unlink(&mut self.slots, slot as u32, record.list_links[LIST_ACTIVE], &mut self.active_head, LIST_ACTIVE);
     self.live_count -= 1;
@@ -415,6 +447,7 @@ impl ShardInner {
     if self.manual_triggers.capacity() > SHARD_SLOTS_SHRINK_THRESHOLD {
       self.manual_triggers.shrink_to_fit();
     }
+    self.deferred_slots = None;
   }
   pub(super) fn evict_slot(&mut self, slot: usize, shard: &Shard, store_live: bool) -> Option<(EvictedJob, bool)> {
     let record = self.slots.get_mut(slot)?.take_occupied(self.free_head)?;

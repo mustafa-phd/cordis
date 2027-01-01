@@ -262,3 +262,80 @@ async fn backfill_bounds_truncation_paused_by_name_and_validation_errors() {
   h_at.cancel();
   h_fixed.cancel();
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn cancel_other_backfill_async_runs_all_entries_in_order_and_preserves_paused() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let seen = Arc::new(Mutex::new(Vec::<i64>::new()));
+  let seen_cl = Arc::clone(&seen);
+  let h = timer
+    .schedule_in_with_context(&root, TimerSchedule::Every(Duration::from_secs(10)), JobOptions::new().with_overlap(OverlapPolicy::CancelOther), move |jctx: JobContext| {
+      let seen = Arc::clone(&seen_cl);
+      async move {
+        tokio::task::yield_now().await;
+        seen.lock().unwrap().push(jctx.scheduled_fire_time_ms());
+      }
+    })
+    .unwrap();
+
+  let out = h.backfill(BackfillRequest::new(1_000_000, 1_030_000)).unwrap();
+  let expected = vec![1_000_000, 1_010_000, 1_020_000, 1_030_000];
+  assert_eq!(out.scheduled_times_ms, expected);
+  assert_eq!(out.skipped, 0);
+  yield_until(|| seen.lock().unwrap().len() == 4, "all async cancel-other backfill entries").await;
+  assert_eq!(*seen.lock().unwrap(), expected);
+
+  // Paused CancelOther job stays paused after serial trailing backfill entries finish.
+  assert!(h.pause());
+  assert!(h.is_paused());
+  let out_paused = h.backfill(BackfillRequest::new(2_000_000, 2_020_000)).unwrap();
+  assert_eq!(out_paused.scheduled_times_ms, vec![2_000_000, 2_010_000, 2_020_000]);
+  assert_eq!(out_paused.skipped, 0);
+  yield_until(|| seen.lock().unwrap().len() == 7, "paused cancel-other backfill entries").await;
+  assert!(h.is_paused(), "CancelOther backfill must keep a paused job paused");
+  assert_eq!(*seen.lock().unwrap(), vec![1_000_000, 1_010_000, 1_020_000, 1_030_000, 2_000_000, 2_010_000, 2_020_000]);
+  h.cancel();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn cancel_other_backfill_preempts_inflight_once_and_runs_all_entries_in_order() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let started = Arc::new(Notify::new());
+  let preempted = Arc::new(AtomicUsize::new(0));
+  let backfill_seen = Arc::new(Mutex::new(Vec::<i64>::new()));
+  let (st_cl, pr_cl, bf_cl) = (Arc::clone(&started), Arc::clone(&preempted), Arc::clone(&backfill_seen));
+
+  let h = timer
+    .schedule_in_with_context(&root, TimerSchedule::Every(Duration::from_secs(60)), JobOptions::new().with_overlap(OverlapPolicy::CancelOther), move |jctx: JobContext| {
+      let (st, pr, bf) = (Arc::clone(&st_cl), Arc::clone(&pr_cl), Arc::clone(&bf_cl));
+      async move {
+        if !jctx.is_backfill() {
+          st.notify_one();
+          jctx.cancelled().await;
+          pr.fetch_add(1, Ordering::SeqCst);
+        } else {
+          tokio::task::yield_now().await;
+          bf.lock().unwrap().push(jctx.scheduled_fire_time_ms());
+        }
+      }
+    })
+    .unwrap();
+
+  assert!(h.trigger());
+  started.notified().await;
+  assert!(h.is_running());
+
+  let out = h.backfill(BackfillRequest::new(10_000, 190_000)).unwrap();
+  let expected = vec![10_000, 70_000, 130_000, 190_000];
+  assert_eq!(out.scheduled_times_ms, expected);
+  assert_eq!(out.skipped, 0);
+
+  yield_until(|| backfill_seen.lock().unwrap().len() == 4, "in-flight cancel-other backfill entries").await;
+  assert_eq!(preempted.load(Ordering::SeqCst), 1, "in-flight CancelOther run should be preempted exactly once");
+  assert_eq!(*backfill_seen.lock().unwrap(), expected);
+  h.cancel();
+}
