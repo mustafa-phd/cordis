@@ -371,10 +371,10 @@ fn router_normalizes_and_percent_decodes_paths_before_matching() {
   assert_eq!(router.handle(Request::get("/users/100%25")).body_text().unwrap(), "param:100%");
   assert_eq!(router.handle(Request::get("/users/%252e%252e")).body_text().unwrap(), "param:%2e%2e");
 
-  // Root-escaping traversal, encoded slashes/backslashes/NUL, and malformed percent-encoding -> 400.
+  // Root-escaping traversal, literal/encoded slashes/backslashes/NUL, and malformed percent-encoding -> 400.
   for bad in [
-    "/../etc/passwd", "/files/../../etc/passwd", "/files/%2e%2e/%2e%2e/etc/passwd", "/users/a%2fb", "/users/a%2Fb", "/users/a%5cb", "/users/a%5Cb", "/users/a%00b", "/users/bad%2", "/users/bad%ZZ",
-    "/users/bad%FF",
+    "/../etc/passwd", "/files/../../etc/passwd", "/files/%2e%2e/%2e%2e/etc/passwd", "/users/a%2fb", "/users/a%2Fb", "/files/a\\b", "/files/a%20\\b", "/files/a%5cb", "/users/a%5cb", "/users/a%5Cb",
+    "/users/a%00b", "/users/bad%2", "/users/bad%ZZ", "/users/bad%FF",
   ] {
     let resp = router.handle(Request::get(bad));
     assert_eq!(resp.status, 400, "path {bad:?} must be rejected with 400");
@@ -549,9 +549,9 @@ fn router_normalizes_paths_before_middlewares_preventing_prefix_bypass() {
   let dbl = router.handle(Request::get("/users/%252e%252e"));
   assert_eq!((dbl.status, dbl.body_text().unwrap()), (200, "/users/%252e%252e:%2e%2e"));
 
-  // Malformed or root-escaping paths fail with 400 BEFORE middlewares execute.
+  // Malformed, literal/encoded backslash, or root-escaping paths fail with 400 BEFORE middlewares execute.
   let before = mw_hits.load(Ordering::Relaxed);
-  for bad in ["/../etc/passwd", "/users/a%2fb", "/users/a%00b", "/users/bad%2"] {
+  for bad in ["/../etc/passwd", "/users/a%2fb", "/files/a\\b", "/files/a%20\\b", "/files/a%5cb", "/files/a%5Cb", "/users/a%00b", "/users/bad%2"] {
     let resp = router.handle(Request::get(bad));
     assert_eq!(resp.status, 400, "bad path {bad:?}");
   }
@@ -748,4 +748,77 @@ fn router_preserves_encoded_delimiters_in_path_with_query() {
 
   let pct = mw_router.handle(Request::get("/api/items/100%25"));
   assert_eq!((pct.status, pct.body_text().unwrap()), (200, "/items/100%25|100%"));
+}
+
+#[test]
+fn router_canonical_percent_encoding_acceptance_and_static_patterns() {
+  // 1. Encoded '?' and '&' in path parameter must not alter req.query_param("role").
+  let mut router = Router::new();
+  router
+    .get("/users/:id", |req, params| Response::text(format!("{}|{}|role={}", req.path(), params.get("id").unwrap_or(""), req.query_param("role").as_deref().unwrap_or("none"))))
+    .get("/items/100%", |req, _params| Response::text(format!("static-pct:{}", req.path())))
+    .get("/items/a?b", |req, _params| Response::text(format!("static-q:{}|k={}", req.path(), req.query_param("k").as_deref().unwrap_or("none"))))
+    .get("/items/tag#1", |req, _params| Response::text(format!("static-hash:{}|view={}", req.path(), req.query_param("view").as_deref().unwrap_or("none"))))
+    .get("/items/100%/:id", |req, params| Response::text(format!("dyn-pct:{}|{}", req.path(), params.get("id").unwrap_or(""))))
+    .get("/tag#1/:id", |req, params| Response::text(format!("dyn-hash:{}|{}", req.path(), params.get("id").unwrap_or(""))));
+
+  let q_smuggle = router.handle(Request::get("/users/alice%3frole=admin%26x=1?role=user"));
+  assert_eq!((q_smuggle.status, q_smuggle.body_text().unwrap()), (200, "/users/alice%3Frole=admin&x=1|alice?role=admin&x=1|role=user"));
+
+  let frag_smuggle = router.handle(Request::get("/users/alice%23frag?role=user"));
+  assert_eq!((frag_smuggle.status, frag_smuggle.body_text().unwrap()), (200, "/users/alice%23frag|alice#frag|role=user"));
+
+  // 2. Canonicalized static route patterns and dynamic static literals match O(1) / trie lookups.
+  let static_pct = router.handle(Request::get("/items/100%25"));
+  assert_eq!((static_pct.status, static_pct.body_text().unwrap()), (200, "static-pct:/items/100%25"));
+
+  let static_q = router.handle(Request::get("/items/a%3fb?k=v"));
+  assert_eq!((static_q.status, static_q.body_text().unwrap()), (200, "static-q:/items/a%3Fb|k=v"));
+
+  let static_hash = router.handle(Request::get("/items/tag%231?view=full"));
+  assert_eq!((static_hash.status, static_hash.body_text().unwrap()), (200, "static-hash:/items/tag%231|view=full"));
+
+  let dyn_pct = router.handle(Request::get("/items/100%25/42"));
+  assert_eq!((dyn_pct.status, dyn_pct.body_text().unwrap()), (200, "dyn-pct:/items/100%25/42|42"));
+
+  let dyn_hash = router.handle(Request::get("/tag%231/abc%3Fx=1"));
+  assert_eq!((dyn_hash.status, dyn_hash.body_text().unwrap()), (200, "dyn-hash:/tag%231/abc%3Fx=1|abc?x=1"));
+
+  // 3. Middleware stripping /v1 stays idempotent for %252e%252e and 100%25.
+  let mut v1_router = Router::new();
+  v1_router
+    .middleware(|mut req, next| {
+      if let Some(stripped) = req.path_with_query.strip_prefix("/v1") {
+        req.path_with_query = String::from(stripped);
+      }
+      next.run(req)
+    })
+    .middleware(|req, next| if req.path().starts_with("/admin") { Response::forbidden("denied") } else { next.run(req) })
+    .get("/admin", |_req, _params| Response::text("secret-admin"))
+    .get("/public/:seg/admin", |req, params| Response::text(format!("{}|{}", req.path(), params.get("seg").unwrap_or(""))))
+    .get("/items/:id", |req, params| Response::text(format!("{}|{}", req.path(), params.get("id").unwrap_or(""))));
+
+  let v1_dbl = v1_router.handle(Request::get("/v1/public/%252e%252e/admin"));
+  assert_eq!((v1_dbl.status, v1_dbl.body_text().unwrap()), (200, "/public/%252e%252e/admin|%2e%2e"));
+
+  let v1_pct = v1_router.handle(Request::get("/v1/items/100%25"));
+  assert_eq!((v1_pct.status, v1_pct.body_text().unwrap()), (200, "/items/100%25|100%"));
+
+  // 4. Normalized requests remain compatible with http::Request conversion.
+  #[cfg(feature = "http")]
+  {
+    let mut interop_router = Router::new();
+    interop_router.get("/users/:id", |req, params| {
+      let http_req = http::Request::try_from(req).expect("canonical path_with_query must parse as http::Uri");
+      Response::text(format!("{}|{}", http_req.uri(), params.get("id").unwrap_or("")))
+    });
+    for (input, expected) in [
+      ("/users/alice%3frole=admin%26x=1?role=user", "/users/alice%3Frole=admin&x=1?role=user|alice?role=admin&x=1"),
+      ("/users/alice%23frag?role=user", "/users/alice%23frag?role=user|alice#frag"),
+      ("/users/100%25", "/users/100%25|100%"),
+    ] {
+      let resp = interop_router.handle(Request::get(input));
+      assert_eq!((resp.status, resp.body_text().unwrap()), (200, expected), "http interop for {input:?}");
+    }
+  }
 }
