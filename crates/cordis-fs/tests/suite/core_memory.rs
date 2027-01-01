@@ -418,7 +418,7 @@ async fn memory_and_cross_mount_copy_policies_and_recursive_merge() {
   assert_eq!(fs.read_text("mem2:///merged/sub/added.txt").await.unwrap(), "added");
 
   fs.write_file("memory:///collide_file", "not-a-dir").await.unwrap();
-  assert_err!(fs.copy_with("memory:///src_dir", "memory:///collide_file", CopyOptions { recursive: true, ..Default::default() }).await, AlreadyExists);
+  assert_err!(fs.copy_with("memory:///src_dir", "memory:///collide_file", CopyOptions { recursive: true, ..Default::default() }).await, NotADirectory);
   assert_eq!(fs.read_text("memory:///collide_file").await.unwrap(), "not-a-dir");
   assert_err!(fs.copy_with("memory:///src.txt", "memory:///dst_dir", CopyOptions { force: false, ..Default::default() }).await, IsADirectory);
 }
@@ -3653,4 +3653,72 @@ fn atomic_rename_busy_retry_outside_tokio_runtime_does_not_panic_or_spawn_backof
       std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).any(|name| name.trim() == "cordis-fs-backoff");
     assert!(!has_backoff_thread, "native cordis-fs must not spawn a permanent cordis-fs-backoff OS thread");
   }
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn non_recursive_copy_preserves_symlinks_on_memory_and_cross_mount() {
+  let fs = Fs::new();
+  let _m1 = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
+  let _m2 = fs.mount("mem2:", Arc::new(MemoryFs::new())).unwrap();
+  mkdirs(&fs, &["memory:///dir", "memory:///existing_dir", "mem2:///existing_dir"]).await;
+  writes(&fs, &[("memory:///target.txt", "hello-target"), ("memory:///dir/inner.txt", "inner"), ("memory:///existing.txt", "stay")]).await;
+  fs.symlink("target.txt", "memory:///file_link").await.unwrap();
+  fs.symlink("dir", "memory:///dir_link").await.unwrap();
+  fs.symlink("missing.txt", "memory:///dangling_link").await.unwrap();
+
+  for (src, dst, target) in [
+    ("memory:///file_link", "memory:///file_link_cp", "target.txt"),
+    ("memory:///dir_link", "memory:///dir_link_cp", "dir"),
+    ("memory:///dangling_link", "memory:///dangling_link_cp", "missing.txt"),
+    ("memory:///file_link", "mem2:///file_link_cp", "target.txt"),
+    ("memory:///dir_link", "mem2:///dir_link_cp", "dir"),
+    ("memory:///dangling_link", "mem2:///dangling_link_cp", "missing.txt"),
+  ] {
+    assert_eq!(fs.copy(src, dst).await.unwrap(), 0);
+    assert_eq!(fs.lstat(dst).await.unwrap().entry_type, EntryType::Symlink);
+    assert_eq!(fs.read_link(dst).await.unwrap(), target);
+  }
+
+  // Self-copy with force: true preserves the symlink target.
+  assert_eq!(fs.copy("memory:///file_link", "memory:///file_link").await.unwrap(), 0);
+  assert_eq!(fs.read_link("memory:///file_link").await.unwrap(), "target.txt");
+
+  // force: false, error_on_exist, and force: true replacement on existing destinations.
+  assert_eq!(fs.copy_with("memory:///file_link", "memory:///existing.txt", CopyOptions { force: false, ..Default::default() }).await.unwrap(), 0);
+  assert_eq!(fs.lstat("memory:///existing.txt").await.unwrap().entry_type, EntryType::File);
+  assert_eq!(fs.read_text("memory:///existing.txt").await.unwrap(), "stay");
+  assert_err!(fs.copy_with("memory:///file_link", "memory:///existing.txt", CopyOptions { force: false, error_on_exist: true, ..Default::default() }).await, AlreadyExists);
+  assert_eq!(fs.copy("memory:///file_link", "memory:///existing.txt").await.unwrap(), 0);
+  assert_eq!(fs.lstat("memory:///existing.txt").await.unwrap().entry_type, EntryType::Symlink);
+  assert_eq!(fs.read_link("memory:///existing.txt").await.unwrap(), "target.txt");
+
+  // Copying a symlink onto an existing directory fails with IsADirectory.
+  assert_err!(fs.copy("memory:///file_link", "memory:///existing_dir").await, IsADirectory);
+  assert_err!(fs.copy("memory:///file_link", "mem2:///existing_dir").await, IsADirectory);
+
+  // filter receives EntryType::Symlink at depth 0 and honors reject/accept.
+  let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+  let seen_rej = Arc::clone(&seen);
+  let rej_opts = CopyOptions::default().filter(move |e| {
+    seen_rej.lock().unwrap().push((e.entry_type, e.relative_path.to_owned(), e.depth));
+    false
+  });
+  assert_eq!(fs.copy_with("memory:///dangling_link", "memory:///filtered_out", rej_opts).await.unwrap(), 0);
+  assert_err!(fs.lstat("memory:///filtered_out").await, NotFound);
+  assert_eq!(*seen.lock().unwrap(), vec![(EntryType::Symlink, String::new(), 0)]);
+
+  let accept_opts = CopyOptions::default().filter(|e| e.entry_type == EntryType::Symlink && e.depth == 0);
+  assert_eq!(fs.copy_with("memory:///dangling_link", "memory:///filtered_in", accept_opts).await.unwrap(), 0);
+  assert_eq!(fs.read_link("memory:///filtered_in").await.unwrap(), "missing.txt");
+
+  // dereference: true follows symlinks to regular files and fails on dangling/directory links.
+  assert_eq!(fs.copy_with("memory:///file_link", "memory:///deref_file.txt", CopyOptions { dereference: true, ..Default::default() }).await.unwrap(), 12);
+  assert_eq!(fs.lstat("memory:///deref_file.txt").await.unwrap().entry_type, EntryType::File);
+  assert_eq!(fs.read_text("memory:///deref_file.txt").await.unwrap(), "hello-target");
+  assert_eq!(fs.copy_with("memory:///file_link", "mem2:///deref_file.txt", CopyOptions { dereference: true, ..Default::default() }).await.unwrap(), 12);
+  assert_eq!(fs.lstat("mem2:///deref_file.txt").await.unwrap().entry_type, EntryType::File);
+  assert_eq!(fs.read_text("mem2:///deref_file.txt").await.unwrap(), "hello-target");
+  assert_err!(fs.copy_with("memory:///dangling_link", "memory:///deref_dangling", CopyOptions { dereference: true, ..Default::default() }).await, NotFound);
+  assert_err!(fs.copy_with("memory:///dir_link", "memory:///deref_dir", CopyOptions { dereference: true, ..Default::default() }).await, IsADirectory);
 }
