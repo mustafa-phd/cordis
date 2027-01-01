@@ -1571,3 +1571,74 @@ fn manifest_profile_preserves_host_wasi_capabilities_and_non_profile_limits() {
   assert!(clamped.wasi_allow_stdout);
   assert_eq!(clamped.max_call_duration, Some(Duration::from_secs(5)));
 }
+
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+#[test]
+fn read_confined_wasm_sig_bundle_if_signed_skips_manifest_sidecars_and_enforces_confinement() {
+  use cordis_package_wasm::read_confined_wasm_sig_bundle_if_signed;
+  #[cfg(unix)]
+  use std::os::unix::fs::symlink;
+
+  let root = TempDir::new("confined-sig-bundle-if-signed");
+  let base = root.path().join("project");
+  let outside = root.path().join("outside");
+  std::fs::create_dir_all(&base).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let wasm_bytes = b"\0asm\x0d\0\x01\0".to_vec();
+  let sig_env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("demo".into()), None).unwrap();
+  let sig_bytes = encode_wasm_envelope(&sig_env).unwrap();
+
+  // 1. Unsigned artifact returns Ok(None) without opening .wasm or adjacent .postcard / .manifest.postcard
+  //    (even if sidecar contains corrupt/oversized bytes or an embedded manifest signature).
+  let unsigned_wasm = base.join("unsigned.wasm");
+  std::fs::write(&unsigned_wasm, vec![0u8; 64]).unwrap();
+  let embedded_manifest = WasmPluginManifest::new("demo").with_signature(sig_env);
+  std::fs::write(base.join("unsigned.wasm.postcard"), encode_postcard(&embedded_manifest).unwrap()).unwrap();
+  std::fs::write(base.join("unsigned.manifest.postcard"), vec![0xffu8; 1024]).unwrap();
+  assert!(read_confined_wasm_sig_bundle_if_signed(&unsigned_wasm, Some(&base), 16, 64 * 1024, false).unwrap().is_none());
+
+  // 2. Detached .wasm.sig reads .wasm + .wasm.sig and completely skips adjacent .postcard / .manifest.postcard.
+  let signed_wasm = base.join("signed.wasm");
+  std::fs::write(&signed_wasm, &wasm_bytes).unwrap();
+  std::fs::write(base.join("signed.wasm.sig"), &sig_bytes).unwrap();
+  std::fs::write(base.join("signed.wasm.postcard"), b"not-valid-postcard").unwrap();
+  std::fs::write(base.join("signed.manifest.postcard"), b"also-not-valid-postcard").unwrap();
+  let bundle = read_confined_wasm_sig_bundle_if_signed(&signed_wasm, Some(&base), 1 << 20, 64 * 1024, false).unwrap().expect("signed bundle must be returned");
+  assert_eq!(bundle.wasm_bytes, wasm_bytes);
+  assert_eq!(bundle.sig_bytes.as_deref(), Some(sig_bytes.as_slice()));
+  assert!(bundle.manifest_path.is_none());
+  assert!(bundle.manifest_bytes.is_none());
+
+  // 3. Preloaded signature flag reads .wasm even without .wasm.sig, still skipping adjacent .postcard.
+  let preloaded_wasm = base.join("preloaded.wasm");
+  std::fs::write(&preloaded_wasm, &wasm_bytes).unwrap();
+  std::fs::write(base.join("preloaded.wasm.postcard"), b"corrupt-sidecar").unwrap();
+  let preloaded = read_confined_wasm_sig_bundle_if_signed(&preloaded_wasm, Some(&base), 1 << 20, 64 * 1024, true).unwrap().expect("preloaded sig must read wasm");
+  assert_eq!(preloaded.wasm_bytes, wasm_bytes);
+  assert!(preloaded.sig_path.is_none());
+  assert!(preloaded.sig_bytes.is_none());
+  assert!(preloaded.manifest_path.is_none());
+  assert!(preloaded.manifest_bytes.is_none());
+
+  // 4. Escaping paths are rejected even when unsigned.
+  let escaped = outside.join("escape.wasm");
+  assert!(matches!(read_confined_wasm_sig_bundle_if_signed(&escaped, Some(&base), 1 << 20, 64 * 1024, false), Err(WasmHostError::CapabilityDenied(_))));
+
+  // 5. Symlinked .wasm.sig and .wasm are rejected under base_dir confinement.
+  #[cfg(unix)]
+  {
+    let outside_sig = outside.join("out.sig");
+    std::fs::write(&outside_sig, &sig_bytes).unwrap();
+    let sym_sig_target = base.join("sym_sig.wasm");
+    symlink(&outside_sig, base.join("sym_sig.wasm.sig")).unwrap();
+    assert!(matches!(read_confined_wasm_sig_bundle_if_signed(&sym_sig_target, Some(&base), 1 << 20, 64 * 1024, false), Err(WasmHostError::CapabilityDenied(_))));
+
+    let outside_wasm = outside.join("out.wasm");
+    std::fs::write(&outside_wasm, &wasm_bytes).unwrap();
+    let sym_wasm_target = base.join("sym_wasm.wasm");
+    symlink(&outside_wasm, &sym_wasm_target).unwrap();
+    assert!(matches!(read_confined_wasm_sig_bundle_if_signed(&sym_wasm_target, Some(&base), 1 << 20, 64 * 1024, true), Err(WasmHostError::CapabilityDenied(_))));
+  }
+}

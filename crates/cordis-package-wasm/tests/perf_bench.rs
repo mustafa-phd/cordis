@@ -31,7 +31,6 @@ use cordis_spec::{ConfigObject, ConfigValue};
 #[cfg(feature = "bridges")]
 use std::collections::HashSet;
 use std::hint::black_box;
-#[cfg(feature = "bridges")]
 use std::sync::Arc;
 use url::Url;
 
@@ -1179,7 +1178,6 @@ async fn bench_wasi_blobstore_paths() {
 #[ignore = "performance benchmark harness; run with --release -- --ignored --nocapture"]
 fn run_inspect_and_sql_benchmarks() {
   use cordis_package_wasm::{SqlBackend, SqlColumn, SqlExecuteResult, SqlFuture, SqlQuotaConfig, SqlRowSet, SqlStore, SqlValue, inspect_wasm_component};
-  use std::sync::Arc;
 
   // 1. Cached component inspection (no link check & with link check)
   let echo_wasm = build_echo_plugin_wasm();

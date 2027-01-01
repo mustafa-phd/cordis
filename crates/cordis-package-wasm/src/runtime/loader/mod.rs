@@ -162,6 +162,7 @@ impl ComponentCache {
 struct PreparedWasmMeta {
   name: String,
   digest: Blake3Hash,
+  composed_digest: Blake3Hash,
   signer: Option<Blake3Hash>,
   provenance_signer_key_id: Option<Blake3Hash>,
   provenance_finished_on_unix_secs: Option<u64>,
@@ -250,7 +251,8 @@ impl PreparedWasmMeta {
   fn into_compiled(self, cached: CachedCompiledPlugin) -> CompiledWasmPlugin {
     CompiledWasmPlugin {
       name: self.name,
-      digest: self.digest,
+      root_digest: self.digest,
+      composed_digest: self.composed_digest,
       signer_key_id: self.signer,
       provenance_signer_key_id: self.provenance_signer_key_id,
       provenance_finished_on_unix_secs: self.provenance_finished_on_unix_secs,
@@ -757,7 +759,7 @@ impl WasmPluginLoader {
     let target = plugin_name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&compiled.name);
     if let Err(err) = revalidate_cached_signer_at(trust_store, key_id, compiled.verified_validity_window, Some(target), self.now_unix_secs()?) {
       if self.trust_policy == WasmTrustPolicy::Strict {
-        self.record_ledger_event("wasm.rejected", target, compiled.digest, Some(key_id));
+        self.record_ledger_event("wasm.rejected", target, compiled.root_digest, Some(key_id));
         return Err(err);
       }
       (compiled.signer_key_id, compiled.verified_manifest_digest, compiled.verified_manifest_envelope, compiled.verified_validity_window) = (None, None, None, (None, None));
@@ -770,7 +772,7 @@ impl WasmPluginLoader {
     };
     let name = plugin_name.unwrap_or(&compiled.name);
     let reject = |signer: Option<Blake3Hash>, err: WasmHostError| {
-      self.record_ledger_event("wasm.rejected", name, compiled.digest, signer);
+      self.record_ledger_event("wasm.rejected", name, compiled.root_digest, signer);
       Err(err)
     };
     let Some(prov_key_id) = compiled.provenance_signer_key_id else {
