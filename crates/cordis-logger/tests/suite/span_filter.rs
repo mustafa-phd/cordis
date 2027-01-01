@@ -36,6 +36,27 @@ fn parse_span_filter_directives_valid_and_invalid() {
 }
 
 #[test]
+fn parse_strict_rejects_unclosed_and_unmatched_delimiters() {
+  for unclosed in [
+    "[unclosed", "[unclosed=debug", "api[span=debug", "{unclosed", "[span{unclosed]=debug", "[span{k=v]=debug", "\"unclosed", "[span{k=\"unterminated}]=debug", "[span{k=\"trailing\\\"}]=debug",
+    "[span{k=\"a=b}]=debug", "warn,[span{k=\"val\\\"",
+  ] {
+    let err = LogLevelFilter::parse_strict(unclosed).expect_err(&format!("expected unclosed delimiter error for {unclosed:?}"));
+    assert!(err.contains("unclosed delimiter"), "expected 'unclosed delimiter' for {unclosed:?}, got: {err}");
+  }
+
+  for (unmatched, expected) in [("span]=debug", "unmatched ']'"), ("span}=debug", "unmatched '}'"), ("[span]]=debug", "unmatched ']'"), ("[span{k=v}}]=debug", "unmatched '}'")] {
+    let err = LogLevelFilter::parse_strict(unmatched).expect_err(&format!("expected unmatched delimiter error for {unmatched:?}"));
+    assert!(err.contains(expected), "expected {expected:?} for {unmatched:?}, got: {err}");
+  }
+
+  // Delimiters and escaped quotes inside quoted field values remain valid.
+  let cfg = LogLevelFilter::parse_strict("[span{k=\"a=b]c}d,e\\\"f\"}]=debug").unwrap();
+  let matching = Span::named_with_fields("span", vec![("k", LogValue::from("a=b]c}d,e\"f"))]);
+  assert_eq!(cfg.effective_level_in_span("worker", Some(&matching)), Some(LoggerLevel::Debug.as_u8()));
+}
+
+#[test]
 fn span_filter_matches_span_name_fields_target_dynamic_record_and_nested_spans() {
   let svc = LoggerService::with_buffer_capacity(64);
   strip_console(&svc);

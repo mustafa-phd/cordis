@@ -5598,9 +5598,7 @@ fn span_enter_restores_tls_on_exporter_panic() {
       ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8())
     }
     fn export(&self, msg: &Message) -> Result<(), String> {
-      if self.should_panic.load(Ordering::Acquire) && msg.args.first().and_then(LogValue::as_str) == Some("enter") {
-        panic!("boom during span enter");
-      }
+      assert!(!(self.should_panic.load(Ordering::Acquire) && msg.args.first().and_then(LogValue::as_str) == Some("enter")), "boom during span enter");
       self.records.lock().unwrap().push(Arc::new(msg.clone()));
       Ok(())
     }

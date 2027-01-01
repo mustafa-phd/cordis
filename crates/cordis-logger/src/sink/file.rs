@@ -310,8 +310,8 @@ impl FileState {
     self.archives = Some(VecDeque::from(found));
     Ok(trunc)
   }
-  fn prune_cached(&mut self, now_ms: u64, just_archived: Option<(OsString, u64)>) -> io::Result<()> {
-    let fresh_ref = just_archived.as_ref().map(|(n, ts)| (n.as_os_str(), *ts));
+  fn prune_cached(&mut self, now_ms: u64, just_archived: Option<&(OsString, u64)>) -> io::Result<()> {
+    let fresh_ref = just_archived.map(|(n, ts)| (n.as_os_str(), *ts));
     let mut rescanned = self.archives.is_none();
     let mut truncated = if self.archives.is_none() { self.load_archives(fresh_ref)? } else { false };
     let mut err = None;
@@ -393,7 +393,7 @@ impl FileState {
     self.size = self.size.saturating_add(rec_len);
     self.last_write_ts = Some(self.last_write_ts.map_or(ts, |prev| prev.max(ts)));
     if rotate && self.has_retention() {
-      self.prune_cached(ts, just_archived)?;
+      self.prune_cached(ts, just_archived.as_ref())?;
     }
     Ok(())
   }

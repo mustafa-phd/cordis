@@ -125,6 +125,7 @@ pub(super) fn shared_or_arc_str(shared: &Arc<str>, s: &str) -> Arc<str> {
   if shared.as_ref() == s { Arc::clone(shared) } else { Arc::from(s) }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(clippy::needless_pass_by_value))]
 pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
   (sn, ts, kind, level, location): (u64, u64, LoggerType, u8, Option<(&'static str, u32)>), (name, shared_name): (&str, &Arc<str>), args: Vec<LogValue>,
   span: Option<(SpanContext, Option<&SpanMeta>)>, capture_thread: u8, pooled: Option<Arc<Message>>, fill: F,
