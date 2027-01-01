@@ -25,7 +25,7 @@ use crate::level::{LogLevelFilter, LoggerLevel, LoggerType};
 use crate::message::{Bindings, FlatBindings, LogValue, MAX_LOG_BINDINGS, MAX_LOG_TOTAL_BYTES, Message, clamp_entries_into_sorted};
 use crate::sampler::{Sampler, SamplingPolicy};
 use crate::sink::{CachePadded, ConsoleExporter, Exporter, ExporterConfig};
-use crate::trace::{MAX_SPAN_NAME_BYTES, SpanContext, SpanEvents, SpanFieldsArc, SpanMeta, with_current_span};
+use crate::trace::{MAX_SPAN_NAME_BYTES, SpanContext, SpanEvents, SpanFieldsArc, SpanMeta, current_span_owned, with_current_span};
 
 type RegistryMeta = (u64, Option<u64>);
 
@@ -479,7 +479,9 @@ impl LoggerService {
   ) {
     let snap = cached_snap.unwrap_or_else(|| self.inner.snapshot.0.load());
     if !is_report && explicit_span.is_none() && snap.has_spans {
-      with_current_span(|cur| self.dispatch_with_resolved_span(snap, (kind, level, is_report, known_epoch, location), (name, shared_name, ov), args, cur, fill_bindings));
+      let cur = current_span_owned();
+      let resolved = cur.as_ref().map(|(ctx, meta)| (*ctx, meta.as_deref()));
+      self.dispatch_with_resolved_span(snap, (kind, level, is_report, known_epoch, location), (name, shared_name, ov), args, resolved, fill_bindings);
     } else {
       self.dispatch_with_resolved_span(snap, (kind, level, is_report, known_epoch, location), (name, shared_name, ov), args, explicit_span, fill_bindings);
     }
