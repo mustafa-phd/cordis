@@ -1535,3 +1535,108 @@ fn wasi_cloud_messaging_handler_trait_macros_and_native_dispatch() {
     assert!(replies.is_empty());
   }
 }
+
+#[test]
+fn wasi_cloud_and_http_borrowing_api_contracts() {
+  use cordis_package_sdk::wasi_cloud::{blobstore, kv, logs, metrics, tracing};
+  use cordis_package_sdk::wasi_http::{HttpHeaders, Method, Request, Response, Scheme, start_request_with_options};
+
+  // Verify KV & blobstore batch signatures accept both borrowed (&str / &[u8]) and owned (String / Vec<u8>) slices.
+  fn _check_kv_batch(store: &kv::Store) {
+    let _ = store.get_many(&["k1", "k2"]);
+    let _ = store.get_many(&[String::from("k1")]);
+    let _ = store.set_many(&[("k1", b"v1".as_slice()), ("k2", b"v2".as_slice())]);
+    let _ = store.set_many(&[(String::from("k1"), b"v1".to_vec())]);
+    let _ = store.delete_many(&["k1", "k2"]);
+    let _ = store.delete_many(&[String::from("k1")]);
+  }
+  fn _check_blob_batch(container: &blobstore::Container) {
+    let _ = container.delete_objects(&["a.bin", "b.bin"]);
+    let _ = container.delete_objects(&[String::from("a.bin")]);
+  }
+  let _ = (_check_kv_batch, _check_blob_batch);
+
+  let src = blobstore::ObjectId::new("src-bucket", "a.bin");
+  let dst = blobstore::ObjectId::new("dst-bucket", "b.bin");
+  assert!(matches!(blobstore::copy_object(&src, &dst), Err(blobstore::BlobError::Store(ref m)) if m.contains("wasm32")));
+  assert!(matches!(blobstore::move_object(&src, &dst), Err(blobstore::BlobError::Store(ref m)) if m.contains("wasm32")));
+
+  let scope = tracing::InstrumentationScope {
+    name: String::from("cordis-sdk"),
+    version: Some(String::from("1.0.0")),
+    schema_url: Some(String::from("https://opentelemetry.io/schemas/1.24.0")),
+    attributes: vec![tracing::KeyValue::new("sdk.lang", "rust")],
+  };
+  let ctx = tracing::SpanContext {
+    trace_id: String::from("4bf92f3577b34da6a3ce929d0e0e4736"),
+    span_id: String::from("1122334455667788"),
+    sampled: true,
+    is_remote: false,
+    trace_state: vec![(String::from("vendor"), String::from("abc"))],
+  };
+  let mut span = tracing::SpanData::new("batch.op", ctx.clone())
+    .with_parent_span_id("00f067aa0ba902b7")
+    .with_kind(tracing::SpanKind::Client)
+    .with_start_time(tracing::Datetime::new(10, 0))
+    .with_end_time(tracing::Datetime::new(10, 1_000))
+    .with_attribute("db.system", "kv")
+    .with_event(tracing::SpanEvent::new("flush", tracing::Datetime::new(10, 500)).with_attribute("batch.size", "4"))
+    .with_status(tracing::SpanStatus::Error(String::from("partial")))
+    .with_scope(scope.clone());
+  span.links.push(tracing::SpanLink { span_context: ctx.clone(), attributes: vec![tracing::KeyValue::i64("link.idx", 0)] });
+  tracing::on_start(&ctx);
+  tracing::on_end(&span);
+
+  let resource = metrics::OtelResource { attributes: vec![tracing::KeyValue::new("service.name", "plugin")], schema_url: Some(String::from("https://opentelemetry.io/schemas/1.24.0")) };
+  let rm = metrics::ResourceMetrics {
+    resource: resource.clone(),
+    scope_metrics: vec![metrics::ScopeMetrics {
+      scope: scope.clone(),
+      metrics: vec![
+        metrics::Metric {
+          name: String::from("mem.bytes"),
+          description: String::from("gauge"),
+          unit: String::from("By"),
+          data: metrics::MetricData::Gauge {
+            data_points: vec![metrics::MetricDataPoint::new(metrics::MetricValue::F64(128.0)).with_attribute("pool", "heap")],
+            start_time: Some(tracing::Datetime::new(1, 0)),
+            time: tracing::Datetime::new(2, 0),
+          },
+        },
+        metrics::Metric {
+          name: String::from("req.latency"),
+          description: String::from("histogram"),
+          unit: String::from("ms"),
+          data: metrics::MetricData::Histogram {
+            data_points: vec![metrics::HistogramDataPoint {
+              attributes: vec![tracing::KeyValue::new("route", "/api")],
+              count: 3,
+              bounds: vec![1.0, 5.0, 10.0],
+              bucket_counts: vec![1, 1, 1, 0],
+              min: Some(0.5),
+              max: Some(8.0),
+              sum: 12.5,
+            }],
+            start_time: tracing::Datetime::new(1, 0),
+            time: tracing::Datetime::new(2, 0),
+            temporality: metrics::Temporality::Delta,
+          },
+        },
+      ],
+    }],
+  };
+  assert!(metrics::export(&rm).is_ok());
+
+  let mut log_rec = logs::OtelLogRecord::new("batch complete").with_severity(9, "INFO").with_event_name("kv.batch").with_attribute("count", "4");
+  log_rec.resource = Some(resource);
+  log_rec.instrumentation_scope = Some(scope);
+  logs::on_emit(&log_rec);
+
+  let req =
+    Request::new(Method::Other(String::from("PURGE")), "/cache/item").scheme(Scheme::Other(String::from("custom+v1"))).authority("cache.internal").header("x-req-id", "req-1").header("x-tag", "a");
+  assert!(matches!(start_request_with_options(&req, None), Err(HttpError::Unsupported(_))));
+  let mut trailers = HttpHeaders::new();
+  trailers.append("x-digest", "sha256:00");
+  let resp = Response::text("ok").header("x-resp", "1").with_trailers(trailers);
+  assert_eq!(resp.trailers().and_then(|t| t.get("x-digest")), Some("sha256:00"));
+}

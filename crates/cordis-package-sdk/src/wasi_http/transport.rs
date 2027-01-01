@@ -267,7 +267,7 @@ mod imp {
     if headers.is_empty() {
       return Ok(types::Fields::new());
     }
-    let pairs: Vec<(String, Vec<u8>)> = headers.iter().map(|(k, v)| (String::from(k), v.as_bytes().to_vec())).collect();
+    let pairs: Vec<(&str, &[u8])> = headers.iter().map(|(k, v)| (k, v.as_bytes())).collect();
     types::Fields::from_list(&pairs).map_err(|e| HttpError::InvalidHeader(format!("{e:?}")))
   }
   impl IncomingBodyStream {
