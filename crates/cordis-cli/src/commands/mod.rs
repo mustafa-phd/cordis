@@ -9,7 +9,7 @@ pub use doctor::run_doctor;
 pub use format::format_report_json;
 pub use format::{format_check_report, format_dependency_graph, format_doctor_report, format_info};
 pub use inspect::{InspectOutput, format_inspect_output, format_inspect_text, format_inspect_wit, run_inspect, run_inspect_output};
-pub use run_wasm::{run_wasm_command, run_wasm_command_with_io};
+pub use run_wasm::{run_wasm_command, run_wasm_command_with_io, run_wasm_command_with_shutdown};
 #[cfg(feature = "json")]
 pub use wit_schema::{export_config_json_schema, export_schema_type_json_schema, run_schema_for_type};
 pub use wit_schema::{

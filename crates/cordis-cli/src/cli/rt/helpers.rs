@@ -178,7 +178,7 @@ pub(super) fn parse_for_spec<S: AsRef<str>>(cmd_idx: usize, args: &[S]) -> Resul
   }
   Ok(p)
 }
-fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
+pub(super) fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
   let t = raw.trim();
   let (host, port_str) = if let Some(rest) = t.strip_prefix('[') {
     rest.split_once("]:").ok_or_else(|| syn(cmd, format!("invalid `--listen` address `{raw}`: expected `[host]:port`")))?
@@ -274,7 +274,7 @@ fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)
     _ => Err(syn(cmd, format!("unsupported `--variable` file `{trimmed}`: expected `.json` or `.toml`"))),
   }
 }
-fn parse_variable_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
+pub(super) fn parse_variable_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
   for raw in raw_specs {
     if let Some(file_path) = raw.strip_prefix('@') {
       parse_variable_file(cmd, file_path, out)?;

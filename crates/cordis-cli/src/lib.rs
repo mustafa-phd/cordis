@@ -51,6 +51,7 @@ pub const CANONICAL_WASI_CLOUD_WIT_FILES: &[(&str, &str)] = &[
   ("deps/config-draft/store.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/config-draft/store.wit")),
   ("deps/config-rc1/store.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/config-rc1/store.wit")),
   ("deps/cordis-plugin/plugin.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/cordis-plugin/plugin.wit")),
+  ("deps/cordis-sql/sql.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/cordis-sql/sql.wit")),
   ("deps/io/io.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/io/io.wit")),
   ("deps/keyvalue-draft/keyvalue.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/keyvalue-draft/keyvalue.wit")),
   ("deps/keyvalue-draft2/keyvalue.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/keyvalue-draft2/keyvalue.wit")),

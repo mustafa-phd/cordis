@@ -192,6 +192,13 @@ fn parse_args_routes_wasm_targets_and_rejects_app_only_flags() {
       require_provenance: false,
       provenance_builders: vec![],
       provenance_build_types: vec![],
+      listen: None,
+      host: None,
+      port: None,
+      variables: vec![],
+      kv_store: None,
+      blob_store: None,
+      allow_loopback_http: false,
     })
   );
 
@@ -214,10 +221,6 @@ fn parse_args_routes_wasm_targets_and_rejects_app_only_flags() {
     &["run", "--daemon", "./tool.wasm"],
     &["run", "--watch", "./tool.wasm"],
     &["run", "--in-process", "./tool.wasm"],
-    &["run", "--port", "8080", "./tool.wasm"],
-    &["run", "--host", "tool.wasm"],
-    &["run", "--host", "127.0.0.1", "./tool.wasm"],
-    &["run", "--listen", "127.0.0.1:8080", "./tool.wasm"],
     &["run", "--config", "server.port=8080", "./tool.wasm"],
     &["run", "--mode", "prod", "./tool.wasm"],
     &["run", "--log-file", "app.log", "./tool.wasm"],
@@ -226,6 +229,28 @@ fn parse_args_routes_wasm_targets_and_rejects_app_only_flags() {
   for case in app_only_cases {
     let err = parse_args(&sv(case), WorkerConfig::default()).unwrap_err();
     assert!(matches!(err, CliError::Syntax(_)), "expected syntax error for {case:?}, got {err:?}");
+  }
+
+  // Standalone WASI HTTP & Cloud flags are accepted on `.wasm` targets.
+  let http_act = parse_args(
+    &sv(&[
+      "run", "--listen", "127.0.0.1:9090", "--host", "127.0.0.1", "--port", "8080", "--variable", "API_KEY=secret", "--kv-store", "./kv.bin", "--blob-store", "./blobs", "--allow-loopback-http",
+      "./proxy.wasm",
+    ]),
+    WorkerConfig::default(),
+  )
+  .unwrap();
+  match http_act {
+    CliAction::RunWasm(o) => {
+      assert_eq!(o.listen.as_deref(), Some("127.0.0.1:9090"));
+      assert_eq!(o.host.as_deref(), Some("127.0.0.1"));
+      assert_eq!(o.port, Some(8080));
+      assert_eq!(o.variables, vec![("API_KEY".into(), "secret".into())]);
+      assert_eq!(o.kv_store.as_deref(), Some("./kv.bin"));
+      assert_eq!(o.blob_store.as_deref(), Some("./blobs"));
+      assert!(o.allow_loopback_http);
+    }
+    other => panic!("expected RunWasm, got {other:?}"),
   }
 
   // `--env` is rejected on YAML config targets and malformed `--env` values are rejected.
@@ -598,4 +623,152 @@ fn cordis_binary_run_wasm_applies_manifest_max_payload_bytes_to_piped_stdin() {
   let err_out = err_child.wait_with_output().unwrap();
   assert_eq!(err_out.status.code(), Some(1));
   assert!(String::from_utf8_lossy(&err_out.stderr).contains("256 bytes"), "unexpected stderr: {}", String::from_utf8_lossy(&err_out.stderr));
+}
+
+fn pad_component_with_custom_section(base: &[u8], target_min_bytes: usize) -> Vec<u8> {
+  let mut out = base.to_vec();
+  if out.len() >= target_min_bytes {
+    return out;
+  }
+  let name = b"pad";
+  let payload_len = (target_min_bytes - out.len()).max(16);
+  let section_len = 1 + name.len() + payload_len;
+  out.push(0x00); // custom section id
+  // LEB128 encode section_len
+  let mut rem = section_len;
+  loop {
+    let mut byte = (rem & 0x7f) as u8;
+    rem >>= 7;
+    if rem != 0 {
+      byte |= 0x80;
+    }
+    out.push(byte);
+    if rem == 0 {
+      break;
+    }
+  }
+  out.push(name.len() as u8);
+  out.extend_from_slice(name);
+  out.resize(out.len() + payload_len, 0u8);
+  out
+}
+
+#[tokio::test]
+async fn run_wasm_signed_polyglot_exceeding_32mib_and_explicit_profile_clamp() {
+  let dir = TempDir::new("cordis-run-wasm-polyglot-cap");
+  let wasm_path = dir.path().join("polyglot-big.wasm");
+  // 33 MiB (> Standard 32 MiB max_wasm_bytes, < Polyglot 64 MiB max_wasm_bytes).
+  let big_wasm = pad_component_with_custom_section(&build_wasi_cli_echo_wasm(), 33 * 1024 * 1024);
+  wr(&wasm_path, &big_wasm);
+
+  let sk = dir.path().join("poly.sk");
+  let pk = dir.path().join("poly.pk");
+  cordis_cli::run_keygen(&cordis_cli::KeygenOptions {
+    out_secret: ps(&sk),
+    out_public: ps(&pk),
+    role: Default::default(),
+    out_trust_store: None,
+    encrypt: false,
+    password_stdin: false,
+    force: true,
+    json: false,
+  })
+  .unwrap();
+
+  let sidecar_path = dir.path().join("polyglot-big.wasm.postcard");
+  let mut poly_manifest = cordis_package_wasm::WasmPluginManifest::new("polyglot-big");
+  poly_manifest.profile = Some(cordis_package_wasm::WasmResourceProfile::Polyglot);
+  wr(&sidecar_path, postcard::to_allocvec(&poly_manifest).unwrap());
+  cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions { wasm_path: ps(&wasm_path), secret_key_path: ps(&sk), manifest_path: Some(ps(&sidecar_path)), ..Default::default() }).unwrap();
+
+  // 1. Omitted --wasm-profile accepts signed Polyglot component >32 MiB.
+  let ok = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&wasm_path), trust_keys: vec![ps(&pk)], ..Default::default() }, None, None)
+    .await
+    .expect("omitted --wasm-profile must accept signed Polyglot >32 MiB");
+  assert_eq!(ok.exit_code, 0);
+
+  // 2. Explicit --wasm-profile standard clamps pre_verify_max to 32 MiB and rejects the >32 MiB bundle.
+  let clamped = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&wasm_path), wasm_profile: Some(cordis_package_wasm::WasmResourceProfile::Standard), trust_keys: vec![ps(&pk)], ..Default::default() },
+    None,
+    None,
+  )
+  .await
+  .expect_err("explicit --wasm-profile standard must reject >32 MiB Polyglot bundle");
+  assert!(clamped.contains("exceeds") || clamped.contains("limit") || clamped.contains("size"), "unexpected error: {clamped}");
+
+  // 3. Signed Standard sidecar on >32 MiB component is rejected after verification.
+  let mut std_manifest = cordis_package_wasm::WasmPluginManifest::new("polyglot-big");
+  std_manifest.profile = Some(cordis_package_wasm::WasmResourceProfile::Standard);
+  wr(&sidecar_path, postcard::to_allocvec(&std_manifest).unwrap());
+  cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions { wasm_path: ps(&wasm_path), secret_key_path: ps(&sk), manifest_path: Some(ps(&sidecar_path)), ..Default::default() }).unwrap();
+  let std_err = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&wasm_path), trust_keys: vec![ps(&pk)], ..Default::default() }, None, None)
+    .await
+    .expect_err("signed Standard sidecar must reject >32 MiB component");
+  assert!(std_err.contains("exceeds") || std_err.contains("limit") || std_err.contains("size"), "unexpected error: {std_err}");
+
+  // 4. Unsigned >32 MiB component (even with --allow-unsigned-wasm) stays capped at Minimal (8 MiB) and is rejected.
+  let _ = std::fs::remove_file(&sidecar_path);
+  let _ = std::fs::remove_file(dir.path().join("polyglot-big.wasm.sig"));
+  let unsigned_err = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&wasm_path), allow_unsigned_wasm: true, ..Default::default() }, None, None)
+    .await
+    .expect_err("unsigned >32 MiB component must be rejected");
+  assert!(unsigned_err.contains("exceeds") || unsigned_err.contains("limit") || unsigned_err.contains("size"), "unexpected error: {unsigned_err}");
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn run_wasm_auto_serves_wasi_http_proxy_with_stores_and_trust() {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let dir = TempDir::new("cordis-run-wasm-http-proxy");
+  let proxy_path = dir.path().join("hello-http.wasm");
+  wr(&proxy_path, crate::common::common_wat::build_wasi_http_responder_wasm(200, "hello-standalone-http", &[]));
+
+  // 1. Strict trust enforcement rejects unsigned WASI HTTP component without --allow-unsigned-wasm.
+  let strict_err = cordis_cli::run_wasm_command_with_shutdown(&RunWasmOptions { wasm_path: ps(&proxy_path), port: Some(0), ..Default::default() }, |_| {}, async {})
+    .await
+    .expect_err("unsigned WASI HTTP proxy must be rejected in strict mode");
+  assert!(strict_err.contains("unsigned") || strict_err.contains("signature") || strict_err.contains("trust"), "unexpected error: {strict_err}");
+
+  // 2. Auto-serve on ephemeral port 0 with WASI Cloud store bindings, send real HTTP request, then shut down cleanly.
+  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<std::net::SocketAddr>();
+  let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+  let kv_path = dir.path().join("kv.snapshot");
+  let blob_dir = dir.path().join("blobs");
+  let opts = RunWasmOptions {
+    wasm_path: ps(&proxy_path),
+    port: Some(0),
+    allow_unsigned_wasm: true,
+    variables: vec![("API_KEY".into(), "secret".into())],
+    kv_store: Some(ps(&kv_path)),
+    blob_store: Some(ps(&blob_dir)),
+    allow_loopback_http: true,
+    ..Default::default()
+  };
+  let server_task = tokio::spawn(async move {
+    cordis_cli::run_wasm_command_with_shutdown(
+      &opts,
+      move |addr| {
+        let _ = ready_tx.send(addr);
+      },
+      async move {
+        let _ = shutdown_rx.await;
+      },
+    )
+    .await
+  });
+
+  let bound_addr = tokio::time::timeout(std::time::Duration::from_secs(10), ready_rx).await.expect("timed out waiting for standalone HTTP listener").unwrap();
+  let mut stream = tokio::net::TcpStream::connect(bound_addr).await.unwrap();
+  stream.write_all(format!("GET /hello HTTP/1.1\r\nHost: {bound_addr}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+  let mut resp = Vec::new();
+  stream.read_to_end(&mut resp).await.unwrap();
+  let resp_text = String::from_utf8_lossy(&resp);
+  assert!(resp_text.starts_with("HTTP/1.1 200"), "expected 200 OK, got:\n{resp_text}");
+  assert!(resp_text.contains("hello-standalone-http"), "expected body hello-standalone-http, got:\n{resp_text}");
+
+  let _ = shutdown_tx.send(());
+  let out = tokio::time::timeout(std::time::Duration::from_secs(10), server_task).await.expect("timed out waiting for shutdown").unwrap().unwrap();
+  assert_eq!(out.exit_code, 0);
 }
