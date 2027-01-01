@@ -80,11 +80,6 @@ pub(super) fn single_content_length(headers: &Headers) -> Option<u64> {
 }
 
 #[inline]
-fn noop_next() -> RouteNext {
-  RouteNext::noop()
-}
-
-#[inline]
 fn has_route_host_acl(state: &ServerState) -> bool {
   #[cfg(feature = "acl")]
   {
@@ -132,9 +127,10 @@ impl EntryHostCheck {
 #[cfg(feature = "acl")]
 fn route_override_allows_host(state: &ServerState, snap: &DispatchSnapshot, req: &Request, pred: impl Fn(&cordis_http::HostPatternSet) -> bool) -> bool {
   let check_entry = |entry: &RouteEntry| entry.desc.compiled_allowed_hosts().is_some_and(&pred);
+  let other_allows = || snap.routes.other_methods_for_path(req.method(), req.path()).iter().any(|(_, e, _)| check_entry(e));
   let allowed = match snap.routes.lookup(req.method(), req.path(), true) {
-    RouteLookup::Single(entry, _) => check_entry(entry) || snap.routes.other_methods_for_path(req.method(), req.path()).iter().any(|(_, e, _)| check_entry(e)),
-    RouteLookup::Matched(list) => list.iter().any(|(_, e, _)| check_entry(e)) || snap.routes.other_methods_for_path(req.method(), req.path()).iter().any(|(_, e, _)| check_entry(e)),
+    RouteLookup::Single(entry, _) => check_entry(entry) || other_allows(),
+    RouteLookup::Matched(list) => list.iter().any(|(_, e, _)| check_entry(e)) || other_allows(),
     RouteLookup::OtherMethods(list) => list.iter().any(|(_, e, _)| check_entry(e)),
     RouteLookup::MethodNotAllowed(_) | RouteLookup::NotFound => false,
   };
@@ -266,25 +262,26 @@ pub(super) async fn execute_http_pipeline_guarded(state: &Arc<ServerState>, snap
     #[cfg(feature = "compression")]
     apply_response_compression(&state.config.compression, ae.as_deref(), &mut data).await;
     if data.trailers.is_none() {
-      match std::mem::replace(&mut data.body, FinalizedBody::Empty) {
+      type BoxStream<B> = std::pin::Pin<Box<dyn futures_util::Stream<Item = Res<B>> + Send>>;
+      fn wrap_exact_len<B: AsRef<[u8]> + Send + 'static>(stream: BoxStream<B>, content_length: Option<u64>, headers: &Headers) -> (BoxStream<B>, Option<u64>) {
+        let len = content_length.or_else(|| single_content_length(headers));
+        let stream = match len {
+          Some(n) => Box::pin(crate::runtime::response::ExactLengthStream::new(stream, n)),
+          None => stream,
+        };
+        (stream, len)
+      }
+      data.body = match std::mem::replace(&mut data.body, FinalizedBody::Empty) {
         FinalizedBody::Stream { stream, content_length } => {
-          let len = content_length.or_else(|| single_content_length(&data.headers));
-          let stream = match len {
-            Some(n) => Box::pin(crate::runtime::response::ExactLengthStream::new(stream, n)) as crate::BoxByteStream,
-            None => stream,
-          };
-          data.body = FinalizedBody::Stream { stream, content_length: len };
+          let (stream, content_length) = wrap_exact_len(stream, content_length, &data.headers);
+          FinalizedBody::Stream { stream, content_length }
         }
         FinalizedBody::NativeStream { stream, content_length } => {
-          let len = content_length.or_else(|| single_content_length(&data.headers));
-          let stream = match len {
-            Some(n) => Box::pin(crate::runtime::response::ExactLengthStream::new(stream, n)) as crate::BoxNativeByteStream,
-            None => stream,
-          };
-          data.body = FinalizedBody::NativeStream { stream, content_length: len };
+          let (stream, content_length) = wrap_exact_len(stream, content_length, &data.headers);
+          FinalizedBody::NativeStream { stream, content_length }
         }
-        other => data.body = other,
-      }
+        other => other,
+      };
     }
   }
   if has_on_response && (!snap.global_hooks.on_response_sync.is_empty() || !snap.global_hooks.on_response.is_empty()) {
@@ -352,7 +349,7 @@ async fn run_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &
     }
     let _g = apply_route_request_overrides(req, state, &entry.0.options);
     res.status(404);
-    if let Some(data) = with_route_timeout_mut(entry.0.options.timeout_ms, dl, (entry.1)(fb_req, res.clone(), noop_next())).await? {
+    if let Some(data) = with_route_timeout_mut(entry.0.options.timeout_ms, dl, (entry.1)(fb_req, res.clone(), RouteNext::noop())).await? {
       res.apply_data(data);
     }
     bail_if!(res.is_finalized(), Ok(true));
@@ -519,7 +516,7 @@ async fn invoke_single_with_step(
   let step = dyn_step.as_ref().unwrap_or(&entry.static_step);
   let persist = ChainPersistGuard::new(req, step);
   let req_for_route = req.with_prebuilt_step(step);
-  let result = run_route_with_timeout_mut(state, entry, req_for_route, res, noop_next(), dl).await;
+  let result = run_route_with_timeout_mut(state, entry, req_for_route, res, RouteNext::noop(), dl).await;
   persist.finish(&result, res);
   result
 }
@@ -549,7 +546,7 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &Arc<Dispa
       } else {
         let _g = apply_route_request_overrides(req, state, &entry.desc.options);
         if entry.scoped_state.is_none() && req.try_activate_direct(&entry.desc, &mut params) {
-          let result = run_route_with_timeout_mut(state, entry, req.clone(), res, noop_next(), dl).await;
+          let result = run_route_with_timeout_mut(state, entry, req.clone(), res, RouteNext::noop(), dl).await;
           if !(result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized()) {
             req.deactivate_direct();
           }
@@ -654,7 +651,7 @@ pub(super) fn step_route_chain(ctx: Arc<RouteChainCtx>, mut idx: usize) -> Route
   Box::pin(async move {
     let (_, entry, params) = &ctx.routes[idx];
     let _g = apply_route_request_overrides(&ctx.req, &ctx.state, &entry.desc.options);
-    let next = if idx + 1 >= ctx.routes.len() { noop_next() } else { RouteNext::new(RouteNextState::Routes(Arc::clone(&ctx)), idx + 1) };
+    let next = if idx + 1 >= ctx.routes.len() { RouteNext::noop() } else { RouteNext::new(RouteNextState::Routes(Arc::clone(&ctx)), idx + 1) };
     ctx.any_entered.store(true, Ordering::Release);
     let dyn_step = params.as_ref().map(|p| RouteStep::new(Some(p.clone()), Some(Arc::clone(&entry.desc)), entry.scoped_state.clone()));
     let step = dyn_step.as_ref().unwrap_or(&entry.static_step);

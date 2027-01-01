@@ -76,8 +76,10 @@ pub fn compute_etag(body: &[u8], weak: bool) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use super::{EtagConfig, format_etag_stack};
+  #[cfg(feature = "compression")]
+  use crate::protocol::CompressionConfig;
   use crate::{
-    FinalizedBody, Headers, Request, Response,
+    FinalizedBody, Headers, HttpResponseData, Request, Response,
     http::{PreconditionOutcome, evaluate_preconditions, trim_http_ows},
   };
   use ntex::http::header::{CONTENT_LENGTH, ETAG, HeaderValue};
@@ -86,7 +88,15 @@ mod native {
     headers.get_all_iter("cache-control").any(|v| v.split(',').any(|tok| trim_http_ows(tok).eq_ignore_ascii_case("no-store")))
   }
 
-  fn apply_etag(req: &Request, res: &Response, cfg: &EtagConfig) {
+  fn set_empty_precondition_response(d: &mut HttpResponseData, status: u16) {
+    d.status = status;
+    d.status_text = None;
+    d.body = FinalizedBody::Empty;
+    d.trailers = None;
+    d.headers.remove_ntex(&CONTENT_LENGTH);
+  }
+
+  fn apply_etag(req: &Request, res: &Response, cfg: &EtagConfig, #[cfg(feature = "compression")] comp: &CompressionConfig) {
     res.with_data(|d, fin| {
       if !*fin || !(200..300).contains(&d.status) || matches!(d.status, 204..=206) {
         return;
@@ -103,8 +113,17 @@ mod native {
       if body.len() < cfg.min_size || cfg.max_size.is_some_and(|max| body.len() > max) {
         return;
       }
+      #[cfg(feature = "compression")]
+      let will_compress = req.method() != "HEAD"
+        && comp.enabled
+        && req
+          .headers()
+          .get_ntex_joined(&ntex::http::header::ACCEPT_ENCODING)
+          .is_some_and(|ae| crate::http::compression::select_compression(comp, d.status, Some(ae.as_ref()), &d.headers, Some(body.len() as u64)).is_some());
+      #[cfg(not(feature = "compression"))]
+      let will_compress = false;
       let mut buf = [0u8; 37];
-      let len = format_etag_stack(body, cfg.weak, &mut buf);
+      let len = format_etag_stack(body, cfg.weak || will_compress, &mut buf);
       let etag_bytes = &buf[..len];
       let Ok(etag_hv) = HeaderValue::from_bytes(etag_bytes) else { return };
       let Ok(etag_str) = std::str::from_utf8(etag_bytes) else { return };
@@ -112,29 +131,28 @@ mod native {
       match evaluate_preconditions(req.headers(), Some(etag_str), None, true) {
         PreconditionOutcome::Proceed => {}
         PreconditionOutcome::NotModified => {
-          d.status = 304;
-          d.status_text = None;
-          d.body = FinalizedBody::Empty;
-          d.trailers = None;
-          d.headers.remove_ntex(&CONTENT_LENGTH);
+          set_empty_precondition_response(d, 304);
+          #[cfg(feature = "compression")]
+          if will_compress {
+            crate::http::append_vary_accept_encoding(&mut d.headers);
+          }
         }
-        PreconditionOutcome::PreconditionFailed => {
-          d.status = 412;
-          d.status_text = None;
-          d.body = FinalizedBody::Empty;
-          d.trailers = None;
-          d.headers.remove_ntex(&CONTENT_LENGTH);
-        }
+        PreconditionOutcome::PreconditionFailed => set_empty_precondition_response(d, 412),
       }
     });
   }
 
   pub fn register(ctx: &cordis_core::Context, cfg: EtagConfig) -> crate::Res<std::sync::Arc<crate::ServerHookHandle>> {
-    let srv = ctx.get_named::<crate::Server>("std:server").ok_or_else(|| crate::ServerError::internal("std:server not registered"))?;
+    let srv = super::super::get_server(ctx)?;
     bail_if!(!cfg.enabled, Ok(srv.noop_hook_handle()));
+    #[cfg(feature = "compression")]
+    let comp = srv.compression_config().clone();
     srv.on_send(ctx, move |req, res| {
       if matches!(req.method(), "GET" | "HEAD") {
-        apply_etag(&req, &res, &cfg);
+        apply_etag(
+          &req, &res, &cfg, #[cfg(feature = "compression")]
+          &comp,
+        );
       }
       std::future::ready(Ok(()))
     })

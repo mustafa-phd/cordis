@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc, sync::LazyLock};
-#[cfg(feature = "compression")]
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 const AUTO_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
-#[cfg(not(feature = "compression"))]
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "compression")))]
 const AUTO_ACCEPT_ENCODING: &str = "identity";
 #[inline]
 pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
@@ -49,6 +49,10 @@ pub(crate) fn ascii_lower_stack<'a>(s: &str, buf: &'a mut [u8; 32]) -> Option<&'
   }
   buf.iter_mut().zip(b).for_each(|(d, &c)| *d = c.to_ascii_lowercase());
   Some(&buf[..b.len()])
+}
+#[inline]
+pub(crate) fn is_event_stream_content_type(headers: &HttpHeaders) -> bool {
+  headers.get("content-type").and_then(|v| v.split(';').next()).is_some_and(|mime| mime.trim_ascii().eq_ignore_ascii_case("text/event-stream"))
 }
 fn is_sensitive_header_name(name: &str) -> bool {
   let mut buf = [0u8; 32];

@@ -177,7 +177,7 @@ impl fmt::Display for TraceRecord {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use super::{TraceFields, TraceLevel, TraceRecord, TracingConfig};
-  use crate::{Request, Res, ResponseInfo, Server, ServerError, ServerHookHandle};
+  use crate::{Request, Res, ResponseInfo, ServerError, ServerHookHandle};
   use cordis_core::{Context, FastBuildHasher};
   use std::collections::HashSet;
   use std::io::{BufWriter, Write};
@@ -186,6 +186,21 @@ mod native {
 
   const DEFAULT_WRITER_CAPACITY: usize = 4096;
   const WRITER_BUF_CAPACITY: usize = 16 * 1024;
+
+  struct TraceFilter {
+    skip_paths: HashSet<Box<str>, FastBuildHasher>,
+    min_level: TraceLevel,
+  }
+  impl TraceFilter {
+    fn from_config(cfg: TracingConfig) -> Self {
+      Self { skip_paths: cfg.skip_paths.into_iter().map(String::into_boxed_str).collect(), min_level: cfg.min_level }
+    }
+    #[inline]
+    fn match_level(&self, status: u16, path: &str) -> Option<TraceLevel> {
+      let level = TraceLevel::from_status(status);
+      (level >= self.min_level && (self.skip_paths.is_empty() || !self.skip_paths.contains(path))).then_some(level)
+    }
+  }
 
   struct BackgroundWriter {
     tx: Option<mpsc::SyncSender<String>>,
@@ -232,25 +247,18 @@ mod native {
     }
   }
 
-  fn get_server(ctx: &Context) -> Res<cordis_core::Scoped<Server>> {
-    ctx.get_named::<Server>("std:server").ok_or_else(|| ServerError::internal("std:server not registered"))
-  }
-
   pub fn register(ctx: &Context, cfg: TracingConfig) -> Res<Arc<ServerHookHandle>> {
     register_with_writer(ctx, cfg, std::io::stderr(), DEFAULT_WRITER_CAPACITY).map(|(handle, _)| handle)
   }
 
   pub fn register_with_writer<W: Write + Send + 'static>(ctx: &Context, cfg: TracingConfig, writer: W, channel_capacity: usize) -> Res<(Arc<ServerHookHandle>, Arc<AtomicU64>)> {
-    let srv = get_server(ctx)?;
+    let srv = super::super::get_server(ctx)?;
     bail_if!(!cfg.enabled, Ok((srv.noop_hook_handle(), Arc::new(AtomicU64::new(0)))));
     let bg = BackgroundWriter::spawn(channel_capacity, writer)?;
     let dropped = Arc::clone(&bg.dropped);
-    let skip_paths: HashSet<Box<str>, FastBuildHasher> = cfg.skip_paths.into_iter().map(String::into_boxed_str).collect();
-    let has_skips = !skip_paths.is_empty();
-    let min_level = cfg.min_level;
+    let filter = TraceFilter::from_config(cfg);
     let handle = srv.on_response_sync(ctx, move |req, info| {
-      let level = TraceLevel::from_status(info.status());
-      if level >= min_level && !(has_skips && skip_paths.contains(req.path())) {
+      if let Some(level) = filter.match_level(info.status(), req.path()) {
         let cap = 72 + req.method().len() + req.path().len() + info.matched_route().map_or(0, |r| 7 + r.len()) + info.request_id().map_or(0, |id| 12 + id.len());
         let mut line = String::with_capacity(cap);
         let _ = TraceFields { level, method: req.method(), path: req.path(), matched_route: info.matched_route(), status: info.status(), latency: info.latency(), request_id: info.request_id() }
@@ -266,14 +274,11 @@ mod native {
   where
     F: Fn(TraceRecord, &Request, &ResponseInfo) + Send + Sync + 'static,
   {
-    let srv = get_server(ctx)?;
+    let srv = super::super::get_server(ctx)?;
     bail_if!(!cfg.enabled, Ok(srv.noop_hook_handle()));
-    let skip_paths: HashSet<Box<str>, FastBuildHasher> = cfg.skip_paths.into_iter().map(String::into_boxed_str).collect();
-    let has_skips = !skip_paths.is_empty();
-    let min_level = cfg.min_level;
+    let filter = TraceFilter::from_config(cfg);
     srv.on_response_sync(ctx, move |req, info| {
-      let level = TraceLevel::from_status(info.status());
-      if level >= min_level && !(has_skips && skip_paths.contains(req.path())) {
+      if let Some(level) = filter.match_level(info.status(), req.path()) {
         let record = TraceRecord {
           level,
           method: req.method().to_owned(),

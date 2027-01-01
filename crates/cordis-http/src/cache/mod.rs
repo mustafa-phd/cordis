@@ -68,16 +68,12 @@ impl CacheConfig {
     default_ttl_secs: u64,
     shared: bool,
   );
-
-  fn effective_val<T: Copy>(opt: Option<T>, default: T) -> T {
-    opt.unwrap_or(default)
-  }
 }
 
 macro_rules! effective_getters {
   ($($fn:ident => $field:ident: $ty:ty = $def:expr),* $(,)?) => {
     impl CacheConfig {
-      $(pub fn $fn(&self) -> $ty { Self::effective_val(self.$field, $def) })*
+      $(pub fn $fn(&self) -> $ty { self.$field.unwrap_or($def) })*
     }
   };
 }
@@ -116,28 +112,14 @@ pub(crate) fn validate_cache_config(cfg: &CacheConfig) -> Result<(), ConfigValid
   Ok(())
 }
 
-#[inline]
-fn format_u64_stack(mut v: u64, buf: &mut [u8; 20]) -> &str {
-  if v == 0 {
-    buf[19] = b'0';
-    return "0";
-  }
-  let mut i = 20;
-  while v > 0 {
-    i -= 1;
-    buf[i] = b'0' + (v % 10) as u8;
-    v /= 10;
-  }
-  std::str::from_utf8(&buf[i..]).unwrap_or("0")
-}
-
 fn build_cached_http_response(entry: Arc<CachedResponse>, method: Cow<'static, str>, age_secs: u64) -> HttpResponse {
   let (status, status_text, mut headers, body_bytes, url) = match Arc::try_unwrap(entry) {
     Ok(e) => (e.status, e.status_text, e.headers, e.body, e.url),
     Err(e) => (e.status, e.status_text.clone(), e.headers.clone(), e.body.clone(), e.url.clone()),
   };
   let mut age_buf = [0u8; 20];
-  headers.set_str("age", format_u64_stack(age_secs, &mut age_buf));
+  let age_str = std::str::from_utf8(cordis_integrity::ascii::fmt_u64(age_secs, &mut age_buf)).unwrap_or("0");
+  headers.set_str("age", age_str);
   let body = if method.eq_ignore_ascii_case("HEAD") { ResponseBody::empty() } else { ResponseBody::from_bytes(body_bytes) };
   let mut resp = HttpResponse::empty(status, status_text).with_headers(headers).with_url(url).with_meta(HttpRequestMeta { method, url: String::new() });
   resp.body = body;

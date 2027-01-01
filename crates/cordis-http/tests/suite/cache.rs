@@ -1011,3 +1011,59 @@ async fn cache_malformed_max_stale_is_ignored() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn cache_max_stale_never_overrides_request_max_age_or_min_fresh() {
+  // Stored response: freshness_lifetime=100, initial_age=50 (50s fresh remaining).
+  let (ctx, http, calls, _) =
+    mock_http(HttpConfig::new().cache(CacheConfig::new()), |_url, _init, n| Ok(HttpResponse::new(200, "OK", format!("v-{n}")).with_header("cache-control", "max-age=100").with_header("age", "50")));
+  assert_eq!(http.get("http://freshness.test/doc").send().await.unwrap().text().await.unwrap(), "v-0");
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // Baseline fresh hit without restrictive request directives.
+  assert_eq!(http.get("http://freshness.test/doc").send().await.unwrap().text().await.unwrap(), "v-0");
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // Request max-age=10 is violated (age=50 >= 10): bare max-stale and numeric max-stale MUST NOT override it.
+  assert_eq!(http.get("http://freshness.test/doc").header("cache-control", "max-age=10, max-stale").send().await.unwrap().text().await.unwrap(), "v-1");
+  assert_eq!(calls.load(Ordering::SeqCst), 2, "max-stale must not override request max-age");
+
+  assert_eq!(http.get("http://freshness.test/doc").header("cache-control", "max-age=10, max-stale=300").send().await.unwrap().text().await.unwrap(), "v-2");
+  assert_eq!(calls.load(Ordering::SeqCst), 3, "numeric max-stale must not override request max-age");
+
+  assert_eq!(http.get("http://freshness.test/doc").header("cache-control", "max-age=0, max-stale").send().await.unwrap().text().await.unwrap(), "v-3");
+  assert_eq!(calls.load(Ordering::SeqCst), 4, "max-stale must not override request max-age=0");
+
+  // Request min-fresh=60 fails (remaining freshness = 100 - 50 = 50 < 60): max-stale MUST NOT override it.
+  assert_eq!(http.get("http://freshness.test/doc").header("cache-control", "min-fresh=60, max-stale").send().await.unwrap().text().await.unwrap(), "v-4");
+  assert_eq!(calls.load(Ordering::SeqCst), 5, "bare max-stale must not override request min-fresh");
+
+  assert_eq!(http.get("http://freshness.test/doc").header("cache-control", "min-fresh=60, max-stale=300").send().await.unwrap().text().await.unwrap(), "v-5");
+  assert_eq!(calls.load(Ordering::SeqCst), 6, "numeric max-stale must not override request min-fresh");
+
+  // Request min-fresh=40 succeeds (remaining freshness = 50 > 40) -> cache hit.
+  assert_eq!(http.get("http://freshness.test/doc").header("cache-control", "min-fresh=40").send().await.unwrap().text().await.unwrap(), "v-5");
+  assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+  ctx.fiber().dispose().await.unwrap();
+
+  // Stored stale response: freshness_lifetime=10, initial_age=20 (stale by 10s).
+  let (ctx2, http2, calls2, _) =
+    mock_http(HttpConfig::new().cache(CacheConfig::new()), |_url, _init, n| Ok(HttpResponse::new(200, "OK", format!("s-{n}")).with_header("cache-control", "max-age=10").with_header("age", "20")));
+  assert_eq!(http2.get("http://stale-combo.test/doc").send().await.unwrap().text().await.unwrap(), "s-0");
+  assert_eq!(calls2.load(Ordering::SeqCst), 1);
+
+  // max-age=60 (age 20 < 60) + max-stale=15 (staleness 10 <= 15) -> cache hit.
+  assert_eq!(http2.get("http://stale-combo.test/doc").header("cache-control", "max-age=60, max-stale=15").send().await.unwrap().text().await.unwrap(), "s-0");
+  assert_eq!(calls2.load(Ordering::SeqCst), 1, "stale entry within both max-age and max-stale must hit cache");
+
+  // max-age=15 (age 20 >= 15) + max-stale=100 -> violates max-age, must hit origin.
+  assert_eq!(http2.get("http://stale-combo.test/doc").header("cache-control", "max-age=15, max-stale=100").send().await.unwrap().text().await.unwrap(), "s-1");
+  assert_eq!(calls2.load(Ordering::SeqCst), 2, "stale entry violating request max-age must not hit cache even with large max-stale");
+
+  // Already-stale entry with min-fresh=0 + max-stale -> fails min-fresh, must hit origin.
+  assert_eq!(http2.get("http://stale-combo.test/doc").header("cache-control", "min-fresh=0, max-stale").send().await.unwrap().text().await.unwrap(), "s-2");
+  assert_eq!(calls2.load(Ordering::SeqCst), 3, "stale entry must not satisfy min-fresh=0 even with max-stale");
+
+  ctx2.fiber().dispose().await.unwrap();
+}
