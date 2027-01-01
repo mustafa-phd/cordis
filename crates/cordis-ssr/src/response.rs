@@ -917,14 +917,13 @@ pub fn apply_html_security_headers_to(sink: &mut (impl SsrHeaderSink + ?Sized), 
   if !sink.has_header("content-security-policy") {
     if let Some(nonce) = nonce.filter(|n| is_valid_csp_nonce(n)) {
       const PREFIX: &str = "script-src 'nonce-";
-      const SUFFIX: &str = "' 'strict-dynamic'; object-src 'none'; base-uri 'none'";
-      let mut csp = String::with_capacity(PREFIX.len() + nonce.len() + SUFFIX.len());
-      csp.push_str(PREFIX);
-      csp.push_str(nonce);
-      csp.push_str(SUFFIX);
+      const MID: &str = "' 'strict-dynamic'; style-src 'nonce-";
+      const SUFFIX: &str = "' 'self'; object-src 'none'; base-uri 'none'";
+      let mut csp = String::with_capacity(PREFIX.len() + MID.len() + SUFFIX.len() + nonce.len() * 2);
+      csp.extend([PREFIX, nonce, MID, nonce, SUFFIX]);
       sink.set_header("content-security-policy", &csp);
     } else if nonce_policy == NoncePolicy::PerRequest {
-      sink.set_header("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'");
+      sink.set_header("content-security-policy", "script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'");
     }
   }
   for (k, v) in [("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")] {

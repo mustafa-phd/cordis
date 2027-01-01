@@ -547,8 +547,8 @@ fn render_options_for_request_and_csp_nonce_isolation() {
     assert!(failed_req.nonce.is_none() && !failed_req.response.is_sealed() && failed_req.response.status().is_none() && failed_req.response.headers().is_empty());
     let (_, headers) = collect_headers_via(|st, has, set, app| failed_req.apply_response_headers(st, has, set, app));
     assert!(
-      headers.contains(&("content-security-policy".into(), "script-src 'none'; object-src 'none'; base-uri 'none'".into())),
-      "for_request fail-closed must emit script-src 'none'; object-src 'none'; base-uri 'none', got: {headers:?}"
+      headers.contains(&("content-security-policy".into(), "script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'".into())),
+      "for_request fail-closed must emit script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none', got: {headers:?}"
     );
     let d = disabled_base.try_for_request().expect("wasm32 Disabled must succeed");
     assert!(d.nonce.is_none() && !d.response.is_sealed() && d.response.status().is_none() && d.response.headers().is_empty());
@@ -2627,7 +2627,7 @@ fn ergonomic_island_head_attr_and_render_options_builders_and_response_headers()
     ("x-custom", "yes"),
     ("set-cookie", "a=1"),
     ("set-cookie", "b=2"),
-    ("content-security-policy", "script-src 'nonce-nonceABC_123' 'strict-dynamic'; object-src 'none'; base-uri 'none'"),
+    ("content-security-policy", "script-src 'nonce-nonceABC_123' 'strict-dynamic'; style-src 'nonce-nonceABC_123' 'self'; object-src 'none'; base-uri 'none'"),
     ("content-type", "text/html; charset=utf-8"),
     ("x-content-type-options", "nosniff"),
     ("cache-control", "no-store"),
@@ -2862,11 +2862,11 @@ async fn strict_csp_nonce_rejects_empty_nonces_and_apply_headers_fails_closed() 
     assert!(matches!(prepare_stream_with_options(h("div").child(suspense("loading", async { h("p").text("ok") })), bad_opts).await, Err(SsrError::Deferred(ref m)) if m.contains("CSP nonce")));
   }
   for (ropts, expected) in [
-    (RenderOptions::new(), Some("script-src 'none'; object-src 'none'; base-uri 'none'")),
-    (RenderOptions::new().with_nonce(""), Some("script-src 'none'; object-src 'none'; base-uri 'none'")),
-    (RenderOptions::new().with_nonce("bad'nonce"), Some("script-src 'none'; object-src 'none'; base-uri 'none'")),
-    (RenderOptions::new().with_nonce("bad;nonce"), Some("script-src 'none'; object-src 'none'; base-uri 'none'")),
-    (RenderOptions::new().with_nonce("goodNonce_123"), Some("script-src 'nonce-goodNonce_123' 'strict-dynamic'; object-src 'none'; base-uri 'none'")),
+    (RenderOptions::new(), Some("script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'")),
+    (RenderOptions::new().with_nonce(""), Some("script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'")),
+    (RenderOptions::new().with_nonce("bad'nonce"), Some("script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'")),
+    (RenderOptions::new().with_nonce("bad;nonce"), Some("script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'")),
+    (RenderOptions::new().with_nonce("goodNonce_123"), Some("script-src 'nonce-goodNonce_123' 'strict-dynamic'; style-src 'nonce-goodNonce_123' 'self'; object-src 'none'; base-uri 'none'")),
     (no_nonce_opts(), None),
   ] {
     assert_eq!(collect_csp(&ropts).as_deref(), expected);
@@ -2937,7 +2937,10 @@ async fn prepare_stream_synthesizes_link_preload_headers_and_partially_blocked_s
   assert_eq!(committed_status, 201);
   assert!(prepared.response().is_sealed());
   assert!(committed_headers.contains(&("x-critical".into(), "resolved".into())));
-  assert!(committed_headers.contains(&("content-security-policy".into(), format!("script-src 'nonce-{expected_nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'"))));
+  assert!(
+    committed_headers
+      .contains(&("content-security-policy".into(), format!("script-src 'nonce-{expected_nonce}' 'strict-dynamic'; style-src 'nonce-{expected_nonce}' 'self'; object-src 'none'; base-uri 'none'")))
+  );
   for expected_link in &expected_links {
     assert!(committed_headers.contains(&("link".into(), expected_link.clone())), "missing Link header {expected_link}");
   }
@@ -3188,7 +3191,9 @@ async fn malformed_csp_nonces_rejected_under_both_policies_across_render_paths()
   for policy in [NoncePolicy::PerRequest, NoncePolicy::Disabled] {
     let opts = RenderOptions::new().with_nonce_policy(policy).with_nonce(valid);
     let (_, hdrs) = collect_headers_via(|st, has, set, app| opts.apply_response_headers(st, has, set, app));
-    assert!(hdrs.contains(&("content-security-policy".into(), "script-src 'nonce-valid_Nonce-123' 'strict-dynamic'; object-src 'none'; base-uri 'none'".into())));
+    assert!(
+      hdrs.contains(&("content-security-policy".into(), "script-src 'nonce-valid_Nonce-123' 'strict-dynamic'; style-src 'nonce-valid_Nonce-123' 'self'; object-src 'none'; base-uri 'none'".into()))
+    );
     let html = render_to_string_with_options(doc([h("title").text("Ok")], [make_island("App", Some(ClientDirective::Load))]), &opts).await.unwrap();
     assert!(html.contains("<script nonce=\"valid_Nonce-123\">"));
   }
@@ -3593,7 +3598,7 @@ async fn default_csp_includes_strict_dynamic_for_lazy_island_hydration() {
   let page = doc([h("title").text("Lazy Island")], [island("Chart", vec![7], Some(ClientDirective::Visible(None)), h("div").text("loading")).module_url("/static/chart.js")]);
   let html = render_to_string_with_options(page, &opts).await.expect("render lazy island");
   assert_contains_all(&html, &["data-cordis-url=\"/static/chart.js\"", &format!("<script nonce=\"{nonce}\">")]);
-  assert_eq!(collect_csp(&opts).as_deref(), Some(format!("script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'").as_str()));
+  assert_eq!(collect_csp(&opts).as_deref(), Some(format!("script-src 'nonce-{nonce}' 'strict-dynamic'; style-src 'nonce-{nonce}' 'self'; object-src 'none'; base-uri 'none'").as_str()));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3601,7 +3606,11 @@ async fn default_csp_includes_strict_dynamic_for_lazy_island_hydration() {
 async fn strict_csp3_base64_value_nonce_validation() {
   for valid in ["a", "abc123", "ABCxyz0129+/_-", "YWJjZA=", "YWJj==", "url_safe-09="] {
     let opts = RenderOptions::new().with_nonce(valid);
-    assert_eq!(collect_csp(&opts).as_deref(), Some(format!("script-src 'nonce-{valid}' 'strict-dynamic'; object-src 'none'; base-uri 'none'").as_str()), "valid nonce rejected: {valid:?}");
+    assert_eq!(
+      collect_csp(&opts).as_deref(),
+      Some(format!("script-src 'nonce-{valid}' 'strict-dynamic'; style-src 'nonce-{valid}' 'self'; object-src 'none'; base-uri 'none'").as_str()),
+      "valid nonce rejected: {valid:?}"
+    );
     assert_eq!(RenderOptions::new().try_for_request_with(|| Ok(valid.to_owned())).expect("valid custom nonce").nonce.as_deref(), Some(valid));
     let html = render_to_string_with_options(doc([h("title").text("Ok")], [make_island("App", Some(ClientDirective::Load))]), &opts)
       .await
@@ -3613,7 +3622,7 @@ async fn strict_csp3_base64_value_nonce_validation() {
     "abcédef", "🚀", "abc.def", "abc:def", "abc!def", "abc*def", "abc<script>",
   ] {
     let opts = RenderOptions::new().with_nonce(bad);
-    assert_eq!(collect_csp(&opts).as_deref(), Some("script-src 'none'; object-src 'none'; base-uri 'none'"), "invalid nonce must fail closed: {bad:?}");
+    assert_eq!(collect_csp(&opts).as_deref(), Some("script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'"), "invalid nonce must fail closed: {bad:?}");
     assert!(matches!(RenderOptions::new().try_for_request_with(|| Ok(bad.to_owned())), Err(SsrError::Deferred(_))));
     assert!(matches!(render_to_string_with_options(doc([h("title").text("Bad")], [make_island("App", Some(ClientDirective::Load))]), &opts).await, Err(SsrError::Deferred(_))));
   }
@@ -5857,8 +5866,8 @@ fn nonce_generator_option_and_cross_target_try_for_request() {
     assert_eq!(fallback.nonce, None);
     let (_, headers) = collect_headers_via(|st, has, set, app| fallback.apply_response_headers(st, has, set, app));
     assert!(
-      headers.contains(&("content-security-policy".into(), "script-src 'none'; object-src 'none'; base-uri 'none'".into())),
-      "for_request fail-closed must emit script-src 'none'; object-src 'none'; base-uri 'none', got: {headers:?}"
+      headers.contains(&("content-security-policy".into(), "script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'".into())),
+      "for_request fail-closed must emit script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none', got: {headers:?}"
     );
   }
 
@@ -6439,12 +6448,12 @@ fn response_meta_redirect_hardening_and_csp_object_base_uri_directives() {
   let with_nonce = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg");
   let (_, hdrs_nonce) = collect_headers_via(|st, has, set, app| with_nonce.apply_response_headers(st, has, set, app));
   let csp_nonce = hdrs_nonce.iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v.as_str()).expect("csp header");
-  assert_eq!(csp_nonce, "script-src 'nonce-dGVzdG5vbmNlMTIzNDU2Nzg' 'strict-dynamic'; object-src 'none'; base-uri 'none'");
+  assert_eq!(csp_nonce, "script-src 'nonce-dGVzdG5vbmNlMTIzNDU2Nzg' 'strict-dynamic'; style-src 'nonce-dGVzdG5vbmNlMTIzNDU2Nzg' 'self'; object-src 'none'; base-uri 'none'");
 
   let no_nonce = RenderOptions::new();
   let (_, hdrs_none) = collect_headers_via(|st, has, set, app| no_nonce.apply_response_headers(st, has, set, app));
   let csp_none = hdrs_none.iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v.as_str()).expect("csp header");
-  assert_eq!(csp_none, "script-src 'none'; object-src 'none'; base-uri 'none'");
+  assert_eq!(csp_none, "script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'");
 
   // Custom CSP header is preserved untouched.
   let meta_custom = ResponseMeta::new();
@@ -11619,4 +11628,235 @@ async fn import_map_preserves_charset_window_across_all_modes_and_edge_cases() {
   for bad in [r#"{"\uD800":"v"}"#, r#"{"a":[1, "\uDC00"]}"#, r#"{"a":1} trailing"#] {
     assert!(render_to_string_with_options(body_doc([h("p").text("x")]), &no_nonce_opts().with_import_map(bad)).await.is_err(), "must reject {bad}");
   }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn escaped_import_map_len_budget_inplace_splice_and_ppr_tracked_offsets() {
+  use cordis_ssr::__internal::escaped_script_json_len;
+
+  // 1. Direct length accuracy across clean, ASCII-escapable, U+2028/U+2029, non-LS/PS 0xE2, and >64B inputs.
+  let long_clean = format!("{{\"imports\":{{\"a\":\"/{}.mjs\"}}}}", "x".repeat(80));
+  let long_dirty = format!("{{\"imports\":{{\"a\":\"/{}</script>&>\u{2028}\u{2029}—…€→.mjs\"}}}}", "y".repeat(70));
+  for sample in [
+    "{}",
+    r#"{"imports":{"a":"/a.mjs"}}"#,
+    r#"{"imports":{"a":"/<>&.mjs"}}"#,
+    "{\"imports\":{\"a\":\"/\u{2028}\u{2029}.mjs\"}}",
+    "{\"imports\":{\"a\":\"/—…€→.mjs\"}}",
+    "{\"imports\":{\"a\":\"/—\u{2028}<b>&\u{2029}→.mjs\"}}",
+    long_clean.as_str(),
+    long_dirty.as_str(),
+  ] {
+    assert_eq!(escaped_script_json_len(sample), escape_script_json(sample).len(), "escaped_script_json_len mismatch for {sample:?}");
+  }
+
+  // 2. Exact max_output_bytes boundary with escaped import map (&, <, >, U+2028, U+2029) across buffered, streaming, and PPR.
+  let dirty_map = "{\"imports\":{\"x\":\"/a?p=1&q=<tag>\u{2028}\u{2029}\"}}";
+  let make_page =
+    || document("en", h("head").children([charset("utf-8"), title("EscMap"), style("body{color:red}")]), h("body").children([h("p").text("a".repeat(4200)), h("script").text("window.__ok=1")]));
+  for opts in [no_nonce_opts().with_import_map(dirty_map), RenderOptions::new().with_nonce("escMapNonce_1").with_import_map(dirty_map)] {
+    let full = render_to_string_with_options(make_page(), &opts).await.expect("render with dirty import map");
+    assert!(full.contains(r#"\u0026q=\u003ctag\u003e\u2028\u2029"#));
+    let exact = full.len();
+    assert_eq!(render_to_string_with_options(make_page(), &opts.clone().with_max_output_bytes(Some(exact))).await.expect("exact budget").len(), exact);
+    assert!(render_to_string_with_options(make_page(), &opts.clone().with_max_output_bytes(Some(exact - 1))).await.is_err(), "exact - 1 must fail");
+
+    let streamed = drain_to_string(render_stream_with_options(make_page(), opts.clone().with_max_output_bytes(Some(exact)))).await;
+    assert_eq!(streamed, full);
+    let mut over = render_stream_with_options(make_page(), opts.clone().with_max_output_bytes(Some(exact - 1)));
+    let mut saw_err = false;
+    while let Some(item) = over.next().await {
+      if item.is_err() {
+        saw_err = true;
+        break;
+      }
+    }
+    assert!(saw_err, "stream exact - 1 must fail");
+  }
+
+  // 3. PPR prerender + resume with escaped import map and nonced head/body tags verifies exact tracked offsets and budget.
+  let ppr_page = document("en", h("head").children([charset("utf-8"), style("body{margin:0}")]), h("body").children([postpone("slot", h("span").text("loading")), h("script").text("window.__ppr=1")]));
+  let state = prerender(ppr_page).await.expect("prerender");
+  let resume_opts = RenderOptions::new().with_nonce("pprMapNonce_9").with_import_map(dirty_map);
+  let make_slots = || PostponedSlots::new().insert("slot", async { h("b").text("done") });
+  let resumed = drain_to_string(resume(&state, make_slots(), resume_opts.clone())).await;
+  assert_contains_all(
+    &resumed,
+    &[
+      r#"<script nonce="pprMapNonce_9" type="importmap">{"imports":{"x":"/a?p=1\u0026q=\u003ctag\u003e\u2028\u2029"}}</script>"#, r#" nonce="pprMapNonce_9">body{margin:0}</style>"#,
+      r#"<script nonce="pprMapNonce_9">window.__ppr=1</script>"#,
+    ],
+  );
+  let prelude_exact = resumed.len();
+  assert!(prepare_resume(&state, make_slots(), resume_opts.clone().with_max_output_bytes(Some(prelude_exact))).is_ok());
+  assert!(prepare_resume(&state, make_slots(), resume_opts.with_max_output_bytes(Some(50))).is_err(), "ppr resume must reject budget below escaped import map length");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn client_directive_interaction_ssr_markup_preload_skip_and_vm_runtime() {
+  assert_eq!(ClientDirective::Interaction(None).as_str(), "interaction");
+  assert_eq!(ClientDirective::Interaction(Some(Cow::Borrowed("mouseover, keydown"))).as_str(), "interaction");
+
+  // 1. SSR markup & skipped modulepreload for Interaction directive.
+  let page = document(
+    "en",
+    h("head").child(title("Interaction")),
+    h("body").children([
+      island("DefaultInt", vec![1, 2], Some(ClientDirective::Interaction(None)), h("button").text("Go")).module_url("/static/default-int.js"),
+      island("CustomInt", vec![3], Some(ClientDirective::Interaction(Some(Cow::Borrowed("mouseover, keydown")))), h("input")).module_url("/static/custom-int.js"),
+      island("EmptyInt", vec![], Some(ClientDirective::Interaction(Some(Cow::Borrowed("")))), h("span").text("Empty")),
+    ]),
+  );
+  let opts = no_nonce_opts().with_emit_link_headers(true);
+  let html = render_to_string_with_options(page, &opts).await.expect("render interaction islands");
+  assert_contains_all(
+    &html,
+    &[
+      r#"<cordis-island data-cordis-island="DefaultInt" data-cordis-client="interaction" data-cordis-url="/static/default-int.js" data-cordis-props="AQI=">"#,
+      r#"<cordis-island data-cordis-island="CustomInt" data-cordis-client="interaction" data-cordis-events="mouseover, keydown" data-cordis-url="/static/custom-int.js" data-cordis-props="Aw==">"#,
+      r#"<cordis-island data-cordis-island="EmptyInt" data-cordis-client="interaction" data-cordis-props="">"#,
+    ],
+  );
+  assert_not_contains_any(&html, &[r#"rel="modulepreload""#, r#"data-cordis-events="""#]);
+  assert!(opts.response.headers().iter().all(|(k, _)| !k.eq_ignore_ascii_case("link")));
+
+  // 2. VM runtime verification: interaction trigger, custom events, early promotion on deferred islands, FIFO replay, 16-event cap, detached target skip, and disconnect/error cleanup.
+  run_node_vm_modules(
+    r#"
+(async () => {
+  // A. Interaction directive waits for default event, hydrates on click, and detaches capture listeners.
+  {
+    const env = createIslandEnv({ readyState: 'complete' });
+    const received = [];
+    let hydrated = 0;
+    env.sandbox.$cordisRegisterIsland('SyncClick', (el) => {
+      hydrated++;
+      el.addEventListener('click', (e) => received.push(e.detail));
+    });
+    const btn = new env.sandbox.HTMLElement(); btn.isConnected = true;
+    const el = env.mount({ 'data-cordis-island': 'SyncClick', 'data-cordis-client': 'interaction', 'data-cordis-props': '' }, [btn]);
+    assert.equal(hydrated, 0);
+    btn.dispatchEvent(new CustomEvent('click', { bubbles: true, detail: 'first' }));
+    assert.equal(hydrated, 1);
+    assert.deepEqual(received, ['first']);
+    assert.equal(el._i, null, 'capture listeners must be detached after hydration');
+    btn.dispatchEvent(new CustomEvent('click', { bubbles: true, detail: 'second' }));
+    assert.deepEqual(received, ['first', 'second']);
+  }
+
+  // B. Custom data-cordis-events ignores non-listed events and triggers on listed event.
+  {
+    const env = createIslandEnv({ readyState: 'complete' });
+    let hydrated = 0;
+    env.sandbox.$cordisRegisterIsland('HoverOnly', () => { hydrated++; });
+    const el = env.mount({ 'data-cordis-island': 'HoverOnly', 'data-cordis-client': 'interaction', 'data-cordis-events': ' mouseover , keydown , ', 'data-cordis-props': '' });
+    el.dispatchEvent(new CustomEvent('click', { bubbles: true }));
+    assert.equal(hydrated, 0);
+    el.dispatchEvent(new CustomEvent('mouseover', { bubbles: true }));
+    assert.equal(hydrated, 1);
+  }
+
+  // C. Early interaction promotes deferred idle/visible islands, cancels timers/observers, and replays queued events in FIFO order after async import().
+  {
+    let resolveMod;
+    const modPromise = new Promise((r) => { resolveMod = r; });
+    const env = createIslandEnv({ readyState: 'complete', moduleLoader: () => modPromise });
+    const order = [];
+    const btn = new env.sandbox.HTMLElement(); btn.isConnected = true;
+    const detached = new env.sandbox.HTMLElement(); detached.isConnected = true;
+    const el = env.mount({ 'data-cordis-island': 'IdlePromoted', 'data-cordis-client': 'idle', 'data-cordis-url': '/static/promoted.js', 'data-cordis-props': '' }, [btn, detached]);
+    assert.equal(env.activeTimers.size, 1);
+    env.sandbox.document.addEventListener('cordis:hydrate', () => order.push('hydrate'));
+    // Fire 18 events before module resolves: first 16 queued, last 2 dropped by cap; event #2 targets a node detached before replay.
+    btn.dispatchEvent(new CustomEvent('click', { bubbles: true, detail: 'e0' }));
+    assert.equal(env.activeTimers.size, 0, 'idle callback must be cancelled on early interaction');
+    detached.dispatchEvent(new CustomEvent('click', { bubbles: true, detail: 'detached-drop' }));
+    for (let i = 2; i < 18; i++) btn.dispatchEvent(new CustomEvent('keydown', { bubbles: true, detail: 'e' + i }));
+    // Detach second child before module finishes loading.
+    el.childNodes.splice(1, 1); detached.parentNode = null; detached.isConnected = false;
+    resolveMod({
+      default(islandEl) {
+        islandEl.addEventListener('click', (e) => order.push('click:' + e.detail));
+        islandEl.addEventListener('keydown', (e) => order.push('key:' + e.detail));
+      },
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(order[0], 'hydrate', 'cordis:hydrate must fire before replaying queued events');
+    const expected = ['hydrate', 'click:e0'];
+    for (let i = 2; i < 16; i++) expected.push('key:e' + i);
+    assert.deepEqual(order, expected);
+    assert.equal(el._i, null);
+    assert.equal(el._q, null);
+  }
+
+  // D. Early interaction on visible island disconnects IntersectionObserver immediately.
+  {
+    const env = createIslandEnv({ readyState: 'complete' });
+    let hydrated = 0;
+    env.sandbox.$cordisRegisterIsland('VisPromoted', () => { hydrated++; });
+    const el = env.mount({ 'data-cordis-island': 'VisPromoted', 'data-cordis-client': 'visible', 'data-cordis-props': '' });
+    assert.equal(env.ioCalls.length, 1);
+    assert.equal(env.ioCalls[0].disconnected, false);
+    el.dispatchEvent(new CustomEvent('pointerdown', { bubbles: true }));
+    assert.equal(env.ioCalls[0].disconnected, true);
+    assert.equal(hydrated, 1);
+  }
+
+  // E. Cleanup on disconnect and on async import() error detaches capture listeners and clears queued events.
+  {
+    let rejectMod;
+    const modPromise = new Promise((_, rej) => { rejectMod = rej; });
+    const env = createIslandEnv({ readyState: 'complete', moduleLoader: () => modPromise });
+    const el1 = env.mount({ 'data-cordis-island': 'Disc', 'data-cordis-client': 'interaction', 'data-cordis-props': '' });
+    el1.dispatchEvent(new CustomEvent('click', { bubbles: true }));
+    assert.ok(el1._q && el1._q.length === 1);
+    env.unmount(el1);
+    assert.equal(el1._i, null);
+    assert.equal(el1._q, null);
+
+    const el2 = env.mount({ 'data-cordis-island': 'FailMod', 'data-cordis-client': 'interaction', 'data-cordis-url': '/static/fail.js', 'data-cordis-props': '' });
+    el2.dispatchEvent(new CustomEvent('click', { bubbles: true }));
+    assert.ok(el2._q && el2._q.length === 1);
+    rejectMod(new Error('network fail'));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(el2._i, null);
+    assert.equal(el2._q, null);
+    assert.ok(env.docEvents.some((e) => e.type === 'cordis:hydrate-error' && e.detail.name === 'FailMod'));
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    &[("CORDIS_RUNTIME_JS", extract_script(&html))],
+  );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn csp_style_src_nonce_alignment_across_ssr_output_and_headers() {
+  let opts = RenderOptions::new().for_request();
+  let nonce = opts.nonce.clone().expect("generated request nonce");
+  let page = document(
+    "en",
+    h("head").children([title("CSP Style Align"), style("h1{color:navy}")]),
+    h("body").children([
+      head([style("p{color:green}")]),
+      style("span{font-weight:bold}"),
+      h("script").text("window.__aligned=1"),
+      island("Widget", vec![], Some(ClientDirective::Interaction(None)), h("span").text("hi")),
+    ]),
+  );
+  let html = render_to_string_with_options(page, &opts).await.expect("render csp aligned page");
+  let csp = collect_csp(&opts).expect("CSP header");
+  assert_eq!(csp, format!("script-src 'nonce-{nonce}' 'strict-dynamic'; style-src 'nonce-{nonce}' 'self'; object-src 'none'; base-uri 'none'"));
+  assert_contains_all(
+    &html,
+    &[
+      &format!(r#" nonce="{nonce}">h1{{color:navy}}</style>"#),
+      &format!(r#" nonce="{nonce}">p{{color:green}}</style>"#),
+      &format!(r#"<style nonce="{nonce}">span{{font-weight:bold}}</style>"#),
+      &format!(r#"<script nonce="{nonce}">window.__aligned=1</script>"#),
+    ],
+  );
+  assert!(!html.contains("<style>"), "un-nonced <style> tag found in {html}");
 }

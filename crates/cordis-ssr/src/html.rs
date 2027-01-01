@@ -9,6 +9,7 @@ pub enum ClientDirective {
   Visible(Option<Cow<'static, str>>),
   Media(Cow<'static, str>),
   Only(Option<Cow<'static, str>>),
+  Interaction(Option<Cow<'static, str>>),
 }
 impl ClientDirective {
   pub const fn as_str(&self) -> &'static str {
@@ -18,6 +19,7 @@ impl ClientDirective {
       Self::Visible(_) => "visible",
       Self::Media(_) => "media",
       Self::Only(_) => "only",
+      Self::Interaction(_) => "interaction",
     }
   }
 }

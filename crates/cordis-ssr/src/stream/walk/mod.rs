@@ -414,7 +414,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         }
         if self.mode.wants_island_preload()
           && let Some(u) = mod_url
-          && !matches!(island.directive, Some(ClientDirective::Visible(_) | ClientDirective::Media(_)))
+          && !matches!(island.directive, Some(ClientDirective::Visible(_) | ClientDirective::Media(_) | ClientDirective::Interaction(_)))
         {
           let in_tmpl = self.tmpl_depth > 0
             || if T::HAS_TMPL {

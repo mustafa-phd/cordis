@@ -5,8 +5,21 @@ if (!customElements.get('cordis-island')) {
       rsd = dp && Object.getOwnPropertyDescriptor(dp, 'readyState'),
       rs = rsd && rsd.get ? rsd.get.call(document) : document.readyState,
       ael = ep && ep.addEventListener,
+      rel = ep && ep.removeEventListener,
+      de = ['click', 'focusin', 'keydown', 'pointerdown'],
       q = Object.create(null),
       im = Object.create(null)
+    function pe(t) {
+      const raw = t.getAttribute('data-cordis-events')
+      if (!raw) return de
+      const out = [],
+        ps = raw.split(',')
+      for (let i = 0; i < ps.length; i++) {
+        const s = ps[i].trim()
+        if (s && out.indexOf(s) < 0) out.push(s)
+      }
+      return out.length ? out : de
+    }
     function ev(e, t, d) {
       try {
         e.dispatchEvent(new CustomEvent(t, { bubbles: true, detail: d }))
@@ -76,11 +89,16 @@ if (!customElements.get('cordis-island')) {
     class C extends HTMLElement {
       connectedCallback() {
         if (this._h) return
+        this._k = 0
         this._x()
+        this._d(1)
         deq(this)
         const t = this,
           c = t.getAttribute('data-cordis-client') || 'load'
-        if (c === 'idle') {
+        if (c === 'interaction') {
+          t._a()
+        } else if (c === 'idle') {
+          t._a()
           const to = Number(t.getAttribute('data-cordis-timeout'))
           if (window.requestIdleCallback) {
             const i = requestIdleCallback(
@@ -102,6 +120,7 @@ if (!customElements.get('cordis-island')) {
           }
         } else if (c === 'visible') {
           if (window.IntersectionObserver) {
+            t._a()
             const mg = t.getAttribute('data-cordis-margin')
             const o = new IntersectionObserver(
               function (es) {
@@ -118,13 +137,19 @@ if (!customElements.get('cordis-island')) {
             t._c = function () {
               o.disconnect()
             }
-          } else t._y()
+          } else {
+            t._y()
+            if (!t._k && t.isConnected) t._a()
+          }
         } else if (c === 'media') {
           const mq = t.getAttribute('data-cordis-media')
           if (mq && window.matchMedia) {
             const m = matchMedia(mq)
-            if (m.matches) t._y()
-            else {
+            if (m.matches) {
+              t._y()
+              if (!t._k && t.isConnected) t._a()
+            } else {
+              t._a()
               const f = function (e) {
                 if (e.matches) t._y()
               }
@@ -133,11 +158,18 @@ if (!customElements.get('cordis-island')) {
                 m.removeEventListener('change', f)
               }
             }
-          } else t._y()
-        } else t._y()
+          } else {
+            t._y()
+            if (!t._k && t.isConnected) t._a()
+          }
+        } else {
+          t._y()
+          if (!t._k && t.isConnected) t._a()
+        }
       }
       disconnectedCallback() {
         this._x()
+        this._d(1)
         deq(this)
         this._l = null
       }
@@ -146,6 +178,64 @@ if (!customElements.get('cordis-island')) {
           this._c()
           this._c = null
         }
+      }
+      _a() {
+        if (this._i || this._k) return
+        const t = this,
+          es = pe(t),
+          add = ael || t.addEventListener
+        if (typeof add !== 'function') return
+        const f = function (evObj) {
+          if (t._k) return
+          if (!t._q) t._q = []
+          const qs = t._q
+          if (!t._h) {
+            t._x()
+            t._y()
+          }
+          if (!t._k && qs.length < 16) qs.push({ t: evObj && evObj.target ? evObj.target : t, e: evObj })
+        }
+        for (let i = 0; i < es.length; i++) add.call(t, es[i], f, true)
+        t._i = [es, f]
+      }
+      _d(clr) {
+        const info = this._i
+        if (info) {
+          this._i = null
+          const rem = rel || this.removeEventListener
+          if (typeof rem === 'function') {
+            const es = info[0],
+              f = info[1]
+            for (let i = 0; i < es.length; i++) rem.call(this, es[i], f, true)
+          }
+        }
+        if (clr) this._q = null
+      }
+      _r() {
+        const qs = this._q
+        this._q = null
+        if (!qs || !this.isConnected) return
+        for (let i = 0; i < qs.length; i++) {
+          const tgt = qs[i].t,
+            evObj = qs[i].e
+          if (!tgt || !evObj) continue
+          const ok = tgt === this ? this.isConnected : tgt.isConnected !== false && typeof this.contains === 'function' && this.contains(tgt)
+          if (!ok) continue
+          try {
+            tgt.dispatchEvent(evObj)
+          } catch (_) {}
+        }
+      }
+      _f(n) {
+        this._k = 1
+        this._d(0)
+        ev(this, 'cordis:hydrate', { name: n })
+        this._r()
+      }
+      _e(n, err) {
+        this._k = 1
+        this._d(1)
+        ev(this, 'cordis:hydrate-error', { name: n, error: err })
       }
       _y() {
         if (this._h) return
@@ -176,15 +266,15 @@ if (!customElements.get('cordis-island')) {
             if (res && typeof res.then === 'function') {
               res.then(
                 function () {
-                  ev(e, 'cordis:hydrate', { name: n })
+                  e._f(n)
                 },
                 function (err) {
-                  ev(e, 'cordis:hydrate-error', { name: n, error: err })
+                  e._e(n, err)
                 },
               )
-            } else ev(e, 'cordis:hydrate', { name: n })
+            } else e._f(n)
           } catch (err) {
-            ev(e, 'cordis:hydrate-error', { name: n, error: err })
+            e._e(n, err)
           }
         } else if (n && e.isConnected) {
           enq(n, e)
@@ -199,10 +289,7 @@ if (!customElements.get('cordis-island')) {
             }
             if (!ok) {
               deq(e)
-              ev(e, 'cordis:hydrate-error', {
-                name: n,
-                error: new Error('Blocked island module URL: ' + u),
-              })
+              e._e(n, new Error('Blocked island module URL: ' + u))
               return
             }
             e._l = u
@@ -229,17 +316,14 @@ if (!customElements.get('cordis-island')) {
                   if (!e._h && e.isConnected) e._y()
                 } else {
                   deq(e)
-                  ev(e, 'cordis:hydrate-error', {
-                    name: n,
-                    error: new Error('Missing island handler: ' + n),
-                  })
+                  e._e(n, new Error('Missing island handler: ' + n))
                 }
               },
               function (err) {
                 e._l = null
                 if (e._h || !e.isConnected) return
                 deq(e)
-                ev(e, 'cordis:hydrate-error', { name: n, error: err })
+                e._e(n, err)
               },
             )
           }

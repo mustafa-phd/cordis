@@ -9,37 +9,31 @@ pub fn decode_entities(s: &str) -> Cow<'_, str> {
 pub fn decode_entities_strict(s: &str) -> Option<Cow<'_, str>> {
   decode_entities_inner::<true>(s)
 }
-/// Decodes a known ASCII HTML named character reference (without leading `&` or trailing `;`).
+/// WHATWG HTML5 §13.2.5.80 Windows-1252 C1 numeric character reference remapping (`0x80..=0x9F`).
+const WIN1252_C1: [char; 32] = [
+  '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+  '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
+/// Decodes a known ASCII HTML named character reference (without leading `&` or trailing `;`),
+/// matching WHATWG HTML5 case sensitivity.
 #[inline(always)]
 pub fn decode_named_entity(ent: &[u8]) -> Option<u8> {
   Some(match ent {
-    [a, b] => match [a | 0x20, b | 0x20] {
-      [b'l', b't'] => b'<',
-      [b'g', b't'] => b'>',
-      _ => return None,
-    },
-    [a, b, c] => match [a | 0x20, b | 0x20, c | 0x20] {
-      [b'a', b'm', b'p'] => b'&',
-      [b't', b'a', b'b'] => b'\t',
-      [b's', b'o', b'l'] => b'/',
-      _ => return None,
-    },
-    [a, b, c, d] => match [a | 0x20, b | 0x20, c | 0x20, d | 0x20] {
-      [b'q', b'u', b'o', b't'] => b'"',
-      [b'a', b'p', b'o', b's'] => b'\'',
-      [b'p', b'l', b'u', b's'] => b'+',
-      [b'b', b's', b'o', b'l'] => b'\\',
-      [b'd', b'a', b's', b'h'] => b'-',
-      _ => return None,
-    },
-    [a, b, c, d, e] if [a | 0x20, b | 0x20, c | 0x20, d | 0x20, e | 0x20] == *b"colon" => b':',
-    [a, b, c, d, e, f] => match [a | 0x20, b | 0x20, c | 0x20, d | 0x20, e | 0x20, f | 0x20] {
-      [b'h', b'y', b'p', b'h', b'e', b'n'] => b'-',
-      [b'd', b'o', b'l', b'l', b'a', b'r'] => b'$',
-      [b'l', b'o', b'w', b'b', b'a', b'r'] => b'_',
-      _ => return None,
-    },
-    [a, b, c, d, e, f, g] if [a | 0x20, b | 0x20, c | 0x20, d | 0x20, e | 0x20, f | 0x20, g | 0x20] == *b"newline" => b'\n',
+    b"lt" | b"LT" => b'<',
+    b"gt" | b"GT" => b'>',
+    b"amp" | b"AMP" => b'&',
+    b"quot" | b"QUOT" => b'"',
+    b"apos" => b'\'',
+    b"Tab" => b'\t',
+    b"NewLine" => b'\n',
+    b"sol" => b'/',
+    b"bsol" => b'\\',
+    b"plus" => b'+',
+    b"colon" => b':',
+    b"dollar" => b'$',
+    b"lowbar" => b'_',
+    b"dash" | b"hyphen" => b'-',
     _ => return None,
   })
 }
@@ -79,6 +73,8 @@ fn decode_entities_inner<const STRICT: bool>(s: &str) -> Option<Cow<'_, str>> {
       if idx > 1 + usize::from(is_hex) {
         if !overflow && val > 0 && val < 0x80 {
           out.push(val as u8 as char);
+        } else if !overflow && (0x80..=0x9F).contains(&val) {
+          out.push(WIN1252_C1[(val - 0x80) as usize]);
         } else {
           out.push(if !overflow && val > 0 { char::from_u32(val).unwrap_or('\u{FFFD}') } else { '\u{FFFD}' });
         }

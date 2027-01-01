@@ -111,7 +111,10 @@ fn whatwg_html5_entity_decoding_corpus() {
   let general_cases: &[(&str, &str)] = &[
     ("&amp;&lt;&gt;&quot;&apos;", "&<>\"'"),
     ("&AMP;&LT;&GT;&QUOT;", "&<>\""),
-    ("&tab;&sol;&plus;&bsol;&dash;&colon;&hyphen;&dollar;&lowbar;&newline;", "\t/+\\-:-$_\n"),
+    ("&Tab;&sol;&plus;&bsol;&dash;&colon;&hyphen;&dollar;&lowbar;&NewLine;", "\t/+\\-:-$_\n"),
+    ("&tab;&newline;&APOS;&COLON;&SOL;&BSOL;&Lt;&Gt;", "&tab;&newline;&APOS;&COLON;&SOL;&BSOL;&Lt;&Gt;"),
+    ("&#128;&#x82;&#x91;&#x92;&#x93;&#x94;&#x96;&#x97;&#x99;&#x9F;", "€‚‘’“”–—™Ÿ"),
+    ("&#x81;&#x8D;&#x8F;&#x90;&#x9D;", "\u{0081}\u{008D}\u{008F}\u{0090}\u{009D}"),
     ("&#0;&#x0;", "\u{FFFD}\u{FFFD}"),
     ("&#xD800;&#xDFFF;", "\u{FFFD}\u{FFFD}"),
     ("&#x110000;&#999999999;", "\u{FFFD}\u{FFFD}"),

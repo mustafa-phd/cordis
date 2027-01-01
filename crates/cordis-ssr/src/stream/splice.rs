@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
   error::SsrError,
-  escape::{escape_attr, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content, write_escaped_script_json},
+  escape::{escape_attr, escaped_script_json_len, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content, write_escaped_script_json},
   head::{AttrCollectorMap, DEFAULT_MAX_HEAD_ELEMENTS},
   http::{allowlisted_preload_params, is_same_origin_path, is_valid_http_field_value},
   response::{BootstrapScript, DEFAULT_MAX_OUTPUT_BYTES, NoncePolicy, RenderOptions},
@@ -55,46 +55,64 @@ fn is_valid_sri_integrity(s: &str) -> bool {
   }
   count > 0
 }
-fn is_valid_json_object(s: &str) -> bool {
-  struct ValidJson;
-  impl<'de> serde::Deserialize<'de> for ValidJson {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-      struct AnyVisitor;
-      impl<'de> serde::de::Visitor<'de> for AnyVisitor {
-        type Value = ValidJson;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-          f.write_str("valid JSON")
+fn parse_hex4(b: &[u8]) -> Option<u16> {
+  if b.len() < 4 {
+    return None;
+  }
+  let mut v = 0u16;
+  for &c in &b[..4] {
+    let d = match c {
+      b'0'..=b'9' => c - b'0',
+      b'a'..=b'f' => c - b'a' + 10,
+      b'A'..=b'F' => c - b'A' + 10,
+      _ => return None,
+    };
+    v = (v << 4) | u16::from(d);
+  }
+  Some(v)
+}
+fn has_valid_json_depth_and_surrogates(s: &str) -> bool {
+  let (b, mut i, mut depth, mut in_str) = (s.as_bytes(), 0usize, 0usize, false);
+  while i < b.len() {
+    if in_str {
+      let Some(rel) = memchr::memchr2(b'"', b'\\', &b[i..]) else { return false };
+      i += rel;
+      if b[i] == b'"' {
+        in_str = false;
+        i += 1;
+      } else if b.get(i + 1) == Some(&b'u') {
+        let Some(hi) = parse_hex4(&b[i + 2..]) else { return false };
+        if (0xD800..=0xDBFF).contains(&hi) {
+          if b.get(i + 6..i + 8) != Some(b"\\u") || !parse_hex4(&b[i + 8..]).is_some_and(|lo| (0xDC00..=0xDFFF).contains(&lo)) {
+            return false;
+          }
+          i += 12;
+        } else if (0xDC00..=0xDFFF).contains(&hi) {
+          return false;
+        } else {
+          i += 6;
         }
-        fn visit_bool<E>(self, _: bool) -> Result<ValidJson, E> {
-          Ok(ValidJson)
-        }
-        fn visit_i64<E>(self, _: i64) -> Result<ValidJson, E> {
-          Ok(ValidJson)
-        }
-        fn visit_u64<E>(self, _: u64) -> Result<ValidJson, E> {
-          Ok(ValidJson)
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<ValidJson, E> {
-          Ok(ValidJson)
-        }
-        fn visit_str<E>(self, _: &str) -> Result<ValidJson, E> {
-          Ok(ValidJson)
-        }
-        fn visit_unit<E>(self) -> Result<ValidJson, E> {
-          Ok(ValidJson)
-        }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<ValidJson, A::Error> {
-          while seq.next_element::<ValidJson>()?.is_some() {}
-          Ok(ValidJson)
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<ValidJson, A::Error> {
-          while map.next_entry::<ValidJson, ValidJson>()?.is_some() {}
-          Ok(ValidJson)
-        }
+      } else {
+        i = i.saturating_add(2);
       }
-      deserializer.deserialize_any(AnyVisitor)
+    } else {
+      match b[i] {
+        b'"' => in_str = true,
+        b'{' | b'[' => {
+          depth += 1;
+          if depth > crate::value::DEFAULT_MAX_JSON_DEPTH {
+            return false;
+          }
+        }
+        b'}' | b']' => depth = depth.saturating_sub(1),
+        _ => {}
+      }
+      i += 1;
     }
   }
+  !in_str
+}
+fn is_valid_json_object(s: &str) -> bool {
   struct JsonObjectVisitor;
   impl<'de> serde::de::Visitor<'de> for JsonObjectVisitor {
     type Value = ();
@@ -102,12 +120,12 @@ fn is_valid_json_object(s: &str) -> bool {
       f.write_str("a JSON object")
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-      while map.next_entry::<ValidJson, ValidJson>()?.is_some() {}
+      while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
       Ok(())
     }
   }
   let mut de = serde_json::Deserializer::from_str(s);
-  serde::Deserializer::deserialize_map(&mut de, JsonObjectVisitor).is_ok() && de.end().is_ok()
+  serde::Deserializer::deserialize_map(&mut de, JsonObjectVisitor).is_ok() && de.end().is_ok() && has_valid_json_depth_and_surrogates(s)
 }
 pub(super) type ImportMapSpec<'a> = Option<(&'a str, Option<&'a str>)>;
 pub(super) fn write_script(out: &mut String, nonce: Option<&str>, tail: &[&str]) {
@@ -123,7 +141,7 @@ pub(super) fn resolve_import_map<'a>(opts: Option<&'a RenderOptions>, nonce: Opt
 }
 #[inline]
 pub(super) fn import_map_tag_len(map: &str, nonce: Option<&str>) -> usize {
-  map.len() + 34 + nonce.map_or(0, |n| n.len() + 9)
+  escaped_script_json_len(map).saturating_add(34).saturating_add(nonce.map_or(0, |n| n.len().saturating_add(9)))
 }
 pub(super) fn write_import_map_tag(out: &mut String, map: &str, nonce: Option<&str>) {
   write_script(out, nonce, &[" type=\"importmap\">"]);
@@ -455,6 +473,7 @@ pub(super) fn assemble_with_root_attrs_tracked<T: SpliceTrack>(
         write_import_map_tag(&mut np, map, nonce);
         np.push_str(&p[pos..]);
         p = np;
+        track.on_pre_splice(pos, 0, map_len);
         None
       } else {
         Some((map, nonce))
@@ -465,7 +484,7 @@ pub(super) fn assemble_with_root_attrs_tracked<T: SpliceTrack>(
   let head_map_pos = if head_import_map.is_some() { leading_charset_meta_end(&head_html) } else { 0 };
   let head_map_len = if head_import_map.is_some() { map_len } else { 0 };
   let head_base = p.len();
-  track.on_join_pre(head_base, head_base + head_html.len() + close_len);
+  track.on_join_pre(head_base, head_base + head_html.len() + head_map_len + close_len);
   let (bs, (body_cut, body_rep_len)) = (body_splice.is_some(), body_splice.as_ref().map_or((0, 0), |(s, e, r)| (*e, s + r.len())));
   let mut res = finish_prefix_splice(body, body_cut, p, head_html.len() + close_len + head_map_len + body_rep_len, extra, |pre_body, out| {
     if let Some((map, nonce)) = head_import_map {

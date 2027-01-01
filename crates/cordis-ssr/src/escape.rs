@@ -464,6 +464,41 @@ fn find_script_json_escape(b: &[u8]) -> Option<usize> {
     }
   }
 }
+#[inline(never)]
+fn escaped_script_json_len_from(b: &[u8], p: usize) -> usize {
+  let mut extra = 0usize;
+  let mut add = |i: usize| match b[i] {
+    b'&' | b'<' | b'>' => extra = extra.saturating_add(5),
+    0xE2 if is_ls_or_ps(b, i) => extra = extra.saturating_add(3),
+    _ => {}
+  };
+  add(p);
+  let pos = p + if b[p] == 0xE2 { 3 } else { 1 };
+  let (chunks, rem) = b[pos..].as_chunks::<8>();
+  let mut base = pos;
+  for chunk in chunks {
+    let w = u64::from_le_bytes(*chunk);
+    let mut m = swar_text_mask(w) | has_zero_byte(w ^ 0xE2E2_E2E2_E2E2_E2E2);
+    while m != 0 {
+      let i = base + first_mask_offset(m);
+      m &= m - 1;
+      add(i);
+    }
+    base += 8;
+  }
+  for (j, &c) in rem.iter().enumerate() {
+    if matches!(c, b'&' | b'<' | b'>' | 0xE2) {
+      add(base + j);
+    }
+  }
+  b.len().saturating_add(extra)
+}
+#[inline]
+pub fn escaped_script_json_len(s: &str) -> usize {
+  let b = s.as_bytes();
+  let Some(p) = find_script_json_escape(b) else { return s.len() };
+  escaped_script_json_len_from(b, p)
+}
 #[inline]
 pub(crate) fn write_escaped_script_json(s: &str, o: &mut String) {
   match find_script_json_escape(s.as_bytes()) {
