@@ -103,6 +103,8 @@ impl WalkMode for PrerenderWalk<'_> {
       let mut fb_island = false;
       let mut fb_walk = FallbackWalk::default();
       let mut fb_budget = WalkBudget::new(budget.base_bytes.saturating_add(out.len()), budget.max_bytes, budget.max_suspense);
+      fb_budget.server_island_key = budget.server_island_key.clone();
+      fb_budget.server_island_base_path = budget.server_island_base_path.clone();
       walk_with_sink::<_, _, _, false>([*efb], &mut fb_html, &mut fb_island, (None, false), &mut fb_budget, &mut fb_walk, ());
       if let Some(e) = fb_budget.err {
         budget.err = Some(e);
@@ -253,7 +255,7 @@ pub async fn prerender_with_options(mut html: Html, opts: &RenderOptions) -> Res
   resolve_blocking_slice_inner(&mut html, opts, shell_to, true).await?;
   let (mut walk_state, mut has_island, mut head_keys, mut link_headers) = ((Vec::new(), HashSet::new(), 0u64), false, HeadKeySet::default(), Vec::new());
   let (mut pre_offsets, mut body_offsets, mut head_offsets, mut pre_slot_end, mut body_slot_end) = (Vec::new(), Vec::new(), Vec::new(), 0, 0);
-  let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
+  let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries).with_server_island_opts(opts);
   let (shell, head_html, mut body, root_attrs) = walk_body_then_head(
     html,
     None,

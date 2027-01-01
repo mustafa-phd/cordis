@@ -1,7 +1,7 @@
 use super::{HeadShell, Seg, TmplSink, WalkBudget};
 use crate::{
   escape::{write_attr, write_escaped_attr},
-  html::{ClientDirective, Html, Island},
+  html::{ClientDirective, Html, Island, ServerIsland},
   sanitize::{AttrKind, classify_attr, has_ascii_prefix, is_blocked_fragment_id, sanitize_style_attr, sanitize_url_slice, visit_sanitized_srcset_attr},
   stream::{DeferFut, PendItem, PendKind, SuspFut, write_tpl_open},
 };
@@ -130,8 +130,8 @@ pub(in crate::stream) fn initial_capacity(html: &Html) -> usize {
     _ => 0,
   }
 }
-pub(super) fn island_open_min_bytes(island: &Island, mod_url: Option<&str>) -> usize {
-  let d_extra = island.directive.as_ref().map_or(0, |d| {
+fn directive_open_extra(directive: Option<&ClientDirective>) -> usize {
+  directive.map_or(0, |d| {
     22usize.saturating_add(d.as_str().len()).saturating_add(match d {
       ClientDirective::Idle(Some(ms)) if *ms > 0 => 24 + ms.checked_ilog10().unwrap_or(0) as usize,
       ClientDirective::Visible(Some(m)) if !m.is_empty() => 22 + m.len(),
@@ -140,12 +140,21 @@ pub(super) fn island_open_min_bytes(island: &Island, mod_url: Option<&str>) -> u
       ClientDirective::Interaction(Some(ev)) if !ev.is_empty() => 22 + ev.len(),
       _ => 0,
     })
-  });
+  })
+}
+pub(super) fn island_open_min_bytes(island: &Island, mod_url: Option<&str>) -> usize {
   58usize
     .saturating_add(island.name.len())
     .saturating_add(island.props.len().div_ceil(3).saturating_mul(4))
-    .saturating_add(d_extra)
+    .saturating_add(directive_open_extra(island.directive.as_ref()))
     .saturating_add(mod_url.map_or(0, |u| 19usize.saturating_add(u.len())))
+}
+pub(super) fn server_island_open_min_bytes(island: &ServerIsland, endpoint: &str, enc_props: Option<&str>) -> usize {
+  60usize
+    .saturating_add(island.name.len())
+    .saturating_add(19usize.saturating_add(endpoint.len()))
+    .saturating_add(enc_props.map_or(0, |p| 21usize.saturating_add(p.len())))
+    .saturating_add(directive_open_extra(island.directive.as_ref()))
 }
 #[inline(always)]
 pub(super) fn write_budgeted_attr(out: &mut String, name: &str, val: &str, prefix_len: usize, budget: &mut WalkBudget) -> bool {

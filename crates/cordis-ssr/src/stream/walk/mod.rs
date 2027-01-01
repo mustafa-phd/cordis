@@ -11,12 +11,14 @@ use crate::{
   head::{HeadCollector, HeadKeySet},
   html::{Attrs, ClientDirective, DeferredPayload, Html},
   http::is_same_origin_path,
+  response::RenderOptions,
   sanitize::{TagFlag, TagFlags, sanitize_precedence},
   scan::{Html5Op, Html5Scanner, Html5State},
+  server_island::{DEFAULT_SERVER_ISLAND_BASE_PATH, encrypt_server_island_props, resolve_server_island_endpoint},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use cordis_integrity::ascii::push_u64;
-use emit::{island_open_min_bytes, take_prefix_keeping_cap, write_budgeted_attr, write_island_open_prefix};
+use cordis_integrity::{SymmetricKey, ascii::push_u64};
+use emit::{island_open_min_bytes, server_island_open_min_bytes, take_prefix_keeping_cap, write_budgeted_attr, write_island_open_prefix};
 use std::{borrow::Cow, prelude::v1::*};
 
 pub(super) type HeadShell = (Option<String>, Option<&'static str>);
@@ -69,6 +71,8 @@ pub(super) struct WalkBudget {
   head_non_root_data: bool,
   body_root_data: Option<bool>,
   last_raw_end: usize,
+  pub(in crate::stream) server_island_key: Option<SymmetricKey>,
+  pub(in crate::stream) server_island_base_path: Option<String>,
   pub(super) err: Option<SsrError>,
 }
 impl WalkBudget {
@@ -76,9 +80,27 @@ impl WalkBudget {
     Self::with_scanner(base, max_bytes, max_suspense, Html5Scanner::default())
   }
   pub(super) fn with_scanner(base: usize, max_bytes: Option<usize>, max_suspense: Option<usize>, html5: Html5Scanner) -> Self {
-    let mut b = Self { base_bytes: 0, max_bytes, limit: usize::MAX, max_suspense, html5, saw_raw: false, head_non_root_data: false, body_root_data: None, last_raw_end: 0, err: None };
+    let mut b = Self {
+      base_bytes: 0,
+      max_bytes,
+      limit: usize::MAX,
+      max_suspense,
+      html5,
+      saw_raw: false,
+      head_non_root_data: false,
+      body_root_data: None,
+      last_raw_end: 0,
+      server_island_key: None,
+      server_island_base_path: None,
+      err: None,
+    };
     b.set_base_bytes(base);
     b
+  }
+  pub(in crate::stream) fn with_server_island_opts(mut self, opts: &RenderOptions) -> Self {
+    self.server_island_key = opts.server_island_keys.as_ref().map(|r| r.primary().clone());
+    self.server_island_base_path = opts.server_island_base_path.clone();
+    self
   }
   #[inline(always)]
   pub(in crate::stream) fn tail_root_data(&self, idx: usize) -> Option<bool> {
@@ -447,6 +469,52 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         }
         let child = if matches!(island.directive, Some(ClientDirective::Only(_))) { island.fallback.take() } else { Some(std::mem::replace(&mut island.child, Html::Empty)) };
         self.walk_single_scoped(child, depth, Some(Frame::Close("cordis-island", TagFlags::default(), false)));
+      }
+      Html::ServerIsland(island) => {
+        *self.has_island = true;
+        let base_path = self.budget.server_island_base_path.as_deref().unwrap_or(DEFAULT_SERVER_ISLAND_BASE_PATH);
+        let endpoint = match resolve_server_island_endpoint(base_path, &island.name, island.endpoint.as_deref()) {
+          Ok(ep) => ep,
+          Err(e) => {
+            self.budget.err.get_or_insert(e);
+            return;
+          }
+        };
+        let enc_props = if island.props.is_empty() {
+          None
+        } else {
+          let Some(key) = self.budget.server_island_key.as_ref() else {
+            self.budget.err.get_or_insert_with(|| SsrError::Codec("server island props require server_island_keys on RenderOptions".into()));
+            return;
+          };
+          match encrypt_server_island_props(key, &island.name, &island.props) {
+            Ok(tok) => Some(tok),
+            Err(e) => {
+              self.budget.err.get_or_insert(e);
+              return;
+            }
+          }
+        };
+        let min_bytes = server_island_open_min_bytes(island, &endpoint, enc_props.as_deref());
+        if self.budget.max_bytes.is_some() && !self.budget.check_bytes(self.out.len().saturating_add(min_bytes)) {
+          return;
+        }
+        self.tmpl.emit_ok(self.out, None, false, |o| {
+          o.reserve(min_bytes);
+          write_island_open_prefix(&island.name, island.directive.as_ref(), Some(&endpoint), o);
+          o.push_str(" data-cordis-server=\"1\"");
+          if let Some(p) = enc_props.as_deref() {
+            o.push_str(" data-cordis-props=\"");
+            o.push_str(p);
+            o.push('"');
+          }
+          o.push('>');
+        });
+        if !self.budget.check_bytes(self.out.len()) {
+          return;
+        }
+        let fallback = Some(std::mem::replace(&mut island.fallback, Html::Empty));
+        self.walk_single_scoped(fallback, depth, Some(Frame::Close("cordis-island", TagFlags::default(), false)));
       }
       Html::Suspense(_, _, _) | Html::Blocking(_, _) => {
         let (fb, e, c) = match &mut node {

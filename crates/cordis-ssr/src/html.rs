@@ -32,6 +32,14 @@ pub struct Island {
   pub child: Html,
   pub fallback: Option<Html>,
 }
+/// Deferred server-rendered island emitted as `<cordis-island data-cordis-server="1">`.
+pub struct ServerIsland {
+  pub name: Cow<'static, str>,
+  pub props: Vec<u8>,
+  pub directive: Option<ClientDirective>,
+  pub endpoint: Option<Cow<'static, str>>,
+  pub fallback: Html,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeferredPayload {
   Json(String),
@@ -85,6 +93,7 @@ pub enum Html {
   Postponed(Cow<'static, str>, Box<Html>, Option<Box<Html>>),
   DeferredData(Cow<'static, str>, BoxFuture<'static, Result<DeferredPayload, SsrError>>),
   Island(Box<Island>),
+  ServerIsland(Box<ServerIsland>),
   HtmlAttrs(Attrs),
   BodyAttrs(Attrs),
   Empty,
@@ -98,6 +107,7 @@ impl Html {
       match &mut node {
         Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) => stack.extend(std::mem::take(v)),
         Html::Island(i) => stack.extend([std::mem::replace(&mut i.child, Html::Empty)].into_iter().chain(i.fallback.take())),
+        Html::ServerIsland(i) => stack.push(std::mem::replace(&mut i.fallback, Html::Empty)),
         Html::Suspense(fb, efb, _) | Html::Postponed(_, fb, efb) => stack.extend([std::mem::replace(fb.as_mut(), Html::Empty)].into_iter().chain(efb.take().map(|b| *b))),
         Html::Blocking(efb, _) => stack.extend(efb.take().map(|b| *b)),
         _ => {}
@@ -111,6 +121,7 @@ impl Drop for Html {
     match self {
       Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) if !v.is_empty() => self.drop_iterative(),
       Html::Island(i) if !matches!(i.child, Html::Empty) || i.fallback.is_some() => self.drop_iterative(),
+      Html::ServerIsland(i) if !matches!(i.fallback, Html::Empty) => self.drop_iterative(),
       Html::Suspense(fb, efb, _) | Html::Postponed(_, fb, efb) if !matches!(**fb, Html::Empty) || efb.is_some() => self.drop_iterative(),
       Html::Blocking(Some(_), _) => self.drop_iterative(),
       _ => {}
@@ -162,6 +173,15 @@ pub fn head(items: impl IntoIterator<Item = impl Into<Html>>) -> Html {
 }
 pub fn island(name: impl Into<Cow<'static, str>>, props: Vec<u8>, directive: Option<ClientDirective>, child: impl Into<Html>) -> Html {
   Html::Island(Box::new(Island { name: name.into(), props, directive, module_url: None, child: child.into(), fallback: None }))
+}
+/// Creates a deferred Server Island with pre-encoded `postcard` props and fallback HTML.
+pub fn server_island(name: impl Into<Cow<'static, str>>, props: Vec<u8>, fallback: impl Into<Html>) -> Html {
+  Html::ServerIsland(Box::new(ServerIsland { name: name.into(), props, directive: None, endpoint: None, fallback: fallback.into() }))
+}
+/// Creates a deferred Server Island by `postcard`-encoding `props`.
+pub fn try_server_island<T: Serialize>(name: impl Into<Cow<'static, str>>, props: &T, fallback: impl Into<Html>) -> Result<Html, SsrError> {
+  let bytes = postcard::to_allocvec(props).map_err(|e| SsrError::Codec(e.to_string()))?;
+  Ok(server_island(name, bytes, fallback))
 }
 #[inline]
 pub fn document(lang: &'static str, head: Html, body: Html) -> Html {
@@ -399,9 +419,25 @@ impl Html {
     }
     self
   }
+  pub fn directive(mut self, directive: ClientDirective) -> Self {
+    match &mut self {
+      Html::Island(island) => island.directive = Some(directive),
+      Html::ServerIsland(island) => island.directive = Some(directive),
+      _ => {}
+    }
+    self
+  }
+  pub fn endpoint(mut self, url: impl Into<Cow<'static, str>>) -> Self {
+    if let Html::ServerIsland(island) = &mut self {
+      island.endpoint = Some(url.into());
+    }
+    self
+  }
   pub fn fallback(mut self, fb: impl Into<Html>) -> Self {
-    if let Html::Island(island) = &mut self {
-      island.fallback = Some(fb.into());
+    match &mut self {
+      Html::Island(island) => island.fallback = Some(fb.into()),
+      Html::ServerIsland(island) => island.fallback = fb.into(),
+      _ => {}
     }
     self
   }

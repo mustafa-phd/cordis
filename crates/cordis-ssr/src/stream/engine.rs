@@ -361,7 +361,7 @@ impl StreamEngine {
   }
   fn init_ooo_core(html: Html, mut core: StreamCore) -> Result<Self, SsrError> {
     let (mut pend, mut head_pend_start) = ((Vec::new(), core.base_id), 0usize);
-    let mut budget = WalkBudget::new(0, core.opts.max_output_bytes, core.opts.max_suspense_boundaries);
+    let mut budget = WalkBudget::new(0, core.opts.max_output_bytes, core.opts.max_suspense_boundaries).with_server_island_opts(&core.opts);
     let id_prefix = core.id_prefix.clone();
     let nonce_owned = validate_opt_nonce(core.opts.nonce.as_deref())?.map(str::to_owned);
     let require_nonce = core.opts.nonce_policy == NoncePolicy::PerRequest && nonce_owned.is_none();

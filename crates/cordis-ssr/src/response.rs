@@ -4,7 +4,7 @@ use crate::{
   http::{ascii_lower_stack, is_html_limited_bot, is_protocol_relative, is_valid_http_field_value, is_valid_http_token},
   stream::FALLBACK,
 };
-use cordis_integrity::{InlineMap, blake3_hash, encode_hex_lower};
+use cordis_integrity::{InlineMap, SymmetricKey, SymmetricKeyRing, blake3_hash, encode_hex_lower};
 use serde::Deserialize;
 use std::{
   borrow::Cow,
@@ -700,6 +700,8 @@ pub struct RenderOptions {
   #[cfg(feature = "json")]
   pub import_map: Option<String>,
   pub identifier_prefix: Option<String>,
+  pub server_island_keys: Option<SymmetricKeyRing>,
+  pub server_island_base_path: Option<String>,
 }
 impl Default for RenderOptions {
   fn default() -> Self {
@@ -732,6 +734,8 @@ impl Default for RenderOptions {
       #[cfg(feature = "json")]
       import_map: None,
       identifier_prefix: None,
+      server_island_keys: None,
+      server_island_base_path: None,
     }
   }
 }
@@ -811,7 +815,13 @@ impl RenderOptions {
     with_abort_signal: abort_signal: AbortSignal,
     with_bootstrap_script_content: bootstrap_script_content: impl Into<String>,
     with_identifier_prefix: identifier_prefix: impl Into<String>,
+    with_server_island_keys: server_island_keys: impl Into<SymmetricKeyRing>,
+    with_server_island_base_path: server_island_base_path: impl Into<String>,
   );
+  pub fn with_server_island_key(mut self, key: SymmetricKey) -> Self {
+    self.server_island_keys = Some(SymmetricKeyRing::new(key));
+    self
+  }
   #[cfg(feature = "json")]
   pub fn with_import_map(mut self, v: impl Into<String>) -> Self {
     self.import_map = Some(v.into());

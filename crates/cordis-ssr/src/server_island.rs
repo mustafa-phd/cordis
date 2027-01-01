@@ -1,0 +1,265 @@
+use crate::{
+  error::SsrError,
+  fragment::decode_postcard,
+  html::Html,
+  http::is_same_origin_path,
+  response::{NoncePolicy, RenderOptions, ResponseMeta},
+  stream::render_to_string_with_options,
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chacha20poly1305::{
+  ChaCha20Poly1305, Nonce,
+  aead::{Aead, KeyInit, Payload},
+};
+use cordis_integrity::{FxHashMap, SymmetricKey, SymmetricKeyRing};
+use futures_util::future::BoxFuture;
+use serde::de::DeserializeOwned;
+use std::{borrow::Cow, fmt, future::Future, prelude::v1::*, sync::Arc};
+
+/// Default same-origin endpoint prefix for deferred Server Islands.
+pub const DEFAULT_SERVER_ISLAND_BASE_PATH: &str = "/_server-islands";
+/// Default maximum decrypted `postcard` props size (64 KiB).
+pub const DEFAULT_MAX_SERVER_ISLAND_PROPS_BYTES: usize = 64 * 1024;
+
+/// 32-byte symmetric encryption key for Server Island props.
+pub type ServerIslandKey = SymmetricKey;
+/// Primary encryption key plus fallback decryption keys for zero-downtime Server Island key rotation.
+pub type ServerIslandKeyRing = SymmetricKeyRing;
+
+const ENVELOPE_VERSION: u8 = 1;
+const NONCE_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+const OVERHEAD_LEN: usize = 1 + NONCE_LEN + TAG_LEN;
+const KEY_DOMAIN: &[u8] = b"cordis-ssr:server-island-key:v1";
+const AAD_PREFIX: &[u8] = b"cordis-ssr:server-island:v1\0";
+const MAX_ISLAND_NAME_LEN: usize = 128;
+
+/// Returns `true` when `name` is a safe single URL path segment for a Server Island.
+pub fn is_valid_server_island_name(name: &str) -> bool {
+  !name.is_empty() && name.len() <= MAX_ISLAND_NAME_LEN && name != "." && name != ".." && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub(crate) fn resolve_server_island_endpoint(base_path: &str, name: &str, override_endpoint: Option<&str>) -> Result<String, SsrError> {
+  if !is_valid_server_island_name(name) {
+    return Err(SsrError::Codec("invalid server island name".into()));
+  }
+  if let Some(ep) = override_endpoint {
+    let ep = ep.trim();
+    if !is_same_origin_path(ep) || ep.contains('?') || ep.contains('#') {
+      return Err(SsrError::Codec("invalid server island endpoint".into()));
+    }
+    return Ok(ep.to_owned());
+  }
+  let base = base_path.trim();
+  if !is_same_origin_path(base) || base.contains('?') || base.contains('#') {
+    return Err(SsrError::Codec("invalid server island base path".into()));
+  }
+  let trimmed = base.trim_end_matches('/');
+  let mut out = String::with_capacity(trimmed.len() + 1 + name.len());
+  out.push_str(trimmed);
+  out.push('/');
+  out.push_str(name);
+  Ok(out)
+}
+
+#[inline]
+fn derive_aead_cipher(key: &SymmetricKey) -> ChaCha20Poly1305 {
+  let derived = key.keyed_hash(KEY_DOMAIN);
+  ChaCha20Poly1305::new(derived.as_bytes().into())
+}
+
+#[inline]
+fn build_aad(island_name: &str) -> Vec<u8> {
+  let mut aad = Vec::with_capacity(AAD_PREFIX.len() + island_name.len());
+  aad.extend_from_slice(AAD_PREFIX);
+  aad.extend_from_slice(island_name.as_bytes());
+  aad
+}
+
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+fn fill_nonce(nonce: &mut [u8; NONCE_LEN]) -> Result<(), SsrError> {
+  getrandom::fill(nonce).map_err(|e| SsrError::from(format!("OS CSPRNG failed: {e}")))
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+fn fill_nonce(_nonce: &mut [u8; NONCE_LEN]) -> Result<(), SsrError> {
+  Err(SsrError::from("non-WASI wasm32 has no OS CSPRNG for server island prop encryption"))
+}
+
+/// Encrypts `postcard`-encoded Server Island props with ChaCha20-Poly1305, binding the
+/// format version and `island_name` as associated data (AAD), and returns a base64url token.
+pub fn encrypt_server_island_props(key: impl AsRef<SymmetricKey>, island_name: &str, props: &[u8]) -> Result<String, SsrError> {
+  if !is_valid_server_island_name(island_name) {
+    return Err(SsrError::Codec("invalid server island name".into()));
+  }
+  let mut nonce_bytes = [0u8; NONCE_LEN];
+  fill_nonce(&mut nonce_bytes)?;
+  let cipher = derive_aead_cipher(key.as_ref());
+  let aad = build_aad(island_name);
+  let ct = cipher.encrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: props, aad: &aad }).map_err(|_| SsrError::Codec("failed to encrypt server island props".into()))?;
+  let mut envelope = Vec::with_capacity(1 + NONCE_LEN + ct.len());
+  envelope.push(ENVELOPE_VERSION);
+  envelope.extend_from_slice(&nonce_bytes);
+  envelope.extend_from_slice(&ct);
+  Ok(URL_SAFE_NO_PAD.encode(envelope))
+}
+
+/// Decrypts and authenticates a base64url Server Island props token across `ring` (primary
+/// then fallback keys), verifying the format version, `island_name` AAD, and `max_bytes` bound.
+pub fn decrypt_server_island_props(ring: &SymmetricKeyRing, island_name: &str, token: &str, max_bytes: usize) -> Result<Vec<u8>, SsrError> {
+  if !is_valid_server_island_name(island_name) {
+    return Err(SsrError::Codec("invalid server island name".into()));
+  }
+  let max_raw = max_bytes.saturating_add(OVERHEAD_LEN);
+  let max_b64 = max_raw.div_ceil(3).saturating_mul(4);
+  if token.len() > max_b64 {
+    return Err(SsrError::Limit(format!("server island props exceed max ({max_bytes}) bytes")));
+  }
+  let raw = URL_SAFE_NO_PAD.decode(token).map_err(|_| SsrError::Codec("invalid base64url server island props".into()))?;
+  if raw.len() < OVERHEAD_LEN {
+    return Err(SsrError::Codec("truncated server island props envelope".into()));
+  }
+  if raw[0] != ENVELOPE_VERSION {
+    return Err(SsrError::Codec("unsupported server island props version".into()));
+  }
+  let plain_len = raw.len() - OVERHEAD_LEN;
+  if plain_len > max_bytes {
+    return Err(SsrError::Limit(format!("server island props exceed max ({max_bytes}) bytes")));
+  }
+  let nonce = Nonce::from_slice(&raw[1..1 + NONCE_LEN]);
+  let ct = &raw[1 + NONCE_LEN..];
+  let aad = build_aad(island_name);
+  for key in ring.iter() {
+    let cipher = derive_aead_cipher(key);
+    if let Ok(pt) = cipher.decrypt(nonce, Payload { msg: ct, aad: &aad }) {
+      return Ok(pt);
+    }
+  }
+  Err(SsrError::Codec("invalid or undecryptable server island props".into()))
+}
+
+type ServerIslandHandler = Arc<dyn Fn(&[u8], usize, ResponseMeta) -> BoxFuture<'static, Result<Html, SsrError>> + Send + Sync>;
+
+/// Rendered Server Island HTML fragment along with its per-island [`ResponseMeta`].
+#[derive(Debug, Clone)]
+pub struct ServerIslandResponse {
+  pub html: String,
+  pub meta: ResponseMeta,
+}
+
+/// Framework-agnostic O(1) registry for deferred Server Island handlers.
+#[derive(Clone)]
+pub struct ServerIslandRegistry {
+  keys: Option<SymmetricKeyRing>,
+  handlers: FxHashMap<Cow<'static, str>, ServerIslandHandler>,
+  max_props_bytes: usize,
+  render_options: RenderOptions,
+}
+
+impl Default for ServerIslandRegistry {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl fmt::Debug for ServerIslandRegistry {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ServerIslandRegistry").field("has_keys", &self.keys.is_some()).field("handlers", &self.handlers.len()).field("max_props_bytes", &self.max_props_bytes).finish()
+  }
+}
+
+impl ServerIslandRegistry {
+  /// Creates an empty registry with default bounded props limit (64 KiB) and `NoncePolicy::Disabled`.
+  pub fn new() -> Self {
+    Self { keys: None, handlers: FxHashMap::default(), max_props_bytes: DEFAULT_MAX_SERVER_ISLAND_PROPS_BYTES, render_options: RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled) }
+  }
+
+  /// Configures the [`SymmetricKeyRing`] used to decrypt incoming props (and encrypt nested server islands).
+  pub fn with_keys(mut self, keys: impl Into<SymmetricKeyRing>) -> Self {
+    self.keys = Some(keys.into());
+    self
+  }
+
+  /// Configures the maximum decrypted `postcard` props size in bytes.
+  pub fn with_max_props_bytes(mut self, max_bytes: usize) -> Self {
+    self.max_props_bytes = max_bytes;
+    self
+  }
+
+  /// Configures base [`RenderOptions`] used when rendering fragment HTML.
+  pub fn with_render_options(mut self, opts: RenderOptions) -> Self {
+    self.render_options = opts;
+    self
+  }
+
+  /// Registers an async handler for `name` with typed `postcard` props `P`.
+  pub fn register<P, F, Fut>(&mut self, name: impl Into<Cow<'static, str>>, handler: F) -> Result<&mut Self, SsrError>
+  where
+    P: DeserializeOwned + Send + 'static,
+    F: Fn(P, ResponseMeta) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Html, SsrError>> + Send + 'static,
+  {
+    let name = name.into();
+    if !is_valid_server_island_name(&name) {
+      return Err(SsrError::Codec("invalid server island name".into()));
+    }
+    let handler = Arc::new(handler);
+    let wrapped: ServerIslandHandler = Arc::new(move |raw_props: &[u8], max_bytes: usize, meta: ResponseMeta| {
+      let decoded = decode_postcard::<P>(raw_props, max_bytes);
+      let h = Arc::clone(&handler);
+      Box::pin(async move {
+        let props = decoded?;
+        h(props, meta).await
+      })
+    });
+    self.handlers.insert(name, wrapped);
+    Ok(self)
+  }
+
+  /// Returns `true` if a handler is registered for `name`.
+  #[inline]
+  pub fn contains(&self, name: &str) -> bool {
+    self.handlers.contains_key(name)
+  }
+
+  /// Returns the number of registered handlers.
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.handlers.len()
+  }
+
+  /// Returns `true` when no handlers are registered.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.handlers.is_empty()
+  }
+
+  /// Dispatches `name` in O(1), decrypting optional `encrypted_props`, running the handler,
+  /// and rendering the resulting fragment HTML with default registry render options.
+  pub async fn render(&self, name: &str, encrypted_props: Option<&str>) -> Result<ServerIslandResponse, SsrError> {
+    self.render_with_options(name, encrypted_props, &self.render_options).await
+  }
+
+  /// Dispatches `name` in O(1) with explicit per-request [`RenderOptions`].
+  pub async fn render_with_options(&self, name: &str, encrypted_props: Option<&str>, opts: &RenderOptions) -> Result<ServerIslandResponse, SsrError> {
+    let Some(handler) = self.handlers.get(name) else {
+      return Err(SsrError::Codec(format!("unknown server island: {name}")));
+    };
+    let raw_props = match encrypted_props.filter(|s| !s.is_empty()) {
+      Some(token) => {
+        let keys = self.keys.as_ref().or(opts.server_island_keys.as_ref()).ok_or_else(|| SsrError::Codec("server island keys not configured".into()))?;
+        decrypt_server_island_props(keys, name, token, self.max_props_bytes)?
+      }
+      None => Vec::new(),
+    };
+    let meta = ResponseMeta::new();
+    let html_node = handler(&raw_props, self.max_props_bytes, meta.clone()).await?;
+    let mut req_opts = opts.clone();
+    req_opts.response = meta.clone();
+    if req_opts.server_island_keys.is_none() {
+      req_opts.server_island_keys = self.keys.clone();
+    }
+    let html = render_to_string_with_options(html_node, &req_opts).await?;
+    Ok(ServerIslandResponse { html, meta })
+  }
+}
