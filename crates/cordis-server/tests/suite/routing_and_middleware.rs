@@ -3623,7 +3623,7 @@ async fn ssr_csp_nonce_rejects_malformed_and_injection_values() {
     let rb = send_get(&server, &format!("/csp-buf/{name}")).await;
     assert_eq!(
       (rb.status, rb.header("content-security-policy").as_deref(), rb.header("x-injected")),
-      (200, Some("script-src 'none'; object-src 'none'; base-uri 'none'"), None),
+      (200, Some("script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'"), None),
       "path=/csp-buf/{name}"
     );
     let rs = send_get(&server, &format!("/csp-stream/{name}")).await;
@@ -3636,7 +3636,10 @@ async fn ssr_csp_nonce_rejects_malformed_and_injection_values() {
   let disabled = send_get(&server, "/csp-disabled").await;
   assert_eq!((disabled.status, disabled.header("content-security-policy"), disabled.header("x-injected")), (200, None, None));
   let valid = send_get(&server, "/csp-valid").await;
-  assert_eq!((valid.status, valid.header("content-security-policy").as_deref()), (200, Some("script-src 'nonce-validNonce_123-abc' 'strict-dynamic'; object-src 'none'; base-uri 'none'")));
+  assert_eq!(
+    (valid.status, valid.header("content-security-policy").as_deref()),
+    (200, Some("script-src 'nonce-validNonce_123-abc' 'strict-dynamic'; style-src 'nonce-validNonce_123-abc' 'self'; object-src 'none'; base-uri 'none'"))
+  );
   dispose(&ctx).await;
 }
 
@@ -5899,6 +5902,44 @@ async fn static_files_disposition_and_confined_error_pages() {
   assert_eq!(r_miss_ep.status, 403);
   assert!(r_miss_ep.body.is_empty(), "missing error page must fall back to empty 403");
   dispose(&ctx_esc).await;
+
+  // 4. Real in-root symlink escape (#[cfg(unix)]), directory configured as error page (EntryType::File check),
+  //    and custom 400 error page with fallthrough = false.
+  std::fs::create_dir_all(root_dir.join("dir-403")).unwrap();
+  std::fs::write(root_dir.join("errors-400.html"), b"<h1>Custom 400</h1>").unwrap();
+  #[cfg(unix)]
+  std::os::unix::fs::symlink(parent.path().join("outside.html"), root_dir.join("escape-404.html")).unwrap();
+
+  let (ctx_conf, srv_conf, _mg_conf) = mount_static_no_comp(&root_dir, Arc::new(LocalFs::new()), |c| {
+    c.fallthrough = false;
+    c.dotfiles = DotfilesPolicy::Deny;
+    c.error_pages.insert(400, "errors-400.html".into());
+    c.error_pages.insert(403, "dir-403".into());
+    #[cfg(unix)]
+    c.error_pages.insert(404, "escape-404.html".into());
+  })
+  .await;
+
+  // Custom 400 error page on invalid relative path with fallthrough = false
+  let r_400 = send(&srv_conf, TestRequest::get("/%2e%2e/outside.html")).await;
+  assert_eq!(r_400.status, 400);
+  assert_eq!(r_400.text(), "<h1>Custom 400</h1>");
+  assert_eq!(r_400.header("content-type").as_deref(), Some("text/html; charset=utf-8"));
+
+  // Directory configured as 403 error page fails EntryType::File check -> empty 403
+  let r_dir_403 = send(&srv_conf, TestRequest::get("/.secret-dir")).await;
+  assert_eq!(r_dir_403.status, 403);
+  assert!(r_dir_403.body.is_empty(), "directory error page must fall back to empty 403");
+
+  // In-root symlink pointing outside root configured as 404 error page -> blocked by confinement, empty 404
+  #[cfg(unix)]
+  {
+    let r_sym_404 = send(&srv_conf, TestRequest::get("/nonexistent-symlink-check")).await;
+    assert_eq!(r_sym_404.status, 404);
+    assert!(r_sym_404.body.is_empty(), "symlink-escaped error page must fall back to empty 404, got: {:?}", r_sym_404.text());
+    assert!(!r_sym_404.text().contains("SECRET_OUTSIDE"));
+  }
+  dispose(&ctx_conf).await;
 }
 
 #[cfg(feature = "acl")]

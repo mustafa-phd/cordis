@@ -338,7 +338,7 @@ pub struct RouteDescriptor {
   pub kind: RouteKind,
   pub pattern: RoutePatternDescriptor,
   pub options: RouteOptions,
-  #[cfg(feature = "acl")]
+  #[cfg(all(feature = "acl", not(target_arch = "wasm32")))]
   #[serde(skip)]
   compiled_allowed_hosts: std::sync::OnceLock<Option<std::sync::Arc<cordis_http::HostPatternSet>>>,
 }
@@ -372,7 +372,7 @@ impl RouteDescriptor {
     self.options.name.as_deref()
   }
 
-  #[cfg(feature = "acl")]
+  #[cfg(all(feature = "acl", not(target_arch = "wasm32")))]
   #[inline]
   pub(crate) fn compiled_allowed_hosts(&self) -> Option<&cordis_http::HostPatternSet> {
     let allowed = self.options.allowed_hosts.as_ref()?;

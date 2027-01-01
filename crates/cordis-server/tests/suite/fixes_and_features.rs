@@ -20,6 +20,9 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+#[cfg(feature = "json")]
+crate::common_cfg_val::define_json_helpers!();
+
 fn cfg_obj(pairs: Vec<(&str, ConfigValue)>) -> ConfigValue {
   ConfigValue::object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>())
 }
@@ -94,7 +97,6 @@ fn server_config_schema_matches_serde_and_rejects_invalid_and_phantom_fields() {
 
   #[cfg(feature = "json")]
   {
-    crate::common_cfg_val::define_json_helpers!();
     let custom = ServerConfig {
       port: 9090,
       body_limit: BodyLimit::Unlimited,
@@ -159,7 +161,6 @@ fn server_config_schema_matches_serde_and_rejects_invalid_and_phantom_fields() {
     #[cfg(feature = "json")]
     {
       use cordis_server::forwarded::TrustProxyConfig;
-      crate::common_cfg_val::define_json_helpers!();
       for tp in [TrustProxyConfig::None, TrustProxyConfig::All(true), TrustProxyConfig::All(false), TrustProxyConfig::Hops(3), TrustProxyConfig::Ranges(vec!["loopback".into()])] {
         let cfg = ServerConfig { trust_proxy: tp.clone(), ..ServerConfig::default() };
         let cv = json_to_cv(&serde_json::to_value(&cfg).unwrap());
@@ -200,7 +201,6 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
   #[cfg(feature = "json")]
   {
     use cordis_server::tracing::{TraceLevel, TracingConfig};
-    crate::common_cfg_val::define_json_helpers!();
     for lvl in [TraceLevel::Info, TraceLevel::Warn, TraceLevel::Error] {
       let tr = TracingConfig::new().with_enabled(true).with_skip_paths(["/health", "/ready"]).with_min_level(lvl);
       let cv = cfg_obj(vec![("tracing", json_to_cv(&serde_json::to_value(&tr).unwrap()))]);
@@ -223,7 +223,6 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
     assert_schema_err(&cfg_obj(vec![("acl", cfg_obj(vec![("unknown_acl", ConfigValue::Bool(true))]))]), "acl", "unknown field \"unknown_acl\"");
     #[cfg(feature = "json")]
     {
-      crate::common_cfg_val::define_json_helpers!();
       for allowed in [None, Some(AllowedHosts::Any), Some(AllowedHosts::List(vec!["*.example.com".into()]))] {
         let cfg = AclConfig { allowed_hosts: allowed, deny_hosts: vec!["blocked.local".into()] };
         let cv = cfg_obj(vec![("acl", json_to_cv(&serde_json::to_value(&cfg).unwrap()))]);
@@ -258,7 +257,6 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
     assert_schema_err(&cfg_obj(vec![("cors", cfg_obj(vec![("unknown_cors", ConfigValue::Bool(true))]))]), "cors", "unknown field \"unknown_cors\"");
     #[cfg(feature = "json")]
     {
-      crate::common_cfg_val::define_json_helpers!();
       for origin in [OriginPolicy::Any, OriginPolicy::Reflect, OriginPolicy::Exact("https://a.test".into()), OriginPolicy::List(vec!["https://a.test".into(), "https://b.test".into()])] {
         let cfg = CorsConfig {
           origin,
@@ -301,7 +299,6 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
     {
       use cordis_server::forwarded::TrustProxyConfig;
       use cordis_server::rate_limit::RateLimitConfig;
-      crate::common_cfg_val::define_json_helpers!();
       for tp in [TrustProxyConfig::None, TrustProxyConfig::All(true), TrustProxyConfig::Hops(2), TrustProxyConfig::Ranges(vec!["loopback".into(), "10.0.0.0/8".into()])] {
         let cfg = RateLimitConfig { max: 50, window_ms: 10_000, max_keys: 256, add_headers: false, error_message: "Limited".into(), trust_proxy: tp };
         let cv = cfg_obj(vec![("rate_limit", json_to_cv(&serde_json::to_value(&cfg).unwrap()))]);
@@ -345,7 +342,6 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
     {
       use cordis_server::DispositionType;
       use cordis_server::static_files::{DotfilesPolicy, StaticConfig};
-      crate::common_cfg_val::define_json_helpers!();
       let mut headers = BTreeMap::new();
       headers.insert("x-served-by".into(), "cordis".into());
       let mut error_pages = BTreeMap::new();
@@ -1835,11 +1831,17 @@ async fn ssr_bridge_uses_nonce_generator_redacts_errors_and_preserves_shell_meta
 
   let r1 = srv.inject(Request::get("/custom-nonce-stream")).await;
   assert_eq!(r1.status, 200);
-  assert_eq!(r1.headers.get("content-security-policy"), Some("script-src 'nonce-customGenNonce_123' 'strict-dynamic'; object-src 'none'; base-uri 'none'"));
+  assert_eq!(
+    r1.headers.get("content-security-policy"),
+    Some("script-src 'nonce-customGenNonce_123' 'strict-dynamic'; style-src 'nonce-customGenNonce_123' 'self'; object-src 'none'; base-uri 'none'")
+  );
 
   let r2 = srv.inject(Request::get("/custom-nonce-prepared")).await;
   assert_eq!(r2.status, 200);
-  assert_eq!(r2.headers.get("content-security-policy"), Some("script-src 'nonce-preparedGenNonce_456' 'strict-dynamic'; object-src 'none'; base-uri 'none'"));
+  assert_eq!(
+    r2.headers.get("content-security-policy"),
+    Some("script-src 'nonce-preparedGenNonce_456' 'strict-dynamic'; style-src 'nonce-preparedGenNonce_456' 'self'; object-src 'none'; base-uri 'none'")
+  );
 
   let r3 = srv.inject(Request::get("/failing-nonce")).await;
   assert_eq!(r3.status, 500);
