@@ -279,3 +279,34 @@ async fn differential_local_vs_memory_error_kind_and_traversal_parity() {
   let mem_tree = snapshot_tree(&mem, &mem_root).await;
   assert_eq!(local_tree, mem_tree, "tree state diverged after error/traversal parity checks");
 }
+
+#[tokio::test]
+async fn differential_read_link_not_a_link_parity() {
+  let td = TestDir::new("diff-readlink-not-a-link");
+  let local_unconfined = local_fs();
+  let root_url = td.url("");
+  let local_confined = confined_local_fs(&root_url, FsPermissionSet::ALL);
+  let mem = memory_fs();
+  let mem_root = Url::parse("memory:///root/").expect("valid memory root");
+
+  for (fs, root) in [(&local_unconfined, &root_url), (&mem, &mem_root)] {
+    fs.mkdir_all(join_rel(root, "dir")).await.unwrap();
+    fs.write_file(join_rel(root, "file.txt"), b"hello".to_vec()).await.unwrap();
+    fs.symlink("file.txt", join_rel(root, "good.lnk")).await.unwrap();
+  }
+
+  for (label, fs, root) in [("local_unconfined", &local_unconfined, &root_url), ("local_confined", &local_confined, &root_url), ("memory", &mem, &mem_root)] {
+    assert_eq!(fs.read_link(join_rel(root, "good.lnk")).await.unwrap(), "file.txt", "{label}: valid symlink");
+    assert_eq!(fs.read_link(join_rel(root, "file.txt")).await.unwrap_err().code, FsErrorCode::NotALink, "{label}: regular file");
+    assert_eq!(fs.read_link(join_rel(root, "dir")).await.unwrap_err().code, FsErrorCode::NotALink, "{label}: directory");
+    assert_eq!(fs.read_link(join_rel(root, "missing.txt")).await.unwrap_err().code, FsErrorCode::NotFound, "{label}: missing path");
+  }
+
+  // Confined LocalFs must still reject symlinks whose target escapes the confinement root.
+  #[cfg(unix)]
+  {
+    let outside = td.path().parent().unwrap().join("outside-target.txt");
+    std::os::unix::fs::symlink(&outside, td.join("escape.lnk")).unwrap();
+    assert_eq!(local_confined.read_link(join_rel(&root_url, "escape.lnk")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  }
+}

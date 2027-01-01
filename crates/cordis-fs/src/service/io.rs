@@ -360,37 +360,62 @@ impl Fs {
   pub async fn resolve_and_open_batch(&self, urls: &[Url], opts: StatOptions, inline_limit: usize) -> FsResult<Vec<FsResult<ResolveAndOpenResult>>> {
     self.run_resolve_batch(urls, opts, "resolve_and_open_batch", inline_limit > 0, |r: &ResolveAndOpenResult| &r.url, |p, s, ctx| p.resolve_and_open_batch(s, opts, inline_limit, ctx)).await
   }
-  pub(super) fn open_read(&self, url: &Url, range: Option<(Option<i64>, Option<i64>)>, if_match: Option<String>) -> FsResult<impl Future<Output = FsResult<ReadResult>> + Send + 'static> {
+  pub(super) fn open_read(&self, url: &Url, slices: Vec<SliceRange>, if_match: Option<String>) -> FsResult<impl Future<Output = FsResult<ReadResult>> + Send + 'static> {
     let mount = self.route_op(url, FsPermissionSet::READ, |o| o.read, "read")?;
     let (ops, caps) = (mount.provider.supported_ops(), mount.provider.capabilities());
+    let versioned = caps.conditional.stat && ops.stat;
     let native = if_match.is_some() && caps.conditional.read;
-    ensure(if_match.is_none() || native || (caps.conditional.stat && ops.stat), || not_sup(url, "conditional read not supported"))?;
+    ensure(if_match.is_none() || native || versioned, || not_sup(url, "conditional read not supported"))?;
     let (req_url, policy) = (url.clone(), self.policy.clone());
     Ok(async move {
       let (p, redact) = (mount.provider.as_ref(), |e| redact_err_any(policy.as_deref(), e, &[(&req_url, FsPermissionSet::READ)], "read"));
       let (url, ctx) = resolve_target_with(policy.as_deref(), &mount, &req_url, FsPermissionSet::READ, "read", true).await?;
-      let st = if let Some(ref exp) = if_match
-        && !native
-      {
-        let s = p.stat(url.clone(), true, &ctx).await.map_err(redact)?;
-        match_version(&url, Some(&s), exp, &mount.prefix)?;
-        Some(s)
-      } else {
-        None
-      };
-      let (mut start, mut end) = range.unwrap_or((None, None));
-      if caps.range != Some(RangeCapability::Signed) && (start.unwrap_or(0) < 0 || end.unwrap_or(0) < 0) {
-        let s = match (st, ops.stat) {
-          (Some(s), _) => Some(s),
-          (None, true) => p.stat(url.clone(), true, &ctx).await.ok(),
-          _ => None,
-        };
-        if let Some(sz) = s.filter(|s| s.entry_type == EntryType::File).map(|s| s.size) {
-          let (a, b) = clamp_range(start, end, sz);
-          (start, end) = (Some(a.min(i64::MAX as u64) as i64), Some(b.min(i64::MAX as u64) as i64));
+      let precheck = if_match.is_some() && !native;
+      let (first_opt, rest) = match (caps.range, slices.split_first()) {
+        (None, _) | (_, None) => {
+          if precheck && let Some(ref exp) = if_match {
+            let s = p.stat(url.clone(), true, &ctx).await.map_err(redact)?;
+            match_version(&url, Some(&s), exp, &mount.prefix)?;
+          }
+          (SliceRange::default(), slices.as_slice())
         }
+        (Some(range_cap), Some((&first, rest))) => {
+          let can_read_first = range_cap == RangeCapability::Signed || (first.start.unwrap_or(0) >= 0 && first.end.unwrap_or(0) >= 0);
+          if can_read_first && rest.is_empty() {
+            if precheck && let Some(ref exp) = if_match {
+              let s = p.stat(url.clone(), true, &ctx).await.map_err(redact)?;
+              match_version(&url, Some(&s), exp, &mount.prefix)?;
+            }
+            (first, &[][..])
+          } else {
+            let size = if let Some(ref exp) = if_match {
+              if versioned {
+                let s = p.stat(url.clone(), true, &ctx).await.map_err(redact)?;
+                match_version(&url, Some(&s), exp, &mount.prefix)?;
+                (s.entry_type == EntryType::File).then_some(s.size)
+              } else {
+                None
+              }
+            } else if ops.stat {
+              p.stat(url.clone(), true, &ctx).await.ok().filter(|s| s.entry_type == EntryType::File).map(|s| s.size)
+            } else {
+              None
+            };
+            if let Some(sz) = size {
+              (resolve_slices(&slices, sz), &[][..])
+            } else if can_read_first {
+              (first, rest)
+            } else {
+              (SliceRange::default(), slices.as_slice())
+            }
+          }
+        }
+      };
+      let mut res = p.read(url, ReadOptions { start: first_opt.start, end: first_opt.end, if_match: if native { if_match } else { None } }, &ctx).await.map_err(redact)?;
+      for &s in rest {
+        res.stream = slice_stream(res.stream, s);
       }
-      p.read(url, ReadOptions { start, end, if_match: if native { if_match } else { None } }, &ctx).await.map_err(redact)
+      Ok(res)
     })
   }
   pub(super) async fn write_source(&self, url: Url, source: WriteSource, opts: WriteOptions) -> FsResult<WriteResult> {

@@ -23,6 +23,7 @@ use url::Url;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Op {
   Read,
+  ReadLink,
   Mut,
   DirMut,
   Other,
@@ -37,6 +38,7 @@ pub(super) fn classify_io(err: &io::Error, op: Op) -> FsErrorCode {
     Some(17) => return C::CrossesDevices,
     Some(145) => return C::DirectoryNotEmpty,
     Some(1921 | 206) => return C::InvalidPath,
+    Some(4390) if op == Op::ReadLink => return C::NotALink,
     _ => {}
   }
   if is_eloop(err) {
@@ -54,6 +56,7 @@ pub(super) fn classify_io(err: &io::Error, op: Op) -> FsErrorCode {
     K::ResourceBusy => C::Busy,
     K::CrossesDevices => C::CrossesDevices,
     K::InvalidFilename => C::InvalidPath,
+    K::InvalidInput if op == Op::ReadLink => C::NotALink,
     K::InvalidInput if op == Op::DirMut => C::InvalidPath,
     K::Unsupported => C::NotSupported,
     _ => C::Unknown,

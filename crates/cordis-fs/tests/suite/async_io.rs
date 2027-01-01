@@ -440,6 +440,7 @@ fn fs_error_to_io_error_mapping() {
     (FsErrorCode::AlreadyExists, ErrorKind::AlreadyExists),
     (FsErrorCode::NotADirectory, ErrorKind::NotADirectory),
     (FsErrorCode::IsADirectory, ErrorKind::IsADirectory),
+    (FsErrorCode::NotALink, ErrorKind::InvalidInput),
     (FsErrorCode::DirectoryNotEmpty, ErrorKind::DirectoryNotEmpty),
     (FsErrorCode::PermissionDenied, ErrorKind::PermissionDenied),
     (FsErrorCode::InterceptDenied, ErrorKind::PermissionDenied),

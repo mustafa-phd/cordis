@@ -1,9 +1,12 @@
 mod copy;
 mod file_ref;
 mod io;
+mod slice;
 mod temp;
 mod walk;
 mod watch;
+
+use slice::{SliceRange, append_slice, resolve_slices, slice_stream};
 
 pub use file_ref::{FileRef, OpenedFile, WriteSource};
 pub use temp::{PersistError, TempDir, TempFile, TempFileBuilder};
@@ -498,8 +501,8 @@ impl Fs {
     ensure_trailing_slash(&mut dir_url);
     Ok(dir_url)
   }
-  fn read_stream(&self, u: &Url, range: Option<(Option<i64>, Option<i64>)>, im: Option<String>) -> FsResult<ByteStream> {
-    let open = self.open_read(u, range, im)?;
+  fn read_stream(&self, u: &Url, slices: Vec<SliceRange>, im: Option<String>) -> FsResult<ByteStream> {
+    let open = self.open_read(u, slices, im)?;
     Ok(Box::pin(stream::once(open).flat_map(|r| match r {
       Ok(rd) => rd.stream,
       Err(e) => Box::pin(stream::once(async move { Err(e) })),

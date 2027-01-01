@@ -159,7 +159,7 @@ impl Fs {
     } else {
       None
     };
-    let rd = self.open_read(from, None, None)?.await?;
+    let rd = self.open_read(from, Vec::new(), None)?.await?;
     let use_exclusive = !opts.force && dm.provider.capabilities().exclusive;
     if !opts.force
       && !use_exclusive
