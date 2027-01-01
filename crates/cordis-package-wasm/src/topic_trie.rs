@@ -2,6 +2,7 @@
 use cordis_integrity::fxhash::FxHashMap;
 
 pub const DEFAULT_MAX_MESSAGING_TOPIC_BYTES: usize = 256;
+pub const DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS: usize = 256;
 
 fn validate_topic_base(input: &str, kind: &str) -> Result<(), String> {
   if input.is_empty() {
@@ -391,46 +392,88 @@ impl<V> TopicTrie<V> {
       buf.truncate(prev);
     }
   }
-}
-
-/// Computes the exact NATS pattern intersection of two validated topic patterns, returning `None` if disjoint.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn intersect_topic_patterns(a: &str, b: &str) -> Option<String> {
-  let mut out = String::with_capacity(a.len().max(b.len()));
-  let mut ia = a.split('.');
-  let mut ib = b.split('.');
-  let push_tok = |dst: &mut String, tok: &str| {
-    if !dst.is_empty() {
-      dst.push('.');
+  pub(crate) fn intersect_wildcards(&self, other: &Self, mut f: impl FnMut(&str)) {
+    if self.wildcard_count == 0 || other.wildcard_count == 0 {
+      return;
     }
-    dst.push_str(tok);
-  };
-  loop {
-    match (ia.next(), ib.next()) {
-      (None, None) => return Some(out),
-      (None, Some(_)) | (Some(_), None) => return None,
-      (Some(">"), Some(">")) => {
-        push_tok(&mut out, ">");
-        return Some(out);
+    if let (Some(ra), Some(rb)) = (self.wildcard_root.as_deref(), other.wildcard_root.as_deref()) {
+      let mut buf = String::new();
+      Self::intersect_nodes(ra, rb, &mut buf, &mut f);
+    }
+  }
+
+  fn push_seg(buf: &mut String, seg: &str) -> usize {
+    let prev = buf.len();
+    if prev > 0 {
+      buf.push('.');
+    }
+    buf.push_str(seg);
+    prev
+  }
+
+  fn collect_non_terminal_wildcards(node: &TrieNode<V>, buf: &mut String, f: &mut impl FnMut(&str)) {
+    if let Some(star) = node.star.as_deref() {
+      let prev = Self::push_seg(buf, "*");
+      Self::collect_wildcard_patterns(star, buf, f);
+      buf.truncate(prev);
+    }
+    for (seg, child) in &node.children {
+      let prev = Self::push_seg(buf, seg);
+      Self::collect_wildcard_patterns(child, buf, f);
+      buf.truncate(prev);
+    }
+  }
+
+  fn intersect_nodes(a: &TrieNode<V>, b: &TrieNode<V>, buf: &mut String, f: &mut impl FnMut(&str)) {
+    if a.value.is_some() && b.value.is_some() {
+      f(buf.as_str());
+    }
+    if a.gt.is_some() && b.gt.is_some() {
+      let prev = Self::push_seg(buf, ">");
+      f(buf.as_str());
+      buf.truncate(prev);
+    }
+    if a.gt.is_some() {
+      Self::collect_non_terminal_wildcards(b, buf, f);
+    }
+    if b.gt.is_some() {
+      Self::collect_non_terminal_wildcards(a, buf, f);
+    }
+    if let (Some(sa), Some(sb)) = (a.star.as_deref(), b.star.as_deref()) {
+      let prev = Self::push_seg(buf, "*");
+      Self::intersect_nodes(sa, sb, buf, f);
+      buf.truncate(prev);
+    }
+    if let Some(sa) = a.star.as_deref() {
+      for (seg, cb) in &b.children {
+        let prev = Self::push_seg(buf, seg);
+        Self::intersect_nodes(sa, cb, buf, f);
+        buf.truncate(prev);
       }
-      (Some(">"), Some(tb)) => {
-        push_tok(&mut out, tb);
-        for rem in ib {
-          push_tok(&mut out, rem);
+    }
+    if let Some(sb) = b.star.as_deref() {
+      for (seg, ca) in &a.children {
+        let prev = Self::push_seg(buf, seg);
+        Self::intersect_nodes(ca, sb, buf, f);
+        buf.truncate(prev);
+      }
+    }
+    if a.children.len() <= b.children.len() {
+      for (seg, ca) in &a.children {
+        if let Some(cb) = b.children.get(seg) {
+          let prev = Self::push_seg(buf, seg);
+          Self::intersect_nodes(ca, cb, buf, f);
+          buf.truncate(prev);
         }
-        return Some(out);
       }
-      (Some(ta), Some(">")) => {
-        push_tok(&mut out, ta);
-        for rem in ia {
-          push_tok(&mut out, rem);
+    } else {
+      for (seg, cb) in &b.children {
+        if let Some(ca) = a.children.get(seg) {
+          let prev = Self::push_seg(buf, seg);
+          Self::intersect_nodes(ca, cb, buf, f);
+          buf.truncate(prev);
         }
-        return Some(out);
       }
-      (Some("*"), Some(tb)) => push_tok(&mut out, tb),
-      (Some(ta), Some("*")) => push_tok(&mut out, ta),
-      (Some(ta), Some(tb)) if ta == tb => push_tok(&mut out, ta),
-      (Some(_), Some(_)) => return None,
     }
   }
 }

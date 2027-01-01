@@ -59,6 +59,8 @@ pub struct WasmStoreState {
   pub(super) has_bind_addrs: bool,
   pub(super) allow_outbound_tcp: bool,
   pub(super) allow_outbound_udp: bool,
+  pub(super) allow_monotonic_clock: bool,
+  pub(super) allow_random: bool,
   pub(super) wasi_transient_resources: WasiTransientResourceTracker,
   #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   pub(super) host_heap_budget: HostHeapBudget,
@@ -197,6 +199,23 @@ impl WasmStoreState {
     if !wp.allow_monotonic_clock {
       wb.monotonic_clock(DeniedMonotonicClock);
     }
+    wb.max_random_size(limits.max_payload_bytes as u64);
+    if !wp.allow_random {
+      wb.secure_random(wasmtime_wasi::random::Deterministic::new(vec![0u8; 32])).insecure_random(wasmtime_wasi::random::Deterministic::new(vec![0u8; 32])).insecure_random_seed(0);
+    } else if let Some(seed) = wp.deterministic_random_seed {
+      let mut sec_in = [0u8; 16];
+      sec_in[..8].copy_from_slice(b"wasi-sec");
+      sec_in[8..].copy_from_slice(&seed.to_le_bytes());
+      let sec_hash = cordis_integrity::blake3_hash(&sec_in);
+      let mut insec_in = [0u8; 16];
+      insec_in[..8].copy_from_slice(b"wasi-ins");
+      insec_in[8..].copy_from_slice(&seed.to_le_bytes());
+      let insec_hash = cordis_integrity::blake3_hash(&insec_in);
+      let seed_128 = u128::from_le_bytes(insec_hash.as_bytes()[..16].try_into().unwrap_or([0u8; 16]));
+      wb.secure_random(wasmtime_wasi::random::Deterministic::new(sec_hash.as_bytes().to_vec()))
+        .insecure_random(wasmtime_wasi::random::Deterministic::new(insec_hash.as_bytes().to_vec()))
+        .insecure_random_seed(seed_128);
+    }
     for mount in &wp.preopened_dirs {
       let pinned_dir = crate::safe_open::open_dir_nofollow(std::path::Path::new(&mount.host_path))
         .map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open WASI preopened host directory {:?}: {e}", mount.host_path)))?;
@@ -247,6 +266,8 @@ impl WasmStoreState {
       has_bind_addrs,
       allow_outbound_tcp,
       allow_outbound_udp,
+      allow_monotonic_clock: wp.allow_monotonic_clock,
+      allow_random: wp.allow_random,
       wasi_transient_resources: WasiTransientResourceTracker::default(),
       #[cfg(feature = "wasi-http")]
       wasi_http: spec.wasi_http.clone(),

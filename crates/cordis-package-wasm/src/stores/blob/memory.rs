@@ -3,11 +3,12 @@ use super::{
   check_object_size, check_put_quotas, now_unix_secs, resolve_inclusive_range,
 };
 use cordis_core::lock::{read, write};
+use cordis_http::Bytes;
 use cordis_integrity::fxhash::FxHashMap;
 use std::sync::{Arc, RwLock};
 
 struct MemoryObject {
-  data: Arc<[u8]>,
+  data: Bytes,
   created_at: u64,
 }
 
@@ -82,7 +83,7 @@ impl MemoryState {
     self.total_in_flight_bytes = self.total_in_flight_bytes.saturating_sub(bytes);
     self.in_flight_streams = self.in_flight_streams.saturating_sub(1);
   }
-  fn commit_put(&mut self, quotas: &BlobQuotaConfig, container: &str, object: String, data: Arc<[u8]>) -> Result<(), String> {
+  fn commit_put(&mut self, quotas: &BlobQuotaConfig, container: &str, object: String, data: Bytes) -> Result<(), String> {
     let new_len = data.len() as u64;
     self.check_put_quotas(quotas, container, &object, new_len)?;
     let (old_len, is_new) = {
@@ -131,7 +132,7 @@ impl MemoryBlobBackend {
 }
 
 struct MemoryBlobReadStream {
-  data: Arc<[u8]>,
+  data: Bytes,
   offset: usize,
   end_exclusive: usize,
 }
@@ -149,6 +150,18 @@ impl BlobReadStream for MemoryBlobReadStream {
     }
     let take = (self.end_exclusive - self.offset).min(max_bytes);
     let out = self.data[self.offset..self.offset + take].to_vec();
+    self.offset += take;
+    Ok(Some(out))
+  }
+  fn read_chunk_bytes(&mut self, max_bytes: usize) -> Result<Option<Bytes>, String> {
+    if self.offset >= self.end_exclusive {
+      return Ok(None);
+    }
+    if max_bytes == 0 {
+      return Ok(Some(Bytes::new()));
+    }
+    let take = (self.end_exclusive - self.offset).min(max_bytes);
+    let out = self.data.slice(self.offset..self.offset + take);
     self.offset += take;
     Ok(Some(out))
   }
@@ -199,7 +212,7 @@ impl BlobWriteStream for MemoryBlobWriteStream {
     }
     s.container_with_gen(&self.container, self.container_generation)?;
     let object = std::mem::take(&mut self.object);
-    let data = Arc::from(std::mem::take(&mut self.buf));
+    let data = Bytes::from(std::mem::take(&mut self.buf));
     s.commit_put(&self.quotas, &self.container, object, data)
   }
 }
@@ -261,7 +274,7 @@ impl BlobBackend for MemoryBlobBackend {
     let (off, len) = resolve_inclusive_range(obj.data.len() as u64, start, end)?;
     let start_idx = usize::try_from(off).map_err(|_| "byte range start out of bounds".to_owned())?;
     let end_idx = usize::try_from(off.saturating_add(len)).map_err(|_| "byte range end out of bounds".to_owned())?;
-    Ok(Box::new(MemoryBlobReadStream { data: Arc::clone(&obj.data), offset: start_idx, end_exclusive: end_idx }))
+    Ok(Box::new(MemoryBlobReadStream { data: obj.data.clone(), offset: start_idx, end_exclusive: end_idx }))
   }
   fn begin_write(&self, container: &str, object: &str) -> Result<Box<dyn BlobWriteStream>, String> {
     let mut s = write(&self.state);
@@ -314,7 +327,7 @@ impl BlobBackend for MemoryBlobBackend {
     let mut s = write(&self.state);
     let data = {
       let c = s.container(&src.container)?;
-      Arc::clone(&c.objects.get(&src.object).ok_or_else(|| format!("blob object \"{}/{}\" does not exist", src.container, src.object))?.data)
+      c.objects.get(&src.object).ok_or_else(|| format!("blob object \"{}/{}\" does not exist", src.container, src.object))?.data.clone()
     };
     s.commit_put(&self.quotas, &dest.container, dest.object.clone(), data)
   }

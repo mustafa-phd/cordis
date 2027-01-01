@@ -159,6 +159,7 @@ mod native {
     pub wasi_allow_args: bool,
     pub wasi_allow_wall_clock: bool,
     pub wasi_allow_monotonic_clock: bool,
+    pub wasi_allow_random: bool,
     pub wasi_allow_tcp: bool,
     pub wasi_allow_udp: bool,
     pub wasi_allow_ip_name_lookup: bool,
@@ -258,6 +259,7 @@ mod native {
         wasi_allow_args: false,
         wasi_allow_wall_clock: false,
         wasi_allow_monotonic_clock: false,
+        wasi_allow_random: true,
         wasi_allow_tcp: false,
         wasi_allow_udp: false,
         wasi_allow_ip_name_lookup: false,
@@ -382,7 +384,8 @@ mod native {
       );
       cf!(
         and
-        wasi_allow_stdin, wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock, wasi_allow_tcp, wasi_allow_udp, wasi_allow_ip_name_lookup,
+        wasi_allow_stdin, wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock, wasi_allow_random, wasi_allow_tcp, wasi_allow_udp,
+        wasi_allow_ip_name_lookup,
         enable_compilation_cache
       );
       o.min_timer_interval_ms = self.min_timer_interval_ms.max(c.min_timer_interval_ms);

@@ -1081,4 +1081,60 @@ async fn bench_wasi_blobstore_paths() {
     let exists = mem_store.has_object("m", "k").expect("has_object");
     black_box(exists);
   });
+
+  // 4. MemoryBlobBackend zero-copy Bytes streaming read (1 MiB & 16 MiB)
+  let mem_1m = vec![0x3Cu8; 1024 * 1024];
+  {
+    let mut w = mem_store.begin_write("m", "one_mib.bin").expect("begin 1m");
+    w.write_chunk(&mem_1m).expect("write 1m");
+    w.finish().expect("finish 1m");
+  }
+  bench_sync("blob_mem_stream_read_bytes_1m", 1_000, || {
+    let mut stream = mem_store.open_read("m", "one_mib.bin", 0, u64::MAX).expect("open 1m");
+    let mut total = 0usize;
+    while let Some(chunk) = stream.read_chunk_bytes(256 * 1024).expect("read bytes") {
+      total += chunk.len();
+    }
+    black_box(total);
+  });
+
+  // 5. FsBlobBackend streaming read_chunk_bytes (1 MiB) and concurrent multi-container streaming writes
+  {
+    let mut w = fs_read.begin_write("r", "one_mib.bin").expect("begin fs 1m");
+    for chunk in mem_1m.chunks(64 * 1024) {
+      w.write_chunk(chunk).expect("write fs 1m chunk");
+    }
+    w.finish().expect("finish fs 1m");
+  }
+  bench_sync("blob_fs_stream_read_bytes_1m", 500, || {
+    let mut stream = fs_read.open_read("r", "one_mib.bin", 0, u64::MAX).expect("open fs 1m");
+    let mut total = 0usize;
+    while let Some(chunk) = stream.read_chunk_bytes(256 * 1024).expect("read fs bytes") {
+      total += chunk.len();
+    }
+    black_box(total);
+  });
+
+  let conc_dir = common::TempDir::new("bench-blob-conc-write");
+  let fs_conc = std::sync::Arc::new(FsBlobBackend::open(conc_dir.path()).expect("open fs conc"));
+  for c in ["c0", "c1", "c2", "c3"] {
+    fs_conc.create_container(c).expect("create conc container");
+  }
+  let write_chunk = vec![0x7Eu8; 64 * 1024];
+  bench_sync("blob_fs_concurrent_4_container_write_256k", 100, || {
+    std::thread::scope(|s| {
+      for idx in 0..4usize {
+        let b = std::sync::Arc::clone(&fs_conc);
+        let chunk = &write_chunk;
+        s.spawn(move || {
+          let c = format!("c{idx}");
+          let mut w = b.begin_write(&c, "out.bin").expect("begin conc");
+          for _ in 0..4 {
+            w.write_chunk(chunk).expect("write conc");
+          }
+          w.finish().expect("finish conc");
+        });
+      }
+    });
+  });
 }

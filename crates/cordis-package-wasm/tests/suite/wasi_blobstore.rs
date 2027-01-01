@@ -3402,3 +3402,219 @@ fn fs_blob_copy_object_native_quotas_self_copy_symlinks_and_concurrent_writes() 
   assert_eq!(backend.total_objects(), 4);
   assert_eq!(backend.total_bytes(), 4 * 192 * 1024);
 }
+
+#[test]
+fn fs_blob_concurrent_copy_races_delete_recreate_and_clear_without_leaks_or_tombstones() {
+  use cordis_package_wasm::BlobObjectId;
+  let tmp = TempDir::new("fs-blob-copy-race");
+  let quotas = BlobQuotaConfig {
+    max_containers: 8,
+    max_objects_per_container: 64,
+    max_total_objects: 128,
+    max_object_bytes: 2 * 1024 * 1024,
+    max_container_bytes: 16 * 1024 * 1024,
+    max_total_bytes: 32 * 1024 * 1024,
+    max_in_flight_streams: 16,
+  };
+  let backend = Arc::new(FsBlobBackend::open_with_quotas(tmp.path(), quotas).expect("open FsBlobBackend"));
+  backend.create_container("src").expect("create src");
+  backend.create_container("target").expect("create target");
+
+  let payload = vec![0x5Au8; 64 * 1024];
+  {
+    let mut w = backend.begin_write("src", "seed.bin").expect("begin seed");
+    w.write_chunk(&payload).expect("write seed");
+    w.finish().expect("finish seed");
+  }
+
+  let barrier = Arc::new(std::sync::Barrier::new(5));
+  let enotempty_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  std::thread::scope(|s| {
+    for tid in 0..3usize {
+      let b = Arc::clone(&backend);
+      let bar = Arc::clone(&barrier);
+      s.spawn(move || {
+        bar.wait();
+        let src_id = BlobObjectId { container: "src".into(), object: "seed.bin".into() };
+        for i in 0..40usize {
+          let dest_id = BlobObjectId { container: "target".into(), object: format!("copy-{tid}-{i}.bin") };
+          let _ = b.copy_object(&src_id, &dest_id);
+        }
+      });
+    }
+    {
+      let b = Arc::clone(&backend);
+      let bar = Arc::clone(&barrier);
+      let hits = Arc::clone(&enotempty_hits);
+      s.spawn(move || {
+        bar.wait();
+        for _ in 0..30 {
+          if let Err(err) = b.delete_container("target")
+            && (err.contains("Directory not empty") || err.contains("ENOTEMPTY"))
+          {
+            hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+          }
+          let _ = b.create_container("target");
+        }
+      });
+    }
+    {
+      let b = Arc::clone(&backend);
+      let bar = Arc::clone(&barrier);
+      s.spawn(move || {
+        bar.wait();
+        for _ in 0..40 {
+          let _ = b.clear("target");
+        }
+      });
+    }
+  });
+
+  assert_eq!(enotempty_hits.load(std::sync::atomic::Ordering::Relaxed), 0, "delete_container must never fail with ENOTEMPTY");
+  for entry in std::fs::read_dir(tmp.path()).expect("read root dir") {
+    let name = entry.expect("root entry").file_name();
+    let s = name.to_string_lossy();
+    assert!(!s.starts_with(".cordis-blob-tmp-"), "leftover root temp/tombstone entry: {s}");
+  }
+  if tmp.path().join("target").exists() {
+    for entry in std::fs::read_dir(tmp.path().join("target")).expect("read target dir") {
+      let name = entry.expect("target entry").file_name();
+      let s = name.to_string_lossy();
+      assert!(!s.starts_with(".cordis-blob-tmp-"), "leftover target temp entry: {s}");
+    }
+  }
+  let reopened = FsBlobBackend::open_with_quotas(tmp.path(), quotas).expect("reopen FsBlobBackend");
+  assert_eq!(backend.total_objects(), reopened.total_objects(), "total_objects must match disk after copy/delete/recreate/clear races");
+  assert_eq!(backend.total_bytes(), reopened.total_bytes(), "total_bytes must match disk after copy/delete/recreate/clear races");
+}
+
+#[test]
+fn fs_blob_concurrent_multi_container_writes_moves_and_quota_rollbacks() {
+  use cordis_package_wasm::BlobObjectId;
+  let tmp = TempDir::new("fs-blob-multi-write-move");
+  let quotas = BlobQuotaConfig {
+    max_containers: 8,
+    max_objects_per_container: 32,
+    max_total_objects: 64,
+    max_object_bytes: 2 * 1024 * 1024,
+    max_container_bytes: 4 * 1024 * 1024,
+    max_total_bytes: 16 * 1024 * 1024,
+    max_in_flight_streams: 16,
+  };
+  let backend = Arc::new(FsBlobBackend::open_with_quotas(tmp.path(), quotas).expect("open FsBlobBackend"));
+  for c in ["w0", "w1", "w2", "w3", "m0", "m1"] {
+    backend.create_container(c).expect("create container");
+  }
+  {
+    let mut w = backend.begin_write("m0", "ping.bin").expect("begin ping");
+    w.write_chunk(&[0x11u8; 4096]).expect("write ping");
+    w.finish().expect("finish ping");
+    let mut w = backend.begin_write("m1", "pong.bin").expect("begin pong");
+    w.write_chunk(&[0x22u8; 4096]).expect("write pong");
+    w.finish().expect("finish pong");
+  }
+
+  let barrier = Arc::new(std::sync::Barrier::new(6));
+  std::thread::scope(|s| {
+    // 4 concurrent multi-MiB writers exercising batched 1 MiB quota credits across separate containers.
+    for idx in 0..4usize {
+      let b = Arc::clone(&backend);
+      let bar = Arc::clone(&barrier);
+      s.spawn(move || {
+        bar.wait();
+        let cname = format!("w{idx}");
+        let chunk = vec![b'0' + idx as u8; 64 * 1024];
+        let mut w = b.begin_write(&cname, "batched.bin").expect("begin batched write");
+        for _ in 0..24 {
+          w.write_chunk(&chunk).expect("write 64 KiB chunk");
+        }
+        w.finish().expect("finish 1.5 MiB write");
+      });
+    }
+    // 2 opposing cross-container movers exercising lexicographical io_lock ordering (deadlock-free).
+    {
+      let b = Arc::clone(&backend);
+      let bar = Arc::clone(&barrier);
+      s.spawn(move || {
+        bar.wait();
+        let a = BlobObjectId { container: "m0".into(), object: "ping.bin".into() };
+        let dst = BlobObjectId { container: "m1".into(), object: "ping.bin".into() };
+        for _ in 0..40 {
+          b.move_object(&a, &dst).expect("move m0->m1");
+          b.move_object(&dst, &a).expect("move m1->m0");
+        }
+      });
+    }
+    {
+      let b = Arc::clone(&backend);
+      let bar = Arc::clone(&barrier);
+      s.spawn(move || {
+        bar.wait();
+        let a = BlobObjectId { container: "m1".into(), object: "pong.bin".into() };
+        let dst = BlobObjectId { container: "m0".into(), object: "pong.bin".into() };
+        for _ in 0..40 {
+          b.move_object(&a, &dst).expect("move m1->m0");
+          b.move_object(&dst, &a).expect("move m0->m1");
+        }
+      });
+    }
+  });
+
+  // Trigger mid-stream quota exhaustion (> 2 MiB max_object_bytes) and verify exact rollback.
+  let bytes_before = backend.total_bytes();
+  let objs_before = backend.total_objects();
+  {
+    let mut w = backend.begin_write("w0", "too-big.bin").expect("begin too-big");
+    w.write_chunk(&vec![0xAAu8; 1024 * 1024]).expect("write 1 MiB");
+    let err = w.write_chunk(&vec![0xBBu8; 1536 * 1024]).expect_err("2.5 MiB must exceed max_object_bytes");
+    assert!(err.contains("max_object_bytes") || err.contains("quota"), "expected quota error, got: {err}");
+  }
+  assert_eq!(backend.total_bytes(), bytes_before);
+  assert_eq!(backend.total_objects(), objs_before);
+
+  let reopened = FsBlobBackend::open_with_quotas(tmp.path(), quotas).expect("reopen FsBlobBackend");
+  assert_eq!(backend.total_objects(), reopened.total_objects());
+  assert_eq!(backend.total_bytes(), reopened.total_bytes());
+  assert_eq!(backend.total_objects(), 6);
+  assert_eq!(backend.total_bytes(), 4 * 24 * 64 * 1024 + 2 * 4096);
+}
+
+#[test]
+fn blob_backends_read_chunk_bytes_zero_copy_and_exact_streaming() {
+  let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| (i % 251) as u8).collect();
+
+  // MemoryBlobBackend zero-copy Bytes streaming
+  let mem = MemoryBlobBackend::new();
+  mem.create_container("c").expect("create mem container");
+  {
+    let mut w = mem.begin_write("c", "big.bin").expect("begin mem write");
+    for chunk in payload.chunks(64 * 1024) {
+      w.write_chunk(chunk).expect("write mem chunk");
+    }
+    w.finish().expect("finish mem write");
+  }
+  let mut rd = mem.open_read("c", "big.bin", 0, (payload.len() - 1) as u64).expect("open mem read");
+  let mut mem_out = Vec::with_capacity(payload.len());
+  while let Some(chunk) = rd.read_chunk_bytes(128 * 1024).expect("read mem bytes") {
+    mem_out.extend_from_slice(&chunk);
+  }
+  assert_eq!(mem_out, payload);
+
+  // FsBlobBackend Bytes streaming
+  let tmp = TempDir::new("fs-blob-read-bytes");
+  let fs = FsBlobBackend::open(tmp.path()).expect("open fs backend");
+  fs.create_container("c").expect("create fs container");
+  {
+    let mut w = fs.begin_write("c", "big.bin").expect("begin fs write");
+    for chunk in payload.chunks(64 * 1024) {
+      w.write_chunk(chunk).expect("write fs chunk");
+    }
+    w.finish().expect("finish fs write");
+  }
+  let mut rd = fs.open_read("c", "big.bin", 0, (payload.len() - 1) as u64).expect("open fs read");
+  let mut fs_out = Vec::with_capacity(payload.len());
+  while let Some(chunk) = rd.read_chunk_bytes(256 * 1024).expect("read fs bytes") {
+    fs_out.extend_from_slice(&chunk);
+  }
+  assert_eq!(fs_out, payload);
+}

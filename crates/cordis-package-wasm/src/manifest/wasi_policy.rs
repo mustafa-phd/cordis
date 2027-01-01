@@ -69,6 +69,8 @@ pub struct WasmWasiPolicy {
   pub args: Vec<String>,
   pub allow_wall_clock: bool,
   pub allow_monotonic_clock: bool,
+  pub allow_random: bool,
+  pub deterministic_random_seed: Option<u64>,
   pub max_stdio_line_bytes: Option<usize>,
   pub max_stdio_buffer_bytes: Option<usize>,
   pub preopened_dirs: Vec<WasmWasiPreopenDir>,
@@ -93,6 +95,8 @@ impl Default for WasmWasiPolicy {
       args: Vec::new(),
       allow_wall_clock: false,
       allow_monotonic_clock: false,
+      allow_random: true,
+      deterministic_random_seed: None,
       max_stdio_line_bytes: None,
       max_stdio_buffer_bytes: None,
       preopened_dirs: Vec::new(),
@@ -418,6 +422,8 @@ impl WasmWasiPolicy {
     with_stderr(a: bool) => allow_stderr = a;
     with_wall_clock(a: bool) => allow_wall_clock = a;
     with_monotonic_clock(a: bool) => allow_monotonic_clock = a;
+    with_random(a: bool) => allow_random = a;
+    with_deterministic_random_seed(seed: u64) => deterministic_random_seed = Some(seed);
     with_tcp(a: bool) => allow_tcp = a;
     with_udp(a: bool) => allow_udp = a;
     with_ip_name_lookup(a: bool) => allow_ip_name_lookup = a;
@@ -550,6 +556,8 @@ impl WasmWasiPolicy {
       args,
       allow_wall_clock: self.allow_wall_clock && ceiling.allow_wall_clock && limits.allow_wall_clock,
       allow_monotonic_clock: self.allow_monotonic_clock && ceiling.allow_monotonic_clock && limits.allow_monotonic_clock,
+      allow_random: self.allow_random && ceiling.allow_random && limits.allow_random,
+      deterministic_random_seed: ceiling.deterministic_random_seed.or(self.deterministic_random_seed),
       max_stdio_line_bytes: Some(res_line),
       max_stdio_buffer_bytes: Some(res_buf),
       preopened_dirs,
@@ -574,6 +582,7 @@ pub struct WasmWasiClampLimits {
   pub allow_args: bool,
   pub allow_wall_clock: bool,
   pub allow_monotonic_clock: bool,
+  pub allow_random: bool,
   pub allow_tcp: bool,
   pub allow_udp: bool,
   pub allow_ip_name_lookup: bool,

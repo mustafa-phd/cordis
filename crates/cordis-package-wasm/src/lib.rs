@@ -99,6 +99,6 @@ pub use manifest::*;
 #[cfg(feature = "host")]
 pub use signature::*;
 #[cfg(feature = "host")]
-pub use topic_trie::{DEFAULT_MAX_MESSAGING_TOPIC_BYTES, validate_messaging_topic, validate_messaging_topic_pattern, validate_queue_group};
+pub use topic_trie::{DEFAULT_MAX_MESSAGING_TOPIC_BYTES, DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS, validate_messaging_topic, validate_messaging_topic_pattern, validate_queue_group};
 #[cfg(feature = "host")]
 pub use wasm_policy::{FORBIDDEN_NATIVE_EXTENSIONS, find_forbidden_native_extension, is_forbidden_native_extension, is_wasm_path, strip_query_and_fragment};

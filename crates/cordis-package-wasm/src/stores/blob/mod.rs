@@ -4,6 +4,7 @@ mod memory;
 pub use fs::FsBlobBackend;
 pub use memory::MemoryBlobBackend;
 
+use cordis_http::Bytes;
 use std::{
   path::Path,
   sync::Arc,
@@ -112,6 +113,14 @@ pub trait BlobReadStream: Send {
   /// - `ensures`: `Ok(Some(chunk)) => chunk.len() <= max_bytes`
   /// - `ensures`: when `max_bytes == 0` and not at EOF, returns `Ok(Some(Vec::new()))` without advancing the stream cursor.
   fn read_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, String>;
+  /// Reads up to `max_bytes` as zero-copy [`Bytes`]. Returns `Ok(None)` at EOF.
+  ///
+  /// # Contract
+  /// - `ensures`: `Ok(Some(chunk)) => chunk.len() <= max_bytes`
+  /// - `ensures`: when `max_bytes == 0` and not at EOF, returns `Ok(Some(Bytes::new()))` without advancing the stream cursor.
+  fn read_chunk_bytes(&mut self, max_bytes: usize) -> Result<Option<Bytes>, String> {
+    self.read_chunk(max_bytes).map(|opt| opt.map(Bytes::from))
+  }
 }
 
 /// Streaming write handle returned by [`BlobBackend::begin_write`].
