@@ -1,13 +1,17 @@
-use super::{Fs, SliceRange, append_slice, decode_utf8_strip_bom, decoded_leaf};
+use super::{Fs, SliceRange, append_slice, decode_utf8_strip_bom, decoded_leaf, join_child_url};
 use crate::{
-  BoxFuture, ByteStream, FileHandle, FileTimes, FsErrorCode, FsResult, OpenOptions, Stats, VersionedText, WriteOptions, WriteResult, collect_stream,
+  BoxFuture, ByteStream, EntryType, FileHandle, FileTimes, FsErrorCode, FsResult, OpenOptions, PathInput, Stats, VersionedText, WriteOptions, WriteResult, collect_stream,
   error::{ensure, fserr, inv_path},
+  path::{assert_location, ensure_trailing_slash, is_hierarchical, resolve_path},
 };
 use cordis_core::{
   FastHasher,
   lock::{read, write},
 };
-use futures_util::io::{AsyncRead, AsyncSeek, AsyncWrite};
+use futures_util::{
+  Stream, StreamExt,
+  io::{AsyncRead, AsyncSeek, AsyncWrite},
+};
 use std::{
   fmt,
   hash::Hasher,
@@ -471,5 +475,119 @@ impl FileRef {
 impl fmt::Debug for FileRef {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("FileRef").field("url", &self.url.as_str()).field("slices", &self.slices).finish()
+  }
+}
+
+#[derive(Clone, Debug)]
+pub enum EntryRef {
+  File(FileRef),
+  Dir(DirRef),
+}
+impl EntryRef {
+  pub fn url(&self) -> &Url {
+    match self {
+      Self::File(f) => f.url(),
+      Self::Dir(d) => d.url(),
+    }
+  }
+  pub fn name(&self) -> String {
+    match self {
+      Self::File(f) => f.name(),
+      Self::Dir(d) => d.name(),
+    }
+  }
+  pub fn as_file(&self) -> Option<&FileRef> {
+    match self {
+      Self::File(f) => Some(f),
+      Self::Dir(_) => None,
+    }
+  }
+  pub fn as_dir(&self) -> Option<&DirRef> {
+    match self {
+      Self::Dir(d) => Some(d),
+      Self::File(_) => None,
+    }
+  }
+}
+
+#[derive(Clone, Debug)]
+pub struct DirEntryRef {
+  name: String,
+  entry_type: EntryType,
+  entry_ref: Option<EntryRef>,
+}
+impl DirEntryRef {
+  pub fn name(&self) -> &str {
+    &self.name
+  }
+  pub fn entry_type(&self) -> EntryType {
+    self.entry_type
+  }
+  pub fn entry_ref(&self) -> Option<&EntryRef> {
+    self.entry_ref.as_ref()
+  }
+  pub fn file(&self) -> Option<&FileRef> {
+    self.entry_ref.as_ref().and_then(EntryRef::as_file)
+  }
+  pub fn dir(&self) -> Option<&DirRef> {
+    self.entry_ref.as_ref().and_then(EntryRef::as_dir)
+  }
+}
+
+pub type DirEntryRefStream = Pin<Box<dyn Stream<Item = FsResult<DirEntryRef>> + Send>>;
+
+#[derive(Clone)]
+pub struct DirRef {
+  fs: Fs,
+  url: Url,
+}
+impl DirRef {
+  pub(super) fn new(fs: Fs, url: Url) -> Self {
+    Self { fs, url }
+  }
+  pub fn url(&self) -> &Url {
+    &self.url
+  }
+  pub fn name(&self) -> String {
+    decoded_leaf(&self.url, true)
+  }
+  fn resolve_child(&self, p: impl Into<PathInput>) -> FsResult<Url> {
+    let u = resolve_path(p, Some(&self.url))?;
+    assert_location(&u).map(|()| u)
+  }
+  pub fn file(&self, p: impl Into<PathInput>) -> FsResult<FileRef> {
+    Ok(FileRef::new(self.fs.clone(), self.resolve_child(p)?))
+  }
+  pub fn dir(&self, p: impl Into<PathInput>) -> FsResult<DirRef> {
+    let mut u = self.resolve_child(p)?;
+    ensure(is_hierarchical(&u), || inv_path(&u, format!("non-hierarchical {u}")))?;
+    ensure_trailing_slash(&mut u);
+    Ok(DirRef::new(self.fs.clone(), u))
+  }
+  fn build_entry(fs: &Fs, dir_url: &Url, name: String, entry_type: EntryType) -> FsResult<DirEntryRef> {
+    let entry_ref = match entry_type {
+      EntryType::File => Some(EntryRef::File(FileRef::new(fs.clone(), join_child_url(dir_url, &name)?))),
+      EntryType::Directory => {
+        let mut child = join_child_url(dir_url, &name)?;
+        ensure_trailing_slash(&mut child);
+        Some(EntryRef::Dir(DirRef::new(fs.clone(), child)))
+      }
+      EntryType::Symlink | EntryType::Other => None,
+    };
+    Ok(DirEntryRef { name, entry_type, entry_ref })
+  }
+  pub async fn list(&self) -> FsResult<Vec<DirEntryRef>> {
+    let entries = self.fs.readdir(&self.url).await?;
+    entries.into_iter().map(|e| Self::build_entry(&self.fs, &self.url, e.name(), e.entry_type())).collect()
+  }
+  pub async fn list_stream(&self) -> FsResult<DirEntryRefStream> {
+    let stream = self.fs.readdir_stream(&self.url).await?;
+    let (fs, dir_url) = (self.fs.clone(), self.url.clone());
+    Ok(Box::pin(stream.map(move |res| res.and_then(|e| Self::build_entry(&fs, &dir_url, e.name, e.entry_type)))))
+  }
+}
+impl fmt::Debug for DirRef {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("DirRef").field("url", &self.url.as_str()).finish()
   }
 }

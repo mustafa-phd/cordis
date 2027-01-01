@@ -1385,3 +1385,95 @@ async fn confined_poll_hash_cap_skips_oversized_file_hashing_but_keeps_mtime_fal
   #[cfg(target_os = "linux")]
   wait_until("confined poll thread shutdown after hash cap test", || async { count_poll_threads() == 0 }).await;
 }
+
+#[tokio::test]
+async fn confined_poll_add_and_remove_respect_poll_interval_without_unscheduled_rescan() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let dir = TestDir::new("confined-poll-schedule");
+  dir.mkdir("a");
+  dir.mkdir("b");
+  dir.mkdir("fence");
+
+  let fs_a = confined_local_fs(&dir.url("a/"), FsPermissionSet::all());
+  let fs_b = confined_local_fs(&dir.url("b/"), FsPermissionSet::all());
+  let fs_fence = local_fs();
+
+  let slow_opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(60_000), follow_symlinks: true, ..Default::default() };
+  let mut w_a = WatchHarness::start_exclusive(&fs_a, &dir.url("a/"), slow_opts.clone()).await;
+
+  // Mutate dir a/ after w_a's initial snapshot.
+  dir.write("a/pending.txt", "v1");
+
+  // Adding and removing another slow confined poll watch must NOT trigger an immediate rescan of a/.
+  let w_b = WatchHarness::start_exclusive(&fs_b, &dir.url("b/"), slow_opts).await;
+  w_b.dispose();
+
+  // Synchronize through a native watcher on an unrelated directory (zero wall-clock sleep).
+  let mut fence = WatchHarness::start_exclusive(&fs_fence, &dir.url("fence/"), WatchOptions { debounce_ms: Some(0), recursive: false, mode: WatchMode::Native, ..Default::default() }).await;
+  dir.write("fence/ping.txt", "1");
+  fence.expect(WatchEventKind::Create, "/fence/ping.txt").await;
+  fence.dispose();
+
+  assert!(w_a.rx.try_recv().is_err(), "adding/removing a slow confined poll watch must not trigger an unscheduled rescan");
+
+  // Adding a faster confined poll watch SHOULD shorten next_tick and deliver a/pending.txt promptly.
+  let fast_opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), follow_symlinks: true, ..Default::default() };
+  let w_fast = WatchHarness::start_exclusive(&fs_b, &dir.url("b/"), fast_opts).await;
+  w_a.expect(WatchEventKind::Create, "/a/pending.txt").await;
+
+  w_fast.dispose();
+  w_a.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("confined poll thread shutdown after schedule test", || async { count_poll_threads() == 0 }).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_poll_capability_anchored_scan_hashes_nested_and_symlinked_files() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let dir = TestDir::new("confined-poll-cap-scan");
+  dir.mkdir("confined/deep/nested");
+  dir.mkdir("confined/targets");
+  dir.mkdir("outside");
+  let nested_file = dir.write("confined/deep/nested/doc.txt", "aaaa");
+  let target_file = dir.write("confined/targets/linked.txt", "1111");
+  dir.write("outside/secret.txt", "secret");
+  dir.symlink(dir.join("confined/targets/linked.txt"), "confined/sym_file.txt");
+  dir.symlink(dir.join("outside"), "confined/escape_dir");
+
+  let nested_mtime = std::fs::metadata(&nested_file).unwrap().modified().unwrap();
+  let target_mtime = std::fs::metadata(&target_file).unwrap().modified().unwrap();
+
+  let fs = confined_local_fs(&dir.url("confined/"), FsPermissionSet::all());
+  let opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), compare_contents: true, follow_symlinks: true, ..Default::default() };
+  let mut wh = WatchHarness::start_exclusive(&fs, &dir.url("confined/"), opts).await;
+
+  // Rewrite both nested and symlinked files with same length + restored mtime to exercise capability-anchored hashing.
+  std::fs::write(&nested_file, "bbbb").unwrap();
+  std::fs::File::options().write(true).open(&nested_file).unwrap().set_modified(nested_mtime).unwrap();
+  std::fs::write(&target_file, "2222").unwrap();
+  std::fs::File::options().write(true).open(&target_file).unwrap().set_modified(target_mtime).unwrap();
+  dir.write("outside/new_secret.txt", "nope");
+
+  let (mut saw_nested, mut saw_sym, mut saw_escape) = (false, false, false);
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while !(saw_nested && saw_sym) {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let ev = tokio::time::timeout(rem, wh.rx.recv()).await.expect("timed out waiting for cap-anchored hash events").expect("watcher closed");
+    if ev.url.as_str().contains("escape_dir") || ev.url.as_str().contains("secret") {
+      saw_escape = true;
+    }
+    if ev.kind == WatchEventKind::Modify && ev.url.as_str().ends_with("/confined/deep/nested/doc.txt") {
+      saw_nested = true;
+    } else if ev.kind == WatchEventKind::Modify && ev.url.as_str().ends_with("/confined/sym_file.txt") {
+      saw_sym = true;
+    }
+  }
+  assert!(!saw_escape, "capability-anchored confined poll scan must never leak outside files");
+
+  wh.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("confined poll thread shutdown after cap scan test", || async { count_poll_threads() == 0 }).await;
+}

@@ -129,7 +129,33 @@ pub(in crate::local) fn rename_sync(src: (&Path, Option<&Path>, &Url), dst: (&Pa
   Ok(())
 }
 
+pub(in crate::local) fn access_sync(path: &Path, trail: bool, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, mode: crate::AccessMode) -> FsResult<()> {
+  let mut target = Target::open(path, root, cache, url, Op::Mut, true, true)?;
+  let st = target.run_io(false, true, url, Op::Mut, false, |tg| tg.stat_raw(true))?;
+  ensure_dir_stats(&st, trail, url)?;
+  match mode {
+    crate::AccessMode::Write => {
+      #[cfg(unix)]
+      {
+        use rustix::fs::{Access, AtFlags, accessat};
+        use std::os::fd::AsFd as _;
+        target.run_io(false, true, url, Op::Mut, false, |tg| {
+          let rel = if tg.is_root { Path::new(".") } else { &tg.rel };
+          accessat(tg.handle.as_fd(), rel, Access::WRITE_OK, AtFlags::EACCESS).map_err(io::Error::from)
+        })
+      }
+      #[cfg(not(unix))]
+      {
+        let meta = target.run_io(false, true, url, Op::Mut, false, |tg| tg.meta(true))?;
+        if meta.permissions().readonly() { Err(fserr(FsErrorCode::PermissionDenied, url, "read-only")) } else { Ok(()) }
+      }
+    }
+  }
+}
+
 pub(in crate::local) fn copy_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, opts: &CopyOptions) -> FsResult<u64> {
+  let no_clobber = opts.is_no_clobber();
+  let err_on_exist = opts.is_error_on_exist();
   let (mut r, sm) = if opts.dereference {
     open_local(src.0, src.1, cache, src.2, Op::Read, SafeOpenOptions::read_only(), None)?
   } else {
@@ -138,13 +164,13 @@ pub(in crate::local) fn copy_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path
       None => return copy_symlink_sync(src, dst, cache, opts),
     }
   };
-  let spec = SafeOpenOptions { write: true, create: opts.force, create_new: !opts.force, ..Default::default() };
+  let spec = SafeOpenOptions { write: true, create: !no_clobber, create_new: no_clobber, ..Default::default() };
   let (mut w, dm) = match open_local(dst.0, dst.1, cache, dst.2, Op::Mut, spec, None) {
     Ok(pair) => pair,
-    Err(e) if !opts.force && e.code == FsErrorCode::AlreadyExists => match stat_sync(dst.0, dst.1, cache, false, false, dst.2) {
+    Err(e) if no_clobber && e.code == FsErrorCode::AlreadyExists => match stat_sync(dst.0, dst.1, cache, false, false, dst.2) {
       Ok(st) if st.entry_type == EntryType::Directory => return Err(is_dir_err(dst.2)),
       Err(se) if se.code == FsErrorCode::InterceptDenied => return Err(se),
-      _ => return if opts.error_on_exist { Err(e) } else { Ok(0) },
+      _ => return if err_on_exist { Err(e) } else { Ok(0) },
     },
     Err(e) => return Err(e),
   };
@@ -161,10 +187,10 @@ pub(in crate::local) fn copy_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path
       return Ok(sm.len());
     }
   }
-  let created = (!opts.force).then(|| dev_ino_of(&dm));
+  let created = no_clobber.then(|| dev_ino_of(&dm));
   let res = (|| -> FsResult<u64> {
     let map = |e| err_for(dst.1.is_some(), e, dst.2, Op::Mut);
-    opts.force.then(|| w.set_len(0)).transpose().map_err(map)?;
+    (!no_clobber).then(|| w.set_len(0)).transpose().map_err(map)?;
     let n = io::copy(&mut r, &mut w).map_err(map)?;
     if opts.preserve_timestamps {
       let mut times = std::fs::FileTimes::new();
@@ -254,8 +280,8 @@ fn copy_symlink_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Pat
         Err(se) if se.code == FsErrorCode::InterceptDenied => return Err(se),
         Err(_) => None,
       };
-      if !opts.force {
-        return if opts.error_on_exist { Err(e) } else { Ok(0) };
+      if opts.is_no_clobber() {
+        return if opts.is_error_on_exist() { Err(e) } else { Ok(0) };
       }
       #[cfg(unix)]
       if let Some(ds) = dst_st

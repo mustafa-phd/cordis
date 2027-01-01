@@ -10,8 +10,7 @@ use crate::local::{
 };
 #[cfg(target_os = "linux")]
 use cordis_core::lock::{read, write};
-#[cfg(target_os = "linux")]
-use cordis_integrity::fs_confinement::open_dir_step;
+use cordis_integrity::fs_confinement::{open_dir_step, open_leaf_nofollow_in_dir, walk_dirs_nofollow_ref};
 #[cfg(target_os = "linux")]
 use notify::event::Flag;
 use notify::event::{CreateKind, DataChange, MetadataKind};
@@ -27,7 +26,7 @@ use std::{
   io::Read,
   sync::Condvar,
   thread::JoinHandle,
-  time::SystemTime,
+  time::{Instant, SystemTime},
 };
 #[cfg(target_os = "linux")]
 use std::{ops::ControlFlow, sync::RwLock};
@@ -110,6 +109,47 @@ fn resolve_confined_in_cap(root_cap: &CapDir, canon_root: &Path, path: &Path) ->
   Some((canon_target, meta))
 }
 
+fn open_confined_dir_in_cap(root_cap: &CapDir, canon_root: &Path, path: &Path) -> Option<(PathBuf, CapDir)> {
+  let rel = path.strip_prefix(canon_root).ok()?;
+  if rel.as_os_str().is_empty() {
+    return Some((canon_root.to_path_buf(), root_cap.try_clone().ok()?));
+  }
+  let Ok(url) = Url::parse("file:///") else { return None };
+  let resolved = resolve_rel_in_dir(root_cap, canon_root, canon_root, rel, false, &url, false).ok()?;
+  if resolved.rel.as_os_str().is_empty() {
+    if canon_root != path && path.starts_with(canon_root) {
+      return None;
+    }
+    return Some((canon_root.to_path_buf(), root_cap.try_clone().ok()?));
+  }
+  if !resolved.meta.as_ref().is_some_and(cap_std::fs::Metadata::is_dir) {
+    return None;
+  }
+  let canon_target = canon_root.join(&resolved.rel);
+  if canon_target != path && path.starts_with(&canon_target) {
+    return None;
+  }
+  let base = resolved.parent_dir.as_ref().unwrap_or(root_cap);
+  let leaf = resolved.rel.file_name()?;
+  let dir = open_dir_step(base, leaf, false).ok()?;
+  Some((canon_target, dir))
+}
+
+fn reopen_canon_dir_in_cap(root_cap: &CapDir, canon_root: &Path, canon_dir: &Path) -> Option<CapDir> {
+  let rel = canon_dir.strip_prefix(canon_root).ok()?;
+  if rel.as_os_str().is_empty() {
+    return root_cap.try_clone().ok();
+  }
+  let comps: Vec<&std::ffi::OsStr> = rel
+    .components()
+    .filter_map(|c| match c {
+      std::path::Component::Normal(s) => Some(s),
+      _ => None,
+    })
+    .collect();
+  walk_dirs_nofollow_ref(root_cap, &comps, None).ok()?
+}
+
 #[cfg(target_os = "linux")]
 fn resolve_confined_dir_path(canon_root: &Path, path: &Path) -> Option<PathBuf> {
   let root_cap = open_dir_nofollow(canon_root).ok()?;
@@ -120,22 +160,7 @@ fn resolve_confined_dir_path(canon_root: &Path, path: &Path) -> Option<PathBuf> 
 #[cfg(target_os = "linux")]
 fn open_confined_dir(canon_root: &Path, path: &Path) -> Option<(PathBuf, CapDir)> {
   let root_cap = open_dir_nofollow(canon_root).ok()?;
-  let rel = path.strip_prefix(canon_root).ok()?;
-  if rel.as_os_str().is_empty() {
-    return Some((canon_root.to_path_buf(), root_cap));
-  }
-  let Ok(url) = Url::parse("file:///") else { return None };
-  let resolved = resolve_rel_in_dir(&root_cap, canon_root, canon_root, rel, false, &url, false).ok()?;
-  if resolved.rel.as_os_str().is_empty() {
-    return Some((canon_root.to_path_buf(), root_cap));
-  }
-  if !resolved.meta.as_ref().is_some_and(cap_std::fs::Metadata::is_dir) {
-    return None;
-  }
-  let base = resolved.parent_dir.as_ref().unwrap_or(&root_cap);
-  let leaf = resolved.rel.file_name()?;
-  let dir = open_dir_step(base, leaf, false).ok()?;
-  Some((canon_root.join(&resolved.rel), dir))
+  open_confined_dir_in_cap(&root_cap, canon_root, path)
 }
 
 #[cfg(target_os = "linux")]
@@ -262,11 +287,7 @@ fn for_each_subdir<E>(dir: &Path, mode: NativeMode, confine_root: Option<&Path>,
     NativeMode::FollowConfined => {
       let Some(canon_root) = confine_root else { return Ok(()) };
       let Ok(root_cap) = open_dir_nofollow(canon_root) else { return Ok(()) };
-      let Some((canon_dir, meta)) = resolve_confined_in_cap(&root_cap, canon_root, dir) else { return Ok(()) };
-      if !meta.is_dir() {
-        return Ok(());
-      }
-      let Ok(dir_cap) = open_dir_nofollow(&canon_dir) else { return Ok(()) };
+      let Some((_canon_dir, dir_cap)) = open_confined_dir_in_cap(&root_cap, canon_root, dir) else { return Ok(()) };
       let Ok(rd) = dir_cap.entries() else { return Ok(()) };
       for entry in rd.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
@@ -493,14 +514,32 @@ impl ConfineRootSet {
     }
   }
 
-  fn active(&self) -> Option<PathBuf> {
-    self.0.last_key_value().map(|((_, p), _)| p.clone())
+  #[cfg(target_os = "linux")]
+  fn widest(&self) -> Option<&Path> {
+    self.0.first_key_value().map(|((_, p), _)| p.as_path())
+  }
+}
+
+struct WatchTrieNode {
+  path: PathBuf,
+  recursive: bool,
+  direct_confs: ConfineRootSet,
+  rec_confs: ConfineRootSet,
+}
+
+impl WatchTrieNode {
+  fn narrowest_conf(&self) -> Option<PathBuf> {
+    match (self.direct_confs.0.last_key_value(), self.rec_confs.0.last_key_value()) {
+      (Some((a, _)), Some((b, _))) => Some(if a >= b { a.1.clone() } else { b.1.clone() }),
+      (Some((a, _)), None) | (None, Some((a, _))) => Some(a.1.clone()),
+      (None, None) => None,
+    }
   }
 }
 
 struct WatchRefSet {
   watches: FastHashMap<PathBuf, OsWatchRef>,
-  trie: crate::local::path_trie::PathTrie<(PathBuf, bool, ConfineRootSet)>,
+  trie: crate::local::path_trie::PathTrie<WatchTrieNode>,
 }
 
 impl WatchRefSet {
@@ -521,7 +560,7 @@ impl WatchRefSet {
   }
 
   fn has_recursive_ancestor(&self, path: &Path) -> bool {
-    self.trie.any_strict_ancestor(path, |(_, rec, _)| *rec)
+    self.trie.any_strict_ancestor(path, |n| n.recursive)
   }
 
   #[cfg(target_os = "linux")]
@@ -531,17 +570,48 @@ impl WatchRefSet {
 
   #[cfg(target_os = "linux")]
   fn recursive_root_for(&self, path: &Path) -> Option<PathBuf> {
-    self.trie.find_deepest_ancestor(path, |(p, rec, _)| (*rec).then(|| p.clone()))
+    self.trie.find_deepest_ancestor(path, |n| n.recursive.then(|| n.path.clone()))
   }
 
   fn confine_root_for(&self, path: &Path) -> Option<PathBuf> {
-    self.trie.find_deepest_ancestor(path, |(_, _, confs)| confs.active())
+    self.trie.find_deepest_ancestor(path, WatchTrieNode::narrowest_conf)
+  }
+
+  #[cfg(target_os = "linux")]
+  fn wider_path<'a>(cur: Option<&'a Path>, cand: Option<&'a Path>) -> Option<&'a Path> {
+    match (cur, cand) {
+      (Some(a), Some(b)) => Some(if b.components().count() < a.components().count() { b } else { a }),
+      (Some(a), None) => Some(a),
+      (None, Some(b)) => Some(b),
+      (None, None) => None,
+    }
+  }
+
+  #[cfg(target_os = "linux")]
+  fn widest_confine_root_for(&self, path: &Path) -> Option<PathBuf> {
+    let mut best: Option<&Path> = None;
+    self.trie.visit_ancestors(path, |n, is_exact| {
+      best = Self::wider_path(best, n.rec_confs.widest());
+      if is_exact {
+        best = Self::wider_path(best, n.direct_confs.widest());
+      }
+    });
+    best.map(Path::to_path_buf)
+  }
+
+  #[cfg(target_os = "linux")]
+  fn widest_recursive_confine_root_for(&self, path: &Path) -> Option<PathBuf> {
+    let mut best: Option<&Path> = None;
+    self.trie.visit_ancestors(path, |n, _| {
+      best = Self::wider_path(best, n.rec_confs.widest());
+    });
+    best.map(Path::to_path_buf)
   }
 
   fn maximal_descendants(&self, root: &Path, out: &mut Vec<(PathBuf, bool)>) {
-    self.trie.visit_maximal_descendants(root, |(p, rec, _)| {
-      out.push((p.clone(), *rec));
-      *rec
+    self.trie.visit_maximal_descendants(root, |n| {
+      out.push((n.path.clone(), n.recursive));
+      n.recursive
     });
   }
 
@@ -554,22 +624,31 @@ impl WatchRefSet {
         rc.non_recursive += 1;
       }
       if (promote || confine_root.is_some())
-        && let Some((_, rec, confs)) = self.trie.get_mut(root)
+        && let Some(node) = self.trie.get_mut(root)
       {
         if promote {
-          *rec = true;
+          node.recursive = true;
         }
         if let Some(new_conf) = confine_root {
-          confs.add(new_conf);
+          if recursive {
+            node.rec_confs.add(new_conf);
+          } else {
+            node.direct_confs.add(new_conf);
+          }
         }
       }
     } else {
       self.watches.insert(root.to_path_buf(), OsWatchRef { non_recursive: usize::from(!recursive), recursive: usize::from(recursive) });
-      let mut confs = ConfineRootSet::default();
+      let mut direct_confs = ConfineRootSet::default();
+      let mut rec_confs = ConfineRootSet::default();
       if let Some(new_conf) = confine_root {
-        confs.add(new_conf);
+        if recursive {
+          rec_confs.add(new_conf);
+        } else {
+          direct_confs.add(new_conf);
+        }
       }
-      self.trie.insert(root, (root.to_path_buf(), recursive, confs));
+      self.trie.insert(root, WatchTrieNode { path: root.to_path_buf(), recursive, direct_confs, rec_confs });
     }
   }
 
@@ -585,17 +664,25 @@ impl WatchRefSet {
     match action {
       RemoveAction::None => {
         if let Some(conf) = confine_root
-          && let Some((_, _, confs)) = self.trie.get_mut(root)
+          && let Some(node) = self.trie.get_mut(root)
         {
-          confs.remove(conf);
+          if recursive {
+            node.rec_confs.remove(conf);
+          } else {
+            node.direct_confs.remove(conf);
+          }
         }
       }
       RemoveAction::Unwatch => self.remove_entry(root),
       RemoveAction::Downgrade => {
-        if let Some((_, rec, confs)) = self.trie.get_mut(root) {
-          *rec = false;
+        if let Some(node) = self.trie.get_mut(root) {
+          node.recursive = false;
           if let Some(conf) = confine_root {
-            confs.remove(conf);
+            if recursive {
+              node.rec_confs.remove(conf);
+            } else {
+              node.direct_confs.remove(conf);
+            }
           }
         }
       }
@@ -1008,7 +1095,7 @@ impl OsWatchTable {
         if !self.refs.is_covered_recursive(&dir) {
           continue;
         }
-        let confine_root = (self.mode == NativeMode::FollowConfined).then(|| self.refs.confine_root_for(&dir)).flatten();
+        let confine_root = (self.mode == NativeMode::FollowConfined).then(|| self.refs.widest_confine_root_for(&dir)).flatten();
         if !self.os_dirs.contains_key(&dir) {
           match self.register_watch_linux(&dir, confine_root.as_deref()) {
             Ok(_) => {}
@@ -1095,14 +1182,25 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
-  fn watch_tree_linux(&mut self, root: &Path, confine_root: Option<&Path>) -> notify::Result<()> {
+  fn effective_confine_for(&self, path: &Path, extra_confine: Option<(&Path, bool)>, is_root: bool) -> Option<PathBuf> {
+    if self.mode != NativeMode::FollowConfined {
+      return None;
+    }
+    let existing = self.refs.widest_confine_root_for(path);
+    let extra = extra_confine.and_then(|(conf, is_rec)| (is_root || is_rec).then_some(conf));
+    WatchRefSet::wider_path(existing.as_deref(), extra).map(Path::to_path_buf)
+  }
+
+  #[cfg(target_os = "linux")]
+  fn watch_tree_linux(&mut self, root: &Path, extra_confine: Option<(&Path, bool)>) -> notify::Result<()> {
     let map_open_err = |e: std::io::Error| {
       let err = if e.kind() == std::io::ErrorKind::NotFound { notify::Error::new(notify::ErrorKind::PathNotFound) } else { notify::Error::io(e) };
       if self.mode == NativeMode::FollowConfined { err } else { err.add_path(root.to_path_buf()) }
     };
+    let root_conf = self.effective_confine_for(root, extra_confine, true);
     match self.mode {
       NativeMode::FollowConfined => {
-        let Some(canon_root) = confine_root else {
+        let Some(canon_root) = root_conf.as_deref() else {
           return Err(errno_to_notify(Errno::ACCESS, None));
         };
         let _ = open_confined_dir(canon_root, root).ok_or_else(|| notify::Error::new(notify::ErrorKind::PathNotFound))?;
@@ -1116,45 +1214,55 @@ impl OsWatchTable {
     }
     let mut registered: Vec<(PathBuf, i32)> = Vec::new();
     if !self.os_dirs.contains_key(root) {
-      let wd = self.register_watch_linux(root, confine_root).map_err(|e| errno_to_notify(e, (self.mode != NativeMode::FollowConfined).then_some(root)))?;
+      let wd = self.register_watch_linux(root, root_conf.as_deref()).map_err(|e| errno_to_notify(e, (self.mode != NativeMode::FollowConfined).then_some(root)))?;
       registered.push((root.to_path_buf(), wd));
     }
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    let mut visited: FastHashSet<PathBuf> = FastHashSet::default();
+    visited.insert(root.to_path_buf());
     let mut drained_pending: Vec<PathBuf> = Vec::new();
-    let mut pending_batch: Vec<PathBuf> = Vec::new();
+    let mut pending_batch: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     while let Some(dir) = stack.pop() {
       if dir != root && !self.os_dirs.contains_key(&dir) {
         continue;
       }
+      let dir_conf = self.effective_confine_for(&dir, extra_confine, dir == root);
+      if self.mode == NativeMode::FollowConfined && dir_conf.is_none() {
+        continue;
+      }
       let mut discovered = Vec::new();
-      let _ = for_each_subdir::<std::convert::Infallible>(&dir, self.mode, confine_root, |child| {
+      let _ = for_each_subdir::<std::convert::Infallible>(&dir, self.mode, dir_conf.as_deref(), |child| {
         discovered.push(child);
         Ok(())
       });
       for child in discovered {
         let was_watched = self.os_dirs.contains_key(&child);
+        let child_conf = self.effective_confine_for(&child, extra_confine, false);
+        let child_widened = self.mode == NativeMode::FollowConfined && child_conf != self.refs.widest_confine_root_for(&child);
         if !was_watched {
-          pending_batch.push(child.clone());
+          pending_batch.push((child.clone(), child_conf));
         }
-        if !was_watched || !self.refs.is_recursive(&child) {
+        if (!was_watched || !self.refs.is_recursive(&child) || child_widened) && visited.insert(child.clone()) {
           stack.push(child);
         } else if !self.pending_watch.is_empty() {
           let start = drained_pending.len();
           self.pending_watch.drain_subtree(&child, &mut drained_pending);
           for p in &drained_pending[start..] {
             if !self.os_dirs.contains_key(p) {
-              pending_batch.push(p.clone());
+              pending_batch.push((p.clone(), self.effective_confine_for(p, extra_confine, false)));
             }
-            stack.push(p.clone());
+            if visited.insert(p.clone()) {
+              stack.push(p.clone());
+            }
           }
         }
       }
       let mut chunk_err = None;
-      for p in pending_batch.drain(..) {
+      for (p, p_conf) in pending_batch.drain(..) {
         if self.os_dirs.contains_key(&p) {
           continue;
         }
-        match self.register_watch_linux(&p, confine_root) {
+        match self.register_watch_linux(&p, p_conf.as_deref()) {
           Ok(wd) => registered.push((p, wd)),
           Err(Errno::NOSPC) => {
             chunk_err = Some(errno_to_notify(Errno::NOSPC, (self.mode != NativeMode::FollowConfined).then_some(p.as_path())));
@@ -1219,8 +1327,8 @@ impl OsWatchTable {
         std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() || (m.file_type().is_symlink() && std::fs::canonicalize(p).is_ok_and(|canon| canon.is_dir() && !p.starts_with(&canon))))
       }
       NativeMode::FollowConfined => {
-        let Some(canon_root) = self.refs.confine_root_for(p) else { return false };
-        open_confined_dir(&canon_root, p).is_some_and(|(canon, _)| canon == p || !p.starts_with(&canon))
+        let Some(canon_root) = self.refs.widest_confine_root_for(p) else { return false };
+        open_confined_dir(&canon_root, p).is_some()
       }
     }
   }
@@ -1272,9 +1380,10 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
-  fn ensure_linux_tree_watch(&mut self, root: &Path, covered: bool, confine_root: Option<&Path>) -> notify::Result<()> {
-    if !covered || !self.os_dirs.contains_key(root) || self.pending_watch.overlaps(root) {
-      self.watch_tree_linux(root, confine_root)?;
+  fn ensure_linux_tree_watch(&mut self, root: &Path, covered: bool, extra_confine: Option<(&Path, bool)>) -> notify::Result<()> {
+    let widened = self.mode == NativeMode::FollowConfined && self.effective_confine_for(root, extra_confine, true) != self.refs.widest_confine_root_for(root);
+    if !covered || widened || !self.os_dirs.contains_key(root) || self.pending_watch.overlaps(root) {
+      self.watch_tree_linux(root, extra_confine)?;
       self.pending_watch.remove_subtree(root);
     }
     Ok(())
@@ -1286,11 +1395,12 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
-  fn restore_linux_watch_if_stale(&mut self, root: &Path, want_rec: bool, confine_root: Option<&Path>) -> notify::Result<()> {
+  fn restore_linux_watch_if_stale(&mut self, root: &Path, want_rec: bool, extra_confine: Option<(&Path, bool)>) -> notify::Result<()> {
+    let root_conf = self.effective_confine_for(root, extra_confine, true);
     let mut probe_wd = None;
     if let Some(&old_wd) = self.os_dirs.get(root) {
       let _reg = lock(&self.wd_reg.reg_gate);
-      let wd = self.add_watch_linux(root, Some(old_wd), confine_root).map_err(|e| errno_to_notify(e, (self.mode != NativeMode::FollowConfined).then_some(root)))?;
+      let wd = self.add_watch_linux(root, Some(old_wd), root_conf.as_deref()).map_err(|e| errno_to_notify(e, (self.mode != NativeMode::FollowConfined).then_some(root)))?;
       let len = wd_map_insert(&mut write(&self.wd_reg.map), &mut self.next_wd_gen, wd, Arc::from(root));
       if wd == old_wd {
         self.wd_ref_counts.insert(wd, len);
@@ -1301,15 +1411,14 @@ impl OsWatchTable {
       probe_wd = Some(wd);
     }
     let res = if want_rec {
-      self.watch_tree_linux(root, confine_root).inspect(|()| self.pending_watch.remove_subtree(root))
+      self.watch_tree_linux(root, extra_confine).inspect(|()| self.pending_watch.remove_subtree(root))
     } else {
-      self.watch_single_linux(root, confine_root).and_then(|()| {
+      self.watch_single_linux(root, root_conf.as_deref()).and_then(|()| {
         let mut descendants = Vec::new();
         self.refs.maximal_descendants(root, &mut descendants);
         for (desc, desc_rec) in descendants {
-          let desc_conf = (self.mode == NativeMode::FollowConfined).then(|| self.refs.confine_root_for(&desc)).flatten();
-          let desc_res =
-            if desc_rec { self.watch_tree_linux(&desc, desc_conf.as_deref()).inspect(|()| self.pending_watch.remove_subtree(&desc)) } else { self.watch_single_linux(&desc, desc_conf.as_deref()) };
+          let desc_conf = (self.mode == NativeMode::FollowConfined).then(|| self.refs.widest_confine_root_for(&desc)).flatten();
+          let desc_res = if desc_rec { self.watch_tree_linux(&desc, None).inspect(|()| self.pending_watch.remove_subtree(&desc)) } else { self.watch_single_linux(&desc, desc_conf.as_deref()) };
           match desc_res {
             Ok(()) => {}
             Err(err) if Self::is_not_found_notify_err(&err) => {}
@@ -1336,7 +1445,7 @@ impl OsWatchTable {
       .os_dirs
       .range::<Path, _>((Bound::Included(root), Bound::Unbounded))
       .take_while(|(p, _)| p.starts_with(root))
-      .filter(|(p, _)| !self.refs.confine_root_for(p).is_some_and(|conf| resolve_confined_dir_path(&conf, p).is_some()))
+      .filter(|(p, _)| !self.refs.widest_confine_root_for(p).is_some_and(|conf| resolve_confined_dir_path(&conf, p).is_some()))
       .map(|(p, &wd)| (p.clone(), wd))
       .collect();
     if !stale.is_empty() {
@@ -1346,14 +1455,13 @@ impl OsWatchTable {
       let mut drained = Vec::new();
       self.pending_watch.drain_subtree(root, &mut drained);
       for p in drained {
-        if self.refs.is_covered_recursive(&p) && self.refs.confine_root_for(&p).is_some_and(|conf| resolve_confined_dir_path(&conf, &p).is_some()) {
+        if self.refs.is_covered_recursive(&p) && self.refs.widest_confine_root_for(&p).is_some_and(|conf| resolve_confined_dir_path(&conf, &p).is_some()) {
           self.pending_watch.push(p);
         }
       }
     }
     if self.refs.is_covered_recursive(root) {
-      let next_conf = self.refs.confine_root_for(root);
-      match self.watch_tree_linux(root, next_conf.as_deref()) {
+      match self.watch_tree_linux(root, None) {
         Ok(()) => {}
         Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => self.nospc_paths.push(root.to_path_buf()),
         Err(_) => {}
@@ -1365,17 +1473,17 @@ impl OsWatchTable {
     let covered = self.refs.has_recursive_ancestor(root);
     let effective_rec = recursive || covered;
     #[cfg(target_os = "linux")]
-    let prev_conf = (self.mode == NativeMode::FollowConfined).then(|| self.refs.confine_root_for(root)).flatten();
+    let prev_conf = (self.mode == NativeMode::FollowConfined).then(|| (self.refs.widest_confine_root_for(root), self.refs.widest_recursive_confine_root_for(root)));
     #[cfg(target_os = "linux")]
-    let effective_conf = (self.mode == NativeMode::FollowConfined).then_some(confine_root).flatten();
+    let extra_conf = (self.mode == NativeMode::FollowConfined).then_some(confine_root).flatten().map(|c| (c, recursive));
     if let Some((needs_upgrade, _want_rec)) = self.refs.get(root).map(|rc| (recursive && rc.recursive == 0, effective_rec || rc.recursive > 0)) {
       if needs_upgrade {
         #[cfg(target_os = "linux")]
         {
           if self.os_dirs.contains_key(root) {
-            self.restore_linux_watch_if_stale(root, true, effective_conf)?;
+            self.restore_linux_watch_if_stale(root, true, extra_conf)?;
           }
-          self.ensure_linux_tree_watch(root, covered, effective_conf)?;
+          self.ensure_linux_tree_watch(root, covered, extra_conf)?;
         }
         #[cfg(not(target_os = "linux"))]
         if !covered {
@@ -1383,11 +1491,11 @@ impl OsWatchTable {
         }
       } else {
         #[cfg(target_os = "linux")]
-        self.restore_linux_watch_if_stale(root, _want_rec, effective_conf)?;
+        self.restore_linux_watch_if_stale(root, _want_rec, extra_conf)?;
       }
       self.refs.record_add(root, recursive, confine_root);
       #[cfg(target_os = "linux")]
-      if self.mode == NativeMode::FollowConfined && self.refs.confine_root_for(root) != prev_conf {
+      if self.mode == NativeMode::FollowConfined && prev_conf != Some((self.refs.widest_confine_root_for(root), self.refs.widest_recursive_confine_root_for(root))) {
         self.reconcile_confined_watches_linux(root);
       }
       return Ok(());
@@ -1395,12 +1503,13 @@ impl OsWatchTable {
     #[cfg(target_os = "linux")]
     {
       if self.os_dirs.contains_key(root) {
-        self.restore_linux_watch_if_stale(root, effective_rec, effective_conf)?;
+        self.restore_linux_watch_if_stale(root, effective_rec, extra_conf)?;
       }
       if recursive {
-        self.ensure_linux_tree_watch(root, covered, effective_conf)?;
+        self.ensure_linux_tree_watch(root, covered, extra_conf)?;
       } else {
-        self.watch_single_linux(root, effective_conf)?;
+        let single_conf = self.effective_confine_for(root, extra_conf, true);
+        self.watch_single_linux(root, single_conf.as_deref())?;
       }
     }
     #[cfg(not(target_os = "linux"))]
@@ -1409,7 +1518,7 @@ impl OsWatchTable {
     }
     self.refs.record_add(root, recursive, confine_root);
     #[cfg(target_os = "linux")]
-    if self.mode == NativeMode::FollowConfined && self.refs.confine_root_for(root) != prev_conf {
+    if self.mode == NativeMode::FollowConfined && prev_conf != Some((self.refs.widest_confine_root_for(root), self.refs.widest_recursive_confine_root_for(root))) {
       self.reconcile_confined_watches_linux(root);
     }
     Ok(())
@@ -1417,7 +1526,7 @@ impl OsWatchTable {
 
   pub(super) fn remove(&mut self, root: &Path, recursive: bool, confine_root: Option<&Path>) -> notify::Result<()> {
     #[cfg(target_os = "linux")]
-    let prev_conf = (self.mode == NativeMode::FollowConfined).then(|| self.refs.confine_root_for(root)).flatten();
+    let prev_conf = (self.mode == NativeMode::FollowConfined).then(|| (self.refs.widest_confine_root_for(root), self.refs.widest_recursive_confine_root_for(root)));
     let (action, covered) = self.refs.decrement(root, recursive, confine_root);
     let res = match action {
       RemoveAction::None => Ok(()),
@@ -1448,7 +1557,7 @@ impl OsWatchTable {
         } else {
           #[cfg(target_os = "linux")]
           {
-            let confine_root = (self.mode == NativeMode::FollowConfined).then(|| self.refs.confine_root_for(root)).flatten();
+            let confine_root = (self.mode == NativeMode::FollowConfined).then(|| self.refs.widest_confine_root_for(root)).flatten();
             let res = self.watch_single_linux(root, confine_root.as_deref());
             if res.is_err() {
               self.refs.remove_entry(root);
@@ -1470,7 +1579,7 @@ impl OsWatchTable {
       }
     };
     #[cfg(target_os = "linux")]
-    if self.mode == NativeMode::FollowConfined && self.refs.confine_root_for(root) != prev_conf {
+    if self.mode == NativeMode::FollowConfined && prev_conf != Some((self.refs.widest_confine_root_for(root), self.refs.widest_recursive_confine_root_for(root))) {
       self.reconcile_confined_watches_linux(root);
     }
     res
@@ -1624,13 +1733,14 @@ struct ConfinedPollWatch {
 struct ConfinedPollState {
   stop: bool,
   interval_ms: u64,
+  next_tick: Instant,
   watches: FastHashMap<PathBuf, ConfinedPollWatch>,
 }
 
 pub const MAX_POLL_HASH_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_OPEN_SCAN_DIRS: usize = 64;
 
-fn hash_file_nofollow(path: &Path, hasher_state: &RandomState) -> Option<u64> {
-  let file = open_file_nofollow(path, SafeOpenOptions::read_only()).ok()?;
+fn hash_opened_file(file: std::fs::File, hasher_state: &RandomState) -> Option<u64> {
   let meta = file.metadata().ok()?;
   if !meta.is_file() || meta.len() > MAX_POLL_HASH_BYTES {
     return None;
@@ -1657,43 +1767,62 @@ fn hash_file_nofollow(path: &Path, hasher_state: &RandomState) -> Option<u64> {
 }
 
 enum ScanFrame {
-  Enter(PathBuf, PathBuf, usize),
+  Enter { logical_dir: PathBuf, canon_dir: PathBuf, depth: usize, dir_cap: Option<CapDir> },
   Exit(PathBuf),
 }
 
 fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_state: Option<&RandomState>) -> FastHashMap<PathBuf, ConfinedPathData> {
   let mut out = FastHashMap::default();
   let Ok(root_cap) = open_dir_nofollow(confine_root) else {
-    if let Ok(meta) = std::fs::symlink_metadata(confine_root)
-      && !meta.file_type().is_symlink()
+    if let Ok(file) = open_file_nofollow(confine_root, SafeOpenOptions::read_only())
+      && let Ok(meta) = file.metadata()
       && meta.is_file()
     {
-      let hash = hasher_state.and_then(|hs| hash_file_nofollow(confine_root, hs));
-      out.insert(confine_root.to_path_buf(), ConfinedPathData { mtime: meta.modified().ok(), len: meta.len(), hash });
+      let mtime = meta.modified().ok();
+      let len = meta.len();
+      let hash = hasher_state.and_then(|hs| hash_opened_file(file, hs));
+      out.insert(confine_root.to_path_buf(), ConfinedPathData { mtime, len, hash });
     }
     return out;
   };
-  let Some((canon_start, start_meta)) = resolve_confined_in_cap(&root_cap, confine_root, root) else {
-    return out;
-  };
-  if !start_meta.is_dir() {
-    if start_meta.is_file() {
-      let hash = hasher_state.and_then(|hs| hash_file_nofollow(&canon_start, hs));
-      out.insert(root.to_path_buf(), ConfinedPathData { mtime: start_meta.modified().ok().map(cap_std::time::SystemTime::into_std), len: start_meta.len(), hash });
+  let Ok(url) = Url::parse("file:///") else { return out };
+  let Ok(root_rel) = root.strip_prefix(confine_root) else { return out };
+  let (canon_start, start_cap) = if root_rel.as_os_str().is_empty() {
+    let Ok(cap) = root_cap.try_clone() else { return out };
+    (confine_root.to_path_buf(), cap)
+  } else {
+    let Ok(resolved) = resolve_rel_in_dir(&root_cap, confine_root, confine_root, root_rel, false, &url, false) else {
+      return out;
+    };
+    if resolved.rel.as_os_str().is_empty() {
+      let Ok(cap) = root_cap.try_clone() else { return out };
+      (confine_root.to_path_buf(), cap)
+    } else {
+      let Some(start_meta) = resolved.meta else { return out };
+      let base = resolved.parent_dir.as_ref().unwrap_or(&root_cap);
+      let Some(leaf) = resolved.rel.file_name() else { return out };
+      if !start_meta.is_dir() {
+        if start_meta.is_file() {
+          let hash = hasher_state.and_then(|hs| open_leaf_nofollow_in_dir(base, leaf, SafeOpenOptions::read_only()).ok().and_then(|f| hash_opened_file(f, hs)));
+          out.insert(root.to_path_buf(), ConfinedPathData { mtime: start_meta.modified().ok().map(cap_std::time::SystemTime::into_std), len: start_meta.len(), hash });
+        }
+        return out;
+      }
+      let Ok(cap) = open_dir_step(base, leaf, false) else { return out };
+      (confine_root.join(&resolved.rel), cap)
     }
-    return out;
-  }
+  };
   let max_depth = if recursive { usize::MAX } else { 1 };
   let mut active_ancestors = FastHashSet::default();
   let mut scanned_dirs = 0usize;
-  let mut stack = vec![ScanFrame::Enter(root.to_path_buf(), canon_start, 0)];
+  let mut stack = vec![ScanFrame::Enter { logical_dir: root.to_path_buf(), canon_dir: canon_start, depth: 0, dir_cap: Some(start_cap) }];
   while let Some(frame) = stack.pop() {
-    let (logical_dir, canon_dir, depth) = match frame {
+    let (logical_dir, canon_dir, depth, dir_cap) = match frame {
       ScanFrame::Exit(canon_dir) => {
         active_ancestors.remove(&canon_dir);
         continue;
       }
-      ScanFrame::Enter(logical_dir, canon_dir, depth) => {
+      ScanFrame::Enter { logical_dir, canon_dir, depth, dir_cap } => {
         if scanned_dirs >= MAX_KNOWN_DIRS {
           break;
         }
@@ -1702,49 +1831,87 @@ fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_
         }
         scanned_dirs += 1;
         stack.push(ScanFrame::Exit(canon_dir.clone()));
-        (logical_dir, canon_dir, depth)
+        (logical_dir, canon_dir, depth, dir_cap)
       }
     };
     out.insert(logical_dir.clone(), ConfinedPathData { mtime: None, len: 0, hash: None });
     if depth >= max_depth {
       continue;
     }
-    let Ok(dir_cap) = open_dir_nofollow(&canon_dir) else { continue };
+    let Some(dir_cap) = dir_cap.or_else(|| reopen_canon_dir_in_cap(&root_cap, confine_root, &canon_dir)) else {
+      continue;
+    };
     let Ok(rd) = dir_cap.entries() else { continue };
     for entry in rd.flatten() {
       let Ok(ft) = entry.file_type() else { continue };
-      let child_logical = logical_dir.join(entry.file_name());
+      let entry_name = entry.file_name();
+      let child_logical = logical_dir.join(&entry_name);
       if ft.is_symlink() {
-        let Some((canon_target, target_meta)) = resolve_confined_in_cap(&root_cap, confine_root, &child_logical) else {
+        let Ok(child_rel) = child_logical.strip_prefix(confine_root) else { continue };
+        let Ok(resolved) = resolve_rel_in_dir(&root_cap, confine_root, confine_root, child_rel, false, &url, false) else {
+          continue;
+        };
+        let canon_target = if resolved.rel.as_os_str().is_empty() { confine_root.to_path_buf() } else { confine_root.join(&resolved.rel) };
+        let Some(target_meta) = (match resolved.meta {
+          Some(m) => Some(m),
+          None if resolved.rel.as_os_str().is_empty() => root_cap.dir_metadata().ok(),
+          None => None,
+        }) else {
           continue;
         };
         if target_meta.is_dir() {
           if !active_ancestors.contains(&canon_target) && !child_logical.starts_with(&canon_target) {
             if depth + 1 < max_depth {
-              stack.push(ScanFrame::Enter(child_logical, canon_target, depth + 1));
+              let child_cap = if depth + 1 < MAX_OPEN_SCAN_DIRS {
+                if resolved.rel.as_os_str().is_empty() {
+                  root_cap.try_clone().ok()
+                } else {
+                  let base = resolved.parent_dir.as_ref().unwrap_or(&root_cap);
+                  resolved.rel.file_name().and_then(|leaf| open_dir_step(base, leaf, false).ok())
+                }
+              } else {
+                None
+              };
+              stack.push(ScanFrame::Enter { logical_dir: child_logical, canon_dir: canon_target, depth: depth + 1, dir_cap: child_cap });
             } else {
               out.insert(child_logical, ConfinedPathData { mtime: None, len: 0, hash: None });
             }
           }
         } else if target_meta.is_file() {
-          let hash = hasher_state.and_then(|hs| hash_file_nofollow(&canon_target, hs));
+          let base = resolved.parent_dir.as_ref().unwrap_or(&root_cap);
+          let hash =
+            hasher_state.and_then(|hs| resolved.rel.file_name().and_then(|leaf| open_leaf_nofollow_in_dir(base, leaf, SafeOpenOptions::read_only()).ok()).and_then(|f| hash_opened_file(f, hs)));
           out.insert(child_logical, ConfinedPathData { mtime: target_meta.modified().ok().map(cap_std::time::SystemTime::into_std), len: target_meta.len(), hash });
         }
       } else if ft.is_dir() {
-        let child_canon = canon_dir.join(entry.file_name());
+        let child_canon = canon_dir.join(&entry_name);
         if !active_ancestors.contains(&child_canon) {
           if depth + 1 < max_depth {
-            stack.push(ScanFrame::Enter(child_logical, child_canon, depth + 1));
+            let child_cap = if depth + 1 < MAX_OPEN_SCAN_DIRS {
+              let Ok(cap) = open_dir_step(&dir_cap, &entry_name, false) else { continue };
+              Some(cap)
+            } else {
+              None
+            };
+            stack.push(ScanFrame::Enter { logical_dir: child_logical, canon_dir: child_canon, depth: depth + 1, dir_cap: child_cap });
           } else {
             out.insert(child_logical, ConfinedPathData { mtime: None, len: 0, hash: None });
           }
         }
-      } else if ft.is_file()
-        && let Ok(meta) = entry.metadata()
-      {
-        let child_canon = canon_dir.join(entry.file_name());
-        let hash = hasher_state.and_then(|hs| hash_file_nofollow(&child_canon, hs));
-        out.insert(child_logical, ConfinedPathData { mtime: meta.modified().ok().map(cap_std::time::SystemTime::into_std), len: meta.len(), hash });
+      } else if ft.is_file() {
+        if let Some(hs) = hasher_state {
+          if let Ok(file) = open_leaf_nofollow_in_dir(&dir_cap, &entry_name, SafeOpenOptions::read_only())
+            && let Ok(meta) = file.metadata()
+            && meta.is_file()
+          {
+            let mtime = meta.modified().ok();
+            let len = meta.len();
+            let hash = hash_opened_file(file, hs);
+            out.insert(child_logical, ConfinedPathData { mtime, len, hash });
+          }
+        } else if let Ok(meta) = entry.metadata() {
+          out.insert(child_logical, ConfinedPathData { mtime: meta.modified().ok().map(cap_std::time::SystemTime::into_std), len: meta.len(), hash: None });
+        }
       }
     }
   }
@@ -1802,7 +1969,8 @@ impl ConfinedPollSlot {
     if let Some(ref shared) = self.shared {
       return Ok(shared);
     }
-    let shared = Arc::new((Mutex::new(ConfinedPollState { stop: false, interval_ms, watches: FastHashMap::default() }), Condvar::new()));
+    let next_tick = Instant::now() + Duration::from_millis(interval_ms);
+    let shared = Arc::new((Mutex::new(ConfinedPollState { stop: false, interval_ms, next_tick, watches: FastHashMap::default() }), Condvar::new()));
     let worker_shared = Arc::clone(&shared);
     let (tx, ov_flag, ov_state, shutdown) = (sink.tx.clone(), Arc::clone(&sink.overflow_flag), Arc::clone(&sink.overflow_state), Arc::clone(&sink.shutdown));
     let source = EventSource::Poll { compare_contents: self.compare_contents, follow_symlinks: true, confined: true };
@@ -1814,13 +1982,17 @@ impl ConfinedPollSlot {
         loop {
           let targets: Vec<(PathBuf, bool, PathBuf)> = {
             let mut guard = lock(mu);
-            if guard.stop || shutdown.load(Ordering::Acquire) {
-              break;
-            }
-            let dur = Duration::from_millis(guard.interval_ms);
-            guard = cvar.wait_timeout(guard, dur).unwrap_or_else(|e| e.into_inner()).0;
-            if guard.stop || shutdown.load(Ordering::Acquire) {
-              break;
+            loop {
+              if guard.stop || shutdown.load(Ordering::Acquire) {
+                return;
+              }
+              let now = Instant::now();
+              if now >= guard.next_tick {
+                guard.next_tick = now + Duration::from_millis(guard.interval_ms);
+                break;
+              }
+              let dur = guard.next_tick.saturating_duration_since(now);
+              guard = cvar.wait_timeout(guard, dur).unwrap_or_else(|e| e.into_inner()).0;
             }
             guard.watches.iter().map(|(r, w)| (r.clone(), w.recursive, w.confine_root.clone())).collect()
           };
@@ -1889,8 +2061,10 @@ impl ConfinedPollSlot {
       let entries = scan_confined_tree(root, effective_rec, &conf, self.hasher_state.as_ref());
       ConfinedPollWatch { recursive: effective_rec, confine_root: conf, entries }
     });
-    {
+    let wake = {
       let mut st = lock(&shared.0);
+      let was_empty = st.watches.is_empty();
+      let prev_interval = st.interval_ms;
       st.interval_ms = new_min_ms;
       if let Some(watch) = snapshot {
         st.watches.insert(root.to_path_buf(), watch);
@@ -1898,8 +2072,25 @@ impl ConfinedPollSlot {
           st.watches.remove(&desc);
         }
       }
+      let now = Instant::now();
+      if was_empty {
+        st.next_tick = now + Duration::from_millis(new_min_ms);
+        true
+      } else if new_min_ms < prev_interval {
+        let earlier = now + Duration::from_millis(new_min_ms);
+        if earlier < st.next_tick {
+          st.next_tick = earlier;
+          true
+        } else {
+          false
+        }
+      } else {
+        false
+      }
+    };
+    if wake {
+      shared.1.notify_one();
     }
-    shared.1.notify_one();
     Ok(())
   }
 
@@ -1944,17 +2135,14 @@ impl ConfinedPollSlot {
       })
       .collect();
     if let Some(ref shared) = self.shared {
-      {
-        let mut st = lock(&shared.0);
-        st.interval_ms = new_min_ms;
-        if !covered && matches!(action, RemoveAction::Unwatch | RemoveAction::Downgrade) {
-          st.watches.remove(root);
-        }
-        for (p, watch) in seeded {
-          st.watches.insert(p, watch);
-        }
+      let mut st = lock(&shared.0);
+      st.interval_ms = new_min_ms;
+      if !covered && matches!(action, RemoveAction::Unwatch | RemoveAction::Downgrade) {
+        st.watches.remove(root);
       }
-      shared.1.notify_one();
+      for (p, watch) in seeded {
+        st.watches.insert(p, watch);
+      }
     }
   }
 }

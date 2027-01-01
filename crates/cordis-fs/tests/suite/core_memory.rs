@@ -354,11 +354,15 @@ async fn policy_enforces_and_redacts_on_memory_fs() {
 #[test]
 fn copy_options_defaults_and_serde() {
   let def = CopyOptions::default();
-  assert_eq!(def, CopyOptions { recursive: false, force: true, error_on_exist: false, dereference: false, preserve_timestamps: false, exclude: Vec::new(), filter: None });
+  assert_eq!(
+    def,
+    CopyOptions { recursive: false, force: true, error_on_exist: false, exclusive: false, atomic: false, dereference: false, preserve_timestamps: false, exclude: Vec::new(), filter: None }
+  );
   for (json, exp) in [
     ("{}", def.clone()),
     (r#"{"recursive":true}"#, CopyOptions { recursive: true, ..def.clone() }),
     (r#"{"force":false,"error_on_exist":true}"#, CopyOptions { force: false, error_on_exist: true, ..def.clone() }),
+    (r#"{"exclusive":true,"atomic":true}"#, CopyOptions { exclusive: true, atomic: true, ..def.clone() }),
     (r#"{"dereference":true,"preserve_timestamps":true}"#, CopyOptions { dereference: true, preserve_timestamps: true, ..def.clone() }),
     (r#"{"recursive":true,"exclude":["*.log","node_modules/"]}"#, CopyOptions { recursive: true, exclude: vec!["*.log".into(), "node_modules/".into()], ..def.clone() }),
   ] {
@@ -3915,4 +3919,86 @@ async fn walk_gitignore_trailing_globstar_descendants_and_negation() {
   assert!(direct.is_match("dist") && direct.is_match("sub/dist") && direct.is_match("sub/dist/a.txt"));
   let multi_any = GlobMatcher::new(["**/build/**/**"]);
   assert!(multi_any.is_match("build") && multi_any.is_match("sub/build") && multi_any.is_match("sub/build/a.txt"));
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn level1_parity_access_dir_ref_and_copy_memory() {
+  use cordis_fs::{AccessMode, EntryRef};
+
+  let fs = Fs::new();
+  fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap().detach();
+  fs.mkdir_all("memory:///p/sub/").await.unwrap();
+  fs.write_file("memory:///p/hello.txt", "hello").await.unwrap();
+  fs.write_file("memory:///p/sub/nested.txt", "nested").await.unwrap();
+  fs.symlink("hello.txt", "memory:///p/link.txt").await.unwrap();
+  fs.symlink("missing.txt", "memory:///p/dangling.txt").await.unwrap();
+
+  // 1. access(Write)
+  fs.access("memory:///p/hello.txt", AccessMode::Write).await.unwrap();
+  fs.access("memory:///p/sub/", AccessMode::Write).await.unwrap();
+  fs.access("memory:///p/link.txt", AccessMode::Write).await.unwrap();
+  assert_err!(fs.access("memory:///p/hello.txt/", AccessMode::Write).await, NotADirectory);
+  assert_err!(fs.access("memory:///p/missing.txt", AccessMode::Write).await, NotFound);
+  assert_err!(fs.access("memory:///p/dangling.txt", AccessMode::Write).await, NotFound);
+
+  fs.set_permissions("memory:///p/hello.txt", 0o444).await.unwrap();
+  assert_err!(fs.access("memory:///p/hello.txt", AccessMode::Write).await, PermissionDenied);
+  assert_err!(fs.access("memory:///p/link.txt", AccessMode::Write).await, PermissionDenied);
+  fs.set_permissions("memory:///p/hello.txt", 0o644).await.unwrap();
+
+  let ro_fs = fs.with_intercept(FsIntercept::allow("memory:///p/", FsPermissionSet::READ)).unwrap();
+  assert_err!(ro_fs.access("memory:///p/hello.txt", AccessMode::Write).await, InterceptDenied);
+
+  // 2. DirRef, EntryRef, DirEntryRef
+  let root = fs.dir("memory:///p").unwrap();
+  assert_eq!(root.url().as_str(), "memory:///p/");
+  assert_eq!(root.name(), "p");
+  assert_eq!(root.file("hello.txt").unwrap().text().await.unwrap(), "hello");
+  let sub = root.dir("sub").unwrap();
+  assert_eq!(sub.url().as_str(), "memory:///p/sub/");
+  assert_eq!(sub.file("nested.txt").unwrap().text().await.unwrap(), "nested");
+  assert_err!(fs.dir("data:text/plain,hi"), InvalidPath);
+
+  let entries = root.list().await.unwrap();
+  let hello_ent = entries.iter().find(|e| e.name() == "hello.txt").unwrap();
+  assert_eq!(hello_ent.entry_type(), EntryType::File);
+  assert!(matches!(hello_ent.entry_ref(), Some(EntryRef::File(_))));
+  assert_eq!(hello_ent.file().unwrap().text().await.unwrap(), "hello");
+  let sub_ent = entries.iter().find(|e| e.name() == "sub").unwrap();
+  assert_eq!(sub_ent.entry_type(), EntryType::Directory);
+  assert!(matches!(sub_ent.entry_ref(), Some(EntryRef::Dir(_))));
+  assert_eq!(sub_ent.dir().unwrap().file("nested.txt").unwrap().text().await.unwrap(), "nested");
+  let sym_ent = entries.iter().find(|e| e.name() == "link.txt").unwrap();
+  assert_eq!(sym_ent.entry_type(), EntryType::Symlink);
+  assert!(sym_ent.entry_ref().is_none());
+
+  let streamed: Vec<_> = root.list_stream().await.unwrap().map(Result::unwrap).collect().await;
+  assert_eq!(streamed.len(), entries.len());
+
+  // 3. CopyOptions { exclusive, atomic }
+  fs.write_file("memory:///p/dst.txt", "orig").await.unwrap();
+  assert_err!(fs.copy_with("memory:///p/hello.txt", "memory:///p/dst.txt", CopyOptions { exclusive: true, ..Default::default() }).await, AlreadyExists);
+  assert_eq!(fs.read_text("memory:///p/dst.txt").await.unwrap(), "orig");
+
+  let n = fs.copy_with("memory:///p/hello.txt", "memory:///p/atomic_new.txt", CopyOptions { atomic: true, exclusive: true, ..Default::default() }).await.unwrap();
+  assert_eq!(n, 5);
+  assert_eq!(fs.read_text("memory:///p/atomic_new.txt").await.unwrap(), "hello");
+  assert_err!(fs.copy_with("memory:///p/hello.txt", "memory:///p/atomic_new.txt", CopyOptions { atomic: true, exclusive: true, ..Default::default() }).await, AlreadyExists);
+
+  // Atomic overwrite replaces destination cleanly.
+  fs.write_file("memory:///p/hello.txt", "updated").await.unwrap();
+  let n2 = fs.copy_with("memory:///p/hello.txt", "memory:///p/atomic_new.txt", CopyOptions { atomic: true, ..Default::default() }).await.unwrap();
+  assert_eq!(n2, 7);
+  assert_eq!(fs.read_text("memory:///p/atomic_new.txt").await.unwrap(), "updated");
+
+  // Atomic rejects directories and non-dereferenced symlinks before mutation.
+  assert_err!(fs.copy_with("memory:///p/sub/", "memory:///p/sub_copy/", CopyOptions { atomic: true, recursive: true, ..Default::default() }).await, NotSupported);
+  assert_err!(fs.stat("memory:///p/sub_copy/").await, NotFound);
+  assert_err!(fs.copy_with("memory:///p/link.txt", "memory:///p/sym_atomic.txt", CopyOptions { atomic: true, ..Default::default() }).await, NotSupported);
+  assert_err!(fs.stat("memory:///p/sym_atomic.txt").await, NotFound);
+
+  // Dereferenced atomic copy on symlink to regular file succeeds.
+  fs.copy_with("memory:///p/link.txt", "memory:///p/sym_deref.txt", CopyOptions { atomic: true, dereference: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.read_text("memory:///p/sym_deref.txt").await.unwrap(), "updated");
 }

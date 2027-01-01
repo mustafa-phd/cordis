@@ -5581,3 +5581,61 @@ async fn confined_symlink_validation_fails_closed_on_eacces_and_preserves_dangli
   let err = res.expect_err("EACCES on intermediate dir must fail closed during symlink validation");
   assert_eq!(err.code, FsErrorCode::PermissionDenied);
 }
+
+#[tokio::test]
+async fn level1_parity_access_dir_ref_and_copy_local() {
+  use cordis_fs::AccessMode;
+
+  let dir = TestDir::new("local-level1-parity");
+  let outside = TestDir::new("local-level1-outside");
+  dir.mkdir("root/sub");
+  dir.write("root/src.txt", "local-hello");
+  dir.write("root/sub/nested.txt", "local-nested");
+  outside.write("secret.txt", "secret");
+  #[cfg(unix)]
+  {
+    dir.symlink(outside.join("secret.txt"), "root/escape.txt");
+    dir.symlink("src.txt", "root/link.txt");
+  }
+
+  let fs = confined_local_fs(&dir.url("root/"), FsPermissionSet::ALL);
+
+  // 1. access(Write): confined symlink escape is denied; trailing slash on file fails with NotADirectory.
+  fs.access(dir.url("root/src.txt"), AccessMode::Write).await.unwrap();
+  fs.access(dir.url("root/sub/"), AccessMode::Write).await.unwrap();
+  assert_err!(fs.access(dir.url("root/src.txt/"), AccessMode::Write).await, NotADirectory);
+  assert_err!(fs.access(dir.url("root/missing.txt"), AccessMode::Write).await, NotFound);
+  #[cfg(unix)]
+  {
+    assert_err!(fs.access(dir.url("root/escape.txt"), AccessMode::Write).await, InterceptDenied);
+    fs.access(dir.url("root/link.txt"), AccessMode::Write).await.unwrap();
+    use std::os::unix::fs::MetadataExt as _;
+    if std::fs::metadata(dir.join("root/src.txt")).unwrap().uid() != 0 {
+      fs.set_permissions(dir.url("root/src.txt"), 0o444).await.unwrap();
+      assert_err!(fs.access(dir.url("root/src.txt"), AccessMode::Write).await, PermissionDenied);
+      fs.set_permissions(dir.url("root/src.txt"), 0o644).await.unwrap();
+    }
+  }
+
+  // 2. DirRef on local filesystem
+  let root_ref = fs.dir(dir.url("root")).unwrap();
+  assert_eq!(root_ref.url().as_str(), dir.url("root/").as_str());
+  assert_eq!(root_ref.dir("sub").unwrap().file("nested.txt").unwrap().text().await.unwrap(), "local-nested");
+  let listed = root_ref.list().await.unwrap();
+  assert!(listed.iter().any(|e| e.name() == "src.txt" && e.file().is_some()));
+  assert!(listed.iter().any(|e| e.name() == "sub" && e.dir().is_some()));
+
+  // 3. CopyOptions { exclusive, atomic } on LocalFs
+  dir.write("root/existing.txt", "keep-me");
+  assert_err!(fs.copy_with(dir.url("root/src.txt"), dir.url("root/existing.txt"), CopyOptions { exclusive: true, ..Default::default() }).await, AlreadyExists);
+  assert_eq!(fs.read_text(dir.url("root/existing.txt")).await.unwrap(), "keep-me");
+
+  let n = fs.copy_with(dir.url("root/src.txt"), dir.url("root/atomic.txt"), CopyOptions { atomic: true, exclusive: true, ..Default::default() }).await.unwrap();
+  assert_eq!(n, 11);
+  assert_eq!(fs.read_text(dir.url("root/atomic.txt")).await.unwrap(), "local-hello");
+  assert_err!(fs.copy_with(dir.url("root/src.txt"), dir.url("root/atomic.txt"), CopyOptions { atomic: true, exclusive: true, ..Default::default() }).await, AlreadyExists);
+
+  // Atomic rejects directory before mutation.
+  assert_err!(fs.copy_with(dir.url("root/sub/"), dir.url("root/sub_atomic/"), CopyOptions { atomic: true, recursive: true, ..Default::default() }).await, NotSupported);
+  assert_err!(fs.stat(dir.url("root/sub_atomic/")).await, NotFound);
+}

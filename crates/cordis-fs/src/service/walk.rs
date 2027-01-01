@@ -15,6 +15,93 @@ pub(crate) fn parse_gitdir_file(content: &str) -> Option<&str> {
   (!rest.is_empty()).then_some(rest)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn read_bounded_small_text(path: &std::path::Path) -> Option<String> {
+  use std::io::Read as _;
+  let file = std::fs::File::open(path).ok()?;
+  let mut buf = Vec::new();
+  file.take((MAX_GITIGNORE_BYTES + 1) as u64).read_to_end(&mut buf).ok()?;
+  (buf.len() <= MAX_GITIGNORE_BYTES).then(|| String::from_utf8(buf).ok()).flatten()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_core_excludes_file(content: &str) -> Option<String> {
+  let mut in_core = false;
+  let mut found = None;
+  for raw_line in content.lines() {
+    let line = raw_line.trim_start();
+    if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+      continue;
+    }
+    if let Some(rest) = line.strip_prefix('[') {
+      in_core = rest.find(']').is_some_and(|end| rest[..end].trim().eq_ignore_ascii_case("core"));
+      continue;
+    }
+    if !in_core {
+      continue;
+    }
+    let Some((key, raw_val)) = line.split_once('=') else { continue };
+    if !key.trim().eq_ignore_ascii_case("excludesfile") {
+      continue;
+    }
+    let mut unquoted = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in raw_val.trim().chars() {
+      if escaped {
+        unquoted.push(ch);
+        escaped = false;
+        continue;
+      }
+      match ch {
+        '\\' if in_quotes => escaped = true,
+        '"' => in_quotes = !in_quotes,
+        '#' | ';' if !in_quotes => break,
+        _ => unquoted.push(ch),
+      }
+    }
+    found = Some(if raw_val.trim_start().starts_with('"') { unquoted } else { unquoted.trim_end().to_owned() });
+  }
+  found
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_global_gitignore_path() -> Option<std::path::PathBuf> {
+  let env_non_empty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+  let home = env_non_empty("HOME").or_else(|| if cfg!(windows) { env_non_empty("USERPROFILE") } else { None });
+  let xdg_config = env_non_empty("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
+  let mut configured: Option<String> = None;
+  if let Some(global_cfg) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+    if !global_cfg.is_empty()
+      && let Some(text) = read_bounded_small_text(std::path::Path::new(&global_cfg))
+      && let Some(val) = parse_core_excludes_file(&text)
+    {
+      configured = Some(val);
+    }
+  } else {
+    for cfg_path in xdg_config.as_ref().map(|d| d.join("git/config")).into_iter().chain(home.as_ref().map(|h| h.join(".gitconfig"))) {
+      if let Some(text) = read_bounded_small_text(&cfg_path)
+        && let Some(val) = parse_core_excludes_file(&text)
+      {
+        configured = Some(val);
+      }
+    }
+  }
+  match configured {
+    Some(val) if val.is_empty() => None,
+    Some(val) => {
+      if val == "~" {
+        home
+      } else if let Some(rest) = val.strip_prefix("~/").or_else(|| if cfg!(windows) { val.strip_prefix("~\\") } else { None }) {
+        home.map(|h| h.join(rest))
+      } else {
+        Some(std::path::PathBuf::from(val))
+      }
+    }
+    None => xdg_config.map(|d| d.join("git/ignore")),
+  }
+}
+
 pub(crate) struct AncestorIgnoreLayer {
   pub(crate) prefix: String,
   pub(crate) content: String,
@@ -512,6 +599,16 @@ impl WalkBackend for FsWalkBackend {
       }
     }
     let mut out = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    if opts.git_global
+      && root_url.scheme() == "file"
+      && let Some(global_path) = resolve_global_gitignore_path()
+      && let Ok(global_url) = Url::from_file_path(&global_path)
+      && policy.is_none_or(|p| p.permits(&global_url, FsPermissionSet::READ))
+      && let Some(content) = self.read_bounded_file(&global_url).await
+    {
+      out.push(AncestorIgnoreLayer { prefix: String::new(), content });
+    }
     if let Some(layer) = git_exclude {
       out.push(layer);
     }
