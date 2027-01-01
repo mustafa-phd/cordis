@@ -5639,3 +5639,61 @@ async fn level1_parity_access_dir_ref_and_copy_local() {
   assert_err!(fs.copy_with(dir.url("root/sub/"), dir.url("root/sub_atomic/"), CopyOptions { atomic: true, recursive: true, ..Default::default() }).await, NotSupported);
   assert_err!(fs.stat(dir.url("root/sub_atomic/")).await, NotFound);
 }
+
+#[cfg(all(feature = "local", unix))]
+#[tokio::test]
+async fn access_confined_rejects_symlink_escapes_and_pins_targets() {
+  use cordis_fs::AccessMode;
+  use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+  let dir = TestDir::new("access-confined-symlink-security");
+  dir.write("outside/secret.txt", "host-secret");
+  dir.write("outside/ro.txt", "host-ro");
+  std::fs::set_permissions(dir.join("outside/ro.txt"), std::fs::Permissions::from_mode(0o444)).unwrap();
+
+  dir.write("root/inside.txt", "inside");
+  dir.write("root/sub/nested.txt", "nested");
+  dir.symlink(dir.join("outside/secret.txt"), "root/escape_abs.txt");
+  dir.symlink("../outside/secret.txt", "root/escape_rel.txt");
+  dir.symlink(dir.join("outside"), "root/escape_dir");
+  dir.symlink("../../outside/secret.txt", "root/sub/escape_up.txt");
+  dir.symlink("../inside.txt", "root/sub/in_link.txt");
+  dir.symlink("..", "root/sub/to_root");
+  dir.symlink("does_not_exist.txt", "root/dangling.txt");
+
+  let policy_fs = confined_local_fs(&dir.url("root/"), FsPermissionSet::ALL);
+  let direct_fs = Fs::new();
+  direct_fs.mount("file:", Arc::new(LocalFs::confined(dir.join("root")))).unwrap().detach();
+
+  for client in [&policy_fs, &direct_fs] {
+    // Escaping symlinks (leaf, relative, intermediate dir, read-only outside target) must be denied.
+    assert_err!(client.access(dir.url("root/escape_abs.txt"), AccessMode::Write).await, InterceptDenied);
+    assert_err!(client.access(dir.url("root/escape_rel.txt"), AccessMode::Write).await, InterceptDenied);
+    assert_err!(client.access(dir.url("root/escape_dir/secret.txt"), AccessMode::Write).await, InterceptDenied);
+    assert_err!(client.access(dir.url("root/escape_dir/ro.txt"), AccessMode::Write).await, InterceptDenied);
+    assert_err!(client.access(dir.url("root/sub/escape_up.txt"), AccessMode::Write).await, InterceptDenied);
+
+    // Dangling in-root symlink and trailing slash on file symlink return NotFound / NotADirectory.
+    assert_err!(client.access(dir.url("root/dangling.txt"), AccessMode::Write).await, NotFound);
+    assert_err!(client.access(dir.url("root/sub/in_link.txt/"), AccessMode::Write).await, NotADirectory);
+
+    // In-confinement targets (root dir, regular files, subdirs, in-root symlinks) succeed.
+    client.access(dir.url("root/"), AccessMode::Write).await.unwrap();
+    client.access(dir.url("root/inside.txt"), AccessMode::Write).await.unwrap();
+    client.access(dir.url("root/sub/nested.txt"), AccessMode::Write).await.unwrap();
+    client.access(dir.url("root/sub/in_link.txt"), AccessMode::Write).await.unwrap();
+    client.access(dir.url("root/sub/to_root/"), AccessMode::Write).await.unwrap();
+
+    if std::fs::metadata(dir.join("root/inside.txt")).unwrap().uid() != 0 {
+      client.set_permissions(dir.url("root/inside.txt"), 0o444).await.unwrap();
+      assert_err!(client.access(dir.url("root/sub/in_link.txt"), AccessMode::Write).await, PermissionDenied);
+      client.set_permissions(dir.url("root/inside.txt"), 0o644).await.unwrap();
+    }
+  }
+
+  // Single-file confinement root works for the pinned file and rejects trailing slash.
+  let file_conf = Fs::new();
+  file_conf.mount("file:", Arc::new(LocalFs::confined(dir.join("root/inside.txt")))).unwrap().detach();
+  file_conf.access(dir.url("root/inside.txt"), AccessMode::Write).await.unwrap();
+  assert_err!(file_conf.access(dir.url("root/inside.txt/"), AccessMode::Write).await, NotADirectory);
+}

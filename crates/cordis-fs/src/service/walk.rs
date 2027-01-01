@@ -17,11 +17,26 @@ pub(crate) fn parse_gitdir_file(content: &str) -> Option<&str> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn read_bounded_small_text(path: &std::path::Path) -> Option<String> {
-  use std::io::Read as _;
-  let file = std::fs::File::open(path).ok()?;
-  let mut buf = Vec::new();
-  file.take((MAX_GITIGNORE_BYTES + 1) as u64).read_to_end(&mut buf).ok()?;
-  (buf.len() <= MAX_GITIGNORE_BYTES).then(|| String::from_utf8(buf).ok()).flatten()
+  #[cfg(feature = "local")]
+  {
+    crate::local::confine::read_bounded_string(path, MAX_GITIGNORE_BYTES).ok()
+  }
+  #[cfg(not(feature = "local"))]
+  {
+    use std::io::Read as _;
+    let sym_meta = std::fs::symlink_metadata(path).ok()?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() || sym_meta.len() > MAX_GITIGNORE_BYTES as u64 {
+      return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_GITIGNORE_BYTES as u64 {
+      return None;
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(MAX_GITIGNORE_BYTES));
+    file.take((MAX_GITIGNORE_BYTES + 1) as u64).read_to_end(&mut buf).ok()?;
+    (buf.len() <= MAX_GITIGNORE_BYTES).then(|| String::from_utf8(buf).ok()).flatten()
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -66,21 +81,28 @@ fn parse_core_excludes_file(content: &str) -> Option<String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn resolve_global_gitignore_path() -> Option<std::path::PathBuf> {
+pub(crate) fn resolve_global_gitignore_path(policy: Option<&FsPolicy>) -> Option<std::path::PathBuf> {
+  let permits = |p: &std::path::Path| policy.is_none_or(|pol| Url::from_file_path(p).is_ok_and(|u| pol.permits(&u, FsPermissionSet::READ)));
   let env_non_empty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
   let home = env_non_empty("HOME").or_else(|| if cfg!(windows) { env_non_empty("USERPROFILE") } else { None });
   let xdg_config = env_non_empty("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
   let mut configured: Option<String> = None;
   if let Some(global_cfg) = std::env::var_os("GIT_CONFIG_GLOBAL") {
-    if !global_cfg.is_empty()
-      && let Some(text) = read_bounded_small_text(std::path::Path::new(&global_cfg))
-      && let Some(val) = parse_core_excludes_file(&text)
-    {
-      configured = Some(val);
+    if !global_cfg.is_empty() {
+      let cfg_path = std::path::Path::new(&global_cfg);
+      if !permits(cfg_path) {
+        return None;
+      }
+      if let Some(text) = read_bounded_small_text(cfg_path)
+        && let Some(val) = parse_core_excludes_file(&text)
+      {
+        configured = Some(val);
+      }
     }
   } else {
     for cfg_path in xdg_config.as_ref().map(|d| d.join("git/config")).into_iter().chain(home.as_ref().map(|h| h.join(".gitconfig"))) {
-      if let Some(text) = read_bounded_small_text(&cfg_path)
+      if permits(&cfg_path)
+        && let Some(text) = read_bounded_small_text(&cfg_path)
         && let Some(val) = parse_core_excludes_file(&text)
       {
         configured = Some(val);
@@ -602,7 +624,9 @@ impl WalkBackend for FsWalkBackend {
     #[cfg(not(target_arch = "wasm32"))]
     if opts.git_global
       && root_url.scheme() == "file"
-      && let Some(global_path) = resolve_global_gitignore_path()
+      && self.0.route(root_url).is_ok_and(|m| m.provider.capabilities().local_confinement && !m.provider.is_confined())
+      && conf_root(policy, root_url, root_url, FsPermissionSet::READ, "walk").ok().flatten().is_none()
+      && let Some(global_path) = resolve_global_gitignore_path(policy)
       && let Ok(global_url) = Url::from_file_path(&global_path)
       && policy.is_none_or(|p| p.permits(&global_url, FsPermissionSet::READ))
       && let Some(content) = self.read_bounded_file(&global_url).await
@@ -621,13 +645,24 @@ impl WalkBackend for FsWalkBackend {
 
 impl FsWalkBackend {
   async fn read_bounded_file(&self, url: &Url) -> Option<String> {
+    use futures_util::StreamExt as _;
+    let mut size_hint = 0usize;
     match self.0.lstat(url).await {
-      Ok(st) if st.entry_type != EntryType::File => return None,
+      Ok(st) if st.entry_type != EntryType::File || st.size > MAX_GITIGNORE_BYTES as u64 => return None,
+      Ok(st) => size_hint = usize::try_from(st.size).unwrap_or(0).min(MAX_GITIGNORE_BYTES),
       Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::InterceptDenied | FsErrorCode::PermissionDenied) => return None,
       _ => {}
     }
-    let bytes = self.0.read_bytes(url).await.ok()?;
-    (bytes.len() <= MAX_GITIGNORE_BYTES).then(|| String::from_utf8(bytes).ok()).flatten()
+    let mut read_res = self.0.open_read(url, vec![super::SliceRange { start: Some(0), end: Some((MAX_GITIGNORE_BYTES + 1) as i64) }], None).ok()?.await.ok()?;
+    let mut buf = Vec::with_capacity(size_hint);
+    while let Some(chunk_res) = read_res.stream.next().await {
+      let chunk = chunk_res.ok()?;
+      if buf.len().saturating_add(chunk.len()) > MAX_GITIGNORE_BYTES {
+        return None;
+      }
+      buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).ok()
   }
   async fn read_git_exclude_at(&self, dir_url: &Url, policy: Option<&FsPolicy>) -> (bool, Option<String>) {
     let Ok(git_url) = join_child_url(dir_url, ".git") else { return (false, None) };
