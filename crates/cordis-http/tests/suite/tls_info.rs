@@ -316,4 +316,178 @@ mod native_tls_info {
     let (_c7, h7) = single_worker_http(HttpConfig::default().tls(pinned_chain_tls));
     assert_eq!(h7.get(&url).send().await.unwrap().text().await.unwrap(), "pinned-ok");
   }
+
+  #[tokio::test]
+  async fn tls_chain_spki_pinning_restricts_to_verified_path() {
+    use cordis_http::{HttpTlsConfig, TlsPinScope, cert_spki_sha256};
+
+    // ECDSA P-256 two-CA test PKI (valid 2020-01-01 to 2120-01-01; SAN: localhost, 127.0.0.1)
+    const CA_A_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBlTCCATugAwIBAgICEAAwCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVQ29yZGlz
+IFRlc3QgUm9vdCBDQSBBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAw
+WjAgMR4wHAYDVQQDDBVDb3JkaXMgVGVzdCBSb290IENBIEEwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAASL8POmeN4RHjPnphaimOxLyJx/2UlVzw75dhYEEqXPCyXt
+2KtQUJeCg3cZzytIKJ1uNtkzBmm2AQgPXCCz3RTno2MwYTAPBgNVHRMBAf8EBTAD
+AQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQU2lioIyKiEhClQfPsmyXMt0ew
+khEwHwYDVR0jBBgwFoAU2lioIyKiEhClQfPsmyXMt0ewkhEwCgYIKoZIzj0EAwID
+SAAwRQIgdk8Vwgx4Tll++uxtJgQQQuF95XSN8GJRSp4TY63rITwCIQDJA1mL/OmZ
+XJ5/5jCuKFrgbtZ3QFfUVKuyUY3WJU5d3w==
+-----END CERTIFICATE-----
+";
+    const INT_A_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBoTCCAUagAwIBAgICEAAwCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVQ29yZGlz
+IFRlc3QgUm9vdCBDQSBBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAw
+WjAoMSYwJAYDVQQDDB1Db3JkaXMgVGVzdCBJbnRlcm1lZGlhdGUgQ0EgQTBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABI/lX4MmqDHg00clJ3FICNts9oYxlFE+iNof
+Y+i4xpRe7OESL6R0/gAdUttNeDjT1SbntqBb3VJQvrfa/3uyYlGjZjBkMBIGA1Ud
+EwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBRwkMNlavFQ
+5iP7NSHk8rQ7EJ8lzTAfBgNVHSMEGDAWgBTaWKgjIqISEKVB8+ybJcy3R7CSETAK
+BggqhkjOPQQDAgNJADBGAiEA7CEEL2DdYYbKeGXFa8/7hKAr4LGtXCHrsJLcMNON
+EK0CIQDKZz2JpIqsJqdXsFL9HsCNFD1UJc3mDVOywSQ9y/yRTw==
+-----END CERTIFICATE-----
+";
+    const LEAF_A_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBuTCCAV+gAwIBAgICEAAwCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVQ29yZGlz
+IFRlc3QgUm9vdCBDQSBBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAw
+WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC
+AAR7TIF9t9LzAw0ehgoFAmYIMsV1QGixKjEkth8Nhgj6ZC3CiJrngUFUjY5x2v3i
+Zm2UQtRCfmmNGFyERrbVDJGho4GSMIGPMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/
+BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQTMBGCCWxvY2FsaG9z
+dIcEfwAAATAdBgNVHQ4EFgQU1n4e7JUb+98hl2lN1FwECpeVqpMwHwYDVR0jBBgw
+FoAU2lioIyKiEhClQfPsmyXMt0ewkhEwCgYIKoZIzj0EAwIDSAAwRQIhAJD95JeF
+hJZ8MgifwevRWuG5ccUjNUhxQ//2kVfwkJWnAiB31UclH7L9QTn6/20DeQHtW+nW
+KdgnvX221Jtm4KsbEw==
+-----END CERTIFICATE-----
+";
+    const LEAF_A_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgNVarocE7lOS39ID7
+qFmg7bY053dvqQs+HaFBPSBRTzqhRANCAAR7TIF9t9LzAw0ehgoFAmYIMsV1QGix
+KjEkth8Nhgj6ZC3CiJrngUFUjY5x2v3iZm2UQtRCfmmNGFyERrbVDJGh
+-----END PRIVATE KEY-----
+";
+    const LEAF_A_VIA_INT_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBwTCCAWegAwIBAgICEAAwCgYIKoZIzj0EAwIwKDEmMCQGA1UEAwwdQ29yZGlz
+IFRlc3QgSW50ZXJtZWRpYXRlIENBIEEwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAx
+MDEwMDAwMDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABGUlrg7iHegylk9ocsmKx/tQdNyRsUvFGMaC60OuX6rarf75Uky8
+M3Y+cqQWr4O8U0UCo6zIVneQqq6SvR2DbwmjgZIwgY8wDAYDVR0TAQH/BAIwADAO
+BgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMwEYIJ
+bG9jYWxob3N0hwR/AAABMB0GA1UdDgQWBBRQ1Phr+rHEopSMHK2OaYgM9NjNjzAf
+BgNVHSMEGDAWgBRwkMNlavFQ5iP7NSHk8rQ7EJ8lzTAKBggqhkjOPQQDAgNIADBF
+AiB4GvvACSYVjkxLRlvUSan/7eT4pX+t1F22FHWFF9ukiwIhAKp7480OQo9s5GVF
+VywrrUEe//Vi4iDhAGPTo5hEOjSi
+-----END CERTIFICATE-----
+";
+    const LEAF_A_VIA_INT_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQglmwvhYSpJ9JAxUhe
+Uwjo5MAL3SaAHwZ4vDvpBZQq0DShRANCAARlJa4O4h3oMpZPaHLJisf7UHTckbFL
+xRjGgutDrl+q2q3++VJMvDN2PnKkFq+DvFNFAqOsyFZ3kKqukr0dg28J
+-----END PRIVATE KEY-----
+";
+    const CA_B_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBljCCATugAwIBAgICEAAwCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVQ29yZGlz
+IFRlc3QgUm9vdCBDQSBCMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAw
+WjAgMR4wHAYDVQQDDBVDb3JkaXMgVGVzdCBSb290IENBIEIwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAATRuz6j79+tf3b+dlLwxHFS/FFDFslMg0XI+JCy/mGy3NZU
+rzWi6RKRYIV/hcnVWOzJmDjlBPa0ejazCLfVfp5ro2MwYTAPBgNVHRMBAf8EBTAD
+AQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUEcnaX/Qnl9oIlZQVKh6plABm
+IxcwHwYDVR0jBBgwFoAUEcnaX/Qnl9oIlZQVKh6plABmIxcwCgYIKoZIzj0EAwID
+SQAwRgIhALW4S8tnxJn2OFN2s2eoF3G3Xd1cGne6gLFZUdSBzn6UAiEAmC3Zq9hw
+O+2S2QibvkRLto8VV8/jlVseH1tNQN3S0Bc=
+-----END CERTIFICATE-----
+";
+    const LEAF_B_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBujCCAV+gAwIBAgICEAAwCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVQ29yZGlz
+IFRlc3QgUm9vdCBDQSBCMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAw
+WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC
+AAT7pc5XD8McSix/l3auZcsXwc6Z4RGRaO2uu1c/1sWJ5LUygtETGmjFtzpAkqo5
+NeLACBU3N1uAcPwgcr7xTKEyo4GSMIGPMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/
+BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQTMBGCCWxvY2FsaG9z
+dIcEfwAAATAdBgNVHQ4EFgQUd3PL36v0H7G8ISWPFK88zCDpARcwHwYDVR0jBBgw
+FoAUEcnaX/Qnl9oIlZQVKh6plABmIxcwCgYIKoZIzj0EAwIDSQAwRgIhAIHz8SYp
+tWtlKrZuS7W/CY6/TV4GVrp6/HYalAHOutvpAiEAkbk1LgncjllvgVzove4keofO
+jZ98NzGCXLNim5OBNBQ=
+-----END CERTIFICATE-----
+";
+    const LEAF_B_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3zGm+e32Qo2/+lx4
+UrXkPVY55Sb43wMxXK/Xm7HqNfWhRANCAAT7pc5XD8McSix/l3auZcsXwc6Z4RGR
+aO2uu1c/1sWJ5LUygtETGmjFtzpAkqo5NeLACBU3N1uAcPwgcr7xTKEy
+-----END PRIVATE KEY-----
+";
+
+    let _guard = tls_cache_read_guard().await;
+    let ca_a = pem_certs(CA_A_CERT_PEM).pop().unwrap();
+    let int_a = pem_certs(INT_A_CERT_PEM).pop().unwrap();
+    let leaf_a = pem_certs(LEAF_A_CERT_PEM).pop().unwrap();
+    let leaf_a_via_int = pem_certs(LEAF_A_VIA_INT_CERT_PEM).pop().unwrap();
+    let ca_b = pem_certs(CA_B_CERT_PEM).pop().unwrap();
+    let leaf_b = pem_certs(LEAF_B_CERT_PEM).pop().unwrap();
+
+    let ca_a_spki = cert_spki_sha256(ca_a.as_ref()).expect("CA_A SPKI");
+    let int_a_spki = cert_spki_sha256(int_a.as_ref()).expect("INT_A SPKI");
+    let leaf_a_spki = cert_spki_sha256(leaf_a.as_ref()).expect("LEAF_A SPKI");
+    let ca_b_spki = cert_spki_sha256(ca_b.as_ref()).expect("CA_B SPKI");
+
+    let build_srv = |certs: Vec<rustls::pki_types::CertificateDer<'static>>, key_pem: &str| {
+      let mut cfg =
+        ServerConfig::builder_with_provider(pq_crypto_provider(false)).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(certs, pem_key(key_pem)).unwrap();
+      cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+      Arc::new(cfg)
+    };
+    let spawn_ok_tls = |cfg: Arc<ServerConfig>, body: &'static [u8]| async move {
+      spawn_tls_raw_server(cfg, move |stream| {
+        let mut buf = Vec::new();
+        if read_sync_http_head(stream, &mut buf).is_some() {
+          let _ = stream.write_all(&http_ok_response(body, false));
+          let _ = stream.flush();
+        }
+      })
+      .await
+    };
+
+    // Client trusts BOTH CA_A and CA_B.
+    let base_two_ca = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_der(ca_a.as_ref().to_vec()).with_custom_ca_der(ca_b.as_ref().to_vec());
+
+    // 1. Attack: server presents [leaf_b, ca_a] while client pins CA_A SPKI under TlsPinScope::Chain.
+    let srv_bypass_ca = spawn_ok_tls(build_srv(vec![leaf_b.clone(), ca_a.clone()], LEAF_B_KEY_PEM), b"bypass-ca").await;
+    let (_c1, h1) = single_worker_http(HttpConfig::default().tls(base_two_ca.clone().with_spki_pin_bytes(ca_a_spki).with_pin_scope(TlsPinScope::Chain)));
+    let err_ca = h1.get(format!("https://127.0.0.1:{}/bypass-ca", srv_bypass_ca.addr().port())).send().await.expect_err("unverified extra CA_A in intermediates must be rejected");
+    assert!(err_ca.message().contains("PinMismatchError"), "unexpected error: {err_ca}");
+
+    // 2. Attack: server presents [leaf_b, leaf_a] while client pins leaf_a SPKI under TlsPinScope::Chain.
+    let srv_bypass_leaf = spawn_ok_tls(build_srv(vec![leaf_b.clone(), leaf_a.clone()], LEAF_B_KEY_PEM), b"bypass-leaf").await;
+    let (_c2, h2) = single_worker_http(HttpConfig::default().tls(base_two_ca.clone().with_spki_pin_bytes(leaf_a_spki).with_pin_scope(TlsPinScope::Chain)));
+    let err_leaf = h2.get(format!("https://127.0.0.1:{}/bypass-leaf", srv_bypass_leaf.addr().port())).send().await.expect_err("unverified extra leaf_a in intermediates must be rejected");
+    assert!(err_leaf.message().contains("PinMismatchError"), "unexpected error: {err_leaf}");
+
+    // 3. Attack: server presents [leaf_b, int_a] while client pins int_a SPKI under TlsPinScope::Chain.
+    let srv_bypass_int = spawn_ok_tls(build_srv(vec![leaf_b.clone(), int_a.clone()], LEAF_B_KEY_PEM), b"bypass-int").await;
+    let (_c3, h3) = single_worker_http(HttpConfig::default().tls(base_two_ca.clone().with_spki_pin_bytes(int_a_spki).with_pin_scope(TlsPinScope::Chain)));
+    let err_int = h3.get(format!("https://127.0.0.1:{}/bypass-int", srv_bypass_int.addr().port())).send().await.expect_err("unverified extra intermediate_a must be rejected");
+    assert!(err_int.message().contains("PinMismatchError"), "unexpected error: {err_int}");
+
+    // 4. Legitimate: server presents [leaf_a] (root CA_A omitted from wire) -> succeeds via verified_path.anchor().
+    let srv_leaf_a = spawn_ok_tls(build_srv(vec![leaf_a], LEAF_A_KEY_PEM), b"anchor-ok").await;
+    let url_leaf_a = format!("https://127.0.0.1:{}/anchor", srv_leaf_a.addr().port());
+    assert_eq!(h1.get(&url_leaf_a).send().await.unwrap().text().await.unwrap(), "anchor-ok");
+
+    // 5. Legitimate: server presents [leaf_a_via_int, int_a] (root omitted) -> succeeds for both int_a and CA_A pins, fails for CA_B pin.
+    let srv_chain_a = spawn_ok_tls(build_srv(vec![leaf_a_via_int, int_a], LEAF_A_VIA_INT_KEY_PEM), b"chain-ok").await;
+    let url_chain_a = format!("https://127.0.0.1:{}/chain", srv_chain_a.addr().port());
+    assert_eq!(h3.get(&url_chain_a).send().await.unwrap().text().await.unwrap(), "chain-ok");
+    assert_eq!(h1.get(&url_chain_a).send().await.unwrap().text().await.unwrap(), "chain-ok");
+    let (_c4, h4) = single_worker_http(HttpConfig::default().tls(base_two_ca.with_spki_pin_bytes(ca_b_spki).with_pin_scope(TlsPinScope::Chain)));
+    let err_wrong_ca = h4.get(&url_chain_a).send().await.expect_err("unmatched CA_B pin must fail for CA_A chain");
+    assert!(err_wrong_ca.message().contains("PinMismatchError"), "unexpected error: {err_wrong_ca}");
+  }
 }

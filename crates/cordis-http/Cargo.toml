@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["tls", "compression"]
-tls = ["dep:rustls", "dep:rustls-native-certs", "dep:webpki-roots", "ntex/rustls"]
+tls = ["dep:rustls", "dep:rustls-native-certs", "dep:rustls-webpki", "dep:webpki-roots", "ntex/rustls"]
 compression = ["dep:brotli", "dep:flate2", "dep:zstd"]
 json = ["dep:serde_json"]
 
@@ -37,6 +37,7 @@ ntex = { workspace = true, features = ["tokio"] }
 ntex-httparse = { workspace = true }
 rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
+rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"], optional = true }
 socket2 = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
 webpki-roots = { workspace = true, optional = true }
