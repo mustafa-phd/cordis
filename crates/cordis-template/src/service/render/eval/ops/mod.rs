@@ -115,9 +115,10 @@ impl<'b, 'a> Eval<'b, 'a> {
     tmp.buf.clear();
     tmp.buf_flags = frame.chunk_flags;
     tmp.segs.clear();
-    let (prev_async, prev_raw) = (std::mem::replace(&mut self.allow_async, allow_async), std::mem::replace(&mut self.raw_attr_mode, raw_attr));
+    let (prev_async, prev_raw, prev_out) = (std::mem::replace(&mut self.allow_async, allow_async), std::mem::replace(&mut self.raw_attr_mode, raw_attr), self.budget.suspend_output_budget());
     self.depth += usize::from(bump_depth);
     let r = self.with_op_depth(sp, |e| e.exec_ops(&frame.prog.view().ops[range.0 as usize..range.1 as usize], frame, &mut tmp));
+    self.budget.restore_output_budget(prev_out);
     (self.depth, self.allow_async, self.raw_attr_mode) = (self.depth - usize::from(bump_depth), prev_async, prev_raw);
     r.map(|()| tmp)
   }
@@ -208,7 +209,7 @@ impl<'b, 'a> Eval<'b, 'a> {
     let lp = frame.prog.view().loops[lp_idx as usize];
     if lp.est_body_bytes > 0 {
       let rem_iters = self.budget.limits.max_loop_iterations.saturating_sub(self.budget.loop_iterations);
-      let rem_out = self.ctx.max_output_bytes.map_or(usize::MAX, |m| m.saturating_sub(out.buf.len()));
+      let rem_out = self.budget.output_remaining;
       let reserve = slice.len().min(rem_iters).saturating_mul(lp.est_body_bytes as usize).min(self.budget.alloc_remaining).min(rem_out);
       if reserve > 0 {
         out.buf.reserve(reserve);
@@ -282,6 +283,7 @@ impl<'b, 'a> Eval<'b, 'a> {
           self.budget.charge_fuel(1, SourceSpan::default())?;
           if span.1 > 0 {
             self.budget.charge_alloc(span.1 as usize, SourceSpan::default())?;
+            self.budget.charge_output(span.1 as usize, SourceSpan::default())?;
             out.buf.push_str(prog.pool_str(span));
           }
         }

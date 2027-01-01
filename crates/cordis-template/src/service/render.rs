@@ -1,7 +1,7 @@
 mod eval;
 
 pub use self::eval::VmBudget;
-use self::eval::{EvalCtx, PendingSource, Seg, SegBuf, check_max_output_with_opts, check_not_cancelled, check_ready, eval_root, eval_to_chunk, notify_ssr_err, resolve_eval_nonce};
+use self::eval::{EvalCtx, PendingSource, Seg, SegBuf, check_max_output_with_opts, check_not_cancelled, check_ready, eval_root, eval_to_chunk, map_eval_err, notify_ssr_err, resolve_eval_nonce};
 use super::AsyncSlotProducer;
 use crate::{
   cache::{ResolvedEntry, ResolvedPlan, ScopedComponents},
@@ -142,6 +142,7 @@ fn poll_cancellable<T>(cancel: Option<&Arc<AtomicBool>>, slot_cancelled: Option<
 }
 enum StreamInner {
   Ready(Option<String>),
+  Error(Option<Box<(SsrError, RenderOptions)>>),
   Ssr(HtmlStream),
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -178,6 +179,13 @@ impl Stream for TemplateStream {
       StreamInner::Ready(slot) => match check_not_cancelled(this.cancel.as_ref()) {
         Err(err) => this.finish(Some(Err(err))),
         Ok(()) => slot.take().map_or_else(|| this.finish(None), |s| Poll::Ready(Some(Ok(s)))),
+      },
+      StreamInner::Error(slot) => match check_not_cancelled(this.cancel.as_ref()) {
+        Err(err) => this.finish(Some(Err(err))),
+        Ok(()) => {
+          let item = slot.take().map(|b| Err(notify_ssr_err(&b.1, &b.0)));
+          this.finish(item)
+        }
       },
       StreamInner::Ssr(ssr) => match poll_cancellable(this.cancel.as_ref(), this.slot_cancelled.as_ref(), || Pin::new(ssr).poll_next(cx)) {
         Err(err) => this.finish(Some(Err(err))),
@@ -233,7 +241,7 @@ pub(super) fn eval_entry_to_chunk(
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn eval_ctx_segments(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, rc: &RenderContext, allow_async: bool) -> Result<EvalSegments, TemplateError> {
-  eval_root(tpl, props, &rc.eval_ctx()?, allow_async).map(EvalSegments)
+  eval_root(tpl, props, &rc.eval_ctx()?, allow_async).map(EvalSegments).map_err(|e| map_eval_err(e, &rc.options))
 }
 pub(super) fn check_render_ready(cancel: Option<&Arc<AtomicBool>>, opts: Option<&RenderOptions>) -> Result<(), TemplateError> {
   match opts {
@@ -285,7 +293,16 @@ pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateVal
     check_not_cancelled(ctx.cancel.as_ref())?;
     return Ok(TemplateStream::new(render_stream_with_options(Html::Empty, ctx.options.clone()), ctx.cancel.clone(), None));
   }
-  let (seg_buf, o) = (eval_root(tpl, props, &ctx.eval_ctx()?, true)?, &ctx.options);
+  let o = &ctx.options;
+  let seg_buf = match eval_root(tpl, props, &ctx.eval_ctx()?, true) {
+    Ok(sb) => sb,
+    Err(TemplateError::Vm { kind: VmErrorKind::OutputLimitExceeded { limit }, .. }) => {
+      let err = SsrError::Limit(format!("output exceeded max output bytes ({limit})"));
+      o.notify_shell_error(&err);
+      return Ok(TemplateStream::from_inner(Some(StreamInner::Error(Some(Box::new((err, o.clone()))))), ctx.cancel.clone(), None));
+    }
+    Err(e) => return Err(map_eval_err(e, o)),
+  };
   if seg_buf.segs.is_empty() && can_bypass_ssr_for_chunk(o, true, seg_buf.buf_flags) && o.max_output_bytes.is_none_or(|m| seg_buf.buf.len() <= m) {
     check_not_cancelled(ctx.cancel.as_ref())?;
     return Ok(TemplateStream::from_inner((!seg_buf.buf.is_empty()).then_some(StreamInner::Ready(Some(seg_buf.buf))), ctx.cancel.clone(), None));
@@ -457,12 +474,14 @@ pub(super) async fn finish_html_with_head(
 }
 pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
   check_ready(ctx.cancel.as_ref(), &ctx.options)?;
-  resolve_async_segments(eval_root(tpl, props, &ctx.eval_ctx()?, true)?, ctx).await
+  let seg_buf = eval_root(tpl, props, &ctx.eval_ctx()?, true).map_err(|e| map_eval_err(e, &ctx.options))?;
+  resolve_async_segments(seg_buf, ctx).await
 }
 pub(super) fn render_to_ssr_html_inner(
   tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, include_loading: bool, slot_cancelled: Option<&Arc<AtomicBool>>,
 ) -> Result<Html, TemplateError> {
-  Ok(seg_buf_to_ssr_html(eval_root(tpl, props, &ctx.eval_ctx()?, true)?, ctx.cancel.as_ref(), include_loading, slot_cancelled))
+  let seg_buf = eval_root(tpl, props, &ctx.eval_ctx()?, true).map_err(|e| map_eval_err(e, &ctx.options))?;
+  Ok(seg_buf_to_ssr_html(seg_buf, ctx.cancel.as_ref(), include_loading, slot_cancelled))
 }
 fn pending_to_ssr_html(fb: Option<Arc<SegBuf>>, src: PendingSource, cancel: Option<&Arc<AtomicBool>>, include_loading: bool, slot_cancelled: Option<&Arc<AtomicBool>>) -> Html {
   let (non_empty_fb, mut loading_s) = (fb.filter(|f| !f.is_empty()), String::new());

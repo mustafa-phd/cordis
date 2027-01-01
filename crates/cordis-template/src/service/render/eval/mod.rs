@@ -64,6 +64,14 @@ pub(super) fn check_max_output_with_opts(len: usize, opts: &RenderOptions) -> Re
   if let Some(max) = opts.max_output_bytes.filter(|&m| len > m) { Err(notify_ssr_err(opts, &SsrError::Limit(format!("output exceeded max_output_bytes ({max})")))) } else { Ok(()) }
 }
 
+pub(super) fn map_eval_err(e: TemplateError, opts: &RenderOptions) -> TemplateError {
+  match e {
+    TemplateError::Vm { kind: VmErrorKind::OutputLimitExceeded { limit }, .. } => notify_ssr_err(opts, &SsrError::Limit(format!("output exceeded max_output_bytes ({limit})"))),
+    TemplateError::Vm { kind: VmErrorKind::Cancelled, .. } if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) => notify_ssr_err(opts, &SsrError::Aborted),
+    other => other,
+  }
+}
+
 #[derive(Debug, Clone)]
 pub struct VmBudget {
   limits: VmLimits,
@@ -71,6 +79,8 @@ pub struct VmBudget {
   cancel_floor: u64,
   loop_iterations: usize,
   alloc_remaining: usize,
+  max_output_bytes: Option<usize>,
+  output_remaining: usize,
   depth: usize,
   cancel: Option<Arc<AtomicBool>>,
   abort: Option<AbortSignal>,
@@ -78,7 +88,29 @@ pub struct VmBudget {
 
 impl VmBudget {
   pub const fn new(limits: VmLimits) -> Self {
-    Self { limits, fuel_remaining: limits.max_fuel, cancel_floor: 0, loop_iterations: 0, alloc_remaining: limits.max_allocations, depth: 0, cancel: None, abort: None }
+    Self {
+      limits,
+      fuel_remaining: limits.max_fuel,
+      cancel_floor: 0,
+      loop_iterations: 0,
+      alloc_remaining: limits.max_allocations,
+      max_output_bytes: None,
+      output_remaining: usize::MAX,
+      depth: 0,
+      cancel: None,
+      abort: None,
+    }
+  }
+  fn set_max_output_bytes(&mut self, max: Option<usize>) {
+    (self.max_output_bytes, self.output_remaining) = (max, max.unwrap_or(usize::MAX));
+  }
+  #[inline(always)]
+  fn suspend_output_budget(&mut self) -> (Option<usize>, usize) {
+    (self.max_output_bytes.take(), std::mem::replace(&mut self.output_remaining, usize::MAX))
+  }
+  #[inline(always)]
+  fn restore_output_budget(&mut self, prev: (Option<usize>, usize)) {
+    (self.max_output_bytes, self.output_remaining) = prev;
   }
   pub fn with_cancel_flag(mut self, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Self {
     (self.set_cancel_flag(cancel), self).1
@@ -107,6 +139,30 @@ impl VmBudget {
   #[inline(never)]
   fn alloc_exceeded(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
     (self.alloc_remaining = 0, Err(vm_err(VmErrorKind::AllocationLimitExceeded { limit: self.limits.max_allocations }, sp))).1
+  }
+  #[cold]
+  #[inline(never)]
+  fn output_exceeded(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
+    (self.output_remaining = 0, Err(vm_err(VmErrorKind::OutputLimitExceeded { limit: self.max_output_bytes.unwrap_or(usize::MAX) }, sp))).1
+  }
+  #[inline(always)]
+  fn charge_output(&mut self, bytes: usize, sp: SourceSpan) -> Result<(), TemplateError> {
+    if self.max_output_bytes.is_none() {
+      return Ok(());
+    }
+    match self.output_remaining.checked_sub(bytes) {
+      Some(rem) => {
+        self.output_remaining = rem;
+        Ok(())
+      }
+      None => self.output_exceeded(sp),
+    }
+  }
+  #[inline(always)]
+  fn sub_output_unchecked(&mut self, bytes: usize) {
+    if self.max_output_bytes.is_some() {
+      self.output_remaining = self.output_remaining.saturating_sub(bytes);
+    }
   }
   #[inline(always)]
   fn charge_fuel_lazy(&mut self, units: u64, sp: impl FnOnce() -> SourceSpan) -> Result<(), TemplateError> {
@@ -182,17 +238,28 @@ impl VmBudget {
     }
     k = self.fuel_remaining.saturating_sub(self.cancel_floor).checked_div(fuel).map_or(k, |c| k.min(usize::try_from(c).unwrap_or(usize::MAX)));
     k = self.alloc_remaining.checked_div(alloc).map_or(k, |c| k.min(c));
+    if self.max_output_bytes.is_some() {
+      k = self.output_remaining.checked_div(alloc).map_or(k, |c| k.min(c));
+    }
     (k > 0).then(|| {
-      (self.loop_iterations, self.fuel_remaining, self.alloc_remaining) =
-        (self.loop_iterations + k, self.fuel_remaining - fuel.saturating_mul(k as u64), self.alloc_remaining - alloc.saturating_mul(k))
+      let bytes = alloc.saturating_mul(k);
+      (self.loop_iterations, self.fuel_remaining, self.alloc_remaining) = (self.loop_iterations + k, self.fuel_remaining - fuel.saturating_mul(k as u64), self.alloc_remaining - bytes);
+      self.sub_output_unchecked(bytes);
     });
     Ok(k)
   }
   #[inline(always)]
   fn try_commit_batch(&mut self, fuel: u64, alloc: usize, max_depth: usize) -> bool {
-    let ok =
-      self.cancel_floor != u64::MAX && self.depth.saturating_add(max_depth) <= self.limits.max_depth && self.fuel_remaining.saturating_sub(self.cancel_floor) >= fuel && self.alloc_remaining >= alloc;
-    ok.then(|| (self.fuel_remaining, self.alloc_remaining) = (self.fuel_remaining - fuel, self.alloc_remaining - alloc)).is_some()
+    let ok = self.cancel_floor != u64::MAX
+      && self.depth.saturating_add(max_depth) <= self.limits.max_depth
+      && self.fuel_remaining.saturating_sub(self.cancel_floor) >= fuel
+      && self.alloc_remaining >= alloc
+      && self.output_remaining >= alloc;
+    ok.then(|| {
+      (self.fuel_remaining, self.alloc_remaining) = (self.fuel_remaining - fuel, self.alloc_remaining - alloc);
+      self.sub_output_unchecked(alloc);
+    })
+    .is_some()
   }
 }
 
@@ -410,13 +477,19 @@ impl SegBuf {
         Seg::Ready(s, flags) if !s.is_empty() => {
           self.buf_flags = self.buf_flags.intersect(*flags);
           budget.charge_alloc(s.len(), SourceSpan::default())?;
+          budget.charge_output(s.len(), SourceSpan::default())?;
           self.buf.push_str(s);
         }
         Seg::Pending(fb, p) => self.push_pending(budget, allow_async, fb.clone(), p.clone())?,
         Seg::Ready(_, flags) => self.buf_flags = self.buf_flags.intersect(*flags),
       }
     }
-    (!src.buf.is_empty()).then(|| budget.charge_alloc(src.buf.len(), SourceSpan::default()).map(|()| self.buf.push_str(&src.buf))).transpose().map(|_| ())
+    if !src.buf.is_empty() {
+      budget.charge_alloc(src.buf.len(), SourceSpan::default())?;
+      budget.charge_output(src.buf.len(), SourceSpan::default())?;
+      self.buf.push_str(&src.buf);
+    }
+    Ok(())
   }
 }
 
@@ -470,6 +543,7 @@ pub(super) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, Template
   }
   let cap = tpl.estimated_size.min(ctx.limits.max_allocations).min(ctx.max_output_bytes.unwrap_or(usize::MAX));
   let (mut seg_buf, mut budget) = (SegBuf { buf: String::with_capacity(cap), buf_flags: tpl.chunk_flags(), segs: Vec::new() }, VmBudget::new(ctx.limits));
+  budget.set_max_output_bytes(ctx.max_output_bytes);
   if let Some(c) = ctx.cancel {
     budget.set_cancel_flag(Some(Arc::clone(c)));
   }
@@ -490,9 +564,7 @@ pub(super) fn eval_to_chunk(tpl: &CompiledTemplate, props: &HashMap<String, Temp
   if has_cancel {
     check_ready(ctx.cancel, opts)?;
   }
-  let seg_buf = eval_root(tpl, props, ctx, false).map_err(|e| {
-    if matches!(e, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }) && opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) { notify_ssr_err(opts, &SsrError::Aborted) } else { e }
-  })?;
+  let seg_buf = eval_root(tpl, props, ctx, false).map_err(|e| map_eval_err(e, opts))?;
   if has_cancel {
     check_ready(ctx.cancel, opts)?;
   }

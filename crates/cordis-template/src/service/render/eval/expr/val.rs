@@ -28,17 +28,23 @@ pub(super) fn tv_field<'a>(v: &'a TemplateValue, field: &str, prog: &ExecProgram
   }
 }
 
-pub(in super::super) fn push_budgeted_str(out: &mut String, s: &str, budget: &mut VmBudget, sp: SourceSpan) -> Result<(), TemplateError> {
-  budget.charge_alloc(s.len(), sp).map(|()| out.push_str(s))
+pub(in super::super) fn push_budgeted_str<const CHARGE_OUT: bool>(out: &mut String, s: &str, budget: &mut VmBudget, sp: SourceSpan) -> Result<(), TemplateError> {
+  budget.charge_alloc(s.len(), sp)?;
+  if CHARGE_OUT {
+    budget.charge_output(s.len(), sp)?;
+  }
+  out.push_str(s);
+  Ok(())
 }
 
-fn push_budgeted_fmt(out: &mut String, budget: &mut VmBudget, sp: SourceSpan, f: impl FnOnce(&mut String)) -> Result<(), TemplateError> {
+fn push_budgeted_fmt<const CHARGE_OUT: bool>(out: &mut String, budget: &mut VmBudget, sp: SourceSpan, f: impl FnOnce(&mut String)) -> Result<(), TemplateError> {
   let before = out.len();
   f(out);
-  budget.charge_alloc(out.len() - before, sp).inspect_err(|_| out.truncate(before))
+  let written = out.len() - before;
+  budget.charge_alloc(written, sp).and_then(|()| if CHARGE_OUT { budget.charge_output(written, sp) } else { Ok(()) }).inspect_err(|_| out.truncate(before))
 }
 
-pub(in super::super) fn write_compound_value(
+pub(in super::super) fn write_compound_value<const CHARGE_OUT: bool>(
   root: &TemplateValue, out: &mut String, budget: &mut VmBudget, sp: SourceSpan, mut emit_str: impl FnMut(&mut String, &str, &mut VmBudget, SourceSpan) -> Result<(), TemplateError>,
 ) -> Result<(), TemplateError> {
   enum Frame<'a> {
@@ -58,7 +64,10 @@ pub(in super::super) fn write_compound_value(
       if min_bytes > budget.alloc_remaining {
         return budget.charge_alloc(min_bytes, sp).map(|()| false);
       }
-      push_budgeted_str(out, if len == 0 { empty } else { open }, budget, sp)?;
+      if CHARGE_OUT && min_bytes > budget.output_remaining {
+        return budget.charge_output(min_bytes, sp).map(|()| false);
+      }
+      push_budgeted_str::<CHARGE_OUT>(out, if len == 0 { empty } else { open }, budget, sp)?;
       Ok(len > 0)
     };
     let write_sep = |out: &mut String, budget: &mut VmBudget, first: &mut bool| -> Result<(), TemplateError> {
@@ -66,17 +75,17 @@ pub(in super::super) fn write_compound_value(
         *first = false;
         Ok(())
       } else {
-        push_budgeted_str(out, ", ", budget, sp)
+        push_budgeted_str::<CHARGE_OUT>(out, ", ", budget, sp)
       }
     };
     loop {
       if let Some(v) = cur.take() {
         budget.charge_fuel(1, sp)?;
         match v {
-          TemplateValue::Float(f) if f.is_finite() => push_budgeted_fmt(out, budget, sp, |o| _ = write!(o, "{f}"))?,
-          TemplateValue::Null | TemplateValue::Float(_) => push_budgeted_str(out, "null", budget, sp)?,
-          TemplateValue::Bool(b) => push_budgeted_str(out, if *b { "true" } else { "false" }, budget, sp)?,
-          TemplateValue::Int(n) => push_budgeted_fmt(out, budget, sp, |o| push_i64_str(o, *n))?,
+          TemplateValue::Float(f) if f.is_finite() => push_budgeted_fmt::<CHARGE_OUT>(out, budget, sp, |o| _ = write!(o, "{f}"))?,
+          TemplateValue::Null | TemplateValue::Float(_) => push_budgeted_str::<CHARGE_OUT>(out, "null", budget, sp)?,
+          TemplateValue::Bool(b) => push_budgeted_str::<CHARGE_OUT>(out, if *b { "true" } else { "false" }, budget, sp)?,
+          TemplateValue::Int(n) => push_budgeted_fmt::<CHARGE_OUT>(out, budget, sp, |o| push_i64_str(o, *n))?,
           TemplateValue::String(s) => emit_str(out, s, budget, sp)?,
           TemplateValue::List(xs) => {
             if open_compound(out, budget, stack.len() + 1, xs.len(), 2, "[]", "[")? {
@@ -98,18 +107,18 @@ pub(in super::super) fn write_compound_value(
             cur = Some(next);
           } else {
             stack.pop();
-            push_budgeted_str(out, "]", budget, sp)?;
+            push_budgeted_str::<CHARGE_OUT>(out, "]", budget, sp)?;
           }
         }
         Some(Frame::Map(it, first)) => {
           if let Some((k, next)) = it.next() {
             write_sep(out, budget, first)?;
             emit_str(out, k, budget, sp)?;
-            push_budgeted_str(out, ": ", budget, sp)?;
+            push_budgeted_str::<CHARGE_OUT>(out, ": ", budget, sp)?;
             cur = Some(next);
           } else {
             stack.pop();
-            push_budgeted_str(out, "}", budget, sp)?;
+            push_budgeted_str::<CHARGE_OUT>(out, "}", budget, sp)?;
           }
         }
         None => return Ok(()),
@@ -227,10 +236,10 @@ impl<'a, 'e> FastVal<'a, 'e> {
   fn push_to_string_budgeted(&self, out: &mut String, budget: &mut VmBudget, sp: SourceSpan) -> Result<(), TemplateError> {
     match self.fmt_kind() {
       FmtVal::Null => Ok(()),
-      FmtVal::Scalar(s) | FmtVal::Str(s) => push_budgeted_str(out, s, budget, sp),
-      FmtVal::Int(n) => push_budgeted_fmt(out, budget, sp, |o| push_i64_str(o, n)),
-      FmtVal::Float(f) => push_budgeted_fmt(out, budget, sp, |o| _ = write!(o, "{}", TemplateValue::Float(f))),
-      FmtVal::Compound(v) => write_compound_value(v, out, budget, sp, push_budgeted_str),
+      FmtVal::Scalar(s) | FmtVal::Str(s) => push_budgeted_str::<false>(out, s, budget, sp),
+      FmtVal::Int(n) => push_budgeted_fmt::<false>(out, budget, sp, |o| push_i64_str(o, n)),
+      FmtVal::Float(f) => push_budgeted_fmt::<false>(out, budget, sp, |o| _ = write!(o, "{}", TemplateValue::Float(f))),
+      FmtVal::Compound(v) => write_compound_value::<false>(v, out, budget, sp, push_budgeted_str::<false>),
     }
   }
   #[inline(always)]

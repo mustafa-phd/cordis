@@ -44,6 +44,29 @@ pub(crate) struct FlatPlan {
   chunk_flags: TemplateChunkFlags,
   has_check_props_key: bool,
 }
+fn write_escaped_text_bounded(s: &str, buf: &mut String, max: usize) -> Result<(), usize> {
+  let mut last = 0;
+  for (i, b) in s.bytes().enumerate() {
+    let ent = match b {
+      b'&' => "&amp;",
+      b'<' => "&lt;",
+      b'>' => "&gt;",
+      _ => continue,
+    };
+    if buf.len().saturating_add(i - last).saturating_add(ent.len()) > max {
+      return Err(max);
+    }
+    buf.push_str(&s[last..i]);
+    buf.push_str(ent);
+    last = i + 1;
+  }
+  let tail = &s[last..];
+  if buf.len().saturating_add(tail.len()) > max {
+    return Err(max);
+  }
+  buf.push_str(tail);
+  Ok(())
+}
 impl FlatPlan {
   #[inline]
   pub(crate) fn try_render(
@@ -68,12 +91,12 @@ impl FlatPlan {
     for step in &self.steps {
       match step {
         FlatStep::Static(s) => {
-          buf.push_str(s);
           if let Some(max) = max_output_bytes
-            && buf.len() > max
+            && buf.len().saturating_add(s.len()) > max
           {
             return Err(max);
           }
+          buf.push_str(s);
         }
         FlatStep::PropText(name) => {
           let Some(TemplateValue::String(s)) = props.get(&**name) else { return Ok(None) };
@@ -87,11 +110,12 @@ impl FlatPlan {
           }
           if !s.is_empty() {
             let before = buf.len();
-            write_escaped_text(s, &mut buf);
             if let Some(max) = max_output_bytes
-              && buf.len() > max
+              && buf.len().saturating_add(s.len().saturating_mul(5)) > max
             {
-              return Err(max);
+              write_escaped_text_bounded(s, &mut buf, max)?;
+            } else {
+              write_escaped_text(s, &mut buf);
             }
             alloc_rem -= buf.len() - before;
           }
