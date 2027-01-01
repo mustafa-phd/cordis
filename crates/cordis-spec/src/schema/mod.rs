@@ -296,18 +296,19 @@ pub struct SchemaType {
   meta: Option<Box<SchemaMeta>>,
   coerce: bool,
   hooks: Vec<SchemaHook>,
+  fallback: Option<Box<ConfigValue>>,
   pub(crate) compiled: OnceLock<Box<CompiledSchema>>,
 }
 impl SchemaType {
   const fn new(kind: SchemaKind) -> Self {
-    Self { kind, meta: None, coerce: false, hooks: Vec::new(), compiled: OnceLock::new() }
+    Self { kind, meta: None, coerce: false, hooks: Vec::new(), fallback: None, compiled: OnceLock::new() }
   }
   const fn new_coerced(kind: SchemaKind) -> Self {
-    Self { kind, meta: None, coerce: true, hooks: Vec::new(), compiled: OnceLock::new() }
+    Self { kind, meta: None, coerce: true, hooks: Vec::new(), fallback: None, compiled: OnceLock::new() }
   }
-  fn from_parts(kind: SchemaKind, meta: Option<Box<SchemaMeta>>, coerce: bool) -> Self {
+  fn from_parts(kind: SchemaKind, meta: Option<Box<SchemaMeta>>, coerce: bool, fallback: Option<Box<ConfigValue>>) -> Self {
     let coerce = coerce && kind.is_coercible();
-    Self { kind, meta: meta.filter(|m| !m.is_empty()), coerce, hooks: Vec::new(), compiled: OnceLock::new() }
+    Self { kind, meta: meta.filter(|m| !m.is_empty()), coerce, hooks: Vec::new(), fallback, compiled: OnceLock::new() }
   }
   pub fn kind(&self) -> &SchemaKind {
     &self.kind
@@ -324,6 +325,17 @@ impl SchemaType {
   }
   pub fn meta(&self) -> Option<&SchemaMeta> {
     self.meta.as_deref()
+  }
+  pub fn fallback_value(&self) -> Option<&ConfigValue> {
+    self.fallback.as_deref()
+  }
+  pub fn fallback(mut self, value: impl Into<ConfigValue>) -> Self {
+    self.set_fallback(value.into());
+    self
+  }
+  pub(crate) fn set_fallback(&mut self, value: ConfigValue) {
+    self.compiled.take();
+    self.fallback = Some(Box::new(value));
   }
   pub(crate) fn hooks(&self) -> Option<&[SchemaHook]> {
     (!self.hooks.is_empty()).then_some(self.hooks.as_slice())
@@ -382,19 +394,24 @@ impl From<SchemaKind> for SchemaType {
 }
 impl Clone for SchemaType {
   fn clone(&self) -> Self {
-    Self { kind: self.kind.clone(), meta: self.meta.clone(), coerce: self.coerce, hooks: self.hooks.clone(), compiled: OnceLock::new() }
+    Self { kind: self.kind.clone(), meta: self.meta.clone(), coerce: self.coerce, hooks: self.hooks.clone(), fallback: self.fallback.clone(), compiled: OnceLock::new() }
   }
 }
 impl PartialEq for SchemaType {
   fn eq(&self, other: &Self) -> bool {
-    self.kind == other.kind && self.meta == other.meta && self.coerce == other.coerce && self.hooks.len() == other.hooks.len() && self.hooks.iter().zip(&other.hooks).all(|(x, y)| x.ptr_eq(y))
+    self.kind == other.kind
+      && self.meta == other.meta
+      && self.coerce == other.coerce
+      && self.fallback == other.fallback
+      && self.hooks.len() == other.hooks.len()
+      && self.hooks.iter().zip(&other.hooks).all(|(x, y)| x.ptr_eq(y))
   }
 }
 impl fmt::Debug for SchemaType {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match (&self.meta, self.coerce, self.hooks()) {
-      (None, false, None) => self.kind.fmt(f),
-      (meta, coerce, hooks) => {
+    match (&self.meta, self.coerce, self.hooks(), &self.fallback) {
+      (None, false, None, None) => self.kind.fmt(f),
+      (meta, coerce, hooks, fallback) => {
         let mut ds = f.debug_struct("SchemaType");
         ds.field("kind", &self.kind);
         if let Some(meta) = meta {
@@ -413,6 +430,9 @@ impl fmt::Debug for SchemaType {
             ds.field("transforms", &t);
           }
         }
+        if let Some(fb) = fallback {
+          ds.field("fallback", fb);
+        }
         ds.finish()
       }
     }
@@ -424,10 +444,10 @@ impl Serialize for SchemaType {
       return Err(serde::ser::Error::custom("cannot serialize SchemaType with runtime refinements or transforms"));
     }
     if !s.is_human_readable() {
-      (&self.kind, &self.meta, self.coerce).serialize(s)
-    } else if self.meta.is_some() || self.coerce {
+      (&self.kind, &self.meta, self.coerce, &self.fallback).serialize(s)
+    } else if self.meta.is_some() || self.coerce || self.fallback.is_some() {
       use serde::ser::SerializeStruct as _;
-      let len = 1 + usize::from(self.meta.is_some()) + usize::from(self.coerce);
+      let len = 1 + usize::from(self.meta.is_some()) + usize::from(self.coerce) + usize::from(self.fallback.is_some());
       let mut st = s.serialize_struct("SchemaType", len)?;
       st.serialize_field("kind", &self.kind)?;
       if let Some(meta) = &self.meta {
@@ -435,6 +455,9 @@ impl Serialize for SchemaType {
       }
       if self.coerce {
         st.serialize_field("coerce", &true)?;
+      }
+      if let Some(fb) = &self.fallback {
+        st.serialize_field("fallback", fb)?;
       }
       st.end()
     } else {
@@ -446,8 +469,8 @@ impl<'de> Deserialize<'de> for SchemaType {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
     let _g = SerdeGuard::enter(true, serde::de::Error::custom)?;
     if !d.is_human_readable() {
-      let (kind, meta, coerce) = <(SchemaKind, Option<Box<SchemaMeta>>, bool)>::deserialize(d)?;
-      return Ok(Self::from_parts(kind, meta, coerce));
+      let (kind, meta, coerce, fallback) = <(SchemaKind, Option<Box<SchemaMeta>>, bool, Option<Box<ConfigValue>>)>::deserialize(d)?;
+      return Ok(Self::from_parts(kind, meta, coerce, fallback));
     }
     struct PrependKey<'a, A>(Option<String>, &'a mut A);
     impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for PrependKey<'_, A> {
@@ -475,8 +498,8 @@ impl<'de> Deserialize<'de> for SchemaType {
         let Some(first_key) = map.next_key::<String>()? else {
           return Err(serde::de::Error::invalid_length(0, &"a SchemaKind variant or {\"kind\", \"meta\"} object"));
         };
-        if first_key == "kind" || first_key == "meta" || first_key == "coerce" {
-          let (mut kind, mut meta, mut coerce): (Option<SchemaKind>, Option<Option<Box<SchemaMeta>>>, Option<bool>) = (None, None, None);
+        if first_key == "kind" || first_key == "meta" || first_key == "coerce" || first_key == "fallback" {
+          let (mut kind, mut meta, mut coerce, mut fallback) = (None, None, None, None);
           let mut cur = Some(first_key);
           while let Some(k) = cur {
             match k.as_str() {
@@ -486,11 +509,13 @@ impl<'de> Deserialize<'de> for SchemaType {
               "meta" => return Err(serde::de::Error::duplicate_field("meta")),
               "coerce" if coerce.is_none() => coerce = Some(map.next_value()?),
               "coerce" => return Err(serde::de::Error::duplicate_field("coerce")),
-              other => return Err(serde::de::Error::unknown_field(other, &["kind", "meta", "coerce"])),
+              "fallback" if fallback.is_none() => fallback = Some(map.next_value()?),
+              "fallback" => return Err(serde::de::Error::duplicate_field("fallback")),
+              other => return Err(serde::de::Error::unknown_field(other, &["kind", "meta", "coerce", "fallback"])),
             }
             cur = map.next_key()?;
           }
-          Ok(SchemaType::from_parts(kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?, meta.flatten(), coerce.unwrap_or(false)))
+          Ok(SchemaType::from_parts(kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?, meta.flatten(), coerce.unwrap_or(false), fallback.flatten()))
         } else {
           let kind = SchemaKind::deserialize(serde::de::value::MapAccessDeserializer::new(PrependKey(Some(first_key), &mut map)))?;
           if let Some(extra) = map.next_key::<String>()? {

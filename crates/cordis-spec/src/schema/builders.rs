@@ -109,6 +109,10 @@ impl ObjectBuilder {
   pub fn with_default(self, default: ConfigValue) -> Self {
     self.mod_last(|f| f.default = Some(default))
   }
+  pub fn with_fallback(self, fallback: impl Into<ConfigValue>) -> Self {
+    let fb = fallback.into();
+    self.mod_last_schema(|s| s.set_fallback(fb))
+  }
   pub fn with_description(self, description: impl Into<String>) -> Self {
     self.mod_last(|f| f.description = Some(description.into()))
   }
@@ -264,17 +268,21 @@ impl SchemaType {
     self.mod_self(|s| s.meta_mut().default = Some(default))
   }
   pub fn with_defs(self, defs: impl IntoIterator<Item = (impl Into<String>, SchemaType)>) -> Self {
-    let Self { kind, meta, coerce, hooks, .. } = self;
+    let Self { kind, meta, coerce, hooks, fallback, .. } = self;
     match kind {
       SchemaKind::Defs { defs: mut e, root } => {
         e.extend(defs.into_iter().map(|(k, v)| (k.into(), v)));
-        Self { kind: SchemaKind::Defs { defs: e, root }, meta, coerce, hooks, compiled: OnceLock::new() }
+        Self { kind: SchemaKind::Defs { defs: e, root }, meta, coerce, hooks, fallback, compiled: OnceLock::new() }
       }
       kind => Self {
-        kind: SchemaKind::Defs { defs: defs.into_iter().map(|(k, v)| (k.into(), v)).collect(), root: Box::new(Self { kind, meta: None, coerce, hooks: Vec::new(), compiled: OnceLock::new() }) },
+        kind: SchemaKind::Defs {
+          defs: defs.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+          root: Box::new(Self { kind, meta: None, coerce, hooks: Vec::new(), fallback: None, compiled: OnceLock::new() }),
+        },
         meta,
         coerce: false,
         hooks,
+        fallback,
         compiled: OnceLock::new(),
       },
     }
@@ -317,7 +325,7 @@ impl SchemaType {
     self
   }
   pub fn merge(mut self, other: Self) -> Self {
-    let Self { kind: other_kind, hooks: other_hooks, .. } = other;
+    let Self { kind: other_kind, hooks: other_hooks, fallback: other_fallback, .. } = other;
     let SchemaKind::Object { fields: f, additional: a, min_properties: mn, max_properties: mx, dependent_required: d, dependent_schemas: ds } = self.kind_mut() else {
       return self;
     };
@@ -327,6 +335,9 @@ impl SchemaType {
       rd.into_iter().for_each(|(k, r)| merge_dep_reqs(d, k, r));
       ds.extend(rds);
       self.hooks.extend(other_hooks);
+      if other_fallback.is_some() {
+        self.fallback = other_fallback;
+      }
     }
     self
   }

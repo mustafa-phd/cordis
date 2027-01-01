@@ -5111,3 +5111,248 @@ fn all_of_kind_mask_preserves_pre_transform_kinds_in_union_and_one_of() {
   assert_eq!(fatal_after_coerce.validate(&cfg_val!("42")).unwrap_err().code, SchemaErrorCode::UnresolvedRef);
   assert_eq!(fatal_after_coerce.resolve(&cfg_val!("42")).unwrap_err().code, SchemaErrorCode::UnresolvedRef);
 }
+
+#[test]
+fn dependent_schemas_revalidates_mutated_primitives() {
+  // 1. Int mutated out of parent range (same ConfigValue::Int variant) must be rejected.
+  let int_dep = SchemaType::object()
+    .required_field("flag", SchemaType::boolean())
+    .required_field("count", s_ir(Some(0), Some(10)))
+    .dependent_schema("flag", SchemaType::object().lenient().optional_field("count", s_int().transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 100))).build())
+    .build();
+  let int_in = cfg_val!({ "flag" => true, "count" => 5 });
+  assert_err_path_contains(int_dep.validate(&int_in), "$.count", "above the maximum");
+  assert_err_path_contains(int_dep.resolve(&int_in), "$.count", "above the maximum");
+  assert_compiled_parity(&int_dep, &[int_in]);
+
+  // Int mutated within parent range succeeds and returns mutated value.
+  let int_ok_dep = SchemaType::object()
+    .required_field("flag", SchemaType::boolean())
+    .required_field("count", s_ir(Some(0), Some(10)))
+    .dependent_schema("flag", SchemaType::object().lenient().optional_field("count", s_int().transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 3))).build())
+    .build();
+  let int_ok_in = cfg_val!({ "flag" => true, "count" => 5 });
+  assert!(int_ok_dep.validate(&int_ok_in).is_ok());
+  assert_eq!(int_ok_dep.resolve(&int_ok_in).unwrap(), cfg_val!({ "flag" => true, "count" => 8 }));
+  assert_compiled_parity(&int_ok_dep, &[int_ok_in]);
+
+  // 2. Float mutated out of parent range or to NaN (same ConfigValue::Float variant) must be rejected.
+  let float_dep = SchemaType::object()
+    .required_field("flag", SchemaType::boolean())
+    .required_field("ratio", SchemaType::number_range(Some(0.0), Some(1.0)))
+    .dependent_schema("flag", SchemaType::object().lenient().optional_field("ratio", SchemaType::number().transform(|v| ConfigValue::Float(v.as_f64().unwrap() * 10.0))).build())
+    .build();
+  let float_in = cfg_val!({ "flag" => true, "ratio" => 0.5 });
+  assert_err_path_contains(float_dep.validate(&float_in), "$.ratio", "above the maximum");
+  assert_err_path_contains(float_dep.resolve(&float_in), "$.ratio", "above the maximum");
+  assert_compiled_parity(&float_dep, &[float_in]);
+
+  let nan_dep = SchemaType::object()
+    .required_field("flag", SchemaType::boolean())
+    .required_field("ratio", SchemaType::number_range(Some(0.0), Some(1.0)))
+    .dependent_schema("flag", SchemaType::object().lenient().optional_field("ratio", SchemaType::number().transform(|_| ConfigValue::Float(f64::NAN))).build())
+    .build();
+  let nan_in = cfg_val!({ "flag" => true, "ratio" => 0.5 });
+  assert_eq!(nan_dep.validate(&nan_in).unwrap_err().code, SchemaErrorCode::NonFiniteNumber);
+  assert_eq!(nan_dep.resolve(&nan_in).unwrap_err().code, SchemaErrorCode::NonFiniteNumber);
+
+  // 3. Bool mutated to violate parent literal(true) (same ConfigValue::Bool variant) must be rejected.
+  let bool_dep = SchemaType::object()
+    .required_field("flag", SchemaType::boolean())
+    .required_field("enabled", SchemaType::literal(true))
+    .dependent_schema("flag", SchemaType::object().lenient().optional_field("enabled", SchemaType::boolean().transform(|v| ConfigValue::Bool(!v.as_bool().unwrap()))).build())
+    .build();
+  let bool_in = cfg_val!({ "flag" => true, "enabled" => true });
+  assert_eq!(bool_dep.validate(&bool_in).unwrap_err().code, SchemaErrorCode::ConstMismatch);
+  assert_eq!(bool_dep.resolve(&bool_in).unwrap_err().code, SchemaErrorCode::ConstMismatch);
+  assert_compiled_parity(&bool_dep, &[bool_in]);
+
+  // 4. String mutated outside parent enum constraint must be rejected.
+  let str_dep = SchemaType::object()
+    .required_field("flag", SchemaType::boolean())
+    .required_field("role", SchemaType::one_of(["admin", "user"]))
+    .dependent_schema("flag", SchemaType::object().lenient().optional_field("role", s_str().transform(|_| cfg_val!("guest"))).build())
+    .build();
+  let str_in = cfg_val!({ "flag" => true, "role" => "user" });
+  assert_eq!(str_dep.validate(&str_in).unwrap_err().code, SchemaErrorCode::EnumMismatch);
+  assert_eq!(str_dep.resolve(&str_in).unwrap_err().code, SchemaErrorCode::EnumMismatch);
+  assert_compiled_parity(&str_dep, &[str_in]);
+
+  // 5. Dependent schema transforming root object into a non-object must be rejected.
+  let root_dep = SchemaType::object().required_field("flag", SchemaType::boolean()).dependent_schema("flag", SchemaType::object().lenient().build().transform(|_| cfg_val!(42))).build();
+  let root_in = cfg_val!({ "flag" => true });
+  assert_eq!(root_dep.validate(&root_in).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+  assert_eq!(root_dep.resolve(&root_in).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+}
+
+#[test]
+fn all_of_transformed_and_defaulted_branches() {
+  let parse_int = SchemaType::string().try_transform(|v, _| match v {
+    ConfigValue::String(s) => s.trim().parse::<i64>().ok().map(ConfigValue::Int),
+    _ => None,
+  });
+
+  // 1. Earlier branch transforms String -> Int, later branch transforms Int -> Int + 1.
+  let chain_tf = SchemaType::all_of([parse_int.clone(), s_ir(Some(0), Some(100)).transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 1))]);
+  assert!(chain_tf.validate(&cfg_val!("42")).is_ok());
+  assert_eq!(chain_tf.resolve(&cfg_val!("42")).unwrap(), cfg_val!(43));
+  assert_eq!(chain_tf.validate(&cfg_val!("150")).unwrap_err().code, SchemaErrorCode::Maximum);
+  assert_eq!(chain_tf.resolve(&cfg_val!("bad")).unwrap_err().code, SchemaErrorCode::Custom);
+  assert_compiled_parity(&chain_tf, &[cfg_val!("42"), cfg_val!("150"), cfg_val!("bad")]);
+
+  // 2. Earlier branch transforms object field String -> Int, later branch injects default.
+  let obj_tf_then_def =
+    SchemaType::all_of([SchemaType::object().required_field("n", parse_int).lenient().build(), SchemaType::object().field_with_default("b", s_int(), cfg_val!(7)).lenient().build()]);
+  let obj_in = cfg_val!({ "n" => "42" });
+  assert!(obj_tf_then_def.validate(&obj_in).is_ok());
+  assert_eq!(obj_tf_then_def.resolve(&obj_in).unwrap(), cfg_val!({ "n" => 42, "b" => 7 }));
+  assert_compiled_parity(&obj_tf_then_def, &[obj_in]);
+
+  // 3. Earlier branch validates prefix & strips it, later branch uppercases.
+  let strip_then_upper = SchemaType::all_of([s_str().starts_with("pre_").transform(|v| ConfigValue::String(v.as_str().unwrap().strip_prefix("pre_").unwrap().to_owned())), s_str().to_uppercase()]);
+  assert!(strip_then_upper.validate(&cfg_val!("pre_abc")).is_ok());
+  assert_eq!(strip_then_upper.resolve(&cfg_val!("pre_abc")).unwrap(), cfg_val!("ABC"));
+  assert_eq!(strip_then_upper.validate(&cfg_val!("nope")).unwrap_err().code, SchemaErrorCode::StartsWith);
+  assert_compiled_parity(&strip_then_upper, &[cfg_val!("pre_abc"), cfg_val!("nope")]);
+
+  // 4. Earlier branch constrains value, later branch coerces (integer_range before coerce_integer).
+  let range_before_coerce = SchemaType::all_of([s_ir(Some(0), Some(100)), SchemaType::coerce_integer()]);
+  assert!(range_before_coerce.validate(&cfg_val!("42")).is_ok());
+  assert_eq!(range_before_coerce.resolve(&cfg_val!("42")).unwrap(), cfg_val!(42));
+  assert_eq!(range_before_coerce.validate(&cfg_val!("150")).unwrap_err().code, SchemaErrorCode::Maximum);
+  assert_eq!(range_before_coerce.resolve(&cfg_val!(150)).unwrap_err().code, SchemaErrorCode::Maximum);
+  assert_eq!(range_before_coerce.validate(&cfg_val!("abc")).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+  assert_compiled_parity(&range_before_coerce, &[cfg_val!("42"), cfg_val!(42), cfg_val!("150"), cfg_val!(150), cfg_val!("abc")]);
+
+  // 5. AllOf([constraint, coerce]) inside Union and OneOf preserves pre-transform kind mask.
+  let union_late_coerce = SchemaType::union([range_before_coerce.clone(), SchemaType::boolean()]);
+  assert!(union_late_coerce.validate(&cfg_val!("42")).is_ok());
+  assert_eq!(union_late_coerce.resolve(&cfg_val!("42")).unwrap(), cfg_val!(42));
+  assert_eq!(union_late_coerce.resolve(&cfg_val!(true)).unwrap(), cfg_val!(true));
+  assert_eq!(union_late_coerce.validate(&cfg_val!("150")).unwrap_err().code, SchemaErrorCode::UnionNoMatch);
+  assert_compiled_parity(&union_late_coerce, &[cfg_val!("42"), cfg_val!(true), cfg_val!("150")]);
+
+  // 6. Earlier branch checks starts_with, later branch trims & lowercases.
+  let affix_before_norm = SchemaType::all_of([s_str().starts_with("hi"), s_str().trim().to_lowercase()]);
+  assert!(affix_before_norm.validate(&cfg_val!("  HI THERE  ")).is_ok());
+  assert_eq!(affix_before_norm.resolve(&cfg_val!("  HI THERE  ")).unwrap(), cfg_val!("hi there"));
+  assert_eq!(affix_before_norm.validate(&cfg_val!("  BYE  ")).unwrap_err().code, SchemaErrorCode::StartsWith);
+  assert_compiled_parity(&affix_before_norm, &[cfg_val!("  HI THERE  "), cfg_val!("  BYE  ")]);
+
+  // 7. Earlier branch requires field `b`, later branch provides default for `b`.
+  let req_before_default =
+    SchemaType::all_of([SchemaType::object().required_field("a", s_int()).required_field("b", s_int()).build(), SchemaType::object().field_with_default("b", s_int(), cfg_val!(42)).lenient().build()]);
+  let partial = cfg_val!({ "a" => 1 });
+  assert_eq!(req_before_default.validate(&partial).unwrap_err().code, SchemaErrorCode::MissingRequired);
+  assert_eq!(req_before_default.resolve(&partial).unwrap(), cfg_val!({ "a" => 1, "b" => 42 }));
+  assert_compiled_parity(&req_before_default, &[partial, cfg_val!({ "a" => 1, "b" => 9 })]);
+
+  // 8. Deferred earlier branch that also injects a default respects strictness of later branch.
+  let deferred_def_lenient = SchemaType::all_of([
+    SchemaType::object().required_field("a", s_int()).field_with_default("b", s_int(), cfg_val!(1)).lenient().build(),
+    SchemaType::object().field_with_default("a", s_int(), cfg_val!(2)).lenient().build(),
+  ]);
+  assert_eq!(deferred_def_lenient.resolve(&cfg_val!({})).unwrap(), cfg_val!({ "a" => 2, "b" => 1 }));
+
+  let deferred_def_strict = SchemaType::all_of([
+    SchemaType::object().required_field("a", s_int()).field_with_default("b", s_int(), cfg_val!(1)).lenient().build(),
+    SchemaType::object().field_with_default("a", s_int(), cfg_val!(2)).build(),
+  ]);
+  assert_eq!(deferred_def_strict.resolve(&cfg_val!({})).unwrap_err().code, SchemaErrorCode::UnknownField);
+
+  // 9. Non-transformed earlier branch still rejects violating later transform.
+  let non_tf_violated = SchemaType::all_of([s_str().trim(), s_str().ends_with("HI"), s_str().to_lowercase()]);
+  assert_eq!(non_tf_violated.validate(&cfg_val!("  HI  ")).unwrap_err().code, SchemaErrorCode::EndsWith);
+  assert_eq!(non_tf_violated.resolve(&cfg_val!("  HI  ")).unwrap_err().code, SchemaErrorCode::EndsWith);
+}
+
+#[test]
+fn validation_fallback_combinator() {
+  // 1. Primitive fallback: valid values pass through zero-copy; invalid values recover fallback.
+  let port = s_ir(Some(1), Some(65535)).fallback(8080_i64);
+  assert_eq!(port.fallback_value(), Some(&cfg_val!(8080)));
+  let valid_port = cfg_val!(3000);
+  assert!(port.validate(&valid_port).is_ok());
+  assert!(matches!(port.resolve_cow(&valid_port).unwrap(), Cow::Borrowed(v) if v == &cfg_val!(3000)));
+  for bad in [cfg_val!("bad"), cfg_val!(-5), cfg_val!(70000), cfg_val!(null), cfg_val!(true)] {
+    assert!(port.validate(&bad).is_ok(), "expected fallback validate ok for {bad:?}");
+    assert_eq!(port.resolve(&bad).unwrap(), cfg_val!(8080));
+    assert!(matches!(port.resolve_cow(&bad).unwrap(), Cow::Owned(v) if v == cfg_val!(8080)));
+    assert_eq!(port.resolve_owned(bad).unwrap(), cfg_val!(8080));
+  }
+  assert_compiled_parity(&port, &[cfg_val!(3000), cfg_val!("bad"), cfg_val!(-5), cfg_val!(null)]);
+
+  // 2. Per-field recovery inside Objects (both SchemaType::fallback and ObjectBuilder::with_fallback).
+  let cfg_schema = SchemaType::object()
+    .required_field("host", s_str().non_empty())
+    .field_with_default("port", s_ir(Some(1), Some(65535)), cfg_val!(8080))
+    .with_fallback(8080_i64)
+    .optional_field("retries", s_ir(Some(0), Some(5)).fallback(2_i64))
+    .build();
+  let bad_port_good_host = cfg_val!({ "host" => "localhost", "port" => "oops", "retries" => 99 });
+  assert!(cfg_schema.validate(&bad_port_good_host).is_ok());
+  assert_eq!(cfg_schema.resolve(&bad_port_good_host).unwrap(), cfg_val!({ "host" => "localhost", "port" => 8080, "retries" => 2 }));
+  // Missing field with both default and fallback gets default on resolve.
+  let missing_port = cfg_val!({ "host" => "localhost" });
+  assert_eq!(cfg_schema.resolve(&missing_port).unwrap(), cfg_val!({ "host" => "localhost", "port" => 8080 }));
+  // Invalid non-fallback sibling field still fails with exact path and code.
+  let bad_host = cfg_val!({ "host" => "", "port" => "oops" });
+  assert_eq!(cfg_schema.validate(&bad_host).unwrap_err().code, SchemaErrorCode::MinLength);
+  assert_err_path_contains(cfg_schema.resolve(&bad_host), "$.host", "shorter than 1");
+  assert_compiled_parity(&cfg_schema, &[bad_port_good_host, missing_port, bad_host]);
+
+  // 3. Composition with coerce, trim, refine, pipe, Array(unique_items), and Union.
+  let coerced_fb = SchemaType::coerce_integer().fallback(42_i64);
+  assert_eq!(coerced_fb.resolve(&cfg_val!("10")).unwrap(), cfg_val!(10));
+  assert_eq!(coerced_fb.resolve(&cfg_val!("abc")).unwrap(), cfg_val!(42));
+
+  let trimmed_fb = s_str().trim().non_empty().fallback("anon");
+  assert_eq!(trimmed_fb.resolve(&cfg_val!("  ok  ")).unwrap(), cfg_val!("ok"));
+  assert_eq!(trimmed_fb.resolve(&cfg_val!("   ")).unwrap(), cfg_val!("anon"));
+
+  let refined_fb = s_ir(Some(1), Some(10)).refine(|v| v.as_i64().is_some_and(|n| n % 2 == 0), "must be even").fallback(2_i64);
+  assert_eq!(refined_fb.resolve(&cfg_val!(4)).unwrap(), cfg_val!(4));
+  assert_eq!(refined_fb.resolve(&cfg_val!(3)).unwrap(), cfg_val!(2));
+  assert_eq!(refined_fb.resolve(&cfg_val!("x")).unwrap(), cfg_val!(2));
+
+  let piped_fb = s_ir(Some(1), Some(10)).fallback(5_i64).pipe(s_ir(Some(1), Some(10)));
+  assert!(piped_fb.validate(&cfg_val!("bad")).is_ok());
+  assert_eq!(piped_fb.resolve(&cfg_val!("bad")).unwrap(), cfg_val!(5));
+
+  let unique_fb_arr = SchemaType::array(s_int().fallback(0_i64)).unique_items(true).build();
+  assert_eq!(unique_fb_arr.resolve(&cfg_val!(["a", 1])).unwrap(), cfg_val!([0, 1]));
+  assert_eq!(unique_fb_arr.validate(&cfg_val!(["a", "b"])).unwrap_err().code, SchemaErrorCode::UniqueItems);
+  assert_eq!(unique_fb_arr.resolve(&cfg_val!(["a", "b"])).unwrap_err().code, SchemaErrorCode::UniqueItems);
+
+  // Union with fallback variant matches any kind via kind mask = 63.
+  let union_fb = SchemaType::union([SchemaType::boolean(), s_int().fallback(0_i64)]);
+  assert_eq!(union_fb.resolve(&cfg_val!(true)).unwrap(), cfg_val!(true));
+  assert_eq!(union_fb.resolve(&cfg_val!("anything")).unwrap(), cfg_val!(0));
+  assert_compiled_parity(&union_fb, &[cfg_val!(true), cfg_val!(7), cfg_val!("anything")]);
+
+  // Tagged-like union where tag field has fallback must not bypass fallback via tagged fast-path.
+  let pseudo_tagged = SchemaType::union([
+    SchemaType::object().required_field("kind", SchemaType::literal("a").fallback("a")).required_field("x", s_int()).build(),
+    SchemaType::object().required_field("kind", SchemaType::literal("b")).required_field("y", s_str()).build(),
+  ]);
+  assert_eq!(pseudo_tagged.resolve(&cfg_val!({ "kind" => "wrong", "x" => 1 })).unwrap(), cfg_val!({ "kind" => "a", "x" => 1 }));
+
+  // 4. Fatal errors (UnresolvedRef, MaxDepthExceeded) MUST NOT be swallowed by fallback.
+  let unresolved_fb = SchemaType::ref_def("missing").fallback(0_i64);
+  assert_eq!(unresolved_fb.validate(&cfg_val!(1)).unwrap_err().code, SchemaErrorCode::UnresolvedRef);
+  assert_eq!(unresolved_fb.resolve(&cfg_val!(1)).unwrap_err().code, SchemaErrorCode::UnresolvedRef);
+
+  let (deep_s, deep_v) = wrap_arr(s_int(), cfg_val!(1), MAX_SCHEMA_DEPTH + 1);
+  let deep_fb = deep_s.fallback(0_i64);
+  assert_eq!(deep_fb.validate(&deep_v).unwrap_err().code, SchemaErrorCode::MaxDepthExceeded);
+  assert_eq!(deep_fb.resolve(&deep_v).unwrap_err().code, SchemaErrorCode::MaxDepthExceeded);
+
+  // 5. Postcard round-trip, Clone, PartialEq, Debug, and with_defs preservation.
+  assert_postcard_rt(&port);
+  assert_postcard_rt(&cfg_schema);
+  assert_eq!(port.clone(), port);
+  assert_ne!(port, s_ir(Some(1), Some(65535)));
+  assert!(format!("{port:?}").contains("fallback"));
+  let defs_fb = SchemaType::ref_def("n").with_def("n", s_int()).fallback(9_i64);
+  assert_eq!(defs_fb.resolve(&cfg_val!("bad")).unwrap(), cfg_val!(9));
+}
