@@ -75,7 +75,11 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       &str_or_arr,
     );
     let b = add_opt(b, "max_provided_services maxProvidedServices", &u);
-    let b = add_opt(b, "name fs_root fsRoot profile blake3 expected_blake3", &s);
+    let b = add_opt(b, "name fs_root fsRoot profile blake3 expected_blake3 messaging_queue_group messagingQueueGroup", &s);
+    let msg_topic_obj = add_opt(SchemaType::object().field("topic", s(), true), "queue_group queueGroup", &s).build();
+    let msg_topic_item = SchemaType::union([s(), msg_topic_obj]);
+    let msg_topic_field = SchemaType::union([msg_topic_item.clone(), arr(msg_topic_item)]);
+    let b = add_opt(b, "messaging_topics messagingTopics", &|| msg_topic_field.clone());
     let route_obj = add_opt(SchemaType::object().field("method", opt(s()), false).field("path", s(), true), "max_body_bytes maxBodyBytes", &u).build();
     let route_item = SchemaType::union([s(), route_obj]);
     let route_field = SchemaType::union([route_item.clone(), arr(route_item)]);

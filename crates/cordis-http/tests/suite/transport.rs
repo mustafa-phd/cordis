@@ -3180,6 +3180,7 @@ http_test!(typed_error_codes_cover_all_variants_and_wire_paths, {
     (HttpErrorCode::ResponseBodyTooLarge, "RESPONSE_BODY_TOO_LARGE", false),
     (HttpErrorCode::HeaderSectionTooLarge, "HEADER_SECTION_TOO_LARGE", false),
     (HttpErrorCode::ProtocolError, "PROTOCOL_ERROR", false),
+    (HttpErrorCode::IoError, "IO_ERROR", false),
   ];
   for (code, expected_str, retryable) in all {
     assert_eq!(code.as_str(), expected_str);
@@ -3196,6 +3197,7 @@ http_test!(typed_error_codes_cover_all_variants_and_wire_paths, {
     assert_eq!(err.is_response_body_too_large(), code == HttpErrorCode::ResponseBodyTooLarge);
     assert_eq!(err.is_header_section_too_large(), code == HttpErrorCode::HeaderSectionTooLarge);
     assert_eq!(err.is_protocol(), code == HttpErrorCode::ProtocolError);
+    assert_eq!(err.is_io(), code == HttpErrorCode::IoError);
     #[cfg(feature = "json")]
     {
       let json = serde_json::to_string(&code).unwrap();

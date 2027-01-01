@@ -62,7 +62,7 @@ pub(super) fn map_http_error(err: &HttpError) -> ErrorCode {
     Some(HttpErrorCode::ProtocolError | HttpErrorCode::DecodeError) => ErrorCode::HttpProtocolError,
     Some(HttpErrorCode::Aborted) => ErrorCode::ConnectionTerminated,
     Some(HttpErrorCode::ConfigError) => ErrorCode::ConfigurationError,
-    Some(HttpErrorCode::StatusError | HttpErrorCode::NetworkError) | None => ErrorCode::InternalError(None),
+    Some(HttpErrorCode::StatusError | HttpErrorCode::NetworkError | HttpErrorCode::IoError) | None => ErrorCode::InternalError(None),
   }
 }
 

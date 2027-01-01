@@ -1,3 +1,6 @@
+use crate::common::common_wat::{
+  WAT_CLI_RUN_EXPORT, WAT_CLI_STDOUT, WAT_IO_ERROR, WAT_STREAMS_OUT_BWF, build_wasi_cli_command_wasm, build_wasi_cli_echo_wasm, build_wasi_cli_exit_code_wasm, build_wasi_cli_stdio_wasm,
+};
 use crate::common::{TempDir, assert_err_contains, bmap, build_static_plugin_wasm, keygen, ps, sv, wr};
 use cordis_cli::{CliAction, CliError, RunWasmOptions, WorkerConfig, extract_global_options, parse_args, run_wasm_command_with_io, show_command_help};
 use cordis_package_wasm::{WasmWasiPreopenDir, WasmWasiPreopenMode};
@@ -6,282 +9,13 @@ use std::io::Write as _;
 #[cfg(feature = "builder")]
 use std::process::{Command, Stdio};
 
-const WAT_IO_ERROR: &str = r#"(import "wasi:io/error@0.2.0" (instance $io_err (export "error" (type $io_error_t (sub resource))))) (alias export $io_err "error" (type $error))"#;
-const WAT_CLI_RUN_EXPORT: &str = r#"(alias core export $i "run" (core func $c_run)) (func $f_run (result (result)) (canon lift (core func $c_run))) (instance $run_inst (export "run" (func $f_run))) (export "wasi:cli/run@0.2.0" (instance $run_inst))"#;
-
-fn echo_wasi_component_wasm() -> Vec<u8> {
-  let wat = format!(
-    r#"
-    (component
-      {WAT_IO_ERROR}
-      (import "wasi:io/streams@0.2.0" (instance $streams
-        (alias outer 1 $error (type $se))
-        (type $serr_def (variant (case "last-operation-failed" (own $se)) (case "closed")))
-        (export "stream-error" (type $serr (eq $serr_def)))
-        (export "input-stream" (type $in (sub resource)))
-        (export "output-stream" (type $out (sub resource)))
-        (export "[method]input-stream.blocking-read" (func
-          (param "self" (borrow $in))
-          (param "len" u64)
-          (result (result (list u8) (error $serr)))))
-        (export "[method]output-stream.blocking-write-and-flush" (func
-          (param "self" (borrow $out))
-          (param "contents" (list u8))
-          (result (result (error $serr)))))
-      ))
-      (alias export $streams "input-stream" (type $in_stream))
-      (alias export $streams "output-stream" (type $out_stream))
-      (import "wasi:cli/stdin@0.2.0" (instance $stdin
-        (alias outer 1 $in_stream (type $ist))
-        (export "input-stream" (type $ist2 (eq $ist)))
-        (export "get-stdin" (func (result (own $ist2))))
-      ))
-      (import "wasi:cli/stdout@0.2.0" (instance $stdout
-        (alias outer 1 $out_stream (type $ost))
-        (export "output-stream" (type $ost2 (eq $ost)))
-        (export "get-stdout" (func (result (own $ost2))))
-      ))
-      (import "wasi:cli/environment@0.2.0" (instance $env
-        (export "get-arguments" (func (result (list string))))
-        (export "get-environment" (func (result (list (tuple string string)))))
-      ))
-      (core module $mem_mod
-        (memory (export "memory") 2)
-        (global $bump (mut i32) (i32.const 16384))
-        (func (export "realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
-          (local $ptr i32)
-          (local.set $ptr (i32.and (i32.add (global.get $bump) (i32.sub (local.get $align) (i32.const 1))) (i32.xor (i32.sub (local.get $align) (i32.const 1)) (i32.const -1))))
-          (global.set $bump (i32.add (local.get $ptr) (local.get $new_sz)))
-          (local.get $ptr)
-        )
-        (data (i32.const 1024) "stdin=")
-        (data (i32.const 1040) "\nargs=")
-        (data (i32.const 1056) "\nenv=")
-        (data (i32.const 1072) ",")
-        (data (i32.const 1080) "=")
-        (data (i32.const 1088) "\n")
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias core export $mem_inst "realloc" (core func $realloc))
-      (alias export $stdin "get-stdin" (func $get_in))
-      (alias export $stdout "get-stdout" (func $get_out))
-      (alias export $streams "[method]input-stream.blocking-read" (func $read_fn))
-      (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $write_fn))
-      (alias export $env "get-arguments" (func $get_args))
-      (alias export $env "get-environment" (func $get_env))
-      (core func $c_in (canon lower (func $get_in)))
-      (core func $c_out (canon lower (func $get_out)))
-      (core func $c_read (canon lower (func $read_fn) (memory $mem) (realloc $realloc)))
-      (core func $c_write (canon lower (func $write_fn) (memory $mem)))
-      (core func $c_args (canon lower (func $get_args) (memory $mem) (realloc $realloc)))
-      (core func $c_env (canon lower (func $get_env) (memory $mem) (realloc $realloc)))
-      (core module $m
-        (import "w" "memory" (memory 2))
-        (import "w" "get-stdin" (func $get_stdin (result i32)))
-        (import "w" "get-stdout" (func $get_stdout (result i32)))
-        (import "w" "read" (func $read (param i32 i64 i32)))
-        (import "w" "write" (func $write (param i32 i32 i32 i32)))
-        (import "w" "get-args" (func $get_args (param i32)))
-        (import "w" "get-env" (func $get_env (param i32)))
-        (func (export "run") (result i32)
-          (local $out i32)
-          (local $in i32)
-          (local $ptr i32)
-          (local $len i32)
-          (local $i i32)
-          (local $entry i32)
-          (local.set $out (call $get_stdout))
-          (local.set $in (call $get_stdin))
-
-          (call $write (local.get $out) (i32.const 1024) (i32.const 6) (i32.const 4096))
-          (call $read (local.get $in) (i64.const 256) (i32.const 2048))
-          (if (i32.eqz (i32.load8_u (i32.const 2048)))
-            (then
-              (call $write (local.get $out) (i32.load (i32.const 2052)) (i32.load (i32.const 2056)) (i32.const 4096))
-            )
-          )
-
-          (call $write (local.get $out) (i32.const 1040) (i32.const 6) (i32.const 4096))
-          (call $get_args (i32.const 2100))
-          (local.set $ptr (i32.load (i32.const 2100)))
-          (local.set $len (i32.load (i32.const 2104)))
-          (local.set $i (i32.const 0))
-          (block $args_done
-            (loop $args_loop
-              (br_if $args_done (i32.ge_u (local.get $i) (local.get $len)))
-              (if (i32.gt_u (local.get $i) (i32.const 0))
-                (then (call $write (local.get $out) (i32.const 1072) (i32.const 1) (i32.const 4096)))
-              )
-              (local.set $entry (i32.add (local.get $ptr) (i32.mul (local.get $i) (i32.const 8))))
-              (call $write (local.get $out) (i32.load (local.get $entry)) (i32.load (i32.add (local.get $entry) (i32.const 4))) (i32.const 4096))
-              (local.set $i (i32.add (local.get $i) (i32.const 1)))
-              (br $args_loop)
-            )
-          )
-
-          (call $write (local.get $out) (i32.const 1056) (i32.const 5) (i32.const 4096))
-          (call $get_env (i32.const 2120))
-          (local.set $ptr (i32.load (i32.const 2120)))
-          (local.set $len (i32.load (i32.const 2124)))
-          (local.set $i (i32.const 0))
-          (block $env_done
-            (loop $env_loop
-              (br_if $env_done (i32.ge_u (local.get $i) (local.get $len)))
-              (if (i32.gt_u (local.get $i) (i32.const 0))
-                (then (call $write (local.get $out) (i32.const 1072) (i32.const 1) (i32.const 4096)))
-              )
-              (local.set $entry (i32.add (local.get $ptr) (i32.mul (local.get $i) (i32.const 16))))
-              (call $write (local.get $out) (i32.load (local.get $entry)) (i32.load (i32.add (local.get $entry) (i32.const 4))) (i32.const 4096))
-              (call $write (local.get $out) (i32.const 1080) (i32.const 1) (i32.const 4096))
-              (call $write (local.get $out) (i32.load (i32.add (local.get $entry) (i32.const 8))) (i32.load (i32.add (local.get $entry) (i32.const 12))) (i32.const 4096))
-              (local.set $i (i32.add (local.get $i) (i32.const 1)))
-              (br $env_loop)
-            )
-          )
-          (call $write (local.get $out) (i32.const 1088) (i32.const 1) (i32.const 4096))
-          (i32.const 0)
-        )
-      )
-      (core instance $i (instantiate $m (with "w" (instance
-        (export "memory" (memory $mem))
-        (export "get-stdin" (func $c_in))
-        (export "get-stdout" (func $c_out))
-        (export "read" (func $c_read))
-        (export "write" (func $c_write))
-        (export "get-args" (func $c_args))
-        (export "get-env" (func $c_env))
-      ))))
-      {WAT_CLI_RUN_EXPORT}
-    )
-  "#
-  );
-  wat::parse_str(&wat).expect("parse echo WASI component WAT")
-}
-
-fn stdio_wasi_component_wasm() -> Vec<u8> {
-  let wat = format!(
-    r#"
-    (component
-      {WAT_IO_ERROR}
-      (import "wasi:io/streams@0.2.0" (instance $streams
-        (alias outer 1 $error (type $se))
-        (type $serr_def (variant (case "last-operation-failed" (own $se)) (case "closed")))
-        (export "stream-error" (type $serr (eq $serr_def)))
-        (export "output-stream" (type $out (sub resource)))
-        (export "[method]output-stream.blocking-write-and-flush" (func
-          (param "self" (borrow $out))
-          (param "contents" (list u8))
-          (result (result (error $serr)))))
-      ))
-      (alias export $streams "output-stream" (type $out_stream))
-      (import "wasi:cli/stdout@0.2.0" (instance $stdout
-        (alias outer 1 $out_stream (type $ost))
-        (export "output-stream" (type $ost2 (eq $ost)))
-        (export "get-stdout" (func (result (own $ost2))))
-      ))
-      (import "wasi:cli/stderr@0.2.0" (instance $stderr
-        (alias outer 1 $out_stream (type $est))
-        (export "output-stream" (type $est2 (eq $est)))
-        (export "get-stderr" (func (result (own $est2))))
-      ))
-      (core module $mem_mod
-        (memory (export "memory") 1)
-        (data (i32.const 1024) "out-line\n")
-        (data (i32.const 1100) "err-line\n")
-      )
-      (core instance $mem_inst (instantiate $mem_mod))
-      (alias core export $mem_inst "memory" (core memory $mem))
-      (alias export $stdout "get-stdout" (func $get_out))
-      (alias export $stderr "get-stderr" (func $get_err))
-      (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $write_fn))
-      (core func $c_out (canon lower (func $get_out)))
-      (core func $c_err (canon lower (func $get_err)))
-      (core func $c_write (canon lower (func $write_fn) (memory $mem)))
-      (core module $m
-        (import "w" "memory" (memory 1))
-        (import "w" "get-stdout" (func $get_stdout (result i32)))
-        (import "w" "get-stderr" (func $get_stderr (result i32)))
-        (import "w" "write" (func $write (param i32 i32 i32 i32)))
-        (func (export "run") (result i32)
-          (call $write (call $get_stdout) (i32.const 1024) (i32.const 9) (i32.const 2048))
-          (call $write (call $get_stderr) (i32.const 1100) (i32.const 9) (i32.const 2064))
-          (i32.const 0)
-        )
-      )
-      (core instance $i (instantiate $m (with "w" (instance
-        (export "memory" (memory $mem))
-        (export "get-stdout" (func $c_out))
-        (export "get-stderr" (func $c_err))
-        (export "write" (func $c_write))
-      ))))
-      {WAT_CLI_RUN_EXPORT}
-    )
-  "#
-  );
-  wat::parse_str(&wat).expect("parse stdio WASI component WAT")
-}
-
-fn exit_code_wasi_component_wasm(code: u8) -> Vec<u8> {
-  let wat = format!(
-    r#"
-    (component
-      (import "wasi:cli/exit@0.2.0" (instance $exit
-        (export "exit-with-code" (func (param "status-code" u8)))
-      ))
-      (alias export $exit "exit-with-code" (func $exit_fn))
-      (core func $c_exit (canon lower (func $exit_fn)))
-      (core module $m
-        (import "w" "exit" (func $exit (param i32)))
-        (func (export "run") (result i32)
-          (call $exit (i32.const {code}))
-          (i32.const 0)
-        )
-      )
-      (core instance $i (instantiate $m (with "w" (instance (export "exit" (func $c_exit))))))
-      {WAT_CLI_RUN_EXPORT}
-    )
-  "#
-  );
-  wat::parse_str(&wat).expect("parse exit-code WASI component WAT")
-}
-
-fn err_return_wasi_component_wasm() -> Vec<u8> {
-  let wat = format!(
-    r#"
-    (component
-      (core module $m
-        (func (export "run") (result i32) (i32.const 1))
-      )
-      (core instance $i (instantiate $m))
-      {WAT_CLI_RUN_EXPORT}
-    )
-  "#
-  );
-  wat::parse_str(&wat).expect("parse err-return WASI component WAT")
-}
-
 fn preopen_probe_wasi_component_wasm() -> Vec<u8> {
   let wat = format!(
     r#"
     (component
       {WAT_IO_ERROR}
-      (import "wasi:io/streams@0.2.0" (instance $streams
-        (alias outer 1 $error (type $se))
-        (type $serr_def (variant (case "last-operation-failed" (own $se)) (case "closed")))
-        (export "stream-error" (type $serr (eq $serr_def)))
-        (export "output-stream" (type $out (sub resource)))
-        (export "[method]output-stream.blocking-write-and-flush" (func
-          (param "self" (borrow $out))
-          (param "contents" (list u8))
-          (result (result (error $serr)))))
-      ))
-      (alias export $streams "output-stream" (type $out_stream))
-      (import "wasi:cli/stdout@0.2.0" (instance $stdout
-        (alias outer 1 $out_stream (type $ost))
-        (export "output-stream" (type $ost2 (eq $ost)))
-        (export "get-stdout" (func (result (own $ost2))))
-      ))
+      {WAT_STREAMS_OUT_BWF}
+      {WAT_CLI_STDOUT}
       (import "wasi:filesystem/types@0.2.0" (instance $ft
         (export "descriptor" (type $descriptor (sub resource)))
         (type $filesize' u64)
@@ -513,7 +247,7 @@ async fn run_wasm_command_with_io_handles_args_env_stdin_preopens_signatures_and
   let mount_dir = dir.path().join("data");
   std::fs::create_dir_all(&mount_dir).unwrap();
   wr(mount_dir.join("hello.txt"), b"hi-from-dir");
-  wr(&echo_path, echo_wasi_component_wasm());
+  wr(&echo_path, build_wasi_cli_echo_wasm());
   wr(&preopen_path, preopen_probe_wasi_component_wasm());
   wr(&plugin_path, cordis_plugin_world_wasm());
 
@@ -595,10 +329,10 @@ fn cordis_binary_run_wasm_cli_end_to_end() {
   let exit42_path = dir.path().join("exit42.wasm");
   let err1_path = dir.path().join("err1.wasm");
   let plugin_path = dir.path().join("plugin.wasm");
-  wr(&echo_path, echo_wasi_component_wasm());
-  wr(&stdio_path, stdio_wasi_component_wasm());
-  wr(&exit42_path, exit_code_wasi_component_wasm(42));
-  wr(&err1_path, err_return_wasi_component_wasm());
+  wr(&echo_path, build_wasi_cli_echo_wasm());
+  wr(&stdio_path, build_wasi_cli_stdio_wasm("out-line\n", "err-line\n"));
+  wr(&exit42_path, build_wasi_cli_exit_code_wasm(42));
+  wr(&err1_path, build_wasi_cli_command_wasm("", "(i32.const 1)", ""));
   wr(&plugin_path, cordis_plugin_world_wasm());
 
   // 1. Piped stdin + guest flags (including -q / --verbose) + --env + --env-allow.
@@ -654,7 +388,7 @@ async fn run_wasm_command_with_io_enforces_manifest_allowed_env_ceiling() {
   let dir = TempDir::new("cordis-run-wasm-env-ceiling");
   let echo_path = dir.path().join("echo.wasm");
   let manifest_path = dir.path().join("echo.manifest.postcard");
-  wr(&echo_path, echo_wasi_component_wasm());
+  wr(&echo_path, build_wasi_cli_echo_wasm());
 
   let manifest = cordis_package_wasm::WasmPluginManifest::new("echo-tool").with_allowed_env(["ALLOWED_KEY"]);
   wr(&manifest_path, postcard::to_allocvec(&manifest).unwrap());
@@ -798,7 +532,7 @@ fn cordis_binary_run_wasm_applies_manifest_max_payload_bytes_to_piped_stdin() {
   let bin = env!("CARGO_BIN_EXE_cordis");
   let echo_path = dir.path().join("echo.wasm");
   let manifest_path = dir.path().join("echo.manifest.postcard");
-  wr(&echo_path, echo_wasi_component_wasm());
+  wr(&echo_path, build_wasi_cli_echo_wasm());
 
   let mut manifest = cordis_package_wasm::WasmPluginManifest::new("stdin-bounded");
   manifest.limits = Some(cordis_package_wasm::WasmManifestLimits { max_payload_bytes: Some(256), ..Default::default() });

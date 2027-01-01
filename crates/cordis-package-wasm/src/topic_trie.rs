@@ -61,7 +61,7 @@ pub fn validate_queue_group(group: &str) -> Result<(), String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn is_wildcard_topic_pattern(pattern: &str) -> bool {
+fn is_wildcard_topic_pattern(pattern: &str) -> bool {
   pattern.as_bytes().iter().any(|&b| b == b'*' || b == b'>')
 }
 

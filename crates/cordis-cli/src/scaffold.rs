@@ -312,7 +312,10 @@ fn push_polyglot_src_files(lang: PluginLang, tpl: BuiltinTemplate, out: &mut Vec
     )],
     (BuiltinTemplate::WasiMessagingHandler, PluginLang::Go) => &[
       tf("go.mod", SHARED_GO_MOD),
-      tf("main.go", "package main\n\n// Implement wasi:messaging/incoming-handler using generated bindings from {{project_name}}/internal/gen/wasi/messaging/*.\nfunc main() {}\n"),
+      tf(
+        "main.go",
+        "package main\n\nimport (\n\t\"go.bytecodealliance.org/cm\"\n\t\"{{project_name}}/internal/gen/wasi/messaging/incoming-handler\"\n\t\"{{project_name}}/internal/gen/wasi/messaging/types\"\n)\n\nfunc init() {\n\tincominghandler.Exports.Handle = func(message types.Message) cm.Result[types.ErrorShape, struct{}, types.Error] {\n\t\tmessage.ResourceDrop()\n\t\treturn cm.OK[cm.Result[types.ErrorShape, struct{}, types.Error]](struct{}{})\n\t}\n}\n\nfunc main() {}\n",
+      ),
     ],
     (BuiltinTemplate::WasiMessagingHandler, PluginLang::Js) => &[tf("package.json", SHARED_JS_PACKAGE_JSON), tf("src/plugin.js", "export const incomingHandler = {\n  handle(_message) {},\n};\n")],
     (BuiltinTemplate::WasiMessagingHandler, PluginLang::Ts) => {

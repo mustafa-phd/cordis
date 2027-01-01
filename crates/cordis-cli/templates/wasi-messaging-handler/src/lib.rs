@@ -20,7 +20,7 @@ pub struct Handler;
 impl MessagingHandler for Handler {
     fn handle(message: Message) -> Result<(), MessagingError> {
         let reply_bytes = format_reply_payload(message.topic().as_deref(), &message.data());
-        let reply = Message::new(reply_bytes).with_content_type("text/plain");
+        let reply = Message::new(&reply_bytes).with_content_type("text/plain");
         message.reply(reply)
     }
 }

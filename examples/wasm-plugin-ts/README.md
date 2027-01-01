@@ -22,14 +22,15 @@ npm run build
 
 ## Using with `cordis build` and `cordis dev`
 
-Configure a custom `build` command and `watch_extensions` in `cordis.yml` (the built-in `toolchain:` presets in `cordis-cli` are `auto` and `rust`):
+The sibling [`cordis.yml`](./cordis.yml) uses the built-in `toolchain: ts` preset (supported presets: `auto`, `rust`, `c`, `cpp`, `go`, `js`, `ts`, `python`):
 
 ```yaml
-- id: wasm-plugin-ts
+- id: cordis-example-wasm-plugin-ts
   name: ./build/cordis_example_wasm_plugin_ts.wasm
   source: .
+  toolchain: ts
+  wit_dir: ./wit
   profile: polyglot
-  build: ['npm', 'run', 'build']
   watch_extensions: ['ts', 'mts', 'cts', 'wit']
   allowed_provides: [example]
   allowed_events: [lifecycle:disposed]

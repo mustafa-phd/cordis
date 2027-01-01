@@ -198,10 +198,18 @@ fn collect_plugins<'a>(v: &'a ConfigValue, out: &mut Vec<(Option<&'a str>, &'a s
   });
 }
 fn validate_wasm_decl_entry(name: &str, decl: &ConfigValue, mut on_err: impl FnMut(&'static str, String)) {
+  let messaging_topics = crate::wasm_host::parse_decl_wasi_messaging_topics(decl).inspect_err(|e| on_err("invalid_config", e.to_string())).ok();
   match crate::wasm_host::parse_decl_wasm_manifest(decl) {
     Ok(m) => {
       _ = m.config_schema.as_ref().map(|s| crate::wasm_host::validate_decl_wasm_config(name, decl.get("config"), s).inspect_err(|e| on_err("invalid_config", e.to_string())));
       _ = decl.get("config").map(|c| crate::wasm_host::config_value_to_wire(c).inspect_err(|e| on_err("invalid_config", e.to_string())));
+      let has_inline_allowlist = [Some(decl), decl.get("manifest")]
+        .into_iter()
+        .flatten()
+        .any(|v| ["allowed_messaging_topics", "allowedMessagingTopics"].into_iter().any(|k| v.get(k).is_some_and(|val| !matches!(val, ConfigValue::Null))));
+      if has_inline_allowlist && let Some(topics) = messaging_topics.as_deref() {
+        _ = crate::wasm_host::validate_decl_wasi_messaging_topics(topics, &m).inspect_err(|e| on_err("invalid_config", e.to_string()));
+      }
     }
     Err(e) => on_err("invalid_config", e.to_string()),
   }

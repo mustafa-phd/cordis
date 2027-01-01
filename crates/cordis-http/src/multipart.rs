@@ -202,7 +202,7 @@ impl Part {
           Some((Ok(chunk), (Some(file), next_rem)))
         }
         Err(err) => {
-          let http_err = HttpError::new(format!("failed to read multipart file: {err}"), Some(HttpErrorCode::NetworkError), None, None, None, None, None).with_cause(err);
+          let http_err = HttpError::new(format!("failed to read multipart file: {err}"), Some(HttpErrorCode::IoError), None, None, None, None, None).with_cause(err);
           Some((Err(http_err), (None, remaining)))
         }
       }

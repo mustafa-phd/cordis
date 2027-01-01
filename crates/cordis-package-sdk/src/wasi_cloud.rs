@@ -1520,6 +1520,10 @@ pub mod messaging {
   }
 
   impl Message {
+    pub fn with_content_type(mut self, content_type: &str) -> Self {
+      self.set_content_type(content_type);
+      self
+    }
     pub fn from_text(text: &str) -> Self {
       let mut msg = Self::new(text.as_bytes());
       msg.set_content_type("text/plain; charset=utf-8");
@@ -1548,6 +1552,9 @@ pub mod messaging {
     }
     pub fn reply_bytes(self, data: &[u8]) -> Result<(), MessagingError> {
       self.reply(Self::new(data))
+    }
+    pub fn reply_text(self, text: &str) -> Result<(), MessagingError> {
+      self.reply(Self::from_text(text))
     }
     pub fn reply_postcard<T: Serialize + ?Sized>(self, value: &T) -> Result<(), MessagingError> {
       self.reply(Self::from_postcard(value)?)

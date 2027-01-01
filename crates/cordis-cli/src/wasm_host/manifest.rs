@@ -24,6 +24,7 @@ enum F {
   AnyObj,
   StrArr,
   StrOrArr,
+  StrObjOrArr,
   Inject,
   Enum(&'static [&'static str]),
 }
@@ -61,6 +62,10 @@ impl F {
       Self::AnyObj => SchemaType::object().lenient().build(),
       Self::StrArr => sa(),
       Self::StrOrArr => SchemaType::union([s(), sa()]),
+      Self::StrObjOrArr => {
+        let item = SchemaType::union([s(), SchemaType::object().lenient().build()]);
+        SchemaType::union([item.clone(), SchemaType::array(item).build()])
+      }
       Self::Inject => SchemaType::union([s(), sa(), SchemaType::object().lenient().build()]),
       Self::Enum(vs) => SchemaType::one_of(vs.iter().copied()),
     }
@@ -310,6 +315,26 @@ fn builtin_schemas() -> &'static [SchemaType; 2] {
         SchemaField::new("wasi", F::AnyObj, false, Some("WASI capability policy")),
         SchemaField::new("inject", F::Inject, false, Some("Host services injected into the plugin")),
         SchemaField::new("profile", F::Enum(&["minimal", "standard", "polyglot"]), false, None),
+        SchemaField::new("allowed_events", F::StrOrArr, false, Some("Allowed event topics for the WASM plugin")),
+        SchemaField::new("allowed_outbound_hosts", F::StrOrArr, false, Some("Allowed outbound HTTP hosts for the WASM plugin")),
+        SchemaField::new("allowed_env", F::StrOrArr, false, Some("Allowed environment variables for the WASM plugin")),
+        SchemaField::new("allowed_kv_stores", F::StrOrArr, false, Some("Allowed WASI key-value stores for the WASM plugin")),
+        SchemaField::new("allowed_blob_containers", F::StrOrArr, false, Some("Allowed WASI blobstore containers for the WASM plugin")),
+        SchemaField::new("allowed_variables", F::StrOrArr, false, Some("Allowed WASI config variables for the WASM plugin")),
+        SchemaField::new("allowed_provides", F::StrOrArr, false, Some("Allowed Cordis services provided by the WASM plugin")),
+        SchemaField::new("allowed_messaging_topics", F::StrOrArr, false, Some("Allowed WASI messaging topic patterns for the WASM plugin")),
+        SchemaField::new("messaging_topics", F::StrObjOrArr, false, Some("Declarative WASI messaging topic subscriptions")),
+        SchemaField::new("messaging_queue_group", F::Str, false, Some("Default WASI messaging queue group for subscriptions")),
+        SchemaField::new("routes", F::StrObjOrArr, false, Some("Declarative WASI HTTP routes")),
+        SchemaField::new("config_schema", F::AnyObj, false, Some("Inline WASM plugin configuration schema")),
+        SchemaField::new("blake3", F::Str, false, Some("Expected BLAKE3 digest of the .wasm artifact")),
+        SchemaField::new("manifest", F::AnyObj, false, Some("Inline WASM plugin manifest overrides")),
+        SchemaField::new("source", F::Str, false, Some("Inline WASM plugin source directory")),
+        SchemaField::new("toolchain", F::Enum(&["auto", "rust", "c", "cpp", "go", "js", "ts", "python"]), false, None),
+        SchemaField::new("world", F::Enum(&["plugin", "wasi-http", "wasi-cloud", "wasi-messaging-handler"]), false, None),
+        SchemaField::new("wit_dir", F::Str, false, Some("WIT directory path relative to `source`")),
+        SchemaField::new("watch_extensions", F::StrOrArr, false, None),
+        SchemaField::new("build", F::StrOrArr, false, None),
       ],
     );
     let plugin_build = build_object_schema(
@@ -512,6 +537,7 @@ fn parse_decl_wasi_messaging_topic_entry(item: &ConfigValue) -> Result<(&str, Op
   match item {
     ConfigValue::String(s) => Ok((s.as_str(), None)),
     ConfigValue::Object(obj) => {
+      reject_unknown_keys(obj, &["topic", "queue_group", "queueGroup"]).map_err(|e| cerr(format!("WASI_MESSAGING_TOPIC_INVALID: {e}")))?;
       let topic = match obj.get("topic") {
         Some(ConfigValue::String(s)) => s.as_str(),
         Some(other) => return Err(cerr(format!("WASI_MESSAGING_TOPIC_INVALID: expected string for topic, got {}", other.kind()))),
