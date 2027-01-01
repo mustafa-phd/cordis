@@ -56,6 +56,7 @@ pub use services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LO
 pub mod prelude {
   #[cfg(feature = "ssr")]
   pub use crate::ssr;
+  pub use crate::wasi_cloud::messaging::MessagingHandler;
   #[cfg(feature = "json")]
   pub use crate::wasi_http::Json;
   pub use crate::wasi_http::{HttpError, HttpHandler, HttpHeaders, IntoErrorResponse, IntoResponse, Method, Request, Response, Scheme, StreamingHttpHandler, StreamingRequest, StreamingResponse};
@@ -63,8 +64,8 @@ pub mod prelude {
     ConfigEncoding, ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpRequestEnvelope,
     HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpStreamingRequestEnvelope, KvStore, Logger, MAX_CONFIG_DECODE_DEPTH, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV,
     SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WireConfigValue, call, call_raw, debug, decode, decode_bounded,
-    decode_bounded_with_depth, emit, emit_raw, encode, encode_bounded, env, error, export_http_handler, export_plugin, export_streaming_http_handler, format, fs, http, http_handler, info, kv, log,
-    log_fmt, logger, on, on_dispose, on_raw, plugin, provide, register_callback, register_callback_raw, rpc, rpc_log, server, streaming_http_handler, timer, trace, unregister_callback, variables,
-    vec, warn, wasi_cloud, wasi_http, wasi_log,
+    decode_bounded_with_depth, emit, emit_raw, encode, encode_bounded, env, error, export_http_handler, export_messaging_handler, export_plugin, export_streaming_http_handler, format, fs, http,
+    http_handler, info, kv, log, log_fmt, logger, messaging_handler, on, on_dispose, on_raw, plugin, provide, register_callback, register_callback_raw, rpc, rpc_log, server, streaming_http_handler,
+    timer, trace, unregister_callback, variables, vec, warn, wasi_cloud, wasi_http, wasi_log,
   };
 }
