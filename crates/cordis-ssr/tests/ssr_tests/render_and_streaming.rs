@@ -12397,3 +12397,230 @@ function createEnv() {
     &[("CORDIS_RUNTIME_JS", extract_script(&html))],
   );
 }
+
+#[tokio::test]
+async fn ns_scope_foreign_base_bounds_foreign_template_and_raw_across_foreign_object() {
+  let nonce = "foForeignBaseNonce1";
+  let opts = RenderOptions::new().with_nonce(nonce);
+
+  // 1. Outer <svg><template> must not leak into <foreignObject> HTML or nested <svg>, and must restore after </foreignObject>.
+  let tmpl_page = document(
+    "en",
+    h("head").child(title("ForeignTmplBase")),
+    h("body").children([
+      raw("<svg><template><foreignObject>"),
+      head([h("meta").attr("name", "fo-tmpl-hoist").attr("content", "1")]),
+      island("FoTmplIsland", vec![], Some(ClientDirective::Load), h("span").text("fo-ok")).module_url("/static/fo-tmpl.js"),
+      suspense(h("span").text("fo-tmpl-loading"), async { h("b").text("fo-tmpl-ready") }),
+      raw("<svg>"),
+      head([h("meta").attr("name", "nested-svg-tmpl-hoist").attr("content", "1")]),
+      island("NestedSvgTmplIsland", vec![], Some(ClientDirective::Load), h("g")).module_url("/static/nested-svg-tmpl.js"),
+      suspense(h("text").text("nested-tmpl-loading"), async { h("text").text("nested-tmpl-ready") }),
+      raw("</svg>"),
+      raw("</foreignObject>"),
+      head([h("meta").attr("name", "outer-tmpl-suppressed").attr("content", "1")]),
+      island("OuterTmplIsland", vec![], Some(ClientDirective::Load), h("g")).module_url("/static/outer-tmpl.js"),
+      raw("</template></svg>"),
+    ]),
+  );
+  let tmpl_html = drain_to_string(render_stream_with_options(tmpl_page, opts.clone())).await;
+  let tmpl_head_end = tmpl_html.find("</head>").expect("closing head");
+  let tmpl_head = &tmpl_html[..tmpl_head_end];
+  assert_contains_all(
+    tmpl_head,
+    &[
+      r#"<meta name="fo-tmpl-hoist" content="1">"#, r#"<meta name="nested-svg-tmpl-hoist" content="1">"#, r#"<link rel="modulepreload" href="/static/fo-tmpl.js">"#,
+      r#"<link rel="modulepreload" href="/static/nested-svg-tmpl.js">"#,
+    ],
+  );
+  assert_not_contains_any(tmpl_head, &[r#"name="outer-tmpl-suppressed""#, r#"href="/static/outer-tmpl.js""#]);
+  assert_contains_all(&tmpl_html, &[r#"data-cordis-s="#, "fo-tmpl-ready", "nested-tmpl-ready"]);
+
+  // 2. Outer <svg><style> and <svg><script> must not suppress nonces, head hoisting, modulepreload, or Suspense inside <foreignObject> or nested <svg>, and must restore after </foreignObject>.
+  for raw_tag in ["style", "script"] {
+    let raw_page = document(
+      "en",
+      h("head").child(title("ForeignRawBase")),
+      h("body").children([
+        raw(format!("<svg><{raw_tag}><foreignObject>")),
+        head([h("meta").attr("name", "fo-raw-hoist").attr("content", "1")]),
+        h("script").text("window.__fo_html=1"),
+        island("FoRawIsland", vec![], Some(ClientDirective::Load), h("span").text("raw-ok")).module_url("/static/fo-raw.js"),
+        suspense(h("span").text("fo-raw-loading"), async { h("b").text("fo-raw-ready") }),
+        raw("<svg>"),
+        head([h("meta").attr("name", "nested-svg-raw-hoist").attr("content", "1")]),
+        h("script").text("window.__nested_svg_raw=1"),
+        h("style").text(".nested-raw{color:blue}"),
+        island("NestedSvgRawIsland", vec![], Some(ClientDirective::Load), h("g")).module_url("/static/nested-svg-raw.js"),
+        suspense(h("text").text("nested-raw-loading"), async { h("text").text("nested-raw-ready") }),
+        raw("</svg>"),
+        raw("</foreignObject>"),
+        head([h("meta").attr("name", "outer-raw-suppressed").attr("content", "1")]),
+        h("script").text("window.__outer_raw_suppressed=1"),
+        suspense(h("text").text("outer-raw-fallback"), async { h("text").text("outer-raw-ready") }),
+        raw(format!("</{raw_tag}></svg>")),
+      ]),
+    );
+    let raw_html = drain_to_string(render_stream_with_options(raw_page, opts.clone())).await;
+    let head_end = raw_html.find("</head>").expect("closing head");
+    let head_slice = &raw_html[..head_end];
+    assert_contains_all(
+      head_slice,
+      &[
+        r#"<meta name="fo-raw-hoist" content="1">"#, r#"<meta name="nested-svg-raw-hoist" content="1">"#, r#"<link rel="modulepreload" href="/static/fo-raw.js">"#,
+        r#"<link rel="modulepreload" href="/static/nested-svg-raw.js">"#,
+      ],
+    );
+    assert!(!head_slice.contains(r#"name="outer-raw-suppressed""#), "{raw_tag}: outer foreign raw must restore head hoist suppression after </foreignObject>");
+    assert_contains_all(
+      &raw_html,
+      &[
+        &format!(r#"<script nonce="{nonce}">window.__fo_html=1</script>"#),
+        &format!(r#"<script nonce="{nonce}">window.__nested_svg_raw=1</script>"#),
+        &format!(r#"<style nonce="{nonce}">.nested-raw{{color:blue}}</style>"#),
+        r#"<script>window.__outer_raw_suppressed=1</script>"#,
+        "fo-raw-ready",
+        "nested-raw-ready",
+      ],
+    );
+    assert!(!raw_html.contains(&format!(r#"<script nonce="{nonce}">window.__outer_raw_suppressed=1</script>"#)), "{raw_tag}: outer foreign raw must restore nonce suppression after </foreignObject>");
+    assert!(raw_html.matches("data-cordis-s=").count() >= 2, "{raw_tag}: suspense slots inside <foreignObject> and nested <svg> must emit markers");
+    assert!(!raw_html.contains("outer-raw-ready"), "{raw_tag}: suspense after </foreignObject> inside outer foreign raw must stay suppressed (fallback only)");
+    assert!(raw_html.contains("outer-raw-fallback"), "{raw_tag}: outer foreign raw suspense should render fallback inline");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn island_runtime_reconnect_async_dynamic_import_and_observer_lifecycle() {
+  let html = render_sync(doc([h("title").text("Island Reconnect")], [make_island("SyncRecon", Some(ClientDirective::Load))]));
+  run_node_vm_modules(
+    r#"
+(async () => {
+  // 1. Sync mount -> disconnect -> reconnect fires cordis:hydrate and runs cleanup once per cycle
+  {
+    const env = createIslandEnv({ readyState: 'complete' });
+    const log = [];
+    env.sandbox.$cordisRegisterIsland('SyncRecon', (_el, _props, meta) => {
+      log.push('mount');
+      meta.onUnmount(() => log.push('hook'));
+      return () => log.push('ret');
+    });
+    const el = env.mount({ 'data-cordis-island': 'SyncRecon', 'data-cordis-props': '' });
+    assert.equal(env.docEvents.filter((e) => e.type === 'cordis:hydrate' && e.detail.name === 'SyncRecon').length, 1);
+    env.unmount(el);
+    assert.equal(env.docEvents.filter((e) => e.type === 'cordis:unmount' && e.detail.name === 'SyncRecon').length, 1);
+    el.isConnected = true;
+    el.connectedCallback();
+    assert.equal(env.docEvents.filter((e) => e.type === 'cordis:hydrate' && e.detail.name === 'SyncRecon').length, 2);
+    env.unmount(el);
+    assert.deepEqual(log, ['mount', 'hook', 'ret', 'mount', 'hook', 'ret']);
+    assert.equal(env.docEvents.filter((e) => e.type === 'cordis:unmount' && e.detail.name === 'SyncRecon').length, 2);
+  }
+
+  // 2. Async mount interrupted by disconnect -> immediate reconnect guards stale promise and hydrates new mount
+  {
+    const env = createIslandEnv({ readyState: 'complete' });
+    const resolvers = [];
+    const log = [];
+    let gen = 0;
+    env.sandbox.$cordisRegisterIsland('AsyncRecon', (_el, _props, meta) => {
+      const id = ++gen;
+      log.push('start:' + id);
+      meta.onUnmount(() => log.push('pre:' + id));
+      return new Promise((r) => resolvers.push(r));
+    });
+    const el = env.mount({ 'data-cordis-island': 'AsyncRecon', 'data-cordis-props': '' });
+    env.unmount(el);
+    el.isConnected = true;
+    el.connectedCallback();
+    assert.equal(resolvers.length, 2);
+    // Stale generation 1 resolves after reconnect: must run its cleanup immediately and not hydrate
+    resolvers[0](() => log.push('ret:1'));
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(log, ['start:1', 'pre:1', 'start:2', 'ret:1']);
+    assert.equal(el._k, 0, 'stale async mount must not mark reconnected island hydrated');
+    assert.equal(env.docEvents.filter((e) => e.type === 'cordis:hydrate' && e.detail.name === 'AsyncRecon').length, 0);
+    // Active generation 2 resolves: must hydrate cleanly
+    resolvers[1](() => log.push('ret:2'));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(el._k, 1);
+    assert.equal(env.docEvents.filter((e) => e.type === 'cordis:hydrate' && e.detail.name === 'AsyncRecon').length, 1);
+    env.unmount(el);
+    assert.deepEqual(log, ['start:1', 'pre:1', 'start:2', 'ret:1', 'pre:2', 'ret:2']);
+    assert.equal(env.docEvents.filter((e) => e.type === 'cordis:unmount' && e.detail.name === 'AsyncRecon').length, 1);
+  }
+
+  // 3. Dynamic module load stale generation guard: disconnect during pending import(u) -> reconnect ignores stale reject/resolve
+  {
+    const deferred = new Map();
+    const env = createIslandEnv({
+      readyState: 'complete',
+      moduleLoader: (u) => new Promise((res, rej) => deferred.set(u, { res, rej })),
+    });
+    let hydrated = 0;
+    const el = env.mount({
+      'data-cordis-island': 'DynRecon',
+      'data-cordis-url': '/static/dyn-stale-fail.js',
+      'data-cordis-props': '',
+    });
+    assert.ok(deferred.has('/static/dyn-stale-fail.js'));
+    env.unmount(el);
+    el._attrs['data-cordis-url'] = '/static/dyn-fresh-ok.js';
+    el.isConnected = true;
+    el.connectedCallback();
+    assert.ok(deferred.has('/static/dyn-fresh-ok.js'));
+
+    // Stale import from before disconnect rejects: must NOT error or clear active _l
+    deferred.get('/static/dyn-stale-fail.js').rej(new Error('stale network failure'));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(el._l, '/static/dyn-fresh-ok.js', 'stale import rejection must not clobber active module load');
+    assert.equal(env.docEvents.filter((e) => e.type === 'cordis:hydrate-error').length, 0);
+
+    // Fresh import resolves: reconnected island hydrates cleanly
+    deferred.get('/static/dyn-fresh-ok.js').res({ default: () => { hydrated++; } });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(hydrated, 1);
+    assert.equal(env.docEvents.filter((e) => e.type === 'cordis:hydrate' && e.detail.name === 'DynRecon').length, 1);
+    assert.equal(env.docEvents.filter((e) => e.type === 'cordis:hydrate-error').length, 0);
+  }
+
+  // 4. Observer re-registration on reconnect (client="visible" / IntersectionObserver)
+  {
+    const env = createIslandEnv({ readyState: 'complete' });
+    let mounts = 0;
+    let cleanups = 0;
+    env.sandbox.$cordisRegisterIsland('VisRecon', () => {
+      mounts++;
+      return () => { cleanups++; };
+    });
+    const el = env.mount({
+      'data-cordis-island': 'VisRecon',
+      'data-cordis-client': 'visible',
+      'data-cordis-props': '',
+    });
+    assert.equal(env.ioCalls.length, 1);
+    assert.equal(env.ioCalls[0].disconnected, false);
+    assert.equal(mounts, 0);
+    env.ioCalls[0].trigger(true);
+    assert.equal(mounts, 1);
+    assert.equal(env.ioCalls[0].disconnected, true);
+
+    env.unmount(el);
+    assert.equal(cleanups, 1);
+
+    el.isConnected = true;
+    el.connectedCallback();
+    assert.equal(env.ioCalls.length, 2, 'reconnecting visible island must register a fresh IntersectionObserver');
+    assert.equal(env.ioCalls[1].disconnected, false);
+    assert.equal(mounts, 1, 'reconnected visible island must wait for intersection before hydrating');
+    env.ioCalls[1].trigger(true);
+    assert.equal(mounts, 2);
+    assert.equal(env.ioCalls[1].disconnected, true);
+    assert.equal(env.docEvents.filter((e) => e.type === 'cordis:hydrate' && e.detail.name === 'VisRecon').length, 2);
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    &[("CORDIS_RUNTIME_JS", extract_script(&html))],
+  );
+}
