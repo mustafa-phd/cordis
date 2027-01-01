@@ -74,8 +74,10 @@ pub mod loader {
     BlobBackend, BlobContainerMetadata, BlobObjectId, BlobObjectMetadata, BlobQuotaConfig, BlobReadStream, BlobStore, BlobWriteStream, BrokerMessage, BrokerRequestOptions,
     DEFAULT_MAX_BLOB_CONTAINER_BYTES, DEFAULT_MAX_BLOB_CONTAINERS, DEFAULT_MAX_BLOB_IN_FLIGHT_STREAMS, DEFAULT_MAX_BLOB_NAME_BYTES, DEFAULT_MAX_BLOB_OBJECT_BYTES,
     DEFAULT_MAX_BLOB_OBJECTS_PER_CONTAINER, DEFAULT_MAX_BLOB_TOTAL_BYTES, DEFAULT_MAX_BLOB_TOTAL_OBJECTS, DEFAULT_MAX_MESSAGING_EXPECTED_REPLIES, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES,
-    DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS, DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS, FsBlobBackend, MemoryBlobBackend, MemoryMessagingBackend, MessagingBackend, MessagingBroker, MessagingError,
-    MessagingSubscription, validate_blob_name,
+    DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS, DEFAULT_MAX_SQL_CONCURRENT_QUERIES, DEFAULT_MAX_SQL_DB_NAME_BYTES, DEFAULT_MAX_SQL_PARAMS, DEFAULT_MAX_SQL_QUERY_BYTES, DEFAULT_MAX_SQL_QUERY_TIMEOUT_MS,
+    DEFAULT_MAX_SQL_RESULT_BYTES, DEFAULT_MAX_SQL_RESULT_ROWS, DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS, DEFAULT_SQL_QUERY_TIMEOUT_MS, FsBlobBackend, MemoryBlobBackend, MemoryMessagingBackend,
+    MessagingBackend, MessagingBroker, MessagingError, MessagingSubscription, SqlBackend, SqlColumn, SqlError, SqlExecuteResult, SqlFuture, SqlQuotaConfig, SqlRowSet, SqlStore, SqlValue,
+    validate_blob_name, validate_sql_database_name,
   };
   #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
   pub use crate::stores::{KvBackend, KvBatchMutation, KvLoadedEntry, KvLoadedState, KvMutation, KvMutationRef, KvStore, PostcardWalBackend, VariablesStore};

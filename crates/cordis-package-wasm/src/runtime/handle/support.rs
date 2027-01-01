@@ -98,6 +98,7 @@ pub struct CompiledWasmPlugin {
   pub(in crate::runtime) digest: Blake3Hash,
   pub(in crate::runtime) signer_key_id: Option<Blake3Hash>,
   pub(in crate::runtime) provenance_signer_key_id: Option<Blake3Hash>,
+  pub(in crate::runtime) provenance_finished_on_unix_secs: Option<u64>,
   pub(in crate::runtime) verified_provenance_policy: Option<Arc<crate::signature::SlsaProvenancePolicy>>,
   pub(in crate::runtime) verified_provenance_subject: Option<String>,
   pub(in crate::runtime) verified_manifest_digest: Option<Blake3Hash>,

@@ -394,6 +394,21 @@ impl KvStore {
     }
     backend.compact_live_if_needed(&mut || self.collect_loaded_state(backend))
   }
+  fn for_each_sorted_entry<'a>(g: &'a StoreBucket, mut f: impl FnMut(&'a str, &'a KvEntry)) {
+    if let Some(ref sorted) = g.sorted_keys {
+      for key in sorted {
+        if let Some(entry) = g.entries.get(key) {
+          f(key.as_ref(), entry);
+        }
+      }
+    } else {
+      let mut pairs: Vec<(&str, &KvEntry)> = g.entries.iter().map(|(k, v)| (k.as_ref(), v)).collect();
+      pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+      for (key, entry) in pairs {
+        f(key, entry);
+      }
+    }
+  }
   fn collect_loaded_state(&self, backend: &Arc<dyn KvBackend>) -> KvLoadedState {
     let mut now: Option<Instant> = None;
     let (is_default, included_per_store, excluded_per_store) = {
@@ -431,7 +446,7 @@ impl KvStore {
         continue;
       }
       let cur = *now.get_or_insert_with(|| self.inner.now());
-      let mut push_loaded = |key: &str, entry: &KvEntry| {
+      Self::for_each_sorted_entry(&g, |key, entry| {
         if entry.expires_at.is_some_and(|exp| exp <= cur) {
           return;
         }
@@ -442,20 +457,7 @@ impl KvStore {
           expires_at_unix_ms: self.inner.expires_at_to_unix_ms(cur, entry.expires_at),
           version: entry.version,
         });
-      };
-      if let Some(ref sorted) = g.sorted_keys {
-        for key in sorted {
-          if let Some(entry) = g.entries.get(key) {
-            push_loaded(key.as_ref(), entry);
-          }
-        }
-      } else {
-        let mut live: Vec<(&str, &KvEntry)> = g.entries.iter().map(|(k, v)| (k.as_ref(), v)).collect();
-        live.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for (key, entry) in live {
-          push_loaded(key, entry);
-        }
-      }
+      });
     }
     KvLoadedState { entries, store_versions }
   }
@@ -610,9 +612,7 @@ impl KvStore {
     self.with_entry(store, key, |e| f(e.map(|e| e.value.as_ref())))
   }
   pub fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
-    let res = self.set_ref(&store, &key, value, ttl_ms);
-    drop((store, key));
-    res
+    self.set_ref(&store, &key, value, ttl_ms)
   }
   pub(crate) fn set_ref(&self, store: &str, key: &str, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
     if ttl_ms == Some(0) {
@@ -693,9 +693,7 @@ impl KvStore {
     Ok(self.finish_write(backend, outcome, compact))
   }
   pub fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
-    let res = self.increment_ref(&store, &key, delta, ttl_ms);
-    drop((store, key));
-    res
+    self.increment_ref(&store, &key, delta, ttl_ms)
   }
   pub(crate) fn increment_ref(&self, store: &str, key: &str, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
     let backend = self.inner.backend_for(store);
@@ -745,9 +743,7 @@ impl KvStore {
     self.with_entry(store, key, |e| e.map(|e| KvVersionedValue { value: e.value.to_vec(), version: e.version }))
   }
   pub fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
-    let res = self.compare_and_swap_ref(&store, &key, expected_version, value, ttl_ms);
-    drop((store, key));
-    res
+    self.compare_and_swap_ref(&store, &key, expected_version, value, ttl_ms)
   }
   pub(crate) fn compare_and_swap_ref(&self, store: &str, key: &str, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
     let backend = self.inner.backend_for(store);

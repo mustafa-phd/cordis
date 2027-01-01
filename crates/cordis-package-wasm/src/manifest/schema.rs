@@ -69,7 +69,8 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       b,
       concat!(
         "events allowed_events allowedEvents allowed_outbound_hosts allowedOutboundHosts ", "allowed_env allowedEnv allowed_kv_stores allowedKvStores ",
-        "allowed_variables allowedVariables allowed_provides allowedProvides ", "allowed_blob_containers allowedBlobContainers ", "allowed_messaging_topics allowedMessagingTopics"
+        "allowed_variables allowedVariables allowed_provides allowedProvides ", "allowed_blob_containers allowedBlobContainers ", "allowed_messaging_topics allowedMessagingTopics ",
+        "allowed_sql_databases allowedSqlDatabases"
       ),
       &str_or_arr,
     );

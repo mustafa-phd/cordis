@@ -16,9 +16,9 @@ use super::{
   store::{CompiledWasiPolicy, WasmStoreState},
 };
 use crate::signature::{
-  DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, SlsaProvenancePolicy, TrustStore, VerifiedProvenanceCacheKey, VerifiedSigCacheKey, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy,
-  decode_wasm_envelope, manifest_canonical_digest, reject_unbound_policy_overrides, revalidate_cached_signer, verified_sig_cache_key, verify_wasm_envelope_cached_with_precomputed_digest,
-  verify_wasm_provenance_cached, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
+  CachedProvenance, DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, SlsaProvenancePolicy, TrustStore, VerifiedProvenanceCacheKey, VerifiedSigCacheKey, VerifiedWasmArtifact, WasmSignedEnvelope,
+  WasmTrustPolicy, decode_wasm_envelope, manifest_canonical_digest, map_provenance_err, reject_unbound_policy_overrides, revalidate_cached_signer_at, verified_sig_cache_key,
+  verify_wasm_envelope_cached_with_precomputed_digest_at, verify_wasm_provenance_cached_at, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
 };
 use crate::{
   abi::WasmLogSink,
@@ -85,6 +85,7 @@ struct PreparedWasmMeta {
   digest: Blake3Hash,
   signer: Option<Blake3Hash>,
   provenance_signer_key_id: Option<Blake3Hash>,
+  provenance_finished_on_unix_secs: Option<u64>,
   verified_provenance_policy: Option<Arc<SlsaProvenancePolicy>>,
   verified_provenance_subject: Option<String>,
   verified_manifest_digest: Option<Blake3Hash>,
@@ -132,6 +133,8 @@ pub struct WasmPluginLoader {
   blob_store: Option<crate::stores::BlobStore>,
   #[cfg(feature = "wasi-cloud")]
   messaging_broker: Option<crate::stores::MessagingBroker>,
+  #[cfg(feature = "wasi-cloud")]
+  sql_store: Option<crate::stores::SqlStore>,
   wasi_policy_error: Option<String>,
   fs_root: Option<Arc<str>>,
   log_sink: Option<WasmLogSink>,
@@ -143,7 +146,8 @@ pub struct WasmPluginLoader {
   trust_store_gen: Arc<AtomicU64>,
   verified_signatures: Arc<Mutex<LruCache<VerifiedSigCacheKey, ()>>>,
   provenance_policy: Option<Arc<SlsaProvenancePolicy>>,
-  verified_provenances: Arc<Mutex<LruCache<VerifiedProvenanceCacheKey, Blake3Hash>>>,
+  verified_provenances: Arc<Mutex<LruCache<VerifiedProvenanceCacheKey, CachedProvenance>>>,
+  clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
   ledger: Arc<Mutex<IntegrityLedger>>,
   component_cache: Arc<Mutex<LruCache<Blake3Hash, CachedCompiledPlugin>>>,
   in_flight: InFlightCompileMap,
@@ -166,6 +170,7 @@ impl PreparedWasmMeta {
       digest: self.digest,
       signer_key_id: self.signer,
       provenance_signer_key_id: self.provenance_signer_key_id,
+      provenance_finished_on_unix_secs: self.provenance_finished_on_unix_secs,
       verified_provenance_policy: self.verified_provenance_policy,
       verified_provenance_subject: self.verified_provenance_subject,
       verified_manifest_digest: self.verified_manifest_digest,
@@ -268,6 +273,8 @@ impl WasmPluginLoader {
       blob_store: None,
       #[cfg(feature = "wasi-cloud")]
       messaging_broker: None,
+      #[cfg(feature = "wasi-cloud")]
+      sql_store: None,
       wasi_policy_error: None,
       fs_root: None,
       log_sink,
@@ -280,21 +287,12 @@ impl WasmPluginLoader {
       verified_signatures: Arc::new(Mutex::new(LruCache::with_capacity(cap.clamp(64, 1024)))),
       provenance_policy: None,
       verified_provenances: Arc::new(Mutex::new(LruCache::with_capacity(cap.clamp(64, 1024)))),
+      clock: None,
       ledger: Arc::new(Mutex::new(IntegrityLedger::new())),
       component_cache: Arc::new(Mutex::new(LruCache::with_capacity(cap))),
       in_flight: Arc::default(),
       tick_epoch: built.tick_epoch,
     })
-  }
-  pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, h: I) -> Result<Self, WasmHostError> {
-    let caps = self.capability_ceiling.as_allowlist_mut();
-    *caps = std::mem::take(caps).with_allowed_outbound_hosts(h)?;
-    Ok(self)
-  }
-  pub fn with_allowed_messaging_topics<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, topics: I) -> Result<Self, WasmHostError> {
-    let caps = self.capability_ceiling.as_allowlist_mut();
-    *caps = std::mem::take(caps).with_allowed_messaging_topics(topics)?;
-    Ok(self)
   }
   pub fn with_fs_root(mut self, root: impl Into<String>) -> Result<Self, WasmHostError> {
     self.fs_root = Some(Arc::from(validate_fs_root(&root.into())?));
@@ -316,6 +314,17 @@ impl WasmPluginLoader {
     self.provenance_policy = Some(Arc::new(policy));
     self.verified_provenances = Arc::new(Mutex::new(LruCache::with_capacity(cap)));
     self
+  }
+  /// Overrides the Unix-second wall clock used for signature and SLSA provenance freshness checks.
+  pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+    self.clock = Some(clock);
+    self
+  }
+  pub(super) fn now_unix_secs(&self) -> Result<u64, WasmHostError> {
+    if let Some(ref clock) = self.clock {
+      return Ok(clock());
+    }
+    cordis_integrity::current_unix_secs("WasmPluginLoader::now_unix_secs").map_err(|e| WasmHostError::InvalidSignatureEnvelope { reason: e.to_string() })
   }
   #[cfg(feature = "wasi-http")]
   pub fn with_http_policy(mut self, policy: &super::http_policy::WasmHttpPolicy) -> Self {
@@ -364,6 +373,8 @@ impl WasmPluginLoader {
     with_blob_store(store: crate::stores::BlobStore) => blob_store = Some(store);
     #[cfg(feature = "wasi-cloud")]
     with_messaging_broker(broker: crate::stores::MessagingBroker) => messaging_broker = Some(broker);
+    #[cfg(feature = "wasi-cloud")]
+    with_sql_store(store: crate::stores::SqlStore) => sql_store = Some(store);
     with_trust_policy(p: WasmTrustPolicy) => trust_policy = p;
     with_capabilities(c: WasmCapabilitySet) => capability_ceiling = WasmCapabilityCeilingPolicy::Allowlist(c);
     with_per_plugin_capabilities(c: impl Into<Arc<HashMap<String, WasmCapabilitySet>>>) => capability_ceiling = WasmCapabilityCeilingPolicy::per_plugin(c);
@@ -383,6 +394,7 @@ impl WasmPluginLoader {
     #[cfg(feature = "wasi-cloud")] variables_store(&self) -> Option<&crate::stores::VariablesStore> => self.variables_store.as_ref();
     #[cfg(feature = "wasi-cloud")] blob_store(&self) -> Option<&crate::stores::BlobStore> => self.blob_store.as_ref();
     #[cfg(feature = "wasi-cloud")] messaging_broker(&self) -> Option<&crate::stores::MessagingBroker> => self.messaging_broker.as_ref();
+    #[cfg(feature = "wasi-cloud")] sql_store(&self) -> Option<&crate::stores::SqlStore> => self.sql_store.as_ref();
     wasi_policy(&self) -> &WasmWasiPolicy => &self.wasi_policy.policy;
     module_root(&self) -> Option<&Path> => self.module_root.as_deref();
     capabilities(&self) -> &WasmCapabilitySet => self.capability_ceiling.as_allowlist();
@@ -406,7 +418,7 @@ impl WasmPluginLoader {
   }
 }
 macro_rules! loader_cap_builders {
-  ($($fn:ident),+ $(,)?) => {
+  (infallible: $($fn:ident),+ $(,)?; fallible: $($ffn:ident),+ $(,)? $(;)?) => {
     impl WasmPluginLoader {
       $(
         pub fn $fn<I: IntoIterator<Item = S>, S: Into<String>>(mut self, items: I) -> Self {
@@ -415,17 +427,27 @@ macro_rules! loader_cap_builders {
           self
         }
       )+
+      $(
+        pub fn $ffn<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, items: I) -> Result<Self, WasmHostError> {
+          let caps = self.capability_ceiling.as_allowlist_mut();
+          *caps = std::mem::take(caps).$ffn(items)?;
+          Ok(self)
+        }
+      )+
     }
   };
 }
-loader_cap_builders!(with_allowed_inject, with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides, with_allowed_blob_containers);
+loader_cap_builders!(
+  infallible: with_allowed_inject, with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides, with_allowed_blob_containers, with_allowed_sql_databases;
+  fallible: with_allowed_outbound_hosts, with_allowed_messaging_topics;
+);
 impl WasmPluginLoader {
   fn verify_manifest_signature_with_store(
     &self, trust_store: &TrustStore, m: &WasmPluginManifest, digest: Blake3Hash, env: &WasmSignedEnvelope, manifest_digest: Blake3Hash,
   ) -> Result<VerifiedWasmArtifact, WasmHostError> {
     let trimmed = m.name.trim();
     let expected_name = (!trimmed.is_empty()).then_some(trimmed).filter(|_| env.body.plugin_name.is_some());
-    verify_wasm_envelope_cached_with_precomputed_digest(trust_store, digest, env, expected_name, Some(m.name.as_str()), Some(manifest_digest), &self.verified_signatures)
+    verify_wasm_envelope_cached_with_precomputed_digest_at(trust_store, digest, env, expected_name, Some(m.name.as_str()), Some(manifest_digest), self.now_unix_secs()?, &self.verified_signatures)
   }
   fn manifest_signature_eligible_for_passthrough(&self, m: &WasmPluginManifest) -> bool {
     let Some(ref env) = m.signature else {
@@ -512,7 +534,7 @@ impl WasmPluginLoader {
   fn verify_envelope_sync(
     &self, trust_store: &TrustStore, name: &str, digest: Blake3Hash, env: &WasmSignedEnvelope, manifest_name: Option<&str>, manifest_digest: Option<Blake3Hash>,
   ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-    verify_wasm_envelope_cached_with_precomputed_digest(trust_store, digest, env, Some(name), manifest_name, manifest_digest, &self.verified_signatures)
+    verify_wasm_envelope_cached_with_precomputed_digest_at(trust_store, digest, env, Some(name), manifest_name, manifest_digest, self.now_unix_secs()?, &self.verified_signatures)
       .inspect_err(|_| self.record_ledger_event("wasm.rejected", name, digest, Some(env.key_id)))
   }
   fn load_sidecar_envelope_sync(&self, path: &Path, name: &str, bytes: &[u8], digest: Option<Blake3Hash>) -> Result<WasmSignedEnvelope, WasmHostError> {
@@ -588,9 +610,10 @@ impl WasmPluginLoader {
     let Some(key_id) = compiled.signer_key_id else {
       return Ok(());
     };
-    if let Err(err) = revalidate_cached_signer(trust_store, key_id, compiled.verified_validity_window) {
+    let target = plugin_name.unwrap_or(&compiled.name);
+    if let Err(err) = revalidate_cached_signer_at(trust_store, key_id, compiled.verified_validity_window, Some(target), self.now_unix_secs()?) {
       if self.trust_policy == WasmTrustPolicy::Strict {
-        self.record_ledger_event("wasm.rejected", plugin_name.unwrap_or(&compiled.name), compiled.digest, Some(key_id));
+        self.record_ledger_event("wasm.rejected", target, compiled.digest, Some(key_id));
         return Err(err);
       }
       (compiled.signer_key_id, compiled.verified_manifest_digest, compiled.verified_manifest_envelope, compiled.verified_validity_window) = (None, None, None, (None, None));
@@ -602,24 +625,37 @@ impl WasmPluginLoader {
       return Ok(());
     };
     let name = plugin_name.unwrap_or(&compiled.name);
+    let reject = |signer: Option<Blake3Hash>, err: WasmHostError| {
+      self.record_ledger_event("wasm.rejected", name, compiled.digest, signer);
+      Err(err)
+    };
     let Some(prov_key_id) = compiled.provenance_signer_key_id else {
-      self.record_ledger_event("wasm.rejected", name, compiled.digest, None);
-      return Err(WasmHostError::IntegrityMismatch { plugin_name: name.to_owned(), reason: "SLSA provenance policy is configured but cached plugin has no verified provenance attestation".into() });
+      return reject(
+        None,
+        WasmHostError::IntegrityMismatch { plugin_name: name.to_owned(), reason: "SLSA provenance policy is configured but cached plugin has no verified provenance attestation".into() },
+      );
     };
     if compiled.verified_provenance_policy.as_deref() != Some(policy) {
-      self.record_ledger_event("wasm.rejected", name, compiled.digest, Some(prov_key_id));
-      return Err(WasmHostError::IntegrityMismatch { plugin_name: name.to_owned(), reason: "SLSA provenance policy changed since plugin was compiled".into() });
+      return reject(Some(prov_key_id), WasmHostError::IntegrityMismatch { plugin_name: name.to_owned(), reason: "SLSA provenance policy changed since plugin was compiled".into() });
     }
     if compiled.verified_provenance_subject.as_deref() != Some(name) {
-      self.record_ledger_event("wasm.rejected", name, compiled.digest, Some(prov_key_id));
-      return Err(WasmHostError::IntegrityMismatch {
-        plugin_name: name.to_owned(),
-        reason: format!("SLSA provenance subject {:?} does not match resolved plugin name {:?}", compiled.verified_provenance_subject.as_deref().unwrap_or("<none>"), name),
-      });
+      return reject(
+        Some(prov_key_id),
+        WasmHostError::IntegrityMismatch {
+          plugin_name: name.to_owned(),
+          reason: format!("SLSA provenance subject {:?} does not match resolved plugin name {:?}", compiled.verified_provenance_subject.as_deref().unwrap_or("<none>"), name),
+        },
+      );
     }
-    if let Err(err) = revalidate_cached_signer(trust_store, prov_key_id, (None, None)) {
-      self.record_ledger_event("wasm.rejected", name, compiled.digest, Some(prov_key_id));
-      return Err(err);
+    let now = match self.now_unix_secs() {
+      Ok(now) => now,
+      Err(err) => return reject(Some(prov_key_id), err),
+    };
+    if let Err(err) = revalidate_cached_signer_at(trust_store, prov_key_id, (None, None), Some(name), now) {
+      return reject(Some(prov_key_id), err);
+    }
+    if let Err(err) = policy.verify_finished_on_freshness(compiled.provenance_finished_on_unix_secs, Some(now)) {
+      return reject(Some(prov_key_id), map_provenance_err(err, Some(name)));
     }
     Ok(())
   }

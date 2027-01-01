@@ -151,9 +151,7 @@ impl KvStore {
     Ok(values)
   }
   pub fn set_many(&self, store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> Result<(), String> {
-    let res = self.set_many_ref(&store, entries, max_value_bytes);
-    drop(store);
-    res
+    self.set_many_ref(&store, entries, max_value_bytes)
   }
   pub(crate) fn set_many_ref(&self, store: &str, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> Result<(), String> {
     enum BatchOutcome {
@@ -357,19 +355,7 @@ impl KvStore {
       }
       let mut scratch = Vec::with_capacity(g.entries.len());
       let cur = (g.live_ttl_entries > 0).then(|| *now.get_or_insert_with(|| self.inner.now()));
-      if let Some(ref sorted) = g.sorted_keys {
-        for key in sorted {
-          if let Some(entry) = g.entries.get(key) {
-            push_entry(&mut scratch, cur, key.as_ref(), entry);
-          }
-        }
-      } else {
-        let mut pairs: Vec<(&str, &KvEntry)> = g.entries.iter().map(|(k, v)| (k.as_ref(), v)).collect();
-        pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for (key, entry) in pairs {
-          push_entry(&mut scratch, cur, key, entry);
-        }
-      }
+      Self::for_each_sorted_entry(&g, |key, entry| push_entry(&mut scratch, cur, key, entry));
       if scratch.is_empty() {
         continue;
       }

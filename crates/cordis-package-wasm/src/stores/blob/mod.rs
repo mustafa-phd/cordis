@@ -49,34 +49,21 @@ impl Default for BlobQuotaConfig {
   }
 }
 
+macro_rules! blob_quota_builders {
+  ($($fn:ident($field:ident: $ty:ty);)*) => {
+    $(pub const fn $fn(mut self, max: $ty) -> Self { self.$field = max; self })*
+  };
+}
+
 impl BlobQuotaConfig {
-  pub const fn with_max_object_bytes(mut self, max: u64) -> Self {
-    self.max_object_bytes = max;
-    self
-  }
-  pub const fn with_max_container_bytes(mut self, max: u64) -> Self {
-    self.max_container_bytes = max;
-    self
-  }
-  pub const fn with_max_total_bytes(mut self, max: u64) -> Self {
-    self.max_total_bytes = max;
-    self
-  }
-  pub const fn with_max_objects_per_container(mut self, max: usize) -> Self {
-    self.max_objects_per_container = max;
-    self
-  }
-  pub const fn with_max_total_objects(mut self, max: usize) -> Self {
-    self.max_total_objects = max;
-    self
-  }
-  pub const fn with_max_containers(mut self, max: usize) -> Self {
-    self.max_containers = max;
-    self
-  }
-  pub const fn with_max_in_flight_streams(mut self, max: usize) -> Self {
-    self.max_in_flight_streams = max;
-    self
+  blob_quota_builders! {
+    with_max_object_bytes(max_object_bytes: u64);
+    with_max_container_bytes(max_container_bytes: u64);
+    with_max_total_bytes(max_total_bytes: u64);
+    with_max_objects_per_container(max_objects_per_container: usize);
+    with_max_total_objects(max_total_objects: usize);
+    with_max_containers(max_containers: usize);
+    with_max_in_flight_streams(max_in_flight_streams: usize);
   }
 }
 
@@ -365,33 +352,39 @@ impl BlobStore {
       drop(value);
     }
   }
-  pub fn create_container(&self, name: &str) -> Result<(), String> {
+  fn validate_and_forward_container<T>(&self, name: &str, f: impl FnOnce(&dyn BlobBackend, &str) -> Result<T, String>) -> Result<T, String> {
     validate_blob_name("container", name)?;
-    self.backend.create_container(name)
+    f(&*self.backend, name)
+  }
+  fn validate_and_forward_object<T>(&self, container: &str, object: &str, f: impl FnOnce(&dyn BlobBackend, &str, &str) -> Result<T, String>) -> Result<T, String> {
+    validate_object_pair(container, object)?;
+    f(&*self.backend, container, object)
+  }
+  fn validate_and_forward_transfer(&self, src: &BlobObjectId, dest: &BlobObjectId, f: impl FnOnce(&dyn BlobBackend, &BlobObjectId, &BlobObjectId) -> Result<(), String>) -> Result<(), String> {
+    validate_object_pair(&src.container, &src.object)?;
+    validate_object_pair(&dest.container, &dest.object)?;
+    f(&*self.backend, src, dest)
+  }
+  pub fn create_container(&self, name: &str) -> Result<(), String> {
+    self.validate_and_forward_container(name, BlobBackend::create_container)
   }
   pub fn get_container_info(&self, name: &str) -> Result<BlobContainerMetadata, String> {
-    validate_blob_name("container", name)?;
-    self.backend.get_container_info(name)
+    self.validate_and_forward_container(name, BlobBackend::get_container_info)
   }
   pub fn delete_container(&self, name: &str) -> Result<(), String> {
-    validate_blob_name("container", name)?;
-    self.backend.delete_container(name)
+    self.validate_and_forward_container(name, BlobBackend::delete_container)
   }
   pub fn container_exists(&self, name: &str) -> Result<bool, String> {
-    validate_blob_name("container", name)?;
-    self.backend.container_exists(name)
+    self.validate_and_forward_container(name, BlobBackend::container_exists)
   }
   pub fn list_objects(&self, container: &str) -> Result<Vec<String>, String> {
-    validate_blob_name("container", container)?;
-    self.backend.list_objects(container)
+    self.validate_and_forward_container(container, BlobBackend::list_objects)
   }
   pub fn has_object(&self, container: &str, object: &str) -> Result<bool, String> {
-    validate_object_pair(container, object)?;
-    self.backend.has_object(container, object)
+    self.validate_and_forward_object(container, object, BlobBackend::has_object)
   }
   pub fn object_info(&self, container: &str, object: &str) -> Result<BlobObjectMetadata, String> {
-    validate_object_pair(container, object)?;
-    self.backend.object_info(container, object)
+    self.validate_and_forward_object(container, object, BlobBackend::object_info)
   }
   pub fn open_read(&self, container: &str, object: &str, start: u64, end: u64) -> Result<Box<dyn BlobReadStream>, String> {
     validate_object_pair(container, object)?;
@@ -401,12 +394,10 @@ impl BlobStore {
     self.backend.open_read(container, object, start, end)
   }
   pub fn begin_write(&self, container: &str, object: &str) -> Result<Box<dyn BlobWriteStream>, String> {
-    validate_object_pair(container, object)?;
-    self.backend.begin_write(container, object)
+    self.validate_and_forward_object(container, object, BlobBackend::begin_write)
   }
   pub fn delete_object(&self, container: &str, object: &str) -> Result<(), String> {
-    validate_object_pair(container, object)?;
-    self.backend.delete_object(container, object)
+    self.validate_and_forward_object(container, object, BlobBackend::delete_object)
   }
   pub fn delete_objects(&self, container: &str, objects: &[String]) -> Result<(), String> {
     validate_blob_name("container", container)?;
@@ -416,17 +407,12 @@ impl BlobStore {
     self.backend.delete_objects(container, objects)
   }
   pub fn clear(&self, container: &str) -> Result<(), String> {
-    validate_blob_name("container", container)?;
-    self.backend.clear(container)
+    self.validate_and_forward_container(container, BlobBackend::clear)
   }
   pub fn copy_object(&self, src: &BlobObjectId, dest: &BlobObjectId) -> Result<(), String> {
-    validate_object_pair(&src.container, &src.object)?;
-    validate_object_pair(&dest.container, &dest.object)?;
-    self.backend.copy_object(src, dest)
+    self.validate_and_forward_transfer(src, dest, BlobBackend::copy_object)
   }
   pub fn move_object(&self, src: &BlobObjectId, dest: &BlobObjectId) -> Result<(), String> {
-    validate_object_pair(&src.container, &src.object)?;
-    validate_object_pair(&dest.container, &dest.object)?;
-    self.backend.move_object(src, dest)
+    self.validate_and_forward_transfer(src, dest, BlobBackend::move_object)
   }
 }

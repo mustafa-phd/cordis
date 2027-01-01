@@ -389,13 +389,20 @@ struct FsBlobWriteStream {
   committed: bool,
 }
 
+fn release_active_stream(active: &mut bool, reserved_bytes: &mut u64, container: &str, generation: u64, qs: &mut FsQuotaState) {
+  if *active {
+    *active = false;
+    let reserved = std::mem::take(reserved_bytes);
+    qs.release_in_flight_stream(container, generation, reserved);
+  }
+}
+
 impl Drop for FsBlobWriteStream {
   fn drop(&mut self) {
     self.file = None;
     if self.active {
-      self.active = false;
-      let reserved = std::mem::take(&mut self.reserved_bytes);
-      lock(&self.quota_state).release_in_flight_stream(&self.container, self.container_generation, reserved);
+      let mut qs = lock(&self.quota_state);
+      release_active_stream(&mut self.active, &mut self.reserved_bytes, &self.container, self.container_generation, &mut qs);
     }
     if !self.committed {
       let _ = self.container_dir.remove_file(&self.temp_name);
@@ -446,11 +453,7 @@ impl BlobWriteStream for FsBlobWriteStream {
     {
       let mut qs = lock(&self.quota_state);
       if qs.container_with_gen(&self.container, self.container_generation).is_err() {
-        if self.active {
-          self.active = false;
-          let reserved = std::mem::take(&mut self.reserved_bytes);
-          qs.release_in_flight_stream(&self.container, self.container_generation, reserved);
-        }
+        release_active_stream(&mut self.active, &mut self.reserved_bytes, &self.container, self.container_generation, &mut qs);
         drop(qs);
         let _ = self.container_dir.remove_file(&self.temp_name);
         self.committed = true;
@@ -470,11 +473,7 @@ impl BlobWriteStream for FsBlobWriteStream {
     self.container_dir.rename(&self.temp_name, &self.container_dir, &self.object).map_err(|e| format!("failed to commit blob object \"{}/{}\": {e}", self.container, self.object))?;
     self.committed = true;
     let mut qs = lock(&self.quota_state);
-    if self.active {
-      self.active = false;
-      let reserved = std::mem::take(&mut self.reserved_bytes);
-      qs.release_in_flight_stream(&self.container, self.container_generation, reserved);
-    }
+    release_active_stream(&mut self.active, &mut self.reserved_bytes, &self.container, self.container_generation, &mut qs);
     qs.record_put(&self.container, self.container_generation, &self.object, self.written);
     Ok(())
   }
@@ -555,26 +554,7 @@ impl BlobBackend for FsBlobBackend {
       }
     }
     let cdir = self.root.open_dir(&tombstone).map_err(|e| format!("failed to open blob container \"{name}\": {e}"))?;
-    let entries = cdir.entries().map_err(|e| format!("failed to read blob container \"{name}\": {e}"))?;
-    for entry in entries {
-      let entry = entry.map_err(|e| format!("failed to read blob container \"{name}\": {e}"))?;
-      let fname = entry.file_name();
-      let emeta = match cdir.symlink_metadata(&fname) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => continue,
-        Err(e) => return Err(format!("failed to stat entry in \"{name}\": {e}")),
-      };
-      if emeta.file_type().is_symlink() {
-        return Err(format!("blob container \"{name}\" contains symlink entry; refusing deletion"));
-      }
-      if emeta.is_file() {
-        match cdir.remove_file(&fname) {
-          Ok(()) => {}
-          Err(e) if e.kind() == ErrorKind::NotFound => continue,
-          Err(e) => return Err(format!("failed to remove blob object: {e}")),
-        }
-      }
-    }
+    remove_regular_files_in_dir(&cdir, name, "deletion", false, None)?;
     drop(cdir);
     self.root.remove_dir(&tombstone).map_err(|e| format!("failed to remove blob container \"{name}\": {e}"))?;
     Ok(())
@@ -704,48 +684,8 @@ impl BlobBackend for FsBlobBackend {
     let _io = lock(&io_lock);
     lock(&self.quota_state).container_with_gen(container, container_generation)?;
     let cdir = open_container_dir(&self.root, container)?;
-    let entries = cdir.entries().map_err(|e| format!("failed to read blob container \"{container}\": {e}"))?;
     let mut deleted = Vec::new();
-    let mut clear_res: Result<(), String> = Ok(());
-    for entry in entries {
-      let entry = match entry {
-        Ok(e) => e,
-        Err(e) => {
-          clear_res = Err(format!("failed to read entry in \"{container}\": {e}"));
-          break;
-        }
-      };
-      let fname = entry.file_name();
-      if fname.to_str().is_some_and(|s| s.starts_with(TEMP_PREFIX)) {
-        continue;
-      }
-      let meta = match cdir.symlink_metadata(&fname) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => continue,
-        Err(e) => {
-          clear_res = Err(format!("failed to stat entry in \"{container}\": {e}"));
-          break;
-        }
-      };
-      if meta.file_type().is_symlink() {
-        clear_res = Err(format!("blob container \"{container}\" contains symlink entry; refusing clear"));
-        break;
-      }
-      if meta.is_file() {
-        match cdir.remove_file(&fname) {
-          Ok(()) => {
-            if let Some(name) = fname.to_str() {
-              deleted.push(name.to_owned());
-            }
-          }
-          Err(e) if e.kind() == ErrorKind::NotFound => continue,
-          Err(e) => {
-            clear_res = Err(format!("failed to delete blob object during clear: {e}"));
-            break;
-          }
-        }
-      }
-    }
+    let clear_res = remove_regular_files_in_dir(&cdir, container, "clear", true, Some(&mut deleted));
     if !deleted.is_empty() {
       let mut qs = lock(&self.quota_state);
       for name in &deleted {
@@ -873,6 +813,39 @@ impl BlobBackend for FsBlobBackend {
     qs.record_put(&dest.container, dest_gen, &dest.object, src_len);
     Ok(())
   }
+}
+
+fn remove_regular_files_in_dir(cdir: &CapDir, container: &str, op: &str, skip_temp: bool, mut deleted: Option<&mut Vec<String>>) -> Result<(), String> {
+  let entries = cdir.entries().map_err(|e| format!("failed to read blob container \"{container}\": {e}"))?;
+  for entry in entries {
+    let entry = entry.map_err(|e| format!("failed to read entry in \"{container}\": {e}"))?;
+    let fname = entry.file_name();
+    if skip_temp && fname.to_str().is_some_and(|s| s.starts_with(TEMP_PREFIX)) {
+      continue;
+    }
+    let meta = match cdir.symlink_metadata(&fname) {
+      Ok(m) => m,
+      Err(e) if e.kind() == ErrorKind::NotFound => continue,
+      Err(e) => return Err(format!("failed to stat entry in \"{container}\": {e}")),
+    };
+    if meta.file_type().is_symlink() {
+      return Err(format!("blob container \"{container}\" contains symlink entry; refusing {op}"));
+    }
+    if meta.is_file() {
+      match cdir.remove_file(&fname) {
+        Ok(()) => {
+          if let Some(out) = deleted.as_deref_mut()
+            && let Some(name) = fname.to_str()
+          {
+            out.push(name.to_owned());
+          }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+        Err(e) => return Err(format!("failed to delete blob object during {op}: {e}")),
+      }
+    }
+  }
+  Ok(())
 }
 
 fn sweep_tombstone_dir(root: &CapDir, name: &str) {

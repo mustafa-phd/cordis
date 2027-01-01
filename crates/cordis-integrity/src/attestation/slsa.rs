@@ -99,6 +99,44 @@ pub(super) fn validate_rfc3339_timestamp<'a>(ts: &'a str, field: &'static str) -
   parse_rfc3339_unix_secs(ts).ok_or_else(|| ser_err(format!("invalid RFC 3339 timestamp in {field}: {ts:?}")))
 }
 
+fn verify_unix_secs_freshness_i128(
+  ts_i128: Option<i128>, raw_label: Option<&str>, min_unix_secs: Option<u64>, max_age_secs: Option<u64>, now_unix_secs: Option<u64>, policy_label: &str, field_name: &str,
+) -> Result<(), IntegrityError> {
+  if min_unix_secs.is_none() && max_age_secs.is_none() {
+    return Ok(());
+  }
+  let Some(ts_i128) = ts_i128 else {
+    return Err(IntegrityError::PolicyViolation(format!("{policy_label} missing required {field_name} timestamp")));
+  };
+  let fmt_ts = || raw_label.map_or_else(|| ts_i128.to_string(), |s| format!("{s:?}"));
+  if let Some(min_secs) = min_unix_secs
+    && ts_i128 < i128::from(min_secs)
+  {
+    return Err(IntegrityError::PolicyViolation(format!("{policy_label} {field_name} {} precedes policy minimum {min_secs}", fmt_ts())));
+  }
+  if let Some(max_age) = max_age_secs {
+    let Some(now) = now_unix_secs else {
+      return Err(IntegrityError::PolicyViolation(format!("{policy_label} policy with max_age_secs requires verify_at with an explicit timestamp")));
+    };
+    if ts_i128 > i128::from(now) {
+      return Err(IntegrityError::PolicyViolation(format!("{policy_label} {field_name} {} is in the future relative to {now}", fmt_ts())));
+    }
+    let oldest_allowed = i128::from(now.saturating_sub(max_age));
+    if ts_i128 < oldest_allowed {
+      return Err(IntegrityError::PolicyViolation(format!("{policy_label} {field_name} {} exceeds max_age_secs {max_age} at {now}", fmt_ts())));
+    }
+  }
+  Ok(())
+}
+
+/// Verifies a pre-parsed Unix-second timestamp against `min_unix_secs`, `max_age_secs`, and
+/// `now_unix_secs` with identical semantics to RFC 3339 timestamp freshness checks.
+pub fn verify_unix_timestamp_freshness(
+  timestamp_unix_secs: Option<u64>, min_unix_secs: Option<u64>, max_age_secs: Option<u64>, now_unix_secs: Option<u64>, policy_label: &str, field_name: &str,
+) -> Result<(), IntegrityError> {
+  verify_unix_secs_freshness_i128(timestamp_unix_secs.map(i128::from), None, min_unix_secs, max_age_secs, now_unix_secs, policy_label, field_name)
+}
+
 pub(super) fn verify_timestamp_freshness(
   timestamp: Option<&str>, min_unix_secs: Option<u64>, max_age_secs: Option<u64>, now_unix_secs: Option<u64>, policy_label: &str, field_name: &str,
 ) -> Result<(), IntegrityError> {
@@ -111,25 +149,7 @@ pub(super) fn verify_timestamp_freshness(
   let Some((ts_secs, _, _)) = parse_rfc3339_unix_secs(ts) else {
     return Err(IntegrityError::PolicyViolation(format!("{policy_label} invalid {field_name} timestamp: {ts:?}")));
   };
-  let ts_i128 = i128::from(ts_secs);
-  if let Some(min_secs) = min_unix_secs
-    && ts_i128 < i128::from(min_secs)
-  {
-    return Err(IntegrityError::PolicyViolation(format!("{policy_label} {field_name} {ts:?} precedes policy minimum {min_secs}")));
-  }
-  if let Some(max_age) = max_age_secs {
-    let Some(now) = now_unix_secs else {
-      return Err(IntegrityError::PolicyViolation(format!("{policy_label} policy with max_age_secs requires verify_at with an explicit timestamp")));
-    };
-    if ts_i128 > i128::from(now) {
-      return Err(IntegrityError::PolicyViolation(format!("{policy_label} {field_name} {ts:?} is in the future relative to {now}")));
-    }
-    let oldest_allowed = i128::from(now.saturating_sub(max_age));
-    if ts_i128 < oldest_allowed {
-      return Err(IntegrityError::PolicyViolation(format!("{policy_label} {field_name} {ts:?} exceeds max_age_secs {max_age} at {now}")));
-    }
-  }
-  Ok(())
+  verify_unix_secs_freshness_i128(Some(i128::from(ts_secs)), Some(ts), min_unix_secs, max_age_secs, now_unix_secs, policy_label, field_name)
 }
 
 pub(super) fn verify_required_versions(actual_map: &BTreeMap<String, String>, required: &BTreeMap<String, String>, label: &str) -> Result<(), IntegrityError> {
@@ -450,5 +470,20 @@ impl SlsaProvenancePolicy {
   pub fn verify_at(&self, provenance: &SlsaProvenanceV1, now_unix_secs: u64) -> Result<(), IntegrityError> {
     provenance.validate()?;
     self.verify_validated(provenance, Some(now_unix_secs))
+  }
+
+  /// Revalidates a cached `metadata.finishedOn` Unix-second timestamp against this policy's
+  /// `min_finished_on_unix_secs` and `max_age_secs` bounds at `now_unix_secs`.
+  pub fn verify_finished_on_freshness(&self, finished_on_unix_secs: Option<u64>, now_unix_secs: Option<u64>) -> Result<(), IntegrityError> {
+    verify_unix_timestamp_freshness(finished_on_unix_secs, self.min_finished_on_unix_secs, self.max_age_secs, now_unix_secs, "SLSA", "metadata.finishedOn")
+  }
+}
+
+impl SlsaProvenanceV1 {
+  /// Returns `runDetails.metadata.finishedOn` parsed as non-negative Unix seconds, if present and valid.
+  pub fn finished_on_unix_secs(&self) -> Option<u64> {
+    let ts = self.run_details.metadata.as_ref()?.finished_on.as_deref()?;
+    let (secs, _, _) = parse_rfc3339_unix_secs(ts)?;
+    u64::try_from(secs).ok()
   }
 }

@@ -88,11 +88,14 @@ const CAPABILITY_PREFIX_RULES: &[(&str, &str)] = &[
   ("wasi:config/", "allowed_variables"),
   ("wasi:blobstore/", "allowed_blob_containers"),
   ("wasi:messaging/", "allowed_messaging_topics"),
+  ("cordis:sql/", "allowed_sql_databases"),
   ("wasi:filesystem/", "fs_root"),
 ];
 
-const ALL_MANIFEST_CAPABILITIES: &[&str] =
-  &["allowed_outbound_hosts", "allowed_kv_stores", "allowed_variables", "allowed_blob_containers", "allowed_messaging_topics", "fs_root", "allowed_env", "cordis_host_rpc_events"];
+const ALL_MANIFEST_CAPABILITIES: &[&str] = &[
+  "allowed_outbound_hosts", "allowed_kv_stores", "allowed_variables", "allowed_blob_containers", "allowed_messaging_topics", "allowed_sql_databases", "fs_root", "allowed_env",
+  "cordis_host_rpc_events",
+];
 
 /// Maps a WIT interface name (with optional `@version`) to its inferred Cordis host capability.
 pub fn infer_capability_for_wit_interface(iface: &str) -> Option<&'static str> {
@@ -151,6 +154,7 @@ fn manifest_grants_capability(manifest: &WasmPluginManifest, cap: &str) -> bool 
     "allowed_variables" => !manifest.allowed_variables.is_empty(),
     "allowed_blob_containers" => !manifest.allowed_blob_containers.is_empty(),
     "allowed_messaging_topics" => !manifest.allowed_messaging_topics.is_empty(),
+    "allowed_sql_databases" => !manifest.allowed_sql_databases.is_empty(),
     "fs_root" => manifest.fs_root.is_some() || manifest.wasi.as_ref().is_some_and(|w| !w.preopened_dirs.is_empty()),
     "allowed_env" => !manifest.allowed_env.is_empty(),
     "cordis_host_rpc_events" => !manifest.inject.is_empty() || !manifest.allowed_events.is_empty() || !manifest.allowed_provides.is_empty(),

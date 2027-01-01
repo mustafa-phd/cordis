@@ -1,0 +1,51 @@
+package cordis:sql@0.1.0;
+
+interface store {
+    variant error {
+        access-denied(string),
+        invalid-query(string),
+        timeout,
+        connection(string),
+        limit-exceeded(string),
+        other(string),
+    }
+
+    variant sql-value {
+        null,
+        %bool(bool),
+        %s64(s64),
+        %f64(f64),
+        text(string),
+        blob(list<u8>),
+    }
+
+    record column {
+        name: string,
+        type-name: string,
+    }
+
+    record row-set {
+        columns: list<column>,
+        rows: list<list<sql-value>>,
+    }
+
+    record execute-result {
+        rows-affected: u64,
+        last-insert-id: option<s64>,
+    }
+
+    resource transaction {
+        query: func(sql: string, params: list<sql-value>) -> result<row-set, error>;
+        execute: func(sql: string, params: list<sql-value>) -> result<execute-result, error>;
+        commit: func() -> result<_, error>;
+        rollback: func() -> result<_, error>;
+    }
+
+    resource connection {
+        query: func(sql: string, params: list<sql-value>) -> result<row-set, error>;
+        execute: func(sql: string, params: list<sql-value>) -> result<execute-result, error>;
+        begin: func() -> result<transaction, error>;
+    }
+
+    open: func(database: string) -> result<connection, error>;
+}

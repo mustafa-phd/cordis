@@ -76,6 +76,8 @@ mod wasi_cloud;
 mod wasi_cloud_blob;
 #[cfg(feature = "wasi-cloud")]
 mod wasi_cloud_messaging;
+#[cfg(feature = "wasi-cloud")]
+mod wasi_cloud_sql;
 #[cfg(feature = "wasi-http")]
 mod wasi_http;
 mod wasi_meter;

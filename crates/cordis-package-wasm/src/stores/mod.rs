@@ -3,6 +3,8 @@ mod blob;
 mod kv;
 #[cfg(feature = "wasi-cloud")]
 mod messaging;
+#[cfg(feature = "wasi-cloud")]
+mod sql;
 mod variables;
 mod wal;
 #[cfg(feature = "wasi-cloud")]
@@ -28,6 +30,11 @@ pub use kv::{KvBackend, KvBatchMutation, KvLoadedEntry, KvLoadedState, KvMutatio
 pub use messaging::{
   BrokerMessage, BrokerRequestOptions, DEFAULT_MAX_MESSAGING_EXPECTED_REPLIES, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS, DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS,
   MemoryMessagingBackend, MessagingBackend, MessagingBroker, MessagingError, MessagingSubscription,
+};
+#[cfg(feature = "wasi-cloud")]
+pub use sql::{
+  DEFAULT_MAX_SQL_CONCURRENT_QUERIES, DEFAULT_MAX_SQL_DB_NAME_BYTES, DEFAULT_MAX_SQL_PARAMS, DEFAULT_MAX_SQL_QUERY_BYTES, DEFAULT_MAX_SQL_QUERY_TIMEOUT_MS, DEFAULT_MAX_SQL_RESULT_BYTES,
+  DEFAULT_MAX_SQL_RESULT_ROWS, DEFAULT_SQL_QUERY_TIMEOUT_MS, SqlBackend, SqlColumn, SqlError, SqlExecuteResult, SqlFuture, SqlQuotaConfig, SqlRowSet, SqlStore, SqlValue, validate_sql_database_name,
 };
 pub use variables::VariablesStore;
 pub use wal::PostcardWalBackend;

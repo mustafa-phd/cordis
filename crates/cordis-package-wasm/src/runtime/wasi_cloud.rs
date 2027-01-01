@@ -34,9 +34,12 @@ wasmtime::component::bindgen!({
     "wasi:blobstore/container@0.2.0-draft.stream-object-names": super::wasi_cloud_blob::WasiBlobObjectNameStream,
     "wasi:messaging/types@0.2.0-draft.client": super::wasi_cloud_messaging::WasiMessagingClient,
     "wasi:messaging/types@0.2.0-draft.message": super::wasi_cloud_messaging::WasiMessagingMessage,
+    "cordis:sql/store@0.1.0.connection": super::wasi_cloud_sql::WasiSqlConnection,
+    "cordis:sql/store@0.1.0.transaction": super::wasi_cloud_sql::WasiSqlTransaction,
   },
   imports: { default: async | trappable },
 });
+pub(super) use self::cordis::sql as sql_wit;
 pub(super) use self::wasi::blobstore as blobstore_wit;
 pub(super) use self::wasi::messaging as messaging_wit;
 // Required to be `pub` by `wasmtime::component::bindgen!` `with:` re-exports.
@@ -341,15 +344,19 @@ impl_kv_err_from!(keyvalue0_2_0_draft, keyvalue0_2_0_draft2);
 macro_rules! link_keyvalue_pkg {
   ($linker:expr, $ver:literal, $pkg:ident, |$k:ident, $v:ident| $map_get_many:expr) => {{
     macro_rules! dispatch_kv_write {
-      ($store:expr, $b:expr, $iface:literal, $op:literal, |$sn:ident, $kv:ident| $inline:expr, |$sn_bg:ident, $kv_bg:ident| $bg:expr) => {{
+      ($store:expr, $b:expr, $iface:literal, $op:literal, |$sn:ident, $kv:ident| $inline:expr, $prep_bg:stmt, |$sn_bg:ident, $kv_bg:ident| $bg:expr) => {{
         let ($sn, $kv) = try_res_async!(try_trap_async!(resolve_kv_bucket_ref($store.data(), &$b)));
         if !$kv.has_backend_for($sn) {
           let res = ($inline).map_err(|e| Error::from(KvErr::Other(e)));
           ready_ret!(Ok((res,)));
         }
         let ($sn_bg, $kv_bg, timeout) = ($sn.to_owned(), $kv.clone(), $store.data().caller_context.limits.max_call_duration);
+        $prep_bg
         Box::new(async move { Ok((run_wasi_kv_write($kv_bg, timeout, concat!("wasi:keyvalue/", $iface, "@", $ver, ".", $op), move |$kv_bg| $bg).await.map_err(Error::from),)) })
       }};
+      ($store:expr, $b:expr, $iface:literal, $op:literal, |$sn:ident, $kv:ident| $inline:expr, |$sn_bg:ident, $kv_bg:ident| $bg:expr) => {
+        dispatch_kv_write!($store, $b, $iface, $op, |$sn, $kv| $inline, (), |$sn_bg, $kv_bg| $bg)
+      };
     }
     {
       use wasi::$pkg::store::{Error, KeyResponse};
@@ -371,23 +378,13 @@ macro_rules! link_keyvalue_pkg {
         let k_borrowed = try_trap_async!(key.to_str(&store));
         try_res_async!(check_kv_len(store.data(), "kv key", k_borrowed.len()));
         let v = try_res_async!(lift_bounded_kv_bytes(&store, &val, "kv value"));
-        let (store_name, kv) = try_res_async!(try_trap_async!(resolve_kv_bucket_ref(store.data(), &b)));
-        if !kv.has_backend_for(store_name) {
-          ready_ret!(Ok((kv.set_ref(store_name, &k_borrowed, v, None).map_err(|e| Error::from(KvErr::Other(e))),)));
-        }
-        let (s, k, kv, timeout) = (store_name.to_owned(), k_borrowed.into_owned(), kv.clone(), store.data().caller_context.limits.max_call_duration);
-        Box::new(async move { Ok((run_wasi_kv_write(kv, timeout, concat!("wasi:keyvalue/store@", $ver, ".bucket.set"), move |kv| kv.set(s, k, v, None)).await.map_err(Error::from),)) })
+        dispatch_kv_write!(store, b, "store", "bucket.set", |s, kv| kv.set_ref(s, &k_borrowed, v, None), let k = k_borrowed.into_owned(), |s, kv| kv.set(s, k, v, None))
       })?;
       inst.func_wrap_async("[method]bucket.delete", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
         charge_async!(store, concat!("wasi:keyvalue/store@", $ver, ".bucket.delete"), Error::Other);
         let k_borrowed = try_trap_async!(key.to_str(&store));
         try_res_async!(check_kv_len(store.data(), "kv key", k_borrowed.len()));
-        let (store_name, kv) = try_res_async!(try_trap_async!(resolve_kv_bucket_ref(store.data(), &b)));
-        if !kv.has_backend_for(store_name) {
-          ready_ret!(Ok((kv.try_delete(store_name, &k_borrowed).map(|_| ()).map_err(|e| Error::from(KvErr::Other(e))),)));
-        }
-        let (s, k, kv, timeout) = (store_name.to_owned(), k_borrowed.into_owned(), kv.clone(), store.data().caller_context.limits.max_call_duration);
-        Box::new(async move { Ok((run_wasi_kv_write(kv, timeout, concat!("wasi:keyvalue/store@", $ver, ".bucket.delete"), move |kv| kv.try_delete(&s, &k).map(|_| ())).await.map_err(Error::from),)) })
+        dispatch_kv_write!(store, b, "store", "bucket.delete", |s, kv| kv.try_delete(s, &k_borrowed).map(|_| ()), let k = k_borrowed.into_owned(), |s, kv| kv.try_delete(&s, &k).map(|_| ()))
       })?;
       inst.func_wrap("[method]bucket.exists", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
         charge_sync!(store, concat!("wasi:keyvalue/store@", $ver, ".bucket.exists"), Error::Other);
@@ -408,12 +405,7 @@ macro_rules! link_keyvalue_pkg {
         charge_async!(store, concat!("wasi:keyvalue/atomics@", $ver, ".increment"), Error::Other);
         let k_borrowed = try_trap_async!(key.to_str(&store));
         try_res_async!(check_kv_len(store.data(), "kv key", k_borrowed.len()));
-        let (store_name, kv) = try_res_async!(try_trap_async!(resolve_kv_bucket_ref(store.data(), &b)));
-        if !kv.has_backend_for(store_name) {
-          ready_ret!(Ok((kv.increment_ref(store_name, &k_borrowed, delta, None).map_err(|e| Error::from(KvErr::Other(e))),)));
-        }
-        let (s, k, kv, timeout) = (store_name.to_owned(), k_borrowed.into_owned(), kv.clone(), store.data().caller_context.limits.max_call_duration);
-        Box::new(async move { Ok((run_wasi_kv_write(kv, timeout, concat!("wasi:keyvalue/atomics@", $ver, ".increment"), move |kv| kv.increment(s, k, delta, None)).await.map_err(Error::from),)) })
+        dispatch_kv_write!(store, b, "atomics", "increment", |s, kv| kv.increment_ref(s, &k_borrowed, delta, None), let k = k_borrowed.into_owned(), |s, kv| kv.increment(s, k, delta, None))
       })?;
       inst.func_wrap("[static]cas.new", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
         charge_sync!(store, concat!("wasi:keyvalue/atomics@", $ver, ".cas.new"), Error::Other);
@@ -448,34 +440,25 @@ macro_rules! link_keyvalue_pkg {
         let Some(kv) = state.kv_store.as_ref() else {
           ready_ret!(Ok((Err(CasError::StoreError(KvErr::NoSuchStore.into())),)));
         };
+        let map_cas_outcome = |state: &mut WasmStoreState, kv: &KvStore, store_name: String, key: String, res: Result<KvCasResult, KvErr>| match res {
+          Ok(KvCasResult::Swapped { .. }) => Ok(()),
+          Ok(KvCasResult::Conflict { .. }) => match push_cas_resource(state, store_name, key, kv) {
+            Ok(next_cas) => Err(CasError::CasFailed(next_cas)),
+            Err(err) => Err(CasError::StoreError(err.into())),
+          },
+          Err(err) => Err(CasError::StoreError(err.into())),
+        };
         if !kv.has_backend_for(&store_name) {
-          let outcome = match kv.compare_and_swap_ref(&store_name, &key, expected_version, value, None) {
-            Ok(KvCasResult::Swapped { .. }) => Ok(()),
-            Ok(KvCasResult::Conflict { .. }) => {
-              let entry = kv.get_versioned_shared(&store_name, &key);
-              match push_cas_entry(state, store_name, key, entry) {
-                Ok(next_cas) => Err(CasError::CasFailed(next_cas)),
-                Err(err) => Err(CasError::StoreError(err.into())),
-              }
-            }
-            Err(err) => Err(CasError::StoreError(KvErr::Other(err).into())),
-          };
-          ready_ret!(Ok((outcome,)));
+          let kv = kv.clone();
+          let res = kv.compare_and_swap_ref(&store_name, &key, expected_version, value, None).map_err(KvErr::Other);
+          ready_ret!(Ok((map_cas_outcome(state, &kv, store_name, key, res),)));
         }
         let kv = kv.clone();
         let timeout = state.caller_context.limits.max_call_duration;
         let (s_move, k_move) = (store_name.clone(), key.clone());
         Box::new(async move {
-          let outcome = match run_wasi_kv_write(kv.clone(), timeout, concat!("wasi:keyvalue/atomics@", $ver, ".swap"), move |s| s.compare_and_swap(s_move, k_move, expected_version, value, None)).await
-          {
-            Ok(KvCasResult::Swapped { .. }) => Ok(()),
-            Ok(KvCasResult::Conflict { .. }) => match push_cas_resource(store.data_mut(), store_name, key, &kv) {
-              Ok(next_cas) => Err(CasError::CasFailed(next_cas)),
-              Err(err) => Err(CasError::StoreError(err.into())),
-            },
-            Err(err) => Err(CasError::StoreError(err.into())),
-          };
-          Ok((outcome,))
+          let res = run_wasi_kv_write(kv.clone(), timeout, concat!("wasi:keyvalue/atomics@", $ver, ".swap"), move |s| s.compare_and_swap(s_move, k_move, expected_version, value, None)).await;
+          Ok((map_cas_outcome(store.data_mut(), &kv, store_name, key, res),))
         })
       })?;
     }
@@ -1022,5 +1005,6 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
   }
   super::wasi_cloud_blob::add_to_linker(linker)?;
   super::wasi_cloud_messaging::add_to_linker(linker)?;
+  super::wasi_cloud_sql::add_to_linker(linker)?;
   Ok(())
 }

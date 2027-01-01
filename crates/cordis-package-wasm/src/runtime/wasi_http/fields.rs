@@ -105,11 +105,11 @@ impl FieldsInner {
     if let Some(b) = self.buckets.get_mut(key) {
       b.values.push(val);
       b.bytes = b.bytes.saturating_add(add);
+      self.entry_count += 1;
+      self.total_bytes = self.total_bytes.saturating_add(add);
     } else {
-      self.buckets.insert(key.to_owned(), FieldBucket { values: vec![val], bytes: add });
+      self.push_bucket_owned(key.to_owned(), val, add);
     }
-    self.entry_count += 1;
-    self.total_bytes = self.total_bytes.saturating_add(add);
   }
   fn push_bucket_owned(&mut self, key: String, val: Vec<u8>, add: usize) {
     match self.buckets.entry(key) {
@@ -182,14 +182,8 @@ impl FieldsInner {
   fn clone_sanitized(&self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
     let mut out = Self::with_capacity(self.buckets.len().min(MAX_HTTP_HEADERS), budget);
     self.for_each_valid_entry(true, |k, v| {
-      let add = k.len().saturating_add(v.len());
-      let next = out.total_bytes.checked_add(add).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
-      Self::check_header_limits(out.entry_count + 1, next)?;
-      if !out.reservation.try_grow(add) {
-        return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
-      }
-      out.push_bucket(k, v.to_vec(), add);
-      Ok(true)
+      out.append_validated_lower(k, v.to_vec())?;
+      Ok::<bool, wasmtime::Error>(true)
     })?;
     Ok(out)
   }

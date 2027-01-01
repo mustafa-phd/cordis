@@ -123,6 +123,7 @@ impl WasmPluginLoader {
           digest,
           signer: None,
           provenance_signer_key_id: None,
+          provenance_finished_on_unix_secs: None,
           verified_provenance_policy: None,
           verified_provenance_subject: None,
           verified_manifest_digest: None,
@@ -176,7 +177,7 @@ impl WasmPluginLoader {
     } else {
       source_name
     };
-    let (provenance_signer_key_id, verified_provenance_policy, verified_provenance_subject) = if let Some(policy) = self.provenance_policy.as_deref() {
+    let (provenance_signer_key_id, provenance_finished_on_unix_secs, verified_provenance_policy, verified_provenance_subject) = if let Some(policy) = self.provenance_policy.as_deref() {
       let prov_env = if let Some(env) = provenance {
         env
       } else if let Some(p) = path.as_deref() {
@@ -185,11 +186,12 @@ impl WasmPluginLoader {
         self.record_ledger_event("wasm.rejected", &name, digest, None);
         return Err(WasmHostError::IntegrityMismatch { plugin_name: name, reason: "SLSA provenance policy is configured but no provenance attestation was provided".into() });
       };
-      let prov_key = verify_wasm_provenance_cached(&trust_store, trust_store_gen, &bytes, digest, &prov_env, Some(name.as_str()), policy, &self.verified_provenances)
+      let now = self.now_unix_secs()?;
+      let prov = verify_wasm_provenance_cached_at(&trust_store, trust_store_gen, &bytes, digest, &prov_env, Some(name.as_str()), policy, now, &self.verified_provenances)
         .inspect_err(|_| self.record_ledger_event("wasm.rejected", &name, digest, None))?;
-      (Some(prov_key), self.provenance_policy.clone(), Some(name.clone()))
+      (Some(prov.signer_key_id), prov.finished_on_unix_secs, self.provenance_policy.clone(), Some(name.clone()))
     } else {
-      (None, None, None)
+      (None, None, None, None)
     };
     if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
       return Ok(None);
@@ -201,6 +203,7 @@ impl WasmPluginLoader {
         digest,
         signer,
         provenance_signer_key_id,
+        provenance_finished_on_unix_secs,
         verified_provenance_policy,
         verified_provenance_subject,
         verified_manifest_digest,
