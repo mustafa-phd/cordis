@@ -323,44 +323,57 @@ impl Shard {
     ret_if!(deferred, Ok((None, false, None, None)));
     let cal_changed = update.exclusion_calendar.is_some();
     let needs_replan = cal_changed || update.jitter.is_some() || update.end_at_ms.is_some() || update.misfire.is_some() || update.misfire_threshold.is_some();
-    if !needs_replan {
+    let (mut dg, mut notify, ev, mf) = if !needs_replan {
       if update.priority.is_some() {
         let dl = inner.heap_keys[h_idx as usize].0;
         inner.heap_upsert_at(slot, h_idx, dl);
       }
-      return Ok((None, false, None, None));
-    }
-    let heap_dl = inner.heap_keys[h_idx as usize].0;
-    let Some(job) = inner.get_slot_mut(slot) else { return Ok((None, false, None, None)) };
-    let replan = match &job.body {
-      JobBody::After(_, Some(ts)) => Ok(Err(*ts)),
-      JobBody::After(_, None) => {
-        let rem = next_run_ms.map(|ts| Duration::from_millis(ts.saturating_sub(now_ms).max(0) as u64)).unwrap_or_else(|| heap_dl.saturating_duration_since(now).saturating_add(remaining_delay));
-        Ok(Ok(rem))
-      }
-      JobBody::Repeat(rb) => Err(match &rb.spec {
-        RepeatSpec::Every(p) | RepeatSpec::FixedDelay(p) => {
-          if cal_changed && wc_anchored {
-            NextSchedule::Delay(*p, None)
-          } else {
-            let rem = rb
-              .logical_deadline
-              .map(|dl| dl.saturating_duration_since(now))
-              .or_else(|| next_run_ms.map(|ts| Duration::from_millis(ts.saturating_sub(now_ms).max(0) as u64)))
-              .unwrap_or_else(|| heap_dl.saturating_duration_since(now).saturating_add(remaining_delay));
-            NextSchedule::Delay(rem, rb.logical_deadline)
-          }
+      (None, false, None, None)
+    } else {
+      let heap_dl = inner.heap_keys[h_idx as usize].0;
+      let Some(job) = inner.get_slot_mut(slot) else { return Ok((None, false, None, None)) };
+      let replan = match &job.body {
+        JobBody::After(_, Some(ts)) => Ok(Err(*ts)),
+        JobBody::After(_, None) => {
+          let rem = next_run_ms.map(|ts| Duration::from_millis(ts.saturating_sub(now_ms).max(0) as u64)).unwrap_or_else(|| heap_dl.saturating_duration_since(now).saturating_add(remaining_delay));
+          Ok(Ok(rem))
         }
-        RepeatSpec::Cron(..) | RepeatSpec::Custom(..) => NextSchedule::Cursor(now_ms),
-      }),
-    };
-    Ok(match replan {
-      Ok(target) => inner.schedule_after_or_evict(self, slot, now, now_ms, target),
-      Err(next) => {
-        let (dg, notify, ev) = inner.schedule_repeat_or_evict(self, slot, now, now_ms, next, true);
-        (dg, notify, ev, None)
+        JobBody::Repeat(rb) => Err(match &rb.spec {
+          RepeatSpec::Every(p) | RepeatSpec::FixedDelay(p) => {
+            if cal_changed && wc_anchored {
+              NextSchedule::Delay(*p, None)
+            } else {
+              let rem = rb
+                .logical_deadline
+                .map(|dl| dl.saturating_duration_since(now))
+                .or_else(|| next_run_ms.map(|ts| Duration::from_millis(ts.saturating_sub(now_ms).max(0) as u64)))
+                .unwrap_or_else(|| heap_dl.saturating_duration_since(now).saturating_add(remaining_delay));
+              NextSchedule::Delay(rem, rb.logical_deadline)
+            }
+          }
+          RepeatSpec::Cron(..) | RepeatSpec::Custom(..) => NextSchedule::Cursor(now_ms),
+        }),
+      };
+      match replan {
+        Ok(target) => inner.schedule_after_or_evict(self, slot, now, now_ms, target),
+        Err(next) => {
+          let (dg, notify, ev) = inner.schedule_repeat_or_evict(self, slot, now, now_ms, next, true);
+          (dg, notify, ev, None)
+        }
       }
-    })
+    };
+    if ev.is_none()
+      && new_policy == OverlapPolicy::AllowAll
+      && let Some(job_id) = inner
+        .get_slot_mut(slot)
+        .filter(|j| !j.state.has_flag(FLAG_STOPPED) && j.has_pending_work() && j.state.allow_all_active().load(Ordering::Acquire) < j.state.max_concurrent_runs())
+        .map(|j| j.state.id)
+    {
+      inner.manual_triggers.push_back(job_id);
+      dg = dg.or_else(|| inner.ensure_driver_gen(self));
+      notify = notify || (dg.is_none() && inner.take_notify_token());
+    }
+    Ok((dg, notify, ev, mf))
   }
   pub(in crate::service) fn remove_job_fast(self: &Arc<Self>, job_id: u64, notify_driver: bool) {
     let empty = self.run_drained(None, |shard, inner| {

@@ -402,10 +402,10 @@ impl Drop for RepeatRunGuard {
       RepeatGuardKind::AllowAll => {
         let counter = self.state.allow_all_active();
         let (prev, shard) = (release_allow_all_counter(counter), Arc::clone(self.sched.shard_for_id(self.state.id)));
-        let needs_post = prev == 1 || prev >= self.state.max_concurrent_runs();
+        let needs_post = prev == 1 || prev.saturating_sub(1) < self.state.max_concurrent_runs();
         if needs_post && !self.state.has_flag(FLAG_EVICTED) {
           shard.run_drained(Some(&self.sched), |shard, inner| {
-            let (driver_gen, should_notify, evicted) = post_allow_all_release_locked(shard, inner, &self.state, counter, prev);
+            let (driver_gen, should_notify, evicted) = post_allow_all_release_locked(shard, inner, &self.state, counter);
             DrainedStep { result: (), evicted, misfired: None, driver_gen, should_notify }
           });
         }
@@ -612,9 +612,7 @@ pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Schedul
   });
 }
 
-pub(in crate::service::scheduler) fn post_allow_all_release_locked(
-  shard: &Shard, inner: &mut ShardInner, state: &JobState, counter: &AtomicUsize, prev_active: usize,
-) -> (Option<u64>, bool, Option<EvictedJob>) {
+pub(in crate::service::scheduler) fn post_allow_all_release_locked(shard: &Shard, inner: &mut ShardInner, state: &JobState, counter: &AtomicUsize) -> (Option<u64>, bool, Option<EvictedJob>) {
   let Some((slot, job)) = inner.get_mut_by_id(state.id) else { return (None, false, None) };
   let draining = shard.sync.draining.load(Ordering::Acquire);
   let active = counter.load(Ordering::SeqCst);
@@ -630,7 +628,7 @@ pub(in crate::service::scheduler) fn post_allow_all_release_locked(
       return schedule_buffered_tick_locked(shard, inner, slot, now, now_ms);
     }
   }
-  if (active == 0 || prev_active >= job.state.max_concurrent_runs()) && job.has_pending_work() && !job.state.has_flag(FLAG_STOPPED) && !draining && !job.state.is_cancelled() {
+  if active < job.state.max_concurrent_runs() && job.has_pending_work() && !job.state.has_flag(FLAG_STOPPED) && !draining && !job.state.is_cancelled() {
     inner.manual_triggers.push_back(state.id);
     let dg = inner.ensure_driver_gen(shard);
     return (dg, dg.is_none() && inner.take_notify_token(), None);
