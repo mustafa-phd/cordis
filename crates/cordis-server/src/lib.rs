@@ -179,10 +179,16 @@ pub use response::{
   ResponseRef, ResponseTrailers, Text,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler};
+pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler, typed_middleware};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};
 #[cfg(not(target_arch = "wasm32"))]
-pub use {extract::Handler, http::sse::Sse, ntex::http::StatusCode, ntex::util::Bytes as NativeBytes, server::router::UrlParam};
+pub use {
+  extract::{Handler, MiddlewareHandler},
+  http::sse::Sse,
+  ntex::http::StatusCode,
+  ntex::util::Bytes as NativeBytes,
+  server::router::UrlParam,
+};
 
 pub fn config_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::{SchemaType, value::ConfigValue};

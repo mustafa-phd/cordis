@@ -222,6 +222,7 @@ impl_into_resp! {
   impl[] Vec<u8> => |self, r| { lock(&r.slot.inner).set_body(FinalizedBody::from_vec(self)); r.slot.finalized.store(true, Ordering::Release); Ok(()) };
   impl[] &'static [u8] => |self, r| { lock(&r.slot.inner).set_body(FinalizedBody::from_static(self)); r.slot.finalized.store(true, Ordering::Release); Ok(()) };
   impl[] HttpResponseData => |self, r| { r.apply_data(self); Ok(()) };
+  impl[] Option<HttpResponseData> => |self, r| { if let Some(d) = self { r.apply_data(d); } Ok(()) };
   #[cfg(feature = "json")] impl[T: Serialize] Json<T> => |self, r| { r.json(&self.0)?; Ok(()) };
   impl[T: Serialize] Postcard<T> => |self, r| { r.postcard(&self.0)?; Ok(()) };
   impl[T: Into<String>] Html<T> => |self, r| { r.html(self.0); Ok(()) };

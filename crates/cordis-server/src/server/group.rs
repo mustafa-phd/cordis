@@ -1,8 +1,8 @@
 use super::{
   FallbackHandle, HttpMiddleware, OnSendHook, PreHook, Res, RouteNext, RouteNextState, RouteOut, RouteRes, Server, ServerHookHandle, async_handler, async_middleware, impl_hook_builders,
-  impl_route_methods, typed_handler,
+  impl_route_methods, typed_handler, typed_middleware,
 };
-use crate::extract::Handler;
+use crate::extract::{Handler, MiddlewareHandler};
 use crate::protocol::*;
 use crate::request::{AppStateMap, Request, RoutePath};
 use crate::response::{HttpResponseData, Response};

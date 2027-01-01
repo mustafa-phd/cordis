@@ -16,7 +16,11 @@ use crate::request::{AppStateMap, Request, RoutePath};
 use crate::response::{HttpResponseData, Response, ResponseInfo, ResponseRef};
 #[cfg(feature = "tls")]
 use crate::tls::build_ntex_tls_server_config;
-use crate::{extract::Handler, protocol::*, wasm::*};
+use crate::{
+  extract::{Handler, MiddlewareHandler},
+  protocol::*,
+  wasm::*,
+};
 use ::ntex::http::header::HeaderName;
 use cordis_core::lock::{lock, read, write};
 use cordis_core::{CachePadded, Context, EffectOutput, Service};
@@ -87,6 +91,11 @@ pub fn async_handler<F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fu
 pub fn typed_handler<H: Handler<T>, T>(h: H) -> HttpMiddleware {
   let h = Arc::new(h);
   Arc::new(move |req, res, _| Arc::clone(&h).call(req, res))
+}
+
+pub fn typed_middleware<M: MiddlewareHandler<T>, T>(m: M) -> HttpMiddleware {
+  let m = Arc::new(m);
+  Arc::new(move |req, res, next| Arc::clone(&m).call(req, res, next))
 }
 
 pub fn async_middleware<F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static>(f: F) -> HttpMiddleware {
@@ -167,6 +176,9 @@ macro_rules! impl_hook_builders {
     where F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static {
       self.middleware(ctx, async_middleware(f))
     }
+    pub fn wrap_typed<M: MiddlewareHandler<T>, T: 'static>(&self, ctx: &Context, m: M) -> Res<Arc<ServerHookHandle>> {
+      self.middleware(ctx, typed_middleware(m))
+    }
     pub fn on_send<F, Fut>(&self, ctx: &Context, h: F) -> Res<Arc<ServerHookHandle>>
     where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static {
       self.register_global_hook(ctx, "server.on_send", |hooks, id| hooks.on_send.push((id, Arc::new(move |req, res| Box::pin(h(req, res))))))
@@ -181,6 +193,9 @@ macro_rules! impl_hook_builders {
     pub fn wrap<F, Fut>(mut self, f: F) -> Self
     where F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static {
       self$(.$f)?.middlewares.push(async_middleware(f)); self
+    }
+    pub fn wrap_typed<M: MiddlewareHandler<T>, T: 'static>(mut self, m: M) -> Self {
+      self$(.$f)?.middlewares.push(typed_middleware(m)); self
     }
     pub fn on_send<F, Fut>(mut self, h: F) -> Self
     where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<()>> + Send + 'static {
