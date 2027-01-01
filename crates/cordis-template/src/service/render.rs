@@ -244,16 +244,15 @@ pub(super) fn render_raw_via_ssr_sync(html: String, flags: TemplateChunkFlags, o
 }
 #[inline(always)]
 pub(super) fn can_bypass_ssr(opts: &RenderOptions, emit_bootstrap: bool) -> bool {
-  opts.nonce_policy == NoncePolicy::Disabled
-    && opts.nonce.is_none()
-    && !(emit_bootstrap && opts.has_bootstrap())
-    && opts.abort_signal.is_none()
-    && opts.on_shell_ready.is_none()
-    && opts.on_all_ready.is_none()
+  !(emit_bootstrap && opts.has_bootstrap()) && opts.abort_signal.is_none() && opts.on_shell_ready.is_none() && opts.on_all_ready.is_none()
+}
+#[inline(always)]
+pub(super) fn can_bypass_ssr_for_chunk(opts: &RenderOptions, emit_bootstrap: bool, flags: TemplateChunkFlags) -> bool {
+  can_bypass_ssr(opts, emit_bootstrap) && (flags.is_clean() || (opts.nonce_policy == NoncePolicy::Disabled && opts.nonce.is_none()))
 }
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
   let (html, flags) = eval_to_chunk(tpl, props, &ctx.eval_ctx()?, &ctx.options)?;
-  if can_bypass_ssr(&ctx.options, true) { Ok(html) } else { render_raw_via_ssr_sync(html, flags, &ctx.options) }
+  if can_bypass_ssr_for_chunk(&ctx.options, true, flags) { Ok(html) } else { render_raw_via_ssr_sync(html, flags, &ctx.options) }
 }
 pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<TemplateStream, TemplateError> {
   if ctx.options.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
@@ -261,7 +260,7 @@ pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateVal
     return Ok(TemplateStream::new(render_stream_with_options(Html::Empty, ctx.options.clone()), ctx.cancel.clone(), None));
   }
   let (seg_buf, o) = (eval_root(tpl, props, &ctx.eval_ctx()?, true)?, &ctx.options);
-  if seg_buf.segs.is_empty() && can_bypass_ssr(o, true) && o.max_output_bytes.is_none_or(|m| seg_buf.buf.len() <= m) {
+  if seg_buf.segs.is_empty() && can_bypass_ssr_for_chunk(o, true, seg_buf.buf_flags) && o.max_output_bytes.is_none_or(|m| seg_buf.buf.len() <= m) {
     check_not_cancelled(ctx.cancel.as_ref())?;
     return Ok(TemplateStream::from_inner((!seg_buf.buf.is_empty()).then_some(StreamInner::Ready(Some(seg_buf.buf))), ctx.cancel.clone(), None));
   }
@@ -317,10 +316,10 @@ async fn resolve_one_flat_pending(src: PendingSource, fb_str: &str, cancel: Opti
   }
 }
 async fn resolve_async_segments(seg_buf: SegBuf, ctx: &RenderContext) -> Result<String, TemplateError> {
-  resolve_async_segments_inner(seg_buf, ctx, true).await.map(|(html, _)| html)
+  resolve_async_segments_inner(seg_buf, ctx, true).await.map(|(html, _, _)| html)
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) async fn resolve_async_segments_body(seg_buf: EvalSegments, ctx: &RenderContext) -> Result<(String, TemplateChunkFlags), TemplateError> {
+pub(super) async fn resolve_async_segments_body(seg_buf: EvalSegments, ctx: &RenderContext) -> Result<(String, TemplateChunkFlags, bool), TemplateError> {
   resolve_async_segments_inner(seg_buf.0, ctx, false).await
 }
 #[inline]
@@ -338,15 +337,15 @@ fn assemble_flat_segs(seg_buf: SegBuf, total: usize) -> String {
   out.push_str(&seg_buf.buf);
   out
 }
-async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, emit_bootstrap: bool) -> Result<(String, TemplateChunkFlags), TemplateError> {
-  let (opts, bypass) = (&ctx.options, can_bypass_ssr(&ctx.options, emit_bootstrap));
-  if bypass && seg_buf.segs.is_empty() && opts.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
+async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, emit_bootstrap: bool) -> Result<(String, TemplateChunkFlags, bool), TemplateError> {
+  let opts = &ctx.options;
+  if seg_buf.segs.is_empty() && (!emit_bootstrap || can_bypass_ssr_for_chunk(opts, true, seg_buf.buf_flags)) && opts.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
     check_ready(ctx.cancel.as_ref(), opts)?;
-    return Ok((seg_buf.buf, seg_buf.buf_flags));
+    return Ok((seg_buf.buf, seg_buf.buf_flags, false));
   }
   let mut pending_indices = Vec::new();
   let mut total_static = seg_buf.buf.len();
-  let mut can_fast = !(emit_bootstrap && opts.has_bootstrap()) && opts.abort_signal.is_none() && opts.on_shell_ready.is_none() && opts.on_all_ready.is_none();
+  let mut can_fast = !emit_bootstrap || (!opts.has_bootstrap() && opts.on_shell_ready.is_none() && opts.on_all_ready.is_none());
   if can_fast {
     for (i, seg) in seg_buf.segs.iter().enumerate() {
       match seg {
@@ -369,7 +368,7 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
     if pending_indices.len() == 1 {
       let pi = pending_indices[0];
       let Seg::Pending(fb, src) = std::mem::replace(&mut seg_buf.segs[pi], Seg::Ready(String::new(), TemplateChunkFlags::EMPTY)) else {
-        return Ok((String::new(), CleanHtmlValidator::default().finish()));
+        return Ok((String::new(), CleanHtmlValidator::default().finish(), false));
       };
       let slot_html = resolve_one_flat_pending(src, fb.as_deref().map_or("", |f| f.buf.as_str()), ctx.cancel.as_ref(), opts).await?;
       write_flat_pending(&mut seg_buf.segs, pi, slot_html, &mut total, opts)?;
@@ -391,18 +390,13 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
       }
     }
     let assembled = assemble_flat_segs(seg_buf, total);
-    if bypass {
-      return Ok((assembled, TemplateChunkFlags::EMPTY));
+    if !emit_bootstrap || can_bypass_ssr_for_chunk(opts, true, TemplateChunkFlags::EMPTY) {
+      check_ready(ctx.cancel.as_ref(), opts)?;
+      return Ok((assembled, TemplateChunkFlags::EMPTY, false));
     }
     let html = if assembled.is_empty() { Html::Empty } else { typed_chunk(assembled, TemplateChunkFlags::EMPTY) };
-    let rendered = if emit_bootstrap || !opts.has_bootstrap() {
-      await_cancellable(render_to_string_with_options(html, opts), ctx.cancel.as_ref(), None).await?
-    } else {
-      let mut body_opts = opts.clone();
-      (body_opts.bootstrap_scripts, body_opts.bootstrap_modules, body_opts.bootstrap_script_content, body_opts.import_map) = (Vec::new(), Vec::new(), None, None);
-      await_cancellable(render_to_string_with_options(html, &body_opts), ctx.cancel.as_ref(), None).await?
-    };
-    return Ok((rendered, TemplateChunkFlags::EMPTY));
+    let rendered = await_cancellable(render_to_string_with_options(html, opts), ctx.cancel.as_ref(), None).await?;
+    return Ok((rendered, TemplateChunkFlags::EMPTY, true));
   }
   let slot_cancelled = Arc::new(AtomicBool::new(false));
   let html = seg_buf_to_ssr_html(seg_buf, ctx.cancel.as_ref(), false, Some(&slot_cancelled));
@@ -414,13 +408,23 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
       (Vec::new(), Vec::new(), None, None, None, None);
     await_cancellable(render_to_string_with_options(html, &body_opts), ctx.cancel.as_ref(), Some(&slot_cancelled)).await?
   };
-  Ok((rendered, TemplateChunkFlags::EMPTY))
+  Ok((rendered, TemplateChunkFlags::EMPTY, true))
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) async fn finish_html_with_head(html: String, flags: TemplateChunkFlags, nodes: Vec<Html>, opts: &RenderOptions, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
+pub(super) async fn finish_html_with_head(
+  html: String, flags: TemplateChunkFlags, ssr_done: bool, nodes: Vec<Html>, opts: &RenderOptions, cancel: Option<&Arc<AtomicBool>>,
+) -> Result<String, TemplateError> {
   check_not_cancelled(cancel)?;
-  if nodes.is_empty() && can_bypass_ssr(opts, true) {
-    return Ok(html);
+  if nodes.is_empty() {
+    if ssr_done && !opts.has_bootstrap() && opts.on_shell_ready.is_none() && opts.on_all_ready.is_none() {
+      check_ready(cancel, opts)?;
+      return Ok(html);
+    }
+    if can_bypass_ssr_for_chunk(opts, true, flags) {
+      let _ = resolve_eval_nonce(opts)?;
+      check_max_output_with_opts(html.len(), opts)?;
+      return Ok(html);
+    }
   }
   let body = if html.is_empty() { Html::Empty } else { typed_chunk(html, flags) };
   let node = if nodes.is_empty() { body } else { fragment([Html::Head(nodes), body]) };

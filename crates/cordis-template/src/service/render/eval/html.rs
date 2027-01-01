@@ -117,7 +117,7 @@ pub(super) fn write_sanitized_charged<const FAST: bool>(s: &str, kind: Sanitized
   write_sanitized_other(s, kind, precharged, out)
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn write_str_ctx<const FAST: bool>(s: &str, out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>, precharged: usize) -> Result<(), TemplateError> {
   match ctx {
     Some(EscapeContext::Text) => write_escaped_fast::<false, false>(s, precharged, out),
@@ -134,7 +134,7 @@ pub(super) fn write_str_ctx<const FAST: bool>(s: &str, out: &mut HtmlOut<'_>, ct
   }
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn write_raw_charged(s: &str, quote: bool, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
   let need = s.len() + usize::from(quote) * 2;
   if need > out.budget.alloc_remaining {
@@ -151,32 +151,16 @@ pub(super) fn write_raw_charged(s: &str, quote: bool, out: &mut HtmlOut<'_>) -> 
   Ok(())
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn write_null(out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>) -> Result<(), TemplateError> {
   if ctx == Some(EscapeContext::AttrUnquoted) { write_raw_charged("\"\"", false, out) } else { Ok(()) }
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn write_i64(n: i64, out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>) -> Result<(), TemplateError> {
   let mut buf = [0u8; 21];
-  let bytes = cordis_integrity::ascii::fmt_i64(n, &mut buf);
-  let quote = ctx == Some(EscapeContext::AttrUnquoted);
-  let need = bytes.len() + usize::from(quote) * 2;
-  if need > out.budget.alloc_remaining {
-    return out.budget.alloc_exceeded(out.prog.span(out.span));
-  }
-  out.budget.alloc_remaining -= need;
-  out.buf.reserve(need);
-  if quote {
-    out.buf.push('"');
-  }
-  for &b in bytes {
-    out.buf.push((b & 0x7f) as char);
-  }
-  if quote {
-    out.buf.push('"');
-  }
-  Ok(())
+  let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(n, &mut buf)) else { return Ok(()) };
+  write_raw_charged(s, ctx == Some(EscapeContext::AttrUnquoted), out)
 }
 
 #[inline]
@@ -233,11 +217,14 @@ pub(super) fn write_fast_val<const FAST: bool>(w: Option<EscapeContext>, v: &Fas
 #[inline]
 pub(super) fn write_guarded_simple(pq: &str, quote: char, v: SlotVal<'_>, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
   let (sp, mut num) = (out.prog.span(out.span), [0u8; 21]);
-  let bytes: &[u8] = match v.to_fast().fmt_kind() {
+  let s: &str = match v.to_fast().fmt_kind() {
     FmtVal::Null => return Ok(()),
     FmtVal::Str(s) => return write_guarded_str(pq, quote, s, 0, out),
-    FmtVal::Scalar(s) => s.as_bytes(),
-    FmtVal::Int(n) => cordis_integrity::ascii::fmt_i64(n, &mut num),
+    FmtVal::Scalar(s) => s,
+    FmtVal::Int(n) => {
+      let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(n, &mut num)) else { return Ok(()) };
+      s
+    }
     FmtVal::Float(f) => return write_guarded_str(pq, quote, &format!("{f}"), 0, out),
     FmtVal::Compound(tv) => {
       let s = format_compound_value(tv, out.budget, sp)?;
@@ -245,13 +232,11 @@ pub(super) fn write_guarded_simple(pq: &str, quote: char, v: SlotVal<'_>, out: &
     }
   };
   out.budget.charge_fuel(1, sp)?;
-  let need = pq.len().saturating_add(bytes.len()).saturating_add(quote.len_utf8());
+  let need = pq.len().saturating_add(s.len()).saturating_add(quote.len_utf8());
   out.budget.charge_alloc(need, sp)?;
   out.buf.reserve(need);
   out.buf.push_str(pq);
-  for &b in bytes {
-    out.buf.push((b & 0x7f) as char);
-  }
+  out.buf.push_str(s);
   out.buf.push(quote);
   Ok(())
 }
